@@ -265,7 +265,7 @@ pub union BpfAttr {
 /// bytes matching the kernel's ABI for command `cmd`, or NULL if the command expects no attributes.
 pub unsafe fn sys_bpf(cmd: libc::c_int, attr: *const libc::c_void, size: usize) -> libc::c_long {
     // SAFETY: Invokes the Linux bpf syscall with caller-verified arguments.
-    libc::syscall(libc::SYS_bpf, cmd, attr, size)
+    unsafe { libc::syscall(libc::SYS_bpf, cmd, attr, size) }
 }
 
 /// A syscall's return value as a `Result`: negative is failure, with the

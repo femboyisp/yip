@@ -685,19 +685,25 @@ impl BatchUdpSocket {
                 .unwrap_or(std::mem::size_of_val(&control));
         msg.msg_controllen = cmsg_space as crate::CmsgLen;
 
-        // SAFETY: msg points to valid control storage; write SOL_UDP / UDP_SEGMENT cmsg.
-        unsafe {
-            let cmsg = libc::CMSG_FIRSTHDR(&raw const msg);
-            if cmsg.is_null() {
-                return Err(io::Error::other("failed to acquire cmsg header"));
-            }
-            (*cmsg).cmsg_level = libc::SOL_UDP;
-            (*cmsg).cmsg_type = libc::UDP_SEGMENT;
-            (*cmsg).cmsg_len = usize::try_from(libc::CMSG_LEN(std::mem::size_of::<u16>() as u32))
-                .unwrap_or(0) as crate::CmsgLen;
-            let seg_ptr = libc::CMSG_DATA(cmsg).cast::<u16>();
-            *seg_ptr = segment_size;
+        // SAFETY: `msg.msg_control`/`msg_controllen` describe our `control` buffer, so
+        // CMSG_FIRSTHDR returns null or a header pointer inside it.
+        let cmsg = unsafe { libc::CMSG_FIRSTHDR(&raw const msg) };
+        if cmsg.is_null() {
+            return Err(io::Error::other("failed to acquire cmsg header"));
         }
+        // SAFETY: CMSG_LEN is a pure size computation.
+        let cmsg_len = unsafe { libc::CMSG_LEN(std::mem::size_of::<u16>() as u32) };
+        // SAFETY: `cmsg` is non-null and is the start of `control` (`[u64; 8]`, so aligned for `cmsghdr`), and nothing
+        // else references that header while `hdr` is live.
+        let hdr = unsafe { &mut *cmsg };
+        hdr.cmsg_level = libc::SOL_UDP;
+        hdr.cmsg_type = libc::UDP_SEGMENT;
+        hdr.cmsg_len = usize::try_from(cmsg_len).unwrap_or(0) as crate::CmsgLen;
+        // SAFETY: `cmsg` is a valid header inside `control`; CMSG_DATA only offsets it.
+        let seg_ptr = unsafe { libc::CMSG_DATA(cmsg) }.cast::<u16>();
+        // SAFETY: `control` holds CMSG_SPACE(size_of::<u16>()) bytes, so the u16 payload
+        // at `seg_ptr` is in bounds, and CMSG_DATA is aligned for it.
+        unsafe { *seg_ptr = segment_size };
 
         loop {
             // SAFETY: msg is fully initialized and points to valid stack frame structures.
@@ -749,19 +755,25 @@ impl BatchUdpSocket {
                 .unwrap_or(std::mem::size_of_val(&control));
         msg.msg_controllen = cmsg_space as crate::CmsgLen;
 
-        // SAFETY: msg points to valid control storage; write SOL_UDP / UDP_SEGMENT cmsg.
-        unsafe {
-            let cmsg = libc::CMSG_FIRSTHDR(&raw const msg);
-            if cmsg.is_null() {
-                return Err(io::Error::other("failed to acquire cmsg header"));
-            }
-            (*cmsg).cmsg_level = libc::SOL_UDP;
-            (*cmsg).cmsg_type = libc::UDP_SEGMENT;
-            (*cmsg).cmsg_len = usize::try_from(libc::CMSG_LEN(std::mem::size_of::<u16>() as u32))
-                .unwrap_or(0) as crate::CmsgLen;
-            let seg_ptr = libc::CMSG_DATA(cmsg).cast::<u16>();
-            *seg_ptr = segment_size;
+        // SAFETY: `msg.msg_control`/`msg_controllen` describe our `control` buffer, so
+        // CMSG_FIRSTHDR returns null or a header pointer inside it.
+        let cmsg = unsafe { libc::CMSG_FIRSTHDR(&raw const msg) };
+        if cmsg.is_null() {
+            return Err(io::Error::other("failed to acquire cmsg header"));
         }
+        // SAFETY: CMSG_LEN is a pure size computation.
+        let cmsg_len = unsafe { libc::CMSG_LEN(std::mem::size_of::<u16>() as u32) };
+        // SAFETY: `cmsg` is non-null and is the start of `control` (`[u64; 8]`, so aligned for `cmsghdr`), and nothing
+        // else references that header while `hdr` is live.
+        let hdr = unsafe { &mut *cmsg };
+        hdr.cmsg_level = libc::SOL_UDP;
+        hdr.cmsg_type = libc::UDP_SEGMENT;
+        hdr.cmsg_len = usize::try_from(cmsg_len).unwrap_or(0) as crate::CmsgLen;
+        // SAFETY: `cmsg` is a valid header inside `control`; CMSG_DATA only offsets it.
+        let seg_ptr = unsafe { libc::CMSG_DATA(cmsg) }.cast::<u16>();
+        // SAFETY: `control` holds CMSG_SPACE(size_of::<u16>()) bytes, so the u16 payload
+        // at `seg_ptr` is in bounds, and CMSG_DATA is aligned for it.
+        unsafe { *seg_ptr = segment_size };
 
         loop {
             // SAFETY: msg is fully initialized and points to valid stack frame structures.
@@ -852,19 +864,25 @@ fn send_gso_superpacket_fd(
             .unwrap_or(std::mem::size_of_val(&control));
     msg.msg_controllen = cmsg_space as crate::CmsgLen;
 
-    // SAFETY: msg points to valid control storage; write SOL_UDP / UDP_SEGMENT cmsg.
-    unsafe {
-        let cmsg = libc::CMSG_FIRSTHDR(&raw const msg);
-        if cmsg.is_null() {
-            return Err(io::Error::other("failed to acquire cmsg header"));
-        }
-        (*cmsg).cmsg_level = libc::SOL_UDP;
-        (*cmsg).cmsg_type = libc::UDP_SEGMENT;
-        (*cmsg).cmsg_len = usize::try_from(libc::CMSG_LEN(std::mem::size_of::<u16>() as u32))
-            .unwrap_or(0) as crate::CmsgLen;
-        let seg_ptr = libc::CMSG_DATA(cmsg).cast::<u16>();
-        *seg_ptr = segment_size;
+    // SAFETY: `msg.msg_control`/`msg_controllen` describe our `control` buffer, so
+    // CMSG_FIRSTHDR returns null or a header pointer inside it.
+    let cmsg = unsafe { libc::CMSG_FIRSTHDR(&raw const msg) };
+    if cmsg.is_null() {
+        return Err(io::Error::other("failed to acquire cmsg header"));
     }
+    // SAFETY: CMSG_LEN is a pure size computation.
+    let cmsg_len = unsafe { libc::CMSG_LEN(std::mem::size_of::<u16>() as u32) };
+    // SAFETY: `cmsg` is non-null and is the start of `control` (`[u64; 8]`, so aligned for `cmsghdr`), and nothing
+    // else references that header while `hdr` is live.
+    let hdr = unsafe { &mut *cmsg };
+    hdr.cmsg_level = libc::SOL_UDP;
+    hdr.cmsg_type = libc::UDP_SEGMENT;
+    hdr.cmsg_len = usize::try_from(cmsg_len).unwrap_or(0) as crate::CmsgLen;
+    // SAFETY: `cmsg` is a valid header inside `control`; CMSG_DATA only offsets it.
+    let seg_ptr = unsafe { libc::CMSG_DATA(cmsg) }.cast::<u16>();
+    // SAFETY: `control` holds CMSG_SPACE(size_of::<u16>()) bytes, so the u16 payload
+    // at `seg_ptr` is in bounds, and CMSG_DATA is aligned for it.
+    unsafe { *seg_ptr = segment_size };
 
     loop {
         // SAFETY: msg is fully initialized and points to valid stack frame structures.

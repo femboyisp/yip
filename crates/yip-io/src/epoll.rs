@@ -413,11 +413,10 @@ mod tests {
         // Other errors still surface.
         assert!(epoll.rearm(-1, 5).is_err());
         assert!(epoll.disarm(-1).is_err());
-        // SAFETY: closing the pipe fds made above.
-        unsafe {
-            libc::close(rx);
-            libc::close(tx);
-        }
+        // SAFETY: `rx` is the pipe's read end made above, closed once.
+        unsafe { libc::close(rx) };
+        // SAFETY: `tx` is the pipe's write end made above, closed once.
+        unsafe { libc::close(tx) };
     }
 
     #[test]
@@ -450,10 +449,9 @@ mod tests {
         assert!(ready.is_empty());
 
         // SAFETY: `rx` and `tx` are valid open pipe fds created by pipe(2) above.
-        unsafe {
-            libc::close(rx);
-            libc::close(tx);
-        }
+        unsafe { libc::close(rx) };
+        // SAFETY: `tx` is likewise open, owned here, and closed only once.
+        unsafe { libc::close(tx) };
     }
 
     #[test]
@@ -481,9 +479,8 @@ mod tests {
         assert!(epoll.remove(rx).is_err(), "rx is no longer registered");
         assert_eq!(epoll.registered.load(Relaxed), 3);
         // SAFETY: `rx` and `tx` are pipe fds created above.
-        unsafe {
-            libc::close(rx);
-            libc::close(tx);
-        }
+        unsafe { libc::close(rx) };
+        // SAFETY: `tx` is likewise open, owned here, and closed only once.
+        unsafe { libc::close(tx) };
     }
 }

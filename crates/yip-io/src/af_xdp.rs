@@ -201,10 +201,10 @@ impl UmemPool {
         // `addr + len <= self.size`, so `self.area.add(addr as usize)` points to at least `len`
         // contiguous initialized bytes within the mapped region. The lifetime is tied to `&self`,
         // ensuring the memory remains mapped during the slice's lifetime.
-        unsafe {
-            let ptr = (self.area as *const u8).add(addr as usize);
-            std::slice::from_raw_parts(ptr, len)
-        }
+        let ptr = unsafe { (self.area as *const u8).add(addr as usize) };
+        // SAFETY: `ptr` points at `len` initialized bytes inside the mapping (see above), and
+        // the returned slice borrows `&self`, so the mapping outlives it.
+        unsafe { std::slice::from_raw_parts(ptr, len) }
     }
 
     /// Returns a bounds-checked mutable slice into the chunk starting at `addr`.
@@ -229,10 +229,10 @@ impl UmemPool {
         // `addr + len <= self.size`, so `self.area.add(addr as usize)` points to at least `len`
         // contiguous initialized bytes within the mapped region. The exclusive lifetime `&mut self`
         // guarantees that no other references to this memory exist during the returned slice's lifetime.
-        unsafe {
-            let ptr = (self.area as *mut u8).add(addr as usize);
-            std::slice::from_raw_parts_mut(ptr, len)
-        }
+        let ptr = unsafe { (self.area as *mut u8).add(addr as usize) };
+        // SAFETY: `ptr` points at `len` initialized bytes inside the mapping (see above), and
+        // the returned slice borrows `&mut self`, so it is the only reference to them.
+        unsafe { std::slice::from_raw_parts_mut(ptr, len) }
     }
 
     /// Raw pointer to the mapped UMEM memory area.
@@ -563,10 +563,10 @@ impl UmemSlab {
         // SAFETY: Each `UmemSlab` owns an isolated, non-overlapping range of the UMEM memory area.
         // We verified that `addr..addr+len` lies strictly within this slab's exclusive address range.
         // The `&mut self` borrow guarantees that no other code is currently accessing this slab's memory.
-        unsafe {
-            let ptr = self.pool.chunk_ptr_mut(addr, len);
-            std::slice::from_raw_parts_mut(ptr, len)
-        }
+        let ptr = unsafe { self.pool.chunk_ptr_mut(addr, len) };
+        // SAFETY: `ptr` is valid for `len` bytes inside this slab's range (see above), and
+        // `&mut self` makes the returned slice the only reference to them.
+        unsafe { std::slice::from_raw_parts_mut(ptr, len) }
     }
 }
 

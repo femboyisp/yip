@@ -1695,7 +1695,10 @@ mod tests {
         fn idx(&self) -> (&AtomicU32, &AtomicU32) {
             // SAFETY: both point into a live mapping owned by the queue the
             // test keeps alive alongside this ring; aligned u32 words.
-            unsafe { (&*self.prod, &*self.cons) }
+            let prod = unsafe { &*self.prod };
+            // SAFETY: as for `prod`.
+            let cons = unsafe { &*self.cons };
+            (prod, cons)
         }
 
         fn slot(&self, i: u32) -> *mut T {
