@@ -919,7 +919,8 @@ fn send_gso_payload(
         iov_base: payload.as_ptr().cast_mut().cast::<libc::c_void>(),
         iov_len: payload.len(),
     };
-    let mut control = [0u8; GSO_CONTROL_SPACE];
+    // `u64` words so the buffer is aligned for the `cmsghdr` written into it.
+    let mut control = [0u64; GSO_CONTROL_SPACE / 8];
     // SAFETY: msghdr is plain-old-data; zeroed is a valid initial state we fully
     // populate below before the syscall.
     let mut msg: libc::msghdr = unsafe { std::mem::zeroed() };
@@ -931,7 +932,7 @@ fn send_gso_payload(
     // SAFETY: `CMSG_SPACE` is a pure size computation; no pointer deref.
     let cmsg_space = usize::try_from(unsafe { libc::CMSG_SPACE(GSO_CONTROL_PAYLOAD_LEN) })
         .expect("cmsg space fits usize");
-    if cmsg_space > control.len() {
+    if cmsg_space > std::mem::size_of_val(&control) {
         return Err(io::Error::other("GSO control buffer too small"));
     }
     msg.msg_controllen = cmsg_space as crate::CmsgLen;
@@ -945,7 +946,8 @@ fn send_gso_payload(
     }
     // SAFETY: CMSG_LEN is a pure size computation.
     let cmsg_len = unsafe { libc::CMSG_LEN(GSO_CONTROL_PAYLOAD_LEN) };
-    // SAFETY: `cmsg` is non-null, aligned and inside `control` (CMSG_FIRSTHDR), and nothing
+    // SAFETY: `cmsg` is non-null and equals `msg_control`, the start of `control`, which is
+    // u64-aligned (enough for `cmsghdr`) and large enough for it; nothing
     // else references that header while `hdr` is live.
     let hdr = unsafe { &mut *cmsg };
     hdr.cmsg_level = libc::SOL_UDP;
@@ -1014,7 +1016,8 @@ fn send_gso_indexed(
         iovecs[k].iov_len = tx[i].bytes.len();
     }
 
-    let mut control = [0u8; GSO_CONTROL_SPACE];
+    // `u64` words so the buffer is aligned for the `cmsghdr` written into it.
+    let mut control = [0u64; GSO_CONTROL_SPACE / 8];
     // SAFETY: msghdr is plain-old-data; zeroed is a valid initial state.
     let mut msg: libc::msghdr = unsafe { std::mem::zeroed() };
     msg.msg_name = std::ptr::from_mut(&mut storage).cast::<libc::c_void>();
@@ -1026,7 +1029,7 @@ fn send_gso_indexed(
     // SAFETY: CMSG_SPACE is a pure size computation with no pointer dereference.
     let cmsg_space = usize::try_from(unsafe { libc::CMSG_SPACE(GSO_CONTROL_PAYLOAD_LEN) })
         .expect("cmsg space fits usize");
-    if cmsg_space > control.len() {
+    if cmsg_space > std::mem::size_of_val(&control) {
         return Err(io::Error::other("GSO control buffer too small"));
     }
     msg.msg_controllen = cmsg_space as crate::CmsgLen;
@@ -1040,7 +1043,8 @@ fn send_gso_indexed(
     }
     // SAFETY: CMSG_LEN is a pure size computation.
     let cmsg_len = unsafe { libc::CMSG_LEN(GSO_CONTROL_PAYLOAD_LEN) };
-    // SAFETY: `cmsg` is non-null, aligned and inside `control` (CMSG_FIRSTHDR), and nothing
+    // SAFETY: `cmsg` is non-null and equals `msg_control`, the start of `control`, which is
+    // u64-aligned (enough for `cmsghdr`) and large enough for it; nothing
     // else references that header while `hdr` is live.
     let hdr = unsafe { &mut *cmsg };
     hdr.cmsg_level = libc::SOL_UDP;

@@ -1237,6 +1237,44 @@ mod tests {
         unsafe { libc::CPU_COUNT(&set) as usize }
     }
 
+    /// The calling thread's affinity mask.
+    fn affinity() -> libc::cpu_set_t {
+        // SAFETY: `cpu_set_t` is a plain bit array; all-zero bytes are a valid value.
+        let mut set: libc::cpu_set_t = unsafe { std::mem::zeroed() };
+        // SAFETY: a valid local `cpu_set_t`, filled by the kernel within the size passed.
+        let rc = unsafe {
+            libc::sched_getaffinity(0, std::mem::size_of::<libc::cpu_set_t>(), &raw mut set)
+        };
+        assert_eq!(rc, 0, "sched_getaffinity: {}", io::Error::last_os_error());
+        set
+    }
+
+    /// Pinning leaves the thread allowed on exactly the requested core.
+    #[test]
+    fn pin_current_thread_allows_exactly_that_core() {
+        std::thread::spawn(|| {
+            let before = affinity();
+            let cpus: Vec<usize> = (0..libc::CPU_SETSIZE as usize)
+                // SAFETY: `before` is a fully-initialized `cpu_set_t`; `CPU_ISSET`
+                // bounds-checks `cpu` and only reads it.
+                .filter(|&cpu| unsafe { libc::CPU_ISSET(cpu, &before) })
+                .collect();
+            // Pin to the last allowed CPU, so a no-op pin (which leaves every
+            // allowed CPU set) cannot pass when more than one is allowed.
+            let core = *cpus.last().expect("at least one allowed CPU");
+            pin_current_thread(core).expect("pin to an allowed CPU");
+            let after = affinity();
+            // SAFETY: `after` is a fully-initialized `cpu_set_t`; `CPU_COUNT` only reads it.
+            let count = unsafe { libc::CPU_COUNT(&after) };
+            assert_eq!(count, 1, "pinned thread may run on {count} CPUs, not 1");
+            // SAFETY: as above; `CPU_ISSET` bounds-checks `core` and only reads `after`.
+            let pinned = unsafe { libc::CPU_ISSET(core, &after) };
+            assert!(pinned, "pinned to CPU {core}");
+        })
+        .join()
+        .unwrap();
+    }
+
     /// A thread spawned from a pinned one gets back every CPU the process
     /// may use.
     #[test]

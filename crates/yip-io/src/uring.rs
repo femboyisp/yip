@@ -124,7 +124,8 @@ enum SendKind {
 struct GsoSendContext {
     iov: libc::iovec,
     msg: libc::msghdr,
-    control: [u8; GSO_CONTROL_SPACE],
+    /// `u64` words so the buffer is aligned for the `cmsghdr` written into it.
+    control: [u64; GSO_CONTROL_SPACE / 8],
     name: libc::sockaddr_storage,
 }
 
@@ -136,7 +137,7 @@ impl GsoSendContext {
                 iov_len: 0,
             },
             msg: crate::empty_msghdr(),
-            control: [0_u8; GSO_CONTROL_SPACE],
+            control: [0_u64; GSO_CONTROL_SPACE / 8],
             // SAFETY: `sockaddr_storage` is plain-old-data (integers/byte
             // arrays); the all-zero bit pattern is a valid value for it.
             // `set_destination` overwrites it before every send.
@@ -181,7 +182,7 @@ impl GsoSendContext {
         // payload length and does not dereference pointers.
         let cmsg_space = usize::try_from(unsafe { libc::CMSG_SPACE(GSO_CONTROL_PAYLOAD_LEN_U32) })
             .map_err(|_| io::Error::other("cmsg space does not fit usize"))?;
-        if cmsg_space > self.control.len() {
+        if cmsg_space > std::mem::size_of_val(&self.control) {
             return Err(io::Error::other("GSO control buffer too small"));
         }
         self.msg.msg_controllen = cmsg_space as crate::CmsgLen;
@@ -200,7 +201,8 @@ impl GsoSendContext {
         let cmsg_len = unsafe { libc::CMSG_LEN(GSO_CONTROL_PAYLOAD_LEN_U32) };
         let cmsg_len: usize = usize::try_from(cmsg_len)
             .map_err(|_| io::Error::other("cmsg len does not fit usize"))?;
-        // SAFETY: `cmsg` is non-null, aligned and inside the control region, and nothing
+        // SAFETY: `cmsg` is non-null and equals `msg_control`, the start of `self.control`,
+        // which is u64-aligned (enough for `cmsghdr`) and large enough for it; nothing
         // else references that header while `hdr` is live.
         let hdr = unsafe { &mut *cmsg };
         hdr.cmsg_level = libc::SOL_UDP;
@@ -2039,10 +2041,9 @@ mod tests {
         );
         assert!(a.recv(&mut buf).is_err(), "nothing over the MTU goes");
         // SAFETY: these fds came from `pipe2` and are still open here.
-        unsafe {
-            libc::close(tun_rd);
-            libc::close(tun_wr);
-        }
+        unsafe { libc::close(tun_rd) };
+        // SAFETY: `tun_wr` is likewise open, owned here, and closed only once.
+        unsafe { libc::close(tun_wr) };
     }
 
     /// A DF-clear datagram, or any to a held destination, is never put in
@@ -2065,10 +2066,9 @@ mod tests {
             Err(_) => {
                 eprintln!("SKIP uring_df_clear_datagrams_skip_gso_and_go_first: no io_uring");
                 // SAFETY: these fds came from `pipe2` and are still open here.
-                unsafe {
-                    libc::close(tun_rd);
-                    libc::close(tun_wr);
-                }
+                unsafe { libc::close(tun_rd) };
+                // SAFETY: `tun_wr` is likewise open, owned here, and closed only once.
+                unsafe { libc::close(tun_wr) };
                 return;
             }
         };
@@ -2106,10 +2106,9 @@ mod tests {
             eprintln!("note: no UDP GSO here; the run was sent per datagram");
         }
         // SAFETY: these fds came from `pipe2` and are still open here.
-        unsafe {
-            libc::close(tun_rd);
-            libc::close(tun_wr);
-        }
+        unsafe { libc::close(tun_rd) };
+        // SAFETY: `tun_wr` is likewise open, owned here, and closed only once.
+        unsafe { libc::close(tun_wr) };
         drop(driver);
         std::thread::sleep(Duration::from_millis(200));
     }
@@ -2593,10 +2592,9 @@ mod tests {
         let Ok(mut driver) = UringDriver::new(sock.as_raw_fd(), tun_rd) else {
             eprintln!("SKIP uring_tick_datagram_is_sent_after_a_burst_fills_the_slots: io_uring unavailable");
             // SAFETY: `tun_rd` and `tun_wr` are open pipe file descriptors.
-            unsafe {
-                libc::close(tun_rd);
-                libc::close(tun_wr);
-            }
+            unsafe { libc::close(tun_rd) };
+            // SAFETY: `tun_wr` is likewise open, owned here, and closed only once.
+            unsafe { libc::close(tun_wr) };
             return;
         };
         let mut dispatch = RepairBurstDispatch {
@@ -2650,10 +2648,9 @@ mod tests {
         drop(driver);
         std::thread::sleep(Duration::from_millis(200));
         // SAFETY: `tun_rd` and `tun_wr` are open pipe file descriptors.
-        unsafe {
-            libc::close(tun_rd);
-            libc::close(tun_wr);
-        }
+        unsafe { libc::close(tun_rd) };
+        // SAFETY: `tun_wr` is likewise open, owned here, and closed only once.
+        unsafe { libc::close(tun_wr) };
     }
 
     /// TUN writes wait in the backlog rather than take the slots kept for
@@ -2691,9 +2688,8 @@ mod tests {
             eprintln!("SKIP uring_tun_writes_leave_the_tick_slots_free: io_uring unavailable");
         }
         // SAFETY: `tun_rd` and `tun_wr` are open pipe file descriptors.
-        unsafe {
-            libc::close(tun_rd);
-            libc::close(tun_wr);
-        }
+        unsafe { libc::close(tun_rd) };
+        // SAFETY: `tun_wr` is likewise open, owned here, and closed only once.
+        unsafe { libc::close(tun_wr) };
     }
 }

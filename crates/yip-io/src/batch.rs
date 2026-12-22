@@ -693,7 +693,7 @@ impl BatchUdpSocket {
         }
         // SAFETY: CMSG_LEN is a pure size computation.
         let cmsg_len = unsafe { libc::CMSG_LEN(std::mem::size_of::<u16>() as u32) };
-        // SAFETY: `cmsg` is non-null, aligned and inside `control` (CMSG_FIRSTHDR), and nothing
+        // SAFETY: `cmsg` is non-null and is the start of `control` (`[u64; 8]`, so aligned for `cmsghdr`), and nothing
         // else references that header while `hdr` is live.
         let hdr = unsafe { &mut *cmsg };
         hdr.cmsg_level = libc::SOL_UDP;
@@ -763,7 +763,7 @@ impl BatchUdpSocket {
         }
         // SAFETY: CMSG_LEN is a pure size computation.
         let cmsg_len = unsafe { libc::CMSG_LEN(std::mem::size_of::<u16>() as u32) };
-        // SAFETY: `cmsg` is non-null, aligned and inside `control` (CMSG_FIRSTHDR), and nothing
+        // SAFETY: `cmsg` is non-null and is the start of `control` (`[u64; 8]`, so aligned for `cmsghdr`), and nothing
         // else references that header while `hdr` is live.
         let hdr = unsafe { &mut *cmsg };
         hdr.cmsg_level = libc::SOL_UDP;
@@ -872,7 +872,7 @@ fn send_gso_superpacket_fd(
     }
     // SAFETY: CMSG_LEN is a pure size computation.
     let cmsg_len = unsafe { libc::CMSG_LEN(std::mem::size_of::<u16>() as u32) };
-    // SAFETY: `cmsg` is non-null, aligned and inside `control` (CMSG_FIRSTHDR), and nothing
+    // SAFETY: `cmsg` is non-null and is the start of `control` (`[u64; 8]`, so aligned for `cmsghdr`), and nothing
     // else references that header while `hdr` is live.
     let hdr = unsafe { &mut *cmsg };
     hdr.cmsg_level = libc::SOL_UDP;

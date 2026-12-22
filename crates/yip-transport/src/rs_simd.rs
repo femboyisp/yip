@@ -549,7 +549,8 @@ pub unsafe fn mul_add_neon(coeff: u8, src: &[u8], dst: &mut [u8]) {
         let prod = veorq_u8(p_lo, p_hi);
         let acc = veorq_u8(prev_dst, prod);
 
-        vst1q_u8(dst_ptr, acc);
+        // SAFETY: `dst_ptr` is in bounds of `dst` (see above), which we borrow mutably.
+        unsafe { vst1q_u8(dst_ptr, acc) };
     }
 
     let remainder = chunks * 16;

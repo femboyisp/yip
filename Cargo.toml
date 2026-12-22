@@ -59,3 +59,4 @@ single_use_lifetimes = "warn"
 unexpected_cfgs = { level = "warn", check-cfg = ['cfg(loom)', 'cfg(kani)'] }
 unused_lifetimes = "warn"
 unused_macro_rules = "warn"
+unsafe_op_in_unsafe_fn = "deny"
