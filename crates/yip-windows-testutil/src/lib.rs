@@ -155,7 +155,13 @@ impl TempLocalGroup {
     /// Make `user` a member. Takes effect at the user's next logon.
     pub fn add(&self, user: &TempLocalUser) -> io::Result<()> {
         let group = wide(&self.name);
-        let mut member = wide(&format!(".\\{}", user.name));
+        // Level 3 resolves `DOMAIN\name` like LookupAccountNameW, which
+        // has no `.` for this machine: name it.
+        let member = match std::env::var("COMPUTERNAME") {
+            Ok(computer) => format!("{computer}\\{}", user.name),
+            Err(_) => user.name.clone(),
+        };
+        let mut member = wide(&member);
         let info = LOCALGROUP_MEMBERS_INFO_3 {
             lgrmi3_domainandname: member.as_mut_ptr(),
         };
