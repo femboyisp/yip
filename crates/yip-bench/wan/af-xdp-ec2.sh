@@ -31,8 +31,16 @@
 # Nothing host-specific is kept here: hosts, the SSH key and the session come
 # from aws-up.sh's output in $WORK, AWS credentials from the environment.
 #
-# Every instance costs money while it runs: `all` tears down on exit, and
-# after any other phase run `down` and check that it reports 0 in both regions.
+# `all` checks the tools, the binaries and every mode in MODES before it
+# starts an instance, and refuses a mode whose binary is not given (drop it
+# from MODES instead). A failed step on either host stops the run: the ENA
+# build is checked after the reboot, and a zero-copy row whose startup line
+# does not say zero-copy stops it too, so no row is recorded under the wrong
+# mode.
+#
+# Every instance costs money while it runs: `all` and `up` tear down on exit
+# or interrupt; after any other phase run `down` and check that it reports 0
+# in both regions.
 set -euo pipefail
 
 WAN="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -52,9 +60,77 @@ REPEATS="${REPEATS:-3}"
 MODES="${MODES:-k e9 k9 mg mz g nc zc zn j mj}"
 # Queues for the "host defaults" rows (c7i.4xlarge has 8).
 DEFQ="${DEFQ:-8}"
+OUT_GIVEN="${OUT:+1}"
 OUT="${OUT:-$WORK/$(date -u +%Y%m%dT%H%M%SZ)}"
 
 log() { printf '[%s] %s\n' "$(date +%H:%M:%S)" "$*" >&2; }
+die() {
+    log "error: $*"
+    exit 1
+}
+
+# Settings that end up in remote commands, and where the SSH key goes.
+check_config() {
+    [[ "$ENA_VER" =~ ^[0-9.]+$ ]] || die "ENA_VER must look like 2.19.0, not '$ENA_VER'"
+    local v
+    for v in DEFQ SECS PORT REPEATS; do
+        [[ "${!v}" =~ ^[0-9]+$ ]] || die "$v must be an integer, not '${!v}'"
+    done
+    # aws-up.sh opens UDP 51833-51835 between the hosts, nothing else for yipd.
+    ((PORT >= 51833 && PORT <= 51835)) || die "PORT must be 51833-51835 (the security group's yipd ports)"
+    # The SSH private key lives in WORK: never somewhere git would pick it up.
+    if git -C "$WORK" rev-parse --is-inside-work-tree >/dev/null 2>&1 &&
+        ! git -C "$WORK" check-ignore -q "$WORK/key"; then
+        die "WORK=$WORK is inside a git checkout and not ignored; the SSH key would be committable"
+    fi
+}
+
+# bin_for <binary name>: the local file for it, from YIPD / YIPD_MAIN / YIPD_NONW.
+bin_for() {
+    case "$1" in
+        yipd) echo "${YIPD:-}" ;;
+        yipd-main) echo "${YIPD_MAIN:-}" ;;
+        yipd-nonw) echo "${YIPD_NONW:-}" ;;
+        *) return 1 ;;
+    esac
+}
+
+bin_var() {
+    case "$1" in
+        yipd) echo YIPD ;;
+        yipd-main) echo YIPD_MAIN ;;
+        yipd-nonw) echo YIPD_NONW ;;
+    esac
+}
+
+# Every mode in MODES is known and has its binary.
+check_modes() {
+    local mode spec bin src
+    [ -n "${YIPD:-}" ] && [ -f "$YIPD" ] || die "set YIPD to the yipd binary under test"
+    for mode in $MODES; do
+        spec="$(mode_spec "$mode")" || die "unknown mode '$mode' in MODES"
+        bin="${spec%% *}"
+        src="$(bin_for "$bin")"
+        [ -n "$src" ] && [ -f "$src" ] || die "mode $mode needs $bin: set $(bin_var "$bin") to it, or drop $mode from MODES"
+    done
+}
+
+preflight() {
+    local t
+    for t in aws ssh scp python3 git; do
+        command -v "$t" >/dev/null || die "$t not found"
+    done
+    check_modes
+}
+
+# wait_all <pid...>: wait for each; any failure stops the run.
+wait_all() {
+    local pid rc=0
+    for pid in "$@"; do
+        wait "$pid" || rc=1
+    done
+    ((rc == 0)) || die "a step failed on one of the hosts (see above)"
+}
 
 load_env() {
     # shellcheck disable=SC1090
@@ -74,22 +150,34 @@ on() {
 NIC='$(ip -o route show default | awk "{print \$5; exit}")'
 
 up() {
+    # Torn down if interrupted or if aws-up.sh fails partway.
+    trap 'down; exit 130' INT TERM HUP
     bash "$WAN/aws-up.sh" --instance-type "$TYPE" --ssh-user root \
         --ami-a "$AMI_A" --ami-b "$AMI_B" --key-file "$KEY_FILE" \
-        --session-file "$SESSION_FILE" --env-file "$ENV_FILE"
+        --session-file "$SESSION_FILE" --env-file "$ENV_FILE" || {
+        down
+        die "aws-up.sh failed"
+    }
+    # Under `all`, its own traps stay.
+    [ -n "${IN_ALL:-}" ] || trap - INT TERM HUP
 }
 
+DOWN_DONE=""
 down() {
+    [ -z "$DOWN_DONE" ] || return 0
+    DOWN_DONE=1
     if [ -f "$SESSION_FILE" ]; then bash "$WAN/aws-down.sh" --session-file "$SESSION_FILE" || true; fi
     for r in "$AWS_REGION_A" "$AWS_REGION_B"; do
         echo "$r: $(aws ec2 describe-instances --region "$r" \
             --filters Name=instance-state-name,Values=pending,running,stopping,stopped,shutting-down \
-            --query 'length(Reservations[].Instances[])' --output text) instances left"
+            Name=tag:Project,Values=yip-wan-bench \
+            --query 'length(Reservations[].Instances[])' --output text) yip-wan-bench instances left"
     done
 }
 
 prep() {
     load_env
+    local pids=()
     for h in "$HOST_A" "$HOST_B"; do
         on "$h" "export DEBIAN_FRONTEND=noninteractive; apt-get -qq update >/dev/null;
             apt-get -qq install -y iperf3 dkms build-essential git ethtool python3 \"linux-headers-\$(uname -r)\" \
@@ -99,22 +187,20 @@ prep() {
             sysctl -qw net.ipv4.tcp_wmem='4096 65536 67108864' net.ipv4.tcp_rmem='4096 131072 67108864' \
                 net.core.rmem_max=67108864 net.core.wmem_max=67108864 net.core.netdev_max_backlog=5000;
             echo \"\$(hostname): \$(uname -r) \$(ethtool -i $NIC | sed -n 's/^\(driver\|version\): //p' | tr '\n' ' ')\"" &
+        pids+=($!)
     done
-    wait
+    wait_all "${pids[@]}"
 }
 
 bins() {
     load_env
+    check_modes
     local b src
     for h in "$HOST_A" "$HOST_B"; do
         on "$h" "pkill -x yipd; pkill -x yipd-main; pkill -x yipd-nonw; sleep 0.5;
             rm -f /usr/local/bin/yipd /usr/local/bin/yipd-main /usr/local/bin/yipd-nonw; true"
         for b in yipd yipd-main yipd-nonw; do
-            case "$b" in
-                yipd) src="${YIPD:?set YIPD to the yipd binary under test}" ;;
-                yipd-main) src="${YIPD_MAIN:-}" ;;
-                yipd-nonw) src="${YIPD_NONW:-}" ;;
-            esac
+            src="$(bin_for "$b")"
             [ -n "$src" ] || continue
             scp -q "${SSH[@]}" "$src" "root@$h:/usr/local/bin/$b"
         done
@@ -126,8 +212,9 @@ bins() {
 # Build and install amzn-drivers ENA via DKMS, then reboot.
 driver() {
     load_env
+    local pids=()
     for h in "$HOST_A" "$HOST_B"; do
-        on "$h" "set -e; cd /usr/src; rm -rf ena-$ENA_VER;
+        on "$h" "set -e; set -o pipefail; cd /usr/src; rm -rf ena-$ENA_VER;
             git -c advice.detachedHead=false clone -q --depth 1 --branch ena_linux_$ENA_VER https://github.com/amzn/amzn-drivers.git ena-$ENA_VER;
             cat > ena-$ENA_VER/dkms.conf <<EOF
 PACKAGE_NAME=\"ena\"
@@ -145,8 +232,9 @@ EOF
             dkms install -m ena -v $ENA_VER --force 2>&1 | tail -2
             update-initramfs -u >/dev/null 2>&1 || true
             modinfo ena | grep -E '^(filename|version):'" &
+        pids+=($!)
     done
-    wait
+    wait_all "${pids[@]}"
     for h in "$HOST_A" "$HOST_B"; do on "$h" 'systemctl reboot' || true; done
     sleep 60
     for h in "$HOST_A" "$HOST_B"; do
@@ -156,6 +244,10 @@ EOF
                 net.core.rmem_max=67108864 net.core.wmem_max=67108864 net.core.netdev_max_backlog=5000;
             echo \"\$(hostname): \$(uname -r); \$(ethtool -i $NIC | sed -n 's/^\(driver\|version\): //p' | tr '\n' ' ')\";
             ethtool -l $NIC | sed -n '/Current/,\$p' | grep -i combined"
+        # The loaded module must be the one just built: the mainline driver
+        # has no zero-copy, and every zero-copy row would measure copy mode.
+        v="$(on "$h" 'cat /sys/module/ena/version 2>/dev/null')" || v=""
+        [[ "$v" == "$ENA_VER"* ]] || die "$h runs ENA '${v:-none}' after the reboot, not $ENA_VER"
     done
 }
 
@@ -204,7 +296,8 @@ start_mode() {
     local mode="$1" ka kb bin driver ifn xmode shards mtu q env
     read -r bin driver ifn xmode shards mtu q env <<<"$(mode_spec "$mode")"
     [ "$env" = - ] && env=""
-    A "test -x /usr/local/bin/$bin" || { log "mode $mode needs /usr/local/bin/$bin (see bins)"; return 1; }
+    A "test -x /usr/local/bin/$bin" || die "mode $mode needs /usr/local/bin/$bin on A (see bins)"
+    B "test -x /usr/local/bin/$bin" || die "mode $mode needs /usr/local/bin/$bin on B (see bins)"
     for side in A B; do
         $side "pkill -x yipd; pkill -x yipd-main; pkill -x yipd-nonw; pkill -x iperf3; sleep 0.5;
             nic=$NIC;
@@ -258,6 +351,7 @@ throttled() { B "ethtool -S $NIC | awk '/bw_in_allowance_exceeded/{print \$2}'";
 
 bench() {
     load_env
+    check_modes
     mkdir -p "$OUT"
     local csv="$OUT/bench.csv" rep mode x1 x4 u t0 t1
     [ -f "$csv" ] || echo "rep,mode,test,mbps,yipd_cpu" >"$csv"
@@ -266,6 +360,13 @@ bench() {
             start_mode "$mode"
             A "grep -m1 'yipd: .*driver=' /var/log/yb.log" >"$OUT/startup-$mode-a.txt" || true
             B "grep -m1 'yipd: .*driver=' /var/log/yb.log" >"$OUT/startup-$mode-b.txt" || true
+            case "$mode" in
+                zc | zn | mz)
+                    grep -q 'sockets bound in zero-copy mode' "$OUT/startup-$mode-a.txt" &&
+                        grep -q 'sockets bound in zero-copy mode' "$OUT/startup-$mode-b.txt" ||
+                        die "rep $rep $mode: a startup line does not say zero-copy (see $OUT/startup-$mode-*.txt); not recording it"
+                    ;;
+            esac
             echo "$rep $mode A: $(A 'cut -d" " -f1-3 /proc/loadavg') B: $(B 'cut -d" " -f1-3 /proc/loadavg')" >>"$OUT/load.txt"
             t0="$(throttled)"
             x1="$(iperf -P 1)"
@@ -286,6 +387,7 @@ bench() {
 # Profile each mode under TCP x4: A's shard thread, and A and B system-wide.
 profile() {
     load_env
+    check_modes
     mkdir -p "$OUT/perf"
     for mode in $MODES; do
         start_mode "$mode"
@@ -310,7 +412,13 @@ profile() {
 
 # Median (range) per mode and test, in the PR's layout.
 table() {
-    python3 - "$OUT/bench.csv" <<'EOF'
+    local dir="$OUT"
+    # Without OUT, the newest results directory.
+    if [ -z "$OUT_GIVEN" ]; then
+        dir="$(find "$WORK" -mindepth 2 -maxdepth 2 -name bench.csv -printf '%h\n' | sort | tail -1)"
+        [ -n "$dir" ] || die "no bench.csv under $WORK"
+    fi
+    python3 - "$dir/bench.csv" <<'EOF'
 import csv, statistics, sys
 rows = {}
 for r in csv.DictReader(open(sys.argv[1])):
@@ -329,7 +437,10 @@ EOF
 }
 
 all() {
+    IN_ALL=1
+    preflight
     trap down EXIT
+    trap 'down; exit 130' INT TERM HUP
     up
     prep
     driver
@@ -338,6 +449,7 @@ all() {
     table | tee "$OUT/table.md"
 }
 
+check_config
 case "${1:-}" in
     up | prep | driver | bins | bench | profile | table | down | all) "$1" ;;
     *)
