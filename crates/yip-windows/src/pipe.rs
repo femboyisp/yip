@@ -11,12 +11,14 @@
 //!   connected one is handed out; [`connect`] retries on `ERROR_PIPE_BUSY`
 //!   for the moment in between.
 //! - [`PipeStream::client_identity`] reads who connected from the client's
-//!   token (by impersonating it just long enough to open it). A client
-//!   that opened the pipe without `SECURITY_SQOS_PRESENT` (dynamic
-//!   tracking, as .NET's `NamedPipeClientStream` does) can only be
-//!   impersonated once something has been read from it:
-//!   [`PipeStream::read_then_identify`] reads once, keeps the bytes for
-//!   the next reads, then identifies.
+//!   token (by impersonating it just long enough to open it). Clients
+//!   must open the pipe with `SECURITY_SQOS_PRESENT |
+//!   SECURITY_IDENTIFICATION` ([`CLIENT_SECURITY_QOS`]): static tracking,
+//!   so the token is the one the client opened the pipe with. One opened
+//!   without (dynamic tracking) is not identified at all
+//!   ([`needs_read_to_identify`]): its token would be whatever it
+//!   impersonates when it writes, an identification token it got from
+//!   someone else included.
 //!
 //! Handles are overlapped, so reads and writes can time out (a pending
 //! operation is cancelled and its result collected before returning, so no
@@ -25,7 +27,7 @@
 use std::io;
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::Arc;
 use std::time::Duration;
 
 use windows_sys::Win32::Foundation::{
@@ -37,7 +39,8 @@ use windows_sys::Win32::Security::Authorization::{
     ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
 };
 use windows_sys::Win32::Security::{
-    RevertToSelf, PSECURITY_DESCRIPTOR, SECURITY_ATTRIBUTES, TOKEN_QUERY,
+    GetTokenInformation, RevertToSelf, SecurityAnonymous, TokenImpersonationLevel,
+    PSECURITY_DESCRIPTOR, SECURITY_ATTRIBUTES, SECURITY_IMPERSONATION_LEVEL, TOKEN_QUERY,
 };
 use windows_sys::Win32::Storage::FileSystem::{
     ReadFile, WriteFile, FILE_FLAG_FIRST_PIPE_INSTANCE, FILE_FLAG_OVERLAPPED, PIPE_ACCESS_DUPLEX,
@@ -334,14 +337,11 @@ impl Drop for Impersonation {
     }
 }
 
-/// A connected control client. Clones share the pipe (and the bytes
-/// [`PipeStream::read_then_identify`] read ahead); each has its own events
-/// and timeouts.
+/// A connected control client. Clones share the pipe; each has its own
+/// events and timeouts.
 pub struct PipeStream {
     handle: Arc<OwnedHandle>,
     group: Option<Arc<crate::sid::Sid>>,
-    /// Bytes already read from the pipe, handed out before any new read.
-    ahead: Arc<Mutex<Vec<u8>>>,
     read_event: OwnedHandle,
     write_event: OwnedHandle,
     /// Milliseconds, 0 for none.
@@ -372,7 +372,6 @@ impl PipeStream {
         Ok(Self {
             handle: Arc::new(handle),
             group,
-            ahead: Arc::default(),
             read_event: new_event()?,
             write_event: new_event()?,
             read_timeout: AtomicU64::new(0),
@@ -385,7 +384,6 @@ impl PipeStream {
         Ok(Self {
             handle: self.handle.clone(),
             group: self.group.clone(),
-            ahead: self.ahead.clone(),
             read_event: new_event()?,
             write_event: new_event()?,
             read_timeout: AtomicU64::new(self.read_timeout.load(Ordering::Relaxed)),
@@ -432,6 +430,14 @@ impl PipeStream {
             // SAFETY: a fresh handle nobody else owns.
             unsafe { OwnedHandle::from_raw_handle(token) }
         };
+        // Defence in depth: an anonymous token says nothing about who the
+        // client is (opening one normally fails already).
+        if impersonation_level(token.as_raw_handle())? == SecurityAnonymous {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "the client connected anonymously",
+            ));
+        }
         let facts = crate::sid::token_facts(token.as_raw_handle(), self.group.as_deref())?;
         Ok(ClientIdentity {
             pid,
@@ -440,38 +446,6 @@ impl PipeStream {
             admin: facts.admin,
             member: facts.member,
         })
-    }
-
-    /// [`client_identity`](Self::client_identity) for a client that can
-    /// only be impersonated once data has been read (see
-    /// [`needs_read_to_identify`]): one read of up to `max` bytes, waiting
-    /// at most `timeout`, then the identity. The bytes read are kept and
-    /// returned by the next reads, on this stream or a clone. A client
-    /// that sends nothing in time, or closes, gets an error.
-    pub fn read_then_identify(
-        &mut self,
-        timeout: Duration,
-        max: usize,
-    ) -> io::Result<ClientIdentity> {
-        let mut buf = vec![0u8; max.max(1)];
-        let before = self
-            .read_timeout
-            .swap(to_ms(Some(timeout)), Ordering::Relaxed);
-        let read = io::Read::read(self, &mut buf);
-        self.read_timeout.store(before, Ordering::Relaxed);
-        let n = read?;
-        if n == 0 {
-            return Err(io::Error::new(
-                io::ErrorKind::UnexpectedEof,
-                "the client closed before sending anything",
-            ));
-        }
-        buf.truncate(n);
-        self.ahead
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .extend_from_slice(&buf);
-        self.client_identity()
     }
 
     fn result(outcome: Outcome) -> io::Result<usize> {
@@ -483,19 +457,42 @@ impl PipeStream {
     }
 }
 
-/// Whether [`PipeStream::client_identity`] failed only because nothing has
-/// been read from the client yet (`ERROR_CANNOT_IMPERSONATE`): see
-/// [`PipeStream::read_then_identify`].
+/// Whether [`PipeStream::client_identity`] failed because the client
+/// opened the pipe without `SECURITY_SQOS_PRESENT` (dynamic tracking:
+/// `ERROR_CANNOT_IMPERSONATE` until something is read). Such a client is
+/// refused, never identified after a read: with dynamic tracking its
+/// token is whatever it impersonates when it writes, which could be an
+/// identification token it got from an administrator.
 pub fn needs_read_to_identify(e: &io::Error) -> bool {
     e.raw_os_error() == i32::try_from(ERROR_CANNOT_IMPERSONATE).ok()
 }
 
-/// Moves what fits of `ahead` to the front of `buf`; how many bytes.
-fn take_ahead(ahead: &mut Vec<u8>, buf: &mut [u8]) -> usize {
-    let n = ahead.len().min(buf.len());
-    buf[..n].copy_from_slice(&ahead[..n]);
-    ahead.drain(..n);
-    n
+/// What a client that must reopen the pipe with [`CLIENT_SECURITY_QOS`]
+/// is told.
+pub const SQOS_REQUIRED: &str = "open the control pipe with \
+    SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION (static tracking); \
+    clients without them cannot be identified";
+
+/// The impersonation level of the impersonation token `token`.
+fn impersonation_level(token: HANDLE) -> io::Result<SECURITY_IMPERSONATION_LEVEL> {
+    let mut level: SECURITY_IMPERSONATION_LEVEL = SecurityAnonymous;
+    let mut len = 0u32;
+    let size = u32::try_from(std::mem::size_of::<SECURITY_IMPERSONATION_LEVEL>()).unwrap_or(0);
+    // SAFETY: `level` is `size` writable bytes, which is what this class
+    // returns.
+    let ok = unsafe {
+        GetTokenInformation(
+            token,
+            TokenImpersonationLevel,
+            (&raw mut level).cast(),
+            size,
+            &raw mut len,
+        )
+    };
+    if ok == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(level)
 }
 
 fn is_disconnect(e: &io::Error) -> bool {
@@ -511,12 +508,6 @@ fn is_disconnect(e: &io::Error) -> bool {
 
 impl io::Read for PipeStream {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        {
-            let mut ahead = self.ahead.lock().unwrap_or_else(PoisonError::into_inner);
-            if !ahead.is_empty() {
-                return Ok(take_ahead(&mut ahead, buf));
-            }
-        }
         let h = self.handle.as_raw_handle();
         let len = u32::try_from(buf.len()).unwrap_or(u32::MAX);
         let ptr = buf.as_mut_ptr();
@@ -661,18 +652,6 @@ fn pipe_server(handle: HANDLE) -> PipeServer {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn bytes_read_ahead_come_out_first_and_in_order() {
-        let mut ahead = b"hello".to_vec();
-        let mut buf = [0u8; 3];
-        assert_eq!(take_ahead(&mut ahead, &mut buf), 3);
-        assert_eq!(&buf, b"hel");
-        assert_eq!(take_ahead(&mut ahead, &mut buf), 2);
-        assert_eq!(&buf[..2], b"lo");
-        assert!(ahead.is_empty());
-        assert_eq!(take_ahead(&mut ahead, &mut buf), 0);
-    }
 
     #[test]
     fn timeouts_round_trip() {

@@ -206,7 +206,11 @@ jobs:
             if ($status -notmatch 'data plane') { throw "status: $status" }
             $env:YIP_DAEMON_SID = $null
             # And a plain .NET client, as yip-client would be: the hello.
-            $pipe = New-Object System.IO.Pipes.NamedPipeClientStream('.', 'yipd', 'InOut')
+            # With an impersonation level .NET sets SECURITY_SQOS_PRESENT,
+            # which the server requires (static tracking).
+            $pipe = New-Object System.IO.Pipes.NamedPipeClientStream('.', 'yipd',
+              [System.IO.Pipes.PipeDirection]::InOut, [System.IO.Pipes.PipeOptions]::None,
+              [System.Security.Principal.TokenImpersonationLevel]::Identification)
             $pipe.Connect(30000)
             $w = New-Object System.IO.StreamWriter($pipe); $w.AutoFlush = $true
             $r = New-Object System.IO.StreamReader($pipe)

@@ -12,19 +12,20 @@
 //! and role checks happen before that, on the connection's own thread.
 
 use std::path::Path;
-use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::{channel, RecvTimeoutError, Sender};
 use std::sync::Arc;
 use std::thread;
 use std::time::Duration;
 
-use yip_windows::pipe::{needs_read_to_identify, ClientIdentity, PipeListener, PipeStream};
+use yip_windows::pipe::{
+    needs_read_to_identify, ClientIdentity, PipeListener, PipeStream, SQOS_REQUIRED,
+};
 
 use super::pipe_roles::{slot_key, PipePeer, PipeRoles};
 use super::{
     busy_response, command_name, handle_client, no_role_response, send_response, ClientSlot,
     ControlHandle, ControlRequest, ControlResponse, ControlStream, ErrorCode, Grant, MetricsSlot,
-    SocketAccess, CLIENT_TIMEOUT, MAX_REQUEST_LINE_BYTES,
+    SocketAccess, CLIENT_TIMEOUT,
 };
 use crate::config::ControlRolesSpec;
 
@@ -208,29 +209,6 @@ pub(super) fn no_dataplane(cmd: &super::ControlCmd) -> ControlResponse {
 const ACCEPT_BACKOFF_MIN: Duration = Duration::from_millis(50);
 const ACCEPT_BACKOFF_MAX: Duration = Duration::from_secs(5);
 
-/// The most connections at once that are waiting to be identified (see
-/// [`yip_windows::pipe::PipeStream::read_then_identify`]): each holds a
-/// pipe instance and a thread for up to [`CLIENT_TIMEOUT`] before it has
-/// any role or [`ClientSlot`], so they get a small cap of their own.
-const MAX_UNIDENTIFIED: usize = 4;
-
-/// Counts a connection waiting to be identified while it lives.
-struct Unidentified(Arc<AtomicUsize>);
-
-impl Unidentified {
-    fn take(count: &Arc<AtomicUsize>) -> Option<Self> {
-        let this = Self(count.clone());
-        // Over the cap: dropping `this` gives the place back.
-        (count.fetch_add(1, Ordering::AcqRel) < MAX_UNIDENTIFIED).then_some(this)
-    }
-}
-
-impl Drop for Unidentified {
-    fn drop(&mut self) {
-        self.0.fetch_sub(1, Ordering::AcqRel);
-    }
-}
-
 fn run_pipe_listener(
     mut listener: PipeListener,
     req_tx: Sender<ControlRequest>,
@@ -238,7 +216,7 @@ fn run_pipe_listener(
     metrics: MetricsSlot,
 ) {
     let mut backoff = ACCEPT_BACKOFF_MIN;
-    let unidentified = Arc::new(AtomicUsize::new(0));
+    let mut warned_sqos = false;
     loop {
         // A failure here is the OS short of something (a handle, memory):
         // wait and go on, as giving up would leave the daemon unreachable.
@@ -256,37 +234,18 @@ fn run_pipe_listener(
         };
         let _ = stream.set_write_timeout(Some(CLIENT_TIMEOUT));
         match stream.client_identity() {
-            // A client without SECURITY_SQOS_PRESENT (.NET's
-            // NamedPipeClientStream, say) is identified only once it has
-            // sent something: wait for that on a thread of its own, so a
-            // silent client does not hold up the next accept.
+            // Opened without SECURITY_SQOS_PRESENT (dynamic tracking): its
+            // token would be whatever it impersonates when it writes, so it
+            // is never identified; it is told how to open the pipe.
             Err(e) if needs_read_to_identify(&e) => {
-                let Some(waiting) = Unidentified::take(&unidentified) else {
+                if !warned_sqos {
+                    warned_sqos = true;
                     eprintln!(
-                        "yipd: control: refused a client: {MAX_UNIDENTIFIED} others are still to send their first request"
+                        "yipd: control: refused a client that opened the pipe without SECURITY_SQOS_PRESENT (logged once)"
                     );
-                    let mut writer = stream;
-                    let _ = send_response(&mut writer, &busy_response());
-                    continue;
-                };
-                let roles = roles.clone();
-                let tx = req_tx.clone();
-                let metrics = metrics.clone();
-                let spawned = thread::Builder::new()
-                    .name("yipd-control-identify".into())
-                    .spawn(move || {
-                        let mut stream = stream;
-                        let identity =
-                            stream.read_then_identify(CLIENT_TIMEOUT, MAX_REQUEST_LINE_BYTES);
-                        drop(waiting);
-                        if let Some((stream, grant, slot)) = admit(stream, &identity, &roles) {
-                            let _slot = slot;
-                            handle_client(stream, tx, grant, metrics);
-                        }
-                    });
-                if let Err(e) = spawned {
-                    eprintln!("yipd: control: cannot start a client thread: {e}");
                 }
+                let mut writer = stream;
+                let _ = send_response(&mut writer, &sqos_required_response());
             }
             identity => {
                 let Some((stream, grant, slot)) = admit(stream, &identity, &roles) else {
@@ -308,6 +267,12 @@ fn run_pipe_listener(
     }
 }
 
+/// The answer to a client that opened the pipe without
+/// `SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION`.
+fn sqos_required_response() -> ControlResponse {
+    ControlResponse::err_with(ErrorCode::Forbidden, SQOS_REQUIRED)
+}
+
 /// The role and client slot for the client `identity` says this is, or
 /// `None` once it has been told why not.
 fn admit(
@@ -325,7 +290,7 @@ fn admit(
                 "yipd: control: refused pid {} ({}): no control role",
                 id.pid, id.user_sid
             ),
-            Err(e) => eprintln!("yipd: control: refused a client who cannot be identified: {e}"),
+            Err(e) => eprintln!("yipd: control: refused a client whose token cannot be read: {e}"),
         }
         let mut writer = stream;
         let _ = send_response(&mut writer, &no_role_response());
