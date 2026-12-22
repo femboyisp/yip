@@ -272,9 +272,8 @@ Two things wait until step 2 is done:
   real credential). Such a node logs the refusal and, once its certificate
   expires, needs a bootstrap token.
 
-**Bootstrap tokens after 0.3.0** carry the time they were issued, which
-becomes the lease time of the node's address, and are signed in a new format.
-A token made by an older `yip-ca issue-token` is refused: issue a new one with
-the upgraded `yip-ca`, and upgrade the CA (coordinator and signers) and any
-node that enrols with a token together. Certificates already issued, and
-their renewals, are unaffected.
+**Tokens from a pre-release build.** A bootstrap token records when it was
+issued, which becomes the lease time of the node's address. A token made by
+an earlier development build of `yip-ca issue-token` (from `main` before
+0.3.0; no released version issued tokens) lacks it and is refused: issue a
+new one. Certificates already issued, and their renewals, are unaffected.
