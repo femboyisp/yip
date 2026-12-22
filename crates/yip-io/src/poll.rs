@@ -141,6 +141,13 @@ pub struct EgressDatagram {
     pub fate: u16,
     pub dst: SocketAddr,
     pub bytes: Vec<u8>,
+    /// Send this one datagram with DF clear, so the kernel and routers may
+    /// fragment it (#538). For control-plane datagrams whose size yip cannot
+    /// cut (handshake flights, gossip records, rendezvous registrations):
+    /// the data sockets otherwise never fragment
+    /// ([`crate::set_no_fragment`]). Data and MTU probes keep it `false`.
+    /// Sent one by one, outside any batch.
+    pub df_clear: bool,
 }
 
 impl AsRef<[u8]> for EgressDatagram {
@@ -279,9 +286,11 @@ fn copy_egress(
             fate: s.fate,
             dst: s.dst,
             bytes: Vec::with_capacity(crate::MAX_WIRE_DATAGRAM),
+            df_clear: s.df_clear,
         });
         slot.fate = s.fate;
         slot.dst = s.dst;
+        slot.df_clear = s.df_clear;
         slot.bytes.clear();
         slot.bytes.extend_from_slice(&s.bytes);
         tx.push(slot);
@@ -628,6 +637,9 @@ pub fn flush_tx(
     tx: &mut Vec<EgressDatagram>,
     gso: &mut GsoScratch,
 ) -> io::Result<()> {
+    if crate::local_mtu::any_df_clear() || tx.iter().any(|dg| dg.df_clear) {
+        send_df_clear_datagrams(udp_fd, tx);
+    }
     if tx.is_empty() {
         return Ok(());
     }
@@ -685,6 +697,23 @@ pub fn flush_tx(
     }
 
     outcome
+}
+
+/// Send, one by one with DF clear, the datagrams of `tx` that ask for it
+/// ([`EgressDatagram::df_clear`]) or go to destinations held with
+/// [`crate::local_mtu::hold_df_clear`], and take them out of `tx` (#538).
+/// They go before the rest of `tx`. Rare: control-plane datagrams yip
+/// cannot cut, and peers behind a path narrower than yip's smallest datagram.
+fn send_df_clear_datagrams(udp_fd: RawFd, tx: &mut Vec<EgressDatagram>) {
+    tx.retain(|dg| {
+        if !dg.df_clear && !crate::local_mtu::is_df_clear(dg.dst) {
+            return true;
+        }
+        if let Err(e) = crate::local_mtu::send_df_clear(udp_fd, &dg.bytes, dg.dst) {
+            eprintln!("poll: DF-clear send to {} dropped: {e}", dg.dst);
+        }
+        false
+    });
 }
 
 /// Write one packet to the TUN device.
@@ -770,6 +799,13 @@ pub fn send_mmsg(
         if matches!(raw, libc::EWOULDBLOCK | libc::EAGAIN | libc::ENOBUFS) {
             return Ok(0);
         }
+        // The first datagram is larger than the interface MTU, and the socket
+        // does not fragment (`set_no_fragment`): drop it like a lost datagram
+        // and go on with the rest.
+        if raw == libc::EMSGSIZE {
+            crate::local_mtu::note_too_big(datagrams[0].dst);
+            return Ok(1);
+        }
         return Err(e);
     }
     Ok(usize::try_from(ret).expect("non-negative sendmmsg return fits usize"))
@@ -829,6 +865,15 @@ pub fn send_mmsg_indexed(
         if matches!(raw, libc::EWOULDBLOCK | libc::EAGAIN | libc::ENOBUFS) {
             return Ok(0);
         }
+        // The first datagram is larger than the interface MTU, and the socket
+        // does not fragment (`set_no_fragment`): drop it like a lost datagram
+        // and go on with the rest.
+        if raw == libc::EMSGSIZE {
+            if let Some(&first) = indices.first() {
+                crate::local_mtu::note_too_big(tx[first].dst);
+            }
+            return Ok(1);
+        }
         return Err(e);
     }
     Ok(usize::try_from(ret).expect("non-negative sendmmsg return fits usize"))
@@ -841,8 +886,9 @@ enum GsoSend {
     /// Accepted, or dropped by a momentarily full send buffer (acceptable
     /// single-burst loss, as in `send_mmsg`).
     Done,
-    /// Segments exceed the path MTU: this run must be sent plain, so that IP can
-    /// fragment it.
+    /// Segments exceed the interface MTU: this run is sent plain, where each
+    /// datagram too large to go is dropped on its own (or fragmented, on a
+    /// socket that allows it).
     TooBig,
     /// The socket or path cannot do GSO.
     Unsupported,
@@ -1356,6 +1402,8 @@ mod tests {
         // Two connected loopback sockets.
         let a = UdpSocket::bind("127.0.0.1:0").unwrap();
         let b = UdpSocket::bind("127.0.0.1:0").unwrap();
+        b.set_read_timeout(Some(std::time::Duration::from_secs(5)))
+            .unwrap();
         a.connect(b.local_addr().unwrap()).unwrap();
         b.connect(a.local_addr().unwrap()).unwrap();
 
@@ -1404,6 +1452,8 @@ mod tests {
     fn drain_udp_drains_multiple_datagrams() {
         let a = UdpSocket::bind("127.0.0.1:0").unwrap();
         let b = UdpSocket::bind("127.0.0.1:0").unwrap();
+        b.set_read_timeout(Some(std::time::Duration::from_secs(5)))
+            .unwrap();
         a.connect(b.local_addr().unwrap()).unwrap();
         b.connect(a.local_addr().unwrap()).unwrap();
         set_nonblocking(b.as_raw_fd()).unwrap();
@@ -1481,6 +1531,7 @@ mod tests {
                 fate: 0,
                 dst: src,
                 bytes: self.reply.clone(),
+                df_clear: false,
             });
             DispatchOut::None
         }
@@ -1499,6 +1550,8 @@ mod tests {
         // Two connected loopback sockets: a ↔ b.
         let a = UdpSocket::bind("127.0.0.1:0").unwrap();
         let b = UdpSocket::bind("127.0.0.1:0").unwrap();
+        b.set_read_timeout(Some(std::time::Duration::from_secs(5)))
+            .unwrap();
         a.connect(b.local_addr().unwrap()).unwrap();
         b.connect(a.local_addr().unwrap()).unwrap();
 
@@ -1567,22 +1620,27 @@ mod tests {
                 fate: 0,
                 dst: dst_a,
                 bytes: b"to-a-1".to_vec(),
+                df_clear: false,
             },
             EgressDatagram {
                 fate: 0,
                 dst: dst_b,
                 bytes: b"to-b".to_vec(),
+                df_clear: false,
             },
             EgressDatagram {
                 fate: 0,
                 dst: dst_a,
                 bytes: b"to-a-2".to_vec(),
+                df_clear: false,
             },
         ];
         let mut arena = MmsgBatchArena::new_boxed();
         let mut sent = 0;
         while sent < batch.len() {
-            sent += send_mmsg(tx.as_raw_fd(), &batch[sent..], &mut arena).unwrap();
+            let n = send_mmsg(tx.as_raw_fd(), &batch[sent..], &mut arena).unwrap();
+            assert!(n > 0, "send_mmsg made no progress");
+            sent += n;
         }
         assert_eq!(sent, 3);
 
@@ -1601,6 +1659,8 @@ mod tests {
     fn recv_mmsg_returns_bytes_and_source_per_datagram() {
         use std::net::UdpSocket;
         let rx = UdpSocket::bind("127.0.0.1:0").unwrap();
+        rx.set_read_timeout(Some(std::time::Duration::from_secs(5)))
+            .unwrap();
         let tx = UdpSocket::bind("127.0.0.1:0").unwrap();
         let rx_addr = rx.local_addr().unwrap();
         let tx_addr = tx.local_addr().unwrap();
@@ -1625,6 +1685,8 @@ mod tests {
     fn recv_mmsg_returns_zero_when_nothing_queued() {
         use std::net::UdpSocket;
         let rx = UdpSocket::bind("127.0.0.1:0").unwrap();
+        rx.set_read_timeout(Some(std::time::Duration::from_secs(5)))
+            .unwrap();
         let mut bufs = [[0u8; MAX_WIRE_DATAGRAM]; 4];
         let mut lens = [0usize; 4];
         let mut srcs = [std::net::SocketAddr::from(([0, 0, 0, 0], 0)); 4];
@@ -1648,16 +1710,19 @@ mod tests {
                 fate: 1,
                 dst: rx_addr,
                 bytes: vec![0xAA; 1000],
+                df_clear: false,
             },
             EgressDatagram {
                 fate: 2,
                 dst: rx_addr,
                 bytes: vec![0xBB; 1000],
+                df_clear: false,
             },
             EgressDatagram {
                 fate: 3,
                 dst: rx_addr,
                 bytes: vec![0xCC; 1000],
+                df_clear: false,
             },
         ];
         let mut payload = Vec::new();
@@ -1691,6 +1756,7 @@ mod tests {
                 fate: f,
                 dst: rx_addr,
                 bytes: vec![f as u8; 1000],
+                df_clear: false,
             })
             .collect();
         let mut gso = GsoScratch::new();
@@ -1730,6 +1796,7 @@ mod tests {
                 fate: 0,
                 dst,
                 bytes: vec![1; 32],
+                df_clear: false,
             }));
             DispatchOut::None
         }
@@ -1836,6 +1903,7 @@ mod tests {
                     fate: 0,
                     dst,
                     bytes: vec![7; len],
+                    df_clear: false,
                 };
                 3
             ];
@@ -1869,21 +1937,26 @@ mod tests {
                 fate: 1,
                 dst,
                 bytes: b"batch-1-msg-1".to_vec(),
+                df_clear: false,
             },
             EgressDatagram {
                 fate: 2,
                 dst,
                 bytes: b"batch-1-msg-2-extended".to_vec(),
+                df_clear: false,
             },
             EgressDatagram {
                 fate: 3,
                 dst,
                 bytes: b"batch-1-msg-3".to_vec(),
+                df_clear: false,
             },
         ];
         let mut sent = 0;
         while sent < burst1.len() {
-            sent += send_mmsg(tx.as_raw_fd(), &burst1[sent..], &mut arena).unwrap();
+            let n = send_mmsg(tx.as_raw_fd(), &burst1[sent..], &mut arena).unwrap();
+            assert!(n > 0, "send_mmsg made no progress");
+            sent += n;
         }
         assert_eq!(sent, 3);
 
@@ -1903,6 +1976,7 @@ mod tests {
             fate: 4,
             dst,
             bytes: b"batch-2-single".to_vec(),
+            df_clear: false,
         }];
         let n2 = send_mmsg(tx.as_raw_fd(), &burst2, &mut arena).unwrap();
         assert_eq!(n2, 1);
@@ -1919,11 +1993,14 @@ mod tests {
                 fate: i as u16,
                 dst,
                 bytes: format!("batch-3-item-{}", i).into_bytes(),
+                df_clear: false,
             })
             .collect();
         let mut sent = 0;
         while sent < burst3.len() {
-            sent += send_mmsg(tx.as_raw_fd(), &burst3[sent..], &mut arena).unwrap();
+            let n = send_mmsg(tx.as_raw_fd(), &burst3[sent..], &mut arena).unwrap();
+            assert!(n > 0, "send_mmsg made no progress");
+            sent += n;
         }
         assert_eq!(sent, 8);
 
@@ -1937,6 +2014,8 @@ mod tests {
     fn recv_mmsg_with_reused_arena_repeated_bursts_and_partial_batches() {
         use std::net::UdpSocket;
         let rx = UdpSocket::bind("127.0.0.1:0").unwrap();
+        rx.set_read_timeout(Some(std::time::Duration::from_secs(5)))
+            .unwrap();
         let tx = UdpSocket::bind("127.0.0.1:0").unwrap();
         let rx_addr = rx.local_addr().unwrap();
         let tx_addr = tx.local_addr().unwrap();
@@ -2013,11 +2092,13 @@ mod tests {
                 fate: 0,
                 dst,
                 bytes: b"test1".to_vec(),
+                df_clear: false,
             },
             EgressDatagram {
                 fate: 0,
                 dst,
                 bytes: b"test2".to_vec(),
+                df_clear: false,
             },
         ];
 
@@ -2043,6 +2124,8 @@ mod tests {
         use std::net::UdpSocket;
         let mut arena = MmsgBatchArena::new_boxed();
         let rx = UdpSocket::bind("127.0.0.1:0").unwrap();
+        rx.set_read_timeout(Some(std::time::Duration::from_secs(5)))
+            .unwrap();
         let rx_addr = rx.local_addr().unwrap();
         let tx = UdpSocket::bind("127.0.0.1:0").unwrap();
 
@@ -2051,21 +2134,25 @@ mod tests {
                 fate: 0,
                 dst: rx_addr,
                 bytes: b"zero".to_vec(),
+                df_clear: false,
             },
             EgressDatagram {
                 fate: 0,
                 dst: rx_addr,
                 bytes: b"one".to_vec(),
+                df_clear: false,
             },
             EgressDatagram {
                 fate: 0,
                 dst: rx_addr,
                 bytes: b"two".to_vec(),
+                df_clear: false,
             },
             EgressDatagram {
                 fate: 0,
                 dst: rx_addr,
                 bytes: b"three".to_vec(),
+                df_clear: false,
             },
         ];
 
@@ -2090,6 +2177,8 @@ mod tests {
         use std::net::UdpSocket;
         let mut arena = MmsgBatchArena::new_boxed();
         let rx = UdpSocket::bind("127.0.0.1:0").unwrap();
+        rx.set_read_timeout(Some(std::time::Duration::from_secs(5)))
+            .unwrap();
         let rx_addr = rx.local_addr().unwrap();
         let tx = UdpSocket::bind("127.0.0.1:0").unwrap();
 
@@ -2098,16 +2187,19 @@ mod tests {
                 fate: 0,
                 dst: rx_addr,
                 bytes: b"alpha".to_vec(),
+                df_clear: false,
             },
             EgressDatagram {
                 fate: 0,
                 dst: rx_addr,
                 bytes: b"beta".to_vec(),
+                df_clear: false,
             },
             EgressDatagram {
                 fate: 0,
                 dst: rx_addr,
                 bytes: b"gamma".to_vec(),
+                df_clear: false,
             },
         ];
 
@@ -2121,6 +2213,165 @@ mod tests {
         assert_eq!(&buf[..len2], b"gamma");
     }
 
+    /// A datagram the kernel refuses as too large (`EMSGSIZE`: past the
+    /// interface MTU on a socket that does not fragment, or past 65507 bytes as
+    /// here) is dropped on its own; the rest of the batch still goes (#536).
+    #[test]
+    fn flush_tx_drops_a_too_large_datagram_and_sends_the_rest() {
+        for gso_on in [false, true] {
+            let rx = UdpSocket::bind("127.0.0.1:0").unwrap();
+            rx.set_read_timeout(Some(std::time::Duration::from_secs(2)))
+                .unwrap();
+            let dst = rx.local_addr().unwrap();
+            let sock = UdpSocket::bind("127.0.0.1:0").unwrap();
+            crate::set_no_fragment(&sock).unwrap();
+            let mut gso = GsoScratch::new();
+            gso.enabled = gso_on;
+            let dg = |fate, bytes: Vec<u8>| EgressDatagram {
+                fate,
+                dst,
+                bytes,
+                df_clear: false,
+            };
+            let mut tx = vec![
+                dg(0, vec![1; 1200]),
+                dg(0, vec![2; 65_508]),
+                dg(0, vec![3; 1200]),
+                dg(0, vec![4; 1200]),
+            ];
+            flush_tx(sock.as_raw_fd(), &mut tx, &mut gso).expect("flush_tx");
+            let mut got = Vec::new();
+            let mut buf = vec![0u8; 70_000];
+            for _ in 0..3 {
+                let (n, _) = rx.recv_from(&mut buf).expect("datagram");
+                got.push((buf[0], n));
+            }
+            got.sort_unstable();
+            assert_eq!(got, [(1, 1200), (3, 1200), (4, 1200)], "gso {gso_on}");
+        }
+    }
+
+    /// DF-clear datagrams, flagged or to a held destination, go first and
+    /// one by one; the rest keep their order and batching.
+    #[test]
+    fn flush_tx_sends_df_clear_datagrams_first() {
+        let _serial = crate::local_mtu::DF_CLEAR_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let rx = UdpSocket::bind("127.0.0.1:0").unwrap();
+        rx.set_read_timeout(Some(std::time::Duration::from_secs(2)))
+            .unwrap();
+        let held = UdpSocket::bind("127.0.0.1:0").unwrap();
+        held.set_read_timeout(Some(std::time::Duration::from_secs(2)))
+            .unwrap();
+        let sock = UdpSocket::bind("127.0.0.1:0").unwrap();
+        crate::set_no_fragment(&sock).unwrap();
+        let dg = |b: u8, dst, df_clear| EgressDatagram {
+            fate: u16::from(b),
+            dst,
+            bytes: vec![b; 200],
+            df_clear,
+        };
+        let to = rx.local_addr().unwrap();
+        for gso_on in [false, true] {
+            let mut gso = GsoScratch::new();
+            gso.enabled = gso_on;
+            let mut tx = vec![dg(1, to, false), dg(2, to, false), dg(3, to, true)];
+            flush_tx(sock.as_raw_fd(), &mut tx, &mut gso).unwrap();
+            let mut buf = [0u8; 512];
+            let got: Vec<u8> = (0..3)
+                .map(|_| {
+                    rx.recv(&mut buf).unwrap();
+                    buf[0]
+                })
+                .collect();
+            assert_eq!(got, [3, 1, 2], "gso {gso_on}");
+            assert!(crate::is_no_fragment(&sock).unwrap());
+        }
+        // A held destination: everything to it goes DF-clear, first.
+        let held_to = held.local_addr().unwrap();
+        crate::local_mtu::hold_df_clear(held_to);
+        let mut gso = GsoScratch::new();
+        let mut tx = vec![dg(4, to, false), dg(5, held_to, false)];
+        flush_tx(sock.as_raw_fd(), &mut tx, &mut gso).unwrap();
+        crate::local_mtu::release_df_clear(held_to);
+        let mut buf = [0u8; 512];
+        held.recv(&mut buf).unwrap();
+        assert_eq!(buf[0], 5);
+        rx.recv(&mut buf).unwrap();
+        assert_eq!(buf[0], 4);
+    }
+
+    /// A GSO run whose segments are larger than the interface MTU, on a
+    /// socket that does not fragment, is refused with `EMSGSIZE` (checked on
+    /// Linux 6.18), not `EINVAL`: the run goes plain, each too-large datagram
+    /// is dropped, and GSO stays on for the next batch (#538).
+    ///
+    /// Needs a 1500-byte interface: the test re-runs itself in a fresh user
+    /// and network namespace (`unshare -rn`) with `lo` at MTU 1500, and skips
+    /// where that is not allowed.
+    #[test]
+    fn gso_run_above_the_interface_mtu_keeps_gso_enabled() {
+        const CHILD: &str = "YIP_IO_GSO_MTU_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let exe = std::env::current_exe().expect("test binary");
+            let script = format!(
+                "ip link set lo mtu 1500 up || exit 77; exec '{}' --exact \
+                 poll::tests::gso_run_above_the_interface_mtu_keeps_gso_enabled \
+                 --nocapture --test-threads=1",
+                exe.display()
+            );
+            let status = std::process::Command::new("unshare")
+                .args(["-rn", "sh", "-c", &script])
+                .env(CHILD, "1")
+                .status();
+            match status {
+                Ok(s) if s.success() => {}
+                Ok(s) if s.code() == Some(77) => {
+                    eprintln!("skipped: cannot set the lo MTU in a namespace");
+                }
+                // libtest exits 101 when a test fails.
+                Ok(s) if s.code() == Some(101) => panic!("child run failed: {s}"),
+                Ok(s) => eprintln!("skipped: unshare -rn not allowed here ({s})"),
+                Err(e) => eprintln!("skipped: no unshare ({e})"),
+            }
+            return;
+        }
+        let rx = UdpSocket::bind("127.0.0.1:0").unwrap();
+        rx.set_read_timeout(Some(std::time::Duration::from_millis(500)))
+            .unwrap();
+        let dst = rx.local_addr().unwrap();
+        let sock = UdpSocket::bind("127.0.0.1:0").unwrap();
+        crate::set_no_fragment(&sock).unwrap();
+        let mut gso = GsoScratch::new();
+        assert!(gso.enabled);
+        // Distinct fates, so the three form one GSO run.
+        let dg = |b: u8, len: usize| EgressDatagram {
+            fate: u16::from(b),
+            dst,
+            bytes: vec![b; len],
+            df_clear: false,
+        };
+        let mut tx = vec![dg(1, 1600), dg(2, 1600), dg(3, 1600)];
+        crate::gso::partition_fate_safe(&tx, MAX_DATAGRAM_BATCH, &mut gso.runs);
+        assert_eq!(gso.runs.len(), 1, "one GSO run");
+        flush_tx(sock.as_raw_fd(), &mut tx, &mut gso).expect("flush_tx");
+        assert!(gso.enabled, "GSO stays on after an over-MTU run");
+        let mut buf = vec![0u8; 4096];
+        assert!(rx.recv_from(&mut buf).is_err(), "nothing over the MTU goes");
+        // GSO still carries runs that fit.
+        let mut tx = vec![dg(4, 1400), dg(5, 1400), dg(6, 1400)];
+        flush_tx(sock.as_raw_fd(), &mut tx, &mut gso).expect("flush_tx");
+        assert!(gso.enabled, "GSO stays on for segments that fit");
+        let mut got = Vec::new();
+        for _ in 0..3 {
+            let (n, _) = rx.recv_from(&mut buf).expect("datagram");
+            got.push((buf[0], n));
+        }
+        got.sort_unstable();
+        assert_eq!(got, [(4, 1400), (5, 1400), (6, 1400)]);
+    }
+
     #[test]
     fn flush_tx_when_gso_disabled_skips_gso_partitioning() {
         let mut gso = GsoScratch::new();
@@ -2132,11 +2383,13 @@ mod tests {
                 fate: 0,
                 dst,
                 bytes: vec![1, 2, 3],
+                df_clear: false,
             },
             EgressDatagram {
                 fate: 1,
                 dst,
                 bytes: vec![4, 5, 6],
+                df_clear: false,
             },
         ];
         flush_tx(sock.as_raw_fd(), &mut tx, &mut gso).unwrap();
@@ -2254,6 +2507,7 @@ mod tests {
                         fate: 0,
                         dst: SocketAddr::from(([127, 0, 0, 1], 1234)),
                         bytes: vec![1, 2, 3],
+                        df_clear: false,
                     });
                 }
             }
@@ -2263,6 +2517,7 @@ mod tests {
                         fate: 0,
                         dst: SocketAddr::from(([127, 0, 0, 1], 1234)),
                         bytes: vec![1, 2, 3],
+                        df_clear: false,
                     });
                     // Force exit for negative fd test
                     make_sends_fail(self.udp_fd);
@@ -2277,6 +2532,7 @@ mod tests {
                     fate: 0,
                     dst: SocketAddr::from(([127, 0, 0, 1], 1234)),
                     bytes: vec![1, 2, 3],
+                    df_clear: false,
                 });
                 make_sends_fail(self.udp_fd);
                 1

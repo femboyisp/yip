@@ -629,11 +629,18 @@ impl PeerManager {
         let Some(idx) = self.index_of_pubkey(&msg.peer_pk) else {
             return DispatchOut::None;
         };
-        self.dispatch_opened(idx, msg.src, |epochs, tun_buf| {
+        let open = |epochs: &mut crate::epoch::EpochSet, tun_buf: &mut Vec<u8>| {
             let out =
                 epochs.inbound_shared_control(msg.conn_tag, msg.counter, &msg.payload, now_ms);
             crate::epoch::EpochSet::from_owned_into(out, tun_buf)
-        })
+        };
+        if self.obf_key.is_none() {
+            return self.dispatch_opened(idx, msg.src, open);
+        }
+        // What a shared control packet makes this shard send (a repair, say)
+        // is wrapped like every other egress datagram.
+        let (tun, tun_batch, udp) = own_dispatch(self.dispatch_opened(idx, msg.src, open));
+        self.finish_wrapped(tun, tun_batch, udp, now_ms)
     }
 
     /// Tell the other shards what they need to know after `epochs` of peer `idx`

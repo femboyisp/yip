@@ -48,7 +48,11 @@ pub const MAX_PROBE_ATTEMPTS: u8 = 3;
 pub enum ControlFrame {
     /// Loss feedback report (receiver → sender).
     Feedback(LossReport),
-    /// In-band MTU probe carrying zero user data, padded to target symbol size.
+    /// In-band MTU probe carrying zero user data. `target_symbol_size` is the
+    /// probe's encoded length, which the receiver checks and echoes in its
+    /// ack. Senders since #536 make that [`probe_len`] of the symbol size
+    /// probed, so the probe is as large on the wire as data at that size;
+    /// older ones made it the symbol size itself.
     MtuProbe {
         probe_id: u16,
         target_symbol_size: u16,
@@ -74,6 +78,29 @@ pub enum ControlFrame {
         /// can be said: any other count is sent as `None`.
         shards: Option<u8>,
     },
+}
+
+/// Bytes a raw-path data datagram carries beyond its symbol: 1 packet type,
+/// 15 header, 8 counter, 4 object size, 8 FEC payload ID.
+pub const DATA_DATAGRAM_OVERHEAD: usize = 36;
+/// Bytes a raw-path control datagram carries beyond its plaintext: 1 packet
+/// type, 8 counter, 16 AEAD tag.
+pub const CONTROL_DATAGRAM_OVERHEAD: usize = 25;
+/// `MtuProbe` bytes before the padding: magic, probe id, target size.
+const MTU_PROBE_HEADER: usize = 6;
+
+/// Encoded length of a probe for `symbol_size`: as large on the wire as a
+/// data datagram carrying a symbol of that size, so a probe that gets through
+/// proves the data will (#536). Before, probes were 11 bytes smaller and
+/// could confirm a size whose data did not fit.
+pub fn probe_len(symbol_size: u16) -> u16 {
+    let len = usize::from(symbol_size) + DATA_DATAGRAM_OVERHEAD - CONTROL_DATAGRAM_OVERHEAD;
+    u16::try_from(len).unwrap_or(u16::MAX)
+}
+
+/// Padding of a probe for `symbol_size` (see [`probe_len`]).
+pub fn probe_padding_len(symbol_size: u16) -> usize {
+    usize::from(probe_len(symbol_size)).saturating_sub(MTU_PROBE_HEADER)
 }
 
 impl ControlFrame {
@@ -277,7 +304,7 @@ impl PlpmtuController {
                 };
 
                 let target_symbol_size = PLPMTU_LADDER[tier_idx];
-                let pad_len = usize::from(target_symbol_size).saturating_sub(6);
+                let pad_len = probe_padding_len(target_symbol_size);
                 Some((self.active_probe_id, target_symbol_size, pad_len))
             }
             ControllerState::Converged => {
@@ -299,7 +326,7 @@ impl PlpmtuController {
                             attempts: 1,
                         };
                         let target_symbol_size = PLPMTU_LADDER[next_tier_idx];
-                        let pad_len = usize::from(target_symbol_size).saturating_sub(6);
+                        let pad_len = probe_padding_len(target_symbol_size);
                         return Some((self.active_probe_id, target_symbol_size, pad_len));
                     }
                 }
@@ -318,8 +345,12 @@ impl PlpmtuController {
         match self.state {
             ControllerState::Probing { tier_idx, .. } => {
                 let target_symbol_size = PLPMTU_LADDER[tier_idx];
-                if probe_id == self.active_probe_id && accepted_symbol_size == target_symbol_size {
-                    self.confirmed_symbol_size = accepted_symbol_size;
+                // The peer echoes the probe's length: `probe_len` of the tier
+                // (any peer version echoes what it got), or the tier itself.
+                let echoed = accepted_symbol_size == probe_len(target_symbol_size)
+                    || accepted_symbol_size == target_symbol_size;
+                if probe_id == self.active_probe_id && echoed {
+                    self.confirmed_symbol_size = target_symbol_size;
                     self.backoff_exp = 0;
                     self.last_converged_ms = None;
 
@@ -335,7 +366,7 @@ impl PlpmtuController {
                         self.state = ControllerState::Converged;
                     }
 
-                    Some(accepted_symbol_size)
+                    Some(target_symbol_size)
                 } else {
                     None
                 }
@@ -575,13 +606,14 @@ mod tests {
         let (id1, size1, pad1) = ctrl.on_tick(1000).expect("probe tier 1");
         assert_eq!(id1, 1);
         assert_eq!(size1, 1320);
-        assert_eq!(pad1, 1314);
+        assert_eq!(pad1, 1325);
 
         // Early tick before interval elapses returns None
         assert_eq!(ctrl.on_tick(1500), None);
 
         // Invalid ack (mismatched ID or size) does not advance
         assert_eq!(ctrl.on_ack(999, 1320), None);
+        assert_eq!(ctrl.on_ack(999, probe_len(1320)), None);
         assert_eq!(ctrl.on_ack(id1, 1436), None);
         assert_eq!(ctrl.current_symbol_size(), 1120);
 
@@ -595,7 +627,7 @@ mod tests {
         let (id2, size2, pad2) = ctrl.on_tick(2000).expect("probe tier 2");
         assert_eq!(id2, 2);
         assert_eq!(size2, 1436);
-        assert_eq!(pad2, 1430);
+        assert_eq!(pad2, 1441);
 
         assert_eq!(ctrl.on_ack(id2, 1436), Some(1436));
         assert_eq!(ctrl.current_symbol_size(), 1436);
@@ -606,7 +638,7 @@ mod tests {
         let (id3, size3, pad3) = ctrl.on_tick(3000).expect("probe tier 3");
         assert_eq!(id3, 3);
         assert_eq!(size3, 1530);
-        assert_eq!(pad3, 1524);
+        assert_eq!(pad3, 1535);
 
         // Valid ack for highest tier confirms 1530 and marks Converged
         assert_eq!(ctrl.on_ack(id3, 1530), Some(1530));
@@ -742,7 +774,7 @@ mod tests {
             .on_tick(19_000)
             .expect("re-probe must fire after 15s interval");
         assert_eq!(target_size, 1320);
-        assert_eq!(pad_len, 1314);
+        assert_eq!(pad_len, 1325);
         assert!(!ctrl.is_converged());
         assert_eq!(ctrl.candidate_symbol_size(), Some(1320));
 

@@ -680,6 +680,7 @@ impl World {
                             fate: 0,
                             dst: to,
                             bytes,
+                            df_clear: false,
                         },
                     ));
                 }
