@@ -192,8 +192,10 @@ impl Drop for TempLocalGroup {
 
 fn process_token(access: u32) -> io::Result<OwnedHandle> {
     let mut token: HANDLE = std::ptr::null_mut();
-    // SAFETY: a pseudo-handle; `token` receives a new handle.
-    if unsafe { OpenProcessToken(GetCurrentProcess(), access, &raw mut token) } == 0 {
+    // SAFETY: a pseudo-handle for this process; no arguments.
+    let process = unsafe { GetCurrentProcess() };
+    // SAFETY: `token` receives a new handle.
+    if unsafe { OpenProcessToken(process, access, &raw mut token) } == 0 {
         return Err(io::Error::last_os_error());
     }
     // SAFETY: a fresh handle nobody else owns.
@@ -227,7 +229,7 @@ pub fn current_user_sid() -> io::Result<String> {
     }
     let mut n = 0;
     // SAFETY: NUL-terminated.
-    while unsafe { *out.add(n) } != 0 {
+    while unsafe { *out.wrapping_add(n) } != 0 {
         n += 1;
     }
     // SAFETY: `n` initialized u16s.

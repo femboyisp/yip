@@ -449,9 +449,11 @@ impl PipeStream {
             }
             let _revert = Impersonation;
             let mut token: HANDLE = std::ptr::null_mut();
+            // SAFETY: a pseudo-handle for this thread; no arguments.
+            let thread = unsafe { GetCurrentThread() };
             // SAFETY: opened with the process's own rights (OpenAsSelf), so
             // the client's token need not grant us access to itself.
-            if unsafe { OpenThreadToken(GetCurrentThread(), TOKEN_QUERY, 1, &raw mut token) } == 0 {
+            if unsafe { OpenThreadToken(thread, TOKEN_QUERY, 1, &raw mut token) } == 0 {
                 return Err(io::Error::last_os_error());
             }
             // SAFETY: a fresh handle nobody else owns.

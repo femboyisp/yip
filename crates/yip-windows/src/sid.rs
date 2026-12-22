@@ -62,7 +62,7 @@ pub(crate) unsafe fn sid_string(sid: PSID) -> io::Result<String> {
     }
     let mut len = 0;
     // SAFETY: `out` is NUL-terminated, so every read up to the NUL is in it.
-    while unsafe { *out.add(len) } != 0 {
+    while unsafe { *out.wrapping_add(len) } != 0 {
         len += 1;
     }
     // SAFETY: `out` holds `len` initialized u16s.
@@ -152,9 +152,10 @@ pub(crate) fn is_member_of(token: HANDLE, sid: &Sid) -> io::Result<bool> {
 /// This process's primary token, for `access`.
 pub(crate) fn process_token(access: u32) -> io::Result<OwnedHandle> {
     let mut token: HANDLE = std::ptr::null_mut();
-    // SAFETY: GetCurrentProcess is a pseudo-handle; `token` receives a new
-    // handle on success, owned below.
-    if unsafe { OpenProcessToken(GetCurrentProcess(), access, &raw mut token) } == 0 {
+    // SAFETY: a pseudo-handle for this process; no arguments.
+    let process = unsafe { GetCurrentProcess() };
+    // SAFETY: `token` receives a new handle on success, owned below.
+    if unsafe { OpenProcessToken(process, access, &raw mut token) } == 0 {
         return Err(io::Error::last_os_error());
     }
     // SAFETY: `token` is a fresh handle nobody else owns.

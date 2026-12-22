@@ -102,14 +102,13 @@ unsafe fn parse_security(
                 // the same layout, SID after the mask.
                 0 | 9 => {
                     let allowed = ace.cast::<ACCESS_ALLOWED_ACE>();
-                    // SAFETY: an allow ACE of this layout; the SID starts
-                    // at `SidStart` and lies within the ACE.
-                    let (mask, sid) = unsafe {
-                        (
-                            (*allowed).Mask,
-                            crate::sid::sid_string((&raw mut (*allowed).SidStart).cast())?,
-                        )
-                    };
+                    // SAFETY: an allow ACE of this layout.
+                    let mask = unsafe { (*allowed).Mask };
+                    // SAFETY: the same ACE; this only takes the address of
+                    // its `SidStart`, where the SID starts.
+                    let sid_start = unsafe { &raw mut (*allowed).SidStart };
+                    // SAFETY: the SID starts there and lies within the ACE.
+                    let sid = unsafe { crate::sid::sid_string(sid_start.cast()) }?;
                     aces.push(AllowAce {
                         inherit_only: u32::from(header.AceFlags) & INHERIT_ONLY_ACE != 0,
                         mask,
@@ -388,13 +387,18 @@ unsafe fn signer_names(state: HANDLE) -> io::Result<(String, String)> {
     if signer.is_null() || unsafe { (*signer).csCertChain } == 0 {
         return Err(none());
     }
+    // SAFETY: `signer` is live while the state is open.
+    let chain = unsafe { (*signer).pasCertChain };
     // SAFETY: the chain has at least one entry; the first is the signer's.
-    let cert = unsafe { (*(*signer).pasCertChain).pCert };
+    let cert = unsafe { (*chain).pCert };
     if cert.is_null() {
         return Err(none());
     }
     // SAFETY: `cert` is live while the state is open.
-    Ok(unsafe { (cert_name(cert, 0), cert_name(cert, CERT_NAME_ISSUER_FLAG)) })
+    let subject = unsafe { cert_name(cert, 0) };
+    // SAFETY: as above.
+    let issuer = unsafe { cert_name(cert, CERT_NAME_ISSUER_FLAG) };
+    Ok((subject, issuer))
 }
 
 /// Find, check and load `wintun.dll`:

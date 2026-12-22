@@ -1699,16 +1699,29 @@ fn main() -> std::process::ExitCode {
     exit_code(run(), &mut std::io::stderr())
 }
 
+/// Whether the binary was run as `yipctl` (a link or copy of `yipd`
+/// under that name). On Windows that is `yipctl.exe`, in any case, as
+/// file names are; elsewhere exactly `yipctl`.
+fn invoked_as_yipctl(prog: &str) -> bool {
+    let path = std::path::Path::new(prog);
+    #[cfg(windows)]
+    {
+        path.file_stem()
+            .and_then(|s| s.to_str())
+            .is_some_and(|s| s.eq_ignore_ascii_case("yipctl"))
+    }
+    #[cfg(not(windows))]
+    {
+        path.file_name().is_some_and(|f| f == "yipctl")
+    }
+}
+
 fn run() -> std::io::Result<()> {
     let mut out = std::io::stdout();
     let mut args = std::env::args();
     let prog_name = args.next();
 
-    let is_yipctl = prog_name
-        .as_deref()
-        .and_then(|p| std::path::Path::new(p).file_name())
-        .map(|f| f == "yipctl")
-        .unwrap_or(false);
+    let is_yipctl = prog_name.as_deref().is_some_and(invoked_as_yipctl);
 
     if is_yipctl {
         match args.next().as_deref() {
@@ -1862,6 +1875,30 @@ fn run() -> std::io::Result<()> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    #[cfg(windows)]
+    fn yipctl_exe_is_yipctl_in_any_case() {
+        use super::invoked_as_yipctl;
+        assert!(invoked_as_yipctl("yipctl.exe"));
+        assert!(invoked_as_yipctl("YIPCTL.EXE"));
+        assert!(invoked_as_yipctl(r"C:\Program Files\yip\yipctl.exe"));
+        assert!(invoked_as_yipctl("yipctl"));
+        assert!(!invoked_as_yipctl("yipd.exe"));
+        assert!(!invoked_as_yipctl(r"C:\yipctl\yipd.exe"));
+    }
+
+    #[test]
+    #[cfg(not(windows))]
+    fn only_exactly_yipctl_is_yipctl_off_windows() {
+        use super::invoked_as_yipctl;
+        assert!(invoked_as_yipctl("yipctl"));
+        assert!(invoked_as_yipctl("/usr/local/bin/yipctl"));
+        assert!(!invoked_as_yipctl("yipctl.exe"));
+        assert!(!invoked_as_yipctl("YIPCTL"));
+        assert!(!invoked_as_yipctl("/usr/bin/yipd"));
+        assert!(!invoked_as_yipctl("/yipctl/yipd"));
+    }
+
     use super::*;
 
     /// `yipd cert renew` against a scripted daemon: `renew` answers the
