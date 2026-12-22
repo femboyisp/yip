@@ -5,8 +5,9 @@
 //! 1. `subtle::ConstantTimeEq::ct_eq` exhibits no statistically significant timing leakage:
 //!    every statistic in [`LeakStats`] stays under [`T_GATE`] (4.5).
 //! 2. A deliberate early-exit variable-time comparator fails the t-test (|t| >= 15.0) when the
-//!    inputs differ in the first byte, and still fails it (|t| >= 4.5) when they differ only in
-//!    the LAST byte, proving the harness has the power to see a small leak, not only a big one.
+//!    inputs differ in the first byte, and a comparator whose leak only the LAST byte decides
+//!    fails the positive tests' gate (some statistic >= 4.5), proving the harness has the power
+//!    to see a small leak, not only a big one.
 //!
 //! All tests go through the same [`measure`] harness, so the negative controls prove the power
 //! of exactly the measurement the positive tests rely on.
@@ -154,8 +155,9 @@ fn variable_time_cmp(a: &[u8; 16], b: &[u8; 16]) -> bool {
 /// With inputs that differ only in the last byte, [`variable_time_cmp`] does all 16 loads and
 /// compares in both classes: the early return skips no work, so there is nothing to detect
 /// (measured |t| about 0.04). Here the equal class does one matched byte's work more than the
-/// last-byte class (a few cycles), so this control is a small leak that only the last byte
-/// decides. A single step per byte was measured too marginal under load (|t| as low as 0.9).
+/// last-byte class ([`MATCH_STEPS`] dependent adds, roughly as many cycles), so this control is
+/// a small leak that only the last byte decides. Fewer steps were measured too marginal on a
+/// frequency-scaling laptop CPU: min cropped |t| 0.9 over 60 runs with 1 step, 2.4 with 3.
 #[inline(never)]
 fn counting_variable_time_cmp(a: &[u8; 16], b: &[u8; 16]) -> bool {
     let mut matched = 0u32;
@@ -173,7 +175,7 @@ fn counting_variable_time_cmp(a: &[u8; 16], b: &[u8; 16]) -> bool {
 }
 
 /// Dependent steps per matched byte in [`counting_variable_time_cmp`].
-const MATCH_STEPS: u32 = 3;
+const MATCH_STEPS: u32 = 16;
 
 const NUM_TRIALS: usize = 50_000;
 
@@ -273,13 +275,19 @@ struct LeakStats(Vec<(String, f64)>);
 impl LeakStats {
     /// Panic naming every statistic at or over the gate. Each is checked on its own, so a NaN
     /// (an empty class) fails rather than being skipped as a max/min fold would.
-    fn assert_under_gate(&self, what: &str) {
-        let report: Vec<String> = self
+    /// Every statistic, signed, as `name=value` pairs.
+    fn report(&self) -> String {
+        let parts: Vec<String> = self
             .0
             .iter()
-            .map(|(name, v)| format!("{name}={:.3}", v.abs()))
+            .map(|(name, v)| format!("{name}={v:.3}"))
             .collect();
-        println!("[ct] {what}: {}", report.join(" "));
+        parts.join(" ")
+    }
+
+    fn assert_under_gate(&self, what: &str) {
+        let report = self.report();
+        println!("[ct] {what}: {report}");
         let failed: Vec<&str> = self
             .0
             .iter()
@@ -288,8 +296,7 @@ impl LeakStats {
             .collect();
         assert!(
             failed.is_empty(),
-            "{what} leaked timing: {failed:?} not under |t| < {T_GATE} ({})",
-            report.join(" ")
+            "{what} leaked timing: {failed:?} not under |t| < {T_GATE} ({report})"
         );
     }
 }
@@ -383,21 +390,26 @@ fn test_negative_control_variable_time_rejected() {
 
 #[test]
 fn test_negative_control_last_byte_rejected() {
-    // Inputs that differ ONLY in the last byte, against a comparator whose equal class does one
-    // step more than the last-byte class (see `counting_variable_time_cmp`). The harness must see
-    // a one-step leak that only the last byte decides. The equal class (0) is the slower one, so
-    // t is positive.
+    // Inputs that differ ONLY in the last byte, against a comparator whose equal class does more
+    // work than the last-byte class (see `counting_variable_time_cmp`). The gate the positive
+    // tests use must reject this leak: at least one of its statistics must reach the gate.
+    //
+    // A single crop is not enough here. When the clock shifts during a run the timings are
+    // bimodal, and a crop can drop the slow (equal) class's samples unevenly, shrinking the
+    // cropped t or even flipping its sign (measured in debug builds: t = -24). The crop-loss
+    // test and the uncropped t catch exactly those runs.
     let s = measure(
         0x1A57_B17E_0000_0001,
         [0x5Au8; 16],
         last_byte_differs,
         counting_variable_time_cmp,
     );
-    let t = s.t(Some(s.cutoff(CONTROL_CROP)));
-    println!("[ct] negative control (last byte): t crop p90={t:.3}");
+    let stats = s.leak_stats();
+    let report = stats.report();
+    println!("[ct] negative control (last byte): {report}");
     assert!(
-        t.abs() >= T_GATE,
-        "last-byte negative control not rejected: |t| = {t:.4} (expected >= {T_GATE})"
+        stats.0.iter().any(|(_, v)| v.abs() >= T_GATE),
+        "last-byte negative control not rejected: no statistic reached {T_GATE} ({report})"
     );
 }
 

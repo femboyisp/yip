@@ -102,9 +102,11 @@ jobs:
             corpus="$NIGHTLY_CORPUS/$target"
             mkdir -p "$corpus"
             # -timeout=10: an input that takes over 10 s is reported as a hang.
+            # `|| rc=$?`: run: blocks are `bash -e`, so a bare failing command
+            # would end the loop before the remaining targets run.
+            rc=0
             cargo +nightly fuzz run "$target" "$corpus" "fuzz/corpus/$target" -- \
-              -max_total_time="$MAX_TOTAL_TIME" -timeout=10
-            rc=$?
+              -max_total_time="$MAX_TOTAL_TIME" -timeout=10 || rc=$?
             echo "::endgroup::"
             if [ "$rc" -ne 0 ]; then
               echo "::error::fuzz target $target failed (exit $rc)"
