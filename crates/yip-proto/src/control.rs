@@ -390,8 +390,8 @@ pub struct XdpPathCounters {
 
 /// The adaptive FEC controller's state, summed over established peers (#522).
 ///
-/// The counters belong to each peer's current session epoch, so they restart
-/// at a rekey.
+/// The counters belong to each peer's session; a rekey carries them to the
+/// new epoch.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 pub struct FecAdaptiveStatus {
     /// Source symbols sent (one per packet for full-size packets).

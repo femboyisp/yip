@@ -570,24 +570,7 @@ impl PeerManager {
                 // A relay peer's egress is always re-wrapped, so the DataPlane's
                 // stamped `dst` is unused: seed it with the server address.
                 let placeholder = self.server_addr();
-                let mut dp = Box::new(DataPlane::new(
-                    established,
-                    conn_tag,
-                    self.mode,
-                    placeholder,
-                    self.obf_key.is_some(),
-                    self.data_symbol_size,
-                ));
-                dp.set_clock_offset(self.fresh_clock_offset());
-                if self.data_symbol_pinned {
-                    dp.pin_symbol_size();
-                }
-                if self.num_shards > 1 {
-                    dp.set_shard(self.shard_id, self.num_shards);
-                }
-                if self.crypto_workers > 0 {
-                    dp.set_crypto_workers(self.crypto_workers);
-                }
+                let mut dp = self.new_dataplane(established, conn_tag, placeholder, None);
 
                 self.peers[idx].session_obf_key = sess_obf;
                 self.peers[idx].cached_resp = Some(resp_pkt.clone());
@@ -675,24 +658,7 @@ impl PeerManager {
                 let conn_tag = conn_tag_from_keys(&established.auth_key, &established.hp_key);
                 let sess_obf = self.session_obf_key_for(&established.hp_key);
                 let placeholder = self.server_addr();
-                let mut dp = Box::new(DataPlane::new(
-                    established,
-                    conn_tag,
-                    self.mode,
-                    placeholder,
-                    self.obf_key.is_some(),
-                    self.data_symbol_size,
-                ));
-                dp.set_clock_offset(self.fresh_clock_offset());
-                if self.data_symbol_pinned {
-                    dp.pin_symbol_size();
-                }
-                if self.num_shards > 1 {
-                    dp.set_shard(self.shard_id, self.num_shards);
-                }
-                if self.crypto_workers > 0 {
-                    dp.set_crypto_workers(self.crypto_workers);
-                }
+                let mut dp = self.new_dataplane(established, conn_tag, placeholder, None);
                 self.by_tag.insert(dp.conn_tag(), idx);
                 self.peers[idx].session_obf_key = sess_obf;
                 let decoded_resp_cert = Cert::decode(responder_payload);

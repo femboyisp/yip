@@ -611,6 +611,11 @@ impl Transport {
     /// (`rekey`) so the new epoch keeps the measured path loss and ratio.
     pub fn adopt_controllers_from(&mut self, old: &Self) {
         self.controllers = old.controllers.clone();
+        // The session's FEC counters carry on across the rekey (#522).
+        self.source_symbols_planned = old.source_symbols_planned;
+        self.repair_symbols_planned = old.repair_symbols_planned;
+        self.retransmit_symbols = old.retransmit_symbols;
+        self.copies_built = old.copies_built;
     }
 
     /// Current repair ratio for the `Bulk` class controller.
@@ -1440,5 +1445,22 @@ mod tests {
             out = out.or(rx.decode(u64::from(s.object_id), s, cls, 0));
         }
         assert_eq!(out.as_deref(), Some(ct.as_slice()));
+    }
+
+    /// #522 review: a rekey carries the session's FEC counters.
+    #[test]
+    fn a_rekey_carries_the_fec_counters() {
+        let mut old = Transport::new(vec![], 1200);
+        old.set_fec_repair_ratio(1.0);
+        let _ = old.encode_scratch_with_class(&[1u8; 500], FlowClass::Bulk);
+        let _ = old.repair_object(&[1u8; 500], FlowClass::Bulk, 3, 1);
+        let _ = old.copy_symbol_at(&[1u8; 500], FlowClass::Bulk, 3, 1, 1200);
+        let mut new = Transport::new(vec![], 1200);
+        new.adopt_controllers_from(&old);
+        assert_eq!(new.source_symbols_planned(), old.source_symbols_planned());
+        assert_eq!(new.repair_symbols_planned(), old.repair_symbols_planned());
+        assert_eq!(new.retransmit_symbols(), 2);
+        assert_eq!(new.total_symbols_tx(), 1, "the copy built");
+        assert!(new.source_symbols_planned() > 0 && new.repair_symbols_planned() > 0);
     }
 }

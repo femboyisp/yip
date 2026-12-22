@@ -8713,6 +8713,125 @@ fn worker_shard_traffic_reaches_the_shared_per_peer_stats() {
     assert_eq!((stats[0].tx_bytes, stats[0].rx_bytes), (9_500, 1_000));
 }
 
+/// #522 review: the QUIC and TLS loops wake for a copy that falls due before
+/// their tick.
+#[test]
+fn quic_and_tls_loops_wake_for_owed_copies() {
+    use crate::tls::TlsDispatch;
+    let (mut pm, _tag, _ep) = pm_with_established_peer([1u8; 32], [2u8; 32], u64::MAX);
+    let start = std::time::Instant::now();
+    assert_eq!(
+        crate::quic::clamp_to_copy(10, &pm, &start),
+        10,
+        "nothing owed"
+    );
+    assert_eq!(TlsDispatch::next_wait_ms(&pm, 0), None);
+    let PeerSessionState::Established(ref mut epochs) = pm.peers[0].state else {
+        panic!("established");
+    };
+    epochs
+        .current_mut()
+        .transport_mut()
+        .set_fec_repair_ratio(1.0);
+    let mut out = Vec::new();
+    pm.on_tun_into(&dummy_tun_pkt(), 0, &mut out);
+    let waited = crate::quic::clamp_to_copy(10, &pm, &start);
+    assert!((0..=4).contains(&waited), "{waited}");
+    assert!(
+        crate::quic::clamp_to_copy(2, &pm, &start) <= 2,
+        "a shorter wait stays"
+    );
+    assert_eq!(TlsDispatch::next_wait_ms(&pm, 1), Some(3));
+}
+
+/// #522 review: `yipctl fec status` on a sharded node shows every shard's
+/// FEC traffic, not shard 0's alone: counters summed, the highest raw-loss
+/// estimate, proactive copies on if any shard has them on.
+#[test]
+fn fec_status_sums_every_shards_report() {
+    use crate::control::{ControlCmd, ControlResponse};
+    use crate::metrics::ShardFecReport;
+    use yip_proto::control::FecAdaptiveStatus;
+    let mut manager = make_test_peer_manager();
+    let own = manager.fec_report();
+    manager.metrics().update_shard_fec(
+        1,
+        ShardFecReport {
+            total_symbols_tx: 1_000,
+            recovered_symbols_rx: 30,
+            unrecoverable_burst_drops: 10,
+            adaptive: FecAdaptiveStatus {
+                source_symbols_tx: 900,
+                repair_symbols_tx: 90,
+                bulk_raw_loss_pct: 55.0,
+                bulk_proactive: true,
+                retransmit_symbols_tx: 9,
+            },
+        },
+    );
+    // A stale report of this shard's own is replaced by its fresh one.
+    manager.metrics().update_shard_fec(
+        0,
+        ShardFecReport {
+            total_symbols_tx: 77_777,
+            ..ShardFecReport::default()
+        },
+    );
+    match manager.handle_control_cmd(ControlCmd::GetFecStatus) {
+        ControlResponse::FecStatus {
+            total_symbols_tx,
+            recovered_symbols_rx,
+            unrecoverable_burst_drops,
+            loss_recovery_rate_pct,
+            adaptive: Some(a),
+            ..
+        } => {
+            assert_eq!(total_symbols_tx, own.total_symbols_tx + 1_000);
+            assert_eq!(recovered_symbols_rx, own.recovered_symbols_rx + 30);
+            assert_eq!(
+                unrecoverable_burst_drops,
+                own.unrecoverable_burst_drops + 10
+            );
+            assert!((loss_recovery_rate_pct - 75.0).abs() < 1e-3);
+            assert_eq!(a.source_symbols_tx, own.adaptive.source_symbols_tx + 900);
+            assert_eq!(a.repair_symbols_tx, own.adaptive.repair_symbols_tx + 90);
+            assert_eq!(
+                a.retransmit_symbols_tx,
+                own.adaptive.retransmit_symbols_tx + 9
+            );
+            assert!((a.bulk_raw_loss_pct - 55.0).abs() < 1e-6);
+            assert!(a.bulk_proactive);
+        }
+        other => panic!("expected FecStatus, got: {other:?}"),
+    }
+}
+
+/// #522 review: two shards ticking publish their FEC reports into the one
+/// registry, and either reads the sum.
+#[test]
+fn shards_publish_fec_reports_through_the_registry() {
+    let shared = std::sync::Arc::new(crate::metrics::MetricsRegistry::new());
+    let mut shards: Vec<PeerManager> = (0..2)
+        .map(|i| {
+            let mut pm = make_test_peer_manager();
+            pm.set_shard_id(i);
+            pm.num_shards = 2;
+            pm.set_metrics(std::sync::Arc::clone(&shared));
+            pm
+        })
+        .collect();
+    for pm in &mut shards {
+        let _ = pm.tick(1_000);
+    }
+    let one = shards[0].fec_report();
+    let merged = shards[0].merged_fec_report();
+    assert_eq!(merged.total_symbols_tx, 2 * one.total_symbols_tx);
+    assert_eq!(
+        merged.adaptive.source_symbols_tx,
+        one.adaptive.source_symbols_tx + shards[1].fec_report().adaptive.source_symbols_tx
+    );
+}
+
 /// #514 review: `yipctl metrics` per-peer rows add worker shards' traffic,
 /// and a worker shard's epoch promotion does not count as another rekey.
 #[test]

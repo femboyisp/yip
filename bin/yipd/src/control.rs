@@ -1461,12 +1461,8 @@ pub fn dispatch_cmd(
             Err(e) => ControlResponse::err(format!("certificate renewal not started: {e}")),
         },
         ControlCmd::GetFecStatus => {
-            let (
-                total_symbols_tx,
-                recovered_symbols_rx,
-                unrecoverable_burst_drops,
-                loss_recovery_rate_pct,
-            ) = pm.fec_status();
+            // Every shard's counters, not only this one's (#522).
+            let r = pm.merged_fec_report();
             let cfg = pm.fec_config();
             ControlResponse::FecStatus {
                 ok: true,
@@ -1474,11 +1470,11 @@ pub fn dispatch_cmd(
                 redundancy_pct: cfg.redundancy_pct,
                 data_shards: cfg.data_shards,
                 parity_shards: cfg.parity_shards,
-                total_symbols_tx,
-                recovered_symbols_rx,
-                unrecoverable_burst_drops,
-                loss_recovery_rate_pct,
-                adaptive: Some(pm.fec_adaptive_status()),
+                total_symbols_tx: r.total_symbols_tx,
+                recovered_symbols_rx: r.recovered_symbols_rx,
+                unrecoverable_burst_drops: r.unrecoverable_burst_drops,
+                loss_recovery_rate_pct: r.loss_recovery_rate_pct(),
+                adaptive: Some(r.adaptive),
             }
         }
         ControlCmd::SetFecConfig {
@@ -2593,18 +2589,17 @@ pub fn fec_status(query: &mut Query<'_>, json: bool, out: &mut dyn Write) -> Res
                 )?;
                 writeln!(out, "  Symbols Transmitted: {total_symbols_tx}")?;
                 if let Some(a) = &adaptive {
+                    // Repair and retransmitted symbols: all FEC and ARQ add.
+                    let extra = a.repair_symbols_tx.saturating_add(a.retransmit_symbols_tx);
                     let overhead = if a.source_symbols_tx > 0 {
-                        format!(
-                            "{:.1}%",
-                            a.repair_symbols_tx as f64 * 100.0 / a.source_symbols_tx as f64
-                        )
+                        format!("{:.1}%", extra as f64 * 100.0 / a.source_symbols_tx as f64)
                     } else {
                         "—".to_string()
                     };
                     writeln!(
                         out,
-                        "  Repair Overhead:     {overhead} ({} repair / {} source symbols)",
-                        a.repair_symbols_tx, a.source_symbols_tx
+                        "  Repair Overhead:     {overhead} ({} repair + {} retransmitted / {} source symbols)",
+                        a.repair_symbols_tx, a.retransmit_symbols_tx, a.source_symbols_tx
                     )?;
                     writeln!(
                         out,
@@ -5409,7 +5404,9 @@ mod tests {
         };
         let text = render(8, 1, true);
         assert!(
-            text.contains("Repair Overhead:     12.5% (1 repair / 8 source symbols)"),
+            text.contains(
+                "Repair Overhead:     50.0% (1 repair + 3 retransmitted / 8 source symbols)"
+            ),
             "{text}"
         );
         assert!(text.contains("Raw Loss (bulk):     1.50%"), "{text}");
@@ -5420,7 +5417,7 @@ mod tests {
         assert!(text.contains("Proactive Copies:    on"), "{text}");
         let text = render(0, 0, false);
         assert!(
-            text.contains("Repair Overhead:     — (0 repair / 0 source symbols)"),
+            text.contains("Repair Overhead:     — (0 repair + 3 retransmitted / 0 source symbols)"),
             "{text}"
         );
         assert!(!text.contains("NaN"), "{text}");

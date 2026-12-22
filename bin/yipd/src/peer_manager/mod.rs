@@ -2272,7 +2272,6 @@ impl PeerManager {
         self.threshold_ca_server = addr;
     }
 
-    /// Returns a reference to the membership directory, if configured.
     /// Count a rekey in the shared metrics. Every shard promotes the epoch
     /// when traffic under it reaches that shard, so only shard 0's count is
     /// kept; the shared counter would otherwise grow up to once per shard.
@@ -2282,6 +2281,7 @@ impl PeerManager {
         }
     }
 
+    /// Returns a reference to the membership directory, if configured.
     pub fn membership(&self) -> Option<&Membership> {
         self.membership.as_ref()
     }
@@ -3044,6 +3044,38 @@ impl PeerManager {
     /// last tick: after a long sleep, the peer's rekey Init may arrive before
     /// that tick, and an epoch begun on the old value would take the whole
     /// sleep for steps at the next one.
+    /// A session's data plane as every establish site builds it: on this
+    /// node's clock, symbol size and pin, shard and crypto workers, and with
+    /// its replay window sized for `peer_shards` when the peer said.
+    fn new_dataplane(
+        &mut self,
+        established: Established,
+        conn_tag: u64,
+        peer_addr: SocketAddr,
+        peer_shards: Option<u8>,
+    ) -> Box<DataPlane> {
+        let mut dp = Box::new(DataPlane::new(
+            established,
+            conn_tag,
+            self.mode,
+            peer_addr,
+            self.obf_key.is_some(),
+            self.data_symbol_size,
+        ));
+        dp.set_clock_offset(self.fresh_clock_offset());
+        if self.data_symbol_pinned {
+            dp.pin_symbol_size();
+        }
+        if self.num_shards > 1 {
+            dp.set_shard(self.shard_id, self.num_shards);
+        }
+        dp.size_replay_for_peer(peer_shards);
+        if self.crypto_workers > 0 {
+            dp.set_crypto_workers(self.crypto_workers);
+        }
+        dp
+    }
+
     pub(crate) fn fresh_clock_offset(&mut self) -> u64 {
         let ms = (self.suspend_clock)();
         self.set_clock_offset(ms);
@@ -3195,24 +3227,7 @@ impl PeerManager {
             self.peers[idx].path.on_direct_addr(ep);
         }
 
-        let mut dp = Box::new(DataPlane::new(
-            established,
-            conn_tag,
-            self.mode,
-            peer_ep,
-            self.obf_key.is_some(),
-            self.data_symbol_size,
-        ));
-        dp.set_clock_offset(self.fresh_clock_offset());
-        if self.data_symbol_pinned {
-            dp.pin_symbol_size();
-        }
-        if self.num_shards > 1 {
-            dp.set_shard(self.shard_id, self.num_shards);
-        }
-        if self.crypto_workers > 0 {
-            dp.set_crypto_workers(self.crypto_workers);
-        }
+        let dp = self.new_dataplane(established, conn_tag, peer_ep, None);
 
         self.by_tag.insert(conn_tag, idx);
         let addr = node_addr(peer_pk);
@@ -3279,6 +3294,25 @@ impl PeerManager {
             }
         }
         out
+    }
+
+    /// This shard's FEC counters and adaptive state, over its established
+    /// peers (#522).
+    pub fn fec_report(&self) -> crate::metrics::ShardFecReport {
+        let (total_symbols_tx, recovered_symbols_rx, unrecoverable_burst_drops, _) =
+            self.fec_status();
+        crate::metrics::ShardFecReport {
+            total_symbols_tx,
+            recovered_symbols_rx,
+            unrecoverable_burst_drops,
+            adaptive: self.fec_adaptive_status(),
+        }
+    }
+
+    /// This shard's FEC report merged with every other shard's latest one:
+    /// what `yipctl fec status` shows on a sharded node (#522).
+    pub fn merged_fec_report(&self) -> crate::metrics::ShardFecReport {
+        self.metrics.merged_fec(self.shard_id, self.fec_report())
     }
 
     /// Aggregate FEC telemetry statistics across all established sessions.
@@ -4350,8 +4384,9 @@ impl PeerManager {
         })
     }
 
-    /// Milliseconds until the earliest copy owed falls due on time alone.
-    fn next_copy_delay_ms(&self, now_ms: u64) -> Option<u64> {
+    /// Milliseconds until the earliest copy owed falls due on time alone:
+    /// loops with their own timers (`run_quic`, `run_tls`) wait no longer.
+    pub(crate) fn next_copy_delay_ms(&self, now_ms: u64) -> Option<u64> {
         self.peers
             .iter()
             .filter_map(|p| match &p.state {
@@ -4956,6 +4991,8 @@ impl PeerManager {
             self.last_metrics_update_ms = now_ms.max(1);
             self.metrics
                 .update_shard_peer_stats(self.shard_id, self.list_peers());
+            self.metrics
+                .update_shard_fec(self.shard_id, self.fec_report());
         }
     }
 
