@@ -444,6 +444,8 @@ pub fn run(mut config: Config) -> io::Result<()> {
     if local_ipv4.is_some() || !extra_v4_routes.is_empty() {
         assign_mesh_ipv4(&config.device, local_ipv4, &extra_v4_routes);
     }
+    // The device has its addresses now: static exit routes can go in.
+    manager.start_static_route_sync();
 
     // Set TUN non-blocking before entering the epoll loop.  run_poll also
     // calls fcntl internally (belt-and-suspenders; idempotent).
@@ -764,11 +766,12 @@ pub(crate) fn configure_manager(manager: &mut PeerManager, config: &Config, owns
     manager.set_crypto_workers(config.crypto_workers);
     // Static exit routes (an `allowed_ips` of `/0` or `/1`) go in through
     // the controller's route thread, paired and with the underlay pinned,
-    // with a controller or without one.
+    // with a controller or without one. The thread starts once the device
+    // has its addresses (`start_static_route_sync` in `run` and in each
+    // shard), so its first try can succeed.
     if manager.ctrl_route_device().is_none() {
         manager.set_ctrl_route_device(Some(config.device.clone()));
     }
-    manager.start_static_route_sync();
 }
 
 /// Clamps the reactor poll timeout (in milliseconds) to the soonest scheduled micro-jitter

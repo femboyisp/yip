@@ -631,8 +631,12 @@ pub fn apply(ops: &mut dyn RouteOps, k: &mut Kernel, desired: &BTreeSet<Route>) 
         // A failure is logged; the next apply retries it.
         let _ = install(ops, k, r);
     }
+    // An exit with nothing of the underlay pinned outside it (no peer
+    // endpoint or relay known yet, or every pin failed) would route the
+    // tunnel's own packets into the tunnel: hold it back until one is.
+    let none_pinned = !want_pins.iter().any(|ip| k.pins.contains_key(ip));
     for (v4, failed) in [(true, failed_v4), (false, failed_v6)] {
-        exit_pair(ops, k, &want_routes, v4, failed);
+        exit_pair(ops, k, &want_routes, v4, failed || none_pinned);
     }
 
     let unwanted: Vec<IpAddr> = k
@@ -791,8 +795,12 @@ impl RouteSync {
                 let _ = yip_io::unpin_current_thread();
                 let mut kernel = Kernel::default();
                 let mut desired = BTreeSet::new();
+                // While a wanted exit half is not in, retry soon (from
+                // 100 ms, doubling to 1 s) rather than at the next refresh:
+                // until then the traffic it covers leaves outside the tunnel.
+                let mut retry = None::<Duration>;
                 loop {
-                    match rx.recv_timeout(refresh) {
+                    match rx.recv_timeout(retry.unwrap_or(refresh).min(refresh)) {
                         Ok(d) => desired = d,
                         Err(mpsc::RecvTimeoutError::Timeout) => {}
                         Err(mpsc::RecvTimeoutError::Disconnected) => break,
@@ -802,6 +810,14 @@ impl RouteSync {
                         desired = newer;
                     }
                     apply(ops.as_mut(), &mut kernel, &desired);
+                    let exit_missing = desired
+                        .iter()
+                        .any(|r| r.exit_half().is_some() && !kernel.routes.contains(r));
+                    retry = exit_missing.then(|| {
+                        retry.map_or(Duration::from_millis(100), |d| {
+                            (d * 2).min(Duration::from_secs(1))
+                        })
+                    });
                 }
             })
             .map_err(|e| format!("spawn yipd-ctrl-routes: {e}"))?;
@@ -1516,6 +1532,25 @@ mod tests {
             .collect()
     }
 
+    /// With no underlay address to pin (no peer endpoint or relay known),
+    /// an exit stays out: the tunnel's own packets would follow it in.
+    #[test]
+    fn an_exit_waits_until_something_is_pinned() {
+        let [h1, h2] = halves4();
+        let log = Log::default();
+        let mut ops = Fake {
+            log: log.clone(),
+            ..Default::default()
+        };
+        let mut k = Kernel::default();
+        apply(&mut ops, &mut k, &set(&[h1, h2]));
+        assert!(k.routes.is_empty());
+        assert!(routes_only(&log).is_empty(), "{:?}", routes_only(&log));
+        let x: IpAddr = "192.0.2.50".parse().unwrap();
+        apply(&mut ops, &mut k, &set(&[h1, h2, Route::Bypass(x)]));
+        assert!(k.routes.contains(&h1) && k.routes.contains(&h2));
+    }
+
     /// A half the tunnel holds that an operator's route comes to share
     /// (another next hop at another metric) comes out of the kernel with
     /// its sibling; a removal that fails keeps the record, so it is retried.
@@ -1621,19 +1656,21 @@ mod tests {
     #[test]
     fn a_partial_pair_whose_removal_fails_is_retried() {
         let [h1, h2] = halves4();
+        let x: IpAddr = "198.51.100.7".parse().unwrap();
+        let want = set(&[h1, h2, Route::Bypass(x)]);
         let mut ops = Fake {
             fail_add: Some(h2),
             fail_delete: set(&[h1]),
             ..Default::default()
         };
         let mut k = Kernel::default();
-        apply(&mut ops, &mut k, &set(&[h1, h2]));
+        apply(&mut ops, &mut k, &want);
         assert_eq!(k.routes, set(&[h1]), "lone half kept for a retry");
         ops.fail_delete.clear();
-        apply(&mut ops, &mut k, &set(&[h1, h2]));
+        apply(&mut ops, &mut k, &want);
         assert!(k.routes.is_empty(), "the lone half came out");
         ops.fail_add = None;
-        apply(&mut ops, &mut k, &set(&[h1, h2]));
+        apply(&mut ops, &mut k, &want);
         assert_eq!(k.routes, set(&[h1, h2]));
     }
 

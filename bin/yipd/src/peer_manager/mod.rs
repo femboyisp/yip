@@ -1245,6 +1245,7 @@ impl PeerManager {
         if !addrs.is_empty() && addrs != self.rdv_server_addrs {
             self.rdv_server_addrs = addrs;
             self.rdv_server_addrs.truncate(crate::relay_set::MAX_RELAYS);
+            self.ctrl_underlay_dirty = true;
         }
     }
 
@@ -1259,6 +1260,7 @@ impl PeerManager {
     pub fn add_relay(&mut self, id: String, rdv: Box<dyn Rendezvous>) {
         self.relays.push(id, rdv);
         self.rdv_server_addrs = self.relays.addrs();
+        self.ctrl_underlay_dirty = true;
     }
 
     /// Swap in a new relay list (#386, for the controller's lists). Relays
@@ -1282,6 +1284,8 @@ impl PeerManager {
             .collect();
         self.relays.replace(next);
         self.rdv_server_addrs = self.relays.addrs();
+        // Relays are underlay an exit route must not swallow.
+        self.ctrl_underlay_dirty |= self.rdv_server_addrs != old;
         // Slot indices may have shifted: rerun the relay peer pass at once.
         self.relay_pass_ms = None;
         let announce = self.num_shards > 1 && self.shard_id == 0;
@@ -2488,6 +2492,12 @@ impl PeerManager {
         self.ctrl_route_device = device.filter(|d| !d.is_empty());
     }
 
+    /// Whether this manager runs a route thread (for tests).
+    #[cfg(test)]
+    pub(crate) fn route_thread_running(&self) -> bool {
+        self.ctrl_route_sync.is_some()
+    }
+
     /// See [`set_ctrl_route_device`](Self::set_ctrl_route_device).
     pub fn ctrl_route_device(&self) -> Option<&str> {
         self.ctrl_route_device.as_deref()
@@ -2890,6 +2900,10 @@ impl PeerManager {
     fn sync_ctrl_kernel_routes(&mut self) {
         use crate::ctrl_routes::Route;
         self.ctrl_underlay_dirty = false;
+        // Shard 0 alone owns the kernel's routes.
+        if self.shard_id != 0 {
+            return;
+        }
         let mut desired = std::collections::BTreeSet::new();
         for p in &self.peers {
             if self.ctrl_peers.contains(&p.pubkey) {
@@ -2908,12 +2922,15 @@ impl PeerManager {
         for &(ip, pfx) in self.static_allowed_v6.values().flatten() {
             desired.insert(Route::v6(ip, pfx));
         }
-        // Underlay addresses an exit route must not swallow.
+        // Underlay addresses an exit route must not swallow: peers, the
+        // controller, and every relay (primary, secondary, the controller's
+        // list, TLS/REALITY ones), or the relay path would loop.
         let underlay = self
             .peers
             .iter()
             .filter_map(|p| p.endpoint.map(|e| e.ip()))
-            .chain(self.ctrl_controller_ips.iter().copied());
+            .chain(self.ctrl_controller_ips.iter().copied())
+            .chain(self.rdv_server_addrs.iter().map(SocketAddr::ip));
         let desired = crate::ctrl_routes::for_kernel(&desired, underlay);
         if desired == self.ctrl_desired_routes {
             return;
