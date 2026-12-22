@@ -162,17 +162,19 @@ if [ "${YIP_TEST_AS_ROOT:-}" = 1 ]; then
 b|-rf|p%s%n|b\\x|e${ESC}[31m"
     printf '%s' "$HOSTILE" | tr '|' '\0' | (cd "$S" && xargs -0 touch --)
 
+    # shellcheck disable=SC2016 # printed for the admin, not run here
+    R0='[ "$(sysctl -n fs.protected_hardlinks 2>/dev/null)" = 1 ] || { echo "fs.protected_hardlinks is not 1; inspect each file by hand"; exit 1; }'
     R1="chown -h root:root /var/lib/yip-ctrl && chmod 0700 /var/lib/yip-ctrl"
     R2="find /var/lib/yip-ctrl -xdev -maxdepth 1 -type f -links 1 -user root \\( -name ctrl.db -o -name 'ctrl.db-*' -o -name ctrl.db.netmap-key -o -name relay.key \\) -exec chown yip-ctrl:yip-ctrl {} +"
     R3="chown -h yip-ctrl:yip-ctrl /var/lib/yip-ctrl"
     # check_refusal <label> <output>: the fixed repair, and no other line
     # that runs chown; planted names only escaped, in the listing.
     check_refusal() {
-        for r in "$R1" "$R2" "$R3"; do
+        for r in "$R0" "$R1" "$R2" "$R3"; do
             printf '%s\n' "$2" | grep -xF -- "  $r" >/dev/null \
                 || { printf '%s\n' "$2"; fail "$1 did not print the repair line: $r"; }
         done
-        rest=$(printf '%s\n' "$2" | grep -vxF -e "  $R1" -e "  $R2" -e "  $R3")
+        rest=$(printf '%s\n' "$2" | grep -vxF -e "  $R0" -e "  $R1" -e "  $R2" -e "  $R3")
         if printf '%s\n' "$rest" | grep chown >/dev/null; then
             printf '%s\n' "$2"; fail "$1 printed another chown command"
         fi
@@ -232,8 +234,34 @@ b|-rf|p%s%n|b\\x|e${ESC}[31m"
     check_refusal "OpenRC's start_pre" "$OUTPUT_RC"
     pass "Root case: OpenRC's start_pre refuses with the repair"
 
+    # A find that fails must not read as "nothing foreign": both refuse.
+    FSTUB=$(mktemp -d)
+    printf '#!/bin/sh\nexit 1\n' > "$FSTUB/find"; chmod +x "$FSTUB/find"
+    if OUT=$(PATH="$FSTUB:$PATH" sh "$REPO_ROOT/contrib/runit/yip-ctrl/run" 2>&1) \
+        || ! printf '%s\n' "$OUT" | grep -F "could not list" >/dev/null; then
+        echo "$OUT"; fail "the runit service did not refuse when find failed"
+    fi
+    if OUT=$(PATH="$FSTUB:$PATH" sh -c 'eerror() { printf "%s\n" "$*" >&2; }; . "$1"; start_pre' sh \
+        "$REPO_ROOT/contrib/openrc/yip-ctrl" 2>&1) \
+        || ! printf '%s\n' "$OUT" | grep -F "Could not list" >/dev/null; then
+        echo "$OUT"; fail "OpenRC's start_pre did not refuse when find failed"
+    fi
+    pass "Root case: runit and OpenRC refuse when find fails"
+
     # The admin follows the printed repair word for word.
-    if ! { sh -c "$R1" && sh -c "$R2" && sh -c "$R3"; }; then fail "the printed repair failed"; fi
+    # The check refuses without protected hard links (a stub sysctl here;
+    # BusyBox and Debian slim may lack procps, so the real one is stubbed too).
+    STUB=$(mktemp -d)
+    printf '#!/bin/sh\necho 0\n' > "$STUB/sysctl"; chmod +x "$STUB/sysctl"
+    if PATH="$STUB:$PATH" sh -c "$R0" >/dev/null 2>&1; then fail "the repair's check passed with fs.protected_hardlinks=0"; fi
+    printf '#!/bin/sh\ncat /proc/sys/fs/protected_hardlinks\n' > "$STUB/sysctl"
+    if [ "$(cat /proc/sys/fs/protected_hardlinks)" != 1 ]; then
+        echo "note: fs.protected_hardlinks is not 1 here; the check is bypassed for the rest"
+        printf '#!/bin/sh\necho 1\n' > "$STUB/sysctl"
+    fi
+    if ! { PATH="$STUB:$PATH" sh -c "$R0" && sh -c "$R1" && sh -c "$R2" && sh -c "$R3"; }; then
+        fail "the printed repair failed"
+    fi
     [ "$(owner "$S/ctrl.db")" = yip-ctrl ] || fail "the repair left ctrl.db $(owner "$S/ctrl.db")'s"
     [ "$(owner "$S/relay.key")" = yip-ctrl ] || fail "the repair left relay.key $(owner "$S/relay.key")'s"
     [ "$(owner "$S")" = yip-ctrl ] || fail "the repair left $S $(owner "$S")'s"

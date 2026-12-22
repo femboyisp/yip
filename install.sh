@@ -467,10 +467,14 @@ check_ctrl_state() {
             "(names shown with unusual characters as ?):"
         printf '%s\n' "$foreign"
         printf '%s\n' "Stop the service and any other yip-ctrl process, and move away anything" \
-            "listed that you do not recognise. Then run these three commands as root;" \
-            "the first locks yip-ctrl out of the directory, so nothing can change" \
-            "under the second:"
-        printf '%s\n' "  chown -h root:root /var/lib/yip-ctrl && chmod 0700 /var/lib/yip-ctrl" \
+            "listed that you do not recognise. Then run these commands as root;" \
+            "the first stops unless the kernel refuses hard links to files the user" \
+            "does not own (else a link can outlive its target as a lone link: then" \
+            "inspect each file by hand); the second locks yip-ctrl out of the" \
+            "directory, so nothing can change under the third:"
+        # shellcheck disable=SC2016 # printed for the admin, not run here
+        printf '%s\n' '  [ "$(sysctl -n fs.protected_hardlinks 2>/dev/null)" = 1 ] || { echo "fs.protected_hardlinks is not 1; inspect each file by hand"; exit 1; }' \
+            "  chown -h root:root /var/lib/yip-ctrl && chmod 0700 /var/lib/yip-ctrl" \
             "  find /var/lib/yip-ctrl -xdev -maxdepth 1 -type f -links 1 -user root \( -name ctrl.db -o -name 'ctrl.db-*' -o -name ctrl.db.netmap-key -o -name relay.key \) -exec chown yip-ctrl:yip-ctrl {} +" \
             "  chown -h yip-ctrl:yip-ctrl /var/lib/yip-ctrl"
         printf '%s\n' "Anything still listed afterwards (a hard link, say) is not yip-ctrl's: remove it." \
