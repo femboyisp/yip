@@ -17,16 +17,22 @@ on:
 permissions:
   contents: read
 
+# A newer push to a PR cancels the older run. Every other run gets its own
+# group: per commit for pushes and schedules, per run for manual dispatches.
+# With cancel-in-progress off, a run sharing a group would still cancel a
+# *pending* one, so a merge or a nightly run could drop another commit's run.
 concurrency:
-  group: fuzz-${{ github.event_name }}-${{ github.ref }}-${{ github.event_name == 'pull_request' && 'pr' || github.sha }}
-  # One group per event: a manual dispatch never shares a group with the
-  # nightly run, so it cannot cancel it, running or pending (which would file
-  # a false failure issue). Only a newer push to a PR cancels a run.
+  group: fuzz-${{ github.event_name }}-${{ github.ref }}-${{ github.event_name == 'pull_request' && 'pr' || github.event_name == 'workflow_dispatch' && github.run_id || github.sha }}
+  # A manual dispatch thus never shares a group with the nightly run, so it
+  # cannot cancel it (which would file a false failure issue).
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
   # Bump together with the cache keys below picking it up.
   CARGO_FUZZ_VERSION: "0.13.2"
+  # Pinned like cargo-fuzz: a new cargo-deny release can change its CLI or
+  # deny.toml handling and fail (or pass) this job without a change here.
+  CARGO_DENY_VERSION: "0.19.9"
 
 jobs:
   fuzz:
@@ -155,9 +161,13 @@ jobs:
         uses: actions/cache@v4
         with:
           path: ~/.cargo/bin/cargo-deny
-          key: ${{ runner.os }}-cargo-bin-deny-v1
-      - name: Install cargo-deny
-        run: command -v cargo-deny >/dev/null 2>&1 || cargo install cargo-deny --locked
+          key: ${{ runner.os }}-cargo-bin-deny-${{ env.CARGO_DENY_VERSION }}
+      - name: Install cargo-deny (if not cached)
+        run: |
+          if ! cargo deny --version 2>/dev/null | grep -qx "cargo-deny $CARGO_DENY_VERSION"; then
+            cargo install cargo-deny --version "$CARGO_DENY_VERSION" --locked --force
+          fi
+          cargo deny --version
       - name: fuzz/Cargo.lock matches Cargo.lock
         run: python3 scripts/check-fuzz-lock.py
       # cargo-deny finds the repository's deny.toml by walking up from the

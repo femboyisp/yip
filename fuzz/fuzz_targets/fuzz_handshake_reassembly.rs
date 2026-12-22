@@ -99,6 +99,14 @@ fuzz_target!(|data: &[u8]| {
                 // per input: every fragment scans all sessions, so repeated
                 // floods only slow the fuzzer down.
                 flooded = true;
+                // From a source `src()` never yields: an op-0 datagram can carry
+                // any message id, so a flood from `None` could land on a session
+                // it planted and the "fresh session" assert below would fail on
+                // correct code.
+                let flood_src = Some(SocketAddr::new(
+                    IpAddr::V4(Ipv4Addr::new(192, 0, 2, 250)),
+                    51820,
+                ));
                 let n = usize::from(input.u8().unwrap_or(0)) + MAX_REASSEMBLY_SESSIONS / 2;
                 for _ in 0..n {
                     flood_id = flood_id.wrapping_add(1);
@@ -111,7 +119,7 @@ fuzz_target!(|data: &[u8]| {
                         offset: 0,
                         payload: vec![0xAA; 16],
                     };
-                    assert_eq!(re.add_fragment_from(None, &frag), Ok(None));
+                    assert_eq!(re.add_fragment_from(flood_src, &frag), Ok(None));
                 }
             }
             _ => {

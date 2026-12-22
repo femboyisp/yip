@@ -31,8 +31,9 @@ permissions: {}
 jobs:
   wan-benchmark:
     runs-on: ubuntu-22.04
-    # The AWS/SSH secrets live in the wan-aws environment: a required reviewer
-    # approves each run, and only main may deploy to it. results-pr holds no
+    # The wan-aws environment gates when this job runs: a required reviewer
+    # approves each run, and only main may deploy to it. It holds no secrets;
+    # the job reads the repository-level AWS secrets. results-pr holds no
     # secrets and uses no environment.
     environment: wan-aws
     permissions:
@@ -77,17 +78,20 @@ jobs:
             echo "region_b=$REGION_B"
           } >> "$GITHUB_OUTPUT"
 
+          # A dispatch whose credentials are missing fails rather than passing
+          # green without benchmarking. skip=true still keeps the always()
+          # steps below (artifact upload, teardown) from running.
           if [ "$MODE" = "aws" ]; then
             if [ -z "$AWS_ACCESS_KEY_ID" ] || [ -z "$AWS_SECRET_ACCESS_KEY" ]; then
-              echo "::notice::AWS credentials (AWS_ACCESS_KEY_ID / AWS_SECRET_ACCESS_KEY) not set; skipping WAN benchmark."
+              echo "::error::AWS_ACCESS_KEY_ID / AWS_SECRET_ACCESS_KEY repository secrets are not set."
               echo "skip=true" >> "$GITHUB_OUTPUT"
-              exit 0
+              exit 1
             fi
           elif [ "$MODE" = "static" ]; then
             if [ -z "$WAN_HOST_A" ] || [ -z "$WAN_SSH_KEY" ]; then
-              echo "::notice::Static WAN credentials (WAN_HOST_A / WAN_SSH_KEY) not set; skipping WAN benchmark."
+              echo "::error::Static mode needs WAN_HOST_A and WAN_SSH_KEY secrets, which are not set."
               echo "skip=true" >> "$GITHUB_OUTPUT"
-              exit 0
+              exit 1
             fi
           else
             echo "::error::Unknown mode: $MODE"
@@ -194,12 +198,12 @@ jobs:
           if-no-files-found: ignore
 
   # Results always land through a pull request: never push to main.
-  # Only a run of main proposes results: a run of another branch would put
-  # that branch's unreviewed changes into the results PR. Its results are
-  # still uploaded as artifacts above.
+  # The wan-aws environment's branch policy refuses a dispatch of any branch
+  # but main, so the benchmark job only runs main's code; the ref check below
+  # keeps this job main-only as well.
   #
   # This job runs nothing the benchmark job could have changed: it checks out
-  # main itself and copies in only the two result paths from the artifact.
+  # main itself and copies in only the expected result files from the artifact.
   #
   # A PR opened with GITHUB_TOKEN does not trigger other workflows, so the
   # results PR gets no CI until someone pushes to its branch or closes and

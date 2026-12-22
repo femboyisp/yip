@@ -5,29 +5,25 @@
 # libtest print "running 0 tests" and exit 0, so a CI step would pass while
 # checking nothing. This wrapper fails such a step.
 #
-# usage: scripts/require-tests.sh [--each] [--min N] -- <command...>
+# usage: scripts/require-tests.sh [--each] -- <command...>
 #   (default)  the command must pass at least one test in total. Use this for
 #              whole-package commands, where doctests and test-less targets
 #              legitimately print "running 0 tests".
 #   --each     every test binary the command runs must pass at least one test
 #              (an #[ignore]d test does not count).
 #              Use this for commands narrowed with --lib/--test and filters.
-#   --min N    the command must pass at least N tests in total (e.g. one per
-#              exact name filter, so a single vanished filter is caught).
 set -uo pipefail
 
 each=0
-min=1
 while [ $# -gt 0 ]; do
     case "$1" in
         --each) each=1; shift ;;
-        --min) min="$2"; shift 2 ;;
         --) shift; break ;;
         *) echo "require-tests: unknown option $1" >&2; exit 2 ;;
     esac
 done
 if [ $# -eq 0 ]; then
-    echo "usage: $0 [--each] [--min N] -- <command...>" >&2
+    echo "usage: $0 [--each] -- <command...>" >&2
     exit 2
 fi
 
@@ -63,8 +59,8 @@ if [ "$each" -eq 1 ] && [ "$zero" -ne 0 ]; then
     echo "require-tests: $zero test binaries passed 0 tests (a filter matches nothing, or all ignored?)" >&2
     exit 1
 fi
-if [ "$total" -lt "$min" ]; then
-    echo "require-tests: $total tests passed, expected at least $min" >&2
+if [ "$total" -eq 0 ]; then
+    echo "require-tests: no test passed (a filter matches nothing, or all ignored?)" >&2
     exit 1
 fi
 echo "require-tests: $total tests passed in $binaries test binaries"
