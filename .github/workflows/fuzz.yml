@@ -157,8 +157,11 @@ jobs:
           key: ${{ runner.os }}-cargo-bin-deny-v1
       - name: Install cargo-deny
         run: command -v cargo-deny >/dev/null 2>&1 || cargo install cargo-deny --locked
+      # cargo-deny finds the repository's deny.toml by walking up from the
+      # manifest (the libfuzzer-sys NCSA exception lives there). No --config:
+      # newer cargo-deny releases no longer accept it after `check`.
       - name: License + advisory check of fuzz/Cargo.lock
-        run: cargo deny --manifest-path fuzz/Cargo.toml check --config deny.toml
+        run: cargo deny --manifest-path fuzz/Cargo.toml check
 
   # A failed scheduled run would otherwise go unnoticed. This job runs no PR
   # code, so it alone gets `issues: write`.
