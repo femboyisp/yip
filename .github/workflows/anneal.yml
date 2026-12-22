@@ -1,4 +1,9 @@
 ---
+# Verifies the Lean proof units under verify/anneal/ (Receipt v3, untainted).
+# Only functions whose source file builds with core/std alone can be captured by
+# cargo-anneal 0.2.0-alpha.19 (no --extern support). The #490 targets that are
+# not eligible (yip-wire, yip-obf, yip-io SPSC ring math, the yip-transport FEC
+# bitset) and the reason for each are listed in verify/anneal/README.md.
 name: Anneal Formal Verification
 on:
   push:

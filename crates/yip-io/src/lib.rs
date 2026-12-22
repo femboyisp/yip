@@ -814,13 +814,16 @@ pub fn enable_udp_gro(sock: &UdpSocket) -> io::Result<()> {
 ///
 /// Returns `Ok(())` on success, or an `io::Error` if affinity could not be set.
 pub fn pin_current_thread(core: usize) -> io::Result<()> {
-    // SAFETY: `set` is a valid, fully-initialized `cpu_set_t` local; `CPU_SET`
-    // and `sched_setaffinity` only read/write within its bounds, and
-    // `size_of::<cpu_set_t>()` matches the buffer we pass.
+    // SAFETY: `cpu_set_t` is a plain bit array; all-zero bytes are a valid value.
+    let mut set: libc::cpu_set_t = unsafe { std::mem::zeroed() };
+    // SAFETY: `set` is a valid, initialized local; `CPU_ZERO` writes only within it.
+    unsafe { libc::CPU_ZERO(&mut set) };
+    // SAFETY: `set` is a valid local; `CPU_SET` indexes its bit array (a bounds-checked
+    // slice index, so an out-of-range `core` panics instead of writing outside it).
+    unsafe { libc::CPU_SET(core, &mut set) };
+    // SAFETY: `set` is a fully-initialized `cpu_set_t`, and `size_of::<cpu_set_t>()`
+    // is the size of the buffer we pass; the kernel only reads it.
     let rc = unsafe {
-        let mut set: libc::cpu_set_t = std::mem::zeroed();
-        libc::CPU_ZERO(&mut set);
-        libc::CPU_SET(core, &mut set);
         libc::sched_setaffinity(0, std::mem::size_of::<libc::cpu_set_t>(), &raw const set)
     };
     if rc != 0 {
@@ -835,14 +838,18 @@ pub fn pin_current_thread(core: usize) -> io::Result<()> {
 /// Every CPU is asked for; the kernel keeps only those the process's
 /// cpuset allows.
 pub fn unpin_current_thread() -> io::Result<()> {
+    // SAFETY: `cpu_set_t` is a plain bit array; all-zero bytes are a valid value.
+    let mut set: libc::cpu_set_t = unsafe { std::mem::zeroed() };
+    // SAFETY: `set` is a valid, initialized local; `CPU_ZERO` writes only within it.
+    unsafe { libc::CPU_ZERO(&mut set) };
+    for cpu in 0..libc::CPU_SETSIZE as usize {
+        // SAFETY: `set` is a valid local and `cpu < CPU_SETSIZE`, so `CPU_SET`
+        // writes a bit inside its array.
+        unsafe { libc::CPU_SET(cpu, &mut set) };
+    }
     // SAFETY: as in `pin_current_thread`: a fully-initialized local
-    // `cpu_set_t`, written within its bounds, passed with its own size.
+    // `cpu_set_t`, passed with its own size; the kernel only reads it.
     let rc = unsafe {
-        let mut set: libc::cpu_set_t = std::mem::zeroed();
-        libc::CPU_ZERO(&mut set);
-        for cpu in 0..libc::CPU_SETSIZE as usize {
-            libc::CPU_SET(cpu, &mut set);
-        }
         libc::sched_setaffinity(0, std::mem::size_of::<libc::cpu_set_t>(), &raw const set)
     };
     if rc != 0 {
@@ -1047,15 +1054,18 @@ mod tests {
                 libc::SO_RCVBUF,
                 std::ptr::addr_of!(small_val).cast(),
                 len,
-            );
+            )
+        };
+        // SAFETY: as above, for SO_SNDBUF.
+        unsafe {
             libc::setsockopt(
                 sock.as_raw_fd(),
                 libc::SOL_SOCKET,
                 libc::SO_SNDBUF,
                 std::ptr::addr_of!(small_val).cast(),
                 len,
-            );
-        }
+            )
+        };
         let initial_rcv = query_buffer(libc::SO_RCVBUF);
         let initial_snd = query_buffer(libc::SO_SNDBUF);
 
@@ -1222,16 +1232,53 @@ mod tests {
 
     /// The CPUs the calling thread may run on.
     fn allowed_cpus() -> usize {
-        // SAFETY: a zeroed local `cpu_set_t`, filled by the kernel within
-        // the size passed.
-        unsafe {
-            let mut set: libc::cpu_set_t = std::mem::zeroed();
-            assert_eq!(
-                libc::sched_getaffinity(0, std::mem::size_of::<libc::cpu_set_t>(), &raw mut set),
-                0
-            );
-            libc::CPU_COUNT(&set) as usize
-        }
+        // SAFETY: `cpu_set_t` is a plain bit array; all-zero bytes are a valid value.
+        let mut set: libc::cpu_set_t = unsafe { std::mem::zeroed() };
+        // SAFETY: a valid local `cpu_set_t`, filled by the kernel within the size passed.
+        let rc = unsafe {
+            libc::sched_getaffinity(0, std::mem::size_of::<libc::cpu_set_t>(), &raw mut set)
+        };
+        assert_eq!(rc, 0);
+        // SAFETY: `set` is a fully-initialized `cpu_set_t`; `CPU_COUNT` only reads it.
+        unsafe { libc::CPU_COUNT(&set) as usize }
+    }
+
+    /// The calling thread's affinity mask.
+    fn affinity() -> libc::cpu_set_t {
+        // SAFETY: `cpu_set_t` is a plain bit array; all-zero bytes are a valid value.
+        let mut set: libc::cpu_set_t = unsafe { std::mem::zeroed() };
+        // SAFETY: a valid local `cpu_set_t`, filled by the kernel within the size passed.
+        let rc = unsafe {
+            libc::sched_getaffinity(0, std::mem::size_of::<libc::cpu_set_t>(), &raw mut set)
+        };
+        assert_eq!(rc, 0, "sched_getaffinity: {}", io::Error::last_os_error());
+        set
+    }
+
+    /// Pinning leaves the thread allowed on exactly the requested core.
+    #[test]
+    fn pin_current_thread_allows_exactly_that_core() {
+        std::thread::spawn(|| {
+            let before = affinity();
+            let cpus: Vec<usize> = (0..libc::CPU_SETSIZE as usize)
+                // SAFETY: `before` is a fully-initialized `cpu_set_t`; `CPU_ISSET`
+                // bounds-checks `cpu` and only reads it.
+                .filter(|&cpu| unsafe { libc::CPU_ISSET(cpu, &before) })
+                .collect();
+            // Pin to the last allowed CPU, so a no-op pin (which leaves every
+            // allowed CPU set) cannot pass when more than one is allowed.
+            let core = *cpus.last().expect("at least one allowed CPU");
+            pin_current_thread(core).expect("pin to an allowed CPU");
+            let after = affinity();
+            // SAFETY: `after` is a fully-initialized `cpu_set_t`; `CPU_COUNT` only reads it.
+            let count = unsafe { libc::CPU_COUNT(&after) };
+            assert_eq!(count, 1, "pinned thread may run on {count} CPUs, not 1");
+            // SAFETY: as above; `CPU_ISSET` bounds-checks `core` and only reads `after`.
+            let pinned = unsafe { libc::CPU_ISSET(core, &after) };
+            assert!(pinned, "pinned to CPU {core}");
+        })
+        .join()
+        .unwrap();
     }
 
     /// A thread spawned from a pinned one gets back every CPU the process
@@ -1485,8 +1532,10 @@ mod peer_cred_tests {
     fn a_peer_reports_this_processes_user_and_groups() {
         let (a, _b) = std::os::unix::net::UnixStream::pair().expect("pair");
         let cred = get_unix_peer_cred(&a).expect("cred");
-        // SAFETY: getegid/geteuid have no preconditions.
-        let (uid, gid) = unsafe { (libc::geteuid(), libc::getegid()) };
+        // SAFETY: geteuid has no preconditions.
+        let uid = unsafe { libc::geteuid() };
+        // SAFETY: getegid has no preconditions.
+        let gid = unsafe { libc::getegid() };
         assert_eq!((cred.uid, cred.gid), (uid, gid));
         assert!(cred.in_group(gid));
         // SAFETY: a zero-length query returns the count and writes nothing.
