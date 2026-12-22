@@ -185,7 +185,10 @@ impl DfClearCache {
 /// the io_uring driver calls this only while none of its UDP sends is queued
 /// or in flight (a send that met a full buffer is retried from task work,
 /// which can run on return from these very syscalls, and under
-/// `YIP_URING_SQPOLL` a kernel thread submits on its own).
+/// `YIP_URING_SQPOLL` a kernel thread submits on its own). That driver waits
+/// 10 ms for its ring at most: under sustained sends to other peers, or a
+/// send buffer kept full, the ring may never drain, so past that the window
+/// remains, and a ring send can still go out with DF clear.
 ///
 /// Why not something narrower: Linux has no per-message DF for IPv4 (no
 /// `IP_MTU_DISCOVER` control message), and `IPV6_DONTFRAG` as one does not

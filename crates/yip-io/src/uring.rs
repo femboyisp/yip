@@ -69,6 +69,12 @@ const TICK_RESERVED_SLOTS: usize = 32;
 /// [`UringDriver::queue_df_clear`]); past this they are dropped like a send
 /// to a full buffer.
 const MAX_DF_CLEAR_BACKLOG: usize = 1024;
+/// Longest a DF-clear datagram waits for the ring's UDP sends to finish:
+/// one tick timeout. Past it, it goes anyway (the window
+/// [`crate::local_mtu::send_df_clear`] describes): under sustained load to
+/// other peers, or a send buffer kept full, the ring may never drain, and
+/// handshakes, gossip and the DF-clear peer's data must not wait for it.
+const MAX_DF_CLEAR_WAIT_MS: u64 = 10;
 const TAG_SHIFT: u32 = 56;
 const TAG_UDP_RECV: u64 = 1_u64 << TAG_SHIFT;
 const TAG_TUN_RECV: u64 = 2_u64 << TAG_SHIFT;
@@ -238,6 +244,8 @@ pub struct UringDriver {
     /// DF-clear datagrams waiting, in order, until no UDP send of the ring is
     /// queued or in flight (#538 follow-up).
     df_clear_backlog: VecDeque<(SocketAddr, Vec<u8>)>,
+    /// When the oldest datagram in `df_clear_backlog` was queued.
+    df_clear_waiting_since_ms: u64,
     /// Send slots held, of any kind.
     in_flight_used: usize,
     /// Set while `tick`'s datagrams are queued: they may take the
@@ -334,6 +342,7 @@ impl UringDriver {
             free_bufs: Vec::with_capacity(SEND_SLOTS),
             tun_backlog: VecDeque::new(),
             df_clear_backlog: VecDeque::new(),
+            df_clear_waiting_since_ms: 0,
             tun_in_flight: 0,
             in_flight_used: 0,
             queuing_tick: false,
@@ -566,7 +575,8 @@ impl UringDriver {
     /// inside that switch (retried from task work after a full buffer, which
     /// can run on return from the `setsockopt` itself, or submitted by an
     /// `SQPOLL` thread) would go with DF clear too. Until then it waits in
-    /// [`Self::df_clear_backlog`], sent once the last such send is reaped.
+    /// [`Self::df_clear_backlog`], sent once the last such send is reaped,
+    /// or after [`MAX_DF_CLEAR_WAIT_MS`] if that does not come.
     fn queue_df_clear(&mut self, dst: SocketAddr, bytes: &[u8]) {
         if self.udp_in_flight() == 0 && self.df_clear_backlog.is_empty() {
             self.send_df_clear_now(dst, bytes);
@@ -575,6 +585,9 @@ impl UringDriver {
         if self.df_clear_backlog.len() >= MAX_DF_CLEAR_BACKLOG {
             self.dropped_sends += 1;
             return;
+        }
+        if self.df_clear_backlog.is_empty() {
+            self.df_clear_waiting_since_ms = self.now_ms();
         }
         let mut buf = self.free_bufs.pop().unwrap_or_default();
         buf.clear();
@@ -590,6 +603,20 @@ impl UringDriver {
             let Some((dst, buf)) = self.df_clear_backlog.pop_front() else {
                 return;
             };
+            self.send_df_clear_now(dst, &buf);
+            self.recycle_buf(buf);
+        }
+    }
+
+    /// Send the waiting DF-clear datagrams if the oldest has waited
+    /// [`MAX_DF_CLEAR_WAIT_MS`], whatever the ring holds. Called once a pass.
+    fn expire_df_clear_backlog(&mut self, now_ms: u64) {
+        if self.df_clear_backlog.is_empty()
+            || now_ms.saturating_sub(self.df_clear_waiting_since_ms) < MAX_DF_CLEAR_WAIT_MS
+        {
+            return;
+        }
+        while let Some((dst, buf)) = self.df_clear_backlog.pop_front() {
             self.send_df_clear_now(dst, &buf);
             self.recycle_buf(buf);
         }
@@ -1081,6 +1108,8 @@ impl UringDriver {
 
     /// Process at least one CQE and dispatch resulting I/O.
     pub fn poll_once<D: Dispatch>(&mut self, d: &mut D) -> io::Result<()> {
+        // DF-clear datagrams that waited too long for the ring go now.
+        self.expire_df_clear_backlog(self.now_ms());
         // Flush SQEs queued by the previous iteration's processing (re-armed
         // recvs, sends). Then reap completions, busy-polling the completion
         // queue for a bounded window before falling back to a blocking wait.
@@ -2218,6 +2247,16 @@ mod tests {
         }
         assert_eq!(driver.df_clear_waiting(), MAX_DF_CLEAR_BACKLOG);
         assert_eq!(driver.dropped_sends(), dropped + 3);
+        // A ring send that never finishes (here: never submitted) holds
+        // them only so long.
+        let since = driver.df_clear_waiting_since_ms;
+        driver.expire_df_clear_backlog(since + MAX_DF_CLEAR_WAIT_MS - 1);
+        assert_eq!(driver.df_clear_waiting(), MAX_DF_CLEAR_BACKLOG);
+        assert_eq!(driver.udp_in_flight(), 1, "the ring send still waits");
+        driver.expire_df_clear_backlog(since + MAX_DF_CLEAR_WAIT_MS);
+        assert_eq!(driver.df_clear_waiting(), 0);
+        assert_eq!(recv_all(&mut driver, 1)[0], 6, "sent before the ring send");
+        assert!(crate::is_no_fragment(&b).unwrap());
         // SAFETY: these fds came from `pipe2` and are still open here.
         unsafe { libc::close(tun_rd) };
         // SAFETY: `tun_wr` is likewise open, owned here, and closed only once.

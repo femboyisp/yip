@@ -240,6 +240,9 @@ struct DfClearRaise {
     probe: Option<(u16, u64)>,
     /// Probes sent since the timer last fired.
     tries: u8,
+    /// Ids of this cycle's probes: an ack of any, however late, proves the
+    /// path carries the floor with DF set.
+    ids: [Option<u16>; DF_CLEAR_RAISE_TRIES as usize],
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -1305,7 +1308,7 @@ impl DataPlane {
         // The hold moves: the old epoch's would outlive a recovery seen here.
         if old.df_clear && old.peer_addr == self.peer_addr {
             self.set_df_clear(true);
-            self.df_raise = old.df_raise;
+            self.df_raise = std::mem::take(&mut old.df_raise);
             if self.df_raise.probe.take().is_some() {
                 self.df_raise.tries = self.df_raise.tries.saturating_sub(1);
             }
@@ -1765,6 +1768,7 @@ impl DataPlane {
         now_ms: u64,
     ) -> Option<crate::pipeline_work::OutboundWorkItem> {
         self.step_keys(now_ms);
+        self.refresh_egress_df_clear();
         if !inner.is_empty() {
             self.last_traffic_ms = now_ms;
             self.note_data();
@@ -1853,6 +1857,7 @@ impl DataPlane {
             clamped_syn,
             wire_counter,
             dst: self.peer_addr,
+            df_clear: self.egress_df_clear,
             conn_tag: self.conn_tag,
             data_type,
             class,
@@ -2759,7 +2764,7 @@ impl DataPlane {
                 probe_id,
                 accepted_symbol_size,
             } => {
-                if self.df_raise.probe.is_some_and(|(id, _)| id == probe_id) {
+                if self.df_clear && self.df_raise.ids.contains(&Some(probe_id)) {
                     self.df_clear_recovered();
                     return Outcome::None;
                 }
@@ -3287,9 +3292,10 @@ impl DataPlane {
     ///
     /// [`DF_CLEAR_RAISE_MS`] after the fallback, a floor-size probe goes with
     /// DF set. Acknowledged, the path carries the floor unfragmented again
-    /// ([`Self::df_clear_recovered`]). Not acknowledged within a round wait,
-    /// it is tried again, [`DF_CLEAR_RAISE_TRIES`] times in all, and then the
-    /// timer starts over with DF clear kept.
+    /// ([`Self::df_clear_recovered`]); an ack of any of the cycle's tries
+    /// counts, late ones too. Not acknowledged within a round wait, it is
+    /// tried again, [`DF_CLEAR_RAISE_TRIES`] times in all, and then the timer
+    /// starts over with DF clear kept.
     fn df_clear_raise(&mut self, now_ms: u64) -> Option<ControlFrame> {
         if !self.df_clear || !self.bh_enabled {
             return None;
@@ -3309,6 +3315,10 @@ impl DataPlane {
             return None;
         }
         let id = self.next_bh_probe_id();
+        if self.df_raise.tries == 0 {
+            self.df_raise.ids = [None; DF_CLEAR_RAISE_TRIES as usize];
+        }
+        self.df_raise.ids[usize::from(self.df_raise.tries) % self.df_raise.ids.len()] = Some(id);
         self.df_raise.tries += 1;
         self.df_raise.probe = Some((id, now_ms));
         let floor = yip_transport::plpmtu::PLPMTU_LADDER[0];
@@ -3341,8 +3351,7 @@ impl DataPlane {
         self.set_df_clear(true);
         self.df_raise = DfClearRaise {
             next_ms: now_ms.saturating_add(DF_CLEAR_RAISE_MS),
-            probe: None,
-            tries: 0,
+            ..DfClearRaise::default()
         };
         let floor = yip_transport::plpmtu::PLPMTU_LADDER[0];
         let from = self.transport.symbol_size();
@@ -7394,6 +7403,11 @@ mod tests {
         let dgs = c.on_tun_packet(&[0x45u8; 1000], 10).to_vec();
         assert!(!dgs.is_empty() && dgs.iter().all(|d| d.df_clear));
         assert!(!c.df_clear, "c holds nothing itself");
+        // Pipeline mode too: the worker's item carries the flag.
+        let item = c
+            .prepare_outbound_item(&[0x45u8; 100], 0, 11)
+            .expect("item");
+        assert!(item.df_clear);
         for i in 0..30u64 {
             if let Some(out) = c.tick(20 + i * 1_000) {
                 assert!(out.iter().all(|d| d.df_clear && d.bytes.len() < 1250));
@@ -7402,6 +7416,44 @@ mod tests {
         a.df_clear_recovered();
         let dgs = c.on_tun_packet(&[0x45u8; 1000], 40_000).to_vec();
         assert!(!dgs.is_empty() && dgs.iter().all(|d| !d.df_clear));
+        let item = c
+            .prepare_outbound_item(&[0x45u8; 100], 0, 40_001)
+            .expect("item");
+        assert!(!item.df_clear);
+    }
+
+    /// An ack of an earlier try of the cycle counts, however late: any
+    /// DF-set floor probe acknowledged proves the path.
+    #[test]
+    fn a_late_raise_probe_ack_still_ends_df_clear() {
+        let (mut a, mut b) = pair_for_black_hole();
+        report_large_lost(&mut a, &mut b, 64, 1416, 100);
+        let _ = run_df_clear_rounds(&mut a, &mut b, 100, 12);
+        assert!(a.df_clear);
+        let due = a.df_raise.next_ms;
+        let (sent_ms, first) = tick_until_raise_probe(&mut a, due);
+        let mut now_ms = sent_ms;
+        // All three tries time out; the timer starts over.
+        for _ in 1..DF_CLEAR_RAISE_TRIES {
+            now_ms += a.bh_round_wait();
+            let (t, _) = tick_until_raise_probe(&mut a, now_ms);
+            now_ms = t;
+        }
+        now_ms += a.bh_round_wait();
+        assert!(a.df_clear_raise(now_ms).is_none());
+        assert!(a.df_raise.probe.is_none() && a.df_clear);
+        // Now the first try's ack arrives.
+        let acks: Vec<Vec<u8>> = match b.on_udp_datagram(&first[0].0, now_ms + 1) {
+            Outcome::Send(out) => out.iter().map(|d| d.bytes.clone()).collect(),
+            _ => Vec::new(),
+        };
+        assert_eq!(acks.len(), 1);
+        let _ = a.on_udp_datagram(&acks[0], now_ms + 2);
+        assert!(!a.df_clear, "a late ack ends it");
+        assert_eq!(
+            a.counters.mtu_df_clear_recoveries.load(Ordering::Relaxed),
+            1
+        );
     }
 
     /// A round is judged once its wait is over, not before; a large probe
