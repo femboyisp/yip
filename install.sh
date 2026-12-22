@@ -436,34 +436,47 @@ create_ctrl_user() {
     elif [ -d /var/lib/yip-ctrl ] && [ ! -L /var/lib/yip-ctrl ] \
         && [ "$($SUDO stat -c %u /var/lib/yip-ctrl)" = 0 ]; then
         # Still root's (made by hand, say): only the directory itself.
-        $SUDO chown yip-ctrl:yip-ctrl /var/lib/yip-ctrl || return 1
+        $SUDO chown -h yip-ctrl:yip-ctrl /var/lib/yip-ctrl || return 1
         $SUDO chmod 0700 /var/lib/yip-ctrl || return 1
     fi
 }
 
-# Entries yip-ctrl does not own (a database root made earlier, say) are
-# reported, never chowned: the service can write here, so a file it swapped
-# for a hard link to /etc/shadow would be handed to it. The names are the
-# service user's to choose, so they are shown with anything unusual as "?"
-# and never put into the printed command, which names only the files
-# yip-ctrl itself keeps here.
+# Entries yip-ctrl does not own (a database or relay.key root made earlier,
+# say) are reported, never chowned here: the service can write to the
+# directory, so a file it swapped for a hard link to /etc/shadow would be
+# handed to it. The names are the service user's to choose, so they are
+# shown with anything unusual as "?" and never put into the printed repair,
+# which first locks yip-ctrl out of the directory (root:root) so nothing can
+# change under it, then hands over only root's single-link files with
+# yip-ctrl's own names. A root lost+found (a dedicated mount) is fine.
 check_ctrl_state() {
-    [ -d /var/lib/yip-ctrl ] || return 0
-    foreign=$($SUDO find /var/lib/yip-ctrl -xdev -mindepth 1 -maxdepth 1 ! -user yip-ctrl -exec sh -c '
+    ctrl_state=/var/lib/yip-ctrl
+    [ -d "$ctrl_state" ] || return 0
+    if ! foreign=$($SUDO find "$ctrl_state" -xdev -mindepth 1 -maxdepth 1 ! -user yip-ctrl ! \( -type d -name lost+found \) -exec sh -c '
             for f; do
                 printf "  %s: " "$(stat -c "%U, %h link(s), %F" -- "$f")"
                 printf "%s" "$f" | LC_ALL=C tr -c "A-Za-z0-9._/+=,:@-" "?"
                 printf "\n"
-            done' sh {} +) || return 1
+            done' sh {} +); then
+        echo "Error: could not list $ctrl_state to check who owns its files." >&2
+        return 1
+    fi
     [ -z "$foreign" ] && return 0
     {
-        printf '%s\n' "Error: /var/lib/yip-ctrl holds entries yip-ctrl does not own" \
+        printf '%s\n' "Error: $ctrl_state holds entries yip-ctrl does not own" \
             "(names shown with unusual characters as ?):"
         printf '%s\n' "$foreign"
-        printf '%s\n' "yip-ctrl cannot use them. Stop the service; check that each is a" \
-            "regular file with one link that you expect, and move anything else" \
-            "out; then hand yip-ctrl's own files over (ignore any it reports missing):" \
-            "  chown -h yip-ctrl:yip-ctrl /var/lib/yip-ctrl/ctrl.db /var/lib/yip-ctrl/ctrl.db-wal /var/lib/yip-ctrl/ctrl.db-shm /var/lib/yip-ctrl/ctrl.db.netmap-key"
+        printf '%s\n' "Stop the service and any other yip-ctrl process, and move away anything" \
+            "listed that you do not recognise. Then run these three commands as root;" \
+            "the first locks yip-ctrl out of the directory, so nothing can change" \
+            "under the second:"
+        printf '%s\n' "  chown -h root:root /var/lib/yip-ctrl && chmod 0700 /var/lib/yip-ctrl" \
+            "  find /var/lib/yip-ctrl -xdev -maxdepth 1 -type f -links 1 -user root \( -name ctrl.db -o -name 'ctrl.db-*' -o -name ctrl.db.netmap-key -o -name relay.key \) -exec chown yip-ctrl:yip-ctrl {} +" \
+            "  chown -h yip-ctrl:yip-ctrl /var/lib/yip-ctrl"
+        printf '%s\n' "Anything still listed afterwards (a hard link, say) is not yip-ctrl's: remove it." \
+            "The binaries are in $BINDIR and the $DETECTED_INIT service files are" \
+            "installed; only yip-ctrl will not start until this is fixed. Run" \
+            "install.sh again afterwards to check."
     } >&2
     return 1
 }

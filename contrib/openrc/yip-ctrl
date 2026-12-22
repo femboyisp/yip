@@ -25,15 +25,17 @@ start_pre() {
 		checkpath -d -m 0700 -o yip-ctrl:yip-ctrl "$state" || return 1
 	elif [ -d "$state" ] && [ ! -L "$state" ] && [ "$(stat -c %u "$state")" = 0 ]; then
 		# Still root's: only the directory itself.
-		chown yip-ctrl:yip-ctrl "$state" && chmod 0700 "$state" || return 1
+		chown -h yip-ctrl:yip-ctrl "$state" && chmod 0700 "$state" || return 1
 	fi
-	# Entries yip-ctrl does not own (a database root made earlier, say) are
-	# reported, never chowned: the service can write here, so a file it swapped
-	# for a hard link to /etc/shadow would be handed to it. The names are the
-	# service user's to choose, so they are shown with anything unusual as "?"
-	# and never put into the printed command, which names only the files
-	# yip-ctrl itself keeps here.
-	foreign=$(find "$state" -xdev -mindepth 1 -maxdepth 1 ! -user yip-ctrl -exec sh -c '
+	# Entries yip-ctrl does not own (a database or relay.key root made earlier,
+	# say) are reported, never chowned here: the service can write to the
+	# directory, so a file it swapped for a hard link to /etc/shadow would be
+	# handed to it. The names are the service user's to choose, so they are
+	# shown with anything unusual as "?" and never put into the printed repair,
+	# which first locks yip-ctrl out of the directory (root:root) so nothing can
+	# change under it, then hands over only root's single-link files with
+	# yip-ctrl's own names. A root lost+found (a dedicated mount) is fine.
+	foreign=$(find "$state" -xdev -mindepth 1 -maxdepth 1 ! -user yip-ctrl ! \( -type d -name lost+found \) -exec sh -c '
 		for f; do
 			printf "  %s: " "$(stat -c "%U, %h link(s), %F" -- "$f")"
 			printf "%s" "$f" | LC_ALL=C tr -c "A-Za-z0-9._/+=,:@-" "?"
@@ -43,10 +45,14 @@ start_pre() {
 		eerror "$state holds entries yip-ctrl does not own"
 		eerror "(names shown with unusual characters as ?):"
 		printf '%s\n' "$foreign" | while IFS= read -r line; do eerror "$line"; done
-		eerror "Stop the service; check that each is a regular file with one link"
-		eerror "that you expect, and move anything else out; then hand yip-ctrl's"
-		eerror "own files over (ignore any it reports missing):"
-		eerror "  chown -h yip-ctrl:yip-ctrl /var/lib/yip-ctrl/ctrl.db /var/lib/yip-ctrl/ctrl.db-wal /var/lib/yip-ctrl/ctrl.db-shm /var/lib/yip-ctrl/ctrl.db.netmap-key"
+		eerror "Stop the service and any other yip-ctrl process, and move away anything"
+		eerror "listed that you do not recognise. Then run these three commands as root;"
+		eerror "the first locks yip-ctrl out of the directory, so nothing can change"
+		eerror "under the second:"
+		eerror "  chown -h root:root /var/lib/yip-ctrl && chmod 0700 /var/lib/yip-ctrl"
+		eerror "  find /var/lib/yip-ctrl -xdev -maxdepth 1 -type f -links 1 -user root \( -name ctrl.db -o -name 'ctrl.db-*' -o -name ctrl.db.netmap-key -o -name relay.key \) -exec chown yip-ctrl:yip-ctrl {} +"
+		eerror "  chown -h yip-ctrl:yip-ctrl /var/lib/yip-ctrl"
+		eerror "Anything still listed afterwards (a hard link, say) is not yip-ctrl's: remove it."
 		return 1
 	fi
 	if [ ! -f /etc/yip-ctrl/admin-token ]; then

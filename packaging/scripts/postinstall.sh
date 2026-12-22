@@ -18,7 +18,12 @@ if ! getent passwd yip-ctrl >/dev/null 2>&1; then
     if [ -f /usr/lib/sysusers.d/yip-ctrl.conf ] && command -v systemd-sysusers >/dev/null 2>&1; then
         systemd-sysusers /usr/lib/sysusers.d/yip-ctrl.conf || true
     elif command -v useradd >/dev/null 2>&1; then
-        useradd -r -U -d /var/lib/yip-ctrl -M -s "$nologin" -c "yip coordination service" yip-ctrl || true
+        # -U fails if a yip-ctrl group is already there; join it instead.
+        if getent group yip-ctrl >/dev/null 2>&1; then
+            useradd -r -g yip-ctrl -d /var/lib/yip-ctrl -M -s "$nologin" -c "yip coordination service" yip-ctrl || true
+        else
+            useradd -r -U -d /var/lib/yip-ctrl -M -s "$nologin" -c "yip coordination service" yip-ctrl || true
+        fi
     elif command -v adduser >/dev/null 2>&1; then
         getent group yip-ctrl >/dev/null 2>&1 || addgroup -S yip-ctrl || true
         adduser -S -D -H -h /var/lib/yip-ctrl -s "$nologin" -G yip-ctrl -g "yip coordination service" yip-ctrl || true
