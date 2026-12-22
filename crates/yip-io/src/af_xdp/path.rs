@@ -231,8 +231,9 @@ struct Done {
     packets: u64,
     bytes: u64,
     /// Staged frames the TX ring had no room for, dropped (their chunks
-    /// back in the pool). [`XskQueue::stage_tx`] checks the room, so this
-    /// stays 0; it is counted, not asserted, so a release build shows it.
+    /// back in the pool) and counted under `tx_errors`.
+    /// [`XskQueue::stage_tx`] checks the room, so this stays 0; it is
+    /// counted, not asserted, so a release build shows it.
     unsent: u64,
 }
 
@@ -705,7 +706,7 @@ impl XskQueue {
             let room = self.tx.free(want as u32) as usize;
             // stage_tx never stages more than the ring has room for; if it
             // ever did, push whole frames only, never part of a chain, and
-            // count the frames left over (under `tx_ring_full`).
+            // count the frames left over as dropped (under `tx_errors`).
             let take = chain::whole_frames(&self.tx_pending, room);
             let n = self.tx.push_batch(&self.tx_pending[..take]);
             debug_assert_eq!(n, take);
@@ -809,7 +810,9 @@ pub struct XdpCounters {
     /// Of `tx_kernel`: datagrams whose frame could not be built.
     pub tx_build_errors: AtomicU64,
     /// Failed sends: a hard error kicking the TX ring, or the kernel socket
-    /// refusing a batch (`sendmmsg`/GSO), counted per failed call.
+    /// refusing a batch (`sendmmsg`/GSO), counted per failed call; and
+    /// staged frames the TX ring turned out to have no room for, counted per
+    /// frame. Those are dropped (never expected: staging checks the room).
     pub tx_errors: AtomicU64,
     /// Of `tx_kernel`: datagrams sent while the TX ring was stalled after a
     /// hard kick error (the link down, the device gone). Not drops.
@@ -1316,7 +1319,7 @@ impl XdpPath {
         let c = &self.counters;
         c.tx_packets.fetch_add(done.packets, Ordering::Relaxed);
         c.tx_bytes.fetch_add(done.bytes, Ordering::Relaxed);
-        c.tx_ring_full.fetch_add(done.unsent, Ordering::Relaxed);
+        c.tx_errors.fetch_add(done.unsent, Ordering::Relaxed);
         if full != 0 {
             c.tx_ring_full.fetch_add(full, Ordering::Relaxed);
         }
@@ -1364,7 +1367,7 @@ impl XdpPath {
             c.tx_packets.fetch_add(done.packets, Ordering::Relaxed);
             c.tx_bytes.fetch_add(done.bytes, Ordering::Relaxed);
         }
-        c.tx_ring_full.fetch_add(done.unsent, Ordering::Relaxed);
+        c.tx_errors.fetch_add(done.unsent, Ordering::Relaxed);
         if errors != 0 {
             c.tx_errors.fetch_add(errors, Ordering::Relaxed);
         }
@@ -2811,7 +2814,7 @@ mod tests {
         assert_eq!(done.unsent, 2, "two frames, three descriptors");
         assert!(q.tx_pending.is_empty());
         assert_eq!(q.tx_free.len(), 4, "their chunks are back in the pool");
-        let full = ld(&r.c().tx_ring_full);
+        let errors = ld(&r.c().tx_errors);
         let q = &mut r.path.queues[0];
         let addr = q.tx_free.pop().unwrap();
         q.tx_pending.push(libc::xdp_desc {
@@ -2820,7 +2823,7 @@ mod tests {
             options: 0,
         });
         r.path.service();
-        assert_eq!(ld(&r.c().tx_ring_full), full + 1, "service counts them too");
+        assert_eq!(ld(&r.c().tx_errors), errors + 1, "service counts them too");
     }
 
     #[test]
