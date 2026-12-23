@@ -556,7 +556,13 @@ fn test_cross_shard_broadcast_variants_and_sync() {
     assert_eq!(pm0.drain_shard_msgs().count(), 0);
 
     pm0.queue_config_reload(custom_path.clone());
-    let drained_reloads = pm0.drain_config_reloads();
+    let drained_reloads: Vec<Option<String>> = pm0
+        .drain_shard_msgs()
+        .filter_map(|m| match m {
+            ShardMsg::ConfigReload(p) => Some(p),
+            _ => None,
+        })
+        .collect();
     assert_eq!(drained_reloads, vec![custom_path]);
-    assert!(pm0.drain_config_reloads().is_empty());
+    assert_eq!(pm0.drain_shard_msgs().count(), 0);
 }

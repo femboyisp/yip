@@ -703,8 +703,10 @@ pub struct PeerManager {
     /// Peers whose controller-listed PQ key was ignored (their certificate
     /// carries none), each logged once.
     ctrl_pq_ignored: HashSet<[u8; 32]>,
-    /// Dynamic config reloads queued for cross-shard broadcast.
-    config_reloads: Vec<Option<String>>,
+    /// Shard 0: per worker (indexed like its send queues), the peer-table
+    /// messages that worker's full queue refused, and everything queued for
+    /// it since, in order ([`crate::sharding::share_with_shards`]).
+    pub(crate) worker_backlog: Vec<std::collections::VecDeque<crate::sharding::ShardMsg>>,
     /// Background UNIX domain control socket handle, if configured.
     control: Option<crate::control::ControlHandle>,
     /// Device name for control socket reporting.
@@ -1059,7 +1061,7 @@ impl PeerManager {
             suspend_clock: yip_io::clock::suspended_ms,
             local_ips: crate::relay_set::interface_ips,
             ctrl_pq_ignored: HashSet::new(),
-            config_reloads: Vec::new(),
+            worker_backlog: Vec::new(),
             control: None,
             device_name: "yip0".into(),
             start_time: std::time::Instant::now(),
@@ -2607,9 +2609,16 @@ impl PeerManager {
             // removed, shard 0 decided: `CtrlPeerReleased` and `PeerRemoval`
             // are queued ahead of this, so the workers get only the
             // upserts.
+            // Only peers shard 0 holds as the controller's after applying
+            // it: one its own `add_peer` refused (a duplicate alias, say) is
+            // not the workers' to keep.
             let mut fwd = vetted.clone();
             fwd.remove_peers.clear();
             fwd.full_snapshot = false;
+            fwd.upsert_peers.retain(|p| {
+                crate::config::hex_to_32(&p.public_key)
+                    .is_ok_and(|pk| self.ctrl_peers.contains(&pk))
+            });
             self.shard_msgs
                 .push(crate::sharding::ShardMsg::NetmapDelta(Box::new(fwd)));
         }
@@ -2944,7 +2953,7 @@ impl PeerManager {
     /// again.
     fn forget_ctrl_peer(&mut self, pk: &[u8; 32]) {
         if self.ctrl_adopted.contains_key(pk) {
-            self.release_ctrl_peer(pk, None);
+            let _ = self.release_ctrl_peer(pk, None);
             return;
         }
         self.ctrl_routes_v4.remove(pk);
@@ -2960,23 +2969,16 @@ impl PeerManager {
     /// the controller's. Does nothing for a peer the controller does not
     /// hold, so a late `ShardMsg::CtrlPeerReleased` cannot touch a peer
     /// removed and added again since.
-    fn release_ctrl_peer(&mut self, pk: &[u8; 32], endpoint: Option<SocketAddr>) {
+    fn release_ctrl_peer(&mut self, pk: &[u8; 32], endpoint: Option<SocketAddr>) -> bool {
         if !self.ctrl_peers.remove(pk) {
-            return;
-        }
-        if self.num_shards > 1 && self.shard_id == 0 {
-            // Shard 0 decides what the controller owns; workers follow.
-            self.shard_msgs
-                .push(crate::sharding::ShardMsg::CtrlPeerReleased {
-                    peer_pk: *pk,
-                    endpoint,
-                });
+            return false;
         }
         self.ctrl_routes_v4.remove(pk);
         self.ctrl_routes_v6.remove(pk);
         let adoption = self.ctrl_adopted.remove(pk);
         let Some(idx) = self.index_of_pubkey(pk) else {
-            return;
+            self.tell_workers_released(pk, endpoint);
+            return true;
         };
         self.peers[idx].configured_endpoint = false;
         if let Some(a) = adoption {
@@ -2992,17 +2994,42 @@ impl PeerManager {
                 self.point_at_configured_endpoint(idx, ep);
             }
         }
+        self.tell_workers_released(pk, endpoint);
+        true
+    }
+
+    /// Shard 0 decides what the controller owns; workers follow: tell them
+    /// `pk` is released, with the alias and PQ key it has here now.
+    fn tell_workers_released(&mut self, pk: &[u8; 32], endpoint: Option<SocketAddr>) {
+        if self.num_shards > 1 && self.shard_id == 0 {
+            let (alias, pq_public_key) = self
+                .index_of_pubkey(pk)
+                .map(|i| {
+                    (
+                        self.peers[i].alias.clone(),
+                        self.peers[i].pq_public_key.clone(),
+                    )
+                })
+                .unwrap_or_default();
+            self.shard_msgs
+                .push(crate::sharding::ShardMsg::CtrlPeerReleased {
+                    peer_pk: *pk,
+                    endpoint,
+                    alias,
+                    pq_public_key,
+                });
+        }
     }
 
     /// `pk` became the operator's or the config file's: drop the
     /// controller's hold on it (routes, membership of `ctrl_peers`) and keep
     /// what the operator or config sets. Returns whether it held it.
     fn disown_ctrl_peer(&mut self, pk: &[u8; 32]) -> bool {
-        let held = self.ctrl_peers.remove(pk);
-        let v4 = self.ctrl_routes_v4.remove(pk).is_some();
-        let v6 = self.ctrl_routes_v6.remove(pk).is_some();
+        // Controller routes exist only for peers in `ctrl_peers`.
+        self.ctrl_routes_v4.remove(pk);
+        self.ctrl_routes_v6.remove(pk);
         self.ctrl_adopted.remove(pk);
-        held || v4 || v6
+        self.ctrl_peers.remove(pk)
     }
 
     /// The controller sets the alias and PQ key of controller peer `idx`; a
@@ -3029,9 +3056,22 @@ impl PeerManager {
     }
 
     /// Worker shard: shard 0 released controller peer `pk`
-    /// (`ShardMsg::CtrlPeerReleased`), pointing it at `endpoint` if given.
-    pub fn apply_ctrl_peer_released(&mut self, pk: &[u8; 32], endpoint: Option<SocketAddr>) {
-        self.release_ctrl_peer(pk, endpoint);
+    /// (`ShardMsg::CtrlPeerReleased`), pointing it at `endpoint` if given,
+    /// and left it with `alias` and `pq_public_key`, which this shard takes
+    /// as they are (it may have added the peer where shard 0 took it over).
+    pub fn apply_ctrl_peer_released(
+        &mut self,
+        pk: &[u8; 32],
+        endpoint: Option<SocketAddr>,
+        alias: &Option<String>,
+        pq_public_key: &Option<Vec<u8>>,
+    ) {
+        if self.release_ctrl_peer(pk, endpoint) {
+            if let Some(i) = self.index_of_pubkey(pk) {
+                self.peers[i].alias = alias.clone();
+                self.peers[i].pq_public_key = pq_public_key.clone();
+            }
+        }
         self.refresh_allowed_ips();
         self.sync_ctrl_kernel_routes();
     }
@@ -3060,7 +3100,7 @@ impl PeerManager {
                 "yipd: ctrl: {} is a root now; the controller no longer manages it",
                 &crate::config::hex_encode(&pk)[..8]
             );
-            self.release_ctrl_peer(&pk, Some(addr));
+            let _ = self.release_ctrl_peer(&pk, Some(addr));
         }
         self.refresh_allowed_ips();
         self.sync_ctrl_kernel_routes();
@@ -3085,20 +3125,13 @@ impl PeerManager {
         self.operator_peers.insert(pk);
         // `remove_peer` dropped any controller state already (an add only
         // succeeds for a peer not here); this keeps it so either way.
-        if self.disown_ctrl_peer(&pk) {
-            self.refresh_allowed_ips();
-        }
+        let _ = self.disown_ctrl_peer(&pk);
+        self.refresh_allowed_ips();
         // Its /128 is wanted now as the operator's.
         self.sync_ctrl_kernel_routes();
-        if self.num_shards > 1 && self.shard_id == 0 {
-            // A worker may still hold it as the controller's (a delta it got
-            // after the removal, say): it is the operator's there too.
-            self.shard_msgs
-                .push(crate::sharding::ShardMsg::CtrlPeerReleased {
-                    peer_pk: pk,
-                    endpoint: None,
-                });
-        }
+        // A worker may still hold it as the controller's: it is the
+        // operator's there too.
+        self.tell_workers_released(&pk, None);
     }
 
     /// Hands the kernel routes for controller peers (plus static ones, so they
@@ -3272,22 +3305,23 @@ impl PeerManager {
         self.shard_msgs.drain(..)
     }
 
-    /// Put `msgs`, which a full worker queue held back, ahead of whatever is
-    /// queued for the other shards, for the next send
-    /// ([`crate::sharding::share_with_shards`]).
-    pub fn hold_shard_msgs(&mut self, mut msgs: Vec<crate::sharding::ShardMsg>) {
-        msgs.append(&mut self.shard_msgs);
-        self.shard_msgs = msgs;
-    }
-
-    /// Drain queued dynamic config reloads for cross-shard broadcast.
-    pub fn drain_config_reloads(&mut self) -> Vec<Option<String>> {
-        std::mem::take(&mut self.config_reloads)
-    }
-
     /// Queue a dynamic config reload for cross-shard broadcast.
     pub fn queue_config_reload(&mut self, path: Option<String>) {
-        self.config_reloads.push(path);
+        self.shard_msgs
+            .push(crate::sharding::ShardMsg::ConfigReload(path));
+    }
+
+    /// Queue a session epoch for the other shards. On a sharded shard 0 it
+    /// joins the ordered peer-table stream (`shard_msgs`), behind any
+    /// removal or reload queued before it; it goes out at the next send,
+    /// which follows each handshake at once.
+    fn share_epoch(&mut self, msg: crate::sharding::SessionEpochMsg) {
+        if self.shard_id == 0 && self.num_shards > 1 {
+            self.shard_msgs
+                .push(crate::sharding::ShardMsg::SessionEpoch(msg));
+        } else {
+            self.new_epochs.push(msg);
+        }
     }
 
     /// Give the other shards a rekey's new epoch to receive under, before the
@@ -3300,7 +3334,7 @@ impl PeerManager {
         if let PeerSessionState::Established(ref mut epochs) = peer.state {
             if let Some(next) = epochs.next_mut() {
                 let msg = epoch_msg(peer_pk, next, peer.endpoint, false, relay, cert_routes_v4);
-                self.new_epochs.push(msg);
+                self.share_epoch(msg);
             }
         }
     }
@@ -3416,7 +3450,7 @@ impl PeerManager {
                 relay,
                 cert_routes_v4,
             );
-            self.new_epochs.push(msg);
+            self.share_epoch(msg);
             // A fresh epoch supersedes any pending teardown for the old session.
             self.shard_msgs.retain(
                 |m| !matches!(m, crate::sharding::ShardMsg::SessionDropped(pk) if *pk == peer_pk),
@@ -3729,6 +3763,12 @@ impl PeerManager {
         };
 
         let was_static = self.peers[idx].is_static;
+        if held_by_ctrl {
+            // Rebuilt without its controller routes before step 2 drops the
+            // rest of its routes; rebuilding after would put its static
+            // allowed_ips back for a peer that is gone.
+            self.refresh_allowed_ips();
+        }
 
         // 1. Tear down live session if established (removes conn_tags from by_tag).
         // The peer is removed below, so its path state's clock is moot.
@@ -3763,9 +3803,6 @@ impl PeerManager {
             }
         }
 
-        if held_by_ctrl {
-            self.refresh_allowed_ips();
-        }
         if held_by_ctrl || was_operator || was_static {
             // Its /128 is no longer wanted.
             self.sync_ctrl_kernel_routes();
@@ -3910,6 +3947,7 @@ impl PeerManager {
                 }
                 if self.disown_ctrl_peer(&new_peer.public_key) {
                     disowned = true;
+                    self.tell_workers_released(&new_peer.public_key, None);
                     if new_peer.pq_public_key.is_some() {
                         self.peers[idx].pq_public_key = new_peer.pq_public_key.clone();
                     }
@@ -4035,7 +4073,9 @@ impl PeerManager {
             .update_shard_peer_stats(self.shard_id, self.list_peers());
 
         if self.shard_id == 0 && self.num_shards > 1 {
-            self.config_reloads.push(custom_path.map(|s| s.to_string()));
+            // In order with removals and epochs: a worker must not apply an
+            // older removal after the reload that adds the peer back.
+            self.queue_config_reload(custom_path.map(|s| s.to_string()));
         }
 
         Ok(ReloadReport {
