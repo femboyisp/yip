@@ -237,9 +237,7 @@ impl PeerManager {
         let peer_node = self.peers[idx].node;
         if was_established {
             self.mdns_rate_limiter.remove_peer(&peer_node);
-            if self.mdns_enabled && !self.mdns_evicted_peers.contains(&peer_node) {
-                self.mdns_evicted_peers.push(peer_node);
-            }
+            self.record_mdns_evicted_peer(peer_node);
         }
         self.reflexive.session_dropped(&pubkey, now_ms);
         self.peers[idx].admitted_cert_not_after = None;

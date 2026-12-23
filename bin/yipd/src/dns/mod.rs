@@ -16,8 +16,13 @@ use std::thread::JoinHandle;
 use std::time::Duration;
 
 use tokio::sync::oneshot;
+use yip_dns::mdns::PeerServiceCatalog;
 use yip_dns::split::{RuleOrigin, SplitDnsRule, SplitDnsTable};
 use yip_membership::names::{NameTable, ResolvedName};
+
+/// Shared optional handle to the mDNS reflector's [`PeerServiceCatalog`] for
+/// Track 2 unicast DNS-SD resolution (`_services._dns-sd._udp.<mesh_domain>`).
+pub type SharedServiceCatalog = Arc<RwLock<Option<Arc<RwLock<PeerServiceCatalog>>>>>;
 
 pub use crate::config::{DnsMode, IpCidr};
 use crate::metrics::MetricsRegistry;
@@ -365,6 +370,7 @@ impl OsReconcileContext {
 /// snapshot, and its optional host `OsDnsManager`.
 pub struct DnsHandle {
     ctx: Arc<OsReconcileContext>,
+    service_catalog: SharedServiceCatalog,
     dns_mode: Mutex<DnsMode>,
     reconcile_state: Arc<(Mutex<ReconcileState>, Condvar)>,
     reconcile_thread: Mutex<Option<JoinHandle<()>>>,
@@ -482,6 +488,7 @@ impl DnsHandle {
         let listen_addr = sanitized.listen_addr;
 
         let snapshot = Arc::new(RwLock::new(Arc::new(sanitized)));
+        let service_catalog: SharedServiceCatalog = Arc::new(RwLock::new(None));
         let os_backend = Arc::new(RwLock::new(os::OsDnsBackend::None.as_str().to_owned()));
         let actual_listen_addr = Arc::new(RwLock::new(None));
 
@@ -489,6 +496,7 @@ impl DnsHandle {
         let (ready_tx, ready_rx) = mpsc::sync_channel::<Option<SocketAddr>>(1);
 
         let snap_for_thread = Arc::clone(&snapshot);
+        let catalog_for_thread = Arc::clone(&service_catalog);
         let actual_for_thread = Arc::clone(&actual_listen_addr);
         let metrics_for_thread = metrics.clone();
         let forwarder = forwarder.with_metrics(metrics.clone());
@@ -517,6 +525,7 @@ impl DnsHandle {
                     server::run_server(
                         sockets,
                         snap_for_thread,
+                        catalog_for_thread,
                         forwarder,
                         metrics_for_thread,
                         shutdown_rx,
@@ -592,6 +601,7 @@ impl DnsHandle {
 
         let handle = Self {
             ctx,
+            service_catalog,
             dns_mode: Mutex::new(dns_mode),
             reconcile_state,
             reconcile_thread: Mutex::new(reconcile_thread),
@@ -743,6 +753,15 @@ impl DnsHandle {
             {
                 panic!("timed out waiting for background OS DNS reconcile worker");
             }
+        }
+    }
+
+    /// Attach or clear the mDNS reflector's [`PeerServiceCatalog`] so Track 2's
+    /// stub resolver serves unicast DNS-SD (`_services._dns-sd._udp.<mesh_domain>`
+    /// and allowlisted `PTR`/`SRV`/`TXT`/`A`/`AAAA` records) directly.
+    pub fn set_service_catalog(&self, catalog: Option<Arc<RwLock<PeerServiceCatalog>>>) {
+        if let Ok(mut guard) = self.service_catalog.write() {
+            *guard = catalog;
         }
     }
 

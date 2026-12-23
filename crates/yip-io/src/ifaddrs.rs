@@ -3,7 +3,52 @@
 //! is bound to a wildcard address.
 
 use std::io;
-use std::net::IpAddr;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+
+/// Metadata for a host network interface, enumerated via `getifaddrs(3)` so
+/// `#![forbid(unsafe_code)]` crates like `yipd` can bind mDNS sockets and
+/// validate link-local / subnet sources safely.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LocalInterfaceInfo {
+    /// OS interface name (e.g. `"eth0"`, `"wlan0"`).
+    pub name: String,
+    /// OS interface index (`if_nametoindex`), or `0` if unavailable.
+    pub index: u32,
+    /// `IFF_UP` flag is set.
+    pub is_up: bool,
+    /// `IFF_LOOPBACK` flag is set.
+    pub is_loopback: bool,
+    /// `IFF_POINTOPOINT` flag is set (e.g. TUN/VPN interfaces).
+    pub is_point_to_point: bool,
+    /// `IFF_MULTICAST` flag is set.
+    pub supports_multicast: bool,
+    /// Primary IPv4 address and netmask assigned to this interface, if any.
+    pub ipv4: Option<(Ipv4Addr, Ipv4Addr)>,
+    /// Link-local IPv6 address (`fe80::/10`) assigned to this interface, if any.
+    pub ipv6_link_local: Option<Ipv6Addr>,
+    /// All IPv4 and IPv6 addresses assigned to this interface.
+    pub all_addrs: Vec<IpAddr>,
+}
+
+/// Enumerate the host's network interfaces with their flags, indices, IPv4
+/// addresses/netmasks, and IPv6 link-local addresses.
+///
+/// # Errors
+///
+/// Returns the error from `getifaddrs`, or [`io::ErrorKind::Unsupported`] off Unix.
+pub fn local_interfaces() -> io::Result<Vec<LocalInterfaceInfo>> {
+    #[cfg(unix)]
+    {
+        getifaddrs_interfaces()
+    }
+    #[cfg(not(unix))]
+    {
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "listing interfaces is only supported on Unix",
+        ))
+    }
+}
 
 /// Every IPv4 and IPv6 address on the host's interfaces (loopback included,
 /// down interfaces included, duplicates kept), in the order the system lists
@@ -24,6 +69,92 @@ pub fn local_interface_addrs() -> io::Result<Vec<IpAddr>> {
             "listing interface addresses is only supported on Unix",
         ))
     }
+}
+
+#[cfg(unix)]
+fn getifaddrs_interfaces() -> io::Result<Vec<LocalInterfaceInfo>> {
+    use std::collections::HashMap;
+    use std::ffi::CStr;
+
+    let mut head: *mut libc::ifaddrs = std::ptr::null_mut();
+    // SAFETY: `head` is a valid out-pointer; on success it holds a list
+    // that is freed below before returning.
+    if unsafe { libc::getifaddrs(&raw mut head) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    if head.is_null() {
+        return Ok(Vec::new());
+    }
+
+    let mut out: Vec<LocalInterfaceInfo> = Vec::new();
+    let mut by_name: HashMap<String, usize> = HashMap::new();
+    let mut cur = head;
+
+    while !cur.is_null() {
+        // SAFETY: `cur` is a valid non-null node in the list returned by
+        // `getifaddrs`; the list is not freed until after this loop.
+        let ifa = unsafe { &*cur };
+        cur = ifa.ifa_next;
+
+        if ifa.ifa_name.is_null() {
+            continue;
+        }
+        // SAFETY: `ifa_name` is a non-null NUL-terminated interface name
+        // owned by the `getifaddrs` list, valid until `freeifaddrs`.
+        let name = unsafe { CStr::from_ptr(ifa.ifa_name) }
+            .to_string_lossy()
+            .into_owned();
+        if name.is_empty() {
+            continue;
+        }
+
+        let flags = ifa.ifa_flags;
+        let idx = *by_name.entry(name.clone()).or_insert_with(|| {
+            // SAFETY: `ifa_name` is a valid NUL-terminated C string.
+            let if_index = unsafe { libc::if_nametoindex(ifa.ifa_name) };
+            let pos = out.len();
+            out.push(LocalInterfaceInfo {
+                name,
+                index: if_index,
+                is_up: (flags & (libc::IFF_UP as libc::c_uint)) != 0,
+                is_loopback: (flags & (libc::IFF_LOOPBACK as libc::c_uint)) != 0,
+                is_point_to_point: (flags & (libc::IFF_POINTOPOINT as libc::c_uint)) != 0,
+                supports_multicast: (flags & (libc::IFF_MULTICAST as libc::c_uint)) != 0,
+                ipv4: None,
+                ipv6_link_local: None,
+                all_addrs: Vec::new(),
+            });
+            pos
+        });
+
+        let entry = &mut out[idx];
+        if let Some(ip) = sockaddr_ip(ifa.ifa_addr) {
+            if !entry.all_addrs.contains(&ip) {
+                entry.all_addrs.push(ip);
+            }
+            match ip {
+                IpAddr::V4(v4) => {
+                    if entry.ipv4.is_none() {
+                        let mask = match sockaddr_ip(ifa.ifa_netmask) {
+                            Some(IpAddr::V4(m)) => m,
+                            _ => Ipv4Addr::new(255, 255, 255, 0),
+                        };
+                        entry.ipv4 = Some((v4, mask));
+                    }
+                }
+                IpAddr::V6(v6) => {
+                    if entry.ipv6_link_local.is_none() && v6.is_unicast_link_local() {
+                        entry.ipv6_link_local = Some(v6);
+                    }
+                }
+            }
+        }
+    }
+
+    // SAFETY: `head` is the non-null list returned by `getifaddrs`, freed once
+    // here; nothing borrowed from it escapes.
+    unsafe { libc::freeifaddrs(head) };
+    Ok(out)
 }
 
 #[cfg(unix)]

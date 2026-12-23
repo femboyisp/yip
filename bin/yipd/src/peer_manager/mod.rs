@@ -195,6 +195,9 @@ const MAX_GOSSIP_REPLIES: usize = 32;
 /// between `on_udp` ingress and the Task 3 mDNS reflector drain.
 const MAX_MDNS_INBOX: usize = 512;
 
+/// Cap on buffered evicted peer IDs awaiting reflector `TTL = 0` goodbye drain.
+const MAX_MDNS_EVICTED_PEERS: usize = 512;
+
 /// An initiator handshake in flight, awaiting `[HandshakeResp]`. Boxed by
 /// [`PeerSessionState::Handshaking`] so that variant stays pointer-sized like
 /// `Established(Box<DataPlane>)` — `HandshakeState`/`init_pkt` are much
@@ -820,6 +823,8 @@ pub struct PeerManager {
     rename_count: u64,
     /// Monotonic timestamp of the last static-mode (`membership.is_none()`) rename.
     last_static_rename_ms: Option<u64>,
+    /// Background opt-in mDNS / DNS-SD reflector handle (single-shard or shard 0).
+    mdns_handle: Option<std::sync::Arc<crate::mdns::MdnsHandle>>,
     /// Whether opt-in mDNS / DNS-SD mesh reflection (`mdns = on`) is enabled.
     mdns_enabled: bool,
     /// Per-peer token-bucket rate limiter for inbound `CTRL_SUBTAG_MDNS` frames.
@@ -1143,6 +1148,7 @@ impl PeerManager {
             exit_dns_warned: false,
             rename_count: 0,
             last_static_rename_ms: None,
+            mdns_handle: None,
             mdns_enabled: false,
             mdns_rate_limiter: crate::mdns::MdnsPeerRateLimiter::new(
                 crate::config::DEFAULT_MDNS_RATE_LIMIT,
@@ -2529,6 +2535,77 @@ impl PeerManager {
         }
     }
 
+    /// Attach the running mDNS / DNS-SD reflector handle (single-shard or shard 0).
+    pub fn set_mdns_handle(&mut self, handle: std::sync::Arc<crate::mdns::MdnsHandle>) {
+        self.mdns_handle = Some(handle);
+        self.sync_mdns_identity();
+    }
+
+    /// Return the attached mDNS / DNS-SD reflector handle, if active.
+    pub fn mdns_handle(&self) -> Option<std::sync::Arc<crate::mdns::MdnsHandle>> {
+        self.mdns_handle.as_ref().map(std::sync::Arc::clone)
+    }
+
+    /// Record an evicted peer for mDNS `TTL = 0` goodbye emission, bounded by
+    /// [`MAX_MDNS_EVICTED_PEERS`].
+    pub(crate) fn record_mdns_evicted_peer(&mut self, peer: NodeId) {
+        if self.mdns_enabled
+            && self.mdns_evicted_peers.len() < MAX_MDNS_EVICTED_PEERS
+            && !self.mdns_evicted_peers.contains(&peer)
+        {
+            self.mdns_evicted_peers.push(peer);
+        }
+    }
+
+    /// Push the latest `Arc<NameTable>` and collision-resolved local node name
+    /// to the background mDNS reflector thread (non-blocking).
+    fn sync_mdns_identity(&self) {
+        let Some(ref handle) = self.mdns_handle else {
+            return;
+        };
+        let resolved_name = self
+            .name_table
+            .by_node(&self.local_node_id)
+            .map(|r| r.name.clone())
+            .unwrap_or_else(|| fallback_device_name(&self.local_node_id));
+        let own_v4 = self.local_ipv4.map(|(ip, _)| ip);
+        handle.update_local_identity(
+            std::sync::Arc::clone(&self.name_table),
+            resolved_name,
+            own_v4,
+        );
+    }
+
+    /// Non-blocking pump between `PeerManager` and the dedicated `"yipd-mdns"`
+    /// reflector thread. Never blocks the dataplane.
+    fn pump_mdns(&mut self) {
+        let Some(handle) = self.mdns_handle.as_ref().map(std::sync::Arc::clone) else {
+            return;
+        };
+
+        // 1. Forward authenticated inbound `CTRL_SUBTAG_MDNS` frames to reflector.
+        for (peer, kind, wire) in self.take_mdns_inbox() {
+            handle.enqueue_mesh_inbound(peer, kind, wire);
+        }
+
+        // 2. Forward evicted peers so reflector emits immediate `TTL = 0` goodbyes.
+        for peer in self.take_mdns_evicted_peers() {
+            handle.notify_peer_evicted(peer);
+        }
+
+        // 3. Drain outbound mesh queries/responses produced by the reflector.
+        while let Some(out) = handle.try_recv_mesh_outbound() {
+            match out {
+                crate::mdns::MdnsMeshOutbound::BroadcastQuery(wire) => {
+                    let _ = self.broadcast_mdns_query(&wire);
+                }
+                crate::mdns::MdnsMeshOutbound::SendToPeer { peer, kind, wire } => {
+                    let _ = self.queue_mdns_frame(peer, kind, &wire);
+                }
+            }
+        }
+    }
+
     /// Whether opt-in mDNS / DNS-SD mesh reflection is enabled on this manager.
     #[must_use]
     pub fn mdns_enabled(&self) -> bool {
@@ -2752,6 +2829,7 @@ impl PeerManager {
             .set_naming_collisions(table.collision_count() as u64);
         self.name_table = table;
         self.sync_dns_snapshot();
+        self.sync_mdns_identity();
     }
 
     /// Rename this node's local device name, updating `NameTable`, metrics, and
@@ -4125,9 +4203,7 @@ impl PeerManager {
         // The peer is removed below, so its path state's clock is moot.
         self.revoke_session(idx, 0);
         self.mdns_rate_limiter.remove_peer(&node);
-        if self.mdns_enabled && !self.mdns_evicted_peers.contains(&node) {
-            self.mdns_evicted_peers.push(node);
-        }
+        self.record_mdns_evicted_peer(node);
 
         // 2. Remove mappings for the target peer.
         let addr = node_addr(pubkey);
@@ -6198,6 +6274,8 @@ impl PeerManager {
                 }
             }
         }
+
+        self.pump_mdns();
 
         if !self.pending_control_egress.is_empty() {
             self.tick_egress.append(&mut self.pending_control_egress);

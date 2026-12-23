@@ -1,10 +1,1316 @@
-//! Opt-in mDNS / DNS-SD mesh reflector state and runtime (#383).
+//! Opt-in mDNS / DNS-SD mesh reflector runtime, engine, and socket hygiene (#383).
+//!
+//! Runs on a dedicated background worker thread (`"yipd-mdns"`) with zero
+//! datapath lock contention, sharing `Arc<RwLock<PeerServiceCatalog>>` read-only
+//! with Track 2's `DnsHandle` for unicast DNS-SD resolution.
 #![forbid(unsafe_code)]
 
+pub mod socket;
 pub mod state;
 
+use std::collections::BTreeSet;
+use std::io;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV6, UdpSocket};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{mpsc, Arc, Mutex, RwLock};
+use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
+
+use yip_dns::mdns::{
+    encode_mdns_packet, filter_and_rewrite_response, parse_mdns_packet, rrset_fingerprint,
+    sanitize_cross_mesh_query, split_response_packets, synthesize_local_name_response,
+    validate_service_type, MdnsPacket, MdnsRData, MdnsRecord, PeerServiceCatalog,
+    ReflectedServiceInfo, MDNS_MAX_MESH_PAYLOAD,
+};
+use yip_membership::names::NameTable;
+use yip_rendezvous::NodeId;
+
+pub use socket::{
+    bind_mdns_ipv4, bind_mdns_ipv6, discover_local_interfaces, is_valid_mdns_source,
+    LocalInterface, MDNS_IPV4_GROUP, MDNS_IPV6_GROUP, MDNS_PORT,
+};
 pub use state::{
     decode_mdns_ctrl, encode_mdns_ctrl, MdnsCtrlKind, MdnsDedupeCache, MdnsInterestTable,
     MdnsPeerRateLimiter, CTRL_SUBTAG_MDNS, MDNS_DEDUPE_TTL, MDNS_INTEREST_TTL,
     MDNS_MAX_DEDUPE_ENTRIES, MDNS_MAX_INTEREST_ENTRIES, SERVICES_ENUM_TYPE,
 };
+
+/// Bounded channel capacity between `PeerManager` and the `"yipd-mdns"` worker thread.
+const MDNS_CHANNEL_CAP: usize = 512;
+
+/// Maximum UDP datagrams drained per socket per poll cycle.
+const MDNS_MAX_RECV_BATCH: usize = 64;
+
+/// Maximum mDNS UDP datagram receive buffer size (RFC 6762 §17).
+const MDNS_RECV_BUF_BYTES: usize = 9000;
+
+/// Poll interval while idle so LAN multicast packets are serviced promptly with
+/// near-zero idle CPU usage.
+const MDNS_WORKER_POLL_INTERVAL: Duration = Duration::from_millis(10);
+
+/// Periodic prune cadence for the interest table and 2-second dedupe cache.
+const MDNS_PRUNE_INTERVAL: Duration = Duration::from_secs(2);
+
+/// Configuration passed to [`MdnsReflectorEngine`] / [`MdnsHandle`].
+#[derive(Debug, Clone)]
+pub struct MdnsReflectorConfig {
+    /// Allowlisted canonical DNS-SD service types (e.g. `["_ssh._tcp"]`).
+    pub services: Vec<String>,
+    /// Bound local LAN interfaces for multicast membership and source validation.
+    pub bound_interfaces: Vec<LocalInterface>,
+    /// All local host IP addresses (for self-hosted `SRV.target` rewriting).
+    pub local_host_ips: Vec<IpAddr>,
+    /// This node's authenticated overlay IPv6 address.
+    pub own_overlay_ipv6: Ipv6Addr,
+    /// This node's optional overlay IPv4 address.
+    pub own_overlay_ipv4: Option<Ipv4Addr>,
+    /// This node's resolved mesh device name (collision-safe, e.g. `"desktop-2"`).
+    pub resolved_node_name: String,
+}
+
+/// Outbound message from the mDNS reflector to the authenticated mesh control plane.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum MdnsMeshOutbound {
+    /// Broadcast a sanitized `CTRL_SUBTAG_MDNS(Query)` to all established peers.
+    BroadcastQuery(Vec<u8>),
+    /// Send a `CTRL_SUBTAG_MDNS` frame to a specific interested peer.
+    SendToPeer {
+        peer: NodeId,
+        kind: MdnsCtrlKind,
+        wire: Vec<u8>,
+    },
+}
+
+/// Outbound datagram from the mDNS reflector to local LAN multicast/unicast sockets.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum MdnsLanOutbound {
+    /// Emit onto both IPv4 (`224.0.0.251:5353`) and IPv6 (`[ff02::fb]:5353`) multicast groups.
+    Multicast(Vec<u8>),
+    /// Reply directly to a legacy unicast querier (`sport != 5353`).
+    Unicast { dst: SocketAddr, wire: Vec<u8> },
+}
+
+/// Actions produced by [`MdnsReflectorEngine`] for a single event.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct MdnsReflectorActions {
+    pub lan: Vec<MdnsLanOutbound>,
+    pub mesh: Vec<MdnsMeshOutbound>,
+}
+
+/// Snapshot of mDNS reflector counters.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct MdnsReflectorStats {
+    pub rx_queries: u64,
+    pub tx_queries: u64,
+    pub rx_responses: u64,
+    pub tx_responses: u64,
+    pub dropped_non_link_local: u64,
+    pub dropped_dedupe: u64,
+    pub dropped_not_allowlisted: u64,
+    pub dropped_oversized: u64,
+    pub dropped_quota: u64,
+    pub goodbyes_sent: u64,
+}
+
+#[derive(Debug, Default)]
+struct MdnsAtomicStats {
+    rx_queries: AtomicU64,
+    tx_queries: AtomicU64,
+    rx_responses: AtomicU64,
+    tx_responses: AtomicU64,
+    dropped_non_link_local: AtomicU64,
+    dropped_dedupe: AtomicU64,
+    dropped_not_allowlisted: AtomicU64,
+    dropped_oversized: AtomicU64,
+    dropped_quota: AtomicU64,
+    goodbyes_sent: AtomicU64,
+}
+
+impl MdnsAtomicStats {
+    fn snapshot(&self) -> MdnsReflectorStats {
+        MdnsReflectorStats {
+            rx_queries: self.rx_queries.load(Ordering::Relaxed),
+            tx_queries: self.tx_queries.load(Ordering::Relaxed),
+            rx_responses: self.rx_responses.load(Ordering::Relaxed),
+            tx_responses: self.tx_responses.load(Ordering::Relaxed),
+            dropped_non_link_local: self.dropped_non_link_local.load(Ordering::Relaxed),
+            dropped_dedupe: self.dropped_dedupe.load(Ordering::Relaxed),
+            dropped_not_allowlisted: self.dropped_not_allowlisted.load(Ordering::Relaxed),
+            dropped_oversized: self.dropped_oversized.load(Ordering::Relaxed),
+            dropped_quota: self.dropped_quota.load(Ordering::Relaxed),
+            goodbyes_sent: self.goodbyes_sent.load(Ordering::Relaxed),
+        }
+    }
+}
+
+/// Runtime status summary exposed for `yipctl mdns status`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MdnsRuntimeStatus {
+    pub enabled: bool,
+    pub services: Vec<String>,
+    pub bound_interfaces: Vec<String>,
+    pub ipv4_bound: bool,
+    pub ipv6_bound: bool,
+    pub reflected_services: Vec<ReflectedServiceInfo>,
+    pub stats: MdnsReflectorStats,
+}
+
+/// Pure, I/O-free mDNS reflector state machine (fully unit-testable without
+/// root privileges or port 5353).
+pub struct MdnsReflectorEngine {
+    services: Vec<String>,
+    bound_interfaces: Vec<LocalInterface>,
+    local_host_ips: Vec<IpAddr>,
+    own_overlay_ipv6: Ipv6Addr,
+    own_overlay_ipv4: Option<Ipv4Addr>,
+    resolved_node_name: String,
+    names: Arc<NameTable>,
+    catalog: Arc<RwLock<PeerServiceCatalog>>,
+    interest_table: MdnsInterestTable,
+    dedupe_cache: MdnsDedupeCache,
+    stats: Arc<MdnsAtomicStats>,
+}
+
+impl MdnsReflectorEngine {
+    /// Construct a new reflector engine backed by the shared `catalog`.
+    #[must_use]
+    pub fn new(
+        config: MdnsReflectorConfig,
+        names: Arc<NameTable>,
+        catalog: Arc<RwLock<PeerServiceCatalog>>,
+    ) -> Self {
+        Self::with_stats(config, names, catalog, Arc::new(MdnsAtomicStats::default()))
+    }
+
+    fn with_stats(
+        config: MdnsReflectorConfig,
+        names: Arc<NameTable>,
+        catalog: Arc<RwLock<PeerServiceCatalog>>,
+        stats: Arc<MdnsAtomicStats>,
+    ) -> Self {
+        Self {
+            services: config.services,
+            bound_interfaces: config.bound_interfaces,
+            local_host_ips: config.local_host_ips,
+            own_overlay_ipv6: config.own_overlay_ipv6,
+            own_overlay_ipv4: config.own_overlay_ipv4,
+            resolved_node_name: config.resolved_node_name,
+            names,
+            catalog,
+            interest_table: MdnsInterestTable::new(),
+            dedupe_cache: MdnsDedupeCache::new(),
+            stats,
+        }
+    }
+
+    /// Update the local `NameTable` snapshot and collision-resolved local node
+    /// identity whenever `PeerManager::rebuild_name_table()` runs.
+    pub fn update_local_identity(
+        &mut self,
+        names: Arc<NameTable>,
+        resolved_node_name: String,
+        overlay_ipv4: Option<Ipv4Addr>,
+    ) {
+        self.names = names;
+        self.resolved_node_name = resolved_node_name;
+        self.own_overlay_ipv4 = overlay_ipv4;
+    }
+
+    /// Current counter snapshot.
+    #[must_use]
+    pub fn stats(&self) -> MdnsReflectorStats {
+        self.stats.snapshot()
+    }
+
+    /// Shared reference to the bounded [`PeerServiceCatalog`].
+    #[must_use]
+    pub fn catalog(&self) -> Arc<RwLock<PeerServiceCatalog>> {
+        Arc::clone(&self.catalog)
+    }
+
+    /// Prune expired entries from the 10-second interest table and 2-second dedupe cache.
+    pub fn prune(&mut self, now: Instant) {
+        self.interest_table.prune(now);
+        self.dedupe_cache.prune(now);
+    }
+
+    /// Process a raw mDNS UDP datagram received on a local LAN socket from `src`.
+    pub fn handle_lan_packet(
+        &mut self,
+        src: SocketAddr,
+        buf: &[u8],
+        now: Instant,
+    ) -> MdnsReflectorActions {
+        let mut actions = MdnsReflectorActions::default();
+
+        if !is_valid_mdns_source(src.ip(), &self.bound_interfaces) {
+            self.stats
+                .dropped_non_link_local
+                .fetch_add(1, Ordering::Relaxed);
+            return actions;
+        }
+
+        let Some(pkt) = parse_mdns_packet(buf) else {
+            return actions;
+        };
+
+        let legacy_unicast = src.port() != MDNS_PORT;
+
+        if !pkt.is_response {
+            // 1. `<device>.local` A/AAAA synthesis directly from `NameTable` (zero mesh chatter).
+            if let Some(wire) = synthesize_local_name_response(&pkt, &self.names, legacy_unicast) {
+                if legacy_unicast {
+                    actions
+                        .lan
+                        .push(MdnsLanOutbound::Unicast { dst: src, wire });
+                } else {
+                    if let Some(parsed) = parse_mdns_packet(&wire) {
+                        self.dedupe_cache
+                            .check_and_insert(rrset_fingerprint(&parsed.answers), now);
+                    }
+                    actions.lan.push(MdnsLanOutbound::Multicast(wire));
+                }
+            }
+
+            // 2. Allowlisted service query reflection -> broadcast to mesh peers.
+            if let Some(sanitized) = sanitize_cross_mesh_query(&pkt, &self.services) {
+                let fp = query_fingerprint(&sanitized);
+                if self.dedupe_cache.check_and_insert(fp, now) {
+                    self.stats.dropped_dedupe.fetch_add(1, Ordering::Relaxed);
+                } else {
+                    let wire = encode_mdns_packet(&sanitized, false);
+                    if wire.len() <= MDNS_MAX_MESH_PAYLOAD {
+                        self.stats.tx_queries.fetch_add(1, Ordering::Relaxed);
+                        actions.mesh.push(MdnsMeshOutbound::BroadcastQuery(wire));
+                    } else {
+                        self.stats.dropped_oversized.fetch_add(1, Ordering::Relaxed);
+                    }
+                }
+            }
+        } else {
+            // Allowlisted service response reflection -> ONLY to peers with an active
+            // 10-second `MdnsInterestTable` entry!
+            if self.services.is_empty() {
+                return actions;
+            }
+
+            let rewritten = filter_and_rewrite_response(
+                &pkt,
+                &self.services,
+                &self.local_host_ips,
+                &self.resolved_node_name,
+                self.own_overlay_ipv6,
+                self.own_overlay_ipv4,
+            );
+            if rewritten.is_empty() {
+                return actions;
+            }
+
+            let fp = rrset_fingerprint(&rewritten);
+            if self.dedupe_cache.check_and_insert(fp, now) {
+                self.stats.dropped_dedupe.fetch_add(1, Ordering::Relaxed);
+                return actions;
+            }
+
+            let service_types = extract_service_types_from_records(&rewritten);
+            let mut interested_peers: BTreeSet<NodeId> = BTreeSet::new();
+            for svc in &service_types {
+                for peer in self.interest_table.interested_peers(svc, now) {
+                    interested_peers.insert(peer);
+                }
+            }
+            if interested_peers.is_empty() {
+                return actions;
+            }
+
+            let (packets, oversized) = split_response_packets(&rewritten);
+            if oversized > 0 {
+                self.stats
+                    .dropped_oversized
+                    .fetch_add(oversized as u64, Ordering::Relaxed);
+            }
+
+            for peer in interested_peers {
+                for wire in &packets {
+                    self.stats.tx_responses.fetch_add(1, Ordering::Relaxed);
+                    actions.mesh.push(MdnsMeshOutbound::SendToPeer {
+                        peer,
+                        kind: MdnsCtrlKind::Response,
+                        wire: wire.clone(),
+                    });
+                }
+            }
+        }
+
+        actions
+    }
+
+    /// Process an authenticated `CTRL_SUBTAG_MDNS` message received from `peer`.
+    pub fn handle_mesh_message(
+        &mut self,
+        peer: NodeId,
+        kind: MdnsCtrlKind,
+        wire: &[u8],
+        now: Instant,
+    ) -> MdnsReflectorActions {
+        let mut actions = MdnsReflectorActions::default();
+
+        let Some(pkt) = parse_mdns_packet(wire) else {
+            return actions;
+        };
+
+        match kind {
+            MdnsCtrlKind::Query => {
+                let Some(sanitized) = sanitize_cross_mesh_query(&pkt, &self.services) else {
+                    self.stats
+                        .dropped_not_allowlisted
+                        .fetch_add(1, Ordering::Relaxed);
+                    return actions;
+                };
+
+                for q in &sanitized.questions {
+                    if let Some(svc) = extract_service_type_from_qname(&q.name) {
+                        self.interest_table.record_interest(&svc, peer, now);
+                    }
+                }
+
+                self.stats.rx_queries.fetch_add(1, Ordering::Relaxed);
+                // Record fingerprint before emitting so `IP_MULTICAST_LOOP=1` does not
+                // reflect our own locally emitted query back to the mesh.
+                self.dedupe_cache
+                    .check_and_insert(query_fingerprint(&sanitized), now);
+                let out_wire = encode_mdns_packet(&sanitized, false);
+                actions.lan.push(MdnsLanOutbound::Multicast(out_wire));
+            }
+            MdnsCtrlKind::Response => {
+                let records: Vec<MdnsRecord> =
+                    pkt.answers.into_iter().chain(pkt.additionals).collect();
+                if records.is_empty() {
+                    return actions;
+                }
+
+                let ingest_res = {
+                    let mut guard = self
+                        .catalog
+                        .write()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    guard.ingest_peer_records(peer, &records)
+                };
+                if ingest_res.is_err() {
+                    self.stats.dropped_quota.fetch_add(1, Ordering::Relaxed);
+                    return actions;
+                }
+
+                self.stats.rx_responses.fetch_add(1, Ordering::Relaxed);
+                self.dedupe_cache
+                    .check_and_insert(rrset_fingerprint(&records), now);
+
+                let out_pkt = MdnsPacket {
+                    id: 0,
+                    is_response: true,
+                    questions: Vec::new(),
+                    answers: records,
+                    additionals: Vec::new(),
+                };
+                actions
+                    .lan
+                    .push(MdnsLanOutbound::Multicast(encode_mdns_packet(
+                        &out_pkt, false,
+                    )));
+            }
+            MdnsCtrlKind::Goodbye => {
+                let records: Vec<MdnsRecord> = pkt
+                    .answers
+                    .into_iter()
+                    .chain(pkt.additionals)
+                    .filter(|r| !matches!(r.rdata, MdnsRData::Nsec { .. }))
+                    .map(|mut r| {
+                        r.ttl = 0;
+                        r.cache_flush = false;
+                        r
+                    })
+                    .collect();
+                if records.is_empty() {
+                    return actions;
+                }
+
+                {
+                    let mut guard = self
+                        .catalog
+                        .write()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    let _ = guard.ingest_peer_records(peer, &records);
+                }
+
+                self.dedupe_cache
+                    .check_and_insert(rrset_fingerprint(&records), now);
+                let (packets, oversized) = split_response_packets(&records);
+                if oversized > 0 {
+                    self.stats
+                        .dropped_oversized
+                        .fetch_add(oversized as u64, Ordering::Relaxed);
+                }
+                for pkt_wire in packets {
+                    self.stats.goodbyes_sent.fetch_add(1, Ordering::Relaxed);
+                    actions.lan.push(MdnsLanOutbound::Multicast(pkt_wire));
+                }
+            }
+        }
+
+        actions
+    }
+
+    /// Evict a disconnected/expired/revoked peer from the interest table and
+    /// service catalog, returning RFC 6762 `TTL = 0` goodbye packets for LAN emission.
+    pub fn handle_peer_evicted(&mut self, peer: NodeId, now: Instant) -> MdnsReflectorActions {
+        let mut actions = MdnsReflectorActions::default();
+        self.interest_table.remove_peer(&peer);
+
+        let goodbyes = {
+            let mut guard = self
+                .catalog
+                .write()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            guard.evict_peer(&peer)
+        };
+        if goodbyes.is_empty() {
+            return actions;
+        }
+
+        self.dedupe_cache
+            .check_and_insert(rrset_fingerprint(&goodbyes), now);
+        let (packets, oversized) = split_response_packets(&goodbyes);
+        if oversized > 0 {
+            self.stats
+                .dropped_oversized
+                .fetch_add(oversized as u64, Ordering::Relaxed);
+        }
+        for wire in packets {
+            self.stats.goodbyes_sent.fetch_add(1, Ordering::Relaxed);
+            actions.lan.push(MdnsLanOutbound::Multicast(wire));
+        }
+
+        actions
+    }
+
+    /// Evict every cached peer on shutdown and return all `TTL = 0` goodbye packets.
+    pub fn shutdown_goodbyes(&mut self) -> Vec<Vec<u8>> {
+        let peers: BTreeSet<NodeId> = {
+            let guard = self
+                .catalog
+                .read()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            guard.list_services().into_iter().map(|s| s.peer).collect()
+        };
+
+        let mut all_goodbyes = Vec::new();
+        {
+            let mut guard = self
+                .catalog
+                .write()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            for peer in &peers {
+                all_goodbyes.extend(guard.evict_peer(peer));
+            }
+        }
+        for peer in &peers {
+            self.interest_table.remove_peer(peer);
+        }
+
+        if all_goodbyes.is_empty() {
+            return Vec::new();
+        }
+
+        let (packets, oversized) = split_response_packets(&all_goodbyes);
+        if oversized > 0 {
+            self.stats
+                .dropped_oversized
+                .fetch_add(oversized as u64, Ordering::Relaxed);
+        }
+        self.stats
+            .goodbyes_sent
+            .fetch_add(packets.len() as u64, Ordering::Relaxed);
+        packets
+    }
+}
+
+enum WorkerMsg {
+    MeshInbound {
+        peer: NodeId,
+        kind: MdnsCtrlKind,
+        wire: Vec<u8>,
+    },
+    PeerEvicted(NodeId),
+    UpdateIdentity {
+        names: Arc<NameTable>,
+        resolved_node_name: String,
+        overlay_ipv4: Option<Ipv4Addr>,
+    },
+    Shutdown,
+}
+
+/// Handle to the dedicated background `"yipd-mdns"` reflector thread.
+///
+/// Shares `Arc<RwLock<PeerServiceCatalog>>` read-only with Track 2's `DnsHandle`
+/// and communicates with `PeerManager` strictly via non-blocking bounded channels
+/// (zero datapath lock contention).
+pub struct MdnsHandle {
+    services: Vec<String>,
+    bound_interface_names: Vec<String>,
+    catalog: Arc<RwLock<PeerServiceCatalog>>,
+    stats: Arc<MdnsAtomicStats>,
+    ipv4_bound: Arc<AtomicBool>,
+    ipv6_bound: Arc<AtomicBool>,
+    to_worker: mpsc::SyncSender<WorkerMsg>,
+    from_worker: Mutex<mpsc::Receiver<MdnsMeshOutbound>>,
+    thread: Mutex<Option<JoinHandle<()>>>,
+}
+
+impl std::fmt::Debug for MdnsHandle {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("MdnsHandle")
+            .field("services", &self.services)
+            .field("bound_interfaces", &self.bound_interface_names)
+            .field("ipv4_bound", &self.ipv4_bound.load(Ordering::Relaxed))
+            .field("ipv6_bound", &self.ipv6_bound.load(Ordering::Relaxed))
+            .finish()
+    }
+}
+
+impl MdnsHandle {
+    /// Start the dedicated `"yipd-mdns"` reflector worker thread.
+    ///
+    /// Fail-soft: if binding port 5353 fails (e.g. `EADDRINUSE`), an actionable
+    /// diagnostic is logged and the handle remains active for mesh catalog
+    /// synchronization and Track 2 unicast DNS-SD.
+    #[must_use]
+    pub fn start(config: MdnsReflectorConfig, names: Arc<NameTable>) -> Self {
+        let services = config.services.clone();
+        let bound_interface_names: Vec<String> = config
+            .bound_interfaces
+            .iter()
+            .map(|i| i.name.clone())
+            .collect();
+        let catalog = Arc::new(RwLock::new(PeerServiceCatalog::new()));
+        let stats = Arc::new(MdnsAtomicStats::default());
+        let ipv4_bound = Arc::new(AtomicBool::new(false));
+        let ipv6_bound = Arc::new(AtomicBool::new(false));
+
+        let (to_worker_tx, to_worker_rx) = mpsc::sync_channel::<WorkerMsg>(MDNS_CHANNEL_CAP);
+        let (from_worker_tx, from_worker_rx) =
+            mpsc::sync_channel::<MdnsMeshOutbound>(MDNS_CHANNEL_CAP);
+        let (ready_tx, ready_rx) = mpsc::sync_channel::<()>(1);
+
+        let cat_for_thread = Arc::clone(&catalog);
+        let stats_for_thread = Arc::clone(&stats);
+        let v4_flag = Arc::clone(&ipv4_bound);
+        let v6_flag = Arc::clone(&ipv6_bound);
+
+        let thread = std::thread::Builder::new()
+            .name("yipd-mdns".to_owned())
+            .spawn(move || {
+                let v4_sock = bind_mdns_ipv4(&config.bound_interfaces);
+                let v6_sock = bind_mdns_ipv6(&config.bound_interfaces);
+                v4_flag.store(v4_sock.is_some(), Ordering::Relaxed);
+                v6_flag.store(v6_sock.is_some(), Ordering::Relaxed);
+                let _ = ready_tx.send(());
+
+                let mut engine = MdnsReflectorEngine::with_stats(
+                    config,
+                    names,
+                    cat_for_thread,
+                    stats_for_thread,
+                );
+                run_worker_loop(
+                    &mut engine,
+                    v4_sock.as_ref(),
+                    v6_sock.as_ref(),
+                    &to_worker_rx,
+                    &from_worker_tx,
+                );
+            })
+            .ok();
+
+        if thread.is_some() {
+            let _ = ready_rx.recv();
+        }
+
+        Self {
+            services,
+            bound_interface_names,
+            catalog,
+            stats,
+            ipv4_bound,
+            ipv6_bound,
+            to_worker: to_worker_tx,
+            from_worker: Mutex::new(from_worker_rx),
+            thread: Mutex::new(thread),
+        }
+    }
+
+    /// Return the shared [`PeerServiceCatalog`] for Track 2's `DnsHandle` unicast DNS-SD.
+    #[must_use]
+    pub fn catalog(&self) -> Arc<RwLock<PeerServiceCatalog>> {
+        Arc::clone(&self.catalog)
+    }
+
+    /// Non-blocking enqueue of an authenticated inbound `CTRL_SUBTAG_MDNS` frame.
+    pub fn enqueue_mesh_inbound(&self, peer: NodeId, kind: MdnsCtrlKind, wire: Vec<u8>) {
+        let _ = self
+            .to_worker
+            .try_send(WorkerMsg::MeshInbound { peer, kind, wire });
+    }
+
+    /// Non-blocking notification that `peer` disconnected, expired, or was revoked.
+    pub fn notify_peer_evicted(&self, peer: NodeId) {
+        let _ = self.to_worker.try_send(WorkerMsg::PeerEvicted(peer));
+    }
+
+    /// Non-blocking update of the local `NameTable` snapshot and collision-resolved
+    /// node identity.
+    pub fn update_local_identity(
+        &self,
+        names: Arc<NameTable>,
+        resolved_node_name: String,
+        overlay_ipv4: Option<Ipv4Addr>,
+    ) {
+        let _ = self.to_worker.try_send(WorkerMsg::UpdateIdentity {
+            names,
+            resolved_node_name,
+            overlay_ipv4,
+        });
+    }
+
+    /// Non-blocking pop of an outbound mesh frame produced by the reflector worker.
+    #[must_use]
+    pub fn try_recv_mesh_outbound(&self) -> Option<MdnsMeshOutbound> {
+        self.from_worker
+            .lock()
+            .ok()
+            .and_then(|rx| rx.try_recv().ok())
+    }
+
+    /// Return a live runtime status snapshot for `yipctl mdns status`.
+    #[must_use]
+    pub fn status(&self) -> MdnsRuntimeStatus {
+        let reflected_services = self
+            .catalog
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .list_services();
+        MdnsRuntimeStatus {
+            enabled: true,
+            services: self.services.clone(),
+            bound_interfaces: self.bound_interface_names.clone(),
+            ipv4_bound: self.ipv4_bound.load(Ordering::Relaxed),
+            ipv6_bound: self.ipv6_bound.load(Ordering::Relaxed),
+            reflected_services,
+            stats: self.stats.snapshot(),
+        }
+    }
+
+    /// Gracefully shut down the reflector thread, emitting `TTL = 0` goodbyes for
+    /// all reflected peer records before exiting.
+    pub fn shutdown(&self) {
+        let _ = self.to_worker.send(WorkerMsg::Shutdown);
+        if let Ok(mut guard) = self.thread.lock() {
+            if let Some(join) = guard.take() {
+                let _ = join.join();
+            }
+        }
+    }
+}
+
+impl Drop for MdnsHandle {
+    fn drop(&mut self) {
+        self.shutdown();
+    }
+}
+
+fn run_worker_loop(
+    engine: &mut MdnsReflectorEngine,
+    v4_sock: Option<&UdpSocket>,
+    v6_sock: Option<&UdpSocket>,
+    to_worker: &mpsc::Receiver<WorkerMsg>,
+    from_worker: &mpsc::SyncSender<MdnsMeshOutbound>,
+) {
+    let mut recv_buf = vec![0u8; MDNS_RECV_BUF_BYTES];
+    let mut last_prune = Instant::now();
+
+    loop {
+        // 1. Wait briefly for mesh/control messages (wakes immediately on mesh activity).
+        match to_worker.recv_timeout(MDNS_WORKER_POLL_INTERVAL) {
+            Ok(msg) => {
+                if handle_worker_msg(engine, msg, v4_sock, v6_sock, from_worker) {
+                    return;
+                }
+                while let Ok(next) = to_worker.try_recv() {
+                    if handle_worker_msg(engine, next, v4_sock, v6_sock, from_worker) {
+                        return;
+                    }
+                }
+            }
+            Err(mpsc::RecvTimeoutError::Timeout) => {}
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                emit_shutdown_goodbyes(engine, v4_sock, v6_sock);
+                return;
+            }
+        }
+
+        // 2. Drain ready LAN mDNS packets (non-blocking) on IPv4 and IPv6 sockets.
+        let now = Instant::now();
+        if let Some(sock) = v4_sock {
+            drain_lan_socket(
+                sock,
+                &mut recv_buf,
+                engine,
+                v4_sock,
+                v6_sock,
+                from_worker,
+                now,
+            );
+        }
+        if let Some(sock) = v6_sock {
+            drain_lan_socket(
+                sock,
+                &mut recv_buf,
+                engine,
+                v4_sock,
+                v6_sock,
+                from_worker,
+                now,
+            );
+        }
+
+        // 3. Periodically prune expired interest & dedupe entries.
+        if now.duration_since(last_prune) >= MDNS_PRUNE_INTERVAL {
+            engine.prune(now);
+            last_prune = now;
+        }
+    }
+}
+
+fn handle_worker_msg(
+    engine: &mut MdnsReflectorEngine,
+    msg: WorkerMsg,
+    v4_sock: Option<&UdpSocket>,
+    v6_sock: Option<&UdpSocket>,
+    from_worker: &mpsc::SyncSender<MdnsMeshOutbound>,
+) -> bool {
+    match msg {
+        WorkerMsg::MeshInbound { peer, kind, wire } => {
+            let actions = engine.handle_mesh_message(peer, kind, &wire, Instant::now());
+            dispatch_actions(actions, v4_sock, v6_sock, from_worker);
+            false
+        }
+        WorkerMsg::PeerEvicted(peer) => {
+            let actions = engine.handle_peer_evicted(peer, Instant::now());
+            dispatch_actions(actions, v4_sock, v6_sock, from_worker);
+            false
+        }
+        WorkerMsg::UpdateIdentity {
+            names,
+            resolved_node_name,
+            overlay_ipv4,
+        } => {
+            engine.update_local_identity(names, resolved_node_name, overlay_ipv4);
+            false
+        }
+        WorkerMsg::Shutdown => {
+            emit_shutdown_goodbyes(engine, v4_sock, v6_sock);
+            true
+        }
+    }
+}
+
+fn drain_lan_socket(
+    sock: &UdpSocket,
+    buf: &mut [u8],
+    engine: &mut MdnsReflectorEngine,
+    v4_sock: Option<&UdpSocket>,
+    v6_sock: Option<&UdpSocket>,
+    from_worker: &mpsc::SyncSender<MdnsMeshOutbound>,
+    now: Instant,
+) {
+    for _ in 0..MDNS_MAX_RECV_BATCH {
+        match sock.recv_from(buf) {
+            Ok((len, src)) => {
+                let actions = engine.handle_lan_packet(src, &buf[..len], now);
+                dispatch_actions(actions, v4_sock, v6_sock, from_worker);
+            }
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
+            Err(_) => break,
+        }
+    }
+}
+
+fn dispatch_actions(
+    actions: MdnsReflectorActions,
+    v4_sock: Option<&UdpSocket>,
+    v6_sock: Option<&UdpSocket>,
+    from_worker: &mpsc::SyncSender<MdnsMeshOutbound>,
+) {
+    for lan in actions.lan {
+        emit_lan_outbound(&lan, v4_sock, v6_sock);
+    }
+    for mesh in actions.mesh {
+        let _ = from_worker.try_send(mesh);
+    }
+}
+
+fn emit_shutdown_goodbyes(
+    engine: &mut MdnsReflectorEngine,
+    v4_sock: Option<&UdpSocket>,
+    v6_sock: Option<&UdpSocket>,
+) {
+    for wire in engine.shutdown_goodbyes() {
+        emit_lan_outbound(&MdnsLanOutbound::Multicast(wire), v4_sock, v6_sock);
+    }
+}
+
+fn emit_lan_outbound(
+    out: &MdnsLanOutbound,
+    v4_sock: Option<&UdpSocket>,
+    v6_sock: Option<&UdpSocket>,
+) {
+    match out {
+        MdnsLanOutbound::Multicast(wire) => {
+            if let Some(sock) = v4_sock {
+                let dst = SocketAddr::V4(SocketAddrV4::new(MDNS_IPV4_GROUP, MDNS_PORT));
+                let _ = sock.send_to(wire, dst);
+            }
+            if let Some(sock) = v6_sock {
+                let dst = SocketAddr::V6(SocketAddrV6::new(MDNS_IPV6_GROUP, MDNS_PORT, 0, 0));
+                let _ = sock.send_to(wire, dst);
+            }
+        }
+        MdnsLanOutbound::Unicast { dst, wire } => match dst {
+            SocketAddr::V4(_) => {
+                if let Some(sock) = v4_sock {
+                    let _ = sock.send_to(wire, *dst);
+                }
+            }
+            SocketAddr::V6(_) => {
+                if let Some(sock) = v6_sock {
+                    let _ = sock.send_to(wire, *dst);
+                }
+            }
+        },
+    }
+}
+
+/// Compute a deterministic 32-byte fingerprint for a sanitized mDNS query.
+fn query_fingerprint(pkt: &MdnsPacket) -> [u8; 32] {
+    let mut keys: Vec<(String, u16)> = pkt
+        .questions
+        .iter()
+        .map(|q| (q.name.trim_end_matches('.').to_ascii_lowercase(), q.qtype))
+        .collect();
+    keys.sort();
+    keys.dedup();
+
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(b"yip-mdns-query-v1\0");
+    for (name, qtype) in keys {
+        hasher.update(&(name.len() as u32).to_be_bytes());
+        hasher.update(name.as_bytes());
+        hasher.update(&qtype.to_be_bytes());
+    }
+    *hasher.finalize().as_bytes()
+}
+
+/// Extract the canonical DNS-SD service type (or `_services._dns-sd._udp`) from a
+/// `.local` query name (`_ssh._tcp.local`, `inst._ssh._tcp.local`, or
+/// `_services._dns-sd._udp.local`).
+fn extract_service_type_from_qname(raw: &str) -> Option<String> {
+    let norm = raw.trim().trim_end_matches('.').to_ascii_lowercase();
+    let base = norm.strip_suffix(".local").unwrap_or(&norm);
+    if base == SERVICES_ENUM_TYPE {
+        return Some(SERVICES_ENUM_TYPE.to_owned());
+    }
+    if let Ok(svc) = validate_service_type(base) {
+        return Some(svc);
+    }
+    // Check `<instance>.<_service>._(tcp|udp)`.
+    let labels: Vec<&str> = base.split('.').collect();
+    if labels.len() >= 3 {
+        let candidate = format!("{}.{}", labels[labels.len() - 2], labels[labels.len() - 1]);
+        if let Ok(svc) = validate_service_type(&candidate) {
+            return Some(svc);
+        }
+    }
+    None
+}
+
+/// Extract all canonical DNS-SD service types represented in a slice of mDNS records.
+fn extract_service_types_from_records(records: &[MdnsRecord]) -> BTreeSet<String> {
+    let mut out = BTreeSet::new();
+    for rec in records {
+        match &rec.rdata {
+            MdnsRData::Ptr(target) => {
+                let owner_norm = rec.name.trim_end_matches('.').to_ascii_lowercase();
+                if owner_norm == format!("{SERVICES_ENUM_TYPE}.local") {
+                    if let Some(svc) = extract_service_type_from_qname(target) {
+                        out.insert(svc);
+                    }
+                } else if let Some(svc) = extract_service_type_from_qname(&rec.name) {
+                    out.insert(svc);
+                }
+            }
+            MdnsRData::Srv { .. } | MdnsRData::Txt(_) => {
+                if let Some(svc) = extract_service_type_from_qname(&rec.name) {
+                    out.insert(svc);
+                }
+            }
+            MdnsRData::A(_) | MdnsRData::Aaaa(_) | MdnsRData::Nsec { .. } => {}
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::net::SocketAddr;
+    use tokio::net::UdpSocket as TokioUdpSocket;
+    use yip_dns::mdns::{MdnsQuestion, MDNS_CACHE_FLUSH_BIT};
+    use yip_dns::split::SplitDnsTable;
+    use yip_dns::wire::{parse_query, QType};
+    use yip_membership::names::{NameClaim, NameSource};
+
+    fn test_ifaces() -> Vec<LocalInterface> {
+        vec![LocalInterface {
+            name: "eth0".to_owned(),
+            ipv4: Some((
+                Ipv4Addr::new(192, 168, 50, 10),
+                Ipv4Addr::new(255, 255, 255, 0),
+            )),
+            ipv6_link_local: Some("fe80::10".parse().unwrap()),
+            index: 2,
+        }]
+    }
+
+    fn test_name_table(
+        peer_b_id: NodeId,
+        peer_b_v6: Ipv6Addr,
+        peer_b_v4: Ipv4Addr,
+    ) -> Arc<NameTable> {
+        Arc::new(NameTable::build(vec![
+            NameClaim {
+                node_id: [0x01u8; 16],
+                base_name: "desktop".to_owned(),
+                is_ca_pinned: true,
+                first_issued_at: 100,
+                source: NameSource::CaPinned,
+                ipv6: "fd12:3456:789a::1".parse().unwrap(),
+                ipv4: Some(Ipv4Addr::new(10, 99, 0, 1)),
+            },
+            NameClaim {
+                node_id: peer_b_id,
+                base_name: "desktop".to_owned(),
+                is_ca_pinned: false,
+                first_issued_at: 200,
+                source: NameSource::GossipHint,
+                ipv6: peer_b_v6,
+                ipv4: Some(peer_b_v4),
+            },
+        ]))
+    }
+
+    fn build_dns_query_wire(id: u16, qname: &str, qtype: u16) -> Vec<u8> {
+        let mut buf = Vec::new();
+        buf.extend_from_slice(&id.to_be_bytes());
+        buf.extend_from_slice(&0x0100u16.to_be_bytes()); // RD=1
+        buf.extend_from_slice(&1u16.to_be_bytes()); // QDCOUNT=1
+        buf.extend_from_slice(&0u16.to_be_bytes());
+        buf.extend_from_slice(&0u16.to_be_bytes());
+        buf.extend_from_slice(&0u16.to_be_bytes());
+        for label in qname.trim_end_matches('.').split('.') {
+            buf.push(label.len() as u8);
+            buf.extend_from_slice(label.as_bytes());
+        }
+        buf.push(0);
+        buf.extend_from_slice(&qtype.to_be_bytes());
+        buf.extend_from_slice(&1u16.to_be_bytes());
+        buf
+    }
+
+    #[test]
+    fn full_in_memory_reflector_pipeline_and_unicast_dns_sd_bridge() {
+        let peer_a_id: NodeId = [0xAAu8; 16];
+        let peer_b_id: NodeId = [0xBBu8; 16];
+        let peer_c_id: NodeId = [0xCCu8; 16];
+        let peer_b_v6: Ipv6Addr = "fd12:3456:789a::2".parse().unwrap();
+        let peer_b_v4 = Ipv4Addr::new(10, 99, 0, 2);
+        let names = test_name_table(peer_b_id, peer_b_v6, peer_b_v4);
+        assert_eq!(names.by_node(&peer_b_id).unwrap().name, "desktop-2");
+
+        let catalog_a = Arc::new(RwLock::new(PeerServiceCatalog::new()));
+        let mut engine_a = MdnsReflectorEngine::new(
+            MdnsReflectorConfig {
+                services: vec!["_ssh._tcp".to_owned()],
+                bound_interfaces: test_ifaces(),
+                local_host_ips: vec![IpAddr::V4(Ipv4Addr::new(192, 168, 50, 10))],
+                own_overlay_ipv6: "fd12:3456:789a::1".parse().unwrap(),
+                own_overlay_ipv4: Some(Ipv4Addr::new(10, 99, 0, 1)),
+                resolved_node_name: "desktop".to_owned(),
+            },
+            Arc::clone(&names),
+            Arc::clone(&catalog_a),
+        );
+
+        let catalog_b = Arc::new(RwLock::new(PeerServiceCatalog::new()));
+        let mut engine_b = MdnsReflectorEngine::new(
+            MdnsReflectorConfig {
+                services: vec!["_ssh._tcp".to_owned()],
+                bound_interfaces: test_ifaces(),
+                local_host_ips: vec![IpAddr::V4(Ipv4Addr::new(192, 168, 50, 20))],
+                own_overlay_ipv6: peer_b_v6,
+                own_overlay_ipv4: Some(peer_b_v4),
+                resolved_node_name: "desktop-2".to_owned(),
+            },
+            Arc::clone(&names),
+            Arc::clone(&catalog_b),
+        );
+
+        let t0 = Instant::now();
+        let lan_src_a: SocketAddr = "192.168.50.99:5353".parse().unwrap();
+        let wan_src: SocketAddr = "8.8.8.8:5353".parse().unwrap();
+
+        // 1. Avahi #203: remote WAN query is silently dropped.
+        let local_name_q = encode_mdns_packet(
+            &MdnsPacket {
+                id: 0,
+                is_response: false,
+                questions: vec![MdnsQuestion {
+                    name: "desktop-2.local".to_owned(),
+                    qtype: QType::Aaaa.to_u16(),
+                    qclass: 1,
+                    qu: false,
+                }],
+                answers: Vec::new(),
+                additionals: Vec::new(),
+            },
+            false,
+        );
+        let wan_actions = engine_a.handle_lan_packet(wan_src, &local_name_q, t0);
+        assert!(wan_actions.lan.is_empty() && wan_actions.mesh.is_empty());
+        assert_eq!(engine_a.stats().dropped_non_link_local, 1);
+
+        // 2. `<device>.local` synthesis on Node A (zero mesh chatter, 0x8000 set on multicast).
+        let local_actions = engine_a.handle_lan_packet(lan_src_a, &local_name_q, t0);
+        assert!(local_actions.mesh.is_empty());
+        assert_eq!(local_actions.lan.len(), 1);
+        let MdnsLanOutbound::Multicast(ref resp_wire) = local_actions.lan[0] else {
+            panic!("expected multicast response");
+        };
+        let parsed_local = parse_mdns_packet(resp_wire).unwrap();
+        assert_eq!(parsed_local.answers.len(), 1);
+        assert_eq!(parsed_local.answers[0].name, "desktop-2.local");
+        assert!(parsed_local.answers[0].cache_flush);
+        assert_eq!(parsed_local.answers[0].rdata, MdnsRData::Aaaa(peer_b_v6));
+
+        // Legacy unicast (`sport != 5353`) clears 0x8000 and replies unicast.
+        let legacy_src: SocketAddr = "192.168.50.99:44444".parse().unwrap();
+        let legacy_actions = engine_a.handle_lan_packet(legacy_src, &local_name_q, t0);
+        let MdnsLanOutbound::Unicast { dst, wire } = &legacy_actions.lan[0] else {
+            panic!("expected unicast reply for sport != 5353");
+        };
+        assert_eq!(*dst, legacy_src);
+        let parsed_legacy = parse_mdns_packet(wire).unwrap();
+        assert!(!parsed_legacy.answers[0].cache_flush);
+
+        // 3. Cross-mesh service query on Node A -> BroadcastQuery -> Node B records interest for Peer A ONLY.
+        let ssh_query = encode_mdns_packet(
+            &MdnsPacket {
+                id: 0,
+                is_response: false,
+                questions: vec![MdnsQuestion {
+                    name: "_ssh._tcp.local".to_owned(),
+                    qtype: QType::Ptr.to_u16(),
+                    qclass: 1,
+                    qu: true,
+                }],
+                answers: Vec::new(),
+                additionals: Vec::new(),
+            },
+            false,
+        );
+        let q_actions_a = engine_a.handle_lan_packet(lan_src_a, &ssh_query, t0);
+        assert_eq!(q_actions_a.mesh.len(), 1);
+        let MdnsMeshOutbound::BroadcastQuery(ref mesh_q_wire) = q_actions_a.mesh[0] else {
+            panic!("expected BroadcastQuery");
+        };
+        let parsed_mesh_q = parse_mdns_packet(mesh_q_wire).unwrap();
+        assert!(!parsed_mesh_q.questions[0].qu, "QU bit must be cleared");
+
+        // Node B receives Peer A's query -> emits QM multicast locally & records interest for Peer A.
+        let b_rx_q = engine_b.handle_mesh_message(peer_a_id, MdnsCtrlKind::Query, mesh_q_wire, t0);
+        assert_eq!(b_rx_q.lan.len(), 1);
+        assert!(b_rx_q.mesh.is_empty());
+
+        // 4. Node B's LAN responds with self-hosted `_ssh._tcp` (plus un-allowlisted `_printer._tcp`).
+        // Response must be rewritten to `desktop-2.local` + overlay IPs and sent ONLY to Peer A (NOT Peer C!).
+        let lan_resp_b = encode_mdns_packet(
+            &MdnsPacket {
+                id: 0,
+                is_response: true,
+                questions: Vec::new(),
+                answers: vec![
+                    MdnsRecord {
+                        name: "_ssh._tcp.local".to_owned(),
+                        rtype: QType::Ptr.to_u16(),
+                        class: 1,
+                        cache_flush: false,
+                        ttl: 120,
+                        rdata: MdnsRData::Ptr("host-b._ssh._tcp.local".to_owned()),
+                    },
+                    MdnsRecord {
+                        name: "_printer._tcp.local".to_owned(),
+                        rtype: QType::Ptr.to_u16(),
+                        class: 1,
+                        cache_flush: false,
+                        ttl: 120,
+                        rdata: MdnsRData::Ptr("hp._printer._tcp.local".to_owned()),
+                    },
+                ],
+                additionals: vec![
+                    MdnsRecord {
+                        name: "host-b._ssh._tcp.local".to_owned(),
+                        rtype: QType::Srv.to_u16(),
+                        class: 1,
+                        cache_flush: true,
+                        ttl: 120,
+                        rdata: MdnsRData::Srv {
+                            priority: 0,
+                            weight: 0,
+                            port: 22,
+                            target: "desktop.local".to_owned(),
+                        },
+                    },
+                    MdnsRecord {
+                        name: "desktop.local".to_owned(),
+                        rtype: QType::A.to_u16(),
+                        class: 1,
+                        cache_flush: true,
+                        ttl: 120,
+                        rdata: MdnsRData::A(Ipv4Addr::new(192, 168, 50, 20)),
+                    },
+                ],
+            },
+            false,
+        );
+        let b_lan_src: SocketAddr = "192.168.50.20:5353".parse().unwrap();
+        let b_resp_actions =
+            engine_b.handle_lan_packet(b_lan_src, &lan_resp_b, t0 + Duration::from_millis(50));
+        assert_eq!(b_resp_actions.mesh.len(), 1);
+        let MdnsMeshOutbound::SendToPeer {
+            peer: target_peer,
+            kind: MdnsCtrlKind::Response,
+            wire: ref reflected_wire,
+        } = b_resp_actions.mesh[0]
+        else {
+            panic!("expected SendToPeer Response");
+        };
+        assert_eq!(target_peer, peer_a_id);
+        assert_ne!(target_peer, peer_c_id);
+
+        // Verify collision-safe rewrite: SRV.target == desktop-2.local and _printer._tcp stripped.
+        let reflected_pkt = parse_mdns_packet(reflected_wire).unwrap();
+        assert!(!reflected_pkt
+            .answers
+            .iter()
+            .any(|r| r.name.contains("_printer")));
+        assert!(reflected_pkt.answers.iter().any(|r| matches!(
+            &r.rdata,
+            MdnsRData::Srv { port: 22, target, .. } if target == "desktop-2.local"
+        )));
+
+        // 5. Node A ingests Peer B's Response -> populates PeerServiceCatalog + emits locally.
+        let a_rx_resp = engine_a.handle_mesh_message(
+            peer_b_id,
+            MdnsCtrlKind::Response,
+            reflected_wire,
+            t0 + Duration::from_millis(100),
+        );
+        assert_eq!(a_rx_resp.lan.len(), 1);
+
+        // Verify IP_MULTICAST_LOOP=1 dedupe: feeding Node A's own emitted packet back does not loop!
+        let MdnsLanOutbound::Multicast(ref looped_wire) = a_rx_resp.lan[0] else {
+            panic!("expected multicast emission");
+        };
+        let loop_actions =
+            engine_a.handle_lan_packet(lan_src_a, looped_wire, t0 + Duration::from_millis(120));
+        assert!(loop_actions.mesh.is_empty());
+        assert_eq!(engine_a.stats().dropped_dedupe, 1);
+
+        // 6. Track 2 DnsHandle unicast DNS-SD lookup resolves `_services._dns-sd._udp.corp.internal`!
+        let dns_snap = crate::dns::DnsSnapshot {
+            names: Arc::clone(&names),
+            mesh_domain: "corp.internal".to_owned(),
+            mesh_ipv4_cidr: Some((Ipv4Addr::new(10, 99, 0, 1), 24)),
+            split: SplitDnsTable::default(),
+            fallback_upstreams: Vec::new(),
+            own_overlay_ipv6: "fd12:3456:789a::1".parse().unwrap(),
+            allow_cidrs: Vec::new(),
+            listen_addr: "127.0.0.1:0".parse().unwrap(),
+        };
+        let dns_handle = crate::dns::DnsHandle::start(dns_snap, crate::config::DnsMode::None, "lo");
+        dns_handle.set_service_catalog(Some(Arc::clone(&catalog_a)));
+        let dns_addr = dns_handle.actual_listen_addr().expect("ephemeral DNS bind");
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let client = TokioUdpSocket::bind("127.0.0.1:0").await.unwrap();
+            let qwire = build_dns_query_wire(
+                0x1337,
+                "_services._dns-sd._udp.corp.internal",
+                QType::Ptr.to_u16(),
+            );
+            client.send_to(&qwire, dns_addr).await.unwrap();
+            let mut resp_buf = vec![0u8; 2048];
+            let (n, _) =
+                tokio::time::timeout(Duration::from_secs(2), client.recv_from(&mut resp_buf))
+                    .await
+                    .unwrap()
+                    .unwrap();
+            // Confirm header is NOERROR (rcode 0) and ANCOUNT >= 1.
+            let flags = u16::from_be_bytes([resp_buf[2], resp_buf[3]]);
+            let ancount = u16::from_be_bytes([resp_buf[6], resp_buf[7]]);
+            assert_eq!(flags & 0x000F, 0, "expected NOERROR");
+            assert!(ancount >= 1, "expected >= 1 PTR answer for unicast DNS-SD");
+            let parsed_sd = parse_mdns_packet(&resp_buf[..n]).unwrap();
+            assert!(parsed_sd.answers.iter().any(|r| matches!(
+                &r.rdata,
+                MdnsRData::Ptr(t) if t == "_ssh._tcp.corp.internal"
+            )));
+            // Also verify query wire parses cleanly with standard parser.
+            assert!(parse_query(&qwire).is_ok());
+        });
+        dns_handle.shutdown();
+
+        // 7. Peer B eviction emits TTL=0 goodbye packets locally (with cache_flush cleared)
+        //    and removes Peer B from the catalog!
+        let evict_actions =
+            engine_a.handle_peer_evicted(peer_b_id, t0 + Duration::from_millis(200));
+        assert!(!evict_actions.lan.is_empty());
+        assert_eq!(
+            engine_a.stats().goodbyes_sent,
+            evict_actions.lan.len() as u64
+        );
+        let MdnsLanOutbound::Multicast(ref goodbye_wire) = evict_actions.lan[0] else {
+            panic!("expected multicast goodbye");
+        };
+        let parsed_goodbye = parse_mdns_packet(goodbye_wire).unwrap();
+        assert!(!parsed_goodbye.answers.is_empty());
+        for rr in &parsed_goodbye.answers {
+            assert_eq!(rr.ttl, 0, "goodbye RR must have TTL=0");
+            assert!(!rr.cache_flush, "goodbye RR must clear cache-flush bit");
+            assert_eq!(rr.class & MDNS_CACHE_FLUSH_BIT, 0);
+        }
+        assert!(catalog_a.read().unwrap().list_services().is_empty());
+    }
+}

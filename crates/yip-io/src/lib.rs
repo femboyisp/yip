@@ -49,7 +49,7 @@ pub mod reuseport;
 pub use ack_coalesce::AckCompressor;
 pub use addr::{sockaddr_to_std, std_to_sockaddr};
 pub use bpf::{BpfFilterStatus, XdpRedirectFilter};
-pub use ifaddrs::local_interface_addrs;
+pub use ifaddrs::{local_interface_addrs, local_interfaces, LocalInterfaceInfo};
 
 /// Parse the default gateway interface name from the contents of Linux `/proc/net/route`.
 pub fn parse_default_gateway_from_route(content: &str) -> Option<String> {

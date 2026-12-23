@@ -13,7 +13,7 @@ use yip_dns::wire::{
 };
 
 use super::forward::{servfail_response, DnsForwarder};
-use super::{is_source_allowed, DnsSnapshot};
+use super::{is_source_allowed, DnsSnapshot, SharedServiceCatalog};
 use crate::metrics::{DnsRcodeLabel, DnsTransportLabel, DnsZoneLabel, MetricsRegistry};
 
 /// Maximum concurrent TCP client connections (Slowloris guard).
@@ -79,6 +79,7 @@ pub(crate) async fn bind_dns_sockets(listen_addr: SocketAddr) -> BoundDnsSockets
 pub(crate) async fn run_server(
     sockets: BoundDnsSockets,
     snapshot: Arc<RwLock<Arc<DnsSnapshot>>>,
+    service_catalog: SharedServiceCatalog,
     forwarder: DnsForwarder,
     metrics: Option<Arc<MetricsRegistry>>,
     mut shutdown_rx: oneshot::Receiver<()>,
@@ -115,6 +116,7 @@ pub(crate) async fn run_server(
                             src,
                             &udp_buf[..len],
                             snap,
+                            Arc::clone(&service_catalog),
                             forwarder.clone(),
                             metrics.clone(),
                         )
@@ -144,11 +146,12 @@ pub(crate) async fn run_server(
                             continue;
                         };
                         let snap_handle = Arc::clone(&snapshot);
+                        let cat_handle = Arc::clone(&service_catalog);
                         let fwd = forwarder.clone();
                         let met = metrics.clone();
                         tokio::spawn(async move {
                             let _permit = permit;
-                            handle_tcp_connection(stream, snap_handle, fwd, met).await;
+                            handle_tcp_connection(stream, snap_handle, cat_handle, fwd, met).await;
                         });
                     }
                     Err(e) => {
@@ -183,11 +186,47 @@ fn rcode_from_parse_err(err: &WireParseError) -> Option<DnsRcodeLabel> {
     }
 }
 
+fn resolve_with_optional_catalog(
+    query: &yip_dns::wire::DnsQuery,
+    snap: &DnsSnapshot,
+    service_catalog: &SharedServiceCatalog,
+) -> DnsAction {
+    let catalog_arc = service_catalog
+        .read()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .clone();
+    if let Some(ref cat_lock) = catalog_arc {
+        let guard = cat_lock
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        resolve_query(
+            query,
+            &snap.names,
+            &snap.mesh_domain,
+            snap.mesh_ipv4_cidr,
+            &snap.split,
+            !snap.fallback_upstreams.is_empty(),
+            Some(&*guard),
+        )
+    } else {
+        resolve_query(
+            query,
+            &snap.names,
+            &snap.mesh_domain,
+            snap.mesh_ipv4_cidr,
+            &snap.split,
+            !snap.fallback_upstreams.is_empty(),
+            None,
+        )
+    }
+}
+
 async fn handle_udp_packet(
     sock: Arc<UdpSocket>,
     src: SocketAddr,
     pkt: &[u8],
     snap: Arc<DnsSnapshot>,
+    service_catalog: SharedServiceCatalog,
     forwarder: DnsForwarder,
     metrics: Option<Arc<MetricsRegistry>>,
 ) {
@@ -204,15 +243,7 @@ async fn handle_udp_packet(
         }
     };
 
-    let action = resolve_query(
-        &query,
-        &snap.names,
-        &snap.mesh_domain,
-        snap.mesh_ipv4_cidr,
-        &snap.split,
-        !snap.fallback_upstreams.is_empty(),
-        None,
-    );
+    let action = resolve_with_optional_catalog(&query, &snap, &service_catalog);
 
     match action {
         DnsAction::Respond(resp) => {
@@ -277,6 +308,7 @@ async fn handle_udp_packet(
 async fn handle_tcp_connection(
     mut stream: TcpStream,
     snapshot: Arc<RwLock<Arc<DnsSnapshot>>>,
+    service_catalog: SharedServiceCatalog,
     forwarder: DnsForwarder,
     metrics: Option<Arc<MetricsRegistry>>,
 ) {
@@ -301,15 +333,7 @@ async fn handle_tcp_connection(
         let reply = match parse_query(&msg_buf) {
             Ok(query) => {
                 let snap = load_snapshot(&snapshot);
-                let action = resolve_query(
-                    &query,
-                    &snap.names,
-                    &snap.mesh_domain,
-                    snap.mesh_ipv4_cidr,
-                    &snap.split,
-                    !snap.fallback_upstreams.is_empty(),
-                    None,
-                );
+                let action = resolve_with_optional_catalog(&query, &snap, &service_catalog);
                 match action {
                     DnsAction::Respond(resp) => {
                         if let Some(ref m) = metrics {
