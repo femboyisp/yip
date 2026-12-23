@@ -143,12 +143,15 @@ pub fn set_rlnc_offered(offered: bool) {
 const SENT_LOG_CAPACITY: usize = 32_768;
 
 /// The receiver's least reordering grace: a gap younger than this is not yet
-/// reported, and one filled at 80% of it or later widens it.
+/// reported, and one an original fills at 80% of it or later widens it (a
+/// copy never does).
 const BASE_REORDER_GRACE_MS: u64 = 5;
 
-// A copy filling a gap must not read as reordering (#522): it leaves at most
-// `MAX_COPY_WAIT_US` after its packet, the receiver's floored ms clock can
-// read that up to 1 ms longer, and the grace widens at 80% of its base.
+// Copies are timed to fill a gap before it is reported (#522): on time one
+// leaves at most `MAX_COPY_WAIT_US` after its packet, which the receiver's
+// floored ms clock reads up to 1 ms longer. A late wake can push it further;
+// that costs at most one spurious NACK and never widens the grace, as the
+// receiver reads a copy as a repair.
 const _: () =
     assert!(crate::copy_line::MAX_COPY_WAIT_US + 1_000 <= BASE_REORDER_GRACE_MS * 1_000 * 4 / 5);
 
@@ -1828,8 +1831,22 @@ impl DataPlane {
     /// Share the time copies may next fall due with the `PeerManager`.
     fn note_copies(&self) {
         if let Some(due) = self.next_copy_due_ms() {
-            self.copy_hint.fetch_min(due, Ordering::Relaxed);
+            // One thread drives a PeerManager and its data planes: a plain
+            // load and store, not a locked read-modify-write. (An atomic only
+            // so the data plane stays `Send`.)
+            if due < self.copy_hint.load(Ordering::Relaxed) {
+                self.copy_hint.store(due, Ordering::Relaxed);
+            }
         }
+    }
+
+    /// Owe `copies` retransmission copies of `counter`, as a NACK does.
+    #[cfg(test)]
+    pub(crate) fn owe_copies(&mut self, counter: u64, copies: u32, now_ms: u64) {
+        for due in self.copy_line.schedule(counter, copies, true, now_ms) {
+            self.emit_copy(due, now_ms);
+        }
+        self.note_copies();
     }
 
     /// Report owed copies through `hint` (the manager's, shared by its peers).
@@ -2855,8 +2872,14 @@ impl DataPlane {
                 let allow_next = self.allow_next(now_ms);
                 let fallback = self.fallback_step(now_ms, phase);
 
-                // Notify the loss detector that we saw this counter.
-                self.detector.on_seen(counter, now_ms);
+                // Notify the loss detector that we saw this counter. A copy or
+                // parity filling a gap is a repaired loss, never reordering,
+                // however late it comes (#522).
+                if sym.is_repair() {
+                    self.detector.on_seen_repair(counter, now_ms);
+                } else {
+                    self.detector.on_seen(counter, now_ms);
+                }
 
                 // Feed the symbol to the FEC reassembler; continue until an object decodes.
                 let ciphertext = match self
@@ -5654,53 +5677,126 @@ mod tests {
         assert!(a.retx.get(1, 11).is_some(), "a copy owed: kept to build it");
     }
 
-    /// #522: a packet and its first copy lost, the second copy fills the gap
-    /// inside the receiver's base grace, so the grace stays where it was:
-    /// widened, it would hold back every loss report after it.
+    /// #522: a packet and its first copy lost, the second copy fills the gap.
+    /// It is a repair, so the grace stays where it was however late it lands
+    /// (on time, or past 80% of the grace and past the grace itself, as a
+    /// loaded sender can make it); widened, the grace would hold back every
+    /// loss report after it. The original turning up after it is a
+    /// duplicate: dropped, not delivered twice, and no widening either.
     #[test]
-    fn a_second_copy_lands_inside_the_receivers_grace() {
-        let (mut a, mut b) = dataplane_pair(TunnelMode::L3Tun, false);
-        a.transport.set_fec_repair_ratio(1.0);
-        let mut out = Vec::new();
-        for (i, tag) in [0x50u8, 0x51, 0x52].into_iter().enumerate() {
-            a.on_tun_into(&[tag; 200], 100, &mut out);
-            assert_eq!(out.len(), i + 1);
+    fn a_copy_filling_a_gap_never_widens_the_receivers_grace() {
+        for delay in [0u64, 1, 4, 6] {
+            let (mut a, mut b) = dataplane_pair(TunnelMode::L3Tun, false);
+            a.transport.set_fec_repair_ratio(1.0);
+            let mut out = Vec::new();
+            for (i, tag) in [0x50u8, 0x51, 0x52].into_iter().enumerate() {
+                a.on_tun_into(&[tag; 200], 100, &mut out);
+                assert_eq!(out.len(), i + 1);
+            }
+            // Owe packet 1 two copies, as proactive protection at 4% loss or
+            // a repeated retransmission does.
+            a.copy_line.clear();
+            a.copy_line.schedule(1, 2, false, 100);
+            // Packet 1 is lost; packet 2 reveals the gap.
+            for dg in [&out[0], &out[2]] {
+                assert!(matches!(
+                    b.on_udp_datagram(&dg.bytes, 100),
+                    Outcome::TunWrite(_)
+                ));
+            }
+            // A 62 ms path, so the grace may widen (it is capped at the
+            // round trip).
+            b.detector.set_round_trip(Some(62), Some(62));
+            let base = b.detector.grace_ms();
+            assert_eq!(base, BASE_REORDER_GRACE_MS);
+            // Nothing more is sent: the copies go on time alone.
+            let fate = out[1].fate;
+            let mut copies = Vec::new();
+            let mut at = 100;
+            while copies.len() < 2 {
+                at += 1;
+                assert!(at < 200, "copies never released");
+                a.take_copies(at, &mut copies);
+            }
+            assert!(copies.iter().all(|d| d.fate == fate), "copies of packet 1");
+            // Copy 1 is lost too; copy 2 delivers packet 1, `delay` ms late.
+            let land = at + delay;
+            if land - 100 >= base {
+                // Past the grace the gap is reported first.
+                let _ = b.tick(land);
+            }
+            match b.on_udp_datagram(&copies[1].bytes, land) {
+                Outcome::TunWrite(payload) => assert_eq!(payload, &[0x51u8; 200][..]),
+                _ => panic!("the second copy must decode on its own"),
+            }
+            assert_eq!(
+                b.detector.grace_ms(),
+                base,
+                "copy 2 at {} ms widened the grace",
+                land - 100
+            );
+            assert!(
+                matches!(b.on_udp_datagram(&out[1].bytes, land + 1), Outcome::None),
+                "the late original is a duplicate"
+            );
+            assert_eq!(b.detector.grace_ms(), base, "the late original widened it");
         }
-        // Owe packet 1 two copies, as proactive protection at 4% loss or a
-        // repeated retransmission does.
-        a.copy_line.clear();
-        a.copy_line.schedule(1, 2, false, 100);
-        // Packet 1 is lost; packet 2 reveals the gap.
+    }
+
+    /// #522: an original (a source symbol) still widens the grace when it
+    /// turns up late, sooner than any repair could, and a duplicate of a
+    /// delivered original changes nothing, as before.
+    #[test]
+    fn a_late_original_still_widens_the_receivers_grace() {
+        let (mut a, mut b) = dataplane_pair(TunnelMode::L3Tun, false);
+        let mut out = Vec::new();
+        for tag in [0x70u8, 0x71, 0x72] {
+            a.on_tun_into(&[tag; 200], 100, &mut out);
+        }
+        assert_eq!(out.len(), 3, "no copies");
         for dg in [&out[0], &out[2]] {
             assert!(matches!(
                 b.on_udp_datagram(&dg.bytes, 100),
                 Outcome::TunWrite(_)
             ));
         }
-        // A 62 ms path, so the grace may widen (it is capped at the round trip).
         b.detector.set_round_trip(Some(62), Some(62));
         let base = b.detector.grace_ms();
-        assert_eq!(base, BASE_REORDER_GRACE_MS);
-        // Nothing more is sent: the copies go on time alone.
-        let fate = out[1].fate;
+        // Past the grace packet 1 is reported; 1 ms later it turns up.
+        let _ = b.tick(100 + base);
+        assert!(matches!(
+            b.on_udp_datagram(&out[1].bytes, 106),
+            Outcome::TunWrite(_)
+        ));
+        let widened = b.detector.grace_ms();
+        assert!(widened > base, "an original 6 ms late must widen the grace");
+        assert!(matches!(
+            b.on_udp_datagram(&out[1].bytes, 107),
+            Outcome::None
+        ));
+        assert_eq!(b.detector.grace_ms(), widened, "a duplicate changed it");
+    }
+
+    /// #522: the receiver tells copies from originals by the symbol alone.
+    #[test]
+    fn copies_read_as_repair_and_originals_do_not() {
+        let (mut a, _b) = dataplane_pair(TunnelMode::L3Tun, false);
+        a.transport.set_fec_repair_ratio(1.0);
+        let mut out = Vec::new();
+        a.on_tun_into(&[0x60; 200], 100, &mut out);
+        a.copy_line.clear();
+        a.copy_line.schedule(0, 2, false, 100);
         let mut copies = Vec::new();
-        let mut at = 100;
-        while copies.len() < 2 {
-            at += 1;
-            assert!(at < 200, "copies never released");
-            a.take_copies(at, &mut copies);
+        a.take_copies(200, &mut copies);
+        assert_eq!(copies.len(), 2);
+        let symbol = |dg: &[u8]| {
+            let frame = a.codec.deframe_borrowed(&dg[1..]).expect("our own frame");
+            wire_glue::frame_ref_to_symbol(&frame).expect("a symbol").0
+        };
+        assert!(!symbol(&out[0].bytes).is_repair(), "the original");
+        for c in &copies {
+            assert!(symbol(&c.bytes).is_repair(), "a copy");
         }
-        assert!(copies.iter().all(|d| d.fate == fate), "copies of packet 1");
-        // Copy 1 is lost too; copy 2 delivers packet 1 at `at`.
-        match b.on_udp_datagram(&copies[1].bytes, at) {
-            Outcome::TunWrite(payload) => assert_eq!(payload, &[0x51u8; 200][..]),
-            _ => panic!("the second copy must decode on its own"),
-        }
-        assert_eq!(
-            b.detector.grace_ms(),
-            base,
-            "copy 2 at {at} ms widened the grace"
-        );
     }
 
     /// #522: with nothing more to send, a copy goes once its gap has passed,

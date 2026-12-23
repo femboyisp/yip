@@ -325,9 +325,13 @@ impl LossDetector {
     }
 
     /// A pending `counter` has arrived at `now_ms` behind later ones: if it
-    /// came late in the grace, widen the grace.
-    fn on_gap_filled(&mut self, counter: u64, now_ms: u64) {
-        if !self.implied.remove(&counter) {
+    /// came late in the grace, widen the grace. A `repair` filling it says
+    /// nothing about reordering.
+    fn on_gap_filled(&mut self, counter: u64, now_ms: u64, repair: bool) {
+        // A repair leaves the gap open for widening: if it does not complete
+        // a multi-symbol object, a source symbol landing late still shows
+        // how far originals are overtaken.
+        if repair || !self.implied.remove(&counter) {
             return;
         }
         let Some(&opened_ms) = self.pending.get(&counter) else {
@@ -452,7 +456,18 @@ impl LossDetector {
     pub fn on_seen(&mut self, counter: u64, now_ms: u64) {
         let s = self.stream_idx(counter);
         self.streams[s].last_data_ms = Some(now_ms);
-        self.note_seen(counter, now_ms);
+        self.note_seen(counter, now_ms, false);
+    }
+
+    /// As [`Self::on_seen`], for a repair symbol (a copy or ARQ parity): a
+    /// gap it fills was a loss repaired, not a packet overtaken, so however
+    /// late it comes it never widens the reordering grace (#522). The caller
+    /// classifies from the authenticated symbol; a sender that marks real
+    /// reordering as repair only stops the grace widening for it.
+    pub fn on_seen_repair(&mut self, counter: u64, now_ms: u64) {
+        let s = self.stream_idx(counter);
+        self.streams[s].last_data_ms = Some(now_ms);
+        self.note_seen(counter, now_ms, true);
     }
 
     /// Record an authenticated control packet, which is delivered as it is seen.
@@ -467,7 +482,7 @@ impl LossDetector {
                 .last_data_ms
                 .is_some_and(|at| now_ms.saturating_sub(at) <= DATA_RECENT_MS);
         if receives_data {
-            self.note_seen(counter, now_ms);
+            self.note_seen(counter, now_ms, false);
         } else if counter > self.streams[s].high_counter {
             self.streams[s].high_counter = counter;
             self.streams[s].seen_any = true;
@@ -476,14 +491,16 @@ impl LossDetector {
         self.on_delivered(counter);
     }
 
-    fn note_seen(&mut self, counter: u64, now_ms: u64) {
+    fn note_seen(&mut self, counter: u64, now_ms: u64, repair: bool) {
         // If already resolved, ignore silently (handles late duplicates), but
-        // learn from a reported counter turning up after all.
+        // learn from a reported original turning up after all.
         if self.is_resolved(counter) {
-            self.on_reported_arrival(counter, now_ms);
+            if !repair {
+                self.on_reported_arrival(counter, now_ms);
+            }
             return;
         }
-        self.on_gap_filled(counter, now_ms);
+        self.on_gap_filled(counter, now_ms, repair);
 
         let s = self.stream_idx(counter);
         // Whatever is added below is added at `now_ms`.
@@ -1218,6 +1235,12 @@ mod tests {
         d.on_delivered(c);
     }
 
+    /// A duplicate of a delivered counter, as the data plane passes one:
+    /// seen, not delivered again (its replay check drops it first).
+    fn arrive_dup(d: &mut LossDetector, c: u64, now: u64) {
+        d.on_seen(c, now);
+    }
+
     /// Counter 1 goes missing at t=0 and is reported at t=5.
     fn nack_one(d: &mut LossDetector) {
         arrive(d, 0, 0);
@@ -1375,6 +1398,75 @@ mod tests {
         arrive(&mut d, 3, 15); // 5 of 6 ms
         assert_eq!(d.grace_ms(), 7);
         assert!(d.report(16).missing.is_empty());
+    }
+
+    /// #522: a copy or parity filling a gap repairs a loss, so it never
+    /// widens the grace, inside the base grace or after it; an original as
+    /// late does.
+    #[test]
+    fn gap_filled_by_a_repair_never_widens_it() {
+        for late in [3, 4, 6, 40] {
+            let mut d = adaptive(Some(50));
+            arrive(&mut d, 0, 0);
+            arrive(&mut d, 2, 0);
+            d.on_seen_repair(1, late);
+            d.on_delivered(1);
+            assert_eq!(d.grace_ms(), 5, "a repair {late} ms late widened the grace");
+            // The original turning up after its repair is a duplicate: it
+            // neither widens nor is counted again.
+            let delivered = d.report(late).delivered_count;
+            arrive_dup(&mut d, 1, late + 1);
+            assert_eq!(d.grace_ms(), 5, "the late original widened the grace");
+            assert_eq!(delivered, 3);
+            assert_eq!(d.report(late + 1).delivered_count, 0, "counted twice");
+        }
+        // The same gap filled by its original 4 or 6 ms late widens.
+        for late in [4, 6] {
+            let mut d = adaptive(Some(50));
+            arrive(&mut d, 0, 0);
+            arrive(&mut d, 2, 0);
+            if late < 5 {
+                arrive(&mut d, 1, late);
+            } else {
+                // Past the grace: reported, then the original turns up sooner
+                // than any repair could.
+                assert_eq!(d.report(5).missing, vec![1]);
+                arrive(&mut d, 1, late);
+            }
+            assert!(d.grace_ms() > 5, "an original {late} ms late must widen");
+        }
+    }
+
+    /// #522: parity of a multi-symbol object arriving first does not use up
+    /// the gap: a source symbol of it landing late in the grace still widens.
+    #[test]
+    fn parity_first_then_a_late_source_symbol_widens() {
+        let mut d = adaptive(Some(50));
+        arrive(&mut d, 0, 0);
+        arrive(&mut d, 2, 0);
+        d.on_seen_repair(1, 1);
+        assert_eq!(d.grace_ms(), 5);
+        d.on_seen(1, 4); // 4 of 5 ms
+        d.on_delivered(1);
+        assert_eq!(d.grace_ms(), 6, "the late source symbol must widen");
+    }
+
+    /// #522: a repair arriving after its gap was reported (a copy past the
+    /// grace) does not widen either, and delivers the counter, so its NACK is
+    /// not repeated: at most one spurious NACK per gap.
+    #[test]
+    fn repair_after_the_report_neither_widens_nor_renacks() {
+        let mut d = adaptive(Some(50));
+        nack_one(&mut d);
+        d.on_seen_repair(1, 7);
+        d.on_delivered(1);
+        assert_eq!(d.grace_ms(), 5);
+        for t in [8, 20, 60, 200, 1000] {
+            assert!(
+                d.report(t).missing.is_empty(),
+                "counter 1 NACKed again at {t}"
+            );
+        }
     }
 
     /// Reordering well inside the grace leaves it alone.

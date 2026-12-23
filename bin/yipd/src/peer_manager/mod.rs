@@ -4420,6 +4420,9 @@ impl PeerManager {
     fn flush_owed(&mut self, now_ms: u64, out: &mut Vec<EgressDatagram>, pools: bool) {
         let mut fresh = std::mem::take(&mut self.tun_egress_scratch);
         fresh.clear();
+        // Every peer is visited anyway: leave the hint exact, so
+        // `copies_owed` stops answering yes once the last copy has gone.
+        let mut next_due: Option<u64> = None;
         for idx in 0..self.peers.len() {
             let start = fresh.len();
             if let PeerSessionState::Established(epochs) = &mut self.peers[idx].state {
@@ -4428,6 +4431,14 @@ impl PeerManager {
                     dp.finish_tun(now_ms, &mut fresh);
                 }
                 dp.take_copies(now_ms, &mut fresh);
+                // The old epoch, in its grace, owes the copies of the
+                // retransmissions its NACKs asked for.
+                if let Some(prev) = epochs.previous_mut() {
+                    prev.take_copies(now_ms, &mut fresh);
+                }
+                if let Some(due) = epochs.next_copy_due_ms() {
+                    next_due = Some(next_due.map_or(due, |d| d.min(due)));
+                }
             }
             self.metrics.record_fec_tx((fresh.len() - start) as u64);
             if self.peers[idx].relay {
@@ -4436,16 +4447,23 @@ impl PeerManager {
                 }
             }
         }
+        self.copy_hint.store(
+            next_due.unwrap_or(u64::MAX),
+            std::sync::atomic::Ordering::Relaxed,
+        );
         self.wrap_tun_egress(&mut fresh, now_ms);
         out.append(&mut fresh);
         self.tun_egress_scratch = fresh;
     }
 
-    /// Whether any established peer owes copies. Read from the peers rather
-    /// than kept as a flag, so copies owed by any path (a TUN packet, a
-    /// retransmission, a flush at a handshake, relay switch or rekey) count.
+    /// Whether any established peer may owe copies: the shared hint, which
+    /// every path that owes one lowers (a TUN packet, a retransmission, a
+    /// flush at a handshake, relay switch or rekey) and every flush and scan
+    /// sets exact again.
     fn copies_owed(&self) -> bool {
-        self.next_copy_due_ms().is_some()
+        // The hint is a lower bound of every owed copy's deadline, set
+        // whenever one is owed: `u64::MAX` means none, at no scan.
+        self.copy_hint.load(std::sync::atomic::Ordering::Relaxed) != u64::MAX
     }
 
     /// Milliseconds until the earliest copy owed falls due on time alone:
@@ -4477,18 +4495,12 @@ impl PeerManager {
             .peers
             .iter()
             .filter_map(|p| match &p.state {
-                PeerSessionState::Established(epochs) => epochs.current().next_copy_due_ms(),
+                PeerSessionState::Established(epochs) => epochs.next_copy_due_ms(),
                 _ => None,
             })
             .min();
-        // A data plane may have lowered the hint since the load: keep the
-        // lower of the two.
-        let _ = self.copy_hint.compare_exchange(
-            hint,
-            due.unwrap_or(u64::MAX),
-            Ordering::Relaxed,
-            Ordering::Relaxed,
-        );
+        self.copy_hint
+            .store(due.unwrap_or(u64::MAX), Ordering::Relaxed);
         due
     }
 
