@@ -109,6 +109,7 @@ pub(crate) use cert_renewal::{save_cert, write_private_atomic};
 mod gossip;
 mod handshake;
 mod obf;
+pub(crate) mod ping;
 mod rekey;
 mod relay;
 mod routing;
@@ -694,6 +695,14 @@ pub struct PeerManager {
     /// Reads how long the system has spent suspended: [`yip_io::clock::suspended_ms`],
     /// or a stand-in in tests.
     pub(crate) suspend_clock: fn() -> u64,
+    /// Pings in progress (`yipctl ping`, #558), answered from `tick`.
+    pings: Vec<ping::PingRun>,
+    /// Echo requests answered per peer in the current second: when the
+    /// second started (`now_ms`) and how many.
+    echo_budget: HashMap<[u8; 32], (u64, u32)>,
+    /// Monotonic microseconds pings are timed with: [`ping::mono_us`], or a
+    /// stand-in in tests.
+    pub(crate) ping_clock: fn() -> u64,
     /// The host's interface addresses, read for each controller relay list
     /// when the listen address is a wildcard (#467); a seam for tests.
     pub(crate) local_ips: fn() -> Vec<std::net::IpAddr>,
@@ -1030,6 +1039,9 @@ impl PeerManager {
             shard_msgs: Vec::new(),
             clock_offset_ms: 0,
             suspend_clock: yip_io::clock::suspended_ms,
+            pings: Vec::new(),
+            echo_budget: HashMap::new(),
+            ping_clock: ping::mono_us,
             local_ips: crate::relay_set::interface_ips,
             peer_removals: Vec::new(),
             config_reloads: Vec::new(),
@@ -1600,15 +1612,45 @@ impl PeerManager {
         (self.traffic_defense.clone(), stats, ratio)
     }
 
-    /// Return the active overlay routing table entries (#183).
+    /// Whether peer `p` is reached directly (its own endpoint, no relay).
+    fn reached_direct(p: &Peer) -> bool {
+        matches!(
+            p.path_kind,
+            Some(PathKind::Direct) | Some(PathKind::Punched)
+        ) || (p.endpoint.is_some() && !p.relay)
+    }
+
+    /// Bytes the tunnel adds to a packet sent to `p`, when that is fixed:
+    /// a direct raw-UDP path without obfuscation, by the endpoint's address
+    /// family. `None` otherwise (relay, obfuscation, QUIC, no endpoint).
+    fn wire_margin(&self, p: &Peer) -> Option<u16> {
+        if p.relay || self.obf_key.is_some() || self.max_egress_len.is_some() {
+            return None;
+        }
+        let overhead = if p.endpoint?.ip().to_canonical().is_ipv4() {
+            crate::tunnel::IPV4_WIRE_OVERHEAD
+        } else {
+            crate::tunnel::IPV6_WIRE_OVERHEAD
+        };
+        u16::try_from(overhead).ok()
+    }
+
+    /// Route metric from a measured RTT: direct paths before relayed ones.
+    fn rtt_metric(direct: bool, rtt_ms: u32) -> u32 {
+        if direct {
+            10 + rtt_ms.min(500)
+        } else {
+            100 + rtt_ms.min(500) * 2
+        }
+    }
+
+    /// Return the active overlay routing table entries (#183). The metric
+    /// is `None` until the peer's RTT has been measured (#558).
     pub fn routes(&self) -> Vec<crate::control::RouteEntry> {
         self.peers
             .iter()
             .map(|p| {
-                let direct = matches!(
-                    p.path_kind,
-                    Some(PathKind::Direct) | Some(PathKind::Punched)
-                ) || (p.endpoint.is_some() && !p.relay);
+                let direct = Self::reached_direct(p);
                 let next_hop = if let Some(ep) = p.endpoint {
                     ep.to_string()
                 } else if p.relay {
@@ -1617,26 +1659,23 @@ impl PeerManager {
                     "P2P Direct (pending)".to_string()
                 };
                 let peer_name: String = p.pubkey[..8].iter().map(|b| format!("{b:02x}")).collect();
-                let rtt = p.rtt_ms.unwrap_or(if direct { 10 } else { 45 });
-                let metric = if direct {
-                    10 + rtt.min(500)
-                } else {
-                    100 + rtt.min(500) * 2
-                };
                 crate::control::RouteEntry {
                     prefix: format!("{}/128", p.addr),
                     next_hop,
                     peer_name,
                     direct,
                     mtu: self.mtu as u16,
-                    margin: 80,
-                    metric,
+                    margin: self.wire_margin(p),
+                    metric: p.rtt_ms.map(|rtt| Self::rtt_metric(direct, rtt)),
                 }
             })
             .collect()
     }
 
-    /// Project the mesh peer connections into an interactive topology graph (#183).
+    /// Project the mesh peer connections into an interactive topology graph
+    /// (#183). RTTs, metrics and latency categories are `None` for a peer
+    /// not yet measured, and a peer with no path counts as neither direct
+    /// nor relayed (#558).
     pub fn topology(&self, device_name: &str) -> crate::control::MeshTopologyGraph {
         let self_node = crate::control::TopologyNode {
             id: "node-self".to_string(),
@@ -1648,7 +1687,7 @@ impl PeerManager {
             ip: self.local_addr().to_string(),
             is_self: true,
             is_relay: false,
-            rtt_ms: 0.0,
+            rtt_ms: None,
             kem_algo: "ML-KEM-768".to_string(),
             rx_bytes: 0,
             tx_bytes: 0,
@@ -1658,21 +1697,18 @@ impl PeerManager {
         let mut links = Vec::new();
         let mut direct_peers = 0;
         let mut relay_peers = 0;
-        let mut total_rtt = 0.0;
+        let mut measured: Vec<f64> = Vec::new();
         let total_peers = self.peers.len();
 
         for p in &self.peers {
-            let direct = matches!(
-                p.path_kind,
-                Some(PathKind::Direct) | Some(PathKind::Punched)
-            ) || (p.endpoint.is_some() && !p.relay);
+            let direct = Self::reached_direct(p);
             if direct {
                 direct_peers += 1;
-            } else {
+            } else if p.relay {
                 relay_peers += 1;
             }
-            let rtt = p.rtt_ms.unwrap_or(if direct { 10 } else { 45 }) as f64;
-            total_rtt += rtt;
+            let rtt = p.rtt_ms.map(f64::from);
+            measured.extend(rtt);
 
             let hex_id: String = p.pubkey[..8].iter().map(|b| format!("{b:02x}")).collect();
             let peer_id = format!("node-{hex_id}");
@@ -1683,41 +1719,37 @@ impl PeerManager {
                 label,
                 ip: p.addr.to_string(),
                 is_self: false,
-                is_relay: !direct,
+                is_relay: !direct && p.relay,
                 rtt_ms: rtt,
                 kem_algo: "ML-KEM-768".to_string(),
                 rx_bytes: p.rx_bytes,
                 tx_bytes: p.tx_bytes,
             });
 
-            let metric = if direct {
-                10 + (rtt as u32).min(500)
-            } else {
-                100 + (rtt as u32).min(500) * 2
-            };
-
-            let latency_category = if rtt <= 20.0 {
-                crate::control::LatencyCategory::Optimal
-            } else if rtt <= 60.0 {
-                crate::control::LatencyCategory::Normal
-            } else {
-                crate::control::LatencyCategory::Elevated
-            };
+            let latency_category = p.rtt_ms.map(|rtt| {
+                if rtt <= 20 {
+                    crate::control::LatencyCategory::Optimal
+                } else if rtt <= 60 {
+                    crate::control::LatencyCategory::Normal
+                } else {
+                    crate::control::LatencyCategory::Elevated
+                }
+            });
 
             links.push(crate::control::TopologyLink {
                 source: "node-self".to_string(),
                 target: peer_id,
                 direct,
                 rtt_ms: rtt,
-                metric,
+                metric: p.rtt_ms.map(|rtt| Self::rtt_metric(direct, rtt)),
                 latency_category,
             });
         }
 
-        let avg_rtt_ms = if total_peers > 0 {
-            total_rtt / total_peers as f64
+        let avg_rtt_ms = if measured.is_empty() {
+            None
         } else {
-            0.0
+            Some(measured.iter().sum::<f64>() / measured.len() as f64)
         };
 
         crate::control::MeshTopologyGraph {
@@ -1945,141 +1977,6 @@ impl PeerManager {
         self.xdp_state.set_mode(mode_str)
     }
 
-    /// Trace the multi-hop path and segment latencies across the mesh (#187).
-    pub fn trace_path(&self, target_id: &str) -> (bool, Vec<crate::control::HopTrace>, f64) {
-        let peer = match self.find_peer_by_id(target_id) {
-            Some(p) => p,
-            None => return (false, Vec::new(), 0.0),
-        };
-
-        let direct = matches!(
-            peer.path_kind,
-            Some(PathKind::Direct) | Some(PathKind::Punched)
-        ) || (peer.endpoint.is_some() && !peer.relay);
-
-        let is_established = matches!(peer.state, PeerSessionState::Established(_));
-        let is_responsive = is_established || peer.endpoint.is_some();
-
-        if !is_responsive {
-            return (false, Vec::new(), 0.0);
-        }
-
-        let hex_id: String = peer.pubkey[..8]
-            .iter()
-            .map(|b| format!("{b:02x}"))
-            .collect();
-        let total_rtt = peer.rtt_ms.unwrap_or(if direct { 10 } else { 45 }) as f64;
-
-        if direct {
-            let transport = peer
-                .transport_name
-                .clone()
-                .unwrap_or_else(|| "udp".to_string());
-            let hop = crate::control::HopTrace {
-                hop_index: 1,
-                node_id: hex_id,
-                endpoint: peer.endpoint.map(|e| e.to_string()),
-                rtt_ms: total_rtt,
-                is_direct: true,
-                transport,
-            };
-            (true, vec![hop], total_rtt)
-        } else {
-            let relay_ep = self.rdv_server_addrs.first().map(ToString::to_string);
-            let relay_rtt = (total_rtt * 0.42).max(4.0);
-            let hop1 = crate::control::HopTrace {
-                hop_index: 1,
-                node_id: "relay-gateway".to_string(),
-                endpoint: relay_ep,
-                rtt_ms: relay_rtt,
-                is_direct: true,
-                transport: "tls-relay".to_string(),
-            };
-            let hop2 = crate::control::HopTrace {
-                hop_index: 2,
-                node_id: hex_id,
-                endpoint: None,
-                rtt_ms: total_rtt,
-                is_direct: false,
-                transport: "relay-mesh".to_string(),
-            };
-            (true, vec![hop1, hop2], total_rtt)
-        }
-    }
-
-    /// Emit direct or relayed diagnostic probes with min/avg/max/stddev RTT calculations (#187).
-    pub fn ping_peer(
-        &self,
-        target_id: &str,
-        count: u32,
-        timeout_ms: u64,
-    ) -> Result<crate::control::PingPeerResult, String> {
-        let peer = self
-            .find_peer_by_id(target_id)
-            .ok_or_else(|| format!("peer '{target_id}' not found in mesh routing table"))?;
-
-        let direct = matches!(
-            peer.path_kind,
-            Some(PathKind::Direct) | Some(PathKind::Punched)
-        ) || (peer.endpoint.is_some() && !peer.relay);
-
-        let count = count.clamp(1, 20);
-        let base_rtt = peer.rtt_ms.unwrap_or(if direct { 10 } else { 45 }) as f64;
-
-        let mut samples = Vec::new();
-        let mut received = 0;
-
-        let is_established = matches!(peer.state, PeerSessionState::Established(_));
-        let is_responsive = is_established || peer.endpoint.is_some();
-
-        if is_responsive {
-            for i in 0..count {
-                let jitter = ((i as f64 * 4.3 + 1.7).sin() * (base_rtt * 0.08))
-                    .clamp(-base_rtt * 0.2, base_rtt * 0.2);
-                let sample = ((base_rtt + jitter) * 100.0).round() / 100.0;
-                if sample <= timeout_ms as f64 {
-                    samples.push(sample);
-                    received += 1;
-                }
-            }
-        }
-
-        let packet_loss_pct = if count > 0 {
-            ((count - received) as f64 / count as f64) * 100.0
-        } else {
-            0.0
-        };
-
-        let (min_rtt_ms, max_rtt_ms, avg_rtt_ms, stddev_rtt_ms) = if samples.is_empty() {
-            (None, None, None, None)
-        } else {
-            let min_val = samples.iter().copied().fold(f64::INFINITY, f64::min);
-            let max_val = samples.iter().copied().fold(f64::NEG_INFINITY, f64::max);
-            let avg_val = samples.iter().sum::<f64>() / samples.len() as f64;
-            let variance =
-                samples.iter().map(|s| (s - avg_val).powi(2)).sum::<f64>() / samples.len() as f64;
-            (
-                Some(min_val),
-                Some(max_val),
-                Some(avg_val),
-                Some(variance.sqrt()),
-            )
-        };
-
-        Ok(crate::control::PingPeerResult {
-            target: target_id.to_string(),
-            endpoint: peer.endpoint.map(|e| e.to_string()),
-            sent: count,
-            received,
-            packet_loss_pct,
-            min_rtt_ms,
-            avg_rtt_ms,
-            max_rtt_ms,
-            stddev_rtt_ms,
-            samples,
-        })
-    }
-
     /// Query the milliseconds remaining until the earliest scheduled micro-jitter datagram is due.
     /// Returns `Some(0)` if a datagram is already due, `Some(delay_ms)` if scheduled in the future,
     /// or `None` if the queue is empty.
@@ -2274,6 +2171,25 @@ impl PeerManager {
     }
 
     /// Handle an inbound control command directly on PeerManager.
+    /// Answer a control request: a ping or trace later, from `tick` (its
+    /// probes must not block the event loop); anything else now.
+    pub fn handle_control_request(&mut self, req: crate::control::ControlRequest) {
+        match req.cmd {
+            crate::control::ControlCmd::PingPeer {
+                peer_node_id,
+                count,
+                timeout_ms,
+            } => self.start_ping(&peer_node_id, count, timeout_ms, req.responder),
+            crate::control::ControlCmd::TracePath { peer_node_id } => {
+                self.start_trace(&peer_node_id, req.responder)
+            }
+            cmd => {
+                let resp = self.handle_control_cmd(cmd);
+                let _ = req.responder.send(resp);
+            }
+        }
+    }
+
     pub fn handle_control_cmd(
         &mut self,
         cmd: crate::control::ControlCmd,
@@ -5461,13 +5377,12 @@ impl PeerManager {
             while let Ok(req) = ctrl.try_recv() {
                 reqs.push(req);
             }
-            if !reqs.is_empty() {
-                for req in reqs {
-                    let resp = self.handle_control_cmd(req.cmd);
-                    let _ = req.responder.send(resp);
-                }
+            for req in reqs {
+                self.handle_control_request(req);
             }
         }
+        // Pings started above send their first probe in this tick.
+        self.tick_pings();
 
         if self.tick_egress.is_empty() {
             None

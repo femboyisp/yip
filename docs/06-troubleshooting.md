@@ -216,7 +216,7 @@ yipd /etc/yip/node.toml
 - Overlay ping fails completely:
   ```text
   $ yipctl ping fd00:yip:a3f8::1
-  ✗ ping fd00:yip:a3f8::1 timed out (no response)
+  ✗ Error: no session with peer 'fd00:yip:a3f8::1': unreachable
   ```
 - Daemon journal (`journalctl -u yipd`) displays:
   ```text

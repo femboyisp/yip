@@ -52,13 +52,11 @@ pub(crate) const DEFAULT_TUN_MTU: u32 = 1400;
 /// Exact fixed raw-UDP wire overhead for a single-symbol (`K = 1`) data packet:
 /// 1 B PacketType + 15 B yip-wire header + 8 B wire_counter + 4 B object_size
 /// + 16 B ChaCha20-Poly1305 tag + 8 B SipHash-1-3 wire tag = 52 B UDP payload overhead.
-#[cfg(test)]
 pub(crate) const RAW_UDP_PAYLOAD_OVERHEAD: usize = 52;
-/// Exact fixed outer IPv4 + UDP + yip raw wire overhead (`20 + 8 + 52 = 80 B`).
-#[cfg(test)]
+/// Exact fixed outer IPv4 + UDP + yip raw wire overhead (`20 + 8 + 52 = 80 B`):
+/// a direct route's `margin` (#558).
 pub(crate) const IPV4_WIRE_OVERHEAD: usize = 20 + 8 + RAW_UDP_PAYLOAD_OVERHEAD;
 /// Exact fixed outer IPv6 + UDP + yip raw wire overhead (`40 + 8 + 52 = 100 B`).
-#[cfg(test)]
 pub(crate) const IPV6_WIRE_OVERHEAD: usize = 40 + 8 + RAW_UDP_PAYLOAD_OVERHEAD;
 
 /// Why `pipeline = on` (or `auto`) keeps a raw-UDP, single-shard daemon on

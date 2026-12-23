@@ -469,8 +469,20 @@ impl ControlHandle {
     /// Drain and execute all pending control requests against the provided `PeerManager`.
     pub fn drain_and_dispatch(&self, pm: &mut PeerManager, device_name: &str, start_time: Instant) {
         while let Ok(req) = self.try_recv() {
-            let resp = dispatch_cmd(pm, req.cmd, device_name, start_time);
-            let _ = req.responder.send(resp);
+            match req.cmd {
+                ControlCmd::PingPeer {
+                    peer_node_id,
+                    count,
+                    timeout_ms,
+                } => pm.start_ping(&peer_node_id, count, timeout_ms, req.responder),
+                ControlCmd::TracePath { peer_node_id } => {
+                    pm.start_trace(&peer_node_id, req.responder)
+                }
+                cmd => {
+                    let resp = dispatch_cmd(pm, cmd, device_name, start_time);
+                    let _ = req.responder.send(resp);
+                }
+            }
         }
     }
 }
@@ -1652,36 +1664,11 @@ pub fn dispatch_cmd(
                 Err(e) => ControlResponse::err(e),
             }
         }
-        ControlCmd::TracePath { peer_node_id } => {
-            let (reachable, hops, total_rtt) = pm.trace_path(&peer_node_id);
-            ControlResponse::TracePath {
-                ok: true,
-                target: peer_node_id,
-                reachable,
-                hops,
-                total_rtt_ms: total_rtt,
-            }
-        }
-        ControlCmd::PingPeer {
-            peer_node_id,
-            count,
-            timeout_ms,
-        } => match pm.ping_peer(&peer_node_id, count, timeout_ms) {
-            Ok(res) => ControlResponse::PingPeer {
-                ok: true,
-                target: res.target,
-                endpoint: res.endpoint,
-                sent: res.sent,
-                received: res.received,
-                packet_loss_pct: res.packet_loss_pct,
-                min_rtt_ms: res.min_rtt_ms,
-                avg_rtt_ms: res.avg_rtt_ms,
-                max_rtt_ms: res.max_rtt_ms,
-                stddev_rtt_ms: res.stddev_rtt_ms,
-                samples: res.samples,
-            },
-            Err(e) => ControlResponse::err(e),
-        },
+        // Answered later, from `tick`: see `PeerManager::start_ping`.
+        ControlCmd::PingPeer { .. } | ControlCmd::TracePath { .. } => ControlResponse::err_with(
+            ErrorCode::InvalidRequest,
+            "answered by the event loop's probes, not dispatch_cmd",
+        ),
         ControlCmd::GetMetrics { peer } => {
             let mut stats = pm.metrics().merged_peer_stats(0, pm.peer_stats());
             if let Some(target) = peer {
@@ -1798,6 +1785,26 @@ pub fn resolve_control_socket(override_path: Option<&Path>) -> PathBuf {
     run_path.to_path_buf()
 }
 
+/// How long a client waits for the answer to `cmd`: 3 s, or for a ping
+/// or trace as long as its probes can take, plus that.
+pub fn client_wait(cmd: &ControlCmd) -> std::time::Duration {
+    let base = std::time::Duration::from_secs(3);
+    match cmd {
+        ControlCmd::PingPeer {
+            count, timeout_ms, ..
+        } => {
+            base + std::time::Duration::from_millis(crate::peer_manager::ping::ping_budget_ms(
+                *count,
+                *timeout_ms,
+            ))
+        }
+        ControlCmd::TracePath { .. } => {
+            base + std::time::Duration::from_millis(crate::peer_manager::ping::TRACE_TIMEOUT_MS)
+        }
+        _ => base,
+    }
+}
+
 /// Connect to a running yipd daemon over UNIX domain socket and send a control command.
 pub fn client_query(socket_path: &Path, cmd: ControlCmd) -> Result<ControlResponse, String> {
     let stream = UnixStream::connect(socket_path).map_err(|e| {
@@ -1807,7 +1814,7 @@ pub fn client_query(socket_path: &Path, cmd: ControlCmd) -> Result<ControlRespon
         )
     })?;
     stream
-        .set_read_timeout(Some(std::time::Duration::from_secs(3)))
+        .set_read_timeout(Some(client_wait(&cmd)))
         .map_err(|e| e.to_string())?;
     stream
         .set_write_timeout(Some(std::time::Duration::from_secs(3)))
@@ -2240,6 +2247,8 @@ pub fn ping(
             max_rtt_ms,
             stddev_rtt_ms,
             samples,
+            replies,
+            hint,
             ..
         } => {
             let mut print = || -> std::io::Result<()> {
@@ -2249,7 +2258,21 @@ pub fn ping(
                     "\x1b[1mPING\x1b[0m \x1b[36m{}\x1b[0m ({}): 56 data bytes",
                     target, ep_str
                 )?;
-                if samples.is_empty() {
+                if !replies.is_empty() {
+                    // One line per probe, in order (#558).
+                    for (seq, reply) in replies.iter().enumerate() {
+                        match reply {
+                            Some(rtt) => writeln!(
+                                out,
+                                "64 bytes from {}: seq={} time={:.2} ms",
+                                target,
+                                seq + 1,
+                                rtt
+                            )?,
+                            None => writeln!(out, "Request timeout for seq {}", seq + 1)?,
+                        }
+                    }
+                } else if samples.is_empty() {
                     for seq in 1..=sent {
                         writeln!(out, "Request timeout for seq {}", seq)?;
                     }
@@ -2287,6 +2310,9 @@ pub fn ping(
                         min, avg, max, stddev
                     )?;
                 }
+                if let Some(hint) = &hint {
+                    writeln!(out, "note: {hint}")?;
+                }
                 Ok(())
             };
             wr(print())
@@ -2297,6 +2323,11 @@ pub fn ping(
         }
         _ => Err("unexpected response format from daemon".into()),
     }
+}
+
+/// `ms` with `decimals` places and `unit`, or `--` when not measured.
+fn fmt_ms(ms: Option<f64>, decimals: usize, unit: &str) -> String {
+    ms.map_or_else(|| "--".to_string(), |v| format!("{v:.decimals$}{unit}"))
 }
 
 /// Trace the multi-hop path and segment latencies across the mesh (#187).
@@ -2331,6 +2362,7 @@ pub fn trace(
             reachable,
             hops,
             total_rtt_ms,
+            hint,
             ..
         } => {
             let mut print = || -> std::io::Result<()> {
@@ -2341,7 +2373,11 @@ pub fn trace(
                     hops.len().max(1)
                 )?;
                 if !reachable {
-                    return writeln!(out, "  \x1b[1;31m* * * Destination unreachable (session not established or peer offline)\x1b[0m");
+                    writeln!(out, "  \x1b[1;31m* * * Destination unreachable (session not established or peer offline)\x1b[0m")?;
+                    if let Some(hint) = &hint {
+                        writeln!(out, "note: {hint}")?;
+                    }
+                    return Ok(());
                 }
                 for hop in &hops {
                     let ep_display = hop.endpoint.as_deref().unwrap_or("overlay-internal");
@@ -2352,19 +2388,19 @@ pub fn trace(
                     };
                     writeln!(
                         out,
-                        " {:>2}  {:<16} ({})  {:.2} ms  {} via \x1b[1;34m{}\x1b[0m",
+                        " {:>2}  {:<16} ({})  {}  {} via \x1b[1;34m{}\x1b[0m",
                         hop.hop_index,
                         hop.node_id,
                         ep_display,
-                        hop.rtt_ms,
+                        fmt_ms(hop.rtt_ms, 2, " ms"),
                         direct_badge,
                         hop.transport
                     )?;
                 }
                 writeln!(
                     out,
-                    "Trace complete: {:.2} ms total circuit latency",
-                    total_rtt_ms
+                    "Trace complete: {} total circuit latency",
+                    fmt_ms(total_rtt_ms, 2, " ms")
                 )
             };
             wr(print())
@@ -2865,7 +2901,13 @@ pub fn show_routes(query: &mut Query<'_>, json: bool, out: &mut dyn Write) -> Re
                     writeln!(
                         out,
                         "  {:<36} {:<24} {:<18} {:<8} {:<6} {:<8} {:<6}",
-                        r.prefix, r.next_hop, r.peer_name, kind_str, r.mtu, r.margin, r.metric
+                        r.prefix,
+                        r.next_hop,
+                        r.peer_name,
+                        kind_str,
+                        r.mtu,
+                        r.margin.map_or_else(|| "--".to_string(), |m| m.to_string()),
+                        r.metric.map_or_else(|| "--".to_string(), |m| m.to_string())
                     )?;
                 }
                 Ok(())
@@ -2904,8 +2946,11 @@ pub fn show_topology(
             let mut print = || -> std::io::Result<()> {
                 writeln!(
                     out,
-                    "\x1b[1;38;5;208m●\x1b[0m \x1b[1mMesh Topology Graph\x1b[0m ({} peers: {} direct, {} relayed, avg {:.1}ms RTT)",
-                    topology.total_peers, topology.direct_peers, topology.relay_peers, topology.avg_rtt_ms
+                    "\x1b[1;38;5;208m●\x1b[0m \x1b[1mMesh Topology Graph\x1b[0m ({} peers: {} direct, {} relayed, avg {} RTT)",
+                    topology.total_peers,
+                    topology.direct_peers,
+                    topology.relay_peers,
+                    fmt_ms(topology.avg_rtt_ms, 1, "ms")
                 )?;
                 writeln!(out, "\n  \x1b[1mNodes:\x1b[0m")?;
                 for n in &topology.nodes {
@@ -2919,7 +2964,7 @@ pub fn show_topology(
                     let rtt_str = if n.is_self {
                         "local".to_string()
                     } else {
-                        format!("{:.1}ms", n.rtt_ms)
+                        fmt_ms(n.rtt_ms, 1, "ms")
                     };
                     writeln!(
                         out,
@@ -2932,14 +2977,20 @@ pub fn show_topology(
                     for l in &topology.links {
                         let direct_str = if l.direct { "Direct P2P" } else { "Relayed" };
                         let cat_color = match l.latency_category {
-                            LatencyCategory::Optimal => "\x1b[1;32mOptimal\x1b[0m",
-                            LatencyCategory::Normal => "\x1b[1;36mNormal\x1b[0m",
-                            LatencyCategory::Elevated => "\x1b[1;31mElevated\x1b[0m",
+                            Some(LatencyCategory::Optimal) => "\x1b[1;32mOptimal\x1b[0m",
+                            Some(LatencyCategory::Normal) => "\x1b[1;36mNormal\x1b[0m",
+                            Some(LatencyCategory::Elevated) => "\x1b[1;31mElevated\x1b[0m",
+                            None => "--",
                         };
                         writeln!(
                             out,
-                            "    {} -> {} ({}, {:.1}ms, metric {}, category: {})",
-                            l.source, l.target, direct_str, l.rtt_ms, l.metric, cat_color
+                            "    {} -> {} ({}, {}, metric {}, category: {})",
+                            l.source,
+                            l.target,
+                            direct_str,
+                            fmt_ms(l.rtt_ms, 1, "ms"),
+                            l.metric.map_or_else(|| "--".to_string(), |m| m.to_string()),
+                            cat_color
                         )?;
                     }
                 }
@@ -5233,8 +5284,17 @@ mod tests {
             let start = Instant::now();
             while running_clone.load(Ordering::Relaxed) {
                 if let Ok(req) = handle.try_recv() {
-                    let resp = dispatch_cmd(&mut pm, req.cmd, "yip0", start);
-                    let _ = req.responder.send(resp);
+                    // As the event loop does: pings and traces answer from
+                    // their probes, the rest from dispatch_cmd.
+                    match req.cmd {
+                        ControlCmd::PingPeer { .. } | ControlCmd::TracePath { .. } => {
+                            pm.handle_control_request(req)
+                        }
+                        cmd => {
+                            let resp = dispatch_cmd(&mut pm, cmd, "yip0", start);
+                            let _ = req.responder.send(resp);
+                        }
+                    }
                 }
                 std::thread::sleep(std::time::Duration::from_millis(5));
             }
@@ -5253,7 +5313,8 @@ mod tests {
         assert!(run_cli_status(path, true).is_ok());
         assert!(run_cli_peers(path, false).is_ok());
         assert!(run_cli_peers(path, true).is_ok());
-        assert!(run_cli_ping(path, "10.0.0.1", 1, 1000, false).is_ok());
+        // 10.0.0.1 has an endpoint but no session: an error, not numbers.
+        assert!(run_cli_ping(path, "10.0.0.1", 1, 1000, false).is_err());
         assert!(run_cli_ping(path, "10.0.0.1", 1, 1000, true).is_ok());
         assert!(run_cli_ping(path, "nonexistent", 1, 1000, false).is_err());
         assert!(run_cli_trace(path, "10.0.0.1", false).is_ok());
@@ -5650,7 +5711,8 @@ mod tests {
                 assert!(ok);
                 assert_eq!(routes.len(), 1);
                 assert_eq!(routes[0].mtu, 1420);
-                assert_eq!(routes[0].margin, 80);
+                assert_eq!(routes[0].margin, Some(80));
+                assert_eq!(routes[0].metric, None, "no RTT measured yet");
                 assert!(routes[0].direct);
             }
             other => panic!("unexpected response: {:?}", other),
@@ -5670,6 +5732,9 @@ mod tests {
                 assert_eq!(topology.links.len(), 1);
                 assert_eq!(topology.links[0].source, "node-self");
                 assert!(topology.links[0].direct);
+                assert_eq!(topology.links[0].rtt_ms, None);
+                assert_eq!(topology.links[0].latency_category, None);
+                assert_eq!(topology.avg_rtt_ms, None);
             }
             other => panic!("unexpected response: {:?}", other),
         }
@@ -5811,24 +5876,29 @@ mod tests {
             _ => panic!("unexpected command variant"),
         }
 
-        // 2. Dispatch TracePath to peer manager
-        let trace_resp = dispatch_cmd(&mut pm, trace_cmd, "yip0", start);
-        match trace_resp {
+        // 2. A trace probes the peer, from the event loop; a peer with an
+        // endpoint but no session is unreachable, with no hops (#558).
+        assert!(matches!(
+            dispatch_cmd(&mut pm, trace_cmd, "yip0", start),
+            ControlResponse::Err { ok: false, .. }
+        ));
+        let (tx, rx) = channel();
+        pm.start_trace("0101010101010101", tx);
+        match rx.try_recv().unwrap() {
             ControlResponse::TracePath {
                 ok,
                 target,
                 reachable,
                 hops,
                 total_rtt_ms,
+                hint,
             } => {
                 assert!(ok);
                 assert_eq!(target, "0101010101010101");
-                assert!(reachable);
-                assert_eq!(hops.len(), 1);
-                assert_eq!(hops[0].hop_index, 1);
-                assert!(hops[0].is_direct);
-                assert!(hops[0].endpoint.is_some());
-                assert!(total_rtt_ms > 0.0);
+                assert!(!reachable);
+                assert!(hops.is_empty());
+                assert_eq!(total_rtt_ms, None);
+                assert!(hint.unwrap().contains("no session"));
             }
             other => panic!("expected TracePath response, got: {other:?}"),
         }
@@ -5850,53 +5920,32 @@ mod tests {
             _ => panic!("unexpected command variant"),
         }
 
-        // 4. Dispatch PingPeer to peer manager
-        let ping_resp = dispatch_cmd(&mut pm, ping_cmd, "yip0", start);
-        match ping_resp {
-            ControlResponse::PingPeer {
-                ok,
-                target,
-                endpoint,
-                sent,
-                received,
-                packet_loss_pct,
-                min_rtt_ms,
-                avg_rtt_ms,
-                max_rtt_ms,
-                stddev_rtt_ms,
-                samples,
-            } => {
-                assert!(ok);
-                assert_eq!(target, "10.0.0.1");
-                assert_eq!(endpoint, Some("10.0.0.1:1000".to_string()));
-                assert_eq!(sent, 3);
-                assert_eq!(received, 3);
-                assert_eq!(packet_loss_pct, 0.0);
-                assert_eq!(samples.len(), 3);
-                assert!(min_rtt_ms.is_some());
-                assert!(avg_rtt_ms.is_some());
-                assert!(max_rtt_ms.is_some());
-                assert!(stddev_rtt_ms.is_some());
-                assert!(max_rtt_ms.unwrap() >= min_rtt_ms.unwrap());
-            }
-            other => panic!("expected PingPeer response, got: {other:?}"),
-        }
-
-        // 5. Query non-existent peer
-        let bad_ping = ControlCmd::PingPeer {
-            peer_node_id: "nonexistent".into(),
-            count: 2,
-            timeout_ms: 1000,
-        };
+        // 4. A ping is the event loop's (it answers later, from `tick`),
+        // not dispatch_cmd's.
         assert!(matches!(
-            dispatch_cmd(&mut pm, bad_ping, "yip0", start),
+            dispatch_cmd(&mut pm, ping_cmd, "yip0", start),
             ControlResponse::Err { ok: false, .. }
         ));
 
-        let bad_trace = ControlCmd::TracePath {
-            peer_node_id: "nonexistent".into(),
-        };
-        match dispatch_cmd(&mut pm, bad_trace, "yip0", start) {
+        // 5. No session with the peer: an error, never numbers (#558).
+        let (tx, rx) = channel();
+        pm.start_ping("10.0.0.1", 3, 1500, tx);
+        match rx.try_recv().unwrap() {
+            ControlResponse::Err { error, .. } => assert!(error.contains("no session"), "{error}"),
+            other => panic!("expected no session, got: {other:?}"),
+        }
+
+        // 6. Unknown peer.
+        let (tx, rx) = channel();
+        pm.start_ping("nonexistent", 2, 1000, tx);
+        assert!(matches!(
+            rx.try_recv().unwrap(),
+            ControlResponse::Err { ok: false, .. }
+        ));
+
+        let (tx, rx) = channel();
+        pm.start_trace("nonexistent", tx);
+        match rx.try_recv().unwrap() {
             ControlResponse::TracePath {
                 reachable, hops, ..
             } => {
@@ -6525,5 +6574,137 @@ mod tests {
             resp_line.contains("exceeds maximum size limit"),
             "oversized line must be rejected: {resp_line}"
         );
+    }
+
+    /// Each probe gets its own line, in order, lost ones included, and the
+    /// daemon's hint follows the statistics (#558).
+    #[test]
+    fn ping_prints_every_probe_and_the_hint() {
+        let mut query = |_cmd: ControlCmd| -> Result<ControlResponse, String> {
+            Ok(ControlResponse::PingPeer {
+                ok: true,
+                target: "x".into(),
+                endpoint: None,
+                sent: 3,
+                received: 2,
+                packet_loss_pct: 100.0 / 3.0,
+                min_rtt_ms: Some(1.5),
+                avg_rtt_ms: Some(2.0),
+                max_rtt_ms: Some(2.5),
+                stddev_rtt_ms: Some(0.5),
+                samples: vec![1.5, 2.5],
+                replies: vec![Some(1.5), None, Some(2.5)],
+                hint: Some("the session closed after 3 of 4 probes".into()),
+            })
+        };
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+        ping(&mut query, "x", 4, 1000, false, &mut out, &mut err).unwrap();
+        let out = String::from_utf8(out).unwrap();
+        assert!(
+            out.contains(
+                "64 bytes from x: seq=1 time=1.50 ms\n\
+                 Request timeout for seq 2\n\
+                 64 bytes from x: seq=3 time=2.50 ms\n"
+            ),
+            "{out}"
+        );
+        assert!(
+            out.ends_with("note: the session closed after 3 of 4 probes\n"),
+            "{out}"
+        );
+    }
+
+    /// The client waits for a ping as long as its probes can take.
+    #[test]
+    fn client_waits_out_a_ping() {
+        let ping = |count, timeout_ms| ControlCmd::PingPeer {
+            peer_node_id: "x".into(),
+            count,
+            timeout_ms,
+        };
+        assert_eq!(client_wait(&ControlCmd::Status), Duration::from_secs(3));
+        let trace = ControlCmd::TracePath {
+            peer_node_id: "x".into(),
+        };
+        assert_eq!(client_wait(&trace), Duration::from_millis(3000 + 2000));
+        assert_eq!(
+            client_wait(&ping(4, 2000)),
+            Duration::from_millis(3000 + 3 * 200 + 2000)
+        );
+        assert_eq!(
+            client_wait(&ping(u32::MAX, u64::MAX)),
+            Duration::from_millis(3000 + 19 * 200 + 10_000)
+        );
+    }
+
+    /// Unmeasured RTTs, metrics and margins print as `--`, never a number
+    /// (#558).
+    #[test]
+    fn unmeasured_values_print_as_dashes() {
+        let mut routes = |_cmd: ControlCmd| -> Result<ControlResponse, String> {
+            Ok(ControlResponse::Routes {
+                ok: true,
+                routes: vec![RouteEntry {
+                    prefix: "fd00::2/128".into(),
+                    next_hop: "DERP Relay".into(),
+                    peer_name: "pal".into(),
+                    direct: false,
+                    mtu: 1420,
+                    margin: None,
+                    metric: None,
+                }],
+            })
+        };
+        let mut out = Vec::new();
+        show_routes(&mut routes, false, &mut out).unwrap();
+        let out = String::from_utf8(out).unwrap();
+        assert!(out.contains("1420   --       --"), "{out}");
+
+        let mut topo = |_cmd: ControlCmd| -> Result<ControlResponse, String> {
+            Ok(ControlResponse::Topology {
+                ok: true,
+                topology: MeshTopologyGraph {
+                    nodes: vec![TopologyNode {
+                        id: "node-pal".into(),
+                        label: "pal".into(),
+                        ip: "fd00::2".into(),
+                        ..TopologyNode::default()
+                    }],
+                    links: vec![TopologyLink {
+                        source: "node-self".into(),
+                        target: "node-pal".into(),
+                        ..TopologyLink::default()
+                    }],
+                    total_peers: 1,
+                    ..MeshTopologyGraph::default()
+                },
+            })
+        };
+        let mut out = Vec::new();
+        show_topology(&mut topo, false, &mut out).unwrap();
+        let out = String::from_utf8(out).unwrap();
+        assert!(out.contains("avg -- RTT"), "{out}");
+        assert!(out.contains("fd00::2"), "{out}");
+        assert!(
+            out.contains("node-self -> node-pal (Relayed, --, metric --, category: --)"),
+            "{out}"
+        );
+        assert!(!out.contains("ms"), "{out}");
+
+        let mut tr = |_cmd: ControlCmd| -> Result<ControlResponse, String> {
+            Ok(ControlResponse::TracePath {
+                ok: true,
+                target: "pal".into(),
+                reachable: false,
+                hops: vec![],
+                total_rtt_ms: None,
+                hint: Some("no session with peer 'pal'".into()),
+            })
+        };
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+        trace(&mut tr, "pal", false, &mut out, &mut err).unwrap();
+        let out = String::from_utf8(out).unwrap();
+        assert!(out.contains("Destination unreachable"), "{out}");
+        assert!(out.ends_with("note: no session with peer 'pal'\n"), "{out}");
     }
 }

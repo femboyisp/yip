@@ -216,7 +216,10 @@ fn control_socket_tick_integration() {
     assert!(line.contains("\"ok\":true"));
     assert!(line.contains("\"prefix\":"));
     assert!(line.contains("\"mtu\":1420"));
-    assert!(line.contains("\"margin\":80"));
+    // IPv4 endpoint: 20 B IPv4 + 8 B UDP + 52 B yip framing.
+    assert!(line.contains("\"margin\":80"), "{line}");
+    // No RTT measured yet, so no metric made up from one (#558).
+    assert!(line.contains("\"metric\":null"), "{line}");
 
     // 12. Query mesh topology graph via get_topology (#183)
     writer.write_all(b"{\"cmd\":\"get_topology\"}\n").unwrap();
@@ -233,6 +236,10 @@ fn control_socket_tick_integration() {
     assert!(line.contains("\"total_peers\":"));
     assert!(line.contains("\"is_self\":true"));
     assert!(line.contains("\"kem_algo\":\"ML-KEM-768\""));
+    // Never measured: no RTT, latency category or average (#558).
+    assert!(line.contains("\"avg_rtt_ms\":null"), "{line}");
+    assert!(line.contains("\"latency_category\":null"), "{line}");
+    assert!(!line.contains("Optimal"), "{line}");
 
     // 13. Query initial split-tunnel status via get_split_tunnel (#184)
     writer
@@ -305,11 +312,13 @@ fn control_socket_tick_integration() {
     reader.read_line(&mut line).unwrap();
     assert!(line.contains("\"ok\":true"));
     assert!(line.contains("\"target\":\"0101010101010101\""));
-    assert!(line.contains("\"reachable\":true"));
-    assert!(line.contains("\"hops\":"));
-    assert!(line.contains("\"is_direct\":true"));
+    // An endpoint but no session: unreachable, and no hop is made up (#558).
+    assert!(line.contains("\"reachable\":false"), "{line}");
+    assert!(line.contains("\"hops\":[]"), "{line}");
+    assert!(line.contains("\"total_rtt_ms\":null"), "{line}");
 
-    // 17. Query ping_peer to peer (#187)
+    // 17. ping_peer to a peer with an endpoint but no session (#187): it is
+    // unreachable, and no RTT or loss is made up for it (#558).
     writer
         .write_all(
             b"{\"cmd\":\"ping_peer\",\"peer_node_id\":\"0101010101010101\",\"count\":3,\"timeout_ms\":2000}\n",
@@ -324,10 +333,7 @@ fn control_socket_tick_integration() {
 
     line.clear();
     reader.read_line(&mut line).unwrap();
-    assert!(line.contains("\"ok\":true"));
-    assert!(line.contains("\"target\":\"0101010101010101\""));
-    assert!(line.contains("\"sent\":3"));
-    assert!(line.contains("\"received\":3"));
-    assert!(line.contains("\"packet_loss_pct\":0.0"));
-    assert!(line.contains("\"samples\":"));
+    assert!(line.contains("\"ok\":false"), "{line}");
+    assert!(line.contains("no session"), "{line}");
+    assert!(!line.contains("rtt"), "{line}");
 }

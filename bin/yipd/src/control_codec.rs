@@ -11,6 +11,18 @@ use zeroize::Zeroize;
 /// Inner payload type for gossip anti-entropy records.
 pub const INNER_TYPE_GOSSIP: u8 = 0x01;
 
+/// Inner payload type for an echo probe (`yipctl ping`, #558): the peer
+/// answers with [`INNER_TYPE_ECHO_REPLY`] carrying the same payload. Peers
+/// older than 0.3.0 drop it, which shows as loss.
+pub const INNER_TYPE_ECHO_REQUEST: u8 = 0x02;
+
+/// Inner payload type for the answer to an [`INNER_TYPE_ECHO_REQUEST`].
+pub const INNER_TYPE_ECHO_REPLY: u8 = 0x03;
+
+/// Length of an echo request or reply payload: an 8-byte probe-run id and
+/// a 2-byte sequence number, both big-endian. Any other length is dropped.
+pub const ECHO_PAYLOAD_LEN: usize = 10;
+
 /// Minimum valid length for an encrypted control frame:
 /// 1 (packet type) + 8 (nonce) + 16 (Poly1305 tag) + 3 (inner type + payload length header).
 pub const MIN_CONTROL_FRAME_LEN: usize = 1 + 8 + 16 + 3;
