@@ -243,20 +243,9 @@ if [[ "${SKIP_GRAPHS:-0}" != "1" && -f "$REPO_ROOT/crates/yip-bench/generate-gra
     python3 "$REPO_ROOT/crates/yip-bench/generate-graphs.py"
 fi
 
-# 5. Sync the snippet into README.md between the markers, if they exist.
-if [[ -f "$README" && -f "$SNIPPET" ]] && grep -q "<!-- BENCHMARK-TABLE-START -->" "$README" && grep -q "<!-- BENCHMARK-TABLE-END -->" "$README"; then
-    log "syncing snippet into README.md markers..."
-    README="$README" SNIPPET="$SNIPPET" python3 - <<'PY'
-import os
-readme_path, snippet_path = os.environ['README'], os.environ['SNIPPET']
-readme = open(readme_path, encoding='utf-8').read()
-snippet = open(snippet_path, encoding='utf-8').read().strip()
-start_marker, end_marker = "<!-- BENCHMARK-TABLE-START -->", "<!-- BENCHMARK-TABLE-END -->"
-s, e = readme.find(start_marker), readme.find(end_marker)
-if s != -1 and e != -1 and s < e:
-    readme = readme[:s + len(start_marker)] + "\n\n" + snippet + "\n\n" + readme[e:]
-    open(readme_path, 'w', encoding='utf-8').write(readme)
-PY
-fi
+# 5. Sync the snippet into README.md between the markers (sync-readme.sh,
+#    #551; it does nothing if a file or a marker is missing).
+log "syncing snippet into README.md markers..."
+"$SUITE_DIR/sync-readme.sh" "$SNIPPET" "$README"
 
 log "done: $OUT"
