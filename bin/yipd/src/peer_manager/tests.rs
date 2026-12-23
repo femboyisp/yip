@@ -6439,6 +6439,7 @@ fn install_shard_epoch_replicates_cert_routes_v4_to_worker_shard() {
         replay: yip_crypto::SharedReplay::for_peer_shards(4),
         relay: false,
         cert_routes_v4: shard0.route_table_v4.cert_routes_for(&peer_pk),
+        cert_routes_v4_withheld: false,
     };
     worker.install_shard_epoch(&msg, 1_010);
     assert_eq!(

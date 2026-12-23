@@ -27,6 +27,13 @@ pub(super) struct RouteTableV4 {
     /// The membership's `v4_generation` these cert routes were last checked
     /// against ([`PeerManager::reconcile_v4_owners`]).
     v4_owner_gen: Option<u64>,
+    /// Peers whose cert routes lost a mesh IPv4 to the directory's
+    /// ownership check: IPv4 routing is in use for them, so the one-peer
+    /// fallback must not hand them every address.
+    withheld_cert: std::collections::HashSet<[u8; 32]>,
+    /// The same for the controller's routes
+    /// ([`PeerManager::refresh_allowed_ips`]).
+    withheld_ctrl: std::collections::HashSet<[u8; 32]>,
 }
 
 impl RouteTableV4 {
@@ -110,6 +117,33 @@ impl RouteTableV4 {
         self.compiled_cert = Self::compile_map(&self.cert_routes);
     }
 
+    /// Record whether the ownership check withheld a mesh IPv4 from
+    /// `pubkey`'s cert routes.
+    pub(super) fn set_cert_withheld(&mut self, pubkey: [u8; 32], withheld: bool) {
+        if withheld {
+            self.withheld_cert.insert(pubkey);
+        } else {
+            self.withheld_cert.remove(&pubkey);
+        }
+    }
+
+    pub(super) fn cert_withheld(&self, pubkey: &[u8; 32]) -> bool {
+        self.withheld_cert.contains(pubkey)
+    }
+
+    /// The controller peers whose listed routes lost a mesh IPv4 to the
+    /// ownership check (or, on a worker, are not checked yet).
+    pub(super) fn set_ctrl_withheld(&mut self, peers: std::collections::HashSet<[u8; 32]>) {
+        self.withheld_ctrl = peers;
+    }
+
+    /// Whether IPv4 routing is in use: any route, or an address the
+    /// ownership check withheld. Without either, a node with one peer
+    /// sends it all IPv4 and takes any IPv4 source from it.
+    pub(super) fn ipv4_in_use(&self) -> bool {
+        self.has_any_routes() || !self.withheld_cert.is_empty() || !self.withheld_ctrl.is_empty()
+    }
+
     pub(super) fn cert_routes_for(&self, pubkey: &[u8; 32]) -> Vec<(Ipv4Addr, u8)> {
         self.cert_routes.get(pubkey).cloned().unwrap_or_default()
     }
@@ -121,6 +155,8 @@ impl RouteTableV4 {
         if self.cert_routes.remove(pubkey).is_some() {
             self.compiled_cert = Self::compile_map(&self.cert_routes);
         }
+        self.withheld_cert.remove(pubkey);
+        self.withheld_ctrl.remove(pubkey);
     }
 
     pub(super) fn lookup(&self, dst: Ipv4Addr) -> Option<[u8; 32]> {
@@ -278,14 +314,24 @@ impl PeerManager {
         pubkey: [u8; 32],
         routes: Vec<(Ipv4Addr, u8)>,
     ) {
+        let offered = routes.len();
         let routes = self.owned_v4_routes(&pubkey, routes);
+        self.route_table_v4
+            .set_cert_withheld(pubkey, routes.len() < offered);
         self.route_table_v4.set_cert_routes(pubkey, routes);
     }
 
     /// Worker shard: replace `pubkey`'s cert routes with shard 0's
     /// ([`crate::sharding::ShardMsg::CertRoutesV4`]), unfiltered: a worker
     /// has no directory to check them against, and shard 0 already did.
-    pub(crate) fn set_shard_cert_routes(&mut self, pubkey: [u8; 32], routes: Vec<(Ipv4Addr, u8)>) {
+    /// `withheld`: shard 0's check took a mesh IPv4 from them.
+    pub(crate) fn set_shard_cert_routes(
+        &mut self,
+        pubkey: [u8; 32],
+        routes: Vec<(Ipv4Addr, u8)>,
+        withheld: bool,
+    ) {
+        self.route_table_v4.set_cert_withheld(pubkey, withheld);
         self.route_table_v4.set_cert_routes(pubkey, routes);
     }
 
@@ -301,13 +347,14 @@ impl PeerManager {
         if self.route_table_v4.v4_owner_gen == Some(generation) {
             return;
         }
+        // (peer, routes, whether a mesh IPv4 was withheld)
         let mut updates = Vec::new();
         for pk in self.route_table_v4.cert_route_peers() {
             let mut routes = self.route_table_v4.cert_routes_for(&pk);
             let before = routes.len();
             routes.retain(|(ip, len)| *len != 32 || m.may_route_v4(ip, &pk));
             if routes.len() != before {
-                updates.push((pk, routes));
+                updates.push((pk, routes, true));
             }
         }
         for peer in &self.peers {
@@ -320,19 +367,21 @@ impl PeerManager {
             if m.v4_claim(&v4) != crate::membership::V4Claim::Owner(peer.pubkey) {
                 continue;
             }
-            let mut routes = match updates.iter().position(|(pk, _)| *pk == peer.pubkey) {
+            let mut routes = match updates.iter().position(|(pk, ..)| *pk == peer.pubkey) {
                 Some(i) => updates.swap_remove(i).1,
                 None => self.route_table_v4.cert_routes_for(&peer.pubkey),
             };
             if !routes.contains(&(v4, 32)) {
                 routes.insert(0, (v4, 32));
             }
-            updates.push((peer.pubkey, routes));
+            updates.push((peer.pubkey, routes, false));
         }
-        for (pk, routes) in updates {
+        for (pk, routes, withheld) in updates {
             // An owner whose routes already hold its `/32` is re-pushed on
             // every generation bump; leave its table (and the workers') be.
-            if routes == self.route_table_v4.cert_routes_for(&pk) {
+            if routes == self.route_table_v4.cert_routes_for(&pk)
+                && withheld == self.route_table_v4.cert_withheld(&pk)
+            {
                 continue;
             }
             // Worker shards hold no directory: they take shard 0's result.
@@ -340,11 +389,14 @@ impl PeerManager {
                 self.shard_msgs.push(ShardMsg::CertRoutesV4 {
                     peer_pk: pk,
                     routes: routes.clone(),
+                    withheld,
                 });
             }
+            self.route_table_v4.set_cert_withheld(pk, withheld);
             self.route_table_v4.set_cert_routes(pk, routes);
         }
         self.route_table_v4.v4_owner_gen = Some(generation);
+        self.recheck_ctrl_v4_owners();
     }
 
     /// Map a path stage to the committed [`PathKind`] for a session that
@@ -449,7 +501,7 @@ impl PeerManager {
                             return Some(idx);
                         }
                     }
-                    if (!self.has_membership || !self.route_table_v4.has_any_routes())
+                    if (!self.has_membership || !self.route_table_v4.ipv4_in_use())
                         && self.peers.len() == 1
                     {
                         return Some(0);
@@ -474,7 +526,7 @@ impl PeerManager {
         let Some(src4) = ipv4_src(inner) else {
             return true;
         };
-        if self.peers.len() == 1 && !self.route_table_v4.has_any_routes() {
+        if self.peers.len() == 1 && !self.route_table_v4.ipv4_in_use() {
             return true;
         }
         self.route_table_v4.lookup(src4) == Some(self.peers[idx].pubkey)
