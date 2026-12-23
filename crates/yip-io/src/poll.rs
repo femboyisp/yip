@@ -2076,11 +2076,9 @@ mod tests {
 
         let mut d = OneWakeup(slow_stamps());
         assert!(run_poll(udp_fd, tun_rd, false, false, &mut d).is_err());
-        // SAFETY: all three are open and owned here.
-        unsafe {
-            libc::close(udp_fd);
-            libc::close(tun_rd);
-            libc::close(tun_wr);
+        for fd in [udp_fd, tun_rd, tun_wr] {
+            // SAFETY: each fd is open, owned by this test, and closed once.
+            unsafe { libc::close(fd) };
         }
         let stamps = &d.0.stamps;
         assert!(stamps.len() > 400, "{} stamps", stamps.len());
