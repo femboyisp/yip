@@ -82,6 +82,8 @@ category() {
         echo leak
     elif grep -aqE 'deadly signal|panicked at|ERROR: AddressSanitizer|ERROR: libFuzzer|==[0-9]+==ERROR' "$log"; then
         echo crash
+    elif [ "$mode" = cmin ] && grep -aqF 'MERGE-OUTER:' "$log"; then
+        echo "unknown failure"
     elif ! grep -aqE '^#[0-9]+[[:space:]]+INITED' "$log"; then
         echo "never started"
     else

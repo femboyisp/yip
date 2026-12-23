@@ -20,8 +20,12 @@
 # can make an old input crash. Each snapshot input is replayed on its own
 # against the current build (<bin-dir>/<target>), output discarded, crash
 # files written to a private directory and deleted, under a time limit; only
-# inputs that exit 0 are kept. No binary, or replay past the time budget
-# (FUZZ_REPLAY_BUDGET seconds per target, default 300): nothing is kept.
+# inputs that exit 0 are kept. With no binary, nothing is kept. The time
+# budget (FUZZ_REPLAY_BUDGET seconds, default 300) covers the whole step, all
+# failed targets together, so it stays inside the job's limit: once it runs
+# out, inputs already replayed and passing are kept and the rest dropped.
+# How many inputs were dropped is not printed: in a public log it would say
+# that the last good cache holds a crasher.
 set -euo pipefail
 
 cmd=${1:-}
@@ -41,6 +45,7 @@ keep-good)
     touch "$passed"
     priv=$(mktemp -d "${RUNNER_TEMP:-${TMPDIR:-/tmp}}/fuzz-replay.XXXXXX")
     trap 'rm -r -f -- "$priv"' EXIT
+    start=$SECONDS
     while IFS= read -r target; do
         [ -n "$target" ] || continue
         # Target names come from the workflow's own list; refuse anything else.
@@ -57,26 +62,24 @@ keep-good)
             continue
         fi
         mkdir -p "$corpus/$target"
-        start=$SECONDS kept=0 dropped=0 over=0
+        over=0
         for input in "$snap/$target"/*; do
             [ -f "$input" ] || continue
             if [ $((SECONDS - start)) -ge "$budget" ]; then over=1; break; fi
             mkdir -p "$priv/art"
             # One input per process; libFuzzer runs a file argument once.
-            if timeout 30 "$bin" -runs=1 -timeout=10 -rss_limit_mb=2048 \
-                -artifact_prefix="$priv/art/" "$input" </dev/null >/dev/null 2>&1; then
+            # cargo-fuzz sets the same ASAN_OPTIONS for its runs.
+            if ASAN_OPTIONS=detect_odr_violation=0 timeout 30 "$bin" -runs=1 -timeout=10 \
+                -rss_limit_mb=2048 -artifact_prefix="$priv/art/" "$input" </dev/null >/dev/null 2>&1; then
                 cp -a -- "$input" "$corpus/$target/"
-                kept=$((kept + 1))
-            else
-                dropped=$((dropped + 1))
             fi
             rm -r -f -- "$priv/art"
         done
+        [ -n "$(ls -A "$corpus/$target")" ] || rmdir -- "$corpus/$target"
         if [ "$over" -eq 1 ]; then
-            rm -r -f -- "${corpus:?}/$target"
-            echo "::notice::caching no corpus for $target (its run failed and replaying the last one took over ${budget}s)"
+            echo "::notice::not caching the new corpus of $target (its run failed); the replay budget of ${budget}s ran out, so only last good inputs replayed in time and still passing are kept"
         else
-            echo "::notice::not caching the new corpus of $target (its run failed); kept $kept of the last good inputs that still pass, dropped $dropped"
+            echo "::notice::not caching the new corpus of $target (its run failed); only last good inputs that still pass are kept"
         fi
     done < <(sort -u "$started")
     ;;

@@ -128,7 +128,7 @@ echo "PASS: failures are reported as a fixed category"
 mkdir -p "$work/cm"; echo x > "$work/cm/a"
 FUZZ_REDACT=1 scripts/fuzz-target.sh cmin fuzz_cmin_ok "$work/cm" || fail "a clean cmin failed"
 for c in "fuzz_cmin_retry:merge retried" "fuzz_cmin_failed:merge failed" \
-    "fuzz_cmin_crashfile:crash file written" "fuzz_cmin_exit:exit 3"; do
+    "fuzz_cmin_crashfile:crash file written, unknown failure" "fuzz_cmin_exit:exit 3"; do
     t=${c%%:*} want=${c#*:} rc=0
     out=$(FUZZ_REDACT=1 scripts/fuzz-target.sh cmin "$t" "$work/cm" 2>&1) || rc=$?
     [ "$rc" -eq 1 ] || { echo "$out"; fail "cmin of $t exited $rc, not 1"; }
@@ -150,6 +150,8 @@ mkdir -p "$bd"
 for t in fuzz_ok fuzz_crashy fuzz_cut fuzz_regressed; do
     cat >"$bd/$t" <<'BIN'
 #!/usr/bin/env bash
+# Replayed as cargo-fuzz runs it, or every input would be dropped.
+[ "${ASAN_OPTIONS:-}" = detect_odr_violation=0 ] || exit 9
 prefix=./
 for a in "$@"; do case $a in -artifact_prefix=*) prefix=${a#-artifact_prefix=};; -*) ;; *) in=$a;; esac; done
 if grep -q SECRETPAYLOAD "$in"; then
@@ -185,8 +187,10 @@ done
 if grep -rF SECRETPAYLOAD "$nc" >/dev/null; then fail "a crasher would be cached"; fi
 if printf '%s' "$out" | grep -F -e SECRET -e U0VDUkVU >/dev/null; then echo "$out"; fail "the replay printed an input"; fi
 [ -z "$(find "$work" -name 'crash-*')" ] || fail "the replay left a crash file"
-printf '%s\n' "$out" | grep -F 'not caching the new corpus of fuzz_regressed (its run failed); kept 1 of the last good inputs that still pass, dropped 1' >/dev/null \
+printf '%s\n' "$out" | grep -F 'not caching the new corpus of fuzz_regressed (its run failed); only last good inputs that still pass are kept' >/dev/null \
     || { echo "$out"; fail "no replay notice for fuzz_regressed"; }
+# A count of dropped inputs would tell the public log that a cache holds a crasher.
+if printf '%s\n' "$out" | grep -iE 'dropped|[0-9]+ of ' >/dev/null; then echo "$out"; fail "the replay printed a count"; fi
 printf '%s\n' "$out" | grep -F 'not caching the new corpus of fuzz_cut' >/dev/null || fail "no notice for fuzz_cut"
 # No snapshot (never cached), or no build to replay with: nothing is cached.
 mkdir -p "$nc/fuzz_new"; printf 'SECRETPAYLOAD' > "$nc/fuzz_new/crasher"
@@ -196,8 +200,22 @@ scripts/fuzz-corpus.sh keep-good "$nc" "$snap" "$st" "$ps" "$bd" >/dev/null
 echo fuzz_ok > "$st"
 scripts/fuzz-corpus.sh keep-good "$nc" "$snap" "$st" "$ps" "$work/no-such-dir" >/dev/null
 [ ! -e "$nc/fuzz_ok" ] || fail "a failed target's corpus was cached without a build to check it"
-# Replay over budget: nothing is cached.
-echo fuzz_regressed > "$st"
+# Replay budget, one for the whole step: inputs replayed in time and passing
+# are kept, the rest dropped. Each stub replay of fuzz_slow takes ~1.2 s.
+cat >"$bd/fuzz_slow" <<'BIN'
+#!/usr/bin/env bash
+sleep 1.2
+exit 0
+BIN
+chmod +x "$bd/fuzz_slow"
+mkdir -p "$snap/fuzz_slow" "$snap/fuzz_slow2"
+echo 1 > "$snap/fuzz_slow/a"; echo 2 > "$snap/fuzz_slow/b"; echo 3 > "$snap/fuzz_slow2/a"
+cp "$bd/fuzz_slow" "$bd/fuzz_slow2"
+printf 'fuzz_slow\nfuzz_slow2\n' > "$st"; : > "$ps"
+out=$(FUZZ_REPLAY_BUDGET=1 scripts/fuzz-corpus.sh keep-good "$nc" "$snap" "$st" "$ps" "$bd")
+[ "$(ls "$nc/fuzz_slow")" = a ] || fail "over budget: kept something other than the one input replayed in time"
+[ ! -e "$nc/fuzz_slow2" ] || fail "the budget is per target, not for the whole step"
+printf '%s\n' "$out" | grep -F 'replay budget of 1s ran out' >/dev/null || { echo "$out"; fail "no budget notice"; }
 FUZZ_REPLAY_BUDGET=0 scripts/fuzz-corpus.sh keep-good "$nc" "$snap" "$st" "$ps" "$bd" >/dev/null
-[ ! -e "$nc/fuzz_regressed" ] || fail "a corpus was cached after the replay ran out of time"
+[ ! -e "$nc/fuzz_slow" ] || fail "a corpus was cached with no time to replay it"
 echo "PASS: a failed target caches only last good inputs that still pass; a crasher already in it is dropped"
