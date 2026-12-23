@@ -3095,6 +3095,97 @@ fn decoy_burst_emits_multiple_bucket_sized_packets() {
     }
 }
 
+/// Cover traffic and DAITA padding to a peer held DF-clear go with DF
+/// clear, as its data does (#538): a DF bit of their own would tell padding
+/// from data, and a hop narrower than the floor would drop them.
+#[test]
+fn padding_to_a_df_clear_peer_goes_df_clear() {
+    use std::time::{Duration, Instant};
+    const TAG: u64 = 0x5566_7788_99aa_bbcc;
+    // An address of its own: DF-clear holds are process-wide.
+    let peer_ep: SocketAddr = "10.0.0.77:7077".parse().unwrap();
+    let peer = peer_cfg(77, "10.0.0.77:7077");
+    let mut pm = PeerManager::new(
+        [1u8; 32],
+        [2u8; 32],
+        &[peer],
+        TunnelMode::L3Tun,
+        None,
+        None,
+        false,
+    );
+    pm.set_obf_psk(Some([0xAAu8; 32]));
+    pm.set_cover_traffic_ms(Some(COVER_TEST_NOW_MS));
+    pm.peers[0].state = PeerSessionState::Established(Box::new(crate::epoch::EpochSet::new(
+        Box::new(fake_established_dataplane(TAG, peer_ep)),
+        0,
+    )));
+    pm.peers[0].session_obf_key = Some([0xBBu8; 16]);
+    pm.by_tag.insert(TAG, 0);
+    pm.daita_ever = true;
+    pm.peers[0].daita_engine = Some(yip_obf::DaitaEngine::new_test_padding_on_timer(
+        Duration::from_millis(1),
+        Duration::ZERO,
+        Instant::now(),
+    ));
+    std::thread::sleep(Duration::from_millis(5));
+    yip_io::local_mtu::hold_df_clear(peer_ep);
+    let out = pm.tick(COVER_TEST_NOW_MS).map(<[_]>::to_vec);
+    // DAITA padding on a send.
+    let mut sent = Vec::new();
+    pm.peers[0].daita_engine = Some(yip_obf::DaitaEngine::new_test_padding_on_tunnel_sent(
+        Duration::ZERO,
+        Instant::now(),
+    ));
+    pm.on_tun_into(&dummy_tun_pkt(), COVER_TEST_NOW_MS + 1, &mut sent);
+    yip_io::local_mtu::release_df_clear(peer_ep);
+    let out = out.expect("cover padding");
+    assert!(!out.is_empty());
+    assert!(out.iter().all(|d| d.df_clear), "tick's padding is DF-clear");
+    assert!(out.iter().all(|d| d.fate == yip_io::poll::PADDING_FATE));
+    assert!(!sent.is_empty());
+    assert!(
+        sent.iter().all(|d| d.df_clear),
+        "data and its DAITA padding are DF-clear"
+    );
+    // Released: DF set again.
+    pm.peers[0].last_cover_ms = 0;
+    pm.peers[0].last_activity_ms = 0;
+    pm.peers[0].next_cover_interval_ms = None;
+    let out = pm
+        .tick(COVER_TEST_NOW_MS + 2)
+        .expect("cover again once idle");
+    assert!(!out.is_empty());
+    assert!(out.iter().all(|d| !d.df_clear));
+    // And DAITA padding, from its timer (a send arms it) and on a send.
+    pm.peers[0].daita_engine = Some(yip_obf::DaitaEngine::new_test_padding_on_timer(
+        Duration::from_millis(1),
+        Duration::ZERO,
+        Instant::now(),
+    ));
+    let mut sent = Vec::new();
+    pm.on_tun_into(&dummy_tun_pkt(), COVER_TEST_NOW_MS + 3, &mut sent);
+    assert!(sent.iter().all(|d| !d.df_clear));
+    std::thread::sleep(Duration::from_millis(5));
+    let out = pm
+        .tick(COVER_TEST_NOW_MS + 4)
+        .expect("DAITA timer padding")
+        .to_vec();
+    assert!(!out.is_empty());
+    assert!(out.iter().all(|d| !d.df_clear), "timer padding is DF-set");
+    let mut sent = Vec::new();
+    pm.peers[0].daita_engine = Some(yip_obf::DaitaEngine::new_test_padding_on_tunnel_sent(
+        Duration::ZERO,
+        Instant::now(),
+    ));
+    pm.on_tun_into(&dummy_tun_pkt(), COVER_TEST_NOW_MS + 5, &mut sent);
+    assert!(sent.len() > 1, "data and its padding");
+    assert!(
+        sent.iter().all(|d| !d.df_clear),
+        "padding on a send is DF-set"
+    );
+}
+
 #[test]
 fn stochastic_cover_cadence_jitters_interval() {
     const TAG: u64 = 0x2233_4455_6677_8899;

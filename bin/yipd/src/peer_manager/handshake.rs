@@ -131,11 +131,13 @@ impl PeerManager {
             let jc = usize::try_from(jc).expect("JUNK_BURST_MAX fits usize");
             let mut dgs = Vec::with_capacity(jc + dgs_init.len());
             for _ in 0..jc {
+                // DF clear like the Init they precede: a DF bit of their own
+                // would tell them apart.
                 dgs.push(EgressDatagram {
                     fate: 0,
                     dst: target,
                     bytes: self.build_junk(),
-                    df_clear: false,
+                    df_clear: true,
                 });
             }
             dgs.extend(dgs_init);
@@ -1748,6 +1750,10 @@ mod tests {
             assert_eq!(d.dst, target, "every datagram targets `target`");
         }
 
+        assert!(
+            dgs.iter().all(|d| d.df_clear),
+            "the burst goes with DF clear, as the Init does"
+        );
         let (junk, init) = dgs.split_at(dgs.len() - 1);
         assert!(!junk.is_empty(), "at least JUNK_BURST_MIN junk datagrams");
         for j in junk {

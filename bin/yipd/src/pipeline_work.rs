@@ -49,6 +49,8 @@ pub struct OutboundWorkItem {
     pub clamped_syn: Option<Vec<u8>>,
     pub wire_counter: u64,
     pub dst: SocketAddr,
+    /// Send with DF clear: the session's peer is held DF-clear (#538).
+    pub df_clear: bool,
     pub conn_tag: u64,
     pub data_type: u8,
     pub class: FlowClass,
@@ -236,7 +238,7 @@ fn process_outbound_framed(batch: &mut Batch, work: &mut PipelineBatchWork) {
                     fate: item.object_id,
                     dst: item.dst,
                     bytes,
-                    df_clear: false,
+                    df_clear: item.df_clear,
                 });
                 continue;
             }
@@ -277,7 +279,7 @@ fn process_outbound_framed(batch: &mut Batch, work: &mut PipelineBatchWork) {
                     fate: sym.object_id,
                     dst: item.dst,
                     bytes,
-                    df_clear: false,
+                    df_clear: item.df_clear,
                 });
             }
         }
@@ -326,6 +328,7 @@ mod tests {
             clamped_syn: None,
             wire_counter: 42,
             dst,
+            df_clear: false,
             conn_tag: 0xdeadbeef,
             data_type: 2,
             class: FlowClass::Default,
@@ -341,6 +344,7 @@ mod tests {
             clamped_syn: Some(p1.to_vec()),
             wire_counter: 43,
             dst,
+            df_clear: true,
             conn_tag: 0xdeadbeef,
             data_type: 2,
             class: FlowClass::Realtime,
@@ -357,6 +361,9 @@ mod tests {
         assert_eq!(out_batch.egress[0].fate, 7);
         assert_eq!(out_batch.egress[1].fate, 8);
         assert_eq!(out_batch.egress[0].dst, dst);
+        // The session's DF-clear flag rides along (#538).
+        assert!(!out_batch.egress[0].df_clear);
+        assert!(out_batch.egress[1].df_clear);
 
         // Outbound with pt_len == 0 (kills `pt_len + 16` -> `pt_len * 16`).
         let mut empty_batch = Batch::new();
@@ -368,6 +375,7 @@ mod tests {
             clamped_syn: None,
             wire_counter: 44,
             dst,
+            df_clear: false,
             conn_tag: 0xdeadbeef,
             data_type: 2,
             class: FlowClass::Default,
@@ -409,6 +417,7 @@ mod tests {
             clamped_syn: None,
             wire_counter: 45,
             dst,
+            df_clear: false,
             conn_tag: 0xdeadbeef,
             data_type: 2,
             class: FlowClass::Default,
@@ -441,6 +450,7 @@ mod tests {
             clamped_syn: None,
             wire_counter: 46,
             dst,
+            df_clear: false,
             conn_tag: 0xdeadbeef,
             data_type: 2,
             class: FlowClass::Default,
@@ -559,6 +569,7 @@ mod tests {
             clamped_syn: None,
             wire_counter: 100,
             dst,
+            df_clear: false,
             conn_tag: 0x1234,
             data_type: 2,
             class: FlowClass::Default,
@@ -635,6 +646,7 @@ mod tests {
             clamped_syn: None,
             wire_counter: 77,
             dst,
+            df_clear: false,
             conn_tag: 0xfeedface,
             data_type: 2,
             class: FlowClass::Default,
@@ -790,6 +802,7 @@ mod tests {
             clamped_syn: None,
             wire_counter: 88,
             dst,
+            df_clear: false,
             conn_tag: 0xfeedface,
             data_type: 2,
             class: FlowClass::Bulk,
@@ -829,6 +842,7 @@ mod tests {
                 clamped_syn: None,
                 wire_counter: 90 + i as u64,
                 dst,
+                df_clear: false,
                 conn_tag: 0xfeedface,
                 data_type: 2,
                 class: FlowClass::Bulk,
