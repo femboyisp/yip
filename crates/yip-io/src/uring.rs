@@ -289,8 +289,9 @@ pub struct UringDriver {
     gso_submission_count: usize,
     #[cfg(test)]
     force_gso_submit_failure: bool,
-    /// Ring UDP sends that never finish, for tests.
-    #[cfg(test)]
+    /// Ring UDP sends that never finish. Always 0 outside tests, which set
+    /// it to hold a send "in flight" without a real one. A plain field in
+    /// every build, so the tests check the same `udp_in_flight` that runs.
     pinned_udp_sends: usize,
 }
 
@@ -372,7 +373,6 @@ impl UringDriver {
             gso_submission_count: 0,
             #[cfg(test)]
             force_gso_submit_failure: false,
-            #[cfg(test)]
             pinned_udp_sends: 0,
         };
 
@@ -577,18 +577,7 @@ impl UringDriver {
 
     /// Send slots held by UDP sends: queued, submitted or in flight.
     fn udp_in_flight(&self) -> usize {
-        self.in_flight_used.saturating_sub(self.tun_in_flight) + self.pinned_udp_sends()
-    }
-
-    #[cfg(test)]
-    fn pinned_udp_sends(&self) -> usize {
-        self.pinned_udp_sends
-    }
-
-    #[cfg(not(test))]
-    fn pinned_udp_sends(&self) -> usize {
-        let _ = self;
-        0
+        self.in_flight_used.saturating_sub(self.tun_in_flight) + self.pinned_udp_sends
     }
 
     /// Send a datagram with DF clear: a control datagram yip cannot cut, or
@@ -767,10 +756,9 @@ impl UringDriver {
         self.gso_ctx[slot_id] = None;
         match self.send_kind[slot_id].take() {
             Some(SendKind::Tun) => self.tun_in_flight -= 1,
-            // The last UDP send reaped: DF-clear datagrams may go now.
-            Some(SendKind::Udp) if !self.df_clear_backlog.is_empty() => {
-                self.flush_df_clear_backlog();
-            }
+            // A UDP send reaped: if it was the last, waiting DF-clear
+            // datagrams go now (an empty backlog returns at once).
+            Some(SendKind::Udp) => self.flush_df_clear_backlog(),
             _ => {}
         }
     }
@@ -2266,6 +2254,9 @@ mod tests {
         driver.queue_udp_send(&dg(4, true)).unwrap();
         assert_eq!(driver.df_clear_waiting(), 2);
         assert!(a.recv(&mut [0_u8; 256]).is_err(), "nothing sent yet");
+        // Rule out the wait cap here: only reaping the ring send may let
+        // them go.
+        driver.df_clear_waiting_since_ms = u64::MAX;
         assert_eq!(recv_all(&mut driver, 3), [2, 3, 4]);
         assert_eq!(driver.df_clear_waiting(), 0);
         assert_eq!(driver.udp_in_flight(), 0);

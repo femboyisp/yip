@@ -1308,12 +1308,12 @@ impl DataPlane {
         // epoch would keep it from ever firing. A probe out now is sent again
         // from here (its ack would reach this epoch's id check too late).
         // The hold moves: the old epoch's would outlive a recovery seen here.
+        // Probe ids go on from the old epoch's, so a probe of this epoch
+        // never reuses the id of one still out (a resent raise probe too).
+        self.bh.next_id = old.bh.next_id;
         if old.df_clear && old.peer_addr == self.peer_addr {
             self.set_df_clear(true);
             self.df_raise = std::mem::take(&mut old.df_raise);
-            // Probe ids go on from the old epoch's, so a resent probe does
-            // not reuse the id of the one still out.
-            self.bh.next_id = old.bh.next_id;
             if self.df_raise.probe.take().is_some() {
                 self.df_raise.tries = self.df_raise.tries.saturating_sub(1);
             }
@@ -3334,14 +3334,17 @@ impl DataPlane {
             self.df_raise.in_cycle = true;
         }
         // The first free slot: a rekey takes back the try it resent, so
-        // `tries` would point at the slot of the probe still out.
-        let slot = self
-            .df_raise
-            .ids
-            .iter()
-            .position(Option::is_none)
-            .unwrap_or(usize::from(self.df_raise.tries) % self.df_raise.ids.len());
-        self.df_raise.ids[slot] = Some(id);
+        // `tries` would point at the slot of the probe still out. All full
+        // (a rekey after the last try): the oldest id makes room.
+        let ids = &mut self.df_raise.ids;
+        if let Some(free) = ids.iter_mut().find(|slot| slot.is_none()) {
+            *free = Some(id);
+        } else {
+            ids.rotate_left(1);
+            if let Some(last) = ids.last_mut() {
+                *last = Some(id);
+            }
+        }
         self.df_raise.tries += 1;
         self.df_raise.probe = Some((id, now_ms));
         let floor = yip_transport::plpmtu::PLPMTU_LADDER[0];
@@ -7313,6 +7316,9 @@ mod tests {
         let peer = a.peer_addr;
         let due = a.df_raise.next_ms;
         assert!(due > t && due <= t + DF_CLEAR_RAISE_MS);
+        // No raise probe before the first interval is up.
+        assert_eq!(a.df_raise.ids, [None; DF_CLEAR_RAISE_TRIES as usize]);
+        assert_eq!(a.df_raise.tries, 0);
         // Meanwhile the data goes DF-clear.
         let dgs = a.on_tun_packet(&[0x45u8; 1000], t).to_vec();
         assert!(!dgs.is_empty() && dgs.iter().all(|d| d.df_clear));
@@ -7367,6 +7373,17 @@ mod tests {
         let _ = run_df_clear_rounds(&mut a, &mut b, 100, 12);
         assert!(a.df_clear);
         let mut now_ms = a.df_raise.next_ms;
+        // An ack of a probe that is not a raise probe proves nothing.
+        let ack = ControlFrame::MtuProbeAck {
+            probe_id: 0x0042,
+            accepted_symbol_size: 1416,
+        };
+        let sealed = b.session.seal(&ack.encode()).unwrap();
+        let mut dg = vec![PacketType::Control as u8];
+        dg.extend_from_slice(&sealed.counter.to_be_bytes());
+        dg.extend_from_slice(&sealed.ciphertext);
+        let _ = a.on_udp_datagram(&dg, now_ms - 1);
+        assert!(a.df_clear, "still DF clear after another probe's ack");
         for tries in 1..=DF_CLEAR_RAISE_TRIES {
             let (sent_ms, out) = tick_until_raise_probe(&mut a, now_ms);
             assert_eq!(a.df_raise.tries, tries);
@@ -7394,7 +7411,12 @@ mod tests {
         a.set_blackhole_check(false);
         assert!(a.df_clear_raise(now_ms + DF_CLEAR_RAISE_MS).is_none());
         a.set_blackhole_check(true);
+        let old_ids = a.df_raise.ids;
         assert!(a.df_clear_raise(now_ms + DF_CLEAR_RAISE_MS).is_some());
+        // A new cycle: the last one's ids no longer count.
+        let id = a.df_raise.probe.map(|(id, _)| id);
+        assert_eq!(a.df_raise.ids, [id, None, None]);
+        assert!(old_ids.iter().all(|old| old.is_some() && *old != id));
     }
 
     /// A rekey keeps the raise timer: rekeys come more often than it fires.
@@ -7432,6 +7454,32 @@ mod tests {
             new.df_raise.ids.iter().all(Option::is_none),
             "moved, not copied"
         );
+    }
+
+    /// A rekey after the last try: every id slot is taken, so the resent
+    /// probe's id takes the oldest one's. The probe out at the rekey still
+    /// counts.
+    #[test]
+    fn a_rekey_after_the_last_try_keeps_the_probe_out() {
+        let (mut old, mut b) = pair_for_black_hole();
+        report_large_lost(&mut old, &mut b, 64, 1416, 100);
+        let _ = run_df_clear_rounds(&mut old, &mut b, 100, 12);
+        let mut now_ms = old.df_raise.next_ms;
+        let mut sent = Vec::new();
+        for _ in 0..DF_CLEAR_RAISE_TRIES {
+            assert!(old.df_clear_raise(now_ms).is_some());
+            sent.push(old.df_raise.probe.map(|(id, _)| id));
+            now_ms += old.bh_round_wait();
+        }
+        assert_eq!(old.df_raise.ids.to_vec(), sent);
+        let (mut new, _) = dataplane_pair(TunnelMode::L3Tun, false);
+        new.peer_addr = old.peer_addr;
+        new.adopt_path_state(&mut old);
+        assert_eq!(new.df_raise.tries, DF_CLEAR_RAISE_TRIES - 1);
+        assert!(new.df_clear_raise(now_ms).is_some(), "sent again");
+        let resent = new.df_raise.probe.map(|(id, _)| id);
+        assert!(!sent.contains(&resent));
+        assert_eq!(new.df_raise.ids, [sent[1], sent[2], resent]);
     }
 
     /// Another session's hold (another shard's) flags this session's

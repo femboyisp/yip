@@ -119,6 +119,14 @@ pub trait Dispatch {
     }
 }
 
+/// The `fate` of padding and cover datagrams: no FEC object of their own,
+/// but not 0 either, so a driver that sets control datagrams (`fate` 0:
+/// handshakes, rekeys, gossip) apart counts them with data (the io_uring
+/// DF-clear backlog). Sharing one fate, padding loses GSO coalescing: a GSO
+/// send takes one datagram per fate, so a DAITA or cover burst goes as
+/// separate skbs. A real FEC object 0xFFFF only loses coalescing with them.
+pub const PADDING_FATE: u16 = u16::MAX;
+
 /// One egress datagram: its destination, plus the FEC "fate group" it
 /// belongs to.
 ///
@@ -132,13 +140,6 @@ pub trait Dispatch {
 /// guarantee at most one datagram per distinct `fate` *and* per distinct
 /// `dst` in any single coalesced send (datagrams to different peers must
 /// never share a skb either). Non-GSO drivers ignore `fate`.
-/// The `fate` of padding and cover datagrams: no FEC object of their own,
-/// but not 0 either, so a driver that sets control datagrams (`fate` 0:
-/// handshakes, rekeys, gossip) apart counts them with data (the io_uring
-/// DF-clear backlog). A real FEC object 0xFFFF only loses GSO coalescing
-/// with them.
-pub const PADDING_FATE: u16 = u16::MAX;
-
 #[derive(Debug, Clone)]
 pub struct EgressDatagram {
     pub fate: u16,
