@@ -624,6 +624,22 @@ jobs:
             exit 1
           fi
 
+      - name: Run the withheld full tunnel test under sudo (#573)
+        # run-netns-full-tunnel.sh: allowed_ips of 0.0.0.0/0, of paired /1s
+        # and of "everything but one host", at start and by a reload, leave
+        # the host's routes alone, keep the tunnel up and show in status.
+        run: |
+          sudo bash bin/yipd/tests/run-netns-full-tunnel.sh \
+            "$(pwd)/target/release/yipd" | tee /tmp/full-tunnel.log
+          if grep -q "^SKIP run-netns-full-tunnel" /tmp/full-tunnel.log; then
+            echo "::error::full tunnel test skipped: expected root + its tools in this job"
+            exit 1
+          fi
+          if ! grep -q "^\[PASS\] run-netns-full-tunnel" /tmp/full-tunnel.log; then
+            echo "::error::full tunnel test failed"
+            exit 1
+          fi
+
       - name: Run the MTU black-hole money test under sudo (poll driver)
         # run-netns-mtu-blackhole.sh (#536, #538): A-R-B. (1) R starts
         # dropping A's packets over 1400 bytes mid-upload, with no ICMP: A

@@ -39,7 +39,6 @@ use std::process::Command;
 use yip_device::{DeviceKind, TunTap};
 use yip_io::set_socket_buffers;
 
-use crate::addr::MESH_PREFIX_LEN;
 use crate::config::{Config, PipelineMode};
 use crate::mode::TunnelMode;
 use crate::peer_manager::PeerManager;
@@ -428,23 +427,16 @@ pub fn run(mut config: Config) -> io::Result<()> {
         manager.set_data_symbol_size(derived_symbol_size);
     }
 
-    // Assign this node's self-certifying mesh address and route the mesh
-    // prefix over the device. Best-effort: shelling out to `ip` (no unsafe,
+    // Assign this node's self-certifying mesh address, and its IPv4 one if it
+    // has one. Best-effort: shelling out to `ip` (no unsafe,
     // no netlink code in this `forbid(unsafe_code)` binary) keeps this
     // simple, and a failure here (e.g. the address already present from a
     // prior run, or `ip` unavailable in some minimal test environment) must
     // not take down the tunnel — existing single-peer netns tests assign
     // their own (plain IPv4) tunnel addresses independently of this and do
     // not depend on it succeeding.
-    assign_mesh_address_from_config(&config, local_addr);
-    let extra_v4_routes: Vec<(std::net::Ipv4Addr, u8)> = config
-        .peer_allowed_ips
-        .values()
-        .flat_map(|v| v.iter().copied())
-        .collect();
-    if local_ipv4.is_some() || !extra_v4_routes.is_empty() {
-        assign_mesh_ipv4(&config.device, local_ipv4, &extra_v4_routes);
-    }
+    assign_mesh_addresses(&config.device, local_addr, local_ipv4);
+    manager.start_route_sync(&config.device, should_install_mesh_prefix(&config));
 
     // Set TUN non-blocking before entering the epoll loop.  run_poll also
     // calls fcntl internally (belt-and-suspenders; idempotent).
@@ -711,7 +703,6 @@ pub(crate) fn configure_manager(manager: &mut PeerManager, config: &Config, owns
                 config.control_accept_v4.clone(),
                 config.control_accept_v6.clone(),
             );
-            manager.set_ctrl_route_device(Some(config.device.clone()));
             let opts = crate::ctrl_client::CtrlOptions {
                 ca_file: config.control_ca.clone(),
                 insecure: config.control_insecure,
@@ -817,176 +808,26 @@ fn bind_dataplane_udp(config: &Config) -> io::Result<UdpSocket> {
     Ok(sock)
 }
 
-fn mask_v6_net(addr: std::net::Ipv6Addr, prefix: u8) -> std::net::Ipv6Addr {
-    let mask = if prefix == 0 {
-        0
-    } else if prefix >= 128 {
-        u128::MAX
-    } else {
-        u128::MAX << (128 - prefix)
-    };
-    std::net::Ipv6Addr::from(u128::from(addr) & mask)
-}
-
-fn mask_v4_net(addr: std::net::Ipv4Addr, prefix: u8) -> std::net::Ipv4Addr {
-    let mask = if prefix == 0 {
-        0
-    } else if prefix >= 32 {
-        u32::MAX
-    } else {
-        u32::MAX << (32 - prefix)
-    };
-    std::net::Ipv4Addr::from(u32::from(addr) & mask)
-}
-
 pub(crate) fn should_install_mesh_prefix(config: &Config) -> bool {
     config.cert.is_some() || config.rendezvous.is_some() || config.roots.is_some()
 }
 
-pub(crate) fn assign_mesh_address_from_config(config: &Config, local_addr: std::net::Ipv6Addr) {
-    let peer_addrs: Vec<std::net::Ipv6Addr> = config
-        .peers
-        .iter()
-        .map(|p| crate::addr::node_addr(&p.public_key))
-        .collect();
-    let extra_v6_routes: Vec<(std::net::Ipv6Addr, u8)> = config
-        .peer_allowed_ips_v6
-        .values()
-        .flat_map(|v| v.iter().copied())
-        .collect();
-    assign_mesh_address(
-        &config.device,
-        local_addr,
-        &peer_addrs,
-        &extra_v6_routes,
-        should_install_mesh_prefix(config),
-    );
-}
-
-/// Best-effort: install `/128` host routes for `peer_addrs` and masked IPv6/IPv4
-/// `allowed_ips` routes on `device` from shard 0 only (used on hot-reload).
-pub(crate) fn install_peer_routes_if_shard0(
-    shard_id: usize,
+/// Best-effort: assign this node's mesh addresses to `device` with `ip`. The
+/// routes are [`crate::peer_manager::PeerManager::start_route_sync`]'s.
+pub(crate) fn assign_mesh_addresses(
     device: &str,
-    peer_addrs: &[std::net::Ipv6Addr],
-    v6_routes: &[(std::net::Ipv6Addr, u8)],
-    v4_routes: &[(std::net::Ipv4Addr, u8)],
+    v6: std::net::Ipv6Addr,
+    v4: Option<(std::net::Ipv4Addr, u8)>,
 ) {
-    if shard_id == 0 && !device.is_empty() {
-        install_peer_routes(device, peer_addrs, v6_routes, v4_routes);
-    }
-}
-
-/// Best-effort: install `/128` host routes for `peer_addrs` and masked IPv6/IPv4
-/// `allowed_ips` routes on `device` (used both at startup and on hot-reload).
-pub(crate) fn install_peer_routes(
-    device: &str,
-    peer_addrs: &[std::net::Ipv6Addr],
-    v6_routes: &[(std::net::Ipv6Addr, u8)],
-    v4_routes: &[(std::net::Ipv4Addr, u8)],
-) {
-    for &peer_addr in peer_addrs {
-        let route_arg = format!("{peer_addr}/128");
+    let v4 = v4.map(|(ip, prefix)| ("-4", format!("{ip}/{prefix}")));
+    for (family, addr) in [("-6", format!("{v6}/128"))].into_iter().chain(v4) {
         match Command::new("ip")
-            .args(["-6", "route", "replace", &route_arg, "dev", device])
+            .args([family, "addr", "add", &addr, "dev", device])
             .status()
         {
             Ok(s) if s.success() => {}
-            Ok(s) => eprintln!("yipd: `ip -6 route replace {route_arg} dev {device}` exited {s}"),
-            Err(e) => eprintln!("yipd: could not run ip to add peer route {route_arg}: {e}"),
-        }
-    }
-    for &(net, prefix) in v6_routes {
-        let masked = mask_v6_net(net, prefix);
-        let route_arg = format!("{masked}/{prefix}");
-        match Command::new("ip")
-            .args(["-6", "route", "replace", &route_arg, "dev", device])
-            .status()
-        {
-            Ok(s) if s.success() => {}
-            Ok(s) => eprintln!("yipd: `ip -6 route replace {route_arg} dev {device}` exited {s}"),
-            Err(e) => eprintln!("yipd: could not run ip to add IPv6 route {route_arg}: {e}"),
-        }
-    }
-    for &(net, prefix) in v4_routes {
-        let masked = mask_v4_net(net, prefix);
-        let route_arg = format!("{masked}/{prefix}");
-        match Command::new("ip")
-            .args(["-4", "route", "replace", &route_arg, "dev", device])
-            .status()
-        {
-            Ok(s) if s.success() => {}
-            Ok(s) => eprintln!("yipd: `ip -4 route replace {route_arg} dev {device}` exited {s}"),
-            Err(e) => eprintln!("yipd: could not run ip to add IPv4 route {route_arg}: {e}"),
-        }
-    }
-}
-
-/// Best-effort: assign `local_addr/128` to `device` and install `/128` routes
-/// for each statically configured peer's cryptographic IPv6 address plus any
-/// static IPv6 `allowed_ips` prefixes over `device`, via the `ip` CLI.
-///
-/// Only installs a blanket `fd00::/8` route when `install_mesh_prefix` is true
-/// (dynamic mesh discovery via `cert`/`rendezvous`/`roots`), so static-peer
-/// deployments never hijack existing RFC 4193 ULA subnets on the host.
-pub(crate) fn assign_mesh_address(
-    device: &str,
-    local_addr: std::net::Ipv6Addr,
-    peer_addrs: &[std::net::Ipv6Addr],
-    v6_routes: &[(std::net::Ipv6Addr, u8)],
-    install_mesh_prefix: bool,
-) {
-    let addr_arg = format!("{local_addr}/128");
-    match Command::new("ip")
-        .args(["-6", "addr", "add", &addr_arg, "dev", device])
-        .status()
-    {
-        Ok(s) if s.success() => {}
-        Ok(s) => eprintln!("yipd: `ip -6 addr add {addr_arg} dev {device}` exited {s}"),
-        Err(e) => eprintln!("yipd: could not run ip to assign mesh address {addr_arg}: {e}"),
-    }
-    if install_mesh_prefix {
-        let prefix_arg = format!("fd00::/{MESH_PREFIX_LEN}");
-        match Command::new("ip")
-            .args(["-6", "route", "replace", &prefix_arg, "dev", device])
-            .status()
-        {
-            Ok(s) if s.success() => {}
-            Ok(s) => eprintln!("yipd: `ip -6 route replace {prefix_arg} dev {device}` exited {s}"),
-            Err(e) => eprintln!("yipd: could not run ip to add mesh route {prefix_arg}: {e}"),
-        }
-    }
-    install_peer_routes(device, peer_addrs, v6_routes, &[]);
-}
-
-/// Best-effort: assign the node's configured/cert IPv4 address (`addr/prefix`)
-/// and any static `allowed_ips` routes over `device` via the `ip` CLI.
-pub(crate) fn assign_mesh_ipv4(
-    device: &str,
-    local_ipv4: Option<(std::net::Ipv4Addr, u8)>,
-    routes: &[(std::net::Ipv4Addr, u8)],
-) {
-    if let Some((addr, prefix)) = local_ipv4 {
-        let addr_arg = format!("{addr}/{prefix}");
-        match Command::new("ip")
-            .args(["-4", "addr", "add", &addr_arg, "dev", device])
-            .status()
-        {
-            Ok(s) if s.success() => {}
-            Ok(s) => eprintln!("yipd: `ip -4 addr add {addr_arg} dev {device}` exited {s}"),
-            Err(e) => eprintln!("yipd: could not run ip to assign mesh IPv4 {addr_arg}: {e}"),
-        }
-    }
-    for &(net, prefix) in routes {
-        let masked = mask_v4_net(net, prefix);
-        let route_arg = format!("{masked}/{prefix}");
-        match Command::new("ip")
-            .args(["-4", "route", "replace", &route_arg, "dev", device])
-            .status()
-        {
-            Ok(s) if s.success() => {}
-            Ok(s) => eprintln!("yipd: `ip -4 route replace {route_arg} dev {device}` exited {s}"),
-            Err(e) => eprintln!("yipd: could not run ip to add IPv4 route {route_arg}: {e}"),
+            Ok(s) => eprintln!("yipd: `ip {family} addr add {addr} dev {device}` exited {s}"),
+            Err(e) => eprintln!("yipd: could not run ip to assign mesh address {addr}: {e}"),
         }
     }
 }
@@ -1253,50 +1094,6 @@ device=interface_name_that_is_way_too_long_for_linux_ifnamsiz
         let config = Config::parse(config_text).expect("valid config syntax");
         let res = run(config);
         assert!(res.is_err(), "tunnel run must return Err on invalid device");
-    }
-
-    #[test]
-    fn mask_net_clears_host_bits_for_v4_and_v6() {
-        assert_eq!(
-            mask_v6_net(
-                "fdcd:edcb:d76f:1234:5678:9abc:def0:1234".parse().unwrap(),
-                48
-            ),
-            "fdcd:edcb:d76f::".parse::<std::net::Ipv6Addr>().unwrap()
-        );
-        assert_eq!(
-            mask_v6_net(
-                "fdcd:edcb:d76f:1234:5678:9abc:def0:1234".parse().unwrap(),
-                64
-            ),
-            "fdcd:edcb:d76f:1234::"
-                .parse::<std::net::Ipv6Addr>()
-                .unwrap()
-        );
-        assert_eq!(
-            mask_v6_net("fdcd:edcb:d76f::2".parse().unwrap(), 128),
-            "fdcd:edcb:d76f::2".parse::<std::net::Ipv6Addr>().unwrap()
-        );
-        assert_eq!(
-            mask_v6_net("fdcd:edcb:d76f::2".parse().unwrap(), 0),
-            std::net::Ipv6Addr::UNSPECIFIED
-        );
-        assert_eq!(
-            mask_v4_net(std::net::Ipv4Addr::new(192, 168, 123, 55), 16),
-            std::net::Ipv4Addr::new(192, 168, 0, 0)
-        );
-        assert_eq!(
-            mask_v4_net(std::net::Ipv4Addr::new(192, 168, 1, 55), 24),
-            std::net::Ipv4Addr::new(192, 168, 1, 0)
-        );
-        assert_eq!(
-            mask_v4_net(std::net::Ipv4Addr::new(192, 168, 1, 55), 32),
-            std::net::Ipv4Addr::new(192, 168, 1, 55)
-        );
-        assert_eq!(
-            mask_v4_net(std::net::Ipv4Addr::new(192, 168, 1, 55), 0),
-            std::net::Ipv4Addr::UNSPECIFIED
-        );
     }
 
     #[test]

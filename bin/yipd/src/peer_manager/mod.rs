@@ -763,19 +763,21 @@ pub struct PeerManager {
     static_allowed_v6: HashMap<[u8; 32], Vec<(Ipv6Addr, u8)>>,
     /// Accept default routes from the controller (`control_allow_exit`).
     ctrl_allow_exit: bool,
-    /// Background kernel-route thread for controller peers (shard 0 only).
+    /// Background kernel-route thread (shard 0 only). `None` keeps every
+    /// route out of the kernel.
     ctrl_route_sync: Option<crate::ctrl_routes::RouteSync>,
-    /// Interface for controller kernel routes; `None` keeps them out of the kernel.
-    ctrl_route_device: Option<String>,
+    /// Routes that would make a full tunnel, kept out of the kernel.
+    withheld_routes: std::collections::BTreeSet<crate::ctrl_routes::Route>,
+    /// Families (`true`: IPv4) whose installed routes, of all peers together,
+    /// may make a full tunnel.
+    wide_in_total: Vec<bool>,
+    /// Route the whole mesh prefix, `fd00::/8`, into the tunnel.
+    mesh_prefix_route: bool,
     ctrl_accept_v4: Vec<(Ipv4Addr, u8)>,
     ctrl_accept_v6: Vec<(Ipv6Addr, u8)>,
-    /// The kernel routes last handed to `ctrl_route_sync`.
+    /// The kernel routes wanted. `ctrl_route_sync` has them once it runs:
+    /// it starts with the full set.
     ctrl_desired_routes: std::collections::BTreeSet<crate::ctrl_routes::Route>,
-    /// The controller's addresses the kernel routes were last built with.
-    ctrl_controller_ips: Vec<std::net::IpAddr>,
-    /// A peer's endpoint address changed since the kernel routes were built
-    /// (an exit route pins endpoints outside the tunnel).
-    ctrl_underlay_dirty: bool,
 }
 
 /// Summary report returned after a dynamic configuration reload.
@@ -1062,12 +1064,12 @@ impl PeerManager {
             static_allowed_v6: HashMap::new(),
             ctrl_allow_exit: false,
             ctrl_route_sync: None,
-            ctrl_route_device: None,
+            withheld_routes: Default::default(),
+            wide_in_total: Vec::new(),
+            mesh_prefix_route: false,
             ctrl_accept_v4: Vec::new(),
             ctrl_accept_v6: Vec::new(),
             ctrl_desired_routes: std::collections::BTreeSet::new(),
-            ctrl_controller_ips: Vec::new(),
-            ctrl_underlay_dirty: false,
         };
 
         // Roots are pre-vetted (CA-signed root set) and therefore always-admit,
@@ -1090,18 +1092,12 @@ impl PeerManager {
     pub fn set_peer_allowed_ips(&mut self, map: HashMap<[u8; 32], Vec<(Ipv4Addr, u8)>>) {
         self.static_allowed_v4 = map;
         self.refresh_allowed_ips();
-        // A reload changes static routes: tell the route thread now, not at
-        // the next controller delta.
-        self.sync_ctrl_kernel_routes();
     }
 
     /// Replace the static per-peer IPv6 `allowed_ips` table (from `Config::peer_allowed_ips_v6`).
     pub fn set_peer_allowed_ips_v6(&mut self, map: HashMap<[u8; 32], Vec<(Ipv6Addr, u8)>>) {
         self.static_allowed_v6 = map;
         self.refresh_allowed_ips();
-        // A reload changes static routes: tell the route thread now, not at
-        // the next controller delta.
-        self.sync_ctrl_kernel_routes();
     }
 
     /// Rebuilds the route tables' explicit entries: static config first, then
@@ -2450,24 +2446,66 @@ impl PeerManager {
     }
 
     /// Attach the background `yip-ctrl` resumable netmap sync client (#370).
-    ///
-    /// Controller routes reach the kernel only after
-    /// [`set_ctrl_route_device`](Self::set_ctrl_route_device) names the
-    /// interface: a manager built in a test never touches the host's routes.
     pub fn set_ctrl_sync(&mut self, client: Option<crate::ctrl_client::CtrlSyncClient>) {
-        if let Some(device) = self
-            .ctrl_route_device
-            .clone()
-            .filter(|_| client.is_some() && self.shard_id == 0 && self.ctrl_route_sync.is_none())
-        {
-            match crate::ctrl_routes::RouteSync::spawn(Box::new(crate::ctrl_routes::IpRoute::new(
-                device,
-            ))) {
-                Ok(rs) => self.ctrl_route_sync = Some(rs),
-                Err(e) => eprintln!("yipd: {e}; controller routes will not reach the kernel"),
-            }
-        }
         self.ctrl_sync = client;
+    }
+
+    /// Install this node's routes on `device` and keep them there: static
+    /// `allowed_ips`, configured peers, and the controller's. Nothing else in
+    /// yipd puts a route in the kernel, so the withholding of full tunnels
+    /// ([`crate::ctrl_routes::withhold`]) covers them all. Call it once the
+    /// device is up and has its addresses; a manager built in a test never
+    /// touches the host's routes. Does nothing on a worker shard.
+    /// `mesh_prefix` also routes `fd00::/8`.
+    pub fn start_route_sync(&mut self, device: &str, mesh_prefix: bool) {
+        self.start_route_sync_on(Box::new(crate::ctrl_routes::IpCommand), device, mesh_prefix);
+    }
+
+    pub(crate) fn start_route_sync_on(
+        &mut self,
+        ip: Box<dyn crate::ctrl_routes::Ip>,
+        device: &str,
+        mesh_prefix: bool,
+    ) {
+        if self.shard_id != 0 || device.is_empty() || self.ctrl_route_sync.is_some() {
+            return;
+        }
+        if self.ctrl_allow_exit {
+            eprintln!(
+                "yipd: control_allow_exit: a full tunnel is not supported in this version; \
+                 a default route from the controller will not be installed"
+            );
+        }
+        self.mesh_prefix_route = mesh_prefix;
+        self.sync_kernel_routes();
+        let desired = self.ctrl_desired_routes.clone();
+        match crate::ctrl_routes::RouteSync::start(ip, device.into(), desired) {
+            Ok(rs) => self.ctrl_route_sync = Some(rs),
+            Err(e) => eprintln!("yipd: {e}; no routes will reach the kernel"),
+        }
+    }
+
+    /// What the operator should know about routes that are in, for `yipctl
+    /// status`.
+    pub fn route_warnings(&self) -> Vec<String> {
+        self.wide_in_total
+            .iter()
+            .map(|&v4| crate::ctrl_routes::wide_in_total_warning(v4))
+            .collect()
+    }
+
+    /// Wanted routes that are not in the kernel, and why, for `yipctl
+    /// status`.
+    pub fn routes_not_installed(&self) -> Vec<crate::control::RouteNotInstalled> {
+        let withheld = self
+            .withheld_routes
+            .iter()
+            .map(|r| (r.to_string(), crate::ctrl_routes::FULL_TUNNEL.to_string()));
+        let refused = self.ctrl_route_sync.iter().flat_map(|rs| rs.refused());
+        withheld
+            .chain(refused)
+            .map(|(route, reason)| crate::control::RouteNotInstalled { route, reason })
+            .collect()
     }
 
     /// For `status` (#464): with a controller, the key its map is verified
@@ -2482,11 +2520,6 @@ impl PeerManager {
         })
     }
 
-    /// The interface controller routes are installed on (`ip route ... dev`).
-    pub fn set_ctrl_route_device(&mut self, device: Option<String>) {
-        self.ctrl_route_device = device.filter(|d| !d.is_empty());
-    }
-
     /// Accept default routes (`0.0.0.0/0`, `::/0`) from the controller.
     pub fn set_ctrl_allow_exit(&mut self, allow: bool) {
         self.ctrl_allow_exit = allow;
@@ -2499,7 +2532,7 @@ impl PeerManager {
         self.ctrl_accept_v6 = v6;
     }
 
-    /// The kernel routes this node wants for controller peers (for tests and status).
+    /// The kernel routes this node wants.
     pub fn ctrl_desired_routes(&self) -> &std::collections::BTreeSet<crate::ctrl_routes::Route> {
         &self.ctrl_desired_routes
     }
@@ -2512,16 +2545,10 @@ impl PeerManager {
     /// Drains any pending [`yip_proto::ctrl::NetmapDelta`] updates from `yip-ctrl`
     /// and applies them live without restarting the tunnel. Never blocks.
     pub fn poll_ctrl_sync(&mut self) -> usize {
-        let (deltas, controller_ips) = match self.ctrl_sync.as_mut() {
-            Some(c) => (c.poll_deltas(), c.controller_ips()),
+        let deltas = match self.ctrl_sync.as_mut() {
+            Some(c) => c.poll_deltas(),
             None => return 0,
         };
-        if controller_ips != self.ctrl_controller_ips || self.ctrl_underlay_dirty {
-            // An exit route must pin the controller and every peer endpoint
-            // outside the tunnel, wherever they move.
-            self.ctrl_controller_ips = controller_ips;
-            self.sync_ctrl_kernel_routes();
-        }
         let count = deltas.len();
         for delta in deltas {
             if delta.keepalive {
@@ -2833,7 +2860,7 @@ impl PeerManager {
         }
 
         self.refresh_allowed_ips();
-        self.sync_ctrl_kernel_routes();
+        self.sync_kernel_routes();
         self.metrics
             .update_shard_peer_stats(self.shard_id, self.list_peers());
     }
@@ -2845,43 +2872,89 @@ impl PeerManager {
         let _ = self.remove_peer(pk);
     }
 
-    /// Hands the kernel routes for controller peers (plus static ones, so they
-    /// are never deleted) to the route thread, if anything changed.
-    fn sync_ctrl_kernel_routes(&mut self) {
-        use crate::ctrl_routes::Route;
-        self.ctrl_underlay_dirty = false;
-        let mut desired = std::collections::BTreeSet::new();
+    /// Works out every route this node wants in the kernel, from its config,
+    /// the controller and a reload alike, and hands them to the route thread
+    /// if anything changed. A peer's routes that add up to a full tunnel are
+    /// withheld; `allowed_ips` still decides what that peer may send.
+    fn sync_kernel_routes(&mut self) {
+        use crate::ctrl_routes::{withhold, Route, FULL_TUNNEL};
+        use std::collections::BTreeSet;
+        if self.shard_id != 0 {
+            return;
+        }
+        let mesh_v6 = Route::v6(
+            Ipv6Addr::new(0xfd00, 0, 0, 0, 0, 0, 0, 0),
+            crate::addr::MESH_PREFIX_LEN,
+        );
+        let mut desired = BTreeSet::new();
+        if self.mesh_prefix_route {
+            desired.insert(mesh_v6);
+        }
         for p in &self.peers {
-            if self.ctrl_peers.contains(&p.pubkey) {
+            if p.is_static || self.ctrl_peers.contains(&p.pubkey) {
                 desired.insert(Route::v6(p.addr, 128));
             }
         }
-        for &(ip, pfx) in self.ctrl_routes_v4.values().flatten() {
-            desired.insert(Route::v4(ip, pfx));
+        // One list per peer, family and source, so that nothing the controller
+        // sends can take out a configured route.
+        let v4 = [&self.ctrl_routes_v4, &self.static_allowed_v4];
+        let v4 = v4
+            .into_iter()
+            .flat_map(HashMap::values)
+            .map(|l| l.iter().map(|&(ip, p)| Route::v4(ip, p)).collect());
+        let v6 = [&self.ctrl_routes_v6, &self.static_allowed_v6];
+        let v6 = v6
+            .into_iter()
+            .flat_map(HashMap::values)
+            .map(|l| l.iter().map(|&(ip, p)| Route::v6(ip, p)).collect());
+        let mesh: Vec<Route> = self
+            .local_ipv4
+            .map(|(ip, p)| Route::v4(ip, p))
+            .into_iter()
+            .collect();
+        let mut peer_routes = [BTreeSet::new(), BTreeSet::new()];
+        let mut withheld = BTreeSet::new();
+        for list in v4.chain(v6) {
+            let list: BTreeSet<Route> = list;
+            let out = withhold(&list, &mesh);
+            for r in list.difference(&out) {
+                peer_routes[usize::from(matches!(r, Route::V4(..)))].insert(*r);
+            }
+            withheld.extend(out);
         }
-        for &(ip, pfx) in self.ctrl_routes_v6.values().flatten() {
-            desired.insert(Route::v6(ip, pfx));
+        let wide: Vec<bool> = [true, false]
+            .into_iter()
+            .filter(|&v4| !withhold(&peer_routes[usize::from(v4)], &mesh).is_empty())
+            .collect();
+        for &v4 in wide.iter().filter(|f| !self.wide_in_total.contains(f)) {
+            eprintln!(
+                "yipd: warning: {}",
+                crate::ctrl_routes::wide_in_total_warning(v4)
+            );
         }
-        for &(ip, pfx) in self.static_allowed_v4.values().flatten() {
-            desired.insert(Route::v4(ip, pfx));
+        self.wide_in_total = wide;
+        desired.extend(peer_routes.into_iter().flatten());
+        if withheld != self.withheld_routes {
+            if !withheld.is_empty() {
+                eprintln!(
+                    "yipd: warning: not routed: {}: {FULL_TUNNEL}",
+                    crate::ctrl_routes::list(&withheld)
+                );
+            }
+            self.withheld_routes = withheld;
         }
-        for &(ip, pfx) in self.static_allowed_v6.values().flatten() {
-            desired.insert(Route::v6(ip, pfx));
-        }
-        // Underlay addresses an exit route must not swallow.
-        let underlay = self
-            .peers
-            .iter()
-            .filter_map(|p| p.endpoint.map(|e| e.ip()))
-            .chain(self.ctrl_controller_ips.iter().copied());
-        let desired = crate::ctrl_routes::for_kernel(&desired, underlay);
         if desired == self.ctrl_desired_routes {
             return;
         }
-        if let Some(rs) = &self.ctrl_route_sync {
-            rs.set(desired.clone());
+        // Not recorded as wanted if the thread did not get them: tried again
+        // at the next change.
+        if self
+            .ctrl_route_sync
+            .as_ref()
+            .is_none_or(|rs| rs.set(desired.clone()))
+        {
+            self.ctrl_desired_routes = desired;
         }
-        self.ctrl_desired_routes = desired;
     }
 
     /// The renewal state for `yipd cert status`: whether one is running
@@ -3711,26 +3784,9 @@ impl PeerManager {
         if let Some(mtu) = new_config.mtu {
             self.mtu = mtu;
         }
-        let reload_v4: Vec<(Ipv4Addr, u8)> = new_config
-            .peer_allowed_ips
-            .values()
-            .flat_map(|v| v.iter().copied())
-            .collect();
-        let reload_v6: Vec<(Ipv6Addr, u8)> = new_config
-            .peer_allowed_ips_v6
-            .values()
-            .flat_map(|v| v.iter().copied())
-            .collect();
         self.set_peer_allowed_ips(new_config.peer_allowed_ips.clone());
         self.set_peer_allowed_ips_v6(new_config.peer_allowed_ips_v6.clone());
-        let peer_addrs: Vec<Ipv6Addr> = self.peers.iter().map(|p| p.addr).collect();
-        crate::tunnel::install_peer_routes_if_shard0(
-            self.shard_id,
-            &self.device_name,
-            &peer_addrs,
-            &reload_v6,
-            &reload_v4,
-        );
+        self.sync_kernel_routes();
 
         self.metrics
             .update_shard_peer_stats(self.shard_id, self.list_peers());
@@ -4766,9 +4822,6 @@ impl PeerManager {
     /// Set peer `i`'s endpoint, keeping `endpoint_index` current. Every
     /// production write of `Peer::endpoint` goes through here.
     pub(super) fn set_endpoint(&mut self, i: usize, endpoint: Option<SocketAddr>) {
-        if self.peers[i].endpoint.map(|e| e.ip()) != endpoint.map(|e| e.ip()) {
-            self.ctrl_underlay_dirty = true;
-        }
         if let Some(old) = self.peers[i].endpoint {
             if let Some(v) = self.endpoint_index.get_mut(&old) {
                 v.retain(|&j| j != i);
