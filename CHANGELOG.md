@@ -24,6 +24,20 @@ All notable changes to this project are documented here, following
   - The committed WAN CSVs now carry host labels instead of host IPs.
 
 ### Security
+- **Nightly Fuzzing Crashes Stay Private.** Nightly and manual fuzzing runs test `main`, so a crash there can be an unfixed bug. They no longer publish the input:
+  - `scripts/fuzz-target.sh` keeps libFuzzer's output out of the public log. That covers the input as text, hex and Base64, panic messages and the crash file's name.
+  - It prints only numeric progress lines and, on failure, a fixed category (crash, timeout, OOM, leak, never started), plus the target, seed, commit and toolchain to reproduce it locally.
+  - Inside Actions it redacts unless the event is a pull request.
+  - Crash files are written to a private directory and deleted, never uploaded as artifacts.
+  - Corpus minimization runs through the same script. A failed merge that cargo-fuzz 0.13.2 reports as success (a "Failed to minimize corpus" line, a retried merge, a crash file) now fails the job.
+  - The failure issue names only the failed job.
+
+  Pull request runs keep the full output and crash artifacts, since their code is public anyway, but no longer restore the nightly corpus. Default-branch caches can be read from any PR's run, so:
+  - a target's new corpus is cached only once its fuzzing and minimization both finished cleanly;
+  - a failed or cut-off target caches only the last good inputs that still pass when replayed against the current build (`scripts/fuzz-corpus.sh`);
+  - the cache prefix is now `fuzz-corpus-v2-`, so older caches are never restored.
+
+  An input that crashes only some of the time could still be cached. `scripts/test-fuzz-target.sh` checks all of this with stub targets that crash on purpose.
 - **Test, Fuzz and CI Hardening After the #539/#496/#511/#509 Review.**
   - Fuzzing: new targets for the internet-facing parsers: rendezvous `proto::decode`, the REALITY front's `parse_client_hello` (and auth open), `yip-utls` `parse_server_hello`/`parse_server_hello_shape`, a `HandshakeReassembler` fed sequences of fragments (duplicates, conflicting totals, eviction past 256 sessions, expiry, and a chunk/shuffle/duplicate round trip), `yipd` `parse_init_payload`/`parse_resp_payload`, `yip-transport` `ControlFrame`/`LossReport` decode, and `parse_yip_sig_header`, each with seeds. `fuzz_fec_reassemble` now reaches full 1200-byte shards. The orphaned `crates/yip-wire/fuzz` crate is folded into `fuzz_wire_decode`.
   - `fuzz.yml`: every target runs even after one fails, each input has a 10 s timeout and the job 45 minutes, the nightly corpus is kept between runs, a failed scheduled run opens (or comments on) an issue, `cargo-fuzz` and `cargo-deny` are pinned, the root `Cargo.toml`/`Cargo.lock` trigger it, and `cargo deny` checks `fuzz/Cargo.lock`.
