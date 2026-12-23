@@ -162,6 +162,7 @@ fn member_record(ca: &SigningKey, net: [u8; 16], n: usize, m: usize, now_secs: u
         cert,
         endpoints: vec![],
         seq: now_secs * 1000,
+        tags: Vec::new(),
         sig: [0u8; 64],
     };
     rec.sig = yip_membership::record::sign(

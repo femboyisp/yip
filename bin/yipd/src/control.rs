@@ -1307,6 +1307,9 @@ pub fn dispatch_cmd(
                 mesh_ipv4: pm.local_ipv4().map(|(ip, prefix)| format!("{ip}/{prefix}")),
                 relays: pm.relay_status(),
                 netmap_key: pm.netmap_key_status(),
+                device_name: pm.resolved_local_device_name(),
+                network_name: Some(pm.network_name().to_string()),
+                dns_suffix: Some(pm.dns_suffix().to_string()),
             }
         }
         ControlCmd::ListPeers => {
@@ -1771,6 +1774,21 @@ pub fn dispatch_cmd(
             let config = pm.get_active_config();
             ControlResponse::Config { ok: true, config }
         }
+        ControlCmd::Rename { name } => {
+            let now_ms = pm
+                .last_tick_ms()
+                .max(start_time.elapsed().as_millis() as u64);
+            match pm.rename_local(&name, now_ms) {
+                Ok((validated, dgs)) => {
+                    pm.enqueue_tick_egress(dgs);
+                    ControlResponse::Ack {
+                        ok: true,
+                        message: format!("renamed local device to {validated}"),
+                    }
+                }
+                Err(e) => ControlResponse::err(e),
+            }
+        }
     }
 }
 
@@ -1929,6 +1947,9 @@ pub fn format_cli_status(resp: &ControlResponse) -> Result<String, &str> {
             mesh_ipv4,
             relays,
             netmap_key,
+            device_name,
+            network_name,
+            dns_suffix,
         } => {
             if !ok {
                 return Err("daemon reported status error");
@@ -1937,6 +1958,12 @@ pub fn format_cli_status(resp: &ControlResponse) -> Result<String, &str> {
             let mut out = String::new();
             let _ = writeln!(out, "\x1b[1;32m●\x1b[0m \x1b[1myipd\x1b[0m v{version}");
             let _ = writeln!(out, "  Device:     \x1b[1m{device}\x1b[0m");
+            if let Some(name) = device_name {
+                let _ = writeln!(out, "  Name:       \x1b[1m{name}\x1b[0m");
+            }
+            if let (Some(net), Some(suffix)) = (network_name, dns_suffix) {
+                let _ = writeln!(out, "  DNS Zone:   {net}.{suffix}");
+            }
             let _ = writeln!(out, "  Mesh IPv6:  \x1b[36m{node_addr}\x1b[0m");
             if let Some(ip4) = mesh_ipv4 {
                 let _ = writeln!(out, "  Mesh IPv4:  \x1b[36m{ip4}\x1b[0m");
@@ -2154,8 +2181,17 @@ pub fn show_peers(query: &mut Query<'_>, json: bool, out: &mut dyn Write) -> Res
                     _ => format!("\x1b[90m{}\x1b[0m", p.state),
                 };
                 let cert_colored = cert_colored(&p.cert_status);
-                let peer_str = match &p.alias {
-                    Some(alias) if !alias.is_empty() => format!("{} ({alias})", p.node_addr),
+                let peer_str = match (&p.name, &p.alias) {
+                    (Some(name), _) if !name.is_empty() => {
+                        let collision = if p.name_collision { "!" } else { "" };
+                        let src = p
+                            .name_source
+                            .as_deref()
+                            .map(|s| format!(" [{s}]"))
+                            .unwrap_or_default();
+                        format!("{} ({name}{collision}{src})", p.node_addr)
+                    }
+                    (_, Some(alias)) if !alias.is_empty() => format!("{} ({alias})", p.node_addr),
                     _ => p.node_addr.to_string(),
                 };
                 wr(writeln!(
@@ -3737,6 +3773,36 @@ pub fn reload(
     }
 }
 
+/// Rename this node's local device name via the control socket (#383).
+pub fn rename(
+    query: &mut Query<'_>,
+    name: &str,
+    json: bool,
+    out: &mut dyn Write,
+) -> std::io::Result<()> {
+    let resp = query(ControlCmd::Rename {
+        name: name.to_string(),
+    })
+    .map_err(std::io::Error::other)?;
+    if json {
+        let text = serde_json::to_string_pretty(&resp).map_err(std::io::Error::other)?;
+        return writeln!(out, "{text}");
+    }
+    match resp {
+        ControlResponse::Ack { ok, message } => {
+            if ok {
+                writeln!(out, "\x1b[1;32m✓\x1b[0m {message}")
+            } else {
+                Err(std::io::Error::other(message))
+            }
+        }
+        ControlResponse::Err { error, .. } => Err(std::io::Error::other(error)),
+        other => Err(std::io::Error::other(format!(
+            "unexpected response: {other:?}"
+        ))),
+    }
+}
+
 /// Inspect active running daemon configuration.
 pub fn run_cli_config(socket_path: &Path, json: bool) -> std::io::Result<()> {
     show_config(
@@ -4489,6 +4555,9 @@ mod tests {
             mesh_ipv4: None,
             relays: Vec::new(),
             netmap_key: None,
+            device_name: None,
+            network_name: None,
+            dns_suffix: None,
         };
         let text_zero = format_cli_status(&resp_zero).unwrap();
         assert!(!text_zero.contains("Ring Drops"));
@@ -4512,6 +4581,9 @@ mod tests {
             mesh_ipv4: None,
             relays: Vec::new(),
             netmap_key: None,
+            device_name: None,
+            network_name: None,
+            dns_suffix: None,
         };
         let text_nonzero = format_cli_status(&resp_nonzero).unwrap();
         assert!(text_nonzero.contains("Ring Drops: \x1b[31m42\x1b[0m\n"));
@@ -4547,6 +4619,9 @@ mod tests {
             mesh_ipv4: None,
             relays: Vec::new(),
             netmap_key: None,
+            device_name: None,
+            network_name: None,
+            dns_suffix: None,
         };
         assert_eq!(
             format_cli_status(&resp_not_ok),
@@ -4572,6 +4647,9 @@ mod tests {
                 mesh_ipv4: None,
                 relays: Vec::new(),
                 netmap_key,
+                device_name: None,
+                network_name: None,
+                dns_suffix: None,
             })
             .unwrap()
         };
@@ -5108,6 +5186,9 @@ mod tests {
             fec_ratio_pct: 3,
             cert_status: "CA valid".into(),
             alias: None,
+            name: None,
+            name_source: None,
+            name_collision: false,
             allowed_ips: Vec::new(),
         };
 
@@ -5127,6 +5208,9 @@ mod tests {
             fec_ratio_pct: 0,
             cert_status: "CA valid".into(),
             alias: None,
+            name: None,
+            name_source: None,
+            name_collision: false,
             allowed_ips: Vec::new(),
         };
 
@@ -5193,6 +5277,9 @@ mod tests {
             fec_ratio_pct: 0,
             cert_status: "CA valid".into(),
             alias: None,
+            name: None,
+            name_source: None,
+            name_collision: false,
             allowed_ips: Vec::new(),
         };
         let (mut hist, mut tx, mut rx, mut first) = (Vec::new(), 0u64, 0u64, true);
@@ -6531,6 +6618,275 @@ mod tests {
         assert!(
             resp_line.contains("exceeds maximum size limit"),
             "oversized line must be rejected: {resp_line}"
+        );
+    }
+
+    #[test]
+    fn test_rename_rbac_and_dispatch() {
+        use super::{admit, dispatch_cmd, ControlCmd, ControlResponse, ErrorCode, Grant};
+        use yip_proto::control::ControlTier::{Admin, Operate, Read};
+
+        let rename_cmd = ControlCmd::Rename {
+            name: "laptop".into(),
+        };
+        assert_eq!(rename_cmd.tier(), Admin);
+        assert!(rename_cmd.is_privileged());
+
+        let code = |r: Result<Option<&'static str>, (ErrorCode, String)>| r.map_err(|(c, _)| c);
+        assert_eq!(
+            code(admit(
+                &rename_cmd,
+                Grant {
+                    tier: Read,
+                    owner: false
+                },
+                1
+            )),
+            Err(ErrorCode::Forbidden)
+        );
+        assert_eq!(
+            code(admit(
+                &rename_cmd,
+                Grant {
+                    tier: Operate,
+                    owner: false,
+                },
+                1
+            )),
+            Err(ErrorCode::Forbidden)
+        );
+        assert_eq!(
+            code(admit(
+                &rename_cmd,
+                Grant {
+                    tier: Admin,
+                    owner: false,
+                },
+                1
+            )),
+            Ok(None)
+        );
+
+        // Dispatch: invalid reserved label ("wpad") fails.
+        let (mut pm, start) = setup_test_peer_manager();
+        let bad_resp = dispatch_cmd(
+            &mut pm,
+            ControlCmd::Rename {
+                name: "wpad".into(),
+            },
+            "yip0",
+            start,
+        );
+        assert!(
+            matches!(bad_resp, ControlResponse::Err { ok: false, .. }),
+            "expected error for reserved label 'wpad', got {bad_resp:?}"
+        );
+
+        // Dispatch: valid label succeeds and updates Status.device_name.
+        let ok_resp = dispatch_cmd(&mut pm, rename_cmd, "yip0", start);
+        assert!(
+            matches!(ok_resp, ControlResponse::Ack { ok: true, .. }),
+            "expected Ack for valid rename, got {ok_resp:?}"
+        );
+        match dispatch_cmd(&mut pm, ControlCmd::Status, "yip0", start) {
+            ControlResponse::Status {
+                device_name,
+                network_name,
+                dns_suffix,
+                ..
+            } => {
+                assert_eq!(device_name.as_deref(), Some("laptop"));
+                assert_eq!(network_name.as_deref(), Some("yip"));
+                assert_eq!(dns_suffix.as_deref(), Some("internal"));
+            }
+            other => panic!("expected Status, got {other:?}"),
+        }
+
+        // Dispatch: CA-pinned node refuses local rename.
+        use ed25519_dalek::Signer;
+        let ca = ed25519_dalek::SigningKey::from_bytes(&[0x42; 32]);
+        let local = yip_crypto::generate_keypair();
+        let sign_sk = ed25519_dalek::SigningKey::from_bytes(&local.private);
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        let mut pinned_cert = yip_membership::Cert {
+            version: 1,
+            network_id: [0x11; 16],
+            member_pubkey: local.public,
+            member_sign_pubkey: sign_sk.verifying_key().to_bytes(),
+            not_before: now - 60,
+            not_after: now + 3600,
+            tags: vec![(yip_membership::TAG_DEVICE_NAME, b"pinned-box".to_vec())],
+            ca_sig: [0u8; 64],
+        };
+        let body = yip_membership::cert::cert_signing_body(&pinned_cert);
+        pinned_cert.ca_sig = ca.sign(&body).to_bytes();
+        let roots = yip_membership::RootSet {
+            version: 0,
+            roots: Vec::new(),
+            pq_keys: Default::default(),
+            ca_sig: [0u8; 64],
+        };
+        let membership = crate::membership::Membership::new(
+            vec![ca.verifying_key().to_bytes()],
+            [0x11; 16],
+            pinned_cert,
+            local.private,
+            roots,
+            Vec::new(),
+        );
+        let mut pm_pinned = crate::peer_manager::PeerManager::new(
+            local.private,
+            local.public,
+            &[],
+            crate::mode::TunnelMode::L3Tun,
+            None,
+            Some(membership),
+            false,
+        );
+        let pinned_resp = dispatch_cmd(
+            &mut pm_pinned,
+            ControlCmd::Rename {
+                name: "other".into(),
+            },
+            "yip0",
+            start,
+        );
+        match pinned_resp {
+            ControlResponse::Err {
+                ok: false, error, ..
+            } => {
+                assert!(
+                    error.contains("CA-pinned"),
+                    "expected CA-pinned error, got: {error}"
+                );
+            }
+            other => panic!("expected Err for CA-pinned rename, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn test_rename_cli_status_and_show_peers_formatting() {
+        use super::{format_cli_status, show_peers, ControlResponse, PeerStats};
+
+        let status = ControlResponse::Status {
+            ok: true,
+            version: "0.1.0".into(),
+            node_addr: "fd00::1".parse().unwrap(),
+            device: "yip0".into(),
+            public_key: "aa".repeat(32),
+            listen_port: 51820,
+            network_id: "11".repeat(16),
+            peers_count: 1,
+            uptime_secs: 42,
+            ca_status: None,
+            spsc_queue_drops: 0,
+            mesh_ipv4: None,
+            relays: Vec::new(),
+            netmap_key: None,
+            device_name: Some("workstation".into()),
+            network_name: Some("corp".into()),
+            dns_suffix: Some("internal".into()),
+        };
+        let rendered_status = format_cli_status(&status).expect("status should format");
+        assert!(
+            rendered_status.contains("Name:") && rendered_status.contains("workstation"),
+            "status output missing device_name:\n{rendered_status}"
+        );
+        assert!(
+            rendered_status.contains("DNS Zone:") && rendered_status.contains("corp.internal"),
+            "status output missing network_name.dns_suffix:\n{rendered_status}"
+        );
+
+        let peers_resp = ControlResponse::ListPeers {
+            ok: true,
+            peers: vec![
+                PeerStats {
+                    public_key: [1u8; 32],
+                    node_addr: "fd00::2".parse().unwrap(),
+                    endpoint: Some("198.51.100.2:51820".parse().unwrap()),
+                    alias: None,
+                    name: Some("gateway-2".into()),
+                    name_source: Some("gossip_hint".into()),
+                    name_collision: true,
+                    state: "established".into(),
+                    rtt_ms: Some(12),
+                    tx_bytes: 100,
+                    rx_bytes: 200,
+                    tx_packets: 1,
+                    rx_packets: 2,
+                    transport: "udp".into(),
+                    cert_status: "valid".into(),
+                    fec_ratio_pct: 0,
+                    fec_recovered: 0,
+                    last_activity_ms: 0,
+                    allowed_ips: Vec::new(),
+                },
+                PeerStats {
+                    public_key: [2u8; 32],
+                    node_addr: "fd00::3".parse().unwrap(),
+                    endpoint: None,
+                    alias: None,
+                    name: Some("db".into()),
+                    name_source: Some("ca_pinned".into()),
+                    name_collision: false,
+                    state: "idle".into(),
+                    rtt_ms: None,
+                    tx_bytes: 0,
+                    rx_bytes: 0,
+                    tx_packets: 0,
+                    rx_packets: 0,
+                    transport: "udp".into(),
+                    cert_status: "valid".into(),
+                    fec_ratio_pct: 0,
+                    fec_recovered: 0,
+                    last_activity_ms: 0,
+                    allowed_ips: Vec::new(),
+                },
+                PeerStats {
+                    public_key: [3u8; 32],
+                    node_addr: "fd00::4".parse().unwrap(),
+                    endpoint: None,
+                    alias: Some("fallback-alias".into()),
+                    name: Some(String::new()),
+                    name_source: None,
+                    name_collision: false,
+                    state: "idle".into(),
+                    rtt_ms: None,
+                    tx_bytes: 0,
+                    rx_bytes: 0,
+                    tx_packets: 0,
+                    rx_packets: 0,
+                    transport: "udp".into(),
+                    cert_status: "valid".into(),
+                    fec_ratio_pct: 0,
+                    fec_recovered: 0,
+                    last_activity_ms: 0,
+                    allowed_ips: Vec::new(),
+                },
+            ],
+        };
+        let mut query = |_: super::ControlCmd| Ok(peers_resp.clone());
+        let mut buf = Vec::new();
+        show_peers(&mut query, false, &mut buf).expect("show_peers should succeed");
+        let rendered_peers = String::from_utf8(buf).unwrap();
+        assert!(
+            rendered_peers.contains("(gateway-2! [gossip_hint])"),
+            "show_peers missing colliding peer name/source/marker:\n{rendered_peers}"
+        );
+        assert!(
+            rendered_peers.contains("(db [ca_pinned])"),
+            "show_peers missing non-colliding peer name/source:\n{rendered_peers}"
+        );
+        assert!(
+            rendered_peers.contains("(fallback-alias)"),
+            "show_peers should fall back to alias when name is empty:\n{rendered_peers}"
+        );
+        assert!(
+            !rendered_peers.contains("()"),
+            "show_peers must not render empty name parens:\n{rendered_peers}"
         );
     }
 }

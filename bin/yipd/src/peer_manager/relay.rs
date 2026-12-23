@@ -879,6 +879,7 @@ impl PeerManager {
             Some(m) => m.on_gossip(msg, now_secs()),
             None => return DispatchOut::None,
         };
+        self.rebuild_name_table();
         if replies.is_empty() {
             return DispatchOut::None;
         }
@@ -1947,6 +1948,7 @@ mod tests {
             cert: expired_cert,
             endpoints: vec!["10.0.0.5:5000".parse().unwrap()],
             seq: 1,
+            tags: Vec::new(),
             sig: [0u8; 64],
         };
         let body = record_signing_body(&expired_rec);
