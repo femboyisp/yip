@@ -247,6 +247,32 @@ impl RouteTableV6 {
     }
 }
 
+/// The kind of a [`DispatchOut`], without its borrow of the scratch buffers:
+/// a function that returns the borrow on one path only cannot use them on the
+/// others.
+#[derive(Clone, Copy)]
+enum Shape {
+    None,
+    Tun,
+    Udp,
+    Both,
+    TunBatch,
+    TunBatchThenUdp,
+}
+
+impl Shape {
+    fn of(out: &DispatchOut<'_>) -> Self {
+        match out {
+            DispatchOut::None => Self::None,
+            DispatchOut::Tun(_) => Self::Tun,
+            DispatchOut::Udp(_) => Self::Udp,
+            DispatchOut::Both(..) => Self::Both,
+            DispatchOut::TunBatch(_) => Self::TunBatch,
+            DispatchOut::TunBatchThenUdp(..) => Self::TunBatchThenUdp,
+        }
+    }
+}
+
 impl PeerManager {
     /// `routes` without any `/32` to a mesh IPv4 that the membership
     /// directory gives to another member (or to nobody, when two certs
@@ -546,64 +572,6 @@ impl PeerManager {
         (!self.peers[only].has_roamed()).then_some(only)
     }
 
-    /// WireGuard-style roaming: after a datagram has AUTHENTICATED and passed
-    /// the replay window (a non-`None` `inbound_open`), point a direct peer's
-    /// `endpoint` at the observed source AND redirect its egress there. A
-    /// `relay` peer's `endpoint` is a rendezvous placeholder and must not roam.
-    /// Gated on `src` differing so steady-state traffic is a no-op. This never
-    /// runs for an unauthenticated Init (that path does not call `inbound_open`),
-    /// preserving #34.
-    ///
-    /// When authenticated data packets arrive from varying source ports (e.g. from
-    /// a multi-port UDP egress pool for remote NIC RSS scaling), preserve the
-    /// peer's configured/learned base endpoint port when only the source port changes.
-    ///
-    /// Updating `endpoint` alone heals ingress demux/deobfuscation, but egress
-    /// datagrams are stamped from each epoch's `DataPlane::peer_addr` (not
-    /// `endpoint`), so the roam must also be pushed into the live `EpochSet` or
-    /// return traffic keeps targeting the peer's stale (post-rebind, dead)
-    /// address.
-    pub fn relearn_endpoint(&mut self, idx: usize, src: SocketAddr) {
-        if self.move_endpoint(idx, src) && self.num_shards > 1 {
-            let peer_pk = self.peers[idx].pubkey;
-            let addr = self.peers[idx].endpoint.unwrap_or(src);
-            self.shard_msgs.push(ShardMsg::PeerRoamed { peer_pk, addr });
-        }
-    }
-
-    /// Another shard saw peer `peer_pk` arrive from `addr`, authenticated.
-    pub fn follow_roam(&mut self, peer_pk: &[u8; 32], addr: SocketAddr) {
-        if let Some(idx) = self.index_of_pubkey(peer_pk) {
-            self.move_endpoint(idx, addr);
-        }
-    }
-
-    /// Point peer `idx` at `src`, keeping its port when only that differs.
-    /// Returns whether the endpoint changed.
-    fn move_endpoint(&mut self, idx: usize, src: SocketAddr) -> bool {
-        if self.peers[idx].relay {
-            return false;
-        }
-        let new_endpoint = match self.peers[idx].endpoint {
-            Some(ep) if ep.ip() == src.ip() => return false,
-            Some(mut ep) => {
-                ep.set_ip(src.ip());
-                self.write_endpoint(idx, Some(ep));
-                self.repin_after_roam(idx, std::time::Instant::now());
-                eprintln!("peer_manager: relearn_endpoint: peer {idx} roamed to {ep}");
-                ep
-            }
-            None => {
-                self.set_endpoint(idx, Some(src));
-                src
-            }
-        };
-        if let PeerSessionState::Established(epochs) = &mut self.peers[idx].state {
-            epochs.set_peer_addr(new_endpoint);
-        }
-        true
-    }
-
     /// Dispatch a `Data`/`Control` datagram to peer `idx`'s `EpochSet` (via
     /// `inbound_open`) and re-map its `EpochInbound` into a `DispatchOut`.
     /// Returns `DispatchOut::None` if `idx` is not (or no longer)
@@ -615,11 +583,37 @@ impl PeerManager {
         dg: &[u8],
         now_ms: u64,
     ) -> DispatchOut<'_> {
-        self.dispatch_opened(idx, src, |epochs, tun_buf| {
+        self.dispatch_opened(idx, src, now_ms, |epochs, tun_buf| {
             let out = epochs.inbound_open_into(dg, now_ms, tun_buf);
-            epochs.count_failed_open(now_ms);
+            if dg[0] != PacketType::Control as u8 {
+                // It got past the header's MAC, so it is this peer's. Whose a
+                // control packet is, only the caller can find out.
+                epochs.count_failed_open(now_ms);
+            }
             out
         })
+    }
+
+    /// The last datagram given to peer `idx` is its own, or nobody else's: if
+    /// it did not open there, count that against the peer's step clock.
+    fn count_failed_open(&mut self, idx: usize, now_ms: u64) {
+        let PeerSessionState::Established(epochs) = &mut self.peers[idx].state else {
+            return;
+        };
+        epochs.count_failed_open(now_ms);
+        if epochs.take_desync_rekey() {
+            self.rekey_desynced(idx);
+        }
+    }
+
+    /// Whether `dg` is data whose header names a session of peer `idx`'s.
+    fn is_data_of(&self, idx: usize, dg: &[u8]) -> bool {
+        match &self.peers[idx].state {
+            PeerSessionState::Established(epochs) if dg[0] != PacketType::Control as u8 => {
+                epochs.may_open(dg)
+            }
+            _ => false,
+        }
     }
 
     #[expect(
@@ -636,7 +630,7 @@ impl PeerManager {
         plaintext: &[u8],
         now_ms: u64,
     ) -> DispatchOut<'_> {
-        self.dispatch_opened(idx, src, |epochs, tun_buf| {
+        self.dispatch_opened(idx, src, now_ms, |epochs, tun_buf| {
             epochs.inbound_preopened_single_symbol_into(
                 epoch, counter, class, plaintext, now_ms, tun_buf,
             )
@@ -658,11 +652,11 @@ impl PeerManager {
             crate::epoch::EpochSet::from_owned_into(out, tun_buf)
         };
         if self.obf_key.is_none() {
-            return self.dispatch_opened(idx, msg.src, open);
+            return self.dispatch_opened(idx, msg.src, now_ms, open);
         }
         // What a shared control packet makes this shard send (a repair, say)
         // is wrapped like every other egress datagram.
-        let (tun, tun_batch, udp) = own_dispatch(self.dispatch_opened(idx, msg.src, open));
+        let (tun, tun_batch, udp) = own_dispatch(self.dispatch_opened(idx, msg.src, now_ms, open));
         self.finish_wrapped(tun, tun_batch, udp, now_ms)
     }
 
@@ -720,13 +714,16 @@ impl PeerManager {
     }
 
     /// Run `open` on peer `idx`'s epochs and re-map its `EpochInboundInto` into a
-    /// `DispatchOut`.
+    /// `DispatchOut`. A datagram that did not authenticate (`self.opened`) is
+    /// not counted as dropped: another peer may take it.
     fn dispatch_opened(
         &mut self,
         idx: usize,
         src: SocketAddr,
+        now_ms: u64,
         open: impl FnOnce(&mut crate::epoch::EpochSet, &mut Vec<u8>) -> crate::epoch::EpochInboundInto,
     ) -> DispatchOut<'_> {
+        self.egress_peer = Some(idx);
         let PeerSessionState::Established(epochs) = &mut self.peers[idx].state else {
             return DispatchOut::None;
         };
@@ -742,6 +739,9 @@ impl PeerManager {
         let prev_epoch = epochs.epoch();
         let opened = open(epochs, &mut self.tun_scratch);
         let desync = epochs.take_desync_rekey();
+        let heard = epochs.take_control_heard();
+        let data = epochs.take_data_heard();
+        self.opened = heard.is_some() || data;
         let promoted_epoch = if epochs.epoch() != prev_epoch {
             let ep = epochs.epoch();
             let obf = epochs.current_obf_key();
@@ -771,13 +771,17 @@ impl PeerManager {
             self.note_rekey();
             self.metrics.set_current_epoch(ep);
         }
-        if !matches!(opened, crate::epoch::EpochInboundInto::None) {
-            // Authenticated + non-replayed (M2 roaming) — safe to roam.
-            self.relearn_endpoint(idx, src);
+        if let Some(heard) = heard {
+            self.heard_from(idx, src, heard.path_ack, now_ms);
+        }
+        if data {
+            self.heard_data(idx, src, now_ms);
         }
         match opened {
             crate::epoch::EpochInboundInto::None => {
-                self.metrics.record_drop(1);
+                if self.opened {
+                    self.metrics.record_drop(1);
+                }
                 DispatchOut::None
             }
             crate::epoch::EpochInboundInto::TunInBuf => {
@@ -845,21 +849,35 @@ impl PeerManager {
         }
     }
 
+    /// The Established peer last found at `src` by trying sessions.
+    pub(super) fn trial_hint(&self, src: SocketAddr) -> Option<usize> {
+        self.trials.last_at(src).filter(|&i| {
+            let state = self.peers.get(i).map(|p| &p.state);
+            matches!(state, Some(PeerSessionState::Established(_)))
+        })
+    }
+
     pub(super) fn handle_data_or_control(
         &mut self,
         src: SocketAddr,
         dg: &[u8],
         now_ms: u64,
     ) -> DispatchOut<'_> {
+        let mut tried = None;
         if let Some(idx) = self.route_data(src, dg) {
-            // Real Data ingress for this peer (3b Task 4): only the `Data`
-            // ptype counts as activity, not `Control` (the loss-feedback
-            // packet also routes through here).
-            if dg[0] == PacketType::Data as u8 || dg[0] == PacketType::SteeredData as u8 {
-                self.peers[idx].last_activity_ms = now_ms;
-                self.wake_peer(idx);
+            let shape = Shape::of(&self.dispatch_established(idx, src, dg, now_ms));
+            if self.opened {
+                return self.shaped(shape);
             }
-            return self.dispatch_established(idx, src, dg, now_ms);
+            if self.is_data_of(idx, dg) {
+                // A copy or a corrupted packet: no other session opens it.
+                self.metrics.record_drop(1);
+                return DispatchOut::None;
+            }
+            // Not from the peer known there. Another one may have the address
+            // now (a NAT gave it away), or a forged handshake put the known
+            // one there.
+            tried = Some(idx);
         }
         // The address and tag do not name one peer (it roamed, or shares the
         // address) — try every Established peer's codec once each, those at
@@ -876,20 +894,30 @@ impl PeerManager {
         // self`. Cloning decouples each attempt from any borrow so the loop
         // itself is unremarkable; the final hit (if any) is copied once into
         // `self.tun_scratch`/`self.egress` and returned borrowed from there.
-        let at_src: Vec<usize> = self.all_established_at(src).collect();
-        let others: Vec<usize> = self
-            .peers
-            .iter()
-            .enumerate()
-            .filter(|(_, p)| matches!(p.state, PeerSessionState::Established(_)))
-            .map(|(i, _)| i)
-            .filter(|i| !at_src.contains(i))
-            .collect();
-        for idx in at_src.into_iter().chain(others) {
-            let (hit, rec_diff, burst_diff, promoted_epoch) = {
+        let mut known: Vec<usize> = self.all_established_at(src).collect();
+        if let Some(i) = self.trial_hint(src).filter(|i| !known.contains(i)) {
+            known.push(i);
+        }
+        // Anyone can make us search, so that is budgeted.
+        let share = self.trials.begin(src, now_ms);
+        let others =
+            (0..if share.is_some() { self.peers.len() } else { 0 }).filter(|i| !known.contains(i));
+        for (n, idx) in known.iter().copied().chain(others).enumerate() {
+            if tried == Some(idx)
+                || !matches!(self.peers[idx].state, PeerSessionState::Established(_))
+            {
+                continue;
+            }
+            if let Some(share) = share.filter(|_| n >= known.len()) {
+                self.trials.charge(share, trial::cost(dg));
+            }
+            let (hit, heard, data, rec_diff, burst_diff, promoted_epoch) = {
                 let PeerSessionState::Established(epochs) = &mut self.peers[idx].state else {
                     continue;
                 };
+                if !epochs.may_open(dg) {
+                    continue;
+                }
                 let prev_rec = epochs.fec_recovered_count();
                 let prev_burst = epochs.fec_unrecoverable_count();
                 let prev_epoch = epochs.epoch();
@@ -917,7 +945,14 @@ impl PeerManager {
                         Some((None, Some(batch), dgs))
                     }
                 };
-                (h, rec_diff, burst_diff, promoted_epoch)
+                (
+                    h,
+                    epochs.take_control_heard(),
+                    epochs.take_data_heard(),
+                    rec_diff,
+                    burst_diff,
+                    promoted_epoch,
+                )
             };
             self.share_with_shards(idx, src, promoted_epoch.is_some());
             if let Some((ep, obf)) = promoted_epoch {
@@ -931,14 +966,30 @@ impl PeerManager {
             if burst_diff > 0 {
                 self.metrics.record_fec_burst_drop(burst_diff);
             }
-            let Some((mut tun, mut tun_batch, udp)) = hit else {
-                continue;
-            };
-            // Only data and control packets open.
-            if dg[0] != PacketType::Control as u8 {
-                self.peers[idx].last_activity_ms = now_ms;
-                self.wake_peer(idx);
+            if heard.is_some() || data {
+                self.trials.found(src, idx);
             }
+            if dg[0] != PacketType::Control as u8 {
+                self.count_failed_open(idx, now_ms);
+            }
+            if data {
+                self.heard_data(idx, src, now_ms);
+            }
+            if let Some(heard) = heard {
+                self.heard_from(idx, src, heard.path_ack, now_ms);
+                if hit.is_none() {
+                    // It was this peer's, and asks for nothing.
+                    return DispatchOut::None;
+                }
+            }
+            let Some((mut tun, mut tun_batch, udp)) = hit else {
+                if dg[0] == PacketType::Control as u8 {
+                    continue;
+                }
+                // Data names its session: no other one opens it.
+                break;
+            };
+            self.egress_peer = Some(idx);
             if let Some(ref t) = tun {
                 if !self.verify_ingress_ip(idx, t) {
                     self.metrics.record_drop(1);
@@ -964,8 +1015,6 @@ impl PeerManager {
                 self.peers[idx].rx_packets += b.len() as u64;
                 self.metrics.record_rx(total_bytes, b.len() as u64);
             }
-            // Authenticated + non-replayed (M2 roaming) — safe to roam.
-            self.relearn_endpoint(idx, src);
             // `udp` already carries each datagram's real `dst`/`fate` (see
             // `EpochInbound`); no reconstruction from `self.peers[idx].endpoint`
             // needed (that placeholder is wrong for relay-established peers).
@@ -995,8 +1044,28 @@ impl PeerManager {
                 (None, None, true) => DispatchOut::None,
             };
         }
+        // Everyone was asked, and it is nobody else's: if the one peer known
+        // at `src` sent it, our step clocks may be out of line. Several peers
+        // there: no telling whose it is, and their data tells for itself.
+        if let Some(idx) = tried.filter(|_| share.is_some()) {
+            self.count_failed_open(idx, now_ms);
+        }
         self.metrics.record_drop(1);
         DispatchOut::None
+    }
+
+    /// The [`DispatchOut`] of kind `shape` over what the last dispatch left.
+    fn shaped(&self, shape: Shape) -> DispatchOut<'_> {
+        match shape {
+            Shape::None => DispatchOut::None,
+            Shape::Tun => DispatchOut::Tun(&self.tun_scratch),
+            Shape::Udp => DispatchOut::Udp(&self.egress),
+            Shape::Both => DispatchOut::Both(&self.tun_scratch, &self.egress),
+            Shape::TunBatch => DispatchOut::TunBatch(&self.tun_batch_scratch),
+            Shape::TunBatchThenUdp => {
+                DispatchOut::TunBatchThenUdp(&self.tun_batch_scratch, &self.egress)
+            }
+        }
     }
 }
 
@@ -1150,47 +1219,17 @@ mod tests {
     }
 
     #[test]
-    fn dispatch_established_relearns_endpoint_directly() {
-        // The `route_data` address-match path always calls
-        // `dispatch_established` with `src == endpoint` (by construction of
-        // the match), so `on_udp` alone can never exercise
-        // `dispatch_established`'s own relearn call with a DIFFERING `src` —
-        // real masked traffic that roams is only ever caught by the fallback
-        // loop (see `authenticated_data_from_new_src_roams_endpoint`'s
-        // comment). This test calls `dispatch_established` directly (it's a
-        // private inherent method, reachable from `mod tests`) with a src
-        // that differs from the learned endpoint, proving that authenticated-
-        // decrypt site's own relearn call (added per the brief as
-        // defense-in-depth for a future/hand-built `by_tag` hit) is wired
-        // correctly, independent of which routing path reaches it.
-        let (mut pm_i, mut pm_r, old_ep) = established_pair_for_roaming();
-        let dg = pm_i.on_tun(&dummy_tun_pkt(), 0).to_vec()[0].bytes.clone();
-        let new_src: SocketAddr = "198.51.100.7:5000".parse().unwrap();
-        assert_ne!(new_src, old_ep);
-
-        let out_is_none = matches!(
-            pm_r.dispatch_established(0, new_src, &dg, 1_000),
-            DispatchOut::None
-        );
-        assert!(!out_is_none, "a genuine Data datagram must authenticate");
-        let expected = SocketAddr::new(new_src.ip(), old_ep.port());
-        assert_eq!(
-            pm_r.peers[0].endpoint,
-            Some(expected),
-            "dispatch_established's own relearn call must update IP while preserving port"
-        );
-    }
-
-    #[test]
     fn relay_peer_endpoint_does_not_roam() {
         // A relay-established peer (`established_relay_pm`: `relay = true`,
         // `endpoint` is whatever placeholder the config left it as).
-        // `relearn_endpoint` must be a no-op regardless of `src`.
+        // Hearing it from elsewhere asks nothing and moves nothing.
         let (mut pm, _local, _peer_kp, _old_tag) = established_relay_pm(100);
         assert!(pm.peers[0].relay);
         let placeholder = pm.peers[0].endpoint;
 
-        pm.relearn_endpoint(0, "198.51.100.9:7000".parse().unwrap());
+        pm.heard_from(0, "198.51.100.9:7000".parse().unwrap(), None, 0);
+        assert!(!pm.peers[0].roam.pending());
+        pm.move_endpoint(0, "198.51.100.9:7000".parse().unwrap());
 
         assert_eq!(
             pm.peers[0].endpoint, placeholder,
@@ -1213,35 +1252,6 @@ mod tests {
             Some(old_ep),
             "endpoint must preserve the configured/learned base port when only src port changes"
         );
-    }
-
-    #[test]
-    fn test_relearn_endpoint_preserves_port_on_ip_roam() {
-        let (_pm_i, mut pm_r, old_ep) = established_pair_for_roaming();
-
-        // 1. Same IP, different port -> port preserved
-        let diff_port = SocketAddr::new(old_ep.ip(), old_ep.port() + 100);
-        pm_r.relearn_endpoint(0, diff_port);
-        assert_eq!(pm_r.peers[0].endpoint, Some(old_ep));
-
-        // 2. Different IP and different port -> IP updated, old base port preserved
-        let diff_ip: SocketAddr = "198.51.100.77:33333".parse().unwrap();
-        assert_ne!(diff_ip.port(), old_ep.port());
-        pm_r.relearn_endpoint(0, diff_ip);
-        let expected = SocketAddr::new(diff_ip.ip(), old_ep.port());
-        assert_eq!(pm_r.peers[0].endpoint, Some(expected));
-
-        // 3. Peer with endpoint None -> sets endpoint to src
-        pm_r.peers[0].endpoint = None;
-        let fresh_src: SocketAddr = "203.0.113.5:12345".parse().unwrap();
-        pm_r.relearn_endpoint(0, fresh_src);
-        assert_eq!(pm_r.peers[0].endpoint, Some(fresh_src));
-
-        // 4. Relay peer -> ignored
-        let (mut pm_relay, _, _, _) = established_relay_pm(100);
-        let relay_ep = pm_relay.peers[0].endpoint;
-        pm_relay.relearn_endpoint(0, "198.51.100.99:9999".parse().unwrap());
-        assert_eq!(pm_relay.peers[0].endpoint, relay_ep);
     }
 
     fn make_ipv4_packet(src: Ipv4Addr, dst: Ipv4Addr) -> Vec<u8> {

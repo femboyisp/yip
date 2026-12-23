@@ -494,6 +494,7 @@ impl PeerManager {
                     bytes: resp_pkt,
                     df_clear: true,
                 });
+                self.egress_peer = Some(idx);
                 let pending = std::mem::take(&mut self.peers[idx].pending_tun);
                 for inner in &pending {
                     self.peers[idx].tx_bytes += inner.len() as u64;
@@ -607,6 +608,7 @@ impl PeerManager {
                     Some(now_ms.saturating_sub(handshaking.last_sent_ms) as u32);
 
                 self.egress.clear();
+                self.egress_peer = Some(idx);
                 let pending = std::mem::take(&mut self.peers[idx].pending_tun);
                 for inner in &pending {
                     self.peers[idx].tx_bytes += inner.len() as u64;

@@ -632,7 +632,13 @@ pub enum ShardMsg {
     /// Another shard found the step clock of epoch `conn_tag` out of line
     /// with the peer's: shard 0 rekeys.
     ForceRekey { peer_pk: [u8; 32], conn_tag: u64 },
-    /// Another shard saw the peer arrive, authenticated, from a new address.
+    /// A worker got the peer's data from `addr`, which is not where its
+    /// traffic goes: shard 0 may ask whether the peer is there.
+    DataFrom {
+        peer_pk: [u8; 32],
+        addr: std::net::SocketAddr,
+    },
+    /// Shard 0 moved the peer's traffic to `addr`, which it answered from.
     PeerRoamed {
         peer_pk: [u8; 32],
         addr: std::net::SocketAddr,
@@ -958,16 +964,18 @@ pub fn reset_shutdown() {
 #[inline]
 /// Send what `manager` has for the other shards to each of them.
 ///
-/// A `RelayVia` that a full worker queue drops is handed back to `manager`
-/// ([`PeerManager::relay_via_lost`](crate::peer_manager::PeerManager::relay_via_lost)),
+/// A `RelayVia` or `PeerRoamed` that a full worker queue drops is handed back
+/// to `manager` ([`PeerManager::relay_via_lost`](crate::peer_manager::PeerManager::relay_via_lost),
+/// [`PeerManager::roam_lost`](crate::peer_manager::PeerManager::roam_lost)),
 /// so the next tick announces it again instead of leaving that worker
 /// sending to the old relay.
 pub(crate) fn share_with_shards<const CAP: usize>(
     manager: &mut crate::peer_manager::PeerManager,
     tx_channels: &[Option<yip_io::spsc::SpscProducer<OutboundPacket, CAP>>],
 ) {
-    // Allocates only when a `RelayVia` is dropped.
+    // Allocate only when a message is dropped.
     let mut lost: Vec<[u8; 32]> = Vec::new();
+    let mut lost_roams: Vec<[u8; 32]> = Vec::new();
     for msg in manager.drain_shard_msgs() {
         let mut delivered = true;
         for tx in tx_channels.iter().flatten() {
@@ -976,6 +984,12 @@ pub(crate) fn share_with_shards<const CAP: usize>(
         if let (false, ShardMsg::RelayVia { peer_pk, .. }) = (delivered, &msg) {
             lost.push(*peer_pk);
         }
+        if let (false, ShardMsg::PeerRoamed { peer_pk, .. }) = (delivered, &msg) {
+            lost_roams.push(*peer_pk);
+        }
+    }
+    for peer_pk in lost_roams {
+        manager.roam_lost(&peer_pk);
     }
     for peer_pk in lost {
         manager.relay_via_lost(&peer_pk);
@@ -1849,6 +1863,9 @@ pub fn run_sharded(config: Config, num_shards: usize) -> io::Result<()> {
                                     }
                                     ShardMsg::PeerRoamed { peer_pk, addr } => {
                                         manager.follow_roam(peer_pk, *addr);
+                                    }
+                                    ShardMsg::DataFrom { peer_pk, addr } => {
+                                        manager.data_from(peer_pk, *addr, cached_now_ms);
                                     }
                                     ShardMsg::EpochConfirmed { peer_pk, conn_tag } => {
                                         manager.confirm_shard_epoch(

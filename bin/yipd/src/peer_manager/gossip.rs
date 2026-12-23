@@ -118,6 +118,7 @@ impl PeerManager {
         let relay = self.peers[peer_idx].relay;
         let peer_ep = self.peers[peer_idx].endpoint;
         self.egress.clear();
+        self.egress_peer = Some(peer_idx);
         let target_bucket = self.control_bucket();
         for reply in replies.iter().take(MAX_GOSSIP_REPLIES) {
             let bytes = {
@@ -163,6 +164,7 @@ impl PeerManager {
         let candidates: Vec<usize> = self.all_established_at(src).collect();
         for idx in candidates {
             if let Some((inner_type, payload)) = self.open_encrypted_control(idx, dg, now_ms) {
+                self.heard_from(idx, src, None, now_ms);
                 return self.on_opened_control(idx, inner_type, &payload, now_ms, false);
             }
         }
@@ -215,6 +217,7 @@ impl PeerManager {
         // flag.)
         let relay = self.peers[peer_idx].relay;
         self.egress.clear();
+        self.egress_peer = Some(peer_idx);
         let target_bucket = self.control_bucket();
         for reply in replies.iter().take(MAX_GOSSIP_REPLIES) {
             let bytes = {
@@ -310,6 +313,7 @@ impl PeerManager {
                         None => continue,
                     }
                 };
+                let start = self.tick_egress.len();
                 if relay {
                     if let Some(mut d) = self.relay_wrap(peer_idx, bytes) {
                         d.df_clear = true;
@@ -323,6 +327,7 @@ impl PeerManager {
                         df_clear: true,
                     });
                 }
+                self.claim_tick_egress(start, peer_idx);
             }
         }
 
@@ -1410,7 +1415,7 @@ mod tests {
         assert!(matches!(b.on_udp(ep_a, &sealed(), 1), DispatchOut::Udp(_)));
 
         let new = SocketAddr::new("198.51.100.7".parse().unwrap(), ep_a.port());
-        b.relearn_endpoint(0, new);
+        b.move_endpoint(0, new);
         let DispatchOut::Udp(replies) = b.on_udp(new, &sealed(), 2) else {
             panic!("gossip from the peer's new address was dropped");
         };

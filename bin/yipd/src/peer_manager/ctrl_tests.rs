@@ -792,7 +792,7 @@ fn a_learned_roam_re_pins_the_exit_peer() {
         if followed {
             pm.follow_roam(&b, src);
         } else {
-            pm.relearn_endpoint(idx, src);
+            pm.move_endpoint(idx, src);
         }
         pm.poll_ctrl_sync();
         assert!(pm.ctrl_desired_routes().contains(&Route::Bypass(new)));
@@ -823,7 +823,7 @@ fn repeated_roams_of_one_peer_are_re_pinned_together() {
         pm.ctrl_desired_routes()
             .contains(&Route::Bypass(ip.parse().unwrap()))
     };
-    pm.relearn_endpoint(idx, "203.0.113.5:443".parse().unwrap());
+    pm.move_endpoint(idx, "203.0.113.5:443".parse().unwrap());
     pm.poll_ctrl_sync();
     assert!(pinned(&pm, "203.0.113.5"), "the first roam acts at once");
 
@@ -831,7 +831,7 @@ fn repeated_roams_of_one_peer_are_re_pinned_together() {
     let last = Instant::now() + Duration::from_secs(60);
     pm.peers[idx].last_roam_repin = Some(last);
     for ip in ["203.0.113.6:443", "203.0.113.7:443"] {
-        pm.relearn_endpoint(idx, ip.parse().unwrap());
+        pm.move_endpoint(idx, ip.parse().unwrap());
         pm.poll_ctrl_sync();
     }
     assert!(pinned(&pm, "203.0.113.5"), "held back");

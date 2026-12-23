@@ -111,7 +111,9 @@ mod handshake;
 mod obf;
 mod rekey;
 mod relay;
+mod roam;
 mod routing;
+mod trial;
 
 pub use cert_renewal::RENEWAL_TIMEOUT;
 
@@ -405,14 +407,16 @@ struct Peer {
     /// too. That path can never redirect egress to an attacker (`relay_wrap`
     /// addresses the peer's fixed registered node), only downgrade the path.
     relay: bool,
-    /// The `endpoint` last set by a handshake, the directory or the
-    /// configuration. While `endpoint` differs, it came from a roam: the new
-    /// IP with the port the peer had before, so another peer behind the same
-    /// NAT may own that address ([`has_roamed`](Self::has_roamed)).
+    /// The `endpoint` last set by a handshake, the directory, the
+    /// configuration or an answered challenge ([`roam`]). `None` once another
+    /// peer answered from `endpoint`, which this one has then left
+    /// ([`has_roamed`](Self::has_roamed)).
     confirmed_endpoint: Option<SocketAddr>,
     /// When a roam of this peer last had the exit routes re-pinned at once
     /// ([`ROAM_REPIN_GAP`]).
     last_roam_repin: Option<std::time::Instant>,
+    /// New addresses this peer was heard from and is being asked about.
+    roam: roam::RoamState,
     /// When we last emitted a `lookup` for this peer (debounces `NeedLookup`);
     /// `None` until the first lookup is sent.
     last_lookup_ms: Option<u64>,
@@ -585,6 +589,16 @@ pub struct PeerManager {
     egress: Vec<EgressDatagram>,
     /// Reused scratch for `tick`'s return value.
     tick_egress: Vec<EgressDatagram>,
+    /// The peer each datagram in `tick_egress` is for, where one is known
+    /// ([`claim_tick_egress`](Self::claim_tick_egress)).
+    tick_owners: Vec<Option<usize>>,
+    /// The peer that what one `on_udp` or `on_tun` call sends is for, set
+    /// where it is produced. Its keys wrap it: several peers can share an
+    /// address, so the address does not tell whose keys to use.
+    egress_peer: Option<usize>,
+    /// Whether the last datagram given to one peer's session authenticated
+    /// there, whatever came of it: a symbol may complete no packet yet.
+    opened: bool,
     obf_scratch: Vec<u8>,
     /// Reused scratch for a `Tun`/`Both` outcome reached via the
     /// address-unmatched fallback in `handle_data_or_control`. That path
@@ -631,6 +645,8 @@ pub struct PeerManager {
     /// sources (see `obf::ROAM_TRIAL_KEYS_PER_SEC`).
     roam_window_start_ms: u64,
     roam_keys_tried: u32,
+    /// The same without obfuscation.
+    trials: trial::Trials,
     /// Fast userspace PRNG for junk-datagram sizing/content (3b) — see
     /// [`PeerManager::build_junk`]. Seeded once from the OS RNG; never used
     /// for any security decision (junk bytes are keystream-masked by
@@ -889,8 +905,8 @@ const JUNK_BURST_MAX: u64 = 12;
 const DEFAULT_DATA_SYMBOL_SIZE: u16 = 1200;
 
 impl Peer {
-    /// Whether `endpoint` is where the peer roamed to, not yet confirmed by a
-    /// handshake (see `confirmed_endpoint`).
+    /// Whether the peer has left `endpoint` for an address we do not know
+    /// (see `confirmed_endpoint`).
     fn has_roamed(&self) -> bool {
         self.endpoint != self.confirmed_endpoint
     }
@@ -962,6 +978,7 @@ impl PeerManager {
                 relay: false,
                 confirmed_endpoint: p.endpoint,
                 last_roam_repin: None,
+                roam: roam::RoamState::default(),
                 last_lookup_ms: None,
                 relay_track: relay::RelayTrack::default(),
                 session_obf_key: None,
@@ -1028,12 +1045,16 @@ impl PeerManager {
             reg_seq: now_wall_clock_ms(),
             egress: Vec::new(),
             tick_egress: Vec::new(),
+            tick_owners: Vec::new(),
+            egress_peer: None,
+            opened: false,
             obf_scratch: Vec::new(),
             tun_scratch: Vec::new(),
             tun_batch_scratch: Vec::new(),
             obf_key: None,
             roam_window_start_ms: 0,
             roam_keys_tried: 0,
+            trials: trial::Trials::default(),
             junk_rng: yip_obf::XorShift64::from_getrandom(),
             cover_traffic_ms: None,
             traffic_defense: TrafficDefenseConfig::default(),
@@ -1231,6 +1252,7 @@ impl PeerManager {
             relay: false,
             confirmed_endpoint: None,
             last_roam_repin: None,
+            roam: roam::RoamState::default(),
             last_lookup_ms: None,
             relay_track: relay::RelayTrack::default(),
             session_obf_key: None,
@@ -3464,6 +3486,7 @@ impl PeerManager {
             relay: false,
             confirmed_endpoint: None,
             last_roam_repin: None,
+            roam: roam::RoamState::default(),
             last_lookup_ms: None,
             relay_track: relay::RelayTrack::default(),
             session_obf_key: None,
@@ -4392,17 +4415,23 @@ impl PeerManager {
         let mut fresh = std::mem::take(&mut self.tun_egress_scratch);
         fresh.clear();
         for idx in 0..self.peers.len() {
-            let start = fresh.len();
             if let PeerSessionState::Established(epochs) = &mut self.peers[idx].state {
                 epochs.current_mut().finish_tun(now_ms, &mut fresh);
             }
-            self.metrics.record_fec_tx((fresh.len() - start) as u64);
+            if fresh.is_empty() {
+                continue;
+            }
+            self.metrics.record_fec_tx(fresh.len() as u64);
             if self.peers[idx].relay {
-                for dg in fresh.split_off(start) {
+                for dg in std::mem::take(&mut fresh) {
                     fresh.extend(self.relay_wrap(idx, dg.bytes));
                 }
             }
+            self.egress_peer = Some(idx);
+            self.wrap_tun_egress(&mut fresh, now_ms);
+            out.append(&mut fresh);
         }
+        // Jittered packets that are due go out even with nothing new.
         self.wrap_tun_egress(&mut fresh, now_ms);
         out.append(&mut fresh);
         self.tun_egress_scratch = fresh;
@@ -4433,7 +4462,9 @@ impl PeerManager {
         let _ = self.tick_dispatch(now_ms);
         if self.obf_key.is_some() {
             let mut tick_egress = std::mem::take(&mut self.tick_egress);
-            self.obf_egress(&mut tick_egress);
+            let owners = std::mem::take(&mut self.tick_owners);
+            self.obf_egress_by(&mut tick_egress, |n| owners.get(n).copied().flatten());
+            self.tick_owners = owners;
             if !self.scheduled_egress.is_empty() {
                 self.drain_scheduled_egress(now_ms, &mut tick_egress);
             }
@@ -4462,6 +4493,7 @@ impl PeerManager {
         batch.clear();
     }
     fn on_udp_dispatch(&mut self, src: SocketAddr, dg: &[u8], now_ms: u64) -> DispatchOut<'_> {
+        self.egress_peer = None;
         if dg.is_empty() {
             self.metrics.record_drop(1);
             return DispatchOut::None;
@@ -4547,7 +4579,7 @@ impl PeerManager {
                                 df_clear: false,
                             });
                         } else {
-                            let key = self.obf_key_for_egress(dst, yip_obf::JUNK_TYPE);
+                            let key = self.obf_key_for_egress(Some(idx), dst, yip_obf::JUNK_TYPE);
                             if let Some(k) = key {
                                 if let Some(masked) =
                                     yip_obf::obfuscate(&k, yip_obf::JUNK_TYPE, &junk[1..], 0)
@@ -4580,7 +4612,7 @@ impl PeerManager {
                             delayed.push(dg);
                         }
                         if self.obf_key.is_some() {
-                            self.obf_egress(&mut delayed);
+                            self.obf_egress_by(&mut delayed, |_| Some(idx));
                         }
                         for dg in delayed {
                             self.queue_scheduled_egress(dg, deliver_after_ms, out);
@@ -4593,6 +4625,7 @@ impl PeerManager {
     }
 
     fn on_tun_dispatch_into(&mut self, inner: &[u8], now_ms: u64, out: &mut Vec<EgressDatagram>) {
+        self.egress_peer = None;
         // #392: the host's link-scoped traffic (router solicitations, MLD,
         // mDNS, link-local unicast) is for this link only. Tunneling it would
         // keep every session active and leak host names to peers. L2 mode
@@ -4667,6 +4700,8 @@ impl PeerManager {
                 }
             }
         };
+
+        self.egress_peer = Some(idx);
 
         // Each branch below is a syntactically separate `match`/`if`, rather
         // than one `match` with arms that need different sibling `Peer`
@@ -4821,6 +4856,12 @@ impl PeerManager {
         found(false)
             .chain(found(true))
             .take(MAX_PEERS_TRIED_AT_ADDR)
+    }
+
+    /// Record that what `tick_egress` holds from `start` on is for peer `i`.
+    fn claim_tick_egress(&mut self, start: usize, i: usize) {
+        self.tick_owners.resize(start, None);
+        self.tick_owners.resize(self.tick_egress.len(), Some(i));
     }
 
     fn is_established_at(&self, i: usize, src: SocketAddr) -> bool {
@@ -5005,13 +5046,24 @@ impl PeerManager {
                     || epochs.rekey.is_some()
                     || epochs.force_rekey
                     || epochs.previous.is_some()
+                    || self.peers[i].roam.pending()
                     || epochs.current().is_active(now_ms))
             }
             _ => false,
         };
+        // Not later than the next keepalive: visits a second apart would undo
+        // its random timing. One due now goes out in this visit.
+        let keepalive_at = match &self.peers[i].state {
+            PeerSessionState::Established(epochs) => epochs.current().keepalive_at(),
+            _ => u64::MAX,
+        };
         if let Some(t) = self.idle_until_ms.get_mut(i) {
             *t = if idle {
-                now_ms.saturating_add(IDLE_PEER_TICK_MS)
+                let next = now_ms.saturating_add(IDLE_PEER_TICK_MS);
+                match keepalive_at > now_ms {
+                    true => next.min(keepalive_at),
+                    false => next,
+                }
             } else {
                 0
             };
@@ -5047,6 +5099,7 @@ impl PeerManager {
 
     fn tick_dispatch(&mut self, now_ms: u64) -> Option<&[EgressDatagram]> {
         self.tick_egress.clear();
+        self.tick_owners.clear();
         self.last_tick_ms = now_ms;
         let frag_len = handshake_frag_len_for(self.max_egress_len);
 
@@ -5061,6 +5114,7 @@ impl PeerManager {
                     continue;
                 }
                 let relay = self.peers[i].relay;
+                let start = self.tick_egress.len();
                 let old_state = std::mem::replace(&mut self.peers[i].state, PeerSessionState::Idle);
                 let new_state = match old_state {
                     PeerSessionState::Established(mut epochs) => {
@@ -5101,6 +5155,7 @@ impl PeerManager {
                     other => other,
                 };
                 self.peers[i].state = new_state;
+                self.claim_tick_egress(start, i);
             }
             return if self.tick_egress.is_empty() {
                 None
@@ -5236,6 +5291,8 @@ impl PeerManager {
             if !self.peer_tick_due(i, now_ms) {
                 continue;
             }
+            let start = self.tick_egress.len();
+            self.tick_roam(i, now_ms);
             let relay = self.peers[i].relay;
             let old_state = std::mem::replace(&mut self.peers[i].state, PeerSessionState::Idle);
             let new_state = match old_state {
@@ -5329,6 +5386,7 @@ impl PeerManager {
                 other => other,
             };
             self.peers[i].state = new_state;
+            self.claim_tick_egress(start, i);
         }
 
         // ── proactive path advancement ────────────────────────────────────
@@ -5413,6 +5471,7 @@ impl PeerManager {
                     .unwrap_or(1)
                 };
 
+                let start = self.tick_egress.len();
                 for _ in 0..burst_count {
                     if valid_count == 0 {
                         let bytes = self.build_junk();
@@ -5436,6 +5495,7 @@ impl PeerManager {
                         });
                     }
                 }
+                self.claim_tick_egress(start, i);
                 self.peers[i].last_cover_ms = now_ms;
                 self.peers[i].next_cover_interval_ms = Some(jitter_ms(base_iv));
             }
@@ -5454,6 +5514,7 @@ impl PeerManager {
             let Some(mut engine) = self.peers[i].daita_engine.take() else {
                 continue;
             };
+            let start = self.tick_egress.len();
             let actions = engine.on_timer(now_instant);
             for act in actions {
                 match act {
@@ -5467,7 +5528,8 @@ impl PeerManager {
                                 df_clear: false,
                             });
                         } else {
-                            let key = self.obf_key_for_egress(endpoint, yip_obf::JUNK_TYPE);
+                            let key =
+                                self.obf_key_for_egress(Some(i), endpoint, yip_obf::JUNK_TYPE);
                             if let Some(k) = key {
                                 if let Some(masked) =
                                     yip_obf::obfuscate(&k, yip_obf::JUNK_TYPE, &junk[1..], 0)
@@ -5496,6 +5558,7 @@ impl PeerManager {
                 }
             }
             self.peers[i].daita_engine = Some(engine);
+            self.claim_tick_egress(start, i);
         }
 
         // ── #41 cert-liveness sweep: drop any Established mesh peer whose cert has
