@@ -9584,7 +9584,74 @@ fn peer_manager_dns_handle_exit_routes_sync_and_reload_mode() {
         allow_cidrs: Vec::new(),
         listen_addr: "127.0.0.1:0".parse().unwrap(),
     };
-    let handle = std::sync::Arc::new(DnsHandle::start(initial, DnsMode::None, "yip0"));
+    // Use a no-op OsDnsOps so this test never mutates host `/etc/resolv.conf`
+    // or `/run/yipd/dns-state.json`, even when `cargo test` runs as root.
+    struct NoopOsDnsOps;
+    impl crate::dns::os::OsDnsOps for NoopOsDnsOps {
+        fn command_exists(&self, _program: &str) -> bool {
+            false
+        }
+        fn run_command(
+            &self,
+            _program: &str,
+            _args: &[&str],
+            _stdin: Option<&str>,
+        ) -> std::io::Result<crate::dns::os::CmdOutput> {
+            Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "noop",
+            ))
+        }
+        fn read_link(&self, _path: &std::path::Path) -> std::io::Result<std::path::PathBuf> {
+            Err(std::io::Error::new(std::io::ErrorKind::NotFound, "noop"))
+        }
+        fn read_to_string(&self, _path: &std::path::Path) -> std::io::Result<String> {
+            Err(std::io::Error::new(std::io::ErrorKind::NotFound, "noop"))
+        }
+        fn file_mtime(&self, _path: &std::path::Path) -> std::io::Result<std::time::SystemTime> {
+            Err(std::io::Error::new(std::io::ErrorKind::NotFound, "noop"))
+        }
+        fn create_dir_0700(&self, _path: &std::path::Path) -> std::io::Result<()> {
+            Ok(())
+        }
+        fn write_file_0600(&self, _path: &std::path::Path, _content: &str) -> std::io::Result<()> {
+            Ok(())
+        }
+        fn write_atomic_with_fsync(
+            &self,
+            _target: &std::path::Path,
+            _content: &str,
+        ) -> std::io::Result<()> {
+            Ok(())
+        }
+        fn write_in_place_truncate(
+            &self,
+            _target: &std::path::Path,
+            _content: &str,
+        ) -> std::io::Result<()> {
+            Ok(())
+        }
+        fn remove_file(&self, _path: &std::path::Path) -> std::io::Result<()> {
+            Ok(())
+        }
+        fn path_exists(&self, _path: &std::path::Path) -> bool {
+            false
+        }
+    }
+    struct RemoveOnDrop(std::path::PathBuf);
+    impl Drop for RemoveOnDrop {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(&self.0);
+        }
+    }
+
+    let handle = std::sync::Arc::new(DnsHandle::start_with_ops(
+        initial,
+        DnsMode::None,
+        "yip0",
+        crate::dns::forward::DnsForwarder::new(),
+        std::sync::Arc::new(NoopOsDnsOps),
+    ));
     let local_rules = vec![SplitDnsRule {
         domain: "corp.example".to_owned(),
         upstreams: vec!["1.1.1.1:53".parse().unwrap()],
@@ -9612,6 +9679,7 @@ fn peer_manager_dns_handle_exit_routes_sync_and_reload_mode() {
             .unwrap()
             .as_nanos()
     ));
+    let _tmp_guard = RemoveOnDrop(tmp_path.clone());
     let base = format!(
         "local_private={}\nlocal_public={}\ndevice=yip0\nlisten=127.0.0.1:{}\n\
          [peer]\npublic_key={}\nendpoint=198.51.100.1:51820\n",
@@ -9630,7 +9698,6 @@ fn peer_manager_dns_handle_exit_routes_sync_and_reload_mode() {
     pm.exit_dns_warned = true;
     std::fs::write(&tmp_path, format!("{base}dns_mode=none\n")).unwrap();
     pm.reload_config(Some(tmp_path.to_str().unwrap())).unwrap();
-    let _ = std::fs::remove_file(&tmp_path);
     assert_eq!(pm.dns_mode, DnsMode::None);
     assert!(pm.exit_dns_warned);
 

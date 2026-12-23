@@ -447,10 +447,10 @@ mod tests {
             buf
         }
 
-        // Mock upstream UDP+TCP responder returning 203.0.113.7 for any query.
+        // Mock upstream UDP responder returning 203.0.113.7 for any query.
+        // (`DnsForwarder` sends upstream queries over UDP unless TC=1 triggers TCP retry.)
         let up_udp = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
         let up_addr = up_udp.local_addr().unwrap();
-        let up_tcp = TcpListener::bind(up_addr).await.unwrap();
         let up_udp_task = tokio::spawn({
             let up_udp = Arc::clone(&up_udp);
             async move {
@@ -478,43 +478,6 @@ mod tests {
                         };
                         let wire = encode_response(&resp, false);
                         let _ = up_udp.send_to(&wire, src).await;
-                    }
-                }
-            }
-        });
-        let up_tcp_task = tokio::spawn(async move {
-            while let Ok((mut s, _)) = up_tcp.accept().await {
-                let mut len_b = [0u8; 2];
-                if s.read_exact(&mut len_b).await.is_ok() {
-                    let len = u16::from_be_bytes(len_b) as usize;
-                    let mut msg = vec![0u8; len];
-                    if s.read_exact(&mut msg).await.is_ok() {
-                        if let Ok(q) = parse_query(&msg) {
-                            let resp = DnsResponse {
-                                id: q.id,
-                                rd: q.rd,
-                                ra: true,
-                                aa: false,
-                                rcode: Rcode::NoError,
-                                qname_raw: q.qname_raw,
-                                qtype: q.qtype,
-                                qclass: q.qclass,
-                                answers: vec![ResourceRecord {
-                                    name: "example.com".to_owned(),
-                                    ttl: 60,
-                                    rdata: RData::A(Ipv4Addr::new(203, 0, 113, 7)),
-                                }],
-                                authorities: Vec::new(),
-                                additionals: Vec::new(),
-                                edns_client_max: None,
-                                ede: None,
-                            };
-                            let wire = encode_response(&resp, true);
-                            let mut framed = Vec::with_capacity(2 + wire.len());
-                            framed.extend_from_slice(&(wire.len() as u16).to_be_bytes());
-                            framed.extend_from_slice(&wire);
-                            let _ = s.write_all(&framed).await;
-                        }
                     }
                 }
             }
@@ -656,6 +619,5 @@ mod tests {
         let _ = shut_tx2.send(());
         let _ = tcp_srv.await;
         up_udp_task.abort();
-        up_tcp_task.abort();
     }
 }
