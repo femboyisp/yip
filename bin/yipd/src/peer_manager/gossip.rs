@@ -1370,4 +1370,33 @@ mod tests {
             "plaintext gossip must be dropped when allow_plaintext_gossip is false"
         );
     }
+
+    /// Sealed gossip is accepted only from an Established peer's address, so
+    /// it must follow the peer when it roams.
+    #[test]
+    fn a_roamed_peers_sealed_gossip_is_answered() {
+        let ca = test_ca();
+        let (mut a, mut b, ep_a, _, _, kp_b) = established_pm_pair(u64::MAX);
+        let mut m = membership_for(&ca, kp_b.public);
+        let other = generate_keypair();
+        let other_ep: SocketAddr = "192.0.2.88:6000".parse().unwrap();
+        assert!(m.ingest_record(
+            mk_record(&ca, 201, other.public, vec![other_ep], 1),
+            now_secs()
+        ));
+        b.membership = Some(m);
+        let pull = GossipMsg::PullRequest(vec![yip_membership::node_id(&other.public)]);
+        let mut sealed = || {
+            let est = a.peers[0].state.as_established_mut().unwrap();
+            seal_gossip_reply(est, &pull, OBF_MTU_BUDGET).unwrap()
+        };
+        assert!(matches!(b.on_udp(ep_a, &sealed(), 1), DispatchOut::Udp(_)));
+
+        let new = SocketAddr::new("198.51.100.7".parse().unwrap(), ep_a.port());
+        b.relearn_endpoint(0, new);
+        let DispatchOut::Udp(replies) = b.on_udp(new, &sealed(), 2) else {
+            panic!("gossip from the peer's new address was dropped");
+        };
+        assert!(!replies.is_empty() && replies.iter().all(|d| d.dst == new));
+    }
 }

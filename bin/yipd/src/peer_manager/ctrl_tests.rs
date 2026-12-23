@@ -769,6 +769,74 @@ fn a_roaming_exit_peer_is_re_pinned_at_its_new_address() {
     assert!(!pm.ctrl_underlay_dirty);
 }
 
+/// The same through the roam paths: authenticated data from a new address on
+/// this shard, and a roam another shard saw.
+#[test]
+fn a_learned_roam_re_pins_the_exit_peer() {
+    let mut pm = plain_pm();
+    pm.set_ctrl_allow_exit(true);
+    pm.set_ctrl_sync(Some(offline_client(None)));
+    let b = generate_keypair().public;
+    pm.apply_netmap_delta(&delta(
+        true,
+        vec![ctrl_peer(b, Some("10.55.0.2/32"), &["0.0.0.0/0"])],
+        vec![],
+    ));
+    let idx = pm.index_of_pubkey(&b).unwrap();
+    let mut old: std::net::IpAddr = "192.0.2.10".parse().unwrap();
+    for (followed, new) in [(false, "203.0.113.5"), (true, "203.0.113.6")] {
+        let new: std::net::IpAddr = new.parse().unwrap();
+        pm.poll_ctrl_sync();
+        assert!(pm.ctrl_desired_routes().contains(&Route::Bypass(old)));
+        let src = std::net::SocketAddr::new(new, 443);
+        if followed {
+            pm.follow_roam(&b, src);
+        } else {
+            pm.relearn_endpoint(idx, src);
+        }
+        pm.poll_ctrl_sync();
+        assert!(pm.ctrl_desired_routes().contains(&Route::Bypass(new)));
+        assert!(!pm.ctrl_desired_routes().contains(&Route::Bypass(old)));
+        old = new;
+    }
+}
+
+/// A peer added at runtime with an endpoint is pinned outside an exit route
+/// like any other, with no controller change to trigger it.
+#[test]
+fn a_peer_added_at_runtime_is_pinned() {
+    let mut pm = plain_pm();
+    pm.set_ctrl_allow_exit(true);
+    pm.set_ctrl_sync(Some(offline_client(None)));
+    let b = generate_keypair().public;
+    pm.apply_netmap_delta(&delta(
+        true,
+        vec![ctrl_peer(b, Some("10.55.0.2/32"), &["0.0.0.0/0"])],
+        vec![],
+    ));
+    pm.poll_ctrl_sync(); // takes in the controller's own address
+    let added: std::net::SocketAddr = "203.0.113.7:443".parse().unwrap();
+    pm.add_peer(PeerConfig {
+        public_key: generate_keypair().public,
+        endpoint: Some(added),
+        alias: None,
+        kem: None,
+        pq_public_key: None,
+    })
+    .unwrap();
+    pm.poll_ctrl_sync();
+    assert!(pm
+        .ctrl_desired_routes()
+        .contains(&Route::Bypass(added.ip())));
+
+    let admitted: std::net::SocketAddr = "203.0.113.8:443".parse().unwrap();
+    pm.admit_member(generate_keypair().public, vec![admitted], 0);
+    pm.poll_ctrl_sync();
+    assert!(pm
+        .ctrl_desired_routes()
+        .contains(&Route::Bypass(admitted.ip())));
+}
+
 // ── #371: restarting from the sealed map while yip-ctrl is down ────────
 
 /// What `node` sends for `out`: a TUN write (if any) and its datagrams.

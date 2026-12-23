@@ -523,7 +523,9 @@ impl PeerManager {
     /// decision — does not touch any `DataPlane` state. See the module doc
     /// for why source-address matching is primary and the raw `dg[1..9]`
     /// `by_tag` hint is secondary. The address match is an index lookup
-    /// ([`established_at`](Self::established_at)), not a scan.
+    /// ([`established_at`](Self::established_at)), not a scan. A roamed
+    /// peer's address decides nothing (see [`Peer::roamed`]): the caller tries
+    /// each session, so a peer sharing the address is not shut out.
     pub(super) fn route_data(&self, src: SocketAddr, dg: &[u8]) -> Option<usize> {
         if dg.len() >= 9 && dg[0] == PacketType::Data as u8 {
             let tag_bytes: [u8; 8] = dg[1..9].try_into().expect("checked len >= 9 above");
@@ -534,7 +536,7 @@ impl PeerManager {
                 }
             }
         }
-        self.established_at(src)
+        self.established_at(src).filter(|&i| !self.peers[i].roamed)
     }
 
     /// WireGuard-style roaming: after a datagram has AUTHENTICATED and passed
@@ -575,24 +577,22 @@ impl PeerManager {
         if self.peers[idx].relay {
             return false;
         }
-        if let Some(ref mut ep) = self.peers[idx].endpoint {
-            if ep.ip() != src.ip() {
+        let old = self.peers[idx].endpoint;
+        let new_endpoint = match old {
+            Some(ep) if ep.ip() == src.ip() => return false,
+            Some(mut ep) => {
                 ep.set_ip(src.ip());
-                let new_endpoint = *ep;
-                if let PeerSessionState::Established(epochs) = &mut self.peers[idx].state {
-                    epochs.set_peer_addr(new_endpoint);
-                }
-                eprintln!("peer_manager: relearn_endpoint: peer {idx} roamed to {new_endpoint}");
-                return true;
+                eprintln!("peer_manager: relearn_endpoint: peer {idx} roamed to {ep}");
+                ep
             }
-            false
-        } else {
-            self.set_endpoint(idx, Some(src));
-            if let PeerSessionState::Established(epochs) = &mut self.peers[idx].state {
-                epochs.set_peer_addr(src);
-            }
-            true
+            None => src,
+        };
+        self.set_endpoint(idx, Some(new_endpoint));
+        self.peers[idx].roamed = old.is_some();
+        if let PeerSessionState::Established(epochs) = &mut self.peers[idx].state {
+            epochs.set_peer_addr(new_endpoint);
         }
+        true
     }
 
     /// Dispatch a `Data`/`Control` datagram to peer `idx`'s `EpochSet` (via

@@ -8820,3 +8820,170 @@ fn tick_sets_each_sessions_mtu_checks() {
     assert!(!bh && local, "relay: the local check only");
     assert_eq!(via, Some((mock_server(), relay::RELAY_SEND_OVERHEAD)));
 }
+
+/// What a roam must leave alone: the path state, the relay flag, the epoch
+/// and its tag.
+fn roam_invariants(pm: &PeerManager) -> impl PartialEq + std::fmt::Debug {
+    let p = &pm.peers[0];
+    let PeerSessionState::Established(epochs) = &p.state else {
+        panic!("the session must survive a roam");
+    };
+    (
+        p.path.stage(),
+        p.path_kind,
+        p.relay,
+        epochs.epoch(),
+        epochs.conn_tag(),
+    )
+}
+
+/// `pm`'s peer 0 is at `new`, and the endpoint index and the exit-route flag
+/// say so.
+fn assert_roamed(pm: &PeerManager, old: SocketAddr, new: SocketAddr) {
+    assert_eq!(pm.peers[0].endpoint, Some(new));
+    assert_eq!(pm.endpoint_index.get(&new), Some(&vec![0]));
+    assert!(!pm.endpoint_index.contains_key(&old), "stale index entry");
+    assert_eq!(pm.established_at(new), Some(0));
+    assert!(pm.ctrl_underlay_dirty, "exit routes must be re-pinned");
+}
+
+/// A roam learned from authenticated data moves the endpoint index with it
+/// and has the exit routes rebuilt; the session carries on both ways.
+#[test]
+fn a_roam_moves_the_endpoint_index_and_keeps_the_session() {
+    let (mut pm_i, mut pm_r, old) = established_pair_for_roaming();
+    pm_r.ctrl_underlay_dirty = false;
+    let before = roam_invariants(&pm_r);
+
+    // Only the port differs: not a roam.
+    pm_r.relearn_endpoint(0, SocketAddr::new(old.ip(), old.port() + 1));
+    assert_eq!(pm_r.endpoint_index.get(&old), Some(&vec![0]));
+    assert!(!pm_r.ctrl_underlay_dirty);
+
+    let new: SocketAddr = "198.51.100.7:1000".parse().unwrap();
+    assert_eq!(new.port(), old.port());
+    let data = pm_i.on_tun(&dummy_tun_pkt(), 1)[0].bytes.clone();
+    assert!(delivers(&pm_r.on_udp(new, &data, 2)));
+    assert_roamed(&pm_r, old, new);
+    assert_eq!(roam_invariants(&pm_r), before);
+
+    let data = pm_i.on_tun(&dummy_tun_pkt(), 3)[0].bytes.clone();
+    assert!(delivers(&pm_r.on_udp(new, &data, 4)));
+    let back = pm_r.on_tun(&dummy_tun_pkt(), 5).to_vec();
+    assert!(back.iter().all(|d| d.dst == new), "egress follows the roam");
+    assert!(delivers(&pm_i.on_udp(
+        "10.0.0.2:2000".parse().unwrap(),
+        &back[0].bytes,
+        6
+    )));
+}
+
+/// The shards told of a roam update their index too, shard 0 (which owns the
+/// exit routes) included, and do not announce it again.
+#[test]
+fn a_followed_roam_moves_every_shards_endpoint_index() {
+    let mut pair = ShardedPair::new(4);
+    let old = pair.ep_a;
+    for pm in &mut pair.b {
+        pm.ctrl_underlay_dirty = false;
+    }
+    let before: Vec<_> = pair.b.iter().map(roam_invariants).collect();
+    let new = SocketAddr::new("198.51.100.7".parse().unwrap(), old.port());
+    let data = pair.a[1].on_tun(&dummy_tun_pkt(), 1)[0].bytes.clone();
+    assert!(delivers(&pair.b[1].on_udp(new, &data, 2)));
+    pair.sync(2);
+
+    for (shard, pm) in pair.b.iter_mut().enumerate() {
+        assert_roamed(pm, old, new);
+        assert_eq!(roam_invariants(pm), before[shard]);
+        assert!(!pm
+            .drain_shard_msgs()
+            .any(|m| matches!(m, ShardMsg::PeerRoamed { .. })));
+    }
+    for shard in 0..4 {
+        let data = pair.a[shard].on_tun(&dummy_tun_pkt(), 3)[0].bytes.clone();
+        assert!(delivers(&pair.b[shard].on_udp(new, &data, 4)));
+        let back = pair.b[shard].on_tun(&dummy_tun_pkt(), 5).to_vec();
+        assert!(back.iter().all(|d| d.dst == new));
+    }
+}
+
+/// With `obf_psk`, a roamed peer's datagrams are matched by address again
+/// instead of by trying every peer's keys out of the shared trial budget.
+#[test]
+fn a_roamed_peers_obfuscated_traffic_costs_no_trial_budget() {
+    let (mut a, mut b, ep_a, ..) = established_pm_pair_with_obf(u64::MAX, [7; 32]);
+    let new = SocketAddr::new("198.51.100.7".parse().unwrap(), ep_a.port());
+    let data = a.on_tun(&dummy_tun_pkt(), 1)[0].bytes.clone();
+    assert!(delivers(&b.on_udp(new, &data, 2)));
+    let tried = b.roam_keys_tried;
+    assert!(tried > 0, "the roam itself is found by trial");
+    let data = a.on_tun(&dummy_tun_pkt(), 3)[0].bytes.clone();
+    assert!(delivers(&b.on_udp(new, &data, 4)));
+    assert_eq!(b.roam_keys_tried, tried);
+}
+
+/// Two peers with the same base port that roam behind one NAT get the same
+/// `endpoint` (a roam keeps the port). Data from that address must reach the
+/// session it authenticates under, not just the first peer's.
+#[test]
+fn peers_that_roam_to_one_address_both_keep_working() {
+    let hub_kp = generate_keypair();
+    let hub_ep: SocketAddr = "10.0.0.9:2000".parse().unwrap();
+    let cfg = |kp: &yip_crypto::Keypair, ep| {
+        let (ek, _) =
+            yip_crypto::derive_pq_keypair(&kp.private, yip_crypto::PqKemAlgorithm::MlKem768);
+        PeerConfig {
+            public_key: kp.public,
+            endpoint: Some(ep),
+            alias: None,
+            kem: None,
+            pq_public_key: Some(ek.as_bytes().to_vec()),
+        }
+    };
+    let manager = |kp: &yip_crypto::Keypair, peers: &[PeerConfig]| {
+        let mut pm = PeerManager::new(
+            kp.private,
+            kp.public,
+            peers,
+            TunnelMode::L3Tun,
+            None,
+            None,
+            false,
+        );
+        pm.rekey_interval_ms = u64::MAX;
+        pm
+    };
+    let kps = [generate_keypair(), generate_keypair()];
+    let eps: [SocketAddr; 2] = [
+        "10.0.0.1:1000".parse().unwrap(),
+        "10.0.0.2:1000".parse().unwrap(),
+    ];
+    let mut hub = manager(&hub_kp, &[cfg(&kps[0], eps[0]), cfg(&kps[1], eps[1])]);
+    let mut spokes = kps
+        .iter()
+        .map(|kp| manager(kp, &[cfg(&hub_kp, hub_ep)]))
+        .collect::<Vec<_>>();
+    for (spoke, ep) in spokes.iter_mut().zip(eps) {
+        let init = spoke.on_tun(&dummy_tun_pkt(), 0)[0].bytes.clone();
+        let resp = resp_bytes(&hub.on_udp(ep, &init, 0));
+        spoke.on_udp(hub_ep, &resp[0], 0);
+    }
+
+    let nat: SocketAddr = "198.51.100.7:1000".parse().unwrap();
+    for now in [10, 20, 30] {
+        for (i, spoke) in spokes.iter_mut().enumerate() {
+            // The hub takes only packets from the peer's own mesh address.
+            let mut pkt = vec![0u8; 40];
+            pkt[0] = 0x60;
+            pkt[8..24].copy_from_slice(&node_addr(&kps[i].public).octets());
+            pkt[24..40].copy_from_slice(&node_addr(&hub_kp.public).octets());
+            let data = spoke.on_tun(&pkt, now)[0].bytes.clone();
+            assert!(
+                delivers(&hub.on_udp(nat, &data, now)),
+                "peer {i}'s data dropped at {now} ms"
+            );
+            assert_eq!(hub.peers[i].endpoint, Some(nat));
+        }
+    }
+}

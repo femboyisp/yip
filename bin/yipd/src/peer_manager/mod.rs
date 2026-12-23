@@ -396,6 +396,10 @@ struct Peer {
     /// too. That path can never redirect egress to an attacker (`relay_wrap`
     /// addresses the peer's fixed registered node), only downgrade the path.
     relay: bool,
+    /// `endpoint` came from a roam: the new IP with the port the peer had
+    /// before, so another peer behind the same NAT may own that address.
+    /// Cleared when a handshake or the configuration sets the endpoint.
+    roamed: bool,
     /// When we last emitted a `lookup` for this peer (debounces `NeedLookup`);
     /// `None` until the first lookup is sent.
     last_lookup_ms: Option<u64>,
@@ -932,6 +936,7 @@ impl PeerManager {
                 path,
                 path_kind: None,
                 relay: false,
+                roamed: false,
                 last_lookup_ms: None,
                 relay_track: relay::RelayTrack::default(),
                 session_obf_key: None,
@@ -1178,9 +1183,6 @@ impl PeerManager {
         }
         self.by_addr.insert(addr, idx);
         self.by_node.insert(node, idx);
-        if let Some(ep) = endpoints.first() {
-            self.endpoint_index.entry(*ep).or_default().push(idx);
-        }
         self.peers.push(Peer {
             pubkey,
             alias: None,
@@ -1188,7 +1190,7 @@ impl PeerManager {
             kem: self.default_kem,
             explicit_kem: false,
             pq_public_key: None,
-            endpoint: endpoints.first().copied(),
+            endpoint: None,
             state: PeerSessionState::Idle,
             pending_tun: Vec::new(),
             cached_resp: None,
@@ -1201,6 +1203,7 @@ impl PeerManager {
             path,
             path_kind: None,
             relay: false,
+            roamed: false,
             last_lookup_ms: None,
             relay_track: relay::RelayTrack::default(),
             session_obf_key: None,
@@ -1217,6 +1220,7 @@ impl PeerManager {
             daita_engine: None,
         });
         self.idle_until_ms.push(0);
+        self.set_endpoint(idx, endpoints.first().copied());
     }
 
     /// Enable (or disable) anti-DPI obfuscation for this manager from the
@@ -3396,9 +3400,6 @@ impl PeerManager {
             path.on_direct_addr(ep);
         }
         self.by_node.insert(node, idx);
-        if let Some(ep) = cfg.endpoint {
-            self.endpoint_index.entry(ep).or_default().push(idx);
-        }
         self.by_addr.insert(addr, idx);
         let (peer_kem, explicit_kem) = match cfg.kem {
             Some(k) => (k, true),
@@ -3411,7 +3412,7 @@ impl PeerManager {
             kem: peer_kem,
             explicit_kem,
             pq_public_key: cfg.pq_public_key,
-            endpoint: cfg.endpoint,
+            endpoint: None,
             state: PeerSessionState::Idle,
             pending_tun: Vec::new(),
             cached_resp: None,
@@ -3424,6 +3425,7 @@ impl PeerManager {
             path,
             path_kind: None,
             relay: false,
+            roamed: false,
             last_lookup_ms: None,
             relay_track: relay::RelayTrack::default(),
             session_obf_key: None,
@@ -3440,6 +3442,7 @@ impl PeerManager {
             daita_engine: None,
         });
         self.idle_until_ms.push(0);
+        self.set_endpoint(idx, cfg.endpoint);
         self.metrics
             .update_shard_peer_stats(self.shard_id, self.list_peers());
         Ok(())
@@ -4763,8 +4766,9 @@ impl PeerManager {
             .min()
     }
 
-    /// Set peer `i`'s endpoint, keeping `endpoint_index` current. Every
-    /// production write of `Peer::endpoint` goes through here.
+    /// Set peer `i`'s endpoint, keeping `endpoint_index` current and having
+    /// exit routes re-pinned when the address changed. Every production write
+    /// of `Peer::endpoint` after construction goes through here.
     pub(super) fn set_endpoint(&mut self, i: usize, endpoint: Option<SocketAddr>) {
         if self.peers[i].endpoint.map(|e| e.ip()) != endpoint.map(|e| e.ip()) {
             self.ctrl_underlay_dirty = true;
@@ -4778,6 +4782,7 @@ impl PeerManager {
             }
         }
         self.peers[i].endpoint = endpoint;
+        self.peers[i].roamed = false;
         if let Some(ep) = endpoint {
             let v = self.endpoint_index.entry(ep).or_default();
             if !v.contains(&i) {
