@@ -853,7 +853,22 @@ To defeat packet replay attacks across high-speed connections, `crates/yip-crypt
 
 1. **State-Free Discard**: Forged UDP packets injected by third parties fail the 8-byte SipHash-1-3 tag check and are dropped in under 17 ns without allocating heap memory or modifying daemon state.
 2. **Amplification Prevention**: Handshake responses are strictly bounded in size (Message 2 is ~212 bytes with certificate, significantly smaller than Message 1's ~1,028 bytes). Senders cannot use `yipd` nodes as reflection amplification vectors.
-3. **Cookie / Rate Limiting**: In unauthenticated flood scenarios, nodes transition to stateless cryptographic challenge-cookie verification, requiring initiators to solve a lightweight proof before state allocations occur.
+3. **Stateless Responder Cookie** (#566): a responder answers an Init with a 41-byte `HandshakeCookie` (type 10) instead of a handshake, and keeps no state about it, in two cases:
+   - **Load.** More than `YIP_HANDSHAKE_COOKIE_THRESHOLD` Inits (default 128) arrive in the current or previous second. Every direct Init without a valid cookie then gets a cookie before any X25519 or ML-KEM work is done.
+   - **Timestamp-window miss.** The Init's TAI64N label is not newer than the boot floor, or than the last label accepted from that peer, for example an RTC-less router or a clock that stepped back. This is known only once msg1 is decrypted, so only an admitted initiator is answered.
+
+   **The cookie** is `issued_ms ‖ MAC16`.
+   - The MAC is keyed BLAKE3, under a secret that rotates every 2 minutes with the previous one kept, over the issue time, the source address and port, and the initiator's ephemeral key.
+   - It is valid for 120 s.
+   - The reply carries a tag that binds it to the Init in flight, so the initiator ignores replies from anyone who has not seen that Init.
+
+   **The retry.** The initiator sends a `HandshakeInitCookie` (type 11): the cookie in the clear, then a msg1 rebuilt with the same ephemeral key and fresh ML-KEM randomness, whose encrypted payload carries the cookie again. This costs one extra round trip.
+   - The clear copy is checked before any DH. It is the load shield.
+   - Only the copy inside msg1, which a replayer cannot seal without the initiator's static key, lets an Init past the timestamp gate. That works once per cookie, and the freshness watermark never goes down.
+
+   **Size.** The reply is never larger than the Init it answers: 41 bytes plain, at most 256 obfuscated. With `obf_psk` it is masked like every other handshake datagram.
+
+   **Not covered.** Relayed handshakes keep the silent drop, because their source is the relay.
 
 ---
 

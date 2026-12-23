@@ -1203,3 +1203,23 @@ thread_local! {
     pub(crate) static TEST_WALL_SECS: std::cell::Cell<Option<u64>> =
         const { std::cell::Cell::new(None) };
 }
+
+/// #566: a stale-timestamp Init is answered by at most one cookie reply to
+/// where it came from, never by a handshake response. Panics with `why`
+/// otherwise. (Plaintext types only: callers run without obfuscation.)
+pub(super) fn assert_cookie_reply_only(out: &DispatchOut<'_>, src: SocketAddr, why: &str) {
+    let egress: &[EgressDatagram] = match out {
+        DispatchOut::None => &[],
+        DispatchOut::Udp(e) => e,
+        _ => panic!("{why}"),
+    };
+    assert!(egress.len() <= 1, "{why}");
+    for d in egress {
+        assert_eq!(
+            d.bytes.first(),
+            Some(&(PacketType::HandshakeCookie as u8)),
+            "{why}"
+        );
+        assert_eq!(d.dst, src, "{why}");
+    }
+}

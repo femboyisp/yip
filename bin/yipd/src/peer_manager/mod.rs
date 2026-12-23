@@ -360,6 +360,11 @@ struct Peer {
     /// `drop_session`: a peer that is dropped and later re-establishes must
     /// still reject a replay of an Init from before the drop.
     last_accepted_init_ts: Option<[u8; 12]>,
+    /// #566: the issue time (our monotonic ms) of the latest cookie that let
+    /// an Init from this peer past the timestamp gate. A cookie-bearing Init
+    /// skips the gate only with a cookie issued after this one, so a replay
+    /// of it gains nothing. Never reset, like `last_accepted_init_ts`.
+    last_cookie_issued_ms: Option<u64>,
     /// The `not_after` expiration timestamp (wall-clock seconds) of the CA-signed
     /// certificate presented by the peer when it was admitted during handshake.
     /// Used by the periodic cert-liveness sweep as a fallback while gossip
@@ -677,6 +682,13 @@ pub struct PeerManager {
     /// Boot-time anti-replay floor timestamp (#104). Any cold-start Init older
     /// than this floor is rejected immediately as a replay across daemon restarts.
     pub(crate) boot_floor_ts: [u8; crate::handshake::TAI64N_LEN],
+    /// #566: the rotating secrets stateless handshake cookies are MACed with.
+    cookie_jar: yip_crypto::cookie::CookieJar,
+    /// #566: Inits seen per second, which says when to answer with cookies.
+    handshake_load: HandshakeLoad,
+    /// #566: Inits per second above which every Init without a valid cookie
+    /// is answered with one instead of a handshake. `0`: always.
+    cookie_threshold: u32,
     /// Worker shard index for multi-core scaling.
     shard_id: usize,
     /// Number of worker shards for multi-core scaling.
@@ -820,6 +832,45 @@ pub struct DaitaStats {
     pub decoy_bytes_tx: u64,
 }
 
+/// #566: Inits per second a responder handles before it asks for cookies.
+/// One Init costs two X25519 operations and an ML-KEM decapsulation (well
+/// under a millisecond), so this caps that work at a small share of a core.
+/// Overridden by `YIP_HANDSHAKE_COOKIE_THRESHOLD`.
+pub(crate) const DEFAULT_COOKIE_THRESHOLD: u32 = 128;
+
+/// #566: the most an obfuscated cookie reply may be on the wire, padding
+/// included. Far below the smallest Init a responder answers (an ML-KEM-512
+/// Flight 1 is 865 bytes before its payload), so a cookie never amplifies.
+pub(crate) const COOKIE_REPLY_MAX_WIRE: usize = 256;
+
+/// #566: Inits counted in the current and the previous 1 s window. Fixed
+/// size: it is the only thing an Init under load changes.
+#[derive(Debug, Default, Clone, Copy)]
+pub(super) struct HandshakeLoad {
+    window: u64,
+    current: u32,
+    previous: u32,
+}
+
+impl HandshakeLoad {
+    /// Count one Init at `now_ms`, then say whether either window is over
+    /// `threshold` (`0`: always).
+    pub(super) fn note(&mut self, now_ms: u64, threshold: u32) -> bool {
+        let w = now_ms / 1_000;
+        if w != self.window {
+            self.previous = if w == self.window + 1 {
+                self.current
+            } else {
+                0
+            };
+            self.current = 0;
+            self.window = w;
+        }
+        self.current = self.current.saturating_add(1);
+        threshold == 0 || self.current > threshold || self.previous > threshold
+    }
+}
+
 /// MTU budget (bytes) used to size obfuscation padding: handshakes are padded
 /// generously up to this ceiling (their true size is small and highly
 /// distinctive otherwise); data/control/gossip get modest padding, room
@@ -925,6 +976,7 @@ impl PeerManager {
                 cached_resp: None,
                 cached_resp_init_eph: None,
                 last_accepted_init_ts: None,
+                last_cookie_issued_ms: None,
                 admitted_cert_not_after: None,
                 is_static: true,
                 configured_endpoint: p.endpoint.is_some(),
@@ -1023,6 +1075,12 @@ impl PeerManager {
                 crate::handshake::now_tai64n(),
                 std::time::Duration::from_secs(5),
             ),
+            cookie_jar: yip_crypto::cookie::CookieJar::new(),
+            handshake_load: HandshakeLoad::default(),
+            cookie_threshold: std::env::var("YIP_HANDSHAKE_COOKIE_THRESHOLD")
+                .ok()
+                .and_then(|s| s.parse().ok())
+                .unwrap_or(DEFAULT_COOKIE_THRESHOLD),
             shard_id: 0,
             num_shards: 1,
             crypto_workers: 0,
@@ -1194,6 +1252,7 @@ impl PeerManager {
             cached_resp: None,
             cached_resp_init_eph: None,
             last_accepted_init_ts: None,
+            last_cookie_issued_ms: None,
             admitted_cert_not_after: None,
             is_static: false,
             configured_endpoint: false,
@@ -3417,6 +3476,7 @@ impl PeerManager {
             cached_resp: None,
             cached_resp_init_eph: None,
             last_accepted_init_ts: None,
+            last_cookie_issued_ms: None,
             admitted_cert_not_after: None,
             is_static: false,
             configured_endpoint: cfg.endpoint.is_some(),
@@ -4384,6 +4444,12 @@ impl PeerManager {
         &self.egress
     }
 
+    /// #566: Inits per second above which every Init without a valid cookie
+    /// is answered with a cookie instead of a handshake (`0`: always).
+    pub fn set_handshake_cookie_threshold(&mut self, per_sec: u32) {
+        self.cookie_threshold = per_sec;
+    }
+
     pub fn tick(&mut self, now_ms: u64) -> Option<&[EgressDatagram]> {
         let _ = self.fresh_clock_offset();
         let _ = self.tick_dispatch(now_ms);
@@ -4435,6 +4501,10 @@ impl PeerManager {
             self.handle_handshake_init(src, dg, now_ms)
         } else if dg[0] == PacketType::HandshakeResp as u8 {
             self.handle_handshake_resp(src, dg, now_ms)
+        } else if dg[0] == PacketType::HandshakeInitCookie as u8 {
+            self.handle_handshake_init_cookie(src, dg, now_ms)
+        } else if dg[0] == PacketType::HandshakeCookie as u8 {
+            self.handle_handshake_cookie(src, dg, now_ms)
         } else if dg[0] == PacketType::HandshakeFrag as u8 {
             match self
                 .handshake_reassembler
@@ -4447,6 +4517,8 @@ impl PeerManager {
                         self.handle_handshake_init(src, &assembled, now_ms)
                     } else if assembled[0] == PacketType::HandshakeResp as u8 {
                         self.handle_handshake_resp(src, &assembled, now_ms)
+                    } else if assembled[0] == PacketType::HandshakeInitCookie as u8 {
+                        self.handle_handshake_init_cookie(src, &assembled, now_ms)
                     } else if assembled[0] == PacketType::EncryptedControl as u8 {
                         // A control frame larger than the transport carries
                         // (a gossip record with a post-quantum cert over QUIC,
@@ -5587,6 +5659,8 @@ fn is_handshake_type(ptype: u8) -> bool {
     ptype == PacketType::HandshakeInit as u8
         || ptype == PacketType::HandshakeResp as u8
         || ptype == PacketType::HandshakeFrag as u8
+        || ptype == PacketType::HandshakeCookie as u8
+        || ptype == PacketType::HandshakeInitCookie as u8
 }
 
 /// The maximum obfuscation padding (bytes) for an envelope leading with
@@ -5749,6 +5823,8 @@ fn log_blackhole_fallback(dp: &mut crate::dataplane::DataPlane) {
     }
 }
 
+#[cfg(test)]
+mod cookie_tests;
 #[cfg(test)]
 mod tests;
 

@@ -395,6 +395,13 @@ impl PeerManager {
                 } else {
                     random_pad(obf_pad_max(ptype, d.bytes.len()))
                 };
+                // #566: a cookie reply must stay smaller than any Init it
+                // answers, so its padding (bucketed or not) is capped.
+                let pad = if ptype == PacketType::HandshakeCookie as u8 {
+                    pad.min(COOKIE_REPLY_MAX_WIRE.saturating_sub(raw_wire))
+                } else {
+                    pad
+                };
                 if yip_obf::obfuscate_into(&key, ptype, &d.bytes[1..], pad, &mut self.obf_scratch) {
                     std::mem::swap(&mut d.bytes, &mut self.obf_scratch);
                     if ptype == yip_obf::JUNK_TYPE {
@@ -591,8 +598,11 @@ mod tests {
             PacketType::HandshakeInit,
             PacketType::HandshakeResp,
             PacketType::HandshakeFrag,
+            PacketType::HandshakeCookie,
+            PacketType::HandshakeInitCookie,
         ] {
             assert!(!is_session_type(t as u8), "type {}", t as u8);
+            assert!(is_handshake_type(t as u8), "type {}", t as u8);
         }
         assert!(!is_session_type(yip_obf::JUNK_TYPE));
     }

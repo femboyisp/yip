@@ -611,6 +611,7 @@ impl QuicEndpoint {
         let splittable = matches!(
             bytes.first(),
             Some(&t) if t == PacketType::HandshakeInit as u8
+                || t == PacketType::HandshakeInitCookie as u8
                 || t == PacketType::HandshakeResp as u8
                 || t == PacketType::EncryptedControl as u8
         );

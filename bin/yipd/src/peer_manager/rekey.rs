@@ -402,7 +402,9 @@ impl PeerManager {
     /// 3. `!self.accept_fresh_init(idx, &init_ts)` (#34): `init_ts` is not
     ///    strictly newer than the greatest label we have accepted from this
     ///    peer in a session-building Init — a stale/replayed Init, or a
-    ///    backwards-clock peer. SILENT DROP (`DispatchOut::None`): unlike the
+    ///    backwards-clock peer. Direct: answered with a cookie (#566), which
+    ///    lets a backwards-clock peer through on its retry; relayed: SILENT
+    ///    DROP (`DispatchOut::None`). Unlike the
     ///    retired age gate, this does NOT fall back to resending
     ///    `cached_resp` — a stale-ts Init is either an attacker replay or a
     ///    clock regression, and either way it gets no reply. Case 1 above
@@ -433,6 +435,7 @@ impl PeerManager {
         resp_pkt: Vec<u8>,
         init_ts: [u8; 12],
         init_eph: [u8; 32],
+        cookie_issued: Option<u64>,
         now_ms: u64,
     ) -> DispatchOut<'_> {
         self.rekey_init_core(
@@ -441,6 +444,7 @@ impl PeerManager {
             resp_pkt,
             init_eph,
             init_ts,
+            cookie_issued,
             src,
             false,
             now_ms,
@@ -468,6 +472,7 @@ impl PeerManager {
         resp_pkt: Vec<u8>,
         init_eph: [u8; 32],
         init_ts: [u8; 12],
+        cookie_issued: Option<u64>,
         direct_src: SocketAddr,
         via_relay: bool,
         now_ms: u64,
@@ -531,8 +536,18 @@ impl PeerManager {
         // `handle_rekey_init`'s doc comment (case 3) for why this is a
         // silent drop rather than the retired age gate's cached-resp
         // fallback.
-        if !self.accept_fresh_init(idx, &init_ts) {
-            return DispatchOut::None;
+        //
+        // #566: on the direct path the miss is answered with a cookie
+        // instead, which a valid one echoed inside msg1 then stands in for
+        // (see `init_ts_gate`): a peer whose clock went back can rekey. A
+        // relayed Init's source is the relay, which a cookie cannot vouch
+        // for, so it stays a silent drop.
+        let verdict = self.init_ts_gate(idx, &init_ts, cookie_issued);
+        if verdict == super::handshake::InitTs::Miss {
+            if via_relay {
+                return DispatchOut::None;
+            }
+            return self.send_cookie(direct_src, &init_eph, now_ms);
         }
 
         // NOTE: `session_obf_key` (the outer anti-DPI wrap key, keyed off
@@ -567,7 +582,7 @@ impl PeerManager {
         }
         // #34: record the accepted label so a replay of this same round (or
         // anything older) can never be re-accepted.
-        self.peers[idx].last_accepted_init_ts = Some(init_ts);
+        self.record_accepted_init(idx, init_ts, verdict);
 
         self.egress.clear();
         self.push_rekey_egress(
@@ -1394,10 +1409,12 @@ mod tests {
             &init_payload_with_ts(t_stale, &[]),
         )
         .unwrap();
-        match pm_b.on_udp(ep_a, &init_pkt_stale, 100_000) {
-            DispatchOut::None => {}
-            _ => panic!("a stale-ts rekey Init must be dropped"),
-        }
+        let out = pm_b.on_udp(ep_a, &init_pkt_stale, 100_000);
+        assert_cookie_reply_only(
+            &out,
+            ep_a,
+            "a stale-ts rekey Init gets at most a cookie (#566)",
+        );
         assert_eq!(
             pm_b.peers[0].last_accepted_init_ts,
             Some(t_fresh),

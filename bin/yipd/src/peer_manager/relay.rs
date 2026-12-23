@@ -532,6 +532,7 @@ impl PeerManager {
                         resp_pkt,
                         init_eph,
                         init_ts,
+                        None,
                         self.server_addr(),
                         true,
                         now_ms,
