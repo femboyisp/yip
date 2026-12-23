@@ -32,6 +32,37 @@ pub struct Symbol {
     pub data: Vec<u8>,
 }
 
+impl Symbol {
+    /// Whether this is a repair symbol (a copy or ARQ parity), not one of the
+    /// object's `K` source symbols, read from the symbol alone: its index
+    /// (`payload_id[1..3]`) against `K = ceil(object_size / len)`.
+    ///
+    /// Only the last source symbol is cut short, and a shorter length only
+    /// makes `K` look larger, so a source symbol is never taken for repair. A
+    /// repair symbol is full length, giving `K` exactly. The sender sets
+    /// every field, so a sender can make any symbol look like repair; the
+    /// caller must only ever use the answer to do less (see
+    /// `LossDetector::on_seen_repair`).
+    #[must_use]
+    pub fn is_repair(&self) -> bool {
+        is_repair_symbol(self.object_size, self.payload_id, self.data.len())
+    }
+}
+
+/// [`Symbol::is_repair`] from its parts.
+#[must_use]
+pub fn is_repair_symbol(object_size: u32, payload_id: [u8; 4], len: usize) -> bool {
+    let Ok(len) = u64::try_from(len) else {
+        return false;
+    };
+    if len == 0 {
+        return false;
+    }
+    let index = u64::from(u16::from_be_bytes([payload_id[1], payload_id[2]]));
+    let k = u64::from(object_size).div_ceil(len).max(1);
+    index >= k
+}
+
 /// Deterministically pin all source and repair symbols of an FEC object block
 /// to a single worker shard to ensure Cauchy Reed-Solomon decoding remains hot in L1D cache.
 pub fn shard_for_fec_symbol(conn_tag: u64, object_id: u16, num_shards: usize) -> usize {
@@ -1352,6 +1383,54 @@ impl FecReassembler {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn id(index: u16) -> [u8; 4] {
+        let [hi, lo] = index.to_be_bytes();
+        [CODEC_RS_V1, hi, lo, 0]
+    }
+
+    /// #522: what the receiver reads as repair, by shape alone.
+    /// #522: symbols as the encoder builds them: its source symbols are not
+    /// repair, its parity is, for one-symbol and multi-symbol objects alike.
+    #[test]
+    fn encoded_symbols_read_as_source_then_repair() {
+        let mut enc = FecEncoder::new();
+        for (len, class) in [
+            (200_usize, FlowClass::Default),
+            (2400, FlowClass::Bulk),
+            (3000, FlowClass::Bulk),
+        ] {
+            let params = class.params();
+            let k = len.div_ceil(usize::from(params.symbol_size));
+            let syms = enc.encode(&vec![0x33u8; len], params, 2);
+            assert_eq!(syms.len(), k + 2);
+            for (i, sym) in syms.iter().enumerate() {
+                assert_eq!(sym.is_repair(), i >= k, "{len} bytes, symbol {i} of K={k}");
+            }
+        }
+    }
+
+    #[test]
+    fn repair_symbol_shapes() {
+        // One symbol (K = 1): the source is index 0, trimmed to the object.
+        assert!(!is_repair_symbol(200, id(0), 200));
+        assert!(is_repair_symbol(200, id(1), 200));
+        assert!(is_repair_symbol(200, id(2), 1200), "a full-length copy");
+        // An exact multiple: 3 full source symbols, then parity.
+        for i in 0..3 {
+            assert!(!is_repair_symbol(3600, id(i), 1200), "source {i}");
+        }
+        assert!(is_repair_symbol(3600, id(3), 1200));
+        assert!(is_repair_symbol(3600, id(7), 1200));
+        // A short last source symbol reads K larger, never as repair.
+        assert!(!is_repair_symbol(3000, id(2), 600));
+        assert!(!is_repair_symbol(3000, id(1), 1200));
+        // Multi-symbol parity is full length: K exact.
+        assert!(is_repair_symbol(3000, id(3), 1200));
+        // Nothing to go on: not repair.
+        assert!(!is_repair_symbol(3000, id(9), 0));
+        assert!(!is_repair_symbol(0, id(0), 10));
+    }
     use crate::FlowClass;
 
     #[test]

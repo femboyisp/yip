@@ -260,6 +260,7 @@ fn test_all_existing_control_response_variants_round_trip() {
                 repair_symbols_tx: 100,
                 bulk_raw_loss_pct: 1.5,
                 bulk_proactive: true,
+                retransmit_symbols_tx: 7,
             }),
         },
         ControlResponse::DaitaStatus {

@@ -11,6 +11,48 @@ use std::time::{Duration, Instant};
 /// Maximum concurrent HTTP client connections allowed to the scraper server.
 pub const MAX_CONCURRENT_HTTP_CLIENTS: usize = 16;
 
+/// One shard's FEC counters and adaptive state (#522).
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct ShardFecReport {
+    pub total_symbols_tx: u64,
+    pub recovered_symbols_rx: u64,
+    pub unrecoverable_burst_drops: u64,
+    pub adaptive: yip_proto::control::FecAdaptiveStatus,
+}
+
+impl ShardFecReport {
+    /// Fold `other` in: counters add up, the raw-loss estimate is the
+    /// highest, proactive copies are on if either has them on.
+    pub fn merge(&mut self, other: &Self) {
+        self.total_symbols_tx = self.total_symbols_tx.saturating_add(other.total_symbols_tx);
+        self.recovered_symbols_rx = self
+            .recovered_symbols_rx
+            .saturating_add(other.recovered_symbols_rx);
+        self.unrecoverable_burst_drops = self
+            .unrecoverable_burst_drops
+            .saturating_add(other.unrecoverable_burst_drops);
+        let (a, b) = (&mut self.adaptive, &other.adaptive);
+        a.source_symbols_tx = a.source_symbols_tx.saturating_add(b.source_symbols_tx);
+        a.repair_symbols_tx = a.repair_symbols_tx.saturating_add(b.repair_symbols_tx);
+        a.retransmit_symbols_tx = a
+            .retransmit_symbols_tx
+            .saturating_add(b.retransmit_symbols_tx);
+        a.bulk_raw_loss_pct = a.bulk_raw_loss_pct.max(b.bulk_raw_loss_pct);
+        a.bulk_proactive |= b.bulk_proactive;
+    }
+
+    /// Recovered over recovered plus unrecoverable, in percent (100 when
+    /// nothing was lost).
+    pub fn loss_recovery_rate_pct(&self) -> f32 {
+        let total = self.recovered_symbols_rx + self.unrecoverable_burst_drops;
+        if total > 0 {
+            self.recovered_symbols_rx as f32 / total as f32 * 100.0
+        } else {
+            100.0
+        }
+    }
+}
+
 /// Lock-free metrics registry holding data-plane counters and gauges.
 #[derive(Debug)]
 pub struct MetricsRegistry {
@@ -21,6 +63,12 @@ pub struct MetricsRegistry {
     /// Each shard's latest per-peer report, indexed by shard id. Shards share
     /// one registry; each carries part of a peer's traffic.
     shard_peer_stats: Mutex<Vec<Vec<crate::peer_manager::PeerStats>>>,
+    /// A shard reported since `cached_peer_stats` was last merged: the next
+    /// read merges (#522 review), so a publish only stores its own report.
+    peer_stats_stale: std::sync::atomic::AtomicBool,
+    /// Each shard's latest FEC report, indexed by shard id: `yipctl fec` on a
+    /// sharded node sums them (#522).
+    shard_fec: Mutex<Vec<ShardFecReport>>,
     // Traffic
     tx_bytes: AtomicU64,
     rx_bytes: AtomicU64,
@@ -69,6 +117,8 @@ impl MetricsRegistry {
             start_time: Instant::now(),
             cached_peer_stats: RwLock::new(std::sync::Arc::new(Vec::new())),
             shard_peer_stats: Mutex::new(Vec::new()),
+            peer_stats_stale: std::sync::atomic::AtomicBool::new(false),
+            shard_fec: Mutex::new(Vec::new()),
             tx_bytes: AtomicU64::new(0),
             rx_bytes: AtomicU64::new(0),
             tx_packets: AtomicU64::new(0),
@@ -103,33 +153,48 @@ impl MetricsRegistry {
         self.update_shard_peer_stats(0, stats);
     }
 
-    /// Record shard `shard`'s latest per-peer statistics and republish the
-    /// merge across shards (#514): counters are summed per peer; state,
-    /// endpoint, RTT and the other descriptive fields come from the lowest
-    /// shard that knows the peer (shard 0 runs handshakes and control).
+    /// Record shard `shard`'s latest per-peer statistics. Only that shard's
+    /// own report is stored here; the merge across shards (#514) happens on
+    /// the next read: counters are summed per peer; state, endpoint, RTT and
+    /// the other descriptive fields come from the lowest shard that knows the
+    /// peer (shard 0 runs handshakes and control).
     pub fn update_shard_peer_stats(
         &self,
         shard: usize,
         stats: Vec<crate::peer_manager::PeerStats>,
     ) {
-        let merged = {
-            let mut shards = self
-                .shard_peer_stats
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
-            if shards.len() <= shard {
-                shards.resize_with(shard + 1, Vec::new);
-            }
-            shards[shard] = stats;
-            if shards.len() == 1 {
-                shards[0].clone()
-            } else {
-                merge_shard_peer_stats(&shards)
-            }
-        };
-        if let Ok(mut lock) = self.cached_peer_stats.write() {
-            *lock = std::sync::Arc::new(merged);
+        let mut shards = self
+            .shard_peer_stats
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if shards.len() <= shard {
+            shards.resize_with(shard + 1, Vec::new);
         }
+        shards[shard] = stats;
+        self.peer_stats_stale.store(true, Ordering::Release);
+    }
+
+    /// Record shard `shard`'s latest FEC report (#522).
+    pub fn update_shard_fec(&self, shard: usize, report: ShardFecReport) {
+        let mut shards = self.shard_fec.lock().unwrap_or_else(|e| e.into_inner());
+        if shards.len() <= shard {
+            shards.resize_with(shard + 1, ShardFecReport::default);
+        }
+        shards[shard] = report;
+    }
+
+    /// `fresh`, shard `shard`'s FEC report right now, merged with every other
+    /// shard's latest one: counters summed, the raw-loss estimate the
+    /// highest, proactive copies on if any shard has them on.
+    pub fn merged_fec(&self, shard: usize, fresh: ShardFecReport) -> ShardFecReport {
+        let shards = self.shard_fec.lock().unwrap_or_else(|e| e.into_inner());
+        let mut out = fresh;
+        for (i, r) in shards.iter().enumerate() {
+            if i != shard {
+                out.merge(r);
+            }
+        }
+        out
     }
 
     /// `fresh`, shard `shard`'s statistics right now, merged with every other
@@ -160,8 +225,21 @@ impl MetricsRegistry {
         self.shared_peer_stats().as_ref().clone()
     }
 
-    /// The cached peer statistics without copying them.
+    /// The cached peer statistics without copying them, merged across shards
+    /// first if any shard reported since the last read.
     pub fn shared_peer_stats(&self) -> std::sync::Arc<Vec<crate::peer_manager::PeerStats>> {
+        if self.peer_stats_stale.swap(false, Ordering::AcqRel) {
+            let merged = {
+                let shards = self
+                    .shard_peer_stats
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                merge_shard_peer_stats(&shards)
+            };
+            if let Ok(mut lock) = self.cached_peer_stats.write() {
+                *lock = std::sync::Arc::new(merged);
+            }
+        }
         self.cached_peer_stats
             .read()
             .map(|lock| lock.clone())
@@ -188,6 +266,12 @@ impl MetricsRegistry {
     /// Record transmitted Reed-Solomon parity symbols.
     pub fn record_fec_tx(&self, symbols: u64) {
         self.fec_tx_symbols.fetch_add(symbols, Ordering::Relaxed);
+    }
+
+    /// FEC symbols recorded as sent so far.
+    #[cfg(test)]
+    pub(crate) fn fec_tx_symbols(&self) -> u64 {
+        self.fec_tx_symbols.load(Ordering::Relaxed)
     }
 
     /// Record recovered Reed-Solomon data symbols.
@@ -1447,6 +1531,80 @@ mod tests {
             .contains("yip_peer_tx_bytes_total{peer=\"fd00::99\",transport=\"Direct UDP\"} 512"));
 
         server.stop();
+    }
+
+    #[test]
+    fn shard_fec_reports_merge_and_recovery_rate() {
+        use yip_proto::control::FecAdaptiveStatus;
+        let mut a = ShardFecReport {
+            total_symbols_tx: 1,
+            recovered_symbols_rx: 2,
+            unrecoverable_burst_drops: 3,
+            adaptive: FecAdaptiveStatus {
+                source_symbols_tx: 4,
+                repair_symbols_tx: 5,
+                bulk_raw_loss_pct: 6.0,
+                bulk_proactive: false,
+                retransmit_symbols_tx: 7,
+            },
+        };
+        let b = ShardFecReport {
+            total_symbols_tx: 10,
+            recovered_symbols_rx: 20,
+            unrecoverable_burst_drops: 30,
+            adaptive: FecAdaptiveStatus {
+                source_symbols_tx: 40,
+                repair_symbols_tx: 50,
+                bulk_raw_loss_pct: 3.0,
+                bulk_proactive: true,
+                retransmit_symbols_tx: 70,
+            },
+        };
+        a.merge(&b);
+        assert_eq!(
+            (
+                a.total_symbols_tx,
+                a.recovered_symbols_rx,
+                a.unrecoverable_burst_drops
+            ),
+            (11, 22, 33)
+        );
+        assert_eq!(
+            (
+                a.adaptive.source_symbols_tx,
+                a.adaptive.repair_symbols_tx,
+                a.adaptive.retransmit_symbols_tx
+            ),
+            (44, 55, 77)
+        );
+        assert!((a.adaptive.bulk_raw_loss_pct - 6.0).abs() < f32::EPSILON);
+        assert!(a.adaptive.bulk_proactive);
+        assert!((a.loss_recovery_rate_pct() - 40.0).abs() < 1e-4);
+        assert!((ShardFecReport::default().loss_recovery_rate_pct() - 100.0).abs() < 1e-6);
+        let reg = MetricsRegistry::new();
+        reg.update_shard_fec(2, b.clone());
+        assert_eq!(reg.merged_fec(0, ShardFecReport::default()), b);
+        assert_eq!(
+            reg.merged_fec(2, ShardFecReport::default()),
+            ShardFecReport::default()
+        );
+    }
+
+    /// A shard's publish stores only its report; the merge happens on read.
+    #[test]
+    fn peer_stats_merge_on_read() {
+        let reg = MetricsRegistry::new();
+        let a = stats(1, "established", 5, 0, 0, None, 0);
+        let b = stats(1, "established", 7, 0, 0, None, 0);
+        reg.update_shard_peer_stats(0, vec![a]);
+        assert_eq!(reg.get_cached_peer_stats()[0].tx_bytes, 5);
+        reg.update_shard_peer_stats(1, vec![b]);
+        assert_eq!(
+            reg.get_cached_peer_stats()[0].tx_bytes,
+            12,
+            "merged on read"
+        );
+        assert_eq!(reg.get_cached_peer_stats()[0].tx_bytes, 12, "and cached");
     }
 
     #[test]

@@ -161,6 +161,19 @@ pub struct Transport {
     /// Repair symbols planned for sending, all classes: the wire cost of FEC
     /// in symbols, next to [`Self::source_symbols_planned`] (#522).
     repair_symbols_planned: u64,
+    /// Symbols built by [`Self::repair_object`]: ARQ retransmissions (#522).
+    retransmit_symbols: u64,
+    /// Whether the caller sends the copies of one-symbol objects itself, later
+    /// (see [`Self::set_defer_copies`]).
+    defer_copies: bool,
+    /// Copies the latest planned object is owed (see
+    /// [`Self::take_deferred_copies`]).
+    deferred_copies: u32,
+    /// Builds deferred copies: [`Self::copy_symbol`] encodes the source again
+    /// to reach one repair symbol, which must not count as sent.
+    copy_encoder: FecEncoder,
+    /// Copies built by [`Self::copy_symbol`], for [`Self::total_symbols_tx`].
+    copies_built: u64,
 }
 
 /// Measured loss, averaged, above which a young TCP connection's packets get
@@ -189,6 +202,12 @@ impl Transport {
             young_tcp: false,
             source_symbols_planned: 0,
             repair_symbols_planned: 0,
+            retransmit_symbols: 0,
+            defer_copies: false,
+            deferred_copies: 0,
+            // Grown on first use: most transports never build a copy.
+            copy_encoder: FecEncoder::with_arena_capacity(0, 0),
+            copies_built: 0,
         }
     }
 
@@ -288,10 +307,16 @@ impl Transport {
 
     /// Repair symbols for the next object of `class`, raised for a TCP
     /// handshake segment (see [`HANDSHAKE_REPAIRS`]).
+    ///
+    /// With [`Self::set_defer_copies`] on, the repair of a one-symbol `Bulk` or
+    /// `Default` object (which is a copy of it) is not returned but owed: see
+    /// [`Self::take_deferred_copies`]. A TCP handshake segment keeps its
+    /// copies inline.
     fn next_repairs(&mut self, class: FlowClass, source: u32) -> u32 {
         let repair = self.controllers[class_index(class)].next_repair_count(source, self.now_ms);
         let young = std::mem::take(&mut self.young_tcp) && self.link_shows_loss();
-        let repair = if std::mem::take(&mut self.handshake) || young {
+        let handshake = std::mem::take(&mut self.handshake);
+        let repair = if handshake || young {
             repair.max(HANDSHAKE_REPAIRS)
         } else {
             repair
@@ -302,7 +327,66 @@ impl Transport {
         self.repair_symbols_planned = self
             .repair_symbols_planned
             .saturating_add(u64::from(repair));
+        let deferrable = matches!(class, FlowClass::Bulk | FlowClass::Default);
+        if self.defer_copies && source == 1 && !handshake && deferrable {
+            self.deferred_copies = repair;
+            return 0;
+        }
+        self.deferred_copies = 0;
         repair
+    }
+
+    /// Have the caller send the copies of one-symbol `Bulk` and `Default`
+    /// objects itself, spaced from the object (#522).
+    ///
+    /// A copy sent right behind its packet shares its fate under burst loss:
+    /// with Gilbert-Elliott runs of 4, one copy left 3.5-4% of packets lost
+    /// against 0.25% under the same rate of random loss. Off by default; the
+    /// planners then return the copies with the object, as before.
+    pub fn set_defer_copies(&mut self, defer: bool) {
+        self.defer_copies = defer;
+    }
+
+    /// Copies owed for the object planned last (0 unless
+    /// [`Self::set_defer_copies`] is on), and forget them.
+    pub fn take_deferred_copies(&mut self) -> u32 {
+        std::mem::take(&mut self.deferred_copies)
+    }
+
+    /// Repair symbol `index` (1-based, after the source) of a one-symbol
+    /// object already sent, cut at `symbol_size`, the size it was first sent
+    /// at, so the copy decodes whatever the sender's size is now (#538).
+    /// `None` for index 0, an empty object, or one that does not fit one
+    /// symbol of that size.
+    pub fn copy_symbol_at(
+        &mut self,
+        ciphertext: &[u8],
+        class: FlowClass,
+        object_id: u16,
+        index: u32,
+        symbol_size: u16,
+    ) -> Option<Symbol> {
+        let mut params = self.params_for(class);
+        params.symbol_size = symbol_size;
+        if index == 0 {
+            return None;
+        }
+        // An empty object encodes to no symbols, a multi-symbol one to more
+        // than 1 + index: both fail the length check.
+        let mut syms = self
+            .copy_encoder
+            .repair_with_id(ciphertext, params, object_id, index);
+        if syms.len() != 1 + index as usize {
+            return None;
+        }
+        self.copies_built = self.copies_built.saturating_add(1);
+        syms.pop()
+    }
+
+    /// Count `n` symbols sent as part of an ARQ retransmission outside
+    /// [`Self::repair_object`].
+    pub fn note_retransmit_symbols(&mut self, n: u64) {
+        self.retransmit_symbols = self.retransmit_symbols.saturating_add(n);
     }
 
     /// Source symbols planned for sending since this transport started.
@@ -380,6 +464,26 @@ impl Transport {
             .max(1);
         let repair = self.next_repairs(class, source);
         self.encoder.encode_scratch(ciphertext, params, repair)
+    }
+
+    /// [`Self::encode_scratch_with_class`], also returning the copies the
+    /// object is owed (see [`Self::set_defer_copies`]), which the symbols
+    /// do not include.
+    pub fn encode_scratch_deferring(
+        &mut self,
+        ciphertext: &[u8],
+        class: FlowClass,
+    ) -> (u32, &[Symbol]) {
+        let params = self.params_for(class);
+        let source = u32::try_from(ciphertext.len().div_ceil(usize::from(params.symbol_size)))
+            .unwrap_or(u32::MAX)
+            .max(1);
+        let repair = self.next_repairs(class, source);
+        let deferred = self.take_deferred_copies();
+        (
+            deferred,
+            self.encoder.encode_scratch(ciphertext, params, repair),
+        )
     }
 
     /// Zero-allocation encode using the transport encoder's internal scratch arena.
@@ -465,8 +569,18 @@ impl Transport {
         extra_repair: u32,
     ) -> Vec<Symbol> {
         let params = self.params_for(class);
-        self.encoder
-            .repair_with_id(ciphertext, params, object_id, extra_repair)
+        let syms = self
+            .encoder
+            .repair_with_id(ciphertext, params, object_id, extra_repair);
+        self.retransmit_symbols = self.retransmit_symbols.saturating_add(syms.len() as u64);
+        syms
+    }
+
+    /// Symbols built by [`Self::repair_object`] since this transport started:
+    /// what ARQ retransmission adds to the wire.
+    #[must_use]
+    pub fn retransmit_symbols(&self) -> u64 {
+        self.retransmit_symbols
     }
 
     /// As [`Self::repair_object`], cut at `symbol_size`: the size the object
@@ -481,8 +595,11 @@ impl Transport {
     ) -> Vec<Symbol> {
         let mut params = self.params_for(class);
         params.symbol_size = symbol_size;
-        self.encoder
-            .repair_with_id(ciphertext, params, object_id, extra_repair)
+        let syms = self
+            .encoder
+            .repair_with_id(ciphertext, params, object_id, extra_repair);
+        self.retransmit_symbols = self.retransmit_symbols.saturating_add(syms.len() as u64);
+        syms
     }
 
     /// Feed an observed loss fraction into `class`'s controller.
@@ -494,6 +611,11 @@ impl Transport {
     /// (`rekey`) so the new epoch keeps the measured path loss and ratio.
     pub fn adopt_controllers_from(&mut self, old: &Self) {
         self.controllers = old.controllers.clone();
+        // The session's FEC counters carry on across the rekey (#522).
+        self.source_symbols_planned = old.source_symbols_planned;
+        self.repair_symbols_planned = old.repair_symbols_planned;
+        self.retransmit_symbols = old.retransmit_symbols;
+        self.copies_built = old.copies_built;
     }
 
     /// Current repair ratio for the `Bulk` class controller.
@@ -537,9 +659,12 @@ impl Transport {
         self.controllers = Self::default_controllers();
     }
 
-    /// Total count of FEC symbols produced by the encoder.
+    /// Total count of FEC symbols produced by the encoder, deferred copies
+    /// included.
     pub fn total_symbols_tx(&self) -> u64 {
-        self.encoder.symbols_encoded()
+        self.encoder
+            .symbols_encoded()
+            .saturating_add(self.copies_built)
     }
 
     /// Total number of objects reconstructed via repair/parity shards across all classes.
@@ -1185,6 +1310,115 @@ mod tests {
         assert!((t2.bulk_repair_ratio() - ratio).abs() < 1e-6);
     }
 
+    /// #522: with deferral on, a one-symbol Bulk or Default object's copies
+    /// are owed, not encoded; everything else is encoded as before.
+    #[test]
+    fn copies_of_one_symbol_objects_are_deferred_only_when_asked() {
+        let one = vec![7u8; 1000];
+        let two = vec![7u8; 2000];
+        let mut t = Transport::new(vec![], 1200);
+        t.set_fec_repair_ratio(1.0);
+        // Off: copies are encoded with the object.
+        let (owed, syms) = t.encode_scratch_deferring(&one, FlowClass::Bulk);
+        assert_eq!((owed, syms.len()), (0, 2));
+        assert_eq!(t.take_deferred_copies(), 0);
+        t.set_defer_copies(true);
+        for class in [FlowClass::Bulk, FlowClass::Default] {
+            let (owed, syms) = t.encode_scratch_deferring(&one, class);
+            assert_eq!((owed, syms.len()), (1, 1), "{class:?}");
+            assert_eq!(
+                t.take_deferred_copies(),
+                0,
+                "taken by encode_scratch_deferring"
+            );
+        }
+        for class in [FlowClass::Realtime, FlowClass::Ack] {
+            let (owed, syms) = t.encode_scratch_deferring(&one, class);
+            assert_eq!(
+                (owed, syms.len()),
+                (0, 2),
+                "{class:?} keeps its copy inline"
+            );
+        }
+        // Two symbols: parity, not a copy.
+        let (owed, syms) = t.encode_scratch_deferring(&two, FlowClass::Bulk);
+        assert_eq!(owed, 0);
+        assert_eq!(syms.len(), 4);
+        // The planner path leaves the count for the caller to take.
+        let (_, repair, _) = t.plan_encode_with_class(one.len(), FlowClass::Default);
+        assert_eq!(repair, 0);
+        assert_eq!(t.take_deferred_copies(), 1);
+        assert_eq!(t.take_deferred_copies(), 0, "taken once");
+        // Owed copies still count as planned repair.
+        assert_eq!(t.repair_symbols_planned(), 1 + 1 + 1 + 1 + 1 + 2 + 1);
+    }
+
+    /// A TCP SYN keeps its copies inline, deferral or not.
+    #[test]
+    fn a_tcp_handshake_keeps_its_copies_inline() {
+        let mut t = Transport::new(vec![], 1200);
+        t.set_defer_copies(true);
+        let mut syn = vec![0u8; 40];
+        syn[0] = 0x45;
+        syn[2..4].copy_from_slice(&40u16.to_be_bytes());
+        syn[9] = 6;
+        syn[20 + 12] = 5 << 4;
+        syn[20 + 13] = 0x02;
+        let class = t.classify(&syn, false, 0);
+        assert!(
+            matches!(class, FlowClass::Bulk | FlowClass::Default),
+            "{class:?}"
+        );
+        let (owed, syms) = t.encode_scratch_deferring(&[1u8; 60], class);
+        assert_eq!(owed, 0);
+        assert_eq!(syms.len(), 1 + HANDSHAKE_REPAIRS as usize);
+    }
+
+    /// A deferred copy is the repair symbol the object would have carried.
+    #[test]
+    fn copy_symbol_is_the_objects_repair_symbol() {
+        let ct: Vec<u8> = (0..900u32).map(|i| (i * 7) as u8).collect();
+        for class in [FlowClass::Bulk, FlowClass::Default] {
+            let mut t = Transport::new(vec![], 1200);
+            let inline: Vec<Symbol> = t.repair_object(&ct, class, 42, 2);
+            assert_eq!(t.retransmit_symbols(), 3);
+            for index in 1..=2u32 {
+                let copy = t
+                    .copy_symbol_at(&ct, class, 42, index, 1200)
+                    .expect("one symbol");
+                assert_eq!(copy, inline[index as usize], "{class:?} #{index}");
+            }
+            assert_eq!(t.retransmit_symbols(), 3, "copies are not retransmissions");
+            assert_eq!(t.total_symbols_tx(), 3 + 2, "each copy counts once");
+            assert!(
+                t.copy_symbol_at(&ct, class, 42, 0, 1200).is_none(),
+                "index 0 is the source"
+            );
+            assert!(t.copy_symbol_at(&[], class, 42, 1, 1200).is_none());
+            assert!(
+                t.copy_symbol_at(&[1u8; 1201], class, 42, 1, 1200).is_none(),
+                "two symbols"
+            );
+            assert!(
+                t.copy_symbol_at(&[1u8; 1200], class, 42, 1, 1200).is_some(),
+                "exactly one"
+            );
+        }
+    }
+
+    #[test]
+    fn retransmit_symbols_count_repairs_and_noted_copies() {
+        let mut t = Transport::new(vec![], 1200);
+        assert_eq!(t.retransmit_symbols(), 0);
+        let syms = t.repair_object(&[3u8; 2000], FlowClass::Bulk, 9, 1);
+        assert_eq!(syms.len(), 3);
+        assert_eq!(t.retransmit_symbols(), 3);
+        t.note_retransmit_symbols(2);
+        assert_eq!(t.retransmit_symbols(), 5);
+        t.note_retransmit_symbols(u64::MAX);
+        assert_eq!(t.retransmit_symbols(), u64::MAX, "saturates");
+    }
+
     /// A repair cut at the size the object was first sent at, not the
     /// sender's size now (#538): a receiver holding one 1120-byte symbol
     /// completes the object with it.
@@ -1211,5 +1445,22 @@ mod tests {
             out = out.or(rx.decode(u64::from(s.object_id), s, cls, 0));
         }
         assert_eq!(out.as_deref(), Some(ct.as_slice()));
+    }
+
+    /// #522 review: a rekey carries the session's FEC counters.
+    #[test]
+    fn a_rekey_carries_the_fec_counters() {
+        let mut old = Transport::new(vec![], 1200);
+        old.set_fec_repair_ratio(1.0);
+        let _ = old.encode_scratch_with_class(&[1u8; 500], FlowClass::Bulk);
+        let _ = old.repair_object(&[1u8; 500], FlowClass::Bulk, 3, 1);
+        let _ = old.copy_symbol_at(&[1u8; 500], FlowClass::Bulk, 3, 1, 1200);
+        let mut new = Transport::new(vec![], 1200);
+        new.adopt_controllers_from(&old);
+        assert_eq!(new.source_symbols_planned(), old.source_symbols_planned());
+        assert_eq!(new.repair_symbols_planned(), old.repair_symbols_planned());
+        assert_eq!(new.retransmit_symbols(), 2);
+        assert_eq!(new.total_symbols_tx(), 1, "the copy built");
+        assert!(new.source_symbols_planned() > 0 && new.repair_symbols_planned() > 0);
     }
 }

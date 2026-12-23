@@ -6,6 +6,7 @@ pub mod addr;
 pub mod config;
 pub mod control;
 pub mod control_codec;
+mod copy_line;
 pub mod crypto_pool;
 pub mod ctrl_client;
 pub mod ctrl_conn;

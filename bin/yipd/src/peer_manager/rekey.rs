@@ -539,25 +539,7 @@ impl PeerManager {
         // `hp_key`) is intentionally left untouched here — see the doc
         // comment on `handle_rekey_resp`.
         let conn_tag = conn_tag_from_keys(&established.auth_key, &established.hp_key);
-        let mut dp = Box::new(DataPlane::new(
-            established,
-            conn_tag,
-            self.mode,
-            peer_addr,
-            self.obf_key.is_some(),
-            self.data_symbol_size,
-        ));
-        dp.set_clock_offset(self.fresh_clock_offset());
-        if self.data_symbol_pinned {
-            dp.pin_symbol_size();
-        }
-        if self.num_shards > 1 {
-            dp.set_shard(self.shard_id, self.num_shards);
-        }
-        dp.size_replay_for_peer(self.peer_shard_count(idx));
-        if self.crypto_workers > 0 {
-            dp.set_crypto_workers(self.crypto_workers);
-        }
+        let dp = self.new_dataplane(established, conn_tag, peer_addr, self.peer_shard_count(idx));
         let PeerSessionState::Established(epochs) = &mut self.peers[idx].state else {
             unreachable!("state cannot change between the two borrows above")
         };
@@ -701,25 +683,8 @@ impl PeerManager {
         self.peers[idx].rtt_ms = Some(now_ms.saturating_sub(rk.last_sent_ms) as u32);
 
         let conn_tag = conn_tag_from_keys(&established.auth_key, &established.hp_key);
-        let mut dp = Box::new(DataPlane::new(
-            established,
-            conn_tag,
-            self.mode,
-            peer_addr,
-            self.obf_key.is_some(),
-            self.data_symbol_size,
-        ));
-        dp.set_clock_offset(self.fresh_clock_offset());
-        if self.data_symbol_pinned {
-            dp.pin_symbol_size();
-        }
-        if self.num_shards > 1 {
-            dp.set_shard(self.shard_id, self.num_shards);
-        }
-        dp.size_replay_for_peer(self.peer_shard_count(idx));
-        if self.crypto_workers > 0 {
-            dp.set_crypto_workers(self.crypto_workers);
-        }
+        let mut dp =
+            self.new_dataplane(established, conn_tag, peer_addr, self.peer_shard_count(idx));
 
         // Prime the new epoch (BEFORE `dp` moves into `promote_from_rekey`
         // below), emitting via the helper. Clone the FULL `EgressDatagram`s

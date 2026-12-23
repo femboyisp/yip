@@ -825,6 +825,17 @@ For traffic flows where forward error correction is temporarily exhausted (e.g.,
 - **Selective Bitmap ACKs**: Receivers emit compact selective acknowledgment bitmasks indicating missing `object_id` ranges.
 - **Zero Redundant Retransmission**: Senders transmit only the specific missing parity symbols necessary to cross the rank threshold, minimizing retransmission bandwidth bloat.
 
+### Copies, Burst Loss and Wire Cost (#522)
+
+Most tunnelled packets fit one FEC symbol, and a one-symbol object can only be protected by sending it again. How those copies are sent decides what they are worth:
+
+- **Random loss is the easy case.** With independent drops at rate $p$, a packet and its copy are both lost with probability $p^2$: one copy per packet at 5% random loss leaves about 0.25% for ARQ.
+- **Burst loss is the hard case.** Losses come in runs, so a copy sent right behind its packet is usually lost with it. Measured with one copy per packet (UDP at 20 Mbit/s, 62 ms RTT), 5% Gilbert-Elliott loss in runs of 4 left 3.4-4.5% of packets lost when copies followed their packets, against 0.2-0.3% for the same rate of random loss.
+- **The copy line.** `yipd` holds each copy of a one-symbol packet (proactive Bulk copies, duplicates of UDP datagrams, the extra copies of a repeated retransmission) until 16-128 more packets have gone to the peer, or 4 ms (8 ms for a second copy) have passed, whichever comes first. The depth is four times the mean length of the loss runs the peer reports in its NACKs. A NACK for a packet whose copy is still waiting is not answered with a retransmission. In the same test, 5% burst loss then left 0.3-0.8% (5-8x less), and random loss was unchanged. The TUN pipeline, crypto-pool and inline paths send due copies behind the next packet, at the end of each TUN burst and on the tick; the poll, pipeline, QUIC and TLS loops also wake for a copy due on time alone. The sharded and AF_XDP loops do not, so there a copy owed to the last packet of a flight waits for the next packet or the 50 ms tick.
+- **Copies only where they pay.** Copying a fraction $f$ of packets spares $f \cdot p$ of them a retransmission at $f$ of the wire, so $1/p$ copies per loss avoided, where a retransmission costs one. Without an operator floor (`fec set --redundancy`), one-symbol Bulk packets therefore get copies only when every packet is protected (long path with headroom, loss of at least 0.25%), never a proportional share. Drops at a full bottleneck read as path loss and still cost retransmissions, bounded by the 2/5 retransmit budget: dropping the proportional copies did not make a clean, rate-limited path faster or cheaper, and about a third of runs through a 600 Mbit/s token bucket still cost 1.3-1.7 wire bytes per delivered byte. Telling a bottleneck's drops from path loss needs a signal the sender does not have. A retransmission still carries one copy (two for a repeat), on the copy line: a lost retransmission holds the inner TCP's data for another round trip, which measurably slowed TCP at 1-10% loss.
+- **Copies stop when the loss does.** The raw-loss estimate comes from packets sent without copies. While copies are on, one packet in 128 (1,024 at 4% or more) goes bare, and at least one every 20 ms, and the estimate's history halves every second, so copies stop about 10-15 s after the loss ends rather than a minute or more.
+- `yipctl fec status` shows repair and retransmitted symbols against source symbols, the raw-loss estimate and whether proactive copies are on.
+
 ---
 
 ## 8. Security & Threat Model

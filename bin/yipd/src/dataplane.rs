@@ -17,6 +17,10 @@ use yip_transport::{
 use yip_wire::{Codec, WireCodec as _};
 use zeroize::{Zeroize, Zeroizing};
 
+/// When a lone copy falls due on time alone, after its packet (tests).
+#[cfg(test)]
+const ONE_COPY: u64 = crate::copy_line::COPY_GAP_MS + 1;
+use crate::copy_line::{CopyLine, PendingCopy};
 use crate::crypto_pool::outbound::{
     EncryptTask, OutboundCryptoPool, MAX_PACKET_LEN as MAX_OUTBOUND_LEN,
 };
@@ -125,6 +129,19 @@ struct PeerCapabilities {
 }
 
 const SENT_LOG_CAPACITY: usize = 32_768;
+
+/// The receiver's least reordering grace: a gap younger than this is not yet
+/// reported, and one an original fills at 80% of it or later widens it (a
+/// copy never does).
+const BASE_REORDER_GRACE_MS: u64 = 5;
+
+// Copies are timed to fill a gap before it is reported (#522): on time one
+// leaves at most `MAX_COPY_WAIT_US` after its packet, which the receiver's
+// floored ms clock reads up to 1 ms longer. A late wake can push it further;
+// that costs at most one spurious NACK and never widens the grace, as the
+// receiver reads a copy as a repair.
+const _: () =
+    assert!(crate::copy_line::MAX_COPY_WAIT_US + 1_000 <= BASE_REORDER_GRACE_MS * 1_000 * 4 / 5);
 
 // ── MTU black-hole detection (RFC 8899 §4.3, §5.2, #536) ─────────────────────
 // Loss reports only raise the suspicion: at high rates the peer gives up on
@@ -238,7 +255,10 @@ const RETX_BUFFER_MAX: usize = 32_768;
 const RETX_BUFFER_TTL_MS: u64 = 2000;
 
 // A retransmission is the whole object plus this many repair symbols, so it
-// survives losses of its own. A repeat means the last one did not get through.
+// survives losses of its own: alone, a lost retransmission holds the inner
+// TCP's data for another round trip (#522: 1-10% random loss ran 10-35% slower).
+// A repeat means the last one did not get through. For a one-symbol object the
+// repair symbols are copies, and go on the copy line rather than right behind it.
 const RETX_REPAIR_FIRST: u32 = 1;
 const RETX_REPAIR_REPEAT: u32 = 2;
 
@@ -683,6 +703,21 @@ pub struct DataPlane {
     pub(crate) control_scratch: Vec<u8>,
     /// Reused scratch for ARQ retransmit datagrams (control-path sends).
     retx_scratch: Vec<yip_io::poll::EgressDatagram>,
+    /// Earliest time (ms) any copy may fall due, shared with the other data
+    /// planes of a `PeerManager`: lowered whenever a copy is owed, so the
+    /// manager reads it instead of scanning every peer (#522). A lower bound
+    /// only: copies sent by count leave it stale low, and the manager rescans
+    /// once it has passed. `u64::MAX` is nothing owed.
+    copy_hint: Arc<AtomicU64>,
+    /// Copies of one-symbol objects owed to the peer, spaced from their
+    /// packets (#522).
+    copy_line: CopyLine,
+    /// Copies due and built, for the caller to send (see
+    /// [`DataPlane::take_copies`]).
+    copy_out: Vec<yip_io::poll::EgressDatagram>,
+    /// Reused scratch: `(counter, copies owed)` of the packets
+    /// `collect_sealed` framed.
+    sealed_sent: Vec<(u64, u32)>,
     /// Reused scratch holding exactly one entry: the sealed feedback Control
     /// packet built by `tick`, addressed to `peer_addr`.
     tick_scratch: Vec<yip_io::poll::EgressDatagram>,
@@ -755,11 +790,12 @@ fn frame_symbols_with_class_into(
     class: FlowClass,
     now_ms: u64,
     out: &mut Vec<yip_io::poll::EgressDatagram>,
-) {
+) -> u32 {
     // Everything but the frame itself keeps the plain counter.
     let (counter, _) = split_wire_counter(wire_counter);
     let sent_symbol_size = transport.params_for(class).symbol_size;
-    let symbols = transport.encode_scratch_with_class(ciphertext, class);
+    // Copies owed rather than framed now; the caller schedules them.
+    let (deferred, symbols) = transport.encode_scratch_deferring(ciphertext, class);
     let pkt_wire_len = u16::try_from(ciphertext.len()).unwrap_or(u16::MAX);
     sent_log.insert(counter, class, pkt_wire_len);
     let source_symbols = symbols
@@ -771,11 +807,12 @@ fn frame_symbols_with_class_into(
         })
         .filter(|&more| more)
         .count();
-    if class == FlowClass::Bulk && symbols.len() == source_symbols {
+    if class == FlowClass::Bulk && symbols.len() == source_symbols && deferred == 0 {
         sent_log.mark_bare(counter);
     }
 
-    if class.params().arq {
+    // A deferred copy is built from this buffer, whatever the class.
+    if class.params().arq || deferred > 0 {
         if let Some(oid) = symbols.first().map(|s| s.object_id) {
             let mut buf = retx_buf_pool
                 .pop()
@@ -825,6 +862,7 @@ fn frame_symbols_with_class_into(
         let _ = &wire_payload_scratch;
         out.push(dg);
     }
+    deferred
 }
 
 #[expect(
@@ -848,9 +886,9 @@ fn frame_symbols_into(
     effective_inner: &[u8],
     now_ms: u64,
     out: &mut Vec<yip_io::poll::EgressDatagram>,
-) {
+) -> (FlowClass, u32) {
     let class = transport.classify(effective_inner, l2, now_ms);
-    frame_symbols_with_class_into(
+    let deferred = frame_symbols_with_class_into(
         transport,
         sent_log,
         retx,
@@ -867,6 +905,7 @@ fn frame_symbols_into(
         now_ms,
         out,
     );
+    (class, deferred)
 }
 
 impl DataPlane {
@@ -991,7 +1030,11 @@ impl DataPlane {
             ctrl_codec,
             ctrl_send_nonce: established.ctrl_send_nonce,
             ctrl_replay: established.ctrl_replay,
-            transport: Transport::new(vec![], symbol_size),
+            transport: {
+                let mut t = Transport::new(vec![], symbol_size);
+                t.set_defer_copies(true);
+                t
+            },
             configured_symbol_size: symbol_size,
             too_big_seen: 0,
             too_big_peer_seen: 0,
@@ -1008,7 +1051,7 @@ impl DataPlane {
             sent_log: SentLog::new(SENT_LOG_CAPACITY),
             retx: RetxBuffer::new(RETX_BUFFER_MAX, RETX_BUFFER_TTL_MS),
             detector: {
-                let mut detector = LossDetector::new(5, SENT_LOG_CAPACITY);
+                let mut detector = LossDetector::new(BASE_REORDER_GRACE_MS, SENT_LOG_CAPACITY);
                 detector.set_retry_ms(NACK_RETRY_DEFAULT_MS);
                 detector
             },
@@ -1057,8 +1100,12 @@ impl DataPlane {
             egress_pool: Vec::new(),
             retx_buf_pool: Vec::new(),
             inner_scratch: Vec::new(),
+            copy_hint: Arc::new(AtomicU64::new(u64::MAX)),
             control_scratch: Vec::new(),
             retx_scratch: Vec::new(),
+            copy_line: CopyLine::new(),
+            copy_out: Vec::new(),
+            sealed_sent: Vec::new(),
             tick_scratch: Vec::new(),
             seal_buf: Vec::new(),
             wire_payload_scratch: Vec::new(),
@@ -1166,6 +1213,7 @@ impl DataPlane {
             repair_symbols_tx: self.transport.repair_symbols_planned(),
             bulk_raw_loss_pct: (self.transport.bulk_raw_loss() * 100.0) as f32,
             bulk_proactive: self.transport.bulk_proactive(),
+            retransmit_symbols_tx: self.transport.retransmit_symbols(),
         }
     }
 
@@ -1248,6 +1296,9 @@ impl DataPlane {
         self.rtt = old.rtt.for_new_counters();
         self.detector.adopt_reorder_from(&old.detector);
         self.transport.adopt_controllers_from(&old.transport);
+        // The loss runs carry over; copies owed under the old keys do not.
+        self.copy_line.adopt_from(&mut old.copy_line);
+        old.copy_out.clear();
         self.transport.set_symbol_size(old.transport.symbol_size());
         self.plpmtu = old.plpmtu.clone();
         self.pmtu = old.pmtu.clone();
@@ -1693,6 +1744,141 @@ impl DataPlane {
             .retx_budget
             .saturating_add(symbols.saturating_mul(RETX_EARN_PER_SYMBOL))
             .min(RETX_BUDGET_MAX);
+        // Copies this packet made due go out behind it.
+        out.append(&mut self.copy_out);
+    }
+
+    /// An object went to the peer owing `copies` copies: schedule them on the
+    /// copy line, and build any copies now due.
+    fn object_sent(&mut self, counter: u64, copies: u32, now_ms: u64) {
+        self.copy_line.on_sent(1);
+        for now in self.copy_line.schedule(counter, copies, false, now_ms) {
+            self.emit_copy(now, now_ms);
+        }
+        self.release_copies(now_ms);
+        self.note_copies();
+    }
+
+    /// Share the time copies may next fall due with the `PeerManager`.
+    fn note_copies(&self) {
+        if let Some(due) = self.next_copy_due_ms() {
+            // One thread drives a PeerManager and its data planes: a plain
+            // load and store, not a locked read-modify-write. (An atomic only
+            // so the data plane stays `Send`.)
+            let hint = self.copy_hint.load(Ordering::Relaxed);
+            self.copy_hint.store(hint.min(due), Ordering::Relaxed);
+        }
+    }
+
+    /// Owe `copies` retransmission copies of `counter`, as a NACK does.
+    #[cfg(test)]
+    pub(crate) fn owe_copies(&mut self, counter: u64, copies: u32, now_ms: u64) {
+        for due in self.copy_line.schedule(counter, copies, true, now_ms) {
+            self.emit_copy(due, now_ms);
+        }
+        self.note_copies();
+    }
+
+    /// Report owed copies through `hint` (the manager's, shared by its peers).
+    pub fn share_copy_hint(&mut self, hint: Arc<AtomicU64>) {
+        self.copy_hint = hint;
+        self.note_copies();
+    }
+
+    /// Build every copy due at `now_ms` into `copy_out`.
+    fn release_copies(&mut self, now_ms: u64) {
+        while let Some(copy) = self.copy_line.pop_due(now_ms) {
+            self.emit_copy(copy, now_ms);
+        }
+    }
+
+    /// Build `copy` from the packet kept for it. A packet the retransmit
+    /// buffer no longer holds gets no copy.
+    fn emit_copy(&mut self, copy: PendingCopy, now_ms: u64) {
+        let Some((ct, class, oid)) = self.sealed_for_resend(copy.counter, now_ms) else {
+            return;
+        };
+        let size = self
+            .retx
+            .symbol_size(copy.counter)
+            .unwrap_or_else(|| self.transport.params_for(class).symbol_size);
+        let Some(sym) = self
+            .transport
+            .copy_symbol_at(&ct, class, oid, copy.index, size)
+        else {
+            return;
+        };
+        if copy.retransmit {
+            self.transport.note_retransmit_symbols(1);
+        }
+        let wire_counter = self.sent_wire_counter(copy.counter);
+        let frame = wire_glue::symbol_to_frame(self.conn_tag, &sym, wire_counter, class);
+        let dg_bytes = self.codec.frame(&frame);
+        let mut pkt = Vec::with_capacity(1 + dg_bytes.len());
+        pkt.push(self.data_type(now_ms) as u8);
+        pkt.extend_from_slice(&dg_bytes);
+        self.copy_out.push(yip_io::poll::EgressDatagram {
+            fate: oid,
+            dst: self.peer_addr,
+            bytes: pkt,
+            df_clear: false,
+        });
+    }
+
+    /// The sealed packet `counter` as first sent, with its class and object
+    /// id, from the retransmit buffer: resealed under its own step's key when
+    /// the buffer kept the plaintext. `None` once the buffer has let it go or
+    /// its key is gone.
+    fn sealed_for_resend(
+        &mut self,
+        counter: u64,
+        now_ms: u64,
+    ) -> Option<(Vec<u8>, FlowClass, u16)> {
+        let (mut ct, class, oid, is_plaintext) = self
+            .retx
+            .get_with_kind(counter, now_ms)
+            .map(|(b, cls, oid, is_pt)| (b.to_vec(), cls, oid, is_pt))?;
+        if !is_plaintext {
+            return Some((ct, class, oid));
+        }
+        let pt_len = ct.len();
+        let wire_counter = self.sent_wire_counter(counter);
+        let cipher = if counter >= self.send_step_from {
+            &self.send_cipher
+        } else if counter >= self.prev_send_step_from {
+            let Some(prev) = self.prev_send_cipher.as_ref() else {
+                ct.zeroize();
+                return None;
+            };
+            prev
+        } else {
+            ct.zeroize();
+            return None;
+        };
+        ct.resize(pt_len + 16, 0);
+        let Ok(ct_len) = cipher.seal_in_place(wire_counter, &mut ct, pt_len) else {
+            ct.zeroize();
+            return None;
+        };
+        ct.truncate(ct_len);
+        Some((ct, class, oid))
+    }
+
+    /// Copies due by `now_ms`, built and moved to `out`: the end of a TUN
+    /// burst and the tick send them, since a copy owed to the last packet of
+    /// a flight has no later packet to go behind.
+    pub fn take_copies(&mut self, now_ms: u64, out: &mut Vec<yip_io::poll::EgressDatagram>) {
+        self.release_copies(now_ms);
+        out.append(&mut self.copy_out);
+    }
+
+    /// When the earliest owed copy falls due on time alone.
+    pub fn next_copy_due_ms(&self) -> Option<u64> {
+        if self.copy_out.is_empty() {
+            self.copy_line.next_due_ms()
+        } else {
+            Some(0)
+        }
     }
 
     /// Whether the smallest measured round trip is under
@@ -1748,12 +1934,14 @@ impl DataPlane {
         let class = self.transport.classify(effective_inner, self.l2, now_ms);
         let ct_len = pt_len.saturating_add(16);
         let (object_id, repair, params) = self.transport.plan_encode_with_class(ct_len, class);
+        // Copies owed rather than framed by the worker; see `object_sent`.
+        let deferred = self.transport.take_deferred_copies();
         let source_symbols = ct_len.div_ceil(usize::from(params.symbol_size)).max(1);
         let total_symbols = source_symbols.saturating_add(repair as usize);
 
         let pkt_wire_len = u16::try_from(ct_len).unwrap_or(u16::MAX);
         self.sent_log.insert(counter, class, pkt_wire_len);
-        if class == FlowClass::Bulk && repair == 0 {
+        if class == FlowClass::Bulk && repair == 0 && deferred == 0 {
             self.sent_log.mark_bare(counter);
         }
 
@@ -1767,13 +1955,15 @@ impl DataPlane {
         // connections at 10-48 Mbit/s).
         const CLEAN_RETX_WARMUP_PACKETS: u64 = 1024;
         const CLEAN_RETX_COOLDOWN_MS: u64 = 10_000;
-        let buffer_retx = class.params().arq
-            && (!self.short_path()
-                || counter < CLEAN_RETX_WARMUP_PACKETS
-                || repair > 0
-                || self
-                    .last_loss_seen_ms
-                    .is_some_and(|t| now_ms.saturating_sub(t) <= CLEAN_RETX_COOLDOWN_MS));
+        // A deferred copy is built from this buffer, whatever the class.
+        let buffer_retx = deferred > 0
+            || (class.params().arq
+                && (!self.short_path()
+                    || counter < CLEAN_RETX_WARMUP_PACKETS
+                    || repair > 0
+                    || self
+                        .last_loss_seen_ms
+                        .is_some_and(|t| now_ms.saturating_sub(t) <= CLEAN_RETX_COOLDOWN_MS)));
         if buffer_retx {
             let mut buf = self
                 .retx_buf_pool
@@ -1798,6 +1988,7 @@ impl DataPlane {
             .retx_budget
             .saturating_add(sym_count.saturating_mul(RETX_EARN_PER_SYMBOL))
             .min(RETX_BUDGET_MAX);
+        self.object_sent(counter, deferred, now_ms);
 
         Some(crate::pipeline_work::OutboundWorkItem {
             buf_idx,
@@ -1894,7 +2085,7 @@ impl DataPlane {
         };
         self.rtt.on_send(counter, now_ms);
         let wire_counter = self.session.wire_counter(counter);
-        frame_symbols_into(
+        let (_, deferred) = frame_symbols_into(
             &mut self.transport,
             &mut self.sent_log,
             &mut self.retx,
@@ -1912,6 +2103,7 @@ impl DataPlane {
             now_ms,
             out,
         );
+        self.object_sent(counter, deferred, now_ms);
     }
 
     /// Frame every packet the outbound crypto pool has finished, in order.
@@ -1930,8 +2122,9 @@ impl DataPlane {
         let conn_tag = self.conn_tag;
         let peer_addr = self.peer_addr;
         let start = out.len();
+        let mut sent = std::mem::take(&mut self.sealed_sent);
         pool.drain_completed(|dg| {
-            frame_symbols_with_class_into(
+            let deferred = frame_symbols_with_class_into(
                 transport,
                 sent_log,
                 retx,
@@ -1949,8 +2142,14 @@ impl DataPlane {
                 now_ms,
                 out,
             );
+            sent.push((split_wire_counter(dg.counter).0, deferred));
         });
         crate::wire_glue::defer_repeats(out, start);
+        for &(counter, deferred) in &sent {
+            self.object_sent(counter, deferred, now_ms);
+        }
+        sent.clear();
+        self.sealed_sent = sent;
     }
 
     /// End of a TUN burst: wait for the outbound crypto pool to finish what was
@@ -2185,8 +2384,14 @@ impl DataPlane {
                 let allow_next = self.allow_next(now_ms);
                 let fallback = self.fallback_step(now_ms, phase);
 
-                // Notify the loss detector that we saw this counter.
-                self.detector.on_seen(counter, now_ms);
+                // Notify the loss detector that we saw this counter. A copy or
+                // parity filling a gap is a repaired loss, never reordering,
+                // however late it comes (#522).
+                if sym.is_repair() {
+                    self.detector.on_seen_repair(counter, now_ms);
+                } else {
+                    self.detector.on_seen(counter, now_ms);
+                }
 
                 // Feed the symbol to the FEC reassembler; continue until an object decodes.
                 let ciphertext = match self
@@ -2528,11 +2733,25 @@ impl DataPlane {
                 // is the receiver guarding against a lost report.
                 let min_gap_ms = self.rtt.srtt_ms().unwrap_or(0).saturating_mul(3) / 4;
 
+                // How long the peer's loss runs are sets how far copies
+                // are spaced from their packets.
+                if own_high {
+                    self.copy_line
+                        .observe_missing(&report.missing, self.session.stride());
+                }
+                // Copies already due go now, so only those still ahead of
+                // their time hold a NACK back.
+                self.release_copies(now_ms);
+
                 for &missing_counter in &report.missing {
                     if self
                         .retx
                         .recently_retransmitted(missing_counter, now_ms, min_gap_ms)
                     {
+                        continue;
+                    }
+                    // A copy still on the line is about to answer this NACK.
+                    if self.copy_line.is_pending(missing_counter) {
                         continue;
                     }
                     let Some((ct_len_raw, cls, oid, is_plaintext)) = self
@@ -2576,11 +2795,7 @@ impl DataPlane {
                     let Some(left) = self.retx_budget.checked_sub(cost) else {
                         break;
                     };
-                    let Some(mut ct) = self
-                        .retx
-                        .get_with_kind(missing_counter, now_ms)
-                        .map(|(b, _, _, _)| b.to_vec())
-                    else {
+                    let Some((ct, _, _)) = self.sealed_for_resend(missing_counter, now_ms) else {
                         continue;
                     };
                     self.retx_budget = left;
@@ -2589,29 +2804,25 @@ impl DataPlane {
                     // Count this retransmit for observability.
                     self.arq_retx_count = self.arq_retx_count.saturating_add(1);
 
-                    if is_plaintext {
-                        let pt_len = ct.len();
-                        let wire_counter = self.sent_wire_counter(missing_counter);
-                        let cipher = if missing_counter >= self.send_step_from {
-                            &self.send_cipher
-                        } else {
-                            let Some(prev) = self.prev_send_cipher.as_ref() else {
-                                ct.zeroize();
-                                continue;
-                            };
-                            prev
-                        };
-                        ct.resize(pt_len + 16, 0);
-                        let Ok(ct_len) = cipher.seal_in_place(wire_counter, &mut ct, pt_len) else {
-                            ct.zeroize();
-                            continue;
-                        };
-                        ct.truncate(ct_len);
-                    }
+                    // A one-symbol packet goes again now and its extra
+                    // copies go on the copy line: framed right behind it, a
+                    // burst that took the packet takes them too (#522).
+                    let inline_repair = if source == 1 {
+                        for due in
+                            self.copy_line
+                                .schedule(missing_counter, extra_repair, true, now_ms)
+                        {
+                            self.emit_copy(due, now_ms);
+                        }
+                        self.note_copies();
+                        0
+                    } else {
+                        extra_repair
+                    };
                     // Generate fresh repair symbols with the original object_id.
                     let repair_syms =
                         self.transport
-                            .repair_object_at(&ct, cls, oid, extra_repair, sym);
+                            .repair_object_at(&ct, cls, oid, inline_repair, sym);
 
                     // Frame and collect all repair datagrams, under the
                     // phase the packet was sealed with.
@@ -4836,16 +5047,300 @@ mod tests {
         stock_retx(&mut a, 2, 0);
         a.rtt.on_send(1, 0);
         // Round trip of 100 ms, and the first NACK for counter 0.
-        assert_eq!(feed_report(&mut a, &mut b, 1, vec![0], 100), 2, "k=1 + 1");
+        assert_eq!(
+            feed_report(&mut a, &mut b, 1, vec![0], 100),
+            1,
+            "k=1 now..."
+        );
+        assert_eq!(a.copy_line.len(), 1, "...and one copy owed behind it");
+        let mut first = Vec::new();
+        a.take_copies(100 + ONE_COPY, &mut first);
+        assert_eq!(first.len(), 1);
         assert_eq!(a.rtt.srtt_ms(), Some(100));
         assert_eq!(feed_report(&mut a, &mut b, 1, vec![0], 110), 0);
         assert_eq!(feed_report(&mut a, &mut b, 1, vec![0], 174), 0);
         assert_eq!(
             feed_report(&mut a, &mut b, 1, vec![0], 175),
-            3,
-            "overdue repair is re-sent with more protection"
+            1,
+            "overdue repair is re-sent at once..."
         );
+        assert_eq!(a.copy_line.len(), 2, "...with two copies owed behind it");
+        assert!(a.copy_line.is_pending(0));
+        // A NACK while the copies are owed waits for them.
+        a.retx.mark_retransmitted(0, 0);
+        assert_eq!(feed_report(&mut a, &mut b, 1, vec![0], 176), 0);
+        let mut out = Vec::new();
+        a.take_copies(crate::copy_line::copy_due_ms(175, 1, 2), &mut out);
+        assert_eq!(out.len(), 1, "the first copy after half the gap...");
+        a.take_copies(175 + ONE_COPY, &mut out);
+        assert_eq!(
+            out.len(),
+            2,
+            "...the second all of it, inside the peer's grace"
+        );
+        assert!(out.iter().all(|d| d.fate == 1), "copies of object 1");
         assert_eq!(a.arq_retx_count, 2);
+        assert_eq!(
+            a.transport.retransmit_symbols(),
+            5,
+            "1 + 1 copy, then 1 + 2 copies"
+        );
+    }
+
+    /// #522: a one-symbol packet's copy waits on the copy line for
+    /// `MIN_DEPTH` more packets, then goes out behind the packet that made it
+    /// due, and decodes on its own at the peer.
+    #[test]
+    fn a_copy_goes_out_depth_packets_later_and_decodes_alone() {
+        use crate::copy_line::MIN_DEPTH;
+        let (mut a, mut b) = dataplane_pair(TunnelMode::L3Tun, false);
+        a.transport.set_fec_repair_ratio(1.0);
+        let first = vec![0x11u8; 300];
+        let mut out = Vec::new();
+        a.on_tun_into(&first, 0, &mut out);
+        assert_eq!(out.len(), 1, "the packet alone; its copy is owed");
+        assert!(a.copy_line.is_pending(0));
+        assert_eq!(a.next_copy_due_ms(), Some(ONE_COPY));
+        let original = out.remove(0);
+        for i in 1..MIN_DEPTH {
+            a.on_tun_into(&[0x22u8; 300], 0, &mut out);
+            assert_eq!(
+                out.len(),
+                usize::try_from(i).unwrap(),
+                "no copy yet after {i}"
+            );
+        }
+        a.on_tun_into(&[0x22u8; 300], 0, &mut out);
+        let n = usize::try_from(MIN_DEPTH).unwrap();
+        assert_eq!(out.len(), n + 1, "the first copy is due");
+        let copy = out.pop().unwrap();
+        assert_eq!(copy.fate, original.fate, "a copy of the first packet");
+        assert_ne!(copy.bytes, original.bytes, "a repair symbol, not a resend");
+        assert!(!a.copy_line.is_pending(0));
+        // The packet is lost; its copy alone delivers it.
+        match b.on_udp_datagram(&copy.bytes, 1) {
+            Outcome::TunWrite(payload) => assert_eq!(payload, &first[..]),
+            _ => panic!("the copy must decode on its own"),
+        }
+        assert_eq!(
+            a.transport.retransmit_symbols(),
+            0,
+            "a copy is not a retransmission"
+        );
+    }
+
+    /// #522: only a packet owing a copy, or of an ARQ class, is kept for
+    /// resending: a Default datagram without one is not.
+    #[test]
+    fn only_packets_owing_copies_or_arq_are_kept() {
+        let (mut a, _b) = dataplane_pair(TunnelMode::L3Tun, false);
+        let inner = vec![0x44u8; 200];
+        let mut out = Vec::new();
+        a.on_tun_into(&inner, 10, &mut out);
+        assert_eq!(out.len(), 1);
+        assert!(
+            a.retx.get(0, 10).is_none(),
+            "Default, no copy owed: not kept"
+        );
+        a.transport.set_fec_repair_ratio(1.0);
+        a.on_tun_into(&inner, 11, &mut out);
+        assert!(a.retx.get(1, 11).is_some(), "a copy owed: kept to build it");
+    }
+
+    /// #522: a packet and its first copy lost, the second copy fills the gap.
+    /// It is a repair, so the grace stays where it was however late it lands
+    /// (on time, or past 80% of the grace and past the grace itself, as a
+    /// loaded sender can make it); widened, the grace would hold back every
+    /// loss report after it. The original turning up after it is a
+    /// duplicate: dropped, not delivered twice, and no widening either.
+    #[test]
+    fn a_copy_filling_a_gap_never_widens_the_receivers_grace() {
+        for delay in [0u64, 1, 4, 6] {
+            let (mut a, mut b) = dataplane_pair(TunnelMode::L3Tun, false);
+            a.transport.set_fec_repair_ratio(1.0);
+            let mut out = Vec::new();
+            for (i, tag) in [0x50u8, 0x51, 0x52].into_iter().enumerate() {
+                a.on_tun_into(&[tag; 200], 100, &mut out);
+                assert_eq!(out.len(), i + 1);
+            }
+            // Owe packet 1 two copies, as proactive protection at 4% loss or
+            // a repeated retransmission does.
+            a.copy_line.clear();
+            a.copy_line.schedule(1, 2, false, 100);
+            // Packet 1 is lost; packet 2 reveals the gap.
+            for dg in [&out[0], &out[2]] {
+                assert!(matches!(
+                    b.on_udp_datagram(&dg.bytes, 100),
+                    Outcome::TunWrite(_)
+                ));
+            }
+            // A 62 ms path, so the grace may widen (it is capped at the
+            // round trip).
+            b.detector.set_round_trip(Some(62), Some(62));
+            let base = b.detector.grace_ms();
+            assert_eq!(base, BASE_REORDER_GRACE_MS);
+            // Nothing more is sent: the copies go on time alone.
+            let fate = out[1].fate;
+            let mut copies = Vec::new();
+            let mut at = 100;
+            while copies.len() < 2 {
+                at += 1;
+                assert!(at < 200, "copies never released");
+                a.take_copies(at, &mut copies);
+            }
+            assert!(copies.iter().all(|d| d.fate == fate), "copies of packet 1");
+            // Copy 1 is lost too; copy 2 delivers packet 1, `delay` ms late.
+            let land = at + delay;
+            if land - 100 >= base {
+                // Past the grace the gap is reported first.
+                let _ = b.tick(land);
+            }
+            match b.on_udp_datagram(&copies[1].bytes, land) {
+                Outcome::TunWrite(payload) => assert_eq!(payload, &[0x51u8; 200][..]),
+                _ => panic!("the second copy must decode on its own"),
+            }
+            assert_eq!(
+                b.detector.grace_ms(),
+                base,
+                "copy 2 at {} ms widened the grace",
+                land - 100
+            );
+            assert!(
+                matches!(b.on_udp_datagram(&out[1].bytes, land + 1), Outcome::None),
+                "the late original is a duplicate"
+            );
+            assert_eq!(b.detector.grace_ms(), base, "the late original widened it");
+        }
+    }
+
+    /// #522: an original (a source symbol) still widens the grace when it
+    /// turns up late, sooner than any repair could, and a duplicate of a
+    /// delivered original changes nothing, as before.
+    #[test]
+    fn a_late_original_still_widens_the_receivers_grace() {
+        let (mut a, mut b) = dataplane_pair(TunnelMode::L3Tun, false);
+        let mut out = Vec::new();
+        for tag in [0x70u8, 0x71, 0x72] {
+            a.on_tun_into(&[tag; 200], 100, &mut out);
+        }
+        assert_eq!(out.len(), 3, "no copies");
+        for dg in [&out[0], &out[2]] {
+            assert!(matches!(
+                b.on_udp_datagram(&dg.bytes, 100),
+                Outcome::TunWrite(_)
+            ));
+        }
+        b.detector.set_round_trip(Some(62), Some(62));
+        let base = b.detector.grace_ms();
+        // Past the grace packet 1 is reported; 1 ms later it turns up.
+        let _ = b.tick(100 + base);
+        assert!(matches!(
+            b.on_udp_datagram(&out[1].bytes, 106),
+            Outcome::TunWrite(_)
+        ));
+        let widened = b.detector.grace_ms();
+        assert!(widened > base, "an original 6 ms late must widen the grace");
+        assert!(matches!(
+            b.on_udp_datagram(&out[1].bytes, 107),
+            Outcome::None
+        ));
+        assert_eq!(b.detector.grace_ms(), widened, "a duplicate changed it");
+    }
+
+    /// #522: the receiver tells copies from originals by the symbol alone.
+    #[test]
+    fn copies_read_as_repair_and_originals_do_not() {
+        let (mut a, _b) = dataplane_pair(TunnelMode::L3Tun, false);
+        a.transport.set_fec_repair_ratio(1.0);
+        let mut out = Vec::new();
+        a.on_tun_into(&[0x60; 200], 100, &mut out);
+        a.copy_line.clear();
+        a.copy_line.schedule(0, 2, false, 100);
+        let mut copies = Vec::new();
+        a.take_copies(200, &mut copies);
+        assert_eq!(copies.len(), 2);
+        let symbol = |dg: &[u8]| {
+            let frame = a.codec.deframe_borrowed(&dg[1..]).expect("our own frame");
+            wire_glue::frame_ref_to_symbol(&frame).expect("a symbol").0
+        };
+        assert!(!symbol(&out[0].bytes).is_repair(), "the original");
+        for c in &copies {
+            assert!(symbol(&c.bytes).is_repair(), "a copy");
+        }
+    }
+
+    /// #522: with nothing more to send, a copy goes once its gap has passed,
+    /// through `take_copies`; a packet the buffer let go gets none.
+    #[test]
+    fn a_copy_goes_after_its_gap_and_needs_the_buffered_packet() {
+        let (mut a, mut b) = dataplane_pair(TunnelMode::L3Tun, false);
+        a.transport.set_fec_repair_ratio(1.0);
+        let inner = vec![0x33u8; 200];
+        let mut out = Vec::new();
+        a.on_tun_into(&inner, 100, &mut out);
+        assert_eq!(out.len(), 1);
+        assert_eq!(a.next_copy_due_ms(), Some(100 + ONE_COPY));
+        let mut copies = Vec::new();
+        a.take_copies(100 + ONE_COPY - 1, &mut copies);
+        assert!(copies.is_empty(), "not yet");
+        a.take_copies(100 + ONE_COPY, &mut copies);
+        assert_eq!(copies.len(), 1);
+        assert_eq!(a.next_copy_due_ms(), None);
+        match b.on_udp_datagram(&copies[0].bytes, 101) {
+            Outcome::TunWrite(payload) => assert_eq!(payload, &inner[..]),
+            _ => panic!("the copy must decode on its own"),
+        }
+        // A copy whose packet the buffer has let go (TTL) is dropped.
+        a.on_tun_into(&inner, 200, &mut out);
+        let mut none = Vec::new();
+        a.take_copies(200 + RETX_BUFFER_TTL_MS + 1, &mut none);
+        assert!(none.is_empty());
+        assert!(a.copy_line.is_empty());
+        // A built copy not yet taken counts as due now.
+        a.on_tun_into(&inner, 300, &mut out);
+        a.release_copies(300 + ONE_COPY);
+        assert_eq!(a.next_copy_due_ms(), Some(0));
+    }
+
+    /// #522: the pipeline planner keeps the plaintext; a copy is sealed under
+    /// the packet's own counter and step, and decodes at the peer.
+    #[test]
+    fn a_pipeline_copy_is_sealed_from_the_kept_plaintext() {
+        let (mut a, mut b) = dataplane_pair(TunnelMode::L3Tun, false);
+        a.transport.set_fec_repair_ratio(1.0);
+        let mut inner = vec![0u8; 120];
+        inner[0] = 0x45;
+        inner[2..4].copy_from_slice(&120u16.to_be_bytes());
+        inner[9] = 17;
+        let item = a.prepare_outbound_item(&inner, 0, 10).unwrap();
+        assert_eq!(item.repair, 0);
+        let mut copies = Vec::new();
+        a.take_copies(10 + ONE_COPY, &mut copies);
+        assert_eq!(copies.len(), 1);
+        assert_eq!(copies[0].fate, item.object_id);
+        match b.on_udp_datagram(&copies[0].bytes, 11) {
+            Outcome::TunWrite(payload) => assert_eq!(payload, &inner[..]),
+            _ => panic!("the copy must decode on its own"),
+        }
+        // Resealing reproduces the packet the pool or a worker would seal.
+        let (ct, class, oid) = a.sealed_for_resend(0, 10).expect("kept");
+        assert_eq!(ct.len(), inner.len() + 16);
+        assert_eq!((class, oid), (item.class, item.object_id));
+        assert!(a.sealed_for_resend(99, 10).is_none(), "never sent");
+    }
+
+    /// #522: reports of long loss runs space copies further apart.
+    #[test]
+    fn loss_runs_in_reports_deepen_the_copy_line() {
+        use crate::copy_line::MIN_DEPTH;
+        let (mut a, mut b) = dataplane_pair(TunnelMode::L3Tun, false);
+        stock_retx(&mut a, 2_000, 0);
+        assert_eq!(a.copy_line.depth(), MIN_DEPTH);
+        for i in 0..100u64 {
+            let run: Vec<u64> = (i * 10..i * 10 + 8).collect();
+            feed_report(&mut a, &mut b, 1_999, run, 1 + i);
+        }
+        assert!(a.copy_line.depth() > MIN_DEPTH, "{}", a.copy_line.depth());
     }
 
     /// A repeated NACK is a request, not evidence of more loss.
@@ -4878,25 +5373,32 @@ mod tests {
             let missing = (i * nacks..(i + 1) * nacks).collect();
             sent += feed_report(&mut a, &mut b, 1_999, missing, 1 + i);
         }
+        // Each retransmission is charged for itself and its copy; the copy
+        // waits on the copy line.
+        let per = RETX_COST_PER_SYMBOL * (1 + RETX_REPAIR_FIRST);
         assert_eq!(
             sent,
-            usize::try_from(RETX_BUDGET_START / RETX_COST_PER_SYMBOL).unwrap(),
+            usize::try_from(RETX_BUDGET_START / per).unwrap(),
             "exactly the starting budget"
+        );
+        assert_eq!(
+            a.copy_line.len() + a.copy_out.len(),
+            sent,
+            "one copy per retransmission, owed or due"
         );
         assert_eq!(feed_report(&mut a, &mut b, 1_999, vec![1_990], 50), 0);
 
-        // Five datagrams sent earn two repair symbols: one retransmission.
+        // Five packets sent earn the two symbols of one retransmission. The
+        // owed copies go out behind them, and earn nothing.
         let mut out = Vec::new();
         let mut inner = vec![0u8; 60];
         inner[0] = 0x45;
-        for _ in 0..100 {
-            if out.len() >= 5 {
-                break;
-            }
+        for _ in 0..5 {
             a.on_tun_into(&inner, 60, &mut out);
         }
-        assert!(out.len() >= 5, "sending produces datagrams");
-        assert_eq!(feed_report(&mut a, &mut b, 1_999, vec![1_990], 70), 2);
+        assert_eq!(out.len(), 5 + sent, "five packets, then every copy due");
+        assert_eq!(feed_report(&mut a, &mut b, 1_999, vec![1_990], 70), 1);
+        assert_eq!(feed_report(&mut a, &mut b, 1_999, vec![1_991], 71), 0);
     }
 
     /// Gaps wait for a repair round trip only while one could be coming.
@@ -7671,7 +8173,12 @@ mod tests {
         a.session.reserve_counters(1024).unwrap();
         a.transport.set_fec_repair_ratio(1.0);
         a.last_loss_seen_ms = None;
-        let item_rep = a.prepare_outbound_item(&bulk, 0, CREATED + 80).unwrap();
+        // Two symbols: parity framed with the packet.
+        let mut big = vec![0u8; 2_000];
+        big[..4].copy_from_slice(&bulk[..4]);
+        big[2..4].copy_from_slice(&2_000u16.to_be_bytes());
+        big[9] = 6;
+        let item_rep = a.prepare_outbound_item(&big, 0, CREATED + 80).unwrap();
         assert!(item_rep.repair > 0);
         let c_rep = split_wire_counter(item_rep.wire_counter).0;
         assert!(
@@ -7680,6 +8187,21 @@ mod tests {
         );
         let bare_rep = a.sent_log.count_bare(c_rep, c_rep + 1);
         assert_eq!(bare_rep, 0, "Bulk with repair > 0 must not be marked bare");
+        assert!(!a.copy_line.is_pending(c_rep), "parity is not a copy");
+
+        // One symbol: its copy is owed on the copy line instead (#522), and the
+        // packet is buffered to build it and not counted as bare.
+        let item_copy = a.prepare_outbound_item(&bulk, 0, CREATED + 81).unwrap();
+        assert_eq!(item_copy.repair, 0, "the worker frames no copy");
+        let c_copy = split_wire_counter(item_copy.wire_counter).0;
+        assert!(a.copy_line.is_pending(c_copy));
+        assert!(a.retx.get(c_copy, CREATED + 81).is_some());
+        assert_eq!(a.sent_log.count_bare(c_copy, c_copy + 1), 0);
+        let mut copies = Vec::new();
+        a.take_copies(CREATED + 81 + ONE_COPY, &mut copies);
+        assert_eq!(copies.len(), 1);
+        assert_eq!(copies[0].fate, item_copy.object_id);
+        assert!(!a.copy_line.is_pending(c_copy));
     }
 
     #[test]

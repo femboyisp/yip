@@ -246,15 +246,16 @@ echo "=========================================================="
 # the tunnel. BURST_LEN > 0 swaps independent drops for Gilbert-Elliott runs
 # of that mean length at the same average rate. Per step it reports goodput,
 # wire bytes per delivered byte (nftables at A's OUTPUT, before netem drops)
-# and what yipd's FEC controller did (`yipctl fec`): repair symbols per
-# source symbol, raw loss and whether proactive copies were on.
+# and what yipd's FEC controller did (`yipctl fec status`): repair and
+# retransmitted symbols per source symbol, raw loss and whether proactive
+# copies were on.
 TCP_SECS="${TCP_SECS:-0}"
 if [ "$TCP_SECS" -gt 0 ]; then
     DELAY_MS="${DELAY_MS:-62}"
     BURST_LEN="${BURST_LEN:-0}"
     half="$(awk -v d="$DELAY_MS" 'BEGIN{printf "%.1f", d/2}')"
     ln -sf "$YIPD" "$TMPDIR_TEST/yipctl"
-    fec_json() { ip netns exec "$NS_A" "$TMPDIR_TEST/yipctl" fec --json --control "$TMPDIR_TEST/a.sock" 2>/dev/null || true; }
+    fec_json() { ip netns exec "$NS_A" "$TMPDIR_TEST/yipctl" fec status --json --control "$TMPDIR_TEST/a.sock" 2>/dev/null || true; }
     for tool in nft iperf3 python3; do
         command -v "$tool" >/dev/null || { echo "TCP sweep needs $tool" >&2; exit 1; }
     done
@@ -266,7 +267,7 @@ if [ "$TCP_SECS" -gt 0 ]; then
     sleep 0.5
     echo ""
     echo "  TCP sweep: ${DELAY_MS} ms RTT, ${TCP_SECS} s per step, loss on A->B only, $( [ "$BURST_LEN" -gt 0 ] && echo "bursts of ${BURST_LEN}" || echo "random drops")"
-    printf "%-8s %12s %10s %14s %10s %10s\n" loss mbit_s wire_cost repair/source raw_loss% proactive
+    printf "%-8s %12s %10s %14s %12s %10s %10s\n" loss mbit_s wire_cost repair/source retx/source raw_loss% proactive
     for LOSS in $LOSS_RATES; do
         if [ "$LOSS" = "0" ]; then spec=""
         elif [ "$BURST_LEN" -gt 0 ]; then
@@ -294,7 +295,9 @@ a0, a1 = ad(f0), ad(f1)
 src = a1.get("source_symbols_tx", 0) - a0.get("source_symbols_tx", 0)
 rep = a1.get("repair_symbols_tx", 0) - a0.get("repair_symbols_tx", 0)
 ratio = f"{rep / src:.3f}" if src > 0 else "NA"
-print(f"{loss + '%':<8} {mbit:12.1f} {cost:>10} {ratio:>14} {a1.get('bulk_raw_loss_pct', float('nan')):10.2f} {str(a1.get('bulk_proactive', 'NA')):>10}")
+rtx = a1.get("retransmit_symbols_tx", 0) - a0.get("retransmit_symbols_tx", 0)
+rtx_ratio = f"{rtx / src:.3f}" if src > 0 else "NA"
+print(f"{loss + '%':<8} {mbit:12.1f} {cost:>10} {ratio:>14} {rtx_ratio:>12} {a1.get('bulk_raw_loss_pct', float('nan')):10.2f} {str(a1.get('bulk_proactive', 'NA')):>10}")
 PY
     done
     ip netns exec "$NS_A" tc qdisc del dev "$VETH_A" root 2>/dev/null || true

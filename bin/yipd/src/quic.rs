@@ -605,25 +605,32 @@ impl QuicEndpoint {
         now: Instant,
         out: &mut Vec<OutPacket>,
     ) -> Result<(), QuicSendError> {
-        let budget = self
-            .live_conn(dst)
-            .and_then(|c| c.conn.datagrams().max_size());
+        // The packet type is the plaintext first byte: `transport=quic` and
+        // `obf_psk` are mutually exclusive (config.rs refuses both), so no
+        // datagram reaching here is obfuscated.
         let splittable = matches!(
             bytes.first(),
             Some(&t) if t == PacketType::HandshakeInit as u8
                 || t == PacketType::HandshakeResp as u8
                 || t == PacketType::EncryptedControl as u8
         );
+        // One lookup per datagram, not one for the budget and one per send.
+        let entry = self.live_conn(dst).ok_or(QuicSendError::NoConnection)?;
+        let budget = if splittable {
+            entry.conn.datagrams().max_size()
+        } else {
+            None
+        };
         match budget {
             // `chunk_handshake_datagram` returns a datagram that fits whole.
-            Some(budget) if splittable => {
+            Some(budget) => {
                 let id = flight_id(bytes);
                 for frag in yip_wire::fragment::chunk_handshake_datagram(bytes, budget, id) {
-                    self.send_datagram(dst, Bytes::from(frag), now, out)?;
+                    send_on(entry, Bytes::from(frag), now, out)?;
                 }
                 Ok(())
             }
-            _ => self.send_datagram(dst, Bytes::copy_from_slice(bytes), now, out),
+            None => send_on(entry, Bytes::copy_from_slice(bytes), now, out),
         }
     }
 
@@ -639,13 +646,7 @@ impl QuicEndpoint {
         out: &mut Vec<OutPacket>,
     ) -> Result<(), QuicSendError> {
         let entry = self.live_conn(dst).ok_or(QuicSendError::NoConnection)?;
-        entry
-            .conn
-            .datagrams()
-            .send(payload, false)
-            .map_err(QuicSendError::Datagram)?;
-        drain_transmits(&mut entry.conn, now, out);
-        Ok(())
+        send_on(entry, payload, now, out)
     }
 
     /// The established (1-RTT), live connection to `dst`, if any.
@@ -829,7 +830,8 @@ pub fn run_quic(
         }
 
         // Wait for I/O or the next quinn timer / 10 ms tick, whichever is sooner.
-        let timeout_ms = qe.next_timeout_ms(now);
+        // ...or the next FEC copy owed (#522).
+        let timeout_ms = clamp_to_copy(qe.next_timeout_ms(now), manager, &start);
         let ready = poller.wait(timeout_ms)?;
         // Recompute the clock after the (up-to-10 ms) wait so the manager's
         // `now_ms` and quinn's `now` agree for this iteration's work.
@@ -880,6 +882,32 @@ pub fn run_quic(
         for p in &out {
             let _ = sock.send_to(&p.bytes, p.dst);
         }
+    }
+}
+
+/// [`QuicEndpoint::send_datagram`] on a connection already looked up.
+fn send_on(
+    entry: &mut ConnEntry,
+    payload: Bytes,
+    now: Instant,
+    out: &mut Vec<OutPacket>,
+) -> Result<(), QuicSendError> {
+    entry
+        .conn
+        .datagrams()
+        .send(payload, false)
+        .map_err(QuicSendError::Datagram)?;
+    drain_transmits(&mut entry.conn, now, out);
+    Ok(())
+}
+
+/// `wait_ms`, or less if a FEC copy falls due sooner (#522): a copy owed to
+/// the last packet of a flight must not wait out a whole tick.
+pub(crate) fn clamp_to_copy(wait_ms: i32, manager: &PeerManager, start: &Instant) -> i32 {
+    let now_ms = u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX);
+    match manager.next_copy_delay_ms(now_ms) {
+        Some(d) => wait_ms.min(i32::try_from(d).unwrap_or(i32::MAX)),
+        None => wait_ms,
     }
 }
 

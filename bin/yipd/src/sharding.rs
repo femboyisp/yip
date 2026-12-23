@@ -353,6 +353,78 @@ fn shares_new_epochs(shard_id: usize) -> bool {
     shard_id == 0
 }
 
+/// Whether this shard handles a TUN packet for a peer with no session yet
+/// (starting the handshake): only shard 0 does; the others pass it there.
+fn starts_sessions(shard_id: usize) -> bool {
+    shard_id == 0
+}
+
+/// What a shard does with a packet read from TUN.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TunPacketStep {
+    /// The peer has a session: seal and send it.
+    Send,
+    /// No session yet, and this shard starts them: handshake.
+    StartSession,
+    /// No session yet: shard 0 starts it.
+    PassToShardZero,
+}
+
+fn tun_packet_step(established: bool, shard_id: usize) -> TunPacketStep {
+    if established {
+        TunPacketStep::Send
+    } else if starts_sessions(shard_id) {
+        TunPacketStep::StartSession
+    } else {
+        TunPacketStep::PassToShardZero
+    }
+}
+
+/// Counts `n` packets handled on the shard loop's clock, moving `now_ms` on
+/// whenever the clock is read again (every [`CLOCK_REFRESH_PACKETS`]).
+///
+/// [`CLOCK_REFRESH_PACKETS`]: yip_io::poll::CLOCK_REFRESH_PACKETS
+fn count_packets(
+    clock: &mut yip_io::poll::BurstClock,
+    n: u32,
+    now_ms: &mut u64,
+    now: impl FnOnce() -> std::time::Instant,
+) {
+    if let Some(ms) = clock.after_packets(n, now) {
+        *now_ms = ms;
+    }
+}
+
+/// Copies due on time alone (#522), into `batch` (cleared first): whether
+/// there are any to send. Reads the clock (`now_ms`) only when a copy is
+/// owed at all, so a pass with none costs one load.
+pub(crate) fn send_due_copies(
+    manager: &mut crate::peer_manager::PeerManager,
+    now_ms: impl FnOnce() -> u64,
+    batch: &mut Vec<yip_io::poll::EgressDatagram>,
+) -> bool {
+    if !manager.copies_owed() {
+        return false;
+    }
+    let now_ms = now_ms();
+    if manager.next_copy_delay_ms(now_ms) != Some(0) {
+        return false;
+    }
+    batch.clear();
+    manager.tick_copies(now_ms, batch);
+    !batch.is_empty()
+}
+
+/// How long a shard waits for its fds: at most 10 ms, and no longer than
+/// until scheduled egress or a copy owed on time alone (#522) falls due.
+fn shard_wait_ms(scheduled_ms: Option<u64>, copy_ms: Option<u64>) -> i32 {
+    let due = match (scheduled_ms, copy_ms) {
+        (Some(a), Some(b)) => Some(a.min(b)),
+        (a, b) => a.or(b),
+    };
+    crate::tunnel::clamp_reactor_timeout_ms(10, due)
+}
+
 /// Whether a worker's batch of egress datagrams is due to be sent.
 fn egress_batch_full(len: usize) -> bool {
     len >= yip_io::batch::BATCH_SIZE
@@ -1455,6 +1527,7 @@ pub fn run_sharded(config: Config, num_shards: usize) -> io::Result<()> {
                 let mut split_offs = Vec::new();
                 let start = std::time::Instant::now();
                 let mut cached_now_ms: u64 = 0;
+                let mut clock = yip_io::poll::BurstClock::new(start, 0);
                 let mut spsc_batch = Vec::with_capacity(128);
                 let mut tun_batch = Vec::new();
                 let mut drained_jitter = Vec::with_capacity(32);
@@ -1487,9 +1560,9 @@ pub fn run_sharded(config: Config, num_shards: usize) -> io::Result<()> {
                         std::hint::spin_loop();
                         poller.wait(0)?
                     } else {
-                        let timeout_ms = crate::tunnel::clamp_reactor_timeout_ms(
-                            10,
+                        let timeout_ms = shard_wait_ms(
                             manager.next_scheduled_egress_delay_ms(cached_now_ms),
+                            manager.next_copy_delay_ms(cached_now_ms),
                         );
                         poller.wait(timeout_ms)?
                     };
@@ -1499,9 +1572,7 @@ pub fn run_sharded(config: Config, num_shards: usize) -> io::Result<()> {
                     }
 
                     // Refresh cached_now_ms upon reactor wakeup
-                    let wakeup_now = std::time::Instant::now();
-                    cached_now_ms = u64::try_from(wakeup_now.duration_since(start).as_millis())
-                        .unwrap_or(u64::MAX);
+                    cached_now_ms = clock.read(std::time::Instant::now());
 
                     // AF_XDP: return completed TX chunks, kick a TX ring the
                     // kernel has not emptied.
@@ -1543,6 +1614,12 @@ pub fn run_sharded(config: Config, num_shards: usize) -> io::Result<()> {
                                     let dg = &rx_datagrams[i];
                                     let payload = &rx_buffers[i][..dg.len];
 
+                                    count_packets(
+                                        &mut clock,
+                                        1,
+                                        &mut cached_now_ms,
+                                        std::time::Instant::now,
+                                    );
                                     let out = match manager.on_udp_for_shard(
                                         shard_id,
                                         dg.src,
@@ -1604,6 +1681,7 @@ pub fn run_sharded(config: Config, num_shards: usize) -> io::Result<()> {
                     if ready.tun {
                         let dispatch_pkt =
                             |pkt: &[u8],
+                             now_ms: u64,
                              mgr: &mut crate::peer_manager::PeerManager,
                              tx_chans: &[Option<
                                 yip_io::spsc::SpscProducer<OutboundPacket, 8192>,
@@ -1611,9 +1689,10 @@ pub fn run_sharded(config: Config, num_shards: usize) -> io::Result<()> {
                              egress_buf: &mut Vec<yip_io::poll::EgressDatagram>,
                              gso_scratch: &mut yip_io::poll::GsoScratch,
                              xdp: &mut Option<XdpPath>| {
-                                if !mgr.is_tun_target_established(pkt) {
-                                    if shard_id == 0 {
-                                        let egress = mgr.on_tun(pkt, cached_now_ms);
+                                match tun_packet_step(mgr.is_tun_target_established(pkt), shard_id)
+                                {
+                                    TunPacketStep::StartSession => {
+                                        let egress = mgr.on_tun(pkt, now_ms);
                                         egress_buf.clear();
                                         egress_buf.extend_from_slice(egress);
                                         let send_fd = if let Some(first_dg) = egress_buf.first() {
@@ -1640,13 +1719,18 @@ pub fn run_sharded(config: Config, num_shards: usize) -> io::Result<()> {
                                                 }
                                             }
                                         }
-                                    } else if let Some(Some(ref tx)) = tx_chans.first() {
-                                        push_spsc(tx, ShardMsg::Packet(pkt.to_vec()));
+                                        return;
                                     }
-                                    return;
+                                    TunPacketStep::PassToShardZero => {
+                                        if let Some(Some(ref tx)) = tx_chans.first() {
+                                            push_spsc(tx, ShardMsg::Packet(pkt.to_vec()));
+                                        }
+                                        return;
+                                    }
+                                    TunPacketStep::Send => {}
                                 }
 
-                                mgr.on_tun_into(pkt, cached_now_ms, egress_buf);
+                                mgr.on_tun_into(pkt, now_ms, egress_buf);
                                 if egress_buf.len() >= yip_io::batch::BATCH_SIZE {
                                     let send_fd = if let Some(first_dg) = egress_buf.first() {
                                         select_egress_socket(
@@ -1680,9 +1764,17 @@ pub fn run_sharded(config: Config, num_shards: usize) -> io::Result<()> {
                                             for &(s, l) in &split_offs {
                                                 packets_this_iter =
                                                     packets_this_iter.wrapping_add(1);
+                                                count_packets(
+                                                    &mut clock,
+                                                    1,
+                                                    &mut cached_now_ms,
+                                                    std::time::Instant::now,
+                                                );
+                                                let now_ms = cached_now_ms;
                                                 ack_compressor.push(&split_out[s..s + l], |p| {
                                                     dispatch_pkt(
                                                         p,
+                                                        now_ms,
                                                         &mut manager,
                                                         &tx_channels,
                                                         &mut egress_batch,
@@ -1693,9 +1785,17 @@ pub fn run_sharded(config: Config, num_shards: usize) -> io::Result<()> {
                                             }
                                         } else {
                                             packets_this_iter = packets_this_iter.wrapping_add(1);
+                                            count_packets(
+                                                &mut clock,
+                                                1,
+                                                &mut cached_now_ms,
+                                                std::time::Instant::now,
+                                            );
+                                            let now_ms = cached_now_ms;
                                             ack_compressor.push(&tun_buf[vnet_len..n], |p| {
                                                 dispatch_pkt(
                                                     p,
+                                                    now_ms,
                                                     &mut manager,
                                                     &tx_channels,
                                                     &mut egress_batch,
@@ -1715,9 +1815,11 @@ pub fn run_sharded(config: Config, num_shards: usize) -> io::Result<()> {
                             }
                         }
 
+                        let now_ms = cached_now_ms;
                         ack_compressor.flush(|p| {
                             dispatch_pkt(
                                 p,
+                                now_ms,
                                 &mut manager,
                                 &tx_channels,
                                 &mut egress_batch,
@@ -1755,11 +1857,20 @@ pub fn run_sharded(config: Config, num_shards: usize) -> io::Result<()> {
                             }
                             drained_total = drained_total.saturating_add(count);
                             packets_this_iter = packets_this_iter.wrapping_add(count as u64);
+                            count_packets(
+                                &mut clock,
+                                u32::try_from(count).unwrap_or(u32::MAX),
+                                &mut cached_now_ms,
+                                std::time::Instant::now,
+                            );
                             for msg in &spsc_batch {
                                 match msg {
                                     ShardMsg::Packet(pkt) => {
-                                        if !manager.is_tun_target_established(pkt) {
-                                            if shard_id == 0 {
+                                        match tun_packet_step(
+                                            manager.is_tun_target_established(pkt),
+                                            shard_id,
+                                        ) {
+                                            TunPacketStep::StartSession => {
                                                 let egress = manager.on_tun(pkt, cached_now_ms);
                                                 egress_batch.clear();
                                                 egress_batch.extend_from_slice(egress);
@@ -1798,15 +1909,18 @@ pub fn run_sharded(config: Config, num_shards: usize) -> io::Result<()> {
                                                     }
                                                 }
                                             }
-                                        } else {
-                                            manager.on_tun_into(
-                                                pkt,
-                                                cached_now_ms,
-                                                &mut egress_batch,
-                                            );
-                                            if egress_batch_full(egress_batch.len()) {
-                                                let send_fd =
-                                                    if let Some(first_dg) = egress_batch.first() {
+                                            // Only shard 0 starts sessions, and only it is sent such packets.
+                                            TunPacketStep::PassToShardZero => {}
+                                            TunPacketStep::Send => {
+                                                manager.on_tun_into(
+                                                    pkt,
+                                                    cached_now_ms,
+                                                    &mut egress_batch,
+                                                );
+                                                if egress_batch_full(egress_batch.len()) {
+                                                    let send_fd = if let Some(first_dg) =
+                                                        egress_batch.first()
+                                                    {
                                                         select_egress_socket(
                                                             &sock,
                                                             &egress_pool,
@@ -1818,13 +1932,14 @@ pub fn run_sharded(config: Config, num_shards: usize) -> io::Result<()> {
                                                     } else {
                                                         sock_fd
                                                     };
-                                                let _ = send_udp(
-                                                    &mut xdp_path,
-                                                    send_fd,
-                                                    &mut egress_batch,
-                                                    &mut gso,
-                                                );
-                                                manager.recycle(&mut gso.recycle);
+                                                    let _ = send_udp(
+                                                        &mut xdp_path,
+                                                        send_fd,
+                                                        &mut egress_batch,
+                                                        &mut gso,
+                                                    );
+                                                    manager.recycle(&mut gso.recycle);
+                                                }
                                             }
                                         }
                                         if shard_id == 0 {
@@ -1965,6 +2080,17 @@ pub fn run_sharded(config: Config, num_shards: usize) -> io::Result<()> {
                     }
 
                     share_with_shards(&mut manager, &tx_channels);
+
+                    // Copies due on time alone go now, on every pass (busy or
+                    // idle), not at the 50 ms tick: late, the peer has
+                    // NACKed the gap first. The clock is read only when a
+                    // copy is owed.
+                    let copy_clock =
+                        || u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX);
+                    if send_due_copies(&mut manager, copy_clock, &mut egress_batch) {
+                        let _ = send_udp(&mut xdp_path, sock_fd, &mut egress_batch, &mut gso);
+                        manager.recycle(&mut gso.recycle);
+                    }
 
                     // 4. Cadence tick (feedback / keepalive / retransmit / cover)
                     // Coalesced to 20 Hz (50 ms interval) or every 2048 packets.
@@ -2516,6 +2642,94 @@ mod tests {
 
         // Next check right after should not tick
         assert!(!timer.should_tick(t_traffic_next, 1));
+    }
+
+    /// A burst of `packets` handled while a fake clock advances 1 ms every
+    /// `per_ms` packets; returns each packet's stamp and the clock reads made.
+    fn stamp_burst(packets: u32, per_ms: u32) -> (Vec<u64>, Vec<u64>, u32) {
+        let start = std::time::Instant::now();
+        let mut clock = yip_io::poll::BurstClock::new(start, 0);
+        let mut now_ms = clock.read(start);
+        let (mut stamps, mut truth, mut reads) = (Vec::new(), Vec::new(), 0);
+        for i in 0..packets {
+            let at = start + std::time::Duration::from_millis(u64::from(i / per_ms));
+            count_packets(&mut clock, 1, &mut now_ms, || {
+                reads += 1;
+                at
+            });
+            stamps.push(now_ms);
+            truth.push(u64::from(i / per_ms));
+        }
+        (stamps, truth, reads)
+    }
+
+    /// Inbox batches count as their packets: a full one reads the clock, a
+    /// small one waits for the next to make up the count.
+    #[test]
+    fn count_packets_moves_the_time_on_per_batch() {
+        let start = std::time::Instant::now();
+        let later = |ms| start + std::time::Duration::from_millis(ms);
+        let mut clock = yip_io::poll::BurstClock::new(start, 1_000);
+        let mut now_ms = clock.read(start);
+        count_packets(&mut clock, 128, &mut now_ms, || later(7));
+        assert_eq!(now_ms, 1_007);
+        count_packets(&mut clock, 32, &mut now_ms, || later(9));
+        assert_eq!(now_ms, 1_007, "32 packets do not read the clock");
+        count_packets(&mut clock, 32, &mut now_ms, || later(12));
+        assert_eq!(now_ms, 1_012, "64 do");
+    }
+
+    #[test]
+    fn burst_clock_keeps_round_trip_samples_true() {
+        // A sender's 300 ms burst inside one wakeup on a 62 ms path. Each
+        // packet's feedback arrives 62 ms after it truly left; the sample is
+        // taken against its stamp.
+        let (stamps, truth, _) = stamp_burst(6_000, 20);
+        let mut rtt = yip_transport::RttEstimator::new();
+        let mut fed = 0;
+        for (counter, (&stamp, &sent)) in (1u64..).zip(stamps.iter().zip(&truth)) {
+            rtt.on_send(counter, stamp);
+            // Feedback for every 100th packet.
+            if counter % 100 == 0 {
+                rtt.on_feedback(counter, sent + 62);
+                fed += 1;
+            }
+        }
+        assert!(fed > 50);
+        let srtt = rtt.srtt_ms().unwrap();
+        assert!(
+            (62..=66).contains(&srtt),
+            "srtt {srtt} ms on a 62 ms path; a clock frozen for the burst reads up to 362"
+        );
+        assert!(rtt.has_headroom(), "no queueing seen");
+    }
+
+    /// #547: the sharded loop sends due copies on every pass, ahead of the
+    /// time check that throttles the cadence tick. Read from the source:
+    /// moving the call back under `should_check_time` fails here.
+    #[test]
+    fn shard_loop_sends_copies_outside_the_time_check() {
+        let src = include_str!("sharding.rs");
+        let body = &src[..src.find("#[cfg(test)]\nmod tests").expect("test module")];
+        let call = "if send_due_copies(&mut manager, copy_clock, &mut egress_batch)";
+        assert_eq!(body.matches(call).count(), 1, "one call in the loop");
+        let at = body.find(call).expect("the call");
+        // The last drain of the pass is the one right before the call.
+        let drained = body[..at]
+            .rfind("share_with_shards(&mut manager, &tx_channels);")
+            .expect("the drain");
+        let check = at
+            + body[at..]
+                .find("coalesced_timer.should_check_time(packets_this_iter)")
+                .expect("the time check after it");
+        assert!(drained < at && at < check);
+        // No time check between the drain and the call, and the cadence
+        // tick's block only opens after it.
+        assert!(!body[drained..at].contains("should_check_time"));
+        assert!(
+            body[at..check].contains("// 4. Cadence tick"),
+            "the call sits before the cadence tick"
+        );
     }
 
     #[test]
@@ -3522,6 +3736,20 @@ mod tests {
         assert!(shares_new_epochs(0));
         assert!(!shares_new_epochs(1));
         assert!(!shares_new_epochs(3));
+
+        assert!(starts_sessions(0));
+        assert!(!starts_sessions(1));
+        assert!(!starts_sessions(3));
+        assert_eq!(tun_packet_step(true, 0), TunPacketStep::Send);
+        assert_eq!(tun_packet_step(true, 2), TunPacketStep::Send);
+        assert_eq!(tun_packet_step(false, 0), TunPacketStep::StartSession);
+        assert_eq!(tun_packet_step(false, 2), TunPacketStep::PassToShardZero);
+        assert_eq!(shard_wait_ms(None, None), 10);
+        assert_eq!(shard_wait_ms(Some(4), None), 4);
+        assert_eq!(shard_wait_ms(None, Some(2)), 2, "a copy due in 2 ms");
+        assert_eq!(shard_wait_ms(Some(7), Some(1)), 1);
+        assert_eq!(shard_wait_ms(Some(1), Some(7)), 1);
+        assert_eq!(shard_wait_ms(Some(50), Some(30)), 10);
 
         let full = yip_io::batch::BATCH_SIZE;
         assert_eq!(full, 32);
