@@ -1783,6 +1783,16 @@ pub fn resolve_control_socket(override_path: Option<&Path>) -> PathBuf {
 /// How long `yipctl xdp set` waits for the daemon's answer.
 pub const XDP_SET_TIMEOUT: Duration = Duration::from_secs(15);
 
+/// How long [`client_query`] waits for the answer to `cmd`. Reattaching
+/// the XDP program (#564) drains every shard's rings and binds new sockets:
+/// it gets longer than a query.
+fn query_timeout(cmd: &ControlCmd) -> Duration {
+    match cmd {
+        ControlCmd::SetXdpMode { .. } => XDP_SET_TIMEOUT,
+        _ => Duration::from_secs(3),
+    }
+}
+
 /// Connect to a running yipd daemon over UNIX domain socket and send a control command.
 pub fn client_query(socket_path: &Path, cmd: ControlCmd) -> Result<ControlResponse, String> {
     let stream = UnixStream::connect(socket_path).map_err(|e| {
@@ -1791,14 +1801,8 @@ pub fn client_query(socket_path: &Path, cmd: ControlCmd) -> Result<ControlRespon
             socket_path.display()
         )
     })?;
-    // Reattaching the XDP program (#564) drains every shard's rings and
-    // binds new sockets: give it longer than a query.
-    let wait = match &cmd {
-        ControlCmd::SetXdpMode { .. } => XDP_SET_TIMEOUT,
-        _ => std::time::Duration::from_secs(3),
-    };
     stream
-        .set_read_timeout(Some(wait))
+        .set_read_timeout(Some(query_timeout(&cmd)))
         .map_err(|e| e.to_string())?;
     stream
         .set_write_timeout(Some(std::time::Duration::from_secs(3)))
@@ -3816,6 +3820,20 @@ pub fn show_config(query: &mut Query<'_>, json: bool, out: &mut dyn Write) -> st
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn xdp_set_waits_longer_than_a_query() {
+        use super::{query_timeout, ControlCmd, XDP_SET_TIMEOUT};
+        let set = ControlCmd::SetXdpMode {
+            mode: "native".into(),
+        };
+        assert_eq!(query_timeout(&set), XDP_SET_TIMEOUT);
+        assert_eq!(
+            query_timeout(&ControlCmd::GetXdpStatus),
+            std::time::Duration::from_secs(3)
+        );
+        assert!(XDP_SET_TIMEOUT > query_timeout(&ControlCmd::Status));
+    }
+
     #[test]
     fn a_cli_error_converts_to_its_message() {
         use super::CliError;

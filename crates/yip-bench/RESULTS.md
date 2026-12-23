@@ -1009,7 +1009,7 @@ A common misconception is that `yip` requires `AF_XDP` to deliver high performan
 | :--- | :--- | :--- | :---: | :--- |
 | **Tier 1 (Default)** | **Vectorized `epoll` + GSO/GRO** | Any Linux kernel 5.x+, commodity VPS | **21.56 Gbps** | **Standard unprivileged** (no root eBPF, no custom NICs) |
 | **Tier 2** | **`io_uring` Multishot Rings** | Linux kernel 6.x+, standard systems | **22.10 Gbps** | Unprivileged modern Linux ring buffers |
-| **Tier 3 (Planned, #531)** | **`AF_XDP`** | Not implemented yet: `driver=xdp` runs on the kernel UDP socket | Not measured | Requires root / CAP_NET_ADMIN & eBPF |
+| **Tier 3 (Opt-in, #531, #545)** | **`AF_XDP`** (`driver=xdp`) | Linux 5.4+; zero-copy needs a driver with it (on EC2, Amazon's out-of-tree ENA driver) | Pending (the v0.3.0 re-run; `crates/yip-bench/wan/af-xdp-ec2.sh`) | Requires root / CAP_NET_ADMIN & eBPF |
 | **Tier 0** | **Cross-Platform Userspace** | macOS (`utun`), iOS, Android, Windows | Device bound | Unprivileged mobile and desktop runtimes |
 
 ---

@@ -268,6 +268,12 @@ pub union BpfAttr {
     pub pad: [u8; 152],
 }
 
+/// A program id read by [`bpf_prog_id`], if it names a program: the
+/// kernel never hands out id 0.
+fn known_prog_id(read: io::Result<u32>) -> Option<u32> {
+    read.ok().filter(|&id| id != 0)
+}
+
 /// The kernel's id of the BPF program `prog_fd` (`bpf_prog_info.id`, what
 /// `bpftool prog` and `ip link` show), from `BPF_OBJ_GET_INFO_BY_FD`.
 pub fn bpf_prog_id(prog_fd: RawFd) -> io::Result<u32> {
@@ -1176,10 +1182,14 @@ pub enum XdpAttachment {
     Netlink { ifindex: u32, flags: u32 },
 }
 
+/// Whether a native attach failed because the driver cannot run this
+/// program natively, so generic mode is worth trying: no native XDP
+/// (`EOPNOTSUPP`, `ENOTSUPP`, `ENOSYS`), a refused configuration (`EINVAL`),
+/// or an MTU too large for a single-buffer program (`ERANGE`, as veth says).
 fn is_mode_unsupported(e: &io::Error) -> bool {
     matches!(
         e.raw_os_error(),
-        Some(libc::EOPNOTSUPP | libc::EINVAL | libc::ENOSYS | 524 /* ENOTSUPP */)
+        Some(libc::EOPNOTSUPP | libc::EINVAL | libc::ENOSYS | libc::ERANGE | 524 /* ENOTSUPP */)
     )
 }
 
@@ -1188,6 +1198,8 @@ struct Attached {
     prog: AutoCloseFd,
     frags: bool,
     frags_refused: Option<String>,
+    /// Why native mode was refused, when auto mode fell back to generic.
+    native_refused: Option<String>,
     attachment: XdpAttachment,
     flags: u32,
 }
@@ -1207,9 +1219,10 @@ enum AttachErr {
 /// program, as a jumbo-MTU link needs it there (#542). Generic mode gets
 /// the single-buffer one: generic XDP attaches at any MTU (it linearises),
 /// and a frags-aware program makes it copy each frame that lacks headroom
-/// into page-pool pages instead of growing its head, which measured about
-/// 4% slower on veth. A program whose attach failed is closed before the
-/// next is loaded.
+/// into page-pool pages instead of growing its head, which is expected to
+/// cost more (not measured yet with raw files kept; #545). A program whose
+/// attach failed is closed before the next is loaded. When auto mode falls
+/// back to generic, the native refusal is kept for the startup line.
 fn attach_for_mode(
     ifindex: u32,
     flags: u32,
@@ -1221,7 +1234,7 @@ fn attach_for_mode(
     } else {
         &[XDP_FLAGS_DRV_MODE, XDP_FLAGS_SKB_MODE]
     };
-    let mut last = None;
+    let mut last: Option<io::Error> = None;
     for &mode in modes {
         let (fd, frags, frags_refused) =
             load(mode & XDP_FLAGS_SKB_MODE == 0).map_err(AttachErr::Load)?;
@@ -1232,6 +1245,7 @@ fn attach_for_mode(
                     prog,
                     frags,
                     frags_refused,
+                    native_refused: last.map(|e| e.to_string()),
                     attachment,
                     flags,
                 })
@@ -1346,6 +1360,8 @@ pub struct XdpRedirectFilter {
     /// Why the kernel refused the frags-aware program, when it was asked
     /// for (native mode) and the single-buffer one loaded instead.
     frags_refused: Option<String>,
+    /// Why native mode was refused, when auto mode fell back to generic.
+    native_refused: Option<String>,
 }
 
 impl XdpRedirectFilter {
@@ -1358,6 +1374,7 @@ impl XdpRedirectFilter {
             attached_flags: 0,
             frags: false,
             frags_refused: None,
+            native_refused: None,
         }
     }
 
@@ -1380,6 +1397,11 @@ impl XdpRedirectFilter {
     /// the single-buffer one loaded instead.
     pub fn frags_refused(&self) -> Option<&str> {
         self.frags_refused.as_deref()
+    }
+
+    /// Why native mode was refused, when auto mode fell back to generic.
+    pub fn native_refused(&self) -> Option<&str> {
+        self.native_refused.as_deref()
     }
 
     /// Create the XSK map, load the redirect program for `listen_port` and attach it to
@@ -1460,6 +1482,7 @@ impl XdpRedirectFilter {
             attached_flags: a.flags,
             frags: a.frags,
             frags_refused: a.frags_refused,
+            native_refused: a.native_refused,
         })
     }
 
@@ -1473,10 +1496,10 @@ impl XdpRedirectFilter {
         self.prog_fd
     }
 
-    /// The kernel's id of the attached program (as `ip -d link` and
+    /// The kernel's id of the attached program (as `ip link` and
     /// `bpftool prog` show it, #564), or `None` if it cannot be read.
     pub fn prog_id(&self) -> Option<u32> {
-        bpf_prog_id(self.prog_fd).ok().filter(|&id| id != 0)
+        known_prog_id(bpf_prog_id(self.prog_fd))
     }
 
     /// Detach the program and close the descriptors now, reporting a
@@ -1702,6 +1725,17 @@ impl XdpRedirectFilter {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_prog_id_is_known_only_when_read_and_not_zero() {
+        assert_eq!(known_prog_id(Ok(135)), Some(135));
+        assert_eq!(known_prog_id(Ok(0)), None);
+        assert_eq!(
+            known_prog_id(Err(io::Error::from_raw_os_error(libc::EBADF))),
+            None
+        );
+    }
+
     use std::cell::RefCell;
 
     /// An ifindex no interface has.
@@ -1799,6 +1833,9 @@ mod tests {
         assert!(f.frags());
         f.frags_refused = Some("refused".into());
         assert_eq!(f.frags_refused(), Some("refused"));
+        assert_eq!(f.native_refused(), None);
+        f.native_refused = Some("no native".into());
+        assert_eq!(f.native_refused(), Some("no native"));
     }
 
     #[test]
@@ -1870,6 +1907,7 @@ mod tests {
         assert_eq!(*loads.borrow(), vec![true]);
         assert_eq!(*modes.borrow(), vec![XDP_FLAGS_DRV_MODE]);
         assert!(a.frags);
+        assert_eq!(a.native_refused, None);
 
         // Auto, no native XDP: the frags program is dropped, a
         // single-buffer one attaches in generic mode.
@@ -1898,6 +1936,26 @@ mod tests {
             vec![XDP_FLAGS_DRV_MODE, XDP_FLAGS_SKB_MODE]
         );
         assert_eq!((a.frags, a.flags), (false, XDP_FLAGS_SKB_MODE));
+        // Why native was refused is kept for the startup line.
+        assert_eq!(a.native_refused, Some(eno(libc::EOPNOTSUPP).to_string()));
+
+        // Auto, a jumbo MTU a native single-buffer program cannot take
+        // (veth says ERANGE): generic mode, the reason kept.
+        let a = attach_for_mode(
+            7,
+            0,
+            |f| Ok((null_fd(), f, None)),
+            |_, p, m| {
+                if m == XDP_FLAGS_DRV_MODE {
+                    Err(eno(libc::ERANGE))
+                } else {
+                    Ok(p)
+                }
+            },
+        )
+        .unwrap();
+        assert_eq!(a.flags, XDP_FLAGS_SKB_MODE);
+        assert_eq!(a.native_refused, Some(eno(libc::ERANGE).to_string()));
 
         // Auto, native refused for another reason: no fallback.
         let loads = RefCell::new(Vec::new());
@@ -2142,7 +2200,13 @@ mod tests {
 
     #[test]
     fn mode_unsupported_errors() {
-        for e in [libc::EOPNOTSUPP, libc::EINVAL, libc::ENOSYS, 524] {
+        for e in [
+            libc::EOPNOTSUPP,
+            libc::EINVAL,
+            libc::ENOSYS,
+            libc::ERANGE,
+            524,
+        ] {
             assert!(is_mode_unsupported(&io::Error::from_raw_os_error(e)), "{e}");
         }
         for e in [libc::EPERM, libc::EBUSY, libc::EEXIST] {
@@ -2309,6 +2373,7 @@ mod tests {
             attached_flags: XDP_FLAGS_SKB_MODE,
             frags: false,
             frags_refused: None,
+            native_refused: None,
         }
     }
 

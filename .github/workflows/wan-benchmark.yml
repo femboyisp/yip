@@ -179,7 +179,11 @@ jobs:
 
       - name: teardown aws instances
         if: always() && steps.check-secrets.outputs.skip != 'true'
-        run: bash crates/yip-bench/wan/aws-down.sh || true
+        # No `|| true`: aws-down.sh exits non-zero when an instance may still
+        # be running (a terminate failed, or it is not terminated after the
+        # wait). The session file goes with the runner, so a red job is the
+        # only sign left that an instance needs removing by hand.
+        run: bash crates/yip-bench/wan/aws-down.sh
 
       - name: upload wan benchmark artifacts
         if: always() && steps.check-secrets.outputs.skip != 'true'

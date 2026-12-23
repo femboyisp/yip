@@ -131,7 +131,7 @@ flowchart TD
 
 #### Root Causes
 1. **Missing or Misconfigured `/dev/net/tun` Device Node:** The character device `/dev/net/tun` (major 10, minor 200) does not exist in containerized environments or lacks read/write permissions for the daemon user.
-2. **Missing Linux Capabilities:** Running unprivileged without `CAP_NET_ADMIN` (required for TUN/TAP device creation and routing table manipulation) and `CAP_NET_RAW` (required for raw packet captures). BPF offloads need `CAP_BPF`, `CAP_NET_ADMIN`, and `CAP_IPC_LOCK` (as will the planned AF_XDP data path, #531).
+2. **Missing Linux Capabilities:** Running unprivileged without `CAP_NET_ADMIN` (required for TUN/TAP device creation and routing table manipulation) and `CAP_NET_RAW` (required for raw packet captures). BPF offloads need `CAP_BPF`, `CAP_NET_ADMIN`, and `CAP_IPC_LOCK` (as does the AF_XDP data path, `driver=xdp`).
 3. **Restrictive systemd Security Sandboxing:** A systemd service file configured with `ProtectDevices=yes` or `ProtectDevices=strict` isolates `/dev/` and prevents the process from opening `/dev/net/tun`.
 4. **`RLIMIT_MEMLOCK` Exhaustion:** The kernel enforces a ceiling on locked memory (`mlock`). io_uring buffers and AF_XDP UMEM pools (`driver=xdp`) require pinned physical pages that fail when `LimitMEMLOCK` is default (often 64 KiB).
 
@@ -633,7 +633,7 @@ e4b1029c...890123                      203.0.113.50:443       32ms     Establish
 `driver=xdp` (or `xdp=true`, `--xdp`) is opt-in and experimental (#531). At startup `yipd` prints one line. When the data path is up:
 
 ```text
-yipd: driver=xdp (xdp_mode=<mode>): AF_XDP data path on <if>: <n> RX queues, <2048|4096>-byte chunks, sockets bound in <copy|zero-copy> mode (<multi-buffer|single-buffer>[, need-wakeup]), XDP program attached in <generic|native> mode (<frags-aware|single-buffer program[; frags-aware refused: <error>]>), <n> frames per TX kick[ (zero-copy bind refused: <error>)]; queues by shard: ...
+yipd: driver=xdp (xdp_mode=<mode>): AF_XDP data path on <if>: <n> RX queues, <2048|4096>-byte chunks, sockets bound in <copy|zero-copy> mode (<multi-buffer|single-buffer>[, need-wakeup]), XDP program attached in <generic|native> mode (<frags-aware|single-buffer program[; frags-aware refused: <error>]>[; native refused: <error>]), <n> frames per TX kick[ (zero-copy bind refused: <error>)]; queues by shard: ...
 ```
 
 `single-buffer` means the kernel or driver refused `XDP_USE_SG` (before Linux 6.6, or a zero-copy driver without multi-buffer): frames longer than a chunk then go through the kernel socket. If native mode fails to attach with `Numerical result out of range` on a jumbo-MTU link, the kernel refused the frags-aware program (before Linux 5.18) and the driver will not take a single-buffer program at that MTU; lower the MTU or use `xdp_mode=generic`.

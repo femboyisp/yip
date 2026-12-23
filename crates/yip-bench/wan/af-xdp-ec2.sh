@@ -18,8 +18,8 @@
 #   driver   amzn-drivers ENA via DKMS, then reboot
 #   bins     copy the yipd binaries to both hosts
 #   bench    REPEATS interleaved rounds over MODES; results in $OUT
-#   profile  perf of each mode in MODES under TCP x4
-#   table    medians and ranges from $OUT/bench.csv
+#   profile  perf of each mode in MODES under TCP x4, into $OUT/perf
+#   table    medians and ranges from $OUT/bench.csv (default: the newest)
 #   down     aws-down.sh, then count instances left in both regions
 #
 # Binaries (release builds; md5 printed on both hosts by `bins`):
@@ -31,12 +31,26 @@
 # Nothing host-specific is kept here: hosts, the SSH key and the session come
 # from aws-up.sh's output in $WORK, AWS credentials from the environment.
 #
+# Where the results go:
+#   $OUT (default $RESULTS/<UTC time>, under results/af-xdp-ec2/, meant to be
+#   committed): bench.csv, and per round every iperf3 JSON
+#   (iperf-<mode>-<rep>-<test>.json), both yipd logs
+#   (yipd-<mode>-<rep>-<a|b>.log), both startup lines
+#   (startup-<mode>-<rep>-<a|b>.txt) and `yipctl xdp status` (xdp-...json).
+#   These copies pass through `sanitize`: IP and MAC addresses, keys, EC2 host
+#   names and ids, and anything that looks like journal or kernel log text
+#   are taken out.
+#   $WORK (default results/.af-xdp-ec2/, ignored by git): the SSH key, the
+#   session, known_hosts, and the unsanitized originals under raw/.
+#
 # `all` checks the tools, the binaries and every mode in MODES before it
 # starts an instance, and refuses a mode whose binary is not given (drop it
-# from MODES instead). A failed step on either host stops the run: the ENA
-# build is checked after the reboot, and a zero-copy row whose startup line
-# does not say zero-copy stops it too, so no row is recorded under the wrong
-# mode.
+# from MODES instead). A failed step on either host stops the run, and so
+# does anything that would record a row under the wrong setup: the ENA build
+# is checked after the reboot; each round reads back the NIC's queue count
+# and MTU, and checks both startup lines for the text its mode must print
+# (expect_startup); a test with no throughput in its JSON (iperf3 failed, or
+# `nan`) stops the run before its row is written.
 #
 # Every instance costs money while it runs: `all` and `up` tear down on exit
 # or interrupt; after any other phase run `down` and check that it reports 0
@@ -60,8 +74,12 @@ REPEATS="${REPEATS:-3}"
 MODES="${MODES:-k e9 k9 mg mz g nc zc zn j mj}"
 # Queues for the "host defaults" rows (c7i.4xlarge has 8).
 DEFQ="${DEFQ:-8}"
+RESULTS="${RESULTS:-$WAN/results/af-xdp-ec2}"
+STAMP="$(date -u +%Y%m%dT%H%M%SZ)"
 OUT_GIVEN="${OUT:+1}"
-OUT="${OUT:-$WORK/$(date -u +%Y%m%dT%H%M%SZ)}"
+OUT="${OUT:-$RESULTS/$STAMP}"
+# The unsanitized originals of what goes into OUT.
+RAW="${RAW:-$WORK/raw/$(basename "$OUT")}"
 
 log() { printf '[%s] %s\n' "$(date +%H:%M:%S)" "$*" >&2; }
 die() {
@@ -123,6 +141,59 @@ preflight() {
     check_modes
 }
 
+# sanitize: stdin to stdout without what must not be committed: IPv4/IPv6
+# and MAC addresses, base64 keys and long hex strings, EC2 host names and
+# resource ids, iperf3's cookie, and lines that look like journal, syslog or
+# kernel log output (dropped whole).
+sanitize() {
+    python3 -c '
+import ipaddress, re, sys
+JOURNAL = re.compile(
+    r"^(?:[A-Z][a-z]{2} [ \d]\d \d\d:\d\d:\d\d |\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\S* )\S+ \S+?(?:\[\d+\])?: "
+    r"|^\[\s*\d+\.\d+\] |^-- (?:Logs|Journal|No entries)")
+MAC = re.compile(r"\b(?:[0-9A-Fa-f]{2}:){5}[0-9A-Fa-f]{2}\b")
+# An address may end a sentence ("from 192.0.2.1.") or carry a prefix
+# length or port; only a further digit or word character rules it out.
+V4 = re.compile(r"(?<![\w.])(?:\d{1,3}\.){3}\d{1,3}(?!\w|\.\d)")
+V6 = re.compile(r"(?<![\w:])[0-9A-Fa-f:]*:[0-9A-Fa-f:]*(?:[0-9A-Fa-f]|::)(?![\w]|:[0-9A-Fa-f])")
+def addr(m):
+    t = m.group(0)
+    try:
+        ipaddress.ip_address(t)
+    except ValueError:
+        # "2001:db8::" before a "/32" is still an address.
+        try:
+            ipaddress.ip_address(t + "0" if t.endswith("::") else t)
+        except ValueError:
+            return t
+    return "<ip>"
+SUBS = [
+    (re.compile(r"\bip-\d+-\d+-\d+-\d+(?:\.[\w.-]+)?"), "<host>"),
+    (re.compile(r"\b[\w.-]+\.(?:compute|ec2)(?:-\d)?\.(?:amazonaws\.com|internal)\b"), "<host>"),
+    (re.compile(r"\b(?:i|sg|ami|vpc|subnet|eni|vol|key)-[0-9a-f]{8,17}\b"), "<aws-id>"),
+    (re.compile(r"\"cookie\":\s*\"[^\"]*\""), "\"cookie\": \"<cookie>\""),
+    (re.compile(r"[A-Za-z0-9+/]{40,}={0,2}"), "<key>"),
+    (re.compile(r"\b[0-9A-Fa-f]{32,}\b"), "<hex>"),
+]
+for line in sys.stdin:
+    if JOURNAL.search(line):
+        continue
+    line = MAC.sub("<mac>", line)
+    line = V4.sub(addr, line)
+    line = V6.sub(addr, line)
+    for pat, rep in SUBS:
+        line = pat.sub(rep, line)
+    sys.stdout.write(line)
+'
+}
+
+# keep <name>: stdin into $RAW/<name> as is and into $OUT/<name> sanitized.
+keep() {
+    mkdir -p "$RAW" "$OUT"
+    cat >"$RAW/$1"
+    sanitize <"$RAW/$1" >"$OUT/$1"
+}
+
 # wait_all <pid...>: wait for each; any failure stops the run.
 wait_all() {
     local pid rc=0
@@ -162,31 +233,51 @@ up() {
     [ -n "${IN_ALL:-}" ] || trap - INT TERM HUP
 }
 
+# down: aws-down.sh, then count what is left in both regions. Returns
+# non-zero if aws-down.sh failed (it then keeps the session file) or any
+# yip-wan-bench instance is left, or the count could not be read.
 DOWN_DONE=""
 down() {
-    [ -z "$DOWN_DONE" ] || return 0
+    [ -z "$DOWN_DONE" ] || return "${DOWN_RC:-0}"
     DOWN_DONE=1
-    if [ -f "$SESSION_FILE" ]; then bash "$WAN/aws-down.sh" --session-file "$SESSION_FILE" || true; fi
+    DOWN_RC=0
+    if [ -f "$SESSION_FILE" ]; then
+        bash "$WAN/aws-down.sh" --session-file "$SESSION_FILE" || {
+            log "aws-down.sh failed; $SESSION_FILE kept"
+            DOWN_RC=1
+        }
+    fi
+    local r n
     for r in "$AWS_REGION_A" "$AWS_REGION_B"; do
-        echo "$r: $(aws ec2 describe-instances --region "$r" \
+        n="$(aws ec2 describe-instances --region "$r" \
             --filters Name=instance-state-name,Values=pending,running,stopping,stopped,shutting-down \
             Name=tag:Project,Values=yip-wan-bench \
-            --query 'length(Reservations[].Instances[])' --output text) yip-wan-bench instances left"
+            --query 'length(Reservations[].Instances[])' --output text)" || n="?"
+        echo "$r: $n yip-wan-bench instances left"
+        [ "$n" = 0 ] || DOWN_RC=1
     done
+    return "$DOWN_RC"
 }
 
-prep() {
-    load_env
-    local pids=()
-    for h in "$HOST_A" "$HOST_B"; do
-        on "$h" "export DEBIAN_FRONTEND=noninteractive; apt-get -qq update >/dev/null;
+# The remote half of `prep`: packages, TCP buffers, and a line naming the
+# kernel and the NIC's driver. Any failed step fails the whole command.
+prep_cmd() {
+    echo "set -e; export DEBIAN_FRONTEND=noninteractive; apt-get -qq update >/dev/null;
             apt-get -qq install -y iperf3 dkms build-essential git ethtool python3 \"linux-headers-\$(uname -r)\" \
                 \"linux-tools-\$(uname -r)\" linux-tools-common >/dev/null 2>&1;
             # Ubuntu's 4 MiB tcp_wmem caps one TCP stream at about 530 Mbit/s
             # at 55 ms RTT, which would hide every difference.
             sysctl -qw net.ipv4.tcp_wmem='4096 65536 67108864' net.ipv4.tcp_rmem='4096 131072 67108864' \
                 net.core.rmem_max=67108864 net.core.wmem_max=67108864 net.core.netdev_max_backlog=5000;
-            echo \"\$(hostname): \$(uname -r) \$(ethtool -i $NIC | sed -n 's/^\(driver\|version\): //p' | tr '\n' ' ')\"" &
+            echo \"\$(hostname): \$(uname -r) \$(ethtool -i $NIC | sed -n 's/^\(driver\|version\): //p' | tr '\n' ' ')\""
+}
+
+prep() {
+    load_env
+    local pids=() cmd
+    cmd="$(prep_cmd)"
+    for h in "$HOST_A" "$HOST_B"; do
+        on "$h" "$cmd" &
         pids+=($!)
     done
     wait_all "${pids[@]}"
@@ -292,8 +383,57 @@ conf() {
 
 k() { sed -n "s/^$1=//p" <<<"$2"; }
 
+# expect_startup <mode>: what both hosts' startup lines must contain for a
+# round to count, one fixed string per line; "-" for driver=epoll, which
+# prints no driver=xdp line (and must not). The base (yipd-main) prints a
+# shorter line without the bind features; these strings match both.
+expect_startup() {
+    case "$1" in
+        k | k9) printf '%s\n' "AF_XDP setup on yipnone0 failed" "tunnel traffic uses the kernel UDP socket" ;;
+        g | mg) printf '%s\n' "sockets bound in copy mode" "XDP program attached in generic mode" ;;
+        nc) printf '%s\n' "sockets bound in copy mode" "XDP program attached in native mode" ;;
+        zc | zn | mz) printf '%s\n' "sockets bound in zero-copy mode" "XDP program attached in native mode" ;;
+        # ENA has no zero-copy at MTU 9001: native copy, frags-aware program.
+        j) printf '%s\n' "sockets bound in copy mode" "XDP program attached in native mode (frags-aware" ;;
+        # The base could not attach natively at MTU 9001 and ran the same
+        # loop on the kernel socket (#545).
+        mj) printf '%s\n' "failed" "tunnel traffic uses the kernel UDP socket" ;;
+        e9) echo - ;;
+        *) return 1 ;;
+    esac
+}
+
+# check_startup <mode> <file...>: each file (a host's startup line) has
+# everything expect_startup asks for, or the run stops.
+check_startup() {
+    local mode="$1" pats f p
+    shift
+    pats="$(expect_startup "$mode")" || die "unknown mode '$mode'"
+    for f in "$@"; do
+        if [ "$pats" = - ]; then
+            ! grep -q 'driver=xdp' "$f" || die "$mode: $f has a driver=xdp line, expected none; not recording it"
+            continue
+        fi
+        [ -s "$f" ] || die "$mode: no startup line in $f; not recording it"
+        while IFS= read -r p; do
+            grep -qF -- "$p" "$f" || die "$mode: the startup line in $f lacks '$p'; not recording it"
+        done <<<"$pats"
+    done
+}
+
+# link_ok <A|B> <queues> <mtu>: read back the NIC's combined queue count and
+# MTU on that host, or stop the run.
+link_ok() {
+    local got
+    got="$($1 "nic=$NIC; echo \"\$(ethtool -l \$nic | sed -n '/Current/,\$p' | awk '/Combined/{print \$2}') \$(cat /sys/class/net/\$nic/mtu)\"")" || got="?"
+    [ "$got" = "$2 $3" ] || die "host $1: the NIC has queues and MTU '$got', not '$2 $3'; not recording it"
+}
+
+# start_mode <mode> <tag>: set the NIC up for the mode, start yipd on both
+# hosts, check the startup lines (kept as startup-<tag>-<a|b>.txt) and that
+# the tunnel carries a ping.
 start_mode() {
-    local mode="$1" ka kb bin driver ifn xmode shards mtu q env
+    local mode="$1" tag="$2" ka kb bin driver ifn xmode shards mtu q env
     read -r bin driver ifn xmode shards mtu q env <<<"$(mode_spec "$mode")"
     [ "$env" = - ] && env=""
     A "test -x /usr/local/bin/$bin" || die "mode $mode needs /usr/local/bin/$bin on A (see bins)"
@@ -304,6 +444,7 @@ start_mode() {
             cur=\$(ethtool -l \$nic | sed -n '/Current/,\$p' | awk '/Combined/{print \$2}');
             [ \"\$cur\" = $q ] || { ethtool -L \$nic combined $q; sleep 3; };
             [ \"\$(cat /sys/class/net/\$nic/mtu)\" = $mtu ] || { ip link set \$nic mtu $mtu; sleep 2; }"
+        link_ok "$side" "$q" "$mtu"
     done
     ka="$(A yipd --genkey)"
     kb="$(B yipd --genkey)"
@@ -322,6 +463,10 @@ start_mode() {
     for _ in $(seq 1 20); do A "ping -c1 -W1 10.77.0.2" >/dev/null 2>&1 && break; done
     # Warm up the next hop (the first datagrams go on the kernel socket).
     A "ping -c 5 -i 0.2 -W1 10.77.0.2" >/dev/null 2>&1 || true
+    A "ping -c 1 -W 2 10.77.0.2" >/dev/null 2>&1 || die "$tag: the tunnel carries no ping"
+    A "grep -m1 'driver=xdp (xdp_mode=' /var/log/yb.log || true" | keep "startup-$tag-a.txt"
+    B "grep -m1 'driver=xdp (xdp_mode=' /var/log/yb.log || true" | keep "startup-$tag-b.txt"
+    check_startup "$mode" "$RAW/startup-$tag-a.txt" "$RAW/startup-$tag-b.txt"
 }
 
 stop_mode() {
@@ -329,22 +474,46 @@ stop_mode() {
     sleep 1
 }
 
-# iperf <args...>: "Mbit/s-received yipd-cpu%" (yipd's CPU time on A over the
-# run, as a % of one core).
+# iperf_result <json> <yipd CPU ticks>: "Mbit/s-received yipd-cpu%" (yipd's
+# CPU time on A over the run, as a % of one core), or a message and non-zero
+# for a test with no usable result (iperf3's error, no JSON, a throughput of
+# 0 or nan, or ticks that are not a number).
+iperf_result() {
+    python3 - "$1" "$2" "$SECS" <<'EOF'
+import json, math, sys
+path, ticks, secs = sys.argv[1], sys.argv[2], float(sys.argv[3])
+try:
+    ticks = int(ticks)
+    doc = json.load(open(path))
+except (ValueError, OSError) as e:
+    sys.exit(f"no result: {e}")
+if doc.get("error"):
+    sys.exit(f"iperf3: {doc['error']}")
+end = doc.get("end") or {}
+r = end.get("sum_received") or end.get("sum") or {}
+bps = r.get("bits_per_second")
+if not isinstance(bps, (int, float)) or not math.isfinite(bps) or bps <= 0:
+    sys.exit(f"no throughput in the JSON: {bps!r}")
+# -O 2: the omitted first 2 s count towards yipd's CPU time too.
+print(f"{bps / 1e6:.0f} {100.0 * ticks / 100.0 / (secs + 2):.1f}")
+EOF
+}
+
+# iperf <mode> <rep> <test> <args...>: one iperf3 run from A to B; its JSON
+# is kept as iperf-<mode>-<rep>-<test>.json. Prints iperf_result's line, or
+# stops the run.
 iperf() {
+    local mode="$1" rep="$2" test="$3" name ticks res
+    shift 3
+    name="iperf-$mode-$rep-$test.json"
     B "pkill -x iperf3; (setsid iperf3 -s -1 -B 10.77.0.2 >/dev/null 2>&1 </dev/null &)"
     sleep 0.7
-    A "p=\$(pgrep -x yipd || pgrep -x yipd-main || pgrep -x yipd-nonw); y0=\$(awk '{print \$14+\$15}' /proc/\$p/stat);
-       iperf3 -c 10.77.0.2 -O 2 -t $SECS $* -J > /tmp/ip.json 2>/dev/null; y1=\$(awk '{print \$14+\$15}' /proc/\$p/stat);
-       python3 -c '
-import json,sys
-hz=100.0; secs=float(sys.argv[2])+2
-try:
-    e=json.load(open(\"/tmp/ip.json\"))[\"end\"]
-    r=e.get(\"sum_received\") or e.get(\"sum\") or {}
-    print(\"%.0f %.1f\" % (r.get(\"bits_per_second\",0)/1e6, 100.0*int(sys.argv[1])/hz/secs))
-except Exception: print(\"nan nan\")
-' \$((y1 - y0)) $SECS"
+    ticks="$(A "set -e; p=\$(pgrep -x yipd || pgrep -x yipd-main || pgrep -x yipd-nonw); y0=\$(awk '{print \$14+\$15}' /proc/\$p/stat);
+       iperf3 -c 10.77.0.2 -O 2 -t $SECS $* -J > /tmp/ip.json 2>/dev/null || true; y1=\$(awk '{print \$14+\$15}' /proc/\$p/stat);
+       echo \$((y1 - y0))")" || die "rep $rep $mode $test: yipd is not running on A"
+    A "cat /tmp/ip.json" | keep "$name"
+    res="$(iperf_result "$RAW/$name" "$ticks")" || die "rep $rep $mode $test: see $OUT/$name; not recording it"
+    echo "$res"
 }
 
 throttled() { B "ethtool -S $NIC | awk '/bw_in_allowance_exceeded/{print \$2}'"; }
@@ -357,23 +526,16 @@ bench() {
     [ -f "$csv" ] || echo "rep,mode,test,mbps,yipd_cpu" >"$csv"
     for rep in $(seq 1 "$REPEATS"); do
         for mode in $MODES; do
-            start_mode "$mode"
-            A "grep -m1 'yipd: .*driver=' /var/log/yb.log" >"$OUT/startup-$mode-a.txt" || true
-            B "grep -m1 'yipd: .*driver=' /var/log/yb.log" >"$OUT/startup-$mode-b.txt" || true
-            case "$mode" in
-                zc | zn | mz)
-                    grep -q 'sockets bound in zero-copy mode' "$OUT/startup-$mode-a.txt" &&
-                        grep -q 'sockets bound in zero-copy mode' "$OUT/startup-$mode-b.txt" ||
-                        die "rep $rep $mode: a startup line does not say zero-copy (see $OUT/startup-$mode-*.txt); not recording it"
-                    ;;
-            esac
+            start_mode "$mode" "$mode-$rep"
             echo "$rep $mode A: $(A 'cut -d" " -f1-3 /proc/loadavg') B: $(B 'cut -d" " -f1-3 /proc/loadavg')" >>"$OUT/load.txt"
             t0="$(throttled)"
-            x1="$(iperf -P 1)"
-            x4="$(iperf -P 4)"
-            u="$(iperf -u -b 0 -l 1300)"
-            A "yipctl xdp status -c /run/yb.sock --json" >"$OUT/xdp-$mode-$rep-a.json" 2>/dev/null || true
-            B "yipctl xdp status -c /run/yb.sock --json" >"$OUT/xdp-$mode-$rep-b.json" 2>/dev/null || true
+            x1="$(iperf "$mode" "$rep" tcp1 -P 1)"
+            x4="$(iperf "$mode" "$rep" tcp4 -P 4)"
+            u="$(iperf "$mode" "$rep" udp -u -b 0 -l 1300)"
+            { A "yipctl xdp status -c /run/yb.sock --json" 2>/dev/null || true; } | keep "xdp-$mode-$rep-a.json"
+            { B "yipctl xdp status -c /run/yb.sock --json" 2>/dev/null || true; } | keep "xdp-$mode-$rep-b.json"
+            A "cat /var/log/yb.log" | keep "yipd-$mode-$rep-a.log"
+            B "cat /var/log/yb.log" | keep "yipd-$mode-$rep-b.log"
             t1="$(throttled)"
             # Non-zero: B ran out of network burst credits; the round is void.
             echo "$rep $mode B bw_in_allowance_exceeded +$((t1 - t0))" >>"$OUT/throttle.txt"
@@ -388,9 +550,9 @@ bench() {
 profile() {
     load_env
     check_modes
-    mkdir -p "$OUT/perf"
+    mkdir -p "$OUT/perf" "$RAW/perf"
     for mode in $MODES; do
-        start_mode "$mode"
+        start_mode "$mode" "$mode-profile"
         B "pkill -x iperf3; (setsid iperf3 -s -1 -B 10.77.0.2 >/dev/null 2>&1 </dev/null &)"
         sleep 0.7
         A "(setsid iperf3 -c 10.77.0.2 -t 30 -P 4 >/tmp/ipp.txt 2>&1 </dev/null &)"
@@ -398,14 +560,15 @@ profile() {
         A "pid=\$(pgrep -x yipd || pgrep -x yipd-main || pgrep -x yipd-nonw); tid=\$(ps -T -p \$pid -o spid=,comm= | awk '/shard-0|yipd-shard/{print \$1; exit}'); [ -n \"\$tid\" ] || tid=\$pid;
            echo shard tid \$tid; cat /proc/loadavg;
            perf record -q -F 999 -g -t \$tid -o /root/perf-$mode-shard.data -- sleep 12 >/dev/null 2>&1 &
-           perf record -q -F 999 -g -a -o /root/perf-$mode-all.data -- sleep 12 >/dev/null 2>&1; wait" >"$OUT/perf/$mode-info.txt" 2>&1
-        B "cat /proc/loadavg; perf record -q -F 999 -g -a -o /root/perf-$mode-b.data -- sleep 10 >/dev/null 2>&1" >>"$OUT/perf/$mode-info.txt" 2>&1
+           perf record -q -F 999 -g -a -o /root/perf-$mode-all.data -- sleep 12 >/dev/null 2>&1; wait" >"$RAW/perf/$mode-info.txt" 2>&1
+        B "cat /proc/loadavg; perf record -q -F 999 -g -a -o /root/perf-$mode-b.data -- sleep 10 >/dev/null 2>&1" >>"$RAW/perf/$mode-info.txt" 2>&1
         sleep 14
-        A "tail -4 /tmp/ipp.txt" >>"$OUT/perf/$mode-info.txt"
+        A "tail -4 /tmp/ipp.txt" >>"$RAW/perf/$mode-info.txt"
         for f in shard all; do
-            A "perf report -i /root/perf-$mode-$f.data --no-children --stdio --sort sym --percent-limit 0.5 2>/dev/null | grep -v '^#' | grep -v '^$' | grep '%' | head -45" >"$OUT/perf/$mode-$f.txt"
+            A "perf report -i /root/perf-$mode-$f.data --no-children --stdio --sort sym --percent-limit 0.5 2>/dev/null | grep -v '^#' | grep -v '^$' | grep '%' | head -45" >"$RAW/perf/$mode-$f.txt"
         done
-        B "perf report -i /root/perf-$mode-b.data --no-children --stdio --sort sym --percent-limit 0.5 2>/dev/null | grep -v '^#' | grep -v '^$' | grep '%' | head -45" >"$OUT/perf/$mode-b.txt"
+        B "perf report -i /root/perf-$mode-b.data --no-children --stdio --sort sym --percent-limit 0.5 2>/dev/null | grep -v '^#' | grep -v '^$' | grep '%' | head -45" >"$RAW/perf/$mode-b.txt"
+        for f in info shard all b; do sanitize <"$RAW/perf/$mode-$f.txt" >"$OUT/perf/$mode-$f.txt"; done
         stop_mode
     done
 }
@@ -415,8 +578,8 @@ table() {
     local dir="$OUT"
     # Without OUT, the newest results directory.
     if [ -z "$OUT_GIVEN" ]; then
-        dir="$(find "$WORK" -mindepth 2 -maxdepth 2 -name bench.csv -printf '%h\n' | sort | tail -1)"
-        [ -n "$dir" ] || die "no bench.csv under $WORK"
+        dir="$(find "$RESULTS" -mindepth 2 -maxdepth 2 -name bench.csv -printf '%h\n' 2>/dev/null | sort | tail -1)"
+        [ -n "$dir" ] || die "no bench.csv under $RESULTS"
     fi
     python3 - "$dir/bench.csv" <<'EOF'
 import csv, statistics, sys
@@ -439,7 +602,7 @@ EOF
 all() {
     IN_ALL=1
     preflight
-    trap down EXIT
+    trap 'down || exit 1' EXIT
     trap 'down; exit 130' INT TERM HUP
     up
     prep
@@ -449,11 +612,14 @@ all() {
     table | tee "$OUT/table.md"
 }
 
-check_config
-case "${1:-}" in
-    up | prep | driver | bins | bench | profile | table | down | all) "$1" ;;
-    *)
-        echo "usage: $0 up|prep|driver|bins|bench|profile|table|down|all" >&2
-        exit 2
-        ;;
-esac
+# Sourced (by tests/test-af-xdp-ec2.sh): define the functions only.
+if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then
+    check_config
+    case "${1:-}" in
+        up | prep | driver | bins | bench | profile | table | down | all) "$1" ;;
+        *)
+            echo "usage: $0 up|prep|driver|bins|bench|profile|table|down|all" >&2
+            exit 2
+            ;;
+    esac
+fi

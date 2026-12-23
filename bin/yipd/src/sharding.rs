@@ -216,6 +216,8 @@ struct XdpSummary {
     /// Why the kernel refused the frags-aware program, when it was asked
     /// for (native mode).
     frags_refused: Option<String>,
+    /// Why native mode was refused, when auto mode fell back to generic.
+    native_refused: Option<String>,
     /// Why a zero-copy bind that was tried was refused (#540).
     zero_copy_refused: Option<String>,
     /// The kernel's id of the attached program (#564).
@@ -268,7 +270,7 @@ fn xdp_startup_note(
             return format!(
                 "yipd: driver=xdp (xdp_mode={mode}): AF_XDP data path on {}: {} RX queue{}, \
                  {}-byte chunks, sockets bound in {} mode ({}), XDP program attached in {} \
-                 mode ({}), {} frames per TX kick{}; queues by shard: {shards}",
+                 mode ({}{}), {} frames per TX kick{}; queues by shard: {shards}",
                 s.ifname,
                 s.queues,
                 if s.queues == 1 { "" } else { "s" },
@@ -280,6 +282,10 @@ fn xdp_startup_note(
                     (true, _) => "frags-aware".to_string(),
                     (false, Some(e)) => format!("single-buffer program; frags-aware refused: {e}"),
                     (false, None) => "single-buffer program".to_string(),
+                },
+                match &s.native_refused {
+                    Some(e) => format!("; native refused: {e}"),
+                    None => String::new(),
                 },
                 s.tx_budget,
                 match &s.zero_copy_refused {
@@ -639,6 +645,7 @@ struct XdpOpened {
     need_wakeup: bool,
     frags_program: bool,
     frags_refused: Option<String>,
+    native_refused: Option<String>,
     zero_copy_refused: Option<String>,
     prog_id: Option<u32>,
 }
@@ -657,6 +664,7 @@ impl XdpOpened {
             need_wakeup: dp.need_wakeup,
             frags_program: dp.filter.frags(),
             frags_refused: dp.filter.frags_refused().map(str::to_string),
+            native_refused: dp.filter.native_refused().map(str::to_string),
             zero_copy_refused: dp.zero_copy_refused.clone(),
         }
     }
@@ -771,6 +779,7 @@ fn open_xdp<D>(
         need_wakeup: opened.need_wakeup,
         frags_program: opened.frags_program,
         frags_refused: opened.frags_refused,
+        native_refused: opened.native_refused,
         zero_copy_refused: opened.zero_copy_refused,
         prog_id: opened.prog_id,
     };
@@ -1404,6 +1413,8 @@ enum ShardXdpCmd {
 struct XdpInstall {
     path: Option<XdpPath>,
     summary: Option<XdpSummary>,
+    /// The shared counters, when a data path is open.
+    counters: Option<std::sync::Arc<XdpCounters>>,
     ifname: String,
     mode: crate::control::XdpMode,
     reply: Option<(
@@ -1434,6 +1445,9 @@ struct XdpCoordinator {
     cmds: Vec<std::sync::mpsc::Sender<ShardXdpCmd>>,
     /// SIGTERM/SIGINT stop the shards (so the program is detached).
     term_handled: bool,
+    /// How long to wait for the shards to close their sockets
+    /// ([`crate::xdp_switch::RELEASE_WAIT`]).
+    release_wait: std::time::Duration,
 }
 
 impl XdpCoordinator {
@@ -1453,7 +1467,7 @@ impl XdpCoordinator {
 
     /// Open the data path in `mode`, trying again while a queue the shards
     /// just closed is still busy.
-    fn open(&self, mode: crate::control::XdpMode) -> io::Result<(XdpDataPath, XdpSummary)> {
+    fn open_path(&self, mode: crate::control::XdpMode) -> io::Result<(XdpDataPath, XdpSummary)> {
         let Some(ifname) = self.ifname.as_deref() else {
             return Err(io::Error::new(
                 io::ErrorKind::NotFound,
@@ -1482,38 +1496,11 @@ impl XdpCoordinator {
         )
     }
 
-    /// Ask every shard to close its AF_XDP sockets and wait (at most
-    /// [`crate::xdp_switch::RELEASE_WAIT`]) until they have. Returns the
-    /// shards that did not answer.
-    fn release_shards(&self) -> usize {
-        let (ack_tx, ack_rx) = std::sync::mpsc::channel();
-        let asked = self
-            .cmds
-            .iter()
-            .filter(|c| c.send(ShardXdpCmd::Release(ack_tx.clone())).is_ok())
-            .count();
-        drop(ack_tx);
-        let deadline = std::time::Instant::now() + crate::xdp_switch::RELEASE_WAIT;
-        let mut acked = 0;
-        while acked < asked && !SHUTDOWN.load(Ordering::Relaxed) {
-            let left = deadline.saturating_duration_since(std::time::Instant::now());
-            if left.is_zero() {
-                break;
-            }
-            match ack_rx.recv_timeout(left.min(std::time::Duration::from_millis(100))) {
-                Ok(()) => acked += 1,
-                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
-                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
-            }
-        }
-        asked - acked
-    }
-
     /// `yipctl xdp set`: detach, let the shards close their sockets, open
     /// the data path in the new mode (or the old one again), hand the
     /// shards their sockets; shard 0 answers.
     fn switch(&mut self, req: crate::xdp_switch::SwitchRequest) {
-        use crate::xdp_switch::{switch_answer, OpenedAs, Reopened};
+        use crate::xdp_switch::{late_note, plan_installs, run_switch, switch_note, SwitchDone};
         let crate::xdp_switch::SwitchRequest { mode, reply } = req;
         let Some(ifname) = self.ifname.clone() else {
             let _ = reply.send(crate::control::ControlResponse::err(
@@ -1522,99 +1509,138 @@ impl XdpCoordinator {
             ));
             return;
         };
-        if mode == crate::control::XdpMode::Offload {
-            // Refused before anything changes.
-            let driver = yip_io::af_xdp::nexthop::driver_name(&ifname);
-            let _ = reply.send(crate::control::ControlResponse::err(
-                crate::xdp_switch::offload_refusal(&ifname, driver.as_deref()),
-            ));
-            return;
-        }
-        let prev = self.current.take();
-        let started = std::time::Instant::now();
-        if let Some(live) = self.live.take() {
-            // From here the kernel socket carries the tunnel. A detach that
-            // failed leaves a program whose sockets are about to close; it
-            // then passes every frame to the kernel stack too.
-            if let Err(e) = live.filter.detach() {
-                eprintln!(
-                    "yipd: warning: driver=xdp: could not detach the XDP program from \
-                     {ifname} ({e}); the new mode will not attach while it stays"
-                );
+        let prev = self.current;
+        let (opened, answer, late) = match run_switch(self, &ifname, mode, prev) {
+            SwitchDone::Refused(r) => {
+                let _ = reply.send(r);
+                return;
             }
+            SwitchDone::Done {
+                opened,
+                answer,
+                late,
+            } => (opened, answer, late),
+        };
+        if let Some(w) = late_note(late) {
+            eprintln!("yipd: warning: driver=xdp: {w}");
         }
-        let late = self.release_shards();
-        if late != 0 {
-            eprintln!(
-                "yipd: warning: driver=xdp: {late} shard(s) did not close their AF_XDP sockets \
-                 within {:?}; their queues stay busy",
-                crate::xdp_switch::RELEASE_WAIT
-            );
-        }
-        let outcome = crate::xdp_switch::reopen(mode, prev, |m| self.open(m));
-        let off = started.elapsed();
-        let view = |s: &XdpSummary| OpenedAs {
-            mode: s.configured_mode,
-            attached_mode: s.attached_mode,
-            bound_mode: s.bound_mode.to_string(),
-            prog_id: s.prog_id,
-        };
-        let (opened, shown) = match outcome {
-            Reopened::Switched((dp, s)) => {
-                let v = view(&s);
-                (Some((dp, s)), Reopened::Switched(v))
+        eprintln!("yipd: driver=xdp: xdp set {mode}: {}", switch_note(&answer));
+        self.current = None;
+        let (paths, summary, counters, shown_mode) = match opened {
+            Some((dp, summary)) => {
+                let XdpDataPath {
+                    paths,
+                    filter,
+                    monitor,
+                    ..
+                } = dp;
+                self.current = Some(summary.configured_mode);
+                self.live = Some(XdpLive {
+                    filter,
+                    _monitor: monitor,
+                });
+                self.handle_term();
+                let m = summary.configured_mode;
+                let c = std::sync::Arc::clone(&self.counters);
+                (paths, Some(summary), Some(c), m)
             }
-            Reopened::RolledBack {
-                data: (dp, s),
-                error,
-            } => {
-                let v = view(&s);
-                (Some((dp, s)), Reopened::RolledBack { data: v, error })
-            }
-            Reopened::Off { error, rollback } => (None, Reopened::Off { error, rollback }),
+            None => (Vec::new(), None, None, mode),
         };
-        let answer = switch_answer(&ifname, mode, prev, &shown, off);
-        let note = match &answer {
-            crate::control::ControlResponse::Ack { message, .. } => message.clone(),
-            crate::control::ControlResponse::Err { error, .. } => format!("warning: {error}"),
-            _ => String::new(),
-        };
-        eprintln!("yipd: driver=xdp: xdp set {mode}: {note}");
-        let (mut paths, summary, shown_mode): (Vec<Option<XdpPath>>, Option<XdpSummary>, _) =
-            match opened {
-                Some((dp, summary)) => {
-                    let XdpDataPath {
-                        paths,
-                        filter,
-                        monitor,
-                        ..
-                    } = dp;
-                    self.current = Some(summary.configured_mode);
-                    self.live = Some(XdpLive {
-                        filter,
-                        _monitor: monitor,
-                    });
-                    self.handle_term();
-                    let m = summary.configured_mode;
-                    (paths.into_iter().map(Some).collect(), Some(summary), m)
-                }
-                None => (Vec::new(), None, mode),
-            };
-        paths.resize_with(self.cmds.len(), || None);
-        let mut reply = Some((reply, answer));
         // Shard 0 last, so its answer comes once every shard has its sockets.
-        for (k, path) in paths.into_iter().enumerate().rev() {
+        for (k, path, reply) in plan_installs(paths, self.cmds.len(), (reply, answer)) {
             let cmd = ShardXdpCmd::Install(Box::new(XdpInstall {
                 path,
                 summary: summary.clone(),
+                counters: counters.clone(),
                 ifname: ifname.clone(),
                 mode: shown_mode,
-                reply: if k == 0 { reply.take() } else { None },
+                reply,
             }));
             if let Some(tx) = self.cmds.get(k) {
                 let _ = tx.send(cmd);
             }
         }
+    }
+}
+
+/// What an open data path is, for a switch's answer.
+fn opened_as(s: &XdpSummary) -> crate::xdp_switch::OpenedAs {
+    crate::xdp_switch::OpenedAs {
+        mode: s.configured_mode,
+        attached_mode: s.attached_mode,
+        bound_mode: s.bound_mode.to_string(),
+        prog_id: s.prog_id,
+    }
+}
+
+impl crate::xdp_switch::SwitchOps for XdpCoordinator {
+    type Opened = (XdpDataPath, XdpSummary);
+
+    fn driver(&self) -> io::Result<String> {
+        yip_io::af_xdp::nexthop::driver_name(self.ifname.as_deref().unwrap_or_default())
+    }
+
+    fn detach(&mut self) {
+        let Some(live) = self.live.take() else {
+            return;
+        };
+        // From here the kernel socket carries the tunnel. A detach that
+        // failed leaves a program whose sockets are about to close; it then
+        // passes every frame to the kernel stack too.
+        if let Err(e) = live.filter.detach() {
+            eprintln!(
+                "yipd: warning: driver=xdp: could not detach the XDP program from {} ({e}); \
+                 the new mode will not attach while it stays",
+                self.ifname.as_deref().unwrap_or_default()
+            );
+        }
+    }
+
+    /// Ask every shard to close its AF_XDP sockets and wait (at most
+    /// `release_wait`) until they have. Returns the shards that did not
+    /// answer.
+    fn release(&mut self) -> usize {
+        let (ack_tx, ack_rx) = std::sync::mpsc::channel();
+        let asked = self
+            .cmds
+            .iter()
+            .filter(|c| c.send(ShardXdpCmd::Release(ack_tx.clone())).is_ok())
+            .count();
+        drop(ack_tx);
+        crate::xdp_switch::wait_acks(
+            asked,
+            self.release_wait,
+            || SHUTDOWN.load(Ordering::Relaxed),
+            std::time::Instant::now,
+            |d| ack_rx.recv_timeout(d),
+        )
+    }
+
+    fn open(&mut self, mode: crate::control::XdpMode) -> io::Result<Self::Opened> {
+        self.open_path(mode)
+    }
+
+    fn opened_as(o: &Self::Opened) -> crate::xdp_switch::OpenedAs {
+        opened_as(&o.1)
+    }
+}
+
+/// Shard 0 publishes what a switch handed it, for `yipctl xdp status`: the
+/// open data path (`summary`, `counters`), or that none is open.
+fn publish_installed(
+    shard_id: usize,
+    state: &mut crate::control::XdpState,
+    summary: Option<&XdpSummary>,
+    counters: Option<&std::sync::Arc<XdpCounters>>,
+    ifname: &str,
+    mode: crate::control::XdpMode,
+) {
+    if shard_id != 0 {
+        return;
+    }
+    match (summary, counters) {
+        (Some(s), Some(c)) => publish_xdp_state(state, s, c),
+        _ => publish_xdp_off(state, ifname, mode),
     }
 }
 
@@ -1770,6 +1796,7 @@ pub fn run_sharded(config: Config, num_shards: usize) -> io::Result<()> {
             current: None,
             cmds,
             term_handled: false,
+            release_wait: crate::xdp_switch::RELEASE_WAIT,
         };
         if let Some((dp, summary)) = opened {
             for (slot, path) in xdp_paths.iter_mut().zip(dp.paths) {
@@ -1804,10 +1831,8 @@ pub fn run_sharded(config: Config, num_shards: usize) -> io::Result<()> {
         let mut xdp_path = xdp_paths[shard_id].take();
         let mut xdp_summary = xdp_summary.clone();
         let xdp_cmds = xdp_cmd_rxs[shard_id].take();
-        let switch_tx = match (shard_id, &xdp_switch) {
-            (0, Some((tx, _))) => Some(tx.clone()),
-            _ => None,
-        };
+        let switch_tx =
+            crate::xdp_switch::switch_sender_for(shard_id, xdp_switch.as_ref().map(|(tx, _)| tx));
 
         let handle = std::thread::Builder::new()
             .name(format!("yipd-shard-{shard_id}"))
@@ -1857,8 +1882,9 @@ pub fn run_sharded(config: Config, num_shards: usize) -> io::Result<()> {
                 let mut xsk_fds = xdp_path.as_ref().map(XdpPath::fds).unwrap_or_default();
                 // A mode change asked this shard to close its sockets (#564):
                 // until when it may still drain them, and whom to tell.
-                let mut xdp_release: Option<(std::time::Instant, std::sync::mpsc::Sender<()>)> =
-                    None;
+                let mut xdp_release: Option<
+                    crate::xdp_switch::PendingRelease<std::sync::mpsc::Sender<()>>,
+                > = None;
                 for &fd in &xsk_fds {
                     poller.add(fd, fd as u64)?;
                 }
@@ -1956,8 +1982,8 @@ pub fn run_sharded(config: Config, num_shards: usize) -> io::Result<()> {
                         while let Ok(cmd) = cmds.try_recv() {
                             match cmd {
                                 ShardXdpCmd::Release(ack) => {
-                                    xdp_release = Some((
-                                        std::time::Instant::now() + crate::xdp_switch::DRAIN,
+                                    xdp_release = Some(crate::xdp_switch::PendingRelease::new(
+                                        std::time::Instant::now(),
                                         ack,
                                     ));
                                 }
@@ -1965,6 +1991,7 @@ pub fn run_sharded(config: Config, num_shards: usize) -> io::Result<()> {
                                     let XdpInstall {
                                         path,
                                         summary,
+                                        counters,
                                         ifname,
                                         mode,
                                         reply,
@@ -1989,18 +2016,14 @@ pub fn run_sharded(config: Config, num_shards: usize) -> io::Result<()> {
                                     if let Some(p) = xdp_path.as_mut() {
                                         p.publish_kernel_stats();
                                     }
-                                    if shard_id == 0 {
-                                        match (&xdp_summary, &xdp_counters) {
-                                            (Some(s), Some(c)) => {
-                                                publish_xdp_state(&mut manager.xdp_state, s, c);
-                                            }
-                                            _ => publish_xdp_off(
-                                                &mut manager.xdp_state,
-                                                &ifname,
-                                                mode,
-                                            ),
-                                        }
-                                    }
+                                    publish_installed(
+                                        shard_id,
+                                        &mut manager.xdp_state,
+                                        xdp_summary.as_ref(),
+                                        counters.as_ref(),
+                                        &ifname,
+                                        mode,
+                                    );
                                     if let Some((tx, resp)) = reply {
                                         let _ = tx.send(resp);
                                     }
@@ -2008,11 +2031,14 @@ pub fn run_sharded(config: Config, num_shards: usize) -> io::Result<()> {
                             }
                         }
                     }
-                    if let Some(until) = xdp_release.as_ref().map(|r| r.0) {
-                        let busy = xdp_path
+                    if xdp_release.is_some() {
+                        let (rx_ready, tx_pending) = xdp_path
                             .as_mut()
-                            .is_some_and(|p| p.rx_ready() || p.tx_pending());
-                        if !busy || std::time::Instant::now() >= until {
+                            .map_or((false, false), |p| (p.rx_ready(), p.tx_pending()));
+                        if xdp_release
+                            .as_ref()
+                            .is_some_and(|r| r.due(rx_ready, tx_pending, std::time::Instant::now()))
+                        {
                             if let Some(mut p) = xdp_path.take() {
                                 for &fd in &xsk_fds {
                                     let _ = poller.disarm(fd);
@@ -2022,8 +2048,8 @@ pub fn run_sharded(config: Config, num_shards: usize) -> io::Result<()> {
                             }
                             xsk_fds.clear();
                             xdp_counters = None;
-                            if let Some((_, ack)) = xdp_release.take() {
-                                let _ = ack.send(());
+                            if let Some(r) = xdp_release.take() {
+                                let _ = r.ack.send(());
                             }
                         }
                     }
@@ -2630,16 +2656,13 @@ pub fn run_sharded(config: Config, num_shards: usize) -> io::Result<()> {
     // shard 0 holds a sender, so its exit ends the loop too.
     if let (Some(coord), Some((tx, rx))) = (xdp_coord.as_mut(), xdp_switch) {
         drop(tx);
-        loop {
-            if SHUTDOWN.load(Ordering::Relaxed) || handles.iter().any(|h| h.is_finished()) {
-                break;
-            }
-            match rx.recv_timeout(std::time::Duration::from_millis(200)) {
-                Ok(req) => coord.switch(req),
-                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
-                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
-            }
-        }
+        crate::xdp_switch::serve(
+            &rx,
+            std::time::Duration::from_millis(200),
+            || SHUTDOWN.load(Ordering::Relaxed),
+            || handles.iter().any(|h| h.is_finished()),
+            |req| coord.switch(req),
+        );
     }
 
     for handle in handles {
@@ -2678,6 +2701,7 @@ mod tests {
             need_wakeup: true,
             frags_program: true,
             frags_refused: None,
+            native_refused: None,
             zero_copy_refused: None,
             prog_id: None,
         };
@@ -2720,6 +2744,22 @@ mod tests {
         assert!(
             up.contains(
                 "(single-buffer program; frags-aware refused: Invalid argument (os error 22))"
+            ),
+            "{up}"
+        );
+        // Auto mode that fell back to generic says why native was refused.
+        let fell_back = XdpSummary {
+            configured_mode: crate::control::XdpMode::Auto,
+            attached_mode: "generic",
+            frags_program: false,
+            native_refused: Some("Numerical result out of range (os error 34)".to_string()),
+            ..summary.clone()
+        };
+        let up = xdp_startup_note(Some("ens5"), None, Some(Ok(&fell_back)));
+        assert!(
+            up.contains(
+                "XDP program attached in generic mode (single-buffer program; native refused: \
+                 Numerical result out of range (os error 34)), 2048 frames"
             ),
             "{up}"
         );
@@ -4403,6 +4443,7 @@ mod tests {
             need_wakeup: false,
             frags_program: true,
             frags_refused: None,
+            native_refused: None,
             zero_copy_refused: None,
             prog_id: Some(77),
         }
@@ -4508,6 +4549,109 @@ mod tests {
     }
 
     #[test]
+    fn only_shard_0_publishes_what_a_switch_installed() {
+        let c = std::sync::Arc::new(counters());
+        let s = summary(XskBindMode::Copy);
+        let mode = crate::control::XdpMode::Native;
+        let mut want = crate::control::XdpState::default();
+        publish_xdp_state(&mut want, &s, &c);
+
+        let mut state = crate::control::XdpState::default();
+        publish_installed(1, &mut state, Some(&s), Some(&c), "eth7", mode);
+        assert_eq!(
+            state,
+            crate::control::XdpState::default(),
+            "shard 1 published"
+        );
+        publish_installed(0, &mut state, Some(&s), Some(&c), "eth7", mode);
+        assert_eq!(state, want);
+        // Nothing opened: shard 0 says so.
+        publish_installed(0, &mut state, None, None, "eth7", mode);
+        publish_xdp_off(&mut want, "eth7", mode);
+        assert_eq!(state, want);
+        assert_eq!(state.prog_id, None);
+    }
+
+    /// A coordinator over `shards` command channels, with no interface and
+    /// nothing attached.
+    fn coordinator(shards: usize) -> (XdpCoordinator, Vec<std::sync::mpsc::Receiver<ShardXdpCmd>>) {
+        let (cmds, rxs) = (0..shards).map(|_| std::sync::mpsc::channel()).unzip();
+        let coord = XdpCoordinator {
+            ifname: None,
+            shards,
+            listen: SocketAddr::from_str("127.0.0.1:4500").unwrap(),
+            v6only: false,
+            counters: std::sync::Arc::new(XdpCounters::new(shards)),
+            live: None,
+            current: None,
+            cmds,
+            term_handled: false,
+            release_wait: std::time::Duration::from_millis(50),
+        };
+        (coord, rxs)
+    }
+
+    /// Answer the first release `rx` gets, on another thread.
+    fn acks(rx: std::sync::mpsc::Receiver<ShardXdpCmd>) -> std::thread::JoinHandle<()> {
+        std::thread::spawn(move || {
+            if let Ok(ShardXdpCmd::Release(ack)) = rx.recv() {
+                let _ = ack.send(());
+            }
+        })
+    }
+
+    #[test]
+    fn the_coordinator_counts_shards_that_did_not_close_their_sockets() {
+        use crate::xdp_switch::SwitchOps;
+        let (mut coord, rxs) = coordinator(2);
+        let threads: Vec<_> = rxs.into_iter().map(acks).collect();
+        assert_eq!(coord.release(), 0);
+        for t in threads {
+            t.join().unwrap();
+        }
+
+        // Shard 0 answers, shard 1 has exited (nobody to ask), shard 2
+        // never answers.
+        let (mut coord, mut rxs) = coordinator(3);
+        let silent = rxs.pop().unwrap();
+        drop(rxs.pop());
+        let t = acks(rxs.pop().unwrap());
+        assert_eq!(coord.release(), 1);
+        t.join().unwrap();
+        assert!(matches!(silent.try_recv(), Ok(ShardXdpCmd::Release(_))));
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore = "makes syscalls")]
+    fn the_coordinator_asks_the_kernel_for_its_interfaces_driver() {
+        use crate::xdp_switch::SwitchOps;
+        let (mut coord, _rxs) = coordinator(1);
+        coord.ifname = Some("yip-nosuch0".to_string());
+        assert!(coord.driver().is_err(), "no such interface");
+    }
+
+    #[test]
+    fn a_switch_with_no_interface_is_refused_and_changes_nothing() {
+        let (mut coord, rxs) = coordinator(2);
+        let (reply, answer) = std::sync::mpsc::channel();
+        coord.switch(crate::xdp_switch::SwitchRequest {
+            mode: crate::control::XdpMode::Native,
+            reply,
+        });
+        let r = answer.try_recv().expect("answered at once");
+        assert!(
+            matches!(&r, crate::control::ControlResponse::Err { error, .. }
+                if error.contains("driver=xdp has no interface")),
+            "{r:?}"
+        );
+        assert!(
+            rxs.iter().all(|rx| rx.try_recv().is_err()),
+            "a shard was told something"
+        );
+        assert_eq!(coord.current, None);
+    }
+
+    #[test]
     fn xdp_counters_note_lists_every_counter() {
         assert_eq!(
             xdp_counters_note(&counters()),
@@ -4541,6 +4685,7 @@ mod tests {
             need_wakeup: false,
             frags_program: true,
             frags_refused: None,
+            native_refused: None,
             zero_copy_refused: None,
             prog_id: Some(77),
         }

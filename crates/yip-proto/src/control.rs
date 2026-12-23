@@ -384,11 +384,12 @@ pub struct XdpPathCounters {
     pub tx_ring_full: u64,
     /// Of `tx_kernel_fallbacks`: the frame could not be built.
     pub tx_build_errors: u64,
-    /// Of `tx_kernel_fallbacks`: the TX ring was stalled after a hard kick
-    /// error (link down).
+    /// Of `tx_kernel_fallbacks`: the TX ring was stalled, after a hard kick
+    /// error (link down) or after 2 s with frames on it and no completion.
     pub tx_stalled: u64,
     /// Failed send calls (TX kick or kernel socket), plus staged frames the
-    /// TX ring had no room for (dropped; never expected).
+    /// TX ring had no room for (dropped; never expected), plus each time the
+    /// TX ring was stalled for making no progress.
     pub tx_errors: u64,
     /// Frames received over more than one descriptor (multi-buffer, #542).
     pub rx_multi_buffer: u64,

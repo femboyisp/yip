@@ -7,7 +7,7 @@
 # default "1 2"; A's veth gets one RX queue per shard) it passes when:
 # - while an iperf3 TCP session runs through the tunnel, A switches
 #   generic -> native -> generic; after each switch `yipctl xdp status`
-#   reports the new mode and a prog id, and `ip -d link` shows the same
+#   reports the new mode and a prog id, and `ip link` shows the same
 #   program in the same mode (and bpftool, when installed); the prog id
 #   changes with each switch;
 # - the iperf3 session survives every switch (it ends without an error);
@@ -17,12 +17,13 @@
 # - under the iperf3 load, A's free UMEM chunks (`umem_free_chunks`) drop
 #   below the total at least once, and never exceed it;
 # - offload is refused, naming the driver (veth), and nothing changes;
-# - after the daemons stop (SIGTERM), no XDP program is left on a0.
+# - SIGTERM stops A through its handler (not by killing it), and after the
+#   daemons stop no XDP program is left on a0.
 #
 # Then (rollback): a0 has 1 RX queue and its peer b0 has 2 TX queues, which
 # veth refuses native XDP for ("XDP expects number of rx queues not less than
 # peer tx queues"). `xdp set native` must fail, roll back to generic and say
-# so; status, `ip -d link` and the tunnel stay as they were in generic mode.
+# so; status, `ip link` and the tunnel stay as they were in generic mode.
 #
 # Usage: run-netns-xdp-switch.sh <path-to-yipd-binary>
 set -euo pipefail
@@ -111,12 +112,40 @@ xdp_set() {
     ip netns exec $NS_A "$TMP/yipctl" xdp set "$1" -c "$TMP/a.sock" --json 2>&1 || true
 }
 
-# link_xdp: "<mode> <prog id>" of the program `ip -d link` shows on a0
-# ("xdpgeneric", "xdp" for native), or nothing.
+# link_xdp: "<mode> <prog id>" of the program iproute2 shows on a0, in
+# its own names ("xdpgeneric", "xdp" for native, "xdpoffload"), or nothing.
+# Read from `ip -j link`: the text form puts the mode on the first line and
+# the id on a separate `prog/xdp id N` line (iproute2 6.1 to 7.1 alike;
+# `/id:N` is `ip addr` only). Several programs at once (mode 4, one per
+# attach mode) show as "xdpmulti generic:N,drv:M".
 link_xdp() {
-    ip -n $NS_A -d link show a0 \
-        | grep -Eo '(xdpgeneric|xdpdrv|xdpoffload|xdpmulti|xdp)/id:[0-9]+' \
-        | head -n1 | tr '/' ' ' | sed 's/id://'
+    ip -n $NS_A -j link show a0 | python3 -c '
+import json, sys
+names = {1: "xdp", 2: "xdpgeneric", 3: "xdpoffload", 4: "xdpmulti"}
+short = {1: "drv", 2: "generic", 3: "offload"}
+x = (json.load(sys.stdin) or [{}])[0].get("xdp")
+if not x:
+    sys.exit(0)
+mode = x.get("mode")
+att = x.get("attached") or []
+if mode == 4:
+    ids = ",".join("%s:%s" % (short.get(a.get("mode"), a.get("mode")),
+                              (a.get("prog") or {}).get("id")) for a in att)
+else:
+    pid = (x.get("prog") or {}).get("id")
+    if pid is None and len(att) == 1:
+        pid = (att[0].get("prog") or {}).get("id")
+    ids = "" if pid is None else str(pid)
+print(names.get(mode, "xdp[%s]" % mode), ids)
+'
+}
+
+# link_raw: what iproute2 prints for a0, for a failed comparison.
+link_raw() {
+    echo "      ip -d link show a0:"
+    ip -n $NS_A -d link show a0 2>&1 | sed 's/^/        /'
+    echo "      ip -j link show a0:"
+    ip -n $NS_A -j link show a0 2>&1 | sed 's/^/        /'
 }
 
 # check_mode <tag> <mode> <ip-link-mode>: status and the link agree.
@@ -130,6 +159,7 @@ check_mode() {
         echo "[PASS] $tag: status says $want, prog id $id; ip link shows $lm id $lid"
     else
         fail "$tag: status says ${got:-?} prog id ${id:-?}; ip link shows ${lm:-nothing} id ${lid:-?} (want $want / $link_mode)"
+        link_raw
     fi
     if command -v bpftool >/dev/null 2>&1 && [ -n "$id" ]; then
         if ip netns exec $NS_A bpftool net show dev a0 2>/dev/null | grep -q "id $id"; then
@@ -298,6 +328,19 @@ run_switch_case() {
     if [ "$FAILED" -ne 0 ]; then
         echo "--- yipd-a log"; cat "$TMP/a.log"
         echo "--- yipd-b log"; cat "$TMP/b.log"
+    fi
+    # SIGTERM must stop yipd-a through its handler, which the switch keeps
+    # installed, so it detaches the program itself. A yipd the signal
+    # killed exits 128+15, and a BPF-link attachment would vanish with it
+    # anyway, so the check below alone would not tell.
+    kill -TERM "$PID_A"
+    local st=0
+    wait "$PID_A" || st=$?
+    PID_A=""
+    if [ "$st" -lt 128 ]; then
+        echo "[PASS] $tag: yipd-a stopped on SIGTERM through its handler (exit $st)"
+    else
+        fail "$tag: SIGTERM killed yipd-a (exit $st): no SIGTERM handler was installed"
     fi
     stop_daemons
     if [ -n "$(link_xdp)" ]; then

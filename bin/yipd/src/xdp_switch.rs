@@ -21,8 +21,8 @@
 //! so they carry on across the change.
 
 use std::io;
-use std::sync::mpsc::Sender;
-use std::time::Duration;
+use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender};
+use std::time::{Duration, Instant};
 
 use crate::control::{ControlResponse, XdpMode};
 
@@ -182,6 +182,199 @@ pub(crate) fn switch_answer(
                  again)"
             ))
         }
+    }
+}
+
+/// What a switch does to the kernel and to the shards. The daemon's
+/// coordinator implements it over the real interface; the tests use a
+/// fake.
+pub(crate) trait SwitchOps {
+    /// An open data path.
+    type Opened;
+    /// The interface's driver, for refusing offload.
+    fn driver(&self) -> io::Result<String>;
+    /// Detach the attached program, if any (a failure is only logged: the
+    /// open that follows says whether the program stayed).
+    fn detach(&mut self);
+    /// Have every shard close its AF_XDP sockets; how many did not in time.
+    fn release(&mut self) -> usize;
+    /// Open the data path in `mode`.
+    fn open(&mut self, mode: XdpMode) -> io::Result<Self::Opened>;
+    /// What `opened` is, for the answer.
+    fn opened_as(opened: &Self::Opened) -> OpenedAs;
+}
+
+/// What [`run_switch`] came to.
+#[derive(Debug)]
+pub(crate) enum SwitchDone<O> {
+    /// Refused before anything changed: send this answer, change nothing.
+    Refused(ControlResponse),
+    /// The program was detached and the sockets closed; `opened` (if any)
+    /// goes to the shards, `answer` to the asker. `late` shards did not
+    /// close their sockets in time.
+    Done {
+        opened: Option<O>,
+        answer: ControlResponse,
+        late: usize,
+    },
+}
+
+/// `yipctl xdp set <want>` on `ifname`, where `prev` is the mode open now
+/// (if any): refuse offload, or detach, release, open `want` (or `prev`
+/// again) and say what came of it.
+pub(crate) fn run_switch<S: SwitchOps>(
+    ops: &mut S,
+    ifname: &str,
+    want: XdpMode,
+    prev: Option<XdpMode>,
+) -> SwitchDone<S::Opened> {
+    if want == XdpMode::Offload {
+        let driver = ops.driver();
+        return SwitchDone::Refused(ControlResponse::err(offload_refusal(
+            ifname,
+            driver.as_deref(),
+        )));
+    }
+    let started = Instant::now();
+    ops.detach();
+    let late = ops.release();
+    let (opened, shown) = match reopen(want, prev, |m| ops.open(m)) {
+        Reopened::Switched(o) => {
+            let v = S::opened_as(&o);
+            (Some(o), Reopened::Switched(v))
+        }
+        Reopened::RolledBack { data, error } => {
+            let v = S::opened_as(&data);
+            (Some(data), Reopened::RolledBack { data: v, error })
+        }
+        Reopened::Off { error, rollback } => (None, Reopened::Off { error, rollback }),
+    };
+    let answer = switch_answer(ifname, want, prev, &shown, started.elapsed());
+    SwitchDone::Done {
+        opened,
+        answer,
+        late,
+    }
+}
+
+/// The log line for shards that did not close their sockets in time.
+pub(crate) fn late_note(late: usize) -> Option<String> {
+    (late != 0).then(|| {
+        format!(
+            "{late} shard(s) did not close their AF_XDP sockets within {RELEASE_WAIT:?}; \
+             their queues stay busy"
+        )
+    })
+}
+
+/// The log line for a switch's answer.
+pub(crate) fn switch_note(answer: &ControlResponse) -> String {
+    match answer {
+        ControlResponse::Ack { message, .. } => message.clone(),
+        ControlResponse::Err { error, .. } => format!("warning: {error}"),
+        _ => String::new(),
+    }
+}
+
+/// Wait (at most `wait`, by `now`) for `asked` acknowledgements from
+/// `recv`, which waits at most the time it is given. Stops early once
+/// `stopped` says so or every sender is gone. Returns how many did not
+/// come.
+pub(crate) fn wait_acks(
+    asked: usize,
+    wait: Duration,
+    stopped: impl Fn() -> bool,
+    now: impl Fn() -> Instant,
+    mut recv: impl FnMut(Duration) -> Result<(), RecvTimeoutError>,
+) -> usize {
+    let deadline = now() + wait;
+    let mut acked = 0;
+    while acked < asked && !stopped() {
+        let left = deadline.saturating_duration_since(now());
+        if left.is_zero() {
+            break;
+        }
+        match recv(left.min(Duration::from_millis(100))) {
+            Ok(()) => acked += 1,
+            Err(RecvTimeoutError::Timeout) => {}
+            Err(RecvTimeoutError::Disconnected) => break,
+        }
+    }
+    asked - acked
+}
+
+/// A shard's pending "close your sockets": `ack` is told once the rings
+/// are idle, or [`DRAIN`] after the request, whichever comes first.
+pub(crate) struct PendingRelease<A> {
+    until: Instant,
+    pub(crate) ack: A,
+}
+
+impl<A> PendingRelease<A> {
+    pub(crate) fn new(now: Instant, ack: A) -> Self {
+        Self {
+            until: now + DRAIN,
+            ack,
+        }
+    }
+
+    /// Whether to close the sockets now: nothing is left to read
+    /// (`rx_ready`) or to send (`tx_pending`), or the drain time is up.
+    pub(crate) fn due(&self, rx_ready: bool, tx_pending: bool, now: Instant) -> bool {
+        !(rx_ready || tx_pending) || now >= self.until
+    }
+}
+
+/// What each of `shards` shards is handed after a switch, in the order to
+/// send it: shard k gets `paths[k]` (or no sockets), last shard first, and
+/// only shard 0, which goes last, gets `reply` to send once it is set up.
+pub(crate) fn plan_installs<P, R>(
+    paths: Vec<P>,
+    shards: usize,
+    reply: R,
+) -> Vec<(usize, Option<P>, Option<R>)> {
+    let mut paths: Vec<Option<P>> = paths.into_iter().map(Some).collect();
+    paths.resize_with(shards, || None);
+    let mut reply = Some(reply);
+    paths
+        .into_iter()
+        .enumerate()
+        .rev()
+        .map(|(k, p)| (k, p, if k == 0 { reply.take() } else { None }))
+        .collect()
+}
+
+/// Serve requests from `rx` with `handle`, waking every `poll`, until
+/// `stopped` (shutdown) or `finished` (a shard has exited) says so or every
+/// sender is gone.
+pub(crate) fn serve<R>(
+    rx: &Receiver<R>,
+    poll: Duration,
+    stopped: impl Fn() -> bool,
+    finished: impl Fn() -> bool,
+    mut handle: impl FnMut(R),
+) {
+    loop {
+        if stopped() || finished() {
+            break;
+        }
+        match rx.recv_timeout(poll) {
+            Ok(r) => handle(r),
+            Err(RecvTimeoutError::Timeout) => {}
+            Err(RecvTimeoutError::Disconnected) => break,
+        }
+    }
+}
+
+/// The switch sender a shard holds: shard 0 serves `yipctl`, so only it
+/// gets one (when `driver=xdp` is in use).
+pub(crate) fn switch_sender_for<T>(
+    shard_id: usize,
+    switch: Option<&Sender<T>>,
+) -> Option<Sender<T>> {
+    match (shard_id, switch) {
+        (0, Some(tx)) => Some(tx.clone()),
+        _ => None,
     }
 }
 
@@ -373,5 +566,286 @@ mod tests {
                  xdp set tries again)"
             )
         );
+    }
+
+    /// A fake kernel and shards: records what the switch did, in order.
+    struct Fake {
+        log: Vec<String>,
+        driver: io::Result<String>,
+        late: usize,
+        opens: std::collections::VecDeque<io::Result<OpenedAs>>,
+    }
+
+    impl Fake {
+        fn new(opens: Vec<io::Result<OpenedAs>>) -> Self {
+            Self {
+                log: Vec::new(),
+                driver: Ok("veth".to_string()),
+                late: 0,
+                opens: opens.into(),
+            }
+        }
+    }
+
+    impl SwitchOps for Fake {
+        type Opened = OpenedAs;
+        fn driver(&self) -> io::Result<String> {
+            match &self.driver {
+                Ok(d) => Ok(d.clone()),
+                Err(e) => Err(io::Error::new(e.kind(), e.to_string())),
+            }
+        }
+        fn detach(&mut self) {
+            self.log.push("detach".into());
+        }
+        fn release(&mut self) -> usize {
+            self.log.push("release".into());
+            self.late
+        }
+        fn open(&mut self, mode: XdpMode) -> io::Result<OpenedAs> {
+            self.log.push(format!("open {mode}"));
+            self.opens
+                .pop_front()
+                .expect("an open the test did not expect")
+        }
+        fn opened_as(o: &OpenedAs) -> OpenedAs {
+            o.clone()
+        }
+    }
+
+    #[test]
+    fn offload_is_refused_before_anything_changes() {
+        let mut f = Fake::new(vec![]);
+        let SwitchDone::Refused(r) =
+            run_switch(&mut f, "a0", XdpMode::Offload, Some(XdpMode::Generic))
+        else {
+            panic!("offload was not refused");
+        };
+        assert_eq!(r, ControlResponse::err(offload_refusal("a0", Ok("veth"))));
+        assert!(f.log.is_empty(), "{:?}", f.log);
+    }
+
+    #[test]
+    fn a_switch_detaches_then_releases_then_opens_the_new_mode() {
+        let mut f = Fake::new(vec![Ok(opened(XdpMode::Native, "native"))]);
+        f.late = 1;
+        let SwitchDone::Done {
+            opened: o,
+            answer,
+            late,
+        } = run_switch(&mut f, "a0", XdpMode::Native, Some(XdpMode::Generic))
+        else {
+            panic!("native was refused");
+        };
+        assert_eq!(f.log, ["detach", "release", "open native"]);
+        assert_eq!(o, Some(opened(XdpMode::Native, "native")));
+        assert_eq!(late, 1);
+        let ControlResponse::Ack { message, .. } = answer else {
+            panic!("not an ack: {answer:?}");
+        };
+        assert!(
+            message.starts_with("xdp_mode=native on a0: XDP program attached in native mode"),
+            "{message}"
+        );
+    }
+
+    #[test]
+    fn a_failed_switch_opens_the_previous_mode_and_hands_that_on() {
+        let mut f = Fake::new(vec![
+            Err(io::Error::other("No space left on device")),
+            Ok(opened(XdpMode::Generic, "generic")),
+        ]);
+        let SwitchDone::Done {
+            opened: o,
+            answer,
+            late,
+        } = run_switch(&mut f, "a0", XdpMode::Native, Some(XdpMode::Generic))
+        else {
+            panic!("native was refused");
+        };
+        assert_eq!(f.log, ["detach", "release", "open native", "open generic"]);
+        assert_eq!(o, Some(opened(XdpMode::Generic, "generic")));
+        assert_eq!(late, 0);
+        assert!(
+            matches!(&answer, ControlResponse::Err { error, .. }
+                if error.contains("rolled back to xdp_mode=generic")),
+            "{answer:?}"
+        );
+    }
+
+    #[test]
+    fn the_notes_say_what_happened() {
+        assert_eq!(late_note(0), None);
+        assert_eq!(
+            late_note(2).as_deref(),
+            Some("2 shard(s) did not close their AF_XDP sockets within 2s; their queues stay busy")
+        );
+        let ack = ControlResponse::Ack {
+            ok: true,
+            message: "switched".to_string(),
+        };
+        assert_eq!(switch_note(&ack), "switched");
+        assert_eq!(
+            switch_note(&ControlResponse::err("rolled back")),
+            "warning: rolled back"
+        );
+    }
+
+    /// A clock the fake receiver moves on by the time it waited.
+    struct Clock(std::cell::Cell<Instant>);
+
+    impl Clock {
+        fn new() -> Self {
+            Self(std::cell::Cell::new(Instant::now()))
+        }
+        fn now(&self) -> Instant {
+            self.0.get()
+        }
+        fn pass(&self, d: Duration) {
+            self.0.set(self.0.get() + d);
+        }
+    }
+
+    #[test]
+    fn every_ack_in_time_leaves_no_shard_late() {
+        let clock = Clock::new();
+        let mut calls = 0;
+        let late = wait_acks(
+            3,
+            RELEASE_WAIT,
+            || false,
+            || clock.now(),
+            |_| {
+                calls += 1;
+                Ok(())
+            },
+        );
+        assert_eq!((late, calls), (0, 3), "one wait per shard, no more");
+    }
+
+    #[test]
+    fn missing_acks_are_counted_once_the_wait_is_up() {
+        let clock = Clock::new();
+        let start = clock.now();
+        let mut got = 0;
+        let late = wait_acks(
+            3,
+            RELEASE_WAIT,
+            || false,
+            || clock.now(),
+            |d| {
+                assert!(d <= Duration::from_millis(100), "{d:?}");
+                if got == 0 {
+                    got += 1;
+                    return Ok(());
+                }
+                clock.pass(d);
+                Err(RecvTimeoutError::Timeout)
+            },
+        );
+        assert_eq!(late, 2);
+        assert_eq!(
+            clock.now() - start,
+            RELEASE_WAIT,
+            "waited the whole time, no longer"
+        );
+    }
+
+    #[test]
+    fn a_shutdown_or_gone_shards_end_the_wait() {
+        let clock = Clock::new();
+        let late = wait_acks(
+            2,
+            RELEASE_WAIT,
+            || true,
+            || clock.now(),
+            |_| panic!("waited during a shutdown"),
+        );
+        assert_eq!(late, 2);
+        let mut first = true;
+        let late = wait_acks(
+            3,
+            RELEASE_WAIT,
+            || false,
+            || clock.now(),
+            |_| {
+                if std::mem::take(&mut first) {
+                    Ok(())
+                } else {
+                    Err(RecvTimeoutError::Disconnected)
+                }
+            },
+        );
+        assert_eq!(late, 2);
+    }
+
+    #[test]
+    fn a_shard_closes_its_sockets_once_idle_or_once_the_drain_is_up() {
+        let t0 = Instant::now();
+        let p = PendingRelease::new(t0, ());
+        assert!(p.due(false, false, t0), "idle: close now");
+        assert!(!p.due(true, false, t0), "frames to read");
+        assert!(!p.due(false, true, t0), "frames to send");
+        assert!(!p.due(true, true, t0 + DRAIN - Duration::from_millis(1)));
+        assert!(p.due(true, false, t0 + DRAIN), "drain is up");
+        assert!(p.due(false, true, t0 + DRAIN + Duration::from_millis(5)));
+    }
+
+    #[test]
+    fn installs_go_last_shard_first_and_only_shard_0_answers() {
+        let plan = plan_installs(vec!["q0", "q1"], 3, "answer");
+        assert_eq!(
+            plan,
+            [
+                (2, None, None),
+                (1, Some("q1"), None),
+                (0, Some("q0"), Some("answer")),
+            ]
+        );
+        // Nothing opened: every shard is told so, shard 0 still answers.
+        let plan = plan_installs(Vec::<&str>::new(), 2, "answer");
+        assert_eq!(plan, [(1, None, None), (0, None, Some("answer"))]);
+    }
+
+    #[test]
+    fn serving_stops_on_shutdown_on_a_finished_shard_or_with_no_senders() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        tx.send(1).unwrap();
+        let mut seen = Vec::new();
+        serve(
+            &rx,
+            Duration::from_millis(1),
+            || true,
+            || false,
+            |r| seen.push(r),
+        );
+        serve(
+            &rx,
+            Duration::from_millis(1),
+            || false,
+            || true,
+            |r| seen.push(r),
+        );
+        assert!(seen.is_empty(), "served after a stop: {seen:?}");
+        tx.send(2).unwrap();
+        drop(tx);
+        serve(
+            &rx,
+            Duration::from_millis(1),
+            || false,
+            || false,
+            |r| seen.push(r),
+        );
+        assert_eq!(seen, [1, 2]);
+    }
+
+    #[test]
+    fn only_shard_0_gets_the_switch_sender() {
+        let (tx, rx) = std::sync::mpsc::channel::<u8>();
+        let s0 = switch_sender_for(0, Some(&tx)).expect("shard 0 serves yipctl");
+        assert!(switch_sender_for(1, Some(&tx)).is_none());
+        assert!(switch_sender_for::<u8>(0, None).is_none());
+        s0.send(7).unwrap();
+        assert_eq!(rx.recv().unwrap(), 7);
     }
 }

@@ -397,6 +397,24 @@ exclude_re = [
     "bin/yipd/src/control\\.rs:.*replace run_cli_top -> Result<\\(\\), CliError> with ",
     # 54. Zeroizing Drop on Config (#484, same as #42/#43/#44: erases freed memory).
     "bin/yipd/src/config\\.rs:.*replace <impl Drop for Config>::drop with \\(\\)",
+    # 55. Runtime XDP mode switch (#564): calls only a real kernel answers,
+    #     covered by bin/yipd/tests/run-netns-xdp-switch.sh (CI: the
+    #     Integration workflow's netns-money-scripts job):
+    #     - bpf_prog_id (BPF_OBJ_GET_INFO_BY_FD) and XdpRedirectFilter::prog_id:
+    #       check_mode compares the status prog id with `ip link` and bpftool
+    #       after every switch and requires a new id per switch. Their id-0
+    #       filter is known_prog_id, unit-tested.
+    #     - The coordinator's detach (`<impl SwitchOps for XdpCoordinator>`):
+    #       native cannot attach while the generic program stays, so the
+    #       generic -> native switch and its `ip link` check fail without it.
+    #     - XdpRedirectFilter::detach -> Ok(()): equivalent but for the error
+    #       report. It takes `self`, so the mutant drops the filter, whose
+    #       Drop detaches the same way (`release`).
+    #     - XdpCoordinator::handle_term installs the SIGTERM/SIGINT handler:
+    #       the script requires yipd-a to exit on SIGTERM with a status
+    #       below 128 (killed by the signal it exits 143).
+    "crates/yip-io/src/bpf\\.rs:.*replace (bpf_prog_id -> io::Result<u32>|XdpRedirectFilter::prog_id -> Option<u32>|XdpRedirectFilter::detach -> io::Result<\\(\\)>) with ",
+    "bin/yipd/src/sharding\\.rs:.*replace (XdpCoordinator::handle_term|<impl .*SwitchOps for XdpCoordinator>::detach) with \\(\\)",
 ]
 
 skip_calls = ["reserve"]
