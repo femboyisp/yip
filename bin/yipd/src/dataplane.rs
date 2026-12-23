@@ -572,8 +572,7 @@ pub struct DataPlane {
     /// Set by an authenticated control packet, until taken.
     control_heard: Option<ControlHeard>,
     /// Set by data that authenticated and that the replay window lets by,
-    /// until taken. The window takes a counter only once its packet opens, so
-    /// copies of a symbol pass for as long as its object is incomplete.
+    /// until taken.
     data_heard: bool,
     sent_log: SentLog,
     retx: RetxBuffer,
@@ -1149,8 +1148,7 @@ impl DataPlane {
     }
 
     /// Whether the last inbound call took data that authenticated, even if it
-    /// completed no packet. It may be a copy of a symbol of an incomplete
-    /// object, so it is no proof of where the peer is.
+    /// completed no packet. That is no proof of where the peer is.
     pub(crate) fn take_data_heard(&mut self) -> bool {
         std::mem::take(&mut self.data_heard)
     }

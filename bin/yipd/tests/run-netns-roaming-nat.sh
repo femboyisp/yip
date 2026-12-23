@@ -17,10 +17,12 @@
 # Each case runs several pings A->B at once, each to another address of B's so
 # that they spread over the shards, and checks:
 #   1. each ping loses at most 5 % across the roam (staying on the old mapping
-#      loses about two thirds);
+#      loses about two thirds). If A only receives, the pings go B->A, A's
+#      kernel sends no replies, and what reaches A counts;
 #   2. B says it moved A to exactly the new public address and port, and to no
 #      other;
 #   3. data used the egress pool if and only if the case turns it on.
+# Some cases run with obf_psk.
 set -euo pipefail
 
 YIPD="${1:?Usage: $0 <yipd-binary>}"
@@ -68,9 +70,10 @@ fail() {
 }
 
 field() { grep "^$2=" <<<"$1" | cut -d= -f2; }
+PSK="$(printf '5a%.0s' $(seq 32))"
 KEY_A="$("$YIPD" --genkey)"; KEY_B="$("$YIPD" --genkey)"
 
-write_conf() { # file own-key peer-key listen peer-endpoint initiate shards
+write_conf() { # file own-key peer-key listen peer-endpoint initiate shards obf(0|1)
     cat >"$1" <<EOF
 local_private=$(field "$2" private)
 local_public=$(field "$2" public)
@@ -82,6 +85,7 @@ device=yip0
 initiate=$6
 shards=$7
 EOF
+    [ "$8" -eq 0 ] || echo "obf_psk=$PSK" >>"$1"
 }
 
 topology() { # new-public-address
@@ -115,12 +119,12 @@ topology() { # new-public-address
     "${nat[@]}" -s 10.88.0.2 -m comment --comment pool -j SNAT --to-source "$1:31000-31999"
 }
 
-run_case() { # name new-public-address shards pool(0|1)
-    CASE="$1 shards=$3 pool=$4"
+run_case() { # name new-public-address shards pool(0|1) obf(0|1) receive-only(0|1)
+    CASE="$1 shards=$3 pool=$4 obf_psk=$5 receive_only=$6"
     echo "[case] $CASE"
     topology "$2"
-    write_conf "$TMP/a.conf" "$KEY_A" "$KEY_B" "0.0.0.0:$PORT" "$B_IP:$PORT" true "$3"
-    write_conf "$TMP/b.conf" "$KEY_B" "$KEY_A" "$B_IP:$PORT" "$PUB1:20001" false "$3"
+    write_conf "$TMP/a.conf" "$KEY_A" "$KEY_B" "0.0.0.0:$PORT" "$B_IP:$PORT" true "$3" "$5"
+    write_conf "$TMP/b.conf" "$KEY_B" "$KEY_A" "$B_IP:$PORT" "$PUB1:20001" false "$3" "$5"
     local env_a=()
     [ "$4" -eq 0 ] || env_a+=(YIP_EGRESS_POOL=1)
     ip netns exec "$B" "$YIPD" "$TMP/b.conf" >"$TMP/b.log" 2>&1 & PID_B=$!
@@ -142,8 +146,18 @@ run_case() { # name new-public-address shards pool(0|1)
     done
 
     local pings=() loss
+    if [ "$6" -eq 1 ]; then
+        in_a iptables -A OUTPUT -o yip0 -j DROP
+        for n in $(seq "$FLOWS"); do
+            in_a iptables -A INPUT -i yip0 -p icmp -s "10.55.0.$((10 + n))" -m comment --comment "flow-$n-" -j ACCEPT
+        done
+    fi
     for n in $(seq "$FLOWS"); do
-        in_a ping -c 100 -i 0.1 -W 1 "10.55.0.$((10 + n))" >"$TMP/ping.$n" 2>&1 & pings+=($!)
+        if [ "$6" -eq 1 ]; then
+            in_b ping -c 100 -i 0.1 -W 1 -I "10.55.0.$((10 + n))" 10.55.0.1 >"$TMP/ping.$n" 2>&1 & pings+=($!)
+        else
+            in_a ping -c 100 -i 0.1 -W 1 "10.55.0.$((10 + n))" >"$TMP/ping.$n" 2>&1 & pings+=($!)
+        fi
     done
     sleep 3
     in_a ip addr add 10.88.0.2/24 dev vRnA
@@ -155,7 +169,11 @@ run_case() { # name new-public-address shards pool(0|1)
     kill -0 "$PID_B" 2>/dev/null || fail "B died"
 
     for n in $(seq "$FLOWS"); do
-        loss="$(grep -oE '[0-9.]+% packet loss' "$TMP/ping.$n" | cut -d% -f1 || true)"
+        if [ "$6" -eq 1 ]; then
+            loss="$(in_a iptables -L INPUT -v -n -x | awk -v f="flow-$n-" 'index($0, f) {print 100 - $1}')"
+        else
+            loss="$(grep -oE '[0-9.]+% packet loss' "$TMP/ping.$n" | cut -d% -f1 || true)"
+        fi
         [ -n "$loss" ] || fail "flow $n: no ping result"
         echo "[metric] $CASE flow $n: $loss% lost"
         awk "BEGIN {exit !($loss <= 5)}" || fail "flow $n lost $loss% across the roam"
@@ -170,11 +188,16 @@ run_case() { # name new-public-address shards pool(0|1)
     teardown
 }
 
-# The egress pool exists only with several shards.
-run_case "new address and port" "$PUB2" 1 0
-run_case "new port only" "$PUB1" 1 0
-run_case "new address and port" "$PUB2" 4 0
-run_case "new port only" "$PUB1" 4 0
-run_case "new address and port" "$PUB2" 4 1
-run_case "new port only" "$PUB1" 4 1
+# The egress pool exists only with several shards, and hardly any obfuscated
+# datagram goes through it: it takes only what looks like data.
+run_case "new address and port" "$PUB2" 1 0 0 0
+run_case "new port only" "$PUB1" 1 0 0 0
+run_case "new address and port" "$PUB2" 4 0 0 0
+run_case "new port only" "$PUB1" 4 0 0 0
+run_case "new address and port" "$PUB2" 4 1 0 0
+run_case "new port only" "$PUB1" 4 1 0 0
+run_case "new address and port" "$PUB2" 1 0 1 0
+run_case "new port only" "$PUB1" 4 0 1 0
+run_case "new address and port" "$PUB2" 1 0 0 1
+run_case "new address and port" "$PUB2" 4 0 1 1
 echo "[PASS] run-netns-roaming-nat"

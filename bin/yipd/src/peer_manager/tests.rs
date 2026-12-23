@@ -9010,7 +9010,14 @@ fn workers_report_data_from_elsewhere_sparingly() {
         pair.b[1].heard_data(0, new, now);
         told.push(pair.b[1].drain_shard_msgs().count());
     }
-    assert_eq!(told, [1, 0, 1, 0, 1]);
+    assert_eq!(told, [1, 0, 1, 0, 0], "the same address, more rarely");
+    pair.b[1].heard_data(0, "198.51.100.7:40002".parse().unwrap(), 200);
+    assert_eq!(pair.b[1].drain_shard_msgs().count(), 1, "another one");
+    // The peer moved: what was told before no longer counts.
+    let pk = pair.b[1].peers[0].pubkey;
+    pair.b[1].follow_roam(&pk, "198.51.100.7:40003".parse().unwrap());
+    pair.b[1].heard_data(0, new, 250);
+    assert_eq!(pair.b[1].drain_shard_msgs().count(), 1);
 
     let (mut a, mut b, _) = established_pair_for_roaming();
     let _ = b.drain_shard_msgs().count();
@@ -9247,6 +9254,114 @@ fn traffic_moved_by_a_relayed_answer_comes_back_within_a_round_trip() {
     assert_eq!(b.peers[0].endpoint, Some(home));
     let sent = b.on_tun(&dummy_tun_pkt(), 121).to_vec();
     assert!(sent.iter().all(|d| d.dst == home));
+}
+
+/// The same with every challenge of the second spent on other addresses
+/// before the move, and more begun after it: the old address is asked
+/// regardless, and again if that is lost.
+#[test]
+fn traffic_comes_back_with_all_challenges_spent() {
+    let (mut a, mut b, home) = established_pair_for_roaming();
+    let here: SocketAddr = HERE.parse().unwrap();
+    let thief: SocketAddr = "203.0.113.66:5555".parse().unwrap();
+    let other = |port| SocketAddr::from(([203, 0, 113, 66], port));
+    for port in 1..=7 {
+        b.heard_from(0, other(port), None, 5);
+    }
+    roam(&mut a, &mut b, here, thief, 10);
+    assert_eq!(b.peers[0].endpoint, Some(thief));
+    b.heard_from(0, other(8), None, 105);
+    let asked: Vec<_> = b.tick(106).unwrap().iter().map(|d| d.dst).collect();
+    assert!(!asked.contains(&other(8)), "none left this second");
+    assert!(asked.contains(&home), "but for the old address");
+
+    for port in 10..20 {
+        b.heard_from(0, other(port), None, 1_100);
+    }
+    let challenge = tick_to(&mut b, home, 1_110);
+    let answer = deliver(&mut a, here, &challenge, 1_120);
+    deliver(&mut b, home, &answer, 1_130);
+    assert_eq!(b.peers[0].endpoint, Some(home));
+}
+
+/// The peer answers the attacker's challenge twice, and only the first answer
+/// moves the traffic. The second one, from the old address, does not end the
+/// challenge there.
+#[test]
+fn a_late_answer_does_not_keep_traffic_away() {
+    let (mut a, mut b, home) = established_pair_for_roaming();
+    let here: SocketAddr = HERE.parse().unwrap();
+    let thief: SocketAddr = "203.0.113.66:5555".parse().unwrap();
+    let control = control_from(&mut a, 1);
+    deliver(&mut b, thief, &control, 60);
+    let [first, second] = [70, 400].map(|now| {
+        let challenge = tick_to(&mut b, thief, now);
+        assert!(!challenge.is_empty());
+        deliver(&mut a, here, &challenge, now + 10)
+    });
+    deliver(&mut b, thief, &first, 420);
+    assert_eq!(b.peers[0].endpoint, Some(thief));
+    let challenge = tick_to(&mut b, home, 430);
+    deliver(&mut b, home, &second, 440);
+    let answer = deliver(&mut a, here, &challenge, 450);
+    deliver(&mut b, home, &answer, 460);
+    assert_eq!(b.peers[0].endpoint, Some(home));
+}
+
+/// An answer that came through a relay says nothing about addresses, also not
+/// together with data that later comes directly, under the next epoch.
+#[test]
+fn a_relayed_answer_moves_no_traffic() {
+    let (mut a, mut b, home, here, ..) = established_pm_pair(u64::MAX);
+    let thief: SocketAddr = "203.0.113.66:5555".parse().unwrap();
+    let control = control_from(&mut a, 900);
+    deliver(&mut b, thief, &control, 960);
+    let challenge = tick_to(&mut b, thief, 970);
+    let answer = deliver(&mut a, here, &challenge, 980);
+    assert!(!answer.is_empty());
+    let b_hex = crate::config::hex_encode(&a.peers[0].pubkey);
+    a.trigger_rekey(&b_hex, 1_000).expect("rekey");
+    let init: Vec<Vec<u8>> = a.drain_tick_egress().into_iter().map(|d| d.bytes).collect();
+    let resp = deliver(&mut b, home, &init, 1_001);
+    deliver(&mut a, here, &resp, 1_002);
+    let data = a.on_tun(&dummy_tun_pkt(), 1_003)[0].bytes.clone();
+    assert!(delivers(&b.on_udp(home, &data, 1_004)));
+
+    for dg in &answer {
+        b.relayed_data(0, dg, 1_005);
+    }
+    let data = a.on_tun(&dummy_tun_pkt(), 1_006)[0].bytes.clone();
+    assert!(delivers(&b.on_udp(thief, &data, 1_007)));
+    assert_eq!(b.peers[0].endpoint, Some(home));
+    // From there directly, it would have counted.
+    assert!(b.peers[0].roam.pending());
+}
+
+/// With `traffic_defense`, a challenge and its answer have the size of a
+/// bucket, like everything else.
+#[test]
+fn challenges_are_padded_to_the_buckets() {
+    let (mut a, mut b, _, here, ..) = established_pm_pair_with_obf(u64::MAX, [7; 32]);
+    let new: SocketAddr = "198.51.100.7:40001".parse().unwrap();
+    for pm in [&mut a, &mut b] {
+        pm.set_traffic_defense(crate::config::TrafficDefenseConfig {
+            preset: yip_obf::TrafficDefensePreset::Balanced,
+            buckets: vec![300, 600, 1_420],
+            cover_interval_ms: None,
+            cover_burst_max: 0,
+            jitter_max_ms: 0,
+            daita_profile: yip_obf::DaitaProfile::Off,
+        });
+    }
+    let sizes = |dgs: &[Vec<u8>]| dgs.iter().map(Vec::len).collect::<Vec<_>>();
+    let control = control_from(&mut a, 1);
+    deliver(&mut b, new, &control, 60);
+    let challenge = tick_to(&mut b, new, 70);
+    assert_eq!(sizes(&challenge), [300]);
+    let answer = deliver(&mut a, here, &challenge, 80);
+    assert_eq!(sizes(&answer), [300]);
+    deliver(&mut b, new, &answer, 90);
+    assert_eq!(b.peers[0].endpoint, Some(new));
 }
 
 /// A captured rekey Init that arrives from elsewhere before the original gets
@@ -9583,10 +9698,10 @@ fn an_init_with_a_forged_source_cuts_nobody_off() {
     }
 }
 
-/// A copy of a symbol passes the replay check for as long as its object is
-/// incomplete, and may have loss feedback sent. It moves no traffic.
+/// Data that arrives from another address, again and again, moves no traffic,
+/// feedback included.
 #[test]
-fn a_repeated_symbol_moves_no_traffic() {
+fn data_from_elsewhere_alone_moves_no_traffic() {
     let (mut a, mut b, home) = established_pair_for_roaming();
     let thief: SocketAddr = "203.0.113.66:5555".parse().unwrap();
     let mut big = vec![1u8; 2_000];

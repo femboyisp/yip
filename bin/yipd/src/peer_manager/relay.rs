@@ -751,7 +751,7 @@ impl PeerManager {
     /// `EpochInbound::Send`/`TunThenSend` payload bytes are needed here — the
     /// real `dst`/`fate` on each `EgressDatagram` are irrelevant for a
     /// relayed peer (the actual wire destination is the relay server).
-    fn relayed_data(&mut self, idx: usize, dg: &[u8], now_ms: u64) -> DispatchOut<'_> {
+    pub(super) fn relayed_data(&mut self, idx: usize, dg: &[u8], now_ms: u64) -> DispatchOut<'_> {
         let ((tun, tun_batch, udp), promoted_epoch, desync, authentic, data) = {
             let PeerSessionState::Established(epochs) = &mut self.peers[idx].state else {
                 return DispatchOut::None;
@@ -762,6 +762,9 @@ impl PeerManager {
             let opened = epochs.inbound_open(dg, now_ms);
             let authentic = !matches!(opened, crate::epoch::EpochInbound::None);
             let data = epochs.take_data_heard();
+            // It came through the relay, so it says nothing about addresses:
+            // leave no answer behind for a packet that comes directly.
+            epochs.take_control_heard();
             // The relay delivers only this peer's packets, as the peer's own
             // address does on the direct path: count what fails to open.
             epochs.count_failed_open(now_ms);

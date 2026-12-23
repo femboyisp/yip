@@ -7,25 +7,27 @@
 //! peer's traffic moves there once the answer to that challenge comes back
 //! from that same address (as QUIC does, RFC 9000 section 9.3).
 //!
-//! - Control packets, sealed gossip and accepted rekey Inits leave the peer's
-//!   listen socket, so their source, port included, is where the peer can be
-//!   reached. Data may leave from an egress pool nobody reads
-//!   (`YIP_EGRESS_POOL`). Its source is challenged too, but takes only half
-//!   the room, and is left alone for a while if nobody answered there.
+//! - Control packets and accepted rekey Inits leave the peer's listen socket,
+//!   so their source, port included, is where the peer can be reached. Data
+//!   may leave from an egress pool nobody reads (`YIP_EGRESS_POOL`). Its
+//!   source is challenged too, but takes only half the room, and is left
+//!   alone for a while if nobody answered there. Sealed gossip is taken only
+//!   from an address known to be the peer's, so it starts nothing.
 //! - A move clears every other challenge, so an answer that counts was always
 //!   sealed after the last move: it is newer than whatever caused that one,
 //!   in whichever epoch or peer shard it was sealed.
-//! - The address left behind is challenged at once. If the peer is still
-//!   there after all, its answer moves the traffic back.
+//! - The address left behind is challenged at once, whatever else is being
+//!   challenged. If the peer is still there after all, its answer moves the
+//!   traffic back.
 //! - The challenge is an `MtuProbe` without padding, which peers of every
-//!   version acknowledge.
+//!   version acknowledge. `obf_psk` pads it like any control packet.
 
 use super::*;
 
 /// Addresses of one peer challenged at a time; one more replaces the oldest.
 const MAX_CANDIDATES: usize = 4;
 /// Milliseconds from each challenge to the next, or, after the last one, to
-/// giving up.
+/// giving up. Each is drawn from a quarter less to a quarter more.
 const CHALLENGE_GAPS_MS: [u64; 4] = [250, 500, 1_000, 2_000];
 /// Challenges of new addresses begun for one peer per second. It limits how
 /// often a member can guess a challenge's id to send its own traffic to an
@@ -36,8 +38,16 @@ const MAX_STARTS_PER_SEC: u8 = 8;
 const SILENT_MS: u64 = 60_000;
 /// Such addresses remembered per peer.
 const MAX_SILENT: usize = 32;
+/// Challenge ids remembered per peer: more than are sent and acknowledged
+/// within the life of one challenge.
+const MAX_ISSUED: usize = 64;
 /// The least time between two `ShardMsg::DataFrom` for one peer.
 const DATA_FROM_GAP_MS: u64 = 50;
+/// The most time between two for one address, which doubles each time. Shard 0
+/// leaves an address that did not answer alone for longer ([`SILENT_MS`]).
+const MAX_DATA_FROM_GAP_MS: u64 = 15_000;
+/// Addresses a worker remembers having told of per peer.
+const MAX_TOLD: usize = 32;
 
 /// An address a peer may have moved to.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -45,6 +55,16 @@ struct Candidate {
     addr: SocketAddr,
     id: u16,
     sent: usize,
+    next_ms: u64,
+    /// The peer's traffic just left this address.
+    left: bool,
+}
+
+/// An address a worker told shard 0 of.
+#[derive(Debug)]
+struct Told {
+    addr: SocketAddr,
+    gap_ms: u64,
     next_ms: u64,
 }
 
@@ -55,10 +75,13 @@ pub(super) struct RoamState {
     /// When the current second of [`MAX_STARTS_PER_SEC`] began, and the starts
     /// in it.
     starts: (u64, u8),
+    /// The ids of the last [`MAX_ISSUED`] challenges.
+    issued: VecDeque<u16>,
     /// Addresses that did not answer, and when.
     silent: Vec<(SocketAddr, u64)>,
-    /// A worker: when it last told shard 0 where data came from.
-    told_ms: Option<u64>,
+    /// A worker: the addresses it told shard 0 of, and when it may tell again.
+    told: Vec<Told>,
+    tell_from_ms: u64,
     /// A worker's queue dropped the last `ShardMsg::PeerRoamed`: say it again.
     announce: bool,
 }
@@ -91,16 +114,35 @@ impl RoamState {
             return false;
         }
         self.starts.1 += 1;
+        self.add(addr, id, false, now_ms);
+        true
+    }
+
+    /// Begin to challenge `addr`, which the peer's traffic just left. That is
+    /// not limited, and no newer address replaces it: else whoever has many
+    /// addresses challenged could keep traffic it diverted. There is one per
+    /// move, which itself took an answer.
+    fn start_left(&mut self, addr: SocketAddr, id: u16, now_ms: u64) {
+        self.add(addr, id, true, now_ms);
+    }
+
+    fn add(&mut self, addr: SocketAddr, id: u16, left: bool, now_ms: u64) {
         if self.candidates.len() >= MAX_CANDIDATES {
-            self.candidates.remove(0);
+            if let Some(oldest) = self.candidates.iter().position(|c| !c.left) {
+                self.candidates.remove(oldest);
+            }
         }
+        if self.issued.len() >= MAX_ISSUED {
+            self.issued.pop_front();
+        }
+        self.issued.push_back(id);
         self.candidates.push(Candidate {
             addr,
             id,
             sent: 0,
             next_ms: now_ms,
+            left,
         });
-        true
     }
 
     /// Whether data from `addr` is reason to challenge it.
@@ -118,19 +160,26 @@ impl RoamState {
                 .any(|&(a, at)| a == addr && now_ms.saturating_sub(at) < SILENT_MS)
     }
 
-    /// The peer acknowledged challenge `id` from `src`. A wrong id ends the
-    /// challenge of `src`: each one allows a single guess.
+    /// The peer acknowledged challenge `id` from `src`. A made-up id ends the
+    /// challenge of `src`: each one allows a single guess. The id of another
+    /// recent challenge is a late answer to that one, and changes nothing.
     fn answer(&mut self, src: SocketAddr, id: u16) -> Answer {
         match self.candidates.iter().position(|c| c.addr == src) {
-            Some(at) if self.candidates.remove(at).id == id => {
+            Some(at) if self.candidates[at].id == id => {
                 self.candidates.clear();
+                self.silent.retain(|&(a, _)| a != src);
                 Answer::Valid
+            }
+            Some(at) if !self.issued.contains(&id) => {
+                self.candidates.remove(at);
+                Answer::Wrong
             }
             _ => Answer::Wrong,
         }
     }
 
-    /// The challenges due at `now_ms`; those left unanswered are dropped.
+    /// The challenges due at `now_ms`; those left unanswered are dropped. The
+    /// address the peer left is not noted as silent: it may come back.
     fn due(&mut self, now_ms: u64) -> Vec<(SocketAddr, u16)> {
         let mut due = Vec::new();
         let silent = &mut self.silent;
@@ -139,6 +188,9 @@ impl RoamState {
                 return true;
             }
             let Some(gap) = CHALLENGE_GAPS_MS.get(c.sent) else {
+                if c.left {
+                    return false;
+                }
                 silent.retain(|&(a, _)| a != c.addr);
                 if silent.len() >= MAX_SILENT {
                     silent.remove(0);
@@ -147,11 +199,35 @@ impl RoamState {
                 return false;
             };
             c.sent += 1;
-            c.next_ms = now_ms.saturating_add(*gap);
+            c.next_ms = now_ms.saturating_add(jitter_ms(*gap));
             due.push((c.addr, c.id));
             true
         });
         due
+    }
+
+    /// A worker got data from `addr`: whether to tell shard 0. The same
+    /// address is told of again, as shard 0 may have had no room for it, but
+    /// ever more rarely: it may be one that nobody answers at.
+    fn tell(&mut self, addr: SocketAddr, now_ms: u64) -> bool {
+        if now_ms < self.tell_from_ms {
+            return false;
+        }
+        let gap_ms = match self.told.iter().position(|t| t.addr == addr) {
+            Some(at) if now_ms < self.told[at].next_ms => return false,
+            Some(at) => (self.told.remove(at).gap_ms * 2).min(MAX_DATA_FROM_GAP_MS),
+            None => DATA_FROM_GAP_MS,
+        };
+        if self.told.len() >= MAX_TOLD {
+            self.told.remove(0);
+        }
+        self.told.push(Told {
+            addr,
+            gap_ms,
+            next_ms: now_ms.saturating_add(gap_ms),
+        });
+        self.tell_from_ms = now_ms.saturating_add(DATA_FROM_GAP_MS);
+        true
     }
 }
 
@@ -185,9 +261,9 @@ impl PeerManager {
         }
     }
 
-    /// Peer `idx`'s data arrived from `src`: it authenticated, but may
-    /// be a copy (see `DataPlane::take_data_heard`), so it only has `src`
-    /// asked. Data is activity; control packets are not.
+    /// Peer `idx`'s data arrived from `src`: that is no proof the peer
+    /// is there, so it only has `src` asked. Data is activity; control packets
+    /// are not.
     pub(super) fn heard_data(&mut self, idx: usize, src: SocketAddr, now_ms: u64) {
         self.peers[idx].last_activity_ms = now_ms;
         self.wake_peer(idx);
@@ -206,9 +282,7 @@ impl PeerManager {
             }
             return;
         }
-        let told = &mut self.peers[idx].roam.told_ms;
-        if told.is_none_or(|at| now_ms.saturating_sub(at) >= DATA_FROM_GAP_MS) {
-            *told = Some(now_ms);
+        if self.peers[idx].roam.tell(src, now_ms) {
             let peer_pk = self.peers[idx].pubkey;
             self.shard_msgs
                 .push(crate::sharding::ShardMsg::DataFrom { peer_pk, addr: src });
@@ -251,7 +325,8 @@ impl PeerManager {
             self.announce_roam(idx);
         }
         if let Some(old) = old {
-            self.challenge(idx, old, now_ms);
+            self.peers[idx].roam.start_left(old, challenge_id(), now_ms);
+            self.wake_peer(idx);
         }
     }
 
@@ -278,6 +353,8 @@ impl PeerManager {
     pub fn follow_roam(&mut self, peer_pk: &[u8; 32], addr: SocketAddr) {
         if let Some(idx) = self.index_of_pubkey(peer_pk) {
             self.move_endpoint(idx, addr);
+            // What came from where before says nothing now.
+            self.peers[idx].roam.told.clear();
         }
     }
 
@@ -341,11 +418,22 @@ mod tests {
         let mut r = RoamState::default();
         assert!(r.start(addr(1), 7, 100));
         assert!(!r.start(addr(1), 8, 100), "already challenged");
-        let sent: Vec<u64> = (100..10_000)
-            .filter(|&t| r.due(t) == [(addr(1), 7)])
-            .collect();
-        assert_eq!(sent, [100, 350, 850, 1_850]);
-        assert!(!r.pending(), "given up");
+        let mut runs = std::collections::HashSet::new();
+        for _ in 0..8 {
+            let sent: Vec<u64> = (100..10_000)
+                .filter(|&t| r.due(t) == [(addr(1), 7)])
+                .collect();
+            assert_eq!((sent.len(), sent[0]), (4, 100));
+            for (pair, gap) in sent.windows(2).zip(CHALLENGE_GAPS_MS) {
+                let quarter = gap / 4;
+                assert!((gap - quarter..=gap + quarter).contains(&(pair[1] - pair[0])));
+            }
+            runs.insert(sent);
+            assert!(!r.pending(), "given up");
+            r = RoamState::default();
+            r.start(addr(1), 7, 100);
+        }
+        assert!(runs.len() > 1, "no fixed times");
     }
 
     #[test]
@@ -354,8 +442,9 @@ mod tests {
         r.start(addr(1), 7, 0);
         r.start(addr(2), 8, 0);
         assert_eq!(r.answer(addr(3), 7), Answer::Wrong);
-        assert_eq!(r.answer(addr(2), 7), Answer::Wrong);
+        assert_eq!(r.answer(addr(2), 9), Answer::Wrong);
         assert_eq!(r.answer(addr(2), 8), Answer::Wrong, "one guess only");
+        assert_eq!(r.answer(addr(1), 8), Answer::Wrong, "late, not a guess");
         assert_eq!(r.answer(addr(1), 7), Answer::Valid);
         assert_eq!(r.answer(addr(1), 7), Answer::Wrong, "used up");
     }
@@ -373,15 +462,15 @@ mod tests {
         }
         assert_eq!(started, 2);
         assert!(r.start(addr(50), 1, 0) && r.start(addr(51), 1, 0));
-        for t in (0..4_000).step_by(10) {
+        for t in (0..5_000).step_by(10) {
             r.due(t);
         }
         assert!(!r.pending(), "nobody answered");
-        assert!(!r.data_counts(addr(0), 4_000));
-        assert!(r.data_counts(addr(60), 4_000));
-        assert!(r.data_counts(addr(0), 4_000 + SILENT_MS));
-        assert!(r.start(addr(0), 1, 4_000), "control still counts");
-        for (p, t) in (100..200).zip((5_000..).step_by(10_000)) {
+        assert!(!r.data_counts(addr(0), 5_000));
+        assert!(r.data_counts(addr(60), 5_000));
+        assert!(r.data_counts(addr(0), 5_000 + SILENT_MS));
+        assert!(r.start(addr(0), 1, 5_000), "control still counts");
+        for (p, t) in (100..200).zip((6_000..).step_by(10_000)) {
             r.start(addr(p), 1, t);
             for t in (t..t + 10_000).step_by(100) {
                 r.due(t);
@@ -420,5 +509,63 @@ mod tests {
         assert_eq!(r.candidates.last().map(|c| c.addr), Some(addr(7)));
         assert!(!r.start(addr(200), 1, 999));
         assert!(r.start(addr(200), 1, 1_000));
+        for t in 1..100 {
+            r.start(addr(300), 1, t * 1_000);
+            r.candidates.clear();
+        }
+        assert_eq!(r.issued.len(), MAX_ISSUED);
+    }
+
+    /// The address the traffic left is asked with all starts spent, and stays
+    /// however many come after it.
+    #[test]
+    fn the_address_left_behind_always_has_room() {
+        let mut r = RoamState::default();
+        while r.start(addr(r.starts.1.into()), 1, 5) {}
+        r.candidates.clear();
+        r.start_left(addr(50), 7, 6);
+        for p in 100..120 {
+            r.start(addr(p), 1, 1_000 * u64::from(p));
+        }
+        let asked: Vec<_> = r.candidates.iter().map(|c| c.addr).collect();
+        assert_eq!(asked, [addr(50), addr(117), addr(118), addr(119)]);
+        assert_eq!(r.answer(addr(50), 7), Answer::Valid);
+    }
+
+    /// An address the peer left or answered from is not one that nobody
+    /// answers at: data from there counts again at once.
+    #[test]
+    fn a_peer_may_come_back_to_an_address_soon() {
+        let mut r = RoamState::default();
+        r.start_left(addr(1), 7, 0);
+        for t in (0..5_000).step_by(10) {
+            r.due(t);
+        }
+        assert!(!r.pending());
+        assert!(r.data_counts(addr(1), 5_000));
+
+        r.silent = vec![(addr(1), 5_000), (addr(2), 5_000)];
+        r.start(addr(1), 8, 5_000);
+        assert_eq!(r.answer(addr(1), 8), Answer::Valid);
+        assert_eq!(r.silent, [(addr(2), 5_000)]);
+    }
+
+    /// A worker repeats an address ever more rarely, and others keep their
+    /// turn.
+    #[test]
+    fn a_worker_repeats_an_address_ever_more_rarely() {
+        let mut r = RoamState::default();
+        let told: Vec<u64> = (0..90_000).filter(|&t| r.tell(addr(1), t)).collect();
+        let gaps: Vec<u64> = told.windows(2).map(|w| w[1] - w[0]).collect();
+        assert_eq!(gaps[..4], [50, 100, 200, 400]);
+        assert_eq!(gaps[8..], [12_800, 15_000, 15_000, 15_000, 15_000]);
+
+        assert!(r.tell(addr(2), 90_000));
+        assert!(!r.tell(addr(3), 90_049));
+        assert!(r.tell(addr(3), 90_050));
+        for (p, t) in (10..100).zip((100_000..).step_by(50)) {
+            assert!(r.tell(addr(p), t));
+        }
+        assert_eq!(r.told.len(), MAX_TOLD);
     }
 }

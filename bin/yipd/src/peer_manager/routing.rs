@@ -899,7 +899,7 @@ impl PeerManager {
             known.push(i);
         }
         // Anyone can make us search, so that is budgeted.
-        let share = self.trials.begin(src, now_ms);
+        let share = self.trials.begin(src, self.peers.len(), now_ms);
         let others =
             (0..if share.is_some() { self.peers.len() } else { 0 }).filter(|i| !known.contains(i));
         for (n, idx) in known.iter().copied().chain(others).enumerate() {
@@ -967,7 +967,7 @@ impl PeerManager {
                 self.metrics.record_fec_burst_drop(burst_diff);
             }
             if heard.is_some() || data {
-                self.trials.found(src, idx);
+                self.trials.found(src, idx, self.peers.len());
             }
             if dg[0] != PacketType::Control as u8 {
                 self.count_failed_open(idx, now_ms);
