@@ -1616,8 +1616,8 @@ impl XskSocket {
 
     /// The error a zero-copy bind was refused with, when the socket fell
     /// back to copy mode. A driver with zero-copy support still refuses it
-    /// when, for one, the MTU does not fit one UMEM frame (ENA: above about
-    /// 3500 bytes, as zero-copy there has no multi-buffer).
+    /// when, for one, the MTU does not fit one UMEM frame; where that limit
+    /// lies depends on the driver (ENA refused zero-copy at MTU 9001).
     pub fn zero_copy_refused(&self) -> Option<&str> {
         self.zero_copy_refused.as_deref()
     }

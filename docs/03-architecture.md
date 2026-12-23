@@ -521,7 +521,7 @@ yipd --crypto-workers 4 /etc/yip/yipd.conf
 | :--- | :--- | :--- | :--- | :--- | :---: | :--- |
 | **Tier 1 (Default)** | **Vectorized `epoll` + GSO/GRO** | Linux 3.10+ (5.x+ recommended) | None (Generic Linux / VPS) | `CAP_NET_ADMIN` (standard TUN) | **21.56 Gbps** (2.10 Mpps) | **Default production engine.** Runs anywhere with zero special privileges. |
 | **Tier 2** | **`io_uring` Multishot Rings** | Linux 5.11+ (6.x+ recommended) | Modern Kernel | `CAP_NET_ADMIN` | **22.10 Gbps** | High-performance asynchronous ring engine eliminating steady-state syscalls. |
-| **Tier 3 (Planned, #531)** | **`AF_XDP` (XSK)** | - | - | `CAP_NET_ADMIN` + `CAP_BPF` | Not measured | **Not implemented yet.** `driver=xdp` attaches no XDP program and runs on the kernel UDP socket. |
+| **Tier 3 (Opt-in, #531, #545)** | **`AF_XDP` (XSK)** | Linux 5.4+ (6.6+ for multi-buffer) | Zero-copy needs a driver with it (on EC2, Amazon's out-of-tree ENA driver); copy mode runs anywhere | `CAP_NET_ADMIN` + `CAP_BPF` | Pending (the v0.3.0 re-run) | **Opt-in (`driver=xdp`).** UMEM rings bound per RX queue, with an XDP redirect program; falls back to the kernel UDP socket when setup fails. |
 | **Tier 0** | **Cross-Platform Userspace** | macOS (`utun`), iOS, Android, Windows | Standard network devices | Standard app sandbox | Device bound line-rate | Native mobile and desktop client applications. |
 
 ---

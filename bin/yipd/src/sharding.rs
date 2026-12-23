@@ -216,6 +216,8 @@ struct XdpSummary {
     /// Why the kernel refused the frags-aware program, when it was asked
     /// for (native mode).
     frags_refused: Option<String>,
+    /// Why native mode was refused, when auto mode fell back to generic.
+    native_refused: Option<String>,
     /// Why a zero-copy bind that was tried was refused (#540).
     zero_copy_refused: Option<String>,
 }
@@ -266,7 +268,7 @@ fn xdp_startup_note(
             return format!(
                 "yipd: driver=xdp (xdp_mode={mode}): AF_XDP data path on {}: {} RX queue{}, \
                  {}-byte chunks, sockets bound in {} mode ({}), XDP program attached in {} \
-                 mode ({}), {} frames per TX kick{}; queues by shard: {shards}",
+                 mode ({}{}), {} frames per TX kick{}; queues by shard: {shards}",
                 s.ifname,
                 s.queues,
                 if s.queues == 1 { "" } else { "s" },
@@ -278,6 +280,10 @@ fn xdp_startup_note(
                     (true, _) => "frags-aware".to_string(),
                     (false, Some(e)) => format!("single-buffer program; frags-aware refused: {e}"),
                     (false, None) => "single-buffer program".to_string(),
+                },
+                match &s.native_refused {
+                    Some(e) => format!("; native refused: {e}"),
+                    None => String::new(),
                 },
                 s.tx_budget,
                 match &s.zero_copy_refused {
@@ -612,6 +618,7 @@ struct XdpOpened {
     need_wakeup: bool,
     frags_program: bool,
     frags_refused: Option<String>,
+    native_refused: Option<String>,
     zero_copy_refused: Option<String>,
 }
 
@@ -628,6 +635,7 @@ impl XdpOpened {
             need_wakeup: dp.need_wakeup,
             frags_program: dp.filter.frags(),
             frags_refused: dp.filter.frags_refused().map(str::to_string),
+            native_refused: dp.filter.native_refused().map(str::to_string),
             zero_copy_refused: dp.zero_copy_refused.clone(),
         }
     }
@@ -729,6 +737,7 @@ fn setup_xdp<D>(
                 need_wakeup: opened.need_wakeup,
                 frags_program: opened.frags_program,
                 frags_refused: opened.frags_refused,
+                native_refused: opened.native_refused,
                 zero_copy_refused: opened.zero_copy_refused,
             };
             eprintln!(
@@ -2249,6 +2258,7 @@ mod tests {
             need_wakeup: true,
             frags_program: true,
             frags_refused: None,
+            native_refused: None,
             zero_copy_refused: None,
         };
         let up = xdp_startup_note(Some("ens5"), Some("native"), Some(Ok(&summary)));
@@ -2290,6 +2300,22 @@ mod tests {
         assert!(
             up.contains(
                 "(single-buffer program; frags-aware refused: Invalid argument (os error 22))"
+            ),
+            "{up}"
+        );
+        // Auto mode that fell back to generic says why native was refused.
+        let fell_back = XdpSummary {
+            configured_mode: crate::control::XdpMode::Auto,
+            attached_mode: "generic",
+            frags_program: false,
+            native_refused: Some("Numerical result out of range (os error 34)".to_string()),
+            ..summary.clone()
+        };
+        let up = xdp_startup_note(Some("ens5"), None, Some(Ok(&fell_back)));
+        assert!(
+            up.contains(
+                "XDP program attached in generic mode (single-buffer program; native refused: \
+                 Numerical result out of range (os error 34)), 2048 frames"
             ),
             "{up}"
         );
@@ -3973,6 +3999,7 @@ mod tests {
             need_wakeup: false,
             frags_program: true,
             frags_refused: None,
+            native_refused: None,
             zero_copy_refused: None,
         }
     }
@@ -4089,6 +4116,7 @@ mod tests {
             need_wakeup: false,
             frags_program: true,
             frags_refused: None,
+            native_refused: None,
             zero_copy_refused: None,
         }
     }
