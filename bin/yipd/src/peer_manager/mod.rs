@@ -738,6 +738,8 @@ pub struct PeerManager {
     pub daita_stats: DaitaStats,
     /// Split-tunnel routing and traffic bypass engine (#184).
     pub split_tunnel: crate::control::SplitTunnelState,
+    /// Domain table and app policy behind `split_tunnel` (#563); shard 0's.
+    pub split_runtime: crate::split::SplitRuntime,
     /// eBPF XDP hardware offload and zero-copy packet telemetry state (#186).
     pub xdp_state: crate::control::XdpState,
     /// Shared lock-free metrics registry for daemon and telemetry reporting.
@@ -1048,6 +1050,7 @@ impl PeerManager {
             fec_config: crate::control::FecConfig::default(),
             daita_stats: DaitaStats::default(),
             split_tunnel: crate::control::SplitTunnelState::default(),
+            split_runtime: crate::split::SplitRuntime::default(),
             xdp_state: crate::control::XdpState::default(),
             metrics: std::sync::Arc::new(crate::metrics::MetricsRegistry::new()),
             last_metrics_update_ms: 0,
@@ -1740,7 +1743,9 @@ impl PeerManager {
         (self.split_tunnel.config(), self.split_tunnel.telemetry)
     }
 
-    /// Dynamically update split-tunnel bypass rules and operational mode (#184).
+    /// Dynamically update split-tunnel rules and operational mode (#184).
+    /// The whole result is checked, and its domain and app policy put in
+    /// place (#563), before anything changes: on `Err` nothing did.
     pub fn set_split_tunnel_config(
         &mut self,
         enabled: Option<bool>,
@@ -1749,28 +1754,57 @@ impl PeerManager {
         domains: Option<Vec<String>>,
         apps: Option<Vec<String>>,
     ) -> Result<crate::control::SplitTunnelConfig, String> {
+        let mut next = self.split_tunnel.clone();
         if let Some(en) = enabled {
-            self.split_tunnel.enabled = en;
+            next.enabled = en;
         }
         if let Some(m) = mode {
-            self.split_tunnel.mode = m;
+            next.mode = m;
         }
         if let Some(c_list) = cidrs {
-            let mut parsed = Vec::new();
-            for c in &c_list {
-                let p = crate::control::parse_cidr(c)?;
-                parsed.push(p);
-            }
-            self.split_tunnel.cidrs = c_list;
-            self.split_tunnel.parsed_cidrs = parsed;
+            next.parsed_cidrs = c_list
+                .iter()
+                .map(|c| crate::control::parse_cidr(c))
+                .collect::<Result<_, _>>()?;
+            next.cidrs = c_list;
         }
         if let Some(d_list) = domains {
-            self.split_tunnel.domains = d_list;
+            next.domains = d_list;
         }
         if let Some(a_list) = apps {
-            self.split_tunnel.apps = a_list;
+            next.apps = a_list;
+        }
+        self.split_runtime.apply(&self.split_tunnel, &next)?;
+        self.split_tunnel = next;
+        if let Some(d) = self.split_runtime.dns_hook() {
+            let (deny, underlay) = self.split_refused();
+            d.set_refused(deny, underlay);
         }
         Ok(self.split_tunnel.config())
+    }
+
+    /// What a domain answer may never add (#563): the mesh (`fd00::/8` and
+    /// this node's mesh IPv4 range) and the underlay addresses yipd uses.
+    fn split_refused(
+        &self,
+    ) -> (
+        Vec<(std::net::IpAddr, u8)>,
+        std::collections::HashSet<std::net::IpAddr>,
+    ) {
+        let mut deny = vec![(
+            std::net::IpAddr::V6(Ipv6Addr::new(0xfd00, 0, 0, 0, 0, 0, 0, 0)),
+            8,
+        )];
+        if let Some((ip, p)) = self.local_ipv4 {
+            deny.push((std::net::IpAddr::V4(ip), p));
+        }
+        let underlay = self
+            .peers
+            .iter()
+            .filter_map(|p| p.endpoint.map(|e| e.ip()))
+            .chain(self.ctrl_controller_ips.iter().copied())
+            .collect();
+        (deny, underlay)
     }
 
     /// Lookup a peer index by full hex public key, short hex prefix, IPv6 address, endpoint, or index (#187, #185).
@@ -4387,6 +4421,10 @@ impl PeerManager {
     pub fn tick(&mut self, now_ms: u64) -> Option<&[EgressDatagram]> {
         let _ = self.fresh_clock_offset();
         let _ = self.tick_dispatch(now_ms);
+        if let Some(d) = self.split_runtime.tick(now_ms) {
+            let (deny, underlay) = self.split_refused();
+            d.set_refused(deny, underlay);
+        }
         if self.obf_key.is_some() {
             let mut tick_egress = std::mem::take(&mut self.tick_egress);
             self.obf_egress(&mut tick_egress);

@@ -63,6 +63,22 @@ All notable changes to this project are documented here, following
   - Fixed a `tokio::select!` cancel-safety bug in `yip-ca serve`'s signer connection loop by splitting read and write halves.
 
 ### Added
+- **Split-Tunnel App Rules, and Domain Rules Ready for the DNS Stub (`bin/yipd`, #563).** `split set --apps` and `--domains` used to be stored and shown but never matched.
+  - **Apps (Linux).** An app is a systemd unit (`foo.service`, `.scope`, `.slice`) or `cgroup:<path>`, never a process name.
+    - yipd marks its packets with nftables `socket cgroupv2`, and routes them through `ip rule` 5970 (`lookup 5970`) and 5971 (`unreachable`). Table 5970 holds the tunnel default in include mode, and `main`'s non-tunnel routes in exclude mode.
+    - Marked packets are masqueraded, and `net.ipv4.conf.all.src_valid_mark` is set to 1.
+    - A recreated or new cgroup is picked up within 500 ms.
+    - Off Linux, or without cgroup v2 or `nft`, `--apps` is refused with the reason.
+  - **Domains.** Answers from yipd's resolver for a rule's queried name become host entries for their TTL (30 s - 1 h, lowered in the reply) plus a 2-minute grace, capped at 4096. CNAME chains are followed and both A and AAAA count. Every shard matches them like `--cidrs`.
+    - Domain rules need yipd's DNS stub in the resolution path (#510). Until it runs, `--domains` is refused.
+  - **Fail closed in both modes.** Traffic yipd cannot enforce a rule for is blocked:
+    - an answer that can't be recorded becomes SERVFAIL;
+    - a learned address that reaches the tunnel in exclude mode is dropped;
+    - a marked packet with no route hits the `unreachable` rule.
+
+    A `split set` whose kernel policy fails changes nothing.
+  - **Include mode with app rules** no longer drops unlisted destinations at the TUN, because routing decides for apps.
+
 - **AF_XDP Ring Data Path for `driver=xdp` (`crates/yip-io`, `bin/yipd`, #531).** `driver=xdp` now carries tunnel traffic through AF_XDP rings instead of falling back to the kernel UDP socket (#529).
   - **Sockets and rings.** yipd opens one AF_XDP socket per live RX queue of `xdp_ifname` and spreads the queues over the shards (queue `q` to shard `q % shards`). The RX, TX, fill and completion rings are mapped and driven with acquire/release index updates, and the fill ring is kept stocked.
   - **Receive.** The XDP program redirects a UDP datagram with `bpf_redirect_map(..., XDP_PASS)` only when it is for the listen port, to an address the listening socket takes (the listen address, or the host's addresses for a wildcard listen, kept in BPF maps that follow address changes; a v4-only listener takes no IPv6), and to the interface's MAC. Transit traffic on a router, datagrams to other local addresses, other MACs and VLANs, fragments, oversized frames and queues with no socket go to the kernel. yipd parses Ethernet, IPv4/IPv6 and UDP, checks the destination address again and the IPv4 header checksum, and hands the real source address and payload to the tunnel.
@@ -332,6 +348,9 @@ All notable changes to this project are documented here, following
   - `actions/setup-go` no longer asks for a module cache: the repository has no `go.sum`, so every benchmark job logged a cache warning.
 - **Flaky Flow-Shape Check (`bin/yipd/tests`, CI, #348).**
   - `flowshape_not_obviously_constant` failed about 1 run in 70: with 8 sessions, the handshake spans (both sides' junk counts, each 3-12) often landed within 6 of each other by chance. It now runs 16 sessions, which brings that to about 1 in 16,000; a fixed junk count still fails it (spans 10-11, spread 1). The check takes about 25 s longer.
+
+### Upgrading
+- **Split tunnel (#563):** `--apps` entries that are process names (`firefox`, `curl`) are refused. Use a systemd unit or `cgroup:<path>`. `--domains` is refused until yipd's DNS stub runs (#510).
 
 ## [0.2.1] - 2026-12-03
 

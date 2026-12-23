@@ -1027,3 +1027,19 @@ fn netns_tunnel_with_traffic_defense_paranoid() {
 
     verify_decoy_burst_zero_mutation();
 }
+
+/// #563: an app in an excluded cgroup reaches its destination over the
+/// underlay while another app goes through the tunnel; a recreated cgroup
+/// is excluded again within a second; with no route in the app table the
+/// excluded app is blocked, never tunnelled.
+#[test]
+fn split_app_cgroup_excluded() {
+    if !have_root() {
+        eprintln!("SKIP split_app_cgroup_excluded: needs root (run under sudo in CI)");
+        return;
+    }
+    let yipd = env!("CARGO_BIN_EXE_yipd");
+    let script = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/run-netns-split-apps.sh");
+    let status = Command::new("bash").arg(script).arg(yipd).status().unwrap();
+    assert!(status.success(), "split-tunnel app netns test failed");
+}

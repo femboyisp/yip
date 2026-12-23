@@ -79,6 +79,9 @@ pub struct SplitTunnelState {
     pub domains: Vec<String>,
     pub apps: Vec<String>,
     pub telemetry: SplitTunnelTelemetry,
+    /// Addresses learned from DNS answers for `domains` (#563), shared by
+    /// every shard: matched like `cidrs`.
+    pub learned: std::sync::Arc<crate::split::domains::LearnedSet>,
 }
 
 impl SplitTunnelState {
@@ -101,13 +104,24 @@ impl SplitTunnelState {
         false
     }
 
+    /// Whether `ip` is listed: by a CIDR, or learned for a domain rule.
+    pub fn is_listed(&self, ip: std::net::IpAddr) -> bool {
+        self.matches_ip(ip) || (!self.domains.is_empty() && self.learned.contains(ip))
+    }
+
+    /// Whether the rules keep a packet to `ip` that reached the TUN out of
+    /// the tunnel. Exclude mode: a listed address (its route should have
+    /// kept it off the TUN; it did not, so drop it rather than tunnel it).
+    /// Include mode: an unlisted one, unless app rules are set: then
+    /// routing decides (only an app's marked traffic and listed routes
+    /// reach the TUN), and the TUN cannot tell which socket sent a packet.
     pub fn should_bypass(&self, ip: std::net::IpAddr) -> bool {
         if !self.enabled {
             return false;
         }
         match self.mode {
-            SplitMode::Exclude => self.matches_ip(ip),
-            SplitMode::Include => !self.matches_ip(ip),
+            SplitMode::Exclude => self.is_listed(ip),
+            SplitMode::Include => self.apps.is_empty() && !self.is_listed(ip),
         }
     }
 
@@ -1230,8 +1244,12 @@ fn check_fields(cmd: &ControlCmd, version: u32) -> Result<Option<&'static str>, 
         )),
         ControlCmd::SetSplitTunnelConfig {
             apps: Some(apps), ..
-        } if version >= 1 && apps.iter().any(|a| a.contains('/') || a.contains('\\')) => {
-            refuse("split-tunnel `apps` are application names, not paths")
+        } if version >= 1
+            && apps.iter().any(|a| {
+                !a.trim_start().starts_with("cgroup:") && (a.contains('/') || a.contains('\\'))
+            }) =>
+        {
+            refuse("split-tunnel `apps` are systemd units or `cgroup:<path>`, not executable paths")
         }
         _ => Ok(None),
     }
@@ -1640,15 +1658,29 @@ pub fn dispatch_cmd(
                 None
             };
             match pm.set_split_tunnel_config(enabled, parsed_mode, cidrs, domains, apps) {
-                Ok(cfg) => ControlResponse::Ack {
-                    ok: true,
-                    message: format!(
-                        "split-tunnel configuration updated: enabled={}, mode={}, cidrs={}",
-                        cfg.enabled,
-                        cfg.mode,
-                        cfg.cidrs.len()
-                    ),
-                },
+                Ok(cfg) => {
+                    let waiting = pm.split_runtime.waiting_apps();
+                    let waiting = if waiting.is_empty() {
+                        String::new()
+                    } else {
+                        format!(
+                            " (no cgroup yet, applied once it exists: {})",
+                            waiting.join(", ")
+                        )
+                    };
+                    ControlResponse::Ack {
+                        ok: true,
+                        message: format!(
+                            "split-tunnel configuration updated: enabled={}, mode={}, cidrs={}, \
+                             domains={}, apps={}{waiting}",
+                            cfg.enabled,
+                            cfg.mode,
+                            cfg.cidrs.len(),
+                            cfg.domains.len(),
+                            cfg.apps.len()
+                        ),
+                    }
+                }
                 Err(e) => ControlResponse::err(e),
             }
         }
@@ -4446,6 +4478,15 @@ mod tests {
         assert!(names_a_file(&split(&["C:\\curl.exe"])));
         assert!(!names_a_file(&split(&["firefox"])));
         assert!(!names_a_file(&ControlCmd::Status));
+        // #563: a cgroup path is allowed on protocol v1, for root and the
+        // daemon's user only (it holds `/`); an executable path is not.
+        let cg = split(&["cgroup:user.slice/app-ff.scope"]);
+        assert!(names_a_file(&cg));
+        assert!(matches!(super::check_fields(&cg, 1), Ok(None)));
+        let exe = split(&["a.service", "/usr/bin/curl"]);
+        assert!(
+            super::check_fields(&exe, 1).is_err_and(|(_, m)| m.contains("not executable paths"))
+        );
         assert_eq!(
             super::command_name(&ControlCmd::Reload { path: None }),
             "reload"
@@ -5337,10 +5378,20 @@ mod tests {
             Some(true),
             Some("exclude".into()),
             Some(vec!["10.0.0.0/8".into()]),
-            Some(vec!["corp".into()]),
-            Some(vec!["curl".into()])
+            Some(vec![]),
+            Some(vec![])
         )
         .is_ok());
+        // #563: a process name is no app, and the daemon says so.
+        assert!(run_cli_split_set(
+            path,
+            Some(true),
+            None,
+            None,
+            None,
+            Some(vec!["curl".into()])
+        )
+        .is_err());
         assert!(
             run_cli_split_set(path, None, Some("invalid_mode".into()), None, None, None).is_err()
         );
@@ -5709,21 +5760,40 @@ mod tests {
             other => panic!("unexpected response: {:?}", other),
         }
 
-        // Set valid config
-        let set_cmd = ControlCmd::SetSplitTunnelConfig {
+        let split = |domains: &[&str], apps: &[&str]| ControlCmd::SetSplitTunnelConfig {
             enabled: Some(true),
             mode: Some("exclude".into()),
             cidrs: Some(vec!["10.0.0.0/8".into(), "192.168.1.0/24".into()]),
-            domains: Some(vec!["local".into()]),
-            apps: Some(vec!["curl".into()]),
+            domains: Some(domains.iter().map(|s| s.to_string()).collect()),
+            apps: Some(apps.iter().map(|s| s.to_string()).collect()),
         };
-        let resp = dispatch_cmd(&mut pm, set_cmd, "yip0", start);
+        let err_text = |r: &ControlResponse| match r {
+            ControlResponse::Err { error, .. } => error.clone(),
+            other => panic!("expected an error: {other:?}"),
+        };
+
+        // #563: a process name is no app, a one-label name no domain, and
+        // domains need the DNS stub. Each is refused and nothing applies.
+        for (domains, apps, why) in [
+            (&[][..], &["curl"][..], "not by process name"),
+            (&["local"][..], &[][..], "at least two labels"),
+            (&["example.com"][..], &[][..], "DNS stub"),
+        ] {
+            let resp = dispatch_cmd(&mut pm, split(domains, apps), "yip0", start);
+            let e = err_text(&resp);
+            assert!(e.contains(why), "{e}");
+            assert!(!pm.split_tunnel.enabled, "nothing applied");
+            assert!(pm.split_tunnel.cidrs.is_empty(), "nothing applied");
+        }
+
+        // Set valid config
+        let resp = dispatch_cmd(&mut pm, split(&[], &[]), "yip0", start);
         assert!(matches!(resp, ControlResponse::Ack { ok: true, .. }));
         assert!(pm.split_tunnel.enabled);
         assert_eq!(pm.split_tunnel.mode, SplitMode::Exclude);
         assert_eq!(pm.split_tunnel.cidrs.len(), 2);
-        assert_eq!(pm.split_tunnel.domains, vec!["local"]);
-        assert_eq!(pm.split_tunnel.apps, vec!["curl"]);
+        assert!(pm.split_tunnel.domains.is_empty());
+        assert!(pm.split_tunnel.apps.is_empty());
 
         // Set bad CIDR
         let bad_cidr = ControlCmd::SetSplitTunnelConfig {

@@ -2840,7 +2840,7 @@ const HELP: &[(&str, &str)] = &[
          \x20 -m, --mode <MODE>               Policy mode (exclude, include)\n\
          \x20     --cidrs <C1,C2,...>         Comma-separated subnets (e.g. 10.0.0.0/8)\n\
          \x20     --domains <D1,D2,...>       Comma-separated domain suffixes\n\
-         \x20     --apps <A1,A2,...>          Comma-separated application names\n\
+         \x20     --apps <A1,A2,...>          Comma-separated systemd units or cgroup:<path>\n\
          \x20     --json                      Output raw JSON\n\
          \x20 -h, --help                      Print help\n"),
     ("split-tunnel", "Usage: yipctl split <status|set> [OPTIONS]\n\
@@ -2858,7 +2858,7 @@ const HELP: &[(&str, &str)] = &[
          \x20 -m, --mode <MODE>               Policy mode (exclude, include)\n\
          \x20     --cidrs <C1,C2,...>         Comma-separated subnets (e.g. 10.0.0.0/8)\n\
          \x20     --domains <D1,D2,...>       Comma-separated domain suffixes\n\
-         \x20     --apps <A1,A2,...>          Comma-separated application names\n\
+         \x20     --apps <A1,A2,...>          Comma-separated systemd units or cgroup:<path>\n\
          \x20     --json                      Output raw JSON\n\
          \x20 -h, --help                      Print help\n"),
     ("status", "Usage: yipctl status [OPTIONS]\n\

@@ -477,7 +477,7 @@ fn write_cli_usage(subcmd: &str, out: &mut dyn std::io::Write) -> std::io::Resul
             )?;
             writeln!(
                 out,
-                "      --apps <A1,A2,...>          Comma-separated application names"
+                "      --apps <A1,A2,...>          Comma-separated systemd units or cgroup:<path>"
             )?;
             writeln!(out, "      --json                      Output raw JSON")?;
             writeln!(out, "  -h, --help                      Print help")?;

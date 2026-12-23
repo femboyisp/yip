@@ -321,12 +321,12 @@ jobs:
       - name: Install netns tooling and tshark
         run: |
           sudo rm -f /etc/apt/sources.list.d/microsoft-prod.* && sudo apt-get update
-          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y iproute2 iputils-ping iperf3 tcpdump iptables tshark
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y iproute2 iputils-ping iperf3 tcpdump iptables tshark nftables python3 util-linux
       - name: Run yipd netns tunnel tests under sudo (poll + pipeline + mimicry)
         run: |
           BIN="$(pwd)/target/ci-bins/tunnel_netns"
           echo "running netns tunnel tests (poll) under sudo: $BIN"
-          for t in ping_across_yipd_tunnel ping_across_yipd_tunnel_under_loss arq_recovers_bulk_loss l2_tap_ping_or_arp_across_tunnel triangle_full_mesh_ping triangle_mesh_ipv4_ping relay_path_ping hole_punch_ping discovery_dynamic_ping admission_rejects_uncertified discovery_survives_root_outage obfuscated_ping obfuscated_ping_with_cover obf_psk_mismatch_no_connection relay_path_ping_obfuscated hole_punch_ping_obfuscated discovery_dynamic_ping_obfuscated nat_address_learning_ping flowshape_not_obviously_constant; do
+          for t in ping_across_yipd_tunnel ping_across_yipd_tunnel_under_loss arq_recovers_bulk_loss l2_tap_ping_or_arp_across_tunnel triangle_full_mesh_ping triangle_mesh_ipv4_ping relay_path_ping hole_punch_ping discovery_dynamic_ping admission_rejects_uncertified discovery_survives_root_outage obfuscated_ping obfuscated_ping_with_cover obf_psk_mismatch_no_connection relay_path_ping_obfuscated hole_punch_ping_obfuscated discovery_dynamic_ping_obfuscated nat_address_learning_ping flowshape_not_obviously_constant split_app_cgroup_excluded; do
             LOG="/tmp/netns-poll-$t.log"
             echo "running $t with default driver (PollDriver)"
             sudo -E "$BIN" "$t" --exact --nocapture --test-threads=1 2>&1 | tee "$LOG"
@@ -334,7 +334,7 @@ jobs:
               echo "::error::netns test $t (poll) skipped — runner is not root"
               exit 1
             fi
-            if [[ "$t" == discovery_dynamic_ping* || "$t" == nat_address_learning_ping ]] && grep -q "^SKIP " "$LOG"; then
+            if [[ "$t" == discovery_dynamic_ping* || "$t" == nat_address_learning_ping || "$t" == split_app_cgroup_excluded ]] && grep -q "^SKIP " "$LOG"; then
               echo "::error::netns test $t (poll) skipped — its tools are installed above"
               exit 1
             fi
@@ -386,7 +386,7 @@ jobs:
               echo "::error::netns test $t (uring) skipped — runner is not root"
               exit 1
             fi
-            if [[ "$t" == discovery_dynamic_ping* || "$t" == nat_address_learning_ping ]] && grep -q "^SKIP " "$LOG"; then
+            if [[ "$t" == discovery_dynamic_ping* || "$t" == nat_address_learning_ping || "$t" == split_app_cgroup_excluded ]] && grep -q "^SKIP " "$LOG"; then
               echo "::error::netns test $t (uring) skipped — its tools are installed above"
               exit 1
             fi

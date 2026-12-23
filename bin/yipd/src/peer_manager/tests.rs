@@ -8820,3 +8820,146 @@ fn tick_sets_each_sessions_mtu_checks() {
     assert!(!bh && local, "relay: the local check only");
     assert_eq!(via, Some((mock_server(), relay::RELAY_SEND_OVERHEAD)));
 }
+
+/// An IPv4 packet of 40 bytes to `dst`.
+fn ipv4_to(dst: [u8; 4]) -> Vec<u8> {
+    let mut p = vec![0x45, 0x00, 0x00, 0x28];
+    p.extend_from_slice(&[0u8; 12]);
+    p.extend_from_slice(&dst);
+    p.resize(40, 0xEE);
+    p
+}
+
+/// #563: a domain rule, fed by a fake resolver through the DNS hook. In
+/// exclude mode a learned address that reaches the TUN is dropped (its
+/// bypass route should have kept it off), other traffic goes through; once
+/// the entry expires, the address is tunnelled again.
+#[test]
+fn split_domain_rule_learns_from_answers_and_expires() {
+    use crate::split::dns_answer::{build_reply, Rdata};
+    use crate::split::domains::Verdict;
+    let (mut pm, _tag, _ep) = pm_with_established_peer([1u8; 32], [2u8; 32], 100);
+    // Without the stub in the path, refused and nothing changes.
+    let e = pm
+        .set_split_tunnel_config(
+            Some(true),
+            Some(crate::control::SplitMode::Exclude),
+            None,
+            Some(vec!["example.com".into()]),
+            None,
+        )
+        .unwrap_err();
+    assert!(e.contains("DNS stub"), "{e}");
+    assert!(!pm.split_tunnel.enabled);
+
+    pm.split_runtime.dns_stub = true;
+    pm.set_split_tunnel_config(
+        Some(true),
+        Some(crate::control::SplitMode::Exclude),
+        None,
+        Some(vec!["example.com".into()]),
+        None,
+    )
+    .unwrap();
+    let hook = pm.split_runtime.dns_hook().expect("domain rules set");
+    let t0 = std::time::Instant::now();
+    let mut reply = build_reply(
+        "www.example.com",
+        &[
+            ("www.example.com", 300, Rdata::Cname("e.cdn.test".into())),
+            ("e.cdn.test", 60, Rdata::A("198.51.100.7".parse().unwrap())),
+        ],
+    );
+    assert_eq!(hook.on_answer(&mut reply, t0), Verdict::Release);
+
+    assert!(
+        pm.on_tun(&ipv4_to([198, 51, 100, 7]), 110).is_empty(),
+        "blocked"
+    );
+    assert_eq!(pm.split_tunnel.telemetry.bypassed_packets, 1);
+    assert!(
+        !pm.on_tun(&ipv4_to([198, 51, 100, 8]), 120).is_empty(),
+        "not listed"
+    );
+
+    hook.sweep(t0 + std::time::Duration::from_secs(60 + 120));
+    assert!(
+        !pm.on_tun(&ipv4_to([198, 51, 100, 7]), 130).is_empty(),
+        "expired"
+    );
+    assert_eq!(pm.split_tunnel.telemetry.bypassed_packets, 1);
+}
+
+/// #563: app rules go to the kernel policy first; a policy that does not
+/// go in leaves the split state as it was. In include mode with an app
+/// rule, an unlisted destination that reaches the TUN is the app's (only
+/// its marked traffic and listed routes go there), so it is tunnelled.
+#[test]
+fn split_app_rules_apply_all_or_nothing() {
+    use crate::split::apps::fake::FakeOps;
+    let (mut pm, _tag, _ep) = pm_with_established_peer([1u8; 32], [2u8; 32], 100);
+    let ops = FakeOps::default();
+    ops.0
+        .lock()
+        .unwrap()
+        .cgroups
+        .insert("system.slice/a.service".into(), 7);
+    ops.0
+        .lock()
+        .unwrap()
+        .units
+        .insert("a.service".into(), "system.slice/a.service".into());
+    pm.split_runtime.app_ops = Some(Box::new(ops.clone()));
+
+    let e = pm
+        .set_split_tunnel_config(Some(true), None, None, None, Some(vec!["firefox".into()]))
+        .unwrap_err();
+    assert!(e.contains("not by process name"), "{e}");
+    assert!(!pm.split_tunnel.enabled);
+
+    if !cfg!(target_os = "linux") {
+        let e = pm
+            .set_split_tunnel_config(Some(true), None, None, None, Some(vec!["a.service".into()]))
+            .unwrap_err();
+        assert!(e.contains("need Linux"), "{e}");
+        return;
+    }
+    ops.0.lock().unwrap().fail = Some("nft");
+    let e = pm
+        .set_split_tunnel_config(
+            Some(true),
+            Some(crate::control::SplitMode::Include),
+            Some(vec!["10.0.0.0/8".into()]),
+            None,
+            Some(vec!["a.service".into()]),
+        )
+        .unwrap_err();
+    assert!(e.contains("nft"), "{e}");
+    assert!(!pm.split_tunnel.enabled && pm.split_tunnel.apps.is_empty());
+    assert!(
+        pm.split_tunnel.cidrs.is_empty(),
+        "nothing in the request applied"
+    );
+    assert!(ops.0.lock().unwrap().nft_marks.is_none());
+
+    ops.0.lock().unwrap().fail = None;
+    pm.set_split_tunnel_config(
+        Some(true),
+        Some(crate::control::SplitMode::Include),
+        Some(vec!["10.0.0.0/8".into()]),
+        None,
+        Some(vec!["a.service".into()]),
+    )
+    .unwrap();
+    assert_eq!(ops.0.lock().unwrap().nft_marks, Some(vec![7]));
+    assert!(
+        !pm.on_tun(&ipv4_to([192, 0, 2, 9]), 110).is_empty(),
+        "the app's"
+    );
+    assert_eq!(pm.split_tunnel.telemetry.bypassed_packets, 0);
+
+    // Turning split off takes the policy out.
+    pm.set_split_tunnel_config(Some(false), None, None, None, None)
+        .unwrap();
+    assert!(ops.0.lock().unwrap().nft_marks.is_none());
+}

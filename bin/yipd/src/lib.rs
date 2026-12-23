@@ -31,6 +31,7 @@ mod relay_client;
 mod relay_set;
 mod rendezvous;
 pub mod sharding;
+pub mod split;
 pub mod ticket;
 mod tls;
 pub mod tunnel;

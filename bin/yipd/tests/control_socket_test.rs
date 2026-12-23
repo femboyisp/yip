@@ -254,7 +254,7 @@ fn control_socket_tick_integration() {
     // 14. Reconfigure split tunnel via set_split_tunnel (#184)
     writer
         .write_all(
-            b"{\"cmd\":\"set_split_tunnel\",\"enabled\":true,\"mode\":\"exclude\",\"cidrs\":[\"10.0.0.0/8\",\"192.168.0.0/16\"],\"domains\":[\"local\",\"corp\"]}\n",
+            b"{\"cmd\":\"set_split_tunnel\",\"enabled\":true,\"mode\":\"exclude\",\"cidrs\":[\"10.0.0.0/8\",\"192.168.0.0/16\"]}\n",
         )
         .unwrap();
     writer.flush().unwrap();
@@ -286,7 +286,7 @@ fn control_socket_tick_integration() {
     assert!(line.contains("\"enabled\":true"));
     assert!(line.contains("\"mode\":\"exclude\""));
     assert!(line.contains("\"cidrs\":[\"10.0.0.0/8\",\"192.168.0.0/16\"]"));
-    assert!(line.contains("\"domains\":[\"local\",\"corp\"]"));
+    assert!(line.contains("\"domains\":[]"));
     assert!(pm.split_tunnel.enabled);
     assert_eq!(pm.split_tunnel.cidrs.len(), 2);
 

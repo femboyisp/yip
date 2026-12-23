@@ -364,6 +364,7 @@ pub fn run(mut config: Config) -> io::Result<()> {
     }
     manager.set_configured_secondary(config.rendezvous_secondary.clone());
     configure_manager(&mut manager, &config, true);
+    crate::split::apps::remove_stale();
     // `reload` compares the configured port; status, heartbeat, self-cert
     // addresses, and the own-address check use the bound one (#467, #474).
     manager.set_listen_addr(configured_listen);
@@ -669,6 +670,8 @@ pub(crate) fn build_membership(config: &Config) -> Option<crate::membership::Mem
 /// skip sharded nodes). `owns_membership` is true for the manager holding
 /// the membership directory (shard 0): only it renews the certificate.
 pub(crate) fn configure_manager(manager: &mut PeerManager, config: &Config, owns_membership: bool) {
+    // The app policy (#563) routes marked traffic to this device.
+    manager.split_runtime.device = Some(config.device.clone());
     // Enable anti-DPI obfuscation (3a) when the network `obf_psk` is configured.
     // `None` leaves the manager on the byte-identical 2a/2b/2c plaintext path.
     manager.set_obf_psk(config.obf_psk);

@@ -1003,8 +1003,8 @@ the roles; reordering the entries or naming a group by its gid is not a
 change. A command above the caller's role, and a connection
 with no role at all, gets a `forbidden` error. Whatever the role, only root
 and the daemon's user may name files for the daemon to open (`reload` with a
-`path`, split-tunnel `apps` given as paths), since it opens them with its own
-rights.
+`path`, split-tunnel `apps` given as `cgroup:<path>`), since it opens them
+with its own rights.
 
 Who can open the socket at all is set by its file permissions: when the `yip`
 group exists the socket is `0660` and owned by it, otherwise `0600`, and
@@ -1053,7 +1053,8 @@ From version 1, changes are additive: new commands, new optional request
 fields, new response fields. Ignore fields you don't know. No request field
 names a filesystem path or a command line: version 1 refuses `reload`'s
 `path` (the daemon re-reads its own config) and split-tunnel `apps` that look
-like paths. Version 0 still accepts `reload`'s `path`, with a warning in the
+like executable paths (a `cgroup:<path>` app is allowed, for root and the
+daemon's user). Version 0 still accepts `reload`'s `path`, with a warning in the
 daemon's log; that goes away in a later release.
 
 **Telemetry.** Instead of polling, a version-1 client can subscribe:
@@ -1093,6 +1094,65 @@ the protocol debuggable with `socat`, lets clients in any language use their
 stock JSON library, and lets fields be added without breaking anyone.
 
 ---
+
+### Split-tunnel domain and app rules (#563)
+
+`yipctl split set` takes `--cidrs`, `--domains` and `--apps`. In `exclude`
+mode the listed traffic stays out of the tunnel; in `include` mode only the
+listed traffic goes in. When yipd cannot enforce a rule, that traffic is
+**blocked**, in either mode: it never takes the other path. A `split set`
+whose policy does not go in changes nothing.
+
+**Apps (Linux only).** An app is the cgroup v2 it runs in, never a process
+name:
+
+- `foo.service`, `foo.scope`, `foo.slice`: a systemd unit (its cgroup comes
+  from `systemctl show -p ControlGroup`);
+- `cgroup:<path>`: a cgroup relative to `/sys/fs/cgroup`, for example
+  `cgroup:user.slice/user-1000.slice/user@1000.service/app.slice/app-firefox.scope`.
+  `..`, `.`, empty parts and a leading `/` are refused; only root and the
+  daemon's user may set one.
+
+yipd marks the app's packets with nftables (table `inet yip_split`, mark
+`0x05970000/0x0fff0000`) and routes them with `ip rule` priority 5970
+(`lookup 5970`) and 5971 (`unreachable`). Table 5970 holds `default dev
+<tun>` in include mode, and a copy of `main`'s non-tunnel routes in exclude
+mode (refreshed every 5 s). The `unreachable` rule is the fail-closed end: a
+marked packet with no route there is refused, never left to `main`. Marked
+packets are masqueraded (their source address was picked before the
+reroute) and yipd sets `net.ipv4.conf.all.src_valid_mark=1` so replies pass
+a strict reverse-path check.
+
+Limits:
+- nft binds a cgroup when the rule loads. yipd checks every 500 ms and
+  reloads when a cgroup is recreated (a unit restart) or appears. Until then,
+  at most 500 ms, the new cgroup's sockets are not marked.
+- An app's DNS often goes through another cgroup (`systemd-resolved`), so
+  its lookups follow that cgroup's path.
+- One yipd per host can use app rules (the mark, table and priorities are
+  fixed).
+- Split rules are runtime-only. A clean `split set --disable` takes the
+  policy out; a yipd that did not exit cleanly leaves it until the next
+  start. Meanwhile include-mode apps are blocked (their tunnel is gone),
+  and exclude-mode apps use the underlay.
+- Off Linux, without cgroup v2 at `/sys/fs/cgroup`, or without `nft`,
+  `--apps` is refused with the reason.
+
+**Domains.** A rule `example.com` matches that name and every name under
+it. yipd records the `A`/`AAAA` addresses (following CNAMEs) that its DNS
+resolver returns for a matching *queried* name, for the record's TTL
+(clamped to 30 s - 1 h, and the TTL in the reply lowered to match) plus 2
+min of grace, at most 4096 addresses. An answer that cannot be recorded
+(table full, more than 32 addresses, a loopback, link-local, mesh or
+underlay address, a route that would not go in) is replaced with SERVFAIL.
+In exclude mode a recorded address that still reaches the tunnel is
+dropped. Domain rules need yipd's DNS stub in the resolution path (#510);
+until it runs, `--domains` is refused.
+
+Traffic to an address learned outside yipd's resolver is not matched:
+DoH/DoT in the browser, a hard-coded resolver, `/etc/hosts`, an address
+cached from before the rule. Point clients at yipd's resolver and turn off
+the browser's own DoH.
 
 ## 5. `yip-ca` Command-Line Reference
 

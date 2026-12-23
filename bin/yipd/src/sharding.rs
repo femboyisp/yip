@@ -1155,6 +1155,9 @@ fn create_peer_manager(
     manager.set_has_membership(has_membership);
     // Shard 0 holds the membership, so it alone renews the certificate.
     crate::tunnel::configure_manager(&mut manager, config, shard_id == 0);
+    if shard_id == 0 {
+        crate::split::apps::remove_stale();
+    }
     Ok(manager)
 }
 
