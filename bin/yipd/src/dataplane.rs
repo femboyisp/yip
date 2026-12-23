@@ -134,6 +134,19 @@ struct PeerCapabilities {
 /// Whether new sessions offer RLNC-v1 to their peer (`fec_codec = rlnc`).
 static RLNC_OFFERED: AtomicBool = AtomicBool::new(false);
 
+/// RLNC repairs this process sent, and packets RLNC repairs recovered here
+/// (opened), over every session (#570): `yip_rlnc_*` in the metrics.
+static RLNC_REPAIRS_SENT: AtomicU64 = AtomicU64::new(0);
+static RLNC_RECOVERED: AtomicU64 = AtomicU64::new(0);
+
+/// RLNC repairs sent and packets recovered by them, by this process.
+pub fn rlnc_totals() -> (u64, u64) {
+    (
+        RLNC_REPAIRS_SENT.load(Ordering::Relaxed),
+        RLNC_RECOVERED.load(Ordering::Relaxed),
+    )
+}
+
 /// Have sessions created from now on offer RLNC-v1 to their peer, or not
 /// (#570). Set once at startup from `fec_codec`; off by default.
 pub fn set_rlnc_offered(offered: bool) {
@@ -664,6 +677,9 @@ pub struct DataPlane {
     rlnc_scratch: Vec<u8>,
     /// The ciphertext a one-symbol copy delivered, for the receive ring.
     rlnc_copy_ct: Vec<u8>,
+    /// The newest counter opened here (data or control, any path): what
+    /// `replay_latest` says, without locking every replay class.
+    rx_newest: u64,
     /// See [`FallbackCipher`].
     fallback_cipher: FallbackCipher,
     /// Counter of a control packet opened here that other shards need.
@@ -1167,6 +1183,7 @@ impl DataPlane {
             rlnc_seed: 0,
             rlnc_scratch: Vec::new(),
             rlnc_copy_ct: Vec::new(),
+            rx_newest: 0,
             fallback_cipher: None,
             opened_control: None,
             created_ms: None,
@@ -1698,10 +1715,11 @@ impl DataPlane {
 
     /// Note how a packet that reached the AEAD went: one that opened starts
     /// the failure count again.
-    fn record_open(&mut self, opened: &Opened) {
+    fn record_open(&mut self, counter: u64, opened: &Opened) {
         self.last_open = match opened {
             Opened::Current | Opened::Stepped(_) => {
                 self.open_failures.opened();
+                self.rx_newest = self.rx_newest.max(counter);
                 Some(true)
             }
             Opened::Failed => Some(false),
@@ -1935,7 +1953,7 @@ impl DataPlane {
         let (mut ct, class, oid, is_plaintext) = self
             .retx
             .get_with_kind(counter, now_ms)
-            .map(|(b, cls, oid, is_pt)| (b.to_vec(), cls, oid, is_pt))?;
+            .map(|(b, cls, oid, is_pt)| (rlnc_glue::copy_with_tag_room(b), cls, oid, is_pt))?;
         if !is_plaintext {
             return Some((ct, class, oid));
         }
@@ -1963,7 +1981,9 @@ impl DataPlane {
             buf.zeroize();
             return false;
         };
-        buf.resize(pt_len + 16, 0);
+        // Grown here, the old buffer would be freed holding the plaintext.
+        rlnc_glue::reserve_tag_zeroizing(buf);
+        buf.resize(rlnc_glue::ct_len(pt_len, false), 0);
         let Ok(ct_len) = cipher.seal_in_place(wire_counter, buf, pt_len) else {
             buf.zeroize();
             return false;
@@ -2028,8 +2048,8 @@ impl DataPlane {
     /// Only packets no longer than this one are members, so the repair, as
     /// long as its longest member, costs the bytes of the copy it replaces: a
     /// small packet is never padded up to a full-size one. Longer packets are
-    /// covered by their own repairs, whose windows take this one in. Every
-    /// member must be owed a copy of its own, else the copy stays a copy.
+    /// covered by their own repairs, whose windows take this one in. Only
+    /// packets owed a copy of their own are members.
     fn emit_rlnc_repair(&mut self, counter: u64, now_ms: u64) -> bool {
         use yip_transport::rlnc_window::{
             encode_repair, plan_window, source_meta, RepairHeader, MAX_WINDOW,
@@ -2049,18 +2069,14 @@ impl DataPlane {
         let mut members = [0u64; MAX_WINDOW];
         let ring = &self.rlnc_tx;
         let (newest, mask, n) = plan_window(counter, stride, &mut members, |c| {
-            ring.get(c).is_some_and(|e| e.ct_len() <= limit)
+            // One repair does not recover two losses: a member must be owed
+            // a repair of its own, so the window holds as many repairs as
+            // members, as the RS copies would. A packet owed none
+            // (copies below one per packet, as an ARQ class spends them) is
+            // left out, and left to ARQ as under RS.
+            ring.get(c).is_some_and(|e| e.copied && e.ct_len() <= limit)
         });
-        // One repair does not recover two losses: it stands in for a copy
-        // only where every member is owed a repair of its own. Where some
-        // are not (copies below one per packet, as an ARQ class spends them,
-        // or fewer than the losses), the packet keeps its plain copy, which
-        // recovers it alone.
-        if !rlnc_glue::worth_coding(n)
-            || !members[..n]
-                .iter()
-                .all(|&m| ring.get(m).is_some_and(|e| e.copied))
-        {
+        if !rlnc_glue::worth_coding(n) {
             return false;
         }
         let seed = self.rlnc_seed;
@@ -2117,6 +2133,7 @@ impl DataPlane {
             df_clear: false,
         });
         self.transport.note_rlnc_repair();
+        RLNC_REPAIRS_SENT.fetch_add(1, Ordering::Relaxed);
         true
     }
 
@@ -2505,7 +2522,7 @@ impl DataPlane {
         if !self.session.try_commit_replay(counter) {
             return Outcome::None;
         }
-        self.record_open(&Opened::Current);
+        self.record_open(counter, &Opened::Current);
         self.detector.on_seen(counter, now_ms);
         self.detector.on_delivered(counter);
         // Kept as plaintext for RLNC, sealed again if a repair needs it
@@ -2603,11 +2620,7 @@ impl DataPlane {
         // The peer is sending repairs: keep what arrives, so the next ones
         // can be used. Not for a malformed repair, nor an old one replayed.
         if !matches!(outcome, RepairOutcome::Malformed)
-            && rlnc_glue::repair_is_recent(
-                newest,
-                self.session.replay_latest(),
-                u64::from(header.stride()),
-            )
+            && rlnc_glue::repair_is_recent(newest, self.rx_newest, u64::from(header.stride()))
         {
             self.rlnc_rx.mark_active(now_ms);
         }
@@ -2649,7 +2662,7 @@ impl DataPlane {
         if !self.transport.rlnc_decoder().is_waiting_on(counter) {
             return false;
         }
-        let mut ct = bytes.to_vec();
+        let mut ct = rlnc_glue::copy_with_tag_room(bytes);
         if !sealed && !self.seal_received_plaintext(counter, phase, step, &mut ct) {
             return false;
         }
@@ -2680,7 +2693,8 @@ impl DataPlane {
             }
             if opened.is_ok() {
                 self.transport.note_rlnc_recovered();
-                self.record_open(&Opened::Current);
+                RLNC_RECOVERED.fetch_add(1, Ordering::Relaxed);
+                self.record_open(r.counter, &Opened::Current);
                 // A repaired loss, never reordering, however late (#522).
                 self.detector.on_seen_repair(r.counter, now_ms);
                 self.detector.on_delivered(r.counter);
@@ -2713,6 +2727,8 @@ impl DataPlane {
             return false;
         }
         let pt_len = buf.len();
+        // Grown here, the old buffer would be freed holding the plaintext.
+        rlnc_glue::reserve_tag_zeroizing(buf);
         buf.resize(rlnc_glue::ct_len(pt_len, false), 0);
         let nonce = rlnc_glue::with_phase(counter, phase);
         match self.recv_cipher.seal_in_place(nonce, buf, pt_len) {
@@ -2962,7 +2978,7 @@ impl DataPlane {
                     }
                     Err(_) => Opened::No,
                 };
-                self.record_open(&opened);
+                self.record_open(counter, &opened);
                 match opened {
                     Opened::No | Opened::Failed => {
                         self.counters
@@ -3046,7 +3062,7 @@ impl DataPlane {
                         }),
                     Err(_) => Opened::No,
                 };
-                self.record_open(&opened);
+                self.record_open(counter, &opened);
                 match opened {
                     Opened::No | Opened::Failed => {
                         self.counters
@@ -3305,7 +3321,8 @@ impl DataPlane {
                     // A copy still on the line is about to answer this NACK.
                     if rlnc_glue::pending_copy_answers_nack(
                         self.copy_line.is_pending(missing_counter),
-                        rlnc_copies && self.rlnc_tx.get(missing_counter).is_some(),
+                        self.copy_line.is_retransmit_pending(missing_counter),
+                        rlnc_copies && self.rlnc_tx.get(missing_counter).is_some_and(|e| e.copied),
                     ) {
                         continue;
                     }
@@ -5697,6 +5714,12 @@ mod tests {
         assert_eq!(feed_report(&mut a, &mut b, 0, vec![0], 0), 0, "not kept");
         a.rlnc_tx.mark_active(0);
         let _ = a.rlnc_tx.keep(0, false, 1, &[0xA5; 1000], true, 0);
+        assert_eq!(
+            feed_report(&mut a, &mut b, 0, vec![0], 0),
+            0,
+            "kept, owed no copy"
+        );
+        a.rlnc_tx.get_mut(0).expect("kept").copied = true;
         a.caps.rlnc = false;
         assert_eq!(
             feed_report(&mut a, &mut b, 0, vec![0], 0),
@@ -5710,6 +5733,21 @@ mod tests {
             1,
             "RLNC: answered"
         );
+    }
+
+    /// #570: a retransmission's copy is always a plain copy: it holds the
+    /// NACK back even with RLNC in use.
+    #[test]
+    fn a_pending_retransmission_copy_holds_a_nack_back_with_rlnc() {
+        let (mut a, mut b) = dataplane_pair(TunnelMode::L3Tun, false);
+        stock_retx(&mut a, 1, 0);
+        a.rlnc_offered = true;
+        a.caps.rlnc = true;
+        a.rlnc_tx.mark_active(0);
+        let _ = a.rlnc_tx.keep(0, false, 1, &[0xA5; 1000], true, 0);
+        a.rlnc_tx.get_mut(0).expect("kept").copied = true;
+        let _ = a.copy_line.schedule(0, 1, true, 0);
+        assert_eq!(feed_report(&mut a, &mut b, 0, vec![0], 0), 0);
     }
 
     /// #522: a one-symbol packet's copy waits on the copy line for

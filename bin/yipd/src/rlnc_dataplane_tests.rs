@@ -374,11 +374,15 @@ fn under_burst_loss_rlnc_leaves_no_more_losses_than_rs() {
     for seed in [3, 5, 8] {
         let loss = Loss {
             seed,
-            pct: 10,
+            pct: 15,
             burst: true,
         };
         let ((rlnc, rlnc_missing), (_, rs_missing)) = compare(400, 1.0, false, loss);
         assert!(rlnc.rlnc_repairs > 0, "RLNC repairs went out ({loss:?})");
+        assert!(
+            rs_missing > 0,
+            "RS left no loss: the run proves nothing ({loss:?})"
+        );
         assert!(
             rlnc_missing <= rs_missing,
             "{loss:?}: RLNC left {rlnc_missing} lost, RS {rs_missing}"
@@ -387,22 +391,21 @@ fn under_burst_loss_rlnc_leaves_no_more_losses_than_rs() {
 }
 
 /// `Bulk` copies at a ratio below one go to some packets only: a repair
-/// over packets not owed copies of their own would leave its packet
-/// unprotected when a second member is lost too, so those copies stay
-/// plain copies. RLNC must leave no more packets lost than RS.
+/// codes only packets owed copies of their own (a packet owed none is left
+/// to ARQ, as under RS), so each window holds as many repairs as members.
+/// RLNC must leave no more packets lost than RS, in the same repair
+/// datagrams and bytes.
 #[test]
-fn bulk_copies_below_one_per_packet_stay_plain_copies() {
+fn bulk_copies_below_one_per_packet_code_only_copied_packets() {
     for (ratio, pct, burst, seed) in [(0.25, 5, false, 1), (0.5, 10, true, 2), (0.25, 10, true, 9)]
     {
         let loss = Loss { seed, pct, burst };
         let ((rlnc, rlnc_missing), (rs, rs_missing)) = compare(400, ratio, true, loss);
         assert!(rs.rs_copies > 0, "copies went out ({loss:?})");
-        assert!(
-            (rlnc.rlnc_repairs as usize) * 10 <= rlnc.rs_copies,
-            "{ratio} {loss:?}: {} RLNC repairs, {} copies",
-            rlnc.rlnc_repairs,
-            rlnc.rs_copies
-        );
+        assert!(rlnc.rlnc_repairs > 0, "RLNC repairs went out ({loss:?})");
+        assert_eq!(rlnc.rlnc_repairs as usize + rlnc.rs_copies, rs.rs_copies);
+        assert_eq!(rlnc.extra_bytes, rs.extra_bytes);
+        assert!(rs_missing > 0, "RS left no loss: the run proves nothing");
         assert!(
             rlnc_missing <= rs_missing,
             "{ratio} {loss:?}: RLNC left {rlnc_missing} lost, RS {rs_missing}"
@@ -771,6 +774,10 @@ fn an_rlnc_recovery_does_not_widen_the_reordering_grace() {
     }
     assert!(got.contains(&3), "a repair recovered the loss");
     assert!(b.transport.fec_recovered_count() > 0);
+    // The process totals the metrics show moved too (other tests may add).
+    let (sent, recovered) = rlnc_totals();
+    assert!(sent >= a.transport.rlnc_repairs_built() && sent > 0);
+    assert!(recovered > 0);
     assert_eq!(b.detector.grace_ms(), base);
 }
 
@@ -844,4 +851,51 @@ fn a_packet_an_rs_copy_delivers_is_kept() {
     }
     assert!(got.contains(&3), "its copy delivered it");
     assert!(b.rlnc_rx.get(lost).is_some());
+}
+
+/// The newest counter opened (what a repair's recency is judged by, without
+/// locking the replay classes) follows every receive path: control, data
+/// opened here, a member an RLNC repair recovers, and a packet a pipeline
+/// worker opened.
+#[test]
+fn the_newest_counter_opened_follows_every_receive_path() {
+    let (mut a, mut b) = pair(true, true);
+    // The exchange was control and data packets.
+    assert!(b.rx_newest > 0);
+    assert_eq!(b.rx_newest, b.session.replay_latest());
+    let (sent, repairs) = capture(&mut a, 24, 1_000);
+    let last = sent.last().expect("sent").counter;
+    for p in &sent[..23] {
+        let _ = b.on_udp_datagram(&p.dg.bytes, 1_010);
+    }
+    assert_eq!(b.rx_newest, sent[22].counter, "data opened here");
+    // The last packet is lost; a repair over it recovers it.
+    let mut got = BTreeSet::new();
+    for dg in &repairs {
+        got.extend(
+            delivered(b.on_udp_datagram(&dg.bytes, 1_020))
+                .iter()
+                .map(|p| packet_id(p)),
+        );
+    }
+    assert!(got.contains(&24), "recovered");
+    assert_eq!(b.rx_newest, last, "recovered");
+    assert_eq!(b.rx_newest, b.session.replay_latest());
+    // Control: a report from `a`, sealed under the next counter.
+    let frame = ControlFrame::Feedback(yip_transport::LossReport {
+        delivered_count: 0,
+        high_counter: 0,
+        missing: Vec::new(),
+    });
+    let sealed = a.session.seal(&frame.encode()).expect("sealed");
+    assert!(sealed.counter > last);
+    let mut dg = vec![PacketType::Control as u8];
+    dg.extend_from_slice(&a.session.wire_counter(sealed.counter).to_be_bytes());
+    dg.extend_from_slice(&sealed.ciphertext);
+    let _ = b.on_udp_datagram(&dg, 1_040);
+    assert_eq!(b.rx_newest, sealed.counter, "control opened here");
+    let worker = sealed.counter + 5;
+    let p = packet(99, 300);
+    let _ = b.on_preopened_single_symbol(worker, false, FlowClass::Default, &p, 1_050);
+    assert_eq!(b.rx_newest, worker, "worker-opened");
 }

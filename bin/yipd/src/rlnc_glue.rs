@@ -102,10 +102,31 @@ pub(crate) fn is_one_symbol_copy(data_len: usize, object_size: u32) -> bool {
 }
 
 /// Whether a copy of a packet the peer reports lost answers the report:
-/// one is `pending` on the copy line and cannot go out as an RLNC repair
-/// (`may_code`), which would not promise the packet.
-pub(crate) fn pending_copy_answers_nack(pending: bool, may_code: bool) -> bool {
-    pending && !may_code
+/// one is `pending` on the copy line and goes out as a plain copy, being a
+/// `retransmit` copy or one of a packet that cannot be coded (`may_code`:
+/// RLNC in use and the packet kept and owed a copy of its own). An RLNC
+/// repair would not promise the packet.
+pub(crate) fn pending_copy_answers_nack(pending: bool, retransmit: bool, may_code: bool) -> bool {
+    pending && (retransmit || !may_code)
+}
+
+/// A copy of `bytes` with room for the AEAD tag already reserved, so
+/// sealing it in place never reallocates (which would free a buffer still
+/// holding plaintext).
+pub(crate) fn copy_with_tag_room(bytes: &[u8]) -> Vec<u8> {
+    let mut v = Vec::with_capacity(bytes.len() + TAG_LEN);
+    v.extend_from_slice(bytes);
+    v
+}
+
+/// Make room in `buf` for the AEAD tag: if it must grow, move its bytes to
+/// a new buffer and wipe the old one, so no freed memory keeps them.
+pub(crate) fn reserve_tag_zeroizing(buf: &mut Vec<u8>) {
+    if buf.capacity() < buf.len() + TAG_LEN {
+        let grown = copy_with_tag_room(buf);
+        buf.zeroize();
+        *buf = grown;
+    }
 }
 
 /// Whether a loss report with `missing` entries wakes the receive ring: the
@@ -349,8 +370,25 @@ mod tests {
         assert!(!fits_one_symbol(MAX_CODED_LEN + 1, 4000));
         assert!(!worth_coding(1) && worth_coding(2));
         assert!(is_current_phase(false, 4) && is_current_phase(true, 5));
-        assert!(pending_copy_answers_nack(true, false));
-        assert!(!pending_copy_answers_nack(true, true) && !pending_copy_answers_nack(false, false));
+        let c = copy_with_tag_room(&[1, 2, 3]);
+        assert_eq!(
+            (c.as_slice(), c.capacity() >= 3 + TAG_LEN),
+            (&[1u8, 2, 3][..], true)
+        );
+        let mut tight = Vec::with_capacity(3);
+        tight.extend_from_slice(&[4, 5, 6]);
+        reserve_tag_zeroizing(&mut tight);
+        assert_eq!(tight, [4, 5, 6]);
+        assert!(tight.capacity() >= 3 + TAG_LEN);
+        let roomy_ptr = c.as_ptr();
+        let mut roomy = c;
+        reserve_tag_zeroizing(&mut roomy);
+        assert_eq!(roomy.as_ptr(), roomy_ptr, "room already there: kept");
+        assert_eq!(roomy, [1, 2, 3]);
+        assert!(pending_copy_answers_nack(true, false, false));
+        assert!(pending_copy_answers_nack(true, true, true));
+        assert!(!pending_copy_answers_nack(true, false, true));
+        assert!(!pending_copy_answers_nack(false, true, false));
         assert!(is_one_symbol_copy(300, 300) && is_one_symbol_copy(301, 300));
         assert!(!is_one_symbol_copy(299, 300) && !is_one_symbol_copy(0, 0));
         let span = RING_CAP as u64 * 2;
