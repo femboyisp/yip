@@ -29,13 +29,17 @@ fuzz_target!(|data: &[u8]| {
         let mut cursor = rest;
         let mut now_ms: u64 = 0;
         let mut steps = 0usize;
-        while cursor.len() >= 13 && steps < 32 {
+        while cursor.len() >= 14 && steps < 32 {
             let object_key = u64::from(u16::from_be_bytes([cursor[0], cursor[1]]));
             let object_id = u16::from_be_bytes([cursor[2], cursor[3]]);
             let object_size = u32::from_be_bytes([cursor[4], cursor[5], cursor[6], cursor[7]]);
             let payload_id = [cursor[8], cursor[9], cursor[10], cursor[11]];
-            let chunk_len = usize::from(cursor[12]);
-            cursor = &cursor[13..];
+            // A u16 modulo `symbol_size + 1` reaches every shard length up to a
+            // full symbol, so 1200-byte multi-shard objects decode (a u8 length
+            // capped shards at 255 bytes).
+            let chunk_len = usize::from(u16::from_be_bytes([cursor[12], cursor[13]]))
+                % (usize::from(symbol_size) + 1);
+            cursor = &cursor[14..];
 
             let take = chunk_len.min(cursor.len());
             let shard_data = cursor[..take].to_vec();

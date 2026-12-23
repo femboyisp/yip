@@ -20,7 +20,9 @@ cargo-anneal setup
 ./verify/anneal/run-anneal.sh
 ```
 
-CI runs `./verify/anneal/run-anneal.sh` with `bubblewrap` (`linux_bwrap` ExecSeal Tier 1 sandbox) via `.github/workflows/anneal.yml`.
+CI runs `./verify/anneal/run-anneal.sh` via `.github/workflows/anneal.yml`. On GitHub's `ubuntu-24.04` runners `cargo-anneal` elaborates in the `linux_landlock_seccomp` sandbox, and the script fails any receipt that reports a different `elaboration_sandbox`. Set `ANNEAL_EXPECTED_SANDBOX` to the value your machine reports (e.g. `linux_bwrap`) to run it locally.
+
+The script verifies every directory here that has a `request.json`, so a new unit runs without being listed anywhere.
 
 ## Targets from #490 that cargo-anneal cannot verify yet
 
@@ -42,5 +44,5 @@ them as unmodified source:
 
 To bring one of these under Anneal, move the pure function into a module that
 imports nothing outside `core`/`std`, like `gf256.rs` and `pmtu.rs`. Then add a
-unit directory, list it in `UNITS` in `run-anneal.sh`, and add its source file
-to the `paths:` filters in `.github/workflows/anneal.yml`.
+unit directory with a `request.json` (`run-anneal.sh` finds it), and add its
+source file to the `paths:` filters in `.github/workflows/anneal.yml`.
