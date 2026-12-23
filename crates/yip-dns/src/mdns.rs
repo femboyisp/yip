@@ -2770,6 +2770,15 @@ mod tests {
             )),
             "cf5b16a778af8380036ce59e7b0492370b249b11e8f07a51afac45037afee9d1"
         );
+        // 55-byte (zero_pad == 0) and 63-byte (padded.len() % 64 == 0) padding boundaries.
+        assert_eq!(
+            hex(sha256(&[b'a'; 55])),
+            "9f4390f8d30c2dd92ec9f095b65e2b9ae9b0a925a5258e241c9f1e910f734318"
+        );
+        assert_eq!(
+            hex(sha256(&[b'a'; 63])),
+            "7d3e74a05d7db15bce4ad9ec0658ea98e3f06eeecf16b4c6fff2da457ddc2f34"
+        );
     }
 
     #[test]

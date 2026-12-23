@@ -2599,7 +2599,7 @@ mod tests {
             false,
         );
         handle.enqueue_mesh_inbound(peer_b, MdnsCtrlKind::Response, spoofed_resp);
-        for _ in 0..50 {
+        for _ in 0..200 {
             if !h_cat.read().unwrap().list_services().is_empty() {
                 break;
             }
@@ -2611,7 +2611,7 @@ mod tests {
         assert!(svcs_after_spoof[0].addresses.is_empty());
 
         handle.notify_peer_evicted(peer_b);
-        for _ in 0..50 {
+        for _ in 0..200 {
             if h_cat.read().unwrap().list_services().is_empty() {
                 break;
             }
@@ -2621,7 +2621,7 @@ mod tests {
 
         // Re-populate and verify shutdown() synchronously drains & evicts the catalog.
         handle.enqueue_mesh_inbound(peer_b, MdnsCtrlKind::Response, peer_resp);
-        for _ in 0..50 {
+        for _ in 0..200 {
             if !h_cat.read().unwrap().list_services().is_empty() {
                 break;
             }

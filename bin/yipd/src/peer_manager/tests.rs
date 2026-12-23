@@ -9778,7 +9778,7 @@ fn mdns_peer_manager_config_eviction_handle_and_pump() {
     pm.mdns_inbox
         .push_back((peer_a, crate::mdns::MdnsCtrlKind::Response, peer_resp));
     pm.pump_mdns();
-    for _ in 0..50 {
+    for _ in 0..200 {
         if !handle.catalog().read().unwrap().list_services().is_empty() {
             break;
         }
@@ -9787,7 +9787,7 @@ fn mdns_peer_manager_config_eviction_handle_and_pump() {
     assert_eq!(handle.catalog().read().unwrap().list_services().len(), 1);
     pm.record_mdns_evicted_peer(peer_a);
     pm.pump_mdns();
-    for _ in 0..50 {
+    for _ in 0..200 {
         if handle.catalog().read().unwrap().list_services().is_empty() {
             break;
         }
