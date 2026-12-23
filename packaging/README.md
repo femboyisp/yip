@@ -23,8 +23,9 @@ without a tag build and test everything but publish nothing.
 
 ## Owner setup
 
-The repositories and images exist only from the first release made after
-these steps. Do them in this order: a secret added to an environment that
+The repositories exist only from the first release made after these steps.
+The images do not need the key: every `v*` tag push publishes them (GHCR
+packages still need step 6). Do them in this order: a secret added to an environment that
 does not exist yet creates that environment **unprotected**, and
 `packaging-release` does not exist today.
 
@@ -119,7 +120,18 @@ it before `SHA256SUMS` is written. Any failed job before a publishing job
 stops it. `oci-publish` accepts a skipped `sign-repos` or `publish-repos`
 only for a known reason (a pre-release, or `sign-repos` succeeding without a
 key); `check-release-gates.py` fails each dependency of each publishing job
-in turn to prove it. GitHub keeps one waiting job per group: a
+in turn, as failed and as cancelled, to prove it; it also rejects
+`continue-on-error` on any job a publishing job depends on, and checks that
+`sign-repos` keeps the `packaging-release` environment.
+
+`publish-release` does not depend on `sign-repos`, on purpose: the GitHub
+release (tarballs, packages, `SHA256SUMS`) does not use the repository key,
+so it goes out even if signing fails. Then `publish-repos` and `oci-publish`
+do not run, so the repositories and images stay on the previous release.
+Fix the cause and use "Re-run failed jobs": that re-runs `sign-repos` and
+the jobs after it, and `publish-release` (already done) is not repeated.
+
+GitHub keeps one waiting job per group: a
 third release run reaching it while one publishes and one waits cancels the
 waiting one, visibly; re-run it.
 

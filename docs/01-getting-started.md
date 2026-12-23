@@ -109,7 +109,7 @@ Anything still listed afterwards (a hard link, say) is not `yip-ctrl`'s to have:
 
 #### Signed APT and DNF repositories
 
-> **Not yet available.** The repositories, and the container images below, exist only from the first release made after the project's packaging key was set up (`packaging/README.md`, "Owner setup"). Until that release, <https://femboyisp.github.io/yip/> and `ghcr.io/femboyisp/*` have nothing to install: use the package files or `install.sh`.
+> **Not yet available.** The repositories exist only from the first release made after the project's packaging key was set up (`packaging/README.md`, "Owner setup"). Until that release, <https://femboyisp.github.io/yip/> has nothing to install: use the package files or `install.sh`.
 
 Each release is published to signed APT and DNF repositories at <https://femboyisp.github.io/yip/> (x86_64, aarch64 and armv7). They hold the highest release only: a backport (0.2.x after 0.3.0) or a pre-release (such as v0.3.0-rc1) does not replace them.
 
@@ -316,7 +316,7 @@ sudo cp example.config /etc/yip/yipd.conf.example
 
 ### Option D: Container / Docker Deployment
 
-> **Not yet available**: like the repositories above, the images exist only from the first release made after the packaging key was set up. Until then, build them from source (`docker build --target yipd .`).
+> **Not yet available**: the images exist only from the first release published by the current release workflow (v0.3.0, or a pre-release before it); they do not need the packaging key. Until then, build them from source (`docker build --target yipd .`).
 
 Each release publishes multi-arch images (linux/amd64, linux/arm64) to GHCR, built from the release's static binaries: `ghcr.io/femboyisp/yipd`, `ghcr.io/femboyisp/yip-rendezvous` and `ghcr.io/femboyisp/yip-ctrl`. Each is tagged `<version>`; `<major>.<minor>` follows the highest release of that line, and `latest` the highest release of all, so a backport never moves `latest`. A pre-release (such as `0.3.0-rc1`) gets its version tag only. They carry SBOM and SLSA provenance attestations and are signed with cosign (keyless, from the release workflow on a `v*` tag) before any tag points at them. Verify one with:
 
@@ -357,7 +357,7 @@ docker run -d --name yip-rendezvous -p 443:8443/udp \
 ```sh
 sudo install -d -m 0700 /etc/yip-ctrl-container
 openssl rand -hex 32 | sudo install -o 10001 -g 10001 -m 0400 /dev/stdin /etc/yip-ctrl-container/admin-token
-docker run -d --rm --name yip-ctrl -p 127.0.0.1:8080:8080 \
+docker run -d --restart unless-stopped --name yip-ctrl -p 127.0.0.1:8080:8080 \
   -v yip-ctrl:/var/lib/yip-ctrl \
   -v /etc/yip-ctrl-container/admin-token:/run/secrets/yip-ctrl-admin-token:ro \
   ghcr.io/femboyisp/yip-ctrl:latest

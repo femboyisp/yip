@@ -224,7 +224,9 @@ cat >"$out/index.html" <<HTML
 <p>Signing key: <a href="yip.asc">yip.asc</a> (<a href="yip.gpg">binary keyring</a>).</p>
 <h2>Debian, Ubuntu</h2>
 <p>Check the key's fingerprint first: see <a href="https://github.com/femboyisp/yip/blob/main/docs/01-getting-started.md#signed-apt-and-dnf-repositories">the getting-started guide</a>.</p>
-<pre>sudo curl -fsSLo /usr/share/keyrings/yip.gpg $base/yip.gpg
+<pre>curl -fsSLo yip.gpg $base/yip.gpg
+gpg --show-keys --with-fingerprint yip.gpg   # compare with the guide's fingerprint
+sudo install -m 0644 yip.gpg /usr/share/keyrings/yip.gpg
 sudo curl -fsSLo /etc/apt/sources.list.d/yip.sources $base/yip.sources
 sudo apt update &amp;&amp; sudo apt install yip yip-archive-keyring</pre>
 <h2>Fedora, RHEL</h2>

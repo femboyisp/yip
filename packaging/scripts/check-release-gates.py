@@ -110,12 +110,6 @@ EXPECT = {
         "oci-publish": True,
     },
     "tag push without a release key": {
-        "github.event_name": "push",
-        "github.ref": "refs/tags/v1.2.3",
-        "github.ref_name": "v1.2.3",
-        "inputs.tag": "",
-    },
-    "tag push without a release key": {
         "resolve": True,
         "build-release": True,
         "package-repos": True,
@@ -205,7 +199,7 @@ EXPECT = {
 STATUS = re.compile(r"\b(always|failure|cancelled|success)\(\)")
 
 
-def evaluate(expr, ctx, state, needs, outputs):
+def evaluate(expr, ctx, state, needs, outputs, run_cancelled=False):
     """Evaluates a job-level `if:` for the contexts in `ctx`; `state` maps
     each of the job's `needs` to 'success', 'failure' or 'skipped'."""
     expr = " ".join(str(expr).split())
@@ -243,7 +237,8 @@ def evaluate(expr, ctx, state, needs, outputs):
                 "_startsWith": lambda s, p: str(s).lower().startswith(str(p).lower()),
                 "_contains": lambda s, p: str(p).lower() in str(s).lower(),
                 "_always": lambda: True,
-                "_cancelled": lambda: False,
+                # A cancelled job means the run was cancelled.
+                "_cancelled": lambda: run_cancelled,
                 "_failure": lambda: any(v == "failure" for v in state.values()),
                 "_success": lambda: all(v == "success" for v in state.values()),
             },
@@ -251,9 +246,11 @@ def evaluate(expr, ctx, state, needs, outputs):
     )
 
 
-def runs(jobs, name, ctx, memo, failing=frozenset(), outputs=None):
-    """The job's result: 'success', 'failure' (it ran and is in `failing`)
-    or 'skipped'."""
+def runs(jobs, name, ctx, memo, failing=None, outputs=None):
+    """The job's result: 'success', 'skipped', or, for a job that ran and is
+    in `failing` ({job: 'failure' or 'cancelled'}), that result."""
+    failing = failing or {}
+    run_cancelled = "cancelled" in failing.values()
     if name in memo:
         return memo[name]
     job = jobs[name]
@@ -265,12 +262,12 @@ def runs(jobs, name, ctx, memo, failing=frozenset(), outputs=None):
     if cond is not None and STATUS.search(str(cond)):
         # A status function replaces the implicit success(): the job decides
         # on its needs' results itself.
-        ok = evaluate(cond, ctx, state, needs, outputs or {})
+        ok = evaluate(cond, ctx, state, needs, outputs or {}, run_cancelled)
     else:
         ok = all(v == "success" for v in state.values())
         if ok and cond is not None:
-            ok = evaluate(cond, ctx, state, needs, outputs or {})
-    result = ("failure" if name in failing else "success") if ok else "skipped"
+            ok = evaluate(cond, ctx, state, needs, outputs or {}, run_cancelled)
+    result = failing.get(name, "success") if ok else "skipped"
     memo[name] = result
     return result
 
@@ -287,15 +284,38 @@ def ancestors(jobs, name):
 
 # The jobs that publish: each must stop if any job it depends on, directly
 # or not, fails.
-PUBLISHING = ["publish-release", "publish-repos", "oci-publish"]
+PUBLISHING = ["sign-repos", "publish-release", "publish-repos", "oci-publish"]
+# The results a needed job may end with that must stop a publishing job.
+BAD_RESULTS = ["failure", "cancelled"]
+# sign-repos holds the release key only through this environment, whose
+# v* tag rule and reviewers guard it (packaging/README.md, Owner setup).
+SIGNING_ENVIRONMENT = {"sign-repos": "packaging-release"}
 # The scenarios in which to fail each of those jobs' dependencies in turn.
 FAILURE_SCENARIOS = ["tag push", "pre-release tag push", "dispatch from main with a tag"]
+
+
+def duplicate_keys():
+    """A repeated key in a dict literal here silently replaces the first."""
+    import ast
+
+    with open(__file__, encoding="utf-8") as f:
+        tree = ast.parse(f.read())
+    found = []
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Dict):
+            seen = set()
+            for key in node.keys:
+                if isinstance(key, ast.Constant):
+                    if key.value in seen:
+                        found.append(f"line {key.lineno}: duplicate key {key.value!r}")
+                    seen.add(key.value)
+    return found
 
 
 def main():
     with open(WORKFLOW, encoding="utf-8") as f:
         jobs = yaml.safe_load(f)["jobs"]
-    failures = []
+    failures = duplicate_keys()
     # Fail closed: only context names in SCENARIOS (a job name there would
     # be a silently ignored expectation), and an expectation for every job.
     for scenario, ctx in SCENARIOS.items():
@@ -337,14 +357,28 @@ def main():
             if not EXPECT[scenario][pub]:
                 continue
             for dep in sorted(ancestors(jobs, pub)):
-                memo = {}
                 if runs(jobs, dep, ctx, {}) != "success":
                     continue  # skipped here anyway: it cannot fail
-                got = runs(jobs, pub, ctx, memo, failing=frozenset([dep]))
-                checked += 1
-                if got != "skipped":
-                    failures.append(f"{scenario}: with {dep} failed, {pub} would still run")
-    print(f"failed dependencies: {checked} cases, each must stop its publishing job")
+                for bad in BAD_RESULTS:
+                    got = runs(jobs, pub, ctx, {}, failing={dep: bad})
+                    checked += 1
+                    if got != "skipped":
+                        failures.append(f"{scenario}: with {dep} {bad}, {pub} would still run")
+    # continue-on-error turns a failure into success for every job after it.
+    for pub in PUBLISHING:
+        for dep in sorted(ancestors(jobs, pub) | {pub}):
+            if "continue-on-error" in jobs[dep]:
+                failures.append(f"{dep}: continue-on-error on a job {pub} depends on")
+            for i, step in enumerate(jobs[dep].get("steps", [])):
+                if "continue-on-error" in step:
+                    failures.append(f"{dep}: continue-on-error on step {step.get('name', i)} ({pub} depends on it)")
+    for job, env in SIGNING_ENVIRONMENT.items():
+        got = jobs.get(job, {}).get("environment")
+        if isinstance(got, dict):
+            got = got.get("name")
+        if got != env:
+            failures.append(f"{job}: environment is {got!r}, must be {env!r}")
+    print(f"failed or cancelled dependencies: {checked} cases, each must stop its publishing job")
     if failures:
         print("\n".join(failures), file=sys.stderr)
         sys.exit(1)

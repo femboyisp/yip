@@ -38,7 +38,8 @@ block=${block//"$documented"/"$image"}
 printf 'Running, from %s:\n%s\n' "${doc#"$root"/}" "$block"
 
 cleanup() {
-    setsid -w docker stop yip-ctrl </dev/null >/dev/null 2>&1 || true
+    # The documented command uses --restart unless-stopped, not --rm.
+    setsid -w docker rm -f yip-ctrl </dev/null >/dev/null 2>&1 || true
     setsid -w docker volume rm yip-ctrl </dev/null >/dev/null 2>&1 || true
     sudo rm -f /etc/yip-ctrl-container/admin-token
     sudo rmdir /etc/yip-ctrl-container 2>/dev/null || true

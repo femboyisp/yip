@@ -585,12 +585,30 @@ jobs:
         with:
           ref: ${{ needs.resolve.outputs.sha }}
 
-      - name: Download x86_64 and aarch64 artifacts
+      - name: Download the x86_64 artifacts
         uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
-          pattern: release-{x86_64,aarch64}-unknown-linux-musl
-          merge-multiple: true
+          name: release-x86_64-unknown-linux-musl
           path: dist
+
+      - name: Download the aarch64 artifacts
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: release-aarch64-unknown-linux-musl
+          path: dist
+
+      # The images are built from these tarballs: check them against the
+      # hashes build-release recorded before anything is built from them.
+      - name: Check the tarballs against the build's hashes
+        env:
+          SUMS_X86_64: ${{ needs.build-release.outputs.sums-x86_64-unknown-linux-musl }}
+          SUMS_AARCH64: ${{ needs.build-release.outputs.sums-aarch64-unknown-linux-musl }}
+        run: |
+          set -o pipefail
+          [ -n "$SUMS_X86_64" ] && [ -n "$SUMS_AARCH64" ] || { echo "build-release recorded no hashes" >&2; exit 1; }
+          { base64 -d <<<"$SUMS_X86_64"; base64 -d <<<"$SUMS_AARCH64"; } | grep -E '  yip-v[^ /]+-(x86_64|aarch64)-unknown-linux-musl\.tar\.gz$' > tarball-sums
+          [ "$(wc -l < tarball-sums)" = 2 ] || { echo "expected one tarball hash per architecture" >&2; exit 1; }
+          (cd dist && sha256sum --strict -c ../tarball-sums)
 
       - name: Unpack the binaries per architecture
         id: vars
@@ -624,9 +642,12 @@ jobs:
           VERSION: ${{ steps.vars.outputs.version }}
           REVISION: ${{ needs.resolve.outputs.sha }}
           SOURCE: ${{ github.server_url }}/${{ github.repository }}
+          # BuildKit's default SBOM scanner (stable-1), by digest.
+          SBOM_SCANNER: docker.io/docker/buildkit-syft-scanner:stable-1@sha256:a190379321cf51fba8c284a1834555b55e7bf58d577d574db23370461defc430
         run: |
           docker buildx build --platform linux/amd64,linux/arm64 --target "$IMAGE_NAME" \
-            --provenance mode=max --sbom true \
+            --provenance mode=max \
+            --attest "type=sbom,generator=$SBOM_SCANNER" \
             --label "org.opencontainers.image.title=$IMAGE_NAME" \
             --label org.opencontainers.image.licenses=AGPL-3.0-or-later \
             --label "org.opencontainers.image.version=$VERSION" \
@@ -963,13 +984,24 @@ jobs:
           name: ${{ needs.sign-repos.outputs.artifact }}
           path: site
 
+      # What actions/upload-pages-artifact does, without its inner
+      # upload-artifact@v4 tag: one artifact.tar of the site (files and
+      # directories only, links resolved, no .git/.github), uploaded by SHA.
       # Per attempt, so a re-run never finds an earlier attempt's artifact.
+      - name: Pack the Pages artifact
+        if: steps.channel.outputs.latest == 'true'
+        run: |
+          chmod -R a+rX site
+          tar --dereference --hard-dereference --directory site -cvf "$RUNNER_TEMP/artifact.tar" --exclude=.git --exclude=.github .
+
       - name: Upload the Pages artifact
         if: steps.channel.outputs.latest == 'true'
-        uses: actions/upload-pages-artifact@56afc609e74202658d3ffba0e8f6dda462b719fa # v3.0.1
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
-          path: site
           name: github-pages-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/artifact.tar
+          retention-days: 1
+          if-no-files-found: error
 
       - name: Deploy to GitHub Pages
         if: steps.channel.outputs.latest == 'true'
