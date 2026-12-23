@@ -1310,6 +1310,7 @@ pub fn dispatch_cmd(
                 mesh_ipv4: pm.local_ipv4().map(|(ip, prefix)| format!("{ip}/{prefix}")),
                 relays: pm.relay_status(),
                 netmap_key: pm.netmap_key_status(),
+                exit_routes: pm.exit_route_status(),
             }
         }
         ControlCmd::ListPeers => {
@@ -1941,6 +1942,7 @@ pub fn format_cli_status(resp: &ControlResponse) -> Result<String, &str> {
             mesh_ipv4,
             relays,
             netmap_key,
+            exit_routes,
         } => {
             if !ok {
                 return Err("daemon reported status error");
@@ -1997,6 +1999,10 @@ pub fn format_cli_status(resp: &ControlResponse) -> Result<String, &str> {
                 Some(key) => {
                     let _ = writeln!(out, "  Netmap:     \x1b[32mverified\x1b[0m (key {key})");
                 }
+            }
+            for line in exit_routes {
+                let colour = if line.contains(" held: ") { 33 } else { 32 };
+                let _ = writeln!(out, "  Exit:       \x1b[{colour}m{line}\x1b[0m");
             }
             if *spsc_queue_drops > 0 {
                 let _ = writeln!(out, "  Ring Drops: \x1b[31m{spsc_queue_drops}\x1b[0m");
@@ -4506,6 +4512,7 @@ mod tests {
             mesh_ipv4: None,
             relays: Vec::new(),
             netmap_key: None,
+            exit_routes: Vec::new(),
         };
         let text_zero = format_cli_status(&resp_zero).unwrap();
         assert!(!text_zero.contains("Ring Drops"));
@@ -4529,6 +4536,7 @@ mod tests {
             mesh_ipv4: None,
             relays: Vec::new(),
             netmap_key: None,
+            exit_routes: Vec::new(),
         };
         let text_nonzero = format_cli_status(&resp_nonzero).unwrap();
         assert!(text_nonzero.contains("Ring Drops: \x1b[31m42\x1b[0m\n"));
@@ -4564,10 +4572,46 @@ mod tests {
             mesh_ipv4: None,
             relays: Vec::new(),
             netmap_key: None,
+            exit_routes: Vec::new(),
         };
         assert_eq!(
             format_cli_status(&resp_not_ok),
             Err("daemon reported status error")
+        );
+    }
+
+    /// `status` shows why a full tunnel is not up (#415, #549).
+    #[test]
+    fn status_shows_each_exit_route_and_why_it_is_held() {
+        let with = |exit_routes: Vec<String>| {
+            format_cli_status(&ControlResponse::Status {
+                ok: true,
+                version: "0.1.0".into(),
+                node_addr: "fd00::1".into(),
+                device: "yip0".into(),
+                public_key: "".into(),
+                listen_port: 0,
+                network_id: "".into(),
+                peers_count: 0,
+                uptime_secs: 1,
+                ca_status: None,
+                spsc_queue_drops: 0,
+                mesh_ipv4: None,
+                relays: Vec::new(),
+                netmap_key: None,
+                exit_routes,
+            })
+            .unwrap()
+        };
+        assert!(!with(Vec::new()).contains("Exit:"));
+        let text = with(vec![
+            "exit v4 up".into(),
+            "exit v6 held: pin of 2001:db8::1 failed: x".into(),
+        ]);
+        assert!(text.contains("\x1b[32mexit v4 up"), "{text}");
+        assert!(
+            text.contains("\x1b[33mexit v6 held: pin of 2001:db8::1 failed"),
+            "{text}"
         );
     }
 
@@ -4588,6 +4632,7 @@ mod tests {
                 spsc_queue_drops: 0,
                 mesh_ipv4: None,
                 relays: Vec::new(),
+                exit_routes: Vec::new(),
                 netmap_key,
             })
             .unwrap()

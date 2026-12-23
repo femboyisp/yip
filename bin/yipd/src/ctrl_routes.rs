@@ -79,7 +79,7 @@ impl Route {
     }
 
     /// `Some(is_v4)` for a `/1` half of an exit route.
-    fn exit_half(&self) -> Option<bool> {
+    pub(crate) fn exit_half(&self) -> Option<bool> {
         match self {
             Route::V4(_, 1) => Some(true),
             Route::V6(_, 1) => Some(false),
@@ -89,8 +89,8 @@ impl Route {
 }
 
 /// The routes to put in the kernel for `routes`: each `/0` becomes two `/1`
-/// halves, and while a family has one (or a `/1` of its own), each `underlay` address of that
-/// family gets a [`Route::Bypass`], unless the set already routes that very
+/// halves, and while a family has one (or both `/1` halves of its own),
+/// each `underlay` address of that family gets a [`Route::Bypass`], unless the set already routes that very
 /// address into the tunnel. Loopback, unspecified and multicast addresses
 /// are skipped.
 pub fn for_kernel(
@@ -111,33 +111,21 @@ pub fn for_kernel(
                 out.insert(Route::V6(Ipv6Addr::UNSPECIFIED, 1));
                 out.insert(Route::V6(Ipv6Addr::new(0x8000, 0, 0, 0, 0, 0, 0, 0), 1));
             }
-            // A `/1` asked for as such covers half the underlay too: pin it
-            // as for a `/0`.
-            Route::V4(_, 1) => {
-                exit_v4 = true;
-                out.insert(r);
-            }
-            Route::V6(_, 1) => {
-                exit_v6 = true;
-                out.insert(r);
-            }
             r => {
                 out.insert(r);
             }
         }
     }
+    // Both `/1` halves asked for as such make an exit too, pinned as for a
+    // `/0`. One alone never goes in ([`exit_pair`]), so it pins nothing.
+    exit_v4 |= pair_of(true).iter().all(|h| out.contains(h));
+    exit_v6 |= pair_of(false).iter().all(|h| out.contains(h));
     for ip in underlay {
         let ip = ip.to_canonical();
-        let (wanted, host) = match ip {
-            IpAddr::V4(a) => (exit_v4, Route::V4(a, 32)),
-            IpAddr::V6(a) => (exit_v6, Route::V6(a, 128)),
-        };
-        if wanted
-            && !routes.contains(&host)
-            && !ip.is_loopback()
-            && !ip.is_unspecified()
-            && !ip.is_multicast()
-        {
+        // An address the set also routes into the tunnel is still listed:
+        // `apply` holds the family's exit back for it.
+        let wanted = if ip.is_ipv4() { exit_v4 } else { exit_v6 };
+        if wanted && !ip.is_loopback() && !ip.is_unspecified() && !ip.is_multicast() {
             out.insert(Route::Bypass(ip));
         }
     }
@@ -233,6 +221,10 @@ pub trait RouteOps: Send + 'static {
     fn pin(&mut self, ip: IpAddr, path: &Path, ours: Option<&Path>) -> Result<Pinned, String>;
     /// Removes the host route for `ip` through exactly `path`.
     fn unpin(&mut self, ip: IpAddr, path: &Path) -> Result<(), String>;
+    /// Whether this backend can pin at all (the BSD one cannot yet).
+    fn can_pin(&self) -> bool {
+        true
+    }
 }
 
 /// [`RouteOps`] through `ip route` on one device.
@@ -462,7 +454,14 @@ impl RouteOps for IpRoute {
     }
 
     fn unpin(&mut self, ip: IpAddr, path: &Path) -> Result<(), String> {
-        self.run(&Self::pin_argv("del", ip, path))
+        match self.run(&Self::pin_argv("del", ip, path)) {
+            Ok(()) => Ok(()),
+            // Gone already (an operator removed it): nothing to retry.
+            Err(e) => match self.host_routes(ip) {
+                Ok(routes) if !routes.iter().any(|(p, ours)| *ours && p == path) => Ok(()),
+                _ => Err(e),
+            },
+        }
     }
 }
 
@@ -502,6 +501,10 @@ impl Route {
 }
 
 impl RouteOps for SysRoute {
+    fn can_pin(&self) -> bool {
+        false
+    }
+
     fn replace(&mut self, r: Route) -> Result<(), String> {
         let (net, prefix) = r.net_prefix();
         let local = crate::netcfg::local_of(self.os, &self.device, net);
@@ -555,6 +558,34 @@ pub struct Kernel {
     /// Pinned addresses: `Some(path)` added by yipd, `None` an existing
     /// host route that was there first.
     pins: BTreeMap<IpAddr, Option<Path>>,
+    /// Each family's exit (IPv4, IPv6) after the last pass.
+    exits: [ExitState; 2],
+}
+
+impl Kernel {
+    /// Records a family's exit state, logging each change once.
+    fn note_exit(&mut self, v4: bool, state: ExitState) {
+        let slot = &mut self.exits[usize::from(!v4)];
+        if *slot == state {
+            return;
+        }
+        match state.describe(v4) {
+            Some(line) if matches!(state, ExitState::Held(_)) => {
+                eprintln!("yipd: warning: {line}");
+            }
+            Some(line) => eprintln!("yipd: {line}"),
+            None => {
+                let fam = if v4 { "v4" } else { "v6" };
+                eprintln!("yipd: exit {fam} off");
+            }
+        }
+        *slot = state;
+    }
+
+    /// Each family's exit state after the last pass (IPv4, IPv6).
+    pub fn exits(&self) -> &[ExitState; 2] {
+        &self.exits
+    }
 }
 
 /// Brings the kernel to `desired` through `ops`:
@@ -611,28 +642,57 @@ pub fn apply_known(
         }
     }
 
-    let (mut failed_v4, mut failed_v6) = (false, false);
+    // Why each family's exit is held, if it is: the first transient
+    // reason (a pin that failed, retried soon) wins over a lasting one.
+    let mut hold: [Option<Hold>; 2] = [None, None];
+    let mut note = |v4: bool, h: Hold| {
+        let slot = &mut hold[usize::from(!v4)];
+        if slot
+            .as_ref()
+            .is_none_or(|old| h.transient && !old.transient)
+        {
+            *slot = Some(h);
+        }
+    };
     for &ip in &want_pins {
         let ours = k.pins.get(&ip).cloned().flatten();
+        let host = match ip {
+            IpAddr::V4(a) => Route::V4(a, 32),
+            IpAddr::V6(a) => Route::V6(a, 128),
+        };
+        if want_routes.contains(&host) {
+            // The set routes this underlay address into the tunnel itself:
+            // no pin can keep it out, so the family's exit stays out until
+            // the routes change.
+            note(
+                ip.is_ipv4(),
+                Hold::lasting(format!("{ip} is routed into the tunnel ({host:?})")),
+            );
+            continue;
+        }
+        if !ops.can_pin() {
+            note(
+                ip.is_ipv4(),
+                Hold::lasting(format!("cannot pin {ip} outside the tunnel on this OS")),
+            );
+            continue;
+        }
         let result = ops
             .underlay_path(ip)
             .and_then(|p| ops.pin(ip, &p, ours.as_ref()).map(|how| (how, p)));
-        let key = format!("ctrl underlay pin for {ip}: ");
         match result {
             Ok((how, p)) => {
-                crate::netcfg::forget_logged(&key);
                 k.pins.insert(ip, (how == Pinned::Added).then_some(p));
             }
-            Err(e) => {
-                if crate::netcfg::note_once(&format!("{key}{e}")) {
-                    eprintln!("yipd: {key}{e}");
-                }
-                if ip.is_ipv4() {
-                    failed_v4 = true;
-                } else {
-                    failed_v6 = true;
-                }
-            }
+            Err(e) => note(
+                ip.is_ipv4(),
+                Hold::transient(format!("pin of {ip} failed: {e}")),
+            ),
+        }
+    }
+    if !underlay_known {
+        for v4 in [true, false] {
+            note(v4, Hold::lasting("no underlay address known yet".into()));
         }
     }
 
@@ -645,8 +705,13 @@ pub fn apply_known(
         // A failure is logged; the next apply retries it.
         let _ = install(ops, k, r);
     }
-    for (v4, failed) in [(true, failed_v4), (false, failed_v6)] {
-        exit_pair(ops, k, &want_routes, v4, failed || !underlay_known);
+    let [hold4, hold6] = hold;
+    let states = [
+        exit_pair(ops, k, &want_routes, true, hold4),
+        exit_pair(ops, k, &want_routes, false, hold6),
+    ];
+    for (v4, state) in [true, false].into_iter().zip(states) {
+        k.note_exit(v4, state);
     }
 
     let unwanted: Vec<IpAddr> = k
@@ -656,13 +721,30 @@ pub fn apply_known(
         .copied()
         .collect();
     for ip in unwanted {
-        // The underlay stays out of an exit half until the half is gone.
-        if k.routes.iter().any(|r| r.exit_half() == Some(ip.is_ipv4())) {
+        let v4 = ip.is_ipv4();
+        // A pin stays while a half of an exit no longer wanted is stuck in
+        // (its delete failed): the pin may be what keeps the tunnel's own
+        // traffic out of it. Under a wanted exit, an address no longer in
+        // the underlay (a peer roamed, a relay left) goes.
+        let half_in = k.routes.iter().any(|r| r.exit_half() == Some(v4));
+        let exit_wanted = pair_of(v4).iter().all(|r| want_routes.contains(r));
+        if half_in && !exit_wanted {
             continue;
         }
-        if let Some(Some(p)) = k.pins.remove(&ip) {
-            if let Err(e) = ops.unpin(ip, &p) {
-                eprintln!("yipd: ctrl underlay unpin: {e}");
+        match k.pins.get(&ip) {
+            Some(Some(p)) => match ops.unpin(ip, p) {
+                Ok(()) => {
+                    k.pins.remove(&ip);
+                }
+                // Kept, so the next pass (or shutdown) retries it.
+                Err(e) => {
+                    if crate::netcfg::note_once(&format!("ctrl underlay unpin {ip}: {e}")) {
+                        eprintln!("yipd: ctrl underlay unpin of {ip}: {e} (retried)");
+                    }
+                }
+            },
+            _ => {
+                k.pins.remove(&ip);
             }
         }
     }
@@ -684,89 +766,95 @@ fn install(ops: &mut dyn RouteOps, k: &mut Kernel, r: Route) -> Result<(), Strin
     }
 }
 
-/// Step 3 for one family's exit halves (`v4`): both in, or neither.
+/// The family's exit pair: `0.0.0.0/1` + `128.0.0.0/1`, or `::/1` + `8000::/1`.
+fn pair_of(v4: bool) -> [Route; 2] {
+    if v4 {
+        [
+            Route::V4(Ipv4Addr::UNSPECIFIED, 1),
+            Route::V4(Ipv4Addr::new(128, 0, 0, 0), 1),
+        ]
+    } else {
+        [
+            Route::V6(Ipv6Addr::UNSPECIFIED, 1),
+            Route::V6(Ipv6Addr::new(0x8000, 0, 0, 0, 0, 0, 0, 0), 1),
+        ]
+    }
+}
+
+/// Step 3 for one family's exit (`v4`). The one place an exit half goes in
+/// or comes out, by one rule (fail closed): the family's halves are in the
+/// kernel only as the full pair, only while both are wanted, and only while
+/// every underlay address the family needs is pinned (`hold` false: each
+/// wanted pin of the family succeeded on this pass, and some underlay
+/// address is known). Anything else takes both out.
 ///
-/// The halves yipd recorded are looked up first. One that is no longer the
-/// tunnel's alone (an operator deleted, replaced or shares it) has the
-/// tunnel's own route for it removed and is forgotten, so it is installed
-/// again or, if refused, its sibling comes out. A lookup that fails changes
-/// nothing.
+/// A recorded half that is no longer the tunnel's alone (an operator
+/// deleted, replaced or shares it) has the tunnel's own route for it
+/// removed before it is forgotten; if that fails, or the lookup does, the
+/// pair counts as broken and comes out. A half alone asked for (a
+/// `/1` without its sibling) is never installed.
 fn exit_pair(
     ops: &mut dyn RouteOps,
     k: &mut Kernel,
     want_routes: &BTreeSet<Route>,
     v4: bool,
-    pin_failed: bool,
-) {
-    let family = if v4 { "IPv4" } else { "IPv6" };
-    let halves: Vec<Route> = want_routes
-        .iter()
-        .copied()
-        .filter(|r| r.exit_half() == Some(v4))
-        .collect();
-    // A recorded half no longer the tunnel's alone: take out the tunnel's
-    // own route for it (an operator's beside it, `Shared`, would otherwise
-    // leave it in) and forget it only once that worked. If it cannot come
-    // out, the pair is broken: its sibling comes out below, and the removal
-    // is retried every refresh.
+    hold: Option<Hold>,
+) -> ExitState {
+    let pair = pair_of(v4);
+    let wanted = pair.iter().all(|r| want_routes.contains(r));
     let mut stuck = None;
-    for &r in &halves {
-        if k.routes.contains(&r) && ops.is_ours(r) == Ok(false) {
-            match ops.delete(r) {
+    for r in pair {
+        if !k.routes.contains(&r) {
+            continue;
+        }
+        match ops.is_ours(r) {
+            Ok(true) => {}
+            Ok(false) => match ops.delete(r) {
                 Ok(()) => {
                     k.routes.remove(&r);
                 }
                 Err(e) => stuck = Some(format!("{r:?} could not be removed: {e}")),
-            }
+            },
+            // Not knowing whether the pair is still whole counts as broken.
+            Err(e) => stuck = Some(format!("{r:?} could not be looked up: {e}")),
         }
     }
-    let missing: Vec<Route> = halves
-        .iter()
-        .copied()
-        .filter(|r| !k.routes.contains(r))
-        .collect();
-    if missing.is_empty() && stuck.is_none() {
-        return;
-    }
-    let held = format!("ctrl exit routes for {family} held back");
-    let off = format!("ctrl exit off for {family}: ");
-    let why = if let Some(e) = stuck {
-        Some(e)
-    } else if pin_failed {
-        if crate::netcfg::note_once(&held) {
-            eprintln!("yipd: {held} until the underlay is pinned");
-        }
-        None
+    let state = if !pair.iter().any(|r| want_routes.contains(r)) {
+        ExitState::Off
+    } else if !wanted {
+        ExitState::Held(Hold::lasting("only one /1 half is asked for".into()))
+    } else if let Some(e) = stuck {
+        ExitState::Held(Hold::transient(e))
+    } else if let Some(h) = hold {
+        ExitState::Held(h)
     } else {
-        crate::netcfg::forget_logged(&held);
-        // Look every missing half up before installing any.
+        let missing: Vec<Route> = pair
+            .iter()
+            .copied()
+            .filter(|r| !k.routes.contains(r))
+            .collect();
+        // Look every missing half up before installing any. Refused (a
+        // route of someone else's there) lasts until the routes change; a
+        // failed install is retried soon.
         let refused = missing
             .iter()
-            .find_map(|&r| ops.check(r).err())
+            .find_map(|&r| ops.check(r).err().map(Hold::lasting))
             .or_else(|| {
                 missing.iter().find_map(|&r| match ops.replace(r) {
                     Ok(()) => {
                         k.routes.insert(r);
                         None
                     }
-                    Err(e) => Some(e),
+                    Err(e) => Some(Hold::transient(format!("install of {r:?} failed: {e}"))),
                 })
             });
         match refused {
-            None => {
-                crate::netcfg::forget_logged(&off);
-                return;
-            }
-            Some(why) => Some(why),
+            None => return ExitState::Up,
+            Some(h) => ExitState::Held(h),
         }
     };
-    if let Some(why) = why {
-        if crate::netcfg::note_once(&format!("{off}{why}")) {
-            eprintln!("yipd: {off}{why} (both /1 halves or neither)");
-        }
-    }
-    // A half alone would split the family's traffic: take it out too.
-    for r in halves {
+    // Not allowed in: both halves come out.
+    for r in pair {
         if !k.routes.contains(&r) {
             continue;
         }
@@ -776,11 +864,59 @@ fn exit_pair(
             }
             Err(e) => {
                 if crate::netcfg::note_once(&format!("ctrl exit half {r:?} removal: {e}")) {
-                    eprintln!(
-                        "yipd: ctrl exit half {r:?} left alone could not be removed (retried): {e}"
-                    );
+                    eprintln!("yipd: warning: exit half {r:?} could not be removed (retried): {e}");
                 }
             }
+        }
+    }
+    state
+}
+
+/// Why a family's exit is held back.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Hold {
+    pub reason: String,
+    /// Clears by itself (a failed pin, lookup or install): retried within
+    /// a second. Otherwise only a change to the underlay or the routes
+    /// clears it, which brings a new set: retried at the refresh.
+    pub transient: bool,
+}
+
+impl Hold {
+    fn transient(reason: String) -> Self {
+        Self {
+            reason,
+            transient: true,
+        }
+    }
+    fn lasting(reason: String) -> Self {
+        Self {
+            reason,
+            transient: false,
+        }
+    }
+}
+
+/// A family's exit, as the last pass left it.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum ExitState {
+    /// No exit asked for.
+    #[default]
+    Off,
+    /// Both halves in.
+    Up,
+    /// Asked for, not in: why.
+    Held(Hold),
+}
+
+impl ExitState {
+    /// For status and logs: `None` when no exit is asked for.
+    pub fn describe(&self, v4: bool) -> Option<String> {
+        let fam = if v4 { "v4" } else { "v6" };
+        match self {
+            ExitState::Off => None,
+            ExitState::Up => Some(format!("exit {fam} up")),
+            ExitState::Held(h) => Some(format!("exit {fam} held: {}", h.reason)),
         }
     }
 }
@@ -795,56 +931,248 @@ fn next_retry(prev: Option<Duration>, exit_missing: bool) -> Option<Duration> {
     })
 }
 
-/// Handle to the background route thread (`yipd-ctrl-routes`).
-#[derive(Debug)]
-pub struct RouteSync {
-    tx: mpsc::Sender<(BTreeSet<Route>, bool)>,
+/// Passes over the empty set at shutdown before giving up (a delete that
+/// fails is retried, and a pin comes out only once its family's exit has).
+const SHUTDOWN_PASSES: usize = 3;
+
+/// Takes every route and pin of yipd's out of the kernel.
+fn clear(ops: &mut dyn RouteOps, k: &mut Kernel) {
+    for pass in 0..SHUTDOWN_PASSES {
+        apply_known(ops, k, &BTreeSet::new(), true);
+        if k.routes.is_empty() && k.pins.is_empty() {
+            return;
+        }
+        if pass + 1 < SHUTDOWN_PASSES {
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+    eprintln!(
+        "yipd: ctrl routes left at shutdown: {:?}, pins {:?}",
+        k.routes,
+        k.pins.keys().collect::<Vec<_>>()
+    );
 }
 
+/// Handle to the background route thread (`yipd-ctrl-routes`). Dropping it
+/// stops the thread, which first takes every route and pin of yipd's out
+/// of the kernel; the drop waits for that.
+pub struct RouteSync {
+    inner: Inner,
+    /// Each family's exit after the thread's last pass, for status.
+    exits: std::sync::Arc<std::sync::Mutex<[ExitState; 2]>>,
+}
+
+/// Tests: builds a route thread's [`RouteOps`] for a device.
+#[cfg(test)]
+pub(crate) type MakeOps = std::sync::Arc<dyn Fn(String) -> Box<dyn RouteOps> + Send + Sync>;
+
+/// Tests: an inline handle's ops, kernel record, and last set.
+#[cfg(test)]
+type InlineState = (Box<dyn RouteOps>, Kernel, BTreeSet<Route>, bool);
+
+enum Inner {
+    Thread {
+        tx: Option<mpsc::Sender<(BTreeSet<Route>, bool)>>,
+        handle: Option<std::thread::JoinHandle<()>>,
+    },
+    /// Tests: applied in the caller, so a step's effect is seen at once.
+    #[cfg(test)]
+    Inline(std::sync::Mutex<InlineState>),
+}
+
+impl std::fmt::Debug for RouteSync {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("RouteSync")
+    }
+}
+
+/// Set by SIGTERM/SIGINT when the route thread took the signals (nothing
+/// else in the process had): it clears the kernel, then ends the process
+/// as the signal would have.
+static TERM: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// How often a route thread that took the signals looks at [`TERM`].
+const TERM_POLL: Duration = Duration::from_millis(200);
+
 impl RouteSync {
-    /// Starts the thread; it exits when the handle is dropped.
+    /// Starts the thread. If nothing else in the process handles SIGTERM
+    /// and SIGINT, the thread does: on one it takes yipd's routes and pins
+    /// out of the kernel, then ends the process as the signal would have.
+    /// (Otherwise the process stops its shards on a signal, and dropping
+    /// this handle clears the kernel.)
     pub fn spawn(ops: Box<dyn RouteOps>) -> Result<Self, String> {
-        Self::spawn_with_refresh(ops, REFRESH)
+        let watch = !yip_io::signal::stop_flag_installed()
+            && match yip_io::signal::stop_on_term(&TERM) {
+                Ok(()) => true,
+                Err(e) => {
+                    eprintln!("yipd: ctrl routes: cannot handle SIGTERM/SIGINT ({e}); a signal leaves pins in");
+                    false
+                }
+            };
+        Self::spawn_with_refresh(ops, REFRESH, watch.then_some(&TERM))
     }
 
-    fn spawn_with_refresh(mut ops: Box<dyn RouteOps>, refresh: Duration) -> Result<Self, String> {
+    fn spawn_with_refresh(
+        mut ops: Box<dyn RouteOps>,
+        refresh: Duration,
+        term: Option<&'static std::sync::atomic::AtomicBool>,
+    ) -> Result<Self, String> {
         let (tx, rx) = mpsc::channel::<(BTreeSet<Route>, bool)>();
-        std::thread::Builder::new()
+        let exits = std::sync::Arc::new(std::sync::Mutex::new(<[ExitState; 2]>::default()));
+        let shown = std::sync::Arc::clone(&exits);
+        let handle = std::thread::Builder::new()
             .name("yipd-ctrl-routes".into())
             .spawn(move || {
                 let _ = yip_io::unpin_current_thread();
                 let mut kernel = Kernel::default();
                 let mut desired = (BTreeSet::new(), false);
                 // While a wanted exit half is not in, retry soon (from
-                // 100 ms, doubling to 1 s) rather than at the next refresh:
-                // until then the traffic it covers leaves outside the tunnel.
+                // 100 ms, doubling to 1 s) rather than at the next refresh.
                 let mut retry = None::<Duration>;
+                let mut due = std::time::Instant::now() + refresh;
                 loop {
-                    match rx.recv_timeout(retry.unwrap_or(refresh).min(refresh)) {
-                        Ok(d) => desired = d,
-                        Err(mpsc::RecvTimeoutError::Timeout) => {}
+                    let now = std::time::Instant::now();
+                    let mut wait = due.saturating_duration_since(now);
+                    if term.is_some() {
+                        wait = wait.min(TERM_POLL);
+                    }
+                    let pass = match rx.recv_timeout(wait) {
+                        Ok(d) => {
+                            desired = d;
+                            true
+                        }
+                        Err(mpsc::RecvTimeoutError::Timeout) => std::time::Instant::now() >= due,
                         Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                    };
+                    if term.is_some_and(|t| t.load(std::sync::atomic::Ordering::Relaxed)) {
+                        clear(ops.as_mut(), &mut kernel);
+                        yip_io::signal::terminate();
+                    }
+                    if !pass {
+                        continue;
                     }
                     // Only the latest set matters.
                     while let Ok(newer) = rx.try_recv() {
                         desired = newer;
                     }
                     apply_known(ops.as_mut(), &mut kernel, &desired.0, desired.1);
-                    let exit_missing = desired
-                        .0
-                        .iter()
-                        .any(|r| r.exit_half().is_some() && !kernel.routes.contains(r));
-                    retry = next_retry(retry, exit_missing);
+                    shown
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .clone_from(kernel.exits());
+                    retry = next_retry(retry, exit_missing(&kernel, &desired.0));
+                    due = std::time::Instant::now() + retry.unwrap_or(refresh).min(refresh);
                 }
+                clear(ops.as_mut(), &mut kernel);
             })
             .map_err(|e| format!("spawn yipd-ctrl-routes: {e}"))?;
-        Ok(Self { tx })
+        Ok(Self {
+            inner: Inner::Thread {
+                tx: Some(tx),
+                handle: Some(handle),
+            },
+            exits,
+        })
+    }
+
+    /// Tests: a handle that applies each set (and each [`refresh`]) at once.
+    ///
+    /// [`refresh`]: Self::refresh
+    #[cfg(test)]
+    pub(crate) fn inline(ops: Box<dyn RouteOps>) -> Self {
+        Self {
+            inner: Inner::Inline(std::sync::Mutex::new((
+                ops,
+                Kernel::default(),
+                BTreeSet::new(),
+                false,
+            ))),
+            exits: std::sync::Arc::default(),
+        }
+    }
+
+    /// Tests: one refresh pass of an inline handle, as the thread's timer.
+    #[cfg(test)]
+    pub(crate) fn refresh(&self) {
+        if let Inner::Inline(m) = &self.inner {
+            let (ops, k, d, known) = &mut *m.lock().unwrap();
+            apply_known(ops.as_mut(), k, d, *known);
+            self.exits.lock().unwrap().clone_from(k.exits());
+        }
+    }
+
+    /// Each family's exit after the last pass, as status lines: why one
+    /// asked for is not in, or that it is up.
+    pub fn exit_status(&self) -> Vec<String> {
+        let exits = self
+            .exits
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        [true, false]
+            .into_iter()
+            .zip(exits.iter())
+            .filter_map(|(v4, e)| e.describe(v4))
+            .collect()
     }
 
     /// Hands the full desired set to the thread without blocking, with
     /// whether any underlay address is known ([`apply_known`]).
     pub fn set(&self, desired: BTreeSet<Route>, underlay_known: bool) {
-        let _ = self.tx.send((desired, underlay_known));
+        match &self.inner {
+            Inner::Thread { tx, .. } => {
+                if let Some(tx) = tx {
+                    let _ = tx.send((desired, underlay_known));
+                }
+            }
+            #[cfg(test)]
+            Inner::Inline(m) => {
+                let (ops, k, d, known) = &mut *m.lock().unwrap();
+                *d = desired;
+                *known = underlay_known;
+                apply_known(ops.as_mut(), k, d, *known);
+                self.exits.lock().unwrap().clone_from(k.exits());
+            }
+        }
+    }
+}
+
+/// Whether the thread should pass again soon: a family's exit is held
+/// for a transient reason, or a half of an exit no longer asked for is
+/// still in (its removal failed). A lasting hold (nothing to pin with, a
+/// covered host route, a lone `/1`, someone else's route) waits for the
+/// refresh or the next set.
+fn exit_missing(k: &Kernel, desired: &BTreeSet<Route>) -> bool {
+    [true, false].into_iter().any(|v4| {
+        let pair = pair_of(v4);
+        let wanted = pair.iter().all(|r| desired.contains(r));
+        let transient = matches!(
+            &k.exits[usize::from(!v4)],
+            ExitState::Held(Hold {
+                transient: true,
+                ..
+            })
+        );
+        transient || (!wanted && pair.iter().any(|r| k.routes.contains(r)))
+    })
+}
+
+impl Drop for RouteSync {
+    fn drop(&mut self) {
+        match &mut self.inner {
+            Inner::Thread { tx, handle } => {
+                drop(tx.take());
+                if let Some(h) = handle.take() {
+                    let _ = h.join();
+                }
+            }
+            #[cfg(test)]
+            Inner::Inline(m) => {
+                let (ops, k, ..) = m
+                    .get_mut()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                clear(ops.as_mut(), k);
+            }
+        }
     }
 }
 
@@ -1020,17 +1348,19 @@ mod tests {
         assert_eq!(k.len(), 3, "{k:?}");
     }
 
+    /// An underlay address the set also routes into the tunnel cannot be
+    /// kept out of an exit: that family's exit stays out (fail closed).
     #[test]
-    fn a_pin_is_skipped_for_an_address_the_mesh_routes_itself() {
+    fn an_underlay_address_the_mesh_routes_itself_holds_the_exit_back() {
         let x: IpAddr = "198.51.100.7".parse().unwrap();
-        let k = for_kernel(
-            &set(&[
-                Route::v4(Ipv4Addr::UNSPECIFIED, 0),
-                Route::v4("198.51.100.7".parse().unwrap(), 32),
-            ]),
-            [x],
-        );
-        assert!(!k.contains(&Route::Bypass(x)), "{k:?}");
+        let host = Route::v4("198.51.100.7".parse().unwrap(), 32);
+        let k = for_kernel(&set(&[Route::v4(Ipv4Addr::UNSPECIFIED, 0), host]), [x]);
+        assert!(k.contains(&Route::Bypass(x)), "{k:?}");
+        let mut ops = Fake::default();
+        let mut kernel = Kernel::default();
+        apply(&mut ops, &mut kernel, &k);
+        assert_eq!(kernel.routes, set(&[host]), "the exit stays out");
+        assert!(kernel.pins.is_empty());
     }
 
     fn path(via: Option<&str>, dev: &str) -> Path {
@@ -1729,19 +2059,27 @@ mod tests {
         assert!(k.routes.is_empty());
     }
 
-    /// A `/1` asked for as such is pinned around like a `/0`'s halves.
+    /// Both `/1` halves asked for as such are pinned around like a `/0`.
     #[test]
-    fn an_explicit_half_gets_underlay_pins() {
+    fn an_explicit_pair_gets_underlay_pins_and_a_lone_half_none() {
         let x: IpAddr = "198.51.100.7".parse().unwrap();
-        let half = Route::V4(Ipv4Addr::UNSPECIFIED, 1);
-        let out = for_kernel(&set(&[half]), [x]);
-        assert_eq!(out, set(&[half, Route::Bypass(x)]));
-        let v6 = Route::V6(Ipv6Addr::UNSPECIFIED, 1);
+        let [h1, h2] = pair_of(true);
+        assert_eq!(
+            for_kernel(&set(&[h1, h2]), [x]),
+            set(&[h1, h2, Route::Bypass(x)])
+        );
+        assert_eq!(for_kernel(&set(&[h1]), [x]), set(&[h1]));
+        let [v1, v2] = pair_of(false);
         let y: IpAddr = "2001:db8::7".parse().unwrap();
         assert_eq!(
-            for_kernel(&set(&[v6]), [x, y]),
-            set(&[v6, Route::Bypass(y)])
+            for_kernel(&set(&[v1, v2]), [x, y]),
+            set(&[v1, v2, Route::Bypass(y)])
         );
+        // A lone half asked for is never installed.
+        let mut ops = Fake::default();
+        let mut k = Kernel::default();
+        apply(&mut ops, &mut k, &for_kernel(&set(&[h1]), [x]));
+        assert!(k.routes.is_empty());
     }
 
     /// A removal that fails stays recorded and is retried; the family's
@@ -1779,24 +2117,24 @@ mod tests {
         let x: IpAddr = "198.51.100.7".parse().unwrap();
         let y: IpAddr = "2001:db8::7".parse().unwrap();
         let [h1, h2] = halves4();
-        let v6h = Route::V6(Ipv6Addr::UNSPECIFIED, 1);
+        let [v6h, v6h2] = pair_of(false);
         let lan = Route::v4("10.1.0.0".parse().unwrap(), 16);
         let mut ops = Fake {
             fail_pin: [x].into(),
             ..Default::default()
         };
         let mut k = Kernel::default();
-        let want = set(&[h1, h2, v6h, lan, Route::Bypass(x), Route::Bypass(y)]);
+        let want = set(&[h1, h2, v6h, v6h2, lan, Route::Bypass(x), Route::Bypass(y)]);
         apply(&mut ops, &mut k, &want);
         assert_eq!(
             k.routes,
-            set(&[v6h, lan]),
+            set(&[v6h, v6h2, lan]),
             "IPv4 halves held back, the rest in"
         );
         assert!(!k.pins.contains_key(&x) && k.pins.contains_key(&y));
         ops.fail_pin.clear();
         apply(&mut ops, &mut k, &want);
-        assert_eq!(k.routes, set(&[h1, h2, v6h, lan]));
+        assert_eq!(k.routes, set(&[h1, h2, v6h, v6h2, lan]));
     }
 
     #[test]
@@ -1804,7 +2142,7 @@ mod tests {
         let x: IpAddr = "198.51.100.7".parse().unwrap();
         let y: IpAddr = "2001:db8::7".parse().unwrap();
         let [h1, h2] = halves4();
-        let v6h = Route::V6(Ipv6Addr::UNSPECIFIED, 1);
+        let [v6h, v6h2] = pair_of(false);
         let mut ops = Fake {
             fail_pin: [y].into(),
             ..Default::default()
@@ -1813,7 +2151,7 @@ mod tests {
         apply(
             &mut ops,
             &mut k,
-            &set(&[h1, h2, v6h, Route::Bypass(x), Route::Bypass(y)]),
+            &set(&[h1, h2, v6h, v6h2, Route::Bypass(x), Route::Bypass(y)]),
         );
         assert_eq!(k.routes, set(&[h1, h2]));
     }
@@ -1878,6 +2216,235 @@ mod tests {
         assert!(k.pins.is_empty());
     }
 
+    /// A shared kernel for the real thread: tunnel routes, pins, and a
+    /// count of installs to fail first.
+    #[derive(Default)]
+    struct Shared {
+        tun: BTreeSet<Route>,
+        pins: BTreeSet<IpAddr>,
+        fail_adds: usize,
+    }
+
+    struct SharedOps(std::sync::Arc<Mutex<Shared>>);
+
+    impl RouteOps for SharedOps {
+        fn replace(&mut self, r: Route) -> Result<(), String> {
+            let mut s = self.0.lock().unwrap();
+            if s.fail_adds > 0 {
+                s.fail_adds -= 1;
+                return Err("injected".into());
+            }
+            s.tun.insert(r);
+            Ok(())
+        }
+        fn check(&mut self, _r: Route) -> Result<(), String> {
+            Ok(())
+        }
+        fn is_ours(&mut self, r: Route) -> Result<bool, String> {
+            Ok(self.0.lock().unwrap().tun.contains(&r))
+        }
+        fn delete(&mut self, r: Route) -> Result<(), String> {
+            self.0.lock().unwrap().tun.remove(&r);
+            Ok(())
+        }
+        fn underlay_path(&mut self, _ip: IpAddr) -> Result<Path, String> {
+            Ok(Path {
+                via: None,
+                dev: "eth0".into(),
+            })
+        }
+        fn pin(&mut self, ip: IpAddr, _p: &Path, _o: Option<&Path>) -> Result<Pinned, String> {
+            self.0.lock().unwrap().pins.insert(ip);
+            Ok(Pinned::Added)
+        }
+        fn unpin(&mut self, ip: IpAddr, _p: &Path) -> Result<(), String> {
+            self.0.lock().unwrap().pins.remove(&ip);
+            Ok(())
+        }
+    }
+
+    /// The real thread retries a failed exit install within about a
+    /// second (not at its refresh, an hour here), and dropping the handle
+    /// takes every route and pin out before the drop returns.
+    #[test]
+    fn the_thread_retries_a_failed_exit_soon_and_clears_on_drop() {
+        let state = std::sync::Arc::new(Mutex::new(Shared {
+            fail_adds: 2,
+            ..Shared::default()
+        }));
+        let sync = RouteSync::spawn_with_refresh(
+            Box::new(SharedOps(std::sync::Arc::clone(&state))),
+            Duration::from_secs(3600),
+            None,
+        )
+        .unwrap();
+        let x: IpAddr = "198.51.100.7".parse().unwrap();
+        let start = std::time::Instant::now();
+        sync.set(
+            for_kernel(&set(&[Route::v4(Ipv4Addr::UNSPECIFIED, 0)]), [x]),
+            true,
+        );
+        while state.lock().unwrap().tun.len() < 2 {
+            assert!(start.elapsed() < Duration::from_secs(5), "not retried soon");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(state.lock().unwrap().pins.contains(&x));
+        drop(sync);
+        let s = state.lock().unwrap();
+        assert!(s.tun.is_empty() && s.pins.is_empty());
+    }
+
+    /// Each hold carries its reason and class: a transient one (a failed
+    /// pin or install) is retried soon, a lasting one (no pins on this OS,
+    /// a covered host route, a lone `/1`, someone else's route) waits.
+    #[test]
+    fn holds_are_classed_and_only_transient_ones_retry_soon() {
+        let x: IpAddr = "198.51.100.7".parse().unwrap();
+        let [h1, h2] = pair_of(true);
+        let exit = for_kernel(&set(&[Route::v4(Ipv4Addr::UNSPECIFIED, 0)]), [x]);
+        let held = |k: &Kernel| match &k.exits()[0] {
+            ExitState::Held(h) => Some(h.clone()),
+            _ => None,
+        };
+
+        let mut ops = Fake {
+            fail_pin: [x].into(),
+            ..Default::default()
+        };
+        let mut k = Kernel::default();
+        apply(&mut ops, &mut k, &exit);
+        let h = held(&k).unwrap();
+        assert!(
+            h.transient && h.reason.contains("pin of 198.51.100.7 failed"),
+            "{h:?}"
+        );
+        assert!(exit_missing(&k, &exit));
+
+        let mut ops = Fake {
+            fail_add: Some(h2),
+            ..Default::default()
+        };
+        let mut k = Kernel::default();
+        apply(&mut ops, &mut k, &exit);
+        assert!(held(&k).unwrap().transient);
+
+        for (why, want, mut ops) in [
+            (
+                "routed into the tunnel",
+                {
+                    let mut e = exit.clone();
+                    e.insert(Route::v4("198.51.100.7".parse().unwrap(), 32));
+                    e
+                },
+                Fake::default(),
+            ),
+            ("only one /1 half", set(&[h1]), Fake::default()),
+            (
+                "refused",
+                exit.clone(),
+                Fake {
+                    refuse: [h1].into(),
+                    ..Default::default()
+                },
+            ),
+        ] {
+            let mut k = Kernel::default();
+            apply(&mut ops, &mut k, &want);
+            let h = held(&k).unwrap_or_else(|| panic!("{why}: {:?}", k.exits()));
+            assert!(!h.transient, "{why}: {h:?}");
+            assert!(!exit_missing(&k, &want), "{why}: waits for the refresh");
+        }
+
+        let mut k = Kernel::default();
+        apply_known(&mut Fake::default(), &mut k, &exit, false);
+        let h = held(&k).unwrap();
+        assert!(!h.transient && h.reason.contains("no underlay"), "{h:?}");
+
+        let mut k = Kernel::default();
+        apply(&mut Fake::default(), &mut k, &exit);
+        assert_eq!(k.exits()[0], ExitState::Up);
+        assert_eq!(k.exits()[1], ExitState::Off);
+        assert!(!exit_missing(&k, &exit));
+        assert_eq!(k.exits()[0].describe(true).unwrap(), "exit v4 up");
+        assert_eq!(ExitState::Off.describe(false), None);
+    }
+
+    /// A pinless backend (the BSDs') holds an exit for a lasting reason.
+    #[test]
+    fn a_backend_that_cannot_pin_holds_the_exit_without_fast_retries() {
+        struct NoPins(Fake);
+        impl RouteOps for NoPins {
+            fn replace(&mut self, r: Route) -> Result<(), String> {
+                self.0.replace(r)
+            }
+            fn check(&mut self, r: Route) -> Result<(), String> {
+                self.0.check(r)
+            }
+            fn is_ours(&mut self, r: Route) -> Result<bool, String> {
+                self.0.is_ours(r)
+            }
+            fn delete(&mut self, r: Route) -> Result<(), String> {
+                self.0.delete(r)
+            }
+            fn underlay_path(&mut self, ip: IpAddr) -> Result<Path, String> {
+                self.0.underlay_path(ip)
+            }
+            fn pin(&mut self, ip: IpAddr, p: &Path, o: Option<&Path>) -> Result<Pinned, String> {
+                self.0.pin(ip, p, o)
+            }
+            fn unpin(&mut self, ip: IpAddr, p: &Path) -> Result<(), String> {
+                self.0.unpin(ip, p)
+            }
+            fn can_pin(&self) -> bool {
+                false
+            }
+        }
+        let x: IpAddr = "198.51.100.7".parse().unwrap();
+        let exit = for_kernel(&set(&[Route::v4(Ipv4Addr::UNSPECIFIED, 0)]), [x]);
+        let mut ops = NoPins(Fake::default());
+        let mut k = Kernel::default();
+        apply(&mut ops, &mut k, &exit);
+        assert!(k.routes.is_empty() && k.pins.is_empty());
+        match &k.exits()[0] {
+            ExitState::Held(h) => assert!(!h.transient && h.reason.contains("cannot pin"), "{h:?}"),
+            e => panic!("{e:?}"),
+        }
+        assert!(!exit_missing(&k, &exit));
+        assert!(!SysRoute::new("tun0", crate::netcfg::Os::FreeBsd).can_pin());
+    }
+
+    /// The retry predicate also covers a half stuck in after its exit was
+    /// dropped.
+    #[test]
+    fn a_half_stuck_in_is_retried_soon() {
+        let [h1, h2] = pair_of(true);
+        let mut k = Kernel::default();
+        assert!(!exit_missing(&k, &set(&[])));
+        k.routes.insert(h1);
+        assert!(exit_missing(&k, &set(&[])), "a half stuck in");
+        assert!(
+            !exit_missing(&k, &set(&[h1, h2])),
+            "wanted: up to its state"
+        );
+    }
+
+    /// `clear` passes again while something is left, and stops once
+    /// nothing is.
+    #[test]
+    fn clear_takes_everything_out() {
+        let [h1, h2] = pair_of(true);
+        let x: IpAddr = "198.51.100.7".parse().unwrap();
+        let state = std::sync::Arc::new(Mutex::new(Shared::default()));
+        let mut ops = SharedOps(std::sync::Arc::clone(&state));
+        let mut k = Kernel::default();
+        apply(&mut ops, &mut k, &set(&[h1, h2, Route::Bypass(x)]));
+        assert_eq!(state.lock().unwrap().tun.len(), 2);
+        clear(&mut ops, &mut k);
+        let s = state.lock().unwrap();
+        assert!(s.tun.is_empty() && s.pins.is_empty());
+        assert!(k.routes.is_empty() && k.pins.is_empty());
+    }
+
     #[test]
     fn a_missing_exit_half_is_retried_from_100ms_up_to_1s() {
         let ms = Duration::from_millis;
@@ -1906,6 +2473,7 @@ mod tests {
                 ..Default::default()
             }),
             Duration::from_millis(20),
+            None,
         )
         .unwrap();
         sync.set(set(&[a, Route::Bypass(x)]), true);

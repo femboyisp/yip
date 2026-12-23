@@ -445,7 +445,7 @@ pub fn run(mut config: Config) -> io::Result<()> {
         assign_mesh_ipv4(&config.device, local_ipv4, &extra_v4_routes);
     }
     // The device has its addresses now: static exit routes can go in.
-    manager.start_static_route_sync();
+    manager.start_route_sync();
 
     // Set TUN non-blocking before entering the epoll loop.  run_poll also
     // calls fcntl internally (belt-and-suspenders; idempotent).
@@ -767,7 +767,7 @@ pub(crate) fn configure_manager(manager: &mut PeerManager, config: &Config, owns
     // Static exit routes (an `allowed_ips` of `/0` or `/1`) go in through
     // the controller's route thread, paired and with the underlay pinned,
     // with a controller or without one. The thread starts once the device
-    // has its addresses (`start_static_route_sync` in `run` and in each
+    // has its addresses (`start_route_sync` in `run` and in each
     // shard), so its first try can succeed.
     if manager.ctrl_route_device().is_none() {
         manager.set_ctrl_route_device(Some(config.device.clone()));
@@ -915,7 +915,7 @@ pub(crate) fn install_peer_routes(
         route_over(device, IpAddr::V6(peer_addr), 128, local6);
     }
     // Exit routes (`/0`, `/1`) go through `ctrl_routes` instead: as a pair
-    // of halves with the underlay pinned (see `start_static_route_sync`).
+    // of halves with the underlay pinned (see `start_route_sync`).
     for &(net, prefix) in v6_routes.iter().filter(|r| r.1 > 1) {
         route_over(device, IpAddr::V6(mask_v6_net(net, prefix)), prefix, local6);
     }

@@ -1353,7 +1353,7 @@ pub fn run_sharded(config: Config, num_shards: usize) -> io::Result<()> {
                 manager.set_num_shards(num_shards);
                 manager.set_shard_id(shard_id);
                 // Addresses were assigned before the shards started.
-                manager.start_static_route_sync();
+                manager.start_route_sync();
                 // `reload` compares the configured port; the rest uses
                 // the bound one (#467).
                 manager.set_listen_addr(configured_listen);
@@ -3103,7 +3103,7 @@ mod tests {
         )
         .expect("valid config");
         let mut m1 = create_peer_manager(&cfg, &cfg.peers, 1, &resolved(&cfg)).expect("shard 1");
-        m1.start_static_route_sync();
+        m1.start_route_sync();
         assert!(
             !m1.route_thread_running(),
             "a worker leaves routes to shard 0"

@@ -261,6 +261,7 @@ fn full(cmd: &str) -> Option<ControlResponse> {
                 },
             ],
             netmap_key: Some("ab".repeat(32)),
+            exit_routes: Vec::new(),
         },
         "list_peers" => ControlResponse::ListPeers {
             ok: true,
@@ -565,6 +566,7 @@ fn bare(cmd: &str) -> Option<ControlResponse> {
             mesh_ipv4: None,
             relays: vec![],
             netmap_key: None,
+            exit_routes: Vec::new(),
         },
         "list_peers" => ControlResponse::ListPeers {
             ok: true,

@@ -41,6 +41,24 @@ pub fn stop_on_term(flag: &'static AtomicBool) -> io::Result<()> {
     Ok(())
 }
 
+/// Whether [`stop_on_term`] has installed its handler in this process.
+pub fn stop_flag_installed() -> bool {
+    !STOP_FLAG.load(Ordering::Acquire).is_null()
+}
+
+/// Terminates the process by SIGTERM's default action, after a stop flag
+/// set by [`stop_on_term`] let cleanup run: the handler was one-shot, so
+/// the default is back in place and the process ends as a SIGTERM would
+/// have ended it.
+pub fn terminate() -> ! {
+    // SAFETY: restoring SIGTERM's default disposition (no handler runs).
+    unsafe { libc::signal(libc::SIGTERM, libc::SIG_DFL) };
+    // SAFETY: raise(2) sends SIGTERM to this thread; its default action
+    // ends the process.
+    unsafe { libc::raise(libc::SIGTERM) };
+    std::process::exit(143)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -50,6 +68,7 @@ mod tests {
     fn first_sigterm_sets_the_flag() {
         static FLAG: AtomicBool = AtomicBool::new(false);
         stop_on_term(&FLAG).unwrap();
+        assert!(stop_flag_installed());
         // Both handlers are ours, one-shot, and restart interrupted calls.
         for sig in [libc::SIGTERM, libc::SIGINT] {
             // SAFETY: an all-zero sigaction is a valid out-parameter.

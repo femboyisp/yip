@@ -433,8 +433,12 @@ What differs from Linux:
   [the control socket roles](02-configuration.md)). Create the groups
   with `pw groupadd yip; pw groupadd yip-operators` (FreeBSD) or
   `groupadd yip; groupadd yip-operators` (OpenBSD).
-- **Controller exit routes** are held back: keeping the underlay out of an
-  exit route needs a route lookup the BSD route backend does not do yet.
+- **Exit routes** (a controller's, or a static `allowed_ips` `/0` or `/1`
+  pair) are held back while the family has any underlay address (peer,
+  relay, controller) other than a loopback one: keeping the underlay out of
+  an exit route needs a route lookup the BSD route backend does not do yet.
+  In practice a static `/0` does not go in on FreeBSD or OpenBSD; narrower
+  routes do.
 - **Suspend.** OpenBSD's monotonic clock already counts suspended time, so
   the key ratchet needs no correction there. FreeBSD has no clock that
   separates suspended time, so yipd cannot see a suspend that its monotonic
