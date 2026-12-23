@@ -117,6 +117,7 @@ impl PeerManager {
             hs,
             started_ms: now_ms,
             last_sent_ms: now_ms,
+            sent_us: (self.ping_clock)(),
             retry_ms,
             retries: 0,
             init_pkt,
@@ -230,6 +231,8 @@ impl PeerManager {
         }
         self.peers[idx].state = PeerSessionState::Idle;
         self.peers[idx].path.reset(now_ms);
+        // The RTT was the dropped session's (#558).
+        self.peers[idx].rtt_us = None;
         // Its report of our address stops counting a grace period later
         // (#527), unless the session comes back first.
         let pubkey = self.peers[idx].pubkey;
@@ -603,8 +606,11 @@ impl PeerManager {
                 // stale `relay` flag from a raced escalation (see the mirror in
                 // `handle_handshake_init`).
                 self.peers[idx].relay = false;
-                self.peers[idx].rtt_ms =
-                    Some(now_ms.saturating_sub(handshaking.last_sent_ms) as u32);
+                // A resent Init's reply may answer an earlier copy: the
+                // round trip is known only if the Init went out once (#558).
+                let rtt = (handshaking.last_sent_ms == handshaking.started_ms)
+                    .then(|| (self.ping_clock)().saturating_sub(handshaking.sent_us));
+                self.record_rtt(idx, rtt);
 
                 self.egress.clear();
                 let pending = std::mem::take(&mut self.peers[idx].pending_tun);

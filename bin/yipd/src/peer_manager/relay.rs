@@ -705,8 +705,10 @@ impl PeerManager {
                 self.peers[idx].path.committed(PathKind::Relayed);
                 self.peers[idx].path_kind = Some(PathKind::Relayed);
                 self.note_relayed_ok(idx, now_ms);
-                self.peers[idx].rtt_ms =
-                    Some(now_ms.saturating_sub(handshaking.last_sent_ms) as u32);
+                // Only an Init sent once times a round trip (#558).
+                let rtt = (handshaking.last_sent_ms == handshaking.started_ms)
+                    .then(|| (self.ping_clock)().saturating_sub(handshaking.sent_us));
+                self.record_rtt(idx, rtt);
 
                 self.egress.clear();
                 let pending = std::mem::take(&mut self.peers[idx].pending_tun);
@@ -1468,6 +1470,7 @@ mod tests {
                 init_pkt: init_pkt.clone(),
                 started_ms: 100,
                 last_sent_ms: 100,
+                sent_us: 0,
                 retry_ms: 1000,
                 target: mock_server(), // unused: the relay path overrides addressing
             });
@@ -1563,6 +1566,7 @@ mod tests {
                 init_pkt: init_pkt.clone(),
                 started_ms: 100,
                 last_sent_ms: 100,
+                sent_us: 0,
                 retry_ms: 1000,
                 target: mock_server(), // unused: this test never reaches addressing
             });

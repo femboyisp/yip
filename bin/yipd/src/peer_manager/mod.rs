@@ -189,6 +189,17 @@ const MAX_GOSSIP_TARGETS: usize = 4;
 /// again after the next digest.
 const MAX_GOSSIP_REPLIES: usize = 32;
 
+/// A peer's path as `routes`, `topology` and `trace` report it (#558).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PeerPath {
+    /// A session over the peer's own endpoint.
+    Direct,
+    /// A session through a relay.
+    Relayed,
+    /// No session, so no path to show.
+    NoPath,
+}
+
 /// An initiator handshake in flight, awaiting `[HandshakeResp]`. Boxed by
 /// [`PeerSessionState::Handshaking`] so that variant stays pointer-sized like
 /// `Established(Box<DataPlane>)` — `HandshakeState`/`init_pkt` are much
@@ -201,6 +212,10 @@ struct HandshakingState {
     started_ms: u64,
     /// When `[HandshakeInit]` was last (re)sent.
     last_sent_ms: u64,
+    /// When the Init first went out on the microsecond ping clock
+    /// ([`PeerManager::ping_clock`]): the handshake's round trip, if the
+    /// Init is never resent, is timed from it (#558).
+    sent_us: u64,
     /// The retransmit spacing to apply the NEXT time `last_sent_ms` is
     /// checked against `now_ms` (see the retransmit arm in `tick_dispatch`).
     /// Set to `HANDSHAKE_RETRY_MS` exactly when obfuscation is off (obf-off
@@ -432,7 +447,13 @@ struct Peer {
     rx_bytes: u64,
     tx_packets: u64,
     rx_packets: u64,
-    rtt_ms: Option<u32>,
+    /// The last round trip measured to the peer, in microseconds (#558):
+    /// its handshake, when the Init was never resent, or a `yipctl ping`
+    /// probe. It holds only on the path it was measured on: see
+    /// [`PeerManager::measured_rtt_us`].
+    rtt_us: Option<u64>,
+    /// The path `rtt_us` was measured on: (relayed, endpoint).
+    rtt_path: (bool, Option<SocketAddr>),
     transport_name: Option<String>,
     daita_engine: Option<yip_obf::DaitaEngine>,
 }
@@ -588,6 +609,9 @@ pub struct PeerManager {
     /// for Data/Control/Gossip. Set once, before the event loop starts (see
     /// [`PeerManager::set_obf_psk`]).
     obf_key: Option<[u8; 16]>,
+    /// What carries the tunnel when it is not raw UDP: "QUIC" or "TLS",
+    /// set by that event loop (`set_carrier`).
+    carrier: Option<&'static str>,
     /// Whether mesh membership/discovery is configured (true on all shards when
     /// enabled, even though `membership` itself only lives on shard 0).
     has_membership: bool,
@@ -952,7 +976,8 @@ impl PeerManager {
                 rx_bytes: 0,
                 tx_packets: 0,
                 rx_packets: 0,
-                rtt_ms: None,
+                rtt_us: None,
+                rtt_path: (false, None),
                 transport_name: None,
                 daita_engine: None,
             });
@@ -1011,6 +1036,7 @@ impl PeerManager {
             tun_scratch: Vec::new(),
             tun_batch_scratch: Vec::new(),
             obf_key: None,
+            carrier: None,
             roam_window_start_ms: 0,
             roam_keys_tried: 0,
             junk_rng: yip_obf::XorShift64::from_getrandom(),
@@ -1224,7 +1250,8 @@ impl PeerManager {
             rx_bytes: 0,
             tx_packets: 0,
             rx_packets: 0,
-            rtt_ms: None,
+            rtt_us: None,
+            rtt_path: (false, None),
             transport_name: None,
             daita_engine: None,
         });
@@ -1612,19 +1639,98 @@ impl PeerManager {
         (self.traffic_defense.clone(), stats, ratio)
     }
 
-    /// Whether peer `p` is reached directly (its own endpoint, no relay).
-    fn reached_direct(p: &Peer) -> bool {
-        matches!(
-            p.path_kind,
-            Some(PathKind::Direct) | Some(PathKind::Punched)
-        ) || (p.endpoint.is_some() && !p.relay)
+    /// The path `p` is on, as `routes`, `topology` and `trace` show it:
+    /// only an established session has one (#558).
+    fn path_of(p: &Peer) -> PeerPath {
+        if !matches!(p.state, PeerSessionState::Established(_)) {
+            PeerPath::NoPath
+        } else if p.relay {
+            PeerPath::Relayed
+        } else if p.endpoint.is_some() {
+            PeerPath::Direct
+        } else {
+            PeerPath::NoPath
+        }
+    }
+
+    /// The path a round trip measured now is on: see [`Self::measured_rtt_us`].
+    fn rtt_path_key(p: &Peer) -> (bool, Option<SocketAddr>) {
+        (p.relay, p.endpoint)
+    }
+
+    /// Record (or, with `None`, forget) the round trip to peer `idx`, as
+    /// measured on its current path.
+    pub(super) fn record_rtt(&mut self, idx: usize, rtt_us: Option<u64>) {
+        let p = &mut self.peers[idx];
+        p.rtt_us = rtt_us;
+        p.rtt_path = Self::rtt_path_key(p);
+        self.peer_stats_dirty = true;
+    }
+
+    /// The last round trip measured to `p`, in microseconds, if it still
+    /// holds: the session that measured it is up and the peer is on the
+    /// same path (relay or endpoint) as then. A drop, a switch between
+    /// direct and relayed, or a roam to another endpoint voids it (#558).
+    fn measured_rtt_us(p: &Peer) -> Option<u64> {
+        if !matches!(p.state, PeerSessionState::Established(_))
+            || p.rtt_path != Self::rtt_path_key(p)
+        {
+            return None;
+        }
+        p.rtt_us
+    }
+
+    /// Forget each RTT that no longer holds (see [`Self::measured_rtt_us`]),
+    /// so a peer that moves away from a path and back does not show the
+    /// old figure again.
+    fn forget_stale_rtts(&mut self) {
+        for p in &mut self.peers {
+            if p.rtt_us.is_some() && Self::measured_rtt_us(p).is_none() {
+                p.rtt_us = None;
+            }
+        }
+    }
+
+    /// [`Self::measured_rtt_us`] in milliseconds.
+    fn measured_rtt_ms(p: &Peer) -> Option<f64> {
+        Self::measured_rtt_us(p).map(|us| us as f64 / 1000.0)
+    }
+
+    /// The relay peer `idx`'s traffic goes through, if known.
+    pub(super) fn relay_addr(&self, idx: usize) -> Option<SocketAddr> {
+        if !self.relays.is_empty() {
+            let slot = self.relay_slot(idx).unwrap_or(0);
+            return self.relays.addrs().get(slot).copied();
+        }
+        self.peers[idx]
+            .relay_track
+            .via
+            .filter(|a| self.rdv_server_addrs.contains(a))
+            .or_else(|| self.rdv_server_addrs.first().copied())
+    }
+
+    /// What carries traffic to `p` on its current path: "relay", the
+    /// carrier (QUIC, TLS) when the node runs one, or raw UDP. Not the
+    /// peer's `transport_name`, a label that does not change the path.
+    fn transport_of(&self, p: &Peer) -> String {
+        if p.relay {
+            "relay".to_string()
+        } else if let Some(c) = self.carrier {
+            c.to_string()
+        } else {
+            "udp".to_string()
+        }
     }
 
     /// Bytes the tunnel adds to a packet sent to `p`, when that is fixed:
     /// a direct raw-UDP path without obfuscation, by the endpoint's address
-    /// family. `None` otherwise (relay, obfuscation, QUIC, no endpoint).
+    /// family. `None` otherwise (no path, relay, obfuscation, QUIC or TLS).
     fn wire_margin(&self, p: &Peer) -> Option<u16> {
-        if p.relay || self.obf_key.is_some() || self.max_egress_len.is_some() {
+        if Self::path_of(p) != PeerPath::Direct
+            || self.obf_key.is_some()
+            || self.max_egress_len.is_some()
+            || self.carrier.is_some()
+        {
             return None;
         }
         let overhead = if p.endpoint?.ip().to_canonical().is_ipv4() {
@@ -1635,38 +1741,45 @@ impl PeerManager {
         u16::try_from(overhead).ok()
     }
 
-    /// Route metric from a measured RTT: direct paths before relayed ones.
-    fn rtt_metric(direct: bool, rtt_ms: u32) -> u32 {
+    /// Route metric from a measured RTT (ms): direct paths before relayed ones.
+    fn rtt_metric(direct: bool, rtt_ms: f64) -> u32 {
+        let rtt = rtt_ms.round().clamp(0.0, 500.0) as u32;
         if direct {
-            10 + rtt_ms.min(500)
+            10 + rtt
         } else {
-            100 + rtt_ms.min(500) * 2
+            100 + rtt * 2
         }
     }
 
-    /// Return the active overlay routing table entries (#183). The metric
-    /// is `None` until the peer's RTT has been measured (#558).
+    /// Return the active overlay routing table entries (#183). A peer has a
+    /// path only with a session; the metric is `None` until its RTT has
+    /// been measured on that path (#558).
     pub fn routes(&self) -> Vec<crate::control::RouteEntry> {
         self.peers
             .iter()
-            .map(|p| {
-                let direct = Self::reached_direct(p);
-                let next_hop = if let Some(ep) = p.endpoint {
-                    ep.to_string()
-                } else if p.relay {
-                    "DERP Relay".to_string()
-                } else {
-                    "P2P Direct (pending)".to_string()
+            .enumerate()
+            .map(|(idx, p)| {
+                let path = Self::path_of(p);
+                let next_hop = match path {
+                    PeerPath::Direct => p
+                        .endpoint
+                        .map_or_else(|| "--".to_string(), |e| e.to_string()),
+                    PeerPath::Relayed => self
+                        .relay_addr(idx)
+                        .map_or_else(|| "relay".to_string(), |a| format!("relay {a}")),
+                    PeerPath::NoPath => "--".to_string(),
                 };
                 let peer_name: String = p.pubkey[..8].iter().map(|b| format!("{b:02x}")).collect();
+                let direct = path == PeerPath::Direct;
                 crate::control::RouteEntry {
                     prefix: format!("{}/128", p.addr),
                     next_hop,
                     peer_name,
                     direct,
+                    relayed: path == PeerPath::Relayed,
                     mtu: self.mtu as u16,
                     margin: self.wire_margin(p),
-                    metric: p.rtt_ms.map(|rtt| Self::rtt_metric(direct, rtt)),
+                    metric: Self::measured_rtt_ms(p).map(|rtt| Self::rtt_metric(direct, rtt)),
                 }
             })
             .collect()
@@ -1674,8 +1787,8 @@ impl PeerManager {
 
     /// Project the mesh peer connections into an interactive topology graph
     /// (#183). RTTs, metrics and latency categories are `None` for a peer
-    /// not yet measured, and a peer with no path counts as neither direct
-    /// nor relayed (#558).
+    /// not measured on its current path, and a peer without a session
+    /// counts as neither direct nor relayed (#558).
     pub fn topology(&self, device_name: &str) -> crate::control::MeshTopologyGraph {
         let self_node = crate::control::TopologyNode {
             id: "node-self".to_string(),
@@ -1701,13 +1814,14 @@ impl PeerManager {
         let total_peers = self.peers.len();
 
         for p in &self.peers {
-            let direct = Self::reached_direct(p);
-            if direct {
-                direct_peers += 1;
-            } else if p.relay {
-                relay_peers += 1;
+            let path = Self::path_of(p);
+            match path {
+                PeerPath::Direct => direct_peers += 1,
+                PeerPath::Relayed => relay_peers += 1,
+                PeerPath::NoPath => {}
             }
-            let rtt = p.rtt_ms.map(f64::from);
+            let direct = path == PeerPath::Direct;
+            let rtt = Self::measured_rtt_ms(p);
             measured.extend(rtt);
 
             let hex_id: String = p.pubkey[..8].iter().map(|b| format!("{b:02x}")).collect();
@@ -1719,17 +1833,17 @@ impl PeerManager {
                 label,
                 ip: p.addr.to_string(),
                 is_self: false,
-                is_relay: !direct && p.relay,
+                is_relay: path == PeerPath::Relayed,
                 rtt_ms: rtt,
                 kem_algo: "ML-KEM-768".to_string(),
                 rx_bytes: p.rx_bytes,
                 tx_bytes: p.tx_bytes,
             });
 
-            let latency_category = p.rtt_ms.map(|rtt| {
-                if rtt <= 20 {
+            let latency_category = rtt.map(|rtt| {
+                if rtt <= 20.0 {
                     crate::control::LatencyCategory::Optimal
-                } else if rtt <= 60 {
+                } else if rtt <= 60.0 {
                     crate::control::LatencyCategory::Normal
                 } else {
                     crate::control::LatencyCategory::Elevated
@@ -1740,8 +1854,9 @@ impl PeerManager {
                 source: "node-self".to_string(),
                 target: peer_id,
                 direct,
+                relayed: path == PeerPath::Relayed,
                 rtt_ms: rtt,
-                metric: p.rtt_ms.map(|rtt| Self::rtt_metric(direct, rtt)),
+                metric: rtt.map(|rtt| Self::rtt_metric(direct, rtt)),
                 latency_category,
             });
         }
@@ -2170,7 +2285,6 @@ impl PeerManager {
         self.last_tick_ms
     }
 
-    /// Handle an inbound control command directly on PeerManager.
     /// Answer a control request: a ping or trace later, from `tick` (its
     /// probes must not block the event loop); anything else now.
     pub fn handle_control_request(&mut self, req: crate::control::ControlRequest) {
@@ -2179,9 +2293,13 @@ impl PeerManager {
                 peer_node_id,
                 count,
                 timeout_ms,
-            } => self.start_ping(&peer_node_id, count, timeout_ms, req.responder),
+            } => {
+                self.start_ping(&peer_node_id, count, timeout_ms, req.responder);
+                self.watch_client(req.client);
+            }
             crate::control::ControlCmd::TracePath { peer_node_id } => {
-                self.start_trace(&peer_node_id, req.responder)
+                self.start_trace(&peer_node_id, req.responder);
+                self.watch_client(req.client);
             }
             cmd => {
                 let resp = self.handle_control_cmd(cmd);
@@ -2190,6 +2308,7 @@ impl PeerManager {
         }
     }
 
+    /// Handle an inbound control command directly on PeerManager.
     pub fn handle_control_cmd(
         &mut self,
         cmd: crate::control::ControlCmd,
@@ -2847,6 +2966,18 @@ impl PeerManager {
         (self.data_symbol_size, self.data_symbol_pinned)
     }
 
+    /// The rendezvous/relay servers' addresses, as configured now.
+    pub fn rendezvous_addrs(&self) -> Vec<SocketAddr> {
+        self.rdv_server_addrs.clone()
+    }
+
+    /// Name what carries the tunnel when it is not raw UDP ("QUIC",
+    /// "TLS"): `peers`, `routes` and `trace` show it as the transport, and
+    /// no fixed wire margin is reported (#558).
+    pub fn set_carrier(&mut self, carrier: &'static str) {
+        self.carrier = Some(carrier);
+    }
+
     /// Tell the manager the transport carries no datagram over `len` bytes
     /// (QUIC: the DATAGRAM budget, #533). From then on handshake flights are
     /// split into fragments of at most `len` bytes, encrypted control frames
@@ -3351,7 +3482,8 @@ impl PeerManager {
             rx_bytes: 0,
             tx_packets: 0,
             rx_packets: 0,
-            rtt_ms: None,
+            rtt_us: None,
+            rtt_path: (false, None),
             transport_name: transport,
             daita_engine: None,
         });
@@ -3738,6 +3870,8 @@ impl PeerManager {
                     t.clone()
                 } else if p.relay {
                     "Relay".to_string()
+                } else if let Some(c) = self.carrier {
+                    c.to_string()
                 } else if let Some(kind) = p.path_kind {
                     match kind {
                         PathKind::Direct => "Direct UDP".to_string(),
@@ -3797,7 +3931,7 @@ impl PeerManager {
                     rx_packets: p.rx_packets,
                     fec_recovered,
                     transport,
-                    rtt_ms: p.rtt_ms,
+                    rtt_ms: Self::measured_rtt_ms(p),
                     fec_ratio_pct,
                     cert_status,
                     allowed_ips,
@@ -5383,6 +5517,7 @@ impl PeerManager {
         }
         // Pings started above send their first probe in this tick.
         self.tick_pings();
+        self.forget_stale_rtts();
 
         if self.tick_egress.is_empty() {
             None

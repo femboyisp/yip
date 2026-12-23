@@ -244,6 +244,10 @@ impl XdpState {
 pub struct ControlRequest {
     pub cmd: ControlCmd,
     pub responder: Sender<ControlResponse>,
+    /// Gone (no strong count) once the client that asked has disconnected:
+    /// a ping or trace still in progress is then dropped, freeing its slot
+    /// (#558).
+    pub client: std::sync::Weak<()>,
 }
 
 /// Who may use the control socket, beyond root and the daemon's own user.
@@ -474,9 +478,13 @@ impl ControlHandle {
                     peer_node_id,
                     count,
                     timeout_ms,
-                } => pm.start_ping(&peer_node_id, count, timeout_ms, req.responder),
+                } => {
+                    pm.start_ping(&peer_node_id, count, timeout_ms, req.responder);
+                    pm.watch_client(req.client);
+                }
                 ControlCmd::TracePath { peer_node_id } => {
-                    pm.start_trace(&peer_node_id, req.responder)
+                    pm.start_trace(&peer_node_id, req.responder);
+                    pm.watch_client(req.client);
                 }
                 cmd => {
                     let resp = dispatch_cmd(pm, cmd, device_name, start_time);
@@ -971,7 +979,7 @@ fn handle_client(
                     "a request is UTF-8 JSON",
                 )),
                 Ok(text) if text.trim().is_empty() => None,
-                Ok(text) => match session.answer(text.trim(), &req_tx) {
+                Ok(text) => match session.answer(text.trim(), &req_tx, &writer) {
                     Ok(resp) => Some(resp),
                     Err((code, msg)) => {
                         let _ = send_response(&mut writer, &ControlResponse::err_with(code, msg));
@@ -1028,6 +1036,7 @@ impl Session {
         &mut self,
         line: &str,
         req_tx: &Sender<ControlRequest>,
+        client: &UnixStream,
     ) -> Result<ControlResponse, Refusal> {
         let refused = |(code, msg): Refusal| ControlResponse::err_with(code, msg);
         let cmd = match parse_command(line) {
@@ -1077,7 +1086,7 @@ impl Session {
                     if let Some(note) = note {
                         eprintln!("yipd: control: {note}");
                     }
-                    run_on_event_loop(req_tx, cmd)?
+                    run_on_event_loop(req_tx, cmd, client)?
                 }
             },
         })
@@ -1250,25 +1259,42 @@ fn check_fields(cmd: &ControlCmd, version: u32) -> Result<Option<&'static str>, 
 }
 
 /// Hand `cmd` to the event loop and wait for its response. `Err` is a
-/// response after which the connection should close.
+/// response after which the connection should close. If `client` hangs up
+/// meanwhile (a ping cancelled with Ctrl-C), stop waiting: the event loop
+/// then drops the request (#558).
 fn run_on_event_loop(
     req_tx: &Sender<ControlRequest>,
     cmd: ControlCmd,
+    client: &UnixStream,
 ) -> Result<ControlResponse, Refusal> {
+    use std::os::fd::AsRawFd;
     let (resp_tx, resp_rx) = channel();
+    let alive = std::sync::Arc::new(());
     let req = ControlRequest {
         cmd,
         responder: resp_tx,
+        client: std::sync::Arc::downgrade(&alive),
     };
     if req_tx.send(req).is_err() {
         return Err((ErrorCode::ShuttingDown, "server shutting down".into()));
     }
-    resp_rx.recv().map_err(|_| {
-        (
-            ErrorCode::ShuttingDown,
-            "request dropped by event loop".into(),
-        )
-    })
+    loop {
+        match resp_rx.recv_timeout(std::time::Duration::from_millis(100)) {
+            Ok(resp) => return Ok(resp),
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                if yip_io::epoll::peer_hung_up(client.as_raw_fd()) {
+                    drop(alive);
+                    return Err((ErrorCode::ShuttingDown, "client went away".into()));
+                }
+            }
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                return Err((
+                    ErrorCode::ShuttingDown,
+                    "request dropped by event loop".into(),
+                ))
+            }
+        }
+    }
 }
 
 fn send_response(writer: &mut UnixStream, resp: &ControlResponse) -> std::io::Result<()> {
@@ -2014,6 +2040,9 @@ pub fn format_cli_status(resp: &ControlResponse) -> Result<String, &str> {
 pub enum CliError {
     Msg(String),
     Write(std::io::Error),
+    /// The command printed its result, which is a failure (a ping with no
+    /// reply, an unreachable trace): exit non-zero without another message.
+    Failed(String),
 }
 
 impl From<String> for CliError {
@@ -2031,7 +2060,7 @@ impl From<&str> for CliError {
 impl std::fmt::Display for CliError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            CliError::Msg(m) => f.write_str(m),
+            CliError::Msg(m) | CliError::Failed(m) => f.write_str(m),
             CliError::Write(e) => write!(f, "cannot write output: {e}"),
         }
     }
@@ -2058,10 +2087,24 @@ impl std::fmt::Display for WriteFailed {
 
 impl std::error::Error for WriteFailed {}
 
+/// A result already printed that is a failure, as the `io::Error` payload
+/// made from [`CliError::Failed`].
+#[derive(Debug)]
+struct ResultFailed(String);
+
+impl std::fmt::Display for ResultFailed {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for ResultFailed {}
+
 impl From<CliError> for std::io::Error {
     fn from(e: CliError) -> Self {
         match e {
             CliError::Msg(m) => std::io::Error::other(m),
+            CliError::Failed(m) => std::io::Error::other(ResultFailed(m)),
             // The kind survives: a closed pipe is still `BrokenPipe`.
             CliError::Write(w) => {
                 let kind = w.kind();
@@ -2069,6 +2112,12 @@ impl From<CliError> for std::io::Error {
             }
         }
     }
+}
+
+/// Whether `e` is a printed result that is a failure, see
+/// [`CliError::Failed`]: exit non-zero, print nothing more.
+pub fn is_result_failure(e: &std::io::Error) -> bool {
+    e.get_ref().is_some_and(|r| r.is::<ResultFailed>())
 }
 
 /// Whether `e` is a failed write to the terminal, see [`CliError::Write`].
@@ -2148,10 +2197,7 @@ pub fn show_peers(query: &mut Query<'_>, json: bool, out: &mut dyn Write) -> Res
                     .endpoint
                     .map(|a| a.to_string())
                     .unwrap_or_else(|| "none".into());
-                let rtt_str = p
-                    .rtt_ms
-                    .map(|ms| format!("{ms} ms"))
-                    .unwrap_or_else(|| "--".into());
+                let rtt_str = fmt_rtt(p.rtt_ms);
                 let traffic = format!(
                     "{} / {}",
                     format_bytes(p.tx_bytes),
@@ -2233,7 +2279,15 @@ pub fn ping(
         timeout_ms,
     })?;
     if json {
-        return print_json(&resp, out);
+        print_json(&resp, out)?;
+        return match resp {
+            ControlResponse::PingPeer { received: 0, .. } => {
+                Err(CliError::Failed("no reply".into()))
+            }
+            ControlResponse::PingPeer { .. } => Ok(()),
+            ControlResponse::Err { error, .. } => Err(CliError::Failed(error)),
+            _ => Err("unexpected response format from daemon".into()),
+        };
     }
     match resp {
         ControlResponse::PingPeer {
@@ -2253,9 +2307,11 @@ pub fn ping(
         } => {
             let mut print = || -> std::io::Result<()> {
                 let ep_str = endpoint.as_deref().unwrap_or("overlay-mesh");
+                // No byte counts: an echo probe is an encrypted control
+                // frame whose size depends on padding (#558).
                 writeln!(
                     out,
-                    "\x1b[1mPING\x1b[0m \x1b[36m{}\x1b[0m ({}): 56 data bytes",
+                    "\x1b[1mPING\x1b[0m \x1b[36m{}\x1b[0m ({}): echo probes over the session",
                     target, ep_str
                 )?;
                 if !replies.is_empty() {
@@ -2264,7 +2320,7 @@ pub fn ping(
                         match reply {
                             Some(rtt) => writeln!(
                                 out,
-                                "64 bytes from {}: seq={} time={:.2} ms",
+                                "reply from {}: seq={} time={:.3} ms",
                                 target,
                                 seq + 1,
                                 rtt
@@ -2280,7 +2336,7 @@ pub fn ping(
                     for (seq, sample) in samples.iter().enumerate() {
                         writeln!(
                             out,
-                            "64 bytes from {}: seq={} time={:.2} ms",
+                            "reply from {}: seq={} time={:.3} ms",
                             target,
                             seq + 1,
                             sample
@@ -2289,17 +2345,18 @@ pub fn ping(
                 }
                 writeln!(out)?;
                 writeln!(out, "--- {} ping statistics ---", target)?;
-                let loss_color = if packet_loss_pct == 0.0 {
-                    "\x1b[32m"
-                } else if packet_loss_pct < 20.0 {
-                    "\x1b[33m"
-                } else {
-                    "\x1b[31m"
+                let loss_color = match packet_loss_pct {
+                    Some(0.0) => "\x1b[32m",
+                    Some(l) if l < 20.0 => "\x1b[33m",
+                    _ => "\x1b[31m",
                 };
                 writeln!(
                     out,
-                    "{} packets transmitted, {} received, {}{:.1}% packet loss\x1b[0m",
-                    sent, received, loss_color, packet_loss_pct
+                    "{} probes transmitted, {} received, {}{} packet loss\x1b[0m",
+                    sent,
+                    received,
+                    loss_color,
+                    packet_loss_pct.map_or_else(|| "--".to_string(), |l| format!("{l:.1}%"))
                 )?;
                 if let (Some(min), Some(avg), Some(max), Some(stddev)) =
                     (min_rtt_ms, avg_rtt_ms, max_rtt_ms, stddev_rtt_ms)
@@ -2315,13 +2372,28 @@ pub fn ping(
                 }
                 Ok(())
             };
-            wr(print())
+            wr(print())?;
+            if received == 0 {
+                return Err(CliError::Failed("no reply".into()));
+            }
+            Ok(())
         }
         ControlResponse::Err { error, .. } => {
             wr(writeln!(err, "\x1b[1;31m✗\x1b[0m Error: {error}"))?;
-            Err(error.into())
+            Err(CliError::Failed(error))
         }
         _ => Err("unexpected response format from daemon".into()),
+    }
+}
+
+/// A peer's RTT for the `peers` table: whole milliseconds from 10 ms,
+/// one decimal below (so a LAN peer's 0.4 ms is not "0 ms"), `--` when
+/// not measured (#558).
+fn fmt_rtt(ms: Option<f64>) -> String {
+    match ms {
+        Some(v) if v >= 10.0 => format!("{v:.0} ms"),
+        Some(v) => format!("{v:.1} ms"),
+        None => "--".to_string(),
     }
 }
 
@@ -2330,7 +2402,9 @@ fn fmt_ms(ms: Option<f64>, decimals: usize, unit: &str) -> String {
     ms.map_or_else(|| "--".to_string(), |v| format!("{v:.decimals$}{unit}"))
 }
 
-/// Trace the multi-hop path and segment latencies across the mesh (#187).
+/// Trace the path to a peer (#187): one echo probe over its session,
+/// reported as the hop to it, direct or through its relay, with the
+/// round trip it measured (#558).
 pub fn run_cli_trace(socket_path: &Path, target: &str, json: bool) -> Result<(), CliError> {
     trace(
         &mut |cmd| client_query(socket_path, cmd),
@@ -2354,7 +2428,15 @@ pub fn trace(
         peer_node_id: target.to_string(),
     })?;
     if json {
-        return print_json(&resp, out);
+        print_json(&resp, out)?;
+        return match resp {
+            ControlResponse::TracePath {
+                reachable: true, ..
+            } => Ok(()),
+            ControlResponse::TracePath { .. } => Err(CliError::Failed("unreachable".into())),
+            ControlResponse::Err { error, .. } => Err(CliError::Failed(error)),
+            _ => Err("unexpected response format from daemon".into()),
+        };
     }
     match resp {
         ControlResponse::TracePath {
@@ -2373,7 +2455,12 @@ pub fn trace(
                     hops.len().max(1)
                 )?;
                 if !reachable {
-                    writeln!(out, "  \x1b[1;31m* * * Destination unreachable (session not established or peer offline)\x1b[0m")?;
+                    if hops.is_empty() {
+                        // Nothing was probed: no session (#558).
+                        writeln!(out, "  \x1b[1;31m* * * not probed\x1b[0m")?;
+                    } else {
+                        writeln!(out, "  \x1b[1;31m* * * no reply\x1b[0m")?;
+                    }
                     if let Some(hint) = &hint {
                         writeln!(out, "note: {hint}")?;
                     }
@@ -2403,11 +2490,15 @@ pub fn trace(
                     fmt_ms(total_rtt_ms, 2, " ms")
                 )
             };
-            wr(print())
+            wr(print())?;
+            if !reachable {
+                return Err(CliError::Failed("unreachable".into()));
+            }
+            Ok(())
         }
         ControlResponse::Err { error, .. } => {
             wr(writeln!(err, "\x1b[1;31m✗\x1b[0m Error: {error}"))?;
-            Err(error.into())
+            Err(CliError::Failed(error))
         }
         _ => Err("unexpected response format from daemon".into()),
     }
@@ -2895,8 +2986,10 @@ pub fn show_routes(query: &mut Query<'_>, json: bool, out: &mut dyn Write) -> Re
                 for r in &routes {
                     let kind_str = if r.direct {
                         "\x1b[1;32mDirect\x1b[0m"
-                    } else {
+                    } else if r.relayed {
                         "\x1b[1;33mRelayed\x1b[0m"
+                    } else {
+                        "\x1b[90mno path\x1b[0m"
                     };
                     writeln!(
                         out,
@@ -2975,7 +3068,13 @@ pub fn show_topology(
                 if !topology.links.is_empty() {
                     writeln!(out, "\n  \x1b[1mLinks:\x1b[0m")?;
                     for l in &topology.links {
-                        let direct_str = if l.direct { "Direct P2P" } else { "Relayed" };
+                        let direct_str = if l.direct {
+                            "Direct P2P"
+                        } else if l.relayed {
+                            "Relayed"
+                        } else {
+                            "no path"
+                        };
                         let cat_color = match l.latency_category {
                             Some(LatencyCategory::Optimal) => "\x1b[1;32mOptimal\x1b[0m",
                             Some(LatencyCategory::Normal) => "\x1b[1;36mNormal\x1b[0m",
@@ -3576,10 +3675,7 @@ pub fn render_top_dashboard(
             .endpoint
             .map(|a| a.to_string())
             .unwrap_or_else(|| "none".into());
-        let rtt_str = p
-            .rtt_ms
-            .map(|ms| format!("{ms} ms"))
-            .unwrap_or_else(|| "--".into());
+        let rtt_str = fmt_rtt(p.rtt_ms);
         let traffic = format!(
             "{} / {}",
             format_bytes(p.tx_bytes),
@@ -5155,7 +5251,7 @@ mod tests {
             rx_packets: 50_000,
             fec_recovered: 150,
             transport: "Direct UDP".into(),
-            rtt_ms: Some(28),
+            rtt_ms: Some(28.0),
             fec_ratio_pct: 3,
             cert_status: "CA valid".into(),
             alias: None,
@@ -5315,11 +5411,12 @@ mod tests {
         assert!(run_cli_peers(path, true).is_ok());
         // 10.0.0.1 has an endpoint but no session: an error, not numbers.
         assert!(run_cli_ping(path, "10.0.0.1", 1, 1000, false).is_err());
-        assert!(run_cli_ping(path, "10.0.0.1", 1, 1000, true).is_ok());
+        // No session, so nothing probed: every form exits non-zero (#558).
+        assert!(run_cli_ping(path, "10.0.0.1", 1, 1000, true).is_err());
         assert!(run_cli_ping(path, "nonexistent", 1, 1000, false).is_err());
-        assert!(run_cli_trace(path, "10.0.0.1", false).is_ok());
-        assert!(run_cli_trace(path, "10.0.0.1", true).is_ok());
-        assert!(run_cli_trace(path, "nonexistent", false).is_ok());
+        assert!(run_cli_trace(path, "10.0.0.1", false).is_err());
+        assert!(run_cli_trace(path, "10.0.0.1", true).is_err());
+        assert!(run_cli_trace(path, "nonexistent", false).is_err());
         assert!(run_cli_peer_add(
             path,
             &"04".repeat(32),
@@ -5711,9 +5808,10 @@ mod tests {
                 assert!(ok);
                 assert_eq!(routes.len(), 1);
                 assert_eq!(routes[0].mtu, 1420);
-                assert_eq!(routes[0].margin, Some(80));
+                // An endpoint but no session: no path yet (#558).
+                assert_eq!(routes[0].margin, None);
                 assert_eq!(routes[0].metric, None, "no RTT measured yet");
-                assert!(routes[0].direct);
+                assert!(!routes[0].direct && !routes[0].relayed);
             }
             other => panic!("unexpected response: {:?}", other),
         }
@@ -5724,14 +5822,15 @@ mod tests {
             ControlResponse::Topology { ok, topology } => {
                 assert!(ok);
                 assert_eq!(topology.total_peers, 1);
-                assert_eq!(topology.direct_peers, 1);
+                // No session: neither direct nor relayed (#558).
+                assert_eq!(topology.direct_peers, 0);
                 assert_eq!(topology.relay_peers, 0);
                 assert_eq!(topology.nodes.len(), 2);
                 assert!(topology.nodes[0].is_self);
                 assert_eq!(topology.nodes[0].kem_algo, "ML-KEM-768");
                 assert_eq!(topology.links.len(), 1);
                 assert_eq!(topology.links[0].source, "node-self");
-                assert!(topology.links[0].direct);
+                assert!(!topology.links[0].direct && !topology.links[0].relayed);
                 assert_eq!(topology.links[0].rtt_ms, None);
                 assert_eq!(topology.links[0].latency_category, None);
                 assert_eq!(topology.avg_rtt_ms, None);
@@ -6587,7 +6686,7 @@ mod tests {
                 endpoint: None,
                 sent: 3,
                 received: 2,
-                packet_loss_pct: 100.0 / 3.0,
+                packet_loss_pct: Some(100.0 / 3.0),
                 min_rtt_ms: Some(1.5),
                 avg_rtt_ms: Some(2.0),
                 max_rtt_ms: Some(2.5),
@@ -6602,9 +6701,9 @@ mod tests {
         let out = String::from_utf8(out).unwrap();
         assert!(
             out.contains(
-                "64 bytes from x: seq=1 time=1.50 ms\n\
+                "reply from x: seq=1 time=1.500 ms\n\
                  Request timeout for seq 2\n\
-                 64 bytes from x: seq=3 time=2.50 ms\n"
+                 reply from x: seq=3 time=2.500 ms\n"
             ),
             "{out}"
         );
@@ -6646,9 +6745,10 @@ mod tests {
                 ok: true,
                 routes: vec![RouteEntry {
                     prefix: "fd00::2/128".into(),
-                    next_hop: "DERP Relay".into(),
+                    next_hop: "--".into(),
                     peer_name: "pal".into(),
                     direct: false,
+                    relayed: false,
                     mtu: 1420,
                     margin: None,
                     metric: None,
@@ -6686,7 +6786,7 @@ mod tests {
         assert!(out.contains("avg -- RTT"), "{out}");
         assert!(out.contains("fd00::2"), "{out}");
         assert!(
-            out.contains("node-self -> node-pal (Relayed, --, metric --, category: --)"),
+            out.contains("node-self -> node-pal (no path, --, metric --, category: --)"),
             "{out}"
         );
         assert!(!out.contains("ms"), "{out}");
@@ -6702,9 +6802,11 @@ mod tests {
             })
         };
         let (mut out, mut err) = (Vec::new(), Vec::new());
-        trace(&mut tr, "pal", false, &mut out, &mut err).unwrap();
+        // Not reachable: printed, then a failing exit status.
+        let failed = trace(&mut tr, "pal", false, &mut out, &mut err).unwrap_err();
+        assert!(matches!(failed, CliError::Failed(_)));
         let out = String::from_utf8(out).unwrap();
-        assert!(out.contains("Destination unreachable"), "{out}");
+        assert!(out.contains("not probed"), "{out}");
         assert!(out.ends_with("note: no session with peer 'pal'\n"), "{out}");
     }
 }

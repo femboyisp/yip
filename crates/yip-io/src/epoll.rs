@@ -259,6 +259,90 @@ impl Drop for Epoll {
     }
 }
 
+/// Whether the other end of the connected socket `fd` has closed it
+/// completely (`POLLHUP` or `POLLERR`), without reading from it. A peer
+/// that only shut down its write side (it still reads) does not count: for
+/// a Unix stream socket that is `POLLRDHUP`, not `POLLHUP`. yipd's control
+/// socket uses it to notice a client that went away mid-ping (#558).
+pub fn peer_hung_up(fd: RawFd) -> bool {
+    let mut pfd = libc::pollfd {
+        fd,
+        events: 0,
+        revents: 0,
+    };
+    // SAFETY: one valid pollfd for the duration of the call; a zero timeout
+    // never blocks.
+    let r = unsafe { libc::poll(&raw mut pfd, 1, 0) };
+    r > 0 && pfd.revents & (libc::POLLHUP | libc::POLLERR) != 0
+}
+
+/// An eventfd one thread writes to wake another that sleeps in
+/// [`Epoll::wait`] with [`EventWake::fd`] added: yipd's worker shards wake
+/// shard 0 when they forward it a control frame, so an echo probe is
+/// answered and timed at once, not at shard 0's next poll timeout (#558).
+///
+/// Wakes coalesce: after one [`EventWake::wake`], further ones cost no
+/// syscall until the waiter calls [`EventWake::drain`].
+pub struct EventWake {
+    fd: std::os::fd::OwnedFd,
+    pending: std::sync::atomic::AtomicBool,
+}
+
+impl EventWake {
+    /// A fresh, non-blocking eventfd with nothing pending.
+    pub fn new() -> io::Result<Self> {
+        use std::os::fd::FromRawFd;
+        // SAFETY: plain eventfd(2) call with no pointers; the result is checked.
+        let fd = unsafe { libc::eventfd(0, libc::EFD_NONBLOCK | libc::EFD_CLOEXEC) };
+        if fd < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: eventfd(2) just returned this fd and nothing else owns it.
+        let fd = unsafe { std::os::fd::OwnedFd::from_raw_fd(fd) };
+        Ok(Self {
+            fd,
+            pending: std::sync::atomic::AtomicBool::new(false),
+        })
+    }
+
+    /// The fd to add to the waiter's [`Epoll`]; readable once woken.
+    pub fn fd(&self) -> RawFd {
+        use std::os::fd::AsRawFd;
+        self.fd.as_raw_fd()
+    }
+
+    /// Make [`EventWake::fd`] readable, unless a wake is already pending.
+    /// Call it after publishing the work (e.g. pushing to a ring).
+    pub fn wake(&self) {
+        use std::os::fd::AsRawFd;
+        if self.pending.swap(true, std::sync::atomic::Ordering::SeqCst) {
+            return;
+        }
+        let one: u64 = 1;
+        // SAFETY: writes 8 bytes from a live u64 to our own open eventfd.
+        // A failed write (EAGAIN at counter saturation) already means "woken".
+        let _ = unsafe { libc::write(self.fd.as_raw_fd(), std::ptr::from_ref(&one).cast(), 8) };
+    }
+
+    /// Consume a wake, before looking for the work: the fd is no longer
+    /// readable and the next [`EventWake::wake`] writes again. Work
+    /// published by a wake that found one still pending is published
+    /// before this returns, so the waiter's look afterwards sees it.
+    pub fn drain(&self) {
+        use std::os::fd::AsRawFd;
+        let mut buf: u64 = 0;
+        // SAFETY: reads 8 bytes into a live u64 from our own nonblocking
+        // eventfd; EAGAIN (nothing to drain) is fine.
+        let _ = unsafe { libc::read(self.fd.as_raw_fd(), std::ptr::from_mut(&mut buf).cast(), 8) };
+        // Cleared after the read: a wake between the two found `pending`
+        // set and skipped its write, and its work is already published.
+        // A swap (a read-modify-write) synchronizes with that wake's swap,
+        // so the work it published is visible here.
+        self.pending
+            .swap(false, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -421,5 +505,35 @@ mod tests {
         unsafe { libc::close(rx) };
         // SAFETY: `tx` is likewise open, owned here, and closed only once.
         unsafe { libc::close(tx) };
+    }
+
+    #[test]
+    fn event_wake_wakes_epoll_once_until_drained() {
+        let (a, b) = std::os::unix::net::UnixDatagram::pair().unwrap();
+        let (c, d) = std::os::unix::net::UnixDatagram::pair().unwrap();
+        use std::os::fd::AsRawFd;
+        let ep = Epoll::new(a.as_raw_fd(), c.as_raw_fd()).unwrap();
+        let w = EventWake::new().unwrap();
+        ep.add(w.fd(), w.fd() as u64).unwrap();
+        assert_eq!(ep.wait(0).unwrap(), Ready::default(), "nothing yet");
+        w.wake();
+        w.wake();
+        assert!(ep.wait(1000).unwrap().other, "woken");
+        w.drain();
+        assert_eq!(ep.wait(0).unwrap(), Ready::default(), "drained");
+        w.wake();
+        assert!(ep.wait(1000).unwrap().other, "woken again after a drain");
+        drop((b, d));
+    }
+
+    #[test]
+    fn peer_hung_up_on_close_but_not_on_write_shutdown() {
+        use std::os::fd::AsRawFd;
+        let (a, b) = std::os::unix::net::UnixStream::pair().unwrap();
+        assert!(!peer_hung_up(a.as_raw_fd()), "connected");
+        b.shutdown(std::net::Shutdown::Write).unwrap();
+        assert!(!peer_hung_up(a.as_raw_fd()), "half-closed: still reading");
+        drop(b);
+        assert!(peer_hung_up(a.as_raw_fd()), "closed");
     }
 }

@@ -545,7 +545,8 @@ pub enum ControlResponse {
         endpoint: Option<String>,
         sent: u32,
         received: u32,
-        packet_loss_pct: f64,
+        /// Lost probes in percent of those sent; `None` when none was sent.
+        packet_loss_pct: Option<f64>,
         min_rtt_ms: Option<f64>,
         avg_rtt_ms: Option<f64>,
         max_rtt_ms: Option<f64>,
@@ -924,7 +925,12 @@ pub struct RouteEntry {
     pub prefix: String,
     pub next_hop: String,
     pub peer_name: String,
+    /// A session over the peer's own endpoint.
     pub direct: bool,
+    /// A session through a relay. Neither this nor `direct`: no session,
+    /// so no path (#558).
+    #[serde(default)]
+    pub relayed: bool,
     pub mtu: u16,
     /// Bytes the tunnel adds to each packet on this path (outer IP, UDP and
     /// yip framing); `None` when it is not fixed (relayed, obfuscated or
@@ -969,6 +975,9 @@ pub struct TopologyLink {
     pub source: String,
     pub target: String,
     pub direct: bool,
+    /// Through a relay; neither this nor `direct`: no path yet (#558).
+    #[serde(default)]
+    pub relayed: bool,
     /// The measured RTT, `None` until measured; `metric` and
     /// `latency_category` are `None` with it.
     #[serde(default)]

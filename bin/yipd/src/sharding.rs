@@ -1245,6 +1245,11 @@ pub fn run_sharded(config: Config, num_shards: usize) -> io::Result<()> {
         eprintln!("yipd: cannot steer packets to shards ({e}); one shard will receive all of a peer's traffic");
     }
 
+    // Worker shards wake shard 0 when they forward it a peer control frame,
+    // so it answers and times echo probes at once, not at its next poll
+    // timeout (#558).
+    let shard0_wake = std::sync::Arc::new(yip_io::epoll::EventWake::new()?);
+
     // Set up N x (N - 1) SPSC ring buffer matrix
     let mut tx_matrix: Vec<Vec<Option<yip_io::spsc::SpscProducer<OutboundPacket, 8192>>>> = (0
         ..num_shards)
@@ -1332,6 +1337,7 @@ pub fn run_sharded(config: Config, num_shards: usize) -> io::Result<()> {
         let relay_addrs = relay_addrs.clone();
         let mut xdp_path = xdp_paths[shard_id].take();
         let xdp_summary = xdp_summary.clone();
+        let shard0_wake = std::sync::Arc::clone(&shard0_wake);
 
         let handle = std::thread::Builder::new()
             .name(format!("yipd-shard-{shard_id}"))
@@ -1381,6 +1387,12 @@ pub fn run_sharded(config: Config, num_shards: usize) -> io::Result<()> {
                 for &fd in &xsk_fds {
                     poller.add(fd, fd as u64)?;
                 }
+                if shard_id == 0 {
+                    poller.add(shard0_wake.fd(), shard0_wake.fd() as u64)?;
+                }
+                // Datagrams from a relay are forwarded to shard 0 too, bulk
+                // data included: those do not wake it (#558).
+                let relay_srcs = manager.rendezvous_addrs();
                 // Whether the AF_XDP sockets are in the epoll set. While the
                 // loop spins (wait(0)) it reads the RX rings directly, so
                 // they are taken out: a socket nobody sleeps on costs the
@@ -1498,6 +1510,12 @@ pub fn run_sharded(config: Config, num_shards: usize) -> io::Result<()> {
                         break;
                     }
 
+                    // Consume a worker's wake before the inboxes are read
+                    // below (step 3), so nothing it forwarded is missed.
+                    if shard_id == 0 && ready.other {
+                        shard0_wake.drain();
+                    }
+
                     // Refresh cached_now_ms upon reactor wakeup
                     let wakeup_now = std::time::Instant::now();
                     cached_now_ms = u64::try_from(wakeup_now.duration_since(start).as_millis())
@@ -1551,13 +1569,16 @@ pub fn run_sharded(config: Config, num_shards: usize) -> io::Result<()> {
                                     ) {
                                         crate::peer_manager::ShardUdpOutcome::ForwardToShard0 => {
                                             if let Some(Some(ref tx)) = tx_channels.first() {
-                                                push_spsc(
+                                                if push_spsc(
                                                     tx,
                                                     ShardMsg::PeerDatagram(
                                                         payload.to_vec(),
                                                         dg.src,
                                                     ),
-                                                );
+                                                ) && !relay_srcs.contains(&dg.src)
+                                                {
+                                                    shard0_wake.wake();
+                                                }
                                             }
                                             continue;
                                         }

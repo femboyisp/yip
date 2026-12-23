@@ -19,9 +19,11 @@ pub const INNER_TYPE_ECHO_REQUEST: u8 = 0x02;
 /// Inner payload type for the answer to an [`INNER_TYPE_ECHO_REQUEST`].
 pub const INNER_TYPE_ECHO_REPLY: u8 = 0x03;
 
-/// Length of an echo request or reply payload: an 8-byte probe-run id and
-/// a 2-byte sequence number, both big-endian. Any other length is dropped.
-pub const ECHO_PAYLOAD_LEN: usize = 10;
+/// Length of an echo request or reply payload: an 8-byte probe-run id, a
+/// 2-byte sequence number (both big-endian) and an 8-byte random value
+/// drawn for each probe, so no reply can be sent before its request is
+/// read. Any other length is dropped.
+pub const ECHO_PAYLOAD_LEN: usize = 18;
 
 /// Minimum valid length for an encrypted control frame:
 /// 1 (packet type) + 8 (nonce) + 16 (Poly1305 tag) + 3 (inner type + payload length header).

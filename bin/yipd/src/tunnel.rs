@@ -468,6 +468,7 @@ pub fn run(mut config: Config) -> io::Result<()> {
             .filter_map(|p| p.endpoint.map(|ep| (p.public_key, ep)))
             .collect();
         note_pipeline_unsupported(&config, "transport=quic", "the QUIC loop");
+        manager.set_carrier("QUIC");
         let sock = udp_sock
             .take()
             .expect("UDP socket bound up front for QUIC transport");
@@ -487,6 +488,7 @@ pub fn run(mut config: Config) -> io::Result<()> {
             .filter_map(|p| p.endpoint.map(|ep| (p.public_key, ep)))
             .collect();
         note_pipeline_unsupported(&config, "transport=tls", "the TLS loop");
+        manager.set_carrier("TLS");
         return crate::tls::run_tls(
             tun_fd,
             &mut manager,

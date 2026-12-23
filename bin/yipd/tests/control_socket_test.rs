@@ -216,8 +216,11 @@ fn control_socket_tick_integration() {
     assert!(line.contains("\"ok\":true"));
     assert!(line.contains("\"prefix\":"));
     assert!(line.contains("\"mtu\":1420"));
-    // IPv4 endpoint: 20 B IPv4 + 8 B UDP + 52 B yip framing.
-    assert!(line.contains("\"margin\":80"), "{line}");
+    // An endpoint but no session: no path, so no margin or direct hop
+    // made up (#558).
+    assert!(line.contains("\"margin\":null"), "{line}");
+    assert!(line.contains("\"direct\":false"), "{line}");
+    assert!(line.contains("\"relayed\":false"), "{line}");
     // No RTT measured yet, so no metric made up from one (#558).
     assert!(line.contains("\"metric\":null"), "{line}");
 
@@ -312,13 +315,13 @@ fn control_socket_tick_integration() {
     reader.read_line(&mut line).unwrap();
     assert!(line.contains("\"ok\":true"));
     assert!(line.contains("\"target\":\"0101010101010101\""));
-    // An endpoint but no session: unreachable, and no hop is made up (#558).
+    // An endpoint but no session: not probed, and no hop is made up (#558).
     assert!(line.contains("\"reachable\":false"), "{line}");
     assert!(line.contains("\"hops\":[]"), "{line}");
     assert!(line.contains("\"total_rtt_ms\":null"), "{line}");
 
     // 17. ping_peer to a peer with an endpoint but no session (#187): it is
-    // unreachable, and no RTT or loss is made up for it (#558).
+    // not probed, and no RTT or loss is made up for it (#558).
     writer
         .write_all(
             b"{\"cmd\":\"ping_peer\",\"peer_node_id\":\"0101010101010101\",\"count\":3,\"timeout_ms\":2000}\n",
@@ -335,5 +338,6 @@ fn control_socket_tick_integration() {
     reader.read_line(&mut line).unwrap();
     assert!(line.contains("\"ok\":false"), "{line}");
     assert!(line.contains("no session"), "{line}");
+    assert!(line.contains("not probed"), "{line}");
     assert!(!line.contains("rtt"), "{line}");
 }
