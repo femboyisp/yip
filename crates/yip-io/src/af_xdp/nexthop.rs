@@ -904,6 +904,82 @@ pub fn rx_queues_in_use(ifname: &str) -> io::Result<Option<u32>> {
     Ok(channels_in_use(&ch))
 }
 
+/// `struct ethtool_drvinfo` (`ETHTOOL_GDRVINFO`).
+#[repr(C)]
+struct EthtoolDrvinfo {
+    cmd: u32,
+    driver: [u8; 32],
+    version: [u8; 32],
+    fw_version: [u8; 32],
+    bus_info: [u8; 32],
+    erom_version: [u8; 32],
+    reserved2: [u8; 12],
+    n_priv_flags: u32,
+    n_stats: u32,
+    testinfo_len: u32,
+    eedump_len: u32,
+    regdump_len: u32,
+}
+
+const ETHTOOL_GDRVINFO: u32 = 0x3;
+
+/// The text before the first NUL of a fixed-size C string field.
+fn c_field(b: &[u8]) -> String {
+    let end = b.iter().position(|&c| c == 0).unwrap_or(b.len());
+    String::from_utf8_lossy(&b[..end]).into_owned()
+}
+
+/// The driver behind `ifname`, as `ethtool -i` names it (`veth`, `ena`,
+/// `mlx5_core`, ...).
+pub fn driver_name(ifname: &str) -> io::Result<String> {
+    let name = ifname.as_bytes();
+    if name.is_empty() || name.len() >= libc::IFNAMSIZ || name.contains(&0) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("bad interface name {ifname:?}"),
+        ));
+    }
+    let mut info = EthtoolDrvinfo {
+        cmd: ETHTOOL_GDRVINFO,
+        driver: [0; 32],
+        version: [0; 32],
+        fw_version: [0; 32],
+        bus_info: [0; 32],
+        erom_version: [0; 32],
+        reserved2: [0; 12],
+        n_priv_flags: 0,
+        n_stats: 0,
+        testinfo_len: 0,
+        eedump_len: 0,
+        regdump_len: 0,
+    };
+    // SAFETY: an all-zero `ifreq` is a valid value (an empty name and a null
+    // union member).
+    let mut ifr: libc::ifreq = unsafe { std::mem::zeroed() };
+    for (dst, &b) in ifr.ifr_name.iter_mut().zip(name) {
+        *dst = b as libc::c_char;
+    }
+    ifr.ifr_ifru.ifru_data = std::ptr::addr_of_mut!(info).cast::<libc::c_char>();
+    // SAFETY: plain socket(2); checked.
+    let fd = cvt(unsafe {
+        libc::socket(
+            libc::AF_INET,
+            union(&[libc::SOCK_DGRAM as u32, libc::SOCK_CLOEXEC as u32]) as i32,
+            0,
+        )
+    })?;
+    // SAFETY: `fd` is the socket just opened; `ifr` names the interface and
+    // points `ifru_data` at `info`, a live `ethtool_drvinfo` the kernel
+    // fills in. Both outlive the call.
+    let rc = cvt(unsafe { libc::ioctl(fd, libc::SIOCETHTOOL, &raw mut ifr) });
+    // SAFETY: `fd` was opened above and is closed once.
+    unsafe {
+        libc::close(fd);
+    }
+    rc.map_err(|e| io::Error::new(e.kind(), format!("ETHTOOL_GDRVINFO on {ifname}: {e}")))?;
+    Ok(c_field(&info.driver))
+}
+
 /// RX queues in use per a filled-in `ethtool_channels`: RX-only plus
 /// combined channels, `None` when the driver reports none.
 fn channels_in_use(ch: &EthtoolChannels) -> Option<u32> {
@@ -2016,5 +2092,29 @@ mod tests {
         assert_eq!(channels_in_use(&ch(0, 4)), Some(4));
         assert_eq!(channels_in_use(&ch(2, 3)), Some(5));
         assert_eq!(channels_in_use(&ch(u32::MAX, 3)), Some(u32::MAX));
+    }
+
+    #[test]
+    fn c_field_stops_at_the_first_nul() {
+        let mut b = [0u8; 32];
+        b[..4].copy_from_slice(b"veth");
+        assert_eq!(c_field(&b), "veth");
+        assert_eq!(c_field(b"mlx5_core"), "mlx5_core");
+        assert_eq!(c_field(&[0u8; 32]), "");
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore = "makes syscalls")]
+    fn driver_name_rejects_bad_names_and_missing_links() {
+        for bad in ["", "a\0b", "0123456789abcdef"] {
+            let e = driver_name(bad).unwrap_err();
+            assert_eq!(e.kind(), io::ErrorKind::InvalidInput, "{bad:?}");
+        }
+        assert!(driver_name("yip-no-such0").is_err());
+        // `lo` has no ethtool driver info on some kernels; when it answers,
+        // the name is not empty.
+        if let Ok(d) = driver_name("lo") {
+            assert!(!d.is_empty());
+        }
     }
 }

@@ -462,6 +462,19 @@ jobs:
             exit 1
           fi
 
+      - name: Run the driver=xdp runtime mode switch test (#564)
+        # run-netns-xdp-switch.sh: `yipctl xdp set` switches A generic ->
+        # native -> generic while iperf3 runs through the tunnel; the session
+        # survives, status matches `ip -d link`, free UMEM chunks move under
+        # load, offload is refused, and native on a veth that refuses it
+        # rolls back to generic. Prints the pause a switch causes.
+        run: |
+          sudo bash bin/yipd/tests/run-netns-xdp-switch.sh "$(pwd)/target/release/yipd" | tee /tmp/xdp-switch.log
+          if grep -q "^SKIP run-netns-xdp-switch" /tmp/xdp-switch.log; then
+            echo "::error::driver=xdp switch test skipped: expected root, ip, ping, iperf3, python3 and timeout in this job"
+            exit 1
+          fi
+
       - name: Run the rekey.91 relay-forced money test under sudo (poll driver)
         # run-netns-rekey-relay.sh: the run-netns-relay.sh RELAY-FORCED
         # topology (A/B mutually unreachable except via R's blind relay)

@@ -21,8 +21,8 @@ mod path;
 pub(crate) mod ring;
 
 pub use path::{
-    open_xdp_data_path, socket_is_v6only, NextHopEvent, XdpCounters, XdpDataPath, XdpMonitor,
-    XdpPath, XskQueue, XskQueueConfig, XSK_FRAME_HEADROOM,
+    open_xdp_data_path, open_xdp_data_path_counting, socket_is_v6only, NextHopEvent, XdpCounters,
+    XdpDataPath, XdpMonitor, XdpPath, XskQueue, XskQueueConfig, XSK_FRAME_HEADROOM,
 };
 
 use std::ffi::CString;

@@ -27,6 +27,7 @@ pub const BPF_MAP_CREATE: libc::c_int = 0;
 pub const BPF_MAP_UPDATE_ELEM: libc::c_int = 2;
 pub const BPF_MAP_DELETE_ELEM: libc::c_int = 3;
 pub const BPF_PROG_LOAD: libc::c_int = 5;
+pub const BPF_OBJ_GET_INFO_BY_FD: libc::c_int = 15;
 pub const BPF_LINK_CREATE: libc::c_int = 28;
 
 // BPF types
@@ -247,6 +248,15 @@ pub struct BpfLinkCreateAttr {
     pub flags: u32,
 }
 
+/// `bpf_attr.info` for `BPF_OBJ_GET_INFO_BY_FD`.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct BpfObjInfoAttr {
+    pub bpf_fd: u32,
+    pub info_len: u32,
+    pub info: u64,
+}
+
 /// Linux `union bpf_attr` representation, 152 bytes.
 #[repr(C)]
 pub union BpfAttr {
@@ -254,7 +264,34 @@ pub union BpfAttr {
     pub map_elem: BpfMapElemAttr,
     pub prog_load: BpfProgLoadAttr,
     pub link_create: BpfLinkCreateAttr,
+    pub obj_info: BpfObjInfoAttr,
     pub pad: [u8; 152],
+}
+
+/// The kernel's id of the BPF program `prog_fd` (`bpf_prog_info.id`, what
+/// `bpftool prog` and `ip link` show), from `BPF_OBJ_GET_INFO_BY_FD`.
+pub fn bpf_prog_id(prog_fd: RawFd) -> io::Result<u32> {
+    let fd = u32::try_from(prog_fd).map_err(|_| io::Error::from_raw_os_error(libc::EBADF))?;
+    // The head of `struct bpf_prog_info`: `type`, then `id`. The kernel
+    // copies at most `info_len` bytes, so asking for these two is enough.
+    let mut info = [0u32; 2];
+    let mut attr = BpfAttr { pad: [0u8; 152] };
+    attr.obj_info = BpfObjInfoAttr {
+        bpf_fd: fd,
+        info_len: std::mem::size_of_val(&info) as u32,
+        info: info.as_mut_ptr() as u64,
+    };
+    // SAFETY: `attr` is a zeroed `bpf_attr` with the `info` member set; it
+    // points at `info`, a live buffer of `info_len` bytes the kernel writes.
+    let rc = unsafe {
+        sys_bpf(
+            BPF_OBJ_GET_INFO_BY_FD,
+            std::ptr::addr_of!(attr).cast::<libc::c_void>(),
+            std::mem::size_of::<BpfAttr>(),
+        )
+    };
+    cvt(rc)?;
+    Ok(info[1])
 }
 
 /// Raw syscall wrapper for Linux `bpf(2)`.
@@ -1434,6 +1471,24 @@ impl XdpRedirectFilter {
     /// File descriptor of the loaded eBPF XDP redirect program.
     pub fn prog_fd(&self) -> RawFd {
         self.prog_fd
+    }
+
+    /// The kernel's id of the attached program (as `ip -d link` and
+    /// `bpftool prog` show it, #564), or `None` if it cannot be read.
+    pub fn prog_id(&self) -> Option<u32> {
+        bpf_prog_id(self.prog_fd).ok().filter(|&id| id != 0)
+    }
+
+    /// Detach the program and close the descriptors now, reporting a
+    /// netlink detach that failed (the program may then still be attached:
+    /// a caller about to close the sockets it redirects to must not, #564).
+    /// A `BPF_LINK_CREATE` link detaches when its fd closes, which cannot
+    /// fail.
+    pub fn detach(mut self) -> io::Result<()> {
+        match self.release(netlink_detach_xdp) {
+            None => Ok(()),
+            Some((_, e)) => Err(e),
+        }
     }
 
     /// Consumes the filter container, returning raw file descriptors `(map_fd, prog_fd)`

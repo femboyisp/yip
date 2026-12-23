@@ -209,34 +209,16 @@ impl XdpState {
         }
     }
 
-    pub fn set_mode(&mut self, mode_str: &str) -> Result<String, String> {
+    /// `yipctl xdp set` where no runtime switch is wired up (#560, #564):
+    /// only a sharded `driver=xdp` daemon can reattach its program
+    /// (`PeerManager::set_xdp_switch`), so here the change is refused and
+    /// the state left untouched.
+    pub fn set_mode(&self, mode_str: &str) -> Result<String, String> {
         let mode: XdpMode = mode_str.parse()?;
-        self.configured_mode = mode;
-        match mode {
-            XdpMode::Auto => {
-                if self.attached_mode != "none" {
-                    self.attached_mode = "auto".to_string();
-                }
-            }
-            XdpMode::Generic => {
-                self.attached_mode = "generic".to_string();
-            }
-            XdpMode::Native => {
-                self.attached_mode = "native".to_string();
-            }
-            XdpMode::Offload => {
-                self.attached_mode = "offload".to_string();
-                if self.hardware_offload_queues.is_empty() {
-                    self.hardware_offload_queues = (0..self.queues_count as u32).collect();
-                }
-            }
-        }
-        let msg = format!(
-            "XDP mode updated to '{}' (flags: 0x{:x})",
-            mode,
-            mode.to_flags()
-        );
-        Ok(msg)
+        Err(format!(
+            "xdp mode cannot be changed at runtime here: driver=xdp is not in use; set \
+             driver=xdp and xdp_mode={mode} in the config and restart yipd"
+        ))
     }
 }
 
@@ -1798,6 +1780,9 @@ pub fn resolve_control_socket(override_path: Option<&Path>) -> PathBuf {
     run_path.to_path_buf()
 }
 
+/// How long `yipctl xdp set` waits for the daemon's answer.
+pub const XDP_SET_TIMEOUT: Duration = Duration::from_secs(15);
+
 /// Connect to a running yipd daemon over UNIX domain socket and send a control command.
 pub fn client_query(socket_path: &Path, cmd: ControlCmd) -> Result<ControlResponse, String> {
     let stream = UnixStream::connect(socket_path).map_err(|e| {
@@ -1806,8 +1791,14 @@ pub fn client_query(socket_path: &Path, cmd: ControlCmd) -> Result<ControlRespon
             socket_path.display()
         )
     })?;
+    // Reattaching the XDP program (#564) drains every shard's rings and
+    // binds new sockets: give it longer than a query.
+    let wait = match &cmd {
+        ControlCmd::SetXdpMode { .. } => XDP_SET_TIMEOUT,
+        _ => std::time::Duration::from_secs(3),
+    };
     stream
-        .set_read_timeout(Some(std::time::Duration::from_secs(3)))
+        .set_read_timeout(Some(wait))
         .map_err(|e| e.to_string())?;
     stream
         .set_write_timeout(Some(std::time::Duration::from_secs(3)))
@@ -6267,61 +6258,24 @@ mod tests {
             other => panic!("expected XdpStatus, got: {other:?}"),
         }
 
-        // 4. Dispatch SetXdpMode to "native"
-        let set_resp = dispatch_cmd(
-            &mut pm,
-            ControlCmd::SetXdpMode {
-                mode: "native".into(),
-            },
-            "yip0",
-            start_time,
-        );
-        match set_resp {
-            ControlResponse::Ack { ok, message } => {
-                assert!(ok);
-                assert!(message.contains("native"));
+        // 4. SetXdpMode without a runtime switch is refused and changes
+        // nothing (#560, #564).
+        let before = pm.xdp_state.clone();
+        for m in ["native", "offload", "generic"] {
+            let resp = dispatch_cmd(
+                &mut pm,
+                ControlCmd::SetXdpMode { mode: m.into() },
+                "yip0",
+                start_time,
+            );
+            match resp {
+                ControlResponse::Err { ok, error, .. } => {
+                    assert!(!ok);
+                    assert!(error.contains("driver=xdp is not in use"), "{error}");
+                }
+                other => panic!("expected Err, got: {other:?}"),
             }
-            other => panic!("expected Ack, got: {other:?}"),
-        }
-
-        // 5. Query status again and verify configured mode and attached mode
-        let resp_native = dispatch_cmd(&mut pm, ControlCmd::GetXdpStatus, "yip0", start_time);
-        match resp_native {
-            ControlResponse::XdpStatus {
-                mode,
-                attached_mode,
-                ..
-            } => {
-                assert_eq!(mode, "native");
-                assert_eq!(attached_mode, "native");
-            }
-            other => panic!("expected XdpStatus, got: {other:?}"),
-        }
-
-        // 6. Dispatch SetXdpMode to "offload"
-        let set_offload = dispatch_cmd(
-            &mut pm,
-            ControlCmd::SetXdpMode {
-                mode: "offload".into(),
-            },
-            "yip0",
-            start_time,
-        );
-        assert!(matches!(set_offload, ControlResponse::Ack { .. }));
-
-        let resp_offload = dispatch_cmd(&mut pm, ControlCmd::GetXdpStatus, "yip0", start_time);
-        match resp_offload {
-            ControlResponse::XdpStatus {
-                mode,
-                attached_mode,
-                hardware_offload_queues,
-                ..
-            } => {
-                assert_eq!(mode, "offload");
-                assert_eq!(attached_mode, "offload");
-                assert_eq!(hardware_offload_queues, vec![0]);
-            }
-            other => panic!("expected XdpStatus, got: {other:?}"),
+            assert_eq!(pm.xdp_state, before, "{m}");
         }
 
         // 7. Dispatch SetXdpMode with invalid mode

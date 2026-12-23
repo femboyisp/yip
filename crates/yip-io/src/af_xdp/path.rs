@@ -531,6 +531,16 @@ impl XskQueue {
         self.need_wakeup
     }
 
+    /// UMEM chunks holding no frame (#564): free for sending (`tx_free`),
+    /// waiting to go on the fill ring (`fill_pending`), or on the fill ring
+    /// and not yet taken by the kernel. A chunk the kernel has taken from
+    /// the fill ring (filled, or posted to the NIC in zero-copy mode), one on
+    /// the RX ring, and one being sent (staged, on the TX ring or awaiting
+    /// completion) is not free.
+    pub fn free_chunks(&mut self) -> usize {
+        self.tx_free.len() + self.fill_pending.len() + self.fill.outstanding() as usize
+    }
+
     /// The longest frame one TX descriptor chain carries: a chunk, or
     /// [`chain::MAX_TX_SEGS`] chunks on a multi-buffer socket.
     fn max_tx_frame(&self) -> usize {
@@ -834,6 +844,12 @@ pub struct XdpCounters {
     pub rx_bad_checksum: AtomicU64,
     /// Kernel `XDP_STATISTICS`, summed per shard (index = shard).
     pub kernel: Vec<[AtomicU64; 6]>,
+    /// What sockets closed since (a mode change, #564) had counted, in
+    /// [`Self::kernel`] order, so the totals never go back.
+    pub kernel_closed: [AtomicU64; 6],
+    /// Free UMEM chunks of each shard's sockets ([`XskQueue::free_chunks`]),
+    /// as last published: a gauge, not a counter.
+    pub free_chunks: Vec<AtomicU64>,
 }
 
 impl XdpCounters {
@@ -841,13 +857,27 @@ impl XdpCounters {
     pub fn new(shards: usize) -> Self {
         Self {
             kernel: (0..shards).map(|_| Default::default()).collect(),
+            free_chunks: (0..shards).map(|_| AtomicU64::new(0)).collect(),
             ..Default::default()
         }
     }
 
-    /// Kernel drop counters summed over every shard's sockets.
+    /// Free UMEM chunks summed over every shard's sockets, as last
+    /// published.
+    pub fn free_chunks_total(&self) -> u64 {
+        self.free_chunks
+            .iter()
+            .map(|f| f.load(Ordering::Relaxed))
+            .sum()
+    }
+
+    /// Kernel drop counters summed over every shard's sockets, open and
+    /// closed.
     pub fn kernel_totals(&self) -> XdpStatistics {
         let mut t = [0u64; 6];
+        for (acc, v) in t.iter_mut().zip(self.kernel_closed.iter()) {
+            *acc += v.load(Ordering::Relaxed);
+        }
         for s in &self.kernel {
             for (acc, v) in t.iter_mut().zip(s.iter()) {
                 *acc += v.load(Ordering::Relaxed);
@@ -1008,13 +1038,28 @@ impl XdpPath {
         self.queues.iter_mut().any(XskQueue::tx_outstanding)
     }
 
-    /// Store this shard's kernel `XDP_STATISTICS` in the shared counters.
-    pub fn publish_kernel_stats(&self) {
+    /// Store this shard's kernel `XDP_STATISTICS` and free UMEM chunks in
+    /// the shared counters.
+    pub fn publish_kernel_stats(&mut self) {
         let sum = sum_stats(self.queues.iter().map(XskQueue::statistics));
         if let Some(slot) = self.counters.kernel.get(self.shard) {
             for (a, v) in slot.iter().zip(sum) {
                 a.store(v, Ordering::Relaxed);
             }
+        }
+        self.publish_free_chunks();
+    }
+
+    /// Free UMEM chunks of this shard's sockets ([`XskQueue::free_chunks`]).
+    pub fn free_chunks(&mut self) -> usize {
+        self.queues.iter_mut().map(XskQueue::free_chunks).sum()
+    }
+
+    /// Store [`Self::free_chunks`] in the shared counters.
+    fn publish_free_chunks(&mut self) {
+        let free = self.free_chunks() as u64;
+        if let Some(f) = self.counters.free_chunks.get(self.shard) {
+            f.store(free, Ordering::Relaxed);
         }
     }
 
@@ -1374,6 +1419,23 @@ impl XdpPath {
     }
 }
 
+impl Drop for XdpPath {
+    /// The sockets close with the path (a mode change, #564, or shutdown):
+    /// what they last published moves to [`XdpCounters::kernel_closed`], so
+    /// the totals carry on from there with the next path's sockets, and the
+    /// shard has no free chunks until then.
+    fn drop(&mut self) {
+        if let Some(slot) = self.counters.kernel.get(self.shard) {
+            for (closed, v) in self.counters.kernel_closed.iter().zip(slot.iter()) {
+                closed.fetch_add(v.swap(0, Ordering::Relaxed), Ordering::Relaxed);
+            }
+        }
+        if let Some(f) = self.counters.free_chunks.get(self.shard) {
+            f.store(0, Ordering::Relaxed);
+        }
+    }
+}
+
 /// Kernel `XDP_STATISTICS` summed over sockets, in [`XdpCounters::kernel`]
 /// order. A socket whose statistics cannot be read adds nothing.
 fn sum_stats(stats: impl Iterator<Item = io::Result<XdpStatistics>>) -> [u64; 6] {
@@ -1477,13 +1539,48 @@ pub fn open_xdp_data_path(
     v6only: bool,
     cfg: XskQueueConfig,
 ) -> io::Result<XdpDataPath> {
+    let counters = Arc::new(XdpCounters::new(shards.max(1)));
+    open_xdp_data_path_counting(
+        ifname,
+        shards,
+        mode,
+        attach_flags,
+        listen,
+        v6only,
+        cfg,
+        counters,
+    )
+}
+
+/// [`open_xdp_data_path`] counting into `counters` (made for at least
+/// `shards` shards): a data path opened again in another mode (#564)
+/// carries on the counts of the one before.
+#[expect(clippy::too_many_arguments)]
+pub fn open_xdp_data_path_counting(
+    ifname: &str,
+    shards: usize,
+    mode: Option<&str>,
+    attach_flags: u32,
+    listen: SocketAddr,
+    v6only: bool,
+    cfg: XskQueueConfig,
+    counters: Arc<XdpCounters>,
+) -> io::Result<XdpDataPath> {
     let shards = shards.max(1);
+    if counters.kernel.len() < shards || counters.free_chunks.len() < shards {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!(
+                "counters for {} shards, not {shards}",
+                counters.kernel.len()
+            ),
+        ));
+    }
     let ifindex = nexthop::if_index(ifname)?;
     // Queues in use, from ethtool; a driver that reports no channels gets one
     // socket on queue 0, and the redirect passes the other queues' packets to
     // the kernel socket.
     let queues = nexthop::rx_queues_in_use(ifname)?.unwrap_or(1);
-    let counters = Arc::new(XdpCounters::new(shards));
     let mut per_shard: Vec<Vec<XskQueue>> = (0..shards).map(|_| Vec::new()).collect();
     let mut queue_fds = Vec::with_capacity(queues as usize);
     let mut bound_mode = XskBindMode::Copy;
@@ -3112,7 +3209,7 @@ mod tests {
     #[cfg_attr(miri, ignore = "sockets, memfd and mmap of an fd")]
     fn publishing_kernel_statistics_overwrites_this_shards_slot() {
         // fd -1 reads as all-zero statistics.
-        let r = rig_fds("10.0.0.1:4500", &[LOCAL], cfg(8, 2048), &[Some(-1)], 1);
+        let mut r = rig_fds("10.0.0.1:4500", &[LOCAL], cfg(8, 2048), &[Some(-1)], 1);
         for (s, v) in [(0, 9), (1, 7)] {
             for a in &r.c().kernel[s] {
                 a.store(v, Ordering::Relaxed);
@@ -3662,5 +3759,71 @@ mod tests {
         let per_shard: Vec<Vec<u8>> = vec![vec![1], vec![], vec![2, 3]];
         assert_eq!(shards_with_queues(&per_shard), [true, false, true]);
         assert!(shards_with_queues::<u8>(&[]).is_empty());
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore = "sockets, memfd and mmap of an fd")]
+    fn free_chunks_follow_the_rings_under_load() {
+        // 8-entry rings: 8 RX chunks on the fill ring and 8 TX chunks free.
+        let mut r = rig(1, cfg(8, 2048));
+        assert_eq!(r.path.free_chunks(), 16);
+        r.path.publish_kernel_stats();
+        assert_eq!(r.c().free_chunks_total(), 16);
+
+        // Frames arrive: the kernel took 3 chunks off the fill ring and
+        // filled them; they are not free until the shard has read them.
+        let to = "10.0.0.1:4500";
+        let frames: Vec<_> = (0..3u8)
+            .map(|i| (None, udp_frame("198.51.100.7:1", to, &[i])))
+            .collect();
+        r.rx(0, &frames);
+        assert_eq!(r.path.free_chunks(), 13);
+        // The kernel takes 2 more off the fill ring (still being filled).
+        assert_eq!(r.k[0].fill.consume(2).len(), 2);
+        assert_eq!(r.path.free_chunks(), 11);
+        r.path.publish_kernel_stats();
+        assert_eq!(r.c().free_chunks_total(), 11);
+        // Read: the 3 go back on the fill ring.
+        assert_eq!(r.recv(16).len(), 3);
+        assert_eq!(r.path.free_chunks(), 14);
+
+        // Sending: 2 frames take 2 TX chunks until the kernel completes them.
+        let n = sa("127.0.0.1:9");
+        r.set("127.0.0.1", Ok(hop(LOCAL, PEER_MAC)), false);
+        r.send(&[(n, fill(10, 1)), (n, fill(20, 2))], -1).unwrap();
+        assert_eq!(r.path.free_chunks(), 12);
+        let tx = r.tx(0);
+        assert_eq!(tx.len(), 2);
+        assert_eq!(r.path.free_chunks(), 12, "on the wire, not yet completed");
+        r.k[0].comp.produce(&[tx[0].addr, tx[1].addr]);
+        r.path.service();
+        assert_eq!(r.path.free_chunks(), 14);
+        r.path.publish_kernel_stats();
+        assert_eq!(r.c().free_chunks_total(), 14);
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore = "sockets, memfd and mmap of an fd")]
+    fn a_closed_paths_kernel_counts_carry_over() {
+        let r = rig_fds("10.0.0.1:4500", &[LOCAL], cfg(8, 2048), &[Some(-1)], 1);
+        let c = Arc::clone(r.path.counters());
+        for a in &c.kernel[1] {
+            a.store(5, Ordering::Relaxed);
+        }
+        for a in &c.kernel[0] {
+            a.store(2, Ordering::Relaxed);
+        }
+        c.free_chunks[1].store(16, Ordering::Relaxed);
+        let before = c.kernel_totals();
+        assert_eq!(before.rx_dropped, 7);
+        drop(r);
+        // Shard 1's sockets closed: what they counted stays in the totals,
+        // and their slot is free for the next path's sockets.
+        assert_eq!(c.kernel_totals(), before);
+        assert!(c.kernel[1].iter().all(|a| ld(a) == 0));
+        assert!(c.kernel[0].iter().all(|a| ld(a) == 2));
+        assert_eq!(c.free_chunks_total(), 0);
+        c.kernel[1][0].store(1, Ordering::Relaxed);
+        assert_eq!(c.kernel_totals().rx_dropped, 8);
     }
 }

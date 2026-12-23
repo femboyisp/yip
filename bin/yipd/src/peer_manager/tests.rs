@@ -3772,23 +3772,12 @@ fn test_peer_manager_xdp_status_and_mode() {
         other => panic!("expected XdpStatus, got: {other:?}"),
     }
 
-    // Set XDP mode to native
-    let set_res = pm.set_xdp_mode("native").expect("set mode ok");
-    assert!(set_res.contains("native"));
-
-    // Verify status updated
-    let resp_after = pm.xdp_status();
-    match resp_after {
-        crate::control::ControlResponse::XdpStatus {
-            mode,
-            attached_mode,
-            ..
-        } => {
-            assert_eq!(mode, "native");
-            assert_eq!(attached_mode, "native");
-        }
-        other => panic!("expected XdpStatus, got: {other:?}"),
-    }
+    // Without a runtime switch (no sharded driver=xdp), a change is refused
+    // and nothing in the status moves (#560, #564).
+    let before = pm.xdp_state.clone();
+    let err = pm.set_xdp_mode("native").unwrap_err();
+    assert!(err.contains("driver=xdp is not in use"), "{err}");
+    assert_eq!(pm.xdp_state, before);
 
     // Set invalid mode fails
     let err = pm.set_xdp_mode("bad_mode").unwrap_err();
