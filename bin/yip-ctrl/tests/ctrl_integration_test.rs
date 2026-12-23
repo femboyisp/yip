@@ -54,6 +54,8 @@ fn netmap_signing_key() -> SigningKey {
 struct Ctrl {
     addr: SocketAddr,
     shutdown: watch::Sender<bool>,
+    /// `serve_http`'s task: done once it has drained after `shutdown`.
+    server: tokio::task::JoinHandle<()>,
 }
 
 struct Opts {
@@ -127,10 +129,14 @@ async fn start_ctrl_with(db_path: &std::path::Path, opts: Opts) -> Ctrl {
             store,
             admin_token: Arc::new(ADMIN_TOKEN.to_string()),
         };
-    tokio::spawn(async move {
+    let server = tokio::spawn(async move {
         let _ = serve_http(listener, state, rx).await;
     });
-    Ctrl { addr, shutdown: tx }
+    Ctrl {
+        addr,
+        shutdown: tx,
+        server,
+    }
 }
 
 async fn start_ctrl(db_path: &std::path::Path) -> (SocketAddr, watch::Sender<bool>) {
@@ -2285,4 +2291,42 @@ async fn a_relay_with_nothing_assigned_is_held_until_something_is() {
     assert_eq!(m.manifest.rev, 0);
     let _ = c.shutdown.send(true);
     let _ = std::fs::remove_dir_all(dir);
+}
+
+/// Shutdown lets a request already in flight finish before `serve_http`
+/// returns (after which the process exits and would drop it).
+#[tokio::test]
+async fn shutdown_drains_in_flight_requests() {
+    let dir = db_dir("drain");
+    let ctrl = start_ctrl_with(&dir.0.join("ctrl.db"), Opts::default()).await;
+
+    // Half a request: the connection is accepted and its handler is waiting.
+    let mut stream = TcpStream::connect(ctrl.addr).await.expect("connect");
+    stream
+        .write_all(b"GET /v1/no-such-endpoint HTTP/1.1\r\nHost: localhost\r\n")
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(200)).await;
+
+    ctrl.shutdown.send(true).unwrap();
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(
+        !ctrl.server.is_finished(),
+        "serve_http returned with a request still in flight"
+    );
+
+    // The rest of the request still gets an answer.
+    stream.write_all(b"\r\n").await.unwrap();
+    let mut reader = BufReader::new(stream);
+    let mut status_line = String::new();
+    reader.read_line(&mut status_line).await.unwrap();
+    assert!(
+        status_line.starts_with("HTTP/1.1 "),
+        "no response after shutdown: {status_line:?}"
+    );
+
+    tokio::time::timeout(Duration::from_secs(5), ctrl.server)
+        .await
+        .expect("serve_http did not return after draining")
+        .unwrap();
 }
