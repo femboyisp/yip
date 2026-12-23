@@ -1150,6 +1150,7 @@ fn create_peer_manager(
             manager.add_relay(id, rdv);
         }
         manager.set_configured_secondary(config.rendezvous_secondary.clone());
+        manager.set_configured_primary(config.rendezvous.clone());
     }
     manager.set_rdv_server_addrs(rdv_server_addrs);
     manager.set_has_membership(has_membership);

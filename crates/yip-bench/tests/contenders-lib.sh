@@ -471,7 +471,6 @@ pq_public_key=${PQ_PUB_B}
 listen=${VYA_IP}:${YPORT_A}
 peer_endpoint=${VYB_IP}:${YPORT_B}
 device=${YIP_TUN_DEV}
-initiate=false
 shards=${YIP_SHARDS}
 EOF
 
@@ -483,7 +482,6 @@ pq_public_key=${PQ_PUB_A}
 listen=${VYB_IP}:${YPORT_B}
 peer_endpoint=${VYA_IP}:${YPORT_A}
 device=${YIP_TUN_DEV}
-initiate=true
 shards=${YIP_SHARDS}
 EOF
 

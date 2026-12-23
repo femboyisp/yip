@@ -31,9 +31,9 @@ The following table maps standard WireGuard configuration directives directly to
 | `[Peer]` | `[peer]` | Peer definition block |
 | `PublicKey = <32-byte-base64>` | `public_key = <64-character-hex>` | Remote peer public identity (in hex) |
 | `Endpoint = 198.51.100.2:51820` | `endpoint = 198.51.100.2:443` | Remote peer UDP endpoint |
-| `AllowedIPs = 0.0.0.0/0, ::/0` | `route_mode = "ExitNode"` | Full-tunnel default gateway mode |
+| `AllowedIPs = 0.0.0.0/0, ::/0` | `control_allow_exit = true` (controller-managed nodes only) | No static equivalent: the exit gateway (#298) is not available yet. A node enrolled with `yip-ctrl` can opt in to accepting a default route from the controller with `control_allow_exit` (off by default) |
 | `AllowedIPs = 10.0.0.2/32` | `allowed_ips = 10.0.0.2/32` (or cert `node_ipv4`) | Per-peer IPv4 routing + strict ingress RPF |
-| `AllowedIPs = 192.168.1.0/24` | `route_mode = "SplitTunnel"` | Subnet routing with explicit CIDRs |
+| `AllowedIPs = 192.168.1.0/24` | `allowed_ips = 192.168.1.0/24` in `[peer]` | There is no `route_mode` key: `yipd` refuses it, like any unknown key |
 | `PersistentKeepalive = 25` | Handled automatically | `yip` sends adaptive heartbeats dynamically |
 | *(None / Classical only)* | `kem = mlkem768` | NIST FIPS 203 hybrid post-quantum KEM (`mlkem768`, `mlkem1024`, `mlkem512`) |
 
@@ -99,35 +99,9 @@ endpoint      = 203.0.113.2:443
 
 ---
 
-### Example 2: Client to Internet Gateway (Exit Node)
+### Example 2: Client to Internet Gateway (Exit Node): not available yet
 
-#### Before: WireGuard Full Tunnel (`wg-quick` on Client)
-```ini
-[Interface]
-PrivateKey = cGF...=
-Address = 10.200.0.2/24
-DNS = 1.1.1.1
-
-[Peer]
-PublicKey = XvN...=
-Endpoint = 198.51.100.1:51820
-AllowedIPs = 0.0.0.0/0, ::/0
-```
-
-#### After: yip Full Tunnel (`/etc/yip/yipd.conf` on Client)
-```ini
-local_private = dd152fc311a115549005da852d101a7d3a14594c728f71ff87aa0872da6c0fa9
-local_public  = bf923deeaddb66dde39e99987abdfd789c54eb882a570c340cd338071727ceeb
-kem           = mlkem768
-listen        = 0.0.0.0:443
-device        = yip0
-route_mode    = "ExitNode"
-
-[peer]
-public_key    = 1f5b6b76d9723a79221777a7450522c32faa7300efd59b0a5efa42665cac0a0a
-pq_public_key = <2368-hex-char pq_public= from Gateway yipd --genkey>
-endpoint      = 198.51.100.1:443
-```
+`route_mode` is not a `yipd` config key, and `yipd` refuses unknown keys, so a config with `route_mode = "ExitNode"` does not start (`unknown config key 'route_mode'`). The exit gateway side (#298) is not available yet, so a static config has no equivalent of a WireGuard `AllowedIPs = 0.0.0.0/0, ::/0` client. On the client side, a node enrolled with `yip-ctrl` accepts an exit (default) route from the controller only if it opts in with `control_allow_exit = true` (`--allow-exit`; off by default). See `control_allow_exit` in [02-configuration.md](02-configuration.md).
 
 ---
 

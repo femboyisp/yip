@@ -683,14 +683,10 @@ net.core.wmem_max = 16777216
 net.core.netdev_max_backlog = 10000
 ```
 
-In your `yip` configuration file ([`example.config`](../example.config)), ensure socket buffers match:
+`yipd` has no socket-buffer or batch-size config keys; the driver is chosen with `driver` ([`example.config`](../example.config)):
 
-```toml
-[driver]
-kind = "epoll"
-rx_buffer_size = 4194304  # 4MB userspace socket buffer
-tx_buffer_size = 4194304
-batch_size = 32           # Opportunistic sendmmsg/recvmmsg batching
+```ini
+driver = epoll
 ```
 
 ### AF_XDP Driver & UMEM Memory Alignment

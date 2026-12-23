@@ -729,6 +729,9 @@ pub struct PeerManager {
     /// The `rendezvous_secondary` this node started with (shard 0 only): a
     /// reload that changes it is reported as needing a restart.
     configured_secondary: Option<crate::config::Rendezvous>,
+    /// The primary `rendezvous` this node started with (shard 0 only), once
+    /// recorded: a reload that changes it needs a restart (#567).
+    configured_primary: Option<Option<crate::config::Rendezvous>>,
     /// The command line's `--cert`, which `reload` applies again to the
     /// config it re-reads; `None` without the flag.
     cert_override: Option<std::path::PathBuf>,
@@ -1044,6 +1047,7 @@ impl PeerManager {
             cert_renewal: cert_renewal::CertRenewal::default(),
             cert_path: None,
             configured_secondary: None,
+            configured_primary: None,
             cert_override: None,
             fec_config: crate::control::FecConfig::default(),
             daita_stats: DaitaStats::default(),
@@ -2320,6 +2324,11 @@ impl PeerManager {
         self.configured_secondary = secondary;
     }
 
+    /// Records the primary `rendezvous` this node started with.
+    pub fn set_configured_primary(&mut self, primary: Option<crate::config::Rendezvous>) {
+        self.configured_primary = Some(primary);
+    }
+
     /// Sets the `--cert` file that overrides the config's `cert=` on reload.
     pub fn set_cert_override(&mut self, path: Option<std::path::PathBuf>) {
         self.cert_override = path;
@@ -3571,6 +3580,38 @@ impl PeerManager {
                 "reload_config: rendezvous_secondary changed; the running relays are kept (restart required)"
             );
             restart_required.push("rendezvous_secondary");
+        }
+        // Also bound at start, so a reload cannot apply them; said so
+        // rather than accepted in silence (#567). `rendezvous` covers the
+        // `reality_sni` / `reality_public_key` sugar, `ipv4` its
+        // `overlay_ip` alias.
+        if self.shard_id == 0 {
+            if self
+                .configured_primary
+                .as_ref()
+                .is_some_and(|primary| *primary != new_config.rendezvous)
+            {
+                eprintln!(
+                    "reload_config: rendezvous changed; the running relay is kept (restart required)"
+                );
+                restart_required.push("rendezvous");
+            }
+            let new_ipv4 = new_config
+                .node_ipv4
+                .or_else(|| new_config.cert.as_ref().and_then(|c| c.node_ipv4()));
+            if new_ipv4 != self.local_ipv4 {
+                eprintln!(
+                    "reload_config: ipv4 / overlay_ip changed; the interface keeps its address \
+                     (restart required)"
+                );
+                restart_required.push("ipv4");
+            }
+            if new_config.obf_psk.map(|p| yip_obf::derive_key(&p)) != self.obf_key {
+                eprintln!(
+                    "reload_config: obf_psk changed; the running key is kept (restart required)"
+                );
+                restart_required.push("obf_psk");
+            }
         }
 
         // Keep the node's own config path when another file was named: the

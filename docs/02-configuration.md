@@ -51,23 +51,23 @@ A baseline commented configuration file is maintained at [`example.config`](../e
    - **32 hex characters (16 bytes)**: Mesh `network_id`.
    - **16 hex characters (8 bytes)**: REALITY `short_id` tokens.
 4. **Peer blocks**: Multiple remote peers are defined using repeatable `[peer]` block headers, followed by peer-scoped `public_key` and optional `endpoint` directives.
-5. **Forward compatibility**: Unrecognized configuration keys are silently ignored, permitting older or newer daemon releases to share configuration files without failing.
+5. **Unknown keys are errors**: a key yipd does not read stops the load (at start, and on `SIGHUP`, which then keeps the running config) with the key's name and line number, for example `line 12: unknown config key 'log_levle'`. The value is never printed. Keys that older versions of this page listed but yipd has no feature for (`log_level`, `flow_class`, the removed `initiate`, and `enabled`, `scheme`, `initial_repair_ratio`, `max_repair_ratio`, `target_loss_fraction` and `arq_timeout_ms` under `[fec]`) are refused with the reason.
 
 ### Key-Value Directive Mapping
 
-`yip` is migrating toward a fully structured TOML schema. Today, `bin/yipd/src/config.rs` parses the unified key-value format while logically segmenting parameters into functional domains:
+`bin/yipd/src/config.rs` parses flat `key=value` lines. The groups below are a way to read the reference; there is no TOML form and no alternative key names beyond the aliases listed in the tables. A `[section]` header other than `[peer]` / `[[peer]]` only matters for the refused `[fec]` keys (`enabled`, `scheme`); keys keep their flat names in any section:
 
 ```
 [node]          -> local_private, local_public, kem, listen, control_socket
 [interface]     -> device, device_kind, mtu, shards
 [transport]     -> transport, tls_sni
-[fec]           -> systematic Cauchy RS-FEC / P+Q engine parameters
+[fec]           -> fec_preset, fec_redundancy
 [obfuscation]   -> obf_psk, traffic_defense, defense_buckets, defense_cover_*
 [rendezvous]    -> rendezvous, ca_public, cert, roots, member_sign_private, network_id
 [peer]          -> public_key, endpoint (repeatable blocks)
 ```
 
-In the parameter dictionary below, both the canonical section structure and the exact wire key names accepted by [`bin/yipd/src/config.rs`](../bin/yipd/src/config.rs) are provided.
+The parameter dictionary below gives the exact key names accepted by [`bin/yipd/src/config.rs`](../bin/yipd/src/config.rs).
 
 ### File Security and Linux Capabilities
 
@@ -544,12 +544,11 @@ Parameters governing node identity, cryptographic keys, network listening, and a
 
 | Configuration Directive | Type | Default Value | Valid Range / Format | Operational Impact |
 | :--- | :--- | :--- | :--- | :--- |
-| `local_private`<br/>*(TOML: `node_key`)* | String (Hex) | *None* (Required) | 64 hex characters (32 bytes) | Defines this node's long-term X25519 private key. Kept strictly secret. Used to authenticate handshakes via Noise-IK. |
+| `local_private` | String (Hex) | *None* (Required) | 64 hex characters (32 bytes) | Defines this node's long-term X25519 private key. Kept strictly secret. Used to authenticate handshakes via Noise-IK. |
 | `local_public` | String (Hex) | *None* (Required) | 64 hex characters (32 bytes) | Public half of the node's X25519 keypair. Determines the node's self-certifying IPv6 address (`yipd --addr`). |
 | `kem` | String | `mlkem768` | `mlkem768`, `mlkem1024`, `mlkem512` | Post-quantum KEM algorithm selection (NIST FIPS 203). Combined with X25519 and ChaCha20-Poly1305 in hybrid PQNoise-IKpsk2. |
-| `listen`<br/>*(TOML: `listen_port`)* | String | `0.0.0.0:443` | `IP:port` or `IP` | Local socket bind address. If port is omitted or absent, defaults to port 443 with fallback to 8443 if unprivileged. |
+| `listen` | String | `0.0.0.0:443` | `IP:port` or `IP` | Local socket bind address. If port is omitted or absent, defaults to port 443 with fallback to 8443 if unprivileged. |
 | `control_socket` | String (Path) | `/run/yipd/yip.sock` | Absolute filesystem path | Path to UNIX domain control socket for `yipctl` command-and-control and live telemetry. |
-| `log_level` | String | `info` | `trace`, `debug`, `info`, `warn`, `error` | Output verbosity emitted to stderr and systemd journal. |
 
 #### Port Plausibility & Fallback Rules
 `yipd` avoids identifiable default VPN ports (such as `51820` for WireGuard, `1194` for OpenVPN, and `500`/`4500` for IPsec). When `listen` is omitted or provided as an IP without a port (e.g. `listen=0.0.0.0`), port **443** is auto-selected. If binding 443 fails with `EACCES` / `PermissionDenied` (e.g. unprivileged execution without `CAP_NET_BIND_SERVICE`), `yipd` falls back to port **8443** and logs a warning.
@@ -562,9 +561,9 @@ Parameters governing the virtual Linux network adapter and kernel packet datapat
 
 | Configuration Directive | Type | Default Value | Valid Range / Format | Operational Impact |
 | :--- | :--- | :--- | :--- | :--- |
-| `device`<br/>*(TOML: `name`)* | String | *None* (Required) | String (e.g. `yip0`, `tun1`) | Virtual network adapter name registered with the Linux network stack. |
+| `device` | String | *None* (Required) | String (e.g. `yip0`, `tun1`) | Virtual network adapter name registered with the Linux network stack. |
 | `device_kind` | String | `tun` | `tun`, `tap` | Selects datapath encapsulation mode: `tun` creates an L3 (IP) tunnel; `tap` creates an L2 (Ethernet frame) tunnel for bridging. |
-| `overlay_ip` | String (CIDR) | *Self-derived* | IPv4 or IPv6 CIDR address | Overlay IP address assigned to the tunnel interface. Can be configured manually or derived via `yipd --addr`. |
+| `overlay_ip` | String (CIDR) | *None* | IPv4 CIDR (e.g. `10.42.0.1/24`; a bare address is `/32`) | The tunnel interface's IPv4 address: the same setting as `ipv4=`. Setting both to different addresses is refused. The IPv6 overlay address is derived from `local_public` (`yipd --addr`) and cannot be set, so an IPv6 value is refused. A change needs a restart. |
 | `mtu` | Integer | `1400` | `576` to `65535` | Maximum Transmission Unit. Fixed raw-UDP wire overhead is guaranteed at **100 B (IPv6)** / **80 B (IPv4)** (`52 B` UDP payload; `+10 B` minimum with `obf_psk`), so the default `1400` fits 1500 B Ethernet over IPv6 with zero fragmentation. Use `1392` (IPv6) / `1412` (IPv4) on 1492 B PPPoE links, or up to `9000` on jumbo-frame LANs. |
 | `shards`<br/>*(Alias: `threads`)* | Integer / String | `auto` | `1` to `N`, or `auto` | Number of worker execution threads. `auto` selects `1` for single-peer configs (allowing `pipeline = auto`) and `min(CPUs, 8)` for multi-peer or `cert` mesh configs. Values > 1 allocate `IFF_MULTI_QUEUE` descriptors, pin workers to discrete cores, and force `crypto_workers = 0`. |
 | `shard_cpu_offset` | Integer | `0` | `0` to `N` | First CPU core for worker shards: shard `k` is pinned to core `(offset + k) % cores`. Give two daemons on one machine different offsets so their shards do not share cores. |
@@ -604,10 +603,9 @@ Parameters governing the external wire encapsulation and mimicry costume.
 
 | Configuration Directive | Type | Default Value | Valid Range / Format | Operational Impact |
 | :--- | :--- | :--- | :--- | :--- |
-| `transport`<br/>*(TOML: `kind`)* | String | `raw` | `raw`, `udp`, `quic`, `tls` | Wire encapsulation mode: `raw` runs directly over UDP; `quic` mimics QUIC / HTTP-3 (RFC 9221); `tls` runs TLS 1.3 over TCP/443. |
+| `transport` | String | `raw` | `raw`, `udp`, `quic`, `tls` | Wire encapsulation mode: `raw` runs directly over UDP; `quic` mimics QUIC / HTTP-3 (RFC 9221); `tls` runs TLS 1.3 over TCP/443. |
 | `tls_sni` | String | `www.apple.com` | Fully Qualified Domain Name | Server Name Indication presented in the outer TLS `ClientHello` when `transport=tls`. |
-| `flow_class` | String | `default` | `interactive`, `bulk`, `default` | Classifies traffic for scheduling and FEC redundancy. `interactive` enforces low latency; `bulk` optimizes throughput. |
-| `daita_padding` | Boolean | `false` | `true`, `false` | Enables deterministic packet length quantization. Activated automatically via `traffic_defense`. |
+| `daita_padding` | Boolean | `false` | `true`, `false` | `true` pads every obfuscated datagram up to the next `defense_buckets` size (the `balanced` buckets unless set), without the cover traffic, jitter or DAITA machine of a `traffic_defense` preset (`yipctl daita` shows it as preset `balanced` with no cover interval and 0 ms jitter). Needs `obf_psk` and raw UDP, like `traffic_defense`. A preset pads already; `false` with a preset or `defense_buckets`, or `true` with `traffic_defense=off`, is refused. `defense_buckets` without a preset now pads the same way. Reloadable. |
 
 > [!WARNING]
 > `transport=quic` and `transport=tls` provide their own transport-layer obfuscation and are **mutually exclusive** with `obf_psk` and `traffic_defense`.
@@ -623,16 +621,10 @@ Parameters governing userspace Galois Field $GF(2^8)$ Cauchy Reed-Solomon erasur
 > yip doesn't just blast redundant packets blindly. Its Cauchy Reed-Solomon engine continuously gauges link turbulence: on clean links it sends no parity at all for bulk traffic, and when packets start disappearing into the void it repairs them by retransmission, adding parity up front where a repair would take too long.
 
 > [!NOTE]
-> The Cauchy Reed-Solomon FEC engine (`crates/yip-transport/src/fec.rs`) is built into the `yip` transport layer and automatically generates proactive repair symbols adaptively based on real-time link loss. The parameters below document default internal values and planned configuration overrides.
+> The Cauchy Reed-Solomon FEC engine (`crates/yip-transport/src/fec.rs`) is built into the `yip` transport layer and automatically generates proactive repair symbols adaptively based on real-time link loss. Only the parity floor is configurable (`fec_preset`, `fec_redundancy`). FEC cannot be switched off, and the codec, the repair ratios, the loss target and the retransmission timing are not configurable: `enabled`, `scheme`, `initial_repair_ratio`, `max_repair_ratio`, `target_loss_fraction` and `arq_timeout_ms` are refused with the reason.
 
 | Configuration Directive | Type | Default Value | Valid Range / Format | Operational Impact |
 | :--- | :--- | :--- | :--- | :--- |
-| `enabled` | Boolean | `true` | `true`, `false` | Toggles userspace FEC erasure coding. When disabled, packets rely exclusively on link-layer retransmissions. |
-| `scheme` | String | `cauchy` | `cauchy`, `pq` | FEC generator matrix scheme. `cauchy` provides optimal MDS recovery for arbitrary $K+M$ symbol ratios; `pq` provides SIMD dual-parity XOR fast-paths. |
-| `initial_repair_ratio` | Float | `0.10` (10%) | `0.0` to `1.0` | Baseline ratio of redundant repair symbols generated per block of source datagrams. |
-| `max_repair_ratio` | Float | `0.50` (50%) | `0.0` to `2.0` | Maximum adaptive FEC repair symbol overhead dynamically allocated under extreme packet loss. |
-| `target_loss_fraction` | Float | `0.01` (1%) | `0.00` to `0.20` | Dynamic loss threshold that triggers automatic upward scaling of the FEC repair ratio. |
-| `arq_timeout_ms` | Integer | `30` | `5` to `500` ms | Selective retransmission timeout before unrecoverable erasure blocks request retransmission. |
 | `fec_preset` | String | `adaptive` | `off`, `low`, `adaptive`, `hostile`, `custom` | `adaptive` follows measured loss down to zero parity on a clean link. `low` (5%) and `hostile` (30%) pin that much parity as a floor. |
 | `fec_redundancy` | Integer | *(from preset)* | `0` to `100` (%) | Parity floor, always sent regardless of measured loss. Leave unset for fully adaptive behaviour. |
 
@@ -644,14 +636,14 @@ Parameters governing wire masking, DAITA packet-size bucketing, decoy cover traf
 
 | Configuration Directive | Type | Default Value | Valid Range / Format | Operational Impact |
 | :--- | :--- | :--- | :--- | :--- |
-| `obf_psk`<br/>*(TOML: `psk`)* | String (Hex) | *None* (Optional) | 64 hex characters (32 bytes) | Network-wide shared secret. Transforms wire datagrams into uniform pseudorandom noise with no static headers or magic bytes. |
+| `obf_psk` | String (Hex) | *None* (Optional) | 64 hex characters (32 bytes) | Network-wide shared secret. Transforms wire datagrams into uniform pseudorandom noise with no static headers or magic bytes. |
 | `traffic_defense` | String | `off` | `off`, `balanced`, `paranoid` | DAITA defense preset against statistical packet-size and timing analysis attacks. |
 | `defense_buckets` | String | *Preset default* | Comma-separated integers (`64`..`1500`) | Explicit packet byte size quantization targets (must be strictly ascending). Outbound datagrams are padded up to the nearest bucket. |
 | `defense_cover_interval_ms` | Integer | *Preset default* | Integer > 0 (Milliseconds) | Cadence between stochastic cover traffic bursts emitted during idle periods. |
 | `defense_cover_burst_max` | Integer | *Preset default* | `1` to `8` | Maximum number of dummy decoy datagrams (`ptype == JUNK_TYPE`) transmitted in a single cover burst. |
 | `defense_jitter_max_ms` | Integer | *Preset default* | `0` to `10` (Milliseconds) | Maximum bounded random egress delay injected into the packet scheduling queue to disrupt inter-arrival timing signatures. |
-| `reality_sni` | String | *None* | Domain Name | Borrowed SNI host presented in the REALITY `ClientHello` handshake. |
-| `reality_public_key`<br/>*(Param: `pbk`)* | String (Hex) | *None* | 64 hex characters (32 bytes) | Public X25519 key of the remote REALITY relay server. |
+| `reality_sni` | String | *None* | Domain Name | Borrowed SNI host presented in the REALITY `ClientHello`: the `sni=` of a `rendezvous=reality://` URL, which may then leave it out. Set in both places, they must match. Needs a `reality://` rendezvous. A change needs a restart. |
+| `reality_public_key`<br/>*(Param: `pbk`)* | String (Hex) | *None* | 64 hex characters (32 bytes) | Public X25519 key of the REALITY relay: the `pbk=` of a `rendezvous=reality://` URL, which may then leave it out. Set in both places, they must match. `sid=` stays in the URL. Needs a `reality://` rendezvous. A change needs a restart. |
 
 #### DAITA Preset Reference Table
 
@@ -669,7 +661,7 @@ Parameters governing NAT traversal, blind relays, and decentralized cryptographi
 
 | Configuration Directive | Type | Default Value | Valid Range / Format | Operational Impact |
 | :--- | :--- | :--- | :--- | :--- |
-| `rendezvous`<br/>*(TOML: `server`)* | String | *None* (Optional) | `IP:port`, `tls://...`, `reality://...` | Coordinator address. Supports plain UDP (`IP:port`), TLS relay (`tls://host:port`), and REALITY relay dial (`reality://...`). |
+| `rendezvous` | String | *None* (Optional) | `IP:port`, `tls://...`, `reality://...` | Coordinator address. Supports plain UDP (`IP:port`), TLS relay (`tls://host:port`), and REALITY relay dial (`reality://...`). |
 | `rendezvous_secondary` | String | *None* (Optional) | UDP `IP:port` or `host:port` (never `tls://` / `reality://`) | A second relay for the same network. The node registers with, and looks peers up at, both relays, and fails over between them. Needs `rendezvous=`, both must be UDP, and it must name a different endpoint, or the config is refused. A restart applies a change (SIGHUP keeps the running relays). See [Relay Sharding](#relay-sharding-with-yip-ctrl-two-relays-per-network). |
 | `ca_public` | String (Hex) | *None* (Repeatable) | 64 hex characters (32 bytes) | Trusted root CA Ed25519 public key(s). Used to verify membership certificates and the network root set. For a threshold CA, set to group verifying key from `dealer-gen`. |
 | `cert` | String (Path) | *None* | Filesystem path | Path to file containing this node's CA-signed membership certificate blob. |
@@ -935,14 +927,16 @@ sudo kill -HUP $(pgrep yipd)
 
 **Hot-Reloadable Parameters:**
 - Dynamic additions, removals, and endpoint modifications in `[peer]` blocks.
-- DAITA parameters (`defense_buckets`, `defense_cover_interval_ms`, `defense_jitter_max_ms`).
-- Logging levels (`log_level`).
+- DAITA parameters (`daita_padding`, `defense_buckets`, `defense_cover_interval_ms`, `defense_jitter_max_ms`).
+
+A file with an unknown or refused key fails the reload, and nothing in it is applied.
 
 **Immutable Parameters (Require Daemon Restart):**
 - Primary TUN device name (`device`) and encapsulation mode (`device_kind`).
 - Worker shard count (`shards`).
 - Local listening socket (`listen`).
 - The second relay (`rendezvous_secondary`): a SIGHUP that changes it logs `restart required` and keeps the running relays.
+- The relay (`rendezvous`, with `reality_sni` / `reality_public_key`), the interface IPv4 address (`ipv4` / `overlay_ip`) and `obf_psk`: a SIGHUP that changes them logs `restart required` and keeps the running values.
 
 ### Runtime Socket Management (`yipctl`)
 

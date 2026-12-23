@@ -4,7 +4,7 @@ This guide is the authoritative operational runbook, diagnostic workflow referen
 
 For deployment and initial configuration, refer to:
 - [01-getting-started.md](01-getting-started.md): System requirements, installation, and init service setups.
-- [02-configuration.md](02-configuration.md): Comprehensive configuration reference (`yip.toml`).
+- [02-configuration.md](02-configuration.md): Comprehensive configuration reference (`yipd.conf`).
 - [03-architecture.md](03-architecture.md): Datapath pipeline, kernel bypass, and crypto engine.
 - [04-security-and-threat-model.md](04-security-and-threat-model.md): Threat model, zero-trust admission, and censorship resistance.
 - [05-benchmarking-and-performance.md](05-benchmarking-and-performance.md): Hardware tuning, microbenchmarks, and line-rate scaling.
@@ -200,7 +200,7 @@ sudo systemctl restart yipd
 If launching `yipd` manually from a test shell with AF_XDP or io_uring:
 ```bash
 ulimit -l unlimited
-yipd /etc/yip/node.toml
+yipd /etc/yip/yipd.conf
 ```
 
 ---
@@ -230,7 +230,7 @@ yipd /etc/yip/node.toml
 1. **Public Key / Node Address Mismatch:** Host A's configuration specifies a `public_key` that does not correspond to Host B's active private key.
 2. **Clock Skew Exceeding Replay Window (> 60 Seconds):** The Noise-IK handshake encapsulates a TAI64N high-resolution timestamp. If either host has system clock drift exceeding the anti-replay window, the responder refuses the initial handshake message (`stale/replayed Init refused`).
 3. **Firewall Blocking Underlay UDP Port:** The underlay transit port (default `443/udp`) is dropped by cloud security groups (AWS VPC Security Groups, GCP Firewall Rules), `iptables`, or `nftables`. Note that `yipd` natively selects port 443 to blend with HTTPS traffic and evade blocks on standard VPN ports.
-4. **Zero-Trust CA Admission Failure:** If `[ca]` is enforced, a peer presenting an expired or untrusted Ed25519 node certificate is rejected immediately (`peer_manager: responder cert rejected`).
+4. **Zero-Trust CA Admission Failure:** If mesh certificates (`ca_public`) are configured, a peer presenting an expired or untrusted Ed25519 node certificate is rejected immediately (`peer_manager: responder cert rejected`).
 
 #### Step-by-Step Remediation
 
@@ -240,8 +240,8 @@ Check the public key on Host B:
 # Extract public key from Host B's config or yipctl
 yipctl status
 ```
-Verify that Host B's hex public key matches the entry in Host A's `/etc/yip/node.toml`:
-```toml
+Verify that Host B's hex public key matches the entry in Host A's `/etc/yip/yipd.conf`:
+```ini
 [[peer]]
 public_key = "<HOST_B_HEX_PUBLIC_KEY>"
 endpoint = "198.51.100.10:443"
@@ -360,35 +360,26 @@ getent hosts rdv.example.com
 nc -u -z -v -w 3 rdv.example.com 443
 ```
 
-##### Step 3.3: Configure Persistent Keepalives
-If sitting behind aggressive NAT state firewalls, enable persistent keepalive intervals in `node.toml`:
-```toml
-[network]
-persistent_keepalive = 25  # Sends periodic keepalive every 25 seconds
-```
+##### Step 3.3: Keepalives
+yipd sends an idle keepalive on every session about every 25 s (`IDLE_KEEPALIVE_MS`, `bin/yipd/src/dataplane.rs`); there is no config key to change it. If a NAT drops UDP state faster than that, use a rendezvous server so the relay path is available (Step 3.4).
 
 ##### Step 3.4: Enable Blind Relay Fallback
-When direct UDP hole-punching fails due to symmetric NAT on both sides, configure blind relay transport fallback. `yip` automatically proxies encrypted ciphertext through the rendezvous node without revealing keys or payload:
+When direct UDP hole-punching fails (for example with symmetric NAT on both sides), the relay fallback needs a rendezvous server. With `rendezvous=` set, `yipd` tries a direct handshake for 3 s, then hole punching for 5 s, and then relays encrypted ciphertext through the rendezvous node without revealing keys or payload. There is no separate switch for the fallback:
 
 > [!TIP]
 > **Clever Fox Tip: Nimble Tunneling Around Symmetric NATs**
 > Symmetric NATs try to trap you by randomizing outbound ports for every new destination. When direct hole-punching cannot find an open path, yip doesn't give up: it burrows through via blind relaying. The relay forwards your packets without ever possessing your session keys, keeping the data completely private while punching through otherwise impassable carrier networks.
 
-```toml
-[rendezvous]
-server = "rdv.example.com:443"
-relay_fallback = true
-
-[transport]
-kind = "relay"
-relay_address = "rdv.example.com:443"
+```ini
+rendezvous=198.51.100.5:51821
+obf_psk=<same 64-hex PSK as the rendezvous server>
 ```
 Restart `yipd` to establish the relay tunnel:
 ```bash
 sudo systemctl restart yipd
 yipctl peers
 ```
-The transport column will now indicate `relay (blind)`.
+See Scenario B in [02-configuration.md](02-configuration.md) for a full two-node example.
 
 ---
 
@@ -445,16 +436,15 @@ ping -6 -M do -s 1232 fd00:yip:peer::1
 Notice the largest payload size $S$ that completes with 0% loss. The maximum safe overlay MTU is $S + 48$ for IPv6 (40 B IPv6 + 8 B ICMPv6) or $S + 28$ for IPv4 (20 B IPv4 + 8 B ICMPv4).
 
 ##### Step 4.2: Configure Exact Overlay MTU in yip Configuration
-Open `/etc/yip/node.toml` and set the exact MTU for your underlay:
+Open `/etc/yip/yipd.conf` and set the exact MTU for your underlay (comments go on their own lines):
 
-```toml
-[interface]
-name = "yip0"
+```ini
+device=yip0
 # Standard Ethernet (1500 B): 1400 (default, 1500 - 100 B IPv6) or 1420 (IPv4-only)
 # PPPoE (1492 B):             1392 (IPv6) or 1412 (IPv4)
 # Cloud VPC (GCP 1460 B):     1360 (IPv6) or 1380 (IPv4)
 # Cellular / mobile underlay: 1280
-mtu = 1392
+mtu=1392
 ```
 Or apply dynamically to the running interface:
 ```bash
@@ -527,37 +517,26 @@ Ensure that:
 If the decoy domain is unreachable or throttled in the client's geographic region, pick an alternate high-reputation domain (e.g., `swdist.apple.com`, `dl.google.com`, `cdnjs.cloudflare.com`).
 
 ##### Step 5.2: Switch Transport Mode to REALITY TLS Mimicry with uTLS Fingerprinting
-Update `/etc/yip/node.toml` to disguise tunnel traffic as standard browser HTTPS using BoringSSL and uTLS ClientHello mimicry:
+REALITY runs through a `yip-rendezvous` relay started with `--listen-tcp`, `--reality-dest`, `--reality-server-name`, `--reality-private-key` and `--reality-short-id` (see [Scenario C](02-configuration.md#scenario-c-censorship-circumvention-transport-reality--utls--daita)). On the client, set in `/etc/yip/yipd.conf` (one `key=value` per line; inline comments are not supported):
 
-```toml
-[transport]
-kind = "tls"
-listen = "0.0.0.0:443"
-
-[obfuscation]
-traffic_defense = "balanced"  # Enables DAITA packet padding
-
-[transport.reality]
-enabled = true
-decoy_sni = "gateway.icloud.com"
-dest = "gateway.icloud.com:443"
-short_ids = ["0123456789abcdef"]
-public_key = "<REALITY_SERVER_PUBKEY>"
-utls_fingerprint = "chrome_120"  # Matches modern Chromium JA3/JA4 fingerprints and GREASE extensions
+```ini
+rendezvous=reality://relay.example.org:443?pbk=<relay-public-key-hex64>&sid=0123456789abcdef&sni=gateway.icloud.com&verify=on
+obf_psk=<same 64-hex PSK as the relay>
+traffic_defense=balanced
 ```
-When an unauthenticated scanner or DPI prober connects to port `443`, `yipd` transparently proxies the TLS stream directly to `gateway.icloud.com:443`. The scanner sees a valid, authentic Apple TLS 1.3 certificate chain and terminates cleanly without detecting the hidden tunnel.
+When an unauthenticated scanner or DPI prober connects to the relay's TCP port, the relay splices the connection to the real `--reality-dest` server, so the scanner sees that server's TLS 1.3 certificate chain.
 
-If a censor's active heuristic filter blacklists outdated ClientHello extension suites, update `utls_fingerprint = "chrome_120"` or rotate to a browser profile that generates matching JA3/JA4 fingerprints with RFC 8701 GREASE values.
+There is no browser-profile setting: the crafted `ClientHello` always uses the built-in Chrome 150 profile (JA4 matches a Chrome 150 capture; the extension order is shuffled per connection, so JA3 varies).
 
 ##### Step 5.3: Enable Dynamic Adaptive Traffic Shaping (DAITA)
 To prevent statistical machine learning classification (e.g., Random Forest or CNN models classifying traffic by packet size and timing):
 
-```toml
-[obfuscation]
-# Options: "disabled", "balanced" (DAITA), "aggressive" (constant bitrate)
-traffic_defense = "balanced"
-pad_to_lengths = [128, 512, 1024, 1400]
-chaff_prob = 0.05  # 5% dummy traffic injection
+```ini
+# traffic_defense: off, balanced (alias low) or paranoid (alias max); requires obf_psk
+obf_psk=<64-hex PSK>
+traffic_defense=balanced
+defense_buckets=128,512,1024,1400
+defense_cover_interval_ms=500
 ```
 
 ##### Step 5.4: Validate Against the Local Multi-Engine DPI Oracle

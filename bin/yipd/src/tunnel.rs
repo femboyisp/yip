@@ -363,6 +363,7 @@ pub fn run(mut config: Config) -> io::Result<()> {
         manager.add_relay(id, rdv);
     }
     manager.set_configured_secondary(config.rendezvous_secondary.clone());
+    manager.set_configured_primary(config.rendezvous.clone());
     configure_manager(&mut manager, &config, true);
     // `reload` compares the configured port; status, heartbeat, self-cert
     // addresses, and the own-address check use the bound one (#467, #474).

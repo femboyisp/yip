@@ -6670,6 +6670,188 @@ fn reload_flags_a_changed_secondary_relay_as_restart_required() {
     assert!(flagged(&reload(&mut pm, "")));
 }
 
+/// A reload harness: a manager started from `base`, and `reload(extra)`
+/// rewriting the file as `base` + `extra` and reloading it.
+struct ReloadHarness {
+    pm: PeerManager,
+    base: String,
+    dir: std::path::PathBuf,
+}
+
+impl ReloadHarness {
+    fn new(name: &str, extra_base: &str) -> Self {
+        let hex = |b: &[u8]| b.iter().map(|x| format!("{x:02x}")).collect::<String>();
+        let local = generate_keypair();
+        let pm = PeerManager::new(
+            local.private,
+            local.public,
+            &[],
+            TunnelMode::L3Tun,
+            None,
+            None,
+            false,
+        );
+        let dir = std::env::temp_dir().join(format!("yipd-reload-{name}-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        #[cfg(unix)]
+        std::fs::set_permissions(&dir, std::os::unix::fs::PermissionsExt::from_mode(0o700))
+            .unwrap();
+        let base = format!(
+            "local_private={}\nlocal_public={}\n\
+             peer_public=0303030303030303030303030303030303030303030303030303030303030303\n\
+             peer_endpoint=127.0.0.1:51820\nlisten=127.0.0.1:{}\ndevice=yip0\n{extra_base}",
+            hex(&local.private),
+            hex(&local.public),
+            pm.listen_port
+        );
+        let mut h = Self { pm, base, dir };
+        // Start from the base config, as the daemon would.
+        let cfg = crate::config::Config::parse(&h.base).unwrap();
+        crate::tunnel::configure_manager(&mut h.pm, &cfg, true);
+        h.pm.set_configured_primary(cfg.rendezvous.clone());
+        h.reload("").unwrap();
+        h
+    }
+
+    fn reload(&mut self, extra: &str) -> Result<ReloadReport, String> {
+        let conf = self.dir.join("yipd.conf");
+        std::fs::write(&conf, format!("{}{extra}", self.base)).unwrap();
+        self.pm.reload_config(Some(conf.to_str().unwrap()))
+    }
+}
+
+impl Drop for ReloadHarness {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
+
+const RELOAD_OBF: &str =
+    "obf_psk=00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff\n";
+
+/// An unknown key fails the reload with its name and line, and nothing
+/// from the file is applied (#567).
+#[test]
+fn reload_refuses_an_unknown_key_and_changes_nothing() {
+    let mut h = ReloadHarness::new("unknown", RELOAD_OBF);
+    let before = h.pm.traffic_defense.clone();
+    let err = h
+        .reload("daita_padding=true\nlog_levle=debug\n")
+        .unwrap_err();
+    assert!(
+        err.contains("line 9: unknown config key 'log_levle'"),
+        "{err}"
+    );
+    assert_eq!(
+        h.pm.traffic_defense, before,
+        "nothing from the refused file applied"
+    );
+    let err = h.reload("log_level=debug\n").unwrap_err();
+    assert!(err.contains("log_level is not supported"), "{err}");
+}
+
+/// `daita_padding=true` takes effect on reload, like the other DAITA keys.
+#[test]
+fn reload_applies_daita_padding() {
+    let mut h = ReloadHarness::new("padding", RELOAD_OBF);
+    assert_eq!(
+        h.pm.traffic_defense.preset,
+        yip_obf::TrafficDefensePreset::Off
+    );
+    let report = h.reload("daita_padding=true\n").unwrap();
+    assert!(report.restart_required.is_empty(), "{report:?}");
+    assert_ne!(
+        h.pm.traffic_defense.preset,
+        yip_obf::TrafficDefensePreset::Off
+    );
+    assert_eq!(h.pm.traffic_defense.cover_interval_ms, None);
+    // Refused without obf_psk, as at start.
+    let mut plain = ReloadHarness::new("padding-plain", "");
+    let err = plain.reload("daita_padding=true\n").unwrap_err();
+    assert!(err.contains("requires obf_psk"), "{err}");
+}
+
+/// The keys bound at start (#567's `overlay_ip` and REALITY sugar among
+/// them) are reported as needing a restart, not taken in silence.
+#[test]
+fn reload_flags_start_only_keys_as_restart_required() {
+    let pbk = "a".repeat(64);
+    let reality = format!(
+        "rendezvous=reality://relay.example.test:443?sid=0011223344556677\n\
+         reality_sni=www.microsoft.com\nreality_public_key={pbk}\n"
+    );
+    let mut h = ReloadHarness::new("restart", &format!("{RELOAD_OBF}{reality}"));
+    // Unchanged: quiet.
+    let same = h.reload("").unwrap();
+    assert!(same.restart_required.is_empty(), "{same:?}");
+
+    let v4 = h.reload("overlay_ip=10.99.0.5/24\n").unwrap();
+    assert!(v4.restart_required.contains(&"ipv4"), "{v4:?}");
+    assert_eq!(h.pm.local_ipv4(), None, "the interface keeps its address");
+
+    // The same relay spelt the long way is not a change.
+    let long = format!(
+        "{}rendezvous=reality://relay.example.test:443?pbk={pbk}&sid=0011223344556677&sni=www.microsoft.com\n",
+        RELOAD_OBF
+    );
+    let base_without_rdv = h
+        .base
+        .lines()
+        .filter(|l| {
+            !l.starts_with("rendezvous=")
+                && !l.starts_with("reality_")
+                && !l.starts_with("obf_psk=")
+        })
+        .map(|l| format!("{l}\n"))
+        .collect::<String>();
+    h.base = base_without_rdv;
+    let spelt = h.reload(&long).unwrap();
+    assert!(!spelt.restart_required.contains(&"rendezvous"), "{spelt:?}");
+    let other_sni = long.replace("sni=www.microsoft.com", "sni=www.apple.com");
+    let moved = h.reload(&other_sni).unwrap();
+    assert!(moved.restart_required.contains(&"rendezvous"), "{moved:?}");
+
+    let no_rdv = h.reload(RELOAD_OBF).unwrap();
+    assert!(
+        no_rdv.restart_required.contains(&"rendezvous"),
+        "{no_rdv:?}"
+    );
+    let psk = h.reload(&format!("obf_psk={}\n", "ff".repeat(32))).unwrap();
+    assert!(psk.restart_required.contains(&"obf_psk"), "{psk:?}");
+}
+
+/// `daita_padding=true` pads every obfuscated datagram to a bucket (#567):
+/// the data path checks the preset, so padding alone must set one.
+#[test]
+fn daita_padding_config_quantizes_egress_to_buckets() {
+    let cfg = crate::config::Config::parse(
+        "device=yip0\nlisten=0.0.0.0:443\npeer_endpoint=10.0.0.1:1000\n\
+         local_private=0101010101010101010101010101010101010101010101010101010101010101\n\
+         local_public=0202020202020202020202020202020202020202020202020202020202020202\n\
+         peer_public=0303030303030303030303030303030303030303030303030303030303030303\n\
+         obf_psk=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\n\
+         daita_padding=true\n",
+    )
+    .unwrap();
+    let peer = peer_cfg(1, "10.0.0.1:1000");
+    let mut pm = PeerManager::new(
+        [1u8; 32],
+        [2u8; 32],
+        &[peer],
+        TunnelMode::L3Tun,
+        None,
+        None,
+        false,
+    );
+    crate::tunnel::configure_manager(&mut pm, &cfg, true);
+    let buckets = yip_obf::TrafficDefensePreset::Balanced.default_buckets();
+    for (len, expected) in [(50, 256), (100, 256), (300, 512), (600, 1024), (1100, 1420)] {
+        let wire = pm.obf_envelope(vec![PacketType::Data as u8; len], 0);
+        assert!(buckets.contains(&wire.len()), "{len} -> {}", wire.len());
+        assert_eq!(wire.len(), expected);
+    }
+}
+
 /// `cert=` and `threshold_ca_server` are read at start only, so `reload`
 /// refuses to change them rather than renew to the old file or CA (#422).
 #[test]

@@ -53,7 +53,7 @@ yip-ca dealer-gen --threshold 2 --signers 3 --out-dir /etc/yip/ca-shares
 ```
 
 This creates:
-- `pubkey_package.json`: Contains the group verifying key (`threshold_ca_public`) and individual signer verification keys. Distribute this to the coordinator and all signers.
+- `pubkey_package.json`: Contains the group verifying key (`threshold_ca_public`; put it in member configs as `ca_public=`, since yipd has no `threshold_ca_public` key) and individual signer verification keys. Distribute this to the coordinator and all signers.
 - `signer_1.json`, `signer_2.json`, `signer_3.json`: Private `KeyPackage` shares. **Distribute exactly one file to each respective signer host and keep them secret (`chmod 0600`)**.
 
 Take note of the printed group public key, for example:
