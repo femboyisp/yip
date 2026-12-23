@@ -8,11 +8,14 @@
 # request's run, a fork's included (and a PR can change the workflow to print
 # them). So the cache is public in effect, and nothing private may be cached:
 # a target whose fuzz or cmin run failed may have a crasher in its corpus.
+# This keeps out inputs seen to crash; one that crashes only sometimes could
+# still pass the replay.
 #
 # `snapshot` copies the restored corpus (the last good one) aside before
 # fuzzing. `keep-good` runs before the save: every target that was started
-# (listed in <started-file>) but did not pass both fuzzing and minimization
-# (listed in <passed-file>) loses its new corpus. A target cut off mid-run
+# (listed in <started-file>) but was not listed in <passed-file> (which the
+# workflow does only after both fuzzing and minimization finished cleanly)
+# loses its new corpus. A target cut off mid-run
 # counts as failed. Its last good corpus is not trusted either: a code change
 # can make an old input crash. Each snapshot input is replayed on its own
 # against the current build (<bin-dir>/<target>), output discarded, crash
