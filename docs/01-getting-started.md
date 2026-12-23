@@ -51,7 +51,7 @@ For comprehensive configuration directives and wire protocol internals, refer to
 
 ### Supported Platforms
 
-`yip` is built specifically for Linux kernel networking primitives (TUN/TAP, multi-queue sockets, vectorized I/O and io_uring; and an opt-in, experimental AF_XDP data path, #531):
+`yip` is built specifically for Linux kernel networking primitives (TUN/TAP, multi-queue sockets, vectorized I/O and io_uring; and an opt-in AF_XDP data path, `driver=xdp`, #537):
 
 - **Target OS**: Linux (glibc 2.31+ or musl 1.2+)
 - **Architectures**:
@@ -68,11 +68,11 @@ For comprehensive configuration directives and wire protocol internals, refer to
 | `CAP_NET_ADMIN` | Create, configure, and manipulate TUN/TAP devices and interface IP addresses |
 | `CAP_NET_RAW` | Bind raw network sockets and construct low-overhead frames |
 | `CAP_BPF` | Load and attach eBPF programs for socket steering and packet classification |
-| `CAP_IPC_LOCK` | Lock memory pages (`mlock`) for io_uring buffers (and, once #531 lands, AF_XDP UMEM rings) |
+| `CAP_IPC_LOCK` | Lock memory pages (`mlock`) for io_uring buffers and AF_XDP UMEM rings (`driver=xdp`) |
 
 > [!IMPORTANT]
 > **Locked Memory Limit (`LimitMEMLOCK` / `ulimit -l`):**
-> The io_uring datapath allocates non-swappable pinned memory buffers (as does the AF_XDP data path, `driver=xdp`: 16 MiB per RX queue, #531). Ensure your user environment or service unit sets locked memory to unlimited (`LimitMEMLOCK=infinity` in systemd or `ulimit -l unlimited` in shell profiles).
+> The io_uring datapath allocates non-swappable pinned memory buffers (as does the AF_XDP data path, `driver=xdp`: 16 MiB per RX queue, #537). Ensure your user environment or service unit sets locked memory to unlimited (`LimitMEMLOCK=infinity` in systemd or `ulimit -l unlimited` in shell profiles).
 
 To assign capabilities to the binary directly on systems without init capability management:
 
@@ -88,7 +88,7 @@ sudo setcap 'cap_net_admin,cap_net_raw,cap_bpf,cap_ipc_lock+ep' /usr/local/bin/y
 | :--- | :--- | :--- |
 | **Linux 5.15+** | Vectorized Sockets | Baseline datapath. Uses `recvmmsg(2)` and `sendmmsg(2)` with `UDP_SEGMENT` Generic Segmentation Offload (GSO). |
 | **Linux 6.1+** *(Recommended)* | `io_uring` | Asynchronous completion rings for socket I/O. |
-| *Planned (#531)* | `AF_XDP` (copy mode and zero-copy) | Not implemented yet: `driver=xdp` attaches no XDP program and runs on the kernel UDP socket. |
+| *Opt-in (#537)* | `AF_XDP` (copy mode and zero-copy) | `driver=xdp` carries tunnel datagrams through AF_XDP rings. In copy mode it is slower than the kernel socket; see [AF_XDP data path](02-configuration.md#af_xdp-data-path-driverxdp). |
 
 ---
 
@@ -948,5 +948,5 @@ sudo yipd cert renew
 ## Next Steps
 
 - Explore [02-configuration.md](02-configuration.md) to enable **multi-core CPU sharding**, **anti-DPI TLS/REALITY mimicry**, and **DAITA traffic padding**.
-- Learn about NAT-traversal, STUN hole-punching, and relay fallback in [02-configuration.md](02-configuration.md#rendezvous-relays--mesh-discovery-rendezvous).
+- Learn about NAT-traversal, hole punching, and relay fallback in [02-configuration.md](02-configuration.md#rendezvous-relays--mesh-discovery-rendezvous).
 - Review performance tuning and automated benchmarking scripts in [05-benchmarking-and-performance.md](05-benchmarking-and-performance.md).
