@@ -959,7 +959,7 @@ yipctl status --json
 yipctl peers
 
 # Dynamically add a new peer at runtime
-yipctl peer add <PUBLIC_KEY_HEX> 203.0.113.25:443 raw
+yipctl peer add <PUBLIC_KEY_HEX> 203.0.113.25:443
 
 # Dynamically remove a peer
 yipctl peer rm <PUBLIC_KEY_HEX>
@@ -982,7 +982,7 @@ Each command needs one of three roles; a higher role includes the lower ones.
 |------|----------|-----------------|
 | `read` | status, peers, routes, topology, metrics, FEC/DAITA/split-tunnel/XDP status, config, telemetry | the `yip` group |
 | `operate` | FEC, DAITA and split-tunnel settings, `ping`, `trace`, crypto counters | the `yip-operators` group |
-| `admin` | add/remove peers, transports, tickets, certificate renewal, rekey, XDP mode, `reload` | nobody |
+| `admin` | add/remove peers, tickets, certificate renewal, rekey, `reload` (`peer set-transport` and `xdp set` are refused for everyone) | nobody |
 
 Root and the user `yipd` runs as hold every role. Change who holds one in the
 config (each replaces that role's default; empty or `none` grants it to nobody):

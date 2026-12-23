@@ -666,6 +666,50 @@ pub enum ShardMsg {
         peer_pk: [u8; 32],
         routes: Vec<(std::net::Ipv4Addr, u8)>,
     },
+    /// Shard 0's traffic defence (`yipctl daita set`, a reload) for every
+    /// worker shard to apply (#559).
+    TrafficDefense(Box<crate::config::TrafficDefenseConfig>),
+    /// Shard 0's FEC settings (`yipctl fec set`, a reload) (#559).
+    FecConfig(crate::control::FecConfig),
+    /// Shard 0's split-tunnel rules (`yipctl split set`), already checked
+    /// (#559).
+    SplitTunnel(crate::control::SplitTunnelConfig),
+}
+
+/// Which setting a settings message carries, to send it again when a
+/// worker's ring was full (#559).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ShardConfigKind {
+    TrafficDefense,
+    Fec,
+    SplitTunnel,
+}
+
+impl ShardMsg {
+    /// The setting this message carries, if it is a settings message.
+    pub fn config_kind(&self) -> Option<ShardConfigKind> {
+        match self {
+            Self::TrafficDefense(_) => Some(ShardConfigKind::TrafficDefense),
+            Self::FecConfig(_) => Some(ShardConfigKind::Fec),
+            Self::SplitTunnel(_) => Some(ShardConfigKind::SplitTunnel),
+            _ => None,
+        }
+    }
+}
+
+/// Apply a settings message from shard 0 on a worker shard (#559),
+/// without queueing it again. Returns whether `msg` was one.
+pub(crate) fn apply_shard_config(
+    manager: &mut crate::peer_manager::PeerManager,
+    msg: &ShardMsg,
+) -> bool {
+    match msg {
+        ShardMsg::TrafficDefense(cfg) => manager.apply_traffic_defense((**cfg).clone()),
+        ShardMsg::FecConfig(cfg) => manager.apply_fec_config(*cfg),
+        ShardMsg::SplitTunnel(cfg) => manager.apply_split_tunnel(cfg.clone()),
+        _ => return false,
+    }
+    true
 }
 
 /// Established session epoch parameters replicated across worker shards.
@@ -962,8 +1006,9 @@ pub(crate) fn share_with_shards<const CAP: usize>(
     manager: &mut crate::peer_manager::PeerManager,
     tx_channels: &[Option<yip_io::spsc::SpscProducer<OutboundPacket, CAP>>],
 ) {
-    // Allocates only when a `RelayVia` is dropped.
+    // Allocates only when a `RelayVia` or a settings message is dropped.
     let mut lost: Vec<[u8; 32]> = Vec::new();
+    let mut lost_config: Vec<ShardConfigKind> = Vec::new();
     for msg in manager.drain_shard_msgs() {
         let mut delivered = true;
         for tx in tx_channels.iter().flatten() {
@@ -972,9 +1017,15 @@ pub(crate) fn share_with_shards<const CAP: usize>(
         if let (false, ShardMsg::RelayVia { peer_pk, .. }) = (delivered, &msg) {
             lost.push(*peer_pk);
         }
+        if let (false, Some(kind)) = (delivered, msg.config_kind()) {
+            lost_config.push(kind);
+        }
     }
     for peer_pk in lost {
         manager.relay_via_lost(&peer_pk);
+    }
+    for kind in lost_config {
+        manager.shard_config_lost(kind);
     }
 }
 
@@ -1931,6 +1982,11 @@ pub fn run_sharded(config: Config, num_shards: usize) -> io::Result<()> {
                                     }
                                     ShardMsg::CertRoutesV4 { peer_pk, routes } => {
                                         manager.set_shard_cert_routes(*peer_pk, routes.clone());
+                                    }
+                                    ShardMsg::TrafficDefense(_)
+                                    | ShardMsg::FecConfig(_)
+                                    | ShardMsg::SplitTunnel(_) => {
+                                        apply_shard_config(&mut manager, msg);
                                     }
                                 }
                             }

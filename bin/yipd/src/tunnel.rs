@@ -672,6 +672,8 @@ pub(crate) fn configure_manager(manager: &mut PeerManager, config: &Config, owns
     // Enable anti-DPI obfuscation (3a) when the network `obf_psk` is configured.
     // `None` leaves the manager on the byte-identical 2a/2b/2c plaintext path.
     manager.set_obf_psk(config.obf_psk);
+    // What `yipctl daita set` is checked against (#559).
+    manager.set_transport_mode(config.transport);
     // quinn sizes QUIC datagrams itself: the raw-path MTU checks (#536,
     // #538) do not apply.
     manager.set_blackhole_check(config.transport != crate::config::TransportMode::Quic);

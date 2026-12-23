@@ -30,7 +30,10 @@ pub struct FecTelemetry {
     pub symbols_tx: u64,
     pub recovered_symbols: u64,
     pub unrecoverable_bursts: u64,
-    pub recovery_rate_ratio: f64,
+    /// Recovered over recovered plus lost objects; `None` (JSON `null`)
+    /// until there has been a loss to repair (#560).
+    #[serde(default)]
+    pub recovery_rate_ratio: Option<f64>,
 }
 
 /// DAITA traffic analysis defense telemetry.
@@ -54,8 +57,14 @@ pub struct CryptoTelemetry {
 /// Live split-tunnel traffic counters.
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
 pub struct SplitTunnelTelemetry {
-    pub bypassed_packets: u64,
-    pub bypassed_bytes: u64,
+    /// Packets the split-tunnel rules kept out of the tunnel. yipd does not
+    /// route them out another interface: they are dropped (#559). Named
+    /// `bypassed_packets` before 0.3.0.
+    #[serde(alias = "bypassed_packets")]
+    pub blocked_packets: u64,
+    /// Bytes of [`blocked_packets`](Self::blocked_packets).
+    #[serde(alias = "bypassed_bytes")]
+    pub blocked_bytes: u64,
     pub overlay_packets: u64,
     pub overlay_bytes: u64,
 }

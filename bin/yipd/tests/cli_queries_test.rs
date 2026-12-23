@@ -422,8 +422,8 @@ fn full(cmd: &str) -> Option<ControlResponse> {
             cidrs: vec!["10.0.0.0/8".into(), "192.168.0.0/16".into()],
             domains: vec!["example.org".into()],
             apps: vec!["firefox".into(), "curl".into()],
-            bypassed_packets: 11,
-            bypassed_bytes: 2048,
+            blocked_packets: 11,
+            blocked_bytes: 2048,
             overlay_packets: 22,
             overlay_bytes: 3 * 1024 * 1024,
         },
@@ -435,7 +435,7 @@ fn full(cmd: &str) -> Option<ControlResponse> {
                 "fec": {"symbols_tx": 6, "recovered_symbols": 7, "unrecoverable_bursts": 8, "recovery_rate_ratio": 0.5},
                 "daita": {"padding_bytes": 9, "decoy_packets": 10, "decoy_bytes": 11, "padding_ratio": 0.25},
                 "crypto": {"handshakes": 12, "handshake_failures": 13, "rekeys": 14, "current_epoch": 15},
-                "split_tunnel": {"bypassed_packets": 16, "bypassed_bytes": 17, "overlay_packets": 18, "overlay_bytes": 19},
+                "split_tunnel": {"blocked_packets": 16, "blocked_bytes": 17, "overlay_packets": 18, "overlay_bytes": 19},
                 "peers": {"active": 1, "total": 2, "list": []}
             }))
             .unwrap(),
@@ -485,7 +485,7 @@ fn full(cmd: &str) -> Option<ControlResponse> {
             umem_slabs: 2,
             umem_chunk_size: 2048,
             umem_total_chunks: 400,
-            umem_free_chunks: 300,
+            umem_free_chunks: Some(300),
             fill_ring_drops: 1,
             rx_ring_drops: 2,
             tx_ring_drops: 3,
@@ -519,7 +519,7 @@ fn full(cmd: &str) -> Option<ControlResponse> {
                 ],
                 fec: Some(
                     serde_json::from_value(serde_json::json!({
-                        "preset": "hostile", "redundancy_pct": 30, "data_shards": 10, "parity_shards": 4
+                        "preset": "hostile", "redundancy_pct": 30
                     }))
                     .unwrap(),
                 ),
@@ -636,8 +636,8 @@ fn bare(cmd: &str) -> Option<ControlResponse> {
             cidrs: vec![],
             domains: vec![],
             apps: vec![],
-            bypassed_packets: 0,
-            bypassed_bytes: 0,
+            blocked_packets: 0,
+            blocked_bytes: 0,
             overlay_packets: 0,
             overlay_bytes: 0,
         },
@@ -668,7 +668,7 @@ fn bare(cmd: &str) -> Option<ControlResponse> {
             umem_slabs: 0,
             umem_chunk_size: 0,
             umem_total_chunks: 0,
-            umem_free_chunks: 0,
+            umem_free_chunks: None,
             fill_ring_drops: 0,
             rx_ring_drops: 0,
             tx_ring_drops: 0,
@@ -1606,10 +1606,9 @@ fn split() {
             stdout: "\x1b[1;38;5;208m●\x1b[0m \x1b[1mSplit-Tunnel Policy Controller\x1b[0m\n\
          \x20 Status:              \x1b[1;32mENABLED\x1b[0m\n\
          \x20 Policy Mode:         \x1b[1;36mINCLUDE\x1b[0m\n\
-         \x20 Bypass CIDRs (2):     10.0.0.0/8, 192.168.0.0/16\n\
-         \x20 Bypass Domains (1):   example.org\n\
-         \x20 Bypass Apps (2):      firefox, curl\n\
-         \x20 Bypassed Traffic:    11 pkts / 2.0 KiB (2048 B)\n\
+         \x20 CIDRs (2):           10.0.0.0/8, 192.168.0.0/16\n\
+         \x20 Domains/Apps:        example.org / firefox, curl (not matched)\n\
+         \x20 Blocked (dropped):   11 pkts / 2.0 KiB (2048 B)\n\
          \x20 Overlay Traffic:     22 pkts / 3.00 MiB (3145728 B)\n",
             stderr: "",
         },
@@ -1624,10 +1623,8 @@ fn split() {
             stdout: "\x1b[1;38;5;208m●\x1b[0m \x1b[1mSplit-Tunnel Policy Controller\x1b[0m\n\
          \x20 Status:              \x1b[1;31mDISABLED\x1b[0m\n\
          \x20 Policy Mode:         \x1b[1;36mEXCLUDE\x1b[0m\n\
-         \x20 Bypass CIDRs (0):     none\n\
-         \x20 Bypass Domains (0):   none\n\
-         \x20 Bypass Apps (0):      none\n\
-         \x20 Bypassed Traffic:    0 pkts / 0 B (0 B)\n\
+         \x20 CIDRs (0):           none\n\
+         \x20 Blocked (dropped):   0 pkts / 0 B (0 B)\n\
          \x20 Overlay Traffic:     0 pkts / 0 B (0 B)\n",
             stderr: "",
         },
@@ -1830,8 +1827,8 @@ fn metrics() {
          \x20   \"current_epoch\": 15\n\
          \x20 },\n\
          \x20 \"split_tunnel\": {\n\
-         \x20   \"bypassed_packets\": 16,\n\
-         \x20   \"bypassed_bytes\": 17,\n\
+         \x20   \"blocked_packets\": 16,\n\
+         \x20   \"blocked_bytes\": 17,\n\
          \x20   \"overlay_packets\": 18,\n\
          \x20   \"overlay_bytes\": 19\n\
          \x20 },\n\
@@ -1942,7 +1939,7 @@ fn xdp() {
          \x20 Interface:               none (unbound)\n\
          \x20 Configured Mode:         auto\n\
          \x20 Bound Mode:              generic\n\
-         \x20 Attached BPF Mode:       skb\n\
+         \x20 Attached BPF Mode:       skb (prog id: unknown)\n\
          \x20 Zero-Copy:               \x1b[33munsupported (using skb copy or fallback)\x1b[0m\n\
          \x20 Queues:                  1 (offloaded queues: none)\n\
          \n\
@@ -1950,7 +1947,7 @@ fn xdp() {
          \x20 Slabs:                   0\n\
          \x20 Chunk Size:              0 B\n\
          \x20 Total Chunks:            0\n\
-         \x20 Free Chunks:             0 (0.0% available)\n\
+         \x20 Free Chunks:             unknown\n\
          \n\
          \x1b[1mRing Drop Counters:\x1b[0m\n\
          \x20 Fill Ring Drops:         0\n\
@@ -2338,7 +2335,7 @@ fn config() {
          \x20 Listen:     0.0.0.0:51820\n\
          \x20 Rendezvous: rdv.example:443\n\
          \x20 Network ID: net-1\n\
-         \x20 FEC:        preset=hostile redundancy=30% shards=10+4\n\
+         \x20 FEC:        preset=hostile redundancy=30%\n\
          \x20 DAITA:      preset=max buckets=[256, 512] burst_max=3 jitter=2ms\n\
          \x20 Split:      enabled=true mode=exclude\n\
          \x20 Peers (2):\n\
@@ -2649,7 +2646,7 @@ const YIPCTL_HELP: &str = "Usage: yipctl <COMMAND> [OPTIONS]\n\
     \x20 metrics   Display runtime metrics and telemetry\n\
     \x20 routes    Display live mesh overlay routing table\n\
     \x20 topology  Display mesh topology graph projection\n\
-    \x20 split     Inspect or configure split-tunnel bypass rules\n\
+    \x20 split     Inspect or configure split-tunnel rules\n\
     \x20 top       Real-time ANSI telemetry dashboard\n\
     \x20 ping      Probe round-trip latency to a peer\n\
     \x20 trace     Trace multi-hop path and segment latencies across mesh\n\
@@ -2705,7 +2702,7 @@ const HELP: &[(&str, &str)] = &[
          \x20 metrics   Display runtime metrics and telemetry\n\
          \x20 routes    Display live mesh overlay routing table\n\
          \x20 topology  Display mesh topology graph projection\n\
-         \x20 split     Inspect or configure split-tunnel bypass rules\n\
+         \x20 split     Inspect or configure split-tunnel rules\n\
          \x20 top       Real-time ANSI telemetry dashboard\n\
          \x20 ping      Probe round-trip latency to a peer\n\
          \x20 trace     Trace multi-hop path and segment latencies across mesh\n\
@@ -2761,14 +2758,12 @@ const HELP: &[(&str, &str)] = &[
          \n\
          Commands:\n\
          \x20 status                               Query FEC recovery telemetry\n\
-         \x20 set [--preset P] [--redundancy PCT]  Update redundancy ratio & shards\n\
+         \x20 set [--preset P] [--redundancy PCT]  Set the preset & redundancy ratio\n\
          \n\
          Options:\n\
          \x20 -c, --control <SOCKET>    Path to yipd UNIX control socket\n\
          \x20 -p, --preset <PRESET>     Preset (off, low, adaptive, hostile, custom)\n\
          \x20 -r, --redundancy <PCT>    Redundancy percentage (0..100)\n\
-         \x20     --k <SHARDS>          Data shards count (K >= 1)\n\
-         \x20     --m <SHARDS>          Parity shards count (M)\n\
          \x20     --json                Output raw JSON\n\
          \x20 -h, --help                Print help\n"),
     ("metrics", "Usage: yipctl metrics [OPTIONS]\n\
@@ -2827,11 +2822,11 @@ const HELP: &[(&str, &str)] = &[
          \x20 -h, --help              Print help\n"),
     ("split", "Usage: yipctl split <status|set> [OPTIONS]\n\
          \n\
-         Inspect or dynamically tune split-tunnel routing and traffic bypass rules.\n\
+         Inspect or tune split-tunnel rules. Traffic they keep out of the tunnel is dropped.\n\
          \n\
          Commands:\n\
          \x20 status                               Query split-tunnel policy & telemetry\n\
-         \x20 set [--enable|--disable] [--mode M]  Update bypass rules & subnets\n\
+         \x20 set [--enable|--disable] [--mode M]  Update the rules & subnets\n\
          \n\
          Options:\n\
          \x20 -c, --control <SOCKET>          Path to yipd UNIX control socket\n\
@@ -2839,17 +2834,17 @@ const HELP: &[(&str, &str)] = &[
          \x20     --disable                   Disable split-tunnel policy enforcement\n\
          \x20 -m, --mode <MODE>               Policy mode (exclude, include)\n\
          \x20     --cidrs <C1,C2,...>         Comma-separated subnets (e.g. 10.0.0.0/8)\n\
-         \x20     --domains <D1,D2,...>       Comma-separated domain suffixes\n\
-         \x20     --apps <A1,A2,...>          Comma-separated application names\n\
+         \x20     --domains <D1,D2,...>       Domain rules: not supported, refused\n\
+         \x20     --apps <A1,A2,...>          Application rules: not supported, refused\n\
          \x20     --json                      Output raw JSON\n\
          \x20 -h, --help                      Print help\n"),
     ("split-tunnel", "Usage: yipctl split <status|set> [OPTIONS]\n\
          \n\
-         Inspect or dynamically tune split-tunnel routing and traffic bypass rules.\n\
+         Inspect or tune split-tunnel rules. Traffic they keep out of the tunnel is dropped.\n\
          \n\
          Commands:\n\
          \x20 status                               Query split-tunnel policy & telemetry\n\
-         \x20 set [--enable|--disable] [--mode M]  Update bypass rules & subnets\n\
+         \x20 set [--enable|--disable] [--mode M]  Update the rules & subnets\n\
          \n\
          Options:\n\
          \x20 -c, --control <SOCKET>          Path to yipd UNIX control socket\n\
@@ -2857,8 +2852,8 @@ const HELP: &[(&str, &str)] = &[
          \x20     --disable                   Disable split-tunnel policy enforcement\n\
          \x20 -m, --mode <MODE>               Policy mode (exclude, include)\n\
          \x20     --cidrs <C1,C2,...>         Comma-separated subnets (e.g. 10.0.0.0/8)\n\
-         \x20     --domains <D1,D2,...>       Comma-separated domain suffixes\n\
-         \x20     --apps <A1,A2,...>          Comma-separated application names\n\
+         \x20     --domains <D1,D2,...>       Domain rules: not supported, refused\n\
+         \x20     --apps <A1,A2,...>          Application rules: not supported, refused\n\
          \x20     --json                      Output raw JSON\n\
          \x20 -h, --help                      Print help\n"),
     ("status", "Usage: yipctl status [OPTIONS]\n\

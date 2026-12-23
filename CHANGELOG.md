@@ -187,6 +187,41 @@ All notable changes to this project are documented here, following
 - **Control Socket Roles: Read, Operate, Admin (`yipd`, `yip-proto`, packaging, #369, #411).** Every connection's credentials are checked (`SO_PEERCRED`, supplementary groups via `SO_PEERGROUPS`) and each command needs a role: `read` (status, peers, metrics, ...), `operate` (FEC, DAITA and split-tunnel settings, ping, trace) or `admin` (peers, tickets, transports, rekey, XDP mode, reload). Root and the daemon's user hold all three; by default the `yip` group reads, `yip-operators` operates and nobody else administers, and `control_read` / `control_operate` / `control_admin` in the config change that (`user:`, `group:`, `uid:`, `gid:`). Anyone with no role is refused, reads included (previously any user who could connect could read status). Only root and the daemon's user may name files for the daemon to open, whatever their role. The packages create both groups (Alpine on upgrade too); with `yip` the socket is `0660 root:yip`, without it `0600`, and the systemd unit and NixOS module now grant `CAP_CHOWN` so the daemon can give it to the group. A missing group or failed chown is logged and leaves the socket owner-only (`0600`, even with `YIP_CONTROL_SOCKET_MODE` set), and the socket is bound inside a private `0700` directory and renamed into place, so it is never reachable with a wider mode, even before its mode is set. Connections are capped at 64, with 8 kept for root and the daemon's user and 8 for the operate and admin roles, and at most 16 per other user. `reload` refuses to change the roles (restart required).
 
 ### Fixed
+- **`yipctl` No Longer Acknowledges Changes That Do Not Happen, Nor Shows Invented Values (`bin/yipd`, `crates/yip-proto`, #559, #560). Breaking.** Each command either does what it says now, or refuses with an error and changes nothing. Values that are not measured show as `unknown` or `n/a`.
+  - **Split tunnel (#559).**
+    - Traffic the rules keep out of the tunnel is dropped. Nothing routes it out the physical interface (#562).
+    - It is now counted and named that way: `split status` shows `Blocked (dropped)`, and `blocked_packets`/`blocked_bytes` in JSON replace `bypassed_*` (still read from older daemons). Prometheus has `yip_split_tunnel_blocked_{packets,bytes}_total`, no longer described as "routed directly to physical interface", and blocked packets are also counted in `dropped_packets`.
+    - `split set` checks the whole result before applying anything. It refuses enabled `include` mode with no CIDRs, which would drop all traffic, whether it arrives in one request or two.
+    - Non-empty `--domains`/`--apps` are refused. They were stored and shown but never matched (#563). Empty lists still clear them.
+  - **`daita set` (#559).**
+    - It runs the checks a config file gets, through one shared `config::validate_traffic_defense`: an enabled defence needs `obf_psk`, needs raw UDP (not `transport=quic|tls`), and needs ascending buckets of 64-1500 bytes, jitter of at most 10 ms, bursts of 1-8 and a non-zero cover interval. Without `obf_psk`, no bucket padding or cover traffic was ever sent, yet the change was acknowledged and `daita status` showed the preset. `--buckets` under the `off` preset, where they pad nothing, is refused too. `daita set -p off` still works on any node.
+    - A config `reload` that would turn on a defence the running daemon cannot run (no `obf_psk` at start) leaves it unchanged, logs why and reports it as needing a restart.
+    - Per-peer DAITA engines now run only with `obf_psk`. Without it, a zero-timeout padding action from an engine left as a plain datagram: a `0x08` (`JUNK_TYPE`) byte and random bytes, unobfuscated and not counted in `daita status`. Other padding was silently dropped for want of a key.
+  - **Sharded nodes (#559).**
+    - `daita set`, `fec set`, `split set` and a reload's FEC and DAITA settings changed only shard 0, so (N-1)/N of flows kept the old policy. Shard 0 now sends each setting to every worker shard (`ShardMsg::{TrafficDefense, FecConfig, SplitTunnel}`), in order with a reload's `ConfigReload`. A setting a full ring dropped is sent again, using the current value.
+    - `fec status`, `daita status` and `split status` sum the counters of every shard, as `peers` does since #514.
+    - Worker shards still run no per-peer DAITA engine, as before.
+  - **`topology` (#559)** shows each node's real KEM (`ML-KEM-512/768/1024`), not `ML-KEM-768` for all.
+  - **`xdp set` (#560)** is refused. It rewrote the attach mode and invented offload queues while nothing reattached the program (#564). Set `xdp_mode=` and restart. `xdp status` shows `Free Chunks: unknown` and `prog id: unknown`, because neither is measured; it used to show `0 (0.0% available)`. `umem_free_chunks` is now `null` in JSON.
+  - **FEC `k`/`m` (#560)** are removed. The codec sizes each block itself, so `--k`/`--m` and the `fec_data_shards`/`fec_parity_shards` config keys were echoed back but never applied. Setting them also silently switched the preset to `custom`. `fec status` no longer prints `Shards (K/M)`, and `yipctl config` no longer prints `shards=`.
+  - **`peer set-transport` and `peer add --transport` (#560)** are refused, and `peer add` adds nothing. They only changed the transport label `peers` shows (#565). `set-transport` on an unknown peer is an error, `unknown peer: <key>`, instead of an acknowledgement.
+  - **Display fixes (#560).**
+    - The FEC loss recovery rate is `n/a` until there has been a loss. It used to show 100%. In JSON, `loss_recovery_rate_pct` and `metrics.fec.recovery_rate_ratio` are `null`, and Prometheus omits `yip_fec_recovery_rate_ratio` until then, instead of a gauge of 1.0.
+    - `yipctl config` shows the address the socket is bound to, not `0.0.0.0:<port>`.
+    - `ticket create` is refused on a node with no mesh network id. It used to issue a ticket for network `default`.
+  - **Breaking for `yip-proto` users:**
+    - `FecConfig` loses `data_shards`/`parity_shards`.
+    - `ControlResponse::FecStatus` loses them, and its `loss_recovery_rate_pct` is now `Option<f32>`.
+    - `XdpStatus::umem_free_chunks` and `FecTelemetry::recovery_rate_ratio` are `Option`.
+    - `SplitTunnelTelemetry` and `SplitTunnelStatus` rename `bypassed_*` to `blocked_*`, with serde aliases.
+    - `ControlCmd::SetFecConfig` keeps `data_shards`/`parity_shards` only so that a client still sending them gets an error.
+  - **Breaking for `yipd` embedders:**
+    - `PeerManager::set_peer_transport` is gone.
+    - `add_peer_with_transport` refuses a transport.
+    - `control::fec_set` and `run_cli_fec_set` lose their `k`/`m` parameters.
+    - `XdpState::set_mode` always refuses.
+    - New: `config::validate_traffic_defense`, `TrafficDefenseConfig::is_enabled`, `PeerManager::{check_traffic_defense, set_transport_mode}`, `SplitTunnelState::with_changes`, `metrics::ShardStatus` and `MetricsRegistry::{update_shard_status, merged_shard_status}`.
+
 - **Mesh Discovery And NAT Learning Follow-Ups (`bin/yipd`, #527/#544 review).**
   - A config reload that lists a peer first discovered through the mesh makes it a static peer (a later reload without it removes it), and its configured endpoint is the only one dialled: the directory's candidates are cleared, and handshake retries no longer rotate a configured endpoint through them.
   - The controller's network map took no effect on a peer discovered through the mesh (it counted as configured locally, so its routes were dropped). A peer is now left alone only if it is in the config file or has an endpoint given by `yipctl add-peer`; the controller's entry takes over a discovered one.
@@ -332,6 +367,22 @@ All notable changes to this project are documented here, following
   - `actions/setup-go` no longer asks for a module cache: the repository has no `go.sum`, so every benchmark job logged a cache warning.
 - **Flaky Flow-Shape Check (`bin/yipd/tests`, CI, #348).**
   - `flowshape_not_obviously_constant` failed about 1 run in 70: with 8 sessions, the handshake spans (both sides' junk counts, each 3-12) often landed within 6 of each other by chance. It now runs 16 sessions, which brings that to about 1 in 16,000; a fixed junk count still fails it (spans 10-11, spread 1). The check takes about 25 s longer.
+
+### Upgrading
+- **Refused or removed `yipctl` commands (#559, #560):**
+  - `xdp set`: set `xdp_mode=` and restart.
+  - `peer set-transport` and `peer add --transport`: set `transport=` and restart.
+  - `fec set --k/--m`: use `--redundancy`.
+  - `split set --domains/--apps` with entries: use CIDRs.
+  - `split set` enabling `include` with no CIDRs: give CIDRs, or use exclude mode.
+  - `daita set` enabling a defence on a node without `obf_psk`, or on `transport=quic|tls`: set `obf_psk` and restart, or keep it off.
+  - `ticket create` on a node with no mesh network id.
+  - Scripts that relied on these acknowledgements will now see errors.
+- **Config:** `fec_k`, `fec_m`, `fec_data_shards` and `fec_parity_shards` are now config errors, so yipd will not start with them. Remove them and use `fec_redundancy`.
+- **Monitoring:**
+  - Rename `yip_split_tunnel_bypassed_*_total` to `yip_split_tunnel_blocked_*_total`.
+  - Expect `yip_fec_recovery_rate_ratio` to be absent until FEC has had a loss.
+  - Read `blocked_*` in split-tunnel JSON. `null` can now appear in `loss_recovery_rate_pct`, `recovery_rate_ratio` and `umem_free_chunks`.
 
 ## [0.2.1] - 2026-12-03
 

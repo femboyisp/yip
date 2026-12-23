@@ -180,9 +180,13 @@ pub enum ControlCmd {
         preset: Option<String>,
         #[serde(default)]
         redundancy_pct: Option<u8>,
-        #[serde(default)]
+        /// Removed (#560): the codec sizes each block itself, so a fixed `k`
+        /// was never applied. Kept so that a client still sending it gets
+        /// an error rather than an acknowledgement it was set.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
         data_shards: Option<usize>,
-        #[serde(default)]
+        /// Removed (#560), as `data_shards`: parity is `redundancy_pct`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
         parity_shards: Option<usize>,
     },
     #[serde(rename = "get_daita_status")]
@@ -482,12 +486,13 @@ pub enum ControlResponse {
         ok: bool,
         preset: String,
         redundancy_pct: u8,
-        data_shards: usize,
-        parity_shards: usize,
         total_symbols_tx: u64,
         recovered_symbols_rx: u64,
         unrecoverable_burst_drops: u64,
-        loss_recovery_rate_pct: f32,
+        /// Recovered over recovered plus lost objects, in percent; `None`
+        /// (JSON `null`) until FEC has had a loss to repair (#560).
+        #[serde(default)]
+        loss_recovery_rate_pct: Option<f32>,
         /// What the adaptive controller is doing now; absent from daemons
         /// before 0.3.0.
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -521,8 +526,12 @@ pub enum ControlResponse {
         cidrs: Vec<String>,
         domains: Vec<String>,
         apps: Vec<String>,
-        bypassed_packets: u64,
-        bypassed_bytes: u64,
+        /// Packets the rules kept out of the tunnel, dropped (#559): yipd
+        /// does not route them out another interface.
+        #[serde(alias = "bypassed_packets")]
+        blocked_packets: u64,
+        #[serde(alias = "bypassed_bytes")]
+        blocked_bytes: u64,
         overlay_packets: u64,
         overlay_bytes: u64,
     },
@@ -563,7 +572,10 @@ pub enum ControlResponse {
         umem_slabs: usize,
         umem_chunk_size: usize,
         umem_total_chunks: usize,
-        umem_free_chunks: usize,
+        /// Free UMEM chunks, or `None` (JSON `null`) when the daemon does
+        /// not measure them (#560).
+        #[serde(default)]
+        umem_free_chunks: Option<usize>,
         fill_ring_drops: u64,
         rx_ring_drops: u64,
         tx_ring_drops: u64,
@@ -712,32 +724,22 @@ impl FecPreset {
             Self::Off => FecConfig {
                 preset: *self,
                 redundancy_pct: 0,
-                data_shards: 10,
-                parity_shards: 0,
             },
             Self::Low => FecConfig {
                 preset: *self,
                 redundancy_pct: 5,
-                data_shards: 10,
-                parity_shards: 1,
             },
             Self::Adaptive => FecConfig {
                 preset: *self,
                 redundancy_pct: 12,
-                data_shards: 10,
-                parity_shards: 2,
             },
             Self::Hostile => FecConfig {
                 preset: *self,
                 redundancy_pct: 30,
-                data_shards: 10,
-                parity_shards: 4,
             },
             Self::Custom => FecConfig {
                 preset: *self,
                 redundancy_pct: 15,
-                data_shards: 10,
-                parity_shards: 2,
             },
         }
     }
@@ -766,13 +768,17 @@ impl fmt::Display for FecPreset {
     }
 }
 
-/// Dynamic Reed-Solomon FEC runtime configuration.
+/// Dynamic FEC runtime configuration.
+///
+/// Only the parity share is configurable: the codec picks each block's
+/// source count from the object it carries, so the fixed `data_shards` /
+/// `parity_shards` this used to carry were never applied and are gone
+/// (#560). JSON from older daemons that still has them is read, the two
+/// fields ignored.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FecConfig {
     pub preset: FecPreset,
     pub redundancy_pct: u8,
-    pub data_shards: usize,
-    pub parity_shards: usize,
 }
 
 impl FecConfig {

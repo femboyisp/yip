@@ -589,9 +589,13 @@ The `yipctl` command-line utility communicates directly with the running `yipd` 
 | `yipctl top` | Launches an interactive, curses-style real-time dashboard updating every 500 ms with bandwidth and FEC recovery graphs. |
 | `yipctl top -i 200` | Real-time ANSI telemetry updating at a custom refresh interval (e.g., 200 ms). |
 | `yipctl ping <PEER>` | Dispatches an internal end-to-end latency probe through the active transport pipeline to an overlay IPv6 address. |
-| `yipctl peer add <KEY> <ENDPOINT> <TRANSPORT>` | Dynamically admits a peer into the active routing table without restarting `yipd`. |
+| `yipctl peer add <KEY> [<ENDPOINT>]` | Admits a peer into the running daemon without a restart. The peer uses the daemon's `transport=`; naming a transport is refused and adds nothing. |
 | `yipctl peer rm <KEY>` | Evicts a peer from the runtime table and immediately tears down active session epochs. |
-| `yipctl peer set-transport <KEY> <TRANSPORT>` | Dynamically hot-swaps transport protocol (`raw-obf`, `quic`, `tls`, `relay`). |
+| `yipctl peer set-transport <KEY> <TRANSPORT>` | Refused: every peer uses the daemon's `transport=` (change it and restart). An unknown peer is reported as `unknown peer`. |
+| `yipctl fec set [-p PRESET] [-r PCT]` | Sets the FEC preset and parity floor on every shard. `--k`/`--m` were removed: the codec sizes each block itself. `fec status` shows the loss recovery rate as `n/a` until there has been a loss. |
+| `yipctl daita set ...` | Changes the traffic-analysis defence on every shard, with the checks a config file gets: an enabled defence needs `obf_psk` and raw UDP. |
+| `yipctl split set ...` | Changes the split-tunnel CIDR rules on every shard. Traffic they keep out of the tunnel is **dropped** (counted as `Blocked`), not routed outside it. Domain and app rules are refused, and so is an enabled include list with no CIDRs. |
+| `yipctl xdp set <MODE>` | Refused: set `xdp_mode=` and restart. `xdp status` shows values it does not measure (free UMEM chunks, prog id) as `unknown`. |
 | `yipctl --addr <HEX_PUBKEY>` | Offline derivation tool: calculates the canonical self-certifying `fd00:yip::/64` mesh address from an Ed25519 public key. |
 | `yipctl --genkey` | Offline key generation: outputs a cryptographically secure 256-bit private/public keypair. |
 

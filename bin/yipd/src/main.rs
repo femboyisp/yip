@@ -333,7 +333,7 @@ fn write_cli_usage(subcmd: &str, out: &mut dyn std::io::Write) -> std::io::Resul
             )?;
             writeln!(
                 out,
-                "  set [--preset P] [--redundancy PCT]  Update redundancy ratio & shards"
+                "  set [--preset P] [--redundancy PCT]  Set the preset & redundancy ratio"
             )?;
             writeln!(out)?;
             writeln!(out, "Options:")?;
@@ -349,11 +349,6 @@ fn write_cli_usage(subcmd: &str, out: &mut dyn std::io::Write) -> std::io::Resul
                 out,
                 "  -r, --redundancy <PCT>    Redundancy percentage (0..100)"
             )?;
-            writeln!(
-                out,
-                "      --k <SHARDS>          Data shards count (K >= 1)"
-            )?;
-            writeln!(out, "      --m <SHARDS>          Parity shards count (M)")?;
             writeln!(out, "      --json                Output raw JSON")?;
             writeln!(out, "  -h, --help                Print help")?;
         }
@@ -437,7 +432,7 @@ fn write_cli_usage(subcmd: &str, out: &mut dyn std::io::Write) -> std::io::Resul
             writeln!(out)?;
             writeln!(
                 out,
-                "Inspect or dynamically tune split-tunnel routing and traffic bypass rules."
+                "Inspect or tune split-tunnel rules. Traffic they keep out of the tunnel is dropped."
             )?;
             writeln!(out)?;
             writeln!(out, "Commands:")?;
@@ -447,7 +442,7 @@ fn write_cli_usage(subcmd: &str, out: &mut dyn std::io::Write) -> std::io::Resul
             )?;
             writeln!(
                 out,
-                "  set [--enable|--disable] [--mode M]  Update bypass rules & subnets"
+                "  set [--enable|--disable] [--mode M]  Update the rules & subnets"
             )?;
             writeln!(out)?;
             writeln!(out, "Options:")?;
@@ -473,11 +468,11 @@ fn write_cli_usage(subcmd: &str, out: &mut dyn std::io::Write) -> std::io::Resul
             )?;
             writeln!(
                 out,
-                "      --domains <D1,D2,...>       Comma-separated domain suffixes"
+                "      --domains <D1,D2,...>       Domain rules: not supported, refused"
             )?;
             writeln!(
                 out,
-                "      --apps <A1,A2,...>          Comma-separated application names"
+                "      --apps <A1,A2,...>          Application rules: not supported, refused"
             )?;
             writeln!(out, "      --json                      Output raw JSON")?;
             writeln!(out, "  -h, --help                      Print help")?;
@@ -589,10 +584,7 @@ fn write_cli_usage(subcmd: &str, out: &mut dyn std::io::Write) -> std::io::Resul
             writeln!(out, "  metrics   Display runtime metrics and telemetry")?;
             writeln!(out, "  routes    Display live mesh overlay routing table")?;
             writeln!(out, "  topology  Display mesh topology graph projection")?;
-            writeln!(
-                out,
-                "  split     Inspect or configure split-tunnel bypass rules"
-            )?;
+            writeln!(out, "  split     Inspect or configure split-tunnel rules")?;
             writeln!(out, "  top       Real-time ANSI telemetry dashboard")?;
             writeln!(out, "  ping      Probe round-trip latency to a peer")?;
             writeln!(
@@ -786,8 +778,6 @@ fn client_subcommand(
     let mut interval_ms = 500u64;
     let mut preset = None;
     let mut redundancy = None;
-    let mut k_shards = None;
-    let mut m_shards = None;
     let mut buckets: Option<Vec<usize>> = None;
     let mut cover_interval: Option<u64> = None;
     let mut cover_burst: Option<u64> = None;
@@ -854,35 +844,14 @@ fn client_subcommand(
                 })?;
                 redundancy = Some(pct);
             }
-            "--k" => {
-                let k = args.next().ok_or_else(|| {
-                    std::io::Error::new(
-                        std::io::ErrorKind::InvalidInput,
-                        "--k requires data shards count",
-                    )
-                })?;
-                let k_val = k.parse::<usize>().map_err(|e| {
-                    std::io::Error::new(
-                        std::io::ErrorKind::InvalidInput,
-                        format!("invalid data shards: {e}"),
-                    )
-                })?;
-                k_shards = Some(k_val);
-            }
-            "--m" => {
-                let m = args.next().ok_or_else(|| {
-                    std::io::Error::new(
-                        std::io::ErrorKind::InvalidInput,
-                        "--m requires parity shards count",
-                    )
-                })?;
-                let m_val = m.parse::<usize>().map_err(|e| {
-                    std::io::Error::new(
-                        std::io::ErrorKind::InvalidInput,
-                        format!("invalid parity shards: {e}"),
-                    )
-                })?;
-                m_shards = Some(m_val);
+            // #560: the codec sizes each block itself; k and m were echoed
+            // back but never applied.
+            "--k" | "--m" => {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "--k and --m were removed: FEC block sizes are not configurable \
+                     (the codec sizes each block itself); set the parity share with --redundancy",
+                ));
             }
             "--buckets" => {
                 let s = args.next().ok_or_else(|| {
@@ -1230,8 +1199,7 @@ fn client_subcommand(
             let action = positional.first().map(|s| s.as_str()).unwrap_or("status");
             match action {
                 "status" => control::fec_status(&mut ask, json, out).map_err(cli_io),
-                "set" => control::fec_set(&mut ask, preset, redundancy, k_shards, m_shards, out)
-                    .map_err(cli_io),
+                "set" => control::fec_set(&mut ask, preset, redundancy, out).map_err(cli_io),
                 other => {
                     writeln!(err, "Unknown fec action: {other}")?;
                     Err(std::io::Error::new(
@@ -2168,7 +2136,7 @@ mod tests {
             "peer",
             &["add", PK],
             Some(
-                r#"{"ok":true,"preset":"x","redundancy_pct":1,"data_shards":1,"parity_shards":1,"total_symbols_tx":0,"recovered_symbols_rx":0,"unrecoverable_burst_drops":0,"loss_recovery_rate_pct":0.0}"#,
+                r#"{"ok":true,"preset":"x","redundancy_pct":1,"total_symbols_tx":0,"recovered_symbols_rx":0,"unrecoverable_burst_drops":0,"loss_recovery_rate_pct":0.0}"#,
             ),
         );
         assert_eq!(r.err_text(), "unexpected response format from daemon");
@@ -2370,11 +2338,14 @@ mod tests {
         );
     }
 
-    const FEC: &str = r#"{"ok":true,"preset":"adaptive","redundancy_pct":25,"data_shards":8,"parity_shards":2,"total_symbols_tx":1000,"recovered_symbols_rx":12,"unrecoverable_burst_drops":3,"loss_recovery_rate_pct":97.5}"#;
+    const K_M_REMOVED: &str = "--k and --m were removed: FEC block sizes are not configurable \
+         (the codec sizes each block itself); set the parity share with --redundancy";
+
+    const FEC: &str = r#"{"ok":true,"preset":"adaptive","redundancy_pct":25,"total_symbols_tx":1000,"recovered_symbols_rx":12,"unrecoverable_burst_drops":3,"loss_recovery_rate_pct":97.5}"#;
 
     fn fec_text(drops: &str) -> String {
         format!(
-            "\x1b[1;38;5;208m●\x1b[0m \x1b[1mReed-Solomon FEC Controller\x1b[0m\n  Preset:              \x1b[1;36madaptive\x1b[0m\n  Redundancy Ratio:    \x1b[1;32m25%\x1b[0m\n  Shards (K/M):        \x1b[1m8\x1b[0m data / \x1b[1m2\x1b[0m parity\n  Symbols Transmitted: 1000\n  Symbols Recovered:   \x1b[1;32m12\x1b[0m\n  Unrecoverable Drops: {drops}\n  Loss Recovery Rate:  \x1b[1;38;5;48m97.5%\x1b[0m\n"
+            "\x1b[1;38;5;208m●\x1b[0m \x1b[1mReed-Solomon FEC Controller\x1b[0m\n  Preset:              \x1b[1;36madaptive\x1b[0m\n  Redundancy Ratio:    \x1b[1;32m25%\x1b[0m\n  Symbols Transmitted: 1000\n  Symbols Recovered:   \x1b[1;32m12\x1b[0m\n  Unrecoverable Drops: {drops}\n  Loss Recovery Rate:  \x1b[1;38;5;48m97.5%\x1b[0m\n"
         )
     }
 
@@ -2393,6 +2364,18 @@ mod tests {
         );
         let r = cli_at("fec", &[], Some(&no_drops));
         assert_eq!(r.out, fec_text("\x1b[1;32m0\x1b[0m"));
+        // #560: no loss measured is n/a, not 100%.
+        let unmeasured = FEC.replace(
+            r#""loss_recovery_rate_pct":97.5"#,
+            r#""loss_recovery_rate_pct":null"#,
+        );
+        let r = cli_at("fec", &[], Some(&unmeasured));
+        assert!(
+            r.out
+                .ends_with("  Loss Recovery Rate:  n/a (no losses yet)\n"),
+            "{}",
+            r.out
+        );
     }
 
     #[test]
@@ -2424,18 +2407,8 @@ mod tests {
     #[test]
     fn fec_set_sends_every_option_and_prints_the_ack() {
         for args in [
-            &[
-                "set",
-                "--preset",
-                "hostile",
-                "--redundancy",
-                "30",
-                "--k",
-                "10",
-                "--m",
-                "4",
-            ][..],
-            &["set", "-p", "hostile", "-r", "30", "--k", "10", "--m", "4"][..],
+            &["set", "--preset", "hostile", "--redundancy", "30"][..],
+            &["set", "-p", "hostile", "-r", "30"][..],
         ] {
             let r = cli_at("fec", args, Some(ACK));
             r.result.as_ref().unwrap();
@@ -2444,8 +2417,8 @@ mod tests {
                 [control::ControlCmd::SetFecConfig {
                     preset: Some("hostile".into()),
                     redundancy_pct: Some(30),
-                    data_shards: Some(10),
-                    parity_shards: Some(4),
+                    data_shards: None,
+                    parity_shards: None,
                 }]
             );
             assert_eq!(r.out, TICK_DONE);
@@ -2503,16 +2476,9 @@ mod tests {
                 &["-r", "300"][..],
                 "invalid redundancy percentage: number too large to fit in target type",
             ),
-            (&["--k"][..], "--k requires data shards count"),
-            (
-                &["--k", "x"][..],
-                "invalid data shards: invalid digit found in string",
-            ),
-            (&["--m"][..], "--m requires parity shards count"),
-            (
-                &["--m", "x"][..],
-                "invalid parity shards: invalid digit found in string",
-            ),
+            // #560: removed, refused before anything is asked.
+            (&["--k", "10"][..], K_M_REMOVED),
+            (&["--m", "4"][..], K_M_REMOVED),
             (&["--alias"][..], "--alias requires a peer nickname/alias"),
             (&["--bogus"][..], "unrecognized option: --bogus"),
         ] {
@@ -3783,10 +3749,9 @@ mod tests {
             out: Some("\x1b[1;38;5;208m●\x1b[0m \x1b[1mSplit-Tunnel Policy Controller\x1b[0m\n\
              \x20 Status:              \x1b[1;32mENABLED\x1b[0m\n\
              \x20 Policy Mode:         \x1b[1;36mINCLUDE\x1b[0m\n\
-             \x20 Bypass CIDRs (2):     10.0.0.0/8, 192.168.0.0/16\n\
-             \x20 Bypass Domains (1):   example.org\n\
-             \x20 Bypass Apps (2):      firefox, curl\n\
-             \x20 Bypassed Traffic:    11 pkts / 2.0 KiB (2048 B)\n\
+             \x20 CIDRs (2):           10.0.0.0/8, 192.168.0.0/16\n\
+             \x20 Domains/Apps:        example.org / firefox, curl (not matched)\n\
+             \x20 Blocked (dropped):   11 pkts / 2.0 KiB (2048 B)\n\
              \x20 Overlay Traffic:     22 pkts / 3.00 MiB (3145728 B)\n"),
             err: "",
         },
@@ -3799,10 +3764,8 @@ mod tests {
             out: Some("\x1b[1;38;5;208m●\x1b[0m \x1b[1mSplit-Tunnel Policy Controller\x1b[0m\n\
              \x20 Status:              \x1b[1;31mDISABLED\x1b[0m\n\
              \x20 Policy Mode:         \x1b[1;36mEXCLUDE\x1b[0m\n\
-             \x20 Bypass CIDRs (0):     none\n\
-             \x20 Bypass Domains (0):   none\n\
-             \x20 Bypass Apps (0):      none\n\
-             \x20 Bypassed Traffic:    0 pkts / 0 B (0 B)\n\
+             \x20 CIDRs (0):           none\n\
+             \x20 Blocked (dropped):   0 pkts / 0 B (0 B)\n\
              \x20 Overlay Traffic:     0 pkts / 0 B (0 B)\n"),
             err: "",
         },
@@ -3949,8 +3912,8 @@ mod tests {
              \x20   \"current_epoch\": 15\n\
              \x20 },\n\
              \x20 \"split_tunnel\": {\n\
-             \x20   \"bypassed_packets\": 16,\n\
-             \x20   \"bypassed_bytes\": 17,\n\
+             \x20   \"blocked_packets\": 16,\n\
+             \x20   \"blocked_bytes\": 17,\n\
              \x20   \"overlay_packets\": 18,\n\
              \x20   \"overlay_bytes\": 19\n\
              \x20 },\n\
@@ -4044,7 +4007,7 @@ mod tests {
              \x20 Interface:               none (unbound)\n\
              \x20 Configured Mode:         auto\n\
              \x20 Bound Mode:              generic\n\
-             \x20 Attached BPF Mode:       skb\n\
+             \x20 Attached BPF Mode:       skb (prog id: unknown)\n\
              \x20 Zero-Copy:               \x1b[33munsupported (using skb copy or fallback)\x1b[0m\n\
              \x20 Queues:                  1 (offloaded queues: none)\n\
              \n\
@@ -4052,7 +4015,7 @@ mod tests {
              \x20 Slabs:                   0\n\
              \x20 Chunk Size:              0 B\n\
              \x20 Total Chunks:            0\n\
-             \x20 Free Chunks:             0 (0.0% available)\n\
+             \x20 Free Chunks:             unknown\n\
              \n\
              \x1b[1mRing Drop Counters:\x1b[0m\n\
              \x20 Fill Ring Drops:         0\n\
@@ -4400,7 +4363,7 @@ mod tests {
              \x20 Listen:     0.0.0.0:51820\n\
              \x20 Rendezvous: rdv.example:443\n\
              \x20 Network ID: net-1\n\
-             \x20 FEC:        preset=hostile redundancy=30% shards=10+4\n\
+             \x20 FEC:        preset=hostile redundancy=30%\n\
              \x20 DAITA:      preset=max buckets=[256, 512] burst_max=3 jitter=2ms\n\
              \x20 Split:      enabled=true mode=exclude\n\
              \x20 Peers (2):\n\
@@ -4578,16 +4541,16 @@ mod tests {
                 r#"{"ok":true,"topology":{"nodes":[{"id":"","label":"me","ip":"fd00::1","is_self":true,"is_relay":false,"rtt_ms":0.0,"kem_algo":"","rx_bytes":0,"tx_bytes":0}],"links":[],"total_peers":0,"direct_peers":0,"relay_peers":0,"avg_rtt_ms":0.0}}"#
             }
             ("full", "get_split_tunnel") => {
-                r#"{"ok":true,"enabled":true,"mode":"include","cidrs":["10.0.0.0/8","192.168.0.0/16"],"domains":["example.org"],"apps":["firefox","curl"],"bypassed_packets":11,"bypassed_bytes":2048,"overlay_packets":22,"overlay_bytes":3145728}"#
+                r#"{"ok":true,"enabled":true,"mode":"include","cidrs":["10.0.0.0/8","192.168.0.0/16"],"domains":["example.org"],"apps":["firefox","curl"],"blocked_packets":11,"blocked_bytes":2048,"overlay_packets":22,"overlay_bytes":3145728}"#
             }
             ("bare", "get_split_tunnel") => {
-                r#"{"ok":true,"enabled":false,"mode":"exclude","cidrs":[],"domains":[],"apps":[],"bypassed_packets":0,"bypassed_bytes":0,"overlay_packets":0,"overlay_bytes":0}"#
+                r#"{"ok":true,"enabled":false,"mode":"exclude","cidrs":[],"domains":[],"apps":[],"blocked_packets":0,"blocked_bytes":0,"overlay_packets":0,"overlay_bytes":0}"#
             }
             ("full", "get_metrics") => {
-                r#"{"ok":true,"metrics":{"uptime_seconds":61,"traffic":{"tx_bytes":1,"rx_bytes":2,"tx_packets":3,"rx_packets":4,"dropped_packets":5},"fec":{"symbols_tx":6,"recovered_symbols":7,"unrecoverable_bursts":8,"recovery_rate_ratio":0.5},"daita":{"padding_bytes":9,"decoy_packets":10,"decoy_bytes":11,"padding_ratio":0.25},"crypto":{"handshakes":12,"handshake_failures":13,"rekeys":14,"current_epoch":15},"split_tunnel":{"bypassed_packets":16,"bypassed_bytes":17,"overlay_packets":18,"overlay_bytes":19},"peers":{"active":1,"total":2,"list":[]}},"prometheus":"yip_up 1\nyip_peers 2\n"}"#
+                r#"{"ok":true,"metrics":{"uptime_seconds":61,"traffic":{"tx_bytes":1,"rx_bytes":2,"tx_packets":3,"rx_packets":4,"dropped_packets":5},"fec":{"symbols_tx":6,"recovered_symbols":7,"unrecoverable_bursts":8,"recovery_rate_ratio":0.5},"daita":{"padding_bytes":9,"decoy_packets":10,"decoy_bytes":11,"padding_ratio":0.25},"crypto":{"handshakes":12,"handshake_failures":13,"rekeys":14,"current_epoch":15},"split_tunnel":{"blocked_packets":16,"blocked_bytes":17,"overlay_packets":18,"overlay_bytes":19},"peers":{"active":1,"total":2,"list":[]}},"prometheus":"yip_up 1\nyip_peers 2\n"}"#
             }
             ("bare", "get_metrics") => {
-                r#"{"ok":true,"metrics":{"uptime_seconds":61,"traffic":{"tx_bytes":1,"rx_bytes":2,"tx_packets":3,"rx_packets":4,"dropped_packets":5},"fec":{"symbols_tx":6,"recovered_symbols":7,"unrecoverable_bursts":8,"recovery_rate_ratio":0.5},"daita":{"padding_bytes":9,"decoy_packets":10,"decoy_bytes":11,"padding_ratio":0.25},"crypto":{"handshakes":12,"handshake_failures":13,"rekeys":14,"current_epoch":15},"split_tunnel":{"bypassed_packets":16,"bypassed_bytes":17,"overlay_packets":18,"overlay_bytes":19},"peers":{"active":1,"total":2,"list":[]}},"prometheus":"yip_up 1"}"#
+                r#"{"ok":true,"metrics":{"uptime_seconds":61,"traffic":{"tx_bytes":1,"rx_bytes":2,"tx_packets":3,"rx_packets":4,"dropped_packets":5},"fec":{"symbols_tx":6,"recovered_symbols":7,"unrecoverable_bursts":8,"recovery_rate_ratio":0.5},"daita":{"padding_bytes":9,"decoy_packets":10,"decoy_bytes":11,"padding_ratio":0.25},"crypto":{"handshakes":12,"handshake_failures":13,"rekeys":14,"current_epoch":15},"split_tunnel":{"blocked_packets":16,"blocked_bytes":17,"overlay_packets":18,"overlay_bytes":19},"peers":{"active":1,"total":2,"list":[]}},"prometheus":"yip_up 1"}"#
             }
             ("full", "get_crypto_status") => {
                 r#"{"ok":true,"sessions":[{"peer":"0123456789abcdef0123","node_addr":"fd00::2","endpoint":null,"session_state":"Established","cipher_suite":"chacha","current_epoch":4,"current_epoch_age_secs":30,"next_epoch":5,"previous_epoch":null,"rekey_in_flight":true,"send_counter":99,"replay_floor":10,"replay_latest":20,"last_accepted_init_tai64n":null},{"peer":"0123456789abcdef","node_addr":"","endpoint":null,"session_state":"Handshaking","cipher_suite":"","current_epoch":1,"current_epoch_age_secs":null,"next_epoch":null,"previous_epoch":null,"rekey_in_flight":false,"send_counter":null,"replay_floor":3,"replay_latest":null,"last_accepted_init_tai64n":null},{"peer":"short","node_addr":"","endpoint":null,"session_state":"Closed","cipher_suite":"","current_epoch":null,"current_epoch_age_secs":null,"next_epoch":null,"previous_epoch":null,"rekey_in_flight":false,"send_counter":null,"replay_floor":null,"replay_latest":null,"last_accepted_init_tai64n":null}]}"#
@@ -4597,10 +4560,10 @@ mod tests {
                 r#"{"ok":true,"interface":"eth0","mode":"native","bound_mode":"native","attached_mode":"drv","zero_copy_supported":true,"prog_id":42,"queues_count":4,"hardware_offload_queues":[0,2],"umem_slabs":2,"umem_chunk_size":2048,"umem_total_chunks":400,"umem_free_chunks":300,"fill_ring_drops":1,"rx_ring_drops":2,"tx_ring_drops":3,"completion_ring_drops":4,"rx_packets":5,"tx_packets":6,"rx_bytes":7,"tx_bytes":8}"#
             }
             ("bare", "get_xdp_status") => {
-                r#"{"ok":true,"interface":null,"mode":"auto","bound_mode":"generic","attached_mode":"skb","zero_copy_supported":false,"prog_id":null,"queues_count":1,"hardware_offload_queues":[],"umem_slabs":0,"umem_chunk_size":0,"umem_total_chunks":0,"umem_free_chunks":0,"fill_ring_drops":0,"rx_ring_drops":0,"tx_ring_drops":0,"completion_ring_drops":0,"rx_packets":0,"tx_packets":0,"rx_bytes":0,"tx_bytes":0}"#
+                r#"{"ok":true,"interface":null,"mode":"auto","bound_mode":"generic","attached_mode":"skb","zero_copy_supported":false,"prog_id":null,"queues_count":1,"hardware_offload_queues":[],"umem_slabs":0,"umem_chunk_size":0,"umem_total_chunks":0,"umem_free_chunks":null,"fill_ring_drops":0,"rx_ring_drops":0,"tx_ring_drops":0,"completion_ring_drops":0,"rx_packets":0,"tx_packets":0,"rx_bytes":0,"tx_bytes":0}"#
             }
             ("full", "get_config") => {
-                r#"{"ok":true,"config":{"device":"yip0","listen":"0.0.0.0:51820","public_key":"abcd","rendezvous":"rdv.example:443","network_id":"net-1","peers":[{"public_key":"k1","endpoint":"192.0.2.1:51820","alias":"pal","transport":"tls"},{"public_key":"k2"}],"fec":{"preset":"hostile","redundancy_pct":30,"data_shards":10,"parity_shards":4},"daita":{"preset":"max","buckets":[256,512],"cover_burst_max":3,"jitter_max_ms":2},"split_tunnel":{"enabled":true,"mode":"exclude","cidrs":[],"domains":[],"apps":[]}}}"#
+                r#"{"ok":true,"config":{"device":"yip0","listen":"0.0.0.0:51820","public_key":"abcd","rendezvous":"rdv.example:443","network_id":"net-1","peers":[{"public_key":"k1","endpoint":"192.0.2.1:51820","alias":"pal","transport":"tls"},{"public_key":"k2"}],"fec":{"preset":"hostile","redundancy_pct":30},"daita":{"preset":"max","buckets":[256,512],"cover_burst_max":3,"jitter_max_ms":2},"split_tunnel":{"enabled":true,"mode":"exclude","cidrs":[],"domains":[],"apps":[]}}}"#
             }
             ("bare", "get_config") => r#"{"ok":true,"config":{"device":"yip0","peers":[]}}"#,
             ("full", "reload") => r#"{"ok":true,"message":"reloaded 2 peers","reloaded":true}"#,

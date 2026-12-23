@@ -432,6 +432,9 @@ struct Peer {
     tx_packets: u64,
     rx_packets: u64,
     rtt_ms: Option<u32>,
+    /// A transport label for status output. Never set from user input
+    /// (#560: it only ever changed this label); always `None` until
+    /// per-peer transports exist.
     transport_name: Option<String>,
     daita_engine: Option<yip_obf::DaitaEngine>,
 }
@@ -681,6 +684,8 @@ pub struct PeerManager {
     shard_id: usize,
     /// Number of worker shards for multi-core scaling.
     num_shards: usize,
+    /// The wire transport this daemon was started with (#559).
+    transport_mode: crate::config::TransportMode,
     /// Number of dedicated parallel crypto worker threads.
     pub crypto_workers: usize,
     /// Newly established session epochs queued for cross-shard broadcast.
@@ -1025,6 +1030,7 @@ impl PeerManager {
             ),
             shard_id: 0,
             num_shards: 1,
+            transport_mode: crate::config::TransportMode::RawUdp,
             crypto_workers: 0,
             new_epochs: Vec::new(),
             shard_msgs: Vec::new(),
@@ -1544,21 +1550,111 @@ impl PeerManager {
         }
     }
 
-    /// Store traffic defense (DAITA packet length quantization and decoy bursts) configuration.
+    /// Store traffic defense (DAITA packet length quantization and decoy
+    /// bursts) configuration, and hand it to the other shards (#559).
     pub fn set_traffic_defense(&mut self, cfg: TrafficDefenseConfig) {
+        self.apply_traffic_defense(cfg.clone());
+        self.queue_shard_config(crate::sharding::ShardMsg::TrafficDefense(Box::new(cfg)));
+    }
+
+    /// [`Self::set_traffic_defense`] on this shard only: what a worker does
+    /// with shard 0's [`crate::sharding::ShardMsg::TrafficDefense`].
+    pub(crate) fn apply_traffic_defense(&mut self, cfg: TrafficDefenseConfig) {
         let profile = cfg.daita_profile.clone();
         self.daita_ever |= profile != yip_obf::DaitaProfile::Off;
         self.traffic_defense = cfg;
         let now = std::time::Instant::now();
+        let run_engines = self.runs_daita_engines();
         for peer in &mut self.peers {
             if matches!(peer.state, PeerSessionState::Established(_)) {
-                if profile == yip_obf::DaitaProfile::Off {
+                if profile == yip_obf::DaitaProfile::Off || !run_engines {
                     peer.daita_engine = None;
                 } else {
                     peer.daita_engine = yip_obf::DaitaEngine::new(profile.clone(), now).ok();
                 }
             }
         }
+    }
+
+    /// Whether this shard runs per-peer DAITA engines: only with `obf_psk`,
+    /// since without it their padding would leave unobfuscated, a plain
+    /// `JUNK_TYPE` byte and random bytes on the wire (#559); and only on
+    /// shard 0, which installs sessions with one (worker shards never did).
+    fn runs_daita_engines(&self) -> bool {
+        self.obf_key.is_some() && self.shard_id == 0
+    }
+
+    /// Whether `cfg` may run on this daemon, by the checks a config file
+    /// gets (#559): an enabled defence needs `obf_psk` and the raw-UDP
+    /// transport this daemon was started with.
+    pub fn check_traffic_defense(&self, cfg: &TrafficDefenseConfig) -> Result<(), String> {
+        crate::config::validate_traffic_defense(
+            cfg,
+            cfg.is_enabled(),
+            self.transport_mode,
+            self.obf_key.is_some(),
+        )
+    }
+
+    /// The wire transport this daemon was started with (`transport=`).
+    pub fn set_transport_mode(&mut self, mode: crate::config::TransportMode) {
+        self.transport_mode = mode;
+    }
+
+    /// Queue `msg`, a setting shard 0 changed, for every worker shard
+    /// (#559). Only shard 0 of a sharded node broadcasts: workers apply it
+    /// without queueing it again.
+    fn queue_shard_config(&mut self, msg: crate::sharding::ShardMsg) {
+        if self.num_shards > 1 && self.shard_id == 0 {
+            self.shard_msgs.push(msg);
+        }
+    }
+
+    /// A worker shard did not get a settings message (its ring was full):
+    /// queue this shard's current setting of that kind again, not the lost
+    /// message, which a newer one may have replaced (#559).
+    pub(crate) fn shard_config_lost(&mut self, kind: crate::sharding::ShardConfigKind) {
+        use crate::sharding::{ShardConfigKind, ShardMsg};
+        let msg = match kind {
+            ShardConfigKind::TrafficDefense => {
+                ShardMsg::TrafficDefense(Box::new(self.traffic_defense.clone()))
+            }
+            ShardConfigKind::Fec => ShardMsg::FecConfig(self.fec_config),
+            ShardConfigKind::SplitTunnel => ShardMsg::SplitTunnel(self.split_tunnel.config()),
+        };
+        // Once: a later loss queues it again.
+        if !self
+            .shard_msgs
+            .iter()
+            .any(|m| m.config_kind() == Some(kind))
+        {
+            self.queue_shard_config(msg);
+        }
+    }
+
+    /// This shard's FEC, DAITA and split-tunnel counters, for the status
+    /// commands to merge across shards (#559).
+    pub(crate) fn status_counters(&self) -> crate::metrics::ShardStatus {
+        let mut st = crate::metrics::ShardStatus {
+            fec_adaptive: self.local_fec_adaptive_status(),
+            daita: self.daita_stats,
+            split: self.split_tunnel.telemetry,
+            ..Default::default()
+        };
+        for peer in &self.peers {
+            if let PeerSessionState::Established(ref epochs) = peer.state {
+                st.fec_symbols_tx += epochs.total_symbols_tx();
+                st.fec_recovered += epochs.fec_recovered_count();
+                st.fec_lost += epochs.fec_unrecoverable_count();
+            }
+        }
+        st
+    }
+
+    /// [`Self::status_counters`] merged with every other shard's latest.
+    fn merged_status_counters(&self) -> crate::metrics::ShardStatus {
+        self.metrics
+            .merged_shard_status(self.shard_id, self.status_counters())
     }
 
     /// Configure the DAITA profile for a specific peer.
@@ -1588,9 +1684,10 @@ impl PeerManager {
             .and_then(|p| p.daita_engine.as_mut())
     }
 
-    /// Return the active traffic defense configuration, telemetry counters, and padding overhead ratio.
+    /// Return the active traffic defense configuration, telemetry counters
+    /// (summed over shards, #559), and padding overhead ratio.
     pub fn daita_status(&self) -> (TrafficDefenseConfig, DaitaStats, f32) {
-        let stats = self.daita_stats;
+        let stats = self.merged_status_counters().daita;
         let total = stats.authentic_bytes_tx + stats.padding_bytes_tx;
         let ratio = if total > 0 {
             (stats.padding_bytes_tx as f32 / total as f32) * 100.0
@@ -1649,7 +1746,7 @@ impl PeerManager {
             is_self: true,
             is_relay: false,
             rtt_ms: 0.0,
-            kem_algo: "ML-KEM-768".to_string(),
+            kem_algo: kem_label(self.default_kem).to_string(),
             rx_bytes: 0,
             tx_bytes: 0,
         };
@@ -1685,7 +1782,7 @@ impl PeerManager {
                 is_self: false,
                 is_relay: !direct,
                 rtt_ms: rtt,
-                kem_algo: "ML-KEM-768".to_string(),
+                kem_algo: kem_label(p.kem).to_string(),
                 rx_bytes: p.rx_bytes,
                 tx_bytes: p.tx_bytes,
             });
@@ -1737,10 +1834,35 @@ impl PeerManager {
         crate::control::SplitTunnelConfig,
         crate::control::SplitTunnelTelemetry,
     ) {
-        (self.split_tunnel.config(), self.split_tunnel.telemetry)
+        (
+            self.split_tunnel.config(),
+            self.merged_status_counters().split,
+        )
     }
 
-    /// Dynamically update split-tunnel bypass rules and operational mode (#184).
+    /// [`Self::set_split_tunnel_config`]'s already checked rules, on this
+    /// shard only (a worker's [`crate::sharding::ShardMsg::SplitTunnel`]).
+    /// The counters are kept.
+    pub(crate) fn apply_split_tunnel(&mut self, cfg: crate::control::SplitTunnelConfig) {
+        let telemetry = self.split_tunnel.telemetry;
+        self.split_tunnel = crate::control::SplitTunnelState {
+            enabled: cfg.enabled,
+            mode: cfg.mode,
+            parsed_cidrs: cfg
+                .cidrs
+                .iter()
+                .filter_map(|c| crate::control::parse_cidr(c).ok())
+                .collect(),
+            cidrs: cfg.cidrs,
+            domains: cfg.domains,
+            apps: cfg.apps,
+            telemetry,
+        };
+    }
+
+    /// Dynamically update the split-tunnel rules (#184), all or nothing
+    /// (see [`crate::control::SplitTunnelState::with_changes`]), and hand
+    /// them to the other shards (#559).
     pub fn set_split_tunnel_config(
         &mut self,
         enabled: Option<bool>,
@@ -1749,27 +1871,11 @@ impl PeerManager {
         domains: Option<Vec<String>>,
         apps: Option<Vec<String>>,
     ) -> Result<crate::control::SplitTunnelConfig, String> {
-        if let Some(en) = enabled {
-            self.split_tunnel.enabled = en;
-        }
-        if let Some(m) = mode {
-            self.split_tunnel.mode = m;
-        }
-        if let Some(c_list) = cidrs {
-            let mut parsed = Vec::new();
-            for c in &c_list {
-                let p = crate::control::parse_cidr(c)?;
-                parsed.push(p);
-            }
-            self.split_tunnel.cidrs = c_list;
-            self.split_tunnel.parsed_cidrs = parsed;
-        }
-        if let Some(d_list) = domains {
-            self.split_tunnel.domains = d_list;
-        }
-        if let Some(a_list) = apps {
-            self.split_tunnel.apps = a_list;
-        }
+        let next = self
+            .split_tunnel
+            .with_changes(enabled, mode, cidrs, domains, apps)?;
+        self.apply_split_tunnel(next.config());
+        self.queue_shard_config(crate::sharding::ShardMsg::SplitTunnel(next.config()));
         Ok(self.split_tunnel.config())
     }
 
@@ -3157,7 +3263,9 @@ impl PeerManager {
                 |m| !matches!(m, crate::sharding::ShardMsg::SessionDropped(pk) if *pk == peer_pk),
             );
         }
-        if self.traffic_defense.daita_profile != yip_obf::DaitaProfile::Off {
+        if self.traffic_defense.daita_profile != yip_obf::DaitaProfile::Off
+            && self.runs_daita_engines()
+        {
             self.daita_ever = true;
             let engine = yip_obf::DaitaEngine::new(
                 self.traffic_defense.daita_profile.clone(),
@@ -3298,8 +3406,16 @@ impl PeerManager {
         std::mem::take(&mut self.tick_egress)
     }
 
-    /// Dynamically update the FEC configuration across all established sessions.
+    /// Dynamically update the FEC configuration across all established
+    /// sessions, on every shard (#559).
     pub fn set_fec_config(&mut self, config: crate::control::FecConfig) {
+        self.apply_fec_config(config);
+        self.queue_shard_config(crate::sharding::ShardMsg::FecConfig(config));
+    }
+
+    /// [`Self::set_fec_config`] on this shard only (a worker's
+    /// [`crate::sharding::ShardMsg::FecConfig`]).
+    pub(crate) fn apply_fec_config(&mut self, config: crate::control::FecConfig) {
         self.fec_config = config;
         for peer in &mut self.peers {
             if let PeerSessionState::Established(ref mut epochs) = peer.state {
@@ -3308,8 +3424,14 @@ impl PeerManager {
         }
     }
 
-    /// The adaptive FEC controllers' state, summed over established peers (#522).
+    /// The adaptive FEC controllers' state, summed over established peers
+    /// (#522) and over shards (#559).
     pub fn fec_adaptive_status(&self) -> yip_proto::control::FecAdaptiveStatus {
+        self.merged_status_counters().fec_adaptive
+    }
+
+    /// [`Self::fec_adaptive_status`] for this shard's sessions only.
+    fn local_fec_adaptive_status(&self) -> yip_proto::control::FecAdaptiveStatus {
         let mut out = yip_proto::control::FecAdaptiveStatus::default();
         for peer in &self.peers {
             if let PeerSessionState::Established(ref epochs) = peer.state {
@@ -3323,33 +3445,16 @@ impl PeerManager {
         out
     }
 
-    /// Aggregate FEC telemetry statistics across all established sessions.
-    pub fn fec_status(&self) -> (u64, u64, u64, f32) {
-        let mut total_symbols_tx = 0u64;
-        let mut recovered_symbols_rx = 0u64;
-        let mut unrecoverable_burst_drops = 0u64;
-
-        for peer in &self.peers {
-            if let PeerSessionState::Established(ref epochs) = peer.state {
-                total_symbols_tx += epochs.total_symbols_tx();
-                recovered_symbols_rx += epochs.fec_recovered_count();
-                unrecoverable_burst_drops += epochs.fec_unrecoverable_count();
-            }
-        }
-
-        let loss_recovery_rate_pct = if (recovered_symbols_rx + unrecoverable_burst_drops) > 0 {
-            (recovered_symbols_rx as f32
-                / (recovered_symbols_rx + unrecoverable_burst_drops) as f32)
-                * 100.0
-        } else {
-            100.0
-        };
-
+    /// Aggregate FEC telemetry statistics across all established sessions
+    /// and every shard (#559). The recovery rate is `None` until there has
+    /// been a loss (#560).
+    pub fn fec_status(&self) -> (u64, u64, u64, Option<f32>) {
+        let st = self.merged_status_counters();
         (
-            total_symbols_tx,
-            recovered_symbols_rx,
-            unrecoverable_burst_drops,
-            loss_recovery_rate_pct,
+            st.fec_symbols_tx,
+            st.fec_recovered,
+            st.fec_lost,
+            recovery_rate_pct(st.fec_recovered, st.fec_lost),
         )
     }
 
@@ -3358,20 +3463,17 @@ impl PeerManager {
         self.add_peer_with_transport(cfg, None)
     }
 
-    /// Set an explicit transport label for an existing peer by public key.
-    pub fn set_peer_transport(&mut self, pubkey: &[u8; 32], transport: String) {
-        let node = node_id(pubkey);
-        if let Some(&idx) = self.by_node.get(&node) {
-            self.peers[idx].transport_name = Some(transport);
-        }
-    }
-
-    /// Dynamically add a new remote peer with an optional explicit transport label.
+    /// Dynamically add a new remote peer. A `transport` is refused (#560):
+    /// every peer uses the daemon's `transport=`, and switching one peer
+    /// to another is not implemented, so the peer is not added.
     pub fn add_peer_with_transport(
         &mut self,
         cfg: PeerConfig,
         transport: Option<String>,
     ) -> Result<(), &'static str> {
+        if transport.is_some() {
+            return Err(PER_PEER_TRANSPORT_UNSUPPORTED);
+        }
         let node = node_id(&cfg.public_key);
         if self.by_node.contains_key(&node) {
             return Err("peer already exists");
@@ -3436,7 +3538,7 @@ impl PeerManager {
             tx_packets: 0,
             rx_packets: 0,
             rtt_ms: None,
-            transport_name: transport,
+            transport_name: None,
             daita_engine: None,
         });
         self.idle_until_ms.push(0);
@@ -3702,8 +3804,18 @@ impl PeerManager {
             self.set_fec_config(fec);
         }
 
-        // 4. Update dynamic parameters: DAITA
-        self.set_traffic_defense(new_config.traffic_defense.clone());
+        // 4. Update dynamic parameters: DAITA. The file was checked against
+        // its own obf_psk and transport, which a reload does not apply:
+        // check it against the running ones (#559).
+        if let Err(e) = self.check_traffic_defense(&new_config.traffic_defense) {
+            eprintln!(
+                "reload_config: traffic defense not changed: {e} (obf_psk and transport \
+                 take a restart)"
+            );
+            restart_required.push("traffic_defense");
+        } else {
+            self.set_traffic_defense(new_config.traffic_defense.clone());
+        }
         self.set_cover_traffic_ms(new_config.cover_traffic_ms);
         self.set_learn_address(new_config.learn_address);
 
@@ -3735,8 +3847,14 @@ impl PeerManager {
         self.metrics
             .update_shard_peer_stats(self.shard_id, self.list_peers());
 
+        // In line with the FEC and DAITA settings queued above and any
+        // `yipctl` change after it, so a worker cannot apply them out of
+        // order (#559).
         if self.shard_id == 0 && self.num_shards > 1 {
-            self.config_reloads.push(custom_path.map(|s| s.to_string()));
+            self.shard_msgs
+                .push(crate::sharding::ShardMsg::ConfigReload(
+                    custom_path.map(|s| s.to_string()),
+                ));
         }
 
         Ok(ReloadReport {
@@ -3787,11 +3905,10 @@ impl PeerManager {
             Some(net_id)
         };
 
-        let listen = if self.listen_port > 0 {
-            Some(format!("0.0.0.0:{}", self.listen_port))
-        } else {
-            None
-        };
+        // The address the data-plane socket is bound to (#560), not a
+        // wildcard guessed from the port.
+        let listen = (self.listen_port > 0)
+            .then(|| SocketAddr::new(self.listen_ip, self.listen_port).to_string());
 
         yip_proto::control::DaemonConfig {
             device: self.device_name.clone(),
@@ -4200,10 +4317,12 @@ impl Dispatch for PeerManager {
                     continue;
                 }
                 if let Some(dst) = crate::control::extract_ip_dst(inner) {
-                    if self.split_tunnel.should_bypass(dst) {
-                        self.split_tunnel.record_bypassed(inner.len() as u64);
+                    if self.split_tunnel.should_block(dst) {
+                        // Dropped: nothing routes it outside the tunnel (#559).
+                        self.split_tunnel.record_blocked(inner.len() as u64);
                         self.metrics
-                            .record_split_tunnel_bypass(inner.len() as u64, 1);
+                            .record_split_tunnel_block(inner.len() as u64, 1);
+                        self.metrics.record_drop(1);
                         continue;
                     }
                 }
@@ -4560,10 +4679,12 @@ impl PeerManager {
             return;
         }
         if let Some(dst) = crate::control::extract_ip_dst(inner) {
-            if self.split_tunnel.should_bypass(dst) {
-                self.split_tunnel.record_bypassed(inner.len() as u64);
+            if self.split_tunnel.should_block(dst) {
+                // Dropped: nothing routes it outside the tunnel (#559).
+                self.split_tunnel.record_blocked(inner.len() as u64);
                 self.metrics
-                    .record_split_tunnel_bypass(inner.len() as u64, 1);
+                    .record_split_tunnel_block(inner.len() as u64, 1);
+                self.metrics.record_drop(1);
                 return;
             }
         }
@@ -4954,6 +5075,10 @@ impl PeerManager {
             self.last_metrics_update_ms = now_ms.max(1);
             self.metrics
                 .update_shard_peer_stats(self.shard_id, self.list_peers());
+            if self.num_shards > 1 {
+                self.metrics
+                    .update_shard_status(self.shard_id, self.status_counters());
+            }
         }
     }
 
@@ -5746,6 +5871,27 @@ fn log_blackhole_fallback(dp: &mut crate::dataplane::DataPlane) {
              symbol size {} -> {}",
             f.peer, f.lost_len, f.passed_len, f.from, f.to
         );
+    }
+}
+
+/// Recovered over recovered plus lost, in percent; `None` with neither,
+/// rather than a 100% nothing was measured for (#560).
+pub(crate) fn recovery_rate_pct(recovered: u64, lost: u64) -> Option<f32> {
+    let total = recovered.saturating_add(lost);
+    (total > 0).then(|| recovered as f32 / total as f32 * 100.0)
+}
+
+/// Why `peer add --transport` and `peer set-transport` are refused (#560).
+pub const PER_PEER_TRANSPORT_UNSUPPORTED: &str =
+    "per-peer transports are not supported: every peer uses the daemon's transport \
+     (transport= in the config; change it and restart yipd)";
+
+/// The FIPS 203 name of `kem`, as `yipctl topology` shows it (#559).
+pub(crate) fn kem_label(kem: yip_crypto::PqKemAlgorithm) -> &'static str {
+    match kem {
+        yip_crypto::PqKemAlgorithm::MlKem512 => "ML-KEM-512",
+        yip_crypto::PqKemAlgorithm::MlKem768 => "ML-KEM-768",
+        yip_crypto::PqKemAlgorithm::MlKem1024 => "ML-KEM-1024",
     }
 }
 

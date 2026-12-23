@@ -11,6 +11,49 @@ use std::time::{Duration, Instant};
 /// Maximum concurrent HTTP client connections allowed to the scraper server.
 pub const MAX_CONCURRENT_HTTP_CLIENTS: usize = 16;
 
+/// One shard's FEC, DAITA and split-tunnel counters, which the status
+/// commands sum over shards (#559): each shard carries part of the traffic.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct ShardStatus {
+    pub fec_symbols_tx: u64,
+    pub fec_recovered: u64,
+    pub fec_lost: u64,
+    pub fec_adaptive: yip_proto::control::FecAdaptiveStatus,
+    pub daita: crate::peer_manager::DaitaStats,
+    pub split: SplitTunnelTelemetry,
+}
+
+impl ShardStatus {
+    /// `self` plus `other`: counters summed, the worst raw loss kept, and
+    /// proactive copies on if any shard has them on.
+    fn add(&mut self, o: &Self) {
+        self.fec_symbols_tx = self.fec_symbols_tx.saturating_add(o.fec_symbols_tx);
+        self.fec_recovered = self.fec_recovered.saturating_add(o.fec_recovered);
+        self.fec_lost = self.fec_lost.saturating_add(o.fec_lost);
+        let (a, b) = (&mut self.fec_adaptive, &o.fec_adaptive);
+        a.source_symbols_tx = a.source_symbols_tx.saturating_add(b.source_symbols_tx);
+        a.repair_symbols_tx = a.repair_symbols_tx.saturating_add(b.repair_symbols_tx);
+        a.bulk_raw_loss_pct = a.bulk_raw_loss_pct.max(b.bulk_raw_loss_pct);
+        a.bulk_proactive |= b.bulk_proactive;
+        let (a, b) = (&mut self.daita, &o.daita);
+        a.authentic_bytes_tx = a.authentic_bytes_tx.saturating_add(b.authentic_bytes_tx);
+        a.padding_bytes_tx = a.padding_bytes_tx.saturating_add(b.padding_bytes_tx);
+        a.decoy_packets_tx = a.decoy_packets_tx.saturating_add(b.decoy_packets_tx);
+        a.decoy_bytes_tx = a.decoy_bytes_tx.saturating_add(b.decoy_bytes_tx);
+        let (a, b) = (&mut self.split, &o.split);
+        a.blocked_packets = a.blocked_packets.saturating_add(b.blocked_packets);
+        a.blocked_bytes = a.blocked_bytes.saturating_add(b.blocked_bytes);
+        a.overlay_packets = a.overlay_packets.saturating_add(b.overlay_packets);
+        a.overlay_bytes = a.overlay_bytes.saturating_add(b.overlay_bytes);
+    }
+}
+
+/// Recovered over recovered plus lost; `None` with neither (#560).
+fn recovery_ratio(recovered: u64, lost: u64) -> Option<f64> {
+    let total = recovered.saturating_add(lost);
+    (total > 0).then(|| recovered as f64 / total as f64)
+}
+
 /// Lock-free metrics registry holding data-plane counters and gauges.
 #[derive(Debug)]
 pub struct MetricsRegistry {
@@ -21,6 +64,8 @@ pub struct MetricsRegistry {
     /// Each shard's latest per-peer report, indexed by shard id. Shards share
     /// one registry; each carries part of a peer's traffic.
     shard_peer_stats: Mutex<Vec<Vec<crate::peer_manager::PeerStats>>>,
+    /// Each shard's latest status counters, indexed by shard id (#559).
+    shard_status: Mutex<Vec<ShardStatus>>,
     // Traffic
     tx_bytes: AtomicU64,
     rx_bytes: AtomicU64,
@@ -42,9 +87,9 @@ pub struct MetricsRegistry {
     rekeys: AtomicU64,
     current_epoch: AtomicU64,
     // Split tunnel
-    split_bypassed_packets: AtomicU64,
+    split_blocked_packets: AtomicU64,
     tun_link_scoped_dropped: AtomicU64,
-    split_bypassed_bytes: AtomicU64,
+    split_blocked_bytes: AtomicU64,
     split_overlay_packets: AtomicU64,
     split_overlay_bytes: AtomicU64,
     // Membership certificate (#422)
@@ -66,6 +111,7 @@ impl MetricsRegistry {
             start_time: Instant::now(),
             cached_peer_stats: RwLock::new(std::sync::Arc::new(Vec::new())),
             shard_peer_stats: Mutex::new(Vec::new()),
+            shard_status: Mutex::new(Vec::new()),
             tx_bytes: AtomicU64::new(0),
             rx_bytes: AtomicU64::new(0),
             tx_packets: AtomicU64::new(0),
@@ -85,9 +131,9 @@ impl MetricsRegistry {
             cert_renewals: AtomicU64::new(0),
             cert_renewal_failures: AtomicU64::new(0),
             current_epoch: AtomicU64::new(1),
-            split_bypassed_packets: AtomicU64::new(0),
+            split_blocked_packets: AtomicU64::new(0),
             tun_link_scoped_dropped: AtomicU64::new(0),
-            split_bypassed_bytes: AtomicU64::new(0),
+            split_blocked_bytes: AtomicU64::new(0),
             split_overlay_packets: AtomicU64::new(0),
             split_overlay_bytes: AtomicU64::new(0),
         }
@@ -148,6 +194,28 @@ impl MetricsRegistry {
         }
         all[shard] = fresh;
         merge_shard_peer_stats(&all)
+    }
+
+    /// Record shard `shard`'s latest status counters (#559).
+    pub fn update_shard_status(&self, shard: usize, status: ShardStatus) {
+        let mut all = self.shard_status.lock().unwrap_or_else(|e| e.into_inner());
+        if all.len() <= shard {
+            all.resize_with(shard + 1, ShardStatus::default);
+        }
+        all[shard] = status;
+    }
+
+    /// `fresh`, shard `shard`'s counters right now, plus every other
+    /// shard's latest report (#559). A single-shard node gets `fresh` back.
+    pub fn merged_shard_status(&self, shard: usize, fresh: ShardStatus) -> ShardStatus {
+        let all = self.shard_status.lock().unwrap_or_else(|e| e.into_inner());
+        let mut out = fresh;
+        for (i, st) in all.iter().enumerate() {
+            if i != shard {
+                out.add(st);
+            }
+        }
+        out
     }
 
     /// Retrieve the cached peer telemetry statistics.
@@ -265,10 +333,9 @@ impl MetricsRegistry {
     }
 
     /// Record split-tunnel bypassed direct packets and bytes.
-    pub fn record_split_tunnel_bypass(&self, bytes: u64, packets: u64) {
-        self.split_bypassed_bytes
-            .fetch_add(bytes, Ordering::Relaxed);
-        self.split_bypassed_packets
+    pub fn record_split_tunnel_block(&self, bytes: u64, packets: u64) {
+        self.split_blocked_bytes.fetch_add(bytes, Ordering::Relaxed);
+        self.split_blocked_packets
             .fetch_add(packets, Ordering::Relaxed);
     }
 
@@ -316,12 +383,8 @@ impl MetricsRegistry {
         let fec_tx = self.fec_tx_symbols.load(Ordering::Relaxed);
         let fec_recovered = self.fec_recovered_symbols.load(Ordering::Relaxed);
         let fec_bursts = self.fec_burst_drops.load(Ordering::Relaxed);
-        let fec_total = fec_recovered + fec_bursts;
-        let recovery_rate_ratio = if fec_total > 0 {
-            fec_recovered as f64 / fec_total as f64
-        } else {
-            1.0
-        };
+        // `None` until there has been a loss to repair (#560).
+        let recovery_rate_ratio = recovery_ratio(fec_recovered, fec_bursts);
 
         let daita_pad = self.daita_padding_bytes.load(Ordering::Relaxed);
         let daita_decoy_pkts = self.daita_decoy_packets.load(Ordering::Relaxed);
@@ -338,8 +401,8 @@ impl MetricsRegistry {
         let rekeys = self.rekeys.load(Ordering::Relaxed);
         let current_epoch = self.current_epoch.load(Ordering::Relaxed);
 
-        let bypassed_packets = self.split_bypassed_packets.load(Ordering::Relaxed);
-        let bypassed_bytes = self.split_bypassed_bytes.load(Ordering::Relaxed);
+        let blocked_packets = self.split_blocked_packets.load(Ordering::Relaxed);
+        let blocked_bytes = self.split_blocked_bytes.load(Ordering::Relaxed);
         let overlay_packets = self.split_overlay_packets.load(Ordering::Relaxed);
         let overlay_bytes = self.split_overlay_bytes.load(Ordering::Relaxed);
 
@@ -397,8 +460,8 @@ impl MetricsRegistry {
                 current_epoch,
             },
             split_tunnel: SplitTunnelTelemetry {
-                bypassed_packets,
-                bypassed_bytes,
+                blocked_packets,
+                blocked_bytes,
                 overlay_packets,
                 overlay_bytes,
             },
@@ -431,12 +494,8 @@ impl MetricsRegistry {
         let fec_tx = self.fec_tx_symbols.load(Ordering::Relaxed);
         let fec_recovered = self.fec_recovered_symbols.load(Ordering::Relaxed);
         let fec_bursts = self.fec_burst_drops.load(Ordering::Relaxed);
-        let fec_total = fec_recovered + fec_bursts;
-        let recovery_rate_ratio = if fec_total > 0 {
-            fec_recovered as f64 / fec_total as f64
-        } else {
-            1.0
-        };
+        // `None` until there has been a loss to repair (#560).
+        let recovery_rate_ratio = recovery_ratio(fec_recovered, fec_bursts);
 
         let daita_pad = self.daita_padding_bytes.load(Ordering::Relaxed);
         let daita_decoy_pkts = self.daita_decoy_packets.load(Ordering::Relaxed);
@@ -453,8 +512,8 @@ impl MetricsRegistry {
         let rekeys = self.rekeys.load(Ordering::Relaxed);
         let current_epoch = self.current_epoch.load(Ordering::Relaxed);
 
-        let bypassed_packets = self.split_bypassed_packets.load(Ordering::Relaxed);
-        let bypassed_bytes = self.split_bypassed_bytes.load(Ordering::Relaxed);
+        let blocked_packets = self.split_blocked_packets.load(Ordering::Relaxed);
+        let blocked_bytes = self.split_blocked_bytes.load(Ordering::Relaxed);
         let overlay_packets = self.split_overlay_packets.load(Ordering::Relaxed);
         let overlay_bytes = self.split_overlay_bytes.load(Ordering::Relaxed);
 
@@ -577,9 +636,14 @@ impl MetricsRegistry {
         out.push_str("# TYPE yip_arq_retransmits_total counter\n");
         let _ = writeln!(out, "yip_arq_retransmits_total {arq_retransmits}");
 
-        out.push_str("# HELP yip_fec_recovery_rate_ratio Ratio of recovered to missing symbols\n");
+        out.push_str(
+            "# HELP yip_fec_recovery_rate_ratio Recovered objects over recovered plus lost; absent until a loss\n",
+        );
         out.push_str("# TYPE yip_fec_recovery_rate_ratio gauge\n");
-        let _ = writeln!(out, "yip_fec_recovery_rate_ratio {recovery_rate_ratio:.4}");
+        // No sample at all when nothing was measured (#560), not a 1.0.
+        if let Some(ratio) = recovery_rate_ratio {
+            let _ = writeln!(out, "yip_fec_recovery_rate_ratio {ratio:.4}");
+        }
 
         // DAITA metrics
         out.push_str(
@@ -662,21 +726,18 @@ impl MetricsRegistry {
         );
 
         // Split tunnel metrics
-        out.push_str("# HELP yip_split_tunnel_bypassed_packets_total Packets routed directly to physical interface\n");
-        out.push_str("# TYPE yip_split_tunnel_bypassed_packets_total counter\n");
+        out.push_str("# HELP yip_split_tunnel_blocked_packets_total Packets the split-tunnel rules kept out of the tunnel, dropped (not routed elsewhere)\n");
+        out.push_str("# TYPE yip_split_tunnel_blocked_packets_total counter\n");
         let _ = writeln!(
             out,
-            "yip_split_tunnel_bypassed_packets_total {bypassed_packets}"
+            "yip_split_tunnel_blocked_packets_total {blocked_packets}"
         );
 
         out.push_str(
-            "# HELP yip_split_tunnel_bypassed_bytes_total Bytes routed outside overlay mesh\n",
+            "# HELP yip_split_tunnel_blocked_bytes_total Bytes the split-tunnel rules dropped\n",
         );
-        out.push_str("# TYPE yip_split_tunnel_bypassed_bytes_total counter\n");
-        let _ = writeln!(
-            out,
-            "yip_split_tunnel_bypassed_bytes_total {bypassed_bytes}"
-        );
+        out.push_str("# TYPE yip_split_tunnel_blocked_bytes_total counter\n");
+        let _ = writeln!(out, "yip_split_tunnel_blocked_bytes_total {blocked_bytes}");
 
         out.push_str("# HELP yip_split_tunnel_overlay_packets_total Packets matched and forwarded across mesh overlay\n");
         out.push_str("# TYPE yip_split_tunnel_overlay_packets_total counter\n");
@@ -1139,7 +1200,7 @@ mod tests {
         assert_eq!(snap.fec.symbols_tx, 64);
         assert_eq!(snap.fec.recovered_symbols, 16);
         assert_eq!(snap.fec.unrecoverable_bursts, 4);
-        assert!((snap.fec.recovery_rate_ratio - 0.8).abs() < 1e-6);
+        assert!((snap.fec.recovery_rate_ratio.unwrap() - 0.8).abs() < 1e-6);
 
         assert_eq!(snap.daita.padding_bytes, 512);
         assert_eq!(snap.daita.decoy_packets, 2);
@@ -1156,24 +1217,46 @@ mod tests {
     }
 
     #[test]
+    fn an_unmeasured_fec_recovery_rate_is_absent_not_one() {
+        // #560: with no loss there is no rate; a gauge of 1.0 claimed 100%.
+        let registry = MetricsRegistry::new();
+        registry.record_fec_tx(64);
+        assert_eq!(registry.snapshot(&[]).fec.recovery_rate_ratio, None);
+        let rendered = registry.render_prometheus(&[]);
+        assert!(
+            !rendered.contains("\nyip_fec_recovery_rate_ratio "),
+            "no sample without a measurement: {rendered}"
+        );
+    }
+
+    #[test]
+    fn split_tunnel_help_says_blocked_packets_are_dropped() {
+        // #559: nothing routes them out the physical interface.
+        let rendered = MetricsRegistry::new().render_prometheus(&[]);
+        assert!(!rendered.contains("physical interface"), "{rendered}");
+        assert!(!rendered.contains("bypassed"), "{rendered}");
+        assert!(rendered.contains("yip_split_tunnel_blocked_packets_total 0"));
+    }
+
+    #[test]
     fn test_split_tunnel_and_crypto_metrics() {
         let registry = MetricsRegistry::new();
-        registry.record_split_tunnel_bypass(1024, 8);
+        registry.record_split_tunnel_block(1024, 8);
         registry.record_split_tunnel_overlay(2048, 16);
         registry.record_handshake_failure();
         registry.set_current_epoch(42);
 
         let snap = registry.snapshot(&[]);
-        assert_eq!(snap.split_tunnel.bypassed_bytes, 1024);
-        assert_eq!(snap.split_tunnel.bypassed_packets, 8);
+        assert_eq!(snap.split_tunnel.blocked_bytes, 1024);
+        assert_eq!(snap.split_tunnel.blocked_packets, 8);
         assert_eq!(snap.split_tunnel.overlay_bytes, 2048);
         assert_eq!(snap.split_tunnel.overlay_packets, 16);
         assert_eq!(snap.crypto.handshake_failures, 1);
         assert_eq!(snap.crypto.current_epoch, 42);
 
         let rendered = registry.render_prometheus(&[]);
-        assert!(rendered.contains("yip_split_tunnel_bypassed_packets_total 8"));
-        assert!(rendered.contains("yip_split_tunnel_bypassed_bytes_total 1024"));
+        assert!(rendered.contains("yip_split_tunnel_blocked_packets_total 8"));
+        assert!(rendered.contains("yip_split_tunnel_blocked_bytes_total 1024"));
         assert!(rendered.contains("yip_split_tunnel_overlay_packets_total 16"));
         assert!(rendered.contains("yip_split_tunnel_overlay_bytes_total 2048"));
         assert!(rendered.contains("yip_crypto_handshake_failures_total 1"));

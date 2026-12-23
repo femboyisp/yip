@@ -6,27 +6,29 @@ use crate::wire_glue::derive_wire_keys;
 use yip_crypto::{generate_keypair, Handshake};
 
 #[test]
-fn test_peer_manager_transport_helpers() {
+fn a_per_peer_transport_is_refused_and_the_peer_not_added() {
+    // #560: the transport only ever changed a label in `peers`; nothing
+    // switched the peer's wire transport. Refuse it instead.
     let mut pm = test_peer_manager();
     let cfg = peer_cfg(42, "10.0.0.42:51820");
-    pm.add_peer_with_transport(cfg.clone(), Some("Holepunched UDP".into()))
-        .unwrap();
+    assert_eq!(
+        pm.add_peer_with_transport(cfg.clone(), Some("tls".into())),
+        Err(PER_PEER_TRANSPORT_UNSUPPORTED)
+    );
+    assert!(pm
+        .peer_stats()
+        .iter()
+        .all(|s| s.public_key != cfg.public_key));
+
+    pm.add_peer_with_transport(cfg.clone(), None).unwrap();
     let stats = pm.peer_stats();
     let found = stats
         .iter()
         .find(|s| s.public_key == cfg.public_key)
         .unwrap();
-    assert_eq!(found.transport, "Holepunched UDP");
-
-    pm.set_peer_transport(&cfg.public_key, "TLS (REALITY)".into());
-    let stats2 = pm.peer_stats();
-    let found2 = stats2
-        .iter()
-        .find(|s| s.public_key == cfg.public_key)
-        .unwrap();
-    assert_eq!(found2.transport, "TLS (REALITY)");
+    assert_eq!(found.transport, "Direct UDP", "derived from the path");
     assert_eq!(
-        found2.cert_status, "static key",
+        found.cert_status, "static key",
         "no membership directory: no certificate to show"
     );
 }
@@ -3373,7 +3375,7 @@ fn split_tunnel_route_bypass_and_telemetry() {
         !out1.is_empty(),
         "routed normally when split tunnel is disabled"
     );
-    assert_eq!(pm.split_tunnel.telemetry.bypassed_packets, 0);
+    assert_eq!(pm.split_tunnel.telemetry.blocked_packets, 0);
     assert_eq!(pm.split_tunnel.telemetry.overlay_packets, 1);
 
     // 2. Enable split-tunnel in Exclude mode for 10.0.0.0/8
@@ -3392,8 +3394,8 @@ fn split_tunnel_route_bypass_and_telemetry() {
         out2.is_empty(),
         "bypassed packet must not be transmitted over overlay"
     );
-    assert_eq!(pm.split_tunnel.telemetry.bypassed_packets, 1);
-    assert_eq!(pm.split_tunnel.telemetry.bypassed_bytes, 40);
+    assert_eq!(pm.split_tunnel.telemetry.blocked_packets, 1);
+    assert_eq!(pm.split_tunnel.telemetry.blocked_bytes, 40);
 
     // 192.168.1.1 is not in exclude CIDRs, so it should be routed into overlay
     let out3 = pm.on_tun(&pkt_routed, 120);
@@ -3772,20 +3774,17 @@ fn test_peer_manager_xdp_status_and_mode() {
         other => panic!("expected XdpStatus, got: {other:?}"),
     }
 
-    // Set XDP mode to native
-    let set_res = pm.set_xdp_mode("native").expect("set mode ok");
-    assert!(set_res.contains("native"));
-
-    // Verify status updated
-    let resp_after = pm.xdp_status();
-    match resp_after {
+    // Setting a mode is refused (#560) and changes nothing.
+    let err = pm.set_xdp_mode("native").unwrap_err();
+    assert!(err.contains("restart yipd"), "{err}");
+    match pm.xdp_status() {
         crate::control::ControlResponse::XdpStatus {
             mode,
             attached_mode,
             ..
         } => {
-            assert_eq!(mode, "native");
-            assert_eq!(attached_mode, "native");
+            assert_eq!(mode, "auto");
+            assert_eq!(attached_mode, "none");
         }
         other => panic!("expected XdpStatus, got: {other:?}"),
     }
@@ -3927,7 +3926,9 @@ fn test_peer_manager_daita_profile_and_engine_mut() {
     pm.peers[0].state =
         PeerSessionState::Established(Box::new(crate::epoch::EpochSet::new(Box::new(dp), 0)));
 
-    // Test set_traffic_defense with Front profile
+    // Test set_traffic_defense with Front profile. Engines run only with
+    // obf_psk (#559).
+    pm.set_obf_psk(Some([0xAAu8; 32]));
     let cfg = TrafficDefenseConfig::default().with_daita_profile(yip_obf::DaitaProfile::Front);
     pm.set_traffic_defense(cfg);
     assert!(pm.peer_daita_engine(0).is_some());
@@ -3954,6 +3955,32 @@ fn test_peer_manager_daita_profile_and_engine_mut() {
     pm.set_peer_daita_profile(0, yip_obf::DaitaProfile::Off);
     assert!(pm.peer_daita_engine(0).is_none());
     assert!(pm.peer_daita_engine_mut(0).is_none());
+}
+
+/// #559: without obf_psk a DAITA engine's padding would leave as a plain
+/// `JUNK_TYPE` byte and random bytes, which nothing obfuscates. So no engine
+/// runs then, whatever the profile, and the tick sends no such decoy.
+#[test]
+fn no_daita_engine_runs_without_obf_psk() {
+    let mut pm = test_peer_manager();
+    let dp = fake_established_dataplane(1234, "10.0.0.1:1000".parse().unwrap());
+    pm.peers[0].state =
+        PeerSessionState::Established(Box::new(crate::epoch::EpochSet::new(Box::new(dp), 0)));
+    assert!(pm.obf_key.is_none());
+    for profile in [
+        yip_obf::DaitaProfile::Balanced,
+        yip_obf::DaitaProfile::Paranoid,
+        yip_obf::DaitaProfile::Front,
+    ] {
+        pm.set_traffic_defense(TrafficDefenseConfig::default().with_daita_profile(profile));
+        assert!(pm.peer_daita_engine(0).is_none());
+    }
+    std::thread::sleep(std::time::Duration::from_millis(5));
+    let junk = pm.tick(10_000).is_some_and(|dgs| {
+        dgs.iter()
+            .any(|d| d.bytes.first() == Some(&yip_obf::JUNK_TYPE))
+    });
+    assert!(!junk, "no plaintext decoy without obf_psk");
 }
 
 #[test]
@@ -4301,6 +4328,7 @@ impl ShardedPair {
                                 pm.force_shard_rekey(peer_pk, *conn_tag, now_ms);
                             }
                             ShardMsg::SessionDropped(pk) => pm.drop_shard_session(pk, now_ms),
+                            other if crate::sharding::apply_shard_config(pm, other) => {}
                             other => panic!("unexpected {other:?}"),
                         }
                     }
@@ -4312,6 +4340,113 @@ impl ShardedPair {
     fn tag(pm: &PeerManager) -> u64 {
         established_tag(pm, 0).expect("established")
     }
+}
+
+/// #559: with shards, `daita set`, `fec set` and `split set` changed only
+/// shard 0, and their status counted only shard 0's share of the traffic.
+/// Now shard 0 hands each setting to the workers, and the status sums them.
+#[test]
+fn control_settings_reach_every_shard_and_status_sums_them() {
+    use crate::control::{dispatch_cmd, ControlCmd, ControlResponse};
+    let mut pair = ShardedPair::new(2);
+    let metrics = std::sync::Arc::new(crate::metrics::MetricsRegistry::new());
+    for pm in &mut pair.a {
+        pm.set_metrics(std::sync::Arc::clone(&metrics));
+        pm.set_obf_psk(Some([0x33; 32]));
+    }
+    let now = std::time::Instant::now();
+    let cmds = [
+        ControlCmd::SetFecConfig {
+            preset: Some("hostile".into()),
+            redundancy_pct: None,
+            data_shards: None,
+            parity_shards: None,
+        },
+        ControlCmd::SetDaitaConfig {
+            preset: Some("balanced".into()),
+            buckets: None,
+            cover_interval_ms: None,
+            cover_burst_max: None,
+            jitter_max_ms: None,
+        },
+        ControlCmd::SetSplitTunnelConfig {
+            enabled: Some(true),
+            mode: Some("exclude".into()),
+            cidrs: Some(vec!["10.42.0.0/16".into()]),
+            domains: None,
+            apps: None,
+        },
+    ];
+    for cmd in cmds {
+        let resp = dispatch_cmd(&mut pair.a[0], cmd, "yip0", now);
+        assert!(
+            matches!(resp, ControlResponse::Ack { ok: true, .. }),
+            "{resp:?}"
+        );
+    }
+    assert_ne!(
+        pair.a[1].fec_config(),
+        pair.a[0].fec_config(),
+        "not yet delivered"
+    );
+    pair.sync(10);
+    let (s0, s1) = (&pair.a[0], &pair.a[1]);
+    assert_eq!(s1.fec_config(), s0.fec_config());
+    assert_eq!(s1.fec_config().preset, crate::control::FecPreset::Hostile);
+    assert_eq!(s1.traffic_defense, s0.traffic_defense);
+    assert_eq!(
+        s1.traffic_defense.preset,
+        yip_obf::TrafficDefensePreset::Balanced
+    );
+    assert_eq!(s1.split_tunnel.config(), s0.split_tunnel.config());
+    assert!(s1.split_tunnel.enabled);
+    // A worker applies a setting without passing it on.
+    let mut fec = pair.a[1].fec_config();
+    fec.redundancy_pct = 7;
+    crate::sharding::apply_shard_config(&mut pair.a[1], &crate::sharding::ShardMsg::FecConfig(fec));
+    assert_eq!(pair.a[1].drain_shard_msgs().count(), 0);
+
+    // A packet the worker blocks shows in shard 0's status once the worker
+    // publishes its counters (every tick past the stats interval).
+    let mut pkt = vec![0x45, 0x00, 0x00, 0x28];
+    pkt.extend_from_slice(&[0u8; 12]);
+    pkt.extend_from_slice(&[10, 42, 0, 1]);
+    pkt.resize(40, 0);
+    assert!(pair.a[1].on_tun(&pkt, 20).is_empty(), "blocked");
+    let _ = pair.a[1].tick(1_000_000);
+    let resp = dispatch_cmd(
+        &mut pair.a[0],
+        ControlCmd::GetSplitTunnelStatus,
+        "yip0",
+        now,
+    );
+    let ControlResponse::SplitTunnelStatus {
+        blocked_packets,
+        blocked_bytes,
+        ..
+    } = resp
+    else {
+        panic!("{resp:?}");
+    };
+    assert_eq!((blocked_packets, blocked_bytes), (1, 40));
+}
+
+/// #559: a settings message a worker's full ring dropped is sent again, as
+/// shard 0's current setting rather than the stale message.
+#[test]
+fn a_lost_settings_message_is_resent_as_the_current_setting() {
+    use crate::sharding::{ShardConfigKind, ShardMsg};
+    let mut pair = ShardedPair::new(2);
+    let mut fec = pair.a[0].fec_config();
+    fec.redundancy_pct = 40;
+    pair.a[0].set_fec_config(fec);
+    let _ = pair.a[0].drain_shard_msgs().count(); // lost on the way
+    fec.redundancy_pct = 45;
+    pair.a[0].apply_fec_config(fec);
+    pair.a[0].shard_config_lost(ShardConfigKind::Fec);
+    pair.a[0].shard_config_lost(ShardConfigKind::Fec);
+    let msgs: Vec<ShardMsg> = pair.a[0].drain_shard_msgs().collect();
+    assert_eq!(msgs, [ShardMsg::FecConfig(fec)], "once, the current value");
 }
 
 fn delivers(out: &DispatchOut<'_>) -> bool {
