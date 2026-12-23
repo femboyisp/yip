@@ -17,6 +17,7 @@ pub mod pipeline;
 #[cfg(target_os = "linux")]
 pub mod pktinfo;
 pub mod poll;
+pub mod send_error;
 pub mod signal;
 pub mod spsc;
 pub mod tun_offload;

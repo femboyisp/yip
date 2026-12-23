@@ -657,6 +657,22 @@ jobs:
             exit 1
           fi
 
+      - name: Run the send-error test under sudo (poll, pipeline, 2 shards, uring)
+        # run-netns-send-errors.sh: a node loses its route, then its address,
+        # with traffic running. It must keep running, and the tunnel must work
+        # again once the network is back.
+        run: |
+          sudo bash bin/yipd/tests/run-netns-send-errors.sh \
+            "$(pwd)/target/release/yipd" | tee /tmp/send-errors.log
+          if grep -q "^SKIP run-netns-send-errors" /tmp/send-errors.log; then
+            echo "::error::send-error test skipped — expected root + its tools in this job"
+            exit 1
+          fi
+          if ! grep -q "^\[PASS\] run-netns-send-errors" /tmp/send-errors.log; then
+            echo "::error::send-error test failed"
+            exit 1
+          fi
+
       - name: Run the hardening.41 cert-revocation money test under sudo (poll driver)
         # run-netns-cert-revocation.sh: proves the #41 fix -- a revoked
         # (cert-expired) mesh member loses its session within a bounded

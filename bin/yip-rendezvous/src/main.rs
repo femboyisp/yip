@@ -1039,10 +1039,20 @@ async fn recv_udp(
     sock: &tokio::net::UdpSocket,
     buf: &mut [u8],
 ) -> std::io::Result<(usize, SocketAddr, Option<IpAddr>)> {
-    sock.async_io(tokio::io::Interest::READABLE, || {
-        yip_io::pktinfo::recv(sock, buf)
-    })
-    .await
+    loop {
+        let r = sock
+            .async_io(tokio::io::Interest::READABLE, || {
+                yip_io::pktinfo::recv(sock, buf)
+            })
+            .await;
+        match r {
+            // An earlier send's error, reported once: the socket is fine.
+            Err(e)
+                if e.raw_os_error()
+                    .is_some_and(yip_io::send_error::is_soft_recv) => {}
+            r => return r,
+        }
+    }
 }
 
 /// Not Linux: no local address.
