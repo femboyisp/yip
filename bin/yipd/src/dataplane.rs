@@ -7340,8 +7340,13 @@ mod tests {
             _ => Vec::new(),
         };
         assert_eq!(acks.len(), 1);
+        let backoff = a.plpmtu.probe_interval_ms();
         let _ = a.on_udp_datagram(&acks[0], now_ms + 5);
         assert!(!a.df_clear, "back to DF set");
+        // PLPMTUD starts over without the fallback's backoff.
+        let base = yip_transport::plpmtu::PlpmtuController::new().probe_interval_ms();
+        assert!(backoff > base, "the fallback backed off");
+        assert_eq!(a.plpmtu.probe_interval_ms(), base);
         assert!(!yip_io::local_mtu::is_df_clear(peer));
         assert!(a.df_raise.probe.is_none());
         assert_eq!(
