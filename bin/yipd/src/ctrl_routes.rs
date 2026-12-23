@@ -7,7 +7,10 @@
 //! a route that failed is retried, and one that vanished is put back.
 //!
 //! A route the host already has for a prefix is never replaced or deleted:
-//! ours stays out, and `yipctl status` says so.
+//! ours stays out, and `yipctl status` says so. One that the host was handed
+//! by its network (DHCP, a router advertisement, an ICMP redirect) stays too,
+//! but ours goes in front of it: that network must not decide what is sent
+//! outside the tunnel.
 //!
 //! **Full tunnels are not supported yet.** A default route on the tunnel
 //! device would send yipd's own packets into the tunnel too. [`withhold`]
@@ -27,15 +30,10 @@ pub const REFRESH: Duration = Duration::from_secs(30);
 pub const FULL_TUNNEL: &str = "a full tunnel is not supported yet; \
      traffic to it leaves by this host's own route";
 
-/// What to say when no peer's routes are a full tunnel, but those of all peers
-/// together may be: they are installed, and the operator should know.
-pub fn wide_in_total_warning(v4: bool) -> String {
-    let family = if v4 { "IPv4" } else { "IPv6" };
-    format!(
-        "the {family} routes of all peers together cover as much as a /7 or more, and are installed; \
-         a full tunnel is not supported yet, in pieces either: yipd's own packets may end up in it"
-    )
-}
+/// [`FULL_TUNNEL`], where a route that somebody else put on the tunnel device
+/// (see [`RouteSync::leftover`]) covers the withheld one.
+pub const FULL_TUNNEL_BUT_ROUTED: &str = "a full tunnel is not supported yet, but a route \
+     that this yipd did not install covers it; traffic to it may enter the tunnel";
 
 /// One tunnel route, host bits masked.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -88,9 +86,18 @@ impl Route {
         1u128.checked_shl(bits).unwrap_or(u128::MAX)
     }
 
-    /// The first field of a line of `ip route show`; the kernel leaves the
-    /// length off a host route.
+    fn overlaps(&self, other: &Route) -> bool {
+        self.contains(other) || other.contains(self)
+    }
+
+    /// The first field of a line of `ip route show`, which leaves the length
+    /// off a host route.
     fn parse(word: &str, v4: bool) -> Option<Self> {
+        let word = match word {
+            "default" if v4 => "0.0.0.0/0",
+            "default" => "::/0",
+            w => w,
+        };
         let (ip, p) = word.split_once('/').unwrap_or((word, ""));
         let len = |host: u8| {
             if p.is_empty() {
@@ -107,62 +114,153 @@ impl Route {
     }
 }
 
-/// The routes of `list`, one peer's of one family, that must stay out of the
-/// kernel because they make a full tunnel, or most of one.
-///
-/// The list's *outermost* routes, those not inside another of its routes, are
-/// all withheld if together they cover at least as many addresses as a `/7`.
-/// So a single route shorter than `/8` is withheld; so are both halves of a
-/// default route, and every piece of "everything except one host", which only
-/// make sense together. All the private IPv4 ranges at once stay below it.
-/// Routes inside a withheld one name something in particular and are judged
-/// again by themselves.
-///
-/// Always kept, and not counted: routes inside `mesh`, the overlay's own IPv4
-/// prefix, and inside `fc00::/7`, IPv6's private range, which never leads to
-/// the internet.
-pub fn withhold(list: &BTreeSet<Route>, mesh: &[Route]) -> BTreeSet<Route> {
-    let private_v6 = Route::V6(Ipv6Addr::new(0xfc00, 0, 0, 0, 0, 0, 0, 0), 7);
-    let kept = |r: &Route| {
-        private_v6.contains(r)
-            || mesh
+/// Ranges that never lead to the internet: private IPv4, carrier NAT's, and
+/// private IPv6.
+const PRIVATE: [Route; 5] = [
+    Route::V4(Ipv4Addr::new(10, 0, 0, 0), 8),
+    Route::V4(Ipv4Addr::new(172, 16, 0, 0), 12),
+    Route::V4(Ipv4Addr::new(192, 168, 0, 0), 16),
+    Route::V4(Ipv4Addr::new(100, 64, 0, 0), 10),
+    Route::V6(Ipv6Addr::new(0xfc00, 0, 0, 0, 0, 0, 0, 0), 7),
+];
+
+/// Behind NAT64, the whole IPv4 internet (RFC 6052).
+const NAT64: Route = Route::V6(Ipv6Addr::new(0x64, 0xff9b, 0, 0, 0, 0, 0, 0), 96);
+
+/// What a full tunnel can be made of. Each is judged by itself.
+#[derive(Clone, Copy)]
+enum Space {
+    V4,
+    V6,
+    /// IPv4 by way of [`NAT64`].
+    Nat64,
+}
+
+impl Space {
+    const ALL: [Space; 3] = [Space::V4, Space::V6, Space::Nat64];
+
+    /// How many of its addresses are in `r`.
+    fn covered(self, r: &Route) -> u128 {
+        match self {
+            Space::V4 if r.is_v4() => r.addresses(),
+            Space::V6 if !r.is_v4() => r.addresses(),
+            Space::Nat64 if r.contains(&NAT64) => NAT64.addresses(),
+            Space::Nat64 if NAT64.contains(r) => r.addresses(),
+            _ => 0,
+        }
+    }
+
+    /// From here on it is a full tunnel, or most of one: a `/7` of IPv4. Of
+    /// IPv6 a `/12`, since all that is in use is about a quarter of a `/7`.
+    fn limit(self) -> u128 {
+        match self {
+            Space::V4 | Space::Nat64 => 1 << (32 - 7),
+            Space::V6 => 1 << (128 - 12),
+        }
+    }
+
+    /// Moves out of `routes` what is too much together with `kept`.
+    fn trim(self, routes: &mut BTreeSet<Route>, kept: &BTreeSet<Route>) -> BTreeSet<Route> {
+        let mut out = BTreeSet::new();
+        loop {
+            // In this order a route comes right before what it contains.
+            let mut outermost: Vec<Route> = Vec::new();
+            for r in routes.union(kept).filter(|r| self.covered(r) > 0) {
+                if !outermost.last().is_some_and(|l| l.contains(r)) {
+                    outermost.push(*r);
+                }
+            }
+            let covered = outermost
                 .iter()
-                .any(|m| m.contains(r) && !is_wide(m.addresses(), m.is_v4()))
-    };
-    let mut rest: BTreeSet<Route> = list.iter().filter(|r| !kept(r)).copied().collect();
-    let mut out = BTreeSet::new();
-    loop {
-        // In this order a route comes right before what it contains.
-        let mut outermost = BTreeSet::new();
-        let mut last: Option<Route> = None;
-        for r in &rest {
-            if !last.is_some_and(|l| l.contains(r)) {
-                outermost.insert(*r);
-                last = Some(*r);
+                .fold(0u128, |n, r| n.saturating_add(self.covered(r)));
+            if covered < self.limit() {
+                return out;
+            }
+            let before = out.len();
+            out.extend(outermost.into_iter().filter(|r| routes.remove(r)));
+            if out.len() == before {
+                return out;
             }
         }
-        let covered = outermost
-            .iter()
-            .fold(0u128, |n, r| n.saturating_add(r.addresses()));
-        let v4 = outermost.first().is_none_or(Route::is_v4);
-        if !is_wide(covered, v4) {
-            return out;
-        }
-        rest.retain(|r| !outermost.contains(r));
-        out.extend(outermost);
     }
 }
 
-/// At least as many addresses as a `/7` has.
-fn is_wide(addresses: u128, v4: bool) -> bool {
-    addresses >= 1 << (if v4 { 32 - 7 } else { 128 - 7 })
+/// The routes that must stay out of the kernel because they make a full
+/// tunnel, or most of one, whichever peers they belong to.
+///
+/// The *outermost* routes, those not inside another one, are all withheld if
+/// together they reach the limit of their address space: a `/7` of IPv4, a
+/// `/12` of IPv6. So a single wide route is withheld; so are both halves of a
+/// default route, and every piece of "everything except one host", which only
+/// make sense together. Routes inside a withheld one name something in
+/// particular and are judged again by themselves.
+///
+/// `configured` routes are judged first, and those `offered` by the
+/// controller against what is left of them, so that no offer can take out a
+/// configured route.
+///
+/// Always kept, and not counted: routes inside a [`PRIVATE`] range, and inside
+/// `mesh`, the overlay's own IPv4 prefix.
+pub fn withhold(
+    configured: &BTreeSet<Route>,
+    offered: &BTreeSet<Route>,
+    mesh: Option<Route>,
+) -> BTreeSet<Route> {
+    let mesh = mesh.filter(|m| Space::ALL.iter().all(|s| s.covered(m) < s.limit()));
+    let counted = |r: &&Route| !PRIVATE.iter().chain(&mesh).any(|p| p.contains(r));
+    let mut own: BTreeSet<Route> = configured.iter().filter(counted).copied().collect();
+    let mut theirs: BTreeSet<Route> = offered
+        .difference(configured)
+        .filter(counted)
+        .copied()
+        .collect();
+    let mut out = BTreeSet::new();
+    for space in Space::ALL {
+        out.extend(space.trim(&mut own, &BTreeSet::new()));
+    }
+    for space in Space::ALL {
+        out.extend(space.trim(&mut theirs, &own));
+    }
+    out
+}
+
+/// The smallest first: a subnet somebody named says more than the pieces of a
+/// default route beside it.
+pub fn smallest_first(routes: &BTreeSet<Route>) -> Vec<Route> {
+    let mut l: Vec<Route> = routes.iter().copied().collect();
+    l.sort_by_key(Route::addresses);
+    l
 }
 
 /// `routes` for a message: the first few, and how many more.
 pub fn list(routes: &BTreeSet<Route>) -> String {
     const SHOWN: usize = 4;
-    let names: Vec<String> = routes.iter().map(Route::to_string).collect();
+    let names: Vec<String> = smallest_first(routes)
+        .iter()
+        .map(Route::to_string)
+        .collect();
     yip_proto::control::short_list(&names, SHOWN)
+}
+
+/// Whether the network handed the host this route (a line of `ip route show`),
+/// and not its operator.
+fn is_learned(line: &str) -> bool {
+    let mut words = line.split_whitespace();
+    words.any(|w| w == "proto") && matches!(words.next(), Some("dhcp" | "ra" | "redirect"))
+}
+
+/// A line of `ip route show` without the lifetime, which counts down.
+fn without_expiry(line: &str) -> String {
+    let mut words = line.split_whitespace();
+    let mut kept = Vec::new();
+    while let Some(w) = words.next() {
+        if w == "expires" {
+            words.next();
+        } else {
+            kept.push(w);
+        }
+    }
+    kept.join(" ")
 }
 
 /// Runs `ip`; a seam for tests.
@@ -194,13 +292,23 @@ impl Ip for IpCommand {
 /// Wanted routes that are not in, and why.
 type Refused = Vec<(String, String)>;
 
+/// What the last look at the kernel showed.
+#[derive(Clone, Debug, Default)]
+struct Report {
+    refused: Refused,
+    /// Routes on the device that this process did not install and that make a
+    /// full tunnel: left on a persistent device by an older version, or the
+    /// operator's.
+    leftover: BTreeSet<Route>,
+}
+
 /// Brings the kernel's main table to the wanted routes.
 struct Router {
     ip: Box<dyn Ip>,
     device: String,
     /// Routes this process added. Only these are ever removed.
     added: BTreeSet<Route>,
-    refused: Arc<Mutex<Refused>>,
+    report: Arc<Mutex<Report>>,
 }
 
 impl Router {
@@ -209,25 +317,39 @@ impl Router {
             ip,
             device,
             added: BTreeSet::new(),
-            refused: Arc::default(),
+            report: Arc::default(),
         }
     }
 
     fn apply(&mut self, desired: &BTreeSet<Route>) {
         let mut refused = Vec::new();
+        let mut others = BTreeSet::new();
         for v4 in [true, false] {
-            self.sync(v4, desired, &mut refused);
+            others.extend(self.sync(v4, desired, &mut refused));
         }
-        let mut last = self.refused.lock().unwrap_or_else(PoisonError::into_inner);
+        let leftover = withhold(&others, &BTreeSet::new(), None);
+        let mut last = self.report.lock().unwrap_or_else(PoisonError::into_inner);
         // A retry does not repeat what was said.
-        for r in refused.iter().filter(|r| !last.contains(r)) {
+        for r in refused.iter().filter(|r| !last.refused.contains(r)) {
             eprintln!("yipd: route {} not installed: {}", r.0, r.1);
         }
-        *last = refused;
+        if !leftover.is_empty() && leftover != last.leftover {
+            eprintln!(
+                "yipd: warning: {}",
+                leftover_warning(&leftover, &self.device)
+            );
+        }
+        *last = Report { refused, leftover };
     }
 
-    /// One family. `refused` collects what could not go in.
-    fn sync(&mut self, v4: bool, desired: &BTreeSet<Route>, refused: &mut Refused) {
+    /// One family. `refused` collects what could not go in; returned are the
+    /// routes on the device that are none of ours.
+    fn sync(
+        &mut self,
+        v4: bool,
+        desired: &BTreeSet<Route>,
+        refused: &mut Refused,
+    ) -> BTreeSet<Route> {
         let family = if v4 { "-4" } else { "-6" };
         let want: Vec<Route> = desired
             .iter()
@@ -240,9 +362,6 @@ impl Router {
             .filter(|r| r.is_v4() == v4)
             .copied()
             .collect();
-        if want.is_empty() && ours.is_empty() {
-            return;
-        }
         // Everything on our device, whoever put it there.
         let show = [
             family,
@@ -260,16 +379,22 @@ impl Router {
                 .collect(),
             Err(e) => {
                 refused.extend(want.iter().map(|r| (r.to_string(), e.clone())));
-                return;
+                return BTreeSet::new();
             }
         };
+        let others = there
+            .iter()
+            .filter(|r| !self.added.contains(r) && !desired.contains(r))
+            .copied()
+            .collect();
         for r in ours {
             if !there.contains(&r) {
                 self.added.remove(&r);
             } else if !want.contains(&r) {
                 self.added.remove(&r);
                 let p = r.to_string();
-                let del = [family, "route", "del", &p, "dev", &self.device];
+                let mut del = vec![family, "route", "del", &p, "dev", &self.device];
+                del.extend(metric(v4));
                 if let Err(e) = self.ip.run(&del) {
                     eprintln!("yipd: route removal: {e}");
                 }
@@ -279,32 +404,84 @@ impl Router {
             if there.contains(&r) {
                 continue;
             }
-            match self.add(family, &r.to_string()) {
+            match self.add(v4, &r.to_string()) {
                 Ok(()) => {
                     self.added.insert(r);
                 }
                 Err(why) => refused.push((r.to_string(), why)),
             }
         }
+        others
     }
 
-    /// Adds one route, unless the prefix has one already. `ip route add`
-    /// alone would put ours in front of a route with a higher metric.
-    fn add(&mut self, family: &str, p: &str) -> Result<(), String> {
+    /// Adds one route, unless the host has one for the prefix that its network
+    /// did not hand it. `ip route add` alone would put ours in front of a
+    /// route with a higher metric.
+    fn add(&mut self, v4: bool, p: &str) -> Result<(), String> {
+        const OUTSIDE: &str = "traffic to it goes outside the tunnel";
+        let family = if v4 { "-4" } else { "-6" };
         let show = [family, "route", "show", "table", "main", "exact", p];
-        if let Some(line) = self.ip.run(&show)?.lines().next() {
-            return Err(format!("this host already has one ({})", line.trim()));
+        let out = self.ip.run(&show)?;
+        // An indented line is another path of the route above it.
+        let there: Vec<&str> = out
+            .lines()
+            .filter(|l| !l.trim().is_empty() && !l.starts_with(char::is_whitespace))
+            .collect();
+        if let Some(line) = there.iter().find(|l| !is_learned(l)) {
+            return Err(format!(
+                "this host already has one ({}); {OUTSIDE}",
+                without_expiry(line)
+            ));
         }
-        let add = [family, "route", "add", p, "dev", &self.device];
-        self.ip.run(&add).map(drop)
+        // In front, should the other one have the lowest metric as well.
+        let verb = if v4 && !there.is_empty() {
+            "prepend"
+        } else {
+            "add"
+        };
+        let mut add = vec![family, "route", verb, p, "dev", &self.device];
+        add.extend(metric(v4));
+        let added = self.ip.run(&add);
+        let Some(line) = there.first() else {
+            return added.map(drop);
+        };
+        let line = without_expiry(line);
+        match added {
+            Ok(_) => {
+                eprintln!("yipd: route {p} goes before the one from this host's network ({line})");
+                Ok(())
+            }
+            Err(e) => Err(format!(
+                "{e}; this host's network supplied one ({line}); {OUTSIDE}"
+            )),
+        }
     }
+}
+
+/// The lowest metric. IPv4 has it without asking; IPv6 would give 1024, and a
+/// router advertisement's route could win.
+fn metric(v4: bool) -> &'static [&'static str] {
+    if v4 {
+        &[]
+    } else {
+        &["metric", "1"]
+    }
+}
+
+/// What the operator should know about [`RouteSync::leftover`] routes.
+pub fn leftover_warning(routes: &BTreeSet<Route>, device: &str) -> String {
+    format!(
+        "{} on {device}, not installed by this yipd: this host's traffic, yipd's own packets \
+         included, may go into the tunnel; delete it if an older version left it there",
+        list(routes)
+    )
 }
 
 /// Handle to the background route thread (`yipd-ctrl-routes`).
 #[derive(Debug)]
 pub struct RouteSync {
     tx: mpsc::Sender<BTreeSet<Route>>,
-    refused: Arc<Mutex<Refused>>,
+    report: Arc<Mutex<Report>>,
 }
 
 impl RouteSync {
@@ -325,7 +502,7 @@ impl RouteSync {
         refresh: Duration,
     ) -> Result<Self, String> {
         let mut router = Router::new(ip, device);
-        let refused = Arc::clone(&router.refused);
+        let report = Arc::clone(&router.report);
         let (tx, rx) = mpsc::channel::<BTreeSet<Route>>();
         router.apply(&desired);
         std::thread::Builder::new()
@@ -346,7 +523,7 @@ impl RouteSync {
                 }
             })
             .map_err(|e| format!("spawn yipd-ctrl-routes: {e}"))?;
-        Ok(Self { tx, refused })
+        Ok(Self { tx, report })
     }
 
     /// Hands the full desired set to the thread without blocking. `false`:
@@ -357,7 +534,26 @@ impl RouteSync {
 
     /// The routes that are not in the kernel, and why.
     pub fn refused(&self) -> Vec<(String, String)> {
-        self.refused
+        self.last().refused
+    }
+
+    /// Routes on the device that make a full tunnel and that this process did
+    /// not install.
+    pub fn leftover(&self) -> BTreeSet<Route> {
+        self.last().leftover
+    }
+
+    /// Why `r`, which [`withhold`] kept out, is not in the kernel.
+    pub fn why_withheld(&self, r: &Route) -> &'static str {
+        if self.last().leftover.iter().any(|l| l.overlaps(r)) {
+            FULL_TUNNEL_BUT_ROUTED
+        } else {
+            FULL_TUNNEL
+        }
+    }
+
+    fn last(&self) -> Report {
+        self.report
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .clone()
@@ -408,15 +604,22 @@ pub(crate) mod tests {
         }
         assert_eq!(Route::v4([1, 2, 3, 4].into(), 40), r("1.2.3.4/32"));
         assert_eq!(Route::v6("::1".parse().unwrap(), 200), r("::1/128"));
-        assert_eq!(Route::parse("default", true), None);
+        assert_eq!(r("default"), r("0.0.0.0/0"));
+        assert_eq!(Route::parse("default", false), Some(r("::/0")));
         assert_eq!(Route::parse("10.0.0.0/x", true), None);
+    }
+
+    /// What stays out of `l` as configured routes.
+    fn out_of(l: &BTreeSet<Route>) -> BTreeSet<Route> {
+        withhold(l, &set(&[]), None)
+    }
+
+    fn whole(l: &BTreeSet<Route>) {
+        assert_eq!(out_of(l), *l, "{l:?}");
     }
 
     #[test]
     fn a_full_tunnel_is_withheld_however_it_is_written() {
-        let whole = |l: BTreeSet<Route>| {
-            assert_eq!(withhold(&l, &[]), l, "{l:?}");
-        };
         for l in [
             &["0.0.0.0/0"][..],
             &["::/0"],
@@ -424,41 +627,77 @@ pub(crate) mod tests {
             &["::/1", "8000::/1"],
             &["128.0.0.0/1"],
             &["2000::/3"],
-            // More than the private range.
+            // More than the private ranges.
             &["fc00::/6"],
             &["10.0.0.0/7"],
             &["0.0.0.0/2", "64.0.0.0/2", "128.0.0.0/2", "192.0.0.0/3"],
             // Neither is short, together they are as much as a /7.
-            &["10.0.0.0/8", "26.0.0.0/8"],
+            &["11.0.0.0/8", "26.0.0.0/8"],
             // Something small beside the pieces is part of the same list.
             &["0.0.0.0/1", "192.0.2.0/24"],
         ] {
-            whole(set(l));
+            whole(&set(l));
         }
-        let but_one = all_but("0.0.0.0/0", "10.0.0.1/32");
+        let but_one = all_but("0.0.0.0/0", "8.0.0.1/32");
         assert_eq!(but_one.len(), 32);
-        assert!(but_one.contains(&r("128.0.0.0/1")) && but_one.contains(&r("10.0.0.0/32")));
-        whole(but_one);
-        whole(all_but("::/0", "2001:db8::1/128"));
-        whole(all_but("2000::/3", "2001:db8::1/128"));
-        whole(
-            (0..=255)
-                .filter(|a| *a != 10)
-                .map(|a| Route::v4([a, 0, 0, 0].into(), 8))
-                .collect(),
-        );
+        assert!(but_one.contains(&r("128.0.0.0/1")) && but_one.contains(&r("8.0.0.0/32")));
+        whole(&but_one);
+        whole(&all_but("::/0", "2001:db8::1/128"));
+        whole(&all_but("2000::/3", "2001:db8::1/128"));
+        let eights = |l: &mut dyn Iterator<Item = u8>| -> BTreeSet<Route> {
+            l.map(|a| Route::v4([a, 0, 0, 0].into(), 8)).collect()
+        };
+        whole(&eights(&mut (0..=255).filter(|a| *a != 10)));
         // Every other /8: no two are neighbours.
-        whole(
-            (0..128)
-                .map(|a| Route::v4([a * 2, 0, 0, 0].into(), 8))
-                .collect(),
-        );
+        whole(&eights(&mut (0..128).map(|a| a * 2 + 1)));
         // The same, cut into /16s.
         whole(
-            (0..=255)
+            &(0..=255)
                 .flat_map(|b| (20..24).map(move |a| Route::v4([a, b, 0, 0].into(), 16)))
                 .collect(),
         );
+    }
+
+    /// Everything the registries have handed out so far: far less than a `/7`,
+    /// and all of the IPv6 internet.
+    #[test]
+    fn the_ipv6_internet_in_its_allocated_blocks_is_withheld() {
+        let blocks = [
+            "2001::/16",
+            "2002::/16",
+            "2003::/18",
+            "2400::/12",
+            "2410::/12",
+            "2600::/12",
+            "2610::/23",
+            "2620::/23",
+            "2630::/12",
+            "2800::/12",
+            "2a00::/12",
+            "2a10::/12",
+            "2c00::/12",
+        ];
+        whole(&set(&blocks));
+        for b in blocks {
+            let wide = b.ends_with("/12");
+            assert_eq!(!out_of(&set(&[b])).is_empty(), wide, "{b}");
+        }
+        whole(&set(&["2a00::/13", "2a08::/13"]));
+    }
+
+    #[test]
+    fn nat64_is_ipv4_and_judged_like_it() {
+        for l in [
+            &["64:ff9b::/96"][..],
+            &["64:ff9b::/97", "64:ff9b::8000:0/97"],
+            &["64:ff9b::/32"],
+            &["64:ff9b::/103"],
+        ] {
+            whole(&set(l));
+        }
+        let l = set(&["64:ff9b::/96", "64:ff9b::808:808/128", "2001:db8::/32"]);
+        assert_eq!(out_of(&l), set(&["64:ff9b::/96"]));
+        assert_eq!(out_of(&set(&["64:ff9b::/104", "64:ff9a::/32"])), set(&[]));
     }
 
     #[test]
@@ -470,49 +709,105 @@ pub(crate) mod tests {
             &["fc00::/7"],
             &["fc00::/7", "2001:db8::/32", "fd00::/8", "fdcd::/16"],
             &["10.42.0.2/32"],
-            // All private space, and carrier NAT's.
+            // Private space is not counted.
             &[
                 "10.0.0.0/8",
                 "172.16.0.0/12",
                 "192.168.0.0/16",
                 "100.64.0.0/10",
+                "11.0.0.0/8",
             ],
             &["2001:db8::/32", "2606:4700::/32", "fdcd:edcb:d76f::/64"],
             // Overlaps are not counted twice.
-            &["10.0.0.0/8", "10.0.0.0/9", "10.128.0.0/9", "10.42.0.0/16"],
+            &["11.0.0.0/8", "11.0.0.0/9", "11.128.0.0/9", "11.42.0.0/16"],
         ] {
-            assert_eq!(withhold(&set(l), &[]), set(&[]), "{l:?}");
+            assert_eq!(out_of(&set(l)), set(&[]), "{l:?}");
         }
-        // The largest size that passes: one address short of a /7.
-        let mut l = all_but("10.0.0.0/7", "10.0.0.1/32");
-        assert_eq!(withhold(&l, &[]), set(&[]));
-        l.insert(r("10.0.0.1/32"));
-        assert_eq!(withhold(&l, &[]), l);
+        // The largest size that passes: one address short.
+        for (all, one) in [
+            ("8.0.0.0/7", "8.0.0.1/32"),
+            ("2a00::/12", "2a00::1/128"),
+            ("64:ff9b::/103", "64:ff9b::1/128"),
+        ] {
+            let mut l = all_but(all, one);
+            assert_eq!(out_of(&l), set(&[]), "{all}");
+            l.insert(r(one));
+            whole(&l);
+        }
     }
 
-    /// IPv6's private range neither adds to a full tunnel nor goes with one.
+    /// Named beside "everything except private ranges", they were taken for
+    /// pieces of it, and left in the clear.
     #[test]
-    fn private_ipv6_routes_stay_in_beside_a_full_tunnel() {
-        for private in ["fc00::/7", "fc00::/8", "fd12:3456::/32"] {
-            let l = set(&["::/1", "8000::/1", private]);
-            assert_eq!(withhold(&l, &[]), set(&["::/1", "8000::/1"]), "{private}");
+    fn private_routes_stay_in_beside_a_full_tunnel() {
+        let public: BTreeSet<Route> = [
+            all_but("8.0.0.0/5", "10.0.0.0/8"),
+            all_but("172.0.0.0/8", "172.16.0.0/12"),
+            all_but("192.0.0.0/8", "192.168.0.0/16"),
+            all_but("100.0.0.0/8", "100.64.0.0/10"),
+            set(&["0.0.0.0/5", "16.0.0.0/4", "32.0.0.0/3", "64.0.0.0/3"]),
+            set(&["::/1", "8000::/1"]),
+        ]
+        .into_iter()
+        .flatten()
+        // `all_but` goes on to the last bit; the range itself stays out.
+        .filter(|r| !PRIVATE.iter().any(|p| p.contains(r)))
+        .collect();
+        whole(&public);
+        for named in [
+            "10.20.0.0/16",
+            "10.42.0.2/32",
+            "10.0.0.0/8",
+            "172.16.0.0/12",
+            "192.168.7.0/24",
+            "100.64.3.0/24",
+            "fc00::/7",
+            "fc00::/8",
+            "fd12:3456::/32",
+        ] {
+            let mut l = public.clone();
+            l.insert(r(named));
+            assert_eq!(out_of(&l), public, "{named}");
+            assert_eq!(withhold(&public, &set(&[named]), None), public, "{named}");
         }
     }
 
     #[test]
     fn what_a_withheld_route_contains_is_judged_by_itself() {
-        let l = set(&["0.0.0.0/0", "10.42.0.2/32", "192.168.7.0/24"]);
-        assert_eq!(withhold(&l, &[]), set(&["0.0.0.0/0"]));
-        let l = set(&["0.0.0.0/0", "0.0.0.0/1", "128.0.0.0/1", "10.42.0.2/32"]);
-        assert_eq!(withhold(&l, &[]).len(), 3);
+        let l = set(&["0.0.0.0/0", "192.0.2.0/24", "198.51.100.7/32"]);
+        assert_eq!(out_of(&l), set(&["0.0.0.0/0"]));
+        let l = set(&["0.0.0.0/0", "0.0.0.0/1", "128.0.0.0/1", "192.0.2.0/24"]);
+        assert_eq!(out_of(&l).len(), 3);
         let mut l: BTreeSet<Route> = (1..=9).map(|a| Route::v4([a, 0, 0, 0].into(), 8)).collect();
         l.insert(r("0.0.0.0/0"));
-        assert_eq!(withhold(&l, &[]), l, "nine /8s are too much as well");
-        // The overlay stays up, unless it is itself that wide.
-        let l = set(&["128.0.0.0/1", "10.42.0.2/32"]);
-        assert_eq!(withhold(&l, &[r("10.42.0.0/16")]), set(&["128.0.0.0/1"]));
-        assert_eq!(withhold(&l, &[r("fd00::/8")]), l);
-        assert_eq!(withhold(&l, &[r("0.0.0.0/0")]), l);
+        whole(&l);
+        // An overlay on public addresses stays up, unless it is itself wide.
+        let l = set(&["128.0.0.0/1", "11.42.0.2/32"]);
+        let mesh = |m| withhold(&l, &set(&[]), Some(r(m)));
+        assert_eq!(mesh("11.42.0.0/16"), set(&["128.0.0.0/1"]));
+        assert_eq!(mesh("fd00::/8"), l);
+        assert_eq!(mesh("0.0.0.0/0"), l);
+    }
+
+    #[test]
+    fn an_offer_cannot_take_out_a_configured_route() {
+        let own = set(&["11.0.0.0/8", "192.0.2.0/24", "2001:db8::/32"]);
+        // Too much with the configured /8, though not by itself.
+        let offer = set(&["12.0.0.0/8", "10.9.0.0/16"]);
+        assert_eq!(withhold(&own, &offer, None), set(&["12.0.0.0/8"]));
+        assert_eq!(withhold(&set(&[]), &offer, None), set(&[]));
+        // Whatever it is made of, and if it repeats a configured one too.
+        let offer = set(&["0.0.0.0/0", "11.0.0.0/8", "8.0.0.0/7", "2000::/3"]);
+        assert_eq!(
+            withhold(&own, &offer, None),
+            set(&["0.0.0.0/0", "8.0.0.0/7", "2000::/3"])
+        );
+        // A withheld configured route does not count against an offer.
+        let offer = set(&["203.0.113.0/24"]);
+        assert_eq!(
+            withhold(&set(&["0.0.0.0/1"]), &offer, None),
+            set(&["0.0.0.0/1"])
+        );
     }
 
     #[test]
@@ -521,7 +816,9 @@ pub(crate) mod tests {
         let l = all_but("0.0.0.0/0", "10.0.0.1/32");
         let text = list(&l);
         assert!(text.ends_with(" and 28 more"), "{text}");
-        assert!(text.contains("0.0.0.0/5"), "{text}");
+        assert!(text.starts_with("10.0.0.0/32, "), "{text}");
+        let l = set(&["0.0.0.0/1", "2000::/3", "192.0.2.0/24"]);
+        assert_eq!(list(&l), "192.0.2.0/24, 0.0.0.0/1, 2000::/3");
     }
 
     /// The main table as `ip` shows it: `(prefix, the rest of the line)`.
@@ -553,12 +850,23 @@ pub(crate) mod tests {
                     Ok(shown(&k, &|e| e.1.contains(&d)))
                 }
                 ["route", "show", "table", "main", "exact", p] => Ok(shown(&k, &|e| e.0 == p)),
-                ["route", "add", p, "dev", d] => {
+                ["route", "add", p, "dev", d, "metric", "1"] if v6 => {
                     k.changes.push(line);
-                    k.main.push((p.into(), format!("dev {d} scope link")));
+                    k.main.push((p.into(), format!("dev {d} metric 1")));
                     Ok(String::new())
                 }
-                ["route", "del", p, "dev", d] => {
+                ["route", verb @ ("add" | "prepend"), p, "dev", d] if !v6 => {
+                    let zero = |e: &(String, String)| e.0 == p && !e.1.contains("metric");
+                    if verb == "add" && k.main.iter().any(zero) {
+                        return Err("RTNETLINK answers: File exists".into());
+                    }
+                    k.changes.push(line);
+                    k.main.insert(0, (p.into(), format!("dev {d} scope link")));
+                    Ok(String::new())
+                }
+                ["route", "del", p, "dev", d] | ["route", "del", p, "dev", d, "metric", "1"]
+                    if v6 == (args.len() == 8) =>
+                {
                     k.changes.push(line);
                     let rest = format!("dev {d}");
                     k.main.retain(|e| !(e.0 == p && e.1.starts_with(&rest)));
@@ -591,7 +899,7 @@ pub(crate) mod tests {
             ip.0.lock().unwrap().changes,
             [
                 "-4 route add 10.42.0.0/16 dev yip0",
-                "-6 route add fd00::2/128 dev yip0"
+                "-6 route add fd00::2/128 dev yip0 metric 1"
             ]
         );
         // Lost with a link flap.
@@ -601,13 +909,12 @@ pub(crate) mod tests {
         // A reload took one away.
         router.apply(&set(&["fd00::2/128"]));
         assert!(!ip.has("10.42.0.0/16") && ip.has("fd00::2/128"));
-        assert!(router.refused.lock().unwrap().is_empty());
+        assert!(router.report.lock().unwrap().refused.is_empty());
     }
 
     /// At any metric, of any kind: `ip route replace` used to take it over.
     #[test]
     fn an_operators_route_is_neither_replaced_nor_deleted() {
-        let row = |p: &str, rest: &str| (p.to_string(), rest.to_string());
         let theirs = vec![
             row("10.42.0.0/16", "via 192.0.2.9 dev eth1"),
             row("10.43.0.0/16", "via 192.0.2.9 dev eth1 metric 500"),
@@ -624,12 +931,12 @@ pub(crate) mod tests {
             "10.45.0.0/16",
         ]);
         router.apply(&want);
-        let refused = router.refused.lock().unwrap().clone();
+        let refused = router.report.lock().unwrap().refused.clone();
         assert_eq!(refused.len(), 2, "{refused:?}");
         assert_eq!(refused[0].0, "10.42.0.0/16");
         assert!(refused[1]
             .1
-            .contains("already has one (10.43.0.0/16 via 192.0.2.9 dev eth1 metric 500)"));
+            .contains("already has one (10.43.0.0/16 via 192.0.2.9 dev eth1 metric 500); traffic to it goes outside the tunnel"));
         assert!(ip.has("10.45.0.0/16"));
         router.apply(&set(&[]));
         assert_eq!(ip.0.lock().unwrap().main, theirs);
@@ -637,7 +944,119 @@ pub(crate) mod tests {
         ip.0.lock().unwrap().main.remove(0);
         router.apply(&want);
         assert!(ip.has("10.42.0.0/16"));
-        assert_eq!(router.refused.lock().unwrap().len(), 1);
+        assert_eq!(router.report.lock().unwrap().refused.len(), 1);
+    }
+
+    fn row(p: &str, rest: &str) -> (String, String) {
+        (p.to_string(), rest.to_string())
+    }
+
+    /// A hostile network could otherwise take a prefix out of the tunnel by
+    /// handing the host a route for it.
+    #[test]
+    fn a_route_from_the_network_does_not_keep_ours_out() {
+        let theirs = vec![
+            row("10.42.0.0/16", "via 192.0.2.9 dev eth1 proto dhcp"),
+            row(
+                "10.43.0.0/16",
+                "via 192.0.2.9 dev eth1 proto dhcp metric 100",
+            ),
+            row("10.44.0.9", "via 192.0.2.9 dev eth1 proto redirect"),
+            row(
+                "2001:db8:5::/48",
+                "via fe80::1 dev eth1 proto ra metric 100 expires 1797sec pref high",
+            ),
+        ];
+        let ip = FakeIp::default();
+        ip.0.lock().unwrap().main.clone_from(&theirs);
+        let mut router = ip.router();
+        let want = set(&["10.42.0.0/16", "10.43.0.0/16", "2001:db8:5::/48"]);
+        router.apply(&want);
+        router.apply(&want);
+        assert_eq!(
+            ip.0.lock().unwrap().changes,
+            [
+                "-4 route prepend 10.42.0.0/16 dev yip0",
+                "-4 route prepend 10.43.0.0/16 dev yip0",
+                "-6 route add 2001:db8:5::/48 dev yip0 metric 1",
+            ]
+        );
+        assert!(router.report.lock().unwrap().refused.is_empty());
+        router.apply(&set(&[]));
+        assert_eq!(ip.0.lock().unwrap().main, theirs, "theirs are still there");
+        // One from the operator beside it decides.
+        let both = row("10.42.0.0/16", "via 192.0.2.8 dev eth1 metric 50");
+        ip.0.lock().unwrap().main.push(both);
+        router.apply(&want);
+        assert!(!ip.has("10.42.0.0/16") && ip.has("10.43.0.0/16"));
+        // Ours could not go in: status says who has the prefix.
+        ip.0.lock().unwrap().main.clone_from(&theirs);
+        ip.0.lock().unwrap().broken = Some("prepend");
+        router.apply(&set(&["10.42.0.0/16"]));
+        let why = router.report.lock().unwrap().refused[0].1.clone();
+        assert!(
+            why.contains("made to fail") && why.contains("outside the tunnel"),
+            "{why}"
+        );
+    }
+
+    #[test]
+    fn what_the_network_supplied_is_told_from_the_rest() {
+        for l in [
+            "10.0.0.0/8 via 192.0.2.1 dev e proto dhcp src 192.0.2.7 metric 100",
+            "2001:db8::/48 via fe80::1 dev e proto ra metric 1024 pref medium",
+            "10.0.0.9 via 192.0.2.1 dev e proto redirect",
+        ] {
+            assert!(is_learned(l), "{l}");
+        }
+        for l in [
+            "10.0.0.0/8 via 192.0.2.1 dev e",
+            "10.0.0.0/8 dev dhcp proto static",
+            "10.0.0.0/8 dev e proto kernel scope link src 10.0.0.1",
+            "10.0.0.0/8 proto bird dev ra",
+        ] {
+            assert!(!is_learned(l), "{l}");
+        }
+    }
+
+    /// The lifetime counts down: the reason would be a new one at every look.
+    #[test]
+    fn a_route_that_expires_is_reported_once() {
+        let ip = FakeIp::default();
+        let mut router = ip.router();
+        let mut said = Vec::new();
+        for left in ["1797sec", "1767sec"] {
+            ip.0.lock().unwrap().main = vec![row(
+                "2001:db8:5::/48",
+                &format!("dev eth1 proto kernel metric 256 expires {left} pref medium"),
+            )];
+            router.apply(&set(&["2001:db8:5::/48"]));
+            said.push(router.report.lock().unwrap().refused.clone());
+        }
+        assert_eq!(said[0], said[1]);
+        assert!(said[0][0].1.contains("metric 256 pref medium"), "{said:?}");
+    }
+
+    /// An older version's default route on a persistent device: it is not
+    /// ours to delete, but status must not say the traffic goes elsewhere.
+    #[test]
+    fn a_full_tunnel_left_on_the_device_is_noticed() {
+        for (rows, left) in [
+            (&["default"][..], &["0.0.0.0/0"][..]),
+            (&["0.0.0.0/1", "128.0.0.0/1"], &["0.0.0.0/1", "128.0.0.0/1"]),
+            (&["203.0.113.9", "10.0.0.0/8"], &[]),
+        ] {
+            let ip = FakeIp::default();
+            let on_dev = rows.iter().map(|p| row(p, "dev yip0 scope link"));
+            ip.0.lock().unwrap().main = on_dev.collect();
+            let sync = RouteSync::start(Box::new(ip.clone()), DEV.into(), set(&[])).unwrap();
+            assert_eq!(sync.leftover(), set(left));
+            let why = sync.why_withheld(&r("0.0.0.0/0"));
+            let covered = why == FULL_TUNNEL_BUT_ROUTED;
+            assert_eq!(covered, !left.is_empty(), "{rows:?}");
+            assert_eq!(sync.why_withheld(&r("::/0")), FULL_TUNNEL);
+            assert!(ip.0.lock().unwrap().changes.is_empty());
+        }
     }
 
     #[test]
@@ -648,7 +1067,7 @@ pub(crate) mod tests {
         for broken in ["route add", "exact", "dev"] {
             ip.0.lock().unwrap().broken = Some(broken);
             router.apply(&want);
-            let refused = router.refused.lock().unwrap().clone();
+            let refused = router.report.lock().unwrap().refused.clone();
             assert_eq!(
                 refused,
                 [("10.42.0.0/16".into(), "made to fail".into())],
@@ -657,7 +1076,7 @@ pub(crate) mod tests {
         }
         ip.0.lock().unwrap().broken = None;
         router.apply(&want);
-        assert!(ip.has("10.42.0.0/16") && router.refused.lock().unwrap().is_empty());
+        assert!(ip.has("10.42.0.0/16") && router.report.lock().unwrap().refused.is_empty());
     }
 
     #[test]

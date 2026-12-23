@@ -1364,18 +1364,24 @@ pub fn dispatch_cmd(
             };
             if let Some(tr) = transport {
                 match pm.add_peer_with_transport(cfg, Some(tr)) {
-                    Ok(()) => ControlResponse::Ack {
-                        ok: true,
-                        message: "peer added".into(),
-                    },
+                    Ok(()) => {
+                        pm.sync_kernel_routes();
+                        ControlResponse::Ack {
+                            ok: true,
+                            message: "peer added".into(),
+                        }
+                    }
                     Err(e) => ControlResponse::err(e),
                 }
             } else {
                 match pm.add_peer(cfg) {
-                    Ok(()) => ControlResponse::Ack {
-                        ok: true,
-                        message: "peer added".into(),
-                    },
+                    Ok(()) => {
+                        pm.sync_kernel_routes();
+                        ControlResponse::Ack {
+                            ok: true,
+                            message: "peer added".into(),
+                        }
+                    }
                     Err(e) => ControlResponse::err(e),
                 }
             }
@@ -1394,10 +1400,13 @@ pub fn dispatch_cmd(
                 }
             };
             match pm.remove_peer(&pk) {
-                Ok(()) => ControlResponse::Ack {
-                    ok: true,
-                    message: "peer removed".into(),
-                },
+                Ok(()) => {
+                    pm.sync_kernel_routes();
+                    ControlResponse::Ack {
+                        ok: true,
+                        message: "peer removed".into(),
+                    }
+                }
                 Err(e) => ControlResponse::err(e),
             }
         }

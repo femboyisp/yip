@@ -852,7 +852,7 @@ Parameters defined within repeatable `[peer]` blocks to establish connections to
 | `endpoint` | String | *None* (Optional) | `IP:port` (IPv4 or `[IPv6]:port`) | Direct UDP endpoint. If omitted, the peer is reached via rendezvous STUN hole punching or blind relaying. |
 | `kem` | String | *Inherits node `kem`* | `mlkem768`, `mlkem1024`, `mlkem512` | Optional per-peer post-quantum KEM override. |
 | `pq_public_key` | String (Hex) | *Required for static peers* (optional with CA `cert`) | Hex string (1,184 B / 2,368 hex chars for `mlkem768`, 1,568 B for `1024`, 800 B for `512`) | Static post-quantum public encapsulation key for this peer (`pq_public=` from `yipd --genkey`). Required for static `[peer]` blocks when no CA membership `cert` distributes keys (GHSA-cw9q-4c58-hv9p). |
-| `allowed_ips` | String / List (CIDR) | *None* (Optional) | Comma-separated or TOML array of IPv4 and/or IPv6 CIDRs (`10.42.0.2/32`, `fdcd:edcb:d76f::/64`) | Static per-peer IPv4/IPv6 routes and ingress RPF allowlist (aliases: `allowed_ips_v4`, `allowed_ips_v6`). Takes precedence over cert-advertised routes and installs matching kernel routes on `device`. A prefix the host already has a route for is left alone and shown by `yipctl status`. Full tunnels are [not supported yet](#full-tunnels-are-not-supported-yet). |
+| `allowed_ips` | String / List (CIDR) | *None* (Optional) | Comma-separated or TOML array of IPv4 and/or IPv6 CIDRs (`10.42.0.2/32`, `fdcd:edcb:d76f::/64`) | Static per-peer IPv4/IPv6 routes and ingress RPF allowlist (aliases: `allowed_ips_v4`, `allowed_ips_v6`). Takes precedence over cert-advertised routes and installs matching kernel routes on `device`. A route the host already has for the same prefix is left alone and shown by `yipctl status`; one from DHCP or a router advertisement does not keep yipd's out. Full tunnels are [not supported yet](#full-tunnels-are-not-supported-yet). |
 
 #### Node-Level IPv4 Mesh Directives (`[node]` / Top-Level)
 
@@ -876,22 +876,28 @@ Parameters defined within repeatable `[peer]` blocks to establish connections to
 
 #### Full tunnels are not supported yet
 
-**Sending all of a host's traffic through a peer is not supported in v0.3.0** (#573). A default route on the tunnel would carry yipd's own packets too. So yipd withholds such routes from the kernel and warns, whether they come from `allowed_ips`, a reload or the controller, and whatever `control_allow_exit` says. **That traffic leaves by the host's own route, in the clear.** yipd starts normally and the mesh stays up. The log and `yipctl status` name the routes:
+**Sending all of a host's traffic through a peer is not supported in v0.3.0** (#573). A default route on the tunnel would carry yipd's own packets too. So yipd withholds such routes from the kernel and warns, whether they come from `allowed_ips`, a reload or the controller, and whatever `control_allow_exit` says. **That traffic leaves by the host's own route, in the clear.** yipd starts normally and the mesh stays up. The log, `yipctl status` and the reply to `yipctl reload` name the routes:
 
 ```text
   Not routed: 0.0.0.0/0, ::/0: a full tunnel is not supported yet; traffic to it leaves by this host's own route
 ```
 
-- **What is withheld:** a peer's routes of one family, when together they cover as many addresses as a `/7` or more. That is any route shorter than `/8`, a default route in halves, and every piece of a list like "everything except one host". All private IPv4 ranges together are below it.
-- **What is still installed:** a route that lies inside a withheld one and was listed as well (`0.0.0.0/0, 192.168.7.0/24` installs the `/24`), routes inside the mesh's own prefixes, and routes inside `fc00::/7`, IPv6's private range.
-- **Known gap:** a full tunnel split across several peers, each below that size, is installed. The log and `yipctl status` warn about it. yipd's own packets may end up in it, so do not use this.
+- **What is withheld:** the routes of all peers, when together they cover a `/7` of IPv4 or more, or a `/12` of IPv6. That is any IPv4 route shorter than `/8`, a default route in halves, and every piece of a list like "everything except one host", split across peers or not. `64:ff9b::/96` (NAT64) is all of IPv4 and counts like it.
+- **What is always installed, and not counted:** routes inside `10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16`, `100.64.0.0/10`, `fc00::/7`, and the mesh's own prefixes. A private subnet listed beside a full tunnel goes through the tunnel, and so do the private pieces of a list like "everything except one host": leave out private networks that the host reaches through its own gateway.
+- **A public subnet beside a full tunnel** is installed if it lies inside one of the withheld routes (`0.0.0.0/0, 203.0.113.0/24` installs the `/24`). Otherwise it counts as a piece of the full tunnel and is withheld; status lists it first.
+- **Configured routes come first:** the controller's are judged against what is left, so none of its offers can keep a configured route out.
 - **`allowed_ips` itself is unchanged:** the peer may send from every address listed. If you route traffic into the tunnel yourself, with policy routing that keeps yipd's own packets out, that works.
+
+**Routes the host already has.** For a prefix that the host has its own route for, yipd's stays out, and status says that the traffic goes outside the tunnel. A route that came from the host's network (`proto dhcp`, `ra` or `redirect` in `ip route`) stays too, but yipd puts its own in front of it. yipd looks at the routes every 30 seconds, so a DHCP client that replaces yipd's route wins until then.
+
+**Persistent TUN devices.** Normally the device and its routes go away with yipd, however it ends. On a device that you created yourself (`ip tuntap add`), the routes stay when yipd stops, and the traffic to them is dropped. After a restart, yipd treats them as yours: it uses them and never removes them, not even when a reload drops the prefix. An older version may also have left a default route there; status then shows `Routes: 0.0.0.0/0 on yip0, not installed by this yipd`. Delete it with `ip route del default dev yip0`.
 
 **What may stop working when you upgrade from v0.2.1 or earlier:**
 
 - **A full tunnel that worked**, for example to a peer on the same LAN: its traffic now leaves directly. Check this before upgrading if you rely on the tunnel for privacy.
-- **A single wide route**, such as `allowed_ips = 128.0.0.0/1` or `10.0.0.0/7`: withheld as well. Split across `/8`s it is withheld too. List only the subnets behind the peer.
+- **A single wide route**, such as `allowed_ips = 128.0.0.0/1` or `2000::/3`: withheld as well. Cut into smaller routes or split across peers it is withheld too. List only the subnets behind the peer.
 - **A prefix the host has its own route for:** older versions replaced that route. Now the host's route stays and yipd's is left out. Delete the host's route if the tunnel should carry the prefix.
+- **A mesh address with a prefix shorter than `/8`**, such as `ipv4 = 10.0.0.1/4`: assigned as a `/32`, with a warning.
 - **A default route that an older version replaced** does not come back by itself. Reconnect the network or reboot after the upgrade.
 
 **The signed network map (#464).** `yip-ctrl` signs every frame of a node's sync stream (snapshots, deltas, presence updates and keepalives) with its network map key (Ed25519, domain `yip-ctrl netmap frame v1`). The signature covers the mesh id, the node id, the nonce of the request that opened the stream, the frame's position in it (`seq`), the revision it was built on (`base_rev`) and every field of the frame. A node with a pinned key acts on a frame only if the frame verifies, is the next one in its stream, and was built on the revision the node holds. Otherwise it logs `yipd: refusing the controller's network map: <reason>; keeping the current map`, drops the stream and reconnects with backoff. So a proxy, a path attacker or a certificate mis-issued for the control URL cannot hand a node a forged or replayed peer list. A node enrolled before #464 has no pin: it keeps syncing unverified, warning on every connection, until `control_public=` is set (or refuses the map, with `control_require_signed_map=true`, which becomes the default in 0.4.0). It never pins a key from the stream.

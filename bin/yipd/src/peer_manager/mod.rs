@@ -768,9 +768,6 @@ pub struct PeerManager {
     ctrl_route_sync: Option<crate::ctrl_routes::RouteSync>,
     /// Routes that would make a full tunnel, kept out of the kernel.
     withheld_routes: std::collections::BTreeSet<crate::ctrl_routes::Route>,
-    /// Families (`true`: IPv4) whose installed routes, of all peers together,
-    /// may make a full tunnel.
-    wide_in_total: Vec<bool>,
     /// Route the whole mesh prefix, `fd00::/8`, into the tunnel.
     mesh_prefix_route: bool,
     ctrl_accept_v4: Vec<(Ipv4Addr, u8)>,
@@ -791,11 +788,13 @@ pub struct ReloadReport {
     /// Config keys whose change this reload left alone: they take effect
     /// only after a restart.
     pub restart_required: Vec<&'static str>,
+    /// What the new config asks for and does not get.
+    pub warning: Option<String>,
 }
 
 impl ReloadReport {
     pub fn summary(&self) -> String {
-        let summary = format!(
+        let mut summary = format!(
             "configuration reloaded from {}: {} peers added, {} peers removed, {} peers updated, {} sessions preserved",
             self.path.display(),
             self.added_peers,
@@ -803,13 +802,14 @@ impl ReloadReport {
             self.updated_peers,
             self.preserved_peers,
         );
-        if self.restart_required.is_empty() {
-            return summary;
+        if !self.restart_required.is_empty() {
+            let changed = self.restart_required.join(", ");
+            summary += &format!("; {changed} changed (restart required)");
         }
-        format!(
-            "{summary}; {} changed (restart required)",
-            self.restart_required.join(", ")
-        )
+        if let Some(w) = &self.warning {
+            summary += &format!("\nwarning: {w}");
+        }
+        summary
     }
 }
 
@@ -1065,7 +1065,6 @@ impl PeerManager {
             ctrl_allow_exit: false,
             ctrl_route_sync: None,
             withheld_routes: Default::default(),
-            wide_in_total: Vec::new(),
             mesh_prefix_route: false,
             ctrl_accept_v4: Vec::new(),
             ctrl_accept_v6: Vec::new(),
@@ -2488,20 +2487,23 @@ impl PeerManager {
     /// What the operator should know about routes that are in, for `yipctl
     /// status`.
     pub fn route_warnings(&self) -> Vec<String> {
-        self.wide_in_total
-            .iter()
-            .map(|&v4| crate::ctrl_routes::wide_in_total_warning(v4))
+        let left = self.ctrl_route_sync.iter().map(|rs| rs.leftover());
+        left.filter(|l| !l.is_empty())
+            .map(|l| crate::ctrl_routes::leftover_warning(&l, &self.device_name))
             .collect()
     }
 
     /// Wanted routes that are not in the kernel, and why, for `yipctl
     /// status`.
     pub fn routes_not_installed(&self) -> Vec<crate::control::RouteNotInstalled> {
-        let withheld = self
-            .withheld_routes
-            .iter()
-            .map(|r| (r.to_string(), crate::ctrl_routes::FULL_TUNNEL.to_string()));
-        let refused = self.ctrl_route_sync.iter().flat_map(|rs| rs.refused());
+        let sync = self.ctrl_route_sync.as_ref();
+        let withheld = crate::ctrl_routes::smallest_first(&self.withheld_routes)
+            .into_iter()
+            .map(|r| {
+                let why = sync.map_or(crate::ctrl_routes::FULL_TUNNEL, |rs| rs.why_withheld(&r));
+                (r.to_string(), why.to_string())
+            });
+        let refused = sync.into_iter().flat_map(|rs| rs.refused());
         withheld
             .chain(refused)
             .map(|(route, reason)| crate::control::RouteNotInstalled { route, reason })
@@ -2874,10 +2876,10 @@ impl PeerManager {
 
     /// Works out every route this node wants in the kernel, from its config,
     /// the controller and a reload alike, and hands them to the route thread
-    /// if anything changed. A peer's routes that add up to a full tunnel are
-    /// withheld; `allowed_ips` still decides what that peer may send.
-    fn sync_kernel_routes(&mut self) {
-        use crate::ctrl_routes::{withhold, Route, FULL_TUNNEL};
+    /// if anything changed. Routes that add up to a full tunnel, of whichever
+    /// peers, are withheld; `allowed_ips` still decides what a peer may send.
+    pub(crate) fn sync_kernel_routes(&mut self) {
+        use crate::ctrl_routes::{withhold, Route};
         use std::collections::BTreeSet;
         if self.shard_id != 0 {
             return;
@@ -2891,57 +2893,28 @@ impl PeerManager {
             desired.insert(mesh_v6);
         }
         for p in &self.peers {
-            if p.is_static || self.ctrl_peers.contains(&p.pubkey) {
+            // Without the prefix route every peer needs its own, one added by
+            // `yipctl add-peer` too.
+            if p.is_static || self.ctrl_peers.contains(&p.pubkey) || !self.mesh_prefix_route {
                 desired.insert(Route::v6(p.addr, 128));
             }
         }
-        // One list per peer, family and source, so that nothing the controller
-        // sends can take out a configured route.
-        let v4 = [&self.ctrl_routes_v4, &self.static_allowed_v4];
-        let v4 = v4
-            .into_iter()
-            .flat_map(HashMap::values)
-            .map(|l| l.iter().map(|&(ip, p)| Route::v4(ip, p)).collect());
-        let v6 = [&self.ctrl_routes_v6, &self.static_allowed_v6];
-        let v6 = v6
-            .into_iter()
-            .flat_map(HashMap::values)
-            .map(|l| l.iter().map(|&(ip, p)| Route::v6(ip, p)).collect());
-        let mesh: Vec<Route> = self
-            .local_ipv4
-            .map(|(ip, p)| Route::v4(ip, p))
-            .into_iter()
-            .collect();
-        let mut peer_routes = [BTreeSet::new(), BTreeSet::new()];
-        let mut withheld = BTreeSet::new();
-        for list in v4.chain(v6) {
-            let list: BTreeSet<Route> = list;
-            let out = withhold(&list, &mesh);
-            for r in list.difference(&out) {
-                peer_routes[usize::from(matches!(r, Route::V4(..)))].insert(*r);
-            }
-            withheld.extend(out);
-        }
-        let wide: Vec<bool> = [true, false]
-            .into_iter()
-            .filter(|&v4| !withhold(&peer_routes[usize::from(v4)], &mesh).is_empty())
-            .collect();
-        for &v4 in wide.iter().filter(|f| !self.wide_in_total.contains(f)) {
-            eprintln!(
-                "yipd: warning: {}",
-                crate::ctrl_routes::wide_in_total_warning(v4)
-            );
-        }
-        self.wide_in_total = wide;
-        desired.extend(peer_routes.into_iter().flatten());
+        let routes = |v4: &HashMap<_, Vec<(Ipv4Addr, u8)>>,
+                      v6: &HashMap<_, Vec<(Ipv6Addr, u8)>>| {
+            let v4 = v4.values().flatten().map(|&(ip, p)| Route::v4(ip, p));
+            let v6 = v6.values().flatten().map(|&(ip, p)| Route::v6(ip, p));
+            v4.chain(v6).collect::<BTreeSet<Route>>()
+        };
+        let configured = routes(&self.static_allowed_v4, &self.static_allowed_v6);
+        let offered = routes(&self.ctrl_routes_v4, &self.ctrl_routes_v6);
+        let mesh_v4 = self.local_ipv4.map(|(ip, p)| Route::v4(ip, p));
+        let withheld = withhold(&configured, &offered, mesh_v4);
+        desired.extend(configured.union(&offered).filter(|r| !withheld.contains(r)));
         if withheld != self.withheld_routes {
-            if !withheld.is_empty() {
-                eprintln!(
-                    "yipd: warning: not routed: {}: {FULL_TUNNEL}",
-                    crate::ctrl_routes::list(&withheld)
-                );
-            }
             self.withheld_routes = withheld;
+            if let Some(w) = self.withheld_warning() {
+                eprintln!("yipd: warning: {w}");
+            }
         }
         if desired == self.ctrl_desired_routes {
             return;
@@ -2955,6 +2928,13 @@ impl PeerManager {
         {
             self.ctrl_desired_routes = desired;
         }
+    }
+
+    /// The withheld routes and why, for the log and the reply to a reload.
+    fn withheld_warning(&self) -> Option<String> {
+        use crate::ctrl_routes::{list, FULL_TUNNEL};
+        let l = &self.withheld_routes;
+        (!l.is_empty()).then(|| format!("not routed: {}: {FULL_TUNNEL}", list(l)))
     }
 
     /// The renewal state for `yipd cert status`: whether one is running
@@ -3802,6 +3782,7 @@ impl PeerManager {
             updated_peers,
             preserved_peers,
             restart_required,
+            warning: self.withheld_warning(),
         })
     }
 

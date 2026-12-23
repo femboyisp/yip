@@ -812,6 +812,17 @@ pub(crate) fn should_install_mesh_prefix(config: &Config) -> bool {
     config.cert.is_some() || config.rendezvous.is_some() || config.roots.is_some()
 }
 
+/// The prefix length `ip addr add` gets for an IPv4 mesh address. The kernel
+/// routes the whole prefix to the device, which for a very short one would be
+/// a full tunnel by another way (#573): only the address itself then.
+fn mesh_v4_prefix(prefix: u8) -> u8 {
+    if prefix < 8 {
+        32
+    } else {
+        prefix
+    }
+}
+
 /// Best-effort: assign this node's mesh addresses to `device` with `ip`. The
 /// routes are [`crate::peer_manager::PeerManager::start_route_sync`]'s.
 pub(crate) fn assign_mesh_addresses(
@@ -819,7 +830,16 @@ pub(crate) fn assign_mesh_addresses(
     v6: std::net::Ipv6Addr,
     v4: Option<(std::net::Ipv4Addr, u8)>,
 ) {
-    let v4 = v4.map(|(ip, prefix)| ("-4", format!("{ip}/{prefix}")));
+    let v4 = v4.map(|(ip, prefix)| {
+        let len = mesh_v4_prefix(prefix);
+        if len != prefix {
+            eprintln!(
+                "yipd: warning: mesh address {ip}/{prefix} assigned as {ip}/{len}: \
+                 a route for a /{prefix} would be much of a full tunnel, which is not supported yet"
+            );
+        }
+        ("-4", format!("{ip}/{len}"))
+    });
     for (family, addr) in [("-6", format!("{v6}/128"))].into_iter().chain(v4) {
         match Command::new("ip")
             .args([family, "addr", "add", &addr, "dev", device])
@@ -858,6 +878,12 @@ mod tests {
              listen=127.0.0.1:51821\ndevice=yip0\n{lines}"
         ))
         .expect("valid config")
+    }
+
+    #[test]
+    fn a_very_short_mesh_prefix_is_not_assigned() {
+        let got = [0, 1, 7, 8, 16, 32].map(mesh_v4_prefix);
+        assert_eq!(got, [32, 32, 32, 8, 16, 32]);
     }
 
     #[test]
