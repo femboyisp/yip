@@ -33,6 +33,8 @@ const MAX_BODY_BYTES: usize = 1024 * 1024;
 const MAX_CONCURRENT_CONNECTIONS: usize = 4096;
 /// Read timeout for non-streaming HTTP requests.
 const REQUEST_READ_TIMEOUT: Duration = Duration::from_secs(15);
+/// How long shutdown waits for in-flight requests before dropping them.
+const SHUTDOWN_DRAIN_TIMEOUT: Duration = Duration::from_secs(5);
 /// Periodic keepalive interval on open `/sync` NDJSON streams.
 const SYNC_KEEPALIVE_INTERVAL: Duration = Duration::from_secs(25);
 
@@ -261,13 +263,16 @@ pub fn effective_endpoint(
         .map(|p| SocketAddr::new(observed, p).to_string())
 }
 
-/// Runs the `yip-ctrl` HTTP/1.1 server until `shutdown` fires.
+/// Runs the `yip-ctrl` HTTP/1.1 server until `shutdown` fires, then gives
+/// in-flight connections up to [`SHUTDOWN_DRAIN_TIMEOUT`] to finish (they
+/// see `shutdown` too, so streaming ones end at once) and drops the rest.
 pub async fn serve_http(
     listener: TcpListener,
     state: CtrlServerState,
     mut shutdown: watch::Receiver<bool>,
 ) -> std::io::Result<()> {
     let conn_limit = Arc::new(Semaphore::new(MAX_CONCURRENT_CONNECTIONS));
+    let mut conns = tokio::task::JoinSet::new();
     loop {
         tokio::select! {
             _ = shutdown.changed() => {
@@ -275,6 +280,8 @@ pub async fn serve_http(
                     break;
                 }
             }
+            // Reap finished connections so the set stays small.
+            Some(_) = conns.join_next(), if !conns.is_empty() => {}
             accepted = listener.accept() => {
                 let (stream, peer) = match accepted {
                     Ok(pair) => pair,
@@ -293,13 +300,26 @@ pub async fn serve_http(
                 let _ = stream.set_nodelay(true);
                 let st = state.clone();
                 let sd = shutdown.clone();
-                tokio::spawn(async move {
+                conns.spawn(async move {
                     let _permit = permit;
                     let _ = handle_connection(stream, peer, st, sd).await;
                 });
             }
         }
     }
+    drop(listener);
+    let drained = tokio::time::timeout(SHUTDOWN_DRAIN_TIMEOUT, async {
+        while conns.join_next().await.is_some() {}
+    })
+    .await;
+    if drained.is_err() {
+        eprintln!(
+            "yip-ctrl: {} connection(s) still open after {}s; closing them",
+            conns.len(),
+            SHUTDOWN_DRAIN_TIMEOUT.as_secs()
+        );
+    }
+    conns.shutdown().await;
     Ok(())
 }
 

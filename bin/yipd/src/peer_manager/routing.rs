@@ -623,13 +623,14 @@ impl PeerManager {
         src: SocketAddr,
         epoch: u64,
         counter: u64,
+        phase: bool,
         class: yip_transport::FlowClass,
         plaintext: &[u8],
         now_ms: u64,
     ) -> DispatchOut<'_> {
         self.dispatch_opened(idx, src, |epochs, tun_buf| {
             epochs.inbound_preopened_single_symbol_into(
-                epoch, counter, class, plaintext, now_ms, tun_buf,
+                epoch, counter, phase, class, plaintext, now_ms, tun_buf,
             )
         })
     }

@@ -80,6 +80,34 @@ pub(crate) fn is_source_symbol(payload_id: [u8; 4], data_len: usize, object_size
     payload_id[1..3] == [0, 0] && usize::try_from(object_size).is_ok_and(|s| s == data_len)
 }
 
+/// Whether a repair whose newest member is `newest` is recent enough to
+/// wake the receive ring: within [`RING_CAP`] objects (of `stride` counters)
+/// of `latest`, the newest counter received. A repair captured and replayed
+/// later is not.
+pub(crate) fn repair_is_recent(newest: u64, latest: u64, stride: u64) -> bool {
+    newest.saturating_add(RING_CAP as u64 * stride) >= latest
+}
+
+/// Whether `phase` is the phase of receive key `step`: plaintext opened
+/// under it can be sealed again with the current key.
+pub(crate) fn is_current_phase(phase: bool, step: u64) -> bool {
+    phase == (step & 1 == 1)
+}
+
+/// Whether an RS repair symbol of `data_len` bytes for an object of
+/// `object_size` bytes is a copy of a one-symbol object: only then is the
+/// symbol as long as the object.
+pub(crate) fn is_one_symbol_copy(data_len: usize, object_size: u32) -> bool {
+    usize::try_from(object_size).is_ok_and(|s| s > 0 && data_len >= s)
+}
+
+/// Whether a copy of a packet the peer reports lost answers the report:
+/// one is `pending` on the copy line and cannot go out as an RLNC repair
+/// (`may_code`), which would not promise the packet.
+pub(crate) fn pending_copy_answers_nack(pending: bool, may_code: bool) -> bool {
+    pending && !may_code
+}
+
 /// Whether a loss report with `missing` entries wakes the receive ring: the
 /// peer will send repairs for those losses, if RLNC is `negotiated`.
 pub(crate) fn report_wakes_ring(missing: usize, negotiated: bool) -> bool {
@@ -119,6 +147,8 @@ pub(crate) struct Entry {
     pub sealed: bool,
     /// The key step it was received under, for a receiver's reseal.
     pub step: u64,
+    /// Sender: whether it is owed a copy of its own.
+    pub copied: bool,
 }
 
 impl Entry {
@@ -148,7 +178,8 @@ impl SourceRing {
         now_ms < self.active_until_ms
     }
 
-    /// Keep an object, dropping the oldest past [`RING_CAP`].
+    /// Keep an object, dropping the oldest past [`RING_CAP`]: the new
+    /// entry, or `None` if one was already kept for `counter`.
     pub fn keep(
         &mut self,
         counter: u64,
@@ -157,9 +188,9 @@ impl SourceRing {
         bytes: &[u8],
         sealed: bool,
         step: u64,
-    ) {
+    ) -> Option<&mut Entry> {
         if self.map.contains_key(&counter) {
-            return;
+            return None;
         }
         while self.order.len() >= RING_CAP {
             let Some(old) = self.order.pop_front() else {
@@ -172,17 +203,15 @@ impl SourceRing {
         let mut buf = self.pool.pop().unwrap_or_default();
         buf.clear();
         buf.extend_from_slice(bytes);
-        self.map.insert(
-            counter,
-            Entry {
-                phase,
-                class,
-                bytes: buf,
-                sealed,
-                step,
-            },
-        );
         self.order.push_back(counter);
+        Some(self.map.entry(counter).or_insert(Entry {
+            phase,
+            class,
+            bytes: buf,
+            sealed,
+            step,
+            copied: false,
+        }))
     }
 
     /// The object kept for `counter`.
@@ -319,6 +348,16 @@ mod tests {
         assert!(fits_one_symbol(MAX_CODED_LEN, 4000));
         assert!(!fits_one_symbol(MAX_CODED_LEN + 1, 4000));
         assert!(!worth_coding(1) && worth_coding(2));
+        assert!(is_current_phase(false, 4) && is_current_phase(true, 5));
+        assert!(pending_copy_answers_nack(true, false));
+        assert!(!pending_copy_answers_nack(true, true) && !pending_copy_answers_nack(false, false));
+        assert!(is_one_symbol_copy(300, 300) && is_one_symbol_copy(301, 300));
+        assert!(!is_one_symbol_copy(299, 300) && !is_one_symbol_copy(0, 0));
+        let span = RING_CAP as u64 * 2;
+        assert!(repair_is_recent(1_000, 1_000 + span, 2));
+        assert!(!repair_is_recent(1_000, 1_000 + span + 1, 2));
+        assert!(repair_is_recent(u64::MAX - 1, u64::MAX, 2));
+        assert!(!is_current_phase(true, 4) && !is_current_phase(false, 5));
         assert_eq!((next_seed(0), next_seed(5), next_seed(0x0fff)), (1, 6, 0));
         assert_eq!(with_phase(5, false), 5);
         assert_eq!(with_phase(5, true), 5 | (1 << 63));

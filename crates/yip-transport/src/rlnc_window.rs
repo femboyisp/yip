@@ -387,7 +387,8 @@ impl WindowDecoder {
         Self::default()
     }
 
-    /// Members recovered since this decoder started.
+    /// Members solved since this decoder started, before the caller opens
+    /// them (`Transport::note_rlnc_recovered` counts those that open).
     #[must_use]
     pub fn recovered_total(&self) -> u64 {
         self.recovered_total

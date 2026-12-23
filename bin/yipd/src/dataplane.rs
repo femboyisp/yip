@@ -662,6 +662,8 @@ pub struct DataPlane {
     rlnc_seed: u16,
     /// Scratch for coding an RLNC repair.
     rlnc_scratch: Vec<u8>,
+    /// The ciphertext a one-symbol copy delivered, for the receive ring.
+    rlnc_copy_ct: Vec<u8>,
     /// See [`FallbackCipher`].
     fallback_cipher: FallbackCipher,
     /// Counter of a control packet opened here that other shards need.
@@ -841,7 +843,9 @@ fn rlnc_keep_into(
         return;
     }
     let class_idx = wire_glue::class_to_flags(class) & 0x03;
-    ring.keep(counter, phase, class_idx, bytes, sealed, 0);
+    if let Some(e) = ring.keep(counter, phase, class_idx, bytes, sealed, 0) {
+        e.copied = owed > 0;
+    }
 }
 
 #[expect(
@@ -1162,6 +1166,7 @@ impl DataPlane {
             rlnc_rx: SourceRing::default(),
             rlnc_seed: 0,
             rlnc_scratch: Vec::new(),
+            rlnc_copy_ct: Vec::new(),
             fallback_cipher: None,
             opened_control: None,
             created_ms: None,
@@ -2023,7 +2028,8 @@ impl DataPlane {
     /// Only packets no longer than this one are members, so the repair, as
     /// long as its longest member, costs the bytes of the copy it replaces: a
     /// small packet is never padded up to a full-size one. Longer packets are
-    /// covered by their own repairs, whose windows take this one in.
+    /// covered by their own repairs, whose windows take this one in. Every
+    /// member must be owed a copy of its own, else the copy stays a copy.
     fn emit_rlnc_repair(&mut self, counter: u64, now_ms: u64) -> bool {
         use yip_transport::rlnc_window::{
             encode_repair, plan_window, source_meta, RepairHeader, MAX_WINDOW,
@@ -2045,7 +2051,16 @@ impl DataPlane {
         let (newest, mask, n) = plan_window(counter, stride, &mut members, |c| {
             ring.get(c).is_some_and(|e| e.ct_len() <= limit)
         });
-        if !rlnc_glue::worth_coding(n) {
+        // One repair does not recover two losses: it stands in for a copy
+        // only where every member is owed a repair of its own. Where some
+        // are not (copies below one per packet, as an ARQ class spends them,
+        // or fewer than the losses), the packet keeps its plain copy, which
+        // recovers it alone.
+        if !rlnc_glue::worth_coding(n)
+            || !members[..n]
+                .iter()
+                .all(|&m| ring.get(m).is_some_and(|e| e.copied))
+        {
             return false;
         }
         let seed = self.rlnc_seed;
@@ -2475,10 +2490,12 @@ impl DataPlane {
     }
 
     /// Deliver a single-symbol (`K == 1`) data packet that was already
-    /// deframed and AEAD-opened on a pipeline worker thread.
+    /// deframed and AEAD-opened on a pipeline worker thread, under receive
+    /// key `phase`.
     pub fn on_preopened_single_symbol<'a>(
         &'a mut self,
         counter: u64,
+        phase: bool,
         class: FlowClass,
         plaintext: &'a [u8],
         now_ms: u64,
@@ -2491,10 +2508,11 @@ impl DataPlane {
         self.record_open(&Opened::Current);
         self.detector.on_seen(counter, now_ms);
         self.detector.on_delivered(counter);
-        // The worker opened it under the current receive phase; kept as
-        // plaintext for RLNC, sealed again if a repair needs it (#570).
-        let phase = self.session.recv_step() & 1 == 1;
-        if self.rlnc_on_source(counter, phase, class, plaintext, false, now_ms) {
+        // Kept as plaintext for RLNC, sealed again if a repair needs it
+        // (#570); only under the current receive step's key, so not if the
+        // keys stepped since the worker opened it.
+        let current = rlnc_glue::is_current_phase(phase, self.session.recv_step());
+        if current && self.rlnc_on_source(counter, phase, class, plaintext, false, now_ms) {
             self.tun_drained_count = 0;
             self.append_delivered(plaintext, now_ms);
             self.deliver_rlnc_recovered(now_ms);
@@ -2542,7 +2560,6 @@ impl DataPlane {
                 .fetch_add(1, Ordering::Relaxed);
             return Outcome::None;
         };
-        self.rlnc_rx.mark_active(now_ms);
         // Seal again the members kept as plaintext (the pipeline's), once.
         let mut members = [0u64; MAX_WINDOW];
         let n = header.members(&mut members);
@@ -2583,6 +2600,17 @@ impl DataPlane {
                 None => Member::Unusable,
             },
         );
+        // The peer is sending repairs: keep what arrives, so the next ones
+        // can be used. Not for a malformed repair, nor an old one replayed.
+        if !matches!(outcome, RepairOutcome::Malformed)
+            && rlnc_glue::repair_is_recent(
+                newest,
+                self.session.replay_latest(),
+                u64::from(header.stride()),
+            )
+        {
+            self.rlnc_rx.mark_active(now_ms);
+        }
         if matches!(outcome, RepairOutcome::Recovered(_)) {
             // If none opens, nothing is drained: `Outcome::None`.
             self.tun_drained_count = 0;
@@ -2643,11 +2671,18 @@ impl DataPlane {
             // meanwhile is not delivered twice.
             let opened = self
                 .session
-                .open_phased_into(r.counter, r.phase, &r.data, allow_next, &mut pt)
-                .is_ok();
-            if opened {
+                .open_phased_into(r.counter, r.phase, &r.data, allow_next, &mut pt);
+            if let Err(yip_crypto::CryptoError::Decrypt) = opened {
+                // A solved member that does not open: a corrupt equation.
+                self.counters
+                    .ingress_open_errors
+                    .fetch_add(1, Ordering::Relaxed);
+            }
+            if opened.is_ok() {
+                self.transport.note_rlnc_recovered();
                 self.record_open(&Opened::Current);
-                self.detector.on_seen(r.counter, now_ms);
+                // A repaired loss, never reordering, however late (#522).
+                self.detector.on_seen_repair(r.counter, now_ms);
                 self.detector.on_delivered(r.counter);
                 if self.rlnc_rx.is_active(now_ms) {
                     self.rlnc_rx
@@ -2870,6 +2905,12 @@ impl DataPlane {
                     self.detector.on_seen(counter, now_ms);
                 }
 
+                // A copy of a one-symbol object that decodes delivers its
+                // packet: kept for RLNC like the packet itself (#570).
+                let copy_for_rlnc = sym.is_repair()
+                    && rlnc_glue::is_one_symbol_copy(sym.data.len(), sym.object_size)
+                    && self.rlnc_negotiated();
+
                 // Feed the symbol to the FEC reassembler; continue until an object decodes.
                 let ciphertext = match self
                     .transport
@@ -2891,6 +2932,10 @@ impl DataPlane {
 
                 // The object decoded: tell the detector it was delivered.
                 self.detector.on_delivered(counter);
+                if copy_for_rlnc {
+                    self.rlnc_copy_ct.clear();
+                    self.rlnc_copy_ct.extend_from_slice(ciphertext);
+                }
 
                 // Open the AEAD ciphertext directly into inner_scratch.
                 self.inner_scratch.clear();
@@ -2934,7 +2979,17 @@ impl DataPlane {
                 // symbol is the object's ciphertext: a copy is coded.
                 let source =
                     rlnc_glue::is_source_symbol(sym.payload_id, sym.data.len(), sym.object_size);
-                if source && self.rlnc_on_source(counter, phase, class, &sym.data, true, now_ms) {
+                let recovered = if source {
+                    self.rlnc_on_source(counter, phase, class, &sym.data, true, now_ms)
+                } else if copy_for_rlnc {
+                    let ct = std::mem::take(&mut self.rlnc_copy_ct);
+                    let r = self.rlnc_on_source(counter, phase, class, &ct, true, now_ms);
+                    self.rlnc_copy_ct = ct;
+                    r
+                } else {
+                    false
+                };
+                if recovered {
                     let pt = std::mem::take(&mut self.inner_scratch);
                     self.tun_drained_count = 0;
                     self.append_delivered(&pt, now_ms);
@@ -3236,6 +3291,9 @@ impl DataPlane {
                 // Copies already due go now, so only those still ahead of
                 // their time hold a NACK back.
                 self.release_copies(now_ms);
+                // A copy that may go out as an RLNC repair does not promise
+                // its own packet: it holds no NACK back (#570).
+                let rlnc_copies = self.rlnc_send_ok(now_ms);
 
                 for &missing_counter in &report.missing {
                     if self
@@ -3245,7 +3303,10 @@ impl DataPlane {
                         continue;
                     }
                     // A copy still on the line is about to answer this NACK.
-                    if self.copy_line.is_pending(missing_counter) {
+                    if rlnc_glue::pending_copy_answers_nack(
+                        self.copy_line.is_pending(missing_counter),
+                        rlnc_copies && self.rlnc_tx.get(missing_counter).is_some(),
+                    ) {
                         continue;
                     }
                     let Some((ct_len_raw, cls, oid, is_plaintext)) = self
@@ -5613,6 +5674,41 @@ mod tests {
             a.transport.retransmit_symbols(),
             5,
             "1 + 1 copy, then 1 + 2 copies"
+        );
+    }
+
+    /// #570: a copy on the line holds a NACK back only if it goes out as a
+    /// plain copy; one that may go out as an RLNC repair does not promise
+    /// its packet, so the NACK is answered.
+    #[test]
+    fn a_pending_copy_that_may_go_out_as_rlnc_holds_no_nack_back() {
+        let (mut a, mut b) = dataplane_pair(TunnelMode::L3Tun, false);
+        stock_retx(&mut a, 1, 0);
+        let _ = a.copy_line.schedule(0, 1, false, 0);
+        assert!(a.copy_line.is_pending(0));
+        assert_eq!(
+            feed_report(&mut a, &mut b, 0, vec![0], 0),
+            0,
+            "RS: the copy answers"
+        );
+        // RLNC in use, but the packet is not kept: still a plain copy.
+        a.rlnc_offered = true;
+        a.caps.rlnc = true;
+        assert_eq!(feed_report(&mut a, &mut b, 0, vec![0], 0), 0, "not kept");
+        a.rlnc_tx.mark_active(0);
+        let _ = a.rlnc_tx.keep(0, false, 1, &[0xA5; 1000], true, 0);
+        a.caps.rlnc = false;
+        assert_eq!(
+            feed_report(&mut a, &mut b, 0, vec![0], 0),
+            0,
+            "peer without RLNC"
+        );
+        a.caps.rlnc = true;
+        assert!(a.copy_line.is_pending(0));
+        assert_eq!(
+            feed_report(&mut a, &mut b, 0, vec![0], 0),
+            1,
+            "RLNC: answered"
         );
     }
 
@@ -8448,7 +8544,7 @@ mod tests {
         // First delivery of counter 7 succeeds.
         assert!(
             !matches!(
-                b.on_preopened_single_symbol(7, FlowClass::Default, &payload, CREATED + 1),
+                b.on_preopened_single_symbol(7, false, FlowClass::Default, &payload, CREATED + 1),
                 Outcome::None
             ),
             "first delivery of preopened counter 7 must succeed"
@@ -8456,7 +8552,7 @@ mod tests {
         // Replaying counter 7 must be rejected by the committed replay window.
         assert!(
             matches!(
-                b.on_preopened_single_symbol(7, FlowClass::Default, &payload, CREATED + 2),
+                b.on_preopened_single_symbol(7, false, FlowClass::Default, &payload, CREATED + 2),
                 Outcome::None
             ),
             "replayed preopened counter 7 must be rejected"
@@ -8750,7 +8846,7 @@ mod tests {
 
         // check_replay returns true before commit and false after commit.
         assert!(a.check_replay(42));
-        let _ = a.on_preopened_single_symbol(42, FlowClass::Default, b"hello", CREATED + 10);
+        let _ = a.on_preopened_single_symbol(42, false, FlowClass::Default, b"hello", CREATED + 10);
         assert!(!a.check_replay(42));
     }
 
@@ -8898,14 +8994,14 @@ mod tests {
         const CREATED: u64 = 1_000;
         let (_a, mut b) = ratcheting_pair(CREATED);
         // Create a gap (counter 0 seen, counter 2 seen -> counter 1 missing) and advance past hold.
-        let _ = b.on_preopened_single_symbol(0, FlowClass::Realtime, b"p0", CREATED);
-        let _ = b.on_preopened_single_symbol(2, FlowClass::Realtime, b"p2", CREATED + 1);
+        let _ = b.on_preopened_single_symbol(0, false, FlowClass::Realtime, b"p0", CREATED);
+        let _ = b.on_preopened_single_symbol(2, false, FlowClass::Realtime, b"p2", CREATED + 1);
         let later = CREATED + 5_000;
         assert!(b.detector.has_expired_pending(later));
         // Realtime packet must NOT trigger gap feedback (kills == -> != on FlowClass::Bulk at 1836).
         assert!(
             matches!(
-                b.on_preopened_single_symbol(3, FlowClass::Realtime, b"p3", later),
+                b.on_preopened_single_symbol(3, false, FlowClass::Realtime, b"p3", later),
                 Outcome::TunWrite(_)
             ),
             "Realtime must not emit gap feedback"
@@ -8913,7 +9009,7 @@ mod tests {
         // Bulk packet MUST trigger gap feedback.
         assert!(
             matches!(
-                b.on_preopened_single_symbol(4, FlowClass::Bulk, b"p4", later + 100),
+                b.on_preopened_single_symbol(4, false, FlowClass::Bulk, b"p4", later + 100),
                 Outcome::TunWriteThenSend(_, _)
             ),
             "Bulk must emit gap feedback when pending gap expired"
@@ -8942,7 +9038,7 @@ mod tests {
 
         // 1. In-order initial segment -> fast-path single_is_inner Outcome::TunWrite.
         let seg1 = mk_tcp(100, 0x11, 20);
-        match b.on_preopened_single_symbol(0, FlowClass::Bulk, &seg1, CREATED) {
+        match b.on_preopened_single_symbol(0, false, FlowClass::Bulk, &seg1, CREATED) {
             Outcome::TunWrite(out) => {
                 assert!(std::ptr::eq(out, seg1.as_slice()));
                 assert_eq!(out, seg1.as_slice());
@@ -8953,13 +9049,13 @@ mod tests {
         // 2. Out-of-order segment (gap at 120..140) -> held, Outcome::None.
         let seg3 = mk_tcp(140, 0x33, 30);
         assert!(matches!(
-            b.on_preopened_single_symbol(2, FlowClass::Bulk, &seg3, CREATED + 1),
+            b.on_preopened_single_symbol(2, false, FlowClass::Bulk, &seg3, CREATED + 1),
             Outcome::None
         ));
 
         // 3. Gap-filling segment (different length from seg3) -> drains [seg2, seg3].
         let seg2 = mk_tcp(120, 0x22, 20);
-        match b.on_preopened_single_symbol(1, FlowClass::Bulk, &seg2, CREATED + 2) {
+        match b.on_preopened_single_symbol(1, false, FlowClass::Bulk, &seg2, CREATED + 2) {
             Outcome::TunWriteBatch(batch) | Outcome::TunWriteBatchThenSend(batch, _) => {
                 assert_eq!(batch.len(), 2);
                 assert_eq!(batch[0], seg2);
@@ -8972,11 +9068,17 @@ mod tests {
         //    ensures `emit(held)` does not alias `inner` when ptr != inner.
         let held = mk_tcp(190, 0x44, 20); // gap at 170..190
         assert!(matches!(
-            b.on_preopened_single_symbol(4, FlowClass::Bulk, &held, CREATED + 10),
+            b.on_preopened_single_symbol(4, false, FlowClass::Bulk, &held, CREATED + 10),
             Outcome::None
         ));
         let later_same_len = mk_tcp(210, 0x55, 20); // arrives past reorder hold deadline
-        match b.on_preopened_single_symbol(5, FlowClass::Bulk, &later_same_len, CREATED + 5_000) {
+        match b.on_preopened_single_symbol(
+            5,
+            false,
+            FlowClass::Bulk,
+            &later_same_len,
+            CREATED + 5_000,
+        ) {
             Outcome::TunWriteBatch(batch) | Outcome::TunWriteBatchThenSend(batch, _) => {
                 assert_eq!(batch.len(), 2);
                 assert_eq!(batch[0], held);

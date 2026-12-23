@@ -635,6 +635,7 @@ Parameters governing userspace Galois Field $GF(2^8)$ Cauchy Reed-Solomon erasur
 | `arq_timeout_ms` | Integer | `30` | `5` to `500` ms | Selective retransmission timeout before unrecoverable erasure blocks request retransmission. |
 | `fec_preset` | String | `adaptive` | `off`, `low`, `adaptive`, `hostile`, `custom` | `adaptive` follows measured loss down to zero parity on a clean link. `low` (5%) and `hostile` (30%) pin that much parity as a floor. |
 | `fec_redundancy` | Integer | *(from preset)* | `0` to `100` (%) | Parity floor, always sent regardless of measured loss. Leave unset for fully adaptive behaviour. |
+| `fec_codec` | String | `rs` | `rs`, `rlnc` | How copies of one-symbol packets are coded. `rlnc` offers RLNC repairs to each peer; with a peer that offers them too, a copy goes out as one repair over its packet and up to 15 later packets no longer than it, in the same bytes, but only where each of those packets is owed a copy of its own (otherwise the plain copy is sent). A peer with `rs`, or an older yipd, gets plain copies. Read at start: a reload reports a change as needing a restart. |
 
 ---
 

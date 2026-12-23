@@ -181,6 +181,9 @@ pub struct Transport {
     fec_codec: FecCodec,
     /// RLNC repairs sent in place of copies, for [`Self::total_symbols_tx`].
     rlnc_repairs_built: u64,
+    /// Members of RLNC repairs recovered and opened, for
+    /// [`Self::fec_recovered_count`].
+    rlnc_recovered: u64,
     /// Receiver side of RLNC: repairs waiting for the members they lack.
     rlnc_rx: rlnc_window::WindowDecoder,
 }
@@ -219,6 +222,7 @@ impl Transport {
             copies_built: 0,
             fec_codec: FecCodec::Rs,
             rlnc_repairs_built: 0,
+            rlnc_recovered: 0,
             rlnc_rx: rlnc_window::WindowDecoder::new(),
         }
     }
@@ -239,6 +243,12 @@ impl Transport {
     /// Count one RLNC repair sent in place of a copy.
     pub fn note_rlnc_repair(&mut self) {
         self.rlnc_repairs_built = self.rlnc_repairs_built.saturating_add(1);
+    }
+
+    /// Count one RLNC member recovered: solved by the decoder, then opened
+    /// under the AEAD by the caller.
+    pub fn note_rlnc_recovered(&mut self) {
+        self.rlnc_recovered = self.rlnc_recovered.saturating_add(1);
     }
 
     /// RLNC repairs sent since this transport started.
@@ -664,6 +674,7 @@ impl Transport {
         self.retransmit_symbols = old.retransmit_symbols;
         self.copies_built = old.copies_built;
         self.rlnc_repairs_built = old.rlnc_repairs_built;
+        self.rlnc_recovered = old.rlnc_recovered;
     }
 
     /// Current repair ratio for the `Bulk` class controller.
@@ -723,7 +734,7 @@ impl Transport {
             .flatten()
             .map(|r| r.recovered_count())
             .sum::<u64>()
-            .saturating_add(self.rlnc_rx.recovered_total())
+            .saturating_add(self.rlnc_recovered)
     }
 
     /// Total number of objects dropped due to expiration or capacity eviction before decoding.
@@ -757,7 +768,8 @@ mod tests {
         assert_eq!(t.total_symbols_tx(), before + 2);
 
         // One repair over two members, one lost: the transport's own
-        // decoder recovers it, and the recovery counts.
+        // decoder solves it; it counts as recovered once the caller has
+        // opened it.
         let h = RepairHeader::new(2, 1, 1, 0).unwrap();
         let a = vec![0x11u8; 40];
         let b = vec![0x22u8; 60];
@@ -773,11 +785,18 @@ mod tests {
             });
         assert_eq!(out, RepairOutcome::Recovered(1));
         assert_eq!(t.rlnc_decoder().recovered_total(), 1);
+        assert_eq!(t.fec_recovered_count(), recovered_before);
+        t.note_rlnc_recovered();
         assert_eq!(t.fec_recovered_count(), recovered_before + 1);
         assert_eq!(
             t.rlnc_decoder_mut().pop_recovered().map(|r| r.data),
             Some(b)
         );
+        // Both counts carry across a rekey.
+        let mut next = Transport::new(vec![], 1200);
+        next.adopt_controllers_from(&t);
+        assert_eq!(next.rlnc_repairs_built(), 2);
+        assert_eq!(next.fec_recovered_count(), 1);
     }
 
     fn tcp_with_flags(flags: u8, payload: usize) -> Vec<u8> {
