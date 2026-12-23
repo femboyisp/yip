@@ -726,6 +726,10 @@ pub struct PeerManager {
     /// The `rendezvous_secondary` this node started with (shard 0 only): a
     /// reload that changes it is reported as needing a restart.
     configured_secondary: Option<crate::config::Rendezvous>,
+    /// Settings read only at start, which `reload` reports as needing a
+    /// restart when the file changes them (#560); `None` until
+    /// [`Self::set_start_config`] (tests that build a manager directly).
+    start_config: Option<StartConfig>,
     /// The command line's `--cert`, which `reload` applies again to the
     /// config it re-reads; `None` without the flag.
     cert_override: Option<std::path::PathBuf>,
@@ -733,7 +737,7 @@ pub struct PeerManager {
     pub fec_config: crate::control::FecConfig,
     /// Live DAITA traffic defense counters and telemetry (#182).
     pub daita_stats: DaitaStats,
-    /// Split-tunnel routing and traffic bypass engine (#184).
+    /// Split-tunnel CIDR rules and their counters (#184); blocked traffic is dropped.
     pub split_tunnel: crate::control::SplitTunnelState,
     /// eBPF XDP hardware offload and zero-copy packet telemetry state (#186).
     pub xdp_state: crate::control::XdpState,
@@ -1040,6 +1044,7 @@ impl PeerManager {
             cert_renewal: cert_renewal::CertRenewal::default(),
             cert_path: None,
             configured_secondary: None,
+            start_config: None,
             cert_override: None,
             fec_config: crate::control::FecConfig::default(),
             daita_stats: DaitaStats::default(),
@@ -1892,17 +1897,60 @@ impl PeerManager {
         let next = self
             .split_tunnel
             .with_changes(enabled, mode, cidrs, domains, apps)?;
+        // Excluding a mesh address would drop the node's own peer traffic
+        // (the same rule and wording as #562's route-based split).
+        if next.mode == crate::control::SplitMode::Exclude {
+            let mesh = mesh_ranges(self.local_ipv4);
+            for &n in &next.parsed_cidrs {
+                if let Some(&(ma, mp)) = mesh.iter().find(|&&m| prefixes_overlap(m, n)) {
+                    return Err(format!(
+                        "split tunnel {}/{} overlaps the mesh's own range {ma}/{mp}: mesh \
+                         traffic always goes through the tunnel",
+                        n.0, n.1
+                    ));
+                }
+            }
+        }
         self.apply_split_tunnel(next.config());
         self.queue_shard_config(crate::sharding::ShardMsg::SplitTunnel(next.config()));
         Ok(self.split_tunnel.config())
     }
 
     /// Whether a packet for `dst` is one the split rules keep out of the
-    /// tunnel (dropped, counted as blocked). The mesh's own addresses never
-    /// are: they only go through the tunnel, and include mode used to cut
-    /// them off (#559).
+    /// tunnel (dropped, counted as blocked). In include mode a peer's own
+    /// mesh address never is, listed or not: include mode used to cut the
+    /// node off from its peers (#559). Exclude mode cannot name one
+    /// ([`Self::set_split_tunnel_config`] refuses it).
     fn split_blocks(&self, dst: IpAddr) -> bool {
-        self.split_tunnel.should_block(dst) && !in_mesh(dst, self.local_ipv4)
+        self.split_tunnel.should_block(dst)
+            && !(self.split_tunnel.mode == crate::control::SplitMode::Include
+                && self.is_peer_mesh_addr(dst))
+    }
+
+    /// Whether `dst` is a known peer's mesh address: a peer's derived IPv6
+    /// address, or its IPv4 address in this node's mesh subnet, configured
+    /// or found in the membership directory.
+    fn is_peer_mesh_addr(&self, dst: IpAddr) -> bool {
+        match dst.to_canonical() {
+            IpAddr::V6(a) => {
+                self.by_addr.contains_key(&a)
+                    || self
+                        .membership
+                        .as_ref()
+                        .is_some_and(|m| m.resolve(&a).is_some())
+            }
+            IpAddr::V4(a) => {
+                let in_subnet = mesh_ranges(self.local_ipv4)
+                    .get(1)
+                    .is_some_and(|&net| prefixes_overlap(net, (IpAddr::V4(a), 32)));
+                in_subnet
+                    && (self.route_table_v4.lookup(a).is_some()
+                        || self
+                            .membership
+                            .as_ref()
+                            .is_some_and(|m| m.resolve_v4(&a).is_some()))
+            }
+        }
     }
 
     /// Lookup a peer index by full hex public key, short hex prefix, IPv6 address, endpoint, or index (#187, #185).
@@ -2448,6 +2496,12 @@ impl PeerManager {
     }
 
     /// Records the `rendezvous_secondary` this node started with.
+    /// Record the settings this daemon started with that a reload cannot
+    /// change (see [`StartConfig`]).
+    pub fn set_start_config(&mut self, start: StartConfig) {
+        self.start_config = Some(start);
+    }
+
     pub fn set_configured_secondary(&mut self, secondary: Option<crate::config::Rendezvous>) {
         self.configured_secondary = secondary;
     }
@@ -3702,9 +3756,30 @@ impl PeerManager {
             );
             restart_required.push("transport");
         }
-        if new_config.mtu.is_some_and(|m| m != self.mtu) {
+        // Removing `mtu=` changes it too: the device keeps what it was given.
+        let new_mtu = match &self.start_config {
+            Some(_) => Some(new_config.mtu.unwrap_or(crate::tunnel::DEFAULT_TUN_MTU)),
+            None => new_config.mtu,
+        };
+        if new_mtu.is_some_and(|m| m != self.mtu) {
             eprintln!("reload_config: mtu changed; the device keeps its MTU (restart required)");
             restart_required.push("mtu");
+        }
+        if let Some(start) = &self.start_config {
+            let changed = [
+                ("listen", new_config.listen.ip() != start.listen_ip),
+                ("shards", new_config.shards != start.shards),
+                (
+                    "rendezvous",
+                    self.shard_id == 0 && new_config.rendezvous != start.rendezvous,
+                ),
+            ];
+            for (key, _) in changed.into_iter().filter(|&(_, c)| c) {
+                eprintln!(
+                    "reload_config: {key} changed; the running one is kept (restart required)"
+                );
+                restart_required.push(key);
+            }
         }
 
         // Keep the node's own config path when another file was named: the
@@ -5914,19 +5989,55 @@ pub(crate) fn recovery_rate_pct(recovered: u64, lost: u64) -> Option<f32> {
     (total > 0).then(|| recovered as f32 / total as f32 * 100.0)
 }
 
-/// Why `peer add --transport` and `peer set-transport` are refused (#560).
-/// Whether `ip` is one of the mesh's own addresses: the self-certifying
-/// `fd00::/8` range, or this node's mesh IPv4 subnet.
-pub(crate) fn in_mesh(ip: IpAddr, local_v4: Option<(Ipv4Addr, u8)>) -> bool {
-    match ip.to_canonical() {
-        IpAddr::V6(a) => a.octets()[0] == 0xfd,
-        IpAddr::V4(a) => local_v4.is_some_and(|(net, p)| {
-            let mask = u32::MAX.checked_shl(32 - u32::from(p.min(32))).unwrap_or(0);
-            u32::from(a) & mask == u32::from(net) & mask
-        }),
+/// The mesh's own ranges: the self-certifying `fd00::/8`, and this node's
+/// mesh IPv4 subnet if it has one (masked to its prefix).
+fn mesh_ranges(local_v4: Option<(Ipv4Addr, u8)>) -> Vec<(IpAddr, u8)> {
+    let mut v = vec![(IpAddr::V6(Ipv6Addr::new(0xfd00, 0, 0, 0, 0, 0, 0, 0)), 8)];
+    if let Some((a, p)) = local_v4 {
+        let p = p.min(32);
+        let mask = u32::MAX.checked_shl(32 - u32::from(p)).unwrap_or(0);
+        v.push((IpAddr::V4(Ipv4Addr::from(u32::from(a) & mask)), p));
     }
+    v
 }
 
+/// Whether two prefixes share an address: one contains the other.
+fn prefixes_overlap((a, pa): (IpAddr, u8), (b, pb): (IpAddr, u8)) -> bool {
+    let bits = |ip: IpAddr| match ip.to_canonical() {
+        IpAddr::V4(v) => (u128::from(u32::from(v)) << 96, true),
+        IpAddr::V6(v) => (u128::from(v), false),
+    };
+    let ((x, x4), (y, y4)) = (bits(a), bits(b));
+    if x4 != y4 {
+        return false;
+    }
+    let len = |p: u8| {
+        if x4 {
+            u32::from(p.min(32))
+        } else {
+            u32::from(p.min(128))
+        }
+    };
+    let p = len(pa).min(len(pb));
+    let mask = u128::MAX.checked_shl(128 - p).unwrap_or(0);
+    x & mask == y & mask
+}
+
+/// The settings a daemon started with that `reload` cannot change: a
+/// reload that changes them keeps the running ones and lists them under
+/// restart required (#560). The listen port, device and keys are refused
+/// outright instead.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StartConfig {
+    /// The configured listen IP (`listen=`).
+    pub listen_ip: IpAddr,
+    /// `shards=` as resolved at start.
+    pub shards: usize,
+    /// The primary relay (`rendezvous=`).
+    pub rendezvous: Option<crate::config::Rendezvous>,
+}
+
+/// Why `peer add --transport` and `peer set-transport` are refused (#560).
 pub const PER_PEER_TRANSPORT_UNSUPPORTED: &str =
     "per-peer transports are not supported: every peer uses the daemon's transport \
      (transport= in the config; change it and restart yipd)";

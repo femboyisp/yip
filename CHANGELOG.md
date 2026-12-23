@@ -193,7 +193,7 @@ All notable changes to this project are documented here, following
     - Traffic the rules keep out of the tunnel is dropped. Nothing routes it out the physical interface (#562).
     - It is now counted and named that way: `split status` shows `Blocked (dropped)`, and `blocked_packets`/`blocked_bytes` in JSON replace `bypassed_*` (still read from older daemons). Prometheus has `yip_split_tunnel_blocked_{packets,bytes}_total`, no longer described as "routed directly to physical interface", and blocked packets are also counted in `dropped_packets`.
     - `split set` checks the whole result before applying anything. It refuses enabled `include` mode with no CIDRs, which would drop all traffic, whether it arrives in one request or two.
-    - The mesh's own addresses (`fd00::/8` and the node's mesh IPv4 subnet) are never blocked. Include mode used to cut the node off from its peers unless the list named them.
+    - In include mode, a known peer's mesh address (its derived IPv6 address, or its IPv4 address in the node's mesh subnet) is never blocked. Include mode used to cut the node off from its peers unless the list named them. Exclude mode refuses CIDRs that overlap `fd00::/8` or the node's mesh IPv4 subnet, since mesh traffic always goes through the tunnel (the same rule as #562).
     - `split set` is refused on TAP (`mode=l2`) nodes, where the rules read Ethernet bytes as an IP header. A `split set` with no options is refused.
     - Non-empty `--domains`/`--apps` are refused. They were stored and shown but never matched (#563). Empty lists still clear them.
   - **`daita set` (#559).**
@@ -211,8 +211,8 @@ All notable changes to this project are documented here, following
   - **FEC presets (#560).**
     - `fec set -p hostile -r 30` became `custom` silently. A preset with a percentage is now applied as asked when the percentage is the preset's own, and refused otherwise (use `-p custom`). `adaptive` takes no percentage. The `fec_preset`/`fec_redundancy` config keys follow the same rule.
     - `fec set -r 12` on the default `adaptive` preset changed nothing. A percentage given alone now means `custom` at that percentage, which pins it. `fec status` and `yipctl config` show `adaptive` (no fixed ratio) instead of its nominal 12%. A `fec set` with no options is refused.
-    - `fec set -p off` now turns FEC off. Before, loss raised the parity ratio again and up-front copies were still sent. Off is now a ceiling of zero.
-  - **`reload` (#560)** lists a changed `obf_psk`, `transport` or `mtu` under restart required. It used to ignore the first two silently, and `mtu` changed only the value `yipctl` showed. `reload --json` exits non-zero when the reload failed or was refused.
+    - `fec set -p off` now turns FEC off. Before, loss raised the parity ratio again and up-front copies were still sent, as were the two extra copies of TCP handshakes and young TCP connections on a lossy link. Off is now a ceiling of zero for all of them.
+  - **`reload` (#560)** lists a changed `obf_psk`, `transport`, `mtu` (removing it included), listen IP, `shards` or primary `rendezvous` under restart required. It used to ignore the first two silently, and `mtu` changed only the value `yipctl` showed. `reload --json` exits non-zero when the reload failed or was refused.
   - **FEC `k`/`m` (#560)** are removed. The codec sizes each block itself, so `--k`/`--m` and the `fec_data_shards`/`fec_parity_shards` config keys were echoed back but never applied. Setting them also silently switched the preset to `custom`. `fec status` no longer prints `Shards (K/M)`, and `yipctl config` no longer prints `shards=`.
   - **`peer set-transport` and `peer add --transport` (#560)** are refused, and `peer add` adds nothing. They only changed the transport label `peers` shows (#565). `set-transport` on an unknown peer is an error, `unknown peer: <key>`, instead of an acknowledgement.
   - **Display fixes (#560).**
@@ -406,7 +406,7 @@ All notable changes to this project are documented here, following
 - **Config:** `fec_k`, `fec_m`, `fec_data_shards` and `fec_parity_shards` are now config errors, so yipd will not start with them. Remove them and use `fec_redundancy`. These are now config errors too:
   - `fec_preset=low|hostile` with a different `fec_redundancy`, and `fec_preset=adaptive` with any (use `fec_preset=custom`);
   - `defense_buckets` above 1420;
-  - `defense_buckets` without a `defense_preset`.
+  - `defense_buckets` without `traffic_defense` (or with `traffic_defense=off`).
 - **FEC:** `fec_redundancy=N` alone now pins N% (`custom`); before, on the default preset it did nothing. `fec_preset=off` now sends no parity at any loss.
 - **Monitoring:**
   - Rename `yip_split_tunnel_bypassed_*_total` to `yip_split_tunnel_blocked_*_total`.

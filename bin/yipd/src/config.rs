@@ -158,12 +158,6 @@ impl PeerConfig {
     }
 }
 
-/// The traffic-defence checks a config file and `yipctl daita set` share
-/// (#559), so the control socket cannot turn on a defence the config would
-/// refuse. With `enabled`, the defence must have something to run on: the
-/// raw-UDP transport (QUIC and TLS bring their own framing) and `obf_psk`,
-/// without which no bucket padding or cover traffic is sent. The bucket,
-/// jitter, burst and cover-interval ranges hold either way.
 /// The largest useful size bucket: no tunnel datagram is larger.
 pub const MAX_DEFENSE_BUCKET: usize = 1420;
 
@@ -226,6 +220,12 @@ pub fn resolve_traffic_defense(
     Ok(base)
 }
 
+/// The traffic-defence checks a config file and `yipctl daita set` share
+/// (#559), so the control socket cannot turn on a defence the config would
+/// refuse. With `enabled`, the defence must have something to run on: the
+/// raw-UDP transport (QUIC and TLS bring their own framing) and `obf_psk`,
+/// without which no bucket padding or cover traffic is sent. The bucket,
+/// jitter, burst and cover-interval ranges hold either way.
 pub fn validate_traffic_defense(
     cfg: &TrafficDefenseConfig,
     enabled: bool,

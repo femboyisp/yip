@@ -4539,11 +4539,18 @@ fn reloadable(
     let base = format!(
         "local_private={}\nlocal_public={}\n\
          peer_public=0303030303030303030303030303030303030303030303030303030303030303\n\
-         peer_endpoint=127.0.0.1:51820\nlisten=127.0.0.1:{}\ndevice=yip0\nmtu=1420\n",
+         peer_endpoint=127.0.0.1:51820\nlisten=127.0.0.1:{}\ndevice=yip0\n",
         hex(&local.private),
         hex(&local.public),
         pm.listen_port
     );
+    // As `tunnel.rs` starts it from that file: the default device MTU.
+    pm.set_mtu(crate::tunnel::DEFAULT_TUN_MTU);
+    pm.set_start_config(StartConfig {
+        listen_ip: "127.0.0.1".parse().unwrap(),
+        shards: 1,
+        rendezvous: None,
+    });
     let reload = move |pm: &mut PeerManager, extra: &str| {
         std::fs::write(&conf, format!("{base}{extra}")).unwrap();
         pm.reload_config(Some(conf.to_str().unwrap())).unwrap()
@@ -4607,9 +4614,25 @@ fn reload_lists_obf_psk_transport_and_mtu_as_restart_required() {
     assert!(r.restart_required.contains(&"obf_psk"), "{r:?}");
     let r = reload(&mut pm, &format!("{psk}mtu=1280\n"));
     assert!(r.restart_required.contains(&"mtu"), "{r:?}");
-    assert_eq!(pm.mtu(), 1420, "the device keeps its MTU");
+    assert_eq!(pm.mtu(), 1400, "the device keeps its MTU");
+    assert!(reload(&mut pm, &format!("{psk}mtu=1400\n"))
+        .restart_required
+        .is_empty());
     let r = reload(&mut pm, "transport=tls\n");
     assert!(r.restart_required.contains(&"transport"), "{r:?}");
+    // Review: the listen IP, shards, the primary relay, and removing mtu=.
+    let port = pm.listen_port;
+    for (extra, key) in [
+        (format!("listen=127.0.0.2:{port}\n"), "listen"),
+        ("shards=2\n".to_string(), "shards"),
+        ("rendezvous=203.0.113.1:51821\n".to_string(), "rendezvous"),
+    ] {
+        let r = reload(&mut pm, &format!("{psk}{extra}"));
+        assert_eq!(r.restart_required, [key], "{extra}");
+    }
+    pm.set_mtu(1280); // as if started with mtu=1280
+    let r = reload(&mut pm, psk);
+    assert_eq!(r.restart_required, ["mtu"], "mtu= removed");
 }
 
 /// #559 review: `split set` read MAC bytes as an IP header on TAP nodes.
@@ -4640,9 +4663,14 @@ fn split_rules_are_refused_in_l2_mode() {
 
 /// #559 review: include mode cut off the mesh's own addresses.
 #[test]
-fn include_mode_never_blocks_mesh_addresses() {
+fn include_mode_never_blocks_a_peers_mesh_address() {
     let mut pm = testutil::test_peer_manager();
     pm.set_local_ipv4(Some((Ipv4Addr::new(100, 64, 0, 1), 10)));
+    let (peer_pk, peer_v6) = (pm.peers[0].pubkey, pm.peers[0].addr);
+    pm.set_peer_allowed_ips(HashMap::from([(
+        peer_pk,
+        vec![(Ipv4Addr::new(100, 64, 0, 2), 32)],
+    )]));
     pm.set_split_tunnel_config(
         Some(true),
         Some(crate::control::SplitMode::Include),
@@ -4653,8 +4681,54 @@ fn include_mode_never_blocks_mesh_addresses() {
     .unwrap();
     assert!(pm.split_blocks("198.51.100.1".parse().unwrap()));
     assert!(!pm.split_blocks("192.0.2.9".parse().unwrap()));
-    assert!(!pm.split_blocks("100.64.3.4".parse().unwrap()), "mesh IPv4");
-    assert!(!pm.split_blocks("fd00::1234".parse().unwrap()), "mesh IPv6");
+    assert!(
+        !pm.split_blocks(IpAddr::V4(Ipv4Addr::new(100, 64, 0, 2))),
+        "peer's mesh IPv4"
+    );
+    assert!(!pm.split_blocks(IpAddr::V6(peer_v6)), "peer's mesh IPv6");
+    // Only known peers: not the rest of fd00::/8 or the subnet.
+    assert!(
+        pm.split_blocks("fd00::1234".parse().unwrap()),
+        "unknown ULA"
+    );
+    assert!(
+        pm.split_blocks("100.64.3.4".parse().unwrap()),
+        "no peer there"
+    );
+}
+
+/// #559 review: exclude mode keeps no mesh exemption; naming a mesh range
+/// is refused instead (#562's rule and wording).
+#[test]
+fn excluding_a_mesh_range_is_refused() {
+    let mut pm = testutil::test_peer_manager();
+    pm.set_local_ipv4(Some((Ipv4Addr::new(100, 64, 0, 1), 24)));
+    for bad in ["fd12::/16", "fc00::/7", "100.64.0.128/25", "100.64.0.0/16"] {
+        let e = pm
+            .set_split_tunnel_config(
+                Some(true),
+                Some(crate::control::SplitMode::Exclude),
+                Some(vec![bad.into()]),
+                None,
+                None,
+            )
+            .unwrap_err();
+        assert!(
+            e.contains("overlaps the mesh's own range")
+                && e.contains("always goes through the tunnel"),
+            "{bad}: {e}"
+        );
+        assert!(!pm.split_tunnel.enabled, "{bad}: unchanged");
+    }
+    pm.set_split_tunnel_config(
+        Some(true),
+        Some(crate::control::SplitMode::Exclude),
+        Some(vec!["10.42.0.0/16".into(), "2001:db8::/32".into()]),
+        None,
+        None,
+    )
+    .unwrap();
+    assert!(pm.split_blocks("10.42.1.1".parse().unwrap()));
 }
 
 /// #560 review: FEC `off` was a floor of 0 that loss raised again.

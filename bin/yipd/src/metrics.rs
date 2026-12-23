@@ -332,7 +332,7 @@ impl MetricsRegistry {
         self.tun_link_scoped_dropped.load(Ordering::Relaxed)
     }
 
-    /// Record split-tunnel bypassed direct packets and bytes.
+    /// Record packets and bytes the split-tunnel rules dropped (blocked).
     pub fn record_split_tunnel_block(&self, bytes: u64, packets: u64) {
         self.split_blocked_bytes.fetch_add(bytes, Ordering::Relaxed);
         self.split_blocked_packets

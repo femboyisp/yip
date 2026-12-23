@@ -756,6 +756,11 @@ pub(crate) fn configure_manager(manager: &mut PeerManager, config: &Config, owns
         }
     }
     manager.set_listen_addr(config.listen);
+    manager.set_start_config(crate::peer_manager::StartConfig {
+        listen_ip: config.listen.ip(),
+        shards: config.shards,
+        rendezvous: config.rendezvous.clone(),
+    });
     manager.set_config_path(config.config_path.clone());
     // The MTU the device was given, also when the config names none.
     manager.set_mtu(config.mtu.unwrap_or(DEFAULT_TUN_MTU));

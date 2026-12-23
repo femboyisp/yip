@@ -3007,7 +3007,7 @@ pub fn show_topology(
     }
 }
 
-/// Query and display split-tunnel route and application bypass status (#184).
+/// Query and display the split-tunnel rules and what they blocked (#184).
 pub fn run_cli_split_status(socket_path: &Path, json: bool) -> Result<(), CliError> {
     split_status(
         &mut |cmd| client_query(socket_path, cmd),
@@ -3101,7 +3101,7 @@ pub fn split_status(
     }
 }
 
-/// Dynamically update split-tunnel route and application bypass configuration (#184).
+/// Change the split-tunnel CIDR rules (#184); domain and app rules are refused (#563).
 pub fn run_cli_split_set(
     socket_path: &Path,
     enabled: Option<bool>,
