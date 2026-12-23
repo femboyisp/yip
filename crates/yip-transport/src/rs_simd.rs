@@ -7,6 +7,11 @@
 //! - SSSE3 (128-bit nibble shuffle, 16 bytes per iteration)
 //! - ARM64 NEON (128-bit table lookup `vqtbl1q_u8`, 16 bytes per iteration)
 //! - Pure-Rust scalar fallback
+//!
+//! This is the only module in `yip-transport` allowed to contain `unsafe` (#569):
+//! the crate root is `#![deny(unsafe_code)]` and every other module either inherits
+//! that or is `#![forbid(unsafe_code)]`. `tests/unsafe_confinement_test.rs` fails if
+//! `unsafe` or an `unsafe_code` lint override appears in any other source file.
 #![allow(unsafe_code)]
 
 use std::sync::OnceLock;
@@ -637,6 +642,76 @@ pub unsafe fn mul_add_wasm128(coeff: u8, src: &[u8], dst: &mut [u8]) {
 #[cfg(not(target_arch = "wasm32"))]
 pub unsafe fn mul_add_wasm128(coeff: u8, src: &[u8], dst: &mut [u8]) {
     assert_eq!(src.len(), dst.len(), "src and dst lengths must match");
+    crate::gf256::mul_slice_into(dst, src, coeff);
+}
+
+/// Safe tiered dispatch behind [`crate::rs::mul_add_row`]: the widest SIMD kernel the
+/// CPU reports (GFNI -> AVX-512BW -> AVX2 -> SSSE3 -> ARM64 NEON -> WASM SIMD128),
+/// else the scalar `gf256::mul_slice_into`.
+///
+/// This is the only place outside this module's own tests that calls the `unsafe`
+/// kernels, so `rs.rs` and the rest of the crate stay free of `unsafe`. Every kernel
+/// asserts `src.len() == dst.len()` itself, so this function is sound for any input;
+/// `mul_add_row` checks the lengths (and the `coeff` 0/1 shortcuts) before calling it.
+///
+/// `#[inline]` keeps the code where it was before #569 moved it here from
+/// `rs::mul_add_row`: inlined into that function's codegen unit.
+#[inline]
+pub(crate) fn mul_add_dispatch(coeff: u8, src: &[u8], dst: &mut [u8]) {
+    #[cfg(target_arch = "x86_64")]
+    {
+        if gfni_supported() {
+            // SAFETY: gfni_supported() confirmed CPU supports GFNI, and slice lengths were verified equal.
+            unsafe {
+                mul_add_gfni(coeff, src, dst);
+            }
+            return;
+        }
+        if avx512bw_supported() {
+            // SAFETY: avx512bw_supported() confirmed CPU supports AVX-512BW, and slice lengths were verified equal.
+            unsafe {
+                mul_add_avx512(coeff, src, dst);
+            }
+            return;
+        }
+        if avx2_supported() {
+            // SAFETY: avx2_supported() confirmed CPU supports AVX2, and slice lengths were verified equal.
+            unsafe {
+                mul_add_avx2(coeff, src, dst);
+            }
+            return;
+        }
+        if ssse3_supported() {
+            // SAFETY: ssse3_supported() confirmed CPU supports SSSE3, and slice lengths were verified equal.
+            unsafe {
+                mul_add_ssse3(coeff, src, dst);
+            }
+            return;
+        }
+    }
+
+    #[cfg(target_arch = "aarch64")]
+    {
+        if neon_supported() {
+            // SAFETY: neon_supported() confirmed CPU supports ARM64 NEON, and slice lengths were verified equal.
+            unsafe {
+                mul_add_neon(coeff, src, dst);
+            }
+            return;
+        }
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    {
+        if wasm_simd_supported() {
+            // SAFETY: wasm_simd_supported() confirmed target is wasm32, and slice lengths were verified equal.
+            unsafe {
+                mul_add_wasm128(coeff, src, dst);
+            }
+            return;
+        }
+    }
+
     crate::gf256::mul_slice_into(dst, src, coeff);
 }
 

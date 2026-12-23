@@ -1,7 +1,7 @@
 //! Normative RS-v1 systematic Reed–Solomon over GF(256) (spec §3.2.1): a Cauchy
 //! generator `[ I_K ; C ]` with `C[m][i] = inv((K+m) ^ i)`, giving MDS (any K of
 //! K+R shards decode). Source rows are identity, so no-loss decode is a copy.
-#![allow(unsafe_code)]
+#![forbid(unsafe_code)]
 
 use crate::gf256;
 pub use crate::rs_simd::{
@@ -103,61 +103,7 @@ pub fn mul_add_row(coeff: u8, src: &[u8], dst: &mut [u8]) {
         return;
     }
 
-    #[cfg(target_arch = "x86_64")]
-    {
-        if crate::rs_simd::gfni_supported() {
-            // SAFETY: gfni_supported() confirmed CPU supports GFNI, and slice lengths were verified equal.
-            unsafe {
-                crate::rs_simd::mul_add_gfni(coeff, src, dst);
-            }
-            return;
-        }
-        if crate::rs_simd::avx512bw_supported() {
-            // SAFETY: avx512bw_supported() confirmed CPU supports AVX-512BW, and slice lengths were verified equal.
-            unsafe {
-                crate::rs_simd::mul_add_avx512(coeff, src, dst);
-            }
-            return;
-        }
-        if crate::rs_simd::avx2_supported() {
-            // SAFETY: avx2_supported() confirmed CPU supports AVX2, and slice lengths were verified equal.
-            unsafe {
-                crate::rs_simd::mul_add_avx2(coeff, src, dst);
-            }
-            return;
-        }
-        if crate::rs_simd::ssse3_supported() {
-            // SAFETY: ssse3_supported() confirmed CPU supports SSSE3, and slice lengths were verified equal.
-            unsafe {
-                crate::rs_simd::mul_add_ssse3(coeff, src, dst);
-            }
-            return;
-        }
-    }
-
-    #[cfg(target_arch = "aarch64")]
-    {
-        if crate::rs_simd::neon_supported() {
-            // SAFETY: neon_supported() confirmed CPU supports ARM64 NEON, and slice lengths were verified equal.
-            unsafe {
-                crate::rs_simd::mul_add_neon(coeff, src, dst);
-            }
-            return;
-        }
-    }
-
-    #[cfg(target_arch = "wasm32")]
-    {
-        if crate::rs_simd::wasm_simd_supported() {
-            // SAFETY: wasm_simd_supported() confirmed target is wasm32, and slice lengths were verified equal.
-            unsafe {
-                crate::rs_simd::mul_add_wasm128(coeff, src, dst);
-            }
-            return;
-        }
-    }
-
-    crate::gf256::mul_slice_into(dst, src, coeff);
+    crate::rs_simd::mul_add_dispatch(coeff, src, dst);
 }
 
 /// Generate `r` repair shards from `source` slices directly into `repairs` under `scheme` without heap allocation.

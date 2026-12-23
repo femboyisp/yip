@@ -48,6 +48,10 @@ pub fn eval_nibble_lookup(lo: &[u8; 16], hi: &[u8; 16], src: u8) -> u8 {
 // Kani Symbolic Verification Harnesses
 // ============================================================================
 
+// The bound covers the longest loop the harnesses reach: the one-time table
+// builders behind `gf256::mul` (255 and 257 iterations) and `nibble_tables` (256
+// coefficients). Kani's unwinding assertions stay on, so a bound that is too low
+// fails the proof instead of silently cutting a loop short.
 #[cfg(kani)]
 mod kani_proofs {
     use super::*;
@@ -55,7 +59,7 @@ mod kani_proofs {
     /// Formally proves that for any symbolic `coeff` and `src` in GF(2^8),
     /// the GFNI affine bit-matrix transform produces identical results to scalar `gf256::mul`.
     #[kani::proof]
-    #[kani::unwind(9)]
+    #[kani::unwind(258)]
     pub fn verify_gfni_matrix_multiplication_equivalence() {
         let coeff: u8 = kani::any();
         let src: u8 = kani::any();
@@ -70,7 +74,7 @@ mod kani_proofs {
     /// Formally proves that for any symbolic `coeff` and `src` in GF(2^8),
     /// the nibble lookup table decomposition (`lo ^ hi`) produces identical results to scalar `gf256::mul`.
     #[kani::proof]
-    #[kani::unwind(9)]
+    #[kani::unwind(258)]
     pub fn verify_nibble_table_multiplication_equivalence() {
         let coeff: u8 = kani::any();
         let src: u8 = kani::any();
@@ -85,7 +89,7 @@ mod kani_proofs {
     /// Formally proves mutual equivalence: GFNI transform, nibble lookup table,
     /// and scalar multiplication are mutually consistent for all inputs.
     #[kani::proof]
-    #[kani::unwind(9)]
+    #[kani::unwind(258)]
     pub fn verify_galois_simd_mutual_equivalence() {
         let coeff: u8 = kani::any();
         let src: u8 = kani::any();

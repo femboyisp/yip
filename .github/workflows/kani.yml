@@ -1,0 +1,110 @@
+---
+# Kani bounded model checking for the yip-transport SIMD GF(256) table proofs in
+# crates/yip-transport/src/rs_simd_kani.rs (#569). The harnesses prove that the
+# GFNI bit matrices and nibble tables the SIMD kernels load (`gfni_matrix`,
+# `nibble_tables`), evaluated through scalar models of the instructions, equal
+# `gf256::mul` for every (coeff, src). They do not model the intrinsics or the
+# kernels' pointer arithmetic; those are covered by the SIMD-vs-scalar tests.
+#
+# The workflow runs on every pull request so the `kani` check always reports.
+# The job itself only runs when the SIMD module, its proofs, the field code they
+# depend on or this workflow change, and a skipped job counts as passed.
+name: Kani
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'crates/yip-transport/src/rs_simd.rs'
+      - 'crates/yip-transport/src/rs_simd_kani.rs'
+      - 'crates/yip-transport/src/gf256.rs'
+      - 'crates/yip-transport/src/lib.rs'
+      - 'crates/yip-transport/Cargo.toml'
+      - '.github/workflows/kani.yml'
+  pull_request:
+  schedule:
+    - cron: '0 5 * * 1'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: kani-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  KANI_VERSION: 0.68.0
+
+jobs:
+  changes:
+    runs-on: ubuntu-24.04
+    outputs:
+      simd: ${{ steps.diff.outputs.simd }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      # Run unless this is a pull request whose diff is known and touches none
+      # of the files below. A failed diff runs the job.
+      - id: diff
+        run: |
+          simd=true
+          if [ "${{ github.event_name }}" = pull_request ] &&
+             files="$(git diff --name-only "origin/${{ github.base_ref }}...HEAD")" &&
+             ! grep -qE '^(crates/yip-transport/src/(rs_simd|rs_simd_kani|gf256|lib)\.rs|crates/yip-transport/Cargo\.toml|Cargo\.toml|Cargo\.lock|\.github/workflows/kani\.yml)$' <<<"$files"; then
+            simd=false
+          fi
+          echo "simd=$simd" | tee -a "$GITHUB_OUTPUT"
+
+  kani:
+    needs: changes
+    if: needs.changes.outputs.simd == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+
+      # `cargo kani setup` unpacks the Kani bundle into ~/.kani and installs the
+      # nightly toolchain it pins through rustup, so all three are cached.
+      - name: Cache Kani binaries, bundle and toolchain
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/bin/kani
+            ~/.cargo/bin/cargo-kani
+            ~/.kani
+            ~/.rustup/toolchains/nightly-*
+          key: ${{ runner.os }}-kani-${{ env.KANI_VERSION }}-v1
+
+      - name: Install Kani
+        run: |
+          if ! command -v cargo-kani >/dev/null 2>&1 ||
+             [ "$(cargo kani --version | awk '{ print $2 }')" != "$KANI_VERSION" ]; then
+            cargo install --locked kani-verifier --version "$KANI_VERSION"
+          fi
+          # A cache hit restores the bundle and its toolchain together.
+          if [ ! -e ~/.kani/kani-"$KANI_VERSION"/toolchain/bin/rustc ]; then
+            cargo kani setup
+          fi
+
+      # Fail unless every harness ran and verified, so a renamed, cfg'd-out or
+      # deleted harness cannot silently drop out. Raise the minimum when adding
+      # harnesses.
+      # Kani injects `#[macro_use] extern crate` for its std macro overrides,
+      # which the workspace's `macro_use_extern_crate = "deny"` would reject.
+      # RUSTFLAGS come after the [lints] flags, so this allows it for the Kani
+      # build only; the normal build keeps the deny.
+      - name: Verify rs_simd_kani harnesses
+        shell: bash
+        env:
+          RUSTFLAGS: -A macro_use_extern_crate
+        run: |
+          min=3
+          log=$(mktemp)
+          cargo kani -p yip-transport 2>&1 | tee "$log"
+          ok=$(sed -nE 's/^Complete - ([0-9]+) successfully verified harnesses?, 0 failures.*/\1/p' "$log")
+          if [ -z "$ok" ] || [ "$ok" -lt "$min" ]; then
+            echo "::error::Kani verified ${ok:-0} harnesses with no failures, expected at least $min"
+            exit 1
+          fi
