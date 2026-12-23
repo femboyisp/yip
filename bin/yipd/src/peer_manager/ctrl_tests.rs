@@ -828,17 +828,82 @@ fn repeated_roams_of_one_peer_are_re_pinned_together() {
     assert!(pinned(&pm, "203.0.113.5"), "the first roam acts at once");
 
     // As if that had just happened, however slow this test runs.
-    pm.peers[idx].last_roam_repin = Some(Instant::now() + Duration::from_secs(60));
+    let last = Instant::now() + Duration::from_secs(60);
+    pm.peers[idx].last_roam_repin = Some(last);
     for ip in ["203.0.113.6:443", "203.0.113.7:443"] {
         pm.relearn_endpoint(idx, ip.parse().unwrap());
         pm.poll_ctrl_sync();
     }
     assert!(pinned(&pm, "203.0.113.5"), "held back");
-    assert!(pm.ctrl_repin_at.is_some());
+    assert_eq!(pm.ctrl_repin_at, Some(last + ROAM_REPIN_GAP));
     pm.ctrl_repin_at = Some(Instant::now());
     pm.poll_ctrl_sync();
     assert!(pinned(&pm, "203.0.113.7") && !pinned(&pm, "203.0.113.5"));
     assert!(pm.ctrl_repin_at.is_none());
+}
+
+/// A roam waits only while less than the gap has passed since the peer's last
+/// one, and the earliest of those waiting decides.
+#[test]
+fn a_roam_waits_for_the_gap_after_the_last_one_and_no_longer() {
+    use std::time::{Duration, Instant};
+    let mut pm = plain_pm();
+    for i in 1..=2u8 {
+        pm.admit_member(
+            generate_keypair().public,
+            vec![([203, 0, 113, i], 1).into()],
+            0,
+        );
+    }
+    let t = Instant::now();
+    let ms = Duration::from_millis(1);
+    let mut roam = |i: usize, at: Instant| {
+        pm.ctrl_underlay_dirty = false;
+        pm.repin_after_roam(i, at);
+        (pm.ctrl_underlay_dirty, pm.ctrl_repin_at)
+    };
+    assert_eq!(roam(0, t), (true, None), "the first acts at once");
+    assert_eq!(roam(1, t + 5 * ms), (true, None), "so does another peer's");
+    let second = Some(t + 5 * ms + ROAM_REPIN_GAP);
+    assert_eq!(roam(1, t + 6 * ms), (false, second));
+    let first = Some(t + ROAM_REPIN_GAP);
+    assert_eq!(roam(0, t + ROAM_REPIN_GAP - ms), (false, first));
+    assert_eq!(roam(1, t + ROAM_REPIN_GAP), (false, first));
+    assert_eq!(
+        roam(0, t + ROAM_REPIN_GAP),
+        (true, first),
+        "the gap is over"
+    );
+}
+
+/// A removed peer's pin goes with it, without waiting for something else to
+/// rebuild the routes.
+#[test]
+fn a_removed_peer_is_no_longer_pinned() {
+    let mut pm = plain_pm();
+    pm.set_ctrl_allow_exit(true);
+    pm.set_ctrl_sync(Some(offline_client(None)));
+    let exit = generate_keypair().public;
+    let other = generate_keypair().public;
+    pm.apply_netmap_delta(&delta(
+        true,
+        vec![ctrl_peer(exit, Some("10.55.0.2/32"), &["0.0.0.0/0"])],
+        vec![],
+    ));
+    pm.add_peer(PeerConfig {
+        public_key: other,
+        endpoint: Some("203.0.113.8:443".parse().unwrap()),
+        alias: None,
+        kem: None,
+        pq_public_key: None,
+    })
+    .unwrap();
+    let pin = Route::Bypass("203.0.113.8".parse().unwrap());
+    pm.poll_ctrl_sync();
+    assert!(pm.ctrl_desired_routes().contains(&pin));
+    pm.remove_peer(&other).unwrap();
+    pm.poll_ctrl_sync();
+    assert!(!pm.ctrl_desired_routes().contains(&pin));
 }
 
 /// A peer added at runtime with an endpoint is pinned outside an exit route

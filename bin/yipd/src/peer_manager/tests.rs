@@ -9058,29 +9058,128 @@ fn obfuscated_peers_that_roam_to_one_address_cost_no_trial_budget() {
 }
 
 /// A peer that roams onto the address another peer shook hands from does not
-/// take that address over, though it comes first in the peer table.
+/// take that address over, though it comes first in the peer table. Both are
+/// still heard.
 #[test]
 fn a_roamed_peer_does_not_take_over_a_handshaken_peers_address() {
     let nat: SocketAddr = NAT.parse().unwrap();
-    let roam_in = |psk| {
+    for psk in [None, Some([7; 32])] {
         let mut net = HubAndSpokes::new(["10.0.0.1:1000", NAT], psk);
         net.hub.relearn_endpoint(0, nat);
         assert_eq!(net.hub.peers[0].endpoint, Some(nat));
-        net
-    };
-
-    let mut net = roam_in(None);
-    assert!(net.data_arrives(1, nat, 10));
-    let pull = net.with_directory();
-    for i in [1, 0] {
-        assert!(net.gossip_answered(i, nat, &pull), "peer {i}'s gossip");
+        assert_eq!(net.hub.established_at(nat), Some(1));
+        let there = |hub: &PeerManager| hub.all_established_at(nat).collect::<Vec<_>>();
+        assert_eq!(there(&net.hub), [1, 0], "the confirmed one first");
+        let tried = net.hub.roam_keys_tried;
+        for now in [10, 20] {
+            for i in [1, 0] {
+                assert!(net.data_arrives(i, nat, now), "peer {i}'s data");
+            }
+        }
+        assert_eq!(net.hub.roam_keys_tried, tried, "found by address");
+        if psk.is_none() {
+            let pull = net.with_directory();
+            for i in [1, 0] {
+                assert!(net.gossip_answered(i, nat, &pull), "peer {i}'s gossip");
+            }
+        }
     }
+}
 
-    let mut net = roam_in(Some([7; 32]));
-    assert_eq!(net.hub.established_at(nat), Some(1));
-    let tried = net.hub.roam_keys_tried;
-    assert!(net.data_arrives(1, nat, 20));
-    assert_eq!(net.hub.roam_keys_tried, tried, "found by address");
+/// Two peers whose handshakes came from one address, one after the other:
+/// neither is cut off.
+#[test]
+fn peers_confirmed_at_one_address_are_both_heard() {
+    let nat: SocketAddr = NAT.parse().unwrap();
+    for psk in [None, Some([7; 32])] {
+        let mut net = HubAndSpokes::new([NAT, NAT], psk);
+        for p in &net.hub.peers {
+            assert_eq!(p.endpoint, Some(nat));
+            assert!(!p.has_roamed());
+        }
+        for now in [10, 20] {
+            for i in 0..2 {
+                assert!(net.data_arrives(i, nat, now), "peer {i}'s data");
+            }
+        }
+    }
+}
+
+/// A peer roams away, another shakes hands from the address it left, and the
+/// first comes back to that IP on another port. It gets its old port, so both
+/// are at one address, both confirmed there, and neither is cut off.
+#[test]
+fn a_peer_back_at_an_address_taken_meanwhile_cuts_nobody_off() {
+    let nat: SocketAddr = NAT.parse().unwrap();
+    let back = SocketAddr::new(nat.ip(), 40_001);
+    for psk in [None, Some([7; 32])] {
+        let mut net = HubAndSpokes::new([NAT, "10.0.0.2:1000"], psk);
+        assert!(net.data_arrives(0, "203.0.113.5:1000".parse().unwrap(), 10));
+        // As the handshake does.
+        net.hub.set_endpoint(1, Some(nat));
+        assert!(net.data_arrives(0, back, 20));
+        for p in &net.hub.peers {
+            assert_eq!(p.endpoint, Some(nat));
+            assert!(!p.has_roamed());
+        }
+        for now in [30, 40] {
+            for (i, src) in [(0, back), (1, nat)] {
+                assert!(net.data_arrives(i, src, now), "peer {i}'s data");
+            }
+        }
+    }
+}
+
+/// A peer without a session is not tried, wherever its endpoint is.
+#[test]
+fn a_peer_without_a_session_is_not_tried_at_its_address() {
+    let nat: SocketAddr = NAT.parse().unwrap();
+    let mut net = HubAndSpokes::new([NAT, NAT], None);
+    net.hub.drop_session(0, 5);
+    net.hub.set_endpoint(0, Some(nat));
+    let there: Vec<usize> = net.hub.all_established_at(nat).collect();
+    assert_eq!(there, [1]);
+    assert_eq!(routed_by_address(&net.hub, nat), Some(1), "alone there now");
+    assert!(net.data_arrives(1, nat, 10));
+}
+
+/// Sealed gossip that is the first thing under a rekey's new epoch switches
+/// to that epoch and counts as one rekey; gossip after it does not.
+#[test]
+fn gossip_under_a_new_epoch_counts_one_rekey() {
+    let (mut a, mut b, ep_a, ep_b, _, kp_b) = established_pm_pair(u64::MAX);
+    a.trigger_rekey(&crate::config::hex_encode(&kp_b.public), 5_000)
+        .expect("rekey");
+    let mut resp = Vec::new();
+    for init in a.drain_tick_egress() {
+        resp.extend(resp_bytes(&b.on_udp(ep_a, &init.bytes, 5_001)));
+    }
+    let _ = a.on_udp(ep_b, &resp[0], 5_002);
+    assert_ne!(established_tag(&b, 0), established_tag(&a, 0));
+    let mut rekeys = Vec::new();
+    for now in [5_003, 5_004, 5_005] {
+        rekeys.push(b.metrics.snapshot(&[]).crypto.rekeys);
+        let PeerSessionState::Established(est) = &mut a.peers[0].state else {
+            panic!("not established");
+        };
+        let msg = GossipMsg::PullRequest(Vec::new());
+        let dg = gossip::seal_gossip_reply(est.as_mut(), &msg, OBF_MTU_BUDGET).unwrap();
+        let _ = b.on_udp(ep_a, &dg, now);
+        assert_eq!(established_tag(&b, 0), established_tag(&a, 0));
+    }
+    assert_eq!(rekeys[1], rekeys[0] + 1, "the switch");
+    assert_eq!(rekeys[2], rekeys[1], "no switch");
+}
+
+/// Data matched by trying sessions counts as activity like any other.
+#[test]
+fn data_from_a_shared_address_keeps_its_peer_awake() {
+    let nat: SocketAddr = NAT.parse().unwrap();
+    let mut net = HubAndSpokes::new([NAT, NAT], None);
+    net.hub.idle_until_ms[1] = 1_000_000;
+    assert!(net.data_arrives(1, nat, 500));
+    assert_eq!(net.hub.idle_until_ms[1], 0);
+    assert_eq!(net.hub.peers[1].last_activity_ms, 500);
 }
 
 /// However many peers roamed to one address, only a few are tried there

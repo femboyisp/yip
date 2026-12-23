@@ -523,9 +523,9 @@ impl PeerManager {
     /// decision — does not touch any `DataPlane` state. See the module doc
     /// for why source-address matching is primary and the raw `dg[1..9]`
     /// `by_tag` hint is secondary. The address match is an index lookup
-    /// ([`established_at`](Self::established_at)), not a scan. A roamed
-    /// peer's address decides nothing (see `Peer::confirmed_endpoint`): the caller tries
-    /// each session, so a peer sharing the address is not shut out.
+    /// (`endpoint_index`), not a scan, and decides only when one Established
+    /// peer is there and did not roam there: otherwise the sender may be
+    /// another peer behind the same NAT, and the caller tries their sessions.
     pub(super) fn route_data(&self, src: SocketAddr, dg: &[u8]) -> Option<usize> {
         if dg.len() >= 9 && dg[0] == PacketType::Data as u8 {
             let tag_bytes: [u8; 8] = dg[1..9].try_into().expect("checked len >= 9 above");
@@ -536,8 +536,14 @@ impl PeerManager {
                 }
             }
         }
-        self.established_at(src)
-            .filter(|&i| !self.peers[i].has_roamed())
+        let mut at = self
+            .endpoint_index
+            .get(&src)?
+            .iter()
+            .copied()
+            .filter(|&i| self.is_established_at(i, src));
+        let only = at.next().filter(|_| at.next().is_none())?;
+        (!self.peers[only].has_roamed()).then_some(only)
     }
 
     /// WireGuard-style roaming: after a datagram has AUTHENTICATED and passed
@@ -583,7 +589,7 @@ impl PeerManager {
             Some(mut ep) => {
                 ep.set_ip(src.ip());
                 self.write_endpoint(idx, Some(ep));
-                self.repin_after_roam(idx);
+                self.repin_after_roam(idx, std::time::Instant::now());
                 eprintln!("peer_manager: relearn_endpoint: peer {idx} roamed to {ep}");
                 ep
             }
@@ -855,9 +861,10 @@ impl PeerManager {
             }
             return self.dispatch_established(idx, src, dg, now_ms);
         }
-        // No address/tag match at all (e.g. the peer roamed) — try every
-        // Established peer's codec once each. Safe (see module doc): a
-        // failed authentication is a no-op, not corrupted state.
+        // The address and tag do not name one peer (it roamed, or shares the
+        // address) — try every Established peer's codec once each, those at
+        // `src` first. Safe (see module doc): a failed authentication is a
+        // no-op, not corrupted state.
         //
         // This loop materializes owned copies of any hit rather than
         // returning a slice borrowed straight from `DataPlane::on_udp_datagram`:
@@ -869,14 +876,16 @@ impl PeerManager {
         // self`. Cloning decouples each attempt from any borrow so the loop
         // itself is unremarkable; the final hit (if any) is copied once into
         // `self.tun_scratch`/`self.egress` and returned borrowed from there.
-        let candidates: Vec<usize> = self
+        let at_src: Vec<usize> = self.all_established_at(src).collect();
+        let others: Vec<usize> = self
             .peers
             .iter()
             .enumerate()
             .filter(|(_, p)| matches!(p.state, PeerSessionState::Established(_)))
             .map(|(i, _)| i)
+            .filter(|i| !at_src.contains(i))
             .collect();
-        for idx in candidates {
+        for idx in at_src.into_iter().chain(others) {
             let (hit, rec_diff, burst_diff, promoted_epoch) = {
                 let PeerSessionState::Established(epochs) = &mut self.peers[idx].state else {
                     continue;
@@ -925,6 +934,11 @@ impl PeerManager {
             let Some((mut tun, mut tun_batch, udp)) = hit else {
                 continue;
             };
+            // Only data and control packets open.
+            if dg[0] != PacketType::Control as u8 {
+                self.peers[idx].last_activity_ms = now_ms;
+                self.wake_peer(idx);
+            }
             if let Some(ref t) = tun {
                 if !self.verify_ingress_ip(idx, t) {
                     self.metrics.record_drop(1);

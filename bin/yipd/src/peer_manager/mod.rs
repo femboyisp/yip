@@ -3507,8 +3507,11 @@ impl PeerManager {
         self.route_table_v4.remove_peer(pubkey);
         self.route_table_v6.remove_peer(pubkey);
 
-        // 3. Remove peer from peers vector.
-        self.peers.remove(idx);
+        // 3. Remove peer from peers vector. Its address needs no pin outside
+        // an exit route any more.
+        if self.peers.remove(idx).endpoint.is_some() {
+            self.ctrl_underlay_dirty = true;
+        }
         self.idle_until_ms.remove(idx);
         self.reindex_endpoints();
 
@@ -4840,8 +4843,7 @@ impl PeerManager {
 
     /// Peer `i` roamed: have the exit routes re-pinned, at once unless its
     /// last roam did so within [`ROAM_REPIN_GAP`].
-    pub(super) fn repin_after_roam(&mut self, i: usize) {
-        let now = std::time::Instant::now();
+    pub(super) fn repin_after_roam(&mut self, i: usize, now: std::time::Instant) {
         match self.peers[i].last_roam_repin.map(|t| t + ROAM_REPIN_GAP) {
             Some(at) if now < at => {
                 self.ctrl_repin_at = Some(self.ctrl_repin_at.map_or(at, |t| t.min(at)));
