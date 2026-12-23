@@ -23,7 +23,12 @@ post)
 	for _p in /proc/[0-9]*; do
 		_comm=$(cat "$_p/comm" 2>/dev/null) || continue
 		case "$_comm" in
-		yipd | yip-rendezvous | yip-ctrl) _running="$_running $_comm(pid ${_p#/proc/})" ;;
+		yipd | yip-rendezvous | yip-ctrl)
+			# Only one whose binary was just replaced runs the old version.
+			case "$(readlink "$_p/exe" 2>/dev/null)" in
+			*" (deleted)") _running="$_running $_comm(pid ${_p#/proc/})" ;;
+			esac
+			;;
 		esac
 	done
 	if [ -n "$_running" ]; then

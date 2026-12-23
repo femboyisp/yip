@@ -286,5 +286,9 @@ an unlimited memlock limit.
 `openwrt/test-openwrt.sh` installs the OpenWrt packages in the OpenWrt rootfs
 image. procd cannot run there, so it checks the files and the init scripts
 and starts `yip-rendezvous` (and for the upgrade, `yipd`) in the foreground.
-OpenWrt's own package scripts run the init script's `start` on upgrade; procd
-leaves a running, unchanged instance alone, which the container cannot show.
+On upgrade, opkg (24.10) runs the installed init script's `stop` (with
+`PKG_UPGRADE=1`) and then `start`; apk (25.12) runs only `start` (both seen
+with a stub init script). yip's init scripts skip that `stop`, which the
+test checks, and procd keeps an unchanged instance (which the container
+cannot show). On 24.10 the upgrade from v0.2.1 runs v0.2.1's init script,
+which has no such skip, so that one upgrade restarts the services.

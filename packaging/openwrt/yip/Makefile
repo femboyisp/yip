@@ -80,10 +80,12 @@ define Package/yip-rendezvous/install
 	$(INSTALL_CONF) ./files/yip-rendezvous.config $(1)/etc/config/yip-rendezvous
 endef
 
-# On upgrade OpenWrt's default scripts run the init script's start, which
-# leaves a running, unchanged procd instance alone; nothing restarts yipd
-# (that drops its tunnels). Say what still runs the old binary. Removal
-# stops the services (default_prerm).
+# On upgrade opkg (24.10) runs the installed init script's stop, then start;
+# apk (25.12) only start. The init scripts skip that stop (files/*.init), and start
+# leaves the unchanged procd instance alone, so nothing restarts yipd (that
+# drops its tunnels). Say what still runs the old binary. Removal stops the
+# services (default_prerm). On 24.10 an upgrade from v0.2.1 runs v0.2.1's
+# init script, which has no such skip: that one upgrade restarts them.
 define Package/yip/postinst
 #!/bin/sh
 [ -n "$${IPKG_INSTROOT}" ] && exit 0
@@ -91,7 +93,11 @@ running=
 for p in /proc/[0-9]*; do
 	comm=$$(cat "$$p/comm" 2>/dev/null) || continue
 	case "$$comm" in
-	yipd|yip-rendezvous) running="$$running $$comm(pid $${p#/proc/})" ;;
+	yipd|yip-rendezvous)
+		case "$$(readlink "$$p/exe" 2>/dev/null)" in
+		*" (deleted)") running="$$running $$comm(pid $${p#/proc/})" ;;
+		esac
+		;;
 	esac
 done
 if [ -n "$$running" ]; then

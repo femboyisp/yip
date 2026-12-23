@@ -258,7 +258,7 @@ uci set yip.main.enabled=1 && uci commit yip
 service yipd enable && service yipd start
 ```
 
-Upgrading the package leaves a running `yipd` alone and says so (OpenWrt's package scripts run the init script's `start`, which leaves a running, unchanged procd instance as it is); restart it with `service yipd restart` when convenient. Removing the package stops it. `/etc/yip/` and `/etc/config/yip` are kept across sysupgrade. To route through the mesh, add the TUN device (`device=`, `yip0` by default) to a firewall zone, for example a `yip` zone forwarding to and from `lan`, and allow the `listen=` UDP port in from `wan`.
+Upgrading the package leaves a running `yipd` alone and says so: on OpenWrt 24.10, opkg calls the installed init script's `stop` and then `start` on upgrade, and yip's init scripts skip that `stop`; on 25.12, apk calls only `start`. Either way procd keeps the unchanged instance. Restart it with `service yipd restart` when convenient. **On OpenWrt 24.10 the upgrade from v0.2.1 is the exception:** opkg runs v0.2.1's own init script, which has no such skip, so that one upgrade stops and restarts `yipd` and `yip-rendezvous` (if enabled), dropping the tunnels briefly. Removing the package stops it. `/etc/yip/` and `/etc/config/yip` are kept across sysupgrade. To route through the mesh, add the TUN device (`device=`, `yip0` by default) to a firewall zone, for example a `yip` zone forwarding to and from `lan`, and allow the `listen=` UDP port in from `wan`.
 
 ### Option A: Automated POSIX Installer
 

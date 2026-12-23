@@ -7,7 +7,12 @@ _yip_running() {
     for p in /proc/[0-9]*; do
         comm=$(cat "$p/comm" 2>/dev/null) || continue
         case "$comm" in
-        yipd | yip-rendezvous | yip-ctrl) running="$running $comm(pid ${p#/proc/})" ;;
+        yipd | yip-rendezvous | yip-ctrl)
+            # Only one whose binary was just replaced runs the old version.
+            case "$(readlink "$p/exe" 2>/dev/null)" in
+            *" (deleted)") running="$running $comm(pid ${p#/proc/})" ;;
+            esac
+            ;;
         esac
     done
     if [ -n "$running" ]; then

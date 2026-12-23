@@ -58,6 +58,12 @@ setsid -w docker run --rm -v "$pkgs:/pkgs:ro" -v "$old:/old:ro" \
 	test "$(uci get yip.main.config)" = /etc/yip/yipd.conf
 	test "$(uci get yip-rendezvous.main.enabled)" = 0
 	test "$(uci get yip-rendezvous.main.listen_udp)" = 0.0.0.0:443
+	# OpenWrt upgrades run the installed init script stop with
+	# PKG_UPGRADE=1: it must leave the service running.
+	for s in yipd yip-rendezvous; do
+		out=$(PKG_UPGRADE=1 /etc/init.d/$s stop 2>&1) || { echo "FAIL: $s stop on upgrade failed: $out"; exit 1; }
+		echo "$out" | grep -q "leaving the running service alone" || { echo "FAIL: $s stop on upgrade did not skip: $out"; exit 1; }
+	done
 	for s in yipd yip-rendezvous; do
 		sh -n /etc/init.d/$s
 		/etc/init.d/$s enable
