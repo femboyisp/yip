@@ -1771,7 +1771,6 @@ impl DataPlane {
         }
     }
 
-    /// Report owed copies through `hint` (the manager's, shared by its peers).
     /// Owe `copies` retransmission copies of `counter`, as a NACK does.
     #[cfg(test)]
     pub(crate) fn owe_copies(&mut self, counter: u64, copies: u32, now_ms: u64) {
@@ -1781,6 +1780,7 @@ impl DataPlane {
         self.note_copies();
     }
 
+    /// Report owed copies through `hint` (the manager's, shared by its peers).
     pub fn share_copy_hint(&mut self, hint: Arc<AtomicU64>) {
         self.copy_hint = hint;
         self.note_copies();
