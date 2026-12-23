@@ -11,6 +11,7 @@ on:
       - 'fuzz/**'
       - 'scripts/fuzz-target.sh'
       - 'scripts/test-fuzz-target.sh'
+      - 'scripts/fuzz-corpus.sh'
       - '.github/workflows/fuzz.yml'
   schedule:
     - cron: "0 4 * * *"
@@ -84,15 +85,24 @@ jobs:
           if ! cargo fuzz --version 2>/dev/null | grep -qx "cargo-fuzz $CARGO_FUZZ_VERSION"; then
             cargo install cargo-fuzz --version "$CARGO_FUZZ_VERSION" --locked --force
           fi
-      # Every run replays the last saved nightly corpus; only nightly and
-      # manual runs save it back (a PR's inputs are not trusted to persist).
+      # Caches saved on the default branch can be restored by any PR's run,
+      # a fork's included, and a PR can change this workflow to print them:
+      # the cache is public in effect, so nothing private may be cached.
+      # Nightly and manual runs replay and save the nightly corpus, but never
+      # a target's corpus from a run that failed (scripts/fuzz-corpus.sh), so
+      # no crasher is cached. PR runs fuzz from the committed corpus only and
+      # restore nothing: a PR run prints libFuzzer's full output.
       - name: Restore nightly corpus
+        if: github.event_name != 'pull_request'
         uses: actions/cache/restore@v4
         with:
           path: ~/fuzz-nightly-corpus
           key: fuzz-corpus-${{ github.run_id }}
           restore-keys: |
             fuzz-corpus-
+      - name: Set the last good corpus aside
+        if: github.event_name != 'pull_request'
+        run: scripts/fuzz-corpus.sh snapshot "$HOME/fuzz-nightly-corpus" "$RUNNER_TEMP/fuzz-corpus-good"
       - name: Build all fuzz targets
         run: cargo +nightly fuzz build
       - name: Fuzz every target
@@ -109,10 +119,13 @@ jobs:
           FUZZ_REDACT: ${{ github.event_name != 'pull_request' && '1' || '' }}
         run: |
           set -uo pipefail
-          # The corpus libFuzzer grows; kept between nightly runs by actions/cache.
+          # The corpus libFuzzer grows; kept between nightly runs by
+          # actions/cache. On a PR it starts empty and is thrown away.
           NIGHTLY_CORPUS="$HOME/fuzz-nightly-corpus"
           failed=()
           for target in $FUZZ_TARGETS; do
+            # Only a target listed as passed may have its corpus cached.
+            echo "$target" >> "$RUNNER_TEMP/fuzz-started"
             echo "::group::Fuzz $target (${MAX_TOTAL_TIME}s + corpus replay)"
             corpus="$NIGHTLY_CORPUS/$target"
             mkdir -p "$corpus"
@@ -125,6 +138,8 @@ jobs:
             if [ "$rc" -ne 0 ]; then
               echo "::error::fuzz target $target failed (exit $rc)"
               failed+=("$target")
+            else
+              echo "$target" >> "$RUNNER_TEMP/fuzz-passed"
             fi
           done
           if [ "${#failed[@]}" -ne 0 ]; then
@@ -136,15 +151,30 @@ jobs:
         run: |
           set -uo pipefail
           NIGHTLY_CORPUS="$HOME/fuzz-nightly-corpus"
+          passed="$RUNNER_TEMP/fuzz-passed"
+          touch "$passed"
           for target in $FUZZ_TARGETS; do
             [ -d "$NIGHTLY_CORPUS/$target" ] || continue
+            # A failed target keeps its last good corpus anyway.
+            grep -qxF -- "$target" "$passed" || continue
             # Silent: a corpus input that now crashes would be dumped here.
-            cargo +nightly fuzz cmin "$target" "$NIGHTLY_CORPUS/$target" -- -timeout=10 \
-              >/dev/null 2>&1 ||
-              echo "::warning::corpus minimization failed for $target"
+            if ! cargo +nightly fuzz cmin "$target" "$NIGHTLY_CORPUS/$target" -- -timeout=10 \
+              >/dev/null 2>&1; then
+              echo "::warning::corpus minimization failed for $target; its new corpus is not cached"
+              grep -vxF -- "$target" "$passed" > "$passed.new" || true
+              mv "$passed.new" "$passed"
+            fi
           done
-      - name: Save nightly corpus
+      - name: Cache no corpus of a failed target
+        id: keep-good
         if: always() && github.event_name != 'pull_request'
+        run: >-
+          scripts/fuzz-corpus.sh keep-good "$HOME/fuzz-nightly-corpus"
+          "$RUNNER_TEMP/fuzz-corpus-good" "$RUNNER_TEMP/fuzz-started" "$RUNNER_TEMP/fuzz-passed"
+      # Never without the step above: skipped or failed, nothing is saved
+      # and the last good cache stays.
+      - name: Save nightly corpus
+        if: always() && github.event_name != 'pull_request' && steps.keep-good.outcome == 'success'
         uses: actions/cache/save@v4
         with:
           path: ~/fuzz-nightly-corpus

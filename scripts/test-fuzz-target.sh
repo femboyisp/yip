@@ -71,3 +71,35 @@ out=$(scripts/fuzz-target.sh fuzz_crashy 15 fuzz/corpus/fuzz_crashy 2>&1) || rc=
 printf '%s\n' "$out" | grep -F 'Base64: U0VDUkVUUEFZTE9BRA==' >/dev/null || { echo "$out"; fail "PR run hid the output"; }
 [ -f fuzz/artifacts/fuzz_crashy/crash-5ec7e7c0ffee ] || fail "PR run lost the crash artifact"
 echo "PASS: PR run keeps libFuzzer's output and crash artifact"
+
+# 4. Corpus cache: a target whose run failed (or was cut off) keeps its last
+# good corpus; a passing one saves its new inputs. Same stub, real script.
+cp "$repo/scripts/fuzz-corpus.sh" scripts/
+nc="$work/nightly" snap="$work/good" st="$work/started" ps="$work/passed"
+mkdir -p "$nc/fuzz_ok" "$nc/fuzz_crashy" "$nc/fuzz_cut"
+echo old > "$nc/fuzz_ok/a"; echo old > "$nc/fuzz_crashy/a"; echo old > "$nc/fuzz_cut/a"
+scripts/fuzz-corpus.sh snapshot "$nc" "$snap"
+: > "$st"; : > "$ps"
+for t in fuzz_ok fuzz_crashy fuzz_cut; do
+    echo "$t" >> "$st"
+    [ "$t" = fuzz_cut ] && { echo grown > "$nc/$t/b"; break; }   # job cut off mid-target
+    rc=0
+    FUZZ_REDACT=1 scripts/fuzz-target.sh "$t" 90 "$nc/$t" >/dev/null 2>&1 || rc=$?
+    echo grown > "$nc/$t/b"
+    [ "$t" = fuzz_crashy ] && printf 'SECRETPAYLOAD' > "$nc/$t/crasher"
+    [ "$rc" -eq 0 ] && echo "$t" >> "$ps"
+done
+out=$(scripts/fuzz-corpus.sh keep-good "$nc" "$snap" "$st" "$ps")
+[ -f "$nc/fuzz_ok/b" ] || fail "a passing target's new corpus was not kept"
+for t in fuzz_crashy fuzz_cut; do
+    [ "$(ls "$nc/$t")" = a ] || fail "$t's corpus is not the last good one: $(ls "$nc/$t")"
+done
+if grep -rF SECRETPAYLOAD "$nc" >/dev/null; then fail "a crasher would be cached"; fi
+printf '%s\n' "$out" | grep -F 'not caching the new corpus of fuzz_crashy' >/dev/null || fail "no notice for fuzz_crashy"
+printf '%s\n' "$out" | grep -F 'not caching the new corpus of fuzz_cut' >/dev/null || fail "no notice for fuzz_cut"
+# A target never cached before has no snapshot: its failed corpus is dropped.
+mkdir -p "$nc/fuzz_new"; printf 'SECRETPAYLOAD' > "$nc/fuzz_new/crasher"
+echo fuzz_new > "$st"; : > "$ps"
+scripts/fuzz-corpus.sh keep-good "$nc" "$snap" "$st" "$ps" >/dev/null
+[ ! -e "$nc/fuzz_new" ] || fail "a new target's failed corpus would be cached"
+echo "PASS: a failed or cut-off target's corpus is not cached; the last good one stays"
