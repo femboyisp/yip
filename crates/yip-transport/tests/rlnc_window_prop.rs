@@ -160,7 +160,7 @@ proptest! {
             prop_assert!((1..=MAX_WINDOW).contains(&n));
             prop_assert_eq!(m[n - 1], newest);
             prop_assert!(m[..n].windows(2).all(|w| w[0] < w[1]));
-            prop_assert!(newest - m[0] <= 24 * u64::from(h.stride));
+            prop_assert!(newest - m[0] <= 24 * u64::from(h.stride()));
             prop_assert!(h.coefficients()[..n].iter().all(|&c| c != 0));
             prop_assert_eq!(h.to_wire(), (object_id, pid));
         }

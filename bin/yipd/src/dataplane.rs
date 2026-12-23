@@ -29,7 +29,7 @@ use crate::mac_table::{
     LearnOrigin, MacTable, DEFAULT_MAC_TABLE_CAPACITY, DEFAULT_MAC_TABLE_TTL_MS,
 };
 use crate::mode::TunnelMode;
-use crate::rlnc_glue::SourceRing;
+use crate::rlnc_glue::{self, SourceRing};
 use crate::wire_glue;
 
 /// Lock-free atomic counters for data-plane ingress and egress error conditions.
@@ -138,6 +138,11 @@ static RLNC_OFFERED: AtomicBool = AtomicBool::new(false);
 /// (#570). Set once at startup from `fec_codec`; off by default.
 pub fn set_rlnc_offered(offered: bool) {
     RLNC_OFFERED.store(offered, Ordering::Relaxed);
+}
+
+/// Whether sessions created now offer RLNC-v1 ([`set_rlnc_offered`]).
+fn rlnc_offered_now() -> bool {
+    RLNC_OFFERED.load(Ordering::Relaxed)
 }
 
 const SENT_LOG_CAPACITY: usize = 32_768;
@@ -352,6 +357,18 @@ const LOCAL_TAP_PEER_ID: u64 = 0;
 const ETHERNET_HEADER_LEN: usize = 14;
 const ETHERNET_SOURCE_MAC_OFFSET: usize = 6;
 const DRAINED_SCRATCH_CAP: usize = 32;
+
+/// Put `pkt` at `bufs[*count]`, reusing a buffer there or adding one, and
+/// count it.
+fn push_drained(bufs: &mut Vec<Vec<u8>>, count: &mut usize, pkt: &[u8]) {
+    if *count < bufs.len() {
+        bufs[*count].clear();
+        bufs[*count].extend_from_slice(pkt);
+    } else {
+        bufs.push(pkt.to_vec());
+    }
+    *count += 1;
+}
 
 /// Give every drain scratch buffer its 2 KB on first use, so draining stays
 /// allocation-free afterwards without idle sessions holding the buffers.
@@ -818,14 +835,8 @@ fn rlnc_keep_into(
     if owed > 0 {
         ring.mark_active(now_ms);
     }
-    let ct_len = if sealed {
-        bytes.len()
-    } else {
-        bytes.len() + 16
-    };
     if !ring.is_active(now_ms)
-        || ct_len > usize::from(symbol_size)
-        || ct_len > yip_transport::rlnc_window::MAX_CODED_LEN
+        || !rlnc_glue::fits_one_symbol(rlnc_glue::ct_len(bytes.len(), sealed), symbol_size)
     {
         return;
     }
@@ -1141,7 +1152,12 @@ impl DataPlane {
             caps_sends: 0,
             caps_sent_ms: None,
             caps_reply_due: false,
-            rlnc_offered: RLNC_OFFERED.load(Ordering::Relaxed),
+            // Tests set `rlnc_offered` per data plane: a test that sets the
+            // process-wide flag cannot leak into the others.
+            #[cfg(not(test))]
+            rlnc_offered: rlnc_offered_now(),
+            #[cfg(test)]
+            rlnc_offered: false,
             rlnc_tx: SourceRing::default(),
             rlnc_rx: SourceRing::default(),
             rlnc_seed: 0,
@@ -1866,8 +1882,8 @@ impl DataPlane {
     /// buffer no longer holds gets no copy.
     ///
     /// With RLNC in use (#570), a proactive copy goes out as an RLNC repair
-    /// over the packet and the one-symbol packets sent after it instead, at
-    /// the same wire cost; see [`Self::emit_rlnc_repair`].
+    /// over the packet and the shorter one-symbol packets sent after it
+    /// instead, in the same bytes; see [`Self::emit_rlnc_repair`].
     fn emit_copy(&mut self, copy: PendingCopy, now_ms: u64) {
         if !copy.retransmit && self.emit_rlnc_repair(copy.counter, now_ms) {
             return;
@@ -1958,15 +1974,14 @@ impl DataPlane {
     /// (`SteeredData`); otherwise it picks the shard from the header, which
     /// an RLNC repair does not share with its members.
     fn rlnc_send_ok(&self, now_ms: u64) -> bool {
-        if !self.rlnc_offered
-            || !self.caps.rlnc
-            || self.session.stride() > yip_transport::rlnc_window::MAX_STRIDE
-        {
-            return false;
-        }
-        let peer_one_shard =
-            self.caps.shards.is_none_or(|c| c <= 1) && self.peer_shards.is_none_or(|(c, _)| c <= 1);
-        peer_one_shard || self.data_type(now_ms) == PacketType::SteeredData
+        rlnc_glue::send_allowed(
+            self.rlnc_offered,
+            self.caps.rlnc,
+            self.session.stride(),
+            self.caps.shards,
+            self.peer_shards.map(|(c, _)| c),
+            || self.data_type(now_ms) == PacketType::SteeredData,
+        )
     }
 
     /// Keep a one-symbol `Bulk` or `Default` packet just sent for RLNC
@@ -2004,9 +2019,14 @@ impl DataPlane {
     /// if RLNC is in use and there is more than the packet to cover: a
     /// repair over one packet is a copy, which stays an RS-v1 copy. `false`
     /// when no repair went out, for the caller to send the copy.
+    ///
+    /// Only packets no longer than this one are members, so the repair, as
+    /// long as its longest member, costs the bytes of the copy it replaces: a
+    /// small packet is never padded up to a full-size one. Longer packets are
+    /// covered by their own repairs, whose windows take this one in.
     fn emit_rlnc_repair(&mut self, counter: u64, now_ms: u64) -> bool {
         use yip_transport::rlnc_window::{
-            encode_repair, plan_window, source_meta, RepairHeader, MAX_CODED_LEN, MAX_WINDOW,
+            encode_repair, plan_window, source_meta, RepairHeader, MAX_WINDOW,
         };
         if !self.rlnc_send_ok(now_ms) {
             return false;
@@ -2015,8 +2035,8 @@ impl DataPlane {
             return false;
         };
         let class = wire_glue::flags_to_class(target.class);
-        let limit = usize::from(self.transport.params_for(class).symbol_size).min(MAX_CODED_LEN);
-        if target.ct_len() > limit {
+        let limit = target.ct_len();
+        if !rlnc_glue::fits_one_symbol(limit, self.transport.params_for(class).symbol_size) {
             return false;
         }
         let stride = self.session.stride();
@@ -2025,7 +2045,7 @@ impl DataPlane {
         let (newest, mask, n) = plan_window(counter, stride, &mut members, |c| {
             ring.get(c).is_some_and(|e| e.ct_len() <= limit)
         });
-        if n < 2 {
+        if !rlnc_glue::worth_coding(n) {
             return false;
         }
         let seed = self.rlnc_seed;
@@ -2060,7 +2080,7 @@ impl DataPlane {
             return false;
         };
         let newest_phase = self.rlnc_tx.get(newest).is_some_and(|e| e.phase);
-        self.rlnc_seed = (seed + 1) & yip_transport::rlnc_window::SEED_MASK;
+        self.rlnc_seed = rlnc_glue::next_seed(seed);
         let (object_id, payload_id) = header.to_wire();
         let sym = yip_transport::Symbol {
             object_id,
@@ -2068,11 +2088,7 @@ impl DataPlane {
             payload_id,
             data: coded,
         };
-        let wire_counter = if newest_phase {
-            newest | PHASE_BIT
-        } else {
-            newest
-        };
+        let wire_counter = rlnc_glue::with_phase(newest, newest_phase);
         let frame = wire_glue::symbol_to_frame(self.conn_tag, &sym, wire_counter, class);
         self.rlnc_scratch = sym.data;
         let dg_bytes = self.codec.frame(&frame);
@@ -2213,11 +2229,9 @@ impl DataPlane {
             .retx_budget
             .saturating_add(sym_count.saturating_mul(RETX_EARN_PER_SYMBOL))
             .min(RETX_BUDGET_MAX);
-        if self.rlnc_offered && source_symbols == 1 {
-            // The worker seals it; kept as plaintext, sealed again only if
-            // a repair covers it.
-            self.rlnc_keep_sent(counter, class, effective_inner, false, deferred, now_ms);
-        }
+        // The worker seals it; kept as plaintext (one symbol only, which
+        // `rlnc_keep_into` checks), sealed again only if a repair covers it.
+        self.rlnc_keep_sent(counter, class, effective_inner, false, deferred, now_ms);
         self.object_sent(counter, deferred, now_ms);
 
         Some(crate::pipeline_work::OutboundWorkItem {
@@ -2557,12 +2571,12 @@ impl DataPlane {
             sym.object_size.to_be_bytes(),
             &sym.data,
             now_ms,
+            // Every member kept as plaintext was sealed or forgotten above.
             |c| match ring.get(c) {
-                Some(e) if e.sealed => Member::Known {
+                Some(e) => Member::Known {
                     meta: source_meta(e.bytes.len(), e.phase, e.class),
                     data: &e.bytes,
                 },
-                Some(_) => Member::Unusable,
                 // Neither kept nor delivered: lost (or still on its way).
                 None if session.check_replay(c) => Member::Missing,
                 // Delivered while nothing was kept, or too old to deliver.
@@ -2570,10 +2584,10 @@ impl DataPlane {
             },
         );
         if matches!(outcome, RepairOutcome::Recovered(_)) {
+            // If none opens, nothing is drained: `Outcome::None`.
             self.tun_drained_count = 0;
-            if self.deliver_rlnc_recovered(now_ms) > 0 {
-                return self.tun_outcome(false);
-            }
+            self.deliver_rlnc_recovered(now_ms);
+            return self.tun_outcome(false);
         }
         Outcome::None
     }
@@ -2595,12 +2609,8 @@ impl DataPlane {
             return false;
         }
         let class_idx = wire_glue::class_to_flags(class) & 0x03;
-        let ct_len = if sealed {
-            bytes.len()
-        } else {
-            bytes.len() + 16
-        };
-        if ct_len > yip_transport::rlnc_window::MAX_CODED_LEN {
+        // No symbol size to hold it to here: only MAX_CODED_LEN.
+        if !rlnc_glue::fits_one_symbol(rlnc_glue::ct_len(bytes.len(), sealed), u16::MAX) {
             return false;
         }
         let step = self.session.recv_step();
@@ -2668,8 +2678,8 @@ impl DataPlane {
             return false;
         }
         let pt_len = buf.len();
-        buf.resize(pt_len + 16, 0);
-        let nonce = if phase { counter | PHASE_BIT } else { counter };
+        buf.resize(rlnc_glue::ct_len(pt_len, false), 0);
+        let nonce = rlnc_glue::with_phase(counter, phase);
         match self.recv_cipher.seal_in_place(nonce, buf, pt_len) {
             Ok(len) => {
                 buf.truncate(len);
@@ -2686,6 +2696,21 @@ impl DataPlane {
     /// buffer, as [`Self::process_opened_plaintext_slice`] does for one
     /// packet: for a datagram that releases several (#570).
     fn append_delivered(&mut self, inner: &[u8], now_ms: u64) {
+        self.note_ingress(inner, now_ms);
+        warm_drained(&mut self.tun_drained);
+        let tun_drained = &mut self.tun_drained;
+        let count = &mut self.tun_drained_count;
+        let mut push = |pkt: &[u8]| push_drained(tun_drained, count, pkt);
+        if self.reorder_passthrough {
+            push(inner);
+        } else {
+            self.reorder_buffer.process(inner, self.l2, now_ms, push);
+        }
+    }
+
+    /// Note a delivered inner packet: traffic (when not empty), the
+    /// classifier, the MAC table (L2) and the reorder hold.
+    fn note_ingress(&mut self, inner: &[u8], now_ms: u64) {
         if !inner.is_empty() {
             self.last_traffic_ms = now_ms;
             self.note_data();
@@ -2698,23 +2723,6 @@ impl DataPlane {
             }
         }
         self.refresh_reorder_hold();
-        warm_drained(&mut self.tun_drained);
-        let tun_drained = &mut self.tun_drained;
-        let count = &mut self.tun_drained_count;
-        let mut push = |pkt: &[u8]| {
-            if *count < tun_drained.len() {
-                tun_drained[*count].clear();
-                tun_drained[*count].extend_from_slice(pkt);
-            } else {
-                tun_drained.push(pkt.to_vec());
-            }
-            *count += 1;
-        };
-        if self.reorder_passthrough {
-            push(inner);
-        } else {
-            self.reorder_buffer.process(inner, self.l2, now_ms, push);
-        }
     }
 
     fn deliver_opened_plaintext(&mut self, class: FlowClass, now_ms: u64) -> Outcome<'_> {
@@ -2740,20 +2748,7 @@ impl DataPlane {
         class: FlowClass,
         now_ms: u64,
     ) -> (bool, bool) {
-        if !inner.is_empty() {
-            self.last_traffic_ms = now_ms;
-            self.note_data();
-        }
-        self.transport.observe_ingress(inner, self.l2, now_ms);
-
-        if self.l2 {
-            if let Some(src_mac) = source_mac_from_ethernet_frame(inner) {
-                self.mac_table
-                    .learn(src_mac, SINGLE_REMOTE_PEER_ID, LearnOrigin::Peer, now_ms);
-            }
-        }
-
-        self.refresh_reorder_hold();
+        self.note_ingress(inner, now_ms);
         self.tun_drained_count = 0;
         let mut single_is_inner = false;
         if self.reorder_passthrough {
@@ -2779,13 +2774,7 @@ impl DataPlane {
                     }
                     single_is_inner = false;
                 }
-                if *tun_drained_count < tun_drained.len() {
-                    tun_drained[*tun_drained_count].clear();
-                    tun_drained[*tun_drained_count].extend_from_slice(pkt);
-                } else {
-                    tun_drained.push(pkt.to_vec());
-                }
-                *tun_drained_count += 1;
+                push_drained(tun_drained, tun_drained_count, pkt);
             };
             self.reorder_buffer.process(inner, l2, now_ms, emit);
         }
@@ -2943,8 +2932,8 @@ impl DataPlane {
                 // A one-symbol source is kept for RLNC repairs over it, and
                 // may complete one waiting on it (#570). Only a source
                 // symbol is the object's ciphertext: a copy is coded.
-                let source = sym.payload_id[1..3] == [0, 0]
-                    && sym.data.len() == usize::try_from(sym.object_size).unwrap_or(0);
+                let source =
+                    rlnc_glue::is_source_symbol(sym.payload_id, sym.data.len(), sym.object_size);
                 if source && self.rlnc_on_source(counter, phase, class, &sym.data, true, now_ms) {
                     let pt = std::mem::take(&mut self.inner_scratch);
                     self.tun_drained_count = 0;
@@ -4164,7 +4153,7 @@ impl DataPlane {
             let report = self.detector.report(now_ms);
             // Loss reported: the peer's copies, and so its RLNC repairs,
             // follow. Keep what arrives for them to be taken out of (#570).
-            if !report.missing.is_empty() && self.rlnc_negotiated() {
+            if rlnc_glue::report_wakes_ring(report.missing.len(), self.rlnc_negotiated()) {
                 self.rlnc_rx.mark_active(now_ms);
             }
             let full = report.missing.len() >= MAX_NACK;
@@ -5326,6 +5315,16 @@ mod tests {
             log.insert(c, FlowClass::Bulk, 100);
         }
         assert_eq!(log.order.capacity(), cap, "bounded, no regrowth");
+    }
+
+    #[test]
+    fn push_drained_reuses_buffers_then_adds_them() {
+        let mut bufs = vec![vec![9u8; 4]];
+        let mut count = 0;
+        push_drained(&mut bufs, &mut count, b"ab");
+        assert_eq!((bufs.len(), count, bufs[0].as_slice()), (1, 1, &b"ab"[..]));
+        push_drained(&mut bufs, &mut count, b"cde");
+        assert_eq!((bufs.len(), count, bufs[1].as_slice()), (2, 2, &b"cde"[..]));
     }
 
     #[test]

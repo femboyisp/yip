@@ -100,16 +100,40 @@ pub fn parse_meta(meta: [u8; META_LEN]) -> Option<(usize, bool, u8)> {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RepairHeader {
     /// Plain counter of the newest member.
-    pub newest: u64,
+    newest: u64,
     /// Bit `j`: the counter `newest - (j + 1) * stride` is a member.
-    pub mask: u32,
+    mask: u32,
     /// Distance between two of the sender shard's counters (1..=16).
-    pub stride: u8,
+    stride: u8,
     /// Tells apart repairs over the same members (12 bits).
-    pub seed: u16,
+    seed: u16,
 }
 
 impl RepairHeader {
+    /// Plain counter of the newest member.
+    #[must_use]
+    pub fn newest(&self) -> u64 {
+        self.newest
+    }
+
+    /// Bit `j`: the counter `newest - (j + 1) * stride` is a member.
+    #[must_use]
+    pub fn mask(&self) -> u32 {
+        self.mask
+    }
+
+    /// Distance between two of the sender shard's counters (1..=16).
+    #[must_use]
+    pub fn stride(&self) -> u8 {
+        self.stride
+    }
+
+    /// Tells apart repairs over the same members (12 bits).
+    #[must_use]
+    pub fn seed(&self) -> u16 {
+        self.seed
+    }
+
     /// A header for these fields, or `None` if the wire cannot carry them:
     /// a stride outside `1..=16`, a mask past 24 bits or naming more than
     /// [`MAX_WINDOW`] members, a member below counter 0, or a seed past 12
@@ -331,9 +355,8 @@ impl Row {
         for (a, &b) in self.coeffs.iter_mut().zip(&other.coeffs) {
             *a ^= gf256::mul(c, b);
         }
-        if other.sym.len() > self.sym.len() {
-            self.sym.resize(other.sym.len(), 0);
-        }
+        // Grow to the longer symbol (no-op when already as long).
+        self.sym.resize(self.sym.len().max(other.sym.len()), 0);
         mul_add_row(c, &other.sym, &mut self.sym[..other.sym.len()]);
     }
 
@@ -468,25 +491,21 @@ impl WindowDecoder {
         let mut known = Vec::with_capacity(META_LEN + data.len());
         known.extend_from_slice(&meta);
         known.extend_from_slice(data);
-        let mut reinsert = None;
-        let mut i = 0;
-        while i < self.rows.len() {
-            let a = self.rows[i].coeffs[col];
-            if a != 0 {
-                let row = &mut self.rows[i];
-                row.coeffs[col] = 0;
-                if known.len() > row.sym.len() {
-                    row.sym.resize(known.len(), 0);
-                }
-                mul_add_row(a, &known, &mut row.sym[..known.len()]);
-                if row.pivot == col {
-                    // Only one row has this pivot.
-                    reinsert = Some(self.rows.swap_remove(i));
-                    continue;
-                }
+        for row in &mut self.rows {
+            let a = row.coeffs[col];
+            if a == 0 {
+                continue;
             }
-            i += 1;
+            row.coeffs[col] = 0;
+            row.sym.resize(row.sym.len().max(known.len()), 0);
+            mul_add_row(a, &known, &mut row.sym[..known.len()]);
         }
+        // Only one row has this pivot (its leading 1, so it held the member).
+        let reinsert = self
+            .rows
+            .iter()
+            .position(|r| r.pivot == col)
+            .map(|i| self.rows.swap_remove(i));
         self.cols[col] = None;
         if let Some(row) = reinsert {
             // It no longer has a pivot: insert it afresh.
@@ -549,12 +568,7 @@ impl WindowDecoder {
     /// Hand out every row left with only its pivot: that member is solved.
     fn collect_solved(&mut self) -> usize {
         let mut solved = 0;
-        let mut i = 0;
-        while i < self.rows.len() {
-            if self.rows[i].nonzero() != 1 {
-                i += 1;
-                continue;
-            }
+        while let Some(i) = self.rows.iter().position(|r| r.nonzero() == 1) {
             let row = self.rows.swap_remove(i);
             let counter = self.cols[row.pivot].take();
             let meta = [row.sym[0], row.sym[1], row.sym[2], row.sym[3]];
@@ -830,5 +844,250 @@ mod tests {
             assert!(d.pending() <= MAX_UNKNOWNS);
         }
         assert!(d.dropped_total() > 0);
+    }
+
+    /// Code `members` (counter, ciphertext) under `h`, oldest first.
+    fn code(h: &RepairHeader, members: &[(u64, Vec<u8>)]) -> ([u8; META_LEN], Vec<u8>) {
+        let metas: Vec<[u8; META_LEN]> = members
+            .iter()
+            .map(|(_, d)| source_meta(d.len(), false, 1))
+            .collect();
+        let srcs: Vec<(&[u8], [u8; META_LEN])> = members
+            .iter()
+            .zip(&metas)
+            .map(|((_, d), m)| (d.as_slice(), *m))
+            .collect();
+        let mut coded = Vec::new();
+        let cm = encode_repair(h, &srcs, &mut coded).expect("codes");
+        (cm, coded)
+    }
+
+    #[test]
+    fn getters_and_len_say_what_new_took() {
+        let h = RepairHeader::new(1_000, 0b1011, 3, 0x0abc).unwrap();
+        assert_eq!(
+            (h.newest(), h.mask(), h.stride(), h.seed()),
+            (1_000, 0b1011, 3, 0x0abc)
+        );
+        assert_eq!(h.len(), 4);
+        assert!(!h.is_empty());
+        let (oid, _) = h.to_wire();
+        assert_eq!(oid, (2 << 12) | 0x0abc);
+    }
+
+    /// Sender and receiver must draw the same coefficients from a header:
+    /// the derivation is part of the wire format, pinned here.
+    #[test]
+    fn coefficients_are_pinned_by_the_wire_format() {
+        let cases: [(u64, u32, u64, u16, &[u8]); 3] = [
+            (1_000, 0b1011, 3, 0x0abc, &[171, 51, 247, 110]),
+            ((7 << 32) | 12_345, 0b111, 16, 0x0123, &[103, 220, 45, 111]),
+            (5, 0, 1, 0, &[101]),
+        ];
+        for (newest, mask, stride, seed, want) in cases {
+            let h = RepairHeader::new(newest, mask, stride, seed).unwrap();
+            assert_eq!(&h.coefficients()[..h.len()], want, "{h:?}");
+            assert!(h.coefficients()[h.len()..].iter().all(|&c| c == 0));
+        }
+    }
+
+    #[test]
+    fn encode_refuses_a_wrong_count_an_empty_member_or_one_too_long() {
+        let h = RepairHeader::new(2, 1, 1, 0).unwrap();
+        let m = source_meta(10, false, 0);
+        let d = ct(1, 10);
+        let mut out = Vec::new();
+        assert!(
+            encode_repair(&h, &[(&d, m)], &mut out).is_none(),
+            "one of two"
+        );
+        assert!(
+            encode_repair(&h, &[(&[], m), (&d, m)], &mut out).is_none(),
+            "empty"
+        );
+        let max = ct(2, MAX_CODED_LEN);
+        assert!(encode_repair(&h, &[(&max, m), (&d, m)], &mut out).is_some());
+        assert_eq!(out.len(), MAX_CODED_LEN);
+        let over = ct(2, MAX_CODED_LEN + 1);
+        assert!(encode_repair(&h, &[(&over, m), (&d, m)], &mut out).is_none());
+    }
+
+    /// Equations over members of different lengths combine whichever is
+    /// longer, in either order of arrival.
+    #[test]
+    fn equations_of_different_lengths_combine() {
+        let x = (10u64, ct(10, 600));
+        let y = (11u64, ct(11, 50));
+        let z = (12u64, ct(12, 50));
+        let long = RepairHeader::new(11, 1, 1, 0).unwrap(); // x, y
+        let short = RepairHeader::new(12, 1, 1, 0).unwrap(); // y, z
+        let (lm, lc) = code(&long, &[x.clone(), y.clone()]);
+        let (sm, sc) = code(&short, &[y.clone(), z.clone()]);
+        let zmeta = source_meta(z.1.len(), false, 1);
+
+        // Long first, then the short one solves both.
+        let mut d = WindowDecoder::new();
+        assert_eq!(
+            d.on_repair(&long, lm, &lc, 0, |_| Member::Missing),
+            RepairOutcome::Pending
+        );
+        assert_eq!(d.pending(), 1);
+        let out = d.on_repair(&short, sm, &sc, 0, |c| match c {
+            12 => Member::Known {
+                meta: zmeta,
+                data: &z.1,
+            },
+            _ => Member::Missing,
+        });
+        assert_eq!(out, RepairOutcome::Recovered(2));
+        let mut got: Vec<(u64, Vec<u8>)> = std::iter::from_fn(|| d.pop_recovered())
+            .map(|r| (r.counter, r.data))
+            .collect();
+        got.sort();
+        assert_eq!(got, vec![x.clone(), y.clone()]);
+        assert_eq!(d.recovered_total(), 2);
+        assert_eq!(d.dropped_total(), 0);
+
+        // Short first (y, z unknown), then the long one, then z late.
+        let mut d = WindowDecoder::new();
+        assert_eq!(
+            d.on_repair(&short, sm, &sc, 0, |_| Member::Missing),
+            RepairOutcome::Pending
+        );
+        assert_eq!(
+            d.on_repair(&long, lm, &lc, 0, |_| Member::Missing),
+            RepairOutcome::Pending
+        );
+        assert_eq!(d.pending(), 2);
+        assert_eq!(d.on_source(12, zmeta, &z.1), 2);
+        let mut got: Vec<(u64, Vec<u8>)> = std::iter::from_fn(|| d.pop_recovered())
+            .map(|r| (r.counter, r.data))
+            .collect();
+        got.sort();
+        assert_eq!(got, vec![x, y]);
+        assert_eq!(d.recovered_total(), 2);
+    }
+
+    #[test]
+    fn waiting_on_names_only_unknowns_of_pending_equations() {
+        let h = RepairHeader::new(2, 1, 1, 0).unwrap();
+        let (cm, coded) = code(&h, &[(1, ct(1, 20)), (2, ct(2, 20))]);
+        let mut d = WindowDecoder::new();
+        assert!(!d.is_waiting_on(1));
+        let _ = d.on_repair(&h, cm, &coded, 0, |_| Member::Missing);
+        assert!(d.is_waiting_on(1) && d.is_waiting_on(2));
+        assert!(!d.is_waiting_on(3));
+    }
+
+    #[test]
+    fn a_coded_symbol_may_be_max_coded_len_long_and_no_longer() {
+        let h = RepairHeader::new(2, 1, 1, 0).unwrap();
+        let (cm, coded) = code(&h, &[(1, ct(1, MAX_CODED_LEN)), (2, ct(2, 10))]);
+        assert_eq!(coded.len(), MAX_CODED_LEN);
+        let mut d = WindowDecoder::new();
+        assert_eq!(
+            d.on_repair(&h, cm, &coded, 0, |_| Member::Missing),
+            RepairOutcome::Pending
+        );
+        let mut longer = coded.clone();
+        longer.push(0);
+        assert_eq!(
+            d.on_repair(&h, cm, &longer, 0, |_| Member::Missing),
+            RepairOutcome::Malformed
+        );
+        assert_eq!(d.pending(), 1);
+    }
+
+    #[test]
+    fn a_late_member_may_be_max_coded_len_long_and_no_longer() {
+        let a = (1u64, ct(1, MAX_CODED_LEN));
+        let b = (2u64, ct(2, 10));
+        let h = RepairHeader::new(2, 1, 1, 0).unwrap();
+        let (cm, coded) = code(&h, &[a.clone(), b.clone()]);
+        let meta = source_meta(a.1.len(), false, 1);
+        let mut d = WindowDecoder::new();
+        let _ = d.on_repair(&h, cm, &coded, 0, |_| Member::Missing);
+        let mut over = a.1.clone();
+        over.push(0);
+        assert_eq!(d.on_source(1, meta, &over), 0, "too long: ignored");
+        assert!(d.is_waiting_on(1) && d.is_waiting_on(2));
+        assert_eq!(d.on_source(1, meta, &a.1), 1);
+        assert_eq!(d.pop_recovered().map(|r| (r.counter, r.data)), Some(b));
+    }
+
+    /// A late member longer than the equation it completes (a sender that
+    /// coded it short) must not break the decoder.
+    #[test]
+    fn a_late_member_longer_than_its_equation_is_taken_in() {
+        let h = RepairHeader::new(2, 1, 1, 0).unwrap();
+        let (cm, coded) = code(&h, &[(1, ct(1, 40)), (2, ct(2, 50))]);
+        let mut d = WindowDecoder::new();
+        let _ = d.on_repair(&h, cm, &coded, 0, |_| Member::Missing);
+        let long = ct(1, 300);
+        let _ = d.on_source(1, source_meta(long.len(), false, 1), &long);
+        assert!(!d.is_waiting_on(1));
+    }
+
+    /// With every column taken, a new unknown evicts the oldest one and
+    /// exactly the equations that hold it.
+    #[test]
+    fn eviction_drops_the_oldest_unknown_and_only_its_equations() {
+        let mut d = WindowDecoder::new();
+        for base in [0u64, 100] {
+            // 16 unknowns each: counters base+1 ..= base+16.
+            let h = RepairHeader::new(base + 16, 0x7fff, 1, 0).unwrap();
+            let members: Vec<(u64, Vec<u8>)> =
+                (base + 1..=base + 16).map(|c| (c, ct(c, 30))).collect();
+            let (cm, coded) = code(&h, &members);
+            assert_eq!(
+                d.on_repair(&h, cm, &coded, 0, |_| Member::Missing),
+                RepairOutcome::Pending
+            );
+        }
+        assert_eq!((d.pending(), d.dropped_total()), (2, 0));
+        let h = RepairHeader::new(201, 1, 1, 0).unwrap();
+        let (cm, coded) = code(&h, &[(200, ct(200, 30)), (201, ct(201, 30))]);
+        assert_eq!(
+            d.on_repair(&h, cm, &coded, 0, |_| Member::Missing),
+            RepairOutcome::Pending
+        );
+        assert_eq!(d.dropped_total(), 1, "only the equation over 1..=16");
+        assert_eq!(d.pending(), 2);
+        assert!(!d.is_waiting_on(1));
+        assert!(d.is_waiting_on(101) && d.is_waiting_on(200) && d.is_waiting_on(201));
+        // The equation over 101..=116 survived whole: its other members
+        // arriving late give 101 back.
+        let mut solved = 0;
+        for c in 102..=116u64 {
+            let data = ct(c, 30);
+            solved += d.on_source(c, source_meta(data.len(), false, 1), &data);
+        }
+        assert_eq!(solved, 1);
+        assert_eq!(
+            d.pop_recovered().map(|r| (r.counter, r.data)),
+            Some((101, ct(101, 30)))
+        );
+    }
+
+    #[test]
+    fn expiry_counts_each_equation_dropped_and_frees_its_unknowns() {
+        let mut d = WindowDecoder::new();
+        for (newest, t) in [(2u64, 0u64), (4, 0), (6, 600)] {
+            let h = RepairHeader::new(newest, 1, 1, 0).unwrap();
+            let (cm, coded) = code(
+                &h,
+                &[(newest - 1, ct(newest - 1, 20)), (newest, ct(newest, 20))],
+            );
+            let _ = d.on_repair(&h, cm, &coded, t, |_| Member::Missing);
+        }
+        assert_eq!(d.pending(), 3);
+        // At 1100 the two from 0 are past ROW_TTL_MS, the one from 600 not.
+        let h = RepairHeader::new(51, 1, 1, 0).unwrap();
+        let (cm, coded) = code(&h, &[(50, ct(50, 20)), (51, ct(51, 20))]);
+        let _ = d.on_repair(&h, cm, &coded, 1_100, |_| Member::Missing);
+        assert_eq!(d.dropped_total(), 2);
+        assert_eq!(d.pending(), 2);
+        assert!(!d.is_waiting_on(1) && !d.is_waiting_on(3));
+        assert!(d.is_waiting_on(5) && d.is_waiting_on(50));
     }
 }

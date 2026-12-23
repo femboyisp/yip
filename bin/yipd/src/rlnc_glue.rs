@@ -29,6 +29,83 @@ pub(crate) const ACTIVE_MS: u64 = 3_000;
 /// Spare buffers kept for reuse.
 const POOL_CAP: usize = 32;
 
+/// AEAD tag bytes a seal adds.
+pub(crate) const TAG_LEN: usize = 16;
+
+/// Phase bit of a wire counter.
+const PHASE_BIT: u64 = 1 << 63;
+
+/// The ciphertext length of an object held as `len` bytes: those bytes, or
+/// their seal when they are plaintext (`!sealed`).
+pub(crate) fn ct_len(len: usize, sealed: bool) -> usize {
+    if sealed {
+        len
+    } else {
+        len + TAG_LEN
+    }
+}
+
+/// Whether an object of `ct_len` ciphertext bytes can be coded at a
+/// `symbol_size`: it fits one symbol and [`MAX_CODED_LEN`].
+///
+/// [`MAX_CODED_LEN`]: yip_transport::rlnc_window::MAX_CODED_LEN
+pub(crate) fn fits_one_symbol(ct_len: usize, symbol_size: u16) -> bool {
+    ct_len <= usize::from(symbol_size).min(yip_transport::rlnc_window::MAX_CODED_LEN)
+}
+
+/// Whether a window of `members` is worth an RLNC repair: one member is a
+/// copy, which stays an RS-v1 copy.
+pub(crate) fn worth_coding(members: usize) -> bool {
+    members >= 2
+}
+
+/// The seed after `seed`, within its 12 bits.
+pub(crate) fn next_seed(seed: u16) -> u16 {
+    seed.wrapping_add(1) & yip_transport::rlnc_window::SEED_MASK
+}
+
+/// `counter` with its key `phase` in the top bit: the wire counter, and the
+/// AEAD nonce.
+pub(crate) fn with_phase(counter: u64, phase: bool) -> u64 {
+    if phase {
+        counter | PHASE_BIT
+    } else {
+        counter
+    }
+}
+
+/// Whether a received symbol is an object's own one symbol, its ciphertext:
+/// symbol index 0 and as long as the object. A copy is coded.
+pub(crate) fn is_source_symbol(payload_id: [u8; 4], data_len: usize, object_size: u32) -> bool {
+    payload_id[1..3] == [0, 0] && usize::try_from(object_size).is_ok_and(|s| s == data_len)
+}
+
+/// Whether a loss report with `missing` entries wakes the receive ring: the
+/// peer will send repairs for those losses, if RLNC is `negotiated`.
+pub(crate) fn report_wakes_ring(missing: usize, negotiated: bool) -> bool {
+    missing > 0 && negotiated
+}
+
+/// Whether repairs to a peer may go out as RLNC: both sides said so, the
+/// sender's `stride` fits a repair header, and the peer hands each repair to
+/// the shard holding its members: it has one shard (by its `caps_shards` and
+/// the `peer_shards` it counts with), or it steers by counter (`steered`,
+/// asked only when it has several).
+pub(crate) fn send_allowed(
+    offered: bool,
+    peer_rlnc: bool,
+    stride: u64,
+    caps_shards: Option<u8>,
+    peer_shards: Option<u8>,
+    steered: impl FnOnce() -> bool,
+) -> bool {
+    if !offered || !peer_rlnc || stride > yip_transport::rlnc_window::MAX_STRIDE {
+        return false;
+    }
+    let one_shard = caps_shards.is_none_or(|c| c <= 1) && peer_shards.is_none_or(|c| c <= 1);
+    one_shard || steered()
+}
+
 /// One kept object.
 #[derive(Debug)]
 pub(crate) struct Entry {
@@ -47,11 +124,7 @@ pub(crate) struct Entry {
 impl Entry {
     /// Its ciphertext length.
     pub fn ct_len(&self) -> usize {
-        if self.sealed {
-            self.bytes.len()
-        } else {
-            self.bytes.len() + 16
-        }
+        ct_len(self.bytes.len(), self.sealed)
     }
 }
 
@@ -135,6 +208,12 @@ impl SourceRing {
         self.map.len()
     }
 
+    /// Spare buffers held for reuse.
+    #[cfg(test)]
+    fn pool_len(&self) -> usize {
+        self.pool.len()
+    }
+
     /// Once inactive, let everything go, plaintext wiped.
     pub fn sweep(&mut self, now_ms: u64) {
         if self.is_active(now_ms) || self.map.is_empty() {
@@ -198,5 +277,66 @@ mod tests {
         assert_eq!(r.len(), 1);
         r.sweep(100 + ACTIVE_MS);
         assert_eq!(r.len(), 0);
+    }
+
+    #[test]
+    fn forget_lets_one_object_go_and_pools_its_buffer() {
+        let mut r = SourceRing::default();
+        r.keep(1, false, 1, &[1; 8], true, 0);
+        r.keep(2, false, 1, &[2; 8], true, 0);
+        r.forget(1);
+        assert!(r.get(1).is_none());
+        assert!(r.get(2).is_some());
+        assert_eq!(r.len(), 1);
+        assert_eq!(r.pool_len(), 1);
+    }
+
+    #[test]
+    fn the_pool_holds_at_most_pool_cap_buffers_and_a_sweep_keeps_a_quarter() {
+        let mut r = SourceRing::default();
+        for c in 0..40u64 {
+            r.keep(c, false, 1, &[3; 8], c % 2 == 0, 0);
+        }
+        for c in 0..40u64 {
+            r.forget(c);
+        }
+        assert_eq!(r.pool_len(), POOL_CAP);
+        // Buffers come back out of the pool.
+        for c in 0..20u64 {
+            r.keep(c, false, 1, &[4; 8], true, 0);
+        }
+        assert_eq!(r.pool_len(), POOL_CAP - 20);
+        r.sweep(0);
+        assert_eq!(r.len(), 0);
+        assert_eq!(r.pool_len(), POOL_CAP / 4);
+    }
+
+    #[test]
+    fn decisions_hold_at_their_edges() {
+        use yip_transport::rlnc_window::{MAX_CODED_LEN, MAX_STRIDE};
+        assert_eq!((ct_len(100, true), ct_len(100, false)), (100, 116));
+        assert!(fits_one_symbol(1436, 1436) && !fits_one_symbol(1437, 1436));
+        assert!(fits_one_symbol(MAX_CODED_LEN, 4000));
+        assert!(!fits_one_symbol(MAX_CODED_LEN + 1, 4000));
+        assert!(!worth_coding(1) && worth_coding(2));
+        assert_eq!((next_seed(0), next_seed(5), next_seed(0x0fff)), (1, 6, 0));
+        assert_eq!(with_phase(5, false), 5);
+        assert_eq!(with_phase(5, true), 5 | (1 << 63));
+        assert!(is_source_symbol([1, 0, 0, 0], 300, 300));
+        assert!(!is_source_symbol([1, 0, 1, 0], 300, 300), "a copy");
+        assert!(!is_source_symbol([1, 0, 0, 0], 299, 300), "a piece");
+        assert!(report_wakes_ring(1, true));
+        assert!(!report_wakes_ring(0, true) && !report_wakes_ring(3, false));
+
+        let ok = |stride, caps, peer, steered: bool| {
+            send_allowed(true, true, stride, caps, peer, || steered)
+        };
+        assert!(ok(MAX_STRIDE, None, None, false));
+        assert!(!ok(MAX_STRIDE + 1, None, None, true));
+        assert!(ok(1, Some(1), Some(1), false));
+        assert!(!ok(1, Some(2), None, false) && ok(1, Some(2), None, true));
+        assert!(!ok(1, None, Some(2), false) && ok(1, None, Some(2), true));
+        assert!(!send_allowed(false, true, 1, None, None, || true));
+        assert!(!send_allowed(true, false, 1, None, None, || true));
     }
 }

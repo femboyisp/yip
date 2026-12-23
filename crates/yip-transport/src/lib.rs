@@ -41,8 +41,8 @@ pub use pmtu::{
 
 pub mod fec;
 pub use fec::{
-    codec_of, hash_key, shard_for_fec_symbol, FecCodec, FecEncoder, FecReassembler,
-    FecScratchArena, ObjState, ObjectTable, Symbol,
+    hash_key, shard_for_fec_symbol, FecCodec, FecEncoder, FecReassembler, FecScratchArena,
+    ObjState, ObjectTable, Symbol,
 };
 
 pub mod gf256;
@@ -739,6 +739,46 @@ impl Transport {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The negotiated codec, RLNC repairs sent and RLNC recoveries are kept
+    /// and counted where the data plane reads them (#570).
+    #[test]
+    fn rlnc_codec_repairs_and_recoveries_are_kept_and_counted() {
+        use rlnc_window::{encode_repair, source_meta, Member, RepairHeader, RepairOutcome};
+        let mut t = Transport::new(vec![], 1200);
+        assert_eq!(t.fec_codec(), FecCodec::Rs);
+        t.set_fec_codec(FecCodec::Rlnc);
+        assert_eq!(t.fec_codec(), FecCodec::Rlnc);
+
+        let before = t.total_symbols_tx();
+        t.note_rlnc_repair();
+        t.note_rlnc_repair();
+        assert_eq!(t.rlnc_repairs_built(), 2);
+        assert_eq!(t.total_symbols_tx(), before + 2);
+
+        // One repair over two members, one lost: the transport's own
+        // decoder recovers it, and the recovery counts.
+        let h = RepairHeader::new(2, 1, 1, 0).unwrap();
+        let a = vec![0x11u8; 40];
+        let b = vec![0x22u8; 60];
+        let (ma, mb) = (source_meta(40, false, 0), source_meta(60, false, 0));
+        let mut coded = Vec::new();
+        let cm = encode_repair(&h, &[(&a, ma), (&b, mb)], &mut coded).unwrap();
+        let recovered_before = t.fec_recovered_count();
+        let out = t
+            .rlnc_decoder_mut()
+            .on_repair(&h, cm, &coded, 0, |c| match c {
+                1 => Member::Known { meta: ma, data: &a },
+                _ => Member::Missing,
+            });
+        assert_eq!(out, RepairOutcome::Recovered(1));
+        assert_eq!(t.rlnc_decoder().recovered_total(), 1);
+        assert_eq!(t.fec_recovered_count(), recovered_before + 1);
+        assert_eq!(
+            t.rlnc_decoder_mut().pop_recovered().map(|r| r.data),
+            Some(b)
+        );
+    }
 
     fn tcp_with_flags(flags: u8, payload: usize) -> Vec<u8> {
         let total = u16::try_from(40 + payload).unwrap();

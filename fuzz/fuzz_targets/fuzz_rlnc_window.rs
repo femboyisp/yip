@@ -39,7 +39,7 @@ fuzz_target!(|data: &[u8]| {
             let n = h.members(&mut m);
             assert!((1..=MAX_WINDOW).contains(&n));
             assert_eq!(m[n - 1], newest);
-            assert!(newest - m[0] <= 24 * u64::from(h.stride));
+            assert!(newest - m[0] <= 24 * u64::from(h.stride()));
             let known = body.get(..body.len() / 2).unwrap_or(&[]);
             let mut i = 0;
             let _ = d.on_repair(&h, meta, body, now_ms, |_| {

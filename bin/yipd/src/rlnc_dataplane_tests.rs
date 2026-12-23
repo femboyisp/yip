@@ -76,6 +76,8 @@ struct Run {
     got: BTreeSet<u32>,
     rlnc_repairs: u64,
     rs_copies: usize,
+    /// Bytes of every datagram but the packets' own, sent (lost or not).
+    extra_bytes: usize,
 }
 
 /// Send `n` packets from `a` to `b` with copies at `ratio`, eight to a
@@ -97,6 +99,7 @@ fn lossy_run(
         got: BTreeSet::new(),
         rlnc_repairs: 0,
         rs_copies: 0,
+        extra_bytes: 0,
     };
     let t0 = 1_000u64;
     let mut last_t = t0;
@@ -160,6 +163,7 @@ fn random_loss_run(a: &mut DataPlane, b: &mut DataPlane, n: u32, seed: u64, pct:
         got: BTreeSet::new(),
         rlnc_repairs: 0,
         rs_copies: 0,
+        extra_bytes: 0,
     };
     let t0 = 1_000u64;
     let mut last_t = t0;
@@ -169,6 +173,9 @@ fn random_loss_run(a: &mut DataPlane, b: &mut DataPlane, n: u32, seed: u64, pct:
         let inner = packet(i, 400 + (i as usize * 37) % 700);
         let dgs = a.on_tun_packet(&inner, t).to_vec();
         for (k, dg) in dgs.iter().enumerate() {
+            if k > 0 {
+                run.extra_bytes += dg.bytes.len();
+            }
             if drop() {
                 if k == 0 {
                     run.lost.insert(i);
@@ -181,6 +188,7 @@ fn random_loss_run(a: &mut DataPlane, b: &mut DataPlane, n: u32, seed: u64, pct:
     let mut rest = Vec::new();
     a.take_copies(last_t + 100, &mut rest);
     for dg in &rest {
+        run.extra_bytes += dg.bytes.len();
         if !drop() {
             give(b, dg, last_t + 100, &mut run);
         }
@@ -271,8 +279,10 @@ fn an_unsteered_sharded_peer_gets_rs() {
 /// Lost packets that were owed a copy come back from it either way, so
 /// the difference is a packet whose copy is lost too: under RS it is gone,
 /// under RLNC the repairs owed to the packets around it still cover it. With
-/// random loss of 20% of all datagrams, RLNC must leave far fewer packets
-/// lost than RS, at the same number of repair symbols.
+/// random loss of 20% of all datagrams, RLNC must leave at most half the
+/// packets lost that RS does, in the same repair datagrams and bytes. (Its
+/// members are never longer than the target, so a small packet's repair
+/// covers fewer packets: the price of costing no more bytes than a copy.)
 #[test]
 fn rlnc_recovers_losses_rs_copies_cannot_at_the_same_cost() {
     let (mut a, mut b) = pair(true, true);
@@ -282,15 +292,17 @@ fn rlnc_recovers_losses_rs_copies_cannot_at_the_same_cost() {
 
     assert!(rlnc.rlnc_repairs > 0, "RLNC repairs went out");
     assert_eq!(rs.rlnc_repairs, 0);
-    // The same wire cost: one repair symbol per copy owed, either way.
+    // The same wire cost: one repair per copy owed, each as long as the
+    // copy it replaces, so the same bytes too.
     assert_eq!(rlnc.rlnc_repairs as usize + rlnc.rs_copies, rs.rs_copies);
+    assert_eq!(rlnc.extra_bytes, rs.extra_bytes);
     assert!(!rs.lost.is_empty() && !rlnc.lost.is_empty());
 
     let rs_missing = rs.lost.difference(&rs.got).count();
     let rlnc_missing = rlnc.lost.difference(&rlnc.got).count();
     assert!(rs_missing > 0, "RS left no loss: the run proves nothing");
     assert!(
-        rlnc_missing * 4 <= rs_missing,
+        rlnc_missing * 2 <= rs_missing,
         "RLNC left {rlnc_missing} lost, RS {rs_missing}"
     );
     assert!(b.transport.fec_recovered_count() > b2.transport.fec_recovered_count());
@@ -404,4 +416,232 @@ fn a_clean_link_keeps_nothing() {
     assert_eq!(a.rlnc_tx.len(), 0);
     assert_eq!(b.rlnc_rx.len(), 0);
     assert_eq!(a.transport.rlnc_repairs_built(), 0);
+}
+
+#[test]
+fn the_process_wide_offer_is_set_and_read() {
+    set_rlnc_offered(true);
+    assert!(rlnc_offered_now());
+    set_rlnc_offered(false);
+    assert!(!rlnc_offered_now());
+}
+
+#[test]
+fn rlnc_is_negotiated_only_when_both_offer() {
+    let (mut a, _b) = pair(true, true);
+    for (offered, peer) in [(true, true), (true, false), (false, true), (false, false)] {
+        a.rlnc_offered = offered;
+        a.caps.rlnc = peer;
+        assert_eq!(a.rlnc_negotiated(), offered && peer, "{offered} {peer}");
+    }
+}
+
+/// The receiver keeps only `Bulk` and `Default` one-symbol objects, only
+/// with RLNC negotiated, and only up to `MAX_CODED_LEN` of ciphertext.
+#[test]
+fn a_received_source_is_kept_only_when_it_can_be_a_member() {
+    use yip_transport::rlnc_window::MAX_CODED_LEN;
+    fn keep(b: &mut DataPlane, c: u64, class: FlowClass, len: usize, sealed: bool) -> bool {
+        // Nothing waits on `c`: never a recovery.
+        assert!(!b.rlnc_on_source(c, false, class, &vec![1u8; len], sealed, 1_000));
+        b.rlnc_rx.get(c).is_some()
+    }
+    let (_a, mut b) = pair(true, true);
+    b.rlnc_rx.mark_active(1_000);
+    assert!(!keep(&mut b, 1, FlowClass::Realtime, 100, true));
+    assert!(keep(&mut b, 2, FlowClass::Bulk, MAX_CODED_LEN, true));
+    assert!(!keep(&mut b, 3, FlowClass::Bulk, MAX_CODED_LEN + 1, true));
+    assert!(keep(
+        &mut b,
+        4,
+        FlowClass::Default,
+        MAX_CODED_LEN - 16,
+        false
+    ));
+    assert!(!keep(
+        &mut b,
+        5,
+        FlowClass::Default,
+        MAX_CODED_LEN - 15,
+        false
+    ));
+    b.caps.rlnc = false;
+    assert!(!keep(&mut b, 6, FlowClass::Default, 100, true));
+}
+
+/// One sent packet: its counter, class, inner packet and datagram.
+struct SentPacket {
+    counter: u64,
+    class: FlowClass,
+    inner: Vec<u8>,
+    dg: yip_io::poll::EgressDatagram,
+}
+
+/// `n` packets of 300 bytes from `a`, eight to a millisecond from `t0`, a
+/// copy owed to each: the packets, and every repair or copy sent.
+fn capture(
+    a: &mut DataPlane,
+    n: u32,
+    t0: u64,
+) -> (Vec<SentPacket>, Vec<yip_io::poll::EgressDatagram>) {
+    a.transport.set_fec_repair_ratio(1.0);
+    let mut sent = Vec::new();
+    let mut repairs = Vec::new();
+    for i in 1..=n {
+        let t = t0 + u64::from(i / 8);
+        let inner = packet(i, 300);
+        let counter = a.session.send_counter();
+        let dgs = a.on_tun_packet(&inner, t).to_vec();
+        let class = a.sent_log.map.get(&counter).map(|&(c, _)| c).unwrap();
+        repairs.extend(dgs[1..].iter().cloned());
+        sent.push(SentPacket {
+            counter,
+            class,
+            inner,
+            dg: dgs[0].clone(),
+        });
+    }
+    a.take_copies(t0 + 1_000, &mut repairs);
+    (sent, repairs)
+}
+
+/// Give `b` the packets not in `lost`, opened by the pipeline's workers
+/// (`preopened`) or as datagrams, then repairs one at a time until `b`
+/// waits on every lost packet. Returns what was delivered.
+fn deliver_until_waiting(
+    b: &mut DataPlane,
+    sent: &[SentPacket],
+    repairs: &[yip_io::poll::EgressDatagram],
+    lost: &[u32],
+    preopened: bool,
+    t: u64,
+) -> BTreeSet<u32> {
+    let mut got = BTreeSet::new();
+    for (i, p) in (1u32..).zip(sent) {
+        if lost.contains(&i) {
+            continue;
+        }
+        let out = if preopened {
+            b.on_preopened_single_symbol(p.counter, p.class, &p.inner, t)
+        } else {
+            b.on_udp_datagram(&p.dg.bytes, t)
+        };
+        got.extend(delivered(out).iter().map(|p| packet_id(p)));
+    }
+    let waiting = |b: &DataPlane| {
+        lost.iter().all(|&i| {
+            b.transport
+                .rlnc_decoder()
+                .is_waiting_on(sent[i as usize - 1].counter)
+        })
+    };
+    for dg in repairs {
+        if waiting(b) {
+            break;
+        }
+        got.extend(
+            delivered(b.on_udp_datagram(&dg.bytes, t))
+                .iter()
+                .map(|p| packet_id(p)),
+        );
+    }
+    assert!(
+        waiting(b),
+        "a repair over all of {lost:?} left them unknown"
+    );
+    got
+}
+
+/// Hand `b` the lost packet `p` late; returns what that delivered.
+fn late(b: &mut DataPlane, p: &SentPacket, preopened: bool, t: u64) -> BTreeSet<u32> {
+    let out = if preopened {
+        b.on_preopened_single_symbol(p.counter, p.class, &p.inner, t)
+    } else {
+        b.on_udp_datagram(&p.dg.bytes, t)
+    };
+    delivered(out).iter().map(|p| packet_id(p)).collect()
+}
+
+/// Two losses under one repair: the repair waits; the second lost packet
+/// arriving late completes it and both are delivered, on either receive
+/// path.
+#[test]
+fn a_late_source_completes_a_waiting_repair() {
+    for preopened in [false, true] {
+        let (mut a, mut b) = pair(true, true);
+        let (sent, repairs) = capture(&mut a, 24, 1_000);
+        let got = deliver_until_waiting(&mut b, &sent, &repairs, &[3, 4], preopened, 1_010);
+        assert!(!got.contains(&3) && !got.contains(&4), "{preopened}");
+        b.last_traffic_ms = 0;
+        let late_got = late(&mut b, &sent[3], preopened, 1_020);
+        assert_eq!(late_got, BTreeSet::from([3, 4]), "{preopened}");
+        assert_eq!(b.last_traffic_ms, 1_020);
+        assert!(!b.transport.rlnc_decoder().is_waiting_on(sent[2].counter));
+    }
+}
+
+/// Three losses under one repair: one arriving late is delivered alone and
+/// the repair goes on waiting for the other two.
+#[test]
+fn a_late_source_that_completes_nothing_is_delivered_alone() {
+    for preopened in [false, true] {
+        let (mut a, mut b) = pair(true, true);
+        let (sent, repairs) = capture(&mut a, 24, 1_000);
+        let _ = deliver_until_waiting(&mut b, &sent, &repairs, &[3, 4, 5], preopened, 1_010);
+        assert_eq!(
+            late(&mut b, &sent[4], preopened, 1_020),
+            BTreeSet::from([5])
+        );
+        assert!(b.transport.rlnc_decoder().is_waiting_on(sent[2].counter));
+        assert!(b.transport.rlnc_decoder().is_waiting_on(sent[3].counter));
+    }
+}
+
+/// A repair over packets the receiver delivered while it kept nothing
+/// (its ring idle) cannot be used: it is dropped, not kept as unknowns.
+#[test]
+fn a_repair_over_packets_delivered_but_not_kept_is_dropped() {
+    let (mut a, mut b) = pair(true, true);
+    // Long after the exchange: `b`'s ring has gone idle.
+    let t0 = 10_000;
+    assert!(!b.rlnc_rx.is_active(t0));
+    let (sent, repairs) = capture(&mut a, 24, t0);
+    assert!(a.transport.rlnc_repairs_built() > 0);
+    for p in &sent {
+        let _ = b.on_udp_datagram(&p.dg.bytes, t0 + 5);
+    }
+    for dg in &repairs {
+        assert!(delivered(b.on_udp_datagram(&dg.bytes, t0 + 6)).is_empty());
+    }
+    assert_eq!(b.transport.rlnc_decoder().pending(), 0);
+}
+
+/// The pipeline sender keeps plaintext; its RLNC repairs seal it again and
+/// recover a loss at the peer.
+#[test]
+fn a_pipeline_sender_codes_repairs_from_kept_plaintext() {
+    let (mut a, mut b) = pair(true, true);
+    a.transport.set_fec_repair_ratio(1.0);
+    let mut got = BTreeSet::new();
+    for i in 1..=24u32 {
+        let t = 1_000 + u64::from(i / 8);
+        let inner = packet(i, 300);
+        let counter = a.session.send_counter();
+        let item = a.prepare_outbound_item(&inner, 0, t).expect("planned");
+        if i != 3 {
+            let out = b.on_preopened_single_symbol(counter, item.class, &inner, t);
+            got.extend(delivered(out).iter().map(|p| packet_id(p)));
+        }
+    }
+    let mut repairs = Vec::new();
+    a.take_copies(2_000, &mut repairs);
+    assert!(a.transport.rlnc_repairs_built() > 0);
+    for dg in &repairs {
+        got.extend(
+            delivered(b.on_udp_datagram(&dg.bytes, 1_010))
+                .iter()
+                .map(|p| packet_id(p)),
+        );
+    }
+    assert_eq!(got, (1..=24).collect::<BTreeSet<u32>>());
 }

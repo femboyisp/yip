@@ -1057,6 +1057,13 @@ fn flush_peer_block(
 // ── Config::parse ─────────────────────────────────────────────────────────────
 
 impl Config {
+    /// Whether this node offers RLNC-v1 repairs to its peers
+    /// (`fec_codec = rlnc`, #570).
+    #[must_use]
+    pub fn offers_rlnc(&self) -> bool {
+        self.fec_codec == yip_transport::FecCodec::Rlnc
+    }
+
     /// Parse a `key=value` config text into a [`Config`].
     ///
     /// Lines beginning with `#` and blank lines are ignored.
@@ -2154,8 +2161,10 @@ mod tests {
     fn fec_codec_defaults_to_rs_and_parses() {
         let c = parse_min_config("");
         assert_eq!(c.fec_codec, yip_transport::FecCodec::Rs);
+        assert!(!c.offers_rlnc());
         let c = parse_min_config("fec_codec = rlnc\n");
         assert_eq!(c.fec_codec, yip_transport::FecCodec::Rlnc);
+        assert!(c.offers_rlnc());
         let c = parse_min_config("fec_codec = RS\n");
         assert_eq!(c.fec_codec, yip_transport::FecCodec::Rs);
         assert!(parse_min_config_err("fec_codec = raptorq\n").contains("fec_codec"));

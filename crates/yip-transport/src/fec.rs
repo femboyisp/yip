@@ -32,16 +32,6 @@ pub enum FecCodec {
     Rlnc,
 }
 
-/// The codec a symbol's `payload_id` names, `None` for an unknown tag.
-#[must_use]
-pub fn codec_of(payload_id: &[u8; 4]) -> Option<FecCodec> {
-    match payload_id[0] {
-        CODEC_RS_V1 => Some(FecCodec::Rs),
-        crate::rlnc_window::CODEC_RLNC_V1 => Some(FecCodec::Rlnc),
-        _ => None,
-    }
-}
-
 /// Canonical `payload_id` for a single-symbol (`K == 1`, `symbol_index == 0`,
 /// `scheme == 0`) RS-v1 frame.
 pub const SINGLE_SYMBOL_PAYLOAD_ID: [u8; 4] = [CODEC_RS_V1, 0, 0, 0];
