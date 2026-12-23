@@ -28,6 +28,7 @@ A baseline commented configuration file is maintained at [`example.config`](../e
   - [Anti-DPI Obfuscation & Traffic Defense (`[obfuscation]`)](#anti-dpi-obfuscation--traffic-defense-obfuscation)
   - [Rendezvous, Relays & Mesh Discovery (`[rendezvous]`)](#rendezvous-relays--mesh-discovery-rendezvous)
   - [Relay Sharding with `yip-ctrl` (two relays per network)](#relay-sharding-with-yip-ctrl-two-relays-per-network)
+  - [Bit Error Rate Tests (`bert_*`)](#bit-error-rate-tests-bert_)
   - [Peer Declarations (`[peer]`)](#peer-declarations-peer)
 - [4. Configuration Validation & Hot-Reloading](#4-configuration-validation--hot-reloading)
   - [Configuration Validation & Safety Checks](#configuration-validation--safety-checks)
@@ -842,6 +843,58 @@ The controller key authenticates *delivery* of roots; **which CA a network trust
 
 ---
 
+### Bit Error Rate Tests (`bert_*`)
+
+`yipctl bert <peer>` (#557) measures the underlay path to a peer: this node
+sends an ITU-T O.150 PRBS test stream outside the tunnel, and the peer counts
+bit errors and lost packets and reports back over the encrypted control
+channel. These keys set what this node accepts as the receiving side, and
+also cap the tests it starts. They can be changed with a reload; a running
+test keeps the limits it was accepted under.
+
+| Configuration Directive | Type | Default Value | Valid Range / Format | Operational Impact |
+| :--- | :--- | :--- | :--- | :--- |
+| `bert_allow` | Boolean | `false` | `true`/`false` | Take part in tests that peers start. Off, every request is refused and nothing is bound. |
+| `bert_max_rate_kbps` | Integer | `10000` | `1` to `200000` | Highest test payload bit rate accepted (or sent), kbit/s. A higher request is lowered to this. |
+| `bert_max_duration_secs` | Integer | `60` | `1` to `3600` | Longest test accepted (or sent), seconds. Tests are also cut to at most 20 million packets. |
+
+What a test can and cannot do:
+
+- **Only between established peers, only direct.** Requests travel over a
+  session's encrypted control channel; a relayed peer is refused. The stream
+  goes only to the peer's session address, at the port its authenticated
+  answer named, and starts only after the peer has confirmed (over the same
+  channel) that it received a probe sent there.
+- **One way.** The receiving node never sends test traffic; to test the other
+  direction, run `yipctl bert` on the other node. One test runs at a time in
+  each role, and a peer must wait 5 seconds after its last test ended.
+- **Time-bound.** The sender stops when the receiver's progress reports stop,
+  when the session drops, roams or moves to a relay, and at the end of the
+  test; the receiver stops by itself 10 seconds after the longest the test
+  could run.
+- **Sockets.** Each end binds an ephemeral UDP port. The default transport,
+  `udp0`, sends with a zero UDP checksum (`SO_NO_CHECK` on IPv4;
+  `UDP_NO_CHECK6_TX`/`UDP_NO_CHECK6_RX` on IPv6, RFC 6936), so a damaged
+  payload still reaches the checker. `--transport udplite` uses UDP-Lite
+  (RFC 3828) with checksum coverage of the headers only; Linux has marked it
+  deprecated, and NATs and firewalls rarely pass it. Linux only for now:
+
+  | OS | zero-checksum IPv4 | zero-checksum IPv6 | UDP-Lite | in this release |
+  | :--- | :--- | :--- | :--- | :--- |
+  | Linux | send and receive | send and receive | yes | supported |
+  | FreeBSD | receive only | no | yes | not yet |
+  | macOS | send (`UDP_NOCKSUM`) and receive | no | no | not yet |
+  | OpenBSD, NetBSD | receive only | no | no | not yet |
+  | Windows | send (`UDP_NOCHECKSUM`) and receive | no | no | not yet |
+
+- **No NAT in front of the receiver.** The receiver's test port must be
+  reachable from the sender (a sender behind NAT is fine). Firewalls must
+  pass UDP to ephemeral ports from the peer's address.
+- **Not obfuscated.** The test stream is plain PRBS on its own port, even
+  with `obf_psk`: leave `bert_allow` off where that matters.
+
+---
+
 ### Peer Declarations (`[peer]`)
 
 Parameters defined within repeatable `[peer]` blocks to establish connections to remote participants.
@@ -972,6 +1025,9 @@ yipctl cert renew
 
 # Launch the real-time terminal throughput dashboard
 yipctl top
+
+# Bit error rate test of the underlay path to a peer that set bert_allow=true
+yipctl bert <PEER> --pattern prbs23 --rate 5000 --duration 20
 ```
 
 #### Who may use the control socket

@@ -1,0 +1,418 @@
+//! The BERT negotiation between two in-process managers (#557).
+
+use super::*;
+use std::time::{Duration, Instant};
+use yip_proto::bert::{BertPattern, BertTransport};
+
+const A: [u8; 32] = [0xaa; 32];
+const B: [u8; 32] = [0xbb; 32];
+
+fn ep() -> SocketAddr {
+    "127.0.0.1:51820".parse().unwrap()
+}
+
+fn params(rate_kbps: u32, duration_ms: u64) -> BertParams {
+    BertParams {
+        pattern: BertPattern::Prbs23,
+        transport: BertTransport::ZeroChecksum,
+        rate_kbps,
+        duration_ms,
+        payload_len: 600,
+    }
+}
+
+fn allowing(max_rate_kbps: u32, max_duration_secs: u32) -> Bert {
+    let mut b = Bert::default();
+    b.set_policy(BertPolicy {
+        allow: true,
+        max_rate_kbps,
+        max_duration_secs,
+    });
+    b
+}
+
+/// Whether test sockets open here (Linux); the tests that need them skip
+/// elsewhere.
+fn sockets_work() -> bool {
+    match run::open_socket(ep().ip(), BertTransport::ZeroChecksum) {
+        Ok(_) => true,
+        Err(e) => {
+            eprintln!("SKIP: {e}");
+            false
+        }
+    }
+}
+
+/// Deliver each side's outbox to the other, `direct` as each sees the
+/// other's session.
+fn pump(a: &mut Bert, b: &mut Bert, now_ms: u64, direct: Option<SocketAddr>) -> Vec<BertMsg> {
+    let mut seen = Vec::new();
+    for (to, m) in a.take_outbox() {
+        assert_eq!(to, B);
+        seen.push(m.clone());
+        b.on_msg(A, direct, m, now_ms);
+    }
+    for (to, m) in b.take_outbox() {
+        assert_eq!(to, A);
+        seen.push(m.clone());
+        a.on_msg(B, direct, m, now_ms);
+    }
+    seen
+}
+
+fn run_until(
+    a: &mut Bert,
+    b: &mut Bert,
+    limit: Duration,
+    done: impl Fn(&Bert) -> bool,
+) -> Vec<BertMsg> {
+    let t0 = Instant::now();
+    let mut all = Vec::new();
+    while t0.elapsed() < limit {
+        let now = t0.elapsed().as_millis() as u64;
+        a.tick(now, |_| Some(ep()));
+        b.tick(now, |_| Some(ep()));
+        all.extend(pump(a, b, now, Some(ep())));
+        if done(a) {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    all
+}
+
+fn phase(a: &Bert) -> BertPhase {
+    a.status(None).unwrap().phase
+}
+
+#[test]
+fn a_peer_refuses_by_default() {
+    let mut a = allowing(10_000, 60);
+    let mut b = Bert::default();
+    a.start(B, ep(), params(1000, 1000), 0).unwrap();
+    pump(&mut a, &mut b, 0, Some(ep()));
+    let st = a.status(None).unwrap();
+    assert_eq!(st.phase, BertPhase::Failed);
+    assert!(st.error.unwrap().contains("bert_allow"));
+    assert!(b.incoming.is_none(), "nothing is bound on a refusing peer");
+}
+
+#[test]
+fn a_relayed_peer_is_refused() {
+    let mut a = allowing(10_000, 60);
+    let mut b = allowing(10_000, 60);
+    a.start(B, ep(), params(1000, 1000), 0).unwrap();
+    pump(&mut a, &mut b, 0, None);
+    let st = a.status(None).unwrap();
+    assert_eq!(st.phase, BertPhase::Failed);
+    assert!(st.error.unwrap().contains("relay"));
+}
+
+#[test]
+fn limits_clamp_rate_duration_and_packet_count() {
+    let pol = BertPolicy {
+        allow: true,
+        max_rate_kbps: 500,
+        max_duration_secs: 2,
+    };
+    let p = pol.clamp(params(9_999_999, 999_999_999)).unwrap();
+    assert_eq!((p.rate_kbps, p.duration_ms), (500, 2000));
+    // The node's limits never exceed the hard ceilings.
+    let pol = BertPolicy {
+        allow: true,
+        max_rate_kbps: u32::MAX,
+        max_duration_secs: u32::MAX,
+    };
+    let p = pol.clamp(params(u32::MAX, u64::MAX)).unwrap();
+    assert_eq!(p.rate_kbps, RATE_CEILING_KBPS);
+    assert!(stats::packets_total(&p) <= MAX_TEST_PACKETS);
+    assert!(p.duration_ms <= u64::from(DURATION_CEILING_SECS) * 1000);
+    // Sizes outside the packet limits and zero rates are refused.
+    let mut bad = params(1000, 1000);
+    bad.payload_len = 10;
+    assert!(pol.clamp(bad).is_err());
+    bad.payload_len = 9000;
+    assert!(pol.clamp(bad).is_err());
+    assert!(pol.clamp(params(0, 1000)).is_err());
+}
+
+/// An old yipd drops the unknown inner type: the request goes three
+/// times, then the test fails with a clear reason.
+#[test]
+fn a_silent_peer_gets_three_requests_then_a_clear_failure() {
+    let mut a = allowing(10_000, 60);
+    a.start(B, ep(), params(1000, 1000), 0).unwrap();
+    let mut requests = a.take_outbox().len();
+    for now in (0..=5000).step_by(100) {
+        a.tick(now, |_| Some(ep()));
+        requests += a.take_outbox().len();
+    }
+    assert_eq!(requests, 3);
+    let st = a.status(None).unwrap();
+    assert_eq!(st.phase, BertPhase::Failed);
+    assert!(st.error.unwrap().contains("did not answer"));
+}
+
+#[test]
+fn only_one_test_at_a_time_in_each_role() {
+    if !sockets_work() {
+        return;
+    }
+    let mut a = allowing(10_000, 60);
+    let mut b = allowing(10_000, 60);
+    a.start(B, ep(), params(1000, 5000), 0).unwrap();
+    assert!(a.start(B, ep(), params(1000, 5000), 0).is_err());
+    pump(&mut a, &mut b, 0, Some(ep()));
+    assert!(b.incoming.is_some());
+    // A second initiator while B is receiving is refused.
+    let mut c = allowing(10_000, 60);
+    c.start(B, ep(), params(1000, 1000), 0).unwrap();
+    for (_, m) in c.take_outbox() {
+        b.on_msg(A, Some(ep()), m, 0);
+    }
+    let refused = b
+        .take_outbox()
+        .into_iter()
+        .any(|(_, m)| matches!(m, BertMsg::Refuse { reason, .. } if reason.contains("already")));
+    assert!(refused);
+    // And a repeated request for the running test gets the same Accept.
+    let id = u64::from_str_radix(&a.status(None).unwrap().id, 16).unwrap();
+    b.on_msg(
+        A,
+        Some(ep()),
+        BertMsg::Request {
+            id,
+            params: params(1000, 5000),
+        },
+        10,
+    );
+    let port = b.incoming.as_ref().unwrap().port;
+    assert!(matches!(
+        b.take_outbox().as_slice(),
+        [(_, BertMsg::Accept { port: p, .. })] if *p == port
+    ));
+    b.abort_incoming("test over", 0, false);
+}
+
+#[test]
+fn an_accept_that_raises_the_parameters_is_rejected() {
+    if !sockets_work() {
+        return;
+    }
+    let mut a = allowing(10_000, 60);
+    a.start(B, ep(), params(1000, 1000), 0).unwrap();
+    let id = u64::from_str_radix(&a.status(None).unwrap().id, 16).unwrap();
+    a.take_outbox();
+    a.on_msg(
+        B,
+        Some(ep()),
+        BertMsg::Accept {
+            id,
+            port: 9,
+            params: params(5000, 1000),
+        },
+        1,
+    );
+    let st = a.status(None).unwrap();
+    assert_eq!(st.phase, BertPhase::Failed);
+    // A message from another peer about this test is ignored.
+    let mut a = allowing(10_000, 60);
+    a.start(B, ep(), params(1000, 1000), 0).unwrap();
+    let id = u64::from_str_radix(&a.status(None).unwrap().id, 16).unwrap();
+    a.on_msg(
+        A,
+        Some(ep()),
+        BertMsg::Refuse {
+            id,
+            reason: "x".into(),
+        },
+        1,
+    );
+    assert_eq!(phase(&a), BertPhase::Negotiating);
+}
+
+/// The whole exchange over loopback, as two daemons run it: the
+/// responder's limits apply, the stream starts after a confirmed probe,
+/// and the report arrives clean.
+#[test]
+fn a_probe_confirmation_with_a_nonce_we_did_not_send_starts_nothing() {
+    if !sockets_work() {
+        return;
+    }
+    // A peer that claims to have seen a probe it never received (its
+    // session address is someone else's) must not get the stream started.
+    let mut a = allowing(10_000, 60);
+    a.start(B, ep(), params(1000, 1000), 0).unwrap();
+    let id = u64::from_str_radix(&a.status(None).unwrap().id, 16).unwrap();
+    a.take_outbox();
+    a.on_msg(
+        B,
+        Some(ep()),
+        BertMsg::Accept {
+            id,
+            port: 9,
+            params: params(1000, 1000),
+        },
+        1,
+    );
+    let base = a.outgoing[0].nonce_base;
+    for nonce in [
+        0,
+        1,
+        base.wrapping_sub(1),
+        base.wrapping_add(run::MAX_PROBES),
+    ] {
+        if nonce.wrapping_sub(base) < run::MAX_PROBES {
+            continue; // 0 or 1 hit the window: chance 2^-60
+        }
+        a.on_msg(B, Some(ep()), BertMsg::ProbeSeen { id, nonce }, 2);
+        assert_eq!(phase(&a), BertPhase::Negotiating);
+    }
+    // One we sent does start it.
+    a.on_msg(
+        B,
+        Some(ep()),
+        BertMsg::ProbeSeen {
+            id,
+            nonce: base.wrapping_add(3),
+        },
+        3,
+    );
+    assert_eq!(phase(&a), BertPhase::Running);
+    a.fail(0, "test over".into(), false);
+}
+
+#[test]
+fn a_full_test_over_loopback_reports_a_clean_path() {
+    if !sockets_work() {
+        return;
+    }
+    let mut a = allowing(10_000, 60);
+    let mut b = allowing(2_000, 1);
+    a.start(B, ep(), params(4_000, 3_000), 0).unwrap();
+    let msgs = run_until(&mut a, &mut b, Duration::from_secs(30), |a| {
+        !matches!(
+            phase(a),
+            BertPhase::Negotiating | BertPhase::Running | BertPhase::Collecting
+        )
+    });
+    let st = a.status(None).unwrap();
+    assert_eq!(st.phase, BertPhase::Done, "{:?}", st.error);
+    assert_eq!((st.params.rate_kbps, st.params.duration_ms), (2_000, 1_000));
+    let r = st.report.unwrap();
+    let total = stats::packets_total(&st.params);
+    assert_eq!(r.packets_sent, Some(total));
+    assert_eq!(
+        (r.packets_received, r.packets_lost, r.bit_errors),
+        (total, 0, 0)
+    );
+    assert!(r.ber_upper_95 > 0.0 && r.ber_upper_95 < 1e-4);
+    // Order: the stream went only after a probe was confirmed.
+    let first_probe = msgs
+        .iter()
+        .position(|m| matches!(m, BertMsg::ProbeSeen { .. }))
+        .unwrap();
+    let first_finish = msgs
+        .iter()
+        .position(|m| matches!(m, BertMsg::Finish { .. }))
+        .unwrap();
+    assert!(first_probe < first_finish);
+    // The peer now waits out its cooldown before the next test.
+    // (B's clock in `run_until` started at 0; it is now a few seconds in,
+    // and a request "at 0" is well inside the cooldown.)
+    a.start(B, ep(), params(1000, 1000), 0).unwrap();
+    pump(&mut a, &mut b, 0, Some(ep()));
+    let st = a.status(None).unwrap();
+    assert!(st.error.unwrap_or_default().contains("too soon"));
+}
+
+#[test]
+fn a_session_change_ends_the_test_on_both_sides() {
+    if !sockets_work() {
+        return;
+    }
+    let mut a = allowing(10_000, 60);
+    let mut b = allowing(10_000, 60);
+    a.start(B, ep(), params(1000, 30_000), 0).unwrap();
+    pump(&mut a, &mut b, 0, Some(ep()));
+    assert!(b.incoming.is_some());
+    let roamed: SocketAddr = "127.0.0.1:9999".parse().unwrap();
+    a.tick(10, |_| Some(roamed));
+    assert_eq!(phase(&a), BertPhase::Failed);
+    // The abort reaches B, which stops receiving.
+    pump(&mut a, &mut b, 10, Some(ep()));
+    assert!(b.incoming.is_none());
+    // And a receiver whose session drops stops by itself.
+    let mut a = allowing(10_000, 60);
+    let mut b = allowing(10_000, 60);
+    a.start(B, ep(), params(1000, 30_000), 0).unwrap();
+    pump(&mut a, &mut b, 0, Some(ep()));
+    b.tick(10, |_| None);
+    assert!(b.incoming.is_none());
+}
+
+/// A report with every field at its widest, and the most NIC entries, stays
+/// under the message limit (a sealed frame past the link MTU is sent with
+/// `df_clear` and fragmented, as large gossip records are).
+#[test]
+fn a_full_report_fits_a_control_frame() {
+    let p = params(RATE_CEILING_KBPS, 3_600_000);
+    let report = BertReport {
+        params: p,
+        packets_sent: Some(u64::MAX),
+        packets_received: u64::MAX,
+        packets_lost: u64::MAX,
+        packets_errored: u64::MAX,
+        packets_header_errored: u64::MAX,
+        packets_duplicate: u64::MAX,
+        packets_reordered: u64::MAX,
+        bits_tested: u64::MAX,
+        bit_errors: u64::MAX,
+        ber: 1.234_567_890_123e-300,
+        ber_lower_95: 1.234_567_890_123e-300,
+        ber_upper_95: 1.234_567_890_123e-300,
+        errors_per_packet: yip_proto::bert::BertErrorHistogram {
+            one: u64::MAX,
+            two_to_seven: u64::MAX,
+            eight_to_63: u64::MAX,
+            sixty_four_plus: u64::MAX,
+        },
+        seconds: u64::MAX,
+        errored_seconds: u64::MAX,
+        severely_errored_seconds: u64::MAX,
+        bursts: u64::MAX,
+        max_burst_bits: u64::MAX,
+        nic: (0..8)
+            .map(|i| yip_proto::bert::BertNicDelta {
+                iface: format!("enp{i}s0f0np0abcd"),
+                rx_crc_errors: u64::MAX,
+                rx_frame_errors: u64::MAX,
+            })
+            .collect(),
+    };
+    let m = BertMsg::Report {
+        id: u64::MAX,
+        report: Box::new(report),
+    };
+    let len = m.encode().len();
+    assert!(len < msg::MAX_MSG_LEN, "{len} bytes");
+    // serde_json reads long floats back to within an ulp, not exactly.
+    let Some(BertMsg::Report {
+        report: mut got, ..
+    }) = BertMsg::decode(&m.encode())
+    else {
+        panic!("the report did not decode");
+    };
+    let BertMsg::Report { report: want, .. } = &m else {
+        unreachable!()
+    };
+    for (g, w) in [
+        (&mut got.ber, want.ber),
+        (&mut got.ber_lower_95, want.ber_lower_95),
+        (&mut got.ber_upper_95, want.ber_upper_95),
+    ] {
+        assert!(((*g - w) / w).abs() < 1e-12, "{g} vs {w}");
+        *g = w;
+    }
+    assert_eq!(&got, want);
+}

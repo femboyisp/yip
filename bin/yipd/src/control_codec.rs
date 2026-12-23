@@ -11,6 +11,10 @@ use zeroize::Zeroize;
 /// Inner payload type for gossip anti-entropy records.
 pub const INNER_TYPE_GOSSIP: u8 = 0x01;
 
+/// Inner payload type for bit error rate test negotiation (#557,
+/// [`crate::bert::msg::BertMsg`]). A peer that predates it drops the frame.
+pub const INNER_TYPE_BERT: u8 = 0x02;
+
 /// Minimum valid length for an encrypted control frame:
 /// 1 (packet type) + 8 (nonce) + 16 (Poly1305 tag) + 3 (inner type + payload length header).
 pub const MIN_CONTROL_FRAME_LEN: usize = 1 + 8 + 16 + 3;

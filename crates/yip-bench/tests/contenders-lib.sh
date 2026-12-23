@@ -491,6 +491,12 @@ EOF
         echo "control_socket=${YIP_CTL_A}" >> "$CFG_A"
         echo "control_socket=${YIP_CTL_B}" >> "$CFG_B"
     fi
+    # Extra lines for both yipd configs (`\n` separates lines), e.g.
+    # YIP_EXTRA_CONFIG='bert_allow=true' (run-chaos-compare.sh's BERT check).
+    if [ -n "${YIP_EXTRA_CONFIG:-}" ]; then
+        printf '%b\n' "$YIP_EXTRA_CONFIG" >> "$CFG_A"
+        printf '%b\n' "$YIP_EXTRA_CONFIG" >> "$CFG_B"
+    fi
 
     make_pair "$NS_YA" "$NS_YB" "$VYA" "$VYB" "$VYA_IP" "$VYB_IP"
 

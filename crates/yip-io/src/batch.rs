@@ -59,11 +59,12 @@ pub struct BatchUdpSocket {
 impl BatchUdpSocket {
     /// Create a new `BatchUdpSocket` borrowing the raw file descriptor of `sock`.
     ///
-    /// Automatically probes and latches `UDP_SEGMENT` GSO support on the socket.
+    /// Automatically probes and latches `UDP_SEGMENT` GSO support on the socket
+    /// (off with `YIP_UDP_GSO=off`).
     #[must_use]
     pub fn new(sock: &UdpSocket) -> Self {
         let fd = sock.as_raw_fd();
-        let gso_enabled = Self::detect_gso_support(fd);
+        let gso_enabled = crate::gso::udp_gso_allowed() && Self::detect_gso_support(fd);
         Self {
             fd,
             gso_enabled,

@@ -1775,6 +1775,30 @@ pub fn dispatch_cmd(
             let config = pm.get_active_config();
             ControlResponse::Config { ok: true, config }
         }
+        ControlCmd::BertStart {
+            peer,
+            pattern,
+            transport,
+            rate_kbps,
+            duration_secs,
+            payload_len,
+        } => {
+            let params = yip_proto::bert::BertParams {
+                pattern: pattern.unwrap_or_default(),
+                transport: transport.unwrap_or_default(),
+                rate_kbps: rate_kbps.unwrap_or(BERT_DEFAULT_RATE_KBPS),
+                duration_ms: u64::from(duration_secs.unwrap_or(BERT_DEFAULT_DURATION_SECS)) * 1000,
+                payload_len: payload_len.unwrap_or(BERT_DEFAULT_PAYLOAD_LEN),
+            };
+            match pm.bert_start(&peer, params) {
+                Ok(bert) => ControlResponse::Bert { ok: true, bert },
+                Err(e) => ControlResponse::err(e),
+            }
+        }
+        ControlCmd::BertStatus { id } => match pm.bert_status(id.as_deref()) {
+            Some(bert) => ControlResponse::Bert { ok: true, bert },
+            None => ControlResponse::err("no such bit error rate test"),
+        },
     }
 }
 
@@ -2296,6 +2320,183 @@ pub fn ping(
             Err(error.into())
         }
         _ => Err("unexpected response format from daemon".into()),
+    }
+}
+
+/// What `yipctl bert` asks for (#557); unset fields take the daemon's
+/// defaults.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct BertRequest {
+    pub pattern: Option<yip_proto::bert::BertPattern>,
+    pub transport: Option<yip_proto::bert::BertTransport>,
+    pub rate_kbps: Option<u32>,
+    pub duration_secs: Option<u32>,
+    pub payload_len: Option<u16>,
+}
+
+/// A BER and its bounds, in the report's words.
+fn format_ber(r: &yip_proto::bert::BertReport) -> String {
+    if r.bits_tested == 0 {
+        "n/a (no bits tested)".into()
+    } else if r.bit_errors == 0 {
+        format!("0 (95% upper bound {:.2e})", r.ber_upper_95)
+    } else {
+        format!(
+            "{:.3e} (95% bounds {:.2e} .. {:.2e})",
+            r.ber, r.ber_lower_95, r.ber_upper_95
+        )
+    }
+}
+
+/// A finished test's report, as `yipctl bert` prints it.
+pub fn format_bert_report(r: &yip_proto::bert::BertReport) -> String {
+    use std::fmt::Write as _;
+    let p = &r.params;
+    let h = &r.errors_per_packet;
+    let mut s = String::new();
+    let sent = r
+        .packets_sent
+        .map_or_else(|| "? (sender's count lost)".to_string(), |n| n.to_string());
+    let _ = writeln!(
+        s,
+        "pattern {}, {}, {}-byte packets, {} kbit/s for {:.1} s",
+        p.pattern.name(),
+        p.transport.name(),
+        p.payload_len,
+        p.rate_kbps,
+        p.duration_ms as f64 / 1000.0
+    );
+    let _ = writeln!(
+        s,
+        "packets: {sent} sent, {} received, {} lost, {} errored, {} header-errored, {} duplicate, {} reordered",
+        r.packets_received,
+        r.packets_lost,
+        r.packets_errored,
+        r.packets_header_errored,
+        r.packets_duplicate,
+        r.packets_reordered
+    );
+    let _ = writeln!(
+        s,
+        "bits:    {} tested, {} errored",
+        r.bits_tested, r.bit_errors
+    );
+    let _ = writeln!(s, "BER:     {}", format_ber(r));
+    let _ = writeln!(
+        s,
+        "errored bits per packet: 1: {}  2-7: {}  8-63: {}  64+: {}",
+        h.one, h.two_to_seven, h.eight_to_63, h.sixty_four_plus
+    );
+    let _ = writeln!(
+        s,
+        "seconds: {}, errored {} (ES), severely errored {} (SES)",
+        r.seconds, r.errored_seconds, r.severely_errored_seconds
+    );
+    let _ = writeln!(
+        s,
+        "bursts:  {}, longest {} bit{}",
+        r.bursts,
+        r.max_burst_bits,
+        if r.max_burst_bits == 1 { "" } else { "s" }
+    );
+    if r.nic.is_empty() {
+        let _ = writeln!(s, "peer NIC rx errors: no change");
+    } else {
+        for n in &r.nic {
+            let _ = writeln!(
+                s,
+                "peer NIC rx errors: {} crc +{} frame +{} (dropped before the test saw them)",
+                n.iface, n.rx_crc_errors, n.rx_frame_errors
+            );
+        }
+    }
+    s
+}
+
+/// Run a bit error rate test to `target` (#557): start it, then poll every
+/// half second (`pause` waits, and says whether to go on) until it ends,
+/// and print the report, or the status as JSON.
+pub fn bert(
+    query: &mut Query<'_>,
+    target: &str,
+    req: &BertRequest,
+    json: bool,
+    out: &mut dyn Write,
+    err: &mut dyn Write,
+    pause: &mut dyn FnMut(Duration) -> bool,
+) -> Result<(), CliError> {
+    use yip_proto::bert::BertPhase;
+    let mut ask = |cmd: ControlCmd, err: &mut dyn Write| -> Result<_, CliError> {
+        match query(cmd)? {
+            ControlResponse::Bert { bert, .. } => Ok(bert),
+            ControlResponse::Err { error, .. } => {
+                wr(writeln!(err, "\x1b[1;31m✗\x1b[0m Error: {error}"))?;
+                Err(error.into())
+            }
+            _ => Err("unexpected response format from daemon".into()),
+        }
+    };
+    let mut st = ask(
+        ControlCmd::BertStart {
+            peer: target.to_string(),
+            pattern: req.pattern,
+            transport: req.transport,
+            rate_kbps: req.rate_kbps,
+            duration_secs: req.duration_secs,
+            payload_len: req.payload_len,
+        },
+        err,
+    )?;
+    if !json {
+        wr(writeln!(
+            out,
+            "\x1b[1mBERT\x1b[0m test {} to \x1b[36m{}\x1b[0m: {} kbit/s for {:.1} s (the peer may lower these)",
+            st.id,
+            target,
+            st.params.rate_kbps,
+            st.params.duration_ms as f64 / 1000.0
+        ))?;
+    }
+    // At most the test's length plus a minute of negotiation and report.
+    let polls = st.params.duration_ms / 500 + 120;
+    for _ in 0..polls {
+        if matches!(st.phase, BertPhase::Done | BertPhase::Failed) {
+            break;
+        }
+        if !pause(Duration::from_millis(500)) {
+            break;
+        }
+        st = ask(
+            ControlCmd::BertStatus {
+                id: Some(st.id.clone()),
+            },
+            err,
+        )?;
+    }
+    if json {
+        print_json(
+            &ControlResponse::Bert {
+                ok: true,
+                bert: st.clone(),
+            },
+            out,
+        )?;
+    }
+    match (st.phase, &st.report) {
+        (BertPhase::Done, Some(r)) => {
+            if !json {
+                wr(write!(out, "{}", format_bert_report(r)))?;
+            }
+            Ok(())
+        }
+        (BertPhase::Failed, _) => {
+            let e = st.error.clone().unwrap_or_else(|| "the test failed".into());
+            if !json {
+                wr(writeln!(err, "\x1b[1;31m✗\x1b[0m BERT failed: {e}"))?;
+            }
+            Err(e.into())
+        }
+        _ => Err("gave up waiting for the test to finish".into()),
     }
 }
 
@@ -4608,6 +4809,41 @@ mod tests {
             }
             other => panic!("expected Status, got {other:?}"),
         }
+    }
+
+    /// `bert_start` needs a named, established, direct peer; `bert_status`
+    /// a test that exists (#557).
+    #[test]
+    fn bert_commands_refuse_what_they_cannot_test() {
+        let (mut pm, start) = setup_test_peer_manager();
+        let start_to = |peer: &str| ControlCmd::BertStart {
+            peer: peer.into(),
+            pattern: None,
+            transport: None,
+            rate_kbps: None,
+            duration_secs: None,
+            payload_len: None,
+        };
+        let err = |resp: ControlResponse| match resp {
+            ControlResponse::Err { error, .. } => error,
+            other => panic!("expected an error, got {other:?}"),
+        };
+        let e = err(dispatch_cmd(&mut pm, start_to(""), "yip0", start));
+        assert!(e.contains("name the peer"), "{e}");
+        let e = err(dispatch_cmd(
+            &mut pm,
+            start_to("no-such-alias"),
+            "yip0",
+            start,
+        ));
+        assert!(e.contains("not found"), "{e}");
+        let e = err(dispatch_cmd(
+            &mut pm,
+            ControlCmd::BertStatus { id: None },
+            "yip0",
+            start,
+        ));
+        assert!(e.contains("no such"), "{e}");
     }
 
     #[test]

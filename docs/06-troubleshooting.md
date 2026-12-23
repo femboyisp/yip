@@ -492,6 +492,26 @@ yipctl peers
 ```
 Examine `FEC PARITY` and `RECOVERED` counters. If `RECOVERED` is incrementing rapidly alongside high `FEC RATIO`, packet loss is occurring in transit and being reconstructed by vector SIMD Galois field arithmetic.
 
+##### Step 4.5: Tell Bit Errors from Drops (`yipctl bert`)
+A damaged tunnel packet is dropped (by the UDP checksum, or else the AEAD), so loss from a
+noisy link (Wi-Fi, LTE, long copper) looks the same as congestion drops.
+`yipctl bert` measures the path below the tunnel. Set `bert_allow=true` on the
+peer, then run on this node:
+```bash
+yipctl bert <PEER> --duration 30
+```
+It prints the packets sent, received, lost and errored, the bits tested and
+bit errors, the BER with one-sided 95% bounds (about `3 / bits` as the upper
+bound when no error is seen), errored bits per packet (1, 2-7, 8-63, 64+),
+errored and severely errored seconds (a second with at least 30% errored or
+lost packets), and error bursts. Lost packets are counted apart from errored
+ones; a packet whose test header is damaged too is "header-errored". Frames
+the peer's NIC dropped for a bad FCS never reach the test, so their
+`rx_crc_errors`/`rx_frame_errors` changes on the peer are shown with the
+result. Many lost and few errored packets point at drops (congestion, queues,
+policers); errored packets point at the link itself. The test is one-way:
+run it from the other node for the reverse direction.
+
 ---
 
 ### Symptom 5: DPI Middlebox RST Injection, Censorship Filtering, or Port Blocking
@@ -589,6 +609,7 @@ The `yipctl` command-line utility communicates directly with the running `yipd` 
 | `yipctl top` | Launches an interactive, curses-style real-time dashboard updating every 500 ms with bandwidth and FEC recovery graphs. |
 | `yipctl top -i 200` | Real-time ANSI telemetry updating at a custom refresh interval (e.g., 200 ms). |
 | `yipctl ping <PEER>` | Dispatches an internal end-to-end latency probe through the active transport pipeline to an overlay IPv6 address. |
+| `yipctl bert <PEER>` | Bit error rate test of the underlay path to a peer (it must set `bert_allow=true`): bit errors, BER with 95% bounds, lost packets kept apart from errored ones, errors per packet, errored seconds and the peer's NIC CRC counters. See Step 4.5. |
 | `yipctl peer add <KEY> <ENDPOINT> <TRANSPORT>` | Dynamically admits a peer into the active routing table without restarting `yipd`. |
 | `yipctl peer rm <KEY>` | Evicts a peer from the runtime table and immediately tears down active session epochs. |
 | `yipctl peer set-transport <KEY> <TRANSPORT>` | Dynamically hot-swaps transport protocol (`raw-obf`, `quic`, `tls`, `relay`). |

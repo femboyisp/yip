@@ -240,6 +240,50 @@ fn write_cli_usage(subcmd: &str, out: &mut dyn std::io::Write) -> std::io::Resul
             writeln!(out, "      --json              Output raw JSON")?;
             writeln!(out, "  -h, --help              Print help")?;
         }
+        "bert" => {
+            writeln!(out, "Usage: yipctl bert <PEER> [OPTIONS]")?;
+            writeln!(out)?;
+            writeln!(
+                out,
+                "Bit error rate test of the underlay path to a peer: send it a PRBS test"
+            )?;
+            writeln!(
+                out,
+                "stream outside the tunnel and print the errors it counted. The peer must"
+            )?;
+            writeln!(
+                out,
+                "allow it (bert_allow=true) and may lower the rate and duration."
+            )?;
+            writeln!(out)?;
+            writeln!(out, "Options:")?;
+            writeln!(
+                out,
+                "  -c, --control <SOCKET>    Path to yipd UNIX control socket"
+            )?;
+            writeln!(
+                out,
+                "      --pattern <PATTERN>   prbs7, prbs15, prbs23 or prbs31 [default: prbs31]"
+            )?;
+            writeln!(
+                out,
+                "      --rate <KBIT/S>       Test payload bit rate [default: 2000]"
+            )?;
+            writeln!(
+                out,
+                "      --duration <SECS>     How long to send [default: 10]"
+            )?;
+            writeln!(
+                out,
+                "      --size <BYTES>        UDP payload per packet, 64..=1452 [default: 1200]"
+            )?;
+            writeln!(
+                out,
+                "      --transport <MODE>    udp0 (zero UDP checksum) or udplite [default: udp0]"
+            )?;
+            writeln!(out, "      --json                Output raw JSON")?;
+            writeln!(out, "  -h, --help                Print help")?;
+        }
         "trace" | "traceroute" => {
             writeln!(out, "Usage: yipctl trace <PEER> [OPTIONS]")?;
             writeln!(out)?;
@@ -597,6 +641,10 @@ fn write_cli_usage(subcmd: &str, out: &mut dyn std::io::Write) -> std::io::Resul
             writeln!(out, "  ping      Probe round-trip latency to a peer")?;
             writeln!(
                 out,
+                "  bert      Bit error rate test of the underlay path to a peer"
+            )?;
+            writeln!(
+                out,
                 "  trace     Trace multi-hop path and segment latencies across mesh"
             )?;
             writeln!(out, "  peer      Dynamically add or remove peers")?;
@@ -799,6 +847,7 @@ fn client_subcommand(
     let mut apps: Option<Vec<String>> = None;
     let mut ping_count = 4u32;
     let mut ping_timeout = 2000u64;
+    let mut bert_req = control::BertRequest::default();
     let mut alias: Option<String> = None;
     let mut ticket_name: Option<String> = None;
     let mut ticket_endpoint: Option<String> = None;
@@ -1039,6 +1088,40 @@ fn client_subcommand(
                 })?;
                 ping_timeout = t;
             }
+            "--pattern" => {
+                let v = args.next().unwrap_or_default();
+                bert_req.pattern =
+                    Some(yip_proto::bert::BertPattern::parse(&v).ok_or_else(|| {
+                        std::io::Error::new(
+                            std::io::ErrorKind::InvalidInput,
+                            format!("--pattern takes prbs7, prbs15, prbs23 or prbs31, not '{v}'"),
+                        )
+                    })?);
+            }
+            "--transport" => {
+                let v = args.next().unwrap_or_default();
+                bert_req.transport =
+                    Some(yip_proto::bert::BertTransport::parse(&v).ok_or_else(|| {
+                        std::io::Error::new(
+                            std::io::ErrorKind::InvalidInput,
+                            format!("--transport takes udp0 or udplite, not '{v}'"),
+                        )
+                    })?);
+            }
+            "--rate" | "--duration" | "--size" => {
+                let v = args.next().unwrap_or_default();
+                let bad = |e: std::num::ParseIntError| {
+                    std::io::Error::new(
+                        std::io::ErrorKind::InvalidInput,
+                        format!("invalid {arg} '{v}': {e}"),
+                    )
+                };
+                match arg.as_str() {
+                    "--rate" => bert_req.rate_kbps = Some(v.parse().map_err(bad)?),
+                    "--duration" => bert_req.duration_secs = Some(v.parse().map_err(bad)?),
+                    _ => bert_req.payload_len = Some(v.parse().map_err(bad)?),
+                }
+            }
             "--alias" => {
                 let a = args.next().ok_or_else(|| {
                     std::io::Error::new(
@@ -1108,6 +1191,12 @@ fn client_subcommand(
         "trace" | "traceroute" => {
             let target = positional.first().map(|s| s.as_str()).unwrap_or("");
             control::trace(&mut ask, target, json, out, err).map_err(cli_io)
+        }
+        "bert" => {
+            let Some(target) = positional.first() else {
+                return write_cli_usage("bert", out);
+            };
+            control::bert(&mut ask, target, &bert_req, json, out, err, pause).map_err(cli_io)
         }
         "peer" => {
             if positional.is_empty() {
@@ -1714,6 +1803,7 @@ fn run() -> std::io::Result<()> {
             Some("peers") => return run_client_subcommand("peers", args),
             Some("top") => return run_client_subcommand("top", args),
             Some("ping") => return run_client_subcommand("ping", args),
+            Some("bert") => return run_client_subcommand("bert", args),
             Some("trace") | Some("traceroute") => return run_client_subcommand("trace", args),
             Some("peer") => return run_client_subcommand("peer", args),
             Some("ticket") => return run_client_subcommand("ticket", args),
@@ -1749,6 +1839,7 @@ fn run() -> std::io::Result<()> {
         Some("peers") => run_client_subcommand("peers", args),
         Some("top") => run_client_subcommand("top", args),
         Some("ping") => run_client_subcommand("ping", args),
+        Some("bert") => run_client_subcommand("bert", args),
         Some("trace") | Some("traceroute") => run_client_subcommand("trace", args),
         Some("peer") => run_client_subcommand("peer", args),
         Some("ticket") => run_client_subcommand("ticket", args),
@@ -2118,6 +2209,185 @@ mod tests {
     const DAEMON_ERR: &str = r#"{"ok":false,"error":"no such peer","code":"failed"}"#;
     const TICK_DONE: &str = "\x1b[1;32m✓\x1b[0m done it\n";
     const PK: &str = "0404040404040404040404040404040404040404040404040404040404040404";
+
+    /// A `bert_start` / `bert_status` reply in `phase`, with a report when
+    /// done.
+    fn bert_reply(
+        phase: yip_proto::bert::BertPhase,
+        error: Option<&str>,
+    ) -> control::ControlResponse {
+        use yip_proto::bert::*;
+        let params = BertParams {
+            pattern: BertPattern::Prbs15,
+            transport: BertTransport::UdpLite,
+            rate_kbps: 500,
+            duration_ms: 3000,
+            payload_len: 800,
+        };
+        let report = (phase == BertPhase::Done).then(|| BertReport {
+            params,
+            packets_sent: Some(10),
+            packets_received: 9,
+            packets_lost: 1,
+            packets_errored: 2,
+            packets_header_errored: 0,
+            packets_duplicate: 0,
+            packets_reordered: 0,
+            bits_tested: 9 * 752 * 8,
+            bit_errors: 3,
+            ber: 3.0 / (9.0 * 752.0 * 8.0),
+            ber_lower_95: 1e-5,
+            ber_upper_95: 1e-4,
+            errors_per_packet: BertErrorHistogram {
+                one: 1,
+                two_to_seven: 1,
+                ..Default::default()
+            },
+            seconds: 3,
+            errored_seconds: 2,
+            severely_errored_seconds: 0,
+            bursts: 2,
+            max_burst_bits: 2,
+            nic: vec![BertNicDelta {
+                iface: "eth0".into(),
+                rx_crc_errors: 4,
+                rx_frame_errors: 0,
+            }],
+        });
+        control::ControlResponse::Bert {
+            ok: true,
+            bert: BertStatus {
+                id: "00000000000000ab".into(),
+                peer: PK.into(),
+                phase,
+                params,
+                packets_sent: 10,
+                error: error.map(str::to_string),
+                report,
+            },
+        }
+    }
+
+    #[test]
+    fn bert_sends_its_options_polls_and_prints_the_report() {
+        use yip_proto::bert::{BertPattern, BertPhase, BertTransport};
+        let mut replies = vec![
+            bert_reply(BertPhase::Negotiating, None),
+            bert_reply(BertPhase::Running, None),
+            bert_reply(BertPhase::Done, None),
+        ]
+        .into_iter();
+        let mut asked = Vec::new();
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+        let mut pauses = 0;
+        let args = [
+            "fd00::2",
+            "-c",
+            SOCK,
+            "--pattern",
+            "PRBS-15",
+            "--transport",
+            "udplite",
+            "--rate",
+            "500",
+            "--duration",
+            "3",
+            "--size",
+            "800",
+        ];
+        client_subcommand(
+            "bert",
+            args.into_iter().map(String::from),
+            &mut |_, cmd| {
+                asked.push(cmd);
+                Ok(replies.next().unwrap())
+            },
+            &mut out,
+            &mut err,
+            &mut |d| {
+                assert_eq!(d, std::time::Duration::from_millis(500));
+                pauses += 1;
+                true
+            },
+        )
+        .unwrap();
+        assert_eq!(pauses, 2);
+        assert_eq!(
+            asked,
+            [
+                control::ControlCmd::BertStart {
+                    peer: "fd00::2".into(),
+                    pattern: Some(BertPattern::Prbs15),
+                    transport: Some(BertTransport::UdpLite),
+                    rate_kbps: Some(500),
+                    duration_secs: Some(3),
+                    payload_len: Some(800),
+                },
+                control::ControlCmd::BertStatus {
+                    id: Some("00000000000000ab".into())
+                },
+                control::ControlCmd::BertStatus {
+                    id: Some("00000000000000ab".into())
+                },
+            ]
+        );
+        let out = String::from_utf8(out).unwrap();
+        for line in [
+            "pattern prbs15, udplite, 800-byte packets, 500 kbit/s for 3.0 s\n",
+            "packets: 10 sent, 9 received, 1 lost, 2 errored, 0 header-errored, 0 duplicate, 0 reordered\n",
+            "bits:    54144 tested, 3 errored\n",
+            "BER:     5.541e-5 (95% bounds 1.00e-5 .. 1.00e-4)\n",
+            "errored bits per packet: 1: 1  2-7: 1  8-63: 0  64+: 0\n",
+            "seconds: 3, errored 2 (ES), severely errored 0 (SES)\n",
+            "bursts:  2, longest 2 bits\n",
+            "peer NIC rx errors: eth0 crc +4 frame +0",
+        ] {
+            assert!(out.contains(line), "missing {line:?} in:\n{out}");
+        }
+        assert_eq!(String::from_utf8(err).unwrap(), "");
+    }
+
+    #[test]
+    fn bert_reports_a_refusal_and_bad_options() {
+        use yip_proto::bert::BertPhase;
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+        let r = client_subcommand(
+            "bert",
+            ["x", "-c", SOCK].into_iter().map(String::from),
+            &mut |_, _| {
+                Ok(bert_reply(
+                    BertPhase::Failed,
+                    Some("refused: bert_allow is off"),
+                ))
+            },
+            &mut out,
+            &mut err,
+            &mut |_| panic!("a failed test is not polled"),
+        );
+        assert!(r.unwrap_err().to_string().contains("bert_allow"));
+        assert!(String::from_utf8(err)
+            .unwrap()
+            .contains("BERT failed: refused"));
+        // The daemon's own error.
+        let r = cli_at("bert", &["x"], Some(DAEMON_ERR));
+        assert!(r.err_text().contains("no such peer"), "{}", r.err);
+        assert!(r.err.contains("Error: no such peer"));
+        // No peer: the usage, nothing asked.
+        let r = cli_at("bert", &[], Some(DAEMON_ERR));
+        r.result.as_ref().unwrap();
+        assert!(r.out.starts_with("Usage: yipctl bert <PEER>"));
+        assert!(r.cmds().is_empty());
+        for bad in [
+            &["x", "--pattern", "prbs9"][..],
+            &["x", "--transport", "tcp"],
+            &["x", "--rate", "fast"],
+            &["x", "--size", "99999"],
+        ] {
+            let r = cli_at("bert", bad, Some(DAEMON_ERR));
+            let e = r.result.unwrap_err();
+            assert_eq!(e.kind(), std::io::ErrorKind::InvalidInput, "{bad:?}");
+        }
+    }
 
     #[test]
     fn peer_add_sends_every_field_and_prints_the_ack() {
@@ -2819,6 +3089,7 @@ mod tests {
             ("daita", "Usage: yipctl daita <status|set> [OPTIONS]"),
             ("routes", "Usage: yipctl routes [OPTIONS]"),
             ("topology", "Usage: yipctl topology [OPTIONS]"),
+            ("bert", "Usage: yipctl bert <PEER> [OPTIONS]"),
             ("split", "Usage: yipctl split <status|set> [OPTIONS]"),
             ("split-tunnel", "Usage: yipctl split <status|set> [OPTIONS]"),
             (
@@ -2837,7 +3108,7 @@ mod tests {
         }
         let mut full = Vec::new();
         write_cli_usage("", &mut full).unwrap();
-        assert_eq!(String::from_utf8(full).unwrap().lines().count(), 25);
+        assert_eq!(String::from_utf8(full).unwrap().lines().count(), 26);
         let mut out = Vec::new();
         write_daemon_usage(&mut out).unwrap();
         let text = String::from_utf8(out).unwrap();

@@ -39,6 +39,32 @@
 #                                                                                  rate 20mbit burst 32kbit latency 40ms
 #   metro-congested  delay 15ms 8ms distribution pareto loss 0.5% reorder 2% 25%   rate 10mbit burst 16kbit latency 150ms
 #
+# Corruption against drops at the same packet error rate (#557), the "per"
+# set: each corrupt-X profile flips one bit in X% of packets, which the
+# receiver's UDP checksum (or, failing that, the tunnel's AEAD) turns into
+# the loss of that packet, and its loss-X
+# twin drops X% of packets outright. Correlated twins use the same netem
+# correlation; netem's correlated draw does not keep the marginal rate at X,
+# so for those only measured rates are compared.
+#
+#   corrupt-0.01     delay 5ms corrupt 0.01%          loss-0.01     delay 5ms loss 0.01%
+#   corrupt-0.1      delay 5ms corrupt 0.1%           loss-0.1      delay 5ms loss 0.1%
+#   corrupt-1        delay 5ms corrupt 1%             loss-1        delay 5ms loss 1%
+#   corrupt-1-corr   delay 5ms corrupt 1% 25%         loss-1-corr   delay 5ms loss 1% 25%
+#
+# netem sees a UDP GSO send as one packet: `loss` drops every datagram in
+# it, `corrupt` damages just one. yipd sends with GSO, so the pairs are at
+# the same per-datagram error rate only with YIP_UDP_GSO=off (each datagram
+# its own packet); PROFILES=per sets that unless YIP_UDP_GSO is given. The
+# report says which was used.
+#
+# Underlay check: for yip, each profile without a rate limit is checked with
+# `yipd bert` from the B to the A namespace before the runs (BERT_CHECK=1).
+# For corrupt p (uncorrelated) the expected payload BER is p / (8 * frame
+# bytes), netem flipping one bit anywhere in the Ethernet frame; the check
+# fails the run when the measured bit errors fall outside a 99.9% interval
+# of that, or when a profile without corruption shows bit errors.
+#
 # Notes on what netem does with these:
 #   * jitter without a rate reorders packets: each one gets its own delay, so
 #     later packets overtake earlier ones. The jitter profiles therefore also
@@ -68,7 +94,8 @@
 #
 # ── Environment ─────────────────────────────────────────────────────────────
 #   CONTENDERS="yip wireguard"  any of the contenders-lib.sh names, or "all"
-#   PROFILES="<all of the above>"
+#   PROFILES="default"          "default" (the first table), "per" (the pairs), "all" (both),
+#                               or a list of names
 #   STREAMS="1 4 8"             iperf3 -P values
 #   IPERF_DURATION=10           seconds per iperf3 run
 #   REPEATS=1                   iperf3 runs per cell (median reported)
@@ -77,10 +104,14 @@
 #   SCP_SIZE_MB=20              0 disables the scp leg
 #   OUTPUT_JSON=""              write the JSON summary here
 #   OUTPUT_MD=""                write the Markdown summary here (also printed)
+##   YIP_UDP_GSO=""              "off" sends every yip datagram on its own (see above)
+#   BERT_CHECK=1                0 skips the yipd bert underlay check
+#   BERT_RATE_KBPS=20000 BERT_DURATION=15 BERT_SIZE=1200   the check's test stream
 #
 # Exit status: 1 if yip fails to start or its metrics can't be read, a
 # contender named in CONTENDERS (anything but "all") fails to start, tc
-# rejects a profile, yip's scp copy times out, or any copy arrives corrupted.
+# rejects a profile, yip's scp copy times out, any copy arrives corrupted, or the
+# yipd bert underlay check fails.
 # Throughput is reported, never asserted.
 #
 # Usage: sudo run-chaos-compare.sh [<path-to-yipd>]
@@ -112,7 +143,9 @@ fi
 [ -e "$YIPD" ] && YIPD="$(cd "$(dirname "$YIPD")" && pwd)/$(basename "$YIPD")"
 
 # ── profiles ──────────────────────────────────────────────────────────────────
-ALL_PROFILES="baseline jitter-normal jitter-pareto reorder duplicate corrupt rate-50mbit lte starlink wifi-lossy metro-congested"
+DEFAULT_PROFILES="baseline jitter-normal jitter-pareto reorder duplicate corrupt rate-50mbit lte starlink wifi-lossy metro-congested"
+PER_PROFILES="corrupt-0.01 loss-0.01 corrupt-0.1 loss-0.1 corrupt-1 loss-1 corrupt-1-corr loss-1-corr"
+ALL_PROFILES="$DEFAULT_PROFILES $PER_PROFILES"
 declare -A PROFILE_NETEM=(
     [baseline]="delay 5ms"
     [jitter-normal]="delay 10ms 3ms distribution normal"
@@ -125,6 +158,14 @@ declare -A PROFILE_NETEM=(
     [starlink]="delay 20ms 6ms distribution normal loss 1% 25%"
     [wifi-lossy]="delay 4ms 3ms distribution normal loss 3% 25% duplicate 0.5% corrupt 0.1%"
     [metro-congested]="delay 15ms 8ms distribution pareto loss 0.5% reorder 2% 25%"
+    [corrupt-0.01]="delay 5ms corrupt 0.01%"
+    [corrupt-0.1]="delay 5ms corrupt 0.1%"
+    [corrupt-1]="delay 5ms corrupt 1%"
+    [corrupt-1-corr]="delay 5ms corrupt 1% 25%"
+    [loss-0.01]="delay 5ms loss 0.01%"
+    [loss-0.1]="delay 5ms loss 0.1%"
+    [loss-1]="delay 5ms loss 1%"
+    [loss-1-corr]="delay 5ms loss 1% 25%"
 )
 declare -A PROFILE_TBF=(
     [rate-50mbit]="rate 50mbit burst 32kbit latency 50ms"
@@ -142,8 +183,27 @@ CONTENDERS_EXPLICIT=true
 if [ "$CONTENDERS" = "all" ]; then
     CONTENDERS="$ALL_CONTENDERS"; CONTENDERS_EXPLICIT=false
 fi
-PROFILES="${PROFILES:-$ALL_PROFILES}"
-[ "$PROFILES" = "all" ] && PROFILES="$ALL_PROFILES"
+PROFILES="${PROFILES:-default}"
+case "$PROFILES" in
+    default) PROFILES="$DEFAULT_PROFILES" ;;
+    all) PROFILES="$ALL_PROFILES" ;;
+    per)
+        PROFILES="$PER_PROFILES"
+        YIP_UDP_GSO="${YIP_UDP_GSO:-off}"
+        ;;
+esac
+# yipd reads it at start (yip-io); "" leaves GSO on.
+if [ -n "${YIP_UDP_GSO:-}" ]; then
+    export YIP_UDP_GSO
+fi
+BERT_CHECK="${BERT_CHECK:-1}"
+BERT_RATE_KBPS="${BERT_RATE_KBPS:-20000}"
+BERT_DURATION="${BERT_DURATION:-15}"
+BERT_SIZE="${BERT_SIZE:-1200}"
+if [ "$BERT_CHECK" = "1" ]; then
+    # Let the B side test towards A, within the check's own stream.
+    export YIP_EXTRA_CONFIG="bert_allow=true\nbert_max_rate_kbps=${BERT_RATE_KBPS}\nbert_max_duration_secs=${BERT_DURATION}"
+fi
 STREAMS="${STREAMS:-1 4 8}"
 IPERF_DURATION="${IPERF_DURATION:-10}"
 REPEATS="${REPEATS:-1}"
@@ -176,6 +236,9 @@ TMPDIR_TEST="$(mktemp -d /dev/shm/yip-chaos-compare.XXXXXX 2>/dev/null || mktemp
 chmod 777 "$TMPDIR_TEST"
 RECORDS="$TMPDIR_TEST/records.tsv"
 : > "$RECORDS"
+# One row per BERT check: profile expected_ber ber lo hi bits errors sent errored header_errored lost verdict
+BERT_RECORDS="$TMPDIR_TEST/bert.tsv"
+: > "$BERT_RECORDS"
 # yipd's FEC/ARQ counters come from its control socket.
 YIP_CONTROL_SOCKETS=true
 
@@ -362,6 +425,64 @@ record() {
         "$RUN_FEC_TX" "$RUN_FEC_REC" "$RUN_FEC_UNREC" "$RUN_ARQ" "$RUN_DROP" >> "$RECORDS"
 }
 
+# ── underlay check with yipd bert (#557) ──────────────────────────────────────
+# bert_check <profile>: test B -> A on yip's underlay and record what it saw.
+bert_check() {
+    local profile="$1" netem="${PROFILE_NETEM[$1]}" peer out verdict
+    out="$TMPDIR_TEST/bert-$profile.json"
+    # A's mesh address, from B's only peer.
+    peer="$("$YIPD" peers --control "$YIP_CTL_B" --json 2>/dev/null \
+        | python3 -c 'import json,sys; print(json.load(sys.stdin)["peers"][0]["node_addr"])' 2>/dev/null || true)"
+    if [ -z "$peer" ]; then
+        BENCH_FAILED=true; FAIL_REASONS+=("yip/$profile: no peer for the BERT check")
+        return 0
+    fi
+    if ! ip netns exec "$NS_B" "$YIPD" bert "$peer" --control "$YIP_CTL_B" --json \
+        --rate "$BERT_RATE_KBPS" --duration "$BERT_DURATION" --size "$BERT_SIZE" \
+        >"$out" 2>"$out.err" </dev/null; then
+        echo "[warn] [yip] [$profile] BERT did not complete: $(tail -n1 "$out.err")" >&2
+        BENCH_FAILED=true; FAIL_REASONS+=("yip/$profile: the BERT check did not complete")
+        return 0
+    fi
+    # Frame: Ethernet + IPv4 + UDP + test payload, as netem sees it.
+    verdict="$(python3 - "$out" "$netem" "$((14 + 20 + 8 + BERT_SIZE))" <<'PY'
+import json, math, re, sys
+r = json.load(open(sys.argv[1]))["bert"]["report"]
+netem, frame = sys.argv[2], int(sys.argv[3])
+m = re.search(r"corrupt ([0-9.]+)%( [0-9.]+%)?", netem)
+bits, e = r["bits_tested"], r["bit_errors"]
+if m and not m.group(2):
+    exp = float(m.group(1)) / 100 / (8 * frame)
+    lam = exp * bits
+    # 99.9% two-sided: exact enough from the normal tail above ~10 events,
+    # and at least one count either way below it.
+    tol = 3.29 * math.sqrt(lam) + 1
+    ok = abs(e - lam) <= tol
+    exp_s = f"{exp:.3e}"
+    # Below ~10 expected errors the interval reaches 0: no evidence either way.
+    weak = lam < 10
+elif m:
+    ok, exp_s, weak = True, "n/a", False  # correlated: report only
+else:
+    ok, exp_s, weak = e == 0, "0", False
+sent = r["packets_sent"] or 0
+print("\t".join(str(x) for x in [
+    exp_s, f"{r['ber']:.3e}", f"{r['ber_lower_95']:.2e}", f"{r['ber_upper_95']:.2e}",
+    bits, e, sent, r["packets_errored"], r["packets_header_errored"], r["packets_lost"],
+    ("ok (weak: few errors expected)" if weak else "ok") if ok else "MISMATCH"]))
+PY
+)" || verdict=""
+    if [ -z "$verdict" ]; then
+        BENCH_FAILED=true; FAIL_REASONS+=("yip/$profile: unreadable BERT report")
+        return 0
+    fi
+    printf '%s\t%s\n' "$profile" "$verdict" >> "$BERT_RECORDS"
+    echo "[$CONTENDER_CANONICAL] [$profile] bert: $(echo "$verdict" | awk -F'\t' '{printf "expected %s measured %s (95%% %s..%s), %s errored bits in %s, packets %s sent %s errored %s lost, %s", $1, $2, $3, $4, $6, $5, $7, $8, $10, $11}')"
+    if [[ "$verdict" == *MISMATCH ]]; then
+        BENCH_FAILED=true; FAIL_REASONS+=("yip/$profile: the BERT does not see the configured corruption")
+    fi
+}
+
 # ── sweep ─────────────────────────────────────────────────────────────────────
 BENCH_FAILED=false
 FAIL_REASONS=()
@@ -410,6 +531,9 @@ for CONTENDER in $CONTENDERS; do
             continue
         fi
         sleep 1
+        if [ "$CONTENDER_CANONICAL" = "yip" ] && [ "$BERT_CHECK" = "1" ] && [ -z "${PROFILE_TBF[$PROFILE]:-}" ]; then
+            bert_check "$PROFILE"
+        fi
         prepare_profile
 
         run_begin
@@ -520,6 +644,40 @@ render_md() {
         done
         echo ""
     done
+    if [ -s "$BERT_RECORDS" ]; then
+        echo "### Underlay check: \`yipd bert\` (B to A, ${BERT_RATE_KBPS} kbit/s for ${BERT_DURATION}s, ${BERT_SIZE}-byte packets)"
+        echo ""
+        echo "Expected BER for \`corrupt p\` is p / (8 x frame bytes): netem flips one bit anywhere in the frame. Bounds are one-sided 95% Poisson. \"ok\": within a 99.9% interval of the expected count (or no bit errors without corruption); \"weak\": fewer than 10 errors expected, so the check cannot tell; correlated profiles are reported only."
+        echo ""
+        echo "| profile | expected BER | measured BER | 95% bounds | bits tested | bit errors | sent | errored | header-errored | lost | check |"
+        echo "|---|---|---|---|---|---|---|---|---|---|---|"
+        awk -F'\t' '{ printf "| %s | %s | %s | %s..%s | %s | %s | %s | %s | %s | %s | %s |\n", $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12 }' "$BERT_RECORDS"
+        echo ""
+    fi
+    local base first_n
+    first_n="${STREAMS%% *}"
+    if [[ " $PROFILES " == *" corrupt-"* || " $PROFILES " == *" loss-"* ]]; then
+        echo "### Corruption against drops at the same packet error rate"
+        echo ""
+        echo "UDP GSO in yipd: ${YIP_UDP_GSO:-on}. Only with it off is each pair at the same per-datagram error rate (see run-chaos-compare.sh). Packet error % is the BERT's (errored + header-errored + lost) / sent. iperf3 -P ${first_n}; FEC/ARQ are that run's yipd counter deltas, both daemons."
+        echo ""
+        echo "| pair | profile | contender | BERT packet error % | Mbit/s | FEC symbols tx | FEC recovered | FEC unrecoverable | ARQ retx |"
+        echo "|---|---|---|---|---|---|---|---|---|"
+        for base in 0.01 0.1 1 1-corr; do
+            for p in "corrupt-$base" "loss-$base"; do
+                case " $PROFILES " in *" $p "*) ;; *) continue ;; esac
+                local per
+                per="$(awk -F'\t' -v p="$p" '$1 == p && $8 > 0 { printf "%.3f", ($9 + $10 + $11) * 100 / $8 }' "$BERT_RECORDS")"
+                for c in $CONTENDERS; do
+                    get_contender_info "$c" || continue
+                    c="$CONTENDER_CANONICAL"
+                    [ -n "${STARTED[$c]:-}" ] || continue
+                    echo "| $base | $p | $c | ${per:-N/A} | $(field "$c" "$p" "iperf-P$first_n" 4) | $(field "$c" "$p" "iperf-P$first_n" 11) | $(field "$c" "$p" "iperf-P$first_n" 12) | $(field "$c" "$p" "iperf-P$first_n" 13) | $(field "$c" "$p" "iperf-P$first_n" 14) |"
+                done
+            done
+        done
+        echo ""
+    fi
     echo "### Daemon CPU, memory and yip FEC/ARQ counters per run"
     echo ""
     echo "CPU is the contender's daemons' CPU time over the run as % of one core (N/A: in-kernel, no daemon)."
@@ -566,7 +724,14 @@ render_json() {
         printf '    "%s": {"netem": "%s", "tbf": %s}' "$p" "${PROFILE_NETEM[$p]}" \
             "$([ -n "${PROFILE_TBF[$p]:-}" ] && printf '"%s"' "${PROFILE_TBF[$p]}" || echo null)"
     done
-    printf '\n  }\n}\n'
+    printf '\n  },\n  "udp_gso": "%s",\n  "bert_checks": [' "${YIP_UDP_GSO:-on}"
+    awk -F'\t' 'BEGIN { first = 1 }
+    function num(v) { return (v == "n/a" || v == "") ? "null" : v }
+    {
+        if (!first) printf ","; first = 0
+        printf "\n    {\"profile\": \"%s\", \"expected_ber\": %s, \"ber\": %s, \"ber_lower_95\": %s, \"ber_upper_95\": %s, \"bits_tested\": %s, \"bit_errors\": %s, \"packets_sent\": %s, \"packets_errored\": %s, \"packets_header_errored\": %s, \"packets_lost\": %s, \"check\": \"%s\"}", $1, num($2), $3, $4, $5, $6, $7, $8, $9, $10, $11, $12
+    }' "$BERT_RECORDS"
+    printf '\n  ]\n}\n'
 }
 
 echo ""
