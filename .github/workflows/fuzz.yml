@@ -97,9 +97,11 @@ jobs:
         uses: actions/cache/restore@v4
         with:
           path: ~/fuzz-nightly-corpus
-          key: fuzz-corpus-${{ github.run_id }}
+          key: fuzz-corpus-v2-${{ github.run_id }}
+          # v2: caches saved before crashers were kept out are never
+          # restored; they stay readable until they expire unused.
           restore-keys: |
-            fuzz-corpus-
+            fuzz-corpus-v2-
       - name: Set the last good corpus aside
         if: github.event_name != 'pull_request'
         run: scripts/fuzz-corpus.sh snapshot "$HOME/fuzz-nightly-corpus" "$RUNNER_TEMP/fuzz-corpus-good"
@@ -168,9 +170,13 @@ jobs:
       - name: Cache no corpus of a failed target
         id: keep-good
         if: always() && github.event_name != 'pull_request'
-        run: >-
-          scripts/fuzz-corpus.sh keep-good "$HOME/fuzz-nightly-corpus"
-          "$RUNNER_TEMP/fuzz-corpus-good" "$RUNNER_TEMP/fuzz-started" "$RUNNER_TEMP/fuzz-passed"
+        # A failed target's last good inputs are replayed against this build
+        # first: a code change can make an old one crash.
+        run: |
+          bindir="fuzz/target/$(rustc +nightly -vV | sed -n 's/^host: //p')/release"
+          scripts/fuzz-corpus.sh keep-good "$HOME/fuzz-nightly-corpus" \
+            "$RUNNER_TEMP/fuzz-corpus-good" "$RUNNER_TEMP/fuzz-started" "$RUNNER_TEMP/fuzz-passed" \
+            "$bindir"
       # Never without the step above: skipped or failed, nothing is saved
       # and the last good cache stays.
       - name: Save nightly corpus
@@ -178,7 +184,7 @@ jobs:
         uses: actions/cache/save@v4
         with:
           path: ~/fuzz-nightly-corpus
-          key: fuzz-corpus-${{ github.run_id }}
+          key: fuzz-corpus-v2-${{ github.run_id }}
       # PR runs only: artifacts are downloadable by anyone signed in, and a
       # nightly or manual crash input stays private (see FUZZ_REDACT).
       - name: Upload crash artifacts on failure

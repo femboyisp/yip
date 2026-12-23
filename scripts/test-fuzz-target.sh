@@ -72,34 +72,66 @@ printf '%s\n' "$out" | grep -F 'Base64: U0VDUkVUUEFZTE9BRA==' >/dev/null || { ec
 [ -f fuzz/artifacts/fuzz_crashy/crash-5ec7e7c0ffee ] || fail "PR run lost the crash artifact"
 echo "PASS: PR run keeps libFuzzer's output and crash artifact"
 
-# 4. Corpus cache: a target whose run failed (or was cut off) keeps its last
-# good corpus; a passing one saves its new inputs. Same stub, real script.
+# 4. Corpus cache: a target whose run failed (or was cut off) caches none of
+# its new corpus, and of its last good corpus only the inputs that still pass
+# against the current build; a passing target saves its new inputs.
 cp "$repo/scripts/fuzz-corpus.sh" scripts/
-nc="$work/nightly" snap="$work/good" st="$work/started" ps="$work/passed"
-mkdir -p "$nc/fuzz_ok" "$nc/fuzz_crashy" "$nc/fuzz_cut"
-echo old > "$nc/fuzz_ok/a"; echo old > "$nc/fuzz_crashy/a"; echo old > "$nc/fuzz_cut/a"
+nc="$work/nightly" snap="$work/good" st="$work/started" ps="$work/passed" bd="$work/fuzzbin"
+mkdir -p "$bd"
+# Stub fuzz binaries: libFuzzer runs a file argument once. An input holding
+# SECRETPAYLOAD crashes, prints itself and writes a crash file, as libFuzzer
+# would; the replay must discard both.
+for t in fuzz_ok fuzz_crashy fuzz_cut fuzz_regressed; do
+    cat >"$bd/$t" <<'BIN'
+#!/usr/bin/env bash
+prefix=./
+for a in "$@"; do case $a in -artifact_prefix=*) prefix=${a#-artifact_prefix=};; -*) ;; *) in=$a;; esac; done
+if grep -q SECRETPAYLOAD "$in"; then
+    echo "panicked: SECRETPAYLOAD"; echo "Base64: U0VDUkVUUEFZTE9BRA==" >&2
+    cp "$in" "${prefix}crash-5ec7e7c0ffee"
+    exit 1
+fi
+exit 0
+BIN
+    chmod +x "$bd/$t"
+done
+mkdir -p "$nc/fuzz_ok" "$nc/fuzz_crashy" "$nc/fuzz_cut" "$nc/fuzz_regressed"
+for t in fuzz_ok fuzz_crashy fuzz_cut fuzz_regressed; do echo old > "$nc/$t/a"; done
+# An old input that the current code now crashes on: in the last good corpus.
+printf 'SECRETPAYLOAD' > "$nc/fuzz_regressed/old-crasher"
 scripts/fuzz-corpus.sh snapshot "$nc" "$snap"
 : > "$st"; : > "$ps"
-for t in fuzz_ok fuzz_crashy fuzz_cut; do
+for t in fuzz_ok fuzz_crashy fuzz_regressed fuzz_cut; do
     echo "$t" >> "$st"
     [ "$t" = fuzz_cut ] && { echo grown > "$nc/$t/b"; break; }   # job cut off mid-target
     rc=0
-    FUZZ_REDACT=1 scripts/fuzz-target.sh "$t" 90 "$nc/$t" >/dev/null 2>&1 || rc=$?
+    stub=$t; [ "$t" = fuzz_regressed ] && stub=fuzz_crashy
+    FUZZ_REDACT=1 scripts/fuzz-target.sh "$stub" 90 "$nc/$t" >/dev/null 2>&1 || rc=$?
     echo grown > "$nc/$t/b"
     [ "$t" = fuzz_crashy ] && printf 'SECRETPAYLOAD' > "$nc/$t/crasher"
     [ "$rc" -eq 0 ] && echo "$t" >> "$ps"
 done
-out=$(scripts/fuzz-corpus.sh keep-good "$nc" "$snap" "$st" "$ps")
+out=$(cd "$work" && "$work/tree/scripts/fuzz-corpus.sh" keep-good "$nc" "$snap" "$st" "$ps" "$bd")
 [ -f "$nc/fuzz_ok/b" ] || fail "a passing target's new corpus was not kept"
-for t in fuzz_crashy fuzz_cut; do
-    [ "$(ls "$nc/$t")" = a ] || fail "$t's corpus is not the last good one: $(ls "$nc/$t")"
+for t in fuzz_crashy fuzz_cut fuzz_regressed; do
+    [ "$(ls "$nc/$t")" = a ] || fail "$t's cached corpus is not the passing last good input: $(ls "$nc/$t")"
 done
 if grep -rF SECRETPAYLOAD "$nc" >/dev/null; then fail "a crasher would be cached"; fi
-printf '%s\n' "$out" | grep -F 'not caching the new corpus of fuzz_crashy' >/dev/null || fail "no notice for fuzz_crashy"
+if printf '%s' "$out" | grep -F -e SECRET -e U0VDUkVU >/dev/null; then echo "$out"; fail "the replay printed an input"; fi
+[ -z "$(find "$work" -name 'crash-*')" ] || fail "the replay left a crash file"
+printf '%s\n' "$out" | grep -F 'not caching the new corpus of fuzz_regressed (its run failed); kept 1 of the last good inputs that still pass, dropped 1' >/dev/null \
+    || { echo "$out"; fail "no replay notice for fuzz_regressed"; }
 printf '%s\n' "$out" | grep -F 'not caching the new corpus of fuzz_cut' >/dev/null || fail "no notice for fuzz_cut"
-# A target never cached before has no snapshot: its failed corpus is dropped.
+# No snapshot (never cached), or no build to replay with: nothing is cached.
 mkdir -p "$nc/fuzz_new"; printf 'SECRETPAYLOAD' > "$nc/fuzz_new/crasher"
 echo fuzz_new > "$st"; : > "$ps"
-scripts/fuzz-corpus.sh keep-good "$nc" "$snap" "$st" "$ps" >/dev/null
+scripts/fuzz-corpus.sh keep-good "$nc" "$snap" "$st" "$ps" "$bd" >/dev/null
 [ ! -e "$nc/fuzz_new" ] || fail "a new target's failed corpus would be cached"
-echo "PASS: a failed or cut-off target's corpus is not cached; the last good one stays"
+echo fuzz_ok > "$st"
+scripts/fuzz-corpus.sh keep-good "$nc" "$snap" "$st" "$ps" "$work/no-such-dir" >/dev/null
+[ ! -e "$nc/fuzz_ok" ] || fail "a failed target's corpus was cached without a build to check it"
+# Replay over budget: nothing is cached.
+echo fuzz_regressed > "$st"
+FUZZ_REPLAY_BUDGET=0 scripts/fuzz-corpus.sh keep-good "$nc" "$snap" "$st" "$ps" "$bd" >/dev/null
+[ ! -e "$nc/fuzz_regressed" ] || fail "a corpus was cached after the replay ran out of time"
+echo "PASS: a failed target caches only last good inputs that still pass; a crasher already in it is dropped"
