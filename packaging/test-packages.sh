@@ -7,7 +7,12 @@
 # yip-ctrl user and directories exist. Needs docker.
 #
 # distro is any of debian, ubuntu, fedora, alpine, arch and void; the default
-# is all of them but void, plus void when VOID_DIR is set.
+# is all of them but void, plus void when VOID_DIR is set. debian-upgrade,
+# fedora-upgrade, alpine-upgrade and arch-upgrade (needs UPGRADE_FROM)
+# install the previous release first and start its yipd, then upgrade to the
+# packages under test: the upgrade must leave that yipd running, say so and
+# how to restart it, and add what the old release lacked (yip-ctrl, its user
+# and the control groups).
 #
 # The services are then started and must stay up
 # (packaging/scripts/check-services-start.sh): OpenRC on Alpine through
@@ -23,6 +28,12 @@
 #             with signature checks on, instead of from the package files.
 #   VOID_DIR  the Void package and its repository index, from
 #             packaging/void/build-void.sh.
+#   UPGRADE_FROM  the previous release's x86_64 assets, from
+#             packaging/scripts/fetch-upgrade-from.sh.
+#
+# On Alpine and Void the services are left running and the package removed:
+# removal must stop them. (The systemd units' stop on removal needs a booted
+# systemd: packaging/scripts/smoke-upgrade-systemd.sh, on the runner.)
 set -euo pipefail
 
 if [ $# -lt 2 ]; then
@@ -32,9 +43,11 @@ fi
 dist=$(cd "$1" && pwd)
 version=${2#v}
 shift 2
+arch_ver=$(sh "$(dirname "$0")/scripts/pkg-version.sh" arch "$version")
 root=$(cd "$(dirname "$0")/.." && pwd)
 repo=${REPO_DIR:+$(cd "$REPO_DIR" && pwd)}
 void=${VOID_DIR:+$(cd "$VOID_DIR" && pwd)}
+old=${UPGRADE_FROM:+$(cd "$UPGRADE_FROM" && pwd)}
 if [ $# -gt 0 ]; then
     distros="$*"
 else
@@ -45,6 +58,7 @@ fail=0
 mounts=(-v "$dist:/dist:ro" -v "$root/packaging:/packaging:ro")
 [ -n "$repo" ] && mounts+=(-v "$repo:/repo:ro")
 [ -n "$void" ] && mounts+=(-v "$void:/void:ro")
+[ -n "$old" ] && mounts+=(-v "$old:/old:ro")
 
 # Every container is removed afterwards, gets no TTY and runs in its own
 # session with stdin closed, so nothing in it can reach the caller's terminal.
@@ -109,7 +123,11 @@ export DEBIAN_FRONTEND=noninteractive
 cp /repo/yip.gpg /usr/share/keyrings/yip.gpg
 sed 's#^URIs: .*#URIs: file:///repo/apt#' /repo/yip.sources >/etc/apt/sources.list.d/yip.sources
 apt-get update -o APT::Update::Error-Mode=any >/tmp/apt.log 2>&1 || { cat /tmp/apt.log; exit 1; }
-apt-get install -y --no-install-recommends yip >/dev/null
+apt-get install -y --no-install-recommends yip yip-archive-keyring >/dev/null
+# The keyring package owns the key apt checks with, so a renewed key reaches
+# apt users with their next upgrade.
+dpkg -S /usr/share/keyrings/yip.gpg | grep -q '^yip-archive-keyring:'
+cmp /repo/yip.gpg /usr/share/keyrings/yip.gpg
 EOF
     else
         echo 'dpkg -i /dist/yip_*_amd64.deb'
@@ -127,6 +145,45 @@ EOF
     else
         echo 'rpm -i --nosignature /dist/yip-*.x86_64.rpm'
     fi
+}
+
+# The upgrade tests: start the previous release's yipd in the background
+# (old_start), upgrade with the output in /tmp/upgrade.log, then
+# upgrade_checks: the same process still runs the old, now deleted, binary
+# and the package said so.
+old_start='
+cp /usr/share/yip/example.config /etc/yip/yipd.conf
+/usr/bin/yipd /etc/yip/yipd.conf >/tmp/old-yipd.log 2>&1 &
+echo $! >/tmp/old-yipd.pid
+sleep 3
+kill -0 "$(cat /tmp/old-yipd.pid)" || { echo "the previous yipd did not start:"; cat /tmp/old-yipd.log; exit 1; }
+'
+upgrade_checks='
+cat /tmp/upgrade.log
+pid=$(cat /tmp/old-yipd.pid)
+kill -0 "$pid" || { echo "FAIL: the upgrade stopped the running yipd"; exit 1; }
+readlink "/proc/$pid/exe" | grep -q "(deleted)" || { echo "FAIL: yipd was restarted, or not upgraded"; exit 1; }
+grep -qF "still running the version it was started with: yipd(pid $pid)" /tmp/upgrade.log || { echo "FAIL: no restart notice"; exit 1; }
+grep -qF "When convenient:" /tmp/upgrade.log
+test -x /usr/bin/yip-ctrl
+getent passwd yip-ctrl >/dev/null
+kill "$pid"
+rm -f /etc/yip/yipd.conf
+'
+# After removing a package whose services were left running.
+none_left='
+sleep 2
+for p in /proc/[0-9]*; do
+    case "$(cat "$p/comm" 2>/dev/null)" in
+    yipd | yip-rendezvous | yip-ctrl)
+        echo "FAIL: $(cat "$p/comm") still runs after removal"
+        exit 1
+        ;;
+    esac
+done
+'
+need_old() {
+    [ -n "$old" ] || { echo "$1: set UPGRADE_FROM (packaging/scripts/fetch-upgrade-from.sh)" >&2; return 1; }
 }
 
 check() {
@@ -183,9 +240,10 @@ done
 sh /packaging/scripts/check-rendezvous-settings.sh /etc/conf.d/yip-rendezvous
 test -f /etc/conf.d/yip-ctrl
 grep -q '^command_user=\"yip-ctrl:yip-ctrl\"' /etc/init.d/yip-ctrl
-sh /packaging/scripts/check-services-start.sh openrc
+YIP_KEEP_RUNNING=1 sh /packaging/scripts/check-services-start.sh openrc
 apk del yip
 test ! -e /usr/bin/yipd
+$none_left
 "
         ;;
     arch)
@@ -202,13 +260,70 @@ cp /dist/yip-v${version}-x86_64-unknown-linux-musl.tar.gz /build/
     echo '0000000000000000000000000000000000000000000000000000000000000000  yip-v${version}-armv7-unknown-linux-musleabihf.tar.gz'
 } >/build/SHA256SUMS
 bash /packaging/arch/render-pkgbuild.sh ${version} /build/SHA256SUMS '' >/build/PKGBUILD
+cp /packaging/arch/yip-bin.install /build/
 chown -R builder /build
 su builder -c 'cd /build && makepkg --nodeps --noconfirm' >/dev/null
-pacman -U --noconfirm /build/yip-bin-${version}-1-x86_64.pkg.tar.zst >/dev/null
+pacman -U --noconfirm /build/yip-bin-${arch_ver}-1-x86_64.pkg.tar.zst >/dev/null
 $checks
 $systemd_checks
 pacman -R --noconfirm yip-bin >/dev/null
 test ! -e /usr/bin/yipd
+"
+        ;;
+    debian-upgrade)
+        need_old "$distro" || { fail=1; continue; }
+        check "$distro (from $(ls "$old"/yip_*_amd64.deb | sed 's#.*/##'))" in_svc_container debian:stable-slim "
+dpkg -i /old/yip_*_amd64.deb >/dev/null
+$old_start
+dpkg -i /dist/yip_*_amd64.deb >/tmp/upgrade.log 2>&1
+$upgrade_checks
+$checks
+"
+        ;;
+    fedora-upgrade)
+        need_old "$distro" || { fail=1; continue; }
+        check "$distro (from $(ls "$old"/yip-*.x86_64.rpm | sed 's#.*/##'))" in_svc_container fedora:latest "
+rpm -i --nosignature /old/yip-*.x86_64.rpm
+$old_start
+rpm -U --nosignature /dist/yip-*.x86_64.rpm >/tmp/upgrade.log 2>&1
+$upgrade_checks
+$checks
+"
+        ;;
+    alpine-upgrade)
+        need_old "$distro" || { fail=1; continue; }
+        check "$distro (from $(ls "$old"/yip_*_x86_64.apk | sed 's#.*/##'))" in_svc_container alpine:latest "
+apk add --no-cache --allow-untrusted /old/yip_*_x86_64.apk >/dev/null
+$old_start
+apk add --no-cache --allow-untrusted /dist/yip_*_x86_64.apk >/tmp/upgrade.log 2>&1
+$upgrade_checks
+$checks
+"
+        ;;
+    arch-upgrade)
+        # The previous release's own PKGBUILD, built from its tarball, then
+        # this one's.
+        need_old "$distro" || { fail=1; continue; }
+        check "$distro (from the previous PKGBUILD)" in_svc_container archlinux:latest "
+pacman -Sy --noconfirm --needed base-devel >/dev/null
+useradd -m builder
+mkdir /old-build /build
+cp /old/PKGBUILD /old/yip-v*-x86_64-unknown-linux-musl.tar.gz /old-build/
+cp /dist/yip-v${version}-x86_64-unknown-linux-musl.tar.gz /packaging/arch/yip-bin.install /build/
+{
+    awk '\$2 ~ /x86_64-unknown-linux-musl.tar.gz\$/' /dist/SHA256SUMS
+    echo '0000000000000000000000000000000000000000000000000000000000000000  yip-v${version}-aarch64-unknown-linux-musl.tar.gz'
+    echo '0000000000000000000000000000000000000000000000000000000000000000  yip-v${version}-armv7-unknown-linux-musleabihf.tar.gz'
+} >/build/SHA256SUMS
+bash /packaging/arch/render-pkgbuild.sh ${version} /build/SHA256SUMS '' >/build/PKGBUILD
+chown -R builder /old-build /build
+su builder -c 'cd /old-build && makepkg --nodeps --noconfirm' >/dev/null
+su builder -c 'cd /build && makepkg --nodeps --noconfirm' >/dev/null
+pacman -U --noconfirm /old-build/yip-bin-*-x86_64.pkg.tar.zst >/dev/null
+$old_start
+pacman -U --noconfirm /build/yip-bin-${arch_ver}-1-x86_64.pkg.tar.zst >/tmp/upgrade.log 2>&1
+$upgrade_checks
+$checks
 "
         ;;
     void)
@@ -222,7 +337,11 @@ test ! -e /usr/bin/yipd
         check void in_svc_container "${VOID_IMAGE:-ghcr.io/void-linux/void-glibc-full:latest}" "
 xbps-install -Syu xbps >/dev/null
 command -v runsvdir >/dev/null || xbps-install -y runit >/dev/null
+# A yip-ctrl group already there (left by an earlier install, say): the
+# user joins it.
+groupadd -r yip-ctrl
 xbps-install -y --repository /void yip
+test \"\$(id -gn yip-ctrl)\" = yip-ctrl
 $checks
 for s in yipd yip-rendezvous yip-ctrl; do
     test -x /etc/sv/\$s/run
@@ -236,9 +355,13 @@ test -f /etc/default/yip-ctrl
 [ -d /var/service ] || { rm -f /var/service; mkdir /var/service; }
 mkdir -p /run/runit
 runsvdir -P /var/service >/dev/null 2>&1 &
-sh /packaging/scripts/check-services-start.sh runit
+YIP_KEEP_RUNNING=1 sh /packaging/scripts/check-services-start.sh runit
 xbps-remove -y yip >/dev/null
 test ! -e /usr/bin/yipd
+$none_left
+for s in yipd yip-rendezvous yip-ctrl; do
+    test ! -e /var/service/\$s
+done
 "
         ;;
     *)

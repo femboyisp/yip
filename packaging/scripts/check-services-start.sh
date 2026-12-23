@@ -18,7 +18,9 @@
 #   yipd            with the example config, when /dev/net/tun exists; it
 #                   must bring up yip0
 #
-# Then stops them and removes what it wrote.
+# Then stops them and removes what it wrote, unless YIP_KEEP_RUNNING=1: then
+# they are left running for the caller to check that removing the package
+# stops them.
 set -eu
 
 init=${1:?usage: $0 <systemd|openrc|runit>}
@@ -162,6 +164,9 @@ case " $services " in
     ;;
 esac
 
+if [ "${YIP_KEEP_RUNNING:-}" = 1 ]; then
+    exit "$fail"
+fi
 for s in $services; do
     stop "$s" || true
 done

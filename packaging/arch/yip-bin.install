@@ -1,0 +1,29 @@
+# pacman install script for yip-bin (packaging/arch/PKGBUILD.in). Published
+# next to the PKGBUILD. Nothing is started or restarted: restarting yipd
+# drops its tunnels.
+
+_yip_running() {
+    local p comm running=
+    for p in /proc/[0-9]*; do
+        comm=$(cat "$p/comm" 2>/dev/null) || continue
+        case "$comm" in
+        yipd | yip-rendezvous | yip-ctrl) running="$running $comm(pid ${p#/proc/})" ;;
+        esac
+    done
+    if [ -n "$running" ]; then
+        echo "yip: still running the version it was started with:$running."
+        echo "yip: not restarted, since restarting yipd drops its tunnels. When convenient: systemctl restart <service>"
+    fi
+}
+
+post_upgrade() {
+    _yip_running
+}
+
+pre_remove() {
+    local s
+    [ -d /run/systemd/system ] || return 0
+    for s in yipd yip-rendezvous yip-ctrl; do
+        systemctl stop "$s.service" 2>/dev/null || true
+    done
+}

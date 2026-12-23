@@ -5,7 +5,10 @@
 # release (as the AUR yip-bin does), so it builds in seconds and needs no
 # Rust toolchain.
 pkgname=yip
-version=@VERSION@
+# xbps spelling of the release (packaging/scripts/pkg-version.sh); _ver is
+# the release as tagged, for the download.
+version=@PKGVER@
+_ver=@VERSION@
 revision=1
 archs="x86_64* aarch64* armv7l*"
 short_desc="Obfuscated, loss-tolerant mesh VPN"
@@ -26,7 +29,7 @@ case "$XBPS_TARGET_MACHINE" in
 	aarch64*) _triplet=aarch64-unknown-linux-musl; checksum=@SHA256_AARCH64@ ;;
 	armv7l*) _triplet=armv7-unknown-linux-musleabihf; checksum=@SHA256_ARMV7@ ;;
 esac
-distfiles="@BASE@yip-v${version}-${_triplet}.tar.gz"
+distfiles="@BASE@yip-v${_ver}-${_triplet}.tar.gz"
 
 do_install() {
 	local b s FILESDIR="$wrksrc/sv"

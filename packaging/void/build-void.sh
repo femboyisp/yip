@@ -23,6 +23,7 @@ out=$(cd "$3" && pwd)
 here=$(cd "$(dirname "$0")" && pwd)
 image=$(sh "$here/../scripts/pinned-image.sh" "${VOID_IMAGE:-ghcr.io/void-linux/void-glibc-full:latest}")
 tarball="yip-v${version}-x86_64-unknown-linux-musl.tar.gz"
+pkgver=$(sh "$here/../scripts/pkg-version.sh" void "$version")
 
 work=$(mktemp -d)
 trap 'rm -r -- "$work"' EXIT
@@ -48,13 +49,13 @@ setsid -w docker run --rm \
         git clone -q --depth 1 https://github.com/void-linux/void-packages.git /vp
         cp -r /yip-srcpkg /vp/srcpkgs/yip
         # The tarball is local: put it where xbps-src would have fetched it.
-        mkdir -p /vp/hostdir/sources/yip-${version}
-        cp /dist/$tarball /vp/hostdir/sources/yip-${version}/
+        mkdir -p /vp/hostdir/sources/yip-${pkgver}
+        cp /dist/$tarball /vp/hostdir/sources/yip-${pkgver}/
         cd /vp
         ln -s / masterdir
         ./xbps-src binary-bootstrap >/dev/null
         ./xbps-src pkg yip
-        cp hostdir/binpkgs/yip-${version}_1.x86_64.xbps /out/
+        cp hostdir/binpkgs/yip-${pkgver}_1.x86_64.xbps /out/
         xbps-rindex -a /out/*.xbps
         chown -R $(id -u):$(id -g) /out
     " </dev/null

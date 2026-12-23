@@ -109,15 +109,30 @@ Anything still listed afterwards (a hard link, say) is not `yip-ctrl`'s to have:
 
 #### Signed APT and DNF repositories
 
-Each release is also published to signed APT and DNF repositories at <https://femboyisp.github.io/yip/> (x86_64, aarch64 and armv7; the latest release). The signing key is at <https://femboyisp.github.io/yip/yip.asc> (binary keyring: `yip.gpg`). Debian and Ubuntu:
+> **Not yet available.** The repositories, and the container images below, exist only from the first release made after the project's packaging key was set up (`packaging/README.md`, "Owner setup"). Until that release, <https://femboyisp.github.io/yip/> and `ghcr.io/femboyisp/*` have nothing to install: use the package files or `install.sh`.
+
+Each release is published to signed APT and DNF repositories at <https://femboyisp.github.io/yip/> (x86_64, aarch64 and armv7). They hold the highest release only: a backport (0.2.x after 0.3.0) or a pre-release (such as v0.3.0-rc1) does not replace them.
+
+##### The signing key
+
+Fingerprint: **not yet published.** It is added here, from this repository, together with the first release signed with it. Until a fingerprint appears on this line there is no key to trust, so do not add the repositories. The key on the Pages site is only as trustworthy as that comparison: it is served from the same place as the packages.
+
+Check the key before trusting it. `gpg --show-keys` prints its fingerprint without importing it; compare it with the one above:
 
 ```sh
-sudo curl -fsSLo /usr/share/keyrings/yip.gpg https://femboyisp.github.io/yip/yip.gpg
-sudo curl -fsSLo /etc/apt/sources.list.d/yip.sources https://femboyisp.github.io/yip/yip.sources
-sudo apt update && sudo apt install yip
+curl -fsSLo yip.gpg https://femboyisp.github.io/yip/yip.gpg
+gpg --show-keys --with-fingerprint yip.gpg
 ```
 
-`yip.sources` is a deb822 source; the one-line form is:
+Debian and Ubuntu: install the checked file as the keyring, add the source, then install `yip` together with `yip-archive-keyring`:
+
+```sh
+sudo install -m 0644 yip.gpg /usr/share/keyrings/yip.gpg
+sudo curl -fsSLo /etc/apt/sources.list.d/yip.sources https://femboyisp.github.io/yip/yip.sources
+sudo apt update && sudo apt install yip yip-archive-keyring
+```
+
+`yip-archive-keyring` then owns `/usr/share/keyrings/yip.gpg`, so a renewed or rotated key arrives with an ordinary `apt upgrade`. `yip.sources` is a deb822 source; the one-line form is:
 
 ```
 deb [signed-by=/usr/share/keyrings/yip.gpg] https://femboyisp.github.io/yip/apt stable main
@@ -130,6 +145,8 @@ sudo curl -fsSLo /etc/yum.repos.d/yip.repo https://femboyisp.github.io/yip/yip.r
 sudo dnf install yip
 ```
 
+dnf asks before importing the key and prints its fingerprint: compare it with the one above before you answer yes. The key it imported shows up as a `gpg-pubkey` package (`rpm -qa gpg-pubkey --qf '%{VERSION} %{SUMMARY}\n'`).
+
 ```ini
 [yip]
 name=yip
@@ -140,6 +157,13 @@ repo_gpgcheck=1
 gpgkey=https://femboyisp.github.io/yip/yip.asc
 ```
 
+##### Expiry, renewal, rotation and revocation
+
+- **Expiry and renewal.** The key has an expiry date. Before it passes, the key is renewed: same key and fingerprint, a later expiry. The next release publishes the renewed key. On APT it arrives with `yip-archive-keyring`. rpm keeps the copy it imported, so on DNF remove that copy and let dnf import the renewed one: `sudo rpm -e gpg-pubkey-<key id>` (the 8 hex digits `rpm -qa gpg-pubkey` shows), then `sudo dnf upgrade` and compare the fingerprint again. A repository signed with an expired key fails to verify: apt and dnf refuse it until you have the renewed key.
+- **Rotation.** A new key gets a new fingerprint, published here first. One release then ships both keys, still signed with the old one, so `yip-archive-keyring` hands APT users the new key before anything needs it. The release after that is signed with the new key only. dnf imports the new key on first use; compare its fingerprint with the one here.
+- **Revocation.** If the key is compromised or lost, it is revoked: the revocation is published in a security advisory and here, with the replacement key's fingerprint. Remove the old key yourself (`sudo apt purge yip-archive-keyring` and delete `/usr/share/keyrings/yip.gpg`; `sudo rpm -e gpg-pubkey-<key id>`), then set the repository up again with the new key. Do not wait for a package to do it: whoever holds a stolen key can sign packages too.
+- **Replay.** The repositories carry no `Valid-Until` date, since that would mean re-signing on a schedule, and the key signs releases only. So a mirror, proxy or attacker on the path can keep serving an older, validly signed index and hold you on an old release, without apt or dnf noticing, until you see a newer release some other way (the release page, for one).
+
 #### Package files
 
 The package files attached to a release are not signed, so each package manager needs to be told to accept them. Check them against `SHA256SUMS` first.
@@ -149,7 +173,7 @@ The package files attached to a release are not signed, so each package manager 
 | Debian, Ubuntu | `sudo apt install ./yip_<version>-1_amd64.deb` |
 | Fedora, RHEL, openSUSE | `sudo dnf install --nogpgcheck ./yip-<version>-1.x86_64.rpm` |
 | Alpine | `sudo apk add --allow-untrusted ./yip_<version>-r1_x86_64.apk` |
-| Arch | the release's `PKGBUILD` (AUR package `yip-bin`): `makepkg -si` |
+| Arch | the release's `PKGBUILD` and `yip-bin.install` (AUR package `yip-bin`), in one directory: `makepkg -si` |
 | Void | the release's `void-srcpkg-yip.tar.gz`: unpack it into `void-packages/srcpkgs/`, then `./xbps-src pkg yip` and `sudo xbps-install --repository hostdir/binpkgs yip`. The runit services are `/etc/sv/yipd`, `yip-rendezvous` and `yip-ctrl` (settings in `/etc/default/`); enable one with `ln -s /etc/sv/yipd /var/service/` |
 
 Then:
@@ -158,6 +182,8 @@ Then:
 sudo cp /usr/share/yip/example.config /etc/yip/yipd.conf   # and edit it
 sudo systemctl enable --now yipd                            # Alpine: rc-update add yipd && rc-service yipd start
 ```
+
+Upgrading a package (from v0.2.1 on) never restarts `yipd`, since that drops its tunnels, nor `yip-rendezvous` or `yip-ctrl`: they keep running the old binaries. The upgrade says which are still running and how to restart them, for example `yip: still running the version it was started with: yipd(pid 812).` followed by `When convenient: systemctl restart <service>`. Restart each when it suits you. Removing the package stops the services first (systemd, OpenRC, runit; on Void it also removes the `/var/service` links).
 
 ### Nix and NixOS
 
@@ -232,7 +258,7 @@ uci set yip.main.enabled=1 && uci commit yip
 service yipd enable && service yipd start
 ```
 
-`/etc/yip/` and `/etc/config/yip` are kept across sysupgrade. To route through the mesh, add the TUN device (`device=`, `yip0` by default) to a firewall zone, for example a `yip` zone forwarding to and from `lan`, and allow the `listen=` UDP port in from `wan`.
+Upgrading the package leaves a running `yipd` alone and says so (OpenWrt's package scripts run the init script's `start`, which leaves a running, unchanged procd instance as it is); restart it with `service yipd restart` when convenient. Removing the package stops it. `/etc/yip/` and `/etc/config/yip` are kept across sysupgrade. To route through the mesh, add the TUN device (`device=`, `yip0` by default) to a firewall zone, for example a `yip` zone forwarding to and from `lan`, and allow the `listen=` UDP port in from `wan`.
 
 ### Option A: Automated POSIX Installer
 
@@ -290,7 +316,9 @@ sudo cp example.config /etc/yip/yipd.conf.example
 
 ### Option D: Container / Docker Deployment
 
-Each release publishes multi-arch images (linux/amd64, linux/arm64) to GHCR, built from the release's static binaries: `ghcr.io/femboyisp/yipd`, `ghcr.io/femboyisp/yip-rendezvous` and `ghcr.io/femboyisp/yip-ctrl`, tagged `<version>`, `<major>.<minor>` and `latest`. They carry SBOM and SLSA provenance attestations and are signed with cosign (keyless, from the release workflow). Verify one with:
+> **Not yet available**: like the repositories above, the images exist only from the first release made after the packaging key was set up. Until then, build them from source (`docker build --target yipd .`).
+
+Each release publishes multi-arch images (linux/amd64, linux/arm64) to GHCR, built from the release's static binaries: `ghcr.io/femboyisp/yipd`, `ghcr.io/femboyisp/yip-rendezvous` and `ghcr.io/femboyisp/yip-ctrl`. Each is tagged `<version>`; `<major>.<minor>` follows the highest release of that line, and `latest` the highest release of all, so a backport never moves `latest`. A pre-release (such as `0.3.0-rc1`) gets its version tag only. They carry SBOM and SLSA provenance attestations and are signed with cosign (keyless, from the release workflow on a `v*` tag) before any tag points at them. Verify one with:
 
 ```sh
 cosign verify ghcr.io/femboyisp/yipd:latest \
@@ -298,7 +326,7 @@ cosign verify ghcr.io/femboyisp/yipd:latest \
   --certificate-oidc-issuer https://token.actions.githubusercontent.com
 ```
 
-Run `yipd` with network administration privileges and TUN device access:
+Run `yipd` with network administration privileges and TUN device access. It runs as root in the container, since it creates and configures its TUN device:
 
 ```sh
 docker run -d \
@@ -314,14 +342,28 @@ docker run -d \
   ghcr.io/femboyisp/yipd:latest
 ```
 
-`yip-ctrl` runs as uid 10001 with its database in the `/var/lib/yip-ctrl` volume and the admin token read from `/run/secrets/yip-ctrl-admin-token`; publish its port only to a TLS-terminating proxy or a private network:
+`yip-rendezvous` runs as uid 10002, not root, so it listens on a high port inside the container and the host maps 443 to it. Files it reads (`--roots`, TLS keys) must be readable by uid 10002:
 
 ```sh
-docker run -d --name yip-ctrl -p 127.0.0.1:8080:8080 \
+docker run -d --name yip-rendezvous -p 443:8443/udp \
+  -v /etc/yip:/etc/yip:ro \
+  ghcr.io/femboyisp/yip-rendezvous:latest \
+  --listen-udp 0.0.0.0:8443 --roots /etc/yip/roots.pem --network-id <hex32>
+```
+
+`yip-ctrl` runs as uid 10001 with its database in the `/var/lib/yip-ctrl` volume and reads its admin token from `/run/secrets/yip-ctrl-admin-token`. Give the container a token file of its own, owned by 10001 with mode `0400`: the package's `/etc/yip-ctrl/admin-token` is `root:yip-ctrl`, `0440`, which uid 10001 cannot read. The directory is root's and `0700`, so the token is never readable by anyone else, even while it is written. Publish the port only to a TLS-terminating proxy or a private network. The release workflow runs these commands exactly as written here, against the image it built:
+
+<!-- smoke-test: yip-ctrl container (packaging/oci/smoke-docs-yip-ctrl.sh) -->
+```sh
+sudo install -d -m 0700 /etc/yip-ctrl-container
+openssl rand -hex 32 | sudo install -o 10001 -g 10001 -m 0400 /dev/stdin /etc/yip-ctrl-container/admin-token
+docker run -d --rm --name yip-ctrl -p 127.0.0.1:8080:8080 \
   -v yip-ctrl:/var/lib/yip-ctrl \
-  -v /etc/yip-ctrl/admin-token:/run/secrets/yip-ctrl-admin-token:ro \
+  -v /etc/yip-ctrl-container/admin-token:/run/secrets/yip-ctrl-admin-token:ro \
   ghcr.io/femboyisp/yip-ctrl:latest
 ```
+
+The admin API takes that token as a Bearer token (`sudo cat /etc/yip-ctrl-container/admin-token`). With rootless Podman, uid 10001 in the container is a subordinate uid on the host: keep the token in a `0700` directory of your own instead and give the file to that uid with `podman unshare chown 10001:10001 <file>`.
 
 The repository's top-level `Dockerfile` builds the same stages from source (`docker build --target yipd .`).
 

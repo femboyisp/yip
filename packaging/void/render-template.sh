@@ -2,7 +2,7 @@
 # render-template.sh <version> <SHA256SUMS> <out-dir> [base-url]
 #
 # Writes the Void Linux xbps-src package for a release to <out-dir>/yip
-# (template and INSTALL), ready to copy into void-packages' srcpkgs/.
+# (template, INSTALL and REMOVE), ready to copy into void-packages' srcpkgs/.
 # Checksums come from the release's SHA256SUMS; base-url defaults to the
 # GitHub release downloads.
 set -euo pipefail
@@ -31,11 +31,14 @@ x86_64=$(sum_for x86_64-unknown-linux-musl)
 aarch64=$(sum_for aarch64-unknown-linux-musl)
 armv7=$(sum_for armv7-unknown-linux-musleabihf)
 
+pkgver=$(sh "$here/../scripts/pkg-version.sh" void "$version")
+
 mkdir -p "$out/yip"
 sed -e "s|@VERSION@|${version}|" \
+    -e "s|@PKGVER@|${pkgver}|" \
     -e "s|@BASE@|${base}|g" \
     -e "s|@SHA256_X86_64@|${x86_64}|" \
     -e "s|@SHA256_AARCH64@|${aarch64}|" \
     -e "s|@SHA256_ARMV7@|${armv7}|" \
     "$here/srcpkgs/yip/template.in" >"$out/yip/template"
-cp "$here/srcpkgs/yip/INSTALL" "$out/yip/INSTALL"
+cp "$here/srcpkgs/yip/INSTALL" "$here/srcpkgs/yip/REMOVE" "$out/yip/"

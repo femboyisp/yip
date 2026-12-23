@@ -31,8 +31,10 @@ gpg_unlock=(--batch --pinentry-mode loopback --passphrase-file "$pass")
 case "$mode" in
 --ephemeral)
     (umask 077 && : >"$pass")
+    # 30 days: longer than the 14 days the test repositories are kept, so a
+    # re-run against them still verifies.
     gpg --batch --pinentry-mode loopback --passphrase-file "$pass" --quick-gen-key \
-        "yip packaging TEST key (not for publishing)" rsa3072 sign 1d 2>/dev/null
+        "yip packaging TEST key (not for publishing)" rsa3072 sign 30d 2>/dev/null
     fpr=$(gpg --batch --with-colons --list-secret-keys |
         awk -F: '$1 == "fpr" { print $10; exit }')
     ;;
@@ -42,8 +44,18 @@ case "$mode" in
         exit 1
     fi
     (umask 077 && printf '%s' "${PACKAGING_GPG_PASSPHRASE:-}" >"$pass")
-    printf '%s\n' "$PACKAGING_GPG_PRIVATE_KEY" |
-        gpg "${gpg_unlock[@]}" --import >/dev/null 2>&1
+    # gpg's messages name the key (id, user id), not its material: show them
+    # if the import fails, only gpg's own lines, cut short, and none with a
+    # long base64 run (an echoed armor line) in it.
+    err=$(mktemp)
+    if ! printf '%s\n' "$PACKAGING_GPG_PRIVATE_KEY" |
+        gpg "${gpg_unlock[@]}" --import >/dev/null 2>"$err"; then
+        echo "importing PACKAGING_GPG_PRIVATE_KEY failed:" >&2
+        grep '^gpg: ' "$err" | cut -c1-200 | grep -Ev '[A-Za-z0-9+/=]{40,}' >&2 || true
+        rm -f "$err"
+        exit 1
+    fi
+    rm -f "$err"
     fpr=$(printf '%s\n' "$PACKAGING_GPG_PRIVATE_KEY" |
         gpg --batch --with-colons --import-options show-only --import 2>/dev/null |
         awk -F: '$1 == "fpr" { print $10; exit }')

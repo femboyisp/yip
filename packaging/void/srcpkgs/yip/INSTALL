@@ -1,15 +1,34 @@
 # The yip-ctrl service user (contrib/sysusers/yip-ctrl.conf): it owns
 # /var/lib/yip-ctrl and, as a group, may read /etc/yip-ctrl/admin-token.
+# On upgrade, running services are left alone (restarting yipd drops its
+# tunnels) and named, with how to restart them.
 case "${ACTION}" in
 post)
 	if ! getent passwd yip-ctrl >/dev/null 2>&1 && command -v useradd >/dev/null 2>&1; then
-		useradd -r -U -d /var/lib/yip-ctrl -M -s /sbin/nologin \
+		# -U fails if a yip-ctrl group is already there: join it instead.
+		if getent group yip-ctrl >/dev/null 2>&1; then
+			_group="-g yip-ctrl"
+		else
+			_group="-U"
+		fi
+		useradd -r $_group -d /var/lib/yip-ctrl -M -s /sbin/nologin \
 			-c "yip coordination service" yip-ctrl >/dev/null 2>&1 &&
 			echo "Created yip-ctrl system user."
 	fi
 	if getent passwd yip-ctrl >/dev/null 2>&1; then
 		[ -d etc/yip-ctrl ] || install -d -m 0750 -o root -g yip-ctrl etc/yip-ctrl
 		[ -d var/lib/yip-ctrl ] || install -d -m 0700 -o yip-ctrl -g yip-ctrl var/lib/yip-ctrl
+	fi
+	_running=
+	for _p in /proc/[0-9]*; do
+		_comm=$(cat "$_p/comm" 2>/dev/null) || continue
+		case "$_comm" in
+		yipd | yip-rendezvous | yip-ctrl) _running="$_running $_comm(pid ${_p#/proc/})" ;;
+		esac
+	done
+	if [ -n "$_running" ]; then
+		echo "yip: still running the version it was started with:$_running."
+		echo "yip: not restarted, since restarting yipd drops its tunnels. When convenient: sv restart <service>"
 	fi
 	;;
 esac

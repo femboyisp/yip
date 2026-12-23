@@ -3,8 +3,12 @@
 
 Evaluates every job's `if:` (the small subset of the expression language the
 workflow uses) and its `needs:` chain, since a job whose needs were skipped is
-skipped too, and asserts, for example, that a manual dispatch with a tag
-reaches publish-release and that a push to main only builds.
+skipped too unless its `if:` has a status function (`always()`,
+`!cancelled()`), and asserts, for example, that a manual dispatch with a tag
+reaches publish-release, that a push to main only builds and that a
+pre-release tag never reaches the release-key repositories. A job that runs
+is taken to succeed (`needs.<job>.result` is 'success', else 'skipped'), and
+every `needs.<job>.outputs.<name>` is 'true'.
 
 Usage: check-release-gates.py [path/to/release.yml]
 """
@@ -20,26 +24,43 @@ SCENARIOS = {
     "push to main": {
         "github.event_name": "push",
         "github.ref": "refs/heads/main",
+        "github.ref_name": "main",
         "inputs.tag": "",
     },
     "tag push": {
         "github.event_name": "push",
         "github.ref": "refs/tags/v1.2.3",
+        "github.ref_name": "v1.2.3",
+        "inputs.tag": "",
+    },
+    "pre-release tag push": {
+        "github.event_name": "push",
+        "github.ref": "refs/tags/v1.2.3-rc1",
+        "github.ref_name": "v1.2.3-rc1",
         "inputs.tag": "",
     },
     "pull request": {
         "github.event_name": "pull_request",
         "github.ref": "refs/pull/1/merge",
+        "github.ref_name": "1/merge",
         "inputs.tag": "",
     },
     "dispatch from main with a tag": {
         "github.event_name": "workflow_dispatch",
         "github.ref": "refs/heads/main",
+        "github.ref_name": "main",
         "inputs.tag": "v1.2.3",
+    },
+    "dispatch from main with a pre-release tag": {
+        "github.event_name": "workflow_dispatch",
+        "github.ref": "refs/heads/main",
+        "github.ref_name": "main",
+        "inputs.tag": "v1.2.3-rc1",
     },
     "dispatch from main without a tag": {
         "github.event_name": "workflow_dispatch",
         "github.ref": "refs/heads/main",
+        "github.ref_name": "main",
         "inputs.tag": "",
     },
 }
@@ -60,6 +81,7 @@ EXPECT = {
         "openwrt": False,
         "publish-release": False,
         "publish-repos": False,
+        "oci-publish": False,
     },
     "tag push": {
         "resolve": True,
@@ -73,6 +95,21 @@ EXPECT = {
         "openwrt": True,
         "publish-release": True,
         "publish-repos": True,
+        "oci-publish": True,
+    },
+    "pre-release tag push": {
+        "resolve": True,
+        "build-release": True,
+        "package-repos": True,
+        "sign-repos": False,
+        "install-sh": True,
+        "test-packages": True,
+        "void": True,
+        "oci": True,
+        "openwrt": True,
+        "publish-release": True,
+        "publish-repos": False,
+        "oci-publish": True,
     },
     "pull request": {
         "resolve": True,
@@ -86,6 +123,7 @@ EXPECT = {
         "openwrt": True,
         "publish-release": False,
         "publish-repos": False,
+        "oci-publish": False,
     },
     "dispatch from main with a tag": {
         "resolve": True,
@@ -99,6 +137,21 @@ EXPECT = {
         "openwrt": True,
         "publish-release": True,
         "publish-repos": False,
+        "oci-publish": False,
+    },
+    "dispatch from main with a pre-release tag": {
+        "resolve": True,
+        "build-release": True,
+        "package-repos": True,
+        "sign-repos": False,
+        "install-sh": True,
+        "test-packages": True,
+        "void": True,
+        "oci": True,
+        "openwrt": True,
+        "publish-release": True,
+        "publish-repos": False,
+        "oci-publish": False,
     },
     "dispatch from main without a tag": {
         "resolve": True,
@@ -112,23 +165,33 @@ EXPECT = {
         "openwrt": True,
         "publish-release": False,
         "publish-repos": False,
+        "oci-publish": False,
     },
 }
 
 
-def evaluate(expr, ctx):
-    """Evaluates a job-level `if:` for the contexts in `ctx`."""
+STATUS = re.compile(r"\b(always|failure|cancelled|success)\(\)")
+
+
+def evaluate(expr, ctx, ran, needs):
+    """Evaluates a job-level `if:` for the contexts in `ctx`; `ran` says
+    which of the job's `needs` ran."""
     expr = str(expr).strip()
     if expr.startswith("${{") and expr.endswith("}}"):
         expr = expr[3:-2].strip()
-    if re.search(r"\b(always|failure|cancelled|success)\(", expr):
-        raise SystemExit(f"unsupported status function in: {expr}")
 
     def context(match):
         name = match.group(0)
         if name.startswith("needs."):
-            # A needs output (for example sign-repos' `signed`): assume set.
-            return "'true'"
+            parts = name.split(".")
+            if parts[1] not in needs:
+                raise SystemExit(f"{name} is not one of the job's needs in: {expr}")
+            if len(parts) == 3 and parts[2] == "result":
+                return repr("success" if ran[parts[1]] else "skipped")
+            if len(parts) == 4 and parts[2] == "outputs":
+                # A needs output (for example sign-repos' `signed`): assume set.
+                return "'true'"
+            raise SystemExit(f"unsupported {name} in: {expr}")
         if name not in ctx:
             raise SystemExit(f"unknown context {name} in: {expr}")
         return repr(ctx[name])
@@ -136,12 +199,21 @@ def evaluate(expr, ctx):
     py = re.sub(r"\b(?:github|inputs|needs)\.[A-Za-z0-9_.-]+", context, expr)
     py = py.replace("&&", " and ").replace("||", " or ")
     py = re.sub(r"!(?!=)", " not ", py)
-    py = re.sub(r"\bstartsWith\(", "_starts_with(", py)
+    py = re.sub(r"\b(startsWith|contains|always|failure|cancelled|success)\(", r"_\1(", py)
+    every = all(ran[n] for n in needs)
     return bool(
         eval(  # noqa: S307 - the workflow file is ours, not input
             py,
             {"__builtins__": {}},
-            {"_starts_with": lambda s, p: str(s).lower().startswith(str(p).lower())},
+            {
+                "_startsWith": lambda s, p: str(s).lower().startswith(str(p).lower()),
+                "_contains": lambda s, p: str(p).lower() in str(s).lower(),
+                # Nothing is cancelled and every job that runs succeeds.
+                "_always": lambda: True,
+                "_cancelled": lambda: False,
+                "_failure": lambda: False,
+                "_success": lambda: every,
+            },
         )
     )
 
@@ -153,9 +225,16 @@ def runs(jobs, name, ctx, memo):
     needs = job.get("needs", [])
     if isinstance(needs, str):
         needs = [needs]
-    ok = all(runs(jobs, n, ctx, memo) for n in needs)
-    if ok and "if" in job:
-        ok = evaluate(job["if"], ctx)
+    ran = {n: runs(jobs, n, ctx, memo) for n in needs}
+    cond = job.get("if")
+    if cond is not None and STATUS.search(str(cond)):
+        # A status function replaces the implicit success(): the job decides
+        # on its needs' results itself.
+        ok = evaluate(cond, ctx, ran, needs)
+    else:
+        ok = all(ran.values())
+        if ok and cond is not None:
+            ok = evaluate(cond, ctx, ran, needs)
     memo[name] = ok
     return ok
 

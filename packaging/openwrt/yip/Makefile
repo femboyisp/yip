@@ -80,5 +80,27 @@ define Package/yip-rendezvous/install
 	$(INSTALL_CONF) ./files/yip-rendezvous.config $(1)/etc/config/yip-rendezvous
 endef
 
+# On upgrade OpenWrt's default scripts run the init script's start, which
+# leaves a running, unchanged procd instance alone; nothing restarts yipd
+# (that drops its tunnels). Say what still runs the old binary. Removal
+# stops the services (default_prerm).
+define Package/yip/postinst
+#!/bin/sh
+[ -n "$${IPKG_INSTROOT}" ] && exit 0
+running=
+for p in /proc/[0-9]*; do
+	comm=$$(cat "$$p/comm" 2>/dev/null) || continue
+	case "$$comm" in
+	yipd|yip-rendezvous) running="$$running $$comm(pid $${p#/proc/})" ;;
+	esac
+done
+if [ -n "$$running" ]; then
+	echo "yip: still running the version it was started with:$$running."
+	echo "yip: not restarted, since restarting yipd drops its tunnels. When convenient: /etc/init.d/<service> restart"
+fi
+exit 0
+endef
+Package/yip-rendezvous/postinst = $(Package/yip/postinst)
+
 $(eval $(call BuildPackage,yip))
 $(eval $(call BuildPackage,yip-rendezvous))

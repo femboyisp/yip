@@ -26,3 +26,5 @@ openwrt/sdk:bcm27xx-bcm2711-25.12.0 sha256:ba3b812f2f1fa5110219825599fd0f745f51b
 openwrt/sdk:ipq40xx-generic-25.12.0 sha256:a139331ac0ade131abe4a6b7988d429b027c1f52cc8c325dea08e078953aac77
 openwrt/sdk:mvebu-cortexa9-25.12.0 sha256:1fb2503faac63c67e085524de7e952d7c729cb591a40068ae42c10ef16832838
 openwrt/rootfs:x86-64-25.12.0 sha256:1a7f3e9c66e6b77d4014b7e37ffbee7edf114275dc6f1811314a572e11a8e636
+# Pushes, retags and inspects the release images in the publishing job.
+quay.io/skopeo/stable:v1.25.1 sha256:c1a3090a906c76e4e5b3401765a30b1e10a0c7785a14464c539a8b887b7d5936
