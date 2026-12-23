@@ -3238,6 +3238,7 @@ dependencies = [
  "frost-core",
  "frost-ed25519",
  "getrandom 0.4.3",
+ "libc",
  "postcard",
  "rand 0.8.8",
  "rand_core 0.10.1",
@@ -3247,6 +3248,7 @@ dependencies = [
  "tokio",
  "yip-crypto",
  "yip-membership",
+ "zeroize",
 ]
 
 [[package]]

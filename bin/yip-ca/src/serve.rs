@@ -512,13 +512,19 @@ pub async fn run_signer(
     pubkey_package: frost::keys::PublicKeyPackage,
     policy: SignerPolicy,
 ) -> Result<(), std::io::Error> {
+    // The vault comes first: a signer that cannot lock its nonce memory
+    // (and was not told to go on without) refuses to start.
+    let signer = Arc::new(
+        SignerState::new(key_package, pubkey_package, policy).map_err(std::io::Error::other)?,
+    );
     let mut stream = TcpStream::connect(coord_addr).await?;
-    let signer = Arc::new(SignerState::new(key_package, pubkey_package, policy));
 
     // Preprocess initial batch of 16 commitments
     let commitments = {
         let mut vault = signer.vault.lock().unwrap();
-        vault.preprocess_batch(signer.key_package.signing_share(), 16)
+        vault
+            .preprocess_batch(signer.key_package.signing_share(), 16)
+            .map_err(std::io::Error::other)?
     };
 
     let pub_msg = CaWireMessage::Quorum(QuorumRpcMessage::PublishCommitments {

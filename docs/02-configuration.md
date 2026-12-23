@@ -1142,7 +1142,8 @@ yip-ca serve \
   --key <path-to-signer_N.json> \
   --pubkey <path-to-pubkey_package.json> \
   [--admin-pubkey <32-byte-hex>] \
-  [--max-ttl <secs>]
+  [--max-ttl <secs>] \
+  [--allow-unlocked-memory true]
 
 # Issue a bootstrap token for one node's first certificate (admin key from stdin
 # or --admin-private)
@@ -1172,6 +1173,16 @@ address and the node's own post-quantum key. A renewal presents a still-valid
 certificate from this CA and keeps its tags. `--max-ttl` (default 30 days)
 caps every certificate's lifetime. Advertised routes are only issued offline,
 with `yip-ca sign-cert`.
+
+A signer keeps its unspent FROST nonces in memory of their own, locked into
+RAM (`mlock`), left out of core dumps (`MADV_DONTDUMP` on Linux,
+`MADV_NOCORE` on FreeBSD, `MAP_CONCEAL` on OpenBSD) and zeroed as each nonce
+is spent and when the signer exits. It needs about 16 KiB of locked memory. If
+it cannot lock it, the signer refuses to start and names `RLIMIT_MEMLOCK`:
+raise it (`LimitMEMLOCK=` in a systemd unit, `ulimit -l` in a shell) or grant
+`CAP_IPC_LOCK`. `--allow-unlocked-memory true` starts it anyway, with a
+warning that its nonces may be swapped out or dumped. On a platform with no
+way to keep pages out of a core dump (macOS, NetBSD) the flag is required.
 
 ---
 

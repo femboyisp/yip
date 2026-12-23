@@ -44,6 +44,9 @@ thiserror = { workspace = true }
 # `rand_core::UnwrapErr` to satisfy ed25519-dalek 3's `CryptoRng` bound),
 # not a determinism-risking substitute.
 getrandom = { version = "0.4", features = ["sys_rng"] }
+# The nonce vault's locked memory: mmap, mlock, madvise (#566).
+libc = "0.2"
+zeroize = "1.8"
 
 [dev-dependencies]
 # Only to check that PQ_KEY_LENS matches the KEM yipd actually uses.

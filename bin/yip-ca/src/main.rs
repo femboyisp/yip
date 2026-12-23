@@ -53,7 +53,7 @@ fn usage() -> String {
      yip-ca sign-roots --roots <file> --version <N> [--ca-private <hex>]   (file lines: <pubkey hex> <ip:port> [<pq_public hex>])\n\
      yip-ca dealer-gen --threshold <T> --signers <N> --out-dir <DIR>\n\
      yip-ca serve --role coordinator --bind <ADDR> --threshold <T> --pubkey <FILE> [--admin-pubkey <hex32>] [--max-ttl <SECS>]\n\
-     yip-ca serve --role signer --coordinator <ADDR> --key <FILE> --pubkey <FILE> [--admin-pubkey <hex32>] [--max-ttl <SECS>]\n\
+     yip-ca serve --role signer --coordinator <ADDR> --key <FILE> --pubkey <FILE> [--admin-pubkey <hex32>] [--max-ttl <SECS>] [--allow-unlocked-memory true]\n\
      yip-ca issue-token --network <hex16> --node <hex32> --node-sign <hex32> [--node-ipv4 <ip/cidr>] [--valid-secs <N>] [--admin-private <hex>]\n\
      yip-ca enroll --server <ADDR> --client-key <hex32> --member <hex32> --network <hex16> (--token <hex> [--pq-key <hex>] [--days <N> | --secs <N>] | --renew <CERT_FILE>) [--out <FILE>]\n\
      yip-ca network-id --ca-public <hex32>\n\
@@ -74,7 +74,12 @@ fn usage() -> String {
      valid certificate and keeps its tags. --max-ttl (default 30 days)\n\
      caps every certificate's lifetime; give the coordinator and all signers\n\
      the same --admin-pubkey and --max-ttl.\n\
-     If --admin-private is omitted, issue-token reads the key hex from stdin."
+     If --admin-private is omitted, issue-token reads the key hex from stdin.\n\
+     \n\
+     A signer keeps its FROST nonces in memory locked into RAM and left out of\n\
+     core dumps, and refuses to start if it cannot lock them (raise\n\
+     RLIMIT_MEMLOCK, e.g. LimitMEMLOCK= in systemd). --allow-unlocked-memory\n\
+     true runs it anyway, with a warning."
         .to_string()
 }
 
@@ -323,7 +328,8 @@ fn cmd_issue_token(args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
-/// `--admin-pubkey` and `--max-ttl` for `serve`, either role.
+/// `--admin-pubkey`, `--max-ttl` and `--allow-unlocked-memory` for `serve`,
+/// either role (only a signer holds nonces).
 fn parse_serve_policy(
     flags: &BTreeMap<String, String>,
 ) -> Result<yip_ca::signer_daemon::SignerPolicy, String> {
@@ -342,9 +348,19 @@ fn parse_serve_policy(
         }
         None => None,
     };
+    let allow_unlocked_memory = match flags.get("allow-unlocked-memory").map(String::as_str) {
+        None | Some("false") => false,
+        Some("true") => true,
+        Some(v) => {
+            return Err(format!(
+                "bad --allow-unlocked-memory {v:?}: expected true or false"
+            ))
+        }
+    };
     Ok(yip_ca::signer_daemon::SignerPolicy {
         max_ttl_secs,
         admin_provisioning_pubkey,
+        allow_unlocked_memory,
         ..Default::default()
     })
 }
@@ -801,6 +817,20 @@ mod tests {
         let prefixed = format!("ca_public={hex}");
         let p = parse_serve_policy(&flags(&[("admin-pubkey", &prefixed)])).unwrap();
         assert_eq!(p.admin_provisioning_pubkey, Some(admin));
+    }
+
+    #[test]
+    fn serve_policy_locks_nonce_memory_unless_told_not_to() {
+        assert!(
+            !parse_serve_policy(&flags(&[]))
+                .unwrap()
+                .allow_unlocked_memory
+        );
+        let p = parse_serve_policy(&flags(&[("allow-unlocked-memory", "true")])).unwrap();
+        assert!(p.allow_unlocked_memory);
+        let p = parse_serve_policy(&flags(&[("allow-unlocked-memory", "false")])).unwrap();
+        assert!(!p.allow_unlocked_memory);
+        assert!(parse_serve_policy(&flags(&[("allow-unlocked-memory", "yes")])).is_err());
     }
 
     #[test]
