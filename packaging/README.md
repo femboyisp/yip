@@ -92,6 +92,15 @@ The images are pushed and signed only from a `v*` tag. A `workflow_dispatch`
 with a tag input publishes the GitHub release but neither the images nor the
 repositories.
 
+## Pinned images
+
+Every container image the workflow and these scripts run is pinned by digest:
+- the build images (the OpenWrt SDKs, Void);
+- the test images (Debian, Ubuntu, Fedora, Alpine, Arch, the OpenWrt rootfs);
+- in the job that pushes and signs: the OCI base (`oci/Dockerfile`), the binfmt emulators and the BuildKit builder.
+
+The scripts take their digests from `images.lock` through `scripts/pinned-image.sh`, which refuses an image that isn't listed. Bumping an OpenWrt release or adding a distro therefore needs a lock entry in the same commit (`docker buildx imagetools inspect <name:tag>`).
+
 Workflow permissions default to `contents: read`. Only the publishing jobs
 get more:
 

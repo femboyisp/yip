@@ -15,6 +15,7 @@ if [ $# -ne 2 ]; then
 	exit 2
 fi
 image=$1 pkgs=$(realpath "$2")
+image=$(sh "$(dirname "$0")/../scripts/pinned-image.sh" "$image")
 
 # procd cannot run in the container, so the init scripts are checked and
 # yip-rendezvous is started in the foreground instead. No TTY, stdin closed

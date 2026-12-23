@@ -8,7 +8,8 @@
 # --target yipd, yip-rendezvous or yip-ctrl. The repository's top-level
 # Dockerfile builds the same images from source.
 
-FROM alpine:3 AS base
+# By digest; bump deliberately (docker buildx imagetools inspect alpine:3).
+FROM alpine:3@sha256:deacde40308b959536d03736c06b3d40e090189155a25fe244ec5c606cf9dc2e AS base
 ARG TARGETARCH
 RUN apk add --no-cache ca-certificates
 

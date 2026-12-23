@@ -21,7 +21,7 @@ version=${2#v}
 mkdir -p "$3"
 out=$(cd "$3" && pwd)
 here=$(cd "$(dirname "$0")" && pwd)
-image=${VOID_IMAGE:-ghcr.io/void-linux/void-glibc-full:latest}
+image=$(sh "$here/../scripts/pinned-image.sh" "${VOID_IMAGE:-ghcr.io/void-linux/void-glibc-full:latest}")
 tarball="yip-v${version}-x86_64-unknown-linux-musl.tar.gz"
 
 work=$(mktemp -d)

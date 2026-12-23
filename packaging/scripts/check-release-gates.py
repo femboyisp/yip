@@ -18,92 +18,100 @@ WORKFLOW = sys.argv[1] if len(sys.argv) > 1 else ".github/workflows/release.yml"
 
 SCENARIOS = {
     "push to main": {
-        "package-repos": False,
-        "sign-repos": False,
-        "void": False,
-        "oci": False,
-        "publish-repos": False,
         "github.event_name": "push",
         "github.ref": "refs/heads/main",
         "inputs.tag": "",
     },
     "tag push": {
-        "package-repos": True,
-        "sign-repos": True,
-        "void": True,
-        "oci": True,
-        "publish-repos": True,
         "github.event_name": "push",
         "github.ref": "refs/tags/v1.2.3",
         "inputs.tag": "",
     },
     "pull request": {
-        "package-repos": True,
-        "sign-repos": False,
-        "void": True,
-        "oci": True,
-        "publish-repos": False,
         "github.event_name": "pull_request",
         "github.ref": "refs/pull/1/merge",
         "inputs.tag": "",
     },
     "dispatch from main with a tag": {
-        "package-repos": True,
-        "sign-repos": False,
-        "void": True,
-        "oci": True,
-        "publish-repos": False,
         "github.event_name": "workflow_dispatch",
         "github.ref": "refs/heads/main",
         "inputs.tag": "v1.2.3",
     },
     "dispatch from main without a tag": {
-        "package-repos": True,
-        "sign-repos": False,
-        "void": True,
-        "oci": True,
-        "publish-repos": False,
         "github.event_name": "workflow_dispatch",
         "github.ref": "refs/heads/main",
         "inputs.tag": "",
     },
 }
 
-# Jobs that must (True) or must not (False) run, per scenario. Jobs left out
-# are not checked.
+# Whether each job runs (True) or is skipped (False), per scenario. Every
+# job in the workflow must be listed in every scenario: a new job without an
+# entry fails the check instead of going unchecked.
 EXPECT = {
     "push to main": {
+        "resolve": True,
         "build-release": True,
+        "package-repos": False,
+        "sign-repos": False,
         "install-sh": False,
         "test-packages": False,
+        "void": False,
+        "oci": False,
         "openwrt": False,
         "publish-release": False,
+        "publish-repos": False,
     },
     "tag push": {
+        "resolve": True,
         "build-release": True,
+        "package-repos": True,
+        "sign-repos": True,
         "install-sh": True,
         "test-packages": True,
+        "void": True,
+        "oci": True,
         "openwrt": True,
         "publish-release": True,
+        "publish-repos": True,
     },
     "pull request": {
+        "resolve": True,
         "build-release": True,
+        "package-repos": True,
+        "sign-repos": False,
         "install-sh": True,
         "test-packages": True,
+        "void": True,
+        "oci": True,
         "openwrt": True,
         "publish-release": False,
+        "publish-repos": False,
     },
     "dispatch from main with a tag": {
+        "resolve": True,
         "build-release": True,
+        "package-repos": True,
+        "sign-repos": False,
         "install-sh": True,
         "test-packages": True,
+        "void": True,
+        "oci": True,
         "openwrt": True,
         "publish-release": True,
+        "publish-repos": False,
     },
     "dispatch from main without a tag": {
+        "resolve": True,
         "build-release": True,
+        "package-repos": True,
+        "sign-repos": False,
+        "install-sh": True,
         "test-packages": True,
+        "void": True,
+        "oci": True,
+        "openwrt": True,
         "publish-release": False,
+        "publish-repos": False,
     },
 }
 
@@ -156,6 +164,24 @@ def main():
     with open(WORKFLOW, encoding="utf-8") as f:
         jobs = yaml.safe_load(f)["jobs"]
     failures = []
+    # Fail closed: only context names in SCENARIOS (a job name there would
+    # be a silently ignored expectation), and an expectation for every job.
+    for scenario, ctx in SCENARIOS.items():
+        for key in ctx:
+            if not key.startswith(("github.", "inputs.")):
+                failures.append(f"{scenario}: SCENARIOS key {key!r} is not a github. or inputs. context")
+        if scenario not in EXPECT:
+            failures.append(f"{scenario}: no EXPECT entry")
+            continue
+        for name in jobs:
+            if name not in EXPECT[scenario]:
+                failures.append(f"{scenario}: job {name} has no expectation in EXPECT")
+    for scenario in EXPECT:
+        if scenario not in SCENARIOS:
+            failures.append(f"{scenario}: EXPECT entry without a scenario")
+    if failures:
+        print("\n".join(failures), file=sys.stderr)
+        sys.exit(1)
     for scenario, ctx in SCENARIOS.items():
         memo = {}
         ran = {name: runs(jobs, name, ctx, memo) for name in jobs}

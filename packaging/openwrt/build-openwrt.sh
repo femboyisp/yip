@@ -18,6 +18,8 @@ if [ $# -ne 4 ]; then
 fi
 image=$1 version=$2 bin=$(realpath "$3") out=$4
 root=$(cd "$(dirname "$0")/../.." && pwd)
+# By digest (packaging/images.lock): the SDK builds the published packages.
+image=$(sh "$root/packaging/scripts/pinned-image.sh" "$image")
 
 for f in yipd yip-ca yip-rendezvous example.config; do
 	[ -e "$bin/$f" ] || { echo "missing $bin/$f" >&2; exit 1; }

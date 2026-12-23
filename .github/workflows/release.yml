@@ -512,11 +512,17 @@ jobs:
           case "$TAG" in v*) ;; *) TAG="v$TAG" ;; esac
           echo "version=${TAG#v}" >> "$GITHUB_OUTPUT"
 
+      # The emulators and the builder run in the job that pushes and signs:
+      # both by digest, not the actions' moving defaults.
       - name: Set up QEMU
         uses: docker/setup-qemu-action@c7c53464625b32c7a7e944ae62b3e17d2b600130 # v3.7.0
+        with:
+          image: tonistiigi/binfmt:latest@sha256:400a4873b838d1b89194d982c45e5fb3cda4593fbfd7e08a02e76b03b21166f0
 
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3.12.0
+        with:
+          driver-opts: image=moby/buildkit:buildx-stable-1@sha256:806a47f64ca083ba5729962932a9a5221cce2caf09948e20e671161835091f0c
 
       - name: Smoke-test the amd64 image
         run: |

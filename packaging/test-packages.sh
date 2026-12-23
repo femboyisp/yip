@@ -52,9 +52,15 @@ docker_run() {
     setsid -w docker run --rm "$@" </dev/null
 }
 
+# Every image by digest (packaging/images.lock); an unlisted one fails.
+pinned() {
+    sh "$root/packaging/scripts/pinned-image.sh" "$1"
+}
+
 # Run as root in a throwaway container with the artifacts mounted read-only.
 in_container() {
-    local image=$1 script=$2
+    local image script=$2
+    image=$(pinned "$1") || return 1
     docker_run "${mounts[@]}" "$image" sh -euc "$script"
 }
 
@@ -62,7 +68,8 @@ in_container() {
 # and capabilities, an unlimited memlock limit, and a tmpfs /run.
 # shellcheck disable=SC2329 # invoked through check
 in_svc_container() {
-    local image=$1 script=$2
+    local image script=$2
+    image=$(pinned "$1") || return 1
     docker_run --device /dev/net/tun \
         --cap-add NET_ADMIN --cap-add BPF --cap-add IPC_LOCK \
         --ulimit memlock=-1:-1 --tmpfs /run --tmpfs /tmp \
