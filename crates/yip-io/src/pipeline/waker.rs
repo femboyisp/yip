@@ -1,12 +1,13 @@
 //! eventfd-based wakeup that only costs a syscall when the waiter is parked.
 
 use std::io;
-use std::os::fd::RawFd;
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::sync::atomic::{fence, AtomicBool, Ordering};
 use std::sync::Arc;
 
 pub struct Waker {
-    fd: RawFd,
+    /// Closed by `OwnedFd`'s own `Drop`, so no hand-written close.
+    fd: OwnedFd,
     parked: AtomicBool,
 }
 
@@ -17,6 +18,8 @@ impl Waker {
         if fd < 0 {
             return Err(io::Error::last_os_error());
         }
+        // SAFETY: eventfd(2) just returned this fd and nothing else owns it.
+        let fd = unsafe { OwnedFd::from_raw_fd(fd) };
         Ok(Arc::new(Self {
             fd,
             parked: AtomicBool::new(false),
@@ -31,7 +34,7 @@ impl Waker {
             let one: u64 = 1;
             // SAFETY: writes 8 bytes from a live u64 to our own open eventfd.
             // A failed write (EAGAIN at counter saturation) already means "woken".
-            let _ = unsafe { libc::write(self.fd, std::ptr::from_ref(&one).cast(), 8) };
+            let _ = unsafe { libc::write(self.fd.as_raw_fd(), std::ptr::from_ref(&one).cast(), 8) };
         }
     }
 
@@ -44,7 +47,7 @@ impl Waker {
     fn counter(&self) -> u64 {
         let mut buf: u64 = 0;
         // SAFETY: reads 8 bytes into a live u64 from our own nonblocking eventfd.
-        let r = unsafe { libc::read(self.fd, std::ptr::from_mut(&mut buf).cast(), 8) };
+        let r = unsafe { libc::read(self.fd.as_raw_fd(), std::ptr::from_mut(&mut buf).cast(), 8) };
         if r == 8 {
             buf
         } else {
@@ -69,7 +72,7 @@ impl Waker {
         fence(Ordering::SeqCst);
         if !ready() {
             let mut pfd = libc::pollfd {
-                fd: self.fd,
+                fd: self.fd.as_raw_fd(),
                 events: libc::POLLIN,
                 revents: 0,
             };
@@ -87,15 +90,8 @@ impl Waker {
         let mut buf: u64 = 0;
         // SAFETY: reads 8 bytes into a live u64 from our own nonblocking
         // eventfd; EAGAIN (nothing to drain) is fine.
-        let _ = unsafe { libc::read(self.fd, std::ptr::from_mut(&mut buf).cast(), 8) };
+        let _ = unsafe { libc::read(self.fd.as_raw_fd(), std::ptr::from_mut(&mut buf).cast(), 8) };
         Ok(())
-    }
-}
-
-impl Drop for Waker {
-    fn drop(&mut self) {
-        // SAFETY: we own fd and close it exactly once.
-        unsafe { libc::close(self.fd) };
     }
 }
 
@@ -160,28 +156,5 @@ mod tests {
         let t = Instant::now();
         w.wait(30, || false).unwrap();
         assert!(t.elapsed() >= Duration::from_millis(25));
-    }
-
-    #[test]
-    fn drop_closes_fd() {
-        // Tests run on parallel threads, so another test may reuse the fd
-        // number as soon as `Drop` closes it. Identify this eventfd by its
-        // kernel-unique `eventfd-id` instead of by number: after the drop the
-        // fd number must be closed or belong to something else.
-        fn eventfd_id(fd: i32) -> Option<String> {
-            std::fs::read_to_string(format!("/proc/self/fdinfo/{fd}"))
-                .ok()?
-                .lines()
-                .find_map(|l| l.strip_prefix("eventfd-id:").map(|v| v.trim().to_string()))
-        }
-        let w = Waker::new().unwrap();
-        let fd = w.fd;
-        let id = eventfd_id(fd).expect("a live waker is an eventfd with an id");
-        drop(w);
-        assert_ne!(
-            eventfd_id(fd),
-            Some(id),
-            "the waker's eventfd is still open"
-        );
     }
 }

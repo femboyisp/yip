@@ -3,6 +3,9 @@ name: Fuzzing
 on:
   pull_request:
     paths:
+      - 'Cargo.toml'
+      - 'Cargo.lock'
+      - 'deny.toml'
       - 'crates/**'
       - 'bin/**'
       - 'fuzz/**'
@@ -14,13 +17,27 @@ on:
 permissions:
   contents: read
 
+# A newer push to a PR cancels the older run. Every other run gets its own
+# group: per commit for pushes and schedules, per run for manual dispatches.
+# With cancel-in-progress off, a run sharing a group would still cancel a
+# *pending* one, so a merge or a nightly run could drop another commit's run.
 concurrency:
-  group: fuzz-${{ github.ref }}
-  cancel-in-progress: true
+  group: fuzz-${{ github.event_name }}-${{ github.ref }}-${{ github.event_name == 'pull_request' && 'pr' || github.event_name == 'workflow_dispatch' && github.run_id || github.sha }}
+  # A manual dispatch thus never shares a group with the nightly run, so it
+  # cannot cancel it (which would file a false failure issue).
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  # Bump together with the cache keys below picking it up.
+  CARGO_FUZZ_VERSION: "0.13.2"
+  # Pinned like cargo-fuzz: a new cargo-deny release can change its CLI or
+  # deny.toml handling and fail (or pass) this job without a change here.
+  CARGO_DENY_VERSION: "0.19.9"
 
 jobs:
   fuzz:
     runs-on: ubuntu-24.04
+    timeout-minutes: 45
     env:
       FUZZ_TARGETS: >-
         fuzz_wire_decode
@@ -28,10 +45,21 @@ jobs:
         fuzz_membership_decode
         fuzz_proto_decode
         fuzz_fec_reassemble
+        fuzz_rendezvous_decode
+        fuzz_reality_client_hello
+        fuzz_utls_server_hello
+        fuzz_handshake_reassembly
+        fuzz_handshake_payload
+        fuzz_transport_control
+        fuzz_yip_sig_header
         fuzz_rlnc_window
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@nightly
+      - name: Install build prerequisites (yipd's BoringSSL needs cmake + libclang)
+        run: |
+          sudo rm -f /etc/apt/sources.list.d/microsoft-prod.* && sudo apt-get update
+          sudo apt-get install -y --no-install-recommends cmake clang libclang-dev pkg-config
       - name: Cache Cargo registry and fuzz build artifacts
         uses: actions/cache@v4
         with:
@@ -40,42 +68,79 @@ jobs:
             ~/.cargo/registry/cache/
             ~/.cargo/git/db/
             fuzz/target/
-          key: ${{ runner.os }}-fuzz-${{ hashFiles('fuzz/Cargo.lock', '**/Cargo.lock') }}
+          key: ${{ runner.os }}-fuzz-${{ env.CARGO_FUZZ_VERSION }}-${{ hashFiles('fuzz/Cargo.lock', '**/Cargo.lock') }}
           restore-keys: |
-            ${{ runner.os }}-fuzz-
+            ${{ runner.os }}-fuzz-${{ env.CARGO_FUZZ_VERSION }}-
       - name: Cache cargo-fuzz binary
         uses: actions/cache@v4
         with:
           path: ~/.cargo/bin/cargo-fuzz
-          key: ${{ runner.os }}-cargo-bin-fuzz-v1
-      # taiki-e/install-action is not mirrored on this Forgejo instance.
+          key: ${{ runner.os }}-cargo-bin-fuzz-${{ env.CARGO_FUZZ_VERSION }}
+      # cargo-fuzz is installed with cargo rather than a prebuilt-binary action,
+      # pinned to CARGO_FUZZ_VERSION.
       - name: Install cargo-fuzz (if not cached)
         run: |
-          command -v cargo-fuzz >/dev/null 2>&1 || cargo install cargo-fuzz --locked
+          if ! cargo fuzz --version 2>/dev/null | grep -qx "cargo-fuzz $CARGO_FUZZ_VERSION"; then
+            cargo install cargo-fuzz --version "$CARGO_FUZZ_VERSION" --locked --force
+          fi
+      # Every run replays the last saved nightly corpus; only nightly and
+      # manual runs save it back (a PR's inputs are not trusted to persist).
+      - name: Restore nightly corpus
+        uses: actions/cache/restore@v4
+        with:
+          path: ~/fuzz-nightly-corpus
+          key: fuzz-corpus-${{ github.run_id }}
+          restore-keys: |
+            fuzz-corpus-
       - name: Build all fuzz targets
         run: cargo +nightly fuzz build
-      - name: Run smoke fuzz + seed corpus replay (PR)
-        if: github.event_name == 'pull_request'
+      - name: Fuzz every target
+        env:
+          # PR: a smoke run per target. Nightly/manual: 13 targets x 90 s
+          # (19.5 min) leave the 45-minute job room for a cold build (yipd's
+          # BoringSSL included) and corpus minimization.
+          MAX_TOTAL_TIME: ${{ github.event_name == 'pull_request' && '15' || '90' }}
         run: |
-          set -euo pipefail
+          set -uo pipefail
+          # The corpus libFuzzer grows; kept between nightly runs by actions/cache.
+          NIGHTLY_CORPUS="$HOME/fuzz-nightly-corpus"
+          failed=()
           for target in $FUZZ_TARGETS; do
-            echo "::group::Fuzz $target (PR smoke: 15s + corpus replay)"
-            tmp_corpus="$(mktemp -d)"
-            cargo +nightly fuzz run "$target" "$tmp_corpus" "fuzz/corpus/$target" -- -max_total_time=15
-            rm -rf "$tmp_corpus"
+            echo "::group::Fuzz $target (${MAX_TOTAL_TIME}s + corpus replay)"
+            corpus="$NIGHTLY_CORPUS/$target"
+            mkdir -p "$corpus"
+            # -timeout=10: an input that takes over 10 s is reported as a hang.
+            # `|| rc=$?`: run: blocks are `bash -e`, so a bare failing command
+            # would end the loop before the remaining targets run.
+            rc=0
+            cargo +nightly fuzz run "$target" "$corpus" "fuzz/corpus/$target" -- \
+              -max_total_time="$MAX_TOTAL_TIME" -timeout=10 || rc=$?
             echo "::endgroup::"
+            if [ "$rc" -ne 0 ]; then
+              echo "::error::fuzz target $target failed (exit $rc)"
+              failed+=("$target")
+            fi
           done
-      - name: Run extended fuzzing (nightly / manual dispatch)
-        if: github.event_name != 'pull_request'
+          if [ "${#failed[@]}" -ne 0 ]; then
+            echo "::error::failing fuzz targets: ${failed[*]}"
+            exit 1
+          fi
+      - name: Minimize nightly corpus
+        if: always() && github.event_name != 'pull_request'
         run: |
-          set -euo pipefail
+          set -uo pipefail
+          NIGHTLY_CORPUS="$HOME/fuzz-nightly-corpus"
           for target in $FUZZ_TARGETS; do
-            echo "::group::Fuzz $target (extended: 120s + corpus replay)"
-            tmp_corpus="$(mktemp -d)"
-            cargo +nightly fuzz run "$target" "$tmp_corpus" "fuzz/corpus/$target" -- -max_total_time=120
-            rm -rf "$tmp_corpus"
-            echo "::endgroup::"
+            [ -d "$NIGHTLY_CORPUS/$target" ] || continue
+            cargo +nightly fuzz cmin "$target" "$NIGHTLY_CORPUS/$target" -- -timeout=10 ||
+              echo "::warning::corpus minimization failed for $target"
           done
+      - name: Save nightly corpus
+        if: always() && github.event_name != 'pull_request'
+        uses: actions/cache/save@v4
+        with:
+          path: ~/fuzz-nightly-corpus
+          key: fuzz-corpus-${{ github.run_id }}
       - name: Upload crash artifacts on failure
         if: failure()
         uses: actions/upload-artifact@v4
@@ -84,3 +149,61 @@ jobs:
           path: fuzz/artifacts/
           if-no-files-found: ignore
           retention-days: 14
+
+  # The fuzz crate has its own lockfile, which the workspace `cargo deny`
+  # in ci.yml never sees.
+  fuzz-deny:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Cache cargo-deny binary
+        uses: actions/cache@v4
+        with:
+          path: ~/.cargo/bin/cargo-deny
+          key: ${{ runner.os }}-cargo-bin-deny-${{ env.CARGO_DENY_VERSION }}
+      - name: Install cargo-deny (if not cached)
+        run: |
+          if ! cargo deny --version 2>/dev/null | grep -qx "cargo-deny $CARGO_DENY_VERSION"; then
+            cargo install cargo-deny --version "$CARGO_DENY_VERSION" --locked --force
+          fi
+          cargo deny --version
+      - name: fuzz/Cargo.lock matches Cargo.lock
+        run: python3 scripts/check-fuzz-lock.py
+      # cargo-deny finds the repository's deny.toml by walking up from the
+      # manifest (the libfuzzer-sys NCSA exception lives there). No --config:
+      # newer cargo-deny releases no longer accept it after `check`.
+      - name: License + advisory check of fuzz/Cargo.lock
+        run: cargo deny --manifest-path fuzz/Cargo.toml check
+
+  # A failed scheduled run would otherwise go unnoticed. This job runs no PR
+  # code, so it alone gets `issues: write`.
+  report-nightly-failure:
+    needs: [fuzz, fuzz-deny]
+    if: >-
+      always() && github.event_name == 'schedule' &&
+      (needs.fuzz.result != 'success' || needs.fuzz-deny.result != 'success')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      issues: write
+    steps:
+      - name: Open or update the nightly fuzzing failure issue
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          FUZZ_RESULT: ${{ needs.fuzz.result }}
+          DENY_RESULT: ${{ needs.fuzz-deny.result }}
+        run: |
+          set -euo pipefail
+          title="Nightly fuzzing failed"
+          body="Scheduled fuzzing run failed: ${RUN_URL} (fuzz: ${FUZZ_RESULT}, fuzz-deny: ${DENY_RESULT}). Crash inputs are in the run's fuzz-crash-artifacts."
+          existing="$(gh issue list --state open --search "\"$title\" in:title" --json number,title \
+            --jq ".[] | select(.title == \"$title\") | .number" | head -n1)"
+          if [ -n "$existing" ]; then
+            gh issue comment "$existing" --body "$body"
+          else
+            gh issue create --title "$title" --body "$body"
+          fi
