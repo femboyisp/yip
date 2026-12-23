@@ -9,6 +9,8 @@ on:
       - 'crates/**'
       - 'bin/**'
       - 'fuzz/**'
+      - 'scripts/fuzz-target.sh'
+      - 'scripts/test-fuzz-target.sh'
       - '.github/workflows/fuzz.yml'
   schedule:
     - cron: "0 4 * * *"
@@ -99,6 +101,12 @@ jobs:
           # (18 min) leave the 45-minute job room for a cold build (yipd's
           # BoringSSL included) and corpus minimization.
           MAX_TOTAL_TIME: ${{ github.event_name == 'pull_request' && '15' || '90' }}
+          # Nightly and manual runs test main: a crash there may be an
+          # unfixed bug, so scripts/fuzz-target.sh keeps the input and
+          # libFuzzer's output out of this public log and out of artifacts,
+          # printing only the target, seed and commit. A PR's code is public
+          # already, so PR runs keep the full output and crash artifacts.
+          FUZZ_REDACT: ${{ github.event_name != 'pull_request' && '1' || '' }}
         run: |
           set -uo pipefail
           # The corpus libFuzzer grows; kept between nightly runs by actions/cache.
@@ -112,8 +120,7 @@ jobs:
             # `|| rc=$?`: run: blocks are `bash -e`, so a bare failing command
             # would end the loop before the remaining targets run.
             rc=0
-            cargo +nightly fuzz run "$target" "$corpus" "fuzz/corpus/$target" -- \
-              -max_total_time="$MAX_TOTAL_TIME" -timeout=10 || rc=$?
+            scripts/fuzz-target.sh "$target" "$MAX_TOTAL_TIME" "$corpus" "fuzz/corpus/$target" || rc=$?
             echo "::endgroup::"
             if [ "$rc" -ne 0 ]; then
               echo "::error::fuzz target $target failed (exit $rc)"
@@ -131,7 +138,9 @@ jobs:
           NIGHTLY_CORPUS="$HOME/fuzz-nightly-corpus"
           for target in $FUZZ_TARGETS; do
             [ -d "$NIGHTLY_CORPUS/$target" ] || continue
-            cargo +nightly fuzz cmin "$target" "$NIGHTLY_CORPUS/$target" -- -timeout=10 ||
+            # Silent: a corpus input that now crashes would be dumped here.
+            cargo +nightly fuzz cmin "$target" "$NIGHTLY_CORPUS/$target" -- -timeout=10 \
+              >/dev/null 2>&1 ||
               echo "::warning::corpus minimization failed for $target"
           done
       - name: Save nightly corpus
@@ -140,8 +149,10 @@ jobs:
         with:
           path: ~/fuzz-nightly-corpus
           key: fuzz-corpus-${{ github.run_id }}
+      # PR runs only: artifacts are downloadable by anyone signed in, and a
+      # nightly or manual crash input stays private (see FUZZ_REDACT).
       - name: Upload crash artifacts on failure
-        if: failure()
+        if: failure() && github.event_name == 'pull_request'
         uses: actions/upload-artifact@v4
         with:
           name: fuzz-crash-artifacts
@@ -170,6 +181,8 @@ jobs:
           cargo deny --version
       - name: fuzz/Cargo.lock matches Cargo.lock
         run: python3 scripts/check-fuzz-lock.py
+      - name: Nightly crash redaction (stub target that crashes on purpose)
+        run: bash scripts/test-fuzz-target.sh
       # cargo-deny finds the repository's deny.toml by walking up from the
       # manifest (the libfuzzer-sys NCSA exception lives there). No --config:
       # newer cargo-deny releases no longer accept it after `check`.
@@ -193,12 +206,12 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
-          FUZZ_RESULT: ${{ needs.fuzz.result }}
-          DENY_RESULT: ${{ needs.fuzz-deny.result }}
         run: |
           set -euo pipefail
           title="Nightly fuzzing failed"
-          body="Scheduled fuzzing run failed: ${RUN_URL} (fuzz: ${FUZZ_RESULT}, fuzz-deny: ${DENY_RESULT}). Crash inputs are in the run's fuzz-crash-artifacts."
+          # Only that it failed: the issue is public, and a crash may be an
+          # unfixed bug. The run's log names the target and seed.
+          body="The scheduled fuzzing run failed: ${RUN_URL}"
           existing="$(gh issue list --state open --search "\"$title\" in:title" --json number,title \
             --jq ".[] | select(.title == \"$title\") | .number" | head -n1)"
           if [ -n "$existing" ]; then

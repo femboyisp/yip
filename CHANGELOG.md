@@ -6,6 +6,13 @@ All notable changes to this project are documented here, following
 ## [Unreleased]
 
 ### Security
+- **Nightly Fuzzing Crashes Stay Private.** Nightly and manual fuzzing runs test `main`, so a crash there can be an unfixed bug. They no longer publish the input:
+  - libFuzzer's output (the input as text, hex and Base64, panic messages, the crash file's name) is kept out of the public log, and `scripts/fuzz-target.sh` prints only progress and, on failure, the target, seed and commit to reproduce it locally;
+  - crash files are written to a private directory and deleted, never uploaded as artifacts;
+  - corpus minimization runs silently;
+  - the failure issue says only that the run failed.
+
+  Pull request runs keep the full output and crash artifacts, since their code is public anyway. `scripts/test-fuzz-target.sh` checks the redaction with a stub target that crashes on purpose.
 - **Test, Fuzz and CI Hardening After the #539/#496/#511/#509 Review.**
   - Fuzzing: new targets for the internet-facing parsers: rendezvous `proto::decode`, the REALITY front's `parse_client_hello` (and auth open), `yip-utls` `parse_server_hello`/`parse_server_hello_shape`, a `HandshakeReassembler` fed sequences of fragments (duplicates, conflicting totals, eviction past 256 sessions, expiry, and a chunk/shuffle/duplicate round trip), `yipd` `parse_init_payload`/`parse_resp_payload`, `yip-transport` `ControlFrame`/`LossReport` decode, and `parse_yip_sig_header`, each with seeds. `fuzz_fec_reassemble` now reaches full 1200-byte shards. The orphaned `crates/yip-wire/fuzz` crate is folded into `fuzz_wire_decode`.
   - `fuzz.yml`: every target runs even after one fails, each input has a 10 s timeout and the job 45 minutes, the nightly corpus is kept between runs, a failed scheduled run opens (or comments on) an issue, `cargo-fuzz` and `cargo-deny` are pinned, the root `Cargo.toml`/`Cargo.lock` trigger it, and `cargo deny` checks `fuzz/Cargo.lock`.
