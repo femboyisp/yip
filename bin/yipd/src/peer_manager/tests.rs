@@ -4463,43 +4463,57 @@ fn control_settings_reach_every_shard_and_status_sums_them() {
 fn a_setting_lost_on_a_full_worker_queue_is_sent_again_in_order() {
     use crate::control::{FecConfig, FecPreset};
     let mut pair = ShardedPair::new(2);
-    let (tx, rx) = yip_io::spsc::spsc_channel::<ShardMsg, 4>();
-    let tx = [Some(tx)];
-    while tx[0]
-        .as_ref()
-        .unwrap()
-        .push(ShardMsg::SessionDropped([0; 32]))
-        .is_ok()
-    {}
+    // Worker 1's queue is full; worker 2's is empty.
+    let (full_tx, full_rx) = yip_io::spsc::spsc_channel::<ShardMsg, 4>();
+    let (ok_tx, ok_rx) = yip_io::spsc::spsc_channel::<ShardMsg, 4>();
+    while full_tx.push(ShardMsg::SessionDropped([0; 32])).is_ok() {}
+    let tx = [Some(full_tx), Some(ok_tx)];
     let hostile = FecPreset::Hostile.default_config();
     let custom = FecConfig {
         preset: FecPreset::Custom,
         redundancy_pct: 40,
     };
     pair.a[0].set_fec_config(hostile);
+    // A peer-table message between the two settings keeps its place.
+    pair.a[0].shard_msgs.push(ShardMsg::SessionDropped([7; 32]));
     pair.a[0].set_fec_config(custom);
-    crate::sharding::share_with_shards(&mut pair.a[0], &tx);
-    assert_eq!(
-        pair.a[0].shard_msgs,
-        [ShardMsg::FecConfig(hostile), ShardMsg::FecConfig(custom)],
-        "both held, in order"
-    );
-    while rx.pop().is_some() {}
+    let want = [
+        ShardMsg::FecConfig(hostile),
+        ShardMsg::SessionDropped([7; 32]),
+        ShardMsg::FecConfig(custom),
+    ];
     crate::sharding::share_with_shards(&mut pair.a[0], &tx);
     assert!(pair.a[0].shard_msgs.is_empty());
-    let got: Vec<ShardMsg> = std::iter::from_fn(|| rx.pop()).collect();
-    assert_eq!(
-        got,
-        [ShardMsg::FecConfig(hostile), ShardMsg::FecConfig(custom)]
+    let healthy: Vec<ShardMsg> = std::iter::from_fn(|| ok_rx.pop()).collect();
+    assert_eq!(healthy, want, "the empty queue gets each once, in order");
+    assert_eq!(pair.a[0].worker_backlog[0], want, "owed to the full worker");
+    // The full worker drains; the next round sends what it is owed.
+    while full_rx.pop().is_some() {}
+    crate::sharding::share_with_shards(&mut pair.a[0], &tx);
+    let caught_up: Vec<ShardMsg> = std::iter::from_fn(|| full_rx.pop()).collect();
+    assert_eq!(caught_up, want, "in order, once");
+    assert!(
+        ok_rx.pop().is_none(),
+        "the healthy worker gets nothing twice"
     );
-    for msg in &got {
-        crate::sharding::apply_shard_config(&mut pair.a[1], msg);
+    assert!(pair.a[0].worker_backlog.iter().all(|o| o.is_empty()));
+    for msg in &caught_up {
+        crate::sharding::apply_peer_msg(&mut pair.a[1], msg, 0);
     }
     assert_eq!(
         pair.a[1].fec_config(),
         custom,
         "the worker ends on the latest"
     );
+}
+
+/// A single-shard node never queues settings for workers: nothing would
+/// drain them.
+#[test]
+fn settings_are_not_queued_without_workers() {
+    let mut pair = ShardedPair::new(1);
+    pair.a[0].set_fec_config(crate::control::FecPreset::Hostile.default_config());
+    assert!(pair.a[0].shard_msgs.is_empty());
 }
 
 /// A temp dir removed however the test ends.
@@ -6868,6 +6882,7 @@ fn install_shard_epoch_replicates_cert_routes_v4_to_worker_shard() {
         replay: yip_crypto::SharedReplay::for_peer_shards(4),
         relay: false,
         cert_routes_v4: shard0.route_table_v4.cert_routes_for(&peer_pk),
+        cert_routes_v4_withheld: false,
     };
     worker.install_shard_epoch(&msg, 1_010);
     assert_eq!(

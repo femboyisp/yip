@@ -118,6 +118,7 @@ fn a_signer_signs_a_request_with_a_valid_token() {
         node_id: [0x30; 32],
         node_sign_pubkey: node_sign.verifying_key().to_bytes(),
         node_ipv4: None,
+        issued_at_unix: yip_ca::policy::now_unix() - 600,
         not_after_unix: yip_ca::policy::now_unix() + 600,
         admin_signature: [0; 64],
     };
@@ -217,6 +218,7 @@ fn a_signer_refuses_a_forged_token_and_an_oversized_request() {
         node_id: [0x30; 32],
         node_sign_pubkey: node_sign.verifying_key().to_bytes(),
         node_ipv4: None,
+        issued_at_unix: yip_ca::policy::now_unix() - 600,
         not_after_unix: yip_ca::policy::now_unix() + 600,
         admin_signature: [0; 64],
     };

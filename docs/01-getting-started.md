@@ -847,8 +847,16 @@ yip-ca enroll \
 ```
 `--client-key` is the node's certificate signing key (`ca_private=` from the
 node's own `yip-ca genkey`). The certificate carries exactly the token's
-address. Renewal needs no token: `yipd` (or `yip-ca enroll --renew
-/etc/yip/node.cert`) presents the current, still-valid certificate, and the CA
+address, leased at the time the token was issued: to move an address to
+another node, issue that node a new token; the old holder enrolling again
+with its old token does not take it back. `issue-token` prints that time
+(`issued_at=`), read from the clock of the machine that issues the token, so
+"the later token wins" holds only while that clock is right; the CA also
+refuses a token issued more than about four minutes ahead of its own clock.
+Two tokens for one address issued in the same second tie, and the address
+then has no owner until one certificate expires or is replaced, so issue the
+new one at least a second after the old. Renewal needs no token: `yipd` (or
+`yip-ca enroll --renew /etc/yip/node.cert`) presents the current, still-valid certificate, and the CA
 issues one with the same keys, address and routes (for at most the CA's
 `--max-ttl`). Only certificates the online CA issued renew online, and it
 never grants advertised routes: a certificate with routes comes from

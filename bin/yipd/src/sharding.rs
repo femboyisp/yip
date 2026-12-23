@@ -347,12 +347,6 @@ fn has_vnet_hdr(vnet_len: usize) -> bool {
     vnet_len > 0
 }
 
-/// Whether this shard sends the session epochs it learns to the others:
-/// only shard 0 does.
-fn shares_new_epochs(shard_id: usize) -> bool {
-    shard_id == 0
-}
-
 /// Whether a worker's batch of egress datagrams is due to be sent.
 fn egress_batch_full(len: usize) -> bool {
     len >= yip_io::batch::BATCH_SIZE
@@ -643,10 +637,11 @@ pub enum ShardMsg {
     RemovePeer([u8; 32]),
     /// Peer session teardown (e.g. cert expiry/revocation) broadcast from Shard 0 to worker shards.
     SessionDropped([u8; 32]),
-    /// Dynamic config reload broadcast from Shard 0 to worker shards.
-    ConfigReload(Option<String>),
+    /// Dynamic config reload broadcast from Shard 0 to worker shards: the
+    /// config as shard 0 read and checked it.
+    ConfigReload(std::sync::Arc<ShardReload>),
     /// Dynamic config reload broadcast alias.
-    ReloadConfig(Option<String>),
+    ReloadConfig(std::sync::Arc<ShardReload>),
     /// `yip-ctrl` netmap delta broadcast from Shard 0 to worker shards (#370).
     NetmapDelta(Box<yip_proto::ctrl::NetmapDelta>),
     /// Shard 0 picked the relay at `addr` for the relayed peer `peer_pk`
@@ -665,6 +660,30 @@ pub enum ShardMsg {
     CertRoutesV4 {
         peer_pk: [u8; 32],
         routes: Vec<(std::net::Ipv4Addr, u8)>,
+        /// The check took a mesh IPv4 from them: IPv4 routing is in use
+        /// for this peer even if no route is left.
+        withheld: bool,
+    },
+    /// Shard 0 changed which of a controller peer's IPv4 routes it may use
+    /// (the directory moved a mesh IPv4's owner): workers take the set as
+    /// is, in place of the one the delta gave them.
+    CtrlRoutesV4 {
+        peer_pk: [u8; 32],
+        routes: Vec<(std::net::Ipv4Addr, u8)>,
+    },
+    /// Shard 0 handed a controller peer back (it became a root): worker
+    /// shards drop its controller state too, keep the peer, and point it at
+    /// `endpoint` (the root set's) if given. A full queue holds it, and
+    /// every message after it, for the next round
+    /// ([`share_with_shards`]), so it never lands after a later delta.
+    CtrlPeerReleased {
+        peer_pk: [u8; 32],
+        endpoint: Option<std::net::SocketAddr>,
+        /// The alias and PQ key shard 0 left it with (its own from before
+        /// the controller, or the operator's): workers take them as they
+        /// are, whatever they had.
+        alias: Option<String>,
+        pq_public_key: Option<Vec<u8>>,
     },
     /// Shard 0's traffic defence (`yipctl daita set`, a reload) for every
     /// worker shard to apply (#559).
@@ -674,20 +693,6 @@ pub enum ShardMsg {
     /// Shard 0's split-tunnel rules (`yipctl split set`), already checked
     /// (#559).
     SplitTunnel(crate::control::SplitTunnelConfig),
-}
-
-impl ShardMsg {
-    /// Whether this message is a config reload or a setting from shard 0
-    /// (#559): these must reach every worker, in order.
-    pub fn is_ordered_config(&self) -> bool {
-        matches!(
-            self,
-            Self::ConfigReload(_)
-                | Self::TrafficDefense(_)
-                | Self::FecConfig(_)
-                | Self::SplitTunnel(_)
-        )
-    }
 }
 
 /// Apply a settings message from shard 0 on a worker shard (#559),
@@ -704,6 +709,34 @@ pub(crate) fn apply_shard_config(
     }
     true
 }
+
+/// Set by shard 0 while a worker is too far behind on peer-table messages
+/// to pass traffic ([`share_with_shards`]); one per worker.
+pub type TrafficHold = std::sync::Arc<std::sync::atomic::AtomicBool>;
+
+/// A config reload shard 0 read and checked, for the workers to apply as
+/// is ([`ShardMsg::ConfigReload`]).
+pub struct ShardReload {
+    pub path: std::path::PathBuf,
+    pub config: crate::config::Config,
+}
+
+/// The path only: the config holds the node's private key.
+impl std::fmt::Debug for ShardReload {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ShardReload")
+            .field("path", &self.path)
+            .finish_non_exhaustive()
+    }
+}
+
+/// Two reloads are the same only if they are the same one.
+impl PartialEq for ShardReload {
+    fn eq(&self, other: &Self) -> bool {
+        std::ptr::eq(self, other)
+    }
+}
+impl Eq for ShardReload {}
 
 /// Established session epoch parameters replicated across worker shards.
 #[derive(Debug, Clone)]
@@ -725,6 +758,9 @@ pub struct SessionEpochMsg {
     /// `advertised_routes_v4`), replicated from Shard 0 so worker shards can
     /// route outbound IPv4 packets and pass `verify_ingress_ipv4` RPF checks.
     pub cert_routes_v4: Vec<(std::net::Ipv4Addr, u8)>,
+    /// Shard 0's ownership check took a mesh IPv4 from `cert_routes_v4`:
+    /// IPv4 routing is in use for this peer even if none are left.
+    pub cert_routes_v4_withheld: bool,
 }
 
 impl PartialEq for SessionEpochMsg {
@@ -738,6 +774,7 @@ impl PartialEq for SessionEpochMsg {
             && self.confirmed == other.confirmed
             && self.relay == other.relay
             && self.cert_routes_v4 == other.cert_routes_v4
+            && self.cert_routes_v4_withheld == other.cert_routes_v4_withheld
             && self.replay.same_window(&other.replay)
     }
 }
@@ -991,44 +1028,270 @@ pub fn reset_shutdown() {
 #[inline]
 /// Send what `manager` has for the other shards to each of them.
 ///
-/// A `RelayVia` that a full worker queue drops is handed back to `manager`
-/// ([`PeerManager::relay_via_lost`](crate::peer_manager::PeerManager::relay_via_lost)),
-/// so the next tick announces it again instead of leaving that worker
-/// sending to the old relay.
+/// A `RelayVia` or `CertRoutesV4` that a full worker queue drops is handed
+/// back to `manager`
+/// ([`PeerManager::relay_via_lost`](crate::peer_manager::PeerManager::relay_via_lost),
+/// [`PeerManager::cert_routes_v4_lost`](crate::peer_manager::PeerManager::cert_routes_v4_lost)),
+/// so it is sent again instead of leaving that worker sending to the old
+/// relay, or routing a mesh IPv4 to a peer that no longer owns it.
 ///
-/// A config reload or a setting from shard 0 (#559) must reach every worker
-/// in order: when a full queue drops one, it and every message after it
-/// stay queued, in order, for the next call.
+/// The peer-table stream reaches each worker
+/// whole, once, and in the order shard 0 queued it: a message a worker's
+/// full queue refuses is owed to that worker alone
+/// (`PeerManager::worker_backlog`), and what comes after it for that
+/// worker waits behind it, sent from the next call on ([`owe`]). Other
+/// workers are not held back, and get nothing twice. While a worker is
+/// owed messages, a `PeerRoamed` replaces any older one for its peer, and
+/// datagrams and control frames for it are dropped.
 pub(crate) fn share_with_shards<const CAP: usize>(
     manager: &mut crate::peer_manager::PeerManager,
     tx_channels: &[Option<yip_io::spsc::SpscProducer<OutboundPacket, CAP>>],
 ) {
-    // Allocates only when there is something to send.
-    let mut lost: Vec<[u8; 32]> = Vec::new();
-    let mut msgs: Vec<ShardMsg> = manager.drain_shard_msgs().collect();
-    let mut held_from = None;
-    for (i, msg) in msgs.iter().enumerate() {
-        let mut delivered = true;
-        for tx in tx_channels.iter().flatten() {
-            delivered &= push_spsc(tx, msg.clone());
+    if tx_channels.iter().all(Option::is_none) {
+        // No workers to give the epochs to (`driver=xdp` runs one shard
+        // here).
+        drop(manager.drain_new_epochs());
+    }
+    let mut backlog = std::mem::take(&mut manager.worker_backlog);
+    // Indexed like `tx_channels`, which are the same on every call.
+    backlog.resize_with(tx_channels.len(), std::collections::VecDeque::new);
+    // What each worker is owed goes first, in order.
+    for (i, (owed, tx)) in backlog.iter_mut().zip(tx_channels).enumerate() {
+        let Some(tx) = tx else { continue };
+        while let Some(msg) = owed.pop_front() {
+            if let Err(msg) = tx.push(msg) {
+                owed.push_front(msg);
+                break;
+            }
         }
-        if let (false, ShardMsg::RelayVia { peer_pk, .. }) = (delivered, msg) {
-            lost.push(*peer_pk);
-        }
-        // A reload or setting a full queue turned away stays queued, with
-        // everything after it, for the next round: no worker misses one or
-        // applies them out of order (a worker that took it already gets it
-        // again, which changes nothing).
-        if !delivered && msg.is_ordered_config() {
-            held_from = Some(i);
-            break;
+        if owed.is_empty() {
+            set_hold(&manager.worker_holds, i, false);
         }
     }
-    if let Some(i) = held_from {
-        manager.hold_shard_msgs(msgs.split_off(i));
+    // Allocates only when a message is dropped.
+    let mut lost_relay: Vec<[u8; 32]> = Vec::new();
+    let mut lost_routes: Vec<[u8; 32]> = Vec::new();
+    let mut stuck: Vec<usize> = Vec::new();
+    for msg in manager.drain_shard_msgs() {
+        for (i, (owed, tx)) in backlog.iter_mut().zip(tx_channels).enumerate() {
+            let Some(tx) = tx else { continue };
+            let refused = if owed.is_empty() {
+                match tx.push(msg.clone()) {
+                    Ok(()) => continue,
+                    Err(m) => m,
+                }
+            } else {
+                msg.clone()
+            };
+            match refused {
+                // Sent again later as they stand then, behind whatever the
+                // worker is owed.
+                ShardMsg::RelayVia { peer_pk, .. } => lost_relay.push(peer_pk),
+                ShardMsg::CertRoutesV4 { peer_pk, .. } => lost_routes.push(peer_pk),
+                // Peer-table state: never dropped, in order (an epoch not
+                // before an older removal or teardown of its peer, nor a
+                // removal after a reload that adds it back, nor a
+                // `RelayVia` before the `RelayAddrs` naming its relay).
+                m @ (ShardMsg::SessionEpoch(_)
+                | ShardMsg::EpochConfirmed { .. }
+                | ShardMsg::PeerRemoval(_)
+                | ShardMsg::RemovePeer(_)
+                | ShardMsg::SessionDropped(_)
+                | ShardMsg::ConfigReload(_)
+                | ShardMsg::ReloadConfig(_)
+                | ShardMsg::NetmapDelta(_)
+                | ShardMsg::RelayAddrs(_)
+                | ShardMsg::CtrlRoutesV4 { .. }
+                | ShardMsg::CtrlPeerReleased { .. }
+                // Settings from shard 0 (#559): in order with the reload
+                // that precedes them, never dropped, once per worker.
+                | ShardMsg::TrafficDefense(_)
+                | ShardMsg::FecConfig(_)
+                | ShardMsg::SplitTunnel(_)) => {
+                    if owe(owed, m) {
+                        stuck.push(i);
+                    }
+                }
+                // Only the latest address counts.
+                ShardMsg::PeerRoamed { peer_pk, addr } => {
+                    owed.retain(
+                        |o| !matches!(o, ShardMsg::PeerRoamed { peer_pk: p, .. } if *p == peer_pk),
+                    );
+                    if owe(owed, ShardMsg::PeerRoamed { peer_pk, addr }) {
+                        stuck.push(i);
+                    }
+                }
+                // Datagrams and control frames: stale by the time the worker
+                // catches up.
+                ShardMsg::Packet(_)
+                | ShardMsg::PeerDatagram(..)
+                | ShardMsg::HandshakeForward(..)
+                | ShardMsg::SharedControl(_)
+                | ShardMsg::ForceRekey { .. } => {
+                    SPSC_QUEUE_DROPS.fetch_add(1, Ordering::Relaxed);
+                }
+            }
+        }
     }
-    for peer_pk in lost {
+    manager.worker_backlog = backlog;
+    // Once per peer, however many workers lost it.
+    lost_relay.sort_unstable();
+    lost_relay.dedup();
+    for i in stuck {
+        set_hold(&manager.worker_holds, i, true);
+    }
+    for peer_pk in lost_relay {
         manager.relay_via_lost(&peer_pk);
+    }
+    for peer_pk in lost_routes {
+        manager.cert_routes_v4_lost(peer_pk);
+    }
+}
+
+/// How many messages shard 0 may owe one worker before it compacts them
+/// ([`owe`]). A queue holds 8192, and only a worker that stopped draining
+/// falls this far behind.
+pub(crate) const MAX_WORKER_BACKLOG: usize = 65_536;
+
+/// The peer a per-peer session message is about: what a later teardown or
+/// removal of that peer makes redundant.
+fn session_peer(msg: &ShardMsg) -> Option<[u8; 32]> {
+    match msg {
+        ShardMsg::SessionEpoch(e) => Some(e.peer_pk),
+        ShardMsg::EpochConfirmed { peer_pk, .. } | ShardMsg::PeerRoamed { peer_pk, .. } => {
+            Some(*peer_pk)
+        }
+        _ => None,
+    }
+}
+
+/// A worker holds at most a peer's previous, current and next epoch: older
+/// ones still owed are replaced by the time it installs these, so at the
+/// cap only this many of a peer's newest epochs (and confirmations) are
+/// kept. One peer, however often it rekeys, then holds a bounded share of
+/// the backlog.
+const EPOCHS_KEPT_PER_PEER: usize = 3;
+
+/// `(peer, is_epoch)` for a session epoch or an epoch confirmation.
+fn epoch_or_confirm(msg: &ShardMsg) -> Option<([u8; 32], bool)> {
+    match msg {
+        ShardMsg::SessionEpoch(e) => Some((e.peer_pk, true)),
+        ShardMsg::EpochConfirmed { peer_pk, .. } => Some((*peer_pk, false)),
+        _ => None,
+    }
+}
+
+fn ends_session(msg: &ShardMsg) -> Option<[u8; 32]> {
+    match msg {
+        ShardMsg::SessionDropped(pk) | ShardMsg::PeerRemoval(pk) | ShardMsg::RemovePeer(pk) => {
+            Some(*pk)
+        }
+        _ => None,
+    }
+}
+
+/// Owe `msg` to a worker. At [`MAX_WORKER_BACKLOG`] the owed messages are
+/// compacted: an epoch, confirmation or roam of a peer whose session a
+/// later teardown or removal ends is dropped, and of the rest only a
+/// peer's [`EPOCHS_KEPT_PER_PEER`] newest epochs and confirmations stay
+/// (a roam is already the latest only). Removals, teardowns,
+/// releases, reloads and controller updates are never dropped, so a worker
+/// that catches up is in step however long it took. Returns whether the
+/// worker is still owed at least [`MAX_WORKER_BACKLOG`] after compacting:
+/// it must then pass no traffic until it has caught up.
+pub(crate) fn owe(owed: &mut std::collections::VecDeque<ShardMsg>, msg: ShardMsg) -> bool {
+    owed.push_back(msg);
+    // At each multiple, so a worker stuck far behind is not rescanned on
+    // every message.
+    if !owed.len().is_multiple_of(MAX_WORKER_BACKLOG) {
+        return false;
+    }
+    let mut ended: std::collections::HashSet<[u8; 32]> = std::collections::HashSet::new();
+    // Per peer, how many of its newest epochs and confirmations are kept.
+    let mut newest: std::collections::HashMap<([u8; 32], bool), usize> =
+        std::collections::HashMap::new();
+    let mut kept: std::collections::VecDeque<ShardMsg> = std::collections::VecDeque::new();
+    for m in owed.drain(..).rev() {
+        if let Some(pk) = ends_session(&m) {
+            ended.insert(pk);
+        } else if session_peer(&m).is_some_and(|pk| ended.contains(&pk)) {
+            continue;
+        } else if let Some(key) = epoch_or_confirm(&m) {
+            let n = newest.entry(key).or_insert(0);
+            if *n == EPOCHS_KEPT_PER_PEER {
+                continue;
+            }
+            *n += 1;
+        }
+        kept.push_front(m);
+    }
+    *owed = kept;
+    if owed.len() < MAX_WORKER_BACKLOG {
+        return false;
+    }
+    eprintln!(
+        "yipd: a worker shard is {} peer-table messages behind; it passes no traffic until it catches up",
+        owed.len()
+    );
+    true
+}
+
+/// Set or clear worker `i`'s traffic hold, if it has one.
+fn set_hold(holds: &[Option<TrafficHold>], i: usize, held: bool) {
+    if let Some(Some(h)) = holds.get(i) {
+        h.store(held, Ordering::Release);
+    }
+}
+
+/// A worker shard applies a peer-table message from shard 0: a session
+/// epoch, a removal, a config reload, a vetted controller delta, or a
+/// controller peer handed back. Ownership is shard 0's to decide; this only follows it.
+pub(crate) fn apply_peer_msg(
+    manager: &mut crate::peer_manager::PeerManager,
+    msg: &ShardMsg,
+    now_ms: u64,
+) {
+    match msg {
+        ShardMsg::SessionEpoch(epoch) => manager.install_shard_epoch(epoch, now_ms),
+        ShardMsg::SessionDropped(pk) => manager.drop_shard_session(pk, now_ms),
+        ShardMsg::EpochConfirmed { peer_pk, conn_tag } => {
+            manager.confirm_shard_epoch(peer_pk, *conn_tag, now_ms);
+        }
+        ShardMsg::PeerRoamed { peer_pk, addr } => manager.follow_roam(peer_pk, *addr),
+        ShardMsg::PeerRemoval(pk) | ShardMsg::RemovePeer(pk) => {
+            let _ = manager.remove_peer(pk);
+        }
+        ShardMsg::ConfigReload(reload) | ShardMsg::ReloadConfig(reload) => {
+            let _ = manager.apply_shard_reload(reload);
+        }
+        ShardMsg::CtrlRoutesV4 { peer_pk, routes } => {
+            manager.set_shard_ctrl_routes_v4(*peer_pk, routes.clone());
+        }
+        ShardMsg::NetmapDelta(delta) => manager.apply_vetted_netmap_delta(delta),
+        ShardMsg::CtrlPeerReleased {
+            peer_pk,
+            endpoint,
+            alias,
+            pq_public_key,
+        } => {
+            manager.apply_ctrl_peer_released(peer_pk, *endpoint, alias, pq_public_key);
+        }
+        ShardMsg::TrafficDefense(_) | ShardMsg::FecConfig(_) | ShardMsg::SplitTunnel(_) => {
+            apply_shard_config(manager, msg);
+        }
+        ShardMsg::RelayVia { peer_pk, addr } => manager.set_relay_via(*peer_pk, *addr),
+        ShardMsg::RelayAddrs(addrs) => manager.set_rdv_server_addrs(addrs.clone()),
+        ShardMsg::CertRoutesV4 {
+            peer_pk,
+            routes,
+            withheld,
+        } => manager.set_shard_cert_routes(*peer_pk, routes.clone(), *withheld),
+        // Traffic, handled by the worker loop where it can send.
+        ShardMsg::Packet(_)
+        | ShardMsg::PeerDatagram(..)
+        | ShardMsg::HandshakeForward(..)
+        | ShardMsg::SharedControl(_)
+        | ShardMsg::ForceRekey { .. } => {}
     }
 }
 
@@ -1375,8 +1638,12 @@ pub fn run_sharded(config: Config, num_shards: usize) -> io::Result<()> {
     // into it, and shard 0's control socket reports the whole node.
     let shared_metrics = std::sync::Arc::new(crate::metrics::MetricsRegistry::new());
 
+    // Shard 0 sets a worker's while it is too far behind to pass traffic.
+    let holds: Vec<TrafficHold> = (0..num_shards).map(|_| TrafficHold::default()).collect();
+
     for shard_id in 0..num_shards {
         let shard_metrics = std::sync::Arc::clone(&shared_metrics);
+        let holds = holds.clone();
         let sock = sockets.remove(0);
         let tun_dev = tun_queues.remove(0);
         let tx_channels = std::mem::take(&mut tx_matrix[shard_id]);
@@ -1403,6 +1670,12 @@ pub fn run_sharded(config: Config, num_shards: usize) -> io::Result<()> {
                 manager.set_metrics(shard_metrics);
                 manager.set_num_shards(num_shards);
                 manager.set_shard_id(shard_id);
+                if shard_id == 0 {
+                    manager.worker_holds = holds.iter().skip(1).map(|h| Some(h.clone())).collect();
+                    manager.worker_holds.insert(0, None);
+                } else {
+                    manager.set_traffic_hold(holds[shard_id].clone());
+                }
                 // `reload` compares the configured port; the rest uses
                 // the bound one (#467).
                 manager.set_listen_addr(configured_listen);
@@ -1626,18 +1899,7 @@ pub fn run_sharded(config: Config, num_shards: usize) -> io::Result<()> {
                                         &mut gso,
                                         &mut udp_scratch,
                                     );
-                                    if shares_new_epochs(shard_id) {
-                                        for epoch in manager.drain_new_epochs() {
-                                            for k in 1..num_shards {
-                                                if let Some(Some(ref tx)) = tx_channels.get(k) {
-                                                    push_spsc(
-                                                        tx,
-                                                        ShardMsg::SessionEpoch(epoch.clone()),
-                                                    );
-                                                }
-                                            }
-                                        }
-                                    }
+                                    share_with_shards(&mut manager, &tx_channels);
                                 }
                                 Ok(0)
                             }
@@ -1684,16 +1946,7 @@ pub fn run_sharded(config: Config, num_shards: usize) -> io::Result<()> {
                                         };
                                         let _ = send_udp(xdp, send_fd, egress_buf, gso_scratch);
                                         mgr.recycle(&mut gso_scratch.recycle);
-                                        for epoch in mgr.drain_new_epochs() {
-                                            for k in 1..num_shards {
-                                                if let Some(Some(ref tx)) = tx_chans.get(k) {
-                                                    push_spsc(
-                                                        tx,
-                                                        ShardMsg::SessionEpoch(epoch.clone()),
-                                                    );
-                                                }
-                                            }
-                                        }
+                                        share_with_shards(mgr, tx_chans);
                                     } else if let Some(Some(ref tx)) = tx_chans.first() {
                                         push_spsc(tx, ShardMsg::Packet(pkt.to_vec()));
                                     }
@@ -1837,20 +2090,7 @@ pub fn run_sharded(config: Config, num_shards: usize) -> io::Result<()> {
                                                     &mut gso,
                                                 );
                                                 manager.recycle(&mut gso.recycle);
-                                                for epoch in manager.drain_new_epochs() {
-                                                    for k in 1..num_shards {
-                                                        if let Some(Some(ref tx)) =
-                                                            tx_channels.get(k)
-                                                        {
-                                                            push_spsc(
-                                                                tx,
-                                                                ShardMsg::SessionEpoch(
-                                                                    epoch.clone(),
-                                                                ),
-                                                            );
-                                                        }
-                                                    }
-                                                }
+                                                share_with_shards(&mut manager, &tx_channels);
                                             }
                                         } else {
                                             manager.on_tun_into(
@@ -1881,31 +2121,15 @@ pub fn run_sharded(config: Config, num_shards: usize) -> io::Result<()> {
                                                 manager.recycle(&mut gso.recycle);
                                             }
                                         }
-                                        if shard_id == 0 {
-                                            for epoch in manager.drain_new_epochs() {
-                                                for k in 1..num_shards {
-                                                    if let Some(Some(ref tx)) = tx_channels.get(k) {
-                                                        push_spsc(
-                                                            tx,
-                                                            ShardMsg::SessionEpoch(epoch.clone()),
-                                                        );
-                                                    }
-                                                }
-                                            }
-                                        }
+                                        share_with_shards(&mut manager, &tx_channels);
                                     }
-                                    ShardMsg::SessionEpoch(epoch) => {
-                                        manager.install_shard_epoch(epoch, cached_now_ms);
+                                    ShardMsg::SessionEpoch(_) => {
+                                        apply_peer_msg(&mut manager, msg, cached_now_ms);
                                     }
-                                    ShardMsg::PeerRoamed { peer_pk, addr } => {
-                                        manager.follow_roam(peer_pk, *addr);
-                                    }
-                                    ShardMsg::EpochConfirmed { peer_pk, conn_tag } => {
-                                        manager.confirm_shard_epoch(
-                                            peer_pk,
-                                            *conn_tag,
-                                            cached_now_ms,
-                                        );
+                                    ShardMsg::PeerRoamed { .. }
+                                    | ShardMsg::EpochConfirmed { .. }
+                                    | ShardMsg::SessionDropped(_) => {
+                                        apply_peer_msg(&mut manager, msg, cached_now_ms);
                                     }
                                     ShardMsg::ForceRekey { peer_pk, conn_tag } => {
                                         manager.force_shard_rekey(
@@ -1926,18 +2150,7 @@ pub fn run_sharded(config: Config, num_shards: usize) -> io::Result<()> {
                                             &mut gso,
                                             &mut udp_scratch,
                                         );
-                                        if shard_id == 0 {
-                                            for epoch in manager.drain_new_epochs() {
-                                                for k in 1..num_shards {
-                                                    if let Some(Some(ref tx)) = tx_channels.get(k) {
-                                                        push_spsc(
-                                                            tx,
-                                                            ShardMsg::SessionEpoch(epoch.clone()),
-                                                        );
-                                                    }
-                                                }
-                                            }
-                                        }
+                                        share_with_shards(&mut manager, &tx_channels);
                                     }
                                     ShardMsg::SharedControl(msg) => {
                                         let out = manager.on_shared_control(msg, cached_now_ms);
@@ -1950,46 +2163,24 @@ pub fn run_sharded(config: Config, num_shards: usize) -> io::Result<()> {
                                             &mut gso,
                                             &mut udp_scratch,
                                         );
-                                        if shard_id == 0 {
-                                            for epoch in manager.drain_new_epochs() {
-                                                for k in 1..num_shards {
-                                                    if let Some(Some(ref tx)) = tx_channels.get(k) {
-                                                        push_spsc(
-                                                            tx,
-                                                            ShardMsg::SessionEpoch(epoch.clone()),
-                                                        );
-                                                    }
-                                                }
-                                            }
-                                        }
+                                        share_with_shards(&mut manager, &tx_channels);
                                     }
-                                    ShardMsg::PeerRemoval(pk) | ShardMsg::RemovePeer(pk) => {
-                                        let _ = manager.remove_peer(pk);
-                                    }
-                                    ShardMsg::SessionDropped(pk) => {
-                                        manager.drop_shard_session(pk, cached_now_ms);
-                                    }
-                                    ShardMsg::ConfigReload(path) | ShardMsg::ReloadConfig(path) => {
-                                        if let Err(e) = manager.reload_config(path.as_deref()) {
-                                            eprintln!("worker shard reload_config error: {}", e);
-                                        }
-                                    }
-                                    ShardMsg::NetmapDelta(delta) => {
-                                        manager.apply_vetted_netmap_delta(delta);
-                                    }
-                                    ShardMsg::RelayVia { peer_pk, addr } => {
-                                        manager.set_relay_via(*peer_pk, *addr);
-                                    }
-                                    ShardMsg::RelayAddrs(addrs) => {
-                                        manager.set_rdv_server_addrs(addrs.clone());
-                                    }
-                                    ShardMsg::CertRoutesV4 { peer_pk, routes } => {
-                                        manager.set_shard_cert_routes(*peer_pk, routes.clone());
-                                    }
-                                    ShardMsg::TrafficDefense(_)
+                                    ShardMsg::PeerRemoval(_)
+                                    | ShardMsg::RemovePeer(_)
+                                    | ShardMsg::ConfigReload(_)
+                                    | ShardMsg::ReloadConfig(_)
+                                    | ShardMsg::CtrlRoutesV4 { .. }
+                                    | ShardMsg::NetmapDelta(_)
+                                    | ShardMsg::CtrlPeerReleased { .. }
+                                    | ShardMsg::TrafficDefense(_)
                                     | ShardMsg::FecConfig(_)
                                     | ShardMsg::SplitTunnel(_) => {
-                                        apply_shard_config(&mut manager, msg);
+                                        apply_peer_msg(&mut manager, msg, cached_now_ms);
+                                    }
+                                    ShardMsg::RelayVia { .. }
+                                    | ShardMsg::RelayAddrs(_)
+                                    | ShardMsg::CertRoutesV4 { .. } => {
+                                        apply_peer_msg(&mut manager, msg, cached_now_ms);
                                     }
                                 }
                             }
@@ -2081,23 +2272,7 @@ pub fn run_sharded(config: Config, num_shards: usize) -> io::Result<()> {
                                     let _ = yip_io::epoll::write_fd(tun_fd, frame);
                                 }
                             }
-                            if shard_id == 0 {
-                                for epoch in manager.drain_new_epochs() {
-                                    for k in 1..num_shards {
-                                        if let Some(Some(ref tx)) = tx_channels.get(k) {
-                                            push_spsc(tx, ShardMsg::SessionEpoch(epoch.clone()));
-                                        }
-                                    }
-                                }
-                                for pk in manager.drain_peer_removals() {
-                                    for k in 1..num_shards {
-                                        if let Some(Some(ref tx)) = tx_channels.get(k) {
-                                            push_spsc(tx, ShardMsg::PeerRemoval(pk));
-                                        }
-                                    }
-                                }
-                                share_with_shards(&mut manager, &tx_channels);
-                            }
+                            share_with_shards(&mut manager, &tx_channels);
                         }
                     }
 
@@ -3074,8 +3249,12 @@ mod tests {
             replay: replay.clone(),
             relay: false,
             cert_routes_v4: Vec::new(),
+            cert_routes_v4_withheld: false,
         };
         assert_eq!(base, base.clone());
+        let mut diff_withheld = base.clone();
+        diff_withheld.cert_routes_v4_withheld = true;
+        assert_ne!(base, diff_withheld);
         let mut diff_relay = base.clone();
         diff_relay.relay = true;
         assert_ne!(base, diff_relay);
@@ -3566,10 +3745,6 @@ mod tests {
         assert!(!has_vnet_hdr(0));
         assert!(has_vnet_hdr(1));
         assert!(has_vnet_hdr(12));
-
-        assert!(shares_new_epochs(0));
-        assert!(!shares_new_epochs(1));
-        assert!(!shares_new_epochs(3));
 
         let full = yip_io::batch::BATCH_SIZE;
         assert_eq!(full, 32);

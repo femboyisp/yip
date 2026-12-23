@@ -1433,10 +1433,14 @@ pub fn dispatch_cmd(
             };
             // A transport is refused before anything is added (#560).
             match pm.add_peer_with_transport(cfg, transport) {
-                Ok(()) => ControlResponse::Ack {
-                    ok: true,
-                    message: "peer added".into(),
-                },
+                Ok(()) => {
+                    // Operator-owned: the controller never takes it over.
+                    pm.mark_operator_peer(pk);
+                    ControlResponse::Ack {
+                        ok: true,
+                        message: "peer added".into(),
+                    }
+                }
                 Err(e) => ControlResponse::err(e),
             }
         }
