@@ -5,23 +5,56 @@ name: Release
   push:
     tags:
       - 'v*'
+    # Every merge builds every release target; only a tag publishes.
+    branches:
+      - main
   workflow_dispatch:
     inputs:
+      # Only for tags at or after #543; an older tag lacks this packaging.
       tag:
-        description: 'Release tag (e.g. v0.1.0)'
+        description: 'Release tag (e.g. v0.4.0); only tags at or after #543'
         required: false
         type: string
 
+# Only publish-release writes (it creates the release).
 permissions:
-  contents: write
+  contents: read
+
+# A newer merge supersedes a main build. Other runs are never cancelled once
+# running; dispatches are grouped by tag too, and a third dispatch for the
+# same tag replaces one still waiting.
+concurrency:
+  group: release-${{ github.event_name }}-${{ github.ref }}-${{ inputs.tag }}
+  cancel-in-progress: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
 
 env:
   CARGO_TERM_COLOR: always
+  # A dispatch with a tag builds that tag, not the dispatching branch; any
+  # other run its own commit. The resolve job pins it to one SHA.
+  RELEASE_REF: ${{ (github.event_name == 'workflow_dispatch' && inputs.tag != '') && format('refs/tags/{0}', startsWith(inputs.tag, 'v') && inputs.tag || format('v{0}', inputs.tag)) || github.sha }}
   RUSTFLAGS: "-D warnings"
 
 jobs:
+  # Resolves RELEASE_REF to one commit, once, so every job and matrix leg
+  # builds the same one even if a branch or tag moves mid-run.
+  resolve:
+    name: resolve the commit
+    runs-on: ubuntu-latest
+    outputs:
+      sha: ${{ steps.sha.outputs.sha }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ env.RELEASE_REF }}
+
+      - name: Resolve the commit
+        id: sha
+        run: echo "sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+
   build-release:
     name: build (${{ matrix.target }})
+    needs: resolve
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
@@ -45,6 +78,8 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@v7
+        with:
+          ref: ${{ needs.resolve.outputs.sha }}
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
@@ -73,11 +108,15 @@ jobs:
 
       - name: Resolve release tag
         id: vars
+        env:
+          INPUT_TAG: ${{ inputs.tag }}
+          REF: ${{ github.ref }}
+          REF_NAME: ${{ github.ref_name }}
         run: |
-          TAG="${{ inputs.tag }}"
+          TAG="$INPUT_TAG"
           if [ -z "$TAG" ]; then
-            if [[ "${{ github.ref }}" == refs/tags/* ]]; then
-              TAG="${{ github.ref_name }}"
+            if [[ "$REF" == refs/tags/* ]]; then
+              TAG="$REF_NAME"
             else
               TAG="v0.0.0-${GITHUB_SHA::8}"
             fi
@@ -91,12 +130,12 @@ jobs:
       - name: Build release binaries
         run: |
           cargo build --release --target ${{ matrix.target }} \
-            -p yipd -p yip-ca -p yip-rendezvous-bin
+            -p yipd -p yip-ca -p yip-rendezvous-bin -p yip-ctrl
 
       - name: Verify static linkage
         run: |
           TARGET_DIR="target/${{ matrix.target }}/release"
-          for bin in yipd yip-ca yip-rendezvous; do
+          for bin in yipd yip-ca yip-rendezvous yip-ctrl; do
             file "${TARGET_DIR}/${bin}"
             if command -v readelf >/dev/null 2>&1; then
               if readelf -l "${TARGET_DIR}/${bin}" | grep -q INTERP; then
@@ -107,9 +146,10 @@ jobs:
           done
 
       - name: Package release archive
+        env:
+          TAG: ${{ steps.vars.outputs.tag }}
+          TARGET: ${{ matrix.target }}
         run: |
-          TAG="${{ steps.vars.outputs.tag }}"
-          TARGET="${{ matrix.target }}"
           PKG_NAME="yip-${TAG}-${TARGET}"
           STAGE_DIR="${RUNNER_TEMP:-/tmp}/${PKG_NAME}"
           rm -rf "${STAGE_DIR}"
@@ -119,6 +159,7 @@ jobs:
           cp "${TARGET_DIR}/yipd" "${STAGE_DIR}/"
           cp "${TARGET_DIR}/yip-ca" "${STAGE_DIR}/"
           cp "${TARGET_DIR}/yip-rendezvous" "${STAGE_DIR}/"
+          cp "${TARGET_DIR}/yip-ctrl" "${STAGE_DIR}/"
           cp example.config "${STAGE_DIR}/"
           cp LICENSE "${STAGE_DIR}/"
           cp README.md "${STAGE_DIR}/"
@@ -142,12 +183,16 @@ jobs:
 
   publish-release:
     name: publish
-    needs: build-release
+    needs: [resolve, build-release]
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
     if: startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'workflow_dispatch' && inputs.tag != '')
     steps:
       - name: Checkout repository
         uses: actions/checkout@v7
+        with:
+          ref: ${{ needs.resolve.outputs.sha }}
 
       - name: Download all release artifacts
         uses: actions/download-artifact@v4
@@ -164,10 +209,13 @@ jobs:
 
       - name: Resolve release tag
         id: vars
+        env:
+          INPUT_TAG: ${{ inputs.tag }}
+          REF_NAME: ${{ github.ref_name }}
         run: |
-          TAG="${{ inputs.tag }}"
+          TAG="$INPUT_TAG"
           if [ -z "$TAG" ]; then
-            TAG="${{ github.ref_name }}"
+            TAG="$REF_NAME"
           fi
           case "$TAG" in
             v*) ;;
