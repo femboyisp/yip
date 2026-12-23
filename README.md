@@ -343,7 +343,7 @@ A common misconception is that `yip` requires `AF_XDP` (kernel-bypass, root priv
 | :--- | :--- | :--- | :---: | :--- |
 | **Tier 1 (Default)** | **Vectorized `epoll` + GSO/GRO** | Any Linux kernel 5.x+, any cloud VPS | **21.56 Gbps** | **Standard unprivileged** (no root eBPF, no custom NICs) |
 | **Tier 2** | **`io_uring` Multishot Rings** | Linux kernel 6.x+, standard systems | **22.10 Gbps** | Unprivileged modern Linux ring buffers |
-| **Tier 3 (Opt-in)** | **`AF_XDP`** (`driver=xdp`) | Linux 5.4+; zero-copy needs a driver with it (on EC2, Amazon's out-of-tree ENA driver) | Copy mode below the kernel socket; zero-copy level with the default `epoll` driver for bulk TCP and 6% behind it for UDP ([measured](docs/02-configuration.md#af_xdp-data-path-driverxdp)) | Requires root / CAP_NET_ADMIN & eBPF |
+| **Tier 3 (Opt-in)** | **`AF_XDP`** (`driver=xdp`) | Linux 5.4+; zero-copy needs a driver with it (on EC2, Amazon's out-of-tree ENA driver) | Copy mode below the kernel socket; zero-copy needs a driver with it (figures pending the v0.3.0 re-run, [details](docs/02-configuration.md#af_xdp-data-path-driverxdp)) | Requires root / CAP_NET_ADMIN & eBPF |
 | **Tier 0** | **Cross-Platform Userspace** | macOS (`utun`), iOS, Android, Windows | Device bound | Unprivileged mobile and desktop runtimes |
 
 ### 10-Contender Comparative Benchmark Matrix (2 Gbps Dedicated Link Under Loss)

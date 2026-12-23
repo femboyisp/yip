@@ -4,10 +4,15 @@ repos:
   - repo: https://github.com/pre-commit/pre-commit-hooks
     rev: v5.0.0
     hooks:
+      # Fuzz seeds are raw inputs: a "fixed" final newline or line ending
+      # changes what they encode.
       - id: trailing-whitespace
+        exclude: ^fuzz/corpus/
       - id: end-of-file-fixer
+        exclude: ^fuzz/corpus/
       - id: mixed-line-ending
         args: [--fix=lf]
+        exclude: ^fuzz/corpus/
       - id: check-merge-conflict
       - id: check-yaml
       - id: check-toml
