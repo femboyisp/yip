@@ -1876,6 +1876,37 @@ pub fn dispatch_cmd(
                 },
             }
         }
+        ControlCmd::MdnsStatus => {
+            if let Some(handle) = pm.mdns_handle() {
+                let st = handle.status();
+                let reflected_services = st
+                    .reflected_services
+                    .into_iter()
+                    .map(|s| MdnsServiceInfo {
+                        service_type: s.service_type,
+                        instance: s.instance_name,
+                        host: s.target.unwrap_or_default(),
+                        port: s.port.unwrap_or(0),
+                        peer_node_id: s.peer.iter().map(|b| format!("{b:02x}")).collect(),
+                    })
+                    .collect();
+                ControlResponse::MdnsStatus {
+                    ok: true,
+                    enabled: st.enabled,
+                    services: st.services,
+                    interfaces: st.bound_interfaces,
+                    reflected_services,
+                }
+            } else {
+                ControlResponse::MdnsStatus {
+                    ok: true,
+                    enabled: false,
+                    services: Vec::new(),
+                    interfaces: Vec::new(),
+                    reflected_services: Vec::new(),
+                }
+            }
+        }
     }
 }
 
@@ -3999,6 +4030,61 @@ pub fn dns_lookup(
             }
             if let Some(s) = source {
                 writeln!(out, "  Source: {s}")?;
+            }
+            Ok(())
+        }
+        ControlResponse::Err { error, .. } => Err(std::io::Error::other(error)),
+        other => Err(std::io::Error::other(format!(
+            "unexpected response: {other:?}"
+        ))),
+    }
+}
+
+/// Inspect runtime opt-in mDNS / DNS-SD mesh reflector status via the control socket (#383).
+pub fn mdns_status(query: &mut Query<'_>, json: bool, out: &mut dyn Write) -> std::io::Result<()> {
+    let resp = query(ControlCmd::MdnsStatus).map_err(std::io::Error::other)?;
+    if json {
+        let text = serde_json::to_string_pretty(&resp).map_err(std::io::Error::other)?;
+        return writeln!(out, "{text}");
+    }
+    match resp {
+        ControlResponse::MdnsStatus {
+            ok,
+            enabled,
+            services,
+            interfaces,
+            reflected_services,
+        } => {
+            if !ok {
+                return Err(std::io::Error::other("failed to retrieve mDNS status"));
+            }
+            writeln!(out, "mDNS Status:")?;
+            writeln!(
+                out,
+                "  Enabled:            {}",
+                if enabled { "yes" } else { "no" }
+            )?;
+            if services.is_empty() {
+                writeln!(out, "  Services:           (none)")?;
+            } else {
+                writeln!(out, "  Services:           {}", services.join(", "))?;
+            }
+            if interfaces.is_empty() {
+                writeln!(out, "  Interfaces:         (none)")?;
+            } else {
+                writeln!(out, "  Interfaces:         {}", interfaces.join(", "))?;
+            }
+            if reflected_services.is_empty() {
+                writeln!(out, "  Reflected Services: (none)")?;
+            } else {
+                writeln!(out, "  Reflected Services ({}):", reflected_services.len())?;
+                for svc in reflected_services {
+                    writeln!(
+                        out,
+                        "    - {} ({}) -> {}:{} [peer {}]",
+                        svc.instance, svc.service_type, svc.host, svc.port, svc.peer_node_id
+                    )?;
+                }
             }
             Ok(())
         }
@@ -7049,6 +7135,39 @@ mod tests {
                 ..
             } => {}
             other => panic!("expected not-found DnsLookup, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn test_mdns_status_rbac_and_dispatch() {
+        use super::{admit, dispatch_cmd, ControlCmd, ControlResponse, Grant};
+        use yip_proto::control::ControlTier::Read;
+
+        let cmd = ControlCmd::MdnsStatus;
+        assert_eq!(cmd.tier(), Read);
+        assert!(!cmd.is_privileged());
+
+        let read_grant = Grant {
+            tier: Read,
+            owner: false,
+        };
+        assert_eq!(admit(&cmd, read_grant, 1), Ok(None));
+
+        // Dispatch without a running MdnsHandle: enabled=false, empty lists.
+        let (mut pm, start) = setup_test_peer_manager();
+        match dispatch_cmd(&mut pm, ControlCmd::MdnsStatus, "yip0", start) {
+            ControlResponse::MdnsStatus {
+                ok: true,
+                enabled: false,
+                services,
+                interfaces,
+                reflected_services,
+            } => {
+                assert!(services.is_empty());
+                assert!(interfaces.is_empty());
+                assert!(reflected_services.is_empty());
+            }
+            other => panic!("expected disabled MdnsStatus, got {other:?}"),
         }
     }
 

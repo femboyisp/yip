@@ -739,7 +739,11 @@ pub(crate) fn start_mdns_if_enabled(manager: &mut PeerManager, config: &Config) 
         own_overlay_ipv4: local_ipv4,
         resolved_node_name,
     };
-    let handle = std::sync::Arc::new(crate::mdns::MdnsHandle::start(mdns_cfg, names));
+    let handle = std::sync::Arc::new(crate::mdns::MdnsHandle::start_with_metrics(
+        mdns_cfg,
+        names,
+        Some(manager.metrics()),
+    ));
     if let Some(dns) = manager.dns_handle() {
         dns.set_service_catalog(Some(handle.catalog()));
     }

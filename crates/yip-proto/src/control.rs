@@ -126,6 +126,7 @@ pub const COMMAND_NAMES: &[&str] = &[
     "rename",
     "dns_status",
     "dns_lookup",
+    "mdns_status",
 ];
 
 /// Inbound control commands received over the UNIX socket.
@@ -275,6 +276,9 @@ pub enum ControlCmd {
     /// Query the daemon's `NameTable` directly for a device name (read tier, #383).
     #[serde(rename = "dns_lookup")]
     DnsLookup { name: String },
+    /// Inspect runtime opt-in mDNS / DNS-SD mesh reflector status (read tier, #383).
+    #[serde(rename = "mdns_status")]
+    MdnsStatus,
 }
 
 /// How much power a control command needs, lowest first. A peer granted a
@@ -322,7 +326,8 @@ impl ControlCmd {
             | Self::GetXdpStatus
             | Self::GetConfig
             | Self::DnsStatus
-            | Self::DnsLookup { .. } => ControlTier::Read,
+            | Self::DnsLookup { .. }
+            | Self::MdnsStatus => ControlTier::Read,
             Self::SetFecConfig { .. }
             | Self::SetDaitaConfig { .. }
             | Self::SetSplitTunnelConfig { .. }
@@ -650,6 +655,17 @@ pub enum ControlResponse {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         source: Option<String>,
     },
+    /// Runtime mDNS / DNS-SD mesh reflector status (#383).
+    MdnsStatus {
+        ok: bool,
+        enabled: bool,
+        #[serde(default)]
+        services: Vec<String>,
+        #[serde(default)]
+        interfaces: Vec<String>,
+        #[serde(default)]
+        reflected_services: Vec<MdnsServiceInfo>,
+    },
     Ack {
         ok: bool,
         message: String,
@@ -702,6 +718,16 @@ pub struct SplitDnsRuleInfo {
     pub domain: String,
     pub upstreams: Vec<String>,
     pub origin: String,
+}
+
+/// One reflected remote mDNS / DNS-SD service reported in [`ControlResponse::MdnsStatus`] (#383).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MdnsServiceInfo {
+    pub service_type: String,
+    pub instance: String,
+    pub host: String,
+    pub port: u16,
+    pub peer_node_id: String,
 }
 
 /// Static daemon configuration inspectable via control socket.
@@ -1398,6 +1424,7 @@ mod tests {
             name: "laptop".into()
         }
         .is_privileged());
+        assert!(!ControlCmd::MdnsStatus.is_privileged());
 
         assert!(ControlCmd::AddPeer {
             public_key: "abc".into(),
@@ -1454,7 +1481,7 @@ mod tests {
             }
         }
         assert!(serde_json::from_str::<ControlCmd>(r#"{"cmd":"no_such"}"#).is_err());
-        assert_eq!(COMMAND_NAMES.len(), 31);
+        assert_eq!(COMMAND_NAMES.len(), 32);
         for cmd in [
             ControlCmd::Status,
             ControlCmd::ListPeers,
@@ -1468,6 +1495,7 @@ mod tests {
             ControlCmd::GetXdpStatus,
             ControlCmd::GetConfig,
             ControlCmd::DnsStatus,
+            ControlCmd::MdnsStatus,
             ControlCmd::Unsubscribe,
         ] {
             let v = serde_json::to_value(&cmd).unwrap();
@@ -1489,6 +1517,7 @@ mod tests {
             r#"{"cmd":"get_config"}"#,
             r#"{"cmd":"dns_status"}"#,
             r#"{"cmd":"dns_lookup","name":"laptop"}"#,
+            r#"{"cmd":"mdns_status"}"#,
         ] {
             assert_eq!(tier(json), ControlTier::Read, "{json}");
         }
@@ -1575,6 +1604,48 @@ mod tests {
         assert_eq!(
             serde_json::from_str::<ControlResponse>(&json).unwrap(),
             resp_lookup
+        );
+    }
+
+    #[test]
+    fn mdns_control_cmd_and_response_round_trip() {
+        let cmd = ControlCmd::MdnsStatus;
+        assert_eq!(cmd.tier(), ControlTier::Read);
+        assert!(!cmd.is_privileged());
+        let json = serde_json::to_string(&cmd).unwrap();
+        assert_eq!(json, r#"{"cmd":"mdns_status"}"#);
+        assert_eq!(serde_json::from_str::<ControlCmd>(&json).unwrap(), cmd);
+
+        let resp_disabled = ControlResponse::MdnsStatus {
+            ok: true,
+            enabled: false,
+            services: Vec::new(),
+            interfaces: Vec::new(),
+            reflected_services: Vec::new(),
+        };
+        let json_disabled = serde_json::to_string(&resp_disabled).unwrap();
+        assert_eq!(
+            serde_json::from_str::<ControlResponse>(&json_disabled).unwrap(),
+            resp_disabled
+        );
+
+        let resp_enabled = ControlResponse::MdnsStatus {
+            ok: true,
+            enabled: true,
+            services: vec!["_ssh._tcp".into()],
+            interfaces: vec!["eth0".into()],
+            reflected_services: vec![MdnsServiceInfo {
+                service_type: "_ssh._tcp".into(),
+                instance: "host-b._ssh._tcp.local".into(),
+                host: "desktop-2.local".into(),
+                port: 22,
+                peer_node_id: "bb".repeat(16),
+            }],
+        };
+        let json_enabled = serde_json::to_string(&resp_enabled).unwrap();
+        assert_eq!(
+            serde_json::from_str::<ControlResponse>(&json_enabled).unwrap(),
+            resp_enabled
         );
     }
 }

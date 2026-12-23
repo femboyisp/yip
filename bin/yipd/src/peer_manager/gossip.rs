@@ -117,6 +117,8 @@ impl PeerManager {
             };
             let peer_node = self.peers[peer_idx].node;
             if !self.mdns_rate_limiter.allow(peer_node, now_ms) {
+                self.metrics
+                    .record_mdns_dropped(crate::metrics::MdnsDropReason::RateLimit);
                 return DispatchOut::None;
             }
             if self.mdns_inbox.len() < MAX_MDNS_INBOX {
