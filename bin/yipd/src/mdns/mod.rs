@@ -517,18 +517,25 @@ impl MdnsReflectorEngine {
                     )));
             }
             MdnsCtrlKind::Goodbye => {
-                let records: Vec<MdnsRecord> = pkt
-                    .answers
-                    .into_iter()
-                    .chain(pkt.additionals)
-                    .filter(|r| !matches!(r.rdata, MdnsRData::Nsec { .. }))
-                    .map(|mut r| {
-                        r.ttl = 0;
-                        r.cache_flush = false;
-                        r
-                    })
-                    .collect();
+                if !pkt.is_response {
+                    return actions;
+                }
+                if self.services.is_empty() {
+                    self.record_dropped(MdnsDropReason::NotAllowlisted);
+                    return actions;
+                }
+                let records: Vec<MdnsRecord> =
+                    filter_inbound_peer_response(&pkt, &self.services, peer, &self.names)
+                        .into_iter()
+                        .filter(|r| !matches!(r.rdata, MdnsRData::Nsec { .. }))
+                        .map(|mut r| {
+                            r.ttl = 0;
+                            r.cache_flush = false;
+                            r
+                        })
+                        .collect();
                 if records.is_empty() {
+                    self.record_dropped(MdnsDropReason::NotAllowlisted);
                     return actions;
                 }
 
@@ -1765,5 +1772,44 @@ mod tests {
             })
             .collect();
         assert_eq!(addrs, vec![IpAddr::V6(peer_b_v6), IpAddr::V4(peer_b_v4)]);
+
+        // 4. Inbound Goodbye for un-allowlisted service or another peer's .local is dropped.
+        let spoof_goodbye_wire = encode_mdns_packet(
+            &MdnsPacket {
+                id: 0,
+                is_response: true,
+                questions: Vec::new(),
+                answers: vec![
+                    MdnsRecord {
+                        name: "_printer._tcp.local".to_owned(),
+                        rtype: QType::Ptr.to_u16(),
+                        class: 1,
+                        cache_flush: false,
+                        ttl: 0,
+                        rdata: MdnsRData::Ptr("HP._printer._tcp.local".to_owned()),
+                    },
+                    MdnsRecord {
+                        name: "desktop.local".to_owned(),
+                        rtype: QType::Aaaa.to_u16(),
+                        class: 1,
+                        cache_flush: false,
+                        ttl: 0,
+                        rdata: MdnsRData::Aaaa("fd00::1".parse().unwrap()),
+                    },
+                ],
+                additionals: Vec::new(),
+            },
+            false,
+        );
+        let gb_actions = engine_a.handle_mesh_message(
+            peer_b_id,
+            MdnsCtrlKind::Goodbye,
+            &spoof_goodbye_wire,
+            t0 + Duration::from_secs(3),
+        );
+        assert!(
+            gb_actions.lan.is_empty(),
+            "spoofed/un-allowlisted Goodbye must not be multicast onto LAN"
+        );
     }
 }
