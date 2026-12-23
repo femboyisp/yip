@@ -701,6 +701,50 @@ A member behind NAT (or on a cloud VM whose interface shows only a private addre
 
 Two members behind NAT then dial each other at their published addresses. With a NAT that keeps the source port and lets in only replies to flows it has seen (most home routers; a Linux router with `MASQUERADE` whose firewall drops unsolicited packets from the internet), the tunnel comes up directly once both sides send to each other, usually when both have traffic for the other. A Linux router that *accepts* an unsolicited packet to its own address keeps a connection-tracking entry for it, and then gives the member's own flow toward that peer a different source port than the one published: toward that peer it behaves like a symmetric NAT. A NAT that maps each destination to a different port (symmetric NAT) gives every peer a different address, so no address is agreed and nothing is published; such members still need a rendezvous server and its relay. Learning needs every node on yip 0.3.0 or later: an older member cannot read a newer member's handshake response.
 
+#### NAT classification and port prediction
+
+A node with a UDP `rendezvous=` classifies its NAT against that (primary) relay, by RFC 4787's mapping and filtering behaviour (#568), and uses the result to pick how it reaches peers:
+
+- **The probes.** A small fixed-size request (64 bytes, a `Reflect`) asks the relay for the address it came from, the answer coming back from the address it was sent to, from the relay's other port (`CHANGE_PORT`) or from its other address (`CHANGE_IP`). The answer is never larger than the request, so the relay cannot be used to amplify traffic, and it is rate-limited per source like every other relay message. The relay advertises its other port and address in each answer; a relay run without them (`yip-rendezvous --nat-alt-port <port> --nat-alt-ip <ip>`) still gives this node its public address, but leaves filtering, or the address part of it, unknown. An older relay does not answer at all (`state: "no_answer"`), and the node retries every 30 seconds, doubling up to every 10 minutes.
+- **The order.** The base probe first; then the filtering tests (change IP, change port, and a control probe answered normally, all sent to the relay's main address before this node has sent anything to its other ones, which would otherwise open the NAT for them). A failed filtering test counts only if the control probe in the same round got through. Then three probes to the relay's other port, other address and both, back to back, for the mapping: one public address for all is endpoint-independent mapping; a new port for each is a symmetric NAT. Each probe is sent up to four times, 250 ms apart. The whole run takes about 2 seconds, and is checked again every 5 minutes (one probe; a changed address starts a full run).
+- **The result.** `none` (the public address is this node's own), `full_cone`, `address_restricted`, `port_restricted`, `cone` (endpoint-independent mapping, filtering by address not told apart: the relay has no second address), `symmetric` or `unknown`. A symmetric NAT whose three new mappings took the same port step (at most 64) is *predictable*.
+- **Port prediction.** A mesh member behind a symmetric NAT publishes the three public addresses it was just mapped to in its signed registration record, after a marker address `0.0.0.0:0` (older members never dial it). It registers again at once and looks its punching peers up again, so the relay hints them to fetch the record. A peer behind a cone NAT that filters by port (port-restricted, or not yet classified), with `nat_port_prediction=true`, then sends one small junk datagram (17 to 48 bytes, dropped by the receiver) to each of **16** predicted ports of that peer (first up to 4 between the port the relay sees it at and its first observed mapping, where a flow it opened before its probes lies, such as its first handshake toward this node; then the ports after its last observation): one every **50 ms** for all peers together, at most one round per peer per 5-second punch window, only toward a peer whose record verifies against the CA and only on the IP the relay sees that peer at. That opens its own NAT for the symmetric side's handshake, which arrives from the port its NAT gives the new flow; the punch window is extended once for it. This is 16 packets to one host, not a scan, and nothing goes to an address no authenticated peer announced. Without membership (no signed records) nothing is predicted. The observations come from the full run only (the 5-minute recheck probes the base mapping), so a NAT that gives ports to other flows in between defeats the prediction, and the peers then use the relay as before.
+- **Strategy.** Two peers both behind symmetric NATs cannot punch: they go to the relay at once instead of after the punch window. An unpredictable symmetric NAT and a port-restricted peer punch for the usual window and then use the relay. A cone NAT that filters by address only, or not at all, needs no prediction.
+- **The path is reported as it is:** `yipctl peers --json` gives each peer a `path`: `direct`, `punched` (direct after hole punching), `relay` (yip's own blind relay) or `pending` (no session yet). `yipctl routes` shows `relay` as the next hop of a relayed peer.
+
+`yipctl nat` prints the classification and every probe it rests on; `yipctl status` prints a `NAT:` row, and `yipctl status --json` the same object as `nat` (left out when the node has no UDP relay). `yipctl nat --json` prints `{"ok": true, "nat": {...}}`, with `nat` (the shape clients such as yip-client read; new fields may be added, and string values may grow):
+
+```json
+{
+  "state": "done",
+  "nat_type": "symmetric",
+  "mapping": "address_and_port_dependent",
+  "filtering": "address_and_port_dependent",
+  "server": "198.51.100.1:51821",
+  "mapped": "203.0.113.5:20000",
+  "port_delta": 1,
+  "predictable": true,
+  "prediction_enabled": true,
+  "probes": [
+    {"test": "base", "to": "198.51.100.1:51821", "reply_from": "198.51.100.1:51821", "sent": 1, "answered": true, "mapped": "203.0.113.5:20000"}
+  ],
+  "age_ms": 1200
+}
+```
+
+| Field | Values |
+| :--- | :--- |
+| `state` | `not_started`, `probing` (first run), `done`, `no_answer` (the relay did not answer), `unavailable` (no UDP relay) |
+| `nat_type` | `none`, `full_cone`, `address_restricted`, `port_restricted`, `cone`, `symmetric`, `unknown` |
+| `mapping` | `endpoint_independent`, `address_dependent`, `address_and_port_dependent`, `endpoint_dependent` (one of the two dependent kinds, not told apart), `unknown` |
+| `filtering` | `endpoint_independent`, `address_dependent`, `address_and_port_dependent`, `not_port_dependent` (one of the first two, not told apart), `unknown` |
+| `server`, `mapped` | The relay probed, and this node's public address as its main address saw it (omitted when unknown) |
+| `port_delta`, `predictable` | Symmetric NAT: the port step between new mappings, and whether three took the same one |
+| `prediction_enabled` | `nat_port_prediction` |
+| `reason` | Why part of the result is unknown, for people (omitted when nothing is) |
+| `probes[]` | `test` (`base`, `change_ip`, `change_port`, `control`, `map_other_port`, `map_other_ip`, `map_other_both`), `to`, `reply_from`, `sent`, `answered`, `mapped` |
+| `age_ms` | How long ago the result was found |
+
 ### Relay Sharding with `yip-ctrl` (two relays per network)
 
 One `yip-rendezvous` relay cannot hold every network, and a single relay is a single point of failure for finding peers and for relayed traffic. With relay sharding each network is served by **one or two UDP relays**; `yipd` registers with every relay on its list and fails over between them, and `yip-ctrl` (optionally) decides which relays a network uses and moves networks between relays without a gap. It works two ways:
@@ -861,6 +905,7 @@ Parameters defined within repeatable `[peer]` blocks to establish connections to
 | `ipv4` | String (CIDR) | *None* (Optional) | IPv4 CIDR (e.g. `10.42.0.1/24`) | Assigns a local mesh IPv4 address/prefix to the TUN interface (falls back to `TAG_NODE_IPV4` from `cert` if omitted). |
 | `advertise_routes` | String / List (CIDR) | *Empty* | Comma-separated or TOML array of IPv4 CIDRs | Subnets advertised by this node in its signed mesh certificate (`TAG_ADVERTISED_ROUTES_V4`). |
 | `advertise` | String / List (`ip:port`) | *Empty* | Up to 8 comma-separated or repeated `ip:port` endpoints (no wildcard IP, no port 0) | Endpoints this mesh member publishes to every other member. When empty, a wildcard `listen` publishes the host's **public** interface addresses only: private ones (RFC 1918, `100.64.0.0/10`, IPv6 `fc00::/7`), and addresses inside routed subnets, are never published by default, so a member's LAN, container and VPN layout stays private. A node behind NAT or on a cloud VM (private interface address only) starts out publishing nothing; it then learns its public address from its peers and publishes that (see [Members behind NAT](#members-behind-nat-without-a-rendezvous-server)). Set `advertise=` to publish a LAN address (two members on one LAN) or a public address the host does not see on its interfaces (an elastic IP); with `advertise=` set, nothing learned is published. |
+| `nat_port_prediction` | Boolean | `true` | `true` / `false` | Open this node's NAT toward the predicted next ports of a mesh peer behind a predictable symmetric NAT: at most 16 small datagrams per peer per punch window, 20 per second (see [NAT classification](#nat-classification-and-port-prediction)). `false`: send none; such a peer then needs the relay. A reload (SIGHUP) applies a change. |
 | `learn_address` | Boolean | `true` | `true` / `false` | Learn this member's public address from what its peers report in their handshake responses, and publish it once they agree (see [Members behind NAT](#members-behind-nat-without-a-rendezvous-server)). `false`: count no report, dial no root to collect one. A reload (SIGHUP) applies a change. |
 | `control_url` | String (URL) | *None* (Optional) | `https://host[:port][/prefix]` (`http://` only to loopback or with `control_insecure`) | `yip-ctrl` coordination server URL (or pass `--control <url>` on the CLI). Enables resumable per-node delta sync without static `[peer]` entries. |
 | `control_ticket` | String | *None* (Optional) | `yip-tkt-...` | Enrolment ticket issued by `yip-ctrl ticket create` (or pass `--ticket <ticket>` on the CLI). Used once: the enrolment is saved in `control_state`. |
@@ -957,6 +1002,9 @@ yipctl status --json
 
 # List active peers, endpoints, loss recovery, and RTT
 yipctl peers
+
+# Show this node's NAT type and the probes behind it (JSON: --json)
+yipctl nat
 
 # Dynamically add a new peer at runtime
 yipctl peer add <PUBLIC_KEY_HEX> 203.0.113.25:443 raw

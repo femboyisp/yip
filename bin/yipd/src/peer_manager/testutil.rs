@@ -535,6 +535,7 @@ impl Rendezvous for MockRdv {
                 RdvEvent::Relayed { src, payload }
             }
             Some(yip_rendezvous::Message::NotFound { node }) => RdvEvent::NotFound { node },
+            Some(m @ yip_rendezvous::Message::Reflected { .. }) => RdvEvent::Reflected(Box::new(m)),
             _ => RdvEvent::Ignored,
         }
     }

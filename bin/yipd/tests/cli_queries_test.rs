@@ -16,8 +16,9 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use yipd::control::{
-    ControlResponse, DaemonConfig, HopTrace, LatencyCategory, MeshTopologyGraph, PeerConfigEntry,
-    PeerCryptoStatus, RelayStatus, RouteEntry, TopologyLink, TopologyNode,
+    ControlResponse, DaemonConfig, HopTrace, LatencyCategory, MeshTopologyGraph, NatProbeResult,
+    NatStatus, PeerConfigEntry, PeerCryptoStatus, RelayStatus, RouteEntry, TopologyLink,
+    TopologyNode,
 };
 use yipd::ticket::NetworkTicket;
 
@@ -209,6 +210,7 @@ fn peer(n: u8, state: &str) -> yipd::peer_manager::PeerStats {
         fec_ratio_pct: 25,
         cert_status: "CA valid".into(),
         allowed_ips: vec![],
+        path: None,
     }
 }
 
@@ -230,9 +232,49 @@ fn ticket() -> NetworkTicket {
     t
 }
 
+/// A finished NAT classification with every part present (#568).
+fn nat_full() -> NatStatus {
+    let rdv = "198.51.100.1:51821".parse().unwrap();
+    NatStatus {
+        state: "done".into(),
+        nat_type: "symmetric".into(),
+        mapping: "address_and_port_dependent".into(),
+        filtering: "address_and_port_dependent".into(),
+        server: Some(rdv),
+        mapped: Some("203.0.113.5:20000".parse().unwrap()),
+        port_delta: Some(1),
+        predictable: true,
+        prediction_enabled: true,
+        reason: Some("the server has no other address".into()),
+        probes: vec![
+            NatProbeResult {
+                test: "base".into(),
+                to: rdv,
+                reply_from: rdv,
+                sent: 1,
+                answered: true,
+                mapped: Some("203.0.113.5:20000".parse().unwrap()),
+            },
+            NatProbeResult {
+                test: "change_ip".into(),
+                to: rdv,
+                reply_from: "198.51.100.2:51821".parse().unwrap(),
+                sent: 4,
+                answered: false,
+                mapped: None,
+            },
+        ],
+        age_ms: Some(65_000),
+    }
+}
+
 /// The full reply to each command, with every optional part present.
 fn full(cmd: &str) -> Option<ControlResponse> {
     Some(match cmd {
+        "get_nat_status" => ControlResponse::NatStatus {
+            ok: true,
+            nat: nat_full(),
+        },
         "status" => ControlResponse::Status {
             ok: true,
             version: "9.9.9".into(),
@@ -261,6 +303,7 @@ fn full(cmd: &str) -> Option<ControlResponse> {
                 },
             ],
             netmap_key: Some("ab".repeat(32)),
+            nat: Some(nat_full()),
         },
         "list_peers" => ControlResponse::ListPeers {
             ok: true,
@@ -550,6 +593,16 @@ fn full(cmd: &str) -> Option<ControlResponse> {
 /// The reply to each command with every optional part left out.
 fn bare(cmd: &str) -> Option<ControlResponse> {
     Some(match cmd {
+        "get_nat_status" => ControlResponse::NatStatus {
+            ok: true,
+            nat: NatStatus {
+                state: "no_answer".into(),
+                nat_type: "unknown".into(),
+                mapping: "unknown".into(),
+                filtering: "unknown".into(),
+                ..Default::default()
+            },
+        },
         "status" => ControlResponse::Status {
             ok: true,
             version: "9.9.9".into(),
@@ -565,6 +618,7 @@ fn bare(cmd: &str) -> Option<ControlResponse> {
             mesh_ipv4: None,
             relays: vec![],
             netmap_key: None,
+            nat: None,
         },
         "list_peers" => ControlResponse::ListPeers {
             ok: true,
@@ -712,6 +766,7 @@ fn every_fixture_reads_back_as_itself() {
         "get_metrics",
         "get_crypto_status",
         "get_xdp_status",
+        "get_nat_status",
         "get_config",
         "reload",
         "ack",
@@ -750,6 +805,7 @@ fn status() {
              \x20 Peers:      3 configured\n\
              \x20 Relays:     relay.example:7000 (up), tls://relay2.example:443 (down)\n\
              \x20 Netmap:     \x1b[32mverified\x1b[0m (key abababababababababababababababababababababababababababababababab)\n\
+             \x20 NAT:        symmetric (mapping address_and_port_dependent, filtering address_and_port_dependent), public 203.0.113.5:20000, ports predictable\n\
              \x20 Ring Drops: \x1b[31m7\x1b[0m\n",
             stderr: "",
         },
@@ -1892,6 +1948,52 @@ fn metrics() {
 }
 
 #[test]
+fn nat() {
+    check(
+        "nat-full",
+        &["nat"],
+        full,
+        Want {
+            requests: &[r#"{"cmd":"get_nat_status"}"#],
+            success: true,
+            stdout: "NAT:          symmetric (mapping address_and_port_dependent, filtering address_and_port_dependent), public 203.0.113.5:20000, ports predictable\n\
+                     Probed:       198.51.100.1:51821\n\
+                     Port step:    1\n\
+                     Prediction:   on (opens this NAT toward a symmetric peer's next ports)\n\
+                     Note:         the server has no other address\n\
+                     Found:        1m 5s ago\n\
+                     Probes:\n\
+                     \x20 base            to 198.51.100.1:51821, sent 1: seen as 203.0.113.5:20000\n\
+                     \x20 change_ip       to 198.51.100.1:51821 (answer from 198.51.100.2:51821), sent 4: no answer\n",
+            stderr: "",
+        },
+    );
+    check(
+        "nat-bare",
+        &["nat"],
+        bare,
+        Want {
+            requests: &[r#"{"cmd":"get_nat_status"}"#],
+            success: true,
+            stdout: "NAT:          no_answer\n\
+                     Prediction:   off (nat_port_prediction=false)\n",
+            stderr: "",
+        },
+    );
+    check(
+        "nat-json",
+        &["nat", "--json"],
+        full,
+        Want {
+            requests: &[r#"{"cmd":"get_nat_status"}"#],
+            success: true,
+            stdout: &pretty(&full("get_nat_status").unwrap()),
+            stderr: "",
+        },
+    );
+}
+
+#[test]
 fn xdp() {
     check(
         "xdp-status",
@@ -2647,6 +2749,7 @@ const YIPCTL_HELP: &str = "Usage: yipctl <COMMAND> [OPTIONS]\n\
     \x20 crypto    Inspect active crypto session states or trigger rekeying\n\
     \x20 xdp       Inspect eBPF XDP telemetry or configure hardware offload mode\n\
     \x20 metrics   Display runtime metrics and telemetry\n\
+    \x20 nat       Display this node's NAT type and the probes behind it\n\
     \x20 routes    Display live mesh overlay routing table\n\
     \x20 topology  Display mesh topology graph projection\n\
     \x20 split     Inspect or configure split-tunnel bypass rules\n\
@@ -2703,6 +2806,7 @@ const HELP: &[(&str, &str)] = &[
          \x20 crypto    Inspect active crypto session states or trigger rekeying\n\
          \x20 xdp       Inspect eBPF XDP telemetry or configure hardware offload mode\n\
          \x20 metrics   Display runtime metrics and telemetry\n\
+         \x20 nat       Display this node's NAT type and the probes behind it\n\
          \x20 routes    Display live mesh overlay routing table\n\
          \x20 topology  Display mesh topology graph projection\n\
          \x20 split     Inspect or configure split-tunnel bypass rules\n\

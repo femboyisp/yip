@@ -411,8 +411,33 @@ impl PeerManager {
             // ONE session: the larger public key adopts the responder role
             // (accepts this `Init`); the smaller key is the designated
             // initiator and ignores the competing `Init`, keeping its own
-            // attempt (it completes when the peer's `[HandshakeResp]` arrives).
-            PeerSessionState::Handshaking(_) if self.local_pub < self.peers[idx].pubkey => {
+            // attempt (it completes when the peer's `[HandshakeResp]` arrives),
+            // unless it is punching toward another address (below).
+            PeerSessionState::Handshaking(h) if self.local_pub < self.peers[idx].pubkey => {
+                // The peer's Init came from where ours does not go, while
+                // punching (#568): behind a symmetric NAT, its handshake
+                // reached us from the new mapping our prediction datagrams
+                // opened, and ours, aimed at the mapping the relay saw, is
+                // lost. The Init proved the peer's key from `src`: send ours
+                // there instead (fresh), and the peer answers it.
+                // Only once ours has had a retry's time to be answered where
+                // it went: a peer that answered it (it reached us from
+                // another address) completes it, and a replayed Init cannot
+                // move the punch more than once a second.
+                let retarget = !h.via_relay
+                    && h.target != src
+                    && now_ms.saturating_sub(h.started_ms) >= HANDSHAKE_RETRY_MS
+                    && self.peers[idx].path.stage() == PathStage::Punching
+                    && self.accept_fresh_init(idx, &init_ts);
+                if retarget {
+                    self.peers[idx].path.on_peer_candidate(src, now_ms);
+                    self.peers[idx].state = PeerSessionState::Idle;
+                    if let Some(dgs) = self.begin_handshake(idx, src, false, now_ms) {
+                        self.egress.clear();
+                        self.egress.extend(dgs);
+                        return DispatchOut::Udp(&self.egress);
+                    }
+                }
                 DispatchOut::None
             }
             // `Idle` (no competition — whoever initiates first wins, preserving

@@ -149,6 +149,7 @@ fn test_all_existing_control_cmd_variants_round_trip() {
             peer: "node123".to_string(),
         },
         ControlCmd::GetXdpStatus,
+        ControlCmd::GetNatStatus,
         ControlCmd::SetXdpMode {
             mode: "native".to_string(),
         },
@@ -199,6 +200,7 @@ fn test_all_existing_control_response_variants_round_trip() {
                 last_answer_ms_ago: Some(1_500),
             }],
             netmap_key: Some("ab".repeat(32)),
+            nat: None,
         },
         ControlResponse::ListPeers {
             ok: true,
@@ -219,6 +221,7 @@ fn test_all_existing_control_response_variants_round_trip() {
                 fec_ratio_pct: 12,
                 cert_status: "CA valid".to_string(),
                 allowed_ips: vec!["10.42.0.3/32".to_string()],
+                path: None,
             }],
         },
         ControlResponse::CertStatus {
@@ -661,6 +664,7 @@ fn test_peer_state_and_peer_stats_serde() {
         fec_ratio_pct: 10,
         cert_status: "CA valid".to_string(),
         allowed_ips: Vec::new(),
+        path: None,
     };
 
     let json = serde_json::to_string(&stats).unwrap();

@@ -589,12 +589,20 @@ impl Membership {
     /// same cert, same endpoints, monotonic `seq` — so the registration and
     /// the gossip directory entry are the same signed object (#37).
     pub fn sign_registration(&self, seq: u64) -> Record {
-        build_signed_record(
-            self.own_cert.clone(),
-            self.own_endpoints.clone(),
-            seq,
-            &self.sign_priv,
-        )
+        self.sign_registration_with(seq, &[])
+    }
+
+    /// [`sign_registration`](Self::sign_registration), with this node's NAT
+    /// observations (#568) after [`crate::nat::OBSERVATION_MARKER`] when
+    /// there are any. Only the registration carries them: the gossip record
+    /// stays the plain endpoint list.
+    pub fn sign_registration_with(&self, seq: u64, observations: &[SocketAddr]) -> Record {
+        let mut endpoints = self.own_endpoints.clone();
+        if !observations.is_empty() {
+            endpoints.push(crate::nat::OBSERVATION_MARKER);
+            endpoints.extend_from_slice(observations);
+        }
+        build_signed_record(self.own_cert.clone(), endpoints, seq, &self.sign_priv)
     }
 
     /// Return a lightweight, thread-safe handle for signing registration records

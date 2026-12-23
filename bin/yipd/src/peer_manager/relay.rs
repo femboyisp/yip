@@ -275,11 +275,16 @@ impl PeerManager {
                             match (self.membership.as_ref(), record.as_deref()) {
                                 (Some(_), Some(r)) => {
                                     self.peers[idx].path.on_peer_candidate(addr, now_ms);
-                                    for ep in r.endpoints.iter().rev() {
+                                    // Not the NAT observations (#568): those
+                                    // are where the peer was, not where it
+                                    // listens.
+                                    for ep in super::nat::real_endpoints(&r.endpoints).iter().rev()
+                                    {
                                         if !ep.ip().is_unspecified() && ep.port() != 0 {
                                             self.peers[idx].path.on_peer_candidate(*ep, now_ms);
                                         }
                                     }
+                                    self.nat_on_peer_record(idx, addr, r, now_ms);
                                 }
                                 _ => {
                                     self.peers[idx].path.on_peer_candidate(addr, now_ms);
@@ -314,6 +319,10 @@ impl PeerManager {
                     // round drives punching; the others only add to `found`.
                     if verified && *track.answered_by.get_or_insert(slot) == slot {
                         self.peers[idx].path.on_peer_candidate(addr, now_ms);
+                        // The hint carries no signed record: fetch it (a
+                        // lookup, from the tick), for the peer's NAT
+                        // observations (#568).
+                        self.nat_on_punch_hint(idx);
                         // Open our own binding toward `addr` immediately so the
                         // two NATs punch simultaneously — but only if we are not
                         // already probing (keep the in-flight ephemeral).
@@ -346,6 +355,10 @@ impl PeerManager {
                 if let Some(&idx) = self.by_node.get(&node) {
                     self.peers[idx].relay_track.forget(slot);
                 }
+                DispatchOut::None
+            }
+            RdvEvent::Reflected(m) => {
+                self.nat.prober.on_reflected(src, &m);
                 DispatchOut::None
             }
             RdvEvent::Ignored => DispatchOut::None,

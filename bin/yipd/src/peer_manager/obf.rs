@@ -312,6 +312,10 @@ impl PeerManager {
         let servers = [
             self.rdv_server_addrs.first().copied(),
             self.rdv_server_addrs.get(1).copied(),
+            // The primary relay's other addresses, NAT probes' (#568).
+            self.nat.probe_addrs.first().copied(),
+            self.nat.probe_addrs.get(1).copied(),
+            self.nat.probe_addrs.get(2).copied(),
         ];
         let defense_active = self.traffic_defense.preset != yip_obf::TrafficDefensePreset::Off
             && !self.traffic_defense.buckets.is_empty();

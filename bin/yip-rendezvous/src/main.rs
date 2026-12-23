@@ -22,7 +22,7 @@ use tokio::sync::Mutex;
 use tls_front::RealityCfg;
 use yip_membership::RootSet;
 use yip_rendezvous::roots_dir::{self, RootsDir};
-use yip_rendezvous::{decode, encode, Limits, Message, RendezvousServer};
+use yip_rendezvous::{decode, encode, Limits, Message, NatCaps, RendezvousServer};
 
 const SWEEP_INTERVAL: Duration = Duration::from_secs(5);
 /// How often `--roots-dir` is rescanned for added, changed or removed networks.
@@ -52,8 +52,15 @@ fn decode_inbound(obf_key: Option<&[u8; 16]>, dg: &[u8]) -> Option<Message> {
 fn wrap_reply(obf_key: Option<&[u8; 16]>, reply: &Message) -> Vec<u8> {
     let mut out = Vec::new();
     encode(reply, &mut out);
+    // A NAT probe answer stays no larger than the probe (a fixed
+    // `REFLECT_LEN` body): no amplification toward a spoofed source.
+    let pad_max = if matches!(reply, Message::Reflected { .. }) {
+        yip_rendezvous::REFLECT_LEN.saturating_sub(out.len())
+    } else {
+        OBF_PAD_MAX
+    };
     match obf_key {
-        Some(key) => yip_obf::obfuscate(key, yip_obf::RDV_TYPE, &out, random_pad(OBF_PAD_MAX))
+        Some(key) => yip_obf::obfuscate(key, yip_obf::RDV_TYPE, &out, random_pad(pad_max))
             .expect("rendezvous reply body is a small fixed-shape Message, always fits u16"),
         None => out,
     }
@@ -240,7 +247,7 @@ fn usage_exit() -> ! {
          [--reality-short-id <hex16>]... [--reality-server-name <name>]... \
          [--reality-cert-refresh-secs <secs>] [--reality-cert-max-stale-secs <secs>] \
          [--reality-replay-max-bucket <n>] [--reality-max-inflight <n>]]] \
-         [--roots <path> --network-id <hex32>]\n\
+         [--roots <path> --network-id <hex32>] [--nat-alt-port <port>] [--nat-alt-ip <ip>]\n\
          (--reality-dest supersedes --decoy when both are set; --tls-cert/--tls-key are \
          optional when --reality-dest is set — REALITY forges its own per-SNI cert; \
          --roots/--network-id are both-or-neither and switch the server into mesh mode, \
@@ -295,6 +302,10 @@ async fn main() -> std::io::Result<()> {
     // --relay-token-file and --ctrl-pubkey, with --roots-dir.
     let mut pull_flags = ctrl_pull_loop::PullFlags::default();
     let mut unpin_id: Option<String> = None;
+    // NAT classification (#568): a second UDP port and a second local IP
+    // that `Reflect` probes are answered from.
+    let mut nat_alt_port: Option<u16> = None;
+    let mut nat_alt_ip: Option<IpAddr> = None;
 
     while let Some(arg) = args.next() {
         match arg.as_str() {
@@ -311,7 +322,7 @@ async fn main() -> std::io::Result<()> {
                      [--max-unsigned <n>] [--max-networks <n>] \
                      [--ctrl-url <http(s)://host:port> --relay-id <id> --relay-token-file <path> \
                      --ctrl-pubkey <hex64> [--ctrl-ca-file <pem>]] | --roots-dir <dir> \
-                     --unpin <network-id>\n\
+                     --unpin <network-id> [--nat-alt-port <port>] [--nat-alt-ip <ip>]\n\
                      (--reality-dest supersedes --decoy when both are set; --tls-cert/--tls-key are \
                      optional when --reality-dest is set — REALITY forges its own per-SNI cert; \
                      --roots/--network-id are both-or-neither and switch the server into mesh mode, \
@@ -325,7 +336,10 @@ async fn main() -> std::io::Result<()> {
                      in which anyone can claim any node id; --ctrl-url, --relay-id, \
                      --relay-token-file (mode 600) and --ctrl-pubkey come together with --roots-dir \
                      and keep it in step with yip-ctrl's signed manifests; --unpin drops a \
-                     network's root set pin in --roots-dir and exits)\n\
+                     network's root set pin in --roots-dir and exits; --nat-alt-port and \
+                     --nat-alt-ip give the second port and the second local IP address NAT \
+                     classification probes are answered from: --nat-alt-ip needs a wildcard \
+                     <listen-addr>)\n\
                      e.g. 0.0.0.0:51821"
                 );
                 return Ok(());
@@ -354,6 +368,20 @@ async fn main() -> std::io::Result<()> {
                     }
                 }
             }
+            "--nat-alt-port" => match args.next().map(|v| v.parse::<u16>()) {
+                Some(Ok(p)) if p != 0 => nat_alt_port = Some(p),
+                _ => {
+                    eprintln!("--nat-alt-port requires a port (1-65535)");
+                    std::process::exit(2);
+                }
+            },
+            "--nat-alt-ip" => match args.next().map(|v| v.parse::<IpAddr>()) {
+                Some(Ok(ip)) if !ip.is_unspecified() => nat_alt_ip = Some(ip),
+                _ => {
+                    eprintln!("--nat-alt-ip requires an IP address (not a wildcard)");
+                    std::process::exit(2);
+                }
+            },
             "--listen-tcp" => {
                 let Some(v) = args.next() else {
                     eprintln!("--listen-tcp requires an address argument");
@@ -831,6 +859,27 @@ async fn main() -> std::io::Result<()> {
 
     let sock = tokio::net::UdpSocket::bind(&listen).await?;
     eprintln!("yip-rendezvous listening on {listen} (udp)");
+    let bound = sock.local_addr()?;
+    if let Err(e) = check_nat_alt(bound, nat_alt_port, nat_alt_ip) {
+        eprintln!("{e}");
+        std::process::exit(2);
+    }
+    let alt_sock = match nat_alt_port {
+        Some(port) => {
+            let alt = SocketAddr::new(bound.ip(), port);
+            let s = tokio::net::UdpSocket::bind(alt).await?;
+            eprintln!("yip-rendezvous answering NAT probes on {alt} (udp, probes only)");
+            Some(s)
+        }
+        None => None,
+    };
+    if let Some(ip) = nat_alt_ip {
+        eprintln!("yip-rendezvous answering NAT probes from {ip} as its other address");
+    }
+    server.lock().await.set_nat_caps(NatCaps {
+        alt_port: nat_alt_port,
+        alt_ip: nat_alt_ip,
+    });
 
     // TLS Trojan front (3c.3): opt-in via --listen-tcp. Requires --obf-psk
     // (as the discriminator) always. --tls-cert/--tls-key are required for
@@ -882,7 +931,93 @@ async fn main() -> std::io::Result<()> {
         tokio::spawn(tls_front::run_tls_front(tcp, acceptor, cfg));
     }
 
-    run_udp(sock, Arc::clone(&server), obf_key, base).await
+    run_udp(
+        UdpFront {
+            main: Arc::new(sock),
+            alt: alt_sock.map(Arc::new),
+            alt_ip: nat_alt_ip,
+        },
+        Arc::clone(&server),
+        obf_key,
+        base,
+    )
+    .await
+}
+
+/// `--nat-alt-port` / `--nat-alt-ip` against the bound UDP address (#568):
+/// the other port must differ from it, and the other IP must be a second
+/// address, reachable only through a wildcard bind (the reply leaves from
+/// it via `IP_PKTINFO`).
+fn check_nat_alt(
+    bound: SocketAddr,
+    alt_port: Option<u16>,
+    alt_ip: Option<IpAddr>,
+) -> Result<(), String> {
+    if alt_port == Some(bound.port()) {
+        return Err(format!(
+            "--nat-alt-port {} is the port the server listens on",
+            bound.port()
+        ));
+    }
+    if let Some(ip) = alt_ip {
+        if !bound.ip().is_unspecified() {
+            return Err(format!(
+                "--nat-alt-ip needs a wildcard listen address (listening on {bound})"
+            ));
+        }
+        if bound.is_ipv4() && ip.is_ipv6() {
+            return Err(format!(
+                "--nat-alt-ip {ip} is not of the listen address's family"
+            ));
+        }
+        if !cfg!(target_os = "linux") {
+            return Err("--nat-alt-ip needs Linux (IP_PKTINFO)".to_string());
+        }
+    }
+    Ok(())
+}
+
+/// The UDP sockets: the main one, and the probes-only other port.
+struct UdpFront {
+    main: Arc<tokio::net::UdpSocket>,
+    alt: Option<Arc<tokio::net::UdpSocket>>,
+    alt_ip: Option<IpAddr>,
+}
+
+/// Answer a `Reflect` that arrived on `on` (the main socket, or the other
+/// port when `on_alt`) at the local address `local`: from the other port
+/// and/or the other IP when the answer says so.
+async fn answer_reflect(
+    front: &UdpFront,
+    server: &Mutex<RendezvousServer>,
+    obf_key: Option<&[u8; 16]>,
+    (src, local, on_alt): (SocketAddr, Option<IpAddr>, bool),
+    (txid, change): ([u8; 8], u8),
+    now: u64,
+) {
+    let Some(reply) = server
+        .lock()
+        .await
+        .reflect(src, local, on_alt, txid, change, now)
+    else {
+        return;
+    };
+    let applied = match reply {
+        Message::Reflected { applied, .. } => applied,
+        _ => 0,
+    };
+    let port_changed = applied & yip_rendezvous::CHANGE_PORT != 0;
+    let sock = match (&front.alt, on_alt != port_changed) {
+        (Some(alt), true) => alt,
+        _ => &front.main,
+    };
+    let from = if applied & yip_rendezvous::CHANGE_IP != 0 {
+        front.alt_ip
+    } else {
+        local
+    };
+    let wire = wrap_reply(obf_key, &reply);
+    let _ = send_udp(sock, &wire, src, from).await;
 }
 
 /// Apply one `--roots-dir` diff to `srv`. Returns the networks refused for
@@ -1045,6 +1180,17 @@ async fn recv_udp(
     .await
 }
 
+/// One datagram from the other-port socket; never ready without one.
+async fn recv_alt(
+    sock: Option<&tokio::net::UdpSocket>,
+    buf: &mut [u8],
+) -> std::io::Result<(usize, SocketAddr, Option<IpAddr>)> {
+    match sock {
+        Some(s) => recv_udp(s, buf).await,
+        None => std::future::pending().await,
+    }
+}
+
 /// Not Linux: no local address.
 #[cfg(not(target_os = "linux"))]
 async fn recv_udp(
@@ -1100,7 +1246,7 @@ async fn send_udp(
 /// send replies, each from the address its client sent to. Sweeps on a 5 s
 /// interval.
 async fn run_udp(
-    sock: tokio::net::UdpSocket,
+    front: UdpFront,
     server: Arc<Mutex<RendezvousServer>>,
     obf_key: Option<[u8; 16]>,
     base: Instant,
@@ -1118,6 +1264,15 @@ async fn run_udp(
             .unwrap_or(0)
     };
     let mut rx = [0u8; 2048];
+    let mut alt_rx = [0u8; 2048];
+    let sock = Arc::clone(&front.main);
+    if let Some(alt) = &front.alt {
+        if let Err(e) = enable_local_addrs(alt) {
+            eprintln!(
+                "yip-rendezvous: cannot learn NAT probes' local addresses on the other port ({e})"
+            );
+        }
+    }
     if let Err(e) = enable_local_addrs(&sock) {
         // Degrade to the kernel's choice of source rather than not serving.
         eprintln!("yip-rendezvous: cannot learn datagrams' local addresses ({e}); replies leave from the kernel's choice");
@@ -1131,7 +1286,11 @@ async fn run_udp(
                 // Obf on: unwrap the rendezvous envelope first (wrong key /
                 // wrong ptype ⇒ drop, fail-closed, no panic). Obf off: decode
                 // the plain bytes exactly as before Task 4.
-                if let Some(msg) = decode_inbound(obf_key.as_ref(), &rx[..n]) {
+                let inbound = decode_inbound(obf_key.as_ref(), &rx[..n]);
+                if let Some(Message::Reflect { txid, change }) = inbound {
+                    let now = now_ms(base);
+                    answer_reflect(&front, &server, obf_key.as_ref(), (src, local, false), (txid, change), now).await;
+                } else if let Some(msg) = inbound {
                     let now = now_ms(base);
                     // Each datagram leaves from the address its client sent
                     // to (#394): a reply from the one this request arrived
@@ -1154,6 +1313,16 @@ async fn run_udp(
                     }
                 }
             }
+            r = recv_alt(front.alt.as_deref(), &mut alt_rx) => {
+                let (n, src, local) = r?;
+                // The other port answers NAT probes and nothing else: a
+                // registration or relay there would move the client's
+                // registration to a mapping its peers cannot reach.
+                if let Some(Message::Reflect { txid, change }) = decode_inbound(obf_key.as_ref(), &alt_rx[..n]) {
+                    let now = now_ms(base);
+                    answer_reflect(&front, &server, obf_key.as_ref(), (src, local, true), (txid, change), now).await;
+                }
+            }
             _ = sweep.tick() => {
                 let mut s = server.lock().await;
                 s.sweep(now_ms(base));
@@ -1162,6 +1331,26 @@ async fn run_udp(
                 // traffic, without needing any extra IPC/metrics surface.
                 eprintln!("relay-forwarded={}", s.forwarded_count());
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod nat_alt_tests {
+    use super::check_nat_alt;
+
+    #[test]
+    fn the_other_port_must_differ_and_the_other_ip_needs_a_wildcard() {
+        let wild = "0.0.0.0:51821".parse().unwrap();
+        let fixed = "198.51.100.1:51821".parse().unwrap();
+        let ip2 = Some("198.51.100.2".parse().unwrap());
+        assert!(check_nat_alt(wild, None, None).is_ok());
+        assert!(check_nat_alt(fixed, Some(3479), None).is_ok());
+        assert!(check_nat_alt(fixed, Some(51821), None).is_err());
+        assert!(check_nat_alt(fixed, None, ip2).is_err());
+        assert!(check_nat_alt(wild, None, Some("2001:db8::2".parse().unwrap())).is_err());
+        if cfg!(target_os = "linux") {
+            assert!(check_nat_alt(wild, Some(3479), ip2).is_ok());
         }
     }
 }

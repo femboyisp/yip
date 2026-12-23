@@ -659,6 +659,9 @@ pub enum ShardMsg {
     /// shards forward datagrams from these addresses to shard 0 and send
     /// relayed egress to them. Sent before any `RelayVia` that names one.
     RelayAddrs(Vec<std::net::SocketAddr>),
+    /// The primary relay's other addresses, which answer NAT probes (#568):
+    /// worker shards forward datagrams from them to shard 0.
+    NatProbeAddrs(Vec<std::net::SocketAddr>),
     /// Shard 0 changed a peer's cert routes after the directory moved a
     /// mesh IPv4's owner: worker shards, which hold no directory, take the
     /// new set as is (a superseded or expired holder's `/32` withdrawn).
@@ -1928,6 +1931,9 @@ pub fn run_sharded(config: Config, num_shards: usize) -> io::Result<()> {
                                     }
                                     ShardMsg::RelayAddrs(addrs) => {
                                         manager.set_rdv_server_addrs(addrs.clone());
+                                    }
+                                    ShardMsg::NatProbeAddrs(addrs) => {
+                                        manager.set_nat_probe_addrs(addrs.clone());
                                     }
                                     ShardMsg::CertRoutesV4 { peer_pk, routes } => {
                                         manager.set_shard_cert_routes(*peer_pk, routes.clone());

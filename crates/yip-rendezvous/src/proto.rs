@@ -82,7 +82,24 @@ enum Tag {
     RelayDeliver = 6,
     RegisterSigned = 7,
     RegisterAuth = 8,
+    Reflect = 9,
+    Reflected = 10,
 }
+
+/// [`Message::Reflect`] flag: answer from the server's other IP address
+/// (RFC 5780's CHANGE-REQUEST "change IP" bit, same value).
+pub const CHANGE_IP: u8 = 0x04;
+/// [`Message::Reflect`] flag: answer from the server's other port (RFC 5780's
+/// "change port" bit, same value).
+pub const CHANGE_PORT: u8 = 0x02;
+/// The encoded length of every [`Message::Reflect`]: the tag, txid and flags,
+/// zero-padded. It is longer than the longest [`Message::Reflected`]
+/// ([`REFLECTED_MAX_LEN`]), so the reply to a spoofed source is never larger
+/// than the request (no amplification).
+pub const REFLECT_LEN: usize = 64;
+/// The longest encoded [`Message::Reflected`]: tag, txid, flags, an IPv6
+/// observed address, the other port and an IPv6 other address.
+pub const REFLECTED_MAX_LEN: usize = 1 + 8 + 1 + 19 + 2 + 19;
 
 /// A rendezvous/relay control message. See the 2b spec for direction/semantics.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -132,6 +149,28 @@ pub enum Message {
         node: NodeId,
         counter: u64,
         mac: [u8; 16],
+    },
+    /// Client -> server (#568): "what address do you see me at?". The server
+    /// answers [`Message::Reflected`] to the source address only, from its
+    /// other IP and/or port when `change` asks for it ([`CHANGE_IP`],
+    /// [`CHANGE_PORT`]) and it has one. Stateless: it never registers or
+    /// moves a registration. Always encoded as [`REFLECT_LEN`] bytes.
+    Reflect {
+        /// Echoed in the answer, so the client matches it to its test.
+        txid: [u8; 8],
+        change: u8,
+    },
+    /// Server -> client: the answer to a [`Message::Reflect`].
+    Reflected {
+        txid: [u8; 8],
+        /// The `change` bits the server applied (those it has an address for).
+        applied: u8,
+        /// The source address the server saw the `Reflect` come from.
+        observed: SocketAddr,
+        /// The server's other port (`--nat-alt-port`), if it has one.
+        other_port: Option<u16>,
+        /// The server's other IP address (`--nat-alt-ip`), if it has one.
+        other_ip: Option<IpAddr>,
     },
 }
 
@@ -247,6 +286,30 @@ pub fn encode(msg: &Message, out: &mut Vec<u8>) {
             out.extend_from_slice(&counter.to_be_bytes());
             out.extend_from_slice(mac);
         }
+        Message::Reflect { txid, change } => {
+            let start = out.len();
+            out.push(Tag::Reflect as u8);
+            out.extend_from_slice(txid);
+            out.push(*change);
+            out.resize(start + REFLECT_LEN, 0);
+        }
+        Message::Reflected {
+            txid,
+            applied,
+            observed,
+            other_port,
+            other_ip,
+        } => {
+            out.push(Tag::Reflected as u8);
+            out.extend_from_slice(txid);
+            out.push(*applied);
+            put_addr(out, observed);
+            out.extend_from_slice(&other_port.unwrap_or(0).to_be_bytes());
+            match other_ip {
+                Some(ip) => put_addr(out, &SocketAddr::new(*ip, 0)),
+                None => out.push(0),
+            }
+        }
     }
 }
 
@@ -320,6 +383,36 @@ pub fn decode(buf: &[u8]) -> Option<Message> {
             let counter = u64::from_be_bytes(rest.get(16..24)?.try_into().ok()?);
             let mac: [u8; 16] = rest.get(24..40)?.try_into().ok()?;
             Some(Message::RegisterAuth { node, counter, mac })
+        }
+        t if t == Tag::Reflect as u8 => {
+            // Shorter than REFLECT_LEN: could be answered with more bytes
+            // than it carried, so it is not a Reflect.
+            if buf.len() < REFLECT_LEN {
+                return None;
+            }
+            let txid: [u8; 8] = rest.get(..8)?.try_into().ok()?;
+            Some(Message::Reflect {
+                txid,
+                change: *rest.get(8)?,
+            })
+        }
+        t if t == Tag::Reflected as u8 => {
+            let txid: [u8; 8] = rest.get(..8)?.try_into().ok()?;
+            let applied = *rest.get(8)?;
+            let (observed, used) = take_addr(rest.get(9..)?)?;
+            let after = rest.get(9 + used..)?;
+            let port = u16::from_be_bytes(after.get(..2)?.try_into().ok()?);
+            let other_ip = match after.get(2)? {
+                0 => None,
+                _ => Some(take_addr(after.get(2..)?)?.0.ip()),
+            };
+            Some(Message::Reflected {
+                txid,
+                applied,
+                observed,
+                other_port: (port != 0).then_some(port),
+                other_ip,
+            })
         }
         _ => None,
     }
@@ -656,6 +749,88 @@ mod tests {
             None,
             "truncated datagram must be rejected"
         );
+    }
+
+    #[test]
+    fn reflect_roundtrips_at_its_fixed_length() {
+        let msg = Message::Reflect {
+            txid: [7u8; 8],
+            change: CHANGE_IP | CHANGE_PORT,
+        };
+        let mut buf = Vec::new();
+        encode(&msg, &mut buf);
+        assert_eq!(buf.len(), REFLECT_LEN);
+        assert_eq!(decode(&buf), Some(msg));
+    }
+
+    /// A Reflect shorter than REFLECT_LEN would let a spoofed source get a
+    /// reply larger than what was sent: refused.
+    #[test]
+    fn a_short_reflect_is_refused() {
+        let mut buf = Vec::new();
+        encode(
+            &Message::Reflect {
+                txid: [1u8; 8],
+                change: 0,
+            },
+            &mut buf,
+        );
+        buf.truncate(REFLECT_LEN - 1);
+        assert_eq!(decode(&buf), None);
+        assert_eq!(decode(&buf[..10]), None);
+    }
+
+    #[test]
+    fn reflected_roundtrips_and_never_exceeds_a_reflect() {
+        let v6: SocketAddr = "[2001:db8::7]:40000".parse().unwrap();
+        let v4: SocketAddr = "198.51.100.11:443".parse().unwrap();
+        for msg in [
+            Message::Reflected {
+                txid: [9u8; 8],
+                applied: CHANGE_PORT,
+                observed: v4,
+                other_port: Some(3479),
+                other_ip: Some("198.51.100.2".parse().unwrap()),
+            },
+            Message::Reflected {
+                txid: [9u8; 8],
+                applied: 0,
+                observed: v4,
+                other_port: None,
+                other_ip: None,
+            },
+            Message::Reflected {
+                txid: [3u8; 8],
+                applied: CHANGE_IP | CHANGE_PORT,
+                observed: v6,
+                other_port: Some(1),
+                other_ip: Some("2001:db8::2".parse().unwrap()),
+            },
+        ] {
+            let mut buf = Vec::new();
+            encode(&msg, &mut buf);
+            assert!(buf.len() <= REFLECTED_MAX_LEN, "{} bytes", buf.len());
+            assert_eq!(decode(&buf), Some(msg));
+        }
+        const { assert!(REFLECTED_MAX_LEN < REFLECT_LEN) };
+    }
+
+    #[test]
+    fn reflected_truncations_are_refused() {
+        let mut buf = Vec::new();
+        encode(
+            &Message::Reflected {
+                txid: [9u8; 8],
+                applied: 0,
+                observed: "198.51.100.11:443".parse().unwrap(),
+                other_port: Some(3479),
+                other_ip: Some("198.51.100.2".parse().unwrap()),
+            },
+            &mut buf,
+        );
+        for cut in 1..buf.len() {
+            assert_eq!(decode(&buf[..cut]), None, "cut at {cut}");
+        }
     }
 
     #[test]

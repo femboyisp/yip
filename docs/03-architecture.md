@@ -126,7 +126,7 @@ The `yip` codebase is organized into modular Rust crates with strict interface b
 | [`crates/yip-membership`](../crates/yip-membership) | Cryptographic identity certificates, RootSets, epidemic anti-entropy gossip, and TAI64N replay freshness. | `#![forbid(unsafe_code)]` |
 | [`crates/yip-device`](../crates/yip-device) | Multi-queue Linux TUN/TAP device provisioning, ioctl allocation, MTU negotiation. | Encapsulated |
 | [`crates/yip-io`](../crates/yip-io) | Vectorized `recvmmsg`/`sendmmsg`, GSO batching, `io_uring` multishot driver, AF_XDP/eBPF kernel bypass, lock-free SPSC rings. | Quarantined / Audited |
-| [`crates/yip-rendezvous`](../crates/yip-rendezvous) | NAT discovery, reflexive candidate harvesting, symmetric NAT port prediction, DERP relay fallback. | `#![forbid(unsafe_code)]` |
+| [`crates/yip-rendezvous`](../crates/yip-rendezvous) | NAT discovery and RFC 4787 classification probes, reflexive candidate harvesting, blind relay fallback. | `#![forbid(unsafe_code)]` |
 | [`crates/yip-obf`](../crates/yip-obf) | Steganographic framing, SipHash-CTR masking, DAITA length quantization, and stochastic cover bursts. | `#![forbid(unsafe_code)]` |
 | [`crates/yip-utls`](../crates/yip-utls) | TLS 1.3 Chrome ClientHello mimicry, ML-KEM-768 hybrid KEX, and REALITY active-probe camouflage. | `#![forbid(unsafe_code)]` |
 | [`bin/yipd`](../bin/yipd) | Core routing daemon, CLI management, configuration parsing, multi-core worker thread sharding. | Application |
@@ -252,8 +252,8 @@ Epoch N+1:                             [==== Active (TX + RX) =================>
 ### Topology Orchestration & Blind Relay Signaling
 
 When peers cannot achieve direct point-to-point UDP connectivity due to asymmetric or carrier-grade NATs (CGNAT), the control plane handles path migration automatically:
-- **STUN & Port Prediction**: Probes external mapping via rendezvous servers to detect port-preservation or sequential port allocations.
-- **Blind DERP Relaying**: If direct hole punching fails, traffic falls back to an authenticated, end-to-end encrypted relay server ([`crates/yip-rendezvous`](../crates/yip-rendezvous)). Relays forward opaque encrypted datagrams without possessing decryption keys.
+- **NAT classification & port prediction**: yipd probes its primary UDP relay (and the relay's second port and address, `--nat-alt-port`/`--nat-alt-ip`) to classify its NAT's RFC 4787 mapping and filtering (`yipctl nat`). A node behind a symmetric NAT with a constant port step publishes its observed mappings in its signed registration record; a cone peer that filters by port opens its own NAT toward the next 16 predicted ports, at most 20 datagrams a second. Two symmetric NATs go to the relay at once. See [NAT classification](02-configuration.md#nat-classification-and-port-prediction).
+- **Blind relaying**: If direct hole punching fails, traffic falls back to an authenticated, end-to-end encrypted relay server ([`crates/yip-rendezvous`](../crates/yip-rendezvous)). Relays forward opaque encrypted datagrams without possessing decryption keys.
 - **Dynamic Roaming**: When a mobile peer switches network paths (e.g., Wi-Fi to cellular), the data plane validates the peer's authenticating tag and automatically updates the remote endpoint mapping without renegotiating the Noise session.
 
 ### Relay Assignment, Moves & Roots Trust (`yip-ctrl`)

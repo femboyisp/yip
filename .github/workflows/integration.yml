@@ -657,6 +657,28 @@ jobs:
             exit 1
           fi
 
+      - name: Run the NAT classification and port prediction money test under sudo (poll driver)
+        # run-netns-nat-types.sh (#568): two members behind nftables NAT
+        # routers (full cone, address-restricted, port-restricted, sequential
+        # and random symmetric) and a relay with a second port and address.
+        # Asserts each NAT's classification in `yipctl nat --json`, a direct
+        # path between a predictable symmetric NAT and a port-restricted cone
+        # (relay-forwarded=0, every one of NAT_RUNS runs, the count printed),
+        # the relay without prediction, and "relay" (never DERP) in
+        # `yipctl peers` for an unpredictable symmetric NAT.
+        run: |
+          sudo env NAT_RUNS=3 bash bin/yipd/tests/run-netns-nat-types.sh \
+            "$(pwd)/target/release/yipd" "$(pwd)/target/debug/yip-rendezvous" \
+            "$(pwd)/target/debug/yip-ca" | tee /tmp/nat-types.log
+          if grep -q "^SKIP run-netns-nat-types" /tmp/nat-types.log; then
+            echo "::error::NAT types money test skipped — nftables is installed above"
+            exit 1
+          fi
+          if grep -q "\[FAIL\]" /tmp/nat-types.log || ! grep -q "\[PASS\] all NAT runs" /tmp/nat-types.log; then
+            echo "::error::NAT types money test failed"
+            exit 1
+          fi
+
       - name: Run the hardening.41 cert-revocation money test under sudo (poll driver)
         # run-netns-cert-revocation.sh: proves the #41 fix -- a revoked
         # (cert-expired) mesh member loses its session within a bounded

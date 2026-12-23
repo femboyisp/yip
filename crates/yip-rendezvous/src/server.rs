@@ -174,6 +174,18 @@ pub struct RendezvousServer {
     limits: Limits,
     /// Live registrations per scope (`None` = unsigned), for the quotas.
     counts: HashMap<Option<[u8; 16]>, usize>,
+    /// The other port and IP address `Reflect` may be answered from (#568).
+    nat_caps: NatCaps,
+}
+
+/// The addresses besides its main one that a server answers NAT
+/// classification probes ([`Message::Reflect`]) from (#568).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct NatCaps {
+    /// A second UDP port on the main address (`--nat-alt-port`).
+    pub alt_port: Option<u16>,
+    /// A second local IP address (`--nat-alt-ip`).
+    pub alt_ip: Option<IpAddr>,
 }
 
 impl RendezvousServer {
@@ -194,6 +206,7 @@ impl RendezvousServer {
             allow_unsigned: false,
             limits: Limits::default(),
             counts: HashMap::new(),
+            nat_caps: NatCaps::default(),
         }
     }
 
@@ -621,6 +634,57 @@ impl RendezvousServer {
     /// window and sequence freshness window — the two are intentionally distinct
     /// clocks and must not be conflated (a monotonic clock has no relation to
     /// wall-clock UNIX timestamps).
+    /// Set the other port and IP address [`reflect`](Self::reflect) may
+    /// answer from.
+    pub fn set_nat_caps(&mut self, caps: NatCaps) {
+        self.nat_caps = caps;
+    }
+
+    /// The other port and IP address this server answers `Reflect` from.
+    pub fn nat_caps(&self) -> NatCaps {
+        self.nat_caps
+    }
+
+    /// Answer a [`Message::Reflect`] from `src` (#568): the address it came
+    /// from, and which of the asked-for changes the reply is sent with. The
+    /// reply goes to `src` only and is shorter than the request; a source
+    /// over its rate limit gets nothing. `local` is the address the request
+    /// arrived at and `on_alt_port` whether it came in on the other port: a
+    /// change is applied only toward the other address, so a reply never
+    /// claims to come from where the request went. Stateless otherwise: it
+    /// neither registers nor touches a registration.
+    pub fn reflect(
+        &mut self,
+        src: SocketAddr,
+        local: Option<IpAddr>,
+        on_alt_port: bool,
+        txid: [u8; 8],
+        change: u8,
+        now_ms: u64,
+    ) -> Option<Message> {
+        if !self.rate_ok(src, now_ms) {
+            return None;
+        }
+        let caps = self.nat_caps;
+        let mut applied = 0;
+        if change & crate::proto::CHANGE_PORT != 0 && caps.alt_port.is_some() && !on_alt_port {
+            applied |= crate::proto::CHANGE_PORT;
+        }
+        if change & crate::proto::CHANGE_IP != 0
+            && caps.alt_ip.is_some_and(|ip| local != Some(ip))
+            && local.is_some()
+        {
+            applied |= crate::proto::CHANGE_IP;
+        }
+        Some(Message::Reflected {
+            txid,
+            applied,
+            observed: src,
+            other_port: caps.alt_port,
+            other_ip: caps.alt_ip,
+        })
+    }
+
     pub fn handle(
         &mut self,
         src: SocketAddr,
@@ -751,8 +815,12 @@ impl RendezvousServer {
                     _ => Vec::new(), // dst unknown: drop
                 }
             }
+            // Answered by `reflect`, which needs to know the socket the
+            // datagram arrived on.
+            Message::Reflect { .. } => Vec::new(),
             // Server never receives these (they are server->client); ignore.
-            Message::PeerInfo { .. }
+            Message::Reflected { .. }
+            | Message::PeerInfo { .. }
             | Message::NotFound { .. }
             | Message::PunchHint { .. }
             | Message::RelayDeliver { .. } => Vec::new(),
@@ -763,6 +831,117 @@ impl RendezvousServer {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    mod reflect {
+        use super::super::*;
+        use crate::proto::{CHANGE_IP, CHANGE_PORT};
+
+        fn caps() -> NatCaps {
+            NatCaps {
+                alt_port: Some(3479),
+                alt_ip: Some("198.51.100.2".parse().unwrap()),
+            }
+        }
+
+        fn answer(s: &mut RendezvousServer, local: &str, alt: bool, change: u8) -> Message {
+            s.reflect(
+                "203.0.113.7:40000".parse().unwrap(),
+                Some(local.parse().unwrap()),
+                alt,
+                [5u8; 8],
+                change,
+                0,
+            )
+            .expect("answered")
+        }
+
+        fn applied(m: &Message) -> u8 {
+            match m {
+                Message::Reflected { applied, .. } => *applied,
+                other => panic!("not a Reflected: {other:?}"),
+            }
+        }
+
+        #[test]
+        fn reflect_reports_the_source_and_the_servers_other_addresses() {
+            let mut s = RendezvousServer::new_unsigned(0);
+            s.set_nat_caps(caps());
+            let m = answer(&mut s, "198.51.100.1", false, 0);
+            assert_eq!(
+                m,
+                Message::Reflected {
+                    txid: [5u8; 8],
+                    applied: 0,
+                    observed: "203.0.113.7:40000".parse().unwrap(),
+                    other_port: Some(3479),
+                    other_ip: Some("198.51.100.2".parse().unwrap()),
+                }
+            );
+            assert_eq!(s.registrations_in(None), 0, "a probe never registers");
+        }
+
+        #[test]
+        fn changes_are_applied_only_toward_an_address_the_server_has() {
+            let mut s = RendezvousServer::new_unsigned(0);
+            assert_eq!(
+                applied(&answer(
+                    &mut s,
+                    "198.51.100.1",
+                    false,
+                    CHANGE_IP | CHANGE_PORT
+                )),
+                0
+            );
+            s.set_nat_caps(caps());
+            let both = CHANGE_IP | CHANGE_PORT;
+            assert_eq!(applied(&answer(&mut s, "198.51.100.1", false, both)), both);
+            // Arrived on the other port / at the other IP: that change has
+            // nowhere else to go.
+            assert_eq!(
+                applied(&answer(&mut s, "198.51.100.1", true, both)),
+                CHANGE_IP
+            );
+            assert_eq!(
+                applied(&answer(&mut s, "198.51.100.2", false, both)),
+                CHANGE_PORT
+            );
+            s.set_nat_caps(NatCaps {
+                alt_port: Some(3479),
+                alt_ip: None,
+            });
+            assert_eq!(
+                applied(&answer(&mut s, "198.51.100.1", false, both)),
+                CHANGE_PORT
+            );
+        }
+
+        #[test]
+        fn reflect_is_rate_limited_per_source() {
+            let mut s = RendezvousServer::new_unsigned(0);
+            let src: SocketAddr = "203.0.113.7:40000".parse().unwrap();
+            for _ in 0..MAX_MSGS_PER_WINDOW {
+                assert!(s.reflect(src, None, false, [0; 8], 0, 0).is_some());
+            }
+            assert!(s.reflect(src, None, false, [0; 8], 0, 0).is_none());
+            assert!(s
+                .reflect(src, None, false, [0; 8], 0, RATE_WINDOW_MS)
+                .is_some());
+        }
+
+        /// Through `handle`, a Reflect gets no answer: only the UDP front,
+        /// which knows the socket, answers it.
+        #[test]
+        fn handle_does_not_answer_reflect() {
+            let mut s = RendezvousServer::new_unsigned(0);
+            s.set_nat_caps(caps());
+            let src: SocketAddr = "203.0.113.7:40000".parse().unwrap();
+            let msg = Message::Reflect {
+                txid: [1; 8],
+                change: 0,
+            };
+            assert!(s.handle(src, msg, 0, 0).is_empty());
+        }
+    }
     use crate::proto::{node_id, Message};
     use ed25519_dalek::{Signer, SigningKey};
     use getrandom::SysRng;

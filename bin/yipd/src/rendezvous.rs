@@ -33,6 +33,9 @@ pub enum RdvEvent {
     Relayed { src: NodeId, payload: Vec<u8> },
     /// The looked-up peer is not registered.
     NotFound { node: NodeId },
+    /// The answer to a NAT probe (#568): a [`Message::Reflected`], for
+    /// [`crate::nat::NatProber::on_reflected`].
+    Reflected(Box<Message>),
     /// Not a message we act on.
     Ignored,
 }
@@ -120,6 +123,7 @@ impl Rendezvous for ConfiguredServerRendezvous {
             },
             Some(Message::RelayDeliver { src, payload }) => RdvEvent::Relayed { src, payload },
             Some(Message::NotFound { node }) => RdvEvent::NotFound { node },
+            Some(m @ Message::Reflected { .. }) => RdvEvent::Reflected(Box::new(m)),
             _ => RdvEvent::Ignored,
         }
     }
@@ -354,6 +358,16 @@ mod tests {
             matches!(r.parse(&buf), RdvEvent::Relayed { src, payload } if src == n && payload == vec![1, 2])
         );
         assert!(matches!(r.parse(&[0xFF]), RdvEvent::Ignored));
+        buf.clear();
+        let reflected = Message::Reflected {
+            txid: [1; 8],
+            applied: 0,
+            observed: a,
+            other_port: None,
+            other_ip: None,
+        };
+        encode(&reflected, &mut buf);
+        assert_eq!(r.parse(&buf), RdvEvent::Reflected(Box::new(reflected)));
     }
 
     #[test]

@@ -49,6 +49,9 @@ pub struct PathState {
     committed: bool,
     looked_up: bool,
     relay_only: bool,
+    /// The punch window was extended this round (#568: a peer opens its
+    /// NAT toward predicted ports).
+    extended: bool,
 }
 
 impl PathState {
@@ -69,6 +72,7 @@ impl PathState {
             committed: false,
             looked_up: false,
             relay_only: false,
+            extended: false,
         }
     }
 
@@ -181,6 +185,32 @@ impl PathState {
         }
     }
 
+    /// Restart the punch window once per round, when NAT port prediction
+    /// starts toward this peer late in it (#568). Only in the punch stage,
+    /// and never twice in a round, so it cannot hold off the relay.
+    pub fn extend_punch(&mut self, now_ms: u64) -> bool {
+        if self.stage != PathStage::Punching || self.committed || self.extended {
+            return false;
+        }
+        self.extended = true;
+        self.stage_started_ms = now_ms;
+        true
+    }
+
+    /// Give up punching for the relay now (#568: both ends behind
+    /// symmetric NATs, which no punch gets through). Only from the direct or
+    /// punch stage, with a rendezvous.
+    pub fn skip_to_relay(&mut self, now_ms: u64) -> bool {
+        if self.committed
+            || !self.has_rendezvous
+            || !matches!(self.stage, PathStage::Direct | PathStage::Punching)
+        {
+            return false;
+        }
+        self.enter(PathStage::Relaying, now_ms);
+        true
+    }
+
     pub fn committed(&mut self, _kind: PathKind) {
         self.committed = true;
     }
@@ -189,6 +219,7 @@ impl PathState {
         self.committed = false;
         self.candidate = None;
         self.looked_up = false;
+        self.extended = false;
         self.stage = if self.direct.is_some() {
             PathStage::Direct
         } else if self.has_rendezvous {
@@ -281,6 +312,37 @@ mod tests {
             );
             assert_eq!(p.stage(), PathStage::Relaying);
         }
+    }
+
+    #[test]
+    fn the_punch_window_is_extended_once_per_round() {
+        let mut p = PathState::new(false, true, 0);
+        p.on_peer_candidate(a("198.51.100.7:41000"), 0);
+        assert!(p.extend_punch(4_000));
+        assert!(!p.extend_punch(8_000), "once per round");
+        assert!(matches!(
+            p.advance(4_000 + PUNCH_MS - 1),
+            PathAction::Probe(_)
+        ));
+        assert!(matches!(p.advance(4_000 + PUNCH_MS), PathAction::Relay));
+        assert!(!p.extend_punch(10_000), "not from the relay stage");
+        p.reset(20_000);
+        p.on_peer_candidate(a("198.51.100.7:41000"), 20_000);
+        assert!(p.extend_punch(21_000), "a new round may extend again");
+    }
+
+    #[test]
+    fn skip_to_relay_only_before_a_path_is_committed() {
+        let mut p = PathState::new(true, true, 0);
+        p.on_direct_addr(a("10.0.0.2:51820"));
+        assert!(p.skip_to_relay(10));
+        assert_eq!(p.stage(), PathStage::Relaying);
+        assert!(matches!(p.advance(11), PathAction::Relay));
+        let mut p = PathState::new(false, false, 0);
+        assert!(!p.skip_to_relay(0), "no rendezvous, no relay");
+        let mut p = PathState::new(false, true, 0);
+        p.committed(PathKind::Punched);
+        assert!(!p.skip_to_relay(0));
     }
 
     #[test]

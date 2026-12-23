@@ -108,6 +108,7 @@ mod cert_renewal;
 pub(crate) use cert_renewal::{save_cert, write_private_atomic};
 mod gossip;
 mod handshake;
+mod nat;
 mod obf;
 mod rekey;
 mod relay;
@@ -520,6 +521,9 @@ pub struct PeerManager {
     /// relay clients, so they forward relay replies to shard 0 and wrap
     /// relayed egress).
     rdv_server_addrs: Vec<SocketAddr>,
+    /// NAT classification against the primary relay, and port prediction
+    /// toward peers behind symmetric NATs (#568).
+    nat: nat::NatState,
     /// The relay slot delivering the `Relayed` datagram being handled; the
     /// relayed handlers credit it (`note_relayed_ok`) once the payload opens.
     relay_rx_pending: Option<usize>,
@@ -969,6 +973,7 @@ impl PeerManager {
             lookup_cursor: 0,
             lookup_refused_at: None,
             rdv_server_addrs: rendezvous.iter().map(|r| r.server_addr()).collect(),
+            nat: nat::NatState::default(),
             relay_rx_pending: None,
             relay_carrying: 0,
             relay_pass_ms: None,
@@ -1441,7 +1446,7 @@ impl PeerManager {
         // large multi-peer meshes cannot trigger unbounded O(N_peers) work.
         const MAX_ROAM_PEEK_KEYS: u32 = 64;
 
-        if self.rdv_server_addrs.contains(&src) {
+        if self.rdv_server_addrs.contains(&src) || self.is_nat_probe_src(src) {
             return true;
         }
         if self.obf_key.is_none() {
@@ -1472,7 +1477,7 @@ impl PeerManager {
         if shard_id == 0 {
             return ShardUdpOutcome::Local(self.on_udp(src, dg, now_ms));
         }
-        if self.rdv_server_addrs.contains(&src) {
+        if self.rdv_server_addrs.contains(&src) || self.is_nat_probe_src(src) {
             return ShardUdpOutcome::ForwardToShard0;
         }
         if self.obf_key.is_none() {
@@ -1609,12 +1614,13 @@ impl PeerManager {
                     p.path_kind,
                     Some(PathKind::Direct) | Some(PathKind::Punched)
                 ) || (p.endpoint.is_some() && !p.relay);
-                let next_hop = if let Some(ep) = p.endpoint {
+                // The rendezvous relay is yip's own blind relay, not DERP.
+                let next_hop = if p.relay {
+                    "relay".to_string()
+                } else if let Some(ep) = p.endpoint {
                     ep.to_string()
-                } else if p.relay {
-                    "DERP Relay".to_string()
                 } else {
-                    "P2P Direct (pending)".to_string()
+                    "pending".to_string()
                 };
                 let peer_name: String = p.pubkey[..8].iter().map(|b| format!("{b:02x}")).collect();
                 let rtt = p.rtt_ms.unwrap_or(if direct { 10 } else { 45 });
@@ -1666,9 +1672,10 @@ impl PeerManager {
                 p.path_kind,
                 Some(PathKind::Direct) | Some(PathKind::Punched)
             ) || (p.endpoint.is_some() && !p.relay);
+            // A peer with no session yet is neither direct nor relayed.
             if direct {
                 direct_peers += 1;
-            } else {
+            } else if p.relay {
                 relay_peers += 1;
             }
             let rtt = p.rtt_ms.unwrap_or(if direct { 10 } else { 45 }) as f64;
@@ -1683,7 +1690,7 @@ impl PeerManager {
                 label,
                 ip: p.addr.to_string(),
                 is_self: false,
-                is_relay: !direct,
+                is_relay: p.relay,
                 rtt_ms: rtt,
                 kem_algo: "ML-KEM-768".to_string(),
                 rx_bytes: p.rx_bytes,
@@ -3706,6 +3713,7 @@ impl PeerManager {
         self.set_traffic_defense(new_config.traffic_defense.clone());
         self.set_cover_traffic_ms(new_config.cover_traffic_ms);
         self.set_learn_address(new_config.learn_address);
+        self.set_nat_port_prediction(new_config.nat_port_prediction);
 
         // 5. Update MTU and static allowed_ips tables if configured
         if let Some(mtu) = new_config.mtu {
@@ -3885,6 +3893,7 @@ impl PeerManager {
                     fec_ratio_pct,
                     cert_status,
                     allowed_ips,
+                    path: Some(Self::path_label(p).to_string()),
                 }
             })
             .collect()
@@ -4299,7 +4308,8 @@ impl PeerManager {
         // unwrap it before handing the plaintext `yip_rendezvous::Message`
         // bytes to `on_rdv`, then wrap only the peer-directed egress it
         // yields. Wrong key / wrong ptype ⇒ drop (fail-closed), never a panic.
-        if self.rdv_server_addrs.contains(&src) {
+        let nat_src = self.is_nat_probe_src(src);
+        if nat_src || self.rdv_server_addrs.contains(&src) {
             let Some(key) = self.obf_key else {
                 return DispatchOut::None;
             };
@@ -4307,6 +4317,10 @@ impl PeerManager {
                 return DispatchOut::None;
             };
             if ptype != yip_obf::RDV_TYPE {
+                return DispatchOut::None;
+            }
+            if nat_src {
+                self.on_nat_datagram(src, &body);
                 return DispatchOut::None;
             }
             let (tun, tun_batch, udp) = own_dispatch(self.on_rdv(src, &body, now_ms));
@@ -4427,6 +4441,11 @@ impl PeerManager {
         // rendezvous is configured (pure-2a: no server-addr check at all).
         if self.relays.slot_of(src).is_some() {
             return self.on_rdv(src, dg, now_ms);
+        }
+        // The relay's other addresses send NAT probe answers only (#568).
+        if self.is_nat_probe_src(src) {
+            self.on_nat_datagram(src, dg);
+            return DispatchOut::None;
         }
         if self.worker_refuses_handshake(dg[0]) {
             return DispatchOut::None;
@@ -4820,16 +4839,7 @@ impl PeerManager {
             // the server can verify authenticity instead of trusting an
             // unauthenticated `counter` (#37 Task 5). Non-mesh keeps the
             // legacy `Register`.
-            let wall_ms = now_wall_clock_ms();
-            self.reg_seq = self.reg_seq.max(wall_ms).saturating_add(1);
-            let signed = self
-                .membership
-                .as_ref()
-                .map(|m| m.sign_registration(self.reg_seq));
-            if let Some(dg) = self.relays.get(i).and_then(|r| r.register(node, signed)) {
-                self.tick_egress.push(dg);
-            }
-            self.relays.registered(i, now_ms);
+            self.register_with(i, now_ms);
         }
         // TLS/REALITY relay-dial nodes send no `Lookup` (the relay only
         // relays), so they have no liveness signal: their one relay stays up.
@@ -5035,6 +5045,8 @@ impl PeerManager {
         if !self.relays.is_empty() {
             self.tick_relays(now_ms);
         }
+        // ── NAT classification and port prediction (#568) ─────────────────
+        self.tick_nat(now_ms);
 
         for i in 0..self.peers.len() {
             // ── proactive escalation of an in-flight direct/punch handshake ──
