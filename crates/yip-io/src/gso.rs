@@ -136,8 +136,8 @@ const UDP_SEGMENT_CMSG_LEN: usize = unsafe { libc::CMSG_LEN(UDP_SEGMENT_PAYLOAD_
 ///
 /// Its length is `CMSG_SPACE(size_of::<u16>())`, computed at compile time, and
 /// its alignment is asserted below to suit `cmsghdr`, so no runtime size or
-/// alignment check exists at the send sites. Shared by the poll and io_uring
-/// GSO send paths.
+/// alignment check exists at the send sites. Shared by the poll, io_uring and
+/// `BatchUdpSocket` GSO send paths.
 #[repr(C, align(8))]
 pub(crate) struct UdpSegmentCmsg([u8; UDP_SEGMENT_CMSG_SPACE]);
 
@@ -203,14 +203,6 @@ mod tests {
         // SAFETY: msghdr is plain-old-data; all-zero is a valid value.
         let mut msg: libc::msghdr = unsafe { std::mem::zeroed() };
         control.attach(&mut msg, (libc::SOL_UDP, libc::UDP_SEGMENT), 1234);
-        assert_eq!(
-            msg.msg_control,
-            control.0.as_mut_ptr().cast::<libc::c_void>()
-        );
-        assert_eq!(
-            msg.msg_controllen as usize,
-            std::mem::size_of_val(&control.0)
-        );
         // SAFETY: msg's control fields describe `control`, a valid cmsg buffer.
         let cmsg = unsafe { libc::CMSG_FIRSTHDR(&raw const msg) };
         assert!(!cmsg.is_null());
@@ -228,6 +220,14 @@ mod tests {
         assert_eq!(seg, 1234);
         // SAFETY: `cmsg` is a valid header in `msg`'s control buffer.
         assert!(unsafe { libc::CMSG_NXTHDR(&raw const msg, cmsg) }.is_null());
+        // Checked last, and without a reference to `control`: a new `&mut` to it
+        // (e.g. `control.0.as_mut_ptr()`) would invalidate `msg.msg_control`
+        // under Stacked Borrows before the reads above went through it.
+        assert_eq!(msg.msg_control, (&raw mut control).cast::<libc::c_void>());
+        assert_eq!(
+            msg.msg_controllen as usize,
+            std::mem::size_of::<UdpSegmentCmsg>()
+        );
     }
 
     const A: &str = "10.0.0.1:9";
