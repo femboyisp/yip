@@ -468,9 +468,7 @@ impl MetricsRegistry {
 
     /// Record looping upstream DNS entries stripped by the loop guard (#383, #375).
     pub fn record_dns_loop_prevented(&self, count: u64) {
-        if count > 0 {
-            self.dns_loop_prevented.fetch_add(count, Ordering::Relaxed);
-        }
+        self.dns_loop_prevented.fetch_add(count, Ordering::Relaxed);
     }
 
     /// Update the current active cryptographic epoch ID.
@@ -1786,6 +1784,8 @@ mod tests {
         registry.record_dns_upstream_error(DnsUpstreamErrorReason::Io);
         registry.record_dns_upstream_latency(Duration::from_millis(20));
         registry.record_dns_upstream_latency(Duration::from_millis(200));
+        // Overflow (+Inf) latency bucket so `+Inf` cumulative addition (`+=` vs `-=`) is non-zero.
+        registry.record_dns_upstream_latency(Duration::from_secs(5));
         registry.record_dns_loop_prevented(0);
         registry.record_dns_loop_prevented(3);
 
@@ -1807,9 +1807,9 @@ mod tests {
         assert!(rendered.contains("# TYPE yip_dns_upstream_latency_seconds histogram\n"));
         assert!(rendered.contains("yip_dns_upstream_latency_seconds_bucket{le=\"0.025\"} 1\n"));
         assert!(rendered.contains("yip_dns_upstream_latency_seconds_bucket{le=\"0.25\"} 2\n"));
-        assert!(rendered.contains("yip_dns_upstream_latency_seconds_bucket{le=\"+Inf\"} 2\n"));
-        assert!(rendered.contains("yip_dns_upstream_latency_seconds_sum 0.220000\n"));
-        assert!(rendered.contains("yip_dns_upstream_latency_seconds_count 2\n"));
+        assert!(rendered.contains("yip_dns_upstream_latency_seconds_bucket{le=\"+Inf\"} 3\n"));
+        assert!(rendered.contains("yip_dns_upstream_latency_seconds_sum 5.220000\n"));
+        assert!(rendered.contains("yip_dns_upstream_latency_seconds_count 3\n"));
         assert!(rendered.contains("# TYPE yip_dns_loop_prevented_total counter\n"));
         assert!(rendered.contains("yip_dns_loop_prevented_total 3\n"));
     }

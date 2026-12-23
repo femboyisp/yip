@@ -1436,4 +1436,46 @@ device=yip0
             std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST)
         );
     }
+
+    #[test]
+    fn start_dns_if_enabled_respects_effective_flag() {
+        let base = "\
+local_private=0101010101010101010101010101010101010101010101010101010101010101
+local_public=0202020202020202020202020202020202020202020202020202020202020202
+peer_public=0303030303030303030303030303030303030303030303030303030303030303
+peer_endpoint=127.0.0.1:51820
+listen=127.0.0.1:0
+device=yip0
+";
+        let cfg_off = Config::parse(&format!("{base}dns=off\n")).expect("valid cfg");
+        let mut pm_off = PeerManager::new(
+            cfg_off.local_private,
+            cfg_off.local_public,
+            &[],
+            TunnelMode::L3Tun,
+            None,
+            None,
+            false,
+        );
+        start_dns_if_enabled(&mut pm_off, &cfg_off);
+        assert!(pm_off.dns_handle().is_none());
+
+        let cfg_on = Config::parse(&format!(
+            "{base}dns=on\ndns_listen=127.0.0.1:0\ndns_mode=none\n"
+        ))
+        .expect("valid cfg");
+        let mut pm_on = PeerManager::new(
+            cfg_on.local_private,
+            cfg_on.local_public,
+            &[],
+            TunnelMode::L3Tun,
+            None,
+            None,
+            false,
+        );
+        start_dns_if_enabled(&mut pm_on, &cfg_on);
+        let handle = pm_on.dns_handle().expect("dns handle should be started");
+        assert!(handle.actual_listen_addr().is_some());
+        handle.shutdown();
+    }
 }

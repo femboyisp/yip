@@ -9514,3 +9514,125 @@ fn reload_flags_dns_enabled_and_dns_listen_changes_as_restart_required() {
     assert!(r1.restart_required.contains(&"dns"), "{r1:?}");
     assert!(r1.restart_required.contains(&"dns_listen"), "{r1:?}");
 }
+
+#[test]
+fn peer_manager_dns_handle_exit_routes_sync_and_reload_mode() {
+    use crate::config::{DnsMode, IpCidr};
+    use crate::dns::{DnsHandle, DnsSnapshot};
+    use yip_dns::split::{RuleOrigin, SplitDnsRule, SplitDnsTable};
+
+    let local = generate_keypair();
+    let peer1 = generate_keypair();
+    let mut pm = PeerManager::new(
+        local.private,
+        local.public,
+        &[],
+        TunnelMode::L3Tun,
+        None,
+        None,
+        false,
+    );
+
+    assert!(pm.dns_handle().is_none());
+    assert!(!pm.has_active_exit_route());
+    assert!(!pm.exit_dns_warned);
+
+    // Syncing without an exit route must NOT set `exit_dns_warned`.
+    pm.sync_dns_snapshot();
+    assert!(!pm.exit_dns_warned);
+
+    // Non-default routes (prefix != 0) must NOT count as exit routes.
+    pm.static_allowed_v4.insert(
+        peer1.public,
+        vec![(std::net::Ipv4Addr::new(10, 0, 0, 0), 8)],
+    );
+    pm.static_allowed_v6.insert(
+        peer1.public,
+        vec![("fd00:1::".parse::<Ipv6Addr>().unwrap(), 64)],
+    );
+    assert!(!pm.has_active_exit_route());
+
+    // IPv4 default exit route (`0.0.0.0/0`) alone triggers `has_active_exit_route`.
+    pm.static_allowed_v4
+        .insert(peer1.public, vec![(std::net::Ipv4Addr::UNSPECIFIED, 0)]);
+    assert!(pm.has_active_exit_route());
+
+    // IPv6 default exit route (`::/0`) alone triggers `has_active_exit_route`.
+    pm.static_allowed_v4.clear();
+    pm.static_allowed_v6
+        .insert(peer1.public, vec![(Ipv6Addr::UNSPECIFIED, 0)]);
+    assert!(pm.has_active_exit_route());
+
+    // With exit route active and `dns_mode != None`, `sync_dns_snapshot` must NOT warn.
+    pm.dns_mode = DnsMode::ResolvConf;
+    pm.sync_dns_snapshot();
+    assert!(!pm.exit_dns_warned);
+
+    // With exit route active and `dns_mode == None`, `sync_dns_snapshot` sets `exit_dns_warned`.
+    pm.dns_mode = DnsMode::None;
+    pm.sync_dns_snapshot();
+    assert!(pm.exit_dns_warned);
+
+    // `set_dns` attaches the handle and pushes local split-DNS rules into the live snapshot.
+    let initial = DnsSnapshot {
+        names: pm.name_table(),
+        mesh_domain: "yip.internal".to_owned(),
+        mesh_ipv4_cidr: None,
+        split: SplitDnsTable::default(),
+        fallback_upstreams: Vec::new(),
+        own_overlay_ipv6: pm.local_addr(),
+        allow_cidrs: Vec::new(),
+        listen_addr: "127.0.0.1:0".parse().unwrap(),
+    };
+    let handle = std::sync::Arc::new(DnsHandle::start(initial, DnsMode::None, "yip0"));
+    let local_rules = vec![SplitDnsRule {
+        domain: "corp.example".to_owned(),
+        upstreams: vec!["1.1.1.1:53".parse().unwrap()],
+        origin: RuleOrigin::Local,
+    }];
+    pm.set_dns(
+        std::sync::Arc::clone(&handle),
+        local_rules,
+        DnsMode::None,
+        vec![IpCidr::V4(std::net::Ipv4Addr::new(10, 0, 0, 0), 8)],
+        Some("127.0.0.1:0".parse().unwrap()),
+    );
+    assert!(pm.dns_handle().is_some());
+    assert_eq!(handle.snapshot().split.rules().len(), 1);
+    assert_eq!(handle.snapshot().split.rules()[0].domain, "corp.example");
+
+    // `reload_config`: changing `dns_mode` from None -> ResolvConf updates `pm.dns_mode`
+    // and clears `exit_dns_warned`; changing ResolvConf -> None updates `pm.dns_mode`
+    // while keeping `exit_dns_warned` set if already warned.
+    let tmp_path = std::env::temp_dir().join(format!(
+        "yip-reload-dns-mode-{}-{}.conf",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let base = format!(
+        "local_private={}\nlocal_public={}\ndevice=yip0\nlisten=127.0.0.1:{}\n\
+         [peer]\npublic_key={}\nendpoint=198.51.100.1:51820\n",
+        crate::config::hex_encode(&local.private),
+        crate::config::hex_encode(&local.public),
+        pm.listen_port,
+        crate::config::hex_encode(&peer1.public),
+    );
+
+    pm.exit_dns_warned = true;
+    std::fs::write(&tmp_path, format!("{base}dns_mode=resolv-conf\n")).unwrap();
+    pm.reload_config(Some(tmp_path.to_str().unwrap())).unwrap();
+    assert_eq!(pm.dns_mode, DnsMode::ResolvConf);
+    assert!(!pm.exit_dns_warned);
+
+    pm.exit_dns_warned = true;
+    std::fs::write(&tmp_path, format!("{base}dns_mode=none\n")).unwrap();
+    pm.reload_config(Some(tmp_path.to_str().unwrap())).unwrap();
+    let _ = std::fs::remove_file(&tmp_path);
+    assert_eq!(pm.dns_mode, DnsMode::None);
+    assert!(pm.exit_dns_warned);
+
+    handle.shutdown();
+}

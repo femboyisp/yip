@@ -377,9 +377,9 @@ async fn exchange_tcp(
     upstream: SocketAddr,
     timeout: Duration,
 ) -> Result<Vec<u8>, UpstreamExchangeError> {
-    if outbound.len() > u16::MAX as usize {
+    let Ok(outbound_len) = u16::try_from(outbound.len()) else {
         return Err(UpstreamExchangeError::Io);
-    }
+    };
     let deadline = tokio::time::Instant::now() + timeout;
 
     let rem = deadline.saturating_duration_since(tokio::time::Instant::now());
@@ -389,7 +389,7 @@ async fn exchange_tcp(
         .map_err(|_| UpstreamExchangeError::Io)?;
 
     let mut frame = Vec::with_capacity(2 + outbound.len());
-    frame.extend_from_slice(&(outbound.len() as u16).to_be_bytes());
+    frame.extend_from_slice(&outbound_len.to_be_bytes());
     frame.extend_from_slice(outbound);
 
     let rem = deadline.saturating_duration_since(tokio::time::Instant::now());
@@ -457,12 +457,13 @@ mod tests {
 
         cache.record_failure("a.test".into(), 1, up1, t0);
         assert!(!cache.is_empty());
-        cache.record_failure("b.test".into(), 1, up2, t0 + Duration::from_secs(2));
-        // At t0 + 5s, a.test is expired exactly at `now == exp` (must be pruned, not kept).
+        cache.record_failure("b.test".into(), 1, up2, t0);
+        // At t0 + 5s, BOTH a.test and b.test expire at `now == exp`: `retain` must prune both
+        // so only c.test remains (len == 1, distinguishing `retain` from single-entry eviction).
         cache.record_failure("c.test".into(), 1, up3, t0 + Duration::from_secs(5));
-        assert_eq!(cache.len(), 2);
+        assert_eq!(cache.len(), 1);
         assert!(!cache.is_failed("a.test", 1, up1, t0 + Duration::from_secs(5)));
-        assert!(cache.is_failed("b.test", 1, up2, t0 + Duration::from_secs(5)));
+        assert!(!cache.is_failed("b.test", 1, up2, t0 + Duration::from_secs(5)));
         assert!(cache.is_failed("c.test", 1, up3, t0 + Duration::from_secs(5)));
     }
 
@@ -528,9 +529,10 @@ mod tests {
             wrong[0..2].copy_from_slice(&txid.wrapping_add(1).to_be_bytes());
             wrong[2] |= 0x80;
             let _ = mock_udp.send_to(&wrong, src).await;
-            // 4) Valid response with matching TXID -> accepted.
+            // 4) Valid response with matching TXID -> accepted (distinct RA=1 marker in byte 3).
             let mut good = buf[..n].to_vec();
             good[2] |= 0x80;
+            good[3] = 0x80;
             let _ = mock_udp.send_to(&good, src).await;
         });
 
@@ -539,9 +541,73 @@ mod tests {
             .await
             .expect("should accept 4th valid response");
         assert_eq!(u16::from_be_bytes([reply[0], reply[1]]), 0x1234);
+        assert_ne!(reply[2] & 0x80, 0, "must have rejected QR=0 packet");
+        assert_eq!(reply[3], 0x80, "must have rejected wrong-TXID packet");
         udp_task.await.unwrap();
 
-        // TCP exchange rejects QR=0 / wrong TXID.
+        // Exact 12-byte query + exact 12-byte UDP reply (kills `<` -> `<=` / `==` on DNS_HEADER_LEN).
+        let exact12_udp = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let exact12_addr = exact12_udp.local_addr().unwrap();
+        let exact12_task = tokio::spawn(async move {
+            let mut buf = [0u8; 64];
+            let (n, src) = exact12_udp.recv_from(&mut buf).await.unwrap();
+            assert_eq!(n, DNS_HEADER_LEN);
+            let mut resp = [0u8; DNS_HEADER_LEN];
+            resp[0..2].copy_from_slice(&buf[0..2]);
+            resp[2] = 0x81; // QR=1, RD=1
+            resp[3] = 0x80; // RA=1, NOERROR
+            let _ = exact12_udp.send_to(&resp, src).await;
+        });
+        let reply12 = fwd
+            .forward_query(&raw[..DNS_HEADER_LEN], &q, &[exact12_addr], false)
+            .await
+            .expect("12-byte query and 12-byte reply must succeed");
+        assert_eq!(reply12.len(), DNS_HEADER_LEN);
+        exact12_task.await.unwrap();
+
+        // Upstream returning RA=1 | SERVFAIL (0x82) must be detected via `& 0x0F` (kills `|` and `^`).
+        let sf_udp = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let sf_addr = sf_udp.local_addr().unwrap();
+        let sf_task = tokio::spawn(async move {
+            let mut buf = [0u8; 512];
+            let (n, src) = sf_udp.recv_from(&mut buf).await.unwrap();
+            let mut resp = buf[..n].to_vec();
+            resp[2] |= 0x80;
+            resp[3] = 0x80 | RCODE_SERVFAIL;
+            let _ = sf_udp.send_to(&resp, src).await;
+        });
+        assert_eq!(
+            fwd.forward_query(&raw, &q, &[sf_addr], false)
+                .await
+                .unwrap_err(),
+            ForwardError::UpstreamFailed
+        );
+        sf_task.await.unwrap();
+
+        // TCP exchange succeeds with small delay (kills `now + timeout` -> `now - timeout`)
+        // and rejects QR=0 / wrong TXID.
+        let mock_tcp_ok = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let tcp_ok_addr = mock_tcp_ok.local_addr().unwrap();
+        let tcp_ok_task = tokio::spawn(async move {
+            let (mut s, _) = mock_tcp_ok.accept().await.unwrap();
+            let mut lbuf = [0u8; 2];
+            s.read_exact(&mut lbuf).await.unwrap();
+            let len = u16::from_be_bytes(lbuf) as usize;
+            let mut body = vec![0u8; len];
+            s.read_exact(&mut body).await.unwrap();
+            tokio::time::sleep(Duration::from_millis(15)).await;
+            body[2] |= 0x80;
+            let mut out = Vec::with_capacity(2 + body.len());
+            out.extend_from_slice(&(body.len() as u16).to_be_bytes());
+            out.extend_from_slice(&body);
+            let _ = s.write_all(&out).await;
+        });
+        let ok_tcp = exchange_tcp(&raw, 0x1234, tcp_ok_addr, Duration::from_millis(500))
+            .await
+            .expect("valid delayed TCP exchange should succeed");
+        assert_eq!(u16::from_be_bytes([ok_tcp[0], ok_tcp[1]]), 0x1234);
+        tcp_ok_task.await.unwrap();
+
         let mock_tcp = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let tcp_addr = mock_tcp.local_addr().unwrap();
         let tcp_task = tokio::spawn(async move {
