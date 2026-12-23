@@ -49,6 +49,9 @@ pub struct PathState {
     committed: bool,
     looked_up: bool,
     relay_only: bool,
+    /// Never leave Direct (#565): a QUIC/TLS peer is reached only at its
+    /// endpoint, so raw punch and relay traffic never carry it.
+    direct_only: bool,
 }
 
 impl PathState {
@@ -69,7 +72,22 @@ impl PathState {
             committed: false,
             looked_up: false,
             relay_only: false,
+            direct_only: false,
         }
+    }
+
+    /// Pin this path to Direct (`true`), or let it escalate again (#565).
+    pub fn set_direct_only(&mut self, on: bool, now_ms: u64) {
+        self.direct_only = on;
+        if on {
+            self.candidate = None;
+            self.enter(PathStage::Direct, now_ms);
+        }
+    }
+
+    /// Whether this path is pinned to Direct ([`PathState::set_direct_only`]).
+    pub fn is_direct_only(&self) -> bool {
+        self.direct_only
     }
 
     /// A path that goes straight to Relay and never attempts Direct/UDP-punch —
@@ -117,6 +135,9 @@ impl PathState {
     }
 
     pub fn on_peer_candidate(&mut self, addr: SocketAddr, now_ms: u64) {
+        if self.direct_only {
+            return;
+        }
         // A reflexive addr arrived (from PeerInfo or a PunchHint): enter/refresh
         // the punch stage targeting it.
         self.candidate = Some(addr);
@@ -141,6 +162,16 @@ impl PathState {
             return PathAction::Idle;
         }
         let elapsed = now_ms.saturating_sub(self.stage_started_ms);
+        if self.direct_only {
+            // Keep probing the endpoint, one Direct window after another.
+            let Some(addr) = self.direct else {
+                return PathAction::Failed;
+            };
+            if elapsed >= DIRECT_MS {
+                self.enter(PathStage::Direct, now_ms);
+            }
+            return PathAction::Probe(addr);
+        }
         match self.stage {
             PathStage::Direct => {
                 if let Some(addr) = self.direct {
@@ -189,7 +220,7 @@ impl PathState {
         self.committed = false;
         self.candidate = None;
         self.looked_up = false;
-        self.stage = if self.direct.is_some() {
+        self.stage = if self.direct_only || self.direct.is_some() {
             PathStage::Direct
         } else if self.has_rendezvous {
             PathStage::Punching

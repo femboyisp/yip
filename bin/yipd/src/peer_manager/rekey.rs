@@ -539,16 +539,17 @@ impl PeerManager {
         // `hp_key`) is intentionally left untouched here — see the doc
         // comment on `handle_rekey_resp`.
         let conn_tag = conn_tag_from_keys(&established.auth_key, &established.hp_key);
+        let (sym_size, sym_pinned) = self.dp_symbol(idx);
         let mut dp = Box::new(DataPlane::new(
             established,
             conn_tag,
             self.mode,
             peer_addr,
             self.obf_key.is_some(),
-            self.data_symbol_size,
+            sym_size,
         ));
         dp.set_clock_offset(self.fresh_clock_offset());
-        if self.data_symbol_pinned {
+        if sym_pinned {
             dp.pin_symbol_size();
         }
         if self.num_shards > 1 {
@@ -701,16 +702,17 @@ impl PeerManager {
         self.peers[idx].rtt_ms = Some(now_ms.saturating_sub(rk.last_sent_ms) as u32);
 
         let conn_tag = conn_tag_from_keys(&established.auth_key, &established.hp_key);
+        let (sym_size, sym_pinned) = self.dp_symbol(idx);
         let mut dp = Box::new(DataPlane::new(
             established,
             conn_tag,
             self.mode,
             peer_addr,
             self.obf_key.is_some(),
-            self.data_symbol_size,
+            sym_size,
         ));
         dp.set_clock_offset(self.fresh_clock_offset());
-        if self.data_symbol_pinned {
+        if sym_pinned {
             dp.pin_symbol_size();
         }
         if self.num_shards > 1 {

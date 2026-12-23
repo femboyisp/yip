@@ -1360,22 +1360,25 @@ pub fn dispatch_cmd(
                 kem: None,
                 pq_public_key: parsed_pq_pk,
             };
-            if let Some(tr) = transport {
-                match pm.add_peer_with_transport(cfg, Some(tr)) {
-                    Ok(()) => ControlResponse::Ack {
-                        ok: true,
-                        message: "peer added".into(),
+            // #565: a real transport, refused before the peer is added when
+            // this node can't run it.
+            let transport = match transport
+                .as_deref()
+                .map(crate::config::TransportMode::parse)
+                .transpose()
+            {
+                Ok(t) => t,
+                Err(e) => return ControlResponse::err(e),
+            };
+            match pm.add_peer_with_transport(cfg, transport) {
+                Ok(()) => ControlResponse::Ack {
+                    ok: true,
+                    message: match transport {
+                        Some(t) => format!("peer added on {}", t.as_str()),
+                        None => "peer added".into(),
                     },
-                    Err(e) => ControlResponse::err(e),
-                }
-            } else {
-                match pm.add_peer(cfg) {
-                    Ok(()) => ControlResponse::Ack {
-                        ok: true,
-                        message: "peer added".into(),
-                    },
-                    Err(e) => ControlResponse::err(e),
-                }
+                },
+                Err(e) => ControlResponse::err(e),
             }
         }
         ControlCmd::RemovePeer { public_key } => {
@@ -1415,10 +1418,14 @@ pub fn dispatch_cmd(
                     }
                 }
             };
-            pm.set_peer_transport(&pk, transport);
-            ControlResponse::Ack {
-                ok: true,
-                message: "peer transport updated".into(),
+            // #565: really move the peer, or say why not.
+            let t = match crate::config::TransportMode::parse(&transport) {
+                Ok(t) => t,
+                Err(e) => return ControlResponse::err(e),
+            };
+            match pm.set_peer_transport(&pk, t) {
+                Ok(message) => ControlResponse::Ack { ok: true, message },
+                Err(e) => ControlResponse::err(e),
             }
         }
         ControlCmd::CertStatus => {
@@ -1584,6 +1591,15 @@ pub fn dispatch_cmd(
                 current.jitter_max_ms = j;
             }
 
+            // #559/#565: DAITA is raw-UDP only, per peer as node-wide.
+            let turns_on = current.preset != yip_obf::TrafficDefensePreset::Off
+                || current.daita_profile != yip_obf::DaitaProfile::Off;
+            if turns_on && pm.any_costume_peer() {
+                return ControlResponse::err(
+                    "traffic defense (DAITA) is mutually exclusive with transport=quic|tls, \
+                     and a peer uses one; move it to udp first",
+                );
+            }
             let summary = format!(
                 "preset={}, buckets={:?}, cover_interval={:?}, burst_max={}, jitter={}ms",
                 defense_preset_name(current.preset),
@@ -4743,14 +4759,21 @@ mod tests {
         assert_eq!(peers.len(), 2);
         assert_eq!(peers[1].alias.as_deref(), Some("office-relay"));
 
-        // Set transport using alias instead of hex key
+        // Set transport using alias instead of hex key (#565): a real
+        // transport, on a node that hosts carriers, and the status says
+        // what the path is (no session over QUIC yet), not a label.
+        pm.enable_test_carriers();
         let set_tr_cmd = ControlCmd::SetTransport {
             public_key: "office-relay".into(),
-            transport: "TLS Over Proxy".into(),
+            transport: "quic".into(),
         };
         let resp = dispatch_cmd(&mut pm, set_tr_cmd, "yip0", start);
-        assert!(matches!(resp, ControlResponse::Ack { .. }));
-        assert_eq!(pm.peer_stats()[1].transport, "TLS Over Proxy");
+        assert!(matches!(resp, ControlResponse::Ack { .. }), "{resp:?}");
+        assert_eq!(pm.peer_stats()[1].transport, "None");
+        assert_eq!(
+            pm.get_active_config().peers[1].transport.as_deref(),
+            Some("quic")
+        );
 
         // Remove peer using alias instead of hex key
         let rm_cmd = ControlCmd::RemovePeer {
@@ -5011,12 +5034,28 @@ mod tests {
             ControlResponse::Err { .. }
         ));
 
-        // AddPeer with explicit transport
+        // AddPeer with a free-form transport label (#565): refused, and the
+        // peer is not added.
         let pk3 = "03".repeat(32);
-        let ok_add = ControlCmd::AddPeer {
+        let label_add = ControlCmd::AddPeer {
             public_key: pk3.clone(),
             endpoint: Some("127.0.0.1:51820".into()),
             transport: Some("Holepunched UDP".into()),
+            alias: Some("peer3".into()),
+            pq_public_key: None,
+        };
+        assert!(matches!(
+            dispatch_cmd(&mut pm, label_add, "yip0", start),
+            ControlResponse::Err { .. }
+        ));
+        assert_eq!(pm.peer_stats().len(), 1);
+
+        // AddPeer with a real transport, on a node that hosts carriers.
+        pm.enable_test_carriers();
+        let ok_add = ControlCmd::AddPeer {
+            public_key: pk3.clone(),
+            endpoint: Some("127.0.0.1:51820".into()),
+            transport: Some("udp".into()),
             alias: Some("peer3".into()),
             pq_public_key: None,
         };
@@ -5024,7 +5063,7 @@ mod tests {
             dispatch_cmd(&mut pm, ok_add, "yip0", start),
             ControlResponse::Ack {
                 ok: true,
-                message: "peer added".into()
+                message: "peer added on udp".into()
             }
         );
 
@@ -5060,23 +5099,33 @@ mod tests {
         // SetTransport with bad hex
         let bad_set = ControlCmd::SetTransport {
             public_key: "invalid".into(),
-            transport: "TLS (REALITY)".into(),
+            transport: "tls".into(),
         };
         assert!(matches!(
             dispatch_cmd(&mut pm, bad_set, "yip0", start),
             ControlResponse::Err { .. }
         ));
 
-        // SetTransport valid
-        let ok_set = ControlCmd::SetTransport {
+        // SetTransport with a label that is no transport
+        let label_set = ControlCmd::SetTransport {
             public_key: pk3.clone(),
             transport: "TLS (REALITY)".into(),
+        };
+        assert!(matches!(
+            dispatch_cmd(&mut pm, label_set, "yip0", start),
+            ControlResponse::Err { .. }
+        ));
+
+        // SetTransport valid: the TLS listener comes up on demand.
+        let ok_set = ControlCmd::SetTransport {
+            public_key: pk3.clone(),
+            transport: "tls".into(),
         };
         assert_eq!(
             dispatch_cmd(&mut pm, ok_set, "yip0", start),
             ControlResponse::Ack {
                 ok: true,
-                message: "peer transport updated".into()
+                message: "peer moved to tls; rehandshaking".into()
             }
         );
 
@@ -5228,6 +5277,15 @@ mod tests {
 
         let running = Arc::new(AtomicBool::new(true));
         let running_clone = running.clone();
+        // Stops the server thread even when an assert below fails, so a
+        // failure is a failure and not a thread polling forever.
+        struct StopOnDrop(Arc<AtomicBool>);
+        impl Drop for StopOnDrop {
+            fn drop(&mut self) {
+                self.0.store(false, Ordering::Relaxed);
+            }
+        }
+        let _stop = StopOnDrop(running.clone());
         let srv = std::thread::spawn(move || {
             let mut pm = crate::peer_manager::testutil::test_peer_manager();
             let start = Instant::now();
@@ -5263,7 +5321,7 @@ mod tests {
             path,
             &"04".repeat(32),
             Some("1.2.3.4:51820"),
-            Some("TLS"),
+            Some("udp"),
             Some("peer4")
         )
         .is_ok());

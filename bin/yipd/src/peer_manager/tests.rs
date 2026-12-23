@@ -7,24 +7,30 @@ use yip_crypto::{generate_keypair, Handshake};
 
 #[test]
 fn test_peer_manager_transport_helpers() {
+    // #560/#565: a transport is a real one, not a label, and status shows
+    // the path's. A peer added on udp shows "Direct UDP"; a free-form label
+    // is no transport.
     let mut pm = test_peer_manager();
+    pm.enable_test_carriers();
     let cfg = peer_cfg(42, "10.0.0.42:51820");
-    pm.add_peer_with_transport(cfg.clone(), Some("Holepunched UDP".into()))
+    pm.add_peer_with_transport(cfg.clone(), Some(crate::config::TransportMode::RawUdp))
         .unwrap();
     let stats = pm.peer_stats();
     let found = stats
         .iter()
         .find(|s| s.public_key == cfg.public_key)
         .unwrap();
-    assert_eq!(found.transport, "Holepunched UDP");
+    assert_eq!(found.transport, "Direct UDP");
+    assert!(crate::config::TransportMode::parse("TLS (REALITY)").is_err());
 
-    pm.set_peer_transport(&cfg.public_key, "TLS (REALITY)".into());
+    pm.set_peer_transport(&cfg.public_key, crate::config::TransportMode::Tls)
+        .unwrap();
     let stats2 = pm.peer_stats();
     let found2 = stats2
         .iter()
         .find(|s| s.public_key == cfg.public_key)
         .unwrap();
-    assert_eq!(found2.transport, "TLS (REALITY)");
+    assert_eq!(found2.transport, "None", "no session over TLS yet");
     assert_eq!(
         found2.cert_status, "static key",
         "no membership directory: no certificate to show"

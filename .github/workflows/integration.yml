@@ -345,7 +345,7 @@ jobs:
             echo "::error::pipeline_on_carries_a_tunnel skipped — runner is not root"
             exit 1
           fi
-          for t in quic_tunnel_ping quic_ping_under_loss tls_tunnel_ping; do
+          for t in quic_tunnel_ping quic_ping_under_loss tls_tunnel_ping per_peer_transport_switch; do
             LOG="/tmp/netns-quic-$t.log"
             echo "running $t with default driver (PollDriver; mimicry pumps ignore YIP_USE_URING)"
             sudo -E "$BIN" "$t" --exact --nocapture --test-threads=1 2>&1 | tee "$LOG"

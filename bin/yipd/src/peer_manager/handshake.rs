@@ -443,16 +443,17 @@ impl PeerManager {
                 }
                 let conn_tag = conn_tag_from_keys(&established.auth_key, &established.hp_key);
                 let sess_obf = self.session_obf_key_for(&established.hp_key);
+                let (sym_size, sym_pinned) = self.dp_symbol(idx);
                 let mut dp = Box::new(DataPlane::new(
                     established,
                     conn_tag,
                     self.mode,
                     src,
                     self.obf_key.is_some(),
-                    self.data_symbol_size,
+                    sym_size,
                 ));
                 dp.set_clock_offset(self.fresh_clock_offset());
-                if self.data_symbol_pinned {
+                if sym_pinned {
                     dp.pin_symbol_size();
                 }
                 if self.num_shards > 1 {
@@ -481,6 +482,7 @@ impl PeerManager {
                 let kind = Self::kind_for_stage(self.peers[idx].path.stage());
                 self.peers[idx].path.committed(kind);
                 self.peers[idx].path_kind = Some(kind);
+                self.peers[idx].path_transport = Some(self.ingress_carrier);
                 // A non-relayed init completed: this is a direct/punched
                 // session. Clear any stale `relay` flag left by an earlier
                 // escalation whose relayed attempt this direct/punch completion
@@ -562,16 +564,17 @@ impl PeerManager {
                 let sess_obf = self.session_obf_key_for(&established.hp_key);
                 // `idx` was matched above via `p.endpoint == Some(src)`, so `src`
                 // is exactly this peer's endpoint.
+                let (sym_size, sym_pinned) = self.dp_symbol(idx);
                 let mut dp = Box::new(DataPlane::new(
                     established,
                     conn_tag,
                     self.mode,
                     src,
                     self.obf_key.is_some(),
-                    self.data_symbol_size,
+                    sym_size,
                 ));
                 dp.set_clock_offset(self.fresh_clock_offset());
-                if self.data_symbol_pinned {
+                if sym_pinned {
                     dp.pin_symbol_size();
                 }
                 if self.num_shards > 1 {
@@ -599,6 +602,7 @@ impl PeerManager {
                 let kind = Self::kind_for_stage(self.peers[idx].path.stage());
                 self.peers[idx].path.committed(kind);
                 self.peers[idx].path_kind = Some(kind);
+                self.peers[idx].path_transport = Some(self.ingress_carrier);
                 // Non-relayed resp completed a direct/punched session: clear any
                 // stale `relay` flag from a raced escalation (see the mirror in
                 // `handle_handshake_init`).

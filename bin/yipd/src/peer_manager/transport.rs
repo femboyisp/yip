@@ -1,0 +1,362 @@
+//! Per-peer transports (#565): which transport each peer's traffic rides,
+//! switching it live, and the glue between [`PeerManager`]'s `Dispatch` and
+//! the QUIC/TLS [`Carriers`].
+//!
+//! A peer's transport is its own `transport=` (config `[peer]` block, `yipctl
+//! peer add --transport`, `yipctl peer set-transport`), or the node-wide one.
+//! Raw-UDP peers are untouched by all of this; a QUIC or TLS peer's egress is
+//! moved onto its carrier, and what the carriers receive enters
+//! [`PeerManager::on_udp`] exactly like a raw datagram from the peer's
+//! endpoint.
+
+use std::net::SocketAddr;
+use std::time::Instant;
+
+use yip_io::poll::{DispatchOut, EgressDatagram};
+
+use super::{PeerManager, PeerSessionState};
+use crate::carrier::{Carriers, Inbound, QUIC_PEER_SYMBOL_SIZE};
+use crate::config::TransportMode;
+
+/// Why a node without carriers can't switch a peer's transport.
+pub(crate) mod no_carriers {
+    /// The default, for the sharded and AF_XDP loops (and any loop that
+    /// never says).
+    pub(crate) const DEFAULT: &str =
+        "this node can't switch a peer's transport: per-peer transports run on the \
+         single-shard poll driver (not with shards > 1 or AF_XDP); put transport= in \
+         the peer's [peer] block and restart";
+    /// `rendezvous=tls://` or `reality://`.
+    pub(crate) const RELAY_ONLY: &str =
+        "this node can't switch a peer's transport: rendezvous=tls:// and reality:// \
+         relay every peer";
+    /// A node-wide `transport=quic|tls`, run by `run_quic`/`run_tls`.
+    pub(crate) const NODE_WIDE: &str =
+        "this node can't switch a peer's transport: it runs a node-wide \
+         transport=quic|tls; per-peer transports need transport=udp (the default)";
+    /// The io_uring driver.
+    pub(crate) const URING: &str =
+        "this node can't switch a peer's transport: the io_uring driver does not \
+         host per-peer transports; put transport= in the peer's [peer] block and restart";
+    /// `pipeline = on`.
+    pub(crate) const PIPELINE: &str =
+        "this node can't switch a peer's transport: pipeline = on does not host \
+         per-peer transports; put transport= in the peer's [peer] block and restart";
+}
+
+impl PeerManager {
+    /// The node-wide `transport=`: the transport of every datagram when there
+    /// are no carriers (`run_quic`/`run_tls` set it to theirs), so status
+    /// shows the real one.
+    pub fn set_node_transport(&mut self, t: TransportMode) {
+        self.node_transport = t;
+        if self.carriers.is_none() {
+            self.ingress_carrier = t;
+        }
+    }
+
+    /// Host per-peer QUIC/TLS carriers (the single-shard poll driver only).
+    pub(crate) fn enable_carriers(&mut self, carriers: Carriers) {
+        self.carriers = Some(Box::new(carriers));
+        self.ingress_carrier = TransportMode::RawUdp;
+    }
+
+    /// Carriers bound to an ephemeral loopback port, for unit tests.
+    #[cfg(test)]
+    pub(crate) fn enable_test_carriers(&mut self) {
+        let carriers = Carriers::new(
+            self.local_pub,
+            "127.0.0.1:0".parse().expect("loopback"),
+            crate::config::DEFAULT_TLS_SNI,
+        )
+        .expect("carriers");
+        self.enable_carriers(carriers);
+    }
+
+    /// Say why this node can't switch transports, for the refusal.
+    pub(crate) fn set_carriers_refusal(&mut self, why: &'static str) {
+        self.carriers_refusal = why;
+    }
+
+    /// The transport peer `idx`'s traffic rides.
+    pub(crate) fn peer_transport_at(&self, idx: usize) -> TransportMode {
+        self.peers[idx].transport.unwrap_or(self.node_transport)
+    }
+
+    /// Whether any peer rides QUIC or TLS.
+    pub(crate) fn any_costume_peer(&self) -> bool {
+        (0..self.peers.len()).any(|i| self.peer_transport_at(i).is_costume())
+    }
+
+    /// Whether traffic defense (DAITA, padding, cover) is on.
+    pub(crate) fn traffic_defense_on(&self) -> bool {
+        self.traffic_defense.preset != yip_obf::TrafficDefensePreset::Off
+            || self.traffic_defense.daita_profile != yip_obf::DaitaProfile::Off
+    }
+
+    /// Why peer `idx` can't ride `t` on this node, if it can't.
+    pub(crate) fn transport_refusal(&self, idx: usize, t: TransportMode) -> Option<String> {
+        if self.carriers.is_none() {
+            return Some(self.carriers_refusal.to_owned());
+        }
+        crate::config::peer_transport_refusal(
+            t,
+            self.obf_key.is_some(),
+            self.cover_traffic_ms.is_some(),
+            self.traffic_defense_on(),
+            self.peers[idx].endpoint.is_some(),
+        )
+    }
+
+    /// Move peer `pubkey` onto transport `t` (`yipctl peer set-transport`).
+    /// Its old carrier is torn down and its session rehandshaken over the new
+    /// one. An unknown peer, or a transport this node can't run for it, is an
+    /// error and changes nothing.
+    pub fn set_peer_transport(
+        &mut self,
+        pubkey: &[u8; 32],
+        t: TransportMode,
+    ) -> Result<String, String> {
+        let Some(idx) = self.index_of_pubkey(pubkey) else {
+            return Err("unknown peer".into());
+        };
+        if self.peer_transport_at(idx) == t {
+            return Ok(format!("peer already uses {}", t.as_str()));
+        }
+        let now_ms = self.last_tick_ms;
+        self.apply_peer_transport(idx, t, now_ms)?;
+        Ok(format!("peer moved to {}; rehandshaking", t.as_str()))
+    }
+
+    /// [`PeerManager::set_peer_transport`] for peer `idx`, already known to
+    /// differ from its transport now.
+    pub(crate) fn apply_peer_transport(
+        &mut self,
+        idx: usize,
+        t: TransportMode,
+        now_ms: u64,
+    ) -> Result<(), String> {
+        if let Some(why) = self.transport_refusal(idx, t) {
+            return Err(why);
+        }
+        let carriers = self
+            .carriers
+            .as_mut()
+            .expect("refused above without carriers");
+        if t == TransportMode::Tls {
+            carriers.ensure_tls_listener()?;
+        }
+        let pubkey = self.peers[idx].pubkey;
+        let endpoint = self.peers[idx].endpoint;
+        carriers.set_route(pubkey, endpoint, t, Instant::now());
+        self.peers[idx].transport = Some(t);
+        self.peers[idx].path.set_direct_only(t.is_costume(), now_ms);
+        self.peers[idx].relay = false;
+        // The old session's `DataPlane` keeps its symbol size for life, and
+        // its path is the old carrier: start over on the new one.
+        if !matches!(self.peers[idx].state, PeerSessionState::Idle) {
+            self.drop_session(idx, now_ms);
+        }
+        if let Some(ep) = endpoint {
+            if let Some(dgs) = self.begin_handshake(idx, ep, false, now_ms) {
+                self.carrier_pending.extend(dgs);
+            }
+        }
+        self.peer_stats_dirty = true;
+        Ok(())
+    }
+
+    /// Carry peer `idx` per its transport from the start (config `[peer]`
+    /// `transport=`): no session exists yet, so nothing to rehandshake.
+    pub(crate) fn init_peer_transport(
+        &mut self,
+        idx: usize,
+        t: TransportMode,
+    ) -> Result<(), String> {
+        if t == self.peer_transport_at(idx) && self.peers[idx].transport.is_some() {
+            return Ok(());
+        }
+        if let Some(why) = self.transport_refusal(idx, t) {
+            return Err(why);
+        }
+        let carriers = self
+            .carriers
+            .as_mut()
+            .expect("refused above without carriers");
+        if t == TransportMode::Tls {
+            carriers.ensure_tls_listener()?;
+        }
+        let pubkey = self.peers[idx].pubkey;
+        let endpoint = self.peers[idx].endpoint;
+        carriers.set_route(pubkey, endpoint, t, Instant::now());
+        self.peers[idx].transport = Some(t);
+        self.peers[idx].path.set_direct_only(t.is_costume(), 0);
+        Ok(())
+    }
+
+    /// Re-point a costume peer's carrier at its endpoint after a reload
+    /// changed it.
+    pub(crate) fn refresh_peer_route(&mut self, idx: usize) {
+        let t = self.peer_transport_at(idx);
+        let pubkey = self.peers[idx].pubkey;
+        let endpoint = self.peers[idx].endpoint;
+        if let Some(c) = self.carriers.as_mut() {
+            c.set_route(pubkey, endpoint, t, Instant::now());
+        }
+    }
+
+    /// The FEC symbol size of a new session with peer `idx`, and whether it
+    /// keeps it for life. A QUIC peer's is QUIC's, pinned, as `run_quic`
+    /// pins it; every other peer gets the node's.
+    pub(super) fn dp_symbol(&self, idx: usize) -> (u16, bool) {
+        if self.carriers.is_some() && self.peer_transport_at(idx) == TransportMode::Quic {
+            (QUIC_PEER_SYMBOL_SIZE, true)
+        } else {
+            (self.data_symbol_size, self.data_symbol_pinned)
+        }
+    }
+
+    /// Whether peer `idx`'s sessions run the MTU checks: not over QUIC,
+    /// whose MTU is fixed and sized for its symbols.
+    pub(super) fn mtu_checks_for(&self, idx: usize) -> bool {
+        self.blackhole_check
+            && !(self.carriers.is_some() && self.peer_transport_at(idx) == TransportMode::Quic)
+    }
+
+    // ── Dispatch glue ──────────────────────────────────────────────────────
+
+    /// Whether the carriers have anything to do; when not, `Dispatch` runs
+    /// the raw path exactly as without them.
+    pub(super) fn carriers_engaged(&self) -> bool {
+        self.carriers.as_ref().is_some_and(|c| c.engaged())
+    }
+
+    /// `Dispatch::on_udp` while carriers are engaged: QUIC datagrams go to
+    /// quinn, the rest to the raw path, and the egress either produces is
+    /// moved onto its carrier. Decoded inner packets are returned as one
+    /// batch (copied, so the egress can be post-processed).
+    ///
+    /// Carrier output (QUIC packets) is addressed to the costume peer's
+    /// endpoint too, so it joins `out` only after the yip egress has been
+    /// taken: it must never be wrapped again.
+    pub(super) fn carried_on_udp(
+        &mut self,
+        src: SocketAddr,
+        dg: &[u8],
+        now_ms: u64,
+        out: &mut Vec<EgressDatagram>,
+    ) -> DispatchOut<'_> {
+        let start = out.len();
+        let mut tun = std::mem::take(&mut self.carried_tun);
+        tun.clear();
+        let mut wire = std::mem::take(&mut self.carrier_wire);
+        let now = Instant::now();
+        let took = self
+            .carriers
+            .as_mut()
+            .is_some_and(|c| c.ingest_udp(now, src, dg, &mut wire));
+        if took {
+            self.deliver_carrier_inbound(now_ms, out, &mut tun);
+        } else {
+            if self
+                .carriers
+                .as_ref()
+                .is_some_and(|c| c.kind_to(src).is_some())
+            {
+                self.raw_from_costume += 1;
+            }
+            self.ingress_carrier = TransportMode::RawUdp;
+            let disp = self.on_udp(src, dg, now_ms);
+            collect_out(disp, &mut tun, out);
+        }
+        self.carrier_egress(now, out, start);
+        out.append(&mut wire);
+        self.carrier_wire = wire;
+        self.carrier_timeout_hint_ms = self.carrier_timeout_ms();
+        self.carried_tun = tun;
+        if self.carried_tun.is_empty() {
+            DispatchOut::None
+        } else {
+            DispatchOut::TunBatch(&self.carried_tun)
+        }
+    }
+
+    /// Feed what the carriers received to the inner protocol; decoded inner
+    /// packets go to `tun`, yip egress to `out` (not yet on its carriers).
+    fn deliver_carrier_inbound(
+        &mut self,
+        now_ms: u64,
+        out: &mut Vec<EgressDatagram>,
+        tun: &mut Vec<Vec<u8>>,
+    ) {
+        let mut inbound: Vec<Inbound> = Vec::new();
+        if let Some(c) = self.carriers.as_mut() {
+            c.take_inbound(&mut inbound);
+        }
+        for d in inbound {
+            self.ingress_carrier = d.via;
+            let disp = self.on_udp(d.src, &d.bytes, now_ms);
+            collect_out(disp, tun, out);
+        }
+        self.ingress_carrier = TransportMode::RawUdp;
+    }
+
+    /// Move the yip egress in `out[start..]` for costume peers onto their
+    /// carriers. `out[start..]` must hold no carrier output.
+    pub(super) fn carrier_egress(
+        &mut self,
+        now: Instant,
+        out: &mut Vec<EgressDatagram>,
+        start: usize,
+    ) {
+        if let Some(c) = self.carriers.as_mut() {
+            c.take_egress(now, out, start);
+        }
+    }
+
+    /// The carriers' share of `Dispatch::tick` and `Dispatch::on_aux`:
+    /// egress left by a transport switch, timers, dials, accepts and reads,
+    /// and whatever arrived. Call it after the caller's own yip egress is on
+    /// its carriers.
+    pub(super) fn carrier_poll(&mut self, now_ms: u64, out: &mut Vec<EgressDatagram>) {
+        let now = Instant::now();
+        let start = out.len();
+        out.append(&mut self.carrier_pending);
+        let mut wire = std::mem::take(&mut self.carrier_wire);
+        if let Some(c) = self.carriers.as_mut() {
+            c.poll(now, &mut wire);
+        }
+        let mut tun = std::mem::take(&mut self.carrier_tun);
+        self.deliver_carrier_inbound(now_ms, out, &mut tun);
+        self.carrier_tun = tun;
+        self.carrier_egress(now, out, start);
+        out.append(&mut wire);
+        self.carrier_wire = wire;
+        self.carrier_timeout_hint_ms = self.carrier_timeout_ms();
+    }
+
+    /// The carriers' next timer, for `Dispatch::next_timeout_ms`.
+    fn carrier_timeout_ms(&mut self) -> Option<u64> {
+        self.carriers
+            .as_mut()
+            .and_then(|c| c.next_timeout_ms(Instant::now()))
+    }
+}
+
+/// Copy an `on_udp` outcome: inner packets to `tun`, datagrams to `out`.
+fn collect_out(disp: DispatchOut<'_>, tun: &mut Vec<Vec<u8>>, out: &mut Vec<EgressDatagram>) {
+    match disp {
+        DispatchOut::None => {}
+        DispatchOut::Tun(inner) => tun.push(inner.to_vec()),
+        DispatchOut::Udp(pkts) => out.extend(pkts.iter().cloned()),
+        DispatchOut::Both(inner, pkts) => {
+            tun.push(inner.to_vec());
+            out.extend(pkts.iter().cloned());
+        }
+        DispatchOut::TunBatch(batch) => tun.extend(batch.iter().cloned()),
+        DispatchOut::TunBatchThenUdp(batch, pkts) => {
+            tun.extend(batch.iter().cloned());
+            out.extend(pkts.iter().cloned());
+        }
+    }
+}

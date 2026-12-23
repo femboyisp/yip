@@ -68,7 +68,9 @@ pub(crate) const IPV6_WIRE_OVERHEAD: usize = 40 + 8 + RAW_UDP_PAYLOAD_OVERHEAD;
 /// through it (obfuscation, rendezvous/relay/hole punching, mesh membership)
 /// stay on today's loop.
 fn pipeline_unsupported_reason(config: &Config) -> Option<&'static str> {
-    if config.obf_psk.is_some() {
+    if config.has_costume_peers() {
+        Some("a per-peer transport=quic|tls")
+    } else if config.obf_psk.is_some() {
         Some("obf_psk")
     } else if config.rendezvous.is_some() {
         Some("rendezvous")
@@ -101,7 +103,30 @@ fn note_pipeline_unsupported(config: &Config, reason: &str, fallback: &str) {
 fn should_use_sharded(config: &Config, is_relay_tls_or_reality: bool) -> bool {
     config.transport == crate::config::TransportMode::RawUdp
         && !is_relay_tls_or_reality
+        && !config.has_costume_peers()
         && (config.xdp || config.shards > 1)
+}
+
+/// Why this node can't host per-peer carriers (#565), if it can't: they run
+/// on the single-shard poll driver, beside the raw path.
+fn carriers_unavailable(
+    config: &Config,
+    relay_only: bool,
+    use_uring: bool,
+    use_pipeline: bool,
+) -> Option<&'static str> {
+    use crate::peer_manager::no_carriers as why;
+    if relay_only {
+        Some(why::RELAY_ONLY)
+    } else if config.transport != crate::config::TransportMode::RawUdp {
+        Some(why::NODE_WIDE)
+    } else if use_uring {
+        Some(why::URING)
+    } else if use_pipeline {
+        Some(why::PIPELINE)
+    } else {
+        None
+    }
 }
 
 fn should_use_pipeline(config: &Config, use_uring: bool) -> bool {
@@ -254,7 +279,8 @@ pub fn run(mut config: Config) -> io::Result<()> {
     }
     if config.shards > 1 {
         eprintln!(
-            "yipd: note: shards={} falls back to single-shard event loop for TLS/REALITY relay or non-raw transport",
+            "yipd: note: shards={} falls back to single-shard event loop for TLS/REALITY relay, \
+             non-raw transport or a per-peer transport=quic|tls",
             config.shards
         );
     }
@@ -414,7 +440,11 @@ pub fn run(mut config: Config) -> io::Result<()> {
         .map(|d| d.eq_ignore_ascii_case("uring"))
         .unwrap_or(false);
     let use_uring = (driver_is_uring || std::env::var_os("YIP_USE_URING").is_some())
-        && yip_io::uring::uring_available();
+        && yip_io::uring::uring_available()
+        && !config.has_costume_peers();
+    if config.has_costume_peers() && driver_is_uring {
+        eprintln!("yipd: note: driver 'uring' does not host per-peer transports; using poll");
+    }
     let want_vnet_hdr = !use_uring && config.transport != crate::config::TransportMode::Quic;
     let tun =
         TunTap::create(&config.device, device_kind, want_vnet_hdr).map_err(io::Error::other)?;
@@ -463,6 +493,7 @@ pub fn run(mut config: Config) -> io::Result<()> {
     // raw `tun_fd`; the connection role for each peer is decided by static-key
     // order inside `run_quic`. QUIC provides its own wire obfuscation, so
     // `obf_psk`/`cover_traffic_ms` are rejected alongside it at config-parse.
+    manager.set_node_transport(config.transport);
     if config.transport == crate::config::TransportMode::Quic {
         let quic_peers: Vec<([u8; 32], std::net::SocketAddr)> = config
             .peers
@@ -601,6 +632,26 @@ pub fn run(mut config: Config) -> io::Result<()> {
     // `pipeline = on` (or `auto`) swaps `run_poll` for the threaded data plane
     // (reader, writer and worker threads) on raw-UDP, single-shard epoll configs.
     let use_pipeline = should_use_pipeline(&config, use_uring);
+    // Per-peer transports (#565): the QUIC/TLS carriers ride this poll loop.
+    match carriers_unavailable(&config, relay_only, use_uring, use_pipeline) {
+        None => {
+            let carriers =
+                crate::carrier::Carriers::new(config.local_public, config.listen, &config.tls_sni)?;
+            manager.enable_carriers(carriers);
+            for (pk, &t) in &config.peer_transport {
+                let Some(idx) = manager.index_of_pubkey(pk) else {
+                    continue;
+                };
+                manager.init_peer_transport(idx, t).map_err(|e| {
+                    io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        format!("[peer] {}: {e}", crate::config::hex_encode(&pk[..4])),
+                    )
+                })?;
+            }
+        }
+        Some(why) => manager.set_carriers_refusal(why),
+    }
     if use_uring {
         note_pipeline_unsupported(&config, "io_uring", "the io_uring loop");
         yip_io::uring::run_uring(udp_fd, tun_fd, &mut manager)

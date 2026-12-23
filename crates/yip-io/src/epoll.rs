@@ -251,6 +251,14 @@ impl Epoll {
     }
 }
 
+impl std::os::fd::AsRawFd for Epoll {
+    /// The epoll instance's own fd: readable while any registered fd is, so
+    /// an outer event loop can watch a nested `Epoll` (yipd #565).
+    fn as_raw_fd(&self) -> RawFd {
+        self.epoll_fd
+    }
+}
+
 impl Drop for Epoll {
     fn drop(&mut self) {
         // SAFETY: `self.epoll_fd` is a valid fd we created in `new` and have not

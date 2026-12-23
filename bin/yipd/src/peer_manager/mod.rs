@@ -112,6 +112,8 @@ mod obf;
 mod rekey;
 mod relay;
 mod routing;
+mod transport;
+pub(crate) use transport::no_carriers;
 
 pub use cert_renewal::RENEWAL_TIMEOUT;
 
@@ -432,7 +434,11 @@ struct Peer {
     tx_packets: u64,
     rx_packets: u64,
     rtt_ms: Option<u32>,
-    transport_name: Option<String>,
+    /// This peer's own transport (#565), if it has one; else the node's.
+    transport: Option<crate::config::TransportMode>,
+    /// The transport the current session's inner handshake completed on: the
+    /// one status shows, taken from the path rather than a label.
+    path_transport: Option<crate::config::TransportMode>,
     daita_engine: Option<yip_obf::DaitaEngine>,
 }
 
@@ -653,6 +659,30 @@ pub struct PeerManager {
     /// `Records` batches. `None` (raw UDP): fragments of 1400 bytes, control
     /// frames padded to `OBF_MTU_BUDGET`, as before.
     max_egress_len: Option<usize>,
+    /// Per-peer QUIC/TLS carriers (#565), on the single-shard poll driver
+    /// only ([`PeerManager::enable_carriers`]).
+    carriers: Option<Box<crate::carrier::Carriers>>,
+    /// Why a node without carriers can't switch a peer's transport.
+    carriers_refusal: &'static str,
+    /// The node-wide `transport=`, every peer's default.
+    node_transport: crate::config::TransportMode,
+    /// The transport the datagram being handled arrived on, recorded on a
+    /// session when its handshake completes.
+    ingress_carrier: crate::config::TransportMode,
+    /// Inner packets the carriers decoded outside `on_udp`, for `drain_tun`.
+    carrier_tun: Vec<Vec<u8>>,
+    /// The batch a carried `on_udp` returns.
+    carried_tun: Vec<Vec<u8>>,
+    /// Egress a transport switch produced, sent on the next tick.
+    carrier_pending: Vec<EgressDatagram>,
+    /// When the carriers next need a poll, in ms (QUIC timers).
+    carrier_timeout_hint_ms: Option<u64>,
+    /// Scratch for carrier output (QUIC packets) held back until the yip
+    /// egress beside it is on its carriers.
+    carrier_wire: Vec<EgressDatagram>,
+    /// Raw datagrams that came from a QUIC/TLS peer's endpoint (it has not
+    /// switched yet, or something leaked).
+    pub(crate) raw_from_costume: u64,
     /// When `true`, every `PathState` (initial peers at construction, and
     /// members admitted later via `admit_member`) is created via
     /// `PathState::relay_only` instead of `PathState::new` — the
@@ -944,7 +974,8 @@ impl PeerManager {
                 tx_packets: 0,
                 rx_packets: 0,
                 rtt_ms: None,
-                transport_name: None,
+                transport: None,
+                path_transport: None,
                 daita_engine: None,
             });
         }
@@ -1013,6 +1044,16 @@ impl PeerManager {
             blackhole_check: true,
             data_symbol_pinned: false,
             max_egress_len: None,
+            carriers: None,
+            carriers_refusal: no_carriers::DEFAULT,
+            node_transport: crate::config::TransportMode::RawUdp,
+            ingress_carrier: crate::config::TransportMode::RawUdp,
+            carrier_tun: Vec::new(),
+            carried_tun: Vec::new(),
+            carrier_pending: Vec::new(),
+            carrier_timeout_hint_ms: None,
+            carrier_wire: Vec::new(),
+            raw_from_costume: 0,
             relay_only,
             rekey_interval_ms: std::env::var("YIP_REKEY_INTERVAL_MS")
                 .ok()
@@ -1213,7 +1254,8 @@ impl PeerManager {
             tx_packets: 0,
             rx_packets: 0,
             rtt_ms: None,
-            transport_name: None,
+            transport: None,
+            path_transport: None,
             daita_engine: None,
         });
         self.idle_until_ms.push(0);
@@ -1972,9 +2014,10 @@ impl PeerManager {
 
         if direct {
             let transport = peer
-                .transport_name
-                .clone()
-                .unwrap_or_else(|| "udp".to_string());
+                .path_transport
+                .unwrap_or(self.node_transport)
+                .as_str()
+                .to_string();
             let hop = crate::control::HopTrace {
                 hop_index: 1,
                 node_id: hex_id,
@@ -3240,16 +3283,17 @@ impl PeerManager {
             self.peers[idx].path.on_direct_addr(ep);
         }
 
+        let (sym_size, sym_pinned) = self.dp_symbol(idx);
         let mut dp = Box::new(DataPlane::new(
             established,
             conn_tag,
             self.mode,
             peer_ep,
             self.obf_key.is_some(),
-            self.data_symbol_size,
+            sym_size,
         ));
         dp.set_clock_offset(self.fresh_clock_offset());
-        if self.data_symbol_pinned {
+        if sym_pinned {
             dp.pin_symbol_size();
         }
         if self.num_shards > 1 {
@@ -3271,6 +3315,7 @@ impl PeerManager {
         };
         self.peers[idx].path.committed(path_kind);
         self.peers[idx].path_kind = Some(path_kind);
+        self.peers[idx].path_transport = Some(self.node_transport);
         let fec_config = self.fec_config;
         if let PeerSessionState::Established(ref mut epochs) = self.peers[idx].state {
             if confirmed {
@@ -3355,23 +3400,44 @@ impl PeerManager {
 
     /// Dynamically add a new remote peer.
     pub fn add_peer(&mut self, cfg: PeerConfig) -> Result<(), &'static str> {
-        self.add_peer_with_transport(cfg, None)
+        self.add_peer_inner(cfg)
     }
 
-    /// Set an explicit transport label for an existing peer by public key.
-    pub fn set_peer_transport(&mut self, pubkey: &[u8; 32], transport: String) {
-        let node = node_id(pubkey);
-        if let Some(&idx) = self.by_node.get(&node) {
-            self.peers[idx].transport_name = Some(transport);
-        }
-    }
-
-    /// Dynamically add a new remote peer with an optional explicit transport label.
+    /// Dynamically add a new remote peer that rides `transport` (#565), or
+    /// the node's when `None`. A transport this node can't run for it is
+    /// refused, and the peer is not added.
     pub fn add_peer_with_transport(
         &mut self,
         cfg: PeerConfig,
-        transport: Option<String>,
-    ) -> Result<(), &'static str> {
+        transport: Option<crate::config::TransportMode>,
+    ) -> Result<(), String> {
+        if let Some(t) = transport.filter(|&t| t != self.node_transport) {
+            if self.carriers.is_none() {
+                return Err(self.carriers_refusal.to_owned());
+            }
+            if let Some(why) = crate::config::peer_transport_refusal(
+                t,
+                self.obf_key.is_some(),
+                self.cover_traffic_ms.is_some(),
+                self.traffic_defense_on(),
+                cfg.endpoint.is_some(),
+            ) {
+                return Err(why);
+            }
+        }
+        self.add_peer_inner(cfg)?;
+        if let Some(t) = transport.filter(|&t| t != self.node_transport) {
+            let idx = self.peers.len() - 1;
+            if let Err(e) = self.init_peer_transport(idx, t) {
+                let pk = self.peers[idx].pubkey;
+                let _ = self.remove_peer(&pk);
+                return Err(e);
+            }
+        }
+        Ok(())
+    }
+
+    fn add_peer_inner(&mut self, cfg: PeerConfig) -> Result<(), &'static str> {
         let node = node_id(&cfg.public_key);
         if self.by_node.contains_key(&node) {
             return Err("peer already exists");
@@ -3436,7 +3502,8 @@ impl PeerManager {
             tx_packets: 0,
             rx_packets: 0,
             rtt_ms: None,
-            transport_name: transport,
+            transport: None,
+            path_transport: None,
             daita_engine: None,
         });
         self.idle_until_ms.push(0);
@@ -3458,6 +3525,15 @@ impl PeerManager {
         // 1. Tear down live session if established (removes conn_tags from by_tag).
         // The peer is removed below, so its path state's clock is moot.
         self.revoke_session(idx, 0);
+        // Its QUIC connection or TLS stream goes with it (#565).
+        if let Some(c) = self.carriers.as_mut() {
+            c.set_route(
+                *pubkey,
+                None,
+                crate::config::TransportMode::RawUdp,
+                std::time::Instant::now(),
+            );
+        }
 
         // 2. Remove mappings for the target peer.
         let addr = node_addr(pubkey);
@@ -3620,7 +3696,12 @@ impl PeerManager {
                 }
                 let mut changed = false;
                 if self.peers[idx].endpoint != new_peer.endpoint {
-                    self.set_endpoint(idx, new_peer.endpoint);
+                    // The configured endpoint itself changed: a QUIC/TLS
+                    // peer's carrier follows it (#565).
+                    self.set_endpoint_unpinned(idx, new_peer.endpoint);
+                    if self.peer_transport_at(idx).is_costume() {
+                        self.refresh_peer_route(idx);
+                    }
                     if let Some(ep) = new_peer.endpoint {
                         self.peers[idx].path.on_direct_addr(ep);
                         if let PeerSessionState::Established(ref mut epochs) = self.peers[idx].state
@@ -3675,11 +3756,29 @@ impl PeerManager {
                     self.peers[idx].kem = new_config.kem;
                     changed = true;
                 }
+                // #565: the peer's `transport=`, through the same checks as
+                // `yipctl peer set-transport`.
+                let want = new_config
+                    .peer_transport
+                    .get(&new_peer.public_key)
+                    .copied()
+                    .unwrap_or(self.node_transport);
+                if want != self.peer_transport_at(idx) {
+                    let now_ms = self.last_tick_ms;
+                    match self.apply_peer_transport(idx, want, now_ms) {
+                        Ok(()) => changed = true,
+                        Err(e) => eprintln!(
+                            "reload_config: peer {} transport not changed: {e}",
+                            crate::config::hex_encode(&new_peer.public_key)
+                        ),
+                    }
+                }
                 if changed {
                     updated_peers += 1;
                 }
             } else {
-                match self.add_peer_with_transport(new_peer.clone(), None) {
+                let transport = new_config.peer_transport.get(&new_peer.public_key).copied();
+                match self.add_peer_with_transport(new_peer.clone(), transport) {
                     Ok(()) => {
                         if let Some(peer) = self.peers.last_mut() {
                             peer.is_static = true;
@@ -3758,7 +3857,7 @@ impl PeerManager {
                 public_key: crate::config::hex_encode(&p.pubkey),
                 endpoint: p.endpoint.map(|e| e.to_string()),
                 alias: p.alias.clone(),
-                transport: p.transport_name.clone(),
+                transport: p.transport.map(|t| t.as_str().to_string()),
                 kem: Some(p.kem.as_str().to_string()),
                 pq_public_key: p.pq_public_key.as_deref().map(crate::config::hex_encode),
             })
@@ -3818,10 +3917,23 @@ impl PeerManager {
                     PeerSessionState::Handshaking(_) => PeerState::Handshaking.as_str(),
                     PeerSessionState::Established(_) => PeerState::Established.as_str(),
                 };
-                let transport = if let Some(t) = &p.transport_name {
-                    t.clone()
-                } else if p.relay {
+                // From the path (#565): the transport the session's handshake
+                // completed on, not a label.
+                let established = matches!(p.state, PeerSessionState::Established(_));
+                let transport = if p.relay {
                     "Relay".to_string()
+                } else if let (true, Some(t)) = (established, p.path_transport) {
+                    match t {
+                        crate::config::TransportMode::Quic => "QUIC".to_string(),
+                        crate::config::TransportMode::Tls => "TLS".to_string(),
+                        crate::config::TransportMode::RawUdp => match p.path_kind {
+                            Some(PathKind::Punched) => "Holepunched UDP".to_string(),
+                            Some(PathKind::Relayed) => "Relayed".to_string(),
+                            _ => "Direct UDP".to_string(),
+                        },
+                    }
+                } else if p.transport.unwrap_or(self.node_transport).is_costume() {
+                    "None".to_string()
                 } else if let Some(kind) = p.path_kind {
                     match kind {
                         PathKind::Direct => "Direct UDP".to_string(),
@@ -4004,6 +4116,11 @@ impl Dispatch for PeerManager {
         now_ms: u64,
         out: &mut Vec<EgressDatagram>,
     ) -> DispatchOut<'_> {
+        // Per-peer QUIC/TLS (#565): only while a costume peer or connection
+        // exists; otherwise the raw path below, unchanged.
+        if self.carriers_engaged() {
+            return self.carried_on_udp(src, dg, now_ms, out);
+        }
         let disp = self.on_udp(src, dg, now_ms);
         match disp {
             DispatchOut::None => DispatchOut::None,
@@ -4025,21 +4142,45 @@ impl Dispatch for PeerManager {
     }
 
     fn on_tun(&mut self, inner: &[u8], now_ms: u64, out: &mut Vec<EgressDatagram>) {
+        let start = out.len();
         self.on_tun_into(inner, now_ms, out);
+        if self.carriers_engaged() {
+            self.carrier_egress(std::time::Instant::now(), out, start);
+        }
     }
 
     fn finish_tun(&mut self, now_ms: u64, out: &mut Vec<EgressDatagram>) {
+        let start = out.len();
         self.finish_tun(now_ms, out);
+        if self.carriers_engaged() {
+            self.carrier_egress(std::time::Instant::now(), out, start);
+        }
     }
 
     fn tick(&mut self, now_ms: u64, out: &mut Vec<EgressDatagram>) {
+        let start = out.len();
         if let Some(pkts) = self.tick(now_ms) {
             out.extend(pkts.iter().cloned());
+        }
+        if self.carriers.is_some() {
+            // This tick's egress onto its carriers, then the switch's
+            // handshake (`carrier_pending`) and the carriers' timers.
+            self.carrier_egress(std::time::Instant::now(), out, start);
+            self.carrier_poll(now_ms, out);
         }
     }
 
     fn drain_tun(&mut self, out: &mut Vec<Vec<u8>>) {
         self.drain_tun(out);
+        out.append(&mut self.carrier_tun);
+    }
+
+    fn aux_fd(&self) -> Option<std::os::fd::RawFd> {
+        self.carriers.as_ref().map(|c| c.aux_fd())
+    }
+
+    fn on_aux(&mut self, now_ms: u64, out: &mut Vec<EgressDatagram>) {
+        self.carrier_poll(now_ms, out);
     }
 
     fn recycle(&mut self, batch: &mut Vec<EgressDatagram>) {
@@ -4047,7 +4188,11 @@ impl Dispatch for PeerManager {
     }
 
     fn next_timeout_ms(&self, now_ms: u64) -> Option<u64> {
-        self.next_scheduled_egress_delay_ms(now_ms)
+        let egress = self.next_scheduled_egress_delay_ms(now_ms);
+        match (egress, self.carrier_timeout_hint_ms) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        }
     }
 
     fn prepare_inbound_batch(&mut self, batch: &mut yip_io::pipeline::Batch) {
@@ -4740,7 +4885,7 @@ impl PeerManager {
 
     /// Index of the peer with static key `pk`, via `by_node` (O(1)) rather
     /// than a scan of `peers`; the key is re-checked, so a stale entry misses.
-    pub(super) fn index_of_pubkey(&self, pk: &[u8; 32]) -> Option<usize> {
+    pub(crate) fn index_of_pubkey(&self, pk: &[u8; 32]) -> Option<usize> {
         self.by_node
             .get(&node_id(pk))
             .copied()
@@ -4766,6 +4911,24 @@ impl PeerManager {
     /// Set peer `i`'s endpoint, keeping `endpoint_index` current. Every
     /// production write of `Peer::endpoint` goes through here.
     pub(super) fn set_endpoint(&mut self, i: usize, endpoint: Option<SocketAddr>) {
+        // A QUIC/TLS peer is reached only at its configured endpoint (#565):
+        // roaming, candidates and relay escalation never move it, so its
+        // traffic never leaves its carrier for raw UDP.
+        if self.peers[i].endpoint != endpoint
+            && self.peers[i]
+                .transport
+                .unwrap_or(self.node_transport)
+                .is_costume()
+            && self.carriers.is_some()
+        {
+            return;
+        }
+        self.set_endpoint_unpinned(i, endpoint);
+    }
+
+    /// [`PeerManager::set_endpoint`] without the costume pin: a reload that
+    /// changes the configured endpoint itself.
+    pub(super) fn set_endpoint_unpinned(&mut self, i: usize, endpoint: Option<SocketAddr>) {
         if self.peers[i].endpoint.map(|e| e.ip()) != endpoint.map(|e| e.ip()) {
             self.ctrl_underlay_dirty = true;
         }
@@ -5710,14 +5873,15 @@ impl PeerManager {
     /// raw and relay paths, through a relay counting the `RelaySend` header
     /// against the interface toward the relay server.
     fn set_path_mtu_checks(&mut self, i: usize, relay: bool, dp: &mut crate::dataplane::DataPlane) {
-        dp.set_blackhole_check(self.blackhole_check && !relay);
+        let checks = self.mtu_checks_for(i);
+        dp.set_blackhole_check(checks && !relay);
         let via = if relay {
             self.relay_wrap(i, Vec::new())
                 .map(|d| (d.dst, relay::RELAY_SEND_OVERHEAD))
         } else {
             None
         };
-        dp.set_local_mtu_check(self.blackhole_check, via);
+        dp.set_local_mtu_check(checks, via);
     }
 }
 
@@ -5754,6 +5918,8 @@ mod tests;
 
 #[cfg(test)]
 mod ctrl_tests;
+#[cfg(test)]
+mod transport_tests;
 
 #[cfg(test)]
 mod relay_move_tests;

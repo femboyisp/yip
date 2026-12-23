@@ -1,0 +1,420 @@
+//! Per-peer transports (#565): two or three real `PeerManager`s driven
+//! through their `Dispatch` impl, their UDP egress shuttled by hand and their
+//! TLS streams over real loopback TCP.
+
+use std::net::{SocketAddr, UdpSocket};
+
+use yip_io::poll::{Dispatch, DispatchOut, EgressDatagram};
+
+use super::testutil::*;
+use super::*;
+use crate::config::TransportMode;
+
+/// A free loopback address (UDP and TCP both free at the time).
+fn free_loopback() -> SocketAddr {
+    for _ in 0..100 {
+        let udp = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let addr = udp.local_addr().unwrap();
+        if std::net::TcpListener::bind(addr).is_ok() {
+            return addr;
+        }
+    }
+    panic!("no loopback port free for both UDP and TCP in 100 tries");
+}
+
+/// One node: its manager and the endpoint its peers have for it.
+struct Node {
+    pm: PeerManager,
+    ep: SocketAddr,
+    public: [u8; 32],
+    /// Inner packets this node delivered to its TUN.
+    tun: Vec<Vec<u8>>,
+}
+
+/// `n` nodes, each listing every other as a static peer at its loopback
+/// endpoint, with carriers bound there. No session yet.
+fn mesh(n: usize) -> Vec<Node> {
+    let kps: Vec<_> = (0..n).map(|_| yip_crypto::generate_keypair()).collect();
+    let eps: Vec<_> = (0..n).map(|_| free_loopback()).collect();
+    for kp in &kps {
+        peer_test_key_registry()
+            .lock()
+            .unwrap()
+            .insert(kp.public, (kp.private, [0xAB; 32]));
+    }
+    (0..n)
+        .map(|i| {
+            let peers: Vec<PeerConfig> = (0..n)
+                .filter(|&j| j != i)
+                .map(|j| {
+                    let (ek, _) = yip_crypto::derive_pq_keypair(
+                        &kps[j].private,
+                        yip_crypto::PqKemAlgorithm::MlKem768,
+                    );
+                    PeerConfig {
+                        public_key: kps[j].public,
+                        endpoint: Some(eps[j]),
+                        alias: None,
+                        kem: None,
+                        pq_public_key: Some(ek.as_bytes().to_vec()),
+                    }
+                })
+                .collect();
+            let mut pm = PeerManager::new(
+                kps[i].private,
+                kps[i].public,
+                &peers,
+                TunnelMode::L3Tun,
+                None,
+                None,
+                false,
+            );
+            let carriers =
+                crate::carrier::Carriers::new(kps[i].public, eps[i], "www.apple.com").unwrap();
+            pm.enable_carriers(carriers);
+            Node {
+                pm,
+                ep: eps[i],
+                public: kps[i].public,
+                tun: Vec::new(),
+            }
+        })
+        .collect()
+}
+
+fn collect_tun(disp: DispatchOut<'_>, tun: &mut Vec<Vec<u8>>) {
+    match disp {
+        DispatchOut::Tun(p) | DispatchOut::Both(p, _) => tun.push(p.to_vec()),
+        DispatchOut::TunBatch(b) | DispatchOut::TunBatchThenUdp(b, _) => {
+            tun.extend(b.iter().cloned());
+        }
+        DispatchOut::None | DispatchOut::Udp(_) => {}
+    }
+}
+
+/// The poll driver, for every node at once: tick and aux (TLS sockets),
+/// then deliver every UDP datagram to the node at its destination, until
+/// nothing is in flight.
+fn pump(nodes: &mut [Node], now_ms: &mut u64, rounds: usize) {
+    for _ in 0..rounds {
+        *now_ms += 10;
+        let mut wire: Vec<(SocketAddr, EgressDatagram)> = Vec::new();
+        for n in nodes.iter_mut() {
+            let mut out = Vec::new();
+            Dispatch::tick(&mut n.pm, *now_ms, &mut out);
+            Dispatch::on_aux(&mut n.pm, *now_ms, &mut out);
+            Dispatch::drain_tun(&mut n.pm, &mut n.tun);
+            wire.extend(out.into_iter().map(|d| (n.ep, d)));
+        }
+        let mut hops = 0;
+        while !wire.is_empty() && hops < 64 {
+            hops += 1;
+            let batch = std::mem::take(&mut wire);
+            for (src, d) in batch {
+                let Some(n) = nodes.iter_mut().find(|n| n.ep == d.dst) else {
+                    continue;
+                };
+                let mut out = Vec::new();
+                let disp = Dispatch::on_udp(&mut n.pm, src, &d.bytes, *now_ms, &mut out);
+                collect_tun(disp, &mut n.tun);
+                wire.extend(out.into_iter().map(|o| (n.ep, o)));
+            }
+        }
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+}
+
+/// Raw datagrams each node got from a QUIC/TLS peer's address, reset.
+fn take_raw_from_costume(nodes: &mut [Node]) -> u64 {
+    nodes
+        .iter_mut()
+        .map(|n| std::mem::take(&mut n.pm.raw_from_costume))
+        .sum()
+}
+
+/// Send one inner packet from `from` toward peer `to` (by index into
+/// `nodes`), through `Dispatch::on_tun`, and pump until it arrives.
+fn ping(nodes: &mut [Node], from: usize, to: usize, now_ms: &mut u64) -> bool {
+    let dst = node_addr(&nodes[to].public);
+    let pkt = ipv6_pkt_to(dst);
+    let before = nodes[to].tun.len();
+    for _ in 0..60 {
+        let mut out = Vec::new();
+        let src = nodes[from].ep;
+        Dispatch::on_tun(&mut nodes[from].pm, &pkt, *now_ms, &mut out);
+        Dispatch::finish_tun(&mut nodes[from].pm, *now_ms, &mut out);
+        let mut wire: Vec<(SocketAddr, EgressDatagram)> =
+            out.into_iter().map(|d| (src, d)).collect();
+        // Deliver the burst, then pump.
+        for (s, d) in wire.drain(..) {
+            if let Some(n) = nodes.iter_mut().find(|n| n.ep == d.dst) {
+                let mut o = Vec::new();
+                let disp = Dispatch::on_udp(&mut n.pm, s, &d.bytes, *now_ms, &mut o);
+                collect_tun(disp, &mut n.tun);
+            }
+        }
+        pump(nodes, now_ms, 20);
+        if nodes[to].tun[before..].contains(&pkt) {
+            return true;
+        }
+    }
+    false
+}
+
+fn idx_of(n: &Node, peer: &Node) -> usize {
+    n.pm.index_of_pubkey(&peer.public).unwrap()
+}
+
+fn transport_shown(n: &Node, peer: &Node) -> String {
+    n.pm.peer_stats()
+        .into_iter()
+        .find(|s| s.public_key == peer.public)
+        .unwrap()
+        .transport
+}
+
+/// Switch the A–B pair (both ends) to `t`.
+fn switch(nodes: &mut [Node], a: usize, b: usize, t: TransportMode) {
+    let pk_b = nodes[b].public;
+    let pk_a = nodes[a].public;
+    nodes[a].pm.set_peer_transport(&pk_b, t).unwrap();
+    nodes[b].pm.set_peer_transport(&pk_a, t).unwrap();
+}
+
+#[test]
+fn a_pair_moves_udp_to_quic_to_tls_and_traffic_flows() {
+    let mut nodes = mesh(2);
+    let mut now_ms = 0;
+    assert!(ping(&mut nodes, 0, 1, &mut now_ms), "udp");
+    assert_eq!(transport_shown(&nodes[0], &nodes[1]), "Direct UDP");
+
+    switch(&mut nodes, 0, 1, TransportMode::Quic);
+    assert!(ping(&mut nodes, 0, 1, &mut now_ms), "quic, A to B");
+    assert!(ping(&mut nodes, 1, 0, &mut now_ms), "quic, B to A");
+    assert_eq!(transport_shown(&nodes[0], &nodes[1]), "QUIC");
+    assert_eq!(transport_shown(&nodes[1], &nodes[0]), "QUIC");
+    // The session is QUIC's: the pinned QUIC symbol size.
+    let i = idx_of(&nodes[0], &nodes[1]);
+    assert_eq!(
+        nodes[0].pm.dp_symbol(i),
+        (crate::carrier::QUIC_PEER_SYMBOL_SIZE, true)
+    );
+    // Once on QUIC, nothing raw reaches either end.
+    take_raw_from_costume(&mut nodes);
+    assert!(ping(&mut nodes, 0, 1, &mut now_ms));
+    pump(&mut nodes, &mut now_ms, 30);
+    assert_eq!(
+        take_raw_from_costume(&mut nodes),
+        0,
+        "raw UDP while on QUIC"
+    );
+
+    switch(&mut nodes, 0, 1, TransportMode::Tls);
+    assert!(ping(&mut nodes, 0, 1, &mut now_ms), "tls, A to B");
+    assert!(ping(&mut nodes, 1, 0, &mut now_ms), "tls, B to A");
+    assert_eq!(transport_shown(&nodes[0], &nodes[1]), "TLS");
+    assert_eq!(transport_shown(&nodes[1], &nodes[0]), "TLS");
+    // On TLS, nothing at all reaches the UDP socket once the QUIC
+    // connections have closed.
+    pump(&mut nodes, &mut now_ms, 50);
+    take_raw_from_costume(&mut nodes);
+    assert!(ping(&mut nodes, 0, 1, &mut now_ms));
+    pump(&mut nodes, &mut now_ms, 30);
+    assert_eq!(take_raw_from_costume(&mut nodes), 0, "raw UDP while on TLS");
+
+    switch(&mut nodes, 0, 1, TransportMode::RawUdp);
+    assert!(ping(&mut nodes, 0, 1, &mut now_ms), "back to udp");
+    assert_eq!(transport_shown(&nodes[0], &nodes[1]), "Direct UDP");
+}
+
+#[test]
+fn a_node_carries_a_udp_peer_and_a_quic_peer_at_once() {
+    let mut nodes = mesh(3);
+    let mut now_ms = 0;
+    // A–C on QUIC; A–B stays on UDP.
+    switch(&mut nodes, 0, 2, TransportMode::Quic);
+    assert!(ping(&mut nodes, 0, 1, &mut now_ms), "udp peer");
+    assert!(ping(&mut nodes, 0, 2, &mut now_ms), "quic peer");
+    assert!(ping(&mut nodes, 1, 0, &mut now_ms), "udp peer, back");
+    assert!(ping(&mut nodes, 2, 0, &mut now_ms), "quic peer, back");
+    assert_eq!(transport_shown(&nodes[0], &nodes[1]), "Direct UDP");
+    assert_eq!(transport_shown(&nodes[0], &nodes[2]), "QUIC");
+    assert_eq!(transport_shown(&nodes[2], &nodes[0]), "QUIC");
+    take_raw_from_costume(&mut nodes);
+    assert!(ping(&mut nodes, 0, 2, &mut now_ms));
+    assert!(ping(&mut nodes, 0, 1, &mut now_ms));
+    assert_eq!(
+        take_raw_from_costume(&mut nodes),
+        0,
+        "only QUIC between A and C"
+    );
+}
+
+#[test]
+fn an_unknown_peer_is_an_error() {
+    let mut pm = test_peer_manager();
+    pm.enable_test_carriers();
+    let err = pm
+        .set_peer_transport(&[0x77; 32], TransportMode::Quic)
+        .unwrap_err();
+    assert_eq!(err, "unknown peer");
+}
+
+#[test]
+fn a_node_without_carriers_refuses_and_says_why() {
+    let mut pm = test_peer_manager();
+    let pk = pm.peers[0].pubkey;
+    let err = pm.set_peer_transport(&pk, TransportMode::Quic).unwrap_err();
+    assert!(err.contains("can't switch a peer's transport"), "{err}");
+    assert_eq!(pm.peer_transport_at(0), TransportMode::RawUdp);
+    // Setting what it already is succeeds, carriers or not.
+    assert!(pm.set_peer_transport(&pk, TransportMode::RawUdp).is_ok());
+}
+
+#[test]
+fn obf_cover_and_daita_refuse_quic_and_tls_per_peer() {
+    for setup in 0..3 {
+        let mut pm = test_peer_manager();
+        pm.enable_test_carriers();
+        match setup {
+            0 => pm.set_obf_psk(Some([3; 32])),
+            1 => pm.set_cover_traffic_ms(Some(100)),
+            _ => pm.set_traffic_defense(crate::config::TrafficDefenseConfig {
+                preset: yip_obf::TrafficDefensePreset::Balanced,
+                daita_profile: yip_obf::DaitaProfile::Balanced,
+                ..Default::default()
+            }),
+        }
+        let pk = pm.peers[0].pubkey;
+        for t in [TransportMode::Quic, TransportMode::Tls] {
+            let err = pm.set_peer_transport(&pk, t).unwrap_err();
+            assert!(err.contains("mutually exclusive"), "setup {setup}: {err}");
+        }
+        assert_eq!(pm.peer_transport_at(0), TransportMode::RawUdp);
+    }
+}
+
+#[test]
+fn a_costume_peer_needs_an_endpoint() {
+    let mut pm = test_peer_manager();
+    pm.enable_test_carriers();
+    pm.add_peer(PeerConfig::new([0x42; 32], None)).unwrap();
+    let err = pm
+        .set_peer_transport(&[0x42; 32], TransportMode::Quic)
+        .unwrap_err();
+    assert!(err.contains("needs the peer's endpoint"), "{err}");
+    // And `peer add --transport` refuses it before adding the peer.
+    let err = pm
+        .add_peer_with_transport(PeerConfig::new([0x43; 32], None), Some(TransportMode::Tls))
+        .unwrap_err();
+    assert!(err.contains("needs the peer's endpoint"), "{err}");
+    assert!(pm.index_of_pubkey(&[0x43; 32]).is_none());
+}
+
+#[test]
+fn a_costume_peer_is_pinned_to_its_endpoint() {
+    let mut pm = test_peer_manager();
+    pm.enable_test_carriers();
+    let pk = pm.peers[0].pubkey;
+    let ep = pm.peers[0].endpoint.unwrap();
+    pm.set_peer_transport(&pk, TransportMode::Quic).unwrap();
+    assert!(pm.peers[0].path.is_direct_only());
+    let elsewhere: SocketAddr = "198.51.100.9:9".parse().unwrap();
+    pm.set_endpoint(0, Some(elsewhere));
+    assert_eq!(pm.peers[0].endpoint, Some(ep), "roaming never moves it");
+    pm.peers[0].path.on_peer_candidate(elsewhere, 0);
+    assert_eq!(
+        pm.peers[0].path.candidate(),
+        Some(ep),
+        "nor a punch candidate"
+    );
+    // Back on UDP it roams again.
+    pm.set_peer_transport(&pk, TransportMode::RawUdp).unwrap();
+    assert!(!pm.peers[0].path.is_direct_only());
+    pm.set_endpoint(0, Some(elsewhere));
+    assert_eq!(pm.peers[0].endpoint, Some(elsewhere));
+}
+
+#[test]
+fn a_switch_rehandshakes_and_never_sends_raw_to_the_peer() {
+    let (mut pm, _b, _ep_a, ep_b, _kp_a, _kp_b) = established_pm_pair(u64::MAX);
+    pm.enable_test_carriers();
+    assert!(established_tag(&pm, 0).is_some());
+    let pk = pm.peers[0].pubkey;
+    pm.set_peer_transport(&pk, TransportMode::Quic).unwrap();
+    assert!(
+        !matches!(pm.peers[0].state, PeerSessionState::Established(_)),
+        "the old session is dropped"
+    );
+    // The new Init waits for the next tick, which puts it on QUIC (no
+    // connection yet: dropped); the dialer (smaller key) dials. Nothing raw
+    // goes to the peer either way.
+    let dials = matches!(
+        crate::quic::connection_role(&pm.local_pub, &pk),
+        crate::quic::ConnRole::Client
+    );
+    let mut out = Vec::new();
+    Dispatch::tick(&mut pm, 10, &mut out);
+    assert_eq!(
+        !out.is_empty(),
+        dials,
+        "only the dialer sends (its Initial)"
+    );
+    // Before the connection is up only long-header (handshake) QUIC
+    // packets exist, and no yip packet type has the long-header bit.
+    for d in &out {
+        assert_eq!(d.dst, ep_b);
+        assert!(d.bytes[0] & 0x80 != 0, "only QUIC to the peer");
+    }
+    // TUN traffic for it is not sent raw either.
+    let mut out = Vec::new();
+    Dispatch::on_tun(&mut pm, &dummy_tun_pkt(), 20, &mut out);
+    assert!(out.iter().all(|d| d.bytes[0] & 0x80 != 0));
+}
+
+#[test]
+fn a_udp_peer_keeps_the_raw_symbol_size_and_mtu_checks() {
+    let mut pm = test_peer_manager();
+    pm.enable_test_carriers();
+    pm.set_data_symbol_size(1448);
+    assert_eq!(pm.dp_symbol(0), (1448, false));
+    assert!(pm.mtu_checks_for(0));
+    let pk = pm.peers[0].pubkey;
+    pm.set_peer_transport(&pk, TransportMode::Quic).unwrap();
+    assert_eq!(
+        pm.dp_symbol(0),
+        (crate::carrier::QUIC_PEER_SYMBOL_SIZE, true)
+    );
+    assert!(!pm.mtu_checks_for(0));
+    pm.set_peer_transport(&pk, TransportMode::Tls).unwrap();
+    assert_eq!(pm.dp_symbol(0), (1448, false));
+    assert!(pm.mtu_checks_for(0));
+}
+
+#[test]
+fn removing_a_costume_peer_drops_its_carrier() {
+    let mut pm = test_peer_manager();
+    pm.enable_test_carriers();
+    let pk = pm.peers[0].pubkey;
+    let ep = pm.peers[0].endpoint.unwrap();
+    pm.set_peer_transport(&pk, TransportMode::Quic).unwrap();
+    assert_eq!(
+        pm.carriers.as_ref().unwrap().kind_to(ep),
+        Some(TransportMode::Quic)
+    );
+    pm.remove_peer(&pk).unwrap();
+    assert_eq!(pm.carriers.as_ref().unwrap().kind_to(ep), None);
+    assert!(!pm.carriers.as_ref().unwrap().quic_accepting());
+}
+
+#[test]
+fn status_on_a_node_wide_quic_node_is_quic_not_direct_udp() {
+    let (mut a, _b, _ep_a, _ep_b, _kp_a, _kp_b) = established_pm_pair(u64::MAX);
+    // `run_quic` says so; the session above completed "over" it.
+    a.set_node_transport(TransportMode::Quic);
+    a.peers[0].path_transport = Some(TransportMode::Quic);
+    assert_eq!(a.peer_stats()[0].transport, "QUIC");
+    // A node-wide QUIC peer with no session shows none, not "Direct UDP".
+    a.drop_session(0, 0);
+    assert_eq!(a.peer_stats()[0].transport, "None");
+}

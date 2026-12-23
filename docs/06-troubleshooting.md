@@ -591,7 +591,7 @@ The `yipctl` command-line utility communicates directly with the running `yipd` 
 | `yipctl ping <PEER>` | Dispatches an internal end-to-end latency probe through the active transport pipeline to an overlay IPv6 address. |
 | `yipctl peer add <KEY> <ENDPOINT> <TRANSPORT>` | Dynamically admits a peer into the active routing table without restarting `yipd`. |
 | `yipctl peer rm <KEY>` | Evicts a peer from the runtime table and immediately tears down active session epochs. |
-| `yipctl peer set-transport <KEY> <TRANSPORT>` | Dynamically hot-swaps transport protocol (`raw-obf`, `quic`, `tls`, `relay`). |
+| `yipctl peer set-transport <KEY> <TRANSPORT>` | Moves one peer to `udp`, `quic` or `tls` (#565): the session is dropped and rehandshakes on the new transport. Run it on both ends. Refused for an unknown peer, an unknown transport, a peer with no endpoint, with `obf_psk`/`cover_traffic_ms`/`traffic_defense`, and on a node that cannot run per-peer transports (the error says why). |
 | `yipctl --addr <HEX_PUBKEY>` | Offline derivation tool: calculates the canonical self-certifying `fd00:yip::/64` mesh address from an Ed25519 public key. |
 | `yipctl --genkey` | Offline key generation: outputs a cryptographically secure 256-bit private/public keypair. |
 

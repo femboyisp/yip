@@ -612,6 +612,9 @@ Parameters governing the external wire encapsulation and mimicry costume.
 > [!WARNING]
 > `transport=quic` and `transport=tls` provide their own transport-layer obfuscation and are **mutually exclusive** with `obf_psk` and `traffic_defense`.
 
+> [!NOTE]
+> This `transport` is node-wide: every peer uses it. To give single peers QUIC or TLS, keep it at `udp` and set `transport=` inside their `[peer]` blocks (see [Peer Declarations](#peer-declarations-peer)). A `transport=` inside a `[peer]` block is that peer's, not the node's.
+
 ---
 
 ### Forward Error Correction (`[fec]`)
@@ -852,6 +855,7 @@ Parameters defined within repeatable `[peer]` blocks to establish connections to
 | `endpoint` | String | *None* (Optional) | `IP:port` (IPv4 or `[IPv6]:port`) | Direct UDP endpoint. If omitted, the peer is reached via rendezvous STUN hole punching or blind relaying. |
 | `kem` | String | *Inherits node `kem`* | `mlkem768`, `mlkem1024`, `mlkem512` | Optional per-peer post-quantum KEM override. |
 | `pq_public_key` | String (Hex) | *Required for static peers* (optional with CA `cert`) | Hex string (1,184 B / 2,368 hex chars for `mlkem768`, 1,568 B for `1024`, 800 B for `512`) | Static post-quantum public encapsulation key for this peer (`pq_public=` from `yipd --genkey`). Required for static `[peer]` blocks when no CA membership `cert` distributes keys (GHSA-cw9q-4c58-hv9p). |
+| `transport` | String | *Raw UDP* | `udp` (`raw`), `quic`, `tls` | This peer's wire transport (#565), on a node whose own `transport` is `udp`. Raw UDP peers and QUIC/TLS peers share the one node: `quic` runs as QUIC DATAGRAMs on the node's UDP socket, `tls` as TLS 1.3 over TCP to the same port (the node listens on TCP only while some peer uses `tls`, and answers QUIC only while some peer uses `quic`). Both ends must name the same transport. The peer with the smaller public key dials. A `quic` or `tls` peer needs `endpoint=`, is never roamed, hole-punched or relayed, and cannot be combined with `obf_psk`, `cover_traffic_ms` or `traffic_defense` (they are node-wide). Not available with `shards > 1`, `xdp`, `driver=io_uring`, the threaded pipeline or relay-only rendezvous; such a node refuses it at start-up. `yipctl peer set-transport <peer> udp\|quic\|tls` changes it live (rehandshake on the new transport); `yipctl peers` shows the transport the session runs on. |
 | `allowed_ips` | String / List (CIDR) | *None* (Optional) | Comma-separated or TOML array of IPv4 and/or IPv6 CIDRs (`10.42.0.2/32`, `fdcd:edcb:d76f::/64`) | Static per-peer IPv4/IPv6 routes and ingress RPF allowlist (aliases: `allowed_ips_v4`, `allowed_ips_v6`). Takes precedence over cert-advertised routes and installs matching kernel routes on `device`. |
 
 #### Node-Level IPv4 Mesh Directives (`[node]` / Top-Level)
@@ -920,7 +924,8 @@ flowchart TD
     G["Mesh Mode"] -->|"REQUIRES ALL 5"| H["ca_public + cert + roots + member_sign_private + network_id"]
 ```
 
-- `transport=quic` or `transport=tls` **cannot** be combined with `obf_psk` or `traffic_defense` (double-wrapping is rejected).
+- `transport=quic` or `transport=tls` **cannot** be combined with `obf_psk` or `traffic_defense` (double-wrapping is rejected), node-wide or in a `[peer]` block. With a `quic`/`tls` peer, `yipctl daita` refuses to turn DAITA on.
+- A `[peer]` `transport=` needs the node-wide `transport=udp`, and is refused with `xdp` and relay-only rendezvous.
 - `traffic_defense` **requires** `obf_psk` (decoy traffic must be indistinguishable from ciphertext).
 - `rendezvous=tls://` or `rendezvous=reality://` **requires** `obf_psk` (acts as the relay registration discriminator).
 - Mesh mode requires **all five** mesh directives (`ca_public`, `cert`, `roots`, `member_sign_private`, `network_id`).
