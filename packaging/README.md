@@ -112,7 +112,14 @@ published by then:
 | older than its line's newest | no | no | no | no | yes |
 | pre-release (`v0.3.0-rc1`) | no (marked pre-release) | no | no | no | yes |
 
-A skip is printed as a notice. GitHub keeps one waiting job per group: a
+A skip is printed as a notice. `publish-release` downloads the build
+artifacts by name and checks every file against the hashes each build and
+OpenWrt leg recorded as a job output; a changed, missing or extra file fails
+it before `SHA256SUMS` is written. Any failed job before a publishing job
+stops it. `oci-publish` accepts a skipped `sign-repos` or `publish-repos`
+only for a known reason (a pre-release, or `sign-repos` succeeding without a
+key); `check-release-gates.py` fails each dependency of each publishing job
+in turn to prove it. GitHub keeps one waiting job per group: a
 third release run reaching it while one publishes and one waits cancels the
 waiting one, visibly; re-run it.
 

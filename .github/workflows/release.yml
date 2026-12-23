@@ -666,6 +666,21 @@ jobs:
     # release and runs everything.
     if: github.event_name != 'push' || startsWith(github.ref, 'refs/tags/')
     runs-on: ubuntu-24.04
+    # The packages' SHA-256 sums, one output per leg (sums-<sdk>-<release>,
+    # dots as _), for publish-release to check what it downloads.
+    outputs:
+      sums-x86-64-24_10_5: ${{ steps.sums.outputs.sums-x86-64-24_10_5 }}
+      sums-x86-64-25_12_0: ${{ steps.sums.outputs.sums-x86-64-25_12_0 }}
+      sums-armsr-armv8-24_10_5: ${{ steps.sums.outputs.sums-armsr-armv8-24_10_5 }}
+      sums-armsr-armv8-25_12_0: ${{ steps.sums.outputs.sums-armsr-armv8-25_12_0 }}
+      sums-mediatek-filogic-24_10_5: ${{ steps.sums.outputs.sums-mediatek-filogic-24_10_5 }}
+      sums-mediatek-filogic-25_12_0: ${{ steps.sums.outputs.sums-mediatek-filogic-25_12_0 }}
+      sums-bcm27xx-bcm2711-24_10_5: ${{ steps.sums.outputs.sums-bcm27xx-bcm2711-24_10_5 }}
+      sums-bcm27xx-bcm2711-25_12_0: ${{ steps.sums.outputs.sums-bcm27xx-bcm2711-25_12_0 }}
+      sums-ipq40xx-generic-24_10_5: ${{ steps.sums.outputs.sums-ipq40xx-generic-24_10_5 }}
+      sums-ipq40xx-generic-25_12_0: ${{ steps.sums.outputs.sums-ipq40xx-generic-25_12_0 }}
+      sums-mvebu-cortexa9-24_10_5: ${{ steps.sums.outputs.sums-mvebu-cortexa9-24_10_5 }}
+      sums-mvebu-cortexa9-25_12_0: ${{ steps.sums.outputs.sums-mvebu-cortexa9-25_12_0 }}
     strategy:
       fail-fast: false
       matrix:
@@ -717,6 +732,16 @@ jobs:
             openwrt-yip_0.2.1-r1_x86_64.apk openwrt-yip-rendezvous_0.2.1-r1_x86_64.apk
           bash packaging/openwrt/test-openwrt.sh "openwrt/rootfs:x86-64-${{ matrix.release }}" openwrt upgrade-from
 
+      - name: Record the package hashes
+        id: sums
+        env:
+          SDK: ${{ matrix.sdk }}
+          RELEASE: ${{ matrix.release }}
+        run: |
+          cd openwrt
+          sha256sum -- *
+          echo "sums-$SDK-${RELEASE//./_}=$(sha256sum -- * | base64 -w0)" >> "$GITHUB_OUTPUT"
+
       - name: Upload OpenWrt packages
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
@@ -740,6 +765,8 @@ jobs:
     runs-on: ubuntu-24.04
     permissions:
       contents: write
+      # gh run download: this run's artifacts, by name.
+      actions: read
     if: startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'workflow_dispatch' && inputs.tag != '')
     concurrency:
       group: release-publish
@@ -750,12 +777,53 @@ jobs:
         with:
           ref: ${{ needs.resolve.outputs.sha }}
 
-      - name: Download all release artifacts
-        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
-        with:
-          pattern: release-*
-          merge-multiple: true
-          path: dist
+      # By explicit name, then checked against the hashes each build leg
+      # recorded: SHA256SUMS vouches only for what was built, and any file
+      # that is not on the combined list fails the job.
+      - name: Download the release artifacts by name
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          names=()
+          for t in x86_64-unknown-linux-musl aarch64-unknown-linux-musl armv7-unknown-linux-musleabihf; do
+            names+=(-n "release-$t")
+          done
+          for sdk in x86-64 armsr-armv8 mediatek-filogic bcm27xx-bcm2711 ipq40xx-generic mvebu-cortexa9; do
+            for rel in 24.10.5 25.12.0; do
+              names+=(-n "release-openwrt-$sdk-$rel")
+            done
+          done
+          gh run download "$GITHUB_RUN_ID" -R "$GITHUB_REPOSITORY" -D artifacts "${names[@]}"
+          mkdir dist
+          # One directory per artifact; no artifact may hold a subdirectory.
+          if find artifacts -mindepth 2 -type d | grep -q .; then
+            echo "an artifact holds a directory" >&2
+            exit 1
+          fi
+          find artifacts -mindepth 2 -type f -exec mv -n -t dist {} +
+          [ -z "$(find artifacts -type f)" ] || { echo "two artifacts hold the same file name" >&2; exit 1; }
+
+      - name: Check the files against the build's hashes
+        env:
+          OUTS: ${{ toJSON(needs.build-release.outputs) }}
+          OUTS_OPENWRT: ${{ toJSON(needs.openwrt.outputs) }}
+        run: |
+          python3 - <<'PY' > build-sums
+          import base64, json, os, sys
+          want = ["sums-" + t for t in ("x86_64-unknown-linux-musl", "aarch64-unknown-linux-musl", "armv7-unknown-linux-musleabihf")]
+          want += [f"sums-{sdk}-{rel}" for sdk in ("x86-64", "armsr-armv8", "mediatek-filogic", "bcm27xx-bcm2711", "ipq40xx-generic", "mvebu-cortexa9") for rel in ("24_10_5", "25_12_0")]
+          outs = {**json.loads(os.environ["OUTS"]), **json.loads(os.environ["OUTS_OPENWRT"])}
+          for k in want:
+              if not outs.get(k):
+                  sys.exit(f"no hashes recorded as {k}")
+              sys.stdout.write(base64.b64decode(outs[k]).decode())
+          PY
+          cd dist
+          sha256sum --strict -c ../build-sums
+          ls -1 | sort > ../have
+          awk '{ print $2 }' ../build-sums | sort > ../want
+          [ -z "$(sort ../want | uniq -d)" ] || { echo "a file name is hashed twice" >&2; exit 1; }
+          diff -u ../want ../have
 
       - name: Resolve release tag
         id: vars
@@ -915,18 +983,26 @@ jobs:
   # then its <version> tag, then <major>.<minor> and latest if this is the
   # highest release (of the line, of all), latest last
   # (packaging/oci/publish-images.sh). After the GitHub release, install.sh's
-  # tests and Pages; publish-repos may be skipped (a pre-release, no key),
-  # which does not stop this job, but its failure does. A dispatch from main
-  # never pushes, so the cosign identity is always
+  # tests and Pages. Any failure before it stops it. sign-repos and
+  # publish-repos may be skipped only for a known reason: sign-repos on a
+  # pre-release, publish-repos on a pre-release or when sign-repos found no
+  # key (it succeeded with signed != 'true'). A release that is not the
+  # highest still runs publish-repos, which then deploys nothing. A dispatch
+  # from main never pushes, so the cosign identity is always
   # .../release.yml@refs/tags/v*.
   oci-publish:
     name: publish images
-    needs: [resolve, install-sh, oci, publish-release, publish-repos]
+    needs: [resolve, install-sh, oci, publish-release, sign-repos, publish-repos]
     if: >-
       !cancelled() && github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
       && needs.oci.result == 'success' && needs.install-sh.result == 'success'
       && needs.publish-release.result == 'success'
-      && (needs.publish-repos.result == 'success' || needs.publish-repos.result == 'skipped')
+      && (needs.sign-repos.result == 'success'
+          || (needs.sign-repos.result == 'skipped' && contains(github.ref_name, '-')))
+      && (needs.publish-repos.result == 'success'
+          || (needs.publish-repos.result == 'skipped'
+              && (contains(github.ref_name, '-')
+                  || (needs.sign-repos.result == 'success' && needs.sign-repos.outputs.signed != 'true'))))
     runs-on: ubuntu-24.04
     permissions:
       contents: read
