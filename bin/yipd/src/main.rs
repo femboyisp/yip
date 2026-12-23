@@ -2376,6 +2376,15 @@ mod tests {
             "{}",
             r.out
         );
+        // #560: stock adaptive pins no ratio; its nominal 12% is not one.
+        let stock = FEC.replace(r#""redundancy_pct":25"#, r#""redundancy_pct":12"#);
+        let r = cli_at("fec", &[], Some(&stock));
+        assert!(
+            r.out
+                .contains("Redundancy Ratio:    \x1b[1;32madaptive (follows measured loss)"),
+            "{}",
+            r.out
+        );
     }
 
     #[test]

@@ -688,14 +688,13 @@ pub(crate) fn configure_manager(manager: &mut PeerManager, config: &Config, owns
         .node_ipv4
         .or_else(|| config.cert.as_ref().and_then(|c| c.node_ipv4()));
     manager.set_local_ipv4(local_ipv4);
-    // Opt-in idle cover traffic (3b Task 4): a no-op unless obf is also on
-    // (`PeerManager::tick_dispatch` gates cover emission on both).
     if let Some(allow) = config.allow_plaintext_gossip {
         manager.allow_plaintext_gossip = allow;
     }
-    manager.set_cover_traffic_ms(config.cover_traffic_ms);
     manager.set_kem(config.kem);
     manager.set_learn_address(config.learn_address);
+    // Carries the legacy `cover_traffic_ms` too (folded in at parse): idle
+    // cover traffic, a no-op unless obf is also on (`tick_dispatch`).
     manager.set_traffic_defense(config.traffic_defense.clone());
     manager.set_cert_override(config.cert_override.clone());
     if owns_membership {
@@ -758,9 +757,8 @@ pub(crate) fn configure_manager(manager: &mut PeerManager, config: &Config, owns
     }
     manager.set_listen_addr(config.listen);
     manager.set_config_path(config.config_path.clone());
-    if let Some(mtu) = config.mtu {
-        manager.set_mtu(mtu);
-    }
+    // The MTU the device was given, also when the config names none.
+    manager.set_mtu(config.mtu.unwrap_or(DEFAULT_TUN_MTU));
     if let Some(fec) = config.fec {
         manager.set_fec_config(fec);
     }

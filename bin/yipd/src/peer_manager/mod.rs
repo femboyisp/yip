@@ -72,7 +72,7 @@
 
 use rustc_hash::FxHashMap;
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 
 use yip_io::poll::{Dispatch, DispatchOut, EgressDatagram};
 use yip_membership::{Cert, GossipMsg};
@@ -622,12 +622,6 @@ pub struct PeerManager {
     /// for any security decision (junk bytes are keystream-masked by
     /// `yip_obf::obfuscate`, so their content is irrelevant).
     pub(super) junk_rng: yip_obf::XorShift64,
-    /// Opt-in idle cover-traffic interval (3b Task 4), or `None` to disable.
-    /// Only consulted when `obf_key.is_some()` — with obfuscation off, cover
-    /// traffic never fires regardless of this value (there is no wrapper to
-    /// hide it, and junk-in-the-clear would be worse than silence). Set once,
-    /// before the event loop starts, via [`PeerManager::set_cover_traffic_ms`].
-    cover_traffic_ms: Option<u64>,
     /// Traffic defense configuration (DAITA packet length quantization and cover bursts).
     pub traffic_defense: TrafficDefenseConfig,
     /// Bounded queue for micro-jitter delayed egress datagrams (traffic defense).
@@ -704,8 +698,6 @@ pub struct PeerManager {
     pub(crate) local_ips: fn() -> Vec<std::net::IpAddr>,
     /// Peer removals queued for cross-shard broadcast.
     peer_removals: Vec<[u8; 32]>,
-    /// Dynamic config reloads queued for cross-shard broadcast.
-    config_reloads: Vec<Option<String>>,
     /// Background UNIX domain control socket handle, if configured.
     control: Option<crate::control::ControlHandle>,
     /// Device name for control socket reporting.
@@ -1010,7 +1002,6 @@ impl PeerManager {
             roam_window_start_ms: 0,
             roam_keys_tried: 0,
             junk_rng: yip_obf::XorShift64::from_getrandom(),
-            cover_traffic_ms: None,
             traffic_defense: TrafficDefenseConfig::default(),
             scheduled_egress: VecDeque::new(),
             tun_egress_scratch: Vec::new(),
@@ -1038,7 +1029,6 @@ impl PeerManager {
             suspend_clock: yip_io::clock::suspended_ms,
             local_ips: crate::relay_set::interface_ips,
             peer_removals: Vec::new(),
-            config_reloads: Vec::new(),
             control: None,
             device_name: "yip0".into(),
             start_time: std::time::Instant::now(),
@@ -1503,16 +1493,13 @@ impl PeerManager {
         ShardUdpOutcome::Local(self.finish_wrapped(tun, tun_batch, udp, now_ms))
     }
 
-    /// Enable (or disable) opt-in idle cover traffic (3b Task 4) from the
-    /// configured `cover_traffic_ms`. Called once by `tunnel.rs` right after
-    /// `set_obf_psk`, before the event loop begins. `None` leaves cover
-    /// traffic disabled. Only takes effect when obfuscation is also enabled
-    /// (`obf_key.is_some()`) — see `tick_dispatch`'s cover-emission gate.
-    ///
-    /// A post-construction setter for the same reason as `set_obf_psk`: it
-    /// keeps the existing `PeerManager::new` call sites untouched.
+    /// Set the idle cover-traffic interval (3b Task 4), `None` for none:
+    /// the traffic defence's `cover_interval_ms`, which the config's legacy
+    /// `cover_traffic_ms` sets too. Only takes effect when obfuscation is
+    /// also enabled (`obf_key.is_some()`) — see `tick_dispatch`.
     pub fn set_cover_traffic_ms(&mut self, cover_traffic_ms: Option<u64>) {
-        self.cover_traffic_ms = cover_traffic_ms;
+        // One cover setting, so a later `daita set` can turn it off (#559).
+        self.traffic_defense.cover_interval_ms = cover_traffic_ms;
     }
 
     /// Whether to learn this node's public address from what its peers
@@ -1596,6 +1583,42 @@ impl PeerManager {
         )
     }
 
+    /// `base` with `over` applied, by the config file's rule
+    /// ([`crate::config::resolve_traffic_defense`]), against this daemon's
+    /// `obf_psk` and transport (`yipctl daita set`, #559).
+    pub fn resolve_traffic_defense(
+        &self,
+        base: TrafficDefenseConfig,
+        asked: bool,
+        over: crate::config::DefenseOverrides,
+    ) -> Result<TrafficDefenseConfig, String> {
+        crate::config::resolve_traffic_defense(
+            base,
+            asked,
+            over,
+            self.transport_mode,
+            self.obf_key.is_some(),
+        )
+    }
+
+    /// On a sharded node with a DAITA defence on, what does not run on
+    /// every shard (#559): per-peer DAITA engines and cover traffic run on
+    /// shard 0 only, which carries about one in `shards` of each peer's
+    /// packets. Size-bucket padding and jitter apply on every shard.
+    pub fn daita_shard_note(&self) -> Option<String> {
+        let td = &self.traffic_defense;
+        let partial =
+            td.daita_profile != yip_obf::DaitaProfile::Off || td.cover_interval_ms.is_some();
+        (self.num_shards > 1 && self.obf_key.is_some() && partial).then(|| {
+            format!(
+                "partly active on this {}-shard node: DAITA engines and cover traffic run on \
+                 shard 0 only, about 1 in {} of each peer's packets; size buckets and jitter \
+                 apply on every shard",
+                self.num_shards, self.num_shards
+            )
+        })
+    }
+
     /// The wire transport this daemon was started with (`transport=`).
     pub fn set_transport_mode(&mut self, mode: crate::config::TransportMode) {
         self.transport_mode = mode;
@@ -1610,26 +1633,12 @@ impl PeerManager {
         }
     }
 
-    /// A worker shard did not get a settings message (its ring was full):
-    /// queue this shard's current setting of that kind again, not the lost
-    /// message, which a newer one may have replaced (#559).
-    pub(crate) fn shard_config_lost(&mut self, kind: crate::sharding::ShardConfigKind) {
-        use crate::sharding::{ShardConfigKind, ShardMsg};
-        let msg = match kind {
-            ShardConfigKind::TrafficDefense => {
-                ShardMsg::TrafficDefense(Box::new(self.traffic_defense.clone()))
-            }
-            ShardConfigKind::Fec => ShardMsg::FecConfig(self.fec_config),
-            ShardConfigKind::SplitTunnel => ShardMsg::SplitTunnel(self.split_tunnel.config()),
-        };
-        // Once: a later loss queues it again.
-        if !self
-            .shard_msgs
-            .iter()
-            .any(|m| m.config_kind() == Some(kind))
-        {
-            self.queue_shard_config(msg);
-        }
+    /// Put messages a full worker queue turned away back at the front of
+    /// the queue, ahead of anything queued since, for the next round
+    /// ([`crate::sharding::share_with_shards`]).
+    pub fn hold_shard_msgs(&mut self, mut msgs: Vec<crate::sharding::ShardMsg>) {
+        msgs.append(&mut self.shard_msgs);
+        self.shard_msgs = msgs;
     }
 
     /// This shard's FEC, DAITA and split-tunnel counters, for the status
@@ -1871,12 +1880,29 @@ impl PeerManager {
         domains: Option<Vec<String>>,
         apps: Option<Vec<String>>,
     ) -> Result<crate::control::SplitTunnelConfig, String> {
+        // #559: the rules read an IP header, which a TAP frame does not
+        // start with.
+        if self.mode == TunnelMode::L2Tap {
+            return Err(
+                "split-tunnel rules match IP packets: this node runs in L2 (TAP) mode, \
+                 where they would read Ethernet frames"
+                    .into(),
+            );
+        }
         let next = self
             .split_tunnel
             .with_changes(enabled, mode, cidrs, domains, apps)?;
         self.apply_split_tunnel(next.config());
         self.queue_shard_config(crate::sharding::ShardMsg::SplitTunnel(next.config()));
         Ok(self.split_tunnel.config())
+    }
+
+    /// Whether a packet for `dst` is one the split rules keep out of the
+    /// tunnel (dropped, counted as blocked). The mesh's own addresses never
+    /// are: they only go through the tunnel, and include mode used to cut
+    /// them off (#559).
+    fn split_blocks(&self, dst: IpAddr) -> bool {
+        self.split_tunnel.should_block(dst) && !in_mesh(dst, self.local_ipv4)
     }
 
     /// Lookup a peer index by full hex public key, short hex prefix, IPv6 address, endpoint, or index (#187, #185).
@@ -3116,19 +3142,9 @@ impl PeerManager {
         std::mem::take(&mut self.peer_removals)
     }
 
-    /// Drain queued dynamic config reloads for cross-shard broadcast.
-    pub fn drain_config_reloads(&mut self) -> Vec<Option<String>> {
-        std::mem::take(&mut self.config_reloads)
-    }
-
     /// Queue a peer removal for cross-shard broadcast.
     pub fn queue_peer_removal(&mut self, pubkey: [u8; 32]) {
         self.peer_removals.push(pubkey);
-    }
-
-    /// Queue a dynamic config reload for cross-shard broadcast.
-    pub fn queue_config_reload(&mut self, path: Option<String>) {
-        self.config_reloads.push(path);
     }
 
     /// Give the other shards a rekey's new epoch to receive under, before the
@@ -3674,6 +3690,22 @@ impl PeerManager {
             );
             restart_required.push("rendezvous_secondary");
         }
+        // Read only at start: a reload keeps the running ones and says so
+        // (#560) instead of reporting a reload that changed nothing.
+        if new_config.obf_psk.map(|p| yip_obf::derive_key(&p)) != self.obf_key {
+            eprintln!("reload_config: obf_psk changed; the running key is kept (restart required)");
+            restart_required.push("obf_psk");
+        }
+        if new_config.transport != self.transport_mode {
+            eprintln!(
+                "reload_config: transport changed; the running transport is kept (restart required)"
+            );
+            restart_required.push("transport");
+        }
+        if new_config.mtu.is_some_and(|m| m != self.mtu) {
+            eprintln!("reload_config: mtu changed; the device keeps its MTU (restart required)");
+            restart_required.push("mtu");
+        }
 
         // Keep the node's own config path when another file was named: the
         // controller state is found from it.
@@ -3799,6 +3831,16 @@ impl PeerManager {
             }
         }
 
+        // The workers re-read the file now, ahead of the settings shard 0
+        // queues below, so those (as shard 0 decided them) are what they
+        // keep (#559).
+        if self.shard_id == 0 && self.num_shards > 1 {
+            self.shard_msgs
+                .push(crate::sharding::ShardMsg::ConfigReload(
+                    custom_path.map(|s| s.to_string()),
+                ));
+        }
+
         // 3. Update dynamic parameters: FEC
         if let Some(fec) = new_config.fec {
             self.set_fec_config(fec);
@@ -3813,16 +3855,17 @@ impl PeerManager {
                  take a restart)"
             );
             restart_required.push("traffic_defense");
+            // What the workers keep, whatever their own reload made of it.
+            self.queue_shard_config(crate::sharding::ShardMsg::TrafficDefense(Box::new(
+                self.traffic_defense.clone(),
+            )));
         } else {
             self.set_traffic_defense(new_config.traffic_defense.clone());
         }
-        self.set_cover_traffic_ms(new_config.cover_traffic_ms);
         self.set_learn_address(new_config.learn_address);
 
-        // 5. Update MTU and static allowed_ips tables if configured
-        if let Some(mtu) = new_config.mtu {
-            self.mtu = mtu;
-        }
+        // 5. Static allowed_ips tables (the MTU is set on the device at
+        // start only, see above)
         let reload_v4: Vec<(Ipv4Addr, u8)> = new_config
             .peer_allowed_ips
             .values()
@@ -3846,16 +3889,6 @@ impl PeerManager {
 
         self.metrics
             .update_shard_peer_stats(self.shard_id, self.list_peers());
-
-        // In line with the FEC and DAITA settings queued above and any
-        // `yipctl` change after it, so a worker cannot apply them out of
-        // order (#559).
-        if self.shard_id == 0 && self.num_shards > 1 {
-            self.shard_msgs
-                .push(crate::sharding::ShardMsg::ConfigReload(
-                    custom_path.map(|s| s.to_string()),
-                ));
-        }
 
         Ok(ReloadReport {
             path,
@@ -4317,7 +4350,7 @@ impl Dispatch for PeerManager {
                     continue;
                 }
                 if let Some(dst) = crate::control::extract_ip_dst(inner) {
-                    if self.split_tunnel.should_block(dst) {
+                    if self.split_blocks(dst) {
                         // Dropped: nothing routes it outside the tunnel (#559).
                         self.split_tunnel.record_blocked(inner.len() as u64);
                         self.metrics
@@ -4679,7 +4712,7 @@ impl PeerManager {
             return;
         }
         if let Some(dst) = crate::control::extract_ip_dst(inner) {
-            if self.split_tunnel.should_block(dst) {
+            if self.split_blocks(dst) {
                 // Dropped: nothing routes it outside the tunnel (#559).
                 self.split_tunnel.record_blocked(inner.len() as u64);
                 self.metrics
@@ -5031,7 +5064,8 @@ impl PeerManager {
         if self.idle_until_ms.get(i).is_some_and(|&t| now_ms < t) {
             return false;
         }
-        let cover = self.cover_traffic_ms.is_some() || self.peers[i].daita_engine.is_some();
+        let cover = self.traffic_defense.cover_interval_ms.is_some()
+            || self.peers[i].daita_engine.is_some();
         let idle = match &self.peers[i].state {
             PeerSessionState::Established(epochs) => {
                 !(cover
@@ -5410,10 +5444,9 @@ impl PeerManager {
         // ── idle cover traffic (3b Task 4 / DAITA) ──────────────────────────
         // Opt-in decoy traffic: only when obfuscation is on AND either
         // `traffic_defense.cover_interval_ms` or `cover_traffic_ms` is configured.
-        let base_iv_opt = self
-            .traffic_defense
-            .cover_interval_ms
-            .or(self.cover_traffic_ms);
+        // The legacy `cover_traffic_ms` is folded in at configuration, so
+        // `daita set -p off` or `--cover-interval 0` stops it too (#559).
+        let base_iv_opt = self.traffic_defense.cover_interval_ms;
         if let (true, Some(base_iv)) = (self.obf_key.is_some(), base_iv_opt) {
             let max_budget = 1420.max(OBF_MTU_BUDGET);
             let mut valid_buckets = [0usize; 8];
@@ -5882,6 +5915,18 @@ pub(crate) fn recovery_rate_pct(recovered: u64, lost: u64) -> Option<f32> {
 }
 
 /// Why `peer add --transport` and `peer set-transport` are refused (#560).
+/// Whether `ip` is one of the mesh's own addresses: the self-certifying
+/// `fd00::/8` range, or this node's mesh IPv4 subnet.
+pub(crate) fn in_mesh(ip: IpAddr, local_v4: Option<(Ipv4Addr, u8)>) -> bool {
+    match ip.to_canonical() {
+        IpAddr::V6(a) => a.octets()[0] == 0xfd,
+        IpAddr::V4(a) => local_v4.is_some_and(|(net, p)| {
+            let mask = u32::MAX.checked_shl(32 - u32::from(p.min(32))).unwrap_or(0);
+            u32::from(a) & mask == u32::from(net) & mask
+        }),
+    }
+}
+
 pub const PER_PEER_TRANSPORT_UNSUPPORTED: &str =
     "per-peer transports are not supported: every peer uses the daemon's transport \
      (transport= in the config; change it and restart yipd)";

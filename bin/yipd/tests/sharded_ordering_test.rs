@@ -551,9 +551,4 @@ fn test_cross_shard_broadcast_variants_and_sync() {
     // Manual queueing test
     pm0.queue_peer_removal(peer_pk);
     assert_eq!(pm0.drain_peer_removals(), vec![peer_pk]);
-
-    pm0.queue_config_reload(custom_path.clone());
-    let drained_reloads = pm0.drain_config_reloads();
-    assert_eq!(drained_reloads, vec![custom_path]);
-    assert!(pm0.drain_config_reloads().is_empty());
 }

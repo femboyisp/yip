@@ -4378,12 +4378,27 @@ fn control_settings_reach_every_shard_and_status_sums_them() {
         },
     ];
     for cmd in cmds {
+        let daita = matches!(cmd, ControlCmd::SetDaitaConfig { .. });
         let resp = dispatch_cmd(&mut pair.a[0], cmd, "yip0", now);
         assert!(
             matches!(resp, ControlResponse::Ack { ok: true, .. }),
             "{resp:?}"
         );
+        // #559 review: DAITA engines and cover traffic run on shard 0
+        // only; the ack and the status say so.
+        if daita {
+            assert!(
+                matches!(&resp, ControlResponse::Ack { message, .. } if message.contains("shard 0 only")),
+                "{resp:?}"
+            );
+        }
     }
+    let ControlResponse::DaitaStatus { shard_note, .. } =
+        dispatch_cmd(&mut pair.a[0], ControlCmd::GetDaitaStatus, "yip0", now)
+    else {
+        panic!("daita status");
+    };
+    assert!(shard_note.is_some_and(|n| n.contains("2-shard")));
     assert_ne!(
         pair.a[1].fec_config(),
         pair.a[0].fec_config(),
@@ -4393,6 +4408,17 @@ fn control_settings_reach_every_shard_and_status_sums_them() {
     let (s0, s1) = (&pair.a[0], &pair.a[1]);
     assert_eq!(s1.fec_config(), s0.fec_config());
     assert_eq!(s1.fec_config().preset, crate::control::FecPreset::Hostile);
+    // The worker's session sends at the new ratio, not just stores it.
+    for pm in [s0, s1] {
+        let PeerSessionState::Established(epochs) = &pm.peers[0].state else {
+            panic!("established");
+        };
+        assert!(
+            (epochs.bulk_repair_ratio() - 0.30).abs() < 1e-6,
+            "{}",
+            epochs.bulk_repair_ratio()
+        );
+    }
     assert_eq!(s1.traffic_defense, s0.traffic_defense);
     assert_eq!(
         s1.traffic_defense.preset,
@@ -4431,22 +4457,216 @@ fn control_settings_reach_every_shard_and_status_sums_them() {
     assert_eq!((blocked_packets, blocked_bytes), (1, 40));
 }
 
-/// #559: a settings message a worker's full ring dropped is sent again, as
-/// shard 0's current setting rather than the stale message.
+/// #559: a setting a worker's full queue turns away stays queued, with
+/// everything after it, and reaches the worker in order once there is room.
 #[test]
-fn a_lost_settings_message_is_resent_as_the_current_setting() {
-    use crate::sharding::{ShardConfigKind, ShardMsg};
+fn a_setting_lost_on_a_full_worker_queue_is_sent_again_in_order() {
+    use crate::control::{FecConfig, FecPreset};
     let mut pair = ShardedPair::new(2);
-    let mut fec = pair.a[0].fec_config();
-    fec.redundancy_pct = 40;
-    pair.a[0].set_fec_config(fec);
-    let _ = pair.a[0].drain_shard_msgs().count(); // lost on the way
-    fec.redundancy_pct = 45;
-    pair.a[0].apply_fec_config(fec);
-    pair.a[0].shard_config_lost(ShardConfigKind::Fec);
-    pair.a[0].shard_config_lost(ShardConfigKind::Fec);
-    let msgs: Vec<ShardMsg> = pair.a[0].drain_shard_msgs().collect();
-    assert_eq!(msgs, [ShardMsg::FecConfig(fec)], "once, the current value");
+    let (tx, rx) = yip_io::spsc::spsc_channel::<ShardMsg, 4>();
+    let tx = [Some(tx)];
+    while tx[0]
+        .as_ref()
+        .unwrap()
+        .push(ShardMsg::SessionDropped([0; 32]))
+        .is_ok()
+    {}
+    let hostile = FecPreset::Hostile.default_config();
+    let custom = FecConfig {
+        preset: FecPreset::Custom,
+        redundancy_pct: 40,
+    };
+    pair.a[0].set_fec_config(hostile);
+    pair.a[0].set_fec_config(custom);
+    crate::sharding::share_with_shards(&mut pair.a[0], &tx);
+    assert_eq!(
+        pair.a[0].shard_msgs,
+        [ShardMsg::FecConfig(hostile), ShardMsg::FecConfig(custom)],
+        "both held, in order"
+    );
+    while rx.pop().is_some() {}
+    crate::sharding::share_with_shards(&mut pair.a[0], &tx);
+    assert!(pair.a[0].shard_msgs.is_empty());
+    let got: Vec<ShardMsg> = std::iter::from_fn(|| rx.pop()).collect();
+    assert_eq!(
+        got,
+        [ShardMsg::FecConfig(hostile), ShardMsg::FecConfig(custom)]
+    );
+    for msg in &got {
+        crate::sharding::apply_shard_config(&mut pair.a[1], msg);
+    }
+    assert_eq!(
+        pair.a[1].fec_config(),
+        custom,
+        "the worker ends on the latest"
+    );
+}
+
+/// A temp dir removed however the test ends.
+struct ReloadDir(std::path::PathBuf);
+impl Drop for ReloadDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+/// A peer manager with `obf_psk` [0x5a; 32], and a reload of its config
+/// file with `extra` lines added.
+fn reloadable(
+    name: &str,
+) -> (
+    PeerManager,
+    ReloadDir,
+    impl Fn(&mut PeerManager, &str) -> ReloadReport,
+) {
+    let hex = |b: &[u8]| b.iter().map(|x| format!("{x:02x}")).collect::<String>();
+    let local = generate_keypair();
+    let mut pm = PeerManager::new(
+        local.private,
+        local.public,
+        &[],
+        TunnelMode::L3Tun,
+        None,
+        None,
+        false,
+    );
+    pm.set_obf_psk(Some([0x5a; 32]));
+    let dir = ReloadDir(std::env::temp_dir().join(format!("yipd-{name}-{}", std::process::id())));
+    std::fs::create_dir_all(&dir.0).unwrap();
+    #[cfg(unix)]
+    std::fs::set_permissions(&dir.0, std::os::unix::fs::PermissionsExt::from_mode(0o700)).unwrap();
+    let conf = dir.0.join("yipd.conf");
+    let base = format!(
+        "local_private={}\nlocal_public={}\n\
+         peer_public=0303030303030303030303030303030303030303030303030303030303030303\n\
+         peer_endpoint=127.0.0.1:51820\nlisten=127.0.0.1:{}\ndevice=yip0\nmtu=1420\n",
+        hex(&local.private),
+        hex(&local.public),
+        pm.listen_port
+    );
+    let reload = move |pm: &mut PeerManager, extra: &str| {
+        std::fs::write(&conf, format!("{base}{extra}")).unwrap();
+        pm.reload_config(Some(conf.to_str().unwrap())).unwrap()
+    };
+    (pm, dir, reload)
+}
+
+/// #559 review: a node with only the legacy `cover_traffic_ms` failed
+/// every reload, and `daita set -p off` left its decoys running.
+#[test]
+fn legacy_cover_traffic_reloads_and_daita_off_stops_it() {
+    let (mut pm, _dir, reload) = reloadable("reload-cover");
+    let psk = "obf_psk=5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a\n";
+    let r = reload(&mut pm, &format!("{psk}cover_traffic_ms=250\n"));
+    assert!(r.restart_required.is_empty(), "{r:?}");
+    assert_eq!(pm.traffic_defense.cover_interval_ms, Some(250));
+    let now = std::time::Instant::now();
+    let off = crate::control::ControlCmd::SetDaitaConfig {
+        preset: Some("off".into()),
+        buckets: None,
+        cover_interval_ms: None,
+        cover_burst_max: None,
+        jitter_max_ms: None,
+    };
+    let resp = crate::control::dispatch_cmd(&mut pm, off, "yip0", now);
+    assert!(
+        matches!(resp, crate::control::ControlResponse::Ack { ok: true, .. }),
+        "{resp:?}"
+    );
+    assert_eq!(pm.traffic_defense.cover_interval_ms, None, "no decoys left");
+    // `--cover-interval 0` turns it off too.
+    pm.set_cover_traffic_ms(Some(250));
+    let resp = crate::control::dispatch_cmd(
+        &mut pm,
+        crate::control::ControlCmd::SetDaitaConfig {
+            preset: None,
+            buckets: None,
+            cover_interval_ms: Some(0),
+            cover_burst_max: None,
+            jitter_max_ms: None,
+        },
+        "yip0",
+        now,
+    );
+    assert!(
+        matches!(resp, crate::control::ControlResponse::Ack { ok: true, .. }),
+        "{resp:?}"
+    );
+    assert_eq!(pm.traffic_defense.cover_interval_ms, None);
+}
+
+/// #560 review: a reload took a changed `obf_psk`, `transport` or `mtu`
+/// as done; they are read at start only.
+#[test]
+fn reload_lists_obf_psk_transport_and_mtu_as_restart_required() {
+    let (mut pm, _dir, reload) = reloadable("reload-restart");
+    let psk = "obf_psk=5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a\n";
+    assert!(reload(&mut pm, psk).restart_required.is_empty());
+    let other = psk.replace("5a5a", "6b6b");
+    let r = reload(&mut pm, &other);
+    assert!(r.restart_required.contains(&"obf_psk"), "{r:?}");
+    let r = reload(&mut pm, &format!("{psk}mtu=1280\n"));
+    assert!(r.restart_required.contains(&"mtu"), "{r:?}");
+    assert_eq!(pm.mtu(), 1420, "the device keeps its MTU");
+    let r = reload(&mut pm, "transport=tls\n");
+    assert!(r.restart_required.contains(&"transport"), "{r:?}");
+}
+
+/// #559 review: `split set` read MAC bytes as an IP header on TAP nodes.
+#[test]
+fn split_rules_are_refused_in_l2_mode() {
+    let local = generate_keypair();
+    let mut pm = PeerManager::new(
+        local.private,
+        local.public,
+        &[],
+        TunnelMode::L2Tap,
+        None,
+        None,
+        false,
+    );
+    let e = pm
+        .set_split_tunnel_config(
+            Some(true),
+            None,
+            Some(vec!["10.0.0.0/8".into()]),
+            None,
+            None,
+        )
+        .unwrap_err();
+    assert!(e.contains("L2 (TAP)"), "{e}");
+    assert!(!pm.split_tunnel.enabled);
+}
+
+/// #559 review: include mode cut off the mesh's own addresses.
+#[test]
+fn include_mode_never_blocks_mesh_addresses() {
+    let mut pm = testutil::test_peer_manager();
+    pm.set_local_ipv4(Some((Ipv4Addr::new(100, 64, 0, 1), 10)));
+    pm.set_split_tunnel_config(
+        Some(true),
+        Some(crate::control::SplitMode::Include),
+        Some(vec!["192.0.2.0/24".into()]),
+        None,
+        None,
+    )
+    .unwrap();
+    assert!(pm.split_blocks("198.51.100.1".parse().unwrap()));
+    assert!(!pm.split_blocks("192.0.2.9".parse().unwrap()));
+    assert!(!pm.split_blocks("100.64.3.4".parse().unwrap()), "mesh IPv4");
+    assert!(!pm.split_blocks("fd00::1234".parse().unwrap()), "mesh IPv6");
+}
+
+/// #560 review: FEC `off` was a floor of 0 that loss raised again.
+#[test]
+fn fec_off_is_off_on_the_session() {
+    let mut pair = ShardedPair::new(1);
+    pair.a[0].set_fec_config(crate::control::FecPreset::Off.default_config());
+    let PeerSessionState::Established(epochs) = &pair.a[0].peers[0].state else {
+        panic!("established");
+    };
+    assert!(epochs.current().fec_off());
+    assert_eq!(epochs.bulk_repair_ratio(), 0.0);
 }
 
 fn delivers(out: &DispatchOut<'_>) -> bool {
@@ -4748,7 +4968,7 @@ fn peers_with_pending_work_are_never_treated_as_idle() {
     let base = 100_000;
     type Setup = fn(&mut PeerManager);
     let setups: [(&str, Setup); 4] = [
-        ("cover traffic", |pm| pm.cover_traffic_ms = Some(1_000)),
+        ("cover traffic", |pm| pm.set_cover_traffic_ms(Some(1_000))),
         ("daita engine", |pm| {
             pm.peers[0].daita_engine =
                 yip_obf::DaitaEngine::new(yip_obf::DaitaProfile::Front, std::time::Instant::now())

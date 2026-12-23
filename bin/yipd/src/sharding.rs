@@ -676,24 +676,17 @@ pub enum ShardMsg {
     SplitTunnel(crate::control::SplitTunnelConfig),
 }
 
-/// Which setting a settings message carries, to send it again when a
-/// worker's ring was full (#559).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ShardConfigKind {
-    TrafficDefense,
-    Fec,
-    SplitTunnel,
-}
-
 impl ShardMsg {
-    /// The setting this message carries, if it is a settings message.
-    pub fn config_kind(&self) -> Option<ShardConfigKind> {
-        match self {
-            Self::TrafficDefense(_) => Some(ShardConfigKind::TrafficDefense),
-            Self::FecConfig(_) => Some(ShardConfigKind::Fec),
-            Self::SplitTunnel(_) => Some(ShardConfigKind::SplitTunnel),
-            _ => None,
-        }
+    /// Whether this message is a config reload or a setting from shard 0
+    /// (#559): these must reach every worker, in order.
+    pub fn is_ordered_config(&self) -> bool {
+        matches!(
+            self,
+            Self::ConfigReload(_)
+                | Self::TrafficDefense(_)
+                | Self::FecConfig(_)
+                | Self::SplitTunnel(_)
+        )
     }
 }
 
@@ -1002,30 +995,40 @@ pub fn reset_shutdown() {
 /// ([`PeerManager::relay_via_lost`](crate::peer_manager::PeerManager::relay_via_lost)),
 /// so the next tick announces it again instead of leaving that worker
 /// sending to the old relay.
+///
+/// A config reload or a setting from shard 0 (#559) must reach every worker
+/// in order: when a full queue drops one, it and every message after it
+/// stay queued, in order, for the next call.
 pub(crate) fn share_with_shards<const CAP: usize>(
     manager: &mut crate::peer_manager::PeerManager,
     tx_channels: &[Option<yip_io::spsc::SpscProducer<OutboundPacket, CAP>>],
 ) {
-    // Allocates only when a `RelayVia` or a settings message is dropped.
+    // Allocates only when there is something to send.
     let mut lost: Vec<[u8; 32]> = Vec::new();
-    let mut lost_config: Vec<ShardConfigKind> = Vec::new();
-    for msg in manager.drain_shard_msgs() {
+    let mut msgs: Vec<ShardMsg> = manager.drain_shard_msgs().collect();
+    let mut held_from = None;
+    for (i, msg) in msgs.iter().enumerate() {
         let mut delivered = true;
         for tx in tx_channels.iter().flatten() {
             delivered &= push_spsc(tx, msg.clone());
         }
-        if let (false, ShardMsg::RelayVia { peer_pk, .. }) = (delivered, &msg) {
+        if let (false, ShardMsg::RelayVia { peer_pk, .. }) = (delivered, msg) {
             lost.push(*peer_pk);
         }
-        if let (false, Some(kind)) = (delivered, msg.config_kind()) {
-            lost_config.push(kind);
+        // A reload or setting a full queue turned away stays queued, with
+        // everything after it, for the next round: no worker misses one or
+        // applies them out of order (a worker that took it already gets it
+        // again, which changes nothing).
+        if !delivered && msg.is_ordered_config() {
+            held_from = Some(i);
+            break;
         }
+    }
+    if let Some(i) = held_from {
+        manager.hold_shard_msgs(msgs.split_off(i));
     }
     for peer_pk in lost {
         manager.relay_via_lost(&peer_pk);
-    }
-    for kind in lost_config {
-        manager.shard_config_lost(kind);
     }
 }
 
@@ -2090,13 +2093,6 @@ pub fn run_sharded(config: Config, num_shards: usize) -> io::Result<()> {
                                     for k in 1..num_shards {
                                         if let Some(Some(ref tx)) = tx_channels.get(k) {
                                             push_spsc(tx, ShardMsg::PeerRemoval(pk));
-                                        }
-                                    }
-                                }
-                                for path in manager.drain_config_reloads() {
-                                    for k in 1..num_shards {
-                                        if let Some(Some(ref tx)) = tx_channels.get(k) {
-                                            push_spsc(tx, ShardMsg::ConfigReload(path.clone()));
                                         }
                                     }
                                 }

@@ -510,6 +510,10 @@ pub enum ControlResponse {
         decoy_packets_tx: u64,
         decoy_bytes_tx: u64,
         padding_ratio_pct: f32,
+        /// What of the defence does not run on every shard of a sharded
+        /// node (#559); absent when it all does.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        shard_note: Option<String>,
     },
     Routes {
         ok: bool,
@@ -791,10 +795,69 @@ impl FecConfig {
     /// overridden percentage, is an operator asking for that much parity always.
     pub fn parity_floor_pct(&self) -> Option<u8> {
         let nominal = FecPreset::Adaptive.default_config().redundancy_pct;
-        if self.preset == FecPreset::Adaptive && self.redundancy_pct == nominal {
+        if self.preset == FecPreset::Off
+            || (self.preset == FecPreset::Adaptive && self.redundancy_pct == nominal)
+        {
             None
         } else {
             Some(self.redundancy_pct)
+        }
+    }
+
+    /// Whether FEC is off: no parity and no up-front copies at any loss
+    /// (#560: `off` used to be a floor of 0 that the controller raised
+    /// again after loss).
+    pub fn is_off(&self) -> bool {
+        self.preset == FecPreset::Off
+    }
+
+    /// The configuration an operator asked for with a preset and/or a
+    /// parity percentage (`yipctl fec set -p/-r`, `fec_preset=` /
+    /// `fec_redundancy=`) (#560). One rule for both:
+    ///
+    /// - A percentage alone pins that much parity: preset `custom`.
+    /// - `off`, `low` and `hostile` fix their percentage (0, 5, 30): naming
+    ///   one with its own value applies it, with any other value is refused.
+    /// - `adaptive` follows measured loss, so it takes no percentage.
+    /// - `custom` takes any percentage.
+    pub fn from_request(
+        preset: Option<FecPreset>,
+        redundancy_pct: Option<u8>,
+    ) -> Result<FecConfig, String> {
+        if let Some(pct) = redundancy_pct {
+            if pct > 100 {
+                return Err(format!(
+                    "redundancy percentage must be between 0 and 100, got {pct}"
+                ));
+            }
+        }
+        match (preset, redundancy_pct) {
+            (None, None) => Err(
+                "nothing to change: give a preset (off, low, adaptive, hostile, custom) \
+                 and/or a redundancy percentage"
+                    .into(),
+            ),
+            (None, Some(pct)) | (Some(FecPreset::Custom), Some(pct)) => Ok(FecConfig {
+                preset: FecPreset::Custom,
+                redundancy_pct: pct,
+            }),
+            (Some(p), None) => Ok(p.default_config()),
+            (Some(FecPreset::Adaptive), Some(pct)) => Err(format!(
+                "preset adaptive follows measured loss and takes no redundancy \
+                 percentage: use preset custom for a fixed {pct}%"
+            )),
+            (Some(p), Some(pct)) => {
+                let fixed = p.default_config();
+                if fixed.redundancy_pct == pct {
+                    Ok(fixed)
+                } else {
+                    Err(format!(
+                        "preset {} fixes redundancy at {}%: use preset custom for {pct}%",
+                        p.as_str(),
+                        fixed.redundancy_pct
+                    ))
+                }
+            }
         }
     }
 }
@@ -1198,13 +1261,40 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_fec_request_applies_what_was_asked_or_says_why_not() {
+        let req = |p: Option<FecPreset>, r: Option<u8>| FecConfig::from_request(p, r);
+        let cfg = |preset, redundancy_pct| FecConfig {
+            preset,
+            redundancy_pct,
+        };
+        // #560: `-p hostile -r 30` was silently `custom`.
+        assert_eq!(
+            req(Some(FecPreset::Hostile), Some(30)),
+            Ok(cfg(FecPreset::Hostile, 30))
+        );
+        let e = req(Some(FecPreset::Hostile), Some(25)).unwrap_err();
+        assert!(e.contains("fixes redundancy at 30%"), "{e}");
+        // `-r 12` on the default preset pinned nothing.
+        assert_eq!(req(None, Some(12)), Ok(cfg(FecPreset::Custom, 12)));
+        assert_eq!(req(None, Some(12)).unwrap().parity_floor_pct(), Some(12));
+        assert!(req(Some(FecPreset::Adaptive), Some(12)).is_err());
+        assert_eq!(
+            req(Some(FecPreset::Custom), Some(7)),
+            Ok(cfg(FecPreset::Custom, 7))
+        );
+        assert_eq!(req(Some(FecPreset::Off), None), Ok(cfg(FecPreset::Off, 0)));
+        assert!(req(None, None).is_err());
+        assert!(req(None, Some(101)).is_err());
+        // Off is a ceiling, not a floor.
+        assert!(cfg(FecPreset::Off, 0).is_off());
+        assert_eq!(cfg(FecPreset::Off, 0).parity_floor_pct(), None);
+    }
+
+    #[test]
     fn only_stock_adaptive_has_no_parity_floor() {
         assert_eq!(FecConfig::default().parity_floor_pct(), None);
-        for (preset, pct) in [
-            (FecPreset::Off, 0),
-            (FecPreset::Low, 5),
-            (FecPreset::Hostile, 30),
-        ] {
+        assert_eq!(FecPreset::Off.default_config().parity_floor_pct(), None);
+        for (preset, pct) in [(FecPreset::Low, 5), (FecPreset::Hostile, 30)] {
             assert_eq!(preset.default_config().parity_floor_pct(), Some(pct));
         }
         let pinned = FecConfig {

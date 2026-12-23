@@ -164,6 +164,68 @@ impl PeerConfig {
 /// raw-UDP transport (QUIC and TLS bring their own framing) and `obf_psk`,
 /// without which no bucket padding or cover traffic is sent. The bucket,
 /// jitter, burst and cover-interval ranges hold either way.
+/// The largest useful size bucket: no tunnel datagram is larger.
+pub const MAX_DEFENSE_BUCKET: usize = 1420;
+
+/// Traffic-defence settings given on top of a base: the config file's
+/// `defense_*` keys over its preset, or `yipctl daita set` options over the
+/// running settings.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct DefenseOverrides {
+    pub buckets: Option<Vec<usize>>,
+    /// `Some(0)` turns cover traffic off (`daita set --cover-interval 0`).
+    pub cover_interval_ms: Option<u64>,
+    pub cover_burst_max: Option<u64>,
+    pub jitter_max_ms: Option<u64>,
+}
+
+impl DefenseOverrides {
+    /// Whether nothing is overridden.
+    pub fn is_empty(&self) -> bool {
+        *self == Self::default()
+    }
+}
+
+/// `base` with `over` applied, checked as the config file is (#559): the
+/// one rule for the config file, `reload` and `daita set`. `asked` is
+/// whether the base itself asks for a defence (a preset other than off);
+/// every override does too, except turning cover traffic off. Size buckets
+/// under the `off` preset are refused: nothing pads to them.
+pub fn resolve_traffic_defense(
+    mut base: TrafficDefenseConfig,
+    asked: bool,
+    over: DefenseOverrides,
+    transport: TransportMode,
+    has_obf_psk: bool,
+) -> Result<TrafficDefenseConfig, String> {
+    let enabled = asked
+        || over.buckets.is_some()
+        || over.cover_interval_ms.is_some_and(|c| c != 0)
+        || over.cover_burst_max.is_some()
+        || over.jitter_max_ms.is_some();
+    if let Some(b) = over.buckets {
+        base.buckets = b;
+    }
+    if let Some(c) = over.cover_interval_ms {
+        base.cover_interval_ms = (c != 0).then_some(c);
+    }
+    if let Some(b) = over.cover_burst_max {
+        base.cover_burst_max = b;
+    }
+    if let Some(j) = over.jitter_max_ms {
+        base.jitter_max_ms = j;
+    }
+    if base.preset == yip_obf::TrafficDefensePreset::Off && !base.buckets.is_empty() {
+        return Err(
+            "size buckets pad nothing under the off preset: choose a preset (balanced or \
+             paranoid) as well"
+                .into(),
+        );
+    }
+    validate_traffic_defense(&base, enabled, transport, has_obf_psk)?;
+    Ok(base)
+}
+
 pub fn validate_traffic_defense(
     cfg: &TrafficDefenseConfig,
     enabled: bool,
@@ -185,9 +247,10 @@ pub fn validate_traffic_defense(
         }
         let mut prev = 0usize;
         for &b in &cfg.buckets {
-            if !(64..=1500).contains(&b) {
+            // A datagram is at most 1420 bytes: a larger bucket is never used.
+            if !(64..=MAX_DEFENSE_BUCKET).contains(&b) {
                 return Err(format!(
-                    "defense_buckets values must be between 64 and 1500, got {b}"
+                    "defense_buckets values must be between 64 and {MAX_DEFENSE_BUCKET}, got {b}"
                 ));
             }
             if b <= prev {
@@ -244,13 +307,17 @@ impl TrafficDefenseConfig {
         self
     }
 
-    /// Whether any defence is asked for: a preset, a DAITA profile, size
-    /// buckets or cover traffic. Plain `Off` is not.
+    /// Whether a defence that needs `obf_psk` is set: a preset, a DAITA
+    /// profile, size buckets, bursts or jitter. Cover traffic alone is not:
+    /// the legacy `cover_traffic_ms` sets it too and runs only with
+    /// `obf_psk` (#559: counting it made every reload of such a node fail).
     pub fn is_enabled(&self) -> bool {
-        self.preset != yip_obf::TrafficDefensePreset::Off
-            || self.daita_profile != yip_obf::DaitaProfile::Off
+        let off = Self::default();
+        self.preset != off.preset
+            || self.daita_profile != off.daita_profile
             || !self.buckets.is_empty()
-            || self.cover_interval_ms.is_some()
+            || self.cover_burst_max != off.cover_burst_max
+            || self.jitter_max_ms != off.jitter_max_ms
     }
 }
 
@@ -1880,42 +1947,31 @@ impl Config {
             }
         }
 
-        // Traffic defense (DAITA) preset expansion and granular overrides
-        let defense_enabled = raw_defense_preset
-            .is_some_and(|p| p != yip_obf::TrafficDefensePreset::Off)
-            || raw_defense_buckets.is_some()
-            || raw_defense_cover_interval_ms.is_some()
-            || raw_defense_cover_burst_max.is_some()
-            || raw_defense_jitter_max_ms.is_some();
-
+        // Traffic defense (DAITA): the preset's defaults (the legacy
+        // `cover_traffic_ms` standing in for its cover interval), then the
+        // `defense_*` keys, checked by the rule `daita set` uses (#559).
         let preset = raw_defense_preset.unwrap_or(yip_obf::TrafficDefensePreset::Off);
-        let buckets = raw_defense_buckets.unwrap_or_else(|| preset.default_buckets().to_vec());
-        let cover_interval_ms = raw_defense_cover_interval_ms
-            .or(cover_traffic_ms)
-            .or_else(|| preset.default_cover_interval_ms());
-        let cover_burst_max =
-            raw_defense_cover_burst_max.unwrap_or_else(|| preset.default_cover_burst_max());
-        let jitter_max_ms =
-            raw_defense_jitter_max_ms.unwrap_or_else(|| preset.default_jitter_max_ms());
-
-        let daita_profile = match preset {
-            yip_obf::TrafficDefensePreset::Off => yip_obf::DaitaProfile::Off,
-            yip_obf::TrafficDefensePreset::Balanced => yip_obf::DaitaProfile::Balanced,
-            yip_obf::TrafficDefensePreset::Paranoid => yip_obf::DaitaProfile::Paranoid,
-        };
-
-        let traffic_defense = TrafficDefenseConfig {
+        let base = TrafficDefenseConfig {
             preset,
-            buckets,
-            cover_interval_ms,
-            cover_burst_max,
-            jitter_max_ms,
-            daita_profile,
+            buckets: preset.default_buckets().to_vec(),
+            cover_interval_ms: cover_traffic_ms.or_else(|| preset.default_cover_interval_ms()),
+            cover_burst_max: preset.default_cover_burst_max(),
+            jitter_max_ms: preset.default_jitter_max_ms(),
+            daita_profile: match preset {
+                yip_obf::TrafficDefensePreset::Off => yip_obf::DaitaProfile::Off,
+                yip_obf::TrafficDefensePreset::Balanced => yip_obf::DaitaProfile::Balanced,
+                yip_obf::TrafficDefensePreset::Paranoid => yip_obf::DaitaProfile::Paranoid,
+            },
         };
-
-        validate_traffic_defense(
-            &traffic_defense,
-            defense_enabled,
+        let traffic_defense = resolve_traffic_defense(
+            base,
+            preset != yip_obf::TrafficDefensePreset::Off,
+            DefenseOverrides {
+                buckets: raw_defense_buckets,
+                cover_interval_ms: raw_defense_cover_interval_ms,
+                cover_burst_max: raw_defense_cover_burst_max,
+                jitter_max_ms: raw_defense_jitter_max_ms,
+            },
             transport,
             obf_psk.is_some(),
         )
@@ -2001,18 +2057,13 @@ impl Config {
             SocketAddr::new(std::net::Ipv4Addr::UNSPECIFIED.into(), DEFAULT_LISTEN_PORT)
         });
 
+        // The same rule as `yipctl fec set` (#560): a fixed preset with
+        // another percentage is refused, a percentage alone is `custom`.
         let fec = if raw_fec_preset.is_some() || raw_fec_redundancy.is_some() {
-            let base_preset = raw_fec_preset.unwrap_or_default();
-            let mut cfg = base_preset.default_config();
-            if let Some(pct) = raw_fec_redundancy {
-                cfg.redundancy_pct = pct;
-                if cfg.preset != yip_proto::control::FecPreset::Custom
-                    && cfg.preset != yip_proto::control::FecPreset::Adaptive
-                {
-                    cfg.preset = yip_proto::control::FecPreset::Custom;
-                }
-            }
-            Some(cfg)
+            Some(
+                yip_proto::control::FecConfig::from_request(raw_fec_preset, raw_fec_redundancy)
+                    .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, format!("fec: {e}")))?,
+            )
         } else {
             None
         };
@@ -4148,7 +4199,7 @@ local_public=0000000000000000000000000000000000000000000000000000000000000002
         };
         assert!(check(&small, true, T::RawUdp, true)
             .unwrap_err()
-            .contains("between 64 and 1500"));
+            .contains("between 64 and 1420"));
         let jittery = TrafficDefenseConfig {
             jitter_max_ms: 11,
             ..on.clone()
@@ -4289,6 +4340,41 @@ local_public=0000000000000000000000000000000000000000000000000000000000000002
         // bucket > 1500
         let text_bucket_large = format!("{base}defense_buckets=512,1600\n");
         assert!(Config::parse(&text_bucket_large).is_err());
+        // #559 review: no datagram is larger than 1420 bytes.
+        let text_bucket_1421 = format!("{base}defense_buckets=512,1421\n");
+        assert!(Config::parse(&text_bucket_1421).is_err());
+        assert!(Config::parse(&format!("{base}defense_buckets=512,1420\n")).is_ok());
+        // Buckets under the off preset pad nothing.
+        let off = base.replace("traffic_defense=balanced\n", "");
+        let err = Config::parse(&format!("{off}defense_buckets=512,1420\n")).unwrap_err();
+        assert!(err.to_string().contains("off preset"), "{err}");
+    }
+
+    /// #559 review: the legacy `cover_traffic_ms` alone is no defence that
+    /// needs `obf_psk` (every reload of such a node failed), and #560: the
+    /// FEC keys follow `yipctl fec set`'s rule.
+    #[test]
+    fn legacy_cover_traffic_and_fec_keys_parse_by_the_shared_rules() {
+        let base = "device=yip0\nlisten=0.0.0.0:443\n\
+                    local_private=0000000000000000000000000000000000000000000000000000000000000001\n\
+                    local_public=0000000000000000000000000000000000000000000000000000000000000002\n\
+                    peer_endpoint=10.0.0.2:443\npeer_public=00000000000000000000000000000000000000000000000000000000000000bb\n";
+        let cfg = Config::parse(&format!("{base}cover_traffic_ms=250\n")).unwrap();
+        assert_eq!(cfg.traffic_defense.cover_interval_ms, Some(250));
+        assert!(!cfg.traffic_defense.is_enabled());
+        use yip_proto::control::FecPreset;
+        let fec = |extra: &str| Config::parse(&format!("{base}{extra}")).map(|c| c.fec);
+        let cfg = fec("fec_preset=hostile\nfec_redundancy=30\n")
+            .unwrap()
+            .unwrap();
+        assert_eq!(cfg.preset, FecPreset::Hostile);
+        assert!(fec("fec_preset=hostile\nfec_redundancy=25\n").is_err());
+        assert!(fec("fec_preset=adaptive\nfec_redundancy=20\n").is_err());
+        let cfg = fec("fec_redundancy=12\n").unwrap().unwrap();
+        assert_eq!(
+            (cfg.preset, cfg.parity_floor_pct()),
+            (FecPreset::Custom, Some(12))
+        );
     }
 
     #[test]

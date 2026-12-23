@@ -266,6 +266,7 @@ fn test_all_existing_control_response_variants_round_trip() {
             decoy_packets_tx: 5,
             decoy_bytes_tx: 300,
             padding_ratio_pct: 16.6,
+            shard_note: Some("partly active".to_string()),
         },
         ControlResponse::Routes {
             ok: true,

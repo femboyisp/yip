@@ -1137,6 +1137,15 @@ impl DataPlane {
             Some(pct) => self.transport.set_fec_repair_ratio(f32::from(pct) / 100.0),
             None => self.transport.clear_fec_repair_floor(),
         }
+        // `off` is a ceiling of zero (#560), not a floor loss can raise.
+        if config.is_off() {
+            self.transport.set_fec_off();
+        }
+    }
+
+    /// Whether FEC is off on this session ([`Self::apply_fec_config`]).
+    pub fn fec_off(&self) -> bool {
+        self.transport.fec_off()
     }
 
     /// Total count of FEC symbols produced and transmitted.

@@ -321,6 +321,7 @@ fn full(cmd: &str) -> Option<ControlResponse> {
             decoy_packets_tx: 9,
             decoy_bytes_tx: 4096,
             padding_ratio_pct: 12.25,
+            shard_note: None,
         },
         "get_routes" => ControlResponse::Routes {
             ok: true,
@@ -612,6 +613,7 @@ fn bare(cmd: &str) -> Option<ControlResponse> {
             decoy_packets_tx: 0,
             decoy_bytes_tx: 0,
             padding_ratio_pct: 0.0,
+            shard_note: None,
         },
         "get_routes" => ControlResponse::Routes {
             ok: true,

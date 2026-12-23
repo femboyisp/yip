@@ -69,6 +69,16 @@ pub fn defense_preset_name(preset: yip_obf::TrafficDefensePreset) -> &'static st
     }
 }
 
+/// A FEC configuration's parity as `fec set`, `fec status` and `config`
+/// show it: `adaptive` and `off` pin no percentage (#560).
+pub fn fec_redundancy_label(cfg: &FecConfig) -> String {
+    match cfg.preset {
+        FecPreset::Adaptive if cfg.parity_floor_pct().is_none() => "adaptive".into(),
+        FecPreset::Off => "off".into(),
+        _ => format!("{}%", cfg.redundancy_pct),
+    }
+}
+
 /// Internal split-tunnel engine state with pre-parsed CIDR masks.
 ///
 /// A packet the rules keep out of the tunnel is dropped and counted as
@@ -118,6 +128,14 @@ impl SplitTunnelState {
         domains: Option<Vec<String>>,
         apps: Option<Vec<String>>,
     ) -> Result<Self, String> {
+        if enabled.is_none()
+            && mode.is_none()
+            && cidrs.is_none()
+            && domains.is_none()
+            && apps.is_none()
+        {
+            return Err("nothing to change: give --enable/--disable, --mode or --cidrs".into());
+        }
         let mut next = self.clone();
         if let Some(en) = enabled {
             next.enabled = en;
@@ -1528,34 +1546,26 @@ pub fn dispatch_cmd(
                      sizes each block itself; set the parity share with redundancy_pct",
                 );
             }
-            let mut current = pm.fec_config();
-            if let Some(p_str) = preset {
-                match p_str.parse::<FecPreset>() {
-                    Ok(p) => {
-                        current = p.default_config();
-                    }
-                    Err(e) => {
-                        return ControlResponse::err(e);
-                    }
+            let preset = match preset.map(|p| p.parse::<FecPreset>()).transpose() {
+                Ok(p) => p,
+                Err(e) => return ControlResponse::err(e),
+            };
+            // #560: applied as asked, or refused with the reason.
+            let current = match FecConfig::from_request(preset, redundancy_pct) {
+                Ok(c) => c,
+                Err(e) => {
+                    return ControlResponse::err(format!("FEC configuration not changed: {e}"))
                 }
-            }
-            if let Some(pct) = redundancy_pct {
-                if pct > 100 {
-                    return ControlResponse::err("redundancy percentage must be between 0 and 100");
-                }
-                current.redundancy_pct = pct;
-                if current.preset != FecPreset::Custom && current.preset != FecPreset::Adaptive {
-                    current.preset = FecPreset::Custom;
-                }
-            }
+            };
 
             pm.set_fec_config(current);
 
             ControlResponse::Ack {
                 ok: true,
                 message: format!(
-                    "FEC configuration updated: preset={}, redundancy={}%",
-                    current.preset, current.redundancy_pct,
+                    "FEC configuration updated: preset={}, redundancy={}",
+                    current.preset,
+                    fec_redundancy_label(&current),
                 ),
             }
         }
@@ -1573,6 +1583,7 @@ pub fn dispatch_cmd(
                 decoy_packets_tx: stats.decoy_packets_tx,
                 decoy_bytes_tx: stats.decoy_bytes_tx,
                 padding_ratio_pct: ratio,
+                shard_note: pm.daita_shard_note(),
             }
         }
         ControlCmd::SetDaitaConfig {
@@ -1582,46 +1593,39 @@ pub fn dispatch_cmd(
             cover_burst_max,
             jitter_max_ms,
         } => {
-            let mut current = pm.traffic_defense.clone();
-            if let Some(p_str) = preset {
-                match p_str.parse::<DaitaPreset>() {
-                    Ok(p) => {
-                        current = p.to_defense_config();
-                    }
-                    Err(e) => {
-                        return ControlResponse::err(e);
-                    }
-                }
-            }
-            if let Some(b) = buckets {
-                let mut sorted = b;
-                sorted.sort_unstable();
-                current.buckets = sorted;
-            }
-            if let Some(civ) = cover_interval_ms {
-                current.cover_interval_ms = if civ == 0 { None } else { Some(civ) };
-            }
-            if let Some(bm) = cover_burst_max {
-                if bm == 0 {
-                    return ControlResponse::err("cover_burst_max must be at least 1");
-                }
-                current.cover_burst_max = bm;
-            }
-            if let Some(j) = jitter_max_ms {
-                current.jitter_max_ms = j;
-            }
-
-            // #559: the config file's checks, against what this daemon
-            // runs: without obf_psk nothing pads or sends cover traffic.
-            if current.preset == yip_obf::TrafficDefensePreset::Off && !current.buckets.is_empty() {
+            let over = crate::config::DefenseOverrides {
+                // Given in any order on the command line; the config file
+                // must list them ascending.
+                buckets: buckets.map(|mut b| {
+                    b.sort_unstable();
+                    b
+                }),
+                cover_interval_ms,
+                cover_burst_max,
+                jitter_max_ms,
+            };
+            if preset.is_none() && over.is_empty() {
                 return ControlResponse::err(
-                    "size buckets pad nothing under the off preset: choose a preset \
-                     (balanced or paranoid) as well",
+                    "DAITA configuration not changed: nothing to change (give a preset or an option)",
                 );
             }
-            if let Err(e) = pm.check_traffic_defense(&current) {
-                return ControlResponse::err(format!("DAITA configuration not changed: {e}"));
-            }
+            let (base, asked) = match preset.map(|p| p.parse::<DaitaPreset>()).transpose() {
+                Ok(Some(p)) => {
+                    let base = p.to_defense_config();
+                    let asked = base.is_enabled();
+                    (base, asked)
+                }
+                Ok(None) => (pm.traffic_defense.clone(), pm.traffic_defense.is_enabled()),
+                Err(e) => return ControlResponse::err(e),
+            };
+            // #559: the config file's rule, against what this daemon runs:
+            // without obf_psk nothing pads or sends cover traffic.
+            let current = match pm.resolve_traffic_defense(base, asked, over) {
+                Ok(c) => c,
+                Err(e) => {
+                    return ControlResponse::err(format!("DAITA configuration not changed: {e}"))
+                }
+            };
             let summary = format!(
                 "preset={}, buckets={:?}, cover_interval={:?}, burst_max={}, jitter={}ms",
                 defense_preset_name(current.preset),
@@ -1634,7 +1638,12 @@ pub fn dispatch_cmd(
 
             ControlResponse::Ack {
                 ok: true,
-                message: format!("DAITA traffic defense configuration updated: {summary}"),
+                message: format!(
+                    "DAITA traffic defense configuration updated: {summary}{}",
+                    pm.daita_shard_note()
+                        .map(|n| format!(" ({n})"))
+                        .unwrap_or_default()
+                ),
             }
         }
         ControlCmd::GetRoutes => {
@@ -2625,10 +2634,17 @@ pub fn fec_status(query: &mut Query<'_>, json: bool, out: &mut dyn Write) -> Res
                     "\x1b[1;38;5;208m●\x1b[0m \x1b[1mReed-Solomon FEC Controller\x1b[0m"
                 )?;
                 writeln!(out, "  Preset:              \x1b[1;36m{preset}\x1b[0m")?;
-                writeln!(
-                    out,
-                    "  Redundancy Ratio:    \x1b[1;32m{redundancy_pct}%\x1b[0m"
-                )?;
+                // #560: stock adaptive pins nothing; its nominal 12% is no
+                // ratio. (An older daemon's adaptive with another figure
+                // does pin it, so that one is shown.)
+                let ratio = match preset.as_str() {
+                    "adaptive" if redundancy_pct == 12 => {
+                        "adaptive (follows measured loss)".to_string()
+                    }
+                    "off" => "off (no parity)".to_string(),
+                    _ => format!("{redundancy_pct}%"),
+                };
+                writeln!(out, "  Redundancy Ratio:    \x1b[1;32m{ratio}\x1b[0m")?;
                 writeln!(out, "  Symbols Transmitted: {total_symbols_tx}")?;
                 if let Some(a) = &adaptive {
                     let overhead = if a.source_symbols_tx > 0 {
@@ -2748,6 +2764,7 @@ pub fn daita_status(
             decoy_packets_tx,
             decoy_bytes_tx,
             padding_ratio_pct,
+            shard_note,
         } => {
             if !ok {
                 return Err("daemon reported DAITA status error".into());
@@ -2758,6 +2775,9 @@ pub fn daita_status(
                     "\x1b[1;38;5;208m●\x1b[0m \x1b[1mDAITA Traffic Defense Controller\x1b[0m"
                 )?;
                 writeln!(out, "  Preset:              \x1b[1;36m{preset}\x1b[0m")?;
+                if let Some(note) = &shard_note {
+                    writeln!(out, "  \x1b[33mNote:\x1b[0m                {note}")?;
+                }
                 let buckets_str = if buckets.is_empty() {
                     "none (raw wire size)".to_string()
                 } else {
@@ -3758,7 +3778,16 @@ pub fn reload(
     let resp = query(cmd).map_err(std::io::Error::other)?;
     if json {
         let text = serde_json::to_string_pretty(&resp).map_err(std::io::Error::other)?;
-        return writeln!(out, "{text}");
+        writeln!(out, "{text}")?;
+        // The exit status says whether it reloaded, as without --json.
+        return match resp {
+            ControlResponse::Reload { ok: true, .. } => Ok(()),
+            ControlResponse::Reload { message, .. } => Err(std::io::Error::other(message)),
+            ControlResponse::Err { error, .. } => Err(std::io::Error::other(error)),
+            other => Err(std::io::Error::other(format!(
+                "unexpected response: {other:?}"
+            ))),
+        };
     }
     match resp {
         ControlResponse::Reload { ok, message, .. } => {
@@ -3816,8 +3845,9 @@ pub fn show_config(query: &mut Query<'_>, json: bool, out: &mut dyn Write) -> st
             if let Some(ref fec) = config.fec {
                 writeln!(
                     out,
-                    "  FEC:        preset={} redundancy={}%",
-                    fec.preset, fec.redundancy_pct
+                    "  FEC:        preset={} redundancy={}",
+                    fec.preset,
+                    fec_redundancy_label(fec)
                 )?;
             }
             if let Some(ref daita) = config.daita {
@@ -5582,9 +5612,48 @@ mod tests {
         };
         let resp = dispatch_cmd(&mut pm, set_cmd, "yip0", start);
         assert!(matches!(resp, ControlResponse::Ack { ok: true, .. }));
-        // An explicit redundancy turns a fixed preset into custom, as before.
-        assert_eq!(pm.fec_config().preset, FecPreset::Custom);
+        // #560: applied as asked; it used to become custom silently.
+        assert_eq!(pm.fec_config().preset, FecPreset::Hostile);
         assert_eq!(pm.fec_config().redundancy_pct, 30);
+
+        let fec_set = |pm: &mut PeerManager, preset: Option<&str>, pct: Option<u8>| {
+            dispatch_cmd(
+                pm,
+                ControlCmd::SetFecConfig {
+                    preset: preset.map(Into::into),
+                    redundancy_pct: pct,
+                    data_shards: None,
+                    parity_shards: None,
+                },
+                "yip0",
+                start,
+            )
+        };
+        // A fixed preset with another percentage is refused, unchanged.
+        let resp = fec_set(&mut pm, Some("hostile"), Some(25));
+        assert!(
+            err_text(&resp).is_some_and(|e| e.contains("use preset custom for 25%")),
+            "{resp:?}"
+        );
+        assert_eq!(pm.fec_config().preset, FecPreset::Hostile);
+        assert!(err_text(&fec_set(&mut pm, Some("adaptive"), Some(20))).is_some());
+        assert!(
+            err_text(&fec_set(&mut pm, None, None)).is_some(),
+            "empty set"
+        );
+        // A percentage alone pins it: on the default preset it did nothing.
+        pm.set_fec_config(FecPreset::Adaptive.default_config());
+        let resp = fec_set(&mut pm, None, Some(12));
+        assert!(
+            matches!(&resp, ControlResponse::Ack { ok: true, message } if message.contains("preset=custom, redundancy=12%")),
+            "{resp:?}"
+        );
+        assert_eq!(pm.fec_config().parity_floor_pct(), Some(12));
+        let resp = fec_set(&mut pm, Some("adaptive"), None);
+        assert!(
+            matches!(&resp, ControlResponse::Ack { message, .. } if message.contains("redundancy=adaptive")),
+            "{resp:?}"
+        );
 
         // Set FEC config with bad preset
         let bad_preset = ControlCmd::SetFecConfig {
@@ -5693,8 +5762,10 @@ mod tests {
                 decoy_packets_tx,
                 decoy_bytes_tx,
                 padding_ratio_pct,
+                shard_note,
             } => {
                 assert!(ok);
+                assert_eq!(shard_note, None);
                 assert_eq!(preset, "off");
                 assert!(buckets.is_empty());
                 assert_eq!(cover_interval_ms, None);
@@ -5759,7 +5830,37 @@ mod tests {
             jitter_max_ms: None,
         };
         assert!(err_text(&dispatch_cmd(&mut pm, tiny, "yip0", start))
-            .is_some_and(|e| e.contains("between 64 and 1500")));
+            .is_some_and(|e| e.contains("between 64 and 1420")));
+        // No datagram is larger than 1420 bytes: a bigger bucket is unused.
+        let daita = |preset: Option<&str>, buckets: Option<Vec<usize>>, burst, jitter| {
+            ControlCmd::SetDaitaConfig {
+                preset: preset.map(Into::into),
+                buckets,
+                cover_interval_ms: None,
+                cover_burst_max: burst,
+                jitter_max_ms: jitter,
+            }
+        };
+        let resp = dispatch_cmd(
+            &mut pm,
+            daita(Some("balanced"), Some(vec![512, 1500]), None, None),
+            "yip0",
+            start,
+        );
+        assert!(
+            err_text(&resp).is_some_and(|e| e.contains("1500")),
+            "{resp:?}"
+        );
+        // Bursts and jitter are checked as the config file checks them.
+        for (burst, jitter) in [(Some(1000), None), (None, Some(100_000))] {
+            let resp = dispatch_cmd(&mut pm, daita(None, None, burst, jitter), "yip0", start);
+            assert!(err_text(&resp).is_some(), "{burst:?} {jitter:?}: {resp:?}");
+        }
+        let resp = dispatch_cmd(&mut pm, daita(None, None, None, None), "yip0", start);
+        assert!(
+            err_text(&resp).is_some_and(|e| e.contains("nothing to change")),
+            "{resp:?}"
+        );
         assert_eq!(
             pm.traffic_defense,
             crate::config::TrafficDefenseConfig::default()

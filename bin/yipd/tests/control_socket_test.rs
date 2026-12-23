@@ -117,9 +117,10 @@ fn control_socket_tick_integration() {
     assert!(line.contains("\"preset\":\"adaptive\""));
     assert!(line.contains("\"redundancy_pct\":12"));
 
-    // 6. Set FEC configuration to hostile preset with custom redundancy
+    // 6. Set a custom redundancy (#560: a fixed preset with another
+    // percentage is refused, see the dispatch tests)
     writer
-        .write_all(b"{\"cmd\":\"set_fec_config\",\"preset\":\"hostile\",\"redundancy_pct\":35}\n")
+        .write_all(b"{\"cmd\":\"set_fec_config\",\"preset\":\"custom\",\"redundancy_pct\":35}\n")
         .unwrap();
     writer.flush().unwrap();
 

@@ -526,9 +526,26 @@ impl Transport {
     /// Dynamically override the repair ratio across all flow class controllers.
     pub fn set_fec_repair_ratio(&mut self, ratio: f32) {
         for c in &mut self.controllers {
+            c.set_max_ratio(1.0);
             c.set_ratio(ratio);
             c.set_min_ratio(ratio);
         }
+    }
+
+    /// Turn FEC off on every class: no parity and no up-front copies, at
+    /// any loss, until [`Self::set_fec_repair_ratio`] or
+    /// [`Self::clear_fec_repair_floor`] (#560).
+    pub fn set_fec_off(&mut self) {
+        for c in &mut self.controllers {
+            c.set_max_ratio(0.0);
+        }
+    }
+
+    /// Whether [`Self::set_fec_off`] is in force.
+    pub fn fec_off(&self) -> bool {
+        self.controllers
+            .iter()
+            .all(|c| c.max_ratio() <= f32::EPSILON)
     }
 
     /// Remove any parity floor set by [`Self::set_fec_repair_ratio`], returning

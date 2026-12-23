@@ -633,8 +633,8 @@ Parameters governing userspace Galois Field $GF(2^8)$ Cauchy Reed-Solomon erasur
 | `max_repair_ratio` | Float | `0.50` (50%) | `0.0` to `2.0` | Maximum adaptive FEC repair symbol overhead dynamically allocated under extreme packet loss. |
 | `target_loss_fraction` | Float | `0.01` (1%) | `0.00` to `0.20` | Dynamic loss threshold that triggers automatic upward scaling of the FEC repair ratio. |
 | `arq_timeout_ms` | Integer | `30` | `5` to `500` ms | Selective retransmission timeout before unrecoverable erasure blocks request retransmission. |
-| `fec_preset` | String | `adaptive` | `off`, `low`, `adaptive`, `hostile`, `custom` | `adaptive` follows measured loss down to zero parity on a clean link. `low` (5%) and `hostile` (30%) pin that much parity as a floor. |
-| `fec_redundancy` | Integer | *(from preset)* | `0` to `100` (%) | Parity floor, always sent regardless of measured loss. Leave unset for fully adaptive behaviour. |
+| `fec_preset` | String | `adaptive` | `off`, `low`, `adaptive`, `hostile`, `custom` | `adaptive` follows measured loss down to zero parity on a clean link. `low` (5%) and `hostile` (30%) pin that much parity as a floor. `off` sends no parity at any loss. |
+| `fec_redundancy` | Integer | *(from preset)* | `0` to `100` (%) | Parity floor, always sent regardless of measured loss. Given alone it means `fec_preset=custom`. With `low` or `hostile` it must equal the preset's own percentage, and `adaptive` takes none (startup error otherwise). Leave unset for fully adaptive behaviour. |
 
 ---
 
@@ -646,7 +646,7 @@ Parameters governing wire masking, DAITA packet-size bucketing, decoy cover traf
 | :--- | :--- | :--- | :--- | :--- |
 | `obf_psk`<br/>*(TOML: `psk`)* | String (Hex) | *None* (Optional) | 64 hex characters (32 bytes) | Network-wide shared secret. Transforms wire datagrams into uniform pseudorandom noise with no static headers or magic bytes. |
 | `traffic_defense` | String | `off` | `off`, `balanced`, `paranoid` | DAITA defense preset against statistical packet-size and timing analysis attacks. |
-| `defense_buckets` | String | *Preset default* | Comma-separated integers (`64`..`1500`) | Explicit packet byte size quantization targets (must be strictly ascending). Outbound datagrams are padded up to the nearest bucket. |
+| `defense_buckets` | String | *Preset default* | Comma-separated integers (`64`..`1420`) | Explicit packet byte size quantization targets (must be strictly ascending). Outbound datagrams are padded up to the nearest bucket. Needs `traffic_defense` other than `off`. On a sharded node, padding and jitter apply on every shard, but DAITA engines and cover traffic run on shard 0 only (about 1 in N of each peer's packets). |
 | `defense_cover_interval_ms` | Integer | *Preset default* | Integer > 0 (Milliseconds) | Cadence between stochastic cover traffic bursts emitted during idle periods. |
 | `defense_cover_burst_max` | Integer | *Preset default* | `1` to `8` | Maximum number of dummy decoy datagrams (`ptype == JUNK_TYPE`) transmitted in a single cover burst. |
 | `defense_jitter_max_ms` | Integer | *Preset default* | `0` to `10` (Milliseconds) | Maximum bounded random egress delay injected into the packet scheduling queue to disrupt inter-arrival timing signatures. |
@@ -902,7 +902,7 @@ sudo yipd /etc/yip/yipd.conf
 `yipd` executes the following fail-fast validations on startup before creating virtual interfaces or allocating worker threads:
 1. **Hex character length tests**: Confirms all keys are exact-length hex (64 chars for 32-byte keys, 32 chars for 16-byte network IDs, 16 chars for 8-byte short IDs).
 2. **MTU boundaries**: Verifies `mtu` falls within `576..=65535`.
-3. **Bucket monotonic ordering**: Ensures `defense_buckets` contains strictly ascending values between 64 and 1500 bytes.
+3. **Bucket monotonic ordering**: Ensures `defense_buckets` contains strictly ascending values between 64 and 1420 bytes.
 4. **Root signature verification**: In mesh mode, verifies that `roots` is cryptographically signed by an anchor present in `ca_public`.
 5. **Port conflict & plausibility**: Emits warnings if a listen address collides with fingerprinted VPN ports (51820, 1194, 500, etc.), falling back to 8443 if unprivileged.
 
@@ -942,6 +942,7 @@ sudo kill -HUP $(pgrep yipd)
 - Primary TUN device name (`device`) and encapsulation mode (`device_kind`).
 - Worker shard count (`shards`).
 - Local listening socket (`listen`).
+- Obfuscation key (`obf_psk`), wire transport (`transport`) and device MTU (`mtu`): a reload that changes them keeps the running ones and lists them under `restart required`.
 - The second relay (`rendezvous_secondary`): a SIGHUP that changes it logs `restart required` and keeps the running relays.
 
 ### Runtime Socket Management (`yipctl`)

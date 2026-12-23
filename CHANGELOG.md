@@ -192,17 +192,26 @@ All notable changes to this project are documented here, following
     - Traffic the rules keep out of the tunnel is dropped. Nothing routes it out the physical interface (#562).
     - It is now counted and named that way: `split status` shows `Blocked (dropped)`, and `blocked_packets`/`blocked_bytes` in JSON replace `bypassed_*` (still read from older daemons). Prometheus has `yip_split_tunnel_blocked_{packets,bytes}_total`, no longer described as "routed directly to physical interface", and blocked packets are also counted in `dropped_packets`.
     - `split set` checks the whole result before applying anything. It refuses enabled `include` mode with no CIDRs, which would drop all traffic, whether it arrives in one request or two.
+    - The mesh's own addresses (`fd00::/8` and the node's mesh IPv4 subnet) are never blocked. Include mode used to cut the node off from its peers unless the list named them.
+    - `split set` is refused on TAP (`mode=l2`) nodes, where the rules read Ethernet bytes as an IP header. A `split set` with no options is refused.
     - Non-empty `--domains`/`--apps` are refused. They were stored and shown but never matched (#563). Empty lists still clear them.
   - **`daita set` (#559).**
-    - It runs the checks a config file gets, through one shared `config::validate_traffic_defense`: an enabled defence needs `obf_psk`, needs raw UDP (not `transport=quic|tls`), and needs ascending buckets of 64-1500 bytes, jitter of at most 10 ms, bursts of 1-8 and a non-zero cover interval. Without `obf_psk`, no bucket padding or cover traffic was ever sent, yet the change was acknowledged and `daita status` showed the preset. `--buckets` under the `off` preset, where they pad nothing, is refused too. `daita set -p off` still works on any node.
+    - It runs the checks a config file gets, through one shared `config::resolve_traffic_defense`, for the preset and every option (`--burst` and `--jitter` used to skip them): an enabled defence needs `obf_psk`, needs raw UDP (not `transport=quic|tls`), and needs ascending buckets of 64-1420 bytes, jitter of at most 10 ms, bursts of 1-8 and a non-zero cover interval. Without `obf_psk`, no bucket padding or cover traffic was ever sent, yet the change was acknowledged and `daita status` showed the preset. Buckets under the `off` preset, where they pad nothing, are refused in `daita set` and in the config file. A `daita set` with no options is refused. `daita set -p off` still works on any node.
+    - `daita set -p off` and `--cover-interval 0` now stop the cover traffic the legacy `cover_traffic_ms` key started. It is folded into the defence's cover interval at start and on reload.
+    - A node configured with `cover_traffic_ms` alone no longer fails every reload with "traffic_defense needs a restart".
     - A config `reload` that would turn on a defence the running daemon cannot run (no `obf_psk` at start) leaves it unchanged, logs why and reports it as needing a restart.
     - Per-peer DAITA engines now run only with `obf_psk`. Without it, a zero-timeout padding action from an engine left as a plain datagram: a `0x08` (`JUNK_TYPE`) byte and random bytes, unobfuscated and not counted in `daita status`. Other padding was silently dropped for want of a key.
   - **Sharded nodes (#559).**
-    - `daita set`, `fec set`, `split set` and a reload's FEC and DAITA settings changed only shard 0, so (N-1)/N of flows kept the old policy. Shard 0 now sends each setting to every worker shard (`ShardMsg::{TrafficDefense, FecConfig, SplitTunnel}`), in order with a reload's `ConfigReload`. A setting a full ring dropped is sent again, using the current value.
+    - `daita set`, `fec set`, `split set` and a reload's FEC and DAITA settings changed only shard 0, so (N-1)/N of flows kept the old policy. Shard 0 now sends each setting to every worker shard (`ShardMsg::{TrafficDefense, FecConfig, SplitTunnel}`). A reload's `ConfigReload` goes first, so the settings shard 0 decided are what the workers keep. When a full worker queue drops one of these, it and every message after it stay queued, in order, for the next round.
     - `fec status`, `daita status` and `split status` sum the counters of every shard, as `peers` does since #514.
-    - Worker shards still run no per-peer DAITA engine, as before.
+    - DAITA on a sharded node is only partly active, and `daita set` and `daita status` now say so. Per-peer DAITA engines and cover traffic run on shard 0 only, which carries about 1 in N of each peer's packets. Bucket padding and jitter apply on every shard.
   - **`topology` (#559)** shows each node's real KEM (`ML-KEM-512/768/1024`), not `ML-KEM-768` for all.
   - **`xdp set` (#560)** is refused. It rewrote the attach mode and invented offload queues while nothing reattached the program (#564). Set `xdp_mode=` and restart. `xdp status` shows `Free Chunks: unknown` and `prog id: unknown`, because neither is measured; it used to show `0 (0.0% available)`. `umem_free_chunks` is now `null` in JSON.
+  - **FEC presets (#560).**
+    - `fec set -p hostile -r 30` became `custom` silently. A preset with a percentage is now applied as asked when the percentage is the preset's own, and refused otherwise (use `-p custom`). `adaptive` takes no percentage. The `fec_preset`/`fec_redundancy` config keys follow the same rule.
+    - `fec set -r 12` on the default `adaptive` preset changed nothing. A percentage given alone now means `custom` at that percentage, which pins it. `fec status` and `yipctl config` show `adaptive` (no fixed ratio) instead of its nominal 12%. A `fec set` with no options is refused.
+    - `fec set -p off` now turns FEC off. Before, loss raised the parity ratio again and up-front copies were still sent. Off is now a ceiling of zero.
+  - **`reload` (#560)** lists a changed `obf_psk`, `transport` or `mtu` under restart required. It used to ignore the first two silently, and `mtu` changed only the value `yipctl` showed. `reload --json` exits non-zero when the reload failed or was refused.
   - **FEC `k`/`m` (#560)** are removed. The codec sizes each block itself, so `--k`/`--m` and the `fec_data_shards`/`fec_parity_shards` config keys were echoed back but never applied. Setting them also silently switched the preset to `custom`. `fec status` no longer prints `Shards (K/M)`, and `yipctl config` no longer prints `shards=`.
   - **`peer set-transport` and `peer add --transport` (#560)** are refused, and `peer add` adds nothing. They only changed the transport label `peers` shows (#565). `set-transport` on an unknown peer is an error, `unknown peer: <key>`, instead of an acknowledgement.
   - **Display fixes (#560).**
@@ -215,12 +224,15 @@ All notable changes to this project are documented here, following
     - `XdpStatus::umem_free_chunks` and `FecTelemetry::recovery_rate_ratio` are `Option`.
     - `SplitTunnelTelemetry` and `SplitTunnelStatus` rename `bypassed_*` to `blocked_*`, with serde aliases.
     - `ControlCmd::SetFecConfig` keeps `data_shards`/`parity_shards` only so that a client still sending them gets an error.
+    - New: `FecConfig::{from_request, is_off}`, and `ControlResponse::DaitaStatus::shard_note` (optional).
   - **Breaking for `yipd` embedders:**
     - `PeerManager::set_peer_transport` is gone.
     - `add_peer_with_transport` refuses a transport.
     - `control::fec_set` and `run_cli_fec_set` lose their `k`/`m` parameters.
     - `XdpState::set_mode` always refuses.
-    - New: `config::validate_traffic_defense`, `TrafficDefenseConfig::is_enabled`, `PeerManager::{check_traffic_defense, set_transport_mode}`, `SplitTunnelState::with_changes`, `metrics::ShardStatus` and `MetricsRegistry::{update_shard_status, merged_shard_status}`.
+    - New: `config::{validate_traffic_defense, resolve_traffic_defense, DefenseOverrides, MAX_DEFENSE_BUCKET}`, `TrafficDefenseConfig::is_enabled`, `PeerManager::{check_traffic_defense, resolve_traffic_defense, daita_shard_note, hold_shard_msgs, set_transport_mode}`, `SplitTunnelState::with_changes`, `metrics::ShardStatus` and `MetricsRegistry::{update_shard_status, merged_shard_status}`.
+    - `PeerManager::{queue_config_reload, drain_config_reloads}` are gone (nothing sent what they queued).
+    - `yip_transport::Transport::{set_fec_off, fec_off}` and `AdaptiveController::{set_max_ratio, max_ratio}` are new.
 
 - **Mesh Discovery And NAT Learning Follow-Ups (`bin/yipd`, #527/#544 review).**
   - A config reload that lists a peer first discovered through the mesh makes it a static peer (a later reload without it removes it), and its configured endpoint is the only one dialled: the directory's candidates are cleared, and handshake retries no longer rotate a configured endpoint through them.
@@ -377,8 +389,15 @@ All notable changes to this project are documented here, following
   - `split set` enabling `include` with no CIDRs: give CIDRs, or use exclude mode.
   - `daita set` enabling a defence on a node without `obf_psk`, or on `transport=quic|tls`: set `obf_psk` and restart, or keep it off.
   - `ticket create` on a node with no mesh network id.
+  - `fec set -p <low|hostile> -r <other %>` and `-p adaptive -r <N>`: use `-p custom -r <N>`.
+  - `split set` on a TAP (`mode=l2`) node.
+  - `fec set`, `daita set` and `split set` with no options.
   - Scripts that relied on these acknowledgements will now see errors.
-- **Config:** `fec_k`, `fec_m`, `fec_data_shards` and `fec_parity_shards` are now config errors, so yipd will not start with them. Remove them and use `fec_redundancy`.
+- **Config:** `fec_k`, `fec_m`, `fec_data_shards` and `fec_parity_shards` are now config errors, so yipd will not start with them. Remove them and use `fec_redundancy`. These are now config errors too:
+  - `fec_preset=low|hostile` with a different `fec_redundancy`, and `fec_preset=adaptive` with any (use `fec_preset=custom`);
+  - `defense_buckets` above 1420;
+  - `defense_buckets` without a `defense_preset`.
+- **FEC:** `fec_redundancy=N` alone now pins N% (`custom`); before, on the default preset it did nothing. `fec_preset=off` now sends no parity at any loss.
 - **Monitoring:**
   - Rename `yip_split_tunnel_bypassed_*_total` to `yip_split_tunnel_blocked_*_total`.
   - Expect `yip_fec_recovery_rate_ratio` to be absent until FEC has had a loss.
