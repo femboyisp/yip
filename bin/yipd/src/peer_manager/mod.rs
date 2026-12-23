@@ -2470,21 +2470,16 @@ impl PeerManager {
         let Some(ref handle) = self.dns_handle else {
             return;
         };
-        let prev = handle.snapshot();
         let mesh_domain = format!("{}.{}", self.network_name(), self.dns_suffix());
         let split =
             yip_dns::split::SplitDnsTable::build(&self.local_split_dns, &self.ctrl_split_dns);
-        let snap = crate::dns::DnsSnapshot {
-            names: std::sync::Arc::clone(&self.name_table),
+        handle.update_peer_state(
+            std::sync::Arc::clone(&self.name_table),
             mesh_domain,
-            mesh_ipv4_cidr: self.local_ipv4,
+            self.local_ipv4,
             split,
-            fallback_upstreams: prev.fallback_upstreams.clone(),
-            own_overlay_ipv6: node_addr(&self.local_pub),
-            allow_cidrs: self.dns_allow_cidrs.clone(),
-            listen_addr: prev.listen_addr,
-        };
-        handle.update_snapshot(snap);
+            self.dns_allow_cidrs.clone(),
+        );
     }
 
     /// Number of successful local renames performed on this manager.
@@ -3112,11 +3107,23 @@ impl PeerManager {
         if let Some(ref dns_cfg) = delta.dns {
             let mut self_ips = vec![
                 std::net::IpAddr::V6(node_addr(&self.local_pub)),
+                std::net::IpAddr::V4(Ipv4Addr::LOCALHOST),
+                std::net::IpAddr::V6(std::net::Ipv6Addr::LOCALHOST),
                 std::net::IpAddr::V4(Ipv4Addr::new(127, 0, 0, 53)),
                 std::net::IpAddr::V4(Ipv4Addr::new(127, 0, 0, 54)),
             ];
             if let Some((ip4, _)) = self.local_ipv4 {
                 self_ips.push(std::net::IpAddr::V4(ip4));
+            }
+            if let Some(listen) = self.configured_dns_listen {
+                self_ips.push(listen.ip());
+            }
+            if let Some(listen) = self
+                .dns_handle
+                .as_ref()
+                .and_then(|h| h.actual_listen_addr())
+            {
+                self_ips.push(listen.ip());
             }
             let mesh_name = dns_cfg
                 .mesh_name

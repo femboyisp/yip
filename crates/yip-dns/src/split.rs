@@ -467,5 +467,27 @@ mod tests {
         assert!(table.match_domain("").is_none());
         assert!(table.match_domain(".").is_none());
         assert!(table.match_domain("example").is_none());
+        // Kills `||` -> `&&` in `is_subdomain_or_equal`: empty domain with trailing dot qname.
+        assert!(!is_subdomain_or_equal("a.", ""));
+        assert!(!is_subdomain_or_equal("", "corp.example"));
+    }
+
+    #[test]
+    fn upstream_ipv4_mapped_and_exact_rule_cap_boundaries() {
+        let self_v4 = IpAddr::V4(Ipv4Addr::new(10, 99, 0, 1));
+        // IPv4-mapped IPv6 unspecified, multicast, and self IP must be rejected
+        // (kills `||` -> `&&` in `parse_and_validate_upstream`).
+        assert!(parse_and_validate_upstream("[::ffff:0.0.0.0]:53", &[]).is_err());
+        assert!(parse_and_validate_upstream("[::ffff:224.0.0.1]:53", &[]).is_err());
+        assert!(parse_and_validate_upstream("[::ffff:10.99.0.1]:53", &[self_v4]).is_err());
+
+        // Building with 65 distinct local rules must cap strictly at MAX_SPLIT_DNS_RULES (64)
+        // (kills `<` -> `<=` in `SplitDnsTable::build`).
+        let up: SocketAddr = "1.1.1.1:53".parse().unwrap();
+        let local_rules: Vec<SplitDnsRule> = (0..=MAX_SPLIT_DNS_RULES)
+            .map(|i| rule(&format!("d{i}.example"), &[up], RuleOrigin::Local))
+            .collect();
+        let table = SplitDnsTable::build(&local_rules, &[]);
+        assert_eq!(table.rules().len(), MAX_SPLIT_DNS_RULES);
     }
 }

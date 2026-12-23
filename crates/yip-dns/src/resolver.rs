@@ -869,5 +869,15 @@ mod tests {
             Ipv4Addr::new(100, 64, 0, 1),
             32
         ));
+
+        // Kills `&&` -> `||` in `strip_domain_suffix`: dot at `split_at - 1`
+        // with a different suffix of the same length must return `None`.
+        assert_eq!(strip_domain_suffix("a.abc.defghijk", "yip.internal"), None);
+        // Matching suffix without preceding dot must also return `None`.
+        assert_eq!(strip_domain_suffix("notyip.internal", "yip.internal"), None);
+        assert_eq!(
+            strip_domain_suffix("laptop.yip.internal", "yip.internal"),
+            Some("laptop")
+        );
     }
 }

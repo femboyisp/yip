@@ -20,12 +20,12 @@
 
 use std::collections::HashSet;
 use std::fs::{self, OpenOptions};
-use std::io::{self, Write};
+use std::io::{self, Read, Write};
 use std::net::{IpAddr, Ipv6Addr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::Arc;
-use std::time::SystemTime;
+use std::time::{Duration, Instant, SystemTime};
 
 use serde::{Deserialize, Serialize};
 
@@ -194,6 +194,9 @@ impl OsDnsOps for RealOsDnsOps {
         args: &[&str],
         stdin_data: Option<&str>,
     ) -> io::Result<CmdOutput> {
+        const COMMAND_TIMEOUT: Duration = Duration::from_secs(5);
+        const POLL_INTERVAL: Duration = Duration::from_millis(10);
+
         let mut cmd = Command::new(program);
         cmd.args(args).stdout(Stdio::piped()).stderr(Stdio::piped());
         if stdin_data.is_some() {
@@ -202,17 +205,64 @@ impl OsDnsOps for RealOsDnsOps {
             cmd.stdin(Stdio::null());
         }
         let mut child = cmd.spawn()?;
+
+        // Drain stdout and stderr concurrently on dedicated threads so the child
+        // can never deadlock filling an OS pipe buffer while we wait.
+        let stdout_handle = child.stdout.take().map(|mut pipe| {
+            std::thread::spawn(move || {
+                let mut buf = Vec::new();
+                let _ = pipe.read_to_end(&mut buf);
+                buf
+            })
+        });
+        let stderr_handle = child.stderr.take().map(|mut pipe| {
+            std::thread::spawn(move || {
+                let mut buf = Vec::new();
+                let _ = pipe.read_to_end(&mut buf);
+                buf
+            })
+        });
+
         if let Some(data) = stdin_data {
             if let Some(mut stdin) = child.stdin.take() {
-                stdin.write_all(data.as_bytes())?;
+                let _ = stdin.write_all(data.as_bytes());
             }
         }
-        let output = child.wait_with_output()?;
+
+        let deadline = Instant::now() + COMMAND_TIMEOUT;
+        let status = loop {
+            if let Some(status) = child.try_wait()? {
+                break status;
+            }
+            if Instant::now() >= deadline {
+                let _ = child.kill();
+                let _ = child.wait();
+                if let Some(h) = stdout_handle {
+                    let _ = h.join();
+                }
+                if let Some(h) = stderr_handle {
+                    let _ = h.join();
+                }
+                return Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    format!("command `{program}` timed out after 5s"),
+                ));
+            }
+            std::thread::sleep(POLL_INTERVAL);
+        };
+
+        let stdout_bytes = stdout_handle
+            .and_then(|h| h.join().ok())
+            .unwrap_or_default();
+        let stderr_bytes = stderr_handle
+            .and_then(|h| h.join().ok())
+            .unwrap_or_default();
+
         Ok(CmdOutput {
-            success: output.status.success(),
-            status_code: output.status.code(),
-            stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
-            stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
+            success: status.success(),
+            status_code: status.code(),
+            stdout: String::from_utf8_lossy(&stdout_bytes).into_owned(),
+            stderr: String::from_utf8_lossy(&stderr_bytes).into_owned(),
         })
     }
 
@@ -311,7 +361,14 @@ impl OsDnsOps for RealOsDnsOps {
     }
 
     fn write_in_place_truncate(&self, target: &Path, content: &str) -> io::Result<()> {
-        let mut file = OpenOptions::new().write(true).truncate(true).open(target)?;
+        let mut opts = OpenOptions::new();
+        opts.write(true).truncate(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.custom_flags(libc::O_NOFOLLOW);
+        }
+        let mut file = opts.open(target)?;
         file.write_all(content.as_bytes())?;
         file.sync_all()?;
         Ok(())
@@ -1751,6 +1808,75 @@ nameserver fd12:3456:789a::1
             assert!(!res.active, "mode={mode:?} should fail-soft");
             assert_eq!(res.backend, OsDnsBackend::None);
             assert_eq!(mgr.active_backend(), OsDnsBackend::None);
+        }
+    }
+
+    #[test]
+    fn os_dns_helpers_display_predicates_and_in_place_nofollow() {
+        assert_eq!(OsDnsBackend::None.to_string(), "none");
+        assert_eq!(
+            OsDnsBackend::SystemdResolved.to_string(),
+            "systemd-resolved"
+        );
+        assert_eq!(OsDnsBackend::Resolvconf.to_string(), "resolvconf");
+        assert_eq!(OsDnsBackend::ResolvConf.to_string(), "resolv-conf");
+
+        assert!(is_permission_error(&io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "denied"
+        )));
+        assert!(!is_permission_error(&io::Error::new(
+            io::ErrorKind::NotFound,
+            "missing"
+        )));
+        assert!(!is_ebusy_error(&io::Error::new(
+            io::ErrorKind::NotFound,
+            "missing"
+        )));
+
+        assert!(looks_like_permission_stderr("Access denied"));
+        assert!(looks_like_permission_stderr("Permission denied"));
+        assert!(looks_like_permission_stderr(
+            "Interactive authentication required"
+        ));
+        assert!(looks_like_permission_stderr("Not authorized"));
+        assert!(looks_like_permission_stderr("Operation not permitted"));
+        assert!(!looks_like_permission_stderr("unknown link yip0"));
+
+        assert!(is_systemd_resolved_symlink(Path::new(
+            "/run/systemd/resolve/stub-resolv.conf"
+        )));
+        assert!(is_systemd_resolved_symlink(Path::new(
+            "../run/systemd/resolve/resolv.conf"
+        )));
+        assert!(is_systemd_resolved_symlink(Path::new(
+            "run/systemd/resolve/stub-resolv.conf"
+        )));
+        assert!(!is_systemd_resolved_symlink(Path::new(
+            "/var/run/NetworkManager/resolv.conf"
+        )));
+
+        #[cfg(unix)]
+        {
+            let dir = std::env::temp_dir().join(format!(
+                "yip-os-dns-nofollow-{}-{}",
+                std::process::id(),
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap()
+                    .as_nanos()
+            ));
+            fs::create_dir_all(&dir).unwrap();
+            let target = dir.join("real.conf");
+            let link = dir.join("link.conf");
+            fs::write(&target, "original").unwrap();
+            std::os::unix::fs::symlink(&target, &link).unwrap();
+
+            // `write_in_place_truncate` must refuse to follow symlinks (O_NOFOLLOW).
+            let res = RealOsDnsOps.write_in_place_truncate(&link, "clobbered");
+            assert!(res.is_err(), "O_NOFOLLOW should reject symlink");
+            assert_eq!(fs::read_to_string(&target).unwrap(), "original");
+            let _ = fs::remove_dir_all(&dir);
         }
     }
 }

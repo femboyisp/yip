@@ -176,10 +176,10 @@ if [ "$recovered" -ne 1 ]; then
     exit 1
 fi
 
-# Graceful SIGTERM restores original /etc/resolv.conf.
+# Graceful SIGTERM restores the latest saved DHCP lease (9.9.9.9) without managed header.
 stop_yipd
-if ! grep -q "nameserver 8\.8\.8\.8" /etc/resolv.conf || grep -q "^# managed by yipd" /etc/resolv.conf; then
-    echo "[FAIL] graceful shutdown did not restore original /etc/resolv.conf:"
+if ! grep -q "nameserver 9\.9\.9\.9" /etc/resolv.conf || grep -q "^# managed by yipd" /etc/resolv.conf; then
+    echo "[FAIL] graceful shutdown did not restore latest DHCP /etc/resolv.conf (9.9.9.9):"
     cat /etc/resolv.conf
     exit 1
 fi

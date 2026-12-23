@@ -391,3 +391,34 @@ async fn handle_tcp_connection(
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rcode_from_wire_and_parse_err_mapping() {
+        assert_eq!(rcode_from_wire(&[]), DnsRcodeLabel::Other);
+        assert_eq!(rcode_from_wire(&[0, 0, 0]), DnsRcodeLabel::Other);
+        // Byte 3 has RA=1 (0x80) | RCODE=3 (NXDOMAIN) -> must mask low 4 bits (`& 0x0F`).
+        assert_eq!(
+            rcode_from_wire(&[0, 0, 0x81, 0x83]),
+            DnsRcodeLabel::NxDomain
+        );
+        assert_eq!(rcode_from_wire(&[0, 0, 0x81, 0x80]), DnsRcodeLabel::NoError);
+
+        assert_eq!(rcode_from_parse_err(&WireParseError::TooShort), None);
+        assert_eq!(
+            rcode_from_parse_err(&WireParseError::Malformed { id: 1, rd: false }),
+            Some(DnsRcodeLabel::FormErr)
+        );
+        assert_eq!(
+            rcode_from_parse_err(&WireParseError::NotImp { id: 1, rd: false }),
+            Some(DnsRcodeLabel::NotImp)
+        );
+        assert_eq!(
+            rcode_from_parse_err(&WireParseError::BadVers { id: 1, rd: false }),
+            Some(DnsRcodeLabel::BadVers)
+        );
+    }
+}

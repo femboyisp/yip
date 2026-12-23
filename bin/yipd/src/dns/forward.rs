@@ -425,3 +425,142 @@ async fn exchange_tcp(
         Err(UpstreamExchangeError::Io)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::net::TcpListener;
+    use yip_dns::wire::{parse_query, QType};
+
+    fn sample_query_bytes(id: u16) -> Vec<u8> {
+        let mut buf = Vec::new();
+        buf.extend_from_slice(&id.to_be_bytes());
+        buf.extend_from_slice(&0x0100u16.to_be_bytes());
+        buf.extend_from_slice(&1u16.to_be_bytes());
+        buf.extend_from_slice(&0u16.to_be_bytes());
+        buf.extend_from_slice(&0u16.to_be_bytes());
+        buf.extend_from_slice(&0u16.to_be_bytes());
+        buf.extend_from_slice(b"\x04test\x07example\x00");
+        buf.extend_from_slice(&QType::A.to_u16().to_be_bytes());
+        buf.extend_from_slice(&1u16.to_be_bytes());
+        buf
+    }
+
+    #[test]
+    fn negative_cache_is_empty_and_expired_prune_at_capacity() {
+        let mut cache = NegativeFailureCache::new(2, Duration::from_secs(5));
+        assert!(cache.is_empty());
+        let t0 = Instant::now();
+        let up1: SocketAddr = "1.1.1.1:53".parse().unwrap();
+        let up2: SocketAddr = "8.8.8.8:53".parse().unwrap();
+        let up3: SocketAddr = "9.9.9.9:53".parse().unwrap();
+
+        cache.record_failure("a.test".into(), 1, up1, t0);
+        assert!(!cache.is_empty());
+        cache.record_failure("b.test".into(), 1, up2, t0 + Duration::from_secs(2));
+        // At t0 + 5s, a.test is expired exactly at `now == exp` (must be pruned, not kept).
+        cache.record_failure("c.test".into(), 1, up3, t0 + Duration::from_secs(5));
+        assert_eq!(cache.len(), 2);
+        assert!(!cache.is_failed("a.test", 1, up1, t0 + Duration::from_secs(5)));
+        assert!(cache.is_failed("b.test", 1, up2, t0 + Duration::from_secs(5)));
+        assert!(cache.is_failed("c.test", 1, up3, t0 + Duration::from_secs(5)));
+    }
+
+    #[test]
+    fn servfail_response_and_random_txid_sanity() {
+        let raw = sample_query_bytes(0xBEEF);
+        let q = parse_query(&raw).unwrap();
+        let sf = servfail_response(&q, EdeCode::NoReachableAuthority, false);
+        assert!(sf.len() >= DNS_HEADER_LEN);
+        assert_eq!(u16::from_be_bytes([sf[0], sf[1]]), 0xBEEF);
+        assert_eq!(sf[3] & 0x0F, RCODE_SERVFAIL);
+
+        // random_txid should produce distinct values across samples (kills constant 0/1).
+        let samples: std::collections::HashSet<u16> = (0..16).map(|_| random_txid()).collect();
+        assert!(samples.len() > 1, "expected non-constant random_txid");
+    }
+
+    #[tokio::test]
+    async fn forwarder_saturation_empty_upstreams_and_mismatched_txid() {
+        let metrics = Arc::new(MetricsRegistry::new());
+        let fwd = DnsForwarder::with_config(1, Duration::from_millis(250), Duration::from_secs(5))
+            .with_metrics(Some(Arc::clone(&metrics)));
+        let raw = sample_query_bytes(0x1234);
+        let q = parse_query(&raw).unwrap();
+
+        // Empty upstreams or short raw query -> NoUpstreams.
+        assert_eq!(
+            fwd.forward_query(&raw, &q, &[], false).await.unwrap_err(),
+            ForwardError::NoUpstreams
+        );
+        assert_eq!(
+            fwd.forward_query(&raw[..4], &q, &["127.0.0.2:53".parse().unwrap()], false)
+                .await
+                .unwrap_err(),
+            ForwardError::NoUpstreams
+        );
+
+        // Saturation: hold the single semaphore permit and verify Saturated + metric.
+        let _held = fwd.semaphore.try_acquire().unwrap();
+        assert_eq!(
+            fwd.forward_query(&raw, &q, &["127.0.0.2:53".parse().unwrap()], false)
+                .await
+                .unwrap_err(),
+            ForwardError::Saturated
+        );
+        drop(_held);
+        let rendered = metrics.render_prometheus(&[]);
+        assert!(rendered.contains("yip_dns_upstream_errors_total{reason=\"saturated\"} 1\n"));
+
+        // Mismatched TXID / QR=0 over UDP is ignored, then valid reply is accepted.
+        let mock_udp = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let mock_addr = mock_udp.local_addr().unwrap();
+        let udp_task = tokio::spawn(async move {
+            let mut buf = [0u8; 512];
+            let (n, src) = mock_udp.recv_from(&mut buf).await.unwrap();
+            let txid = u16::from_be_bytes([buf[0], buf[1]]);
+            // 1) Too short packet (< 12 bytes) -> ignored.
+            let _ = mock_udp.send_to(&[0u8; 4], src).await;
+            // 2) QR=0 (query, not response) with matching TXID -> ignored.
+            let _ = mock_udp.send_to(&buf[..n], src).await;
+            // 3) Wrong TXID with QR=1 -> ignored.
+            let mut wrong = buf[..n].to_vec();
+            wrong[0..2].copy_from_slice(&txid.wrapping_add(1).to_be_bytes());
+            wrong[2] |= 0x80;
+            let _ = mock_udp.send_to(&wrong, src).await;
+            // 4) Valid response with matching TXID -> accepted.
+            let mut good = buf[..n].to_vec();
+            good[2] |= 0x80;
+            let _ = mock_udp.send_to(&good, src).await;
+        });
+
+        let reply = fwd
+            .forward_query(&raw, &q, &[mock_addr], false)
+            .await
+            .expect("should accept 4th valid response");
+        assert_eq!(u16::from_be_bytes([reply[0], reply[1]]), 0x1234);
+        udp_task.await.unwrap();
+
+        // TCP exchange rejects QR=0 / wrong TXID.
+        let mock_tcp = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let tcp_addr = mock_tcp.local_addr().unwrap();
+        let tcp_task = tokio::spawn(async move {
+            let (mut s, _) = mock_tcp.accept().await.unwrap();
+            let mut lbuf = [0u8; 2];
+            s.read_exact(&mut lbuf).await.unwrap();
+            let len = u16::from_be_bytes(lbuf) as usize;
+            let mut body = vec![0u8; len];
+            s.read_exact(&mut body).await.unwrap();
+            // Echo back with QR=0 (not a response).
+            let mut out = Vec::with_capacity(2 + body.len());
+            out.extend_from_slice(&(body.len() as u16).to_be_bytes());
+            out.extend_from_slice(&body);
+            let _ = s.write_all(&out).await;
+        });
+        let err = exchange_tcp(&raw, 0x1234, tcp_addr, Duration::from_millis(250))
+            .await
+            .unwrap_err();
+        assert_eq!(err, UpstreamExchangeError::Io);
+        tcp_task.await.unwrap();
+    }
+}

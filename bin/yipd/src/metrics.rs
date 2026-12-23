@@ -1744,6 +1744,31 @@ mod tests {
 
     #[test]
     fn test_dns_metrics_prometheus_rendering() {
+        // Verify all DnsRcodeLabel::from_rcode_u16 arms and unique dns_query_index mapping.
+        assert_eq!(DnsRcodeLabel::from_rcode_u16(0), DnsRcodeLabel::NoError);
+        assert_eq!(DnsRcodeLabel::from_rcode_u16(1), DnsRcodeLabel::FormErr);
+        assert_eq!(DnsRcodeLabel::from_rcode_u16(2), DnsRcodeLabel::ServFail);
+        assert_eq!(DnsRcodeLabel::from_rcode_u16(3), DnsRcodeLabel::NxDomain);
+        assert_eq!(DnsRcodeLabel::from_rcode_u16(4), DnsRcodeLabel::NotImp);
+        assert_eq!(DnsRcodeLabel::from_rcode_u16(5), DnsRcodeLabel::Refused);
+        assert_eq!(DnsRcodeLabel::from_rcode_u16(16), DnsRcodeLabel::BadVers);
+        assert_eq!(DnsRcodeLabel::from_rcode_u16(99), DnsRcodeLabel::Other);
+
+        let mut seen_indices = std::collections::HashSet::new();
+        for rcode in DnsRcodeLabel::ALL {
+            for zone in DnsZoneLabel::ALL {
+                for transport in DnsTransportLabel::ALL {
+                    let idx = dns_query_index(rcode, zone, transport);
+                    assert!(idx < DNS_QUERY_BUCKETS);
+                    assert!(
+                        seen_indices.insert(idx),
+                        "duplicate dns_query_index {idx} for ({rcode:?}, {zone:?}, {transport:?})"
+                    );
+                }
+            }
+        }
+        assert_eq!(seen_indices.len(), DNS_QUERY_BUCKETS);
+
         let registry = MetricsRegistry::new();
         registry.record_dns_query(
             DnsRcodeLabel::NoError,
@@ -1761,6 +1786,7 @@ mod tests {
         registry.record_dns_upstream_error(DnsUpstreamErrorReason::Io);
         registry.record_dns_upstream_latency(Duration::from_millis(20));
         registry.record_dns_upstream_latency(Duration::from_millis(200));
+        registry.record_dns_loop_prevented(0);
         registry.record_dns_loop_prevented(3);
 
         let rendered = registry.render_prometheus(&[]);
@@ -1771,6 +1797,8 @@ mod tests {
         assert!(rendered.contains(
             "yip_dns_queries_total{rcode=\"NXDOMAIN\",zone=\"split\",transport=\"tcp\"} 1\n"
         ));
+        // Unobserved combinations must not be emitted (kills `count > 0` -> `>= 0`).
+        assert!(!rendered.contains("yip_dns_queries_total{rcode=\"REFUSED\""));
         assert!(rendered.contains("# TYPE yip_dns_upstream_errors_total counter\n"));
         assert!(rendered.contains("yip_dns_upstream_errors_total{reason=\"timeout\"} 1\n"));
         assert!(rendered.contains("yip_dns_upstream_errors_total{reason=\"servfail\"} 1\n"));
@@ -1780,6 +1808,7 @@ mod tests {
         assert!(rendered.contains("yip_dns_upstream_latency_seconds_bucket{le=\"0.025\"} 1\n"));
         assert!(rendered.contains("yip_dns_upstream_latency_seconds_bucket{le=\"0.25\"} 2\n"));
         assert!(rendered.contains("yip_dns_upstream_latency_seconds_bucket{le=\"+Inf\"} 2\n"));
+        assert!(rendered.contains("yip_dns_upstream_latency_seconds_sum 0.220000\n"));
         assert!(rendered.contains("yip_dns_upstream_latency_seconds_count 2\n"));
         assert!(rendered.contains("# TYPE yip_dns_loop_prevented_total counter\n"));
         assert!(rendered.contains("yip_dns_loop_prevented_total 3\n"));

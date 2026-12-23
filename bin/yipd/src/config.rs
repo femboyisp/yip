@@ -5318,7 +5318,7 @@ local_public=0000000000000000000000000000000000000000000000000000000000000002
             vec!["[fd00::53]:5353".parse::<SocketAddr>().unwrap()]
         );
 
-        // All DnsMode variants parse cleanly.
+        // All DnsMode variants parse cleanly and implement Display.
         for (raw, expected) in [
             ("none", DnsMode::None),
             ("auto", DnsMode::Auto),
@@ -5329,7 +5329,43 @@ local_public=0000000000000000000000000000000000000000000000000000000000000002
             let c = parse_min_config(&format!("dns_mode = {raw}\n"));
             assert_eq!(c.dns_mode, expected);
             assert_eq!(c.dns_mode.as_str(), raw);
+            assert_eq!(c.dns_mode.to_string(), raw);
         }
+
+        // IpCidr /0, /24, /32, /64, /128 boundaries (kills `prefix == 0` -> `!= 0`).
+        assert!(IpCidr::V4(std::net::Ipv4Addr::UNSPECIFIED, 0)
+            .contains(IpAddr::V4(std::net::Ipv4Addr::new(198, 51, 100, 1))));
+        assert!(IpCidr::V4(std::net::Ipv4Addr::new(10, 0, 0, 0), 24)
+            .contains(IpAddr::V4(std::net::Ipv4Addr::new(10, 0, 0, 42))));
+        assert!(!IpCidr::V4(std::net::Ipv4Addr::new(10, 0, 0, 0), 24)
+            .contains(IpAddr::V4(std::net::Ipv4Addr::new(10, 0, 1, 1))));
+        assert!(IpCidr::V6(std::net::Ipv6Addr::UNSPECIFIED, 0)
+            .contains(IpAddr::V6("2001:db8::1".parse().unwrap())));
+        assert!(IpCidr::V6("fd00:1::".parse().unwrap(), 64)
+            .contains(IpAddr::V6("fd00:1::42".parse().unwrap())));
+        assert!(!IpCidr::V6("fd00:1::".parse().unwrap(), 64)
+            .contains(IpAddr::V6("fd00:2::1".parse().unwrap())));
+
+        // Duplicate and >4 upstreams for the same split_dns domain are deduplicated and capped at 4.
+        let capped = parse_min_config(
+            "split_dns = corp.example:10.0.0.1, corp.example:10.0.0.1, corp.example:10.0.0.2, \
+             corp.example:10.0.0.3, corp.example:10.0.0.4, corp.example:10.0.0.5\n",
+        );
+        assert_eq!(capped.split_dns.len(), 1);
+        assert_eq!(
+            capped.split_dns[0].upstreams.len(),
+            yip_dns::split::MAX_SPLIT_DNS_UPSTREAMS
+        );
+
+        // Partial mesh fields must NOT enable DNS by default (kills `&&` -> `||` and `!` in `effective_dns_enabled`).
+        let mut partial = parse_min_config("");
+        assert!(!partial.effective_dns_enabled());
+        partial.ca_public = vec![[1u8; 32]];
+        assert!(!partial.effective_dns_enabled());
+        partial.network_id = Some([2u8; 16]);
+        assert!(!partial.effective_dns_enabled());
+        partial.member_sign_private = Some([3u8; 32]);
+        assert!(!partial.effective_dns_enabled());
     }
 
     #[test]

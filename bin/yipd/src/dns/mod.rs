@@ -11,7 +11,7 @@ pub mod server;
 
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{mpsc, Arc, Mutex, RwLock};
+use std::sync::{mpsc, Arc, Condvar, Mutex, RwLock};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
@@ -184,19 +184,184 @@ fn sanitize_snapshot(
     snapshot
 }
 
-/// Handle to the background `yipd` DNS stub server thread, its lock-free
-/// snapshot, and its optional host `OsDnsManager`.
-pub struct DnsHandle {
+struct ReconcileState {
+    pending: Option<DnsMode>,
+    in_flight: bool,
+    shutdown: bool,
+}
+
+struct OsReconcileContext {
     snapshot: Arc<RwLock<Arc<DnsSnapshot>>>,
     os_backend: Arc<RwLock<String>>,
     actual_listen_addr: Arc<RwLock<Option<SocketAddr>>>,
     loop_prevented: Arc<AtomicU64>,
     metrics: Option<Arc<MetricsRegistry>>,
     dev: String,
-    dns_mode: Mutex<DnsMode>,
     os_manager: Arc<Mutex<os::OsDnsManager>>,
     watcher_stop: Mutex<Option<mpsc::Sender<()>>>,
     watcher_thread: Mutex<Option<JoinHandle<()>>>,
+}
+
+impl OsReconcileContext {
+    fn snapshot(&self) -> Arc<DnsSnapshot> {
+        self.snapshot
+            .read()
+            .map(|guard| Arc::clone(&guard))
+            .unwrap_or_else(|poisoned| Arc::clone(&poisoned.into_inner()))
+    }
+
+    fn actual_listen_addr(&self) -> Option<SocketAddr> {
+        self.actual_listen_addr
+            .read()
+            .map(|g| *g)
+            .unwrap_or_else(|p| *p.into_inner())
+    }
+
+    fn set_os_backend(&self, backend: impl Into<String>) {
+        if let Ok(mut guard) = self.os_backend.write() {
+            *guard = backend.into();
+        }
+    }
+
+    fn replace_fallback_upstreams(&self, upstreams: Vec<SocketAddr>) {
+        if let Ok(mut guard) = self.snapshot.write() {
+            let mut updated = (**guard).clone();
+            updated.fallback_upstreams = upstreams;
+            let sanitized =
+                sanitize_snapshot(updated, &self.loop_prevented, self.metrics.as_deref());
+            *guard = Arc::new(sanitized);
+        }
+    }
+
+    fn ensure_resolv_watcher_running(&self) {
+        let Ok(mut thread_guard) = self.watcher_thread.lock() else {
+            return;
+        };
+        if thread_guard.is_some() {
+            return;
+        }
+        let (stop_tx, stop_rx) = mpsc::channel::<()>();
+        if let Ok(mut stop_guard) = self.watcher_stop.lock() {
+            *stop_guard = Some(stop_tx);
+        }
+
+        let os_manager = Arc::clone(&self.os_manager);
+        let snapshot = Arc::clone(&self.snapshot);
+        let loop_prevented = Arc::clone(&self.loop_prevented);
+        let metrics = self.metrics.clone();
+
+        let handle = std::thread::Builder::new()
+            .name("yipd-dns-watch".to_owned())
+            .spawn(move || {
+                const POLL_INTERVAL: Duration = Duration::from_secs(1);
+                const DEBOUNCE_DELAY: Duration = Duration::from_millis(500);
+
+                loop {
+                    match stop_rx.recv_timeout(POLL_INTERVAL) {
+                        Ok(()) | Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                        Err(mpsc::RecvTimeoutError::Timeout) => {}
+                    }
+
+                    let needs_recovery = os_manager
+                        .lock()
+                        .map(|mgr| mgr.needs_external_overwrite_recovery())
+                        .unwrap_or(false);
+                    if !needs_recovery {
+                        continue;
+                    }
+
+                    // 500ms debounce so multi-step DHCP writes settle before re-applying.
+                    match stop_rx.recv_timeout(DEBOUNCE_DELAY) {
+                        Ok(()) | Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                        Err(mpsc::RecvTimeoutError::Timeout) => {}
+                    }
+
+                    let refreshed = os_manager
+                        .lock()
+                        .ok()
+                        .and_then(|mut mgr| mgr.check_and_handle_external_overwrite());
+
+                    if let Some(new_upstreams) = refreshed {
+                        if let Ok(mut guard) = snapshot.write() {
+                            let mut updated = (**guard).clone();
+                            updated.fallback_upstreams = new_upstreams;
+                            let sanitized =
+                                sanitize_snapshot(updated, &loop_prevented, metrics.as_deref());
+                            *guard = Arc::new(sanitized);
+                        }
+                    }
+                }
+            })
+            .ok();
+
+        *thread_guard = handle;
+    }
+
+    fn stop_resolv_watcher(&self) {
+        if let Ok(mut stop_guard) = self.watcher_stop.lock() {
+            if let Some(tx) = stop_guard.take() {
+                let _ = tx.send(());
+            }
+        }
+        if let Ok(mut thread_guard) = self.watcher_thread.lock() {
+            if let Some(join) = thread_guard.take() {
+                let _ = join.join();
+            }
+        }
+    }
+
+    fn reconcile_sync(&self, dns_mode: DnsMode) {
+        if dns_mode == DnsMode::None {
+            self.stop_resolv_watcher();
+            if let Ok(mut mgr) = self.os_manager.lock() {
+                mgr.restore();
+            }
+            self.set_os_backend(os::OsDnsBackend::None.as_str());
+            self.replace_fallback_upstreams(Vec::new());
+            return;
+        }
+
+        let Some(bound) = self.actual_listen_addr() else {
+            eprintln!(
+                "yipd: warning: DNS stub server did not bind; skipping host OS DNS configuration \
+                 (dns_mode={})",
+                dns_mode.as_str()
+            );
+            self.set_os_backend(os::OsDnsBackend::None.as_str());
+            self.replace_fallback_upstreams(Vec::new());
+            return;
+        };
+
+        let snap = self.snapshot();
+        let os_cfg = build_os_dns_config(&self.dev, &snap, bound);
+
+        let result = match self.os_manager.lock() {
+            Ok(mut mgr) => mgr.reconcile(dns_mode, os_cfg),
+            Err(poisoned) => poisoned.into_inner().reconcile(dns_mode, os_cfg),
+        };
+
+        self.set_os_backend(result.backend.as_str());
+        if result.active {
+            self.replace_fallback_upstreams(result.fallback_upstreams);
+        } else {
+            self.replace_fallback_upstreams(Vec::new());
+        }
+
+        if result.active && result.backend == os::OsDnsBackend::ResolvConf {
+            self.ensure_resolv_watcher_running();
+        } else {
+            self.stop_resolv_watcher();
+        }
+    }
+}
+
+/// Handle to the background `yipd` DNS stub server thread, its lock-free
+/// snapshot, and its optional host `OsDnsManager`.
+pub struct DnsHandle {
+    ctx: Arc<OsReconcileContext>,
+    dns_mode: Mutex<DnsMode>,
+    reconcile_state: Arc<(Mutex<ReconcileState>, Condvar)>,
+    reconcile_thread: Mutex<Option<JoinHandle<()>>>,
     shutdown_tx: Mutex<Option<oneshot::Sender<()>>>,
     thread: Mutex<Option<JoinHandle<()>>>,
 }
@@ -359,49 +524,126 @@ impl DnsHandle {
             let _ = ready_rx.recv();
         }
 
-        let handle = Self {
+        let ctx = Arc::new(OsReconcileContext {
             snapshot,
             os_backend,
             actual_listen_addr,
             loop_prevented,
             metrics,
             dev: dev.into(),
-            dns_mode: Mutex::new(dns_mode),
             os_manager: Arc::new(Mutex::new(os::OsDnsManager::with_ops(ops))),
             watcher_stop: Mutex::new(None),
             watcher_thread: Mutex::new(None),
+        });
+
+        let reconcile_state = Arc::new((
+            Mutex::new(ReconcileState {
+                pending: None,
+                in_flight: false,
+                shutdown: false,
+            }),
+            Condvar::new(),
+        ));
+
+        let ctx_for_worker = Arc::clone(&ctx);
+        let state_for_worker = Arc::clone(&reconcile_state);
+        let reconcile_thread = std::thread::Builder::new()
+            .name("yipd-dns-reconcile".to_owned())
+            .spawn(move || {
+                let (lock, cv) = &*state_for_worker;
+                loop {
+                    let mode = {
+                        let mut guard = match lock.lock() {
+                            Ok(g) => g,
+                            Err(p) => p.into_inner(),
+                        };
+                        while !guard.shutdown && guard.pending.is_none() {
+                            guard = match cv.wait(guard) {
+                                Ok(g) => g,
+                                Err(p) => p.into_inner(),
+                            };
+                        }
+                        if guard.shutdown {
+                            break;
+                        }
+                        let mode = guard.pending.take().expect("pending mode present");
+                        guard.in_flight = true;
+                        mode
+                    };
+
+                    ctx_for_worker.reconcile_sync(mode);
+
+                    let mut guard = match lock.lock() {
+                        Ok(g) => g,
+                        Err(p) => p.into_inner(),
+                    };
+                    guard.in_flight = false;
+                    cv.notify_all();
+                }
+            })
+            .ok();
+
+        let handle = Self {
+            ctx,
+            dns_mode: Mutex::new(dns_mode),
+            reconcile_state,
+            reconcile_thread: Mutex::new(reconcile_thread),
             shutdown_tx: Mutex::new(Some(shutdown_tx)),
             thread: Mutex::new(thread),
         };
 
         if dns_mode != DnsMode::None {
-            handle.reconcile_os_dns(dns_mode);
+            handle.ctx.reconcile_sync(dns_mode);
         }
 
         handle
     }
 
-    /// Atomically publish a fresh [`DnsSnapshot`] after filtering looping upstreams,
-    /// and reconcile `OsDnsManager` if `mesh_domain` or split-DNS domains changed.
-    pub fn update_snapshot(&self, snapshot: DnsSnapshot) {
-        let prev = self.snapshot();
-        let prev_domains: Vec<&str> = prev
-            .split
-            .rules()
-            .iter()
-            .map(|r| r.domain.as_str())
-            .collect();
-        let sanitized = sanitize_snapshot(snapshot, &self.loop_prevented, self.metrics.as_deref());
-        let new_domains: Vec<&str> = sanitized
-            .split
-            .rules()
-            .iter()
-            .map(|r| r.domain.as_str())
-            .collect();
-        let os_cfg_changed =
-            prev.mesh_domain != sanitized.mesh_domain || prev_domains != new_domains;
+    /// Atomically update only the `PeerManager`-owned fields of [`DnsSnapshot`]
+    /// inside the write lock, preserving `fallback_upstreams`, `own_overlay_ipv6`,
+    /// and `listen_addr` without any read-modify-write TOCTOU race.
+    ///
+    /// If `mesh_domain` or split-DNS domains changed and OS DNS is active,
+    /// enqueues an asynchronous reconcile on the background worker thread.
+    pub fn update_peer_state(
+        &self,
+        names: Arc<NameTable>,
+        mesh_domain: String,
+        mesh_ipv4_cidr: Option<(Ipv4Addr, u8)>,
+        split: SplitDnsTable,
+        allow_cidrs: Vec<IpCidr>,
+    ) {
+        let mut os_cfg_changed = false;
+        if let Ok(mut guard) = self.ctx.snapshot.write() {
+            let prev = &**guard;
+            let prev_mesh_domain = prev.mesh_domain.clone();
+            let prev_domains: Vec<String> = prev
+                .split
+                .rules()
+                .iter()
+                .map(|r| r.domain.clone())
+                .collect();
 
-        if let Ok(mut guard) = self.snapshot.write() {
+            let mut updated = prev.clone();
+            updated.names = names;
+            updated.mesh_domain = mesh_domain;
+            updated.mesh_ipv4_cidr = mesh_ipv4_cidr;
+            updated.split = split;
+            updated.allow_cidrs = allow_cidrs;
+
+            let sanitized = sanitize_snapshot(
+                updated,
+                &self.ctx.loop_prevented,
+                self.ctx.metrics.as_deref(),
+            );
+            let new_domains: Vec<String> = sanitized
+                .split
+                .rules()
+                .iter()
+                .map(|r| r.domain.clone())
+                .collect();
+            os_cfg_changed =
+                prev_mesh_domain != sanitized.mesh_domain || prev_domains != new_domains;
             *guard = Arc::new(sanitized);
         }
 
@@ -413,163 +655,93 @@ impl DnsHandle {
         }
     }
 
-    /// Reconcile host OS DNS integration for `dns_mode` (used on startup,
-    /// SIGHUP / `reload_config`, and `mesh_domain` / `split_dns` changes).
+    /// Atomically publish a fresh [`DnsSnapshot`] after filtering looping upstreams,
+    /// and enqueue `OsDnsManager` reconciliation if `mesh_domain` or split-DNS domains changed.
+    pub fn update_snapshot(&self, snapshot: DnsSnapshot) {
+        let mut os_cfg_changed = false;
+        if let Ok(mut guard) = self.ctx.snapshot.write() {
+            let prev = &**guard;
+            let prev_mesh_domain = prev.mesh_domain.clone();
+            let prev_domains: Vec<String> = prev
+                .split
+                .rules()
+                .iter()
+                .map(|r| r.domain.clone())
+                .collect();
+            let sanitized = sanitize_snapshot(
+                snapshot,
+                &self.ctx.loop_prevented,
+                self.ctx.metrics.as_deref(),
+            );
+            let new_domains: Vec<String> = sanitized
+                .split
+                .rules()
+                .iter()
+                .map(|r| r.domain.clone())
+                .collect();
+            os_cfg_changed =
+                prev_mesh_domain != sanitized.mesh_domain || prev_domains != new_domains;
+            *guard = Arc::new(sanitized);
+        }
+
+        if os_cfg_changed {
+            let mode = self.dns_mode.lock().map(|g| *g).unwrap_or(DnsMode::None);
+            if mode != DnsMode::None {
+                self.reconcile_os_dns(mode);
+            }
+        }
+    }
+
+    /// Enqueue host OS DNS reconciliation for `dns_mode` onto the dedicated
+    /// background worker thread (coalescing queued requests) so callers on
+    /// shard 0 / the tunnel packet loop never block on subprocesses or `fsync`.
     pub fn reconcile_os_dns(&self, dns_mode: DnsMode) {
         if let Ok(mut mode_guard) = self.dns_mode.lock() {
             *mode_guard = dns_mode;
         }
-
-        if dns_mode == DnsMode::None {
-            self.stop_resolv_watcher();
-            if let Ok(mut mgr) = self.os_manager.lock() {
-                mgr.restore();
-            }
-            self.set_os_backend(os::OsDnsBackend::None.as_str());
-            self.replace_fallback_upstreams(Vec::new());
-            return;
-        }
-
-        let Some(bound) = self.actual_listen_addr() else {
-            eprintln!(
-                "yipd: warning: DNS stub server did not bind; skipping host OS DNS configuration \
-                 (dns_mode={})",
-                dns_mode.as_str()
-            );
-            self.set_os_backend(os::OsDnsBackend::None.as_str());
-            self.replace_fallback_upstreams(Vec::new());
-            return;
+        let (lock, cv) = &*self.reconcile_state;
+        let mut guard = match lock.lock() {
+            Ok(g) => g,
+            Err(p) => p.into_inner(),
         };
-
-        let snap = self.snapshot();
-        let os_cfg = build_os_dns_config(&self.dev, &snap, bound);
-
-        let result = match self.os_manager.lock() {
-            Ok(mut mgr) => mgr.reconcile(dns_mode, os_cfg),
-            Err(poisoned) => poisoned.into_inner().reconcile(dns_mode, os_cfg),
-        };
-
-        self.set_os_backend(result.backend.as_str());
-        if result.active {
-            self.replace_fallback_upstreams(result.fallback_upstreams);
-        } else {
-            self.replace_fallback_upstreams(Vec::new());
-        }
-
-        if result.active && result.backend == os::OsDnsBackend::ResolvConf {
-            self.ensure_resolv_watcher_running();
-        } else {
-            self.stop_resolv_watcher();
+        if !guard.shutdown {
+            guard.pending = Some(dns_mode);
+            cv.notify_one();
         }
     }
 
-    fn replace_fallback_upstreams(&self, upstreams: Vec<SocketAddr>) {
-        if let Ok(mut guard) = self.snapshot.write() {
-            let mut updated = (**guard).clone();
-            updated.fallback_upstreams = upstreams;
-            let sanitized =
-                sanitize_snapshot(updated, &self.loop_prevented, self.metrics.as_deref());
-            *guard = Arc::new(sanitized);
-        }
-    }
-
-    fn ensure_resolv_watcher_running(&self) {
-        let Ok(mut thread_guard) = self.watcher_thread.lock() else {
-            return;
+    /// Wait until all queued background OS DNS reconciliations have completed.
+    #[cfg(test)]
+    pub(crate) fn flush_os_reconcile(&self) {
+        let (lock, cv) = &*self.reconcile_state;
+        let mut guard = match lock.lock() {
+            Ok(g) => g,
+            Err(p) => p.into_inner(),
         };
-        if thread_guard.is_some() {
-            return;
-        }
-        let (stop_tx, stop_rx) = mpsc::channel::<()>();
-        if let Ok(mut stop_guard) = self.watcher_stop.lock() {
-            *stop_guard = Some(stop_tx);
-        }
-
-        let os_manager = Arc::clone(&self.os_manager);
-        let snapshot = Arc::clone(&self.snapshot);
-        let loop_prevented = Arc::clone(&self.loop_prevented);
-        let metrics = self.metrics.clone();
-
-        let handle = std::thread::Builder::new()
-            .name("yipd-dns-watch".to_owned())
-            .spawn(move || {
-                const POLL_INTERVAL: Duration = Duration::from_secs(1);
-                const DEBOUNCE_DELAY: Duration = Duration::from_millis(500);
-
-                loop {
-                    match stop_rx.recv_timeout(POLL_INTERVAL) {
-                        Ok(()) | Err(mpsc::RecvTimeoutError::Disconnected) => break,
-                        Err(mpsc::RecvTimeoutError::Timeout) => {}
-                    }
-
-                    let needs_recovery = os_manager
-                        .lock()
-                        .map(|mgr| mgr.needs_external_overwrite_recovery())
-                        .unwrap_or(false);
-                    if !needs_recovery {
-                        continue;
-                    }
-
-                    // 500ms debounce so multi-step DHCP writes settle before re-applying.
-                    match stop_rx.recv_timeout(DEBOUNCE_DELAY) {
-                        Ok(()) | Err(mpsc::RecvTimeoutError::Disconnected) => break,
-                        Err(mpsc::RecvTimeoutError::Timeout) => {}
-                    }
-
-                    let refreshed = os_manager
-                        .lock()
-                        .ok()
-                        .and_then(|mut mgr| mgr.check_and_handle_external_overwrite());
-
-                    if let Some(new_upstreams) = refreshed {
-                        if let Ok(mut guard) = snapshot.write() {
-                            let mut updated = (**guard).clone();
-                            updated.fallback_upstreams = new_upstreams;
-                            let sanitized =
-                                sanitize_snapshot(updated, &loop_prevented, metrics.as_deref());
-                            *guard = Arc::new(sanitized);
-                        }
-                    }
-                }
-            })
-            .ok();
-
-        *thread_guard = handle;
-    }
-
-    fn stop_resolv_watcher(&self) {
-        if let Ok(mut stop_guard) = self.watcher_stop.lock() {
-            if let Some(tx) = stop_guard.take() {
-                let _ = tx.send(());
-            }
-        }
-        if let Ok(mut thread_guard) = self.watcher_thread.lock() {
-            if let Some(join) = thread_guard.take() {
-                let _ = join.join();
-            }
+        while !guard.shutdown && (guard.pending.is_some() || guard.in_flight) {
+            guard = match cv.wait(guard) {
+                Ok(g) => g,
+                Err(p) => p.into_inner(),
+            };
         }
     }
 
     /// Clone the current immutable [`DnsSnapshot`].
     #[must_use]
     pub fn snapshot(&self) -> Arc<DnsSnapshot> {
-        self.snapshot
-            .read()
-            .map(|guard| Arc::clone(&guard))
-            .unwrap_or_else(|poisoned| Arc::clone(&poisoned.into_inner()))
+        self.ctx.snapshot()
     }
 
     /// Update the active OS DNS backend label (used by Task 5 `OsDnsManager`).
     pub fn set_os_backend(&self, backend: impl Into<String>) {
-        if let Ok(mut guard) = self.os_backend.write() {
-            *guard = backend.into();
-        }
+        self.ctx.set_os_backend(backend);
     }
 
     /// Current OS DNS backend label.
     #[must_use]
     pub fn os_backend(&self) -> String {
-        self.os_backend
+        self.ctx
+            .os_backend
             .read()
             .map(|g| g.clone())
             .unwrap_or_else(|p| p.into_inner().clone())
@@ -578,16 +750,13 @@ impl DnsHandle {
     /// Actual bound socket address, or `None` if binding failed.
     #[must_use]
     pub fn actual_listen_addr(&self) -> Option<SocketAddr> {
-        self.actual_listen_addr
-            .read()
-            .map(|g| *g)
-            .unwrap_or_else(|p| *p.into_inner())
+        self.ctx.actual_listen_addr()
     }
 
     /// Total number of looping upstream entries stripped by [`filter_looping_upstreams`].
     #[must_use]
     pub fn loop_prevented_count(&self) -> u64 {
-        self.loop_prevented.load(Ordering::Relaxed)
+        self.ctx.loop_prevented.load(Ordering::Relaxed)
     }
 
     /// Return a runtime status summary for `yipctl dns status`.
@@ -623,8 +792,23 @@ impl DnsHandle {
 
     /// Gracefully restore host OS DNS and stop the background DNS server thread.
     pub fn shutdown(&self) {
-        self.stop_resolv_watcher();
-        if let Ok(mut mgr) = self.os_manager.lock() {
+        {
+            let (lock, cv) = &*self.reconcile_state;
+            let mut guard = match lock.lock() {
+                Ok(g) => g,
+                Err(p) => p.into_inner(),
+            };
+            guard.shutdown = true;
+            guard.pending = None;
+            cv.notify_all();
+        }
+        if let Ok(mut handle) = self.reconcile_thread.lock() {
+            if let Some(join) = handle.take() {
+                let _ = join.join();
+            }
+        }
+        self.ctx.stop_resolv_watcher();
+        if let Ok(mut mgr) = self.ctx.os_manager.lock() {
             mgr.restore();
         }
         self.set_os_backend(os::OsDnsBackend::None.as_str());
@@ -1261,6 +1445,7 @@ mod tests {
             &[],
         );
         handle.update_snapshot(updated);
+        handle.flush_os_reconcile();
 
         let cmds = ops.cmds.lock().unwrap().clone();
         assert!(
@@ -1281,5 +1466,69 @@ mod tests {
                 vec!["revert".to_owned(), "yip0".to_owned()]
             )
         );
+    }
+
+    #[test]
+    fn update_peer_state_preserves_fallback_upstreams_and_helpers() {
+        assert_eq!(
+            effective_os_listen_ip(IpAddr::V4(Ipv4Addr::UNSPECIFIED)),
+            IpAddr::V4(Ipv4Addr::LOCALHOST)
+        );
+        assert_eq!(
+            effective_os_listen_ip(IpAddr::V6(Ipv6Addr::UNSPECIFIED)),
+            IpAddr::V6(Ipv6Addr::LOCALHOST)
+        );
+        assert_eq!(
+            effective_os_listen_ip(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1))),
+            IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1))
+        );
+
+        let snap = DnsSnapshot {
+            names: test_name_table(),
+            mesh_domain: "yip.internal".to_owned(),
+            mesh_ipv4_cidr: None,
+            split: SplitDnsTable::default(),
+            fallback_upstreams: vec![
+                "127.0.0.53:53".parse().unwrap(),
+                "1.1.1.1:53".parse().unwrap(),
+            ],
+            own_overlay_ipv6: sample_overlay_v6(),
+            allow_cidrs: Vec::new(),
+            listen_addr: "127.0.0.1:0".parse().unwrap(),
+        };
+        let handle = DnsHandle::start(snap, DnsMode::None, "yip0");
+        assert!(format!("{handle:?}").contains("DnsHandle"));
+        assert_eq!(handle.loop_prevented_count(), 1);
+        assert_eq!(
+            handle.snapshot().fallback_upstreams,
+            vec!["1.1.1.1:53".parse::<SocketAddr>().unwrap()]
+        );
+
+        // `update_peer_state` updates PeerManager-owned fields while atomically preserving
+        // `fallback_upstreams` and `listen_addr`.
+        let new_split = SplitDnsTable::build(
+            &[SplitDnsRule {
+                domain: "corp.example".to_owned(),
+                upstreams: vec!["8.8.8.8:53".parse().unwrap()],
+                origin: RuleOrigin::Local,
+            }],
+            &[],
+        );
+        handle.update_peer_state(
+            Arc::new(NameTable::default()),
+            "acme.internal".to_owned(),
+            Some((Ipv4Addr::new(10, 99, 0, 1), 24)),
+            new_split,
+            vec![IpCidr::V4(Ipv4Addr::new(172, 17, 0, 0), 16)],
+        );
+        let after = handle.snapshot();
+        assert_eq!(after.mesh_domain, "acme.internal");
+        assert_eq!(
+            after.fallback_upstreams,
+            vec!["1.1.1.1:53".parse::<SocketAddr>().unwrap()]
+        );
+        assert_eq!(after.split.rules().len(), 1);
+        assert_eq!(after.allow_cidrs.len(), 1);
+        handle.shutdown();
     }
 }

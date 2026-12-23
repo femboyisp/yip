@@ -465,10 +465,10 @@ pub fn truncate_udp_response_if_needed(
     let mut questions_ok = true;
     for _ in 0..usize::from(qdcount) {
         match parse_name(raw_upstream, offset) {
-            Some((_, _, next)) if next + 4 <= raw_upstream.len() => {
-                offset = next + 4;
+            Some((_, _, next)) => {
+                offset = next.saturating_add(4);
             }
-            _ => {
+            None => {
                 questions_ok = false;
                 break;
             }
@@ -502,8 +502,6 @@ fn parse_name(buf: &[u8], start: usize) -> Option<(Vec<u8>, Vec<String>, usize)>
     let mut pos = start;
     let mut end_offset: Option<usize> = None;
     let mut jumps: usize = 0;
-    let mut visited = [0usize; MAX_POINTER_JUMPS + 1];
-    let mut visited_len: usize = 0;
 
     let mut raw = Vec::new();
     let mut labels = Vec::new();
@@ -523,14 +521,12 @@ fn parse_name(buf: &[u8], start: usize) -> Option<(Vec<u8>, Vec<String>, usize)>
                 return None;
             }
             // Reject pointers into the 12-byte DNS header, self-referential,
-            // forward, or revisited pointers.
-            // Because `pos < buf.len()` holds from `buf.get(pos)?`, `ptr < pos`
-            // also guarantees `ptr < buf.len()`.
-            if ptr < DNS_HEADER_LEN || ptr >= pos || visited[..visited_len].contains(&ptr) {
+            // or forward pointers. Because `pos < buf.len()` holds from
+            // `buf.get(pos)?`, `ptr < pos` also guarantees `ptr < buf.len()`.
+            // Any backward cycle is bounded and rejected by `MAX_POINTER_JUMPS`.
+            if ptr < DNS_HEADER_LEN || ptr >= pos {
                 return None;
             }
-            visited[visited_len] = ptr;
-            visited_len += 1;
             pos = ptr;
             continue;
         }
@@ -597,18 +593,16 @@ fn parse_rr_header(
 }
 
 /// Validate RFC 6891 §6.1.2 `{OPTION-CODE (2B), OPTION-LENGTH (2B), DATA}*` framing.
-fn validate_opt_rdata(rdata: &[u8]) -> bool {
-    let mut pos = 0;
-    while pos < rdata.len() {
-        if pos + 4 > rdata.len() {
+fn validate_opt_rdata(mut rdata: &[u8]) -> bool {
+    while !rdata.is_empty() {
+        let Some((hdr, tail)) = rdata.split_at_checked(4) else {
             return false;
-        }
-        let opt_len = usize::from(u16::from_be_bytes([rdata[pos + 2], rdata[pos + 3]]));
-        pos += 4;
-        if pos + opt_len > rdata.len() {
+        };
+        let opt_len = usize::from(u16::from_be_bytes([hdr[2], hdr[3]]));
+        let Some((_, next)) = tail.split_at_checked(opt_len) else {
             return false;
-        }
-        pos += opt_len;
+        };
+        rdata = next;
     }
     true
 }
@@ -1664,5 +1658,270 @@ mod tests {
                 prop_assert_eq!(out, data);
             }
         }
+    }
+
+    #[test]
+    fn rcode_extended_bits_and_response_header_flags() {
+        assert_eq!(Rcode::NoError.extended_bits(), 0);
+        assert_eq!(Rcode::FormErr.extended_bits(), 0);
+        assert_eq!(Rcode::ServFail.extended_bits(), 0);
+        assert_eq!(Rcode::NxDomain.extended_bits(), 0);
+        assert_eq!(Rcode::NotImp.extended_bits(), 0);
+        assert_eq!(Rcode::Refused.extended_bits(), 0);
+        assert_eq!(Rcode::BadVers.extended_bits(), 1);
+
+        let qname_raw = b"\x04host\x03yip\x08internal\x00".to_vec();
+        // Verify AA=1, RA=1, RD=1, QR=1, and NOERROR OPT extended-RCODE == 0.
+        let resp = encode_response(
+            &DnsResponse {
+                id: 0x4242,
+                rd: true,
+                ra: true,
+                aa: true,
+                rcode: Rcode::NoError,
+                qname_raw: qname_raw.clone(),
+                qtype: QType::A.to_u16(),
+                qclass: CLASS_IN,
+                answers: Vec::new(),
+                authorities: Vec::new(),
+                additionals: Vec::new(),
+                edns_client_max: Some(1232),
+                ede: None,
+            },
+            false,
+        );
+        let flags = u16::from_be_bytes([resp[2], resp[3]]);
+        assert_ne!(flags & (1 << 15), 0, "QR must be 1");
+        assert_ne!(flags & (1 << 10), 0, "AA must be 1");
+        assert_ne!(flags & (1 << 8), 0, "RD must be 1");
+        assert_ne!(flags & (1 << 7), 0, "RA must be 1");
+        // OPT RR is the last 11 bytes: [0x00, 0,41, 4,208, ext_rcode, ver, 0,0, 0,0]
+        assert_eq!(resp[resp.len() - 6], 0, "NOERROR extended RCODE must be 0");
+
+        // Exact-fit UDP response (out.len() + rr_len == rr_budget) must NOT truncate (kills `>` -> `>=`).
+        // Header (12) + qname_raw (19) + qtype/qclass (4) = 35 bytes.
+        // Without OPT, rr_budget = 512. Remaining = 477 bytes.
+        // An A RR for a 22-byte name? Easier: construct a single TXT-like? We have A/AAAA/PTR/SOA.
+        // An A RR for name "a.b" (5 wire bytes) has wire len = 5 + 10 + 4 = 19 bytes.
+        // 35 + 25 * 19 = 35 + 475 = 510; use a 21-byte qname_raw so 12 + 21 + 4 = 37, 37 + 25 * 19 = 512!
+        let exact_qname = b"\x06exact1\x03yip\x08internal\x00".to_vec(); // 7 + 4 + 9 + 1 = 21 bytes
+        let answers: Vec<ResourceRecord> = (0..25)
+            .map(|i| ResourceRecord {
+                name: "a.b".to_owned(), // 2 + 2 + 1 = 5 bytes -> RR = 19 bytes
+                ttl: 60,
+                rdata: RData::A(Ipv4Addr::new(10, 0, 0, i as u8)),
+            })
+            .collect();
+        let exact_resp = encode_response(
+            &DnsResponse {
+                id: 0x5151,
+                rd: true,
+                ra: false,
+                aa: true,
+                rcode: Rcode::NoError,
+                qname_raw: exact_qname,
+                qtype: QType::A.to_u16(),
+                qclass: CLASS_IN,
+                answers,
+                authorities: Vec::new(),
+                additionals: Vec::new(),
+                edns_client_max: None,
+                ede: None,
+            },
+            false,
+        );
+        assert_eq!(exact_resp.len(), 512);
+        assert_eq!(
+            exact_resp[2] & 0x02,
+            0,
+            "exact 512B UDP fit must not set TC=1"
+        );
+        assert_eq!(u16::from_be_bytes([exact_resp[6], exact_resp[7]]), 25);
+
+        // OPT overflow guard (kills `out.len() + opt_bytes.len() <= udp_max` `+` -> `-`):
+        // With edns_client_max = Some(512) and a 500-byte qname_raw (oversized synthetic
+        // raw question), out.len() = 12 + 500 + 4 = 516 > 512, so OPT (11B) must NOT be appended.
+        let mut oversized_qname = vec![0x01; 500];
+        oversized_qname[499] = 0;
+        let opt_overflow = encode_response(
+            &DnsResponse {
+                id: 0x5252,
+                rd: false,
+                ra: false,
+                aa: false,
+                rcode: Rcode::NoError,
+                qname_raw: oversized_qname,
+                qtype: QType::A.to_u16(),
+                qclass: CLASS_IN,
+                answers: Vec::new(),
+                authorities: Vec::new(),
+                additionals: Vec::new(),
+                edns_client_max: Some(512),
+                ede: None,
+            },
+            false,
+        );
+        assert_eq!(
+            u16::from_be_bytes([opt_overflow[10], opt_overflow[11]]),
+            0,
+            "OPT must not be appended when out.len() + opt_bytes.len() > udp_max"
+        );
+    }
+
+    #[test]
+    fn parse_query_skips_answer_and_authority_sections_and_parses_opt() {
+        // ANCOUNT=1, NSCOUNT=1, ARCOUNT=1 (OPT). Kills `ancount + nscount` `+` -> `-`.
+        let mut pkt = Vec::new();
+        pkt.extend_from_slice(&0x1234u16.to_be_bytes());
+        pkt.extend_from_slice(&0x0100u16.to_be_bytes()); // RD=1
+        pkt.extend_from_slice(&1u16.to_be_bytes()); // QDCOUNT=1
+        pkt.extend_from_slice(&1u16.to_be_bytes()); // ANCOUNT=1
+        pkt.extend_from_slice(&1u16.to_be_bytes()); // NSCOUNT=1
+        pkt.extend_from_slice(&1u16.to_be_bytes()); // ARCOUNT=1
+                                                    // Question: `a.b.` (non-zero ASCII bytes precede OPT to catch `pos - 5` TTL bug)
+        pkt.extend_from_slice(b"\x01a\x01b\x00");
+        pkt.extend_from_slice(&1u16.to_be_bytes()); // A
+        pkt.extend_from_slice(&1u16.to_be_bytes()); // IN
+                                                    // 1 Answer RR (root, type A, class IN, ttl 60, rdlen 4)
+        pkt.push(0);
+        pkt.extend_from_slice(&1u16.to_be_bytes());
+        pkt.extend_from_slice(&1u16.to_be_bytes());
+        pkt.extend_from_slice(&60u32.to_be_bytes());
+        pkt.extend_from_slice(&4u16.to_be_bytes());
+        pkt.extend_from_slice(&[1, 2, 3, 4]);
+        // 1 Authority RR (root, type NS, class IN, ttl 60, rdlen 1)
+        pkt.push(0);
+        pkt.extend_from_slice(&2u16.to_be_bytes());
+        pkt.extend_from_slice(&1u16.to_be_bytes());
+        pkt.extend_from_slice(&60u32.to_be_bytes());
+        pkt.extend_from_slice(&1u16.to_be_bytes());
+        pkt.push(0);
+        // 1 Additional OPT RR (version=0, udp_size=1232)
+        pkt.push(0);
+        pkt.extend_from_slice(&41u16.to_be_bytes());
+        pkt.extend_from_slice(&1232u16.to_be_bytes());
+        pkt.extend_from_slice(&0u32.to_be_bytes());
+        pkt.extend_from_slice(&0u16.to_be_bytes());
+
+        let parsed = parse_query(&pkt).expect("query with AN+NS+OPT should parse");
+        assert_eq!(parsed.qclass, CLASS_IN);
+        assert_eq!(parsed.edns.unwrap().udp_payload_size, 1232);
+
+        // Exact 12-byte DNS header must return Malformed (not TooShort; kills `<` -> `<=`).
+        let header_only = [0x12, 0x34, 0x01, 0x00, 0, 1, 0, 0, 0, 0, 0, 0];
+        assert_eq!(
+            parse_query(&header_only),
+            Err(WireParseError::Malformed {
+                id: 0x1234,
+                rd: true
+            })
+        );
+    }
+
+    #[test]
+    fn parse_name_compression_pointer_at_offset_ge_256() {
+        // Place a valid target name at offset 260 (0x0104) and a pointer to it at offset 270.
+        // Kills `<<` -> `>>` in `parse_name` pointer decoding.
+        let mut buf = vec![0u8; 275];
+        buf[260..269].copy_from_slice(b"\x03foo\x03bar\x00");
+        buf[270] = 0xC0 | 0x01; // high 6 bits = 1 -> 0x0100
+        buf[271] = 0x04; // low 8 bits = 4 -> 0x0104 = 260
+        let (raw, labels, next) = parse_name(&buf, 270).expect("pointer >= 256 must resolve");
+        assert_eq!(raw, b"\x03foo\x03bar\x00");
+        assert_eq!(labels, vec!["foo", "bar"]);
+        assert_eq!(next, 272);
+    }
+
+    #[test]
+    fn parse_rr_header_and_validate_opt_rdata_boundaries() {
+        // Exact TTL byte extraction (kills `pos + 5` -> `pos - 5` and `pos + 7` -> `pos - 7`).
+        let mut rr = vec![0xAAu8; 16]; // non-zero prefix before offset 16
+        rr.push(0); // root owner name at offset 16 -> pos = 17
+        rr.extend_from_slice(&41u16.to_be_bytes()); // rtype
+        rr.extend_from_slice(&1232u16.to_be_bytes()); // rclass
+        rr.extend_from_slice(&0x0102_0304u32.to_be_bytes()); // ttl
+        rr.extend_from_slice(&2u16.to_be_bytes()); // rdlen
+        rr.extend_from_slice(&[0xDE, 0xAD]); // rdata
+        let (is_root, rtype, rclass, ttl, range, next) =
+            parse_rr_header(&rr, 16).expect("valid RR header");
+        assert!(is_root);
+        assert_eq!(rtype, 41);
+        assert_eq!(rclass, 1232);
+        assert_eq!(ttl, 0x0102_0304);
+        assert_eq!(&rr[range], &[0xDE, 0xAD]);
+        assert_eq!(next, rr.len());
+
+        // Truncated RR header (only 8 bytes after owner name, < 10) must return None
+        // (kills `pos + 10 > buf.len()` `+` -> `-`).
+        assert!(parse_rr_header(&rr[..25], 16).is_none());
+
+        // `validate_opt_rdata` boundaries:
+        // - Empty is valid.
+        assert!(validate_opt_rdata(&[]));
+        // - Exact 4-byte option with 0-length data (kills `>` -> `>=` and `>` -> `==`).
+        assert!(validate_opt_rdata(&[0, 10, 0, 0]));
+        // - Truncated header (< 4 bytes) is invalid.
+        assert!(!validate_opt_rdata(&[0, 10, 0]));
+        // - Two consecutive options: at second option pos=6, 6+4=10 <= 12 while 6*4=24 > 12
+        //   (kills `+` -> `*` and `+=` -> `*=`).
+        assert!(validate_opt_rdata(&[
+            0, 10, 0, 2, 0x11, 0x22, 0, 15, 0, 2, 0x33, 0x44
+        ]));
+        // - Truncated payload on second option is invalid.
+        assert!(!validate_opt_rdata(&[
+            0, 10, 0, 2, 0x11, 0x22, 0, 15, 0, 2, 0x33
+        ]));
+    }
+
+    #[test]
+    fn truncate_udp_response_question_length_boundaries() {
+        // 1) Valid 520-byte response whose question ends at offset 150 (150 + 4 <= 520,
+        //    whereas 150 * 4 = 600 > 520): must preserve QDCOUNT=1 (kills `+` -> `*`).
+        let mut big = Vec::new();
+        big.extend_from_slice(&0x7777u16.to_be_bytes());
+        big.extend_from_slice(&0x8180u16.to_be_bytes());
+        big.extend_from_slice(&1u16.to_be_bytes()); // QDCOUNT=1
+        big.extend_from_slice(&1u16.to_be_bytes()); // ANCOUNT=1
+        big.extend_from_slice(&0u16.to_be_bytes());
+        big.extend_from_slice(&0u16.to_be_bytes());
+        // Three 45-byte labels -> 3 * 46 + 1 = 139 bytes -> next = 12 + 139 = 151.
+        for _ in 0..3 {
+            big.push(45);
+            big.extend_from_slice(&[b'a'; 45]);
+        }
+        big.push(0);
+        big.extend_from_slice(&1u16.to_be_bytes()); // QTYPE
+        big.extend_from_slice(&1u16.to_be_bytes()); // QCLASS
+        big.resize(520, 0);
+        let trunc = truncate_udp_response_if_needed(&big, None);
+        assert_eq!(trunc.len(), 155);
+        assert_eq!(u16::from_be_bytes([trunc[4], trunc[5]]), 1);
+        assert_ne!(trunc[2] & 0x02, 0);
+
+        // 2) Oversized response (520B) with QDCOUNT=2 where question 2 ends at offset 518
+        //    (518 + 4 > 520, whereas 518 - 4 <= 520): must fall back to 12-byte header with QDCOUNT=0
+        //    (kills match guard -> `true` and `+` -> `-`).
+        let mut malformed_q2 = vec![0u8; 520];
+        malformed_q2[4..6].copy_from_slice(&2u16.to_be_bytes()); // QDCOUNT=2
+                                                                 // Question 1: 4 labels of 60 bytes -> 4*61 + 1 = 245B, + 4B = 249B -> offset 12 + 249 = 261
+        let mut p = 12;
+        for _ in 0..4 {
+            malformed_q2[p] = 60;
+            malformed_q2[p + 1..p + 61].fill(b'a');
+            p += 61;
+        }
+        malformed_q2[p] = 0;
+        p += 5; // root + qtype/qclass -> p = 261
+                // Question 2: 4 labels of 63 bytes -> 4*64 + 1 = 257B -> next = 261 + 257 = 518!
+        for _ in 0..4 {
+            malformed_q2[p] = 63;
+            malformed_q2[p + 1..p + 64].fill(b'b');
+            p += 64;
+        }
+        malformed_q2[p] = 0; // next = 518, only 2 bytes left (< 4)!
+        let trunc2 = truncate_udp_response_if_needed(&malformed_q2, None);
+        assert_eq!(trunc2.len(), 12);
+        assert_eq!(u16::from_be_bytes([trunc2[4], trunc2[5]]), 0);
+        assert_ne!(trunc2[2] & 0x02, 0);
     }
 }

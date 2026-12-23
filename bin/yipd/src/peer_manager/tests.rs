@@ -9375,7 +9375,11 @@ fn name_table_ipv4_and_local_fallback_boundaries() {
     // Local IPv4 must apply ONLY to local_node_id, never to remote peers (kills 2246 ==/&&).
     pm.set_local_ipv4(Some((std::net::Ipv4Addr::new(10, 77, 0, 1), 24)));
     // Unpinned cert with no gossip own_device_name uses local_device_name fallback (kills 2251 &&).
-    pm.set_naming_config(Some("local-box".into()), "yip".into(), "internal".into());
+    pm.set_naming_config(
+        Some("local-box".into()),
+        Some("yip".into()),
+        "internal".into(),
+    );
 
     let nt = pm.name_table();
     let local_entry = nt.by_node(&node_id(&local.public)).unwrap();
@@ -9452,7 +9456,7 @@ fn name_table_ipv4_and_local_fallback_boundaries() {
         Some(pinned_membership),
         false,
     );
-    pm_pinned.set_naming_config(Some("other".into()), "yip".into(), "internal".into());
+    pm_pinned.set_naming_config(Some("other".into()), Some("yip".into()), "internal".into());
     let pinned_entry = pm_pinned
         .name_table()
         .by_node(&node_id(&local.public))

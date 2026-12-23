@@ -2026,8 +2026,14 @@ pub fn validate_ctrl_dns_config(cfg: &CtrlDnsConfig) -> Result<CtrlDnsConfig, St
         }
         let mut upstreams = Vec::with_capacity(rule.upstreams.len());
         let mut seen_upstreams = HashSet::with_capacity(rule.upstreams.len());
+        const FORBIDDEN_CTRL_UPSTREAMS: [std::net::IpAddr; 4] = [
+            std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
+            std::net::IpAddr::V6(std::net::Ipv6Addr::LOCALHOST),
+            std::net::IpAddr::V4(std::net::Ipv4Addr::new(127, 0, 0, 53)),
+            std::net::IpAddr::V4(std::net::Ipv4Addr::new(127, 0, 0, 54)),
+        ];
         for raw in &rule.upstreams {
-            let addr = parse_and_validate_upstream(raw, &[])?;
+            let addr = parse_and_validate_upstream(raw, &FORBIDDEN_CTRL_UPSTREAMS)?;
             if seen_upstreams.insert(addr) {
                 upstreams.push(addr.to_string());
             }
@@ -2387,7 +2393,8 @@ mod tests {
         })
         .is_err());
 
-        // Invalid upstreams rejected: port 0, unspecified, multicast, IPv4-mapped unspecified/multicast.
+        // Invalid upstreams rejected: port 0, unspecified, multicast, IPv4-mapped unspecified/multicast,
+        // loopback, and systemd-resolved stub addresses.
         for bad_up in [
             "10.0.0.53:0",
             "0.0.0.0",
@@ -2396,6 +2403,12 @@ mod tests {
             "224.0.0.251",
             "ff02::fb",
             "::ffff:224.0.0.251",
+            "127.0.0.1",
+            "::1",
+            "::ffff:127.0.0.1",
+            "127.0.0.53",
+            "127.0.0.54",
+            "::ffff:127.0.0.53",
             "not-an-ip",
         ] {
             assert!(
@@ -2410,6 +2423,30 @@ mod tests {
                 "upstream {bad_up:?}"
             );
         }
+
+        // Exact MAX_SPLIT_DNS_UPSTREAMS (4) upstreams accepted (kills `>` -> `>=`).
+        assert!(validate_ctrl_dns_config(&CtrlDnsConfig {
+            mesh_name: None,
+            split_dns: vec![CtrlSplitDnsRule {
+                domain: "corp.example".into(),
+                upstreams: (1..=MAX_SPLIT_DNS_UPSTREAMS)
+                    .map(|i| format!("10.0.0.{i}"))
+                    .collect(),
+            }],
+        })
+        .is_ok());
+
+        // Exact MAX_SPLIT_DNS_RULES (64) rules accepted (kills `>` -> `>=`).
+        assert!(validate_ctrl_dns_config(&CtrlDnsConfig {
+            mesh_name: None,
+            split_dns: (0..MAX_SPLIT_DNS_RULES)
+                .map(|i| CtrlSplitDnsRule {
+                    domain: format!("d{i}.example"),
+                    upstreams: vec!["10.0.0.53".into()],
+                })
+                .collect(),
+        })
+        .is_ok());
 
         // Empty upstreams rejected.
         assert!(validate_ctrl_dns_config(&CtrlDnsConfig {
