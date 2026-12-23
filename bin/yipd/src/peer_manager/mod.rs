@@ -4460,7 +4460,7 @@ impl PeerManager {
     /// every path that owes one lowers (a TUN packet, a retransmission, a
     /// flush at a handshake, relay switch or rekey) and every flush and scan
     /// sets exact again.
-    fn copies_owed(&self) -> bool {
+    pub(crate) fn copies_owed(&self) -> bool {
         // The hint is a lower bound of every owed copy's deadline, set
         // whenever one is owed: `u64::MAX` means none, at no scan.
         self.copy_hint.load(std::sync::atomic::Ordering::Relaxed) != u64::MAX

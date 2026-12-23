@@ -1437,6 +1437,17 @@ mod tests {
         }
     }
 
+    /// #522: a repair is still a packet seen: one past the newest counter
+    /// reveals the gap before it, which is reported once its grace is over.
+    #[test]
+    fn a_repair_reveals_the_gap_before_it() {
+        let mut d = adaptive(Some(50));
+        arrive(&mut d, 0, 0);
+        d.on_seen_repair(3, 0);
+        d.on_delivered(3);
+        assert_eq!(d.report(10).missing, vec![1, 2]);
+    }
+
     /// #522: parity of a multi-symbol object arriving first does not use up
     /// the gap: a source symbol of it landing late in the grace still widens.
     #[test]

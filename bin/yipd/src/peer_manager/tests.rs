@@ -8761,23 +8761,33 @@ fn shard_loop_sends_timed_copies_when_due() {
         .current_mut()
         .transport_mut()
         .set_fec_repair_ratio(1.0);
+    let mut batch = Vec::new();
+    // Nothing owed: the clock is not even read.
+    assert!(!crate::sharding::send_due_copies(
+        &mut pm,
+        || panic!("read the clock with no copy owed"),
+        &mut batch
+    ));
     let mut out = Vec::new();
     pm.on_tun_into(&dummy_tun_pkt(), 100, &mut out);
     assert_eq!(out.len(), 1, "the packet; its copy is owed");
     let due = copy_due_ms(100, 1, 1);
-    let mut batch = Vec::new();
     assert!(!crate::sharding::send_due_copies(
         &mut pm,
-        due - 1,
+        || due - 1,
         &mut batch
     ));
     assert!(batch.is_empty());
-    assert!(crate::sharding::send_due_copies(&mut pm, due, &mut batch));
+    assert!(crate::sharding::send_due_copies(
+        &mut pm,
+        || due,
+        &mut batch
+    ));
     assert_eq!(batch.len(), 1);
     assert_eq!(batch[0].fate, out[0].fate, "the packet's copy");
     assert!(!crate::sharding::send_due_copies(
         &mut pm,
-        due + 50,
+        || due + 50,
         &mut batch
     ));
     assert_eq!(pm.next_copy_delay_ms(due + 50), None, "nothing owed");
@@ -9125,4 +9135,68 @@ fn the_previous_epochs_copies_still_go_after_a_rekey() {
     );
     assert!(!pm.copies_owed());
     assert_eq!(Dispatch::next_timeout_ms(&pm, 300), None);
+}
+
+/// #547: the pipelined loop sends owed copies through `flush_due` on the
+/// deadline `next_flush_ms` gives, apart from the tick.
+#[test]
+fn pipeline_flush_hooks_send_owed_copies_on_their_deadline() {
+    use crate::copy_line::copy_due_ms;
+    use yip_io::poll::Dispatch;
+    let (mut pm, _tag, _ep) = pm_with_established_peer([1u8; 32], [2u8; 32], u64::MAX);
+    let PeerSessionState::Established(ref mut epochs) = pm.peers[0].state else {
+        panic!("established");
+    };
+    epochs
+        .current_mut()
+        .transport_mut()
+        .set_fec_repair_ratio(1.0);
+    assert_eq!(Dispatch::next_flush_ms(&pm, 100), None, "nothing owed");
+    let mut out = Vec::new();
+    pm.on_tun_into(&dummy_tun_pkt(), 100, &mut out);
+    let due = copy_due_ms(100, 1, 1);
+    assert_eq!(Dispatch::next_flush_ms(&pm, 100), Some(due - 100));
+    assert_eq!(Dispatch::next_flush_ms(&pm, due - 1), Some(1));
+    let mut flushed = Vec::new();
+    Dispatch::flush_due(&mut pm, due - 1, &mut flushed);
+    assert!(flushed.is_empty(), "not due yet");
+    assert_eq!(Dispatch::next_flush_ms(&pm, due), Some(0));
+    Dispatch::flush_due(&mut pm, due, &mut flushed);
+    assert_eq!(flushed.len(), 1);
+    assert_eq!(flushed[0].fate, out[0].fate, "the packet's copy");
+    assert_eq!(Dispatch::next_flush_ms(&pm, due + 1), None);
+}
+
+/// #547: the shared copy deadline is a lower bound. While it is ahead it is
+/// answered without a scan (at worst a loop wakes early); once it has
+/// passed, a scan answers, and finds nothing when the copy went away
+/// (here, dropped with the old keys at a rekey).
+#[test]
+fn a_stale_copy_deadline_is_put_right_once_it_passes() {
+    use crate::copy_line::copy_due_ms;
+    let (mut pm, _tag, ep) = pm_with_established_peer([1u8; 32], [2u8; 32], u64::MAX);
+    let hint = pm.copy_hint.clone();
+    let PeerSessionState::Established(ref mut epochs) = pm.peers[0].state else {
+        panic!("established");
+    };
+    epochs
+        .current_mut()
+        .transport_mut()
+        .set_fec_repair_ratio(1.0);
+    let mut out = Vec::new();
+    epochs
+        .current_mut()
+        .on_tun_into(&dummy_tun_pkt(), 100, &mut out);
+    let due = copy_due_ms(100, 1, 1);
+    let mut new = fake_established_dataplane(0x0bad_cafe_0000_0002, ep);
+    new.share_copy_hint(hint);
+    epochs.promote_from_rekey(Box::new(new), 101);
+    // The copy is gone; the bound still stands, unscanned, while ahead.
+    assert!(pm.copies_owed());
+    assert_eq!(pm.next_copy_delay_ms(101), Some(due - 101));
+    assert_eq!(pm.next_copy_delay_ms(due - 1), Some(1));
+    // Once reached, the scan finds nothing owed and clears it.
+    assert_eq!(pm.next_copy_delay_ms(due), None);
+    assert!(!pm.copies_owed());
+    assert_eq!(pm.next_copy_delay_ms(due + 10), None);
 }

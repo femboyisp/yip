@@ -396,12 +396,17 @@ fn count_packets(
 }
 
 /// Copies due on time alone (#522), into `batch` (cleared first): whether
-/// there are any to send.
+/// there are any to send. Reads the clock (`now_ms`) only when a copy is
+/// owed at all, so a pass with none costs one load.
 pub(crate) fn send_due_copies(
     manager: &mut crate::peer_manager::PeerManager,
-    now_ms: u64,
+    now_ms: impl FnOnce() -> u64,
     batch: &mut Vec<yip_io::poll::EgressDatagram>,
 ) -> bool {
+    if !manager.copies_owed() {
+        return false;
+    }
+    let now_ms = now_ms();
     if manager.next_copy_delay_ms(now_ms) != Some(0) {
         return false;
     }
@@ -2078,12 +2083,11 @@ pub fn run_sharded(config: Config, num_shards: usize) -> io::Result<()> {
 
                     // Copies due on time alone go now, on every pass (busy or
                     // idle), not at the 50 ms tick: late, the peer has
-                    // NACKed the gap first. An idle pass reads the clock.
-                    if ready_none && packets_this_iter == 0 {
-                        cached_now_ms =
-                            u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX);
-                    }
-                    if send_due_copies(&mut manager, cached_now_ms, &mut egress_batch) {
+                    // NACKed the gap first. The clock is read only when a
+                    // copy is owed.
+                    let copy_clock =
+                        || u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX);
+                    if send_due_copies(&mut manager, copy_clock, &mut egress_batch) {
                         let _ = send_udp(&mut xdp_path, sock_fd, &mut egress_batch, &mut gso);
                         manager.recycle(&mut gso.recycle);
                     }
@@ -2707,7 +2711,7 @@ mod tests {
     fn shard_loop_sends_copies_outside_the_time_check() {
         let src = include_str!("sharding.rs");
         let body = &src[..src.find("#[cfg(test)]\nmod tests").expect("test module")];
-        let call = "if send_due_copies(&mut manager, cached_now_ms, &mut egress_batch)";
+        let call = "if send_due_copies(&mut manager, copy_clock, &mut egress_batch)";
         assert_eq!(body.matches(call).count(), 1, "one call in the loop");
         let at = body.find(call).expect("the call");
         // The last drain of the pass is the one right before the call.

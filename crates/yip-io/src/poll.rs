@@ -2760,6 +2760,34 @@ mod tests {
         assert!(out.is_empty());
     }
 
+    /// #547: a `Dispatch` with no flush deadline never has `flush_due` work,
+    /// and its tick deadline is its timeout hint, whatever that is.
+    #[test]
+    fn flush_and_tick_deadlines_default_to_none_and_the_timeout() {
+        struct Hinted(Option<u64>);
+        impl Dispatch for Hinted {
+            fn on_udp(
+                &mut self,
+                _src: SocketAddr,
+                _dg: &[u8],
+                _now_ms: u64,
+                _out: &mut Vec<EgressDatagram>,
+            ) -> DispatchOut<'_> {
+                DispatchOut::None
+            }
+            fn on_tun(&mut self, _inner: &[u8], _now_ms: u64, _out: &mut Vec<EgressDatagram>) {}
+            fn tick(&mut self, _now_ms: u64, _out: &mut Vec<EgressDatagram>) {}
+            fn next_timeout_ms(&self, _now_ms: u64) -> Option<u64> {
+                self.0
+            }
+        }
+        for hint in [None, Some(0), Some(1), Some(7), Some(50)] {
+            let d = Hinted(hint);
+            assert_eq!(d.next_flush_ms(100), None, "no flush deadline");
+            assert_eq!(d.next_tick_ms(100), hint, "the tick follows the hint");
+        }
+    }
+
     /// Point `fd` at something that is not a socket, so the next send on it fails
     /// and [`run_poll`] returns. Closing it instead would free the number for
     /// another test running in parallel, whose descriptor the loop would then use

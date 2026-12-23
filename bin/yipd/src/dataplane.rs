@@ -1765,9 +1765,8 @@ impl DataPlane {
             // One thread drives a PeerManager and its data planes: a plain
             // load and store, not a locked read-modify-write. (An atomic only
             // so the data plane stays `Send`.)
-            if due < self.copy_hint.load(Ordering::Relaxed) {
-                self.copy_hint.store(due, Ordering::Relaxed);
-            }
+            let hint = self.copy_hint.load(Ordering::Relaxed);
+            self.copy_hint.store(hint.min(due), Ordering::Relaxed);
         }
     }
 

@@ -1390,6 +1390,26 @@ mod tests {
     }
 
     /// #522: what the receiver reads as repair, by shape alone.
+    /// #522: symbols as the encoder builds them: its source symbols are not
+    /// repair, its parity is, for one-symbol and multi-symbol objects alike.
+    #[test]
+    fn encoded_symbols_read_as_source_then_repair() {
+        let mut enc = FecEncoder::new();
+        for (len, class) in [
+            (200_usize, FlowClass::Default),
+            (2400, FlowClass::Bulk),
+            (3000, FlowClass::Bulk),
+        ] {
+            let params = class.params();
+            let k = len.div_ceil(usize::from(params.symbol_size));
+            let syms = enc.encode(&vec![0x33u8; len], params, 2);
+            assert_eq!(syms.len(), k + 2);
+            for (i, sym) in syms.iter().enumerate() {
+                assert_eq!(sym.is_repair(), i >= k, "{len} bytes, symbol {i} of K={k}");
+            }
+        }
+    }
+
     #[test]
     fn repair_symbol_shapes() {
         // One symbol (K = 1): the source is index 0, trimmed to the object.
