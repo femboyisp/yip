@@ -204,8 +204,10 @@ impl Tally {
         }
     }
 
-    pub fn packets_received(&self) -> u64 {
-        self.packets_received
+    /// Every test packet that arrived: distinct, duplicate or with an
+    /// unreadable header (on a badly damaged link most may be the last).
+    pub fn packets_heard(&self) -> u64 {
+        self.packets_received + self.duplicate + self.header_errored
     }
 
     /// The report, given the sender's count (if it arrived) and the NIC
@@ -437,6 +439,10 @@ mod tests {
         // A seq the sender cannot have sent is a header error.
         t.packet(1_000_000, 8000, errs(0));
         assert_eq!(t.report(Some(3), vec![]).packets_header_errored, 1);
+        // Progress counts every arrival, damaged and duplicate ones too, so
+        // a badly damaged link does not look like a dead one.
+        t.header_error();
+        assert_eq!(t.packets_heard(), 3 + 1 + 2);
     }
 
     #[test]

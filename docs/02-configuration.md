@@ -871,19 +871,28 @@ What a test can and cannot do:
   answer named, and starts only after the peer has echoed (over the same
   channel) the random nonce of a probe it received there. Text and figures
   from the peer are checked: control characters are stripped, a report
-  that cannot be true for the test is refused, and the BER is recomputed
-  locally.
+  that cannot be true for the test is refused (more packets received than
+  this node sent, for one), and the sent count, the sender's own figures,
+  the loss and the BER are this node's. What arrived, and how damaged, only
+  the peer can count, and `yipctl bert` says so.
 - **One way.** The receiving node never sends test traffic; to test the other
   direction, run `yipctl bert` on the other node. One test runs at a time in
   each role, and a peer must wait 5 seconds after its last test ended.
 - **Rate- and time-bound.** The sender never sends faster than the test's
-  rate: after a stall it drops the backlog rather than catch up. It stops
-  at the test's duration (plus a second) even if not every packet went,
-  when the receiver's progress reports stop or show nothing received for
-  5 seconds, when the session drops, roams or moves to a relay, and on
-  `bert_stop` (Ctrl-C in `yipctl bert`). The receiver gives up if no probe
-  arrives, stops on `bert_stop` or when `bert_allow` is turned off, and
-  otherwise stops by itself 10 seconds after the longest the test could run.
+  rate: after a stall of more than four packet slots it skips the missed
+  packets instead of sending them in a burst. It stops at the test's
+  duration (plus a second) even if not every packet went; when no progress
+  note (one a second) has come from the receiver for 15 seconds, or five
+  notes in a row show no test packet arriving (damaged ones count as
+  arriving); when the session drops, roams or moves to a relay; and on
+  `bert_stop`. The receiver gives up if no probe arrives or nothing comes
+  from the sender for 20 seconds, stops on `bert_stop` or when
+  `bert_allow` is turned off, and otherwise stops by itself 10 seconds
+  after the longest the test could run.
+- **Stopping a test.** Ctrl-C in `yipctl bert` stops it at both ends. If
+  that client is gone (a dropped SSH session, a kill), `yipctl bert --stop
+  [ID]` on either node stops the test with that id, or the one running
+  there (control command `bert_stop`, admin tier).
 - **Sockets.** Each end binds an ephemeral UDP port, on the `listen` address
   when that is a specific address of the peer's family. The default transport,
   `udp0`, sends with a zero UDP checksum (`SO_NO_CHECK` on IPv4;

@@ -25,14 +25,20 @@
 //!   replies are small; besides one progress note a second, a test gets at
 //!   most [`MAX_REPLIES`] of them, and refusals go out at most once per
 //!   [`REFUSE_EVERY_MS`] per peer.
-//! - **Time.** The sender stops when the peer's progress reports stop or
-//!   show nothing received, when the session changes, at the test's end
-//!   (never sending above the rate to catch up), and on `bert_stop`; the
-//!   receiver stops if no probe comes, on `bert_stop`, when `bert_allow` is
-//!   turned off, and by itself shortly after the longest the test can run.
+//! - **Time.** The sender stops when the peer's progress notes stop (for
+//!   [`PROGRESS_TIMEOUT_MS`], so heavy loss of notes alone does not end a
+//!   test) or [`NO_RX_NOTES`] of them in a row show nothing arriving, when
+//!   the session changes, at the test's end (it drops a backlog rather than
+//!   send above the rate), and on `bert_stop`; it answers a note for a test
+//!   it has stopped with another `Abort`. The receiver stops if no probe
+//!   comes, when the sender goes quiet, on `bert_stop`, when `bert_allow`
+//!   is turned off, and by itself shortly after the longest the test can
+//!   run.
 //! - **Distrust.** Text from the peer is cleaned of control characters and
-//!   capped; a report that cannot be true for the test is refused, and the
-//!   BER and its bounds are recomputed here.
+//!   capped; a report that cannot be true for the test is refused, the sent
+//!   count and the sender's figures are this node's own, and the loss, BER
+//!   and bounds are recomputed here. The rest (what arrived, and how
+//!   damaged) only the peer can count.
 
 pub mod msg;
 pub mod packet;
@@ -63,8 +69,10 @@ const REQUEST_EVERY_MS: u64 = 1_000;
 const REQUEST_TRIES: u32 = 3;
 /// Initiator: give up probing this long after `Accept`.
 const PROBE_TIMEOUT_MS: u64 = run::PROBE_WINDOW.as_millis() as u64 + 2_000;
-/// Initiator: stop streaming when the peer's progress is this stale.
-const PROGRESS_TIMEOUT_MS: u64 = 5_000;
+/// Initiator: stop streaming when the peer's progress is this stale. The
+/// notes come once a second: at 50% loss of them, 15 in a row go missing
+/// about once in 30 000 windows.
+pub const PROGRESS_TIMEOUT_MS: u64 = 15_000;
 /// Initiator: resend `Finish` this often, this many times.
 const FINISH_EVERY_MS: u64 = 1_000;
 const FINISH_TRIES: u32 = 10;
@@ -72,8 +80,9 @@ const FINISH_TRIES: u32 = 10;
 const HISTORY: usize = 8;
 /// Responder: keep a finished report this long for repeated `Finish`es.
 const REPORT_KEEP_MS: u64 = 60_000;
-/// Initiator: stop when the peer has received nothing new for this long.
-const NO_RX_TIMEOUT_MS: u64 = 5_000;
+/// Initiator: stop when this many progress notes in a row show no new
+/// arrivals (lost notes do not count towards it).
+pub const NO_RX_NOTES: u32 = 5;
 /// Responder: the most replies to one test besides progress notes (repeated
 /// accepts, probe notes, reports for repeated finishes).
 pub const MAX_REPLIES: u32 = 64;
@@ -158,9 +167,14 @@ pub fn clean_text(s: &str, max: usize) -> String {
         .collect()
 }
 
-/// A peer's report for a test with `params`, checked for what cannot be
-/// true and with its BER and bounds recomputed here.
-pub fn check_report(params: &BertParams, mut r: BertReport) -> Result<BertReport, &'static str> {
+/// A peer's report for a test with `params` of which this node sent
+/// `sent` packets, checked for what cannot be true, with `sent` as the
+/// sent count and the loss, BER and bounds recomputed here.
+pub fn check_report(
+    params: &BertParams,
+    sent: u64,
+    mut r: BertReport,
+) -> Result<BertReport, &'static str> {
     let max_packets = stats::packets_total(params);
     let (bits_per_packet, _) = run::tested_bits(params);
     let h = &r.errors_per_packet;
@@ -168,8 +182,8 @@ pub fn check_report(params: &BertParams, mut r: BertReport) -> Result<BertReport
         .iter()
         .try_fold(0u64, |a, &b| a.checked_add(b));
     let ok = r.params == *params
-        && r.packets_received <= max_packets
-        && r.packets_sent.is_none_or(|s| s <= max_packets)
+        && sent <= max_packets
+        && r.packets_received <= sent
         && r.packets_errored <= r.packets_received
         && hist_sum == Some(r.packets_errored)
         && r.packets_received.checked_mul(bits_per_packet) == Some(r.bits_tested)
@@ -183,6 +197,10 @@ pub fn check_report(params: &BertParams, mut r: BertReport) -> Result<BertReport
     if !ok {
         return Err("the peer sent a report that cannot be true for this test");
     }
+    r.packets_sent = Some(sent);
+    r.packets_lost = sent
+        .saturating_sub(r.packets_received)
+        .saturating_sub(r.packets_header_errored);
     let (ber, lo, hi) = stats::ber_bounds(r.bit_errors, r.bits_tested);
     (r.ber, r.ber_lower_95, r.ber_upper_95) = (ber, lo, hi);
     for n in &mut r.nic {
@@ -217,9 +235,10 @@ struct Outgoing {
     /// The sender's final figures, once it is done.
     end: Option<run::SendEnd>,
     last_progress_ms: u64,
-    /// The peer's latest received count, and when it last grew.
+    /// The peer's latest count of arrivals, and how many notes in a row
+    /// have not raised it.
     received: u64,
-    rx_grew_ms: u64,
+    stale_notes: u32,
     error: Option<String>,
     report: Option<BertReport>,
 }
@@ -386,7 +405,7 @@ impl Bert {
             end: None,
             last_progress_ms: now_ms,
             received: 0,
-            rx_grew_ms: now_ms,
+            stale_notes: 0,
             error: None,
             report: None,
         };
@@ -705,27 +724,46 @@ impl Bert {
                         t.phase = BertPhase::Running;
                         t.since_ms = now_ms;
                         t.last_progress_ms = now_ms;
-                        t.rx_grew_ms = now_ms;
+                        t.stale_notes = 0;
                     }
                 }
             }
-            BertMsg::Progress { received, .. } => {
+            BertMsg::Progress { id, received } => {
+                if t.phase == BertPhase::Failed {
+                    // Our Abort was lost: the peer still holds its slot.
+                    let (peer, reason) = (t.peer, t.error.clone().unwrap_or_default());
+                    return self.send(peer, BertMsg::Abort { id, reason });
+                }
+                if t.phase != BertPhase::Running {
+                    return;
+                }
                 t.last_progress_ms = now_ms;
                 if received > t.received {
                     t.received = received;
-                    t.rx_grew_ms = now_ms;
+                    t.stale_notes = 0;
+                } else {
+                    t.stale_notes += 1;
+                    if t.stale_notes >= NO_RX_NOTES {
+                        self.fail(
+                            i,
+                            format!(
+                                "the peer has received none of the test packets in its last {NO_RX_NOTES} progress notes"
+                            ),
+                            true,
+                        );
+                    }
                 }
             }
             BertMsg::Report { report, .. } => {
-                if matches!(t.phase, BertPhase::Running | BertPhase::Collecting) {
-                    let params = t.params;
-                    match check_report(&params, *report) {
+                // Only once our own count is final; a report sent earlier
+                // comes again in answer to `Finish`.
+                if t.phase == BertPhase::Collecting {
+                    let (params, sent) = (t.params, t.end.map_or(t.sent, |e| e.sent));
+                    match check_report(&params, sent, *report) {
                         Ok(mut r) => {
                             // The sender's own figures, not the peer's echo.
-                            if let Some(end) = t.end {
-                                r.sender_elapsed_ms = Some(end.elapsed_ms);
-                                r.packets_send_errors = Some(end.send_errors);
-                            }
+                            r.sender_elapsed_ms = t.end.map(|e| e.elapsed_ms);
+                            r.packets_send_errors = t.end.map(|e| e.send_errors);
                             t.phase = BertPhase::Done;
                             t.report = Some(r);
                             t.sender = None;
@@ -796,11 +834,12 @@ impl Bert {
                 }
                 BertPhase::Running => {
                     if now_ms.saturating_sub(t.last_progress_ms) >= PROGRESS_TIMEOUT_MS {
-                        self.fail(i, "the peer stopped reporting progress".into(), true);
-                    } else if now_ms.saturating_sub(t.rx_grew_ms) >= NO_RX_TIMEOUT_MS {
                         self.fail(
                             i,
-                            "the peer has received none of the test packets for 5 s".into(),
+                            format!(
+                                "no progress note from the peer for {} s",
+                                PROGRESS_TIMEOUT_MS / 1000
+                            ),
                             true,
                         );
                     }

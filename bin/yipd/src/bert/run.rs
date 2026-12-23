@@ -26,6 +26,10 @@ const DRAIN_QUIET: Duration = Duration::from_millis(300);
 const DRAIN_MAX: Duration = Duration::from_secs(5);
 /// Past the test's duration (plus probing), the receiver stops by itself.
 const RECEIVER_GRACE: Duration = Duration::from_secs(10);
+/// Once streaming, the receiver gives up after this long with nothing from
+/// the sender (its stop may have been lost; the sender itself stops well
+/// before this on a dead path).
+pub const RECEIVER_IDLE: Duration = Duration::from_secs(20);
 /// The sender stops this long after the test's duration even if a slow
 /// link kept it from sending every packet.
 const SENDER_SLACK: Duration = Duration::from_secs(1);
@@ -40,7 +44,7 @@ pub const MAX_NIC_ENTRIES: usize = 8;
 pub enum Event {
     /// Receiver: a probe arrived.
     ProbeSeen { id: u64, nonce: u64 },
-    /// Receiver: distinct packets so far.
+    /// Receiver: test packets that arrived so far, damaged ones included.
     Received { id: u64, received: u64 },
     /// Receiver: the test is over.
     Report { id: u64, report: Box<BertReport> },
@@ -191,6 +195,18 @@ pub fn tested_bits(params: &BertParams) -> (u64, bool) {
     }
 }
 
+/// When to send the packet due at `next`, at `now`: on time, or late by
+/// at most [`MAX_CATCH_UP`] slots. After a longer stall (a blocked socket,
+/// a descheduled thread) the backlog is dropped rather than sent at line
+/// rate.
+fn pace(next: Instant, now: Instant, interval: Duration) -> Instant {
+    if now > next && now - next > interval * MAX_CATCH_UP {
+        now
+    } else {
+        next
+    }
+}
+
 /// Send test `id`'s probes (nonces from the random `nonce_base` on), then
 /// (on [`Cmd::Start`]) its stream, to `target`. Sends nothing to any other
 /// address, never faster than the test's rate, and stops at the test's
@@ -249,14 +265,11 @@ pub fn sender(
         if now >= stop_at {
             break;
         }
-        if next > now {
-            std::thread::sleep(next - now);
-        } else if now - next > interval * MAX_CATCH_UP {
-            // A stall (a blocked socket, a descheduled thread): drop the
-            // backlog instead of sending it at line rate.
-            next = now;
+        let slot = pace(next, now, interval);
+        if slot > now {
+            std::thread::sleep(slot - now);
         }
-        next += interval;
+        next = slot + interval;
         packet::write_header(&mut pkt, id, end.sent);
         pattern.fill(end.sent, &mut pkt[packet::HEADER_LEN..]);
         match sock.send_to(&pkt, target) {
@@ -301,6 +314,7 @@ pub fn receiver(
     let mut buf = vec![0u8; 2048];
     let mut scratch = Vec::with_capacity(len);
     let mut finish: Option<(u64, Option<u64>, Option<u64>)> = None;
+    let mut finish_at: Option<Instant> = None;
     let mut drain_cap: Option<Instant> = None;
     let mut last_heard = t0;
     let mut probed = false;
@@ -316,7 +330,9 @@ pub fn receiver(
             }) => {
                 if finish.is_none() {
                     finish = Some((sent, elapsed_ms, send_errors));
-                    drain_cap = Some(Instant::now() + DRAIN_MAX);
+                    let now = Instant::now();
+                    finish_at = Some(now);
+                    drain_cap = Some(now + DRAIN_MAX);
                 }
             }
             Ok(Cmd::Start) | Err(TryRecvError::Empty) => {}
@@ -329,8 +345,17 @@ pub fn receiver(
             });
             return;
         }
+        if probed && finish.is_none() && now.duration_since(last_heard) >= RECEIVER_IDLE {
+            let _ = events.send(Event::Failed {
+                id,
+                reason: format!("nothing from the sender for {} s", RECEIVER_IDLE.as_secs()),
+            });
+            return;
+        }
+        // Quiet since the later of the last packet and the final count.
+        let quiet_from = finish_at.map_or(last_heard, |f| f.max(last_heard));
         let drained = drain_cap
-            .is_some_and(|cap| now >= cap || now.duration_since(last_heard) >= DRAIN_QUIET);
+            .is_some_and(|cap| now >= cap || now.duration_since(quiet_from) >= DRAIN_QUIET);
         if now >= deadline || drained {
             break;
         }
@@ -338,7 +363,7 @@ pub fn receiver(
             last_progress = now;
             let _ = events.send(Event::Received {
                 id,
-                received: tally.packets_received(),
+                received: tally.packets_heard(),
             });
         }
         let (n, from) = match sock.recv_from(&mut buf) {
@@ -446,6 +471,82 @@ mod tests {
                 rx_frame_errors: 0,
             }],
             "a new interface has no baseline and counts from its first reading"
+        );
+    }
+
+    #[test]
+    fn a_stall_drops_the_backlog_instead_of_bursting() {
+        let iv = Duration::from_millis(10);
+        let t = Instant::now();
+        // On time, or a little late: the slot stands (catch up).
+        assert_eq!(pace(t + iv, t, iv), t + iv);
+        assert_eq!(pace(t, t + iv * MAX_CATCH_UP, iv), t);
+        // A long stall: send now, and the next slot is a full interval on.
+        let after = t + Duration::from_secs(1);
+        assert_eq!(pace(t, after, iv), after);
+        // Packets sent back to back after that stall, at most MAX_CATCH_UP+1.
+        let (mut next, mut burst) = (t, 0);
+        while pace(next, after, iv) <= after {
+            next = pace(next, after, iv) + iv;
+            burst += 1;
+        }
+        assert_eq!(burst, 1);
+        let late = t + iv * MAX_CATCH_UP;
+        let (mut next, mut burst) = (t, 0);
+        while pace(next, late, iv) <= late {
+            next = pace(next, late, iv) + iv;
+            burst += 1;
+        }
+        assert_eq!(burst, MAX_CATCH_UP + 1);
+    }
+
+    /// A socket that refuses every send: nothing counts as sent, the
+    /// refusals are counted at no more than the rate, and the sender stops
+    /// at the test's duration plus [`SENDER_SLACK`].
+    #[test]
+    fn a_sender_whose_sends_fail_stops_on_time_and_counts_them() {
+        let params = BertParams {
+            pattern: BertPattern::Prbs7,
+            transport: BertTransport::ZeroChecksum,
+            rate_kbps: 400, // 100 packets a second of 500 bytes
+            duration_ms: 300,
+            payload_len: 500,
+        };
+        let lo: IpAddr = "127.0.0.1".parse().unwrap();
+        let sock = match open_socket(lo, None, params.transport) {
+            Ok(s) => s,
+            Err(e) => {
+                eprintln!("SKIP: {e}");
+                return;
+            }
+        };
+        // An IPv6 target from an IPv4 socket: every send fails.
+        let target: SocketAddr = "[::1]:9".parse().unwrap();
+        let (ev_tx, ev_rx) = channel();
+        let (cmd_tx, cmds) = channel();
+        cmd_tx.send(Cmd::Start).unwrap();
+        let t0 = Instant::now();
+        let s = std::thread::spawn(move || sender(sock, target, 1, 0, params, cmds, ev_tx));
+        let end = loop {
+            match ev_rx.recv_timeout(Duration::from_secs(10)).expect("done") {
+                Event::Done { end, .. } => break end,
+                Event::Failed { reason, .. } => panic!("{reason}"),
+                _ => {}
+            }
+        };
+        let took = t0.elapsed();
+        s.join().unwrap();
+        assert_eq!(end.sent, 0);
+        let slots = (params.duration_ms + SENDER_SLACK.as_millis() as u64) / 10;
+        assert!(
+            end.send_errors >= 1 && end.send_errors <= slots + u64::from(MAX_CATCH_UP) + 5,
+            "{} send errors in {slots} slots",
+            end.send_errors
+        );
+        let stop = Duration::from_millis(params.duration_ms) + SENDER_SLACK;
+        assert!(
+            took >= stop && took < stop + Duration::from_secs(2),
+            "{took:?}"
         );
     }
 

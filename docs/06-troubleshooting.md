@@ -502,9 +502,11 @@ yipctl bert <PEER> --duration 30
 ```
 The test stream competes with the traffic on the path, user traffic included,
 at the rate you ask for (default 2000 kbit/s): keep the rate low on a busy or
-metered link. Ctrl-C stops the test at both ends.
+metered link. Ctrl-C stops the test at both ends; if the client that
+started it is gone, run `yipctl bert --stop` on either node.
 
-It prints:
+It prints (all but the sent count and the sender's figures as counted by
+the peer, which this node cannot verify):
 - the sender's packets, time taken, achieved rate and send errors (sends the
   socket refused, not counted as path loss);
 - packets received, lost, errored and header-errored (both copies of the test
@@ -628,7 +630,7 @@ The `yipctl` command-line utility communicates directly with the running `yipd` 
 | `yipctl top` | Launches an interactive, curses-style real-time dashboard updating every 500 ms with bandwidth and FEC recovery graphs. |
 | `yipctl top -i 200` | Real-time ANSI telemetry updating at a custom refresh interval (e.g., 200 ms). |
 | `yipctl ping <PEER>` | Dispatches an internal end-to-end latency probe through the active transport pipeline to an overlay IPv6 address. |
-| `yipctl bert <PEER>` | Bit error rate test of the underlay path to a peer (it must set `bert_allow=true`): bit errors, BER with one-sided 95% bounds, lost packets kept apart from errored ones, errors per packet, errored seconds and the peer's interface-wide NIC CRC counters. Ctrl-C stops it at both ends. See Step 4.5. |
+| `yipctl bert <PEER>` | Bit error rate test of the underlay path to a peer (it must set `bert_allow=true`): bit errors, BER with one-sided 95% bounds, lost packets kept apart from errored ones, errors per packet, errored seconds and the peer's interface-wide NIC CRC counters. Ctrl-C, or `yipctl bert --stop [ID]` from any client on either node, stops it at both ends. See Step 4.5. |
 | `yipctl peer add <KEY> <ENDPOINT> <TRANSPORT>` | Dynamically admits a peer into the active routing table without restarting `yipd`. |
 | `yipctl peer rm <KEY>` | Evicts a peer from the runtime table and immediately tears down active session epochs. |
 | `yipctl peer set-transport <KEY> <TRANSPORT>` | Dynamically hot-swaps transport protocol (`raw-obf`, `quic`, `tls`, `relay`). |

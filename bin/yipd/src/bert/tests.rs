@@ -239,9 +239,7 @@ fn an_accept_that_raises_the_parameters_is_rejected() {
     assert_eq!(phase(&a), BertPhase::Negotiating);
 }
 
-/// The whole exchange over loopback, as two daemons run it: the
-/// responder's limits apply, the stream starts after a confirmed probe,
-/// and the report arrives clean.
+/// A probe confirmation must echo our own nonce, or nothing starts.
 #[test]
 fn a_probe_confirmation_with_a_nonce_we_did_not_send_starts_nothing() {
     if !sockets_work() {
@@ -290,6 +288,9 @@ fn a_probe_confirmation_with_a_nonce_we_did_not_send_starts_nothing() {
     a.fail(0, "test over".into(), false);
 }
 
+/// The whole exchange over loopback, as two daemons run it: the
+/// responder's limits apply, the stream starts after a confirmed probe,
+/// and the report arrives clean.
 #[test]
 fn a_full_test_over_loopback_reports_a_clean_path() {
     if !sockets_work() {
@@ -565,7 +566,7 @@ fn a_peers_report_is_checked_and_its_ber_recomputed() {
         rx_crc_errors: 1,
         rx_frame_errors: 0,
     }];
-    let checked = check_report(&p, r).unwrap();
+    let checked = check_report(&p, 2, r).unwrap();
     assert_eq!(
         (checked.ber, checked.ber_upper_95),
         (good.ber, good.ber_upper_95)
@@ -575,7 +576,7 @@ fn a_peers_report_is_checked_and_its_ber_recomputed() {
     let bad = |f: &dyn Fn(&mut BertReport)| {
         let mut r = good.clone();
         f(&mut r);
-        check_report(&p, r).is_err()
+        check_report(&p, 2, r).is_err()
     };
     assert!(bad(&|r| r.bits_tested += 1));
     assert!(bad(&|r| r.bit_errors = r.bits_tested + 1));
@@ -584,6 +585,119 @@ fn a_peers_report_is_checked_and_its_ber_recomputed() {
     assert!(bad(&|r| r.errored_seconds = r.seconds + 1));
     assert!(bad(&|r| r.params.rate_kbps += 1));
     assert!(bad(&|r| r.errors_per_packet.one += 1));
+    // More received than this node sent cannot be.
+    assert!(check_report(&p, 1, good.clone()).is_err());
+    // The sent count is ours and the loss follows from it, whatever the
+    // peer claims (here: 1000 sent, none lost).
+    let mut r = good.clone();
+    r.packets_sent = Some(1000);
+    r.packets_lost = 0;
+    let checked = check_report(&p, 5, r).unwrap();
+    assert_eq!((checked.packets_sent, checked.packets_lost), (Some(5), 3));
+}
+
+/// A test this node is sending, streaming since `now_ms` (no threads).
+fn streaming(b: &mut Bert, now_ms: u64) -> u64 {
+    let id = 7;
+    b.outgoing.push(Outgoing {
+        id,
+        peer: B,
+        endpoint: ep(),
+        phase: BertPhase::Running,
+        params: params(1000, 60_000),
+        since_ms: now_ms,
+        tries: 1,
+        sender: None,
+        nonce_base: 0,
+        sent: 0,
+        end: None,
+        last_progress_ms: now_ms,
+        received: 0,
+        stale_notes: 0,
+        error: None,
+        report: None,
+    });
+    id
+}
+
+#[test]
+fn progress_notes_that_show_nothing_arriving_end_the_test() {
+    let mut a = Bert::default();
+    let id = streaming(&mut a, 0);
+    let note = |a: &mut Bert, now: u64, received: u64| {
+        a.on_msg(B, Some(ep()), BertMsg::Progress { id, received }, now);
+        a.tick(now, |_| Some(ep()));
+    };
+    // Growth, then gaps (lost notes) do not count; only notes without
+    // growth do.
+    note(&mut a, 1_000, 10);
+    for k in 0..NO_RX_NOTES - 1 {
+        note(&mut a, 2_000 + 3_000 * u64::from(k), 10);
+    }
+    assert_eq!(phase(&a), BertPhase::Running);
+    note(&mut a, 14_000, 11);
+    for k in 0..NO_RX_NOTES - 1 {
+        note(&mut a, 15_000 + u64::from(k) * 1_000, 11);
+    }
+    assert_eq!(phase(&a), BertPhase::Running);
+    note(&mut a, 19_000, 11);
+    let st = a.status(None).unwrap();
+    assert_eq!(st.phase, BertPhase::Failed);
+    assert!(st.error.unwrap().contains("received none"));
+    assert!(matches!(
+        a.take_outbox().as_slice(),
+        [(_, BertMsg::Abort { .. })]
+    ));
+    // A note for the stopped test gets the Abort again (it was lost).
+    a.on_msg(
+        B,
+        Some(ep()),
+        BertMsg::Progress { id, received: 11 },
+        20_000,
+    );
+    assert!(matches!(
+        a.take_outbox().as_slice(),
+        [(_, BertMsg::Abort { .. })]
+    ));
+}
+
+#[test]
+fn missing_progress_notes_end_the_test_only_after_a_long_silence() {
+    let mut a = Bert::default();
+    let id = streaming(&mut a, 0);
+    // Heavy loss of notes: one in every few gets through, and the test runs.
+    for k in 1..=10u64 {
+        let now = k * 4_000;
+        a.on_msg(B, Some(ep()), BertMsg::Progress { id, received: k }, now);
+        a.tick(now + 3_999, |_| Some(ep()));
+    }
+    assert_eq!(phase(&a), BertPhase::Running);
+    a.tick(40_000 + PROGRESS_TIMEOUT_MS - 1, |_| Some(ep()));
+    assert_eq!(phase(&a), BertPhase::Running);
+    a.tick(40_000 + PROGRESS_TIMEOUT_MS, |_| Some(ep()));
+    let st = a.status(None).unwrap();
+    assert_eq!(st.phase, BertPhase::Failed);
+    assert!(st.error.unwrap().contains("no progress note"));
+}
+
+#[test]
+fn test_sockets_bind_to_a_specific_listen_address() {
+    if !sockets_work() {
+        return;
+    }
+    let peer: std::net::IpAddr = "127.0.0.2".parse().unwrap();
+    let listen: SocketAddr = "127.0.0.1:51820".parse().unwrap();
+    let s = run::open_socket(peer, Some(listen), BertTransport::ZeroChecksum).unwrap();
+    let local = s.local_addr().unwrap();
+    assert_eq!(local.ip(), listen.ip());
+    assert_ne!(local.port(), listen.port(), "an ephemeral port");
+    // Unspecified, or the other family: the unspecified address.
+    let any: SocketAddr = "0.0.0.0:51820".parse().unwrap();
+    let s = run::open_socket(peer, Some(any), BertTransport::ZeroChecksum).unwrap();
+    assert!(s.local_addr().unwrap().ip().is_unspecified());
+    let v6: SocketAddr = "[::1]:51820".parse().unwrap();
+    let s = run::open_socket(peer, Some(v6), BertTransport::ZeroChecksum).unwrap();
+    assert!(s.local_addr().unwrap().ip().is_unspecified());
 }
 
 #[test]

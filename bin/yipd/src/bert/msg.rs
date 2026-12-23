@@ -48,6 +48,8 @@ pub enum BertMsg {
     },
     Progress {
         id: u64,
+        /// Test packets that arrived so far, damaged ones included (only
+        /// whether it grows matters).
         received: u64,
     },
     Finish {

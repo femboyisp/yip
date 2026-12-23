@@ -242,6 +242,7 @@ fn write_cli_usage(subcmd: &str, out: &mut dyn std::io::Write) -> std::io::Resul
         }
         "bert" => {
             writeln!(out, "Usage: yipctl bert <PEER> [OPTIONS]")?;
+            writeln!(out, "       yipctl bert --stop [ID]")?;
             writeln!(out)?;
             writeln!(
                 out,
@@ -257,7 +258,15 @@ fn write_cli_usage(subcmd: &str, out: &mut dyn std::io::Write) -> std::io::Resul
             )?;
             writeln!(
                 out,
-                "stream competes with other traffic on the path; Ctrl-C stops it at both ends."
+                "stream competes with other traffic on the path. Ctrl-C stops it at both ends;"
+            )?;
+            writeln!(
+                out,
+                "if the client is gone (a dropped session, a kill), `--stop` stops it from"
+            )?;
+            writeln!(
+                out,
+                "any client, on either node, or it ends by itself at its duration."
             )?;
             writeln!(out)?;
             writeln!(out, "Options:")?;
@@ -284,6 +293,10 @@ fn write_cli_usage(subcmd: &str, out: &mut dyn std::io::Write) -> std::io::Resul
             writeln!(
                 out,
                 "      --transport <MODE>    udp0 (zero UDP checksum) or udplite [default: udp0]"
+            )?;
+            writeln!(
+                out,
+                "      --stop [ID]           Stop test ID, or the one running, on this node"
             )?;
             writeln!(out, "      --json                Output raw JSON")?;
             writeln!(out, "  -h, --help                Print help")?;
@@ -817,9 +830,20 @@ fn run_client_subcommand(subcmd: &str, args: impl Iterator<Item = String>) -> st
         &mut control::client_query,
         &mut std::io::stdout(),
         &mut std::io::stderr(),
+        // Wait in 50 ms steps, so Ctrl-C is seen at once (a second one
+        // kills the client before it could stop the test).
         &mut |interval| {
-            std::thread::sleep(interval);
-            !INTERRUPTED.load(Ordering::Relaxed)
+            let end = std::time::Instant::now() + interval;
+            loop {
+                if INTERRUPTED.load(Ordering::Relaxed) {
+                    return false;
+                }
+                let left = end.saturating_duration_since(std::time::Instant::now());
+                if left.is_zero() {
+                    return true;
+                }
+                std::thread::sleep(left.min(std::time::Duration::from_millis(50)));
+            }
         },
     )
 }
@@ -860,6 +884,7 @@ fn client_subcommand(
     let mut ping_count = 4u32;
     let mut ping_timeout = 2000u64;
     let mut bert_req = control::BertRequest::default();
+    let mut bert_stop = false;
     let mut alias: Option<String> = None;
     let mut ticket_name: Option<String> = None;
     let mut ticket_endpoint: Option<String> = None;
@@ -1100,6 +1125,7 @@ fn client_subcommand(
                 })?;
                 ping_timeout = t;
             }
+            "--stop" if subcmd == "bert" => bert_stop = true,
             "--pattern" => {
                 let v = args.next().unwrap_or_default();
                 bert_req.pattern =
@@ -1205,6 +1231,15 @@ fn client_subcommand(
             control::trace(&mut ask, target, json, out, err).map_err(cli_io)
         }
         "bert" => {
+            if bert_stop {
+                return control::bert_stop(
+                    &mut ask,
+                    positional.first().map(String::as_str),
+                    out,
+                    err,
+                )
+                .map_err(cli_io);
+            }
             let Some(target) = positional.first() else {
                 return write_cli_usage("bert", out);
             };
@@ -2349,6 +2384,7 @@ mod tests {
         let out = String::from_utf8(out).unwrap();
         for line in [
             "pattern prbs15, udplite, 800-byte packets, 500 kbit/s for 3.0 s\n",
+            "(below, all but \"sent\" was counted by the peer and cannot be verified on this node)\n",
             "packets: 10 sent, 9 received, 1 lost, 2 errored, 0 header-errored, 0 duplicate, 0 reordered\n",
             "bits:    54144 tested, 3 errored\n",
             "sender:  10 packets in 3.0 s (achieved 21.3 kbit/s), 0 send errors\n",
@@ -2399,6 +2435,85 @@ mod tests {
         assert!(String::from_utf8(err)
             .unwrap()
             .contains("BERT test 00000000000000ab: stopped"));
+    }
+
+    #[test]
+    fn ctrl_c_as_the_test_ends_prints_its_report() {
+        use yip_proto::bert::BertPhase;
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+        let mut started = false;
+        client_subcommand(
+            "bert",
+            ["x", "-c", SOCK].into_iter().map(String::from),
+            &mut |_, cmd| {
+                Ok(match cmd {
+                    control::ControlCmd::BertStop { .. } => {
+                        control::ControlResponse::err("no bit error rate test is running")
+                    }
+                    _ if !started => {
+                        started = true;
+                        bert_reply(BertPhase::Running, None)
+                    }
+                    _ => bert_reply(BertPhase::Done, None),
+                })
+            },
+            &mut out,
+            &mut err,
+            &mut |_| false,
+        )
+        .unwrap();
+        assert!(String::from_utf8(out)
+            .unwrap()
+            .contains("bits:    54144 tested"));
+    }
+
+    #[test]
+    fn bert_stop_stops_a_test_from_any_client() {
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+        let mut asked = Vec::new();
+        client_subcommand(
+            "bert",
+            ["--stop", "00000000000000ab", "-c", SOCK]
+                .into_iter()
+                .map(String::from),
+            &mut |_, cmd| {
+                asked.push(cmd);
+                Ok(control::ControlResponse::Ack {
+                    ok: true,
+                    message: "stopped test 00000000000000ab (receiving)".into(),
+                })
+            },
+            &mut out,
+            &mut err,
+            &mut |_| panic!("--stop does not wait"),
+        )
+        .unwrap();
+        assert_eq!(
+            asked,
+            [control::ControlCmd::BertStop {
+                id: Some("00000000000000ab".into())
+            }]
+        );
+        assert!(String::from_utf8(std::mem::take(&mut out))
+            .unwrap()
+            .contains("(receiving)"));
+        // No id: whatever runs; nothing running is an error.
+        let mut asked = Vec::new();
+        let r = client_subcommand(
+            "bert",
+            ["--stop", "-c", SOCK].into_iter().map(String::from),
+            &mut |_, cmd| {
+                asked.push(cmd);
+                Ok(control::ControlResponse::err(
+                    "no bit error rate test is running",
+                ))
+            },
+            &mut out,
+            &mut err,
+            &mut |_| panic!("--stop does not wait"),
+        );
+        assert!(r.is_err());
+        assert_eq!(asked, [control::ControlCmd::BertStop { id: None }]);
     }
 
     #[test]

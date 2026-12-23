@@ -2425,6 +2425,10 @@ pub fn format_bert_report(r: &yip_proto::bert::BertReport) -> String {
     }
     let _ = writeln!(
         s,
+        "(below, all but \"sent\" was counted by the peer and cannot be verified on this node)"
+    );
+    let _ = writeln!(
+        s,
         "packets: {sent} sent, {} received, {} lost, {} errored, {} header-errored, {} duplicate, {} reordered",
         r.packets_received,
         r.packets_lost,
@@ -2456,7 +2460,9 @@ pub fn format_bert_report(r: &yip_proto::bert::BertReport) -> String {
         r.max_burst_bits,
         if r.max_burst_bits == 1 { "" } else { "s" }
     );
-    if r.bit_errors > r.bursts {
+    // More errored bits than errored packets: errors cluster, which a
+    // Poisson count does not allow for.
+    if r.bit_errors > r.packets_errored {
         let _ = writeln!(
             s,
             "         errors come in bursts, so the Poisson bounds above are too narrow"
@@ -2546,6 +2552,19 @@ pub fn bert(
             let note = match stopped {
                 Ok(ControlResponse::Ack { .. }) => "stopped".to_string(),
                 Ok(ControlResponse::Err { error, .. }) => {
+                    // It may have just ended: show how, once.
+                    if let Ok(last) = ask_bert(
+                        query,
+                        ControlCmd::BertStatus {
+                            id: Some(st.id.clone()),
+                        },
+                        err,
+                    ) {
+                        if matches!(last.phase, BertPhase::Done | BertPhase::Failed) {
+                            st = last;
+                            break;
+                        }
+                    }
                     format!("could not stop it: {}", printable(&error, 200))
                 }
                 Ok(_) => "could not stop it: unexpected response".to_string(),
@@ -2589,6 +2608,29 @@ pub fn bert(
             Err(e.into())
         }
         _ => Err("gave up waiting for the test to finish".into()),
+    }
+}
+
+/// `yipctl bert --stop [ID]`: stop test `id`, or the one running, on this
+/// node, from any client (the one that started it may be gone).
+pub fn bert_stop(
+    query: &mut Query<'_>,
+    id: Option<&str>,
+    out: &mut dyn Write,
+    err: &mut dyn Write,
+) -> Result<(), CliError> {
+    match query(ControlCmd::BertStop {
+        id: id.map(str::to_string),
+    })? {
+        ControlResponse::Ack { message, .. } => {
+            wr(writeln!(out, "{}", printable(&message, 200)))?;
+            Ok(())
+        }
+        ControlResponse::Err { error, .. } => {
+            wr(writeln!(err, "\x1b[1;31m✗\x1b[0m Error: {error}"))?;
+            Err(error.into())
+        }
+        _ => Err("unexpected response format from daemon".into()),
     }
 }
 
