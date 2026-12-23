@@ -219,6 +219,8 @@ fn drain_udp(
     vnet_hdr: bool,
     coalescer: &mut crate::tun_offload::Coalescer,
 ) -> io::Result<()> {
+    let mut clock = BurstClock::new(Instant::now(), now_ms);
+    let mut now_ms = now_ms;
     for _ in 0..MAX_UDP_BATCHES_PER_WAKE {
         let n = recv_mmsg(udp_fd, bufs, lens, srcs, &mut gso.rx_arena)?;
         if n == 0 {
@@ -226,6 +228,9 @@ fn drain_udp(
         }
         for i in 0..n {
             let dg = &bufs[i][..lens[i]];
+            if let Some(ms) = clock.after_packets(1, Instant::now) {
+                now_ms = ms;
+            }
             let out = d.on_udp(srcs[i], dg, now_ms, tx);
             route_dispatch_out(
                 out,
@@ -338,6 +343,52 @@ pub(crate) fn write_to_tun_with(
     }
 }
 
+/// Packets handled between reads of the clock within one wakeup.
+///
+/// One wakeup drains up to [`MAX_TUN_READS_PER_WAKE`] TUN reads of up to 64 GRO
+/// segments each, or [`MAX_UDP_BATCHES_PER_WAKE`] full receive batches: tens of
+/// milliseconds of packets at a few hundred Mbit/s. Stamped with the wakeup's
+/// millisecond, every send in them looked as old as the wakeup, round-trip
+/// samples read that much high, and rate limits and timers driven by the clock
+/// stood still for the whole burst. Reading it (vDSO, ~20 ns) every 64 packets
+/// costs well under a nanosecond per packet.
+pub const CLOCK_REFRESH_PACKETS: u32 = 64;
+
+/// A millisecond clock for one burst of packets: read when the burst starts and
+/// again every [`CLOCK_REFRESH_PACKETS`] packets in it.
+#[derive(Debug, Clone)]
+pub struct BurstClock {
+    origin: Instant,
+    origin_ms: u64,
+    since_read: u32,
+}
+
+impl BurstClock {
+    /// A clock reading `origin_ms` at `origin`.
+    pub fn new(origin: Instant, origin_ms: u64) -> Self {
+        Self {
+            origin,
+            origin_ms,
+            since_read: 0,
+        }
+    }
+
+    /// The time at `at` in milliseconds, starting a new count of packets.
+    pub fn read(&mut self, at: Instant) -> u64 {
+        self.since_read = 0;
+        let elapsed = u64::try_from(at.saturating_duration_since(self.origin).as_millis())
+            .unwrap_or(u64::MAX);
+        self.origin_ms.saturating_add(elapsed)
+    }
+
+    /// Count `n` handled packets. Once [`CLOCK_REFRESH_PACKETS`] have gone by
+    /// since the last read, read the clock from `now` and return it.
+    pub fn after_packets(&mut self, n: u32, now: impl FnOnce() -> Instant) -> Option<u64> {
+        self.since_read = self.since_read.saturating_add(n);
+        (self.since_read >= CLOCK_REFRESH_PACKETS).then(|| self.read(now()))
+    }
+}
+
 /// Drain pending TUN frames, accumulating each frame's egress datagrams into `tx`
 /// and flushing them with `send_mmsg` (chunked at the batch cap).
 ///
@@ -347,6 +398,7 @@ struct TunEmitter<'a, D: Dispatch> {
     gso: &'a mut GsoScratch,
     udp_fd: RawFd,
     now_ms: u64,
+    clock: BurstClock,
     err: Option<io::Error>,
 }
 
@@ -355,6 +407,9 @@ impl<D: Dispatch> TunEmitter<'_, D> {
     fn emit(&mut self, pkt: &[u8]) {
         if self.err.is_some() {
             return;
+        }
+        if let Some(ms) = self.clock.after_packets(1, Instant::now) {
+            self.now_ms = ms;
         }
         self.d.on_tun(pkt, self.now_ms, self.tx);
         if self.tx.len() >= MAX_DATAGRAM_BATCH {
@@ -400,6 +455,7 @@ pub fn drain_tun(
     split_offs: &mut Vec<(usize, usize)>,
 ) -> io::Result<()> {
     let mut ack_compressor = crate::ack_coalesce::AckCompressor::new();
+    let mut now_ms = now_ms;
 
     {
         let mut emitter = TunEmitter {
@@ -408,6 +464,7 @@ pub fn drain_tun(
             gso,
             udp_fd,
             now_ms,
+            clock: BurstClock::new(Instant::now(), now_ms),
             err: None,
         };
 
@@ -434,6 +491,7 @@ pub fn drain_tun(
         if let Some(e) = emitter.err {
             return Err(e);
         }
+        now_ms = emitter.now_ms;
     }
 
     d.finish_tun(now_ms, tx);
@@ -1235,9 +1293,10 @@ pub fn run_poll<D: Dispatch>(
             return Err(e);
         }
 
-        let now_ms = u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX);
-
         for ev in &events[..usize::try_from(nfds).expect("non-negative nfds fits usize")] {
+            // Read per event: a drain can take tens of ms, and the next one
+            // must not start from the time before it.
+            let now_ms = u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX);
             let ready_fd = ev.u64 as RawFd;
             if ready_fd == udp_fd {
                 if let Err(e) = drain_udp(
@@ -1288,7 +1347,9 @@ pub fn run_poll<D: Dispatch>(
             }
         }
 
-        // Always tick — even on timeout with no events.
+        // Always tick — even on timeout with no events. The drains above can
+        // take tens of ms, so read the clock again.
+        let now_ms = u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX);
         let prev_len = tx_batch.len();
         d.tick(now_ms, &mut tx_batch);
         if tx_batch.len() > prev_len {
@@ -1773,6 +1834,265 @@ mod tests {
             udp: 0,
             reply,
         }
+    }
+
+    /// A burst of `packets` handled while a fake clock advances 1 ms every
+    /// `per_ms` packets; returns each packet's stamp and the clock reads made.
+    fn stamp_burst(packets: u32, per_ms: u32) -> (Vec<u64>, Vec<u64>, u32) {
+        let start = std::time::Instant::now();
+        let mut clock = BurstClock::new(start, 0);
+        let mut now_ms = clock.read(start);
+        let (mut stamps, mut truth, mut reads) = (Vec::new(), Vec::new(), 0);
+        for i in 0..packets {
+            let at = start + std::time::Duration::from_millis(u64::from(i / per_ms));
+            if let Some(ms) = clock.after_packets(1, || {
+                reads += 1;
+                at
+            }) {
+                now_ms = ms;
+            }
+            stamps.push(now_ms);
+            truth.push(u64::from(i / per_ms));
+        }
+        (stamps, truth, reads)
+    }
+
+    #[test]
+    fn burst_clock_advances_within_one_long_burst() {
+        // 10,000 packets at 20 per ms: 500 ms inside one wakeup.
+        let (stamps, truth, reads) = stamp_burst(10_000, 20);
+        let lag = stamps.iter().zip(&truth).map(|(s, t)| t - s).max().unwrap();
+        // 64 packets at 20/ms is 3.2 ms: never more than 4 ms behind.
+        assert!(lag <= 4, "clock lags {lag} ms");
+        // The last read was at packet 9,983 (the 156th multiple of 64, less one).
+        assert_eq!(*stamps.last().unwrap(), 9_983 / 20);
+        assert_eq!(
+            reads,
+            10_000 / CLOCK_REFRESH_PACKETS,
+            "one read per 64 packets"
+        );
+    }
+
+    #[test]
+    fn burst_clock_reads_only_after_enough_packets() {
+        let start = std::time::Instant::now();
+        let mut clock = BurstClock::new(start, 0);
+        let later = start + std::time::Duration::from_millis(7);
+        for _ in 1..CLOCK_REFRESH_PACKETS {
+            assert_eq!(clock.after_packets(1, || panic!("read too early")), None);
+        }
+        assert_eq!(clock.after_packets(1, || later), Some(7));
+        // The count starts over after a read, and after a wakeup's read.
+        assert_eq!(clock.after_packets(1, || panic!("read too early")), None);
+        assert_eq!(clock.read(later), 7);
+        assert_eq!(
+            clock.after_packets(CLOCK_REFRESH_PACKETS - 1, || panic!("read too early")),
+            None
+        );
+        assert_eq!(clock.after_packets(1, || later), Some(7));
+    }
+
+    #[test]
+    fn burst_clock_counts_from_its_origin_reading() {
+        let origin = std::time::Instant::now();
+        let mut clock = BurstClock::new(origin, 1_000);
+        assert_eq!(clock.read(origin), 1_000);
+        assert_eq!(
+            clock.read(origin + std::time::Duration::from_millis(25)),
+            1_025
+        );
+        // A reading from before the origin is the origin's.
+        assert_eq!(
+            BurstClock::new(origin + std::time::Duration::from_millis(5), 9).read(origin),
+            9
+        );
+    }
+
+    /// Takes `delay` over each packet and keeps the time each was handed.
+    struct SlowStamps {
+        delay: std::time::Duration,
+        stamps: Vec<u64>,
+        finish: Option<u64>,
+    }
+
+    impl Dispatch for SlowStamps {
+        fn on_udp(
+            &mut self,
+            _src: SocketAddr,
+            _dg: &[u8],
+            now_ms: u64,
+            _out: &mut Vec<EgressDatagram>,
+        ) -> DispatchOut<'_> {
+            std::thread::sleep(self.delay);
+            self.stamps.push(now_ms);
+            DispatchOut::None
+        }
+
+        fn on_tun(&mut self, _inner: &[u8], now_ms: u64, _out: &mut Vec<EgressDatagram>) {
+            std::thread::sleep(self.delay);
+            self.stamps.push(now_ms);
+        }
+
+        fn finish_tun(&mut self, now_ms: u64, _out: &mut Vec<EgressDatagram>) {
+            self.finish = Some(now_ms);
+        }
+
+        fn tick(&mut self, _now_ms: u64, _out: &mut Vec<EgressDatagram>) {}
+    }
+
+    fn slow_stamps() -> SlowStamps {
+        SlowStamps {
+            delay: std::time::Duration::from_micros(300),
+            stamps: Vec::new(),
+            finish: None,
+        }
+    }
+
+    /// The clock moves on through one long TUN burst: 256 packets at 0.3 ms
+    /// each are ~77 ms, and the last ones (and `finish_tun`) see that.
+    #[test]
+    fn drain_tun_reads_the_clock_through_a_long_burst() {
+        let tun = std::fs::File::open("/dev/zero").unwrap();
+        let udp = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let mut d = slow_stamps();
+        drain_tun(
+            tun.as_raw_fd(),
+            udp.as_raw_fd(),
+            &mut d,
+            5_000,
+            &mut Vec::new(),
+            &mut GsoScratch::new(),
+            false,
+            &mut [0u8; 64],
+            &mut Vec::new(),
+            &mut Vec::new(),
+        )
+        .unwrap();
+        assert_eq!(d.stamps.len(), MAX_TUN_READS_PER_WAKE);
+        assert_eq!(d.stamps[0], 5_000);
+        assert!(d.stamps.windows(2).all(|w| w[0] <= w[1]));
+        let last = *d.stamps.last().unwrap();
+        assert!(last >= 5_000 + 40, "last packet stamped {last}");
+        assert!(d.finish.unwrap() >= last);
+    }
+
+    /// The same through one long receive drain.
+    #[test]
+    fn drain_udp_reads_the_clock_through_a_long_burst() {
+        let udp = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        udp.set_nonblocking(true).unwrap();
+        crate::set_socket_buffers(&udp, 4 << 20).unwrap();
+        let me = udp.local_addr().unwrap();
+        for _ in 0..256 {
+            udp.send_to(&[1; 32], me).unwrap();
+        }
+        let tun = std::fs::File::options()
+            .write(true)
+            .open("/dev/null")
+            .unwrap();
+        let mut d = slow_stamps();
+        drain_udp(
+            udp.as_raw_fd(),
+            tun.as_raw_fd(),
+            &mut d,
+            5_000,
+            &mut Box::new([[0u8; MAX_WIRE_DATAGRAM]; MAX_DATAGRAM_BATCH]),
+            &mut [0; MAX_DATAGRAM_BATCH],
+            &mut [me; MAX_DATAGRAM_BATCH],
+            &mut Vec::new(),
+            &mut GsoScratch::new(),
+            false,
+            &mut crate::tun_offload::Coalescer::new(false),
+        )
+        .unwrap();
+        assert_eq!(d.stamps.len(), 256);
+        assert_eq!(d.stamps[0], 5_000);
+        assert!(d.stamps.windows(2).all(|w| w[0] <= w[1]));
+        let last = *d.stamps.last().unwrap();
+        assert!(last >= 5_000 + 40, "last datagram stamped {last}");
+    }
+
+    /// Records every time it is handed, and ends `run_poll` at its first tick
+    /// by queuing a datagram the IPv4 socket cannot send.
+    struct OneWakeup(SlowStamps);
+
+    impl Dispatch for OneWakeup {
+        fn on_udp(
+            &mut self,
+            src: SocketAddr,
+            dg: &[u8],
+            now_ms: u64,
+            out: &mut Vec<EgressDatagram>,
+        ) -> DispatchOut<'_> {
+            self.0.on_udp(src, dg, now_ms, out)
+        }
+
+        fn on_tun(&mut self, inner: &[u8], now_ms: u64, out: &mut Vec<EgressDatagram>) {
+            self.0.on_tun(inner, now_ms, out);
+        }
+
+        fn finish_tun(&mut self, now_ms: u64, _out: &mut Vec<EgressDatagram>) {
+            self.0.stamps.push(now_ms);
+        }
+
+        fn tick(&mut self, now_ms: u64, out: &mut Vec<EgressDatagram>) {
+            self.0.stamps.push(now_ms);
+            out.push(EgressDatagram {
+                fate: 0,
+                dst: "[::1]:9".parse().unwrap(),
+                bytes: vec![0],
+                df_clear: false,
+            });
+        }
+    }
+
+    /// The UDP and TUN drains of one wakeup: the second starts from the time
+    /// the first ended at, not from the wakeup's, so times never go back.
+    #[test]
+    fn run_poll_times_never_go_back_across_one_wakeup() {
+        use std::os::fd::IntoRawFd;
+        let sock = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        crate::set_socket_buffers(&sock, 4 << 20).unwrap();
+        let me = sock.local_addr().unwrap();
+        for _ in 0..256 {
+            sock.send_to(&[1; 32], me).unwrap();
+        }
+        let udp_fd = sock.into_raw_fd();
+        // A pipe stands in for the TUN device, holding more than one wakeup
+        // reads (256 reads of up to `MAX_WIRE_DATAGRAM`).
+        let mut fds = [0 as libc::c_int; 2];
+        // SAFETY: `fds` is a valid 2-element array.
+        let made = unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_NONBLOCK) };
+        assert_eq!(made, 0);
+        let (tun_rd, tun_wr) = (fds[0], fds[1]);
+        // SAFETY: `tun_wr` is an open pipe fd.
+        unsafe { libc::fcntl(tun_wr, libc::F_SETPIPE_SZ, 1 << 20) };
+        let chunk = [0u8; MAX_WIRE_DATAGRAM];
+        let mut queued = 0;
+        while queued < 300 * MAX_WIRE_DATAGRAM {
+            // SAFETY: `tun_wr` is open and `chunk` is valid for its length.
+            let n = unsafe { libc::write(tun_wr, chunk.as_ptr().cast(), chunk.len()) };
+            if n <= 0 {
+                break;
+            }
+            queued += usize::try_from(n).unwrap();
+        }
+        assert!(
+            queued > 256 * MAX_WIRE_DATAGRAM,
+            "pipe holds {queued} bytes"
+        );
+
+        let mut d = OneWakeup(slow_stamps());
+        assert!(run_poll(udp_fd, tun_rd, false, false, &mut d).is_err());
+        for fd in [udp_fd, tun_rd, tun_wr] {
+            // SAFETY: each fd is open, owned by this test, and closed once.
+            unsafe { libc::close(fd) };
+        }
+        let stamps = &d.0.stamps;
+        assert!(stamps.len() > 400, "{} stamps", stamps.len());
+        let back = stamps.windows(2).position(|w| w[1] < w[0]);
+        assert_eq!(back, None, "time went back: {stamps:?}");
+        assert!(*stamps.last().unwrap() >= 100, "two ~77 ms drains");
     }
 
     /// A TUN device that always has another packet must not keep the driver from
