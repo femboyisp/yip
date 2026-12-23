@@ -602,6 +602,7 @@ impl PeerManager {
                 self.peers[idx].relay = true;
                 self.peers[idx].path.committed(PathKind::Relayed);
                 self.peers[idx].path_kind = Some(PathKind::Relayed);
+                self.peers[idx].path_transport = Some(crate::config::TransportMode::RawUdp);
                 self.by_tag.insert(dp.conn_tag(), idx);
                 self.note_relayed_ok(idx, now_ms);
 
@@ -704,6 +705,7 @@ impl PeerManager {
                 self.peers[idx].relay = true;
                 self.peers[idx].path.committed(PathKind::Relayed);
                 self.peers[idx].path_kind = Some(PathKind::Relayed);
+                self.peers[idx].path_transport = Some(crate::config::TransportMode::RawUdp);
                 self.note_relayed_ok(idx, now_ms);
                 self.peers[idx].rtt_ms =
                     Some(now_ms.saturating_sub(handshaking.last_sent_ms) as u32);

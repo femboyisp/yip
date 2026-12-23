@@ -41,6 +41,75 @@ pub enum TransportMode {
     Tls,
 }
 
+impl TransportMode {
+    /// Parse a transport name: `udp` (or `raw`), `quic` or `tls`. The one
+    /// parser for `transport=` (node-wide and per peer), `yipctl peer add
+    /// --transport` and `yipctl peer set-transport` (#565).
+    pub fn parse(name: &str) -> Result<Self, String> {
+        match name.trim().to_ascii_lowercase().as_str() {
+            "udp" | "raw" => Ok(Self::RawUdp),
+            "quic" => Ok(Self::Quic),
+            "tls" => Ok(Self::Tls),
+            other => Err(format!(
+                "unknown transport {other:?} (expected udp, raw, quic or tls)"
+            )),
+        }
+    }
+
+    /// The config/CLI name: `udp`, `quic` or `tls`.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::RawUdp => "udp",
+            Self::Quic => "quic",
+            Self::Tls => "tls",
+        }
+    }
+
+    /// Whether this is a costume (QUIC or TLS) rather than raw UDP.
+    pub fn is_costume(self) -> bool {
+        self != Self::RawUdp
+    }
+}
+
+/// Why peer traffic can't ride `transport` on this node, if it can't (#565).
+/// The one validator for a per-peer `transport=` in the config file, `yipctl
+/// peer add --transport` and `yipctl peer set-transport`.
+///
+/// The QUIC and TLS costumes bring their own wire framing, so the raw-UDP
+/// defences (`obf_psk`, `cover_traffic_ms`, traffic defense / DAITA) are
+/// mutually exclusive with them, per peer exactly as node-wide (#559). A
+/// costume peer also needs a known endpoint: its path is pinned to Direct, so
+/// it never falls back to raw punch or relay traffic.
+pub fn peer_transport_refusal(
+    transport: TransportMode,
+    obf_psk: bool,
+    cover_traffic: bool,
+    traffic_defense: bool,
+    has_endpoint: bool,
+) -> Option<String> {
+    if !transport.is_costume() {
+        return None;
+    }
+    let t = transport.as_str();
+    if obf_psk || cover_traffic {
+        return Some(format!(
+            "transport={t} is mutually exclusive with obf_psk/cover_traffic_ms \
+             ({t} provides its own wire framing)"
+        ));
+    }
+    if traffic_defense {
+        return Some(format!(
+            "transport={t} is mutually exclusive with traffic_defense (DAITA)"
+        ));
+    }
+    if !has_endpoint {
+        return Some(format!(
+            "transport={t} needs the peer's endpoint: a {t} peer is reached directly only"
+        ));
+    }
+    None
+}
+
 /// Whether the threaded data plane is used (`pipeline=off|on|auto`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum PipelineMode {
@@ -323,6 +392,9 @@ pub struct Config {
     pub peer_allowed_ips: std::collections::HashMap<[u8; 32], Vec<(std::net::Ipv4Addr, u8)>>,
     /// Static per-peer allowed IPv6 CIDRs (`allowed_ips` / `allowed_ips_v6` inside `[peer]` blocks).
     pub peer_allowed_ips_v6: std::collections::HashMap<[u8; 32], Vec<(std::net::Ipv6Addr, u8)>>,
+    /// Per-peer transports (`transport=` inside a `[peer]` block, #565). A
+    /// peer not in the map uses the node-wide [`Config::transport`].
+    pub peer_transport: std::collections::HashMap<[u8; 32], TransportMode>,
     /// Optional `yip-ctrl` coordination server URL (`control_url=` or `--control <url>`).
     pub control_url: Option<String>,
     /// Optional `yip-ctrl` enrolment ticket (`control_ticket=` or `--ticket <ticket>`).
@@ -996,6 +1068,26 @@ fn missing(key: &str) -> io::Error {
 
 // ── peer block flush helper ──────────────────────────────────────────────────
 
+/// Record a `[peer]` block's `transport=` (#565). A `transport=` in a block
+/// without a `public_key` is an error, like the block's other keys.
+fn flush_peer_transport(
+    cur_pk: Option<[u8; 32]>,
+    cur_transport: Option<TransportMode>,
+    peer_transport: &mut std::collections::HashMap<[u8; 32], TransportMode>,
+) -> io::Result<()> {
+    match (cur_pk, cur_transport) {
+        (Some(pk), Some(t)) => {
+            peer_transport.insert(pk, t);
+            Ok(())
+        }
+        (None, Some(_)) => Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "transport= in a [peer] block needs the block's public_key",
+        )),
+        _ => Ok(()),
+    }
+}
+
 fn flush_peer_block(
     cur_pk: Option<[u8; 32]>,
     cur_ep: Option<SocketAddr>,
@@ -1051,6 +1143,12 @@ fn flush_peer_block(
 // ── Config::parse ─────────────────────────────────────────────────────────────
 
 impl Config {
+    /// Whether some `[peer]` block puts its peer on QUIC or TLS (#565): such a
+    /// node runs the single-shard poll driver, which hosts the carriers.
+    pub fn has_costume_peers(&self) -> bool {
+        self.peer_transport.values().any(|t| t.is_costume())
+    }
+
     /// Parse a `key=value` config text into a [`Config`].
     ///
     /// Lines beginning with `#` and blank lines are ignored.
@@ -1139,6 +1237,9 @@ impl Config {
             [u8; 32],
             Vec<(std::net::Ipv6Addr, u8)>,
         > = std::collections::HashMap::new();
+        let mut peer_transport: std::collections::HashMap<[u8; 32], TransportMode> =
+            std::collections::HashMap::new();
+        let mut cur_transport: Option<TransportMode> = None;
         let mut control_url: Option<String> = None;
         let mut control_ticket: Option<String> = None;
         let mut control_ca: Option<std::path::PathBuf> = None;
@@ -1176,6 +1277,7 @@ impl Config {
                 }
                 cur_allowed_ips.clear();
                 cur_allowed_ips_v6.clear();
+                flush_peer_transport(cur_pk, cur_transport.take(), &mut peer_transport)?;
                 flush_peer_block(cur_pk, cur_ep, cur_alias, cur_kem, cur_pq_pk, &mut peers)?;
                 cur_pk = None;
                 cur_ep = None;
@@ -1406,18 +1508,17 @@ impl Config {
                         .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))?;
                     raw_fec_m = Some(m);
                 }
+                // Inside a `[peer]` block, `transport=` is that peer's
+                // transport (#565); outside, the node-wide default.
+                "transport" if in_peer_block => {
+                    cur_transport = Some(
+                        TransportMode::parse(val)
+                            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?,
+                    );
+                }
                 "transport" => {
-                    transport = match val {
-                        "quic" => TransportMode::Quic,
-                        "tls" => TransportMode::Tls,
-                        "raw" | "udp" => TransportMode::RawUdp,
-                        other => {
-                            return Err(io::Error::new(
-                                io::ErrorKind::InvalidData,
-                                format!("unknown transport: {other}"),
-                            ));
-                        }
-                    }
+                    transport = TransportMode::parse(val)
+                        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
                 }
                 "tls_sni" => tls_sni = Some(val.to_owned()),
                 "shards" | "threads" => {
@@ -1745,6 +1846,7 @@ impl Config {
                     .append(&mut cur_allowed_ips_v6);
             }
         }
+        flush_peer_transport(cur_pk, cur_transport.take(), &mut peer_transport)?;
         flush_peer_block(cur_pk, cur_ep, cur_alias, cur_kem, cur_pq_pk, &mut peers)?;
 
         // If no [peer] blocks, try legacy single-peer format
@@ -1941,6 +2043,58 @@ impl Config {
             });
         }
 
+        // Per-peer transports (#565): the node-wide rules above, per peer,
+        // through the same validator `yipctl` uses. A peer that names one must
+        // be one of the `[peer]` blocks.
+        for (pk, &t) in &peer_transport {
+            let Some(peer) = peers.iter().find(|p| p.public_key == *pk) else {
+                continue;
+            };
+            if let Some(why) = peer_transport_refusal(
+                t,
+                obf_psk.is_some(),
+                cover_traffic_ms.is_some(),
+                defense_enabled,
+                peer.endpoint.is_some(),
+            ) {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("[peer] {}: {why}", hex_encode(&pk[..4])),
+                ));
+            }
+        }
+        if !peer_transport.is_empty() {
+            // A peer without its own transport (one discovered later, say)
+            // rides the node's; with carriers, that must be raw UDP, or its
+            // traffic would have no carrier to ride.
+            if transport != TransportMode::RawUdp {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!(
+                        "a per-peer transport= needs the node-wide transport=udp (the \
+                         default), not transport={}",
+                        transport.as_str()
+                    ),
+                ));
+            }
+            if matches!(
+                rendezvous,
+                Some(Rendezvous::Tls { .. } | Rendezvous::Reality { .. })
+            ) {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "a per-peer transport= needs direct peers; rendezvous=tls:// and \
+                     rendezvous=reality:// relay every peer",
+                ));
+            }
+            if xdp {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "a per-peer transport= is not supported with AF_XDP (xdp=on)",
+                ));
+            }
+        }
+
         // `rendezvous_secondary` is a second UDP relay for the same mesh: it
         // needs a primary, and both entries must be UDP. Checked here, after
         // every line is parsed, so config line order does not matter.
@@ -2088,6 +2242,7 @@ impl Config {
             advertise_routes_v4,
             peer_allowed_ips,
             peer_allowed_ips_v6,
+            peer_transport,
             control_url,
             control_ticket,
             control_mesh_id: None,
@@ -3566,6 +3721,133 @@ peer_public=0000000000000000000000000000000000000000000000000000000000000003
     }
 
     // ── transport (3c.1 Task 3) ──────────────────────────────────────────
+
+    // ── per-peer transport (#565) ─────────────────────────────────────────
+
+    /// A two-peer config whose first `[peer]` block carries `peer_extra`,
+    /// and `node_extra` at the top.
+    fn two_peer_cfg(node_extra: &str, peer_extra: &str) -> String {
+        format!(
+            "device=yip0\nlisten=0.0.0.0:443\n\
+             local_private=0000000000000000000000000000000000000000000000000000000000000001\n\
+             local_public=0000000000000000000000000000000000000000000000000000000000000002\n\
+             {node_extra}\
+             [peer]\npublic_key=00000000000000000000000000000000000000000000000000000000000000bb\n\
+             endpoint=10.0.0.2:443\n{peer_extra}\
+             [peer]\npublic_key=00000000000000000000000000000000000000000000000000000000000000cc\n\
+             endpoint=10.0.0.3:443\n"
+        )
+    }
+
+    fn pk_bb() -> [u8; 32] {
+        let mut k = [0u8; 32];
+        k[31] = 0xbb;
+        k
+    }
+
+    #[test]
+    fn transport_in_a_peer_block_is_that_peers_not_the_nodes() {
+        for (val, want) in [
+            ("quic", TransportMode::Quic),
+            ("tls", TransportMode::Tls),
+            ("udp", TransportMode::RawUdp),
+            ("raw", TransportMode::RawUdp),
+        ] {
+            let cfg = Config::parse(&two_peer_cfg("", &format!("transport={val}\n"))).unwrap();
+            assert_eq!(cfg.transport, TransportMode::RawUdp, "the node keeps udp");
+            assert_eq!(cfg.peer_transport.get(&pk_bb()), Some(&want), "{val}");
+            assert_eq!(cfg.peer_transport.len(), 1, "the second peer has none");
+            assert_eq!(cfg.has_costume_peers(), want.is_costume());
+        }
+    }
+
+    #[test]
+    fn a_peer_transport_shares_the_parser() {
+        let err = Config::parse(&two_peer_cfg("", "transport=wireguard\n")).unwrap_err();
+        assert!(err.to_string().contains("unknown transport"), "{err}");
+        assert_eq!(TransportMode::parse(" QUIC "), Ok(TransportMode::Quic));
+        for t in [
+            TransportMode::RawUdp,
+            TransportMode::Quic,
+            TransportMode::Tls,
+        ] {
+            assert_eq!(TransportMode::parse(t.as_str()), Ok(t));
+        }
+    }
+
+    #[test]
+    fn a_quic_or_tls_peer_refuses_obf_cover_and_daita() {
+        for t in ["quic", "tls"] {
+            for node in [
+                "obf_psk=00000000000000000000000000000000000000000000000000000000000000ff\n",
+                "obf_psk=00000000000000000000000000000000000000000000000000000000000000ff\n\
+                 cover_traffic_ms=200\n",
+                "obf_psk=00000000000000000000000000000000000000000000000000000000000000ff\n\
+                 traffic_defense=balanced\n",
+            ] {
+                let err =
+                    Config::parse(&two_peer_cfg(node, &format!("transport={t}\n"))).unwrap_err();
+                assert!(
+                    err.to_string().contains("mutually exclusive"),
+                    "{t} {node}: {err}"
+                );
+            }
+        }
+        // obf_psk and a udp peer are fine.
+        Config::parse(&two_peer_cfg(
+            "obf_psk=00000000000000000000000000000000000000000000000000000000000000ff\n",
+            "transport=udp\n",
+        ))
+        .unwrap();
+    }
+
+    #[test]
+    fn a_quic_peer_needs_an_endpoint() {
+        let text = "device=yip0\nlisten=0.0.0.0:443\n\
+                    local_private=0000000000000000000000000000000000000000000000000000000000000001\n\
+                    local_public=0000000000000000000000000000000000000000000000000000000000000002\n\
+                    [peer]\npublic_key=00000000000000000000000000000000000000000000000000000000000000bb\n\
+                    transport=quic\n";
+        let err = Config::parse(text).unwrap_err();
+        assert!(
+            err.to_string().contains("needs the peer's endpoint"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn a_peer_transport_needs_a_node_wide_udp_and_direct_peers() {
+        let err = Config::parse(&two_peer_cfg("transport=quic\n", "transport=tls\n")).unwrap_err();
+        assert!(err.to_string().contains("node-wide transport=udp"), "{err}");
+        let err = Config::parse(&two_peer_cfg("xdp=on\n", "transport=quic\n")).unwrap_err();
+        assert!(err.to_string().contains("AF_XDP"), "{err}");
+    }
+
+    #[test]
+    fn a_peer_transport_without_a_public_key_is_an_error() {
+        let text = "device=yip0\nlisten=0.0.0.0:443\n\
+                    local_private=0000000000000000000000000000000000000000000000000000000000000001\n\
+                    local_public=0000000000000000000000000000000000000000000000000000000000000002\n\
+                    peer_endpoint=10.0.0.2:443\npeer_public=00000000000000000000000000000000000000000000000000000000000000bb\n\
+                    [peer]\ntransport=quic\n";
+        let err = Config::parse(text).unwrap_err();
+        assert!(
+            err.to_string().contains("needs the block's public_key"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn peer_transport_refusal_is_none_for_udp_whatever_the_node_has() {
+        assert_eq!(
+            peer_transport_refusal(TransportMode::RawUdp, true, true, true, false),
+            None
+        );
+        assert_eq!(
+            peer_transport_refusal(TransportMode::Quic, false, false, false, true),
+            None
+        );
+    }
 
     #[test]
     fn parses_transport_quic_when_present() {

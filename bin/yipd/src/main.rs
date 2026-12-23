@@ -1346,11 +1346,17 @@ fn client_subcommand(
 
 /// A daemon's `Ack` as a green tick and its message; any other reply
 /// prints nothing.
+/// An `Ack` on `out`; an `Err` is the command's error (non-zero exit), not
+/// silence: a refused `peer set-transport` used to print nothing and exit 0.
 fn print_ack(resp: &control::ControlResponse, out: &mut dyn std::io::Write) -> std::io::Result<()> {
-    if let control::ControlResponse::Ack { message, .. } = resp {
-        writeln!(out, "\x1b[1;32m✓\x1b[0m {message}")?;
+    match resp {
+        control::ControlResponse::Ack { message, .. } => {
+            writeln!(out, "\x1b[1;32m✓\x1b[0m {message}")?;
+            Ok(())
+        }
+        control::ControlResponse::Err { error, .. } => Err(std::io::Error::other(error.clone())),
+        _ => Ok(()),
     }
-    Ok(())
 }
 
 /// `yipd cert status`: the reply as JSON, as a table, or its error on `err`.
@@ -2224,9 +2230,10 @@ mod tests {
             }]
         );
         assert_eq!(r.out, TICK_DONE);
+        // A refusal is the command's error, not a silent success.
         let r = cli_at("peer", &["rm", PK], Some(DAEMON_ERR));
-        r.result.as_ref().unwrap();
-        assert_eq!((r.out.as_str(), r.err.as_str()), ("", ""));
+        assert_eq!(r.err_text(), "no such peer");
+        assert_eq!(r.out, "");
         let r = cli_at("peer", &["rm", PK], None);
         assert_eq!(r.err_text(), "cannot connect");
     }
@@ -2248,7 +2255,7 @@ mod tests {
             &["set-transport", PK, "tls", "sni=example.org"],
             Some(DAEMON_ERR),
         );
-        r.result.as_ref().unwrap();
+        assert_eq!(r.err_text(), "no such peer");
         assert_eq!(
             r.cmds(),
             [control::ControlCmd::SetTransport {

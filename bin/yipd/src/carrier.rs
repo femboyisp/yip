@@ -1,0 +1,1238 @@
+//! Per-peer transports (#565): the QUIC and TLS costumes, hosted by the
+//! raw-UDP poll driver for the peers that use them.
+//!
+//! `transport=quic|tls` used to pick one whole-daemon loop (`quic::run_quic`
+//! or `tls::run_tls`). [`Carriers`] instead lives in [`PeerManager`] on the
+//! single-shard poll driver (`yip_io::poll::run_poll`), next to the raw path,
+//! and carries only the peers whose transport is QUIC or TLS. The inner
+//! protocol is unchanged either way: every datagram a carrier delivers goes
+//! to `PeerManager::on_udp` attributed to the peer's endpoint, exactly as the
+//! whole-daemon loops did, and the inner Noise handshake authenticates it.
+//!
+//! - **Egress.** Datagrams `PeerManager` addresses to a costume peer's
+//!   endpoint are taken out of the poll driver's egress batch
+//!   ([`Carriers::take_egress`]) and given to that peer's QUIC connection
+//!   (whose packets go back into the batch, for the same UDP socket) or TLS
+//!   stream. Everything else (raw peers, relays, the rendezvous) goes out raw.
+//! - **Ingress.** A UDP datagram goes to quinn when it comes from an address
+//!   we hold a QUIC connection to and quinn routes it to that connection, or
+//!   when it is a QUIC v1 Initial and some peer uses QUIC
+//!   ([`Carriers::ingest_udp`]). Anything else is a raw yip datagram. TLS
+//!   connections are accepted while the listener runs and matched to a TLS
+//!   peer by IP.
+//! - **Probing.** quinn accepts connections only while some peer uses QUIC,
+//!   and the TCP listener is bound only when a peer first uses TLS, so a node
+//!   whose peers are all on UDP answers neither.
+//! - **Roles.** As in the whole-daemon loops, the smaller static key dials and
+//!   the larger accepts, so both ends of a pair must use the same transport.
+//! - **TLS writes never block the loop.** Each stream has a capped write
+//!   buffer; a frame that does not fit is dropped whole, like a lost UDP
+//!   datagram.
+//!
+//! [`PeerManager`]: crate::peer_manager::PeerManager
+
+use std::collections::HashMap;
+use std::io;
+use std::net::{SocketAddr, TcpListener};
+use std::os::fd::{AsRawFd, RawFd};
+use std::time::Instant;
+
+use boring::ssl::{ErrorCode, SslAcceptor};
+use bytes::BytesMut;
+use yip_io::epoll::Epoll;
+use yip_io::poll::EgressDatagram;
+
+use crate::config::TransportMode;
+use crate::quic::{self, ConnRole, OutPacket, QuicEndpoint, QuicSendError};
+use crate::tls::{self, FrameReader, PeerConn, Role};
+
+/// Nested-epoll token of the TLS listener.
+const TOKEN_LISTENER: u64 = 1;
+/// First nested-epoll token of a TLS stream; each slot gets its own, never
+/// reused, so a stale readiness can't reach a new slot.
+const TOKEN_SLOT_BASE: u64 = 100;
+/// TLS connections accepted but not through their TLS handshake, at most.
+/// Past it a new connection is closed at once; peers' streams are untouched.
+pub(crate) const TLS_HALF_OPEN_MAX: usize = 16;
+/// Of those, from one source IP.
+pub(crate) const TLS_HALF_OPEN_PER_IP: usize = 2;
+/// TLS plaintext read from one stream per poll, at most; the rest is read on
+/// the next poll, so one fast sender neither holds the loop nor grows the
+/// frame buffer past this plus one partial frame.
+pub(crate) const TLS_READ_BUDGET: usize = 256 * 1024;
+/// The most bytes a TLS stream buffers for writing before frames are dropped.
+pub(crate) const TLS_WBUF_CAP: usize = 256 * 1024;
+/// Minimum spacing between QUIC dials to a peer whose connection is missing.
+const QUIC_REDIAL_MS: u128 = 1_000;
+
+/// The FEC symbol size a QUIC peer's sessions use, pinned for their life:
+/// what `quic::run_quic` pins at the fixed QUIC MTU (1120).
+pub(crate) const QUIC_PEER_SYMBOL_SIZE: u16 = quic::QUIC_SYMBOL_CAP;
+
+/// Whether `dg` is a QUIC version 1 Initial: long header, type Initial,
+/// version 1, padded to the 1200 bytes RFC 9000 requires of a client's first
+/// datagram. A raw yip datagram starts with a packet type below 16, so it can
+/// never look like one.
+pub(crate) fn looks_like_quic_initial(dg: &[u8]) -> bool {
+    dg.len() >= 1200 && dg[0] & 0xf0 == 0xc0 && dg[1..5] == [0, 0, 0, 1]
+}
+
+/// A costume peer, by its endpoint.
+#[derive(Debug, Clone, Copy)]
+struct Route {
+    pubkey: [u8; 32],
+    kind: TransportMode,
+}
+
+/// A QUIC peer we dial (we have the smaller key).
+struct QuicDial {
+    addr: SocketAddr,
+    last_attempt: Option<Instant>,
+}
+
+/// One TLS peer's stream.
+struct TlsSlot {
+    pubkey: [u8; 32],
+    addr: SocketAddr,
+    role: Role,
+    conn: PeerConn,
+    /// Framed datagrams not yet taken by `ssl_write`.
+    wbuf: Vec<u8>,
+}
+
+/// An accepted TLS connection still in its TLS handshake. It holds no peer
+/// slot: only a finished handshake replaces a peer's stream, so connecting
+/// and saying nothing (or little) costs the node one bounded entry for
+/// [`tls::HANDSHAKE_TIMEOUT`] and never touches a live stream.
+struct HalfOpen {
+    stream: boring::ssl::SslStream<std::net::TcpStream>,
+    from: SocketAddr,
+    start: Instant,
+}
+
+/// A yip datagram a carrier received, for `PeerManager::on_udp`.
+pub(crate) struct Inbound {
+    /// The peer's endpoint: the source `PeerManager` demuxes by.
+    pub(crate) src: SocketAddr,
+    pub(crate) bytes: Vec<u8>,
+    pub(crate) via: TransportMode,
+}
+
+/// The QUIC and TLS carriers of one node (see the module docs).
+pub(crate) struct Carriers {
+    local_pub: [u8; 32],
+    /// The bound data-plane address; the TLS listener takes the same port.
+    listen: SocketAddr,
+    tls_sni: String,
+    routes: HashMap<SocketAddr, Route>,
+    by_peer: HashMap<[u8; 32], SocketAddr>,
+    quic: QuicEndpoint,
+    quic_dials: HashMap<[u8; 32], QuicDial>,
+    /// Watches the TLS listener and streams; `run_poll` watches this.
+    poller: Epoll,
+    listener: Option<TcpListener>,
+    acceptor: Option<SslAcceptor>,
+    slots: HashMap<u64, TlsSlot>,
+    half_open: HashMap<u64, HalfOpen>,
+    /// Streams whose read budget ran out with data left (in the socket or
+    /// inside the TLS layer, which epoll can't see): read on the next poll.
+    reread: Vec<u64>,
+    next_token: u64,
+    inbound: Vec<Inbound>,
+    /// Fate tags for QUIC packets that wrap no yip datagram (ACKs, handshake).
+    fate: u16,
+    scratch: Vec<EgressDatagram>,
+    pkts: Vec<OutPacket>,
+    tokens: Vec<u64>,
+    read_buf: Vec<u8>,
+    /// Costume egress dropped: no live connection, or a full write buffer.
+    pub(crate) dropped: u64,
+}
+
+impl Carriers {
+    /// Carriers for a node with static key `local_pub`, bound at `listen`,
+    /// presenting `tls_sni` from its TLS server.
+    pub(crate) fn new(local_pub: [u8; 32], listen: SocketAddr, tls_sni: &str) -> io::Result<Self> {
+        Ok(Self {
+            local_pub,
+            listen,
+            tls_sni: tls_sni.to_owned(),
+            routes: HashMap::new(),
+            by_peer: HashMap::new(),
+            quic: QuicEndpoint::new_dial_only(),
+            quic_dials: HashMap::new(),
+            poller: Epoll::create()?,
+            listener: None,
+            acceptor: None,
+            slots: HashMap::new(),
+            half_open: HashMap::new(),
+            reread: Vec::new(),
+            next_token: TOKEN_SLOT_BASE,
+            inbound: Vec::new(),
+            fate: 0x8000,
+            scratch: Vec::new(),
+            pkts: Vec::new(),
+            tokens: Vec::new(),
+            read_buf: vec![0u8; tls::TLS_FRAME_MAX],
+            dropped: 0,
+        })
+    }
+
+    /// The fd `run_poll` watches (`Dispatch::aux_fd`).
+    pub(crate) fn aux_fd(&self) -> RawFd {
+        self.poller.as_raw_fd()
+    }
+
+    /// Whether any costume peer or connection exists. When not, the poll
+    /// driver's raw path runs exactly as without carriers.
+    pub(crate) fn engaged(&self) -> bool {
+        !self.routes.is_empty() || self.quic.conn_count() > 0 || !self.slots.is_empty()
+    }
+
+    /// The transport egress to `dst` takes, if it is a costume peer's.
+    pub(crate) fn kind_to(&self, dst: SocketAddr) -> Option<TransportMode> {
+        self.routes.get(&dst).map(|r| r.kind)
+    }
+
+    /// Whether the TLS listener is bound.
+    pub(crate) fn tls_listening(&self) -> bool {
+        self.listener.is_some()
+    }
+
+    /// Whether quinn accepts new connections.
+    pub(crate) fn quic_accepting(&self) -> bool {
+        self.quic.accepting()
+    }
+
+    /// Bind the TLS listener on the data-plane port, if it is not bound yet.
+    /// The exact port, no fallback: peers dial the endpoint they have.
+    pub(crate) fn ensure_tls_listener(&mut self) -> Result<(), String> {
+        if self.listener.is_some() {
+            return Ok(());
+        }
+        let listener = TcpListener::bind(self.listen)
+            .map_err(|e| format!("transport=tls: cannot listen on TCP {}: {e}", self.listen))?;
+        // Non-blocking: `accept_tls` takes connections until WouldBlock, on
+        // the poll loop's thread.
+        listener
+            .set_nonblocking(true)
+            .map_err(|e| format!("transport=tls: cannot make the listener non-blocking: {e}"))?;
+        let acceptor = tls::build_server_acceptor(&self.tls_sni)
+            .map_err(|e| format!("transport=tls: cannot build the TLS server: {e}"))?;
+        self.poller
+            .add(listener.as_raw_fd(), TOKEN_LISTENER)
+            .map_err(|e| format!("transport=tls: cannot watch the listener: {e}"))?;
+        self.listener = Some(listener);
+        self.acceptor = Some(acceptor);
+        Ok(())
+    }
+
+    /// Carry peer `pubkey`, at `endpoint`, over `kind` from now on. Its old
+    /// carrier, if any, is torn down: the QUIC connection closed, or the TLS
+    /// stream dropped. `kind` UDP (or no endpoint) leaves the peer to the
+    /// raw path.
+    pub(crate) fn set_route(
+        &mut self,
+        pubkey: [u8; 32],
+        endpoint: Option<SocketAddr>,
+        kind: TransportMode,
+        now: Instant,
+    ) {
+        if let Some(old_addr) = self.by_peer.remove(&pubkey) {
+            if let Some(old) = self.routes.remove(&old_addr) {
+                match old.kind {
+                    TransportMode::Quic => {
+                        self.quic.close_to(old_addr, now);
+                        self.quic_dials.remove(&pubkey);
+                    }
+                    TransportMode::Tls => self.remove_slot(&pubkey),
+                    TransportMode::RawUdp => {}
+                }
+            }
+        }
+        if let (true, Some(ep)) = (kind.is_costume(), endpoint) {
+            self.routes.insert(ep, Route { pubkey, kind });
+            self.by_peer.insert(pubkey, ep);
+            match kind {
+                TransportMode::Quic => {
+                    if quic::connection_role(&self.local_pub, &pubkey) == ConnRole::Client {
+                        self.quic_dials.insert(
+                            pubkey,
+                            QuicDial {
+                                addr: ep,
+                                last_attempt: None,
+                            },
+                        );
+                    }
+                }
+                TransportMode::Tls => {
+                    let role =
+                        tls::connection_role(&self.local_pub, &pubkey).unwrap_or(Role::Server);
+                    let token = self.next_token;
+                    self.next_token += 1;
+                    self.slots.insert(
+                        token,
+                        TlsSlot {
+                            pubkey,
+                            addr: ep,
+                            role,
+                            conn: PeerConn::new_disconnected(now),
+                            wbuf: Vec::new(),
+                        },
+                    );
+                }
+                TransportMode::RawUdp => {}
+            }
+        }
+        let any_quic = self.routes.values().any(|r| r.kind == TransportMode::Quic);
+        if any_quic != self.quic.accepting() {
+            self.quic.set_accepting(any_quic);
+        }
+    }
+
+    /// Give quinn a UDP datagram from `src` if it may be QUIC; `true` if
+    /// quinn took it, `false` if it is a raw yip datagram. QUIC packets quinn
+    /// sends in reply are appended to `out`; received yip datagrams wait in
+    /// [`Carriers::take_inbound`].
+    pub(crate) fn ingest_udp(
+        &mut self,
+        now: Instant,
+        src: SocketAddr,
+        dg: &[u8],
+        out: &mut Vec<EgressDatagram>,
+    ) -> bool {
+        let known = self.quic.any_conn_to(src);
+        if !known && !(self.quic.accepting() && looks_like_quic_initial(dg)) {
+            return false;
+        }
+        // A raw datagram from a QUIC peer's address (it moved to UDP) is not
+        // routed to any connection; it goes to the raw path, unanswered.
+        let took = self
+            .quic
+            .handle(now, src, BytesMut::from(dg), &mut self.pkts, false);
+        if took {
+            self.drive_quic(now, out);
+        }
+        took
+    }
+
+    /// Received yip datagrams, oldest first.
+    pub(crate) fn take_inbound(&mut self, into: &mut Vec<Inbound>) {
+        into.append(&mut self.inbound);
+    }
+
+    /// Move the datagrams in `out[start..]` addressed to costume peers onto
+    /// their carriers. QUIC packets join `out`; TLS frames are queued on
+    /// their streams and written.
+    pub(crate) fn take_egress(
+        &mut self,
+        now: Instant,
+        out: &mut Vec<EgressDatagram>,
+        start: usize,
+    ) {
+        if self.routes.is_empty() || start >= out.len() {
+            return;
+        }
+        if !out[start..]
+            .iter()
+            .any(|d| self.routes.contains_key(&d.dst))
+        {
+            return;
+        }
+        let mut scratch = std::mem::take(&mut self.scratch);
+        scratch.extend(out.drain(start..));
+        let mut wrote_tls = false;
+        for d in scratch.drain(..) {
+            let Some(route) = self.routes.get(&d.dst).copied() else {
+                out.push(d);
+                continue;
+            };
+            match route.kind {
+                TransportMode::Quic => {
+                    match self
+                        .quic
+                        .send_yip_datagram(d.dst, &d.bytes, now, &mut self.pkts)
+                    {
+                        Ok(()) => {}
+                        Err(QuicSendError::NoConnection) => self.dropped += 1,
+                        Err(QuicSendError::Datagram(cause)) => {
+                            self.dropped += 1;
+                            eprintln!(
+                                "carrier: QUIC refused a {}-byte datagram ({cause}); dropped",
+                                d.bytes.len()
+                            );
+                        }
+                    }
+                    for p in self.pkts.drain(..) {
+                        out.push(EgressDatagram {
+                            fate: d.fate,
+                            dst: p.dst,
+                            bytes: p.bytes,
+                            df_clear: false,
+                        });
+                    }
+                }
+                TransportMode::Tls => {
+                    if self.queue_tls(&route.pubkey, &d.bytes) {
+                        wrote_tls = true;
+                    } else {
+                        self.dropped += 1;
+                    }
+                }
+                TransportMode::RawUdp => out.push(d),
+            }
+        }
+        self.scratch = scratch;
+        if wrote_tls {
+            self.flush_tls(now);
+        }
+    }
+
+    /// Timers, dials, accepts and reads: called from the poll driver's tick
+    /// and whenever [`Carriers::aux_fd`] is readable.
+    pub(crate) fn poll(&mut self, now: Instant, out: &mut Vec<EgressDatagram>) {
+        for d in self.quic_dials.values_mut() {
+            if self.quic.has_conn_to(d.addr) {
+                continue;
+            }
+            let due = d
+                .last_attempt
+                .is_none_or(|t| now.duration_since(t).as_millis() >= QUIC_REDIAL_MS);
+            if due {
+                d.last_attempt = Some(now);
+                if let Err(e) = self.quic.connect(now, d.addr) {
+                    eprintln!("carrier: QUIC connect to {} failed: {e:?}", d.addr);
+                }
+            }
+        }
+        self.drive_quic(now, out);
+        self.poll_tls(now);
+    }
+
+    /// How soon quinn needs [`Carriers::poll`], in ms (at most 10), if any
+    /// QUIC connection exists.
+    pub(crate) fn next_timeout_ms(&mut self, now: Instant) -> Option<u64> {
+        if self.quic.conn_count() == 0 {
+            return None;
+        }
+        u64::try_from(self.quic.next_timeout_ms(now)).ok()
+    }
+
+    /// Whether the costume peer `pubkey`'s carrier is up: a 1-RTT QUIC
+    /// connection or a TLS stream past its handshake.
+    pub(crate) fn is_up(&self, pubkey: &[u8; 32]) -> bool {
+        let Some(&addr) = self.by_peer.get(pubkey) else {
+            return false;
+        };
+        match self.routes.get(&addr).map(|r| r.kind) {
+            Some(TransportMode::Quic) => self.quic.is_up_to(addr),
+            Some(TransportMode::Tls) => self
+                .slots
+                .values()
+                .any(|s| s.pubkey == *pubkey && s.conn.is_connected()),
+            _ => false,
+        }
+    }
+
+    fn next_fate(&mut self) -> u16 {
+        self.fate = self.fate.wrapping_add(1) | 0x8000;
+        self.fate
+    }
+
+    fn drive_quic(&mut self, now: Instant, out: &mut Vec<EgressDatagram>) {
+        if self.quic.conn_count() == 0 {
+            return;
+        }
+        let mut recv = Vec::new();
+        let mut newly_up = Vec::new();
+        self.quic
+            .drive(now, &mut self.pkts, &mut recv, &mut newly_up);
+        for (src, bytes) in recv {
+            self.inbound.push(Inbound {
+                src,
+                bytes: bytes.to_vec(),
+                via: TransportMode::Quic,
+            });
+        }
+        let pkts = std::mem::take(&mut self.pkts);
+        for p in pkts {
+            let fate = self.next_fate();
+            out.push(EgressDatagram {
+                fate,
+                dst: p.dst,
+                bytes: p.bytes,
+                df_clear: false,
+            });
+        }
+    }
+
+    fn slot_token(&self, pubkey: &[u8; 32]) -> Option<u64> {
+        self.slots
+            .iter()
+            .find(|(_, s)| s.pubkey == *pubkey)
+            .map(|(&t, _)| t)
+    }
+
+    fn remove_slot(&mut self, pubkey: &[u8; 32]) {
+        if let Some(token) = self.slot_token(pubkey) {
+            if let Some(slot) = self.slots.remove(&token) {
+                if let Some(fd) = slot.conn.raw_fd() {
+                    let _ = self.poller.remove(fd);
+                }
+            }
+        }
+    }
+
+    /// Queue one framed datagram on `pubkey`'s TLS stream; `false` if the
+    /// stream is not up or its buffer is full (the datagram is dropped).
+    fn queue_tls(&mut self, pubkey: &[u8; 32], dg: &[u8]) -> bool {
+        let Some(token) = self.slot_token(pubkey) else {
+            return false;
+        };
+        let slot = self.slots.get_mut(&token).expect("token just found");
+        if !slot.conn.is_connected() || slot.wbuf.len() + 2 + dg.len() > TLS_WBUF_CAP {
+            return false;
+        }
+        tls::frame_datagram(dg, &mut slot.wbuf).is_ok()
+    }
+
+    /// Drop slot `token`'s stream; a dialer redials after its backoff.
+    fn teardown(&mut self, token: u64, now: Instant) {
+        let Some(slot) = self.slots.get_mut(&token) else {
+            return;
+        };
+        if let Some(fd) = slot.conn.raw_fd() {
+            let _ = self.poller.remove(fd);
+        }
+        slot.wbuf.clear();
+        if slot.role == Role::Client {
+            slot.conn.record_failure(now);
+        } else {
+            slot.conn = PeerConn::new_disconnected(now);
+        }
+    }
+
+    /// Write what the TLS streams have buffered, as far as they take it.
+    fn flush_tls(&mut self, now: Instant) {
+        let mut failed = Vec::new();
+        for (&token, slot) in &mut self.slots {
+            if slot.wbuf.is_empty() {
+                continue;
+            }
+            let PeerConn::Connected { stream, .. } = &mut slot.conn else {
+                continue;
+            };
+            let mut written = 0;
+            while written < slot.wbuf.len() {
+                match stream.ssl_write(&slot.wbuf[written..]) {
+                    Ok(0) => {
+                        failed.push(token);
+                        break;
+                    }
+                    Ok(n) => written += n,
+                    Err(e) if matches!(e.code(), ErrorCode::WANT_READ | ErrorCode::WANT_WRITE) => {
+                        break;
+                    }
+                    Err(e) => {
+                        eprintln!("carrier: TLS write to {} failed: {e}", slot.addr);
+                        failed.push(token);
+                        break;
+                    }
+                }
+            }
+            slot.wbuf.drain(..written);
+        }
+        for token in failed {
+            self.teardown(token, now);
+        }
+    }
+
+    fn poll_tls(&mut self, now: Instant) {
+        if self.slots.is_empty() && self.listener.is_none() {
+            return;
+        }
+        // Dial the TLS peers we are the client of.
+        let mut dial = Vec::new();
+        for (&token, slot) in &self.slots {
+            if slot.role == Role::Client && slot.conn.should_dial(now) {
+                dial.push(token);
+            }
+        }
+        for token in dial {
+            self.dial_tls(token, now);
+        }
+        // Accepts and reads.
+        let mut tokens = std::mem::take(&mut self.tokens);
+        tokens.clear();
+        if let Err(e) = self.poller.wait_tokens(0, &mut tokens) {
+            eprintln!("carrier: TLS poll failed: {e}");
+        }
+        tokens.append(&mut self.reread);
+        tokens.sort_unstable();
+        tokens.dedup();
+        for &token in &tokens {
+            if token == TOKEN_LISTENER {
+                self.accept_tls(now);
+            } else if self.half_open.contains_key(&token) {
+                self.drive_half_open(token, now);
+            } else {
+                self.read_tls(token, now);
+            }
+        }
+        self.tokens = tokens;
+        // Half-open connections past their deadline.
+        let expired: Vec<u64> = self
+            .half_open
+            .iter()
+            .filter(|(_, h)| now.saturating_duration_since(h.start) >= tls::HANDSHAKE_TIMEOUT)
+            .map(|(&t, _)| t)
+            .collect();
+        for token in expired {
+            if let Some(h) = self.half_open.remove(&token) {
+                eprintln!("carrier: TLS handshake from {} timed out", h.from);
+                let _ = self.poller.remove(h.stream.get_ref().as_raw_fd());
+            }
+        }
+        // Handshakes in flight, and their deadline.
+        let pending: Vec<u64> = self
+            .slots
+            .iter()
+            .filter(|(_, s)| s.conn.is_connecting())
+            .map(|(&t, _)| t)
+            .collect();
+        for token in pending {
+            let slot = self.slots.get_mut(&token).expect("token listed");
+            if slot.conn.is_handshake_timeout(now) {
+                eprintln!("carrier: TLS handshake with {} timed out", slot.addr);
+                self.teardown(token, now);
+                continue;
+            }
+            if let Err(e) = slot.conn.drive_handshake(now, false) {
+                eprintln!("carrier: TLS handshake with {} failed: {e}", slot.addr);
+                self.teardown(token, now);
+            }
+        }
+        self.flush_tls(now);
+    }
+
+    fn dial_tls(&mut self, token: u64, now: Instant) {
+        let slot = self.slots.get_mut(&token).expect("token listed");
+        let stream = match tls::try_connect(slot.addr, &self.tls_sni) {
+            Ok(s) => s,
+            Err(e) => {
+                eprintln!("carrier: TLS connect to {} failed: {e}", slot.addr);
+                slot.conn.record_failure(now);
+                return;
+            }
+        };
+        if let Err(e) = self.poller.add(stream.get_ref().as_raw_fd(), token) {
+            eprintln!("carrier: cannot watch the TLS stream to {}: {e}", slot.addr);
+            slot.conn.record_failure(now);
+            return;
+        }
+        slot.conn = PeerConn::Connecting { stream, start: now };
+        if let Err(e) = slot.conn.drive_handshake(now, false) {
+            eprintln!("carrier: TLS handshake with {} failed: {e}", slot.addr);
+            self.teardown(token, now);
+        }
+    }
+
+    /// Take every pending connection. One from an address that is no TLS
+    /// peer's, or past [`TLS_HALF_OPEN_MAX`] / [`TLS_HALF_OPEN_PER_IP`], is
+    /// closed at once. The rest wait in `half_open` for their TLS handshake.
+    fn accept_tls(&mut self, now: Instant) {
+        loop {
+            let Some(listener) = self.listener.as_ref() else {
+                return;
+            };
+            let (tcp, from) = match listener.accept() {
+                Ok(a) => a,
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => return,
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Err(e) => {
+                    eprintln!("carrier: TLS accept failed: {e}");
+                    return;
+                }
+            };
+            // A TLS peer we accept from (it has the smaller key), by IP.
+            if !self
+                .slots
+                .values()
+                .any(|s| s.role == Role::Server && s.addr.ip() == from.ip())
+            {
+                eprintln!("carrier: TLS connection from {from} matches no TLS peer; closed");
+                continue;
+            }
+            let from_ip = self
+                .half_open
+                .values()
+                .filter(|h| h.from.ip() == from.ip())
+                .count();
+            if self.half_open.len() >= TLS_HALF_OPEN_MAX || from_ip >= TLS_HALF_OPEN_PER_IP {
+                eprintln!("carrier: too many TLS handshakes pending; closed the one from {from}");
+                continue;
+            }
+            // An accepted socket does not inherit O_NONBLOCK from its
+            // listener: blocking, the TLS handshake would stall the loop.
+            if let Err(e) = tcp.set_nonblocking(true) {
+                eprintln!("carrier: TLS connection from {from}: cannot make it non-blocking: {e}");
+                continue;
+            }
+            let _ = tcp.set_nodelay(true);
+            let acceptor = self.acceptor.as_ref().expect("bound with its listener");
+            let stream = match tls::try_accept(acceptor, tcp) {
+                Ok(s) => s,
+                Err(e) => {
+                    eprintln!("carrier: TLS accept from {from} failed: {e}");
+                    continue;
+                }
+            };
+            let token = self.next_token;
+            self.next_token += 1;
+            if let Err(e) = self.poller.add(stream.get_ref().as_raw_fd(), token) {
+                eprintln!("carrier: cannot watch the TLS stream from {from}: {e}");
+                continue;
+            }
+            self.half_open.insert(
+                token,
+                HalfOpen {
+                    stream,
+                    from,
+                    start: now,
+                },
+            );
+            self.drive_half_open(token, now);
+        }
+    }
+
+    /// Advance a half-open connection's TLS handshake. Once it is through,
+    /// it becomes the stream of the TLS peer at its IP (one whose stream is
+    /// down first), replacing that peer's old stream: a peer that dials
+    /// again has lost its old one.
+    fn drive_half_open(&mut self, token: u64, now: Instant) {
+        let Some(h) = self.half_open.get_mut(&token) else {
+            return;
+        };
+        match h.stream.do_handshake() {
+            Ok(()) => {}
+            Err(e) if matches!(e.code(), ErrorCode::WANT_READ | ErrorCode::WANT_WRITE) => return,
+            Err(e) => {
+                eprintln!("carrier: TLS handshake from {} failed: {e}", h.from);
+                let h = self.half_open.remove(&token).expect("present");
+                let _ = self.poller.remove(h.stream.get_ref().as_raw_fd());
+                return;
+            }
+        }
+        let h = self.half_open.remove(&token).expect("present");
+        let candidates: Vec<u64> = self
+            .slots
+            .iter()
+            .filter(|(_, s)| s.role == Role::Server && s.addr.ip() == h.from.ip())
+            .map(|(&t, _)| t)
+            .collect();
+        let Some(slot_token) = candidates
+            .iter()
+            .copied()
+            .find(|t| !self.slots[t].conn.is_connected())
+            .or_else(|| candidates.first().copied())
+        else {
+            // Its peer left TLS meanwhile.
+            let _ = self.poller.remove(h.stream.get_ref().as_raw_fd());
+            return;
+        };
+        // Re-register the fd under the slot's own token.
+        let fd = h.stream.get_ref().as_raw_fd();
+        let _ = self.poller.remove(fd);
+        if !self.slots[&slot_token].conn.is_disconnected() {
+            self.teardown(slot_token, now);
+        }
+        if let Err(e) = self.poller.add(fd, slot_token) {
+            eprintln!("carrier: cannot watch the TLS stream from {}: {e}", h.from);
+            return;
+        }
+        let slot = self.slots.get_mut(&slot_token).expect("token listed");
+        slot.conn = PeerConn::Connected {
+            stream: h.stream,
+            reader: FrameReader::default(),
+            start: now,
+            inner_confirmed: false,
+            was_established: false,
+        };
+        // Data may already be waiting behind the handshake.
+        self.reread.push(slot_token);
+    }
+
+    fn read_tls(&mut self, token: u64, now: Instant) {
+        let Some(slot) = self.slots.get_mut(&token) else {
+            return;
+        };
+        if slot.conn.is_connecting() {
+            if let Err(e) = slot.conn.drive_handshake(now, false) {
+                eprintln!("carrier: TLS handshake with {} failed: {e}", slot.addr);
+                self.teardown(token, now);
+                return;
+            }
+        }
+        let addr = slot.addr;
+        let PeerConn::Connected { stream, reader, .. } = &mut slot.conn else {
+            return;
+        };
+        // Read at most TLS_READ_BUDGET, taking frames out as they complete.
+        let mut broken = None;
+        let mut taken = 0;
+        while taken < TLS_READ_BUDGET && broken.is_none() {
+            let n = match stream.ssl_read(&mut self.read_buf) {
+                Ok(0) => break,
+                Ok(n) => n,
+                Err(e) => match e.code() {
+                    ErrorCode::WANT_READ | ErrorCode::WANT_WRITE => break,
+                    ErrorCode::ZERO_RETURN => {
+                        broken = Some(io::Error::new(
+                            io::ErrorKind::UnexpectedEof,
+                            "peer sent close_notify",
+                        ));
+                        break;
+                    }
+                    _ => {
+                        broken = Some(io::Error::other(e.to_string()));
+                        break;
+                    }
+                },
+            };
+            taken += n;
+            reader.push(&self.read_buf[..n]);
+            loop {
+                match FrameReader::next(reader) {
+                    Ok(Some(bytes)) => self.inbound.push(Inbound {
+                        src: addr,
+                        bytes,
+                        via: TransportMode::Tls,
+                    }),
+                    Ok(None) => break,
+                    Err(e) => {
+                        broken = Some(e);
+                        break;
+                    }
+                }
+            }
+        }
+        if broken.is_none() && taken >= TLS_READ_BUDGET {
+            self.reread.push(token);
+        }
+        if let Some(e) = broken {
+            eprintln!("carrier: TLS stream with {addr} closed: {e}");
+            self.teardown(token, now);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn pk(b: u8) -> [u8; 32] {
+        [b; 32]
+    }
+
+    fn carriers(local: u8) -> Carriers {
+        Carriers::new(pk(local), "127.0.0.1:0".parse().unwrap(), "www.apple.com").unwrap()
+    }
+
+    fn dg(dst: SocketAddr, byte: u8) -> EgressDatagram {
+        EgressDatagram {
+            fate: 7,
+            dst,
+            bytes: vec![byte; 100],
+            df_clear: false,
+        }
+    }
+
+    #[test]
+    fn a_quic_initial_is_told_apart_from_raw_yip() {
+        let mut initial = vec![0u8; 1200];
+        initial[0] = 0xc3;
+        initial[1..5].copy_from_slice(&[0, 0, 0, 1]);
+        assert!(looks_like_quic_initial(&initial));
+        // Too short to be a client's first datagram.
+        assert!(!looks_like_quic_initial(&initial[..1199]));
+        // Another version, or a Handshake packet, is not an Initial.
+        let mut v2 = initial.clone();
+        v2[4] = 2;
+        assert!(!looks_like_quic_initial(&v2));
+        let mut hs = initial.clone();
+        hs[0] = 0xe3;
+        assert!(!looks_like_quic_initial(&hs));
+        // Every raw yip packet type, however long.
+        for t in 0u8..16 {
+            let mut raw = vec![0u8; 1400];
+            raw[0] = t;
+            raw[1..5].copy_from_slice(&[0, 0, 0, 1]);
+            assert!(!looks_like_quic_initial(&raw), "type {t}");
+        }
+    }
+
+    #[test]
+    fn an_all_udp_node_carries_nothing_and_answers_no_quic() {
+        let mut c = carriers(1);
+        assert!(!c.engaged());
+        assert!(!c.quic_accepting());
+        assert!(!c.tls_listening());
+        let mut initial = vec![0u8; 1200];
+        initial[0] = 0xc3;
+        initial[1..5].copy_from_slice(&[0, 0, 0, 1]);
+        let mut out = Vec::new();
+        let src: SocketAddr = "192.0.2.9:443".parse().unwrap();
+        assert!(!c.ingest_udp(Instant::now(), src, &initial, &mut out));
+        assert!(out.is_empty());
+        // Egress is left alone.
+        let mut out = vec![dg(src, 1), dg(src, 2)];
+        c.take_egress(Instant::now(), &mut out, 0);
+        assert_eq!(out.len(), 2);
+    }
+
+    #[test]
+    fn quic_accepts_only_while_a_peer_uses_quic() {
+        let mut c = carriers(9);
+        let ep: SocketAddr = "192.0.2.1:443".parse().unwrap();
+        let now = Instant::now();
+        c.set_route(pk(1), Some(ep), TransportMode::Quic, now);
+        assert!(c.quic_accepting());
+        assert_eq!(c.kind_to(ep), Some(TransportMode::Quic));
+        c.set_route(pk(1), Some(ep), TransportMode::RawUdp, now);
+        assert!(!c.quic_accepting());
+        assert_eq!(c.kind_to(ep), None);
+    }
+
+    #[test]
+    fn egress_to_a_costume_peer_never_leaves_raw() {
+        let mut c = carriers(9);
+        let now = Instant::now();
+        let quic_ep: SocketAddr = "192.0.2.1:443".parse().unwrap();
+        let tls_ep: SocketAddr = "192.0.2.2:443".parse().unwrap();
+        let raw_ep: SocketAddr = "192.0.2.3:443".parse().unwrap();
+        c.set_route(pk(1), Some(quic_ep), TransportMode::Quic, now);
+        c.set_route(pk(2), Some(tls_ep), TransportMode::Tls, now);
+        // Neither carrier is up yet: the costume datagrams are dropped, the
+        // raw one goes out, and nothing raw goes to a costume endpoint.
+        let mut out = vec![dg(quic_ep, 1), dg(raw_ep, 2), dg(tls_ep, 3)];
+        c.take_egress(now, &mut out, 0);
+        assert!(out.iter().all(|d| d.dst != tls_ep));
+        assert!(out
+            .iter()
+            .filter(|d| d.dst == quic_ep)
+            .all(|d| d.bytes != vec![1u8; 100]));
+        assert_eq!(out.iter().filter(|d| d.dst == raw_ep).count(), 1);
+        assert_eq!(c.dropped, 2);
+    }
+
+    #[test]
+    fn only_datagrams_after_start_are_taken() {
+        let mut c = carriers(9);
+        let now = Instant::now();
+        let ep: SocketAddr = "192.0.2.2:443".parse().unwrap();
+        c.set_route(pk(2), Some(ep), TransportMode::Tls, now);
+        let mut out = vec![dg(ep, 1), dg(ep, 2)];
+        c.take_egress(now, &mut out, 1);
+        assert_eq!(
+            out.len(),
+            1,
+            "the datagram before `start` is not ours to take"
+        );
+    }
+
+    #[test]
+    fn moving_a_peer_off_tls_drops_its_stream() {
+        let mut c = carriers(9);
+        let now = Instant::now();
+        let ep: SocketAddr = "192.0.2.2:443".parse().unwrap();
+        c.set_route(pk(2), Some(ep), TransportMode::Tls, now);
+        assert_eq!(c.slots.len(), 1);
+        c.set_route(pk(2), Some(ep), TransportMode::Quic, now);
+        assert!(c.slots.is_empty());
+        assert_eq!(c.kind_to(ep), Some(TransportMode::Quic));
+    }
+
+    #[test]
+    fn the_smaller_key_dials_quic() {
+        let now = Instant::now();
+        let ep: SocketAddr = "192.0.2.1:443".parse().unwrap();
+        let mut small = carriers(1);
+        small.set_route(pk(9), Some(ep), TransportMode::Quic, now);
+        assert_eq!(small.quic_dials.len(), 1);
+        let mut large = carriers(9);
+        large.set_route(pk(1), Some(ep), TransportMode::Quic, now);
+        assert!(large.quic_dials.is_empty());
+    }
+
+    #[test]
+    fn the_tls_listener_takes_the_bound_port_or_says_why_not() {
+        let taken = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = taken.local_addr().unwrap();
+        let mut c = Carriers::new(pk(1), addr, "www.apple.com").unwrap();
+        let err = c.ensure_tls_listener().unwrap_err();
+        assert!(err.contains("cannot listen on TCP"), "{err}");
+        assert!(!c.tls_listening());
+        drop(taken);
+        c.ensure_tls_listener().unwrap();
+        assert!(c.tls_listening());
+        // Idempotent.
+        c.ensure_tls_listener().unwrap();
+    }
+
+    /// A loopback port free for TCP (the carrier's TLS listener takes it).
+    fn free_tcp() -> SocketAddr {
+        let probe = TcpListener::bind("127.0.0.1:0").unwrap();
+        probe.local_addr().unwrap()
+    }
+
+    /// A raw TCP client from `src_ip` that never speaks, with a read timeout
+    /// so a test can't wait on it for ever.
+    fn silent_client(src_ip: &str, to: SocketAddr) -> std::net::TcpStream {
+        let sock =
+            socket2::Socket::new(socket2::Domain::IPV4, socket2::Type::STREAM, None).unwrap();
+        let src: SocketAddr = format!("{src_ip}:0").parse().unwrap();
+        sock.bind(&src.into()).unwrap();
+        sock.connect(&to.into()).unwrap();
+        let tcp: std::net::TcpStream = sock.into();
+        tcp.set_read_timeout(Some(std::time::Duration::from_millis(500)))
+            .unwrap();
+        tcp
+    }
+
+    /// Whether the carrier closed `c`: EOF or a reset, not a timeout. Skips
+    /// the TLS server's bytes, if any.
+    fn closed_by_server(mut c: &std::net::TcpStream) -> bool {
+        use std::io::Read;
+        let mut buf = [0u8; 4096];
+        for _ in 0..16 {
+            match c.read(&mut buf) {
+                Ok(0) => return true,
+                Ok(_) => continue,
+                Err(e) if e.kind() == io::ErrorKind::ConnectionReset => return true,
+                Err(_) => return false,
+            }
+        }
+        false
+    }
+
+    /// A carrier that accepts TLS (local key pk(200)) from peers pk(1..=n)
+    /// at 127.0.0.(10+i), and its listener address.
+    fn tls_server(n: u8) -> (Carriers, SocketAddr) {
+        let addr = free_tcp();
+        let mut c = Carriers::new(pk(200), addr, "www.apple.com").unwrap();
+        for i in 1..=n {
+            let peer: SocketAddr = format!("127.0.0.{}:9", 10 + i).parse().unwrap();
+            c.set_route(pk(i), Some(peer), TransportMode::Tls, Instant::now());
+        }
+        c.ensure_tls_listener().unwrap();
+        (c, addr)
+    }
+
+    fn poll_n(c: &mut Carriers, now: Instant, n: usize) {
+        let mut out = Vec::new();
+        for _ in 0..n {
+            c.poll(now, &mut out);
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+    }
+
+    /// A client that connects and says nothing must not stall the loop (the
+    /// listener and every accepted socket are non-blocking; a blocking
+    /// accepted socket parked `poll` in the handshake's `read`), and is
+    /// closed at the handshake deadline. Bounded: the polls run on their own
+    /// thread and the test gives them 10 s.
+    #[test]
+    fn a_silent_tls_client_does_not_stall_the_loop_and_is_closed_at_the_deadline() {
+        let (mut c, addr) = tls_server(1);
+        let silent = silent_client("127.0.0.11", addr);
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let now = Instant::now();
+            poll_n(&mut c, now, 5);
+            let pending = c.half_open.len();
+            // Past the deadline it goes, and nothing is left of it.
+            poll_n(&mut c, now + tls::HANDSHAKE_TIMEOUT, 1);
+            let _ = tx.send((
+                pending,
+                c.half_open.len(),
+                c.slots.values().all(|s| !s.conn.is_connected()),
+            ));
+        });
+        let (pending, after, no_stream) = rx
+            .recv_timeout(std::time::Duration::from_secs(10))
+            .expect("poll blocked on a silent TLS client");
+        assert_eq!(pending, 1, "its handshake waits");
+        assert_eq!(after, 0, "closed at the deadline");
+        assert!(no_stream, "a half-open connection is no peer's stream");
+        assert!(closed_by_server(&silent));
+    }
+
+    #[test]
+    fn half_open_tls_connections_are_capped_per_ip_and_in_total() {
+        // Per IP: one peer's address, ten silent connections.
+        let (mut c, addr) = tls_server(1);
+        let clients: Vec<_> = (0..10).map(|_| silent_client("127.0.0.11", addr)).collect();
+        poll_n(&mut c, Instant::now(), 5);
+        assert_eq!(c.half_open.len(), TLS_HALF_OPEN_PER_IP);
+        let closed = clients.iter().filter(|cl| closed_by_server(cl)).count();
+        assert_eq!(
+            closed,
+            10 - TLS_HALF_OPEN_PER_IP,
+            "the rest are closed, not kept"
+        );
+
+        // In total: one connection from each of 20 peers' addresses.
+        let (mut c, addr) = tls_server(20);
+        let clients: Vec<_> = (1..=20u8)
+            .map(|i| silent_client(&format!("127.0.0.{}", 10 + i), addr))
+            .collect();
+        let start = Instant::now();
+        poll_n(&mut c, start, 5);
+        assert_eq!(c.half_open.len(), TLS_HALF_OPEN_MAX);
+
+        // From an address that is no TLS peer's: closed, never held. (Polled
+        // at `start`, so the half-open ones are not past their deadline.)
+        let stranger = silent_client("127.0.0.250", addr);
+        poll_n(&mut c, start, 3);
+        assert_eq!(c.half_open.len(), TLS_HALF_OPEN_MAX);
+        assert!(closed_by_server(&stranger));
+        let closed = clients.iter().filter(|cl| closed_by_server(cl)).count();
+        assert_eq!(closed, 20 - TLS_HALF_OPEN_MAX);
+    }
+
+    /// Carriers a (pk(1), dials) and b (pk(9), accepts) with a TLS stream
+    /// up between them over loopback, and b's address.
+    fn tls_pair() -> (Carriers, Carriers, SocketAddr, SocketAddr) {
+        let a_ep: SocketAddr = "127.0.0.1:9".parse().unwrap();
+        let b_ep = free_tcp();
+        let mut a = Carriers::new(pk(1), a_ep, "www.apple.com").unwrap();
+        let mut b = Carriers::new(pk(9), b_ep, "www.apple.com").unwrap();
+        let now = Instant::now();
+        a.set_route(pk(9), Some(b_ep), TransportMode::Tls, now);
+        b.set_route(pk(1), Some(a_ep), TransportMode::Tls, now);
+        b.ensure_tls_listener().unwrap();
+        let mut out = Vec::new();
+        for _ in 0..400 {
+            a.poll(Instant::now(), &mut out);
+            b.poll(Instant::now(), &mut out);
+            if a.is_up(&pk(9)) && b.is_up(&pk(1)) {
+                return (a, b, a_ep, b_ep);
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        panic!("no TLS stream between the carriers in 2 s");
+    }
+
+    fn crosses(a: &mut Carriers, b: &mut Carriers, b_ep: SocketAddr, byte: u8) -> bool {
+        let mut out = vec![dg(b_ep, byte)];
+        a.take_egress(Instant::now(), &mut out, 0);
+        let mut got = Vec::new();
+        let mut sink = Vec::new();
+        for _ in 0..200 {
+            a.poll(Instant::now(), &mut sink);
+            b.poll(Instant::now(), &mut sink);
+            b.take_inbound(&mut got);
+            if got.iter().any(|g| g.bytes == vec![byte; 100]) {
+                return true;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        false
+    }
+
+    #[test]
+    fn a_flood_of_half_open_connections_leaves_a_live_stream_alone() {
+        let (mut a, mut b, _a_ep, b_ep) = tls_pair();
+        assert!(crosses(&mut a, &mut b, b_ep, 0x51));
+        // From the peer's own IP, more than the caps allow.
+        let _flood: Vec<_> = (0..40).map(|_| silent_client("127.0.0.1", b_ep)).collect();
+        poll_n(&mut b, Instant::now(), 5);
+        assert!(b.half_open.len() <= TLS_HALF_OPEN_PER_IP);
+        assert!(b.is_up(&pk(1)), "the peer's stream is not displaced");
+        assert!(crosses(&mut a, &mut b, b_ep, 0x52), "and still carries");
+        // The flood times out; the stream stays.
+        poll_n(&mut b, Instant::now() + tls::HANDSHAKE_TIMEOUT, 1);
+        assert!(b.half_open.is_empty());
+        assert!(crosses(&mut a, &mut b, b_ep, 0x53));
+    }
+
+    #[test]
+    fn a_peer_that_stops_reading_neither_blocks_nor_grows_the_send_buffer() {
+        let (mut a, _b, _a_ep, b_ep) = tls_pair();
+        // b is never polled again: its socket buffers fill, then a's.
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let mut sink = Vec::new();
+            // 4000 x 16 x 1200 B, far past any loopback socket buffer.
+            for _ in 0..4_000 {
+                let mut out: Vec<_> = (0..16)
+                    .map(|_| EgressDatagram {
+                        bytes: vec![0x61; 1200],
+                        ..dg(b_ep, 0)
+                    })
+                    .collect();
+                a.take_egress(Instant::now(), &mut out, 0);
+                a.poll(Instant::now(), &mut sink);
+            }
+            let wbuf = a.slots.values().map(|s| s.wbuf.len()).max().unwrap_or(0);
+            let _ = tx.send((wbuf, a.dropped, a.is_up(&pk(9))));
+        });
+        let (wbuf, dropped, up) = rx
+            .recv_timeout(std::time::Duration::from_secs(30))
+            .expect("a peer that stops reading blocked the loop");
+        assert!(wbuf <= TLS_WBUF_CAP, "send buffer {wbuf} past its cap");
+        assert!(dropped > 0, "what does not fit is dropped, like lost UDP");
+        assert!(up, "the stream itself stays up");
+    }
+
+    /// Two carriers, QUIC between them, driven by hand over loopback-shaped
+    /// addresses: a yip datagram sent to the peer's endpoint arrives as an
+    /// `Inbound` attributed to the sender's endpoint.
+    #[test]
+    fn a_datagram_crosses_a_quic_carrier() {
+        let a_ep: SocketAddr = "127.0.0.1:41001".parse().unwrap();
+        let b_ep: SocketAddr = "127.0.0.1:41002".parse().unwrap();
+        let mut a = carriers(1);
+        let mut b = carriers(9);
+        let mut now = Instant::now();
+        a.set_route(pk(9), Some(b_ep), TransportMode::Quic, now);
+        b.set_route(pk(1), Some(a_ep), TransportMode::Quic, now);
+        let mut got = Vec::new();
+        for round in 0..200 {
+            let mut a_out = Vec::new();
+            let mut b_out = Vec::new();
+            a.poll(now, &mut a_out);
+            b.poll(now, &mut b_out);
+            if round > 20 {
+                a_out.push(dg(b_ep, 0x42));
+                let start = a_out.len() - 1;
+                a.take_egress(now, &mut a_out, start);
+            }
+            for d in a_out {
+                assert_eq!(d.dst, b_ep);
+                assert!(
+                    b.ingest_udp(now, a_ep, &d.bytes, &mut b_out),
+                    "B takes A's QUIC"
+                );
+            }
+            for d in b_out {
+                assert_eq!(d.dst, a_ep);
+                assert!(a.ingest_udp(now, b_ep, &d.bytes, &mut Vec::new()));
+            }
+            b.take_inbound(&mut got);
+            if !got.is_empty() {
+                break;
+            }
+            now += std::time::Duration::from_millis(1);
+        }
+        assert!(a.is_up(&pk(9)) && b.is_up(&pk(1)));
+        let first = got.first().expect("a datagram crossed");
+        assert_eq!(first.src, a_ep);
+        assert_eq!(first.via, TransportMode::Quic);
+        assert_eq!(first.bytes, vec![0x42; 100]);
+        // A raw yip datagram from the same address is not QUIC's.
+        let mut raw = vec![0u8; 200];
+        raw[0] = 2;
+        assert!(!b.ingest_udp(now, a_ep, &raw, &mut Vec::new()));
+    }
+}

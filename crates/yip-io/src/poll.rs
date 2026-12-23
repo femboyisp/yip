@@ -83,6 +83,18 @@ pub trait Dispatch {
         0
     }
 
+    /// Optional auxiliary fd (an epoll fd, say) [`run_poll`] watches for
+    /// readability next to the UDP and TUN fds, queried once at start: the
+    /// per-peer QUIC/TLS carriers (yipd #565) put their TCP sockets behind it.
+    fn aux_fd(&self) -> Option<RawFd> {
+        None
+    }
+
+    /// Called when [`Self::aux_fd`] is readable. Egress datagrams to send on
+    /// the UDP socket are appended to `out`; decoded inner packets are handed
+    /// back through [`Self::drain_tun`].
+    fn on_aux(&mut self, _now_ms: u64, _out: &mut Vec<EgressDatagram>) {}
+
     /// Optional pipeline hook: attach per-batch metadata before an inbound batch
     /// is handed to a worker thread (`StageWork::process(Direction::Inbound, ..)`).
     fn prepare_inbound_batch(&mut self, _batch: &mut crate::pipeline::Batch) {}
@@ -1163,8 +1175,23 @@ pub fn run_poll<D: Dispatch>(
         }
     }
 
+    let aux_fd_opt = d.aux_fd().filter(|&fd| fd >= 0);
+    if let Some(aux_fd) = aux_fd_opt {
+        let mut ev_aux = libc::epoll_event {
+            events: libc::EPOLLIN as u32,
+            u64: aux_fd as u64,
+        };
+        // SAFETY: `epoll_fd` and `aux_fd` are valid open file descriptors. `ev_aux` is a stack-local epoll_event.
+        let rc = unsafe { libc::epoll_ctl(epoll_fd, libc::EPOLL_CTL_ADD, aux_fd, &raw mut ev_aux) };
+        if rc < 0 {
+            // SAFETY: `epoll_fd` is a valid fd we just created.
+            unsafe { libc::close(epoll_fd) };
+            return Err(io::Error::last_os_error());
+        }
+    }
+
     let start = Instant::now();
-    // Stack-allocated event buffer: 8 events per wait is ample for udp_fd, tun_fd, and xsk_fd.
+    // Stack-allocated event buffer: 8 events per wait is ample for udp_fd, tun_fd, xsk_fd and aux_fd.
     let mut events = [libc::epoll_event { events: 0, u64: 0 }; 8];
 
     // Reusable batch buffers (one allocation for the loop's lifetime).
@@ -1265,6 +1292,17 @@ pub fn run_poll<D: Dispatch>(
                     // SAFETY: `epoll_fd` is valid.
                     unsafe { libc::close(epoll_fd) };
                     return Err(e);
+                }
+            } else if Some(ready_fd) == aux_fd_opt {
+                let prev_tx = tx_batch.len();
+                d.on_aux(now_ms, &mut tx_batch);
+                if tx_batch.len() > prev_tx {
+                    if let Err(e) = flush_tx(udp_fd, &mut tx_batch, &mut gso) {
+                        // SAFETY: `epoll_fd` is valid.
+                        unsafe { libc::close(epoll_fd) };
+                        return Err(e);
+                    }
+                    d.recycle(&mut gso.recycle);
                 }
             } else if Some(ready_fd) == xsk_fd_opt {
                 let prev_tx = tx_batch.len();

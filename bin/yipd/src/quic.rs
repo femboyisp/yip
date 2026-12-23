@@ -134,7 +134,7 @@ const QUIC_DATAGRAM_BUDGET: usize = QUIC_MTU as usize - QUIC_DATAGRAM_OVERHEAD;
 /// packets no larger than `min_mtu`) and nowhere to drop to. Both upgraded
 /// peers use the same size, so neither receiver sees symbols of a length it
 /// does not expect.
-const QUIC_SYMBOL_CAP: u16 = {
+pub(crate) const QUIC_SYMBOL_CAP: u16 = {
     let sym = PLPMTU_LADDER[0];
     assert!(sym as usize + QUIC_YIP_OVERHEAD + QUIC_DATAGRAM_OVERHEAD <= QUIC_MTU as usize);
     sym
@@ -361,7 +361,7 @@ fn client_config() -> ClientConfig {
 /// The QUIC role this node takes toward a peer, decided by static-key order to
 /// avoid glare (two connections for one pair).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum ConnRole {
+pub(crate) enum ConnRole {
     /// Smaller `local_public` ⇒ we `connect()`.
     Client,
     /// Larger `local_public` ⇒ we accept.
@@ -371,7 +371,7 @@ enum ConnRole {
 /// Decide our QUIC role toward `peer_pub`: the smaller static key is the client.
 /// Equal keys can't occur (a node is never its own peer); treat the degenerate
 /// tie as `Server` so neither side dials itself.
-fn connection_role(local_pub: &[u8; 32], peer_pub: &[u8; 32]) -> ConnRole {
+pub(crate) fn connection_role(local_pub: &[u8; 32], peer_pub: &[u8; 32]) -> ConnRole {
     match local_pub.cmp(peer_pub) {
         Ordering::Less => ConnRole::Client,
         Ordering::Greater | Ordering::Equal => ConnRole::Server,
@@ -381,14 +381,14 @@ fn connection_role(local_pub: &[u8; 32], peer_pub: &[u8; 32]) -> ConnRole {
 // ── the pump ──────────────────────────────────────────────────────────────────
 
 /// One outgoing UDP packet: a fully-framed QUIC packet and where it goes.
-struct OutPacket {
-    dst: SocketAddr,
-    bytes: Vec<u8>,
+pub(crate) struct OutPacket {
+    pub(crate) dst: SocketAddr,
+    pub(crate) bytes: Vec<u8>,
 }
 
 /// Why a yip egress datagram could not be handed to QUIC.
 #[derive(Debug)]
-enum QuicSendError {
+pub(crate) enum QuicSendError {
     /// No live, 1-RTT connection to the datagram's destination.
     NoConnection,
     /// The QUIC layer rejected the datagram (e.g. oversized ⇒ `TooLarge`).
@@ -409,14 +409,21 @@ struct ConnEntry {
     dead: bool,
     /// When the connection was instantiated.
     created_at: Instant,
+    /// Closed by us ([`QuicEndpoint::close_to`]): no longer carries egress,
+    /// reaped once quinn has drained it.
+    closing: bool,
 }
 
 /// A single `quinn-proto` [`Endpoint`] multiplexing every peer connection. The
 /// endpoint carries a `ServerConfig` (to accept) and also `connect()`s — one
 /// endpoint does both, per the connection-role policy.
-struct QuicEndpoint {
+pub(crate) struct QuicEndpoint {
     endpoint: Endpoint,
     conns: Vec<ConnEntry>,
+    /// The server config, built once, for [`QuicEndpoint::set_accepting`].
+    server: Option<Arc<ServerConfig>>,
+    /// Whether the endpoint holds a server config (accepts connections).
+    accepting: bool,
 }
 
 impl QuicEndpoint {
@@ -427,20 +434,86 @@ impl QuicEndpoint {
 
     /// [`QuicEndpoint::new`] with a given `EndpointConfig` (tests seed its RNG).
     fn with_endpoint_config(ep_cfg: EndpointConfig) -> Self {
-        let endpoint = Endpoint::new(
-            Arc::new(ep_cfg),
-            Some(Arc::new(server_config())),
-            true,
-            None,
-        );
+        let server = Arc::new(server_config());
+        let endpoint = Endpoint::new(Arc::new(ep_cfg), Some(server.clone()), true, None);
         Self {
             endpoint,
             conns: Vec::new(),
+            server: Some(server),
+            accepting: true,
         }
     }
 
+    /// An endpoint that dials but does not accept until
+    /// [`QuicEndpoint::set_accepting`] (per-peer transports, #565): a node
+    /// whose peers are all on UDP must not answer QUIC probes.
+    pub(crate) fn new_dial_only() -> Self {
+        let endpoint = Endpoint::new(Arc::new(EndpointConfig::default()), None, true, None);
+        Self {
+            endpoint,
+            conns: Vec::new(),
+            server: None,
+            accepting: false,
+        }
+    }
+
+    /// Accept new connections (`true`) or refuse them (`false`). Existing
+    /// connections are untouched.
+    pub(crate) fn set_accepting(&mut self, on: bool) {
+        let cfg = if on {
+            Some(
+                self.server
+                    .get_or_insert_with(|| Arc::new(server_config()))
+                    .clone(),
+            )
+        } else {
+            None
+        };
+        self.endpoint.set_server_config(cfg);
+        self.accepting = on;
+    }
+
+    /// Whether quinn accepts new connections ([`QuicEndpoint::set_accepting`]).
+    pub(crate) fn accepting(&self) -> bool {
+        self.accepting
+    }
+
+    /// Close every connection to `addr` (its peer left QUIC, #565). quinn
+    /// sends the CONNECTION_CLOSE on the next drive; the entry is reaped once
+    /// drained.
+    pub(crate) fn close_to(&mut self, addr: SocketAddr, now: Instant) {
+        for c in self.conns.iter_mut().filter(|c| c.peer_addr == addr) {
+            if !c.closing {
+                c.closing = true;
+                c.conn
+                    .close(now, quinn_proto::VarInt::from_u32(0), Bytes::new());
+            }
+        }
+    }
+
+    /// Whether any connection, live or closing, is to `addr`.
+    pub(crate) fn any_conn_to(&self, addr: SocketAddr) -> bool {
+        self.conns.iter().any(|c| c.peer_addr == addr && !c.dead)
+    }
+
+    /// Whether a 1-RTT, live connection to `addr` exists.
+    pub(crate) fn is_up_to(&self, addr: SocketAddr) -> bool {
+        self.conns
+            .iter()
+            .any(|c| c.peer_addr == addr && c.up && !c.dead && !c.closing)
+    }
+
+    /// The number of connections held, closing ones included.
+    pub(crate) fn conn_count(&self) -> usize {
+        self.conns.len()
+    }
+
     /// Open a QUIC connection to `peer_addr` (we are the client for this peer).
-    fn connect(&mut self, now: Instant, peer_addr: SocketAddr) -> Result<(), ConnectError> {
+    pub(crate) fn connect(
+        &mut self,
+        now: Instant,
+        peer_addr: SocketAddr,
+    ) -> Result<(), ConnectError> {
         let (handle, conn) = self
             .endpoint
             .connect(now, client_config(), peer_addr, QUIC_SNI)?;
@@ -451,13 +524,16 @@ impl QuicEndpoint {
             up: false,
             dead: false,
             created_at: now,
+            closing: false,
         });
         Ok(())
     }
 
     /// Whether we already hold a live (non-dead) connection to `addr`.
-    fn has_conn_to(&self, addr: SocketAddr) -> bool {
-        self.conns.iter().any(|c| c.peer_addr == addr && !c.dead)
+    pub(crate) fn has_conn_to(&self, addr: SocketAddr) -> bool {
+        self.conns
+            .iter()
+            .any(|c| c.peer_addr == addr && !c.dead && !c.closing)
     }
 
     /// Feed one received UDP datagram into the endpoint, routing it to an
@@ -470,24 +546,45 @@ impl QuicEndpoint {
         data: BytesMut,
         out: &mut Vec<OutPacket>,
     ) {
+        self.handle(now, from, data, out, true);
+    }
+
+    /// [`QuicEndpoint::handle_datagram`], saying whether quinn took the
+    /// datagram: routed it to a connection or accepted a new one. With
+    /// `respond` false a stateless response (a reset, say) is dropped: the
+    /// per-peer carrier (#565) hands quinn a datagram from a QUIC peer's
+    /// address that may be a raw yip datagram, and one quinn does not route
+    /// goes to the raw path instead, unanswered.
+    pub(crate) fn handle(
+        &mut self,
+        now: Instant,
+        from: SocketAddr,
+        data: BytesMut,
+        out: &mut Vec<OutPacket>,
+        respond: bool,
+    ) -> bool {
         let Self {
             endpoint, conns, ..
         } = self;
         let mut resp = Vec::new();
         let Some(event) = endpoint.handle(now, from, None, None, data, &mut resp) else {
-            return;
+            return false;
         };
         match event {
             DatagramEvent::ConnectionEvent(ch, ev) => {
                 if let Some(entry) = conns.iter_mut().find(|c| c.handle == ch) {
                     entry.conn.handle_event(ev);
                 }
+                true
             }
             DatagramEvent::Response(t) => {
-                out.push(OutPacket {
-                    dst: t.destination,
-                    bytes: resp[..t.size].to_vec(),
-                });
+                if respond {
+                    out.push(OutPacket {
+                        dst: t.destination,
+                        bytes: resp[..t.size].to_vec(),
+                    });
+                }
+                false
             }
             DatagramEvent::NewConnection(incoming) => {
                 // Prune expired unestablished connections first
@@ -502,7 +599,7 @@ impl QuicEndpoint {
                         dst: t.destination,
                         bytes: buf[..t.size].to_vec(),
                     });
-                    return;
+                    return true;
                 }
                 let mut buf = Vec::new();
                 match endpoint.accept(incoming, now, &mut buf, None) {
@@ -513,6 +610,7 @@ impl QuicEndpoint {
                         up: false,
                         dead: false,
                         created_at: now,
+                        closing: false,
                     }),
                     Err(e) => {
                         if let Some(t) = e.response {
@@ -523,6 +621,7 @@ impl QuicEndpoint {
                         }
                     }
                 }
+                true
             }
         }
     }
@@ -532,7 +631,7 @@ impl QuicEndpoint {
     /// with their `max_datagram_size`, draining received DATAGRAM frames into
     /// `recv`), then draining `poll_transmit` into `out` (one datagram per QUIC
     /// packet — `max_datagrams = 1`). Reaps lost connections.
-    fn drive(
+    pub(crate) fn drive(
         &mut self,
         now: Instant,
         out: &mut Vec<OutPacket>,
@@ -578,7 +677,7 @@ impl QuicEndpoint {
 
             drain_transmits(&mut entry.conn, now, out);
         }
-        conns.retain(|c| !c.dead);
+        conns.retain(|c| !c.dead && !(c.closing && c.conn.is_drained()));
     }
 
     /// Hand one yip egress datagram to the connection for `dst`.
@@ -598,7 +697,7 @@ impl QuicEndpoint {
     /// so a retransmitted flight reuses it and its fragments complete one
     /// reassembly instead of starting another. Anything else goes as is
     /// ([`QuicEndpoint::send_datagram`]), and is refused if too large.
-    fn send_yip_datagram(
+    pub(crate) fn send_yip_datagram(
         &mut self,
         dst: SocketAddr,
         bytes: &[u8],
@@ -652,12 +751,12 @@ impl QuicEndpoint {
     fn live_conn(&mut self, dst: SocketAddr) -> Option<&mut ConnEntry> {
         self.conns
             .iter_mut()
-            .find(|c| c.peer_addr == dst && c.up && !c.dead)
+            .find(|c| c.peer_addr == dst && c.up && !c.dead && !c.closing)
     }
 
     /// Drain any pending transmits across all connections into `out` (used after
     /// a batch of sends to flush handshake/ACK progression).
-    fn flush_transmits(&mut self, now: Instant, out: &mut Vec<OutPacket>) {
+    pub(crate) fn flush_transmits(&mut self, now: Instant, out: &mut Vec<OutPacket>) {
         for entry in &mut self.conns {
             drain_transmits(&mut entry.conn, now, out);
         }
@@ -666,7 +765,7 @@ impl QuicEndpoint {
     /// The soonest `Connection::poll_timeout` across all connections, expressed
     /// as an epoll timeout in ms, clamped to `[0, 10]` so `PeerManager::tick`
     /// still fires at least every 10 ms and quinn timers are never overslept.
-    fn next_timeout_ms(&mut self, now: Instant) -> i32 {
+    pub(crate) fn next_timeout_ms(&mut self, now: Instant) -> i32 {
         let mut earliest: Option<Instant> = None;
         for entry in &mut self.conns {
             if let Some(t) = entry.conn.poll_timeout() {
