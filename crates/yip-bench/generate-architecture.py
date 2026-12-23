@@ -12,7 +12,7 @@ Visualizes yip's dual-path pipeline:
   3. Bottom Dual-Path:
      - Fast Path (#10b981): Vectorized epoll sendmmsg on the kernel UDP socket; AF_XDP is opt-in
        and experimental (#531), so the diagram must not claim AF_XDP speeds
-     - Stealth / Anti-DPI Path (#e11d48 / #f97316): uTLS Chrome JA3/JA4 Parity + Xray-REALITY TLS 1.3/QUIC -> 4-Engine DPI Oracle
+     - Stealth / Anti-DPI Path (#e11d48 / #f97316): uTLS Chrome JA4 Match + Xray-REALITY TLS 1.3/QUIC -> 4-Engine DPI Oracle
 
 Standard library only. Strict determinism (fixed formatting, no timestamps).
 """
@@ -183,7 +183,7 @@ def build_architecture_svg() -> str:
     m3_x = m2_x + card_w + gap
     lines.append(f'    <rect x="{m3_x:.2f}" y="{card_y:.2f}" width="{card_w:.2f}" height="{card_h:.2f}" rx="6.00" fill="{COLOR_SUB_CARD_BG}" stroke="{COLOR_CANVAS_BORDER}" stroke-width="1.00" />')
     lines.append(f'    <text x="{m3_x + 12:.2f}" y="{card_y + 17:.2f}" font-family="{FONT_SANS}" font-size="12" font-weight="700" fill="{COLOR_TEXT_WHITE}">NAT Traversal &amp; Relay <tspan fill="{COLOR_CONTROL_LIGHT}" font-family="{FONT_MONO}" font-size="11">(yip-rendezvous)</tspan></text>')
-    lines.append(f'    <text x="{m3_x + 12:.2f}" y="{card_y + 33:.2f}" font-family="{FONT_SANS}" font-size="10.5" fill="{COLOR_TEXT_MUTED}">• STUN/TURN Candidate Reflexive Probing</text>')
+    lines.append(f'    <text x="{m3_x + 12:.2f}" y="{card_y + 33:.2f}" font-family="{FONT_SANS}" font-size="10.5" fill="{COLOR_TEXT_MUTED}">• Reflexive Address from Peers (#527)</text>')
     lines.append(f'    <text x="{m3_x + 12:.2f}" y="{card_y + 49:.2f}" font-family="{FONT_SANS}" font-size="10.5" fill="{COLOR_TEXT_MUTED}">• Symmetric NAT UDP Port Prediction</text>')
     lines.append(f'    <text x="{m3_x + 12:.2f}" y="{card_y + 65:.2f}" font-family="{FONT_SANS}" font-size="10.5" fill="{COLOR_CONTROL_LIGHT}">• Low-Latency Auto-Fallback Derp Relay</text>')
     lines.append('  </g>')
@@ -274,7 +274,7 @@ def build_architecture_svg() -> str:
     lines.append(f'    <rect x="{s4_x:.2f}" y="{d_card_y:.2f}" width="{d_card_w:.2f}" height="{d_card_h:.2f}" rx="6.00" fill="url(#grad-fec-subcard)" stroke="{COLOR_FEC}" stroke-width="1.40" />')
     lines.append(f'    <text x="{s4_x + 10:.2f}" y="{d_card_y + 16:.2f}" font-family="{FONT_MONO}" font-size="9" font-weight="700" fill="{COLOR_FEC_LIGHT}">STAGE 04 • LOSS RECOVERY</text>')
     lines.append(f'    <text x="{s4_x + 10:.2f}" y="{d_card_y + 32:.2f}" font-family="{FONT_SANS}" font-size="12" font-weight="700" fill="{COLOR_TEXT_WHITE}">Systematic Cauchy RS-FEC</text>')
-    lines.append(f'    <text x="{s4_x + 10:.2f}" y="{d_card_y + 48:.2f}" font-family="{FONT_MONO}" font-size="10" font-weight="600" fill="{COLOR_FEC}">GF(256) SIMD + RLNC</text>')
+    lines.append(f'    <text x="{s4_x + 10:.2f}" y="{d_card_y + 48:.2f}" font-family="{FONT_MONO}" font-size="10" font-weight="600" fill="{COLOR_FEC}">GF(256) SIMD Cauchy RS</text>')
     lines.append(f'    <text x="{s4_x + 10:.2f}" y="{d_card_y + 68:.2f}" font-family="{FONT_SANS}" font-size="10.5" fill="{COLOR_TEXT_WHITE}">• Systematic Cauchy generator</text>')
     lines.append(f'    <text x="{s4_x + 10:.2f}" y="{d_card_y + 84:.2f}" font-family="{FONT_SANS}" font-size="10.5" fill="{COLOR_TEXT_WHITE}">• Random Linear Network Coding</text>')
     lines.append(f'    <text x="{s4_x + 10:.2f}" y="{d_card_y + 100:.2f}" font-family="{FONT_SANS}" font-size="10.5" font-weight="600" fill="{COLOR_FEC_LIGHT}">• 0-RTT Recovery up to 30% loss</text>')
@@ -374,12 +374,12 @@ def build_architecture_svg() -> str:
     lines.append(f'    <text x="{sp_x + 124:.2f}" y="{bottom_y + 25:.2f}" font-family="{FONT_MONO}" font-size="10" font-weight="700" fill="{COLOR_STEALTH_LIGHT}" text-anchor="middle">STEALTH • ANTI-DPI CAMOUFLAGE</text>')
     lines.append(f'    <text x="{sp_x + 248:.2f}" y="{bottom_y + 25:.2f}" font-family="{FONT_SANS}" font-size="11" fill="{COLOR_TEXT_MUTED}">Adversarial censorship &amp; DPI bypass</text>')
 
-    # Inner Card 1: uTLS Chrome JA3/JA4 Parity
+    # Inner Card 1: uTLS Chrome JA4 Match
     sc1_y = bottom_y + 38.00
     sc1_h = 58.00
     sc1_w = bottom_w - 24.00
     lines.append(f'    <rect x="{sp_x + 12:.2f}" y="{sc1_y:.2f}" width="{sc1_w:.2f}" height="{sc1_h:.2f}" rx="6.00" fill="{COLOR_SUB_CARD_BG}" stroke="{COLOR_CANVAS_BORDER}" stroke-width="1.00" />')
-    lines.append(f'    <text x="{sp_x + 22:.2f}" y="{sc1_y + 18:.2f}" font-family="{FONT_SANS}" font-size="12" font-weight="700" fill="{COLOR_TEXT_WHITE}">uTLS Chrome JA3/JA4 Parity</text>')
+    lines.append(f'    <text x="{sp_x + 22:.2f}" y="{sc1_y + 18:.2f}" font-family="{FONT_SANS}" font-size="12" font-weight="700" fill="{COLOR_TEXT_WHITE}">uTLS Chrome JA4 Match</text>')
     lines.append(f'    <text x="{sp_x + 22:.2f}" y="{sc1_y + 34:.2f}" font-family="{FONT_SANS}" font-size="10.5" fill="{COLOR_TEXT_MUTED}">• Exact TLS fingerprint emulation (Chrome 120-130)</text>')
     lines.append(f'    <text x="{sp_x + 22:.2f}" y="{sc1_y + 50:.2f}" font-family="{FONT_SANS}" font-size="10.5" fill="{COLOR_TEXT_MUTED}">• Permuted cipher suites, GREASE, extensions &amp; ALPN</text>')
 

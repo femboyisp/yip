@@ -142,9 +142,38 @@ jobs:
         if: steps.check-secrets.outputs.skip != 'true'
         run: bash crates/yip-bench/wan/run-wan-bench.sh
 
+      # collect.sh prints only what the run's wan.csv and summary.csv hold:
+      # a tunnel the run did not measure gets no row, and setup facts not
+      # given here print as "not recorded".
       - name: reduce results
         if: steps.check-secrets.outputs.skip != 'true'
-        run: bash crates/yip-bench/wan/collect.sh
+        env:
+          MODE: ${{ steps.check-secrets.outputs.mode }}
+          REGION_A: ${{ steps.check-secrets.outputs.region_a }}
+          REGION_B: ${{ steps.check-secrets.outputs.region_b }}
+        run: |
+          if [ "$MODE" = "aws" ]; then
+            export SETUP="AWS EC2 ${AWS_INSTANCE_TYPE:-t3.small} in $REGION_A and $REGION_B"
+          fi
+          bash crates/yip-bench/wan/collect.sh
+
+      # Refuse to propose results that name a tunnel no committed run measured.
+      - name: check results come from measured data
+        if: steps.check-secrets.outputs.skip != 'true'
+        run: |
+          python3 crates/yip-bench/tests/test_graphs.py
+          python3 - <<'PY'
+          import csv, glob, re, sys
+          measured = set()
+          for p in glob.glob('crates/yip-bench/wan/results/2*/wan.csv'):
+              measured |= {r['tunnel'] for r in csv.DictReader(open(p))}
+          snippet = open('crates/yip-bench/wan/results/readme-snippet.md').read()
+          shown = set(re.findall(r'^\| `([^`]+)` \|', snippet, re.M))
+          extra = shown - measured
+          if extra:
+              sys.exit(f'README snippet names unmeasured tunnels: {sorted(extra)}')
+          print(f'README snippet tunnels all measured: {sorted(shown)}')
+          PY
 
       - name: teardown overlays
         if: always() && steps.check-secrets.outputs.skip != 'true'

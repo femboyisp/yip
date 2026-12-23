@@ -78,7 +78,7 @@
     <text x="376.00" y="171.00" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-size="10.5" fill="#818cf8">• Proactive Refresh &amp; 70% TTL Renewal</text>
     <rect x="692.00" y="106.00" width="312.00" height="76.00" rx="6.00" fill="#0d1117" stroke="#30363d" stroke-width="1.00" />
     <text x="704.00" y="123.00" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-size="12" font-weight="700" fill="#f0f6fc">NAT Traversal &amp; Relay <tspan fill="#818cf8" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11">(yip-rendezvous)</tspan></text>
-    <text x="704.00" y="139.00" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-size="10.5" fill="#8b949e">• STUN/TURN Candidate Reflexive Probing</text>
+    <text x="704.00" y="139.00" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-size="10.5" fill="#8b949e">• Reflexive Address from Peers (#527)</text>
     <text x="704.00" y="155.00" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-size="10.5" fill="#8b949e">• Symmetric NAT UDP Port Prediction</text>
     <text x="704.00" y="171.00" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-size="10.5" fill="#818cf8">• Low-Latency Auto-Fallback Derp Relay</text>
   </g>
@@ -126,7 +126,7 @@
     <rect x="780.00" y="278.00" width="224.00" height="114.00" rx="6.00" fill="url(#grad-fec-subcard)" stroke="#f97316" stroke-width="1.40" />
     <text x="790.00" y="294.00" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="9" font-weight="700" fill="#fb923c">STAGE 04 • LOSS RECOVERY</text>
     <text x="790.00" y="310.00" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-size="12" font-weight="700" fill="#f0f6fc">Systematic Cauchy RS-FEC</text>
-    <text x="790.00" y="326.00" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10" font-weight="600" fill="#f97316">GF(256) SIMD + RLNC</text>
+    <text x="790.00" y="326.00" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10" font-weight="600" fill="#f97316">GF(256) SIMD Cauchy RS</text>
     <text x="790.00" y="346.00" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-size="10.5" fill="#f0f6fc">• Systematic Cauchy generator</text>
     <text x="790.00" y="362.00" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-size="10.5" fill="#f0f6fc">• Random Linear Network Coding</text>
     <text x="790.00" y="378.00" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-size="10.5" font-weight="600" fill="#fb923c">• 0-RTT Recovery up to 30% loss</text>
@@ -170,7 +170,7 @@
     <text x="656.00" y="489.00" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10" font-weight="700" fill="#fb7185" text-anchor="middle">STEALTH • ANTI-DPI CAMOUFLAGE</text>
     <text x="780.00" y="489.00" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-size="11" fill="#8b949e">Adversarial censorship &amp; DPI bypass</text>
     <rect x="544.00" y="502.00" width="460.00" height="58.00" rx="6.00" fill="#0d1117" stroke="#30363d" stroke-width="1.00" />
-    <text x="554.00" y="520.00" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-size="12" font-weight="700" fill="#f0f6fc">uTLS Chrome JA3/JA4 Parity</text>
+    <text x="554.00" y="520.00" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-size="12" font-weight="700" fill="#f0f6fc">uTLS Chrome JA4 Match</text>
     <text x="554.00" y="536.00" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-size="10.5" fill="#8b949e">• Exact TLS fingerprint emulation (Chrome 120-130)</text>
     <text x="554.00" y="552.00" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-size="10.5" fill="#8b949e">• Permuted cipher suites, GREASE, extensions &amp; ALPN</text>
     <rect x="544.00" y="568.00" width="460.00" height="58.00" rx="6.00" fill="#0d1117" stroke="#30363d" stroke-width="1.00" />

@@ -94,6 +94,10 @@ jobs:
         run: |
           python3 crates/yip-bench/generate-graphs.py --check
           python3 crates/yip-bench/generate-wire-format.py --check
+      - name: Benchmark charts and WAN tables come from measured data only
+        run: |
+          python3 crates/yip-bench/tests/test_graphs.py
+          bash crates/yip-bench/wan/tests/test-collect.sh
       - name: Benchmark script warm-up and failure handling (fake commands, no root)
         run: bash crates/yip-bench/tests/test-warmup.sh
       - name: Clippy
