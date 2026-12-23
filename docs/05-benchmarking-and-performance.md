@@ -166,7 +166,7 @@ Figure 2 shows the effective packet loss seen by ping traffic through the tunnel
 
 ### WAN Comparison Table (median of 24 EC2 runs)
 
-Median, with min–max in brackets, of the 24 committed EC2 runs (AWS `t3.small`, `us-east-1` ↔ `us-west-2`, 2026-10-18 to 2026-11-25), from [`crates/yip-bench/wan/results/summary.csv`](../crates/yip-bench/wan/results/summary.csv) (`reduce_runs.py`). The runs span many commits, so ranges mix code versions with cloud variance.
+Median, with min–max in brackets, of the 24 committed EC2 runs (AWS `t3.small`, `us-east-1` ↔ `us-west-2`, 2026-10-18 to 2026-11-25), from [`crates/yip-bench/wan/results/summary.csv`](../crates/yip-bench/wan/results/summary.csv) (`reduce_runs.py`). The runs span many commits, so ranges mix code versions with cloud variance. The `t3.small` instance type is recorded for 18 of the 24 runs (`history.csv`). For the other 6 it is inferred: 4 are the second and third runs of best-of-3 sessions on the same two hosts as a labelled run, and 2 were made by the automated wan-benchmark job at commits where `aws-up.sh` defaulted to `t3.small` and the workflow set no instance type.
 
 | Metric | Baseline IP | WireGuard (kernel) | OpenVPN | `yip` |
 |:---|:---:|:---:|:---:|:---:|
@@ -290,14 +290,15 @@ $$BW \le \frac{\text{MSS}}{\text{RTT}} \times \frac{C}{\sqrt{p}}$$
 Where:
 - $\text{MSS} = 1340\text{ bytes} = 10,720\text{ bits}$ (an assumed inner MTU of 1380 minus 40 bytes of IPv4/TCP headers; the WAN CSVs do not record the MSS)
 - $\text{RTT} = 0.0553\text{ seconds}$ (the 55.266 ms median idle baseline RTT of the 24 EC2 runs, `summary.csv`)
-- $C \approx 1.0$ (empirical coefficient for CUBIC with delayed ACKs)
+- $C = \sqrt{3/2} \approx 1.22$ (the Mathis constant for periodic loss; the same inputs are used in [`motivation.md`](motivation.md))
 
 Evaluating this bound across injected loss rates:
-- **At 1% Loss ($p = 0.01$):** Predicted $BW \le \frac{10720}{0.0553} \times \frac{1.0}{\sqrt{0.01}} = 193,852 \times 10 = 1.94\text{ Mbit/s}$ (Measured WireGuard, median of 24 runs: **2.25 Mbit/s**)
-- **At 3% Loss ($p = 0.03$):** Predicted $BW \le \frac{10720}{0.0553} \times \frac{1.0}{\sqrt{0.03}} = 193,852 \times 5.77 = 1.12\text{ Mbit/s}$ (Measured WireGuard, median of 24 runs: **1.2 Mbit/s**)
-- **At 5% Loss ($p = 0.05$):** Predicted $BW \le \frac{10720}{0.0553} \times \frac{1.0}{\sqrt{0.05}} = 193,852 \times 4.47 = 0.87\text{ Mbit/s}$ (Measured WireGuard, median of 24 runs: **0.8 Mbit/s**)
+- **At 1% Loss ($p = 0.01$):** Predicted $BW \le \frac{10720}{0.0553} \times \frac{1.22}{\sqrt{0.01}} = 236,499 \times 10 = 2.36\text{ Mbit/s}$ (Measured WireGuard, median of 24 runs: **2.25 Mbit/s**)
+- **At 3% Loss ($p = 0.03$):** Predicted $BW \le \frac{10720}{0.0553} \times \frac{1.22}{\sqrt{0.03}} = 236,499 \times 5.77 = 1.37\text{ Mbit/s}$ (Measured WireGuard, median of 24 runs: **1.2 Mbit/s**)
+- **At 5% Loss ($p = 0.05$):** Predicted $BW \le \frac{10720}{0.0553} \times \frac{1.22}{\sqrt{0.05}} = 236,499 \times 4.47 = 1.06\text{ Mbit/s}$ (Measured WireGuard, median of 24 runs: **0.8 Mbit/s**)
+- **At 10% Loss ($p = 0.10$):** Predicted $BW \le \frac{10720}{0.0553} \times \frac{1.22}{\sqrt{0.10}} = 236,499 \times 3.16 = 0.75\text{ Mbit/s}$ (Measured WireGuard, median of 24 runs: **0.5 Mbit/s**)
 
-The measured WireGuard medians are of the same order as this bound.
+The measured WireGuard medians are below this bound at every loss rate: about 5% below at 1% loss, and about a third below at 10%.
 
 ##### 2. Why `yip` Avoids Mathis Window Collapse
 `yip` executes proactive in-flight Cauchy Reed-Solomon Forward Error Correction (RS-FEC) over GF(256) directly within the data plane. When the carrier network drops a UDP datagram, `yip` reconstructs the lost symbol using parity symbols from the same coding block before releasing the inner IP frame to the host TUN interface.
@@ -340,11 +341,7 @@ The Local Network Namespace Parity testbed removes cross-cloud internet transit 
   - `yip` Daemon: `yip0` (`10.99.0.1/24` ↔ `10.99.0.2/24`), default MTU, release binary with AVX2 SIMD FEC on the default `epoll` driver (no busy-polling: that exists only for `io_uring`).
 - **Workload:** 4 concurrent TCP streams via `iperf3 -P 4` and 50-packet sub-millisecond ICMP pings.
 - **Loss Injection Methodology:** Symmetric packet loss (0%, 1%, 5%) on both veth ends via Linux Traffic Control, with no added delay: `tc qdisc replace dev <veth> root netem loss X%`.
-- **Channel Degradation & Retention Results:**
-  - **At 0% Loss (Clean Baseline):** WireGuard achieves 2.71 Gbps; `yip` achieves 1.05 Gbps.
-  - **At 1% Loss:** WireGuard achieves 2.61 Gbps (96.3% retention, 2.0% TCP drop); `yip` achieves 0.98 Gbps (92.9% retention, **0.0% TCP drop**).
-  - **At 5% Loss:** WireGuard drops to **0.15 Gbps** (10.0% observed TCP packet loss, 94.5% throughput collapse); `yip` delivers **0.80 Gbps** (**76.2% goodput retention**, **0.0% observed TCP loss**).
-  - **Multiplier:** At 5% loss, `yip` delivers **5.33× higher goodput** than Linux kernel WireGuard.
+- **Results:** Pending: re-run with committed output. The only record is a table typed into `RESULTS.md` from one run of `run-netns-wireguard-comp.sh`, with no raw file committed, so no figures from it are published here (#561).
 
 ---
 

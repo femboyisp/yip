@@ -510,7 +510,7 @@ yipd --crypto-workers 4 /etc/yip/yipd.conf
 
 > [!IMPORTANT]
 > **Universal Compatibility First: You Do NOT Need AF_XDP**
-> `yip` does not require `AF_XDP`, eBPF or special NICs. The `AF_XDP` data path is opt-in (`driver=xdp`, #537); in copy mode it is slower than the kernel socket. The **Tier 1 Default Driver** uses standard Linux sockets (`epoll` + GSO/GRO + `recvmmsg`/`sendmmsg`). Measured tunnel throughput is below WireGuard's: in the WAN run, median of 24 runs, yip 214.9 Mbit/s against WireGuard 401.15 Mbit/s (single TCP stream, `crates/yip-bench/wan/results/summary.csv`); in the netns head-to-head, 1.05 Gbps against 2.71 Gbps (`crates/yip-bench/RESULTS.md`).
+> `yip` does not require `AF_XDP`, eBPF or special NICs. The `AF_XDP` data path is opt-in (`driver=xdp`, #537); in copy mode it is slower than the kernel socket. The **Tier 1 Default Driver** uses standard Linux sockets (`epoll` + GSO/GRO + `recvmmsg`/`sendmmsg`). Measured tunnel throughput is below WireGuard's: in the WAN run, median of 24 runs, yip 214.9 Mbit/s against WireGuard 401.15 Mbit/s (single TCP stream, `crates/yip-bench/wan/results/summary.csv`); the netns head-to-head (`run-netns-wireguard-comp.sh`) is pending: re-run with committed output.
 
 `yip` supports three interchangeable datapath driver backends within [`crates/yip-io`](../crates/yip-io). The protocol logic remains identical across all backends.
 

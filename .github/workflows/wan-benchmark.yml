@@ -157,23 +157,14 @@ jobs:
           fi
           bash crates/yip-bench/wan/collect.sh
 
-      # Refuse to propose results that name a tunnel no committed run measured.
+      # Refuse to propose results that name a tunnel no committed run
+      # measured, by CSV ID or label, in the snippet, README or RESULTS.md.
+      # Fails, instead of passing, when no tunnel row is found at all.
       - name: check results come from measured data
         if: steps.check-secrets.outputs.skip != 'true'
         run: |
           python3 crates/yip-bench/tests/test_graphs.py
-          python3 - <<'PY'
-          import csv, glob, re, sys
-          measured = set()
-          for p in glob.glob('crates/yip-bench/wan/results/2*/wan.csv'):
-              measured |= {r['tunnel'] for r in csv.DictReader(open(p))}
-          snippet = open('crates/yip-bench/wan/results/readme-snippet.md').read()
-          shown = set(re.findall(r'^\| `([^`]+)` \|', snippet, re.M))
-          extra = shown - measured
-          if extra:
-              sys.exit(f'README snippet names unmeasured tunnels: {sorted(extra)}')
-          print(f'README snippet tunnels all measured: {sorted(shown)}')
-          PY
+          python3 crates/yip-bench/wan/check_measured.py
 
       - name: teardown overlays
         if: always() && steps.check-secrets.outputs.skip != 'true'

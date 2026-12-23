@@ -14,8 +14,9 @@ and so produced a composite run that never happened.
 Usage:
     reduce_runs.py <output_csv> <input_csv> [<input_csv> ...]
 
-To summarise everything recorded so far:
-    reduce_runs.py results/summary.csv results/history.csv
+To summarise every committed run (this is how results/summary.csv is built;
+history.csv alone holds only 18 of the 24 EC2 runs):
+    reduce_runs.py results/summary.csv results/2*/wan.csv
 """
 import csv
 import statistics

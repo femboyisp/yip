@@ -206,20 +206,20 @@ When packet loss increases beyond 3% to 5%, the classical Mathis equation become
 
 ### Numerical Impact: LAN vs. WAN Throughput Collapse
 
-Consider the theoretical maximum TCP throughput calculated via the Mathis equation (MSS = 1,420 bytes, $C = 1.22$) across three distinct network environments:
+Consider the theoretical maximum TCP throughput calculated via the Mathis equation, with the same inputs as [`05-benchmarking-and-performance.md`](05-benchmarking-and-performance.md): MSS = 1,340 bytes (assumed), $C = 1.22$, and for the WAN column the measured RTT of this repo's EC2 runs (55.3 ms, the median idle baseline in `summary.csv`). The LAN and satellite columns are illustrative RTTs, not measurements:
 
-| Channel Loss Rate ($p$) | Local LAN (RTT = 0.5 ms) | Continental WAN (RTT = 60 ms) | Satellite / Intercontinental (RTT = 150 ms) |
+| Channel Loss Rate ($p$) | Local LAN (RTT = 0.5 ms) | EC2 continental WAN (RTT = 55.3 ms, measured) | Satellite / Intercontinental (RTT = 150 ms) |
 |:-----------------------|:----------------------------------------|:---------------------------------------------|:-----------------------------------------------------------|
-| **0.01% ($p = 0.0001$)**| 2,771 Mbit/s                            | 23.1 Mbit/s                                  | 9.2 Mbit/s                                                 |
-| **0.1% ($p = 0.001$)**  | 876.4 Mbit/s                            | 7.3 Mbit/s                                   | 2.9 Mbit/s                                                 |
-| **1.0% ($p = 0.01$)**   | 277.1 Mbit/s                            | 2.3 Mbit/s                                   | 0.92 Mbit/s                                                |
-| **3.0% ($p = 0.03$)**   | 159.9 Mbit/s                            | 1.33 Mbit/s (EC2 WireGuard, median of 24 runs: 1.2 Mbit/s) | 0.53 Mbit/s                                                |
-| **5.0% ($p = 0.05$)**   | 123.9 Mbit/s                            | 1.03 Mbit/s (EC2 WireGuard, median of 24 runs: 0.8 Mbit/s) | 0.41 Mbit/s                                                |
-| **10.0% ($p = 0.10$)**  | 87.6 Mbit/s                             | 0.73 Mbit/s (EC2 WireGuard, median of 24 runs: 0.5 Mbit/s) | 0.29 Mbit/s                                                |
+| **0.01% ($p = 0.0001$)**| 2,616 Mbit/s                            | 23.7 Mbit/s                                  | 8.7 Mbit/s                                                 |
+| **0.1% ($p = 0.001$)**  | 827.2 Mbit/s                            | 7.5 Mbit/s                                   | 2.8 Mbit/s                                                 |
+| **1.0% ($p = 0.01$)**   | 261.6 Mbit/s                            | 2.37 Mbit/s (EC2 WireGuard, median of 24 runs: 2.25 Mbit/s) | 0.87 Mbit/s                                                |
+| **3.0% ($p = 0.03$)**   | 151.0 Mbit/s                            | 1.37 Mbit/s (EC2 WireGuard, median of 24 runs: 1.2 Mbit/s) | 0.50 Mbit/s                                                |
+| **5.0% ($p = 0.05$)**   | 117.0 Mbit/s                            | 1.06 Mbit/s (EC2 WireGuard, median of 24 runs: 0.8 Mbit/s) | 0.39 Mbit/s                                                |
+| **10.0% ($p = 0.10$)**  | 82.7 Mbit/s                             | 0.75 Mbit/s (EC2 WireGuard, median of 24 runs: 0.5 Mbit/s) | 0.28 Mbit/s                                                |
 
-The measured EC2 WireGuard medians (`us-east-1` ↔ `us-west-2`, ~55 ms RTT, 24 runs) sit at or just below the Mathis bound:
+The measured EC2 WireGuard medians (`us-east-1` ↔ `us-west-2`, 24 runs) are below the Mathis bound at every loss rate, by about 5% at 1% loss and about a third at 10%:
 - In the clean laboratory (LAN, RTT = 0.5 ms), even 5% packet loss leaves enough bandwidth for interactive use because the 0.5 ms feedback loop allows the TCP sender to recover within a few milliseconds.
-- On a continental WAN (RTT = 60 ms), at 5% loss, the bound is 1.03 Mbit/s and measured WireGuard throughput is **0.8 Mbit/s**.
+- On the EC2 WAN (RTT = 55.3 ms), at 5% loss, the bound is 1.06 Mbit/s and measured WireGuard throughput is **0.8 Mbit/s**.
 - At 10% loss on the same WAN, WireGuard's median throughput is **0.5 Mbit/s**, against 401.15 Mbit/s clean (single stream).
 
 Why does TCP fall this far under loss? The answers lie in **Head-of-Line blocking**, **exponential backoff**, and **bufferbloat**.
@@ -338,7 +338,7 @@ Because reconstruction completes in sub-microsecond time, the repair overhead is
 
 ### Clean Performance & The Real-World Loss Dynamic
 
-On a clean path `yip` is slower than kernel WireGuard. Single-stream TCP over the EC2 WAN path was 214.9 Mbit/s for yip against 401.15 Mbit/s for WireGuard (median of 24 runs), and 1.05 against 2.71 Gbps in the local netns head-to-head ([`crates/yip-bench/RESULTS.md`](../crates/yip-bench/RESULTS.md)). An AF_XDP data path is opt-in (`driver=xdp`, #537); in copy mode it is slower than the kernel socket.
+On a clean path `yip` is slower than kernel WireGuard. Single-stream TCP over the EC2 WAN path was 214.9 Mbit/s for yip against 401.15 Mbit/s for WireGuard (median of 24 runs); the local netns head-to-head is pending: re-run with committed output. An AF_XDP data path is opt-in (`driver=xdp`, #537); in copy mode it is slower than the kernel socket.
 
 On cellular data, satellite, crowded Wi-Fi, and cross-continental WAN transit, packet loss is common. Once loss appears, **the order between WireGuard and yip reverses**.
 

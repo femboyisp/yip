@@ -98,6 +98,8 @@ jobs:
         run: |
           python3 crates/yip-bench/tests/test_graphs.py
           bash crates/yip-bench/wan/tests/test-collect.sh
+          bash crates/yip-bench/wan/tests/test-check-measured.sh
+          python3 crates/yip-bench/wan/check_measured.py
       - name: Benchmark script warm-up and failure handling (fake commands, no root)
         run: bash crates/yip-bench/tests/test-warmup.sh
       - name: Clippy

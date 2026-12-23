@@ -542,6 +542,8 @@ Harness: `sudo ./bin/yipd/tests/run-netns-wireguard-comp.sh ./target/release/yip
 
 ### Live Comparative Measurements
 
+> **Pending: re-run with committed output (#561).** This table was typed in from one run of `run-netns-wireguard-comp.sh`; no raw output file is committed. Do not cite these figures until a re-run commits its output.
+
 | Channel Condition | Protocol | TCP Throughput (Gbps) | Packet Loss (%) | RTT p50 (ms) | RTT p90 (ms) | RTT p99 (ms) |
 |:------------------|:---------|----------------------:|----------------:|-------------:|-------------:|-------------:|
 | **0% loss (baseline)** | Linux WireGuard (`wg0`) | 2.71 Gbps | 0.0% | 0.162 ms | 0.744 ms | 2.750 ms |
@@ -551,17 +553,9 @@ Harness: `sudo ./bin/yipd/tests/run-netns-wireguard-comp.sh ./target/release/yip
 | **5% netem loss** | Linux WireGuard (`wg0`) | 0.15 Gbps | 10.0% | 0.244 ms | 2.030 ms | 3.090 ms |
 | **5% netem loss** | `yip` Daemon (`yip0`) | 0.80 Gbps | 0.0% | 0.243 ms | 0.493 ms | 5.390 ms |
 
-### Executive Loss Resilience & Goodput Retention
+### Takeaways
 
-| Simulated Loss | WireGuard TCP Goodput | `yip` TCP Goodput | Goodput Retention (WireGuard) | Goodput Retention (`yip`) | Goodput Multiplier (`yip` vs WG) |
-|:---------------|----------------------:|------------------:|------------------------------:|--------------------------:|---------------------------------:|
-| **0% (Baseline)** | 2.71 Gbps | 1.05 Gbps | 100.0% | 100.0% | 0.39x |
-| **1% Loss** | 2.61 Gbps | 0.98 Gbps | 96.3% | **92.9%** | 0.38x |
-| **5% Loss** | 0.15 Gbps | 0.80 Gbps | 5.5% | **76.2%** | **5.33x** |
-
-### Key Architectural Takeaways
-1. **5.3x Goodput Superiority under Degraded Channels:** Under 5% channel packet loss, standard TCP congestion control over kernel WireGuard experiences severe packet drops (10.0% observed loss) and TCP window collapse down to **0.15 Gbps** (94.5% loss). By contrast, `yip`'s Cauchy Reed–Solomon erasure coding and hybrid ARQ top-up recover missing symbols in-place with **0.0% net TCP loss**, sustaining **0.80 Gbps** — delivering **5.33x higher goodput** than Linux WireGuard.
-2. **Sub-Millisecond Tail Latency:** Under clean network conditions, `yip` achieves a baseline p99 RTT of **0.510 ms** (compared to 2.750 ms on kernel WireGuard), demonstrating the sub-microsecond responsiveness of core-pinned symmetric flow processing and AVX2 SIMD matrix operations.
+In this single run, WireGuard's goodput fell sharply at 5% netem loss while yip's fell less, and yip's clean-path throughput was lower than WireGuard's. No multiplier or latency claim is drawn from it until a re-run commits its raw output.
 
 ---
 
@@ -809,6 +803,8 @@ cp wan.env.example wan.env   # edit HOST_A/HOST_B/SSH_KEY
 ./teardown.sh               # remove tunnels + netem
 ```
 <!-- WAN-BENCHMARK-END -->
+
+> **Provenance of `wan/results/summary.csv`:** The `t3.small` instance type is recorded for 18 of the 24 runs (`history.csv`). For the other 6 it is inferred: 4 are the second and third runs of best-of-3 sessions on the same two hosts as a labelled run, and 2 were made by the automated wan-benchmark job at commits where `aws-up.sh` defaulted to `t3.small` and the workflow set no instance type.
 
 ---
 

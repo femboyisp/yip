@@ -2,19 +2,19 @@
 """
 generate-architecture.py
 
-Deterministic vector SVG system architecture diagram generator for yip.
-Generates:
-  assets/architecture.svg
+SVG system architecture diagram generator for yip. Generates
+assets/architecture.svg (and assets/architecture.png via ImageMagick).
 
-Visualizes yip's dual-path pipeline:
-  1. Top: Control Plane (#6366f1) - BLAKE3, CA-Gated Mesh (yip-ca), NAT Hole-Punching & Relay (yip-rendezvous)
-  2. Middle: Data Plane Pipeline (#06b6d4) - TUN/TAP (64KB GSO/GRO), SPSC Shards, ChaCha20-Poly1305, Systematic Cauchy RS-FEC (#f97316)
-  3. Bottom Dual-Path:
-     - Fast Path (#10b981): Vectorized epoll sendmmsg on the kernel UDP socket; AF_XDP is opt-in
-       and experimental (#531), so the diagram must not claim AF_XDP speeds
-     - Stealth / Anti-DPI Path (#e11d48 / #f97316): uTLS Chrome JA4 Match + Xray-REALITY TLS 1.3/QUIC -> 4-Engine DPI Oracle
+Uses the yip-www theme (static/css/yip.css), the same as the bench charts
+and the social card: black background, #050505/#0b0b0b/#141414 surfaces,
+#1c1c1c/#2e2e2e borders, orange #ff6600 for loss recovery and yip
+highlights, blue #6ea8fe for the control plane, green #00ff88 for the
+kernel-socket fast path and red #ef4444 for stealth/DPI.
 
-Standard library only. Strict determinism (fixed formatting, no timestamps).
+Every line on the diagram must be true of the code on main. It states no
+benchmark figures (#561).
+
+Standard library only. Deterministic output (fixed formatting, no timestamps).
 """
 
 import argparse
@@ -23,38 +23,41 @@ import subprocess
 import sys
 import xml.etree.ElementTree as ET
 
-FONT_SANS = "ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif"
-FONT_MONO = "ui-monospace, SFMono-Regular, Menlo, monospace"
+FONT_SANS = "'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif"
+FONT_MONO = "'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace"
 
-# Theme Palette (GitHub Dark Mode aligned)
-COLOR_CANVAS_BG = "#0d1117"
-COLOR_CANVAS_BORDER = "#30363d"
-COLOR_CARD_BG = "#161b22"
-COLOR_SUB_CARD_BG = "#0d1117"
-COLOR_TEXT_WHITE = "#f0f6fc"
-COLOR_TEXT_MUTED = "#8b949e"
-COLOR_TEXT_DIM = "#6e7681"
+# yip-www theme (static/css/yip.css)
+COLOR_CANVAS_BG = "#000000"
+COLOR_CANVAS_BORDER = "#1c1c1c"
+COLOR_CARD_BG = "#0b0b0b"
+COLOR_SUB_CARD_BG = "#050505"
+COLOR_PILL_BG = "#141414"
+COLOR_CARD_BORDER = "#2e2e2e"
+COLOR_TEXT_WHITE = "#ededed"
+COLOR_TEXT_MUTED = "#b8b8b8"
+COLOR_TEXT_DIM = "#8a8a8a"
 
-# Domain Colors
-COLOR_CONTROL = "#6366f1"       # Indigo
-COLOR_CONTROL_LIGHT = "#818cf8"
-COLOR_CONTROL_BG = "#1e1b4b"
+# Domain accents. No tinted fills: every surface is a theme surface, and
+# the accent is carried by strokes and text only.
+COLOR_CONTROL = "#6ea8fe"       # control plane (cool blue)
+COLOR_CONTROL_LIGHT = "#6ea8fe"
+COLOR_CONTROL_BG = COLOR_PILL_BG
 
-COLOR_DATA = "#06b6d4"          # Cyan
-COLOR_DATA_LIGHT = "#22d3ee"
-COLOR_DATA_BG = "#083344"
+COLOR_DATA = "#ff6600"          # data plane: yip highlight (orange)
+COLOR_DATA_LIGHT = "#ff6600"
+COLOR_DATA_BG = COLOR_PILL_BG
 
-COLOR_FEC = "#f97316"           # Fox Orange / Amber
-COLOR_FEC_LIGHT = "#fb923c"
-COLOR_FEC_BG = "#431407"
+COLOR_FEC = "#ff6600"           # loss recovery (orange, primary accent)
+COLOR_FEC_LIGHT = "#ff6600"
+COLOR_FEC_BG = COLOR_PILL_BG
 
-COLOR_FAST = "#10b981"          # Emerald Green
-COLOR_FAST_LIGHT = "#34d399"
-COLOR_FAST_BG = "#064e3b"
+COLOR_FAST = "#00ff88"          # kernel-socket fast path (green)
+COLOR_FAST_LIGHT = "#00ff88"
+COLOR_FAST_BG = COLOR_PILL_BG
 
-COLOR_STEALTH = "#e11d48"       # Rose Red
-COLOR_STEALTH_LIGHT = "#fb7185"
-COLOR_STEALTH_BG = "#4c0519"
+COLOR_STEALTH = "#ef4444"       # stealth / DPI (red)
+COLOR_STEALTH_LIGHT = "#ef4444"
+COLOR_STEALTH_BG = COLOR_PILL_BG
 
 
 def escape_xml(s: str) -> str:
@@ -87,30 +90,30 @@ def build_architecture_svg() -> str:
 
     # Subtle gradients
     lines.append('    <linearGradient id="grad-control-card" x1="0%" y1="0%" x2="0%" y2="100%">')
-    lines.append('      <stop offset="0%" stop-color="#6366f1" stop-opacity="0.08" />')
-    lines.append('      <stop offset="100%" stop-color="#161b22" stop-opacity="0.95" />')
+    lines.append('      <stop offset="0%" stop-color="#050505" stop-opacity="1" />')
+    lines.append('      <stop offset="100%" stop-color="#050505" stop-opacity="1" />')
     lines.append('    </linearGradient>')
     lines.append('    <linearGradient id="grad-data-card" x1="0%" y1="0%" x2="0%" y2="100%">')
-    lines.append('      <stop offset="0%" stop-color="#06b6d4" stop-opacity="0.08" />')
-    lines.append('      <stop offset="100%" stop-color="#161b22" stop-opacity="0.95" />')
+    lines.append('      <stop offset="0%" stop-color="#050505" stop-opacity="1" />')
+    lines.append('      <stop offset="100%" stop-color="#050505" stop-opacity="1" />')
     lines.append('    </linearGradient>')
     lines.append('    <linearGradient id="grad-fast-card" x1="0%" y1="0%" x2="0%" y2="100%">')
-    lines.append('      <stop offset="0%" stop-color="#10b981" stop-opacity="0.08" />')
-    lines.append('      <stop offset="100%" stop-color="#161b22" stop-opacity="0.95" />')
+    lines.append('      <stop offset="0%" stop-color="#050505" stop-opacity="1" />')
+    lines.append('      <stop offset="100%" stop-color="#050505" stop-opacity="1" />')
     lines.append('    </linearGradient>')
     lines.append('    <linearGradient id="grad-stealth-card" x1="0%" y1="0%" x2="0%" y2="100%">')
-    lines.append('      <stop offset="0%" stop-color="#e11d48" stop-opacity="0.08" />')
-    lines.append('      <stop offset="100%" stop-color="#161b22" stop-opacity="0.95" />')
+    lines.append('      <stop offset="0%" stop-color="#050505" stop-opacity="1" />')
+    lines.append('      <stop offset="100%" stop-color="#050505" stop-opacity="1" />')
     lines.append('    </linearGradient>')
     lines.append('    <linearGradient id="grad-fec-subcard" x1="0%" y1="0%" x2="0%" y2="100%">')
-    lines.append('      <stop offset="0%" stop-color="#f97316" stop-opacity="0.12" />')
-    lines.append('      <stop offset="100%" stop-color="#0d1117" stop-opacity="0.98" />')
+    lines.append('      <stop offset="0%" stop-color="#050505" stop-opacity="1" />')
+    lines.append('      <stop offset="100%" stop-color="#050505" stop-opacity="1" />')
     lines.append('    </linearGradient>')
     lines.append('  </defs>')
 
     # Background Canvas
     lines.append('  <!-- Canvas Background -->')
-    lines.append(f'  <rect x="0.75" y="0.75" width="{w - 1.5:.2f}" height="{h - 1.5:.2f}" rx="12.00" fill="{COLOR_CANVAS_BG}" stroke="{COLOR_CANVAS_BORDER}" stroke-width="1.50" />')
+    lines.append(f'  <rect x="0.75" y="0.75" width="{w - 1.5:.2f}" height="{h - 1.5:.2f}" rx="10.00" fill="{COLOR_CANVAS_BG}" stroke="{COLOR_CANVAS_BORDER}" stroke-width="1.50" />')
 
     # =========================================================================
     # HEADER SECTION
@@ -124,14 +127,14 @@ def build_architecture_svg() -> str:
 
     # Title & Subtitle
     lines.append(f'    <text x="110.00" y="37.00" font-family="{FONT_SANS}" font-size="17" font-weight="700" fill="{COLOR_TEXT_WHITE}">DUAL-PATH SYSTEM ARCHITECTURE</text>')
-    lines.append(f'    <text x="110.00" y="55.00" font-family="{FONT_SANS}" font-size="11.5" fill="{COLOR_TEXT_MUTED}">Zero-Lock Sharded Data Plane &amp; Anti-DPI Subsystems</text>')
+    lines.append(f'    <text x="110.00" y="55.00" font-family="{FONT_SANS}" font-size="11.5" fill="{COLOR_TEXT_MUTED}">Sharded Data Plane, Loss Recovery &amp; Anti-DPI Transports</text>')
 
     # Feature Badges on right
     badges = [
         ("Sharded I/O", COLOR_FAST_BG, COLOR_FAST_LIGHT, COLOR_FAST),
         ("GF(256) RS-FEC", COLOR_FEC_BG, COLOR_FEC_LIGHT, COLOR_FEC),
         ("t-of-n Threshold CA", COLOR_CONTROL_BG, COLOR_CONTROL_LIGHT, COLOR_CONTROL),
-        ("ML-KEM-512 PQ", COLOR_CONTROL_BG, COLOR_CONTROL_LIGHT, COLOR_CONTROL),
+        ("ML-KEM-768 PQ", COLOR_CONTROL_BG, COLOR_CONTROL_LIGHT, COLOR_CONTROL),
     ]
     bx = w - 24
     for btext, bbg, bfg, bborder in reversed(badges):
@@ -154,7 +157,7 @@ def build_architecture_svg() -> str:
     # Section Header Pill with generous padding
     lines.append(f'    <rect x="36.00" y="84.00" width="124.00" height="18.00" rx="4.00" fill="{COLOR_CONTROL_BG}" stroke="{COLOR_CONTROL}" stroke-width="1.00" />')
     lines.append(f'    <text x="98.00" y="97.00" font-family="{FONT_MONO}" font-size="10" font-weight="700" fill="{COLOR_CONTROL_LIGHT}" text-anchor="middle">CONTROL PLANE</text>')
-    lines.append(f'    <text x="172.00" y="97.00" font-family="{FONT_SANS}" font-size="11" fill="{COLOR_TEXT_MUTED}">Out-of-band orchestration, cryptographic session management &amp; topology mesh discovery</text>')
+    lines.append(f'    <text x="172.00" y="97.00" font-family="{FONT_SANS}" font-size="11" fill="{COLOR_TEXT_MUTED}">Session keys, certificate admission &amp; peer discovery</text>')
 
     # 3 Control Plane Modules
     card_w = 312.00
@@ -165,27 +168,27 @@ def build_architecture_svg() -> str:
 
     # Module 1: PQ Hybrid Key-Derivation
     m1_x = start_x
-    lines.append(f'    <rect x="{m1_x:.2f}" y="{card_y:.2f}" width="{card_w:.2f}" height="{card_h:.2f}" rx="6.00" fill="{COLOR_SUB_CARD_BG}" stroke="{COLOR_CANVAS_BORDER}" stroke-width="1.00" />')
+    lines.append(f'    <rect x="{m1_x:.2f}" y="{card_y:.2f}" width="{card_w:.2f}" height="{card_h:.2f}" rx="6.00" fill="{COLOR_SUB_CARD_BG}" stroke="{COLOR_CARD_BORDER}" stroke-width="1.00" />')
     lines.append(f'    <text x="{m1_x + 12:.2f}" y="{card_y + 17:.2f}" font-family="{FONT_SANS}" font-size="12" font-weight="700" fill="{COLOR_TEXT_WHITE}">PQ Hybrid Handshake &amp; KDF</text>')
-    lines.append(f'    <text x="{m1_x + 12:.2f}" y="{card_y + 33:.2f}" font-family="{FONT_SANS}" font-size="10.5" fill="{COLOR_TEXT_MUTED}">• ML-KEM-512 (FIPS 203) + X25519</text>')
+    lines.append(f'    <text x="{m1_x + 12:.2f}" y="{card_y + 33:.2f}" font-family="{FONT_SANS}" font-size="10.5" fill="{COLOR_TEXT_MUTED}">• ML-KEM-768 (default; 512/1024) + X25519</text>')
     lines.append(f'    <text x="{m1_x + 12:.2f}" y="{card_y + 49:.2f}" font-family="{FONT_SANS}" font-size="10.5" fill="{COLOR_TEXT_MUTED}">• PQNoise-IKpsk2 Token Sequencing</text>')
-    lines.append(f'    <text x="{m1_x + 12:.2f}" y="{card_y + 65:.2f}" font-family="{FONT_SANS}" font-size="10.5" fill="{COLOR_CONTROL_LIGHT}">• Ephemeral Rekeying (120s Ratchet)</text>')
+    lines.append(f'    <text x="{m1_x + 12:.2f}" y="{card_y + 65:.2f}" font-family="{FONT_SANS}" font-size="10.5" fill="{COLOR_CONTROL_LIGHT}">• Epoch keys step every 96-120 s</text>')
 
     # Module 2: Decentralized Threshold CA (yip-ca)
     m2_x = m1_x + card_w + gap
-    lines.append(f'    <rect x="{m2_x:.2f}" y="{card_y:.2f}" width="{card_w:.2f}" height="{card_h:.2f}" rx="6.00" fill="{COLOR_SUB_CARD_BG}" stroke="{COLOR_CANVAS_BORDER}" stroke-width="1.00" />')
+    lines.append(f'    <rect x="{m2_x:.2f}" y="{card_y:.2f}" width="{card_w:.2f}" height="{card_h:.2f}" rx="6.00" fill="{COLOR_SUB_CARD_BG}" stroke="{COLOR_CARD_BORDER}" stroke-width="1.00" />')
     lines.append(f'    <text x="{m2_x + 12:.2f}" y="{card_y + 17:.2f}" font-family="{FONT_SANS}" font-size="12" font-weight="700" fill="{COLOR_TEXT_WHITE}">Threshold CA Quorum <tspan fill="{COLOR_CONTROL_LIGHT}" font-family="{FONT_MONO}" font-size="11">(yip-ca)</tspan></text>')
     lines.append(f'    <text x="{m2_x + 12:.2f}" y="{card_y + 33:.2f}" font-family="{FONT_SANS}" font-size="10.5" fill="{COLOR_TEXT_MUTED}">• t-of-n FROST (RFC 9591) + ROAST</text>')
-    lines.append(f'    <text x="{m2_x + 12:.2f}" y="{card_y + 49:.2f}" font-family="{FONT_SANS}" font-size="10.5" fill="{COLOR_TEXT_MUTED}">• Byzantine Fault Tolerant Signers</text>')
-    lines.append(f'    <text x="{m2_x + 12:.2f}" y="{card_y + 65:.2f}" font-family="{FONT_SANS}" font-size="10.5" fill="{COLOR_CONTROL_LIGHT}">• Proactive Refresh &amp; 70% TTL Renewal</text>')
+    lines.append(f'    <text x="{m2_x + 12:.2f}" y="{card_y + 49:.2f}" font-family="{FONT_SANS}" font-size="10.5" fill="{COLOR_TEXT_MUTED}">• Any t of n signers can issue</text>')
+    lines.append(f'    <text x="{m2_x + 12:.2f}" y="{card_y + 65:.2f}" font-family="{FONT_SANS}" font-size="10.5" fill="{COLOR_CONTROL_LIGHT}">• yipd renews at 70% of cert TTL</text>')
 
     # Module 3: NAT Hole-Punching & Relay (yip-rendezvous)
     m3_x = m2_x + card_w + gap
-    lines.append(f'    <rect x="{m3_x:.2f}" y="{card_y:.2f}" width="{card_w:.2f}" height="{card_h:.2f}" rx="6.00" fill="{COLOR_SUB_CARD_BG}" stroke="{COLOR_CANVAS_BORDER}" stroke-width="1.00" />')
+    lines.append(f'    <rect x="{m3_x:.2f}" y="{card_y:.2f}" width="{card_w:.2f}" height="{card_h:.2f}" rx="6.00" fill="{COLOR_SUB_CARD_BG}" stroke="{COLOR_CARD_BORDER}" stroke-width="1.00" />')
     lines.append(f'    <text x="{m3_x + 12:.2f}" y="{card_y + 17:.2f}" font-family="{FONT_SANS}" font-size="12" font-weight="700" fill="{COLOR_TEXT_WHITE}">NAT Traversal &amp; Relay <tspan fill="{COLOR_CONTROL_LIGHT}" font-family="{FONT_MONO}" font-size="11">(yip-rendezvous)</tspan></text>')
     lines.append(f'    <text x="{m3_x + 12:.2f}" y="{card_y + 33:.2f}" font-family="{FONT_SANS}" font-size="10.5" fill="{COLOR_TEXT_MUTED}">• Reflexive Address from Peers (#527)</text>')
-    lines.append(f'    <text x="{m3_x + 12:.2f}" y="{card_y + 49:.2f}" font-family="{FONT_SANS}" font-size="10.5" fill="{COLOR_TEXT_MUTED}">• Symmetric NAT UDP Port Prediction</text>')
-    lines.append(f'    <text x="{m3_x + 12:.2f}" y="{card_y + 65:.2f}" font-family="{FONT_SANS}" font-size="10.5" fill="{COLOR_CONTROL_LIGHT}">• Low-Latency Auto-Fallback Derp Relay</text>')
+    lines.append(f'    <text x="{m3_x + 12:.2f}" y="{card_y + 49:.2f}" font-family="{FONT_SANS}" font-size="10.5" fill="{COLOR_TEXT_MUTED}">• Rendezvous-coordinated hole punching</text>')
+    lines.append(f'    <text x="{m3_x + 12:.2f}" y="{card_y + 65:.2f}" font-family="{FONT_SANS}" font-size="10.5" fill="{COLOR_CONTROL_LIGHT}">• Rendezvous relay fallback</text>')
     lines.append('  </g>')
 
     # Connectors: Control Plane -> Data Plane
@@ -193,8 +196,8 @@ def build_architecture_svg() -> str:
     lines.append('  <g id="connectors-control-to-data">')
     # Connector 1: Keys/Tokens from PQNoise/BLAKE3 to AEAD
     lines.append(f'    <path d="M 192.00 182.00 L 192.00 206.00 L 644.00 206.00 L 644.00 232.00" fill="none" stroke="{COLOR_CONTROL}" stroke-width="1.40" stroke-dasharray="3,3" marker-end="url(#arrow-ctrl)" />')
-    lines.append(f'    <rect x="250.00" y="198.00" width="168.00" height="16.00" rx="3.00" fill="{COLOR_CANVAS_BG}" stroke="{COLOR_CONTROL}" stroke-width="0.80" />')
-    lines.append(f'    <text x="334.00" y="210.00" font-family="{FONT_MONO}" font-size="9" font-weight="600" fill="{COLOR_CONTROL_LIGHT}" text-anchor="middle">Hybrid Keys &amp; Ratchet State</text>')
+    lines.append(f'    <rect x="290.00" y="198.00" width="88.00" height="16.00" rx="3.00" fill="{COLOR_CANVAS_BG}" stroke="{COLOR_CONTROL}" stroke-width="0.80" />')
+    lines.append(f'    <text x="334.00" y="210.00" font-family="{FONT_MONO}" font-size="9" font-weight="600" fill="{COLOR_CONTROL_LIGHT}" text-anchor="middle">Session Keys</text>')
 
     # Connector 2: Topology / Peer routing from Mesh to SPSC Shards
     lines.append(f'    <path d="M 520.00 182.00 L 520.00 218.00 L 396.00 218.00 L 396.00 232.00" fill="none" stroke="{COLOR_CONTROL}" stroke-width="1.40" stroke-dasharray="3,3" marker-end="url(#arrow-ctrl)" />')
@@ -214,7 +217,7 @@ def build_architecture_svg() -> str:
     # Section Header Pill with generous padding
     lines.append(f'    <rect x="36.00" y="246.00" width="164.00" height="18.00" rx="4.00" fill="{COLOR_DATA_BG}" stroke="{COLOR_DATA}" stroke-width="1.00" />')
     lines.append(f'    <text x="118.00" y="259.00" font-family="{FONT_MONO}" font-size="10" font-weight="700" fill="{COLOR_DATA_LIGHT}" text-anchor="middle">DATA PLANE PIPELINE</text>')
-    lines.append(f'    <text x="212.00" y="259.00" font-family="{FONT_SANS}" font-size="11" fill="{COLOR_TEXT_MUTED}">Zero-lock ingress coalescing, ring buffer sharding, SIMD cryptography, and erasure coding</text>')
+    lines.append(f'    <text x="212.00" y="259.00" font-family="{FONT_SANS}" font-size="11" fill="{COLOR_TEXT_MUTED}">TUN offload, per-shard rings, AEAD and erasure coding</text>')
 
     # 4 Pipeline Stages
     d_card_w = 224.00
@@ -225,13 +228,12 @@ def build_architecture_svg() -> str:
 
     # Stage 1: Linux TUN/TAP Device
     s1_x = d_start_x
-    lines.append(f'    <rect x="{s1_x:.2f}" y="{d_card_y:.2f}" width="{d_card_w:.2f}" height="{d_card_h:.2f}" rx="6.00" fill="{COLOR_SUB_CARD_BG}" stroke="{COLOR_CANVAS_BORDER}" stroke-width="1.00" />')
+    lines.append(f'    <rect x="{s1_x:.2f}" y="{d_card_y:.2f}" width="{d_card_w:.2f}" height="{d_card_h:.2f}" rx="6.00" fill="{COLOR_SUB_CARD_BG}" stroke="{COLOR_CARD_BORDER}" stroke-width="1.00" />')
     lines.append(f'    <text x="{s1_x + 10:.2f}" y="{d_card_y + 16:.2f}" font-family="{FONT_MONO}" font-size="9" font-weight="700" fill="{COLOR_DATA_LIGHT}">STAGE 01 • INGRESS</text>')
     lines.append(f'    <text x="{s1_x + 10:.2f}" y="{d_card_y + 32:.2f}" font-family="{FONT_SANS}" font-size="12" font-weight="700" fill="{COLOR_TEXT_WHITE}">Linux TUN/TAP Device</text>')
-    lines.append(f'    <text x="{s1_x + 10:.2f}" y="{d_card_y + 48:.2f}" font-family="{FONT_MONO}" font-size="10" font-weight="600" fill="{COLOR_DATA}">64KB GSO / GRO Coalescing</text>')
-    lines.append(f'    <text x="{s1_x + 10:.2f}" y="{d_card_y + 68:.2f}" font-family="{FONT_SANS}" font-size="10.5" fill="{COLOR_TEXT_MUTED}">• Multi-Queue kernel descriptors</text>')
-    lines.append(f'    <text x="{s1_x + 10:.2f}" y="{d_card_y + 84:.2f}" font-family="{FONT_SANS}" font-size="10.5" fill="{COLOR_TEXT_MUTED}">• Vectorized packet slicing</text>')
-    lines.append(f'    <text x="{s1_x + 10:.2f}" y="{d_card_y + 100:.2f}" font-family="{FONT_SANS}" font-size="10.5" fill="{COLOR_TEXT_MUTED}">• Zero-allocation page recycling</text>')
+    lines.append(f'    <text x="{s1_x + 10:.2f}" y="{d_card_y + 48:.2f}" font-family="{FONT_MONO}" font-size="10" font-weight="600" fill="{COLOR_DATA}">GSO / GRO (virtio_net_hdr)</text>')
+    lines.append(f'    <text x="{s1_x + 10:.2f}" y="{d_card_y + 68:.2f}" font-family="{FONT_SANS}" font-size="10.5" fill="{COLOR_TEXT_MUTED}">• One TUN queue per shard</text>')
+    lines.append(f'    <text x="{s1_x + 10:.2f}" y="{d_card_y + 84:.2f}" font-family="{FONT_SANS}" font-size="10.5" fill="{COLOR_TEXT_MUTED}">• TUN (L3) or TAP (L2) mode</text>')
 
     # Inter-stage Arrow 1 -> 2
     a1_x1 = s1_x + d_card_w
@@ -241,13 +243,12 @@ def build_architecture_svg() -> str:
 
     # Stage 2: Lock-Free SPSC Shards
     s2_x = s1_x + d_card_w + d_gap
-    lines.append(f'    <rect x="{s2_x:.2f}" y="{d_card_y:.2f}" width="{d_card_w:.2f}" height="{d_card_h:.2f}" rx="6.00" fill="{COLOR_SUB_CARD_BG}" stroke="{COLOR_CANVAS_BORDER}" stroke-width="1.00" />')
+    lines.append(f'    <rect x="{s2_x:.2f}" y="{d_card_y:.2f}" width="{d_card_w:.2f}" height="{d_card_h:.2f}" rx="6.00" fill="{COLOR_SUB_CARD_BG}" stroke="{COLOR_CARD_BORDER}" stroke-width="1.00" />')
     lines.append(f'    <text x="{s2_x + 10:.2f}" y="{d_card_y + 16:.2f}" font-family="{FONT_MONO}" font-size="9" font-weight="700" fill="{COLOR_DATA_LIGHT}">STAGE 02 • SHARDING</text>')
     lines.append(f'    <text x="{s2_x + 10:.2f}" y="{d_card_y + 32:.2f}" font-family="{FONT_SANS}" font-size="12" font-weight="700" fill="{COLOR_TEXT_WHITE}">Lock-Free SPSC Shards</text>')
     lines.append(f'    <text x="{s2_x + 10:.2f}" y="{d_card_y + 48:.2f}" font-family="{FONT_MONO}" font-size="10" font-weight="600" fill="{COLOR_DATA}">Shard 0 .. Shard N Rings</text>')
-    lines.append(f'    <text x="{s2_x + 10:.2f}" y="{d_card_y + 68:.2f}" font-family="{FONT_SANS}" font-size="10.5" fill="{COLOR_TEXT_MUTED}">• 128-byte cacheline isolation</text>')
-    lines.append(f'    <text x="{s2_x + 10:.2f}" y="{d_card_y + 84:.2f}" font-family="{FONT_SANS}" font-size="10.5" fill="{COLOR_TEXT_MUTED}">• Dedicated core pinning &amp; affinity</text>')
-    lines.append(f'    <text x="{s2_x + 10:.2f}" y="{d_card_y + 100:.2f}" font-family="{FONT_SANS}" font-size="10.5" fill="{COLOR_TEXT_MUTED}">• 0 lock contention across cores</text>')
+    lines.append(f'    <text x="{s2_x + 10:.2f}" y="{d_card_y + 68:.2f}" font-family="{FONT_SANS}" font-size="10.5" fill="{COLOR_TEXT_MUTED}">• Cache-padded SPSC ring indices</text>')
+    lines.append(f'    <text x="{s2_x + 10:.2f}" y="{d_card_y + 84:.2f}" font-family="{FONT_SANS}" font-size="10.5" fill="{COLOR_TEXT_MUTED}">• Optional per-shard core pinning</text>')
 
     # Inter-stage Arrow 2 -> 3
     a2_x1 = s2_x + d_card_w
@@ -256,13 +257,13 @@ def build_architecture_svg() -> str:
 
     # Stage 3: ChaCha20-Poly1305 AEAD
     s3_x = s2_x + d_card_w + d_gap
-    lines.append(f'    <rect x="{s3_x:.2f}" y="{d_card_y:.2f}" width="{d_card_w:.2f}" height="{d_card_h:.2f}" rx="6.00" fill="{COLOR_SUB_CARD_BG}" stroke="{COLOR_CANVAS_BORDER}" stroke-width="1.00" />')
+    lines.append(f'    <rect x="{s3_x:.2f}" y="{d_card_y:.2f}" width="{d_card_w:.2f}" height="{d_card_h:.2f}" rx="6.00" fill="{COLOR_SUB_CARD_BG}" stroke="{COLOR_CARD_BORDER}" stroke-width="1.00" />')
     lines.append(f'    <text x="{s3_x + 10:.2f}" y="{d_card_y + 16:.2f}" font-family="{FONT_MONO}" font-size="9" font-weight="700" fill="{COLOR_DATA_LIGHT}">STAGE 03 • CRYPTO</text>')
     lines.append(f'    <text x="{s3_x + 10:.2f}" y="{d_card_y + 32:.2f}" font-family="{FONT_SANS}" font-size="12" font-weight="700" fill="{COLOR_TEXT_WHITE}">ChaCha20-Poly1305 AEAD</text>')
-    lines.append(f'    <text x="{s3_x + 10:.2f}" y="{d_card_y + 48:.2f}" font-family="{FONT_MONO}" font-size="10" font-weight="600" fill="{COLOR_DATA}">Noise-IKpsk2 • 120s Ratchet</text>')
-    lines.append(f'    <text x="{s3_x + 10:.2f}" y="{d_card_y + 68:.2f}" font-family="{FONT_SANS}" font-size="10.5" fill="{COLOR_TEXT_MUTED}">• AVX2 / NEON SIMD acceleration</text>')
+    lines.append(f'    <text x="{s3_x + 10:.2f}" y="{d_card_y + 48:.2f}" font-family="{FONT_MONO}" font-size="10" font-weight="600" fill="{COLOR_DATA}">PQNoise-IKpsk2 session keys</text>')
+    lines.append(f'    <text x="{s3_x + 10:.2f}" y="{d_card_y + 68:.2f}" font-family="{FONT_SANS}" font-size="10.5" fill="{COLOR_TEXT_MUTED}">• ring crate AEAD backend</text>')
     lines.append(f'    <text x="{s3_x + 10:.2f}" y="{d_card_y + 84:.2f}" font-family="{FONT_SANS}" font-size="10.5" fill="{COLOR_TEXT_MUTED}">• Bitmap sliding replay window</text>')
-    lines.append(f'    <text x="{s3_x + 10:.2f}" y="{d_card_y + 100:.2f}" font-family="{FONT_SANS}" font-size="10.5" fill="{COLOR_TEXT_MUTED}">• WireGuard-compatible framing</text>')
+    lines.append(f'    <text x="{s3_x + 10:.2f}" y="{d_card_y + 100:.2f}" font-family="{FONT_SANS}" font-size="10.5" fill="{COLOR_TEXT_MUTED}">• Keyed header protection (yip-wire)</text>')
 
     # Inter-stage Arrow 3 -> 4
     a3_x1 = s3_x + d_card_w
@@ -276,8 +277,8 @@ def build_architecture_svg() -> str:
     lines.append(f'    <text x="{s4_x + 10:.2f}" y="{d_card_y + 32:.2f}" font-family="{FONT_SANS}" font-size="12" font-weight="700" fill="{COLOR_TEXT_WHITE}">Systematic Cauchy RS-FEC</text>')
     lines.append(f'    <text x="{s4_x + 10:.2f}" y="{d_card_y + 48:.2f}" font-family="{FONT_MONO}" font-size="10" font-weight="600" fill="{COLOR_FEC}">GF(256) SIMD Cauchy RS</text>')
     lines.append(f'    <text x="{s4_x + 10:.2f}" y="{d_card_y + 68:.2f}" font-family="{FONT_SANS}" font-size="10.5" fill="{COLOR_TEXT_WHITE}">• Systematic Cauchy generator</text>')
-    lines.append(f'    <text x="{s4_x + 10:.2f}" y="{d_card_y + 84:.2f}" font-family="{FONT_SANS}" font-size="10.5" fill="{COLOR_TEXT_WHITE}">• Random Linear Network Coding</text>')
-    lines.append(f'    <text x="{s4_x + 10:.2f}" y="{d_card_y + 100:.2f}" font-family="{FONT_SANS}" font-size="10.5" font-weight="600" fill="{COLOR_FEC_LIGHT}">• 0-RTT Recovery up to 30% loss</text>')
+    lines.append(f'    <text x="{s4_x + 10:.2f}" y="{d_card_y + 84:.2f}" font-family="{FONT_SANS}" font-size="10.5" fill="{COLOR_TEXT_WHITE}">• SIMD GF(256) kernels (x86, NEON)</text>')
+    lines.append(f'    <text x="{s4_x + 10:.2f}" y="{d_card_y + 100:.2f}" font-family="{FONT_SANS}" font-size="10.5" font-weight="600" fill="{COLOR_FEC_LIGHT}">• Parity adapts to measured loss</text>')
     lines.append('  </g>')
 
     # =========================================================================
@@ -300,20 +301,20 @@ def build_architecture_svg() -> str:
     lines.append(f'    <path d="M 892.00 392.00 L 892.00 412.00 L 520.00 412.00 L 520.00 {disp_y:.2f}" fill="none" stroke="{COLOR_FEC}" stroke-width="1.60" marker-end="url(#arrow-fec)" />')
 
     # Router Card Box
-    lines.append(f'    <rect x="{disp_x:.2f}" y="{disp_y:.2f}" width="{disp_w:.2f}" height="{disp_h:.2f}" rx="5.00" fill="{COLOR_CARD_BG}" stroke="{COLOR_CANVAS_BORDER}" stroke-width="1.20" />')
+    lines.append(f'    <rect x="{disp_x:.2f}" y="{disp_y:.2f}" width="{disp_w:.2f}" height="{disp_h:.2f}" rx="5.00" fill="{COLOR_CARD_BG}" stroke="{COLOR_CARD_BORDER}" stroke-width="1.20" />')
     # Vector branch arrow icon
     lines.append(f'    <path d="M 404.00,434.00 L 413.00,434.00 M 413.00,434.00 L 417.00,430.00 M 413.00,434.00 L 417.00,438.00" fill="none" stroke="{COLOR_TEXT_WHITE}" stroke-width="1.50" stroke-linecap="round" />')
-    lines.append(f'    <text x="528.00" y="438.00" font-family="{FONT_MONO}" font-size="10" font-weight="700" fill="{COLOR_TEXT_WHITE}" text-anchor="middle">DYNAMIC TRANSPORT ROUTER</text>')
+    lines.append(f'    <text x="528.00" y="438.00" font-family="{FONT_MONO}" font-size="10" font-weight="700" fill="{COLOR_TEXT_WHITE}" text-anchor="middle">TRANSPORT (transport= in config)</text>')
 
     # Fork 1: Dispatcher Left to Fast Path (leaves router left at x=390, y=434 -> drops into Fast Path at x=266, y=460)
     lines.append(f'    <path d="M {disp_x:.2f} 434.00 L 266.00 434.00 L 266.00 460.00" fill="none" stroke="{COLOR_FAST}" stroke-width="1.60" marker-end="url(#arrow-fast)" />')
     lines.append(f'    <rect x="254.00" y="425.00" width="124.00" height="18.00" rx="3.00" fill="{COLOR_CANVAS_BG}" stroke="{COLOR_FAST}" stroke-width="0.80" />')
-    lines.append(f'    <text x="316.00" y="437.00" font-family="{FONT_SANS}" font-size="9" font-weight="600" fill="{COLOR_FAST_LIGHT}" text-anchor="middle">High-Throughput DC/WAN</text>')
+    lines.append(f'    <text x="316.00" y="437.00" font-family="{FONT_SANS}" font-size="9" font-weight="600" fill="{COLOR_FAST_LIGHT}" text-anchor="middle">raw UDP (default)</text>')
 
     # Fork 2: Dispatcher Right to Stealth Path (leaves router right at x=650, y=434 -> drops into Stealth Path at x=774, y=460)
     lines.append(f'    <path d="M {disp_x + disp_w:.2f} 434.00 L 774.00 434.00 L 774.00 460.00" fill="none" stroke="{COLOR_STEALTH}" stroke-width="1.60" marker-end="url(#arrow-stealth)" />')
-    lines.append(f'    <rect x="662.00" y="425.00" width="112.00" height="18.00" rx="3.00" fill="{COLOR_CANVAS_BG}" stroke="{COLOR_STEALTH}" stroke-width="0.80" />')
-    lines.append(f'    <text x="718.00" y="437.00" font-family="{FONT_SANS}" font-size="9" font-weight="600" fill="{COLOR_STEALTH_LIGHT}" text-anchor="middle">Adversarial / DPI</text>')
+    lines.append(f'    <rect x="682.00" y="425.00" width="72.00" height="18.00" rx="3.00" fill="{COLOR_CANVAS_BG}" stroke="{COLOR_STEALTH}" stroke-width="0.80" />')
+    lines.append(f'    <text x="718.00" y="437.00" font-family="{FONT_SANS}" font-size="9" font-weight="600" fill="{COLOR_STEALTH_LIGHT}" text-anchor="middle">quic / tls</text>')
     lines.append('  </g>')
 
     # =========================================================================
@@ -336,23 +337,23 @@ def build_architecture_svg() -> str:
     # Header Pill with generous padding
     lines.append(f'    <rect x="{fp_x + 12:.2f}" y="{bottom_y + 12:.2f}" width="196.00" height="18.00" rx="4.00" fill="{COLOR_FAST_BG}" stroke="{COLOR_FAST}" stroke-width="1.00" />')
     lines.append(f'    <text x="{fp_x + 110:.2f}" y="{bottom_y + 25:.2f}" font-family="{FONT_MONO}" font-size="10" font-weight="700" fill="{COLOR_FAST_LIGHT}" text-anchor="middle">FAST PATH • KERNEL SOCKETS</text>')
-    lines.append(f'    <text x="{fp_x + 220:.2f}" y="{bottom_y + 25:.2f}" font-family="{FONT_SANS}" font-size="11" fill="{COLOR_TEXT_MUTED}">Batched kernel UDP; AF_XDP opt-in (#531)</text>')
+    lines.append(f'    <text x="{fp_x + 220:.2f}" y="{bottom_y + 25:.2f}" font-family="{FONT_SANS}" font-size="11" fill="{COLOR_TEXT_MUTED}">Batched kernel UDP; AF_XDP opt-in (#537)</text>')
 
     # Inner Card 1: AF_XDP, opt-in and experimental (#531)
     ic1_y = bottom_y + 38.00
     ic1_h = 58.00
     ic1_w = bottom_w - 24.00
-    lines.append(f'    <rect x="{fp_x + 12:.2f}" y="{ic1_y:.2f}" width="{ic1_w:.2f}" height="{ic1_h:.2f}" rx="6.00" fill="{COLOR_SUB_CARD_BG}" stroke="{COLOR_CANVAS_BORDER}" stroke-width="1.00" />')
-    lines.append(f'    <text x="{fp_x + 22:.2f}" y="{ic1_y + 18:.2f}" font-family="{FONT_SANS}" font-size="12" font-weight="700" fill="{COLOR_TEXT_WHITE}">AF_XDP Rings <tspan fill="{COLOR_FAST_LIGHT}" font-family="{FONT_MONO}" font-size="11">(opt-in, #531)</tspan></text>')
+    lines.append(f'    <rect x="{fp_x + 12:.2f}" y="{ic1_y:.2f}" width="{ic1_w:.2f}" height="{ic1_h:.2f}" rx="6.00" fill="{COLOR_SUB_CARD_BG}" stroke="{COLOR_CARD_BORDER}" stroke-width="1.00" />')
+    lines.append(f'    <text x="{fp_x + 22:.2f}" y="{ic1_y + 18:.2f}" font-family="{FONT_SANS}" font-size="12" font-weight="700" fill="{COLOR_TEXT_WHITE}">AF_XDP Rings <tspan fill="{COLOR_FAST_LIGHT}" font-family="{FONT_MONO}" font-size="11">(opt-in, #537)</tspan></text>')
     lines.append(f'    <text x="{fp_x + 22:.2f}" y="{ic1_y + 34:.2f}" font-family="{FONT_SANS}" font-size="10.5" fill="{COLOR_TEXT_MUTED}">• driver=xdp: one AF_XDP socket per RX queue</text>')
-    lines.append(f'    <text x="{fp_x + 22:.2f}" y="{ic1_y + 50:.2f}" font-family="{FONT_SANS}" font-size="10.5" fill="{COLOR_TEXT_MUTED}">• Experimental; copy mode is slower than the socket</text>')
+    lines.append(f'    <text x="{fp_x + 22:.2f}" y="{ic1_y + 50:.2f}" font-family="{FONT_SANS}" font-size="10.5" fill="{COLOR_TEXT_MUTED}">• Copy mode is slower than the kernel socket</text>')
 
     # Inner Card 2: Vectorized epoll sendmmsg
     ic2_y = ic1_y + ic1_h + 8.00
-    lines.append(f'    <rect x="{fp_x + 12:.2f}" y="{ic2_y:.2f}" width="{ic1_w:.2f}" height="{ic1_h:.2f}" rx="6.00" fill="{COLOR_SUB_CARD_BG}" stroke="{COLOR_CANVAS_BORDER}" stroke-width="1.00" />')
+    lines.append(f'    <rect x="{fp_x + 12:.2f}" y="{ic2_y:.2f}" width="{ic1_w:.2f}" height="{ic1_h:.2f}" rx="6.00" fill="{COLOR_SUB_CARD_BG}" stroke="{COLOR_CARD_BORDER}" stroke-width="1.00" />')
     lines.append(f'    <text x="{fp_x + 22:.2f}" y="{ic2_y + 18:.2f}" font-family="{FONT_SANS}" font-size="12" font-weight="700" fill="{COLOR_TEXT_WHITE}">Vectorized epoll sendmmsg / recvmmsg</text>')
-    lines.append(f'    <text x="{fp_x + 22:.2f}" y="{ic2_y + 34:.2f}" font-family="{FONT_SANS}" font-size="10.5" fill="{COLOR_TEXT_MUTED}">• 1024-packet batch descriptor submission per syscall</text>')
-    lines.append(f'    <text x="{fp_x + 22:.2f}" y="{ic2_y + 50:.2f}" font-family="{FONT_SANS}" font-size="10.5" fill="{COLOR_TEXT_MUTED}">• Edge-triggered vector notification with 0 jitter</text>')
+    lines.append(f'    <text x="{fp_x + 22:.2f}" y="{ic2_y + 34:.2f}" font-family="{FONT_SANS}" font-size="10.5" fill="{COLOR_TEXT_MUTED}">• Batched receives, one syscall per burst</text>')
+    lines.append(f'    <text x="{fp_x + 22:.2f}" y="{ic2_y + 50:.2f}" font-family="{FONT_SANS}" font-size="10.5" fill="{COLOR_TEXT_MUTED}">• UDP_SEGMENT GSO sends for runs to one peer</text>')
 
     # Outcome Banner (vector lightning bolt)
     out1_y = ic2_y + ic1_h + 8.00
@@ -372,28 +373,28 @@ def build_architecture_svg() -> str:
     # Header Pill with generous padding
     lines.append(f'    <rect x="{sp_x + 12:.2f}" y="{bottom_y + 12:.2f}" width="224.00" height="18.00" rx="4.00" fill="{COLOR_STEALTH_BG}" stroke="{COLOR_STEALTH}" stroke-width="1.00" />')
     lines.append(f'    <text x="{sp_x + 124:.2f}" y="{bottom_y + 25:.2f}" font-family="{FONT_MONO}" font-size="10" font-weight="700" fill="{COLOR_STEALTH_LIGHT}" text-anchor="middle">STEALTH • ANTI-DPI CAMOUFLAGE</text>')
-    lines.append(f'    <text x="{sp_x + 248:.2f}" y="{bottom_y + 25:.2f}" font-family="{FONT_SANS}" font-size="11" fill="{COLOR_TEXT_MUTED}">Adversarial censorship &amp; DPI bypass</text>')
+    lines.append(f'    <text x="{sp_x + 248:.2f}" y="{bottom_y + 25:.2f}" font-family="{FONT_SANS}" font-size="11" fill="{COLOR_TEXT_MUTED}">When unknown protocols are blocked</text>')
 
     # Inner Card 1: uTLS Chrome JA4 Match
     sc1_y = bottom_y + 38.00
     sc1_h = 58.00
     sc1_w = bottom_w - 24.00
-    lines.append(f'    <rect x="{sp_x + 12:.2f}" y="{sc1_y:.2f}" width="{sc1_w:.2f}" height="{sc1_h:.2f}" rx="6.00" fill="{COLOR_SUB_CARD_BG}" stroke="{COLOR_CANVAS_BORDER}" stroke-width="1.00" />')
-    lines.append(f'    <text x="{sp_x + 22:.2f}" y="{sc1_y + 18:.2f}" font-family="{FONT_SANS}" font-size="12" font-weight="700" fill="{COLOR_TEXT_WHITE}">uTLS Chrome JA4 Match</text>')
-    lines.append(f'    <text x="{sp_x + 22:.2f}" y="{sc1_y + 34:.2f}" font-family="{FONT_SANS}" font-size="10.5" fill="{COLOR_TEXT_MUTED}">• Exact TLS fingerprint emulation (Chrome 120-130)</text>')
-    lines.append(f'    <text x="{sp_x + 22:.2f}" y="{sc1_y + 50:.2f}" font-family="{FONT_SANS}" font-size="10.5" fill="{COLOR_TEXT_MUTED}">• Permuted cipher suites, GREASE, extensions &amp; ALPN</text>')
+    lines.append(f'    <rect x="{sp_x + 12:.2f}" y="{sc1_y:.2f}" width="{sc1_w:.2f}" height="{sc1_h:.2f}" rx="6.00" fill="{COLOR_SUB_CARD_BG}" stroke="{COLOR_CARD_BORDER}" stroke-width="1.00" />')
+    lines.append(f'    <text x="{sp_x + 22:.2f}" y="{sc1_y + 18:.2f}" font-family="{FONT_SANS}" font-size="12" font-weight="700" fill="{COLOR_TEXT_WHITE}">REALITY relay dial (yip-utls)</text>')
+    lines.append(f'    <text x="{sp_x + 22:.2f}" y="{sc1_y + 34:.2f}" font-family="{FONT_SANS}" font-size="10.5" fill="{COLOR_TEXT_MUTED}">• JA4 matches Chrome 150</text>')
+    lines.append(f'    <text x="{sp_x + 22:.2f}" y="{sc1_y + 50:.2f}" font-family="{FONT_SANS}" font-size="10.5" fill="{COLOR_TEXT_MUTED}">• GREASE; extension order randomized like Chrome</text>')
 
     # Inner Card 2: Xray-REALITY TLS 1.3 / QUIC
     sc2_y = sc1_y + sc1_h + 8.00
-    lines.append(f'    <rect x="{sp_x + 12:.2f}" y="{sc2_y:.2f}" width="{sc1_w:.2f}" height="{sc1_h:.2f}" rx="6.00" fill="{COLOR_SUB_CARD_BG}" stroke="{COLOR_CANVAS_BORDER}" stroke-width="1.00" />')
-    lines.append(f'    <text x="{sp_x + 22:.2f}" y="{sc2_y + 18:.2f}" font-family="{FONT_SANS}" font-size="12" font-weight="700" fill="{COLOR_TEXT_WHITE}">Xray-REALITY TLS 1.3 / QUIC</text>')
-    lines.append(f'    <text x="{sp_x + 22:.2f}" y="{sc2_y + 34:.2f}" font-family="{FONT_SANS}" font-size="10.5" fill="{COLOR_TEXT_MUTED}">• Server Name Indication (SNI) authentic certificate borrowing</text>')
-    lines.append(f'    <text x="{sp_x + 22:.2f}" y="{sc2_y + 50:.2f}" font-family="{FONT_SANS}" font-size="10.5" fill="{COLOR_TEXT_MUTED}">• Active probe rejection with transparent upstream proxying</text>')
+    lines.append(f'    <rect x="{sp_x + 12:.2f}" y="{sc2_y:.2f}" width="{sc1_w:.2f}" height="{sc1_h:.2f}" rx="6.00" fill="{COLOR_SUB_CARD_BG}" stroke="{COLOR_CARD_BORDER}" stroke-width="1.00" />')
+    lines.append(f'    <text x="{sp_x + 22:.2f}" y="{sc2_y + 18:.2f}" font-family="{FONT_SANS}" font-size="12" font-weight="700" fill="{COLOR_TEXT_WHITE}">REALITY relay &amp; quic / tls transports</text>')
+    lines.append(f'    <text x="{sp_x + 22:.2f}" y="{sc2_y + 34:.2f}" font-family="{FONT_SANS}" font-size="10.5" fill="{COLOR_TEXT_MUTED}">• Unauthenticated probes are spliced to the real dest</text>')
+    lines.append(f'    <text x="{sp_x + 22:.2f}" y="{sc2_y + 50:.2f}" font-family="{FONT_SANS}" font-size="10.5" fill="{COLOR_TEXT_MUTED}">• quic: HTTP/3 datagrams; tls: BoringSSL TLS 1.3</text>')
 
     # Outcome Banner: 4-Engine DPI Oracle Pass (Vector shield)
     lines.append(f'    <rect x="{sp_x + 12:.2f}" y="{out1_y:.2f}" width="{sc1_w:.2f}" height="{out1_h:.2f}" rx="6.00" fill="{COLOR_STEALTH_BG}" stroke="{COLOR_STEALTH}" stroke-width="1.20" />')
     lines.append(f'    <path d="M {sp_x + 32:.2f},{out1_y + 10:.2f} L {sp_x + 38:.2f},{out1_y + 8:.2f} L {sp_x + 44:.2f},{out1_y + 10:.2f} L {sp_x + 44:.2f},{out1_y + 16:.2f} C {sp_x + 44:.2f},{out1_y + 21:.2f} {sp_x + 38:.2f},{out1_y + 24:.2f} {sp_x + 38:.2f},{out1_y + 24:.2f} C {sp_x + 38:.2f},{out1_y + 24:.2f} {sp_x + 32:.2f},{out1_y + 21:.2f} {sp_x + 32:.2f},{out1_y + 16:.2f} Z" fill="{COLOR_STEALTH_LIGHT}" />')
-    lines.append(f'    <text x="{sp_x + bottom_w / 2 + 10:.2f}" y="{out1_y + 20:.2f}" font-family="{FONT_MONO}" font-size="10" font-weight="700" fill="{COLOR_STEALTH_LIGHT}" text-anchor="middle">4-ENGINE DPI ORACLE: nDPI • Zeek • Suricata • Wireshark</text>')
+    lines.append(f'    <text x="{sp_x + bottom_w / 2 + 10:.2f}" y="{out1_y + 20:.2f}" font-family="{FONT_MONO}" font-size="10" font-weight="700" fill="{COLOR_STEALTH_LIGHT}" text-anchor="middle">4-ENGINE DPI ORACLE • CI, stock rules, raw mode with obf_psk</text>')
     lines.append('  </g>')
 
     # =========================================================================
@@ -402,8 +403,8 @@ def build_architecture_svg() -> str:
     lines.append('  <!-- Footer Bar -->')
     lines.append('  <g id="footer">')
     lines.append(f'    <line x1="24.00" y1="688.00" x2="{w - 24:.2f}" y2="688.00" stroke="{COLOR_CANVAS_BORDER}" stroke-width="1.00" />')
-    lines.append(f'    <text x="28.00" y="708.00" font-family="{FONT_MONO}" font-size="10.5" fill="{COLOR_TEXT_DIM}">Target: Linux x86_64 / aarch64 • AVX2 / AVX-512 / ARM NEON • Rust 2024 Edition</text>')
-    lines.append(f'    <text x="{w - 28:.2f}" y="708.00" font-family="{FONT_MONO}" font-size="10.5" fill="{COLOR_TEXT_DIM}" text-anchor="end">Deterministic Vector Architecture • github.com/femboyisp/yip</text>')
+    lines.append(f'    <text x="28.00" y="708.00" font-family="{FONT_MONO}" font-size="10.5" fill="{COLOR_TEXT_DIM}">Linux • x86_64 SIMD: SSSE3 / AVX2 / AVX-512 / GFNI • aarch64: NEON • Rust 2021 edition</text>')
+    lines.append(f'    <text x="{w - 28:.2f}" y="708.00" font-family="{FONT_MONO}" font-size="10.5" fill="{COLOR_TEXT_DIM}" text-anchor="end">github.com/femboyisp/yip</text>')
     lines.append('  </g>')
 
     lines.append('</svg>')

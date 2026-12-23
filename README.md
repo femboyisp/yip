@@ -26,7 +26,7 @@
 
 ## What is yip?
 
-Standard VPNs collapse the moment a physical link drops packets. WireGuard delivers exceptional throughput on clean fiber, but on lossy Wi-Fi, cellular networks, or congested trans-oceanic routes, a few percent of packet loss forces TCP into backoff. In this repo's WAN runs (AWS us-east-1 to us-west-2, ~55 ms RTT, median of 24 runs), 1% injected loss took WireGuard's single TCP stream from 401 to 2.25 Mbit/s.
+Standard VPNs collapse the moment a physical link drops packets. WireGuard delivers exceptional throughput on clean fiber, but on lossy Wi-Fi, cellular networks, or congested trans-oceanic routes, a few percent of packet loss forces TCP into backoff. In this repo's WAN runs (AWS us-east-1 to us-west-2, ~55 ms RTT, median of 24 runs), WireGuard's single TCP stream fell from 407.9 Mbit/s of goodput at 0% injected loss to 2.25 Mbit/s at 1%.
 
 **yip fixes this at the root.** It is a high-performance peer-to-peer mesh VPN in Rust that bakes Reed-Solomon forward error correction (FEC) directly into the datapath. Missing packets are reconstructed from parity in-flight, so most drops never reach the kernel TCP stack.
 
@@ -77,7 +77,7 @@ yip is engineered as a modern, direct successor to WireGuard for Linux and Andro
 | Capability | Linux Kernel WireGuard | yip | Why It Matters |
 | :--- | :--- | :--- | :--- |
 | **Point-to-Point Simplicity** | 5-line static `wg0.conf` | 5-line static `yipd.conf` (Mode 1) | Drop-in operational parity; no complex CA or mesh required for simple tunnels |
-| **Clean-Path Throughput** | 401 Mbit/s TCP, 1 stream (WAN median); 2.71 Gbps (netns) | 214.9 Mbit/s TCP, 1 stream (WAN median); 1.05 Gbps (netns) | yip is slower than in-kernel WireGuard on clean paths; it spends the CPU on userspace crypto and FEC |
+| **Clean-Path Throughput** | 401 Mbit/s TCP, 1 stream (WAN median); netns figure pending: re-run with committed output | 214.9 Mbit/s TCP, 1 stream (WAN median); netns figure pending: re-run with committed output | yip is slower than in-kernel WireGuard on clean paths; it spends the CPU on userspace crypto and FEC |
 | **Lossy Links (1%–10% Loss)** | 2.25 Mbit/s at 1%, 0.8 at 5%, 0.5 at 10% (WAN medians) | 128 Mbit/s at 1%, 68.7 at 5%, 41.8 at 10% (WAN medians; runs ranged widely) | Proactive Cauchy RS-FEC repairs most drops before TCP sees them |
 | **Post-Quantum Cryptography** | Vulnerable (Classical Curve25519) | NIST FIPS 203 ML-KEM-768/1024/512 Hybrid | Immune to store-now-decrypt-later attacks against Curve25519 |
 | **Censorship & DPI Resistance** | None (Trivially fingerprinted & filtered) | 4 Anti-DPI Modes (TLS mimicry, QUIC, Obf, Blind Relays) | Tested against 4 DPI engines with stock rules; no external wrappers needed |
@@ -326,7 +326,7 @@ Every figure here comes from raw output committed under [`crates/yip-bench`](cra
 
 - **Under loss, yip keeps TCP moving where WireGuard and OpenVPN collapse**: at 5% injected loss, yip's single TCP stream had a median 68.65 Mbit/s (12.4 to 348.1 across runs) against WireGuard's 0.8 (0.7 to 1.2); at 10%, 41.8 Mbit/s (5.2 to 200.1) against 0.5 (0.4 to 0.6).
 - **Effective loss**: at 10% injected loss, ping loss through yip had a median of 1% (0 to 4%), against 11% (5 to 14%) through WireGuard.
-- **Clean paths cost throughput**: with no loss, yip's single stream had a median 214.9 Mbit/s against WireGuard's 401.15 Mbit/s on the same hosts. In the local netns comparison (`run-netns-wireguard-comp.sh`, [RESULTS.md](crates/yip-bench/RESULTS.md)) yip reached 1.05 Gbps against WireGuard's 2.71 Gbps.
+- **Clean paths cost throughput**: with no loss, yip's single stream had a median 214.9 Mbit/s against WireGuard's 401.15 Mbit/s on the same hosts. The local netns comparison (`run-netns-wireguard-comp.sh`) is pending: re-run with committed output: its RESULTS.md table was typed in from one run with no raw file.
 - **The runs vary a lot**: yip's goodput at 5% loss ranged from 12.4 to 348.1 Mbit/s across the 24 runs, so read single figures with care. Raw data: `crates/yip-bench/wan/results/*/wan.csv`; summary: `crates/yip-bench/wan/results/summary.csv` (`reduce_runs.py`).
 
 ### Data Plane Drivers: You Do Not Need AF_XDP
