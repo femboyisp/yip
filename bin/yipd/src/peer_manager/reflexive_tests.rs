@@ -1621,8 +1621,12 @@ fn a_reload_that_configures_a_discovered_peer_pins_its_endpoint() {
         hex(&b.public)
     );
     std::fs::write(&conf, &with_b).unwrap();
+    // The controller held b: the config file takes it from the controller.
+    adopt_by_hand(&mut a.pm, b.public, "192.0.2.10:443".parse().unwrap());
     let report = a.pm.reload_config(Some(conf.to_str().unwrap())).unwrap();
     assert_eq!(report.preserved_peers, 1, "b, already known");
+    assert!(!a.pm.is_ctrl_peer(&b.public));
+    assert!(!a.pm.ctrl_routes_v4.contains_key(&b.public));
     let i = a.pm.index_of_pubkey(&b.public).unwrap();
     assert!(a.pm.peers[i].is_static);
     assert!(a.pm.peers[i].configured_endpoint);
@@ -1813,22 +1817,46 @@ fn a_peer_the_controller_took_over_keeps_its_session_when_dropped() {
     );
 }
 
+/// Make `pk` a peer the controller took over from discovery by hand (root
+/// sets are fixed per run, so a root can only be one this way): pointed at
+/// `ep`, renamed `from-ctrl`, with a route.
+fn adopt_by_hand(pm: &mut PeerManager, pk: [u8; 32], ep: SocketAddr) {
+    let i = pm.index_of_pubkey(&pk).unwrap();
+    pm.ctrl_peers.insert(pk);
+    pm.ctrl_adopted.insert(
+        pk,
+        CtrlAdoption {
+            alias: pm.peers[i].alias.clone(),
+            pq_public_key: pm.peers[i].pq_public_key.clone(),
+            ..CtrlAdoption::default()
+        },
+    );
+    pm.point_at_configured_endpoint(i, ep);
+    pm.peers[i].configured_endpoint = true;
+    pm.set_ctrl_alias_pq(i, Some(&"from-ctrl".to_string()), None);
+    pm.ctrl_routes_v4
+        .insert(pk, vec![("192.168.77.0".parse().unwrap(), 24)]);
+}
+
 /// A controller peer that is a root (adopted while the root set did not
 /// name it; root sets are fixed per run today, so the state is set up by
 /// hand) is released at the next controller delta, on every shard: its
-/// controller routes go, its session stays, and dropping it later from the
-/// controller leaves it be.
+/// controller routes go, its session stays, it goes back to the root set's
+/// endpoint and its own alias, and dropping it later from the controller
+/// leaves it be.
 #[test]
 fn a_controller_peer_that_is_a_root_is_released() {
     let (mut a, mut r1, _r2) = mesh();
     a.pm.set_num_shards(2);
     assert!(dial(&mut a, &mut r1, "192.0.2.50:443", 0));
     let before = peer_view(&a, &r1);
+    assert_eq!(before, Some((Some(r1.ep), true)));
     let pk = r1.kp.public;
-    a.pm.ctrl_peers.insert(pk);
-    a.pm.ctrl_adopted.insert(pk);
-    a.pm.ctrl_routes_v4
-        .insert(pk, vec![("192.168.77.0".parse().unwrap(), 24)]);
+    let i = a.pm.index_of_pubkey(&pk).unwrap();
+    a.pm.peers[i].alias = Some("r1".into());
+    let ctrl_ep: SocketAddr = "192.0.2.10:443".parse().unwrap();
+    adopt_by_hand(&mut a.pm, pk, ctrl_ep);
+    assert_eq!(peer_view(&a, &r1), Some((Some(ctrl_ep), true)));
     a.pm.drain_shard_msgs().for_each(drop);
 
     let _ =
@@ -1838,12 +1866,16 @@ fn a_controller_peer_that_is_a_root_is_released() {
     assert_eq!(
         peer_view(&a, &r1),
         before,
-        "kept, with its session and address"
+        "kept, with its session, back at the root set's address"
     );
-    assert!(a
-        .pm
-        .drain_shard_msgs()
-        .any(|m| matches!(m, crate::sharding::ShardMsg::CtrlPeerReleased(p) if p == pk)));
+    let i = a.pm.index_of_pubkey(&pk).unwrap();
+    assert_eq!(a.pm.peers[i].alias.as_deref(), Some("r1"));
+    assert!(!a.pm.peers[i].configured_endpoint);
+    assert!(a.pm.drain_shard_msgs().any(|m| matches!(
+        m,
+        crate::sharding::ShardMsg::CtrlPeerReleased { peer_pk, endpoint }
+            if peer_pk == pk && endpoint == Some(r1.ep)
+    )));
 
     let [_, after] = listed_then_dropped(&mut a, &r1);
     assert_eq!(after, before);
@@ -1859,25 +1891,7 @@ fn a_controller_peer_that_is_a_root_is_released() {
     assert!(!solo
         .pm
         .drain_shard_msgs()
-        .any(|m| matches!(m, crate::sharding::ShardMsg::CtrlPeerReleased(_))));
-
-    // A worker, told by shard 0, drops the controller state too.
-    let mut worker = PeerManager::new(
-        a.kp.private,
-        a.kp.public,
-        &[],
-        TunnelMode::L3Tun,
-        None,
-        None,
-        false,
-    );
-    worker.ctrl_peers.insert(pk);
-    worker
-        .ctrl_routes_v4
-        .insert(pk, vec![("192.168.77.0".parse().unwrap(), 24)]);
-    worker.apply_ctrl_peer_released(&pk);
-    assert!(!worker.is_ctrl_peer(&pk));
-    assert!(!worker.ctrl_routes_v4.contains_key(&pk));
+        .any(|m| matches!(m, crate::sharding::ShardMsg::CtrlPeerReleased { .. })));
 }
 
 /// A generation bump that leaves every owner's routes as they are sends
@@ -1903,4 +1917,340 @@ fn an_ownership_change_that_moves_no_route_queues_no_cert_routes() {
         .pm
         .drain_shard_msgs()
         .any(|m| matches!(m, crate::sharding::ShardMsg::CertRoutesV4 { .. })));
+}
+
+type ShardTx = [Option<yip_io::spsc::SpscProducer<crate::sharding::ShardMsg, 64>>; 1];
+type ShardRx = yip_io::spsc::SpscConsumer<crate::sharding::ShardMsg, 64>;
+
+/// A worker shard of `a` that knows `members` as mesh peers, and the queue
+/// shard 0 feeds it through.
+fn ctrl_worker(a: &mut Node, members: &[&Node]) -> (PeerManager, ShardTx, ShardRx) {
+    a.pm.set_num_shards(2);
+    let mut worker = PeerManager::new(
+        a.kp.private,
+        a.kp.public,
+        &[],
+        TunnelMode::L3Tun,
+        None,
+        None,
+        false,
+    );
+    worker.set_shard_id(1);
+    worker.set_num_shards(2);
+    for n in members {
+        worker.admit_member(n.kp.public, vec![n.ep], 0);
+    }
+    let (tx, rx) = yip_io::spsc::spsc_channel::<crate::sharding::ShardMsg, 64>();
+    (worker, [Some(tx)], rx)
+}
+
+/// Shard 0 applies a controller delta and queues the vetted one for the
+/// workers, as `poll_ctrl_sync` does.
+fn ctrl_send(a: &mut Node, delta: yip_proto::ctrl::NetmapDelta) {
+    let vetted = a.pm.apply_netmap_delta(&delta);
+    a.pm.shard_msgs
+        .push(crate::sharding::ShardMsg::NetmapDelta(Box::new(vetted)));
+}
+
+/// Send shard 0's queued messages and removals over the real queue and
+/// apply them on the worker as its loop does.
+fn deliver(a: &mut Node, worker: &mut PeerManager, tx: &ShardTx, rx: &ShardRx) {
+    for pk in a.pm.drain_peer_removals() {
+        a.pm.shard_msgs
+            .push(crate::sharding::ShardMsg::PeerRemoval(pk));
+    }
+    crate::sharding::share_with_shards(&mut a.pm, tx);
+    while let Some(msg) = rx.pop() {
+        crate::sharding::apply_peer_msg(worker, &msg);
+    }
+}
+
+/// What a shard holds of a peer: (controller's, endpoint, alias, PQ key,
+/// controller routes).
+type CtrlView = (
+    bool,
+    Option<SocketAddr>,
+    Option<String>,
+    Option<Vec<u8>>,
+    bool,
+);
+
+fn ctrl_view(pm: &PeerManager, pk: &[u8; 32]) -> Option<CtrlView> {
+    let i = pm.index_of_pubkey(pk)?;
+    let p = &pm.peers[i];
+    Some((
+        pm.is_ctrl_peer(pk),
+        p.endpoint,
+        p.alias.clone(),
+        p.pq_public_key.clone(),
+        pm.ctrl_routes_v4.contains_key(pk) || pm.ctrl_routes_v6.contains_key(pk),
+    ))
+}
+
+fn cmd(a: &mut Node, c: yip_proto::control::ControlCmd) -> String {
+    format!(
+        "{:?}",
+        crate::control::dispatch_cmd(&mut a.pm, c, "yip0", std::time::Instant::now())
+    )
+}
+
+/// The operator removes a peer the controller added and adds it again: it
+/// is the operator's now. A later controller update neither moves nor
+/// renames it, dropping it from the controller does not remove it, and the
+/// worker shard ends up the same.
+#[test]
+fn an_operator_re_add_of_a_controller_peer_stays_the_operators() {
+    let mut a = node(
+        50,
+        "203.0.113.50:443",
+        vec!["203.0.113.50:443".parse().unwrap()],
+        &[],
+    );
+    let x = node(
+        51,
+        "203.0.113.51:443",
+        vec!["203.0.113.51:443".parse().unwrap()],
+        &[],
+    );
+    let pk = x.kp.public;
+    let hex = crate::config::hex_encode(&pk);
+    let (mut worker, tx, rx) = ctrl_worker(&mut a, &[]);
+    ctrl_send(&mut a, ctrl_delta(false, vec![ctrl_listing(&x)], vec![]));
+    deliver(&mut a, &mut worker, &tx, &rx);
+    assert!(a.pm.is_ctrl_peer(&pk));
+    assert!(worker.is_ctrl_peer(&pk));
+
+    let op_ep: SocketAddr = "198.51.100.80:443".parse().unwrap();
+    let out = cmd(
+        &mut a,
+        yip_proto::control::ControlCmd::RemovePeer {
+            public_key: hex.clone(),
+        },
+    );
+    assert!(out.contains("peer removed"), "{out}");
+    let out = cmd(
+        &mut a,
+        yip_proto::control::ControlCmd::AddPeer {
+            public_key: hex.clone(),
+            endpoint: Some(op_ep.to_string()),
+            transport: None,
+            alias: Some("mine".into()),
+            pq_public_key: None,
+        },
+    );
+    assert!(out.contains("peer added"), "{out}");
+    deliver(&mut a, &mut worker, &tx, &rx);
+    // The worker learns the peer again from the mesh.
+    worker.admit_member(pk, vec![op_ep], 0);
+    let mine = Some((false, Some(op_ep), Some("mine".to_string()), None, false));
+    assert_eq!(ctrl_view(&a.pm, &pk), mine);
+
+    let mut moved = ctrl_listing(&x);
+    moved.endpoint = Some("192.0.2.99:443".into());
+    moved.name = Some("ctrl-again".into());
+    ctrl_send(&mut a, ctrl_delta(false, vec![moved], vec![]));
+    assert_eq!(ctrl_view(&a.pm, &pk), mine, "not taken back");
+    ctrl_send(&mut a, ctrl_delta(false, vec![], vec![hex]));
+    ctrl_send(&mut a, ctrl_delta(true, vec![], vec![]));
+    deliver(&mut a, &mut worker, &tx, &rx);
+    assert_eq!(ctrl_view(&a.pm, &pk), mine, "not removed");
+    let w = ctrl_view(&worker, &pk).expect("the worker keeps it");
+    assert_eq!((w.0, w.1, w.4), (false, Some(op_ep), false));
+}
+
+/// Removing a controller peer takes its controller routes with it at once,
+/// in the route table and the kernel routes, on every shard.
+#[test]
+fn removing_a_controller_peer_drops_its_routes() {
+    use crate::ctrl_routes::Route;
+    let mut a = node(
+        54,
+        "203.0.113.54:443",
+        vec!["203.0.113.54:443".parse().unwrap()],
+        &[],
+    );
+    let x = node(
+        55,
+        "203.0.113.55:443",
+        vec!["203.0.113.55:443".parse().unwrap()],
+        &[],
+    );
+    let pk = x.kp.public;
+    let (mut worker, tx, rx) = ctrl_worker(&mut a, &[]);
+    ctrl_send(&mut a, ctrl_delta(false, vec![ctrl_listing(&x)], vec![]));
+    deliver(&mut a, &mut worker, &tx, &rx);
+    let net: Ipv4Addr = "192.168.78.0".parse().unwrap();
+    let inside: Ipv4Addr = "192.168.78.1".parse().unwrap();
+    for pm in [&mut a.pm, &mut worker] {
+        pm.ctrl_routes_v4.insert(pk, vec![(net, 24)]);
+        pm.refresh_allowed_ips();
+        pm.sync_ctrl_kernel_routes();
+        assert_eq!(pm.route_table_v4.lookup(inside), Some(pk));
+        assert!(pm.ctrl_desired_routes().contains(&Route::v4(net, 24)));
+        assert!(pm
+            .ctrl_desired_routes()
+            .contains(&Route::v6(node_addr(&pk), 128)));
+    }
+
+    let out = cmd(
+        &mut a,
+        yip_proto::control::ControlCmd::RemovePeer {
+            public_key: crate::config::hex_encode(&pk),
+        },
+    );
+    assert!(out.contains("peer removed"), "{out}");
+    deliver(&mut a, &mut worker, &tx, &rx);
+    for pm in [&a.pm, &worker] {
+        assert!(pm.index_of_pubkey(&pk).is_none());
+        assert!(!pm.is_ctrl_peer(&pk));
+        assert!(!pm.ctrl_routes_v4.contains_key(&pk));
+        assert_eq!(pm.route_table_v4.lookup(inside), None);
+        assert!(!pm.ctrl_desired_routes().contains(&Route::v4(net, 24)));
+        assert!(!pm
+            .ctrl_desired_routes()
+            .contains(&Route::v6(node_addr(&pk), 128)));
+    }
+}
+
+/// A peer the controller took over gets back the alias and PQ key it had
+/// when the controller drops it, on shard 0 and the worker alike; one the
+/// operator renamed meanwhile keeps the new name.
+#[test]
+fn a_peer_handed_back_gets_its_alias_and_pq_key_back() {
+    let mut a = node(
+        56,
+        "203.0.113.56:443",
+        vec!["203.0.113.56:443".parse().unwrap()],
+        &[],
+    );
+    let d = node_with_pq_cert(
+        57,
+        "203.0.113.57:443",
+        vec!["203.0.113.57:443".parse().unwrap()],
+        &[],
+        true,
+    );
+    let pk = d.kp.public;
+    let hex = crate::config::hex_encode(&pk);
+    a.pm.admit_member(pk, vec![d.ep], 0);
+    let (mut worker, tx, rx) = ctrl_worker(&mut a, &[&d]);
+    let own_pq = vec![7u8; 32];
+    for pm in [&mut a.pm, &mut worker] {
+        let i = pm.index_of_pubkey(&pk).unwrap();
+        pm.peers[i].alias = Some("mine".into());
+        pm.peers[i].pq_public_key = Some(own_pq.clone());
+    }
+    let before = ctrl_view(&a.pm, &pk);
+    assert_eq!(ctrl_view(&worker, &pk), before);
+
+    let (cert_pq, _) =
+        yip_crypto::derive_pq_keypair(&d.kp.private, yip_crypto::PqKemAlgorithm::default());
+    let cert_pq = cert_pq.as_bytes().to_vec();
+    ctrl_send(&mut a, ctrl_delta(false, vec![ctrl_listing(&d)], vec![]));
+    deliver(&mut a, &mut worker, &tx, &rx);
+    let ctrl_ep: SocketAddr = "192.0.2.10:443".parse().unwrap();
+    let taken = Some((
+        true,
+        Some(ctrl_ep),
+        Some("from-ctrl".to_string()),
+        Some(cert_pq),
+        false,
+    ));
+    assert_eq!(ctrl_view(&a.pm, &pk), taken);
+    assert_eq!(ctrl_view(&worker, &pk), taken);
+
+    ctrl_send(&mut a, ctrl_delta(false, vec![], vec![hex.clone()]));
+    deliver(&mut a, &mut worker, &tx, &rx);
+    let released = before.clone().map(|v| (v.0, Some(ctrl_ep), v.2, v.3, v.4));
+    assert_eq!(ctrl_view(&a.pm, &pk), released);
+    assert_eq!(ctrl_view(&worker, &pk), released);
+
+    // Renamed by someone else while the controller held it: kept.
+    ctrl_send(&mut a, ctrl_delta(false, vec![ctrl_listing(&d)], vec![]));
+    let i = a.pm.index_of_pubkey(&pk).unwrap();
+    a.pm.peers[i].alias = Some("renamed".into());
+    ctrl_send(&mut a, ctrl_delta(false, vec![], vec![hex]));
+    let i = a.pm.index_of_pubkey(&pk).unwrap();
+    assert_eq!(a.pm.peers[i].alias.as_deref(), Some("renamed"));
+    assert_eq!(a.pm.peers[i].pq_public_key, Some(own_pq));
+}
+
+/// In a CA mesh the controller cannot hand out a PQ key the peer's
+/// certificate does not carry.
+#[test]
+fn the_controller_cannot_give_a_pq_key_the_cert_does_not_carry() {
+    let a = node(
+        58,
+        "203.0.113.58:443",
+        vec!["203.0.113.58:443".parse().unwrap()],
+        &[],
+    );
+    let x = node(
+        59,
+        "203.0.113.59:443",
+        vec!["203.0.113.59:443".parse().unwrap()],
+        &[],
+    );
+    let mut l = ctrl_listing(&x);
+    l.pq_public_key = Some(crate::config::hex_encode(&[9u8; 32]));
+    let vetted = a.pm.vet_netmap_delta(&ctrl_delta(false, vec![l], vec![]));
+    assert_eq!(vetted.upsert_peers.len(), 1);
+    assert_eq!(vetted.upsert_peers[0].pq_public_key, None);
+}
+
+/// A `CtrlPeerReleased` that meets a full worker queue is not lost, and
+/// nothing queued after it overtakes it: it and the delta behind it go
+/// out, in order, once the queue drains.
+#[test]
+fn a_ctrl_release_lost_on_a_full_worker_queue_is_sent_again_in_order() {
+    use crate::sharding::{share_with_shards, ShardMsg};
+    let (mut a, mut r1, _r2) = mesh();
+    let pk = r1.kp.public;
+    let (mut worker, _, _) = ctrl_worker(&mut a, &[&r1]);
+    assert!(dial(&mut a, &mut r1, "192.0.2.50:443", 0));
+    let ctrl_ep: SocketAddr = "192.0.2.10:443".parse().unwrap();
+    for pm in [&mut a.pm, &mut worker] {
+        let i = pm.index_of_pubkey(&pk).unwrap();
+        pm.peers[i].alias = Some("r1".into());
+        adopt_by_hand(pm, pk, ctrl_ep);
+    }
+    a.pm.drain_shard_msgs().for_each(drop);
+    let (tx, rx) = yip_io::spsc::spsc_channel::<ShardMsg, 4>();
+    let tx = [Some(tx)];
+    while tx[0]
+        .as_ref()
+        .unwrap()
+        .push(ShardMsg::SessionDropped([0; 32]))
+        .is_ok()
+    {}
+
+    ctrl_send(&mut a, ctrl_delta(false, vec![ctrl_listing(&r1)], vec![]));
+    share_with_shards(&mut a.pm, &tx);
+    let held: Vec<_> = a.pm.shard_msgs.iter().collect();
+    assert!(
+        matches!(
+            held[..],
+            [ShardMsg::CtrlPeerReleased { .. }, ShardMsg::NetmapDelta(_)]
+        ),
+        "{held:?}"
+    );
+    while rx.pop().is_some() {}
+
+    share_with_shards(&mut a.pm, &tx);
+    assert!(a.pm.shard_msgs.is_empty());
+    let got: Vec<_> = std::iter::from_fn(|| rx.pop()).collect();
+    assert!(
+        matches!(
+            got[..],
+            [ShardMsg::CtrlPeerReleased { .. }, ShardMsg::NetmapDelta(_)]
+        ),
+        "{got:?}"
+    );
+    for msg in &got {
+        crate::sharding::apply_peer_msg(&mut worker, msg);
+    }
+    assert_eq!(
+        ctrl_view(&worker, &pk),
+        Some((false, Some(r1.ep), Some("r1".to_string()), None, false))
+    );
 }

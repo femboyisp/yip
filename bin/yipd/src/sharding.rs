@@ -667,8 +667,14 @@ pub enum ShardMsg {
         routes: Vec<(std::net::Ipv4Addr, u8)>,
     },
     /// Shard 0 handed a controller peer back (it became a root): worker
-    /// shards drop its controller state too, and keep the peer.
-    CtrlPeerReleased([u8; 32]),
+    /// shards drop its controller state too, keep the peer, and point it at
+    /// `endpoint` (the root set's) if given. A full queue holds it, and
+    /// every message after it, for the next round
+    /// ([`share_with_shards`]), so it never lands after a later delta.
+    CtrlPeerReleased {
+        peer_pk: [u8; 32],
+        endpoint: Option<std::net::SocketAddr>,
+    },
 }
 
 /// Established session epoch parameters replicated across worker shards.
@@ -963,6 +969,11 @@ pub fn reset_shutdown() {
 /// [`PeerManager::cert_routes_v4_lost`](crate::peer_manager::PeerManager::cert_routes_v4_lost)),
 /// so it is sent again instead of leaving that worker sending to the old
 /// relay, or routing a mesh IPv4 to a peer that no longer owns it.
+///
+/// A dropped `CtrlPeerReleased` must not land after a later delta that
+/// lists the peer again: it and every message after it stay queued, in
+/// order, for the next call (a worker that took it already gets it again,
+/// with nothing in between, which changes nothing).
 pub(crate) fn share_with_shards<const CAP: usize>(
     manager: &mut crate::peer_manager::PeerManager,
     tx_channels: &[Option<yip_io::spsc::SpscProducer<OutboundPacket, CAP>>],
@@ -970,7 +981,9 @@ pub(crate) fn share_with_shards<const CAP: usize>(
     // Allocates only when a message is dropped.
     let mut lost_relay: Vec<[u8; 32]> = Vec::new();
     let mut lost_routes: Vec<[u8; 32]> = Vec::new();
-    for msg in manager.drain_shard_msgs() {
+    let mut held: Vec<ShardMsg> = Vec::new();
+    let mut msgs = manager.drain_shard_msgs();
+    while let Some(msg) = msgs.next() {
         let mut delivered = true;
         for tx in tx_channels.iter().flatten() {
             delivered &= push_spsc(tx, msg.clone());
@@ -978,14 +991,38 @@ pub(crate) fn share_with_shards<const CAP: usize>(
         match (delivered, &msg) {
             (false, ShardMsg::RelayVia { peer_pk, .. }) => lost_relay.push(*peer_pk),
             (false, ShardMsg::CertRoutesV4 { peer_pk, .. }) => lost_routes.push(*peer_pk),
+            (false, ShardMsg::CtrlPeerReleased { .. }) => {
+                held.push(msg);
+                held.extend(msgs.by_ref());
+                break;
+            }
             _ => {}
         }
+    }
+    drop(msgs);
+    if !held.is_empty() {
+        manager.hold_shard_msgs(held);
     }
     for peer_pk in lost_relay {
         manager.relay_via_lost(&peer_pk);
     }
     for peer_pk in lost_routes {
         manager.cert_routes_v4_lost(peer_pk);
+    }
+}
+
+/// A worker shard applies a peer-table message from shard 0: a removal, a
+/// vetted controller delta, or a controller peer handed back.
+pub(crate) fn apply_peer_msg(manager: &mut crate::peer_manager::PeerManager, msg: &ShardMsg) {
+    match msg {
+        ShardMsg::PeerRemoval(pk) | ShardMsg::RemovePeer(pk) => {
+            let _ = manager.remove_peer(pk);
+        }
+        ShardMsg::NetmapDelta(delta) => manager.apply_vetted_netmap_delta(delta),
+        ShardMsg::CtrlPeerReleased { peer_pk, endpoint } => {
+            manager.apply_ctrl_peer_released(peer_pk, *endpoint);
+        }
+        _ => {}
     }
 }
 
@@ -1920,8 +1957,11 @@ pub fn run_sharded(config: Config, num_shards: usize) -> io::Result<()> {
                                             }
                                         }
                                     }
-                                    ShardMsg::PeerRemoval(pk) | ShardMsg::RemovePeer(pk) => {
-                                        let _ = manager.remove_peer(pk);
+                                    ShardMsg::PeerRemoval(_)
+                                    | ShardMsg::RemovePeer(_)
+                                    | ShardMsg::NetmapDelta(_)
+                                    | ShardMsg::CtrlPeerReleased { .. } => {
+                                        apply_peer_msg(&mut manager, msg);
                                     }
                                     ShardMsg::SessionDropped(pk) => {
                                         manager.drop_shard_session(pk, cached_now_ms);
@@ -1930,12 +1970,6 @@ pub fn run_sharded(config: Config, num_shards: usize) -> io::Result<()> {
                                         if let Err(e) = manager.reload_config(path.as_deref()) {
                                             eprintln!("worker shard reload_config error: {}", e);
                                         }
-                                    }
-                                    ShardMsg::NetmapDelta(delta) => {
-                                        manager.apply_vetted_netmap_delta(delta);
-                                    }
-                                    ShardMsg::CtrlPeerReleased(pk) => {
-                                        manager.apply_ctrl_peer_released(pk);
                                     }
                                     ShardMsg::RelayVia { peer_pk, addr } => {
                                         manager.set_relay_via(*peer_pk, *addr);

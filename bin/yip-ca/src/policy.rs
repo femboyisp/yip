@@ -173,7 +173,8 @@ impl BootstrapToken {
     pub fn from_hex(text: &str) -> Result<Self, String> {
         let hex = text.trim();
         let hex = hex.strip_prefix("token=").unwrap_or(hex);
-        if !hex.len().is_multiple_of(2) || !hex.is_ascii() {
+        // `from_str_radix` takes a leading sign (`+f`): require hex digits.
+        if !hex.len().is_multiple_of(2) || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
             return Err("bootstrap token is not hex".into());
         }
         let bytes = (0..hex.len())
@@ -877,7 +878,8 @@ mod tests {
                 "{text:?}"
             );
         }
-        for bad in [&hex[1..], "token=zz", "\u{e9}\u{e9}"] {
+        let signed = format!("+{}", &hex[1..]);
+        for bad in [&hex[1..], "token=zz", "\u{e9}\u{e9}", "+f", &signed] {
             assert!(
                 BootstrapToken::from_hex(bad)
                     .unwrap_err()

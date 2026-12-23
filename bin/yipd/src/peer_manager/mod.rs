@@ -763,8 +763,9 @@ pub struct PeerManager {
     ctrl_peers: HashSet<[u8; 32]>,
     /// The part of `ctrl_peers` the controller took over from mesh
     /// discovery (not added by it): when the controller drops one, only its
-    /// controller state goes, and the peer and its session stay.
-    ctrl_adopted: HashSet<[u8; 32]>,
+    /// controller state goes, and the peer and its session stay, with the
+    /// alias and PQ key it had before.
+    ctrl_adopted: HashMap<[u8; 32], CtrlAdoption>,
     /// Peers the operator added through the control socket (`yipctl
     /// add-peer`): configured locally even without an endpoint, so the
     /// controller never takes them over.
@@ -787,6 +788,17 @@ pub struct PeerManager {
     /// A peer's endpoint address changed since the kernel routes were built
     /// (an exit route pins endpoints outside the tunnel).
     ctrl_underlay_dirty: bool,
+}
+
+/// What a peer the controller took over had before, and what the
+/// controller has set since: handing it back restores the former where the
+/// latter is still in place.
+#[derive(Debug, Clone, Default)]
+struct CtrlAdoption {
+    alias: Option<String>,
+    pq_public_key: Option<Vec<u8>>,
+    ctrl_alias: Option<String>,
+    ctrl_pq_public_key: Option<Vec<u8>>,
 }
 
 /// Summary report returned after a dynamic configuration reload.
@@ -1070,7 +1082,7 @@ impl PeerManager {
             ctrl_routes_v4: HashMap::new(),
             ctrl_routes_v6: HashMap::new(),
             ctrl_peers: HashSet::new(),
-            ctrl_adopted: HashSet::new(),
+            ctrl_adopted: HashMap::new(),
             operator_peers: HashSet::new(),
             static_allowed_v4: HashMap::new(),
             static_allowed_v6: HashMap::new(),
@@ -2736,14 +2748,20 @@ impl PeerManager {
             v.ipv6 = format!("{crypto_v6}/128");
             v.routes_v4 = kept_v4.iter().map(|(ip, p)| format!("{ip}/{p}")).collect();
             v.routes_v6 = kept_v6.iter().map(|(ip, p)| format!("{ip}/{p}")).collect();
-            if pq_from_cert.is_some() {
+            if ca_mesh {
+                // Only the verified certificate vouches for a PQ key: one
+                // the controller sends that the certificate does not carry
+                // is ignored.
                 v.pq_public_key = pq_from_cert;
             }
             out.upsert_peers.push(v);
         }
         for h in &delta.remove_peers {
             if let Ok(pk) = crate::config::hex_to_32(h) {
-                if self.ctrl_peers.contains(&pk) && !out.remove_peers.contains(h) {
+                if self.ctrl_peers.contains(&pk)
+                    && !self.configured_locally(&pk)
+                    && !out.remove_peers.contains(h)
+                {
                     out.remove_peers.push(h.clone());
                 }
             }
@@ -2798,24 +2816,30 @@ impl PeerManager {
                 .and_then(|h| crate::ctrl_client::decode_hex(h).ok());
 
             match self.index_of_pubkey(&pk) {
+                // Configured locally (by the operator, the config file or
+                // the root set): the controller does not touch it, even if
+                // it listed it before.
+                Some(_) if self.configured_locally(&pk) => continue,
                 Some(idx) if self.ctrl_peers.contains(&pk) => {
                     if let Some(ep) = endpoint {
                         if self.peers[idx].endpoint != Some(ep) {
                             self.point_at_configured_endpoint(idx, ep);
                         }
                     }
-                    if let Some(ref alias) = peer.name {
-                        self.peers[idx].alias = Some(alias.clone());
-                    }
-                    if let Some(pq_pk) = pq_public_key {
-                        self.peers[idx].pq_public_key = Some(pq_pk);
-                    }
+                    self.set_ctrl_alias_pq(idx, peer.name.as_ref(), pq_public_key);
                 }
-                // Discovered through the mesh, not configured: the
-                // controller's entry takes it over.
-                Some(idx) if !self.configured_locally(&pk) => {
+                // Discovered through the mesh: the controller's entry takes
+                // it over.
+                Some(idx) => {
                     self.ctrl_peers.insert(pk);
-                    self.ctrl_adopted.insert(pk);
+                    self.ctrl_adopted.insert(
+                        pk,
+                        CtrlAdoption {
+                            alias: self.peers[idx].alias.clone(),
+                            pq_public_key: self.peers[idx].pq_public_key.clone(),
+                            ..CtrlAdoption::default()
+                        },
+                    );
                     if let Some(ep) = endpoint {
                         self.peers[idx].configured_endpoint = true;
                         self.dial_candidates.remove(&pk);
@@ -2824,15 +2848,8 @@ impl PeerManager {
                             self.point_at_configured_endpoint(idx, ep);
                         }
                     }
-                    if let Some(ref alias) = peer.name {
-                        self.peers[idx].alias = Some(alias.clone());
-                    }
-                    if let Some(pq_pk) = pq_public_key {
-                        self.peers[idx].pq_public_key = Some(pq_pk);
-                    }
+                    self.set_ctrl_alias_pq(idx, peer.name.as_ref(), pq_public_key);
                 }
-                // Configured locally: the controller does not touch it.
-                Some(_) => continue,
                 None => {
                     if self
                         .add_peer(PeerConfig {
@@ -2883,8 +2900,8 @@ impl PeerManager {
     /// controller gave it (routes, a pinned endpoint): discovery moves it
     /// again.
     fn forget_ctrl_peer(&mut self, pk: &[u8; 32]) {
-        if self.ctrl_adopted.contains(pk) {
-            self.release_ctrl_peer(pk);
+        if self.ctrl_adopted.contains_key(pk) {
+            self.release_ctrl_peer(pk, None);
             return;
         }
         self.ctrl_routes_v4.remove(pk);
@@ -2894,22 +2911,74 @@ impl PeerManager {
     }
 
     /// Hand `pk` back from the controller: its controller routes and pinned
-    /// endpoint go, the peer and its session stay. Worker shards get it as
-    /// `ShardMsg::CtrlPeerReleased` ([`Self::apply_ctrl_peer_released`]).
-    fn release_ctrl_peer(&mut self, pk: &[u8; 32]) {
+    /// endpoint go, the peer and its session stay. A peer it took over gets
+    /// back the alias and PQ key it had, unless something else has changed
+    /// them since; `endpoint` (a root's, from the signed root set) replaces
+    /// the controller's. Does nothing for a peer the controller does not
+    /// hold, so a late `ShardMsg::CtrlPeerReleased` cannot touch a peer
+    /// removed and added again since.
+    fn release_ctrl_peer(&mut self, pk: &[u8; 32], endpoint: Option<SocketAddr>) {
+        if !self.ctrl_peers.remove(pk) {
+            return;
+        }
         self.ctrl_routes_v4.remove(pk);
         self.ctrl_routes_v6.remove(pk);
-        self.ctrl_peers.remove(pk);
+        let adoption = self.ctrl_adopted.remove(pk);
+        let Some(idx) = self.index_of_pubkey(pk) else {
+            return;
+        };
+        self.peers[idx].configured_endpoint = false;
+        if let Some(a) = adoption {
+            if a.ctrl_alias.is_some() && self.peers[idx].alias == a.ctrl_alias {
+                self.peers[idx].alias = a.alias;
+            }
+            if a.ctrl_pq_public_key.is_some()
+                && self.peers[idx].pq_public_key == a.ctrl_pq_public_key
+            {
+                self.peers[idx].pq_public_key = a.pq_public_key;
+            }
+        }
+        if let Some(ep) = endpoint {
+            if self.peers[idx].endpoint != Some(ep) {
+                self.point_at_configured_endpoint(idx, ep);
+            }
+        }
+    }
+
+    /// `pk` became the operator's or the config file's: drop the
+    /// controller's hold on it (routes, membership of `ctrl_peers`) and keep
+    /// what the operator or config sets. Returns whether it held it.
+    fn disown_ctrl_peer(&mut self, pk: &[u8; 32]) -> bool {
+        let held = self.ctrl_peers.remove(pk);
+        let v4 = self.ctrl_routes_v4.remove(pk).is_some();
+        let v6 = self.ctrl_routes_v6.remove(pk).is_some();
         self.ctrl_adopted.remove(pk);
-        if let Some(idx) = self.index_of_pubkey(pk) {
-            self.peers[idx].configured_endpoint = false;
+        held || v4 || v6
+    }
+
+    /// The controller sets the alias and PQ key of controller peer `idx`; a
+    /// peer it took over remembers them, so handing it back can tell
+    /// whether they are still the controller's.
+    fn set_ctrl_alias_pq(&mut self, idx: usize, alias: Option<&String>, pq: Option<Vec<u8>>) {
+        let pk = self.peers[idx].pubkey;
+        if let Some(alias) = alias {
+            self.peers[idx].alias = Some(alias.clone());
+            if let Some(a) = self.ctrl_adopted.get_mut(&pk) {
+                a.ctrl_alias = Some(alias.clone());
+            }
+        }
+        if let Some(pq) = pq {
+            if let Some(a) = self.ctrl_adopted.get_mut(&pk) {
+                a.ctrl_pq_public_key = Some(pq.clone());
+            }
+            self.peers[idx].pq_public_key = Some(pq);
         }
     }
 
     /// Worker shard: shard 0 released controller peer `pk`
-    /// (`ShardMsg::CtrlPeerReleased`).
-    pub fn apply_ctrl_peer_released(&mut self, pk: &[u8; 32]) {
-        self.release_ctrl_peer(pk);
+    /// (`ShardMsg::CtrlPeerReleased`), pointing it at `endpoint` if given.
+    pub fn apply_ctrl_peer_released(&mut self, pk: &[u8; 32], endpoint: Option<SocketAddr>) {
+        self.release_ctrl_peer(pk, endpoint);
         self.refresh_allowed_ips();
         self.sync_ctrl_kernel_routes();
     }
@@ -2919,24 +2988,32 @@ impl PeerManager {
     /// never the controller's), on every shard. Workers hold no root set,
     /// so shard 0 tells them, ahead of the delta it forwards.
     fn release_ctrl_roots(&mut self) {
-        let roots: Vec<[u8; 32]> = self
-            .ctrl_peers
-            .iter()
-            .filter(|pk| self.is_root(**pk))
-            .copied()
-            .collect();
+        let roots: Vec<([u8; 32], SocketAddr)> = self
+            .membership
+            .as_ref()
+            .map(|m| {
+                m.roots()
+                    .iter()
+                    .filter(|(pk, _)| self.ctrl_peers.contains(pk))
+                    .copied()
+                    .collect()
+            })
+            .unwrap_or_default();
         if roots.is_empty() {
             return;
         }
-        for pk in roots {
+        for (pk, addr) in roots {
             eprintln!(
                 "yipd: ctrl: {} is a root now; the controller no longer manages it",
                 &crate::config::hex_encode(&pk)[..8]
             );
-            self.release_ctrl_peer(&pk);
+            self.release_ctrl_peer(&pk, Some(addr));
             if self.num_shards > 1 && self.shard_id == 0 {
                 self.shard_msgs
-                    .push(crate::sharding::ShardMsg::CtrlPeerReleased(pk));
+                    .push(crate::sharding::ShardMsg::CtrlPeerReleased {
+                        peer_pk: pk,
+                        endpoint: Some(addr),
+                    });
             }
         }
         self.refresh_allowed_ips();
@@ -2960,6 +3037,12 @@ impl PeerManager {
     /// (`yipctl add-peer`): the controller never takes it over.
     pub fn mark_operator_peer(&mut self, pk: [u8; 32]) {
         self.operator_peers.insert(pk);
+        // `remove_peer` dropped any controller state already (an add only
+        // succeeds for a peer not here); this keeps it so either way.
+        if self.disown_ctrl_peer(&pk) {
+            self.refresh_allowed_ips();
+            self.sync_ctrl_kernel_routes();
+        }
     }
 
     /// Hands the kernel routes for controller peers (plus static ones, so they
@@ -3111,18 +3194,28 @@ impl PeerManager {
     /// `yipctl add-peer`, with or without an endpoint) or a root of the
     /// signed root set, not by the controller nor only discovered through
     /// the mesh: the controller's network map leaves it alone.
+    /// A controller peer has a configured endpoint too, so only that test
+    /// leaves controller peers out.
     fn configured_locally(&self, pk: &[u8; 32]) -> bool {
-        !self.ctrl_peers.contains(pk)
-            && (self.operator_peers.contains(pk)
-                || self.is_root(*pk)
-                || self
-                    .index_of_pubkey(pk)
-                    .is_some_and(|i| self.peers[i].is_static || self.peers[i].configured_endpoint))
+        self.operator_peers.contains(pk)
+            || self.is_root(*pk)
+            || self.index_of_pubkey(pk).is_some_and(|i| {
+                self.peers[i].is_static
+                    || (self.peers[i].configured_endpoint && !self.ctrl_peers.contains(pk))
+            })
     }
 
     /// Drain messages for every other shard.
     pub fn drain_shard_msgs(&mut self) -> std::vec::Drain<'_, crate::sharding::ShardMsg> {
         self.shard_msgs.drain(..)
+    }
+
+    /// Put `msgs`, which a full worker queue held back, ahead of whatever is
+    /// queued for the other shards, for the next send
+    /// ([`crate::sharding::share_with_shards`]).
+    pub fn hold_shard_msgs(&mut self, mut msgs: Vec<crate::sharding::ShardMsg>) {
+        msgs.append(&mut self.shard_msgs);
+        self.shard_msgs = msgs;
     }
 
     /// Drain queued peer removals for cross-shard broadcast.
@@ -3571,9 +3664,15 @@ impl PeerManager {
         self.dial_candidates.remove(pubkey);
         self.dir_endpoints.remove(pubkey);
         self.operator_peers.remove(pubkey);
-        self.ctrl_adopted.remove(pubkey);
+        // Whoever removes it, the controller's hold on it goes too: a peer
+        // added again later starts out nobody's.
+        let held_by_ctrl = self.disown_ctrl_peer(pubkey);
         let node = node_id(pubkey);
         let Some(&idx) = self.by_node.get(&node) else {
+            if held_by_ctrl {
+                self.refresh_allowed_ips();
+                self.sync_ctrl_kernel_routes();
+            }
             return Err("peer not found");
         };
 
@@ -3610,6 +3709,10 @@ impl PeerManager {
             }
         }
 
+        if held_by_ctrl {
+            self.refresh_allowed_ips();
+            self.sync_ctrl_kernel_routes();
+        }
         self.metrics
             .update_shard_peer_stats(self.shard_id, self.list_peers());
         if self.shard_id == 0 && self.num_shards > 1 {
@@ -3706,6 +3809,7 @@ impl PeerManager {
         let mut updated_peers = 0;
         let mut removed_peers = 0;
         let mut added_peers = 0;
+        let mut disowned = false;
 
         // 1. Remove static peers that are in self.peers but missing from new_config.peers.
         // Dynamic mesh peers (admitted via membership gossip or CA roots with is_static: false) are preserved.
@@ -3735,6 +3839,23 @@ impl PeerManager {
                 // configured: the directory's candidates for a peer that
                 // was discovered before no longer move it.
                 self.peers[idx].is_static = true;
+                // The config file's now, not the controller's (every shard
+                // reloads, so each drops its own controller state). A PQ key
+                // the controller set gives way to the config's, or to the
+                // one the peer had before the controller took it over.
+                if let Some(a) = self.ctrl_adopted.get(&new_peer.public_key) {
+                    if a.ctrl_pq_public_key.is_some()
+                        && self.peers[idx].pq_public_key == a.ctrl_pq_public_key
+                    {
+                        self.peers[idx].pq_public_key = a.pq_public_key.clone();
+                    }
+                }
+                if self.disown_ctrl_peer(&new_peer.public_key) {
+                    disowned = true;
+                    if new_peer.pq_public_key.is_some() {
+                        self.peers[idx].pq_public_key = new_peer.pq_public_key.clone();
+                    }
+                }
                 self.peers[idx].configured_endpoint = new_peer.endpoint.is_some();
                 if new_peer.endpoint.is_some() {
                     self.dial_candidates.remove(&new_peer.public_key);
@@ -3811,6 +3932,10 @@ impl PeerManager {
                     }
                 }
             }
+        }
+        if disowned {
+            self.refresh_allowed_ips();
+            self.sync_ctrl_kernel_routes();
         }
 
         // 3. Update dynamic parameters: FEC

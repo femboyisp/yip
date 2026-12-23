@@ -320,7 +320,6 @@ fn token_cert_tags(
     tags
 }
 
-/// Decodes lowercase or uppercase hex.
 /// The bootstrap token a controller ticket hands over
 /// (`bootstrap_token_hex`): `yip-ca issue-token`'s output, `token=` optional.
 pub fn ticket_bootstrap_token(hex: &str) -> Result<yip_ca::policy::BootstrapToken, String> {
@@ -328,6 +327,7 @@ pub fn ticket_bootstrap_token(hex: &str) -> Result<yip_ca::policy::BootstrapToke
         .map_err(|e| format!("decode bootstrap token: {e}"))
 }
 
+/// Decodes lowercase or uppercase hex.
 pub fn decode_hex(hex: &str) -> Result<Vec<u8>, String> {
     let clean = hex.trim();
     if !clean.len().is_multiple_of(2) {
