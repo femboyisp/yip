@@ -444,8 +444,6 @@ pub fn run(mut config: Config) -> io::Result<()> {
     if local_ipv4.is_some() || !extra_v4_routes.is_empty() {
         assign_mesh_ipv4(&config.device, local_ipv4, &extra_v4_routes);
     }
-    // The device has its addresses now: static exit routes can go in.
-    manager.start_route_sync();
 
     // Set TUN non-blocking before entering the epoll loop.  run_poll also
     // calls fcntl internally (belt-and-suspenders; idempotent).
@@ -764,14 +762,6 @@ pub(crate) fn configure_manager(manager: &mut PeerManager, config: &Config, owns
         manager.set_fec_config(fec);
     }
     manager.set_crypto_workers(config.crypto_workers);
-    // Static exit routes (an `allowed_ips` of `/0` or `/1`) go in through
-    // the controller's route thread, paired and with the underlay pinned,
-    // with a controller or without one. The thread starts once the device
-    // has its addresses (`start_route_sync` in `run` and in each
-    // shard), so its first try can succeed.
-    if manager.ctrl_route_device().is_none() {
-        manager.set_ctrl_route_device(Some(config.device.clone()));
-    }
 }
 
 /// Clamps the reactor poll timeout (in milliseconds) to the soonest scheduled micro-jitter
@@ -888,9 +878,14 @@ pub(crate) fn install_peer_routes_if_shard0(
 
 /// Best-effort: route `net/prefix` over `device`, saying why not on failure.
 /// `local` is an address of `device` in `net`'s family (OpenBSD routes
-/// through one).
+/// through one). The BSDs refuse an exit route (a `/0` or a `/1`; see
+/// [`crate::netcfg::REFUSES_EXITS`]).
 fn route_over(device: &str, net: std::net::IpAddr, prefix: u8, local: Option<std::net::IpAddr>) {
     let os = crate::netcfg::Os::HOST;
+    if crate::netcfg::REFUSES_EXITS && crate::netcfg::is_exit(prefix) {
+        crate::netcfg::refuse_exit(net, prefix);
+        return;
+    }
     if let Err(e) = crate::netcfg::install_route(os, device, net, prefix, local) {
         if crate::netcfg::first_refusal(&e) {
             eprintln!("yipd: could not route {net}/{prefix} over {device}: {e}");
@@ -914,16 +909,14 @@ pub(crate) fn install_peer_routes(
     for &peer_addr in peer_addrs {
         route_over(device, IpAddr::V6(peer_addr), 128, local6);
     }
-    // Exit routes (`/0`, `/1`) go through `ctrl_routes` instead: as a pair
-    // of halves with the underlay pinned (see `start_route_sync`).
-    for &(net, prefix) in v6_routes.iter().filter(|r| r.1 > 1) {
+    for &(net, prefix) in v6_routes {
         route_over(device, IpAddr::V6(mask_v6_net(net, prefix)), prefix, local6);
     }
     if v4_routes.is_empty() {
         return;
     }
     let local4 = crate::netcfg::local_of(os, device, any4);
-    for &(net, prefix) in v4_routes.iter().filter(|r| r.1 > 1) {
+    for &(net, prefix) in v4_routes {
         route_over(device, IpAddr::V4(mask_v4_net(net, prefix)), prefix, local4);
     }
 }
@@ -983,7 +976,7 @@ pub(crate) fn assign_mesh_ipv4(
             std::net::IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED),
         ),
     };
-    for &(net, prefix) in routes.iter().filter(|r| r.1 > 1) {
+    for &(net, prefix) in routes {
         route_over(
             device,
             std::net::IpAddr::V4(mask_v4_net(net, prefix)),

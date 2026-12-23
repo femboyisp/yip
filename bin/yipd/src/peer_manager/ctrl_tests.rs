@@ -47,51 +47,6 @@ fn v4(s: &str) -> (Ipv4Addr, u8) {
     crate::config::parse_ipv4_cidr(s).unwrap()
 }
 
-/// A kernel that accepts everything and changes nothing on the host.
-struct NullOps;
-
-impl crate::ctrl_routes::RouteOps for NullOps {
-    fn replace(&mut self, _r: Route) -> Result<(), String> {
-        Ok(())
-    }
-    fn check(&mut self, _r: Route) -> Result<(), String> {
-        Ok(())
-    }
-    fn is_ours(&mut self, _r: Route) -> Result<bool, String> {
-        Ok(true)
-    }
-    fn delete(&mut self, _r: Route) -> Result<(), String> {
-        Ok(())
-    }
-    fn underlay_path(&mut self, _ip: std::net::IpAddr) -> Result<crate::ctrl_routes::Path, String> {
-        Ok(crate::ctrl_routes::Path {
-            via: None,
-            dev: "eth0".into(),
-        })
-    }
-    fn pin(
-        &mut self,
-        _ip: std::net::IpAddr,
-        _p: &crate::ctrl_routes::Path,
-        _o: Option<&crate::ctrl_routes::Path>,
-    ) -> Result<crate::ctrl_routes::Pinned, String> {
-        Ok(crate::ctrl_routes::Pinned::Added)
-    }
-    fn unpin(
-        &mut self,
-        _ip: std::net::IpAddr,
-        _p: &crate::ctrl_routes::Path,
-    ) -> Result<(), String> {
-        Ok(())
-    }
-}
-
-/// Names a route device whose thread runs on [`NullOps`], never `ip`.
-fn null_route_device(pm: &mut PeerManager) {
-    pm.set_ctrl_route_device(Some("yipd-test-nodev".into()));
-    pm.test_route_ops = Some(std::sync::Arc::new(|_| Box::new(NullOps)));
-}
-
 fn plain_pm() -> PeerManager {
     let mut pm = test_peer_manager();
     pm.set_local_ipv4(Some(v4("10.55.0.1/24")));
@@ -480,22 +435,16 @@ fn the_route_thread_starts_only_on_shard_0_with_a_device_and_a_client() {
     assert!(pm.ctrl_route_sync.is_none(), "an empty device is none");
 
     let mut pm = plain_pm();
-    null_route_device(&mut pm);
+    pm.set_ctrl_route_device(Some("yipd-test-nodev".into()));
     pm.set_ctrl_sync(None);
     assert!(pm.ctrl_route_sync.is_none(), "no client");
     pm.set_ctrl_sync(Some(offline_client(None)));
-    assert!(
-        pm.ctrl_route_sync.is_none(),
-        "not before the device's addresses"
-    );
-    pm.start_route_sync();
     assert!(pm.ctrl_route_sync.is_some());
 
     let mut worker = plain_pm();
     worker.set_shard_id(1);
-    null_route_device(&mut worker);
+    worker.set_ctrl_route_device(Some("yipd-test-nodev".into()));
     worker.set_ctrl_sync(Some(offline_client(None)));
-    worker.start_route_sync();
     assert!(
         worker.ctrl_route_sync.is_none(),
         "workers leave routes to shard 0"
@@ -1372,74 +1321,56 @@ fn a_configured_host_relay_keeps_its_state_when_the_controller_names_its_address
     assert!(!registered_at(&tick_out(&mut pm, 2_000)).contains(&mock_server()));
 }
 
-/// A static exit route (an `allowed_ips` of `0.0.0.0/0`) goes in through the
-/// route thread without a controller too: as two `/1` halves, paired and
-/// pinned like the controller's. Workers leave it to shard 0.
+/// FreeBSD and OpenBSD (#415): an exit route, from the controller or from
+/// static `allowed_ips`, a `/0` or either `/1`, is refused before the route
+/// set is built (so nothing is pinned for it either), and `status` says the
+/// exit is not active. A `/2` and the rest of the config still go in. On
+/// Linux nothing is refused, as before.
 #[test]
-fn a_static_exit_route_goes_through_the_route_thread_without_a_controller() {
-    let exit: HashMap<[u8; 32], Vec<(Ipv4Addr, u8)>> =
-        [(generate_keypair().public, vec![v4("0.0.0.0/0")])].into();
+fn the_bsds_refuse_exit_routes_and_say_so_in_status() {
+    let exit_pm = |refuse: bool| {
+        let mut pm = plain_pm();
+        pm.set_refuse_exits(refuse);
+        pm.set_ctrl_allow_exit(true);
+        let s = generate_keypair().public;
+        let mut allowed = HashMap::new();
+        allowed.insert(s, vec![v4("128.0.0.0/1"), v4("64.0.0.0/2")]);
+        pm.set_peer_allowed_ips(allowed);
+        let b = generate_keypair().public;
+        pm.apply_netmap_delta(&delta(
+            true,
+            vec![ctrl_peer(b, Some("10.55.0.2/32"), &["0.0.0.0/0"])],
+            vec![],
+        ));
+        pm
+    };
+    let half = |a: &str| Route::v4(a.parse().unwrap(), 1);
+    let quarter = Route::v4("64.0.0.0".parse().unwrap(), 2);
+    let lease = Route::v4("10.55.0.2".parse().unwrap(), 32);
+    let pin = Route::Bypass("192.0.2.10".parse().unwrap());
 
-    let mut pm = plain_pm();
-    null_route_device(&mut pm);
-    pm.start_route_sync();
-    assert!(pm.ctrl_route_sync.is_none(), "no exit route, no thread");
-    pm.set_peer_allowed_ips([(generate_keypair().public, vec![v4("10.9.0.0/16")])].into());
-    assert!(pm.ctrl_route_sync.is_none(), "a narrower route is no exit");
-    pm.set_peer_allowed_ips(exit.clone());
-    assert!(pm.ctrl_route_sync.is_some());
-    let d = pm.ctrl_desired_routes();
-    assert!(d.contains(&Route::V4(Ipv4Addr::UNSPECIFIED, 1)), "{d:?}");
-    assert!(
-        d.contains(&Route::V4("128.0.0.0".parse().unwrap(), 1)),
-        "{d:?}"
-    );
-    assert!(!d.contains(&Route::V4(Ipv4Addr::UNSPECIFIED, 0)), "{d:?}");
+    let bsd = exit_pm(true);
+    let d = bsd.ctrl_desired_routes();
+    assert!(!d.contains(&half("0.0.0.0")), "{d:?}");
+    assert!(!d.contains(&half("128.0.0.0")), "{d:?}");
+    assert!(!d.contains(&pin), "no exit, no pin: {d:?}");
+    assert!(d.contains(&quarter) && d.contains(&lease), "{d:?}");
+    let status = bsd.exit_route_status();
+    assert_eq!(status.len(), 2, "{status:?}");
+    assert!(status[0].starts_with("0.0.0.0/0 "), "{status:?}");
+    assert!(status[1].starts_with("128.0.0.0/1 "), "{status:?}");
+    for line in &status {
+        assert!(
+            line.ends_with(
+                "exit is NOT active; traffic leaves by the normal route, outside the tunnel."
+            ),
+            "{line}"
+        );
+    }
 
-    let mut no_device = plain_pm();
-    no_device.set_peer_allowed_ips(exit.clone());
-    no_device.start_route_sync();
-    assert!(no_device.ctrl_route_sync.is_none(), "no device named");
-
-    let mut worker = plain_pm();
-    worker.set_shard_id(1);
-    null_route_device(&mut worker);
-    worker.set_peer_allowed_ips(exit);
-    assert!(
-        worker.ctrl_route_sync.is_none(),
-        "workers leave routes to shard 0"
-    );
-}
-
-/// A set worked out before any route thread existed still reaches the
-/// thread spawned later, and a restart on a running thread resends it: the
-/// thread is never left with nothing while the manager thinks it is done.
-/// Here a static exit, with the controller and a relay on one address.
-#[test]
-fn a_route_thread_spawned_later_gets_the_whole_set() {
-    let exit: HashMap<[u8; 32], Vec<(Ipv4Addr, u8)>> =
-        [(generate_keypair().public, vec![v4("0.0.0.0/0")])].into();
-    let shared: std::net::IpAddr = "192.0.2.60".parse().unwrap();
-    let mut pm = plain_pm();
-    pm.ctrl_controller_ips = vec![shared];
-    pm.set_rdv_server_addrs(vec![std::net::SocketAddr::new(shared, 443)]);
-    pm.set_peer_allowed_ips(exit);
-    assert!(pm.ctrl_route_sync.is_none(), "no device yet");
-    let d = pm.ctrl_desired_routes().clone();
-    assert!(d.contains(&Route::Bypass(shared)), "{d:?}");
-    assert!(d.contains(&Route::V4(Ipv4Addr::UNSPECIFIED, 1)), "{d:?}");
-    assert_eq!(pm.ctrl_delivered_routes(), None, "nothing to deliver to");
-
-    null_route_device(&mut pm);
-    pm.start_route_sync();
-    assert!(pm.ctrl_route_sync.is_some());
-    assert_eq!(pm.ctrl_delivered_routes(), Some(&d), "the thread got it");
-
-    pm.ctrl_delivered_routes = None;
-    pm.start_route_sync();
-    assert_eq!(
-        pm.ctrl_delivered_routes(),
-        Some(&d),
-        "resent to a running thread"
-    );
+    let linux = exit_pm(false);
+    let d = linux.ctrl_desired_routes();
+    assert!(d.contains(&half("0.0.0.0")) && d.contains(&half("128.0.0.0")));
+    assert!(d.contains(&pin) && d.contains(&quarter), "{d:?}");
+    assert!(linux.exit_route_status().is_empty());
 }

@@ -1153,9 +1153,6 @@ fn create_peer_manager(
     }
     manager.set_rdv_server_addrs(rdv_server_addrs);
     manager.set_has_membership(has_membership);
-    // Before `configure_manager`, whose shard-0-only steps (the route
-    // threads) read it.
-    manager.set_shard_id(shard_id);
     // Shard 0 holds the membership, so it alone renews the certificate.
     crate::tunnel::configure_manager(&mut manager, config, shard_id == 0);
     Ok(manager)
@@ -1352,8 +1349,6 @@ pub fn run_sharded(config: Config, num_shards: usize) -> io::Result<()> {
                 manager.set_metrics(shard_metrics);
                 manager.set_num_shards(num_shards);
                 manager.set_shard_id(shard_id);
-                // Addresses were assigned before the shards started.
-                manager.start_route_sync();
                 // `reload` compares the configured port; the rest uses
                 // the bound one (#467).
                 manager.set_listen_addr(configured_listen);
@@ -3084,47 +3079,6 @@ mod tests {
         let status = m0.relay_status();
         assert_eq!(status[0].id, "relay-a.test:51822");
         assert_eq!(status[1].id, "relay-b.test:51824");
-    }
-
-    /// A static exit route: no route thread on a worker shard (shard 0
-    /// alone owns kernel routes, and `create_peer_manager` names the shard
-    /// before configuring), none before the device has its addresses, and
-    /// the relay is pinned outside the exit even with no peer endpoint.
-    #[test]
-    fn a_static_exit_starts_routes_on_shard_0_only_and_pins_the_relay() {
-        let cfg = crate::config::Config::parse(
-            "local_private=0101010101010101010101010101010101010101010101010101010101010101\n\
-             local_public=0202020202020202020202020202020202020202020202020202020202020202\n\
-             listen=127.0.0.1:51821\ndevice=yipd-test-nodev\n\
-             rendezvous=192.0.2.50:51822\n\
-             [peer]\n\
-             public_key=0303030303030303030303030303030303030303030303030303030303030303\n\
-             allowed_ips=[\"0.0.0.0/0\"]\n",
-        )
-        .expect("valid config");
-        let mut m1 = create_peer_manager(&cfg, &cfg.peers, 1, &resolved(&cfg)).expect("shard 1");
-        m1.start_route_sync();
-        assert!(
-            !m1.route_thread_running(),
-            "a worker leaves routes to shard 0"
-        );
-        assert!(m1.ctrl_desired_routes().is_empty());
-
-        let m0 = create_peer_manager(&cfg, &cfg.peers, 0, &resolved(&cfg)).expect("shard 0");
-        assert!(
-            !m0.route_thread_running(),
-            "not before the device's addresses"
-        );
-        let d = m0.ctrl_desired_routes();
-        let relay: std::net::IpAddr = "192.0.2.50".parse().unwrap();
-        assert!(
-            d.contains(&crate::ctrl_routes::Route::Bypass(relay)),
-            "{d:?}"
-        );
-        assert!(d.contains(&crate::ctrl_routes::Route::V4(
-            std::net::Ipv4Addr::UNSPECIFIED,
-            1
-        )));
     }
 
     #[test]

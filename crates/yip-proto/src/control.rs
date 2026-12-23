@@ -447,8 +447,9 @@ pub enum ControlResponse {
         /// `control_require_signed_map`. Absent otherwise.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         netmap_key: Option<String>,
-        /// Each family's exit route (a `/0` or `/1` pair): `exit v4 up`,
-        /// or `exit v6 held: <why>`. Absent with no exit asked for.
+        /// Each exit route (a `/0` or a `/1`) refused on FreeBSD and
+        /// OpenBSD, with "exit is NOT active; traffic leaves by the normal
+        /// route, outside the tunnel.". Absent with none (always on Linux).
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         exit_routes: Vec<String>,
     },

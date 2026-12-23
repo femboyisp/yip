@@ -2000,9 +2000,9 @@ pub fn format_cli_status(resp: &ControlResponse) -> Result<String, &str> {
                     let _ = writeln!(out, "  Netmap:     \x1b[32mverified\x1b[0m (key {key})");
                 }
             }
+            // Each one refused (FreeBSD, OpenBSD): not active.
             for line in exit_routes {
-                let colour = if line.contains(" held: ") { 33 } else { 32 };
-                let _ = writeln!(out, "  Exit:       \x1b[{colour}m{line}\x1b[0m");
+                let _ = writeln!(out, "  Exit:       \x1b[33m{line}\x1b[0m");
             }
             if *spsc_queue_drops > 0 {
                 let _ = writeln!(out, "  Ring Drops: \x1b[31m{spsc_queue_drops}\x1b[0m");
@@ -4580,9 +4580,9 @@ mod tests {
         );
     }
 
-    /// `status` shows why a full tunnel is not up (#415, #549).
+    /// `status` shows each exit route a BSD refused (#415).
     #[test]
-    fn status_shows_each_exit_route_and_why_it_is_held() {
+    fn status_shows_each_refused_exit_route() {
         let with = |exit_routes: Vec<String>| {
             format_cli_status(&ControlResponse::Status {
                 ok: true,
@@ -4604,15 +4604,13 @@ mod tests {
             .unwrap()
         };
         assert!(!with(Vec::new()).contains("Exit:"));
-        let text = with(vec![
-            "exit v4 up".into(),
-            "exit v6 held: pin of 2001:db8::1 failed: x".into(),
-        ]);
-        assert!(text.contains("\x1b[32mexit v4 up"), "{text}");
+        let line = "0.0.0.0/0 refused on this system: exit is NOT active; traffic leaves by the normal route, outside the tunnel.";
+        let text = with(vec![line.into(), "::/0 refused".into()]);
         assert!(
-            text.contains("\x1b[33mexit v6 held: pin of 2001:db8::1 failed"),
+            text.contains(&format!("  Exit:       \x1b[33m{line}\x1b[0m\n")),
             "{text}"
         );
+        assert!(text.contains("\x1b[33m::/0 refused\x1b[0m"), "{text}");
     }
 
     #[test]

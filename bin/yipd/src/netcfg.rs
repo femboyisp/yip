@@ -8,29 +8,30 @@
 //! address and its subnet routed over the device explicitly
 //! ([`subnet_route`]), where Linux's `ip addr add` does both.
 //!
-//! Routes never take over one that is not the tunnel's. Before a route
-//! goes in or out, the prefix is looked up (`ip -o route show exact` in
-//! the main table on Linux, `route -n get` on a BSD):
+//! On Linux a route goes in by `ip route replace`, as it always has. On a
+//! BSD a route never takes over one that is not the tunnel's: before it
+//! goes in or out, the prefix is looked up (`route -n get`):
 //! - no route for exactly that prefix (perhaps a wider one, which stays):
 //!   it is added;
-//! - only the tunnel's: it is replaced (Linux) or changed (BSD), or
-//!   deleted, naming the tunnel (`dev <tun>`; `-interface <dev>` on
-//!   FreeBSD, `-iface <addr>` on OpenBSD), so a multipath route keeps any
-//!   other next hop;
-//! - one over another interface, or with no interface (an operator's,
-//!   a blackhole): left alone, and the install fails saying so; on Linux
-//!   the tunnel's own route beside it is still removed;
+//! - only the tunnel's: it is changed, or deleted, naming the tunnel
+//!   (`-interface <dev>` on FreeBSD, `-iface <addr>` on OpenBSD);
+//! - one over another interface, or with no interface shown: left alone,
+//!   and the install fails saying so;
 //! - an answer that cannot be read (the tool would not run, failed, or
-//!   printed something else): nothing is touched (fail closed).
+//!   printed something else): nothing is touched.
 //!
 //! A refusal is logged once per prefix ([`first_refusal`]), and again if
 //! the prefix was installed in between.
 //!
 //! The lookup and the change are two commands, not one transaction: a
 //! route someone adds for the prefix between them (in that instant) is
-//! still replaced (Linux `replace`, BSD `change`) when the lookup had found
-//! only the tunnel's, or makes the `add` fail when it had found nothing.
-//! The next refresh looks again and leaves it alone.
+//! still changed when the lookup had found only the tunnel's, or makes the
+//! `add` fail when it had found nothing. The next refresh looks again and
+//! leaves it alone.
+//!
+//! The BSDs refuse exit routes (a `/0`, or either `/1` half;
+//! [`REFUSES_EXITS`]): keeping the tunnel's own packets out of one needs an
+//! underlay pin they do not have yet. The rest of the config still works.
 //!
 //! The argument lists and the decisions are pure functions of their input
 //! for any [`Os`], so the BSD ones are tested on Linux too.
@@ -152,14 +153,9 @@ fn bsd_gateway(os: Os, dev: &str, net: IpAddr, local: Option<IpAddr>) -> Result<
     }
 }
 
-/// The lookup for exactly `net/prefix`: `ip -o route show exact` (the
-/// main table, where `ip route add`/`replace` put a route) on Linux,
-/// `route -n get` on a BSD.
-pub(crate) fn lookup_cmd(os: Os, net: IpAddr, prefix: u8) -> Cmd {
+/// The BSD lookup for exactly `net/prefix`: `route -n get`.
+pub(crate) fn lookup_cmd(net: IpAddr, prefix: u8) -> Cmd {
     let cidr = format!("{net}/{prefix}");
-    if os == Os::Linux {
-        return argv(&["ip", ip_family(net), "-o", "route", "show", "exact", &cidr]);
-    }
     argv(&["route", "-n", "get", route_family(net), &cidr])
 }
 
@@ -170,9 +166,6 @@ pub(crate) enum Existing {
     Nothing,
     /// A route over the tunnel device: ours to change or remove.
     OnDevice,
-    /// The tunnel's route and another one for the same prefix (Linux, at
-    /// another metric): the tunnel's may be removed, nothing installed.
-    Shared(String),
     /// A route over another interface (or one whose interface is not
     /// shown): not ours, left alone.
     Elsewhere(String),
@@ -204,50 +197,6 @@ impl Lookup {
             },
             Err(e) => Lookup::NotRun(e),
         }
-    }
-}
-
-/// Read `ip -o route show exact`'s answer: one line per route for exactly
-/// the prefix (a multipath route's next hops on its line). A route is the
-/// tunnel's when every `dev` it names is `dev`; one naming no device (a
-/// blackhole, unreachable or prohibit route) is not.
-pub(crate) fn existing_ip(lookup: &Lookup, dev: &str) -> Existing {
-    let out = match lookup {
-        Lookup::NotRun(e) => return Existing::Unknown(format!("could not run ip: {e}")),
-        // Some iproute2 versions say so of an empty main table.
-        Lookup::Ran {
-            ok: false, stderr, ..
-        } if stderr.contains("FIB table does not exist") => return Existing::Nothing,
-        Lookup::Ran {
-            ok: false, stderr, ..
-        } => return Existing::Unknown(format!("ip route show failed: {}", stderr.trim())),
-        Lookup::Ran { stdout, .. } => stdout,
-    };
-    let (mut ours, mut other) = (false, None);
-    for line in out.lines().filter(|l| !l.trim().is_empty()) {
-        let words: Vec<&str> = line
-            .split(|c: char| c.is_whitespace() || c == '\\')
-            .filter(|w| !w.is_empty())
-            .collect();
-        let devs: Vec<&str> = words
-            .windows(2)
-            .filter(|w| w[0] == "dev")
-            .map(|w| w[1])
-            .collect();
-        if devs.is_empty() {
-            let kind = words.first().copied().unwrap_or("device-less");
-            other.get_or_insert_with(|| format!("a {kind} route"));
-        } else if let Some(d) = devs.iter().find(|d| **d != dev) {
-            other.get_or_insert_with(|| (*d).to_owned());
-        } else {
-            ours = true;
-        }
-    }
-    match (ours, other) {
-        (true, None) => Existing::OnDevice,
-        (false, None) => Existing::Nothing,
-        (true, Some(o)) => Existing::Shared(o),
-        (false, Some(o)) => Existing::Elsewhere(o),
     }
 }
 
@@ -333,11 +282,11 @@ pub(crate) fn existing(lookup: &Lookup, net: IpAddr, prefix: u8, dev: &str) -> E
 /// The start of every refusal (see [`first_refusal`]).
 const REFUSAL: &str = "not touching the route for ";
 
-/// The command that routes `net/prefix` over `dev` given what is there now,
-/// or why not: `add` where there is nothing, `replace`/`change` (of the
-/// tunnel's next hop) where the route is the tunnel's own, and a refusal
-/// where another route is there or it is unknown. `local` is an address of
-/// `dev` in `net`'s family, which OpenBSD needs.
+/// The BSD command that routes `net/prefix` over `dev` given what is there
+/// now, or why not: `add` where there is nothing, `change` (of the tunnel's
+/// next hop) where the route is the tunnel's own, and a refusal where
+/// another route is there or it is unknown. `local` is an address of `dev`
+/// in `net`'s family, which OpenBSD needs.
 pub(crate) fn install_cmd(
     os: Os,
     dev: &str,
@@ -347,35 +296,23 @@ pub(crate) fn install_cmd(
     now: &Existing,
 ) -> Result<Cmd, String> {
     let cidr = format!("{net}/{prefix}");
-    let verb = match (os, now) {
-        (_, Existing::Nothing) => "add",
-        (Os::Linux, Existing::OnDevice) => "replace",
-        (_, Existing::OnDevice) => "change",
-        (_, Existing::Elsewhere(other) | Existing::Shared(other)) => {
+    let verb = match now {
+        Existing::Nothing => "add",
+        Existing::OnDevice => "change",
+        Existing::Elsewhere(other) => {
             return Err(format!("{REFUSAL}{cidr}: it goes over {other}, not {dev}"))
         }
-        (_, Existing::Unknown(why)) => return Err(format!("{REFUSAL}{cidr}: {why}")),
+        Existing::Unknown(why) => return Err(format!("{REFUSAL}{cidr}: {why}")),
     };
-    if os == Os::Linux {
-        return Ok(argv(&[
-            "ip",
-            ip_family(net),
-            "route",
-            verb,
-            &cidr,
-            "dev",
-            dev,
-        ]));
-    }
     let mut cmd = argv(&["route", "-n", "-q", verb, route_family(net), &cidr]);
     cmd.extend(bsd_gateway(os, dev, net, local)?);
     Ok(cmd)
 }
 
-/// The command that removes the tunnel's route for `net/prefix`, given what
-/// is there now: `None` (nothing to do) unless the tunnel has a route
-/// there, and then only the tunnel's next hop (`ip route del ... dev`
-/// names it too); a refusal if that cannot be told.
+/// The BSD command that removes the tunnel's route for `net/prefix`, given
+/// what is there now: `None` (nothing to do) unless the tunnel has a route
+/// there, and then only the tunnel's next hop; a refusal if that cannot be
+/// told.
 pub(crate) fn remove_cmd(
     os: Os,
     dev: &str,
@@ -385,57 +322,39 @@ pub(crate) fn remove_cmd(
     now: &Existing,
 ) -> Result<Option<Cmd>, String> {
     let cidr = format!("{net}/{prefix}");
-    match (os, now) {
-        (Os::Linux, Existing::OnDevice | Existing::Shared(_)) => Ok(Some(argv(&[
-            "ip",
-            ip_family(net),
-            "route",
-            "del",
-            &cidr,
-            "dev",
-            dev,
-        ]))),
-        (_, Existing::OnDevice | Existing::Shared(_)) => {
+    match now {
+        Existing::OnDevice => {
             let mut cmd = argv(&["route", "-n", "-q", "delete", route_family(net), &cidr]);
             cmd.extend(bsd_gateway(os, dev, net, local)?);
             Ok(Some(cmd))
         }
-        (_, Existing::Unknown(why)) => Err(format!("{REFUSAL}{cidr}: {why}")),
-        _ => Ok(None),
+        Existing::Unknown(why) => Err(format!("{REFUSAL}{cidr}: {why}")),
+        Existing::Nothing | Existing::Elsewhere(_) => Ok(None),
     }
 }
 
-/// Look up what is routed for exactly `net/prefix`.
-pub(crate) fn lookup(os: Os, dev: &str, net: IpAddr, prefix: u8) -> Existing {
-    look_up(os, dev, net, prefix)
+/// The Linux command for a route over `dev`, as before the BSD port:
+/// `ip route replace`, whatever is there.
+fn ip_replace_cmd(dev: &str, net: IpAddr, prefix: u8) -> Cmd {
+    let cidr = format!("{net}/{prefix}");
+    argv(&["ip", ip_family(net), "route", "replace", &cidr, "dev", dev])
 }
 
-/// Whether `now` is the tunnel's route alone; `Err` if the lookup failed.
-pub(crate) fn is_ours(now: &Existing) -> Result<bool, String> {
-    match now {
-        Existing::OnDevice => Ok(true),
-        Existing::Unknown(why) => Err(why.clone()),
-        Existing::Nothing | Existing::Elsewhere(_) | Existing::Shared(_) => Ok(false),
-    }
-}
-
-fn look_up(os: Os, dev: &str, net: IpAddr, prefix: u8) -> Existing {
-    let cmd = lookup_cmd(os, net, prefix);
+/// Look up what a BSD routes for exactly `net/prefix`.
+fn look_up(dev: &str, net: IpAddr, prefix: u8) -> Existing {
+    let cmd = lookup_cmd(net, prefix);
     let lookup = Lookup::of(
         Command::new(&cmd[0])
             .args(&cmd[1..])
             .output()
             .map_err(|e| e.to_string()),
     );
-    if os == Os::Linux {
-        existing_ip(&lookup, dev)
-    } else {
-        existing(&lookup, net, prefix, dev)
-    }
+    existing(&lookup, net, prefix, dev)
 }
 
-/// Route `net/prefix` over `dev`, changing the tunnel's own route but never
-/// another interface's (see the module docs).
+/// Route `net/prefix` over `dev`: on Linux by `ip route replace`, as
+/// before; on a BSD changing the tunnel's own route but never another
+/// interface's (see the module docs).
 pub(crate) fn install_route(
     os: Os,
     dev: &str,
@@ -443,23 +362,13 @@ pub(crate) fn install_route(
     prefix: u8,
     local: Option<IpAddr>,
 ) -> Result<(), String> {
-    let now = look_up(os, dev, net, prefix);
+    if os == Os::Linux {
+        return run(&[ip_replace_cmd(dev, net, prefix)]);
+    }
+    let now = look_up(dev, net, prefix);
     run(&[install_cmd(os, dev, net, prefix, local, &now)?])?;
     installed(net, prefix);
     Ok(())
-}
-
-/// Whether [`install_route`] would route `net/prefix` over `dev` now, or
-/// its refusal; nothing is changed.
-pub(crate) fn check_install(
-    os: Os,
-    dev: &str,
-    net: IpAddr,
-    prefix: u8,
-    local: Option<IpAddr>,
-) -> Result<(), String> {
-    let now = look_up(os, dev, net, prefix);
-    install_cmd(os, dev, net, prefix, local, &now).map(|_| ())
 }
 
 /// `net/prefix` is routed over the tunnel now: a later refusal of it is
@@ -468,7 +377,7 @@ pub(crate) fn installed(net: IpAddr, prefix: u8) {
     forget_logged(&format!("{REFUSAL}{net}/{prefix}:"));
 }
 
-/// Remove the tunnel's route for `net/prefix`, if it is there.
+/// Remove a BSD tunnel's route for `net/prefix`, if it is there.
 pub(crate) fn remove_route(
     os: Os,
     dev: &str,
@@ -476,7 +385,7 @@ pub(crate) fn remove_route(
     prefix: u8,
     local: Option<IpAddr>,
 ) -> Result<(), String> {
-    let now = look_up(os, dev, net, prefix);
+    let now = look_up(dev, net, prefix);
     match remove_cmd(os, dev, net, prefix, local, &now)? {
         Some(cmd) => run(&[cmd]),
         None => Ok(()),
@@ -489,6 +398,33 @@ pub(crate) fn remove_route(
 /// so once.
 pub(crate) fn first_refusal(err: &str) -> bool {
     !err.starts_with(REFUSAL) || note_once(err)
+}
+
+/// Whether this system refuses exit routes: FreeBSD and OpenBSD, where
+/// nothing keeps the tunnel's own packets out of one yet. Linux does not.
+pub(crate) const REFUSES_EXITS: bool = !matches!(Os::HOST, Os::Linux);
+
+/// What the log and `yipctl status` say of a refused exit route.
+pub(crate) const EXIT_NOT_ACTIVE: &str =
+    "exit is NOT active; traffic leaves by the normal route, outside the tunnel.";
+
+/// Whether a route of `prefix` is an exit: a `/0`, or a `/1` half of one.
+/// A `/2` or longer is not.
+pub(crate) fn is_exit(prefix: u8) -> bool {
+    prefix <= 1
+}
+
+/// Refuse the exit route `net/prefix`: logged once, and its `status` line
+/// returned.
+pub(crate) fn refuse_exit(net: IpAddr, prefix: u8) -> String {
+    let line = format!(
+        "{}/{prefix} refused on this system: {EXIT_NOT_ACTIVE}",
+        masked(net, prefix)
+    );
+    if note_once(&line) {
+        eprintln!("yipd: exit route {line}");
+    }
+    line
 }
 
 /// Messages logged once, until [`forget_logged`].
@@ -651,92 +587,15 @@ destination: fd00::
             "ip -4 addr add 10.1.2.3/24 dev yip0"
         );
         assert_eq!(subnet_route(Os::Linux, ip("10.1.2.3"), 24), None);
+        // A route replaces whatever is there, with no lookup.
         assert_eq!(
-            line(&lookup_cmd(Os::Linux, ip("fd00::"), 8)),
-            "ip -6 -o route show exact fd00::/8"
-        );
-    }
-
-    #[test]
-    fn linux_adds_replaces_only_its_own_and_refuses_the_rest() {
-        let (net, l) = (ip("fd00::"), Os::Linux);
-        let r = install_cmd(l, "yip0", net, 8, None, &Existing::Nothing);
-        assert_eq!(line(&r.unwrap()), "ip -6 route add fd00::/8 dev yip0");
-        let r = install_cmd(l, "yip0", net, 8, None, &Existing::OnDevice);
-        assert_eq!(line(&r.unwrap()), "ip -6 route replace fd00::/8 dev yip0");
-        for now in [
-            Existing::Elsewhere("eth0".into()),
-            Existing::Shared("eth0".into()),
-        ] {
-            let e = install_cmd(l, "yip0", net, 8, None, &now).unwrap_err();
-            assert!(e.starts_with(REFUSAL) && e.contains("eth0"), "{e}");
-        }
-        let unknown = Existing::Unknown("ip route show failed: boom".into());
-        let e = install_cmd(l, "yip0", net, 8, None, &unknown).unwrap_err();
-        assert!(e.contains("boom"), "{e}");
-
-        // Delete: the tunnel's route only, by device; nothing otherwise.
-        let v4 = ip("10.9.0.0");
-        for now in [Existing::OnDevice, Existing::Shared("eth0".into())] {
-            let d = remove_cmd(l, "yip0", v4, 16, None, &now);
-            assert_eq!(
-                line(&d.unwrap().unwrap()),
-                "ip -4 route del 10.9.0.0/16 dev yip0"
-            );
-        }
-        for now in [Existing::Nothing, Existing::Elsewhere("eth0".into())] {
-            assert_eq!(remove_cmd(l, "yip0", v4, 16, None, &now), Ok(None));
-        }
-        assert!(remove_cmd(l, "yip0", v4, 16, None, &unknown).is_err());
-    }
-
-    #[test]
-    fn ip_route_show_exact_is_read_per_route_and_next_hop() {
-        let e = |out: &str| existing_ip(&ran(out), "yip0");
-        assert_eq!(e(""), Existing::Nothing);
-        // A line of nothing but `\` is no route of the tunnel's.
-        assert_eq!(e("\\\n"), Existing::Elsewhere("a device-less route".into()));
-        assert_eq!(e("\n"), Existing::Nothing);
-        assert_eq!(e("10.88.0.0/24 dev yip0 scope link \n"), Existing::OnDevice);
-        assert_eq!(
-            e("fd00::/8 dev yip0 proto kernel metric 256 pref medium\n"),
-            Existing::OnDevice
+            line(&ip_replace_cmd("yip0", ip("fd00::"), 8)),
+            "ip -6 route replace fd00::/8 dev yip0"
         );
         assert_eq!(
-            e("10.88.0.0/24 via 192.168.1.1 dev eth0 proto static\n"),
-            Existing::Elsewhere("eth0".into())
+            line(&ip_replace_cmd("yip0", ip("0.0.0.0"), 0)),
+            "ip -4 route replace 0.0.0.0/0 dev yip0"
         );
-        // A device whose name only starts like the tunnel's is another.
-        assert_eq!(
-            e("10.88.0.0/24 dev yip01 scope link\n"),
-            Existing::Elsewhere("yip01".into())
-        );
-        assert_eq!(
-            e("blackhole 10.88.0.0/24 proto static\n"),
-            Existing::Elsewhere("a blackhole route".into())
-        );
-        // `-o` puts a multipath route's next hops on its line after `\`.
-        let mp = "10.88.0.0/24 proto static \\\tnexthop via 10.0.0.1 dev yip0 weight 1 \\\tnexthop via 192.168.1.1 dev eth0 weight 1\n";
-        assert_eq!(e(mp), Existing::Elsewhere("eth0".into()));
-        // The tunnel's route beside an operator's at another metric.
-        let two = "10.88.0.0/24 dev eth0 metric 10\n10.88.0.0/24 dev yip0 scope link\n";
-        assert_eq!(e(two), Existing::Shared("eth0".into()));
-        assert_eq!(
-            existing_ip(
-                &failed("Error: ipv4: FIB table does not exist.\nDump terminated\n"),
-                "yip0"
-            ),
-            Existing::Nothing
-        );
-        // Anything else but a clean run fails closed.
-        assert!(matches!(
-            existing_ip(&failed("Error: any valid prefix is expected"), "yip0"),
-            Existing::Unknown(_)
-        ));
-        assert!(matches!(
-            existing_ip(&Lookup::NotRun("No such file".into()), "yip0"),
-            Existing::Unknown(_)
-        ));
     }
 
     #[test]
@@ -893,7 +752,7 @@ destination: fd00::
         for l in [freebsd, openbsd, openbsd2] {
             assert_eq!(existing(&l, net, 24, "tun0"), Existing::Nothing);
         }
-        // Anything else fails closed.
+        // Anything else is unknown: nothing is touched.
         let unknown = |l: &Lookup| matches!(existing(l, net, 24, "tun0"), Existing::Unknown(_));
         assert!(unknown(&failed("route: permission denied")));
         assert!(unknown(&Lookup::NotRun("No such file or directory".into())));
@@ -967,15 +826,6 @@ destination: fd00::
         assert!(!remember(&mut set, "m0"), "a known one, full: still known");
         assert!(remember(&mut set, "new"));
         assert_eq!(set.len(), 1, "started over");
-        assert_eq!(is_ours(&Existing::Unknown("x".into())), Err("x".to_owned()));
-        assert_eq!(is_ours(&Existing::OnDevice), Ok(true));
-        for e in [
-            Existing::Nothing,
-            Existing::Elsewhere("eth0".into()),
-            Existing::Shared("eth0".into()),
-        ] {
-            assert_eq!(is_ours(&e), Ok(false));
-        }
         assert!(first_refusal("`ip -4 route replace` exited 2"));
         assert!(first_refusal("`ip -4 route replace` exited 2"));
     }
@@ -1004,10 +854,22 @@ destination: fd00::
         assert_eq!(line(&ok), "route -n -q add -inet6 fd00::/8 -iface fd12::1");
         // FreeBSD names the interface instead.
         assert!(install_cmd(Os::FreeBsd, "tun0", net, 8, None, &now).is_ok());
+        assert_eq!(line(&lookup_cmd(net, 8)), "route -n get -inet6 fd00::/8");
+    }
+
+    #[test]
+    fn only_a_0_or_a_1_is_an_exit_and_the_bsds_refuse_them() {
+        assert!(is_exit(0) && is_exit(1));
+        assert!(!is_exit(2) && !is_exit(32) && !is_exit(128));
+        assert_eq!(REFUSES_EXITS, Os::HOST != Os::Linux);
+        let line = refuse_exit(ip("10.77.0.9"), 0);
         assert_eq!(
-            line(&lookup_cmd(Os::OpenBsd, net, 8)),
-            "route -n get -inet6 fd00::/8"
+            line,
+            "0.0.0.0/0 refused on this system: exit is NOT active; traffic leaves by the normal route, outside the tunnel."
         );
+        assert!(!note_once(&line), "logged once");
+        assert_eq!(refuse_exit(ip("10.77.0.9"), 0), line);
+        assert!(refuse_exit(ip("8000::1"), 1).starts_with("8000::/1 refused"));
     }
 
     #[test]
@@ -1031,13 +893,10 @@ destination: fd00::
             .unwrap_err()
             .contains("could not run"));
         if cfg!(target_os = "linux") {
-            // Nothing is routed there over a device that does not exist:
-            // a removal runs nothing, and `ip` refuses the add.
+            // `ip` refuses a route over a device that does not exist.
             let dev = "yip-no-such-dev";
-            let net = ip("10.255.254.0");
-            assert_eq!(look_up(Os::Linux, dev, net, 24), Existing::Nothing);
-            assert!(remove_route(Os::Linux, dev, net, 24, None).is_ok());
-            assert!(install_route(Os::Linux, dev, net, 24, None).is_err());
+            let e = install_route(Os::Linux, dev, ip("10.255.254.0"), 24, None).unwrap_err();
+            assert!(e.contains("ip -4 route replace 10.255.254.0/24 dev"), "{e}");
         }
     }
 

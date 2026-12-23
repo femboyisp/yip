@@ -771,14 +771,11 @@ pub struct PeerManager {
     ctrl_accept_v6: Vec<(Ipv6Addr, u8)>,
     /// The kernel routes last handed to `ctrl_route_sync`.
     ctrl_desired_routes: std::collections::BTreeSet<crate::ctrl_routes::Route>,
-    /// The last set handed to the route thread (`ctrl_desired_routes` is
-    /// computed even with no thread to take it).
-    ctrl_delivered_routes: Option<(std::collections::BTreeSet<crate::ctrl_routes::Route>, bool)>,
-    /// Set by [`PeerManager::start_route_sync`]: the device has its addresses.
-    route_sync_ready: bool,
-    /// Tests: the route thread's [`RouteOps`](crate::ctrl_routes::RouteOps), run inline.
-    #[cfg(test)]
-    pub(crate) test_route_ops: Option<crate::ctrl_routes::MakeOps>,
+    /// Whether exit routes are refused ([`crate::netcfg::REFUSES_EXITS`]:
+    /// on FreeBSD and OpenBSD); tests set it.
+    refuse_exits: bool,
+    /// The `status` line of each exit route refused (see `refuse_exits`).
+    refused_exits: Vec<String>,
     /// The controller's addresses the kernel routes were last built with.
     ctrl_controller_ips: Vec<std::net::IpAddr>,
     /// A peer's endpoint address changed since the kernel routes were built
@@ -1074,10 +1071,8 @@ impl PeerManager {
             ctrl_accept_v4: Vec::new(),
             ctrl_accept_v6: Vec::new(),
             ctrl_desired_routes: std::collections::BTreeSet::new(),
-            ctrl_delivered_routes: None,
-            route_sync_ready: false,
-            #[cfg(test)]
-            test_route_ops: None,
+            refuse_exits: crate::netcfg::REFUSES_EXITS,
+            refused_exits: Vec::new(),
             ctrl_controller_ips: Vec::new(),
             ctrl_underlay_dirty: false,
         };
@@ -1103,9 +1098,8 @@ impl PeerManager {
         self.static_allowed_v4 = map;
         self.refresh_allowed_ips();
         // A reload changes static routes: tell the route thread now, not at
-        // the next controller delta (and start it for a new exit route).
+        // the next controller delta.
         self.sync_ctrl_kernel_routes();
-        self.maybe_start_route_thread();
     }
 
     /// Replace the static per-peer IPv6 `allowed_ips` table (from `Config::peer_allowed_ips_v6`).
@@ -1113,9 +1107,8 @@ impl PeerManager {
         self.static_allowed_v6 = map;
         self.refresh_allowed_ips();
         // A reload changes static routes: tell the route thread now, not at
-        // the next controller delta (and start it for a new exit route).
+        // the next controller delta.
         self.sync_ctrl_kernel_routes();
-        self.maybe_start_route_thread();
     }
 
     /// Rebuilds the route tables' explicit entries: static config first, then
@@ -1257,7 +1250,6 @@ impl PeerManager {
         if !addrs.is_empty() && addrs != self.rdv_server_addrs {
             self.rdv_server_addrs = addrs;
             self.rdv_server_addrs.truncate(crate::relay_set::MAX_RELAYS);
-            self.ctrl_underlay_dirty = true;
         }
     }
 
@@ -1272,7 +1264,6 @@ impl PeerManager {
     pub fn add_relay(&mut self, id: String, rdv: Box<dyn Rendezvous>) {
         self.relays.push(id, rdv);
         self.rdv_server_addrs = self.relays.addrs();
-        self.ctrl_underlay_dirty = true;
     }
 
     /// Swap in a new relay list (#386, for the controller's lists). Relays
@@ -1294,11 +1285,8 @@ impl PeerManager {
             .iter()
             .map(|k| new_keys.iter().position(|n| n == k))
             .collect();
-        let before = std::mem::take(&mut self.rdv_server_addrs);
         self.relays.replace(next);
         self.rdv_server_addrs = self.relays.addrs();
-        // Relays are underlay an exit route must not swallow.
-        self.ctrl_underlay_dirty |= self.rdv_server_addrs != before;
         // Slot indices may have shifted: rerun the relay peer pass at once.
         self.relay_pass_ms = None;
         let announce = self.num_shards > 1 && self.shard_id == 0;
@@ -2474,17 +2462,30 @@ impl PeerManager {
     /// [`set_ctrl_route_device`](Self::set_ctrl_route_device) names the
     /// interface: a manager built in a test never touches the host's routes.
     pub fn set_ctrl_sync(&mut self, client: Option<crate::ctrl_client::CtrlSyncClient>) {
+        if let Some(device) = self
+            .ctrl_route_device
+            .clone()
+            .filter(|_| client.is_some() && self.shard_id == 0 && self.ctrl_route_sync.is_none())
+        {
+            match crate::ctrl_routes::RouteSync::spawn(crate::ctrl_routes::system_route_ops(device))
+            {
+                Ok(rs) => self.ctrl_route_sync = Some(rs),
+                Err(e) => eprintln!("yipd: {e}; controller routes will not reach the kernel"),
+            }
+        }
         self.ctrl_sync = client;
-        self.maybe_start_route_thread();
     }
 
-    /// For `status`: each family's exit route, up or why it is held (empty
-    /// with no exit asked for, or off shard 0).
+    /// For `status`: each exit route refused on this system (FreeBSD,
+    /// OpenBSD), and that it is not active. Empty on Linux.
     pub fn exit_route_status(&self) -> Vec<String> {
-        self.ctrl_route_sync
-            .as_ref()
-            .map(crate::ctrl_routes::RouteSync::exit_status)
-            .unwrap_or_default()
+        self.refused_exits.clone()
+    }
+
+    /// Refuse exit routes, as on the BSDs (tests).
+    #[cfg(test)]
+    pub(crate) fn set_refuse_exits(&mut self, refuse: bool) {
+        self.refuse_exits = refuse;
     }
 
     /// For `status` (#464): with a controller, the key its map is verified
@@ -2502,73 +2503,6 @@ impl PeerManager {
     /// The interface controller routes are installed on (`ip route ... dev`).
     pub fn set_ctrl_route_device(&mut self, device: Option<String>) {
         self.ctrl_route_device = device.filter(|d| !d.is_empty());
-    }
-
-    /// Whether this manager runs a route thread (for tests).
-    #[cfg(test)]
-    pub(crate) fn route_thread_running(&self) -> bool {
-        self.ctrl_route_sync.is_some()
-    }
-
-    /// See [`set_ctrl_route_device`](Self::set_ctrl_route_device).
-    pub fn ctrl_route_device(&self) -> Option<&str> {
-        self.ctrl_route_device.as_deref()
-    }
-
-    /// Whether a static `allowed_ips` route is an exit (`/0` or a `/1`).
-    fn has_static_exit(&self) -> bool {
-        self.static_allowed_v4.values().flatten().any(|r| r.1 <= 1)
-            || self.static_allowed_v6.values().flatten().any(|r| r.1 <= 1)
-    }
-
-    /// Called once the device has its addresses (in `run` and in each
-    /// shard): from here on the route thread may start, for a controller or
-    /// for static exit routes (a `/0` goes in as two `/1` halves with the
-    /// underlay pinned outside them, the pair whole or not at all). Before
-    /// this no thread starts, so its first pass can succeed.
-    pub fn start_route_sync(&mut self) {
-        self.route_sync_ready = true;
-        self.maybe_start_route_thread();
-    }
-
-    /// The one place the route thread starts: shard 0 only, after
-    /// [`start_route_sync`](Self::start_route_sync), with a device named,
-    /// for a controller or a static exit. A thread already running is sent
-    /// the whole state again.
-    fn maybe_start_route_thread(&mut self) {
-        if self.shard_id != 0 || !self.route_sync_ready {
-            return;
-        }
-        if self.ctrl_route_sync.is_some() {
-            self.route_thread_started();
-            return;
-        }
-        if self.ctrl_sync.is_none() && !self.has_static_exit() {
-            return;
-        }
-        let Some(device) = self.ctrl_route_device.clone() else {
-            return;
-        };
-        #[cfg(test)]
-        if let Some(make) = &self.test_route_ops {
-            self.ctrl_route_sync = Some(crate::ctrl_routes::RouteSync::inline(make(device)));
-            self.route_thread_started();
-            return;
-        }
-        match crate::ctrl_routes::RouteSync::spawn(crate::ctrl_routes::system_route_ops(device)) {
-            Ok(rs) => {
-                self.ctrl_route_sync = Some(rs);
-                self.route_thread_started();
-            }
-            Err(e) => eprintln!("yipd: {e}; routes will not reach the kernel"),
-        }
-    }
-
-    /// Stops the route thread, which takes every route and pin of yipd's
-    /// out of the kernel first.
-    pub fn stop_route_sync(&mut self) {
-        self.ctrl_route_sync = None;
-        self.ctrl_delivered_routes = None;
     }
 
     /// Accept default routes (`0.0.0.0/0`, `::/0`) from the controller.
@@ -2598,13 +2532,7 @@ impl PeerManager {
     pub fn poll_ctrl_sync(&mut self) -> usize {
         let (deltas, controller_ips) = match self.ctrl_sync.as_mut() {
             Some(c) => (c.poll_deltas(), c.controller_ips()),
-            None => {
-                // Static exit routes alone: their pins follow peers' endpoints.
-                if self.ctrl_underlay_dirty && self.ctrl_route_sync.is_some() {
-                    self.sync_ctrl_kernel_routes();
-                }
-                return 0;
-            }
+            None => return 0,
         };
         if controller_ips != self.ctrl_controller_ips || self.ctrl_underlay_dirty {
             // An exit route must pin the controller and every peer endpoint
@@ -2940,10 +2868,6 @@ impl PeerManager {
     fn sync_ctrl_kernel_routes(&mut self) {
         use crate::ctrl_routes::Route;
         self.ctrl_underlay_dirty = false;
-        // Shard 0 alone owns the kernel's routes.
-        if self.shard_id != 0 {
-            return;
-        }
         let mut desired = std::collections::BTreeSet::new();
         for p in &self.peers {
             if self.ctrl_peers.contains(&p.pubkey) {
@@ -2962,44 +2886,23 @@ impl PeerManager {
         for &(ip, pfx) in self.static_allowed_v6.values().flatten() {
             desired.insert(Route::v6(ip, pfx));
         }
-        // Underlay addresses an exit route must not swallow: peers, the
-        // controller, and every relay (primary, secondary, the controller's
-        // list, TLS/REALITY ones), or the relay path would loop.
-        let underlay: Vec<std::net::IpAddr> = self
+        if self.refuse_exits {
+            self.refused_exits = crate::ctrl_routes::refuse_exits(&mut desired);
+        }
+        // Underlay addresses an exit route must not swallow.
+        let underlay = self
             .peers
             .iter()
             .filter_map(|p| p.endpoint.map(|e| e.ip()))
-            .chain(self.ctrl_controller_ips.iter().copied())
-            .chain(self.rdv_server_addrs.iter().map(SocketAddr::ip))
-            .collect();
-        let known = !underlay.is_empty();
+            .chain(self.ctrl_controller_ips.iter().copied());
         let desired = crate::ctrl_routes::for_kernel(&desired, underlay);
-        // Sent only to a thread that is there, and again to a new one
-        // ([`Self::route_thread_started`]).
+        if desired == self.ctrl_desired_routes {
+            return;
+        }
         if let Some(rs) = &self.ctrl_route_sync {
-            let next = (desired.clone(), known);
-            if self.ctrl_delivered_routes.as_ref() != Some(&next) {
-                rs.set(desired.clone(), known);
-                self.ctrl_delivered_routes = Some(next);
-            }
+            rs.set(desired.clone());
         }
         self.ctrl_desired_routes = desired;
-    }
-
-    /// A route thread was just spawned: it has nothing yet, so send it the
-    /// whole set, recomputed.
-    fn route_thread_started(&mut self) {
-        self.ctrl_delivered_routes = None;
-        self.ctrl_underlay_dirty = true;
-        self.sync_ctrl_kernel_routes();
-    }
-
-    /// The set the route thread was last given (for tests).
-    #[cfg(test)]
-    pub(crate) fn ctrl_delivered_routes(
-        &self,
-    ) -> Option<&std::collections::BTreeSet<crate::ctrl_routes::Route>> {
-        self.ctrl_delivered_routes.as_ref().map(|(d, _)| d)
     }
 
     /// The renewal state for `yipd cert status`: whether one is running
@@ -3504,8 +3407,6 @@ impl PeerManager {
             _ => None,
         };
         let idx = self.peers.len();
-        // A new endpoint is underlay an exit must pin.
-        self.ctrl_underlay_dirty = true;
         let addr = node_addr(&cfg.public_key);
         let mut path = if self.relay_only {
             PathState::relay_only(0)
@@ -3574,8 +3475,6 @@ impl PeerManager {
         let Some(&idx) = self.by_node.get(&node) else {
             return Err("peer not found");
         };
-        // Its endpoint's pin can go.
-        self.ctrl_underlay_dirty = true;
 
         // 1. Tear down live session if established (removes conn_tags from by_tag).
         // The peer is removed below, so its path state's clock is moot.
@@ -5876,9 +5775,6 @@ mod tests;
 
 #[cfg(test)]
 mod ctrl_tests;
-
-#[cfg(test)]
-mod route_invariant_tests;
 
 #[cfg(test)]
 mod relay_move_tests;

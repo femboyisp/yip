@@ -416,16 +416,6 @@ exclude_re = [
     "bin/yipd/src/control\\.rs:.*replace run_cli_top -> Result<\\(\\), CliError> with ",
     # 54. Zeroizing Drop on Config (#484, same as #42/#43/#44: erases freed memory).
     "bin/yipd/src/config\\.rs:.*replace <impl Drop for Config>::drop with \\(\\)",
-    # 55. #415/#549 route thread shutdown. Untestable in-process: ending the
-    #     process by SIGTERM's default action, and the decision to take the
-    #     signals (a test process must keep its own). The kernel clearing
-    #     both lead to is tested (clear, the drop of a handle).
-    "crates/yip-io/src/signal\\.rs:.*replace terminate -> ! with ",
-    "bin/yipd/src/ctrl_routes\\.rs:.*in RouteSync::spawn\\b",
-    "bin/yipd/src/ctrl_routes\\.rs:.*replace RouteSync::spawn -> ",
-    # Equivalent: only how long `clear` sleeps between passes (a pass that
-    # leaves nothing returns first).
-    "bin/yipd/src/ctrl_routes\\.rs:.*replace (\\+|<) with .* in clear",
 ]
 
 skip_calls = ["reserve"]
