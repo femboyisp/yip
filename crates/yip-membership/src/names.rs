@@ -230,7 +230,7 @@ fn resolve_unique_name(base_name: &str, used: &HashSet<String>) -> String {
         return base_name.to_string();
     }
 
-    for n in 2usize.. {
+    for n in 2usize..=(used.len().saturating_add(2)) {
         let suffix = format!("-{n}");
         let max_prefix_len = MAX_LABEL_LEN.saturating_sub(suffix.len());
         let raw_prefix = &base_name[..base_name.len().min(max_prefix_len)];
