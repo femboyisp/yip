@@ -1812,3 +1812,95 @@ fn a_peer_the_controller_took_over_keeps_its_session_when_dropped() {
         "discovery moves it again"
     );
 }
+
+/// A controller peer that is a root (adopted while the root set did not
+/// name it; root sets are fixed per run today, so the state is set up by
+/// hand) is released at the next controller delta, on every shard: its
+/// controller routes go, its session stays, and dropping it later from the
+/// controller leaves it be.
+#[test]
+fn a_controller_peer_that_is_a_root_is_released() {
+    let (mut a, mut r1, _r2) = mesh();
+    a.pm.set_num_shards(2);
+    assert!(dial(&mut a, &mut r1, "192.0.2.50:443", 0));
+    let before = peer_view(&a, &r1);
+    let pk = r1.kp.public;
+    a.pm.ctrl_peers.insert(pk);
+    a.pm.ctrl_adopted.insert(pk);
+    a.pm.ctrl_routes_v4
+        .insert(pk, vec![("192.168.77.0".parse().unwrap(), 24)]);
+    a.pm.drain_shard_msgs().for_each(drop);
+
+    let _ =
+        a.pm.apply_netmap_delta(&ctrl_delta(false, vec![ctrl_listing(&r1)], vec![]));
+    assert!(!a.pm.is_ctrl_peer(&pk));
+    assert!(!a.pm.ctrl_routes_v4.contains_key(&pk));
+    assert_eq!(
+        peer_view(&a, &r1),
+        before,
+        "kept, with its session and address"
+    );
+    assert!(a
+        .pm
+        .drain_shard_msgs()
+        .any(|m| matches!(m, crate::sharding::ShardMsg::CtrlPeerReleased(p) if p == pk)));
+
+    let [_, after] = listed_then_dropped(&mut a, &r1);
+    assert_eq!(after, before);
+
+    // A single-shard node has no workers to tell.
+    let (mut solo, r1, _r2) = mesh();
+    solo.pm.ctrl_peers.insert(r1.kp.public);
+    solo.pm.drain_shard_msgs().for_each(drop);
+    let _ = solo
+        .pm
+        .apply_netmap_delta(&ctrl_delta(false, vec![], vec![]));
+    assert!(!solo.pm.is_ctrl_peer(&r1.kp.public));
+    assert!(!solo
+        .pm
+        .drain_shard_msgs()
+        .any(|m| matches!(m, crate::sharding::ShardMsg::CtrlPeerReleased(_))));
+
+    // A worker, told by shard 0, drops the controller state too.
+    let mut worker = PeerManager::new(
+        a.kp.private,
+        a.kp.public,
+        &[],
+        TunnelMode::L3Tun,
+        None,
+        None,
+        false,
+    );
+    worker.ctrl_peers.insert(pk);
+    worker
+        .ctrl_routes_v4
+        .insert(pk, vec![("192.168.77.0".parse().unwrap(), 24)]);
+    worker.apply_ctrl_peer_released(&pk);
+    assert!(!worker.is_ctrl_peer(&pk));
+    assert!(!worker.ctrl_routes_v4.contains_key(&pk));
+}
+
+/// A generation bump that leaves every owner's routes as they are sends
+/// the workers nothing.
+#[test]
+fn an_ownership_change_that_moves_no_route_queues_no_cert_routes() {
+    let (mut a, m, _worker) = shard0_and_worker(100);
+    a.pm.reconcile_v4_owners();
+    a.pm.drain_shard_msgs().for_each(drop);
+    let routes = a.pm.route_table_v4.cert_routes_for(&m.kp.public);
+    // Another address changes owner: the generation moves, m's routes do not.
+    let dir = a.pm.membership.as_mut().unwrap();
+    let generation = dir.v4_generation();
+    let elsewhere: Ipv4Addr = "10.99.0.200".parse().unwrap();
+    assert!(dir.ingest_record(v4_record_seq(RIVAL_PK, 43, elsewhere, 300, 2), now_secs()));
+    assert_ne!(
+        a.pm.membership.as_ref().unwrap().v4_generation(),
+        generation
+    );
+    a.pm.reconcile_v4_owners();
+    assert_eq!(a.pm.route_table_v4.cert_routes_for(&m.kp.public), routes);
+    assert!(!a
+        .pm
+        .drain_shard_msgs()
+        .any(|m| matches!(m, crate::sharding::ShardMsg::CertRoutesV4 { .. })));
+}

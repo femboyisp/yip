@@ -207,10 +207,8 @@ fn cmd_enroll(args: &[String]) -> Result<(), String> {
             return Err("missing --token (first certificate) or --renew (renewal)".to_string())
         }
         (Some(token_hex), None) => {
-            let token: yip_ca::policy::BootstrapToken = yip_ca::policy::BootstrapToken::decode(
-                &hex_decode(token_hex.trim().trim_start_matches("token="))?,
-            )
-            .map_err(|e| format!("bad --token: {e}"))?;
+            let token = yip_ca::policy::BootstrapToken::from_hex(token_hex)
+                .map_err(|e| format!("bad --token: {e}"))?;
             let mut tags = Vec::new();
             if let Some(pq_hex) = flags.get("pq-key") {
                 tags.push((yip_membership::cert::TAG_PQ_ENCAPS_KEY, hex_decode(pq_hex)?));

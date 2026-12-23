@@ -225,8 +225,23 @@ fn issue_token_signs_its_issue_time() {
         .lines()
         .find_map(|l| l.strip_prefix("token="))
         .expect("issue-token printed token=<hex>");
-    let token =
-        yip_ca::policy::BootstrapToken::decode(&hex_decode(hex.trim())).expect("token decodes");
+    // The printed line as is, `token=` and all: what an operator pastes
+    // into `yip-ctrl ticket create --bootstrap-token` or `enroll --token`.
+    let line = out
+        .lines()
+        .find(|l| l.starts_with("token="))
+        .expect("a token= line");
+    let token = yip_ca::policy::BootstrapToken::from_hex(line).expect("token decodes");
+    assert_eq!(
+        yip_ca::policy::BootstrapToken::from_hex(hex).unwrap(),
+        token,
+        "bare hex too"
+    );
+    // yipd reads a controller ticket's token the same way.
+    assert_eq!(
+        yip_ca::policy::BootstrapToken::decode(&hex_decode(hex.trim())).unwrap(),
+        token
+    );
     assert!((before..=after).contains(&token.issued_at_unix));
     let printed = out
         .lines()

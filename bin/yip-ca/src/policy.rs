@@ -149,15 +149,39 @@ impl BootstrapToken {
         postcard::to_allocvec(self).expect("a bootstrap token always encodes")
     }
 
-    /// Reads [`encode`](Self::encode)'s output. The error says to re-issue
-    /// the token: one from an older `yip-ca` has another format.
+    /// Reads [`encode`](Self::encode)'s output, and nothing after it. The
+    /// error says to re-issue the token: one from an older `yip-ca` has
+    /// another format.
     pub fn decode(bytes: &[u8]) -> Result<Self, String> {
-        postcard::from_bytes(bytes).map_err(|e| {
+        let reissue = |why: String| {
             format!(
-                "not a bootstrap token ({e}); a token from an older yip-ca has another \
+                "not a bootstrap token ({why}); a token from an older yip-ca has another \
                  format: re-issue it with the current `yip-ca issue-token`"
             )
-        })
+        };
+        let (token, rest) =
+            postcard::take_from_bytes::<Self>(bytes).map_err(|e| reissue(e.to_string()))?;
+        if !rest.is_empty() {
+            return Err(reissue(format!("{} bytes after the token", rest.len())));
+        }
+        Ok(token)
+    }
+
+    /// Reads a token as `yip-ca issue-token` prints it: hex, optionally
+    /// after `token=`, surrounding whitespace ignored. What `yipd` does with
+    /// a controller ticket's token and `yip-ca enroll` with `--token`.
+    pub fn from_hex(text: &str) -> Result<Self, String> {
+        let hex = text.trim();
+        let hex = hex.strip_prefix("token=").unwrap_or(hex);
+        if !hex.len().is_multiple_of(2) || !hex.is_ascii() {
+            return Err("bootstrap token is not hex".into());
+        }
+        let bytes = (0..hex.len())
+            .step_by(2)
+            .map(|i| u8::from_str_radix(&hex[i..i + 2], 16))
+            .collect::<Result<Vec<u8>, _>>()
+            .map_err(|_| "bootstrap token is not hex".to_string())?;
+        Self::decode(&bytes)
     }
 
     /// Signs the token with the administrator key.
@@ -830,9 +854,40 @@ mod tests {
     #[test]
     fn a_token_round_trips_and_junk_says_to_reissue() {
         let token = fixture().token(Some(([10, 0, 0, 5], 24)));
-        assert_eq!(BootstrapToken::decode(&token.encode()), Ok(token));
+        assert_eq!(BootstrapToken::decode(&token.encode()), Ok(token.clone()));
         let err = BootstrapToken::decode(&[0; 5]).unwrap_err();
         assert!(err.contains("re-issue it"), "{err}");
+        let mut long = token.encode();
+        long.push(0);
+        let err = BootstrapToken::decode(&long).unwrap_err();
+        assert!(
+            err.contains("1 bytes after the token") && err.contains("re-issue it"),
+            "{err}"
+        );
+
+        let hex: String = token.encode().iter().map(|b| format!("{b:02x}")).collect();
+        for text in [
+            hex.clone(),
+            format!("token={hex}"),
+            format!("  token={hex}\n"),
+        ] {
+            assert_eq!(
+                BootstrapToken::from_hex(&text).as_ref(),
+                Ok(&token),
+                "{text:?}"
+            );
+        }
+        for bad in [&hex[1..], "token=zz", "\u{e9}\u{e9}"] {
+            assert!(
+                BootstrapToken::from_hex(bad)
+                    .unwrap_err()
+                    .contains("not hex"),
+                "{bad:?}"
+            );
+        }
+        assert!(BootstrapToken::from_hex("0000")
+            .unwrap_err()
+            .contains("re-issue it"));
     }
 
     #[test]

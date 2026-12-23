@@ -2584,6 +2584,7 @@ impl PeerManager {
         &mut self,
         delta: &yip_proto::ctrl::NetmapDelta,
     ) -> yip_proto::ctrl::NetmapDelta {
+        self.release_ctrl_roots();
         let vetted = self.vet_netmap_delta(delta);
         self.apply_vetted_netmap_delta(&vetted);
         if let Some(list) = &vetted.relays {
@@ -2882,16 +2883,64 @@ impl PeerManager {
     /// controller gave it (routes, a pinned endpoint): discovery moves it
     /// again.
     fn forget_ctrl_peer(&mut self, pk: &[u8; 32]) {
+        if self.ctrl_adopted.contains(pk) {
+            self.release_ctrl_peer(pk);
+            return;
+        }
         self.ctrl_routes_v4.remove(pk);
         self.ctrl_routes_v6.remove(pk);
         self.ctrl_peers.remove(pk);
-        if self.ctrl_adopted.remove(pk) {
-            if let Some(idx) = self.index_of_pubkey(pk) {
-                self.peers[idx].configured_endpoint = false;
-            }
+        let _ = self.remove_peer(pk);
+    }
+
+    /// Hand `pk` back from the controller: its controller routes and pinned
+    /// endpoint go, the peer and its session stay. Worker shards get it as
+    /// `ShardMsg::CtrlPeerReleased` ([`Self::apply_ctrl_peer_released`]).
+    fn release_ctrl_peer(&mut self, pk: &[u8; 32]) {
+        self.ctrl_routes_v4.remove(pk);
+        self.ctrl_routes_v6.remove(pk);
+        self.ctrl_peers.remove(pk);
+        self.ctrl_adopted.remove(pk);
+        if let Some(idx) = self.index_of_pubkey(pk) {
+            self.peers[idx].configured_endpoint = false;
+        }
+    }
+
+    /// Worker shard: shard 0 released controller peer `pk`
+    /// (`ShardMsg::CtrlPeerReleased`).
+    pub fn apply_ctrl_peer_released(&mut self, pk: &[u8; 32]) {
+        self.release_ctrl_peer(pk);
+        self.refresh_allowed_ips();
+        self.sync_ctrl_kernel_routes();
+    }
+
+    /// Shard 0, before each controller delta: a controller peer that has
+    /// since become a root of the signed root set is released (roots are
+    /// never the controller's), on every shard. Workers hold no root set,
+    /// so shard 0 tells them, ahead of the delta it forwards.
+    fn release_ctrl_roots(&mut self) {
+        let roots: Vec<[u8; 32]> = self
+            .ctrl_peers
+            .iter()
+            .filter(|pk| self.is_root(**pk))
+            .copied()
+            .collect();
+        if roots.is_empty() {
             return;
         }
-        let _ = self.remove_peer(pk);
+        for pk in roots {
+            eprintln!(
+                "yipd: ctrl: {} is a root now; the controller no longer manages it",
+                &crate::config::hex_encode(&pk)[..8]
+            );
+            self.release_ctrl_peer(&pk);
+            if self.num_shards > 1 && self.shard_id == 0 {
+                self.shard_msgs
+                    .push(crate::sharding::ShardMsg::CtrlPeerReleased(pk));
+            }
+        }
+        self.refresh_allowed_ips();
+        self.sync_ctrl_kernel_routes();
     }
 
     /// Point peer `idx` at `ep`, a new configured address: its path and, if

@@ -666,6 +666,9 @@ pub enum ShardMsg {
         peer_pk: [u8; 32],
         routes: Vec<(std::net::Ipv4Addr, u8)>,
     },
+    /// Shard 0 handed a controller peer back (it became a root): worker
+    /// shards drop its controller state too, and keep the peer.
+    CtrlPeerReleased([u8; 32]),
 }
 
 /// Established session epoch parameters replicated across worker shards.
@@ -1930,6 +1933,9 @@ pub fn run_sharded(config: Config, num_shards: usize) -> io::Result<()> {
                                     }
                                     ShardMsg::NetmapDelta(delta) => {
                                         manager.apply_vetted_netmap_delta(delta);
+                                    }
+                                    ShardMsg::CtrlPeerReleased(pk) => {
+                                        manager.apply_ctrl_peer_released(pk);
                                     }
                                     ShardMsg::RelayVia { peer_pk, addr } => {
                                         manager.set_relay_via(*peer_pk, *addr);
