@@ -942,7 +942,7 @@ The reload runs on the daemon's next tick (within about 10 ms), and several sign
 
 ### Runtime Socket Management (`yipctl`)
 
-For headless systems and orchestrators, `yipd` exposes an IPC server over its UNIX domain control socket (`control_socket=/run/yipd/yip.sock`). The companion CLI `yipctl` communicates with the running daemon:
+For headless systems and orchestrators, `yipd` can serve an IPC server over a UNIX domain control socket. It does so only when the config sets one (for example `control_socket=/run/yipd/yip.sock`) or yipd runs as `yipd <conf> --control <path>`; there is no default. The companion CLI `yipctl` communicates with the running daemon:
 
 ```sh
 # Query daemon status and uptime
