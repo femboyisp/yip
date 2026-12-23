@@ -17,6 +17,7 @@ use std::time::Instant;
 
 use io_uring::{cqueue, opcode, squeue, types, IoUring};
 
+use crate::gso::UdpSegmentCmsg;
 use crate::poll::{Dispatch, DispatchOut, EgressDatagram};
 use crate::{sockaddr_to_std, std_to_sockaddr, MAX_DATAGRAM_BATCH, MAX_WIRE_DATAGRAM};
 
@@ -93,8 +94,6 @@ const CQ_SPIN_BUDGET: u32 = 2_000_000;
 /// idle (parity with poll.rs's 10 ms `epoll_wait` timeout). Requires the io_uring
 /// `EXT_ARG` feature (kernel 5.11+); on older kernels the wait is unbounded.
 const TICK_TIMEOUT_NS: u32 = 10_000_000;
-const GSO_CONTROL_PAYLOAD_LEN_U32: u32 = 2;
-const GSO_CONTROL_SPACE: usize = 64;
 
 #[derive(Clone, Copy)]
 struct GsoMeta {
@@ -124,7 +123,8 @@ enum SendKind {
 struct GsoSendContext {
     iov: libc::iovec,
     msg: libc::msghdr,
-    control: [u8; GSO_CONTROL_SPACE],
+    /// The `UDP_SEGMENT` cmsg; `msg.msg_control` points here for GSO sends.
+    control: UdpSegmentCmsg,
     name: libc::sockaddr_storage,
 }
 
@@ -136,7 +136,7 @@ impl GsoSendContext {
                 iov_len: 0,
             },
             msg: crate::empty_msghdr(),
-            control: [0_u8; GSO_CONTROL_SPACE],
+            control: UdpSegmentCmsg::new(),
             // SAFETY: `sockaddr_storage` is plain-old-data (integers/byte
             // arrays); the all-zero bit pattern is a valid value for it.
             // `set_destination` overwrites it before every send.
@@ -171,40 +171,14 @@ impl GsoSendContext {
         payload_len: usize,
         segment_size: u16,
         dst: SocketAddr,
-    ) -> io::Result<()> {
+    ) {
         self.iov.iov_base = payload_ptr.cast::<libc::c_void>();
         self.iov.iov_len = payload_len;
         self.msg.msg_iov = std::ptr::addr_of_mut!(self.iov);
         self.msg.msg_iovlen = 1;
-        self.msg.msg_control = self.control.as_mut_ptr().cast::<libc::c_void>();
-        // SAFETY: `CMSG_SPACE` is a pure size computation for the provided
-        // payload length and does not dereference pointers.
-        let cmsg_space = usize::try_from(unsafe { libc::CMSG_SPACE(GSO_CONTROL_PAYLOAD_LEN_U32) })
-            .map_err(|_| io::Error::other("cmsg space does not fit usize"))?;
-        if cmsg_space > self.control.len() {
-            return Err(io::Error::other("GSO control buffer too small"));
-        }
-        self.msg.msg_controllen = cmsg_space as crate::CmsgLen;
         self.msg.msg_flags = 0;
         self.set_destination(dst);
-
-        // SAFETY: `self.msg` points to valid in-struct iovec/control storage.
-        // We write exactly one SOL_UDP/UDP_SEGMENT cmsg payload (u16 segment size)
-        // into the allocated control region.
-        unsafe {
-            let cmsg = libc::CMSG_FIRSTHDR(std::ptr::addr_of!(self.msg));
-            if cmsg.is_null() {
-                return Err(io::Error::other("missing first cmsg header"));
-            }
-            (*cmsg).cmsg_level = libc::SOL_UDP;
-            (*cmsg).cmsg_type = libc::UDP_SEGMENT;
-            let cmsg_len: usize = usize::try_from(libc::CMSG_LEN(GSO_CONTROL_PAYLOAD_LEN_U32))
-                .map_err(|_| io::Error::other("cmsg len does not fit usize"))?;
-            (*cmsg).cmsg_len = cmsg_len as crate::CmsgLen;
-            let segment_ptr = libc::CMSG_DATA(cmsg).cast::<u16>();
-            *segment_ptr = segment_size;
-        }
-        Ok(())
+        self.control.attach(&mut self.msg, segment_size);
     }
 }
 
@@ -823,10 +797,7 @@ impl UringDriver {
             .ok_or_else(|| io::Error::other("missing in-flight GSO payload"))?
             .len();
         let ctx = self.gso_ctx[slot_id].get_or_insert_with(GsoSendContext::new);
-        if let Err(e) = ctx.prepare_gso(payload_ptr, payload_len_now, segment_size, dst) {
-            self.release_in_flight_slot(slot_id);
-            return Err(e);
-        }
+        ctx.prepare_gso(payload_ptr, payload_len_now, segment_size, dst);
         self.gso_meta[slot_id] = Some(GsoMeta {
             segment_size,
             datagram_count: datagrams.len(),
@@ -1686,10 +1657,9 @@ mod tests {
                      io_uring ring or buffer registration unavailable (RLIMIT_MEMLOCK)"
                 );
                 // SAFETY: these fds came from `pipe2` and are still open here.
-                unsafe {
-                    libc::close(tun_rd);
-                    libc::close(tun_wr);
-                }
+                unsafe { libc::close(tun_rd) };
+                // SAFETY: `tun_wr` is likewise open, owned here, and closed only once.
+                unsafe { libc::close(tun_wr) };
                 return;
             }
         };
@@ -1747,10 +1717,9 @@ mod tests {
         }
 
         // SAFETY: these fds came from `pipe2` and are still open here.
-        unsafe {
-            libc::close(tun_rd);
-            libc::close(tun_wr);
-        }
+        unsafe { libc::close(tun_rd) };
+        // SAFETY: `tun_wr` is likewise open, owned here, and closed only once.
+        unsafe { libc::close(tun_wr) };
 
         // Send and drain are interleaved (bounded `WINDOW`), so nothing is
         // dropped and `got` reaches `total` on any box. The test's real point is
@@ -1789,10 +1758,9 @@ mod tests {
             Err(_) => {
                 eprintln!("SKIP uring_idle_poll_fires_tick_via_timeout: io_uring unavailable");
                 // SAFETY: these fds came from `pipe2` and are still open here.
-                unsafe {
-                    libc::close(tun_rd);
-                    libc::close(tun_wr);
-                }
+                unsafe { libc::close(tun_rd) };
+                // SAFETY: `tun_wr` is likewise open, owned here, and closed only once.
+                unsafe { libc::close(tun_wr) };
                 return;
             }
         };
@@ -1816,10 +1784,9 @@ mod tests {
 
         drop(driver);
         // SAFETY: these fds came from `pipe2` and are still open here.
-        unsafe {
-            libc::close(tun_rd);
-            libc::close(tun_wr);
-        }
+        unsafe { libc::close(tun_rd) };
+        // SAFETY: `tun_wr` is likewise open, owned here, and closed only once.
+        unsafe { libc::close(tun_wr) };
     }
 
     #[test]
@@ -1847,10 +1814,9 @@ mod tests {
                      io_uring ring or buffer registration unavailable (RLIMIT_MEMLOCK)"
                 );
                 // SAFETY: these fds came from `pipe2` and are still open here.
-                unsafe {
-                    libc::close(tun_rd);
-                    libc::close(tun_wr);
-                }
+                unsafe { libc::close(tun_rd) };
+                // SAFETY: `tun_wr` is likewise open, owned here, and closed only once.
+                unsafe { libc::close(tun_wr) };
                 return;
             }
         };
@@ -1894,10 +1860,9 @@ mod tests {
         }
 
         // SAFETY: these fds came from `pipe2` and are still open here.
-        unsafe {
-            libc::close(tun_rd);
-            libc::close(tun_wr);
-        }
+        unsafe { libc::close(tun_rd) };
+        // SAFETY: `tun_wr` is likewise open, owned here, and closed only once.
+        unsafe { libc::close(tun_wr) };
         drop(driver);
         std::thread::sleep(Duration::from_millis(200));
     }
@@ -2038,10 +2003,9 @@ mod tests {
         );
         assert!(a.recv(&mut buf).is_err(), "nothing over the MTU goes");
         // SAFETY: these fds came from `pipe2` and are still open here.
-        unsafe {
-            libc::close(tun_rd);
-            libc::close(tun_wr);
-        }
+        unsafe { libc::close(tun_rd) };
+        // SAFETY: `tun_wr` is likewise open, owned here, and closed only once.
+        unsafe { libc::close(tun_wr) };
     }
 
     /// A DF-clear datagram, or any to a held destination, is never put in
@@ -2064,10 +2028,9 @@ mod tests {
             Err(_) => {
                 eprintln!("SKIP uring_df_clear_datagrams_skip_gso_and_go_first: no io_uring");
                 // SAFETY: these fds came from `pipe2` and are still open here.
-                unsafe {
-                    libc::close(tun_rd);
-                    libc::close(tun_wr);
-                }
+                unsafe { libc::close(tun_rd) };
+                // SAFETY: `tun_wr` is likewise open, owned here, and closed only once.
+                unsafe { libc::close(tun_wr) };
                 return;
             }
         };
@@ -2105,10 +2068,9 @@ mod tests {
             eprintln!("note: no UDP GSO here; the run was sent per datagram");
         }
         // SAFETY: these fds came from `pipe2` and are still open here.
-        unsafe {
-            libc::close(tun_rd);
-            libc::close(tun_wr);
-        }
+        unsafe { libc::close(tun_rd) };
+        // SAFETY: `tun_wr` is likewise open, owned here, and closed only once.
+        unsafe { libc::close(tun_wr) };
         drop(driver);
         std::thread::sleep(Duration::from_millis(200));
     }
@@ -2138,10 +2100,9 @@ mod tests {
                      io_uring ring or buffer registration unavailable (RLIMIT_MEMLOCK)"
                 );
                 // SAFETY: these fds came from `pipe2` and are still open here.
-                unsafe {
-                    libc::close(tun_rd);
-                    libc::close(tun_wr);
-                }
+                unsafe { libc::close(tun_rd) };
+                // SAFETY: `tun_wr` is likewise open, owned here, and closed only once.
+                unsafe { libc::close(tun_wr) };
                 return;
             }
         };
@@ -2189,10 +2150,9 @@ mod tests {
         }
 
         // SAFETY: these fds came from `pipe2` and are still open here.
-        unsafe {
-            libc::close(tun_rd);
-            libc::close(tun_wr);
-        }
+        unsafe { libc::close(tun_rd) };
+        // SAFETY: `tun_wr` is likewise open, owned here, and closed only once.
+        unsafe { libc::close(tun_wr) };
         drop(driver);
         std::thread::sleep(Duration::from_millis(200));
     }
@@ -2226,10 +2186,9 @@ mod tests {
                      io_uring ring or buffer registration unavailable (RLIMIT_MEMLOCK)"
                 );
                 // SAFETY: these fds came from `pipe2` and are still open here.
-                unsafe {
-                    libc::close(tun_rd);
-                    libc::close(tun_wr);
-                }
+                unsafe { libc::close(tun_rd) };
+                // SAFETY: `tun_wr` is likewise open, owned here, and closed only once.
+                unsafe { libc::close(tun_wr) };
                 return;
             }
         };
@@ -2286,10 +2245,9 @@ mod tests {
         );
 
         // SAFETY: these fds came from `pipe2` and are still open here.
-        unsafe {
-            libc::close(tun_rd);
-            libc::close(tun_wr);
-        }
+        unsafe { libc::close(tun_rd) };
+        // SAFETY: `tun_wr` is likewise open, owned here, and closed only once.
+        unsafe { libc::close(tun_wr) };
         drop(driver);
         std::thread::sleep(Duration::from_millis(200));
     }
@@ -2317,10 +2275,9 @@ mod tests {
                      io_uring ring or buffer registration unavailable (RLIMIT_MEMLOCK)"
                 );
                 // SAFETY: these fds came from `pipe2` and are still open here.
-                unsafe {
-                    libc::close(tun_rd);
-                    libc::close(tun_wr);
-                }
+                unsafe { libc::close(tun_rd) };
+                // SAFETY: `tun_wr` is likewise open, owned here, and closed only once.
+                unsafe { libc::close(tun_wr) };
                 return;
             }
         };
@@ -2410,10 +2367,9 @@ mod tests {
         );
 
         // SAFETY: these fds came from `pipe2` and are still open here.
-        unsafe {
-            libc::close(tun_rd);
-            libc::close(tun_wr);
-        }
+        unsafe { libc::close(tun_rd) };
+        // SAFETY: `tun_wr` is likewise open, owned here, and closed only once.
+        unsafe { libc::close(tun_wr) };
         drop(driver);
         std::thread::sleep(Duration::from_millis(200));
     }
@@ -2432,10 +2388,9 @@ mod tests {
                     "SKIP uring_queue_tun_write_allocates_slot_and_empty_frame_noop: io_uring unavailable"
                 );
                 // SAFETY: `tun_rd` and `tun_wr` are open pipe file descriptors.
-                unsafe {
-                    libc::close(tun_rd);
-                    libc::close(tun_wr);
-                }
+                unsafe { libc::close(tun_rd) };
+                // SAFETY: `tun_wr` is likewise open, owned here, and closed only once.
+                unsafe { libc::close(tun_wr) };
                 return;
             }
         };
@@ -2452,10 +2407,9 @@ mod tests {
         assert_eq!(driver.in_flight_used_count(), 1);
 
         // SAFETY: `tun_rd` and `tun_wr` are open pipe file descriptors.
-        unsafe {
-            libc::close(tun_rd);
-            libc::close(tun_wr);
-        }
+        unsafe { libc::close(tun_rd) };
+        // SAFETY: `tun_wr` is likewise open, owned here, and closed only once.
+        unsafe { libc::close(tun_wr) };
         drop(driver);
         std::thread::sleep(Duration::from_millis(200));
     }
@@ -2530,10 +2484,9 @@ mod tests {
             eprintln!("SKIP uring_tun_backlog_is_bounded: io_uring unavailable");
         }
         // SAFETY: `tun_rd` and `tun_wr` are open pipe file descriptors.
-        unsafe {
-            libc::close(tun_rd);
-            libc::close(tun_wr);
-        }
+        unsafe { libc::close(tun_rd) };
+        // SAFETY: `tun_wr` is likewise open, owned here, and closed only once.
+        unsafe { libc::close(tun_wr) };
     }
 
     /// Answers one datagram with more sends than the slot table holds (an ARQ
@@ -2601,10 +2554,9 @@ mod tests {
         let Ok(mut driver) = UringDriver::new(sock.as_raw_fd(), tun_rd) else {
             eprintln!("SKIP uring_tick_datagram_is_sent_after_a_burst_fills_the_slots: io_uring unavailable");
             // SAFETY: `tun_rd` and `tun_wr` are open pipe file descriptors.
-            unsafe {
-                libc::close(tun_rd);
-                libc::close(tun_wr);
-            }
+            unsafe { libc::close(tun_rd) };
+            // SAFETY: `tun_wr` is likewise open, owned here, and closed only once.
+            unsafe { libc::close(tun_wr) };
             return;
         };
         let mut dispatch = RepairBurstDispatch {
@@ -2658,10 +2610,9 @@ mod tests {
         drop(driver);
         std::thread::sleep(Duration::from_millis(200));
         // SAFETY: `tun_rd` and `tun_wr` are open pipe file descriptors.
-        unsafe {
-            libc::close(tun_rd);
-            libc::close(tun_wr);
-        }
+        unsafe { libc::close(tun_rd) };
+        // SAFETY: `tun_wr` is likewise open, owned here, and closed only once.
+        unsafe { libc::close(tun_wr) };
     }
 
     /// TUN writes wait in the backlog rather than take the slots kept for
@@ -2699,9 +2650,8 @@ mod tests {
             eprintln!("SKIP uring_tun_writes_leave_the_tick_slots_free: io_uring unavailable");
         }
         // SAFETY: `tun_rd` and `tun_wr` are open pipe file descriptors.
-        unsafe {
-            libc::close(tun_rd);
-            libc::close(tun_wr);
-        }
+        unsafe { libc::close(tun_rd) };
+        // SAFETY: `tun_wr` is likewise open, owned here, and closed only once.
+        unsafe { libc::close(tun_wr) };
     }
 }

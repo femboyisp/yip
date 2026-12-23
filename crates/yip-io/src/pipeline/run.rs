@@ -786,7 +786,10 @@ mod tests {
         };
         assert_eq!(r, 0, "socketpair: {}", io::Error::last_os_error());
         // SAFETY: both fds were just created and are owned by nobody else.
-        unsafe { (OwnedFd::from_raw_fd(fds[0]), OwnedFd::from_raw_fd(fds[1])) }
+        let a = unsafe { OwnedFd::from_raw_fd(fds[0]) };
+        // SAFETY: as above, for the second fd.
+        let b = unsafe { OwnedFd::from_raw_fd(fds[1]) };
+        (a, b)
     }
 
     fn poll_in(fds: &[RawFd], timeout_ms: i32) {

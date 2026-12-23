@@ -359,14 +359,17 @@ fn build_fixture(worker_id: usize, count: usize) -> Vec<Vec<u8>> {
 /// (scheduler-shuffled) instead -- the measurement is less clean for that
 /// thread but the run still completes and reports.
 fn pin_current_thread(core: usize) {
-    // SAFETY: `set` is a valid, fully-initialized (zeroed then CPU_ZERO'd)
-    // `cpu_set_t` local; `CPU_SET`/`sched_setaffinity` only read/write within
-    // its bounds, and `size_of::<cpu_set_t>()` matches the buffer we pass.
+    // SAFETY: `cpu_set_t` is a plain bit array; all-zero bytes are a valid value.
+    let mut set: libc::cpu_set_t = unsafe { std::mem::zeroed() };
+    // SAFETY: `set` is a valid, initialized local; `CPU_ZERO` writes only within it.
+    unsafe { libc::CPU_ZERO(&mut set) };
+    // SAFETY: `set` is a valid local; `CPU_SET` indexes its bit array (a bounds-checked
+    // slice index, so an out-of-range `core` panics instead of writing outside it).
+    unsafe { libc::CPU_SET(core, &mut set) };
+    // pin the calling thread (pid 0 = current)
+    // SAFETY: `set` is a fully-initialized `cpu_set_t` and `size_of::<cpu_set_t>()`
+    // matches the buffer we pass; the kernel only reads it.
     let rc = unsafe {
-        let mut set: libc::cpu_set_t = std::mem::zeroed();
-        libc::CPU_ZERO(&mut set);
-        libc::CPU_SET(core, &mut set);
-        // pin the calling thread (pid 0 = current)
         libc::sched_setaffinity(0, std::mem::size_of::<libc::cpu_set_t>(), &raw const set)
     };
     if rc != 0 {

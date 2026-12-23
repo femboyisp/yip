@@ -82,29 +82,39 @@ pub fn recv(
     let src = sockaddr_to_std(&storage, msg.msg_namelen)?;
 
     let mut local = None;
-    // SAFETY: the kernel filled `control` with `msg_controllen` bytes of
-    // well-formed cmsgs; CMSG_FIRSTHDR/NXTHDR stay within them, and each
-    // payload is read unaligned only after its level and type say what it is.
-    unsafe {
-        let mut cmsg = libc::CMSG_FIRSTHDR(&raw const msg);
-        while !cmsg.is_null() {
-            match ((*cmsg).cmsg_level, (*cmsg).cmsg_type) {
-                (libc::IPPROTO_IP, libc::IP_PKTINFO) => {
-                    let info =
-                        std::ptr::read_unaligned(libc::CMSG_DATA(cmsg).cast::<libc::in_pktinfo>());
-                    // ipi_spec_dst is the local address; ipi_addr the
-                    // header's destination, a broadcast one included.
-                    local = Some(IpAddr::from(info.ipi_spec_dst.s_addr.to_ne_bytes()));
-                }
-                (libc::IPPROTO_IPV6, libc::IPV6_PKTINFO) => {
-                    let info =
-                        std::ptr::read_unaligned(libc::CMSG_DATA(cmsg).cast::<libc::in6_pktinfo>());
-                    local = Some(IpAddr::from(info.ipi6_addr.s6_addr));
-                }
-                _ => {}
+    // The kernel filled `control` with `msg_controllen` bytes of well-formed
+    // cmsgs; CMSG_FIRSTHDR/NXTHDR stay within them, and each payload is read
+    // unaligned only after its level and type say what it is.
+    // SAFETY: `msg.msg_control`/`msg_controllen` describe `control`, so this is
+    // null or a header inside it.
+    let mut cmsg = unsafe { libc::CMSG_FIRSTHDR(&raw const msg) };
+    while !cmsg.is_null() {
+        // SAFETY: `cmsg` is non-null and points at a kernel-written header inside `control`.
+        let hdr = unsafe { &*cmsg };
+        match (hdr.cmsg_level, hdr.cmsg_type) {
+            (libc::IPPROTO_IP, libc::IP_PKTINFO) => {
+                // SAFETY: `cmsg` is a valid header inside `control`; CMSG_DATA only offsets it.
+                let data = unsafe { libc::CMSG_DATA(cmsg) };
+                // SAFETY: an IP_PKTINFO cmsg carries an `in_pktinfo` payload inside
+                // `control`; read unaligned.
+                let info = unsafe { std::ptr::read_unaligned(data.cast::<libc::in_pktinfo>()) };
+                // ipi_spec_dst is the local address; ipi_addr the
+                // header's destination, a broadcast one included.
+                local = Some(IpAddr::from(info.ipi_spec_dst.s_addr.to_ne_bytes()));
             }
-            cmsg = libc::CMSG_NXTHDR(&raw const msg, cmsg);
+            (libc::IPPROTO_IPV6, libc::IPV6_PKTINFO) => {
+                // SAFETY: `cmsg` is a valid header inside `control`; CMSG_DATA only offsets it.
+                let data = unsafe { libc::CMSG_DATA(cmsg) };
+                // SAFETY: an IPV6_PKTINFO cmsg carries an `in6_pktinfo` payload inside
+                // `control`; read unaligned.
+                let info = unsafe { std::ptr::read_unaligned(data.cast::<libc::in6_pktinfo>()) };
+                local = Some(IpAddr::from(info.ipi6_addr.s6_addr));
+            }
+            _ => {}
         }
+        // SAFETY: `cmsg` is a valid header inside `msg`'s control buffer; NXTHDR
+        // returns null or the next header inside it.
+        cmsg = unsafe { libc::CMSG_NXTHDR(&raw const msg, cmsg) };
     }
     let local = local.filter(|ip| can_be_source(*ip));
     Ok((len, src, local))
@@ -184,29 +194,38 @@ pub fn send(
             ),
         };
         let size = u32::try_from(size).expect("pktinfo size fits u32");
-        // SAFETY: CMSG_SPACE/CMSG_LEN are pure size computations.
-        let (space, cmsg_len) = unsafe { (libc::CMSG_SPACE(size), libc::CMSG_LEN(size)) };
+        // SAFETY: CMSG_SPACE is a pure size computation.
+        let space = unsafe { libc::CMSG_SPACE(size) };
+        // SAFETY: CMSG_LEN is a pure size computation.
+        let cmsg_len = unsafe { libc::CMSG_LEN(size) };
         let space = usize::try_from(space).expect("cmsg space fits usize");
         // Slicing panics, rather than overflowing, if the space did not fit.
         let room = &mut control.0[..space];
         msg.msg_control = room.as_mut_ptr().cast::<libc::c_void>();
         msg.msg_controllen = room.len() as crate::CmsgLen;
-        // SAFETY: `room` is 8-aligned (`Control`) and exactly CMSG_SPACE(size)
-        // bytes: one cmsg header and its pktinfo payload, written unaligned.
-        unsafe {
-            let cmsg = libc::CMSG_FIRSTHDR(&raw const msg);
-            (*cmsg).cmsg_level = level;
-            (*cmsg).cmsg_type = kind;
-            (*cmsg).cmsg_len =
-                usize::try_from(cmsg_len).expect("cmsg len fits usize") as crate::CmsgLen;
-            let data = libc::CMSG_DATA(cmsg);
-            match pktinfo {
-                Pktinfo::V4(info) => {
-                    std::ptr::write_unaligned(data.cast::<libc::in_pktinfo>(), info);
-                }
-                Pktinfo::V6(info) => {
-                    std::ptr::write_unaligned(data.cast::<libc::in6_pktinfo>(), info);
-                }
+        // `room` is 8-aligned (`Control`) and exactly CMSG_SPACE(size) bytes:
+        // one cmsg header and its pktinfo payload, written unaligned.
+        // SAFETY: `msg.msg_control`/`msg_controllen` describe `room`, which has room
+        // for one header, so this is a non-null header pointer inside it.
+        let cmsg = unsafe { libc::CMSG_FIRSTHDR(&raw const msg) };
+        // SAFETY: `cmsg` is non-null, aligned and inside `room`, and nothing else
+        // references that header while `hdr` is live.
+        let hdr = unsafe { &mut *cmsg };
+        hdr.cmsg_level = level;
+        hdr.cmsg_type = kind;
+        hdr.cmsg_len = usize::try_from(cmsg_len).expect("cmsg len fits usize") as crate::CmsgLen;
+        // SAFETY: `cmsg` is a valid header inside `room`; CMSG_DATA only offsets it.
+        let data = unsafe { libc::CMSG_DATA(cmsg) };
+        match pktinfo {
+            Pktinfo::V4(info) => {
+                // SAFETY: `room` holds CMSG_SPACE(size_of::<in_pktinfo>()) bytes, so the
+                // payload at `data` is in bounds; written unaligned.
+                unsafe { std::ptr::write_unaligned(data.cast::<libc::in_pktinfo>(), info) };
+            }
+            Pktinfo::V6(info) => {
+                // SAFETY: `room` holds CMSG_SPACE(size_of::<in6_pktinfo>()) bytes, so the
+                // payload at `data` is in bounds; written unaligned.
+                unsafe { std::ptr::write_unaligned(data.cast::<libc::in6_pktinfo>(), info) };
             }
         }
     }
