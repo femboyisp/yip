@@ -302,6 +302,7 @@ jobs:
     outputs:
       signed: ${{ steps.key.outputs.signed }}
       artifact: ${{ steps.name.outputs.artifact }}
+      site-sha256: ${{ steps.pack.outputs.site-sha256 }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
@@ -377,14 +378,28 @@ jobs:
       # the name from this job's output.
       - name: Name the artifact
         id: name
-        run: echo "artifact=package-repos-${{ github.run_attempt }}" >> "$GITHUB_OUTPUT"
+        run: echo "artifact=github-pages-${{ github.run_attempt }}" >> "$GITHUB_OUTPUT"
+
+      # The Pages artifact itself, packed here once, as
+      # actions/upload-pages-artifact does (one artifact.tar: files and
+      # directories only, links resolved, no .git/.github). Its SHA-256 is a
+      # job output: publish-repos checks the tar against it, then deploys
+      # this same artifact without repacking it.
+      - name: Pack the repositories for Pages
+        if: steps.key.outputs.signed == 'true'
+        id: pack
+        run: |
+          chmod -R a+rX site
+          tar --dereference --hard-dereference --directory site -cf "$RUNNER_TEMP/artifact.tar" --exclude=.git --exclude=.github .
+          echo "site-sha256=$(sha256sum "$RUNNER_TEMP/artifact.tar" | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
 
       - name: Upload the repositories
         if: steps.key.outputs.signed == 'true'
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: ${{ steps.name.outputs.artifact }}
-          path: site
+          path: ${{ runner.temp }}/artifact.tar
+          retention-days: 14
           if-no-files-found: error
 
   # install.sh in a sandbox (checksums, staging dirs, init detection), and
@@ -982,33 +997,26 @@ jobs:
         uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
           name: ${{ needs.sign-repos.outputs.artifact }}
-          path: site
+          path: pages
 
-      # What actions/upload-pages-artifact does, without its inner
-      # upload-artifact@v4 tag: one artifact.tar of the site (files and
-      # directories only, links resolved, no .git/.github), uploaded by SHA.
-      # Per attempt, so a re-run never finds an earlier attempt's artifact.
-      - name: Pack the Pages artifact
+      # Exactly the tar sign-repos packed, by the hash it recorded. Pages
+      # then deploys that same artifact (artifact_name below), unrepacked.
+      - name: Check the Pages artifact against sign-repos' hash
         if: steps.channel.outputs.latest == 'true'
+        env:
+          SITE_SHA256: ${{ needs.sign-repos.outputs.site-sha256 }}
         run: |
-          chmod -R a+rX site
-          tar --dereference --hard-dereference --directory site -cvf "$RUNNER_TEMP/artifact.tar" --exclude=.git --exclude=.github .
-
-      - name: Upload the Pages artifact
-        if: steps.channel.outputs.latest == 'true'
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
-        with:
-          name: github-pages-${{ github.run_attempt }}
-          path: ${{ runner.temp }}/artifact.tar
-          retention-days: 1
-          if-no-files-found: error
+          [ -n "$SITE_SHA256" ] || { echo "sign-repos recorded no site hash" >&2; exit 1; }
+          [ "$(ls -A pages)" = artifact.tar ] || { echo "the artifact must hold artifact.tar only" >&2; ls -A pages >&2; exit 1; }
+          echo "$SITE_SHA256  artifact.tar" > site.sha256
+          (cd pages && sha256sum --strict -c ../site.sha256)
 
       - name: Deploy to GitHub Pages
         if: steps.channel.outputs.latest == 'true'
         id: deploy
         uses: actions/deploy-pages@d6db90164ac5ed86f2b6aed7e0febac5b3c0c03e # v4.0.5
         with:
-          artifact_name: github-pages-${{ github.run_attempt }}
+          artifact_name: ${{ needs.sign-repos.outputs.artifact }}
 
   # Push the images oci built and tested, unchanged, on a v* tag push:
   # each by digest, signed with cosign (keyless, GitHub OIDC) and verified,

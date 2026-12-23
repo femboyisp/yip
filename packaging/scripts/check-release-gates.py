@@ -312,10 +312,43 @@ def duplicate_keys():
     return found
 
 
+def pages_handoff(jobs):
+    """publish-repos must deploy only the tar sign-repos packed: download
+    it by sign-repos' name, check it against sign-repos' hash, deploy that
+    same artifact, and upload nothing of its own."""
+    found = []
+    steps = jobs.get("publish-repos", {}).get("steps", [])
+    name = "${{ needs.sign-repos.outputs.artifact }}"
+    order = {}
+    for i, step in enumerate(steps):
+        uses = str(step.get("uses", ""))
+        run = str(step.get("run", ""))
+        env = " ".join(str(v) for v in (step.get("env") or {}).values())
+        if uses.startswith(("actions/upload-artifact@", "actions/upload-pages-artifact@")):
+            found.append(f"publish-repos: step {step.get('name', i)} uploads an artifact of its own")
+        if uses.startswith("actions/download-artifact@") and (step.get("with") or {}).get("name") == name:
+            order.setdefault("download", i)
+        if "sha256sum --strict -c" in run and "needs.sign-repos.outputs.site-sha256" in env:
+            order.setdefault("check", i)
+        if uses.startswith("actions/deploy-pages@"):
+            if (step.get("with") or {}).get("artifact_name") != name:
+                found.append("publish-repos: deploy-pages must deploy sign-repos' artifact by its name")
+            order.setdefault("deploy", i)
+    for k in ("download", "check", "deploy"):
+        if k not in order:
+            found.append(f"publish-repos: no {k} step for sign-repos' Pages artifact")
+    if len(order) == 3 and not order["download"] < order["check"] < order["deploy"]:
+        found.append("publish-repos: download, hash check and deploy must come in that order")
+    outs = jobs.get("sign-repos", {}).get("outputs", {})
+    if "site-sha256" not in outs or "artifact" not in outs:
+        found.append("sign-repos: must output artifact and site-sha256")
+    return found
+
+
 def main():
     with open(WORKFLOW, encoding="utf-8") as f:
         jobs = yaml.safe_load(f)["jobs"]
-    failures = duplicate_keys()
+    failures = duplicate_keys() + pages_handoff(jobs)
     # Fail closed: only context names in SCENARIOS (a job name there would
     # be a silently ignored expectation), and an expectation for every job.
     for scenario, ctx in SCENARIOS.items():
