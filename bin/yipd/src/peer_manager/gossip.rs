@@ -54,30 +54,44 @@ impl PeerManager {
         now_ms: u64,
         relayed: bool,
     ) -> DispatchOut<'_> {
-        let (inner_type, payload) = {
-            let (opened, promoted) = {
-                let Some(est) = self.peers[peer_idx].state.as_established_mut() else {
-                    return DispatchOut::None;
-                };
-                let prev_epoch = est.epoch();
-                let opened = est.inbound_open_control(dg, now_ms);
-                let promoted = if est.epoch() != prev_epoch {
-                    Some((est.epoch(), est.current_obf_key()))
-                } else {
-                    None
-                };
-                (opened, promoted)
-            };
-            if let Some((new_epoch, obf)) = promoted {
-                self.peers[peer_idx].session_obf_key = obf;
-                self.note_rekey();
-                self.metrics.set_current_epoch(new_epoch);
+        match self.open_encrypted_control(peer_idx, dg, now_ms) {
+            Some((inner_type, payload)) => {
+                self.on_opened_control(peer_idx, inner_type, &payload, now_ms, relayed)
             }
-            match opened {
-                Ok(res) => res,
-                Err(_) => return DispatchOut::None,
-            }
-        };
+            None => DispatchOut::None,
+        }
+    }
+
+    /// Open `dg` under peer `peer_idx`'s control keys: its inner type and
+    /// payload, or `None` if none of its epochs opens it.
+    fn open_encrypted_control(
+        &mut self,
+        peer_idx: usize,
+        dg: &[u8],
+        now_ms: u64,
+    ) -> Option<(u8, Vec<u8>)> {
+        let est = self.peers[peer_idx].state.as_established_mut()?;
+        let prev_epoch = est.epoch();
+        let opened = est.inbound_open_control(dg, now_ms);
+        let promoted = (est.epoch() != prev_epoch).then(|| (est.epoch(), est.current_obf_key()));
+        if let Some((new_epoch, obf)) = promoted {
+            self.peers[peer_idx].session_obf_key = obf;
+            self.note_rekey();
+            self.metrics.set_current_epoch(new_epoch);
+        }
+        opened.ok()
+    }
+
+    /// Act on a control frame [`open_encrypted_control`](Self::open_encrypted_control)
+    /// opened.
+    fn on_opened_control(
+        &mut self,
+        peer_idx: usize,
+        inner_type: u8,
+        payload: &[u8],
+        now_ms: u64,
+        relayed: bool,
+    ) -> DispatchOut<'_> {
         // Authenticated: a relay that delivered it holds the peer (#455),
         // whatever the inner type, so an idle peer's found bit stays fresh.
         if relayed {
@@ -88,7 +102,7 @@ impl PeerManager {
             return DispatchOut::None;
         }
 
-        let Some(msg) = GossipMsg::decode(&payload) else {
+        let Some(msg) = GossipMsg::decode(payload) else {
             return DispatchOut::None;
         };
 
@@ -143,13 +157,16 @@ impl PeerManager {
         &mut self,
         src: SocketAddr,
         dg: &[u8],
-        _now_ms: u64,
+        now_ms: u64,
     ) -> DispatchOut<'_> {
-        let Some(peer_idx) = self.established_at(src) else {
-            return DispatchOut::None;
-        };
-
-        self.process_encrypted_control(peer_idx, dg, _now_ms, false)
+        // Peers that roamed behind one NAT can share `src`: the keys tell.
+        let candidates: Vec<usize> = self.all_established_at(src).collect();
+        for idx in candidates {
+            if let Some((inner_type, payload)) = self.open_encrypted_control(idx, dg, now_ms) {
+                return self.on_opened_control(idx, inner_type, &payload, now_ms, false);
+            }
+        }
+        DispatchOut::None
     }
 
     /// Handle an inbound `[Gossip]` datagram from `src`: decode the

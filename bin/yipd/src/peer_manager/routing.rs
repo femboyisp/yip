@@ -524,7 +524,7 @@ impl PeerManager {
     /// for why source-address matching is primary and the raw `dg[1..9]`
     /// `by_tag` hint is secondary. The address match is an index lookup
     /// ([`established_at`](Self::established_at)), not a scan. A roamed
-    /// peer's address decides nothing (see [`Peer::roamed`]): the caller tries
+    /// peer's address decides nothing (see `Peer::confirmed_endpoint`): the caller tries
     /// each session, so a peer sharing the address is not shut out.
     pub(super) fn route_data(&self, src: SocketAddr, dg: &[u8]) -> Option<usize> {
         if dg.len() >= 9 && dg[0] == PacketType::Data as u8 {
@@ -536,7 +536,8 @@ impl PeerManager {
                 }
             }
         }
-        self.established_at(src).filter(|&i| !self.peers[i].roamed)
+        self.established_at(src)
+            .filter(|&i| !self.peers[i].has_roamed())
     }
 
     /// WireGuard-style roaming: after a datagram has AUTHENTICATED and passed
@@ -577,18 +578,20 @@ impl PeerManager {
         if self.peers[idx].relay {
             return false;
         }
-        let old = self.peers[idx].endpoint;
-        let new_endpoint = match old {
+        let new_endpoint = match self.peers[idx].endpoint {
             Some(ep) if ep.ip() == src.ip() => return false,
             Some(mut ep) => {
                 ep.set_ip(src.ip());
+                self.write_endpoint(idx, Some(ep));
+                self.repin_after_roam(idx);
                 eprintln!("peer_manager: relearn_endpoint: peer {idx} roamed to {ep}");
                 ep
             }
-            None => src,
+            None => {
+                self.set_endpoint(idx, Some(src));
+                src
+            }
         };
-        self.set_endpoint(idx, Some(new_endpoint));
-        self.peers[idx].roamed = old.is_some();
         if let PeerSessionState::Established(epochs) = &mut self.peers[idx].state {
             epochs.set_peer_addr(new_endpoint);
         }

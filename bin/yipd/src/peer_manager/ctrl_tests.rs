@@ -798,7 +798,47 @@ fn a_learned_roam_re_pins_the_exit_peer() {
         assert!(pm.ctrl_desired_routes().contains(&Route::Bypass(new)));
         assert!(!pm.ctrl_desired_routes().contains(&Route::Bypass(old)));
         old = new;
+        // The next roam is not held back by this one.
+        pm.peers[idx].last_roam_repin = None;
     }
+}
+
+/// A peer that keeps roaming does not have the exit routes rebuilt each time:
+/// the first roam acts at once, the next ones wait and are then combined.
+#[test]
+fn repeated_roams_of_one_peer_are_re_pinned_together() {
+    use std::time::{Duration, Instant};
+    let mut pm = plain_pm();
+    pm.set_ctrl_allow_exit(true);
+    pm.set_ctrl_sync(Some(offline_client(None)));
+    let b = generate_keypair().public;
+    pm.apply_netmap_delta(&delta(
+        true,
+        vec![ctrl_peer(b, Some("10.55.0.2/32"), &["0.0.0.0/0"])],
+        vec![],
+    ));
+    pm.poll_ctrl_sync();
+    let idx = pm.index_of_pubkey(&b).unwrap();
+    let pinned = |pm: &PeerManager, ip: &str| {
+        pm.ctrl_desired_routes()
+            .contains(&Route::Bypass(ip.parse().unwrap()))
+    };
+    pm.relearn_endpoint(idx, "203.0.113.5:443".parse().unwrap());
+    pm.poll_ctrl_sync();
+    assert!(pinned(&pm, "203.0.113.5"), "the first roam acts at once");
+
+    // As if that had just happened, however slow this test runs.
+    pm.peers[idx].last_roam_repin = Some(Instant::now() + Duration::from_secs(60));
+    for ip in ["203.0.113.6:443", "203.0.113.7:443"] {
+        pm.relearn_endpoint(idx, ip.parse().unwrap());
+        pm.poll_ctrl_sync();
+    }
+    assert!(pinned(&pm, "203.0.113.5"), "held back");
+    assert!(pm.ctrl_repin_at.is_some());
+    pm.ctrl_repin_at = Some(Instant::now());
+    pm.poll_ctrl_sync();
+    assert!(pinned(&pm, "203.0.113.7") && !pinned(&pm, "203.0.113.5"));
+    assert!(pm.ctrl_repin_at.is_none());
 }
 
 /// A peer added at runtime with an endpoint is pinned outside an exit route

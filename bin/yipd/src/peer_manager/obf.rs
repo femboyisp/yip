@@ -123,7 +123,8 @@ impl PeerManager {
     ///
     /// Order:
     /// (a) If `src` is a known `Established` peer, try that peer's session
-    ///     keys; accept only session types and junk.
+    ///     keys (each peer's, up to a small limit, when several roamed to one
+    ///     address); accept only session types and junk.
     /// (b) Otherwise, or if (a) did not yield one of those, try the network
     ///     `obf_key`; accept only handshakes, whole or fragmented, and junk.
     ///     This covers a brand-new peer's `Init` and a re-handshake from a
@@ -158,9 +159,9 @@ impl PeerManager {
             return Reading::NoMatch;
         }
         // (a) established peer whose endpoint matches src.
-        let known = self.established_at(src);
-        if let Some(reading) =
-            known.and_then(|idx| self.session_reading(idx, dg, &mut { u32::MAX }))
+        if let Some(reading) = self
+            .all_established_at(src)
+            .find_map(|idx| self.session_reading(idx, dg, &mut { u32::MAX }))
         {
             return reading;
         }
@@ -173,8 +174,9 @@ impl PeerManager {
             }
         }
         // (a') roaming fallback, budgeted.
+        let known: Vec<usize> = self.all_established_at(src).collect();
         for (idx, peer) in self.peers.iter().enumerate() {
-            if Some(idx) == known || !matches!(peer.state, PeerSessionState::Established(_)) {
+            if known.contains(&idx) || !matches!(peer.state, PeerSessionState::Established(_)) {
                 continue;
             }
             if *roam_budget == 0 {

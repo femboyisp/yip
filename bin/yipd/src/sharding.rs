@@ -677,6 +677,9 @@ pub struct SessionEpochMsg {
     pub auth_key: [u8; 16],
     pub hp_key: [u8; 16],
     pub endpoint: Option<std::net::SocketAddr>,
+    /// The endpoint a handshake or the configuration last set: differs from
+    /// `endpoint` after a roam.
+    pub confirmed_endpoint: Option<std::net::SocketAddr>,
     /// Whether the peer is known to have this epoch. If not, it is only used for
     /// receiving until the peer is seen to use it.
     pub confirmed: bool,
@@ -698,6 +701,7 @@ impl PartialEq for SessionEpochMsg {
             && self.auth_key == other.auth_key
             && self.hp_key == other.hp_key
             && self.endpoint == other.endpoint
+            && self.confirmed_endpoint == other.confirmed_endpoint
             && self.confirmed == other.confirmed
             && self.relay == other.relay
             && self.cert_routes_v4 == other.cert_routes_v4
@@ -3018,12 +3022,16 @@ mod tests {
             auth_key: [4u8; 16],
             hp_key: [5u8; 16],
             endpoint: Some("127.0.0.1:5000".parse().unwrap()),
+            confirmed_endpoint: Some("127.0.0.1:5000".parse().unwrap()),
             confirmed: true,
             replay: replay.clone(),
             relay: false,
             cert_routes_v4: Vec::new(),
         };
         assert_eq!(base, base.clone());
+        let mut diff_confirmed_ep = base.clone();
+        diff_confirmed_ep.confirmed_endpoint = None;
+        assert_ne!(base, diff_confirmed_ep);
         let mut diff_relay = base.clone();
         diff_relay.relay = true;
         assert_ne!(base, diff_relay);

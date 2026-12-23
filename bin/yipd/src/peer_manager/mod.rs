@@ -302,6 +302,15 @@ impl ControlSession for crate::epoch::EpochSet {
     }
 }
 
+/// Another roam of the same peer within this time of one that re-pinned the
+/// exit routes waits it out: each re-pin runs `ip route`, and a peer can
+/// alternate source addresses as fast as it can send.
+const ROAM_REPIN_GAP: std::time::Duration = std::time::Duration::from_secs(1);
+
+/// Sessions sharing one address that are tried without a budget: peers that
+/// roamed behind one NAT can share an `endpoint`.
+const MAX_PEERS_TRIED_AT_ADDR: usize = 8;
+
 /// One configured remote peer plus its live handshake/session state.
 struct Peer {
     pubkey: [u8; 32],
@@ -396,10 +405,14 @@ struct Peer {
     /// too. That path can never redirect egress to an attacker (`relay_wrap`
     /// addresses the peer's fixed registered node), only downgrade the path.
     relay: bool,
-    /// `endpoint` came from a roam: the new IP with the port the peer had
-    /// before, so another peer behind the same NAT may own that address.
-    /// Cleared when a handshake or the configuration sets the endpoint.
-    roamed: bool,
+    /// The `endpoint` last set by a handshake, the directory or the
+    /// configuration. While `endpoint` differs, it came from a roam: the new
+    /// IP with the port the peer had before, so another peer behind the same
+    /// NAT may own that address ([`has_roamed`](Self::has_roamed)).
+    confirmed_endpoint: Option<SocketAddr>,
+    /// When a roam of this peer last had the exit routes re-pinned at once
+    /// ([`ROAM_REPIN_GAP`]).
+    last_roam_repin: Option<std::time::Instant>,
     /// When we last emitted a `lookup` for this peer (debounces `NeedLookup`);
     /// `None` until the first lookup is sent.
     last_lookup_ms: Option<u64>,
@@ -780,6 +793,9 @@ pub struct PeerManager {
     /// A peer's endpoint address changed since the kernel routes were built
     /// (an exit route pins endpoints outside the tunnel).
     ctrl_underlay_dirty: bool,
+    /// When to rebuild the kernel routes for a roam that
+    /// [`repin_after_roam`](Self::repin_after_roam) put off.
+    ctrl_repin_at: Option<std::time::Instant>,
 }
 
 /// Summary report returned after a dynamic configuration reload.
@@ -872,6 +888,14 @@ const JUNK_BURST_MAX: u64 = 12;
 /// Tasks 4/5) overrides it via [`PeerManager::set_data_symbol_size`].
 const DEFAULT_DATA_SYMBOL_SIZE: u16 = 1200;
 
+impl Peer {
+    /// Whether `endpoint` is where the peer roamed to, not yet confirmed by a
+    /// handshake (see `confirmed_endpoint`).
+    fn has_roamed(&self) -> bool {
+        self.endpoint != self.confirmed_endpoint
+    }
+}
+
 impl PeerManager {
     /// Build a `PeerManager` from the local keypair and the configured peer
     /// list. Every peer starts `Idle`; no handshake is attempted until the
@@ -936,7 +960,8 @@ impl PeerManager {
                 path,
                 path_kind: None,
                 relay: false,
-                roamed: false,
+                confirmed_endpoint: p.endpoint,
+                last_roam_repin: None,
                 last_lookup_ms: None,
                 relay_track: relay::RelayTrack::default(),
                 session_obf_key: None,
@@ -1073,6 +1098,7 @@ impl PeerManager {
             ctrl_desired_routes: std::collections::BTreeSet::new(),
             ctrl_controller_ips: Vec::new(),
             ctrl_underlay_dirty: false,
+            ctrl_repin_at: None,
         };
 
         // Roots are pre-vetted (CA-signed root set) and therefore always-admit,
@@ -1203,7 +1229,8 @@ impl PeerManager {
             path,
             path_kind: None,
             relay: false,
-            roamed: false,
+            confirmed_endpoint: None,
+            last_roam_repin: None,
             last_lookup_ms: None,
             relay_track: relay::RelayTrack::default(),
             session_obf_key: None,
@@ -2520,7 +2547,10 @@ impl PeerManager {
             Some(c) => (c.poll_deltas(), c.controller_ips()),
             None => return 0,
         };
-        if controller_ips != self.ctrl_controller_ips || self.ctrl_underlay_dirty {
+        let repin_due = self
+            .ctrl_repin_at
+            .is_some_and(|at| std::time::Instant::now() >= at);
+        if controller_ips != self.ctrl_controller_ips || self.ctrl_underlay_dirty || repin_due {
             // An exit route must pin the controller and every peer endpoint
             // outside the tunnel, wherever they move.
             self.ctrl_controller_ips = controller_ips;
@@ -2854,6 +2884,7 @@ impl PeerManager {
     fn sync_ctrl_kernel_routes(&mut self) {
         use crate::ctrl_routes::Route;
         self.ctrl_underlay_dirty = false;
+        self.ctrl_repin_at = None;
         let mut desired = std::collections::BTreeSet::new();
         for p in &self.peers {
             if self.ctrl_peers.contains(&p.pubkey) {
@@ -3038,7 +3069,8 @@ impl PeerManager {
         let relay = peer.relay;
         if let PeerSessionState::Established(ref mut epochs) = peer.state {
             if let Some(next) = epochs.next_mut() {
-                let msg = epoch_msg(peer_pk, next, peer.endpoint, false, relay, cert_routes_v4);
+                let mut msg = epoch_msg(peer_pk, next, peer.endpoint, false, relay, cert_routes_v4);
+                msg.confirmed_endpoint = peer.confirmed_endpoint;
                 self.new_epochs.push(msg);
             }
         }
@@ -3075,6 +3107,10 @@ impl PeerManager {
             msg.confirmed,
             msg.relay,
         );
+        // `install_epoch` took the endpoint as confirmed; it may be a roamed one.
+        if let (Some(_), Some(idx)) = (msg.endpoint, self.index_of_pubkey(&msg.peer_pk)) {
+            self.peers[idx].confirmed_endpoint = msg.confirmed_endpoint;
+        }
     }
 
     /// Switch peer `peer_pk` to its unconfirmed epoch `conn_tag`.
@@ -3147,7 +3183,7 @@ impl PeerManager {
                     .set_shard(self.shard_id, self.num_shards);
             }
             let cert_routes_v4 = self.route_table_v4.cert_routes_for(&peer_pk);
-            let msg = epoch_msg(
+            let mut msg = epoch_msg(
                 peer_pk,
                 epochs.current_mut(),
                 endpoint,
@@ -3155,6 +3191,7 @@ impl PeerManager {
                 relay,
                 cert_routes_v4,
             );
+            msg.confirmed_endpoint = self.peers[idx].confirmed_endpoint;
             self.new_epochs.push(msg);
             // A fresh epoch supersedes any pending teardown for the old session.
             self.shard_msgs.retain(
@@ -3425,7 +3462,8 @@ impl PeerManager {
             path,
             path_kind: None,
             relay: false,
-            roamed: false,
+            confirmed_endpoint: None,
+            last_roam_repin: None,
             last_lookup_ms: None,
             relay_track: relay::RelayTrack::default(),
             session_obf_key: None,
@@ -4752,27 +4790,71 @@ impl PeerManager {
 
     /// The `Established` peer whose endpoint is `src`, from `endpoint_index`
     /// (O(1), re-validated) instead of a scan of every peer. With several
-    /// matches the lowest index wins, as the scan it replaces did.
+    /// matches, one that a handshake put there wins over one that roamed
+    /// there, then the lowest index.
     pub(super) fn established_at(&self, src: SocketAddr) -> Option<usize> {
         self.endpoint_index
             .get(&src)?
             .iter()
             .copied()
-            .filter(|&i| {
-                self.peers.get(i).is_some_and(|p| {
-                    p.endpoint == Some(src) && matches!(p.state, PeerSessionState::Established(_))
-                })
+            .filter(|&i| self.is_established_at(i, src))
+            .min_by_key(|&i| (self.peers[i].has_roamed(), i))
+    }
+
+    /// The `Established` peers whose endpoint is `src`, those a handshake put
+    /// there first, at most [`MAX_PEERS_TRIED_AT_ADDR`]: for a datagram whose
+    /// sender only its keys tell.
+    pub(super) fn all_established_at(&self, src: SocketAddr) -> impl Iterator<Item = usize> + '_ {
+        let at = self
+            .endpoint_index
+            .get(&src)
+            .map(Vec::as_slice)
+            .unwrap_or_default();
+        let found = move |roamed: bool| {
+            at.iter().copied().filter(move |&i| {
+                self.is_established_at(i, src) && self.peers[i].has_roamed() == roamed
             })
-            .min()
+        };
+        found(false)
+            .chain(found(true))
+            .take(MAX_PEERS_TRIED_AT_ADDR)
+    }
+
+    fn is_established_at(&self, i: usize, src: SocketAddr) -> bool {
+        self.peers.get(i).is_some_and(|p| {
+            p.endpoint == Some(src) && matches!(p.state, PeerSessionState::Established(_))
+        })
     }
 
     /// Set peer `i`'s endpoint, keeping `endpoint_index` current and having
     /// exit routes re-pinned when the address changed. Every production write
-    /// of `Peer::endpoint` after construction goes through here.
+    /// of `Peer::endpoint` after construction goes through here, or through
+    /// `move_endpoint` for a roam.
     pub(super) fn set_endpoint(&mut self, i: usize, endpoint: Option<SocketAddr>) {
         if self.peers[i].endpoint.map(|e| e.ip()) != endpoint.map(|e| e.ip()) {
             self.ctrl_underlay_dirty = true;
         }
+        self.write_endpoint(i, endpoint);
+        self.peers[i].confirmed_endpoint = endpoint;
+    }
+
+    /// Peer `i` roamed: have the exit routes re-pinned, at once unless its
+    /// last roam did so within [`ROAM_REPIN_GAP`].
+    pub(super) fn repin_after_roam(&mut self, i: usize) {
+        let now = std::time::Instant::now();
+        match self.peers[i].last_roam_repin.map(|t| t + ROAM_REPIN_GAP) {
+            Some(at) if now < at => {
+                self.ctrl_repin_at = Some(self.ctrl_repin_at.map_or(at, |t| t.min(at)));
+            }
+            _ => {
+                self.peers[i].last_roam_repin = Some(now);
+                self.ctrl_underlay_dirty = true;
+            }
+        }
+    }
+
+    /// Write `Peer::endpoint` and move its `endpoint_index` entry.
+    pub(super) fn write_endpoint(&mut self, i: usize, endpoint: Option<SocketAddr>) {
         if let Some(old) = self.peers[i].endpoint {
             if let Some(v) = self.endpoint_index.get_mut(&old) {
                 v.retain(|&j| j != i);
@@ -4782,7 +4864,6 @@ impl PeerManager {
             }
         }
         self.peers[i].endpoint = endpoint;
-        self.peers[i].roamed = false;
         if let Some(ep) = endpoint {
             let v = self.endpoint_index.entry(ep).or_default();
             if !v.contains(&i) {
@@ -5632,6 +5713,7 @@ fn epoch_msg(
         auth_key: *dp.auth_key(),
         hp_key: *dp.hp_key(),
         endpoint,
+        confirmed_endpoint: endpoint,
         confirmed,
         relay,
         replay: dp.session_mut().share_replay(),

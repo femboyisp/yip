@@ -6435,6 +6435,7 @@ fn install_shard_epoch_replicates_cert_routes_v4_to_worker_shard() {
         auth_key: [5u8; 16],
         hp_key: [6u8; 16],
         endpoint: Some(ep),
+        confirmed_endpoint: Some(ep),
         confirmed: true,
         replay: yip_crypto::SharedReplay::for_peer_shards(4),
         relay: false,
@@ -8923,67 +8924,239 @@ fn a_roamed_peers_obfuscated_traffic_costs_no_trial_budget() {
     assert_eq!(b.roam_keys_tried, tried);
 }
 
-/// Two peers with the same base port that roam behind one NAT get the same
-/// `endpoint` (a roam keeps the port). Data from that address must reach the
-/// session it authenticates under, not just the first peer's.
-#[test]
-fn peers_that_roam_to_one_address_both_keep_working() {
-    let hub_kp = generate_keypair();
-    let hub_ep: SocketAddr = "10.0.0.9:2000".parse().unwrap();
-    let cfg = |kp: &yip_crypto::Keypair, ep| {
-        let (ek, _) =
-            yip_crypto::derive_pq_keypair(&kp.private, yip_crypto::PqKemAlgorithm::MlKem768);
-        PeerConfig {
-            public_key: kp.public,
-            endpoint: Some(ep),
-            alias: None,
-            kem: None,
-            pq_public_key: Some(ek.as_bytes().to_vec()),
+/// A hub with an established session to each of two spokes, which it knows at
+/// `eps` in that order.
+struct HubAndSpokes {
+    hub: PeerManager,
+    spokes: Vec<PeerManager>,
+    hub_addr: Ipv6Addr,
+}
+
+impl HubAndSpokes {
+    fn new(eps: [&str; 2], psk: Option<[u8; 32]>) -> Self {
+        let hub_kp = generate_keypair();
+        let hub_ep: SocketAddr = "10.0.0.9:2000".parse().unwrap();
+        let cfg = |kp: &yip_crypto::Keypair, ep| {
+            let (ek, _) =
+                yip_crypto::derive_pq_keypair(&kp.private, yip_crypto::PqKemAlgorithm::MlKem768);
+            PeerConfig {
+                public_key: kp.public,
+                endpoint: Some(ep),
+                alias: None,
+                kem: None,
+                pq_public_key: Some(ek.as_bytes().to_vec()),
+            }
+        };
+        let manager = |kp: &yip_crypto::Keypair, peers: &[PeerConfig]| {
+            let mut pm = PeerManager::new(
+                kp.private,
+                kp.public,
+                peers,
+                TunnelMode::L3Tun,
+                None,
+                None,
+                false,
+            );
+            pm.rekey_interval_ms = u64::MAX;
+            pm.set_obf_psk(psk);
+            pm
+        };
+        let kps = [generate_keypair(), generate_keypair()];
+        let eps: [SocketAddr; 2] = eps.map(|e| e.parse().unwrap());
+        let mut hub = manager(&hub_kp, &[cfg(&kps[0], eps[0]), cfg(&kps[1], eps[1])]);
+        let mut spokes = kps
+            .iter()
+            .map(|kp| manager(kp, &[cfg(&hub_kp, hub_ep)]))
+            .collect::<Vec<_>>();
+        for (i, (spoke, ep)) in spokes.iter_mut().zip(eps).enumerate() {
+            // Junk may come before the Init, and the Init in several pieces.
+            let init = spoke.on_tun(&dummy_tun_pkt(), 0).to_vec();
+            for dg in init {
+                let (_, _, resp) = own_dispatch(hub.on_udp(ep, &dg.bytes, 0));
+                for dg in resp {
+                    spoke.on_udp(hub_ep, &dg.bytes, 0);
+                }
+            }
+            assert_eq!(established_tag(spoke, 0), established_tag(&hub, i));
+            assert!(established_tag(spoke, 0).is_some());
         }
-    };
-    let manager = |kp: &yip_crypto::Keypair, peers: &[PeerConfig]| {
-        let mut pm = PeerManager::new(
-            kp.private,
-            kp.public,
-            peers,
-            TunnelMode::L3Tun,
-            None,
-            None,
-            false,
-        );
-        pm.rekey_interval_ms = u64::MAX;
-        pm
-    };
-    let kps = [generate_keypair(), generate_keypair()];
-    let eps: [SocketAddr; 2] = [
-        "10.0.0.1:1000".parse().unwrap(),
-        "10.0.0.2:1000".parse().unwrap(),
-    ];
-    let mut hub = manager(&hub_kp, &[cfg(&kps[0], eps[0]), cfg(&kps[1], eps[1])]);
-    let mut spokes = kps
-        .iter()
-        .map(|kp| manager(kp, &[cfg(&hub_kp, hub_ep)]))
-        .collect::<Vec<_>>();
-    for (spoke, ep) in spokes.iter_mut().zip(eps) {
-        let init = spoke.on_tun(&dummy_tun_pkt(), 0)[0].bytes.clone();
-        let resp = resp_bytes(&hub.on_udp(ep, &init, 0));
-        spoke.on_udp(hub_ep, &resp[0], 0);
+        Self {
+            hub,
+            spokes,
+            hub_addr: node_addr(&hub_kp.public),
+        }
     }
 
-    let nat: SocketAddr = "198.51.100.7:1000".parse().unwrap();
+    /// Whether data from spoke `i`, arriving from `src`, is delivered.
+    fn data_arrives(&mut self, i: usize, src: SocketAddr, now_ms: u64) -> bool {
+        // The hub takes only packets from the peer's own mesh address.
+        let mut pkt = vec![0u8; 40];
+        pkt[0] = 0x60;
+        pkt[8..24].copy_from_slice(&self.hub.peers[i].addr.octets());
+        pkt[24..40].copy_from_slice(&self.hub_addr.octets());
+        let dg = self.spokes[i].on_tun(&pkt, now_ms)[0].bytes.clone();
+        delivers(&self.hub.on_udp(src, &dg, now_ms))
+    }
+
+    /// Give the hub a directory with one member and return a request for it.
+    fn with_directory(&mut self) -> GossipMsg {
+        let ca = test_ca();
+        let mut m = membership_for(&ca, self.hub.local_pub);
+        let other = generate_keypair();
+        let ep: SocketAddr = "192.0.2.88:6000".parse().unwrap();
+        assert!(m.ingest_record(mk_record(&ca, 201, other.public, vec![ep], 1), now_secs()));
+        self.hub.membership = Some(m);
+        GossipMsg::PullRequest(vec![node_id(&other.public)])
+    }
+
+    /// Whether sealed gossip `msg` from spoke `i`, arriving from `src`, is
+    /// answered.
+    fn gossip_answered(&mut self, i: usize, src: SocketAddr, msg: &GossipMsg) -> bool {
+        let est = self.spokes[i].peers[0].state.as_established_mut().unwrap();
+        let dg = gossip::seal_gossip_reply(est, msg, OBF_MTU_BUDGET).unwrap();
+        matches!(self.hub.on_udp(src, &dg, 1), DispatchOut::Udp(_))
+    }
+}
+
+const NAT: &str = "198.51.100.7:1000";
+
+/// Two peers with the same base port that roam behind one NAT get the same
+/// `endpoint` (a roam keeps the port). What comes from that address must reach
+/// the session it authenticates under, not just the first peer's.
+#[test]
+fn peers_that_roam_to_one_address_both_keep_working() {
+    let mut net = HubAndSpokes::new(["10.0.0.1:1000", "10.0.0.2:1000"], None);
+    let nat: SocketAddr = NAT.parse().unwrap();
     for now in [10, 20, 30] {
-        for (i, spoke) in spokes.iter_mut().enumerate() {
-            // The hub takes only packets from the peer's own mesh address.
-            let mut pkt = vec![0u8; 40];
-            pkt[0] = 0x60;
-            pkt[8..24].copy_from_slice(&node_addr(&kps[i].public).octets());
-            pkt[24..40].copy_from_slice(&node_addr(&hub_kp.public).octets());
-            let data = spoke.on_tun(&pkt, now)[0].bytes.clone();
+        for i in 0..2 {
             assert!(
-                delivers(&hub.on_udp(nat, &data, now)),
+                net.data_arrives(i, nat, now),
                 "peer {i}'s data dropped at {now} ms"
             );
-            assert_eq!(hub.peers[i].endpoint, Some(nat));
+            assert_eq!(net.hub.peers[i].endpoint, Some(nat));
         }
+    }
+    let pull = net.with_directory();
+    for i in 0..2 {
+        assert!(net.gossip_answered(i, nat, &pull), "peer {i}'s gossip");
+    }
+}
+
+/// The same with `obf_psk`: neither peer's datagrams need the budgeted trial.
+#[test]
+fn obfuscated_peers_that_roam_to_one_address_cost_no_trial_budget() {
+    let mut net = HubAndSpokes::new(["10.0.0.1:1000", "10.0.0.2:1000"], Some([7; 32]));
+    let nat: SocketAddr = NAT.parse().unwrap();
+    for i in 0..2 {
+        assert!(net.data_arrives(i, nat, 10));
+    }
+    let tried = net.hub.roam_keys_tried;
+    for i in 0..2 {
+        assert!(net.data_arrives(i, nat, 20), "peer {i}'s data dropped");
+    }
+    assert_eq!(net.hub.roam_keys_tried, tried);
+}
+
+/// A peer that roams onto the address another peer shook hands from does not
+/// take that address over, though it comes first in the peer table.
+#[test]
+fn a_roamed_peer_does_not_take_over_a_handshaken_peers_address() {
+    let nat: SocketAddr = NAT.parse().unwrap();
+    let roam_in = |psk| {
+        let mut net = HubAndSpokes::new(["10.0.0.1:1000", NAT], psk);
+        net.hub.relearn_endpoint(0, nat);
+        assert_eq!(net.hub.peers[0].endpoint, Some(nat));
+        net
+    };
+
+    let mut net = roam_in(None);
+    assert!(net.data_arrives(1, nat, 10));
+    let pull = net.with_directory();
+    for i in [1, 0] {
+        assert!(net.gossip_answered(i, nat, &pull), "peer {i}'s gossip");
+    }
+
+    let mut net = roam_in(Some([7; 32]));
+    assert_eq!(net.hub.established_at(nat), Some(1));
+    let tried = net.hub.roam_keys_tried;
+    assert!(net.data_arrives(1, nat, 20));
+    assert_eq!(net.hub.roam_keys_tried, tried, "found by address");
+}
+
+/// However many peers roamed to one address, only a few are tried there
+/// without a budget, and the one a handshake put there is first.
+#[test]
+fn peers_tried_at_one_address_are_bounded() {
+    let mut net = HubAndSpokes::new(["10.0.0.1:1000", NAT], None);
+    let nat: SocketAddr = NAT.parse().unwrap();
+    for _ in 0..2 * MAX_PEERS_TRIED_AT_ADDR {
+        let kp = generate_keypair();
+        net.hub
+            .add_peer(PeerConfig {
+                public_key: kp.public,
+                endpoint: Some("10.0.0.3:1000".parse().unwrap()),
+                alias: None,
+                kem: None,
+                pq_public_key: None,
+            })
+            .unwrap();
+        let idx = net.hub.index_of_pubkey(&kp.public).unwrap();
+        net.hub.peers[idx].state = PeerSessionState::Established(Box::new(
+            crate::epoch::EpochSet::new(Box::new(fake_established_dataplane(9, nat)), 0),
+        ));
+        net.hub.relearn_endpoint(idx, nat);
+    }
+    let tried: Vec<usize> = net.hub.all_established_at(nat).collect();
+    assert_eq!(tried.len(), MAX_PEERS_TRIED_AT_ADDR);
+    assert_eq!(tried[0], 1);
+}
+
+/// Where `pm` sends an untagged datagram from `src` by its address alone.
+fn routed_by_address(pm: &PeerManager, src: SocketAddr) -> Option<usize> {
+    pm.route_data(src, &[PacketType::Control as u8])
+}
+
+/// A roamed address is not trusted to tell the sender until a handshake
+/// confirms it, or the peer is back where it was.
+#[test]
+fn a_peer_back_from_a_roam_is_matched_by_address_again() {
+    let (_pm_i, mut pm, home) = established_pair_for_roaming();
+    let away: SocketAddr = NAT.parse().unwrap();
+    assert_eq!(routed_by_address(&pm, home), Some(0));
+    pm.relearn_endpoint(0, away);
+    assert_eq!(routed_by_address(&pm, away), None);
+    assert_eq!(routed_by_address(&pm, home), None);
+    pm.relearn_endpoint(0, home);
+    assert_eq!(routed_by_address(&pm, home), Some(0));
+}
+
+/// A rekey after a roam does not make the workers trust the roamed address
+/// when shard 0 does not.
+#[test]
+fn a_rekey_after_a_roam_leaves_every_shard_agreeing_on_the_address() {
+    let mut pair = ShardedPair::new(4);
+    let new = SocketAddr::new("198.51.100.7".parse().unwrap(), pair.ep_a.port());
+    let data = pair.a[1].on_tun(&dummy_tun_pkt(), 1)[0].bytes.clone();
+    assert!(delivers(&pair.b[1].on_udp(new, &data, 2)));
+    pair.sync(2);
+
+    let old = ShardedPair::tag(&pair.b[0]);
+    let peer_hex = crate::config::hex_encode(&pair.a[0].peers[0].pubkey);
+    pair.a[0].trigger_rekey(&peer_hex, 1_000).expect("rekey");
+    let mut resp = Vec::new();
+    for init in pair.a[0].drain_tick_egress() {
+        resp.extend(resp_bytes(&pair.b[0].on_udp(new, &init.bytes, 1_001)));
+    }
+    pair.sync(1_001);
+    let _ = pair.a[0].on_udp(pair.ep_b, &resp[0], 1_002);
+    pair.sync(1_002);
+    let data = pair.a[2].on_tun(&dummy_tun_pkt(), 1_003)[0].bytes.clone();
+    assert!(delivers(&pair.b[2].on_udp(new, &data, 1_004)));
+    pair.sync(1_004);
+
+    for (shard, pm) in pair.b.iter().enumerate() {
+        assert_ne!(ShardedPair::tag(pm), old, "shard {shard} rekeyed");
+        assert_eq!(pm.peers[0].endpoint, Some(new));
+        assert_eq!(routed_by_address(pm, new), None, "shard {shard}");
     }
 }
