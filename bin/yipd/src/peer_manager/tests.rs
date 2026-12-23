@@ -9077,3 +9077,52 @@ fn tick_sets_each_sessions_mtu_checks() {
     assert!(!bh && local, "relay: the local check only");
     assert_eq!(via, Some((mock_server(), relay::RELAY_SEND_OVERHEAD)));
 }
+
+/// #547: after a rekey the old epoch, in its grace, still answers NACKs and
+/// owes those retransmissions' copies on its own line: the flush and the
+/// wake-up deadline cover it too, so they go out on time and the manager
+/// stops owing them.
+#[test]
+fn the_previous_epochs_copies_still_go_after_a_rekey() {
+    const ONE_COPY: u64 = crate::copy_line::COPY_GAP_MS + 1;
+    use yip_io::poll::Dispatch;
+
+    let (mut pm, _tag, ep) = pm_with_established_peer([1u8; 32], [2u8; 32], u64::MAX);
+    let hint = pm.copy_hint.clone();
+    let PeerSessionState::Established(ref mut epochs) = pm.peers[0].state else {
+        panic!("established");
+    };
+    // The epoch about to be superseded sends a packet (kept for repair).
+    let old = epochs.current_mut();
+    old.transport_mut().set_fec_repair_ratio(1.0);
+    let mut out = Vec::new();
+    old.on_tun_into(&dummy_tun_pkt(), 200, &mut out);
+    let fate = out[0].fate;
+    // Rekey: it becomes `previous` (copies it owed stay behind, by design).
+    let mut new = fake_established_dataplane(0x0bad_cafe_0000_0001, ep);
+    new.share_copy_hint(hint);
+    epochs.promote_from_rekey(Box::new(new), 201);
+    let _ = pm.tick(201);
+    assert!(!pm.copies_owed());
+    // A NACK the old epoch answers in its grace owes a copy there.
+    let PeerSessionState::Established(ref mut epochs) = pm.peers[0].state else {
+        panic!("established");
+    };
+    epochs
+        .previous_mut()
+        .expect("in its grace")
+        .owe_copies(0, 1, 210);
+    assert!(pm.copies_owed());
+    assert_eq!(Dispatch::next_timeout_ms(&pm, 210), Some(ONE_COPY));
+    let ticked = pm
+        .tick(210 + ONE_COPY)
+        .map(<[_]>::to_vec)
+        .unwrap_or_default();
+    assert_eq!(
+        ticked.iter().filter(|d| d.fate == fate).count(),
+        1,
+        "the old epoch's copy went"
+    );
+    assert!(!pm.copies_owed());
+    assert_eq!(Dispatch::next_timeout_ms(&pm, 300), None);
+}

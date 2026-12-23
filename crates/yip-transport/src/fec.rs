@@ -1383,6 +1383,34 @@ impl FecReassembler {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn id(index: u16) -> [u8; 4] {
+        let [hi, lo] = index.to_be_bytes();
+        [CODEC_RS_V1, hi, lo, 0]
+    }
+
+    /// #522: what the receiver reads as repair, by shape alone.
+    #[test]
+    fn repair_symbol_shapes() {
+        // One symbol (K = 1): the source is index 0, trimmed to the object.
+        assert!(!is_repair_symbol(200, id(0), 200));
+        assert!(is_repair_symbol(200, id(1), 200));
+        assert!(is_repair_symbol(200, id(2), 1200), "a full-length copy");
+        // An exact multiple: 3 full source symbols, then parity.
+        for i in 0..3 {
+            assert!(!is_repair_symbol(3600, id(i), 1200), "source {i}");
+        }
+        assert!(is_repair_symbol(3600, id(3), 1200));
+        assert!(is_repair_symbol(3600, id(7), 1200));
+        // A short last source symbol reads K larger, never as repair.
+        assert!(!is_repair_symbol(3000, id(2), 600));
+        assert!(!is_repair_symbol(3000, id(1), 1200));
+        // Multi-symbol parity is full length: K exact.
+        assert!(is_repair_symbol(3000, id(3), 1200));
+        // Nothing to go on: not repair.
+        assert!(!is_repair_symbol(3000, id(9), 0));
+        assert!(!is_repair_symbol(0, id(0), 10));
+    }
     use crate::FlowClass;
 
     #[test]

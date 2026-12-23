@@ -328,7 +328,10 @@ impl LossDetector {
     /// came late in the grace, widen the grace. A `repair` filling it says
     /// nothing about reordering.
     fn on_gap_filled(&mut self, counter: u64, now_ms: u64, repair: bool) {
-        if !self.implied.remove(&counter) || repair {
+        // A repair leaves the gap open for widening: if it does not complete
+        // a multi-symbol object, a source symbol landing late still shows
+        // how far originals are overtaken.
+        if repair || !self.implied.remove(&counter) {
             return;
         }
         let Some(&opened_ms) = self.pending.get(&counter) else {
@@ -1432,6 +1435,20 @@ mod tests {
             }
             assert!(d.grace_ms() > 5, "an original {late} ms late must widen");
         }
+    }
+
+    /// #522: parity of a multi-symbol object arriving first does not use up
+    /// the gap: a source symbol of it landing late in the grace still widens.
+    #[test]
+    fn parity_first_then_a_late_source_symbol_widens() {
+        let mut d = adaptive(Some(50));
+        arrive(&mut d, 0, 0);
+        arrive(&mut d, 2, 0);
+        d.on_seen_repair(1, 1);
+        assert_eq!(d.grace_ms(), 5);
+        d.on_seen(1, 4); // 4 of 5 ms
+        d.on_delivered(1);
+        assert_eq!(d.grace_ms(), 6, "the late source symbol must widen");
     }
 
     /// #522: a repair arriving after its gap was reported (a copy past the

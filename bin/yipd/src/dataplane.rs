@@ -1772,6 +1772,15 @@ impl DataPlane {
     }
 
     /// Report owed copies through `hint` (the manager's, shared by its peers).
+    /// Owe `copies` retransmission copies of `counter`, as a NACK does.
+    #[cfg(test)]
+    pub(crate) fn owe_copies(&mut self, counter: u64, copies: u32, now_ms: u64) {
+        for due in self.copy_line.schedule(counter, copies, true, now_ms) {
+            self.emit_copy(due, now_ms);
+        }
+        self.note_copies();
+    }
+
     pub fn share_copy_hint(&mut self, hint: Arc<AtomicU64>) {
         self.copy_hint = hint;
         self.note_copies();
@@ -5147,7 +5156,7 @@ mod tests {
     /// duplicate: dropped, not delivered twice, and no widening either.
     #[test]
     fn a_copy_filling_a_gap_never_widens_the_receivers_grace() {
-        for delay in [0u64, 4, 6] {
+        for delay in [0u64, 1, 4, 6] {
             let (mut a, mut b) = dataplane_pair(TunnelMode::L3Tun, false);
             a.transport.set_fec_repair_ratio(1.0);
             let mut out = Vec::new();

@@ -2710,18 +2710,22 @@ mod tests {
         let call = "if send_due_copies(&mut manager, cached_now_ms, &mut egress_batch)";
         assert_eq!(body.matches(call).count(), 1, "one call in the loop");
         let at = body.find(call).expect("the call");
-        let check = body
-            .find("coalesced_timer.should_check_time(packets_this_iter)")
-            .expect("the time check");
-        let drained = body
-            .find("share_with_shards(&mut manager, &tx_channels);")
+        // The last drain of the pass is the one right before the call.
+        let drained = body[..at]
+            .rfind("share_with_shards(&mut manager, &tx_channels);")
             .expect("the drain");
-        assert!(
-            drained < at && at < check,
-            "copies go after the drain, before the time check"
-        );
-        // No time-check block encloses it: none opens between the drain and it.
+        let check = at
+            + body[at..]
+                .find("coalesced_timer.should_check_time(packets_this_iter)")
+                .expect("the time check after it");
+        assert!(drained < at && at < check);
+        // No time check between the drain and the call, and the cadence
+        // tick's block only opens after it.
         assert!(!body[drained..at].contains("should_check_time"));
+        assert!(
+            body[at..check].contains("// 4. Cadence tick"),
+            "the call sits before the cadence tick"
+        );
     }
 
     #[test]

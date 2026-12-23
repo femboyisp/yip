@@ -4431,7 +4431,12 @@ impl PeerManager {
                     dp.finish_tun(now_ms, &mut fresh);
                 }
                 dp.take_copies(now_ms, &mut fresh);
-                if let Some(due) = dp.next_copy_due_ms() {
+                // The old epoch, in its grace, owes the copies of the
+                // retransmissions its NACKs asked for.
+                if let Some(prev) = epochs.previous_mut() {
+                    prev.take_copies(now_ms, &mut fresh);
+                }
+                if let Some(due) = epochs.next_copy_due_ms() {
                     next_due = Some(next_due.map_or(due, |d| d.min(due)));
                 }
             }
@@ -4490,7 +4495,7 @@ impl PeerManager {
             .peers
             .iter()
             .filter_map(|p| match &p.state {
-                PeerSessionState::Established(epochs) => epochs.current().next_copy_due_ms(),
+                PeerSessionState::Established(epochs) => epochs.next_copy_due_ms(),
                 _ => None,
             })
             .min();
