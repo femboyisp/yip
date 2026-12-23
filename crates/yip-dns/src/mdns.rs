@@ -354,7 +354,8 @@ pub fn sanitize_cross_mesh_query(pkt: &MdnsPacket, allowlist: &[String]) -> Opti
 ///
 /// Skips any answer in `answers` (with `ttl > 0`) that matches a record in
 /// `known_answers` (case-insensitive owner name, RR type, class, and RDATA)
-/// whose TTL is at least half of the answer's TTL (`ka.ttl >= ans.ttl / 2`).
+/// whose TTL is at least half of the answer's TTL
+/// (`u64::from(ka.ttl) * 2 >= u64::from(ans.ttl)`).
 #[must_use]
 pub fn apply_known_answer_suppression(
     answers: Vec<MdnsRecord>,
@@ -370,9 +371,10 @@ pub fn apply_known_answer_suppression(
             if ans.ttl == 0 {
                 return true;
             }
-            !known_answers
-                .iter()
-                .any(|ka| records_match_for_suppression(ans, ka) && ka.ttl >= ans.ttl / 2)
+            !known_answers.iter().any(|ka| {
+                records_match_for_suppression(ans, ka)
+                    && u64::from(ka.ttl) * 2 >= u64::from(ans.ttl)
+            })
         })
         .collect()
 }
@@ -399,6 +401,10 @@ pub fn filter_and_rewrite_response(
     overlay_ipv6: Ipv6Addr,
     overlay_ipv4: Option<Ipv4Addr>,
 ) -> Vec<MdnsRecord> {
+    if !pkt.is_response {
+        return Vec::new();
+    }
+
     let normalized_allowlist = normalize_allowlist(allowlist);
     if normalized_allowlist.is_empty() {
         return Vec::new();
@@ -473,12 +479,13 @@ pub fn filter_and_rewrite_response(
         }
     }
 
-    let rewritten_host = format!(
-        "{}.local",
-        resolved_node_name
-            .trim_end_matches('.')
-            .to_ascii_lowercase()
-    );
+    let base_node_name = resolved_node_name
+        .trim_end_matches('.')
+        .to_ascii_lowercase();
+    let base_node_name = base_node_name
+        .strip_suffix(".local")
+        .unwrap_or(&base_node_name);
+    let rewritten_host = format!("{base_node_name}.local");
 
     // Rewrite SRV targets for self-hosted services.
     for rec in &mut kept_non_addr {
@@ -839,9 +846,8 @@ impl PeerServiceCatalog {
             .filter(|rec| !matches!(rec.rdata, MdnsRData::Nsec { .. }))
             .map(|mut rec| {
                 rec.ttl = 0;
-                if matches!(rec.rdata, MdnsRData::Ptr(_)) {
-                    rec.cache_flush = false;
-                }
+                // RFC 6762 §10.1: goodbye packets must clear the cache-flush bit.
+                rec.cache_flush = false;
                 rec
             })
             .collect()
@@ -948,6 +954,8 @@ impl ServiceCatalog for PeerServiceCatalog {
         let want_ptr = qtype == QType::Ptr.to_u16() || qtype == QType::Any.to_u16();
         let want_srv = qtype == QType::Srv.to_u16() || qtype == QType::Any.to_u16();
         let want_txt = qtype == QType::Txt.to_u16() || qtype == QType::Any.to_u16();
+        let want_a = qtype == QType::A.to_u16() || qtype == QType::Any.to_u16();
+        let want_aaaa = qtype == QType::Aaaa.to_u16() || qtype == QType::Any.to_u16();
 
         // 1. RFC 6763 §11 browse domain enumeration: `b._dns-sd._udp.<mesh_domain>`
         //    and `lb._dns-sd._udp.<mesh_domain>`.
@@ -1048,13 +1056,16 @@ impl ServiceCatalog for PeerServiceCatalog {
             return Some(rrs);
         }
 
-        // 4. Service instance SRV / TXT query: `<instance>._<svc>._(tcp|udp).<mesh_domain>`.
-        let local_instance = format!("{prefix}.local");
-        let mut found_instance = false;
+        // 4. Service instance SRV / TXT query (`<instance>._<svc>._(tcp|udp).<mesh_domain>`)
+        //    or cached LAN-behind-node host A / AAAA target (`<host>.<mesh_domain>`).
+        let local_name = format!("{prefix}.local");
+        let mut found_owner = false;
         let mut out = Vec::new();
+        let mut seen_v4: BTreeSet<Ipv4Addr> = BTreeSet::new();
+        let mut seen_v6: BTreeSet<Ipv6Addr> = BTreeSet::new();
         for records in self.peers.values() {
             for rec in records {
-                if normalize_name(&rec.name) != local_instance {
+                if normalize_name(&rec.name) != local_name {
                     continue;
                 }
                 match &rec.rdata {
@@ -1064,7 +1075,7 @@ impl ServiceCatalog for PeerServiceCatalog {
                         port,
                         target,
                     } => {
-                        found_instance = true;
+                        found_owner = true;
                         if want_srv {
                             let rewritten_target = rewrite_local_to_mesh(target, &domain);
                             out.push(ResourceRecord {
@@ -1080,7 +1091,7 @@ impl ServiceCatalog for PeerServiceCatalog {
                         }
                     }
                     MdnsRData::Txt(chunks) => {
-                        found_instance = true;
+                        found_owner = true;
                         if want_txt {
                             out.push(ResourceRecord {
                                 name: format!("{qname}."),
@@ -1089,12 +1100,32 @@ impl ServiceCatalog for PeerServiceCatalog {
                             });
                         }
                     }
+                    MdnsRData::A(v4) => {
+                        found_owner = true;
+                        if want_a && seen_v4.insert(*v4) {
+                            out.push(ResourceRecord {
+                                name: format!("{qname}."),
+                                ttl: rec.ttl.clamp(1, UNICAST_SD_TTL_SECS),
+                                rdata: RData::A(*v4),
+                            });
+                        }
+                    }
+                    MdnsRData::Aaaa(v6) => {
+                        found_owner = true;
+                        if want_aaaa && seen_v6.insert(*v6) {
+                            out.push(ResourceRecord {
+                                name: format!("{qname}."),
+                                ttl: rec.ttl.clamp(1, UNICAST_SD_TTL_SECS),
+                                rdata: RData::Aaaa(*v6),
+                            });
+                        }
+                    }
                     _ => {}
                 }
             }
         }
 
-        if found_instance {
+        if found_owner {
             Some(out)
         } else {
             None
@@ -2468,14 +2499,199 @@ mod tests {
             other => panic!("unexpected {other:?}"),
         }
 
-        // 6. Evict peer: returns TTL=0 goodbyes, excluding NSEC!
+        // 6. Evict peer: returns TTL=0 goodbyes, excluding NSEC, with cache_flush cleared (RFC 6762 §10.1)!
         let goodbyes = catalog.evict_peer(&peer_b);
         assert_eq!(goodbyes.len(), 4);
-        assert!(goodbyes.iter().all(|r| r.ttl == 0));
+        assert!(goodbyes.iter().all(|r| r.ttl == 0 && !r.cache_flush));
         assert!(!goodbyes
             .iter()
             .any(|r| matches!(r.rdata, MdnsRData::Nsec { .. })));
         assert!(catalog.list_services().is_empty());
+    }
+
+    #[test]
+    fn filter_and_rewrite_rejects_queries_and_strips_trailing_local() {
+        let query_with_known_answers = MdnsPacket {
+            id: 0,
+            is_response: false,
+            questions: vec![MdnsQuestion {
+                name: "_ssh._tcp.local".to_owned(),
+                qtype: QType::Ptr.to_u16(),
+                qclass: CLASS_IN,
+                qu: false,
+            }],
+            answers: vec![MdnsRecord {
+                name: "_ssh._tcp.local".to_owned(),
+                rtype: QType::Ptr.to_u16(),
+                class: CLASS_IN,
+                cache_flush: false,
+                ttl: 120,
+                rdata: MdnsRData::Ptr("host._ssh._tcp.local".to_owned()),
+            }],
+            additionals: Vec::new(),
+        };
+        let filtered = filter_and_rewrite_response(
+            &query_with_known_answers,
+            &["_ssh._tcp".to_owned()],
+            &[IpAddr::V4(Ipv4Addr::new(192, 168, 1, 10))],
+            "desktop-2.local",
+            Ipv6Addr::new(0xfd00, 0xabcd, 0, 0, 0, 0, 0, 2),
+            None,
+        );
+        assert!(
+            filtered.is_empty(),
+            "queries carrying Known-Answers must never be reflected as responses"
+        );
+
+        let resp = MdnsPacket {
+            id: 0,
+            is_response: true,
+            questions: Vec::new(),
+            answers: vec![
+                MdnsRecord {
+                    name: "host._ssh._tcp.local".to_owned(),
+                    rtype: QType::Srv.to_u16(),
+                    class: CLASS_IN,
+                    cache_flush: true,
+                    ttl: 120,
+                    rdata: MdnsRData::Srv {
+                        priority: 0,
+                        weight: 0,
+                        port: 22,
+                        target: "host.local".to_owned(),
+                    },
+                },
+                MdnsRecord {
+                    name: "host.local".to_owned(),
+                    rtype: QType::A.to_u16(),
+                    class: CLASS_IN,
+                    cache_flush: true,
+                    ttl: 120,
+                    rdata: MdnsRData::A(Ipv4Addr::new(192, 168, 1, 10)),
+                },
+            ],
+            additionals: Vec::new(),
+        };
+        let rewritten = filter_and_rewrite_response(
+            &resp,
+            &["_ssh._tcp".to_owned()],
+            &[IpAddr::V4(Ipv4Addr::new(192, 168, 1, 10))],
+            "desktop-2.local.",
+            Ipv6Addr::new(0xfd00, 0xabcd, 0, 0, 0, 0, 0, 2),
+            None,
+        );
+        assert!(rewritten.iter().any(|r| matches!(
+            &r.rdata,
+            MdnsRData::Srv { target, .. } if target == "desktop-2.local"
+        )));
+        assert!(rewritten
+            .iter()
+            .any(|r| r.name == "desktop-2.local" && matches!(r.rdata, MdnsRData::Aaaa(_))));
+    }
+
+    #[test]
+    fn known_answer_suppression_handles_odd_ttl_without_truncation() {
+        let ans = MdnsRecord {
+            name: "box.local".to_owned(),
+            rtype: QType::A.to_u16(),
+            class: CLASS_IN,
+            cache_flush: true,
+            ttl: 11,
+            rdata: MdnsRData::A(Ipv4Addr::new(10, 0, 0, 1)),
+        };
+
+        let mut ka_below = ans.clone();
+        ka_below.ttl = 5; // 5 * 2 = 10 < 11 -> must NOT suppress
+        let kept = apply_known_answer_suppression(vec![ans.clone()], &[ka_below]);
+        assert_eq!(kept.len(), 1);
+
+        let mut ka_at_or_above = ans.clone();
+        ka_at_or_above.ttl = 6; // 6 * 2 = 12 >= 11 -> must suppress
+        let suppressed = apply_known_answer_suppression(vec![ans], &[ka_at_or_above]);
+        assert!(suppressed.is_empty());
+    }
+
+    #[test]
+    fn unicast_sd_resolves_cached_lan_behind_node_a_and_aaaa() {
+        let mut catalog = PeerServiceCatalog::new();
+        let peer = [0x33u8; 16];
+        let lan_v4 = Ipv4Addr::new(192, 168, 50, 20);
+        let lan_v6 = Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 0x20);
+        catalog
+            .ingest_peer_records(
+                peer,
+                &[
+                    MdnsRecord {
+                        name: "printer._ipp._tcp.local".to_owned(),
+                        rtype: QType::Srv.to_u16(),
+                        class: CLASS_IN,
+                        cache_flush: true,
+                        ttl: 120,
+                        rdata: MdnsRData::Srv {
+                            priority: 0,
+                            weight: 0,
+                            port: 631,
+                            target: "printer-lan.local".to_owned(),
+                        },
+                    },
+                    MdnsRecord {
+                        name: "printer-lan.local".to_owned(),
+                        rtype: QType::A.to_u16(),
+                        class: CLASS_IN,
+                        cache_flush: true,
+                        ttl: 120,
+                        rdata: MdnsRData::A(lan_v4),
+                    },
+                    MdnsRecord {
+                        name: "printer-lan.local".to_owned(),
+                        rtype: QType::Aaaa.to_u16(),
+                        class: CLASS_IN,
+                        cache_flush: true,
+                        ttl: 120,
+                        rdata: MdnsRData::Aaaa(lan_v6),
+                    },
+                    MdnsRecord {
+                        name: "v4only.local".to_owned(),
+                        rtype: QType::A.to_u16(),
+                        class: CLASS_IN,
+                        cache_flush: true,
+                        ttl: 120,
+                        rdata: MdnsRData::A(Ipv4Addr::new(192, 168, 50, 21)),
+                    },
+                ],
+            )
+            .unwrap();
+
+        let a_rrs = catalog
+            .resolve_unicast_sd(
+                "printer-lan.yip.internal",
+                QType::A.to_u16(),
+                "yip.internal",
+            )
+            .unwrap();
+        assert_eq!(a_rrs.len(), 1);
+        assert_eq!(a_rrs[0].rdata, RData::A(lan_v4));
+
+        let aaaa_rrs = catalog
+            .resolve_unicast_sd(
+                "printer-lan.yip.internal",
+                QType::Aaaa.to_u16(),
+                "yip.internal",
+            )
+            .unwrap();
+        assert_eq!(aaaa_rrs.len(), 1);
+        assert_eq!(aaaa_rrs[0].rdata, RData::Aaaa(lan_v6));
+
+        // NODATA (Some(vec![])) for AAAA on an A-only cached LAN host.
+        let nodata = catalog
+            .resolve_unicast_sd("v4only.yip.internal", QType::Aaaa.to_u16(), "yip.internal")
+            .unwrap();
+        assert!(nodata.is_empty());
+
+        // Unknown host returns None (NXDOMAIN).
+        assert!(catalog
+            .resolve_unicast_sd("unknown.yip.internal", QType::A.to_u16(), "yip.internal")
+            .is_none());
     }
 
     proptest! {

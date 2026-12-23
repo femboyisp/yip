@@ -19,6 +19,7 @@ mod epoch;
 pub mod flow;
 pub mod handshake;
 pub mod mac_table;
+pub mod mdns;
 pub mod membership;
 pub mod metrics;
 pub mod mode;
