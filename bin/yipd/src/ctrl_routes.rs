@@ -17,6 +17,11 @@
 //! all its pins are in, and come out before any pin does. The thread
 //! re-applies everything every [`REFRESH`], which retries failed routes and
 //! restores pins the kernel dropped when a link went down.
+//!
+//! On FreeBSD and OpenBSD the routes go in through `route(8)`
+//! ([`SysRoute`]), and exit routes (a `/0`, or either `/1` half) are
+//! refused before the set is built ([`refuse_exits`]): nothing pins the
+//! underlay there yet.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
@@ -315,6 +320,92 @@ impl RouteOps for IpRoute {
     }
 }
 
+/// [`RouteOps`] through `route(8)` on FreeBSD and OpenBSD (see
+/// [`crate::netcfg`]), which never replaces or deletes a route that is not
+/// the tunnel's. Exit routes never reach it: the BSDs refuse them before
+/// the route set is built ([`refuse_exits`]), so it has no underlay to pin.
+pub struct SysRoute {
+    device: String,
+    os: crate::netcfg::Os,
+}
+
+impl SysRoute {
+    pub(crate) fn new(device: impl Into<String>, os: crate::netcfg::Os) -> Self {
+        Self {
+            device: device.into(),
+            os,
+        }
+    }
+
+    fn unsupported(ip: IpAddr) -> String {
+        format!("pinning {ip} to the underlay is not supported on this system")
+    }
+}
+
+impl Route {
+    /// The prefix this route covers.
+    fn net_prefix(self) -> (IpAddr, u8) {
+        match self {
+            Route::V4(ip, p) => (IpAddr::V4(ip), p),
+            Route::V6(ip, p) => (IpAddr::V6(ip), p),
+            Route::Bypass(ip @ IpAddr::V4(_)) => (ip, 32),
+            Route::Bypass(ip @ IpAddr::V6(_)) => (ip, 128),
+        }
+    }
+}
+
+impl RouteOps for SysRoute {
+    fn replace(&mut self, r: Route) -> Result<(), String> {
+        let (net, prefix) = r.net_prefix();
+        let local = crate::netcfg::local_of(self.os, &self.device, net);
+        crate::netcfg::install_route(self.os, &self.device, net, prefix, local)
+    }
+
+    /// Removes the prefix's route only if it is over the tunnel device.
+    fn delete(&mut self, r: Route) -> Result<(), String> {
+        let (net, prefix) = r.net_prefix();
+        let local = crate::netcfg::local_of(self.os, &self.device, net);
+        crate::netcfg::remove_route(self.os, &self.device, net, prefix, local)
+    }
+
+    fn underlay_path(&mut self, ip: IpAddr) -> Result<Path, String> {
+        Err(Self::unsupported(ip))
+    }
+
+    fn pin(&mut self, ip: IpAddr, _path: &Path, _replace: bool) -> Result<Pinned, String> {
+        Err(Self::unsupported(ip))
+    }
+
+    fn unpin(&mut self, ip: IpAddr, _path: &Path) -> Result<(), String> {
+        Err(Self::unsupported(ip))
+    }
+}
+
+/// The [`RouteOps`] for this system's tools, on `device`: [`IpRoute`] on
+/// Linux, [`SysRoute`] on the BSDs.
+pub fn system_route_ops(device: impl Into<String>) -> Box<dyn RouteOps> {
+    match crate::netcfg::Os::HOST {
+        crate::netcfg::Os::Linux => Box::new(IpRoute::new(device)),
+        os => Box::new(SysRoute::new(device, os)),
+    }
+}
+
+/// Takes the exit routes (a `/0`, or either `/1` half) out of `routes`, for
+/// a system that refuses them ([`crate::netcfg::REFUSES_EXITS`]): each is
+/// logged once, and its `status` line returned. A `/2` or longer stays.
+pub fn refuse_exits(routes: &mut BTreeSet<Route>) -> Vec<String> {
+    let mut refused = Vec::new();
+    routes.retain(|&r| {
+        let (net, prefix) = r.net_prefix();
+        let exit = !matches!(r, Route::Bypass(_)) && crate::netcfg::is_exit(prefix);
+        if exit {
+            refused.push(crate::netcfg::refuse_exit(net, prefix));
+        }
+        !exit
+    });
+    refused
+}
+
 /// What the route thread put in the kernel.
 #[derive(Debug, Default)]
 pub struct Kernel {
@@ -348,7 +439,11 @@ pub fn apply(ops: &mut dyn RouteOps, k: &mut Kernel, desired: &BTreeSet<Route>) 
     let stale: Vec<Route> = k.routes.difference(&want_routes).copied().collect();
     for r in stale {
         if let Err(e) = ops.delete(r) {
-            eprintln!("yipd: ctrl route removal: {e}");
+            // A BSD refusal (`SysRoute`) is logged once per prefix; any
+            // other error (all of `IpRoute`'s) every time, as before.
+            if crate::netcfg::first_refusal(&e) {
+                eprintln!("yipd: ctrl route removal: {e}");
+            }
         }
         k.routes.remove(&r);
     }
@@ -392,7 +487,11 @@ pub fn apply(ops: &mut dyn RouteOps, k: &mut Kernel, desired: &BTreeSet<Route>) 
             Ok(()) => {
                 k.routes.insert(r);
             }
-            Err(e) => eprintln!("yipd: ctrl route install: {e}"),
+            Err(e) => {
+                if crate::netcfg::first_refusal(&e) {
+                    eprintln!("yipd: ctrl route install: {e}");
+                }
+            }
         }
     }
 
@@ -451,6 +550,100 @@ impl RouteSync {
     /// Hands the full desired set to the thread without blocking.
     pub fn set(&self, desired: BTreeSet<Route>) {
         let _ = self.tx.send(desired);
+    }
+}
+
+#[cfg(test)]
+mod sys_route_tests {
+    use super::*;
+
+    /// A BSD cannot pin an underlay address: it never needs to, as its
+    /// exit routes are refused, and a pin asked for anyway fails.
+    #[test]
+    fn bsd_pins_fail() {
+        for os in [crate::netcfg::Os::FreeBsd, crate::netcfg::Os::OpenBsd] {
+            let mut r = SysRoute::new("tun0", os);
+            let ip: IpAddr = "192.0.2.7".parse().unwrap();
+            let e = r.underlay_path(ip).unwrap_err();
+            assert!(
+                e.contains("192.0.2.7") && e.contains("not supported"),
+                "{e}"
+            );
+            let p = Path {
+                via: None,
+                dev: "em0".into(),
+            };
+            assert!(r.pin(ip, &p, false).is_err());
+            assert!(r.unpin(ip, &p).is_err());
+        }
+    }
+
+    /// An install that cannot be done says so, and touches nothing: with no
+    /// address on the device OpenBSD has no gateway to route through, and
+    /// where `route -n get` cannot be read (a non-BSD `route`) the lookup
+    /// is refused first.
+    #[test]
+    fn a_bsd_install_reports_failure() {
+        let mut r = SysRoute::new("yip-no-such-dev", crate::netcfg::Os::OpenBsd);
+        let e = r
+            .replace(Route::v4("10.255.0.0".parse().unwrap(), 16))
+            .unwrap_err();
+        assert!(e.contains("10.255.0.0"), "{e}");
+    }
+
+    /// Off a BSD, `route -n get` gives no answer a BSD lookup can read (no
+    /// `route`, or Linux's own): a delete is refused instead of claiming
+    /// there was nothing to remove.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_bsd_delete_with_an_unreadable_lookup_fails() {
+        for os in [crate::netcfg::Os::FreeBsd, crate::netcfg::Os::OpenBsd] {
+            let mut r = SysRoute::new("yip-no-such-dev", os);
+            let e = r
+                .delete(Route::v4("10.255.0.0".parse().unwrap(), 16))
+                .unwrap_err();
+            assert!(
+                e.contains("not touching the route for 10.255.0.0/16"),
+                "{e}"
+            );
+        }
+    }
+
+    #[test]
+    fn routes_cover_their_prefix() {
+        let v4 = Route::V4("10.1.0.0".parse().unwrap(), 16);
+        assert_eq!(v4.net_prefix(), ("10.1.0.0".parse().unwrap(), 16));
+        let v6 = Route::V6("fd00::".parse().unwrap(), 8);
+        assert_eq!(v6.net_prefix(), ("fd00::".parse().unwrap(), 8));
+        let b4 = Route::Bypass("192.0.2.1".parse().unwrap());
+        assert_eq!(b4.net_prefix().1, 32);
+        let b6 = Route::Bypass("2001:db8::1".parse().unwrap());
+        assert_eq!(b6.net_prefix().1, 128);
+    }
+
+    /// Only a `/0` or a `/1` is an exit: each is taken out with its status
+    /// line; a `/2`, a host route and a pin stay.
+    #[test]
+    fn refused_exits_are_the_0s_and_1s_only() {
+        let mut routes: BTreeSet<Route> = [
+            Route::v4(Ipv4Addr::UNSPECIFIED, 0),
+            Route::v4(Ipv4Addr::new(128, 0, 0, 0), 1),
+            Route::v6(Ipv6Addr::UNSPECIFIED, 1),
+            Route::v4(Ipv4Addr::new(64, 0, 0, 0), 2),
+            Route::v6("fd00::1".parse().unwrap(), 128),
+            Route::Bypass("192.0.2.1".parse().unwrap()),
+        ]
+        .into_iter()
+        .collect();
+        let refused = refuse_exits(&mut routes);
+        assert_eq!(refused.len(), 3, "{refused:?}");
+        for (line, cidr) in refused.iter().zip(["0.0.0.0/0", "128.0.0.0/1", "::/1"]) {
+            assert!(line.starts_with(cidr), "{line}");
+            assert!(line.ends_with(crate::netcfg::EXIT_NOT_ACTIVE), "{line}");
+        }
+        assert_eq!(routes.len(), 3, "{routes:?}");
+        assert!(routes.contains(&Route::v4(Ipv4Addr::new(64, 0, 0, 0), 2)));
+        assert!(refuse_exits(&mut routes).is_empty());
     }
 }
 

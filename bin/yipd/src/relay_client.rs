@@ -546,12 +546,19 @@ fn log_socketpair_drop_rate_limited() {
 fn send_socketpair(sock: &UnixDatagram, env: &[u8]) -> io::Result<()> {
     match sock.send(env) {
         Ok(_) => Ok(()),
-        Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+        Err(e) if is_backpressure(&e) => {
             log_socketpair_drop_rate_limited();
             Ok(())
         }
         Err(e) => Err(e),
     }
+}
+
+/// A full socketpair: `WouldBlock` on Linux, `ENOBUFS` on the BSDs, where a
+/// datagram socket's receiver has no room.
+fn is_backpressure(e: &io::Error) -> bool {
+    e.kind() == io::ErrorKind::WouldBlock
+        || (cfg!(not(target_os = "linux")) && e.raw_os_error() == Some(libc::ENOBUFS))
 }
 
 /// Drain every datagram currently available on `sock` (non-blocking),
@@ -969,7 +976,7 @@ mod tests {
         for _ in 0..200_000 {
             match a.send(&[0u8; 64]) {
                 Ok(_) => {}
-                Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                Err(e) if is_backpressure(&e) => {
                     filled = true;
                     break;
                 }

@@ -4,11 +4,20 @@
 
 pub mod ack_coalesce;
 pub mod addr;
+#[cfg(target_os = "linux")]
+pub mod af_xdp;
+#[cfg(not(target_os = "linux"))]
+#[path = "af_xdp_unsupported.rs"]
 pub mod af_xdp;
 pub mod batch;
+#[cfg(target_os = "linux")]
+pub mod bpf;
+#[cfg(not(target_os = "linux"))]
+#[path = "bpf_unsupported.rs"]
 pub mod bpf;
 pub mod clock;
 pub mod epoll;
+mod epoll_sys;
 pub(crate) mod gso;
 pub mod ifaddrs;
 pub mod local_mtu;
@@ -19,28 +28,64 @@ pub mod pktinfo;
 pub mod poll;
 pub mod signal;
 pub mod spsc;
+mod tun_fd;
 pub mod tun_offload;
+#[cfg(target_os = "linux")]
 pub mod uring;
+
+/// What stands in for the Linux-only pieces elsewhere (io_uring, UDP GSO,
+/// thread pinning, `SO_REUSEPORT` steering).
+#[cfg(not(target_os = "linux"))]
+mod not_linux;
+#[cfg(not(target_os = "linux"))]
+pub(crate) use not_linux::udp_segment_opt;
+#[cfg(not(target_os = "linux"))]
+pub use not_linux::{pin_current_thread, select_backend, unpin_current_thread, uring};
+
+/// Control socket peer credentials on FreeBSD and OpenBSD.
+#[cfg(any(target_os = "freebsd", target_os = "openbsd"))]
+mod peercred_bsd;
+#[cfg(any(target_os = "freebsd", target_os = "openbsd"))]
+pub use peercred_bsd::get_unix_peer_cred;
+
+/// The `UDP_SEGMENT` (UDP GSO) socket option and cmsg, as `(level, name)`.
+///
+/// Linux only. Elsewhere there is no UDP GSO, and every GSO probe and send
+/// gets `EINVAL`, as from a Linux kernel without it, before it reaches the
+/// kernel: FreeBSD skips a UDP-level cmsg it does not know and would send a
+/// whole run as one datagram.
+#[cfg(target_os = "linux")]
+#[inline]
+pub(crate) fn udp_segment_opt() -> std::io::Result<(libc::c_int, libc::c_int)> {
+    Ok((libc::SOL_UDP, libc::UDP_SEGMENT))
+}
 
 #[cfg(target_env = "musl")]
 pub(crate) type MsgFlags = libc::c_uint;
 #[cfg(not(target_env = "musl"))]
 pub(crate) type MsgFlags = libc::c_int;
 
-#[cfg(target_env = "musl")]
+#[cfg(any(target_env = "musl", not(target_os = "linux")))]
 pub(crate) type CmsgLen = libc::socklen_t;
-#[cfg(not(target_env = "musl"))]
+#[cfg(all(not(target_env = "musl"), target_os = "linux"))]
 pub(crate) type CmsgLen = usize;
 
-#[cfg(target_env = "musl")]
+#[cfg(any(target_env = "musl", not(target_os = "linux")))]
 pub(crate) type IovLen = libc::c_int;
-#[cfg(not(target_env = "musl"))]
+#[cfg(all(not(target_env = "musl"), target_os = "linux"))]
 pub(crate) type IovLen = libc::size_t;
 
-// ioctl(2)'s request argument: `c_int` in musl, `c_ulong` in glibc.
-#[cfg(target_env = "musl")]
+/// The `vlen` (message count) argument of `sendmmsg`/`recvmmsg`.
+#[cfg(target_os = "freebsd")]
+pub(crate) type MmsgLen = libc::size_t;
+#[cfg(not(target_os = "freebsd"))]
+pub(crate) type MmsgLen = libc::c_uint;
+
+// ioctl(2)'s request argument: `c_int` in musl, `c_ulong` in glibc. Used
+// only by Linux code.
+#[cfg(all(target_os = "linux", target_env = "musl"))]
 pub(crate) type IoctlReq = libc::c_int;
-#[cfg(not(target_env = "musl"))]
+#[cfg(all(target_os = "linux", not(target_env = "musl")))]
 pub(crate) type IoctlReq = libc::c_ulong;
 
 /// Steering of `SO_REUSEPORT` sockets.
@@ -49,7 +94,7 @@ pub mod reuseport;
 pub use ack_coalesce::AckCompressor;
 pub use addr::{sockaddr_to_std, std_to_sockaddr};
 pub use bpf::{BpfFilterStatus, XdpRedirectFilter};
-pub use ifaddrs::local_interface_addrs;
+pub use ifaddrs::{interface_addrs, local_interface_addrs};
 
 /// Parse the default gateway interface name from the contents of Linux `/proc/net/route`.
 pub fn parse_default_gateway_from_route(content: &str) -> Option<String> {
@@ -194,6 +239,73 @@ fn peer_groups(fd: std::os::unix::io::RawFd, room: usize) -> Vec<u32> {
     Vec::new()
 }
 
+/// The credentials in a FreeBSD `struct xucred` (`LOCAL_PEERCRED`): taken
+/// only when its version is the one this was built for (`expected`), and
+/// with the effective gid, `groups[0]`, present. At most `groups.len()`
+/// groups count, so a list the kernel cut short only ever refuses more.
+#[cfg(any(test, target_os = "freebsd"))]
+fn cred_from_xucred(
+    version: u32,
+    expected: u32,
+    uid: u32,
+    ngroups: i16,
+    groups: &[u32],
+) -> std::io::Result<PeerCred> {
+    if version != expected {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("xucred version {version}, expected {expected}"),
+        ));
+    }
+    let n = usize::try_from(ngroups).unwrap_or(0).min(groups.len());
+    let Some((&gid, rest)) = groups[..n].split_first() else {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "xucred without an effective gid",
+        ));
+    };
+    Ok(PeerCred {
+        uid,
+        gid,
+        groups: rest.to_vec(),
+    })
+}
+
+/// The supplementary groups OpenBSD lets count: those both in the group
+/// database for the peer's user (`db`, from `getgrouplist`) and still held
+/// by the peer process (`live`, from `KERN_PROC_PID`), whose effective uid
+/// and gid must be the ones it connected with (`uid`, `gid`). Anything
+/// unknown counts as no groups, so membership falls back to the primary
+/// group and only ever refuses more.
+#[cfg(any(test, target_os = "openbsd"))]
+fn openbsd_groups(uid: u32, gid: u32, db: Option<&[u32]>, live: Option<LiveCred<'_>>) -> Vec<u32> {
+    let (Some(db), Some(live)) = (db, live) else {
+        return Vec::new();
+    };
+    if live.uid != uid || live.gid != gid {
+        return Vec::new();
+    }
+    let mut out: Vec<u32> = live
+        .groups
+        .iter()
+        .copied()
+        .filter(|g| *g != gid && db.contains(g))
+        .collect();
+    out.sort_unstable();
+    out.dedup();
+    out
+}
+
+/// What `KERN_PROC_PID` says of a process: its effective uid and gid and
+/// its groups.
+#[cfg(any(test, target_os = "openbsd"))]
+#[derive(Debug, Clone, Copy)]
+struct LiveCred<'a> {
+    uid: u32,
+    gid: u32,
+    groups: &'a [u32],
+}
+
 /// Query the effective UID of a peer connected to a UNIX domain socket.
 #[cfg(not(target_os = "linux"))]
 pub fn get_unix_peer_uid(_stream: &std::os::unix::net::UnixStream) -> std::io::Result<u32> {
@@ -289,6 +401,7 @@ pub fn get_current_uid() -> u32 {
     0
 }
 
+#[cfg(target_os = "linux")]
 #[inline]
 pub(crate) fn empty_msghdr() -> libc::msghdr {
     // SAFETY: msghdr contains only pointers, lengths, and integer flags, which
@@ -325,6 +438,7 @@ pub enum Backend {
     Mmsg,
 }
 
+#[cfg(target_os = "linux")]
 use io_uring::{opcode, types, IoUring};
 use std::io;
 use std::net::UdpSocket;
@@ -373,11 +487,13 @@ pub trait DataPlaneIo {
 
 /// A `DataPlaneIo` backend that submits Read/Write ops on a connected UDP
 /// socket through an `io_uring` ring.
+#[cfg(target_os = "linux")]
 pub struct IoUringIo {
     ring: IoUring,
     socket: UdpSocket,
 }
 
+#[cfg(target_os = "linux")]
 impl IoUringIo {
     /// Wrap a (connected) UDP socket with an io_uring ring.
     pub fn new(socket: UdpSocket) -> io::Result<IoUringIo> {
@@ -409,6 +525,7 @@ impl IoUringIo {
     }
 }
 
+#[cfg(target_os = "linux")]
 impl DataPlaneIo for IoUringIo {
     fn backend(&self) -> Backend {
         Backend::IoUring
@@ -500,7 +617,7 @@ impl DataPlaneIo for PlainIo {
             libc::sendmmsg(
                 self.socket.as_raw_fd(),
                 msgs.as_mut_ptr(),
-                u32::try_from(count).expect("count ≤ MAX_DATAGRAM_BATCH ≤ 128 fits u32"),
+                MmsgLen::try_from(count).expect("count ≤ MAX_DATAGRAM_BATCH ≤ 128 fits vlen"),
                 libc::MSG_NOSIGNAL as MsgFlags,
             )
         };
@@ -554,7 +671,7 @@ impl DataPlaneIo for PlainIo {
             libc::recvmmsg(
                 self.socket.as_raw_fd(),
                 msgs.as_mut_ptr(),
-                u32::try_from(count).expect("count ≤ MAX_DATAGRAM_BATCH ≤ 128 fits u32"),
+                MmsgLen::try_from(count).expect("count ≤ MAX_DATAGRAM_BATCH ≤ 128 fits vlen"),
                 libc::MSG_WAITFORONE as MsgFlags,
                 std::ptr::null_mut(),
             )
@@ -580,7 +697,7 @@ impl DataPlaneIo for PlainIo {
 /// it to account for bookkeeping overhead), so callers should not assume the
 /// returned kernel value matches `bytes` exactly — only that the call succeeded.
 ///
-fn set_single_buffer_opt(
+pub(crate) fn set_single_buffer_opt(
     fd: std::os::fd::RawFd,
     opt_force: Option<libc::c_int>,
     opt_std: libc::c_int,
@@ -629,13 +746,16 @@ pub fn set_socket_buffers(sock: &UdpSocket, bytes: usize) -> io::Result<()> {
     let fd = sock.as_raw_fd();
 
     #[cfg(target_os = "linux")]
-    let (snd_force, rcv_force) = (Some(libc::SO_SNDBUFFORCE), Some(libc::SO_RCVBUFFORCE));
+    {
+        let (snd_force, rcv_force) = (Some(libc::SO_SNDBUFFORCE), Some(libc::SO_RCVBUFFORCE));
+        set_single_buffer_opt(fd, snd_force, libc::SO_SNDBUF, size)?;
+        set_single_buffer_opt(fd, rcv_force, libc::SO_RCVBUF, size)?;
+        Ok(())
+    }
     #[cfg(not(target_os = "linux"))]
-    let (snd_force, rcv_force) = (None, None);
-
-    set_single_buffer_opt(fd, snd_force, libc::SO_SNDBUF, size)?;
-    set_single_buffer_opt(fd, rcv_force, libc::SO_RCVBUF, size)?;
-    Ok(())
+    {
+        not_linux::set_socket_buffers(fd, size)
+    }
 }
 
 /// Never fragment `sock`'s datagrams: set DF and send at the interface MTU
@@ -650,7 +770,12 @@ pub fn set_socket_buffers(sock: &UdpSocket, bytes: usize) -> io::Result<()> {
 /// `PROBE` rather than `DO`: ICMP "fragmentation needed" messages, which
 /// anyone on the path can forge, do not shrink what the socket may send.
 ///
-/// A no-op on other platforms.
+/// On FreeBSD and OpenBSD the same is asked with `IP_DONTFRAG` and
+/// `IPV6_DONTFRAG` (DF set; the kernel never fragments). OpenBSD has no
+/// IPv4 option, so an IPv4 socket there (and the IPv4 side of a dual-stack
+/// one, where the option does not reach it) fails with `Unsupported`, and
+/// [`is_no_fragment`] says false: the caller then cannot rely on probes
+/// being lost (yipd pins its symbol size at the PLPMTUD floor).
 pub fn set_no_fragment(sock: &UdpSocket) -> io::Result<()> {
     #[cfg(target_os = "linux")]
     {
@@ -693,12 +818,94 @@ pub fn set_no_fragment(sock: &UdpSocket) -> io::Result<()> {
         }
     }
     #[cfg(not(target_os = "linux"))]
-    let _ = sock;
+    {
+        let fd = sock.as_raw_fd();
+        let is_v6 = sock.local_addr()?.is_ipv6();
+        if is_v6 {
+            set_int_opt(fd, libc::IPPROTO_IPV6, libc::IPV6_DONTFRAG, 1)?;
+        }
+        if !is_v6 || !is_v6_only(sock)? {
+            let Some((level, name)) = dontfrag_option(false) else {
+                return Err(io::Error::new(
+                    io::ErrorKind::Unsupported,
+                    "this system has no option to keep IPv4 datagrams from fragmenting",
+                ));
+            };
+            set_int_opt(fd, level, name, 1)?;
+        }
+    }
     Ok(())
 }
 
+/// The option that sets DF on a datagram, IPv6 (`v6`) or IPv4: `(level,
+/// name)`. FreeBSD has both; OpenBSD only the IPv6 one.
+#[cfg(not(target_os = "linux"))]
+pub(crate) fn dontfrag_option(v6: bool) -> Option<(libc::c_int, libc::c_int)> {
+    if v6 {
+        return Some((libc::IPPROTO_IPV6, libc::IPV6_DONTFRAG));
+    }
+    #[cfg(target_os = "freebsd")]
+    return Some((libc::IPPROTO_IP, libc::IP_DONTFRAG));
+    #[cfg(not(target_os = "freebsd"))]
+    None
+}
+
+/// `setsockopt` of one `c_int` option.
+#[cfg(not(target_os = "linux"))]
+pub(crate) fn set_int_opt(
+    fd: std::os::fd::RawFd,
+    level: libc::c_int,
+    name: libc::c_int,
+    value: libc::c_int,
+) -> io::Result<()> {
+    // SAFETY: `fd` is an open socket; `value` is a live `c_int` whose size is
+    // passed as the option length.
+    let rc = unsafe {
+        libc::setsockopt(
+            fd,
+            level,
+            name,
+            std::ptr::from_ref(&value).cast::<libc::c_void>(),
+            libc::socklen_t::try_from(std::mem::size_of::<libc::c_int>())
+                .expect("c_int size fits socklen_t"),
+        )
+    };
+    if rc == 0 {
+        Ok(())
+    } else {
+        Err(io::Error::last_os_error())
+    }
+}
+
+/// `getsockopt` of one `c_int` option.
+#[cfg(not(target_os = "linux"))]
+pub(crate) fn get_int_opt(
+    fd: std::os::fd::RawFd,
+    level: libc::c_int,
+    name: libc::c_int,
+) -> io::Result<libc::c_int> {
+    let mut value: libc::c_int = 0;
+    let mut len = libc::socklen_t::try_from(std::mem::size_of::<libc::c_int>())
+        .expect("c_int size fits socklen_t");
+    // SAFETY: `fd` is an open socket; `value` and `len` are live locals sized
+    // for a `c_int`.
+    let rc = unsafe {
+        libc::getsockopt(
+            fd,
+            level,
+            name,
+            std::ptr::from_mut(&mut value).cast::<libc::c_void>(),
+            &raw mut len,
+        )
+    };
+    if rc == 0 {
+        Ok(value)
+    } else {
+        Err(io::Error::last_os_error())
+    }
+}
+
 /// Whether the IPv6 socket `sock` is IPv6-only (`IPV6_V6ONLY`).
-#[cfg(target_os = "linux")]
 fn is_v6_only(sock: &UdpSocket) -> io::Result<bool> {
     let mut value: libc::c_int = 0;
     let mut len = libc::socklen_t::try_from(std::mem::size_of::<libc::c_int>())
@@ -722,7 +929,9 @@ fn is_v6_only(sock: &UdpSocket) -> io::Result<bool> {
 }
 
 /// Whether [`set_no_fragment`] is in effect on `sock` (for both families, on
-/// a dual-stack IPv6 socket). Always `true` on other platforms.
+/// a dual-stack IPv6 socket). On FreeBSD and OpenBSD, whether DF is set for
+/// every family the socket sends: false where it cannot be (an IPv4 socket
+/// on OpenBSD).
 pub fn is_no_fragment(sock: &UdpSocket) -> io::Result<bool> {
     #[cfg(target_os = "linux")]
     {
@@ -759,8 +968,19 @@ pub fn is_no_fragment(sock: &UdpSocket) -> io::Result<bool> {
     }
     #[cfg(not(target_os = "linux"))]
     {
-        let _ = sock;
-        Ok(true)
+        let fd = sock.as_raw_fd();
+        // An option the socket does not take is DF not set.
+        let on = |(level, name): (libc::c_int, libc::c_int)| {
+            get_int_opt(fd, level, name).is_ok_and(|v| v != 0)
+        };
+        let is_v6 = sock.local_addr()?.is_ipv6();
+        if is_v6 && !on((libc::IPPROTO_IPV6, libc::IPV6_DONTFRAG)) {
+            return Ok(false);
+        }
+        if is_v6 && is_v6_only(sock)? {
+            return Ok(true);
+        }
+        Ok(dontfrag_option(false).is_some_and(on))
     }
 }
 
@@ -813,6 +1033,7 @@ pub fn enable_udp_gro(sock: &UdpSocket) -> io::Result<()> {
 /// Pin the calling thread to `core` via `libc::sched_setaffinity`.
 ///
 /// Returns `Ok(())` on success, or an `io::Error` if affinity could not be set.
+#[cfg(target_os = "linux")]
 pub fn pin_current_thread(core: usize) -> io::Result<()> {
     // SAFETY: `cpu_set_t` is a plain bit array; all-zero bytes are a valid value.
     let mut set: libc::cpu_set_t = unsafe { std::mem::zeroed() };
@@ -837,6 +1058,7 @@ pub fn pin_current_thread(core: usize) -> io::Result<()> {
 /// spawned from a pinned one (a shard's busy-poll thread) inherits its pin.
 /// Every CPU is asked for; the kernel keeps only those the process's
 /// cpuset allows.
+#[cfg(target_os = "linux")]
 pub fn unpin_current_thread() -> io::Result<()> {
     // SAFETY: `cpu_set_t` is a plain bit array; all-zero bytes are a valid value.
     let mut set: libc::cpu_set_t = unsafe { std::mem::zeroed() };
@@ -861,6 +1083,7 @@ pub fn unpin_current_thread() -> io::Result<()> {
 
 /// Choose the lowest-latency backend that initializes: io_uring if its ring
 /// builds on this kernel, else the portable plain-socket fallback.
+#[cfg(target_os = "linux")]
 pub fn select_backend(socket: UdpSocket) -> Box<dyn DataPlaneIo> {
     let clone = socket.try_clone().expect("clone udp socket");
     match IoUringIo::new(clone) {
@@ -874,18 +1097,34 @@ mod tests {
     #[test]
     fn set_no_fragment_on_v4_and_dual_stack_sockets() {
         let v4 = UdpSocket::bind("127.0.0.1:0").unwrap();
-        assert!(!is_no_fragment(&v4).unwrap() || cfg!(not(target_os = "linux")));
-        set_no_fragment(&v4).unwrap();
-        assert!(is_no_fragment(&v4).unwrap());
+        assert!(!is_no_fragment(&v4).unwrap());
+        if cfg!(target_os = "openbsd") {
+            // No IPv4 DF option there: said so, and never claimed.
+            let e = set_no_fragment(&v4).unwrap_err();
+            assert_eq!(e.kind(), io::ErrorKind::Unsupported);
+            assert!(!is_no_fragment(&v4).unwrap());
+        } else {
+            set_no_fragment(&v4).unwrap();
+            assert!(is_no_fragment(&v4).unwrap());
+        }
         if let Ok(v6) = UdpSocket::bind("[::]:0") {
-            assert!(!is_v6_only(&v6).unwrap() || cfg!(not(target_os = "linux")));
-            set_no_fragment(&v6).unwrap();
-            assert!(is_no_fragment(&v6).unwrap());
+            // Dual-stack where the system allows it; OpenBSD's are IPv6-only.
+            let v6only = is_v6_only(&v6).unwrap();
+            if cfg!(target_os = "linux") {
+                assert!(!v6only);
+            }
+            match set_no_fragment(&v6) {
+                Ok(()) => assert!(is_no_fragment(&v6).unwrap()),
+                // A dual-stack BSD socket whose IPv4 side takes no DF option.
+                Err(_) if cfg!(not(target_os = "linux")) && !v6only => {
+                    assert!(!is_no_fragment(&v6).unwrap());
+                }
+                Err(e) => panic!("{e}"),
+            }
         }
     }
 
     /// An IPv6-only socket takes the IPv6 option; it has no IPv4 side.
-    #[cfg(target_os = "linux")]
     #[test]
     fn set_no_fragment_on_an_ipv6_only_socket() {
         use socket2::{Domain, Protocol, Socket, Type};
@@ -917,6 +1156,7 @@ mod tests {
     // Serialising every io_uring-bearing test through this mutex, combined with a short
     // post-drop sleep, keeps the total concurrent ring count at one and gives the kernel
     // time to reclaim its accounting between tests.
+    #[cfg(target_os = "linux")]
     static URING_SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
     #[test]
@@ -930,6 +1170,7 @@ mod tests {
         assert_ne!(Backend::IoUring, Backend::Mmsg);
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn iouring_sends_and_receives_over_udp() {
         let _guard = URING_SERIAL.lock().unwrap();
@@ -989,6 +1230,7 @@ mod tests {
         assert_eq!(&buf[..n], b"plain path");
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn select_backend_prefers_io_uring_or_falls_back() {
         let _guard = URING_SERIAL.lock().unwrap();
@@ -1231,6 +1473,7 @@ mod tests {
     }
 
     /// The CPUs the calling thread may run on.
+    #[cfg(target_os = "linux")]
     fn allowed_cpus() -> usize {
         // SAFETY: `cpu_set_t` is a plain bit array; all-zero bytes are a valid value.
         let mut set: libc::cpu_set_t = unsafe { std::mem::zeroed() };
@@ -1244,6 +1487,7 @@ mod tests {
     }
 
     /// The calling thread's affinity mask.
+    #[cfg(target_os = "linux")]
     fn affinity() -> libc::cpu_set_t {
         // SAFETY: `cpu_set_t` is a plain bit array; all-zero bytes are a valid value.
         let mut set: libc::cpu_set_t = unsafe { std::mem::zeroed() };
@@ -1256,6 +1500,7 @@ mod tests {
     }
 
     /// Pinning leaves the thread allowed on exactly the requested core.
+    #[cfg(target_os = "linux")]
     #[test]
     fn pin_current_thread_allows_exactly_that_core() {
         std::thread::spawn(|| {
@@ -1283,6 +1528,7 @@ mod tests {
 
     /// A thread spawned from a pinned one gets back every CPU the process
     /// may use.
+    #[cfg(target_os = "linux")]
     #[test]
     fn unpin_restores_every_allowed_cpu() {
         std::thread::spawn(|| {
@@ -1388,6 +1634,7 @@ mod tests {
         }
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn test_xsk_mode_flags_parsing() {
         use crate::af_xdp::{parse_xsk_mode_flags, XskModeFlags};
@@ -1429,6 +1676,7 @@ mod tests {
         );
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn test_bind_multi_queue_in_lib() {
         use crate::af_xdp::{UmemPool, XskSocket, UMEM_CHUNK_SIZE};
@@ -1446,6 +1694,7 @@ mod tests {
         assert_eq!(sockets_mode.len(), 2);
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn try_bind_with_mode_names_the_failure() {
         // #529: a failed bind must say why, not quietly fall back. A missing
@@ -1470,6 +1719,7 @@ mod tests {
         assert_eq!(sock.mode(), crate::af_xdp::XskBindMode::FallbackRecvmmsg);
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn test_attach_xdp_with_fallback_in_lib() {
         use crate::bpf::{
@@ -1591,7 +1841,13 @@ mod name_lookup_tests {
     #[test]
     fn users_and_groups_resolve_by_name() {
         assert_eq!(super::user_uid("root"), Some(0));
-        assert_eq!(super::group_gid("root"), Some(0));
+        // Group 0 is `root` on Linux and `wheel` on the BSDs.
+        let root_group = if cfg!(target_os = "linux") {
+            "root"
+        } else {
+            "wheel"
+        };
+        assert_eq!(super::group_gid(root_group), Some(0));
         assert_eq!(super::user_uid("no-such-user-yip"), None);
         assert_eq!(super::group_gid("no-such-group-yip"), None);
         assert_eq!(super::user_uid("ro\0ot"), None);
@@ -1634,5 +1890,71 @@ mod name_lookup_tests {
             super::with_growing_buffer(8, 64, |_| (0, None::<u32>)),
             None
         );
+    }
+}
+
+/// The BSD credential rules, as pure functions: tested everywhere.
+#[cfg(test)]
+mod bsd_cred_tests {
+    use super::*;
+
+    #[test]
+    fn an_xucred_of_another_version_is_refused() {
+        let e = cred_from_xucred(1, 0, 1000, 2, &[100, 200]).unwrap_err();
+        assert_eq!(e.kind(), std::io::ErrorKind::InvalidData);
+    }
+
+    #[test]
+    fn the_first_xucred_group_is_the_effective_gid() {
+        let c = cred_from_xucred(0, 0, 1000, 3, &[100, 200, 300, 400]).unwrap();
+        assert_eq!(c.uid, 1000);
+        assert_eq!(c.gid, 100);
+        // Only `ngroups` of them count: 400 is past the end.
+        assert_eq!(c.groups, [200, 300]);
+        assert!(c.in_group(300));
+        assert!(!c.in_group(400));
+    }
+
+    #[test]
+    fn an_xucred_group_count_past_the_array_is_cut_to_it() {
+        let c = cred_from_xucred(0, 0, 5, 99, &[1, 2]).unwrap();
+        assert_eq!((c.gid, c.groups.as_slice()), (1, &[2][..]));
+    }
+
+    #[test]
+    fn an_xucred_without_groups_is_refused() {
+        assert!(cred_from_xucred(0, 0, 5, 0, &[1, 2]).is_err());
+        assert!(cred_from_xucred(0, 0, 5, -1, &[1, 2]).is_err());
+        assert!(cred_from_xucred(0, 0, 5, 1, &[]).is_err());
+    }
+
+    fn live(uid: u32, gid: u32, groups: &[u32]) -> LiveCred<'_> {
+        LiveCred { uid, gid, groups }
+    }
+
+    #[test]
+    fn openbsd_counts_a_group_only_in_the_database_and_the_process() {
+        let db = [100, 200, 300];
+        // 400: held by the process but not in the database. 300: in the
+        // database but dropped by the process.
+        let g = openbsd_groups(
+            1000,
+            100,
+            Some(&db),
+            Some(live(1000, 100, &[100, 200, 400])),
+        );
+        assert_eq!(g, [200]);
+    }
+
+    #[test]
+    fn openbsd_counts_no_group_when_anything_is_unknown() {
+        let db = [100, 200];
+        let l = live(1000, 100, &[100, 200]);
+        assert!(openbsd_groups(1000, 100, None, Some(l)).is_empty());
+        assert!(openbsd_groups(1000, 100, Some(&db), None).is_empty());
+        // The process now runs as someone else (a reused pid, or setuid).
+        assert!(openbsd_groups(1000, 100, Some(&db), Some(live(1001, 100, &[200]))).is_empty());
+        assert!(openbsd_groups(1000, 100, Some(&db), Some(live(1000, 101, &[200]))).is_empty());
+        assert_eq!(openbsd_groups(1000, 100, Some(&db), Some(l)), [200]);
     }
 }

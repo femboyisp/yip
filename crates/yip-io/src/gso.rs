@@ -12,7 +12,9 @@ pub(crate) const MAX_GSO_SEGMENTS_PER_SEND: usize = 32;
 /// If every datagram in `run` (len ≥ 2) shares one destination, one non-zero
 /// byte length, and a pairwise-distinct `fate`, return that common length as the
 /// GSO segment size; otherwise `None`. The single FEC(+addressing)-safety choke
-/// point.
+/// point. (The io_uring driver's: the poll path partitions with
+/// [`partition_fate_safe`].)
+#[cfg(any(target_os = "linux", test))]
 pub(crate) fn can_coalesce(run: &[EgressDatagram]) -> Option<u16> {
     if run.len() < 2 {
         return None;
@@ -152,14 +154,21 @@ impl UdpSegmentCmsg {
     /// Write one `UDP_SEGMENT` cmsg carrying `segment_size` into this buffer
     /// and point `msg`'s control fields at it. `msg` then borrows `self`
     /// (as a raw pointer): `self` must stay in place until the send completes.
-    pub(crate) fn attach(&mut self, msg: &mut libc::msghdr, segment_size: u16) {
+    /// `(level, kind)` is [`crate::udp_segment_opt`]'s, which exists only on
+    /// Linux (other systems never get here).
+    pub(crate) fn attach(
+        &mut self,
+        msg: &mut libc::msghdr,
+        (level, kind): (libc::c_int, libc::c_int),
+        segment_size: u16,
+    ) {
         let base = self.0.as_mut_ptr().cast::<libc::cmsghdr>();
         // SAFETY: `cmsghdr` is plain-old-data (integers, plus private padding on
         // musl); the all-zero bit pattern is valid, and the fields are set below.
         let mut hdr: libc::cmsghdr = unsafe { std::mem::zeroed() };
         hdr.cmsg_len = UDP_SEGMENT_CMSG_LEN as crate::CmsgLen;
-        hdr.cmsg_level = libc::SOL_UDP;
-        hdr.cmsg_type = libc::UDP_SEGMENT;
+        hdr.cmsg_level = level;
+        hdr.cmsg_type = kind;
         // SAFETY: `base` points at this buffer, which is CMSG_SPACE(u16) bytes
         // (>= size_of::<cmsghdr>()) and aligned for `cmsghdr` (const-asserted).
         unsafe { base.write(hdr) };
@@ -187,12 +196,13 @@ mod tests {
             df_clear: false,
         }
     }
+    #[cfg(target_os = "linux")]
     #[test]
     fn udp_segment_cmsg_attach_writes_one_segment_cmsg() {
         let mut control = UdpSegmentCmsg::new();
         // SAFETY: msghdr is plain-old-data; all-zero is a valid value.
         let mut msg: libc::msghdr = unsafe { std::mem::zeroed() };
-        control.attach(&mut msg, 1234);
+        control.attach(&mut msg, (libc::SOL_UDP, libc::UDP_SEGMENT), 1234);
         // SAFETY: msg's control fields describe `control`, a valid cmsg buffer.
         let cmsg = unsafe { libc::CMSG_FIRSTHDR(&raw const msg) };
         assert!(!cmsg.is_null());

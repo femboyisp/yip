@@ -463,9 +463,8 @@ pub(crate) fn tun_read_once(
     ack: &mut crate::ack_coalesce::AckCompressor,
     mut emit: impl FnMut(&[u8]) -> bool,
 ) -> io::Result<TunRead> {
-    // SAFETY: `buf` is a valid caller-owned buffer; `tun_fd` is a valid
-    // non-blocking TUN fd. TUN is not a socket, so we `read` rather than `recv`.
-    let n = unsafe { libc::read(tun_fd, buf.as_mut_ptr().cast(), buf.len()) };
+    // TUN is not a socket, so we `read` rather than `recv`.
+    let n = crate::tun_fd::read(tun_fd, buf);
     if n < 0 {
         let e = io::Error::last_os_error();
         if e.kind() == io::ErrorKind::WouldBlock {
@@ -570,7 +569,7 @@ pub struct GsoScratch {
 impl GsoScratch {
     pub fn new() -> Self {
         Self {
-            enabled: true,
+            enabled: crate::udp_segment_opt().is_ok(),
             runs: Vec::with_capacity(MAX_DATAGRAM_BATCH),
             payload: Vec::new(),
             plain_indices: Vec::with_capacity(MAX_DATAGRAM_BATCH),
@@ -721,14 +720,18 @@ fn send_to_tun(tun_fd: RawFd, buf: &[u8]) {
     if buf.is_empty() {
         return;
     }
-    // SAFETY: `buf` is a valid slice and `tun_fd` is a valid TUN fd.
-    // `write` writes at most `buf.len()` bytes from `buf`; partial writes
-    // are unusual on TUN devices (atomic for MTU-sized frames) but we do
-    // not retry them here — a dropped inner frame is less harmful than a
-    // busy-loop.
-    let rc = unsafe { libc::write(tun_fd, buf.as_ptr().cast(), buf.len()) };
+    // Partial writes are unusual on TUN devices (atomic for MTU-sized
+    // frames) but we do not retry them here — a dropped inner frame is less
+    // harmful than a busy-loop.
+    let rc = crate::tun_fd::write(tun_fd, buf);
     if rc < 0 {
-        eprintln!("poll: tun write error: {}", io::Error::last_os_error());
+        let e = io::Error::last_os_error();
+        #[cfg(not(target_os = "linux"))]
+        if e.raw_os_error() == Some(libc::ENOBUFS) {
+            crate::tun_fd::note_full_queue("poll");
+            return;
+        }
+        eprintln!("poll: tun write error: {e}");
     }
 }
 
@@ -780,7 +783,7 @@ pub fn send_mmsg(
         libc::sendmmsg(
             udp_fd,
             arena.msgs.as_mut_ptr(),
-            u32::try_from(count).expect("count ≤ MAX_DATAGRAM_BATCH ≤ 128 fits u32"),
+            crate::MmsgLen::try_from(count).expect("count ≤ MAX_DATAGRAM_BATCH ≤ 128 fits vlen"),
             libc::MSG_NOSIGNAL as crate::MsgFlags,
         )
     };
@@ -802,9 +805,26 @@ pub fn send_mmsg(
             crate::local_mtu::note_too_big(datagrams[0].dst);
             return Ok(1);
         }
+        if is_unreachable_drop(raw, cfg!(target_os = "linux")) {
+            return Ok(1);
+        }
         return Err(e);
     }
     Ok(usize::try_from(ret).expect("non-negative sendmmsg return fits usize"))
+}
+
+/// Whether a send that failed with `raw` lost only its first datagram, the
+/// rest of the batch going on: off Linux (`linux` false), a destination the
+/// kernel knows it cannot reach now (`EHOSTDOWN` once ARP/ND gave up on a
+/// LAN peer, `EHOSTUNREACH`, `ENETUNREACH`, `ENETDOWN`). The BSDs report
+/// these from the send itself, so one unreachable peer would otherwise end
+/// the loop. Linux keeps its handling, unchanged.
+fn is_unreachable_drop(raw: i32, linux: bool) -> bool {
+    !linux
+        && matches!(
+            raw,
+            libc::EHOSTDOWN | libc::EHOSTUNREACH | libc::ENETUNREACH | libc::ENETDOWN
+        )
 }
 
 /// Send up to `indices.len().min(MAX_DATAGRAM_BATCH)` indexed datagrams from `tx` in one
@@ -847,7 +867,7 @@ pub fn send_mmsg_indexed(
         libc::sendmmsg(
             udp_fd,
             arena.msgs.as_mut_ptr(),
-            u32::try_from(count).expect("count ≤ MAX_DATAGRAM_BATCH ≤ 128 fits u32"),
+            crate::MmsgLen::try_from(count).expect("count ≤ MAX_DATAGRAM_BATCH ≤ 128 fits vlen"),
             libc::MSG_NOSIGNAL as crate::MsgFlags,
         )
     };
@@ -868,6 +888,9 @@ pub fn send_mmsg_indexed(
             if let Some(&first) = indices.first() {
                 crate::local_mtu::note_too_big(tx[first].dst);
             }
+            return Ok(1);
+        }
+        if is_unreachable_drop(raw, cfg!(target_os = "linux")) {
             return Ok(1);
         }
         return Err(e);
@@ -908,6 +931,10 @@ fn send_gso_payload(
     segment_size: u16,
     dst: SocketAddr,
 ) -> io::Result<GsoSend> {
+    let (level, kind) = match crate::udp_segment_opt() {
+        Ok(opt) => opt,
+        Err(e) => return GsoSend::from_error(e),
+    };
     let (mut storage, addr_len) = std_to_sockaddr(dst);
     let mut iov = libc::iovec {
         // SAFETY: cast a shared slice to *mut for the iovec ABI; sendmsg only
@@ -923,7 +950,7 @@ fn send_gso_payload(
     msg.msg_namelen = addr_len;
     msg.msg_iov = &raw mut iov;
     msg.msg_iovlen = 1;
-    control.attach(&mut msg, segment_size);
+    control.attach(&mut msg, (level, kind), segment_size);
 
     // SAFETY: `msg` is fully initialised; its iov/name/control point into this
     // frame's storage, valid until sendmsg returns. MSG_NOSIGNAL suppresses SIGPIPE.
@@ -970,6 +997,10 @@ fn send_gso_indexed(
         return Ok(GsoSend::Done);
     }
     debug_assert!(indices.len() <= MAX_DATAGRAM_BATCH);
+    let (level, kind) = match crate::udp_segment_opt() {
+        Ok(opt) => opt,
+        Err(e) => return GsoSend::from_error(e),
+    };
     let count = indices.len().min(MAX_DATAGRAM_BATCH);
     let (mut storage, addr_len) = std_to_sockaddr(dst);
     let mut iovecs = [libc::iovec {
@@ -989,7 +1020,7 @@ fn send_gso_indexed(
     msg.msg_namelen = addr_len;
     msg.msg_iov = iovecs.as_mut_ptr();
     msg.msg_iovlen = count as crate::IovLen;
-    control.attach(&mut msg, segment_size);
+    control.attach(&mut msg, (level, kind), segment_size);
 
     // SAFETY: `msg` is fully initialised; its iov points to `iovecs` which borrows from `tx`,
     // valid until sendmsg returns. MSG_NOSIGNAL suppresses SIGPIPE on closed peer.
@@ -1055,7 +1086,7 @@ pub fn recv_mmsg(
         libc::recvmmsg(
             udp_fd,
             arena.msgs.as_mut_ptr(),
-            u32::try_from(count).expect("count ≤ MAX_DATAGRAM_BATCH ≤ 128 fits u32"),
+            crate::MmsgLen::try_from(count).expect("count ≤ MAX_DATAGRAM_BATCH ≤ 128 fits vlen"),
             flags,
             std::ptr::null_mut(),
         )
@@ -1113,20 +1144,27 @@ pub fn run_poll<D: Dispatch>(
 
     // SAFETY: `epoll_create1` creates a new epoll instance.  EPOLL_CLOEXEC
     // is the only valid flag; passing it is safe.  We check the return value.
-    let epoll_fd = unsafe { libc::epoll_create1(libc::EPOLL_CLOEXEC) };
+    let epoll_fd = unsafe { crate::epoll_sys::epoll_create1(crate::epoll_sys::EPOLL_CLOEXEC) };
     if epoll_fd < 0 {
         return Err(io::Error::last_os_error());
     }
 
     // Register `udp_fd` with the epoll instance.
-    let mut ev_udp = libc::epoll_event {
-        events: libc::EPOLLIN as u32,
+    let mut ev_udp = crate::epoll_sys::EpollEvent {
+        events: crate::epoll_sys::EPOLLIN as u32,
         u64: udp_fd as u64,
     };
     // SAFETY: `epoll_fd` and `udp_fd` are valid fds.  `ev_udp` is a
     // correctly initialised `epoll_event` with EPOLLIN and `udp_fd` as the
     // user data so we can identify which fd is ready in the event loop.
-    let rc = unsafe { libc::epoll_ctl(epoll_fd, libc::EPOLL_CTL_ADD, udp_fd, &raw mut ev_udp) };
+    let rc = unsafe {
+        crate::epoll_sys::epoll_ctl(
+            epoll_fd,
+            crate::epoll_sys::EPOLL_CTL_ADD,
+            udp_fd,
+            &raw mut ev_udp,
+        )
+    };
     if rc < 0 {
         // SAFETY: `epoll_fd` is a valid fd we just created.
         unsafe { libc::close(epoll_fd) };
@@ -1134,13 +1172,20 @@ pub fn run_poll<D: Dispatch>(
     }
 
     // Register `tun_fd` with the epoll instance.
-    let mut ev_tun = libc::epoll_event {
-        events: libc::EPOLLIN as u32,
+    let mut ev_tun = crate::epoll_sys::EpollEvent {
+        events: crate::epoll_sys::EPOLLIN as u32,
         u64: tun_fd as u64,
     };
     // SAFETY: same rationale as for `ev_udp` above; `tun_fd` is a valid
     // open TUN device fd.
-    let rc = unsafe { libc::epoll_ctl(epoll_fd, libc::EPOLL_CTL_ADD, tun_fd, &raw mut ev_tun) };
+    let rc = unsafe {
+        crate::epoll_sys::epoll_ctl(
+            epoll_fd,
+            crate::epoll_sys::EPOLL_CTL_ADD,
+            tun_fd,
+            &raw mut ev_tun,
+        )
+    };
     if rc < 0 {
         // SAFETY: `epoll_fd` is a valid fd we just created.
         unsafe { libc::close(epoll_fd) };
@@ -1150,12 +1195,19 @@ pub fn run_poll<D: Dispatch>(
     let xsk_fd_opt = d.xsk_fd().filter(|&fd| fd >= 0);
     if let Some(xsk_fd) = xsk_fd_opt {
         set_nonblocking(xsk_fd)?;
-        let mut ev_xsk = libc::epoll_event {
-            events: libc::EPOLLIN as u32,
+        let mut ev_xsk = crate::epoll_sys::EpollEvent {
+            events: crate::epoll_sys::EPOLLIN as u32,
             u64: xsk_fd as u64,
         };
         // SAFETY: `epoll_fd` and `xsk_fd` are valid open file descriptors. `ev_xsk` is a stack-local epoll_event.
-        let rc = unsafe { libc::epoll_ctl(epoll_fd, libc::EPOLL_CTL_ADD, xsk_fd, &raw mut ev_xsk) };
+        let rc = unsafe {
+            crate::epoll_sys::epoll_ctl(
+                epoll_fd,
+                crate::epoll_sys::EPOLL_CTL_ADD,
+                xsk_fd,
+                &raw mut ev_xsk,
+            )
+        };
         if rc < 0 {
             // SAFETY: `epoll_fd` is a valid fd we just created.
             unsafe { libc::close(epoll_fd) };
@@ -1165,7 +1217,7 @@ pub fn run_poll<D: Dispatch>(
 
     let start = Instant::now();
     // Stack-allocated event buffer: 8 events per wait is ample for udp_fd, tun_fd, and xsk_fd.
-    let mut events = [libc::epoll_event { events: 0, u64: 0 }; 8];
+    let mut events = [crate::epoll_sys::EpollEvent { events: 0, u64: 0 }; 8];
 
     // Reusable batch buffers (one allocation for the loop's lifetime).
     let mut rx_bufs = Box::new([[0u8; MAX_WIRE_DATAGRAM]; MAX_DATAGRAM_BATCH]);
@@ -1208,7 +1260,7 @@ pub fn run_poll<D: Dispatch>(
         // A timeout of 10 ms (or clamped to soonest scheduled micro-jitter delay)
         // ensures `tick` fires on cadence and jittered egress drains promptly.
         let nfds = unsafe {
-            libc::epoll_wait(
+            crate::epoll_sys::epoll_wait(
                 epoll_fd,
                 events.as_mut_ptr(),
                 libc::c_int::try_from(events.len()).expect("event array len fits c_int"),
@@ -1498,13 +1550,13 @@ mod tests {
     /// socket `a`.
     #[test]
     fn drain_udp_forwards_dispatch_out_udp_to_peer() {
-        // Two connected loopback sockets: a ↔ b.
+        // Two loopback sockets: a sends to b; b, like yipd's own, is not
+        // connected (the BSDs refuse an address on a connected socket).
         let a = UdpSocket::bind("127.0.0.1:0").unwrap();
         let b = UdpSocket::bind("127.0.0.1:0").unwrap();
         b.set_read_timeout(Some(std::time::Duration::from_secs(5)))
             .unwrap();
         a.connect(b.local_addr().unwrap()).unwrap();
-        b.connect(a.local_addr().unwrap()).unwrap();
 
         // `b` must be non-blocking so drain_udp can drain it.
         set_nonblocking(b.as_raw_fd()).unwrap();
@@ -1819,12 +1871,26 @@ mod tests {
             &mut crate::tun_offload::Coalescer::new(false),
         )
         .unwrap();
-        assert_eq!(d.udp, MAX_UDP_BATCHES_PER_WAKE * MAX_DATAGRAM_BATCH);
+        // Linux loops a datagram back within the send, so the replies are
+        // there to read at once. FreeBSD queues loopback for a netisr thread,
+        // so the next read may find none yet: there the bound is what counts.
+        if cfg!(target_os = "linux") {
+            assert_eq!(d.udp, MAX_UDP_BATCHES_PER_WAKE * MAX_DATAGRAM_BATCH);
+        } else {
+            assert!(
+                (MAX_DATAGRAM_BATCH..=MAX_UDP_BATCHES_PER_WAKE * MAX_DATAGRAM_BATCH)
+                    .contains(&d.udp),
+                "{}",
+                d.udp
+            );
+        }
     }
 
     /// A run whose segments exceed the path MTU is refused by the kernel as a GSO
     /// send. It must go out as plain datagrams (which IP fragments) instead of
     /// failing the driver, and GSO must stay on for other runs.
+    // Pins a path MTU with `IPV6_MTU`, which is Linux-only.
+    #[cfg(target_os = "linux")]
     #[test]
     fn flush_tx_sends_segments_larger_than_the_mtu_without_gso() {
         use std::net::UdpSocket;
@@ -2202,8 +2268,26 @@ mod tests {
         }
     }
 
+    /// Off Linux an unreachable destination costs one datagram, not the loop.
+    #[test]
+    fn an_unreachable_destination_loses_one_datagram_off_linux_only() {
+        for raw in [
+            libc::EHOSTDOWN,
+            libc::EHOSTUNREACH,
+            libc::ENETUNREACH,
+            libc::ENETDOWN,
+        ] {
+            assert!(is_unreachable_drop(raw, false), "{raw}");
+            assert!(!is_unreachable_drop(raw, true), "{raw} on Linux");
+        }
+        for raw in [libc::EBADF, libc::EINVAL, libc::EACCES, 0] {
+            assert!(!is_unreachable_drop(raw, false), "{raw}");
+        }
+    }
+
     /// DF-clear datagrams, flagged or to a held destination, go first and
-    /// one by one; the rest keep their order and batching.
+    /// one by one; the rest keep their order and batching. Every system:
+    /// handshakes go out this way (#415 found them dropped on the BSDs).
     #[test]
     fn flush_tx_sends_df_clear_datagrams_first() {
         let _serial = crate::local_mtu::DF_CLEAR_TEST_LOCK
@@ -2216,7 +2300,9 @@ mod tests {
         held.set_read_timeout(Some(std::time::Duration::from_secs(2)))
             .unwrap();
         let sock = UdpSocket::bind("127.0.0.1:0").unwrap();
-        crate::set_no_fragment(&sock).unwrap();
+        // OpenBSD has no IPv4 DF option: the sends are plain there.
+        let df = crate::set_no_fragment(&sock).is_ok();
+        assert_eq!(df, !cfg!(target_os = "openbsd"));
         let dg = |b: u8, dst, df_clear| EgressDatagram {
             fate: u16::from(b),
             dst,
@@ -2237,7 +2323,7 @@ mod tests {
                 })
                 .collect();
             assert_eq!(got, [3, 1, 2], "gso {gso_on}");
-            assert!(crate::is_no_fragment(&sock).unwrap());
+            assert_eq!(crate::is_no_fragment(&sock).unwrap(), df);
         }
         // A held destination: everything to it goes DF-clear, first.
         let held_to = held.local_addr().unwrap();

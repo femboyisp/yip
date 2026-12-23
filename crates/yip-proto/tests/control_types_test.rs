@@ -199,6 +199,7 @@ fn test_all_existing_control_response_variants_round_trip() {
                 last_answer_ms_ago: Some(1_500),
             }],
             netmap_key: Some("ab".repeat(32)),
+            exit_routes: Vec::new(),
         },
         ControlResponse::ListPeers {
             ok: true,

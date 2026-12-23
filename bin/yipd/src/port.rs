@@ -23,16 +23,40 @@ fn warn_fallback(kind: &str, addr: SocketAddr) {
 /// socket it cannot be set on still works, with the old behaviour.
 fn no_fragment(sock: &UdpSocket) {
     if let Err(e) = yip_io::set_no_fragment(sock) {
-        eprintln!("yipd: cannot turn off IP fragmentation on the UDP socket ({e}); path MTU probes may pass by being fragmented");
+        if cfg!(target_os = "linux") {
+            eprintln!("yipd: cannot turn off IP fragmentation on the UDP socket ({e}); path MTU probes may pass by being fragmented");
+        } else {
+            eprintln!("yipd: cannot turn off IP fragmentation on the UDP socket ({e})");
+        }
     }
 }
 
+/// Bind a UDP socket to `addr`. On FreeBSD a wildcard IPv6 address
+/// (`listen=[::]`) is dual-stack, as on Linux: FreeBSD makes IPv6 sockets
+/// IPv6-only by default (`net.inet6.ip6.v6only`), so `IPV6_V6ONLY` is
+/// cleared before the bind. OpenBSD cannot clear it: there `[::]` takes
+/// IPv6 only (docs).
+fn bind_one(addr: SocketAddr) -> io::Result<UdpSocket> {
+    #[cfg(target_os = "freebsd")]
+    if addr.is_ipv6() && addr.ip().is_unspecified() {
+        let sock = socket2::Socket::new(
+            socket2::Domain::IPV6,
+            socket2::Type::DGRAM,
+            Some(socket2::Protocol::UDP),
+        )?;
+        sock.set_only_v6(false)?;
+        sock.bind(&addr.into())?;
+        return Ok(sock.into());
+    }
+    UdpSocket::bind(addr)
+}
+
 pub(crate) fn bind_udp(addr: SocketAddr, port_auto: bool) -> io::Result<UdpSocket> {
-    let sock = match UdpSocket::bind(addr) {
+    let sock = match bind_one(addr) {
         Ok(s) => s,
         Err(e) if port_auto && e.kind() == io::ErrorKind::PermissionDenied => {
             warn_fallback("udp", addr);
-            UdpSocket::bind(fallback_addr(addr))?
+            bind_one(fallback_addr(addr))?
         }
         Err(e) => return Err(e),
     };
@@ -131,21 +155,49 @@ pub(crate) fn bind_udp_egress_pool(
     Ok(sockets)
 }
 
-#[cfg(all(test, target_os = "linux"))]
+/// FreeBSD: `listen=[::]` takes IPv4 too.
+#[cfg(all(test, target_os = "freebsd"))]
+mod dual_stack_tests {
+    use super::*;
+
+    #[test]
+    fn a_wildcard_ipv6_socket_is_dual_stack() {
+        let Ok(sock) = bind_udp(SocketAddr::from(([0u16; 8], 0)), false) else {
+            return; // no IPv6 here
+        };
+        assert!(!socket2::SockRef::from(&sock).only_v6().unwrap());
+        let port = sock.local_addr().unwrap().port();
+        let tx = UdpSocket::bind("127.0.0.1:0").unwrap();
+        tx.send_to(b"v4", ("127.0.0.1", port)).unwrap();
+        sock.set_read_timeout(Some(std::time::Duration::from_secs(2)))
+            .unwrap();
+        let mut buf = [0u8; 4];
+        assert_eq!(sock.recv(&mut buf).unwrap(), 2);
+    }
+}
+
+#[cfg(test)]
 mod no_fragment_tests {
     use super::*;
 
-    /// The daemon's data sockets do not fragment (#536).
+    /// The daemon's data sockets do not fragment (#536), where the system
+    /// can say so: OpenBSD has no IPv4 option, and says false (yipd then
+    /// pins its symbol size).
     #[test]
     fn data_sockets_do_not_fragment() {
+        let want = !cfg!(target_os = "openbsd");
         let lo = SocketAddr::from(([127, 0, 0, 1], 0));
-        assert!(yip_io::is_no_fragment(&bind_udp(lo, false).unwrap()).unwrap());
+        assert_eq!(
+            yip_io::is_no_fragment(&bind_udp(lo, false).unwrap()).unwrap(),
+            want
+        );
         for s in bind_udp_reuseport(lo, false, 2).unwrap() {
-            assert!(yip_io::is_no_fragment(&s).unwrap());
+            assert_eq!(yip_io::is_no_fragment(&s).unwrap(), want);
         }
         for s in bind_udp_egress_pool(lo, 1).unwrap() {
-            assert!(yip_io::is_no_fragment(&s).unwrap());
+            assert_eq!(yip_io::is_no_fragment(&s).unwrap(), want);
         }
+        #[cfg(target_os = "linux")]
         if let Ok(v6) = bind_udp(SocketAddr::from(([0u16; 8], 0)), false) {
             assert!(yip_io::is_no_fragment(&v6).unwrap());
         }
@@ -263,6 +315,9 @@ mod tests {
         }
     }
 
+    // Spreading datagrams over a SO_REUSEPORT group is Linux's (FreeBSD
+    // needs SO_REUSEPORT_LB); the BSDs run one shard, one socket.
+    #[cfg(target_os = "linux")]
     #[test]
     fn bind_udp_reuseport_sockets_send_and_receive_independently() {
         let addr = SocketAddr::new(Ipv4Addr::LOCALHOST.into(), 0);

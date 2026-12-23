@@ -1,0 +1,159 @@
+name: BSD
+# FreeBSD and OpenBSD (#415): build, clippy and tests in a real VM of each,
+# then a two-node tunnel smoke test (scripts/bsd-smoke.sh): two yipd in
+# separate network stacks on one host, and a ping through the tunnel. The
+# smoke test runs even when the unit tests fail. FreeBSD also runs the rc.d
+# script (scripts/bsd-rc.sh).
+on:
+  push:
+    branches: [main]
+    paths-ignore:
+      - '**.md'
+      - 'docs/**'
+      - 'assets/**'
+  pull_request:
+    paths-ignore:
+      - '**.md'
+      - 'docs/**'
+      - 'assets/**'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: bsd-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  freebsd:
+    name: FreeBSD
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build, test and smoke-test in a FreeBSD VM
+        uses: vmactions/freebsd-vm@v1
+        with:
+          usesh: true
+          mem: 12288
+          cpu: 4
+          envs: 'CARGO_TERM_COLOR RUSTUP_TOOLCHAIN CARGO_PROFILE_DEV_DEBUG CARGO_PROFILE_TEST_DEBUG'
+          prepare: |
+            pkg install -y curl git cmake gmake perl5 llvm
+            curl -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain none
+          run: |
+            set -e
+            . "$HOME/.cargo/env"
+            rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal --component clippy
+            LIBCLANG_PATH=$(dirname "$(find /usr/local/llvm* -name 'libclang.so*' | head -1)")
+            export LIBCLANG_PATH
+            freebsd-version
+            # The pipeline tests burst thousands of datagrams over loopback,
+            # which Linux carries whole. FreeBSD queues loopback packets for
+            # netisr (256 by default, then drops) and caps socket buffers at
+            # about 89% of kern.ipc.maxsockbuf (the rest is mbuf overhead):
+            # raise both, as a busy yipd host should (docs). The tests ask
+            # for 16 MiB buffers, which needs maxsockbuf above 18 MiB.
+            sysctl kern.ipc.maxsockbuf=67108864 net.inet.ip.intr_queue_maxlen=4096
+            cargo build -p yipd --locked
+            # Every check runs even when one before it fails (the tunnel
+            # smoke test above all); the job fails if any did.
+            # A hung test fails the step within 40 minutes, not at the
+            # job timeout (libtest names a test running over 60 s).
+            limited() {
+              "$@" & pid=$!
+              ( sleep 2400; echo "::error::still running after 40 min, stopped: $*"; pkill -P "$pid"; kill "$pid" ) & dog=$!
+              wait "$pid"; st=$?
+              kill "$dog" 2>/dev/null
+              return $st
+            }
+            rc=0
+            limited cargo test --workspace --locked --no-fail-fast || {
+              netstat -Q | grep -E 'Name|ip ' || true
+              netstat -s -p udp | grep -iE 'full socket|dropped' || true
+              echo "::error::cargo test failed"; rc=1
+            }
+            sh scripts/bsd-smoke.sh target/debug/yipd || { echo "::error::smoke test failed"; rc=1; }
+            sh scripts/bsd-rc.sh target/debug/yipd || { echo "::error::rc.d test failed"; rc=1; }
+            cargo clippy --workspace --all-targets --locked -- -D warnings || { echo "::error::clippy failed"; rc=1; }
+            exit $rc
+    env:
+      CARGO_TERM_COLOR: always
+      # The toolchain rust-toolchain.toml pins, without its Linux targets.
+      RUSTUP_TOOLCHAIN: '1.100'
+      CARGO_PROFILE_DEV_DEBUG: '0'
+      CARGO_PROFILE_TEST_DEBUG: '0'
+
+  openbsd:
+    name: OpenBSD
+    runs-on: ubuntu-24.04
+    timeout-minutes: 150
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build, test and smoke-test in an OpenBSD VM
+        uses: vmactions/openbsd-vm@v1
+        with:
+          usesh: true
+          mem: 12288
+          cpu: 4
+          envs: 'CARGO_TERM_COLOR CARGO_PROFILE_DEV_DEBUG CARGO_PROFILE_TEST_DEBUG'
+          prepare: |
+            pkg_add -I rust cmake gmake git
+            # Several llvm versions are packaged: take the newest.
+            pkg_add -I "$(pkg_info -Q llvm | grep -E '^llvm-[0-9]' | sort -V | tail -1)"
+            # Only /dev/tun0-3 exist by default; the tests use tun90, 91, 97.
+            cd /dev && sh MAKEDEV tun90 tun91 tun97
+          run: |
+            set -e
+            uname -a
+            rustc --version
+            LIBCLANG_PATH=$(dirname "$(find /usr/local/lib /usr/local/llvm* -name 'libclang.so*' 2>/dev/null | head -1)")
+            export LIBCLANG_PATH
+            # OpenBSD has no rustup: the packaged toolchain builds, and its
+            # lints differ from the pinned one's, so clippy for OpenBSD runs
+            # from Linux (the openbsd-clippy job).
+            cargo build --workspace --all-targets --locked
+            # The smoke test runs even when the tests fail; the job fails if
+            # either did.
+            # A hung test fails the step within 40 minutes, not at the
+            # job timeout (libtest names a test running over 60 s).
+            limited() {
+              "$@" & pid=$!
+              ( sleep 2400; echo "::error::still running after 40 min, stopped: $*"; pkill -P "$pid"; kill "$pid" ) & dog=$!
+              wait "$pid"; st=$?
+              kill "$dog" 2>/dev/null
+              return $st
+            }
+            rc=0
+            limited cargo test --workspace --locked --no-fail-fast || { echo "::error::cargo test failed"; rc=1; }
+            sh scripts/bsd-smoke.sh target/debug/yipd || { echo "::error::smoke test failed"; rc=1; }
+            exit $rc
+    env:
+      CARGO_TERM_COLOR: always
+      CARGO_PROFILE_DEV_DEBUG: '0'
+      CARGO_PROFILE_TEST_DEBUG: '0'
+
+  # OpenBSD is a tier-3 target: clippy for it from Linux, with nightly
+  # building std (-Zbuild-std). Nightly's
+  # `missing_const_for_thread_local` fires on initialisers that are
+  # already `const`, so it is not denied here.
+  openbsd-clippy:
+    name: OpenBSD clippy (cross)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install nightly with rust-src and clippy
+        run: |
+          rustup toolchain install nightly --profile minimal --component rust-src,clippy
+          sudo apt-get update && sudo apt-get install -y cmake clang libclang-dev
+      - name: Clippy for x86_64-unknown-openbsd
+        # bindgen (boring-sys) parses the host's glibc headers for the
+        # OpenBSD target, which does not search Ubuntu's multiarch dir.
+        env:
+          BINDGEN_EXTRA_CLANG_ARGS_x86_64_unknown_openbsd: -I/usr/include/x86_64-linux-gnu
+        run: >
+          cargo +nightly clippy -Zbuild-std --locked --target x86_64-unknown-openbsd
+          -p yip-io -p yip-device -p yipd --all-targets --
+          -D warnings -A clippy::missing_const_for_thread_local

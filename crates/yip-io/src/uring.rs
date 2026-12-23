@@ -178,7 +178,11 @@ impl GsoSendContext {
         self.msg.msg_iovlen = 1;
         self.msg.msg_flags = 0;
         self.set_destination(dst);
-        self.control.attach(&mut self.msg, segment_size);
+        self.control.attach(
+            &mut self.msg,
+            (libc::SOL_UDP, libc::UDP_SEGMENT),
+            segment_size,
+        );
     }
 }
 

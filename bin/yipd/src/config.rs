@@ -13,6 +13,25 @@
 use std::io;
 use std::net::{IpAddr, SocketAddr};
 
+/// Whether the TUN device can have a queue per worker shard (Linux's
+/// `IFF_MULTI_QUEUE`). FreeBSD and OpenBSD tun devices have one, so they
+/// run one shard.
+const MULTI_QUEUE_TUN: bool = cfg!(target_os = "linux");
+
+/// A configured shard count above 1 needs a multi-queue TUN device.
+fn check_shards(shards: Option<usize>, multi_queue: bool) -> io::Result<()> {
+    match shards {
+        Some(n) if n > 1 && !multi_queue => Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!(
+                "shards = {n}: worker shards need a multi-queue TUN device, which only \
+                 Linux has; use shards = 1"
+            ),
+        )),
+        _ => Ok(()),
+    }
+}
+
 use crate::mode::TunnelMode;
 use yip_membership::{Cert, RootSet};
 
@@ -2027,8 +2046,9 @@ impl Config {
             None
         };
 
+        check_shards(shards, MULTI_QUEUE_TUN)?;
         let resolved_shards = shards.unwrap_or_else(|| {
-            if peers.len() > 1 || cert.is_some() {
+            if MULTI_QUEUE_TUN && (peers.len() > 1 || cert.is_some()) {
                 std::thread::available_parallelism()
                     .map(|p| p.get().min(8))
                     .unwrap_or(1)
@@ -2147,6 +2167,31 @@ mod tests {
         assert_eq!(Config::parse(&set).unwrap().shard_cpu_offset, 6);
         assert!(Config::parse(&format!("{base}shard_cpu_offset=-1\n")).is_err());
     }
+
+    /// Worker shards need a TUN queue each: Linux takes any count; FreeBSD
+    /// and OpenBSD refuse more than one, and never pick more by default.
+    #[test]
+    fn shards_need_a_multi_queue_tun() {
+        let base = BASE_CFG;
+        assert_eq!(
+            Config::parse(&format!("{base}shards=1\n")).unwrap().shards,
+            1
+        );
+        let four = Config::parse(&format!("{base}shards=4\n"));
+        if MULTI_QUEUE_TUN {
+            assert_eq!(four.unwrap().shards, 4);
+        } else {
+            let e = four.unwrap_err().to_string();
+            assert!(e.contains("multi-queue"), "{e}");
+        }
+        assert_eq!(MULTI_QUEUE_TUN, cfg!(target_os = "linux"));
+        // The rule itself, for both kinds of TUN.
+        assert!(check_shards(None, false).is_ok());
+        assert!(check_shards(Some(1), false).is_ok());
+        assert!(check_shards(Some(2), false).is_err());
+        assert!(check_shards(Some(2), true).is_ok());
+        assert!(check_shards(Some(64), true).is_ok());
+    }
     use crate::mode::TunnelMode;
 
     #[test]
@@ -2261,13 +2306,17 @@ mod tests {
                     peer_public=00000000000000000000000000000000000000000000000000000000000000bb\n\
                     peer_endpoint=10.0.0.2:443\n";
 
-        let text_shards = format!("{base}shards=4\n");
-        let c = Config::parse(&text_shards).unwrap();
-        assert_eq!(c.shards, 4);
+        // More than one shard needs a multi-queue TUN (Linux only; see
+        // `shards_need_a_multi_queue_tun`).
+        if MULTI_QUEUE_TUN {
+            let text_shards = format!("{base}shards=4\n");
+            let c = Config::parse(&text_shards).unwrap();
+            assert_eq!(c.shards, 4);
 
-        let text_threads = format!("{base}threads=8\n");
-        let c2 = Config::parse(&text_threads).unwrap();
-        assert_eq!(c2.shards, 8);
+            let text_threads = format!("{base}threads=8\n");
+            let c2 = Config::parse(&text_threads).unwrap();
+            assert_eq!(c2.shards, 8);
+        }
 
         let text_zero = format!("{base}shards=0\n");
         assert!(Config::parse(&text_zero).is_err());
@@ -2298,9 +2347,14 @@ mod tests {
 
         let c_multi = Config::parse(&format!("{base}crypto_workers=2\n{peer1}{peer2}")).unwrap();
         assert_eq!(c_multi.peers.len(), 2);
-        let expected_auto = std::thread::available_parallelism()
-            .map(|p| p.get().min(8))
-            .unwrap_or(1);
+        // One shard where the TUN device has one queue (the BSDs).
+        let expected_auto = if MULTI_QUEUE_TUN {
+            std::thread::available_parallelism()
+                .map(|p| p.get().min(8))
+                .unwrap_or(1)
+        } else {
+            1
+        };
         assert_eq!(c_multi.shards, expected_auto);
         if c_multi.shards > 1 {
             assert_eq!(c_multi.crypto_workers, 0);

@@ -15,7 +15,7 @@ use std::net::IpAddr;
 pub fn local_interface_addrs() -> io::Result<Vec<IpAddr>> {
     #[cfg(unix)]
     {
-        getifaddrs_ips()
+        getifaddrs_ips(None)
     }
     #[cfg(not(unix))]
     {
@@ -26,8 +26,30 @@ pub fn local_interface_addrs() -> io::Result<Vec<IpAddr>> {
     }
 }
 
+/// The IPv4 and IPv6 addresses on interface `name`, in the order the system
+/// lists them (scope ids dropped); empty if it has none or does not exist.
+///
+/// # Errors
+///
+/// The error from `getifaddrs`, or [`io::ErrorKind::Unsupported`] off Unix.
+pub fn interface_addrs(name: &str) -> io::Result<Vec<IpAddr>> {
+    #[cfg(unix)]
+    {
+        getifaddrs_ips(Some(name))
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = name;
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "listing interface addresses is only supported on Unix",
+        ))
+    }
+}
+
+/// Every address `getifaddrs` lists, or those of interface `only`.
 #[cfg(unix)]
-fn getifaddrs_ips() -> io::Result<Vec<IpAddr>> {
+fn getifaddrs_ips(only: Option<&str>) -> io::Result<Vec<IpAddr>> {
     let mut head: *mut libc::ifaddrs = std::ptr::null_mut();
     // SAFETY: `head` is a valid out-pointer; on success it holds a list
     // that is freed below.
@@ -48,6 +70,15 @@ fn getifaddrs_ips() -> io::Result<Vec<IpAddr>> {
         // until after the loop; the reference does not outlive this pass.
         let ifa = unsafe { &*cur };
         cur = ifa.ifa_next;
+        if let Some(name) = only {
+            // SAFETY: a node's `ifa_name` is null or a NUL-terminated string
+            // in the list, which outlives this pass.
+            let this = (!ifa.ifa_name.is_null())
+                .then(|| unsafe { std::ffi::CStr::from_ptr(ifa.ifa_name) });
+            if this.is_none_or(|n| n.to_bytes() != name.as_bytes()) {
+                continue;
+            }
+        }
         if let Some(ip) = sockaddr_ip(ifa.ifa_addr) {
             out.push(ip);
         }
@@ -99,6 +130,30 @@ pub(crate) fn sockaddr_ip(sa: *const libc::sockaddr) -> Option<IpAddr> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn one_interface_lists_only_its_own() {
+        let lo = if cfg!(target_os = "linux") {
+            "lo"
+        } else {
+            "lo0"
+        };
+        let addrs = interface_addrs(lo).unwrap();
+        assert!(addrs.contains(&IpAddr::from([127, 0, 0, 1])), "{addrs:?}");
+        // Loopback, and the BSDs' `fe80::1` on `lo0`: nothing of another
+        // interface.
+        let own = |a: &IpAddr| {
+            a.is_loopback() || matches!(a, IpAddr::V6(v6) if v6.segments()[0] == 0xfe80)
+        };
+        assert!(addrs.iter().all(own), "{addrs:?}");
+        assert!(interface_addrs("yip-no-such-if").unwrap().is_empty());
+    }
+
+    #[test]
+    fn the_list_has_loopback() {
+        let addrs = local_interface_addrs().unwrap();
+        assert!(addrs.contains(&IpAddr::from([127, 0, 0, 1])), "{addrs:?}");
+    }
 
     #[cfg(target_os = "linux")]
     #[test]

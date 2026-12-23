@@ -739,8 +739,13 @@ mod tests {
             Some(socket2::Protocol::UDP),
         )
         .unwrap();
-        s.set_recv_buffer_size(16 << 20).unwrap();
-        s.set_send_buffer_size(16 << 20).unwrap();
+        // FreeBSD caps socket buffers at kern.ipc.maxsockbuf (2 MiB).
+        s.set_recv_buffer_size(16 << 20)
+            .or_else(|_| s.set_recv_buffer_size(1 << 20))
+            .unwrap();
+        s.set_send_buffer_size(16 << 20)
+            .or_else(|_| s.set_send_buffer_size(1 << 20))
+            .unwrap();
         s.bind(&SocketAddr::from(([127, 0, 0, 1], 0)).into())
             .unwrap();
         s.set_nonblocking(true).unwrap();
@@ -749,13 +754,24 @@ mod tests {
 
     /// A packet-preserving socket pair standing in for the TUN device: the
     /// pipeline reads and writes one end, the test the other.
+    ///
+    /// `SOCK_SEQPACKET` on Linux. Elsewhere `SOCK_DGRAM`: FreeBSD 15's
+    /// `SOCK_SEQPACKET` marks a record end only for a send with `MSG_EOR`,
+    /// which `write(2)` never passes, and splits a non-blocking write when
+    /// the peer is nearly full, so packets would run together. A full
+    /// datagram pair says `ENOBUFS` there, which the TUN writer and
+    /// [`Rig::try_send_tun`] take as "full", as for a real tun.
     fn seqpacket_pair() -> (OwnedFd, OwnedFd) {
+        #[cfg(target_os = "linux")]
+        const TUN_STAND_IN: libc::c_int = libc::SOCK_SEQPACKET;
+        #[cfg(not(target_os = "linux"))]
+        const TUN_STAND_IN: libc::c_int = libc::SOCK_DGRAM;
         let mut fds = [0 as libc::c_int; 2];
         // SAFETY: `fds` is a valid 2-element array for socketpair to fill.
         let r = unsafe {
             libc::socketpair(
                 libc::AF_UNIX,
-                libc::SOCK_SEQPACKET | libc::SOCK_NONBLOCK | libc::SOCK_CLOEXEC,
+                TUN_STAND_IN | libc::SOCK_NONBLOCK | libc::SOCK_CLOEXEC,
                 0,
                 fds.as_mut_ptr(),
             )
@@ -820,7 +836,10 @@ mod tests {
                 return true;
             }
             let e = io::Error::last_os_error();
-            assert_eq!(e.kind(), io::ErrorKind::WouldBlock, "tun write: {e}");
+            assert!(
+                e.kind() == io::ErrorKind::WouldBlock || e.raw_os_error() == Some(libc::ENOBUFS),
+                "tun write: {e}"
+            );
             false
         }
 

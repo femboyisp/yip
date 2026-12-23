@@ -521,8 +521,7 @@ pub fn spawn_udp_writer(
 /// Other errors drop the frame, as `poll`'s TUN write does. `false` once stopped.
 fn write_frame(tun_fd: RawFd, mut frame: &[u8], stop: &Stop) -> io::Result<bool> {
     loop {
-        // SAFETY: `frame` is a live slice; `tun_fd` is an open fd.
-        let rc = unsafe { libc::write(tun_fd, frame.as_ptr().cast(), frame.len()) };
+        let rc = crate::tun_fd::write(tun_fd, frame);
         if rc >= 0 {
             // A TUN write is all or nothing; a short write (a pipe standing in
             // for TUN) continues with the rest.
@@ -541,6 +540,16 @@ fn write_frame(tun_fd: RawFd, mut frame: &[u8], stop: &Stop) -> io::Result<bool>
                     return Ok(false);
                 }
                 poll_fd(tun_fd, libc::POLLOUT, 1)?;
+            }
+            // The BSDs say a full queue (a tun's netisr queue, a datagram
+            // socket's buffer) with ENOBUFS, and poll reports it writable
+            // regardless: wait a moment and retry, as for EAGAIN.
+            #[cfg(not(target_os = "linux"))]
+            Some(libc::ENOBUFS) => {
+                if stop.stopped() {
+                    return Ok(false);
+                }
+                std::thread::sleep(std::time::Duration::from_micros(200));
             }
             _ => {
                 eprintln!("pipeline: tun write error: {e}");
@@ -745,7 +754,10 @@ mod tests {
             Some(socket2::Protocol::UDP),
         )
         .unwrap();
-        s.set_recv_buffer_size(16 << 20).unwrap();
+        // FreeBSD caps socket buffers at kern.ipc.maxsockbuf (2 MiB).
+        s.set_recv_buffer_size(16 << 20)
+            .or_else(|_| s.set_recv_buffer_size(1 << 20))
+            .unwrap();
         s.bind(&SocketAddr::from(([127, 0, 0, 1], 0)).into())
             .unwrap();
         s.set_nonblocking(true).unwrap();

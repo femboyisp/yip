@@ -2352,6 +2352,7 @@ mod tests {
         assert!(run_sharded(quic_config, 2).is_err());
     }
 
+    #[cfg(target_os = "linux")]
     fn have_root() -> bool {
         std::process::Command::new("id")
             .arg("-u")
@@ -2362,6 +2363,8 @@ mod tests {
             .unwrap_or(false)
     }
 
+    // Two shards need a multi-queue TUN, which only Linux has.
+    #[cfg(target_os = "linux")]
     #[test]
     fn test_run_sharded_smoke_launch() {
         if !have_root() {

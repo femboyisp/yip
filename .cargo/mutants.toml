@@ -274,7 +274,26 @@
 # 43. `replace <impl Drop for ControlCodec>::drop with ()`
 #     (bin/yipd/src/control_codec.rs). Same as 42: the drop zeroizes key
 #     bytes in memory released right after, which no safe code can read.
+# Code built only on FreeBSD or OpenBSD (#415). Mutation testing runs on
+# Linux, where these files are not compiled, so every mutant in them would
+# build and pass unexamined; the BSD VM jobs (.github/workflows/bsd.yml) run
+# their tests. The rules they apply that can be tested anywhere
+# (`cred_from_xucred`, `openbsd_groups`, `netcfg`) stay in Linux-built code.
+exclude_globs = [
+    "crates/yip-io/src/not_linux.rs",
+    "crates/yip-io/src/peercred_bsd.rs",
+    "crates/yip-io/src/epoll_kqueue.rs",
+    "crates/yip-io/src/pipeline/waker_pipe.rs",
+    "crates/yip-io/src/af_xdp_unsupported.rs",
+    "crates/yip-io/src/bpf_unsupported.rs",
+    "crates/yip-device/src/bsd.rs",
+]
+
 exclude_re = [
+    # The eventfd flags are disjoint bits (`|` and `^` agree), and eventfd
+    # never returns fd 0 here (stdin is open), so `< 0`, `<= 0` and `== 0`
+    # agree on every fd it returns (#415 moved this out of Waker::new).
+    "crates/yip-io/src/pipeline/waker\\.rs:.*replace (\\| with \\^|< with (==|<=)) in wake_fds",
     "replace <impl Drop for ChaCha20Poly1305Cipher>::drop with \\(\\)",
     "replace <impl Drop for ControlCodec>::drop with \\(\\)",
     "crates/yip-io/src/clock\\.rs:.*replace suspended_ms -> u64 with 0",
@@ -372,7 +391,7 @@ exclude_re = [
     "crates/yip-io/src/pipeline/run\\.rs:.*replace == with != in TunOut::try_put",
     # 51. Best-effort `Command::new("ip")` kernel address/route helpers in tunnel.rs:
     #     unobservable in unprivileged unit tests (covered by privileged netns tests).
-    "bin/yipd/src/tunnel\\.rs:.*(in |replace )(assign_mesh_address_from_config|assign_mesh_address|assign_mesh_ipv4|install_peer_routes|install_peer_routes_if_shard0)",
+    "bin/yipd/src/tunnel\\.rs:.*(in |replace )(assign_mesh_address_from_config|assign_mesh_address|assign_mesh_ipv4|install_peer_routes|install_peer_routes_if_shard0|route_over)",
     # 52. yip-ctrl client (#370):
     #     - `<impl Write for CtrlConn>::flush -> Ok(())`: equivalent. A plain
     #       TcpStream's flush is a no-op, and rustls' StreamOwned::write already

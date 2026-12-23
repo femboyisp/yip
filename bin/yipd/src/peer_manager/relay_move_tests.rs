@@ -233,6 +233,7 @@ impl Ctrl {
     }
 
     fn block<F: std::future::Future>(&self, f: F) -> F::Output {
+        phase("a controller store call");
         self.rt.block_on(f)
     }
 
@@ -240,10 +241,15 @@ impl Ctrl {
         self.key.verifying_key().to_bytes()
     }
 
-    /// `GET path` with a bearer token; the status and body.
+    /// `GET path` with a bearer token; the status and body. Every socket
+    /// step has a time limit, so a stuck controller fails the test.
     fn get(&self, path: &str, token: &str) -> (u16, Vec<u8>) {
-        let mut s = std::net::TcpStream::connect(self.addr).unwrap();
+        phase(&format!("GET {path}: connect"));
+        let mut s =
+            std::net::TcpStream::connect_timeout(&self.addr, Duration::from_secs(10)).unwrap();
         s.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+        s.set_write_timeout(Some(Duration::from_secs(10))).unwrap();
+        phase(&format!("GET {path}: request and response"));
         write!(
             s,
             "GET {path} HTTP/1.1\r\nHost: {}\r\nAuthorization: Bearer {token}\r\n\
@@ -431,6 +437,7 @@ impl SimRelay {
         let m = verify_manifest(&signed, &ctrl.pubkey(), self.id, have, asked)
             .expect("the controller's manifest verifies");
         assert!(!m.more, "a handful of networks fits one snapshot page");
+        phase(&format!("{}: apply_manifest", self.id));
         let applied = apply_manifest(&self.dir, m).unwrap();
         let listed: Option<HashSet<[u8; 16]>> = m.full_snapshot.then(|| {
             m.upserts
@@ -441,6 +448,7 @@ impl SimRelay {
                 })
                 .collect()
         });
+        phase(&format!("{}: PullState::apply", self.id));
         self.state
             .apply(&mut self.server, &applied, listed.as_ref());
         let tag = manifest_tag(m);
@@ -448,6 +456,67 @@ impl SimRelay {
             save_rev(&self.dir, self.id, m.rev, tag.as_deref()).unwrap();
         }
         self.state.set_since(m.rev, tag);
+    }
+}
+
+/// How long one of these tests may run. They take seconds on Linux; one
+/// hung for over two hours on OpenBSD (#415), and libtest has no timeout.
+const WATCHDOG: Duration = Duration::from_secs(240);
+
+/// What each test thread is doing now, for [`Watchdog`].
+static PHASES: std::sync::Mutex<Vec<(std::thread::ThreadId, String)>> =
+    std::sync::Mutex::new(Vec::new());
+
+/// Record what the calling test thread is doing.
+fn phase(what: &str) {
+    let id = std::thread::current().id();
+    let mut p = PHASES
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    match p.iter_mut().find(|(t, _)| *t == id) {
+        Some((_, w)) => what.clone_into(w),
+        None => p.push((id, what.to_owned())),
+    }
+}
+
+/// Fails a hung test within minutes, by name and with what it was doing:
+/// after [`WATCHDOG`] it prints both and aborts the test binary (a thread
+/// stuck in a blocking call cannot be unwound).
+struct Watchdog {
+    done: Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl Watchdog {
+    fn start() -> Self {
+        let done = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let test = std::thread::current();
+        let (id, name) = (test.id(), test.name().unwrap_or("?").to_owned());
+        let flag = done.clone();
+        std::thread::spawn(move || {
+            let end = std::time::Instant::now() + WATCHDOG;
+            while std::time::Instant::now() < end {
+                if flag.load(std::sync::atomic::Ordering::Relaxed) {
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(200));
+            }
+            let at = PHASES
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .iter()
+                .find(|(t, _)| *t == id)
+                .map(|(_, w)| w.clone())
+                .unwrap_or_default();
+            eprintln!("{name}: still running after {WATCHDOG:?}, at: {at}; aborting");
+            std::process::abort();
+        });
+        Self { done }
+    }
+}
+
+impl Drop for Watchdog {
+    fn drop(&mut self) {
+        self.done.store(true, std::sync::atomic::Ordering::Relaxed);
     }
 }
 
@@ -475,6 +544,8 @@ struct SimNode {
 // ── the world ──────────────────────────────────────────────────────────────
 
 struct World {
+    /// Aborts the test binary if this test outlives [`WATCHDOG`].
+    _watchdog: Watchdog,
     ctrl: Ctrl,
     mesh_id: String,
     net: [u8; 16],
@@ -495,6 +566,7 @@ impl World {
     /// `limits_b`) in different regions and ASNs, and a mesh of two nodes
     /// under CA `ca`, enrolled but offline.
     fn new(ca: &SigningKey, limits_b: Limits) -> Self {
+        let watchdog = Watchdog::start();
         let ctrl = Ctrl::start();
         let (mesh_id, net) = ctrl.add_mesh("move", ca);
         let addr_a = sa("203.0.113.1:3478");
@@ -538,6 +610,7 @@ impl World {
             });
         }
         Self {
+            _watchdog: watchdog,
             ctrl,
             mesh_id,
             net,
@@ -573,9 +646,11 @@ impl World {
     /// the one before it applied), then nodes sync.
     fn ctrl_round(&mut self) {
         self.pull_all();
+        phase("reconcile");
         let report = self
             .ctrl
-            .block(self.ctrl.store.reconcile(self.ctrl.clock.now(), timings()))
+            .rt
+            .block_on(self.ctrl.store.reconcile(self.ctrl.clock.now(), timings()))
             .unwrap();
         assert_eq!(report.failed, 0, "reconcile errors: {report:?}");
         self.pull_all();
@@ -622,6 +697,7 @@ impl World {
     /// node ticks (and pings, each second, when probing).
     fn step(&mut self) {
         self.now_ms += STEP_MS;
+        phase(&format!("step at {} ms", self.now_ms));
         let now = self.now_ms;
         let round = now.is_multiple_of(ROUND_MS);
         if round {

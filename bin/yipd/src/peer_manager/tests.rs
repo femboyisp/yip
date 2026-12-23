@@ -91,8 +91,8 @@ fn data_symbol_size_defaults_to_1200_and_is_settable() {
     assert_eq!(pm.data_symbol_size, 1350);
 }
 
-/// The `conn_tag` of a peer's Established session, or `None` if it is not
-/// (yet) Established. Used by the handshake state-machine tests below.
+// The `conn_tag` of a peer's Established session, or `None` if it is not
+// (yet) Established. Used by the handshake state-machine tests below.
 
 #[test]
 fn stale_replayed_init_is_rejected_and_endpoint_unchanged() {
@@ -5762,6 +5762,78 @@ fn a_suspended_node_keeps_its_steps_in_line() {
     assert_eq!(current_dp(&a).session().send_step(), 2);
     assert_eq!(current_dp(&b).session().send_step(), 2);
     assert_eq!(established_tag(&a, 0), tag, "no handshake needed");
+}
+
+/// What FreeBSD's suspend clock reports: always 0. `Instant` there reads
+/// `CLOCK_MONOTONIC`, and no clock pair tells suspended time apart (see
+/// `yip_io::clock`), so a suspend the monotonic clock misses goes unseen.
+fn suspend_unseen() -> u64 {
+    0
+}
+
+/// FreeBSD (#415): b is suspended for longer than the grace and its suspend
+/// clock cannot tell (it stays 0). Its key steps fall behind a's; the
+/// failed opens force a rekey, and the pair carries data again on a new
+/// epoch, as when step clocks desync for any other reason.
+#[test]
+fn a_suspend_the_clock_cannot_see_heals_with_a_rekey() {
+    let (mut a, mut b, ep_a, ep_b, _) = ratcheting_pm_pair();
+    b.suspend_clock = suspend_unseen;
+    let old = established_tag(&a, 0);
+    let interval =
+        crate::epoch::rekey_interval_for(crate::dataplane::RATCHET_MS, current_dp(&a).conn_tag());
+    let suspended = crate::dataplane::PHASE_GRACE_MS + 30_000;
+    let mut healed_at = None;
+    let mut wire: Vec<(bool, EgressDatagram)> = Vec::new();
+    // b slept for `suspended` at the start; a's clock ran on through it.
+    for tb in (1..=2 * interval / 1_000).map(|s| s * 1_000) {
+        let ta = tb + suspended;
+        assert_eq!((b.suspend_clock)(), 0, "the suspend stays unseen");
+        wire.extend(
+            a.on_tun(&dummy_tun_pkt(), ta)
+                .iter()
+                .map(|d| (true, d.clone())),
+        );
+        wire.extend(
+            b.on_tun(&dummy_tun_pkt(), tb)
+                .iter()
+                .map(|d| (false, d.clone())),
+        );
+        for _ in 0..4 {
+            for (from_a, d) in std::mem::take(&mut wire) {
+                let back = if from_a {
+                    udp_of(b.on_udp(ep_a, &d.bytes, tb))
+                } else {
+                    udp_of(a.on_udp(ep_b, &d.bytes, ta))
+                };
+                wire.extend(back.into_iter().map(|e| (!from_a, e)));
+            }
+        }
+        // The ticks carry the rekey handshake: on the wire next second.
+        if let Some(out) = a.tick(ta) {
+            wire.extend(out.iter().map(|d| (true, d.clone())));
+        }
+        if let Some(out) = b.tick(tb) {
+            wire.extend(out.iter().map(|d| (false, d.clone())));
+        }
+        let (ta_tag, tb_tag) = (established_tag(&a, 0), established_tag(&b, 0));
+        if ta_tag != old && ta_tag == tb_tag && healed_at.is_none() {
+            healed_at = Some(tb);
+        }
+    }
+    let healed_at = healed_at.expect("a rekey heals the pair");
+    assert!(
+        healed_at < interval,
+        "healed at {healed_at} ms on b's clock"
+    );
+    let tb = 2 * interval + 1_000;
+    let ta = tb + suspended;
+    let _ = a.tick(ta);
+    let _ = b.tick(tb);
+    assert!(
+        data_both_ways(&mut a, &mut b, ep_a, ep_b, ta, tb),
+        "data flows both ways on the new epoch"
+    );
 }
 
 /// An epoch that begins after a suspend counts its steps from its own start:

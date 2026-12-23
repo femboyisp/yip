@@ -77,6 +77,9 @@ fn a_controller_peer_gets_its_lease_as_a_host_route() {
 #[test]
 fn a_default_route_or_one_over_this_node_is_not_installed() {
     let mut pm = plain_pm();
+    // The exit-route rules themselves, on every system: the BSDs refuse
+    // exits after them (`the_bsds_refuse_exit_routes_and_say_so_in_status`).
+    pm.set_refuse_exits(false);
     let b = generate_keypair().public;
     pm.apply_netmap_delta(&delta(
         true,
@@ -707,6 +710,9 @@ fn a_vetted_delta_never_touches_a_static_peer_and_follows_endpoint_moves() {
 #[test]
 fn an_exit_route_pins_the_controller_once_it_is_resolved() {
     let mut pm = plain_pm();
+    // The exit-route rules themselves, on every system: the BSDs refuse
+    // exits after them (`the_bsds_refuse_exit_routes_and_say_so_in_status`).
+    pm.set_refuse_exits(false);
     pm.set_ctrl_allow_exit(true);
     let b = generate_keypair().public;
     pm.apply_netmap_delta(&delta(
@@ -747,6 +753,9 @@ fn an_exit_route_pins_the_controller_once_it_is_resolved() {
 #[test]
 fn a_roaming_exit_peer_is_re_pinned_at_its_new_address() {
     let mut pm = plain_pm();
+    // The exit-route rules themselves, on every system: the BSDs refuse
+    // exits after them (`the_bsds_refuse_exit_routes_and_say_so_in_status`).
+    pm.set_refuse_exits(false);
     pm.set_ctrl_allow_exit(true);
     pm.set_ctrl_sync(Some(offline_client(None)));
     let b = generate_keypair().public;
@@ -1319,4 +1328,58 @@ fn a_configured_host_relay_keeps_its_state_when_the_controller_names_its_address
     assert_eq!(pm.peers[0].relay_track.found, 1);
     // Not re-registered: its refresh timer was kept.
     assert!(!registered_at(&tick_out(&mut pm, 2_000)).contains(&mock_server()));
+}
+
+/// FreeBSD and OpenBSD (#415): an exit route, from the controller or from
+/// static `allowed_ips`, a `/0` or either `/1`, is refused before the route
+/// set is built (so nothing is pinned for it either), and `status` says the
+/// exit is not active. A `/2` and the rest of the config still go in. On
+/// Linux nothing is refused, as before.
+#[test]
+fn the_bsds_refuse_exit_routes_and_say_so_in_status() {
+    let exit_pm = |refuse: bool| {
+        let mut pm = plain_pm();
+        pm.set_refuse_exits(refuse);
+        pm.set_ctrl_allow_exit(true);
+        let s = generate_keypair().public;
+        let mut allowed = HashMap::new();
+        allowed.insert(s, vec![v4("128.0.0.0/1"), v4("64.0.0.0/2")]);
+        pm.set_peer_allowed_ips(allowed);
+        let b = generate_keypair().public;
+        pm.apply_netmap_delta(&delta(
+            true,
+            vec![ctrl_peer(b, Some("10.55.0.2/32"), &["0.0.0.0/0"])],
+            vec![],
+        ));
+        pm
+    };
+    let half = |a: &str| Route::v4(a.parse().unwrap(), 1);
+    let quarter = Route::v4("64.0.0.0".parse().unwrap(), 2);
+    let lease = Route::v4("10.55.0.2".parse().unwrap(), 32);
+    let pin = Route::Bypass("192.0.2.10".parse().unwrap());
+
+    let bsd = exit_pm(true);
+    let d = bsd.ctrl_desired_routes();
+    assert!(!d.contains(&half("0.0.0.0")), "{d:?}");
+    assert!(!d.contains(&half("128.0.0.0")), "{d:?}");
+    assert!(!d.contains(&pin), "no exit, no pin: {d:?}");
+    assert!(d.contains(&quarter) && d.contains(&lease), "{d:?}");
+    let status = bsd.exit_route_status();
+    assert_eq!(status.len(), 2, "{status:?}");
+    assert!(status[0].starts_with("0.0.0.0/0 "), "{status:?}");
+    assert!(status[1].starts_with("128.0.0.0/1 "), "{status:?}");
+    for line in &status {
+        assert!(
+            line.ends_with(
+                "exit is NOT active; traffic leaves by the normal route, outside the tunnel."
+            ),
+            "{line}"
+        );
+    }
+
+    let linux = exit_pm(false);
+    let d = linux.ctrl_desired_routes();
+    assert!(d.contains(&half("0.0.0.0")) && d.contains(&half("128.0.0.0")));
+    assert!(d.contains(&pin) && d.contains(&quarter), "{d:?}");
+    assert!(linux.exit_route_status().is_empty());
 }

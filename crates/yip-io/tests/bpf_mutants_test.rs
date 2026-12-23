@@ -4,6 +4,9 @@
 //! the kernel (#531). The kernel verifier's own run is the root-only
 //! `filtered_programs_pass_the_verifier` in `bpf_test.rs`.
 
+// AF_XDP and eBPF are Linux-only.
+#![cfg(target_os = "linux")]
+
 use std::collections::HashSet;
 
 use yip_io::bpf::{

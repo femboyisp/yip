@@ -118,6 +118,9 @@ impl BatchUdpSocket {
 
     /// Internal probe helper using `getsockopt(SOL_UDP, UDP_SEGMENT)`.
     fn detect_gso_support(fd: RawFd) -> bool {
+        let Ok((level, name)) = crate::udp_segment_opt() else {
+            return false;
+        };
         let mut val: libc::c_int = 0;
         let mut len = std::mem::size_of::<libc::c_int>() as libc::socklen_t;
         // SAFETY: getsockopt with SOL_UDP / UDP_SEGMENT. If supported, returns 0.
@@ -125,8 +128,8 @@ impl BatchUdpSocket {
         let ret = unsafe {
             libc::getsockopt(
                 fd,
-                libc::SOL_UDP,
-                libc::UDP_SEGMENT,
+                level,
+                name,
                 std::ptr::from_mut(&mut val).cast::<libc::c_void>(),
                 &raw mut len,
             )
@@ -142,13 +145,17 @@ impl BatchUdpSocket {
     ///
     /// Returns `Ok(true)` if configured successfully, `Ok(false)` if unsupported by the kernel.
     pub fn set_socket_gso_segment(&mut self, segment_size: u16) -> io::Result<bool> {
+        let Ok((level, name)) = crate::udp_segment_opt() else {
+            self.gso_enabled = false;
+            return Ok(false);
+        };
         let val: libc::c_int = libc::c_int::from(segment_size);
         // SAFETY: setsockopt with SOL_UDP / UDP_SEGMENT.
         let ret = unsafe {
             libc::setsockopt(
                 self.fd,
-                libc::SOL_UDP,
-                libc::UDP_SEGMENT,
+                level,
+                name,
                 std::ptr::from_ref(&val).cast::<libc::c_void>(),
                 std::mem::size_of::<libc::c_int>() as libc::socklen_t,
             )
@@ -240,7 +247,7 @@ impl BatchUdpSocket {
                 libc::recvmmsg(
                     self.fd,
                     msgs.as_mut_ptr(),
-                    u32::try_from(N).expect("N fits u32"),
+                    crate::MmsgLen::try_from(N).expect("N fits vlen"),
                     libc::MSG_DONTWAIT as crate::MsgFlags,
                     std::ptr::null_mut(),
                 )
@@ -336,7 +343,7 @@ impl BatchUdpSocket {
                 libc::sendmmsg(
                     self.fd,
                     msgs.as_mut_ptr(),
-                    u32::try_from(count).expect("count fits u32"),
+                    crate::MmsgLen::try_from(count).expect("count fits vlen"),
                     libc::MSG_NOSIGNAL as crate::MsgFlags,
                 )
             };
@@ -416,7 +423,7 @@ impl BatchUdpSocket {
                 libc::sendmmsg(
                     self.fd,
                     msgs.as_mut_ptr(),
-                    u32::try_from(count).expect("count fits u32"),
+                    crate::MmsgLen::try_from(count).expect("count fits vlen"),
                     libc::MSG_NOSIGNAL as crate::MsgFlags,
                 )
             };
@@ -661,6 +668,7 @@ impl BatchUdpSocket {
         segment_size: u16,
         dst: SocketAddr,
     ) -> io::Result<bool> {
+        let (level, kind) = crate::udp_segment_opt()?;
         let (mut storage, addr_len) = crate::addr::std_to_sockaddr(dst);
         let mut iovecs = [libc::iovec {
             iov_base: std::ptr::null_mut(),
@@ -680,7 +688,7 @@ impl BatchUdpSocket {
         msg.msg_iov = iovecs.as_mut_ptr();
         msg.msg_iovlen = run.len().min(N) as crate::IovLen;
         // `control` stays in place (unmoved, unborrowed) until `sendmsg` returns.
-        control.attach(&mut msg, segment_size);
+        control.attach(&mut msg, (level, kind), segment_size);
 
         loop {
             // SAFETY: msg is fully initialized and points to valid stack frame structures.
@@ -707,6 +715,7 @@ impl BatchUdpSocket {
         segment_size: u16,
         dst: SocketAddr,
     ) -> io::Result<bool> {
+        let (level, kind) = crate::udp_segment_opt()?;
         let (mut storage, addr_len) = crate::addr::std_to_sockaddr(dst);
         let mut iovecs = [libc::iovec {
             iov_base: std::ptr::null_mut(),
@@ -726,7 +735,7 @@ impl BatchUdpSocket {
         msg.msg_iov = iovecs.as_mut_ptr();
         msg.msg_iovlen = run.len().min(N) as crate::IovLen;
         // `control` stays in place (unmoved, unborrowed) until `sendmsg` returns.
-        control.attach(&mut msg, segment_size);
+        control.attach(&mut msg, (level, kind), segment_size);
 
         loop {
             // SAFETY: msg is fully initialized and points to valid stack frame structures.
@@ -756,13 +765,16 @@ impl AsRawFd for BatchUdpSocket {
 /// Probe and optionally set socket-level `UDP_SEGMENT` size if supported by kernel.
 /// Returns `Ok(true)` if supported and configured, `Ok(false)` if unsupported by kernel/NIC.
 pub fn set_udp_gso_segment(sock: &UdpSocket, segment_size: u16) -> io::Result<bool> {
+    let Ok((level, name)) = crate::udp_segment_opt() else {
+        return Ok(false);
+    };
     let val: libc::c_int = libc::c_int::from(segment_size);
     // SAFETY: setsockopt with SOL_UDP / UDP_SEGMENT. If unsupported, EINVAL/ENOPROTOOPT/EOPNOTSUPP returned.
     let ret = unsafe {
         libc::setsockopt(
             sock.as_raw_fd(),
-            libc::SOL_UDP,
-            libc::UDP_SEGMENT,
+            level,
+            name,
             std::ptr::from_ref(&val).cast::<libc::c_void>(),
             std::mem::size_of::<libc::c_int>() as libc::socklen_t,
         )
@@ -798,6 +810,7 @@ fn send_gso_superpacket_fd(
     segment_size: u16,
     dst: SocketAddr,
 ) -> io::Result<usize> {
+    let (level, kind) = crate::udp_segment_opt()?;
     let (mut storage, addr_len) = crate::addr::std_to_sockaddr(dst);
     let mut iov = libc::iovec {
         iov_base: payload.as_ptr().cast_mut().cast::<libc::c_void>(),
@@ -811,7 +824,7 @@ fn send_gso_superpacket_fd(
     msg.msg_iov = &raw mut iov;
     msg.msg_iovlen = 1;
     // `control` stays in place (unmoved, unborrowed) until `sendmsg` returns.
-    control.attach(&mut msg, segment_size);
+    control.attach(&mut msg, (level, kind), segment_size);
 
     loop {
         // SAFETY: msg is fully initialized and points to valid stack frame structures.

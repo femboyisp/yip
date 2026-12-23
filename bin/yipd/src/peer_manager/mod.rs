@@ -771,6 +771,11 @@ pub struct PeerManager {
     ctrl_accept_v6: Vec<(Ipv6Addr, u8)>,
     /// The kernel routes last handed to `ctrl_route_sync`.
     ctrl_desired_routes: std::collections::BTreeSet<crate::ctrl_routes::Route>,
+    /// Whether exit routes are refused ([`crate::netcfg::REFUSES_EXITS`]:
+    /// on FreeBSD and OpenBSD); tests set it.
+    refuse_exits: bool,
+    /// The `status` line of each exit route refused (see `refuse_exits`).
+    refused_exits: Vec<String>,
     /// The controller's addresses the kernel routes were last built with.
     ctrl_controller_ips: Vec<std::net::IpAddr>,
     /// A peer's endpoint address changed since the kernel routes were built
@@ -1066,6 +1071,8 @@ impl PeerManager {
             ctrl_accept_v4: Vec::new(),
             ctrl_accept_v6: Vec::new(),
             ctrl_desired_routes: std::collections::BTreeSet::new(),
+            refuse_exits: crate::netcfg::REFUSES_EXITS,
+            refused_exits: Vec::new(),
             ctrl_controller_ips: Vec::new(),
             ctrl_underlay_dirty: false,
         };
@@ -2460,14 +2467,25 @@ impl PeerManager {
             .clone()
             .filter(|_| client.is_some() && self.shard_id == 0 && self.ctrl_route_sync.is_none())
         {
-            match crate::ctrl_routes::RouteSync::spawn(Box::new(crate::ctrl_routes::IpRoute::new(
-                device,
-            ))) {
+            match crate::ctrl_routes::RouteSync::spawn(crate::ctrl_routes::system_route_ops(device))
+            {
                 Ok(rs) => self.ctrl_route_sync = Some(rs),
                 Err(e) => eprintln!("yipd: {e}; controller routes will not reach the kernel"),
             }
         }
         self.ctrl_sync = client;
+    }
+
+    /// For `status`: each exit route refused on this system (FreeBSD,
+    /// OpenBSD), and that it is not active. Empty on Linux.
+    pub fn exit_route_status(&self) -> Vec<String> {
+        self.refused_exits.clone()
+    }
+
+    /// Refuse exit routes, as on the BSDs (tests).
+    #[cfg(test)]
+    pub(crate) fn set_refuse_exits(&mut self, refuse: bool) {
+        self.refuse_exits = refuse;
     }
 
     /// For `status` (#464): with a controller, the key its map is verified
@@ -2867,6 +2885,9 @@ impl PeerManager {
         }
         for &(ip, pfx) in self.static_allowed_v6.values().flatten() {
             desired.insert(Route::v6(ip, pfx));
+        }
+        if self.refuse_exits {
+            self.refused_exits = crate::ctrl_routes::refuse_exits(&mut desired);
         }
         // Underlay addresses an exit route must not swallow.
         let underlay = self

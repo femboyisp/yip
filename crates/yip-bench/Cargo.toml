@@ -40,6 +40,8 @@ harness = false
 
 [[bench]]
 name = "af_xdp_scale"
+# AF_XDP is Linux-only: the entry point builds the bench there.
+path = "benches/af_xdp_scale_entry.rs"
 harness = false
 
 [[bench]]

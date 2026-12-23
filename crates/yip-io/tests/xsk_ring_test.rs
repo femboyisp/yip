@@ -15,6 +15,9 @@
 //!   checksums), from the listen port and the route's source address;
 //! - before then, it goes out on the kernel socket instead.
 
+// AF_XDP and eBPF are Linux-only.
+#![cfg(target_os = "linux")]
+
 use std::net::{SocketAddr, UdpSocket};
 use std::os::fd::AsRawFd;
 use std::process::Command;

@@ -53,7 +53,7 @@ For comprehensive configuration directives and wire protocol internals, refer to
 
 `yip` is built specifically for Linux kernel networking primitives (TUN/TAP, multi-queue sockets, vectorized I/O and io_uring; and an opt-in, experimental AF_XDP data path, #531):
 
-- **Target OS**: Linux (glibc 2.31+ or musl 1.2+)
+- **Target OS**: Linux (glibc 2.31+ or musl 1.2+); FreeBSD 14+ and OpenBSD 7.6+ natively, with the portable data path (see [FreeBSD and OpenBSD](#freebsd-and-openbsd))
 - **Architectures**:
   - `x86_64` (AMD64 / Intel 64) with AVX2 support recommended for hardware-accelerated Reed-Solomon FEC
   - `aarch64` (ARM64 / ARMv8-A+) with NEON vector instructions
@@ -391,6 +391,104 @@ sudo cp contrib/openrc/yipd /etc/init.d/yipd
 sudo chmod 0755 /etc/init.d/yipd
 sudo rc-update add yipd default
 ```
+
+### FreeBSD and OpenBSD
+
+`yipd` runs natively on FreeBSD and OpenBSD (#415). Build it from source
+(`cargo build --release --locked`; FreeBSD needs `pkg install cmake gmake llvm`,
+OpenBSD `pkg_add rust cmake gmake llvm`, for BoringSSL) and install the
+binary as `/usr/local/bin/yipd`.
+
+What differs from Linux:
+
+- **Device.** `tun(4)`, L3 only: `device_kind=tap` is refused. On FreeBSD any
+  name works (`device=yip0` clones `/dev/tun` and renames the interface). A
+  name other than `tunN` that already exists is refused, including a device
+  made beforehand with `ifconfig tun create name yip0`: yipd creates it
+  itself (`ifconfig yip0 destroy` removes a leftover one).
+  OpenBSD cannot rename interfaces, so use a `tunN` name (`device=tun0`);
+  only `/dev/tun0`–`tun3` exist by default (`cd /dev && sh MAKEDEV tun4` for
+  more). yipd removes only an interface it created: a `tunN` that was there
+  before it started stays. On FreeBSD an interface yipd created goes when
+  it stops: with its last close where the kernel has `TUNSTRANSIENT`,
+  otherwise yipd destroys it on SIGTERM or SIGINT (`service yipd stop`).
+- **Listening on `[::]`.** On FreeBSD `listen=[::]:443` takes IPv4 too, as
+  on Linux (yipd clears `IPV6_V6ONLY`). OpenBSD's IPv6 sockets are always
+  IPv6-only, so there `[::]` takes IPv6 only: listen on `0.0.0.0` for IPv4.
+- **Path MTU.** yipd sets DF on its UDP socket (`IP_DONTFRAG`,
+  `IPV6_DONTFRAG`) so its path MTU probes are lost rather than fragmented,
+  and clears it for the datagrams that must get through (handshakes).
+  OpenBSD has no IPv4 DF option: on an IPv4 socket there path MTU discovery
+  is off and the symbol size stays at the 1120-byte floor (logged at start).
+- **Addresses and routes** are set with `ifconfig` and `route`. A tun
+  interface is point-to-point, so `ipv4=10.77.0.1/24` becomes the host
+  address plus a route for `10.77.0.0/24` over the device. yipd never
+  replaces or removes a route that is not the tunnel's: it looks each prefix
+  up first (`route -n get`), leaves another interface's route alone (and
+  logs once that it did), changes or deletes only the tunnel's own next hop,
+  and touches nothing when the lookup fails or cannot be read.
+- **Socket buffers.** yipd asks for 4 MiB send and receive buffers and
+  takes less when the kernel refuses, logging one warning with the size it
+  got. A small receive buffer drops bursts under load (`netstat -s -p udp`:
+  "dropped due to full socket buffers").
+  - FreeBSD grants about 89% of `kern.ipc.maxsockbuf` (the rest is mbuf
+    overhead), so the 2 MiB default gives about 1.8 MiB. For the full
+    4 MiB set at least 4.5 MiB; 8 MiB leaves room:
+    `sysctl kern.ipc.maxsockbuf=8388608`, and the same line in
+    `/etc/sysctl.conf`.
+  - OpenBSD's limit is a fixed 2 MiB (`SB_MAX`, no sysctl), which yipd
+    takes without a warning. `net.inet.udp.recvspace` and `sendspace` are
+    only the defaults for sockets that do not ask, so yipd does not need
+    them raised.
+  - On a busy FreeBSD host also raise `net.inet.ip.intr_queue_maxlen` (256
+    by default): past it, packets queued for local delivery are dropped
+    (`netstat -Q`).
+- **Data path.** The portable `recvmmsg`/`sendmmsg` poll loop, on `kqueue`.
+  A send to a peer the kernel cannot reach right now (`EHOSTDOWN`,
+  `EHOSTUNREACH`, `ENETUNREACH`, `ENETDOWN`) loses that datagram only.
+  io_uring, AF_XDP (`driver=xdp`), UDP GSO/GRO, TUN offload and
+  `SO_REUSEPORT` steering are Linux-only and fall back cleanly; there is one
+  worker shard (`shards` above 1 is refused: a tun device has one queue).
+  netmap(4) is a possible later fast path on FreeBSD.
+- **Control socket** at `/var/run/yipd/yip.sock`. Roles work as on Linux:
+  FreeBSD reads the peer's groups from `LOCAL_PEERCRED`; OpenBSD counts a
+  supplementary group only when the group database lists the user in it and
+  the connecting process still holds it (see
+  [the control socket roles](02-configuration.md)). Create the groups
+  with `pw groupadd yip; pw groupadd yip-operators` (FreeBSD) or
+  `groupadd yip; groupadd yip-operators` (OpenBSD).
+- **Exit routes are refused.** An exit route is a `/0` (`0.0.0.0/0`,
+  `::/0`) or either `/1` half of one, from static `allowed_ips` or from the
+  controller (`control_allow_exit`); nothing else counts, so a `/2` or
+  longer is installed as usual. Keeping yipd's own traffic out of an exit
+  needs underlay pinning the BSD route backend does not have yet, so yipd
+  installs none: it logs once, and `yipctl status` shows, for each one,
+  "exit is NOT active; traffic leaves by the normal route, outside the
+  tunnel." The rest of the config still works.
+- **Suspend.** OpenBSD's monotonic clock already counts suspended time, so
+  the key ratchet needs no correction there. FreeBSD has no clock that
+  separates suspended time, so yipd cannot see a suspend that its monotonic
+  clock misses: after one longer than the ratchet grace, the first packets
+  fail to open, and the desync detection rekeys the session (a pause of a
+  few seconds, not an outage). yipd does not guess at suspends from the
+  wall clock.
+
+Service scripts:
+
+```sh
+# FreeBSD: contrib/freebsd/rc.d/yipd
+install -m 0555 contrib/freebsd/rc.d/yipd /usr/local/etc/rc.d/yipd
+sysrc yipd_enable=YES                 # config: /usr/local/etc/yip/yipd.conf
+service yipd start
+
+# OpenBSD: contrib/openbsd/rc.d/yipd
+install -m 0555 contrib/openbsd/rc.d/yipd /etc/rc.d/yipd
+rcctl enable yipd                     # config: /etc/yip/yipd.conf
+rcctl start yipd
+```
+
+CI builds and tests both in VMs and runs a two-node tunnel smoke test
+(`scripts/bsd-smoke.sh`).
 
 ### runit
 

@@ -116,7 +116,11 @@ pub fn is_df_clear(dst: SocketAddr) -> bool {
 ///
 /// # Errors
 ///
-/// A failed `sendto` other than a full buffer, or `Unsupported` off Linux.
+/// A failed `sendto` other than a full buffer.
+///
+/// On FreeBSD and OpenBSD the DF option [`crate::set_no_fragment`] set
+/// (`IP_DONTFRAG`, `IPV6_DONTFRAG`) is cleared for this one send and set
+/// again after; where the socket has none set, it is a plain `sendto`.
 pub fn send_df_clear(fd: std::os::fd::RawFd, bytes: &[u8], dst: SocketAddr) -> io::Result<()> {
     #[cfg(target_os = "linux")]
     {
@@ -159,11 +163,35 @@ pub fn send_df_clear(fd: std::os::fd::RawFd, bytes: &[u8], dst: SocketAddr) -> i
     }
     #[cfg(not(target_os = "linux"))]
     {
-        let _ = (fd, bytes, dst);
-        Err(io::Error::new(
-            io::ErrorKind::Unsupported,
-            "DF-clear sends are only supported on Linux",
-        ))
+        let v6 = matches!(dst, SocketAddr::V6(a) if a.ip().to_ipv4_mapped().is_none());
+        // Only an option that is set now is cleared, and set again after.
+        let df = crate::dontfrag_option(v6)
+            .filter(|&(level, name)| crate::get_int_opt(fd, level, name).is_ok_and(|v| v != 0));
+        if let Some((level, name)) = df {
+            crate::set_int_opt(fd, level, name, 0)?;
+        }
+        let (storage, len) = crate::std_to_sockaddr(dst);
+        // SAFETY: `bytes` and `storage` are live for the call; `len` is the
+        // length of the address in `storage`.
+        let rc = unsafe {
+            libc::sendto(
+                fd,
+                bytes.as_ptr().cast::<libc::c_void>(),
+                bytes.len(),
+                libc::MSG_NOSIGNAL,
+                std::ptr::from_ref(&storage).cast::<libc::sockaddr>(),
+                len,
+            )
+        };
+        let err = (rc == -1).then(io::Error::last_os_error);
+        if let Some((level, name)) = df {
+            crate::set_int_opt(fd, level, name, 1)?;
+        }
+        match err {
+            Some(e) if is_dropped_send(&e) => Ok(()),
+            Some(e) => Err(e),
+            None => Ok(()),
+        }
     }
 }
 
@@ -188,7 +216,6 @@ fn df_option(dst: SocketAddr) -> (libc::c_int, libc::c_int, libc::c_int, libc::c
 
 /// A failed send dropped like a lost datagram: a full send buffer, or one
 /// still too large for the local interface.
-#[cfg(target_os = "linux")]
 fn is_dropped_send(e: &io::Error) -> bool {
     matches!(
         e.raw_os_error(),
@@ -350,8 +377,8 @@ mod tests {
         assert!(!any_df_clear());
     }
 
-    /// A DF-clear send leaves the socket not fragmenting afterwards.
-    #[cfg(target_os = "linux")]
+    /// A DF-clear send arrives, and leaves the socket not fragmenting
+    /// afterwards (as before it: OpenBSD has no IPv4 DF to set).
     #[test]
     fn df_clear_send_restores_the_socket() {
         let rx = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
@@ -359,12 +386,13 @@ mod tests {
         rx.set_read_timeout(Some(std::time::Duration::from_secs(2)))
             .unwrap();
         let tx = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
-        crate::set_no_fragment(&tx).unwrap();
+        let df = crate::set_no_fragment(&tx).is_ok();
+        assert_eq!(df, !cfg!(target_os = "openbsd"));
         use std::os::fd::AsRawFd;
         send_df_clear(tx.as_raw_fd(), b"hi", rx.local_addr().unwrap()).unwrap();
         let mut buf = [0u8; 8];
         assert_eq!(rx.recv(&mut buf).unwrap(), 2);
-        assert!(crate::is_no_fragment(&tx).unwrap());
+        assert_eq!(crate::is_no_fragment(&tx).unwrap(), df);
     }
 
     #[cfg(target_os = "linux")]
@@ -432,7 +460,6 @@ mod tests {
 
     /// A full buffer, or a datagram still too large, is dropped like a lost
     /// one; anything else is an error.
-    #[cfg(target_os = "linux")]
     #[test]
     fn dropped_sends_are_the_transient_ones() {
         for errno in [libc::EAGAIN, libc::ENOBUFS, libc::EMSGSIZE] {
@@ -451,7 +478,6 @@ mod tests {
 
     /// A DF-clear send to an IPv6 destination leaves the socket's IPv6 side
     /// not fragmenting afterwards.
-    #[cfg(target_os = "linux")]
     #[test]
     fn df_clear_send_restores_an_ipv6_socket() {
         let (Ok(rx), Ok(tx)) = (

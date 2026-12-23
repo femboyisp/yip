@@ -1,3 +1,6 @@
+// Network namespaces, `ip`, netem and multi-queue TUN: Linux only. The
+// BSDs run scripts/bsd-smoke.sh instead.
+#![cfg(target_os = "linux")]
 #![forbid(unsafe_code)]
 //! End-to-end tunnel test: two yipd in separate netns ping across the tunnel.
 //! Requires root (CAP_NET_ADMIN + netns); SKIPs otherwise. Run in CI under sudo.

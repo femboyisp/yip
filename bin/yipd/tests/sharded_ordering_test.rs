@@ -144,6 +144,8 @@ fn test_multiple_flows_independent_pinning() {
     }
 }
 
+// AF_XDP is Linux-only.
+#[cfg(target_os = "linux")]
 #[test]
 fn test_af_xdp_worker_probe_and_fallback_mode_detection() {
     use yip_io::af_xdp::{UmemPool, XskBindMode, XskSocket};
@@ -176,6 +178,7 @@ fn test_af_xdp_worker_probe_and_fallback_mode_detection() {
     assert_eq!(fb.fd(), -1);
 }
 
+#[cfg(target_os = "linux")]
 #[test]
 fn test_af_xdp_zero_copy_rx_ring_processing_simulation() {
     use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
