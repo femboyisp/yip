@@ -970,10 +970,11 @@ pub fn reset_shutdown() {
 /// so it is sent again instead of leaving that worker sending to the old
 /// relay, or routing a mesh IPv4 to a peer that no longer owns it.
 ///
-/// A dropped `CtrlPeerReleased` must not land after a later delta that
-/// lists the peer again: it and every message after it stay queued, in
-/// order, for the next call (a worker that took it already gets it again,
-/// with nothing in between, which changes nothing).
+/// The peer-ownership stream (`NetmapDelta`, `CtrlPeerReleased`,
+/// `PeerRemoval`) must arrive in order and whole: when a full queue drops
+/// one, it and every message after it stay queued, in order, for the next
+/// call (a worker that took it already gets it again, with nothing in
+/// between, which changes nothing).
 pub(crate) fn share_with_shards<const CAP: usize>(
     manager: &mut crate::peer_manager::PeerManager,
     tx_channels: &[Option<yip_io::spsc::SpscProducer<OutboundPacket, CAP>>],
@@ -991,7 +992,12 @@ pub(crate) fn share_with_shards<const CAP: usize>(
         match (delivered, &msg) {
             (false, ShardMsg::RelayVia { peer_pk, .. }) => lost_relay.push(*peer_pk),
             (false, ShardMsg::CertRoutesV4 { peer_pk, .. }) => lost_routes.push(*peer_pk),
-            (false, ShardMsg::CtrlPeerReleased { .. }) => {
+            (
+                false,
+                ShardMsg::CtrlPeerReleased { .. }
+                | ShardMsg::PeerRemoval(_)
+                | ShardMsg::NetmapDelta(_),
+            ) => {
                 held.push(msg);
                 held.extend(msgs.by_ref());
                 break;
@@ -1011,10 +1017,16 @@ pub(crate) fn share_with_shards<const CAP: usize>(
     }
 }
 
-/// A worker shard applies a peer-table message from shard 0: a removal, a
-/// vetted controller delta, or a controller peer handed back.
-pub(crate) fn apply_peer_msg(manager: &mut crate::peer_manager::PeerManager, msg: &ShardMsg) {
+/// A worker shard applies a peer-table message from shard 0: a session
+/// epoch, a removal, a vetted controller delta, or a controller peer handed
+/// back. Ownership is shard 0's to decide; this only follows it.
+pub(crate) fn apply_peer_msg(
+    manager: &mut crate::peer_manager::PeerManager,
+    msg: &ShardMsg,
+    now_ms: u64,
+) {
     match msg {
+        ShardMsg::SessionEpoch(epoch) => manager.install_shard_epoch(epoch, now_ms),
         ShardMsg::PeerRemoval(pk) | ShardMsg::RemovePeer(pk) => {
             let _ = manager.remove_peer(pk);
         }
@@ -1024,6 +1036,30 @@ pub(crate) fn apply_peer_msg(manager: &mut crate::peer_manager::PeerManager, msg
         }
         _ => {}
     }
+}
+
+/// Shard 0, once per event-loop pass: new session epochs, config reloads,
+/// then everything else queued for the workers ([`share_with_shards`]).
+pub(crate) fn send_to_workers<const CAP: usize>(
+    manager: &mut crate::peer_manager::PeerManager,
+    tx_channels: &[Option<yip_io::spsc::SpscProducer<OutboundPacket, CAP>>],
+    num_shards: usize,
+) {
+    for epoch in manager.drain_new_epochs() {
+        for k in 1..num_shards {
+            if let Some(Some(ref tx)) = tx_channels.get(k) {
+                push_spsc(tx, ShardMsg::SessionEpoch(epoch.clone()));
+            }
+        }
+    }
+    for path in manager.drain_config_reloads() {
+        for k in 1..num_shards {
+            if let Some(Some(ref tx)) = tx_channels.get(k) {
+                push_spsc(tx, ShardMsg::ConfigReload(path.clone()));
+            }
+        }
+    }
+    share_with_shards(manager, tx_channels);
 }
 
 fn handle_dispatch_out(
@@ -1888,8 +1924,8 @@ pub fn run_sharded(config: Config, num_shards: usize) -> io::Result<()> {
                                             }
                                         }
                                     }
-                                    ShardMsg::SessionEpoch(epoch) => {
-                                        manager.install_shard_epoch(epoch, cached_now_ms);
+                                    ShardMsg::SessionEpoch(_) => {
+                                        apply_peer_msg(&mut manager, msg, cached_now_ms);
                                     }
                                     ShardMsg::PeerRoamed { peer_pk, addr } => {
                                         manager.follow_roam(peer_pk, *addr);
@@ -1961,7 +1997,7 @@ pub fn run_sharded(config: Config, num_shards: usize) -> io::Result<()> {
                                     | ShardMsg::RemovePeer(_)
                                     | ShardMsg::NetmapDelta(_)
                                     | ShardMsg::CtrlPeerReleased { .. } => {
-                                        apply_peer_msg(&mut manager, msg);
+                                        apply_peer_msg(&mut manager, msg, cached_now_ms);
                                     }
                                     ShardMsg::SessionDropped(pk) => {
                                         manager.drop_shard_session(pk, cached_now_ms);
@@ -2071,28 +2107,7 @@ pub fn run_sharded(config: Config, num_shards: usize) -> io::Result<()> {
                                 }
                             }
                             if shard_id == 0 {
-                                for epoch in manager.drain_new_epochs() {
-                                    for k in 1..num_shards {
-                                        if let Some(Some(ref tx)) = tx_channels.get(k) {
-                                            push_spsc(tx, ShardMsg::SessionEpoch(epoch.clone()));
-                                        }
-                                    }
-                                }
-                                for pk in manager.drain_peer_removals() {
-                                    for k in 1..num_shards {
-                                        if let Some(Some(ref tx)) = tx_channels.get(k) {
-                                            push_spsc(tx, ShardMsg::PeerRemoval(pk));
-                                        }
-                                    }
-                                }
-                                for path in manager.drain_config_reloads() {
-                                    for k in 1..num_shards {
-                                        if let Some(Some(ref tx)) = tx_channels.get(k) {
-                                            push_spsc(tx, ShardMsg::ConfigReload(path.clone()));
-                                        }
-                                    }
-                                }
-                                share_with_shards(&mut manager, &tx_channels);
+                                send_to_workers(&mut manager, &tx_channels, num_shards);
                             }
                         }
                     }

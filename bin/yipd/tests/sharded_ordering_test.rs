@@ -542,15 +542,18 @@ fn test_cross_shard_broadcast_variants_and_sync() {
         .add_peer_with_transport(yipd::config::PeerConfig::new(peer_pk, None), None)
         .is_ok());
 
-    // Remove peer on shard 0 queues broadcast
+    // Remove peer on shard 0 queues broadcast, in order with the other
+    // messages for the workers.
     assert!(pm0.remove_peer(&peer_pk).is_ok());
-    let drained_removals = pm0.drain_peer_removals();
-    assert_eq!(drained_removals, vec![peer_pk]);
-    assert!(pm0.drain_peer_removals().is_empty());
-
-    // Manual queueing test
-    pm0.queue_peer_removal(peer_pk);
-    assert_eq!(pm0.drain_peer_removals(), vec![peer_pk]);
+    let removals: Vec<[u8; 32]> = pm0
+        .drain_shard_msgs()
+        .filter_map(|m| match m {
+            ShardMsg::PeerRemoval(pk) => Some(pk),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(removals, vec![peer_pk]);
+    assert_eq!(pm0.drain_shard_msgs().count(), 0);
 
     pm0.queue_config_reload(custom_path.clone());
     let drained_reloads = pm0.drain_config_reloads();

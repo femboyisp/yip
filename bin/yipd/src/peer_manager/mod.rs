@@ -700,8 +700,9 @@ pub struct PeerManager {
     /// The host's interface addresses, read for each controller relay list
     /// when the listen address is a wildcard (#467); a seam for tests.
     pub(crate) local_ips: fn() -> Vec<std::net::IpAddr>,
-    /// Peer removals queued for cross-shard broadcast.
-    peer_removals: Vec<[u8; 32]>,
+    /// Peers whose controller-listed PQ key was ignored (their certificate
+    /// carries none), each logged once.
+    ctrl_pq_ignored: HashSet<[u8; 32]>,
     /// Dynamic config reloads queued for cross-shard broadcast.
     config_reloads: Vec<Option<String>>,
     /// Background UNIX domain control socket handle, if configured.
@@ -798,7 +799,9 @@ struct CtrlAdoption {
     alias: Option<String>,
     pq_public_key: Option<Vec<u8>>,
     ctrl_alias: Option<String>,
-    ctrl_pq_public_key: Option<Vec<u8>>,
+    /// `Some` once the controller set the PQ key (to `None`: cleared, as a
+    /// certificate without one says).
+    ctrl_pq_public_key: Option<Option<Vec<u8>>>,
 }
 
 /// Summary report returned after a dynamic configuration reload.
@@ -1055,7 +1058,7 @@ impl PeerManager {
             clock_offset_ms: 0,
             suspend_clock: yip_io::clock::suspended_ms,
             local_ips: crate::relay_set::interface_ips,
-            peer_removals: Vec::new(),
+            ctrl_pq_ignored: HashSet::new(),
             config_reloads: Vec::new(),
             control: None,
             device_name: "yip0".into(),
@@ -2577,12 +2580,7 @@ impl PeerManager {
             if delta.keepalive {
                 continue;
             }
-            let vetted = self.apply_netmap_delta(&delta);
-            if self.shard_id == 0 {
-                // Worker shards hold no CA keys: they get the vetted delta.
-                self.shard_msgs
-                    .push(crate::sharding::ShardMsg::NetmapDelta(Box::new(vetted)));
-            }
+            let _ = self.apply_netmap_delta(&delta);
         }
         count
     }
@@ -2591,18 +2589,63 @@ impl PeerManager {
     /// live: adds, updates and removes controller peers, refreshes the route
     /// tables, and hands kernel routes to the background route thread,
     /// without touching established sessions of unchanged peers. Returns the
-    /// vetted delta, which is what worker shards apply.
+    /// vetted delta; on shard 0 its upserts are queued for the workers.
     pub fn apply_netmap_delta(
         &mut self,
         delta: &yip_proto::ctrl::NetmapDelta,
     ) -> yip_proto::ctrl::NetmapDelta {
         self.release_ctrl_roots();
         let vetted = self.vet_netmap_delta(delta);
+        self.log_ignored_ctrl_pq_keys(delta, &vetted);
         self.apply_vetted_netmap_delta(&vetted);
         if let Some(list) = &vetted.relays {
             self.set_relay_list(list, self.last_tick_ms);
         }
+        if self.shard_id == 0 {
+            // Worker shards hold no CA keys: they get the vetted delta. Who
+            // the controller drops, and whether each is released or
+            // removed, shard 0 decided: `CtrlPeerReleased` and `PeerRemoval`
+            // are queued ahead of this, so the workers get only the
+            // upserts.
+            let mut fwd = vetted.clone();
+            fwd.remove_peers.clear();
+            fwd.full_snapshot = false;
+            self.shard_msgs
+                .push(crate::sharding::ShardMsg::NetmapDelta(Box::new(fwd)));
+        }
         vetted
+    }
+
+    /// Log, once per peer, a PQ key the controller listed that vetting
+    /// dropped because the peer's certificate carries none: our dial to it
+    /// then fails with only a generic handshake error.
+    fn log_ignored_ctrl_pq_keys(
+        &mut self,
+        delta: &yip_proto::ctrl::NetmapDelta,
+        vetted: &yip_proto::ctrl::NetmapDelta,
+    ) {
+        if self.membership.is_none() {
+            return;
+        }
+        for v in &vetted.upsert_peers {
+            if v.pq_public_key.is_some() {
+                continue;
+            }
+            let listed = delta
+                .upsert_peers
+                .iter()
+                .any(|p| p.public_key == v.public_key && p.pq_public_key.is_some());
+            let Ok(pk) = crate::config::hex_to_32(&v.public_key) else {
+                continue;
+            };
+            if listed && self.ctrl_pq_ignored.insert(pk) {
+                eprintln!(
+                    "yipd: ctrl: ignoring the PQ key the controller lists for {}: its \
+                     certificate carries none; reissue its certificate with --pq-key",
+                    &v.public_key[..8]
+                );
+            }
+        }
     }
 
     /// Drops everything the controller may not decide (see [`crate::ctrl_policy`]):
@@ -2921,6 +2964,14 @@ impl PeerManager {
         if !self.ctrl_peers.remove(pk) {
             return;
         }
+        if self.num_shards > 1 && self.shard_id == 0 {
+            // Shard 0 decides what the controller owns; workers follow.
+            self.shard_msgs
+                .push(crate::sharding::ShardMsg::CtrlPeerReleased {
+                    peer_pk: *pk,
+                    endpoint,
+                });
+        }
         self.ctrl_routes_v4.remove(pk);
         self.ctrl_routes_v6.remove(pk);
         let adoption = self.ctrl_adopted.remove(pk);
@@ -2932,9 +2983,7 @@ impl PeerManager {
             if a.ctrl_alias.is_some() && self.peers[idx].alias == a.ctrl_alias {
                 self.peers[idx].alias = a.alias;
             }
-            if a.ctrl_pq_public_key.is_some()
-                && self.peers[idx].pq_public_key == a.ctrl_pq_public_key
-            {
+            if a.ctrl_pq_public_key.as_ref() == Some(&self.peers[idx].pq_public_key) {
                 self.peers[idx].pq_public_key = a.pq_public_key;
             }
         }
@@ -2967,11 +3016,15 @@ impl PeerManager {
                 a.ctrl_alias = Some(alias.clone());
             }
         }
-        if let Some(pq) = pq {
+        // In a CA mesh the vetted listing carries the certificate's key, so
+        // none means the certificate has none (a renewal may drop it): the
+        // old key goes. Elsewhere none means the controller sent none.
+        let ca_mesh = self.membership.is_some() || self.ca_keys_configured;
+        if pq.is_some() || ca_mesh {
             if let Some(a) = self.ctrl_adopted.get_mut(&pk) {
                 a.ctrl_pq_public_key = Some(pq.clone());
             }
-            self.peers[idx].pq_public_key = Some(pq);
+            self.peers[idx].pq_public_key = pq;
         }
     }
 
@@ -3008,13 +3061,6 @@ impl PeerManager {
                 &crate::config::hex_encode(&pk)[..8]
             );
             self.release_ctrl_peer(&pk, Some(addr));
-            if self.num_shards > 1 && self.shard_id == 0 {
-                self.shard_msgs
-                    .push(crate::sharding::ShardMsg::CtrlPeerReleased {
-                        peer_pk: pk,
-                        endpoint: Some(addr),
-                    });
-            }
         }
         self.refresh_allowed_ips();
         self.sync_ctrl_kernel_routes();
@@ -3041,7 +3087,17 @@ impl PeerManager {
         // succeeds for a peer not here); this keeps it so either way.
         if self.disown_ctrl_peer(&pk) {
             self.refresh_allowed_ips();
-            self.sync_ctrl_kernel_routes();
+        }
+        // Its /128 is wanted now as the operator's.
+        self.sync_ctrl_kernel_routes();
+        if self.num_shards > 1 && self.shard_id == 0 {
+            // A worker may still hold it as the controller's (a delta it got
+            // after the removal, say): it is the operator's there too.
+            self.shard_msgs
+                .push(crate::sharding::ShardMsg::CtrlPeerReleased {
+                    peer_pk: pk,
+                    endpoint: None,
+                });
         }
     }
 
@@ -3051,8 +3107,14 @@ impl PeerManager {
         use crate::ctrl_routes::Route;
         self.ctrl_underlay_dirty = false;
         let mut desired = std::collections::BTreeSet::new();
+        // Controller, operator and static peers: without a CA mesh's
+        // fd00::/8 route, the /128 is what reaches them (a reload installs
+        // it for static peers too; wanting it here keeps it there).
         for p in &self.peers {
-            if self.ctrl_peers.contains(&p.pubkey) {
+            if self.ctrl_peers.contains(&p.pubkey)
+                || self.operator_peers.contains(&p.pubkey)
+                || p.is_static
+            {
                 desired.insert(Route::v6(p.addr, 128));
             }
         }
@@ -3218,19 +3280,9 @@ impl PeerManager {
         self.shard_msgs = msgs;
     }
 
-    /// Drain queued peer removals for cross-shard broadcast.
-    pub fn drain_peer_removals(&mut self) -> Vec<[u8; 32]> {
-        std::mem::take(&mut self.peer_removals)
-    }
-
     /// Drain queued dynamic config reloads for cross-shard broadcast.
     pub fn drain_config_reloads(&mut self) -> Vec<Option<String>> {
         std::mem::take(&mut self.config_reloads)
-    }
-
-    /// Queue a peer removal for cross-shard broadcast.
-    pub fn queue_peer_removal(&mut self, pubkey: [u8; 32]) {
-        self.peer_removals.push(pubkey);
     }
 
     /// Queue a dynamic config reload for cross-shard broadcast.
@@ -3663,7 +3715,7 @@ impl PeerManager {
     pub fn remove_peer(&mut self, pubkey: &[u8; 32]) -> Result<(), &'static str> {
         self.dial_candidates.remove(pubkey);
         self.dir_endpoints.remove(pubkey);
-        self.operator_peers.remove(pubkey);
+        let was_operator = self.operator_peers.remove(pubkey);
         // Whoever removes it, the controller's hold on it goes too: a peer
         // added again later starts out nobody's.
         let held_by_ctrl = self.disown_ctrl_peer(pubkey);
@@ -3675,6 +3727,8 @@ impl PeerManager {
             }
             return Err("peer not found");
         };
+
+        let was_static = self.peers[idx].is_static;
 
         // 1. Tear down live session if established (removes conn_tags from by_tag).
         // The peer is removed below, so its path state's clock is moot.
@@ -3711,12 +3765,18 @@ impl PeerManager {
 
         if held_by_ctrl {
             self.refresh_allowed_ips();
+        }
+        if held_by_ctrl || was_operator || was_static {
+            // Its /128 is no longer wanted.
             self.sync_ctrl_kernel_routes();
         }
         self.metrics
             .update_shard_peer_stats(self.shard_id, self.list_peers());
         if self.shard_id == 0 && self.num_shards > 1 {
-            self.peer_removals.push(*pubkey);
+            // In order with the controller deltas and releases, and sent
+            // again if a full worker queue refuses it.
+            self.shard_msgs
+                .push(crate::sharding::ShardMsg::PeerRemoval(*pubkey));
         }
         Ok(())
     }
@@ -3844,9 +3904,7 @@ impl PeerManager {
                 // the controller set gives way to the config's, or to the
                 // one the peer had before the controller took it over.
                 if let Some(a) = self.ctrl_adopted.get(&new_peer.public_key) {
-                    if a.ctrl_pq_public_key.is_some()
-                        && self.peers[idx].pq_public_key == a.ctrl_pq_public_key
-                    {
+                    if a.ctrl_pq_public_key.as_ref() == Some(&self.peers[idx].pq_public_key) {
                         self.peers[idx].pq_public_key = a.pq_public_key.clone();
                     }
                 }
