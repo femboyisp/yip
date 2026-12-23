@@ -209,6 +209,9 @@ fn peer(n: u8, state: &str) -> yipd::peer_manager::PeerStats {
         fec_ratio_pct: 25,
         cert_status: "CA valid".into(),
         allowed_ips: vec![],
+        name: None,
+        name_source: None,
+        name_collision: false,
     }
 }
 
@@ -261,6 +264,9 @@ fn full(cmd: &str) -> Option<ControlResponse> {
                 },
             ],
             netmap_key: Some("ab".repeat(32)),
+            device_name: None,
+            network_name: None,
+            dns_suffix: None,
         },
         "list_peers" => ControlResponse::ListPeers {
             ok: true,
@@ -565,6 +571,9 @@ fn bare(cmd: &str) -> Option<ControlResponse> {
             mesh_ipv4: None,
             relays: vec![],
             netmap_key: None,
+            device_name: None,
+            network_name: None,
+            dns_suffix: None,
         },
         "list_peers" => ControlResponse::ListPeers {
             ok: true,
@@ -2642,6 +2651,7 @@ const YIPCTL_HELP: &str = "Usage: yipctl <COMMAND> [OPTIONS]\n\
     Commands:\n\
     \x20 status    Display daemon status and summary\n\
     \x20 peers     List connected peers and statistics\n\
+    \x20 rename    Rename this node's local device DNS label\n\
     \x20 config    Inspect active running daemon configuration\n\
     \x20 reload    Reload daemon configuration dynamically from file\n\
     \x20 crypto    Inspect active crypto session states or trigger rekeying\n\
@@ -2698,6 +2708,7 @@ const HELP: &[(&str, &str)] = &[
          Commands:\n\
          \x20 status    Display daemon status and summary\n\
          \x20 peers     List connected peers and statistics\n\
+         \x20 rename    Rename this node's local device DNS label\n\
          \x20 config    Inspect active running daemon configuration\n\
          \x20 reload    Reload daemon configuration dynamically from file\n\
          \x20 crypto    Inspect active crypto session states or trigger rekeying\n\
