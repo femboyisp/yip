@@ -24,7 +24,7 @@
 #
 # - after the daemons stop (SIGTERM), no XDP program is left on A's link.
 #
-# Then (EXTRA, default "filter pmtu ifname"):
+# Then (EXTRA, default "filter pmtu ifname jumbo martian unequal"):
 # - filter: yipd with driver=xdp runs on the router R (xdp on ra). A UDP
 #   datagram from A to B's listen port crosses R and reaches B (transit
 #   traffic is not taken), with yipd on R bound to the wildcard and then to
@@ -44,6 +44,11 @@
 #   1960-byte tunnel MTU (#542): native XDP attaches (frags-aware program),
 #   the sockets bind multi-buffer, and over a flood of large pings A's
 #   multi-buffer counters rose by at least 200 each way, on the rings.
+# - unequal: direct, shards=2 on veths with 3 RX queues, then with 1. With
+#   3, every check above passes and the startup line gives shard 0 queues 0
+#   and 2 and shard 1 queue 1. With 1, the tunnel comes up and a ping flood
+#   crosses, and the line says shard 1 owns no queue (it sends on the
+#   kernel socket, so the ring-only check is skipped).
 # - martian: direct, yipd on A only. B writes raw Ethernet frames to A's MAC
 #   (AF_PACKET) for A's listen port: from 127.0.0.1 and from A's own
 #   address the redirect program passes them to the kernel, which drops
@@ -69,7 +74,7 @@ YIPD="$(readlink -f "$YIPD")"
 SHARD_COUNTS="${SHARD_COUNTS:-1 2}"
 TOPOLOGIES="${TOPOLOGIES:-direct routed nat}"
 DRIVERS="${DRIVERS:-xdp}"
-EXTRA="${EXTRA-filter pmtu ifname jumbo martian}"
+EXTRA="${EXTRA-filter pmtu ifname jumbo martian unequal}"
 IPERF_SECS="${IPERF_SECS:-}"
 IPERF_ARGS="${IPERF_ARGS:-}"
 # XDP_MODE: xdp_mode= for the daemons (generic, native or auto).
@@ -227,11 +232,14 @@ xdp_left() {
     grep -Eq 'xdp|prog/xdp' <<<"$out"
 }
 
+# run_case <topology> <shards> <driver> [queues (default: shards)]
+#          [rings: 0 skips the check that the rings carried the traffic]
 run_case() {
-    local topo="$1" shards="$2" driver="$3" ka kb ok=0
+    local topo="$1" shards="$2" driver="$3" queues="${4:-$2}" rings="${5:-1}" ka kb ok=0
     local tag="$topo shards=$shards driver=$driver"
+    [ "$queues" = "$shards" ] || tag="$tag queues=$queues"
     echo "--- $tag"
-    setup_topology "$topo" "$shards"
+    setup_topology "$topo" "$queues"
     ka="$("$YIPD" --genkey)"
     kb="$("$YIPD" --genkey)"
     conf "$(k private "$ka")" "$(k public "$ka")" a0 "$shards" \
@@ -272,7 +280,7 @@ run_case() {
 
     if [ "$driver" = xdp ]; then
         for side in a b; do
-            if grep -q "yipd: driver=xdp (xdp_mode=$XDP_MODE): AF_XDP data path on ${side}0: $shards RX queue" "$TMP/$side.log"; then
+            if grep -q "yipd: driver=xdp (xdp_mode=$XDP_MODE): AF_XDP data path on ${side}0: $queues RX queue" "$TMP/$side.log"; then
                 echo "[PASS] $tag: yipd-$side brings up the AF_XDP data path"
             else
                 fail "$tag: yipd-$side does not log the AF_XDP data path"
@@ -295,7 +303,9 @@ run_case() {
         kin=$((k1[0] - k0[0]))
         kout=$((k1[1] - k0[1]))
         echo "      A over $FLOOD pings: AF_XDP rx +$((rx1 - rx0)) tx +$((tx1 - tx0)); kernel UDP in +$kin out +$kout"
-        if [ $((rx1 - rx0)) -ge $FLOOD ] && [ $((tx1 - tx0)) -ge $FLOOD ] \
+        if [ "$rings" = 0 ]; then
+            echo "      (a shard without a queue sends on the kernel socket: ring check skipped)"
+        elif [ $((rx1 - rx0)) -ge $FLOOD ] && [ $((tx1 - tx0)) -ge $FLOOD ] \
             && [ "$kin" -lt 20 ] && [ "$kout" -lt 20 ]; then
             echo "[PASS] $tag: the AF_XDP rings carried the traffic"
         else
@@ -778,6 +788,26 @@ run_ifname_shards() {
     fi
     stop_daemons
     del_ns
+}
+
+# unequal: more RX queues than shards (one shard owns two), then fewer (a
+# shard owns none).
+run_unequal_case() {
+    local want
+    run_case direct 2 xdp 3
+    want="queues by shard: shard 0: 0,2; shard 1: 1"
+    if grep -q "$want" "$TMP/a.log" && grep -q "$want" "$TMP/b.log"; then
+        echo "[PASS] unequal 3 queues, 2 shards: $want"
+    else
+        fail "unequal 3 queues, 2 shards: no \"$want\" in the startup lines"
+    fi
+    run_case direct 2 xdp 1 0
+    want="queues by shard: shard 0: 0; shard 1: none (kernel socket only)"
+    if grep -q "$want" "$TMP/a.log" && grep -q "$want" "$TMP/b.log"; then
+        echo "[PASS] unequal 1 queue, 2 shards: $want"
+    else
+        fail "unequal 1 queue, 2 shards: no \"$want\" in the startup lines"
+    fi
 }
 
 for topo in $TOPOLOGIES; do

@@ -21,8 +21,8 @@ mod path;
 pub(crate) mod ring;
 
 pub use path::{
-    open_xdp_data_path, socket_is_v6only, NextHopEvent, XdpCounters, XdpDataPath, XdpMonitor,
-    XdpPath, XskQueue, XskQueueConfig, XSK_FRAME_HEADROOM,
+    open_xdp_data_path, socket_is_v6only, NextHopEvent, TxRingNote, TxStallCause, XdpCounters,
+    XdpDataPath, XdpMonitor, XdpPath, XskQueue, XskQueueConfig, XSK_FRAME_HEADROOM,
 };
 
 use std::ffi::CString;
@@ -911,6 +911,38 @@ pub(crate) fn bind_attempts(try_zero_copy: bool, try_copy: bool, opts: BindOpts)
     v
 }
 
+/// How a run of bind attempts ended ([`try_binds`]).
+#[derive(Debug)]
+pub(crate) enum BindTry {
+    /// Bound with these flags.
+    Bound(u16),
+    /// `EBUSY`: the queue is still held (the kernel frees a closed socket's
+    /// queue asynchronously). Not a refusal of the mode, so no weaker
+    /// attempt follows; the caller retries the whole bind.
+    Busy(io::Error),
+    /// Every attempt was refused; the errors are in the notes.
+    Refused,
+}
+
+/// Try `attempts` in order with `bind` (an `Err` carries the attempt's OS
+/// error), noting refusals ([`note_bind_error`]) and stopping at the first
+/// success or at `EBUSY`.
+pub(crate) fn try_binds(
+    attempts: &[u16],
+    bind: &mut dyn FnMut(u16) -> io::Result<()>,
+    zero_copy: &mut Option<io::Error>,
+    copy: &mut Option<io::Error>,
+) -> BindTry {
+    for &flags in attempts {
+        match bind(flags) {
+            Ok(()) => return BindTry::Bound(flags),
+            Err(e) if e.raw_os_error() == Some(libc::EBUSY) => return BindTry::Busy(e),
+            Err(e) => note_bind_error(flags, e, zero_copy, copy),
+        }
+    }
+    BindTry::Refused
+}
+
 /// Linux internal errno for unsupported operation (`ENOTSUPP`).
 pub const ENOTSUPP: i32 = 524;
 
@@ -1512,8 +1544,12 @@ impl XskSocket {
         let mut zero_copy_err: Option<io::Error> = None;
         let mut copy_err: Option<io::Error> = None;
 
-        // 7. Bind: zero-copy, then copy, each with multi-buffer first.
-        for flags in bind_attempts(try_zero_copy, try_copy, opts) {
+        // 7. Bind: zero-copy, then copy, each with multi-buffer first. EBUSY
+        // (the queue not yet freed) is returned as is, with its errno, for
+        // the caller to retry: falling to a weaker attempt would silently
+        // lose zero-copy or multi-buffer on a queue that is only busy.
+        let attempts = bind_attempts(try_zero_copy, try_copy, opts);
+        let mut bind = |flags: u16| {
             sxdp.sxdp_flags = flags;
             // SAFETY: `fd` is an open AF_XDP socket. `sxdp` is a valid stack-local sockaddr_xdp.
             // Size passed matches `sizeof(sockaddr_xdp)`. A refused bind leaves the socket
@@ -1526,6 +1562,13 @@ impl XskSocket {
                 )
             };
             if bind_succeeded(rc) {
+                Ok(())
+            } else {
+                Err(io::Error::last_os_error())
+            }
+        };
+        match try_binds(&attempts, &mut bind, &mut zero_copy_err, &mut copy_err) {
+            BindTry::Bound(flags) => {
                 // `sg` follows this attempt's flags only. The kernel can be
                 // more permissive: `xp_assign_dev` sets the UMEM's SG flag
                 // before it refuses a multi-buffer zero-copy bind and never
@@ -1550,8 +1593,8 @@ impl XskSocket {
                     filter: None,
                 });
             }
-            let e = io::Error::last_os_error();
-            note_bind_error(flags, e, &mut zero_copy_err, &mut copy_err);
+            BindTry::Busy(e) => return Err(e),
+            BindTry::Refused => {}
         }
 
         if let Some(copy_err) = copy_err {
@@ -1846,6 +1889,69 @@ impl Drop for XskSocket {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_busy_queue_stops_the_bind_attempts_instead_of_weakening_them() {
+        let e = |n| io::Error::from_raw_os_error(n);
+        let attempts = [1u16, 2, 3, 4];
+        // EBUSY on the first (strongest) attempt: no weaker one follows,
+        // nothing is noted as a refusal, and the errno is kept.
+        let mut tried = Vec::new();
+        let (mut z, mut k) = (None, None);
+        let r = try_binds(
+            &attempts,
+            &mut |f| {
+                tried.push(f);
+                Err(e(libc::EBUSY))
+            },
+            &mut z,
+            &mut k,
+        );
+        assert!(matches!(&r, BindTry::Busy(b) if b.raw_os_error() == Some(libc::EBUSY)));
+        assert_eq!(tried, vec![1]);
+        assert!(z.is_none() && k.is_none());
+        // A refusal falls through to the next attempt; EBUSY there stops.
+        let mut tried = Vec::new();
+        let r = try_binds(
+            &attempts,
+            &mut |f| {
+                tried.push(f);
+                Err(e(if f == 1 {
+                    libc::EOPNOTSUPP
+                } else {
+                    libc::EBUSY
+                }))
+            },
+            &mut z,
+            &mut k,
+        );
+        assert!(matches!(r, BindTry::Busy(_)));
+        assert_eq!(tried, vec![1, 2]);
+        // The first success wins; every refusal before it is tried.
+        let mut tried = Vec::new();
+        let r = try_binds(
+            &attempts,
+            &mut |f| {
+                tried.push(f);
+                if f == 3 {
+                    Ok(())
+                } else {
+                    Err(e(libc::EINVAL))
+                }
+            },
+            &mut z,
+            &mut k,
+        );
+        assert!(matches!(r, BindTry::Bound(3)));
+        assert_eq!(tried, vec![1, 2, 3]);
+        // All refused.
+        let r = try_binds(&attempts, &mut |_| Err(e(libc::EINVAL)), &mut z, &mut k);
+        assert!(matches!(r, BindTry::Refused));
+        assert!(matches!(
+            try_binds(&[], &mut |_| Ok(()), &mut z, &mut k),
+            BindTry::Refused
+        ));
+    }
 
     #[test]
     fn bind_attempts_go_zero_copy_then_copy_each_with_multi_buffer_first() {

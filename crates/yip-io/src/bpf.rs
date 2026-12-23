@@ -435,6 +435,12 @@ pub struct XdpFilterSpec {
     /// first buffer; a frame whose first buffer is shorter than its headers
     /// is passed to the kernel.
     pub frags: bool,
+    /// The sockets were bound without `XDP_USE_SG`: the multi-buffer-aware
+    /// program also passes a frame whose whole length is longer than its
+    /// first buffer (a fragmented buffer), as such a socket takes none and
+    /// kernels up to 6.5 refuse to redirect one to it at all. No effect on
+    /// the single-buffer program, which sees only linear frames.
+    pub linear_only: bool,
 }
 
 impl XdpFilterSpec {
@@ -511,6 +517,13 @@ pub fn bpf_prog_assemble_xdp_filtered(spec: &XdpFilterSpec) -> Vec<BpfInsn> {
     }
     op(&mut code, BpfInsn::ldx_mem_w(R7, R6, 0));
     op(&mut code, BpfInsn::ldx_mem_w(R8, R6, 4));
+    if spec.frags && spec.linear_only {
+        // r0 (the whole length, at most `max_frame` here) beyond the first
+        // buffer: fragmented, so it goes to the kernel stack.
+        op(&mut code, BpfInsn::mov64_reg(R4, R7));
+        op(&mut code, BpfInsn::add64_reg(R4, R0));
+        jmp(&mut code, BpfInsn::jgt_reg(R4, R8, 0), PASS);
+    }
     if !spec.frags {
         op(&mut code, BpfInsn::mov64_reg(R4, R7));
         op(&mut code, BpfInsn::add64_imm(R4, max_frame));
@@ -1073,17 +1086,9 @@ where
     } else {
         match attach(ifindex, prog_fd, XDP_FLAGS_DRV_MODE) {
             Ok(link_fd) => Ok(link_fd),
-            Err(e) => {
-                let is_unsupported = matches!(
-                    e.raw_os_error(),
-                    Some(libc::EOPNOTSUPP | libc::EINVAL | libc::ENOSYS | 524 /* ENOTSUPP */)
-                );
-                if is_unsupported {
-                    attach(ifindex, prog_fd, XDP_FLAGS_SKB_MODE)
-                } else {
-                    Err(e)
-                }
-            }
+            // The same errors as the data path's attach (ERANGE included).
+            Err(e) if is_mode_unsupported(&e) => attach(ifindex, prog_fd, XDP_FLAGS_SKB_MODE),
+            Err(e) => Err(e),
         }
     }
 }
@@ -1177,9 +1182,10 @@ enum AttachErr {
 /// the single-buffer one: generic XDP attaches at any MTU (it linearises),
 /// and a frags-aware program makes it copy each frame that lacks headroom
 /// into page-pool pages instead of growing its head, which is expected to
-/// cost more (not measured yet with raw files kept; #545). A program whose
-/// attach failed is closed before the next is loaded. When auto mode falls
-/// back to generic, the native refusal is kept for the startup line.
+/// cost more (not measured: an earlier veth run's raw data was not kept;
+/// #545). A program whose attach failed is closed before the next is
+/// loaded. When auto mode falls back to generic, the native refusal is
+/// kept for the startup line.
 fn attach_for_mode(
     ifindex: u32,
     flags: u32,
@@ -1711,6 +1717,7 @@ mod tests {
             local_v6_fd: None,
             max_frame: 1500,
             frags: false,
+            linear_only: false,
         };
         assert!(bpf_prog_load_xdp_filtered(&spec).is_err());
     }
@@ -1732,6 +1739,7 @@ mod tests {
             local_v6_fd: Some(6),
             max_frame: 1500,
             frags,
+            linear_only: false,
         };
         for (asked, mode, want) in [
             (true, true, true),
@@ -1750,6 +1758,33 @@ mod tests {
                 }
             );
         }
+    }
+
+    #[test]
+    fn the_public_fallback_attach_takes_the_same_errors_as_the_data_path() {
+        for errno in [
+            libc::EOPNOTSUPP,
+            libc::EINVAL,
+            libc::ENOSYS,
+            libc::ERANGE,
+            524,
+        ] {
+            let mut modes = Vec::new();
+            let r = attach_xdp_with_fallback_impl(7, 3, 0, |_, _, m| {
+                modes.push(m);
+                if m == XDP_FLAGS_DRV_MODE {
+                    Err(io::Error::from_raw_os_error(errno))
+                } else {
+                    Ok(11)
+                }
+            });
+            assert_eq!(r.unwrap(), 11, "errno {errno}");
+            assert_eq!(modes, vec![XDP_FLAGS_DRV_MODE, XDP_FLAGS_SKB_MODE]);
+        }
+        let r = attach_xdp_with_fallback_impl(7, 3, 0, |_, _, _| {
+            Err(io::Error::from_raw_os_error(libc::EPERM))
+        });
+        assert_eq!(r.unwrap_err().raw_os_error(), Some(libc::EPERM));
     }
 
     #[test]
@@ -1945,6 +1980,7 @@ mod tests {
             local_v6_fd: None,
             max_frame: 1500,
             frags,
+            linear_only: false,
         };
         let helper = |i: &[BpfInsn]| i.iter().any(|x| x.code == 0x85 && x.imm == 188);
         // Taken with the flag: one load, the frags program.
@@ -2227,6 +2263,7 @@ mod tests {
             local_v6_fd: Some(6),
             max_frame: 7,
             frags: false,
+            linear_only: false,
         };
         assert_eq!(
             spec.with_xsk_map(10),

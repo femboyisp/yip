@@ -188,8 +188,8 @@ use std::os::fd::{AsRawFd, RawFd};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use yip_io::af_xdp::{
-    open_xdp_data_path, NextHopEvent, XdpCounters, XdpDataPath, XdpPath, XskBindMode,
-    XskQueueConfig,
+    open_xdp_data_path, NextHopEvent, TxRingNote, TxStallCause, XdpCounters, XdpDataPath, XdpPath,
+    XskBindMode, XskQueueConfig,
 };
 
 /// What the AF_XDP data path came up with, for the startup line and
@@ -199,6 +199,8 @@ struct XdpSummary {
     ifname: String,
     configured_mode: crate::control::XdpMode,
     bound_mode: XskBindMode,
+    /// Queues bound zero-copy; some but not all is a mixed bind.
+    zero_copy_queues: Vec<u32>,
     attached_mode: &'static str,
     /// Frames one TX kick sends.
     tx_budget: u32,
@@ -223,16 +225,42 @@ struct XdpSummary {
 }
 
 impl XdpSummary {
-    /// How the sockets were bound beyond the mode: "multi-buffer" or
-    /// "single-buffer", and "need-wakeup" when set.
-    fn bind_features(&self) -> String {
-        let mut f = vec![if self.multi_buffer {
-            "multi-buffer"
+    /// Some queues bound zero-copy and the rest copy.
+    fn mixed_bind(&self) -> bool {
+        !self.zero_copy_queues.is_empty() && self.zero_copy_queues.len() < self.queues as usize
+    }
+
+    /// The bind mode for every queue: "zero-copy", "copy", or "mixed".
+    fn bound_text(&self) -> String {
+        if self.mixed_bind() {
+            "mixed".to_string()
         } else {
-            "single-buffer"
-        }];
+            self.bound_mode.to_string()
+        }
+    }
+
+    /// How the sockets were bound beyond the mode: which queues are
+    /// zero-copy in a mixed bind, "multi-buffer" or "single-buffer", and
+    /// "need-wakeup" when set.
+    fn bind_features(&self) -> String {
+        let mut f = Vec::new();
+        if self.mixed_bind() {
+            let q: Vec<String> = self.zero_copy_queues.iter().map(u32::to_string).collect();
+            f.push(format!(
+                "zero-copy on queues {}, copy on the rest",
+                q.join(",")
+            ));
+        }
+        f.push(
+            if self.multi_buffer {
+                "multi-buffer"
+            } else {
+                "single-buffer"
+            }
+            .to_string(),
+        );
         if self.need_wakeup {
-            f.push("need-wakeup");
+            f.push("need-wakeup".to_string());
         }
         f.join(", ")
     }
@@ -273,7 +301,7 @@ fn xdp_startup_note(
                 s.queues,
                 if s.queues == 1 { "" } else { "s" },
                 s.chunk_size,
-                s.bound_mode,
+                s.bound_text(),
                 s.bind_features(),
                 s.attached_mode,
                 match (s.frags_program, &s.frags_refused) {
@@ -349,6 +377,34 @@ fn next_hop_note(ifname: &str, ev: &NextHopEvent) -> String {
         NextHopEvent::Unresolved { dst, reason } => format!(
             "yipd: driver=xdp: {dst} is not reachable through AF_XDP yet ({reason}); \
              using the kernel UDP socket for it"
+        ),
+    }
+}
+
+/// A TX ring stalled (traffic moves to the kernel socket) or drained
+/// again (#545: the fallback is not silent).
+fn tx_ring_note(ifname: &str, note: &TxRingNote) -> String {
+    match note {
+        TxRingNote::Stalled {
+            queue,
+            cause,
+            stranded,
+        } => {
+            let why = match cause {
+                TxStallCause::KickError(e) => format!("the TX kick failed: {e}"),
+                TxStallCause::NoProgress => {
+                    "the kernel completed nothing for 2 s, nor after a nudge".to_string()
+                }
+            };
+            format!(
+                "yipd: driver=xdp: TX ring of queue {queue} on {ifname} stalled ({why}); \
+                 {stranded} datagrams left with the kernel; sending on the kernel UDP \
+                 socket until it drains (noted at most once a minute)"
+            )
+        }
+        TxRingNote::Draining { queue } => format!(
+            "yipd: driver=xdp: TX ring of queue {queue} on {ifname} completes frames again; \
+             back on AF_XDP"
         ),
     }
 }
@@ -534,7 +590,7 @@ fn publish_xdp_state(
     let k = counters.kernel_totals();
     state.configured_mode = summary.configured_mode;
     state.interface = Some(summary.ifname.clone());
-    state.bound_mode = summary.bound_mode.to_string();
+    state.bound_mode = summary.bound_text();
     state.attached_mode = summary.attached_mode.to_string();
     state.zero_copy_supported = summary.bound_mode == XskBindMode::ZeroCopy;
     state.queues_count = summary.queues as usize;
@@ -610,6 +666,7 @@ fn xdp_counters_note(c: &XdpCounters) -> String {
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct XdpOpened {
     bound_mode: XskBindMode,
+    zero_copy_queues: Vec<u32>,
     attached_mode: &'static str,
     tx_budget: u32,
     queues: u32,
@@ -627,6 +684,7 @@ impl XdpOpened {
     fn of(dp: &XdpDataPath) -> Self {
         Self {
             bound_mode: dp.bound_mode,
+            zero_copy_queues: dp.zero_copy_queues.clone(),
             attached_mode: yip_io::bpf::xdp_mode_name(dp.filter.attached_flags()),
             tx_budget: dp.tx_budget,
             queues: dp.queues,
@@ -727,6 +785,7 @@ fn setup_xdp<D>(
                 ifname: ifname.clone(),
                 configured_mode,
                 bound_mode: opened.bound_mode,
+                zero_copy_queues: opened.zero_copy_queues,
                 attached_mode: opened.attached_mode,
                 tx_budget: opened.tx_budget,
                 queues: opened.queues,
@@ -2150,6 +2209,9 @@ pub fn run_sharded(config: Config, num_shards: usize) -> io::Result<()> {
                                 for ev in p.drain_events() {
                                     eprintln!("{}", next_hop_note(&xdp_ifname, &ev));
                                 }
+                                for note in p.drain_tx_notes() {
+                                    eprintln!("{}", tx_ring_note(&xdp_ifname, &note));
+                                }
                                 if xdp_stats_due(now.duration_since(xdp_last_stats)) {
                                     xdp_last_stats = now;
                                     p.publish_kernel_stats();
@@ -2248,6 +2310,7 @@ mod tests {
             ifname: "ens5".to_string(),
             configured_mode: crate::control::XdpMode::Native,
             bound_mode: XskBindMode::Copy,
+            zero_copy_queues: vec![],
             attached_mode: "native",
             tx_budget: 2048,
             queues: 2,
@@ -2319,6 +2382,30 @@ mod tests {
             ),
             "{up}"
         );
+        // A mixed bind says so and names the zero-copy queues, not the
+        // last queue's mode.
+        let mixed = XdpSummary {
+            zero_copy_queues: vec![1],
+            ..summary.clone()
+        };
+        let up = xdp_startup_note(Some("ens5"), Some("native"), Some(Ok(&mixed)));
+        assert!(
+            up.contains(
+                "sockets bound in mixed mode (zero-copy on queues 1, copy on the rest, \
+                 multi-buffer"
+            ),
+            "{up}"
+        );
+        let all_zc = XdpSummary {
+            bound_mode: XskBindMode::ZeroCopy,
+            zero_copy_queues: vec![0, 1],
+            ..summary.clone()
+        };
+        let up = xdp_startup_note(Some("ens5"), Some("native"), Some(Ok(&all_zc)));
+        assert!(
+            up.contains("sockets bound in zero-copy mode (multi-buffer"),
+            "{up}"
+        );
         // A refused zero-copy bind is named.
         let refused = XdpSummary {
             zero_copy_refused: Some("Invalid argument (os error 22)".to_string()),
@@ -2379,6 +2466,34 @@ mod tests {
                 "{note}"
             );
         }
+    }
+
+    #[test]
+    fn tx_ring_notes_name_the_queue_the_cause_and_the_stranded_datagrams() {
+        let kick = TxRingNote::Stalled {
+            queue: 3,
+            cause: TxStallCause::KickError("Network is down (os error 100)".to_string()),
+            stranded: 7,
+        };
+        assert_eq!(
+            tx_ring_note("ens5", &kick),
+            "yipd: driver=xdp: TX ring of queue 3 on ens5 stalled (the TX kick failed: \
+             Network is down (os error 100)); 7 datagrams left with the kernel; sending on \
+             the kernel UDP socket until it drains (noted at most once a minute)"
+        );
+        let wedged = TxRingNote::Stalled {
+            queue: 0,
+            cause: TxStallCause::NoProgress,
+            stranded: 0,
+        };
+        assert!(tx_ring_note("ens5", &wedged).contains(
+            "queue 0 on ens5 stalled (the kernel completed nothing for 2 s, nor after a \
+             nudge); 0 datagrams"
+        ));
+        assert_eq!(
+            tx_ring_note("ens5", &TxRingNote::Draining { queue: 3 }),
+            "yipd: driver=xdp: TX ring of queue 3 on ens5 completes frames again; back on AF_XDP"
+        );
     }
 
     #[test]
@@ -3988,6 +4103,11 @@ mod tests {
         XdpSummary {
             ifname: "eth7".to_string(),
             configured_mode: crate::control::XdpMode::Native,
+            zero_copy_queues: if bound_mode == XskBindMode::ZeroCopy {
+                vec![0, 1, 2]
+            } else {
+                vec![]
+            },
             bound_mode,
             attached_mode: "native",
             tx_budget: 32,
@@ -4080,6 +4200,16 @@ mod tests {
         want.bound_mode = "zero-copy".to_string();
         want.zero_copy_supported = true;
         assert_eq!(state, want);
+
+        // Mixed: reported as such, and not as zero-copy.
+        let mixed = XdpSummary {
+            zero_copy_queues: vec![2],
+            ..summary(XskBindMode::Copy)
+        };
+        publish_xdp_state(&mut state, &mixed, &c);
+        want.bound_mode = "mixed".to_string();
+        want.zero_copy_supported = false;
+        assert_eq!(state, want);
     }
 
     #[test]
@@ -4108,6 +4238,7 @@ mod tests {
     fn opened() -> XdpOpened {
         XdpOpened {
             bound_mode: XskBindMode::Copy,
+            zero_copy_queues: vec![],
             attached_mode: "native",
             tx_budget: 32,
             queues: 3,

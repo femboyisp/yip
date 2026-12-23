@@ -148,9 +148,11 @@ pub struct XskQueue {
     /// away): no kicks and no new frames on the ring until then, so the
     /// shard neither spins on a dead ring nor loses datagrams on it.
     stalled_until: Option<std::time::Instant>,
-    /// Since when frames have sat on the TX ring with no completion coming
-    /// back (and no kick error): a driver that stopped draining it.
-    tx_waiting_since: Option<std::time::Instant>,
+    /// How long the kernel has held its oldest TX chunk, for the
+    /// no-progress stall (a driver that stopped completing).
+    tx_age: TxAge,
+    /// The stall and recovery notes for the shard loop to print.
+    tx_notes: TxNotes,
     /// The TX kick: `sendto` on the socket (tests stand in).
     kick: fn(RawFd) -> io::Result<()>,
     /// The multi-buffer frame being received, across ring batches.
@@ -163,11 +165,172 @@ pub struct XskQueue {
 /// kick tries again.
 const TX_STALL: std::time::Duration = std::time::Duration::from_millis(500);
 
-/// How long frames may sit on the TX ring with no completion and no kick
-/// error before the ring counts as stalled: a driver that stopped draining
-/// it without saying so. The shard would otherwise kick it on every loop,
-/// spinning, and keep staging datagrams onto it.
+/// How long the kernel may hold a TX chunk without completing it (and
+/// without a kick error) before the ring counts as stalled: a driver that
+/// stopped draining it, or took the descriptors and never completed them,
+/// without saying so. The shard would otherwise kick it on every loop and
+/// keep staging datagrams onto it.
 const TX_NO_PROGRESS: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// After [`TX_NO_PROGRESS`], the ring is kicked once and given this long to
+/// complete something before it counts as stalled: some drivers complete
+/// only when kicked again, so an idle spell alone must not stall a ring.
+const TX_NUDGE_GRACE: std::time::Duration = std::time::Duration::from_millis(200);
+
+/// At most one stall note per queue this often; the recovery note follows
+/// only a stall that was noted.
+const TX_NOTE_EVERY: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// What the no-progress check found ([`TxAge::verdict`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TxProgress {
+    /// Nothing held, or not held for long.
+    Fine,
+    /// Held past [`TX_NO_PROGRESS`]: kick once, then wait [`TX_NUDGE_GRACE`].
+    Nudge,
+    /// Still nothing completed after the nudge: stall. The datagrams
+    /// stranded on the ring, counted once per stall episode (0 after).
+    Wedged(u64),
+}
+
+/// The TX descriptors the kernel holds, by when it got them: batches in
+/// order, each with the running count of descriptors at its end, so the
+/// oldest batch not yet completed dates the oldest chunk the kernel still
+/// holds (completions come back in order). A completion is progress; a
+/// descriptor taken off the ring and never completed is not.
+#[derive(Debug, Default)]
+struct TxAge {
+    batches: std::collections::VecDeque<(u64, std::time::Instant)>,
+    submitted: u64,
+    completed: u64,
+    frames_submitted: u64,
+    frames_completed: u64,
+    /// When the ring was kicked for being held too long.
+    nudged_at: Option<std::time::Instant>,
+    /// This episode's stranded datagrams are counted.
+    counted: bool,
+}
+
+impl TxAge {
+    /// `descs` descriptors (`frames` datagrams) went on the ring at `now`.
+    fn submit(&mut self, descs: u64, frames: u64, now: std::time::Instant) {
+        if descs == 0 {
+            return;
+        }
+        self.submitted += descs;
+        self.frames_submitted += frames;
+        self.batches.push_back((self.submitted, now));
+    }
+
+    /// `descs` descriptors (`frames` datagrams) came back completed:
+    /// progress, so a nudge and a counted episode are over.
+    fn complete(&mut self, descs: u64, frames: u64) {
+        if descs == 0 {
+            return;
+        }
+        self.completed += descs;
+        self.frames_completed += frames;
+        while self.batches.front().is_some_and(|b| b.0 <= self.completed) {
+            self.batches.pop_front();
+        }
+        self.nudged_at = None;
+        self.counted = false;
+    }
+
+    /// Datagrams the kernel holds.
+    fn stranded(&self) -> u64 {
+        self.frames_submitted.saturating_sub(self.frames_completed)
+    }
+
+    /// Start over after a hard kick error: the time a dead link held the
+    /// chunks says nothing about whether the driver completes once it is
+    /// back, so the clock restarts for what is still held.
+    fn restart(&mut self, now: std::time::Instant) {
+        for b in &mut self.batches {
+            b.1 = now;
+        }
+        self.nudged_at = None;
+    }
+
+    fn verdict(&mut self, now: std::time::Instant) -> TxProgress {
+        let Some(&(_, oldest)) = self.batches.front() else {
+            self.nudged_at = None;
+            return TxProgress::Fine;
+        };
+        if now.saturating_duration_since(oldest) < TX_NO_PROGRESS {
+            return TxProgress::Fine;
+        }
+        match self.nudged_at {
+            None => {
+                self.nudged_at = Some(now);
+                TxProgress::Nudge
+            }
+            Some(n) if now.saturating_duration_since(n) < TX_NUDGE_GRACE => TxProgress::Fine,
+            Some(_) => TxProgress::Wedged(if self.counted {
+                0
+            } else {
+                self.counted = true;
+                self.stranded()
+            }),
+        }
+    }
+}
+
+/// Why a TX ring stalled, for its note.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TxStallCause {
+    /// A hard error from the TX kick (the link down, the device gone).
+    KickError(String),
+    /// The kernel held a chunk past [`TX_NO_PROGRESS`] and a nudge.
+    NoProgress,
+}
+
+/// A TX ring stalled or drained again; the shard loop prints these
+/// ([`XdpPath::drain_tx_notes`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TxRingNote {
+    /// New datagrams go on the kernel socket for a while; `stranded`
+    /// datagrams were left with the kernel.
+    Stalled {
+        queue: u32,
+        cause: TxStallCause,
+        stranded: u64,
+    },
+    /// The ring completed frames again after a noted stall.
+    Draining { queue: u32 },
+}
+
+/// A queue's pending notes and their rate limit.
+#[derive(Debug, Default)]
+struct TxNotes {
+    pending: Vec<TxRingNote>,
+    last_stall: Option<std::time::Instant>,
+    /// A stall was noted and no recovery yet.
+    noted: bool,
+}
+
+impl TxNotes {
+    /// A stall, noted unless one was noted less than [`TX_NOTE_EVERY`] ago.
+    fn stalled(&mut self, now: std::time::Instant, note: TxRingNote) {
+        if self.noted
+            || self
+                .last_stall
+                .is_some_and(|t| now.saturating_duration_since(t) < TX_NOTE_EVERY)
+        {
+            return;
+        }
+        self.last_stall = Some(now);
+        self.noted = true;
+        self.pending.push(note);
+    }
+
+    /// Progress: the recovery note, if the stall was noted.
+    fn progress(&mut self, queue: u32) {
+        if std::mem::take(&mut self.noted) {
+            self.pending.push(TxRingNote::Draining { queue });
+        }
+    }
+}
 
 /// The AF_XDP TX kick: a zero-length, non-blocking `sendto` on `fd`.
 fn kick_sendto(fd: RawFd) -> io::Result<()> {
@@ -244,8 +407,8 @@ struct Done {
     /// [`XskQueue::stage_tx`] checks the room, so this stays 0; it is
     /// counted, not asserted, so a release build shows it.
     unsent: u64,
-    /// TX rings found stalled for want of progress ([`TX_NO_PROGRESS`]),
-    /// counted under `tx_errors`.
+    /// Datagrams stranded on TX rings found stalled for want of progress
+    /// ([`TX_NO_PROGRESS`]), counted under `tx_errors` once per stall.
     wedged: u64,
 }
 
@@ -502,7 +665,8 @@ impl XskQueue {
             need_wakeup,
             zero_copy,
             stalled_until: None,
-            tx_waiting_since: None,
+            tx_age: TxAge::default(),
+            tx_notes: TxNotes::default(),
             kick: kick_sendto,
             chain: RxChain::default(),
             tx_scratch: Vec::new(),
@@ -594,7 +758,7 @@ impl XskQueue {
     /// neither grow the pool past its size nor keep this loop going.
     fn reap_completions(&mut self, done: &mut Done) {
         const BATCH: usize = 64;
-        let mut reaped = false;
+        let (mut descs, mut frames) = (0u64, 0u64);
         let mut addrs = [0u64; BATCH];
         let mut in_flight = self
             .tx_pool
@@ -604,12 +768,13 @@ impl XskQueue {
             NonZeroUsize::new(self.comp.pop_batch(&mut addrs[..in_flight.min(BATCH)]))
         {
             in_flight -= n.get();
-            reaped = true;
+            descs += n.get() as u64;
             for &a in &addrs[..n.get()] {
                 let a = a & self.chunk_mask;
                 match self.tx_payload.get(self.chunk_index(a)) {
                     Some(&TX_CONT) | None => {}
                     Some(&b) => {
+                        frames += 1;
                         done.packets += 1;
                         done.bytes += u64::from(b);
                     }
@@ -617,9 +782,9 @@ impl XskQueue {
                 self.tx_free.push(a);
             }
         }
-        // Progress, or nothing left to make: the no-progress clock stops.
-        if reaped || self.tx.outstanding() == 0 {
-            self.tx_waiting_since = None;
+        if descs != 0 {
+            self.tx_age.complete(descs, frames);
+            self.tx_notes.progress(self.queue_id);
         }
     }
 
@@ -729,6 +894,12 @@ impl XskQueue {
             let take = chain::whole_frames(&self.tx_pending, room);
             let n = self.tx.push_batch(&self.tx_pending[..take]);
             debug_assert_eq!(n, take);
+            let frames = self.tx_pending[..take]
+                .iter()
+                .filter(|d| d.options & XDP_PKT_CONTD == 0)
+                .count();
+            self.tx_age
+                .submit(take as u64, frames as u64, std::time::Instant::now());
             for d in self.tx_pending.drain(take..) {
                 done.unsent += u64::from(d.options & XDP_PKT_CONTD == 0);
                 self.tx_free.push(d.addr);
@@ -757,7 +928,7 @@ impl XskQueue {
                     Err(e) => {
                         // The device is gone or down (ENETDOWN, ENXIO): stop
                         // kicking and staging for a while instead of spinning.
-                        self.hard_stall(std::time::Instant::now());
+                        self.hard_stall(std::time::Instant::now(), &e);
                         res = Err(e);
                         break;
                     }
@@ -765,37 +936,59 @@ impl XskQueue {
             }
         }
         self.reap_completions(done);
-        if live && res.is_ok() && self.no_progress(std::time::Instant::now()) {
-            done.wedged += 1;
+        if live && res.is_ok() {
+            self.no_progress(std::time::Instant::now(), done);
         }
         res
     }
 
-    /// Stall the ring after a hard kick error. The no-progress clock starts
-    /// over: frames left on a ring that was down say nothing about whether
-    /// it drains once it is back.
-    fn hard_stall(&mut self, now: std::time::Instant) {
+    /// Stall the ring after a hard kick error `e`, and note it. The
+    /// no-progress clock restarts ([`TxAge::restart`]).
+    fn hard_stall(&mut self, now: std::time::Instant, e: &io::Error) {
         self.stalled_until = Some(now + TX_STALL);
-        self.tx_waiting_since = None;
+        self.tx_age.restart(now);
+        self.tx_notes.stalled(
+            now,
+            TxRingNote::Stalled {
+                queue: self.queue_id,
+                cause: TxStallCause::KickError(e.to_string()),
+                stranded: self.tx_age.stranded(),
+            },
+        );
     }
 
-    /// Whether the TX ring has gone [`TX_NO_PROGRESS`] with frames on it and
-    /// no completion (a completion stops the clock in
-    /// [`Self::reap_completions`]); if so it is stalled like after a hard
-    /// kick error and this returns true. The clock keeps running through
-    /// that stall, so a ring still wedged when it runs out is stalled again
-    /// by the probe, before anything is staged onto it.
-    fn no_progress(&mut self, now: std::time::Instant) -> bool {
-        if self.tx.outstanding() == 0 {
-            self.tx_waiting_since = None;
-            return false;
+    /// The no-progress check ([`TxAge::verdict`]): a chunk held past
+    /// [`TX_NO_PROGRESS`] gets the ring one kick (some drivers complete only
+    /// when kicked); still nothing completed [`TX_NUDGE_GRACE`] later, the
+    /// ring is stalled like after a hard kick error, its stranded datagrams
+    /// counted in `done` (once per episode) and the stall noted. Returns
+    /// whether it stalled. The clock runs through the stall, so a ring still
+    /// wedged when it runs out is stalled again by the probe, before
+    /// anything is staged onto it.
+    fn no_progress(&mut self, now: std::time::Instant, done: &mut Done) -> bool {
+        match self.tx_age.verdict(now) {
+            TxProgress::Fine => false,
+            TxProgress::Nudge => {
+                // Its result is the next check's business: a hard error
+                // shows up on the next kick.
+                let _ = (self.kick)(self.sock.fd());
+                self.reap_completions(done);
+                false
+            }
+            TxProgress::Wedged(stranded) => {
+                self.stalled_until = Some(now + TX_STALL);
+                done.wedged += stranded;
+                self.tx_notes.stalled(
+                    now,
+                    TxRingNote::Stalled {
+                        queue: self.queue_id,
+                        cause: TxStallCause::NoProgress,
+                        stranded: self.tx_age.stranded(),
+                    },
+                );
+                true
+            }
         }
-        let since = *self.tx_waiting_since.get_or_insert(now);
-        if now.duration_since(since) < TX_NO_PROGRESS {
-            return false;
-        }
-        self.stalled_until = Some(now + TX_STALL);
-        true
     }
 
     /// Before staging new frames after a stall has run out, kick once: a
@@ -812,14 +1005,12 @@ impl XskQueue {
         self.stalled_until = None;
         match (self.kick)(self.sock.fd()) {
             Err(e) if !kick_retryable(&e) => {
-                self.hard_stall(now);
+                self.hard_stall(now, &e);
                 Err(e)
             }
             _ => {
                 self.reap_completions(done);
-                if self.no_progress(now) {
-                    done.wedged += 1;
-                }
+                self.no_progress(now, done);
                 Ok(())
             }
         }
@@ -871,13 +1062,14 @@ pub struct XdpCounters {
     /// Failed sends: a hard error kicking the TX ring, or the kernel socket
     /// refusing a batch (`sendmmsg`/GSO), counted per failed call; and
     /// staged frames the TX ring turned out to have no room for, counted per
-    /// frame (dropped; never expected: staging checks the room); and a TX
-    /// ring that stopped draining without an error, stalled after
-    /// `TX_NO_PROGRESS`, counted once each time.
+    /// frame (dropped; never expected: staging checks the room); and the
+    /// datagrams left on a TX ring that stopped completing without an error
+    /// (stalled after `TX_NO_PROGRESS`), counted once per stall.
     pub tx_errors: AtomicU64,
     /// Of `tx_kernel`: datagrams sent while the TX ring was stalled, after a
-    /// hard kick error (the link down, the device gone) or after it made no
-    /// progress for `TX_NO_PROGRESS`. Not drops.
+    /// hard kick error (the link down, the device gone) or after the kernel
+    /// held a chunk for `TX_NO_PROGRESS` and a nudge without completing it.
+    /// Not drops.
     pub tx_stalled: AtomicU64,
     /// Frames received over more than one descriptor (multi-buffer, #542),
     /// delivered or not.
@@ -1057,6 +1249,16 @@ impl XdpPath {
     /// shard gets the same answers).
     pub fn drain_events(&mut self) -> std::vec::Drain<'_, NextHopEvent> {
         self.events.drain(..)
+    }
+
+    /// This shard's TX rings that stalled (new datagrams go on the kernel
+    /// socket) or completed frames again since the last call, at most one
+    /// stall note per queue a minute ([`TX_NOTE_EVERY`]).
+    pub fn drain_tx_notes(&mut self) -> Vec<TxRingNote> {
+        self.queues
+            .iter_mut()
+            .flat_map(|q| q.tx_notes.pending.drain(..))
+            .collect()
     }
 
     /// Whether any socket has received frames waiting.
@@ -1422,6 +1624,11 @@ impl XdpPath {
                 errors += u64::from(q.submit_tx(1, &mut done).is_err());
             } else {
                 q.reap_completions(&mut done);
+                // Nothing on the ring, but chunks the kernel took and has
+                // not completed still age.
+                if !q.stalled() {
+                    q.no_progress(std::time::Instant::now(), &mut done);
+                }
             }
             q.wake_fill();
         }
@@ -1465,8 +1672,12 @@ pub struct XdpDataPath {
     pub filter: crate::bpf::XdpRedirectFilter,
     /// The netlink thread; dropping it stops the thread.
     pub monitor: XdpMonitor,
-    /// Bind mode of the sockets (copy or zero-copy).
+    /// Bind mode of the sockets: zero-copy only when every queue bound
+    /// zero-copy, else copy ([`Self::zero_copy_queues`] names any that did).
     pub bound_mode: XskBindMode,
+    /// The queues whose socket bound zero-copy. Neither empty nor every
+    /// queue: the bind is mixed (a driver can refuse zero-copy per queue).
+    pub zero_copy_queues: Vec<u32>,
     /// Frames one copy-mode TX kick sends (32, or a whole ring where the
     /// kernel takes `XDP_MAX_TX_SKB_BUDGET`).
     pub tx_budget: u32,
@@ -1550,7 +1761,6 @@ pub fn open_xdp_data_path(
     let counters = Arc::new(XdpCounters::new(shards));
     let mut per_shard: Vec<Vec<XskQueue>> = (0..shards).map(|_| Vec::new()).collect();
     let mut queue_fds = Vec::with_capacity(queues as usize);
-    let mut bound_mode = XskBindMode::Copy;
     let mut tx_budget = DEFAULT_TX_BUDGET;
     let mut binds = BindSummary::default();
     let opts = BindOpts {
@@ -1566,7 +1776,7 @@ pub fn open_xdp_data_path(
     for q in 0..queues {
         let xq = XskQueue::open(ifname, q, bind_mode, cfg, opts)
             .map_err(|e| io::Error::new(e.kind(), format!("queue {q}: {e}")))?;
-        bound_mode = xq.mode();
+        binds.add_mode(q, xq.mode());
         tx_budget = xq.tx_budget;
         binds.add(
             xq.multi_buffer(),
@@ -1595,7 +1805,8 @@ pub fn open_xdp_data_path(
         monitor: XdpMonitor {
             _thread: started.monitor,
         },
-        bound_mode,
+        bound_mode: binds.bound_mode(),
+        zero_copy_queues: binds.zero_copy_queues.clone(),
         tx_budget,
         queues,
         multi_buffer: binds.multi_buffer,
@@ -1625,6 +1836,9 @@ struct BindSummary {
     multi_buffer: bool,
     need_wakeup: bool,
     zero_copy_refused: Option<String>,
+    /// Queues seen, and those that bound zero-copy.
+    queues: u32,
+    zero_copy_queues: Vec<u32>,
 }
 
 impl Default for BindSummary {
@@ -1633,11 +1847,31 @@ impl Default for BindSummary {
             multi_buffer: true,
             need_wakeup: true,
             zero_copy_refused: None,
+            queues: 0,
+            zero_copy_queues: Vec::new(),
         }
     }
 }
 
 impl BindSummary {
+    /// Queue `q` bound in `mode`.
+    fn add_mode(&mut self, q: u32, mode: XskBindMode) {
+        self.queues += 1;
+        if mode == XskBindMode::ZeroCopy {
+            self.zero_copy_queues.push(q);
+        }
+    }
+
+    /// Zero-copy when every queue is, else copy (the last queue's mode
+    /// would hide a mixed bind).
+    fn bound_mode(&self) -> XskBindMode {
+        if self.queues > 0 && self.zero_copy_queues.len() == self.queues as usize {
+            XskBindMode::ZeroCopy
+        } else {
+            XskBindMode::Copy
+        }
+    }
+
     fn add(&mut self, multi_buffer: bool, need_wakeup: bool, zero_copy_refused: Option<&str>) {
         self.multi_buffer &= multi_buffer;
         self.need_wakeup &= need_wakeup;
@@ -1662,7 +1896,8 @@ fn shard_of(q: u32, shards: usize) -> usize {
 /// a chunk takes is redirected only to multi-buffer sockets (`sg`), and only
 /// up to the longest frame a yip datagram makes
 /// ([`chain::MAX_CHAIN_FRAME`]): a socket without `XDP_USE_SG` would drop it,
-/// so it goes to the kernel stack instead.
+/// so it goes to the kernel stack instead, as does any fragmented buffer
+/// for such sockets (`linear_only`), however short.
 fn filter_spec(
     listen: SocketAddr,
     map_fds: (RawFd, Option<RawFd>, Option<RawFd>),
@@ -1678,6 +1913,7 @@ fn filter_spec(
         local_v6_fd,
         max_frame: u32::try_from(max_redirect_frame(cfg, sg)).unwrap_or(u32::MAX),
         frags: true,
+        linear_only: !sg,
     }
 }
 
@@ -3219,7 +3455,9 @@ mod tests {
             BindSummary {
                 multi_buffer: true,
                 need_wakeup: true,
-                zero_copy_refused: None
+                zero_copy_refused: None,
+                queues: 0,
+                zero_copy_queues: Vec::new(),
             }
         );
         b.add(true, true, None);
@@ -3241,6 +3479,27 @@ mod tests {
     }
 
     #[test]
+    fn the_bind_mode_is_zero_copy_only_when_every_queue_is() {
+        let b = BindSummary::default();
+        assert_eq!(b.bound_mode(), XskBindMode::Copy, "no queue");
+        let mut b = BindSummary::default();
+        b.add_mode(0, XskBindMode::ZeroCopy);
+        b.add_mode(1, XskBindMode::ZeroCopy);
+        assert_eq!(b.bound_mode(), XskBindMode::ZeroCopy);
+        assert_eq!((b.queues, b.zero_copy_queues.clone()), (2, vec![0, 1]));
+        // The last queue zero-copy, an earlier one copy: mixed, so copy.
+        let mut b = BindSummary::default();
+        b.add_mode(0, XskBindMode::Copy);
+        b.add_mode(1, XskBindMode::ZeroCopy);
+        assert_eq!(b.bound_mode(), XskBindMode::Copy);
+        assert_eq!(b.zero_copy_queues, vec![1]);
+        let mut b = BindSummary::default();
+        b.add_mode(0, XskBindMode::ZeroCopy);
+        b.add_mode(1, XskBindMode::Copy);
+        assert_eq!(b.bound_mode(), XskBindMode::Copy);
+    }
+
+    #[test]
     fn the_redirect_program_gets_the_listen_port_maps_and_frame_bound() {
         let spec = |c: XskQueueConfig, sg: bool| {
             filter_spec(sa("10.0.0.1:4500"), (7, Some(8), None), c, sg)
@@ -3255,8 +3514,11 @@ mod tests {
                 local_v6_fd: None,
                 max_frame: 3840,
                 frags: true,
+                linear_only: true,
             }
         );
+        // Multi-buffer sockets take fragmented buffers.
+        assert!(!spec(XskQueueConfig::default(), true).linear_only);
         // Multi-buffer sockets at the default chunk: a chunk is still more
         // than any yip frame.
         assert_eq!(spec(XskQueueConfig::default(), true).max_frame, 3840);
@@ -3708,45 +3970,197 @@ mod tests {
         assert_eq!(q.tx_payload[q.chunk_index(q.tx_pending[2].addr)], TX_CONT);
     }
 
+    /// Backdate queue `q`'s no-progress clock: every chunk the kernel holds
+    /// got there `TX_NO_PROGRESS` ago, and it was nudged a grace ago.
+    fn age_out(q: &mut XskQueue) {
+        let now = std::time::Instant::now();
+        for b in &mut q.tx_age.batches {
+            b.1 = now - TX_NO_PROGRESS;
+        }
+        q.tx_age.nudged_at = Some(now - TX_NUDGE_GRACE);
+    }
+
     /// The rig with one frame left on its TX ring (the fake kernel takes
-    /// nothing), the no-progress clock backdated past the limit.
+    /// nothing), the no-progress clock backdated past the limit and nudge.
     fn wedged_rig(n: SocketAddr) -> Rig {
         let mut r = rig(1, cfg(8, 2048));
         r.set("127.0.0.1", Ok(hop(LOCAL, PEER_MAC)), false);
         r.send(&[(n, fill(10, 1))], -1).unwrap();
-        assert!(r.path.queues[0].tx_waiting_since.is_some());
-        r.path.queues[0].tx_waiting_since = Some(std::time::Instant::now() - TX_NO_PROGRESS);
+        assert_eq!(r.path.queues[0].tx_age.batches.len(), 1);
+        age_out(&mut r.path.queues[0]);
         r
     }
 
     #[test]
+    fn the_tx_age_dates_the_oldest_chunk_the_kernel_holds() {
+        use TxProgress::{Fine, Nudge, Wedged};
+        let t = std::time::Instant::now();
+        let ms = std::time::Duration::from_millis;
+        let mut a = TxAge::default();
+        // Nothing held: fine, however long.
+        assert_eq!(a.verdict(t + TX_NO_PROGRESS * 9), Fine);
+        a.submit(0, 0, t);
+        assert!(a.batches.is_empty(), "an empty push is no batch");
+        // Two batches: 3 descriptors (2 frames), then 1 (1 frame).
+        a.submit(3, 2, t);
+        a.submit(1, 1, t + ms(500));
+        assert_eq!(a.stranded(), 3);
+        let edge = t + TX_NO_PROGRESS;
+        assert_eq!(a.verdict(edge - ms(1)), Fine);
+        assert_eq!(a.nudged_at, None);
+        // At the limit: nudge once, then the grace.
+        assert_eq!(a.verdict(edge), Nudge);
+        assert_eq!(a.nudged_at, Some(edge));
+        assert_eq!(a.verdict(edge + TX_NUDGE_GRACE - ms(1)), Fine);
+        // Part of the first batch completed: progress, but it is still the
+        // oldest held, so it still dates the clock.
+        a.complete(2, 1);
+        assert_eq!((a.batches.len(), a.nudged_at), (2, None));
+        assert_eq!(a.verdict(edge), Nudge);
+        // The rest of it: the second batch dates the clock now.
+        a.complete(1, 1);
+        assert_eq!(a.batches.len(), 1);
+        assert_eq!(a.verdict(edge + ms(499)), Fine);
+        assert_eq!(a.verdict(edge + ms(500)), Nudge);
+        // Past the grace with nothing completed: wedged, its stranded
+        // datagrams counted once per episode.
+        let late = edge + ms(500) + TX_NUDGE_GRACE;
+        assert_eq!(a.verdict(late), Wedged(1));
+        assert_eq!(a.verdict(late + TX_STALL), Wedged(0));
+        assert_eq!(a.stranded(), 1);
+        // A hard error restarts the clock for what is held.
+        a.restart(late);
+        assert_eq!(a.nudged_at, None);
+        assert_eq!(a.verdict(late + TX_NO_PROGRESS - ms(1)), Fine);
+        // Completion ends the episode: the next stall counts again.
+        a.complete(1, 1);
+        assert!(a.batches.is_empty() && !a.counted);
+        a.submit(2, 2, late);
+        a.nudged_at = Some(late);
+        assert_eq!(a.verdict(late + TX_NO_PROGRESS), Wedged(2));
+        // Completions of nothing change nothing.
+        a.complete(0, 0);
+        assert!(a.counted);
+        // Nothing held clears a nudge.
+        let mut b = TxAge {
+            nudged_at: Some(t),
+            ..TxAge::default()
+        };
+        assert_eq!(b.verdict(t), Fine);
+        assert_eq!(b.nudged_at, None);
+    }
+
+    #[test]
+    fn tx_notes_are_rate_limited_and_recover_only_after_a_noted_stall() {
+        let t = std::time::Instant::now();
+        let stall = |q| TxRingNote::Stalled {
+            queue: q,
+            cause: TxStallCause::NoProgress,
+            stranded: 1,
+        };
+        let mut n = TxNotes::default();
+        // Progress with nothing noted: no note.
+        n.progress(4);
+        assert!(n.pending.is_empty());
+        n.stalled(t, stall(4));
+        // Stalled again before recovering: one note.
+        n.stalled(t + TX_NOTE_EVERY * 2, stall(4));
+        n.progress(4);
+        n.progress(4);
+        assert_eq!(n.pending, vec![stall(4), TxRingNote::Draining { queue: 4 }]);
+        n.pending.clear();
+        // Within the minute: neither the stall nor its recovery.
+        n.stalled(
+            t + TX_NOTE_EVERY - std::time::Duration::from_millis(1),
+            stall(4),
+        );
+        n.progress(4);
+        assert!(n.pending.is_empty());
+        // A minute on: noted again.
+        n.stalled(t + TX_NOTE_EVERY, stall(4));
+        assert_eq!(n.pending, vec![stall(4)]);
+    }
+
+    #[test]
     #[cfg_attr(miri, ignore = "sockets, memfd and mmap of an fd")]
-    fn the_no_progress_clock_stalls_at_its_limit_and_runs_through_the_stall() {
+    fn the_no_progress_check_nudges_then_stalls_and_runs_through_the_stall() {
         let mut r = rig(1, cfg(8, 2048));
         r.set("127.0.0.1", Ok(hop(LOCAL, PEER_MAC)), false);
-        let q = &mut r.path.queues[0];
+        let mut done = Done::default();
         let t = std::time::Instant::now();
-        // Nothing on the ring: no clock.
-        assert!(!q.no_progress(t));
-        assert_eq!(q.tx_waiting_since, None);
-        // The fake kernel takes nothing off the ring and completes nothing:
-        // the clock starts with the first frame left on it.
+        // Nothing held: never stalls.
+        assert!(!r.path.queues[0].no_progress(t + TX_NO_PROGRESS * 9, &mut done));
+        // The fake kernel takes nothing off the ring and completes nothing.
         r.send(&[(sa("127.0.0.1:9"), fill(10, 1))], -1).unwrap();
+        // Drains the send's kicks.
+        r.kicks(0);
         let q = &mut r.path.queues[0];
-        let since = q.tx_waiting_since.expect("waiting");
-        assert!(!q.stalled());
+        let since = q.tx_age.batches[0].1;
         let edge = since + TX_NO_PROGRESS;
-        assert!(!q.no_progress(edge - std::time::Duration::from_millis(1)));
-        assert_eq!(q.tx_waiting_since, Some(since));
-        assert!(q.no_progress(edge));
-        assert_eq!(q.stalled_until, Some(edge + TX_STALL));
-        // Still wedged when the stall runs out: stalled again at once.
+        assert!(!q.no_progress(edge - std::time::Duration::from_millis(1), &mut done));
+        // At the limit: one kick to nudge it, no stall yet.
+        assert!(!q.no_progress(edge, &mut done));
+        assert!(!q.stalled());
+        assert_eq!(r.kicks(0), 1, "the nudge");
+        let q = &mut r.path.queues[0];
+        assert!(!q.no_progress(edge + TX_NUDGE_GRACE / 2, &mut done));
+        assert_eq!(r.kicks(0), 0, "nudged once");
+        let q = &mut r.path.queues[0];
+        let late = edge + TX_NUDGE_GRACE;
+        assert!(q.no_progress(late, &mut done));
+        assert_eq!(q.stalled_until, Some(late + TX_STALL));
+        assert_eq!(done.wedged, 1, "the one datagram left with the kernel");
+        assert_eq!(
+            q.tx_notes.pending,
+            vec![TxRingNote::Stalled {
+                queue: q.queue_id,
+                cause: TxStallCause::NoProgress,
+                stranded: 1
+            }]
+        );
+        // Still wedged when the stall runs out: stalled again at once,
+        // counted and noted once.
         q.stalled_until = None;
-        assert!(q.no_progress(edge + TX_STALL));
-        assert_eq!(q.tx_waiting_since, Some(since));
-        // A hard kick error starts the clock over.
-        q.hard_stall(edge);
-        assert_eq!(q.tx_waiting_since, None);
+        assert!(q.no_progress(late + TX_STALL, &mut done));
+        assert_eq!(done.wedged, 1);
+        assert_eq!(q.tx_notes.pending.len(), 1);
+        // A hard kick error restarts the clock and is noted only if no
+        // stall is pending a recovery note.
+        q.hard_stall(late, &io::Error::from_raw_os_error(libc::ENETDOWN));
+        assert_eq!(q.tx_age.batches[0].1, late);
+        assert_eq!(q.tx_notes.pending.len(), 1);
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore = "sockets, memfd and mmap of an fd")]
+    fn a_hard_kick_error_notes_its_cause_and_the_datagrams_held() {
+        let mut r = rig(1, cfg(8, 2048));
+        r.set("127.0.0.1", Ok(hop(LOCAL, PEER_MAC)), false);
+        r.path.queues[0].kick = kick_enetdown;
+        let n = sa("127.0.0.1:9");
+        let _ = r.send(&[(n, fill(10, 1)), (n, fill(11, 2))], -1);
+        let q = r.path.queues[0].queue_id;
+        assert_eq!(
+            r.path.drain_tx_notes(),
+            vec![TxRingNote::Stalled {
+                queue: q,
+                cause: TxStallCause::KickError(
+                    io::Error::from_raw_os_error(libc::ENETDOWN).to_string()
+                ),
+                stranded: 2
+            }]
+        );
+        assert!(r.path.drain_tx_notes().is_empty(), "drained");
+        // The ring completes again: the recovery note.
+        r.path.queues[0].stalled_until = None;
+        r.path.queues[0].kick = kick_sendto;
+        let tx = r.tx(0);
+        r.k[0].comp.produce(&[tx[0].addr, tx[1].addr]);
+        r.path.service();
+        assert_eq!(
+            r.path.drain_tx_notes(),
+            vec![TxRingNote::Draining { queue: q }]
+        );
     }
 
     #[test]
@@ -3755,21 +4169,27 @@ mod tests {
         let near = udp("127.0.0.1:0");
         let fb = udp("127.0.0.1:0");
         let n = near.local_addr().unwrap();
-        let mut r = wedged_rig(n);
+        let mut r = rig(1, cfg(8, 2048));
+        r.set("127.0.0.1", Ok(hop(LOCAL, PEER_MAC)), false);
+        // Three datagrams with the kernel: all three are counted, not 1.
+        r.send(&[(n, fill(10, 1)), (n, fill(20, 7)), (n, fill(21, 8))], -1)
+            .unwrap();
+        age_out(&mut r.path.queues[0]);
         r.path.service();
         assert!(r.path.queues[0].stalled());
         assert!(!r.path.tx_pending());
-        assert_eq!(ld(&r.c().tx_errors), 1);
+        assert_eq!(ld(&r.c().tx_errors), 3);
+        assert_eq!(r.path.drain_tx_notes().len(), 1);
         let until = r.path.queues[0].stalled_until;
         // While stalled: new datagrams go on the kernel socket, and the
         // stall is neither pushed out nor counted again.
         r.send(&[(n, fill(11, 2))], fb.as_raw_fd()).unwrap();
         assert_eq!(got_n(&near, 1), vec![11]);
         assert_eq!(ld(&r.c().tx_stalled), 1);
-        assert_eq!(ld(&r.c().tx_errors), 1);
+        assert_eq!(ld(&r.c().tx_errors), 3);
         assert_eq!(r.path.queues[0].stalled_until, until);
         r.path.service();
-        assert_eq!(ld(&r.c().tx_errors), 1);
+        assert_eq!(ld(&r.c().tx_errors), 3);
         assert_eq!(r.path.queues[0].stalled_until, until);
     }
 
@@ -3786,15 +4206,16 @@ mod tests {
         // The stall runs out; the probe kick succeeds (a wedged ring says
         // nothing), but the ring still made no progress: stalled again
         // before the batch is staged, and the batch goes on the kernel
-        // socket.
+        // socket. The same stranded datagram is not counted twice.
         r.path.queues[0].stalled_until =
             Some(std::time::Instant::now() - std::time::Duration::from_millis(1));
         r.send(&[(n, fill(12, 3))], fb.as_raw_fd()).unwrap();
         assert_eq!(got_n(&near, 1), vec![12]);
         assert_eq!(r.k[0].tx.len(), on_ring);
         assert!(r.path.queues[0].stalled());
-        assert_eq!(ld(&r.c().tx_errors), 2);
+        assert_eq!(ld(&r.c().tx_errors), 1);
         assert_eq!(ld(&r.c().tx_stalled), 1);
+        assert_eq!(r.path.drain_tx_notes().len(), 1, "one note per episode");
     }
 
     #[test]
@@ -3804,31 +4225,61 @@ mod tests {
         let mut r = wedged_rig(n);
         r.send(&[(n, fill(13, 4))], -1).unwrap();
         assert!(r.path.queues[0].stalled());
+        // The held datagram and the one just put on the ring.
+        assert_eq!(ld(&r.c().tx_errors), 2);
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore = "sockets, memfd and mmap of an fd")]
+    fn a_driver_that_takes_descriptors_and_never_completes_is_stalled() {
+        let n = sa("127.0.0.1:9");
+        let mut r = wedged_rig(n);
+        // The kernel takes the frame off the ring, never completing it:
+        // nothing is outstanding on the ring, but the chunk still ages, so
+        // the idle shard loop stalls the ring.
+        let _ = r.tx(0);
+        assert_eq!(r.path.queues[0].tx.outstanding(), 0);
+        r.path.service();
+        assert!(r.path.queues[0].stalled());
         assert_eq!(ld(&r.c().tx_errors), 1);
     }
 
     #[test]
     #[cfg_attr(miri, ignore = "sockets, memfd and mmap of an fd")]
-    fn a_drained_ring_stops_the_clock_so_an_idle_spell_does_not_stall_it() {
+    fn a_driver_that_completes_when_nudged_is_not_stalled() {
         let n = sa("127.0.0.1:9");
-        let mut r = wedged_rig(n);
-        // The kernel takes the frame off the ring (no completion yet): the
-        // shard loop, not kicking (nothing is outstanding), stops the clock.
+        let mut r = rig(1, cfg(8, 2048));
+        r.set("127.0.0.1", Ok(hop(LOCAL, PEER_MAC)), false);
+        r.send(&[(n, fill(10, 1))], -1).unwrap();
+        // Taken off the ring, held while idle (a lazy driver), past the
+        // limit: the shard loop nudges instead of stalling.
         let tx = r.tx(0);
+        let now = std::time::Instant::now();
+        r.path.queues[0].tx_age.batches[0].1 = now - TX_NO_PROGRESS;
+        r.kicks(0);
         r.path.service();
-        assert_eq!(r.path.queues[0].tx_waiting_since, None);
+        assert!(!r.path.queues[0].stalled());
+        assert_eq!(r.kicks(0), 1, "nudged");
+        // It completes after the kick: progress, the clock and nudge clear.
         r.k[0].comp.produce(&[tx[0].addr]);
+        r.path.queues[0].tx_age.nudged_at = Some(now - TX_NUDGE_GRACE);
         r.path.service();
+        assert!(!r.path.queues[0].stalled());
+        assert_eq!(ld(&r.c().tx_errors), 0);
         assert_eq!(ld(&r.c().tx_packets), 1);
+        assert!(r.path.queues[0].tx_age.batches.is_empty());
+        assert_eq!(r.path.queues[0].tx_age.nudged_at, None);
         // Long after: the next send's frame starts a new clock.
         r.send(&[(n, fill(14, 5))], -1).unwrap();
         assert!(!r.path.queues[0].stalled());
         assert_eq!(ld(&r.c().tx_errors), 0);
-        // A completion with a frame still on the ring stops the clock too.
+        // A completion with a frame still held moves the clock to it: the
+        // newer frame is young, so no stall.
         let tx = r.tx(0);
         r.send(&[(n, fill(15, 6))], -1).unwrap();
         r.k[0].comp.produce(&[tx[0].addr]);
-        r.path.queues[0].tx_waiting_since = Some(std::time::Instant::now() - TX_NO_PROGRESS);
+        r.path.queues[0].tx_age.batches[0].1 = std::time::Instant::now() - TX_NO_PROGRESS;
+        r.path.queues[0].tx_age.nudged_at = Some(std::time::Instant::now() - TX_NUDGE_GRACE);
         r.path.service();
         assert!(!r.path.queues[0].stalled());
         assert_eq!(ld(&r.c().tx_errors), 0);

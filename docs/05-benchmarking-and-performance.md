@@ -49,7 +49,7 @@ For cryptographic threat modeling and anti-DPI verification, see [04-security-an
 > [!IMPORTANT]
 > **Dispel the Myth: yip is NOT an AF_XDP-Only Dataplane**
 > A common misconception among engineers evaluating `yip` is that line-rate multi-gigabit throughput requires `AF_XDP` kernel-bypass, root privileges, and enterprise NIC hardware.
-> **This is entirely false.** The `AF_XDP` data path (`driver=xdp`, #531) is opt-in and experimental, and in copy mode slower than the kernel socket, and `yip`'s **Tier 1 Default Driver** operates on standard, unprivileged Linux sockets (`epoll` + GSO/GRO + `recvmmsg`/`sendmmsg`). Standard sockets deliver **21.56 Gbps** across 8 cores and multi-gigabit single-stream line rates via the parallel crypto worker pool on any Linux 5.x/6.x kernel without custom NICs or eBPF.
+> **This is entirely false.** The `AF_XDP` data path (`driver=xdp`, #531) is opt-in and experimental, and in copy mode expected to be slower than the kernel socket (the raw data from the run that showed it was not kept; to be re-measured on EC2), and `yip`'s **Tier 1 Default Driver** operates on standard, unprivileged Linux sockets (`epoll` + GSO/GRO + `recvmmsg`/`sendmmsg`). Standard sockets deliver **21.56 Gbps** across 8 cores and multi-gigabit single-stream line rates via the parallel crypto worker pool on any Linux 5.x/6.x kernel without custom NICs or eBPF.
 
 Evaluating a transport-layer overlay tunnel like `yip` requires a fundamentally different mental model than evaluating traditional point-to-point tunnels (such as kernel WireGuard or OpenVPN). Traditional tunnels treat the underlying IP transit network as a reliable, lossless pipe, delegating error recovery entirely to upper-layer protocols (primarily TCP). When transit links degrade, this delegation causes catastrophic performance collapse.
 
@@ -253,7 +253,7 @@ Evaluated across dedicated high-BDP network namespaces simulating a 2.0 Gbps phy
 
 ### Universal Kernel Compatibility: Demystifying Driver Tiers
 
-A common misconception is that `yip` requires `AF_XDP` to deliver high performance. It does not; `AF_XDP` is an optional, experimental Tier 3 data path (`driver=xdp`, #531), and in copy mode slower than the kernel socket:
+A common misconception is that `yip` requires `AF_XDP` to deliver high performance. It does not; `AF_XDP` is an optional, experimental Tier 3 data path (`driver=xdp`, #531), and in copy mode expected to be slower than the kernel socket (the raw data from the run that showed it was not kept; to be re-measured on EC2):
 
 | Driver Tier | Implementation | Kernel / Hardware Requirements | Multi-Core Throughput | Privileges Required |
 | :--- | :--- | :--- | :---: | :--- |

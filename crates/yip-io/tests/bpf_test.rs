@@ -256,6 +256,7 @@ fn spec(v4: Option<i32>, v6: Option<i32>) -> XdpFilterSpec {
         local_v6_fd: v6,
         max_frame: 3840,
         frags: false,
+        linear_only: false,
     }
 }
 
@@ -355,7 +356,7 @@ fn filtered_programs_pass_the_verifier() {
     bpf_map_update(v4, &[10, 0, 0, 1], &1u32.to_ne_bytes()).unwrap();
     bpf_map_delete(v4, &[10, 0, 0, 1]).unwrap();
     bpf_map_delete(v4, &[10, 0, 0, 1]).expect("deleting a missing key is fine");
-    for frags in [false, true] {
+    for (frags, linear_only) in [(false, false), (true, false), (true, true)] {
         for (name, a, b) in [
             ("v4 only", Some(v4), None),
             ("v6 only", None, Some(v6)),
@@ -367,9 +368,10 @@ fn filtered_programs_pass_the_verifier() {
                 local_v4_fd: a,
                 local_v6_fd: b,
                 frags,
+                linear_only,
                 ..spec(None, None)
             })
-            .unwrap_or_else(|e| panic!("{name} (frags {frags}): {e}"));
+            .unwrap_or_else(|e| panic!("{name} (frags {frags}, linear_only {linear_only}): {e}"));
             // This kernel (5.18+) takes the multi-buffer program as asked;
             // the single-buffer one is never upgraded.
             assert_eq!(loaded_frags, frags, "{name}");

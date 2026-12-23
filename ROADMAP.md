@@ -33,7 +33,7 @@ it's merged with tests. Dates are deliberately absent; work is shipped as it is 
   core-pinned flow hashing, lock-free chunked nonce dispensers, circular replay windows,
   per-core UMEM slab partitioning with vectorized ring recycling (#172), configurable lazy on-demand paging vs `MAP_POPULATE` and `mlock` page pinning (#173),
   and tunable 32/64/128-datagram syscall burst sizing in `BatchUdpSocket` (#173). The AF_XDP
-  data path (`driver=xdp`, #531) is opt-in and experimental; in copy mode it is slower than the kernel socket.
+  data path (`driver=xdp`, #531) is opt-in and experimental; in copy mode it is expected to be slower than the kernel socket (the raw data from the run that showed it was not kept; to be re-measured on EC2).
 - **Control plane & mesh routing** — multi-peer routing, self-certifying key-derived addresses
   (`fd00::/8`), rendezvous NAT hole-punching with blind relay, CA-gated gossip discovery with
   relayed convergence, dynamic peer management, and headless daemon operation via UNIX domain
