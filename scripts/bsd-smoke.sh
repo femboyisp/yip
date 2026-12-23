@@ -134,6 +134,7 @@ ipv4=$4/24
 control_socket=$WORK/$1.sock
 [peer]
 public_key=$(field "$5" public)
+pq_public_key=$(field "$5" pq_public)
 endpoint=$6:$PORT
 allowed_ips=$7/32
 EOF
@@ -190,6 +191,13 @@ done
 [ "$ok" = 1 ] || { echo "FAIL: no IPv6 reply from $V6_B"; exit 1; }
 log "IPv6 $V6_B through the tunnel"
 
+# Handshakes go out with DF clear; none may have been dropped (#415).
+if grep -h 'DF-clear send' "$WORK/a.log" "$WORK/b.log"; then
+	echo "FAIL: a DF-clear send was dropped"
+	exit 1
+fi
+log "no DF-clear send dropped"
+
 # The control socket answers by role, from the peer's credentials.
 "$YIPD" status -c "$WORK/a.sock" >/dev/null
 log "control socket answers root"
@@ -218,4 +226,10 @@ rm -f "$WORK/a.pid"
 sleep 2
 [ "$(route_if 10.88.0.1)" = lo0 ] || { echo "FAIL: the operator's route went with yipd"; exit 1; }
 log "an operator's route survives yipd's start and stop"
+# The interface yipd created went with it (SIGTERM).
+if [ "$OS" = FreeBSD ] && ifconfig "$DEV_A" >/dev/null 2>&1; then
+	echo "FAIL: $DEV_A is still there after SIGTERM"
+	exit 1
+fi
+log "$DEV_A went with yipd"
 log "PASS"

@@ -397,7 +397,17 @@ What differs from Linux:
   OpenBSD cannot rename interfaces, so use a `tunN` name (`device=tun0`);
   only `/dev/tun0`–`tun3` exist by default (`cd /dev && sh MAKEDEV tun4` for
   more). yipd removes only an interface it created: a `tunN` that was there
-  before it started stays.
+  before it started stays. On FreeBSD an interface yipd created goes when
+  it stops: with its last close where the kernel has `TUNSTRANSIENT`,
+  otherwise yipd destroys it on SIGTERM or SIGINT (`service yipd stop`).
+- **Listening on `[::]`.** On FreeBSD `listen=[::]:443` takes IPv4 too, as
+  on Linux (yipd clears `IPV6_V6ONLY`). OpenBSD's IPv6 sockets are always
+  IPv6-only, so there `[::]` takes IPv6 only: listen on `0.0.0.0` for IPv4.
+- **Path MTU.** yipd sets DF on its UDP socket (`IP_DONTFRAG`,
+  `IPV6_DONTFRAG`) so its path MTU probes are lost rather than fragmented,
+  and clears it for the datagrams that must get through (handshakes).
+  OpenBSD has no IPv4 DF option: on an IPv4 socket there path MTU discovery
+  is off and the symbol size stays at the 1120-byte floor (logged at start).
 - **Addresses and routes** are set with `ifconfig` and `route`. A tun
   interface is point-to-point, so `ipv4=10.77.0.1/24` becomes the host
   address plus a route for `10.77.0.0/24` over the device. yipd never
@@ -422,6 +432,8 @@ What differs from Linux:
     by default): past it, packets queued for local delivery are dropped
     (`netstat -Q`).
 - **Data path.** The portable `recvmmsg`/`sendmmsg` poll loop, on `kqueue`.
+  A send to a peer the kernel cannot reach right now (`EHOSTDOWN`,
+  `EHOSTUNREACH`, `ENETUNREACH`, `ENETDOWN`) loses that datagram only.
   io_uring, AF_XDP (`driver=xdp`), UDP GSO/GRO, TUN offload and
   `SO_REUSEPORT` steering are Linux-only and fall back cleanly; there is one
   worker shard (`shards` above 1 is refused: a tun device has one queue).

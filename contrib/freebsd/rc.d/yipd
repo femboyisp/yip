@@ -24,7 +24,9 @@ load_rc_config "$name"
 : "${yipd_config:=/usr/local/etc/yip/yipd.conf}"
 : "${yipd_logfile:=/var/log/yipd.log}"
 
-: "${yipd_program:=/usr/local/bin/yipd}"
+# Not `yipd_program`: rc.subr takes ${name}_program as an override for
+# `command`, which must stay daemon(8).
+: "${yipd_binary:=/usr/local/bin/yipd}"
 
 # daemon(8) supervises yipd and restarts it if it exits (as systemd's
 # Restart=always does). The pidfile (-P) holds daemon(8)'s own pid, so
@@ -33,11 +35,13 @@ load_rc_config "$name"
 #
 # yipd refuses to start if its device name (e.g. yip0) is already taken,
 # and daemon(8) then retries every 3 s, logging why in ${yipd_logfile}.
-# On FreeBSD 13+ the interface goes with yipd (TUNSTRANSIENT); on older
-# kernels one left by a killed yipd must go first: `ifconfig yip0 destroy`.
+# yipd supports FreeBSD 14 and later. The interface goes when yipd stops:
+# with its last close where the kernel has TUNSTRANSIENT, otherwise yipd
+# destroys it on SIGTERM (`service yipd stop`). One left by a yipd killed
+# with SIGKILL on such a kernel must go first: `ifconfig yip0 destroy`.
 pidfile="/var/run/${name}.pid"
 command="/usr/sbin/daemon"
-command_args="-f -r -R 3 -P ${pidfile} -o ${yipd_logfile} ${yipd_program} ${yipd_config}"
+command_args="-f -r -R 3 -P ${pidfile} -o ${yipd_logfile} ${yipd_binary} ${yipd_config}"
 required_files="${yipd_config}"
 start_precmd="${name}_prestart"
 

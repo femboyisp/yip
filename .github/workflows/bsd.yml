@@ -1,7 +1,9 @@
 name: BSD
 # FreeBSD and OpenBSD (#415): build, clippy and tests in a real VM of each,
 # then a two-node tunnel smoke test (scripts/bsd-smoke.sh): two yipd in
-# separate network stacks on one host, and a ping through the tunnel.
+# separate network stacks on one host, and a ping through the tunnel. The
+# smoke test runs even when the unit tests fail. FreeBSD also runs the rc.d
+# script (scripts/bsd-rc.sh).
 on:
   push:
     branches: [main]
@@ -54,13 +56,19 @@ jobs:
             # raise both, as a busy yipd host should (docs). The tests ask
             # for 16 MiB buffers, which needs maxsockbuf above 18 MiB.
             sysctl kern.ipc.maxsockbuf=67108864 net.inet.ip.intr_queue_maxlen=4096
-            cargo clippy --workspace --all-targets --locked -- -D warnings
+            cargo build -p yipd --locked
+            # Every check runs even when one before it fails (the tunnel
+            # smoke test above all); the job fails if any did.
+            rc=0
             cargo test --workspace --locked --no-fail-fast || {
               netstat -Q | grep -E 'Name|ip ' || true
               netstat -s -p udp | grep -iE 'full socket|dropped' || true
-              exit 1
+              echo "::error::cargo test failed"; rc=1
             }
-            sh scripts/bsd-smoke.sh target/debug/yipd
+            sh scripts/bsd-smoke.sh target/debug/yipd || { echo "::error::smoke test failed"; rc=1; }
+            sh scripts/bsd-rc.sh target/debug/yipd || { echo "::error::rc.d test failed"; rc=1; }
+            cargo clippy --workspace --all-targets --locked -- -D warnings || { echo "::error::clippy failed"; rc=1; }
+            exit $rc
     env:
       CARGO_TERM_COLOR: always
       # The toolchain rust-toolchain.toml pins, without its Linux targets.
@@ -97,8 +105,12 @@ jobs:
             # lints differ from the pinned one's, so clippy for OpenBSD runs
             # from Linux (the openbsd-clippy job).
             cargo build --workspace --all-targets --locked
-            cargo test --workspace --locked --no-fail-fast
-            sh scripts/bsd-smoke.sh target/debug/yipd
+            # The smoke test runs even when the tests fail; the job fails if
+            # either did.
+            rc=0
+            cargo test --workspace --locked --no-fail-fast || { echo "::error::cargo test failed"; rc=1; }
+            sh scripts/bsd-smoke.sh target/debug/yipd || { echo "::error::smoke test failed"; rc=1; }
+            exit $rc
     env:
       CARGO_TERM_COLOR: always
       CARGO_PROFILE_DEV_DEBUG: '0'

@@ -32,3 +32,62 @@ pub(crate) fn write(fd: RawFd, buf: &[u8]) -> libc::ssize_t {
     // reads it.
     unsafe { libc::write(fd, buf.as_ptr().cast(), buf.len()) }
 }
+
+/// How often, at most, [`note_full_queue`] logs.
+#[cfg(not(target_os = "linux"))]
+const FULL_QUEUE_LOG_EVERY_MS: u64 = 10_000;
+
+/// Packets dropped on a full TUN queue since the last log.
+#[cfg(not(target_os = "linux"))]
+static FULL_QUEUE_DROPS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// When it last logged, in ms since [`full_queue_epoch`] (0: never).
+#[cfg(not(target_os = "linux"))]
+static FULL_QUEUE_LOGGED_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+#[cfg(not(target_os = "linux"))]
+fn full_queue_epoch() -> std::time::Instant {
+    static EPOCH: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+    *EPOCH.get_or_init(std::time::Instant::now)
+}
+
+/// A packet `who` wrote to a TUN fd was dropped with `ENOBUFS`: the BSDs'
+/// netisr queue is full, which under load happens at packet rate. Counted,
+/// and logged at most every 10 s with the count, not once per packet.
+#[cfg(not(target_os = "linux"))]
+pub(crate) fn note_full_queue(who: &str) {
+    use std::sync::atomic::Ordering;
+    FULL_QUEUE_DROPS.fetch_add(1, Ordering::Relaxed);
+    // 1 + elapsed, so the first call (elapsed 0) is not "never logged".
+    let now = 1 + u64::try_from(full_queue_epoch().elapsed().as_millis()).unwrap_or(u64::MAX - 1);
+    let last = FULL_QUEUE_LOGGED_MS.load(Ordering::Relaxed);
+    if full_queue_log_due(last, now)
+        && FULL_QUEUE_LOGGED_MS
+            .compare_exchange(last, now, Ordering::Relaxed, Ordering::Relaxed)
+            .is_ok()
+    {
+        let n = FULL_QUEUE_DROPS.swap(0, Ordering::Relaxed);
+        eprintln!(
+            "{who}: tun queue full (ENOBUFS): {n} packet(s) dropped; raise \
+             net.inet.ip.intr_queue_maxlen if this persists"
+        );
+    }
+}
+
+/// Whether a log is due at `now_ms`, last one at `last_ms` (0: never).
+#[cfg(not(target_os = "linux"))]
+fn full_queue_log_due(last_ms: u64, now_ms: u64) -> bool {
+    last_ms == 0 || now_ms.saturating_sub(last_ms) >= FULL_QUEUE_LOG_EVERY_MS
+}
+
+#[cfg(all(test, not(target_os = "linux")))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_full_queue_is_logged_at_most_every_10_s() {
+        assert!(full_queue_log_due(0, 1));
+        assert!(!full_queue_log_due(1, 9_999));
+        assert!(full_queue_log_due(1, 10_001));
+        assert!(!full_queue_log_due(5_000, 14_999));
+    }
+}

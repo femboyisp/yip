@@ -257,7 +257,7 @@ fn open_tun(name: &str) -> Result<(std::fs::File, String, bool), DeviceError> {
 
 /// Destroy interface `name`, best effort.
 #[cfg(target_os = "freebsd")]
-fn destroy(name: &str) {
+pub(crate) fn destroy(name: &str) {
     if let Ok(mut ifr) = IfReq::named(name) {
         let _ = if_ioctl(SIOCIFDESTROY, &mut ifr);
     }
@@ -275,6 +275,11 @@ impl Teardown {
     pub(crate) fn new(fd: RawFd, destroy: Option<String>) -> io::Result<Self> {
         af_frame::register(fd)?;
         Ok(Self { fd, destroy })
+    }
+
+    /// The interface this destroys when dropped, if any.
+    pub(crate) fn destroys(&self) -> Option<&str> {
+        self.destroy.as_deref()
     }
 
     /// The same for `fd`, a duplicate of the device's fd: registered, and

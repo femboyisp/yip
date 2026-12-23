@@ -725,7 +725,13 @@ fn send_to_tun(tun_fd: RawFd, buf: &[u8]) {
     // harmful than a busy-loop.
     let rc = crate::tun_fd::write(tun_fd, buf);
     if rc < 0 {
-        eprintln!("poll: tun write error: {}", io::Error::last_os_error());
+        let e = io::Error::last_os_error();
+        #[cfg(not(target_os = "linux"))]
+        if e.raw_os_error() == Some(libc::ENOBUFS) {
+            crate::tun_fd::note_full_queue("poll");
+            return;
+        }
+        eprintln!("poll: tun write error: {e}");
     }
 }
 
@@ -799,9 +805,26 @@ pub fn send_mmsg(
             crate::local_mtu::note_too_big(datagrams[0].dst);
             return Ok(1);
         }
+        if is_unreachable_drop(raw, cfg!(target_os = "linux")) {
+            return Ok(1);
+        }
         return Err(e);
     }
     Ok(usize::try_from(ret).expect("non-negative sendmmsg return fits usize"))
+}
+
+/// Whether a send that failed with `raw` lost only its first datagram, the
+/// rest of the batch going on: off Linux (`linux` false), a destination the
+/// kernel knows it cannot reach now (`EHOSTDOWN` once ARP/ND gave up on a
+/// LAN peer, `EHOSTUNREACH`, `ENETUNREACH`, `ENETDOWN`). The BSDs report
+/// these from the send itself, so one unreachable peer would otherwise end
+/// the loop. Linux keeps its handling, unchanged.
+fn is_unreachable_drop(raw: i32, linux: bool) -> bool {
+    !linux
+        && matches!(
+            raw,
+            libc::EHOSTDOWN | libc::EHOSTUNREACH | libc::ENETUNREACH | libc::ENETDOWN
+        )
 }
 
 /// Send up to `indices.len().min(MAX_DATAGRAM_BATCH)` indexed datagrams from `tx` in one
@@ -865,6 +888,9 @@ pub fn send_mmsg_indexed(
             if let Some(&first) = indices.first() {
                 crate::local_mtu::note_too_big(tx[first].dst);
             }
+            return Ok(1);
+        }
+        if is_unreachable_drop(raw, cfg!(target_os = "linux")) {
             return Ok(1);
         }
         return Err(e);
@@ -2242,10 +2268,26 @@ mod tests {
         }
     }
 
+    /// Off Linux an unreachable destination costs one datagram, not the loop.
+    #[test]
+    fn an_unreachable_destination_loses_one_datagram_off_linux_only() {
+        for raw in [
+            libc::EHOSTDOWN,
+            libc::EHOSTUNREACH,
+            libc::ENETUNREACH,
+            libc::ENETDOWN,
+        ] {
+            assert!(is_unreachable_drop(raw, false), "{raw}");
+            assert!(!is_unreachable_drop(raw, true), "{raw} on Linux");
+        }
+        for raw in [libc::EBADF, libc::EINVAL, libc::EACCES, 0] {
+            assert!(!is_unreachable_drop(raw, false), "{raw}");
+        }
+    }
+
     /// DF-clear datagrams, flagged or to a held destination, go first and
-    /// one by one; the rest keep their order and batching. DF-clear sends
-    /// exist only on Linux (elsewhere they are dropped, and logged).
-    #[cfg(target_os = "linux")]
+    /// one by one; the rest keep their order and batching. Every system:
+    /// handshakes go out this way (#415 found them dropped on the BSDs).
     #[test]
     fn flush_tx_sends_df_clear_datagrams_first() {
         let _serial = crate::local_mtu::DF_CLEAR_TEST_LOCK
@@ -2258,7 +2300,9 @@ mod tests {
         held.set_read_timeout(Some(std::time::Duration::from_secs(2)))
             .unwrap();
         let sock = UdpSocket::bind("127.0.0.1:0").unwrap();
-        crate::set_no_fragment(&sock).unwrap();
+        // OpenBSD has no IPv4 DF option: the sends are plain there.
+        let df = crate::set_no_fragment(&sock).is_ok();
+        assert_eq!(df, !cfg!(target_os = "openbsd"));
         let dg = |b: u8, dst, df_clear| EgressDatagram {
             fate: u16::from(b),
             dst,
@@ -2279,7 +2323,7 @@ mod tests {
                 })
                 .collect();
             assert_eq!(got, [3, 1, 2], "gso {gso_on}");
-            assert!(crate::is_no_fragment(&sock).unwrap());
+            assert_eq!(crate::is_no_fragment(&sock).unwrap(), df);
         }
         // A held destination: everything to it goes DF-clear, first.
         let held_to = held.local_addr().unwrap();

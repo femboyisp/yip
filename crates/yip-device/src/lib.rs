@@ -15,6 +15,14 @@ mod bsd;
 #[cfg(any(target_os = "freebsd", target_os = "openbsd"))]
 pub use bsd::af_frame;
 
+/// Destroy the interface `name` (FreeBSD), best effort: for a process ending
+/// on a signal, which skips the device's own drop
+/// ([`TunTap::destroyed_on_close`] names the interface).
+#[cfg(target_os = "freebsd")]
+pub fn destroy_interface(name: &str) {
+    bsd::destroy(name);
+}
+
 use std::io;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 
@@ -731,6 +739,13 @@ impl TunTap {
     /// Set the MTU of this device. Requires root.
     pub fn set_mtu(&self, mtu: u32) -> Result<(), DeviceError> {
         bsd::set_mtu(&self.name, mtu)
+    }
+
+    /// The interface yipd destroys when this device closes, on FreeBSD
+    /// where the kernel could not make it transient; `None` otherwise (the
+    /// kernel removes it with the last close, or it is not yipd's).
+    pub fn destroyed_on_close(&self) -> Option<&str> {
+        self.teardown.destroys()
     }
 
     /// The transmit queue length is a Linux knob: unsupported here.

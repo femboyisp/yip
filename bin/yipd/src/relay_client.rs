@@ -557,7 +557,8 @@ fn send_socketpair(sock: &UnixDatagram, env: &[u8]) -> io::Result<()> {
 /// A full socketpair: `WouldBlock` on Linux, `ENOBUFS` on the BSDs, where a
 /// datagram socket's receiver has no room.
 fn is_backpressure(e: &io::Error) -> bool {
-    e.kind() == io::ErrorKind::WouldBlock || e.raw_os_error() == Some(libc::ENOBUFS)
+    e.kind() == io::ErrorKind::WouldBlock
+        || (cfg!(not(target_os = "linux")) && e.raw_os_error() == Some(libc::ENOBUFS))
 }
 
 /// Drain every datagram currently available on `sock` (non-blocking),

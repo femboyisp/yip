@@ -439,7 +439,11 @@ pub fn apply(ops: &mut dyn RouteOps, k: &mut Kernel, desired: &BTreeSet<Route>) 
     let stale: Vec<Route> = k.routes.difference(&want_routes).copied().collect();
     for r in stale {
         if let Err(e) = ops.delete(r) {
-            eprintln!("yipd: ctrl route removal: {e}");
+            // A BSD refusal (`SysRoute`) is logged once per prefix; any
+            // other error (all of `IpRoute`'s) every time, as before.
+            if crate::netcfg::first_refusal(&e) {
+                eprintln!("yipd: ctrl route removal: {e}");
+            }
         }
         k.routes.remove(&r);
     }
@@ -483,7 +487,11 @@ pub fn apply(ops: &mut dyn RouteOps, k: &mut Kernel, desired: &BTreeSet<Route>) 
             Ok(()) => {
                 k.routes.insert(r);
             }
-            Err(e) => eprintln!("yipd: ctrl route install: {e}"),
+            Err(e) => {
+                if crate::netcfg::first_refusal(&e) {
+                    eprintln!("yipd: ctrl route install: {e}");
+                }
+            }
         }
     }
 

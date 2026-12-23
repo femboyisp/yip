@@ -763,7 +763,12 @@ pub fn set_socket_buffers(sock: &UdpSocket, bytes: usize) -> io::Result<()> {
 /// `PROBE` rather than `DO`: ICMP "fragmentation needed" messages, which
 /// anyone on the path can forge, do not shrink what the socket may send.
 ///
-/// A no-op on other platforms.
+/// On FreeBSD and OpenBSD the same is asked with `IP_DONTFRAG` and
+/// `IPV6_DONTFRAG` (DF set; the kernel never fragments). OpenBSD has no
+/// IPv4 option, so an IPv4 socket there (and the IPv4 side of a dual-stack
+/// one, where the option does not reach it) fails with `Unsupported`, and
+/// [`is_no_fragment`] says false: the caller then cannot rely on probes
+/// being lost (yipd pins its symbol size at the PLPMTUD floor).
 pub fn set_no_fragment(sock: &UdpSocket) -> io::Result<()> {
     #[cfg(target_os = "linux")]
     {
@@ -806,12 +811,94 @@ pub fn set_no_fragment(sock: &UdpSocket) -> io::Result<()> {
         }
     }
     #[cfg(not(target_os = "linux"))]
-    let _ = sock;
+    {
+        let fd = sock.as_raw_fd();
+        let is_v6 = sock.local_addr()?.is_ipv6();
+        if is_v6 {
+            set_int_opt(fd, libc::IPPROTO_IPV6, libc::IPV6_DONTFRAG, 1)?;
+        }
+        if !is_v6 || !is_v6_only(sock)? {
+            let Some((level, name)) = dontfrag_option(false) else {
+                return Err(io::Error::new(
+                    io::ErrorKind::Unsupported,
+                    "this system has no option to keep IPv4 datagrams from fragmenting",
+                ));
+            };
+            set_int_opt(fd, level, name, 1)?;
+        }
+    }
     Ok(())
 }
 
+/// The option that sets DF on a datagram, IPv6 (`v6`) or IPv4: `(level,
+/// name)`. FreeBSD has both; OpenBSD only the IPv6 one.
+#[cfg(not(target_os = "linux"))]
+pub(crate) fn dontfrag_option(v6: bool) -> Option<(libc::c_int, libc::c_int)> {
+    if v6 {
+        return Some((libc::IPPROTO_IPV6, libc::IPV6_DONTFRAG));
+    }
+    #[cfg(target_os = "freebsd")]
+    return Some((libc::IPPROTO_IP, libc::IP_DONTFRAG));
+    #[cfg(not(target_os = "freebsd"))]
+    None
+}
+
+/// `setsockopt` of one `c_int` option.
+#[cfg(not(target_os = "linux"))]
+pub(crate) fn set_int_opt(
+    fd: std::os::fd::RawFd,
+    level: libc::c_int,
+    name: libc::c_int,
+    value: libc::c_int,
+) -> io::Result<()> {
+    // SAFETY: `fd` is an open socket; `value` is a live `c_int` whose size is
+    // passed as the option length.
+    let rc = unsafe {
+        libc::setsockopt(
+            fd,
+            level,
+            name,
+            std::ptr::from_ref(&value).cast::<libc::c_void>(),
+            libc::socklen_t::try_from(std::mem::size_of::<libc::c_int>())
+                .expect("c_int size fits socklen_t"),
+        )
+    };
+    if rc == 0 {
+        Ok(())
+    } else {
+        Err(io::Error::last_os_error())
+    }
+}
+
+/// `getsockopt` of one `c_int` option.
+#[cfg(not(target_os = "linux"))]
+pub(crate) fn get_int_opt(
+    fd: std::os::fd::RawFd,
+    level: libc::c_int,
+    name: libc::c_int,
+) -> io::Result<libc::c_int> {
+    let mut value: libc::c_int = 0;
+    let mut len = libc::socklen_t::try_from(std::mem::size_of::<libc::c_int>())
+        .expect("c_int size fits socklen_t");
+    // SAFETY: `fd` is an open socket; `value` and `len` are live locals sized
+    // for a `c_int`.
+    let rc = unsafe {
+        libc::getsockopt(
+            fd,
+            level,
+            name,
+            std::ptr::from_mut(&mut value).cast::<libc::c_void>(),
+            &raw mut len,
+        )
+    };
+    if rc == 0 {
+        Ok(value)
+    } else {
+        Err(io::Error::last_os_error())
+    }
+}
+
 /// Whether the IPv6 socket `sock` is IPv6-only (`IPV6_V6ONLY`).
-#[cfg(target_os = "linux")]
 fn is_v6_only(sock: &UdpSocket) -> io::Result<bool> {
     let mut value: libc::c_int = 0;
     let mut len = libc::socklen_t::try_from(std::mem::size_of::<libc::c_int>())
@@ -835,7 +922,9 @@ fn is_v6_only(sock: &UdpSocket) -> io::Result<bool> {
 }
 
 /// Whether [`set_no_fragment`] is in effect on `sock` (for both families, on
-/// a dual-stack IPv6 socket). Always `true` on other platforms.
+/// a dual-stack IPv6 socket). On FreeBSD and OpenBSD, whether DF is set for
+/// every family the socket sends: false where it cannot be (an IPv4 socket
+/// on OpenBSD).
 pub fn is_no_fragment(sock: &UdpSocket) -> io::Result<bool> {
     #[cfg(target_os = "linux")]
     {
@@ -872,8 +961,19 @@ pub fn is_no_fragment(sock: &UdpSocket) -> io::Result<bool> {
     }
     #[cfg(not(target_os = "linux"))]
     {
-        let _ = sock;
-        Ok(true)
+        let fd = sock.as_raw_fd();
+        // An option the socket does not take is DF not set.
+        let on = |(level, name): (libc::c_int, libc::c_int)| {
+            get_int_opt(fd, level, name).is_ok_and(|v| v != 0)
+        };
+        let is_v6 = sock.local_addr()?.is_ipv6();
+        if is_v6 && !on((libc::IPPROTO_IPV6, libc::IPV6_DONTFRAG)) {
+            return Ok(false);
+        }
+        if is_v6 && is_v6_only(sock)? {
+            return Ok(true);
+        }
+        Ok(dontfrag_option(false).is_some_and(on))
     }
 }
 
@@ -990,19 +1090,34 @@ mod tests {
     #[test]
     fn set_no_fragment_on_v4_and_dual_stack_sockets() {
         let v4 = UdpSocket::bind("127.0.0.1:0").unwrap();
-        assert!(!is_no_fragment(&v4).unwrap() || cfg!(not(target_os = "linux")));
-        set_no_fragment(&v4).unwrap();
-        assert!(is_no_fragment(&v4).unwrap());
+        assert!(!is_no_fragment(&v4).unwrap());
+        if cfg!(target_os = "openbsd") {
+            // No IPv4 DF option there: said so, and never claimed.
+            let e = set_no_fragment(&v4).unwrap_err();
+            assert_eq!(e.kind(), io::ErrorKind::Unsupported);
+            assert!(!is_no_fragment(&v4).unwrap());
+        } else {
+            set_no_fragment(&v4).unwrap();
+            assert!(is_no_fragment(&v4).unwrap());
+        }
         if let Ok(v6) = UdpSocket::bind("[::]:0") {
-            #[cfg(target_os = "linux")]
-            assert!(!is_v6_only(&v6).unwrap());
-            set_no_fragment(&v6).unwrap();
-            assert!(is_no_fragment(&v6).unwrap());
+            // Dual-stack where the system allows it; OpenBSD's are IPv6-only.
+            let v6only = is_v6_only(&v6).unwrap();
+            if cfg!(target_os = "linux") {
+                assert!(!v6only);
+            }
+            match set_no_fragment(&v6) {
+                Ok(()) => assert!(is_no_fragment(&v6).unwrap()),
+                // A dual-stack BSD socket whose IPv4 side takes no DF option.
+                Err(_) if cfg!(not(target_os = "linux")) && !v6only => {
+                    assert!(!is_no_fragment(&v6).unwrap());
+                }
+                Err(e) => panic!("{e}"),
+            }
         }
     }
 
     /// An IPv6-only socket takes the IPv6 option; it has no IPv4 side.
-    #[cfg(target_os = "linux")]
     #[test]
     fn set_no_fragment_on_an_ipv6_only_socket() {
         use socket2::{Domain, Protocol, Socket, Type};
