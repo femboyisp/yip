@@ -847,8 +847,7 @@ pub fn rx_queues_in_use(ifname: &str) -> io::Result<Option<u32>> {
     // SAFETY: `fd` is the socket just opened; `ifr` names the interface and
     // points `ifru_data` at `ch`, a live `ethtool_channels` the kernel fills
     // in. Both outlive the call.
-    // The request is `c_ulong` on glibc and `c_int` on musl: `libc::Ioctl`.
-    let rc = cvt(unsafe { libc::ioctl(fd, libc::SIOCETHTOOL as libc::Ioctl, &raw mut ifr) });
+    let rc = cvt(unsafe { libc::ioctl(fd, libc::SIOCETHTOOL as crate::IoctlReq, &raw mut ifr) });
     // SAFETY: `fd` was opened above and is closed once.
     unsafe {
         libc::close(fd);

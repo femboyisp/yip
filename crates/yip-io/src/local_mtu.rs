@@ -284,8 +284,7 @@ mod linux {
         let rc = unsafe {
             libc::ioctl(
                 sock.as_raw_fd(),
-                // `c_ulong` on glibc, `c_int` on musl.
-                libc::SIOCGIFMTU as libc::Ioctl,
+                libc::SIOCGIFMTU as crate::IoctlReq,
                 std::ptr::from_mut(&mut req),
             )
         };

@@ -81,6 +81,13 @@ pub(crate) type MmsgLen = libc::size_t;
 #[cfg(not(target_os = "freebsd"))]
 pub(crate) type MmsgLen = libc::c_uint;
 
+// ioctl(2)'s request argument: `c_int` in musl, `c_ulong` in glibc. Used
+// only by Linux code.
+#[cfg(all(target_os = "linux", target_env = "musl"))]
+pub(crate) type IoctlReq = libc::c_int;
+#[cfg(all(target_os = "linux", not(target_env = "musl")))]
+pub(crate) type IoctlReq = libc::c_ulong;
+
 /// Steering of `SO_REUSEPORT` sockets.
 pub mod reuseport;
 
