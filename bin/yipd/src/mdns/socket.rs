@@ -291,6 +291,46 @@ pub fn bind_mdns_ipv6(ifaces: &[LocalInterface]) -> Option<UdpSocket> {
     Some(sock.into())
 }
 
+/// Send an IPv4 mDNS multicast datagram out every bound interface with an IPv4
+/// address (via `IP_MULTICAST_IF`), falling back to a single default `send_to`
+/// only when no bound IPv4 interface is present.
+pub fn send_multicast_v4(sock: &UdpSocket, wire: &[u8], bound_interfaces: &[LocalInterface]) {
+    let dst = SocketAddrV4::new(MDNS_IPV4_GROUP, MDNS_PORT);
+    let sock_ref = socket2::SockRef::from(sock);
+    let mut sent_any = false;
+    for iface in bound_interfaces {
+        if let Some((iface_ipv4, _)) = iface.ipv4 {
+            let _ = sock_ref.set_multicast_if_v4(&iface_ipv4);
+            let _ = sock.send_to(wire, dst);
+            sent_any = true;
+        }
+    }
+    if !sent_any {
+        let _ = sock.send_to(wire, dst);
+    }
+}
+
+/// Send an IPv6 mDNS multicast datagram out every bound interface with a
+/// non-zero interface index (via `IPV6_MULTICAST_IF` and scoped destination
+/// `ff02::fb%ifindex`), falling back to a single default `send_to` only when no
+/// bound IPv6 interface is present.
+pub fn send_multicast_v6(sock: &UdpSocket, wire: &[u8], bound_interfaces: &[LocalInterface]) {
+    let sock_ref = socket2::SockRef::from(sock);
+    let mut sent_any = false;
+    for iface in bound_interfaces {
+        if iface.index != 0 {
+            let _ = sock_ref.set_multicast_if_v6(iface.index);
+            let dst = SocketAddrV6::new(MDNS_IPV6_GROUP, MDNS_PORT, 0, iface.index);
+            let _ = sock.send_to(wire, dst);
+            sent_any = true;
+        }
+    }
+    if !sent_any {
+        let dst = SocketAddrV6::new(MDNS_IPV6_GROUP, MDNS_PORT, 0, 0);
+        let _ = sock.send_to(wire, dst);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

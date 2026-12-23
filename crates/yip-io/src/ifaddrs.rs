@@ -137,7 +137,7 @@ fn getifaddrs_interfaces() -> io::Result<Vec<LocalInterfaceInfo>> {
                     if entry.ipv4.is_none() {
                         let mask = match sockaddr_ip(ifa.ifa_netmask) {
                             Some(IpAddr::V4(m)) => m,
-                            _ => Ipv4Addr::new(255, 255, 255, 0),
+                            _ => Ipv4Addr::new(255, 255, 255, 255),
                         };
                         entry.ipv4 = Some((v4, mask));
                     }

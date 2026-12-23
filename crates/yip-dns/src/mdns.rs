@@ -289,12 +289,21 @@ pub fn encode_mdns_packet(pkt: &MdnsPacket, legacy_unicast: bool) -> Vec<u8> {
         out.extend_from_slice(&wire_qclass.to_be_bytes());
     }
 
+    let mut ancount = 0u16;
     for rec in &pkt.answers {
-        encode_mdns_rr(rec, legacy_unicast, &mut out);
+        if encode_mdns_rr(rec, legacy_unicast, &mut out) {
+            ancount = ancount.saturating_add(1);
+        }
     }
+    let mut arcount = 0u16;
     for rec in &pkt.additionals {
-        encode_mdns_rr(rec, legacy_unicast, &mut out);
+        if encode_mdns_rr(rec, legacy_unicast, &mut out) {
+            arcount = arcount.saturating_add(1);
+        }
     }
+
+    out[6..8].copy_from_slice(&ancount.to_be_bytes());
+    out[10..12].copy_from_slice(&arcount.to_be_bytes());
 
     out
 }
@@ -560,7 +569,10 @@ pub fn split_response_packets(records: &[MdnsRecord]) -> (Vec<Vec<u8>>, usize) {
 
     for rec in records {
         scratch.clear();
-        encode_mdns_rr(rec, false, &mut scratch);
+        if !encode_mdns_rr(rec, false, &mut scratch) {
+            oversized_dropped += 1;
+            continue;
+        }
         let rr_len = scratch.len();
 
         if rr_len > MDNS_MAX_SINGLE_RR || DNS_HEADER_LEN + rr_len > MDNS_MAX_MESH_PAYLOAD {
@@ -834,6 +846,22 @@ impl PeerServiceCatalog {
         Ok(records.len())
     }
 
+    /// Return the deduplicated, lowercased normalized `SRV.target` hostnames
+    /// currently cached for `peer`.
+    #[must_use]
+    pub fn peer_srv_targets(&self, peer: &NodeId) -> Vec<String> {
+        let Some(records) = self.peers.get(peer) else {
+            return Vec::new();
+        };
+        let mut targets = BTreeSet::new();
+        for rec in records {
+            if let MdnsRData::Srv { target, .. } = &rec.rdata {
+                targets.insert(normalize_name(target));
+            }
+        }
+        targets.into_iter().collect()
+    }
+
     /// Remove `peer` from the catalog and return RFC 6762 `TTL = 0` goodbye
     /// records for all previously cached records (excluding `NSEC`).
     pub fn evict_peer(&mut self, peer: &NodeId) -> Vec<MdnsRecord> {
@@ -843,6 +871,23 @@ impl PeerServiceCatalog {
 
         records
             .into_iter()
+            .filter(|rec| !matches!(rec.rdata, MdnsRData::Nsec { .. }))
+            .map(|mut rec| {
+                rec.ttl = 0;
+                // RFC 6762 §10.1: goodbye packets must clear the cache-flush bit.
+                rec.cache_flush = false;
+                rec
+            })
+            .collect()
+    }
+
+    /// Remove every peer from the catalog and return RFC 6762 `TTL = 0` goodbye
+    /// records for all previously cached records (excluding `NSEC`).
+    pub fn evict_all(&mut self) -> Vec<MdnsRecord> {
+        let peers = std::mem::take(&mut self.peers);
+        peers
+            .into_values()
+            .flatten()
             .filter(|rec| !matches!(rec.rdata, MdnsRData::Nsec { .. }))
             .map(|mut rec| {
                 rec.ttl = 0;
@@ -1329,7 +1374,8 @@ fn parse_nsec_type_bitmaps(mut data: &[u8]) -> Option<Vec<u16>> {
     Some(types)
 }
 
-fn encode_mdns_rr(rec: &MdnsRecord, legacy_unicast: bool, out: &mut Vec<u8>) {
+fn encode_mdns_rr(rec: &MdnsRecord, legacy_unicast: bool, out: &mut Vec<u8>) -> bool {
+    let rr_start = out.len();
     encode_domain_name(&rec.name, out);
 
     let rtype = rec.rdata.rtype();
@@ -1383,8 +1429,12 @@ fn encode_mdns_rr(rec: &MdnsRecord, legacy_unicast: bool, out: &mut Vec<u8>) {
         }
     }
 
-    let rdlen = (out.len() - rdata_start) as u16;
+    let Ok(rdlen) = u16::try_from(out.len() - rdata_start) else {
+        out.truncate(rr_start);
+        return false;
+    };
     out[rdlen_pos..rdlen_pos + 2].copy_from_slice(&rdlen.to_be_bytes());
+    true
 }
 
 fn encode_nsec_type_bitmaps(types: &[u16], out: &mut Vec<u8>) {
@@ -1545,8 +1595,11 @@ fn estimate_catalog_bytes(records: &[MdnsRecord]) -> usize {
     let mut total = 0usize;
     for rec in records {
         scratch.clear();
-        encode_mdns_rr(rec, false, &mut scratch);
-        total += scratch.len();
+        if encode_mdns_rr(rec, false, &mut scratch) {
+            total = total.saturating_add(scratch.len());
+        } else {
+            total = total.saturating_add(usize::from(u16::MAX) + 1);
+        }
     }
     total
 }
