@@ -1,9 +1,12 @@
 # Packaging
 
 Everything here is driven by `.github/workflows/release.yml`. It runs on a
-`v*` tag, on a manual dispatch with a tag, and on pull requests that touch
-`packaging/`, `contrib/` or the workflow. Pull requests build and test
-everything but publish nothing.
+`v*` tag, on a manual dispatch (for a tag at or after #543), on every push
+to `main`, and on pull requests that touch the code, `packaging/`,
+`contrib/`, the installer or the workflow. A first job resolves the commit
+once, and every job checks out that commit. A push to `main` only builds
+the release targets. Pull requests and dispatches without a tag build and
+test everything but publish nothing.
 
 | Path | What |
 | :--- | :--- |
@@ -30,12 +33,12 @@ aarch64, armv7) into one tree:
 
 Two jobs build that tree, and only one of them ever sees the release key:
 
-- **`package-repos`** runs on every run (pull requests, branches, dispatches
-  and tags). It signs with a throwaway key it generates
+- **`package-repos`** runs on every run that tests (pull requests,
+  dispatches and tags; not a push to `main`). It signs with a throwaway key it generates
   (`repo/setup-signing-key.sh --ephemeral`), so the install tests check real
   signatures. Its output, the `package-repos-test` artifact, is never
   published.
-- **`sign-repos`** runs only on a `v*` tag, after the install tests, in the
+- **`sign-repos`** runs only on a `v*` tag push, after the install tests, in the
   `packaging-release` environment. It imports the release key from that
   environment's secrets (`--import`), masks the passphrase, and passes key
   and passphrase to gpg on stdin or in a `0600` file, never on a command

@@ -34,7 +34,7 @@ name: Release
         required: false
         type: string
 
-# Only publish-release writes (it creates the GitHub release).
+# Least privilege: jobs read; only the publishing jobs get write scopes.
 permissions:
   contents: read
 
@@ -213,6 +213,126 @@ jobs:
           # A main build's artifacts are only a check; keep them a week.
           retention-days: ${{ (github.event_name == 'push' && github.ref == 'refs/heads/main') && 7 || 90 }}
 
+  # Signed APT and DNF repositories (packaging/repo/), for the install tests.
+  # Every run signs them with a throwaway key generated here, so the tests
+  # check real signatures; the release key is never used outside sign-repos,
+  # and nothing built here is published.
+  package-repos:
+    name: package repositories (test key)
+    needs: [resolve, build-release]
+    # A push to main only builds (see `on`).
+    if: github.event_name != 'push' || startsWith(github.ref, 'refs/tags/')
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          ref: ${{ needs.resolve.outputs.sha }}
+
+      - name: Download the .deb and .rpm packages
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          pattern: release-*-linux-musl*
+          merge-multiple: true
+          path: dist
+
+      - name: Install apt-ftparchive, createrepo_c and rpmsign
+        run: |
+          sudo rm -f /etc/apt/sources.list.d/microsoft-prod.* && sudo apt-get update
+          sudo apt-get install -y --no-install-recommends apt-utils createrepo-c rpm gnupg
+
+      - name: Generate a throwaway signing key
+        id: key
+        run: |
+          FPR="$(bash packaging/repo/setup-signing-key.sh --ephemeral "$RUNNER_TEMP/gpg-pass")"
+          echo "fpr=$FPR" >> "$GITHUB_OUTPUT"
+
+      - name: Build the repositories
+        env:
+          REPO_GPG_KEY: ${{ steps.key.outputs.fpr }}
+          REPO_GPG_PASSPHRASE_FILE: ${{ runner.temp }}/gpg-pass
+          PAGES_URL: https://${{ github.repository_owner }}.github.io/${{ github.event.repository.name }}
+        run: bash packaging/repo/build-repos.sh dist site "$PAGES_URL"
+
+      - name: Upload the test repositories
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: package-repos-test
+          path: site
+          if-no-files-found: error
+          retention-days: 14
+
+  # The repositories for publishing, signed with the release key. Only on a
+  # v* tag push, after the install tests, and in the packaging-release
+  # environment, which holds PACKAGING_GPG_PRIVATE_KEY and
+  # PACKAGING_GPG_PASSPHRASE as environment secrets and should allow v* tags
+  # only (packaging/README.md). A dispatch from main is not a tag ref, so the
+  # environment would refuse it: it publishes the GitHub release only.
+  # Without the key it builds nothing and publish-repos is skipped.
+  sign-repos:
+    name: package repositories (release key)
+    needs: [resolve, build-release, test-packages]
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-24.04
+    environment: packaging-release
+    outputs:
+      signed: ${{ steps.key.outputs.signed }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          ref: ${{ needs.resolve.outputs.sha }}
+
+      - name: Download the .deb and .rpm packages
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          pattern: release-*-linux-musl*
+          merge-multiple: true
+          path: dist
+
+      - name: Install apt-ftparchive, createrepo_c and rpmsign
+        run: |
+          sudo rm -f /etc/apt/sources.list.d/microsoft-prod.* && sudo apt-get update
+          sudo apt-get install -y --no-install-recommends apt-utils createrepo-c rpm gnupg
+
+      - name: Import the release signing key
+        id: key
+        env:
+          PACKAGING_GPG_PRIVATE_KEY: ${{ secrets.PACKAGING_GPG_PRIVATE_KEY }}
+          PACKAGING_GPG_PASSPHRASE: ${{ secrets.PACKAGING_GPG_PASSPHRASE }}
+        run: |
+          if [ -z "$PACKAGING_GPG_PRIVATE_KEY" ]; then
+            echo "::warning::PACKAGING_GPG_PRIVATE_KEY is not set in the packaging-release environment: the repositories are not published"
+            echo "signed=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          [ -z "$PACKAGING_GPG_PASSPHRASE" ] || echo "::add-mask::$PACKAGING_GPG_PASSPHRASE"
+          FPR="$(bash packaging/repo/setup-signing-key.sh --import "$RUNNER_TEMP/gpg-pass")"
+          echo "fpr=$FPR" >> "$GITHUB_OUTPUT"
+          echo "signed=true" >> "$GITHUB_OUTPUT"
+
+      - name: Build the repositories
+        if: steps.key.outputs.signed == 'true'
+        env:
+          REPO_GPG_KEY: ${{ steps.key.outputs.fpr }}
+          REPO_GPG_PASSPHRASE_FILE: ${{ runner.temp }}/gpg-pass
+          PAGES_URL: https://${{ github.repository_owner }}.github.io/${{ github.event.repository.name }}
+        run: bash packaging/repo/build-repos.sh dist site "$PAGES_URL"
+
+      - name: Remove the key and passphrase
+        if: always()
+        run: |
+          rm -f "$RUNNER_TEMP/gpg-pass"
+          rm -rf "$HOME/.gnupg"
+
+      - name: Upload the repositories
+        if: steps.key.outputs.signed == 'true'
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: package-repos
+          path: site
+          if-no-files-found: error
+
   # install.sh in a sandbox (checksums, staging dirs, init detection), and
   # this workflow's own job gates.
   install-sh:
@@ -248,11 +368,64 @@ jobs:
       - name: Check the release job gates
         run: python3 packaging/scripts/check-release-gates.py
 
+  # Install the x86_64 packages in each distro and start the services. No
+  # container boots an init system or runs privileged (see test-packages.sh).
   test-packages:
-    name: install-test packages
-    needs: [resolve, build-release]
+    name: install-test (${{ matrix.distro }})
+    needs: [resolve, build-release, package-repos]
     # A push to main only builds (see `on`); a dispatch from main is a
     # release and runs everything.
+    if: github.event_name != 'push' || startsWith(github.ref, 'refs/tags/')
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        distro: [debian, ubuntu, fedora, alpine, arch]
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          ref: ${{ needs.resolve.outputs.sha }}
+
+      - name: Download x86_64 artifacts
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: release-x86_64-unknown-linux-musl
+          path: dist
+
+      - name: Download the test-key package repositories
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: package-repos-test
+          path: repo
+
+      - name: Install and start in ${{ matrix.distro }}
+        env:
+          DISTRO: ${{ matrix.distro }}
+        run: |
+          cd dist
+          sha256sum yip-*.tar.gz > SHA256SUMS
+          VERSION="$(ls yip-v*-x86_64-unknown-linux-musl.tar.gz | sed -E 's/^yip-v(.*)-x86_64-unknown-linux-musl\.tar\.gz$/\1/')"
+          cd ..
+          # Debian, Ubuntu and Fedora install from the signed repositories.
+          REPO_DIR=repo bash packaging/test-packages.sh dist "$VERSION" "$DISTRO"
+
+      # The runner is a VM booted with systemd: start the real unit, sandbox
+      # and all (no container boots an init system). Once is enough.
+      - name: Smoke-test the yip-ctrl unit's sandbox under systemd
+        if: matrix.distro == 'debian'
+        run: |
+          mkdir unit-bin
+          tar -xzf dist/yip-v*-x86_64-unknown-linux-musl.tar.gz -C unit-bin --strip-components=1
+          sudo bash packaging/scripts/smoke-ctrl-unit.sh unit-bin/yip-ctrl
+
+  # Void Linux: build the xbps-src template (packaging/void/) from the x86_64
+  # tarball in an unprivileged Void container, then install it and start the
+  # runit services.
+  void:
+    name: void (xbps-src)
+    needs: [resolve, build-release]
+    # A push to main only builds (see `on`).
     if: github.event_name != 'push' || startsWith(github.ref, 'refs/tags/')
     runs-on: ubuntu-24.04
     steps:
@@ -267,21 +440,133 @@ jobs:
           name: release-x86_64-unknown-linux-musl
           path: dist
 
-      - name: Install in Debian, Fedora, Alpine and Arch
+      - name: Build and install-test the Void package
         run: |
-          cd dist
-          sha256sum yip-*.tar.gz > SHA256SUMS
-          VERSION="$(ls yip-v*-x86_64-unknown-linux-musl.tar.gz | sed -E 's/^yip-v(.*)-x86_64-unknown-linux-musl\.tar\.gz$/\1/')"
-          cd ..
-          bash packaging/test-packages.sh dist "$VERSION"
+          VERSION="$(ls dist/yip-v*-x86_64-unknown-linux-musl.tar.gz | sed -E 's/^dist\/yip-v(.*)-x86_64-unknown-linux-musl\.tar\.gz$/\1/')"
+          bash packaging/void/build-void.sh dist "$VERSION" void
+          VOID_DIR=void bash packaging/test-packages.sh dist "$VERSION" void
 
-      # The runner is a VM booted with systemd: start the real unit, sandbox
-      # and all (no container boots an init system).
-      - name: Smoke-test the yip-ctrl unit's sandbox under systemd
+      - name: Upload the Void package
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: void-x86_64
+          path: void/*
+          if-no-files-found: error
+          retention-days: 14
+
+  # OCI images for linux/amd64 and linux/arm64 (packaging/oci/Dockerfile),
+  # from the release's static binaries. Every run that tests builds them and
+  # smoke-tests the amd64 image; a v* tag push also pushes them to GHCR with
+  # SBOM and provenance attestations and signs them with cosign (keyless,
+  # GitHub OIDC). A dispatch from main builds but does not push, so the
+  # cosign identity is always .../release.yml@refs/tags/v*.
+  oci:
+    name: oci (${{ matrix.image }})
+    needs: [resolve, build-release, test-packages, void, openwrt]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      packages: write
+      id-token: write
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - image: yipd
+            smoke: --version
+          - image: yip-rendezvous
+            smoke: --version
+          - image: yip-ctrl
+            smoke: --help
+    env:
+      PUBLISH: ${{ github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') }}
+      IMAGE: ghcr.io/${{ github.repository_owner }}/${{ matrix.image }}
+      IMAGE_NAME: ${{ matrix.image }}
+      SMOKE_ARG: ${{ matrix.smoke }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          ref: ${{ needs.resolve.outputs.sha }}
+
+      - name: Download x86_64 and aarch64 artifacts
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          pattern: release-{x86_64,aarch64}-unknown-linux-musl
+          merge-multiple: true
+          path: dist
+
+      - name: Unpack the binaries per architecture
+        id: vars
+        env:
+          INPUT_TAG: ${{ inputs.tag }}
+          REF_NAME: ${{ github.ref_name }}
         run: |
-          mkdir unit-bin
-          tar -xzf dist/yip-v*-x86_64-unknown-linux-musl.tar.gz -C unit-bin --strip-components=1
-          sudo bash packaging/scripts/smoke-ctrl-unit.sh unit-bin/yip-ctrl
+          for pair in amd64:x86_64 arm64:aarch64; do
+            mkdir -p "oci/bin/${pair%%:*}"
+            tar -xzf dist/yip-v*-"${pair##*:}"-unknown-linux-musl.tar.gz -C "oci/bin/${pair%%:*}" --strip-components=1
+          done
+          cp packaging/oci/Dockerfile oci/
+          TAG="$INPUT_TAG"
+          [ -n "$TAG" ] || TAG="$REF_NAME"
+          case "$TAG" in v*) ;; *) TAG="v$TAG" ;; esac
+          echo "version=${TAG#v}" >> "$GITHUB_OUTPUT"
+
+      - name: Set up QEMU
+        uses: docker/setup-qemu-action@c7c53464625b32c7a7e944ae62b3e17d2b600130 # v3.7.0
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3.12.0
+
+      - name: Smoke-test the amd64 image
+        run: |
+          docker buildx build --load --platform linux/amd64 --target "$IMAGE_NAME" -t "smoke-$IMAGE_NAME" oci
+          setsid -w docker run --rm --entrypoint "/usr/local/bin/$IMAGE_NAME" "smoke-$IMAGE_NAME" "$SMOKE_ARG" </dev/null
+
+      - name: Image tags
+        if: env.PUBLISH == 'true'
+        id: meta
+        uses: docker/metadata-action@c299e40c65443455700f0fdfc63efafe5b349051 # v5.10.0
+        with:
+          images: ${{ env.IMAGE }}
+          tags: |
+            type=semver,pattern={{version}},value=${{ steps.vars.outputs.version }}
+            type=semver,pattern={{major}}.{{minor}},value=${{ steps.vars.outputs.version }}
+            type=raw,value=latest
+          labels: |
+            org.opencontainers.image.title=${{ matrix.image }}
+            org.opencontainers.image.licenses=AGPL-3.0-or-later
+
+      - name: Log in to GHCR
+        if: env.PUBLISH == 'true'
+        uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3.7.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Build (and on a release push) linux/amd64 and linux/arm64
+        id: build
+        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6.19.2
+        with:
+          context: oci
+          target: ${{ matrix.image }}
+          platforms: linux/amd64,linux/arm64
+          push: ${{ env.PUBLISH == 'true' }}
+          tags: ${{ steps.meta.outputs.tags || format('{0}:pr', env.IMAGE) }}
+          labels: ${{ steps.meta.outputs.labels }}
+          provenance: mode=max
+          sbom: true
+
+      - name: Install cosign
+        if: env.PUBLISH == 'true'
+        uses: sigstore/cosign-installer@398d4b0eeef1380460a10c8013a76f728fb906ac # v3.9.1
+
+      - name: Sign the image (keyless)
+        if: env.PUBLISH == 'true'
+        env:
+          DIGEST: ${{ steps.build.outputs.digest }}
+        run: cosign sign --yes "${IMAGE}@${DIGEST}"
 
   # OpenWrt packages: the static musl binaries wrapped by the OpenWrt SDK with a
   # procd init script and UCI config. 24.10 makes .ipk (opkg), 25.12 .apk.
@@ -350,7 +635,7 @@ jobs:
 
   publish-release:
     name: publish
-    needs: [resolve, build-release, install-sh, test-packages, openwrt]
+    needs: [resolve, build-release, install-sh, test-packages, openwrt, void, oci]
     runs-on: ubuntu-24.04
     permissions:
       contents: write
@@ -395,6 +680,13 @@ jobs:
           TAG: ${{ steps.vars.outputs.tag }}
         run: bash packaging/arch/render-pkgbuild.sh "$TAG" dist/SHA256SUMS > dist/PKGBUILD
 
+      - name: Render the Void xbps-src template
+        env:
+          TAG: ${{ steps.vars.outputs.tag }}
+        run: |
+          bash packaging/void/render-template.sh "$TAG" dist/SHA256SUMS void-srcpkgs
+          tar -czf dist/void-srcpkg-yip.tar.gz -C void-srcpkgs yip
+
       - name: Publish GitHub Release
         uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2.6.2
         with:
@@ -407,4 +699,36 @@ jobs:
             dist/*.ipk
             dist/SHA256SUMS
             dist/PKGBUILD
+            dist/void-srcpkg-yip.tar.gz
           generate_release_notes: true
+
+  # Publish the release-key repositories from sign-repos to GitHub Pages, on a
+  # v* tag push only. Pages must use "GitHub Actions" as its source
+  # (packaging/README.md).
+  publish-repos:
+    name: publish package repositories
+    needs: [sign-repos, publish-release]
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') && needs.sign-repos.outputs.signed == 'true'
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deploy.outputs.page_url }}
+    steps:
+      - name: Download the package repositories
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: package-repos
+          path: site
+
+      - name: Upload the Pages artifact
+        uses: actions/upload-pages-artifact@56afc609e74202658d3ffba0e8f6dda462b719fa # v3.0.1
+        with:
+          path: site
+
+      - name: Deploy to GitHub Pages
+        id: deploy
+        uses: actions/deploy-pages@d6db90164ac5ed86f2b6aed7e0febac5b3c0c03e # v4.0.5
