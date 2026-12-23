@@ -54,6 +54,7 @@ fn mock_record(node_index: u8, seq: u64) -> Record {
         cert,
         endpoints,
         seq,
+        tags: Vec::new(),
         sig,
     }
 }
