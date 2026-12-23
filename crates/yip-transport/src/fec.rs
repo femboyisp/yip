@@ -15,6 +15,23 @@ const MAX_OBJECT_SIZE: u32 = 262_144;
 /// Codec tag for RS-v1 in `payload_id[0]` (pre-slots RLC as 0x02).
 pub const CODEC_RS_V1: u8 = 0x01;
 
+/// The FEC codec a session codes with, chosen at the encode/decode boundary
+/// (#570). Each symbol's `payload_id[0]` names its codec, so a receiver tells
+/// them apart per symbol.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum FecCodec {
+    /// Systematic Reed-Solomon within each object (RS-v1): every object, and
+    /// the copies of one-symbol objects. The default, and what a session
+    /// falls back to when the peer does not support RLNC.
+    #[default]
+    Rs,
+    /// RS-v1 for every object's own symbols, but the proactive copies of
+    /// one-symbol objects become sliding-window RLNC repairs over recent
+    /// one-symbol objects ([`crate::rlnc_window`]). Only when both peers say
+    /// they support it.
+    Rlnc,
+}
+
 /// Canonical `payload_id` for a single-symbol (`K == 1`, `symbol_index == 0`,
 /// `scheme == 0`) RS-v1 frame.
 pub const SINGLE_SYMBOL_PAYLOAD_ID: [u8; 4] = [CODEC_RS_V1, 0, 0, 0];

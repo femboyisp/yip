@@ -287,6 +287,11 @@ pub struct Config {
     pub crypto_workers: usize,
     /// Threaded data plane (`pipeline=off|on|auto`). Defaults to `auto`.
     pub pipeline: PipelineMode,
+    /// Codec for the copies of one-symbol objects (`fec_codec=rs|rlnc`,
+    /// #570). `rlnc` says so to each peer and codes copies as sliding-window
+    /// RLNC repairs for a peer that says so too; any other peer gets
+    /// Reed-Solomon copies. Defaults to `rs`.
+    pub fec_codec: yip_transport::FecCodec,
     /// Pipeline worker threads (`pipeline_workers=1..64|auto`); auto is
     /// `available_parallelism - 4` clamped to 1..=4.
     pub pipeline_workers: usize,
@@ -384,6 +389,7 @@ impl std::fmt::Debug for Config {
             .field("obf_psk", &self.obf_psk.as_ref().map(|_| "<redacted>"))
             .field("transport", &self.transport)
             .field("shards", &self.shards)
+            .field("fec_codec", &self.fec_codec)
             .field("control_url", &self.control_url)
             .field(
                 "control_ticket",
@@ -1051,6 +1057,13 @@ fn flush_peer_block(
 // ── Config::parse ─────────────────────────────────────────────────────────────
 
 impl Config {
+    /// Whether this node offers RLNC-v1 repairs to its peers
+    /// (`fec_codec = rlnc`, #570).
+    #[must_use]
+    pub fn offers_rlnc(&self) -> bool {
+        self.fec_codec == yip_transport::FecCodec::Rlnc
+    }
+
     /// Parse a `key=value` config text into a [`Config`].
     ///
     /// Lines beginning with `#` and blank lines are ignored.
@@ -1117,6 +1130,7 @@ impl Config {
         let mut shard_cpu_offset: usize = 0;
         let mut crypto_workers: Option<usize> = None;
         let mut pipeline = PipelineMode::Auto;
+        let mut fec_codec = yip_transport::FecCodec::Rs;
         let mut pipeline_workers: Option<usize> = None;
         let mut control_socket: Option<std::path::PathBuf> = None;
         let mut control_roles = ControlRolesSpec::default();
@@ -1481,6 +1495,18 @@ impl Config {
                             return Err(io::Error::new(
                                 io::ErrorKind::InvalidData,
                                 format!("invalid pipeline value {other:?} (want off|on|auto)"),
+                            ));
+                        }
+                    };
+                }
+                "fec_codec" => {
+                    fec_codec = match val.to_ascii_lowercase().as_str() {
+                        "rs" => yip_transport::FecCodec::Rs,
+                        "rlnc" => yip_transport::FecCodec::Rlnc,
+                        other => {
+                            return Err(io::Error::new(
+                                io::ErrorKind::InvalidData,
+                                format!("invalid fec_codec value {other:?} (want rs|rlnc)"),
                             ));
                         }
                     };
@@ -2071,6 +2097,7 @@ impl Config {
             shard_cpu_offset,
             crypto_workers: resolved_crypto_workers,
             pipeline,
+            fec_codec,
             pipeline_workers: pipeline_workers.unwrap_or_else(auto_pipeline_workers),
             control_socket,
             control_roles,
@@ -2128,6 +2155,19 @@ mod tests {
         let c = parse_min_config("");
         assert_eq!(c.pipeline, PipelineMode::Auto);
         assert!(c.pipeline_workers >= 1);
+    }
+
+    #[test]
+    fn fec_codec_defaults_to_rs_and_parses() {
+        let c = parse_min_config("");
+        assert_eq!(c.fec_codec, yip_transport::FecCodec::Rs);
+        assert!(!c.offers_rlnc());
+        let c = parse_min_config("fec_codec = rlnc\n");
+        assert_eq!(c.fec_codec, yip_transport::FecCodec::Rlnc);
+        assert!(c.offers_rlnc());
+        let c = parse_min_config("fec_codec = RS\n");
+        assert_eq!(c.fec_codec, yip_transport::FecCodec::Rs);
+        assert!(parse_min_config_err("fec_codec = raptorq\n").contains("fec_codec"));
     }
 
     #[test]

@@ -25,6 +25,9 @@ pub enum InboundResult {
         peer_pk: [u8; 32],
         epoch: u64,
         counter: u64,
+        /// The receive key phase it opened under (#570): the data plane may
+        /// have stepped its keys since.
+        phase: bool,
         class: FlowClass,
         pt_len: usize,
     },
@@ -177,6 +180,7 @@ fn process_inbound(
                 peer_pk: item.peer_pk,
                 epoch: item.epoch,
                 counter,
+                phase,
                 class,
                 pt_len,
             };
@@ -498,6 +502,7 @@ mod tests {
                 peer_pk,
                 epoch: 3,
                 counter: 42,
+                phase: false,
                 class: FlowClass::Default,
                 pt_len,
             } => {
@@ -512,6 +517,7 @@ mod tests {
                 peer_pk,
                 epoch: 3,
                 counter: 43,
+                phase: false,
                 class: FlowClass::Realtime,
                 pt_len,
             } => {
@@ -530,6 +536,7 @@ mod tests {
                 peer_pk,
                 epoch: 3,
                 counter: 46,
+                phase: false,
                 class: FlowClass::Default,
                 pt_len: 16,
             } => {

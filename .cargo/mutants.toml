@@ -331,7 +331,7 @@ exclude_re = [
     "crates/yip-wire/src/fragment\\.rs:.*replace < with <= in HandshakeReassembler::add_fragment",
     # A plain counter never has bit 63 set, so `| PHASE_BIT` and `^ PHASE_BIT`
     # give the same wire counter.
-    "replace \\| with \\^ in (DataPlane::sent_wire_counter|open_under_step)",
+    "replace \\| with \\^ in (DataPlane::sent_wire_counter|open_under_step|with_phase)",
     # 44. Zeroizing Drop on RetxBuffer::Entry (same as #42/#43: erases freed memory).
     "replace <impl Drop for Entry>::drop with \\(\\)",
     # 45. auto_pipeline_workers() evaluates to 1 on <=5-CPU CI runners; scaling logic
@@ -397,6 +397,18 @@ exclude_re = [
     "bin/yipd/src/control\\.rs:.*replace run_cli_top -> Result<\\(\\), CliError> with ",
     # 54. Zeroizing Drop on Config (#484, same as #42/#43/#44: erases freed memory).
     "bin/yipd/src/config\\.rs:.*replace <impl Drop for Config>::drop with \\(\\)",
+    # 55. RLNC-v1 (#570), equivalent:
+    #     - `source_meta`: `phase` is bit 0 and `class << 1` bits 1-2, never
+    #       sharing a bit, so `|` and `^` agree.
+    #     - `RepairHeader::to_wire`: `(stride - 1) << 12` holds bits 12-15 and
+    #       the seed bits 0-11; the fields are private and `new` refuses a
+    #       seed past 12 bits, so `|` and `^` agree.
+    "crates/yip-transport/src/rlnc_window\\.rs:.*replace \\| with \\^ in (source_meta|RepairHeader::to_wire)",
+    # 56. `SourceRing` (#570) wipes plaintext before pooling or freeing a
+    #     buffer (same as #42/#43/#44: no safe code can read that memory).
+    #     Which buffers are pooled is tested.
+    "bin/yipd/src/rlnc_glue\\.rs:.*replace <impl Drop for SourceRing>::drop with \\(\\)",
+    "bin/yipd/src/rlnc_glue\\.rs:.*delete ! in (<impl Drop for SourceRing>::drop|SourceRing::recycle)",
 ]
 
 skip_calls = ["reserve"]

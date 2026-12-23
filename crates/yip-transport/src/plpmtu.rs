@@ -22,6 +22,9 @@ pub const MAGIC_CAPABILITIES: [u8; 2] = [0xFF, 0x43];
 const CAP_RATCHET: u8 = 0b01;
 /// [`ControlFrame::Capabilities`] flag: the sender has received the peer's.
 const CAP_SEEN: u8 = 0b10;
+/// [`ControlFrame::Capabilities`] flag: the sender decodes RLNC-v1 repairs and
+/// sends them to a peer that says it does too (#570).
+const CAP_RLNC: u8 = 0b100;
 /// [`ControlFrame::Capabilities`]: the flags' high four bits hold the sender's
 /// shard count, 0 for not said. A version that does not know them ignores them,
 /// as it does any flag it does not know.
@@ -77,6 +80,11 @@ pub enum ControlFrame {
         /// are split by; `None` from a version that does not say. Only 1-15
         /// can be said: any other count is sent as `None`.
         shards: Option<u8>,
+        /// The sender decodes sliding-window RLNC repairs
+        /// ([`crate::rlnc_window`]) and codes copies with RLNC for a peer
+        /// that says so too. A version without it ignores the flag and is
+        /// sent Reed-Solomon copies, as before.
+        rlnc: bool,
     },
 }
 
@@ -139,6 +147,7 @@ impl ControlFrame {
                 ratchet,
                 seen,
                 shards,
+                rlnc,
             } => {
                 let mut bytes = MAGIC_CAPABILITIES.to_vec();
                 let mut flags = 0;
@@ -147,6 +156,9 @@ impl ControlFrame {
                 }
                 if *seen {
                     flags |= CAP_SEEN;
+                }
+                if *rlnc {
+                    flags |= CAP_RLNC;
                 }
                 if let Some(count @ 1..=15) = *shards {
                     flags |= count << CAP_SHARDS_SHIFT;
@@ -190,6 +202,7 @@ impl ControlFrame {
                 ratchet: bytes[2] & CAP_RATCHET != 0,
                 seen: bytes[2] & CAP_SEEN != 0,
                 shards: (shards != 0).then_some(shards),
+                rlnc: bytes[2] & CAP_RLNC != 0,
             })
         } else {
             LossReport::decode(bytes).map(Self::Feedback)
@@ -494,6 +507,7 @@ mod tests {
                 ratchet,
                 seen,
                 shards: None,
+                rlnc: false,
             };
             let encoded = frame.encode();
             assert_eq!(encoded, [0xFF, 0x43, flags]);
@@ -503,6 +517,7 @@ mod tests {
                     ratchet,
                     seen,
                     shards: Some(count),
+                    rlnc: false,
                 };
                 let encoded = frame.encode();
                 assert_eq!(encoded, [0xFF, 0x43, flags | count << 4]);
@@ -514,6 +529,7 @@ mod tests {
                     ratchet,
                     seen,
                     shards: Some(count),
+                    rlnc: false,
                 };
                 assert_eq!(frame.encode(), [0xFF, 0x43, flags]);
             }
@@ -527,19 +543,61 @@ mod tests {
     #[test]
     fn unknown_flags_bits_are_ignored() {
         assert_eq!(
-            ControlFrame::decode(&[0xFF, 0x43, 0b0000_1101]),
+            ControlFrame::decode(&[0xFF, 0x43, 0b0000_1001]),
             Some(ControlFrame::Capabilities {
                 ratchet: true,
                 seen: false,
                 shards: None,
+                rlnc: false,
             })
         );
         assert_eq!(
-            ControlFrame::decode(&[0xFF, 0x43, 0b0011_1100]),
+            ControlFrame::decode(&[0xFF, 0x43, 0b0011_1000]),
             Some(ControlFrame::Capabilities {
                 ratchet: false,
                 seen: false,
                 shards: Some(3),
+                rlnc: false,
+            })
+        );
+    }
+
+    /// The RLNC flag is bit 2 (#570): it round-trips beside the others, and a
+    /// version that predates it still reads the ratchet, seen and shard bits.
+    #[test]
+    fn the_rlnc_flag_round_trips_and_older_versions_ignore_it() {
+        for (ratchet, seen) in [(false, false), (true, false), (false, true), (true, true)] {
+            for shards in [None, Some(1), Some(15)] {
+                let frame = ControlFrame::Capabilities {
+                    ratchet,
+                    seen,
+                    shards,
+                    rlnc: true,
+                };
+                let encoded = frame.encode();
+                assert_eq!(encoded[2] & CAP_RLNC, CAP_RLNC);
+                assert_eq!(ControlFrame::decode(&encoded), Some(frame));
+                let older = encoded[2] & !CAP_RLNC;
+                let without = ControlFrame::Capabilities {
+                    ratchet,
+                    seen,
+                    shards,
+                    rlnc: false,
+                };
+                assert_eq!(without.encode()[2], older);
+                assert_eq!(
+                    (encoded[2] & CAP_RATCHET != 0, encoded[2] & CAP_SEEN != 0),
+                    (ratchet, seen)
+                );
+            }
+        }
+        assert_eq!(
+            ControlFrame::decode(&[0xFF, 0x43, 0b0000_0101]),
+            Some(ControlFrame::Capabilities {
+                ratchet: true,
+                seen: false,
+                shards: None,
+                rlnc: true,
             })
         );
     }
@@ -559,6 +617,7 @@ mod tests {
                     ratchet,
                     seen,
                     shards: Some(count),
+                    rlnc: false,
                 };
                 assert_eq!(older(&frame.encode()), Some((ratchet, seen)));
             }

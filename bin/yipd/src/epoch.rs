@@ -359,6 +359,7 @@ impl EpochSet {
         &mut self,
         epoch: u64,
         counter: u64,
+        phase: bool,
         class: yip_transport::FlowClass,
         plaintext: &[u8],
         now_ms: u64,
@@ -366,13 +367,14 @@ impl EpochSet {
         if self.epoch == epoch {
             return Self::own(
                 self.current
-                    .on_preopened_single_symbol(counter, class, plaintext, now_ms),
+                    .on_preopened_single_symbol(counter, phase, class, plaintext, now_ms),
             );
         }
         if self.epoch == epoch.saturating_add(1) {
             if let Some(prev) = self.previous.as_mut() {
-                let out =
-                    Self::own(prev.on_preopened_single_symbol(counter, class, plaintext, now_ms));
+                let out = Self::own(
+                    prev.on_preopened_single_symbol(counter, phase, class, plaintext, now_ms),
+                );
                 let waiting = prev.has_outstanding_repairs();
                 self.current.set_held_for_previous(waiting);
                 return self.reorder_through_current(out, now_ms);
@@ -383,10 +385,15 @@ impl EpochSet {
 
     /// Zero-allocation variant of [`Self::inbound_preopened_single_symbol`] that
     /// writes a single TUN packet into `tun_buf` on the steady-state current-epoch path.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "preopened worker result metadata, as `dispatch_preopened`"
+    )]
     pub fn inbound_preopened_single_symbol_into(
         &mut self,
         epoch: u64,
         counter: u64,
+        phase: bool,
         class: yip_transport::FlowClass,
         plaintext: &[u8],
         now_ms: u64,
@@ -395,12 +402,12 @@ impl EpochSet {
         if self.epoch == epoch {
             return Self::own_into(
                 self.current
-                    .on_preopened_single_symbol(counter, class, plaintext, now_ms),
+                    .on_preopened_single_symbol(counter, phase, class, plaintext, now_ms),
                 tun_buf,
             );
         }
         Self::from_owned_into(
-            self.inbound_preopened_single_symbol(epoch, counter, class, plaintext, now_ms),
+            self.inbound_preopened_single_symbol(epoch, counter, phase, class, plaintext, now_ms),
             tun_buf,
         )
     }
@@ -1787,6 +1794,7 @@ mod tests {
             set.inbound_preopened_single_symbol(
                 1,
                 0,
+                false,
                 yip_transport::FlowClass::Default,
                 &inner1,
                 10
@@ -1802,6 +1810,7 @@ mod tests {
             set.inbound_preopened_single_symbol(
                 1,
                 1,
+                false,
                 yip_transport::FlowClass::Default,
                 &inner1,
                 20
@@ -1816,6 +1825,7 @@ mod tests {
             set.inbound_preopened_single_symbol(
                 0,
                 2,
+                false,
                 yip_transport::FlowClass::Default,
                 &inner1,
                 20
@@ -1844,6 +1854,7 @@ mod tests {
         let res2 = set.inbound_preopened_single_symbol_into(
             1,
             5,
+            false,
             yip_transport::FlowClass::Default,
             &inner2,
             11,
@@ -1857,6 +1868,7 @@ mod tests {
         let res_stale = set.inbound_preopened_single_symbol_into(
             0,
             6,
+            false,
             yip_transport::FlowClass::Default,
             &inner2,
             12,

@@ -216,6 +216,11 @@ pub(crate) fn secondary_relay(
 ///
 /// Only returns on a fatal I/O error.
 pub fn run(mut config: Config) -> io::Result<()> {
+    // Every session from here on offers RLNC to its peer, or does not (#570).
+    crate::dataplane::set_rlnc_offered(config.offers_rlnc());
+    if config.offers_rlnc() {
+        eprintln!("yipd: note: fec_codec=rlnc: offering RLNC repairs; used with each peer that offers them too");
+    }
     // Regime B single-peer multi-core throughput scaling & AF_XDP kernel bypass:
     // When shards > 1 or AF_XDP kernel bypass is enabled on raw UDP (without TLS/REALITY relay-dial),
     // delegate to the sharded event loop which provides symmetric flow pinning (guaranteeing zero TCP
@@ -672,6 +677,9 @@ pub(crate) fn configure_manager(manager: &mut PeerManager, config: &Config, owns
     // Enable anti-DPI obfuscation (3a) when the network `obf_psk` is configured.
     // `None` leaves the manager on the byte-identical 2a/2b/2c plaintext path.
     manager.set_obf_psk(config.obf_psk);
+    // Sessions offer RLNC by the process-wide flag `run` sets once (#570):
+    // a reload cannot change it.
+    manager.set_configured_fec_codec(config.fec_codec);
     // quinn sizes QUIC datagrams itself: the raw-path MTU checks (#536,
     // #538) do not apply.
     manager.set_blackhole_check(config.transport != crate::config::TransportMode::Quic);
@@ -1170,6 +1178,11 @@ mod tests {
         let quic = Config::parse(&format!("{base}transport=quic\n")).expect("valid config");
         configure_manager(&mut pm, &quic, true);
         assert!(!pm.blackhole_check_enabled());
+        // The codec a reload compares against (#570).
+        assert_eq!(pm.configured_fec_codec(), yip_transport::FecCodec::Rs);
+        let rlnc = Config::parse(&format!("{base}fec_codec=rlnc\n")).expect("valid config");
+        configure_manager(&mut pm, &rlnc, true);
+        assert_eq!(pm.configured_fec_codec(), yip_transport::FecCodec::Rlnc);
         assert_eq!(reason("cover_traffic_ms=50\n"), Some("cover_traffic_ms"));
         let defense =
             Config::parse(&format!("{base}{psk}traffic_defense=balanced\n")).expect("valid config");

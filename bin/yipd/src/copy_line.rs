@@ -87,8 +87,9 @@ pub struct CopyLine {
     by_seq: BTreeSet<(u64, u64)>,
     /// `(due_ms, id)` of every owed copy.
     by_ms: BTreeSet<(u64, u64)>,
-    /// Owed copies per counter, for [`CopyLine::is_pending`].
-    per_counter: HashMap<u64, u32>,
+    /// Owed copies per counter, and how many of them are retransmissions,
+    /// for [`CopyLine::is_pending`] and [`CopyLine::is_retransmit_pending`].
+    per_counter: HashMap<u64, (u32, u32)>,
     /// Next insertion id.
     next_id: u64,
     /// Objects sent to the peer so far.
@@ -171,7 +172,9 @@ impl CopyLine {
             self.next_id += 1;
             self.by_seq.insert((copy.due_seq, id));
             self.by_ms.insert((copy.due_ms, id));
-            *self.per_counter.entry(counter).or_insert(0) += 1;
+            let owed = self.per_counter.entry(counter).or_insert((0, 0));
+            owed.0 += 1;
+            owed.1 += u32::from(retransmit);
             self.entries.insert(id, copy);
             if self.entries.len() > MAX_PENDING {
                 let oldest = self.by_seq.first().map(|&(_, id)| id);
@@ -186,9 +189,10 @@ impl CopyLine {
         let copy = self.entries.remove(&id)?;
         self.by_seq.remove(&(copy.due_seq, id));
         self.by_ms.remove(&(copy.due_ms, id));
-        if let Some(n) = self.per_counter.get_mut(&copy.counter) {
-            *n -= 1;
-            if *n == 0 {
+        if let Some(owed) = self.per_counter.get_mut(&copy.counter) {
+            owed.0 -= 1;
+            owed.1 -= u32::from(copy.retransmit);
+            if owed.0 == 0 {
                 self.per_counter.remove(&copy.counter);
             }
         }
@@ -215,6 +219,14 @@ impl CopyLine {
     /// Whether a copy of `counter` is still waiting to go out.
     pub fn is_pending(&self, counter: u64) -> bool {
         self.per_counter.contains_key(&counter)
+    }
+
+    /// Whether a copy of `counter` waiting to go out belongs to an ARQ
+    /// retransmission (#570: always a plain copy, never an RLNC repair).
+    pub fn is_retransmit_pending(&self, counter: u64) -> bool {
+        self.per_counter
+            .get(&counter)
+            .is_some_and(|&(_, retx)| retx > 0)
     }
 
     /// When the earliest copy falls due on time alone: whatever [`Self::pop_due`]
@@ -279,6 +291,27 @@ mod tests {
         assert_eq!((c.counter, c.index, c.retransmit), (7, 1, false));
         assert!(line.is_empty());
         assert!(!line.is_pending(7));
+    }
+
+    /// #570: which pending copies are retransmissions, as they come and go.
+    #[test]
+    fn a_pending_retransmission_copy_is_told_apart() {
+        let mut line = CopyLine::new();
+        let _ = line.schedule(7, 1, false, 0);
+        assert!(line.is_pending(7) && !line.is_retransmit_pending(7));
+        let _ = line.schedule(7, 2, true, 0);
+        assert!(line.is_retransmit_pending(7));
+        assert!(!line.is_retransmit_pending(8));
+        // The proactive copy goes first (due at depth), the two
+        // retransmission copies after it.
+        line.on_sent(MIN_DEPTH);
+        assert!(!line.pop_due(0).expect("due").retransmit);
+        assert!(line.is_retransmit_pending(7));
+        let late = copy_due_ms(0, 2, 2);
+        assert!(line.pop_due(late).expect("due").retransmit);
+        assert!(line.is_retransmit_pending(7), "one still owed");
+        assert!(line.pop_due(late).expect("due").retransmit);
+        assert!(!line.is_pending(7) && !line.is_retransmit_pending(7));
     }
 
     #[test]

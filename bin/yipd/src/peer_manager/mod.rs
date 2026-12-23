@@ -732,6 +732,8 @@ pub struct PeerManager {
     /// The `rendezvous_secondary` this node started with (shard 0 only): a
     /// reload that changes it is reported as needing a restart.
     configured_secondary: Option<crate::config::Rendezvous>,
+    /// The `fec_codec` this node started with (#570).
+    configured_fec_codec: yip_transport::FecCodec,
     /// The command line's `--cert`, which `reload` applies again to the
     /// config it re-reads; `None` without the flag.
     cert_override: Option<std::path::PathBuf>,
@@ -1048,6 +1050,7 @@ impl PeerManager {
             cert_renewal: cert_renewal::CertRenewal::default(),
             cert_path: None,
             configured_secondary: None,
+            configured_fec_codec: yip_transport::FecCodec::Rs,
             cert_override: None,
             fec_config: crate::control::FecConfig::default(),
             daita_stats: DaitaStats::default(),
@@ -2317,6 +2320,17 @@ impl PeerManager {
         }
         let elapsed = now_secs.saturating_sub(cert.not_before);
         Some(elapsed.saturating_mul(10) >= total_ttl.saturating_mul(7))
+    }
+
+    /// Records the `fec_codec` this node started with.
+    pub fn set_configured_fec_codec(&mut self, codec: yip_transport::FecCodec) {
+        self.configured_fec_codec = codec;
+    }
+
+    /// The `fec_codec` this node started with.
+    #[must_use]
+    pub fn configured_fec_codec(&self) -> yip_transport::FecCodec {
+        self.configured_fec_codec
     }
 
     /// Records the `rendezvous_secondary` this node started with.
@@ -3611,6 +3625,11 @@ impl PeerManager {
             );
             restart_required.push("rendezvous_secondary");
         }
+        // Sessions offer RLNC or not by the codec the node started with.
+        if self.shard_id == 0 && new_config.fec_codec != self.configured_fec_codec {
+            eprintln!("reload_config: fec_codec changed; sessions keep the codec yipd started with (restart required)");
+            restart_required.push("fec_codec");
+        }
 
         // Keep the node's own config path when another file was named: the
         // controller state is found from it.
@@ -4178,14 +4197,15 @@ impl Dispatch for PeerManager {
                         peer_pk,
                         epoch,
                         counter,
+                        phase,
                         class,
                         pt_len,
-                    } => Some((peer_idx, peer_pk, epoch, counter, class, pt_len)),
+                    } => Some((peer_idx, peer_pk, epoch, counter, phase, class, pt_len)),
                     InboundResult::Fallback => None,
                 }
             });
 
-        if let Some((peer_idx, peer_pk, epoch, counter, class, pt_len)) = preopened {
+        if let Some((peer_idx, peer_pk, epoch, counter, phase, class, pt_len)) = preopened {
             // Re-validate peer identity in case `reload_config`/`remove_peer`
             // mutated `self.peers` while this batch was in flight. Never fall
             // back to `Dispatch::on_udp` here because `batch.bufs[index]` now
@@ -4211,6 +4231,7 @@ impl Dispatch for PeerManager {
                 src,
                 epoch,
                 counter,
+                phase,
                 class,
                 &batch.bufs[index][..pt_len],
                 now_ms,
