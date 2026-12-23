@@ -1129,6 +1129,7 @@ fn v4_record_seq(
         cert,
         endpoints: vec![],
         seq,
+        tags: Vec::new(),
         sig: [0u8; 64],
     };
     let body = record_signing_body(&r);

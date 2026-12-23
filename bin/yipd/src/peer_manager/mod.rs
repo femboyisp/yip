@@ -2412,7 +2412,7 @@ impl PeerManager {
                 }
                 claims.push(claim);
             }
-            if m.own_cert().device_name().is_none() && m.own_device_name().is_none() {
+            if m.own_device_name().is_none() {
                 if let Some(ref name) = self.local_device_name {
                     if let Ok(valid) = validate_label(name) {
                         claims.push(NameClaim {
@@ -2551,7 +2551,8 @@ impl PeerManager {
                     }
                 };
                 if relay {
-                    if let Some(d) = self.relay_wrap(peer_idx, bytes) {
+                    if let Some(mut d) = self.relay_wrap(peer_idx, bytes) {
+                        d.df_clear = true;
                         out.push(d);
                     }
                 } else if let Some(dst) = peer_ep {
@@ -2559,10 +2560,12 @@ impl PeerManager {
                         fate: 0,
                         dst,
                         bytes,
+                        df_clear: true,
                     });
                 }
             }
-            self.metrics.update_peer_stats(self.list_peers());
+            self.metrics
+                .update_shard_peer_stats(self.shard_id, self.list_peers());
             Ok((validated, out))
         } else {
             let validated =

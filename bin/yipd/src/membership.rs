@@ -1167,15 +1167,13 @@ impl Membership {
         });
         let elapsed = now_ms.saturating_sub(bucket.last_refill_ms);
         let refill = u32::try_from(elapsed / PEER_SEQ_REFILL_MS).unwrap_or(u32::MAX);
-        if refill > 0 {
-            bucket.tokens = bucket.tokens.saturating_add(refill).min(PEER_SEQ_BURST);
-            if bucket.tokens == PEER_SEQ_BURST {
-                bucket.last_refill_ms = now_ms;
-            } else {
-                bucket.last_refill_ms = bucket
-                    .last_refill_ms
-                    .saturating_add(u64::from(refill) * PEER_SEQ_REFILL_MS);
-            }
+        bucket.tokens = bucket.tokens.saturating_add(refill).min(PEER_SEQ_BURST);
+        if bucket.tokens == PEER_SEQ_BURST {
+            bucket.last_refill_ms = now_ms;
+        } else {
+            bucket.last_refill_ms = bucket
+                .last_refill_ms
+                .saturating_add(u64::from(refill) * PEER_SEQ_REFILL_MS);
         }
         if bucket.tokens == 0 {
             return false;
@@ -3014,7 +3012,7 @@ mod tests {
         );
 
         // First rename succeeds: bumps seq, v2 record with REC_TAG_DEVICE_NAME.
-        let initial_seq = m.record_for(&own_pk).unwrap().seq;
+        let initial_seq = m.directory.get(&own_nid).unwrap().seq;
         let (name, msg) = m.rename("Laptop", 1_000).expect("first rename succeeds");
         assert_eq!(name, "laptop");
         assert_eq!(m.own_device_name(), Some("laptop"));
@@ -3224,8 +3222,66 @@ mod tests {
         assert_eq!(m.record_for(&pk).unwrap().device_name(), Some("n5"));
 
         // Immediate next bump is throttled again.
-        let r6 = build_signed_record_with_name(cert, vec![], 6, Some("n6"), &sk.to_bytes());
+        let r6 = build_signed_record_with_name(cert.clone(), vec![], 6, Some("n6"), &sk.to_bytes());
         assert!(!m.ingest_record_rate_limited(r6, 500, 3_500));
         assert_eq!(m.record_for(&pk).unwrap().seq, 5);
+    }
+
+    #[test]
+    fn peer_seq_bucket_preserves_partial_refill_remainder_and_resets_at_full() {
+        let ca = ca_key(1);
+        let net = [7u8; 16];
+        let (mut m, _) = fresh_membership(&ca, net, 10);
+
+        let pk = [21u8; 32];
+        let sk = SigningKey::from_bytes(&[22u8; 32]);
+        let cert = make_cert(&ca, pk, sk.verifying_key().to_bytes(), net, 0, 10_000);
+
+        // Initial discovery at seq=1 does not consume bucket tokens.
+        let r1 = build_signed_record_with_name(cert.clone(), vec![], 1, Some("n1"), &sk.to_bytes());
+        assert!(m.ingest_record_rate_limited(r1, 500, 1_000));
+
+        // Drain full burst (3 tokens) at t=1_000 -> tokens=0, last_refill_ms=1_000.
+        for seq in 2..=4 {
+            let name = format!("n{seq}");
+            let r = build_signed_record_with_name(
+                cert.clone(),
+                vec![],
+                seq,
+                Some(&name),
+                &sk.to_bytes(),
+            );
+            assert!(m.ingest_record_rate_limited(r, 500, 1_000));
+        }
+
+        // At t=3_500 (elapsed=2_500ms -> refill=1, remainder=500ms):
+        // tokens refills 0 -> 1 (< PEER_SEQ_BURST), so last_refill_ms advances by
+        // 1 * 2_000 = 3_000 (preserving the 500ms remainder toward the next refill).
+        let r5 = build_signed_record_with_name(cert.clone(), vec![], 5, Some("n5"), &sk.to_bytes());
+        assert!(m.ingest_record_rate_limited(r5, 500, 3_500));
+
+        // At t=5_000 (exactly 2_000ms after last_refill_ms=3_000): 1 token must refill.
+        // Fails if `== PEER_SEQ_BURST` is mutated to `!=` (which sets last_refill_ms=3_500)
+        // or if `refill * PEER_SEQ_REFILL_MS` is mutated to `+` (which sets last_refill_ms=3_001).
+        let r6 = build_signed_record_with_name(cert.clone(), vec![], 6, Some("n6"), &sk.to_bytes());
+        assert!(m.ingest_record_rate_limited(r6, 500, 5_000));
+
+        // After a long idle gap (t=100_000), bucket refills back to full PEER_SEQ_BURST
+        // and resets last_refill_ms=100_000 (not 5_000 + 47*2_000 = 99_000).
+        for seq in 7..=9 {
+            let name = format!("n{seq}");
+            let r = build_signed_record_with_name(
+                cert.clone(),
+                vec![],
+                seq,
+                Some(&name),
+                &sk.to_bytes(),
+            );
+            assert!(m.ingest_record_rate_limited(r, 500, 100_000));
+        }
+
+        // At t=101_000 (only 1_000ms since full-bucket reset at 100_000), no refill yet.
+        let r10 = build_signed_record_with_name(cert, vec![], 10, Some("n10"), &sk.to_bytes());
+        assert!(!m.ingest_record_rate_limited(r10, 500, 101_000));
     }
 }

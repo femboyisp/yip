@@ -875,4 +875,10 @@ mod tests {
             );
         }
     }
+
+    #[test]
+    fn usage_documents_device_name_flag() {
+        let text = usage();
+        assert!(text.contains("--device-name"));
+    }
 }

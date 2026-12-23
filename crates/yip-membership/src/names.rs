@@ -135,11 +135,9 @@ pub fn sanitize_label(raw: &str) -> Option<String> {
         out.pop();
     }
 
-    if out.len() > MAX_LABEL_LEN {
-        out.truncate(MAX_LABEL_LEN);
-        while out.ends_with('-') {
-            out.pop();
-        }
+    out.truncate(MAX_LABEL_LEN);
+    while out.ends_with('-') {
+        out.pop();
     }
 
     validate_label(&out).ok()

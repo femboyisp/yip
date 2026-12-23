@@ -5186,10 +5186,10 @@ mod tests {
             fec_ratio_pct: 3,
             cert_status: "CA valid".into(),
             alias: None,
-            allowed_ips: Vec::new(),
             name: None,
             name_source: None,
             name_collision: false,
+            allowed_ips: Vec::new(),
         };
 
         let p2 = PeerStats {
@@ -5208,10 +5208,10 @@ mod tests {
             fec_ratio_pct: 0,
             cert_status: "CA valid".into(),
             alias: None,
-            allowed_ips: Vec::new(),
             name: None,
             name_source: None,
             name_collision: false,
+            allowed_ips: Vec::new(),
         };
 
         let peers = vec![p1, p2];
@@ -5277,6 +5277,9 @@ mod tests {
             fec_ratio_pct: 0,
             cert_status: "CA valid".into(),
             alias: None,
+            name: None,
+            name_source: None,
+            name_collision: false,
             allowed_ips: Vec::new(),
         };
         let (mut hist, mut tx, mut rx, mut first) = (Vec::new(), 0u64, 0u64, true);
@@ -6716,6 +6719,7 @@ mod tests {
         let roots = yip_membership::RootSet {
             version: 0,
             roots: Vec::new(),
+            pq_keys: Default::default(),
             ca_sig: [0u8; 64],
         };
         let membership = crate::membership::Membership::new(

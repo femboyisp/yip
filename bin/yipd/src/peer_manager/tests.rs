@@ -1518,6 +1518,7 @@ fn on_tun_unknown_member_ipv4_resolves_admits_and_handshakes() {
         cert,
         endpoints: vec![peer_ep],
         seq: 1,
+        tags: Vec::new(),
         sig: [0u8; 64],
     };
     rec.sig = record_sign(&record_signing_body(&rec), &sign_key.to_bytes());
@@ -8959,6 +8960,10 @@ fn name_table_precedence_and_rename_local_snapshot() {
     assert!(s_gossip.name_collision);
 
     // 3. rename_local swaps Arc<NameTable> snapshot without mutating snap_before.
+    assert_eq!(pm.rename_count(), 0);
+    let _ = pm.tick_dispatch(12_345);
+    assert_eq!(pm.last_tick_ms(), 12_345);
+
     let local_nid = node_id(&local.public);
     let old_local_name = snap_before.by_node(&local_nid).unwrap().name.clone();
     assert!(old_local_name.starts_with("node-"));
@@ -9199,6 +9204,7 @@ fn name_table_static_rename_enforces_cooldown_and_control_egress_survives_tick()
         fate: 0,
         dst,
         bytes: vec![0xAA, 0xBB, 0xCC],
+        df_clear: false,
     }]);
     let emitted = pm
         .tick(2_000 + RENAME_COOLDOWN_MS)
@@ -9330,6 +9336,7 @@ fn name_table_ipv4_and_local_fallback_boundaries() {
     let mut roots = RootSet {
         version: 1,
         roots: vec![],
+        pq_keys: Default::default(),
         ca_sig: [0u8; 64],
     };
     let roots_body = yip_membership::cert::rootset_signing_body(&roots);
@@ -9345,11 +9352,13 @@ fn name_table_ipv4_and_local_fallback_boundaries() {
     );
     assert!(membership.ingest_record(remote_rec, 100));
 
+    let static_peer = yip_crypto::generate_keypair();
     let peer_cfg = PeerConfig::new(remote.public, None);
+    let static_peer_cfg = PeerConfig::new(static_peer.public, None);
     let mut pm = PeerManager::new(
         local.private,
         local.public,
-        &[peer_cfg],
+        &[peer_cfg, static_peer_cfg],
         TunnelMode::L3Tun,
         None,
         Some(membership),
@@ -9358,7 +9367,7 @@ fn name_table_ipv4_and_local_fallback_boundaries() {
     // Non-/32 route must NOT become peer's host IPv4 (kills prefix == 32 -> != 32).
     let mut allowed = HashMap::new();
     allowed.insert(
-        remote.public,
+        static_peer.public,
         vec![(std::net::Ipv4Addr::new(10, 88, 0, 0), 24)],
     );
     pm.set_peer_allowed_ips(allowed);
@@ -9378,4 +9387,75 @@ fn name_table_ipv4_and_local_fallback_boundaries() {
     let remote_entry = nt.by_node(&node_id(&remote.public)).unwrap();
     assert_eq!(remote_entry.name, "remote-box");
     assert_eq!(remote_entry.ipv4, None);
+
+    let static_entry = nt.by_node(&node_id(&static_peer.public)).unwrap();
+    assert_eq!(static_entry.ipv4, None);
+
+    // Adding a /32 alongside the /24 selects ONLY the /32 as peer's host IPv4
+    // (kills `prefix == 32` -> `!= 32`).
+    let mut allowed_with_host = HashMap::new();
+    allowed_with_host.insert(
+        static_peer.public,
+        vec![
+            (std::net::Ipv4Addr::new(10, 88, 0, 0), 24),
+            (std::net::Ipv4Addr::new(10, 88, 0, 42), 32),
+        ],
+    );
+    pm.set_peer_allowed_ips(allowed_with_host);
+    pm.rebuild_name_table();
+    let static_entry = pm
+        .name_table()
+        .by_node(&node_id(&static_peer.public))
+        .unwrap()
+        .clone();
+    assert_eq!(
+        static_entry.ipv4,
+        Some(std::net::Ipv4Addr::new(10, 88, 0, 42))
+    );
+
+    // CA-pinned local cert must NOT be overridden by local_device_name fallback.
+    let mut pinned_cert = Cert {
+        version: 1,
+        member_pubkey: local.public,
+        member_sign_pubkey: local_sk.verifying_key().to_bytes(),
+        network_id: net,
+        not_before: 0,
+        not_after: u64::MAX / 2,
+        ca_sig: [0u8; 64],
+        tags: vec![(yip_membership::TAG_DEVICE_NAME, b"pinned".to_vec())],
+    };
+    let pinned_body = yip_membership::cert::cert_signing_body(&pinned_cert);
+    pinned_cert.ca_sig = ca.sign(&pinned_body).to_bytes();
+    let mut pinned_roots = RootSet {
+        version: 1,
+        roots: vec![],
+        pq_keys: Default::default(),
+        ca_sig: [0u8; 64],
+    };
+    let pinned_roots_body = yip_membership::cert::rootset_signing_body(&pinned_roots);
+    pinned_roots.ca_sig = ca.sign(&pinned_roots_body).to_bytes();
+    let pinned_membership = crate::membership::Membership::new(
+        vec![ca_pub],
+        net,
+        pinned_cert,
+        local_sk.to_bytes(),
+        pinned_roots,
+        vec![],
+    );
+    let mut pm_pinned = PeerManager::new(
+        local.private,
+        local.public,
+        &[],
+        TunnelMode::L3Tun,
+        None,
+        Some(pinned_membership),
+        false,
+    );
+    pm_pinned.set_naming_config(Some("other".into()), "yip".into(), "internal".into());
+    let pinned_entry = pm_pinned
+        .name_table()
+        .by_node(&node_id(&local.public))
+        .unwrap()
+        .clone();
+    assert_eq!(pinned_entry.name, "pinned");
 }

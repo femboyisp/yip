@@ -1007,6 +1007,9 @@ mod tests {
             rtt_ms: rtt,
             fec_ratio_pct: 5,
             cert_status: "CA Valid".to_string(),
+            name: None,
+            name_source: None,
+            name_collision: false,
             allowed_ips: Vec::new(),
         }
     }
