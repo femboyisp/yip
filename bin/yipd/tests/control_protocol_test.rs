@@ -694,3 +694,40 @@ fn an_outsider_gets_eacces_and_then_forbidden() {
     let r = ask(&nobody, &[]);
     assert!(forbidden(&r[0]), "{}", r[0]);
 }
+
+/// Run as root (`sudo`, CI's netns job): `yipctl` refuses a control socket
+/// served by a user that is neither root nor itself, and says which (#567).
+#[test]
+#[ignore = "needs root: run with --ignored under sudo"]
+fn yipctl_refuses_a_socket_another_user_serves() {
+    let uid = std::fs::metadata("/proc/self").expect("self").uid();
+    assert_eq!(uid, 0, "run this test as root");
+    let dir = std::env::temp_dir().join(format!("yipd-foreign-sock-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o777)).unwrap();
+    let sock = dir.join("ctl.sock");
+    // nobody serves it, open to all, and answers like a daemon would.
+    let mut server = std::process::Command::new("python3")
+        .args([
+            "-c",
+            "import os,socket,sys,time\n\
+             os.setgroups([]); os.setgid(65534); os.setuid(65534)\n\
+             s=socket.socket(socket.AF_UNIX); s.bind(sys.argv[1]); os.chmod(sys.argv[1],0o666)\n\
+             s.listen(1); c,_=s.accept(); c.sendall(b'{\"ok\":true}\\n'); time.sleep(2)",
+        ])
+        .arg(&sock)
+        .spawn()
+        .expect("python3");
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while !sock.exists() && std::time::Instant::now() < deadline {
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    let r = yipd::control::client_query(&sock, yip_proto::control::ControlCmd::Status);
+    let _ = server.kill();
+    let _ = server.wait();
+    let _ = std::fs::remove_dir_all(&dir);
+    let err = r.expect_err("a socket nobody serves is refused");
+    assert!(err.contains("refusing the control socket"), "{err}");
+    assert!(err.contains("served by uid 65534"), "{err}");
+}

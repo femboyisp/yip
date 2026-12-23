@@ -8,4 +8,5 @@ chmod 0755 /run/yipd
 
 CONF="${YIPD_CONF:-/etc/yip/yipd.conf}"
 
+# `sv hup yipd` sends SIGHUP, which re-reads the config (see docs/02).
 exec /usr/local/bin/yipd "$CONF"

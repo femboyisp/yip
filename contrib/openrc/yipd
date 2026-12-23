@@ -10,6 +10,7 @@ supervisor="supervise-daemon"
 capabilities="^cap_net_admin,^cap_net_raw,^cap_bpf,^cap_ipc_lock"
 
 rc_ulimit="-l unlimited"
+extra_started_commands="reload"
 
 depend() {
 	need net
@@ -23,4 +24,12 @@ start_pre() {
 		eerror "Config file ${command_args} not found!"
 		return 1
 	fi
+}
+
+# `rc-service yipd reload`: SIGHUP re-reads the config (see docs/02); a
+# refused file is logged and the running config is kept.
+reload() {
+	ebegin "Reloading ${RC_SVCNAME}"
+	supervise-daemon "${RC_SVCNAME}" --signal HUP
+	eend $?
 }

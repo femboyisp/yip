@@ -10,6 +10,7 @@
 // this module's own tests.
 #![allow(dead_code)]
 
+use std::collections::HashMap;
 use std::io;
 use std::net::{IpAddr, SocketAddr};
 
@@ -361,6 +362,63 @@ pub struct Config {
     /// (`control_accept_routes=`, IPv4 and IPv6 CIDRs).
     pub control_accept_v4: Vec<(std::net::Ipv4Addr, u8)>,
     pub control_accept_v6: Vec<(std::net::Ipv6Addr, u8)>,
+    /// The daemon flags that override the file (`yipd <conf> --mtu …`),
+    /// kept so a reload applies them again (#567). Empty for a parsed file.
+    pub cli_overrides: CliOverrides,
+}
+
+/// Daemon command-line flags that override the config file. A reload
+/// re-reads the file and applies these again, so a flag keeps winning and
+/// is not mistaken for a change the reload cannot apply.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct CliOverrides {
+    pub control_socket: Option<std::path::PathBuf>,
+    pub kem: Option<yip_crypto::PqKemAlgorithm>,
+    pub mtu: Option<u32>,
+    pub metrics_listen: Option<SocketAddr>,
+    pub shards: Option<usize>,
+    pub crypto_workers: Option<usize>,
+    pub driver: Option<String>,
+    pub xdp: Option<bool>,
+    pub xdp_ifname: Option<String>,
+    pub xdp_mode: Option<String>,
+}
+
+impl CliOverrides {
+    /// Override `config`'s values with the flags given, and keep them in it.
+    pub fn apply_to(self, config: &mut Config) {
+        if let Some(path) = &self.control_socket {
+            config.control_socket = Some(path.clone());
+        }
+        if let Some(kem) = self.kem {
+            config.kem = kem;
+        }
+        if let Some(mtu) = self.mtu {
+            config.mtu = Some(mtu);
+        }
+        if let Some(addr) = self.metrics_listen {
+            config.metrics_listen = Some(addr);
+        }
+        if let Some(shards) = self.shards {
+            config.shards = shards;
+        }
+        if let Some(workers) = self.crypto_workers {
+            config.crypto_workers = workers;
+        }
+        if let Some(driver) = &self.driver {
+            config.driver = Some(driver.clone());
+        }
+        if let Some(xdp) = self.xdp {
+            config.xdp = xdp;
+        }
+        if let Some(ifname) = &self.xdp_ifname {
+            config.xdp_ifname = Some(ifname.clone());
+        }
+        if let Some(mode) = &self.xdp_mode {
+            config.xdp_mode = Some(mode.clone());
+        }
+        config.cli_overrides = self;
+    }
 }
 
 impl std::fmt::Debug for Config {
@@ -1143,6 +1201,42 @@ fn flush_peer_block(
     Ok(())
 }
 
+/// A `[peer]` block that ends without its `public_key` (#567): it used to
+/// be dropped, with any `allowed_ips` in it.
+fn peer_without_key(header_line: usize) -> io::Error {
+    io::Error::new(
+        io::ErrorKind::InvalidData,
+        format!("line {header_line}: [peer] block has no public_key"),
+    )
+}
+
+/// The spellings of the traffic-defense keys, for errors that name one.
+const DEFENSE_PRESET_KEYS: &[&str] = &["traffic_defense", "daita", "daita_preset"];
+const DEFENSE_BUCKET_KEYS: &[&str] = &["defense_buckets", "daita_buckets"];
+const DEFENSE_TUNING_KEYS: &[&str] = &[
+    "defense_buckets",
+    "daita_buckets",
+    "defense_cover_interval_ms",
+    "daita_cover_interval_ms",
+    "defense_cover_burst_max",
+    "daita_cover_burst_max",
+    "defense_jitter_max_ms",
+    "daita_jitter_max_ms",
+];
+
+/// `line N: key` for whichever of `names` (one key's spellings) the file
+/// set last, or the first name when it set none of them.
+fn key_at(key_lines: &HashMap<String, usize>, names: &[&str]) -> String {
+    names
+        .iter()
+        .filter_map(|n| key_lines.get(*n).map(|line| (*line, *n)))
+        .max()
+        .map_or_else(
+            || names[0].to_owned(),
+            |(line, name)| format!("line {line}: {name}"),
+        )
+}
+
 // ── Config::parse ─────────────────────────────────────────────────────────────
 
 impl Config {
@@ -1254,6 +1348,12 @@ impl Config {
         let mut reality_public_key: Option<[u8; 32]> = None;
         let mut reality_url: Option<String> = None;
         let mut section = String::new();
+        // Each key as spelt in the file and the line it was last set on, for
+        // the errors found after the loop (#567).
+        let mut key_lines: HashMap<String, usize> = HashMap::new();
+        // The line of the open `[peer]` header, if one is open.
+        let mut peer_header: Option<usize> = None;
+        let mut legacy_pq_line: Option<usize> = None;
 
         for (line_no, line) in text.lines().enumerate() {
             let line_no = line_no + 1;
@@ -1284,6 +1384,9 @@ impl Config {
                 }
                 cur_allowed_ips.clear();
                 cur_allowed_ips_v6.clear();
+                if let (Some(header), None) = (peer_header, cur_pk) {
+                    return Err(peer_without_key(header));
+                }
                 flush_peer_block(cur_pk, cur_ep, cur_alias, cur_kem, cur_pq_pk, &mut peers)?;
                 cur_pk = None;
                 cur_ep = None;
@@ -1292,16 +1395,19 @@ impl Config {
                 cur_pq_pk = None;
                 in_peer_block =
                     line.eq_ignore_ascii_case("[peer]") || line.eq_ignore_ascii_case("[[peer]]");
+                peer_header = in_peer_block.then_some(line_no);
                 continue;
             }
 
+            // Only the line number: the line may hold a key (#567).
             let (key, val) = line.split_once('=').ok_or_else(|| {
                 io::Error::new(
                     io::ErrorKind::InvalidData,
-                    format!("malformed config line (no '='): {line}"),
+                    format!("line {line_no}: malformed config line (no '=')"),
                 )
             })?;
             let key = key.trim();
+            key_lines.insert(key.to_owned(), line_no);
             let val = val.trim().trim_matches(|c| c == '"' || c == '\'').trim();
             match key {
                 "local_private" => local_private = Some(hex_to_32(val)?),
@@ -1680,10 +1786,8 @@ impl Config {
                     }
                 },
                 "xdp" => {
-                    xdp = val.eq_ignore_ascii_case("true")
-                        || val == "1"
-                        || val.eq_ignore_ascii_case("yes")
-                        || val.eq_ignore_ascii_case("on");
+                    xdp = parse_bool_key("xdp", val)
+                        .map_err(|e| io::Error::new(e.kind(), format!("line {line_no}: {e}")))?;
                 }
                 "xdp_ifname" => {
                     xdp_ifname = Some(val.to_owned());
@@ -1720,6 +1824,7 @@ impl Config {
                         cur_pq_pk = Some(bytes);
                     } else {
                         legacy_pq_public = Some(bytes);
+                        legacy_pq_line = Some(line_no);
                     }
                 }
                 "allow_plaintext_gossip" => {
@@ -1895,7 +2000,11 @@ impl Config {
                     .append(&mut cur_allowed_ips_v6);
             }
         }
+        if let (Some(header), None) = (peer_header, cur_pk) {
+            return Err(peer_without_key(header));
+        }
         flush_peer_block(cur_pk, cur_ep, cur_alias, cur_kem, cur_pq_pk, &mut peers)?;
+        let at = |names: &[&str]| key_at(&key_lines, names);
 
         // `overlay_ip=` is `ipv4=` under its docs/02 name (#567); both
         // naming different addresses is a mistake, not a precedence rule.
@@ -1905,8 +2014,10 @@ impl Config {
                     return Err(io::Error::new(
                         io::ErrorKind::InvalidData,
                         format!(
-                            "overlay_ip={ip}/{prefix} and ipv4={v4}/{v4_prefix} name different \
-                             addresses; set one of them"
+                            "{}={ip}/{prefix} and {}={v4}/{v4_prefix} name different \
+                             addresses; set one of them",
+                            at(&["overlay_ip"]),
+                            at(&["ipv4"]),
                         ),
                     ));
                 }
@@ -1918,16 +2029,44 @@ impl Config {
         // `reality_public_key=` (#567).
         if let Some(url) = reality_url {
             let rest = url.strip_prefix("reality://").unwrap_or(&url);
-            rendezvous = Some(parse_reality_rendezvous_with(
-                rest,
-                reality_sni.as_deref(),
-                reality_public_key,
-            )?);
+            rendezvous = Some(
+                parse_reality_rendezvous_with(rest, reality_sni.as_deref(), reality_public_key)
+                    .map_err(|e| {
+                        io::Error::new(e.kind(), format!("{}: {e}", at(&["rendezvous"])))
+                    })?,
+            );
         } else if reality_sni.is_some() || reality_public_key.is_some() {
+            let key = if reality_sni.is_some() {
+                at(&["reality_sni"])
+            } else {
+                at(&["reality_public_key"])
+            };
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
-                "reality_sni / reality_public_key need rendezvous=reality://host:port?sid=<16 hex>",
+                format!("{key} needs rendezvous=reality://host:port?sid=<16 hex>"),
             ));
+        }
+
+        // The single-peer keys and `[peer]` blocks do not mix: with blocks,
+        // the single-peer keys used to be dropped in silence (#567).
+        if !peers.is_empty() {
+            let single = if legacy_peer_public.is_some() {
+                Some(at(&["peer_public"]))
+            } else if legacy_peer_endpoint.is_some() {
+                Some(at(&["peer_endpoint"]))
+            } else {
+                legacy_pq_line.map(|line| format!("line {line}: pq_public_key"))
+            };
+            if let Some(key) = single {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!(
+                        "{key} is a single-peer key, and this file has [peer] blocks: \
+                         move it into its peer's [peer] block (peer_public= is public_key=, \
+                         peer_endpoint= is endpoint=)"
+                    ),
+                ));
+            }
         }
 
         // If no [peer] blocks, try legacy single-peer format
@@ -2019,8 +2158,10 @@ impl Config {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidData,
                     format!(
-                        "daita_padding=false conflicts with traffic_defense={}, which pads \
-                         every datagram; remove one of them",
+                        "{}=false conflicts with {}={}, which pads every datagram; \
+                         remove one of them",
+                        at(&["daita_padding"]),
+                        at(DEFENSE_PRESET_KEYS),
                         if p == yip_obf::TrafficDefensePreset::Paranoid {
                             "paranoid"
                         } else {
@@ -2032,15 +2173,26 @@ impl Config {
             if raw_defense_buckets.is_some() {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidData,
-                    "daita_padding=false conflicts with defense_buckets; remove one of them",
+                    format!(
+                        "{}=false conflicts with {}; remove one of them",
+                        at(&["daita_padding"]),
+                        at(DEFENSE_BUCKET_KEYS)
+                    ),
                 ));
             }
         }
         if raw_defense_preset == Some(off) && padding_asked {
+            let padding = if daita_padding == Some(true) {
+                format!("{}=true", at(&["daita_padding"]))
+            } else {
+                at(DEFENSE_BUCKET_KEYS)
+            };
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
-                "traffic_defense=off conflicts with daita_padding=true / defense_buckets; \
-                 remove one of them",
+                format!(
+                    "{}=off conflicts with {padding}; remove one of them",
+                    at(DEFENSE_PRESET_KEYS)
+                ),
             ));
         }
         let padding_only = padding_asked && raw_defense_preset.is_none();
@@ -2091,16 +2243,32 @@ impl Config {
         };
 
         if defense_enabled {
+            // Name the key in the file that turned the defense on.
+            let enabled_by = if raw_defense_preset.is_some() {
+                at(DEFENSE_PRESET_KEYS)
+            } else if daita_padding == Some(true) {
+                format!("{}=true", at(&["daita_padding"]))
+            } else {
+                at(DEFENSE_TUNING_KEYS)
+            };
             if transport == TransportMode::Quic || transport == TransportMode::Tls {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidData,
-                    "traffic_defense is mutually exclusive with transport=quic and transport=tls",
+                    format!(
+                        "{enabled_by} (traffic defense) is mutually exclusive with {}={}",
+                        at(&["transport"]),
+                        if transport == TransportMode::Quic {
+                            "quic"
+                        } else {
+                            "tls"
+                        }
+                    ),
                 ));
             }
             if obf_psk.is_none() {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidData,
-                    "traffic_defense requires obf_psk",
+                    format!("{enabled_by} (traffic defense) requires obf_psk"),
                 ));
             }
             if traffic_defense.buckets.is_empty() {
@@ -2336,6 +2504,7 @@ impl Config {
             control_allow_exit,
             control_accept_v4,
             control_accept_v6,
+            cli_overrides: CliOverrides::default(),
         })
     }
 }
@@ -2656,6 +2825,92 @@ THISISMALFORMED
     }
 
     #[test]
+    fn a_malformed_line_is_reported_by_number_only() {
+        // `local_private <hex>` (a missing `=`) must not reach the log (#567).
+        let secret = "4".repeat(64);
+        let err = parse_min_config_err(&format!("local_private {secret}\n"));
+        assert!(err.contains("line 7: malformed config line"), "{err}");
+        assert!(!err.contains(&secret), "{err}");
+    }
+
+    #[test]
+    fn xdp_takes_a_boolean_or_fails() {
+        // `xdp=ture` used to mean false.
+        assert!(parse_min_config("xdp=on\n").xdp);
+        assert!(!parse_min_config("xdp=false\n").xdp);
+        let err = parse_min_config_err("xdp=ture\n");
+        assert!(
+            err.contains("line 7: invalid boolean value for xdp"),
+            "{err}"
+        );
+    }
+
+    /// Two keys, no `peer_public`: the single-peer form's `BASE_CFG` minus it.
+    const PEERLESS: &str = "device=yip0\nlisten=0.0.0.0:443\n\
+        local_private=0000000000000000000000000000000000000000000000000000000000000001\n\
+        local_public=0000000000000000000000000000000000000000000000000000000000000002\n";
+
+    #[test]
+    fn single_peer_keys_beside_peer_blocks_are_refused() {
+        let block = format!("[peer]\npublic_key={}\n", "05".repeat(32));
+        // They used to be dropped in silence.
+        let err = Config::parse(&format!(
+            "{PEERLESS}peer_public={}\n{block}",
+            "03".repeat(32)
+        ))
+        .unwrap_err()
+        .to_string();
+        assert!(
+            err.contains("line 5: peer_public is a single-peer key"),
+            "{err}"
+        );
+        let err = Config::parse(&format!("{PEERLESS}peer_endpoint=10.0.0.2:443\n{block}"))
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("line 5: peer_endpoint is a single-peer key"),
+            "{err}"
+        );
+        let err = Config::parse(&format!("{PEERLESS}pq_public_key=00ff\n{block}"))
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("line 5: pq_public_key is a single-peer key"),
+            "{err}"
+        );
+        // Blocks alone are fine.
+        assert_eq!(
+            Config::parse(&format!("{PEERLESS}{block}"))
+                .unwrap()
+                .peers
+                .len(),
+            1
+        );
+    }
+
+    #[test]
+    fn a_peer_block_without_public_key_is_refused() {
+        let good = format!("[peer]\npublic_key={}\n", "05".repeat(32));
+        for (text, line) in [
+            // Empty, at the end.
+            (format!("{PEERLESS}{good}[peer]\n"), 7),
+            // Only allowed_ips, which used to be dropped with the block.
+            (
+                format!("{PEERLESS}[peer]\nallowed_ips=10.1.0.0/24\n{good}"),
+                5,
+            ),
+            // Empty, followed by another section.
+            (format!("{PEERLESS}{good}[peer]\n[mesh]\n"), 7),
+        ] {
+            let err = Config::parse(&text).unwrap_err().to_string();
+            assert!(
+                err.contains(&format!("line {line}: [peer] block has no public_key")),
+                "{text}: {err}"
+            );
+        }
+    }
+
+    #[test]
     fn parse_config_bad_peer_endpoint_returns_error() {
         let text = "\
 device=yip0
@@ -2785,6 +3040,12 @@ peer_public=0000000000000000000000000000000000000000000000000000000000000003
             let err = parse_min_config_err(extra);
             assert!(err.contains("name different addresses"), "{extra}: {err}");
         }
+        // Both keys, as written, with their lines (#567).
+        let err = parse_min_config_err("ipv4=10.99.0.5/24\noverlay_ip=10.99.0.6/24\n");
+        assert!(
+            err.contains("line 8: overlay_ip=10.99.0.6/24 and line 7: ipv4=10.99.0.5/24"),
+            "{err}"
+        );
     }
 
     #[test]
@@ -2835,21 +3096,40 @@ peer_public=0000000000000000000000000000000000000000000000000000000000000003
     #[test]
     fn daita_padding_needs_obf_psk_and_raw_udp() {
         // The same check `traffic_defense` (and #559's `daita set`) uses.
+        // The error names the key the user wrote, and its line (#567).
         let err = parse_min_config_err("daita_padding=true\n");
-        assert!(err.contains("requires obf_psk"), "{err}");
+        assert!(
+            err.contains("line 7: daita_padding=true (traffic defense) requires obf_psk"),
+            "{err}"
+        );
         let err = parse_min_config_err("daita_padding=true\ntransport=quic\n");
-        assert!(err.contains("mutually exclusive"), "{err}");
+        assert!(
+            err.contains(
+                "line 7: daita_padding=true (traffic defense) is mutually exclusive with \
+                 line 8: transport=quic"
+            ),
+            "{err}"
+        );
     }
 
     #[test]
     fn daita_padding_conflicts_are_refused() {
-        for extra in [
-            format!("{OBF}daita_padding=false\ntraffic_defense=balanced\n"),
-            format!("{OBF}daita_padding=false\ndefense_buckets=512\n"),
-            format!("{OBF}daita_padding=true\ntraffic_defense=off\n"),
+        for (extra, want) in [
+            (
+                format!("{OBF}daita_padding=false\ntraffic_defense=balanced\n"),
+                "line 8: daita_padding=false conflicts with line 9: traffic_defense=balanced",
+            ),
+            (
+                format!("{OBF}daita_padding=false\ndaita_buckets=512\n"),
+                "line 8: daita_padding=false conflicts with line 9: daita_buckets",
+            ),
+            (
+                format!("{OBF}daita_padding=true\ndaita=off\n"),
+                "line 9: daita=off conflicts with line 8: daita_padding=true",
+            ),
         ] {
             let err = parse_min_config_err(&extra);
-            assert!(err.contains("conflicts with"), "{extra}: {err}");
+            assert!(err.contains(want), "{extra}: {err}");
         }
     }
 
@@ -2939,11 +3219,24 @@ peer_public=0000000000000000000000000000000000000000000000000000000000000003
     #[test]
     fn reality_sugar_keys_need_a_reality_rendezvous() {
         let err = parse_min_config_err("reality_sni=www.microsoft.com\n");
-        assert!(err.contains("need rendezvous=reality://"), "{err}");
-        let err = reality_cfg("203.0.113.1:443", "reality_sni=www.microsoft.com\n")
+        assert!(
+            err.contains("line 7: reality_sni needs rendezvous=reality://"),
+            "{err}"
+        );
+        let err = reality_cfg("203.0.113.1:443", "reality_public_key=00\n")
             .unwrap_err()
             .to_string();
-        assert!(err.contains("need rendezvous=reality://"), "{err}");
+        assert!(err.contains("reality_public_key"), "{err}");
+        let err = reality_cfg(
+            "203.0.113.1:443",
+            &format!("reality_public_key={}\n", "a".repeat(64)),
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(
+            err.contains(": reality_public_key needs rendezvous=reality://"),
+            "{err}"
+        );
         // A later plain rendezvous replaces an earlier reality:// one.
         let pbk = "a".repeat(64);
         let text = format!(
@@ -4605,7 +4898,8 @@ local_public=0000000000000000000000000000000000000000000000000000000000000002
                     traffic_defense=balanced\n";
         let err = Config::parse(text).unwrap_err();
         assert!(
-            err.to_string().contains("traffic_defense requires obf_psk"),
+            err.to_string()
+                .contains("line 7: traffic_defense (traffic defense) requires obf_psk"),
             "unexpected error: {err}"
         );
     }
@@ -4654,7 +4948,8 @@ local_public=0000000000000000000000000000000000000000000000000000000000000002
         let err_quic = Config::parse(quic_text).unwrap_err();
         assert!(
             err_quic.to_string().contains(
-                "traffic_defense is mutually exclusive with transport=quic and transport=tls"
+                "line 8: traffic_defense (traffic defense) is mutually exclusive with \
+                 line 7: transport=quic"
             ),
             "unexpected error: {err_quic}"
         );
@@ -4668,7 +4963,8 @@ local_public=0000000000000000000000000000000000000000000000000000000000000002
         let err_tls = Config::parse(tls_text).unwrap_err();
         assert!(
             err_tls.to_string().contains(
-                "traffic_defense is mutually exclusive with transport=quic and transport=tls"
+                "line 8: traffic_defense (traffic defense) is mutually exclusive with \
+                 line 7: transport=tls"
             ),
             "unexpected error: {err_tls}"
         );

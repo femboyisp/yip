@@ -114,6 +114,8 @@ in
               cfg.certFile
             ]
           );
+          # `systemctl reload yipd`: SIGHUP re-reads the config.
+          ExecReload = "${pkgs.coreutils}/bin/kill -HUP $MAINPID";
           Restart = "always";
           RestartSec = "3s";
 

@@ -548,7 +548,7 @@ Parameters governing node identity, cryptographic keys, network listening, and a
 | `local_public` | String (Hex) | *None* (Required) | 64 hex characters (32 bytes) | Public half of the node's X25519 keypair. Determines the node's self-certifying IPv6 address (`yipd --addr`). |
 | `kem` | String | `mlkem768` | `mlkem768`, `mlkem1024`, `mlkem512` | Post-quantum KEM algorithm selection (NIST FIPS 203). Combined with X25519 and ChaCha20-Poly1305 in hybrid PQNoise-IKpsk2. |
 | `listen` | String | `0.0.0.0:443` | `IP:port` or `IP` | Local socket bind address. If port is omitted or absent, defaults to port 443 with fallback to 8443 if unprivileged. |
-| `control_socket` | String (Path) | `/run/yipd/yip.sock` | Absolute filesystem path | Path to UNIX domain control socket for `yipctl` command-and-control and live telemetry. |
+| `control_socket` | String (Path) | *None*: no control socket | Absolute filesystem path | Path of the UNIX domain control socket for `yipctl` (status, telemetry, `yipctl reload`). There is no default: yipd opens a control socket only when this key or `yipd <conf> --control <path>` is given. `yipctl` talks to `/run/yipd/yip.sock`, or the `-c <path>` it is given, and only when root or the calling user serves it (checked with `SO_PEERCRED`). On a packaged install, add `control_socket=/run/yipd/yip.sock` to `/etc/yip/yipd.conf` and restart yipd. `systemctl reload yipd` (SIGHUP) works without a control socket. The socket belongs to group `yip` (mode 0660), so a `yip-operators` member must also be in `yip` to connect. |
 
 #### Port Plausibility & Fallback Rules
 `yipd` avoids identifiable default VPN ports (such as `51820` for WireGuard, `1194` for OpenVPN, and `500`/`4500` for IPsec). When `listen` is omitted or provided as an IP without a port (e.g. `listen=0.0.0.0`), port **443** is auto-selected. If binding 443 fails with `EACCES` / `PermissionDenied` (e.g. unprivileged execution without `CAP_NET_BIND_SERVICE`), `yipd` falls back to port **8443** and logs a warning.
@@ -919,24 +919,26 @@ flowchart TD
 
 ### Dynamic Reloading via SIGHUP
 
-`yipd` supports dynamic reconfiguration without terminating active sessions. Sending a `SIGHUP` signal instructs the daemon to reload `/etc/yip/yipd.conf`:
+`yipd` re-reads its config file without dropping sessions on `SIGHUP`, or on `yipctl reload` (which needs a `control_socket=`; there is none by default):
 
 ```sh
-sudo kill -HUP $(pgrep yipd)
+sudo systemctl reload yipd      # systemd (ExecReload sends SIGHUP)
+sudo rc-service yipd reload     # OpenRC
+sudo sv hup yipd                # runit
+sudo kill -HUP "$(pidof yipd)"  # anything else
 ```
 
-**Hot-Reloadable Parameters:**
-- Dynamic additions, removals, and endpoint modifications in `[peer]` blocks.
-- DAITA parameters (`daita_padding`, `defense_buckets`, `defense_cover_interval_ms`, `defense_jitter_max_ms`).
+The reload runs on the daemon's next tick (within about 10 ms), and several signals in a row are one reload. Its result goes to the log (stderr, so the journal under systemd): `yipd: SIGHUP: configuration reloaded from …`, or `configuration partly reloaded from …; NOT applied (restart required): …` naming each changed key it could not apply, or `yipd: SIGHUP: reload failed, the running configuration is kept: …` with the error. A file with an unknown or refused key fails the reload, and nothing in it is applied. Daemon flags given on the command line (`--mtu`, `--shards`, …) still override the file after a reload.
 
-A file with an unknown or refused key fails the reload, and nothing in it is applied.
+**Applied by a reload:**
+- `[peer]` blocks: added, removed, and a changed `endpoint`, `alias` or per-peer `kem`.
+- `allowed_ips` / `allowed_ips_v4` / `allowed_ips_v6`.
+- A set `fec_preset` / `fec_redundancy`, the default `kem`, and `learn_address`.
+- DAITA: `traffic_defense`, `daita_padding`, `defense_buckets`, `defense_cover_interval_ms`, `defense_cover_burst_max`, `defense_jitter_max_ms`, `cover_traffic_ms`.
 
-**Immutable Parameters (Require Daemon Restart):**
-- Primary TUN device name (`device`) and encapsulation mode (`device_kind`).
-- Worker shard count (`shards`).
-- Local listening socket (`listen`).
-- The second relay (`rendezvous_secondary`): a SIGHUP that changes it logs `restart required` and keeps the running relays.
-- The relay (`rendezvous`, with `reality_sni` / `reality_public_key`), the interface IPv4 address (`ipv4` / `overlay_ip`) and `obf_psk`: a SIGHUP that changes them logs `restart required` and keeps the running values.
+**Refused by a reload** (the reload fails; restart to change them): `local_private`, `local_public`, `device`, the `listen` port, `control_read` / `control_operate` / `control_admin`, and in a mesh `cert` and `threshold_ca_server`.
+
+**Reported as `restart required`** (the reload applies the rest and keeps the running value): `control_allow_exit`, `control_accept_routes`, `allow_plaintext_gossip`, `ca_public`, `roots`, `network_id`, a peer's `pq_public_key` or a removed per-peer `kem`, `member_sign_private`, `control_public`, `control_require_signed_map`, `control_allow_unsigned_map`, `control_insecure`, `control_ca`, `obf_psk`, `transport`, `tls_sni`, `shards`, `shard_cpu_offset`, `crypto_workers`, `pipeline`, `pipeline_workers`, `driver`, `xdp`, `xdp_ifname`, `xdp_mode`, `metrics_listen`, `control_socket`, `mtu`, a removed `fec_preset`, `rendezvous` (with `reality_sni` / `reality_public_key`), `rendezvous_secondary`, `ipv4` / `overlay_ip`, the `listen` address, `advertise`, `advertise_routes`, `device_kind`, `threshold_ca_server`, `control_url`, `control_endpoint` and `control_state`.
 
 ### Runtime Socket Management (`yipctl`)
 
@@ -1012,7 +1014,7 @@ group the socket is owner-only (`0600`) whatever the mode. Giving the socket to 
 fails, yipd says so and the socket is for root and its own user only.
 
 The packages create both groups. Add a user with `usermod -aG yip <user>`
-(and `usermod -aG yip-operators <user>` to operate); they must log in again.
+(and also `usermod -aG yip-operators <user>` to operate: an operator needs both groups, because only `yip` may open the socket); they must log in again.
 On platforms other than Linux the credentials cannot be read and every
 connection is refused.
 

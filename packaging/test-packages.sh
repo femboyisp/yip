@@ -45,6 +45,7 @@ grep -q "^EnvironmentFile=-/etc/default/yip-ctrl" /usr/lib/systemd/system/yip-ct
 grep -q "^User=yip-ctrl" /usr/lib/systemd/system/yip-ctrl.service
 grep -q "^Group=yip-ctrl" /usr/lib/systemd/system/yip-ctrl.service
 test -f /etc/default/yip-ctrl
+grep -q "^ExecReload=/bin/kill -HUP " /usr/lib/systemd/system/yipd.service
 sh /packaging/scripts/check-rendezvous-settings.sh /etc/default/yip-rendezvous
 '
 

@@ -111,9 +111,11 @@ mod handshake;
 mod obf;
 mod rekey;
 mod relay;
+mod reload;
 mod routing;
 
 pub use cert_renewal::RENEWAL_TIMEOUT;
+pub use reload::{install_sighup, SIGHUP};
 
 /// How long an in-flight initiator handshake waits before resending
 /// `[HandshakeInit]`.
@@ -726,12 +728,11 @@ pub struct PeerManager {
     /// The `cert=` file a renewed certificate is saved to; `None` when the
     /// certificate was given inline.
     cert_path: Option<std::path::PathBuf>,
-    /// The `rendezvous_secondary` this node started with (shard 0 only): a
-    /// reload that changes it is reported as needing a restart.
-    configured_secondary: Option<crate::config::Rendezvous>,
-    /// The primary `rendezvous` this node started with (shard 0 only), once
-    /// recorded: a reload that changes it needs a restart (#567).
-    configured_primary: Option<Option<crate::config::Rendezvous>>,
+    /// The config this node runs, which a reload compares against to
+    /// report what it cannot apply (#567); `None` until set at start.
+    running_config: Option<Box<crate::config::Config>>,
+    /// The `SIGHUP` flag this manager reloads on (shard 0 only, #567).
+    reload_signal: Option<&'static std::sync::atomic::AtomicBool>,
     /// The command line's `--cert`, which `reload` applies again to the
     /// config it re-reads; `None` without the flag.
     cert_override: Option<std::path::PathBuf>,
@@ -792,25 +793,34 @@ pub struct ReloadReport {
     /// Config keys whose change this reload left alone: they take effect
     /// only after a restart.
     pub restart_required: Vec<&'static str>,
+    /// Peers and aliases in the file that could not be applied, with why.
+    pub skipped: Vec<String>,
 }
 
 impl ReloadReport {
+    /// One line for the log and the control reply. It says "partly
+    /// reloaded" when anything in the file was not applied, and names it.
     pub fn summary(&self) -> String {
-        let summary = format!(
-            "configuration reloaded from {}: {} peers added, {} peers removed, {} peers updated, {} sessions preserved",
+        let complete = self.restart_required.is_empty() && self.skipped.is_empty();
+        let mut summary = format!(
+            "configuration {} from {}: {} peers added, {} peers removed, {} peers updated, {} sessions preserved",
+            if complete { "reloaded" } else { "partly reloaded" },
             self.path.display(),
             self.added_peers,
             self.removed_peers,
             self.updated_peers,
             self.preserved_peers,
         );
-        if self.restart_required.is_empty() {
-            return summary;
+        if !self.restart_required.is_empty() {
+            summary.push_str(&format!(
+                "; NOT applied (restart required): {}",
+                self.restart_required.join(", ")
+            ));
         }
-        format!(
-            "{summary}; {} changed (restart required)",
-            self.restart_required.join(", ")
-        )
+        if !self.skipped.is_empty() {
+            summary.push_str(&format!("; NOT applied: {}", self.skipped.join("; ")));
+        }
+        summary
     }
 }
 
@@ -1046,8 +1056,8 @@ impl PeerManager {
             last_cert_check_ms: 0,
             cert_renewal: cert_renewal::CertRenewal::default(),
             cert_path: None,
-            configured_secondary: None,
-            configured_primary: None,
+            running_config: None,
+            reload_signal: None,
             cert_override: None,
             fec_config: crate::control::FecConfig::default(),
             daita_stats: DaitaStats::default(),
@@ -2319,16 +2329,6 @@ impl PeerManager {
         Some(elapsed.saturating_mul(10) >= total_ttl.saturating_mul(7))
     }
 
-    /// Records the `rendezvous_secondary` this node started with.
-    pub fn set_configured_secondary(&mut self, secondary: Option<crate::config::Rendezvous>) {
-        self.configured_secondary = secondary;
-    }
-
-    /// Records the primary `rendezvous` this node started with.
-    pub fn set_configured_primary(&mut self, primary: Option<crate::config::Rendezvous>) {
-        self.configured_primary = Some(primary);
-    }
-
     /// Sets the `--cert` file that overrides the config's `cert=` on reload.
     pub fn set_cert_override(&mut self, path: Option<std::path::PathBuf>) {
         self.cert_override = path;
@@ -3524,6 +3524,10 @@ impl PeerManager {
             &mut |_| {},
         )
         .map_err(|e| format!("failed to parse config file: {e}"))?;
+        // The command line overrides the file at start, and again here.
+        if let Some(running) = &self.running_config {
+            running.cli_overrides.clone().apply_to(&mut new_config);
+        }
         // Startup points the certificate at the controller state's `.cert`;
         // the same here, or a node with no `cert=` is refused. The state is
         // found from the path the node started with, as at startup.
@@ -3572,47 +3576,17 @@ impl PeerManager {
             );
         }
 
-        // The relays are bound at start (shard 0 holds them); a changed
-        // secondary is logged and left alone, like the primary.
-        let mut restart_required = Vec::new();
-        if self.shard_id == 0 && new_config.rendezvous_secondary != self.configured_secondary {
-            eprintln!(
-                "reload_config: rendezvous_secondary changed; the running relays are kept (restart required)"
-            );
-            restart_required.push("rendezvous_secondary");
+        // What the file changes that a running node cannot apply is
+        // reported, not taken in silence (#567). Shard 0 reports; the other
+        // shards follow its reload.
+        let restart_required = match &self.running_config {
+            Some(running) if self.shard_id == 0 => reload::not_applied(running, &new_config),
+            _ => Vec::new(),
+        };
+        for key in &restart_required {
+            eprintln!("reload_config: {key} changed; the running value is kept (restart required)");
         }
-        // Also bound at start, so a reload cannot apply them; said so
-        // rather than accepted in silence (#567). `rendezvous` covers the
-        // `reality_sni` / `reality_public_key` sugar, `ipv4` its
-        // `overlay_ip` alias.
-        if self.shard_id == 0 {
-            if self
-                .configured_primary
-                .as_ref()
-                .is_some_and(|primary| *primary != new_config.rendezvous)
-            {
-                eprintln!(
-                    "reload_config: rendezvous changed; the running relay is kept (restart required)"
-                );
-                restart_required.push("rendezvous");
-            }
-            let new_ipv4 = new_config
-                .node_ipv4
-                .or_else(|| new_config.cert.as_ref().and_then(|c| c.node_ipv4()));
-            if new_ipv4 != self.local_ipv4 {
-                eprintln!(
-                    "reload_config: ipv4 / overlay_ip changed; the interface keeps its address \
-                     (restart required)"
-                );
-                restart_required.push("ipv4");
-            }
-            if new_config.obf_psk.map(|p| yip_obf::derive_key(&p)) != self.obf_key {
-                eprintln!(
-                    "reload_config: obf_psk changed; the running key is kept (restart required)"
-                );
-                restart_required.push("obf_psk");
-            }
-        }
+        let mut skipped: Vec<String> = Vec::new();
 
         // Keep the node's own config path when another file was named: the
         // controller state is found from it.
@@ -3693,6 +3667,7 @@ impl PeerManager {
                                     clean,
                                     crate::config::hex_encode(&new_peer.public_key)
                                 );
+                                skipped.push(format!("alias {clean} (already another peer's)"));
                             } else {
                                 self.peers[idx].alias = normalized_alias;
                                 changed = true;
@@ -3733,6 +3708,10 @@ impl PeerManager {
                             crate::config::hex_encode(&new_peer.public_key),
                             e
                         );
+                        skipped.push(format!(
+                            "peer {}: {e}",
+                            crate::config::hex_encode(&new_peer.public_key)
+                        ));
                     }
                 }
             }
@@ -3748,10 +3727,8 @@ impl PeerManager {
         self.set_cover_traffic_ms(new_config.cover_traffic_ms);
         self.set_learn_address(new_config.learn_address);
 
-        // 5. Update MTU and static allowed_ips tables if configured
-        if let Some(mtu) = new_config.mtu {
-            self.mtu = mtu;
-        }
+        // 5. Update the static allowed_ips tables. `mtu` is not applied
+        // here: the interface keeps its MTU, so it is reported above.
         let reload_v4: Vec<(Ipv4Addr, u8)> = new_config
             .peer_allowed_ips
             .values()
@@ -3779,6 +3756,9 @@ impl PeerManager {
         if self.shard_id == 0 && self.num_shards > 1 {
             self.config_reloads.push(custom_path.map(|s| s.to_string()));
         }
+        if let Some(running) = self.running_config.as_mut() {
+            reload::carry_applied(running, &new_config);
+        }
 
         Ok(ReloadReport {
             path,
@@ -3787,6 +3767,7 @@ impl PeerManager {
             updated_peers,
             preserved_peers,
             restart_required,
+            skipped,
         })
     }
 
@@ -5494,6 +5475,9 @@ impl PeerManager {
                 }
             }
         }
+
+        // ── SIGHUP: reload the config file (#567) ─────────────────────────────
+        self.reload_if_signalled();
 
         // ── control socket dispatch ───────────────────────────────────────────
         if let Some(ctrl) = self.control.as_ref() {

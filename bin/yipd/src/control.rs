@@ -1779,33 +1779,58 @@ pub fn dispatch_cmd(
 }
 
 pub const DEFAULT_CONTROL_SOCKET: &str = "/run/yipd/yip.sock";
-pub const FALLBACK_CONTROL_SOCKET: &str = "/tmp/yipd.sock";
 
-/// Resolve the control socket path from an optional override, falling back to
-/// `/run/yipd/yip.sock` if present, or `/tmp/yipd.sock`.
+/// The control socket `yipctl` talks to: `-c <path>`, or
+/// `/run/yipd/yip.sock`. There is no `/tmp` fallback (#567); a daemon on
+/// another path is reached with `-c`.
 pub fn resolve_control_socket(override_path: Option<&Path>) -> PathBuf {
-    if let Some(p) = override_path {
-        return p.to_path_buf();
+    override_path.map_or_else(|| PathBuf::from(DEFAULT_CONTROL_SOCKET), Path::to_path_buf)
+}
+
+/// Whether `yipctl`, running as `caller_uid`, talks to a control socket
+/// whose server runs as `server_uid`: only root or the caller (#567).
+pub fn server_is_trusted(server_uid: u32, caller_uid: u32) -> bool {
+    server_uid == 0 || server_uid == caller_uid
+}
+
+/// Refuse a control socket served by anyone but root or the caller (#567).
+/// The kernel's `SO_PEERCRED` says who listens, whatever the file's owner
+/// or mode.
+fn check_server(socket_path: &Path, stream: &UnixStream) -> Result<(), String> {
+    #[cfg(target_os = "linux")]
+    {
+        let me = yip_io::get_current_uid();
+        let cred = yip_io::get_unix_peer_cred(stream).map_err(|e| {
+            format!(
+                "cannot tell who serves the control socket at {} ({e}); not using it",
+                socket_path.display()
+            )
+        })?;
+        if !server_is_trusted(cred.uid, me) {
+            return Err(format!(
+                "refusing the control socket at {}: it is served by uid {}, which is neither \
+                 root nor you (uid {me}), so it may not be yipd",
+                socket_path.display(),
+                cred.uid
+            ));
+        }
     }
-    let run_path = Path::new(DEFAULT_CONTROL_SOCKET);
-    if run_path.exists() {
-        return run_path.to_path_buf();
-    }
-    let tmp_path = Path::new(FALLBACK_CONTROL_SOCKET);
-    if tmp_path.exists() {
-        return tmp_path.to_path_buf();
-    }
-    run_path.to_path_buf()
+    #[cfg(not(target_os = "linux"))]
+    let _ = (socket_path, stream);
+    Ok(())
 }
 
 /// Connect to a running yipd daemon over UNIX domain socket and send a control command.
 pub fn client_query(socket_path: &Path, cmd: ControlCmd) -> Result<ControlResponse, String> {
     let stream = UnixStream::connect(socket_path).map_err(|e| {
         format!(
-            "failed to connect to yipd control socket at {}: {e}",
+            "failed to connect to yipd control socket at {}: {e} (yipd opens a control \
+             socket only when its config sets control_socket= or it runs as `yipd <conf> \
+             --control <path>`; give yipctl that path with -c)",
             socket_path.display()
         )
     })?;
+    check_server(socket_path, &stream)?;
     stream
         .set_read_timeout(Some(std::time::Duration::from_secs(3)))
         .map_err(|e| e.to_string())?;
@@ -4976,8 +5001,47 @@ mod tests {
     fn test_resolve_control_socket() {
         let custom = Path::new("/tmp/custom_yipd.sock");
         assert_eq!(resolve_control_socket(Some(custom)), custom);
-        let default = resolve_control_socket(None);
-        assert!(default.to_str().unwrap().contains("yip.sock"));
+        // No `/tmp` fallback, even when a socket is there (#567).
+        assert_eq!(
+            resolve_control_socket(None),
+            Path::new(DEFAULT_CONTROL_SOCKET)
+        );
+    }
+
+    /// `yipctl` talks to a socket its own user serves (#567). Another
+    /// user's is refused: `control_protocol_test`, run as root in CI.
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn client_query_talks_to_its_own_users_socket() {
+        let dir = std::env::temp_dir().join(format!("yipd-peercheck-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let sock = dir.join("ctl.sock");
+        let listener = std::os::unix::net::UnixListener::bind(&sock).unwrap();
+        // Our own socket: answered.
+        let serve = std::thread::spawn(move || {
+            let (s, _) = listener.accept().unwrap();
+            let mut w = s.try_clone().unwrap();
+            let mut line = String::new();
+            BufReader::new(s).read_line(&mut line).unwrap();
+            w.write_all(b"{\"ok\":true}\n").unwrap();
+        });
+        let mine = client_query(&sock, ControlCmd::Status);
+        serve.join().unwrap();
+        assert!(
+            !mine.as_ref().is_err_and(|e| e.contains("refusing")),
+            "{mine:?}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn only_root_or_the_caller_may_serve_yipctl() {
+        assert!(server_is_trusted(0, 1000));
+        assert!(server_is_trusted(1000, 1000));
+        assert!(server_is_trusted(0, 0));
+        assert!(!server_is_trusted(1001, 1000));
+        assert!(!server_is_trusted(65534, 0));
     }
 
     #[test]

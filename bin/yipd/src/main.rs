@@ -1691,6 +1691,15 @@ fn exit_code(result: std::io::Result<()>, err: &mut dyn std::io::Write) -> std::
     }
 }
 
+/// `SIGHUP` reloads the config file instead of killing the daemon (#567).
+/// Installed before the file is first read: a `SIGHUP` during start is
+/// held for the first tick.
+fn install_sighup() {
+    if let Err(e) = yipd::peer_manager::install_sighup() {
+        eprintln!("yipd: warning: cannot handle SIGHUP ({e}); a SIGHUP will stop yipd");
+    }
+}
+
 fn main() -> std::process::ExitCode {
     exit_code(run(), &mut std::io::stderr())
 }
@@ -1766,6 +1775,7 @@ fn run() -> std::io::Result<()> {
         Some("--version") | Some("-V") => print_version(&mut out),
         Some("--help") | Some("-h") => write_daemon_usage(&mut out),
         Some("--control") => {
+            install_sighup();
             let url = args.next().ok_or_else(|| {
                 std::io::Error::new(
                     std::io::ErrorKind::InvalidInput,
@@ -1789,6 +1799,7 @@ fn run() -> std::io::Result<()> {
             ))
         }
         Some(path) => {
+            install_sighup();
             let overrides = parse_daemon_flags(&mut args)?;
 
             let text = std::fs::read_to_string(path)?;
@@ -1797,36 +1808,19 @@ fn run() -> std::io::Result<()> {
                     eprintln!("yipd: {notice}")
                 })?;
             config.config_path = Some(std::path::PathBuf::from(path));
-            if let Some(sock_path) = overrides.control {
-                config.control_socket = Some(sock_path);
+            yipd::config::CliOverrides {
+                control_socket: overrides.control,
+                kem: overrides.kem,
+                mtu: overrides.mtu,
+                metrics_listen: overrides.metrics_listen,
+                shards: overrides.shards,
+                crypto_workers: overrides.crypto_workers,
+                driver: overrides.driver,
+                xdp: overrides.xdp,
+                xdp_ifname: overrides.xdp_ifname,
+                xdp_mode: overrides.xdp_mode,
             }
-            if let Some(kem) = overrides.kem {
-                config.kem = kem;
-            }
-            if let Some(mtu) = overrides.mtu {
-                config.mtu = Some(mtu);
-            }
-            if let Some(maddr) = overrides.metrics_listen {
-                config.metrics_listen = Some(maddr);
-            }
-            if let Some(shards) = overrides.shards {
-                config.shards = shards;
-            }
-            if let Some(cw) = overrides.crypto_workers {
-                config.crypto_workers = cw;
-            }
-            if let Some(driver) = overrides.driver {
-                config.driver = Some(driver);
-            }
-            if let Some(xdp) = overrides.xdp {
-                config.xdp = xdp;
-            }
-            if let Some(ifname) = overrides.xdp_ifname {
-                config.xdp_ifname = Some(ifname);
-            }
-            if let Some(mode) = overrides.xdp_mode {
-                config.xdp_mode = Some(mode);
-            }
+            .apply_to(&mut config);
             yipd::ctrl_state::prepare(
                 &mut config,
                 None,
@@ -2481,6 +2475,8 @@ mod tests {
             ),
             "{e}"
         );
+        // It names the setting that opens a socket, which has no default.
+        assert!(e.to_string().contains("control_socket="), "{e}");
     }
 
     #[test]

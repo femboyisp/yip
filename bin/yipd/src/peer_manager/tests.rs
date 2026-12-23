@@ -6604,70 +6604,40 @@ fn a_renewed_cert_is_installed_only_if_it_is_this_nodes_and_verifies() {
 /// needing a restart (#386).
 #[test]
 fn reload_flags_a_changed_secondary_relay_as_restart_required() {
-    let hex = |b: &[u8]| b.iter().map(|x| format!("{x:02x}")).collect::<String>();
-    let local = generate_keypair();
-    let mut pm = PeerManager::new(
-        local.private,
-        local.public,
-        &[],
-        TunnelMode::L3Tun,
-        None,
-        None,
-        false,
-    );
-    /// Removes the temp dir however the test ends.
-    struct TempDir(std::path::PathBuf);
-    impl Drop for TempDir {
-        fn drop(&mut self) {
-            let _ = std::fs::remove_dir_all(&self.0);
-        }
-    }
-    let dir =
-        TempDir(std::env::temp_dir().join(format!("yipd-reload-secondary-{}", std::process::id())));
-    std::fs::create_dir_all(&dir.0).unwrap();
-    // Another test may hold a strict umask while this runs (control socket
-    // binds use `yip_io::with_umask`); give the directory its mode outright.
-    #[cfg(unix)]
-    std::fs::set_permissions(&dir.0, std::os::unix::fs::PermissionsExt::from_mode(0o700)).unwrap();
-    let conf = dir.0.join("yipd.conf");
-    let base = format!(
-        "local_private={}\nlocal_public={}\n\
-         peer_public=0303030303030303030303030303030303030303030303030303030303030303\n\
-         peer_endpoint=127.0.0.1:51820\nlisten=127.0.0.1:{}\ndevice=yip0\n\
-         rendezvous=203.0.113.1:51821\n",
-        hex(&local.private),
-        hex(&local.public),
-        pm.listen_port
-    );
-    let reload = |pm: &mut PeerManager, extra: &str| {
-        std::fs::write(&conf, format!("{base}{extra}")).unwrap();
-        pm.reload_config(Some(conf.to_str().unwrap())).unwrap()
-    };
     let flagged = |r: &ReloadReport| r.restart_required.contains(&"rendezvous_secondary");
-
-    // None configured at start: unchanged is quiet, an added one is flagged.
-    assert!(!flagged(&reload(&mut pm, "")));
-    let added = reload(&mut pm, "rendezvous_secondary=203.0.113.2:51821\n");
+    let mut h = ReloadHarness::new("secondary", "rendezvous=203.0.113.1:51821\n");
+    // None configured at start: unchanged is quiet, an added one is flagged,
+    // and stays flagged while the file differs from what runs.
+    assert!(!flagged(&h.reload("").unwrap()));
+    let added = h
+        .reload("rendezvous_secondary=203.0.113.2:51821\n")
+        .unwrap();
     assert!(flagged(&added), "{added:?}");
     assert!(
-        added.summary().contains("restart required"),
+        added
+            .summary()
+            .contains("NOT applied (restart required): rendezvous_secondary"),
         "{}",
         added.summary()
     );
+    assert!(flagged(
+        &h.reload("rendezvous_secondary=203.0.113.2:51821\n")
+            .unwrap()
+    ));
+    assert!(!flagged(&h.reload("").unwrap()));
 
     // Configured at start: the same value is quiet, another one or none is flagged.
-    pm.set_configured_secondary(Some(crate::config::Rendezvous::Udp(
-        "203.0.113.2:51821".parse().unwrap(),
-    )));
-    assert!(!flagged(&reload(
-        &mut pm,
-        "rendezvous_secondary=203.0.113.2:51821\n"
-    )));
-    assert!(flagged(&reload(
-        &mut pm,
-        "rendezvous_secondary=203.0.113.3:51821\n"
-    )));
-    assert!(flagged(&reload(&mut pm, "")));
+    let mut h = ReloadHarness::new(
+        "secondary-set",
+        "rendezvous=203.0.113.1:51821\nrendezvous_secondary=203.0.113.2:51821\n",
+    );
+    assert!(!flagged(&h.reload("").unwrap()));
+    h.base = h.base.replace("203.0.113.2:51821", "203.0.113.3:51821");
+    assert!(flagged(&h.reload("").unwrap()));
+    h.base = h
+        .base
+        .replace("rendezvous_secondary=203.0.113.3:51821\n", "");
+    assert!(flagged(&h.reload("").unwrap()));
 }
 
 /// A reload harness: a manager started from `base`, and `reload(extra)`
@@ -6708,8 +6678,8 @@ impl ReloadHarness {
         // Start from the base config, as the daemon would.
         let cfg = crate::config::Config::parse(&h.base).unwrap();
         crate::tunnel::configure_manager(&mut h.pm, &cfg, true);
-        h.pm.set_configured_primary(cfg.rendezvous.clone());
-        h.reload("").unwrap();
+        let same = h.reload("").unwrap();
+        assert!(same.restart_required.is_empty(), "{same:?}");
         h
     }
 
@@ -6818,6 +6788,190 @@ fn reload_flags_start_only_keys_as_restart_required() {
     );
     let psk = h.reload(&format!("obf_psk={}\n", "ff".repeat(32))).unwrap();
     assert!(psk.restart_required.contains(&"obf_psk"), "{psk:?}");
+}
+
+/// Every key a running node cannot apply is reported, security keys
+/// first, and the reply does not claim a full reload (#567 review).
+#[test]
+fn reload_reports_every_key_it_cannot_apply() {
+    let pbk = "aa".repeat(32);
+    let cases: &[(&str, &str)] = &[
+        ("control_allow_exit=true\n", "control_allow_exit"),
+        (
+            "control_accept_routes=192.168.50.0/24\n",
+            "control_accept_routes",
+        ),
+        ("allow_plaintext_gossip=true\n", "allow_plaintext_gossip"),
+        (
+            "ca_public=1111111111111111111111111111111111111111111111111111111111111111\n",
+            "ca_public",
+        ),
+        (
+            "network_id=00112233445566778899aabbccddeeff\n",
+            "network_id",
+        ),
+        ("transport=quic\n", "transport"),
+        ("shards=3\n", "shards"),
+        ("driver=uring\n", "driver"),
+        ("metrics_listen=127.0.0.1:9101\n", "metrics_listen"),
+        ("control_socket=/run/yipd/other.sock\n", "control_socket"),
+        ("mtu=1280\n", "mtu"),
+        ("crypto_workers=3\n", "crypto_workers"),
+        ("pipeline=on\n", "pipeline"),
+        ("advertise=198.51.100.9:443\n", "advertise"),
+        ("advertise_routes=10.50.0.0/24\n", "advertise_routes"),
+        ("device_kind=tap\n", "device_kind"),
+    ];
+    for (extra, key) in cases {
+        let mut h = ReloadHarness::new("each", "");
+        let mtu = h.pm.mtu;
+        let report = h.reload(extra).unwrap();
+        assert!(report.restart_required.contains(key), "{extra}: {report:?}");
+        let summary = report.summary();
+        assert!(
+            summary.starts_with("configuration partly reloaded"),
+            "{summary}"
+        );
+        assert!(summary.contains(key), "{summary}");
+        assert_eq!(h.pm.mtu, mtu, "{extra}: mtu is reported, not half applied");
+    }
+
+    // The security keys come first.
+    let mut h = ReloadHarness::new("order", "");
+    let report = h
+        .reload("shards=3\nmtu=1280\ncontrol_allow_exit=true\nallow_plaintext_gossip=true\n")
+        .unwrap();
+    assert_eq!(
+        report.restart_required,
+        [
+            "control_allow_exit",
+            "allow_plaintext_gossip",
+            "shards",
+            "mtu"
+        ]
+    );
+
+    // A peer's post-quantum key is bound to its session.
+    let mut h = ReloadHarness::new("pq", "pq_public_key=00ff\n");
+    h.base = h
+        .base
+        .replace("pq_public_key=00ff", &format!("pq_public_key={pbk}"));
+    let report = h.reload("").unwrap();
+    assert!(
+        report.restart_required.contains(&"pq_public_key"),
+        "{report:?}"
+    );
+    // Still not applied, so still reported.
+    let again = h.reload("").unwrap();
+    assert!(
+        again.restart_required.contains(&"pq_public_key"),
+        "{again:?}"
+    );
+}
+
+/// FEC set in the file applies; removed, the last preset stays, which is
+/// reported.
+#[test]
+fn reload_reports_a_removed_fec_preset() {
+    let mut h = ReloadHarness::new("fec", "");
+    let set = h.reload("fec_preset=hostile\n").unwrap();
+    assert!(set.restart_required.is_empty(), "{set:?}");
+    let removed = h.reload("").unwrap();
+    assert!(
+        removed.restart_required.contains(&"fec_preset"),
+        "{removed:?}"
+    );
+}
+
+/// The command line's flags win at start and again on reload, so an
+/// unchanged file is not reported as needing a restart.
+#[test]
+fn reload_keeps_command_line_overrides_and_reports_nothing_unchanged() {
+    let mut h = ReloadHarness::new("cli", "");
+    let mut cfg = crate::config::Config::parse(&h.base).unwrap();
+    crate::config::CliOverrides {
+        mtu: Some(1300),
+        shards: Some(2),
+        crypto_workers: Some(2),
+        kem: Some(yip_crypto::PqKemAlgorithm::MlKem1024),
+        metrics_listen: Some("127.0.0.1:9109".parse().unwrap()),
+        control_socket: Some("/run/yipd/cli.sock".into()),
+        driver: Some("epoll".into()),
+        xdp: Some(false),
+        xdp_ifname: Some("eth9".into()),
+        xdp_mode: Some("generic".into()),
+    }
+    .apply_to(&mut cfg);
+    crate::tunnel::configure_manager(&mut h.pm, &cfg, true);
+    let report = h.reload("").unwrap();
+    assert!(report.restart_required.is_empty(), "{report:?}");
+    assert_eq!(
+        report.summary().split(':').next(),
+        Some(
+            format!(
+                "configuration reloaded from {}",
+                h.dir.join("yipd.conf").display()
+            )
+            .as_str()
+        )
+    );
+    // `--kem` still wins over the file's default.
+    assert_eq!(h.pm.default_kem, yip_crypto::PqKemAlgorithm::MlKem1024);
+}
+
+/// `SIGHUP` sets a flag; the next tick reloads, a burst of signals is one
+/// reload, and a bad file changes nothing and leaves the flag clear.
+#[test]
+fn a_reload_signal_reloads_on_the_next_tick() {
+    static FLAG: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    let mut h = ReloadHarness::new("signal", "");
+    h.pm.set_reload_signal(Some(&FLAG));
+    let conf = h.dir.join("yipd.conf");
+    h.pm.set_config_path(Some(conf.clone()));
+    std::fs::write(&conf, format!("{}learn_address=false\n", h.base)).unwrap();
+    assert!(h.pm.learn_address);
+    let _ = h.pm.tick(1_000);
+    assert!(h.pm.learn_address, "no signal, no reload");
+    FLAG.store(true, std::sync::atomic::Ordering::Relaxed);
+    FLAG.store(true, std::sync::atomic::Ordering::Relaxed);
+    let _ = h.pm.tick(1_010);
+    assert!(!h.pm.learn_address, "the signal reloaded the file");
+    assert!(!FLAG.load(std::sync::atomic::Ordering::Relaxed));
+
+    std::fs::write(&conf, format!("{}log_levle=debug\n", h.base)).unwrap();
+    FLAG.store(true, std::sync::atomic::Ordering::Relaxed);
+    let _ = h.pm.tick(1_020);
+    assert!(!h.pm.learn_address, "a refused file changes nothing");
+    assert!(!FLAG.load(std::sync::atomic::Ordering::Relaxed));
+}
+
+/// Start-up wiring: the manager `configure_manager` sets up for the
+/// control socket owner reloads on `SIGHUP` and knows what it runs; a
+/// worker shard's does not take the signal.
+#[test]
+fn configure_manager_wires_the_reload_signal_and_running_config() {
+    let mut h = ReloadHarness::new("wiring", "rendezvous=203.0.113.1:51821\n");
+    assert!(h.pm.reloads_on_signal());
+    // The running config came from configure_manager, not the test.
+    let moved = h.reload("").unwrap();
+    assert!(moved.restart_required.is_empty(), "{moved:?}");
+    h.base = h.base.replace("203.0.113.1", "203.0.113.9");
+    let moved = h.reload("").unwrap();
+    assert!(moved.restart_required.contains(&"rendezvous"), "{moved:?}");
+
+    let local = generate_keypair();
+    let mut worker = PeerManager::new(
+        local.private,
+        local.public,
+        &[],
+        TunnelMode::L3Tun,
+        None,
+        None,
+        false,
+    );
+    let cfg = crate::config::Config::parse(&h.base).unwrap();
+    crate::tunnel::configure_manager(&mut worker, &cfg, false);
+    assert!(!worker.reloads_on_signal());
 }
 
 /// `daita_padding=true` pads every obfuscated datagram to a bucket (#567):

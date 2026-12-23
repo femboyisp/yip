@@ -555,7 +555,7 @@ Verify that all four inspection engines (nDPI, tshark, Suricata, Zeek) classify 
 
 ## 3. CLI Diagnostic Command Cheat Sheet
 
-The `yipctl` command-line utility communicates directly with the running `yipd` instance via its local UNIX domain socket (`/run/yipd/yip.sock` or fallback `/tmp/yipd.sock`).
+The `yipctl` command-line utility communicates directly with the running `yipd` instance via its local UNIX domain socket (`/run/yipd/yip.sock`, or the path given with `-c`). yipd opens it only when its config sets `control_socket=`; `yipctl` refuses a socket that root or the calling user does not serve.
 
 ### Control Socket Telemetry (`yipctl`)
 

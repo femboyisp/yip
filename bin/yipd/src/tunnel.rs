@@ -362,8 +362,6 @@ pub fn run(mut config: Config) -> io::Result<()> {
     if let Some((id, rdv)) = secondary_relay(&config, &relay_addrs) {
         manager.add_relay(id, rdv);
     }
-    manager.set_configured_secondary(config.rendezvous_secondary.clone());
-    manager.set_configured_primary(config.rendezvous.clone());
     configure_manager(&mut manager, &config, true);
     // `reload` compares the configured port; status, heartbeat, self-cert
     // addresses, and the own-address check use the bound one (#467, #474).
@@ -757,6 +755,13 @@ pub(crate) fn configure_manager(manager: &mut PeerManager, config: &Config, owns
     }
     manager.set_listen_addr(config.listen);
     manager.set_config_path(config.config_path.clone());
+    // A reload reports what it cannot apply against this (#567), and the
+    // manager that owns the control socket (single-shard, or shard 0)
+    // reloads on SIGHUP and tells the other shards.
+    manager.set_running_config(config);
+    if owns_membership {
+        manager.set_reload_signal(Some(&crate::peer_manager::SIGHUP));
+    }
     if let Some(mtu) = config.mtu {
         manager.set_mtu(mtu);
     }

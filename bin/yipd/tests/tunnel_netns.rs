@@ -1027,3 +1027,161 @@ fn netns_tunnel_with_traffic_defense_paranoid() {
 
     verify_decoy_burst_zero_mutation();
 }
+
+// ── SIGHUP reload of a running daemon (#567) ─────────────────────────────────
+
+/// Ask the daemon's control socket for its running config.
+fn sighup_get_config(sock: &std::path::Path) -> Option<yip_proto::control::DaemonConfig> {
+    use std::io::{BufRead, BufReader, Write};
+    let stream = std::os::unix::net::UnixStream::connect(sock).ok()?;
+    stream
+        .set_read_timeout(Some(std::time::Duration::from_secs(5)))
+        .ok()?;
+    let mut writer = stream.try_clone().ok()?;
+    let cmd = serde_json::to_string(&yip_proto::control::ControlCmd::GetConfig).ok()? + "\n";
+    writer.write_all(cmd.as_bytes()).ok()?;
+    let mut line = String::new();
+    BufReader::new(stream).read_line(&mut line).ok()?;
+    match serde_json::from_str(&line).ok()? {
+        yip_proto::control::ControlResponse::Config { config, .. } => Some(config),
+        _ => None,
+    }
+}
+
+/// Wait up to 10 s for `cond`, checking every 50 ms.
+fn sighup_wait(mut cond: impl FnMut() -> bool) -> bool {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while std::time::Instant::now() < deadline {
+        if cond() {
+            return true;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    cond()
+}
+
+/// Start a real yipd, then `kill -HUP` it three times: a good change
+/// applies (on every shard), a refused file keeps the process and the
+/// running config, and a start-only key is reported as `restart required`.
+fn sighup_reload_scenario(name: &str, shards: usize) {
+    if !have_root() {
+        eprintln!("SKIP {name}: needs root (run under sudo in CI)");
+        return;
+    }
+    let dir = std::env::temp_dir().join(format!("yipd-{name}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let conf = dir.join("yipd.conf");
+    let sock = dir.join("yip.sock");
+    let peer = |b: u8| {
+        format!(
+            "[peer]\npublic_key={}\nendpoint=127.0.0.1:9\n",
+            format!("{b:02x}").repeat(32)
+        )
+    };
+    let base = format!(
+        "local_private={}\nlocal_public={}\ndevice=yipsighup{shards}\nlisten=127.0.0.1:0\n\
+         shards={shards}\ncontrol_socket={}\n",
+        "01".repeat(32),
+        "02".repeat(32),
+        sock.display()
+    );
+    std::fs::write(&conf, format!("{base}{}", peer(0x0b))).unwrap();
+
+    let mut child = Command::new(env!("CARGO_BIN_EXE_yipd"))
+        .arg(&conf)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .expect("spawn yipd");
+    let log = std::sync::Arc::new(std::sync::Mutex::new(String::new()));
+    let reader = {
+        let log = std::sync::Arc::clone(&log);
+        let stderr = child.stderr.take().unwrap();
+        std::thread::spawn(move || {
+            use std::io::BufRead;
+            for line in std::io::BufReader::new(stderr)
+                .lines()
+                .map_while(Result::ok)
+            {
+                eprintln!("[yipd] {line}");
+                let mut l = log.lock().unwrap();
+                l.push_str(&line);
+                l.push('\n');
+            }
+        })
+    };
+    let logged = |needle: &str| log.lock().unwrap().contains(needle);
+    let hup = |pid: u32| {
+        let ok = Command::new("kill")
+            .args(["-HUP", &pid.to_string()])
+            .status()
+            .unwrap()
+            .success();
+        assert!(ok, "kill -HUP");
+    };
+    let peers = || sighup_get_config(&sock).map(|c| c.peers.len());
+    let pid = child.id();
+
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        assert!(
+            sighup_wait(|| peers() == Some(1)),
+            "yipd came up with one peer"
+        );
+
+        // A good change applies.
+        std::fs::write(&conf, format!("{base}{}{}", peer(0x0b), peer(0x0c))).unwrap();
+        hup(pid);
+        assert!(sighup_wait(|| peers() == Some(2)), "SIGHUP added the peer");
+        assert!(sighup_wait(|| logged(
+            "yipd: SIGHUP: configuration reloaded"
+        )));
+        if shards > 1 {
+            assert!(
+                sighup_wait(|| logged("yipd: shard 1: configuration reloaded")),
+                "the worker shard applied it too"
+            );
+        }
+
+        // A refused file: the same process, the same running config.
+        std::fs::write(&conf, format!("{base}{}log_levle=debug\n", peer(0x0b))).unwrap();
+        hup(pid);
+        assert!(sighup_wait(|| logged(
+            "reload failed, the running configuration is kept"
+        )));
+        assert!(logged("unknown config key 'log_levle'"));
+        assert!(child.try_wait().unwrap().is_none(), "yipd still runs");
+        assert_eq!(peers(), Some(2), "nothing from the refused file applied");
+
+        // A start-only key is reported, not taken in silence.
+        std::fs::write(
+            &conf,
+            format!("{base}rendezvous=127.0.0.1:9\n{}{}", peer(0x0b), peer(0x0c)),
+        )
+        .unwrap();
+        hup(pid);
+        assert!(sighup_wait(
+            || logged("partly reloaded") && logged("NOT applied (restart required): rendezvous")
+        ));
+        assert!(child.try_wait().unwrap().is_none(), "yipd still runs");
+        assert_eq!(child.id(), pid);
+    }));
+    let _ = child.kill();
+    let _ = child.wait();
+    let _ = reader.join();
+    let _ = std::fs::remove_dir_all(&dir);
+    if let Err(e) = result {
+        std::panic::resume_unwind(e);
+    }
+}
+
+#[test]
+fn sighup_reloads_a_running_yipd() {
+    sighup_reload_scenario("sighup_reloads_a_running_yipd", 1);
+}
+
+#[test]
+fn sighup_reloads_a_sharded_yipd() {
+    sighup_reload_scenario("sighup_reloads_a_sharded_yipd", 2);
+}

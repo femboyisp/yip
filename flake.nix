@@ -58,6 +58,7 @@
               exit 1
             fi
             grep -E '^StateDirectory=yip$' ${noCert}/yipd.service
+            grep -E '^ExecReload=.*/bin/kill -HUP [$]MAINPID$' ${noCert}/yipd.service
             touch $out
           '';
         package = self.packages.${pkgs.stdenv.hostPlatform.system}.yip;

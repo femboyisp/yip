@@ -511,7 +511,7 @@ device=yip0
 device_kind=tun
 
 # Local control socket
-control_socket=/run/yipd/yipd.sock
+control_socket=/run/yipd/yip.sock
 
 # Remote peer: Host B
 [peer]
@@ -547,7 +547,7 @@ device=yip0
 device_kind=tun
 
 # Local control socket
-control_socket=/run/yipd/yipd.sock
+control_socket=/run/yipd/yip.sock
 
 # Remote peer: Host A
 [peer]
