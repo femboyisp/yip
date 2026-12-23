@@ -2077,8 +2077,8 @@ pub fn run_sharded(config: Config, num_shards: usize) -> io::Result<()> {
                     share_with_shards(&mut manager, &tx_channels);
 
                     // Copies due on time alone go now, on every pass (busy or
-                    // idle), not at the 50 ms tick: late, they widen the
-                    // peer's reordering grace. An idle pass reads the clock.
+                    // idle), not at the 50 ms tick: late, the peer has
+                    // NACKed the gap first. An idle pass reads the clock.
                     if ready_none && packets_this_iter == 0 {
                         cached_now_ms =
                             u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX);
@@ -2698,6 +2698,30 @@ mod tests {
             "srtt {srtt} ms on a 62 ms path; a clock frozen for the burst reads up to 362"
         );
         assert!(rtt.has_headroom(), "no queueing seen");
+    }
+
+    /// #547: the sharded loop sends due copies on every pass, ahead of the
+    /// time check that throttles the cadence tick. Read from the source:
+    /// moving the call back under `should_check_time` fails here.
+    #[test]
+    fn shard_loop_sends_copies_outside_the_time_check() {
+        let src = include_str!("sharding.rs");
+        let body = &src[..src.find("#[cfg(test)]\nmod tests").expect("test module")];
+        let call = "if send_due_copies(&mut manager, cached_now_ms, &mut egress_batch)";
+        assert_eq!(body.matches(call).count(), 1, "one call in the loop");
+        let at = body.find(call).expect("the call");
+        let check = body
+            .find("coalesced_timer.should_check_time(packets_this_iter)")
+            .expect("the time check");
+        let drained = body
+            .find("share_with_shards(&mut manager, &tx_channels);")
+            .expect("the drain");
+        assert!(
+            drained < at && at < check,
+            "copies go after the drain, before the time check"
+        );
+        // No time-check block encloses it: none opens between the drain and it.
+        assert!(!body[drained..at].contains("should_check_time"));
     }
 
     #[test]

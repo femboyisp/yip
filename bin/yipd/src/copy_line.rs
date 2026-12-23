@@ -18,10 +18,11 @@
 
 use std::collections::{BTreeSet, HashMap};
 
-/// Longest any copy waits for later traffic. A copy that fills a gap at the
-/// receiver must land before 80% of its base reordering grace (5 ms, so
-/// 4 ms), where a late fill widens that grace and delays every NACK after it
-/// for the next second; on 1 ms clocks a 2 ms wait can read as 3. The copies
+/// Longest any copy waits for later traffic. Timed to land inside the
+/// receiver's 5 ms reordering grace, so a gap a copy fills is not NACKed
+/// first; under load a copy may land later, even past 80% of the grace, and
+/// that never widens it, since the receiver reads a copy as a repair, not a
+/// packet overtaken (`LossDetector::on_seen_repair`, #522). The copies
 /// of one object share this window: of `n` copies, the `k`-th waits
 /// `ceil(k * COPY_GAP_MS / n)` ms, so a second copy does not leave in the
 /// same instant as the first, where one loss burst would take both.
@@ -306,7 +307,7 @@ mod tests {
         assert_eq!(line.pop_due(0).map(|c| c.index), Some(2));
         // On time alone, at a low packet rate, they leave at different
         // times, both within the gap: one burst does not take both, and
-        // neither reaches the receiver past its reordering grace.
+        // both are timed to reach the receiver inside its reordering grace.
         line.schedule(2, 2, false, 0);
         let (first, second) = (copy_due_ms(0, 1, 2), copy_due_ms(0, 2, 2));
         assert_eq!(line.pop_due(first - 1), None);
@@ -469,7 +470,7 @@ mod tests {
         // Counter 1's copy: due at 128 objects or `one` ms.
         line.burst_run = 32.0;
         line.schedule(1, 1, false, 0);
-        // Counter 2's: due at 16 objects (first by count) or 1`one` ms.
+        // Counter 2's: due at 16 objects (first by count) or 10 + `one` ms.
         line.burst_run = 1.0;
         line.schedule(2, 1, false, 10);
         let c = line.pop_due(one).expect("due on time");

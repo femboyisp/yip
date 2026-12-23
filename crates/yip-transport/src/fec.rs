@@ -32,6 +32,37 @@ pub struct Symbol {
     pub data: Vec<u8>,
 }
 
+impl Symbol {
+    /// Whether this is a repair symbol (a copy or ARQ parity), not one of the
+    /// object's `K` source symbols, read from the symbol alone: its index
+    /// (`payload_id[1..3]`) against `K = ceil(object_size / len)`.
+    ///
+    /// Only the last source symbol is cut short, and a shorter length only
+    /// makes `K` look larger, so a source symbol is never taken for repair. A
+    /// repair symbol is full length, giving `K` exactly. The sender sets
+    /// every field, so a sender can make any symbol look like repair; the
+    /// caller must only ever use the answer to do less (see
+    /// `LossDetector::on_seen_repair`).
+    #[must_use]
+    pub fn is_repair(&self) -> bool {
+        is_repair_symbol(self.object_size, self.payload_id, self.data.len())
+    }
+}
+
+/// [`Symbol::is_repair`] from its parts.
+#[must_use]
+pub fn is_repair_symbol(object_size: u32, payload_id: [u8; 4], len: usize) -> bool {
+    let Ok(len) = u64::try_from(len) else {
+        return false;
+    };
+    if len == 0 {
+        return false;
+    }
+    let index = u64::from(u16::from_be_bytes([payload_id[1], payload_id[2]]));
+    let k = u64::from(object_size).div_ceil(len).max(1);
+    index >= k
+}
+
 /// Deterministically pin all source and repair symbols of an FEC object block
 /// to a single worker shard to ensure Cauchy Reed-Solomon decoding remains hot in L1D cache.
 pub fn shard_for_fec_symbol(conn_tag: u64, object_id: u16, num_shards: usize) -> usize {
