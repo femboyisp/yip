@@ -253,8 +253,14 @@ impl OsReconcileContext {
         let handle = std::thread::Builder::new()
             .name("yipd-dns-watch".to_owned())
             .spawn(move || {
+                #[cfg(not(test))]
                 const POLL_INTERVAL: Duration = Duration::from_secs(1);
+                #[cfg(test)]
+                const POLL_INTERVAL: Duration = Duration::from_millis(20);
+                #[cfg(not(test))]
                 const DEBOUNCE_DELAY: Duration = Duration::from_millis(500);
+                #[cfg(test)]
+                const DEBOUNCE_DELAY: Duration = Duration::from_millis(10);
 
                 loop {
                     match stop_rx.recv_timeout(POLL_INTERVAL) {
@@ -557,18 +563,19 @@ impl DnsHandle {
                             Ok(g) => g,
                             Err(p) => p.into_inner(),
                         };
-                        while !guard.shutdown && guard.pending.is_none() {
+                        loop {
+                            if guard.shutdown {
+                                return;
+                            }
+                            if let Some(mode) = guard.pending.take() {
+                                guard.in_flight = true;
+                                break mode;
+                            }
                             guard = match cv.wait(guard) {
                                 Ok(g) => g,
                                 Err(p) => p.into_inner(),
                             };
                         }
-                        if guard.shutdown {
-                            break;
-                        }
-                        let mode = guard.pending.take().expect("pending mode present");
-                        guard.in_flight = true;
-                        mode
                     };
 
                     ctx_for_worker.reconcile_sync(mode);
@@ -718,11 +725,24 @@ impl DnsHandle {
             Ok(g) => g,
             Err(p) => p.into_inner(),
         };
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
         while !guard.shutdown && (guard.pending.is_some() || guard.in_flight) {
-            guard = match cv.wait(guard) {
-                Ok(g) => g,
+            let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+            assert!(
+                !remaining.is_zero(),
+                "timed out waiting for background OS DNS reconcile worker"
+            );
+            let (next_guard, wait_res) = match cv.wait_timeout(guard, remaining) {
+                Ok(pair) => pair,
                 Err(p) => p.into_inner(),
             };
+            guard = next_guard;
+            if wait_res.timed_out()
+                && !guard.shutdown
+                && (guard.pending.is_some() || guard.in_flight)
+            {
+                panic!("timed out waiting for background OS DNS reconcile worker");
+            }
         }
     }
 
@@ -1530,5 +1550,342 @@ mod tests {
         assert_eq!(after.split.rules().len(), 1);
         assert_eq!(after.allow_cidrs.len(), 1);
         handle.shutdown();
+    }
+
+    #[test]
+    fn loop_filter_source_guard_sanitize_and_effective_ip_edge_cases() {
+        // IPv4-mapped unspecified listen_ip (`::ffff:0.0.0.0`) still strips loopback upstreams.
+        let v4_mapped_unspec: IpAddr = IpAddr::V6("::ffff:0.0.0.0".parse().unwrap());
+        let (filtered, stripped) = filter_looping_upstreams(
+            &[
+                "127.0.0.1:53".parse().unwrap(),
+                "1.1.1.1:53".parse().unwrap(),
+            ],
+            v4_mapped_unspec,
+            sample_overlay_v6(),
+        );
+        assert_eq!(stripped, 1);
+        assert_eq!(filtered, vec!["1.1.1.1:53".parse::<SocketAddr>().unwrap()]);
+
+        // IPv4-mapped own_overlay_ipv6 matches its canonical IPv4 upstream.
+        let mapped_own: Ipv6Addr = "::ffff:10.20.30.40".parse().unwrap();
+        let (filtered, stripped) = filter_looping_upstreams(
+            &[
+                "10.20.30.40:53".parse().unwrap(),
+                "8.8.8.8:53".parse().unwrap(),
+            ],
+            IpAddr::V4(Ipv4Addr::new(127, 0, 0, 1)),
+            mapped_own,
+        );
+        assert_eq!(stripped, 1);
+        assert_eq!(filtered, vec!["8.8.8.8:53".parse::<SocketAddr>().unwrap()]);
+
+        // `is_source_allowed`: canonical IPv4 matching IPv4-mapped own_overlay_ipv6.
+        assert!(is_source_allowed(
+            IpAddr::V4(Ipv4Addr::new(10, 20, 30, 40)),
+            mapped_own,
+            &[],
+        ));
+        // `is_source_allowed`: IPv4-mapped IPv6 matching an IPv4 allow_cidr AND a V6 allow_cidr
+        // (kills `cidr.contains(src_ip) || cidr.contains(canon)` -> `&&`, since V6 CIDR matches
+        // `src_ip` but not canonical V4 `canon`).
+        assert!(is_source_allowed(
+            IpAddr::V6("::ffff:10.99.0.5".parse().unwrap()),
+            sample_overlay_v6(),
+            &[IpCidr::V4(Ipv4Addr::new(10, 99, 0, 0), 24)],
+        ));
+        assert!(is_source_allowed(
+            IpAddr::V6("::ffff:10.99.0.5".parse().unwrap()),
+            sample_overlay_v6(),
+            &[IpCidr::V6("::ffff:10.99.0.0".parse().unwrap(), 120)],
+        ));
+
+        // `effective_os_listen_ip` preserves non-unspecified IPv6 addresses.
+        let specific_v6 = IpAddr::V6("fd12:3456::1".parse().unwrap());
+        assert_eq!(effective_os_listen_ip(specific_v6), specific_v6);
+
+        // `sanitize_snapshot` strips looping upstreams inside split-DNS rules and increments counter.
+        let split_with_loop = SplitDnsTable::build(
+            &[SplitDnsRule {
+                domain: "corp.example".to_owned(),
+                upstreams: vec![
+                    "127.0.0.53:53".parse().unwrap(),
+                    "9.9.9.9:53".parse().unwrap(),
+                ],
+                origin: RuleOrigin::Local,
+            }],
+            &[],
+        );
+        let snap = DnsSnapshot {
+            names: test_name_table(),
+            mesh_domain: "yip.internal".to_owned(),
+            mesh_ipv4_cidr: None,
+            split: split_with_loop,
+            fallback_upstreams: vec!["1.1.1.1:53".parse().unwrap()],
+            own_overlay_ipv6: sample_overlay_v6(),
+            allow_cidrs: Vec::new(),
+            listen_addr: "127.0.0.1:0".parse().unwrap(),
+        };
+        let handle = DnsHandle::start(snap, DnsMode::None, "yip0");
+        assert_eq!(handle.loop_prevented_count(), 1);
+        assert_eq!(
+            handle.snapshot().split.rules()[0].upstreams,
+            vec!["9.9.9.9:53".parse::<SocketAddr>().unwrap()]
+        );
+        handle.shutdown();
+
+        // Non-looping snapshot has loop_prevented_count() == 0 (kills `-> 1`).
+        let clean_snap = DnsSnapshot {
+            names: test_name_table(),
+            mesh_domain: "yip.internal".to_owned(),
+            mesh_ipv4_cidr: None,
+            split: SplitDnsTable::default(),
+            fallback_upstreams: vec!["1.1.1.1:53".parse().unwrap()],
+            own_overlay_ipv6: sample_overlay_v6(),
+            allow_cidrs: Vec::new(),
+            listen_addr: "127.0.0.1:0".parse().unwrap(),
+        };
+        let clean_handle = DnsHandle::start(clean_snap, DnsMode::None, "yip0");
+        assert_eq!(clean_handle.loop_prevented_count(), 0);
+        clean_handle.shutdown();
+    }
+
+    #[test]
+    fn os_reconcile_update_peer_state_watcher_and_drop_restore() {
+        use std::collections::HashMap;
+        use std::io;
+        use std::path::{Path, PathBuf};
+        use std::time::SystemTime;
+
+        struct WatcherOps {
+            cmds: Mutex<Vec<(String, Vec<String>)>>,
+            files: Mutex<HashMap<PathBuf, String>>,
+            allow_resolved: Mutex<bool>,
+        }
+
+        impl os::OsDnsOps for WatcherOps {
+            fn command_exists(&self, program: &str) -> bool {
+                program == "resolvectl" && *self.allow_resolved.lock().unwrap()
+            }
+            fn run_command(
+                &self,
+                program: &str,
+                args: &[&str],
+                _stdin: Option<&str>,
+            ) -> io::Result<os::CmdOutput> {
+                self.cmds.lock().unwrap().push((
+                    program.to_owned(),
+                    args.iter().map(|s| (*s).to_owned()).collect(),
+                ));
+                Ok(os::CmdOutput {
+                    success: true,
+                    status_code: Some(0),
+                    stdout: String::new(),
+                    stderr: String::new(),
+                })
+            }
+            fn read_link(&self, path: &Path) -> io::Result<PathBuf> {
+                if *self.allow_resolved.lock().unwrap() && path == Path::new("/etc/resolv.conf") {
+                    Ok(PathBuf::from("/run/systemd/resolve/stub-resolv.conf"))
+                } else {
+                    Err(io::Error::new(io::ErrorKind::NotFound, "not a link"))
+                }
+            }
+            fn read_to_string(&self, path: &Path) -> io::Result<String> {
+                self.files
+                    .lock()
+                    .unwrap()
+                    .get(path)
+                    .cloned()
+                    .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "not found"))
+            }
+            fn file_mtime(&self, path: &Path) -> io::Result<SystemTime> {
+                if self.files.lock().unwrap().contains_key(path) {
+                    Ok(SystemTime::UNIX_EPOCH)
+                } else {
+                    Err(io::Error::new(io::ErrorKind::NotFound, "not found"))
+                }
+            }
+            fn create_dir_0700(&self, _path: &Path) -> io::Result<()> {
+                Ok(())
+            }
+            fn write_file_0600(&self, path: &Path, content: &str) -> io::Result<()> {
+                self.files
+                    .lock()
+                    .unwrap()
+                    .insert(path.to_path_buf(), content.to_owned());
+                Ok(())
+            }
+            fn write_atomic_with_fsync(&self, path: &Path, content: &str) -> io::Result<()> {
+                self.write_file_0600(path, content)
+            }
+            fn write_in_place_truncate(&self, path: &Path, content: &str) -> io::Result<()> {
+                self.write_file_0600(path, content)
+            }
+            fn remove_file(&self, path: &Path) -> io::Result<()> {
+                self.files.lock().unwrap().remove(path);
+                Ok(())
+            }
+            fn path_exists(&self, path: &Path) -> bool {
+                self.files.lock().unwrap().contains_key(path)
+            }
+        }
+
+        // 1. ResolvConf mode populates fallback_upstreams, starts watcher, recovers external overwrite,
+        //    and stops watcher when switched to SystemdResolved or None.
+        let ops = Arc::new(WatcherOps {
+            cmds: Mutex::new(Vec::new()),
+            files: Mutex::new(HashMap::from([(
+                PathBuf::from("/etc/resolv.conf"),
+                "nameserver 9.9.9.9\n".to_owned(),
+            )])),
+            allow_resolved: Mutex::new(false),
+        });
+        let snap = DnsSnapshot {
+            names: test_name_table(),
+            mesh_domain: "yip.internal".to_owned(),
+            mesh_ipv4_cidr: None,
+            split: SplitDnsTable::default(),
+            fallback_upstreams: Vec::new(),
+            own_overlay_ipv6: sample_overlay_v6(),
+            allow_cidrs: Vec::new(),
+            listen_addr: "127.0.0.1:0".parse().unwrap(),
+        };
+        let handle = DnsHandle::start_with_ops(
+            snap.clone(),
+            DnsMode::ResolvConf,
+            "yip0",
+            forward::DnsForwarder::new(),
+            Arc::clone(&ops) as Arc<dyn os::OsDnsOps>,
+        );
+        assert_eq!(handle.os_backend(), "resolv-conf");
+        assert_eq!(
+            handle.snapshot().fallback_upstreams,
+            vec!["9.9.9.9:53".parse::<SocketAddr>().unwrap()]
+        );
+        assert!(handle.ctx.watcher_thread.lock().unwrap().is_some());
+
+        // Simulate external overwrite of /etc/resolv.conf; watcher must recover and refresh upstreams.
+        ops.files.lock().unwrap().insert(
+            PathBuf::from("/etc/resolv.conf"),
+            "nameserver 8.8.4.4\n".to_owned(),
+        );
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < deadline {
+            if handle.snapshot().fallback_upstreams
+                == vec!["8.8.4.4:53".parse::<SocketAddr>().unwrap()]
+            {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(
+            handle.snapshot().fallback_upstreams,
+            vec!["8.8.4.4:53".parse::<SocketAddr>().unwrap()]
+        );
+
+        // Switching to SystemdResolved stops the resolv.conf watcher.
+        *ops.allow_resolved.lock().unwrap() = true;
+        handle.reconcile_os_dns(DnsMode::SystemdResolved);
+        handle.flush_os_reconcile();
+        assert_eq!(handle.os_backend(), "systemd-resolved");
+        assert!(handle.ctx.watcher_thread.lock().unwrap().is_none());
+
+        // `update_peer_state` with ONLY mesh_domain changed triggers reconcile.
+        ops.cmds.lock().unwrap().clear();
+        handle.update_peer_state(
+            test_name_table(),
+            "mesh2.internal".to_owned(),
+            None,
+            SplitDnsTable::default(),
+            Vec::new(),
+        );
+        handle.flush_os_reconcile();
+        assert!(ops
+            .cmds
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|(p, a)| p == "resolvectl" && a.iter().any(|x| x == "mesh2.internal")));
+
+        // `update_peer_state` with ONLY split domains changed triggers reconcile.
+        ops.cmds.lock().unwrap().clear();
+        let split_only = SplitDnsTable::build(
+            &[SplitDnsRule {
+                domain: "onlysplit.example".to_owned(),
+                upstreams: vec!["1.1.1.1:53".parse().unwrap()],
+                origin: RuleOrigin::Local,
+            }],
+            &[],
+        );
+        handle.update_peer_state(
+            test_name_table(),
+            "mesh2.internal".to_owned(),
+            None,
+            split_only.clone(),
+            Vec::new(),
+        );
+        handle.flush_os_reconcile();
+        assert!(ops
+            .cmds
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|(p, a)| p == "resolvectl" && a.iter().any(|x| x == "~onlysplit.example")));
+
+        // `update_peer_state` with NEITHER mesh_domain nor split changed does NOT reconcile.
+        ops.cmds.lock().unwrap().clear();
+        handle.update_peer_state(
+            Arc::new(NameTable::default()),
+            "mesh2.internal".to_owned(),
+            None,
+            split_only,
+            Vec::new(),
+        );
+        handle.flush_os_reconcile();
+        assert!(ops.cmds.lock().unwrap().is_empty());
+
+        // `update_snapshot` with ONLY mesh_domain changed triggers reconcile.
+        ops.cmds.lock().unwrap().clear();
+        let mut snap2 = (*handle.snapshot()).clone();
+        snap2.mesh_domain = "mesh3.internal".to_owned();
+        handle.update_snapshot(snap2);
+        handle.flush_os_reconcile();
+        assert!(ops
+            .cmds
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|(p, a)| p == "resolvectl" && a.iter().any(|x| x == "mesh3.internal")));
+
+        // Dropping `DnsHandle` without explicit `shutdown()` still restores OS DNS.
+        ops.cmds.lock().unwrap().clear();
+        drop(handle);
+        assert!(ops
+            .cmds
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|(p, a)| p == "resolvectl" && a == &["revert", "yip0"]));
+
+        // `update_peer_state` while `dns_mode == DnsMode::None` must NOT invoke OS reconcile.
+        ops.cmds.lock().unwrap().clear();
+        let none_handle = DnsHandle::start_with_ops(
+            snap,
+            DnsMode::None,
+            "yip0",
+            forward::DnsForwarder::new(),
+            Arc::clone(&ops) as Arc<dyn os::OsDnsOps>,
+        );
+        none_handle.update_peer_state(
+            test_name_table(),
+            "changed.internal".to_owned(),
+            None,
+            SplitDnsTable::default(),
+            Vec::new(),
+        );
+        none_handle.flush_os_reconcile();
+        assert!(ops.cmds.lock().unwrap().is_empty());
+        none_handle.shutdown();
     }
 }

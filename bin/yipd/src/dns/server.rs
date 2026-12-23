@@ -376,11 +376,11 @@ async fn handle_tcp_connection(
             },
         };
 
-        if reply.len() > u16::MAX as usize {
+        let Ok(reply_len) = u16::try_from(reply.len()) else {
             break;
-        }
+        };
         let mut framed = Vec::with_capacity(2 + reply.len());
-        framed.extend_from_slice(&(reply.len() as u16).to_be_bytes());
+        framed.extend_from_slice(&reply_len.to_be_bytes());
         framed.extend_from_slice(&reply);
 
         if tokio::time::timeout(TCP_IDLE_TIMEOUT, stream.write_all(&framed))
@@ -420,5 +420,242 @@ mod tests {
             rcode_from_parse_err(&WireParseError::BadVers { id: 1, rd: false }),
             Some(DnsRcodeLabel::BadVers)
         );
+    }
+
+    #[tokio::test]
+    async fn server_single_transport_fallback_and_tcp_frame_bounds() {
+        use std::net::{Ipv4Addr, Ipv6Addr};
+        use yip_dns::split::SplitDnsTable;
+        use yip_dns::wire::{DnsResponse, QType, RData, Rcode, ResourceRecord};
+        use yip_membership::names::NameTable;
+
+        fn build_a_query(id: u16, qname: &str) -> Vec<u8> {
+            let mut buf = Vec::new();
+            buf.extend_from_slice(&id.to_be_bytes());
+            buf.extend_from_slice(&0x0100u16.to_be_bytes());
+            buf.extend_from_slice(&1u16.to_be_bytes());
+            buf.extend_from_slice(&0u16.to_be_bytes());
+            buf.extend_from_slice(&0u16.to_be_bytes());
+            buf.extend_from_slice(&0u16.to_be_bytes());
+            for label in qname.split('.') {
+                buf.push(label.len() as u8);
+                buf.extend_from_slice(label.as_bytes());
+            }
+            buf.push(0);
+            buf.extend_from_slice(&u16::from(QType::A).to_be_bytes());
+            buf.extend_from_slice(&1u16.to_be_bytes());
+            buf
+        }
+
+        // Mock upstream UDP+TCP responder returning 203.0.113.7 for any query.
+        let up_udp = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+        let up_addr = up_udp.local_addr().unwrap();
+        let up_tcp = TcpListener::bind(up_addr).await.unwrap();
+        let up_udp_task = tokio::spawn({
+            let up_udp = Arc::clone(&up_udp);
+            async move {
+                let mut buf = [0u8; 512];
+                while let Ok((n, src)) = up_udp.recv_from(&mut buf).await {
+                    if let Ok(q) = parse_query(&buf[..n]) {
+                        let resp = DnsResponse {
+                            id: q.id,
+                            rd: q.rd,
+                            ra: true,
+                            aa: false,
+                            rcode: Rcode::NoError,
+                            qname_raw: q.qname_raw,
+                            qtype: q.qtype,
+                            qclass: q.qclass,
+                            answers: vec![ResourceRecord {
+                                name: "example.com".to_owned(),
+                                ttl: 60,
+                                rdata: RData::A(Ipv4Addr::new(203, 0, 113, 7)),
+                            }],
+                            authorities: Vec::new(),
+                            additionals: Vec::new(),
+                            edns_client_max: None,
+                            ede: None,
+                        };
+                        let wire = encode_response(&resp, false);
+                        let _ = up_udp.send_to(&wire, src).await;
+                    }
+                }
+            }
+        });
+        let up_tcp_task = tokio::spawn(async move {
+            while let Ok((mut s, _)) = up_tcp.accept().await {
+                let mut len_b = [0u8; 2];
+                if s.read_exact(&mut len_b).await.is_ok() {
+                    let len = u16::from_be_bytes(len_b) as usize;
+                    let mut msg = vec![0u8; len];
+                    if s.read_exact(&mut msg).await.is_ok() {
+                        if let Ok(q) = parse_query(&msg) {
+                            let resp = DnsResponse {
+                                id: q.id,
+                                rd: q.rd,
+                                ra: true,
+                                aa: false,
+                                rcode: Rcode::NoError,
+                                qname_raw: q.qname_raw,
+                                qtype: q.qtype,
+                                qclass: q.qclass,
+                                answers: vec![ResourceRecord {
+                                    name: "example.com".to_owned(),
+                                    ttl: 60,
+                                    rdata: RData::A(Ipv4Addr::new(203, 0, 113, 7)),
+                                }],
+                                authorities: Vec::new(),
+                                additionals: Vec::new(),
+                                edns_client_max: None,
+                                ede: None,
+                            };
+                            let wire = encode_response(&resp, true);
+                            let mut framed = Vec::with_capacity(2 + wire.len());
+                            framed.extend_from_slice(&(wire.len() as u16).to_be_bytes());
+                            framed.extend_from_slice(&wire);
+                            let _ = s.write_all(&framed).await;
+                        }
+                    }
+                }
+            }
+        });
+
+        let snap = Arc::new(RwLock::new(Arc::new(DnsSnapshot {
+            names: Arc::new(NameTable::default()),
+            mesh_domain: "yip.internal".to_owned(),
+            mesh_ipv4_cidr: None,
+            split: SplitDnsTable::default(),
+            fallback_upstreams: vec![up_addr],
+            own_overlay_ipv6: "fd12:3456:789a::1".parse::<Ipv6Addr>().unwrap(),
+            allow_cidrs: Vec::new(),
+            listen_addr: "127.0.0.1:0".parse().unwrap(),
+        })));
+
+        // 1. UDP-only `run_server` (tcp = None): kills `udp.is_none() && tcp.is_none()` -> `||`
+        //    and kills `delete !` in `handle_udp_packet` (`!snap.fallback_upstreams.is_empty()`).
+        let udp_sock = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+        let udp_addr = udp_sock.local_addr().unwrap();
+        let (shut_tx, shut_rx) = oneshot::channel();
+        let udp_srv = tokio::spawn(run_server(
+            BoundDnsSockets {
+                udp: Some(udp_sock),
+                tcp: None,
+                bound_addr: Some(udp_addr),
+            },
+            Arc::clone(&snap),
+            DnsForwarder::new(),
+            None,
+            shut_rx,
+        ));
+
+        let client = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let q = build_a_query(0x1234, "example.com");
+        client.send_to(&q, udp_addr).await.unwrap();
+        let mut rbuf = [0u8; 512];
+        let (n, _) = tokio::time::timeout(Duration::from_secs(2), client.recv_from(&mut rbuf))
+            .await
+            .expect("UDP-only server must respond")
+            .unwrap();
+        assert!(n > 12);
+        // RCODE must be NOERROR (0), not REFUSED (5).
+        assert_eq!(rbuf[3] & 0x0F, 0);
+        let _ = shut_tx.send(());
+        let _ = udp_srv.await;
+
+        // 2. TCP-only `run_server` (udp = None): tests TCP fallback forwarding (`delete !`),
+        //    `msg_len == 0` close (`||` -> `&&`), `msg_len == MAX_DNS_TCP_MSG + 1` reject (`>` -> `==`),
+        //    and `msg_len == MAX_DNS_TCP_MSG` accept (`>` -> `>=`).
+        let tcp_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let tcp_addr = tcp_listener.local_addr().unwrap();
+        let (shut_tx2, shut_rx2) = oneshot::channel();
+        let tcp_srv = tokio::spawn(run_server(
+            BoundDnsSockets {
+                udp: None,
+                tcp: Some(tcp_listener),
+                bound_addr: Some(tcp_addr),
+            },
+            Arc::clone(&snap),
+            DnsForwarder::new(),
+            None,
+            shut_rx2,
+        ));
+
+        // 2a. Valid TCP fallback query returns NOERROR.
+        {
+            let mut stream = TcpStream::connect(tcp_addr).await.unwrap();
+            let q = build_a_query(0x2345, "example.com");
+            let mut framed = Vec::with_capacity(2 + q.len());
+            framed.extend_from_slice(&(q.len() as u16).to_be_bytes());
+            framed.extend_from_slice(&q);
+            stream.write_all(&framed).await.unwrap();
+            let mut rlen = [0u8; 2];
+            tokio::time::timeout(Duration::from_secs(2), stream.read_exact(&mut rlen))
+                .await
+                .unwrap()
+                .unwrap();
+            let len = u16::from_be_bytes(rlen) as usize;
+            let mut rmsg = vec![0u8; len];
+            stream.read_exact(&mut rmsg).await.unwrap();
+            assert_eq!(rmsg[3] & 0x0F, 0);
+        }
+
+        // 2b. `msg_len == 0` closes connection immediately (EOF).
+        {
+            let mut stream = TcpStream::connect(tcp_addr).await.unwrap();
+            stream.write_all(&0u16.to_be_bytes()).await.unwrap();
+            let mut b = [0u8; 1];
+            let n = tokio::time::timeout(Duration::from_secs(2), stream.read(&mut b))
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(n, 0, "msg_len == 0 must close connection");
+        }
+
+        // 2c. `msg_len == MAX_DNS_TCP_MSG + 1` closes connection without replying.
+        {
+            let mut stream = TcpStream::connect(tcp_addr).await.unwrap();
+            let oversized = (MAX_DNS_TCP_MSG + 1) as u16;
+            let mut payload = vec![0u8; MAX_DNS_TCP_MSG + 1];
+            payload[0..2].copy_from_slice(&0x3333u16.to_be_bytes());
+            payload[4..6].copy_from_slice(&1u16.to_be_bytes()); // QDCOUNT=1, malformed body
+            let mut framed = Vec::with_capacity(2 + payload.len());
+            framed.extend_from_slice(&oversized.to_be_bytes());
+            framed.extend_from_slice(&payload);
+            let _ = stream.write_all(&framed).await;
+            let mut b = [0u8; 1];
+            let res = tokio::time::timeout(Duration::from_secs(2), stream.read(&mut b))
+                .await
+                .unwrap();
+            assert!(
+                matches!(res, Ok(0) | Err(_)),
+                "msg_len > MAX_DNS_TCP_MSG must close connection, got {res:?}"
+            );
+        }
+
+        // 2d. `msg_len == MAX_DNS_TCP_MSG` is accepted and returns a DNS error response (FORMERR).
+        {
+            let mut stream = TcpStream::connect(tcp_addr).await.unwrap();
+            let exact_max = MAX_DNS_TCP_MSG as u16;
+            let mut payload = vec![0u8; MAX_DNS_TCP_MSG];
+            payload[0..2].copy_from_slice(&0x4444u16.to_be_bytes());
+            payload[4..6].copy_from_slice(&1u16.to_be_bytes()); // QDCOUNT=1, truncated/malformed -> FORMERR
+            payload[12] = 63; // invalid label length pointing past zeros -> Malformed
+            let mut framed = Vec::with_capacity(2 + payload.len());
+            framed.extend_from_slice(&exact_max.to_be_bytes());
+            framed.extend_from_slice(&payload);
+            stream.write_all(&framed).await.unwrap();
+            let mut rlen = [0u8; 2];
+            tokio::time::timeout(Duration::from_secs(2), stream.read_exact(&mut rlen))
+                .await
+                .expect("msg_len == MAX_DNS_TCP_MSG must be accepted")
+                .unwrap();
+            let len = u16::from_be_bytes(rlen) as usize;
+            assert!(len >= 12);
+        }
+
+        let _ = shut_tx2.send(());
+        let _ = tcp_srv.await;
+        up_udp_task.abort();
+        up_tcp_task.abort();
     }
 }

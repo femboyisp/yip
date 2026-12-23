@@ -7174,4 +7174,63 @@ mod tests {
             "show_peers must not render empty name parens:\n{rendered_peers}"
         );
     }
+
+    #[test]
+    fn test_cli_dns_lookup_found_not_found_and_error() {
+        use super::{dns_lookup, ControlResponse};
+
+        // Found case: ok=true, found=true renders full record.
+        let found_resp = ControlResponse::DnsLookup {
+            ok: true,
+            query: "alice".into(),
+            found: true,
+            canonical_name: Some("alice".into()),
+            fqdn: Some("alice.yip.internal".into()),
+            ipv6: Some("fd00::2".into()),
+            ipv4: Some("10.100.0.2".into()),
+            source: Some("ca_pinned".into()),
+        };
+        let mut out = Vec::new();
+        dns_lookup(&mut |_| Ok(found_resp.clone()), "alice", false, &mut out)
+            .expect("found lookup should succeed");
+        let rendered = String::from_utf8(out).unwrap();
+        assert!(rendered.contains("DNS Lookup: alice"));
+        assert!(rendered.contains("Name:   alice"));
+        assert!(rendered.contains("FQDN:   alice.yip.internal"));
+        assert!(rendered.contains("IPv6:   fd00::2"));
+        assert!(rendered.contains("IPv4:   10.100.0.2"));
+        assert!(rendered.contains("Source: ca_pinned"));
+        assert!(!rendered.contains("(not found)"));
+
+        // Not-found case: ok=true, found=false prints "(not found)".
+        let missing_resp = ControlResponse::DnsLookup {
+            ok: true,
+            query: "ghost".into(),
+            found: false,
+            canonical_name: None,
+            fqdn: None,
+            ipv6: None,
+            ipv4: None,
+            source: None,
+        };
+        let mut out = Vec::new();
+        dns_lookup(&mut |_| Ok(missing_resp.clone()), "ghost", false, &mut out)
+            .expect("not-found lookup should succeed");
+        let rendered = String::from_utf8(out).unwrap();
+        assert!(rendered.contains("DNS Lookup: ghost (not found)"));
+
+        // Failure case: ok=false returns an error.
+        let failed_resp = ControlResponse::DnsLookup {
+            ok: false,
+            query: "alice".into(),
+            found: false,
+            canonical_name: None,
+            fqdn: None,
+            ipv6: None,
+            ipv4: None,
+            source: None,
+        };
+        let mut out = Vec::new();
+        assert!(dns_lookup(&mut |_| Ok(failed_resp.clone()), "alice", false, &mut out).is_err());
+    }
 }

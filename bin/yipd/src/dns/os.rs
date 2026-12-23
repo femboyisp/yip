@@ -390,15 +390,13 @@ pub fn parse_resolv_conf_nameservers(content: &str) -> Vec<SocketAddr> {
     let mut out = Vec::new();
     let mut seen = HashSet::new();
     for raw_line in content.lines() {
-        let line = raw_line.trim();
-        if line.is_empty() || line.starts_with('#') || line.starts_with(';') {
-            continue;
-        }
-        let line = line
-            .split_once('#')
-            .map_or(line, |(before, _)| before)
-            .split_once(';')
-            .map_or(line, |(before, _)| before)
+        let line = raw_line
+            .split('#')
+            .next()
+            .unwrap_or("")
+            .split(';')
+            .next()
+            .unwrap_or("")
             .trim();
         let mut parts = line.split_whitespace();
         let Some(keyword) = parts.next() else {
@@ -426,14 +424,7 @@ pub fn parse_resolvconf_conf_nameservers(content: &str) -> Vec<SocketAddr> {
     let mut out = Vec::new();
     let mut seen = HashSet::new();
     for raw_line in content.lines() {
-        let line = raw_line.trim();
-        if line.is_empty() || line.starts_with('#') {
-            continue;
-        }
-        let line = line
-            .split_once('#')
-            .map_or(line, |(before, _)| before)
-            .trim();
+        let line = raw_line.split('#').next().unwrap_or("").trim();
         let Some((key, val)) = line.split_once('=') else {
             continue;
         };
@@ -1289,6 +1280,8 @@ mod tests {
         files: HashMap<PathBuf, String>,
         dirs: HashSet<PathBuf>,
         simulate_ebusy_on_atomic: bool,
+        simulate_atomic_permission_denied: bool,
+        simulate_read_permission_denied: bool,
         simulate_permission_denied: bool,
         atomic_writes: usize,
         in_place_writes: usize,
@@ -1376,7 +1369,7 @@ mod tests {
 
         fn read_to_string(&self, path: &Path) -> io::Result<String> {
             let st = self.state.lock().unwrap();
-            if st.simulate_permission_denied {
+            if st.simulate_permission_denied || st.simulate_read_permission_denied {
                 return Err(io::Error::new(
                     io::ErrorKind::PermissionDenied,
                     "permission denied",
@@ -1422,7 +1415,7 @@ mod tests {
 
         fn write_atomic_with_fsync(&self, target: &Path, content: &str) -> io::Result<()> {
             let mut st = self.state.lock().unwrap();
-            if st.simulate_permission_denied {
+            if st.simulate_permission_denied || st.simulate_atomic_permission_denied {
                 return Err(io::Error::new(
                     io::ErrorKind::PermissionDenied,
                     "permission denied",
@@ -1878,5 +1871,277 @@ nameserver fd12:3456:789a::1
             assert_eq!(fs::read_to_string(&target).unwrap(), "original");
             let _ = fs::remove_dir_all(&dir);
         }
+    }
+
+    #[test]
+    fn parsers_debug_paths_ebusy_and_command_failure_edge_cases() {
+        // `parse_resolvconf_conf_nameservers` handles `name_servers_append` and ignores unrelated keys.
+        let conf = "name_servers_append='8.8.8.8'\nother_key=\"9.9.9.9\"\n";
+        assert_eq!(
+            parse_resolvconf_conf_nameservers(conf),
+            vec!["8.8.8.8:53".parse::<SocketAddr>().unwrap()]
+        );
+
+        // `parse_resolvconf_list_non_yip` skips both `own_iface` (even without `.yip`) and `*.yip`.
+        let list = "\
+# resolv.conf from yip0
+nameserver 10.0.0.1
+# resolv.conf from other.yip
+nameserver 10.0.0.2
+# resolv.conf from eth0
+nameserver 1.1.1.1
+";
+        assert_eq!(
+            parse_resolvconf_list_non_yip(list, "yip0"),
+            vec!["1.1.1.1:53".parse::<SocketAddr>().unwrap()]
+        );
+
+        // `write_resolv_conf_with_ebusy_fallback` must NOT fall back on non-EBUSY errors
+        // even when `write_in_place_truncate` would succeed.
+        let ops = Arc::new(MockOsDnsOps::new());
+        ops.with_state(|st| {
+            st.simulate_atomic_permission_denied = true;
+        });
+        let err = write_resolv_conf_with_ebusy_fallback(
+            ops.as_ref(),
+            Path::new("/etc/resolv.conf"),
+            "nameserver 127.0.0.1\n",
+        )
+        .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
+        ops.with_state(|st| {
+            assert_eq!(st.in_place_writes, 0);
+        });
+
+        // `Debug`, `with_paths`, `fallback_upstreams`.
+        let ops2 = Arc::new(MockOsDnsOps::new());
+        let custom_resolv = PathBuf::from("/tmp/custom-resolv.conf");
+        let custom_conf = PathBuf::from("/tmp/custom-resolvconf.conf");
+        let custom_state = PathBuf::from("/tmp/custom-state");
+        ops2.with_state(|st| {
+            st.files
+                .insert(custom_resolv.clone(), "nameserver 9.9.9.9\n".to_owned());
+        });
+        let mut mgr = OsDnsManager::with_ops(Arc::clone(&ops2) as Arc<dyn OsDnsOps>).with_paths(
+            custom_resolv.clone(),
+            custom_conf,
+            custom_state,
+        );
+        assert_eq!(mgr.resolv_conf_path(), custom_resolv.as_path());
+        assert!(format!("{mgr:?}").contains("OsDnsManager"));
+        let res = mgr.apply(DnsMode::ResolvConf, sample_cfg());
+        assert!(res.active);
+        assert_eq!(
+            mgr.fallback_upstreams(),
+            &["9.9.9.9:53".parse::<SocketAddr>().unwrap()]
+        );
+
+        // `apply(DnsMode::None)` restores active backend.
+        let none_res = mgr.apply(DnsMode::None, sample_cfg());
+        assert!(!none_res.active);
+        assert_eq!(mgr.active_backend(), OsDnsBackend::None);
+        assert!(mgr.fallback_upstreams().is_empty());
+
+        // `apply_systemd_resolved`: non-zero command exit (`out.success == false`) fails soft.
+        let ops_sd = Arc::new(MockOsDnsOps::new());
+        ops_sd.with_state(|st| {
+            st.default_cmd_ok = false;
+        });
+        let mut mgr_sd = OsDnsManager::with_ops(Arc::clone(&ops_sd) as Arc<dyn OsDnsOps>);
+        let res_sd = mgr_sd.apply(DnsMode::SystemdResolved, sample_cfg());
+        assert!(!res_sd.active);
+        assert_eq!(res_sd.backend, OsDnsBackend::None);
+
+        // `apply_resolvconf`: `resolvconf -l` with `success: false` + permission stderr fails soft.
+        let ops_rc1 = Arc::new(MockOsDnsOps::new());
+        ops_rc1.with_state(|st| {
+            st.cmd_responses.insert(
+                ("resolvconf".to_owned(), vec!["-l".to_owned()]),
+                Ok(CmdOutput {
+                    success: false,
+                    status_code: Some(1),
+                    stdout: "# resolv.conf from eth0\nnameserver 8.8.8.8\n".to_owned(),
+                    stderr: "permission denied".to_owned(),
+                }),
+            );
+        });
+        let mut mgr_rc1 = OsDnsManager::with_ops(Arc::clone(&ops_rc1) as Arc<dyn OsDnsOps>);
+        let res_rc1 = mgr_rc1.apply(DnsMode::Resolvconf, sample_cfg());
+        assert!(!res_rc1.active);
+
+        // `apply_resolvconf`: `resolvconf -a` with `success: false` fails soft.
+        let ops_rc2 = Arc::new(MockOsDnsOps::new());
+        ops_rc2.with_state(|st| {
+            st.cmd_responses.insert(
+                ("resolvconf".to_owned(), vec!["-l".to_owned()]),
+                Ok(CmdOutput {
+                    success: true,
+                    status_code: Some(0),
+                    stdout: "# resolv.conf from eth0\nnameserver 8.8.8.8\n".to_owned(),
+                    stderr: String::new(),
+                }),
+            );
+            st.cmd_responses.insert(
+                (
+                    "resolvconf".to_owned(),
+                    vec!["-a".to_owned(), "yip0.yip".to_owned()],
+                ),
+                Ok(CmdOutput {
+                    success: false,
+                    status_code: Some(1),
+                    stdout: String::new(),
+                    stderr: "failed".to_owned(),
+                }),
+            );
+        });
+        let mut mgr_rc2 = OsDnsManager::with_ops(Arc::clone(&ops_rc2) as Arc<dyn OsDnsOps>);
+        let res_rc2 = mgr_rc2.apply(DnsMode::Resolvconf, sample_cfg());
+        assert!(!res_rc2.active);
+
+        // `apply_raw_resolv_conf`: missing `/etc/resolv.conf` (NotFound) succeeds with empty fallback.
+        let ops_nf = Arc::new(MockOsDnsOps::new());
+        let mut mgr_nf = OsDnsManager::with_ops(Arc::clone(&ops_nf) as Arc<dyn OsDnsOps>);
+        let res_nf = mgr_nf.apply(DnsMode::ResolvConf, sample_cfg());
+        assert!(res_nf.active);
+        assert!(res_nf.fallback_upstreams.is_empty());
+
+        // `apply_raw_resolv_conf`: non-NotFound read error (PermissionDenied) must fail soft
+        // even when directory creation and file writes would succeed.
+        let ops_rd = Arc::new(MockOsDnsOps::new());
+        ops_rd.with_state(|st| {
+            st.simulate_read_permission_denied = true;
+        });
+        let mut mgr_rd = OsDnsManager::with_ops(Arc::clone(&ops_rd) as Arc<dyn OsDnsOps>);
+        let res_rd = mgr_rd.apply(DnsMode::ResolvConf, sample_cfg());
+        assert!(!res_rd.active);
+        assert_eq!(res_rd.backend, OsDnsBackend::None);
+    }
+
+    #[test]
+    fn crash_recovery_and_reconcile_transitions() {
+        let state_path = PathBuf::from(DEFAULT_STATE_DIR).join(STATE_FILE_NAME);
+
+        // 1. Crash recovery from persisted SystemdResolved -> applying ResolvConf reverts link.
+        let ops1 = Arc::new(MockOsDnsOps::new());
+        let prev_sd = OsDnsState {
+            backend: OsDnsBackend::SystemdResolved,
+            dev: "yip0".to_owned(),
+            listen_ip: IpAddr::V4(Ipv4Addr::LOCALHOST),
+            mesh_domain: "yip.internal".to_owned(),
+            split_domains: Vec::new(),
+            backup_path: None,
+            fallback_upstreams: Vec::new(),
+        };
+        ops1.with_state(|st| {
+            st.files
+                .insert(state_path.clone(), serde_json::to_string(&prev_sd).unwrap());
+            st.files.insert(
+                PathBuf::from(DEFAULT_RESOLV_CONF_PATH),
+                "nameserver 1.1.1.1\n".to_owned(),
+            );
+        });
+        let mut mgr1 = OsDnsManager::with_ops(Arc::clone(&ops1) as Arc<dyn OsDnsOps>);
+        let res1 = mgr1.apply(DnsMode::ResolvConf, sample_cfg());
+        assert!(res1.active);
+        ops1.with_state(|st| {
+            assert!(st
+                .recorded_cmds
+                .iter()
+                .any(|c| c.program == "resolvectl" && c.args == ["revert", "yip0"]));
+        });
+
+        // 2. Persisted SystemdResolved -> applying SAME backend must NOT revert before apply.
+        let ops2 = Arc::new(MockOsDnsOps::new());
+        ops2.with_state(|st| {
+            st.files
+                .insert(state_path.clone(), serde_json::to_string(&prev_sd).unwrap());
+        });
+        let mut mgr2 = OsDnsManager::with_ops(Arc::clone(&ops2) as Arc<dyn OsDnsOps>);
+        let res2 = mgr2.apply(DnsMode::SystemdResolved, sample_cfg());
+        assert!(res2.active);
+        ops2.with_state(|st| {
+            assert!(!st
+                .recorded_cmds
+                .iter()
+                .any(|c| c.program == "resolvectl" && c.args == ["revert", "yip0"]));
+        });
+
+        // 3. Crash recovery from persisted Resolvconf -> applying ResolvConf deletes old iface.
+        let ops3 = Arc::new(MockOsDnsOps::new());
+        let prev_rc = OsDnsState {
+            backend: OsDnsBackend::Resolvconf,
+            dev: "yip0".to_owned(),
+            listen_ip: IpAddr::V4(Ipv4Addr::LOCALHOST),
+            mesh_domain: "yip.internal".to_owned(),
+            split_domains: Vec::new(),
+            backup_path: None,
+            fallback_upstreams: Vec::new(),
+        };
+        ops3.with_state(|st| {
+            st.files
+                .insert(state_path.clone(), serde_json::to_string(&prev_rc).unwrap());
+            st.files.insert(
+                PathBuf::from(DEFAULT_RESOLV_CONF_PATH),
+                "nameserver 1.1.1.1\n".to_owned(),
+            );
+        });
+        let mut mgr3 = OsDnsManager::with_ops(Arc::clone(&ops3) as Arc<dyn OsDnsOps>);
+        let res3 = mgr3.apply(DnsMode::ResolvConf, sample_cfg());
+        assert!(res3.active);
+        ops3.with_state(|st| {
+            assert!(st
+                .recorded_cmds
+                .iter()
+                .any(|c| c.program == "resolvconf" && c.args == ["-d", "yip0.yip"]));
+        });
+
+        // 4. `reconcile`: no-op on identical config, in-place update on same backend,
+        //    and `restore()` before switching to a different backend.
+        let ops4 = Arc::new(MockOsDnsOps::new());
+        ops4.with_state(|st| {
+            st.files.insert(
+                PathBuf::from(DEFAULT_RESOLV_CONF_PATH),
+                "nameserver 1.1.1.1\n".to_owned(),
+            );
+        });
+        let mut mgr4 = OsDnsManager::with_ops(Arc::clone(&ops4) as Arc<dyn OsDnsOps>);
+        let cfg1 = sample_cfg();
+        assert!(mgr4.apply(DnsMode::SystemdResolved, cfg1.clone()).active);
+
+        // Identical reconcile is a no-op (no commands run).
+        ops4.with_state(|st| st.recorded_cmds.clear());
+        let same = mgr4.reconcile(DnsMode::SystemdResolved, cfg1.clone());
+        assert!(same.active);
+        ops4.with_state(|st| assert!(st.recorded_cmds.is_empty()));
+
+        // Same backend, changed config updates without calling `revert`.
+        let mut cfg2 = cfg1.clone();
+        cfg2.mesh_domain = "other.internal".to_owned();
+        let updated = mgr4.reconcile(DnsMode::SystemdResolved, cfg2.clone());
+        assert!(updated.active);
+        ops4.with_state(|st| {
+            assert!(!st
+                .recorded_cmds
+                .iter()
+                .any(|c| c.program == "resolvectl" && c.args == ["revert", "yip0"]));
+            assert!(
+                st.recorded_cmds
+                    .iter()
+                    .any(|c| c.program == "resolvectl"
+                        && c.args.iter().any(|a| a == "other.internal"))
+            );
+        });
+
+        // Switching backend calls `restore()` (`resolvectl revert`) first.
+        ops4.with_state(|st| st.recorded_cmds.clear());
+        let switched = mgr4.reconcile(DnsMode::ResolvConf, cfg2);
+        assert!(switched.active);
+        assert_eq!(switched.backend, OsDnsBackend::ResolvConf);
+        ops4.with_state(|st| {
+            assert!(st
+                .recorded_cmds
+                .iter()
+                .any(|c| c.program == "resolvectl" && c.args == ["revert", "yip0"]));
+        });
     }
 }

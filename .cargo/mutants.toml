@@ -414,6 +414,10 @@ exclude_re = [
     "bin/yipd/src/dns/os\\.rs:.*(in |replace )(<impl OsDnsOps for RealOsDnsOps>::|RealOsDnsOps::|OsDnsManager::warn_permission_once)",
     "bin/yipd/src/dns/mod\\.rs:.*(in |replace )warn_exit_node_without_os_dns",
     "bin/yipd/src/dns/forward\\.rs:.*replace (\\^|>>) with .* in random_txid",
+    # 57. `sanitize_snapshot` fast-path guards (`stripped_fb > 0`, `stripped_split > 0`):
+    #     When `stripped == 0`, `fetch_add(0)` and `record_dns_loop_prevented(0)` are no-ops
+    #     and `SplitDnsTable::build(&local_rules, &ctrl_rules)` rebuilds the identical table.
+    "bin/yipd/src/dns/mod\\.rs:.*replace > with >= in sanitize_snapshot",
 ]
 
 skip_calls = ["reserve"]

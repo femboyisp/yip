@@ -5332,19 +5332,27 @@ local_public=0000000000000000000000000000000000000000000000000000000000000002
             assert_eq!(c.dns_mode.to_string(), raw);
         }
 
-        // IpCidr /0, /24, /32, /64, /128 boundaries (kills `prefix == 0` -> `!= 0`).
+        // IpCidr /0, /24, /32, /64, /128 boundaries (kills `prefix == 0` -> `!= 0` and `addr == net` -> `!=`).
         assert!(IpCidr::V4(std::net::Ipv4Addr::UNSPECIFIED, 0)
             .contains(IpAddr::V4(std::net::Ipv4Addr::new(198, 51, 100, 1))));
         assert!(IpCidr::V4(std::net::Ipv4Addr::new(10, 0, 0, 0), 24)
             .contains(IpAddr::V4(std::net::Ipv4Addr::new(10, 0, 0, 42))));
         assert!(!IpCidr::V4(std::net::Ipv4Addr::new(10, 0, 0, 0), 24)
             .contains(IpAddr::V4(std::net::Ipv4Addr::new(10, 0, 1, 1))));
+        assert!(IpCidr::V4(std::net::Ipv4Addr::new(10, 0, 0, 42), 32)
+            .contains(IpAddr::V4(std::net::Ipv4Addr::new(10, 0, 0, 42))));
+        assert!(!IpCidr::V4(std::net::Ipv4Addr::new(10, 0, 0, 42), 32)
+            .contains(IpAddr::V4(std::net::Ipv4Addr::new(10, 0, 0, 43))));
         assert!(IpCidr::V6(std::net::Ipv6Addr::UNSPECIFIED, 0)
             .contains(IpAddr::V6("2001:db8::1".parse().unwrap())));
         assert!(IpCidr::V6("fd00:1::".parse().unwrap(), 64)
             .contains(IpAddr::V6("fd00:1::42".parse().unwrap())));
         assert!(!IpCidr::V6("fd00:1::".parse().unwrap(), 64)
             .contains(IpAddr::V6("fd00:2::1".parse().unwrap())));
+        assert!(IpCidr::V6("fd00:1::42".parse().unwrap(), 128)
+            .contains(IpAddr::V6("fd00:1::42".parse().unwrap())));
+        assert!(!IpCidr::V6("fd00:1::42".parse().unwrap(), 128)
+            .contains(IpAddr::V6("fd00:1::43".parse().unwrap())));
 
         // Duplicate and >4 upstreams for the same split_dns domain are deduplicated and capped at 4.
         let capped = parse_min_config(
@@ -5357,15 +5365,47 @@ local_public=0000000000000000000000000000000000000000000000000000000000000002
             yip_dns::split::MAX_SPLIT_DNS_UPSTREAMS
         );
 
-        // Partial mesh fields must NOT enable DNS by default (kills `&&` -> `||` and `!` in `effective_dns_enabled`).
-        let mut partial = parse_min_config("");
-        assert!(!partial.effective_dns_enabled());
-        partial.ca_public = vec![[1u8; 32]];
-        assert!(!partial.effective_dns_enabled());
-        partial.network_id = Some([2u8; 16]);
-        assert!(!partial.effective_dns_enabled());
-        partial.member_sign_private = Some([3u8; 32]);
-        assert!(!partial.effective_dns_enabled());
+        // Full vs partial mesh fields in `effective_dns_enabled`
+        // (kills `delete !` on `ca_public.is_empty()` and `&&` -> `||`).
+        let dummy_cert = Cert {
+            version: 1,
+            member_pubkey: [2u8; 32],
+            member_sign_pubkey: [3u8; 32],
+            network_id: [4u8; 16],
+            not_before: 0,
+            not_after: 1_000_000,
+            tags: vec![],
+            ca_sig: [0u8; 64],
+        };
+        let dummy_roots = RootSet {
+            pq_keys: Default::default(),
+            roots: vec![],
+            version: 1,
+            ca_sig: [0u8; 64],
+        };
+        let mut mesh_cfg = parse_min_config("");
+        assert!(!mesh_cfg.effective_dns_enabled());
+        mesh_cfg.ca_public = vec![[1u8; 32]];
+        mesh_cfg.cert = Some(dummy_cert.clone());
+        mesh_cfg.roots = Some(dummy_roots.clone());
+        mesh_cfg.member_sign_private = Some([3u8; 32]);
+        mesh_cfg.network_id = Some([2u8; 16]);
+        assert!(mesh_cfg.effective_dns_enabled());
+
+        // Missing `ca_public` with all other mesh fields present must stay false.
+        let mut no_ca = mesh_cfg.clone();
+        no_ca.ca_public.clear();
+        assert!(!no_ca.effective_dns_enabled());
+
+        // Missing `cert` with `roots` + `member_sign_private` + `network_id` present must stay false.
+        let mut no_cert = mesh_cfg.clone();
+        no_cert.cert = None;
+        assert!(!no_cert.effective_dns_enabled());
+
+        // Missing `roots` with all other mesh fields present must stay false.
+        let mut no_roots = mesh_cfg.clone();
+        no_roots.roots = None;
+        assert!(!no_roots.effective_dns_enabled());
     }
 
     #[test]
