@@ -692,6 +692,7 @@ pub(crate) fn configure_manager(manager: &mut PeerManager, config: &Config, owns
         manager.allow_plaintext_gossip = allow;
     }
     manager.set_bert_policy(config.bert);
+    manager.set_bert_bind(config.listen);
     manager.set_cover_traffic_ms(config.cover_traffic_ms);
     manager.set_kem(config.kem);
     manager.set_learn_address(config.learn_address);

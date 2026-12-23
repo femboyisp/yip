@@ -78,10 +78,11 @@ pub fn ber_bounds(errors: u64, bits: u64) -> (f64, f64, f64) {
 }
 
 /// Test packets per second for `params`: the payload bit rate over the
-/// payload's bits, at least one.
+/// payload's bits. Not rounded up, so the rate cap holds;
+/// [`super::BertPolicy::clamp`] refuses tests below one packet a second.
 pub fn packets_per_sec(params: &BertParams) -> f64 {
     let bits = f64::from(params.payload_len.max(1)) * 8.0;
-    (f64::from(params.rate_kbps) * 1000.0 / bits).max(1.0)
+    f64::from(params.rate_kbps) * 1000.0 / bits
 }
 
 /// How many packets the sender sends in `params.duration_ms`.
@@ -220,7 +221,7 @@ impl Tally {
         // G.826-style seconds over the sender's schedule: a packet is an
         // errored block if it was lost (or its header was unreadable, which
         // looks the same per seq) or carried bit errors.
-        let pps = packets_per_sec(&self.params);
+        let pps = packets_per_sec(&self.params).max(f64::MIN_POSITIVE);
         let second_of = |seq: u64| (seq as f64 / pps).floor() as u64;
         let mut seconds = 0u64;
         let (mut es, mut ses) = (0u64, 0u64);
@@ -266,6 +267,9 @@ impl Tally {
             bursts: self.bursts,
             max_burst_bits: self.max_burst,
             nic,
+            nic_counters_read: false,
+            sender_elapsed_ms: None,
+            packets_send_errors: None,
         }
     }
 }

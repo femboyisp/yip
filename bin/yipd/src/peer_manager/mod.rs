@@ -3584,7 +3584,7 @@ impl PeerManager {
         }
         self.default_kem = new_config.kem;
         // A test already running keeps the limits it was accepted under.
-        self.bert.set_policy(new_config.bert);
+        self.set_bert_policy(new_config.bert);
 
         let mut preserved_peers = 0;
         let mut updated_peers = 0;

@@ -19,13 +19,21 @@ pub const PROBE_WINDOW: Duration = Duration::from_secs(3);
 const PROBE_EVERY: Duration = Duration::from_millis(200);
 /// Probes in one window: nonces `base .. base + MAX_PROBES` (wrapping).
 pub const MAX_PROBES: u64 = 16; // PROBE_WINDOW / PROBE_EVERY + 1
-/// How long the receiver keeps reading after the sender's final count, for
-/// packets still in flight.
-const DRAIN: Duration = Duration::from_millis(500);
+/// After the sender's final count, the receiver reads until the test socket
+/// has been quiet this long ...
+const DRAIN_QUIET: Duration = Duration::from_millis(300);
+/// ... but no longer than this.
+const DRAIN_MAX: Duration = Duration::from_secs(5);
 /// Past the test's duration (plus probing), the receiver stops by itself.
 const RECEIVER_GRACE: Duration = Duration::from_secs(10);
+/// The sender stops this long after the test's duration even if a slow
+/// link kept it from sending every packet.
+const SENDER_SLACK: Duration = Duration::from_secs(1);
+/// After a stall the sender catches up at most this many packet slots and
+/// drops the rest of the backlog, so it never bursts above the rate.
+const MAX_CATCH_UP: u32 = 4;
 /// The most NIC counters a report carries.
-const MAX_NIC_ENTRIES: usize = 8;
+pub const MAX_NIC_ENTRIES: usize = 8;
 
 /// From a thread to the manager.
 #[derive(Debug)]
@@ -39,9 +47,20 @@ pub enum Event {
     /// Sender: packets so far.
     Sent { id: u64, sent: u64 },
     /// Sender: the stream is complete.
-    Done { id: u64, sent: u64 },
+    Done { id: u64, end: SendEnd },
     /// Either: it stopped early.
     Failed { id: u64, reason: String },
+}
+
+/// The sender's final figures.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct SendEnd {
+    /// Packets the socket took (seqs `0..sent`).
+    pub sent: u64,
+    /// Sends the socket refused; the seq was sent again in the next slot.
+    pub send_errors: u64,
+    /// From the first packet to the last.
+    pub elapsed_ms: u64,
 }
 
 /// From the manager to a thread.
@@ -49,8 +68,12 @@ pub enum Event {
 pub enum Cmd {
     /// Sender: a probe was confirmed; stream now.
     Start,
-    /// Receiver: the sender's final count.
-    Finish { sent: u64 },
+    /// Receiver: the sender's final figures (only `sent` from an old peer).
+    Finish {
+        sent: u64,
+        elapsed_ms: Option<u64>,
+        send_errors: Option<u64>,
+    },
     /// Either: stop now.
     Abort,
 }
@@ -63,27 +86,58 @@ pub fn canonical(ip: IpAddr) -> IpAddr {
     }
 }
 
-/// A test socket on an ephemeral port of `peer`'s address family.
-pub fn open_socket(peer: IpAddr, transport: BertTransport) -> std::io::Result<UdpSocket> {
-    let any: SocketAddr = match canonical(peer) {
-        IpAddr::V4(_) => "0.0.0.0:0".parse().expect("literal"),
-        IpAddr::V6(_) => "[::]:0".parse().expect("literal"),
-    };
+/// The session `endpoint` with its port set to `port`: IPv4-mapped IPv6
+/// as IPv4, and an IPv6 link-local scope kept.
+pub fn target_for(endpoint: SocketAddr, port: u16) -> SocketAddr {
+    match endpoint {
+        SocketAddr::V6(v6) => match v6.ip().to_ipv4_mapped() {
+            Some(v4) => SocketAddr::new(IpAddr::V4(v4), port),
+            None => {
+                let mut v6 = v6;
+                v6.set_port(port);
+                SocketAddr::V6(v6)
+            }
+        },
+        SocketAddr::V4(mut v4) => {
+            v4.set_port(port);
+            SocketAddr::V4(v4)
+        }
+    }
+}
+
+/// A test socket on an ephemeral port of `peer`'s address family, bound to
+/// `local`'s address when that is a specific address of the same family
+/// (yipd's `listen` address), else to the unspecified one.
+pub fn open_socket(
+    peer: IpAddr,
+    local: Option<SocketAddr>,
+    transport: BertTransport,
+) -> std::io::Result<UdpSocket> {
+    let v4 = canonical(peer).is_ipv4();
+    let specific = local
+        .map(|l| target_for(l, 0))
+        .filter(|l| !l.ip().is_unspecified() && l.is_ipv4() == v4);
+    let bind = specific.unwrap_or_else(|| {
+        if v4 {
+            SocketAddr::from(([0, 0, 0, 0], 0))
+        } else {
+            SocketAddr::from(([0u16; 8], 0))
+        }
+    });
     let mode = match transport {
         BertTransport::ZeroChecksum => yip_io::bert_socket::Checksum::Zero,
         BertTransport::UdpLite => yip_io::bert_socket::Checksum::Lite {
             coverage: packet::UDPLITE_COVERAGE,
         },
     };
-    yip_io::bert_socket::open(any, mode)
+    yip_io::bert_socket::open(bind, mode)
 }
 
-/// Linux receive error counters per interface (loopback left out).
-pub fn nic_snapshot() -> HashMap<String, (u64, u64)> {
+/// Linux receive error counters per interface (loopback left out), `None`
+/// where none can be read.
+pub fn nic_snapshot() -> Option<HashMap<String, (u64, u64)>> {
     let mut out = HashMap::new();
-    let Ok(dir) = std::fs::read_dir("/sys/class/net") else {
-        return out;
-    };
+    let dir = std::fs::read_dir("/sys/class/net").ok()?;
     for entry in dir.flatten() {
         let name = entry.file_name().to_string_lossy().into_owned();
         if name == "lo" {
@@ -100,7 +154,7 @@ pub fn nic_snapshot() -> HashMap<String, (u64, u64)> {
             out.insert(name, (crc, frame));
         }
     }
-    out
+    (!out.is_empty()).then_some(out)
 }
 
 /// The interfaces whose counters moved between `before` and `after`.
@@ -125,9 +179,22 @@ pub fn nic_deltas(
     out
 }
 
+/// Bits tested per packet, and whether damage to one header copy counts:
+/// with `udp0` the whole UDP payload; with UDP-Lite only the PRBS payload,
+/// since the kernel drops a packet whose covered header is damaged (which
+/// then shows as loss).
+pub fn tested_bits(params: &BertParams) -> (u64, bool) {
+    let payload = 8 * (u64::from(params.payload_len) - packet::HEADER_LEN as u64);
+    match params.transport {
+        BertTransport::ZeroChecksum => (payload + 8 * packet::HEADER_LEN as u64, true),
+        BertTransport::UdpLite => (payload, false),
+    }
+}
+
 /// Send test `id`'s probes (nonces from the random `nonce_base` on), then
 /// (on [`Cmd::Start`]) its stream, to `target`. Sends nothing to any other
-/// address.
+/// address, never faster than the test's rate, and stops at the test's
+/// duration (plus [`SENDER_SLACK`]) whether or not every packet went.
 pub fn sender(
     sock: UdpSocket,
     target: SocketAddr,
@@ -152,8 +219,7 @@ pub fn sender(
         match cmds.recv_timeout(PROBE_EVERY) {
             Ok(Cmd::Start) => break,
             Ok(Cmd::Abort) | Err(RecvTimeoutError::Disconnected) => return,
-            Ok(Cmd::Finish { .. }) => {}
-            Err(RecvTimeoutError::Timeout) => {}
+            Ok(Cmd::Finish { .. }) | Err(RecvTimeoutError::Timeout) => {}
         }
         if t0.elapsed() >= PROBE_WINDOW {
             return fail(format!(
@@ -169,35 +235,51 @@ pub fn sender(
     let interval = Duration::from_secs_f64(1.0 / packets_per_sec(&params));
     let mut pkt = vec![0u8; len];
     let start = Instant::now();
+    let stop_at = start + Duration::from_millis(params.duration_ms) + SENDER_SLACK;
+    let mut next = start;
     let mut last_report = start;
-    let mut seq = 0u64;
-    while seq < total {
+    let mut last_send = start;
+    let mut end = SendEnd::default();
+    while end.sent < total {
         match cmds.try_recv() {
             Ok(Cmd::Abort) | Err(TryRecvError::Disconnected) => return,
             _ => {}
         }
-        let due = start + interval.mul_f64(seq as f64);
         let now = Instant::now();
-        if due > now {
-            std::thread::sleep(due - now);
+        if now >= stop_at {
+            break;
         }
-        packet::write_header(&mut pkt, id, seq);
-        pattern.fill(seq, &mut pkt[packet::HEADER_LEN..]);
-        // A full socket buffer drops the packet here, as the receiver will
-        // see: it counts as lost, like any other drop on the path.
-        let _ = sock.send_to(&pkt, target);
-        seq += 1;
+        if next > now {
+            std::thread::sleep(next - now);
+        } else if now - next > interval * MAX_CATCH_UP {
+            // A stall (a blocked socket, a descheduled thread): drop the
+            // backlog instead of sending it at line rate.
+            next = now;
+        }
+        next += interval;
+        packet::write_header(&mut pkt, id, end.sent);
+        pattern.fill(end.sent, &mut pkt[packet::HEADER_LEN..]);
+        match sock.send_to(&pkt, target) {
+            Ok(_) => {
+                end.sent += 1;
+                last_send = Instant::now();
+            }
+            // Not path loss: counted apart, and the seq goes again.
+            Err(_) => end.send_errors += 1,
+        }
         if last_report.elapsed() >= Duration::from_millis(250) {
             last_report = Instant::now();
-            let _ = events.send(Event::Sent { id, sent: seq });
+            let _ = events.send(Event::Sent { id, sent: end.sent });
         }
     }
-    let _ = events.send(Event::Done { id, sent: seq });
+    end.elapsed_ms = u64::try_from(last_send.duration_since(start).as_millis()).unwrap_or(u64::MAX);
+    let _ = events.send(Event::Done { id, end });
 }
 
 /// Receive test `id` from `peer_ip` (any port: the sender may be behind a
-/// NAT) until the sender's count arrives or the test's time is up, then
-/// report.
+/// NAT) until the sender's count arrives and the socket goes quiet, or the
+/// test's time is up, then report. Gives up if no probe arrives within
+/// [`PROBE_WINDOW`] (and a second).
 pub fn receiver(
     sock: UdpSocket,
     peer_ip: IpAddr,
@@ -210,32 +292,46 @@ pub fn receiver(
     let nic0 = nic_snapshot();
     let len = usize::from(params.payload_len);
     let pattern = PacketPattern::new(params.pattern, len - packet::HEADER_LEN);
-    // Both header copies are tested too: one copy damaged shows as the bits
-    // in which they differ.
-    let tested_bits = pattern.payload_bits() + 8 * packet::HEADER_LEN as u64;
+    let (bits_per_packet, count_header) = tested_bits(&params);
     let mut tally = Tally::new(params);
     let _ = sock.set_read_timeout(Some(Duration::from_millis(50)));
-    let deadline =
-        Instant::now() + PROBE_WINDOW + Duration::from_millis(params.duration_ms) + RECEIVER_GRACE;
+    let t0 = Instant::now();
+    let probe_by = t0 + PROBE_WINDOW + Duration::from_secs(1);
+    let deadline = t0 + PROBE_WINDOW + Duration::from_millis(params.duration_ms) + RECEIVER_GRACE;
     let mut buf = vec![0u8; 2048];
     let mut scratch = Vec::with_capacity(len);
-    let mut sent: Option<u64> = None;
-    let mut drain_until: Option<Instant> = None;
+    let mut finish: Option<(u64, Option<u64>, Option<u64>)> = None;
+    let mut drain_cap: Option<Instant> = None;
+    let mut last_heard = t0;
+    let mut probed = false;
     let mut last_probe_note: Option<Instant> = None;
-    let mut last_progress = Instant::now();
+    let mut last_progress = t0;
     loop {
         match cmds.try_recv() {
             Ok(Cmd::Abort) | Err(TryRecvError::Disconnected) => return,
-            Ok(Cmd::Finish { sent: s }) => {
-                if sent.is_none() {
-                    sent = Some(s);
-                    drain_until = Some(Instant::now() + DRAIN);
+            Ok(Cmd::Finish {
+                sent,
+                elapsed_ms,
+                send_errors,
+            }) => {
+                if finish.is_none() {
+                    finish = Some((sent, elapsed_ms, send_errors));
+                    drain_cap = Some(Instant::now() + DRAIN_MAX);
                 }
             }
             Ok(Cmd::Start) | Err(TryRecvError::Empty) => {}
         }
         let now = Instant::now();
-        if now >= deadline || drain_until.is_some_and(|d| now >= d) {
+        if !probed && now >= probe_by {
+            let _ = events.send(Event::Failed {
+                id,
+                reason: "no probe arrived on the test port".into(),
+            });
+            return;
+        }
+        let drained = drain_cap
+            .is_some_and(|cap| now >= cap || now.duration_since(last_heard) >= DRAIN_QUIET);
+        if now >= deadline || drained {
             break;
         }
         if now.duration_since(last_progress) >= Duration::from_secs(1) {
@@ -252,41 +348,78 @@ pub fn receiver(
         if canonical(from.ip()) != peer_ip {
             continue;
         }
-        match packet::classify(&buf[..n], id, len) {
-            Received::Probe { nonce } => {
+        last_heard = Instant::now();
+        account(
+            packet::classify(&buf[..n], id, len),
+            &pattern,
+            bits_per_packet,
+            count_header,
+            &mut tally,
+            &mut scratch,
+            |nonce| {
+                probed = true;
                 // One note per 100 ms is plenty: the sender needs one.
                 if last_probe_note.is_none_or(|t| t.elapsed() >= Duration::from_millis(100)) {
                     last_probe_note = Some(Instant::now());
                     let _ = events.send(Event::ProbeSeen { id, nonce });
                 }
-            }
-            Received::Data {
-                seq,
-                payload,
-                header_errors,
-            } => {
-                if tally.accepts(seq) && !tally.seen(seq) {
-                    let mut errs = pattern.compare(seq, payload, &mut scratch);
-                    if header_errors > 0 {
-                        errs.errors += header_errors;
-                        errs.bursts += 1;
-                        errs.max_burst = errs.max_burst.max(header_errors);
-                    }
-                    tally.packet(seq, tested_bits, errs);
-                } else {
-                    tally.packet(seq, tested_bits, Default::default());
-                }
-            }
-            Received::HeaderErrored => tally.header_error(),
-            Received::Other => {}
-        }
+            },
+        );
     }
-    let nic = nic_deltas(&nic0, &nic_snapshot());
-    let report = tally.report(sent, nic);
+    let mut report = match &nic0 {
+        Some(before) => {
+            let after = nic_snapshot().unwrap_or_default();
+            let mut r = tally.report(finish.map(|f| f.0), nic_deltas(before, &after));
+            r.nic_counters_read = true;
+            r
+        }
+        None => tally.report(finish.map(|f| f.0), Vec::new()),
+    };
+    if let Some((_, elapsed_ms, send_errors)) = finish {
+        report.sender_elapsed_ms = elapsed_ms;
+        report.packets_send_errors = send_errors;
+    }
     let _ = events.send(Event::Report {
         id,
         report: Box::new(report),
     });
+}
+
+/// Count one datagram from the peer into `tally`; `on_probe` gets a probe's
+/// nonce.
+fn account(
+    got: Received<'_>,
+    pattern: &PacketPattern,
+    bits_per_packet: u64,
+    count_header: bool,
+    tally: &mut Tally,
+    scratch: &mut Vec<u8>,
+    mut on_probe: impl FnMut(u64),
+) {
+    match got {
+        Received::Probe { nonce } => on_probe(nonce),
+        Received::Data {
+            seq,
+            payload,
+            header_errors,
+        } => {
+            if tally.accepts(seq) && !tally.seen(seq) {
+                let mut errs = pattern.compare(seq, payload, scratch);
+                if count_header && header_errors > 0 {
+                    // Counted as one burst: the copy's errored bits are not
+                    // located, so burst lengths here are approximate.
+                    errs.errors += header_errors;
+                    errs.bursts += 1;
+                    errs.max_burst = errs.max_burst.max(header_errors);
+                }
+                tally.packet(seq, bits_per_packet, errs);
+            } else {
+                tally.packet(seq, bits_per_packet, Default::default());
+            }
+        }
+        Received::HeaderErrored => tally.header_error(),
+        Received::Other => {}
+    }
 }
 
 #[cfg(test)]
@@ -338,8 +471,8 @@ mod tests {
         };
         let lo: IpAddr = "127.0.0.1".parse().unwrap();
         let (rx_sock, tx_sock) = match (
-            open_socket(lo, params.transport),
-            open_socket(lo, params.transport),
+            open_socket(lo, None, params.transport),
+            open_socket(lo, None, params.transport),
         ) {
             (Ok(a), Ok(b)) => (a, b),
             (Err(e), _) | (_, Err(e)) => {
@@ -364,8 +497,13 @@ mod tests {
                 Event::ProbeSeen { .. } => {
                     let _ = tx_cmd.send(Cmd::Start);
                 }
-                Event::Done { sent, .. } => {
-                    let _ = rx_cmd.send(Cmd::Finish { sent });
+                Event::Done { end, .. } => {
+                    assert_eq!(end.send_errors, 0);
+                    let _ = rx_cmd.send(Cmd::Finish {
+                        sent: end.sent,
+                        elapsed_ms: Some(end.elapsed_ms),
+                        send_errors: Some(end.send_errors),
+                    });
                 }
                 Event::Report { report, .. } => break report,
                 Event::Failed { reason, .. } => panic!("{reason}"),
@@ -380,5 +518,105 @@ mod tests {
         assert_eq!((report.packets_lost, report.bit_errors), (0, 0));
         assert_eq!(report.bits_tested, total * 500 * 8);
         assert_eq!(report.errored_seconds, 0);
+        assert_eq!(report.packets_send_errors, Some(0));
+        // Paced: the stream takes about its duration, not less.
+        let elapsed = report.sender_elapsed_ms.unwrap();
+        assert!((400..=1600).contains(&elapsed), "{elapsed} ms");
+    }
+
+    #[test]
+    fn link_local_targets_keep_their_scope_and_mapped_ones_turn_v4() {
+        let ll: SocketAddr = "[fe80::1%3]:51820".parse().unwrap();
+        let t = target_for(ll, 9);
+        assert_eq!(t.to_string(), "[fe80::1%3]:9");
+        let mapped: SocketAddr = "[::ffff:10.0.0.1]:51820".parse().unwrap();
+        assert_eq!(target_for(mapped, 9).to_string(), "10.0.0.1:9");
+    }
+
+    #[test]
+    fn udplite_tests_only_the_prbs_payload() {
+        let mut p = BertParams {
+            pattern: BertPattern::Prbs7,
+            transport: BertTransport::ZeroChecksum,
+            rate_kbps: 1000,
+            duration_ms: 1000,
+            payload_len: 64,
+        };
+        assert_eq!(tested_bits(&p), (64 * 8, true));
+        p.transport = BertTransport::UdpLite;
+        assert_eq!(tested_bits(&p), (16 * 8, false));
+    }
+
+    /// The receiver's accounting, driven with hand-made datagrams: a clean
+    /// packet, one payload bit flipped, one header copy damaged, both copies
+    /// damaged, a duplicate and a gap.
+    fn drive(transport: BertTransport) -> BertReport {
+        let params = BertParams {
+            pattern: BertPattern::Prbs23,
+            transport,
+            rate_kbps: 800,
+            duration_ms: 1000,
+            payload_len: 200,
+        };
+        let id = 0xabc;
+        let pattern = PacketPattern::new(params.pattern, 200 - packet::HEADER_LEN);
+        let pkt = |seq: u64| {
+            let mut p = vec![0u8; 200];
+            packet::write_header(&mut p, id, seq);
+            pattern.fill(seq, &mut p[packet::HEADER_LEN..]);
+            p
+        };
+        let mut payload_flip = pkt(1);
+        payload_flip[100] ^= 0x08;
+        let mut one_copy = pkt(2);
+        one_copy[5] ^= 0x01;
+        let mut both = pkt(3);
+        both[5] ^= 0x01;
+        both[packet::COPY_LEN + 5] ^= 0x01;
+        // Seq 4 never arrives.
+        let datagrams = [pkt(0), payload_flip, one_copy, both, pkt(0), pkt(5)];
+        let (bits, count_header) = tested_bits(&params);
+        let mut tally = Tally::new(params);
+        let mut scratch = Vec::new();
+        for d in &datagrams {
+            account(
+                packet::classify(d, id, 200),
+                &pattern,
+                bits,
+                count_header,
+                &mut tally,
+                &mut scratch,
+                |_| panic!("not a probe"),
+            );
+        }
+        tally.report(Some(6), Vec::new())
+    }
+
+    #[test]
+    fn hand_made_packets_land_in_every_counter() {
+        let r = drive(BertTransport::ZeroChecksum);
+        assert_eq!(r.packets_sent, Some(6));
+        assert_eq!(r.packets_received, 4, "seqs 0, 1, 2 and 5");
+        assert_eq!(r.packets_header_errored, 1, "seq 3");
+        assert_eq!(r.packets_duplicate, 1, "seq 0 again");
+        assert_eq!(r.packets_lost, 1, "seq 4");
+        assert_eq!(r.packets_reordered, 0);
+        assert_eq!(r.packets_errored, 2, "seq 1 (payload) and 2 (header copy)");
+        assert_eq!(r.bit_errors, 2);
+        assert_eq!(r.errors_per_packet.one, 2);
+        assert_eq!(r.bits_tested, 4 * 200 * 8);
+        assert_eq!(r.bursts, 2);
+    }
+
+    #[test]
+    fn udplite_accounting_leaves_the_header_out() {
+        // The kernel would have dropped seqs 2 and 3; delivered anyway, the
+        // header damage still counts for nothing and only the PRBS payload
+        // is tested.
+        let r = drive(BertTransport::UdpLite);
+        assert_eq!(r.packets_received, 4);
+        assert_eq!(r.packets_errored, 1, "seq 1 only");
+        assert_eq!(r.bit_errors, 1);
+        assert_eq!(r.bits_tested, 4 * (200 - 48) * 8);
     }
 }

@@ -850,12 +850,17 @@ sends an ITU-T O.150 PRBS test stream outside the tunnel, and the peer counts
 bit errors and lost packets and reports back over the encrypted control
 channel. These keys set what this node accepts as the receiving side, and
 also cap the tests it starts. They can be changed with a reload; a running
-test keeps the limits it was accepted under.
+test keeps the limits it was accepted under, but turning `bert_allow` off
+stops a test being received.
+
+The test stream competes with the traffic on the path, user traffic
+included, at up to `bert_max_rate_kbps`: set it with the link's spare
+capacity in mind.
 
 | Configuration Directive | Type | Default Value | Valid Range / Format | Operational Impact |
 | :--- | :--- | :--- | :--- | :--- |
 | `bert_allow` | Boolean | `false` | `true`/`false` | Take part in tests that peers start. Off, every request is refused and nothing is bound. |
-| `bert_max_rate_kbps` | Integer | `10000` | `1` to `200000` | Highest test payload bit rate accepted (or sent), kbit/s. A higher request is lowered to this. |
+| `bert_max_rate_kbps` | Integer | `10000` | `1` to `200000` | Highest test payload bit rate accepted (or sent), kbit/s. A higher request is lowered to this. A test below one packet a second is refused. |
 | `bert_max_duration_secs` | Integer | `60` | `1` to `3600` | Longest test accepted (or sent), seconds. Tests are also cut to at most 20 million packets. |
 
 What a test can and cannot do:
@@ -863,21 +868,31 @@ What a test can and cannot do:
 - **Only between established peers, only direct.** Requests travel over a
   session's encrypted control channel; a relayed peer is refused. The stream
   goes only to the peer's session address, at the port its authenticated
-  answer named, and starts only after the peer has confirmed (over the same
-  channel) that it received a probe sent there.
+  answer named, and starts only after the peer has echoed (over the same
+  channel) the random nonce of a probe it received there. Text and figures
+  from the peer are checked: control characters are stripped, a report
+  that cannot be true for the test is refused, and the BER is recomputed
+  locally.
 - **One way.** The receiving node never sends test traffic; to test the other
   direction, run `yipctl bert` on the other node. One test runs at a time in
   each role, and a peer must wait 5 seconds after its last test ended.
-- **Time-bound.** The sender stops when the receiver's progress reports stop,
-  when the session drops, roams or moves to a relay, and at the end of the
-  test; the receiver stops by itself 10 seconds after the longest the test
-  could run.
-- **Sockets.** Each end binds an ephemeral UDP port. The default transport,
+- **Rate- and time-bound.** The sender never sends faster than the test's
+  rate: after a stall it drops the backlog rather than catch up. It stops
+  at the test's duration (plus a second) even if not every packet went,
+  when the receiver's progress reports stop or show nothing received for
+  5 seconds, when the session drops, roams or moves to a relay, and on
+  `bert_stop` (Ctrl-C in `yipctl bert`). The receiver gives up if no probe
+  arrives, stops on `bert_stop` or when `bert_allow` is turned off, and
+  otherwise stops by itself 10 seconds after the longest the test could run.
+- **Sockets.** Each end binds an ephemeral UDP port, on the `listen` address
+  when that is a specific address of the peer's family. The default transport,
   `udp0`, sends with a zero UDP checksum (`SO_NO_CHECK` on IPv4;
   `UDP_NO_CHECK6_TX`/`UDP_NO_CHECK6_RX` on IPv6, RFC 6936), so a damaged
   payload still reaches the checker. `--transport udplite` uses UDP-Lite
-  (RFC 3828) with checksum coverage of the headers only; Linux has marked it
-  deprecated, and NATs and firewalls rarely pass it. Linux only for now:
+  (RFC 3828) with checksum coverage of the headers only, so the kernel drops
+  a packet whose test header is damaged (that shows as loss) and only the
+  PRBS payload is tested; Linux has marked it deprecated, and NATs and
+  firewalls rarely pass it. Linux only for now:
 
   | OS | zero-checksum IPv4 | zero-checksum IPv6 | UDP-Lite | in this release |
   | :--- | :--- | :--- | :--- | :--- |

@@ -8,9 +8,7 @@ pub const CTRL_NONCE_REKEY_THRESHOLD: u64 = u64::MAX - 1024;
 /// encrypted control datagram (#207). Callers send it with `df_clear` set:
 /// a frame holding one record can be larger than a 1500-byte link takes,
 /// and yip cannot cut it, so it is left to IP fragmentation (#538).
-///
-/// Returns `None` if the control send nonce has saturated (`>= u64::MAX - 1024`),
-/// logging a warning and triggering a session rekey to prevent nonce reuse in ChaCha20-Poly1305.
+/// `None` as for [`seal_control`].
 pub(super) fn seal_gossip_reply<S: ControlSession + ?Sized>(
     est: &mut S,
     msg: &GossipMsg,
@@ -27,8 +25,10 @@ pub(super) fn seal_gossip_reply<S: ControlSession + ?Sized>(
 }
 
 /// Seal `raw` as an `inner_type` control frame: the one nonce path every
-/// control payload (gossip, BERT negotiation) takes. `None` as for
-/// [`seal_gossip_reply`].
+/// control payload (gossip, BERT negotiation) takes.
+///
+/// Returns `None` if the control send nonce has saturated (`>= u64::MAX - 1024`),
+/// logging a warning and triggering a session rekey to prevent nonce reuse in ChaCha20-Poly1305.
 pub(super) fn seal_control<S: ControlSession + ?Sized>(
     est: &mut S,
     inner_type: u8,

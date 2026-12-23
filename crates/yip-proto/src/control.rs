@@ -125,6 +125,7 @@ pub const COMMAND_NAMES: &[&str] = &[
     "get_config",
     "bert_start",
     "bert_status",
+    "bert_stop",
 ];
 
 /// Inbound control commands received over the UNIX socket.
@@ -291,6 +292,13 @@ pub enum ControlCmd {
         #[serde(default)]
         id: Option<String>,
     },
+    /// Stop a bit error rate test on this node, as sender or receiver: test
+    /// `id`, or with none the one running.
+    #[serde(rename = "bert_stop")]
+    BertStop {
+        #[serde(default)]
+        id: Option<String>,
+    },
 }
 
 /// `bert_start`'s rate when none is given, kbit/s.
@@ -359,7 +367,8 @@ impl ControlCmd {
             | Self::SetXdpMode { .. }
             | Self::CreateTicket { .. }
             | Self::Reload { .. }
-            | Self::BertStart { .. } => ControlTier::Admin,
+            | Self::BertStart { .. }
+            | Self::BertStop { .. } => ControlTier::Admin,
         }
     }
 
@@ -1362,6 +1371,9 @@ mod tests {
                         bursts: 1,
                         max_burst_bits: 2,
                         nic: vec![],
+                        nic_counters_read: true,
+                        sender_elapsed_ms: Some(1000),
+                        packets_send_errors: Some(0),
                     }),
                 },
             },
@@ -1487,7 +1499,7 @@ mod tests {
             }
         }
         assert!(serde_json::from_str::<ControlCmd>(r#"{"cmd":"no_such"}"#).is_err());
-        assert_eq!(COMMAND_NAMES.len(), 30);
+        assert_eq!(COMMAND_NAMES.len(), 31);
         for cmd in [
             ControlCmd::Status,
             ControlCmd::ListPeers,
@@ -1543,6 +1555,7 @@ mod tests {
             r#"{"cmd":"create_ticket"}"#,
             r#"{"cmd":"reload"}"#,
             r#"{"cmd":"bert_start","peer":"x"}"#,
+            r#"{"cmd":"bert_stop"}"#,
         ] {
             assert_eq!(tier(json), ControlTier::Admin, "{json}");
         }

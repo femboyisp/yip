@@ -10,7 +10,7 @@
 //! I -> R  (probe packets on the test port)
 //! R -> I  ProbeSeen {id, nonce}          I starts the stream after this
 //! R -> I  Progress {id, received}        every second while the test runs
-//! I -> R  Finish   {id, sent}            resent every second until the report
+//! I -> R  Finish   {id, sent, elapsed_ms, send_errors}  resent every second until the report
 //! R -> I  Report   {id, report}
 //! either  Abort    {id, reason}
 //! ```
@@ -53,6 +53,11 @@ pub enum BertMsg {
     Finish {
         id: u64,
         sent: u64,
+        /// The sender's first-to-last packet time and refused sends.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        elapsed_ms: Option<u64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        send_errors: Option<u64>,
     },
     Report {
         id: u64,
@@ -118,7 +123,12 @@ mod tests {
             },
             BertMsg::ProbeSeen { id: 4, nonce: 9 },
             BertMsg::Progress { id: 5, received: 8 },
-            BertMsg::Finish { id: 6, sent: 7 },
+            BertMsg::Finish {
+                id: 6,
+                sent: 7,
+                elapsed_ms: Some(8),
+                send_errors: Some(0),
+            },
             BertMsg::Abort {
                 id: 7,
                 reason: "x".into(),

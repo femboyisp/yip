@@ -448,7 +448,11 @@ emulated link with `yipd bert` from B to A (`BERT_CHECK=1`; `BERT_RATE_KBPS`,
 `BERT_DURATION`, `BERT_SIZE`). Under `corrupt p` the expected payload BER is
 p / (8 x frame bytes), since netem flips one bit anywhere in the Ethernet frame.
 The run fails if the measured bit errors are outside a 99.9% interval of that,
-or if a profile without corruption shows any. Where fewer than 10 errors are
+or if a profile without corruption shows any bit errors or header-errored
+packets. The pair table shows that measured packet error rate on yip's rows
+only: the other contenders' links were not measured, so their rows say N/A.
+`YIP_UDP_GSO=off` is yipd's switch; other contenders keep their own
+segmentation. Where fewer than 10 errors are
 expected (`corrupt-0.01` at the default stream), the row says "weak": the
 check cannot tell a right rate from none there.
 

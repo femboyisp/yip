@@ -139,16 +139,20 @@ pub struct BertReport {
     pub packets_received: u64,
     /// Sent but never received (header-errored packets not counted here).
     pub packets_lost: u64,
-    /// Received with at least one bit error in the payload.
+    /// Received with at least one bit error in the tested bits.
     pub packets_errored: u64,
     /// Received with both header copies damaged: errored, but neither
-    /// attributable to a seq nor counted in `bits_tested`.
+    /// attributable to a seq nor counted in `bits_tested`, so the BER and
+    /// its bounds leave them out.
     pub packets_header_errored: u64,
     /// Received again after a copy with the same seq.
     pub packets_duplicate: u64,
     /// Received after a packet with a higher seq.
     pub packets_reordered: u64,
-    /// Payload bits compared against the pattern.
+    /// Bits compared: the whole UDP payload with `udp0` (a damaged header
+    /// copy shows as the bits in which the copies differ), the PRBS payload
+    /// only with `udplite` (the kernel drops a packet whose covered header
+    /// is damaged, so that shows as loss).
     pub bits_tested: u64,
     pub bit_errors: u64,
     /// `bit_errors / bits_tested` (0 with nothing tested).
@@ -169,9 +173,22 @@ pub struct BertReport {
     pub bursts: u64,
     /// The longest run of consecutive errored bits.
     pub max_burst_bits: u64,
-    /// Receive error counters that changed during the test.
+    /// Interface-wide receive error counters on the receiver that changed
+    /// during the test: drops of any traffic on that interface, not only
+    /// the test's.
     #[serde(default)]
     pub nic: Vec<BertNicDelta>,
+    /// Whether the receiver could read NIC counters at all (`nic` empty and
+    /// this true: no change; false: not available).
+    #[serde(default)]
+    pub nic_counters_read: bool,
+    /// How long the sender took from its first to its last packet.
+    #[serde(default)]
+    pub sender_elapsed_ms: Option<u64>,
+    /// Packets the sender's socket refused (a full buffer, no route): not
+    /// in `packets_sent`, so not counted as path loss.
+    #[serde(default)]
+    pub packets_send_errors: Option<u64>,
 }
 
 /// Where a test is.

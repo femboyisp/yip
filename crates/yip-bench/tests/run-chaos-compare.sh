@@ -104,7 +104,7 @@
 #   SCP_SIZE_MB=20              0 disables the scp leg
 #   OUTPUT_JSON=""              write the JSON summary here
 #   OUTPUT_MD=""                write the Markdown summary here (also printed)
-##   YIP_UDP_GSO=""              "off" sends every yip datagram on its own (see above)
+#   YIP_UDP_GSO=""              "off" sends every yip datagram on its own (see above)
 #   BERT_CHECK=1                0 skips the yipd bert underlay check
 #   BERT_RATE_KBPS=20000 BERT_DURATION=15 BERT_SIZE=1200   the check's test stream
 #
@@ -202,7 +202,8 @@ BERT_DURATION="${BERT_DURATION:-15}"
 BERT_SIZE="${BERT_SIZE:-1200}"
 if [ "$BERT_CHECK" = "1" ]; then
     # Let the B side test towards A, within the check's own stream.
-    export YIP_EXTRA_CONFIG="bert_allow=true\nbert_max_rate_kbps=${BERT_RATE_KBPS}\nbert_max_duration_secs=${BERT_DURATION}"
+    YIP_EXTRA_CONFIG="${YIP_EXTRA_CONFIG:+${YIP_EXTRA_CONFIG}\n}bert_allow=true\nbert_max_rate_kbps=${BERT_RATE_KBPS}\nbert_max_duration_secs=${BERT_DURATION}"
+    export YIP_EXTRA_CONFIG
 fi
 STREAMS="${STREAMS:-1 4 8}"
 IPERF_DURATION="${IPERF_DURATION:-10}"
@@ -464,7 +465,9 @@ if m and not m.group(2):
 elif m:
     ok, exp_s, weak = True, "n/a", False  # correlated: report only
 else:
-    ok, exp_s, weak = e == 0, "0", False
+    # No corruption configured: no bit errors, and no header-errored
+    # packets either (the BER leaves those out).
+    ok, exp_s, weak = e == 0 and r["packets_header_errored"] == 0, "0", False
 sent = r["packets_sent"] or 0
 print("\t".join(str(x) for x in [
     exp_s, f"{r['ber']:.3e}", f"{r['ber_lower_95']:.2e}", f"{r['ber_upper_95']:.2e}",
@@ -659,7 +662,7 @@ render_md() {
     if [[ " $PROFILES " == *" corrupt-"* || " $PROFILES " == *" loss-"* ]]; then
         echo "### Corruption against drops at the same packet error rate"
         echo ""
-        echo "UDP GSO in yipd: ${YIP_UDP_GSO:-on}. Only with it off is each pair at the same per-datagram error rate (see run-chaos-compare.sh). Packet error % is the BERT's (errored + header-errored + lost) / sent. iperf3 -P ${first_n}; FEC/ARQ are that run's yipd counter deltas, both daemons."
+        echo "UDP GSO in yipd: ${YIP_UDP_GSO:-on}. Only with it off is each yip pair at the same per-datagram error rate (see run-chaos-compare.sh); the switch is yipd's, and other contenders keep their own segmentation, so their pairs need not be at equal datagram error rates. Packet error % is the BERT's (errored + header-errored + lost) / sent, measured on yip's veth pair only: N/A for the other contenders, whose links were not measured. iperf3 -P ${first_n}; FEC/ARQ are that run's yipd counter deltas, both daemons."
         echo ""
         echo "| pair | profile | contender | BERT packet error % | Mbit/s | FEC symbols tx | FEC recovered | FEC unrecoverable | ARQ retx |"
         echo "|---|---|---|---|---|---|---|---|---|"
@@ -672,7 +675,9 @@ render_md() {
                     get_contender_info "$c" || continue
                     c="$CONTENDER_CANONICAL"
                     [ -n "${STARTED[$c]:-}" ] || continue
-                    echo "| $base | $p | $c | ${per:-N/A} | $(field "$c" "$p" "iperf-P$first_n" 4) | $(field "$c" "$p" "iperf-P$first_n" 11) | $(field "$c" "$p" "iperf-P$first_n" 12) | $(field "$c" "$p" "iperf-P$first_n" 13) | $(field "$c" "$p" "iperf-P$first_n" 14) |"
+                    local per_c="N/A"
+                    [ "$c" = yip ] && per_c="${per:-N/A}"
+                    echo "| $base | $p | $c | $per_c | $(field "$c" "$p" "iperf-P$first_n" 4) | $(field "$c" "$p" "iperf-P$first_n" 11) | $(field "$c" "$p" "iperf-P$first_n" 12) | $(field "$c" "$p" "iperf-P$first_n" 13) | $(field "$c" "$p" "iperf-P$first_n" 14) |"
                 done
             done
         done

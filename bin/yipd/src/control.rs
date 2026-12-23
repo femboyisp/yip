@@ -1799,6 +1799,10 @@ pub fn dispatch_cmd(
             Some(bert) => ControlResponse::Bert { ok: true, bert },
             None => ControlResponse::err("no such bit error rate test"),
         },
+        ControlCmd::BertStop { id } => match pm.bert_stop(id.as_deref()) {
+            Ok(message) => ControlResponse::Ack { ok: true, message },
+            Err(e) => ControlResponse::err(e),
+        },
     }
 }
 
@@ -2334,15 +2338,47 @@ pub struct BertRequest {
     pub payload_len: Option<u16>,
 }
 
-/// A BER and its bounds, in the report's words.
+/// `s` safe to print on a terminal: control characters (escape sequences
+/// included) replaced, at most `max` characters. Peer-supplied text goes
+/// through this even though the daemon cleans it too.
+fn printable(s: &str, max: usize) -> String {
+    let mut out: String = s
+        .chars()
+        .take(max)
+        .map(|c| if c.is_control() { '?' } else { c })
+        .collect();
+    if s.chars().count() > max {
+        out.push_str("...");
+    }
+    out
+}
+
+/// A BER and its bounds, in the report's words. The BER covers the tested
+/// bits only: header-errored packets are left out of it and its bounds.
 fn format_ber(r: &yip_proto::bert::BertReport) -> String {
+    let left_out = if r.packets_header_errored > 0 {
+        format!(
+            "; leaves out {} header-errored packet{}",
+            r.packets_header_errored,
+            if r.packets_header_errored == 1 {
+                ""
+            } else {
+                "s"
+            }
+        )
+    } else {
+        String::new()
+    };
     if r.bits_tested == 0 {
-        "n/a (no bits tested)".into()
+        format!("n/a (no bits tested{left_out})")
     } else if r.bit_errors == 0 {
-        format!("0 (95% upper bound {:.2e})", r.ber_upper_95)
+        format!(
+            "0 in the tested bits (one-sided 95% upper bound {:.2e}{left_out})",
+            r.ber_upper_95
+        )
     } else {
         format!(
-            "{:.3e} (95% bounds {:.2e} .. {:.2e})",
+            "{:.3e} (one-sided 95% bounds: lower {:.2e}, upper {:.2e}{left_out})",
             r.ber, r.ber_lower_95, r.ber_upper_95
         )
     }
@@ -2366,6 +2402,27 @@ pub fn format_bert_report(r: &yip_proto::bert::BertReport) -> String {
         p.rate_kbps,
         p.duration_ms as f64 / 1000.0
     );
+    if let (Some(n), Some(ms)) = (r.packets_sent, r.sender_elapsed_ms) {
+        let kbps = if ms == 0 {
+            "n/a".to_string()
+        } else {
+            format!(
+                "{:.1}",
+                n as f64 * f64::from(p.payload_len) * 8.0 / ms as f64
+            )
+        };
+        let _ = writeln!(
+            s,
+            "sender:  {n} packets in {:.1} s (achieved {kbps} kbit/s), {} send error{}",
+            ms as f64 / 1000.0,
+            r.packets_send_errors.unwrap_or(0),
+            if r.packets_send_errors == Some(1) {
+                ""
+            } else {
+                "s"
+            }
+        );
+    }
     let _ = writeln!(
         s,
         "packets: {sent} sent, {} received, {} lost, {} errored, {} header-errored, {} duplicate, {} reordered",
@@ -2399,23 +2456,50 @@ pub fn format_bert_report(r: &yip_proto::bert::BertReport) -> String {
         r.max_burst_bits,
         if r.max_burst_bits == 1 { "" } else { "s" }
     );
-    if r.nic.is_empty() {
+    if r.bit_errors > r.bursts {
+        let _ = writeln!(
+            s,
+            "         errors come in bursts, so the Poisson bounds above are too narrow"
+        );
+    }
+    if !r.nic_counters_read {
+        let _ = writeln!(s, "peer NIC rx errors: not available");
+    } else if r.nic.is_empty() {
         let _ = writeln!(s, "peer NIC rx errors: no change");
     } else {
         for n in &r.nic {
             let _ = writeln!(
                 s,
-                "peer NIC rx errors: {} crc +{} frame +{} (dropped before the test saw them)",
-                n.iface, n.rx_crc_errors, n.rx_frame_errors
+                "peer NIC rx errors (interface-wide, any traffic): {} crc +{} frame +{}",
+                printable(&n.iface, 16),
+                n.rx_crc_errors,
+                n.rx_frame_errors
             );
         }
     }
     s
 }
 
+/// The test status from a `bert_*` reply, or the daemon's error printed.
+fn ask_bert(
+    query: &mut Query<'_>,
+    cmd: ControlCmd,
+    err: &mut dyn Write,
+) -> Result<yip_proto::bert::BertStatus, CliError> {
+    match query(cmd)? {
+        ControlResponse::Bert { bert, .. } => Ok(bert),
+        ControlResponse::Err { error, .. } => {
+            wr(writeln!(err, "\x1b[1;31m✗\x1b[0m Error: {error}"))?;
+            Err(error.into())
+        }
+        _ => Err("unexpected response format from daemon".into()),
+    }
+}
+
 /// Run a bit error rate test to `target` (#557): start it, then poll every
-/// half second (`pause` waits, and says whether to go on) until it ends,
-/// and print the report, or the status as JSON.
+/// half second (`pause` waits, and says whether to go on: false on Ctrl-C,
+/// which stops the test on the daemon too) until it ends, and print the
+/// report, or the status as JSON.
 pub fn bert(
     query: &mut Query<'_>,
     target: &str,
@@ -2426,17 +2510,8 @@ pub fn bert(
     pause: &mut dyn FnMut(Duration) -> bool,
 ) -> Result<(), CliError> {
     use yip_proto::bert::BertPhase;
-    let mut ask = |cmd: ControlCmd, err: &mut dyn Write| -> Result<_, CliError> {
-        match query(cmd)? {
-            ControlResponse::Bert { bert, .. } => Ok(bert),
-            ControlResponse::Err { error, .. } => {
-                wr(writeln!(err, "\x1b[1;31m✗\x1b[0m Error: {error}"))?;
-                Err(error.into())
-            }
-            _ => Err("unexpected response format from daemon".into()),
-        }
-    };
-    let mut st = ask(
+    let mut st = ask_bert(
+        query,
         ControlCmd::BertStart {
             peer: target.to_string(),
             pattern: req.pattern,
@@ -2451,8 +2526,8 @@ pub fn bert(
         wr(writeln!(
             out,
             "\x1b[1mBERT\x1b[0m test {} to \x1b[36m{}\x1b[0m: {} kbit/s for {:.1} s (the peer may lower these)",
-            st.id,
-            target,
+            printable(&st.id, 16),
+            printable(target, 128),
             st.params.rate_kbps,
             st.params.duration_ms as f64 / 1000.0
         ))?;
@@ -2464,9 +2539,23 @@ pub fn bert(
             break;
         }
         if !pause(Duration::from_millis(500)) {
-            break;
+            // Ctrl-C: the daemon stops the test and tells the peer.
+            let stopped = query(ControlCmd::BertStop {
+                id: Some(st.id.clone()),
+            });
+            let note = match stopped {
+                Ok(ControlResponse::Ack { .. }) => "stopped".to_string(),
+                Ok(ControlResponse::Err { error, .. }) => {
+                    format!("could not stop it: {}", printable(&error, 200))
+                }
+                Ok(_) => "could not stop it: unexpected response".to_string(),
+                Err(e) => format!("could not stop it: {}", printable(&e, 200)),
+            };
+            wr(writeln!(err, "BERT test {}: {note}", printable(&st.id, 16)))?;
+            return Err("interrupted".into());
         }
-        st = ask(
+        st = ask_bert(
+            query,
             ControlCmd::BertStatus {
                 id: Some(st.id.clone()),
             },
@@ -2490,7 +2579,10 @@ pub fn bert(
             Ok(())
         }
         (BertPhase::Failed, _) => {
-            let e = st.error.clone().unwrap_or_else(|| "the test failed".into());
+            let e = printable(
+                &st.error.clone().unwrap_or_else(|| "the test failed".into()),
+                300,
+            );
             if !json {
                 wr(writeln!(err, "\x1b[1;31m✗\x1b[0m BERT failed: {e}"))?;
             }
@@ -4844,6 +4936,20 @@ mod tests {
             start,
         ));
         assert!(e.contains("no such"), "{e}");
+        let e = err(dispatch_cmd(
+            &mut pm,
+            ControlCmd::BertStop { id: None },
+            "yip0",
+            start,
+        ));
+        assert!(e.contains("no bit error rate test is running"), "{e}");
+    }
+
+    #[test]
+    fn printable_strips_control_characters_and_caps_length() {
+        assert_eq!(printable("eth0", 16), "eth0");
+        assert_eq!(printable("a\x1b[2Jb\n", 16), "a?[2Jb?");
+        assert_eq!(printable("abcdef", 3), "abc...");
     }
 
     #[test]

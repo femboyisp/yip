@@ -9,7 +9,22 @@ use yip_proto::bert::{BertParams, BertStatus};
 impl PeerManager {
     /// This node's BERT limits (config `bert_allow`, `bert_max_*`).
     pub fn set_bert_policy(&mut self, policy: crate::bert::BertPolicy) {
-        self.bert.set_policy(policy);
+        let now_ms = self.last_tick_ms;
+        self.bert.set_policy(policy, now_ms);
+    }
+
+    /// yipd's `listen` address: test sockets bind to its IP when specific.
+    pub fn set_bert_bind(&mut self, listen: SocketAddr) {
+        self.bert.set_bind(listen);
+    }
+
+    /// Stop test `id`, or the one running, as sender or receiver.
+    pub fn bert_stop(&mut self, id: Option<&str>) -> Result<String, String> {
+        if self.num_shards > 1 && self.shard_id != 0 {
+            return Err("bit error rate tests run on shard 0".into());
+        }
+        let now_ms = self.last_tick_ms;
+        self.bert.stop(id, now_ms)
     }
 
     pub fn bert_policy(&self) -> crate::bert::BertPolicy {

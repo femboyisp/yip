@@ -253,7 +253,11 @@ fn write_cli_usage(subcmd: &str, out: &mut dyn std::io::Write) -> std::io::Resul
             )?;
             writeln!(
                 out,
-                "allow it (bert_allow=true) and may lower the rate and duration."
+                "allow it (bert_allow=true) and may lower the rate and duration. The test"
+            )?;
+            writeln!(
+                out,
+                "stream competes with other traffic on the path; Ctrl-C stops it at both ends."
             )?;
             writeln!(out)?;
             writeln!(out, "Options:")?;
@@ -799,6 +803,14 @@ fn cert_renew(
 /// A CLI subcommand against the real control socket, printing to the
 /// terminal.
 fn run_client_subcommand(subcmd: &str, args: impl Iterator<Item = String>) -> std::io::Result<()> {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    static INTERRUPTED: AtomicBool = AtomicBool::new(false);
+    // `yipctl bert`: the first Ctrl-C ends the wait, and the client then
+    // stops the test on the daemon (and so at the peer); a second one
+    // kills the client as usual.
+    if subcmd == "bert" {
+        let _ = yip_io::signal::stop_on_term(&INTERRUPTED);
+    }
     client_subcommand(
         subcmd,
         args,
@@ -807,7 +819,7 @@ fn run_client_subcommand(subcmd: &str, args: impl Iterator<Item = String>) -> st
         &mut std::io::stderr(),
         &mut |interval| {
             std::thread::sleep(interval);
-            true
+            !INTERRUPTED.load(Ordering::Relaxed)
         },
     )
 }
@@ -2253,6 +2265,9 @@ mod tests {
                 rx_crc_errors: 4,
                 rx_frame_errors: 0,
             }],
+            nic_counters_read: true,
+            sender_elapsed_ms: Some(3000),
+            packets_send_errors: Some(0),
         });
         control::ControlResponse::Bert {
             ok: true,
@@ -2336,15 +2351,54 @@ mod tests {
             "pattern prbs15, udplite, 800-byte packets, 500 kbit/s for 3.0 s\n",
             "packets: 10 sent, 9 received, 1 lost, 2 errored, 0 header-errored, 0 duplicate, 0 reordered\n",
             "bits:    54144 tested, 3 errored\n",
-            "BER:     5.541e-5 (95% bounds 1.00e-5 .. 1.00e-4)\n",
+            "sender:  10 packets in 3.0 s (achieved 21.3 kbit/s), 0 send errors\n",
+            "BER:     5.541e-5 (one-sided 95% bounds: lower 1.00e-5, upper 1.00e-4)\n",
             "errored bits per packet: 1: 1  2-7: 1  8-63: 0  64+: 0\n",
             "seconds: 3, errored 2 (ES), severely errored 0 (SES)\n",
             "bursts:  2, longest 2 bits\n",
-            "peer NIC rx errors: eth0 crc +4 frame +0",
+            "errors come in bursts, so the Poisson bounds above are too narrow\n",
+            "peer NIC rx errors (interface-wide, any traffic): eth0 crc +4 frame +0\n",
         ] {
             assert!(out.contains(line), "missing {line:?} in:\n{out}");
         }
         assert_eq!(String::from_utf8(err).unwrap(), "");
+    }
+
+    #[test]
+    fn ctrl_c_stops_the_test_on_the_daemon() {
+        use yip_proto::bert::BertPhase;
+        let mut asked = Vec::new();
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+        let r = client_subcommand(
+            "bert",
+            ["x", "-c", SOCK].into_iter().map(String::from),
+            &mut |_, cmd| {
+                let stop = matches!(cmd, control::ControlCmd::BertStop { .. });
+                asked.push(cmd);
+                Ok(if stop {
+                    control::ControlResponse::Ack {
+                        ok: true,
+                        message: "stopped test 00000000000000ab (sending)".into(),
+                    }
+                } else {
+                    bert_reply(BertPhase::Running, None)
+                })
+            },
+            &mut out,
+            &mut err,
+            // Ctrl-C during the first wait.
+            &mut |_| false,
+        );
+        assert!(r.is_err());
+        assert_eq!(
+            asked.last(),
+            Some(&control::ControlCmd::BertStop {
+                id: Some("00000000000000ab".into())
+            })
+        );
+        assert!(String::from_utf8(err)
+            .unwrap()
+            .contains("BERT test 00000000000000ab: stopped"));
     }
 
     #[test]

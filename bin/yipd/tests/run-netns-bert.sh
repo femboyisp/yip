@@ -18,10 +18,11 @@
 #
 # Expected BER under `corrupt p`: netem flips one random bit of the frame as
 # it sits on the veth qdisc (Ethernet header included), so a corrupted
-# packet's bit lands in the test payload with probability P/F, where P is the
-# payload checked and F the frame length, and the payload BER is
-# p * (P/F) / (8 P) = p / (8 F). With 1200-byte UDP payloads (1152 checked
-# after the 48-byte test header), F = 14 + 20 + 8 + 1200 = 1242 bytes.
+# packet's bit lands in the tested bits with probability P/F, where P is the
+# bytes tested and F the frame length, and the BER is
+# p * (P/F) / (8 P) = p / (8 F). With udp0 the whole 1200-byte UDP payload
+# is tested (both 24-byte header copies included), and
+# F = 14 + 20 + 8 + 1200 = 1242 bytes.
 #
 # Prints a one-line summary per case, never addresses or keys.
 set -euo pipefail

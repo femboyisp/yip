@@ -23,18 +23,21 @@ fn params(rate_kbps: u32, duration_ms: u64) -> BertParams {
 
 fn allowing(max_rate_kbps: u32, max_duration_secs: u32) -> Bert {
     let mut b = Bert::default();
-    b.set_policy(BertPolicy {
-        allow: true,
-        max_rate_kbps,
-        max_duration_secs,
-    });
+    b.set_policy(
+        BertPolicy {
+            allow: true,
+            max_rate_kbps,
+            max_duration_secs,
+        },
+        0,
+    );
     b
 }
 
 /// Whether test sockets open here (Linux); the tests that need them skip
 /// elsewhere.
 fn sockets_work() -> bool {
-    match run::open_socket(ep().ip(), BertTransport::ZeroChecksum) {
+    match run::open_socket(ep().ip(), None, BertTransport::ZeroChecksum) {
         Ok(_) => true,
         Err(e) => {
             eprintln!("SKIP: {e}");
@@ -134,6 +137,11 @@ fn limits_clamp_rate_duration_and_packet_count() {
     bad.payload_len = 9000;
     assert!(pol.clamp(bad).is_err());
     assert!(pol.clamp(params(0, 1000)).is_err());
+    // Below one packet a second (600 bytes at 4 kbit/s) is refused, not
+    // rounded up past the rate.
+    let e = pol.clamp(params(4, 1000)).unwrap_err();
+    assert!(e.contains("at least 5 kbit/s"), "{e}");
+    assert!(pol.clamp(params(5, 1000)).is_ok());
 }
 
 /// An old yipd drops the unknown inner type: the request goes three
@@ -389,6 +397,9 @@ fn a_full_report_fits_a_control_frame() {
                 rx_frame_errors: u64::MAX,
             })
             .collect(),
+        nic_counters_read: true,
+        sender_elapsed_ms: Some(u64::MAX),
+        packets_send_errors: Some(u64::MAX),
     };
     let m = BertMsg::Report {
         id: u64::MAX,
@@ -415,4 +426,171 @@ fn a_full_report_fits_a_control_frame() {
         *g = w;
     }
     assert_eq!(&got, want);
+}
+
+#[test]
+fn either_end_can_stop_a_test() {
+    if !sockets_work() {
+        return;
+    }
+    // The receiver stops it: the sender hears and fails with the reason.
+    let mut a = allowing(10_000, 60);
+    let mut b = allowing(10_000, 60);
+    assert!(b.stop(None, 0).is_err(), "nothing to stop yet");
+    a.start(B, ep(), params(1000, 30_000), 0).unwrap();
+    pump(&mut a, &mut b, 0, Some(ep()));
+    assert!(b.incoming.is_some());
+    assert!(b.stop(None, 1).unwrap().contains("receiving"));
+    assert!(b.incoming.is_none());
+    pump(&mut a, &mut b, 1, Some(ep()));
+    let st = a.status(None).unwrap();
+    assert_eq!(st.phase, BertPhase::Failed);
+    assert!(st.error.unwrap().contains("stopped"));
+    // The sender stops it, by id: the receiver lets go of its slot.
+    let mut a = allowing(10_000, 60);
+    let mut b = allowing(10_000, 60);
+    let id = a.start(B, ep(), params(1000, 30_000), 0).unwrap().id;
+    pump(&mut a, &mut b, 0, Some(ep()));
+    assert!(a.stop(Some("0123"), 1).is_err(), "not this test");
+    assert!(a.stop(Some("zz"), 1).is_err());
+    assert!(a.stop(Some(&id), 1).unwrap().contains("sending"));
+    assert_eq!(phase(&a), BertPhase::Failed);
+    pump(&mut a, &mut b, 1, Some(ep()));
+    assert!(b.incoming.is_none());
+}
+
+#[test]
+fn turning_bert_allow_off_stops_a_test_being_received() {
+    if !sockets_work() {
+        return;
+    }
+    let mut a = allowing(10_000, 60);
+    let mut b = allowing(10_000, 60);
+    a.start(B, ep(), params(1000, 30_000), 0).unwrap();
+    pump(&mut a, &mut b, 0, Some(ep()));
+    // Other limits leave the running test alone ...
+    b.set_policy(
+        BertPolicy {
+            allow: true,
+            max_rate_kbps: 1,
+            max_duration_secs: 1,
+        },
+        1,
+    );
+    assert!(b.incoming.is_some());
+    // ... but bert_allow off stops it.
+    b.set_policy(BertPolicy::default(), 2);
+    assert!(b.incoming.is_none());
+    pump(&mut a, &mut b, 2, Some(ep()));
+    assert!(a
+        .status(None)
+        .unwrap()
+        .error
+        .unwrap()
+        .contains("bert_allow"));
+}
+
+#[test]
+fn replies_to_one_peer_are_capped() {
+    if !sockets_work() {
+        return;
+    }
+    // Repeated requests for an accepted test: at most MAX_REPLIES answers.
+    let mut a = allowing(10_000, 60);
+    let mut b = allowing(10_000, 60);
+    let st = a.start(B, ep(), params(1000, 30_000), 0).unwrap();
+    let id = u64::from_str_radix(&st.id, 16).unwrap();
+    pump(&mut a, &mut b, 0, Some(ep()));
+    for _ in 0..200 {
+        b.on_msg(
+            A,
+            Some(ep()),
+            BertMsg::Request {
+                id,
+                params: params(1000, 30_000),
+            },
+            1,
+        );
+    }
+    assert!(b.take_outbox().len() < MAX_REPLIES as usize);
+    b.abort_incoming("test over", 1, false);
+    // Refusals: one per REFUSE_EVERY_MS per peer.
+    let mut c = Bert::default();
+    for _ in 0..50 {
+        c.on_msg(
+            A,
+            Some(ep()),
+            BertMsg::Request {
+                id: 9,
+                params: params(1000, 1000),
+            },
+            0,
+        );
+    }
+    assert_eq!(c.take_outbox().len(), 1);
+    c.on_msg(
+        A,
+        Some(ep()),
+        BertMsg::Request {
+            id: 9,
+            params: params(1000, 1000),
+        },
+        REFUSE_EVERY_MS,
+    );
+    assert_eq!(c.take_outbox().len(), 1);
+}
+
+#[test]
+fn a_peers_report_is_checked_and_its_ber_recomputed() {
+    let p = params(800, 1000);
+    let mut t = stats::Tally::new(p);
+    let (bits, _) = run::tested_bits(&p);
+    t.packet(
+        0,
+        bits,
+        prbs::BitErrors {
+            errors: 2,
+            bursts: 1,
+            max_burst: 2,
+        },
+    );
+    t.packet(1, bits, Default::default());
+    let good = t.report(Some(2), Vec::new());
+    // A made-up BER is replaced by the one the counts give.
+    let mut r = good.clone();
+    r.ber = 0.5;
+    r.ber_upper_95 = 0.0;
+    r.nic = vec![yip_proto::bert::BertNicDelta {
+        iface: "eth0\u{1b}[2J-and-a-very-long-name".into(),
+        rx_crc_errors: 1,
+        rx_frame_errors: 0,
+    }];
+    let checked = check_report(&p, r).unwrap();
+    assert_eq!(
+        (checked.ber, checked.ber_upper_95),
+        (good.ber, good.ber_upper_95)
+    );
+    assert_eq!(checked.nic[0].iface, "eth0?[2J-and-a-v");
+    // Counts that cannot be true are refused.
+    let bad = |f: &dyn Fn(&mut BertReport)| {
+        let mut r = good.clone();
+        f(&mut r);
+        check_report(&p, r).is_err()
+    };
+    assert!(bad(&|r| r.bits_tested += 1));
+    assert!(bad(&|r| r.bit_errors = r.bits_tested + 1));
+    assert!(bad(&|r| r.packets_errored += 1));
+    assert!(bad(&|r| r.packets_received = u64::MAX));
+    assert!(bad(&|r| r.errored_seconds = r.seconds + 1));
+    assert!(bad(&|r| r.params.rate_kbps += 1));
+    assert!(bad(&|r| r.errors_per_packet.one += 1));
+}
+
+#[test]
+fn peer_text_loses_control_characters_and_length() {
+    assert_eq!(clean_text("busy\u{1b}]0;pwned\u{7}", 200), "busy?]0;pwned?");
+    assert_eq!(
+        clean_text(&"x".repeat(500), MAX_PEER_TEXT).len(),
+        MAX_PEER_TEXT
+    );
 }

@@ -20,12 +20,19 @@
 //!   established, directly reached session (never through a relay). The
 //!   stream goes only to that session's committed endpoint address, at the
 //!   port the peer's authenticated answer gave, and only after the peer has
-//!   confirmed, over the same channel, that it got a probe sent there. The
-//!   receiver never sends test traffic at all, and its answers are small
-//!   and one per request, so nothing in the exchange amplifies.
-//! - **Time.** The sender stops when the peer's progress reports stop, when
-//!   the session changes, and at the test's end; the receiver stops by itself
-//!   shortly after the longest the test can run.
+//!   echoed, over the same channel, the random nonce of a probe it got
+//!   there. The receiver never sends test traffic at all. Its control
+//!   replies are small; besides one progress note a second, a test gets at
+//!   most [`MAX_REPLIES`] of them, and refusals go out at most once per
+//!   [`REFUSE_EVERY_MS`] per peer.
+//! - **Time.** The sender stops when the peer's progress reports stop or
+//!   show nothing received, when the session changes, at the test's end
+//!   (never sending above the rate to catch up), and on `bert_stop`; the
+//!   receiver stops if no probe comes, on `bert_stop`, when `bert_allow` is
+//!   turned off, and by itself shortly after the longest the test can run.
+//! - **Distrust.** Text from the peer is cleaned of control characters and
+//!   capped; a report that cannot be true for the test is refused, and the
+//!   BER and its bounds are recomputed here.
 
 pub mod msg;
 pub mod packet;
@@ -65,6 +72,16 @@ const FINISH_TRIES: u32 = 10;
 const HISTORY: usize = 8;
 /// Responder: keep a finished report this long for repeated `Finish`es.
 const REPORT_KEEP_MS: u64 = 60_000;
+/// Initiator: stop when the peer has received nothing new for this long.
+const NO_RX_TIMEOUT_MS: u64 = 5_000;
+/// Responder: the most replies to one test besides progress notes (repeated
+/// accepts, probe notes, reports for repeated finishes).
+pub const MAX_REPLIES: u32 = 64;
+/// Responder: at most one refusal per peer this often.
+pub const REFUSE_EVERY_MS: u64 = 500;
+/// The longest reason or interface name taken from a peer.
+const MAX_PEER_TEXT: usize = 200;
+const MAX_IFACE_LEN: usize = 16;
 
 /// This node's limits as a BERT receiver (config `bert_*`), which also cap
 /// the tests it starts.
@@ -105,8 +122,19 @@ impl BertPolicy {
         p.rate_kbps = p.rate_kbps.min(self.max_rate_kbps).min(RATE_CEILING_KBPS);
         let max_ms = u64::from(self.max_duration_secs.min(DURATION_CEILING_SECS)) * 1000;
         p.duration_ms = p.duration_ms.min(max_ms);
-        // Bound the packet count by shortening the test.
+        // Below one packet a second the pacing, the progress reports and the
+        // errored seconds stop making sense; refuse rather than exceed the
+        // rate.
         let pps = stats::packets_per_sec(&p);
+        if pps < 1.0 {
+            return Err(format!(
+                "{} kbit/s is less than one {}-byte packet a second; use at least {} kbit/s or smaller packets",
+                p.rate_kbps,
+                p.payload_len,
+                (u32::from(p.payload_len) * 8).div_ceil(1000)
+            ));
+        }
+        // Bound the packet count by shortening the test.
         let max_by_packets = (MAX_TEST_PACKETS as f64 / pps * 1000.0).floor() as u64;
         p.duration_ms = p.duration_ms.min(max_by_packets.max(1));
         Ok(p)
@@ -119,6 +147,48 @@ fn hex_id(id: u64) -> String {
 
 fn hex_key(pk: &[u8; 32]) -> String {
     pk.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// Peer text made safe to keep and print: control characters (escape
+/// sequences included) replaced, at most `max` characters.
+pub fn clean_text(s: &str, max: usize) -> String {
+    s.chars()
+        .take(max)
+        .map(|c| if c.is_control() { '?' } else { c })
+        .collect()
+}
+
+/// A peer's report for a test with `params`, checked for what cannot be
+/// true and with its BER and bounds recomputed here.
+pub fn check_report(params: &BertParams, mut r: BertReport) -> Result<BertReport, &'static str> {
+    let max_packets = stats::packets_total(params);
+    let (bits_per_packet, _) = run::tested_bits(params);
+    let h = &r.errors_per_packet;
+    let hist_sum = [h.one, h.two_to_seven, h.eight_to_63, h.sixty_four_plus]
+        .iter()
+        .try_fold(0u64, |a, &b| a.checked_add(b));
+    let ok = r.params == *params
+        && r.packets_received <= max_packets
+        && r.packets_sent.is_none_or(|s| s <= max_packets)
+        && r.packets_errored <= r.packets_received
+        && hist_sum == Some(r.packets_errored)
+        && r.packets_received.checked_mul(bits_per_packet) == Some(r.bits_tested)
+        && r.bit_errors <= r.bits_tested
+        && r.bit_errors >= r.packets_errored
+        && r.bursts <= r.bit_errors
+        && r.max_burst_bits <= r.bit_errors
+        && r.errored_seconds <= r.seconds
+        && r.severely_errored_seconds <= r.errored_seconds
+        && r.nic.len() <= run::MAX_NIC_ENTRIES;
+    if !ok {
+        return Err("the peer sent a report that cannot be true for this test");
+    }
+    let (ber, lo, hi) = stats::ber_bounds(r.bit_errors, r.bits_tested);
+    (r.ber, r.ber_lower_95, r.ber_upper_95) = (ber, lo, hi);
+    for n in &mut r.nic {
+        n.iface = clean_text(&n.iface, MAX_IFACE_LEN);
+    }
+    Ok(r)
 }
 
 fn random_id() -> Option<u64> {
@@ -144,7 +214,12 @@ struct Outgoing {
     /// probe at the session's address can confirm one.
     nonce_base: u64,
     sent: u64,
+    /// The sender's final figures, once it is done.
+    end: Option<run::SendEnd>,
     last_progress_ms: u64,
+    /// The peer's latest received count, and when it last grew.
+    received: u64,
+    rx_grew_ms: u64,
     error: Option<String>,
     report: Option<BertReport>,
 }
@@ -177,6 +252,16 @@ struct Incoming {
     receiver: Option<Sender<Cmd>>,
     report: Option<BertReport>,
     done_ms: Option<u64>,
+    /// Replies sent for this test besides progress notes.
+    replies: u32,
+}
+
+impl Incoming {
+    /// Count one more reply; false once the test has had its share.
+    fn reply(&mut self) -> bool {
+        self.replies += 1;
+        self.replies <= MAX_REPLIES
+    }
 }
 
 /// Every BERT on this node: owned by shard 0's `PeerManager`.
@@ -186,6 +271,10 @@ pub struct Bert {
     incoming: Option<Incoming>,
     /// When each peer's last incoming test ended.
     last_served: HashMap<[u8; 32], u64>,
+    /// When each peer was last refused.
+    last_refused: HashMap<[u8; 32], u64>,
+    /// yipd's `listen` address: test sockets bind to its IP when specific.
+    bind: Option<SocketAddr>,
     events_tx: Sender<Event>,
     events_rx: Receiver<Event>,
     outbox: Vec<([u8; 32], BertMsg)>,
@@ -199,6 +288,8 @@ impl Default for Bert {
             outgoing: Vec::new(),
             incoming: None,
             last_served: HashMap::new(),
+            last_refused: HashMap::new(),
+            bind: None,
             events_tx,
             events_rx,
             outbox: Vec::new(),
@@ -211,8 +302,49 @@ impl Bert {
         self.policy
     }
 
-    pub fn set_policy(&mut self, policy: BertPolicy) {
+    /// New limits. Turning `bert_allow` off stops a test being received;
+    /// the others keep the limits they were accepted under.
+    pub fn set_policy(&mut self, policy: BertPolicy, now_ms: u64) {
         self.policy = policy;
+        if !policy.allow && self.incoming.as_ref().is_some_and(|i| i.done_ms.is_none()) {
+            self.abort_incoming("the peer turned bert_allow off", now_ms, true);
+        }
+    }
+
+    /// yipd's `listen` address (test sockets bind to its IP when specific).
+    pub fn set_bind(&mut self, listen: SocketAddr) {
+        self.bind = Some(listen);
+    }
+
+    /// Stop test `id` (or the one running) on this node: as sender, or as
+    /// receiver. The peer is told.
+    pub fn stop(&mut self, id: Option<&str>, now_ms: u64) -> Result<String, String> {
+        let want = match id {
+            Some(s) => Some(
+                u64::from_str_radix(s.trim(), 16)
+                    .map_err(|_| format!("'{}' is not a test id", clean_text(s, 32)))?,
+            ),
+            None => None,
+        };
+        if let Some(i) = self
+            .outgoing
+            .iter()
+            .rposition(|t| t.live() && want.is_none_or(|w| w == t.id))
+        {
+            let id = self.outgoing[i].id;
+            self.fail(i, "stopped on this node (bert_stop)".into(), true);
+            return Ok(format!("stopped test {} (sending)", hex_id(id)));
+        }
+        if let Some(id) = self
+            .incoming
+            .as_ref()
+            .filter(|i| i.done_ms.is_none() && want.is_none_or(|w| w == i.id))
+            .map(|i| i.id)
+        {
+            self.abort_incoming("the peer stopped the test (bert_stop)", now_ms, true);
+            return Ok(format!("stopped test {} (receiving)", hex_id(id)));
+        }
+        Err("no bit error rate test is running".into())
     }
 
     /// Messages to seal and send, each to its peer.
@@ -237,7 +369,7 @@ impl Bert {
         }
         let params = self.policy.clamp(params)?;
         // Fail early where the sockets cannot exist.
-        run::open_socket(endpoint.ip(), params.transport)
+        run::open_socket(endpoint.ip(), self.bind, params.transport)
             .map_err(|e| format!("cannot open a {} test socket: {e}", params.transport.name()))?;
         let id = random_id().ok_or("the OS random number generator failed")?;
         let t = Outgoing {
@@ -251,7 +383,10 @@ impl Bert {
             sender: None,
             nonce_base: 0,
             sent: 0,
+            end: None,
             last_progress_ms: now_ms,
+            received: 0,
+            rx_grew_ms: now_ms,
             error: None,
             report: None,
         };
@@ -320,21 +455,32 @@ impl Bert {
     pub fn on_msg(&mut self, peer: [u8; 32], direct: Option<SocketAddr>, m: BertMsg, now_ms: u64) {
         match m {
             BertMsg::Request { id, params } => self.on_request(peer, direct, id, params, now_ms),
-            BertMsg::Finish { id, sent } => {
+            BertMsg::Finish {
+                id,
+                sent,
+                elapsed_ms,
+                send_errors,
+            } => {
                 if let Some(inc) = self
                     .incoming
                     .as_mut()
                     .filter(|i| i.id == id && i.peer == peer)
                 {
-                    if let Some(r) = &inc.report {
-                        let report = Box::new(r.clone());
-                        self.send(peer, BertMsg::Report { id, report });
+                    if let Some(r) = inc.report.clone() {
+                        if inc.reply() {
+                            let report = Box::new(r);
+                            self.send(peer, BertMsg::Report { id, report });
+                        }
                     } else if let Some(rx) = &inc.receiver {
-                        let _ = rx.send(Cmd::Finish { sent });
+                        let _ = rx.send(Cmd::Finish {
+                            sent,
+                            elapsed_ms,
+                            send_errors,
+                        });
                     }
                 }
             }
-            BertMsg::Abort { id, .. } => {
+            BertMsg::Abort { id, reason } => {
                 if self
                     .incoming
                     .as_ref()
@@ -343,7 +489,8 @@ impl Bert {
                     self.abort_incoming("", now_ms, false);
                 }
                 if let Some(i) = self.find_out(peer, id) {
-                    self.fail(i, "the peer stopped the test".into(), false);
+                    let reason = clean_text(&reason, MAX_PEER_TEXT);
+                    self.fail(i, format!("the peer stopped the test: {reason}"), false);
                 }
             }
             other => {
@@ -377,20 +524,32 @@ impl Bert {
         params: BertParams,
         now_ms: u64,
     ) {
-        // A repeated request gets the same answer.
+        // A repeated request gets the same answer, within the test's share.
         if let Some(inc) = self
             .incoming
-            .as_ref()
+            .as_mut()
             .filter(|i| i.id == id && i.peer == peer)
         {
-            let m = BertMsg::Accept {
-                id,
-                port: inc.port,
-                params: inc.params,
-            };
-            self.send(peer, m);
+            if inc.reply() {
+                let m = BertMsg::Accept {
+                    id,
+                    port: inc.port,
+                    params: inc.params,
+                };
+                self.send(peer, m);
+            }
             return;
         }
+        // At most one refusal per peer per REFUSE_EVERY_MS; the rest are
+        // dropped (the initiator retries).
+        if self
+            .last_refused
+            .get(&peer)
+            .is_some_and(|&t| now_ms.saturating_sub(t) < REFUSE_EVERY_MS)
+        {
+            return;
+        }
+        self.last_refused.insert(peer, now_ms);
         let refuse = |reason: &str| BertMsg::Refuse {
             id,
             reason: reason.into(),
@@ -431,7 +590,7 @@ impl Bert {
                 return;
             }
         };
-        let sock = match run::open_socket(endpoint.ip(), params.transport) {
+        let sock = match run::open_socket(endpoint.ip(), self.bind, params.transport) {
             Ok(s) => s,
             Err(e) => {
                 let msg = format!(
@@ -478,7 +637,11 @@ impl Bert {
             receiver: Some(cmd_tx),
             report: None,
             done_ms: None,
+            replies: 1,
         });
+        // A test that is accepted was not refused: let its end be refused
+        // promptly if needed.
+        self.last_refused.remove(&peer);
         self.send(peer, BertMsg::Accept { id, port, params });
     }
 
@@ -509,12 +672,12 @@ impl Bert {
                 };
                 t.params = params;
                 t.nonce_base = nonce_base;
-                let sock = match run::open_socket(t.endpoint.ip(), params.transport) {
+                let sock = match run::open_socket(t.endpoint.ip(), self.bind, params.transport) {
                     Ok(s) => s,
                     Err(e) => return self.fail(i, format!("test socket: {e}"), true),
                 };
-                // Only ever the session's own address.
-                let target = SocketAddr::new(run::canonical(t.endpoint.ip()), port);
+                // Only ever the session's own address (link-local scope kept).
+                let target = run::target_for(t.endpoint, port);
                 let (cmd_tx, cmd_rx) = channel();
                 let events = self.events_tx.clone();
                 let spawned = std::thread::Builder::new()
@@ -528,7 +691,11 @@ impl Bert {
                 t.sender = Some(cmd_tx);
                 t.since_ms = now_ms;
             }
-            BertMsg::Refuse { reason, .. } => self.fail(i, format!("refused: {reason}"), false),
+            BertMsg::Refuse { reason, .. } => self.fail(
+                i,
+                format!("refused: {}", clean_text(&reason, MAX_PEER_TEXT)),
+                false,
+            ),
             BertMsg::ProbeSeen { nonce, .. } => {
                 // A nonce we did not send: the peer never received a probe.
                 let ours = nonce.wrapping_sub(t.nonce_base) < run::MAX_PROBES;
@@ -538,15 +705,33 @@ impl Bert {
                         t.phase = BertPhase::Running;
                         t.since_ms = now_ms;
                         t.last_progress_ms = now_ms;
+                        t.rx_grew_ms = now_ms;
                     }
                 }
             }
-            BertMsg::Progress { .. } => t.last_progress_ms = now_ms,
+            BertMsg::Progress { received, .. } => {
+                t.last_progress_ms = now_ms;
+                if received > t.received {
+                    t.received = received;
+                    t.rx_grew_ms = now_ms;
+                }
+            }
             BertMsg::Report { report, .. } => {
                 if matches!(t.phase, BertPhase::Running | BertPhase::Collecting) {
-                    t.phase = BertPhase::Done;
-                    t.report = Some(*report);
-                    t.sender = None;
+                    let params = t.params;
+                    match check_report(&params, *report) {
+                        Ok(mut r) => {
+                            // The sender's own figures, not the peer's echo.
+                            if let Some(end) = t.end {
+                                r.sender_elapsed_ms = Some(end.elapsed_ms);
+                                r.packets_send_errors = Some(end.send_errors);
+                            }
+                            t.phase = BertPhase::Done;
+                            t.report = Some(r);
+                            t.sender = None;
+                        }
+                        Err(e) => self.fail(i, e.into(), true),
+                    }
                 }
             }
             BertMsg::Request { .. } | BertMsg::Finish { .. } | BertMsg::Abort { .. } => {}
@@ -612,6 +797,12 @@ impl Bert {
                 BertPhase::Running => {
                     if now_ms.saturating_sub(t.last_progress_ms) >= PROGRESS_TIMEOUT_MS {
                         self.fail(i, "the peer stopped reporting progress".into(), true);
+                    } else if now_ms.saturating_sub(t.rx_grew_ms) >= NO_RX_TIMEOUT_MS {
+                        self.fail(
+                            i,
+                            "the peer has received none of the test packets for 5 s".into(),
+                            true,
+                        );
                     }
                 }
                 BertPhase::Collecting => {
@@ -621,7 +812,16 @@ impl Bert {
                         } else {
                             t.tries += 1;
                             let (peer, id, sent) = (t.peer, t.id, t.sent);
-                            self.send(peer, BertMsg::Finish { id, sent });
+                            let end = t.end.unwrap_or_default();
+                            self.send(
+                                peer,
+                                BertMsg::Finish {
+                                    id,
+                                    sent,
+                                    elapsed_ms: Some(end.elapsed_ms),
+                                    send_errors: Some(end.send_errors),
+                                },
+                            );
                         }
                     }
                 }
@@ -633,8 +833,11 @@ impl Bert {
     fn on_event(&mut self, ev: Event, now_ms: u64) {
         match ev {
             Event::ProbeSeen { id, nonce } => {
-                if let Some(peer) = self.incoming_peer(id) {
-                    self.send(peer, BertMsg::ProbeSeen { id, nonce });
+                if let Some(inc) = self.incoming.as_mut().filter(|i| i.id == id) {
+                    if inc.reply() {
+                        let peer = inc.peer;
+                        self.send(peer, BertMsg::ProbeSeen { id, nonce });
+                    }
                 }
             }
             Event::Received { id, received } => {
@@ -665,7 +868,7 @@ impl Bert {
                     t.sent = sent;
                 }
             }
-            Event::Done { id, sent } => {
+            Event::Done { id, end } => {
                 let Some(i) = self.outgoing.iter().position(|t| t.id == id) else {
                     return;
                 };
@@ -673,13 +876,22 @@ impl Bert {
                 if t.phase != BertPhase::Running {
                     return;
                 }
-                t.sent = sent;
+                t.sent = end.sent;
+                t.end = Some(end);
                 t.phase = BertPhase::Collecting;
                 t.since_ms = now_ms;
                 t.tries = 1;
                 t.sender = None;
                 let peer = t.peer;
-                self.send(peer, BertMsg::Finish { id, sent });
+                self.send(
+                    peer,
+                    BertMsg::Finish {
+                        id,
+                        sent: end.sent,
+                        elapsed_ms: Some(end.elapsed_ms),
+                        send_errors: Some(end.send_errors),
+                    },
+                );
             }
             Event::Failed { id, reason } => {
                 if let Some(i) = self.outgoing.iter().position(|t| t.id == id) {
