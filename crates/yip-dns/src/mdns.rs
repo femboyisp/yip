@@ -1682,9 +1682,8 @@ fn sha256(data: &[u8]) -> [u8; 32] {
     let mut padded = Vec::with_capacity((data.len() + 9).div_ceil(64) * 64);
     padded.extend_from_slice(data);
     padded.push(0x80);
-    while padded.len() % 64 != 56 {
-        padded.push(0x00);
-    }
+    let zero_pad = (56 + 64 - (padded.len() % 64)) % 64;
+    padded.resize(padded.len() + zero_pad, 0x00);
     padded.extend_from_slice(&bit_len.to_be_bytes());
 
     for block in padded.as_chunks::<64>().0 {
@@ -2745,6 +2744,956 @@ mod tests {
         assert!(catalog
             .resolve_unicast_sd("unknown.yip.internal", QType::A.to_u16(), "yip.internal")
             .is_none());
+    }
+
+    #[test]
+    fn sha256_matches_nist_fips_180_4_vectors() {
+        let hex =
+            |bytes: [u8; 32]| -> String { bytes.iter().map(|b| format!("{b:02x}")).collect() };
+        assert_eq!(
+            hex(sha256(b"")),
+            "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        );
+        assert_eq!(
+            hex(sha256(b"abc")),
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
+        assert_eq!(
+            hex(sha256(
+                b"abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq"
+            )),
+            "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1"
+        );
+        assert_eq!(
+            hex(sha256(
+                b"abcdefghbcdefghicdefghijdefghijkefghijklfghijklmghijklmnhijklmnoijklmnopjklmnopqklmnopqrlmnopqrsmnopqrstnopqrstu"
+            )),
+            "cf5b16a778af8380036ce59e7b0492370b249b11e8f07a51afac45037afee9d1"
+        );
+    }
+
+    #[test]
+    fn validate_service_type_label_length_boundaries() {
+        // Exact 63-byte service label ('_' + 62 'a's) is valid.
+        let ok_63 = format!("_{}._tcp", "a".repeat(62));
+        assert_eq!(validate_service_type(&ok_63).unwrap(), ok_63);
+        // 64-byte and 65-byte service labels must be rejected.
+        let bad_64 = format!("_{}._tcp", "a".repeat(63));
+        assert!(validate_service_type(&bad_64).is_err());
+        let bad_65 = format!("_{}._tcp", "a".repeat(64));
+        assert!(validate_service_type(&bad_65).is_err());
+    }
+
+    #[test]
+    fn parse_and_encode_mdns_packet_edge_cases() {
+        // Exact 12-byte empty header parses cleanly.
+        let empty = parse_mdns_packet(&[0u8; 12]).expect("12-byte header is valid");
+        assert!(!empty.is_response);
+        assert!(empty.questions.is_empty());
+
+        // Non-zero OPCODE (opcode=1, rcode=0) rejected.
+        let mut bad_opcode = [0u8; 12];
+        bad_opcode[2..4].copy_from_slice(&0x0800u16.to_be_bytes());
+        assert_eq!(parse_mdns_packet(&bad_opcode), None);
+
+        // Non-zero RCODE (opcode=0, rcode=3) rejected.
+        let mut bad_rcode = [0u8; 12];
+        bad_rcode[2..4].copy_from_slice(&0x0003u16.to_be_bytes());
+        assert_eq!(parse_mdns_packet(&bad_rcode), None);
+
+        // Exact-length single-question packet with QU=false and dirty qclass bit 15,
+        // plus a second question with QU=true.
+        let q_pkt = MdnsPacket {
+            id: 7,
+            is_response: false,
+            questions: vec![
+                MdnsQuestion {
+                    name: "a.local".to_owned(),
+                    qtype: 0x0102,
+                    qclass: CLASS_IN | MDNS_QU_BIT, // bit 15 must be masked when qu=false
+                    qu: false,
+                },
+                MdnsQuestion {
+                    name: "b.local".to_owned(),
+                    qtype: QType::Srv.to_u16(),
+                    qclass: CLASS_IN,
+                    qu: true,
+                },
+            ],
+            answers: Vec::new(),
+            additionals: Vec::new(),
+        };
+        let wire = encode_mdns_packet(&q_pkt, false);
+        let decoded = parse_mdns_packet(&wire).expect("encoded query parses");
+        assert_eq!(decoded.questions.len(), 2);
+        assert_eq!(decoded.questions[0].qtype, 0x0102);
+        assert_eq!(decoded.questions[0].qclass, CLASS_IN);
+        assert!(!decoded.questions[0].qu);
+        assert_eq!(decoded.questions[1].qtype, QType::Srv.to_u16());
+        assert_eq!(decoded.questions[1].qclass, CLASS_IN);
+        assert!(decoded.questions[1].qu);
+
+        // Truncated question (missing 1 byte and missing 2 bytes) rejected.
+        assert_eq!(parse_mdns_packet(&wire[..wire.len() - 1]), None);
+        assert_eq!(parse_mdns_packet(&wire[..wire.len() - 2]), None);
+
+        // Truncated RR fixed header (< 10 bytes after name) rejected.
+        let mut trunc_rr = vec![0u8; 12];
+        trunc_rr[6..8].copy_from_slice(&1u16.to_be_bytes()); // ANCOUNT = 1
+        trunc_rr.extend_from_slice(&[1, b'a', 0, 0, 1, 0, 1, 0]); // only 5 bytes after name
+        assert_eq!(parse_mdns_packet(&trunc_rr), None);
+
+        // SRV with distinct non-zero priority, weight, port roundtrips accurately.
+        let srv_pkt = MdnsPacket {
+            id: 0,
+            is_response: true,
+            questions: Vec::new(),
+            answers: vec![MdnsRecord {
+                name: "inst._ssh._tcp.local".to_owned(),
+                rtype: QType::Srv.to_u16(),
+                class: CLASS_IN,
+                cache_flush: true,
+                ttl: 120,
+                rdata: MdnsRData::Srv {
+                    priority: 0x1234,
+                    weight: 0x5678,
+                    port: 0x9ABC,
+                    target: "host.local".to_owned(),
+                },
+            }],
+            additionals: Vec::new(),
+        };
+        let srv_wire = encode_mdns_packet(&srv_pkt, false);
+        let srv_dec = parse_mdns_packet(&srv_wire).unwrap();
+        assert_eq!(srv_dec.answers[0].rdata, srv_pkt.answers[0].rdata);
+
+        // Malformed SRV with rdlength == 5 (exact end-of-packet, no trailing bytes) rejected.
+        let mut bad_srv = vec![0u8; 12];
+        bad_srv[6..8].copy_from_slice(&1u16.to_be_bytes());
+        bad_srv.extend_from_slice(&[1, b'a', 0]); // name
+        bad_srv.extend_from_slice(&33u16.to_be_bytes()); // SRV
+        bad_srv.extend_from_slice(&1u16.to_be_bytes()); // IN
+        bad_srv.extend_from_slice(&60u32.to_be_bytes()); // TTL
+        bad_srv.extend_from_slice(&5u16.to_be_bytes()); // rdlength = 5 (< 6)
+        bad_srv.extend_from_slice(&[0; 5]); // exact 5 bytes -> bounds-checked
+        assert_eq!(parse_mdns_packet(&bad_srv), None);
+    }
+
+    #[test]
+    fn parse_mdns_name_compression_pointers_and_wire_length_limits() {
+        // 1. Valid compression pointer to exact offset 12 (DNS_HEADER_LEN) and
+        //    pointer to offset >= 256 (exercising high bits of pointer).
+        let mut buf = vec![0u8; 12];
+        // Offset 12: "\x05local\x00" (7 bytes -> offset 19)
+        buf.extend_from_slice(&[5, b'l', b'o', b'c', b'a', b'l', 0]);
+        // Pad up to offset 260 with a dummy label "\x03box\x00" at 260.
+        buf.resize(260, 0);
+        buf.extend_from_slice(&[3, b'b', b'o', b'x', 0xC0, 12]); // "box.local" at 260
+        let ptr_260_pos = buf.len();
+        buf.extend_from_slice(&[3, b'w', b'w', b'w', 0xC1, 0x04]); // pointer to 260 (0x0104)
+        let after_ptr = buf.len();
+        buf.push(0xAA); // sentinel byte after name
+
+        let (name, next) = parse_mdns_name(&buf, ptr_260_pos).expect("valid compression chain");
+        assert_eq!(name, "www.box.local");
+        assert_eq!(next, after_ptr);
+
+        // 2. Forward pointer (ptr > pos) must be rejected.
+        let mut fwd = vec![0u8; 12];
+        fwd.extend_from_slice(&[0xC0, 14, 1, b'a', 0]); // pos=12 points forward to 14
+        assert_eq!(parse_mdns_name(&fwd, 12), None);
+
+        // 3. Pointer chain of exact length 16 succeeds; 17 and 18 fail.
+        let build_chain = |jumps: usize| -> (Vec<u8>, usize) {
+            let mut b = vec![0u8; 12];
+            let mut prev = b.len();
+            b.extend_from_slice(&[1, b'a', 0]); // offset 12
+            for _ in 0..jumps {
+                let cur = b.len();
+                b.push(0xC0 | ((prev >> 8) as u8));
+                b.push((prev & 0xFF) as u8);
+                prev = cur;
+            }
+            (b, prev)
+        };
+        let (b16, start16) = build_chain(16);
+        assert_eq!(
+            parse_mdns_name(&b16, start16),
+            Some(("a".to_owned(), start16 + 2))
+        );
+        let (b17, start17) = build_chain(17);
+        assert_eq!(parse_mdns_name(&b17, start17), None);
+        let (b18, start18) = build_chain(18);
+        assert_eq!(parse_mdns_name(&b18, start18), None);
+
+        // 4. Exact 255-byte wire name succeeds; 256 and 257 fail.
+        let make_name_buf = |last_label_len: usize| -> Vec<u8> {
+            let mut b = vec![0u8; 12];
+            for _ in 0..3 {
+                b.push(63);
+                b.extend_from_slice(&[b'a'; 63]);
+            }
+            // 3 * 64 = 192 bytes so far; + (1 + last_label_len) + 1 = 194 + last_label_len
+            b.push(last_label_len as u8);
+            b.extend(std::iter::repeat_n(b'b', last_label_len));
+            b.push(0);
+            b
+        };
+        // 194 + 61 = 255 -> valid
+        assert!(parse_mdns_name(&make_name_buf(61), 12).is_some());
+        // 194 + 62 = 256 -> too long
+        assert_eq!(parse_mdns_name(&make_name_buf(62), 12), None);
+        // 194 + 63 = 257 -> too long
+        assert_eq!(parse_mdns_name(&make_name_buf(63), 12), None);
+    }
+
+    #[test]
+    fn nsec_bitmap_edge_cases_and_multi_window_roundtrip() {
+        // Multi-window encode/decode (window 0 type 1, window 1 type 257).
+        let mut encoded = Vec::new();
+        encode_nsec_type_bitmaps(&[1, 257], &mut encoded);
+        // Window 0: [0, 1, 0x40]; Window 1: [1, 1, 0x40] (each length 1, not 32).
+        assert_eq!(encoded, vec![0, 1, 0x40, 1, 1, 0x40]);
+        assert_eq!(parse_nsec_type_bitmaps(&encoded), Some(vec![1, 257]));
+
+        // Exact 32-byte bitmap (type 255) succeeds.
+        let mut b32 = vec![0u8, 32u8];
+        b32.extend_from_slice(&[0u8; 31]);
+        b32.push(0x01); // bit 7 of byte 31 = type 255
+        assert_eq!(parse_nsec_type_bitmaps(&b32), Some(vec![255]));
+
+        // Invalid bitmaps rejected: 1-byte truncated, bitmap_len=0, bitmap_len=33, bitmap_len=34, truncated payload.
+        assert_eq!(parse_nsec_type_bitmaps(&[0]), None);
+        assert_eq!(parse_nsec_type_bitmaps(&[0, 0, 0]), None);
+        let mut b33 = vec![0u8, 33u8];
+        b33.extend_from_slice(&[0u8; 33]);
+        assert_eq!(parse_nsec_type_bitmaps(&b33), None);
+        let mut b34 = vec![0u8, 34u8];
+        b34.extend_from_slice(&[0u8; 34]);
+        assert_eq!(parse_nsec_type_bitmaps(&b34), None);
+        assert_eq!(parse_nsec_type_bitmaps(&[0, 4, 0x40]), None);
+
+        // NSEC with empty bitmap (bitmap_start == rdata_end) parses cleanly.
+        let nsec_empty = MdnsPacket {
+            id: 0,
+            is_response: true,
+            questions: Vec::new(),
+            answers: vec![MdnsRecord {
+                name: "x.local".to_owned(),
+                rtype: MDNS_TYPE_NSEC,
+                class: CLASS_IN,
+                cache_flush: true,
+                ttl: 60,
+                rdata: MdnsRData::Nsec {
+                    next_domain: "x.local".to_owned(),
+                    types: Vec::new(),
+                },
+            }],
+            additionals: Vec::new(),
+        };
+        let wire = encode_mdns_packet(&nsec_empty, false);
+        let parsed = parse_mdns_packet(&wire).expect("empty NSEC bitmap is valid");
+        assert_eq!(parsed.answers[0].rdata, nsec_empty.answers[0].rdata);
+
+        // NSEC whose next_domain overruns rdata_end (bitmap_start > rdata_end) rejected.
+        let mut bad_nsec = vec![0u8; 12];
+        bad_nsec[6..8].copy_from_slice(&1u16.to_be_bytes());
+        bad_nsec.extend_from_slice(&[1, b'x', 0]); // owner
+        bad_nsec.extend_from_slice(&MDNS_TYPE_NSEC.to_be_bytes());
+        bad_nsec.extend_from_slice(&1u16.to_be_bytes());
+        bad_nsec.extend_from_slice(&60u32.to_be_bytes());
+        bad_nsec.extend_from_slice(&2u16.to_be_bytes()); // rdlength = 2, but next_domain is 3 bytes
+        bad_nsec.extend_from_slice(&[1, b'x', 0, 0]);
+        assert_eq!(parse_mdns_packet(&bad_nsec), None);
+    }
+
+    #[test]
+    fn sanitize_filter_split_and_synthesize_edge_cases() {
+        // sanitize_cross_mesh_query: response rejected even with non-empty allowlist;
+        // disallowed-only query rejected; instance query kept and dirty qclass bit 15 cleared.
+        let resp = MdnsPacket {
+            id: 0,
+            is_response: true,
+            questions: vec![MdnsQuestion {
+                name: "_ssh._tcp.local".to_owned(),
+                qtype: QType::Ptr.to_u16(),
+                qclass: CLASS_IN,
+                qu: false,
+            }],
+            answers: Vec::new(),
+            additionals: Vec::new(),
+        };
+        assert_eq!(
+            sanitize_cross_mesh_query(&resp, &["_ssh._tcp".to_owned()]),
+            None
+        );
+
+        let disallowed_q = MdnsPacket {
+            id: 0,
+            is_response: false,
+            questions: vec![MdnsQuestion {
+                name: "_printer._tcp.local".to_owned(),
+                qtype: QType::Ptr.to_u16(),
+                qclass: CLASS_IN,
+                qu: false,
+            }],
+            answers: Vec::new(),
+            additionals: Vec::new(),
+        };
+        assert_eq!(
+            sanitize_cross_mesh_query(&disallowed_q, &["_ssh._tcp".to_owned()]),
+            None
+        );
+
+        let inst_q = MdnsPacket {
+            id: 1,
+            is_response: false,
+            questions: vec![MdnsQuestion {
+                name: "mybox._ssh._tcp.local".to_owned(),
+                qtype: QType::Srv.to_u16(),
+                qclass: CLASS_IN | MDNS_QU_BIT,
+                qu: true,
+            }],
+            answers: Vec::new(),
+            additionals: Vec::new(),
+        };
+        let san = sanitize_cross_mesh_query(&inst_q, &["_ssh._tcp".to_owned()]).unwrap();
+        assert_eq!(san.questions.len(), 1);
+        assert_eq!(san.questions[0].qclass, CLASS_IN);
+        assert!(!san.questions[0].qu);
+
+        // filter_and_rewrite_response: enum PTR allowlisted vs disallowed, and IPv6-only self-hosted match.
+        let local_v6 = Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 5);
+        let overlay_v6 = Ipv6Addr::new(0xfd00, 0xabcd, 0, 0, 0, 0, 0, 9);
+        let pkt = MdnsPacket {
+            id: 0,
+            is_response: true,
+            questions: Vec::new(),
+            answers: vec![
+                MdnsRecord {
+                    name: SERVICES_ENUM_LOCAL.to_owned(),
+                    rtype: QType::Ptr.to_u16(),
+                    class: CLASS_IN,
+                    cache_flush: false,
+                    ttl: 120,
+                    rdata: MdnsRData::Ptr("_ssh._tcp.local".to_owned()),
+                },
+                MdnsRecord {
+                    name: SERVICES_ENUM_LOCAL.to_owned(),
+                    rtype: QType::Ptr.to_u16(),
+                    class: CLASS_IN,
+                    cache_flush: false,
+                    ttl: 120,
+                    rdata: MdnsRData::Ptr("_printer._tcp.local".to_owned()),
+                },
+                MdnsRecord {
+                    name: "v6host._ssh._tcp.local".to_owned(),
+                    rtype: QType::Srv.to_u16(),
+                    class: CLASS_IN,
+                    cache_flush: true,
+                    ttl: 120,
+                    rdata: MdnsRData::Srv {
+                        priority: 0,
+                        weight: 0,
+                        port: 22,
+                        target: "v6host.local".to_owned(),
+                    },
+                },
+                MdnsRecord {
+                    name: "v6host.local".to_owned(),
+                    rtype: QType::Aaaa.to_u16(),
+                    class: CLASS_IN,
+                    cache_flush: true,
+                    ttl: 120,
+                    rdata: MdnsRData::Aaaa(local_v6),
+                },
+            ],
+            additionals: Vec::new(),
+        };
+        let filtered = filter_and_rewrite_response(
+            &pkt,
+            &["_ssh._tcp".to_owned()],
+            &[IpAddr::V6(local_v6)],
+            "node9",
+            overlay_v6,
+            None,
+        );
+        assert!(filtered.iter().any(|r| r.name == SERVICES_ENUM_LOCAL
+            && r.rdata == MdnsRData::Ptr("_ssh._tcp.local".to_owned())));
+        assert!(!filtered
+            .iter()
+            .any(|r| r.rdata == MdnsRData::Ptr("_printer._tcp.local".to_owned())));
+        assert!(filtered.iter().any(|r| matches!(
+            &r.rdata,
+            MdnsRData::Srv { target, .. } if target == "node9.local"
+        )));
+        assert!(filtered
+            .iter()
+            .any(|r| r.name == "node9.local" && r.rdata == MdnsRData::Aaaa(overlay_v6)));
+
+        // split_response_packets: exact 1232-byte single RR, exact 1232-byte two-RR batch,
+        // 3 small records stay in 1 packet, and >65535 RDATA counted as dropped.
+        let make_txt_of_wire_len = |target_rr_len: usize| -> MdnsRecord {
+            // name "a.local" = 9 bytes + 10 bytes RR header = 19 bytes overhead.
+            // 1 chunk of N bytes (N <= 255) adds N+1 bytes; multiple chunks of 255 add 256 each.
+            let mut rem = target_rr_len - 19;
+            let mut chunks = Vec::new();
+            while rem > 256 {
+                chunks.push(vec![b'x'; 255]);
+                rem -= 256;
+            }
+            chunks.push(vec![b'x'; rem - 1]);
+            MdnsRecord {
+                name: "a.local".to_owned(),
+                rtype: QType::Txt.to_u16(),
+                class: CLASS_IN,
+                cache_flush: true,
+                ttl: 60,
+                rdata: MdnsRData::Txt(chunks),
+            }
+        };
+        // Single RR of exact length 1232 - 12 = 1220 -> fits in 1 packet of exact length 1232.
+        let exact_one = make_txt_of_wire_len(MDNS_MAX_MESH_PAYLOAD - DNS_HEADER_LEN);
+        let (pkts, dropped) = split_response_packets(&[exact_one]);
+        assert_eq!(dropped, 0);
+        assert_eq!(pkts.len(), 1);
+        assert_eq!(pkts[0].len(), MDNS_MAX_MESH_PAYLOAD);
+
+        // Two RRs summing to exact 1220 bytes -> fit in 1 packet of exact length 1232.
+        let half_a = make_txt_of_wire_len(610);
+        let half_b = make_txt_of_wire_len(610);
+        let (pkts2, dropped2) = split_response_packets(&[half_a, half_b]);
+        assert_eq!(dropped2, 0);
+        assert_eq!(pkts2.len(), 1);
+        assert_eq!(pkts2[0].len(), MDNS_MAX_MESH_PAYLOAD);
+
+        // Three small RRs stay in 1 packet.
+        let small = make_txt_of_wire_len(40);
+        let (pkts3, dropped3) = split_response_packets(&[small.clone(), small.clone(), small]);
+        assert_eq!(dropped3, 0);
+        assert_eq!(pkts3.len(), 1);
+
+        // Two unencodable RRs (RDATA > 65535 B) increment oversized_dropped to 2.
+        let huge = MdnsRecord {
+            name: "a.local".to_owned(),
+            rtype: QType::Txt.to_u16(),
+            class: CLASS_IN,
+            cache_flush: true,
+            ttl: 60,
+            rdata: MdnsRData::Txt(vec![vec![b'a'; 255]; 260]),
+        };
+        let (pkts_huge, dropped_huge) = split_response_packets(&[huge.clone(), huge]);
+        assert!(pkts_huge.is_empty());
+        assert_eq!(dropped_huge, 2);
+
+        // synthesize_local_name_response: CLASS_ANY, invalid class, empty/dotted device, A-only & AAAA-only.
+        let names = sample_names();
+        let make_local_q = |name: &str, qtype: QType, qclass: u16| MdnsPacket {
+            id: 1,
+            is_response: false,
+            questions: vec![MdnsQuestion {
+                name: name.to_owned(),
+                qtype: qtype.to_u16(),
+                qclass,
+                qu: false,
+            }],
+            answers: Vec::new(),
+            additionals: Vec::new(),
+        };
+        assert!(synthesize_local_name_response(
+            &make_local_q("desktop.local", QType::A, CLASS_ANY),
+            &names,
+            false
+        )
+        .is_some());
+        assert!(synthesize_local_name_response(
+            &make_local_q("desktop.local", QType::A, 3),
+            &names,
+            false
+        )
+        .is_none());
+        assert!(synthesize_local_name_response(
+            &make_local_q(".local", QType::A, CLASS_IN),
+            &names,
+            false
+        )
+        .is_none());
+        assert!(synthesize_local_name_response(
+            &make_local_q("sub.desktop.local", QType::A, CLASS_IN),
+            &names,
+            false
+        )
+        .is_none());
+
+        let a_only = parse_mdns_packet(
+            &synthesize_local_name_response(
+                &make_local_q("desktop.local", QType::A, CLASS_IN),
+                &names,
+                false,
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(a_only.answers.len(), 1);
+        assert!(matches!(a_only.answers[0].rdata, MdnsRData::A(_)));
+
+        let aaaa_only = parse_mdns_packet(
+            &synthesize_local_name_response(
+                &make_local_q("desktop.local", QType::Aaaa, CLASS_IN),
+                &names,
+                false,
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(aaaa_only.answers.len(), 1);
+        assert!(matches!(aaaa_only.answers[0].rdata, MdnsRData::Aaaa(_)));
+    }
+
+    #[test]
+    fn catalog_boundaries_helpers_and_unicast_sd_branches() {
+        // CatalogQuotaError Display formatting.
+        let p: NodeId = [1; 16];
+        assert!(CatalogQuotaError::TooManyInstances { peer: p, limit: 16 }
+            .to_string()
+            .contains("16"));
+        assert!(CatalogQuotaError::TxtTooLarge {
+            len: 600,
+            limit: 512
+        }
+        .to_string()
+        .contains("600"));
+        assert!(CatalogQuotaError::CatalogBytesExceeded {
+            peer: p,
+            bytes: 5000,
+            limit: 4096,
+        }
+        .to_string()
+        .contains("4096"));
+
+        // Exact TXT limit (512 wire bytes = 2 chunks of 255), exact 16 instances, and TTL=0 selective removal.
+        let mut cat = PeerServiceCatalog::new();
+        let exact_txt = MdnsRecord {
+            name: "i0._ssh._tcp.local".to_owned(),
+            rtype: QType::Txt.to_u16(),
+            class: CLASS_IN,
+            cache_flush: true,
+            ttl: 60,
+            rdata: MdnsRData::Txt(vec![vec![b'a'; 255], vec![b'b'; 255]]),
+        };
+        assert_eq!(cat.ingest_peer_records(p, &[exact_txt]).unwrap(), 1);
+
+        let mut sixteen = Vec::new();
+        for i in 0..16 {
+            sixteen.push(MdnsRecord {
+                name: "_ssh._tcp.local".to_owned(),
+                rtype: QType::Ptr.to_u16(),
+                class: CLASS_IN,
+                cache_flush: false,
+                ttl: 60,
+                rdata: MdnsRData::Ptr(format!("i{i}._ssh._tcp.local")),
+            });
+        }
+        assert_eq!(cat.ingest_peer_records(p, &sixteen).unwrap(), 16);
+
+        // Goodbye removes only the matching record, keeping the other 15.
+        let mut bye = sixteen[1].clone();
+        bye.ttl = 0;
+        cat.ingest_peer_records(p, &[bye]).unwrap();
+        assert_eq!(cat.list_services().len(), 15);
+
+        // Exact 4096 catalog bytes succeeds.
+        let p_exact: NodeId = [2; 16];
+        // Build 8 TXT records of exact 512 encoded RR bytes each (8 * 512 = 4096).
+        // Name "x0._a._tcp.local" = 18 bytes + 10 RR header = 28 bytes; 512 - 28 = 484 TXT wire bytes
+        // = 256 (chunk 255) + 228 (chunk 227).
+        let exact_4096: Vec<MdnsRecord> = (0..8)
+            .map(|i| MdnsRecord {
+                name: format!("x{i}._a._tcp.local"),
+                rtype: QType::Txt.to_u16(),
+                class: CLASS_IN,
+                cache_flush: true,
+                ttl: 60,
+                rdata: MdnsRData::Txt(vec![vec![b'a'; 255], vec![b'b'; 227]]),
+            })
+            .collect();
+        assert_eq!(
+            estimate_catalog_bytes(&exact_4096),
+            MDNS_MAX_CATALOG_BYTES_PER_PEER
+        );
+        assert_eq!(cat.ingest_peer_records(p_exact, &exact_4096).unwrap(), 8);
+
+        // peer_srv_targets & evict_all (excluding NSEC).
+        let p3: NodeId = [3; 16];
+        let p4: NodeId = [4; 16];
+        cat.ingest_peer_records(
+            p3,
+            &[
+                MdnsRecord {
+                    name: "s1._ssh._tcp.local".to_owned(),
+                    rtype: QType::Srv.to_u16(),
+                    class: CLASS_IN,
+                    cache_flush: true,
+                    ttl: 60,
+                    rdata: MdnsRData::Srv {
+                        priority: 0,
+                        weight: 0,
+                        port: 22,
+                        target: "BoxA.local.".to_owned(),
+                    },
+                },
+                MdnsRecord {
+                    name: "s1._ssh._tcp.local".to_owned(),
+                    rtype: QType::Txt.to_u16(),
+                    class: CLASS_IN,
+                    cache_flush: true,
+                    ttl: 60,
+                    rdata: MdnsRData::Txt(vec![b"k=v".to_vec()]),
+                },
+                MdnsRecord {
+                    name: "_services._dns-sd._udp.local".to_owned(),
+                    rtype: QType::Ptr.to_u16(),
+                    class: CLASS_IN,
+                    cache_flush: false,
+                    ttl: 60,
+                    rdata: MdnsRData::Ptr("_ipp._tcp.local".to_owned()),
+                },
+                MdnsRecord {
+                    name: "boxa.local".to_owned(),
+                    rtype: MDNS_TYPE_NSEC,
+                    class: CLASS_IN,
+                    cache_flush: true,
+                    ttl: 60,
+                    rdata: MdnsRData::Nsec {
+                        next_domain: "boxa.local".to_owned(),
+                        types: vec![28],
+                    },
+                },
+            ],
+        )
+        .unwrap();
+        cat.ingest_peer_records(
+            p4,
+            &[
+                MdnsRecord {
+                    name: "_http._tcp.local".to_owned(),
+                    rtype: QType::Ptr.to_u16(),
+                    class: CLASS_IN,
+                    cache_flush: false,
+                    ttl: 60,
+                    rdata: MdnsRData::Ptr("ptr-only._http._tcp.local".to_owned()),
+                },
+                MdnsRecord {
+                    name: "web._http._tcp.local".to_owned(),
+                    rtype: QType::Srv.to_u16(),
+                    class: CLASS_IN,
+                    cache_flush: true,
+                    ttl: 60,
+                    rdata: MdnsRData::Srv {
+                        priority: 0,
+                        weight: 0,
+                        port: 80,
+                        target: "web.local".to_owned(),
+                    },
+                },
+                MdnsRecord {
+                    name: "web.local".to_owned(),
+                    rtype: QType::A.to_u16(),
+                    class: CLASS_IN,
+                    cache_flush: true,
+                    ttl: 60,
+                    rdata: MdnsRData::A(Ipv4Addr::new(10, 0, 0, 2)),
+                },
+                MdnsRecord {
+                    name: "web.local".to_owned(),
+                    rtype: QType::Aaaa.to_u16(),
+                    class: CLASS_IN,
+                    cache_flush: true,
+                    ttl: 60,
+                    rdata: MdnsRData::Aaaa(Ipv6Addr::new(0xfd00, 0, 0, 0, 0, 0, 0, 2)),
+                },
+            ],
+        )
+        .unwrap();
+
+        assert_eq!(cat.peer_srv_targets(&p3), vec!["boxa.local".to_owned()]);
+        assert!(cat.peer_srv_targets(&[9; 16]).is_empty());
+
+        // Service enumeration includes enum-only _ipp._tcp alongside _ssh._tcp and _http._tcp.
+        let enum_rrs = cat
+            .resolve_unicast_sd(
+                "_services._dns-sd._udp.yip.internal",
+                QType::Ptr.to_u16(),
+                "yip.internal",
+            )
+            .unwrap();
+        assert!(enum_rrs
+            .iter()
+            .any(|r| r.rdata == RData::Ptr("_ipp._tcp.yip.internal.".to_owned())));
+        assert!(enum_rrs
+            .iter()
+            .any(|r| r.rdata == RData::Ptr("_http._tcp.yip.internal.".to_owned())));
+
+        // Service PTR query for _http._tcp returns BOTH ptr-only and web (SRV-only),
+        // and NOT _ssh._tcp; non-PTR/non-ANY query returns NODATA (Some(vec![])).
+        let http_ptrs = cat
+            .resolve_unicast_sd(
+                "_http._tcp.yip.internal",
+                QType::Ptr.to_u16(),
+                "yip.internal",
+            )
+            .unwrap();
+        assert_eq!(http_ptrs.len(), 2);
+        assert!(http_ptrs
+            .iter()
+            .any(|r| r.rdata == RData::Ptr("ptr-only._http._tcp.yip.internal.".to_owned())));
+        assert!(http_ptrs
+            .iter()
+            .any(|r| r.rdata == RData::Ptr("web._http._tcp.yip.internal.".to_owned())));
+        let http_nodata = cat
+            .resolve_unicast_sd("_http._tcp.yip.internal", QType::A.to_u16(), "yip.internal")
+            .unwrap();
+        assert!(http_nodata.is_empty());
+
+        // Instance TXT, SRV, and ANY queries.
+        let txt_rrs = cat
+            .resolve_unicast_sd(
+                "s1._ssh._tcp.yip.internal",
+                QType::Txt.to_u16(),
+                "yip.internal",
+            )
+            .unwrap();
+        assert_eq!(txt_rrs.len(), 1);
+        assert_eq!(txt_rrs[0].rdata, RData::Txt(vec![b"k=v".to_vec()]));
+
+        let srv_rrs = cat
+            .resolve_unicast_sd(
+                "s1._ssh._tcp.yip.internal",
+                QType::Srv.to_u16(),
+                "yip.internal",
+            )
+            .unwrap();
+        assert_eq!(srv_rrs.len(), 1);
+        assert!(matches!(srv_rrs[0].rdata, RData::Srv { .. }));
+
+        let any_inst = cat
+            .resolve_unicast_sd(
+                "s1._ssh._tcp.yip.internal",
+                QType::Any.to_u16(),
+                "yip.internal",
+            )
+            .unwrap();
+        assert_eq!(any_inst.len(), 2);
+
+        // Host A, AAAA, and ANY queries.
+        let any_host = cat
+            .resolve_unicast_sd("web.yip.internal", QType::Any.to_u16(), "yip.internal")
+            .unwrap();
+        assert_eq!(any_host.len(), 2);
+
+        // evict_all returns all non-NSEC records with ttl=0, cache_flush=false, and empties catalog.
+        let all_byes = cat.evict_all();
+        assert!(!all_byes.is_empty());
+        assert!(all_byes.iter().all(|r| r.ttl == 0 && !r.cache_flush));
+        assert!(!all_byes
+            .iter()
+            .any(|r| matches!(r.rdata, MdnsRData::Nsec { .. })));
+        assert!(cat.list_services().is_empty());
+
+        // Helper unit checks: split_instance_and_service, records_match_for_suppression,
+        // txt_wire_len, estimate_catalog_bytes overflow, canonical_record_bytes.
+        assert_eq!(
+            split_instance_and_service("myhost._ssh._tcp.local"),
+            Some(("myhost".to_owned(), "_ssh._tcp".to_owned()))
+        );
+        assert_eq!(split_instance_and_service("_ssh._tcp.local"), None);
+
+        let mk = |name: &str, class: u16, ttl: u32, rdata: MdnsRData| MdnsRecord {
+            name: name.to_owned(),
+            rtype: rdata.rtype(),
+            class,
+            cache_flush: false,
+            ttl,
+            rdata,
+        };
+        let ptr1 = mk(
+            "_ssh._tcp.local",
+            CLASS_IN,
+            60,
+            MdnsRData::Ptr("A._ssh._tcp.local".to_owned()),
+        );
+        let ptr2 = mk(
+            "_ssh._tcp.local",
+            CLASS_IN,
+            60,
+            MdnsRData::Ptr("a._ssh._tcp.local".to_owned()),
+        );
+        let ptr_diff_class = mk(
+            "_ssh._tcp.local",
+            3,
+            60,
+            MdnsRData::Ptr("a._ssh._tcp.local".to_owned()),
+        );
+        assert!(records_match_for_suppression(&ptr1, &ptr2));
+        assert!(!records_match_for_suppression(&ptr1, &ptr_diff_class));
+
+        let txt1 = mk(
+            "a._ssh._tcp.local",
+            CLASS_IN,
+            60,
+            MdnsRData::Txt(vec![b"x=1".to_vec()]),
+        );
+        let txt2 = mk(
+            "a._ssh._tcp.local",
+            CLASS_IN,
+            60,
+            MdnsRData::Txt(vec![b"x=2".to_vec()]),
+        );
+        assert!(records_match_for_suppression(&txt1, &txt1));
+        assert!(!records_match_for_suppression(&txt1, &txt2));
+
+        let srv_base = mk(
+            "a._ssh._tcp.local",
+            CLASS_IN,
+            60,
+            MdnsRData::Srv {
+                priority: 1,
+                weight: 2,
+                port: 3,
+                target: "h.local".to_owned(),
+            },
+        );
+        assert!(records_match_for_suppression(&srv_base, &srv_base));
+        assert!(!records_match_for_suppression(
+            &srv_base,
+            &mk(
+                "a._ssh._tcp.local",
+                CLASS_IN,
+                60,
+                MdnsRData::Srv {
+                    priority: 9,
+                    weight: 2,
+                    port: 3,
+                    target: "h.local".to_owned()
+                }
+            )
+        ));
+        assert!(!records_match_for_suppression(
+            &srv_base,
+            &mk(
+                "a._ssh._tcp.local",
+                CLASS_IN,
+                60,
+                MdnsRData::Srv {
+                    priority: 1,
+                    weight: 9,
+                    port: 3,
+                    target: "h.local".to_owned()
+                }
+            )
+        ));
+        assert!(!records_match_for_suppression(
+            &srv_base,
+            &mk(
+                "a._ssh._tcp.local",
+                CLASS_IN,
+                60,
+                MdnsRData::Srv {
+                    priority: 1,
+                    weight: 2,
+                    port: 9,
+                    target: "h.local".to_owned()
+                }
+            )
+        ));
+        assert!(!records_match_for_suppression(
+            &srv_base,
+            &mk(
+                "a._ssh._tcp.local",
+                CLASS_IN,
+                60,
+                MdnsRData::Srv {
+                    priority: 1,
+                    weight: 2,
+                    port: 3,
+                    target: "other.local".to_owned()
+                }
+            )
+        ));
+
+        let nsec1 = mk(
+            "h.local",
+            CLASS_IN,
+            60,
+            MdnsRData::Nsec {
+                next_domain: "H.local".to_owned(),
+                types: vec![28, 1],
+            },
+        );
+        let nsec2 = mk(
+            "h.local",
+            CLASS_IN,
+            60,
+            MdnsRData::Nsec {
+                next_domain: "h.local".to_owned(),
+                types: vec![1, 28],
+            },
+        );
+        let nsec_diff_next = mk(
+            "h.local",
+            CLASS_IN,
+            60,
+            MdnsRData::Nsec {
+                next_domain: "z.local".to_owned(),
+                types: vec![1, 28],
+            },
+        );
+        let nsec_diff_types = mk(
+            "h.local",
+            CLASS_IN,
+            60,
+            MdnsRData::Nsec {
+                next_domain: "h.local".to_owned(),
+                types: vec![1],
+            },
+        );
+        assert!(records_match_for_suppression(&nsec1, &nsec2));
+        assert!(!records_match_for_suppression(&nsec1, &nsec_diff_next));
+        assert!(!records_match_for_suppression(&nsec1, &nsec_diff_types));
+
+        assert_eq!(txt_wire_len(&[]), 1);
+        assert_eq!(txt_wire_len(&[vec![]]), 1);
+        assert_eq!(txt_wire_len(&[vec![b'a'; 10]]), 11);
+        assert_eq!(txt_wire_len(&[vec![b'a'; 300]]), 302);
+
+        let unencodable = mk(
+            "a.local",
+            CLASS_IN,
+            60,
+            MdnsRData::Txt(vec![vec![b'a'; 255]; 260]),
+        );
+        assert_eq!(
+            estimate_catalog_bytes(&[unencodable]),
+            usize::from(u16::MAX) + 1
+        );
+
+        let live_rec = mk("a.local", CLASS_IN, 60, MdnsRData::A(Ipv4Addr::LOCALHOST));
+        let flush_rec = mk(
+            "a.local",
+            CLASS_IN | MDNS_CACHE_FLUSH_BIT,
+            60,
+            MdnsRData::A(Ipv4Addr::LOCALHOST),
+        );
+        let bye_rec = mk("a.local", CLASS_IN, 0, MdnsRData::A(Ipv4Addr::LOCALHOST));
+        assert_eq!(
+            canonical_record_bytes(&live_rec),
+            canonical_record_bytes(&flush_rec)
+        );
+        let live_bytes = canonical_record_bytes(&live_rec);
+        let bye_bytes = canonical_record_bytes(&bye_rec);
+        // Header in canonical_record_bytes: 2 (len) + 7 ("a.local") + 2 (rtype) + 2 (class) = 13 -> byte 13 is ttl==0 flag.
+        assert_eq!(live_bytes[13], 0);
+        assert_eq!(bye_bytes[13], 1);
     }
 
     proptest! {

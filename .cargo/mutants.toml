@@ -418,6 +418,29 @@ exclude_re = [
     #     When `stripped == 0`, `fetch_add(0)` and `record_dns_loop_prevented(0)` are no-ops
     #     and `SplitDnsTable::build(&local_rules, &ctrl_rules)` rebuilds the identical table.
     "bin/yipd/src/dns/mod\\.rs:.*replace > with >= in sanitize_snapshot",
+    # 58. crates/yip-dns/src/mdns.rs proven equivalent / infinite-loop mutants (#383):
+    #     - Disjoint-bitmask `|` vs `^` (same as #4, #34, #38, #55):
+    #       encode_mdns_packet (bit 15 vs 0..14), encode_mdns_rr (bit 15 vs 0..14),
+    #       parse_mdns_name (bits 8..13 vs 0..7), parse_nsec_type_bitmaps (bits 8..15 vs 0..7).
+    #     - sha256 Ch/Maj Boolean identities: `(e & f) ^ ((!e) & g) == (e & f) | ((!e) & g)`
+    #       and `(a & b) ^ (a & c) ^ (b & c) == (a & b) | (a & c) | (b & c)`.
+    #     - split_response_packets: `rr_len > MDNS_MAX_SINGLE_RR (9000)` is strictly subsumed
+    #       by `DNS_HEADER_LEN + rr_len > MDNS_MAX_MESH_PAYLOAD (1232)`.
+    #     - synthesize_local_name_response: `NameTable` only stores non-empty single-label
+    #       RFC 1123 hostnames, so `names.by_name` returns None for empty or dotted names.
+    #     - parse_mdns_rr SRV `rdlength < 6` -> `<= 6`: any 6-byte SRV has no target name
+    #       and fails `parse_mdns_name` / `next != rdata_end` identically.
+    #     - parse_nsec_type_bitmaps `data.len() < 2` -> `<= 2`: any 2-byte block fails the
+    #       following `bitmap_len == 0 || data.len() < 2 + bitmap_len` check identically.
+    #     - parse_txt_rdata `pos += 1` -> `pos *= 1`: infinite loop when `pos == 0` and
+    #       first TXT chunk is empty (len == 0).
+    "crates/yip-dns/src/mdns\\.rs:.*replace \\| with \\^ in (encode_mdns_packet|encode_mdns_rr|parse_mdns_name|parse_nsec_type_bitmaps)",
+    "crates/yip-dns/src/mdns\\.rs:(1711|1718):.*replace \\^ with \\| in sha256",
+    "crates/yip-dns/src/mdns\\.rs:578:.*replace > with (==|>=) in split_response_packets",
+    "crates/yip-dns/src/mdns\\.rs:.*replace \\|\\| with && in synthesize_local_name_response",
+    "crates/yip-dns/src/mdns\\.rs:.*replace < with <= in parse_mdns_rr",
+    "crates/yip-dns/src/mdns\\.rs:.*replace < with <= in parse_nsec_type_bitmaps",
+    "crates/yip-dns/src/mdns\\.rs:.*replace \\+= with \\*= in parse_txt_rdata",
 ]
 
 skip_calls = ["reserve"]
