@@ -52,3 +52,10 @@ path = "fuzz_targets/fuzz_fec_reassemble.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "fuzz_rlnc_window"
+path = "fuzz_targets/fuzz_rlnc_window.rs"
+test = false
+doc = false
+bench = false

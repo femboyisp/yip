@@ -15,6 +15,9 @@ pub mod rs_simd_kani;
 pub mod rlnc;
 pub use rlnc::{RlncDecoder, RlncEncoder};
 
+pub mod rlnc_window;
+pub use rlnc_window::{RepairHeader, WindowDecoder, CODEC_RLNC_V1};
+
 pub mod classify;
 pub use classify::{is_pure_tcp_ack, is_tcp_handshake, Classifier, FlowKey, PolicyRule};
 
@@ -38,8 +41,8 @@ pub use pmtu::{
 
 pub mod fec;
 pub use fec::{
-    hash_key, shard_for_fec_symbol, FecEncoder, FecReassembler, FecScratchArena, ObjState,
-    ObjectTable, Symbol,
+    codec_of, hash_key, shard_for_fec_symbol, FecCodec, FecEncoder, FecReassembler,
+    FecScratchArena, ObjState, ObjectTable, Symbol,
 };
 
 pub mod gf256;
@@ -174,6 +177,12 @@ pub struct Transport {
     copy_encoder: FecEncoder,
     /// Copies built by [`Self::copy_symbol`], for [`Self::total_symbols_tx`].
     copies_built: u64,
+    /// The codec this session codes copies with (#570).
+    fec_codec: FecCodec,
+    /// RLNC repairs sent in place of copies, for [`Self::total_symbols_tx`].
+    rlnc_repairs_built: u64,
+    /// Receiver side of RLNC: repairs waiting for the members they lack.
+    rlnc_rx: rlnc_window::WindowDecoder,
 }
 
 /// Measured loss, averaged, above which a young TCP connection's packets get
@@ -208,7 +217,45 @@ impl Transport {
             // Grown on first use: most transports never build a copy.
             copy_encoder: FecEncoder::with_arena_capacity(0, 0),
             copies_built: 0,
+            fec_codec: FecCodec::Rs,
+            rlnc_repairs_built: 0,
+            rlnc_rx: rlnc_window::WindowDecoder::new(),
         }
+    }
+
+    /// Code the copies of one-symbol objects with `codec` from now on. The
+    /// caller picks it per peer: [`FecCodec::Rlnc`] only when both sides
+    /// support it.
+    pub fn set_fec_codec(&mut self, codec: FecCodec) {
+        self.fec_codec = codec;
+    }
+
+    /// The codec copies are coded with.
+    #[must_use]
+    pub fn fec_codec(&self) -> FecCodec {
+        self.fec_codec
+    }
+
+    /// Count one RLNC repair sent in place of a copy.
+    pub fn note_rlnc_repair(&mut self) {
+        self.rlnc_repairs_built = self.rlnc_repairs_built.saturating_add(1);
+    }
+
+    /// RLNC repairs sent since this transport started.
+    #[must_use]
+    pub fn rlnc_repairs_built(&self) -> u64 {
+        self.rlnc_repairs_built
+    }
+
+    /// The RLNC repair decoder.
+    pub fn rlnc_decoder_mut(&mut self) -> &mut rlnc_window::WindowDecoder {
+        &mut self.rlnc_rx
+    }
+
+    /// The RLNC repair decoder, read only.
+    #[must_use]
+    pub fn rlnc_decoder(&self) -> &rlnc_window::WindowDecoder {
+        &self.rlnc_rx
     }
 
     /// Fresh per-class controllers, indexed by [`class_index`].
@@ -616,6 +663,7 @@ impl Transport {
         self.repair_symbols_planned = old.repair_symbols_planned;
         self.retransmit_symbols = old.retransmit_symbols;
         self.copies_built = old.copies_built;
+        self.rlnc_repairs_built = old.rlnc_repairs_built;
     }
 
     /// Current repair ratio for the `Bulk` class controller.
@@ -665,6 +713,7 @@ impl Transport {
         self.encoder
             .symbols_encoded()
             .saturating_add(self.copies_built)
+            .saturating_add(self.rlnc_repairs_built)
     }
 
     /// Total number of objects reconstructed via repair/parity shards across all classes.
@@ -673,7 +722,8 @@ impl Transport {
             .iter()
             .flatten()
             .map(|r| r.recovered_count())
-            .sum()
+            .sum::<u64>()
+            .saturating_add(self.rlnc_rx.recovered_total())
     }
 
     /// Total number of objects dropped due to expiration or capacity eviction before decoding.

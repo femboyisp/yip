@@ -28,6 +28,7 @@ jobs:
         fuzz_membership_decode
         fuzz_proto_decode
         fuzz_fec_reassemble
+        fuzz_rlnc_window
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@nightly

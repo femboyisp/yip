@@ -249,7 +249,7 @@ Killing `yip-ctrl` leaves all existing tunnels and routes running undisturbed; w
 ## Comprehensive 6-Pillar Feature Showcase
 
 ### 1. Galois Field Proactive FEC
-- **Systematic Cauchy RS + RLNC Streaming**: In-flight erasure coding over $GF(2^8)$ pairs Cauchy Reed-Solomon block codes with Random Linear Network Coding streaming fountain codes.
+- **Systematic Cauchy RS, Optional Sliding-Window RLNC**: In-flight erasure coding over $GF(2^8)$ with Cauchy Reed-Solomon block codes within each object. With `fec_codec=rlnc` on both peers (experimental, off by default), the copies of one-packet objects become sliding-window Random Linear Network Coding repairs over up to 16 recent packets.
 - **Poly-Vector SIMD Acceleration**: Hardware-accelerated matrix multiplication across AVX-512BW, Intel GFNI, AVX2, SSSE3, ARM NEON, and WebAssembly SIMD128.
 - **Adaptive Repair Scaling**: Real-time sliding window telemetry dynamically adjusts repair symbol overhead based on observed channel loss, eliminating goodput waste on clean links.
 - **Zero-Allocation Hot-Path Reassembly**: Pre-allocated contiguous object buffers and in-place Cauchy RS repair (`reconstruct_missing_sources`) deliver clean packets in **117 ns** with zero heap allocations.

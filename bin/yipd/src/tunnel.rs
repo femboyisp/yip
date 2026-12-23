@@ -216,6 +216,8 @@ pub(crate) fn secondary_relay(
 ///
 /// Only returns on a fatal I/O error.
 pub fn run(mut config: Config) -> io::Result<()> {
+    // Every session from here on offers RLNC to its peer, or does not (#570).
+    crate::dataplane::set_rlnc_offered(config.fec_codec == yip_transport::FecCodec::Rlnc);
     // Regime B single-peer multi-core throughput scaling & AF_XDP kernel bypass:
     // When shards > 1 or AF_XDP kernel bypass is enabled on raw UDP (without TLS/REALITY relay-dial),
     // delegate to the sharded event loop which provides symmetric flow pinning (guaranteeing zero TCP
