@@ -15,8 +15,12 @@ on:
 permissions:
   contents: read
 
+# A newer push to a PR cancels the older run. Every other run gets its own
+# group: per commit for pushes and schedules, per run for manual dispatches.
+# With cancel-in-progress off, a run sharing a group would still cancel a
+# *pending* one, so a merge or a nightly run could drop another commit's run.
 concurrency:
-  group: integration-${{ github.ref }}
+  group: integration-${{ github.event_name }}-${{ github.ref }}-${{ github.event_name == 'pull_request' && 'pr' || github.event_name == 'workflow_dispatch' && github.run_id || github.sha }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 # `bash` (unlike the default shell) sets pipefail. Without it, `test | tee log`
