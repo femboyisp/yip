@@ -77,6 +77,9 @@ fn a_controller_peer_gets_its_lease_as_a_host_route() {
 #[test]
 fn a_default_route_or_one_over_this_node_is_not_installed() {
     let mut pm = plain_pm();
+    // The exit-route rules themselves, on every system: the BSDs refuse
+    // exits after them (`the_bsds_refuse_exit_routes_and_say_so_in_status`).
+    pm.set_refuse_exits(false);
     let b = generate_keypair().public;
     pm.apply_netmap_delta(&delta(
         true,
@@ -707,6 +710,9 @@ fn a_vetted_delta_never_touches_a_static_peer_and_follows_endpoint_moves() {
 #[test]
 fn an_exit_route_pins_the_controller_once_it_is_resolved() {
     let mut pm = plain_pm();
+    // The exit-route rules themselves, on every system: the BSDs refuse
+    // exits after them (`the_bsds_refuse_exit_routes_and_say_so_in_status`).
+    pm.set_refuse_exits(false);
     pm.set_ctrl_allow_exit(true);
     let b = generate_keypair().public;
     pm.apply_netmap_delta(&delta(
@@ -747,6 +753,9 @@ fn an_exit_route_pins_the_controller_once_it_is_resolved() {
 #[test]
 fn a_roaming_exit_peer_is_re_pinned_at_its_new_address() {
     let mut pm = plain_pm();
+    // The exit-route rules themselves, on every system: the BSDs refuse
+    // exits after them (`the_bsds_refuse_exit_routes_and_say_so_in_status`).
+    pm.set_refuse_exits(false);
     pm.set_ctrl_allow_exit(true);
     pm.set_ctrl_sync(Some(offline_client(None)));
     let b = generate_keypair().public;

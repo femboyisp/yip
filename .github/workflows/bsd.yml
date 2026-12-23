@@ -59,8 +59,17 @@ jobs:
             cargo build -p yipd --locked
             # Every check runs even when one before it fails (the tunnel
             # smoke test above all); the job fails if any did.
+            # A hung test fails the step within 40 minutes, not at the
+            # job timeout (libtest names a test running over 60 s).
+            limited() {
+              "$@" & pid=$!
+              ( sleep 2400; echo "::error::still running after 40 min, stopped: $*"; pkill -P "$pid"; kill "$pid" ) & dog=$!
+              wait "$pid"; st=$?
+              kill "$dog" 2>/dev/null
+              return $st
+            }
             rc=0
-            cargo test --workspace --locked --no-fail-fast || {
+            limited cargo test --workspace --locked --no-fail-fast || {
               netstat -Q | grep -E 'Name|ip ' || true
               netstat -s -p udp | grep -iE 'full socket|dropped' || true
               echo "::error::cargo test failed"; rc=1
@@ -107,8 +116,17 @@ jobs:
             cargo build --workspace --all-targets --locked
             # The smoke test runs even when the tests fail; the job fails if
             # either did.
+            # A hung test fails the step within 40 minutes, not at the
+            # job timeout (libtest names a test running over 60 s).
+            limited() {
+              "$@" & pid=$!
+              ( sleep 2400; echo "::error::still running after 40 min, stopped: $*"; pkill -P "$pid"; kill "$pid" ) & dog=$!
+              wait "$pid"; st=$?
+              kill "$dog" 2>/dev/null
+              return $st
+            }
             rc=0
-            cargo test --workspace --locked --no-fail-fast || { echo "::error::cargo test failed"; rc=1; }
+            limited cargo test --workspace --locked --no-fail-fast || { echo "::error::cargo test failed"; rc=1; }
             sh scripts/bsd-smoke.sh target/debug/yipd || { echo "::error::smoke test failed"; rc=1; }
             exit $rc
     env:

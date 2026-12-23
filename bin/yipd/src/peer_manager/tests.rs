@@ -91,8 +91,8 @@ fn data_symbol_size_defaults_to_1200_and_is_settable() {
     assert_eq!(pm.data_symbol_size, 1350);
 }
 
-/// The `conn_tag` of a peer's Established session, or `None` if it is not
-/// (yet) Established. Used by the handshake state-machine tests below.
+// The `conn_tag` of a peer's Established session, or `None` if it is not
+// (yet) Established. Used by the handshake state-machine tests below.
 
 #[test]
 fn stale_replayed_init_is_rejected_and_endpoint_unchanged() {
