@@ -48,7 +48,14 @@ pub fn discover_local_interfaces(
         let host_ips = yip_io::local_interface_addrs().unwrap_or_default();
         return (Vec::new(), host_ips);
     };
+    select_local_interfaces(ifaces, configured, exclude_dev)
+}
 
+fn select_local_interfaces(
+    ifaces: Vec<yip_io::LocalInterfaceInfo>,
+    configured: &[String],
+    exclude_dev: Option<&str>,
+) -> (Vec<LocalInterface>, Vec<IpAddr>) {
     let mut host_ips = Vec::new();
     let mut selected = Vec::new();
 
@@ -406,5 +413,64 @@ mod tests {
             "::ffff:8.8.8.8".parse().unwrap(),
             &ifaces
         ));
+    }
+
+    #[test]
+    fn discover_and_select_local_interfaces_filters_flags_excludes_and_dedups_ips() {
+        // Real host enumeration must at least return loopback IP in host_ips.
+        let (_, host_ips) = discover_local_interfaces(&[], Some("yip0"));
+        assert!(host_ips.contains(&IpAddr::V4(Ipv4Addr::LOCALHOST)));
+
+        let mk = |name: &str, up: bool, lo: bool, p2p: bool, mc: bool, addrs: Vec<IpAddr>| {
+            yip_io::LocalInterfaceInfo {
+                name: name.to_owned(),
+                index: 1,
+                is_up: up,
+                is_loopback: lo,
+                is_point_to_point: p2p,
+                supports_multicast: mc,
+                ipv4: None,
+                ipv6_link_local: None,
+                all_addrs: addrs,
+            }
+        };
+        let ip1 = IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1));
+        let ip2 = IpAddr::V4(Ipv4Addr::new(10, 0, 0, 2));
+        let synthetic = vec![
+            mk("eth0", true, false, false, true, vec![ip1, ip1]),
+            mk("down0", false, false, false, true, vec![ip2]),
+            mk(
+                "lo",
+                true,
+                true,
+                false,
+                true,
+                vec![IpAddr::V4(Ipv4Addr::LOCALHOST)],
+            ),
+            mk("tun0", true, false, true, true, vec![]),
+            mk("nomc0", true, false, false, false, vec![]),
+            mk("yip0", true, false, false, true, vec![]),
+        ];
+
+        // Default auto-selection: only UP, non-excluded, non-loopback, non-p2p, multicast -> eth0.
+        let (auto_sel, ips) = select_local_interfaces(synthetic.clone(), &[], Some("yip0"));
+        assert_eq!(
+            auto_sel.iter().map(|i| i.name.as_str()).collect::<Vec<_>>(),
+            vec!["eth0"]
+        );
+        // Duplicate ip1 must appear only once in host_ips.
+        assert_eq!(ips.iter().filter(|&&ip| ip == ip1).count(), 1);
+        assert!(ips.contains(&ip2));
+
+        // Explicit configured list selects matching UP interface (even loopback/p2p) while skipping down/excluded.
+        let (cfg_sel, _) = select_local_interfaces(
+            synthetic,
+            &["lo".to_owned(), "down0".to_owned(), "yip0".to_owned()],
+            Some("yip0"),
+        );
+        assert_eq!(
+            cfg_sel.iter().map(|i| i.name.as_str()).collect::<Vec<_>>(),
+            vec!["lo"]
+        );
     }
 }

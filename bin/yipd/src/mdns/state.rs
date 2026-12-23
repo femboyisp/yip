@@ -414,6 +414,12 @@ mod tests {
         let oversized = vec![0x42; MDNS_MAX_MESH_PAYLOAD + 1];
         assert!(encode_mdns_ctrl(MdnsCtrlKind::Response, &oversized).is_none());
 
+        // Exact minimum 3-byte control payload (1-byte dns_wire) decodes cleanly.
+        assert_eq!(
+            decode_mdns_ctrl(&[CTRL_SUBTAG_MDNS, MdnsCtrlKind::Query as u8, 0xAA]),
+            Some((MdnsCtrlKind::Query, &[0xAAu8][..]))
+        );
+
         // Decode rejections: short, wrong subtag, invalid kind, oversized.
         assert!(decode_mdns_ctrl(&[]).is_none());
         assert!(decode_mdns_ctrl(&[CTRL_SUBTAG_MDNS, 1]).is_none());
@@ -533,5 +539,50 @@ mod tests {
         // remove_peer resets state so peer gets a fresh bucket on reconnect.
         rl.remove_peer(&peer_a);
         assert!(rl.allow(peer_a, 1_050));
+    }
+
+    #[test]
+    fn state_prune_len_is_empty_and_dedupe_cap_boundaries() {
+        let t0 = Instant::now();
+        let peer_a = [0x11u8; 16];
+        let peer_b = [0x22u8; 16];
+
+        // MdnsInterestTable::prune & is_empty boundaries.
+        let mut table = MdnsInterestTable::new();
+        assert!(table.is_empty());
+        table.record_interest("_ssh._tcp", peer_a, t0);
+        assert!(!table.is_empty());
+        table.prune(t0 + Duration::from_secs(9));
+        assert_eq!(table.len(), 1);
+        // At exact expiry (t0 + 10s), prune removes it.
+        table.prune(t0 + MDNS_INTEREST_TTL);
+        assert!(table.is_empty());
+        assert_eq!(table.len(), 0);
+
+        // MdnsDedupeCache::prune, is_empty, and && guard in check_and_insert.
+        let mut cache = MdnsDedupeCache::with_capacity_limit(2);
+        assert!(cache.is_empty());
+        let fp1 = [0x01u8; 32];
+        let fp2 = [0x02u8; 32];
+        assert!(!cache.check_and_insert(fp1, t0));
+        assert!(!cache.is_empty());
+        // With len=1 < max_entries=2 and fp1 already expired, inserting new fp2 must NOT
+        // trigger the capacity-full prune branch, so len becomes 2 until prune() is called.
+        assert!(!cache.check_and_insert(fp2, t0 + Duration::from_secs(3)));
+        assert_eq!(cache.len(), 2);
+        // Pruning at exact expiry of fp2 (t0 + 5s) empties the cache.
+        cache.prune(t0 + Duration::from_secs(5));
+        assert!(cache.is_empty());
+        assert_eq!(cache.len(), 0);
+
+        // MdnsPeerRateLimiter::len & is_empty.
+        let mut rl = MdnsPeerRateLimiter::new(10);
+        assert!(rl.is_empty());
+        assert_eq!(rl.len(), 0);
+        assert!(rl.allow(peer_a, 100));
+        assert!(!rl.is_empty());
+        assert_eq!(rl.len(), 1);
+        assert!(rl.allow(peer_b, 100));
+        assert_eq!(rl.len(), 2);
     }
 }

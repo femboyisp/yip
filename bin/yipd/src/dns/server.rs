@@ -517,6 +517,7 @@ mod tests {
             allow_cidrs: Vec::new(),
             listen_addr: "127.0.0.1:0".parse().unwrap(),
         })));
+        let no_cat: SharedServiceCatalog = Arc::new(RwLock::new(None));
 
         // 1. UDP-only `run_server` (tcp = None): kills `udp.is_none() && tcp.is_none()` -> `||`
         //    and kills `delete !` in `handle_udp_packet` (`!snap.fallback_upstreams.is_empty()`).
@@ -530,6 +531,7 @@ mod tests {
                 bound_addr: Some(udp_addr),
             },
             Arc::clone(&snap),
+            Arc::clone(&no_cat),
             DnsForwarder::new(),
             None,
             shut_rx,
@@ -562,6 +564,7 @@ mod tests {
                 bound_addr: Some(tcp_addr),
             },
             Arc::clone(&snap),
+            Arc::clone(&no_cat),
             DnsForwarder::new(),
             None,
             shut_rx2,
@@ -643,5 +646,64 @@ mod tests {
         let _ = shut_tx2.send(());
         let _ = tcp_srv.await;
         up_udp_task.abort();
+    }
+
+    #[test]
+    fn resolve_with_optional_catalog_honors_fallback_upstreams_flag() {
+        use std::net::{IpAddr, Ipv4Addr};
+        use yip_dns::mdns::PeerServiceCatalog;
+        use yip_dns::split::SplitDnsTable;
+        use yip_dns::wire::{DnsQuery, QType};
+        use yip_membership::names::NameTable;
+
+        let q = DnsQuery {
+            id: 42,
+            rd: true,
+            opcode: 0,
+            qname_raw: b"\x07example\x03com\x00".to_vec(),
+            qname_labels_lower: vec!["example".to_owned(), "com".to_owned()],
+            qtype: QType::A.to_u16(),
+            qclass: 1,
+            edns: None,
+        };
+        let snap_no_fb = DnsSnapshot {
+            names: Arc::new(NameTable::default()),
+            mesh_domain: "yip.internal".to_owned(),
+            mesh_ipv4_cidr: None,
+            split: SplitDnsTable::default(),
+            fallback_upstreams: Vec::new(),
+            own_overlay_ipv6: "fd00:1234::1".parse().unwrap(),
+            allow_cidrs: Vec::new(),
+            listen_addr: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 5353),
+        };
+        let snap_with_fb = DnsSnapshot {
+            fallback_upstreams: vec![SocketAddr::new(IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1)), 53)],
+            ..snap_no_fb.clone()
+        };
+
+        let no_cat: SharedServiceCatalog = Arc::new(RwLock::new(None));
+        let with_cat: SharedServiceCatalog = Arc::new(RwLock::new(Some(Arc::new(RwLock::new(
+            PeerServiceCatalog::new(),
+        )))));
+
+        // Without fallback upstreams: external query must NOT forward (both None & Some catalog).
+        assert!(!matches!(
+            resolve_with_optional_catalog(&q, &snap_no_fb, &no_cat),
+            DnsAction::ForwardFallback
+        ));
+        assert!(!matches!(
+            resolve_with_optional_catalog(&q, &snap_no_fb, &with_cat),
+            DnsAction::ForwardFallback
+        ));
+
+        // With fallback upstreams: external query MUST forward (both None & Some catalog).
+        assert!(matches!(
+            resolve_with_optional_catalog(&q, &snap_with_fb, &no_cat),
+            DnsAction::ForwardFallback
+        ));
+        assert!(matches!(
+            resolve_with_optional_catalog(&q, &snap_with_fb, &with_cat),
+            DnsAction::ForwardFallback
+        ));
     }
 }

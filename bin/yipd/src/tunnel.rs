@@ -1522,4 +1522,50 @@ device=yip0
         assert!(handle.actual_listen_addr().is_some());
         handle.shutdown();
     }
+
+    #[test]
+    fn configure_manager_and_start_mdns_if_enabled_honor_flags() {
+        let raw = "\
+local_private=0101010101010101010101010101010101010101010101010101010101010101
+local_public=0202020202020202020202020202020202020202020202020202020202020202
+peer_public=0303030303030303030303030303030303030303030303030303030303030303
+peer_endpoint=127.0.0.1:51820
+listen=127.0.0.1:0
+device=yip0
+";
+        let mut cfg = Config::parse(raw).expect("valid config");
+        let new_mgr = || {
+            PeerManager::new(
+                cfg.local_private,
+                cfg.local_public,
+                &[],
+                crate::mode::TunnelMode::L3Tun,
+                None,
+                None,
+                false,
+            )
+        };
+
+        // configure_manager: mdns_enabled requires BOTH owns_membership && config.mdns_enabled.
+        cfg.mdns_enabled = true;
+        let mut m_non_owner = new_mgr();
+        configure_manager(&mut m_non_owner, &cfg, false);
+        assert!(!m_non_owner.mdns_enabled());
+
+        cfg.mdns_enabled = false;
+        let mut m_disabled = new_mgr();
+        configure_manager(&mut m_disabled, &cfg, true);
+        assert!(!m_disabled.mdns_enabled());
+        start_mdns_if_enabled(&mut m_disabled, &cfg);
+        assert!(m_disabled.mdns_handle().is_none());
+
+        cfg.mdns_enabled = true;
+        cfg.mdns_services = vec!["_ssh._tcp".to_owned()];
+        let mut m_enabled = new_mgr();
+        configure_manager(&mut m_enabled, &cfg, true);
+        assert!(m_enabled.mdns_enabled());
+        start_mdns_if_enabled(&mut m_enabled, &cfg);
+        let handle = m_enabled.mdns_handle().expect("mdns handle started");
+        handle.shutdown();
+    }
 }

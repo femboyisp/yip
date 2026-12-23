@@ -2109,4 +2109,526 @@ mod tests {
         ));
         assert_eq!(engine_b.stats().dropped_dedupe, 0);
     }
+
+    #[test]
+    fn engine_stats_identity_prune_goodbyes_and_helpers() {
+        let peer_a: NodeId = [0xAA; 16];
+        let peer_b: NodeId = [0xBB; 16];
+        let peer_b_v6: Ipv6Addr = "fd00:abcd::2".parse().unwrap();
+        let peer_b_v4 = Ipv4Addr::new(100, 64, 0, 2);
+        let names = test_name_table(peer_b, peer_b_v6, peer_b_v4);
+        let cat = Arc::new(RwLock::new(PeerServiceCatalog::new()));
+
+        let mut engine = MdnsReflectorEngine::new(
+            MdnsReflectorConfig {
+                services: vec!["_ssh._tcp".to_owned()],
+                bound_interfaces: test_ifaces(),
+                local_host_ips: vec![IpAddr::V4(Ipv4Addr::new(192, 168, 50, 10))],
+                own_overlay_ipv6: "fd00:abcd::1".parse().unwrap(),
+                own_overlay_ipv4: Some(Ipv4Addr::new(100, 64, 0, 1)),
+                resolved_node_name: "desktop".to_owned(),
+            },
+            Arc::clone(&names),
+            Arc::clone(&cat),
+        );
+
+        // catalog() returns the exact shared Arc.
+        assert!(Arc::ptr_eq(&engine.catalog(), &cat));
+
+        // 1. update_local_identity updates NameTable + resolved_node_name + overlay_ipv4.
+        let new_names = Arc::new(NameTable::build(vec![NameClaim {
+            node_id: [0x01; 16],
+            base_name: "workstation".to_owned(),
+            is_ca_pinned: true,
+            first_issued_at: 100,
+            source: NameSource::CaPinned,
+            ipv6: "fd00:abcd::1".parse().unwrap(),
+            ipv4: Some(Ipv4Addr::new(100, 64, 0, 99)),
+        }]));
+        engine.update_local_identity(
+            new_names,
+            "workstation".to_owned(),
+            Some(Ipv4Addr::new(100, 64, 0, 99)),
+        );
+        let ws_q = encode_mdns_packet(
+            &MdnsPacket {
+                id: 0,
+                is_response: false,
+                questions: vec![MdnsQuestion {
+                    name: "workstation.local".to_owned(),
+                    qtype: QType::A.to_u16(),
+                    qclass: 1,
+                    qu: false,
+                }],
+                answers: Vec::new(),
+                additionals: Vec::new(),
+            },
+            false,
+        );
+        let t0 = Instant::now();
+        let lan_src: SocketAddr = "192.168.50.20:5353".parse().unwrap();
+        let ws_act = engine.handle_lan_packet(lan_src, &ws_q, t0);
+        assert_eq!(ws_act.lan.len(), 1);
+
+        // 2. record_reflected counters: tx_queries, rx_queries, tx_responses, rx_responses.
+        let ssh_q_wire = encode_mdns_packet(
+            &MdnsPacket {
+                id: 0,
+                is_response: false,
+                questions: vec![MdnsQuestion {
+                    name: "_ssh._tcp.local".to_owned(),
+                    qtype: QType::Ptr.to_u16(),
+                    qclass: 1,
+                    qu: false,
+                }],
+                answers: Vec::new(),
+                additionals: Vec::new(),
+            },
+            false,
+        );
+        let _ = engine.handle_lan_packet(lan_src, &ssh_q_wire, t0);
+        assert_eq!(engine.stats().tx_queries, 1);
+
+        let t1 = t0 + Duration::from_secs(3);
+        let _ = engine.handle_mesh_message(peer_a, MdnsCtrlKind::Query, &ssh_q_wire, t1);
+        assert_eq!(engine.stats().rx_queries, 1);
+
+        // LAN response with 1 normal + 2 oversized RRs (> 1232 B) increments tx_responses and dropped_oversized.
+        let lan_resp = encode_mdns_packet(
+            &MdnsPacket {
+                id: 0,
+                is_response: true,
+                questions: Vec::new(),
+                answers: vec![
+                    MdnsRecord {
+                        name: "_ssh._tcp.local".to_owned(),
+                        rtype: QType::Ptr.to_u16(),
+                        class: 1,
+                        cache_flush: false,
+                        ttl: 120,
+                        rdata: MdnsRData::Ptr("box._ssh._tcp.local".to_owned()),
+                    },
+                    MdnsRecord {
+                        name: "big1._ssh._tcp.local".to_owned(),
+                        rtype: QType::Txt.to_u16(),
+                        class: 1,
+                        cache_flush: true,
+                        ttl: 120,
+                        rdata: MdnsRData::Txt(vec![vec![b'a'; 255]; 6]),
+                    },
+                    MdnsRecord {
+                        name: "big2._ssh._tcp.local".to_owned(),
+                        rtype: QType::Txt.to_u16(),
+                        class: 1,
+                        cache_flush: true,
+                        ttl: 120,
+                        rdata: MdnsRData::Txt(vec![vec![b'b'; 255]; 6]),
+                    },
+                ],
+                additionals: Vec::new(),
+            },
+            false,
+        );
+        let _ = engine.handle_lan_packet(lan_src, &lan_resp, t1);
+        assert_eq!(engine.stats().tx_responses, 1);
+        assert_eq!(engine.stats().dropped_oversized, 2);
+
+        // 3. prune() drops expired interest & dedupe entries.
+        engine.prune(t1 + Duration::from_secs(15));
+        assert!(engine.interest_table.is_empty());
+        assert!(engine.dedupe_cache.is_empty());
+
+        // 4. Inbound mesh Response increments rx_responses, populates catalog;
+        //    Goodbye with is_response=false is ignored; Goodbye with NSEC strips NSEC.
+        let peer_resp = encode_mdns_packet(
+            &MdnsPacket {
+                id: 0,
+                is_response: true,
+                questions: Vec::new(),
+                answers: vec![
+                    MdnsRecord {
+                        name: "_ssh._tcp.local".to_owned(),
+                        rtype: QType::Ptr.to_u16(),
+                        class: 1,
+                        cache_flush: false,
+                        ttl: 120,
+                        rdata: MdnsRData::Ptr("p._ssh._tcp.local".to_owned()),
+                    },
+                    MdnsRecord {
+                        name: "p._ssh._tcp.local".to_owned(),
+                        rtype: QType::Srv.to_u16(),
+                        class: 1,
+                        cache_flush: true,
+                        ttl: 120,
+                        rdata: MdnsRData::Srv {
+                            priority: 0,
+                            weight: 0,
+                            port: 22,
+                            target: "nas-lan.local".to_owned(),
+                        },
+                    },
+                    MdnsRecord {
+                        name: "nas-lan.local".to_owned(),
+                        rtype: QType::A.to_u16(),
+                        class: 1,
+                        cache_flush: true,
+                        ttl: 120,
+                        rdata: MdnsRData::A(Ipv4Addr::new(10, 0, 0, 5)),
+                    },
+                ],
+                additionals: Vec::new(),
+            },
+            false,
+        );
+        let rx_act = engine.handle_mesh_message(peer_b, MdnsCtrlKind::Response, &peer_resp, t1);
+        assert_eq!(rx_act.lan.len(), 1);
+        assert_eq!(engine.stats().rx_responses, 1);
+
+        // Goodbye carrying a Query (is_response == false) must be ignored.
+        let bad_bye = engine.handle_mesh_message(peer_b, MdnsCtrlKind::Goodbye, &ssh_q_wire, t1);
+        assert!(bad_bye.lan.is_empty());
+
+        // Goodbye carrying PTR + NSEC must exclude NSEC from emitted goodbye wire.
+        let bye_with_nsec = encode_mdns_packet(
+            &MdnsPacket {
+                id: 0,
+                is_response: true,
+                questions: Vec::new(),
+                answers: vec![
+                    MdnsRecord {
+                        name: "_ssh._tcp.local".to_owned(),
+                        rtype: QType::Ptr.to_u16(),
+                        class: 1,
+                        cache_flush: false,
+                        ttl: 0,
+                        rdata: MdnsRData::Ptr("p._ssh._tcp.local".to_owned()),
+                    },
+                    MdnsRecord {
+                        name: "p._ssh._tcp.local".to_owned(),
+                        rtype: yip_dns::mdns::MDNS_TYPE_NSEC,
+                        class: 1,
+                        cache_flush: true,
+                        ttl: 0,
+                        rdata: MdnsRData::Nsec {
+                            next_domain: "p._ssh._tcp.local".to_owned(),
+                            types: vec![33],
+                        },
+                    },
+                ],
+                additionals: Vec::new(),
+            },
+            false,
+        );
+        let bye_act = engine.handle_mesh_message(peer_b, MdnsCtrlKind::Goodbye, &bye_with_nsec, t1);
+        assert_eq!(bye_act.lan.len(), 1);
+        if let MdnsLanOutbound::Multicast(ref w) = bye_act.lan[0] {
+            let parsed = parse_mdns_packet(w).unwrap();
+            assert!(parsed
+                .answers
+                .iter()
+                .all(|r| r.ttl == 0 && !matches!(r.rdata, MdnsRData::Nsec { .. })));
+        }
+
+        // 5. shutdown_goodbyes emits TTL=0 packets and clears catalog.
+        let _ = engine.handle_mesh_message(
+            peer_b,
+            MdnsCtrlKind::Response,
+            &peer_resp,
+            t1 + Duration::from_secs(5),
+        );
+        let sd_byes = engine.shutdown_goodbyes();
+        assert!(!sd_byes.is_empty());
+        let parsed_sd = parse_mdns_packet(&sd_byes[0]).unwrap();
+        assert!(parsed_sd.answers.iter().all(|r| r.ttl == 0));
+
+        // 6. Helper functions: query_fingerprint, extract_service_type_from_qname,
+        //    filter_inbound_peer_response, is_instance_of_any_service, extract_service_types_from_records.
+        let q1 = MdnsPacket {
+            id: 0,
+            is_response: false,
+            questions: vec![MdnsQuestion {
+                name: "_ssh._tcp.local".to_owned(),
+                qtype: QType::Ptr.to_u16(),
+                qclass: 1,
+                qu: false,
+            }],
+            answers: Vec::new(),
+            additionals: Vec::new(),
+        };
+        let q2 = MdnsPacket {
+            questions: vec![MdnsQuestion {
+                name: "_http._tcp.local".to_owned(),
+                qtype: QType::Ptr.to_u16(),
+                qclass: 1,
+                qu: false,
+            }],
+            ..q1.clone()
+        };
+        assert_ne!(query_fingerprint(&q1), query_fingerprint(&q2));
+        assert_ne!(query_fingerprint(&q1), [0u8; 32]);
+        assert_ne!(query_fingerprint(&q1), [1u8; 32]);
+
+        assert_eq!(
+            extract_service_type_from_qname("_services._dns-sd._udp.local"),
+            Some(SERVICES_ENUM_TYPE.to_owned())
+        );
+        assert_eq!(
+            extract_service_type_from_qname("_ssh._tcp.local"),
+            Some("_ssh._tcp".to_owned())
+        );
+        assert_eq!(
+            extract_service_type_from_qname("inst._ssh._tcp.local"),
+            Some("_ssh._tcp".to_owned())
+        );
+        assert_eq!(extract_service_type_from_qname("host.local"), None);
+
+        // filter_inbound_peer_response: query carrying Known-Answers rejected, enum PTR allowlist checked,
+        // non-allowlisted TXT dropped, LAN-behind-node A/AAAA kept.
+        let q_with_ka = MdnsPacket {
+            answers: vec![MdnsRecord {
+                name: "_ssh._tcp.local".to_owned(),
+                rtype: QType::Ptr.to_u16(),
+                class: 1,
+                cache_flush: false,
+                ttl: 60,
+                rdata: MdnsRData::Ptr("box._ssh._tcp.local".to_owned()),
+            }],
+            ..q1.clone()
+        };
+        assert!(filter_inbound_peer_response(
+            &q_with_ka,
+            &["_ssh._tcp".to_owned()],
+            peer_b,
+            &names,
+            &[]
+        )
+        .is_empty());
+        let mix_resp = MdnsPacket {
+            id: 0,
+            is_response: true,
+            questions: Vec::new(),
+            answers: vec![
+                MdnsRecord {
+                    name: format!("{SERVICES_ENUM_TYPE}.local"),
+                    rtype: QType::Ptr.to_u16(),
+                    class: 1,
+                    cache_flush: false,
+                    ttl: 60,
+                    rdata: MdnsRData::Ptr("_ssh._tcp.local".to_owned()),
+                },
+                MdnsRecord {
+                    name: format!("{SERVICES_ENUM_TYPE}.local"),
+                    rtype: QType::Ptr.to_u16(),
+                    class: 1,
+                    cache_flush: false,
+                    ttl: 60,
+                    rdata: MdnsRData::Ptr("_printer._tcp.local".to_owned()),
+                },
+                MdnsRecord {
+                    name: "hp._printer._tcp.local".to_owned(),
+                    rtype: QType::Txt.to_u16(),
+                    class: 1,
+                    cache_flush: true,
+                    ttl: 60,
+                    rdata: MdnsRData::Txt(vec![b"a=b".to_vec()]),
+                },
+                MdnsRecord {
+                    name: "nas._ssh._tcp.local".to_owned(),
+                    rtype: QType::Srv.to_u16(),
+                    class: 1,
+                    cache_flush: true,
+                    ttl: 60,
+                    rdata: MdnsRData::Srv {
+                        priority: 0,
+                        weight: 0,
+                        port: 22,
+                        target: "nas.local".to_owned(),
+                    },
+                },
+                MdnsRecord {
+                    name: "nas.local".to_owned(),
+                    rtype: QType::A.to_u16(),
+                    class: 1,
+                    cache_flush: true,
+                    ttl: 60,
+                    rdata: MdnsRData::A(Ipv4Addr::new(10, 0, 0, 9)),
+                },
+            ],
+            additionals: Vec::new(),
+        };
+        let filtered =
+            filter_inbound_peer_response(&mix_resp, &["_ssh._tcp".to_owned()], peer_b, &names, &[]);
+        assert!(filtered
+            .iter()
+            .any(|r| r.rdata == MdnsRData::Ptr("_ssh._tcp.local".to_owned())));
+        assert!(!filtered
+            .iter()
+            .any(|r| r.rdata == MdnsRData::Ptr("_printer._tcp.local".to_owned())));
+        assert!(!filtered.iter().any(|r| r.name.contains("_printer")));
+        assert!(filtered
+            .iter()
+            .any(|r| r.rdata == MdnsRData::A(Ipv4Addr::new(10, 0, 0, 9))));
+
+        let svcs = extract_service_types_from_records(&filtered);
+        assert!(svcs.contains("_ssh._tcp"));
+        // Enum-only PTR record (no SRV/TXT) must extract target service type.
+        let enum_only = extract_service_types_from_records(&[MdnsRecord {
+            name: format!("{SERVICES_ENUM_TYPE}.local"),
+            rtype: QType::Ptr.to_u16(),
+            class: 1,
+            cache_flush: false,
+            ttl: 60,
+            rdata: MdnsRData::Ptr("_ipp._tcp.local".to_owned()),
+        }]);
+        assert_eq!(enum_only, BTreeSet::from(["_ipp._tcp".to_owned()]));
+
+        // 7. Worker message dispatch, handle_worker_msg, dispatch_actions, emit_shutdown_goodbyes.
+        let (tx_out, rx_out) = mpsc::sync_channel(8);
+        assert!(!handle_worker_msg(
+            &mut engine,
+            WorkerMsg::MeshInbound {
+                peer: peer_b,
+                kind: MdnsCtrlKind::Response,
+                wire: peer_resp.clone(),
+            },
+            None,
+            None,
+            &tx_out,
+        ));
+        assert_eq!(cat.read().unwrap().list_services().len(), 1);
+        assert!(!handle_worker_msg(
+            &mut engine,
+            WorkerMsg::PeerEvicted(peer_b),
+            None,
+            None,
+            &tx_out,
+        ));
+        assert!(cat.read().unwrap().list_services().is_empty());
+        assert!(!handle_worker_msg(
+            &mut engine,
+            WorkerMsg::UpdateIdentity {
+                names: Arc::clone(&names),
+                resolved_node_name: "desktop".to_owned(),
+                overlay_ipv4: None,
+            },
+            None,
+            None,
+            &tx_out,
+        ));
+        assert!(handle_worker_msg(
+            &mut engine,
+            WorkerMsg::Shutdown,
+            None,
+            None,
+            &tx_out
+        ));
+
+        dispatch_actions(
+            MdnsReflectorActions {
+                lan: Vec::new(),
+                mesh: vec![MdnsMeshOutbound::BroadcastQuery(vec![1, 2, 3])],
+            },
+            None,
+            None,
+            &[],
+            &tx_out,
+        );
+        assert_eq!(
+            rx_out.try_recv().unwrap(),
+            MdnsMeshOutbound::BroadcastQuery(vec![1, 2, 3])
+        );
+
+        let _ = engine.handle_mesh_message(
+            peer_b,
+            MdnsCtrlKind::Response,
+            &peer_resp,
+            t1 + Duration::from_secs(10),
+        );
+        assert!(!cat.read().unwrap().list_services().is_empty());
+        emit_shutdown_goodbyes(&mut engine, None, None);
+        assert!(cat.read().unwrap().list_services().is_empty());
+
+        // 8. MdnsHandle lifecycle: Debug, catalog, update_local_identity, enqueue_mesh_inbound,
+        //    notify_peer_evicted, shutdown.
+        let handle = MdnsHandle::start(
+            MdnsReflectorConfig {
+                services: vec!["_ssh._tcp".to_owned()],
+                bound_interfaces: Vec::new(),
+                local_host_ips: Vec::new(),
+                own_overlay_ipv6: "fd00:abcd::1".parse().unwrap(),
+                own_overlay_ipv4: None,
+                resolved_node_name: "desktop".to_owned(),
+            },
+            Arc::new(NameTable::default()),
+        );
+        assert!(format!("{handle:?}").contains("MdnsHandle"));
+        let h_cat = handle.catalog();
+        // Start with empty NameTable, then push `names` (which binds desktop-2 -> peer_b_v4).
+        // A response claiming desktop-2.local -> wrong IP must now be rejected because `names` updated!
+        handle.update_local_identity(Arc::clone(&names), "desktop".to_owned(), None);
+        let spoofed_resp = encode_mdns_packet(
+            &MdnsPacket {
+                id: 0,
+                is_response: true,
+                questions: Vec::new(),
+                answers: vec![
+                    MdnsRecord {
+                        name: "spoof._ssh._tcp.local".to_owned(),
+                        rtype: QType::Srv.to_u16(),
+                        class: 1,
+                        cache_flush: true,
+                        ttl: 60,
+                        rdata: MdnsRData::Srv {
+                            priority: 0,
+                            weight: 0,
+                            port: 22,
+                            target: "desktop-2.local".to_owned(),
+                        },
+                    },
+                    MdnsRecord {
+                        name: "desktop-2.local".to_owned(),
+                        rtype: QType::A.to_u16(),
+                        class: 1,
+                        cache_flush: true,
+                        ttl: 60,
+                        rdata: MdnsRData::A(Ipv4Addr::new(10, 99, 99, 99)),
+                    },
+                ],
+                additionals: Vec::new(),
+            },
+            false,
+        );
+        handle.enqueue_mesh_inbound(peer_b, MdnsCtrlKind::Response, spoofed_resp);
+        for _ in 0..50 {
+            if !h_cat.read().unwrap().list_services().is_empty() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let svcs_after_spoof = h_cat.read().unwrap().list_services();
+        assert_eq!(svcs_after_spoof.len(), 1);
+        // Because update_local_identity installed `names`, the spoofed IP 10.99.99.99 was stripped!
+        assert!(svcs_after_spoof[0].addresses.is_empty());
+
+        handle.notify_peer_evicted(peer_b);
+        for _ in 0..50 {
+            if h_cat.read().unwrap().list_services().is_empty() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(h_cat.read().unwrap().list_services().is_empty());
+
+        // Re-populate and verify shutdown() synchronously drains & evicts the catalog.
+        handle.enqueue_mesh_inbound(peer_b, MdnsCtrlKind::Response, peer_resp);
+        for _ in 0..50 {
+            if !h_cat.read().unwrap().list_services().is_empty() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(h_cat.read().unwrap().list_services().len(), 1);
+        handle.shutdown();
+        assert!(h_cat.read().unwrap().list_services().is_empty());
+    }
 }

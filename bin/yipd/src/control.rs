@@ -7352,4 +7352,51 @@ mod tests {
         let mut out = Vec::new();
         assert!(dns_lookup(&mut |_| Ok(failed_resp.clone()), "alice", false, &mut out).is_err());
     }
+
+    #[test]
+    fn mdns_status_renders_human_json_and_errors_when_not_ok() {
+        let resp = super::ControlResponse::MdnsStatus {
+            ok: true,
+            enabled: true,
+            services: vec!["_ssh._tcp".to_owned()],
+            interfaces: vec!["eth0".to_owned()],
+            reflected_services: vec![super::MdnsServiceInfo {
+                instance: "box._ssh._tcp.local".to_owned(),
+                service_type: "_ssh._tcp".to_owned(),
+                host: "box.local".to_owned(),
+                port: 22,
+                peer_node_id: "0102".to_owned(),
+            }],
+        };
+        let mut q = |cmd: super::ControlCmd| {
+            assert_eq!(cmd, super::ControlCmd::MdnsStatus);
+            Ok(resp.clone())
+        };
+        let mut out = Vec::new();
+        mdns_status(&mut q, false, &mut out).expect("human mdns_status");
+        let text = String::from_utf8(out).unwrap();
+        assert!(text.contains("mDNS Status:"));
+        assert!(text.contains("yes"));
+        assert!(text.contains("_ssh._tcp"));
+        assert!(text.contains("eth0"));
+        assert!(text.contains("box._ssh._tcp.local"));
+
+        let mut json_out = Vec::new();
+        mdns_status(&mut q, true, &mut json_out).expect("json mdns_status");
+        assert!(String::from_utf8(json_out)
+            .unwrap()
+            .contains("\"_ssh._tcp\""));
+
+        let mut q_err = |_: super::ControlCmd| {
+            Ok(super::ControlResponse::MdnsStatus {
+                ok: false,
+                enabled: false,
+                services: Vec::new(),
+                interfaces: Vec::new(),
+                reflected_services: Vec::new(),
+            })
+        };
+        let mut err_out = Vec::new();
+        assert!(mdns_status(&mut q_err, false, &mut err_out).is_err());
+    }
 }

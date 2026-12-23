@@ -1503,6 +1503,14 @@ mod tests {
         assert!(matches!(pm.on_udp(peer_ep, &dg4, 2_000), DispatchOut::None));
         assert_eq!(pm.take_mdns_inbox().len(), 1);
 
+        // 2b. Inbox cap (MAX_MDNS_INBOX) strictly bounds queued inbound frames.
+        pm.set_mdns_config(true, 10_000);
+        for seq in 10u64..(10 + super::MAX_MDNS_INBOX as u64 + 2) {
+            let dg = peer_codec.seal(seq, INNER_TYPE_MDNS, &enc1, OBF_MTU_BUDGET);
+            assert!(matches!(pm.on_udp(peer_ep, &dg, 2_050), DispatchOut::None));
+        }
+        assert_eq!(pm.take_mdns_inbox().len(), super::MAX_MDNS_INBOX);
+
         // 3. Outbound queue_mdns_frame & broadcast_mdns_query seal as INNER_TYPE_MDNS.
         assert!(pm.queue_mdns_frame(peer_node, MdnsCtrlKind::Response, &resp_wire));
         assert_eq!(pm.broadcast_mdns_query(&query_wire), 1);
