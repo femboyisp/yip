@@ -25,6 +25,8 @@ start_service() {
 	procd_set_param file "$config"
 	procd_set_param limits memlock="unlimited"
 	procd_set_param respawn
+	# yipd ends within 45 s; the default is to kill it after 5 s.
+	procd_set_param term_timeout 50
 	procd_set_param stdout 1
 	procd_set_param stderr 1
 	procd_close_instance

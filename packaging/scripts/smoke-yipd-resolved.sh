@@ -80,6 +80,11 @@ host_dns() {
 }
 before="$(host_dns)"
 
+start() {
+    # Not refused for starting too often (5 times in 10 s).
+    systemctl reset-failed yipd.service 2>/dev/null || true
+    systemctl start yipd.service
+}
 applied() {
     systemctl is-active --quiet yipd.service || return 1
     # From yipd's stub, over yipd's link, and nowhere else.
@@ -115,12 +120,12 @@ stopped() {
     unchanged "$1"
 }
 
-systemctl start yipd.service
+start
 wait_applied "start"
 unchanged "start"
 stopped "stop"
 
-systemctl start yipd.service
+start
 wait_applied "second start"
 pid="$(systemctl show -p MainPID --value yipd.service)"
 kill -9 "$pid"
@@ -134,12 +139,13 @@ done
 wait_applied "after kill -9"
 unchanged "after kill -9"
 
+systemctl reset-failed yipd.service 2>/dev/null || true
 systemctl restart yipd.service
 wait_applied "restart"
 stopped "stop after a restart"
 
 # Crashed and not started again, then started with DNS off.
-systemctl start yipd.service
+start
 wait_applied "third start"
 sed -i 's/^dns_mode=.*/dns=off/' /etc/yip/yipd.conf
 kill -9 "$(systemctl show -p MainPID --value yipd.service)"

@@ -61,10 +61,18 @@ pub const STATE_FILE_NAME: &str = "dns-state.json";
 /// Filename for the original `/etc/resolv.conf` backup inside the state directory.
 pub const BACKUP_FILE_NAME: &str = "resolv.conf.orig";
 
+/// Added to `resolv.conf` for the copy of one that somebody edited.
+const EDITED_SUFFIX: &str = ".yipd-edited";
+
 /// Held while a `yipd` process manages the host's DNS.
 const LOCK_FILE_NAME: &str = "lock";
 
 const DNS_PORT: u16 = 53;
+
+/// The pause after an attempt that changed the host and then failed: every
+/// attempt rewrites files and restarts programs. Doubled up to the second.
+const MIN_BACKOFF: Duration = Duration::from_secs(60);
+const MAX_BACKOFF: Duration = Duration::from_secs(3600);
 
 /// Most warnings remembered to not repeat them.
 const MAX_SAID: usize = 32;
@@ -120,6 +128,31 @@ pub struct OsDnsState {
     /// had written the last time. Any other text is somebody else's.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub wrote: Vec<String>,
+}
+
+/// Why the host could not be put back as it was.
+#[derive(Debug)]
+enum UndoError {
+    /// The next attempt may work.
+    Failed(String),
+    /// It takes a person.
+    ByHand(String),
+}
+
+impl From<String> for UndoError {
+    fn from(why: String) -> Self {
+        Self::Failed(why)
+    }
+}
+
+impl UndoError {
+    /// With `next`, when it is tried again, if it is.
+    fn explain(&self, next: &str) -> String {
+        match self {
+            Self::Failed(why) => format!("{why} ({next})"),
+            Self::ByHand(why) => why.clone(),
+        }
+    }
 }
 
 /// Outcome of an [`OsDnsManager::reconcile`] operation.
@@ -685,6 +718,11 @@ pub struct OsDnsManager {
     wanted: Option<(DnsMode, OsDnsConfig)>,
     /// Whether the host is as `wanted` says.
     settled: bool,
+    /// Whether the current attempt has changed the host, or tried to.
+    touched: bool,
+    /// The last pause, and its end.
+    backoff: Duration,
+    retry_at: Option<Instant>,
     /// Set once shutdown has begun: nothing is applied any more.
     stop: Arc<AtomicBool>,
     /// Set by [`Self::shutdown`]: the commands from here on are the last.
@@ -726,6 +764,9 @@ impl OsDnsManager {
             last_notice: None,
             wanted: None,
             settled: true,
+            touched: false,
+            backoff: Duration::ZERO,
+            retry_at: None,
             stop: Arc::new(AtomicBool::new(false)),
             finishing: false,
         }
@@ -830,9 +871,41 @@ impl OsDnsManager {
         self.last_notice = Some(msg);
     }
 
+    /// Something worked.
     fn quiet(&mut self) {
         self.said.clear();
         self.last_notice = None;
+        self.backoff = Duration::ZERO;
+        self.retry_at = None;
+    }
+
+    /// An attempt failed. If it changed the host, the next one has to wait.
+    fn attempt_failed(&mut self) {
+        if self.touched {
+            self.backoff = (self.backoff * 2).clamp(MIN_BACKOFF, MAX_BACKOFF);
+            self.retry_at = Some(Instant::now() + self.backoff);
+        }
+    }
+
+    fn backing_off(&self) -> bool {
+        self.retry_at.is_some_and(|at| Instant::now() < at)
+    }
+
+    /// The command that puts the original `/etc/resolv.conf` back.
+    fn repair_command(&self) -> String {
+        let backup = self.backup_file_path();
+        if self.ops.path_exists(&backup) {
+            format!(
+                "to put the original back, run `sudo cp {} {}`",
+                backup.display(),
+                self.resolv_conf_path.display()
+            )
+        } else {
+            format!(
+                "the original is not in {}, so put your nameservers back by hand",
+                self.state_dir.display()
+            )
+        }
     }
 
     /// Whether the last [`Self::reconcile`] did all that it was asked to. If
@@ -889,22 +962,21 @@ impl OsDnsManager {
                     Ok(Some(text)) if text.starts_with(MANAGED_HEADER))
                 {
                     self.notice(format!(
-                        "{} was written by yipd, but the original is not in {}; \
-                         put your nameservers back into it by hand",
+                        "{} was written by yipd; {}",
                         self.resolv_conf_path.display(),
-                        self.state_dir.display()
+                        self.repair_command()
                     ));
                 }
                 return;
             }
             // Not root: this process couldn't change the host either.
             Err(e) if e.kind() == io::ErrorKind::PermissionDenied => return,
-            Err(e) => Err(e.to_string()),
+            Err(e) => Err(UndoError::Failed(e.to_string())),
             Ok(Some(state)) => match self.take_lock() {
                 // Another yipd is running and manages it.
                 Ok(false) => return,
                 Ok(true) => self.undo(&state).map(|()| state.backend),
-                Err(e) => Err(e),
+                Err(e) => Err(e.into()),
             },
         };
         self.lock = None;
@@ -915,8 +987,8 @@ impl OsDnsManager {
             ),
             Err(e) => self.notice(format!(
                 "an earlier run changed the host's DNS settings and they could not be restored: \
-                 {e} (the record stays in {}; yipd tries again at its next start)",
-                self.state_dir.display()
+                 {}",
+                e.explain("yipd tries again at its next start")
             )),
         }
     }
@@ -951,8 +1023,13 @@ impl OsDnsManager {
                 .load_state()
                 .map_err(|e| format!("could not read {}: {e}", self.state_file_path().display()))?;
             if let Some(left) = left {
-                self.undo(&left)
-                    .map_err(|e| format!("changes by an earlier run could not be undone: {e}"))?;
+                self.touched = true;
+                self.undo(&left).map_err(|e| {
+                    format!(
+                        "changes by an earlier run could not be undone: {}",
+                        e.explain("yipd tries again")
+                    )
+                })?;
             }
         }
         Ok(())
@@ -975,6 +1052,7 @@ impl OsDnsManager {
             return Ok(());
         }
         let path = self.state_file_path();
+        self.touched = true;
         serde_json::to_string_pretty(&state)
             .map_err(io::Error::from)
             .and_then(|json| self.ops.write_file_0600(&path, &json))
@@ -1034,7 +1112,7 @@ impl OsDnsManager {
 
     /// Puts the host back as it was before `state`, and only then forgets
     /// about it. Safe to repeat, and right after a crash at any point.
-    fn undo(&self, state: &OsDnsState) -> Result<(), String> {
+    fn undo(&self, state: &OsDnsState) -> Result<(), UndoError> {
         let until = Some(Instant::now() + UNDO_TIMEOUT);
         match state.backend {
             OsDnsBackend::None => {}
@@ -1045,7 +1123,7 @@ impl OsDnsManager {
         for path in [self.state_file_path(), self.backup_file_path()] {
             match self.ops.remove_file(&path) {
                 Err(e) if e.kind() != io::ErrorKind::NotFound => {
-                    return Err(format!("could not remove {}: {e}", path.display()));
+                    return Err(format!("could not remove {}: {e}", path.display()).into());
                 }
                 _ => {}
             }
@@ -1124,7 +1202,7 @@ impl OsDnsManager {
         Ok(())
     }
 
-    fn undo_raw_resolv_conf(&self, state: &OsDnsState) -> Result<(), String> {
+    fn undo_raw_resolv_conf(&self, state: &OsDnsState) -> Result<(), UndoError> {
         let path = &self.resolv_conf_path;
         let current = self
             .read_regular_resolv_conf()
@@ -1135,38 +1213,62 @@ impl OsDnsManager {
         // Ours, or the empty (or barely begun) file that a crash leaves when
         // a bind-mounted resolv.conf is rewritten in place. Any other file
         // was put there, or edited, by somebody since.
-        if !state.wrote.iter().any(|w| w.starts_with(&current)) {
-            let names_stub = ResolvConfText::parse(self.ops.as_ref(), &current)
-                .nameservers
-                .iter()
-                .any(|a| a.ip() == state.listen_ip);
-            if current.starts_with(MANAGED_HEADER) && names_stub {
-                return Err(format!(
-                    "{} was edited after yipd wrote it, so it is left as it is, and it still \
-                     names the DNS stub; put your nameservers back into it by hand (the original \
-                     is {})",
-                    path.display(),
-                    self.backup_file_path().display()
-                ));
+        let edited = !state.wrote.iter().any(|w| w.starts_with(&current));
+        if edited {
+            let servers = ResolvConfText::parse(self.ops.as_ref(), &current).nameservers;
+            let is_stub = |a: &SocketAddr| a.ip() == state.listen_ip;
+            if !current.starts_with(MANAGED_HEADER) || !servers.iter().any(is_stub) {
+                return Ok(());
             }
-            return Ok(());
+            if !servers.iter().all(is_stub) {
+                return Err(UndoError::ByHand(format!(
+                    "{} was edited after yipd wrote it, so it is left as it is, and it still \
+                     names the DNS stub; {}",
+                    path.display(),
+                    self.repair_command()
+                )));
+            }
         }
         let backup_path = self.backup_file_path();
         let orig = self.ops.read_to_string(&backup_path).map_err(|e| {
-            format!(
-                "{} was written by yipd, but its original {} can't be read: {e}; \
-                 put your nameservers back into it by hand",
+            UndoError::ByHand(format!(
+                "{} was written by yipd, but its original {} can't be read: {e}; {}",
                 path.display(),
-                backup_path.display()
-            )
+                backup_path.display(),
+                self.repair_command()
+            ))
         })?;
+        if edited {
+            // The stub is its only server: left alone, nothing would resolve.
+            let mut kept = path.clone().into_os_string();
+            kept.push(EDITED_SUFFIX);
+            let kept = PathBuf::from(kept);
+            self.ops
+                .write_atomic_with_fsync(&kept, &current)
+                .map_err(|e| {
+                    format!(
+                        "{} was edited after yipd wrote it, and {} could not be written to keep \
+                         that: {e}; {}",
+                        path.display(),
+                        kept.display(),
+                        self.repair_command()
+                    )
+                })?;
+            eprintln!(
+                "yipd: {} was edited while it named only the DNS stub; the original is put back, \
+                 and the edited file is kept as {}",
+                path.display(),
+                kept.display()
+            );
+        }
         write_resolv_conf_with_ebusy_fallback(self.ops.as_ref(), path, &orig).map_err(|e| {
             format!(
-                "could not write {}: {e}; its original is {}",
+                "could not write {}: {e}; {}",
                 path.display(),
-                backup_path.display()
+                self.repair_command()
             )
-        })
+        })?;
+        Ok(())
     }
 
     /// Makes the host's DNS match `mode` and `cfg`.
@@ -1176,18 +1278,27 @@ impl OsDnsManager {
     /// is still `active`, with the upstreams the stub needs to serve the host.
     pub fn reconcile(&mut self, mode: DnsMode, cfg: OsDnsConfig) -> OsDnsApplyResult {
         if !self.stop.load(Ordering::Relaxed) {
-            self.wanted = Some((mode, cfg.clone()));
+            let wanted = Some((mode, cfg.clone()));
+            if self.wanted != wanted {
+                self.backoff = Duration::ZERO;
+                self.wanted = wanted;
+            }
+            self.touched = false;
             self.settled = self.try_reconcile(mode, cfg);
+            if !self.settled {
+                self.attempt_failed();
+            }
         }
         self.current()
     }
 
     /// Does again what the last [`Self::reconcile`] was asked for: another
-    /// program may have been in the way, or not running yet.
+    /// program may have been in the way, or not running yet. Does nothing for
+    /// a while after an attempt that changed the host and failed.
     pub fn retry(&mut self) -> OsDnsApplyResult {
         match self.wanted.clone() {
-            Some((mode, cfg)) => self.reconcile(mode, cfg),
-            None => self.current(),
+            Some((mode, cfg)) if !self.backing_off() => self.reconcile(mode, cfg),
+            _ => self.current(),
         }
     }
 
@@ -1253,10 +1364,11 @@ impl OsDnsManager {
     /// and an active backend stays active: the host still uses the stub.
     pub fn restore(&mut self) -> bool {
         if let Some(state) = self.state.clone() {
+            self.touched = true;
             if let Err(e) = self.undo(&state) {
                 self.notice(format!(
-                    "could not restore the host's DNS settings: {e} (yipd tries again when it \
-                     stops and at its next start)"
+                    "could not restore the host's DNS settings: {}",
+                    e.explain("yipd tries again, also when it stops and at its next start")
                 ));
                 return false;
             }
@@ -1269,8 +1381,12 @@ impl OsDnsManager {
         true
     }
 
-    /// [`Self::restore`], after which nothing is applied any more.
+    /// [`Self::restore`], after which nothing is applied any more. Once: a
+    /// second call, from a drop, would double the time that a stop can take.
     pub fn shutdown(&mut self) -> bool {
+        if self.finishing {
+            return self.state.is_none();
+        }
         self.stop.store(true, Ordering::Relaxed);
         self.finishing = true;
         self.quiet();
@@ -1439,14 +1555,24 @@ impl OsDnsManager {
                  its servers alone are to be used"
             ))
         } else {
-            local.map(|(addr, whence)| {
+            let first = self.conf_words(&["name_servers"]);
+            let first = (!first.is_empty()).then(|| {
+                format!(
+                    "openresolv lists name_servers={} from {} ahead of the DNS stub, and those \
+                     don't know the mesh's names; name_servers_append= is fine",
+                    first.join(" "),
+                    self.resolvconf_conf_path.display()
+                )
+            });
+            let local = local.map(|(addr, whence)| {
                 format!(
                     "openresolv already uses a resolver on this host ({}, from {whence}), which \
                      may ask the DNS stub in turn; point it at the stub for the mesh domain \
                      instead",
                     addr.ip()
                 )
-            })
+            });
+            local.or(first)
         };
         for addr in conf {
             push_new(&mut host.nameservers, addr);
@@ -1495,8 +1621,8 @@ impl OsDnsManager {
         // Its configuration can put servers first, or keep it from writing.
         if self.openresolv_servers()?.first() != Some(&cfg.listen.ip()) {
             return Err(format!(
-                "openresolv did not make the DNS stub the first server in {} (see name_servers= \
-                 and resolv_conf= in {}; name_servers_append= is fine)",
+                "openresolv did not make the DNS stub the first server in {} (see resolv_conf= \
+                 and prepend_nameservers= in {})",
                 self.resolv_conf_path.display(),
                 self.resolvconf_conf_path.display()
             ));
@@ -1528,19 +1654,18 @@ impl OsDnsManager {
         let orig = if current.starts_with(MANAGED_HEADER) {
             if !matches!(&self.state, Some(s) if s.wrote.contains(&current)) {
                 return Err(format!(
-                    "{} begins with yipd's marker, but is not what yipd wrote; put your \
-                     nameservers back into it by hand (if yipd still has the original, it is {})",
+                    "{} begins with yipd's marker, but is not what yipd wrote; {}",
                     path.display(),
-                    backup_path.display()
+                    self.repair_command()
                 ));
             }
             wrote.push(current);
             self.ops.read_to_string(&backup_path).map_err(|e| {
                 format!(
-                    "{} was written by yipd, but its original {} can't be read: {e}; \
-                     put your nameservers back into it by hand",
+                    "{} was written by yipd, but its original {} can't be read: {e}; {}",
                     path.display(),
-                    backup_path.display()
+                    backup_path.display(),
+                    self.repair_command()
                 )
             })?
         } else {
@@ -1582,11 +1707,35 @@ impl OsDnsManager {
     /// a usable server (the network went down) are left in place, and the
     /// stub keeps the upstreams it has. If a VPN has registered an exclusive
     /// entry with `openresolv`, `yipd`'s is withdrawn, and nothing is active.
+    ///
+    /// A backend that is active only because it could not be undone takes
+    /// nothing over: a `/etc/resolv.conf` that somebody repaired stays.
     pub fn refresh(&mut self) -> Option<Vec<SocketAddr>> {
         if self.stop.load(Ordering::Relaxed) {
             return None;
         }
         let cfg = self.active_config.clone()?;
+        let withdrawn = |mgr: &Self| (mgr.active_backend == OsDnsBackend::None).then(Vec::new);
+        let wanted = self.wanted.as_ref().map(|(mode, _)| *mode);
+        let is_wanted = match self.active_backend {
+            OsDnsBackend::None => return None,
+            OsDnsBackend::SystemdResolved => false,
+            OsDnsBackend::Resolvconf => {
+                matches!(wanted, Some(DnsMode::Resolvconf | DnsMode::Auto))
+            }
+            OsDnsBackend::ResolvConf => wanted == Some(DnsMode::ResolvConf),
+        };
+        if !is_wanted {
+            // Gone, then: there is nothing left to undo.
+            if self.needs_external_overwrite_recovery() {
+                self.restore();
+            }
+            return withdrawn(self);
+        }
+        if self.backing_off() {
+            return None;
+        }
+        self.touched = false;
         let refreshed = match self.active_backend {
             OsDnsBackend::ResolvConf if self.needs_external_overwrite_recovery() => {
                 self.apply_raw_resolv_conf(&cfg).map(Some)
@@ -1596,7 +1745,7 @@ impl OsDnsManager {
         };
         match refreshed {
             // Withdrawn, if that worked.
-            Ok(None) => (self.active_backend == OsDnsBackend::None).then(Vec::new),
+            Ok(None) => withdrawn(self),
             Ok(Some(upstreams)) => {
                 self.quiet();
                 if upstreams == self.fallback_upstreams {
@@ -1609,6 +1758,7 @@ impl OsDnsManager {
                 self.notice(format!(
                     "the host's DNS settings changed and the new ones are not taken over: {e}"
                 ));
+                self.attempt_failed();
                 None
             }
         }
@@ -1620,11 +1770,14 @@ impl OsDnsManager {
         let found = self.openresolv(&iface)?;
         if let Some(conflict) = found.conflict {
             self.settled = false;
-            self.leave_alone(OsDnsBackend::Resolvconf, &conflict);
+            if !self.leave_alone(OsDnsBackend::Resolvconf, &conflict) {
+                self.attempt_failed();
+            }
             return Ok(None);
         }
         let (upstreams, snippet) = Self::plan_resolvconf(cfg, &found.host)?;
         if !found.registered || snippet != self.snippet {
+            self.touched = true;
             self.register_resolvconf(&iface, snippet)?;
         }
         Ok(Some(upstreams))
@@ -1718,7 +1871,7 @@ pub(crate) mod fake {
             let newest = self.entries.iter().rposition(|e| e.2);
             let mut text = "# Generated by resolvconf\n".to_owned();
             if let Some(conf) = self.files.get(Path::new(DEFAULT_RESOLVCONF_CONF_PATH)) {
-                for server in conf_words(conf, &["name_servers"]) {
+                for server in conf_words(conf, &["name_servers", "prepend_nameservers"]) {
                     text.push_str(&format!("nameserver {server}\n"));
                 }
             }
@@ -1935,7 +2088,7 @@ pub(crate) mod fake {
 
         fn write_atomic_with_fsync(&self, target: &Path, content: &str) -> io::Result<()> {
             self.with(|h| {
-                if h.bind_mounted {
+                if h.bind_mounted && target == Path::new(DEFAULT_RESOLV_CONF_PATH) {
                     return Err(io::Error::from_raw_os_error(libc::EBUSY));
                 }
                 h.writable(target)?;
@@ -2586,6 +2739,9 @@ mod tests {
         host.with(|h| h.hanging = ["resolvconf"].into());
         assert!(!mgr.shutdown());
         assert!(mgr.last_notice.as_ref().unwrap().contains("resolvconf -u"));
+        let commands = host.with(|h| h.commands.len());
+        assert!(!mgr.shutdown());
+        assert_eq!(host.with(|h| h.commands.len()), commands, "tried once");
         assert_eq!(host.with(|h| h.state_files().len()), 1);
         assert_eq!(host.with(|h| h.entries.len()), 1);
         std::mem::forget(mgr);
@@ -2735,7 +2891,103 @@ mod tests {
             },
             "one of its entries",
         );
-        refused(&conf("name_servers=192.0.2.9\n"), "the first server");
+        refused(
+            &conf("name_servers=192.0.2.9\n"),
+            "name_servers=192.0.2.9 from",
+        );
+        refused(&conf("prepend_nameservers=192.0.2.9\n"), "the first server");
+    }
+
+    #[test]
+    fn an_attempt_that_changed_the_host_and_failed_is_not_repeated_soon() {
+        let changes = |host: &FakeHost| {
+            host.with(|h| {
+                let count = |what| h.commands.iter().filter(|c| c.contains(what)).count();
+                (count("resolvconf -m"), count("resolvconf -f -d"))
+            })
+        };
+        let set_up = |conf: &str| {
+            let host = openresolv_host(|h| {
+                h.files
+                    .insert(DEFAULT_RESOLVCONF_CONF_PATH.into(), conf.to_owned());
+            });
+            let mut mgr = manager(&host);
+            assert!(!mgr.reconcile(DnsMode::Resolvconf, cfg()).active);
+            (host, mgr)
+        };
+        // Refused before anything is changed, so asking again is free.
+        let (host, mut mgr) = set_up("name_servers=192.0.2.9\n");
+        assert!(!mgr.retry().active && !mgr.backing_off());
+        assert_eq!(changes(&host), (0, 0));
+
+        // Found out by trying: the pause grows.
+        let (host, mut mgr) = set_up("prepend_nameservers=192.0.2.9\n");
+        assert_eq!(changes(&host), (1, 1));
+        assert!(!mgr.retry().active && mgr.backing_off());
+        assert_eq!(changes(&host), (1, 1));
+        assert_eq!(mgr.backoff, MIN_BACKOFF);
+        for n in 2..10 {
+            mgr.retry_at = Some(Instant::now());
+            mgr.retry();
+            assert_eq!(changes(&host), (n, n));
+        }
+        assert_eq!(mgr.backoff, MAX_BACKOFF);
+        // Other settings are tried at once, and success ends the pause.
+        let mut other = cfg();
+        other.mesh_domain = "other.internal".to_owned();
+        assert!(!mgr.reconcile(DnsMode::Resolvconf, other).active);
+        assert_eq!(mgr.backoff, MIN_BACKOFF);
+        host.with(|h| h.files.remove(Path::new(DEFAULT_RESOLVCONF_CONF_PATH)));
+        mgr.retry_at = Some(Instant::now());
+        assert!(mgr.retry().active && !mgr.backing_off());
+
+        // openresolv lost the entry and does not take it again.
+        host.with(|h| {
+            h.entries.retain(|e| e.0 != "yip0.yip");
+            h.failing.insert("resolvconf -m");
+        });
+        let (adds, _) = changes(&host);
+        for _ in 0..3 {
+            assert_eq!(mgr.refresh(), None);
+        }
+        assert_eq!(changes(&host).0, adds + 1);
+
+        // A resolvectl step that always fails.
+        let host = FakeHost::new(|h| {
+            h.programs = ["resolvectl"].into();
+            h.failing = ["resolvectl dnssec"].into();
+        });
+        let mut mgr = manager(&host);
+        assert!(!mgr.reconcile(DnsMode::SystemdResolved, cfg()).active);
+        host.with(|h| h.commands.clear());
+        mgr.retry();
+        assert!(host.with(|h| h.commands.is_empty()));
+    }
+
+    #[test]
+    fn a_file_repaired_after_a_failed_restore_stays() {
+        for wanted in [DnsMode::None, DnsMode::SystemdResolved] {
+            let host = FakeHost::new(|h| {
+                h.programs = ["resolvectl"].into();
+                h.set_resolv_conf(HOST_CONF);
+            });
+            let mut mgr = manager(&host);
+            assert!(mgr.reconcile(DnsMode::ResolvConf, cfg()).active);
+            host.with(|h| h.read_only = [PathBuf::from("/etc")].into());
+            assert!(mgr.reconcile(wanted, cfg()).active);
+            assert_eq!(mgr.refresh(), None);
+            let repaired = "nameserver 9.9.9.9\n";
+            host.with(|h| {
+                h.read_only.clear();
+                h.set_resolv_conf(repaired);
+            });
+            assert_eq!(mgr.refresh(), Some(Vec::new()));
+            assert!(!mgr.current().active);
+            host.with(|h| {
+                assert_eq!(h.resolv_conf(), repaired);
+                assert!(h.state_files().is_empty());
+            });
+        }
     }
 
     #[test]
@@ -2754,29 +3006,65 @@ mod tests {
         assert!(mgr.reconcile(DnsMode::None, cfg()).active);
         assert!(!mgr.settled());
         host.with(|h| h.read_only.clear());
+        assert!(mgr.retry().active, "not yet");
+        mgr.retry_at = Some(Instant::now());
         assert!(!mgr.retry().active && mgr.settled());
         assert_eq!(host.with(|h| h.resolv_conf().to_owned()), HOST_CONF);
     }
 
     #[test]
-    fn a_managed_file_that_was_edited_is_not_overwritten() {
-        // Still on the stub: reported, with the record kept.
-        let host = FakeHost::new(|h| h.set_resolv_conf(HOST_CONF));
-        let mut mgr = manager(&host);
-        assert!(mgr.reconcile(DnsMode::ResolvConf, cfg()).active);
-        let edited = host.with(|h| h.resolv_conf().to_owned()) + "options rotate\n";
-        host.with(|h| h.set_resolv_conf(&edited));
-        assert!(!mgr.restore());
-        assert!(mgr.last_notice.as_ref().unwrap().contains("was edited"));
-        let mut other = cfg();
-        other.mesh_domain = "other.internal".to_owned();
-        assert!(mgr.reconcile(DnsMode::ResolvConf, other).active);
+    fn an_edited_managed_file_is_never_lost() {
+        let kept = PathBuf::from("/etc/resolv.conf.yipd-edited");
+        let edit = |bind_mounted: bool, extra: &str| {
+            let host = FakeHost::new(|h| {
+                h.set_resolv_conf(HOST_CONF);
+                h.bind_mounted = bind_mounted;
+            });
+            let mut mgr = manager(&host);
+            assert!(mgr.reconcile(DnsMode::ResolvConf, cfg()).active);
+            let edited = host.with(|h| h.resolv_conf().to_owned()) + extra;
+            host.with(|h| h.set_resolv_conf(&edited));
+            (host, mgr, edited)
+        };
+        // The stub is still its only server: nothing would resolve.
+        for bind_mounted in [false, true] {
+            let (host, mut mgr, edited) = edit(bind_mounted, "options rotate\n");
+            assert!(mgr.shutdown());
+            host.with(|h| {
+                assert_eq!(h.resolv_conf(), HOST_CONF);
+                assert_eq!(h.files[&kept], edited);
+                assert!(h.state_files().is_empty());
+            });
+        }
+
+        // With another server it works, if slowly: left alone, with the
+        // command that repairs it and no promise to do so.
+        let (host, mut mgr, edited) = edit(false, "nameserver 9.9.9.9\n");
+        assert!(!mgr.shutdown());
+        let command = "`sudo cp /var/lib/yip/dns/resolv.conf.orig /etc/resolv.conf`";
+        let why = mgr.last_notice.clone().unwrap();
+        assert!(why.contains(command) && !why.contains("again"), "{why}");
         host.with(|h| {
             assert_eq!(h.resolv_conf(), edited);
+            assert!(!h.files.contains_key(&kept));
             assert_eq!(h.state_files().len(), 2);
+        });
+        std::mem::forget(mgr);
+        host.with(Host::process_ended);
+        let mut next = manager(&host);
+        next.recover();
+        let why = next.last_notice.unwrap();
+        assert!(why.contains(command) && !why.contains("again"), "{why}");
+        // After that command the next start only tidies up.
+        host.with(|h| h.set_resolv_conf(HOST_CONF));
+        manager(&host).recover();
+        host.with(|h| {
+            assert_eq!(h.resolv_conf(), HOST_CONF);
+            assert!(h.state_files().is_empty());
         });
 
         // Somebody put another server in below the marker: that is a repair.
+        let (host, mut mgr, _) = edit(false, "");
         let repaired = "# managed by yipd\nnameserver 9.9.9.9\n";
         host.with(|h| h.set_resolv_conf(repaired));
         assert!(mgr.shutdown());

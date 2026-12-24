@@ -335,9 +335,17 @@ grep -q 'already uses a resolver on this host' "$WORK/log" || fail "a local reso
 ended TERM
 [ "$(host_dns resolvconf)" = "$before" ] || fail "a local resolver: not as before: $before"
 no_state || fail "a local resolver: state left behind"
+printf '%s\n' 'resolv_conf=/etc/resolv.conf' 'name_servers=192.0.2.9' >/etc/resolvconf.conf
+resolvconf -u
+before="$(host_dns resolvconf)"
+start
+status "d['os_backend'] == 'none'" || fail "applied behind other servers"
+grep -q 'ahead of the DNS stub' "$WORK/log" || fail "servers ahead of the stub: not explained"
+ended TERM
+[ "$(host_dns resolvconf)" = "$before" ] || fail "servers ahead of the stub: not as before: $before"
 echo 'resolv_conf=/etc/resolv.conf' >/etc/resolvconf.conf
 resolvconf -d eth0
-echo "[PASS] a local resolver in resolvconf.conf is refused"
+echo "[PASS] a local resolver, or name_servers=, in resolvconf.conf is refused"
 
 # ── resolv.conf ──────────────────────────────────────────────────────────────
 reset_host raw
@@ -360,12 +368,19 @@ ended TERM
 start
 echo 'options rotate' >>/etc/resolv.conf
 ended TERM
-managed && grep -q '^options rotate' /etc/resolv.conf || fail "an edited resolv.conf was overwritten"
-grep -q 'was edited after yipd wrote it' "$WORK/log" || fail "the edit: not explained"
-[ -s /var/lib/yip/dns/resolv.conf.orig ] || fail "the edit: the original is gone"
-rm /etc/resolv.conf
-echo "$HOST_CONF" >/etc/resolv.conf
-echo "[PASS] the mode is kept, and an edited managed file is left alone"
+[ "$(cat /etc/resolv.conf)" = "$HOST_CONF" ] || fail "edited, with only the stub: not restored"
+grep -q '^options rotate' /etc/resolv.conf.yipd-edited || fail "the edited file is lost"
+rm /etc/resolv.conf.yipd-edited
+no_state || fail "edited, with only the stub: state left behind"
+start
+echo 'nameserver 192.0.2.9' >>/etc/resolv.conf
+ended TERM
+managed && grep -q '^nameserver 192.0.2.9' /etc/resolv.conf || fail "an edited resolv.conf was overwritten"
+repair="$(sed -n 's/.*run `sudo \(cp [^`]*\)`.*/\1/p' "$WORK/log")"
+[ "$repair" = "cp /var/lib/yip/dns/resolv.conf.orig /etc/resolv.conf" ] || fail "no command to repair it"
+$repair
+[ "$(cat /etc/resolv.conf)" = "$HOST_CONF" ] || fail "the command does not repair it"
+echo "[PASS] the mode is kept, and an edited managed file is not lost"
 
 echo "$HOST_CONF" >"$WORK/bound"
 mount --bind "$WORK/bound" /etc/resolv.conf
