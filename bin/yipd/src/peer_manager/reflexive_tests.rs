@@ -430,6 +430,7 @@ fn rekey(
         init_pkt: init_pkt.clone(),
         started_ms: now_ms,
         last_sent_ms: now_ms,
+        sent_us: 0,
         retry_ms: 1_000,
         target: b.ep,
     });

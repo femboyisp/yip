@@ -216,7 +216,7 @@ yipd /etc/yip/node.toml
 - Overlay ping fails completely:
   ```text
   $ yipctl ping fd00:yip:a3f8::1
-  ✗ ping fd00:yip:a3f8::1 timed out (no response)
+  ✗ Error: no session with peer 'fd00:yip:a3f8::1' yet (handshake in progress): not probed
   ```
 - Daemon journal (`journalctl -u yipd`) displays:
   ```text
@@ -370,6 +370,7 @@ Restart `yipd` to establish the relay tunnel:
 sudo systemctl restart yipd
 yipctl peers
 ```
+The TRANSPORT column will now show `Relay` for that peer.
 See [Scenario B](02-configuration.md#scenario-b-dynamic-nat-traversal-hole-punching--blind-relay) for a full two-node example.
 
 ---
@@ -548,7 +549,8 @@ The `yipctl` command-line utility communicates directly with the running `yipd` 
 | `yipctl peers --json` | Outputs full array of peer objects with byte and packet counters. |
 | `yipctl top` | Launches an interactive, curses-style real-time dashboard updating every 500 ms with bandwidth and FEC recovery graphs. |
 | `yipctl top -i 200` | Real-time ANSI telemetry updating at a custom refresh interval (e.g., 200 ms). |
-| `yipctl ping <PEER>` | Dispatches an internal end-to-end latency probe through the active transport pipeline to an overlay IPv6 address. |
+| `yipctl ping <PEER>` | Sends echo probes (1 to 20, one every 200 ms) over the peer's encrypted session and prints each reply's round trip, or a timeout. A peer without a session is not probed. Exit status 0 if any reply came back, 1 otherwise. Peers older than 0.3.0 do not answer. |
+| `yipctl trace <PEER>` | Sends one echo probe and reports the hop to the peer (direct, or through its relay) with the measured round trip. Exit status 0 if the peer answered, 1 otherwise. |
 | `yipctl peer add <KEY> <ENDPOINT> <TRANSPORT>` | Dynamically admits a peer into the active routing table without restarting `yipd`. |
 | `yipctl peer rm <KEY>` | Evicts a peer from the runtime table and immediately tears down active session epochs. |
 | `yipctl peer set-transport <KEY> <TRANSPORT>` | Dynamically hot-swaps transport protocol (`raw-obf`, `quic`, `tls`, `relay`). |
@@ -669,7 +671,7 @@ The table below maps exact log output patterns emitted by `yipd` and its subsyst
 | `yipd: refusing the controller's relay list: <why>; keeping the current relays` | `yipd` | The controller sent a relay list the node will not use (empty, more than two entries, TLS/REALITY, unresolvable or non-unicast address). | The node keeps its last good list; fix the relay `uri` in `yip-ctrl`. |
 | `warning: failed to set mtu <mtu> on <dev>` | `tunnel` | Configured MTU exceeds physical parent interface MTU or disallowed by kernel. | Ensure MTU is $\ge 576$ and $\le$ physical link MTU; run `ip link set dev <dev> mtu <mtu>`. |
 | `dataplane ingress: deframe error` | `dataplane` | Corrupted packet, underlay MTU truncation, or mismatched SipHash authentication key. | Check MTU sizing; confirm `[auth]` secret keys match between nodes. |
-| `dataplane ingress: open error` | `dataplane` | ChaCha20-Poly1305 AEAD decryption failure; packet tampered with or desynchronized key epoch. | Trigger handshake rekey via `yipctl ping <peer>`. |
+| `dataplane ingress: open error` | `dataplane` | ChaCha20-Poly1305 AEAD decryption failure; packet tampered with or desynchronized key epoch. | Check the session with `yipctl peers`; the daemon rekeys on its own (`yipctl ping` does not start a handshake or rekey). |
 
 ---
 

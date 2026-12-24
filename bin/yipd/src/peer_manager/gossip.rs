@@ -16,6 +16,25 @@ pub(super) fn seal_gossip_reply<S: ControlSession + ?Sized>(
     msg: &GossipMsg,
     target_bucket: usize,
 ) -> Option<Vec<u8>> {
+    let mut raw = Vec::new();
+    msg.encode(&mut raw);
+    seal_control(
+        est,
+        crate::control_codec::INNER_TYPE_GOSSIP,
+        &raw,
+        target_bucket,
+    )
+}
+
+/// Seal `payload` as an encrypted control frame of `inner_type`, padded to
+/// `target_bucket`, under the session's next control send nonce. `None`
+/// when that nonce has saturated: the session is rekeyed instead.
+pub(super) fn seal_control<S: ControlSession + ?Sized>(
+    est: &mut S,
+    inner_type: u8,
+    payload: &[u8],
+    target_bucket: usize,
+) -> Option<Vec<u8>> {
     let nonce = est.ctrl_send_nonce();
     if nonce >= CTRL_NONCE_REKEY_THRESHOLD {
         eprintln!(
@@ -25,14 +44,10 @@ pub(super) fn seal_gossip_reply<S: ControlSession + ?Sized>(
         return None;
     }
     est.set_ctrl_send_nonce(nonce.saturating_add(1));
-    let mut raw = Vec::new();
-    msg.encode(&mut raw);
-    Some(est.ctrl_codec().seal(
-        nonce,
-        crate::control_codec::INNER_TYPE_GOSSIP,
-        &raw,
-        target_bucket,
-    ))
+    Some(
+        est.ctrl_codec()
+            .seal(nonce, inner_type, payload, target_bucket),
+    )
 }
 
 /// Seal an encoded `CTRL_SUBTAG_MDNS` payload into an authenticated,
@@ -108,28 +123,35 @@ impl PeerManager {
             self.note_relayed_ok(peer_idx, now_ms);
         }
 
-        if inner_type == crate::control_codec::INNER_TYPE_MDNS {
-            if !self.mdns_enabled {
+        match inner_type {
+            crate::control_codec::INNER_TYPE_GOSSIP => {}
+            crate::control_codec::INNER_TYPE_ECHO_REQUEST => {
+                return self.on_echo_request(peer_idx, &payload, dg.len(), now_ms);
+            }
+            crate::control_codec::INNER_TYPE_ECHO_REPLY => {
+                self.on_echo_reply(peer_idx, &payload);
                 return DispatchOut::None;
             }
-            let Some((kind, dns_wire)) = crate::mdns::decode_mdns_ctrl(&payload) else {
-                return DispatchOut::None;
-            };
-            let peer_node = self.peers[peer_idx].node;
-            if !self.mdns_rate_limiter.allow(peer_node, now_ms) {
-                self.metrics
-                    .record_mdns_dropped(crate::metrics::MdnsDropReason::RateLimit);
+            crate::control_codec::INNER_TYPE_MDNS => {
+                if !self.mdns_enabled {
+                    return DispatchOut::None;
+                }
+                let Some((kind, dns_wire)) = crate::mdns::decode_mdns_ctrl(&payload) else {
+                    return DispatchOut::None;
+                };
+                let peer_node = self.peers[peer_idx].node;
+                if !self.mdns_rate_limiter.allow(peer_node, now_ms) {
+                    self.metrics
+                        .record_mdns_dropped(crate::metrics::MdnsDropReason::RateLimit);
+                    return DispatchOut::None;
+                }
+                if self.mdns_inbox.len() < MAX_MDNS_INBOX {
+                    self.mdns_inbox
+                        .push_back((peer_node, kind, dns_wire.to_vec()));
+                }
                 return DispatchOut::None;
             }
-            if self.mdns_inbox.len() < MAX_MDNS_INBOX {
-                self.mdns_inbox
-                    .push_back((peer_node, kind, dns_wire.to_vec()));
-            }
-            return DispatchOut::None;
-        }
-
-        if inner_type != crate::control_codec::INNER_TYPE_GOSSIP {
-            return DispatchOut::None;
+            _ => return DispatchOut::None,
         }
 
         let Some(msg) = GossipMsg::decode(&payload) else {

@@ -225,7 +225,15 @@ fn write_cli_usage(subcmd: &str, out: &mut dyn std::io::Write) -> std::io::Resul
             writeln!(out)?;
             writeln!(
                 out,
-                "Send latency probes to a mesh peer through the active transport."
+                "Send echo probes to a mesh peer over its encrypted session and time the replies."
+            )?;
+            writeln!(
+                out,
+                "Probes go one every 200 ms; a peer without a session is not probed."
+            )?;
+            writeln!(
+                out,
+                "Exit status: 0 if at least one reply came back; 1 if none did, or on any error."
             )?;
             writeln!(out)?;
             writeln!(out, "Options:")?;
@@ -235,11 +243,11 @@ fn write_cli_usage(subcmd: &str, out: &mut dyn std::io::Write) -> std::io::Resul
             )?;
             writeln!(
                 out,
-                "  -n, --count <COUNT>     Number of probes to transmit [default: 4]"
+                "  -n, --count <COUNT>     Number of probes to transmit, 1 to 20 [default: 4]"
             )?;
             writeln!(
                 out,
-                "  -W, --timeout <MILLIS>  Probe response timeout in milliseconds [default: 2000]"
+                "  -W, --timeout <MILLIS>  Probe response timeout in milliseconds, up to 10000 [default: 2000]"
             )?;
             writeln!(out, "      --json              Output raw JSON")?;
             writeln!(out, "  -h, --help              Print help")?;
@@ -249,7 +257,15 @@ fn write_cli_usage(subcmd: &str, out: &mut dyn std::io::Write) -> std::io::Resul
             writeln!(out)?;
             writeln!(
                 out,
-                "Trace the multi-hop path and segment latencies across the mesh."
+                "Send one echo probe to a mesh peer and report the hop to it (direct or"
+            )?;
+            writeln!(
+                out,
+                "through its relay) with the measured round trip. No session: not probed."
+            )?;
+            writeln!(
+                out,
+                "Exit status: 0 if the peer answered; 1 if it did not, or on any error."
             )?;
             writeln!(out)?;
             writeln!(out, "Options:")?;
@@ -674,7 +690,7 @@ fn write_cli_usage(subcmd: &str, out: &mut dyn std::io::Write) -> std::io::Resul
             writeln!(out, "  ping      Probe round-trip latency to a peer")?;
             writeln!(
                 out,
-                "  trace     Trace multi-hop path and segment latencies across mesh"
+                "  trace     Show the hop to a peer and its measured round trip"
             )?;
             writeln!(out, "  peer      Dynamically add or remove peers")?;
             writeln!(
@@ -1809,6 +1825,8 @@ fn exit_code(result: std::io::Result<()>, err: &mut dyn std::io::Write) -> std::
         // The reader went away (`yipctl status | head`): not an error, as
         // for any other Unix tool.
         Err(e) if e.kind() == std::io::ErrorKind::BrokenPipe => ExitCode::SUCCESS,
+        // Already printed (a ping with no reply, an unreachable trace).
+        Err(e) if control::is_result_failure(&e) => ExitCode::FAILURE,
         Err(e) if control::is_write_failure(&e) => {
             let _ = writeln!(err, "yipd: {e}");
             ExitCode::FAILURE
@@ -3110,7 +3128,7 @@ mod tests {
             r.result.as_ref().unwrap();
             assert!(
                 r.out.contains(&format!(
-                    "2 packets transmitted, 1 received, {line}\x1b[0m\n"
+                    "2 probes transmitted, 1 received, {line}\x1b[0m\n"
                 )),
                 "{loss}: {}",
                 r.out
@@ -3610,12 +3628,12 @@ mod tests {
             daemon: "full",
             sent: &[r#"{"cmd":"ping_peer","count":3,"peer_node_id":"fd00::2","timeout_ms":500}"#],
             fails: None,
-            out: Some("\x1b[1mPING\x1b[0m \x1b[36mfd00::2\x1b[0m (192.0.2.2:51820): 56 data bytes\n\
-             64 bytes from fd00::2: seq=1 time=1.25 ms\n\
-             64 bytes from fd00::2: seq=2 time=3.75 ms\n\
+            out: Some("\x1b[1mPING\x1b[0m \x1b[36mfd00::2\x1b[0m (192.0.2.2:51820): echo probes over the session\n\
+             reply from fd00::2: seq=1 time=1.250 ms\n\
+             reply from fd00::2: seq=2 time=3.750 ms\n\
              \n\
              --- fd00::2 ping statistics ---\n\
-             3 packets transmitted, 2 received, \x1b[31m33.3% packet loss\x1b[0m\n\
+             3 probes transmitted, 2 received, \x1b[31m33.3% packet loss\x1b[0m\n\
              rtt min/avg/max/stddev = 1.25/2.50/3.75/0.50 ms\n"),
             err: "",
         },
@@ -3624,13 +3642,13 @@ mod tests {
             args: &["ping", "fd00::2", "--count", "2", "--timeout", "100"],
             daemon: "bare",
             sent: &[r#"{"cmd":"ping_peer","count":2,"peer_node_id":"fd00::2","timeout_ms":100}"#],
-            fails: None,
-            out: Some("\x1b[1mPING\x1b[0m \x1b[36mfd00::2\x1b[0m (overlay-mesh): 56 data bytes\n\
+            fails: Some((std::io::ErrorKind::Other, "no reply")),
+            out: Some("\x1b[1mPING\x1b[0m \x1b[36mfd00::2\x1b[0m (overlay-mesh): echo probes over the session\n\
              Request timeout for seq 1\n\
              Request timeout for seq 2\n\
              \n\
              --- fd00::2 ping statistics ---\n\
-             2 packets transmitted, 0 received, \x1b[31m100.0% packet loss\x1b[0m\n"),
+             2 probes transmitted, 0 received, \x1b[31m100.0% packet loss\x1b[0m\n"),
             err: "",
         },
         QueryCase {
@@ -3639,12 +3657,12 @@ mod tests {
             daemon: "full",
             sent: &[r#"{"cmd":"ping_peer","count":4,"peer_node_id":"","timeout_ms":2000}"#],
             fails: None,
-            out: Some("\x1b[1mPING\x1b[0m \x1b[36mfd00::2\x1b[0m (192.0.2.2:51820): 56 data bytes\n\
-             64 bytes from fd00::2: seq=1 time=1.25 ms\n\
-             64 bytes from fd00::2: seq=2 time=3.75 ms\n\
+            out: Some("\x1b[1mPING\x1b[0m \x1b[36mfd00::2\x1b[0m (192.0.2.2:51820): echo probes over the session\n\
+             reply from fd00::2: seq=1 time=1.250 ms\n\
+             reply from fd00::2: seq=2 time=3.750 ms\n\
              \n\
              --- fd00::2 ping statistics ---\n\
-             3 packets transmitted, 2 received, \x1b[31m33.3% packet loss\x1b[0m\n\
+             3 probes transmitted, 2 received, \x1b[31m33.3% packet loss\x1b[0m\n\
              rtt min/avg/max/stddev = 1.25/2.50/3.75/0.50 ms\n"),
             err: "",
         },
@@ -3654,6 +3672,26 @@ mod tests {
             daemon: "full",
             sent: &[r#"{"cmd":"ping_peer","count":4,"peer_node_id":"fd00::2","timeout_ms":2000}"#],
             fails: None,
+            out: None,
+            err: "",
+        },
+        QueryCase {
+            // No reply: the JSON is printed and the exit status fails (#558).
+            name: "ping-json-no-reply",
+            args: &["ping", "fd00::2", "--json"],
+            daemon: "bare",
+            sent: &[r#"{"cmd":"ping_peer","count":4,"peer_node_id":"fd00::2","timeout_ms":2000}"#],
+            fails: Some((std::io::ErrorKind::Other, "no reply")),
+            out: None,
+            err: "",
+        },
+        QueryCase {
+            // Not reachable: the same for a trace.
+            name: "trace-json-unreachable",
+            args: &["trace", "fd00::3", "--json"],
+            daemon: "bare",
+            sent: &[r#"{"cmd":"trace_path","peer_node_id":"fd00::3"}"#],
+            fails: Some((std::io::ErrorKind::Other, "unreachable")),
             out: None,
             err: "",
         },
@@ -3692,9 +3730,9 @@ mod tests {
             args: &["trace", "fd00::3"],
             daemon: "bare",
             sent: &[r#"{"cmd":"trace_path","peer_node_id":"fd00::3"}"#],
-            fails: None,
+            fails: Some((std::io::ErrorKind::Other, "unreachable")),
             out: Some("traceroute to fd00::3 (1 hops max):\n\
-             \x20 \x1b[1;31m* * * Destination unreachable (session not established or peer offline)\x1b[0m\n"),
+             \x20 \x1b[1;31m* * * not probed\x1b[0m\n"),
             err: "",
         },
         QueryCase {
@@ -4752,11 +4790,11 @@ mod tests {
                 r#"{"ok":true,"preset":"off","buckets":[],"cover_interval_ms":null,"cover_burst_max":0,"jitter_max_ms":0,"authentic_bytes_tx":0,"padding_bytes_tx":0,"decoy_packets_tx":0,"decoy_bytes_tx":0,"padding_ratio_pct":0.0}"#
             }
             ("full", "get_routes") => {
-                r#"{"ok":true,"routes":[{"prefix":"fd00::2/128","next_hop":"fd00::2","peer_name":"pal","direct":true,"mtu":1400,"margin":80,"metric":1},{"prefix":"10.9.0.0/16","next_hop":"fd00::3","peer_name":"far","direct":false,"mtu":1280,"margin":120,"metric":5}]}"#
+                r#"{"ok":true,"routes":[{"prefix":"fd00::2/128","next_hop":"fd00::2","peer_name":"pal","direct":true,"mtu":1400,"margin":80,"metric":1},{"prefix":"10.9.0.0/16","next_hop":"fd00::3","peer_name":"far","direct":false,"relayed":true,"mtu":1280,"margin":120,"metric":5}]}"#
             }
             ("bare", "get_routes") => r#"{"ok":true,"routes":[]}"#,
             ("full", "get_topology") => {
-                r#"{"ok":true,"topology":{"nodes":[{"id":"a","label":"me","ip":"fd00::1","is_self":true,"is_relay":true,"rtt_ms":0.0,"kem_algo":"mlkem768","rx_bytes":0,"tx_bytes":0},{"id":"b","label":"relay","ip":"fd00::2","is_self":false,"is_relay":true,"rtt_ms":4.25,"kem_algo":"mlkem1024","rx_bytes":1,"tx_bytes":2},{"id":"c","label":"pal","ip":"fd00::3","is_self":false,"is_relay":false,"rtt_ms":30.5,"kem_algo":"none","rx_bytes":1,"tx_bytes":2}],"links":[{"source":"a","target":"b","direct":true,"rtt_ms":4.25,"metric":1,"latency_category":"Optimal"},{"source":"b","target":"c","direct":false,"rtt_ms":26.25,"metric":3,"latency_category":"Normal"},{"source":"a","target":"c","direct":false,"rtt_ms":300.0,"metric":9,"latency_category":"Elevated"}],"total_peers":2,"direct_peers":1,"relay_peers":1,"avg_rtt_ms":17.375}}"#
+                r#"{"ok":true,"topology":{"nodes":[{"id":"a","label":"me","ip":"fd00::1","is_self":true,"is_relay":true,"rtt_ms":0.0,"kem_algo":"mlkem768","rx_bytes":0,"tx_bytes":0},{"id":"b","label":"relay","ip":"fd00::2","is_self":false,"is_relay":true,"rtt_ms":4.25,"kem_algo":"mlkem1024","rx_bytes":1,"tx_bytes":2},{"id":"c","label":"pal","ip":"fd00::3","is_self":false,"is_relay":false,"rtt_ms":30.5,"kem_algo":"none","rx_bytes":1,"tx_bytes":2}],"links":[{"source":"a","target":"b","direct":true,"rtt_ms":4.25,"metric":1,"latency_category":"Optimal"},{"source":"b","target":"c","direct":false,"relayed":true,"rtt_ms":26.25,"metric":3,"latency_category":"Normal"},{"source":"a","target":"c","direct":false,"relayed":true,"rtt_ms":300.0,"metric":9,"latency_category":"Elevated"}],"total_peers":2,"direct_peers":1,"relay_peers":1,"avg_rtt_ms":17.375}}"#
             }
             ("bare", "get_topology") => {
                 r#"{"ok":true,"topology":{"nodes":[{"id":"","label":"me","ip":"fd00::1","is_self":true,"is_relay":false,"rtt_ms":0.0,"kem_algo":"","rx_bytes":0,"tx_bytes":0}],"links":[],"total_peers":0,"direct_peers":0,"relay_peers":0,"avg_rtt_ms":0.0}}"#

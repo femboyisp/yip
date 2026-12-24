@@ -52,7 +52,7 @@ impl FromStr for PeerState {
 }
 
 /// Summary telemetry and status for an individual peer.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct PeerStats {
     pub public_key: [u8; 32],
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -67,7 +67,9 @@ pub struct PeerStats {
     pub rx_packets: u64,
     pub fec_recovered: u64,
     pub transport: String,
-    pub rtt_ms: Option<u32>,
+    /// The last round trip measured to the peer on its current path, in
+    /// milliseconds (sub-millisecond precision); `None` until measured.
+    pub rtt_ms: Option<f64>,
     pub fec_ratio_pct: u8,
     #[serde(default = "default_cert_status")]
     pub cert_status: String,

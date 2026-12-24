@@ -705,8 +705,10 @@ impl PeerManager {
                 self.peers[idx].path.committed(PathKind::Relayed);
                 self.peers[idx].path_kind = Some(PathKind::Relayed);
                 self.note_relayed_ok(idx, now_ms);
-                self.peers[idx].rtt_ms =
-                    Some(now_ms.saturating_sub(handshaking.last_sent_ms) as u32);
+                // Only an Init sent once times a round trip (#558).
+                let rtt = (handshaking.last_sent_ms == handshaking.started_ms)
+                    .then(|| (self.ping_clock)().saturating_sub(handshaking.sent_us));
+                self.record_rtt(idx, rtt);
 
                 self.egress.clear();
                 let pending = std::mem::take(&mut self.peers[idx].pending_tun);
@@ -1469,6 +1471,7 @@ mod tests {
                 init_pkt: init_pkt.clone(),
                 started_ms: 100,
                 last_sent_ms: 100,
+                sent_us: 0,
                 retry_ms: 1000,
                 target: mock_server(), // unused: the relay path overrides addressing
             });
@@ -1564,6 +1567,7 @@ mod tests {
                 init_pkt: init_pkt.clone(),
                 started_ms: 100,
                 last_sent_ms: 100,
+                sent_us: 0,
                 retry_ms: 1000,
                 target: mock_server(), // unused: this test never reaches addressing
             });
@@ -2528,6 +2532,55 @@ mod tests {
         let _ = pm.on_udp(mock_server(), &info, 0);
         let _ = pm.on_udp(mock_server2(), &info, 0);
         pm
+    }
+
+    /// A relay failover voids the RTT measured through the first relay
+    /// (#558): the path key names the relay, not only "relayed".
+    #[test]
+    fn a_relay_failover_forgets_the_rtt() {
+        let mut pm = relayed_peer_two_relays();
+        let both = [mock_server(), mock_server2()];
+        let out = pm
+            .tick(0)
+            .map(<[EgressDatagram]>::to_vec)
+            .unwrap_or_default();
+        answer_self_lookups(&mut pm, &out, &both, 0);
+        pm.peers[0].relay_track.rx_slot = None;
+        pm.peers[0].relay_track.found = 0b01;
+        assert_eq!(pm.relay_slot(0), Some(0));
+        assert_eq!(pm.relay_addr(0), Some(mock_server()));
+        pm.record_rtt(0, Some(12_000));
+        assert_eq!(pm.peer_stats()[0].rtt_ms, Some(12.0));
+        assert_eq!(pm.routes()[0].metric, Some(100 + 12 * 2), "relayed metric");
+        // Fail over to the secondary.
+        pm.peers[0].relay_track.found = 0b10;
+        assert_eq!(pm.relay_addr(0), Some(mock_server2()));
+        assert_eq!(pm.peer_stats()[0].rtt_ms, None);
+        assert_eq!(pm.routes()[0].metric, None);
+        assert_eq!(pm.topology("yip0").links[0].rtt_ms, None);
+        // And back: the figure from the first relay does not return.
+        let _ = pm.tick(0);
+        pm.peers[0].relay_track.found = 0b01;
+        assert_eq!(pm.peer_stats()[0].rtt_ms, None, "forgotten");
+    }
+
+    /// Without relay clients (a worker shard), the relay is the one shard 0
+    /// announced for the peer if configured, else the first configured.
+    #[test]
+    fn relay_addr_without_relay_clients() {
+        let mut pm = relayed_peer_two_relays();
+        pm.relays = crate::relay_set::RelaySet::new(Vec::new());
+        pm.rdv_server_addrs = vec![mock_server(), mock_server2()];
+        pm.peers[0].relay_track.via = Some(mock_server2());
+        assert_eq!(pm.relay_addr(0), Some(mock_server2()));
+        pm.peers[0].relay_track.via = Some("192.0.2.200:9".parse().unwrap());
+        assert_eq!(pm.relay_addr(0), Some(mock_server()), "not configured");
+        pm.peers[0].relay_track.via = None;
+        assert_eq!(pm.relay_addr(0), Some(mock_server()));
+        assert!(pm.is_rendezvous_src(mock_server2()));
+        assert!(!pm.is_rendezvous_src("192.0.2.200:9".parse().unwrap()));
+        pm.rdv_server_addrs.clear();
+        assert_eq!(pm.relay_addr(0), None);
     }
 
     #[test]

@@ -161,6 +161,7 @@ impl PeerManager {
                 init_pkt: init_pkt.clone(),
                 started_ms: now_ms,
                 last_sent_ms: now_ms,
+                sent_us: (self.ping_clock)(),
                 retry_ms,
                 target,
             });
@@ -341,6 +342,7 @@ impl PeerManager {
                     init_pkt: init_pkt.clone(),
                     started_ms: now_ms,
                     last_sent_ms: now_ms,
+                    sent_us: (self.ping_clock)(),
                     retry_ms,
                     target: target_ep,
                 });
@@ -698,7 +700,11 @@ impl PeerManager {
         if !via_relay {
             self.learn_reflexive(idx, observed, now_ms);
         }
-        self.peers[idx].rtt_ms = Some(now_ms.saturating_sub(rk.last_sent_ms) as u32);
+        // Only a rekey Init sent once times a round trip (#558); after a
+        // resend the RTT measured before stays.
+        if rk.last_sent_ms == rk.started_ms {
+            self.record_rtt(idx, Some((self.ping_clock)().saturating_sub(rk.sent_us)));
+        }
 
         let conn_tag = conn_tag_from_keys(&established.auth_key, &established.hp_key);
         let mut dp = Box::new(DataPlane::new(
@@ -1007,6 +1013,7 @@ mod tests {
                 init_pkt: init_pkt.clone(),
                 started_ms: 100,
                 last_sent_ms: 100,
+                sent_us: 0,
                 retry_ms: 1000,
                 target: ep_b,
             });
@@ -1135,6 +1142,7 @@ mod tests {
                 init_pkt: init_pkt.clone(),
                 started_ms: 100,
                 last_sent_ms: 100,
+                sent_us: 0,
                 retry_ms: 1000,
                 target: ep_b,
             });
@@ -1264,6 +1272,7 @@ mod tests {
                 init_pkt: init_pkt.clone(),
                 started_ms: 100,
                 last_sent_ms: 100,
+                sent_us: 0,
                 retry_ms: 1000,
                 target: ep_b,
             });
@@ -1503,6 +1512,7 @@ mod tests {
                 init_pkt: init_pkt.clone(),
                 started_ms: 100,
                 last_sent_ms: 100,
+                sent_us: 0,
                 retry_ms: 1000,
                 target: ep_b,
             });
