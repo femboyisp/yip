@@ -475,7 +475,8 @@ fn utc_date(unix: u64) -> String {
     let days = unix / 86_400;
     let mut year = 1970 + days / 146_097 * 400;
     let mut left = days % 146_097;
-    loop {
+    // Fewer days are left than 400 years have, so this always ends in `break`.
+    for _ in 0..400 {
         let len = if leap(year) { 366 } else { 365 };
         if left < len {
             break;

@@ -2012,6 +2012,18 @@ impl Drop for XskSocket {
 mod tests {
     use super::*;
 
+    /// A `stop` for [`retry_busy`] that never says stop, and fails the test
+    /// when asked far more often than any retry here needs, so a pause that
+    /// never ends does not hang it.
+    pub(super) fn never_stop() -> impl Fn() -> bool {
+        let asked = std::cell::Cell::new(0u32);
+        move || {
+            asked.set(asked.get() + 1);
+            assert!(asked.get() <= 1_000, "retry_busy never ends its pause");
+            false
+        }
+    }
+
     #[test]
     fn busy_binds_are_retried_a_bounded_number_of_times() {
         use std::time::{Duration, Instant};
@@ -2020,7 +2032,7 @@ mod tests {
             pause: Duration::ZERO,
             deadline: None,
         };
-        let go = || false;
+        let go = never_stop();
         let e = |n| io::Error::from_raw_os_error(n);
         let mut calls = 0;
         let res: io::Result<()> = retry_busy(&r(3), &go, || {
@@ -2129,6 +2141,15 @@ mod tests {
         assert_eq!(w.to_string(), format!("queue 2: bind: {}", e(libc::EBUSY)));
         assert_eq!(w.kind(), e(libc::EBUSY).kind());
         assert!(is_busy(&w));
+        // Each layer names the next as its source, down to the OS error.
+        let source = |e: &io::Error| -> Option<String> {
+            std::error::Error::source(e).map(ToString::to_string)
+        };
+        assert_eq!(source(&w), Some(format!("bind: {}", e(libc::EBUSY))));
+        assert_eq!(
+            source(&with_context("bind", e(libc::EBUSY))),
+            Some(e(libc::EBUSY).to_string())
+        );
         assert_eq!(os_errno(&io::Error::other("no errno")), None);
         assert!(!is_busy(&with_context("q", e(libc::EINVAL))));
     }

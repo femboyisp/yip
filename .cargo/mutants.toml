@@ -482,6 +482,24 @@ exclude_re = [
     #     limit reached); a test cannot make eventfd fail without exhausting
     #     the process's fds.
     "crates/yip-io/src/epoll\\.rs:.*replace < with (==|<=) in EventWake::new",
+    # 62. bin/yip-ca/src/locked_mem.rs, never compiled on the Linux runner
+    #     (cfg for another OS), so no test here can see a change: the
+    #     FreeBSD/DragonFly `exclude_from_dumps` (lines 84-85), the one for
+    #     platforms with no dump exclusion (105), and OpenBSD's MAP_FLAGS
+    #     (115). By line, because the Linux ones have the same names and are
+    #     tested.
+    "bin/yip-ca/src/locked_mem\\.rs:(84|85|105):.*exclude_from_dumps",
+    "bin/yip-ca/src/locked_mem\\.rs:115:.*replace \\| with (&|\\^)",
+    # 63. bin/yip-ca/src/locked_mem.rs, equivalent:
+    #     - `MAP_PRIVATE | MAP_ANON` to `^` (117): two distinct single-bit
+    #       flags, so OR and XOR are equal.
+    #     - `p > 0` in page_size: to `>=` differs only if
+    #       sysconf(_SC_PAGESIZE) returned 0, which it never does. To `<` or
+    #       `==` falls back to 4096, which is the page size on the x86_64
+    #       runner; with larger pages,
+    #       `the_mapping_is_whole_pages_and_holds_every_slot` fails on it.
+    "bin/yip-ca/src/locked_mem\\.rs:117:.*replace \\| with \\^",
+    "bin/yip-ca/src/locked_mem\\.rs:.*replace > with (<|==|>=) in page_size",
 ]
 
 skip_calls = ["reserve"]

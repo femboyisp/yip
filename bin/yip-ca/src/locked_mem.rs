@@ -390,4 +390,206 @@ mod tests {
             Err(e) => assert!(e.to_string().contains("RLIMIT_MEMLOCK"), "{e}"),
         }
     }
+
+    #[test]
+    fn the_mapping_is_whole_pages_and_holds_every_slot() {
+        // SAFETY: sysconf has no preconditions.
+        let page = usize::try_from(unsafe { libc::sysconf(libc::_SC_PAGESIZE) }).unwrap();
+        for (bytes, pages) in [(1, 1), (page - 1, 1), (page, 1), (page + 1, 2)] {
+            let slab = LockedSlab::<u8>::new(bytes, true, accept).unwrap();
+            assert_eq!(slab.mapped_len(), pages * page, "{bytes} bytes");
+        }
+    }
+
+    /// What the kernel says about the slab's pages (`/proc/self/smaps`).
+    #[cfg(target_os = "linux")]
+    mod linux {
+        use super::*;
+        use std::cell::Cell;
+        use std::io::Write as _;
+        use std::os::fd::{AsRawFd as _, FromRawFd as _, RawFd};
+        use std::os::unix::fs::FileExt as _;
+
+        /// smaps `VmFlags`: locked into RAM.
+        const LOCKED: &str = "lo";
+        /// smaps `VmFlags`: left out of core dumps.
+        const NOT_DUMPED: &str = "dd";
+
+        /// Says what was not checked, past the test harness's capture, so it
+        /// shows in the log of a passing run too.
+        fn skipped(what: &str) {
+            let _ = writeln!(io::stderr(), "SKIP {what}");
+        }
+
+        /// `(start, end, VmFlags)` of every mapping of this process, in
+        /// address order. `None` where the kernel does not tell.
+        fn mappings() -> Option<Vec<(usize, usize, String)>> {
+            let smaps = std::fs::read_to_string("/proc/self/smaps").ok()?;
+            let mut out = Vec::new();
+            let mut range = None;
+            for line in smaps.lines() {
+                let first = line.split(' ').next().unwrap_or_default();
+                if let Some((start, end)) = first.split_once('-') {
+                    if let (Ok(start), Ok(end)) = (
+                        usize::from_str_radix(start, 16),
+                        usize::from_str_radix(end, 16),
+                    ) {
+                        range = Some((start, end));
+                    }
+                } else if let Some(flags) = line.strip_prefix("VmFlags:") {
+                    let (start, end) = range.take()?;
+                    out.push((start, end, flags.to_string()));
+                }
+            }
+            (!out.is_empty()).then_some(out)
+        }
+
+        /// Whether all of `start..start + len` is mapped with `flag`.
+        /// Neighbouring mappings with the same flags may be merged into one,
+        /// so the range is looked for inside the mappings, not as one.
+        fn has_flag((start, len): (usize, usize), flag: &str) -> Option<bool> {
+            let mut at = start;
+            for (from, to, flags) in mappings()? {
+                if from <= at && at < to && flags.split_whitespace().any(|f| f == flag) {
+                    at = to;
+                }
+            }
+            Some(at >= start + len)
+        }
+
+        fn range_of<T>(slab: &LockedSlab<T>) -> (usize, usize) {
+            let bytes = slab.raw_bytes();
+            (bytes.as_ptr().addr(), bytes.len())
+        }
+
+        #[test]
+        fn the_os_lock_pins_the_pages_and_keeps_them_out_of_core_dumps() {
+            type Slab = LockedSlab<[u8; 64]>;
+            // A slab nothing locked has neither flag, so the flags below are
+            // the lock's doing.
+            let plain = Slab::new(100, false, accept).unwrap();
+            let Some(locked) = has_flag(range_of(&plain), LOCKED) else {
+                skipped("the nonce memory's lock: no VmFlags in /proc/self/smaps");
+                return;
+            };
+            assert!(!locked);
+            assert_eq!(has_flag(range_of(&plain), NOT_DUMPED), Some(false));
+
+            match Slab::new(100, false, os_lock) {
+                Ok(slab) => {
+                    assert!(slab.is_locked());
+                    assert_eq!(has_flag(range_of(&slab), LOCKED), Some(true));
+                    assert_eq!(has_flag(range_of(&slab), NOT_DUMPED), Some(true));
+                }
+                // No permission to lock this much: the slab is refused with
+                // what to do about it, or, if allowed, says it is unlocked.
+                Err(e) => {
+                    let msg = e.to_string();
+                    assert!(msg.contains("RLIMIT_MEMLOCK"), "{msg}");
+                    let LockError::Lock { what, bytes, err } = e else {
+                        panic!("{msg}");
+                    };
+                    assert_eq!((what, bytes), ("mlock", plain.mapped_len()));
+                    assert!(
+                        matches!(
+                            err.raw_os_error(),
+                            Some(libc::EPERM | libc::ENOMEM | libc::EAGAIN)
+                        ),
+                        "{err}"
+                    );
+                    let slab = Slab::new(100, true, os_lock).unwrap();
+                    assert!(!slab.is_locked());
+                    assert_eq!(has_flag(range_of(&slab), LOCKED), Some(false));
+                    skipped(&format!(
+                        "the nonce memory is locked into RAM: this machine refuses \
+                         mlock ({err}); checked the refusal instead"
+                    ));
+                }
+            }
+        }
+
+        #[test]
+        fn the_dump_exclusion_needs_no_permission() {
+            let slab = LockedSlab::<[u8; 64]>::new(100, false, exclude_from_dumps).unwrap();
+            match has_flag(range_of(&slab), NOT_DUMPED) {
+                Some(excluded) => assert!(excluded),
+                None => skipped("the dump exclusion: no VmFlags in /proc/self/smaps"),
+            }
+        }
+
+        #[test]
+        fn a_range_that_is_not_mapped_is_an_error_naming_the_call() {
+            // Below vm.mmap_min_addr, so nothing is mapped there.
+            let nowhere = std::ptr::without_provenance_mut(page_size());
+            let (what, _) = os_lock(nowhere, page_size()).unwrap_err();
+            assert_eq!(what, "mlock");
+            let (what, err) = exclude_from_dumps(nowhere, page_size()).unwrap_err();
+            assert_eq!(what, "madvise(MADV_DONTDUMP)");
+            assert_eq!(err.raw_os_error(), Some(libc::ENOMEM));
+        }
+
+        #[test]
+        fn dropping_the_slab_unmaps_it() {
+            // Other tests map memory at the same time, maybe where this slab
+            // was. None of them maps 1 MiB kept out of core dumps.
+            let slab = LockedSlab::<[u8; 4096]>::new(256, false, exclude_from_dumps).unwrap();
+            let range = range_of(&slab);
+            let Some(mapped) = has_flag(range, NOT_DUMPED) else {
+                skipped("the unmapping on drop: no VmFlags in /proc/self/smaps");
+                return;
+            };
+            assert!(mapped);
+            drop(slab);
+            assert_eq!(has_flag(range, NOT_DUMPED), Some(false));
+        }
+
+        thread_local! {
+            /// The memory file [`back_with_file`] puts under a slab.
+            static BACKING: Cell<RawFd> = const { Cell::new(-1) };
+        }
+
+        /// A lock function that replaces the slab's pages with those of the
+        /// `BACKING` file, whose content can still be read once the slab has
+        /// unmapped them.
+        fn back_with_file(ptr: *mut u8, len: usize) -> Result<(), (&'static str, io::Error)> {
+            // SAFETY: `ptr..ptr+len` is the slab's own fresh mapping, which
+            // holds no value yet; it is replaced by one of the same size and
+            // protection.
+            let got = unsafe {
+                libc::mmap(
+                    ptr.cast(),
+                    len,
+                    libc::PROT_READ | libc::PROT_WRITE,
+                    libc::MAP_SHARED | libc::MAP_FIXED,
+                    BACKING.get(),
+                    0,
+                )
+            };
+            assert_eq!(got, ptr.cast(), "{}", io::Error::last_os_error());
+            Ok(())
+        }
+
+        #[test]
+        fn dropping_the_slab_wipes_its_content_first() {
+            // SAFETY: the name is a NUL-terminated string.
+            let fd = unsafe { libc::memfd_create(c"slab".as_ptr(), libc::MFD_CLOEXEC) };
+            assert!(fd >= 0, "{}", io::Error::last_os_error());
+            // SAFETY: `fd` was just opened and nothing else owns it.
+            let file = unsafe { std::fs::File::from_raw_fd(fd) };
+            file.set_len(u64::try_from(page_size()).unwrap()).unwrap();
+            BACKING.set(file.as_raw_fd());
+
+            let mut slab = LockedSlab::<[u8; 64]>::new(4, false, back_with_file).unwrap();
+            let mut content = vec![0u8; slab.mapped_len()];
+            for _ in 0..3 {
+                slab.insert([0xAA; 64]).unwrap();
+            }
+            file.read_exact_at(&mut content, 0).unwrap();
+            assert_eq!(content.iter().filter(|b| **b == 0xAA).count(), 3 * 64);
+
+            drop(slab);
+            file.read_exact_at(&mut content, 0).unwrap();
+            assert!(content.iter().all(|b| *b == 0));
+        }
+    }
 }
