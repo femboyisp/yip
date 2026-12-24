@@ -10,7 +10,7 @@ documentation.workspace = true
 keywords.workspace = true
 categories.workspace = true
 rust-version.workspace = true
-description = "Post-quantum hybrid Noise-IKpsk2 + ML-KEM-512 cryptographic handshake and AEAD session ciphers for yip"
+description = "Post-quantum hybrid Noise-IKpsk2 + ML-KEM (768 by default) cryptographic handshake and AEAD session ciphers for yip"
 
 [dependencies]
 blake3 = { workspace = true }

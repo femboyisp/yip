@@ -35,6 +35,30 @@ pub(super) fn seal_gossip_reply<S: ControlSession + ?Sized>(
     ))
 }
 
+/// Seal an encoded `CTRL_SUBTAG_MDNS` payload into an authenticated,
+/// uniformly-padded `PacketType::EncryptedControl` datagram (#383).
+pub(super) fn seal_mdns_frame<S: ControlSession + ?Sized>(
+    est: &mut S,
+    encoded_ctrl: &[u8],
+    target_bucket: usize,
+) -> Option<Vec<u8>> {
+    let nonce = est.ctrl_send_nonce();
+    if nonce >= CTRL_NONCE_REKEY_THRESHOLD {
+        eprintln!(
+            "peer_manager: control send nonce saturated ({nonce}), refusing to seal mDNS frame and triggering rekey"
+        );
+        est.trigger_rekey();
+        return None;
+    }
+    est.set_ctrl_send_nonce(nonce.saturating_add(1));
+    Some(est.ctrl_codec().seal(
+        nonce,
+        crate::control_codec::INNER_TYPE_MDNS,
+        encoded_ctrl,
+        target_bucket,
+    ))
+}
+
 impl PeerManager {
     // ── membership gossip ─────────────────────────────────────────────────
 
@@ -82,6 +106,26 @@ impl PeerManager {
         // whatever the inner type, so an idle peer's found bit stays fresh.
         if relayed {
             self.note_relayed_ok(peer_idx, now_ms);
+        }
+
+        if inner_type == crate::control_codec::INNER_TYPE_MDNS {
+            if !self.mdns_enabled {
+                return DispatchOut::None;
+            }
+            let Some((kind, dns_wire)) = crate::mdns::decode_mdns_ctrl(&payload) else {
+                return DispatchOut::None;
+            };
+            let peer_node = self.peers[peer_idx].node;
+            if !self.mdns_rate_limiter.allow(peer_node, now_ms) {
+                self.metrics
+                    .record_mdns_dropped(crate::metrics::MdnsDropReason::RateLimit);
+                return DispatchOut::None;
+            }
+            if self.mdns_inbox.len() < MAX_MDNS_INBOX {
+                self.mdns_inbox
+                    .push_back((peer_node, kind, dns_wire.to_vec()));
+            }
+            return DispatchOut::None;
         }
 
         if inner_type != crate::control_codec::INNER_TYPE_GOSSIP {
@@ -1372,5 +1416,130 @@ mod tests {
             matches!(out_dropped, DispatchOut::None),
             "plaintext gossip must be dropped when allow_plaintext_gossip is false"
         );
+    }
+
+    #[test]
+    fn mdns_ctrl_ignored_when_disabled_and_queued_when_enabled() {
+        use crate::control_codec::INNER_TYPE_MDNS;
+        use crate::mdns::{decode_mdns_ctrl, encode_mdns_ctrl, MdnsCtrlKind};
+
+        let local = generate_keypair();
+        let peer = generate_keypair();
+        let peer_ep: SocketAddr = "192.0.2.55:5000".parse().unwrap();
+        let peer_node = yip_rendezvous::node_id(&peer.public);
+
+        let cfg = PeerConfig::new(peer.public, Some(peer_ep));
+        let mut pm = PeerManager::new(
+            local.private,
+            local.public,
+            &[cfg],
+            TunnelMode::L3Tun,
+            None,
+            None,
+            false,
+        );
+
+        let auth_key = [0x77u8; 16];
+        let (init_ctrl, resp_ctrl) = derive_control_keys(&auth_key);
+        let local_est = crate::handshake::Established {
+            session: yip_crypto::Session::from_raw_keys(&[1u8; 32], &[2u8; 32], 0, 1).unwrap(),
+            auth_key,
+            hp_key: [0u8; 16],
+            raw_send_key: [1u8; 32],
+            raw_recv_key: [2u8; 32],
+            ctrl_codec: ControlCodec::new(init_ctrl, resp_ctrl),
+            ctrl_send_nonce: 0,
+            ctrl_replay: ReplayWindow::new(),
+        };
+        let peer_codec = ControlCodec::new(resp_ctrl, init_ctrl);
+        let mut peer_replay = ReplayWindow::new();
+
+        const TAG: u64 = 0xfeed_face_cafe_babe;
+        let dp = DataPlane::new(local_est, TAG, TunnelMode::L3Tun, peer_ep, false, 1200);
+        pm.peers[0].state =
+            PeerSessionState::Established(Box::new(crate::epoch::EpochSet::new(Box::new(dp), 0)));
+        pm.by_tag.insert(TAG, 0);
+
+        let query_wire = vec![0x00, 0x01, 0x02, 0x03, 0x04];
+        let resp_wire = vec![0x84, 0x00, 0x00, 0x00, 0x00, 0x01];
+
+        // 1. Default mdns = off: inbound CTRL_SUBTAG_MDNS silently ignored; outbound refused.
+        assert!(!pm.mdns_enabled());
+        let enc0 = encode_mdns_ctrl(MdnsCtrlKind::Query, &query_wire).unwrap();
+        let dg0 = peer_codec.seal(0, INNER_TYPE_MDNS, &enc0, OBF_MTU_BUDGET);
+        assert!(matches!(pm.on_udp(peer_ep, &dg0, 1_000), DispatchOut::None));
+        assert!(pm.take_mdns_inbox().is_empty());
+        assert!(!pm.queue_mdns_frame(peer_node, MdnsCtrlKind::Response, &resp_wire));
+        assert_eq!(pm.broadcast_mdns_query(&query_wire), 0);
+
+        // 2. Enable mdns with rate_limit = 1 (burst = 2).
+        pm.set_mdns_config(true, 1);
+        assert!(pm.mdns_enabled());
+
+        let enc1 = encode_mdns_ctrl(MdnsCtrlKind::Query, &query_wire).unwrap();
+        let dg1 = peer_codec.seal(1, INNER_TYPE_MDNS, &enc1, OBF_MTU_BUDGET);
+        let enc2 = encode_mdns_ctrl(MdnsCtrlKind::Response, &resp_wire).unwrap();
+        let dg2 = peer_codec.seal(2, INNER_TYPE_MDNS, &enc2, OBF_MTU_BUDGET);
+        let dg3 = peer_codec.seal(3, INNER_TYPE_MDNS, &enc1, OBF_MTU_BUDGET);
+
+        assert!(matches!(pm.on_udp(peer_ep, &dg1, 1_000), DispatchOut::None));
+        assert!(matches!(pm.on_udp(peer_ep, &dg2, 1_000), DispatchOut::None));
+        // 3rd frame at same timestamp exceeds burst (2) and is rate-limited.
+        assert!(matches!(pm.on_udp(peer_ep, &dg3, 1_000), DispatchOut::None));
+
+        let inbox = pm.take_mdns_inbox();
+        assert_eq!(inbox.len(), 2);
+        assert_eq!(
+            inbox[0],
+            (peer_node, MdnsCtrlKind::Query, query_wire.clone())
+        );
+        assert_eq!(
+            inbox[1],
+            (peer_node, MdnsCtrlKind::Response, resp_wire.clone())
+        );
+
+        // After 1000ms refill, another frame is accepted.
+        let dg4 = peer_codec.seal(4, INNER_TYPE_MDNS, &enc1, OBF_MTU_BUDGET);
+        assert!(matches!(pm.on_udp(peer_ep, &dg4, 2_000), DispatchOut::None));
+        assert_eq!(pm.take_mdns_inbox().len(), 1);
+
+        // 2b. Inbox cap (MAX_MDNS_INBOX) strictly bounds queued inbound frames.
+        pm.set_mdns_config(true, 10_000);
+        for seq in 10u64..(10 + super::MAX_MDNS_INBOX as u64 + 2) {
+            let dg = peer_codec.seal(seq, INNER_TYPE_MDNS, &enc1, OBF_MTU_BUDGET);
+            assert!(matches!(pm.on_udp(peer_ep, &dg, 2_050), DispatchOut::None));
+        }
+        assert_eq!(pm.take_mdns_inbox().len(), super::MAX_MDNS_INBOX);
+
+        // 3. Outbound queue_mdns_frame & broadcast_mdns_query seal as INNER_TYPE_MDNS.
+        assert!(pm.queue_mdns_frame(peer_node, MdnsCtrlKind::Response, &resp_wire));
+        assert_eq!(pm.broadcast_mdns_query(&query_wire), 1);
+
+        let dgs = pm
+            .tick_dispatch(2_100)
+            .expect("must emit queued mDNS frames");
+        let mut opened = Vec::new();
+        for d in dgs {
+            if d.bytes.first() == Some(&(PacketType::EncryptedControl as u8)) {
+                let (inner_type, payload) = peer_codec
+                    .open(&mut peer_replay, &d.bytes, false)
+                    .expect("peer must authenticate outbound mDNS control frame");
+                assert_eq!(inner_type, INNER_TYPE_MDNS);
+                let (kind, wire) = decode_mdns_ctrl(&payload).unwrap();
+                opened.push((kind, wire.to_vec()));
+            }
+        }
+        assert_eq!(
+            opened,
+            vec![
+                (MdnsCtrlKind::Response, resp_wire),
+                (MdnsCtrlKind::Query, query_wire),
+            ]
+        );
+
+        // 4. Peer disconnect/revocation queues node in take_mdns_evicted_peers().
+        pm.drop_session(0, 2_200);
+        assert_eq!(pm.take_mdns_evicted_peers(), vec![peer_node]);
+        assert!(pm.take_mdns_evicted_peers().is_empty());
     }
 }

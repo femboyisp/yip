@@ -2,6 +2,7 @@
 
 use super::testutil::*;
 use super::*;
+use crate::ctrl_routes::tests::FakeIp;
 use crate::ctrl_routes::Route;
 use crate::ctrl_verify::testkit::unsigned;
 use ed25519_dalek::{Signer as _, SigningKey};
@@ -40,6 +41,7 @@ fn delta(full: bool, upsert: Vec<CtrlPeer>, remove: Vec<String>) -> NetmapDelta 
         remove_peers: remove,
         keepalive: false,
         relays: None,
+        dns: None,
     }
 }
 
@@ -107,23 +109,16 @@ fn a_default_route_or_one_over_this_node_is_not_installed() {
         vec![v4("10.55.0.2/32"), v4("192.168.9.0/24")]
     );
 
-    // With control_allow_exit the default route is kept, as two /1 halves
-    // (never replacing the host's default), with the peer's endpoint pinned
-    // outside them.
+    // With control_allow_exit it is, but no full tunnel goes in the kernel.
     pm.set_ctrl_allow_exit(true);
     pm.apply_netmap_delta(&delta(
         true,
         vec![ctrl_peer(b, Some("10.55.0.2/32"), &["0.0.0.0/0"])],
         vec![],
     ));
-    let k = pm.ctrl_desired_routes();
-    assert!(!k.contains(&Route::v4(Ipv4Addr::UNSPECIFIED, 0)));
-    assert!(k.contains(&Route::v4(Ipv4Addr::UNSPECIFIED, 1)));
-    assert!(k.contains(&Route::v4("128.0.0.0".parse().unwrap(), 1)));
-    assert!(
-        k.contains(&Route::Bypass("192.0.2.10".parse().unwrap())),
-        "{k:?}"
-    );
+    assert!(!pm
+        .ctrl_desired_routes()
+        .contains(&Route::v4(Ipv4Addr::UNSPECIFIED, 0)));
     // The exit peer still owns 0.0.0.0/0 for the data plane.
     assert!(pm.peer_routes_v4(&b).contains(&v4("0.0.0.0/0")));
 }
@@ -237,13 +232,18 @@ fn static_peers_and_allowed_ips_survive_the_controller() {
 fn a_removed_peer_loses_its_kernel_routes() {
     let mut pm = plain_pm();
     let b = generate_keypair().public;
+    // Only the configured peer's own address.
+    pm.apply_netmap_delta(&delta(true, vec![], vec![]));
+    let before = pm.ctrl_desired_routes().clone();
+    assert_eq!(before.len(), 1);
     pm.apply_netmap_delta(&delta(
         true,
         vec![ctrl_peer(b, Some("10.55.0.2/32"), &[])],
         vec![],
     ));
-    assert!(!pm.ctrl_desired_routes().is_empty());
+    assert_eq!(pm.ctrl_desired_routes().len(), 3, "its two addresses");
     pm.apply_netmap_delta(&delta(false, vec![], vec![hex(&b)]));
+    assert_eq!(*pm.ctrl_desired_routes(), before);
     // What stays is the configured peers' own /128s.
     assert!(!pm
         .ctrl_desired_routes()
@@ -430,31 +430,274 @@ fn offline_client_with(
 }
 
 #[test]
-fn the_route_thread_starts_only_on_shard_0_with_a_device_and_a_client() {
+fn the_route_thread_starts_once_on_shard_0_with_a_device() {
+    let ip = FakeIp::default();
+    let start = |pm: &mut PeerManager, dev: &str| {
+        pm.start_route_sync_on(Box::new(ip.clone()), dev, true);
+        pm.ctrl_route_sync.is_some()
+    };
     let mut pm = plain_pm();
-    pm.set_ctrl_sync(Some(offline_client(None)));
-    assert!(pm.ctrl_route_sync.is_none(), "no device named");
-
-    let mut pm = plain_pm();
-    pm.set_ctrl_route_device(Some(String::new()));
-    pm.set_ctrl_sync(Some(offline_client(None)));
-    assert!(pm.ctrl_route_sync.is_none(), "an empty device is none");
-
-    let mut pm = plain_pm();
-    pm.set_ctrl_route_device(Some("yipd-test-nodev".into()));
-    pm.set_ctrl_sync(None);
-    assert!(pm.ctrl_route_sync.is_none(), "no client");
-    pm.set_ctrl_sync(Some(offline_client(None)));
-    assert!(pm.ctrl_route_sync.is_some());
-
+    assert!(!start(&mut pm, ""), "no device");
     let mut worker = plain_pm();
     worker.set_shard_id(1);
-    worker.set_ctrl_route_device(Some("yipd-test-nodev".into()));
-    worker.set_ctrl_sync(Some(offline_client(None)));
     assert!(
-        worker.ctrl_route_sync.is_none(),
+        !start(&mut worker, "yip0"),
         "workers leave routes to shard 0"
     );
+    assert!(ip.0.lock().unwrap().changes.is_empty());
+    // No controller is needed: static routes go the same way.
+    assert!(start(&mut pm, "yip0"));
+    assert!(ip.has("fd00::/8"));
+}
+
+fn wait_for(what: &dyn Fn() -> bool) {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while !what() {
+        assert!(std::time::Instant::now() < deadline);
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+}
+
+/// Routes wanted before the thread runs reach the kernel when it starts
+/// (they used to be recorded as sent), and so do later ones.
+#[test]
+fn every_source_of_routes_reaches_the_kernel() {
+    let mut pm = plain_pm();
+    let b = generate_keypair().public;
+    let snapshot = |routes: &[&str]| {
+        delta(
+            true,
+            vec![ctrl_peer(b, Some("10.55.0.2/32"), routes)],
+            vec![],
+        )
+    };
+    pm.apply_netmap_delta(&snapshot(&[]));
+    pm.set_peer_allowed_ips([([9; 32], vec![v4("172.16.0.0/16")])].into());
+    pm.set_peer_allowed_ips_v6([([9; 32], vec![v6("fd12::/48")])].into());
+    let ip = FakeIp::default();
+    pm.start_route_sync_on(Box::new(ip.clone()), "yip0", false);
+    for r in ["10.55.0.2/32", "172.16.0.0/16", "fd12::/48"] {
+        assert!(ip.has(r), "{r}");
+    }
+    assert!(!ip.has("fd00::/8"));
+    pm.apply_netmap_delta(&snapshot(&["10.55.0.128/25"]));
+    wait_for(&|| ip.has("10.55.0.128/25"));
+}
+
+/// No single peer's routes are a full tunnel, all of them together are.
+#[test]
+fn a_full_tunnel_split_across_peers_is_withheld() {
+    let mut pm = plain_pm();
+    let ip = FakeIp::default();
+    let peers = |n: u8| -> HashMap<[u8; 32], Vec<(Ipv4Addr, u8)>> {
+        (1..=n)
+            .map(|a| ([a; 32], vec![(Ipv4Addr::new(a, 0, 0, 0), 8)]))
+            .collect()
+    };
+    let recount = |pm: &mut PeerManager| {
+        // A reload ends in the same recount as this.
+        pm.apply_netmap_delta(&delta(true, vec![], vec![]));
+        pm.routes_not_installed().len()
+    };
+    pm.set_peer_allowed_ips(peers(1));
+    pm.start_route_sync_on(Box::new(ip.clone()), "yip0", true);
+    assert!(ip.has("1.0.0.0/8") && pm.routes_not_installed().is_empty());
+    pm.set_peer_allowed_ips(peers(3));
+    pm.set_peer_allowed_ips_v6([([9; 32], vec![v6("fc00::/7")])].into());
+    assert_eq!(recount(&mut pm), 3, "private IPv6 does not count");
+    wait_for(&|| ip.has("fc00::/7") && !ip.has("1.0.0.0/8"));
+    pm.set_peer_allowed_ips(peers(1));
+    assert_eq!(recount(&mut pm), 0);
+    wait_for(&|| ip.has("1.0.0.0/8"));
+}
+
+/// The controller could otherwise take a subnet out of the tunnel, and into
+/// the clear, by offering enough others beside it.
+#[test]
+fn an_offer_from_the_controller_keeps_no_configured_route_out() {
+    let mut pm = plain_pm();
+    pm.set_ctrl_allow_exit(true);
+    pm.set_peer_allowed_ips([([9; 32], vec![v4("11.0.0.0/8"), v4("192.0.2.0/24")])].into());
+    let ip = FakeIp::default();
+    pm.start_route_sync_on(Box::new(ip.clone()), "yip0", false);
+    let b = generate_keypair().public;
+    let offer = ["128.0.0.0/2", "12.0.0.0/8", "198.51.100.0/24"];
+    pm.apply_netmap_delta(&delta(
+        true,
+        vec![ctrl_peer(b, Some("10.55.0.2/32"), &offer)],
+        vec![],
+    ));
+    wait_for(&|| ip.has("10.55.0.2/32"));
+    assert!(ip.has("11.0.0.0/8") && ip.has("192.0.2.0/24"));
+    let out: Vec<String> = pm
+        .routes_not_installed()
+        .into_iter()
+        .map(|r| r.route)
+        .collect();
+    assert_eq!(out, ["198.51.100.0/24", "12.0.0.0/8", "128.0.0.0/2"]);
+}
+
+/// Without the mesh prefix route, only its own `/128` leads to a peer.
+#[test]
+fn a_peer_added_by_hand_has_its_route_until_it_is_removed() {
+    let mut pm = plain_pm();
+    let ip = FakeIp::default();
+    pm.start_route_sync_on(Box::new(ip.clone()), "yip0", false);
+    let b = generate_keypair().public;
+    let start = std::time::Instant::now();
+    let run = |pm: &mut PeerManager, cmd| {
+        crate::control::dispatch_cmd(pm, cmd, "yip0", start);
+    };
+    let add = |transport: Option<&str>| crate::control::ControlCmd::AddPeer {
+        public_key: hex(&b),
+        endpoint: None,
+        transport: transport.map(Into::into),
+        alias: None,
+        pq_public_key: None,
+    };
+    let route = node_addr(&b).to_string() + "/128";
+    for transport in [None, Some("poll")] {
+        run(&mut pm, add(transport));
+        wait_for(&|| ip.has(&route));
+        // As after a reload.
+        pm.sync_kernel_routes();
+        assert!(pm
+            .ctrl_desired_routes()
+            .contains(&Route::v6(node_addr(&b), 128)));
+        let remove = crate::control::ControlCmd::RemovePeer {
+            public_key: hex(&b),
+        };
+        run(&mut pm, remove);
+        wait_for(&|| !ip.has(&route));
+    }
+}
+
+/// With the mesh prefix routed, configured peers and the controller's keep a
+/// route of their own, which wins over any shorter one of the host.
+#[test]
+fn known_peers_have_their_own_route_beside_the_mesh_prefix() {
+    let mut pm = plain_pm();
+    pm.start_route_sync_on(Box::new(FakeIp::default()), "yip0", true);
+    let [ctrl, found] = [(); 2].map(|()| generate_keypair().public);
+    pm.apply_netmap_delta(&delta(
+        true,
+        vec![ctrl_peer(ctrl, Some("10.55.0.2/32"), &[])],
+        vec![],
+    ));
+    pm.add_peer(PeerConfig {
+        public_key: found,
+        endpoint: None,
+        alias: None,
+        kem: None,
+        pq_public_key: None,
+    })
+    .unwrap();
+    pm.sync_kernel_routes();
+    let has = |a| pm.ctrl_desired_routes().contains(&Route::v6(a, 128));
+    assert!(pm.peers[0].is_static && has(pm.peers[0].addr));
+    assert!(has(node_addr(&ctrl)));
+    assert!(!has(node_addr(&found)), "the prefix route leads there");
+}
+
+/// On a device that does not exist: `ip` changes nothing.
+#[test]
+fn the_route_thread_starts_with_the_real_ip_too() {
+    let mut pm = plain_pm();
+    pm.start_route_sync("yipd-no-dev", false);
+    assert!(pm.ctrl_route_sync.is_some());
+    assert!(!pm.routes_not_installed().is_empty());
+}
+
+/// An older version's default route on a persistent device: status must not
+/// say that the traffic leaves by the host's own route.
+#[test]
+fn status_knows_a_default_route_left_on_the_device() {
+    let mut pm = plain_pm();
+    pm.set_peer_allowed_ips([([9; 32], vec![v4("0.0.0.0/0")])].into());
+    pm.set_peer_allowed_ips_v6([([9; 32], vec![v6("::/0")])].into());
+    let ip = FakeIp::default();
+    ip.0.lock().unwrap().main = vec![("default".into(), "dev yip0 scope link".into())];
+    pm.start_route_sync_on(Box::new(ip.clone()), "yip0", false);
+    let warnings = pm.route_warnings();
+    assert_eq!(warnings.len(), 1, "{warnings:?}");
+    assert!(warnings[0].starts_with("0.0.0.0/0 on yip0, not installed by this yipd"));
+    let out = pm.routes_not_installed();
+    assert_eq!(out[0].reason, crate::ctrl_routes::FULL_TUNNEL_BUT_ROUTED);
+    assert_eq!(out[1].reason, crate::ctrl_routes::FULL_TUNNEL);
+}
+
+/// Vetting drops the half that holds this node's own address. The other one is
+/// still half the internet, and stays out as well.
+#[test]
+fn the_half_that_vetting_leaves_of_a_full_tunnel_is_withheld() {
+    let mut pm = plain_pm();
+    pm.set_local_ipv4(Some(v4("10.55.0.1/16")));
+    pm.set_ctrl_allow_exit(true);
+    let b = generate_keypair().public;
+    let halves = ["0.0.0.0/1", "128.0.0.0/1"];
+    pm.apply_netmap_delta(&delta(
+        true,
+        vec![ctrl_peer(b, Some("10.55.0.2/32"), &halves)],
+        vec![],
+    ));
+    let ip = FakeIp::default();
+    pm.start_route_sync_on(Box::new(ip.clone()), "yip0", false);
+    let kept = pm.peer_routes_v4(&b);
+    assert!(!kept.contains(&v4(halves[0])) && kept.contains(&v4(halves[1])));
+    assert!(ip.has("10.55.0.2/32"));
+    assert!(!ip.has(halves[0]) && !ip.has(halves[1]));
+    let out = pm.routes_not_installed();
+    assert_eq!(out.len(), 1, "{out:?}");
+    assert_eq!(out[0].route, halves[1]);
+}
+
+/// Static, reloaded or offered by the controller: a full tunnel never reaches
+/// the kernel, whatever `control_allow_exit` says. The mesh stays up, and the
+/// peer may still send from any address, for an operator who adds the routes.
+#[test]
+fn a_full_tunnel_is_withheld_from_every_source() {
+    let mut pm = plain_pm();
+    pm.set_ctrl_allow_exit(true);
+    let b = generate_keypair().public;
+    let halves = vec![v4("0.0.0.0/1"), v4("128.0.0.0/1"), v4("192.168.7.0/24")];
+    pm.set_peer_allowed_ips([([9; 32], halves)].into());
+    pm.set_peer_allowed_ips_v6([([9; 32], vec![v6("::/0")])].into());
+    let ip = FakeIp::default();
+    pm.start_route_sync_on(Box::new(ip.clone()), "yip0", false);
+    let left_out = |pm: &PeerManager| -> Vec<String> {
+        let l = pm.routes_not_installed();
+        assert!(l.iter().all(|r| r.reason.contains("not supported yet")));
+        l.into_iter().map(|r| r.route).collect()
+    };
+    assert_eq!(left_out(&pm), ["0.0.0.0/1", "128.0.0.0/1", "::/0"]);
+    assert!(ip.has("192.168.7.0/24"), "named beside it");
+    assert!(pm.peer_routes_v4(&[9; 32]).contains(&v4("128.0.0.0/1")));
+
+    // A configured /1 would keep the controller off the addresses in it.
+    pm.set_peer_allowed_ips(HashMap::new());
+    pm.apply_netmap_delta(&delta(
+        true,
+        vec![ctrl_peer(b, Some("10.55.0.2/32"), &["0.0.0.0/0"])],
+        vec![],
+    ));
+    wait_for(&|| ip.has("10.55.0.2/32"));
+    assert_eq!(left_out(&pm), ["0.0.0.0/0", "::/0"]);
+    assert!(pm.peer_routes_v4(&b).contains(&v4("0.0.0.0/0")));
+
+    // Half of one, and the peer's own address beside it.
+    pm.apply_netmap_delta(&delta(
+        true,
+        vec![ctrl_peer(b, Some("10.55.0.2/32"), &["128.0.0.0/1"])],
+        vec![],
+    ));
+    assert!(pm
+        .ctrl_desired_routes()
+        .contains(&Route::v4("10.55.0.2".parse().unwrap(), 32)));
+    let k = ip.0.lock().unwrap();
+    assert!(k
+        .changes
+        .iter()
+        .all(|c| !c.contains("/0 ") && !c.contains("/1 ")));
 }
 
 /// A member this node only discovered through the mesh (gossip, not its
@@ -708,71 +951,6 @@ fn a_vetted_delta_never_touches_a_static_peer_and_follows_endpoint_moves() {
         pm.peers[ib].endpoint,
         Some("192.0.2.11:443".parse().unwrap())
     );
-}
-
-#[test]
-fn an_exit_route_pins_the_controller_once_it_is_resolved() {
-    let mut pm = plain_pm();
-    pm.set_ctrl_allow_exit(true);
-    let b = generate_keypair().public;
-    pm.apply_netmap_delta(&delta(
-        true,
-        vec![ctrl_peer(b, Some("10.55.0.2/32"), &["0.0.0.0/0"])],
-        vec![],
-    ));
-    let ctrl: std::net::IpAddr = "192.0.2.99".parse().unwrap();
-    assert!(!pm.ctrl_desired_routes().contains(&Route::Bypass(ctrl)));
-    let opts = crate::ctrl_client::CtrlOptions {
-        insecure: true,
-        ..Default::default()
-    };
-    let client = crate::ctrl_client::CtrlSyncClient::start(
-        "http://192.0.2.99:9",
-        &opts,
-        "m".into(),
-        "n".into(),
-        SigningKey::from_bytes(&[7; 32]),
-        crate::ctrl_client::Advertise::default(),
-        None,
-        crate::ctrl_client::NetmapPin::default(),
-    )
-    .unwrap();
-    pm.set_ctrl_sync(Some(client));
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
-    while !pm.ctrl_desired_routes().contains(&Route::Bypass(ctrl)) {
-        assert!(
-            std::time::Instant::now() < deadline,
-            "{:?}",
-            pm.ctrl_desired_routes()
-        );
-        pm.poll_ctrl_sync();
-        std::thread::sleep(std::time::Duration::from_millis(10));
-    }
-}
-
-#[test]
-fn a_roaming_exit_peer_is_re_pinned_at_its_new_address() {
-    let mut pm = plain_pm();
-    pm.set_ctrl_allow_exit(true);
-    pm.set_ctrl_sync(Some(offline_client(None)));
-    let b = generate_keypair().public;
-    pm.apply_netmap_delta(&delta(
-        true,
-        vec![ctrl_peer(b, Some("10.55.0.2/32"), &["0.0.0.0/0"])],
-        vec![],
-    ));
-    let old: std::net::IpAddr = "192.0.2.10".parse().unwrap();
-    let new: std::net::IpAddr = "203.0.113.5".parse().unwrap();
-    assert!(pm.ctrl_desired_routes().contains(&Route::Bypass(old)));
-    let idx = pm.index_of_pubkey(&b).unwrap();
-    // Same address, new port: nothing to re-pin.
-    pm.set_endpoint(idx, Some("192.0.2.10:999".parse().unwrap()));
-    assert!(!pm.ctrl_underlay_dirty);
-    pm.set_endpoint(idx, Some(std::net::SocketAddr::new(new, 443)));
-    pm.poll_ctrl_sync();
-    assert!(pm.ctrl_desired_routes().contains(&Route::Bypass(new)));
-    assert!(!pm.ctrl_desired_routes().contains(&Route::Bypass(old)));
-    assert!(!pm.ctrl_underlay_dirty);
 }
 
 // ── #371: restarting from the sealed map while yip-ctrl is down ────────
@@ -1325,4 +1503,193 @@ fn a_configured_host_relay_keeps_its_state_when_the_controller_names_its_address
     assert_eq!(pm.peers[0].relay_track.found, 1);
     // Not re-registered: its refresh timer was kept.
     assert!(!registered_at(&tick_out(&mut pm, 2_000)).contains(&mock_server()));
+}
+
+/// A peer gets its own `/128` for any one of four reasons (static, the
+/// controller's, the operator's, or no `fd00::/8` route), and not without one.
+#[test]
+fn each_reason_alone_gives_a_peer_its_own_128() {
+    let pk = [1u8; 32];
+    let mesh_v6 = Route::v6(
+        Ipv6Addr::new(0xfd00, 0, 0, 0, 0, 0, 0, 0),
+        crate::addr::MESH_PREFIX_LEN,
+    );
+    // (is_static, controller's, operator's, mesh prefix route)
+    let cases = [
+        ((true, false, false, true), true),
+        ((false, true, false, true), true),
+        ((false, false, true, true), true),
+        ((false, false, false, false), true),
+        ((false, false, false, true), false),
+    ];
+    for ((is_static, ctrl, operator, prefix), wanted) in cases {
+        let mut pm = test_peer_manager();
+        let i = pm.index_of_pubkey(&pk).unwrap();
+        pm.peers[i].is_static = is_static;
+        if ctrl {
+            pm.ctrl_peers.insert(pk);
+        }
+        if operator {
+            pm.operator_peers.insert(pk);
+        }
+        pm.mesh_prefix_route = prefix;
+        pm.sync_kernel_routes();
+        let own = Route::v6(pm.peers[i].addr, 128);
+        let mut want = std::collections::BTreeSet::new();
+        if prefix {
+            want.insert(mesh_v6);
+        }
+        if wanted {
+            want.insert(own);
+        }
+        assert_eq!(
+            *pm.ctrl_desired_routes(),
+            want,
+            "static {is_static}, controller {ctrl}, operator {operator}, prefix {prefix}"
+        );
+    }
+}
+
+#[test]
+fn vet_netmap_delta_filters_invalid_looping_and_oversized_split_dns_rules() {
+    use yip_dns::split::{MAX_SPLIT_DNS_RULES, MAX_SPLIT_DNS_UPSTREAMS};
+    use yip_proto::ctrl::{CtrlDnsConfig, CtrlSplitDnsRule};
+
+    let pm = plain_pm();
+    let self_v6 = node_addr(&pm.local_pub);
+
+    let mut rules = vec![
+        // Valid rule with mixed-case domain, trailing dot, and mix of good + bad upstreams.
+        CtrlSplitDnsRule {
+            domain: "Corp.Example.".into(),
+            upstreams: vec![
+                self_v6.to_string(),
+                format!("[{self_v6}]:5353"),
+                "127.0.0.53".into(),
+                "127.0.0.54:53".into(),
+                "0.0.0.0".into(),
+                "::".into(),
+                "::ffff:0.0.0.0".into(),
+                "224.0.0.251".into(),
+                "ff02::fb".into(),
+                "10.0.0.1:0".into(),
+                "10.0.0.1".into(),
+                "10.0.0.2:5353".into(),
+                "10.0.0.2:5353".into(), // duplicate
+                "10.0.0.3".into(),
+                "10.0.0.4".into(),
+                "10.0.0.5".into(), // exceeds MAX_SPLIT_DNS_UPSTREAMS (4)
+            ],
+        },
+        // Duplicate domain (case-insensitive) -> skipped.
+        CtrlSplitDnsRule {
+            domain: "corp.example".into(),
+            upstreams: vec!["10.9.9.9".into()],
+        },
+        // Invalid domains -> skipped.
+        CtrlSplitDnsRule {
+            domain: "singlelabel".into(),
+            upstreams: vec!["10.0.0.1".into()],
+        },
+        CtrlSplitDnsRule {
+            domain: "bad..example".into(),
+            upstreams: vec!["10.0.0.1".into()],
+        },
+        // All-looping upstreams -> rule dropped.
+        CtrlSplitDnsRule {
+            domain: "loop.example".into(),
+            upstreams: vec![
+                self_v6.to_string(),
+                "127.0.0.53".into(),
+                "127.0.0.54".into(),
+            ],
+        },
+    ];
+    // Add 70 more valid rules to verify MAX_SPLIT_DNS_RULES (64) cap.
+    for i in 0..70 {
+        rules.push(CtrlSplitDnsRule {
+            domain: format!("r{i}.example"),
+            upstreams: vec!["10.1.0.53".into()],
+        });
+    }
+
+    let mut d = delta(true, vec![], vec![]);
+    d.dns = Some(CtrlDnsConfig {
+        mesh_name: Some("Acme".into()),
+        split_dns: rules,
+    });
+
+    let vetted = pm.vet_netmap_delta(&d);
+    let dns = vetted.dns.as_ref().expect("vetted dns present");
+    assert_eq!(dns.mesh_name.as_deref(), Some("acme"));
+    assert_eq!(dns.split_dns.len(), MAX_SPLIT_DNS_RULES);
+    assert_eq!(dns.split_dns[0].domain, "corp.example");
+    assert_eq!(dns.split_dns[0].upstreams.len(), MAX_SPLIT_DNS_UPSTREAMS);
+    assert_eq!(
+        dns.split_dns[0].upstreams,
+        vec![
+            "10.0.0.1:53".to_string(),
+            "10.0.0.2:5353".to_string(),
+            "10.0.0.3:53".to_string(),
+            "10.0.0.4:53".to_string(),
+        ]
+    );
+    assert!(!dns.split_dns.iter().any(|r| r.domain == "loop.example"));
+
+    // Invalid mesh_name is dropped to None.
+    let mut bad_name = delta(true, vec![], vec![]);
+    bad_name.dns = Some(CtrlDnsConfig {
+        mesh_name: Some("localhost".into()),
+        split_dns: vec![],
+    });
+    let vetted_bad = pm.vet_netmap_delta(&bad_name);
+    assert_eq!(vetted_bad.dns.as_ref().unwrap().mesh_name, None);
+}
+
+#[test]
+fn apply_vetted_netmap_delta_stores_ctrl_split_dns_and_respects_local_network_name() {
+    use yip_dns::split::RuleOrigin;
+    use yip_proto::ctrl::{CtrlDnsConfig, CtrlSplitDnsRule};
+
+    let mut pm = plain_pm();
+    assert_eq!(pm.network_name(), crate::config::DEFAULT_NETWORK_NAME);
+    assert!(pm.ctrl_split_dns().is_empty());
+
+    let mut d = delta(true, vec![], vec![]);
+    d.dns = Some(CtrlDnsConfig {
+        mesh_name: Some("acme".into()),
+        split_dns: vec![CtrlSplitDnsRule {
+            domain: "corp.example".into(),
+            upstreams: vec!["10.0.0.53:53".into()],
+        }],
+    });
+    let vetted = pm.vet_netmap_delta(&d);
+    pm.apply_vetted_netmap_delta(&vetted);
+
+    assert_eq!(pm.ctrl_mesh_name(), Some("acme"));
+    assert_eq!(pm.network_name(), "acme");
+    assert_eq!(pm.ctrl_split_dns().len(), 1);
+    assert_eq!(pm.ctrl_split_dns()[0].domain, "corp.example");
+    assert_eq!(pm.ctrl_split_dns()[0].origin, RuleOrigin::Controller);
+    assert_eq!(
+        pm.ctrl_split_dns()[0].upstreams,
+        vec!["10.0.0.53:53".parse::<SocketAddr>().unwrap()]
+    );
+
+    // Local `network_name` override takes precedence over controller `mesh_name`.
+    pm.set_naming_config(None, Some("localnet".into()), "internal".into());
+    assert_eq!(pm.network_name(), "localnet");
+    assert_eq!(pm.ctrl_mesh_name(), Some("acme"));
+
+    // Keepalive delta leaves stored controller split-DNS intact.
+    let mut ka = delta(false, vec![], vec![]);
+    ka.keepalive = true;
+    ka.dns = Some(CtrlDnsConfig {
+        mesh_name: None,
+        split_dns: vec![],
+    });
+    let vetted_ka = pm.vet_netmap_delta(&ka);
+    assert_eq!(vetted_ka.dns, None);
+    pm.apply_vetted_netmap_delta(&vetted_ka);
+    assert_eq!(pm.ctrl_split_dns().len(), 1);
 }

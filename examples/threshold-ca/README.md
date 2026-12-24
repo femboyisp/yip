@@ -38,7 +38,7 @@ Unlike the offline single-key CA model where an operator holds the master privat
 - **Standard Ed25519 Certificates**: FROST signatures aggregate linearly into standard 64-byte Ed25519 signatures. Mesh nodes, root sets, and verifiers validate threshold-issued certificates identically to single-signer certificates with zero wire-format changes.
 - **Single-Round (1-RTT) Online Enrollment**: Signers pre-generate nonce commitment pools (`frost_ed25519::round1::preprocess`) and register them with the coordinator, eliminating Round 1 commitment exchange at enrollment time.
 - **Asynchronous Fault Tolerance (ROAST)**: Certificate issuance succeeds as long as any *t* of *n* signers respond, even if *n* - *t* signers are offline, high-latency, or malicious.
-- **Rollback-Immune Nonce Vault**: Ephemeral nonces are memory-locked (`libc::mlock`), wiped immediately on single-use consumption (`take_once`), and bound to monotonic 128-bit CSPRNG boot epochs to defeat VM snapshot key-recovery attacks.
+- **Single-Use Nonce Vault**: Ephemeral nonces are held only in memory (not `mlock`ed), removed on single-use consumption (`take_once`), and bound to 128-bit CSPRNG boot epochs, so a signer refuses nonces from before a restart. A restored VM snapshot restores the vault too, so this is not snapshot-rollback protection.
 - **Automated Lifecycle**: Nodes running `yipd` automatically monitor certificate lifetime and renew in the background at ≥ 70% of TTL.
 
 ---
