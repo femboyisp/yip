@@ -183,7 +183,7 @@ sudo cp /usr/share/yip/example.config /etc/yip/yipd.conf   # and edit it
 sudo systemctl enable --now yipd                            # Alpine: rc-update add yipd && rc-service yipd start
 ```
 
-Upgrading a package (from v0.2.1 on) never restarts `yipd`, since that drops its tunnels, nor `yip-rendezvous` or `yip-ctrl`: they keep running the old binaries. The upgrade says which are still running and how to restart them, for example `yip: still running the version it was started with: yipd(pid 812).` followed by `When convenient: systemctl restart <service>`. Restart each when it suits you. Removing the package stops the services first (systemd, OpenRC, runit; on Void it also removes the `/var/service` links).
+Upgrading a package (from v0.2.1 on) never restarts `yipd`, since that drops its tunnels, nor `yip-rendezvous` or `yip-ctrl`: they keep running the old binaries. The upgrade says which are still running and how to restart them, for example `yip: still running the version it was started with: yipd(pid 812).` followed by `When convenient: systemctl restart <service>`. Restart each when it suits you, except when going from 0.2.x to 0.3.0: then restart all nodes together, since a restarted node cannot connect to one still on 0.2.x. Read [Upgrading from 0.2.x](../CHANGELOG.md#upgrading-from-02x) first. Removing the package stops the services first (systemd, OpenRC, runit; on Void it also removes the `/var/service` links).
 
 ### Nix and NixOS
 
@@ -258,7 +258,7 @@ uci set yip.main.enabled=1 && uci commit yip
 service yipd enable && service yipd start
 ```
 
-Upgrading the package leaves a running `yipd` alone and says so: on OpenWrt 24.10, opkg calls the installed init script's `stop` and then `start` on upgrade, and yip's init scripts skip that `stop`; on 25.12, apk calls only `start`. Either way procd keeps the unchanged instance. Restart it with `service yipd restart` when convenient. **On OpenWrt 24.10 the upgrade from v0.2.1 is the exception:** opkg runs v0.2.1's own init script, which has no such skip, so that one upgrade stops and restarts `yipd` and `yip-rendezvous` (if enabled), dropping the tunnels briefly. Removing the package stops it. `/etc/yip/` and `/etc/config/yip` are kept across sysupgrade. To route through the mesh, add the TUN device (`device=`, `yip0` by default) to a firewall zone, for example a `yip` zone forwarding to and from `lan`, and allow the `listen=` UDP port in from `wan`.
+Upgrading the package leaves a running `yipd` alone and says so: on OpenWrt 24.10, opkg calls the installed init script's `stop` and then `start` on upgrade, and yip's init scripts skip that `stop`; on 25.12, apk calls only `start`. Either way procd keeps the unchanged instance. Restart it with `service yipd restart` when convenient. **On OpenWrt 24.10 the upgrade from v0.2.1 is the exception:** opkg runs v0.2.1's own init script, which has no such skip, so that one upgrade stops and restarts `yipd` and `yip-rendezvous` (if enabled). The restarted node then cannot connect to nodes still on 0.2.x until they are upgraded too, so upgrade the whole mesh together ([Upgrading from 0.2.x](../CHANGELOG.md#upgrading-from-02x)). Removing the package stops it. `/etc/yip/` and `/etc/config/yip` are kept across sysupgrade. To route through the mesh, add the TUN device (`device=`, `yip0` by default) to a firewall zone, for example a `yip` zone forwarding to and from `lan`, and allow the `listen=` UDP port in from `wan`.
 
 ### Option A: Automated POSIX Installer
 
@@ -992,9 +992,9 @@ issues one with the same keys, address and routes (for at most the CA's
 never grants advertised routes: a certificate with routes comes from
 `yip-ca sign-cert` and is renewed the same way, offline.
 
-Upgrading an online CA from 0.2.x: upgrade the nodes first, then the
-coordinator and all signers together, and re-key if untrusted hosts could
-reach the coordinator. The steps are in
+Upgrading an online CA from 0.2.x: upgrade and restart all the nodes
+together first, then the coordinator and all signers together, and re-key
+if untrusted hosts could reach the coordinator. The steps are in
 [`examples/threshold-ca/README.md`](../examples/threshold-ca/README.md#7-upgrading-an-online-ca-from-02x).
 
 ---
