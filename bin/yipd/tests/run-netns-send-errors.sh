@@ -6,7 +6,7 @@
 # and exits 0 without them.
 #
 # Topology: A --10.239.1.0/24-- B, one veth pair. For each data path (the
-# default loop, pipeline = on, 2 shards, io_uring) A pings B through the
+# default pipeline=off, pipeline=on, 2 shards, io_uring) A pings B through the
 # tunnel without a pause while A
 #   1. loses its route to B for 4 s (sends fail with ENETUNREACH), over a
 #      rekey, then
@@ -17,7 +17,7 @@
 #   - a ping through the tunnel gets an answer within 10 s.
 # And at the end:
 #   - A logged the dropped datagrams, in a few lines rather than one each;
-#   - the io_uring run still uses io_uring.
+#   - each run used the data path it is named after (threads, io_uring fd).
 set -euo pipefail
 
 YIPD="${1:?Usage: $0 <yipd-binary>}"
@@ -94,12 +94,12 @@ back() {
     fi
 }
 
-run_mode() { # <label> <extra config line>
-    local mode="$1" a_pid lines
+run_mode() { # <config line of the data path>
+    local mode="$1" a_pid lines threads proof
     echo "== $mode"
     cleanup
-    conf "$KA" "$KB" "$A_IP" "$B_IP" true "$2" > "$TMP/a.conf"
-    conf "$KB" "$KA" "$B_IP" "$A_IP" false "$2" > "$TMP/b.conf"
+    conf "$KA" "$KB" "$A_IP" "$B_IP" true "$mode" > "$TMP/a.conf"
+    conf "$KB" "$KA" "$B_IP" "$A_IP" false "$mode" > "$TMP/b.conf"
     for n in "$NS_A" "$NS_B"; do ip netns add "$n"; ip -n "$n" link set lo up; done
     ip link add yipsea netns "$NS_A" type veth peer name yipseb netns "$NS_B"
     ip -n "$NS_A" addr add "$A_IP/24" dev yipsea; ip -n "$NS_A" link set yipsea up
@@ -142,7 +142,19 @@ run_mode() { # <label> <extra config line>
     else
         fail "$mode: $lines log lines for the dropped datagrams"
     fi
-    if [ "$mode" = uring ]; then
+    # The run is about the data path it is named after.
+    threads="$(cat /proc/"$a_pid"/task/*/comm)"
+    case "$mode" in
+        pipeline=on) proof="$(grep -c '^yip-udp-tx$' <<<"$threads" || true)" ;;
+        shards=2) proof="$(( $(grep -c '^yipd-shard-' <<<"$threads" || true) / 2 ))" ;;
+        *) proof="$(( $(grep -c '^yip-udp-tx$\|^yipd-shard-' <<<"$threads" || true) == 0 ))" ;;
+    esac
+    if [ "$proof" -eq 1 ]; then
+        pass "$mode: that data path is the one running"
+    else
+        fail "$mode: yipd runs another data path: $(tr '\n' ' ' <<<"$threads")"
+    fi
+    if [ "$mode" = driver=uring ]; then
         if grep -q "falling back" "$TMP/yipA.log" ||
             ! find "/proc/$a_pid/fd" -lname '*io_uring*' | grep -q .; then
             fail "uring: yipd left io_uring"
@@ -152,10 +164,10 @@ run_mode() { # <label> <extra config line>
     fi
 }
 
-run_mode default "pipeline=off"
-run_mode pipeline "pipeline=on"
-run_mode shards "shards=2"
-run_mode uring "driver=uring"
+run_mode pipeline=off
+run_mode pipeline=on
+run_mode shards=2
+run_mode driver=uring
 
 if [ "$FAILED" -ne 0 ]; then echo "[FAIL] run-netns-send-errors"; exit 1; fi
 echo "[PASS] run-netns-send-errors"

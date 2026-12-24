@@ -14,7 +14,7 @@ use std::time::Instant;
 
 use crate::gso::UdpSegmentCmsg;
 use crate::send_error::{
-    is_fatal_send, is_soft_recv, may_be_gso_unsupported, probe_plain, PlainProbe,
+    is_fatal_send, may_be_gso_unsupported, probe_plain, PlainProbe, RecvErrors,
 };
 use crate::{sockaddr_to_std, std_to_sockaddr, MAX_DATAGRAM_BATCH, MAX_WIRE_DATAGRAM};
 
@@ -583,6 +583,8 @@ pub struct MmsgBatchArena {
     pub iovecs: [libc::iovec; MAX_DATAGRAM_BATCH],
     pub storages: [libc::sockaddr_storage; MAX_DATAGRAM_BATCH],
     pub addrlens: [libc::socklen_t; MAX_DATAGRAM_BATCH],
+    /// Errors of the receives made with this arena.
+    recv_errors: RecvErrors,
 }
 
 impl MmsgBatchArena {
@@ -592,7 +594,7 @@ impl MmsgBatchArena {
     /// allocating ~27 KB on the stack even during startup.
     pub fn new() -> Self {
         // SAFETY: `MmsgBatchArena` consists entirely of plain-old-data structs
-        // (`libc::mmsghdr`, `libc::iovec`, `libc::sockaddr_storage`, `libc::socklen_t`)
+        // (`libc::mmsghdr`, `libc::iovec`, `libc::sockaddr_storage`, `libc::socklen_t`, `u32`)
         // where an all-zero byte pattern is a valid representation.
         unsafe { std::mem::zeroed() }
     }
@@ -739,18 +741,8 @@ pub fn flush_tx(
                         crate::send_error::note_dropped(&e, run.members.len());
                     }
                     Ok(GsoSend::Unsupported) => {
-                        // Also what a destination that cannot be reached
-                        // gives (`EINVAL`): one plain send tells which.
-                        let first = &tx[run.members[0]].bytes;
-                        match probe_plain(udp_fd, first, dst, run.members.len()) {
-                            Ok(PlainProbe::Sent) => {
-                                *enabled = false; // latch: GSO unsupported here
-                                plain_indices.extend_from_slice(&run.members[1..]);
-                            }
-                            Ok(PlainProbe::TooBig) => {
-                                plain_indices.extend_from_slice(&run.members);
-                            }
-                            Ok(PlainProbe::Dropped) => {}
+                        match retry_refused_gso(udp_fd, tx, run, dst, plain_indices) {
+                            Ok(works) => *enabled = works,
                             Err(e) => {
                                 res = Err(e);
                                 break;
@@ -781,6 +773,39 @@ pub fn flush_tx(
     }
 
     outcome
+}
+
+/// A GSO send of `run` was refused as if GSO were unsupported, which is also
+/// what an address that is not usable right now gives (`EINVAL`). Send its
+/// first datagram plain, to tell the two apart, and if that goes, the rest with
+/// GSO once more. Datagrams left to send plain are added to `plain`. False when
+/// GSO was refused again: it is not available here.
+#[cold]
+fn retry_refused_gso(
+    udp_fd: RawFd,
+    tx: &[EgressDatagram],
+    run: &crate::gso::GsoRun,
+    dst: SocketAddr,
+    plain: &mut Vec<usize>,
+) -> io::Result<bool> {
+    let first = &tx[run.members[0]].bytes;
+    match probe_plain(udp_fd, first, dst, run.members.len())? {
+        PlainProbe::TooBig => plain.extend_from_slice(&run.members),
+        PlainProbe::Dropped => {}
+        PlainProbe::Sent => {
+            let rest = &run.members[1..];
+            match send_gso_indexed(udp_fd, tx, rest, run.segment_size, dst)? {
+                GsoSend::Done => {}
+                GsoSend::TooBig => plain.extend_from_slice(rest),
+                GsoSend::Refused(e) => crate::send_error::note_dropped(&e, rest.len()),
+                GsoSend::Unsupported => {
+                    plain.extend_from_slice(rest);
+                    return Ok(false);
+                }
+            }
+        }
+    }
+    Ok(true)
 }
 
 /// Send, one by one with DF clear, the datagrams of `tx` that ask for it
@@ -1177,21 +1202,14 @@ pub fn recv_mmsg(
     };
     if ret.is_negative() {
         let e = io::Error::last_os_error();
-        let raw = e.raw_os_error().unwrap_or(0);
-        #[expect(
-            unreachable_patterns,
-            reason = "EWOULDBLOCK and EAGAIN share numeric value on Linux"
-        )]
-        if matches!(raw, libc::EWOULDBLOCK | libc::EAGAIN) {
-            return Ok(0);
-        }
-        // An earlier send's error, reported once: what is queued is read on
-        // the next (level-triggered) wake.
-        if is_soft_recv(raw) {
+        // Nothing queued, or an error that leaves the socket usable: what is
+        // queued is read on the next (level-triggered) wake.
+        if arena.recv_errors.soft(&e) {
             return Ok(0);
         }
         return Err(e);
     }
+    arena.recv_errors.received();
     let received = usize::try_from(ret).expect("non-negative recvmmsg return fits usize");
     for i in 0..received {
         lens[i] = usize::try_from(arena.msgs[i].msg_len).expect("msg_len fits usize");
@@ -2625,12 +2643,64 @@ mod tests {
     fn flush_tx_turns_gso_off_when_the_socket_refuses_it() {
         let rx = UdpSocket::bind("127.0.0.1:0").unwrap();
         let sock = UdpSocket::bind("127.0.0.1:0").unwrap();
-        crate::send_error::refuse_gso(&sock);
+        crate::send_error::refuse_gso(&sock, true);
         let mut gso = GsoScratch::new();
         let mut tx = crate::send_error::mixed_batch(rx.local_addr().unwrap());
         flush_tx(sock.as_raw_fd(), &mut tx, &mut gso).expect("not fatal");
         assert!(!gso.enabled);
         assert_eq!(first_bytes(&rx), [1, 2, 3, 4, 5, 6]);
+    }
+
+    /// A refusal that is over when the run is retried leaves GSO on, and so
+    /// does a run too large for the interface.
+    #[test]
+    fn a_passing_gso_refusal_keeps_gso_on() {
+        let rx = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let dst = rx.local_addr().unwrap();
+        let sock = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let fd = sock.as_raw_fd();
+        let tx = crate::send_error::mixed_batch(dst);
+        let run = |segment_size| crate::gso::GsoRun {
+            members: vec![0, 1, 2],
+            segment_size,
+        };
+        let mut plain = Vec::new();
+        assert!(retry_refused_gso(fd, &tx, &run(200), dst, &mut plain).unwrap());
+        assert!(plain.is_empty());
+        assert_eq!(first_bytes(&rx), [1, 2, 3]);
+
+        crate::send_error::refuse_gso(&sock, true);
+        assert!(!retry_refused_gso(fd, &tx, &run(200), dst, &mut plain).unwrap());
+        assert_eq!(plain, [1, 2]);
+        assert_eq!(first_bytes(&rx), [1]);
+
+        let big: Vec<_> = (0..3)
+            .map(|fate| EgressDatagram {
+                fate,
+                dst,
+                bytes: vec![0; 65_508],
+                df_clear: false,
+            })
+            .collect();
+        plain.clear();
+        assert!(retry_refused_gso(fd, &big, &run(65_508), dst, &mut plain).unwrap());
+        assert_eq!(plain, [0, 1, 2]);
+    }
+
+    #[test]
+    fn gso_send_errors() {
+        let of = |errno| GsoSend::from_error(io::Error::from_raw_os_error(errno));
+        for errno in [libc::EAGAIN, libc::ENOBUFS] {
+            assert!(matches!(of(errno), Ok(GsoSend::Done)), "{errno}");
+        }
+        assert!(matches!(of(libc::EMSGSIZE), Ok(GsoSend::TooBig)));
+        for errno in [libc::EINVAL, libc::EIO, libc::EOPNOTSUPP] {
+            assert!(matches!(of(errno), Ok(GsoSend::Unsupported)), "{errno}");
+        }
+        for errno in [libc::ENETUNREACH, libc::EACCES, libc::EPERM] {
+            assert!(matches!(of(errno), Ok(GsoSend::Refused(_))), "{errno}");
+        }
+        assert!(of(libc::EBADF).is_err());
     }
 
     /// One failed call goes past every datagram to the refused destination at
