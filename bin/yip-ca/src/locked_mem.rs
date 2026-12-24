@@ -6,10 +6,11 @@
 //!
 //! The FROST nonce vault keeps its secret nonces here instead of in heap
 //! nodes, which share pages with everything else and cannot be locked on
-//! their own. What this does not cover: the transient copies of a nonce on
-//! the stack while it is generated and while it signs (frost zeroizes those
-//! on drop), and a snapshot of a VM's whole RAM, which locked pages are part
-//! of.
+//! their own. What this does not cover: the copies of a nonce on the stack
+//! while it is generated, moved into its slot, and read back out to sign
+//! (frost's `ZeroizeOnDrop` wipes the value where it is finally dropped,
+//! not the stack slots a move left behind), and a snapshot of a VM's whole
+//! RAM, which locked pages are part of.
 #![expect(
     unsafe_code,
     reason = "mmap/mlock/madvise and in-place slot reads and writes in a private mapping"
@@ -120,7 +121,10 @@ pub(crate) struct LockedSlab<T> {
     base: NonNull<MaybeUninit<T>>,
     capacity: usize,
     map_len: usize,
-    locked: bool,
+    /// What failed to lock, when the slab was let run unlocked.
+    unlock_reason: Option<String>,
+    /// Whether `mlock` succeeded, so `Drop` unlocks only what it locked.
+    mlocked: bool,
     occupied: Vec<bool>,
 }
 
@@ -169,11 +173,12 @@ impl<T> LockedSlab<T> {
             base,
             capacity,
             map_len,
-            locked: false,
+            unlock_reason: None,
+            mlocked: false,
             occupied: vec![false; capacity],
         };
         match lock(raw.cast(), map_len) {
-            Ok(()) => slab.locked = true,
+            Ok(()) => slab.mlocked = true,
             Err((what, err)) if !allow_unlocked => {
                 return Err(LockError::Lock {
                     what,
@@ -181,14 +186,24 @@ impl<T> LockedSlab<T> {
                     err,
                 });
             }
-            Err(_) => {}
+            Err((what, err)) => {
+                // `mlock` comes first: if the dump exclusion failed, the
+                // pages are locked and must be unlocked on drop.
+                slab.mlocked = what != "mlock";
+                slab.unlock_reason = Some(format!("{what}: {err}"));
+            }
         }
         Ok(slab)
     }
 
     /// Whether the pages are locked and kept out of core dumps.
     pub(crate) fn is_locked(&self) -> bool {
-        self.locked
+        self.unlock_reason.is_none()
+    }
+
+    /// What failed (the call and the OS error) when the slab runs unlocked.
+    pub(crate) fn unlock_reason(&self) -> Option<&str> {
+        self.unlock_reason.as_deref()
     }
 
     /// Bytes mapped (and, when locked, locked).
@@ -281,7 +296,7 @@ impl<T> Drop for LockedSlab<T> {
     fn drop(&mut self) {
         self.wipe_all();
         let base = self.base.as_ptr().cast::<libc::c_void>();
-        if self.locked {
+        if self.mlocked {
             // SAFETY: unlocks exactly the range this slab locked.
             unsafe { libc::munlock(base, self.map_len) };
         }
@@ -324,8 +339,16 @@ mod tests {
     fn lock_failure_is_tolerated_only_when_allowed() {
         let slab = LockedSlab::<[u8; 64]>::new(4, true, refuse).unwrap();
         assert!(!slab.is_locked());
+        // The warning can say which call failed, and why.
+        let reason = slab.unlock_reason().expect("an unlocked slab says why");
+        assert!(reason.starts_with("mlock: "), "{reason}");
+        assert!(
+            reason.contains(&io::Error::from_raw_os_error(libc::ENOMEM).to_string()),
+            "{reason}"
+        );
         let slab = LockedSlab::<[u8; 64]>::new(4, false, accept).unwrap();
         assert!(slab.is_locked());
+        assert_eq!(slab.unlock_reason(), None);
     }
 
     #[test]

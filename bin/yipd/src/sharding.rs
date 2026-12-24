@@ -1119,7 +1119,7 @@ fn create_peer_manager(
 ) -> io::Result<crate::peer_manager::PeerManager> {
     let rendezvous = crate::tunnel::primary_relay(config, relay_addrs);
 
-    let membership = crate::tunnel::build_membership(config);
+    let membership = crate::tunnel::build_membership(config)?;
 
     let relay_only = matches!(
         config.rendezvous,
@@ -3348,7 +3348,9 @@ mod tests {
         // A private advertised address: published only because it is fixed.
         for (extra, fixed) in [("advertise=10.0.0.5:443\n", true), ("", false)] {
             let cfg = mesh_cfg(extra);
-            let single = crate::tunnel::build_membership(&cfg).expect("mesh membership");
+            let single = crate::tunnel::build_membership(&cfg)
+                .expect("build_membership")
+                .expect("mesh membership");
             assert_eq!(
                 single.publishes_endpoints(),
                 fixed,
@@ -3368,7 +3370,9 @@ mod tests {
         // No trusted CA: no membership, whatever else is configured.
         let mut cfg = mesh_cfg("");
         cfg.ca_public.clear();
-        assert!(crate::tunnel::build_membership(&cfg).is_none());
+        assert!(crate::tunnel::build_membership(&cfg)
+            .expect("build_membership")
+            .is_none());
     }
 
     /// A loopback receiver with a read timeout, and a sender socket.

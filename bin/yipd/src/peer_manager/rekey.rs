@@ -436,6 +436,7 @@ impl PeerManager {
         init_ts: [u8; 12],
         init_eph: [u8; 32],
         cookie_issued: Option<u64>,
+        init_len: usize,
         now_ms: u64,
     ) -> DispatchOut<'_> {
         self.rekey_init_core(
@@ -445,6 +446,7 @@ impl PeerManager {
             init_eph,
             init_ts,
             cookie_issued,
+            init_len,
             src,
             false,
             now_ms,
@@ -473,6 +475,7 @@ impl PeerManager {
         init_eph: [u8; 32],
         init_ts: [u8; 12],
         cookie_issued: Option<u64>,
+        init_len: usize,
         direct_src: SocketAddr,
         via_relay: bool,
         now_ms: u64,
@@ -537,8 +540,8 @@ impl PeerManager {
         // silent drop rather than the retired age gate's cached-resp
         // fallback.
         //
-        // #566: on the direct path the miss is answered with a cookie
-        // instead, which a valid one echoed inside msg1 then stands in for
+        // #566: on the direct path the miss may be answered with a cookie
+        // instead (`cookie_on_stale`), which a valid one echoed inside msg1 then stands in for
         // (see `init_ts_gate`): a peer whose clock went back can rekey. A
         // relayed Init's source is the relay, which a cookie cannot vouch
         // for, so it stays a silent drop.
@@ -547,7 +550,7 @@ impl PeerManager {
             if via_relay {
                 return DispatchOut::None;
             }
-            return self.send_cookie(direct_src, &init_eph, now_ms);
+            return self.answer_stale_init(direct_src, &init_eph, init_len, now_ms);
         }
 
         // NOTE: `session_obf_key` (the outer anti-DPI wrap key, keyed off
@@ -582,7 +585,7 @@ impl PeerManager {
         }
         // #34: record the accepted label so a replay of this same round (or
         // anything older) can never be re-accepted.
-        self.record_accepted_init(idx, init_ts, verdict);
+        self.record_accepted_init(idx, init_ts, verdict, now_ms);
 
         self.egress.clear();
         self.push_rekey_egress(

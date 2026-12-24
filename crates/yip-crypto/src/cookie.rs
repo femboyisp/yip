@@ -9,15 +9,21 @@
 //!
 //! The [`CookieJar`] holds the current and the previous secret and nothing
 //! else: issuing and checking a cookie allocates nothing and records nothing
-//! per initiator. Its clock is the caller's monotonic milliseconds.
+//! per initiator. Its clock is the caller's monotonic milliseconds, sent
+//! shifted by a random offset drawn with the jar, so a cookie does not tell
+//! how long the responder has been up.
+//!
+//! [`Mac1Key`] is the other half: every Init ends in a MAC keyed from the
+//! responder's public key, checked before anything is sent back. Only
+//! someone who knows that key can make a responder answer at all.
 
 use std::net::SocketAddr;
 
 use subtle::ConstantTimeEq;
 use zeroize::Zeroizing;
 
-/// A cookie: issue time (big-endian `u64` ms on the responder's clock), then
-/// a 16-byte MAC.
+/// A cookie: issue time (big-endian `u64` ms on the responder's clock plus
+/// the jar's offset), then a 16-byte MAC.
 pub const COOKIE_LEN: usize = 24;
 /// The tag that binds a cookie reply to the Init it answers.
 pub const COOKIE_TAG_LEN: usize = 16;
@@ -29,6 +35,11 @@ pub const COOKIE_LIFETIME_MS: u64 = 120_000;
 
 const COOKIE_MAC_DOMAIN: &[u8] = b"yip-v2 handshake cookie";
 const COOKIE_REPLY_CONTEXT: &str = "yip-v2 cookie reply";
+const MAC1_CONTEXT: &str = "yip-v2 handshake mac1";
+
+/// The MAC that ends every Init (`mac1`), keyed from the responder's public
+/// key.
+pub const MAC1_LEN: usize = 16;
 
 /// A cookie, as issued and echoed.
 pub type Cookie = [u8; COOKIE_LEN];
@@ -39,6 +50,8 @@ pub struct CookieJar {
     previous: Zeroizing<[u8; 32]>,
     /// The rotation epoch (`ms / COOKIE_ROTATE_MS`) `current` belongs to.
     epoch: Option<u64>,
+    /// Added to issue times on the wire, so they do not show uptime.
+    offset: u64,
     rng: fn(&mut [u8; 32]),
 }
 
@@ -62,10 +75,14 @@ impl CookieJar {
     }
 
     fn with_rng(rng: fn(&mut [u8; 32])) -> Self {
+        let mut seed = Zeroizing::new([0u8; 32]);
+        rng(&mut seed);
+        let offset = u64::from_le_bytes(seed[..8].try_into().expect("8 bytes"));
         Self {
             current: Zeroizing::new([0u8; 32]),
             previous: Zeroizing::new([0u8; 32]),
             epoch: None,
+            offset,
             rng,
         }
     }
@@ -103,9 +120,10 @@ impl CookieJar {
     /// A cookie for an Init from `src` carrying ephemeral key `eph`.
     pub fn issue(&mut self, now_ms: u64, src: SocketAddr, eph: &[u8; 32]) -> Cookie {
         self.rotate_to(now_ms);
-        let mac = cookie_mac(&self.current, now_ms, src, eph);
+        let wire_ms = now_ms.wrapping_add(self.offset);
+        let mac = cookie_mac(&self.current, wire_ms, src, eph);
         let mut out = [0u8; COOKIE_LEN];
-        out[..8].copy_from_slice(&now_ms.to_be_bytes());
+        out[..8].copy_from_slice(&wire_ms.to_be_bytes());
         out[8..].copy_from_slice(&mac);
         out
     }
@@ -120,7 +138,8 @@ impl CookieJar {
         cookie: &Cookie,
     ) -> Option<u64> {
         let epoch = self.rotate_to(now_ms);
-        let issued = u64::from_be_bytes(cookie[..8].try_into().ok()?);
+        let wire_ms = u64::from_be_bytes(cookie[..8].try_into().ok()?);
+        let issued = wire_ms.wrapping_sub(self.offset);
         if issued > now_ms || now_ms - issued > COOKIE_LIFETIME_MS {
             return None;
         }
@@ -132,7 +151,7 @@ impl CookieJar {
         } else {
             return None;
         };
-        let expected = cookie_mac(secret, issued, src, eph);
+        let expected = cookie_mac(secret, wire_ms, src, eph);
         bool::from(expected[..].ct_eq(&cookie[8..])).then_some(issued)
     }
 }
@@ -151,10 +170,10 @@ fn addr_bytes(src: SocketAddr) -> [u8; 18] {
     out
 }
 
-fn cookie_mac(secret: &[u8; 32], issued_ms: u64, src: SocketAddr, eph: &[u8; 32]) -> [u8; 16] {
+fn cookie_mac(secret: &[u8; 32], wire_ms: u64, src: SocketAddr, eph: &[u8; 32]) -> [u8; 16] {
     let mut h = blake3::Hasher::new_keyed(secret);
     h.update(COOKIE_MAC_DOMAIN);
-    h.update(&issued_ms.to_be_bytes());
+    h.update(&wire_ms.to_be_bytes());
     h.update(&addr_bytes(src));
     h.update(eph);
     let mut out = [0u8; 16];
@@ -189,6 +208,37 @@ pub fn reply_tag_ok(
     tag: &[u8; COOKIE_TAG_LEN],
 ) -> bool {
     bool::from(reply_tag(responder_static, init_eph, cookie)[..].ct_eq(&tag[..]))
+}
+
+/// The `mac1` key of one responder: derived from its public key, so any
+/// initiator that knows whom it is talking to can make the MAC, and a
+/// scanner that does not cannot. It is not secret and authenticates
+/// nothing; it only keeps a responder from answering those who do not know
+/// its key.
+#[derive(Clone)]
+pub struct Mac1Key([u8; 32]);
+
+impl Mac1Key {
+    /// The key for the responder whose static public key is `responder_pub`.
+    pub fn new(responder_pub: &[u8; 32]) -> Self {
+        Self(blake3::derive_key(MAC1_CONTEXT, responder_pub))
+    }
+
+    /// The `mac1` of `msg` (everything before the MAC).
+    pub fn tag(&self, msg: &[u8]) -> [u8; MAC1_LEN] {
+        let mut out = [0u8; MAC1_LEN];
+        out.copy_from_slice(&blake3::keyed_hash(&self.0, msg).as_bytes()[..MAC1_LEN]);
+        out
+    }
+
+    /// Whether `pkt` ends in the `mac1` of the rest (constant time).
+    pub fn check(&self, pkt: &[u8]) -> bool {
+        let Some(split) = pkt.len().checked_sub(MAC1_LEN) else {
+            return false;
+        };
+        let (msg, tag) = pkt.split_at(split);
+        bool::from(self.tag(msg)[..].ct_eq(tag))
+    }
 }
 
 /// Whether two cookies are equal (constant time).
@@ -231,7 +281,8 @@ mod tests {
         bad[COOKIE_LEN - 1] ^= 1;
         assert_eq!(jar.verify(1_500, src(), &eph, &bad), None);
         let mut moved = c;
-        moved[..8].copy_from_slice(&900u64.to_be_bytes());
+        let wire = u64::from_be_bytes(c[..8].try_into().unwrap());
+        moved[..8].copy_from_slice(&(wire - 100).to_be_bytes());
         assert_eq!(jar.verify(1_500, src(), &eph, &moved), None);
     }
 
@@ -288,12 +339,39 @@ mod tests {
         let old = *jar.current;
         let now = 2 * COOKIE_ROTATE_MS + 10;
         let issued = 2 * COOKIE_ROTATE_MS - 10;
+        let wire = issued.wrapping_add(jar.offset);
         let mut forged = [0u8; COOKIE_LEN];
-        forged[..8].copy_from_slice(&issued.to_be_bytes());
-        forged[8..].copy_from_slice(&cookie_mac(&old, issued, src(), &eph));
+        forged[..8].copy_from_slice(&wire.to_be_bytes());
+        forged[8..].copy_from_slice(&cookie_mac(&old, wire, src(), &eph));
         assert_eq!(jar.verify(now, src(), &eph, &forged), None);
         assert_ne!(*jar.previous, old);
         assert_ne!(*jar.current, old);
+    }
+
+    #[test]
+    fn a_cookie_does_not_carry_the_responders_uptime() {
+        let eph = [6u8; 32];
+        let a = CookieJar::new().issue(1_000, src(), &eph);
+        let b = CookieJar::new().issue(1_000, src(), &eph);
+        let t = |c: &Cookie| u64::from_be_bytes(c[..8].try_into().unwrap());
+        assert_ne!(t(&a), 1_000);
+        assert_ne!(t(&a), t(&b), "each jar shifts by its own offset");
+    }
+
+    #[test]
+    fn mac1_is_keyed_by_the_responder_and_covers_every_byte() {
+        let k = Mac1Key::new(&[9u8; 32]);
+        let mut pkt = b"an init".to_vec();
+        let tag = k.tag(&pkt);
+        pkt.extend_from_slice(&tag);
+        assert!(k.check(&pkt));
+        assert!(!Mac1Key::new(&[8u8; 32]).check(&pkt), "another responder");
+        for i in 0..pkt.len() {
+            let mut bad = pkt.clone();
+            bad[i] ^= 1;
+            assert!(!k.check(&bad), "byte {i}");
+        }
+        assert!(!k.check(&pkt[..MAC1_LEN - 1]));
     }
 
     #[test]

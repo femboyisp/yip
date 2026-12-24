@@ -114,10 +114,10 @@ impl EphemeralNonceVault {
         let nonces =
             crate::locked_mem::LockedSlab::new(VAULT_CAPACITY, allow_unlocked_memory, lock)
                 .map_err(VaultError::Memory)?;
-        if !nonces.is_locked() {
+        if let Some(reason) = nonces.unlock_reason() {
             eprintln!(
-                "yip-ca: WARNING: the nonce vault's {} bytes are not locked in memory: nonces \
-                 may be swapped out or written to a core dump (--allow-unlocked-memory). \
+                "yip-ca: WARNING: the nonce vault's {} bytes are not locked in memory ({reason}): \
+                 nonces may be swapped out or written to a core dump (--allow-unlocked-memory). \
                  Raise RLIMIT_MEMLOCK or grant CAP_IPC_LOCK to lock them.",
                 nonces.mapped_len()
             );

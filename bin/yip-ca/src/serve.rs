@@ -512,11 +512,71 @@ pub async fn run_signer(
     pubkey_package: frost::keys::PublicKeyPackage,
     policy: SignerPolicy,
 ) -> Result<(), std::io::Error> {
+    run_signer_until(
+        coord_addr,
+        key_package,
+        pubkey_package,
+        policy,
+        stop_signal(),
+    )
+    .await
+}
+
+/// SIGTERM or SIGINT (#566). Caught, rather than left to kill the process,
+/// so the signer returns and its nonce vault is dropped: zeroed, unlocked
+/// and unmapped.
+async fn stop_signal() {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{signal, SignalKind};
+        match signal(SignalKind::terminate()) {
+            Ok(mut term) => {
+                tokio::select! {
+                    _ = term.recv() => {}
+                    _ = tokio::signal::ctrl_c() => {}
+                }
+            }
+            Err(e) => {
+                eprintln!("yip-ca: cannot catch SIGTERM ({e}); only SIGINT wipes the nonces");
+                let _ = tokio::signal::ctrl_c().await;
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = tokio::signal::ctrl_c().await;
+    }
+}
+
+/// [`run_signer`], stopping when `shutdown` completes. On return the
+/// signer's state, nonce vault included, is dropped, which zeroes the
+/// nonces still unspent.
+pub async fn run_signer_until(
+    coord_addr: SocketAddr,
+    key_package: frost::keys::KeyPackage,
+    pubkey_package: frost::keys::PublicKeyPackage,
+    policy: SignerPolicy,
+    shutdown: impl std::future::Future<Output = ()>,
+) -> Result<(), std::io::Error> {
     // The vault comes first: a signer that cannot lock its nonce memory
     // (and was not told to go on without) refuses to start.
     let signer = Arc::new(
         SignerState::new(key_package, pubkey_package, policy).map_err(std::io::Error::other)?,
     );
+    // Everything after it races `shutdown`, connecting and the first
+    // publish included, so a stop at any point (even while a write is
+    // blocked) returns here and drops the vault.
+    let work = serve_signer(coord_addr, Arc::clone(&signer));
+    tokio::select! {
+        done = work => done,
+        () = shutdown => {
+            eprintln!("yip-ca: signer stopping; its unspent nonces are wiped");
+            Ok(())
+        }
+    }
+}
+
+async fn serve_signer(coord_addr: SocketAddr, signer: Arc<SignerState>) -> std::io::Result<()> {
     let mut stream = TcpStream::connect(coord_addr).await?;
 
     // Preprocess initial batch of 16 commitments

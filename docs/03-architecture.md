@@ -64,7 +64,7 @@ For automated benchmarks, performance analysis, and tuning, see [testing-and-ben
   - [RFC 9591 FROST(Ed25519, SHA-512) Ciphersuite](#rfc-9591-frosted25519-sha-512-ciphersuite)
   - [Single-Round (1-RTT) Preprocessed Nonce Pools](#single-round-1-rtt-preprocessed-nonce-pools)
   - [ROAST Asynchronous Coordinator State Machine](#roast-asynchronous-coordinator-state-machine)
-  - [Rollback-Immune Ephemeral Nonce Vault](#rollback-immune-ephemeral-nonce-vault)
+  - [Single-Use Ephemeral Nonce Vault](#single-use-ephemeral-nonce-vault)
   - [Proactive Polynomial Refresh & Lost-Share Repair](#proactive-polynomial-refresh--lost-share-repair)
   - [Zero-Touch Background Renewal in yipd (70% TTL)](#zero-touch-background-renewal-in-yipd-70-ttl)
 
@@ -855,20 +855,30 @@ To defeat packet replay attacks across high-speed connections, `crates/yip-crypt
 2. **Amplification Prevention**: Handshake responses are strictly bounded in size (Message 2 is ~212 bytes with certificate, significantly smaller than Message 1's ~1,028 bytes). Senders cannot use `yipd` nodes as reflection amplification vectors.
 3. **Stateless Responder Cookie** (#566): a responder answers an Init with a 41-byte `HandshakeCookie` (type 10) instead of a handshake, and keeps no state about it, in two cases:
    - **Load.** More than `YIP_HANDSHAKE_COOKIE_THRESHOLD` Inits (default 128) arrive in the current or previous second. Every direct Init without a valid cookie then gets a cookie before any X25519 or ML-KEM work is done.
-   - **Timestamp-window miss.** The Init's TAI64N label is not newer than the boot floor, or than the last label accepted from that peer, for example an RTC-less router or a clock that stepped back. This is known only once msg1 is decrypted, so only an admitted initiator is answered.
+   - **Timestamp-window miss** (`YIP_HANDSHAKE_COOKIE_ON_STALE`; on by default without `obf_psk`, off with it). The Init's TAI64N label is not newer than the boot floor, or than the last label accepted from that peer, for example an RTC-less router or a clock that stepped back. This is known only once msg1 is decrypted, so only an admitted initiator is answered. Off, such an Init is dropped silently as before: under `obf_psk` a cookie for a replayed captured Init would confirm to an active prober that this is a yip node.
 
-   **The cookie** is `issued_ms ‖ MAC16`.
+   **`mac1`.** Every Init, plain or with a cookie, ends in a 16-byte MAC over all of its bytes, keyed from the responder's public key (`yip_crypto::cookie::Mac1Key`). It is checked before anything else, so an Init without it gets no reply at all, not even a cookie: only a sender that knows the node's public key can make it answer. It authenticates nothing (the key is public) and does not stop a replay of a captured Init.
+
+   **The cookie** is `issued ‖ MAC16`.
    - The MAC is keyed BLAKE3, under a secret that rotates every 2 minutes with the previous one kept, over the issue time, the source address and port, and the initiator's ephemeral key.
+   - The issue time is the responder's monotonic milliseconds plus a random offset drawn at start, so it does not show uptime.
    - It is valid for 120 s.
    - The reply carries a tag that binds it to the Init in flight, so the initiator ignores replies from anyone who has not seen that Init.
 
-   **The retry.** The initiator sends a `HandshakeInitCookie` (type 11): the cookie in the clear, then a msg1 rebuilt with the same ephemeral key and fresh ML-KEM randomness, whose encrypted payload carries the cookie again. This costs one extra round trip.
-   - The clear copy is checked before any DH. It is the load shield.
-   - Only the copy inside msg1, which a replayer cannot seal without the initiator's static key, lets an Init past the timestamp gate. That works once per cookie, and the freshness watermark never goes down.
+   **The retry.** The initiator sends a `HandshakeInitCookie` (type 11): the cookie in the clear, then a msg1 rebuilt with the same ephemeral key and fresh ML-KEM randomness, whose encrypted payload carries the cookie again, then `mac1`. This costs one extra round trip.
+   - The clear copy is checked before any DH. It is the load shield. Each source address and port may then spend 4 such Inits at once, refilled one per 250 ms, so one address cannot resend a cookie for a full handshake each time for its whole lifetime. Peers behind one NAT address use different ports and have separate budgets.
+   - Only the copy inside msg1, which a replayer cannot seal without the initiator's static key, lets an Init past the timestamp gate. Every accepted Init, fresh or let in by a cookie, spends every cookie issued up to then (`last_cookie_issued_ms` moves to the time of acceptance), so a cookie gets an Init past the timestamp gate at most once and never after a later accept. The freshness watermark never goes down.
+   - A cookie-bearing Init that arrives over the relay (the initiator moved there mid-attempt) is answered like a plain one: its cookie grants nothing there.
 
-   **Size.** The reply is never larger than the Init it answers: 41 bytes plain, at most 256 obfuscated. With `obf_psk` it is masked like every other handshake datagram.
+   **Size.** The reply is never larger than the Init it answers: 41 bytes plain. With `obf_psk` it is masked like every other handshake datagram, with padding drawn uniformly up to 512 bytes on the wire (or the Init's length if that is smaller); with traffic-defense buckets it is padded to a bucket drawn from those that fit under that bound, else under the Init's length.
 
-   **Not covered.** Relayed handshakes keep the silent drop, because their source is the relay.
+   **Not covered.**
+   - Relayed handshakes: their source is the relay, so a cookie proves nothing. They keep the timestamp gate's silent drop and are never asked for a cookie.
+   - The handshake fragment reassembler runs before the cookie check, so its bounded per-source state is not covered by "no state".
+   - Under load, a replayed captured Init (from any address) still gets a cookie reply. `mac1` cannot tell a replay; telling one before DH needs state.
+   - The load counter is global: a flood makes every honest initiator pay the extra round trip while it lasts.
+   - A sender with many source ports gets a cookie budget per port, and its own ports that share a slot refill each other on eviction, so cycling enough ports it can resend its cookies for their whole lifetime: its rate of full handshakes is bounded by its bandwidth, not by the table.
+   - The load threshold is crossed by one sender alone: a prober replaying one captured Init more than 128 times a second puts the node under load and then gets cookie replies, `obf_psk` or not.
 
 ---
 
@@ -974,14 +984,16 @@ stateDiagram-v2
 - **Identifiable Aborts**: If a signer returns an invalid partial signature, `frost_ed25519::verify_signature_share` pinpoint-identifies the dishonest participant (`Error::culprit()`), allowing the coordinator to log the fault, mark the signer Byzantine, and substitute an alternate responsive signer without restarting the enrollment session.
 - ***n* - *t* Fault Tolerance**: The system guarantees liveness as long as any *t* honest signers are reachable.
 
-### Rollback-Immune Ephemeral Nonce Vault
+### Single-Use Ephemeral Nonce Vault
 
 In virtualized or cloud environments, VM snapshots, live migrations, and container crash-restarts present a catastrophic threat to threshold Schnorr signatures: if a signer rolls back its state and signs a distinct message with an identical nonce pair $(d_i, e_i)$, an attacker can solve for the signer's long-term private share $s_i$.
 
-`yip-ca` mitigates this via `EphemeralNonceVault`:
-1. **Physical Memory Locking (`mlock`)**: Nonce allocations are locked into non-swappable physical RAM to prevent core dumps or swap partition leakage.
-2. **Monotonic Boot Epoch Watermark**: At startup, the vault initializes a 128-bit CSPRNG `boot_epoch_id`. Any attempt to present nonces from a mismatched epoch is rejected.
-3. **Atomic Single-Use Extraction (`take_once`)**: Nonces are moved out of the vault atomically and zeroized (`ZeroizeOnDrop`) upon consumption. A nonce can never be reused.
+`yip-ca` limits this with `EphemeralNonceVault` (#566):
+1. **Locked memory**: the secret nonces live in a fixed slab of 32 slots in an anonymous mapping of their own, locked into RAM (`mlock`) and left out of core dumps (`MADV_DONTDUMP` on Linux, `MADV_NOCORE` on FreeBSD/DragonFly, `MAP_CONCEAL` on OpenBSD), so they are not written to swap or a dump (hibernation saves locked pages too). A signer that cannot lock it refuses to start unless `--allow-unlocked-memory true`.
+2. **Boot epoch**: at startup the vault draws a 128-bit CSPRNG `boot_epoch_id`. A nonce slot from another epoch (before a restart) is refused.
+3. **Single use (`take_once`)**: a nonce is moved out of its slot when it signs, and the slot is zeroed at once. The whole slab is zeroed, unlocked and unmapped when the signer stops (SIGTERM, SIGINT or a closed coordinator connection).
+
+What this does not cover: a restored VM snapshot restores the vault and its `boot_epoch_id` with it, so it is not protection against snapshot rollback; SIGKILL or a crash skips the final wipe (the pages were never swapped or dumped, and the kernel frees them); and the copies of a nonce on the stack while it is generated, moved into its slot and read back out to sign are not in the locked slab (frost wipes the value where it is finally dropped, not the stack slots a move left behind).
 
 ### Proactive Polynomial Refresh & Lost-Share Repair
 

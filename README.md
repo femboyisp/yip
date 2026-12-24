@@ -262,7 +262,7 @@ Killing `yip-ctrl` leaves all existing tunnels and routes running undisturbed; w
 - **RFC 9591 FROST Ed25519 Quorum**: Threshold signers collaborate using the FROST(Ed25519, SHA-512) ciphersuite. Because Schnorr threshold signatures aggregate linearly into a standard 64-byte Ed25519 signature, threshold credentials are 100% byte-for-byte indistinguishable from single-signer certificates, requiring zero changes to existing node verifiers.
 - **Single-Round (1-RTT) Online Enrollment**: Pre-generated nonce pools (`frost_ed25519::round1::preprocess`) pre-cached at the coordinator collapse online certificate enrollment from two network round-trips to a single RPC round-trip.
 - **Asynchronous Robustness (ROAST)**: Coordinator signing loop is wrapped in a ROAST state machine, guaranteeing progress and unforgeable issuance even if up to *n* - *t* signers are unresponsive, delayed, or Byzantine.
-- **Rollback-Immune Nonce Vault**: Memory-locked (`mlock`), zeroized-on-drop ephemeral nonce pools bound to 128-bit CSPRNG boot-epoch IDs eliminate nonce-reuse private key extraction under VM snapshots.
+- **Single-Use Nonce Vault**: Ephemeral nonce pools held in locked memory (`mlock`, left out of core dumps, zeroed when spent and when the signer stops), each nonce taken once and bound to a 128-bit CSPRNG boot-epoch ID, so a nonce slot from before a signer restart is refused. A restored VM snapshot restores the vault with it, so this does not protect against snapshot rollback.
 - **Automated Lifecycle & Background Renewal**: Proactive zero-knowledge polynomial share refreshing (CVE-2025-58359 hardened), lost-share repair, and automated zero-touch renewal inside `bin/yipd` at ≥ 70% of certificate TTL.
 
 ```mermaid
@@ -427,7 +427,7 @@ Full methodology and reproducible test harnesses are documented in [`crates/yip-
 ```
 
 - **Threshold Signature Security**: An adversary compromising fewer than *t* signers obtains zero knowledge of the master CA private scalar.
-- **Rollback Immunity**: Ephemeral nonces in `EphemeralNonceVault` are memory-locked (`mlock`) and consumed via atomic single-use primitives to eliminate nonce-reuse private key extraction under VM snapshots.
+- **Single-Use Nonces**: Ephemeral nonces in `EphemeralNonceVault` (a fixed slab of `mlock`ed memory left out of core dumps) are taken once and bound to a per-boot epoch ID, so a slot from before a signer restart is refused. They are not written to swap or core dumps (hibernation, which saves all of RAM, and `--allow-unlocked-memory` are exceptions); a restored VM snapshot would restore them too.
 - **Identifiable Aborts (ROAST)**: Honest coordinators pinpoint dishonest signers and continue signing without denial-of-service stalls.
 
 ---

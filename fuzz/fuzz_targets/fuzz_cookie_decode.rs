@@ -2,8 +2,8 @@
 
 use libfuzzer_sys::fuzz_target;
 use yip_wire::cookie::{
-    decode_init_with_cookie, encode_init_with_cookie, msg1_ephemeral, CookieReply, COOKIE_LEN,
-    COOKIE_REPLY_LEN, MIN_COOKIE_MSG1_LEN,
+    decode_init_with_cookie, encode_init_with_cookie, msg1_ephemeral, split_mac1, CookieReply,
+    COOKIE_LEN, COOKIE_REPLY_LEN, MAC1_LEN, MIN_COOKIE_MSG1_LEN,
 };
 
 fuzz_target!(|data: &[u8]| {
@@ -21,5 +21,14 @@ fuzz_target!(|data: &[u8]| {
         assert!(msg1.len() >= MIN_COOKIE_MSG1_LEN);
         assert!(msg1_ephemeral(msg1).is_some());
         assert_eq!(encode_init_with_cookie(&cookie, msg1), data);
+    }
+
+    // Taking off the trailing mac1 never panics and keeps the rest intact.
+    match split_mac1(data) {
+        Some(body) => {
+            assert_eq!(body.len() + MAC1_LEN, data.len());
+            assert_eq!(body, &data[..body.len()]);
+        }
+        None => assert!(data.len() < MAC1_LEN),
     }
 });

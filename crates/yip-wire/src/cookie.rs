@@ -5,6 +5,13 @@
 //! handshake. The initiator retries with a
 //! [`PACKET_TYPE_HANDSHAKE_INIT_COOKIE`] datagram: the cookie in the clear,
 //! then its Noise msg1, whose encrypted payload carries the cookie again.
+//!
+//! Every Init, plain (type 0) or with a cookie (type 11), ends in a
+//! [`MAC1_LEN`]-byte `mac1` over all the bytes before it, keyed from the
+//! responder's public key. The responder checks it before it answers in any
+//! way. [`split_mac1`] takes it off; the parsers here take an Init without
+//! it.
+//!
 //! This module only frames and parses; the MACs live in
 //! `yip_crypto::cookie`.
 
@@ -21,6 +28,15 @@ pub const COOKIE_REPLY_TAG_LEN: usize = 16;
 pub const COOKIE_REPLY_LEN: usize = 1 + COOKIE_LEN + COOKIE_REPLY_TAG_LEN;
 /// The shortest msg1 an Init with a cookie may carry: its leading ephemeral key.
 pub const MIN_COOKIE_MSG1_LEN: usize = 32;
+
+/// The `mac1` that ends every Init.
+pub const MAC1_LEN: usize = 16;
+
+/// An Init without its trailing `mac1`, or `None` if it is too short to
+/// carry one. The MAC itself is checked by `yip_crypto::cookie::Mac1Key`.
+pub fn split_mac1(pkt: &[u8]) -> Option<&[u8]> {
+    pkt.len().checked_sub(MAC1_LEN).map(|n| &pkt[..n])
+}
 
 /// A parsed cookie reply.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -53,7 +69,8 @@ impl CookieReply {
     }
 }
 
-/// Frame an Init that echoes `cookie`: `[11] ‖ cookie ‖ msg1`.
+/// Frame an Init that echoes `cookie`: `[11] ‖ cookie ‖ msg1` (its `mac1`
+/// goes on after).
 pub fn encode_init_with_cookie(cookie: &[u8; COOKIE_LEN], msg1: &[u8]) -> Vec<u8> {
     let mut out = Vec::with_capacity(1 + COOKIE_LEN + msg1.len());
     out.push(PACKET_TYPE_HANDSHAKE_INIT_COOKIE);
@@ -62,8 +79,9 @@ pub fn encode_init_with_cookie(cookie: &[u8; COOKIE_LEN], msg1: &[u8]) -> Vec<u8
     out
 }
 
-/// Parse an Init that echoes a cookie into `(cookie, msg1)`. `None` if it is
-/// not one or its msg1 is too short to hold the initiator's ephemeral key.
+/// Parse an Init that echoes a cookie, its `mac1` already taken off, into
+/// `(cookie, msg1)`. `None` if it is not one or its msg1 is too short to
+/// hold the initiator's ephemeral key.
 pub fn decode_init_with_cookie(dg: &[u8]) -> Option<([u8; COOKIE_LEN], &[u8])> {
     if dg.first() != Some(&PACKET_TYPE_HANDSHAKE_INIT_COOKIE) {
         return None;
@@ -120,5 +138,12 @@ mod tests {
         let mut other = dg.clone();
         other[0] = 0;
         assert_eq!(decode_init_with_cookie(&other), None);
+    }
+
+    #[test]
+    fn split_mac1_takes_the_last_sixteen_bytes() {
+        assert_eq!(split_mac1(&[1; 20]), Some(&[1u8; 4][..]));
+        assert_eq!(split_mac1(&[1; MAC1_LEN]), Some(&[][..]));
+        assert_eq!(split_mac1(&[1; MAC1_LEN - 1]), None);
     }
 }

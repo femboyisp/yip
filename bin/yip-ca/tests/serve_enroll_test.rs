@@ -420,3 +420,51 @@ async fn challenge_carries_cached_signed_policy_and_defeats_ttl_mitm() {
         "client must request its full 3600 s TTL when signed_policy is stripped"
     );
 }
+
+/// #566: a signer told to stop (SIGTERM/SIGINT in `run_signer`) returns
+/// instead of being killed, so its nonce vault is dropped and wiped.
+#[tokio::test]
+async fn signer_returns_when_told_to_stop_so_its_vault_is_wiped() {
+    let (pubkey_package, key_packages) = dealer_generate(2, 3).unwrap();
+    let kp = key_packages.values().next().cloned().unwrap();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (stop_tx, stop_rx) = tokio::sync::oneshot::channel::<()>();
+    let signer = tokio::spawn(yip_ca::serve::run_signer_until(
+        addr,
+        kp,
+        pubkey_package,
+        SignerPolicy::default(),
+        async {
+            let _ = stop_rx.await;
+        },
+    ));
+    // The coordinator side: take the signer's commitments, then stay quiet.
+    let (mut conn, _) = listener.accept().await.unwrap();
+    let _: CaWireMessage = read_framed(&mut conn).await.unwrap();
+    stop_tx.send(()).unwrap();
+    let done = tokio::time::timeout(Duration::from_secs(5), signer)
+        .await
+        .expect("the signer must stop when told to, with the connection still open");
+    done.unwrap().unwrap();
+    drop(conn);
+
+    // A stop before the coordinator ever reads anything (connect and the
+    // first publish race it too).
+    let (pubkey_package, key_packages) = dealer_generate(2, 3).unwrap();
+    let kp = key_packages.values().next().cloned().unwrap();
+    let silent = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let done = tokio::time::timeout(
+        Duration::from_secs(5),
+        yip_ca::serve::run_signer_until(
+            silent.local_addr().unwrap(),
+            kp,
+            pubkey_package,
+            SignerPolicy::default(),
+            std::future::ready(()),
+        ),
+    )
+    .await
+    .expect("a stop before the first publish returns at once");
+    done.unwrap();
+}

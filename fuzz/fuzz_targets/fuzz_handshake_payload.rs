@@ -6,11 +6,22 @@
 //! is attacker-controlled; msg2's comes from whoever answered.
 
 use libfuzzer_sys::fuzz_target;
-use yipd::handshake::{frame_resp_payload, parse_init_payload, parse_resp_payload};
+use yipd::handshake::{
+    frame_init_payload_with_cookie, frame_resp_payload, parse_init_payload,
+    parse_init_payload_with_cookie, parse_resp_payload,
+};
 
 fuzz_target!(|data: &[u8]| {
     if let Some((_ts, rest)) = parse_init_payload(data) {
         assert_eq!(rest.len() + 12, data.len());
+    }
+    // #566: msg1's payload with a cookie, `ts ‖ cookie ‖ cert`, re-frames
+    // to the same bytes (the ts is the frame's own, so compare the rest).
+    if let Some((ts, cookie, cert)) = parse_init_payload_with_cookie(data) {
+        assert_eq!(12 + cookie.len() + cert.len(), data.len());
+        assert_eq!(&data[..12], &ts[..]);
+        let reframed = frame_init_payload_with_cookie(&cookie, cert);
+        assert_eq!(&reframed[12..], &data[12..]);
     }
     let (cert, observed) = parse_resp_payload(data);
     assert!(cert.len() <= data.len());

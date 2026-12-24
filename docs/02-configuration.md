@@ -663,6 +663,17 @@ Parameters governing wire masking, DAITA packet-size bucketing, decoy cover traf
 
 ---
 
+#### Handshake cookies (environment)
+
+A responder can answer an Init with a 41-byte cookie instead of a handshake, and the initiator retries with it: one extra round trip, and no state kept for the first Init (#566). Two environment variables of `yipd` set when:
+
+| Variable | Default | Effect |
+| :--- | :--- | :--- |
+| `YIP_HANDSHAKE_COOKIE_THRESHOLD` | `128` | Inits per second (in the current or the previous second) above which every Init without a valid cookie gets a cookie and nothing else, before any X25519 or ML-KEM work. `0`: always. |
+| `YIP_HANDSHAKE_COOKIE_ON_STALE` | `on` without `obf_psk`, `off` with it | Whether an authenticated Init whose timestamp is outside the window (an RTC-less router whose clock is behind, a clock that stepped back) gets a cookie, which lets its retry in once, instead of being dropped. `on`/`1`/`true` or `off`/`0`/`false`. With `obf_psk` the default is off: an on-path observer who replays a captured Init would otherwise get a reply that tells it this is a yip node. Such an observer can still get cookies by pushing the node past `YIP_HANDSHAKE_COOKIE_THRESHOLD` itself (replaying the Init more than that many times a second). |
+
+Every Init ends in a `mac1` keyed from the responder's public key, and nothing, not even a cookie, is sent to an Init without it, so only a sender that knows the node's key gets any reply. One source address and port may send at most 4 Inits with a valid cookie at once, then one more each 250 ms. That bounds an honest-looking sender, not one that cycles many source ports.
+
 ### Rendezvous, Relays & Mesh Discovery (`[rendezvous]`)
 
 Parameters governing NAT traversal, blind relays, and decentralized cryptographic membership mesh operation.
@@ -1176,13 +1187,18 @@ with `yip-ca sign-cert`.
 
 A signer keeps its unspent FROST nonces in memory of their own, locked into
 RAM (`mlock`), left out of core dumps (`MADV_DONTDUMP` on Linux,
-`MADV_NOCORE` on FreeBSD, `MAP_CONCEAL` on OpenBSD) and zeroed as each nonce
-is spent and when the signer exits. It needs about 16 KiB of locked memory. If
-it cannot lock it, the signer refuses to start and names `RLIMIT_MEMLOCK`:
-raise it (`LimitMEMLOCK=` in a systemd unit, `ulimit -l` in a shell) or grant
-`CAP_IPC_LOCK`. `--allow-unlocked-memory true` starts it anyway, with a
-warning that its nonces may be swapped out or dumped. On a platform with no
-way to keep pages out of a core dump (macOS, NetBSD) the flag is required.
+`MADV_NOCORE` on FreeBSD and DragonFly, `MAP_CONCEAL` on OpenBSD) and zeroed
+as each nonce is spent and when the signer stops on SIGTERM, SIGINT or a
+closed coordinator connection. SIGKILL or a crash skips that last wipe; the
+pages were never swapped or dumped, and the kernel frees them. It needs about
+16 KiB of locked memory. If it cannot lock it, the signer refuses to start
+and names `RLIMIT_MEMLOCK`: raise it (`LimitMEMLOCK=` in a systemd unit,
+`ulimit -l` in a shell) or grant `CAP_IPC_LOCK`. `--allow-unlocked-memory
+true` starts it anyway, with a warning that names the call that failed and
+the OS error, and says its nonces may be swapped out or dumped. On a platform
+with no way to keep pages out of a core dump (macOS, NetBSD) the flag is
+required. This is not protection against a restored VM snapshot, which
+restores the nonces with it.
 
 ---
 
