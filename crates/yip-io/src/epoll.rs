@@ -528,6 +528,8 @@ mod tests {
 
     #[test]
     fn peer_hung_up_on_close_but_not_on_write_shutdown() {
+        // A fd that was never opened: poll reports POLLNVAL, not a hang-up.
+        assert!(!peer_hung_up(i32::MAX));
         use std::os::fd::AsRawFd;
         let (a, b) = std::os::unix::net::UnixStream::pair().unwrap();
         assert!(!peer_hung_up(a.as_raw_fd()), "connected");

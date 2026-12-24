@@ -388,7 +388,7 @@ Restart `yipd` to establish the relay tunnel:
 sudo systemctl restart yipd
 yipctl peers
 ```
-The transport column will now indicate `relay (blind)`.
+The TRANSPORT column will now show `Relay` for that peer.
 
 ---
 

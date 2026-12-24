@@ -4232,11 +4232,10 @@ impl PeerManager {
                 let path = match Self::path_of(p) {
                     PeerPath::NoPath => "None".to_string(),
                     PeerPath::Relayed => "Relay".to_string(),
-                    PeerPath::Direct => match (self.carrier, p.path_kind) {
-                        (Some(c), _) => c.to_string(),
-                        (None, Some(PathKind::Punched)) => "Holepunched UDP".to_string(),
-                        (None, _) => "Direct UDP".to_string(),
-                    },
+                    // `path_kind` cannot tell a punched path from a
+                    // peer that dialled in (`Punched` also stands for
+                    // the Relaying and Failed stages), so it is not shown.
+                    PeerPath::Direct => self.carrier.unwrap_or("Direct UDP").to_string(),
                 };
                 let transport = match &p.transport_name {
                     Some(label) => format!("{path} (set: {label})"),

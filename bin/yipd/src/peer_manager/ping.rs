@@ -866,8 +866,10 @@ mod tests {
         }
         assert_eq!(echo(&mut b, 0, 5_000), 1);
         assert_eq!(b.echo_budget.len(), limit + 1);
-        // Past it: stale windows go, a window under a second old stays.
+        // Past it: stale windows go (one exactly a second old too), a
+        // window under a second old stays.
         b.echo_budget.insert(key(limit), (4_500, 1));
+        b.echo_budget.insert(key(limit + 1), (4_000, 1));
         assert_eq!(echo(&mut b, 1, 5_000), 1);
         let mut left: Vec<_> = b.echo_budget.keys().copied().collect();
         left.sort_unstable();
@@ -1147,6 +1149,56 @@ mod tests {
                 other => panic!("expected a trace, got {other:?}"),
             }
         }
+    }
+
+    /// A peer with no endpoint configured that dials in, on a node with no
+    /// rendezvous, is a direct raw-UDP session and shows as `Direct UDP`
+    /// (it showed `Holepunched UDP`: its path stage is Failed, which maps
+    /// to `PathKind::Punched`).
+    #[test]
+    fn a_peer_that_dials_in_shows_as_direct_udp() {
+        let kp_a = yip_crypto::generate_keypair();
+        let kp_b = yip_crypto::generate_keypair();
+        let ep_a: SocketAddr = "10.0.0.1:1000".parse().unwrap();
+        let ep_b: SocketAddr = "10.0.0.2:2000".parse().unwrap();
+        let cfg = |kp: &yip_crypto::Keypair, endpoint| {
+            let (ek, _) =
+                yip_crypto::derive_pq_keypair(&kp.private, yip_crypto::PqKemAlgorithm::MlKem768);
+            PeerConfig {
+                public_key: kp.public,
+                endpoint,
+                alias: None,
+                kem: None,
+                pq_public_key: Some(ek.as_bytes().to_vec()),
+            }
+        };
+        let new = |kp: &yip_crypto::Keypair, peer: PeerConfig| {
+            PeerManager::new(
+                kp.private,
+                kp.public,
+                &[peer],
+                TunnelMode::L3Tun,
+                None,
+                None,
+                false,
+            )
+        };
+        let mut a = new(&kp_a, cfg(&kp_b, Some(ep_b)));
+        // B (the server) has no endpoint for A and no rendezvous.
+        let mut b = new(&kp_b, cfg(&kp_a, None));
+        for kp in [&kp_a, &kp_b] {
+            peer_test_key_registry()
+                .lock()
+                .unwrap()
+                .insert(kp.public, (kp.private, [0xAB; 32]));
+        }
+        let init = a.on_tun(&dummy_tun_pkt(), 0)[0].bytes.clone();
+        let resp = resp_bytes(&b.on_udp(ep_a, &init, 0));
+        assert_eq!(resp.len(), 1, "B answers the dial-in");
+        let _ = a.on_udp(ep_b, &resp[0], 0);
+        assert_eq!(b.peer_stats()[0].state, "established");
+        assert_eq!(b.peer_stats()[0].transport, "Direct UDP");
+        assert_eq!(a.peer_stats()[0].transport, "Direct UDP");
     }
 
     /// Only a peer with a session has a path; one without counts as

@@ -2198,9 +2198,10 @@ pub fn show_peers(query: &mut Query<'_>, json: bool, out: &mut dyn Write) -> Res
             if peers.is_empty() {
                 return wr(writeln!(out, "No peers currently configured."));
             }
+            let tw = transport_width(&peers);
             wr(writeln!(
                 out,
-                "\x1b[1;4m{:<39} {:<22} {:<8} {:<13} {:<16} {:<10} {:<24} {:<10} {:<12}\x1b[0m",
+                "\x1b[1;4m{:<39} {:<22} {:<8} {:<13} {:<tw$} {:<10} {:<24} {:<10} {:<12}\x1b[0m",
                 "PEER",
                 "ENDPOINT",
                 "RTT",
@@ -2245,7 +2246,7 @@ pub fn show_peers(query: &mut Query<'_>, json: bool, out: &mut dyn Write) -> Res
                 };
                 wr(writeln!(
                     out,
-                    "{:<39} {:<22} {:<8} {:<22} {:<16} {:<19} {:<24} {:<10} {:<12}",
+                    "{:<39} {:<22} {:<8} {:<22} {:<tw$} {:<19} {:<24} {:<10} {:<12}",
                     peer_str,
                     ep_str,
                     rtt_str,
@@ -3605,6 +3606,18 @@ pub fn xdp_set(
 }
 
 /// A peer's certificate state, green only when a CA certificate checks out.
+/// The TRANSPORT column's width: 16, or the longest transport shown (a
+/// `set-transport` label follows the path, e.g. `Direct UDP (set: tls)`),
+/// so a long one does not shift the rest of its row.
+fn transport_width(peers: &[PeerStats]) -> usize {
+    peers
+        .iter()
+        .map(|p| p.transport.chars().count())
+        .max()
+        .unwrap_or(0)
+        .max(16)
+}
+
 fn cert_colored(status: &str) -> String {
     let colour = if status == "CA valid" { 32 } else { 33 };
     format!("\x1b[{colour}m{status}\x1b[0m")
@@ -3684,10 +3697,11 @@ pub fn render_top_dashboard(
         format_bytes(total_rx)
     );
     let _ = writeln!(&mut out, "{}", "─".repeat(162));
+    let tw = transport_width(peers);
 
     let _ = writeln!(
         &mut out,
-        "\x1b[1;4m{:<39} {:<22} {:<8} {:<13} {:<16} {:<10} {:<24} {:<10} {:<12}\x1b[0m",
+        "\x1b[1;4m{:<39} {:<22} {:<8} {:<13} {:<tw$} {:<10} {:<24} {:<10} {:<12}\x1b[0m",
         "PEER",
         "ENDPOINT",
         "RTT",
@@ -3719,7 +3733,7 @@ pub fn render_top_dashboard(
         let cert_colored = cert_colored(&p.cert_status);
         let _ = writeln!(
             &mut out,
-            "{:<39} {:<22} {:<8} {:<22} {:<16} {:<19} {:<24} {:<10} {:<12}",
+            "{:<39} {:<22} {:<8} {:<22} {:<tw$} {:<19} {:<24} {:<10} {:<12}",
             p.node_addr.to_string(),
             ep_str,
             rtt_str,
@@ -4669,6 +4683,51 @@ mod tests {
     }
 
     use super::*;
+
+    /// A transport longer than 16 characters widens the TRANSPORT column
+    /// for every row, so the columns after it stay aligned.
+    #[test]
+    fn a_long_transport_widens_its_column() {
+        let peer = |n: u8, transport: &str| PeerStats {
+            public_key: [n; 32],
+            node_addr: format!("fd00::{n}").parse().unwrap(),
+            endpoint: None,
+            alias: None,
+            name: None,
+            name_source: None,
+            name_collision: false,
+            state: "idle".into(),
+            rtt_ms: None,
+            tx_bytes: 0,
+            rx_bytes: 0,
+            tx_packets: 0,
+            rx_packets: 0,
+            transport: transport.into(),
+            cert_status: "valid".into(),
+            fec_ratio_pct: 0,
+            fec_recovered: 0,
+            last_activity_ms: 0,
+            allowed_ips: Vec::new(),
+        };
+        let long = "Direct UDP (set: tls)";
+        let peers = vec![peer(1, long), peer(2, "None")];
+        assert_eq!(transport_width(&peers), long.len());
+        assert_eq!(transport_width(&peers[1..]), 16);
+        assert_eq!(transport_width(&[]), 16);
+        let resp = ControlResponse::ListPeers {
+            ok: true,
+            peers: peers.clone(),
+        };
+        let mut query = |_: ControlCmd| Ok(resp.clone());
+        let mut buf = Vec::new();
+        show_peers(&mut query, false, &mut buf).unwrap();
+        let out = String::from_utf8(buf).unwrap();
+        let rows: Vec<&str> = out.lines().filter(|l| l.starts_with("fd00::")).collect();
+        assert_eq!(rows.len(), 2, "{out}");
+        // The CERT column starts at the same place in both rows.
+        assert_eq!(rows[0].find("valid"), rows[1].find("valid"), "{out}");
+        assert!(rows[0].contains(&format!("{long} ")), "{out}");
+    }
 
     /// RTTs under 10 ms keep a decimal, longer ones do not; none is `--`.
     #[test]

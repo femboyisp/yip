@@ -405,6 +405,11 @@ exclude_re = [
     #       either way.
     "crates/yip-io/src/epoll\\.rs:.*replace \\| with \\^ in (EventWake::new|peer_hung_up)",
     "crates/yip-io/src/epoll\\.rs:.*replace > with >= in peer_hung_up",
+    # 56. Not equivalent, but no practical test reaches it: `fd < 0` in
+    #     EventWake::new is the eventfd(2) failure check (fd or process
+    #     limit reached); a test cannot make eventfd fail without exhausting
+    #     the process's fds.
+    "crates/yip-io/src/epoll\\.rs:.*replace < with (==|<=) in EventWake::new",
 ]
 
 skip_calls = ["reserve"]
