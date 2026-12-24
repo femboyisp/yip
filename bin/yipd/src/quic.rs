@@ -998,6 +998,28 @@ mod tests {
         assert_eq!((calls, handled), (1, 0));
     }
 
+    /// A socket that never runs dry is read at most
+    /// `MAX_UDP_BATCHES_PER_WAKE * MAX_DATAGRAM_BATCH` times per wake, so the
+    /// TUN side still gets its turn.
+    #[test]
+    fn drain_udp_stops_after_its_bound() {
+        use yip_io::{poll::MAX_UDP_BATCHES_PER_WAKE as B, MAX_DATAGRAM_BATCH as D};
+        // Else a bound of `B + D` would pass too.
+        assert_ne!(B * D, B + D);
+        let from: SocketAddr = "192.0.2.1:443".parse().unwrap();
+        let mut calls = 0;
+        let mut handled = 0;
+        let r = drain_udp_with(
+            |_| {
+                calls += 1;
+                Ok((1, from))
+            },
+            |_, _| handled += 1,
+        );
+        assert!(r.is_ok());
+        assert_eq!((calls, handled), (B * D, B * D));
+    }
+
     /// An interrupted receive is retried, each datagram handed on, and an
     /// error that leaves the socket unusable ends the drain with it.
     #[test]

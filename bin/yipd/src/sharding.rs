@@ -2490,6 +2490,17 @@ mod tests {
         key
     }
 
+    /// A worker handles as many datagrams per turn as the poll driver:
+    /// `MAX_UDP_BATCHES_PER_WAKE * MAX_DATAGRAM_BATCH`, in batches of 64.
+    #[test]
+    fn a_worker_receives_as_many_datagrams_per_turn_as_the_poll_driver() {
+        use yip_io::{
+            batch::BATCH_SIZE_64, poll::MAX_UDP_BATCHES_PER_WAKE as B, MAX_DATAGRAM_BATCH as D,
+        };
+        assert_ne!(B * D, B + D);
+        assert_eq!(MAX_UDP_BATCHES * BATCH_SIZE_64, B * D);
+    }
+
     #[test]
     fn shard_cores_start_at_the_offset_and_wrap() {
         assert_eq!(shard_core(0, 3, 12), 3);

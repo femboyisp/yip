@@ -63,7 +63,7 @@ impl RecvErrors {
     /// next call) or an interrupted call. A list of its own rather than the
     /// opposite of [`is_fatal_send`]: a receive that fails every time
     /// (`EINVAL`) must end the loop, not spin it, and so must one that is
-    /// refused [`MAX_DENIED_RECVS`] times in a row.
+    /// refused `MAX_DENIED_RECVS` (100) times in a row.
     pub fn soft(&mut self, e: &io::Error) -> bool {
         let errno = e.raw_os_error().unwrap_or(0);
         if matches!(errno, libc::EACCES | libc::EPERM) {
