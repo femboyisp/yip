@@ -481,6 +481,14 @@ struct Peer {
     daita_engine: Option<yip_obf::DaitaEngine>,
 }
 
+/// The alias the config gives `peer`, if any.
+fn configured_alias(peer: &PeerConfig) -> Option<&str> {
+    peer.alias
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+}
+
 /// The DNS label an alias or a controller's name for a peer gives, if any.
 fn label_of(name: &str) -> Option<String> {
     validate_label(name).ok().or_else(|| sanitize_label(name))
@@ -5290,6 +5298,21 @@ impl PeerManager {
         }
 
         // 2. Update existing peers and add new peers
+        // Every alias that changes is free before any is set: it can move to
+        // another peer, or two can swap, in whichever order the config lists
+        // the peers.
+        let mut old_aliases: HashMap<[u8; 32], String> = HashMap::new();
+        for new_peer in &new_config.peers {
+            if let Some(idx) = self.index_of_pubkey(&new_peer.public_key) {
+                let p = &mut self.peers[idx];
+                if p.alias.as_deref() != configured_alias(new_peer) {
+                    if let Some(old) = p.alias.take() {
+                        old_aliases.insert(new_peer.public_key, old);
+                    }
+                }
+            }
+        }
+        let mut refused_aliases = Vec::new();
         for new_peer in &new_config.peers {
             if let Some(idx) = self
                 .peers
@@ -5336,32 +5359,24 @@ impl PeerManager {
                     }
                     changed = true;
                 }
-                let normalized_alias = new_peer
-                    .alias
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .map(String::from);
-                if self.peers[idx].alias != normalized_alias {
-                    if let Some(ref clean) = normalized_alias {
-                        if let Some(other_idx) = self.find_peer_by_operator_alias(clean) {
-                            if other_idx != idx {
-                                eprintln!(
-                                    "reload_config: peer alias collision '{}' for peer {}, ignoring alias update",
-                                    clean,
-                                    crate::config::hex_encode(&new_peer.public_key)
-                                );
-                            } else {
-                                self.peers[idx].alias = normalized_alias;
-                                changed = true;
-                            }
-                        } else {
-                            self.peers[idx].alias = normalized_alias;
+                let alias = configured_alias(new_peer);
+                if self.peers[idx].alias.as_deref() == alias {
+                    // Unchanged, or taken away above.
+                    changed |= old_aliases.contains_key(&new_peer.public_key);
+                } else if let Some(clean) = alias {
+                    match self.find_peer_by_operator_alias(clean) {
+                        Some(other) if other != idx => {
+                            eprintln!(
+                                "reload_config: peer alias collision '{}' for peer {}, ignoring alias update",
+                                clean,
+                                crate::config::hex_encode(&new_peer.public_key)
+                            );
+                            refused_aliases.push(new_peer.public_key);
+                        }
+                        _ => {
+                            self.peers[idx].alias = Some(clean.to_string());
                             changed = true;
                         }
-                    } else {
-                        self.peers[idx].alias = None;
-                        changed = true;
                     }
                 }
                 if let Some(k) = new_peer.kem {
@@ -5392,6 +5407,15 @@ impl PeerManager {
                             e
                         );
                     }
+                }
+            }
+        }
+        // A peer outside the config holds the new alias: the old one stays,
+        // unless this reload gave it to another peer.
+        for pk in refused_aliases {
+            if let (Some(old), Some(idx)) = (old_aliases.remove(&pk), self.index_of_pubkey(&pk)) {
+                if self.find_peer_by_operator_alias(&old).is_none() {
+                    self.peers[idx].alias = Some(old);
                 }
             }
         }

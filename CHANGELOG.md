@@ -33,6 +33,7 @@ All notable changes to this project are documented here, following
   - **Replayed registrations cannot strip a name.** A nameless record newer than a member's gossiped one leaves its name in place.
   - **IPv4 of a name.** A node's own name, and a peer's, carry an IPv4 only while the directory or the routes give it to that node, and follow at once when an owner expires on the gossip tick, a handshake installs routes, or relayed gossip moves an address.
   - An operator's alias that gives no DNS name (`test`, `_x`) is logged once.
+  - One config reload is enough to move an alias to another peer or to swap two. It depended on the order of the peers in the file, and a new peer given another's old alias could be left out.
   - The name table is rebuilt only when a name, owner or route changed, not for every gossip message, and at most once a second above 256 names. The gauge `yip_naming_collisions_total` is now `yip_naming_collisions`, and only shard 0 sets it.
 - **Nightly Fuzzing Crashes Stay Private.** Nightly and manual fuzzing runs test `main`, so a crash there can be an unfixed bug. They no longer publish the input:
   - `scripts/fuzz-target.sh` keeps libFuzzer's output out of the public log. That covers the input as text, hex and Base64, panic messages and the crash file's name.
