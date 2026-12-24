@@ -666,7 +666,7 @@ impl PeerManager {
         dg: &[u8],
         now_ms: u64,
     ) -> DispatchOut<'_> {
-        self.dispatch_opened(idx, src, |epochs, tun_buf| {
+        self.dispatch_opened(idx, src, now_ms, |epochs, tun_buf| {
             let out = epochs.inbound_open_into(dg, now_ms, tun_buf);
             epochs.count_failed_open(now_ms);
             out
@@ -687,7 +687,7 @@ impl PeerManager {
         plaintext: &[u8],
         now_ms: u64,
     ) -> DispatchOut<'_> {
-        self.dispatch_opened(idx, src, |epochs, tun_buf| {
+        self.dispatch_opened(idx, src, now_ms, |epochs, tun_buf| {
             epochs.inbound_preopened_single_symbol_into(
                 epoch, counter, class, plaintext, now_ms, tun_buf,
             )
@@ -709,11 +709,11 @@ impl PeerManager {
             crate::epoch::EpochSet::from_owned_into(out, tun_buf)
         };
         if self.obf_key.is_none() {
-            return self.dispatch_opened(idx, msg.src, open);
+            return self.dispatch_opened(idx, msg.src, now_ms, open);
         }
         // What a shared control packet makes this shard send (a repair, say)
         // is wrapped like every other egress datagram.
-        let (tun, tun_batch, udp) = own_dispatch(self.dispatch_opened(idx, msg.src, open));
+        let (tun, tun_batch, udp) = own_dispatch(self.dispatch_opened(idx, msg.src, now_ms, open));
         self.finish_wrapped(tun, tun_batch, udp, now_ms)
     }
 
@@ -723,6 +723,7 @@ impl PeerManager {
         if self.num_shards <= 1 {
             return;
         }
+        let direct = !self.rdv_server_addrs.contains(&src);
         let peer_pk = self.peers[idx].pubkey;
         let PeerSessionState::Established(epochs) = &mut self.peers[idx].state else {
             return;
@@ -731,6 +732,7 @@ impl PeerManager {
             self.shard_msgs.push(ShardMsg::EpochConfirmed {
                 peer_pk,
                 conn_tag: epochs.conn_tag(),
+                direct,
             });
         }
         // Each of the (at most three) epochs holds at most two: an opened
@@ -776,6 +778,7 @@ impl PeerManager {
         &mut self,
         idx: usize,
         src: SocketAddr,
+        now_ms: u64,
         open: impl FnOnce(&mut crate::epoch::EpochSet, &mut Vec<u8>) -> crate::epoch::EpochInboundInto,
     ) -> DispatchOut<'_> {
         let PeerSessionState::Established(epochs) = &mut self.peers[idx].state else {
@@ -821,6 +824,8 @@ impl PeerManager {
             self.peers[idx].session_obf_key = obf;
             self.note_rekey();
             self.metrics.set_current_epoch(ep);
+            let direct = !self.rdv_server_addrs.contains(&src);
+            self.follow_next_path(idx, direct, now_ms);
         }
         if !matches!(opened, crate::epoch::EpochInboundInto::None) {
             // Authenticated + non-replayed (M2 roaming) — safe to roam.
@@ -972,6 +977,8 @@ impl PeerManager {
                 self.peers[idx].session_obf_key = obf;
                 self.note_rekey();
                 self.metrics.set_current_epoch(ep);
+                let direct = !self.rdv_server_addrs.contains(&src);
+                self.follow_next_path(idx, direct, now_ms);
             }
             if rec_diff > 0 {
                 self.metrics.record_fec_recovered(rec_diff);

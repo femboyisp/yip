@@ -4381,8 +4381,12 @@ impl ShardedPair {
                     for msg in &msgs {
                         match msg {
                             ShardMsg::SessionEpoch(e) => pm.install_shard_epoch(e, now_ms),
-                            ShardMsg::EpochConfirmed { peer_pk, conn_tag } => {
-                                pm.confirm_shard_epoch(peer_pk, *conn_tag, now_ms);
+                            ShardMsg::EpochConfirmed {
+                                peer_pk,
+                                conn_tag,
+                                direct,
+                            } => {
+                                pm.confirm_shard_epoch(peer_pk, *conn_tag, *direct, now_ms);
                             }
                             ShardMsg::SharedControl(c) => {
                                 let _ = pm.on_shared_control(c, now_ms);

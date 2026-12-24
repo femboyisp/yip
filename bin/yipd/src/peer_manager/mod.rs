@@ -428,6 +428,10 @@ struct Peer {
     /// Which relays hold this peer and which one its relayed egress uses
     /// (#386); see [`relay::RelayTrack`].
     relay_track: relay::RelayTrack,
+    /// #568: the path of the `next` epoch, when it differs from the peer's
+    /// (a peer on the relay that built it over the direct path). The peer
+    /// stays on its path until it sends on that epoch over the new one.
+    next_path: Option<NextPath>,
     /// Per-peer session obfuscation key = `yip_obf::derive_key(&hp_key)`, set
     /// when the peer reaches `Established` *and* obfuscation is enabled
     /// (`PeerManager::obf_key.is_some()`); `None` otherwise. Used to wrap/unwrap
@@ -1060,6 +1064,7 @@ impl PeerManager {
                 relay: false,
                 last_lookup_ms: None,
                 relay_track: relay::RelayTrack::default(),
+                next_path: None,
                 session_obf_key: None,
                 last_activity_ms: 0,
                 next_idle_tick_ms: 0,
@@ -1372,6 +1377,7 @@ impl PeerManager {
             relay: false,
             last_lookup_ms: None,
             relay_track: relay::RelayTrack::default(),
+            next_path: None,
             session_obf_key: None,
             last_activity_ms: 0,
             next_idle_tick_ms: 0,
@@ -4259,13 +4265,25 @@ impl PeerManager {
         let cert_routes_v4 = self.route_table_v4.cert_routes_for(&peer_pk);
         let withheld = self.route_table_v4.cert_withheld(&peer_pk);
         let peer = &mut self.peers[idx];
-        let relay = peer.relay;
+        let next_path = peer.next_path;
         if let PeerSessionState::Established(ref mut epochs) = peer.state {
             if let Some(next) = epochs.next_mut() {
+                // A `next` on a path of its own takes it to the workers too.
+                let (relay, endpoint) = match next_path {
+                    Some(np) if np.conn_tag == next.conn_tag() => (
+                        np.relay,
+                        if np.relay {
+                            peer.endpoint
+                        } else {
+                            Some(np.addr)
+                        },
+                    ),
+                    _ => (peer.relay, peer.endpoint),
+                };
                 let msg = epoch_msg(
                     peer_pk,
                     next,
-                    peer.endpoint,
+                    endpoint,
                     false,
                     relay,
                     (cert_routes_v4, withheld),
@@ -4311,15 +4329,65 @@ impl PeerManager {
         );
     }
 
-    /// Switch peer `peer_pk` to its unconfirmed epoch `conn_tag`.
-    pub fn confirm_shard_epoch(&mut self, peer_pk: &[u8; 32], conn_tag: u64, now_ms: u64) {
+    /// Switch peer `peer_pk` to its unconfirmed epoch `conn_tag`, which the
+    /// peer used directly (`direct`) or over the relay.
+    pub fn confirm_shard_epoch(
+        &mut self,
+        peer_pk: &[u8; 32],
+        conn_tag: u64,
+        direct: bool,
+        now_ms: u64,
+    ) {
         let Some(idx) = self.index_of_pubkey(peer_pk) else {
             return;
         };
         let peer = &mut self.peers[idx];
-        if let PeerSessionState::Established(ref mut epochs) = peer.state {
-            epochs.confirm_next(conn_tag, now_ms);
+        let promoted = match peer.state {
+            PeerSessionState::Established(ref mut epochs) => {
+                let promoted = epochs.confirm_next(conn_tag, now_ms);
+                if promoted {
+                    peer.session_obf_key = epochs.current_obf_key();
+                }
+                promoted
+            }
+            _ => false,
+        };
+        if promoted {
+            self.follow_next_path(idx, direct, now_ms);
         }
+    }
+
+    /// #568: peer `idx`'s `next` epoch became current, on a packet that came
+    /// directly (`direct`) or over the relay. A peer on the relay whose new
+    /// epoch was built over the direct path moves to it only when that
+    /// packet came directly; otherwise it stays on the relay, and the
+    /// epoch sends there too.
+    pub(super) fn follow_next_path(&mut self, idx: usize, direct: bool, now_ms: u64) {
+        let Some(np) = self.peers[idx].next_path.take() else {
+            return;
+        };
+        let on_relay = self.peers[idx].relay;
+        let server = self.server_addr();
+        let PeerSessionState::Established(epochs) = &mut self.peers[idx].state else {
+            return;
+        };
+        if epochs.conn_tag() != np.conn_tag || np.relay || !on_relay {
+            return;
+        }
+        if !direct {
+            epochs.set_peer_addr(server);
+            return;
+        }
+        epochs.set_peer_addr(np.addr);
+        self.peers[idx].relay = false;
+        self.set_endpoint(idx, Some(np.addr));
+        self.peers[idx].path.reset(now_ms);
+        self.peers[idx].path.committed(PathKind::Direct);
+        self.peers[idx].path_kind = Some(PathKind::Direct);
+        self.peers[idx].relay_track.via = None;
+        self.rerun_relay_pass();
+        self.peer_stats_dirty = true;
+        eprintln!("yipd: a peer on the relay answered on the direct path: moved to it");
     }
 
     /// Read how long the system has spent suspended, hand it to every epoch,
@@ -4473,8 +4541,19 @@ impl PeerManager {
         let peer_ep = endpoint
             .or(self.peers[idx].endpoint)
             .unwrap_or_else(|| "0.0.0.0:0".parse().unwrap());
-
-        if let Some(ep) = endpoint {
+        // #568: a direct `next` for a peer on the relay: the peer stays on
+        // the relay until it uses that epoch directly.
+        let defer = !confirmed
+            && !relay
+            && self.peers[idx].relay
+            && matches!(self.peers[idx].state, PeerSessionState::Established(_));
+        if defer {
+            self.peers[idx].next_path = Some(NextPath {
+                conn_tag,
+                relay,
+                addr: peer_ep,
+            });
+        } else if let Some(ep) = endpoint {
             self.set_endpoint(idx, Some(ep));
             self.peers[idx].path.on_direct_addr(ep);
         }
@@ -4501,15 +4580,17 @@ impl PeerManager {
         self.by_tag.insert(conn_tag, idx);
         let addr = node_addr(peer_pk);
         self.by_addr.insert(addr, idx);
-        self.peers[idx].session_obf_key = sess_obf;
-        self.peers[idx].relay = relay;
-        let path_kind = if relay {
-            PathKind::Relayed
-        } else {
-            PathKind::Direct
-        };
-        self.peers[idx].path.committed(path_kind);
-        self.peers[idx].path_kind = Some(path_kind);
+        if !defer {
+            self.peers[idx].session_obf_key = sess_obf;
+            self.peers[idx].relay = relay;
+            let path_kind = if relay {
+                PathKind::Relayed
+            } else {
+                PathKind::Direct
+            };
+            self.peers[idx].path.committed(path_kind);
+            self.peers[idx].path_kind = Some(path_kind);
+        }
         let fec_config = self.fec_config;
         if let PeerSessionState::Established(ref mut epochs) = self.peers[idx].state {
             if confirmed {
@@ -4669,6 +4750,7 @@ impl PeerManager {
             relay: false,
             last_lookup_ms: None,
             relay_track: relay::RelayTrack::default(),
+            next_path: None,
             session_obf_key: None,
             last_activity_ms: 0,
             next_idle_tick_ms: 0,
@@ -7023,6 +7105,15 @@ fn obf_pad_max(ptype: u8, dg_len: usize) -> usize {
 }
 
 /// The message that gives the other shards the epoch `dp`.
+/// #568: where the `next` epoch `conn_tag` of a peer sends: over the relay
+/// or directly to `addr`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct NextPath {
+    pub(super) conn_tag: u64,
+    pub(super) relay: bool,
+    pub(super) addr: SocketAddr,
+}
+
 fn epoch_msg(
     peer_pk: [u8; 32],
     dp: &mut DataPlane,

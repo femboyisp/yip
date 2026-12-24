@@ -664,7 +664,12 @@ pub enum ShardMsg {
     /// Control packet opened by another shard, for this one to act on as well.
     SharedControl(SharedControlMsg),
     /// Another shard saw the peer use a rekey's new epoch: switch to it.
-    EpochConfirmed { peer_pk: [u8; 32], conn_tag: u64 },
+    EpochConfirmed {
+        peer_pk: [u8; 32],
+        conn_tag: u64,
+        /// The packet that confirmed it came directly, not over the relay.
+        direct: bool,
+    },
     /// Another shard found the step clock of epoch `conn_tag` out of line
     /// with the peer's: shard 0 rekeys.
     ForceRekey { peer_pk: [u8; 32], conn_tag: u64 },
@@ -1123,10 +1128,16 @@ pub(crate) fn share_with_shards<const CAP: usize>(
                 | ShardMsg::ReloadConfig(_)
                 | ShardMsg::NetmapDelta(_)
                 | ShardMsg::RelayAddrs(_)
-                | ShardMsg::NatProbeAddrs(_)
                 | ShardMsg::CtrlRoutesV4 { .. }
                 | ShardMsg::CtrlPeerReleased { .. }) => {
                     if owe(owed, m) {
+                        stuck.push(i);
+                    }
+                }
+                // Only the latest list counts.
+                ShardMsg::NatProbeAddrs(addrs) => {
+                    owed.retain(|o| !matches!(o, ShardMsg::NatProbeAddrs(_)));
+                    if owe(owed, ShardMsg::NatProbeAddrs(addrs)) {
                         stuck.push(i);
                     }
                 }
@@ -1287,8 +1298,12 @@ pub(crate) fn apply_peer_msg(
     match msg {
         ShardMsg::SessionEpoch(epoch) => manager.install_shard_epoch(epoch, now_ms),
         ShardMsg::SessionDropped(pk) => manager.drop_shard_session(pk, now_ms),
-        ShardMsg::EpochConfirmed { peer_pk, conn_tag } => {
-            manager.confirm_shard_epoch(peer_pk, *conn_tag, now_ms);
+        ShardMsg::EpochConfirmed {
+            peer_pk,
+            conn_tag,
+            direct,
+        } => {
+            manager.confirm_shard_epoch(peer_pk, *conn_tag, *direct, now_ms);
         }
         ShardMsg::PeerRoamed { peer_pk, addr } => manager.follow_roam(peer_pk, *addr),
         ShardMsg::PeerRemoval(pk) | ShardMsg::RemovePeer(pk) => {
@@ -2366,6 +2381,7 @@ mod tests {
         let confirm = ShardMsg::EpochConfirmed {
             peer_pk: p,
             conn_tag: 3,
+            direct: true,
         };
         let roam = ShardMsg::PeerRoamed {
             peer_pk: p,

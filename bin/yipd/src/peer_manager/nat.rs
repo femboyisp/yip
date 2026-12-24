@@ -1862,12 +1862,6 @@ mod tests {
         assert_eq!(with, first_rekey(false));
     }
 
-    /// A peer that comes online later than this node: this node gave up
-    /// on it for the relay (and keeps a relayed handshake going). The
-    /// peer's lookup brings its observations: this node, the smaller key,
-    /// starts over with a direct attempt, waits for the peer's Init and
-    /// answers it, so the tunnel is direct. A second set within
-    /// `HOLD_GAP_MS` does not start over again.
     /// The payload of every handshake message `out` sends through the relay.
     fn relayed(out: &[EgressDatagram], ty: PacketType) -> Vec<Vec<u8>> {
         out.iter()
@@ -1911,6 +1905,11 @@ mod tests {
         (now, init.unwrap())
     }
 
+    /// A peer that comes online later than this node: this node gave up
+    /// on it for the relay (and keeps a relayed handshake going). The
+    /// peer's lookup brings its observations: this node, the smaller key,
+    /// starts over with a direct attempt, waits for the peer's Init and
+    /// answers it, so the tunnel is direct.
     #[test]
     fn a_peer_that_comes_online_later_gets_a_direct_path() {
         let ca = test_ca();
@@ -2041,8 +2040,9 @@ mod tests {
 
     /// S's relayed Init, sent before L's observations reached it, still
     /// gets to L, which accepts it: L is on the relay, S no longer has that
-    /// handshake. S's own direct Init (after its wait) moves L to the
-    /// direct path, and both end on one direct session.
+    /// handshake. L answers S's own direct Init (after its wait) and stays
+    /// on the relay until S, done, sends its first frame directly: then
+    /// both are on one direct session.
     #[test]
     fn a_crossing_relayed_handshake_ends_on_the_direct_path() {
         let ca = test_ca();
@@ -2086,13 +2086,22 @@ mod tests {
         let (t, s_init) = s_init.expect("S starts its own handshake after the wait");
         assert!(t >= now + 1 + ANSWER_WAIT_MS, "{t}");
         let resp = resp_bytes(&pm_l.on_udp(s_addr, &s_init, t + 1));
-        assert_eq!(resp.len(), 1, "L moves to the direct path");
-        let _ = pm_s.on_udp(l_seen, &resp[0], t + 2);
-        assert_eq!(
-            established_tag(&pm_s, 0).expect("S established"),
-            established_tag(&pm_l, 0).expect("L established")
-        );
+        assert_eq!(resp.len(), 1, "L answers on the direct path");
+        assert!(pm_l.peers[0].relay, "L stays on the relay for now");
+        let frames = udp_of(&pm_s.on_udp(l_seen, &resp[0], t + 2));
+        assert!(!frames.is_empty(), "S sends a frame when it is done");
+        let s_tag = established_tag(&pm_s, 0).expect("S established");
+        assert_ne!(established_tag(&pm_l, 0), Some(s_tag));
+        for f in &frames {
+            let _ = pm_l.on_udp(s_addr, &f.bytes, t + 3);
+        }
+        assert_eq!(established_tag(&pm_l, 0), Some(s_tag));
         assert!(!pm_s.peers[0].relay && !pm_l.peers[0].relay);
+        assert_eq!(pm_l.peers[0].endpoint, Some(s_addr));
+        assert!(
+            pm_l.take_mdns_evicted_peers().is_empty(),
+            "the session was not ended"
+        );
     }
 
     /// The relayed handshake completes before L's observations reach S:
@@ -2192,10 +2201,11 @@ mod tests {
     }
 
     /// Neither an older Init (with a new ephemeral) nor an Init with a
-    /// certificate from another CA or an expired one moves a relayed
-    /// session; a fresh one with a valid certificate does.
+    /// certificate from another CA or an expired one is answered on a
+    /// relayed session; a fresh one with a valid certificate is, as a new
+    /// epoch next to the relayed one, which stays.
     #[test]
-    fn only_a_fresh_init_with_a_valid_certificate_moves_a_relayed_session() {
+    fn only_a_fresh_init_with_a_valid_certificate_is_answered_on_a_relayed_session() {
         let ca = test_ca();
         let other_ca = ed25519_dalek::SigningKey::from_bytes(&[99; 32]);
         let (mut pm_s, mut pm_l, small, large) = mesh_pair(&ca, &ca);
@@ -2222,18 +2232,20 @@ mod tests {
             assert_eq!(established_tag(&pm_l, 0), tag, "{what}");
             assert!(pm_l.peers[0].relay, "{what}");
         }
+        let endpoint = pm_l.peers[0].endpoint;
         let init = crafted_init(&small, &large.public, newer_ts(ts), &ca, None);
         let out = resp_bytes(&pm_l.on_udp(s_addr, &init, now + 1));
         assert_eq!(out.len(), 1);
-        assert_ne!(established_tag(&pm_l, 0), tag);
-        assert!(!pm_l.peers[0].relay);
-        assert_eq!(pm_l.peers[0].endpoint, Some(s_addr));
+        assert_eq!(established_tag(&pm_l, 0), tag);
+        assert_ne!(Some(next_conn_tag(&pm_l)), tag);
+        assert!(pm_l.peers[0].relay);
+        assert_eq!(pm_l.peers[0].endpoint, endpoint);
     }
 
-    /// Packets of the relayed session still on their way when the session
-    /// moves are dropped, and change nothing: the new session stays.
+    /// Packets of the relayed session still on their way when a direct
+    /// handshake is answered arrive as before.
     #[test]
-    fn packets_of_the_old_session_after_the_move_are_dropped() {
+    fn packets_of_the_relayed_session_arrive_while_a_direct_handshake_is_open() {
         let ca = test_ca();
         let (mut pm_s, mut pm_l, small, large) = mesh_pair(&ca, &ca);
         let now = relayed_session(&mut pm_s, &mut pm_l, &small, &large);
@@ -2259,15 +2271,15 @@ mod tests {
             let _ = pm_l.on_udp(mock_server(), &relay_deliver(&small, p), now + 2);
         }
         assert_eq!(established_tag(&pm_l, 0), tag);
-        assert!(!pm_l.peers[0].relay);
-        assert_eq!(pm_l.peers[0].rx_packets, rx);
+        assert!(pm_l.peers[0].relay);
+        assert!(pm_l.peers[0].rx_packets > rx);
     }
 
-    /// The direct path carries S's Init to L but not L's answer back. L has
-    /// moved to the direct path; S keeps retrying, and at the end of its
-    /// punch window starts a relayed handshake, which L takes (#34): both
-    /// end on one session over the relay, within one punch window of the
-    /// move.
+    /// The direct path carries S's Init to L but not L's answer back. L
+    /// stays on the relay; S keeps retrying (the same handshake, answered
+    /// again), and at the end of its punch window starts a relayed
+    /// handshake, which L takes: both end on one session over the relay,
+    /// within one punch window of the first direct Init.
     #[test]
     fn a_direct_path_that_works_one_way_falls_back_to_the_relay() {
         let ca = test_ca();
@@ -2295,8 +2307,8 @@ mod tests {
                 }
             }
             if let Some(init) = relayed_init_in_flight(&pm_s) {
-                let moved = moved_at.expect("L moved to the direct path first");
-                assert!(!pm_l.peers[0].relay);
+                let moved = moved_at.expect("L saw the direct Init first");
+                assert!(pm_l.peers[0].relay, "L stays on the relay");
                 let back = udp_of(&pm_l.on_udp(mock_server(), &relay_deliver(&small, init), t));
                 let resp = relayed(&back, PacketType::HandshakeResp);
                 assert_eq!(resp.len(), 1, "L takes the relayed handshake");
@@ -2326,7 +2338,7 @@ mod tests {
                 assert!(pm_s.peers[0].relay && pm_l.peers[0].relay);
                 assert!(
                     t - moved <= crate::path::PUNCH_MS + 1_000,
-                    "back on the relay {} ms after the move",
+                    "on the relay {} ms after the direct Init",
                     t - moved
                 );
                 return;
@@ -2337,21 +2349,22 @@ mod tests {
     }
 
     /// Fresh handshakes alternating between the direct path and the relay
-    /// move the session each time, and every session is the one of the
-    /// last handshake; none of the earlier ones is taken again.
+    /// each give a new `next` epoch; L stays on the relay (nothing used the
+    /// direct one), and none of the earlier handshakes is taken again.
     #[test]
-    fn repeated_moves_follow_the_latest_handshake() {
+    fn repeated_handshakes_on_both_paths_follow_the_latest() {
         let ca = test_ca();
         let (mut pm_s, mut pm_l, small, large) = mesh_pair(&ca, &ca);
         let now = relayed_session(&mut pm_s, &mut pm_l, &small, &large);
+        let tag = established_tag(&pm_l, 0);
         let s_addr: SocketAddr = "198.51.100.60:51820".parse().unwrap();
         let mut ts = crate::handshake::now_tai64n();
         let mut sent = Vec::new();
+        let mut next = None;
         for round in 0..4u64 {
             ts = newer_ts(ts);
             let init = crafted_init(&small, &large.public, ts, &ca, None);
             let direct = round % 2 == 0;
-            let before = established_tag(&pm_l, 0);
             let out = if direct {
                 udp_of(&pm_l.on_udp(s_addr, &init, now + round))
             } else {
@@ -2362,15 +2375,13 @@ mod tests {
                 ))
             };
             assert!(!out.is_empty(), "round {round}");
-            if direct {
-                // Over the relay, L takes it as a new epoch (#34).
-                assert_ne!(established_tag(&pm_l, 0), before, "round {round}");
-            }
-            assert_eq!(pm_l.peers[0].relay, !direct, "round {round}");
+            assert_ne!(Some(next_conn_tag(&pm_l)), next, "round {round}");
+            next = Some(next_conn_tag(&pm_l));
+            assert!(pm_l.peers[0].relay, "round {round}");
+            assert_eq!(established_tag(&pm_l, 0), tag, "round {round}");
             sent.push((direct, init));
         }
-        let tag = established_tag(&pm_l, 0);
-        for (direct, init) in sent {
+        for (direct, init) in sent.into_iter().take(3) {
             if direct {
                 let _ = pm_l.on_udp(s_addr, &init, now + 10);
             } else {
@@ -2378,14 +2389,212 @@ mod tests {
             }
         }
         assert_eq!(
-            established_tag(&pm_l, 0),
-            tag,
+            Some(next_conn_tag(&pm_l)),
+            next,
             "an earlier handshake was taken again"
         );
     }
 
+    /// Both ways over the relay: what `from` sends to `to`'s node arrives
+    /// at `to`.
+    fn relay_traffic_arrives(
+        from: &mut PeerManager,
+        to: &mut PeerManager,
+        from_kp: &yip_crypto::Keypair,
+        to_kp: &yip_crypto::Keypair,
+        now: u64,
+    ) -> bool {
+        let out = from
+            .on_tun(&ipv6_pkt_to(yip_membership::node_addr(&to_kp.public)), now)
+            .to_vec();
+        let rx = to.peers[0].rx_packets;
+        for d in &out {
+            assert_eq!(d.dst, mock_server(), "sent past the relay: {d:?}");
+            if let Some(Message::RelaySend { payload, .. }) = decode(&d.bytes) {
+                let _ = to.on_udp(mock_server(), &relay_deliver(from_kp, payload), now);
+            }
+        }
+        to.peers[0].rx_packets > rx
+    }
+
+    /// A fresh direct Init that never completes, from an address that is
+    /// not the peer's, is answered, but changes nothing on the relayed
+    /// session: traffic goes on both ways over the relay, the endpoint
+    /// stays, and a retransmit of it is answered again without a new
+    /// epoch.
+    #[test]
+    fn a_direct_handshake_that_never_completes_leaves_the_relayed_session_working() {
+        let ca = test_ca();
+        let (mut pm_s, mut pm_l, small, large) = mesh_pair(&ca, &ca);
+        let now = relayed_session(&mut pm_s, &mut pm_l, &small, &large);
+        let tag = established_tag(&pm_l, 0);
+        let endpoint = pm_l.peers[0].endpoint;
+        let elsewhere: SocketAddr = "203.0.113.77:40000".parse().unwrap();
+        let init = crafted_init(
+            &small,
+            &large.public,
+            newer_ts(crate::handshake::now_tai64n()),
+            &ca,
+            None,
+        );
+        assert_eq!(resp_bytes(&pm_l.on_udp(elsewhere, &init, now)).len(), 1);
+        let next = next_conn_tag(&pm_l);
+        for t in [now + 1, now + 1_000, now + 10_000] {
+            let _ = pm_l.tick(t);
+            let _ = pm_s.tick(t);
+            assert!(relay_traffic_arrives(
+                &mut pm_s, &mut pm_l, &small, &large, t
+            ));
+            assert!(relay_traffic_arrives(
+                &mut pm_l, &mut pm_s, &large, &small, t
+            ));
+            assert_eq!(established_tag(&pm_l, 0), tag);
+            assert!(pm_l.peers[0].relay);
+            assert_eq!(pm_l.peers[0].endpoint, endpoint);
+        }
+        assert_eq!(
+            resp_bytes(&pm_l.on_udp(elsewhere, &init, now + 10_001)).len(),
+            1,
+            "a retransmit is answered again"
+        );
+        assert_eq!(next_conn_tag(&pm_l), next, "with the same epoch");
+        assert!(pm_l.take_mdns_evicted_peers().is_empty());
+    }
+
+    /// A rekey over the relay whose Init also reaches L directly, and
+    /// first: L answers both, the rekey completes over the relay, the new
+    /// epoch is current at both ends, and L stays on the relay with its
+    /// endpoint unchanged.
+    #[test]
+    fn a_relayed_rekey_whose_init_also_arrives_directly_completes_on_the_relay() {
+        let ca = test_ca();
+        let (mut pm_s, mut pm_l, small, large) = mesh_pair(&ca, &ca);
+        let now = relayed_session(&mut pm_s, &mut pm_l, &small, &large);
+        let endpoint = pm_l.peers[0].endpoint;
+        assert!(relay_traffic_arrives(
+            &mut pm_s, &mut pm_l, &small, &large, now
+        ));
+        assert!(relay_traffic_arrives(
+            &mut pm_l, &mut pm_s, &large, &small, now
+        ));
+        pm_s.rekey_interval_ms = 1_000;
+        let mut rekey_init = None;
+        for t in (now + 1..now + 5_000).step_by(100) {
+            let out = pm_s.tick(t).map(<[_]>::to_vec).unwrap_or_default();
+            if let Some(p) = relayed(&out, PacketType::HandshakeInit).into_iter().next() {
+                rekey_init = Some((t, p));
+                break;
+            }
+        }
+        let (t, init) = rekey_init.expect("S rekeys over the relay");
+        let elsewhere: SocketAddr = "203.0.113.77:40000".parse().unwrap();
+        let _ = pm_l.on_udp(elsewhere, &init, t);
+        let out = udp_of(&pm_l.on_udp(mock_server(), &relay_deliver(&small, init), t + 1));
+        let resp = relayed(&out, PacketType::HandshakeResp);
+        assert_eq!(resp.len(), 1, "L answers over the relay");
+        let out = udp_of(&pm_s.on_udp(
+            mock_server(),
+            &relay_deliver(&large, resp[0].clone()),
+            t + 2,
+        ));
+        let s_tag = established_tag(&pm_s, 0).expect("S established");
+        for d in &out {
+            if let Some(Message::RelaySend { payload, .. }) = decode(&d.bytes) {
+                let _ = pm_l.on_udp(mock_server(), &relay_deliver(&small, payload), t + 3);
+            }
+        }
+        assert_eq!(
+            established_tag(&pm_l, 0),
+            Some(s_tag),
+            "the rekey completed"
+        );
+        assert!(pm_l.peers[0].relay);
+        assert_eq!(pm_l.peers[0].endpoint, endpoint);
+        assert!(relay_traffic_arrives(
+            &mut pm_l,
+            &mut pm_s,
+            &large,
+            &small,
+            t + 4
+        ));
+        assert!(relay_traffic_arrives(
+            &mut pm_s,
+            &mut pm_l,
+            &small,
+            &large,
+            t + 4
+        ));
+    }
+
+    /// Sharded: a worker learns the direct epoch of a peer on the relay
+    /// and keeps the peer on the relay; it moves only when shard 0 reports
+    /// that epoch used directly.
+    #[test]
+    fn a_worker_moves_a_relayed_peer_only_when_the_direct_epoch_is_used_directly() {
+        use crate::sharding::ShardMsg;
+        let ca = test_ca();
+        let (mut pm_s, mut pm_l, small, large) = mesh_pair(&ca, &ca);
+        pm_l.set_num_shards(2);
+        let now = relayed_session(&mut pm_s, &mut pm_l, &small, &large);
+        let epochs = |pm_l: &mut PeerManager| -> Vec<crate::sharding::SessionEpochMsg> {
+            pm_l.drain_shard_msgs()
+                .filter_map(|m| match m {
+                    ShardMsg::SessionEpoch(e) => Some(e),
+                    _ => None,
+                })
+                .collect()
+        };
+        let first = epochs(&mut pm_l);
+        let make_worker = || {
+            let mut worker = PeerManager::new(
+                large.private,
+                large.public,
+                &[peer(&small)],
+                TunnelMode::L3Tun,
+                None,
+                None,
+                false,
+            );
+            worker.set_shard_id(1);
+            worker.set_num_shards(2);
+            for e in &first {
+                worker.install_shard_epoch(e, now);
+            }
+            worker
+        };
+        let (mut over_relay, mut direct) = (make_worker(), make_worker());
+        assert!(direct.peers[0].relay);
+        let endpoint = direct.peers[0].endpoint;
+        let s_addr: SocketAddr = "198.51.100.60:51820".parse().unwrap();
+        let init = crafted_init(
+            &small,
+            &large.public,
+            newer_ts(crate::handshake::now_tai64n()),
+            &ca,
+            None,
+        );
+        assert_eq!(resp_bytes(&pm_l.on_udp(s_addr, &init, now)).len(), 1);
+        let next = next_conn_tag(&pm_l);
+        let later = epochs(&mut pm_l);
+        assert!(!later.is_empty());
+        for e in &later {
+            assert!(!e.relay && e.endpoint == Some(s_addr), "{e:?}");
+            over_relay.install_shard_epoch(e, now);
+            direct.install_shard_epoch(e, now);
+        }
+        assert!(direct.peers[0].relay, "not before it is used");
+        assert_eq!(direct.peers[0].endpoint, endpoint);
+        over_relay.confirm_shard_epoch(&small.public, next, false, now + 1);
+        assert!(over_relay.peers[0].relay, "used over the relay");
+        assert_eq!(over_relay.peers[0].endpoint, endpoint);
+        direct.confirm_shard_epoch(&small.public, next, true, now + 1);
+        assert!(!direct.peers[0].relay, "used directly");
+        assert_eq!(direct.peers[0].endpoint, Some(s_addr));
+    }
+
     /// A full worker queue: the relay's probe addresses are owed, not
-    /// dropped, and reach the worker in order after the relay list.
+    /// dropped, only the latest list of them, and it reaches the worker
+    /// after the relay list.
     #[test]
     fn nat_probe_addrs_wait_in_the_worker_backlog_in_order() {
         use crate::sharding::{share_with_shards, ShardMsg};
@@ -2404,6 +2613,8 @@ mod tests {
         let relays = vec![mock_server()];
         let probes: Vec<SocketAddr> = vec!["198.51.100.1:51822".parse().unwrap()];
         pm.shard_msgs.push(ShardMsg::RelayAddrs(relays.clone()));
+        pm.shard_msgs
+            .push(ShardMsg::NatProbeAddrs(vec![mock_server()]));
         pm.shard_msgs.push(ShardMsg::NatProbeAddrs(probes.clone()));
         share_with_shards(&mut pm, &tx);
         while let Some(m) = rx.pop() {
