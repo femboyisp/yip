@@ -975,7 +975,7 @@ impl XdpPath {
         for mut dg in tx.drain(..) {
             // The frames built here carry DF. A datagram to go with DF clear
             // (#538) goes on the kernel socket, which clears it for that send.
-            if dg.df_clear || crate::local_mtu::is_df_clear(dg.dst) {
+            if dg.df_clear {
                 fallback.push(dg);
                 continue;
             }
@@ -2196,17 +2196,14 @@ mod tests {
         r.path.send(&mut tx, fb.as_raw_fd(), &mut gso).unwrap();
         assert_eq!(got_n(&sink, 1), vec![100]);
         assert!(r.tx(0).is_empty());
-        // To a destination held DF-clear: the same.
+        // Unflagged, to a destination held DF-clear: the TX ring. Sessions
+        // flag their datagrams; the send path looks nothing up.
         crate::local_mtu::hold_df_clear(s);
         let sent = r.send(&[(s, fill(101, 2))], fb.as_raw_fd());
         crate::local_mtu::release_df_clear(s);
         sent.unwrap();
-        assert_eq!(got_n(&sink, 1), vec![101]);
-        assert!(r.tx(0).is_empty());
-        // Neither: the TX ring.
-        r.send(&[(s, fill(102, 3))], fb.as_raw_fd()).unwrap();
         assert_eq!(r.tx(0).len(), 1);
-        assert_eq!(ld(&r.path.counters().tx_kernel), 2);
+        assert_eq!(ld(&r.path.counters().tx_kernel), 1);
     }
 
     #[test]
