@@ -1,7 +1,7 @@
 //! Every workspace crate is `#![forbid(unsafe_code)]` except the ones CONTRIBUTING.md
 //! names (#569). Without this, a new crate could leave the attribute out and nothing
 //! would notice. The crate roots checked are each package's `src/lib.rs`,
-//! `src/main.rs` and `src/bin/*.rs`; benches, examples and integration tests are
+//! `src/main.rs`, `src/bin/*.rs` and `src/bin/<name>/main.rs`; benches, examples and integration tests are
 //! separate crates and are not covered.
 
 use std::collections::BTreeSet;
@@ -29,6 +29,8 @@ fn crate_roots(dir: &Path) -> Vec<PathBuf> {
             let path = entry.expect("dir entry").path();
             if path.extension().is_some_and(|e| e == "rs") {
                 roots.push(path);
+            } else if path.join("main.rs").is_file() {
+                roots.push(path.join("main.rs"));
             }
         }
     }

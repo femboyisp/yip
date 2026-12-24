@@ -177,7 +177,7 @@ jobs:
               return 1
             fi
           }
-          miri 53 --package yip-wire --package yip-verify
+          miri 55 --package yip-wire --package yip-verify
           miri 10 --package yip-crypto --test symmetric_tests --test zeroize_tests -- --skip test_zeroize_pq_decaps_key_on_drop
           miri 1 --package yip-crypto --test adaptive_replay_test -- test_adaptive_replay_profile_sizing_and_promotion
           miri 26 --package yip-crypto --lib -- replay_window promote_to_high_throughput split_wire_counter session::growing_tests session::layout_tests session::sized_tests --skip a_session_knows_who_shares_its_replay --skip a_session_reports_its_replay_size --skip a_wrong_size_drops_but_never_accepts_a_replay --skip sized_to_the_peer_accepts_each_counter_once --skip forged_frame_does_not_advance_replay_window
