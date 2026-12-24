@@ -2948,13 +2948,15 @@ fn a_flood_during_a_hold_keeps_only_peer_table_messages() {
     );
 }
 
-/// At the cap, the owed messages are compacted: epochs, confirmations and
-/// roams of a peer a later teardown or removal ends go, only a peer's
-/// newest few epochs and confirmations stay, and removals, teardowns and
-/// reloads are never dropped.
+/// From `COMPACT_FROM` owed messages on, they are compacted: epochs,
+/// confirmations and roams of a peer a later teardown or removal ends go
+/// (a dropped epoch's cert routes stay unless the peer is removed), only a
+/// peer's newest few epochs and confirmations stay, and removals,
+/// teardowns and reloads are never dropped. The hold still starts at the
+/// cap.
 #[test]
 fn the_backlog_cap_compacts_and_never_drops_removals() {
-    use crate::sharding::{owe, ShardMsg, MAX_WORKER_BACKLOG};
+    use crate::sharding::{owe, ShardMsg, COMPACT_FROM, MAX_WORKER_BACKLOG};
     let p = [1u8; 32];
     let q = [2u8; 32];
     let epoch = |pk: [u8; 32], n: u8| {
@@ -2977,7 +2979,7 @@ fn the_backlog_cap_compacts_and_never_drops_removals() {
         addr: "198.51.100.3:443".parse().unwrap(),
     };
 
-    // Below the cap nothing is compacted.
+    // Below `COMPACT_FROM` nothing is compacted.
     let mut owed = std::collections::VecDeque::new();
     let small = vec![
         epoch(p, 1),
@@ -3002,7 +3004,7 @@ fn the_backlog_cap_compacts_and_never_drops_removals() {
     owe(&mut owed, epoch(q, 2));
     owe(&mut owed, roam(q));
     owe(&mut owed, epoch(r, 4));
-    for n in 0..(MAX_WORKER_BACKLOG as u64 - 10) {
+    for n in 0..(COMPACT_FROM as u64 - 10) {
         owe(
             &mut owed,
             ShardMsg::EpochConfirmed {
@@ -3025,6 +3027,12 @@ fn the_backlog_cap_compacts_and_never_drops_removals() {
     assert_eq!(
         owed.iter().cloned().collect::<Vec<_>>(),
         vec![
+            // p's epoch went, its (empty) cert routes did not.
+            ShardMsg::CertRoutesV4 {
+                peer_pk: p,
+                routes: Vec::new(),
+                withheld: false,
+            },
             ShardMsg::SessionDropped(p),
             ShardMsg::RemovePeer(q),
             q_later,
@@ -3032,9 +3040,10 @@ fn the_backlog_cap_compacts_and_never_drops_removals() {
         ]
     );
 
-    // A peer's newest three epochs stay, older ones go.
+    // A peer's newest three epochs stay, older ones go, long before the
+    // cap.
     let mut owed = std::collections::VecDeque::new();
-    for n in 0..MAX_WORKER_BACKLOG {
+    for n in 0..COMPACT_FROM {
         owe(&mut owed, epoch(p, (n % 250) as u8));
     }
     let kept: Vec<u8> = owed
@@ -3044,15 +3053,16 @@ fn the_backlog_cap_compacts_and_never_drops_removals() {
             other => panic!("{other:?}"),
         })
         .collect();
-    let last: Vec<u8> = (MAX_WORKER_BACKLOG - 3..MAX_WORKER_BACKLOG)
+    let last: Vec<u8> = (COMPACT_FROM - 3..COMPACT_FROM)
         .map(|n| (n % 250) as u8)
         .collect();
     assert_eq!(kept, last);
 
-    // One peer rekeying without end holds only its newest few: it cannot
-    // fill a worker's backlog on its own.
+    // One peer rekeying without end never holds more than
+    // `COMPACT_FROM`: it cannot fill a worker's backlog on its own.
     let mut owed = std::collections::VecDeque::new();
     let mut held = false;
+    let mut most = 0;
     for n in 0..MAX_WORKER_BACKLOG as u64 {
         held |= owe(
             &mut owed,
@@ -3061,24 +3071,80 @@ fn the_backlog_cap_compacts_and_never_drops_removals() {
                 conn_tag: n,
             },
         );
+        most = most.max(owed.len());
     }
     assert!(!held);
+    assert!(most <= COMPACT_FROM, "{most}");
     assert_eq!(
-        owed.iter().cloned().collect::<Vec<_>>(),
-        (MAX_WORKER_BACKLOG as u64 - 3..MAX_WORKER_BACKLOG as u64)
-            .map(|n| ShardMsg::EpochConfirmed {
-                peer_pk: p,
-                conn_tag: n
-            })
-            .collect::<Vec<_>>()
+        owed.back(),
+        Some(&ShardMsg::EpochConfirmed {
+            peer_pk: p,
+            conn_tag: MAX_WORKER_BACKLOG as u64 - 1
+        })
     );
 
-    // Nothing to compact: all kept, past the cap.
+    // Nothing to compact: all kept, past the cap, and the hold starts at
+    // the cap, not before.
     let mut owed = std::collections::VecDeque::new();
     for n in 0..=MAX_WORKER_BACKLOG {
-        owe(&mut owed, ShardMsg::PeerRemoval([(n % 251) as u8; 32]));
+        let held = owe(&mut owed, ShardMsg::PeerRemoval([(n % 251) as u8; 32]));
+        assert_eq!(held, n + 1 == MAX_WORKER_BACKLOG, "at {}", n + 1);
     }
     assert_eq!(owed.len(), MAX_WORKER_BACKLOG + 1);
+}
+
+/// An epoch dropped at compaction leaves its cert routes owed, unless a
+/// later set for the peer is owed too: then only that one goes.
+#[test]
+fn a_dropped_epoch_leaves_its_cert_routes_unless_replaced() {
+    use crate::sharding::{owe, ShardMsg, COMPACT_FROM};
+    let p = [1u8; 32];
+    let routes = vec![(CLAIMED_V4, 32)];
+    let epoch = ShardMsg::SessionEpoch(crate::sharding::SessionEpochMsg {
+        peer_pk: p,
+        send_key: [1; 32],
+        recv_key: [1; 32],
+        auth_key: [1; 16],
+        hp_key: [1; 16],
+        endpoint: None,
+        confirmed: true,
+        replay: yip_crypto::SharedReplay::for_peer_shards(2),
+        relay: false,
+        cert_routes_v4: routes.clone(),
+        cert_routes_v4_withheld: true,
+    });
+    let fill = |owed: &mut std::collections::VecDeque<ShardMsg>| {
+        while owed.len() < COMPACT_FROM - 1 {
+            owe(owed, ShardMsg::PeerRemoval([9; 32]));
+        }
+        owe(owed, ShardMsg::SessionDropped(p));
+    };
+    let mut owed = std::collections::VecDeque::new();
+    owe(&mut owed, epoch.clone());
+    fill(&mut owed);
+    assert_eq!(
+        owed.front(),
+        Some(&ShardMsg::CertRoutesV4 {
+            peer_pk: p,
+            routes: routes.clone(),
+            withheld: true,
+        })
+    );
+
+    let newer = ShardMsg::CertRoutesV4 {
+        peer_pk: p,
+        routes: Vec::new(),
+        withheld: false,
+    };
+    let mut owed = std::collections::VecDeque::new();
+    owe(&mut owed, epoch);
+    owe(&mut owed, newer.clone());
+    fill(&mut owed);
+    let sets: Vec<_> = owed
+        .iter()
+        .filter(|m| matches!(m, ShardMsg::CertRoutesV4 { .. }))
+        .collect();
+    assert_eq!(sets, vec![&newer]);
 }
 
 /// Workers apply the config shard 0 read, whatever their device name: a
@@ -3554,11 +3620,11 @@ fn a_sole_member_without_ipv4_claims_still_gets_all_ipv4() {
 /// removal of it is owed: the backlog stays bounded.
 #[test]
 fn the_backlog_cap_keeps_a_peers_last_teardown() {
-    use crate::sharding::{owe, ShardMsg, MAX_WORKER_BACKLOG};
+    use crate::sharding::{owe, ShardMsg, COMPACT_FROM};
     let p = [1u8; 32];
     let q = [2u8; 32];
     let mut owed = std::collections::VecDeque::new();
-    for _ in 0..(MAX_WORKER_BACKLOG - 3) {
+    for _ in 0..(COMPACT_FROM - 3) {
         owe(&mut owed, ShardMsg::SessionDropped(p));
     }
     owe(&mut owed, ShardMsg::SessionDropped(q));
@@ -3680,4 +3746,90 @@ fn a_withheld_peer_without_a_record_gets_its_address_back() {
     a.pm.reconcile_v4_owners();
     assert!(routes_claimed_v4(&a, &m), "free again: m's");
     assert!(!a.pm.route_table_v4.cert_withheld(&m.kp.public));
+}
+
+/// `m`, with a session and no record of its own, offered two mesh IPv4s:
+/// [`CLAIMED_V4`], held by a rival until `now + 600`, and [`OTHER_V4`],
+/// held by another until long after.
+const OTHER_V4: Ipv4Addr = Ipv4Addr::new(10, 99, 0, 10);
+
+fn withheld_twice() -> (Node, Node, u64) {
+    let mut a = node(
+        45,
+        "203.0.113.45:443",
+        vec!["203.0.113.45:443".parse().unwrap()],
+        &[],
+    );
+    let mut m = node_with_cert(
+        46,
+        "203.0.113.46:443",
+        vec!["203.0.113.46:443".parse().unwrap()],
+        &[],
+        false,
+        |_, cert| {
+            cert.not_before = 150;
+            cert.set_node_ipv4(CLAIMED_V4, 24);
+        },
+    );
+    let now = now_secs();
+    let dir = a.pm.membership.as_mut().unwrap();
+    assert!(dir.ingest_record(
+        v4_record_until(RIVAL_PK, 43, CLAIMED_V4, 200, now + 600),
+        now
+    ));
+    assert!(dir.ingest_record(
+        v4_record_until([48; 32], 49, OTHER_V4, 200, now + 800 * 86_400),
+        now
+    ));
+    a.pm.admit_member(m.kp.public, vec![m.ep], 0);
+    assert!(dial(&mut a, &mut m, "203.0.113.45:443", 0));
+    a.pm.install_owned_v4_routes(m.kp.public, vec![(CLAIMED_V4, 32), (OTHER_V4, 32)]);
+    assert!(a.pm.route_table_v4.cert_routes_for(&m.kp.public).is_empty());
+    assert!(a.pm.route_table_v4.cert_withheld(&m.kp.public));
+    (a, m, now)
+}
+
+/// The rival's cert in [`withheld_twice`] has expired: [`CLAIMED_V4`] is
+/// free.
+fn free_claimed(a: &mut Node, now: u64) {
+    a.pm.membership.as_mut().unwrap().sweep(now + 400 * 86_400);
+}
+
+/// A withheld peer gets back whichever of its addresses is free, and
+/// stays withheld while another is not.
+#[test]
+fn a_withheld_peer_gets_back_the_addresses_that_are_free() {
+    let (mut a, m, now) = withheld_twice();
+    free_claimed(&mut a, now);
+    a.pm.reconcile_v4_owners();
+    assert_eq!(
+        a.pm.route_table_v4.cert_routes_for(&m.kp.public),
+        vec![(CLAIMED_V4, 32)]
+    );
+    assert!(a.pm.route_table_v4.cert_withheld(&m.kp.public));
+    assert_ne!(a.pm.route_table_v4.lookup(OTHER_V4), Some(m.kp.public));
+}
+
+/// Without a session, or with an expired certificate, a withheld peer
+/// gets nothing back, though its address is free.
+#[test]
+fn a_withheld_peer_without_a_session_or_valid_cert_gets_nothing_back() {
+    let (mut a, m, now) = withheld_twice();
+    // Offering only the address that frees up.
+    a.pm.install_owned_v4_routes(m.kp.public, vec![(CLAIMED_V4, 32)]);
+    let i = a.pm.index_of_pubkey(&m.kp.public).unwrap();
+    a.pm.peers[i].admitted_cert_not_after = Some(1);
+    free_claimed(&mut a, now);
+    a.pm.reconcile_v4_owners();
+    assert!(a.pm.route_table_v4.cert_routes_for(&m.kp.public).is_empty());
+    assert!(a.pm.route_table_v4.cert_withheld(&m.kp.public));
+
+    // Never a peer: offered routes alone give it nothing.
+    let (mut a, _, now) = withheld_twice();
+    let stranger = [77u8; 32];
+    a.pm.install_owned_v4_routes(stranger, vec![(CLAIMED_V4, 32)]);
+    assert!(a.pm.route_table_v4.cert_withheld(&stranger));
+    free_claimed(&mut a, now);
+    a.pm.reconcile_v4_owners();
+    assert!(a.pm.route_table_v4.cert_routes_for(&stranger).is_empty());
 }

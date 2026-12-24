@@ -671,11 +671,12 @@ pub enum ShardMsg {
         peer_pk: [u8; 32],
         routes: Vec<(std::net::Ipv4Addr, u8)>,
     },
-    /// Shard 0 handed a controller peer back (it became a root): worker
-    /// shards drop its controller state too, keep the peer, and point it at
-    /// `endpoint` (the root set's) if given. A full queue holds it, and
-    /// every message after it, for the next round
-    /// ([`share_with_shards`]), so it never lands after a later delta.
+    /// Shard 0 handed a controller peer back (the controller released it,
+    /// the operator added it, a reload lists it, or it became a root):
+    /// worker shards drop its controller state too, keep the peer, and
+    /// point it at `endpoint` (the root set's) if given. A full worker
+    /// queue owes it in order with the rest ([`share_with_shards`]), so it
+    /// never lands after a later delta.
     CtrlPeerReleased {
         peer_pk: [u8; 32],
         endpoint: Option<std::net::SocketAddr>,
@@ -1102,8 +1103,9 @@ pub(crate) fn share_with_shards<const CAP: usize>(
                     if owe(owed, m) {
                         stuck.push(i);
                     }
-                } // Datagrams and control frames: stale by the time the worker
-                // catches up.
+                }
+                // Datagrams and control frames: stale by the time the
+                // worker catches up.
                 ShardMsg::Packet(_)
                 | ShardMsg::PeerDatagram(..)
                 | ShardMsg::HandshakeForward(..)
@@ -1145,6 +1147,12 @@ pub(crate) fn wire_traffic_holds(
 /// ([`owe`]). A queue holds 8192, and only a worker that stopped draining
 /// falls this far behind.
 pub(crate) const MAX_WORKER_BACKLOG: usize = 65_536;
+
+/// How many owed messages a worker may have before [`owe`] first compacts
+/// them; it compacts again at each power of two. Each owed session epoch
+/// pins its replay windows until delivered, so they are compacted long
+/// before the hold at [`MAX_WORKER_BACKLOG`].
+pub(crate) const COMPACT_FROM: usize = 1024;
 
 /// The peer a per-peer session message is about: what a later teardown or
 /// removal of that peer makes redundant.
@@ -1193,9 +1201,13 @@ fn ends_session(msg: &ShardMsg) -> Option<[u8; 32]> {
     }
 }
 
-/// Owe `msg` to a worker. At [`MAX_WORKER_BACKLOG`] the owed messages are
-/// compacted: an epoch, confirmation or roam of a peer whose session a
-/// later teardown or removal ends is dropped, as is a teardown with a
+/// Owe `msg` to a worker. From [`COMPACT_FROM`] messages on, at each power
+/// of two and each multiple of [`MAX_WORKER_BACKLOG`], the owed messages
+/// are compacted: an epoch, confirmation or roam of a peer whose session a
+/// later teardown or removal ends is dropped (a dropped epoch's cert routes
+/// stay, as a cert routes message, unless a later one replaces them or
+/// the peer is removed), as is
+/// a teardown with a
 /// later teardown or removal of the same peer, and of the rest only a
 /// peer's [`EPOCHS_KEPT_PER_PEER`] newest epochs and confirmations stay
 /// (a roam is already the latest only). Removals, a peer's last teardown,
@@ -1205,12 +1217,18 @@ fn ends_session(msg: &ShardMsg) -> Option<[u8; 32]> {
 /// it must then pass no traffic until it has caught up.
 pub(crate) fn owe(owed: &mut std::collections::VecDeque<ShardMsg>, msg: ShardMsg) -> bool {
     owed.push_back(msg);
-    // At each multiple, so a worker stuck far behind is not rescanned on
-    // every message.
-    if !owed.len().is_multiple_of(MAX_WORKER_BACKLOG) {
+    // From [`COMPACT_FROM`] on, at each power of two and each multiple of
+    // the cap, so what owed epochs pin stays small and a worker stuck far
+    // behind is not rescanned on every message.
+    let n = owed.len();
+    if !(n >= COMPACT_FROM && n.is_power_of_two()) && !n.is_multiple_of(MAX_WORKER_BACKLOG) {
         return false;
     }
     let mut ended: std::collections::HashSet<[u8; 32]> = std::collections::HashSet::new();
+    // Peers a later message still owed removes.
+    let mut removed: std::collections::HashSet<[u8; 32]> = std::collections::HashSet::new();
+    // Peers whose cert routes a later message still owed sets.
+    let mut routes_later: std::collections::HashSet<[u8; 32]> = std::collections::HashSet::new();
     // Per peer, how many of its newest epochs and confirmations are kept.
     let mut newest: std::collections::HashMap<([u8; 32], bool), usize> =
         std::collections::HashMap::new();
@@ -1223,7 +1241,20 @@ pub(crate) fn owe(owed: &mut std::collections::VecDeque<ShardMsg>, msg: ShardMsg
             }
         } else if let Some(pk) = ends_session(&m) {
             ended.insert(pk);
+            removed.insert(pk);
         } else if session_peer(&m).is_some_and(|pk| ended.contains(&pk)) {
+            // A dropped epoch's cert routes still go, unless a later set
+            // replaces them or the peer is removed: the worker must not
+            // keep the peer's old ones.
+            if let ShardMsg::SessionEpoch(e) = &m {
+                if !removed.contains(&e.peer_pk) && routes_later.insert(e.peer_pk) {
+                    kept.push_front(ShardMsg::CertRoutesV4 {
+                        peer_pk: e.peer_pk,
+                        routes: e.cert_routes_v4.clone(),
+                        withheld: e.cert_routes_v4_withheld,
+                    });
+                }
+            }
             continue;
         } else if let Some(key) = epoch_or_confirm(&m) {
             let n = newest.entry(key).or_insert(0);
@@ -1231,6 +1262,13 @@ pub(crate) fn owe(owed: &mut std::collections::VecDeque<ShardMsg>, msg: ShardMsg
                 continue;
             }
             *n += 1;
+        }
+        match &m {
+            ShardMsg::SessionEpoch(SessionEpochMsg { peer_pk, .. })
+            | ShardMsg::CertRoutesV4 { peer_pk, .. } => {
+                routes_later.insert(*peer_pk);
+            }
+            _ => {}
         }
         kept.push_front(m);
     }

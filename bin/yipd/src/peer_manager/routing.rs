@@ -184,26 +184,28 @@ impl RouteTableV4 {
 
     pub(super) fn lookup(&self, dst: Ipv4Addr) -> Option<[u8; 32]> {
         let dst_u32 = u32::from(dst);
-        let cert = self
-            .compiled_cert
-            .iter()
-            .find(|e| (dst_u32 & e.mask) == e.net);
+        let cert = || {
+            self.compiled_cert
+                .iter()
+                .find(|e| (dst_u32 & e.mask) == e.net)
+        };
         if let Some(entry) = self
             .compiled_static
             .iter()
             .find(|e| (dst_u32 & e.mask) == e.net)
         {
-            // The operator's routes always win; the controller's lose to a
-            // longer cert route, so a shorter listed prefix cannot take a
-            // mesh IPv4 from its owner.
-            return match cert {
-                Some(c) if self.ctrl_static.contains(&entry.pubkey) && c.prefix > entry.prefix => {
-                    Some(c.pubkey)
+            // The longest static match wins, unless it is the controller's
+            // and a cert route is longer: a shorter listed prefix cannot
+            // take a mesh IPv4 from its owner. The cert routes are scanned
+            // only then.
+            if self.ctrl_static.contains(&entry.pubkey) {
+                if let Some(c) = cert().filter(|c| c.prefix > entry.prefix) {
+                    return Some(c.pubkey);
                 }
-                _ => Some(entry.pubkey),
-            };
+            }
+            return Some(entry.pubkey);
         }
-        cert.map(|e| e.pubkey)
+        cert().map(|e| e.pubkey)
     }
 
     pub(super) fn has_any_routes(&self) -> bool {
@@ -392,18 +394,28 @@ impl PeerManager {
                 updates.push((pk, routes, true));
             }
         }
-        // A peer the check withheld an address from, whose address is free
-        // again (with or without a record of its own in the directory):
-        // its offered routes, checked again.
-        // (Never one the loop above updated: that one still loses an
-        // address.)
+        // A peer the check withheld an address from gets back whichever of
+        // its offered addresses are free again (with or without a record of
+        // its own in the directory), and stays withheld while any is not.
+        // Only a peer with a session and a valid certificate: its offered
+        // routes are what that certificate claimed. This replaces what the
+        // loop above computed for it.
+        let now_s = now_secs();
         for pk in self.route_table_v4.cert_withheld_peers() {
+            let live = self.index_of_pubkey(&pk).is_some_and(|i| {
+                let p = &self.peers[i];
+                matches!(p.state, PeerSessionState::Established(_))
+                    && m.member_or_admitted_cert_valid(&pk, p.admitted_cert_not_after, now_s)
+            });
+            if !live {
+                continue;
+            }
             let mut routes = self.route_table_v4.offered_cert_routes(&pk);
             let offered = routes.len();
             routes.retain(|(ip, len)| *len != 32 || m.may_route_v4(ip, &pk));
-            if routes.len() == offered {
-                updates.push((pk, routes, false));
-            }
+            let withheld = routes.len() < offered;
+            updates.retain(|(u, ..)| *u != pk);
+            updates.push((pk, routes, withheld));
         }
         for peer in &self.peers {
             if !matches!(peer.state, PeerSessionState::Established(_)) {
