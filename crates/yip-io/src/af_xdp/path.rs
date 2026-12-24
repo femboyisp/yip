@@ -153,6 +153,17 @@ pub struct XskQueue {
     tx_age: TxAge,
     /// The stall and recovery notes for the shard loop to print.
     tx_notes: TxNotes,
+    /// After a write-off ([`Self::probe_stall`]): one frame at a time goes
+    /// on the ring, the rest on the kernel socket, until a completion shows
+    /// the driver completes again. A driver that takes frames and never
+    /// completes them then loses one datagram per stall, not every one.
+    probing: bool,
+    /// Per chunk (by [`Self::chunk_index`]): written off while the kernel
+    /// held it. Its completion, should it come late, only returns the chunk:
+    /// it is not progress, nor credited to newer frames.
+    tx_lost: Vec<bool>,
+    /// Every TX chunk was written off: noted once, until one comes back.
+    all_lost_noted: bool,
     /// The TX kick: `sendto` on the socket (tests stand in).
     kick: fn(RawFd) -> io::Result<()>,
     /// The multi-buffer frame being received, across ring batches.
@@ -314,6 +325,10 @@ pub enum TxRingNote {
     },
     /// The ring completed frames again after a noted stall.
     Draining { queue: u32 },
+    /// The kernel never completed any of the queue's `chunks` TX chunks:
+    /// all were written off, so the queue sends on the kernel socket until
+    /// one comes back.
+    ChunksLost { queue: u32, chunks: u64 },
 }
 
 /// A queue's pending notes and their rate limit.
@@ -683,6 +698,9 @@ impl XskQueue {
             stalled_until: None,
             tx_age: TxAge::default(),
             tx_notes: TxNotes::default(),
+            probing: false,
+            tx_lost: vec![false; half * 2],
+            all_lost_noted: false,
             kick: kick_sendto,
             chain: RxChain::default(),
             tx_scratch: Vec::new(),
@@ -787,7 +805,17 @@ impl XskQueue {
             descs += n.get() as u64;
             for &a in &addrs[..n.get()] {
                 let a = a & self.chunk_mask;
-                match self.tx_payload.get(self.chunk_index(a)) {
+                let i = self.chunk_index(a);
+                if let Some(lost) = self.tx_lost.get_mut(i).filter(|l| **l) {
+                    // A written-off chunk, completed late: back to the pool,
+                    // and nothing else.
+                    *lost = false;
+                    descs -= 1;
+                    self.all_lost_noted = false;
+                    self.tx_free.push(a);
+                    continue;
+                }
+                match self.tx_payload.get(i) {
                     Some(&TX_CONT) | None => {}
                     Some(&b) => {
                         frames += 1;
@@ -800,9 +828,12 @@ impl XskQueue {
         }
         if descs != 0 {
             self.tx_age.complete(descs, frames);
+            self.probing = false;
+            self.all_lost_noted = false;
             // Frames handed back while the ring is stalled (the link went
-            // down) are not a recovery.
-            if !self.stalled() {
+            // down), or after a stall that has not been probed yet, are not
+            // a recovery.
+            if self.stalled_until.is_none() {
                 self.tx_notes.progress(self.queue_id);
             }
         }
@@ -821,7 +852,7 @@ impl XskQueue {
         done: &mut Done,
         build: impl FnOnce(&mut [u8]) -> Option<usize>,
     ) -> Result<usize, StageErr> {
-        if self.stalled() {
+        if self.stalled() || self.probe_in_flight() {
             return Err(StageErr::Stalled);
         }
         let cs = self.umem.chunk_size();
@@ -1031,15 +1062,54 @@ impl XskQueue {
             _ => {
                 self.reap_completions(done);
                 // The kernel took everything off the ring and still holds
-                // chunks it will not complete: write them off, so the next
-                // frames are the probe ([`TxAge::write_off`]).
+                // chunks it will not complete: write them off, and let one
+                // frame through as the probe ([`TxAge::write_off`]).
                 if self.tx.outstanding() == 0 {
-                    self.tx_age.write_off();
+                    self.write_off();
                 }
                 self.no_progress(now, done);
                 Ok(())
             }
         }
+    }
+
+    /// Give up on the chunks the kernel holds ([`TxAge::write_off`]), mark
+    /// them lost, and probe with one frame at a time. Every chunk lost: the
+    /// queue can only send on the kernel socket now, noted once.
+    fn write_off(&mut self) {
+        self.tx_age.write_off();
+        self.probing = true;
+        let mut held: Vec<bool> = vec![true; self.tx_lost.len()];
+        for &a in self
+            .tx_free
+            .iter()
+            .chain(self.tx_pending.iter().map(|d| &d.addr))
+        {
+            if let Some(h) = held.get_mut(self.chunk_index(a)) {
+                *h = false;
+            }
+        }
+        let mut lost = 0;
+        // The TX chunks are the upper half of the UMEM.
+        for i in self.tx_pool..self.tx_pool * 2 {
+            if held.get(i) == Some(&true) {
+                self.tx_lost[i] = true;
+                lost += 1;
+            }
+        }
+        if lost == self.tx_pool && !self.all_lost_noted {
+            self.all_lost_noted = true;
+            self.tx_notes.pending.push(TxRingNote::ChunksLost {
+                queue: self.queue_id,
+                chunks: lost as u64,
+            });
+        }
+    }
+
+    /// Probing after a write-off, with the probe frame staged or with the
+    /// kernel: anything more goes on the kernel socket.
+    fn probe_in_flight(&self) -> bool {
+        self.probing && (!self.tx_pending.is_empty() || !self.tx_age.batches.is_empty())
     }
 
     /// Whether a stall has run out and not been probed yet.
@@ -1786,6 +1856,36 @@ pub fn open_xdp_data_path(
     v6only: bool,
     cfg: XskQueueConfig,
 ) -> io::Result<XdpDataPath> {
+    open_xdp_data_path_with(
+        ifname,
+        shards,
+        mode,
+        attach_flags,
+        listen,
+        v6only,
+        cfg,
+        &super::BusyRetry::STARTUP,
+        &|| false,
+    )
+}
+
+/// [`open_xdp_data_path`], retrying a busy queue's bind as `retry` allows
+/// and giving up when `stop()` turns true ([`super::retry_busy`]).
+#[expect(
+    clippy::too_many_arguments,
+    reason = "open_xdp_data_path's settings plus the busy retry and its stop check"
+)]
+pub fn open_xdp_data_path_with(
+    ifname: &str,
+    shards: usize,
+    mode: Option<&str>,
+    attach_flags: u32,
+    listen: SocketAddr,
+    v6only: bool,
+    cfg: XskQueueConfig,
+    retry: &super::BusyRetry,
+    stop: &dyn Fn() -> bool,
+) -> io::Result<XdpDataPath> {
     let shards = shards.max(1);
     let ifindex = nexthop::if_index(ifname)?;
     // Queues in use, from ethtool; a driver that reports no channels gets one
@@ -1808,16 +1908,20 @@ pub fn open_xdp_data_path(
     // zero-copy bind first and falls back to copy.
     let generic = mode.is_some_and(|m| m.trim().eq_ignore_ascii_case("generic"));
     let bind_mode = if generic { Some("generic") } else { None };
+    // Once zero-copy stayed busy on one queue, later queues try it once:
+    // a memory provider on the NIC keeps it busy on every queue.
+    let mut zero_copy_once = false;
     for q in 0..queues {
         let (xq, zero_copy_busy) =
-            open_busy_tolerant(bind_mode, BIND_BUSY_TRIES, BIND_BUSY_PAUSE, |m| {
+            open_busy_tolerant(bind_mode, retry, stop, zero_copy_once, |m| {
                 XskQueue::open(ifname, q, m, cfg, opts)
             })
             .map_err(|e| super::with_context(format!("queue {q}"), e))?;
         binds.add_mode(q, xq.mode());
         tx_budget = Some(tx_budget.map_or(xq.tx_budget, |t| t.min(xq.tx_budget)));
-        let busy = zero_copy_busy
-            .map(|e| format!("busy after {BIND_BUSY_TRIES} tries ({e}), so bound in copy mode"));
+        zero_copy_once |= zero_copy_busy.is_some();
+        let busy =
+            zero_copy_busy.map(|e| format!("zero-copy bind busy ({e}), so bound in copy mode"));
         binds.add(
             xq.multi_buffer(),
             xq.need_wakeup(),
@@ -1921,27 +2025,31 @@ impl BindSummary {
     }
 }
 
-/// How often, and how far apart, a queue's bind is tried at startup while
-/// it is busy (`EBUSY`): the kernel frees a closed socket's queue
-/// asynchronously, so right after a restart the old daemon's may still be
-/// held. About a second in all.
-const BIND_BUSY_TRIES: u32 = 10;
-const BIND_BUSY_PAUSE: std::time::Duration = std::time::Duration::from_millis(100);
-
-/// Open a queue with `open(mode)`, retrying while it is busy. If a bind
-/// that tries zero-copy first (`mode` `None`) stays busy, open it in copy
-/// mode (`"generic"`) instead and return the busy error alongside: kernels
-/// 6.18 and 7.0 keep refusing zero-copy with `EBUSY` while another user
-/// holds a memory provider on the NIC, where copy mode binds.
+/// Open a queue with `open(mode)`, retrying while it is busy as `retry`
+/// and `stop` allow ([`super::retry_busy`]): the kernel frees a closed
+/// socket's queue asynchronously, so right after a restart the old
+/// daemon's may still be held. If a bind that tries zero-copy first (`mode`
+/// `None`) stays busy, open it in copy mode (`"generic"`) instead and return
+/// the busy error alongside: kernels 6.12 and later keep refusing zero-copy
+/// with `EBUSY` while another user holds a memory provider on the NIC,
+/// where copy mode binds. `zero_copy_once`: try zero-copy only once (an
+/// earlier queue already found it busy). Both phases share `retry`'s
+/// deadline.
 fn open_busy_tolerant<T>(
     mode: Option<&str>,
-    tries: u32,
-    pause: std::time::Duration,
+    retry: &super::BusyRetry,
+    stop: &dyn Fn() -> bool,
+    zero_copy_once: bool,
     mut open: impl FnMut(Option<&str>) -> io::Result<T>,
 ) -> io::Result<(T, Option<io::Error>)> {
-    match super::retry_busy(tries, pause, || open(mode)) {
+    let first = if zero_copy_once && mode.is_none() {
+        retry.once()
+    } else {
+        *retry
+    };
+    match super::retry_busy(&first, stop, || open(mode)) {
         Err(e) if mode.is_none() && super::is_busy(&e) => {
-            let q = super::retry_busy(tries, pause, || open(Some("generic")))?;
+            let q = super::retry_busy(retry, stop, || open(Some("generic")))?;
             Ok((q, Some(e)))
         }
         r => r.map(|q| (q, None)),
@@ -3547,11 +3655,17 @@ mod tests {
 
     #[test]
     fn a_busy_queue_is_retried_and_zero_copy_that_stays_busy_falls_to_copy() {
-        let z = std::time::Duration::ZERO;
+        let r = |tries| super::super::BusyRetry {
+            tries,
+            pause: std::time::Duration::ZERO,
+            deadline: None,
+        };
+        let go = || false;
         let busy = || io::Error::from_raw_os_error(libc::EBUSY);
+        let is_busy = super::super::is_busy;
         // Busy twice, then free: bound as asked, no fallback.
         let mut seen = Vec::new();
-        let (m, why) = open_busy_tolerant(None, 5, z, |m| {
+        let (m, why) = open_busy_tolerant(None, &r(5), &go, false, |m| {
             seen.push(m.map(str::to_string));
             if seen.len() < 3 {
                 Err(busy())
@@ -3563,7 +3677,7 @@ mod tests {
         assert_eq!((m, why.is_none(), seen.len()), (None, true, 3));
         // Zero-copy stays busy, copy binds: copy, and the busy error kept.
         let mut seen = Vec::new();
-        let (m, why) = open_busy_tolerant(None, 3, z, |m| {
+        let (m, why) = open_busy_tolerant(None, &r(3), &go, false, |m| {
             seen.push(m.map(str::to_string));
             if m.is_none() {
                 Err(busy())
@@ -3573,29 +3687,58 @@ mod tests {
         })
         .unwrap();
         assert_eq!(m.as_deref(), Some("generic"));
-        assert!(super::super::is_busy(&why.unwrap()));
+        assert!(is_busy(&why.unwrap()));
         assert_eq!(seen.len(), 4, "three zero-copy tries, then copy");
+        // After an earlier queue found zero-copy busy: one zero-copy try,
+        // and copy still gets every try.
+        let mut seen = Vec::new();
+        let r1 = open_busy_tolerant(None, &r(3), &go, true, |m| -> io::Result<()> {
+            seen.push(m.map(str::to_string));
+            Err(busy())
+        });
+        assert!(is_busy(&r1.unwrap_err()));
+        assert_eq!(
+            seen,
+            vec![
+                None,
+                Some("generic".into()),
+                Some("generic".into()),
+                Some("generic".into())
+            ]
+        );
         // Both busy: the error, still EBUSY.
-        let e = open_busy_tolerant(None, 2, z, |_| -> io::Result<()> { Err(busy()) }).unwrap_err();
-        assert!(super::super::is_busy(&e));
-        // Copy only (generic) and busy: no other mode to fall to.
+        let e = open_busy_tolerant(None, &r(2), &go, false, |_| -> io::Result<()> {
+            Err(busy())
+        })
+        .unwrap_err();
+        assert!(is_busy(&e));
+        // Copy only (generic) and busy: no other mode to fall to, and
+        // `zero_copy_once` does not cut its tries.
         let mut calls = 0;
-        let e = open_busy_tolerant(Some("generic"), 2, z, |m| -> io::Result<()> {
+        let e = open_busy_tolerant(Some("generic"), &r(2), &go, true, |m| -> io::Result<()> {
             calls += 1;
             assert_eq!(m, Some("generic"));
             Err(busy())
         })
         .unwrap_err();
-        assert!(super::super::is_busy(&e));
+        assert!(is_busy(&e));
         assert_eq!(calls, 2);
         // Another error is final, with no copy attempt.
         let mut calls = 0;
-        let e = open_busy_tolerant(None, 5, z, |_| -> io::Result<()> {
+        let e = open_busy_tolerant(None, &r(5), &go, false, |_| -> io::Result<()> {
             calls += 1;
             Err(io::Error::from_raw_os_error(libc::EPERM))
         })
         .unwrap_err();
         assert_eq!((e.raw_os_error(), calls), (Some(libc::EPERM), 1));
+        // Stopping during the zero-copy phase: no copy attempt.
+        let mut calls = 0;
+        let e = open_busy_tolerant(None, &r(5), &|| true, false, |_| -> io::Result<()> {
+            calls += 1;
+            Err(busy())
+        })
+        .unwrap_err();
+        assert_eq!((e.kind(), calls), (io::ErrorKind::Interrupted, 1));
     }
 
     #[test]
@@ -4422,6 +4565,126 @@ mod tests {
         assert_eq!(ld(&r.c().tx_packets), 2);
         assert!(r.path.queues[0].tx_age.batches.is_empty());
         assert_eq!(ld(&r.c().tx_errors), 1);
+    }
+
+    /// Let queue 0's stall run out.
+    fn expire(r: &mut Rig) {
+        r.path.queues[0].stalled_until =
+            Some(std::time::Instant::now() - std::time::Duration::from_millis(1));
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore = "sockets, memfd and mmap of an fd")]
+    fn a_driver_that_never_completes_loses_one_datagram_per_stall() {
+        let near = udp("127.0.0.1:0");
+        let fb = udp("127.0.0.1:0");
+        let n = near.local_addr().unwrap();
+        let mut r = rig(1, cfg(8, 2048));
+        r.set("127.0.0.1", Ok(hop(LOCAL, PEER_MAC)), false);
+        // The driver takes every frame and completes none.
+        r.send(&[(n, fill(1, 1))], fb.as_raw_fd()).unwrap();
+        assert_eq!(r.tx(0).len(), 1);
+        age_out(&mut r.path.queues[0]);
+        r.path.service();
+        assert!(r.path.queues[0].stalled());
+        let mut on_ring = 1;
+        let mut delivered = 0;
+        for round in 0..3u8 {
+            // The stall runs out: written off, one probe frame allowed.
+            expire(&mut r);
+            r.path.service();
+            assert!(!r.path.queues[0].stalled(), "round {round}");
+            let batch: Vec<_> = (0..5).map(|i| (n, fill(10 + i, round))).collect();
+            r.send(&batch, fb.as_raw_fd()).unwrap();
+            // A second send while the probe is out: all on the kernel socket.
+            r.send(&[(n, fill(20, round))], fb.as_raw_fd()).unwrap();
+            let took = r.tx(0).len();
+            assert_eq!(took, 1, "round {round}: only the probe goes on the ring");
+            on_ring += took;
+            delivered += 5;
+            assert_eq!(got_n(&near, 5).len(), 5);
+            age_out(&mut r.path.queues[0]);
+            r.path.service();
+            assert!(r.path.queues[0].stalled(), "round {round}");
+        }
+        // Lost: what the ring took, one per stall, each counted once.
+        assert_eq!(on_ring, 4);
+        assert_eq!(ld(&r.c().tx_errors), 4);
+        assert_eq!(ld(&r.c().tx_stalled), delivered);
+        assert_eq!(ld(&r.c().tx_packets), 0);
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore = "sockets, memfd and mmap of an fd")]
+    fn every_chunk_lost_is_noted_once_and_a_late_completion_is_no_recovery() {
+        let near = udp("127.0.0.1:0");
+        let fb = udp("127.0.0.1:0");
+        let n = near.local_addr().unwrap();
+        let mut r = rig(1, cfg(8, 2048));
+        r.set("127.0.0.1", Ok(hop(LOCAL, PEER_MAC)), false);
+        let pool = r.path.queues[0].tx_pool;
+        let batch: Vec<_> = (0..pool).map(|i| (n, fill(30, i as u8))).collect();
+        r.send(&batch, fb.as_raw_fd()).unwrap();
+        let tx = r.tx(0);
+        assert_eq!(tx.len(), pool, "every TX chunk with the kernel");
+        age_out(&mut r.path.queues[0]);
+        r.path.service();
+        assert!(r.path.queues[0].stalled());
+        r.path.drain_tx_notes();
+        expire(&mut r);
+        r.path.service();
+        let q = r.path.queues[0].queue_id;
+        assert_eq!(
+            r.path.drain_tx_notes(),
+            vec![TxRingNote::ChunksLost {
+                queue: q,
+                chunks: pool as u64
+            }]
+        );
+        // No chunk left: the kernel socket, counted as ring full.
+        r.send(&[(n, fill(31, 1))], fb.as_raw_fd()).unwrap();
+        assert_eq!(got_n(&near, 1), vec![31]);
+        assert_eq!(ld(&r.c().tx_ring_full), 1);
+        // One written-off chunk completes late: back in the pool, but not
+        // progress (no recovery note, no packet counted, still probing).
+        r.k[0].comp.produce(&[tx[0].addr]);
+        r.path.service();
+        let q0 = &r.path.queues[0];
+        assert_eq!(q0.tx_free.len(), 1);
+        assert!(q0.probing);
+        assert_eq!(ld(&r.c().tx_packets), 0);
+        assert!(r.path.drain_tx_notes().is_empty());
+        // The probe goes out on that chunk; its completion is the recovery.
+        r.send(&[(n, fill(32, 2))], fb.as_raw_fd()).unwrap();
+        let probe = r.tx(0);
+        assert_eq!(probe.len(), 1);
+        r.k[0].comp.produce(&[probe[0].addr]);
+        r.path.service();
+        assert!(!r.path.queues[0].probing);
+        assert_eq!(ld(&r.c().tx_packets), 1);
+        assert_eq!(
+            r.path.drain_tx_notes(),
+            vec![TxRingNote::Draining { queue: q }]
+        );
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore = "sockets, memfd and mmap of an fd")]
+    fn the_idle_probe_counts_a_hard_kick_error() {
+        let mut r = rig(1, cfg(8, 2048));
+        r.set("127.0.0.1", Ok(hop(LOCAL, PEER_MAC)), false);
+        r.send(&[(sa("127.0.0.1:9"), fill(1, 1))], -1).unwrap();
+        let _ = r.tx(0);
+        age_out(&mut r.path.queues[0]);
+        r.path.service();
+        assert!(r.path.queues[0].stalled());
+        let errors = ld(&r.c().tx_errors);
+        // The stall runs out with the ring empty and the link down.
+        r.path.queues[0].kick = kick_enetdown;
+        expire(&mut r);
+        r.path.service();
+        assert!(r.path.queues[0].stalled());
+        assert_eq!(ld(&r.c().tx_errors), errors + 1);
     }
 
     #[test]

@@ -230,6 +230,24 @@ impl XdpSummary {
         !self.zero_copy_queues.is_empty() && self.zero_copy_queues.len() < self.queues as usize
     }
 
+    /// Why zero-copy is not in use on every queue, for `yipctl xdp status`:
+    /// in a mixed bind, which queues have it and why the rest do not; else
+    /// the refusal (or busy fallback), if zero-copy was tried.
+    fn zero_copy_note(&self) -> Option<String> {
+        if self.bound_mode == XskBindMode::ZeroCopy {
+            return None;
+        }
+        if self.mixed_bind() {
+            let q: Vec<String> = self.zero_copy_queues.iter().map(u32::to_string).collect();
+            let rest = self
+                .zero_copy_refused
+                .as_ref()
+                .map_or_else(String::new, |r| format!("; the rest: {r}"));
+            return Some(format!("zero-copy on queues {} only{rest}", q.join(",")));
+        }
+        self.zero_copy_refused.clone()
+    }
+
     /// The bind mode for every queue: "zero-copy", "copy", or "mixed".
     fn bound_text(&self) -> String {
         if self.mixed_bind() {
@@ -405,6 +423,11 @@ fn tx_ring_note(ifname: &str, note: &TxRingNote) -> String {
         TxRingNote::Draining { queue } => format!(
             "yipd: driver=xdp: TX ring of queue {queue} on {ifname} completes frames again; \
              back on AF_XDP"
+        ),
+        TxRingNote::ChunksLost { queue, chunks } => format!(
+            "yipd: driver=xdp: the kernel never completed any of queue {queue}'s {chunks} TX \
+             chunks on {ifname} (the driver keeps sent frames without completing them); \
+             sending that queue's datagrams on the kernel UDP socket until one comes back"
         ),
     }
 }
@@ -593,6 +616,7 @@ fn publish_xdp_state(
     state.bound_mode = summary.bound_text();
     state.attached_mode = summary.attached_mode.to_string();
     state.zero_copy_supported = summary.bound_mode == XskBindMode::ZeroCopy;
+    state.zero_copy_refused = summary.zero_copy_note();
     state.queues_count = summary.queues as usize;
     state.umem_slabs = summary.queues as usize;
     state.umem_chunk_size = summary.chunk_size;
@@ -2490,6 +2514,14 @@ mod tests {
             "queue 0 on ens5 stalled (the kernel completed nothing for 2 s, nor after a \
              nudge); 0 datagrams"
         ));
+        assert!(tx_ring_note(
+            "ens5",
+            &TxRingNote::ChunksLost {
+                queue: 1,
+                chunks: 2048
+            }
+        )
+        .contains("never completed any of queue 1's 2048 TX chunks on ens5"));
         assert_eq!(
             tx_ring_note("ens5", &TxRingNote::Draining { queue: 3 }),
             "yipd: driver=xdp: TX ring of queue 3 on ens5 completes frames again; back on AF_XDP"
@@ -4213,6 +4245,34 @@ mod tests {
         publish_xdp_state(&mut state, &mixed, &c);
         want.bound_mode = "mixed".to_string();
         want.zero_copy_supported = false;
+        want.zero_copy_refused = Some("zero-copy on queues 2 only".to_string());
+        assert_eq!(state, want);
+        // With the rest's reason.
+        let mixed = XdpSummary {
+            zero_copy_queues: vec![0, 2],
+            zero_copy_refused: Some("busy".to_string()),
+            ..summary(XskBindMode::Copy)
+        };
+        publish_xdp_state(&mut state, &mixed, &c);
+        want.zero_copy_refused = Some("zero-copy on queues 0,2 only; the rest: busy".to_string());
+        assert_eq!(state, want);
+        // Copy on every queue: the refusal itself; zero-copy: none.
+        let copy = XdpSummary {
+            zero_copy_refused: Some("zero-copy bind busy (x), so bound in copy mode".to_string()),
+            ..summary(XskBindMode::Copy)
+        };
+        publish_xdp_state(&mut state, &copy, &c);
+        want.bound_mode = "copy".to_string();
+        want.zero_copy_refused = Some("zero-copy bind busy (x), so bound in copy mode".to_string());
+        assert_eq!(state, want);
+        let zc = XdpSummary {
+            zero_copy_refused: Some("stale".to_string()),
+            ..summary(XskBindMode::ZeroCopy)
+        };
+        publish_xdp_state(&mut state, &zc, &c);
+        want.bound_mode = "zero-copy".to_string();
+        want.zero_copy_supported = true;
+        want.zero_copy_refused = None;
         assert_eq!(state, want);
     }
 

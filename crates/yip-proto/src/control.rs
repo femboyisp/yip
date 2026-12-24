@@ -606,6 +606,10 @@ pub enum ControlResponse {
         /// AF_XDP data path counters (#531); absent from older daemons.
         #[serde(default)]
         path: XdpPathCounters,
+        /// Why zero-copy is not in use when it was tried (refused, busy,
+        /// or only some queues bound zero-copy); absent from older daemons.
+        #[serde(default)]
+        zero_copy_refused: Option<String>,
     },
     Metrics {
         ok: bool,

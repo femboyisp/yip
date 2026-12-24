@@ -21,8 +21,9 @@ mod path;
 pub(crate) mod ring;
 
 pub use path::{
-    open_xdp_data_path, socket_is_v6only, NextHopEvent, TxRingNote, TxStallCause, XdpCounters,
-    XdpDataPath, XdpMonitor, XdpPath, XskQueue, XskQueueConfig, XSK_FRAME_HEADROOM,
+    open_xdp_data_path, open_xdp_data_path_with, socket_is_v6only, NextHopEvent, TxRingNote,
+    TxStallCause, XdpCounters, XdpDataPath, XdpMonitor, XdpPath, XskQueue, XskQueueConfig,
+    XSK_FRAME_HEADROOM,
 };
 
 use std::ffi::CString;
@@ -959,23 +960,75 @@ pub fn is_busy(e: &io::Error) -> bool {
     os_errno(e) == Some(libc::EBUSY)
 }
 
-/// Call `f` until it returns anything but `EBUSY`, at most `tries` times
-/// (at least once), `pause` apart. Shared by every AF_XDP bind that can
-/// meet a queue still being freed: startup, and switching modes at run
+/// How a busy (`EBUSY`) AF_XDP bind is retried ([`retry_busy`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BusyRetry {
+    /// Calls in all, the first included (at least one is made).
+    pub tries: u32,
+    /// Wait between calls.
+    pub pause: std::time::Duration,
+    /// No call starts after this (a pause that would end past it is not
+    /// taken), whatever `tries` is left.
+    pub deadline: Option<std::time::Instant>,
+}
+
+impl BusyRetry {
+    /// Startup: about a second per queue.
+    pub const STARTUP: Self = Self {
+        tries: 10,
+        pause: std::time::Duration::from_millis(100),
+        deadline: None,
+    };
+
+    /// The same with one call only: for zero-copy on later queues once one
+    /// queue had to fall back to copy because zero-copy stayed busy.
+    pub fn once(&self) -> Self {
+        Self { tries: 1, ..*self }
+    }
+}
+
+/// The longest single sleep in [`retry_busy`]: `stop` is checked at least
+/// this often.
+const BUSY_SLICE: std::time::Duration = std::time::Duration::from_millis(10);
+
+/// Call `f` until it returns anything but `EBUSY`, as `r` allows: at least
+/// once, and again only while tries are left, `stop()` is false and the
+/// next call would start before `r.deadline`. Sleeps `r.pause` in slices of
+/// at most 10 ms, checking `stop()` between them; a stop returns
+/// `ErrorKind::Interrupted` ("yipd is stopping"). Out of tries or time, the
+/// last `EBUSY` is returned, errno kept. Shared by every AF_XDP bind that
+/// can meet a queue still being freed: startup, and switching modes at run
 /// time.
 pub fn retry_busy<T>(
-    tries: u32,
-    pause: std::time::Duration,
+    r: &BusyRetry,
+    stop: &dyn Fn() -> bool,
     mut f: impl FnMut() -> io::Result<T>,
 ) -> io::Result<T> {
-    let mut left = tries.max(1);
+    let stopping = || io::Error::new(io::ErrorKind::Interrupted, "yipd is stopping");
+    let mut left = r.tries.max(1);
     loop {
-        match f() {
-            Err(e) if is_busy(&e) && left > 1 => {
-                left -= 1;
-                std::thread::sleep(pause);
+        let e = match f() {
+            Err(e) if is_busy(&e) => e,
+            res => return res,
+        };
+        left -= 1;
+        let now = std::time::Instant::now();
+        if left == 0 || r.deadline.is_some_and(|d| now + r.pause >= d) {
+            return Err(e);
+        }
+        if stop() {
+            return Err(stopping());
+        }
+        let wake = now + r.pause;
+        loop {
+            let now = std::time::Instant::now();
+            if now >= wake {
+                break;
             }
-            r => return r,
+            std::thread::sleep((wake - now).min(BUSY_SLICE));
+            if stop() {
+                return Err(stopping());
+            }
         }
     }
 }
@@ -1961,17 +2014,23 @@ mod tests {
 
     #[test]
     fn busy_binds_are_retried_a_bounded_number_of_times() {
-        let z = std::time::Duration::ZERO;
+        use std::time::{Duration, Instant};
+        let r = |tries| BusyRetry {
+            tries,
+            pause: Duration::ZERO,
+            deadline: None,
+        };
+        let go = || false;
         let e = |n| io::Error::from_raw_os_error(n);
         let mut calls = 0;
-        let r: io::Result<()> = retry_busy(3, z, || {
+        let res: io::Result<()> = retry_busy(&r(3), &go, || {
             calls += 1;
             Err(e(libc::EBUSY))
         });
-        assert!(is_busy(&r.unwrap_err()));
+        assert!(is_busy(&res.unwrap_err()), "the last EBUSY, errno kept");
         assert_eq!(calls, 3, "gives up after `tries`");
         let mut calls = 0;
-        let r = retry_busy(5, z, || {
+        let res = retry_busy(&r(5), &go, || {
             calls += 1;
             if calls < 3 {
                 Err(e(libc::EBUSY))
@@ -1979,20 +2038,61 @@ mod tests {
                 Ok(calls)
             }
         });
-        assert_eq!(r.unwrap(), 3);
+        assert_eq!(res.unwrap(), 3);
         let mut calls = 0;
-        let r: io::Result<()> = retry_busy(5, z, || {
+        let res: io::Result<()> = retry_busy(&r(5), &go, || {
             calls += 1;
             Err(e(libc::EINVAL))
         });
-        assert_eq!(r.unwrap_err().raw_os_error(), Some(libc::EINVAL));
+        assert_eq!(res.unwrap_err().raw_os_error(), Some(libc::EINVAL));
         assert_eq!(calls, 1, "anything but EBUSY is final");
         let mut calls = 0;
-        let _ = retry_busy(0, z, || -> io::Result<()> {
+        let _ = retry_busy(&r(0), &go, || -> io::Result<()> {
             calls += 1;
             Err(e(libc::EBUSY))
         });
         assert_eq!(calls, 1, "at least once");
+        assert_eq!(r(7).once().tries, 1);
+        assert_eq!(BusyRetry::STARTUP.once().pause, BusyRetry::STARTUP.pause);
+        // A stop ends it at once, as Interrupted.
+        let mut calls = 0;
+        let res: io::Result<()> = retry_busy(&r(9), &|| true, || {
+            calls += 1;
+            Err(e(libc::EBUSY))
+        });
+        let err = res.unwrap_err();
+        assert_eq!((err.kind(), calls), (io::ErrorKind::Interrupted, 1));
+        assert_eq!(err.to_string(), "yipd is stopping");
+        // A stop during a pause: checked every slice, not after the pause.
+        let stop_at = Instant::now() + Duration::from_millis(30);
+        let t0 = Instant::now();
+        let res: io::Result<()> = retry_busy(
+            &BusyRetry {
+                tries: 3,
+                pause: Duration::from_secs(5),
+                deadline: None,
+            },
+            &|| Instant::now() >= stop_at,
+            || Err(e(libc::EBUSY)),
+        );
+        assert_eq!(res.unwrap_err().kind(), io::ErrorKind::Interrupted);
+        assert!(t0.elapsed() < Duration::from_secs(2), "{:?}", t0.elapsed());
+        // The deadline: no pause that would end past it.
+        let mut calls = 0;
+        let res: io::Result<()> = retry_busy(
+            &BusyRetry {
+                tries: 100,
+                pause: Duration::from_secs(10),
+                deadline: Some(Instant::now() + Duration::from_secs(5)),
+            },
+            &go,
+            || {
+                calls += 1;
+                Err(e(libc::EBUSY))
+            },
+        );
+        assert!(is_busy(&res.unwrap_err()));
+        assert_eq!(calls, 1);
         // The errno survives added context, twice over.
         let w = with_context("queue 2", with_context("bind", e(libc::EBUSY)));
         assert_eq!(w.to_string(), format!("queue 2: bind: {}", e(libc::EBUSY)));

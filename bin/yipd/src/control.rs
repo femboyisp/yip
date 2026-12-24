@@ -147,6 +147,8 @@ pub struct XdpState {
     pub tx_bytes: u64,
     /// AF_XDP data path counters (#531).
     pub path: yip_proto::control::XdpPathCounters,
+    /// Why zero-copy is not in use, when it was tried (#545).
+    pub zero_copy_refused: Option<String>,
 }
 
 impl Default for XdpState {
@@ -173,6 +175,7 @@ impl Default for XdpState {
             rx_bytes: 0,
             tx_bytes: 0,
             path: Default::default(),
+            zero_copy_refused: None,
         }
     }
 }
@@ -206,6 +209,7 @@ impl XdpState {
             rx_bytes: self.rx_bytes,
             tx_bytes: self.tx_bytes,
             path: self.path.clone(),
+            zero_copy_refused: self.zero_copy_refused.clone(),
         }
     }
 
@@ -3334,6 +3338,7 @@ pub fn xdp_status(query: &mut Query<'_>, json: bool, out: &mut dyn Write) -> Res
             rx_bytes,
             tx_bytes,
             path,
+            zero_copy_refused,
         } => {
             if !ok {
                 return Err("daemon reported error querying XDP status".into());
@@ -3359,10 +3364,14 @@ pub fn xdp_status(query: &mut Query<'_>, json: bool, out: &mut dyn Write) -> Res
                     "  {:<24} {}{}",
                     "Attached BPF Mode:", attached_mode, prog_str
                 )?;
-                let zc_str = if zero_copy_supported {
-                    "\x1b[32msupported (hardware zero-copy enabled)\x1b[0m"
-                } else {
-                    "\x1b[33munsupported (using skb copy or fallback)\x1b[0m"
+                let zc_str = match (zero_copy_supported, zero_copy_refused) {
+                    (true, _) => {
+                        "\x1b[32msupported (hardware zero-copy enabled)\x1b[0m".to_string()
+                    }
+                    (false, Some(why)) => format!("\x1b[33mnot in use: {why}\x1b[0m"),
+                    (false, None) => {
+                        "\x1b[33mnot in use (copy mode or fallback)\x1b[0m".to_string()
+                    }
                 };
                 writeln!(out, "  {:<24} {}", "Zero-Copy:", zc_str)?;
                 let hw_queues_str = if hardware_offload_queues.is_empty() {
@@ -6327,9 +6336,11 @@ mod tests {
                 rx_bytes,
                 tx_bytes,
                 path,
+                zero_copy_refused,
             } => {
                 assert!(ok);
                 assert_eq!(path, Default::default());
+                assert_eq!(zero_copy_refused, None);
                 assert_eq!(interface, None);
                 assert_eq!(mode, "auto");
                 assert_eq!(bound_mode, "fallback-recvmmsg");
@@ -6467,6 +6478,7 @@ mod tests {
                             rx_bytes: 15000,
                             tx_bytes: 30000,
                             path: Default::default(),
+                            zero_copy_refused: None,
                         },
                         ControlCmd::SetXdpMode { mode } => ControlResponse::Ack {
                             ok: true,
