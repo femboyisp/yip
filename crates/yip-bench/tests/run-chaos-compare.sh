@@ -204,8 +204,14 @@ elif ! command -v scp >/dev/null 2>&1 || [ ! -x /usr/sbin/sshd ]; then
 fi
 
 # ── tmpdir + shared libs ──────────────────────────────────────────────────────
-TMPDIR_TEST="$(mktemp -d /dev/shm/yip-chaos-compare.XXXXXX 2>/dev/null || mktemp -d /tmp/yip-chaos-compare.XXXXXX)"
-chmod 777 "$TMPDIR_TEST"
+# shellcheck source=./netem-lib.sh
+source "$SCRIPT_DIR/netem-lib.sh"
+# Bookkeeping, keys, configs, sshd pid and log files: a 0700 directory, as this
+# runs as root (see private_dir). The scp payload and its copy go to a second
+# directory of root's that others may read but not write.
+TMPDIR_TEST="$(private_dir /dev/shm 2>/dev/null || private_dir /tmp)"
+SCP_DIR="$(private_dir /dev/shm 2>/dev/null || private_dir /tmp)"
+chmod 0755 "$SCP_DIR"
 RECORDS="$TMPDIR_TEST/records.tsv"
 : > "$RECORDS"
 # One row per contender, profile and direction: stated and measured netem.
@@ -219,8 +225,6 @@ YIP_CONTROL_SOCKETS=true
 source "$SCRIPT_DIR/contenders-lib.sh"
 # shellcheck source=./measure-lib.sh
 source "$SCRIPT_DIR/measure-lib.sh"
-# shellcheck source=./netem-lib.sh
-source "$SCRIPT_DIR/netem-lib.sh"
 
 cleanup() {
     echo "[cleanup] stopping contenders and removing namespaces"
@@ -236,7 +240,7 @@ cleanup() {
         ip netns pids "$ns" 2>/dev/null | xargs -r kill -9 2>/dev/null || true
         ip netns del "$ns" 2>/dev/null || true
     done
-    rm -rf "$TMPDIR_TEST"
+    rm -rf -- "$TMPDIR_TEST" "$SCP_DIR"
 }
 trap cleanup EXIT INT TERM HUP
 
@@ -413,7 +417,7 @@ echo "  iperf3 -P:  ${STREAMS} (${IPERF_DURATION}s, ${TCP_CC}) | scp: ${SCP_SIZE
 echo "=========================================================="
 
 if [ "$SCP_ENABLED" = true ]; then
-    PAYLOAD="$TMPDIR_TEST/payload_${SCP_SIZE_MB}MB"
+    PAYLOAD="$SCP_DIR/payload_${SCP_SIZE_MB}MB"
     # Random, not zeros: an all-zero file would hide corruption that keeps length.
     head -c "$((SCP_SIZE_MB * 1024 * 1024))" /dev/urandom > "$PAYLOAD"
     chmod 644 "$PAYLOAD"
@@ -481,7 +485,7 @@ for CONTENDER in $CONTENDERS; do
         if [ "$SCP_ENABLED" = true ]; then
             SSHD_PID="$TMPDIR_TEST/sshd-${CONTENDER_CANONICAL}.pid"
             SSHD_LOG="$TMPDIR_TEST/sshd-${CONTENDER_CANONICAL}.log"
-            REMOTE_DEST="$TMPDIR_TEST/scp-${CONTENDER_CANONICAL}.copy"
+            REMOTE_DEST="$SCP_DIR/scp-${CONTENDER_CANONICAL}.copy"
             rm -f "$REMOTE_DEST"
             # The slowest profile (10 Mbit/s) moves ~1 MB/s; allow 4x that.
             TIMEOUT_SEC=$((60 + SCP_SIZE_MB * 4))

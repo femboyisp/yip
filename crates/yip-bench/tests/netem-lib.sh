@@ -11,6 +11,22 @@
 #   NETEM_TOL_PCT=20   tolerance, % of the stated rate; never below three
 #                      binomial standard deviations for the packets counted
 
+# private_dir [<base>]: a new directory, mode 0700 and owned by us, for
+# bookkeeping, keys and configs of a script that runs as root. A directory
+# other users can write would let them plant a symlink there and make root
+# write a file elsewhere. Fails unless mktemp gave exactly that.
+private_dir() {
+    local d
+    d="$(mktemp -d "${1:-${TMPDIR:-/tmp}}/yip-bench.XXXXXX")" || return 1
+    chmod 0700 "$d"
+    if [ "$(stat -c '%a %u' "$d")" != "700 $(id -u)" ] || [ -L "$d" ]; then
+        echo "private_dir: $d is not a 0700 directory of uid $(id -u)" >&2
+        rm -rf -- "$d"
+        return 1
+    fi
+    echo "$d"
+}
+
 # qdisc_counts <command...>: "<sent pkts> <dropped> <child dropped>" of the root
 # qdisc from `tc -s qdisc show` output the command prints, e.g.
 # `qdisc_counts ip netns exec ns tc -s qdisc show dev e0`. The child is the

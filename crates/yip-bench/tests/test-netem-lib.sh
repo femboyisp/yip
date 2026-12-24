@@ -12,6 +12,19 @@ TEMP_DIR="$(mktemp -d)"
 trap 'rm -rf "$TEMP_DIR"' EXIT
 fail() { echo "FAIL: $*" >&2; exit 1; }
 
+echo "==> private_dir (the bookkeeping folder of a root script)"
+d="$(TMPDIR="$TEMP_DIR" private_dir)" || fail "private_dir failed"
+[ "$(stat -c '%a %u %F' "$d")" = "700 $(id -u) directory" ] || fail "private_dir: $(stat -c '%a %u %F' "$d")"
+d2="$(private_dir "$TEMP_DIR")"; [ "$d2" != "$d" ] && [ "$(stat -c %a "$d2")" = 700 ] || fail "private_dir <base>"
+umask 000; d3="$(private_dir "$TEMP_DIR")"; umask 022
+[ "$(stat -c %a "$d3")" = 700 ] || fail "private_dir under umask 000: $(stat -c %a "$d3")"
+# run-chaos-compare.sh keeps its bookkeeping there, and nothing world-writable.
+chaos="$TESTS_DIR/run-chaos-compare.sh"
+grep -q '^TMPDIR_TEST="$(private_dir ' "$chaos" || fail "run-chaos-compare.sh: TMPDIR_TEST is not a private_dir"
+! grep -nE 'chmod +(0?7[0-7]7|1777|[ao]\+w)' "$chaos" || fail "run-chaos-compare.sh makes a directory world-writable"
+grep -q '^SCP_DIR="$(private_dir ' "$chaos" && grep -q '^chmod 0755 "$SCP_DIR"$' "$chaos" || fail "run-chaos-compare.sh: SCP_DIR"
+for f in RECORDS NETEM_RECORDS; do grep -q "^$f=\"\$TMPDIR_TEST/" "$chaos" || fail "$f is not in TMPDIR_TEST"; done
+
 echo "==> netem_probe.py"
 python3 "$TESTS_DIR/netem_probe.py" selftest >/dev/null || fail "netem_probe selftest"
 line="$(python3 "$TESTS_DIR/netem_probe.py" loop 500 5000)"
