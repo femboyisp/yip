@@ -35,6 +35,72 @@ pub struct SwitchRequest {
     pub mode: XdpMode,
     /// Where the answer goes (the control connection waiting for it).
     pub reply: Sender<ControlResponse>,
+    /// Its place with the switch ([`forward`]), given back when dropped:
+    /// drop it before answering.
+    pub slot: SwitchSlot,
+}
+
+/// How many `yipctl xdp set` the switch takes at once: one running and one
+/// waiting. A third would wait for both, each up to [`worst_case_switch`],
+/// past `yipctl`'s 15 s, so it is refused ([`SWITCH_QUEUE_FULL`]).
+pub const MAX_QUEUED_SWITCHES: usize = 2;
+
+/// The answer to a `yipctl xdp set` refused because the switch is full.
+pub const SWITCH_QUEUE_FULL: &str = "a mode change (yipctl xdp set) is running and another is \
+     waiting: the XDP mode was not changed; try again once they have answered";
+
+/// A place with the switch: counted in the shared count it came from
+/// until dropped.
+#[derive(Debug)]
+pub struct SwitchSlot(std::sync::Arc<std::sync::atomic::AtomicUsize>);
+
+impl SwitchSlot {
+    /// A place counted in `queued`, unless [`MAX_QUEUED_SWITCHES`] are
+    /// taken already.
+    pub fn take(queued: &std::sync::Arc<std::sync::atomic::AtomicUsize>) -> Option<Self> {
+        use std::sync::atomic::Ordering;
+        // A compare-exchange loop, not `fetch_update`/`try_update`: the one
+        // is deprecated on current toolchains, the other newer than the
+        // workspace's rust-version.
+        let mut n = queued.load(Ordering::Acquire);
+        loop {
+            if n >= MAX_QUEUED_SWITCHES {
+                return None;
+            }
+            match queued.compare_exchange_weak(n, n + 1, Ordering::AcqRel, Ordering::Acquire) {
+                Ok(_) => return Some(Self(std::sync::Arc::clone(queued))),
+                Err(now) => n = now,
+            }
+        }
+    }
+}
+
+impl Drop for SwitchSlot {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
+    }
+}
+
+/// Hand `yipctl xdp set <mode>` to the switch on `tx`, answering on `reply`
+/// at once when the switch is full ([`SWITCH_QUEUE_FULL`]) or gone (yipd is
+/// shutting down). `queued` counts the requests with the switch.
+pub fn forward(
+    tx: &Sender<SwitchRequest>,
+    queued: &std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    mode: XdpMode,
+    reply: Sender<ControlResponse>,
+) {
+    let Some(slot) = SwitchSlot::take(queued) else {
+        let _ = reply.send(ControlResponse::err(SWITCH_QUEUE_FULL));
+        return;
+    };
+    if let Err(e) = tx.send(SwitchRequest { mode, reply, slot }) {
+        let SwitchRequest { reply, slot, .. } = e.0;
+        drop(slot);
+        let _ = reply.send(ControlResponse::err(
+            "yipd is shutting down: the XDP mode was not changed",
+        ));
+    }
 }
 
 /// How long a shard keeps reading its rings and waiting for its sends to
@@ -490,14 +556,17 @@ pub(crate) fn check_due(last: Option<Instant>, now: Instant) -> bool {
 
 /// Whether yipd's program (`ours`, its id if known) is attached, given the
 /// ids attached to the interface (`seen`), as an
-/// `yip_io::af_xdp::PROGRAM_*` state. An interface that is gone has no
-/// program.
-pub(crate) fn program_state(ours: Option<u32>, seen: &io::Result<Vec<u32>>) -> u8 {
+/// `yip_io::af_xdp::PROGRAM_*` state; `prev` is the state found last time.
+/// An interface that is gone (`ENODEV`) has no program. Any other error
+/// says nothing new: a program found gone stays gone (its id is not shown
+/// again), anything else is unknown.
+pub(crate) fn program_state(prev: u8, ours: Option<u32>, seen: &io::Result<Vec<u32>>) -> u8 {
     use yip_io::af_xdp::{PROGRAM_ATTACHED, PROGRAM_GONE, PROGRAM_UNKNOWN};
     match (ours, seen) {
         (Some(id), Ok(ids)) if ids.contains(&id) => PROGRAM_ATTACHED,
         (Some(_), Ok(_)) => PROGRAM_GONE,
         (Some(_), Err(e)) if e.raw_os_error() == Some(libc::ENODEV) => PROGRAM_GONE,
+        (Some(_), Err(_)) if prev == PROGRAM_GONE => PROGRAM_GONE,
         _ => PROGRAM_UNKNOWN,
     }
 }
@@ -517,6 +586,46 @@ pub(crate) fn switch_sender_for<T>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_third_set_is_refused_while_one_runs_and_one_waits() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let queued: std::sync::Arc<std::sync::atomic::AtomicUsize> = std::sync::Arc::default();
+        let ask = |mode| {
+            let (reply, answer) = std::sync::mpsc::channel();
+            forward(&tx, &queued, mode, reply);
+            answer
+        };
+        let a1 = ask(XdpMode::Native);
+        let a2 = ask(XdpMode::Generic);
+        assert!(
+            a1.try_recv().is_err() && a2.try_recv().is_err(),
+            "both with the switch"
+        );
+        let a3 = ask(XdpMode::Auto);
+        match a3.try_recv().expect("refused at once") {
+            ControlResponse::Err { error, .. } => assert_eq!(error, SWITCH_QUEUE_FULL),
+            r => panic!("{r:?}"),
+        }
+        let first: SwitchRequest = rx.try_recv().unwrap();
+        assert_eq!(first.mode, XdpMode::Native);
+        assert_eq!(
+            rx.try_recv().unwrap().mode,
+            XdpMode::Generic,
+            "dropped: answered"
+        );
+        // Both answered (dropped): two places free again.
+        drop(first);
+        let a4 = ask(XdpMode::Auto);
+        let a5 = ask(XdpMode::Auto);
+        assert!(a4.try_recv().is_err() && a5.try_recv().is_err());
+        assert_eq!(rx.try_iter().count(), 2);
+        // The switch gone: refused, and the place given back.
+        drop(rx);
+        let a6 = ask(XdpMode::Native);
+        assert!(matches!(a6.try_recv(), Ok(ControlResponse::Err { .. })));
+        assert_eq!(queued.load(std::sync::atomic::Ordering::Acquire), 0);
+    }
 
     #[test]
     fn the_new_mode_is_opened_and_nothing_else() {
@@ -1223,15 +1332,45 @@ mod tests {
     #[test]
     fn the_program_is_gone_once_the_interface_shows_another_or_none() {
         use yip_io::af_xdp::{PROGRAM_ATTACHED, PROGRAM_GONE, PROGRAM_UNKNOWN};
-        assert_eq!(program_state(Some(7), &Ok(vec![7])), PROGRAM_ATTACHED);
-        assert_eq!(program_state(Some(7), &Ok(vec![3, 7])), PROGRAM_ATTACHED);
-        assert_eq!(program_state(Some(7), &Ok(vec![9])), PROGRAM_GONE);
-        assert_eq!(program_state(Some(7), &Ok(vec![])), PROGRAM_GONE);
+        assert_eq!(
+            program_state(PROGRAM_UNKNOWN, Some(7), &Ok(vec![7])),
+            PROGRAM_ATTACHED
+        );
+        assert_eq!(
+            program_state(PROGRAM_UNKNOWN, Some(7), &Ok(vec![3, 7])),
+            PROGRAM_ATTACHED
+        );
+        assert_eq!(
+            program_state(PROGRAM_UNKNOWN, Some(7), &Ok(vec![9])),
+            PROGRAM_GONE
+        );
+        assert_eq!(
+            program_state(PROGRAM_UNKNOWN, Some(7), &Ok(vec![])),
+            PROGRAM_GONE
+        );
         let gone = Err(io::Error::from_raw_os_error(libc::ENODEV));
-        assert_eq!(program_state(Some(7), &gone), PROGRAM_GONE);
+        assert_eq!(program_state(PROGRAM_UNKNOWN, Some(7), &gone), PROGRAM_GONE);
         let other = Err(io::Error::from_raw_os_error(libc::EPERM));
-        assert_eq!(program_state(Some(7), &other), PROGRAM_UNKNOWN);
-        assert_eq!(program_state(None, &Ok(vec![7])), PROGRAM_UNKNOWN);
+        assert_eq!(
+            program_state(PROGRAM_UNKNOWN, Some(7), &other),
+            PROGRAM_UNKNOWN
+        );
+        assert_eq!(
+            program_state(PROGRAM_UNKNOWN, None, &Ok(vec![7])),
+            PROGRAM_UNKNOWN
+        );
+        // An error other than ENODEV: a program found gone stays gone, and
+        // one seen attached is not claimed attached.
+        assert_eq!(program_state(PROGRAM_GONE, Some(7), &other), PROGRAM_GONE);
+        assert_eq!(
+            program_state(PROGRAM_ATTACHED, Some(7), &other),
+            PROGRAM_UNKNOWN
+        );
+        // Gone, then seen again: attached.
+        assert_eq!(
+            program_state(PROGRAM_GONE, Some(7), &Ok(vec![7])),
+            PROGRAM_ATTACHED
+        );
     }
 
     #[test]

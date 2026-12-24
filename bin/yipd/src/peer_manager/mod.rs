@@ -749,6 +749,9 @@ pub struct PeerManager {
     /// Where `yipctl xdp set` goes when the shards' thread can change the
     /// XDP mode at runtime (#564; shard 0 with `driver=xdp` only).
     xdp_switch: Option<std::sync::mpsc::Sender<crate::xdp_switch::SwitchRequest>>,
+    /// How many `yipctl xdp set` are with the switch now
+    /// ([`crate::xdp_switch::forward`]).
+    xdp_switch_queued: std::sync::Arc<std::sync::atomic::AtomicUsize>,
     /// Shared lock-free metrics registry for daemon and telemetry reporting.
     metrics: std::sync::Arc<crate::metrics::MetricsRegistry>,
     /// Monotonic timestamp in milliseconds of the last cached metrics peer stats update.
@@ -1078,6 +1081,7 @@ impl PeerManager {
             split_tunnel: crate::control::SplitTunnelState::default(),
             xdp_state: crate::control::XdpState::default(),
             xdp_switch: None,
+            xdp_switch_queued: std::sync::Arc::default(),
             metrics: std::sync::Arc::new(crate::metrics::MetricsRegistry::new()),
             last_metrics_update_ms: 0,
             config_path: None,
@@ -2006,13 +2010,7 @@ impl PeerManager {
             return Some(reply);
         };
         match mode.parse::<crate::control::XdpMode>() {
-            Ok(mode) => {
-                if let Err(e) = tx.send(crate::xdp_switch::SwitchRequest { mode, reply }) {
-                    let _ = e.0.reply.send(crate::control::ControlResponse::err(
-                        "yipd is shutting down: the XDP mode was not changed",
-                    ));
-                }
-            }
+            Ok(mode) => crate::xdp_switch::forward(tx, &self.xdp_switch_queued, mode, reply),
             Err(e) => {
                 let _ = reply.send(crate::control::ControlResponse::err(e));
             }

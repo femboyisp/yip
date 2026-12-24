@@ -35,7 +35,11 @@
 # percent of one core meanwhile (CPU time of the whole process, from
 # /proc/<pid>/stat), not spin a shard on frames the ring cannot send; once
 # the link is back, pings must cross the tunnel again within 10 s and A's
-# AF_XDP tx count must rise.
+# AF_XDP tx count must rise. While a0 has no carrier (b0 down) the kernel
+# drops each frame A's copy-mode TX ring hands it (the kick answers EBUSY):
+# A's yip_udp_send_dropped_total (`yipctl metrics`) must rise meanwhile, and
+# its AF_XDP tx_packets must not. (With a0 itself down the kick fails with
+# ENETDOWN instead, which stalls the ring; that case checks CPU only.)
 #
 # Last (link gone): a0 is deleted under a running A; within 2 s status must
 # show no program attached, with a reason (inactive_reason), and A must keep
@@ -122,6 +126,12 @@ status() {
         | python3 -c 'import json,sys
 v=json.load(sys.stdin).get(sys.argv[1])
 print("" if v is None else v)' "$1" 2>/dev/null || true
+}
+
+# send_drops: A's yip_udp_send_dropped_total (empty if not found).
+send_drops() {
+    ip netns exec $NS_A "$TMP/yipctl" metrics -c "$TMP/a.sock" 2>/dev/null \
+        | awk '$1 == "yip_udp_send_dropped_total" { print $2 }' || true
 }
 
 # xdp_set <mode>: A's `yipctl xdp set <mode> --json`; prints the reply.
@@ -481,22 +491,42 @@ cpu_ticks() {
     awk '{ sub(/^.*\) /, ""); print $12 + $13 }' "/proc/$1/stat"
 }
 
-# link_down_once <tag> <netns> <ifname>: with pings going into the tunnel,
-# set <ifname> down for 5 s, measure A's CPU meanwhile, set it up again and
-# require the tunnel and the AF_XDP TX ring to carry traffic again.
+# link_down_once <tag> <netns> <ifname> [drops]: with pings going into the
+# tunnel, set <ifname> down for 5 s, measure A's CPU meanwhile, set it up
+# again and require the tunnel and the AF_XDP TX ring to carry traffic
+# again. With "drops" (no carrier): the frames the device dropped meanwhile
+# count as failed sends, not under tx_packets.
 link_down_once() {
-    local tag="$1" ns="$2" dev="$3" hz t0 t1 c0 c1 pct ok=0 tx0 tx1
+    local tag="$1" ns="$2" dev="$3" want_drops="${4:-}" hz t0 t1 c0 c1 pct ok=0 tx0 tx1 d0 d1
     hz="$(getconf CLK_TCK)"
     ip netns exec $NS_A ping -i 0.05 -W 1 10.52.0.2 >/dev/null 2>&1 &
     PID_P=$!
     sleep 0.5
     ip -n "$ns" link set "$dev" down
-    sleep 0.5
+    # Status refreshes the traffic counts once a second: let what was sent
+    # before the link went down show first.
+    sleep 1.2
     c0="$(cpu_ticks "$PID_A")"
     t0="$(date +%s.%N)"
+    tx0="$(status tx_packets)"
+    d0="$(send_drops)"
     sleep 5
     c1="$(cpu_ticks "$PID_A")"
     t1="$(date +%s.%N)"
+    tx1="$(status tx_packets)"
+    d1="$(send_drops)"
+    if [ -n "$want_drops" ]; then
+        if [ -n "$d0" ] && [ -n "$d1" ] && [ "$d1" -gt "$d0" ]; then
+            echo "[PASS] $tag: frames the device dropped count as failed sends (+$((d1 - d0)))"
+        else
+            fail "$tag: yip_udp_send_dropped_total did not rise while $dev was down (${d0:-?} -> ${d1:-?})"
+        fi
+        if [ -n "$tx0" ] && [ -n "$tx1" ] && [ "$tx1" -eq "$tx0" ]; then
+            echo "[PASS] $tag: tx_packets stayed at $tx1 while nothing could be sent"
+        else
+            fail "$tag: tx_packets moved while $dev was down (${tx0:-?} -> ${tx1:-?})"
+        fi
+    fi
     pct="$(python3 -c 'import sys; c0,c1,hz,t0,t1=map(float,sys.argv[1:]); print(int(round((c1-c0)/hz/(t1-t0)*100)))' \
         "$c0" "$c1" "$hz" "$t0" "$t1")"
     if [ "$pct" -lt "$LINK_DOWN_CPU_PCT" ]; then
@@ -550,7 +580,7 @@ run_link_down_case() {
         check_mode "$tag start" generic xdpgeneric
     fi
     link_down_once "$tag, a0 down" $NS_A a0
-    link_down_once "$tag, carrier off (b0 down)" $NS_B b0
+    link_down_once "$tag, carrier off (b0 down)" $NS_B b0 drops
     if [ "$FAILED" -ne 0 ]; then
         echo "--- yipd-a log"; cat "$TMP/a.log"
     fi

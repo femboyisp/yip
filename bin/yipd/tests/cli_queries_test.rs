@@ -711,7 +711,7 @@ fn bare(cmd: &str) -> Option<ControlResponse> {
 }
 
 /// `bare`, with AF_XDP not in use (#564): nothing attached, for a reason,
-/// and so no zero-copy reason either.
+/// and zero-copy claimed supported (the CLI must not show it as in use).
 fn xdp_off(cmd: &str) -> Option<ControlResponse> {
     match bare(cmd)? {
         ControlResponse::XdpStatus {
@@ -742,7 +742,9 @@ fn xdp_off(cmd: &str) -> Option<ControlResponse> {
             mode,
             bound_mode,
             attached_mode: "none".into(),
-            zero_copy_supported,
+            // As an older daemon could say beside a gone program: the CLI
+            // still says nothing is in use.
+            zero_copy_supported: !zero_copy_supported,
             prog_id: None,
             inactive_reason: Some("AF_XDP setup on a0 failed: no such device".into()),
             queues_count,

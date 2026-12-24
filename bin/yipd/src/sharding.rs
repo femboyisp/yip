@@ -630,8 +630,13 @@ fn publish_xdp_state(
     // summary says.
     state.inactive_reason = None;
     if counters.program_state() == yip_io::af_xdp::PROGRAM_GONE {
+        // Nothing redirects to the sockets, if they are still bound at all
+        // (the interface may be gone): zero-copy is not in use either, and
+        // no reason for that is given beside this one.
         state.attached_mode = "none".to_string();
         state.prog_id = None;
+        state.zero_copy_supported = false;
+        state.zero_copy_refused = None;
         state.inactive_reason = Some(PROGRAM_GONE_REASON.to_string());
     }
     // No driver offloads this program (see `xdp_switch::offload_refusal`).
@@ -1530,6 +1535,8 @@ struct XdpInstall {
 struct XdpLive {
     filter: yip_io::bpf::XdpRedirectFilter,
     _monitor: XdpMonitor,
+    /// The interface's index, for the program check: a rename keeps it.
+    ifindex: u32,
 }
 
 /// Changes the XDP mode at runtime (#564, see [`crate::xdp_switch`]), on the
@@ -1607,20 +1614,22 @@ impl XdpCoordinator {
             return;
         }
         self.last_check = Some(now);
-        let state = match (&self.live, self.ifname.as_deref()) {
-            (Some(live), Some(ifname)) => crate::xdp_switch::program_state(
+        let state = match &self.live {
+            Some(live) => crate::xdp_switch::program_state(
+                self.counters.program_state(),
                 live.filter.prog_id(),
-                &yip_io::af_xdp::nexthop::xdp_prog_ids(ifname),
+                &yip_io::af_xdp::nexthop::xdp_prog_ids(live.ifindex),
             ),
-            _ => yip_io::af_xdp::PROGRAM_UNKNOWN,
+            None => yip_io::af_xdp::PROGRAM_UNKNOWN,
         };
         self.counters.set_program_state(state);
     }
 
     /// `yipctl xdp set` (see [`crate::xdp_switch::run_switch`]).
     fn switch(&mut self, req: crate::xdp_switch::SwitchRequest) {
-        let crate::xdp_switch::SwitchRequest { mode, reply } = req;
+        let crate::xdp_switch::SwitchRequest { mode, reply, slot } = req;
         let Some(ifname) = self.ifname.clone() else {
+            drop(slot);
             let _ = reply.send(crate::control::ControlResponse::err(
                 "driver=xdp has no interface (no xdp_ifname set and no default-route \
                  interface found): set xdp_ifname and restart yipd",
@@ -1636,6 +1645,9 @@ impl XdpCoordinator {
             "yipd: driver=xdp: xdp set {mode}: {}",
             crate::xdp_switch::switch_note(&done.answer)
         );
+        // Given back first, so a set sent right after this answer is not
+        // refused as a third.
+        drop(slot);
         let _ = reply.send(done.answer);
     }
 }
@@ -1720,12 +1732,14 @@ impl crate::xdp_switch::SwitchOps for XdpCoordinator {
                     paths,
                     filter,
                     monitor,
+                    ifindex,
                     ..
                 } = dp;
                 self.current = Some(summary.configured_mode);
                 self.live = Some(XdpLive {
                     filter,
                     _monitor: monitor,
+                    ifindex,
                 });
                 let c = std::sync::Arc::clone(&self.counters);
                 (paths, Some(summary), Some(c), None)
@@ -1978,7 +1992,9 @@ pub fn run_sharded(config: Config, num_shards: usize) -> io::Result<()> {
                     ),
                     ..yip_io::af_xdp::BusyRetry::STARTUP
                 },
-                &|| false,
+                // SIGTERM is handled already (`handle_term` above): a stop
+                // ends the busy retries instead of waiting them out.
+                &|| SHUTDOWN.load(Ordering::Relaxed),
             )?;
             let opened = XdpOpened::of(&dp);
             Ok((dp, opened))
@@ -1993,6 +2009,7 @@ pub fn run_sharded(config: Config, num_shards: usize) -> io::Result<()> {
             coord.live = Some(XdpLive {
                 filter: dp.filter,
                 _monitor: dp.monitor,
+                ifindex: dp.ifindex,
             });
             coord.current = Some(summary.configured_mode);
             xdp_summary = Some(summary);
@@ -4845,6 +4862,15 @@ mod tests {
             ("none", None)
         );
         assert_eq!(state.inactive_reason.as_deref(), Some(PROGRAM_GONE_REASON));
+        // Nothing attached: not zero-copy either, and no reason beside it.
+        assert!(!state.zero_copy_supported);
+        assert_eq!(state.zero_copy_refused, None);
+        let copy = XdpSummary {
+            zero_copy_refused: Some("refused".to_string()),
+            ..summary(XskBindMode::Copy)
+        };
+        publish_xdp_state(&mut state, &copy, &c);
+        assert_eq!(state.zero_copy_refused, None);
         c.set_program_state(yip_io::af_xdp::PROGRAM_UNKNOWN);
         // A shard whose sockets have not reported yet: free chunks unknown.
         c.free_chunks[1].store(yip_io::af_xdp::FREE_UNPUBLISHED, Ordering::Relaxed);
@@ -5151,6 +5177,7 @@ mod tests {
         coord.switch(crate::xdp_switch::SwitchRequest {
             mode: crate::control::XdpMode::Native,
             reply,
+            slot: crate::xdp_switch::SwitchSlot::take(&std::sync::Arc::default()).unwrap(),
         });
         let r = answer.try_recv().expect("answered at once");
         assert!(

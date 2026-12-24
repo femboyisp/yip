@@ -1034,11 +1034,10 @@ pub fn parse_link_xdp_reply(buf: &[u8], seq: u32) -> io::Result<Option<Vec<u32>>
     Ok(None)
 }
 
-/// The ids of the XDP programs attached to `ifname` (see
-/// [`parse_link_xdp_reply`]). An interface that does not exist is
-/// `ENODEV`, whether the name or the index is not found.
-pub fn xdp_prog_ids(ifname: &str) -> io::Result<Vec<u32>> {
-    let idx = if_index(ifname).map_err(|_| io::Error::from_raw_os_error(libc::ENODEV))?;
+/// The ids of the XDP programs attached to the interface with index
+/// `idx` (see [`parse_link_xdp_reply`]): by index, so a renamed interface
+/// is still found. An interface that no longer exists is `ENODEV`.
+pub fn xdp_prog_ids(idx: u32) -> io::Result<Vec<u32>> {
     let mut nl = RtNetlink::open()?;
     let seq = nl.next_seq();
     let req = build_link_request(seq, idx);
@@ -1742,7 +1741,8 @@ mod tests {
     #[test]
     #[cfg_attr(miri, ignore = "makes syscalls")]
     fn xdp_prog_ids_of_a_missing_link_is_an_error() {
-        let e = xdp_prog_ids("yip-no-such0").unwrap_err();
+        // No interface has the largest index.
+        let e = xdp_prog_ids(i32::MAX as u32).unwrap_err();
         assert_eq!(e.raw_os_error(), Some(libc::ENODEV));
     }
 

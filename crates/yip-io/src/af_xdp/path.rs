@@ -156,9 +156,13 @@ pub struct XskQueue {
     /// only for [`TX_SPIN`] after that.
     tx_moved: Option<std::time::Instant>,
     /// Frames copy mode took off the ring and dropped (`EBUSY` from the
-    /// kick: the device refused them) whose completions are still to come:
-    /// those completions are not counted as sent.
+    /// kick: the device refused them), by first chunk, whose completions
+    /// are still to be reaped: those completions are not counted as sent
+    /// ([`Self::note_kick`]).
     tx_dropped: Vec<u64>,
+    /// Dropped frames whose completion could not be told apart: as many
+    /// completions after them are counted neither in packets nor in bytes.
+    tx_drop_unmatched: u64,
     /// The stall and recovery notes for the shard loop to print.
     tx_notes: TxNotes,
     /// After a write-off ([`Self::probe_stall`]): one frame at a time goes
@@ -437,25 +441,6 @@ fn spin_worthy(since: Option<std::time::Instant>, now: std::time::Instant) -> bo
 /// only wakes the driver, and `EBUSY` from it drops nothing.
 fn kick_dropped_frame(e: &io::Error, zero_copy: bool) -> bool {
     !zero_copy && e.raw_os_error() == Some(libc::EBUSY)
-}
-
-/// The ring index of the first descriptor of the last frame consumed
-/// between consumer indices `before` and `after`, reading descriptors with
-/// `desc`; `None` when nothing was consumed. A frame's descriptors before
-/// its last carry `XDP_PKT_CONTD`.
-fn dropped_frame_start(
-    before: u32,
-    after: u32,
-    desc: impl Fn(u32) -> libc::xdp_desc,
-) -> Option<u32> {
-    if after == before {
-        return None;
-    }
-    let mut first = after.wrapping_sub(1);
-    while first != before && desc(first.wrapping_sub(1)).options & XDP_PKT_CONTD != 0 {
-        first = first.wrapping_sub(1);
-    }
-    Some(first)
 }
 
 /// Whether a stall ending at `until` still holds at `now`; it ends at `until`.
@@ -764,6 +749,7 @@ impl XskQueue {
             tx_age: TxAge::default(),
             tx_moved: None,
             tx_dropped: Vec::new(),
+            tx_drop_unmatched: 0,
             tx_notes: TxNotes::default(),
             probing: false,
             tx_lost: vec![false; half * 2],
@@ -904,6 +890,10 @@ impl XskQueue {
                         if let Some(i) = self.tx_dropped.iter().position(|&d| d == a) {
                             // Completed, but the device dropped it.
                             self.tx_dropped.swap_remove(i);
+                        } else if self.tx_drop_unmatched > 0 {
+                            // A drop whose frame was not found: this one
+                            // stands in for it (its bytes approximate).
+                            self.tx_drop_unmatched -= 1;
                         } else {
                             done.packets += 1;
                             done.bytes += u64::from(b);
@@ -1067,11 +1057,10 @@ impl XskQueue {
                 {
                     break;
                 }
-                let before = self.tx.consumed();
                 match (self.kick)(self.sock.fd()) {
                     Ok(()) => {}
                     Err(e) if kick_retryable(&e) => {
-                        self.note_kick(&e, before);
+                        self.note_kick(&e);
                         self.reap_completions(done);
                     }
                     Err(e) => {
@@ -1152,7 +1141,6 @@ impl XskQueue {
             _ => return Ok(()),
         }
         self.stalled_until = None;
-        let before = self.tx.consumed();
         match (self.kick)(self.sock.fd()) {
             Err(e) if !kick_retryable(&e) => {
                 self.hard_stall(now, &e);
@@ -1160,7 +1148,7 @@ impl XskQueue {
             }
             r => {
                 if let Err(e) = r {
-                    self.note_kick(&e, before);
+                    self.note_kick(&e);
                 }
                 self.reap_completions(done);
                 // The kernel took everything off the ring and still holds
@@ -1175,28 +1163,54 @@ impl XskQueue {
         }
     }
 
-    /// A retryable kick error `e`, the TX ring's consumer index having been
-    /// `before` when the kick began: if it says the kernel dropped a frame
+    /// A retryable kick error `e`: if it says the kernel dropped a frame
     /// ([`kick_dropped_frame`]), that datagram is counted and logged as a
     /// failed send ([`crate::send_error::note_dropped`], as the UDP socket
-    /// paths do), and its completion counted neither in packets nor bytes.
-    /// The dropped frame is the last one the kick consumed (copy mode stops
-    /// at the device's refusal): its first chunk is remembered, so whichever
-    /// order completions come back in, exactly that frame is left out.
-    fn note_kick(&mut self, e: &io::Error, before: u32) {
+    /// paths do), once per refused kick, and one completion is left out of
+    /// both packets and bytes.
+    ///
+    /// Which completion: the kernel's copy-mode send stops at the frame the
+    /// device refused and frees it before the kick returns, which completes
+    /// it, so it is the newest completion ([`Self::newest_completed_frame`]).
+    /// The TX consumer index cannot say which frame it was: the kernel does
+    /// not publish it on that path (5.15 to 6.16 never there; 6.17 and later
+    /// only when the same kick sent an earlier frame). Exact on 6.17 and
+    /// later; before 6.17 the kernel wrote completion addresses when it took
+    /// a frame, so with earlier frames still in flight (a real driver, not a
+    /// link without carrier) the newest published one is one of those and
+    /// the bytes left out are that frame's: the count stays right, the bytes
+    /// are approximate. No frame found: the next completion stands in.
+    fn note_kick(&mut self, e: &io::Error) {
         if !kick_dropped_frame(e, self.zero_copy) {
             return;
         }
-        let Some(first) =
-            dropped_frame_start(before, self.tx.consumed(), |i| self.tx.consumed_entry(i))
-        else {
-            return; // nothing consumed: nothing was dropped
-        };
-        if self.tx_dropped.len() < self.tx_pool {
-            self.tx_dropped
-                .push(self.tx.consumed_entry(first).addr & self.chunk_mask);
-        }
         crate::send_error::note_dropped(e, 1);
+        match self.newest_completed_frame() {
+            Some(a) if self.tx_dropped.len() < self.tx_pool => self.tx_dropped.push(a),
+            _ => {
+                self.tx_drop_unmatched = (self.tx_drop_unmatched + 1).min(self.tx_pool as u64);
+            }
+        }
+    }
+
+    /// The first chunk of the newest frame on the completion ring not yet
+    /// reaped, walking back over its continuation chunks (the kernel writes
+    /// a frame's chunks in order); `None` when there is none, it is a
+    /// written-off chunk, or an earlier drop has claimed it.
+    fn newest_completed_frame(&mut self) -> Option<u64> {
+        for back in 0..self.tx_pool as u32 {
+            let a = self.comp.newest(back)? & self.chunk_mask;
+            let i = self.chunk_index(a);
+            if self.tx_lost.get(i) == Some(&true) {
+                return None;
+            }
+            match self.tx_payload.get(i) {
+                Some(&TX_CONT) => continue,
+                Some(_) if !self.tx_dropped.contains(&a) => return Some(a),
+                _ => return None,
+            }
+        }
+        None
     }
 
     /// Give up on the chunks the kernel holds ([`TxAge::write_off`]), mark
@@ -2019,6 +2033,8 @@ pub struct XdpDataPath {
     pub filter: crate::bpf::XdpRedirectFilter,
     /// The netlink thread; dropping it stops the thread.
     pub monitor: XdpMonitor,
+    /// The interface's index when it was opened: its name can change.
+    pub ifindex: u32,
     /// Bind mode of the sockets: zero-copy only when every queue bound
     /// zero-copy, else copy ([`Self::zero_copy_queues`] names any that did).
     pub bound_mode: XskBindMode,
@@ -2240,6 +2256,7 @@ pub fn open_xdp_data_path_counting(
     Ok(XdpDataPath {
         paths,
         filter,
+        ifindex,
         monitor: XdpMonitor {
             _thread: started.monitor,
         },
@@ -3240,67 +3257,136 @@ mod tests {
         }
     }
 
-    /// A frame the device dropped at a downed link (copy mode: the kick
-    /// answers `EBUSY` after the kernel consumed it, and completes it all
-    /// the same) is a failed send: counted by `send_error`, and left out of
-    /// both `tx_packets` and `tx_bytes`, whatever order the completions come
-    /// back in. A refused kick that consumed nothing dropped nothing.
-    #[test]
-    #[cfg_attr(miri, ignore = "sockets, memfd and mmap of an fd")]
-    fn a_frame_the_device_dropped_is_not_counted_as_sent() {
+    /// A rig with one copy-mode queue holding two frames (20 and 30 bytes)
+    /// on its TX ring, which the fake kernel has not consumed, and their
+    /// chunk addresses.
+    fn two_frames_on_the_ring() -> (Rig, u64, u64) {
         let mut r = rig(1, cfg(8, 2048));
         assert!(!r.path.queues[0].zero_copy);
         let n = sa("127.0.0.1:9");
         r.set("127.0.0.1", Ok(hop(LOCAL, PEER_MAC)), false);
         r.send(&[(n, fill(20, 1)), (n, fill(30, 2))], -1).unwrap();
-        let busy = io::Error::from_raw_os_error(libc::EBUSY);
-        // Refused with nothing consumed: nothing dropped.
-        let before = r.path.queues[0].tx.consumed();
-        r.path.queues[0].note_kick(&busy, before);
-        assert!(r.path.queues[0].tx_dropped.is_empty());
-        // The kick sends the first frame, and the device refuses the second.
-        let dropped = crate::send_error::dropped_total();
-        let tx = r.tx(0);
-        assert_eq!(tx.len(), 2);
-        r.path.queues[0].note_kick(&busy, before);
-        assert_eq!(r.path.queues[0].tx_dropped, vec![tx[1].addr]);
-        assert!(crate::send_error::dropped_total() > dropped);
-        assert!(!r.path.queues[0].stalled(), "retryable: no stall");
-        // Completions in the other order: still the 30-byte frame left out.
-        r.k[0].comp.produce(&[tx[1].addr, tx[0].addr]);
-        r.path.service();
-        assert!(r.path.queues[0].tx_dropped.is_empty());
-        assert_eq!(ld(&r.c().tx_packets), 1, "one of the two was dropped");
-        assert_eq!(ld(&r.c().tx_bytes), 20, "the bytes of the one sent only");
-        assert_eq!(ld(&r.c().tx_errors), 0);
-        // Zero copy: EBUSY only wakes the driver.
-        let q = &mut r.path.queues[0];
-        q.zero_copy = true;
-        q.note_kick(&busy, before.wrapping_sub(1));
-        assert!(q.tx_dropped.is_empty());
+        let (a1, a2) = (r.k[0].tx.slot_at(0).addr, r.k[0].tx.slot_at(1).addr);
+        (r, a1, a2)
     }
 
+    fn ebusy() -> io::Error {
+        io::Error::from_raw_os_error(libc::EBUSY)
+    }
+
+    /// A link without carrier, as kernels 5.15 to 6.16 (and 6.17 when
+    /// nothing was sent) handle it: the kernel takes each frame, the device
+    /// refuses it, the kernel completes it and answers `EBUSY`, and the TX
+    /// consumer index is not published. Every refused kick is one failed
+    /// send (`send_error`), and neither frame counts in `tx_packets` or
+    /// `tx_bytes`.
     #[test]
-    fn the_dropped_frame_starts_at_its_first_descriptor() {
-        let d = |options| libc::xdp_desc {
-            addr: 0,
-            len: 0,
-            options,
-        };
-        // Ring: [0] whole frame, [1..=3] one frame of three descriptors.
-        let ring = [d(0), d(XDP_PKT_CONTD), d(XDP_PKT_CONTD), d(0)];
-        let at = |i: u32| ring[i as usize];
-        assert_eq!(dropped_frame_start(4, 4, at), None, "nothing consumed");
-        assert_eq!(dropped_frame_start(0, 4, at), Some(1));
-        assert_eq!(dropped_frame_start(0, 1, at), Some(0));
-        // Not before the kick's first descriptor.
-        assert_eq!(dropped_frame_start(2, 4, at), Some(2));
-        // Indices wrap.
-        let wrapped = |i: u32| ring[(i.wrapping_add(2) % 4) as usize];
-        assert_eq!(
-            dropped_frame_start(u32::MAX - 1, 2, wrapped),
-            Some(u32::MAX)
-        );
+    #[cfg_attr(miri, ignore = "sockets, memfd and mmap of an fd")]
+    fn a_frame_the_device_dropped_is_not_counted_as_sent() {
+        let (mut r, a1, a2) = two_frames_on_the_ring();
+        let dropped = crate::send_error::dropped_total();
+        for a in [a1, a2] {
+            assert_eq!(r.k[0].comp.produce(&[a]), 1);
+            r.path.queues[0].note_kick(&ebusy());
+            assert_eq!(r.path.queues[0].tx_dropped, vec![a]);
+            assert_eq!(r.k[0].tx.len(), 2, "the consumer index never moved");
+            r.path.service();
+            assert!(r.path.queues[0].tx_dropped.is_empty());
+        }
+        assert!(crate::send_error::dropped_total() >= dropped + 2);
+        assert_eq!(ld(&r.c().tx_packets), 0);
+        assert_eq!(ld(&r.c().tx_bytes), 0);
+        assert_eq!(ld(&r.c().tx_errors), 0);
+        assert!(!r.path.queues[0].stalled(), "retryable: no stall");
+        assert_eq!(r.path.queues[0].tx_drop_unmatched, 0);
+    }
+
+    /// 6.17 and later, the kick sending the first frame and the device
+    /// refusing the second: the refused one completes before the kick
+    /// returns, the sent one later. Exactly the refused one is left out.
+    #[test]
+    #[cfg_attr(miri, ignore = "sockets, memfd and mmap of an fd")]
+    fn the_refused_frame_is_the_newest_completion() {
+        let (mut r, a1, a2) = two_frames_on_the_ring();
+        assert_eq!(r.tx(0).len(), 2, "6.17 publishes after a sent frame");
+        r.k[0].comp.produce(&[a2]);
+        r.path.queues[0].note_kick(&ebusy());
+        assert_eq!(r.path.queues[0].tx_dropped, vec![a2]);
+        r.k[0].comp.produce(&[a1]);
+        r.path.service();
+        assert_eq!(ld(&r.c().tx_packets), 1);
+        assert_eq!(ld(&r.c().tx_bytes), 20, "the frame sent");
+    }
+
+    /// Before 6.17 the kernel wrote a frame's completion address when it
+    /// took the frame, so with the first frame still in flight the refused
+    /// second one publishes the first one's address. One frame is still
+    /// left out of `tx_packets`; the bytes left out are the first one's
+    /// (approximate, as documented on `note_kick`).
+    #[test]
+    #[cfg_attr(miri, ignore = "sockets, memfd and mmap of an fd")]
+    fn before_6_17_the_count_is_exact_and_the_bytes_approximate() {
+        let (mut r, a1, a2) = two_frames_on_the_ring();
+        r.k[0].comp.produce(&[a1]);
+        r.path.queues[0].note_kick(&ebusy());
+        r.k[0].comp.produce(&[a2]);
+        r.path.service();
+        assert_eq!(ld(&r.c().tx_packets), 1);
+        assert_eq!(ld(&r.c().tx_bytes), 30);
+    }
+
+    /// No completion to tell the refused frame by (none published yet, or
+    /// a written-off chunk): the drop is counted all the same, and the next
+    /// completion stands in for it. Zero copy: `EBUSY` only wakes the
+    /// driver and drops nothing.
+    #[test]
+    #[cfg_attr(miri, ignore = "sockets, memfd and mmap of an fd")]
+    fn a_drop_without_its_completion_leaves_out_the_next_one() {
+        let (mut r, a1, a2) = two_frames_on_the_ring();
+        let dropped = crate::send_error::dropped_total();
+        r.path.queues[0].note_kick(&ebusy());
+        assert!(crate::send_error::dropped_total() > dropped);
+        assert!(r.path.queues[0].tx_dropped.is_empty());
+        assert_eq!(r.path.queues[0].tx_drop_unmatched, 1);
+        r.k[0].comp.produce(&[a1]);
+        r.path.service();
+        assert_eq!(ld(&r.c().tx_packets), 0);
+        r.k[0].comp.produce(&[a2]);
+        r.path.service();
+        assert_eq!(ld(&r.c().tx_packets), 1);
+        assert_eq!(ld(&r.c().tx_bytes), 30);
+        // A written-off chunk is not a frame to tell it by.
+        let (mut r, a1, _) = two_frames_on_the_ring();
+        let i = r.path.queues[0].chunk_index(a1);
+        r.path.queues[0].tx_lost[i] = true;
+        r.k[0].comp.produce(&[a1]);
+        assert_eq!(r.path.queues[0].newest_completed_frame(), None);
+        r.path.queues[0].tx_lost[i] = false;
+        // Claimed by an earlier drop already: not again.
+        r.path.queues[0].note_kick(&ebusy());
+        assert_eq!(r.path.queues[0].tx_dropped, vec![a1]);
+        assert_eq!(r.path.queues[0].newest_completed_frame(), None);
+        // Zero copy.
+        let q = &mut r.path.queues[0];
+        q.zero_copy = true;
+        q.note_kick(&ebusy());
+        assert_eq!(q.tx_dropped, vec![a1]);
+        assert_eq!(q.tx_drop_unmatched, 0);
+    }
+
+    /// The newest frame on the completion ring is found by its first chunk,
+    /// over its continuation chunks.
+    #[test]
+    #[cfg_attr(miri, ignore = "sockets, memfd and mmap of an fd")]
+    fn the_newest_completed_frame_is_found_by_its_first_chunk() {
+        let (mut r, a1, a2) = two_frames_on_the_ring();
+        let q = &mut r.path.queues[0];
+        assert_eq!(q.newest_completed_frame(), None, "nothing completed");
+        // Make the second frame's chunk the continuation of the first.
+        let i2 = q.chunk_index(a2);
+        q.tx_payload[i2] = TX_CONT;
+        r.k[0].comp.produce(&[a1, a2]);
+        assert_eq!(r.path.queues[0].newest_completed_frame(), Some(a1));
     }
 
     #[test]

@@ -294,21 +294,6 @@ impl<T: Copy> ProdRing<T> {
         self.cached_prod.wrapping_sub(self.cached_cons)
     }
 
-    /// The consumer index the other side has published.
-    pub(crate) fn consumed(&mut self) -> u32 {
-        self.cached_cons = self.p.consumer().load(Ordering::Acquire);
-        self.cached_cons
-    }
-
-    /// The entry at `idx`, which the other side has consumed already (`idx`
-    /// is before [`Self::consumed`] and not yet produced over again): the
-    /// slot still holds what we wrote there.
-    pub(crate) fn consumed_entry(&self, idx: u32) -> T {
-        // The other side only reads a producer ring's slots, and we write
-        // one again only after producing past it, so it is not written now.
-        self.p.read(idx)
-    }
-
     /// Whether the kernel has set `XDP_RING_NEED_WAKEUP` on this ring.
     pub(crate) fn needs_wakeup(&self) -> bool {
         self.p.needs_wakeup()
@@ -362,6 +347,17 @@ impl<T: Copy> ConsRing<T> {
         self.cached_cons = self.cached_cons.wrapping_add(n);
         self.p.consumer().store(self.cached_cons, Ordering::Release);
         n as usize
+    }
+
+    /// The entry `back` places before the newest one the other side has
+    /// published (re-reading the producer index), without consuming it;
+    /// `None` when fewer than `back + 1` entries are waiting.
+    pub(crate) fn newest(&mut self, back: u32) -> Option<T> {
+        self.cached_prod = self.p.producer().load(Ordering::Acquire);
+        (back < cons_avail(self.cached_prod, self.cached_cons)).then(|| {
+            self.p
+                .read(self.cached_prod.wrapping_sub(1).wrapping_sub(back))
+        })
     }
 
     /// Whether entries are waiting, re-reading the producer index.

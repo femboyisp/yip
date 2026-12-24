@@ -3371,14 +3371,13 @@ pub fn xdp_status(query: &mut Query<'_>, json: bool, out: &mut dyn Write) -> Res
                     "Attached BPF Mode:", attached_mode, prog_str, why
                 )?;
                 let zc_str = match (zero_copy_supported, zero_copy_refused) {
+                    // Nothing attached (#564): nothing in use, whatever an
+                    // older daemon says beside it.
+                    _ if !attached => "\x1b[33mnot in use (nothing attached)\x1b[0m".to_string(),
                     (true, _) => {
                         "\x1b[32msupported (hardware zero-copy enabled)\x1b[0m".to_string()
                     }
                     (false, Some(why)) => format!("\x1b[33mnot in use: {why}\x1b[0m"),
-                    // Nothing attached (#564): no bind to be in copy mode.
-                    (false, None) if !attached => {
-                        "\x1b[33mnot in use (nothing attached)\x1b[0m".to_string()
-                    }
                     (false, None) => {
                         "\x1b[33mnot in use (copy mode or fallback)\x1b[0m".to_string()
                     }
