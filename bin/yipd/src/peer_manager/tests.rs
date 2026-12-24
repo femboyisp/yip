@@ -1518,6 +1518,7 @@ fn on_tun_unknown_member_ipv4_resolves_admits_and_handshakes() {
         cert,
         endpoints: vec![peer_ep],
         seq: 1,
+        tags: Vec::new(),
         sig: [0u8; 64],
     };
     rec.sig = record_sign(&record_signing_body(&rec), &sign_key.to_bytes());
@@ -2486,6 +2487,7 @@ fn pm_mesh_two_established_one_expired(
         cert: expired_cert,
         endpoints: vec!["10.0.0.2:2000".parse().unwrap()],
         seq: 1,
+        tags: Vec::new(),
         sig: [0u8; 64],
     };
     let body = record_signing_body(&expired_rec);
@@ -8836,4 +8838,641 @@ fn tick_sets_each_sessions_mtu_checks() {
     let (bh, local, via) = dp0(&mut pm).mtu_checks();
     assert!(!bh && local, "relay: the local check only");
     assert_eq!(via, Some((mock_server(), relay::RELAY_SEND_OVERHEAD)));
+}
+
+#[test]
+fn name_table_precedence_and_rename_local_snapshot() {
+    use yip_membership::{NameSource, Record, TAG_DEVICE_NAME};
+
+    let ca = test_ca();
+    let local = yip_crypto::generate_keypair();
+    let peer_alias = yip_crypto::generate_keypair();
+    let peer_ca = yip_crypto::generate_keypair();
+    let peer_gossip = yip_crypto::generate_keypair();
+
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+
+    let make_cert = |member_pub: [u8; 32], sign_pub: [u8; 32], pinned: Option<&str>| {
+        use ed25519_dalek::Signer;
+        let mut tags = Vec::new();
+        if let Some(name) = pinned {
+            tags.push((TAG_DEVICE_NAME, name.as_bytes().to_vec()));
+        }
+        let mut cert = yip_membership::Cert {
+            version: 1,
+            network_id: TEST_NET,
+            member_pubkey: member_pub,
+            member_sign_pubkey: sign_pub,
+            not_before: now - 60,
+            not_after: now + 3600,
+            tags,
+            ca_sig: [0u8; 64],
+        };
+        let body = yip_membership::cert::cert_signing_body(&cert);
+        cert.ca_sig = ca.sign(&body).to_bytes();
+        cert
+    };
+
+    let make_record = |kp: &yip_crypto::Keypair, pinned: Option<&str>, hint: Option<&str>| {
+        let sign_sk = SigningKey::from_bytes(&kp.private);
+        let cert = make_cert(kp.public, sign_sk.verifying_key().to_bytes(), pinned);
+        let nid = node_id(&kp.public);
+        let mut rec = Record {
+            node_id: nid,
+            cert,
+            endpoints: vec!["198.51.100.10:51820".parse().unwrap()],
+            seq: 1,
+            tags: Vec::new(),
+            sig: [0u8; 64],
+        };
+        if let Some(h) = hint {
+            rec.set_device_name(h).unwrap();
+        }
+        let body = yip_membership::record::record_signing_body(&rec);
+        rec.sig = yip_membership::record::sign(&body, &kp.private);
+        rec
+    };
+
+    let mut membership = membership_for(&ca, local.public);
+    // Ingest records for:
+    // - peer_alias: CA-pinned to "db" (but locally overridden by PeerConfig.alias = "local-db")
+    // - peer_ca: CA-pinned to "gateway"
+    // - peer_gossip: uncertified gossip hint "gateway" (collides with peer_ca)
+    let rec_alias = make_record(&peer_alias, Some("db"), None);
+    let rec_ca = make_record(&peer_ca, Some("gateway"), None);
+    let rec_gossip = make_record(&peer_gossip, None, Some("gateway"));
+    let _ = membership.on_gossip(GossipMsg::Records(vec![rec_alias, rec_ca, rec_gossip]), now);
+
+    let cfg_alias = PeerConfig {
+        public_key: peer_alias.public,
+        endpoint: Some("198.51.100.1:51820".parse().unwrap()),
+        alias: Some("local-db".to_string()),
+        kem: None,
+        pq_public_key: None,
+    };
+    let cfg_ca = PeerConfig {
+        public_key: peer_ca.public,
+        endpoint: Some("198.51.100.2:51820".parse().unwrap()),
+        alias: None,
+        kem: None,
+        pq_public_key: None,
+    };
+    let cfg_gossip = PeerConfig {
+        public_key: peer_gossip.public,
+        endpoint: Some("198.51.100.3:51820".parse().unwrap()),
+        alias: None,
+        kem: None,
+        pq_public_key: None,
+    };
+
+    let mut pm = PeerManager::new(
+        local.private,
+        local.public,
+        &[cfg_alias, cfg_ca, cfg_gossip],
+        TunnelMode::L3Tun,
+        None,
+        Some(membership),
+        false,
+    );
+
+    let snap_before = pm.name_table();
+
+    // 1. LocalAlias beats CA-pinned gossip locally.
+    let e_alias = snap_before.by_node(&node_id(&peer_alias.public)).unwrap();
+    assert_eq!(e_alias.name, "local-db");
+    assert_eq!(e_alias.source, NameSource::LocalAlias);
+    assert!(!e_alias.name_collision);
+
+    // 2. CA-pinned gossip beats uncertified gossip hint on collision.
+    let e_ca = snap_before.by_node(&node_id(&peer_ca.public)).unwrap();
+    assert_eq!(e_ca.name, "gateway");
+    assert_eq!(e_ca.source, NameSource::CaPinned);
+    assert!(e_ca.name_collision);
+
+    let e_gossip = snap_before.by_node(&node_id(&peer_gossip.public)).unwrap();
+    assert_eq!(e_gossip.name, "gateway-2");
+    assert_eq!(e_gossip.source, NameSource::GossipHint);
+    assert!(e_gossip.name_collision);
+    assert_eq!(pm.metrics().naming_collisions(), 2);
+
+    // PeerStats reflects resolved names, provenance, and collision flag.
+    let stats = pm.peer_stats();
+    let s_alias = stats
+        .iter()
+        .find(|p| p.public_key == peer_alias.public)
+        .unwrap();
+    assert_eq!(s_alias.name.as_deref(), Some("local-db"));
+    assert_eq!(s_alias.name_source.as_deref(), Some("local_alias"));
+    assert!(!s_alias.name_collision);
+
+    let s_gossip = stats
+        .iter()
+        .find(|p| p.public_key == peer_gossip.public)
+        .unwrap();
+    assert_eq!(s_gossip.name.as_deref(), Some("gateway-2"));
+    assert_eq!(s_gossip.name_source.as_deref(), Some("gossip_hint"));
+    assert!(s_gossip.name_collision);
+
+    // 3. rename_local swaps Arc<NameTable> snapshot without mutating snap_before.
+    assert_eq!(pm.rename_count(), 0);
+    let _ = pm.tick_dispatch(12_345);
+    assert_eq!(pm.last_tick_ms(), 12_345);
+
+    let local_nid = node_id(&local.public);
+    let old_local_name = snap_before.by_node(&local_nid).unwrap().name.clone();
+    assert!(old_local_name.starts_with("node-"));
+
+    let (renamed, _dgs) = pm.rename_local("Workstation", 1_000).unwrap();
+    assert_eq!(renamed, "workstation");
+    assert_eq!(pm.rename_count(), 1);
+    assert_eq!(pm.metrics().name_renames(), 1);
+
+    let snap_after = pm.name_table();
+    assert_eq!(snap_after.by_node(&local_nid).unwrap().name, "workstation");
+    assert_eq!(
+        snap_before.by_node(&local_nid).unwrap().name,
+        old_local_name,
+        "previous Arc<NameTable> snapshot must remain immutable"
+    );
+}
+
+#[test]
+fn name_table_netmap_delta_ignores_unverified_cert_hex_without_membership() {
+    use yip_membership::{NameSource, TAG_DEVICE_NAME};
+    use yip_proto::ctrl::{CtrlPeer, NetmapDelta};
+
+    let local = yip_crypto::generate_keypair();
+    let mut pm = PeerManager::new(
+        local.private,
+        local.public,
+        &[],
+        TunnelMode::L3Tun,
+        None,
+        None, // membership.is_none()
+        false,
+    );
+
+    let peer = yip_crypto::generate_keypair();
+    let sign_sk = SigningKey::from_bytes(&peer.private);
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    let forged_cert = yip_membership::Cert {
+        version: 1,
+        network_id: TEST_NET,
+        member_pubkey: peer.public,
+        member_sign_pubkey: sign_sk.verifying_key().to_bytes(),
+        not_before: now - 60,
+        not_after: now + 3600,
+        tags: vec![(TAG_DEVICE_NAME, b"forged-pinned".to_vec())],
+        ca_sig: [0xAB; 64], // invalid/unverified signature
+    };
+    let mut cert_bytes = Vec::new();
+    forged_cert.encode(&mut cert_bytes);
+
+    let delta = NetmapDelta {
+        rev: 1,
+        full_snapshot: true,
+        self_ipv4: None,
+        self_ipv6: None,
+        upsert_peers: vec![CtrlPeer {
+            node_id: crate::config::hex_encode(&peer.public[..8]),
+            name: Some("ctrl-name".to_string()),
+            public_key: crate::config::hex_encode(&peer.public),
+            sign_pubkey: crate::config::hex_encode(&sign_sk.verifying_key().to_bytes()),
+            pq_public_key: None,
+            cert_hex: Some(crate::config::hex_encode(&cert_bytes)),
+            endpoint: Some("192.0.2.10:443".into()),
+            ipv4: None,
+            ipv6: format!("{}/128", node_addr(&peer.public)),
+            routes_v4: Vec::new(),
+            routes_v6: Vec::new(),
+            online: true,
+        }],
+        remove_peers: Vec::new(),
+        keepalive: false,
+        relays: None,
+    };
+
+    pm.apply_vetted_netmap_delta(&delta);
+
+    assert!(
+        !pm.ctrl_cert_names.contains_key(&peer.public),
+        "unverified cert_hex must not populate ctrl_cert_names when membership is None"
+    );
+    let table = pm.name_table();
+    let entry = table
+        .by_node(&node_id(&peer.public))
+        .expect("peer must appear in NameTable");
+    assert_eq!(entry.name, "ctrl-name");
+    assert_eq!(entry.source, NameSource::ControllerName);
+    assert_ne!(entry.source, NameSource::ControllerCert);
+}
+
+#[test]
+fn name_table_on_gossip_updates_snapshot_immediately() {
+    use ed25519_dalek::Signer;
+    use yip_membership::{NameSource, Record};
+
+    let ca = test_ca();
+    let local = yip_crypto::generate_keypair();
+    let peer = yip_crypto::generate_keypair();
+    let peer_ep: SocketAddr = "198.51.100.42:51820".parse().unwrap();
+
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+
+    let sign_sk = SigningKey::from_bytes(&peer.private);
+    let mut cert = yip_membership::Cert {
+        version: 1,
+        network_id: TEST_NET,
+        member_pubkey: peer.public,
+        member_sign_pubkey: sign_sk.verifying_key().to_bytes(),
+        not_before: now - 60,
+        not_after: now + 3600,
+        tags: Vec::new(),
+        ca_sig: [0u8; 64],
+    };
+    let cert_body = yip_membership::cert::cert_signing_body(&cert);
+    cert.ca_sig = ca.sign(&cert_body).to_bytes();
+
+    let make_signed_rec = |seq: u64, name: &str| {
+        let mut rec = Record {
+            node_id: node_id(&peer.public),
+            cert: cert.clone(),
+            endpoints: vec![peer_ep],
+            seq,
+            tags: Vec::new(),
+            sig: [0u8; 64],
+        };
+        rec.set_device_name(name).unwrap();
+        let body = yip_membership::record::record_signing_body(&rec);
+        rec.sig = yip_membership::record::sign(&body, &peer.private);
+        rec
+    };
+
+    let mut membership = membership_for(&ca, local.public);
+    let _ = membership.on_gossip(GossipMsg::Records(vec![make_signed_rec(1, "old-box")]), now);
+
+    let cfg = PeerConfig {
+        public_key: peer.public,
+        endpoint: Some(peer_ep),
+        alias: None,
+        kem: None,
+        pq_public_key: None,
+    };
+    let mut pm = PeerManager::new(
+        local.private,
+        local.public,
+        &[cfg],
+        TunnelMode::L3Tun,
+        None,
+        Some(membership),
+        false,
+    );
+    // Mark peer as Established so on_gossip accepts datagrams from peer_ep.
+    let mut ini = yip_crypto::Handshake::initiator(&local.private, &peer.public).unwrap();
+    let mut res = yip_crypto::Handshake::responder(&peer.private).unwrap();
+    let init_msg = ini.write_message(&[]).unwrap();
+    res.read_message(&init_msg).unwrap();
+    let resp_msg = res.write_message(&[]).unwrap();
+    ini.read_message(&resp_msg).unwrap();
+    let cb = ini.channel_binding();
+    let (auth_key, hp_key) = crate::wire_glue::derive_wire_keys(&cb);
+    let (ini_send_k, ini_recv_k) = ini.raw_split_keys();
+    let (init_ctrl, resp_ctrl) = crate::control_codec::derive_control_keys(&auth_key);
+
+    let est = Established {
+        session: ini.into_session().unwrap(),
+        auth_key,
+        hp_key,
+        raw_send_key: ini_send_k,
+        raw_recv_key: ini_recv_k,
+        ctrl_codec: crate::control_codec::ControlCodec::new(init_ctrl, resp_ctrl),
+        ctrl_send_nonce: 0,
+        ctrl_replay: yip_crypto::ReplayWindow::new(),
+    };
+    let dp = crate::dataplane::DataPlane::new(
+        est,
+        0x5555_6666_7777_8888,
+        TunnelMode::L3Tun,
+        peer_ep,
+        false,
+        1200,
+    );
+    pm.peers[0].state =
+        PeerSessionState::Established(Box::new(crate::epoch::EpochSet::new(Box::new(dp), 0)));
+    pm.by_tag.insert(0x5555_6666_7777_8888, 0);
+
+    let peer_nid = node_id(&peer.public);
+    assert_eq!(pm.name_table().by_node(&peer_nid).unwrap().name, "old-box");
+
+    // Deliver a newer gossip record renaming the peer to "new-box".
+    let renamed_msg = GossipMsg::Records(vec![make_signed_rec(2, "new-box")]);
+    let mut dg = vec![PacketType::Gossip as u8];
+    renamed_msg.encode(&mut dg);
+    let _ = pm.on_gossip(peer_ep, &dg, 1_000);
+
+    let updated = pm.name_table().by_node(&peer_nid).unwrap().clone();
+    assert_eq!(updated.name, "new-box");
+    assert_eq!(updated.source, NameSource::GossipHint);
+}
+
+#[test]
+fn name_table_static_rename_enforces_cooldown_and_control_egress_survives_tick() {
+    use crate::membership::RENAME_COOLDOWN_MS;
+
+    let local = yip_crypto::generate_keypair();
+    let mut pm = PeerManager::new(
+        local.private,
+        local.public,
+        &[],
+        TunnelMode::L3Tun,
+        None,
+        None, // membership.is_none()
+        false,
+    );
+
+    let (first, _) = pm.rename_local("alpha", 1_000).unwrap();
+    assert_eq!(first, "alpha");
+
+    // Second rename within RENAME_COOLDOWN_MS must fail with exact remaining ms (8000ms).
+    let err = pm.rename_local("beta", 1_000 + 2_000).unwrap_err();
+    assert!(
+        err.contains("rate-limited") && err.contains("8000"),
+        "expected rate-limit error with 8000ms remaining, got: {err}"
+    );
+    assert_eq!(pm.resolved_local_device_name().as_deref(), Some("alpha"));
+
+    // Once cooldown elapses, rename succeeds.
+    let (second, _) = pm.rename_local("beta", 1_000 + RENAME_COOLDOWN_MS).unwrap();
+    assert_eq!(second, "beta");
+    assert_eq!(pm.resolved_local_device_name().as_deref(), Some("beta"));
+
+    // Control egress enqueued before tick() must NOT be wiped by tick_egress.clear().
+    let dst: SocketAddr = "198.51.100.99:51820".parse().unwrap();
+    pm.enqueue_tick_egress(vec![EgressDatagram {
+        fate: 0,
+        dst,
+        bytes: vec![0xAA, 0xBB, 0xCC],
+        df_clear: false,
+    }]);
+    let emitted = pm
+        .tick(2_000 + RENAME_COOLDOWN_MS)
+        .expect("tick must emit queued control egress");
+    assert!(
+        emitted
+            .iter()
+            .any(|d| d.dst == dst && d.bytes == [0xAA, 0xBB, 0xCC]),
+        "queued control egress must survive tick_dispatch clear"
+    );
+}
+
+#[test]
+fn name_table_set_metrics_syncs_collisions_and_reload_updates_naming() {
+    let local = yip_crypto::generate_keypair();
+    let peer1 = yip_crypto::generate_keypair();
+    let peer2 = yip_crypto::generate_keypair();
+    let cfg1 = PeerConfig {
+        public_key: peer1.public,
+        endpoint: Some("198.51.100.1:51820".parse().unwrap()),
+        alias: Some("dup".to_string()),
+        kem: None,
+        pq_public_key: None,
+    };
+    let cfg2 = PeerConfig {
+        public_key: peer2.public,
+        endpoint: Some("198.51.100.2:51820".parse().unwrap()),
+        alias: Some("dup".to_string()),
+        kem: None,
+        pq_public_key: None,
+    };
+    let mut pm = PeerManager::new(
+        local.private,
+        local.public,
+        &[cfg1, cfg2],
+        TunnelMode::L3Tun,
+        None,
+        None,
+        false,
+    );
+    assert_eq!(pm.name_table().collision_count(), 2);
+
+    let m1 = std::sync::Arc::new(crate::metrics::MetricsRegistry::new());
+    pm.set_metrics(std::sync::Arc::clone(&m1));
+    assert_eq!(m1.naming_collisions(), 2);
+
+    let m2 = std::sync::Arc::new(crate::metrics::MetricsRegistry::new());
+    let mut pm = pm.with_metrics(std::sync::Arc::clone(&m2));
+    assert_eq!(m2.naming_collisions(), 2);
+
+    // Reload config updates network_name, dns_suffix, and device_name.
+    let tmp_path = std::env::temp_dir().join(format!(
+        "yip-reload-naming-{}-{}.conf",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let cfg_text = format!(
+        "local_private={}\nlocal_public={}\ndevice=yip0\nlisten=127.0.0.1:443\ndevice_name=reloaded-box\nnetwork_name=corp\ndns_suffix=corpnet\n[peer]\npublic_key={}\nendpoint=198.51.100.1:51820\nalias=dup\n",
+        crate::config::hex_encode(&local.private),
+        crate::config::hex_encode(&local.public),
+        crate::config::hex_encode(&peer1.public),
+    );
+    std::fs::write(&tmp_path, cfg_text).unwrap();
+    let res = pm.reload_config(Some(tmp_path.to_str().unwrap()));
+    let _ = std::fs::remove_file(&tmp_path);
+    res.expect("reload_config should succeed");
+
+    assert_eq!(pm.network_name(), "corp");
+    assert_eq!(pm.dns_suffix(), "corpnet");
+    assert_eq!(
+        pm.resolved_local_device_name().as_deref(),
+        Some("reloaded-box")
+    );
+}
+
+#[test]
+fn name_table_ipv4_and_local_fallback_boundaries() {
+    use ed25519_dalek::{Signer, SigningKey};
+    use yip_membership::{node_id, Cert, Record, RootSet};
+
+    let ca = SigningKey::from_bytes(&[71u8; 32]);
+    let ca_pub = ca.verifying_key().to_bytes();
+    let net = [0x55u8; 16];
+
+    let local = yip_crypto::generate_keypair();
+    let local_sk = SigningKey::from_bytes(&[72u8; 32]);
+    let mut local_cert = Cert {
+        version: 1,
+        member_pubkey: local.public,
+        member_sign_pubkey: local_sk.verifying_key().to_bytes(),
+        network_id: net,
+        not_before: 0,
+        not_after: u64::MAX / 2,
+        ca_sig: [0u8; 64],
+        tags: Vec::new(),
+    };
+    let local_body = yip_membership::cert::cert_signing_body(&local_cert);
+    local_cert.ca_sig = ca.sign(&local_body).to_bytes();
+
+    let remote = yip_crypto::generate_keypair();
+    let remote_sk = SigningKey::from_bytes(&[73u8; 32]);
+    let mut remote_cert = Cert {
+        version: 1,
+        member_pubkey: remote.public,
+        member_sign_pubkey: remote_sk.verifying_key().to_bytes(),
+        network_id: net,
+        not_before: 0,
+        not_after: u64::MAX / 2,
+        ca_sig: [0u8; 64],
+        tags: Vec::new(),
+    };
+    let remote_body = yip_membership::cert::cert_signing_body(&remote_cert);
+    remote_cert.ca_sig = ca.sign(&remote_body).to_bytes();
+    let mut remote_rec = Record {
+        node_id: node_id(&remote.public),
+        cert: remote_cert,
+        endpoints: vec![],
+        seq: 1,
+        sig: [0u8; 64],
+        tags: Vec::new(),
+    };
+    remote_rec.set_device_name("remote-box").unwrap();
+    let rec_body = yip_membership::record::record_signing_body(&remote_rec);
+    remote_rec.sig = remote_sk.sign(&rec_body).to_bytes();
+
+    let mut roots = RootSet {
+        version: 1,
+        roots: vec![],
+        pq_keys: Default::default(),
+        ca_sig: [0u8; 64],
+    };
+    let roots_body = yip_membership::cert::rootset_signing_body(&roots);
+    roots.ca_sig = ca.sign(&roots_body).to_bytes();
+
+    let mut membership = crate::membership::Membership::new(
+        vec![ca_pub],
+        net,
+        local_cert,
+        local_sk.to_bytes(),
+        roots,
+        vec![],
+    );
+    assert!(membership.ingest_record(remote_rec, 100));
+
+    let static_peer = yip_crypto::generate_keypair();
+    let peer_cfg = PeerConfig::new(remote.public, None);
+    let static_peer_cfg = PeerConfig::new(static_peer.public, None);
+    let mut pm = PeerManager::new(
+        local.private,
+        local.public,
+        &[peer_cfg, static_peer_cfg],
+        TunnelMode::L3Tun,
+        None,
+        Some(membership),
+        false,
+    );
+    // Non-/32 route must NOT become peer's host IPv4 (kills prefix == 32 -> != 32).
+    let mut allowed = HashMap::new();
+    allowed.insert(
+        static_peer.public,
+        vec![(std::net::Ipv4Addr::new(10, 88, 0, 0), 24)],
+    );
+    pm.set_peer_allowed_ips(allowed);
+    // Local IPv4 must apply ONLY to local_node_id, never to remote peers (kills 2246 ==/&&).
+    pm.set_local_ipv4(Some((std::net::Ipv4Addr::new(10, 77, 0, 1), 24)));
+    // Unpinned cert with no gossip own_device_name uses local_device_name fallback (kills 2251 &&).
+    pm.set_naming_config(Some("local-box".into()), "yip".into(), "internal".into());
+
+    let nt = pm.name_table();
+    let local_entry = nt.by_node(&node_id(&local.public)).unwrap();
+    assert_eq!(local_entry.name, "local-box");
+    assert_eq!(
+        local_entry.ipv4,
+        Some(std::net::Ipv4Addr::new(10, 77, 0, 1))
+    );
+
+    let remote_entry = nt.by_node(&node_id(&remote.public)).unwrap();
+    assert_eq!(remote_entry.name, "remote-box");
+    assert_eq!(remote_entry.ipv4, None);
+
+    let static_entry = nt.by_node(&node_id(&static_peer.public)).unwrap();
+    assert_eq!(static_entry.ipv4, None);
+
+    // Adding a /32 alongside the /24 selects ONLY the /32 as peer's host IPv4
+    // (kills `prefix == 32` -> `!= 32`).
+    let mut allowed_with_host = HashMap::new();
+    allowed_with_host.insert(
+        static_peer.public,
+        vec![
+            (std::net::Ipv4Addr::new(10, 88, 0, 0), 24),
+            (std::net::Ipv4Addr::new(10, 88, 0, 42), 32),
+        ],
+    );
+    pm.set_peer_allowed_ips(allowed_with_host);
+    pm.rebuild_name_table();
+    let static_entry = pm
+        .name_table()
+        .by_node(&node_id(&static_peer.public))
+        .unwrap()
+        .clone();
+    assert_eq!(
+        static_entry.ipv4,
+        Some(std::net::Ipv4Addr::new(10, 88, 0, 42))
+    );
+
+    // CA-pinned local cert must NOT be overridden by local_device_name fallback.
+    let mut pinned_cert = Cert {
+        version: 1,
+        member_pubkey: local.public,
+        member_sign_pubkey: local_sk.verifying_key().to_bytes(),
+        network_id: net,
+        not_before: 0,
+        not_after: u64::MAX / 2,
+        ca_sig: [0u8; 64],
+        tags: vec![(yip_membership::TAG_DEVICE_NAME, b"pinned".to_vec())],
+    };
+    let pinned_body = yip_membership::cert::cert_signing_body(&pinned_cert);
+    pinned_cert.ca_sig = ca.sign(&pinned_body).to_bytes();
+    let mut pinned_roots = RootSet {
+        version: 1,
+        roots: vec![],
+        pq_keys: Default::default(),
+        ca_sig: [0u8; 64],
+    };
+    let pinned_roots_body = yip_membership::cert::rootset_signing_body(&pinned_roots);
+    pinned_roots.ca_sig = ca.sign(&pinned_roots_body).to_bytes();
+    let pinned_membership = crate::membership::Membership::new(
+        vec![ca_pub],
+        net,
+        pinned_cert,
+        local_sk.to_bytes(),
+        pinned_roots,
+        vec![],
+    );
+    let mut pm_pinned = PeerManager::new(
+        local.private,
+        local.public,
+        &[],
+        TunnelMode::L3Tun,
+        None,
+        Some(pinned_membership),
+        false,
+    );
+    pm_pinned.set_naming_config(Some("other".into()), "yip".into(), "internal".into());
+    let pinned_entry = pm_pinned
+        .name_table()
+        .by_node(&node_id(&local.public))
+        .unwrap()
+        .clone();
+    assert_eq!(pinned_entry.name, "pinned");
 }

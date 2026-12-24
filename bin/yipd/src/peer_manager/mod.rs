@@ -75,7 +75,10 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
 
 use yip_io::poll::{Dispatch, DispatchOut, EgressDatagram};
-use yip_membership::{Cert, GossipMsg};
+use yip_membership::{
+    fallback_device_name, sanitize_label, validate_label, Cert, GossipMsg, NameClaim, NameSource,
+    NameTable,
+};
 use yip_rendezvous::{node_id, NodeId};
 
 use crate::addr::node_addr;
@@ -568,6 +571,9 @@ pub struct PeerManager {
     egress: Vec<EgressDatagram>,
     /// Reused scratch for `tick`'s return value.
     tick_egress: Vec<EgressDatagram>,
+    /// Control-triggered datagrams (e.g. rename gossip broadcasts) held across
+    /// `tick_egress.clear()` until drained by `tick_dispatch`.
+    pending_control_egress: Vec<EgressDatagram>,
     obf_scratch: Vec<u8>,
     /// Reused scratch for a `Tun`/`Both` outcome reached via the
     /// address-unmatched fallback in `handle_data_or_control`. That path
@@ -775,6 +781,21 @@ pub struct PeerManager {
     /// The kernel routes wanted. `ctrl_route_sync` has them once it runs:
     /// it starts with the full set.
     ctrl_desired_routes: std::collections::BTreeSet<crate::ctrl_routes::Route>,
+    /// Verified controller-supplied peer cert naming metadata: `(device_name, first_issued_at, ipv4)`.
+    ctrl_cert_names: HashMap<[u8; 32], (String, u64, Option<Ipv4Addr>)>,
+    /// Immutable snapshot of resolved mesh device names, swapped on mutations (#383).
+    /// Zero shared locks with `dataplane.rs` / `sharding.rs`.
+    name_table: std::sync::Arc<NameTable>,
+    /// Local device name (CA-pinned cert name, configured `device_name`, or renamed value).
+    local_device_name: Option<String>,
+    /// Configured mesh network name for DNS display (default `"yip"`).
+    network_name: String,
+    /// Configured DNS suffix (default `"internal"`).
+    dns_suffix: String,
+    /// Count of successful local renames performed on this manager.
+    rename_count: u64,
+    /// Monotonic timestamp of the last static-mode (`membership.is_none()`) rename.
+    last_static_rename_ms: Option<u64>,
 }
 
 /// Summary report returned after a dynamic configuration reload.
@@ -950,6 +971,9 @@ impl PeerManager {
                 daita_engine: None,
             });
         }
+        let initial_local_device_name = membership
+            .as_ref()
+            .and_then(|m| m.own_device_name().map(str::to_owned));
         let mut mgr = Self {
             local_priv,
             local_pub,
@@ -1000,6 +1024,7 @@ impl PeerManager {
             reg_seq: now_wall_clock_ms(),
             egress: Vec::new(),
             tick_egress: Vec::new(),
+            pending_control_egress: Vec::new(),
             obf_scratch: Vec::new(),
             tun_scratch: Vec::new(),
             tun_batch_scratch: Vec::new(),
@@ -1069,6 +1094,13 @@ impl PeerManager {
             ctrl_accept_v4: Vec::new(),
             ctrl_accept_v6: Vec::new(),
             ctrl_desired_routes: std::collections::BTreeSet::new(),
+            ctrl_cert_names: HashMap::new(),
+            name_table: std::sync::Arc::new(NameTable::default()),
+            local_device_name: initial_local_device_name,
+            network_name: crate::config::DEFAULT_NETWORK_NAME.to_string(),
+            dns_suffix: crate::config::DEFAULT_DNS_SUFFIX.to_string(),
+            rename_count: 0,
+            last_static_rename_ms: None,
         };
 
         // Roots are pre-vetted (CA-signed root set) and therefore always-admit,
@@ -1084,6 +1116,7 @@ impl PeerManager {
         for (pubkey, addr) in roots {
             mgr.admit_member(pubkey, vec![addr], 0);
         }
+        mgr.rebuild_name_table();
         mgr
     }
 
@@ -1117,6 +1150,7 @@ impl PeerManager {
     /// Set the local mesh IPv4 address/prefix for `yipctl status` reporting.
     pub fn set_local_ipv4(&mut self, addr: Option<(Ipv4Addr, u8)>) {
         self.local_ipv4 = addr;
+        self.rebuild_name_table();
     }
 
     /// Return the configured local mesh IPv4 address/prefix, if any.
@@ -1212,6 +1246,7 @@ impl PeerManager {
             daita_engine: None,
         });
         self.idle_until_ms.push(0);
+        self.rebuild_name_table();
     }
 
     /// Enable (or disable) anti-DPI obfuscation for this manager from the
@@ -2236,6 +2271,7 @@ impl PeerManager {
 
     /// Use `metrics` as this manager's registry; shards share one (#514).
     pub fn set_metrics(&mut self, metrics: std::sync::Arc<crate::metrics::MetricsRegistry>) {
+        metrics.set_naming_collisions(self.name_table.collision_count() as u64);
         self.metrics = metrics;
     }
 
@@ -2248,6 +2284,7 @@ impl PeerManager {
         mut self,
         metrics: std::sync::Arc<crate::metrics::MetricsRegistry>,
     ) -> Self {
+        metrics.set_naming_collisions(self.name_table.collision_count() as u64);
         self.metrics = metrics;
         self
     }
@@ -2295,6 +2332,256 @@ impl PeerManager {
 
     pub fn membership(&self) -> Option<&Membership> {
         self.membership.as_ref()
+    }
+
+    /// Configure local naming metadata (`device_name`, `network_name`, `dns_suffix`)
+    /// and rebuild the immutable `NameTable` snapshot (#383).
+    pub fn set_naming_config(
+        &mut self,
+        device_name: Option<String>,
+        network_name: String,
+        dns_suffix: String,
+    ) {
+        self.network_name = network_name;
+        self.dns_suffix = dns_suffix;
+        let pinned = self
+            .membership
+            .as_ref()
+            .and_then(|m| m.own_cert().device_name().map(str::to_owned));
+        self.local_device_name = pinned.or(device_name);
+        self.rebuild_name_table();
+    }
+
+    /// Cheap `Arc::clone` of the current immutable `NameTable` snapshot (zero datapath contention).
+    pub fn name_table(&self) -> std::sync::Arc<NameTable> {
+        std::sync::Arc::clone(&self.name_table)
+    }
+
+    /// Current resolved local device name from `NameTable` (or configured fallback).
+    pub fn resolved_local_device_name(&self) -> Option<String> {
+        self.name_table
+            .by_node(&self.local_node_id)
+            .map(|entry| entry.name.clone())
+            .or_else(|| self.local_device_name.clone())
+    }
+
+    /// Configured mesh network name (default `"yip"`).
+    pub fn network_name(&self) -> &str {
+        &self.network_name
+    }
+
+    /// Configured mesh DNS suffix (default `"internal"`).
+    pub fn dns_suffix(&self) -> &str {
+        &self.dns_suffix
+    }
+
+    /// Number of successful local renames performed on this manager.
+    pub fn rename_count(&self) -> u64 {
+        self.rename_count
+    }
+
+    /// Latest monotonic tick clock observed by `tick_dispatch`.
+    pub(crate) fn last_tick_ms(&self) -> u64 {
+        self.last_tick_ms
+    }
+
+    /// Queue datagrams (e.g. gossip broadcasts produced by a control command) so they
+    /// survive `tick_egress.clear()` and are emitted on the next (or current) `tick_dispatch`.
+    pub(crate) fn enqueue_tick_egress(&mut self, dgs: Vec<EgressDatagram>) {
+        self.pending_control_egress.extend(dgs);
+    }
+
+    /// Rebuild and atomically swap the immutable `Arc<NameTable>` snapshot from:
+    /// 1. Local node identity + `local_device_name` / `own_cert`,
+    /// 2. `self.membership` (`Membership::name_claims()`),
+    /// 3. Active `self.peers` (static `[peer] alias` -> `LocalAlias`, controller cert/name -> `ControllerCert`/`ControllerName`, plus `Fallback`).
+    pub fn rebuild_name_table(&mut self) {
+        let mut claims: Vec<NameClaim> = Vec::new();
+        let own_v6 = node_addr(&self.local_pub);
+        let own_v4 = self.local_ipv4.map(|(ip, _)| ip);
+
+        if let Some(m) = self.membership.as_ref() {
+            for mut claim in m.name_claims() {
+                if claim.node_id == self.local_node_id && claim.ipv4.is_none() {
+                    claim.ipv4 = own_v4;
+                }
+                claims.push(claim);
+            }
+            if m.own_device_name().is_none() {
+                if let Some(ref name) = self.local_device_name {
+                    if let Ok(valid) = validate_label(name) {
+                        claims.push(NameClaim {
+                            node_id: self.local_node_id,
+                            base_name: valid,
+                            is_ca_pinned: false,
+                            first_issued_at: m
+                                .own_cert()
+                                .first_issued()
+                                .unwrap_or(m.own_cert().not_before),
+                            source: NameSource::GossipHint,
+                            ipv6: own_v6,
+                            ipv4: own_v4.or_else(|| m.own_cert().node_ipv4().map(|(ip, _)| ip)),
+                        });
+                    }
+                }
+            }
+        } else {
+            let (base_name, source) = match self
+                .local_device_name
+                .as_deref()
+                .and_then(|n| validate_label(n).ok())
+            {
+                Some(valid) => (valid, NameSource::GossipHint),
+                None => (
+                    fallback_device_name(&self.local_node_id),
+                    NameSource::Fallback,
+                ),
+            };
+            claims.push(NameClaim {
+                node_id: self.local_node_id,
+                base_name,
+                is_ca_pinned: false,
+                first_issued_at: 0,
+                source,
+                ipv6: own_v6,
+                ipv4: own_v4,
+            });
+        }
+
+        for p in &self.peers {
+            let nid = p.node;
+            let ipv6 = p.addr;
+            let peer_v4 = self
+                .peer_routes_v4(&p.pubkey)
+                .into_iter()
+                .find(|(_, prefix)| *prefix == 32)
+                .map(|(ip, _)| ip);
+
+            if self.ctrl_peers.contains(&p.pubkey) {
+                if let Some((cert_name, first_issued, cert_ip4)) =
+                    self.ctrl_cert_names.get(&p.pubkey)
+                {
+                    claims.push(NameClaim {
+                        node_id: nid,
+                        base_name: cert_name.clone(),
+                        is_ca_pinned: true,
+                        first_issued_at: *first_issued,
+                        source: NameSource::ControllerCert,
+                        ipv6,
+                        ipv4: cert_ip4.or(peer_v4),
+                    });
+                }
+                if let Some(ref alias) = p.alias {
+                    if let Some(label) =
+                        validate_label(alias).ok().or_else(|| sanitize_label(alias))
+                    {
+                        claims.push(NameClaim {
+                            node_id: nid,
+                            base_name: label,
+                            is_ca_pinned: false,
+                            first_issued_at: u64::MAX,
+                            source: NameSource::ControllerName,
+                            ipv6,
+                            ipv4: peer_v4,
+                        });
+                    }
+                }
+            } else if let Some(ref alias) = p.alias {
+                if let Some(label) = validate_label(alias).ok().or_else(|| sanitize_label(alias)) {
+                    claims.push(NameClaim {
+                        node_id: nid,
+                        base_name: label,
+                        is_ca_pinned: false,
+                        first_issued_at: u64::MAX,
+                        source: NameSource::LocalAlias,
+                        ipv6,
+                        ipv4: peer_v4,
+                    });
+                }
+            }
+
+            claims.push(NameClaim {
+                node_id: nid,
+                base_name: fallback_device_name(&nid),
+                is_ca_pinned: false,
+                first_issued_at: u64::MAX,
+                source: NameSource::Fallback,
+                ipv6,
+                ipv4: peer_v4,
+            });
+        }
+
+        let table = std::sync::Arc::new(NameTable::build(claims));
+        self.metrics
+            .set_naming_collisions(table.collision_count() as u64);
+        self.name_table = table;
+    }
+
+    /// Rename this node's local device name, updating `NameTable`, metrics, and
+    /// returning sealed gossip broadcast datagrams for all `Established` peers (#383).
+    pub fn rename_local(
+        &mut self,
+        new_name: &str,
+        now_ms: u64,
+    ) -> Result<(String, Vec<EgressDatagram>), String> {
+        if let Some(m) = self.membership.as_mut() {
+            let (validated, gossip_msg) = m.rename(new_name, now_ms).map_err(|e| e.to_string())?;
+            self.local_device_name = Some(validated.clone());
+            self.rename_count = self.rename_count.saturating_add(1);
+            self.metrics.record_name_rename();
+            self.rebuild_name_table();
+
+            let mut out = Vec::new();
+            let target_bucket = OBF_MTU_BUDGET;
+            for peer_idx in 0..self.peers.len() {
+                let relay = self.peers[peer_idx].relay;
+                let peer_ep = self.peers[peer_idx].endpoint;
+                let bytes = {
+                    let Some(est) = self.peers[peer_idx].state.as_established_mut() else {
+                        continue;
+                    };
+                    match gossip::seal_gossip_reply(est, &gossip_msg, target_bucket) {
+                        Some(b) => b,
+                        None => continue,
+                    }
+                };
+                if relay {
+                    if let Some(mut d) = self.relay_wrap(peer_idx, bytes) {
+                        d.df_clear = true;
+                        out.push(d);
+                    }
+                } else if let Some(dst) = peer_ep {
+                    out.push(EgressDatagram {
+                        fate: 0,
+                        dst,
+                        bytes,
+                        df_clear: true,
+                    });
+                }
+            }
+            self.metrics
+                .update_shard_peer_stats(self.shard_id, self.list_peers());
+            Ok((validated, out))
+        } else {
+            let validated =
+                validate_label(new_name).map_err(|e| format!("invalid device name: {e}"))?;
+            if let Some(last) = self.last_static_rename_ms {
+                let elapsed = now_ms.saturating_sub(last);
+                if elapsed < crate::membership::RENAME_COOLDOWN_MS {
+                    return Err(crate::membership::RenameError::RateLimited {
+                        retry_after_ms: crate::membership::RENAME_COOLDOWN_MS - elapsed,
+                    }
+                    .to_string());
+                }
+            }
+            self.local_device_name = Some(validated.clone());
+            self.last_static_rename_ms = Some(now_ms);
+            self.rename_count = self.rename_count.saturating_add(1);
+            self.metrics.record_name_rename();
+            self.rebuild_name_table();
+            self.metrics.update_peer_stats(self.list_peers());
+            Ok((validated, Vec::new()))
+        }
     }
 
     /// Evaluates if the current membership certificate is due for renewal (>= 70% of TTL elapsed).
@@ -2438,9 +2725,13 @@ impl PeerManager {
         }
         let not_after = cert.not_after;
         let _record = membership.update_own_cert(cert.clone());
+        if let Some(pinned) = cert.device_name() {
+            self.local_device_name = Some(pinned.to_owned());
+        }
         if let Some(path) = &self.cert_path {
             self.cert_renewal.queue_save(path.clone(), cert);
         }
+        self.rebuild_name_table();
         Ok(not_after)
     }
 
@@ -2859,10 +3150,33 @@ impl PeerManager {
             } else {
                 self.ctrl_routes_v6.insert(pk, v6);
             }
+            if let Some(m) = self.membership.as_ref() {
+                if let Some(cert) = peer
+                    .cert_hex
+                    .as_deref()
+                    .and_then(|h| crate::ctrl_client::decode_hex(h).ok())
+                    .and_then(|b| Cert::decode(&b))
+                    .filter(|c| m.verify_cert(c, &pk, now_secs()))
+                {
+                    if let Some(cert_name) = cert.device_name() {
+                        let first_issued = cert.first_issued().unwrap_or(cert.not_before);
+                        let cert_ip4 = cert.node_ipv4().map(|(ip, _)| ip);
+                        self.ctrl_cert_names
+                            .insert(pk, (cert_name.to_owned(), first_issued, cert_ip4));
+                    } else {
+                        self.ctrl_cert_names.remove(&pk);
+                    }
+                } else {
+                    self.ctrl_cert_names.remove(&pk);
+                }
+            } else {
+                self.ctrl_cert_names.remove(&pk);
+            }
         }
 
         self.refresh_allowed_ips();
         self.sync_kernel_routes();
+        self.rebuild_name_table();
         self.metrics
             .update_shard_peer_stats(self.shard_id, self.list_peers());
     }
@@ -2870,6 +3184,7 @@ impl PeerManager {
     fn forget_ctrl_peer(&mut self, pk: &[u8; 32]) {
         self.ctrl_routes_v4.remove(pk);
         self.ctrl_routes_v6.remove(pk);
+        self.ctrl_cert_names.remove(pk);
         self.ctrl_peers.remove(pk);
         let _ = self.remove_peer(pk);
     }
@@ -3348,7 +3663,9 @@ impl PeerManager {
 
     #[cfg(test)]
     pub(crate) fn drain_tick_egress(&mut self) -> Vec<EgressDatagram> {
-        std::mem::take(&mut self.tick_egress)
+        let mut out = std::mem::take(&mut self.tick_egress);
+        out.append(&mut self.pending_control_egress);
+        out
     }
 
     /// Dynamically update the FEC configuration across all established sessions.
@@ -3493,6 +3810,7 @@ impl PeerManager {
             daita_engine: None,
         });
         self.idle_until_ms.push(0);
+        self.rebuild_name_table();
         self.metrics
             .update_shard_peer_stats(self.shard_id, self.list_peers());
         Ok(())
@@ -3541,6 +3859,7 @@ impl PeerManager {
             }
         }
 
+        self.rebuild_name_table();
         self.metrics
             .update_shard_peer_stats(self.shard_id, self.list_peers());
         if self.shard_id == 0 && self.num_shards > 1 {
@@ -3768,6 +4087,30 @@ impl PeerManager {
         self.set_peer_allowed_ips_v6(new_config.peer_allowed_ips_v6.clone());
         self.sync_kernel_routes();
 
+        // 6. Update naming metadata (`network_name`, `dns_suffix`, `device_name`).
+        let new_network_name = new_config
+            .network_name
+            .clone()
+            .unwrap_or_else(|| crate::config::DEFAULT_NETWORK_NAME.to_string());
+        if self.network_name != new_network_name {
+            self.network_name = new_network_name;
+        }
+        self.dns_suffix = new_config.dns_suffix.clone();
+        if let Some(ref new_name) = new_config.device_name {
+            if self.local_device_name.as_deref() != Some(new_name.as_str()) {
+                let now_ms = self
+                    .last_tick_ms
+                    .max(self.start_time.elapsed().as_millis() as u64);
+                match self.rename_local(new_name, now_ms) {
+                    Ok((_, dgs)) => self.enqueue_tick_egress(dgs),
+                    Err(e) => {
+                        eprintln!("reload_config: failed to apply device_name '{new_name}': {e}");
+                    }
+                }
+            }
+        }
+
+        self.rebuild_name_table();
         self.metrics
             .update_shard_peer_stats(self.shard_id, self.list_peers());
 
@@ -3905,6 +4248,7 @@ impl PeerManager {
                         .map(|(a, prefix)| format!("{a}/{prefix}")),
                 );
 
+                let resolved_name = self.name_table.by_node(&p.node);
                 PeerStats {
                     public_key: p.pubkey,
                     alias: p.alias.clone(),
@@ -3922,6 +4266,9 @@ impl PeerManager {
                     fec_ratio_pct,
                     cert_status,
                     allowed_ips,
+                    name: resolved_name.map(|r| r.name.clone()),
+                    name_source: resolved_name.map(|r| r.source.as_str().to_string()),
+                    name_collision: resolved_name.is_some_and(|r| r.name_collision),
                 }
             })
             .collect()
@@ -5048,6 +5395,7 @@ impl PeerManager {
                 };
                 self.peers[i].state = new_state;
             }
+            self.tick_egress.append(&mut self.pending_control_egress);
             return if self.tick_egress.is_empty() {
                 None
             } else {
@@ -5472,6 +5820,14 @@ impl PeerManager {
             for i in stale {
                 self.revoke_session(i, now_ms);
             }
+            if self
+                .membership
+                .as_mut()
+                .expect("checked is_some above")
+                .sweep_expired(now_s)
+            {
+                self.rebuild_name_table();
+            }
         }
 
         // ── threshold CA certificate auto-renewal (70% TTL), off-thread ───────
@@ -5501,6 +5857,10 @@ impl PeerManager {
                     let _ = req.responder.send(resp);
                 }
             }
+        }
+
+        if !self.pending_control_egress.is_empty() {
+            self.tick_egress.append(&mut self.pending_control_egress);
         }
 
         if self.tick_egress.is_empty() {

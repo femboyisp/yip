@@ -204,6 +204,9 @@ fn test_all_existing_control_response_variants_round_trip() {
                 reason: "why".into(),
             }],
             route_warnings: vec!["careful".into()],
+            device_name: Some("laptop".to_string()),
+            network_name: Some("yip".to_string()),
+            dns_suffix: Some("internal".to_string()),
         },
         ControlResponse::ListPeers {
             ok: true,
@@ -224,6 +227,9 @@ fn test_all_existing_control_response_variants_round_trip() {
                 fec_ratio_pct: 12,
                 cert_status: "CA valid".to_string(),
                 allowed_ips: vec!["10.42.0.3/32".to_string()],
+                name: Some("peer-3".to_string()),
+                name_source: Some("local_alias".to_string()),
+                name_collision: false,
             }],
         },
         ControlResponse::CertStatus {
@@ -666,6 +672,9 @@ fn test_peer_state_and_peer_stats_serde() {
         fec_ratio_pct: 10,
         cert_status: "CA valid".to_string(),
         allowed_ips: Vec::new(),
+        name: None,
+        name_source: None,
+        name_collision: false,
     };
 
     let json = serde_json::to_string(&stats).unwrap();

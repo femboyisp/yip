@@ -123,6 +123,7 @@ pub const COMMAND_NAMES: &[&str] = &[
     "create_ticket",
     "reload",
     "get_config",
+    "rename",
 ];
 
 /// Inbound control commands received over the UNIX socket.
@@ -263,6 +264,9 @@ pub enum ControlCmd {
     },
     #[serde(rename = "get_config")]
     GetConfig,
+    /// Rename this node's local device name (admin tier, #383).
+    #[serde(rename = "rename")]
+    Rename { name: String },
 }
 
 /// How much power a control command needs, lowest first. A peer granted a
@@ -322,7 +326,8 @@ impl ControlCmd {
             | Self::TriggerRekey { .. }
             | Self::SetXdpMode { .. }
             | Self::CreateTicket { .. }
-            | Self::Reload { .. } => ControlTier::Admin,
+            | Self::Reload { .. }
+            | Self::Rename { .. } => ControlTier::Admin,
         }
     }
 
@@ -468,10 +473,19 @@ pub enum ControlResponse {
         /// tunnel (#573), or a prefix the host already has a route for.
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         routes_not_installed: Vec<RouteNotInstalled>,
-        /// What to know about the routes that are installed, e.g. that all
-        /// peers' together may make a full tunnel (#573).
+        /// What to know about routes on the tunnel device that yipd did not
+        /// install, e.g. a default route an older version left (#573).
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         route_warnings: Vec<String>,
+        /// Resolved local device name (#383).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        device_name: Option<String>,
+        /// Configured mesh network name (#383).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        network_name: Option<String>,
+        /// Configured DNS suffix (#383).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        dns_suffix: Option<String>,
     },
     ListPeers {
         ok: bool,
@@ -1413,7 +1427,7 @@ mod tests {
             }
         }
         assert!(serde_json::from_str::<ControlCmd>(r#"{"cmd":"no_such"}"#).is_err());
-        assert_eq!(COMMAND_NAMES.len(), 28);
+        assert_eq!(COMMAND_NAMES.len(), 29);
         for cmd in [
             ControlCmd::Status,
             ControlCmd::ListPeers,
@@ -1467,6 +1481,7 @@ mod tests {
             r#"{"cmd":"set_xdp_mode","mode":"off"}"#,
             r#"{"cmd":"create_ticket"}"#,
             r#"{"cmd":"reload"}"#,
+            r#"{"cmd":"rename","name":"laptop"}"#,
         ] {
             assert_eq!(tier(json), ControlTier::Admin, "{json}");
         }
