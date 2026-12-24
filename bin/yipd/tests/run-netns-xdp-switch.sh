@@ -35,11 +35,18 @@
 # percent of one core meanwhile (CPU time of the whole process, from
 # /proc/<pid>/stat), not spin a shard on frames the ring cannot send; once
 # the link is back, pings must cross the tunnel again within 10 s and A's
-# AF_XDP tx count must rise. While a0 has no carrier (b0 down) the kernel
-# drops each frame A's copy-mode TX ring hands it (the kick answers EBUSY):
-# A's yip_udp_send_dropped_total (`yipctl metrics`) must rise meanwhile, and
-# its AF_XDP tx_packets must not. (With a0 itself down the kick fails with
-# ENETDOWN instead, which stalls the ring; that case checks CPU only.)
+# AF_XDP tx count must rise. b0 goes down twice:
+#   - with B's neighbour entry in A pinned (permanent), so yipd keeps its
+#     next hop and its copy-mode TX ring keeps handing frames to a0, which
+#     refuses each (no carrier; the kick answers EBUSY): A's
+#     yip_udp_send_dropped_total (`yipctl metrics`) must rise meanwhile, and
+#     its AF_XDP tx_packets must not;
+#   - unpinned: the kernel evicts the entry at carrier loss
+#     (arp_evict_nocarrier), yipd has no next hop and sends on the kernel
+#     socket (tx_kernel_fallbacks must rise, tx_packets must not), and the
+#     ring carries traffic again once b0 is up.
+# With a0 itself down the kick fails with ENETDOWN instead, which stalls the
+# ring; that case checks CPU only.
 #
 # Last (link gone): a0 is deleted under a running A; within 2 s status must
 # show no program attached, with a reason (inactive_reason), and A must keep
@@ -125,6 +132,15 @@ status() {
     ip netns exec $NS_A "$TMP/yipctl" xdp status -c "$TMP/a.sock" --json 2>/dev/null \
         | python3 -c 'import json,sys
 v=json.load(sys.stdin).get(sys.argv[1])
+print("" if v is None else v)' "$1" 2>/dev/null || true
+}
+
+# status_path <field>: a field of the `path` counters in A's
+# `yipctl xdp status --json` (empty if none).
+status_path() {
+    ip netns exec $NS_A "$TMP/yipctl" xdp status -c "$TMP/a.sock" --json 2>/dev/null \
+        | python3 -c 'import json,sys
+v=json.load(sys.stdin).get("path", {}).get(sys.argv[1])
 print("" if v is None else v)' "$1" 2>/dev/null || true
 }
 
@@ -491,14 +507,20 @@ cpu_ticks() {
     awk '{ sub(/^.*\) /, ""); print $12 + $13 }' "/proc/$1/stat"
 }
 
-# link_down_once <tag> <netns> <ifname> [drops]: with pings going into the
-# tunnel, set <ifname> down for 5 s, measure A's CPU meanwhile, set it up
-# again and require the tunnel and the AF_XDP TX ring to carry traffic
-# again. With "drops" (no carrier): the frames the device dropped meanwhile
-# count as failed sends, not under tx_packets.
+# link_down_once <tag> <netns> <ifname> [pinned|unpinned]: with pings going
+# into the tunnel, set <ifname> down for 5 s, measure A's CPU meanwhile, set
+# it up again and require the tunnel and the AF_XDP TX ring to carry traffic
+# again. "pinned" (b0 down, B's neighbour entry in A permanent): the frames
+# a0 refused meanwhile count as failed sends, not under tx_packets.
+# "unpinned" (b0 down): the datagrams go on the kernel socket once the
+# entry is evicted, not under tx_packets.
 link_down_once() {
-    local tag="$1" ns="$2" dev="$3" want_drops="${4:-}" hz t0 t1 c0 c1 pct ok=0 tx0 tx1 d0 d1
+    local tag="$1" ns="$2" dev="$3" check="${4:-}" hz t0 t1 c0 c1 pct ok=0 tx0 tx1 d0 d1 k0 k1 mac
     hz="$(getconf CLK_TCK)"
+    if [ "$check" = pinned ]; then
+        mac="$(ip netns exec $NS_B cat /sys/class/net/b0/address)"
+        ip -n $NS_A neigh replace 10.51.0.2 lladdr "$mac" dev a0 nud permanent
+    fi
     ip netns exec $NS_A ping -i 0.05 -W 1 10.52.0.2 >/dev/null 2>&1 &
     PID_P=$!
     sleep 0.5
@@ -510,16 +532,29 @@ link_down_once() {
     t0="$(date +%s.%N)"
     tx0="$(status tx_packets)"
     d0="$(send_drops)"
+    k0="$(status_path tx_kernel_fallbacks)"
     sleep 5
     c1="$(cpu_ticks "$PID_A")"
     t1="$(date +%s.%N)"
     tx1="$(status tx_packets)"
     d1="$(send_drops)"
-    if [ -n "$want_drops" ]; then
-        if [ -n "$d0" ] && [ -n "$d1" ] && [ "$d1" -gt "$d0" ]; then
-            echo "[PASS] $tag: frames the device dropped count as failed sends (+$((d1 - d0)))"
+    k1="$(status_path tx_kernel_fallbacks)"
+    if [ "$check" = unpinned ]; then
+        if ip -n $NS_A neigh show 10.51.0.2 dev a0 | grep -qE 'REACHABLE|STALE|DELAY|PROBE|PERMANENT'; then
+            echo "[INFO] $tag: the neighbour entry outlived the carrier (arp_evict_nocarrier off?): $(ip -n $NS_A neigh show 10.51.0.2 dev a0)"
+        elif [ -n "$k0" ] && [ -n "$k1" ] && [ "$k1" -gt "$k0" ]; then
+            echo "[PASS] $tag: with no neighbour the datagrams go on the kernel socket (+$((k1 - k0)))"
         else
-            fail "$tag: yip_udp_send_dropped_total did not rise while $dev was down (${d0:-?} -> ${d1:-?})"
+            fail "$tag: tx_kernel_fallbacks did not rise while $dev was down (${k0:-?} -> ${k1:-?})"
+        fi
+    fi
+    if [ -n "$check" ]; then
+        if [ "$check" = pinned ]; then
+            if [ -n "$d0" ] && [ -n "$d1" ] && [ "$d1" -gt "$d0" ]; then
+                echo "[PASS] $tag: frames a0 refused count as failed sends (+$((d1 - d0)))"
+            else
+                fail "$tag: yip_udp_send_dropped_total did not rise while $dev was down (${d0:-?} -> ${d1:-?})"
+            fi
         fi
         if [ -n "$tx0" ] && [ -n "$tx1" ] && [ "$tx1" -eq "$tx0" ]; then
             echo "[PASS] $tag: tx_packets stayed at $tx1 while nothing could be sent"
@@ -535,6 +570,9 @@ link_down_once() {
         fail "$tag: A used ${pct}% of one core while $dev was down (limit ${LINK_DOWN_CPU_PCT}%)"
     fi
     ip -n "$ns" link set "$dev" up
+    if [ "$check" = pinned ]; then
+        ip -n $NS_A neigh del 10.51.0.2 dev a0 2>/dev/null || true
+    fi
     kill "$PID_P" 2>/dev/null || true
     wait "$PID_P" 2>/dev/null || true
     PID_P=""
@@ -580,7 +618,8 @@ run_link_down_case() {
         check_mode "$tag start" generic xdpgeneric
     fi
     link_down_once "$tag, a0 down" $NS_A a0
-    link_down_once "$tag, carrier off (b0 down)" $NS_B b0 drops
+    link_down_once "$tag, carrier off (b0 down), neighbour pinned" $NS_B b0 pinned
+    link_down_once "$tag, carrier off (b0 down), neighbour not pinned" $NS_B b0 unpinned
     if [ "$FAILED" -ne 0 ]; then
         echo "--- yipd-a log"; cat "$TMP/a.log"
     fi

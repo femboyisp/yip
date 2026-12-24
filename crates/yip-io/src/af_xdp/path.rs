@@ -1107,9 +1107,11 @@ impl XskQueue {
         match self.tx_age.verdict(now) {
             TxProgress::Fine => false,
             TxProgress::Nudge => {
-                // Its result is the next check's business: a hard error
-                // shows up on the next kick.
-                let _ = (self.kick)(self.sock.fd());
+                // A hard error is the next check's business: it shows up on
+                // the next kick. A frame the device dropped is noted now.
+                if let Err(e) = (self.kick)(self.sock.fd()) {
+                    self.note_kick(&e);
+                }
                 self.reap_completions(done);
                 false
             }
@@ -1174,12 +1176,15 @@ impl XskQueue {
     /// it, so it is the newest completion ([`Self::newest_completed_frame`]).
     /// The TX consumer index cannot say which frame it was: the kernel does
     /// not publish it on that path (5.15 to 6.16 never there; 6.17 and later
-    /// only when the same kick sent an earlier frame). Exact on 6.17 and
-    /// later; before 6.17 the kernel wrote completion addresses when it took
-    /// a frame, so with earlier frames still in flight (a real driver, not a
-    /// link without carrier) the newest published one is one of those and
-    /// the bytes left out are that frame's: the count stays right, the bytes
-    /// are approximate. No frame found: the next completion stands in.
+    /// only when the same kick sent an earlier frame). On 6.17 and later the
+    /// newest completion is the refused frame unless another one lands in
+    /// between; before 6.17 the kernel wrote completion addresses when it
+    /// took a frame, so with earlier frames still in flight (a real driver,
+    /// not a link without carrier) the newest published one can be one of
+    /// those, and the bytes left out are that frame's. No frame found: the
+    /// next completion stands in. A frame the kernel sends and drops from
+    /// inside `epoll` (copy mode with need-wakeup) is not seen here at all,
+    /// so these counts are a best view, not exact.
     fn note_kick(&mut self, e: &io::Error) {
         if !kick_dropped_frame(e, self.zero_copy) {
             return;
@@ -3322,10 +3327,10 @@ mod tests {
     /// took the frame, so with the first frame still in flight the refused
     /// second one publishes the first one's address. One frame is still
     /// left out of `tx_packets`; the bytes left out are the first one's
-    /// (approximate, as documented on `note_kick`).
+    /// (as documented on `note_kick`).
     #[test]
     #[cfg_attr(miri, ignore = "sockets, memfd and mmap of an fd")]
-    fn before_6_17_the_count_is_exact_and_the_bytes_approximate() {
+    fn before_6_17_one_frame_is_left_out_and_its_bytes_may_be_another_s() {
         let (mut r, a1, a2) = two_frames_on_the_ring();
         r.k[0].comp.produce(&[a1]);
         r.path.queues[0].note_kick(&ebusy());
@@ -3698,6 +3703,76 @@ mod tests {
     /// A kick that must not happen.
     fn kick_unreachable(_: RawFd) -> io::Result<()> {
         panic!("kicked a stalled ring")
+    }
+
+    thread_local! {
+        /// The fake kernel [`kick_drops_one`] works on, and how many frames
+        /// it has taken off its TX ring so far.
+        static DROPPING: std::cell::Cell<(*const Kernel, u32)> =
+            const { std::cell::Cell::new((std::ptr::null(), 0)) };
+    }
+
+    /// Point [`kick_drops_one`] at `k`, with nothing taken yet.
+    fn drop_on_kick(k: &Kernel) {
+        DROPPING.with(|d| d.set((std::ptr::from_ref(k), 0)));
+    }
+
+    /// A kick as copy mode answers it at a link without carrier, on 5.15 to
+    /// 6.16: the kernel takes the next frame off the TX ring without
+    /// publishing the consumer index, the device refuses it, the kernel
+    /// completes it all the same, and the kick answers `EBUSY`. With no
+    /// frame left it sends nothing and succeeds.
+    fn kick_drops_one(_: RawFd) -> io::Result<()> {
+        let (k, taken) = DROPPING.with(std::cell::Cell::get);
+        assert!(!k.is_null(), "drop_on_kick first");
+        // SAFETY: set by `drop_on_kick` from a kernel of the rig the test
+        // holds for as long as it kicks.
+        let k = unsafe { &*k };
+        if taken >= k.tx.len() {
+            return Ok(());
+        }
+        let d = k.tx.slot_at(taken);
+        assert_eq!(k.comp.produce(&[d.addr]), 1);
+        DROPPING.with(|c| c.set((std::ptr::from_ref(k), taken + 1)));
+        Err(io::Error::from_raw_os_error(libc::EBUSY))
+    }
+
+    /// The kick itself drops the frame (no test calls `note_kick`): through
+    /// the send path's kicks and through the probe after a stall, each
+    /// dropped frame counts as a failed send and not under `tx_packets` or
+    /// `tx_bytes`.
+    #[test]
+    #[cfg_attr(miri, ignore = "sockets, memfd and mmap of an fd")]
+    fn a_kick_that_drops_its_frame_is_a_failed_send() {
+        let n = sa("127.0.0.1:9");
+        // The send path (`submit_tx`).
+        let mut r = rig(1, cfg(8, 2048));
+        r.set("127.0.0.1", Ok(hop(LOCAL, PEER_MAC)), false);
+        drop_on_kick(&r.k[0]);
+        r.path.queues[0].kick = kick_drops_one;
+        let dropped = crate::send_error::dropped_total();
+        r.send(&[(n, fill(20, 1)), (n, fill(30, 2))], -1).unwrap();
+        r.path.service();
+        assert!(crate::send_error::dropped_total() >= dropped + 2);
+        assert_eq!(ld(&r.c().tx_packets), 0);
+        assert_eq!(ld(&r.c().tx_bytes), 0);
+        assert!(r.path.queues[0].tx_dropped.is_empty());
+        assert_eq!(r.path.queues[0].tx_drop_unmatched, 0);
+        // The probe after a stall (`probe_stall`).
+        let mut r = rig(1, cfg(8, 2048));
+        r.set("127.0.0.1", Ok(hop(LOCAL, PEER_MAC)), false);
+        r.send(&[(n, fill(20, 1))], -1).unwrap();
+        drop_on_kick(&r.k[0]);
+        let q = &mut r.path.queues[0];
+        q.kick = kick_drops_one;
+        q.stalled_until = Some(std::time::Instant::now() - std::time::Duration::from_millis(1));
+        let dropped = crate::send_error::dropped_total();
+        let mut done = Done::default();
+        assert!(q.probe_stall(&mut done).is_ok());
+        assert!(crate::send_error::dropped_total() > dropped);
+        assert_eq!((done.packets, done.bytes), (0, 0));
+        assert!(q.tx_dropped.is_empty());
+        assert!(!q.stalled(), "a dropped frame is no stall");
     }
 
     #[test]
