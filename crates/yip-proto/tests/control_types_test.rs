@@ -411,6 +411,7 @@ fn test_all_existing_control_response_variants_round_trip() {
                 rx_martian: 11,
                 rx_bad_checksum: 12,
             },
+            zero_copy_refused: Some("busy".into()),
         },
         ControlResponse::Metrics {
             ok: true,

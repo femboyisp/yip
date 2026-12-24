@@ -502,6 +502,7 @@ fn full(cmd: &str) -> Option<ControlResponse> {
             rx_bytes: 7,
             tx_bytes: 8,
             path: Default::default(),
+            zero_copy_refused: None,
         },
         "get_config" => ControlResponse::Config {
             ok: true,
@@ -670,10 +671,10 @@ fn bare(cmd: &str) -> Option<ControlResponse> {
             interface: None,
             mode: "auto".into(),
             bound_mode: "generic".into(),
-            attached_mode: "none".into(),
+            attached_mode: "skb".into(),
             zero_copy_supported: false,
             prog_id: None,
-            inactive_reason: Some("AF_XDP setup on a0 failed: no such device".into()),
+            inactive_reason: None,
             queues_count: 1,
             hardware_offload_queues: vec![],
             umem_slabs: 0,
@@ -689,6 +690,9 @@ fn bare(cmd: &str) -> Option<ControlResponse> {
             rx_bytes: 0,
             tx_bytes: 0,
             path: Default::default(),
+            zero_copy_refused: Some(
+                "busy (Device or resource busy (os error 16)), so bound in copy mode".into(),
+            ),
         },
         "get_config" => ControlResponse::Config {
             ok: true,
@@ -704,6 +708,62 @@ fn bare(cmd: &str) -> Option<ControlResponse> {
         },
         _ => ack(),
     })
+}
+
+/// `bare`, with AF_XDP not in use (#564): nothing attached, for a reason,
+/// and so no zero-copy reason either.
+fn xdp_off(cmd: &str) -> Option<ControlResponse> {
+    match bare(cmd)? {
+        ControlResponse::XdpStatus {
+            ok,
+            interface,
+            mode,
+            bound_mode,
+            zero_copy_supported,
+            queues_count,
+            hardware_offload_queues,
+            umem_slabs,
+            umem_chunk_size,
+            umem_total_chunks,
+            umem_free_chunks,
+            fill_ring_drops,
+            rx_ring_drops,
+            tx_ring_drops,
+            completion_ring_drops,
+            rx_packets,
+            tx_packets,
+            rx_bytes,
+            tx_bytes,
+            path,
+            ..
+        } => Some(ControlResponse::XdpStatus {
+            ok,
+            interface,
+            mode,
+            bound_mode,
+            attached_mode: "none".into(),
+            zero_copy_supported,
+            prog_id: None,
+            inactive_reason: Some("AF_XDP setup on a0 failed: no such device".into()),
+            queues_count,
+            hardware_offload_queues,
+            umem_slabs,
+            umem_chunk_size,
+            umem_total_chunks,
+            umem_free_chunks,
+            fill_ring_drops,
+            rx_ring_drops,
+            tx_ring_drops,
+            completion_ring_drops,
+            rx_packets,
+            tx_packets,
+            rx_bytes,
+            tx_bytes,
+            path,
+            zero_copy_refused: None,
+        }),
+        other => Some(other),
+    }
 }
 
 #[test]
@@ -730,6 +790,7 @@ fn every_fixture_reads_back_as_itself() {
         for (which, r) in [
             ("full", full(cmd)),
             ("bare", bare(cmd)),
+            ("xdp_off", xdp_off(cmd)),
             ("not_ok", not_ok(cmd)),
         ] {
             let r = r.unwrap();
@@ -1954,8 +2015,47 @@ fn xdp() {
          \x20 Interface:               none (unbound)\n\
          \x20 Configured Mode:         auto\n\
          \x20 Bound Mode:              generic\n\
+         \x20 Attached BPF Mode:       skb\n\
+         \x20 Zero-Copy:               \x1b[33mnot in use: busy (Device or resource busy (os error 16)), so bound in copy mode\x1b[0m\n\
+         \x20 Queues:                  1 (offloaded queues: none)\n\
+         \n\
+         \x1b[1mUMEM Shared Memory Pool:\x1b[0m\n\
+         \x20 Slabs:                   0\n\
+         \x20 Chunk Size:              0 B\n\
+         \x20 Total Chunks:            0\n\
+         \x20 Free Chunks:             unknown\n\
+         \n\
+         \x1b[1mRing Drop Counters:\x1b[0m\n\
+         \x20 Fill Ring Drops:         0\n\
+         \x20 RX Ring Drops:           0\n\
+         \x20 TX Ring Drops:           0\n\
+         \x20 Completion Ring Drops:   0\n\
+         \x20 RX Invalid Descs:        0\n\
+         \x20 TX Ring Empty (kicks):   0\n\
+         \n\
+         \x1b[1mTraffic Counters:\x1b[0m\n\
+         \x20 RX:                      0 pkts (0 B)\n\
+         \x20 TX:                      0 pkts (0 B)\n\
+         \x20 RX Rejected:             0 malformed, 0 not for this host, 0 martian source, 0 bad UDP checksum (dropped)\n\
+         \x20 TX via Kernel Socket:    0 (ring full 0, frame build failed 0, ring stalled 0)\n\
+         \x20 TX Send Errors:          0\n\
+         \x20 Multi-buffer Frames:     rx 0 tx 0\n",
+            stderr: "",
+        },
+    );
+    check(
+        "xdp-status-off",
+        &["xdp", "status"],
+        xdp_off,
+        Want {
+            requests: &[r#"{"cmd":"get_xdp_status"}"#],
+            success: true,
+            stdout: "\x1b[1;36meBPF XDP & Zero-Copy Packet Telemetry\x1b[0m\n\
+         \x20 Interface:               none (unbound)\n\
+         \x20 Configured Mode:         auto\n\
+         \x20 Bound Mode:              generic\n\
          \x20 Attached BPF Mode:       none (not attached: AF_XDP setup on a0 failed: no such device)\n\
-         \x20 Zero-Copy:               \x1b[33munsupported (using skb copy or fallback)\x1b[0m\n\
+         \x20 Zero-Copy:               \x1b[33mnot in use (nothing attached)\x1b[0m\n\
          \x20 Queues:                  1 (offloaded queues: none)\n\
          \n\
          \x1b[1mUMEM Shared Memory Pool:\x1b[0m\n\

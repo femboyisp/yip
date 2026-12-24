@@ -4110,7 +4110,7 @@ mod tests {
              \x20 Configured Mode:         auto\n\
              \x20 Bound Mode:              generic\n\
              \x20 Attached BPF Mode:       skb\n\
-             \x20 Zero-Copy:               \x1b[33munsupported (using skb copy or fallback)\x1b[0m\n\
+             \x20 Zero-Copy:               \x1b[33mnot in use (copy mode or fallback)\x1b[0m\n\
              \x20 Queues:                  1 (offloaded queues: none)\n\
              \n\
              \x1b[1mUMEM Shared Memory Pool:\x1b[0m\n\
