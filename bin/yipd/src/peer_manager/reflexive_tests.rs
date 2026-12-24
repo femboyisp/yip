@@ -1720,6 +1720,7 @@ fn ctrl_delta(
         remove_peers: remove,
         keepalive: false,
         relays: None,
+        dns: None,
     }
 }
 
@@ -2118,13 +2119,16 @@ fn removing_a_controller_peer_drops_its_routes() {
         // On the worker, as shard 0 checked them.
         pm.ctrl_v4_checked.insert(pk, vec![(net, 24)]);
         pm.refresh_allowed_ips();
-        pm.sync_ctrl_kernel_routes();
+        pm.sync_kernel_routes();
         assert_eq!(pm.route_table_v4.lookup(inside), Some(pk));
-        assert!(pm.ctrl_desired_routes().contains(&Route::v4(net, 24)));
-        assert!(pm
-            .ctrl_desired_routes()
-            .contains(&Route::v6(node_addr(&pk), 128)));
     }
+    // Only shard 0 installs kernel routes.
+    assert!(worker.ctrl_desired_routes().is_empty());
+    assert!(a.pm.ctrl_desired_routes().contains(&Route::v4(net, 24)));
+    assert!(a
+        .pm
+        .ctrl_desired_routes()
+        .contains(&Route::v6(node_addr(&pk), 128)));
 
     let out = cmd(
         &mut a,
@@ -2139,11 +2143,12 @@ fn removing_a_controller_peer_drops_its_routes() {
         assert!(!pm.is_ctrl_peer(&pk));
         assert!(!pm.ctrl_routes_v4.contains_key(&pk));
         assert_eq!(pm.route_table_v4.lookup(inside), None);
-        assert!(!pm.ctrl_desired_routes().contains(&Route::v4(net, 24)));
-        assert!(!pm
-            .ctrl_desired_routes()
-            .contains(&Route::v6(node_addr(&pk), 128)));
     }
+    assert!(!a.pm.ctrl_desired_routes().contains(&Route::v4(net, 24)));
+    assert!(!a
+        .pm
+        .ctrl_desired_routes()
+        .contains(&Route::v6(node_addr(&pk), 128)));
 }
 
 /// A peer the controller took over gets back the alias and PQ key it had
@@ -2282,10 +2287,12 @@ fn only_a_sharded_shard_0_tells_workers_a_peer_is_the_operators() {
         a.pm.peers[i].pq_public_key = Some(vec![3; 32]);
         a.pm.drain_shard_msgs().for_each(drop);
         a.pm.mark_operator_peer(pk);
-        assert!(
+        // Only shard 0 installs kernel routes.
+        assert_eq!(
             a.pm.ctrl_desired_routes()
                 .contains(&crate::ctrl_routes::Route::v6(node_addr(&pk), 128)),
-            "the operator's peer has its /128"
+            shard == 0,
+            "the operator's peer has its /128 on shard 0"
         );
         a.pm.drain_shard_msgs()
             .filter_map(|m| match m {

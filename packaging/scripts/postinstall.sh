@@ -38,4 +38,30 @@ fi
 if [ -d /run/systemd/system ] && command -v systemctl >/dev/null 2>&1; then
     systemctl daemon-reload || true
 fi
+# Nothing is restarted either, on upgrade too: restarting yipd drops its
+# tunnels. Say what is still running the old binaries, and how to restart.
+running=
+# Only a process whose binary was just replaced (its exe is "(deleted)") is
+# still on the old version.
+for p in /proc/[0-9]*; do
+    comm=$(cat "$p/comm" 2>/dev/null) || continue
+    case "$comm" in
+    yipd | yip-rendezvous | yip-ctrl)
+        case "$(readlink "$p/exe" 2>/dev/null)" in
+        *" (deleted)") running="$running $comm(pid ${p#/proc/})" ;;
+        esac
+        ;;
+    esac
+done
+if [ -n "$running" ]; then
+    if [ -d /run/systemd/system ]; then
+        restart="systemctl restart <service>"
+    elif command -v rc-service >/dev/null 2>&1; then
+        restart="rc-service <service> restart"
+    else
+        restart="restart it the way it was started"
+    fi
+    echo "yip: still running the version it was started with:$running."
+    echo "yip: not restarted, since restarting yipd drops its tunnels. When convenient: $restart"
+fi
 exit 0

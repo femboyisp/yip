@@ -1012,6 +1012,37 @@ mod tests {
         t0.elapsed()
     }
 
+    /// A writer whose socket is unusable ends with that error, for a slot sent
+    /// in one go and for one sent in chunks.
+    #[test]
+    fn udp_writer_returns_the_error_of_an_unusable_socket() {
+        let null = std::fs::File::open("/dev/null").unwrap();
+        for n in [1, BATCH_PACKETS + 1] {
+            let (in_tx, in_rx) = ring();
+            let (free_tx, _free_rx) = ring();
+            let wake = Waker::new().unwrap();
+            let stop = Stop::new();
+            let mut b = Batch::new();
+            b.egress.extend((0..n).map(|_| EgressDatagram {
+                fate: 0,
+                dst: "127.0.0.1:9".parse().unwrap(),
+                bytes: vec![0; 8],
+                df_clear: false,
+            }));
+            in_tx.push(b).unwrap();
+            let h = spawn_udp_writer(
+                null.as_raw_fd(),
+                in_rx,
+                free_tx,
+                wake,
+                Waker::new().unwrap(),
+                stop,
+            );
+            let e = join_within(h, Duration::from_secs(2)).unwrap_err();
+            assert_eq!(e.raw_os_error(), Some(libc::ENOTSOCK), "{n}: {e}");
+        }
+    }
+
     #[test]
     fn writers_wake_their_owner_when_they_return_a_slot() {
         // UDP writer: the owner parks on `back` with a 5 s timeout; only the

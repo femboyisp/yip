@@ -63,7 +63,7 @@ for script in "$root"/contrib/openrc/*; do
     sed 's#/usr/local/bin/#/usr/bin/#g' "$script" >"$stage/openrc/$(basename "$script")"
 done
 
-cp "$root/packaging/scripts/postinstall.sh" "$stage/"
+cp "$root/packaging/scripts/postinstall.sh" "$root/packaging/scripts/preremove.sh" "$stage/"
 for packager in deb rpm apk; do
     (cd "$stage" && YIP_VERSION="$version" YIP_ARCH="$arch" \
         "$nfpm" package --config "$root/packaging/nfpm.yaml" --packager "$packager" --target "$out/")
