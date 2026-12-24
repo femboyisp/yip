@@ -3366,6 +3366,33 @@ mod tests {
     /// a written-off chunk): the drop is counted all the same, and the next
     /// completion stands in for it. Zero copy: `EBUSY` only wakes the
     /// driver and drops nothing.
+    /// The list of dropped frames holds at most `tx_pool` (the most chunks
+    /// that can be in flight): a drop past that is counted unmatched, and
+    /// the next completion stands in for it.
+    #[test]
+    #[cfg_attr(miri, ignore = "sockets, memfd and mmap of an fd")]
+    fn the_dropped_frames_list_is_capped_at_the_tx_pool() {
+        let (mut r, a1, _) = two_frames_on_the_ring();
+        let q = &mut r.path.queues[0];
+        // Full, of addresses that are not on the ring.
+        let pool = q.tx_pool;
+        q.tx_dropped = (0..pool as u64).map(|i| u64::MAX - i).collect();
+        r.k[0].comp.produce(&[a1]);
+        let q = &mut r.path.queues[0];
+        assert_eq!(q.newest_completed_frame(), Some(a1));
+        q.note_kick(&ebusy());
+        assert_eq!(q.tx_dropped.len(), pool, "no room for one more");
+        assert!(!q.tx_dropped.contains(&a1));
+        assert_eq!(q.tx_drop_unmatched, 1);
+        // One short of full: it goes on the list.
+        q.tx_dropped.pop();
+        q.tx_drop_unmatched = 0;
+        q.note_kick(&ebusy());
+        assert_eq!(q.tx_dropped.len(), pool);
+        assert!(q.tx_dropped.contains(&a1));
+        assert_eq!(q.tx_drop_unmatched, 0);
+    }
+
     #[test]
     #[cfg_attr(miri, ignore = "sockets, memfd and mmap of an fd")]
     fn a_drop_without_its_completion_leaves_out_the_next_one() {

@@ -6838,7 +6838,7 @@ mod tests {
             path: Default::default(),
             zero_copy_refused: None,
         };
-        let shown = |resp: ControlResponse| {
+        let line = |resp: ControlResponse, label: &str| {
             let mut q = |cmd: ControlCmd| {
                 assert!(matches!(cmd, ControlCmd::GetXdpStatus));
                 Ok(resp.clone())
@@ -6847,17 +6847,43 @@ mod tests {
             xdp_status(&mut q, false, &mut out).expect("human xdp_status");
             let text = String::from_utf8(out).unwrap();
             text.lines()
-                .find(|l| l.contains("Zero-Copy:"))
-                .expect("a Zero-Copy line")
+                .find(|l| l.contains(label))
+                .unwrap_or_else(|| panic!("no {label} line in {text}"))
                 .to_string()
         };
-        let off = shown(status("none", Some("a mode change is running")));
+        let off = line(
+            status("none", Some("a mode change is running")),
+            "Zero-Copy:",
+        );
         assert!(off.contains("not in use (nothing attached)"), "{off}");
-        let on = shown(status("skb", None));
+        let on = line(status("skb", None), "Zero-Copy:");
         assert!(
             on.contains("supported (hardware zero-copy enabled)"),
             "{on}"
         );
+
+        // Free chunks: a share of the UMEM when its size is known, the bare
+        // count when it is 0 (no division by it), `unknown` when not
+        // reported yet.
+        let with_free = |total: usize, free: Option<usize>| {
+            let mut r = status("skb", None);
+            if let ControlResponse::XdpStatus {
+                umem_total_chunks,
+                umem_free_chunks,
+                ..
+            } = &mut r
+            {
+                *umem_total_chunks = total;
+                *umem_free_chunks = free;
+            }
+            line(r, "Free Chunks:")
+        };
+        let share = with_free(400, Some(300));
+        assert!(share.ends_with("300 (75.0% available)"), "{share}");
+        let bare = with_free(0, Some(5));
+        assert!(bare.ends_with(" 5"), "{bare}");
+        let unknown = with_free(400, None);
+        assert!(unknown.ends_with(" unknown"), "{unknown}");
     }
 
     #[test]
