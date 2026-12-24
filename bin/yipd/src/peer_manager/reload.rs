@@ -73,9 +73,10 @@ fn effective_ipv4(c: &Config) -> Option<(std::net::Ipv4Addr, u8)> {
 /// they matter: what widens what the node accepts first.
 ///
 /// `local_private`, `local_public`, `device`, the listen port, the
-/// `control_*` roles, and (with membership) `cert` and
+/// `control_*` roles, and (with membership) the `cert=` path and
 /// `threshold_ca_server` are not here: `reload_config` refuses a file
-/// that changes them.
+/// that changes them. The certificate's contents are compared with the
+/// one `running` holds.
 pub(super) fn not_applied(running: &Config, new: &Config) -> Vec<&'static str> {
     let Config {
         // Refused by `reload_config` when changed.
@@ -98,9 +99,9 @@ pub(super) fn not_applied(running: &Config, new: &Config) -> Vec<&'static str> {
         cert_override: _,
         config_path: _,
         cli_overrides: _,
-        // Renewal rewrites the certificate file; `cert_path` is what names
-        // it, and its address is compared through `effective_ipv4`.
-        cert: _,
+        // Compared with the certificate the node runs with, which
+        // `reload_config` puts in `running` (a renewal replaces it).
+        cert,
         // Spent at the first enrolment; a saved enrolment ignores it.
         control_ticket: _,
         // Bound at start.
@@ -108,6 +109,9 @@ pub(super) fn not_applied(running: &Config, new: &Config) -> Vec<&'static str> {
         listen_port_auto,
         advertise,
         device_kind,
+        device_name,
+        network_name,
+        dns_suffix,
         rendezvous,
         rendezvous_secondary,
         ca_public,
@@ -118,9 +122,12 @@ pub(super) fn not_applied(running: &Config, new: &Config) -> Vec<&'static str> {
         obf_psk,
         transport,
         tls_sni,
-        shards,
+        // Derived from the peers when left on auto: compared as set.
+        shards: _,
+        crypto_workers: _,
+        shards_set,
+        crypto_workers_set,
         shard_cpu_offset,
-        crypto_workers,
         pipeline,
         pipeline_workers,
         control_socket,
@@ -172,6 +179,7 @@ pub(super) fn not_applied(running: &Config, new: &Config) -> Vec<&'static str> {
     flag(*ca_public != r.ca_public, "ca_public");
     flag(*roots != r.roots, "roots");
     flag(*network_id != r.network_id, "network_id");
+    flag(*cert != r.cert, "cert");
     for p in peers {
         let PeerConfig {
             public_key,
@@ -206,9 +214,12 @@ pub(super) fn not_applied(running: &Config, new: &Config) -> Vec<&'static str> {
     // The transport and the event loop.
     flag(*transport != r.transport, "transport");
     flag(*tls_sni != r.tls_sni, "tls_sni");
-    flag(*shards != r.shards, "shards");
+    flag(*shards_set != r.shards_set, "shards");
     flag(*shard_cpu_offset != r.shard_cpu_offset, "shard_cpu_offset");
-    flag(*crypto_workers != r.crypto_workers, "crypto_workers");
+    flag(
+        *crypto_workers_set != r.crypto_workers_set,
+        "crypto_workers",
+    );
     flag(*pipeline != r.pipeline, "pipeline");
     flag(*pipeline_workers != r.pipeline_workers, "pipeline_workers");
     flag(*driver != r.driver, "driver");
@@ -240,6 +251,9 @@ pub(super) fn not_applied(running: &Config, new: &Config) -> Vec<&'static str> {
         "advertise_routes",
     );
     flag(*device_kind != r.device_kind, "device_kind");
+    flag(*device_name != r.device_name, "device_name");
+    flag(*network_name != r.network_name, "network_name");
+    flag(*dns_suffix != r.dns_suffix, "dns_suffix");
     flag(
         *threshold_ca_server != r.threshold_ca_server,
         "threshold_ca_server",

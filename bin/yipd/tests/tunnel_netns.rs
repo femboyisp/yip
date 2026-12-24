@@ -1139,7 +1139,7 @@ fn sighup_reload_scenario(name: &str, shards: usize) {
         )));
         if shards > 1 {
             assert!(
-                sighup_wait(|| logged("yipd: shard 1: configuration reloaded")),
+                sighup_wait(|| logged("yipd: shard 1: followed the reload")),
                 "the worker shard applied it too"
             );
         }
@@ -1164,6 +1164,8 @@ fn sighup_reload_scenario(name: &str, shards: usize) {
         assert!(sighup_wait(
             || logged("partly reloaded") && logged("NOT applied (restart required): rendezvous")
         ));
+        // A worker never claims a complete reload: shard 0 reports.
+        assert!(!logged("yipd: shard 1: configuration"));
         assert!(child.try_wait().unwrap().is_none(), "yipd still runs");
         assert_eq!(child.id(), pid);
     }));

@@ -696,10 +696,13 @@ fn an_outsider_gets_eacces_and_then_forbidden() {
 }
 
 /// Run as root (`sudo`, CI's netns job): `yipctl` refuses a control socket
-/// served by a user that is neither root nor itself, and says which (#567).
+/// served by a user that is neither root nor itself, and says which, unless
+/// `--server-user` names that user (#567).
 #[test]
 #[ignore = "needs root: run with --ignored under sudo"]
 fn yipctl_refuses_a_socket_another_user_serves() {
+    use yip_proto::control::{ControlCmd, ControlResponse};
+    use yipd::control::client_query_as;
     let uid = std::fs::metadata("/proc/self").expect("self").uid();
     assert_eq!(uid, 0, "run this test as root");
     let dir = std::env::temp_dir().join(format!("yipd-foreign-sock-{}", std::process::id()));
@@ -707,27 +710,59 @@ fn yipctl_refuses_a_socket_another_user_serves() {
     std::fs::create_dir_all(&dir).unwrap();
     std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o777)).unwrap();
     let sock = dir.join("ctl.sock");
-    // nobody serves it, open to all, and answers like a daemon would.
+    // nobody serves it, open to all, and answers every connection like a
+    // daemon would.
     let mut server = std::process::Command::new("python3")
         .args([
             "-c",
-            "import os,socket,sys,time\n\
-             os.setgroups([]); os.setgid(65534); os.setuid(65534)\n\
-             s=socket.socket(socket.AF_UNIX); s.bind(sys.argv[1]); os.chmod(sys.argv[1],0o666)\n\
-             s.listen(1); c,_=s.accept(); c.sendall(b'{\"ok\":true}\\n'); time.sleep(2)",
+            concat!(
+                "import os,socket,sys\n",
+                "os.setgroups([]); os.setgid(65534); os.setuid(65534)\n",
+                "s=socket.socket(socket.AF_UNIX); s.bind(sys.argv[1]); os.chmod(sys.argv[1],0o666)\n",
+                "s.listen(8)\n",
+                "while True:\n",
+                "  c,_=s.accept()\n",
+                "  try:\n",
+                "    c.recv(65536); c.sendall(b'{\"ok\":true,\"message\":\"hi\"}\\n')\n",
+                "  except OSError:\n",
+                "    pass\n",
+                "  c.close()\n",
+            ),
         ])
         .arg(&sock)
         .spawn()
         .expect("python3");
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-    while !sock.exists() && std::time::Instant::now() < deadline {
-        std::thread::sleep(std::time::Duration::from_millis(20));
-    }
-    let r = yipd::control::client_query(&sock, yip_proto::control::ControlCmd::Status);
+    // The file appears at bind, before listen: retry until it connects.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    let ask = |server_user: Option<u32>| loop {
+        let r = client_query_as(&sock, server_user, ControlCmd::Status);
+        match &r {
+            Err(e)
+                if e.starts_with("failed to connect") && std::time::Instant::now() < deadline =>
+            {
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+            _ => break r,
+        }
+    };
+    let refused = ask(None);
+    let other = ask(Some(65533));
+    let named = ask(Some(65534));
     let _ = server.kill();
     let _ = server.wait();
     let _ = std::fs::remove_dir_all(&dir);
-    let err = r.expect_err("a socket nobody serves is refused");
+
+    let err = refused.expect_err("a socket nobody serves is refused");
     assert!(err.contains("refusing the control socket"), "{err}");
     assert!(err.contains("served by uid 65534"), "{err}");
+    assert!(
+        err.contains("--server-user"),
+        "the error names the way out: {err}"
+    );
+    let err = other.expect_err("--server-user trusts only the user it names");
+    assert!(err.contains("served by uid 65534"), "{err}");
+    match named {
+        Ok(ControlResponse::Ack { ok: true, .. }) => {}
+        r => panic!("--server-user 65534 talks to nobody's socket: {r:?}"),
+    }
 }

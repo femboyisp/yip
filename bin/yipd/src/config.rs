@@ -304,6 +304,11 @@ pub struct Config {
     /// Dedicated parallel worker crypto threads (`crypto_workers=N|auto` or `--crypto-workers <N|auto>`).
     /// Defaults to 0 (inline crypto).
     pub crypto_workers: usize,
+    /// `shards=` and `crypto_workers=` as the file or the command line set
+    /// them (`None`: auto). A reload compares these, not the counts auto
+    /// derives from the peers (#567).
+    pub shards_set: Option<usize>,
+    pub crypto_workers_set: Option<usize>,
     /// Threaded data plane (`pipeline=off|on|auto`). Defaults to `auto`.
     pub pipeline: PipelineMode,
     /// Pipeline worker threads (`pipeline_workers=1..64|auto`); auto is
@@ -419,9 +424,11 @@ impl CliOverrides {
         }
         if let Some(shards) = self.shards {
             config.shards = shards;
+            config.shards_set = Some(shards);
         }
         if let Some(workers) = self.crypto_workers {
             config.crypto_workers = workers;
+            config.crypto_workers_set = Some(workers);
         }
         if let Some(driver) = &self.driver {
             config.driver = Some(driver.clone());
@@ -1583,7 +1590,7 @@ impl Config {
                     let validated = validate_label(val).map_err(|e| {
                         io::Error::new(
                             io::ErrorKind::InvalidData,
-                            format!("invalid device_name {val:?}: {e}"),
+                            format!("line {line_no}: invalid device_name {val:?}: {e}"),
                         )
                     })?;
                     device_name = Some(validated);
@@ -1592,13 +1599,14 @@ impl Config {
                     let validated = validate_label(val).map_err(|e| {
                         io::Error::new(
                             io::ErrorKind::InvalidData,
-                            format!("invalid network_name {val:?}: {e}"),
+                            format!("line {line_no}: invalid network_name {val:?}: {e}"),
                         )
                     })?;
                     network_name = Some(validated);
                 }
                 "dns_suffix" => {
-                    let validated = validate_dns_suffix(val)?;
+                    let validated = validate_dns_suffix(val)
+                        .map_err(|e| io::Error::new(e.kind(), format!("line {line_no}: {e}")))?;
                     if RISKY_DNS_SUFFIXES.contains(&validated.as_str()) {
                         notice(format!(
                             "warning: dns_suffix={validated:?} is an unreserved TLD that may \
@@ -2607,6 +2615,8 @@ impl Config {
             shards: resolved_shards,
             shard_cpu_offset,
             crypto_workers: resolved_crypto_workers,
+            shards_set: shards,
+            crypto_workers_set: crypto_workers,
             pipeline,
             pipeline_workers: pipeline_workers.unwrap_or_else(auto_pipeline_workers),
             control_socket,

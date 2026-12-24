@@ -843,6 +843,25 @@ impl ReloadReport {
         }
         summary
     }
+
+    /// The line a worker shard logs after following shard 0's reload.
+    /// Shard 0 reports the keys a restart needs; a worker does not claim
+    /// the reload was complete, and names only what it could not apply
+    /// itself.
+    pub fn follower_summary(&self) -> String {
+        let mut summary = format!(
+            "followed the reload from {} (shard 0 reports what needs a restart): {} peers added, {} peers removed, {} peers updated, {} sessions preserved",
+            self.path.display(),
+            self.added_peers,
+            self.removed_peers,
+            self.updated_peers,
+            self.preserved_peers,
+        );
+        if !self.skipped.is_empty() {
+            summary.push_str(&format!("; NOT applied: {}", self.skipped.join("; ")));
+        }
+        summary
+    }
 }
 
 /// Dynamic DAITA traffic analysis defense runtime metrics.
@@ -3898,6 +3917,11 @@ impl PeerManager {
         // What the file changes that a running node cannot apply is
         // reported, not taken in silence (#567). Shard 0 reports; the other
         // shards follow its reload.
+        // The certificate the node runs with is the membership's, which a
+        // renewal replaces; compare against that, not the one it started on.
+        if let (Some(running), Some(membership)) = (&mut self.running_config, &self.membership) {
+            running.cert = Some(membership.own_cert().clone());
+        }
         let restart_required = match &self.running_config {
             Some(running) if self.shard_id == 0 => reload::not_applied(running, &new_config),
             _ => Vec::new(),

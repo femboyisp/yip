@@ -1806,40 +1806,74 @@ pub fn resolve_control_socket(override_path: Option<&Path>) -> PathBuf {
 }
 
 /// Whether `yipctl`, running as `caller_uid`, talks to a control socket
-/// whose server runs as `server_uid`: only root or the caller (#567).
-pub fn server_is_trusted(server_uid: u32, caller_uid: u32) -> bool {
-    server_uid == 0 || server_uid == caller_uid
+/// whose server runs as `server_uid`: root, the caller, or the user named
+/// with `yipctl --server-user` (#567).
+pub fn server_is_trusted(server_uid: u32, caller_uid: u32, server_user: Option<u32>) -> bool {
+    server_uid == 0 || server_uid == caller_uid || server_user == Some(server_uid)
 }
 
-/// Refuse a control socket served by anyone but root or the caller (#567).
-/// The kernel's `SO_PEERCRED` says who listens, whatever the file's owner
-/// or mode.
-fn check_server(socket_path: &Path, stream: &UnixStream) -> Result<(), String> {
+/// The uid `yipctl --server-user <name|uid>` names: a number is taken as
+/// a uid, anything else is looked up in the user database.
+pub fn resolve_server_user(arg: &str) -> Result<u32, String> {
+    if let Ok(uid) = arg.parse::<u32>() {
+        return Ok(uid);
+    }
+    lookup_user_uid(arg).ok_or_else(|| format!("--server-user: no such user '{arg}'"))
+}
+
+/// Refuse a control socket served by anyone but root, the caller, or the
+/// `--server-user` given (#567). The kernel's `SO_PEERCRED` says who
+/// listens; the socket file's owner and mode are not consulted.
+fn check_server(
+    socket_path: &Path,
+    stream: &UnixStream,
+    me: u32,
+    server_user: Option<u32>,
+) -> Result<(), String> {
     #[cfg(target_os = "linux")]
     {
-        let me = yip_io::get_current_uid();
         let cred = yip_io::get_unix_peer_cred(stream).map_err(|e| {
             format!(
                 "cannot tell who serves the control socket at {} ({e}); not using it",
                 socket_path.display()
             )
         })?;
-        if !server_is_trusted(cred.uid, me) {
+        if !server_is_trusted(cred.uid, me, server_user) {
             return Err(format!(
-                "refusing the control socket at {}: it is served by uid {}, which is neither \
-                 root nor you (uid {me}), so it may not be yipd",
+                "refusing the control socket at {}: it is served by uid {}, which is not root, \
+                 you (uid {me}) or the --server-user given; if yipd runs as its own user, \
+                 pass `yipctl --server-user <name|uid>`",
                 socket_path.display(),
                 cred.uid
             ));
         }
+        Ok(())
     }
+    // Without peer credentials there is no telling who serves the socket,
+    // so yipctl does not use it (#549 adds them for other platforms).
     #[cfg(not(target_os = "linux"))]
-    let _ = (socket_path, stream);
-    Ok(())
+    {
+        let _ = (stream, me, server_user);
+        Err(format!(
+            "refusing the control socket at {}: yipctl cannot check which user serves it on \
+             this platform",
+            socket_path.display()
+        ))
+    }
 }
 
 /// Connect to a running yipd daemon over UNIX domain socket and send a control command.
 pub fn client_query(socket_path: &Path, cmd: ControlCmd) -> Result<ControlResponse, String> {
+    client_query_as(socket_path, None, cmd)
+}
+
+/// [`client_query`], also trusting a server that runs as `server_user`
+/// (`yipctl --server-user`).
+pub fn client_query_as(
+    socket_path: &Path,
+    server_user: Option<u32>,
+    cmd: ControlCmd,
+) -> Result<ControlResponse, String> {
     let stream = UnixStream::connect(socket_path).map_err(|e| {
         format!(
             "failed to connect to yipd control socket at {}: {e} (yipd opens a control \
@@ -1848,7 +1882,7 @@ pub fn client_query(socket_path: &Path, cmd: ControlCmd) -> Result<ControlRespon
             socket_path.display()
         )
     })?;
-    check_server(socket_path, &stream)?;
+    check_server(socket_path, &stream, yip_io::get_current_uid(), server_user)?;
     stream
         .set_read_timeout(Some(std::time::Duration::from_secs(3)))
         .map_err(|e| e.to_string())?;
@@ -5114,12 +5148,50 @@ mod tests {
     }
 
     #[test]
-    fn only_root_or_the_caller_may_serve_yipctl() {
-        assert!(server_is_trusted(0, 1000));
-        assert!(server_is_trusted(1000, 1000));
-        assert!(server_is_trusted(0, 0));
-        assert!(!server_is_trusted(1001, 1000));
-        assert!(!server_is_trusted(65534, 0));
+    fn only_root_the_caller_or_the_server_user_may_serve_yipctl() {
+        assert!(server_is_trusted(0, 1000, None));
+        assert!(server_is_trusted(1000, 1000, None));
+        assert!(server_is_trusted(0, 0, None));
+        assert!(!server_is_trusted(1001, 1000, None));
+        assert!(!server_is_trusted(65534, 0, None));
+        // `--server-user` adds exactly that user.
+        assert!(server_is_trusted(998, 0, Some(998)));
+        assert!(server_is_trusted(998, 1000, Some(998)));
+        assert!(!server_is_trusted(999, 1000, Some(998)));
+        assert!(server_is_trusted(0, 1000, Some(998)));
+    }
+
+    /// The check reads who serves the socket from the kernel and refuses
+    /// anyone but root, the caller and `--server-user` (#567). A socket
+    /// pair is served by this test's own uid; calling as another uid makes
+    /// that a stranger.
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn check_server_refuses_a_server_that_is_not_trusted() {
+        let me = yip_io::get_current_uid();
+        if me == 0 {
+            // Root serves it, and root is always trusted.
+            return;
+        }
+        let (stream, _peer) = UnixStream::pair().unwrap();
+        let path = Path::new("/run/yipd/yip.sock");
+        let err = check_server(path, &stream, me + 1, None).unwrap_err();
+        assert!(
+            err.contains(&format!("served by uid {me}")) && err.contains("--server-user"),
+            "{err}"
+        );
+        assert!(check_server(path, &stream, me + 1, Some(me + 2)).is_err());
+        assert_eq!(check_server(path, &stream, me + 1, Some(me)), Ok(()));
+        assert_eq!(check_server(path, &stream, me, None), Ok(()));
+    }
+
+    #[test]
+    fn server_user_takes_a_uid_or_a_known_name() {
+        assert_eq!(resolve_server_user("998"), Ok(998));
+        assert_eq!(resolve_server_user("root"), Ok(0));
+        let err = resolve_server_user("no-such-user-567").unwrap_err();
+        assert!(err.contains("--server-user"), "{err}");
+        assert!(err.contains("no such user 'no-such-user-567'"), "{err}");
     }
 
     #[test]

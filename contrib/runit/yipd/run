@@ -9,4 +9,10 @@ chmod 0755 /run/yipd
 CONF="${YIPD_CONF:-/etc/yip/yipd.conf}"
 
 # `sv hup yipd` sends SIGHUP, which re-reads the config (see docs/02).
+# The control socket is on: root and yipd's own user control yipd, and
+# members of the yip group read its status. YIPD_CONTROL= turns it off.
+CONTROL="${YIPD_CONTROL-/run/yipd/yip.sock}"
+if [ -n "$CONTROL" ]; then
+    exec /usr/local/bin/yipd "$CONF" --control "$CONTROL"
+fi
 exec /usr/local/bin/yipd "$CONF"

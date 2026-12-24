@@ -158,7 +158,7 @@ sudo chmod 0666 /dev/net/tun
 ```
 
 ##### Step 1.2: Grant Explicit Linux Ambient Capabilities
-If running `yipd` as a non-root dedicated service user (e.g., `yip`), assign capabilities directly to the binary using file capabilities:
+If running `yipd` as a non-root dedicated service user (e.g., `yip`), assign capabilities directly to the binary using file capabilities (then run `yipctl` with `--server-user yip`, see [Control Socket Telemetry](#control-socket-telemetry-yipctl)):
 ```bash
 sudo setcap 'cap_net_admin,cap_net_raw,cap_ipc_lock,cap_bpf+ep' /usr/local/bin/yipd
 ```
@@ -555,7 +555,7 @@ Verify that all four inspection engines (nDPI, tshark, Suricata, Zeek) classify 
 
 ## 3. CLI Diagnostic Command Cheat Sheet
 
-The `yipctl` command-line utility communicates directly with the running `yipd` instance via its local UNIX domain socket (`/run/yipd/yip.sock`, or the path given with `-c`). yipd opens it only when its config sets `control_socket=`; `yipctl` refuses a socket that root or the calling user does not serve.
+The `yipctl` command-line utility communicates directly with the running `yipd` instance via its local UNIX domain socket (`/run/yipd/yip.sock`, or the path given with `-c`). The packaged service files open it (`--control /run/yipd/yip.sock`); a yipd run by hand opens it only when its config sets `control_socket=` or it is given `--control <path>`. `yipctl` checks which user runs the server (`SO_PEERCRED`) and uses the socket only when that is root or the calling user. When yipd runs as its own user (for example `yip`, as in [Step 1.2](#step-12-grant-explicit-linux-ambient-capabilities)), name that user: `yipctl status --server-user yip` (a name or a uid). There is no config or environment default for it, and the socket file's owner does not count.
 
 ### Control Socket Telemetry (`yipctl`)
 

@@ -1918,7 +1918,7 @@ pub fn run_sharded(config: Config, num_shards: usize) -> io::Result<()> {
                                         match manager.reload_config(path.as_deref()) {
                                             Ok(report) => eprintln!(
                                                 "yipd: shard {shard_id}: {}",
-                                                report.summary()
+                                                report.follower_summary()
                                             ),
                                             Err(e) => {
                                                 eprintln!("worker shard reload_config error: {}", e)
@@ -3097,7 +3097,7 @@ mod tests {
              rendezvous=127.0.0.1:51822\n";
         let cfg = crate::config::Config::parse(text).expect("valid config");
         let mut m0 = create_peer_manager(&cfg, &cfg.peers, 0, &resolved(&cfg)).expect("shard 0");
-        let m1 = create_peer_manager(&cfg, &cfg.peers, 1, &resolved(&cfg)).expect("shard 1");
+        let mut m1 = create_peer_manager(&cfg, &cfg.peers, 1, &resolved(&cfg)).expect("shard 1");
         assert!(m0.reloads_on_signal(), "shard 0 takes SIGHUP");
         assert!(!m1.reloads_on_signal(), "a worker does not");
 
@@ -3108,9 +3108,14 @@ mod tests {
         let same = m0.reload_config(Some(conf.to_str().unwrap()));
         std::fs::write(&conf, text.replace("51822", "51829")).unwrap();
         let moved = m0.reload_config(Some(conf.to_str().unwrap()));
+        // A worker follows the same file and leaves the report to shard 0.
+        // The shard thread sets its id after create_peer_manager.
+        m1.set_shard_id(1);
+        let followed = m1.reload_config(Some(conf.to_str().unwrap()));
         let _ = std::fs::remove_dir_all(&dir);
         assert!(same.unwrap().restart_required.is_empty());
         assert!(moved.unwrap().restart_required.contains(&"rendezvous"));
+        assert!(followed.unwrap().restart_required.is_empty());
     }
 
     #[test]

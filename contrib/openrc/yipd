@@ -5,7 +5,12 @@ name="yipd"
 description="yip high-performance obfuscated mesh VPN daemon"
 
 command="/usr/local/bin/yipd"
-command_args="${YIPD_CONF:-/etc/yip/yipd.conf}"
+yipd_conf="${YIPD_CONF:-/etc/yip/yipd.conf}"
+# The control socket is on: root and yipd's own user control yipd, and
+# members of the yip group read its status. YIPD_CONTROL= (in
+# /etc/conf.d/yipd) turns it off.
+yipd_control="${YIPD_CONTROL-/run/yipd/yip.sock}"
+command_args="${yipd_conf}${yipd_control:+ --control ${yipd_control}}"
 supervisor="supervise-daemon"
 capabilities="^cap_net_admin,^cap_net_raw,^cap_bpf,^cap_ipc_lock"
 
@@ -20,8 +25,8 @@ depend() {
 
 start_pre() {
 	checkpath -d -m 0755 /run/yipd
-	if [ ! -f "${command_args}" ]; then
-		eerror "Config file ${command_args} not found!"
+	if [ ! -f "${yipd_conf}" ]; then
+		eerror "Config file ${yipd_conf} not found!"
 		return 1
 	fi
 }

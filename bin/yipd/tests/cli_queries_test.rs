@@ -2670,8 +2670,10 @@ const YIPCTL_HELP: &str = "Usage: yipctl <COMMAND> [OPTIONS]\n\
     \x20 cert      Display certificate status or trigger manual renewal\n\
     \n\
     Options:\n\
-    \x20 -V, --version  Print version\n\
-    \x20 -h, --help     Print help\n";
+    \x20 -c, --control <SOCKET>    yipd's control socket (default /run/yipd/yip.sock)\n\
+    \x20     --server-user <USER>  Also trust a socket this user serves (yipd's own user)\n\
+    \x20 -V, --version             Print version\n\
+    \x20 -h, --help                Print help\n";
 
 const TOP_FRAMES: &str = "\x1b[?25l\x1b[2J\x1b[H\x1b[1;36myipctl top\x1b[0m — \x1b[1myipd\x1b[0m v9.9.9 (Uptime: 1h 2m 5s)\n\
     Device: \x1b[1myip0\x1b[0m  Node: \x1b[36mfd00::1\x1b[0m  Peers: \x1b[1;32m3\x1b[0m  Total Healed: \x1b[1;32m6 pkts\x1b[0m\n\
@@ -2727,8 +2729,10 @@ const HELP: &[(&str, &str)] = &[
          \x20 cert      Display certificate status or trigger manual renewal\n\
          \n\
          Options:\n\
-         \x20 -V, --version  Print version\n\
-         \x20 -h, --help     Print help\n"),
+         \x20 -c, --control <SOCKET>    yipd's control socket (default /run/yipd/yip.sock)\n\
+         \x20     --server-user <USER>  Also trust a socket this user serves (yipd's own user)\n\
+         \x20 -V, --version             Print version\n\
+         \x20 -h, --help                Print help\n"),
     ("config", "Usage: yipctl config [get] [OPTIONS]\n\
          \n\
          Inspect active running daemon configuration.\n\

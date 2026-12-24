@@ -6821,6 +6821,9 @@ fn reload_reports_every_key_it_cannot_apply() {
         ("crypto_workers=3\n", "crypto_workers"),
         ("pipeline=on\n", "pipeline"),
         ("advertise=198.51.100.9:443\n", "advertise"),
+        ("device_name=laptop\n", "device_name"),
+        ("network_name=office\n", "network_name"),
+        ("dns_suffix=home\n", "dns_suffix"),
         ("advertise_routes=10.50.0.0/24\n", "advertise_routes"),
         ("device_kind=tap\n", "device_kind"),
     ];
@@ -9794,4 +9797,236 @@ fn name_table_ipv4_and_local_fallback_boundaries() {
         .unwrap()
         .clone();
     assert_eq!(pinned_entry.name, "pinned");
+}
+
+/// `shards` and `crypto_workers` left on auto follow the peer count, so a
+/// reload that adds a peer does not report them; one that sets them does
+/// (#567).
+#[test]
+fn reload_compares_shards_as_set_not_as_auto_resolves() {
+    let base = "device=yip0\nlisten=0.0.0.0:443\n\
+                local_private=00000000000000000000000000000000000000000000000000000000000000ff\n\
+                local_public=00000000000000000000000000000000000000000000000000000000000000aa\n\
+                crypto_workers=2\n";
+    let peer1 =
+        "[peer]\npublic_key=00000000000000000000000000000000000000000000000000000000000000bb\n";
+    let peer2 =
+        "[peer]\npublic_key=00000000000000000000000000000000000000000000000000000000000000cc\n";
+    let one = crate::config::Config::parse(&format!("{base}{peer1}")).unwrap();
+    let two = crate::config::Config::parse(&format!("{base}{peer1}{peer2}")).unwrap();
+    // Where auto resolves to more than one shard, the counts differ...
+    if std::thread::available_parallelism().map_or(1, |p| p.get()) > 1 {
+        assert_ne!(one.shards, two.shards);
+        assert_ne!(one.crypto_workers, two.crypto_workers);
+    }
+    // ...but nothing the user set changed.
+    assert!(super::reload::not_applied(&one, &two).is_empty());
+    let set = crate::config::Config::parse(&format!("{base}shards=1\n{peer1}{peer2}")).unwrap();
+    assert_eq!(super::reload::not_applied(&one, &set), vec!["shards"]);
+    let workers =
+        crate::config::Config::parse(&format!("{base}{peer1}{peer2}").replace("=2\n", "=3\n"))
+            .unwrap();
+    assert_eq!(
+        super::reload::not_applied(&two, &workers),
+        vec!["crypto_workers"]
+    );
+}
+
+/// A certificate the reload cannot install is reported: an inline one
+/// replaced, new contents behind the same path, or one added to a node
+/// without membership. With membership the file is compared with the
+/// certificate the node runs with, so a renewal it saved is not (#567).
+#[test]
+fn reload_reports_a_certificate_it_does_not_install() {
+    let hex = |b: &[u8]| b.iter().map(|x| format!("{x:02x}")).collect::<String>();
+    let cert_hex = |c: &Cert| {
+        let mut b = Vec::new();
+        c.encode(&mut b);
+        hex(&b)
+    };
+    let ca = SigningKey::from_bytes(&[0x61; 32]);
+    let local = generate_keypair();
+    let own = mk_cert(
+        &ca,
+        local.public,
+        SigningKey::from_bytes(&[0x62; 32])
+            .verifying_key()
+            .to_bytes(),
+    );
+    let other = mk_cert(
+        &ca,
+        local.public,
+        SigningKey::from_bytes(&[0x63; 32])
+            .verifying_key()
+            .to_bytes(),
+    );
+    assert_ne!(own, other);
+
+    // Pure: any change to the certificate's contents, or one added.
+    let base = "device=yip0\nlisten=0.0.0.0:443\n\
+                local_private=00000000000000000000000000000000000000000000000000000000000000ff\n\
+                local_public=00000000000000000000000000000000000000000000000000000000000000aa\n\
+                [peer]\npublic_key=00000000000000000000000000000000000000000000000000000000000000bb\n";
+    let none = crate::config::Config::parse(base).unwrap();
+    let with =
+        |c: &Cert| crate::config::Config::parse(&format!("cert={}\n{base}", cert_hex(c))).unwrap();
+    assert_eq!(super::reload::not_applied(&none, &with(&own)), vec!["cert"]);
+    assert_eq!(
+        super::reload::not_applied(&with(&own), &with(&other)),
+        vec!["cert"]
+    );
+    assert!(super::reload::not_applied(&with(&own), &with(&own)).is_empty());
+
+    // A node whose membership runs on `own`, started from a file that
+    // held `other`: a file holding `own` is what it runs, not a change.
+    let membership = Membership::new(
+        vec![ca.verifying_key().to_bytes()],
+        TEST_NET,
+        own.clone(),
+        [0x62; 32],
+        empty_roots(),
+        vec![],
+    );
+    let mut pm = PeerManager::new(
+        local.private,
+        local.public,
+        &[],
+        TunnelMode::L3Tun,
+        None,
+        Some(membership),
+        false,
+    );
+    let dir = std::env::temp_dir().join(format!("yipd-reload-certdiff-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    #[cfg(unix)]
+    std::fs::set_permissions(&dir, std::os::unix::fs::PermissionsExt::from_mode(0o700)).unwrap();
+    let conf = dir.join("yipd.conf");
+    let port = pm.listen_port;
+    let file = |c: &Cert| {
+        format!(
+            "local_private={}\nlocal_public={}\ncert={}\n\
+             peer_public=0303030303030303030303030303030303030303030303030303030303030303\n\
+             peer_endpoint=127.0.0.1:51820\nlisten=127.0.0.1:{}\ndevice=yip0\n",
+            hex(&local.private),
+            hex(&local.public),
+            cert_hex(c),
+            port
+        )
+    };
+    let started = crate::config::Config::parse(&file(&other)).unwrap();
+    pm.set_running_config(&started);
+    let reload = |pm: &mut PeerManager, text: String| {
+        std::fs::write(&conf, text).unwrap();
+        pm.reload_config(Some(conf.to_str().unwrap()))
+    };
+    let renewed = reload(&mut pm, file(&own)).unwrap();
+    let replaced = reload(&mut pm, file(&other)).unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+    assert!(renewed.restart_required.is_empty(), "{renewed:?}");
+    assert_eq!(replaced.restart_required, vec!["cert"], "{replaced:?}");
+    assert!(replaced.summary().contains("partly reloaded"));
+}
+
+/// A worker shard follows shard 0's reload and never says it was
+/// complete: shard 0 reports what needs a restart (#567).
+#[test]
+fn a_worker_shard_does_not_claim_a_complete_reload() {
+    let report = ReloadReport {
+        path: "/etc/yip/yipd.conf".into(),
+        added_peers: 1,
+        removed_peers: 0,
+        updated_peers: 0,
+        preserved_peers: 2,
+        restart_required: Vec::new(),
+        skipped: Vec::new(),
+    };
+    let line = report.follower_summary();
+    assert!(!line.contains("configuration reloaded"), "{line}");
+    assert!(
+        line.contains("shard 0 reports what needs a restart"),
+        "{line}"
+    );
+    assert!(line.contains("1 peers added"), "{line}");
+    let skipped = ReloadReport {
+        skipped: vec!["peer aa..: alias taken".into()],
+        ..report
+    };
+    assert!(skipped
+        .follower_summary()
+        .contains("NOT applied: peer aa..: alias taken"));
+}
+
+/// Each part of a combined key is reported on its own: the listen address
+/// or its auto port, and each part of the controller state (#567).
+#[test]
+fn reload_reports_each_part_of_a_combined_key() {
+    let base = crate::config::Config::parse(
+        "device=yip0\nlisten=127.0.0.1:443\n\
+         local_private=00000000000000000000000000000000000000000000000000000000000000ff\n\
+         local_public=00000000000000000000000000000000000000000000000000000000000000aa\n\
+         [peer]\npublic_key=00000000000000000000000000000000000000000000000000000000000000bb\n",
+    )
+    .unwrap();
+    let changed = |edit: &dyn Fn(&mut crate::config::Config)| {
+        let mut new = base.clone();
+        edit(&mut new);
+        super::reload::not_applied(&base, &new)
+    };
+    assert_eq!(
+        changed(&|c| c.listen.set_ip("127.0.0.2".parse().unwrap())),
+        vec!["listen"]
+    );
+    assert_eq!(
+        changed(&|c| c.listen_port_auto = !c.listen_port_auto),
+        vec!["listen"]
+    );
+    assert_eq!(
+        changed(&|c| c.control_state = Some("/var/lib/yip/state".into())),
+        vec!["control_state"]
+    );
+    assert_eq!(
+        changed(&|c| c.control_mesh_id = Some("m".into())),
+        vec!["control_state"]
+    );
+    assert_eq!(
+        changed(&|c| c.control_node_id = Some("n".into())),
+        vec!["control_state"]
+    );
+    assert_eq!(
+        changed(&|c| c.control_sign_private = Some([7; 32])),
+        vec!["control_state"]
+    );
+}
+
+/// The summary adds a "NOT applied" part only for what was not applied.
+#[test]
+fn reload_summary_names_only_what_was_skipped() {
+    let report = ReloadReport {
+        path: "/etc/yip/yipd.conf".into(),
+        added_peers: 0,
+        removed_peers: 0,
+        updated_peers: 0,
+        preserved_peers: 0,
+        restart_required: vec!["mtu"],
+        skipped: Vec::new(),
+    };
+    let line = report.summary();
+    assert!(line.contains("partly reloaded"), "{line}");
+    assert!(
+        line.ends_with("; NOT applied (restart required): mtu"),
+        "{line}"
+    );
+    assert!(!line.contains("; NOT applied: "), "{line}");
+    let skipped = ReloadReport {
+        restart_required: Vec::new(),
+        skipped: vec!["alias x taken".into()],
+        ..report.clone()
+    };
+    assert!(skipped.summary().ends_with("; NOT applied: alias x taken"));
+    let clean = ReloadReport {
+        restart_required: Vec::new(),
+        ..report
+    };
+    assert!(clean.summary().starts_with("configuration reloaded from"));
+    assert!(!clean.summary().contains("NOT applied"));
 }

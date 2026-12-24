@@ -39,6 +39,17 @@ in
       '';
     };
 
+    controlSocket = mkOption {
+      type = types.nullOr types.str;
+      default = "/run/yipd/yip.sock";
+      description = ''
+        yipd's control socket, passed as `--control`, which overrides the
+        config's `control_socket=`. Root and yipd's own user control yipd;
+        members of the `yip` group read its status (`yipctl status`, `peers`).
+        `null` opens no control socket; `systemctl reload yipd` works either way.
+      '';
+    };
+
     certFile = mkOption {
       type = types.nullOr types.str;
       default = null;
@@ -112,6 +123,10 @@ in
             ++ lib.optionals (cfg.certFile != null) [
               "--cert"
               cfg.certFile
+            ]
+            ++ lib.optionals (cfg.controlSocket != null) [
+              "--control"
+              cfg.controlSocket
             ]
           );
           # `systemctl reload yipd`: SIGHUP re-reads the config.
