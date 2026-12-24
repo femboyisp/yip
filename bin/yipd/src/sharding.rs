@@ -1043,6 +1043,32 @@ fn handle_dispatch_out(
     }
 }
 
+/// The sockets per shard that `YIP_EGRESS_POOL` asks for, if it is set.
+fn egress_pool_size() -> Option<usize> {
+    std::env::var_os("YIP_EGRESS_POOL")?;
+    let size = std::env::var("YIP_EGRESS_POOL_SIZE").ok();
+    Some(size.and_then(|s| s.parse().ok()).unwrap_or(4))
+}
+
+/// One shard's egress pool. With `obf_psk` there is none: only data may leave
+/// from it, so the source port would tell data from control packets and cover
+/// traffic, which `obf_psk` hides.
+fn bind_egress_pool(
+    listen: std::net::SocketAddr,
+    size: Option<usize>,
+    obf_psk: bool,
+) -> Vec<std::net::UdpSocket> {
+    let Some(size) = size.filter(|_| !obf_psk) else {
+        return Vec::new();
+    };
+    let any = if listen.is_ipv6() {
+        std::net::SocketAddr::from(([0u8; 16], 0))
+    } else {
+        std::net::SocketAddr::from(([0u8; 4], 0))
+    };
+    crate::port::bind_udp_egress_pool(any, size).unwrap_or_default()
+}
+
 /// The socket to send a batch led by `first` from. Only established data uses
 /// the egress pool: the peer answers a handshake at the address it came from,
 /// and nothing reads the pool's sockets.
@@ -1199,6 +1225,9 @@ fn should_forward_to_shard0(
 /// sets up an N x (N - 1) SPSC ring buffer matrix for lock-free cross-shard routing,
 /// partitions configured peers across shards, and spawns `num_shards` core-pinned threads.
 pub fn run_sharded(config: Config, num_shards: usize) -> io::Result<()> {
+    if egress_pool_size().is_some() && config.obf_psk.is_some() {
+        eprintln!("yipd: warning: YIP_EGRESS_POOL is ignored with obf_psk: separate source ports for data would show which datagrams are data");
+    }
     if num_shards == 0 {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
@@ -1419,22 +1448,8 @@ pub fn run_sharded(config: Config, num_shards: usize) -> io::Result<()> {
                 }
                 let vnet_len = tun_dev.vnet_hdr_len().unwrap_or(0);
                 let is_tap = is_tap_device(cfg.device_kind);
-                let egress_pool: Vec<std::net::UdpSocket> = if std::env::var_os("YIP_EGRESS_POOL")
-                    .is_some()
-                {
-                    let egress_bind = if cfg.listen.is_ipv6() {
-                        std::net::SocketAddr::from(([0u8; 16], 0))
-                    } else {
-                        std::net::SocketAddr::from(([0u8; 4], 0))
-                    };
-                    let pool_size = std::env::var("YIP_EGRESS_POOL_SIZE")
-                        .ok()
-                        .and_then(|s| s.parse::<usize>().ok())
-                        .unwrap_or(4);
-                    crate::port::bind_udp_egress_pool(egress_bind, pool_size).unwrap_or_default()
-                } else {
-                    Vec::new()
-                };
+                let egress_pool =
+                    bind_egress_pool(cfg.listen, egress_pool_size(), cfg.obf_psk.is_some());
                 let mut coalescer = yip_io::tun_offload::Coalescer::new(tun_dev.has_uso());
                 let mut coalesced_timer = CoalescedTimer::new();
                 let (min_spin_us, max_spin_us) = if let Some(fixed) =
@@ -2611,6 +2626,33 @@ mod tests {
             )),
             port(&default)
         );
+    }
+
+    /// Obfuscated datagrams all leave from the listen port, whatever their
+    /// first byte happens to be.
+    #[test]
+    fn nothing_obfuscated_leaves_from_the_egress_pool() {
+        let listen = SocketAddr::from(([127, 0, 0, 1], 0));
+        let default = std::net::UdpSocket::bind(listen).unwrap();
+        let pool = bind_egress_pool(listen, Some(2), true);
+        let key = yip_obf::derive_key(&[7; 32]);
+        let mut dg = data("192.0.2.1:51820".parse().unwrap());
+        for _ in 0..8_192 {
+            assert!(yip_obf::obfuscate_into(
+                &key,
+                crate::handshake::PacketType::Data as u8,
+                &[0; 40],
+                0,
+                &mut dg.bytes,
+            ));
+            let chosen = select_egress_socket(&default, &pool, &[], false, &dg);
+            assert_eq!(chosen.as_raw_fd(), default.as_raw_fd());
+        }
+
+        let pool = bind_egress_pool(listen, Some(2), false);
+        assert_eq!(pool.len(), 2);
+        assert!(pool.iter().all(|s| s.local_addr().unwrap().is_ipv4()));
+        assert!(bind_egress_pool(listen, None, false).is_empty());
     }
 
     #[test]

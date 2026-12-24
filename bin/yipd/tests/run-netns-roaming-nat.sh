@@ -21,7 +21,8 @@
 #      kernel sends no replies, and what reaches A counts;
 #   2. B says it moved A to exactly the new public address and port, and to no
 #      other;
-#   3. data used the egress pool if and only if the case turns it on.
+#   3. data used the egress pool if and only if the case turns it on, and never
+#      with obf_psk: the source port would tell data from the rest.
 # Some cases run with obf_psk.
 set -euo pipefail
 
@@ -183,13 +184,15 @@ run_case() { # name new-public-address shards pool(0|1) obf(0|1) receive-only(0|
     [ "$moves" = "peer 0 roamed to $2:20002" ] || fail "B moved A to: ${moves:-nowhere}"
     local pooled
     pooled="$(in_t iptables -t nat -L POSTROUTING -v -n -x | awk '/pool/ {n += $1} END {print n + 0}')"
-    [ "$((pooled > 0))" -eq "$4" ] || fail "$pooled flows left from the egress pool"
+    [ "$((pooled > 0))" -eq "$(($4 && !$5))" ] || fail "$pooled flows left from the egress pool"
+    if [ "$(($4 && $5))" -eq 1 ]; then
+        grep -q "YIP_EGRESS_POOL is ignored with obf_psk" "$TMP/a.log" || fail "A does not say that it ignores the pool"
+    fi
     echo "[PASS] $CASE"
     teardown
 }
 
-# The egress pool exists only with several shards, and hardly any obfuscated
-# datagram goes through it: it takes only what looks like data.
+# The egress pool exists only with several shards.
 run_case "new address and port" "$PUB2" 1 0 0 0
 run_case "new port only" "$PUB1" 1 0 0 0
 run_case "new address and port" "$PUB2" 4 0 0 0
@@ -197,7 +200,7 @@ run_case "new port only" "$PUB1" 4 0 0 0
 run_case "new address and port" "$PUB2" 4 1 0 0
 run_case "new port only" "$PUB1" 4 1 0 0
 run_case "new address and port" "$PUB2" 1 0 1 0
-run_case "new port only" "$PUB1" 4 0 1 0
+run_case "new port only" "$PUB1" 4 1 1 0
 run_case "new address and port" "$PUB2" 1 0 0 1
 run_case "new address and port" "$PUB2" 4 0 1 1
 echo "[PASS] run-netns-roaming-nat"
