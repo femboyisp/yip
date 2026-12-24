@@ -1331,6 +1331,7 @@ mod tests {
             cert,
             endpoints,
             seq,
+            tags: Vec::new(),
             sig: [0u8; 64],
         };
         let body = yip_membership::record::record_signing_body(&r);
@@ -1384,6 +1385,7 @@ mod tests {
             cert,
             endpoints: vec![addr("203.0.113.66:9")],
             seq: 2, // > victim's seq (1)
+            tags: Vec::new(),
             sig: [0u8; 64],
         };
         let body = yip_membership::record::record_signing_body(&r);

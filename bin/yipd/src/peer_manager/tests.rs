@@ -1519,6 +1519,7 @@ fn on_tun_unknown_member_ipv4_resolves_admits_and_handshakes() {
         cert,
         endpoints: vec![peer_ep],
         seq: 1,
+        tags: Vec::new(),
         sig: [0u8; 64],
     };
     rec.sig = record_sign(&record_signing_body(&rec), &sign_key.to_bytes());
@@ -2487,6 +2488,7 @@ fn pm_mesh_two_established_one_expired(
         cert: expired_cert,
         endpoints: vec!["10.0.0.2:2000".parse().unwrap()],
         seq: 1,
+        tags: Vec::new(),
         sig: [0u8; 64],
     };
     let body = record_signing_body(&expired_rec);
@@ -3018,6 +3020,97 @@ fn decoy_burst_emits_multiple_bucket_sized_packets() {
             .expect("decoy packet deobfuscates under session key");
         assert_eq!(ptype, yip_obf::JUNK_TYPE);
     }
+}
+
+/// Cover traffic and DAITA padding to a peer held DF-clear go with DF
+/// clear, as its data does (#538): a DF bit of their own would tell padding
+/// from data, and a hop narrower than the floor would drop them.
+#[test]
+fn padding_to_a_df_clear_peer_goes_df_clear() {
+    use std::time::{Duration, Instant};
+    const TAG: u64 = 0x5566_7788_99aa_bbcc;
+    // An address of its own: DF-clear holds are process-wide.
+    let peer_ep: SocketAddr = "10.0.0.77:7077".parse().unwrap();
+    let peer = peer_cfg(77, "10.0.0.77:7077");
+    let mut pm = PeerManager::new(
+        [1u8; 32],
+        [2u8; 32],
+        &[peer],
+        TunnelMode::L3Tun,
+        None,
+        None,
+        false,
+    );
+    pm.set_obf_psk(Some([0xAAu8; 32]));
+    pm.set_cover_traffic_ms(Some(COVER_TEST_NOW_MS));
+    pm.peers[0].state = PeerSessionState::Established(Box::new(crate::epoch::EpochSet::new(
+        Box::new(fake_established_dataplane(TAG, peer_ep)),
+        0,
+    )));
+    pm.peers[0].session_obf_key = Some([0xBBu8; 16]);
+    pm.by_tag.insert(TAG, 0);
+    pm.daita_ever = true;
+    pm.peers[0].daita_engine = Some(yip_obf::DaitaEngine::new_test_padding_on_timer(
+        Duration::from_millis(1),
+        Duration::ZERO,
+        Instant::now(),
+    ));
+    std::thread::sleep(Duration::from_millis(5));
+    yip_io::local_mtu::hold_df_clear(peer_ep);
+    let out = pm.tick(COVER_TEST_NOW_MS).map(<[_]>::to_vec);
+    // DAITA padding on a send.
+    let mut sent = Vec::new();
+    pm.peers[0].daita_engine = Some(yip_obf::DaitaEngine::new_test_padding_on_tunnel_sent(
+        Duration::ZERO,
+        Instant::now(),
+    ));
+    pm.on_tun_into(&dummy_tun_pkt(), COVER_TEST_NOW_MS + 1, &mut sent);
+    yip_io::local_mtu::release_df_clear(peer_ep);
+    let out = out.expect("cover padding");
+    assert!(!out.is_empty());
+    assert!(out.iter().all(|d| d.df_clear), "tick's padding is DF-clear");
+    assert!(out.iter().all(|d| d.fate == yip_io::poll::PADDING_FATE));
+    assert!(!sent.is_empty());
+    assert!(
+        sent.iter().all(|d| d.df_clear),
+        "data and its DAITA padding are DF-clear"
+    );
+    // Released: DF set again.
+    pm.peers[0].last_cover_ms = 0;
+    pm.peers[0].last_activity_ms = 0;
+    pm.peers[0].next_cover_interval_ms = None;
+    let out = pm
+        .tick(COVER_TEST_NOW_MS + 2)
+        .expect("cover again once idle");
+    assert!(!out.is_empty());
+    assert!(out.iter().all(|d| !d.df_clear));
+    // And DAITA padding, from its timer (a send arms it) and on a send.
+    pm.peers[0].daita_engine = Some(yip_obf::DaitaEngine::new_test_padding_on_timer(
+        Duration::from_millis(1),
+        Duration::ZERO,
+        Instant::now(),
+    ));
+    let mut sent = Vec::new();
+    pm.on_tun_into(&dummy_tun_pkt(), COVER_TEST_NOW_MS + 3, &mut sent);
+    assert!(sent.iter().all(|d| !d.df_clear));
+    std::thread::sleep(Duration::from_millis(5));
+    let out = pm
+        .tick(COVER_TEST_NOW_MS + 4)
+        .expect("DAITA timer padding")
+        .to_vec();
+    assert!(!out.is_empty());
+    assert!(out.iter().all(|d| !d.df_clear), "timer padding is DF-set");
+    let mut sent = Vec::new();
+    pm.peers[0].daita_engine = Some(yip_obf::DaitaEngine::new_test_padding_on_tunnel_sent(
+        Duration::ZERO,
+        Instant::now(),
+    ));
+    pm.on_tun_into(&dummy_tun_pkt(), COVER_TEST_NOW_MS + 5, &mut sent);
+    assert!(sent.len() > 1, "data and its padding");
+    assert!(
+        sent.iter().all(|d| !d.df_clear),
+        "padding on a send is DF-set"
+    );
 }
 
 #[test]
@@ -6397,6 +6490,7 @@ fn install_shard_epoch_replicates_cert_routes_v4_to_worker_shard() {
         replay: yip_crypto::SharedReplay::for_peer_shards(4),
         relay: false,
         cert_routes_v4: shard0.route_table_v4.cert_routes_for(&peer_pk),
+        cert_routes_v4_withheld: false,
     };
     worker.install_shard_epoch(&msg, 1_010);
     assert_eq!(
@@ -6612,6 +6706,23 @@ fn reload_flags_a_changed_secondary_relay_as_restart_required() {
         "{}",
         added.summary()
     );
+
+    // A full tunnel (#573) is in the reply, after what else it says.
+    let full = reload(
+        &mut pm,
+        &format!(
+            "rendezvous_secondary=203.0.113.2:51821\n[peer]\npublic_key={}\n\
+             allowed_ips=0.0.0.0/0,192.168.7.0/24\n",
+            "04".repeat(32)
+        ),
+    );
+    let text = full.summary();
+    assert!(text.contains("restart required"), "{text}");
+    assert!(
+        text.contains("\nwarning: not routed: 0.0.0.0/0: a full tunnel is not supported yet"),
+        "{text}"
+    );
+    assert!(added.warning.is_none());
 
     // Configured at start: the same value is quiet, another one or none is flagged.
     pm.set_configured_secondary(Some(crate::config::Rendezvous::Udp(
@@ -8795,35 +8906,25 @@ fn roam_invariants(pm: &PeerManager) -> impl PartialEq + std::fmt::Debug {
     )
 }
 
-/// `pm`'s peer 0 is at `new`, and the endpoint index and the exit-route flag
-/// say so.
+/// `pm`'s peer 0 is at `new`, and the endpoint index says so.
 fn assert_roamed(pm: &PeerManager, old: SocketAddr, new: SocketAddr) {
     assert_eq!(pm.peers[0].endpoint, Some(new));
     assert_eq!(pm.endpoint_index.get(&new), Some(&vec![0]));
     assert!(!pm.endpoint_index.contains_key(&old), "stale index entry");
     assert_eq!(pm.established_at(new), Some(0));
-    assert!(pm.ctrl_underlay_dirty, "exit routes must be re-pinned");
 }
 
 const HERE: &str = "10.0.0.2:2000";
 
-/// A roam moves the endpoint index and has the exit routes rebuilt; the
-/// session carries on both ways. The address is taken as it is, so the port
+/// A roam moves the endpoint index; the session carries on both ways. The address is taken as it is, so the port
 /// alone may change (#576).
 #[test]
 fn a_roam_moves_the_endpoint_index_and_keeps_the_session() {
     for new in ["198.51.100.7:40001", "198.51.100.7:1000", "10.0.0.1:40001"] {
         let (mut pm_i, mut pm_r, old) = established_pair_for_roaming();
         let new: SocketAddr = new.parse().unwrap();
-        pm_r.ctrl_underlay_dirty = false;
         let before = roam_invariants(&pm_r);
         roam(&mut pm_i, &mut pm_r, HERE.parse().unwrap(), new, 1);
-        assert_eq!(
-            pm_r.ctrl_underlay_dirty,
-            new.ip() != old.ip(),
-            "exit routes pin the IP"
-        );
-        pm_r.ctrl_underlay_dirty = true;
         assert_roamed(&pm_r, old, new);
         assert_eq!(roam_invariants(&pm_r), before);
 
@@ -9026,17 +9127,6 @@ fn workers_report_data_from_elsewhere_sparingly() {
     roam(&mut a, &mut b, HERE.parse().unwrap(), new, 1);
     assert_eq!(b.peers[0].endpoint, Some(new));
     assert_eq!(b.drain_shard_msgs().count(), 0);
-}
-
-/// A roam to another port of the same address leaves the exit routes alone.
-#[test]
-fn a_change_of_port_alone_re_pins_nothing() {
-    let (_a, mut b, home) = established_pair_for_roaming();
-    b.ctrl_underlay_dirty = false;
-    b.move_endpoint(0, SocketAddr::new(home.ip(), 40_001));
-    assert!(!b.ctrl_underlay_dirty && b.ctrl_repin_at.is_none());
-    b.move_endpoint(0, "198.51.100.7:40001".parse().unwrap());
-    assert!(b.ctrl_underlay_dirty);
 }
 
 /// An idle peer is visited when its keepalive is due rather than up to a
@@ -9448,7 +9538,6 @@ fn a_followed_roam_moves_every_shards_endpoint_index() {
         let before: Vec<_> = pair.b.iter().map(roam_invariants).collect();
         pair.roam(new, at, 1);
         for (shard, pm) in pair.b.iter_mut().enumerate() {
-            pm.ctrl_underlay_dirty = true;
             assert_roamed(pm, old, new);
             assert_eq!(roam_invariants(pm), before[shard]);
             assert!(!pm
@@ -9462,39 +9551,6 @@ fn a_followed_roam_moves_every_shards_endpoint_index() {
             assert!(back.iter().all(|d| d.dst == new));
         }
     }
-}
-
-/// A worker whose queue was full when a roam was announced hears of it on a
-/// later tick: it does not find out by itself.
-#[test]
-fn a_roam_lost_on_a_full_worker_queue_is_announced_again() {
-    let mut pair = ShardedPair::new(4);
-    let new: SocketAddr = "198.51.100.7:40001".parse().unwrap();
-    let pm = &mut pair.b[0];
-    let peer = pm.peers[0].pubkey;
-    let (tx, rx) = yip_io::spsc::spsc_channel::<ShardMsg, 4>();
-    let tx = [Some(tx)];
-    let filler = || ShardMsg::SessionDropped([0; 32]);
-    while tx[0].as_ref().unwrap().push(filler()).is_ok() {}
-    pm.roam_to(0, new, 10);
-    crate::sharding::share_with_shards(pm, &tx);
-    while let Some(m) = rx.pop() {
-        assert_eq!(m, filler());
-    }
-    let _ = pm.tick(20);
-    crate::sharding::share_with_shards(pm, &tx);
-    let said: Vec<ShardMsg> = std::iter::from_fn(|| rx.pop())
-        .filter(|m| matches!(m, ShardMsg::PeerRoamed { .. }))
-        .collect();
-    let roamed = ShardMsg::PeerRoamed {
-        peer_pk: peer,
-        addr: new,
-    };
-    assert_eq!(said, [roamed]);
-    let _ = pm.tick(30);
-    assert!(!pm
-        .drain_shard_msgs()
-        .any(|m| matches!(m, ShardMsg::PeerRoamed { .. })));
 }
 
 /// With `obf_psk`, a roamed peer's datagrams are matched by address again
@@ -10021,6 +10077,110 @@ fn peers_at_one_address_each_get_their_own_keys() {
     }
 }
 
+/// The same for what is queued between ticks (rename gossip and mDNS), on
+/// either kind of shard: it goes out under the keys of the peer it is for,
+/// which takes it.
+#[test]
+fn queued_control_packets_get_the_keys_of_the_peer_they_are_for() {
+    use crate::mdns::MdnsCtrlKind::{Query, Response};
+    for worker in [false, true] {
+        let nat: SocketAddr = NAT.parse().unwrap();
+        let hub_ep: SocketAddr = "10.0.0.9:2000".parse().unwrap();
+        let mut net = HubAndSpokes::new([NAT, NAT], Some([7; 32]));
+        let ca = test_ca();
+        net.hub.membership = Some(membership_for(&ca, net.hub.local_pub));
+        net.hub.set_mdns_config(true, 100);
+        for spoke in &mut net.spokes {
+            spoke.membership = Some(membership_for(&ca, spoke.local_pub));
+            spoke.set_mdns_config(true, 100);
+        }
+        if worker {
+            (net.hub.shard_id, net.hub.num_shards) = (1, 2);
+        }
+        let hub = node_id(&net.hub.local_pub);
+        let nodes = [0, 1].map(|i: usize| net.hub.peers[i].node);
+
+        let (_, renamed) = net.hub.rename_local("hubby", 1_000).unwrap();
+        assert_eq!(renamed.len(), 2);
+        net.hub.enqueue_tick_egress(renamed);
+        assert_eq!(net.hub.broadcast_mdns_query(&[1; 8]), 2);
+        let replies = [[2; 8], [3; 8]];
+        for (node, wire) in std::iter::zip(nodes, &replies).rev() {
+            assert!(net.hub.queue_mdns_frame(node, Response, wire));
+        }
+
+        let sent = tick_to(&mut net.hub, nat, 1_000);
+        let by = [0, 1].map(|i| net.unmasked_by(i, &sent));
+        for n in 0..sent.len() {
+            assert!(by[0][n] != by[1][n], "worker {worker}: {by:?}");
+        }
+        for (i, mine) in by.iter().enumerate() {
+            let own: Vec<Vec<u8>> = std::iter::zip(&sent, mine)
+                .filter(|(_, &m)| m)
+                .map(|(dg, _)| dg.clone())
+                .collect();
+            deliver(&mut net.spokes[i], hub_ep, &own, 1_010);
+            let heard = net.spokes[i].take_mdns_inbox();
+            let query = (hub, Query, vec![1; 8]);
+            let response = (hub, Response, replies[i].to_vec());
+            assert_eq!(heard, [query, response], "worker {worker}, peer {i}");
+            let claims = net.spokes[i].membership.as_ref().unwrap().name_claims();
+            assert!(
+                claims
+                    .iter()
+                    .any(|c| c.node_id == hub && c.base_name == "hubby"),
+                "worker {worker}, peer {i} learns the name"
+            );
+        }
+    }
+}
+
+/// A removal between queueing and sending shifts the peer indices: the packet
+/// still goes out under the right keys, not those of the peer now there.
+#[test]
+fn a_queued_packet_keeps_its_peer_when_another_one_is_removed() {
+    let nat: SocketAddr = NAT.parse().unwrap();
+    let mut net = HubAndSpokes::new([NAT, NAT], Some([7; 32]));
+    net.hub.set_mdns_config(true, 100);
+    let node = net.hub.peers[1].node;
+    let kind = crate::mdns::MdnsCtrlKind::Query;
+    assert!(net.hub.queue_mdns_frame(node, kind, &[1; 8]));
+    let first = net.hub.peers[0].pubkey;
+    net.hub.remove_peer(&first).unwrap();
+    // Takes the index the packet's peer had.
+    net.hub.add_peer(peer_cfg(42, "10.0.0.42:51820")).unwrap();
+    assert_eq!(net.hub.by_node.get(&node), Some(&0));
+
+    let sent = tick_to(&mut net.hub, nat, 1_000);
+    assert!(!sent.is_empty());
+    assert!(net.unmasked_by(1, &sent).iter().all(|&m| m));
+}
+
+/// What goes to a relay server is wrapped for the server, under the network
+/// key, also when it is sent on behalf of a peer.
+#[test]
+fn packets_to_a_relay_server_never_get_a_peers_keys() {
+    let mut net = HubAndSpokes::new([NAT, NAT], Some([7; 32]));
+    let server: SocketAddr = "192.0.2.1:7000".parse().unwrap();
+    net.hub.rdv_server_addrs = vec![server];
+    let plain = vec![0x42; 40];
+    for owner in [None, Some(0), Some(1)] {
+        let mut dgs = vec![EgressDatagram {
+            fate: 0,
+            dst: server,
+            bytes: plain.clone(),
+            df_clear: false,
+        }];
+        net.hub.obf_egress_by(&mut dgs, |_| owner);
+        let key = net.hub.obf_key.unwrap();
+        let (ptype, body) = yip_obf::deobfuscate(&key, &dgs[0].bytes).expect("network key");
+        assert_eq!((ptype, body), (yip_obf::RDV_TYPE, plain.clone()));
+        for i in 0..2 {
+            assert_eq!(net.unmasked_by(i, &[dgs[0].bytes.clone()]), [false]);
+        }
+    }
+}
+
 /// A peer sends its own packets with another peer's address as the source.
 /// That address is asked, under the sender's keys, and nothing else changes:
 /// both peers keep their addresses, keys and traffic.
@@ -10130,4 +10290,1035 @@ fn a_rekey_after_a_roam_leaves_every_shard_agreeing_on_the_address() {
         };
         assert_eq!(epochs.current().peer_addr(), new, "shard {shard}");
     }
+}
+
+#[test]
+fn name_table_precedence_and_rename_local_snapshot() {
+    use yip_membership::{NameSource, Record, TAG_DEVICE_NAME};
+
+    let ca = test_ca();
+    let local = yip_crypto::generate_keypair();
+    let peer_alias = yip_crypto::generate_keypair();
+    let peer_ca = yip_crypto::generate_keypair();
+    let peer_gossip = yip_crypto::generate_keypair();
+
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+
+    let make_cert = |member_pub: [u8; 32], sign_pub: [u8; 32], pinned: Option<&str>| {
+        use ed25519_dalek::Signer;
+        let mut tags = Vec::new();
+        if let Some(name) = pinned {
+            tags.push((TAG_DEVICE_NAME, name.as_bytes().to_vec()));
+        }
+        let mut cert = yip_membership::Cert {
+            version: 1,
+            network_id: TEST_NET,
+            member_pubkey: member_pub,
+            member_sign_pubkey: sign_pub,
+            not_before: now - 60,
+            not_after: now + 3600,
+            tags,
+            ca_sig: [0u8; 64],
+        };
+        let body = yip_membership::cert::cert_signing_body(&cert);
+        cert.ca_sig = ca.sign(&body).to_bytes();
+        cert
+    };
+
+    let make_record = |kp: &yip_crypto::Keypair, pinned: Option<&str>, hint: Option<&str>| {
+        let sign_sk = SigningKey::from_bytes(&kp.private);
+        let cert = make_cert(kp.public, sign_sk.verifying_key().to_bytes(), pinned);
+        let nid = node_id(&kp.public);
+        let mut rec = Record {
+            node_id: nid,
+            cert,
+            endpoints: vec!["198.51.100.10:51820".parse().unwrap()],
+            seq: 1,
+            tags: Vec::new(),
+            sig: [0u8; 64],
+        };
+        if let Some(h) = hint {
+            rec.set_device_name(h).unwrap();
+        }
+        let body = yip_membership::record::record_signing_body(&rec);
+        rec.sig = yip_membership::record::sign(&body, &kp.private);
+        rec
+    };
+
+    let mut membership = membership_for(&ca, local.public);
+    // Ingest records for:
+    // - peer_alias: CA-pinned to "db" (but locally overridden by PeerConfig.alias = "local-db")
+    // - peer_ca: CA-pinned to "gateway"
+    // - peer_gossip: uncertified gossip hint "gateway" (collides with peer_ca)
+    let rec_alias = make_record(&peer_alias, Some("db"), None);
+    let rec_ca = make_record(&peer_ca, Some("gateway"), None);
+    let rec_gossip = make_record(&peer_gossip, None, Some("gateway"));
+    let _ = membership.on_gossip(GossipMsg::Records(vec![rec_alias, rec_ca, rec_gossip]), now);
+
+    let cfg_alias = PeerConfig {
+        public_key: peer_alias.public,
+        endpoint: Some("198.51.100.1:51820".parse().unwrap()),
+        alias: Some("local-db".to_string()),
+        kem: None,
+        pq_public_key: None,
+    };
+    let cfg_ca = PeerConfig {
+        public_key: peer_ca.public,
+        endpoint: Some("198.51.100.2:51820".parse().unwrap()),
+        alias: None,
+        kem: None,
+        pq_public_key: None,
+    };
+    let cfg_gossip = PeerConfig {
+        public_key: peer_gossip.public,
+        endpoint: Some("198.51.100.3:51820".parse().unwrap()),
+        alias: None,
+        kem: None,
+        pq_public_key: None,
+    };
+
+    let mut pm = PeerManager::new(
+        local.private,
+        local.public,
+        &[cfg_alias, cfg_ca, cfg_gossip],
+        TunnelMode::L3Tun,
+        None,
+        Some(membership),
+        false,
+    );
+
+    let snap_before = pm.name_table();
+
+    // 1. LocalAlias beats CA-pinned gossip locally.
+    let e_alias = snap_before.by_node(&node_id(&peer_alias.public)).unwrap();
+    assert_eq!(e_alias.name, "local-db");
+    assert_eq!(e_alias.source, NameSource::LocalAlias);
+    assert!(!e_alias.name_collision);
+
+    // 2. CA-pinned gossip beats uncertified gossip hint on collision.
+    let e_ca = snap_before.by_node(&node_id(&peer_ca.public)).unwrap();
+    assert_eq!(e_ca.name, "gateway");
+    assert_eq!(e_ca.source, NameSource::CaPinned);
+    assert!(e_ca.name_collision);
+
+    let e_gossip = snap_before.by_node(&node_id(&peer_gossip.public)).unwrap();
+    assert_eq!(e_gossip.name, "gateway-2");
+    assert_eq!(e_gossip.source, NameSource::GossipHint);
+    assert!(e_gossip.name_collision);
+    assert_eq!(pm.metrics().naming_collisions(), 2);
+
+    // PeerStats reflects resolved names, provenance, and collision flag.
+    let stats = pm.peer_stats();
+    let s_alias = stats
+        .iter()
+        .find(|p| p.public_key == peer_alias.public)
+        .unwrap();
+    assert_eq!(s_alias.name.as_deref(), Some("local-db"));
+    assert_eq!(s_alias.name_source.as_deref(), Some("local_alias"));
+    assert!(!s_alias.name_collision);
+
+    let s_gossip = stats
+        .iter()
+        .find(|p| p.public_key == peer_gossip.public)
+        .unwrap();
+    assert_eq!(s_gossip.name.as_deref(), Some("gateway-2"));
+    assert_eq!(s_gossip.name_source.as_deref(), Some("gossip_hint"));
+    assert!(s_gossip.name_collision);
+
+    // 3. rename_local swaps Arc<NameTable> snapshot without mutating snap_before.
+    assert_eq!(pm.rename_count(), 0);
+    let _ = pm.tick_dispatch(12_345);
+    assert_eq!(pm.last_tick_ms(), 12_345);
+
+    let local_nid = node_id(&local.public);
+    let old_local_name = snap_before.by_node(&local_nid).unwrap().name.clone();
+    assert!(old_local_name.starts_with("node-"));
+
+    let (renamed, _dgs) = pm.rename_local("Workstation", 1_000).unwrap();
+    assert_eq!(renamed, "workstation");
+    assert_eq!(pm.rename_count(), 1);
+    assert_eq!(pm.metrics().name_renames(), 1);
+
+    let snap_after = pm.name_table();
+    assert_eq!(snap_after.by_node(&local_nid).unwrap().name, "workstation");
+    assert_eq!(
+        snap_before.by_node(&local_nid).unwrap().name,
+        old_local_name,
+        "previous Arc<NameTable> snapshot must remain immutable"
+    );
+}
+
+#[test]
+fn name_table_netmap_delta_ignores_unverified_cert_hex_without_membership() {
+    use yip_membership::{NameSource, TAG_DEVICE_NAME};
+    use yip_proto::ctrl::{CtrlPeer, NetmapDelta};
+
+    let local = yip_crypto::generate_keypair();
+    let mut pm = PeerManager::new(
+        local.private,
+        local.public,
+        &[],
+        TunnelMode::L3Tun,
+        None,
+        None, // membership.is_none()
+        false,
+    );
+
+    let peer = yip_crypto::generate_keypair();
+    let sign_sk = SigningKey::from_bytes(&peer.private);
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    let forged_cert = yip_membership::Cert {
+        version: 1,
+        network_id: TEST_NET,
+        member_pubkey: peer.public,
+        member_sign_pubkey: sign_sk.verifying_key().to_bytes(),
+        not_before: now - 60,
+        not_after: now + 3600,
+        tags: vec![(TAG_DEVICE_NAME, b"forged-pinned".to_vec())],
+        ca_sig: [0xAB; 64], // invalid/unverified signature
+    };
+    let mut cert_bytes = Vec::new();
+    forged_cert.encode(&mut cert_bytes);
+
+    let delta = NetmapDelta {
+        rev: 1,
+        full_snapshot: true,
+        self_ipv4: None,
+        self_ipv6: None,
+        upsert_peers: vec![CtrlPeer {
+            node_id: crate::config::hex_encode(&peer.public[..8]),
+            name: Some("ctrl-name".to_string()),
+            public_key: crate::config::hex_encode(&peer.public),
+            sign_pubkey: crate::config::hex_encode(&sign_sk.verifying_key().to_bytes()),
+            pq_public_key: None,
+            cert_hex: Some(crate::config::hex_encode(&cert_bytes)),
+            endpoint: Some("192.0.2.10:443".into()),
+            ipv4: None,
+            ipv6: format!("{}/128", node_addr(&peer.public)),
+            routes_v4: Vec::new(),
+            routes_v6: Vec::new(),
+            online: true,
+        }],
+        remove_peers: Vec::new(),
+        keepalive: false,
+        relays: None,
+        dns: None,
+    };
+
+    pm.apply_vetted_netmap_delta(&delta);
+
+    assert!(
+        !pm.ctrl_cert_names.contains_key(&peer.public),
+        "unverified cert_hex must not populate ctrl_cert_names when membership is None"
+    );
+    let table = pm.name_table();
+    let entry = table
+        .by_node(&node_id(&peer.public))
+        .expect("peer must appear in NameTable");
+    assert_eq!(entry.name, "ctrl-name");
+    assert_eq!(entry.source, NameSource::ControllerName);
+    assert_ne!(entry.source, NameSource::ControllerCert);
+}
+
+#[test]
+fn name_table_on_gossip_updates_snapshot_immediately() {
+    use ed25519_dalek::Signer;
+    use yip_membership::{NameSource, Record};
+
+    let ca = test_ca();
+    let local = yip_crypto::generate_keypair();
+    let peer = yip_crypto::generate_keypair();
+    let peer_ep: SocketAddr = "198.51.100.42:51820".parse().unwrap();
+
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+
+    let sign_sk = SigningKey::from_bytes(&peer.private);
+    let mut cert = yip_membership::Cert {
+        version: 1,
+        network_id: TEST_NET,
+        member_pubkey: peer.public,
+        member_sign_pubkey: sign_sk.verifying_key().to_bytes(),
+        not_before: now - 60,
+        not_after: now + 3600,
+        tags: Vec::new(),
+        ca_sig: [0u8; 64],
+    };
+    let cert_body = yip_membership::cert::cert_signing_body(&cert);
+    cert.ca_sig = ca.sign(&cert_body).to_bytes();
+
+    let make_signed_rec = |seq: u64, name: &str| {
+        let mut rec = Record {
+            node_id: node_id(&peer.public),
+            cert: cert.clone(),
+            endpoints: vec![peer_ep],
+            seq,
+            tags: Vec::new(),
+            sig: [0u8; 64],
+        };
+        rec.set_device_name(name).unwrap();
+        let body = yip_membership::record::record_signing_body(&rec);
+        rec.sig = yip_membership::record::sign(&body, &peer.private);
+        rec
+    };
+
+    let mut membership = membership_for(&ca, local.public);
+    let _ = membership.on_gossip(GossipMsg::Records(vec![make_signed_rec(1, "old-box")]), now);
+
+    let cfg = PeerConfig {
+        public_key: peer.public,
+        endpoint: Some(peer_ep),
+        alias: None,
+        kem: None,
+        pq_public_key: None,
+    };
+    let mut pm = PeerManager::new(
+        local.private,
+        local.public,
+        &[cfg],
+        TunnelMode::L3Tun,
+        None,
+        Some(membership),
+        false,
+    );
+    // Mark peer as Established so on_gossip accepts datagrams from peer_ep.
+    let mut ini = yip_crypto::Handshake::initiator(&local.private, &peer.public).unwrap();
+    let mut res = yip_crypto::Handshake::responder(&peer.private).unwrap();
+    let init_msg = ini.write_message(&[]).unwrap();
+    res.read_message(&init_msg).unwrap();
+    let resp_msg = res.write_message(&[]).unwrap();
+    ini.read_message(&resp_msg).unwrap();
+    let cb = ini.channel_binding();
+    let (auth_key, hp_key) = crate::wire_glue::derive_wire_keys(&cb);
+    let (ini_send_k, ini_recv_k) = ini.raw_split_keys();
+    let (init_ctrl, resp_ctrl) = crate::control_codec::derive_control_keys(&auth_key);
+
+    let est = Established {
+        session: ini.into_session().unwrap(),
+        auth_key,
+        hp_key,
+        raw_send_key: ini_send_k,
+        raw_recv_key: ini_recv_k,
+        ctrl_codec: crate::control_codec::ControlCodec::new(init_ctrl, resp_ctrl),
+        ctrl_send_nonce: 0,
+        ctrl_replay: yip_crypto::ReplayWindow::new(),
+    };
+    let dp = crate::dataplane::DataPlane::new(
+        est,
+        0x5555_6666_7777_8888,
+        TunnelMode::L3Tun,
+        peer_ep,
+        false,
+        1200,
+    );
+    pm.peers[0].state =
+        PeerSessionState::Established(Box::new(crate::epoch::EpochSet::new(Box::new(dp), 0)));
+    pm.by_tag.insert(0x5555_6666_7777_8888, 0);
+
+    let peer_nid = node_id(&peer.public);
+    assert_eq!(pm.name_table().by_node(&peer_nid).unwrap().name, "old-box");
+
+    // Deliver a newer gossip record renaming the peer to "new-box".
+    let renamed_msg = GossipMsg::Records(vec![make_signed_rec(2, "new-box")]);
+    let mut dg = vec![PacketType::Gossip as u8];
+    renamed_msg.encode(&mut dg);
+    let _ = pm.on_gossip(peer_ep, &dg, 1_000);
+
+    let updated = pm.name_table().by_node(&peer_nid).unwrap().clone();
+    assert_eq!(updated.name, "new-box");
+    assert_eq!(updated.source, NameSource::GossipHint);
+}
+
+#[test]
+fn name_table_static_rename_enforces_cooldown_and_control_egress_survives_tick() {
+    use crate::membership::RENAME_COOLDOWN_MS;
+
+    let local = yip_crypto::generate_keypair();
+    let mut pm = PeerManager::new(
+        local.private,
+        local.public,
+        &[],
+        TunnelMode::L3Tun,
+        None,
+        None, // membership.is_none()
+        false,
+    );
+
+    let (first, _) = pm.rename_local("alpha", 1_000).unwrap();
+    assert_eq!(first, "alpha");
+
+    // Second rename within RENAME_COOLDOWN_MS must fail with exact remaining ms (8000ms).
+    let err = pm.rename_local("beta", 1_000 + 2_000).unwrap_err();
+    assert!(
+        err.contains("rate-limited") && err.contains("8000"),
+        "expected rate-limit error with 8000ms remaining, got: {err}"
+    );
+    assert_eq!(pm.resolved_local_device_name().as_deref(), Some("alpha"));
+
+    // Once cooldown elapses, rename succeeds.
+    let (second, _) = pm.rename_local("beta", 1_000 + RENAME_COOLDOWN_MS).unwrap();
+    assert_eq!(second, "beta");
+    assert_eq!(pm.resolved_local_device_name().as_deref(), Some("beta"));
+
+    // Control egress enqueued before tick() must NOT be wiped by tick_egress.clear().
+    let dst: SocketAddr = "198.51.100.99:51820".parse().unwrap();
+    let queued = EgressDatagram {
+        fate: 0,
+        dst,
+        bytes: vec![0xAA, 0xBB, 0xCC],
+        df_clear: false,
+    };
+    pm.enqueue_tick_egress(vec![([1; 16], queued)]);
+    let emitted = pm
+        .tick(2_000 + RENAME_COOLDOWN_MS)
+        .expect("tick must emit queued control egress");
+    assert!(
+        emitted
+            .iter()
+            .any(|d| d.dst == dst && d.bytes == [0xAA, 0xBB, 0xCC]),
+        "queued control egress must survive tick_dispatch clear"
+    );
+}
+
+#[test]
+fn name_table_set_metrics_syncs_collisions_and_reload_updates_naming() {
+    let local = yip_crypto::generate_keypair();
+    let peer1 = yip_crypto::generate_keypair();
+    let peer2 = yip_crypto::generate_keypair();
+    let cfg1 = PeerConfig {
+        public_key: peer1.public,
+        endpoint: Some("198.51.100.1:51820".parse().unwrap()),
+        alias: Some("dup".to_string()),
+        kem: None,
+        pq_public_key: None,
+    };
+    let cfg2 = PeerConfig {
+        public_key: peer2.public,
+        endpoint: Some("198.51.100.2:51820".parse().unwrap()),
+        alias: Some("dup".to_string()),
+        kem: None,
+        pq_public_key: None,
+    };
+    let mut pm = PeerManager::new(
+        local.private,
+        local.public,
+        &[cfg1, cfg2],
+        TunnelMode::L3Tun,
+        None,
+        None,
+        false,
+    );
+    assert_eq!(pm.name_table().collision_count(), 2);
+
+    let m1 = std::sync::Arc::new(crate::metrics::MetricsRegistry::new());
+    pm.set_metrics(std::sync::Arc::clone(&m1));
+    assert_eq!(m1.naming_collisions(), 2);
+
+    let m2 = std::sync::Arc::new(crate::metrics::MetricsRegistry::new());
+    let mut pm = pm.with_metrics(std::sync::Arc::clone(&m2));
+    assert_eq!(m2.naming_collisions(), 2);
+
+    // Reload config updates network_name, dns_suffix, and device_name.
+    let tmp_path = std::env::temp_dir().join(format!(
+        "yip-reload-naming-{}-{}.conf",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let cfg_text = format!(
+        "local_private={}\nlocal_public={}\ndevice=yip0\nlisten=127.0.0.1:443\ndevice_name=reloaded-box\nnetwork_name=corp\ndns_suffix=corpnet\n[peer]\npublic_key={}\nendpoint=198.51.100.1:51820\nalias=dup\n",
+        crate::config::hex_encode(&local.private),
+        crate::config::hex_encode(&local.public),
+        crate::config::hex_encode(&peer1.public),
+    );
+    std::fs::write(&tmp_path, cfg_text).unwrap();
+    let res = pm.reload_config(Some(tmp_path.to_str().unwrap()));
+    let _ = std::fs::remove_file(&tmp_path);
+    res.expect("reload_config should succeed");
+
+    assert_eq!(pm.network_name(), "corp");
+    assert_eq!(pm.dns_suffix(), "corpnet");
+    assert_eq!(
+        pm.resolved_local_device_name().as_deref(),
+        Some("reloaded-box")
+    );
+}
+
+#[test]
+fn name_table_ipv4_and_local_fallback_boundaries() {
+    use ed25519_dalek::{Signer, SigningKey};
+    use yip_membership::{node_id, Cert, Record, RootSet};
+
+    let ca = SigningKey::from_bytes(&[71u8; 32]);
+    let ca_pub = ca.verifying_key().to_bytes();
+    let net = [0x55u8; 16];
+
+    let local = yip_crypto::generate_keypair();
+    let local_sk = SigningKey::from_bytes(&[72u8; 32]);
+    let mut local_cert = Cert {
+        version: 1,
+        member_pubkey: local.public,
+        member_sign_pubkey: local_sk.verifying_key().to_bytes(),
+        network_id: net,
+        not_before: 0,
+        not_after: u64::MAX / 2,
+        ca_sig: [0u8; 64],
+        tags: Vec::new(),
+    };
+    let local_body = yip_membership::cert::cert_signing_body(&local_cert);
+    local_cert.ca_sig = ca.sign(&local_body).to_bytes();
+
+    let remote = yip_crypto::generate_keypair();
+    let remote_sk = SigningKey::from_bytes(&[73u8; 32]);
+    let mut remote_cert = Cert {
+        version: 1,
+        member_pubkey: remote.public,
+        member_sign_pubkey: remote_sk.verifying_key().to_bytes(),
+        network_id: net,
+        not_before: 0,
+        not_after: u64::MAX / 2,
+        ca_sig: [0u8; 64],
+        tags: Vec::new(),
+    };
+    let remote_body = yip_membership::cert::cert_signing_body(&remote_cert);
+    remote_cert.ca_sig = ca.sign(&remote_body).to_bytes();
+    let mut remote_rec = Record {
+        node_id: node_id(&remote.public),
+        cert: remote_cert,
+        endpoints: vec![],
+        seq: 1,
+        sig: [0u8; 64],
+        tags: Vec::new(),
+    };
+    remote_rec.set_device_name("remote-box").unwrap();
+    let rec_body = yip_membership::record::record_signing_body(&remote_rec);
+    remote_rec.sig = remote_sk.sign(&rec_body).to_bytes();
+
+    let mut roots = RootSet {
+        version: 1,
+        roots: vec![],
+        pq_keys: Default::default(),
+        ca_sig: [0u8; 64],
+    };
+    let roots_body = yip_membership::cert::rootset_signing_body(&roots);
+    roots.ca_sig = ca.sign(&roots_body).to_bytes();
+
+    let mut membership = crate::membership::Membership::new(
+        vec![ca_pub],
+        net,
+        local_cert,
+        local_sk.to_bytes(),
+        roots,
+        vec![],
+    );
+    assert!(membership.ingest_record(remote_rec, 100));
+
+    let static_peer = yip_crypto::generate_keypair();
+    let peer_cfg = PeerConfig::new(remote.public, None);
+    let static_peer_cfg = PeerConfig::new(static_peer.public, None);
+    let mut pm = PeerManager::new(
+        local.private,
+        local.public,
+        &[peer_cfg, static_peer_cfg],
+        TunnelMode::L3Tun,
+        None,
+        Some(membership),
+        false,
+    );
+    // Non-/32 route must NOT become peer's host IPv4 (kills prefix == 32 -> != 32).
+    let mut allowed = HashMap::new();
+    allowed.insert(
+        static_peer.public,
+        vec![(std::net::Ipv4Addr::new(10, 88, 0, 0), 24)],
+    );
+    pm.set_peer_allowed_ips(allowed);
+    // Local IPv4 must apply ONLY to local_node_id, never to remote peers (kills 2246 ==/&&).
+    pm.set_local_ipv4(Some((std::net::Ipv4Addr::new(10, 77, 0, 1), 24)));
+    // Unpinned cert with no gossip own_device_name uses local_device_name fallback (kills 2251 &&).
+    pm.set_naming_config(
+        Some("local-box".into()),
+        Some("yip".into()),
+        "internal".into(),
+    );
+
+    let nt = pm.name_table();
+    let local_entry = nt.by_node(&node_id(&local.public)).unwrap();
+    assert_eq!(local_entry.name, "local-box");
+    assert_eq!(
+        local_entry.ipv4,
+        Some(std::net::Ipv4Addr::new(10, 77, 0, 1))
+    );
+
+    let remote_entry = nt.by_node(&node_id(&remote.public)).unwrap();
+    assert_eq!(remote_entry.name, "remote-box");
+    assert_eq!(remote_entry.ipv4, None);
+
+    let static_entry = nt.by_node(&node_id(&static_peer.public)).unwrap();
+    assert_eq!(static_entry.ipv4, None);
+
+    // Adding a /32 alongside the /24 selects ONLY the /32 as peer's host IPv4
+    // (kills `prefix == 32` -> `!= 32`).
+    let mut allowed_with_host = HashMap::new();
+    allowed_with_host.insert(
+        static_peer.public,
+        vec![
+            (std::net::Ipv4Addr::new(10, 88, 0, 0), 24),
+            (std::net::Ipv4Addr::new(10, 88, 0, 42), 32),
+        ],
+    );
+    pm.set_peer_allowed_ips(allowed_with_host);
+    pm.rebuild_name_table();
+    let static_entry = pm
+        .name_table()
+        .by_node(&node_id(&static_peer.public))
+        .unwrap()
+        .clone();
+    assert_eq!(
+        static_entry.ipv4,
+        Some(std::net::Ipv4Addr::new(10, 88, 0, 42))
+    );
+
+    // CA-pinned local cert must NOT be overridden by local_device_name fallback.
+    let mut pinned_cert = Cert {
+        version: 1,
+        member_pubkey: local.public,
+        member_sign_pubkey: local_sk.verifying_key().to_bytes(),
+        network_id: net,
+        not_before: 0,
+        not_after: u64::MAX / 2,
+        ca_sig: [0u8; 64],
+        tags: vec![(yip_membership::TAG_DEVICE_NAME, b"pinned".to_vec())],
+    };
+    let pinned_body = yip_membership::cert::cert_signing_body(&pinned_cert);
+    pinned_cert.ca_sig = ca.sign(&pinned_body).to_bytes();
+    let mut pinned_roots = RootSet {
+        version: 1,
+        roots: vec![],
+        pq_keys: Default::default(),
+        ca_sig: [0u8; 64],
+    };
+    let pinned_roots_body = yip_membership::cert::rootset_signing_body(&pinned_roots);
+    pinned_roots.ca_sig = ca.sign(&pinned_roots_body).to_bytes();
+    let pinned_membership = crate::membership::Membership::new(
+        vec![ca_pub],
+        net,
+        pinned_cert,
+        local_sk.to_bytes(),
+        pinned_roots,
+        vec![],
+    );
+    let mut pm_pinned = PeerManager::new(
+        local.private,
+        local.public,
+        &[],
+        TunnelMode::L3Tun,
+        None,
+        Some(pinned_membership),
+        false,
+    );
+    pm_pinned.set_naming_config(Some("other".into()), Some("yip".into()), "internal".into());
+    let pinned_entry = pm_pinned
+        .name_table()
+        .by_node(&node_id(&local.public))
+        .unwrap()
+        .clone();
+    assert_eq!(pinned_entry.name, "pinned");
+}
+
+#[test]
+fn reload_flags_dns_enabled_and_dns_listen_changes_as_restart_required() {
+    let local = generate_keypair();
+    let peer1 = generate_keypair();
+    let mut pm = PeerManager::new(
+        local.private,
+        local.public,
+        &[],
+        TunnelMode::L3Tun,
+        None,
+        None,
+        false,
+    );
+
+    let tmp_path = std::env::temp_dir().join(format!(
+        "yip-reload-dns-restart-{}-{}.conf",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+
+    let base = format!(
+        "local_private={}\nlocal_public={}\ndevice=yip0\nlisten=127.0.0.1:{}\n\
+         [peer]\npublic_key={}\nendpoint=198.51.100.1:51820\n",
+        crate::config::hex_encode(&local.private),
+        crate::config::hex_encode(&local.public),
+        pm.listen_port,
+        crate::config::hex_encode(&peer1.public),
+    );
+
+    // Baseline reload: dns=off (default for static peer), dns_listen=None -> no restart flags.
+    std::fs::write(&tmp_path, &base).unwrap();
+    let r0 = pm.reload_config(Some(tmp_path.to_str().unwrap())).unwrap();
+    assert!(!r0.restart_required.contains(&"dns"));
+    assert!(!r0.restart_required.contains(&"dns_listen"));
+
+    // Enabling dns and setting dns_listen must both be flagged in restart_required.
+    std::fs::write(
+        &tmp_path,
+        format!("{base}dns=on\ndns_listen=127.0.0.1:5353\n"),
+    )
+    .unwrap();
+    let r1 = pm.reload_config(Some(tmp_path.to_str().unwrap())).unwrap();
+    let _ = std::fs::remove_file(&tmp_path);
+    assert!(r1.restart_required.contains(&"dns"), "{r1:?}");
+    assert!(r1.restart_required.contains(&"dns_listen"), "{r1:?}");
+}
+
+/// #510's exit-node DNS warning meets #589's withheld full tunnels: a default
+/// route counts only once yipd installs it, which shard 0 alone does, so a
+/// worker with `dns_mode=none` never warns about a route it does not route.
+#[test]
+fn only_an_installed_default_route_draws_the_exit_dns_warning() {
+    use crate::config::DnsMode;
+    use crate::ctrl_routes::Route;
+
+    let peer = generate_keypair();
+    for shard in [0usize, 1] {
+        let local = generate_keypair();
+        let mut pm = PeerManager::new(
+            local.private,
+            local.public,
+            &[],
+            TunnelMode::L3Tun,
+            None,
+            None,
+            false,
+        );
+        pm.set_shard_id(shard);
+        pm.dns_mode = DnsMode::None;
+        pm.static_allowed_v4
+            .insert(peer.public, vec![(std::net::Ipv4Addr::UNSPECIFIED, 0)]);
+        pm.sync_kernel_routes();
+        pm.sync_dns_snapshot();
+        assert!(!pm.exit_dns_warned, "shard {shard}: withheld /0 warned");
+        assert!(pm.ctrl_desired_routes().is_empty(), "shard {shard}");
+
+        // Once installed (shard 0 only), the same route warns once.
+        if shard == 0 {
+            pm.ctrl_desired_routes
+                .insert(Route::v4(std::net::Ipv4Addr::UNSPECIFIED, 0));
+            pm.sync_dns_snapshot();
+            assert!(pm.exit_dns_warned);
+        }
+    }
+}
+
+#[test]
+fn peer_manager_dns_handle_exit_routes_sync_and_reload_mode() {
+    use crate::config::{DnsMode, IpCidr};
+    use crate::dns::{DnsHandle, DnsSnapshot};
+    use yip_dns::split::{RuleOrigin, SplitDnsRule, SplitDnsTable};
+
+    let local = generate_keypair();
+    let peer1 = generate_keypair();
+    let mut pm = PeerManager::new(
+        local.private,
+        local.public,
+        &[],
+        TunnelMode::L3Tun,
+        None,
+        None,
+        false,
+    );
+
+    assert!(pm.dns_handle().is_none());
+    assert!(!pm.has_active_exit_route());
+    assert!(!pm.exit_dns_warned);
+
+    // Syncing without an exit route must NOT set `exit_dns_warned`.
+    pm.sync_dns_snapshot();
+    assert!(!pm.exit_dns_warned);
+
+    // Non-default routes (prefix != 0) must NOT count as exit routes.
+    pm.static_allowed_v4.insert(
+        peer1.public,
+        vec![(std::net::Ipv4Addr::new(10, 0, 0, 0), 8)],
+    );
+    pm.static_allowed_v6.insert(
+        peer1.public,
+        vec![("fd00:1::".parse::<Ipv6Addr>().unwrap(), 64)],
+    );
+    pm.sync_kernel_routes();
+    assert!(!pm.has_active_exit_route());
+
+    // A configured default route is withheld (full tunnels are not supported
+    // yet), so it is not active and `dns_mode=none` draws no exit warning.
+    pm.static_allowed_v4
+        .insert(peer1.public, vec![(std::net::Ipv4Addr::UNSPECIFIED, 0)]);
+    pm.static_allowed_v6
+        .insert(peer1.public, vec![(Ipv6Addr::UNSPECIFIED, 0)]);
+    pm.sync_kernel_routes();
+    assert_eq!(pm.withheld_routes.len(), 2, "{:?}", pm.withheld_routes);
+    assert!(!pm.has_active_exit_route());
+    pm.sync_dns_snapshot();
+    assert!(!pm.exit_dns_warned);
+    pm.static_allowed_v4.clear();
+    pm.static_allowed_v6.clear();
+    pm.sync_kernel_routes();
+
+    // A default route yipd installs counts: IPv4 (`0.0.0.0/0`) alone ...
+    use crate::ctrl_routes::Route;
+    pm.ctrl_desired_routes
+        .insert(Route::v4(std::net::Ipv4Addr::UNSPECIFIED, 0));
+    assert!(pm.has_active_exit_route());
+
+    // ... and IPv6 (`::/0`) alone.
+    pm.ctrl_desired_routes.clear();
+    pm.ctrl_desired_routes
+        .insert(Route::v6(Ipv6Addr::UNSPECIFIED, 0));
+    assert!(pm.has_active_exit_route());
+
+    // With exit route active and `dns_mode != None`, `sync_dns_snapshot` must NOT warn.
+    pm.dns_mode = DnsMode::ResolvConf;
+    pm.sync_dns_snapshot();
+    assert!(!pm.exit_dns_warned);
+
+    // With exit route active and `dns_mode == None`, `sync_dns_snapshot` sets `exit_dns_warned`.
+    pm.dns_mode = DnsMode::None;
+    pm.sync_dns_snapshot();
+    assert!(pm.exit_dns_warned);
+
+    // `set_dns` attaches the handle and pushes local split-DNS rules into the live snapshot.
+    let initial = DnsSnapshot {
+        names: pm.name_table(),
+        mesh_domain: "yip.internal".to_owned(),
+        mesh_ipv4_cidr: None,
+        split: SplitDnsTable::default(),
+        fallback_upstreams: Vec::new(),
+        own_overlay_ipv6: pm.local_addr(),
+        allow_cidrs: Vec::new(),
+        listen_addr: "127.0.0.1:0".parse().unwrap(),
+    };
+    // Use a no-op OsDnsOps so this test never mutates host `/etc/resolv.conf`
+    // or `/run/yipd/dns-state.json`, even when `cargo test` runs as root.
+    struct NoopOsDnsOps;
+    impl crate::dns::os::OsDnsOps for NoopOsDnsOps {
+        fn command_exists(&self, _program: &str) -> bool {
+            false
+        }
+        fn run_command(
+            &self,
+            _program: &str,
+            _args: &[&str],
+            _stdin: Option<&str>,
+        ) -> std::io::Result<crate::dns::os::CmdOutput> {
+            Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "noop",
+            ))
+        }
+        fn read_link(&self, _path: &std::path::Path) -> std::io::Result<std::path::PathBuf> {
+            Err(std::io::Error::new(std::io::ErrorKind::NotFound, "noop"))
+        }
+        fn read_to_string(&self, _path: &std::path::Path) -> std::io::Result<String> {
+            Err(std::io::Error::new(std::io::ErrorKind::NotFound, "noop"))
+        }
+        fn file_mtime(&self, _path: &std::path::Path) -> std::io::Result<std::time::SystemTime> {
+            Err(std::io::Error::new(std::io::ErrorKind::NotFound, "noop"))
+        }
+        fn create_dir_0700(&self, _path: &std::path::Path) -> std::io::Result<()> {
+            Ok(())
+        }
+        fn write_file_0600(&self, _path: &std::path::Path, _content: &str) -> std::io::Result<()> {
+            Ok(())
+        }
+        fn write_atomic_with_fsync(
+            &self,
+            _target: &std::path::Path,
+            _content: &str,
+        ) -> std::io::Result<()> {
+            Ok(())
+        }
+        fn write_in_place_truncate(
+            &self,
+            _target: &std::path::Path,
+            _content: &str,
+        ) -> std::io::Result<()> {
+            Ok(())
+        }
+        fn remove_file(&self, _path: &std::path::Path) -> std::io::Result<()> {
+            Ok(())
+        }
+        fn path_exists(&self, _path: &std::path::Path) -> bool {
+            false
+        }
+    }
+    struct RemoveOnDrop(std::path::PathBuf);
+    impl Drop for RemoveOnDrop {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(&self.0);
+        }
+    }
+
+    let handle = std::sync::Arc::new(DnsHandle::start_with_ops(
+        initial,
+        DnsMode::None,
+        "yip0",
+        crate::dns::forward::DnsForwarder::new(),
+        std::sync::Arc::new(NoopOsDnsOps),
+    ));
+    let local_rules = vec![SplitDnsRule {
+        domain: "corp.example".to_owned(),
+        upstreams: vec!["1.1.1.1:53".parse().unwrap()],
+        origin: RuleOrigin::Local,
+    }];
+    pm.set_dns(
+        std::sync::Arc::clone(&handle),
+        local_rules,
+        DnsMode::None,
+        vec![IpCidr::V4(std::net::Ipv4Addr::new(10, 0, 0, 0), 8)],
+        Some("127.0.0.1:0".parse().unwrap()),
+    );
+    assert!(pm.dns_handle().is_some());
+    assert_eq!(handle.snapshot().split.rules().len(), 1);
+    assert_eq!(handle.snapshot().split.rules()[0].domain, "corp.example");
+
+    // `reload_config`: changing `dns_mode` from None -> ResolvConf updates `pm.dns_mode`
+    // and clears `exit_dns_warned`; changing ResolvConf -> None updates `pm.dns_mode`
+    // while keeping `exit_dns_warned` set if already warned.
+    let tmp_path = std::env::temp_dir().join(format!(
+        "yip-reload-dns-mode-{}-{}.conf",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let _tmp_guard = RemoveOnDrop(tmp_path.clone());
+    let base = format!(
+        "local_private={}\nlocal_public={}\ndevice=yip0\nlisten=127.0.0.1:{}\n\
+         [peer]\npublic_key={}\nendpoint=198.51.100.1:51820\n",
+        crate::config::hex_encode(&local.private),
+        crate::config::hex_encode(&local.public),
+        pm.listen_port,
+        crate::config::hex_encode(&peer1.public),
+    );
+
+    pm.exit_dns_warned = true;
+    std::fs::write(&tmp_path, format!("{base}dns_mode=resolv-conf\n")).unwrap();
+    pm.reload_config(Some(tmp_path.to_str().unwrap())).unwrap();
+    assert_eq!(pm.dns_mode, DnsMode::ResolvConf);
+    assert!(!pm.exit_dns_warned);
+
+    pm.exit_dns_warned = true;
+    std::fs::write(&tmp_path, format!("{base}dns_mode=none\n")).unwrap();
+    pm.reload_config(Some(tmp_path.to_str().unwrap())).unwrap();
+    assert_eq!(pm.dns_mode, DnsMode::None);
+    assert!(pm.exit_dns_warned);
+    handle.shutdown();
+}
+
+#[test]
+fn mdns_peer_manager_config_eviction_handle_and_pump() {
+    use yip_dns::mdns::{encode_mdns_packet, MdnsPacket, MdnsRData, MdnsRecord};
+    use yip_dns::wire::QType;
+
+    let local = generate_keypair();
+    let mut pm = PeerManager::new(
+        local.private,
+        local.public,
+        &[],
+        TunnelMode::L3Tun,
+        None,
+        None,
+        false,
+    );
+
+    // 1. set_mdns_config(true, ...) preserves existing inbox/evicted; set_mdns_config(false, ...) clears them.
+    pm.set_mdns_config(true, 1_000);
+    let peer_a: NodeId = [0xAA; 16];
+    pm.record_mdns_evicted_peer(peer_a);
+    pm.set_mdns_config(true, 1_000);
+    assert_eq!(pm.mdns_evicted_peers.len(), 1);
+    pm.set_mdns_config(false, 1_000);
+    assert!(pm.mdns_evicted_peers.is_empty());
+    assert!(pm.mdns_inbox.is_empty());
+
+    // 2. record_mdns_evicted_peer respects mdns_enabled, dedups, and caps at MAX_MDNS_EVICTED_PEERS.
+    pm.record_mdns_evicted_peer(peer_a);
+    assert!(pm.take_mdns_evicted_peers().is_empty());
+    pm.set_mdns_config(true, 1_000);
+    pm.record_mdns_evicted_peer(peer_a);
+    pm.record_mdns_evicted_peer(peer_a);
+    assert_eq!(pm.take_mdns_evicted_peers().len(), 1);
+    for i in 0..(MAX_MDNS_EVICTED_PEERS + 2) {
+        let mut id = [0u8; 16];
+        id[0..2].copy_from_slice(&(i as u16).to_be_bytes());
+        pm.record_mdns_evicted_peer(id);
+    }
+    assert_eq!(pm.take_mdns_evicted_peers().len(), MAX_MDNS_EVICTED_PEERS);
+
+    // 3. set_mdns_handle, mdns_handle, and pump_mdns.
+    let handle = std::sync::Arc::new(crate::mdns::MdnsHandle::start(
+        crate::mdns::MdnsReflectorConfig {
+            services: vec!["_ssh._tcp".to_owned()],
+            bound_interfaces: Vec::new(),
+            local_host_ips: Vec::new(),
+            own_overlay_ipv6: pm.local_addr(),
+            own_overlay_ipv4: None,
+            resolved_node_name: "local".to_owned(),
+        },
+        pm.name_table(),
+    ));
+    pm.set_mdns_handle(std::sync::Arc::clone(&handle));
+    assert!(pm.mdns_handle().is_some());
+
+    let peer_resp = encode_mdns_packet(
+        &MdnsPacket {
+            id: 0,
+            is_response: true,
+            questions: Vec::new(),
+            answers: vec![MdnsRecord {
+                name: "_ssh._tcp.local".to_owned(),
+                rtype: QType::Ptr.to_u16(),
+                class: 1,
+                cache_flush: false,
+                ttl: 60,
+                rdata: MdnsRData::Ptr("p._ssh._tcp.local".to_owned()),
+            }],
+            additionals: Vec::new(),
+        },
+        false,
+    );
+    pm.mdns_inbox
+        .push_back((peer_a, crate::mdns::MdnsCtrlKind::Response, peer_resp));
+    pm.pump_mdns();
+    for _ in 0..200 {
+        if !handle.catalog().read().unwrap().list_services().is_empty() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    assert_eq!(handle.catalog().read().unwrap().list_services().len(), 1);
+    pm.record_mdns_evicted_peer(peer_a);
+    pm.pump_mdns();
+    for _ in 0..200 {
+        if handle.catalog().read().unwrap().list_services().is_empty() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    assert!(handle.catalog().read().unwrap().list_services().is_empty());
+    handle.shutdown();
 }

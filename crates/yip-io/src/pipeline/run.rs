@@ -361,13 +361,17 @@ impl Ordered {
 
     /// TUN batches: pending feedback first, then `prepare_outbound_batch`,
     /// then to a worker (or inline when small and nothing is in flight).
-    fn plan_outbound<D: Dispatch>(&mut self, d: &mut D, now_ms: u64) -> io::Result<bool> {
+    ///
+    /// Each batch gets the time `now` reads as it starts: up to
+    /// [`SLOTS_PER_DIRECTION`] batches of [`BATCH_PACKETS`] can wait here, and
+    /// one time for all of them would stamp their sends as old as the first.
+    fn plan_outbound<D: Dispatch>(&mut self, d: &mut D, now: &dyn Fn() -> u64) -> io::Result<bool> {
         let mut any = false;
         while let Some(mut b) = self.tun_in.pop() {
             any = true;
             // The slot's egress is empty; swapping keeps both vectors' capacity.
             std::mem::swap(&mut b.egress, &mut self.fb);
-            d.prepare_outbound_batch(&mut b, now_ms);
+            d.prepare_outbound_batch(&mut b, now());
             b.seq = self.out_seq;
             self.out_seq += 1;
             if b.count <= INLINE_BATCH_LIMIT && b.seq == self.out_order.next_seq() {
@@ -439,8 +443,13 @@ impl Ordered {
     }
 
     /// Inbound batches, in sequence, through `on_udp`; pauses at a datagram
-    /// boundary while the TUN writer has no free room.
-    fn deliver_inbound<D: Dispatch>(&mut self, d: &mut D, now_ms: u64) -> io::Result<bool> {
+    /// boundary while the TUN writer has no free room. Each batch gets the
+    /// time `now` reads as it starts (see [`Self::plan_outbound`]).
+    fn deliver_inbound<D: Dispatch>(
+        &mut self,
+        d: &mut D,
+        now: &dyn Fn() -> u64,
+    ) -> io::Result<bool> {
         let mut any = false;
         loop {
             let (mut b, mut i) = match self.in_cur.take() {
@@ -450,6 +459,7 @@ impl Ordered {
                     None => return Ok(any),
                 },
             };
+            let now_ms = now();
             while i < b.count {
                 if !self.tun.has_room()? || (self.fb.len() >= FB_CAP && self.out_stash.is_empty()) {
                     self.in_cur = Some((b, i));
@@ -511,12 +521,12 @@ impl Ordered {
             if quit() {
                 return Ok(());
             }
-            let now_ms = ms(Instant::now());
+            let now = || ms(Instant::now());
             let mut busy = self.take_written(d)?;
             busy |= self.forward_inbound(d)?;
-            busy |= self.plan_outbound(d, now_ms)?;
+            busy |= self.plan_outbound(d, &now)?;
             busy |= self.collect()?;
-            busy |= self.deliver_inbound(d, now_ms)?;
+            busy |= self.deliver_inbound(d, &now)?;
             busy |= self.flush_feedback()?;
 
             let now = Instant::now();
@@ -724,6 +734,7 @@ mod tests {
     use super::*;
     use crate::pipeline::{Batch, Direction, PassThrough};
     use crate::poll::{run_poll, DispatchOut, EgressDatagram};
+    use crate::send_error::make_sends_fail;
     use std::net::{SocketAddr, UdpSocket};
     use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -881,7 +892,7 @@ mod tests {
         /// When each tick ran.
         ticks: Arc<Mutex<Vec<Instant>>>,
         /// `run_poll` only returns on an error: once set, `tick` emits a
-        /// datagram an IPv4 socket cannot send, which ends it.
+        /// datagram, which ends it on a socket [`make_sends_fail`] replaced.
         quit: Arc<AtomicBool>,
     }
 
@@ -929,7 +940,7 @@ mod tests {
             if self.quit.load(Ordering::SeqCst) {
                 out.push(EgressDatagram {
                     fate: 0,
-                    dst: "[::1]:9".parse().unwrap(),
+                    dst: self.peer,
                     bytes: vec![0],
                     df_clear: false,
                 });
@@ -956,6 +967,8 @@ mod tests {
         handle: JoinHandle<io::Result<()>>,
         stop: Stop,
         quit: Arc<AtomicBool>,
+        /// The UDP socket, for [`run_poll`], which has no `stop`.
+        poll_udp_fd: Option<RawFd>,
     }
 
     impl Running {
@@ -973,6 +986,9 @@ mod tests {
         /// Stop the engine and join it.
         fn finish(self) -> io::Result<()> {
             self.stop.stop();
+            if let Some(fd) = self.poll_udp_fd {
+                make_sends_fail(fd);
+            }
             self.quit.store(true, Ordering::SeqCst);
             assert!(
                 self.finished_within(Duration::from_secs(5)),
@@ -992,6 +1008,7 @@ mod tests {
         let tun_fd = rig.tun_dev.as_raw_fd();
         let stop = Stop::new();
         let s = stop.clone();
+        let poll_udp_fd = matches!(engine, Engine::Poll).then_some(udp_fd);
         let handle = std::thread::spawn(move || match engine {
             Engine::Poll => run_poll(udp_fd, tun_fd, false, false, &mut d),
             Engine::Pipeline { workers, work } => run_pipeline(
@@ -1005,7 +1022,12 @@ mod tests {
                 s,
             ),
         });
-        Running { handle, stop, quit }
+        Running {
+            handle,
+            stop,
+            quit,
+            poll_udp_fd,
+        }
     }
 
     /// Variable-length numbered payload. The tag keeps the first byte away
@@ -1125,7 +1147,7 @@ mod tests {
             if self.quit.load(Ordering::SeqCst) {
                 out.push(EgressDatagram {
                     fate: 0,
-                    dst: "[::1]:9".parse().unwrap(),
+                    dst: self.peer,
                     bytes: vec![0],
                     df_clear: false,
                 });
@@ -1435,6 +1457,69 @@ mod tests {
         assert!(worst <= Duration::from_millis(40), "tick gap {worst:?}");
     }
 
+    /// Takes `delay` over each TUN packet and keeps, per packet, the time it was
+    /// handed and when it really ran (ms since `origin`).
+    struct SlowTun {
+        delay: Duration,
+        origin: Instant,
+        seen: Arc<Mutex<Vec<(u64, u64)>>>,
+    }
+
+    impl Dispatch for SlowTun {
+        fn on_udp(
+            &mut self,
+            _src: SocketAddr,
+            _dg: &[u8],
+            _now_ms: u64,
+            _out: &mut Vec<EgressDatagram>,
+        ) -> DispatchOut<'_> {
+            DispatchOut::None
+        }
+
+        fn on_tun(&mut self, _inner: &[u8], now_ms: u64, _out: &mut Vec<EgressDatagram>) {
+            let real = u64::try_from(self.origin.elapsed().as_millis()).unwrap();
+            self.seen.lock().unwrap().push((now_ms, real));
+            std::thread::sleep(self.delay);
+        }
+
+        fn tick(&mut self, _now_ms: u64, _out: &mut Vec<EgressDatagram>) {}
+    }
+
+    /// TUN batches that queue up behind a slow ordered stage are each handed
+    /// the time they start at, not the time the first of them did: a packet's
+    /// time lags the real one by at most its own batch (64 packets here at
+    /// 1 ms each), where one time for the whole queue lagged 421 ms.
+    #[test]
+    fn queued_tun_batches_each_read_the_clock() {
+        let rig = Rig::new();
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let slow = SlowTun {
+            delay: Duration::from_millis(1),
+            origin: Instant::now(),
+            seen: seen.clone(),
+        };
+        let run = start(pass_through(1), &rig, slow, Arc::default());
+        let deadline = Instant::now() + Duration::from_secs(10);
+        for i in 0..400u32 {
+            rig.send_tun(&i.to_be_bytes(), deadline);
+        }
+        while seen.lock().unwrap().len() < 400 {
+            assert!(Instant::now() < deadline, "TUN packets not all handled");
+            std::thread::yield_now();
+        }
+        run.finish().unwrap();
+        let seen = seen.lock().unwrap();
+        // `now_ms` counts from the engine's start; line it up on the first packet.
+        let (t0, r0) = seen[0];
+        let lag = seen
+            .iter()
+            .map(|&(t, r)| (r - r0).saturating_sub(t - t0))
+            .max()
+            .unwrap();
+        // One batch is ~64 ms; 150 leaves room for a loaded runner.
+        assert!(lag <= 150, "a packet's time lagged {lag} ms");
+    }
+
     /// Each `tick` schedules something `SOON_MS` ahead and reports it through
     /// `next_timeout_ms`.
     struct Soon {
@@ -1721,14 +1806,15 @@ mod tests {
         let echo = Echo::new(rig.peer.local_addr().unwrap());
         let quit = echo.quit.clone();
         let run = start(pass_through(3), &rig, echo, Arc::default());
-        // The next tick emits an IPv6 datagram; the UDP writer's send fails.
+        // The UDP writer's next send fails (or the reader's next receive).
+        make_sends_fail(rig.yip.as_raw_fd());
         quit.store(true, Ordering::SeqCst);
         assert!(
             run.finished_within(Duration::from_secs(2)),
             "run_pipeline kept running after a stage thread failed"
         );
         let e = run.handle.join().expect("engine panicked").unwrap_err();
-        assert_eq!(e.raw_os_error(), Some(libc::EAFNOSUPPORT), "{e}");
+        assert_eq!(e.raw_os_error(), Some(libc::ENOTSOCK), "{e}");
         assert!(run.stop.stopped());
     }
 
@@ -1993,9 +2079,9 @@ mod tests {
                 df_clear: false,
             },
         );
-        assert!(!ord.deliver_inbound(&mut d, 0).unwrap());
+        assert!(!ord.deliver_inbound(&mut d, &|| 0).unwrap());
         ord.fb.clear();
-        assert!(ord.deliver_inbound(&mut d, 0).unwrap());
+        assert!(ord.deliver_inbound(&mut d, &|| 0).unwrap());
         ord.tun.flush().unwrap();
         assert!(tun_out_rx.pop().is_some());
     }

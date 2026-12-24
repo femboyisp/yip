@@ -14,7 +14,21 @@ use std::io;
 use std::net::{IpAddr, SocketAddr};
 
 use crate::mode::TunnelMode;
-use yip_membership::{Cert, RootSet};
+use yip_membership::names::{fallback_device_name, sanitize_label, validate_label};
+use yip_membership::{Cert, NodeId, RootSet};
+
+/// Default mesh DNS suffix (ICANN-reserved `.internal`).
+pub const DEFAULT_DNS_SUFFIX: &str = "internal";
+
+/// Default mesh network name when `network_name=` is omitted.
+pub const DEFAULT_NETWORK_NAME: &str = "yip";
+
+/// Default per-peer mDNS control message rate limit (messages/sec).
+pub const DEFAULT_MDNS_RATE_LIMIT: u32 = 20;
+
+/// Unreserved TLDs that are accepted for `dns_suffix=` but trigger a load-time
+/// warning because they commonly collide with external or enterprise DNS.
+const RISKY_DNS_SUFFIXES: &[&str] = &["lan", "vpn", "corp", "mail", "private"];
 
 /// The plausible default listen port (looks like HTTPS to DPI port-matching)
 /// used when `listen` is absent or gives only an IP with no port — anti-DPI
@@ -48,6 +62,105 @@ pub enum PipelineMode {
     Off,
     On,
     Auto,
+}
+
+/// Host OS DNS integration mode (`dns_mode=none|auto|resolv-conf|resolvconf|systemd-resolved`).
+///
+/// Strictly decoupled from the local DNS stub listener (`dns=on|off`): defaults
+/// to [`DnsMode::None`] so `yipd` never mutates host DNS configuration unless
+/// explicitly opted in via `dns_mode=` or `--accept-dns`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum DnsMode {
+    #[default]
+    None,
+    Auto,
+    ResolvConf,
+    Resolvconf,
+    SystemdResolved,
+}
+
+impl DnsMode {
+    /// Canonical lowercase configuration string for this mode.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::None => "none",
+            Self::Auto => "auto",
+            Self::ResolvConf => "resolv-conf",
+            Self::Resolvconf => "resolvconf",
+            Self::SystemdResolved => "systemd-resolved",
+        }
+    }
+
+    /// Parse a `dns_mode=` configuration value.
+    pub fn parse(raw: &str) -> io::Result<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "none" => Ok(Self::None),
+            "auto" => Ok(Self::Auto),
+            "resolv-conf" => Ok(Self::ResolvConf),
+            "resolvconf" => Ok(Self::Resolvconf),
+            "systemd-resolved" => Ok(Self::SystemdResolved),
+            other => Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!(
+                    "invalid dns_mode {other:?} (want none|auto|resolv-conf|resolvconf|systemd-resolved)"
+                ),
+            )),
+        }
+    }
+}
+
+impl std::fmt::Display for DnsMode {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// An IPv4 or IPv6 CIDR prefix (used by `dns_allow_cidrs=`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum IpCidr {
+    V4(std::net::Ipv4Addr, u8),
+    V6(std::net::Ipv6Addr, u8),
+}
+
+impl IpCidr {
+    /// Returns `true` if `ip` falls within this CIDR prefix.
+    ///
+    /// IPv4-mapped IPv6 addresses (`::ffff:a.b.c.d`) are matched against
+    /// [`IpCidr::V4`] rules as well as [`IpCidr::V6`] rules.
+    #[must_use]
+    pub fn contains(&self, ip: IpAddr) -> bool {
+        match (*self, ip) {
+            (Self::V4(net, prefix), IpAddr::V4(addr)) => ipv4_in_cidr(addr, net, prefix),
+            (Self::V4(net, prefix), IpAddr::V6(addr)) => addr
+                .to_ipv4_mapped()
+                .is_some_and(|v4| ipv4_in_cidr(v4, net, prefix)),
+            (Self::V6(net, prefix), IpAddr::V6(addr)) => ipv6_in_cidr(addr, net, prefix),
+            (Self::V6(_, _), IpAddr::V4(_)) => false,
+        }
+    }
+}
+
+fn ipv4_in_cidr(addr: std::net::Ipv4Addr, net: std::net::Ipv4Addr, prefix: u8) -> bool {
+    if prefix == 0 {
+        return true;
+    }
+    if prefix >= 32 {
+        return addr == net;
+    }
+    let mask = !0u32 << (32 - prefix);
+    (u32::from(addr) & mask) == (u32::from(net) & mask)
+}
+
+fn ipv6_in_cidr(addr: std::net::Ipv6Addr, net: std::net::Ipv6Addr, prefix: u8) -> bool {
+    if prefix == 0 {
+        return true;
+    }
+    if prefix >= 128 {
+        return addr == net;
+    }
+    let mask = !0u128 << (128 - prefix);
+    (u128::from(addr) & mask) == (u128::from(net) & mask)
 }
 
 fn auto_pipeline_workers_for(cpus: usize) -> usize {
@@ -219,6 +332,38 @@ pub struct Config {
     pub learn_address: bool,
     /// TUN/TAP device name (e.g. `"yip0"`).
     pub device: String,
+    /// Optional human-readable mesh device label (`device_name=<label>`).
+    pub device_name: Option<String>,
+    /// Optional mesh network DNS label (`network_name=<label>`; defaults to
+    /// `"yip"` at FQDN construction time when omitted).
+    pub network_name: Option<String>,
+    /// Mesh DNS suffix TLD (`dns_suffix=<label>`, default `"internal"`).
+    pub dns_suffix: String,
+    /// Optional explicit toggle for the local DNS stub resolver (`dns=on|off`).
+    /// `None` enables the stub resolver when membership or controller is active.
+    pub dns_enabled: Option<bool>,
+    /// Optional explicit listen address for the DNS stub resolver (`dns_listen=<ip:port>`).
+    /// Defaults to `[<self_overlay_ipv6>]:53`.
+    pub dns_listen: Option<SocketAddr>,
+    /// Opt-in source CIDRs allowed to query the DNS stub resolver (`dns_allow_cidrs=<cidr,...>`),
+    /// e.g. Docker/Podman/VM bridge subnets.
+    pub dns_allow_cidrs: Vec<IpCidr>,
+    /// Host OS DNS integration mode (`dns_mode=none|auto|resolv-conf|resolvconf|systemd-resolved`).
+    /// Defaults to [`DnsMode::None`]; `--accept-dns` sets [`DnsMode::Auto`].
+    pub dns_mode: DnsMode,
+    /// Local split-DNS forwarding rules (`split_dns=<domain>:<ip[:port]>,...`).
+    pub split_dns: Vec<yip_dns::split::SplitDnsRule>,
+    /// Opt-in mDNS / DNS-SD mesh reflector toggle (`mdns=off|on`, default `false`).
+    pub mdns_enabled: bool,
+    /// Allowlisted DNS-SD service types reflected over the mesh
+    /// (`mdns_services=_ssh._tcp,_http._tcp,...`, default empty).
+    pub mdns_services: Vec<String>,
+    /// Optional explicit LAN interface allowlist for mDNS reflection
+    /// (`mdns_interfaces=eth0,wlan0`, default empty).
+    pub mdns_interfaces: Vec<String>,
+    /// Per-peer mDNS control message rate limit in messages/sec
+    /// (`mdns_rate_limit=<u32>`, default `20`, must be `>= 1`).
+    pub mdns_rate_limit: u32,
     /// Tunnel mode selected from `device_kind=tun|tap` (`tun` by default).
     pub device_kind: TunnelMode,
     /// Configured rendezvous+relay server, if any (`rendezvous=<IP:port>` or
@@ -397,6 +542,13 @@ impl std::fmt::Debug for Config {
             )
             .field("control_public", &self.control_public)
             .field("control_state", &self.control_state)
+            .field("dns_enabled", &self.dns_enabled)
+            .field("dns_listen", &self.dns_listen)
+            .field("dns_mode", &self.dns_mode)
+            .field("mdns_enabled", &self.mdns_enabled)
+            .field("mdns_services", &self.mdns_services)
+            .field("mdns_interfaces", &self.mdns_interfaces)
+            .field("mdns_rate_limit", &self.mdns_rate_limit)
             .finish_non_exhaustive()
     }
 }
@@ -422,6 +574,77 @@ impl Drop for Config {
 
 fn unquote(val: &str) -> &str {
     val.trim().trim_matches(|c| c == '"' || c == '\'').trim()
+}
+
+/// Validate a `dns_suffix=` TLD label: ASCII `[a-z0-9-]{1,63}` (folded to
+/// lowercase), no leading or trailing `-`, and never `"local"` (mDNS).
+fn validate_dns_suffix(raw: &str) -> io::Result<String> {
+    if raw.is_empty() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "invalid dns_suffix: must not be empty",
+        ));
+    }
+    if raw.len() > 63 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("invalid dns_suffix {raw:?}: must be at most 63 bytes"),
+        ));
+    }
+    let mut normalized = String::with_capacity(raw.len());
+    for byte in raw.bytes() {
+        let lower = byte.to_ascii_lowercase();
+        match lower {
+            b'a'..=b'z' | b'0'..=b'9' | b'-' => normalized.push(lower as char),
+            _ => {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!(
+                        "invalid dns_suffix {raw:?}: may only contain ASCII letters, digits, and '-'"
+                    ),
+                ));
+            }
+        }
+    }
+    if normalized.starts_with('-') || normalized.ends_with('-') {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("invalid dns_suffix {raw:?}: must not start or end with '-'"),
+        ));
+    }
+    if normalized == "local" {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "invalid dns_suffix \"local\": reserved for mDNS (RFC 6762)",
+        ));
+    }
+    Ok(normalized)
+}
+
+/// Pure hostname resolution helper over optional `/etc/hostname` and env values.
+fn os_hostname_from(
+    etc_hostname: Option<&str>,
+    env_hostname: Option<&str>,
+    env_computername: Option<&str>,
+) -> Option<String> {
+    for candidate in [etc_hostname, env_hostname, env_computername]
+        .into_iter()
+        .flatten()
+    {
+        let trimmed = candidate.trim();
+        if !trimmed.is_empty() {
+            return Some(trimmed.to_owned());
+        }
+    }
+    None
+}
+
+/// Best-effort OS hostname lookup in pure Rust (no `unsafe` FFI).
+fn os_hostname() -> Option<String> {
+    let etc = std::fs::read_to_string("/etc/hostname").ok();
+    let h = std::env::var("HOSTNAME").ok();
+    let c = std::env::var("COMPUTERNAME").ok();
+    os_hostname_from(etc.as_deref(), h.as_deref(), c.as_deref())
 }
 
 fn parse_bool_key(key: &str, val: &str) -> io::Result<bool> {
@@ -564,6 +787,93 @@ pub(crate) fn parse_mixed_cidr_list(raw: &str) -> io::Result<(Vec<Ipv4Cidr>, Vec
         }
     }
     Ok((v4, v6))
+}
+
+/// Parse a comma-separated or bracketed list of IPv4/IPv6 CIDRs into [`IpCidr`] values.
+pub fn parse_ip_cidr_list(raw: &str) -> io::Result<Vec<IpCidr>> {
+    let trimmed = raw.trim();
+    let inner = trimmed
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(trimmed);
+    let mut out = Vec::new();
+    for item in inner.split(',') {
+        let clean = item.trim().trim_matches(&['"', '\''][..]).trim();
+        if clean.is_empty() {
+            continue;
+        }
+        let ip_part = clean.split_once('/').map_or(clean, |(ip, _)| ip).trim();
+        if ip_part.contains(':') {
+            let (ip, prefix) = parse_ipv6_cidr(clean)?;
+            out.push(IpCidr::V6(ip, prefix));
+        } else {
+            let (ip, prefix) = parse_ipv4_cidr(clean)?;
+            out.push(IpCidr::V4(ip, prefix));
+        }
+    }
+    Ok(out)
+}
+
+/// Parse a comma-separated `split_dns=<domain>:<ip[:port]>,...` value into
+/// validated local [`yip_dns::split::SplitDnsRule`] entries, merging multiple
+/// upstreams for the same domain.
+pub fn parse_split_dns_rules(
+    raw: &str,
+    existing: &mut Vec<yip_dns::split::SplitDnsRule>,
+) -> io::Result<()> {
+    let trimmed = raw.trim();
+    let inner = trimmed
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(trimmed);
+    for item in inner.split(',') {
+        let entry = item.trim().trim_matches(&['"', '\''][..]).trim();
+        if entry.is_empty() {
+            continue;
+        }
+        let (domain_raw, upstream_raw) = entry.split_once(':').ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("invalid split_dns entry {entry:?}: expected <domain>:<ip[:port]>"),
+            )
+        })?;
+        let domain = yip_dns::split::validate_domain(domain_raw.trim()).map_err(|e| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("invalid split_dns domain in {entry:?}: {e}"),
+            )
+        })?;
+        let upstream = yip_dns::split::parse_and_validate_upstream(upstream_raw.trim(), &[])
+            .map_err(|e| {
+                io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("invalid split_dns upstream in {entry:?}: {e}"),
+                )
+            })?;
+        if let Some(rule) = existing.iter_mut().find(|r| r.domain == domain) {
+            if !rule.upstreams.contains(&upstream)
+                && rule.upstreams.len() < yip_dns::split::MAX_SPLIT_DNS_UPSTREAMS
+            {
+                rule.upstreams.push(upstream);
+            }
+        } else {
+            if existing.len() >= yip_dns::split::MAX_SPLIT_DNS_RULES {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!(
+                        "split_dns exceeds maximum of {} rules",
+                        yip_dns::split::MAX_SPLIT_DNS_RULES
+                    ),
+                ));
+            }
+            existing.push(yip_dns::split::SplitDnsRule {
+                domain,
+                upstreams: vec![upstream],
+                origin: yip_dns::split::RuleOrigin::Local,
+            });
+        }
+    }
+    Ok(())
 }
 
 // ── hex decode helper ─────────────────────────────────────────────────────────
@@ -1090,6 +1400,18 @@ impl Config {
         let mut advertise: Vec<SocketAddr> = Vec::new();
         let mut learn_address = true;
         let mut device: Option<String> = None;
+        let mut device_name: Option<String> = None;
+        let mut network_name: Option<String> = None;
+        let mut dns_suffix: Option<String> = None;
+        let mut dns_enabled: Option<bool> = None;
+        let mut dns_listen: Option<SocketAddr> = None;
+        let mut dns_allow_cidrs: Vec<IpCidr> = Vec::new();
+        let mut dns_mode = DnsMode::None;
+        let mut split_dns: Vec<yip_dns::split::SplitDnsRule> = Vec::new();
+        let mut mdns_enabled = false;
+        let mut mdns_services: Vec<String> = Vec::new();
+        let mut mdns_interfaces: Vec<String> = Vec::new();
+        let mut mdns_rate_limit: u32 = DEFAULT_MDNS_RATE_LIMIT;
         let mut device_kind = TunnelMode::default();
         let mut rendezvous: Option<Rendezvous> = None;
         let mut rendezvous_secondary: Option<Rendezvous> = None;
@@ -1273,6 +1595,110 @@ impl Config {
                 }
                 "learn_address" => learn_address = parse_bool_key("learn_address", val)?,
                 "device" => device = Some(val.trim_matches(|c| c == '"' || c == '\'').to_owned()),
+                "device_name" => {
+                    let validated = validate_label(val).map_err(|e| {
+                        io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            format!("invalid device_name {val:?}: {e}"),
+                        )
+                    })?;
+                    device_name = Some(validated);
+                }
+                "network_name" => {
+                    let validated = validate_label(val).map_err(|e| {
+                        io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            format!("invalid network_name {val:?}: {e}"),
+                        )
+                    })?;
+                    network_name = Some(validated);
+                }
+                "dns_suffix" => {
+                    let validated = validate_dns_suffix(val)?;
+                    if RISKY_DNS_SUFFIXES.contains(&validated.as_str()) {
+                        notice(format!(
+                            "warning: dns_suffix={validated:?} is an unreserved TLD that may \
+                             collide with external DNS; prefer \"{DEFAULT_DNS_SUFFIX}\""
+                        ));
+                    }
+                    dns_suffix = Some(validated);
+                }
+                "dns" => {
+                    dns_enabled = Some(parse_bool_key("dns", val)?);
+                }
+                "dns_listen" => {
+                    let addr = val.parse::<SocketAddr>().map_err(|e| {
+                        io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            format!("invalid dns_listen address {val:?}: {e}"),
+                        )
+                    })?;
+                    dns_listen = Some(addr);
+                }
+                "dns_allow_cidrs" => {
+                    dns_allow_cidrs.extend(parse_ip_cidr_list(val)?);
+                }
+                "dns_mode" => {
+                    dns_mode = DnsMode::parse(val)?;
+                }
+                "split_dns" => {
+                    parse_split_dns_rules(val, &mut split_dns)?;
+                }
+                "mdns" => {
+                    mdns_enabled = parse_bool_key("mdns", val)?;
+                }
+                "mdns_services" => {
+                    let inner = val
+                        .strip_prefix('[')
+                        .and_then(|s| s.strip_suffix(']'))
+                        .unwrap_or(val);
+                    for item in inner.split(',') {
+                        let clean = item.trim().trim_matches(&['"', '\''][..]).trim();
+                        if clean.is_empty() {
+                            continue;
+                        }
+                        let canonical =
+                            yip_dns::mdns::validate_service_type(clean).map_err(|e| {
+                                io::Error::new(
+                                    io::ErrorKind::InvalidData,
+                                    format!("invalid mdns_services entry {clean:?}: {e}"),
+                                )
+                            })?;
+                        if !mdns_services.contains(&canonical) {
+                            mdns_services.push(canonical);
+                        }
+                    }
+                }
+                "mdns_interfaces" => {
+                    let inner = val
+                        .strip_prefix('[')
+                        .and_then(|s| s.strip_suffix(']'))
+                        .unwrap_or(val);
+                    for item in inner.split(',') {
+                        let clean = item.trim().trim_matches(&['"', '\''][..]).trim();
+                        if clean.is_empty() {
+                            continue;
+                        }
+                        if !mdns_interfaces.iter().any(|existing| existing == clean) {
+                            mdns_interfaces.push(clean.to_owned());
+                        }
+                    }
+                }
+                "mdns_rate_limit" => {
+                    let rate = val.parse::<u32>().map_err(|e| {
+                        io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            format!("invalid mdns_rate_limit {val:?}: {e}"),
+                        )
+                    })?;
+                    if rate == 0 {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            "invalid mdns_rate_limit: must be >= 1",
+                        ));
+                    }
+                    mdns_rate_limit = rate;
+                }
                 "device_kind" => device_kind = TunnelMode::parse_device_kind(val)?,
                 "rendezvous" => {
                     rendezvous = Some(parse_rendezvous(val)?);
@@ -1773,6 +2199,19 @@ impl Config {
             }
         }
 
+        if let (Some(c), Some(cfg_name)) = (cert.as_ref(), device_name.as_ref()) {
+            if let Some(pinned) = c.device_name() {
+                if cfg_name != pinned {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!(
+                            "device_name={cfg_name:?} conflicts with CA-pinned cert name {pinned:?}"
+                        ),
+                    ));
+                }
+            }
+        }
+
         // Peers list must not be empty, UNLESS full mesh config is present: a
         // mesh node (2c) legitimately has zero statically-configured peers —
         // it bootstraps via the signed root set and discovers everyone else
@@ -2051,6 +2490,18 @@ impl Config {
             advertise,
             learn_address,
             device: device.ok_or_else(|| missing("device"))?,
+            device_name,
+            network_name,
+            dns_suffix: dns_suffix.unwrap_or_else(|| DEFAULT_DNS_SUFFIX.to_owned()),
+            dns_enabled,
+            dns_listen,
+            dns_allow_cidrs,
+            dns_mode,
+            split_dns,
+            mdns_enabled,
+            mdns_services,
+            mdns_interfaces,
+            mdns_rate_limit,
             device_kind,
             rendezvous,
             rendezvous_secondary,
@@ -2104,6 +2555,63 @@ impl Config {
             control_accept_v4,
             control_accept_v6,
         })
+    }
+
+    /// Whether the local DNS stub resolver should be started.
+    ///
+    /// Explicit `dns=on|off` always wins; when omitted (`None`), defaults to
+    /// enabled whenever mesh membership or a `yip-ctrl` controller is active.
+    /// Strictly decoupled from [`Self::dns_mode`].
+    #[must_use]
+    pub fn effective_dns_enabled(&self) -> bool {
+        if let Some(explicit) = self.dns_enabled {
+            return explicit;
+        }
+        let mesh_mode = !self.ca_public.is_empty()
+            && self.cert.is_some()
+            && self.roots.is_some()
+            && self.member_sign_private.is_some()
+            && self.network_id.is_some();
+        mesh_mode || self.control_url.is_some()
+    }
+
+    /// Resolve this node's local device name with CA-pin precedence:
+    /// 1. If `own_cert` has a CA-pinned `TAG_DEVICE_NAME`, fail closed if
+    ///    `self.device_name` contradicts it, else return the pinned name.
+    /// 2. Otherwise return explicit `self.device_name` if configured.
+    /// 3. Otherwise fall back to the sanitized OS hostname, or
+    ///    `fallback_device_name(own_node_id)` if unavailable/invalid.
+    pub fn resolve_local_device_name(
+        &self,
+        own_cert: Option<&Cert>,
+        own_node_id: &NodeId,
+    ) -> Result<String, String> {
+        let host = os_hostname();
+        self.resolve_local_device_name_with_hostname(own_cert, own_node_id, host.as_deref())
+    }
+
+    fn resolve_local_device_name_with_hostname(
+        &self,
+        own_cert: Option<&Cert>,
+        own_node_id: &NodeId,
+        hostname: Option<&str>,
+    ) -> Result<String, String> {
+        if let Some(pinned) = own_cert.and_then(Cert::device_name) {
+            if let Some(ref cfg) = self.device_name {
+                if cfg != pinned {
+                    return Err(format!(
+                        "device_name={cfg:?} conflicts with CA-pinned cert name {pinned:?}"
+                    ));
+                }
+            }
+            return Ok(pinned.to_owned());
+        }
+        if let Some(ref cfg) = self.device_name {
+            return Ok(cfg.clone());
+        }
+        Ok(hostname
+            .and_then(sanitize_label)
+            .unwrap_or_else(|| fallback_device_name(own_node_id)))
     }
 }
 
@@ -4599,5 +5107,442 @@ local_public=0000000000000000000000000000000000000000000000000000000000000002
 
         let default_cli = crate::ctrl_state::CliControl::default();
         assert!(format!("{default_cli:?}").contains("ticket: None"));
+    }
+
+    // ── device naming config (#383) ───────────────────────────────────────────
+
+    #[test]
+    fn naming_keys_parse_and_dns_suffix_defaults_to_internal() {
+        let default_cfg = parse_min_config("");
+        assert_eq!(default_cfg.device_name, None);
+        assert_eq!(default_cfg.network_name, None);
+        assert_eq!(default_cfg.dns_suffix, "internal");
+
+        let mut notices = Vec::new();
+        let text =
+            format!("{BASE_CFG}device_name=Laptop\nnetwork_name=Home\ndns_suffix=internal\n");
+        let cfg = Config::parse_with_cert(&text, None, &mut |m| notices.push(m)).unwrap();
+        assert_eq!(cfg.device_name.as_deref(), Some("laptop"));
+        assert_eq!(cfg.network_name.as_deref(), Some("home"));
+        assert_eq!(cfg.dns_suffix, "internal");
+        assert!(
+            notices.is_empty(),
+            "internal suffix must not warn: {notices:?}"
+        );
+    }
+
+    #[test]
+    fn naming_keys_reject_invalid_and_reserved_labels() {
+        let err_bad = parse_min_config_err("device_name=bad_name\n");
+        assert!(err_bad.contains("device_name"), "{err_bad}");
+
+        let err_wpad = parse_min_config_err("device_name=wpad\n");
+        assert!(err_wpad.contains("device_name"), "{err_wpad}");
+
+        let err_net = parse_min_config_err("network_name=localhost\n");
+        assert!(err_net.contains("network_name"), "{err_net}");
+
+        let err_local = parse_min_config_err("dns_suffix=local\n");
+        assert!(err_local.contains("local"), "{err_local}");
+
+        let err_hyphen = parse_min_config_err("dns_suffix=-bad\n");
+        assert!(err_hyphen.contains("dns_suffix"), "{err_hyphen}");
+    }
+
+    #[test]
+    fn risky_dns_suffix_emits_warning_but_parses() {
+        for suffix in ["lan", "vpn", "corp", "mail", "private"] {
+            let mut notices = Vec::new();
+            let text = format!("{BASE_CFG}dns_suffix={suffix}\n");
+            let cfg = Config::parse_with_cert(&text, None, &mut |m| notices.push(m)).unwrap();
+            assert_eq!(cfg.dns_suffix, suffix);
+            assert_eq!(
+                notices.len(),
+                1,
+                "expected warning for {suffix}: {notices:?}"
+            );
+            assert!(
+                notices[0].contains(suffix) && notices[0].contains("warning"),
+                "unexpected warning for {suffix}: {:?}",
+                notices[0]
+            );
+        }
+    }
+
+    #[test]
+    fn parse_with_cert_rejects_ca_pin_contradiction_and_allows_match() {
+        let mut pinned_cert = cert_with_not_after(2000);
+        pinned_cert.set_device_name("alpha").unwrap();
+        let mut bytes = Vec::new();
+        pinned_cert.encode(&mut bytes);
+        let inline = hex_encode(&bytes);
+
+        // Matching device_name succeeds.
+        let ok_text = format!("{BASE_CFG}cert={inline}\ndevice_name=alpha\n");
+        let cfg = Config::parse(&ok_text).unwrap();
+        assert_eq!(cfg.device_name.as_deref(), Some("alpha"));
+
+        // Contradicting device_name fails closed.
+        let bad_text = format!("{BASE_CFG}cert={inline}\ndevice_name=beta\n");
+        let err = Config::parse(&bad_text).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        assert!(
+            err.to_string()
+                .contains("conflicts with CA-pinned cert name"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn resolve_local_device_name_enforces_precedence_and_fallbacks() {
+        let nid: NodeId = [0xde, 0xad, 0xbe, 0xef, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+
+        let mut pinned_cert = cert_with_not_after(2000);
+        pinned_cert.set_device_name("pinned-host").unwrap();
+        let unpinned_cert = cert_with_not_after(2000);
+
+        // 1. CA-pin takes precedence when config has no device_name.
+        let cfg_empty = parse_min_config("");
+        assert_eq!(
+            cfg_empty
+                .resolve_local_device_name(Some(&pinned_cert), &nid)
+                .unwrap(),
+            "pinned-host"
+        );
+
+        // 2. CA-pin succeeds when config matches.
+        let cfg_match = parse_min_config("device_name=pinned-host\n");
+        assert_eq!(
+            cfg_match
+                .resolve_local_device_name(Some(&pinned_cert), &nid)
+                .unwrap(),
+            "pinned-host"
+        );
+
+        // 3. CA-pin fails closed on contradiction.
+        let cfg_conflict = parse_min_config("device_name=other-host\n");
+        let err = cfg_conflict
+            .resolve_local_device_name(Some(&pinned_cert), &nid)
+            .unwrap_err();
+        assert!(err.contains("conflicts with CA-pinned cert name"), "{err}");
+
+        // 4. Explicit config used when cert is absent or unpinned.
+        assert_eq!(
+            cfg_conflict
+                .resolve_local_device_name(Some(&unpinned_cert), &nid)
+                .unwrap(),
+            "other-host"
+        );
+        assert_eq!(
+            cfg_conflict.resolve_local_device_name(None, &nid).unwrap(),
+            "other-host"
+        );
+
+        // 5. Sanitized hostname fallback when unpinned and unconfigured.
+        assert_eq!(
+            cfg_empty
+                .resolve_local_device_name_with_hostname(
+                    Some(&unpinned_cert),
+                    &nid,
+                    Some("My_Laptop.local")
+                )
+                .unwrap(),
+            "my-laptop"
+        );
+
+        // 6. Deterministic node-<hex> fallback when hostname is missing or reserved.
+        assert_eq!(
+            cfg_empty
+                .resolve_local_device_name_with_hostname(None, &nid, None)
+                .unwrap(),
+            "node-deadbeef"
+        );
+        assert_eq!(
+            cfg_empty
+                .resolve_local_device_name_with_hostname(None, &nid, Some("localhost"))
+                .unwrap(),
+            "node-deadbeef"
+        );
+    }
+
+    #[test]
+    fn validate_dns_suffix_boundaries_and_case_handling() {
+        // Empty rejected.
+        assert!(validate_dns_suffix("").is_err());
+
+        // 63 bytes accepted; 64 bytes rejected.
+        let max_len = "a".repeat(63);
+        assert_eq!(validate_dns_suffix(&max_len).unwrap(), max_len);
+        let too_long = "a".repeat(64);
+        assert!(validate_dns_suffix(&too_long).is_err());
+
+        // Leading and trailing hyphens rejected.
+        assert!(validate_dns_suffix("-bad").is_err());
+        assert!(validate_dns_suffix("bad-").is_err());
+
+        // Invalid characters rejected.
+        assert!(validate_dns_suffix("bad_char").is_err());
+        assert!(validate_dns_suffix("bad.dot").is_err());
+
+        // Uppercase LOCAL rejected (mDNS).
+        assert!(validate_dns_suffix("LOCAL").is_err());
+
+        // Uppercase LAN folds to "lan" and triggers a warning notice via Config::parse_with_cert.
+        assert_eq!(validate_dns_suffix("LAN").unwrap(), "lan");
+        let mut notices = Vec::new();
+        let cfg =
+            Config::parse_with_cert(&format!("{BASE_CFG}dns_suffix=LAN\n"), None, &mut |msg| {
+                notices.push(msg);
+            })
+            .unwrap();
+        assert_eq!(cfg.dns_suffix, "lan");
+        assert_eq!(notices.len(), 1, "expected warning for LAN: {notices:?}");
+        assert!(
+            notices[0].contains("lan") && notices[0].contains("warning"),
+            "unexpected warning for LAN: {:?}",
+            notices[0]
+        );
+    }
+
+    #[test]
+    fn os_hostname_from_and_os_hostname_cover_fallbacks() {
+        assert_eq!(
+            os_hostname_from(Some("  box-a \n"), Some("env-h"), Some("env-c")).as_deref(),
+            Some("box-a")
+        );
+        assert_eq!(
+            os_hostname_from(Some("  \n"), Some(" env-h "), Some("env-c")).as_deref(),
+            Some("env-h")
+        );
+        assert_eq!(
+            os_hostname_from(None, Some(""), Some(" env-c ")).as_deref(),
+            Some("env-c")
+        );
+        assert_eq!(os_hostname_from(None, Some("   "), None), None);
+
+        // Verify os_hostname() matches the live environment's /etc/hostname or HOSTNAME/COMPUTERNAME.
+        let expected = std::fs::read_to_string("/etc/hostname")
+            .ok()
+            .and_then(|s| {
+                let t = s.trim();
+                (!t.is_empty()).then(|| t.to_owned())
+            })
+            .or_else(|| {
+                std::env::var("HOSTNAME").ok().and_then(|s| {
+                    let t = s.trim();
+                    (!t.is_empty()).then(|| t.to_owned())
+                })
+            })
+            .or_else(|| {
+                std::env::var("COMPUTERNAME").ok().and_then(|s| {
+                    let t = s.trim();
+                    (!t.is_empty()).then(|| t.to_owned())
+                })
+            });
+        assert_eq!(os_hostname(), expected);
+    }
+
+    #[test]
+    fn dns_config_defaults_and_keys() {
+        // Defaults on a static peer config: dns_enabled=None (effective=false), dns_mode=None.
+        let cfg = parse_min_config("");
+        assert_eq!(cfg.dns_enabled, None);
+        assert!(!cfg.effective_dns_enabled());
+        assert_eq!(cfg.dns_listen, None);
+        assert!(cfg.dns_allow_cidrs.is_empty());
+        assert_eq!(cfg.dns_mode, DnsMode::None);
+        assert!(cfg.split_dns.is_empty());
+
+        // Controller-backed config enables DNS by default while keeping dns_mode=None.
+        let ctrl_cfg = parse_min_config("control_url = https://ctrl.example.com\n");
+        assert_eq!(ctrl_cfg.dns_enabled, None);
+        assert!(ctrl_cfg.effective_dns_enabled());
+        assert_eq!(ctrl_cfg.dns_mode, DnsMode::None);
+
+        // Explicit dns=off overrides controller default.
+        let ctrl_off = parse_min_config("control_url = https://ctrl.example.com\ndns = off\n");
+        assert_eq!(ctrl_off.dns_enabled, Some(false));
+        assert!(!ctrl_off.effective_dns_enabled());
+
+        // Full DNS key parsing.
+        let full = parse_min_config(
+            "dns = on\n\
+             dns_listen = [::1]:5353\n\
+             dns_allow_cidrs = 172.17.0.0/16, fc00:db8::/64\n\
+             dns_mode = systemd-resolved\n\
+             split_dns = corp.example:10.0.0.53, corp.example:10.0.0.54:5353, internal.org:[fd00::53]:5353\n",
+        );
+        assert_eq!(full.dns_enabled, Some(true));
+        assert!(full.effective_dns_enabled());
+        assert_eq!(full.dns_listen, Some("[::1]:5353".parse().unwrap()));
+        assert_eq!(
+            full.dns_allow_cidrs,
+            vec![
+                IpCidr::V4(std::net::Ipv4Addr::new(172, 17, 0, 0), 16),
+                IpCidr::V6("fc00:db8::".parse().unwrap(), 64),
+            ]
+        );
+        assert_eq!(full.dns_mode, DnsMode::SystemdResolved);
+        assert_eq!(full.split_dns.len(), 2);
+        assert_eq!(full.split_dns[0].domain, "corp.example");
+        assert_eq!(
+            full.split_dns[0].upstreams,
+            vec![
+                "10.0.0.53:53".parse::<SocketAddr>().unwrap(),
+                "10.0.0.54:5353".parse::<SocketAddr>().unwrap(),
+            ]
+        );
+        assert_eq!(full.split_dns[0].origin, yip_dns::split::RuleOrigin::Local);
+        assert_eq!(full.split_dns[1].domain, "internal.org");
+        assert_eq!(
+            full.split_dns[1].upstreams,
+            vec!["[fd00::53]:5353".parse::<SocketAddr>().unwrap()]
+        );
+
+        // All DnsMode variants parse cleanly and implement Display.
+        for (raw, expected) in [
+            ("none", DnsMode::None),
+            ("auto", DnsMode::Auto),
+            ("resolv-conf", DnsMode::ResolvConf),
+            ("resolvconf", DnsMode::Resolvconf),
+            ("systemd-resolved", DnsMode::SystemdResolved),
+        ] {
+            let c = parse_min_config(&format!("dns_mode = {raw}\n"));
+            assert_eq!(c.dns_mode, expected);
+            assert_eq!(c.dns_mode.as_str(), raw);
+            assert_eq!(c.dns_mode.to_string(), raw);
+        }
+
+        // IpCidr /0, /24, /32, /64, /128 boundaries (kills `prefix == 0` -> `!= 0` and `addr == net` -> `!=`).
+        assert!(IpCidr::V4(std::net::Ipv4Addr::UNSPECIFIED, 0)
+            .contains(IpAddr::V4(std::net::Ipv4Addr::new(198, 51, 100, 1))));
+        assert!(IpCidr::V4(std::net::Ipv4Addr::new(10, 0, 0, 0), 24)
+            .contains(IpAddr::V4(std::net::Ipv4Addr::new(10, 0, 0, 42))));
+        assert!(!IpCidr::V4(std::net::Ipv4Addr::new(10, 0, 0, 0), 24)
+            .contains(IpAddr::V4(std::net::Ipv4Addr::new(10, 0, 1, 1))));
+        assert!(IpCidr::V4(std::net::Ipv4Addr::new(10, 0, 0, 42), 32)
+            .contains(IpAddr::V4(std::net::Ipv4Addr::new(10, 0, 0, 42))));
+        assert!(!IpCidr::V4(std::net::Ipv4Addr::new(10, 0, 0, 42), 32)
+            .contains(IpAddr::V4(std::net::Ipv4Addr::new(10, 0, 0, 43))));
+        assert!(IpCidr::V6(std::net::Ipv6Addr::UNSPECIFIED, 0)
+            .contains(IpAddr::V6("2001:db8::1".parse().unwrap())));
+        assert!(IpCidr::V6("fd00:1::".parse().unwrap(), 64)
+            .contains(IpAddr::V6("fd00:1::42".parse().unwrap())));
+        assert!(!IpCidr::V6("fd00:1::".parse().unwrap(), 64)
+            .contains(IpAddr::V6("fd00:2::1".parse().unwrap())));
+        assert!(IpCidr::V6("fd00:1::42".parse().unwrap(), 128)
+            .contains(IpAddr::V6("fd00:1::42".parse().unwrap())));
+        assert!(!IpCidr::V6("fd00:1::42".parse().unwrap(), 128)
+            .contains(IpAddr::V6("fd00:1::43".parse().unwrap())));
+
+        // Duplicate and >4 upstreams for the same split_dns domain are deduplicated and capped at 4.
+        let capped = parse_min_config(
+            "split_dns = corp.example:10.0.0.1, corp.example:10.0.0.1, corp.example:10.0.0.2, \
+             corp.example:10.0.0.3, corp.example:10.0.0.4, corp.example:10.0.0.5\n",
+        );
+        assert_eq!(capped.split_dns.len(), 1);
+        assert_eq!(
+            capped.split_dns[0].upstreams.len(),
+            yip_dns::split::MAX_SPLIT_DNS_UPSTREAMS
+        );
+
+        // Full vs partial mesh fields in `effective_dns_enabled`
+        // (kills `delete !` on `ca_public.is_empty()` and `&&` -> `||`).
+        let dummy_cert = Cert {
+            version: 1,
+            member_pubkey: [2u8; 32],
+            member_sign_pubkey: [3u8; 32],
+            network_id: [4u8; 16],
+            not_before: 0,
+            not_after: 1_000_000,
+            tags: vec![],
+            ca_sig: [0u8; 64],
+        };
+        let dummy_roots = RootSet {
+            pq_keys: Default::default(),
+            roots: vec![],
+            version: 1,
+            ca_sig: [0u8; 64],
+        };
+        let mut mesh_cfg = parse_min_config("");
+        assert!(!mesh_cfg.effective_dns_enabled());
+        mesh_cfg.ca_public = vec![[1u8; 32]];
+        mesh_cfg.cert = Some(dummy_cert.clone());
+        mesh_cfg.roots = Some(dummy_roots.clone());
+        mesh_cfg.member_sign_private = Some([3u8; 32]);
+        mesh_cfg.network_id = Some([2u8; 16]);
+        assert!(mesh_cfg.effective_dns_enabled());
+
+        // Missing `ca_public` with all other mesh fields present must stay false.
+        let mut no_ca = mesh_cfg.clone();
+        no_ca.ca_public.clear();
+        assert!(!no_ca.effective_dns_enabled());
+
+        // Missing `cert` with `roots` + `member_sign_private` + `network_id` present must stay false.
+        let mut no_cert = mesh_cfg.clone();
+        no_cert.cert = None;
+        assert!(!no_cert.effective_dns_enabled());
+
+        // Missing `roots` with all other mesh fields present must stay false.
+        let mut no_roots = mesh_cfg.clone();
+        no_roots.roots = None;
+        assert!(!no_roots.effective_dns_enabled());
+    }
+
+    #[test]
+    fn dns_config_rejects_invalid_values() {
+        assert!(parse_min_config_err("dns = maybe\n").contains("dns"));
+        assert!(parse_min_config_err("dns_listen = not-an-addr\n").contains("dns_listen"));
+        assert!(parse_min_config_err("dns_mode = magic\n").contains("dns_mode"));
+        assert!(parse_min_config_err("dns_allow_cidrs = 10.0.0.1/99\n").contains("prefix"));
+        assert!(parse_min_config_err("dns_allow_cidrs = fd00::1/129\n").contains("prefix"));
+        assert!(parse_min_config_err("split_dns = missing-colon\n").contains("split_dns"));
+        assert!(parse_min_config_err("split_dns = singlelabel:10.0.0.53\n").contains("split_dns"));
+        assert!(parse_min_config_err("split_dns = corp.example:0.0.0.0\n").contains("split_dns"));
+        assert!(parse_min_config_err("split_dns = corp.example:224.0.0.1\n").contains("split_dns"));
+        assert!(
+            parse_min_config_err("split_dns = corp.example:10.0.0.53:0\n").contains("split_dns")
+        );
+    }
+
+    #[test]
+    fn mdns_config_defaults_and_parsing() {
+        let def = parse_min_config("");
+        assert!(!def.mdns_enabled);
+        assert!(def.mdns_services.is_empty());
+        assert!(def.mdns_interfaces.is_empty());
+        assert_eq!(def.mdns_rate_limit, DEFAULT_MDNS_RATE_LIMIT);
+
+        let full = parse_min_config(
+            "mdns = on\n\
+             mdns_services = _SSH._TCP.local, _http._tcp, _ssh._tcp\n\
+             mdns_services = _ipp._tcp\n\
+             mdns_interfaces = eth0, wlan0, eth0\n\
+             mdns_rate_limit = 50\n",
+        );
+        assert!(full.mdns_enabled);
+        assert_eq!(
+            full.mdns_services,
+            vec!["_ssh._tcp", "_http._tcp", "_ipp._tcp"]
+        );
+        assert_eq!(full.mdns_interfaces, vec!["eth0", "wlan0"]);
+        assert_eq!(full.mdns_rate_limit, 50);
+
+        let dbg = format!("{full:?}");
+        assert!(dbg.contains("mdns_enabled: true"));
+        assert!(dbg.contains("mdns_rate_limit: 50"));
+    }
+
+    #[test]
+    fn mdns_config_rejects_invalid_values() {
+        assert!(parse_min_config_err("mdns = maybe\n").contains("mdns"));
+        assert!(parse_min_config_err("mdns_services = ssh._tcp\n").contains("mdns_services"));
+        assert!(parse_min_config_err("mdns_services = _ssh._sctp\n").contains("mdns_services"));
+        assert!(
+            parse_min_config_err("mdns_services = _bad._tcp._extra\n").contains("mdns_services")
+        );
+        assert!(parse_min_config_err("mdns_rate_limit = 0\n").contains("mdns_rate_limit"));
+        assert!(parse_min_config_err("mdns_rate_limit = -5\n").contains("mdns_rate_limit"));
+        assert!(parse_min_config_err("mdns_rate_limit = fast\n").contains("mdns_rate_limit"));
     }
 }

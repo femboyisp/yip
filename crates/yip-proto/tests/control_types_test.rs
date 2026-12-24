@@ -199,6 +199,14 @@ fn test_all_existing_control_response_variants_round_trip() {
                 last_answer_ms_ago: Some(1_500),
             }],
             netmap_key: Some("ab".repeat(32)),
+            routes_not_installed: vec![yip_proto::control::RouteNotInstalled {
+                route: "0.0.0.0/0".into(),
+                reason: "why".into(),
+            }],
+            route_warnings: vec!["careful".into()],
+            device_name: Some("laptop".to_string()),
+            network_name: Some("yip".to_string()),
+            dns_suffix: Some("internal".to_string()),
         },
         ControlResponse::ListPeers {
             ok: true,
@@ -219,6 +227,9 @@ fn test_all_existing_control_response_variants_round_trip() {
                 fec_ratio_pct: 12,
                 cert_status: "CA valid".to_string(),
                 allowed_ips: vec!["10.42.0.3/32".to_string()],
+                name: Some("peer-3".to_string()),
+                name_source: Some("local_alias".to_string()),
+                name_collision: false,
             }],
         },
         ControlResponse::CertStatus {
@@ -661,6 +672,9 @@ fn test_peer_state_and_peer_stats_serde() {
         fec_ratio_pct: 10,
         cert_status: "CA valid".to_string(),
         allowed_ips: Vec::new(),
+        name: None,
+        name_source: None,
+        name_collision: false,
     };
 
     let json = serde_json::to_string(&stats).unwrap();
@@ -834,4 +848,13 @@ fn fec_status_without_adaptive_block_still_parses() {
         ControlResponse::FecStatus { adaptive, .. } => assert_eq!(adaptive, None),
         other => panic!("expected FecStatus, got {other:?}"),
     }
+}
+
+#[test]
+fn a_short_list_says_how_many_it_leaves_out() {
+    use yip_proto::control::short_list;
+    let l = ["a", "b", "c"].map(String::from);
+    assert_eq!(short_list(&[], 2), "");
+    assert_eq!(short_list(&l[..2], 2), "a, b");
+    assert_eq!(short_list(&l, 2), "a, b and 1 more");
 }

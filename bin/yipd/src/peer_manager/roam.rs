@@ -89,8 +89,6 @@ pub(super) struct RoamState {
     /// When a move was last logged, and the moves since.
     logged: Option<std::time::Instant>,
     unlogged: u32,
-    /// A worker's queue dropped the last `ShardMsg::PeerRoamed`: say it again.
-    announce: bool,
 }
 
 /// What came of an acknowledgement of a challenge.
@@ -105,7 +103,7 @@ enum Answer {
 impl RoamState {
     /// Whether `tick` has anything to do for this peer.
     pub(super) fn pending(&self) -> bool {
-        self.announce || !self.candidates.is_empty()
+        !self.candidates.is_empty()
     }
 
     /// Begin to challenge `addr`, unless it already is or too many were begun
@@ -357,30 +355,13 @@ impl PeerManager {
         let old = self.peers[idx].endpoint.filter(|&old| old != addr);
         self.move_endpoint(idx, addr);
         if self.num_shards > 1 {
-            self.announce_roam(idx);
+            let peer_pk = self.peers[idx].pubkey;
+            self.shard_msgs
+                .push(crate::sharding::ShardMsg::PeerRoamed { peer_pk, addr });
         }
         if let Some(old) = old {
             let id = self.peers[idx].roam.fresh_id(challenge_id);
             self.peers[idx].roam.start_left(old, id, now_ms);
-            self.wake_peer(idx);
-        }
-    }
-
-    fn announce_roam(&mut self, idx: usize) {
-        self.peers[idx].roam.announce = false;
-        let Some(addr) = self.peers[idx].endpoint else {
-            return;
-        };
-        let peer_pk = self.peers[idx].pubkey;
-        self.shard_msgs
-            .push(crate::sharding::ShardMsg::PeerRoamed { peer_pk, addr });
-    }
-
-    /// Shard 0: a worker's queue dropped the `PeerRoamed` for `peer_pk`. The
-    /// next tick sends it again.
-    pub fn roam_lost(&mut self, peer_pk: &[u8; 32]) {
-        if let Some(idx) = self.index_of_pubkey(peer_pk) {
-            self.peers[idx].roam.announce = true;
             self.wake_peer(idx);
         }
     }
@@ -411,9 +392,6 @@ impl PeerManager {
             }
             self.write_endpoint(idx, Some(addr));
             let now = std::time::Instant::now();
-            if old.map(|o| o.ip()) != Some(addr.ip()) {
-                self.repin_after_roam(idx, now);
-            }
             match self.peers[idx].roam.log_move(now) {
                 Some(0) => {
                     eprintln!("peer_manager: relearn_endpoint: peer {idx} roamed to {addr}");
@@ -431,13 +409,10 @@ impl PeerManager {
     }
 
     /// Queue the challenges of peer `idx` that are due in `tick_egress`,
-    /// sealed under its current epoch, and any lost announcement.
+    /// sealed under its current epoch.
     pub(super) fn tick_roam(&mut self, idx: usize, now_ms: u64) {
         if !self.peers[idx].roam.pending() {
             return;
-        }
-        if self.peers[idx].roam.announce {
-            self.announce_roam(idx);
         }
         for (addr, id) in self.peers[idx].roam.due(now_ms) {
             let PeerSessionState::Established(epochs) = &mut self.peers[idx].state else {

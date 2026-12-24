@@ -1307,6 +1307,11 @@ pub fn dispatch_cmd(
                 mesh_ipv4: pm.local_ipv4().map(|(ip, prefix)| format!("{ip}/{prefix}")),
                 relays: pm.relay_status(),
                 netmap_key: pm.netmap_key_status(),
+                routes_not_installed: pm.routes_not_installed(),
+                route_warnings: pm.route_warnings(),
+                device_name: pm.resolved_local_device_name(),
+                network_name: Some(pm.network_name().to_string()),
+                dns_suffix: Some(pm.dns_suffix().to_string()),
             }
         }
         ControlCmd::ListPeers => {
@@ -1360,22 +1365,21 @@ pub fn dispatch_cmd(
                 kem: None,
                 pq_public_key: parsed_pq_pk,
             };
-            if let Some(tr) = transport {
-                match pm.add_peer_with_transport(cfg, Some(tr)) {
-                    Ok(()) => ControlResponse::Ack {
+            let added = match transport {
+                Some(tr) => pm.add_peer_with_transport(cfg, Some(tr)),
+                None => pm.add_peer(cfg),
+            };
+            match added {
+                Ok(()) => {
+                    // Operator-owned: the controller never takes it over.
+                    pm.mark_operator_peer(pk);
+                    pm.sync_kernel_routes();
+                    ControlResponse::Ack {
                         ok: true,
                         message: "peer added".into(),
-                    },
-                    Err(e) => ControlResponse::err(e),
+                    }
                 }
-            } else {
-                match pm.add_peer(cfg) {
-                    Ok(()) => ControlResponse::Ack {
-                        ok: true,
-                        message: "peer added".into(),
-                    },
-                    Err(e) => ControlResponse::err(e),
-                }
+                Err(e) => ControlResponse::err(e),
             }
         }
         ControlCmd::RemovePeer { public_key } => {
@@ -1392,10 +1396,13 @@ pub fn dispatch_cmd(
                 }
             };
             match pm.remove_peer(&pk) {
-                Ok(()) => ControlResponse::Ack {
-                    ok: true,
-                    message: "peer removed".into(),
-                },
+                Ok(()) => {
+                    pm.sync_kernel_routes();
+                    ControlResponse::Ack {
+                        ok: true,
+                        message: "peer removed".into(),
+                    }
+                }
                 Err(e) => ControlResponse::err(e),
             }
         }
@@ -1775,6 +1782,135 @@ pub fn dispatch_cmd(
             let config = pm.get_active_config();
             ControlResponse::Config { ok: true, config }
         }
+        ControlCmd::Rename { name } => {
+            let now_ms = pm
+                .last_tick_ms()
+                .max(start_time.elapsed().as_millis() as u64);
+            match pm.rename_local(&name, now_ms) {
+                Ok((validated, dgs)) => {
+                    pm.enqueue_tick_egress(dgs);
+                    ControlResponse::Ack {
+                        ok: true,
+                        message: format!("renamed local device to {validated}"),
+                    }
+                }
+                Err(e) => ControlResponse::err(e),
+            }
+        }
+        ControlCmd::DnsStatus => {
+            if let Some(handle) = pm.dns_handle() {
+                let st = handle.status();
+                let split_rules = st
+                    .split_rules
+                    .into_iter()
+                    .map(|r| SplitDnsRuleInfo {
+                        domain: r.domain,
+                        upstreams: r.upstreams.into_iter().map(|u| u.to_string()).collect(),
+                        origin: match r.origin {
+                            yip_dns::split::RuleOrigin::Local => "local".to_owned(),
+                            yip_dns::split::RuleOrigin::Controller => "ctrl".to_owned(),
+                        },
+                    })
+                    .collect();
+                ControlResponse::DnsStatus {
+                    ok: true,
+                    enabled: st.enabled,
+                    listen_addr: st.listen_addr.map(|a| a.to_string()),
+                    os_backend: st.os_backend,
+                    mesh_domain: st.mesh_domain,
+                    fallback_upstreams: st
+                        .fallback_upstreams
+                        .into_iter()
+                        .map(|u| u.to_string())
+                        .collect(),
+                    split_rules,
+                }
+            } else {
+                ControlResponse::DnsStatus {
+                    ok: true,
+                    enabled: false,
+                    listen_addr: None,
+                    os_backend: "none".to_owned(),
+                    mesh_domain: format!("{}.{}", pm.network_name(), pm.dns_suffix()),
+                    fallback_upstreams: Vec::new(),
+                    split_rules: Vec::new(),
+                }
+            }
+        }
+        ControlCmd::DnsLookup { name } => {
+            let (mesh_domain, resolved) = if let Some(handle) = pm.dns_handle() {
+                let snap = handle.snapshot();
+                (snap.mesh_domain.clone(), handle.lookup(&name))
+            } else {
+                let domain = format!("{}.{}", pm.network_name(), pm.dns_suffix());
+                let trimmed = name.trim().strip_suffix('.').unwrap_or(name.trim());
+                let entry = if trimmed.is_empty() {
+                    None
+                } else {
+                    let lower = trimmed.to_ascii_lowercase();
+                    let suffix = format!(".{}", domain.to_ascii_lowercase());
+                    let label = lower.strip_suffix(&suffix).unwrap_or(&lower);
+                    pm.name_table().by_name(label).cloned()
+                };
+                (domain, entry)
+            };
+            match resolved {
+                Some(entry) => {
+                    let fqdn = format!("{}.{mesh_domain}", entry.name);
+                    ControlResponse::DnsLookup {
+                        ok: true,
+                        query: name,
+                        found: true,
+                        canonical_name: Some(entry.name),
+                        fqdn: Some(fqdn),
+                        ipv6: Some(entry.ipv6.to_string()),
+                        ipv4: entry.ipv4.map(|v4| v4.to_string()),
+                        source: Some(entry.source.as_str().to_owned()),
+                    }
+                }
+                None => ControlResponse::DnsLookup {
+                    ok: true,
+                    query: name,
+                    found: false,
+                    canonical_name: None,
+                    fqdn: None,
+                    ipv6: None,
+                    ipv4: None,
+                    source: None,
+                },
+            }
+        }
+        ControlCmd::MdnsStatus => {
+            if let Some(handle) = pm.mdns_handle() {
+                let st = handle.status();
+                let reflected_services = st
+                    .reflected_services
+                    .into_iter()
+                    .map(|s| MdnsServiceInfo {
+                        service_type: s.service_type,
+                        instance: s.instance_name,
+                        host: s.target.unwrap_or_default(),
+                        port: s.port.unwrap_or(0),
+                        peer_node_id: s.peer.iter().map(|b| format!("{b:02x}")).collect(),
+                    })
+                    .collect();
+                ControlResponse::MdnsStatus {
+                    ok: true,
+                    enabled: st.enabled,
+                    services: st.services,
+                    interfaces: st.bound_interfaces,
+                    reflected_services,
+                }
+            } else {
+                ControlResponse::MdnsStatus {
+                    ok: true,
+                    enabled: false,
+                    services: Vec::new(),
+                    interfaces: Vec::new(),
+                    reflected_services: Vec::new(),
+                }
+            }
+        }
     }
 }
 
@@ -1915,6 +2051,21 @@ pub fn sparkline(values: &[f64]) -> String {
         .collect()
 }
 
+/// One line per reason, its routes first.
+fn not_routed(routes: &[RouteNotInstalled]) -> Vec<String> {
+    let mut by_reason: Vec<(&str, Vec<String>)> = Vec::new();
+    for r in routes {
+        match by_reason.iter_mut().find(|(why, _)| *why == r.reason) {
+            Some((_, l)) => l.push(r.route.clone()),
+            None => by_reason.push((&r.reason, vec![r.route.clone()])),
+        }
+    }
+    by_reason
+        .iter()
+        .map(|(why, l)| format!("{}: {why}", short_list(l, 4)))
+        .collect()
+}
+
 /// Format the text output for CLI daemon status.
 pub fn format_cli_status(resp: &ControlResponse) -> Result<String, &str> {
     match resp {
@@ -1933,6 +2084,11 @@ pub fn format_cli_status(resp: &ControlResponse) -> Result<String, &str> {
             mesh_ipv4,
             relays,
             netmap_key,
+            routes_not_installed,
+            route_warnings,
+            device_name,
+            network_name,
+            dns_suffix,
         } => {
             if !ok {
                 return Err("daemon reported status error");
@@ -1941,6 +2097,12 @@ pub fn format_cli_status(resp: &ControlResponse) -> Result<String, &str> {
             let mut out = String::new();
             let _ = writeln!(out, "\x1b[1;32m●\x1b[0m \x1b[1myipd\x1b[0m v{version}");
             let _ = writeln!(out, "  Device:     \x1b[1m{device}\x1b[0m");
+            if let Some(name) = device_name {
+                let _ = writeln!(out, "  Name:       \x1b[1m{name}\x1b[0m");
+            }
+            if let (Some(net), Some(suffix)) = (network_name, dns_suffix) {
+                let _ = writeln!(out, "  DNS Zone:   {net}.{suffix}");
+            }
             let _ = writeln!(out, "  Mesh IPv6:  \x1b[36m{node_addr}\x1b[0m");
             if let Some(ip4) = mesh_ipv4 {
                 let _ = writeln!(out, "  Mesh IPv4:  \x1b[36m{ip4}\x1b[0m");
@@ -1989,6 +2151,12 @@ pub fn format_cli_status(resp: &ControlResponse) -> Result<String, &str> {
                 Some(key) => {
                     let _ = writeln!(out, "  Netmap:     \x1b[32mverified\x1b[0m (key {key})");
                 }
+            }
+            for text in not_routed(routes_not_installed) {
+                let _ = writeln!(out, "  Not routed: \x1b[33m{text}\x1b[0m");
+            }
+            for text in route_warnings {
+                let _ = writeln!(out, "  Routes:     \x1b[33m{text}\x1b[0m");
             }
             if *spsc_queue_drops > 0 {
                 let _ = writeln!(out, "  Ring Drops: \x1b[31m{spsc_queue_drops}\x1b[0m");
@@ -2158,8 +2326,17 @@ pub fn show_peers(query: &mut Query<'_>, json: bool, out: &mut dyn Write) -> Res
                     _ => format!("\x1b[90m{}\x1b[0m", p.state),
                 };
                 let cert_colored = cert_colored(&p.cert_status);
-                let peer_str = match &p.alias {
-                    Some(alias) if !alias.is_empty() => format!("{} ({alias})", p.node_addr),
+                let peer_str = match (&p.name, &p.alias) {
+                    (Some(name), _) if !name.is_empty() => {
+                        let collision = if p.name_collision { "!" } else { "" };
+                        let src = p
+                            .name_source
+                            .as_deref()
+                            .map(|s| format!(" [{s}]"))
+                            .unwrap_or_default();
+                        format!("{} ({name}{collision}{src})", p.node_addr)
+                    }
+                    (_, Some(alias)) if !alias.is_empty() => format!("{} ({alias})", p.node_addr),
                     _ => p.node_addr.to_string(),
                 };
                 wr(writeln!(
@@ -3737,6 +3914,214 @@ pub fn reload(
     }
 }
 
+/// Rename this node's local device name via the control socket (#383).
+pub fn rename(
+    query: &mut Query<'_>,
+    name: &str,
+    json: bool,
+    out: &mut dyn Write,
+) -> std::io::Result<()> {
+    let resp = query(ControlCmd::Rename {
+        name: name.to_string(),
+    })
+    .map_err(std::io::Error::other)?;
+    if json {
+        let text = serde_json::to_string_pretty(&resp).map_err(std::io::Error::other)?;
+        return writeln!(out, "{text}");
+    }
+    match resp {
+        ControlResponse::Ack { ok, message } => {
+            if ok {
+                writeln!(out, "\x1b[1;32m✓\x1b[0m {message}")
+            } else {
+                Err(std::io::Error::other(message))
+            }
+        }
+        ControlResponse::Err { error, .. } => Err(std::io::Error::other(error)),
+        other => Err(std::io::Error::other(format!(
+            "unexpected response: {other:?}"
+        ))),
+    }
+}
+
+/// Inspect runtime DNS stub resolver and split-DNS status via the control socket (#383, #375).
+pub fn dns_status(query: &mut Query<'_>, json: bool, out: &mut dyn Write) -> std::io::Result<()> {
+    let resp = query(ControlCmd::DnsStatus).map_err(std::io::Error::other)?;
+    if json {
+        let text = serde_json::to_string_pretty(&resp).map_err(std::io::Error::other)?;
+        return writeln!(out, "{text}");
+    }
+    match resp {
+        ControlResponse::DnsStatus {
+            ok,
+            enabled,
+            listen_addr,
+            os_backend,
+            mesh_domain,
+            fallback_upstreams,
+            split_rules,
+        } => {
+            if !ok {
+                return Err(std::io::Error::other("failed to retrieve DNS status"));
+            }
+            writeln!(out, "DNS Status:")?;
+            writeln!(
+                out,
+                "  Enabled:            {}",
+                if enabled { "yes" } else { "no" }
+            )?;
+            writeln!(
+                out,
+                "  Listen Address:     {}",
+                listen_addr.as_deref().unwrap_or("(none)")
+            )?;
+            writeln!(out, "  OS Backend:         {os_backend}")?;
+            writeln!(out, "  Mesh Domain:        {mesh_domain}")?;
+            if fallback_upstreams.is_empty() {
+                writeln!(out, "  Fallback Upstreams: (none)")?;
+            } else {
+                writeln!(
+                    out,
+                    "  Fallback Upstreams: {}",
+                    fallback_upstreams.join(", ")
+                )?;
+            }
+            if split_rules.is_empty() {
+                writeln!(out, "  Split-DNS Rules:    (none)")?;
+            } else {
+                writeln!(out, "  Split-DNS Rules ({}):", split_rules.len())?;
+                for rule in split_rules {
+                    writeln!(
+                        out,
+                        "    - {} -> [{}] ({})",
+                        rule.domain,
+                        rule.upstreams.join(", "),
+                        rule.origin
+                    )?;
+                }
+            }
+            Ok(())
+        }
+        ControlResponse::Err { error, .. } => Err(std::io::Error::other(error)),
+        other => Err(std::io::Error::other(format!(
+            "unexpected response: {other:?}"
+        ))),
+    }
+}
+
+/// Query the daemon's `NameTable` directly via the control socket (#383).
+pub fn dns_lookup(
+    query: &mut Query<'_>,
+    name: &str,
+    json: bool,
+    out: &mut dyn Write,
+) -> std::io::Result<()> {
+    let resp = query(ControlCmd::DnsLookup {
+        name: name.to_string(),
+    })
+    .map_err(std::io::Error::other)?;
+    if json {
+        let text = serde_json::to_string_pretty(&resp).map_err(std::io::Error::other)?;
+        return writeln!(out, "{text}");
+    }
+    match resp {
+        ControlResponse::DnsLookup {
+            ok,
+            query: q,
+            found,
+            canonical_name,
+            fqdn,
+            ipv6,
+            ipv4,
+            source,
+        } => {
+            if !ok {
+                return Err(std::io::Error::other("DNS lookup failed"));
+            }
+            if !found {
+                writeln!(out, "DNS Lookup: {q} (not found)")?;
+                return Ok(());
+            }
+            writeln!(out, "DNS Lookup: {q}")?;
+            if let Some(c) = canonical_name {
+                writeln!(out, "  Name:   {c}")?;
+            }
+            if let Some(f) = fqdn {
+                writeln!(out, "  FQDN:   {f}")?;
+            }
+            if let Some(v6) = ipv6 {
+                writeln!(out, "  IPv6:   {v6}")?;
+            }
+            if let Some(v4) = ipv4 {
+                writeln!(out, "  IPv4:   {v4}")?;
+            }
+            if let Some(s) = source {
+                writeln!(out, "  Source: {s}")?;
+            }
+            Ok(())
+        }
+        ControlResponse::Err { error, .. } => Err(std::io::Error::other(error)),
+        other => Err(std::io::Error::other(format!(
+            "unexpected response: {other:?}"
+        ))),
+    }
+}
+
+/// Inspect runtime opt-in mDNS / DNS-SD mesh reflector status via the control socket (#383).
+pub fn mdns_status(query: &mut Query<'_>, json: bool, out: &mut dyn Write) -> std::io::Result<()> {
+    let resp = query(ControlCmd::MdnsStatus).map_err(std::io::Error::other)?;
+    if json {
+        let text = serde_json::to_string_pretty(&resp).map_err(std::io::Error::other)?;
+        return writeln!(out, "{text}");
+    }
+    match resp {
+        ControlResponse::MdnsStatus {
+            ok,
+            enabled,
+            services,
+            interfaces,
+            reflected_services,
+        } => {
+            if !ok {
+                return Err(std::io::Error::other("failed to retrieve mDNS status"));
+            }
+            writeln!(out, "mDNS Status:")?;
+            writeln!(
+                out,
+                "  Enabled:            {}",
+                if enabled { "yes" } else { "no" }
+            )?;
+            if services.is_empty() {
+                writeln!(out, "  Services:           (none)")?;
+            } else {
+                writeln!(out, "  Services:           {}", services.join(", "))?;
+            }
+            if interfaces.is_empty() {
+                writeln!(out, "  Interfaces:         (none)")?;
+            } else {
+                writeln!(out, "  Interfaces:         {}", interfaces.join(", "))?;
+            }
+            if reflected_services.is_empty() {
+                writeln!(out, "  Reflected Services: (none)")?;
+            } else {
+                writeln!(out, "  Reflected Services ({}):", reflected_services.len())?;
+                for svc in reflected_services {
+                    writeln!(
+                        out,
+                        "    - {} ({}) -> {}:{} [peer {}]",
+                        svc.instance, svc.service_type, svc.host, svc.port, svc.peer_node_id
+                    )?;
+                }
+            }
+            Ok(())
+        }
+        ControlResponse::Err { error, .. } => Err(std::io::Error::other(error)),
+        other => Err(std::io::Error::other(format!(
+            "unexpected response: {other:?}"
+        ))),
+    }
+}
+
 /// Inspect active running daemon configuration.
 pub fn run_cli_config(socket_path: &Path, json: bool) -> std::io::Result<()> {
     show_config(
@@ -4489,6 +4874,11 @@ mod tests {
             mesh_ipv4: None,
             relays: Vec::new(),
             netmap_key: None,
+            routes_not_installed: Vec::new(),
+            route_warnings: Vec::new(),
+            device_name: None,
+            network_name: None,
+            dns_suffix: None,
         };
         let text_zero = format_cli_status(&resp_zero).unwrap();
         assert!(!text_zero.contains("Ring Drops"));
@@ -4512,6 +4902,11 @@ mod tests {
             mesh_ipv4: None,
             relays: Vec::new(),
             netmap_key: None,
+            routes_not_installed: Vec::new(),
+            route_warnings: Vec::new(),
+            device_name: None,
+            network_name: None,
+            dns_suffix: None,
         };
         let text_nonzero = format_cli_status(&resp_nonzero).unwrap();
         assert!(text_nonzero.contains("Ring Drops: \x1b[31m42\x1b[0m\n"));
@@ -4547,6 +4942,11 @@ mod tests {
             mesh_ipv4: None,
             relays: Vec::new(),
             netmap_key: None,
+            routes_not_installed: Vec::new(),
+            route_warnings: Vec::new(),
+            device_name: None,
+            network_name: None,
+            dns_suffix: None,
         };
         assert_eq!(
             format_cli_status(&resp_not_ok),
@@ -4572,6 +4972,11 @@ mod tests {
                 mesh_ipv4: None,
                 relays: Vec::new(),
                 netmap_key,
+                routes_not_installed: Vec::new(),
+                route_warnings: Vec::new(),
+                device_name: None,
+                network_name: None,
+                dns_suffix: None,
             })
             .unwrap()
         };
@@ -4588,6 +4993,51 @@ mod tests {
         assert!(text.contains("refused"), "{text}");
         assert!(text.contains("(no pin: set control_public=)"), "{text}");
         assert!(!text.contains("verified"), "{text}");
+    }
+
+    #[test]
+    fn status_shows_the_routes_that_are_not_in() {
+        let with = |routes: &[(&str, &str)]| {
+            format_cli_status(&ControlResponse::Status {
+                ok: true,
+                version: "0.1.0".into(),
+                node_addr: "fd00::1".into(),
+                device: "yip0".into(),
+                public_key: "".into(),
+                listen_port: 0,
+                network_id: "".into(),
+                peers_count: 0,
+                uptime_secs: 1,
+                ca_status: None,
+                spsc_queue_drops: 0,
+                mesh_ipv4: None,
+                relays: Vec::new(),
+                netmap_key: None,
+                routes_not_installed: routes
+                    .iter()
+                    .map(|(route, reason)| RouteNotInstalled {
+                        route: route.to_string(),
+                        reason: reason.to_string(),
+                    })
+                    .collect(),
+                route_warnings: routes.iter().map(|r| format!("about {}", r.0)).collect(),
+                device_name: None,
+                network_name: None,
+                dns_suffix: None,
+            })
+            .unwrap()
+        };
+        assert!(!with(&[]).contains("Not routed"));
+        let full = crate::ctrl_routes::FULL_TUNNEL;
+        let text = with(&[("0.0.0.0/0", full), ("10.9.0.0/16", "x"), ("::/0", full)]);
+        assert_eq!(text.matches("Not routed:").count(), 2, "{text}");
+        assert!(text.contains(&format!("0.0.0.0/0, ::/0: {full}")), "{text}");
+        assert!(text.contains("10.9.0.0/16: x"), "{text}");
+        assert!(
+            text.contains("Routes:     \x1b[33mabout 10.9.0.0/16"),
+            "{text}"
+        );
+        assert!(text.contains("not supported yet"), "{text}");
     }
 
     #[test]
@@ -5108,6 +5558,9 @@ mod tests {
             fec_ratio_pct: 3,
             cert_status: "CA valid".into(),
             alias: None,
+            name: None,
+            name_source: None,
+            name_collision: false,
             allowed_ips: Vec::new(),
         };
 
@@ -5127,6 +5580,9 @@ mod tests {
             fec_ratio_pct: 0,
             cert_status: "CA valid".into(),
             alias: None,
+            name: None,
+            name_source: None,
+            name_collision: false,
             allowed_ips: Vec::new(),
         };
 
@@ -5193,6 +5649,9 @@ mod tests {
             fec_ratio_pct: 0,
             cert_status: "CA valid".into(),
             alias: None,
+            name: None,
+            name_source: None,
+            name_collision: false,
             allowed_ips: Vec::new(),
         };
         let (mut hist, mut tx, mut rx, mut first) = (Vec::new(), 0u64, 0u64, true);
@@ -6525,5 +6984,501 @@ mod tests {
             resp_line.contains("exceeds maximum size limit"),
             "oversized line must be rejected: {resp_line}"
         );
+    }
+
+    #[test]
+    fn test_rename_rbac_and_dispatch() {
+        use super::{admit, dispatch_cmd, ControlCmd, ControlResponse, ErrorCode, Grant};
+        use yip_proto::control::ControlTier::{Admin, Operate, Read};
+
+        let rename_cmd = ControlCmd::Rename {
+            name: "laptop".into(),
+        };
+        assert_eq!(rename_cmd.tier(), Admin);
+        assert!(rename_cmd.is_privileged());
+
+        let code = |r: Result<Option<&'static str>, (ErrorCode, String)>| r.map_err(|(c, _)| c);
+        assert_eq!(
+            code(admit(
+                &rename_cmd,
+                Grant {
+                    tier: Read,
+                    owner: false
+                },
+                1
+            )),
+            Err(ErrorCode::Forbidden)
+        );
+        assert_eq!(
+            code(admit(
+                &rename_cmd,
+                Grant {
+                    tier: Operate,
+                    owner: false,
+                },
+                1
+            )),
+            Err(ErrorCode::Forbidden)
+        );
+        assert_eq!(
+            code(admit(
+                &rename_cmd,
+                Grant {
+                    tier: Admin,
+                    owner: false,
+                },
+                1
+            )),
+            Ok(None)
+        );
+
+        // Dispatch: invalid reserved label ("wpad") fails.
+        let (mut pm, start) = setup_test_peer_manager();
+        let bad_resp = dispatch_cmd(
+            &mut pm,
+            ControlCmd::Rename {
+                name: "wpad".into(),
+            },
+            "yip0",
+            start,
+        );
+        assert!(
+            matches!(bad_resp, ControlResponse::Err { ok: false, .. }),
+            "expected error for reserved label 'wpad', got {bad_resp:?}"
+        );
+
+        // Dispatch: valid label succeeds and updates Status.device_name.
+        let ok_resp = dispatch_cmd(&mut pm, rename_cmd, "yip0", start);
+        assert!(
+            matches!(ok_resp, ControlResponse::Ack { ok: true, .. }),
+            "expected Ack for valid rename, got {ok_resp:?}"
+        );
+        match dispatch_cmd(&mut pm, ControlCmd::Status, "yip0", start) {
+            ControlResponse::Status {
+                device_name,
+                network_name,
+                dns_suffix,
+                ..
+            } => {
+                assert_eq!(device_name.as_deref(), Some("laptop"));
+                assert_eq!(network_name.as_deref(), Some("yip"));
+                assert_eq!(dns_suffix.as_deref(), Some("internal"));
+            }
+            other => panic!("expected Status, got {other:?}"),
+        }
+
+        // Dispatch: CA-pinned node refuses local rename.
+        use ed25519_dalek::Signer;
+        let ca = ed25519_dalek::SigningKey::from_bytes(&[0x42; 32]);
+        let local = yip_crypto::generate_keypair();
+        let sign_sk = ed25519_dalek::SigningKey::from_bytes(&local.private);
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        let mut pinned_cert = yip_membership::Cert {
+            version: 1,
+            network_id: [0x11; 16],
+            member_pubkey: local.public,
+            member_sign_pubkey: sign_sk.verifying_key().to_bytes(),
+            not_before: now - 60,
+            not_after: now + 3600,
+            tags: vec![(yip_membership::TAG_DEVICE_NAME, b"pinned-box".to_vec())],
+            ca_sig: [0u8; 64],
+        };
+        let body = yip_membership::cert::cert_signing_body(&pinned_cert);
+        pinned_cert.ca_sig = ca.sign(&body).to_bytes();
+        let roots = yip_membership::RootSet {
+            version: 0,
+            roots: Vec::new(),
+            pq_keys: Default::default(),
+            ca_sig: [0u8; 64],
+        };
+        let membership = crate::membership::Membership::new(
+            vec![ca.verifying_key().to_bytes()],
+            [0x11; 16],
+            pinned_cert,
+            local.private,
+            roots,
+            Vec::new(),
+        );
+        let mut pm_pinned = crate::peer_manager::PeerManager::new(
+            local.private,
+            local.public,
+            &[],
+            crate::mode::TunnelMode::L3Tun,
+            None,
+            Some(membership),
+            false,
+        );
+        let pinned_resp = dispatch_cmd(
+            &mut pm_pinned,
+            ControlCmd::Rename {
+                name: "other".into(),
+            },
+            "yip0",
+            start,
+        );
+        match pinned_resp {
+            ControlResponse::Err {
+                ok: false, error, ..
+            } => {
+                assert!(
+                    error.contains("CA-pinned"),
+                    "expected CA-pinned error, got: {error}"
+                );
+            }
+            other => panic!("expected Err for CA-pinned rename, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn test_dns_status_and_lookup_rbac_and_dispatch() {
+        use super::{admit, dispatch_cmd, ControlCmd, ControlResponse, Grant};
+        use yip_proto::control::ControlTier::Read;
+
+        let status_cmd = ControlCmd::DnsStatus;
+        let lookup_cmd = ControlCmd::DnsLookup {
+            name: "laptop".into(),
+        };
+        assert_eq!(status_cmd.tier(), Read);
+        assert_eq!(lookup_cmd.tier(), Read);
+        assert!(!status_cmd.is_privileged());
+        assert!(!lookup_cmd.is_privileged());
+
+        let read_grant = Grant {
+            tier: Read,
+            owner: false,
+        };
+        assert_eq!(admit(&status_cmd, read_grant, 1), Ok(None));
+        assert_eq!(admit(&lookup_cmd, read_grant, 1), Ok(None));
+
+        // Dispatch without a running DnsHandle: enabled=false, lookup still queries NameTable.
+        let (mut pm, start) = setup_test_peer_manager();
+        let _ = pm.rename_local("laptop", 1_000).unwrap();
+
+        match dispatch_cmd(&mut pm, ControlCmd::DnsStatus, "yip0", start) {
+            ControlResponse::DnsStatus {
+                ok: true,
+                enabled: false,
+                listen_addr: None,
+                os_backend,
+                mesh_domain,
+                fallback_upstreams,
+                split_rules,
+            } => {
+                assert_eq!(os_backend, "none");
+                assert_eq!(mesh_domain, "yip.internal");
+                assert!(fallback_upstreams.is_empty());
+                assert!(split_rules.is_empty());
+            }
+            other => panic!("expected disabled DnsStatus, got {other:?}"),
+        }
+
+        match dispatch_cmd(
+            &mut pm,
+            ControlCmd::DnsLookup {
+                name: "LAPTOP.yip.internal.".into(),
+            },
+            "yip0",
+            start,
+        ) {
+            ControlResponse::DnsLookup {
+                ok: true,
+                found: true,
+                canonical_name,
+                fqdn,
+                ipv6,
+                source,
+                ..
+            } => {
+                assert_eq!(canonical_name.as_deref(), Some("laptop"));
+                assert_eq!(fqdn.as_deref(), Some("laptop.yip.internal"));
+                assert!(ipv6.is_some());
+                assert!(source.is_some());
+            }
+            other => panic!("expected found DnsLookup, got {other:?}"),
+        }
+
+        match dispatch_cmd(
+            &mut pm,
+            ControlCmd::DnsLookup {
+                name: "no-such-host".into(),
+            },
+            "yip0",
+            start,
+        ) {
+            ControlResponse::DnsLookup {
+                ok: true,
+                found: false,
+                canonical_name: None,
+                ..
+            } => {}
+            other => panic!("expected not-found DnsLookup, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn test_mdns_status_rbac_and_dispatch() {
+        use super::{admit, dispatch_cmd, ControlCmd, ControlResponse, Grant};
+        use yip_proto::control::ControlTier::Read;
+
+        let cmd = ControlCmd::MdnsStatus;
+        assert_eq!(cmd.tier(), Read);
+        assert!(!cmd.is_privileged());
+
+        let read_grant = Grant {
+            tier: Read,
+            owner: false,
+        };
+        assert_eq!(admit(&cmd, read_grant, 1), Ok(None));
+
+        // Dispatch without a running MdnsHandle: enabled=false, empty lists.
+        let (mut pm, start) = setup_test_peer_manager();
+        match dispatch_cmd(&mut pm, ControlCmd::MdnsStatus, "yip0", start) {
+            ControlResponse::MdnsStatus {
+                ok: true,
+                enabled: false,
+                services,
+                interfaces,
+                reflected_services,
+            } => {
+                assert!(services.is_empty());
+                assert!(interfaces.is_empty());
+                assert!(reflected_services.is_empty());
+            }
+            other => panic!("expected disabled MdnsStatus, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn test_rename_cli_status_and_show_peers_formatting() {
+        use super::{format_cli_status, show_peers, ControlResponse, PeerStats};
+
+        let status = ControlResponse::Status {
+            ok: true,
+            version: "0.1.0".into(),
+            node_addr: "fd00::1".parse().unwrap(),
+            device: "yip0".into(),
+            public_key: "aa".repeat(32),
+            listen_port: 51820,
+            network_id: "11".repeat(16),
+            peers_count: 1,
+            uptime_secs: 42,
+            ca_status: None,
+            spsc_queue_drops: 0,
+            mesh_ipv4: None,
+            relays: Vec::new(),
+            netmap_key: None,
+            device_name: Some("workstation".into()),
+            network_name: Some("corp".into()),
+            dns_suffix: Some("internal".into()),
+            routes_not_installed: Vec::new(),
+            route_warnings: Vec::new(),
+        };
+        let rendered_status = format_cli_status(&status).expect("status should format");
+        assert!(
+            rendered_status.contains("Name:") && rendered_status.contains("workstation"),
+            "status output missing device_name:\n{rendered_status}"
+        );
+        assert!(
+            rendered_status.contains("DNS Zone:") && rendered_status.contains("corp.internal"),
+            "status output missing network_name.dns_suffix:\n{rendered_status}"
+        );
+
+        let peers_resp = ControlResponse::ListPeers {
+            ok: true,
+            peers: vec![
+                PeerStats {
+                    public_key: [1u8; 32],
+                    node_addr: "fd00::2".parse().unwrap(),
+                    endpoint: Some("198.51.100.2:51820".parse().unwrap()),
+                    alias: None,
+                    name: Some("gateway-2".into()),
+                    name_source: Some("gossip_hint".into()),
+                    name_collision: true,
+                    state: "established".into(),
+                    rtt_ms: Some(12),
+                    tx_bytes: 100,
+                    rx_bytes: 200,
+                    tx_packets: 1,
+                    rx_packets: 2,
+                    transport: "udp".into(),
+                    cert_status: "valid".into(),
+                    fec_ratio_pct: 0,
+                    fec_recovered: 0,
+                    last_activity_ms: 0,
+                    allowed_ips: Vec::new(),
+                },
+                PeerStats {
+                    public_key: [2u8; 32],
+                    node_addr: "fd00::3".parse().unwrap(),
+                    endpoint: None,
+                    alias: None,
+                    name: Some("db".into()),
+                    name_source: Some("ca_pinned".into()),
+                    name_collision: false,
+                    state: "idle".into(),
+                    rtt_ms: None,
+                    tx_bytes: 0,
+                    rx_bytes: 0,
+                    tx_packets: 0,
+                    rx_packets: 0,
+                    transport: "udp".into(),
+                    cert_status: "valid".into(),
+                    fec_ratio_pct: 0,
+                    fec_recovered: 0,
+                    last_activity_ms: 0,
+                    allowed_ips: Vec::new(),
+                },
+                PeerStats {
+                    public_key: [3u8; 32],
+                    node_addr: "fd00::4".parse().unwrap(),
+                    endpoint: None,
+                    alias: Some("fallback-alias".into()),
+                    name: Some(String::new()),
+                    name_source: None,
+                    name_collision: false,
+                    state: "idle".into(),
+                    rtt_ms: None,
+                    tx_bytes: 0,
+                    rx_bytes: 0,
+                    tx_packets: 0,
+                    rx_packets: 0,
+                    transport: "udp".into(),
+                    cert_status: "valid".into(),
+                    fec_ratio_pct: 0,
+                    fec_recovered: 0,
+                    last_activity_ms: 0,
+                    allowed_ips: Vec::new(),
+                },
+            ],
+        };
+        let mut query = |_: super::ControlCmd| Ok(peers_resp.clone());
+        let mut buf = Vec::new();
+        show_peers(&mut query, false, &mut buf).expect("show_peers should succeed");
+        let rendered_peers = String::from_utf8(buf).unwrap();
+        assert!(
+            rendered_peers.contains("(gateway-2! [gossip_hint])"),
+            "show_peers missing colliding peer name/source/marker:\n{rendered_peers}"
+        );
+        assert!(
+            rendered_peers.contains("(db [ca_pinned])"),
+            "show_peers missing non-colliding peer name/source:\n{rendered_peers}"
+        );
+        assert!(
+            rendered_peers.contains("(fallback-alias)"),
+            "show_peers should fall back to alias when name is empty:\n{rendered_peers}"
+        );
+        assert!(
+            !rendered_peers.contains("()"),
+            "show_peers must not render empty name parens:\n{rendered_peers}"
+        );
+    }
+
+    #[test]
+    fn test_cli_dns_lookup_found_not_found_and_error() {
+        use super::{dns_lookup, ControlResponse};
+
+        // Found case: ok=true, found=true renders full record.
+        let found_resp = ControlResponse::DnsLookup {
+            ok: true,
+            query: "alice".into(),
+            found: true,
+            canonical_name: Some("alice".into()),
+            fqdn: Some("alice.yip.internal".into()),
+            ipv6: Some("fd00::2".into()),
+            ipv4: Some("10.100.0.2".into()),
+            source: Some("ca_pinned".into()),
+        };
+        let mut out = Vec::new();
+        dns_lookup(&mut |_| Ok(found_resp.clone()), "alice", false, &mut out)
+            .expect("found lookup should succeed");
+        let rendered = String::from_utf8(out).unwrap();
+        assert!(rendered.contains("DNS Lookup: alice"));
+        assert!(rendered.contains("Name:   alice"));
+        assert!(rendered.contains("FQDN:   alice.yip.internal"));
+        assert!(rendered.contains("IPv6:   fd00::2"));
+        assert!(rendered.contains("IPv4:   10.100.0.2"));
+        assert!(rendered.contains("Source: ca_pinned"));
+        assert!(!rendered.contains("(not found)"));
+
+        // Not-found case: ok=true, found=false prints "(not found)".
+        let missing_resp = ControlResponse::DnsLookup {
+            ok: true,
+            query: "ghost".into(),
+            found: false,
+            canonical_name: None,
+            fqdn: None,
+            ipv6: None,
+            ipv4: None,
+            source: None,
+        };
+        let mut out = Vec::new();
+        dns_lookup(&mut |_| Ok(missing_resp.clone()), "ghost", false, &mut out)
+            .expect("not-found lookup should succeed");
+        let rendered = String::from_utf8(out).unwrap();
+        assert!(rendered.contains("DNS Lookup: ghost (not found)"));
+
+        // Failure case: ok=false returns an error.
+        let failed_resp = ControlResponse::DnsLookup {
+            ok: false,
+            query: "alice".into(),
+            found: false,
+            canonical_name: None,
+            fqdn: None,
+            ipv6: None,
+            ipv4: None,
+            source: None,
+        };
+        let mut out = Vec::new();
+        assert!(dns_lookup(&mut |_| Ok(failed_resp.clone()), "alice", false, &mut out).is_err());
+    }
+
+    #[test]
+    fn mdns_status_renders_human_json_and_errors_when_not_ok() {
+        let resp = super::ControlResponse::MdnsStatus {
+            ok: true,
+            enabled: true,
+            services: vec!["_ssh._tcp".to_owned()],
+            interfaces: vec!["eth0".to_owned()],
+            reflected_services: vec![super::MdnsServiceInfo {
+                instance: "box._ssh._tcp.local".to_owned(),
+                service_type: "_ssh._tcp".to_owned(),
+                host: "box.local".to_owned(),
+                port: 22,
+                peer_node_id: "0102".to_owned(),
+            }],
+        };
+        let mut q = |cmd: super::ControlCmd| {
+            assert_eq!(cmd, super::ControlCmd::MdnsStatus);
+            Ok(resp.clone())
+        };
+        let mut out = Vec::new();
+        mdns_status(&mut q, false, &mut out).expect("human mdns_status");
+        let text = String::from_utf8(out).unwrap();
+        assert!(text.contains("mDNS Status:"));
+        assert!(text.contains("yes"));
+        assert!(text.contains("_ssh._tcp"));
+        assert!(text.contains("eth0"));
+        assert!(text.contains("box._ssh._tcp.local"));
+
+        let mut json_out = Vec::new();
+        mdns_status(&mut q, true, &mut json_out).expect("json mdns_status");
+        assert!(String::from_utf8(json_out)
+            .unwrap()
+            .contains("\"_ssh._tcp\""));
+
+        let mut q_err = |_: super::ControlCmd| {
+            Ok(super::ControlResponse::MdnsStatus {
+                ok: false,
+                enabled: false,
+                services: Vec::new(),
+                interfaces: Vec::new(),
+                reflected_services: Vec::new(),
+            })
+        };
+        let mut err_out = Vec::new();
+        assert!(mdns_status(&mut q_err, false, &mut err_out).is_err());
     }
 }
