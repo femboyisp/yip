@@ -338,6 +338,7 @@ struct TxNotes {
     last_stall: Option<std::time::Instant>,
     /// A stall was noted and no recovery yet.
     noted: bool,
+    last_lost: Option<std::time::Instant>,
 }
 
 impl TxNotes {
@@ -352,6 +353,20 @@ impl TxNotes {
         }
         self.last_stall = Some(now);
         self.noted = true;
+        self.pending.push(note);
+    }
+
+    /// Every chunk lost, noted unless that was noted less than
+    /// [`TX_NOTE_EVERY`] ago (a chunk that keeps coming back late and being
+    /// lost again would otherwise repeat it at every stall).
+    fn chunks_lost(&mut self, now: std::time::Instant, note: TxRingNote) {
+        if self
+            .last_lost
+            .is_some_and(|t| now.saturating_duration_since(t) < TX_NOTE_EVERY)
+        {
+            return;
+        }
+        self.last_lost = Some(now);
         self.pending.push(note);
     }
 
@@ -1099,10 +1114,13 @@ impl XskQueue {
         }
         if lost == self.tx_pool && !self.all_lost_noted {
             self.all_lost_noted = true;
-            self.tx_notes.pending.push(TxRingNote::ChunksLost {
-                queue: self.queue_id,
-                chunks: lost as u64,
-            });
+            self.tx_notes.chunks_lost(
+                std::time::Instant::now(),
+                TxRingNote::ChunksLost {
+                    queue: self.queue_id,
+                    chunks: lost as u64,
+                },
+            );
         }
     }
 
@@ -1864,10 +1882,18 @@ pub fn open_xdp_data_path(
         listen,
         v6only,
         cfg,
-        &super::BusyRetry::STARTUP,
+        &super::BusyRetry {
+            deadline: Some(std::time::Instant::now() + STARTUP_BIND_DEADLINE),
+            ..super::BusyRetry::STARTUP
+        },
         &|| false,
     )
 }
+
+/// The longest startup spends retrying busy binds, over all queues: past
+/// it, each remaining queue gets one try (with 64 queues the per-queue
+/// retries alone could take about a minute).
+const STARTUP_BIND_DEADLINE: std::time::Duration = std::time::Duration::from_secs(10);
 
 /// [`open_xdp_data_path`], retrying a busy queue's bind as `retry` allows
 /// and giving up when `stop()` turns true ([`super::retry_busy`]).
@@ -1919,9 +1945,10 @@ pub fn open_xdp_data_path_with(
             .map_err(|e| super::with_context(format!("queue {q}"), e))?;
         binds.add_mode(q, xq.mode());
         tx_budget = Some(tx_budget.map_or(xq.tx_budget, |t| t.min(xq.tx_budget)));
-        zero_copy_once |= zero_copy_busy.is_some();
-        let busy =
-            zero_copy_busy.map(|e| format!("zero-copy bind busy ({e}), so bound in copy mode"));
+        if zero_copy_busy.is_some() {
+            zero_copy_once = true;
+        }
+        let busy = zero_copy_busy.map(|e| format!("busy ({e}), so bound in copy mode"));
         binds.add(
             xq.multi_buffer(),
             xq.need_wakeup(),
@@ -4662,6 +4689,90 @@ mod tests {
         r.path.service();
         assert!(!r.path.queues[0].probing);
         assert_eq!(ld(&r.c().tx_packets), 1);
+        assert_eq!(
+            r.path.drain_tx_notes(),
+            vec![TxRingNote::Draining { queue: q }]
+        );
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore = "sockets, memfd and mmap of an fd")]
+    fn every_chunk_lost_is_noted_once_per_episode_and_once_a_minute() {
+        let near = udp("127.0.0.1:0");
+        let fb = udp("127.0.0.1:0");
+        let n = near.local_addr().unwrap();
+        let mut r = rig(1, cfg(8, 2048));
+        r.set("127.0.0.1", Ok(hop(LOCAL, PEER_MAC)), false);
+        let pool = r.path.queues[0].tx_pool;
+        let batch: Vec<_> = (0..pool).map(|i| (n, fill(30, i as u8))).collect();
+        r.send(&batch, fb.as_raw_fd()).unwrap();
+        let tx = r.tx(0);
+        age_out(&mut r.path.queues[0]);
+        r.path.service();
+        expire(&mut r);
+        r.path.service();
+        let lost = |r: &mut Rig| {
+            r.path
+                .drain_tx_notes()
+                .into_iter()
+                .filter(|n| matches!(n, TxRingNote::ChunksLost { .. }))
+                .count()
+        };
+        assert_eq!(lost(&mut r), 1);
+        // A second write-off while every chunk is still lost: not again.
+        r.path.queues[0].write_off();
+        assert_eq!(lost(&mut r), 0);
+        // One chunk comes back late, goes out as the probe and is lost
+        // again: a new episode, but within the minute, so not noted.
+        r.k[0].comp.produce(&[tx[0].addr]);
+        r.path.service();
+        assert!(!r.path.queues[0].all_lost_noted);
+        r.send(&[(n, fill(31, 1))], fb.as_raw_fd()).unwrap();
+        assert_eq!(r.tx(0).len(), 1);
+        age_out(&mut r.path.queues[0]);
+        r.path.service();
+        assert!(r.path.queues[0].stalled());
+        expire(&mut r);
+        r.path.service();
+        assert!(r.path.queues[0].all_lost_noted);
+        assert_eq!(lost(&mut r), 0, "rate-limited");
+        // The same a minute after the last note: noted.
+        let q = &mut r.path.queues[0];
+        q.tx_notes.last_lost = q.tx_notes.last_lost.map(|t| t - TX_NOTE_EVERY);
+        q.all_lost_noted = false;
+        q.write_off();
+        assert_eq!(lost(&mut r), 1);
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore = "sockets, memfd and mmap of an fd")]
+    fn the_recovery_line_waits_for_the_probe_to_complete() {
+        let n = sa("127.0.0.1:9");
+        let mut r = rig(1, cfg(8, 2048));
+        r.set("127.0.0.1", Ok(hop(LOCAL, PEER_MAC)), false);
+        r.send(&[(n, fill(1, 1))], -1).unwrap();
+        let held = r.tx(0);
+        age_out(&mut r.path.queues[0]);
+        r.path.service();
+        assert!(r.path.queues[0].stalled());
+        r.path.drain_tx_notes();
+        // Written off; the probe goes out and is taken, not completed.
+        expire(&mut r);
+        r.path.service();
+        r.send(&[(n, fill(2, 2))], -1).unwrap();
+        let probe = r.tx(0);
+        assert_eq!(probe.len(), 1);
+        r.path.service();
+        assert!(r.path.drain_tx_notes().is_empty(), "the probe is still out");
+        // The written-off frame completes late: still no recovery.
+        r.k[0].comp.produce(&[held[0].addr]);
+        r.path.service();
+        assert!(r.path.drain_tx_notes().is_empty(), "a late completion");
+        assert!(r.path.queues[0].probing);
+        // The probe completes: now.
+        r.k[0].comp.produce(&[probe[0].addr]);
+        r.path.service();
+        let q = r.path.queues[0].queue_id;
         assert_eq!(
             r.path.drain_tx_notes(),
             vec![TxRingNote::Draining { queue: q }]

@@ -2430,6 +2430,23 @@ mod tests {
             up.contains("sockets bound in zero-copy mode (multi-buffer"),
             "{up}"
         );
+        // A zero-copy bind that stayed busy: said once, not "zero-copy
+        // bind refused: zero-copy bind busy".
+        let busy = XdpSummary {
+            zero_copy_refused: Some(
+                "busy (Device or resource busy (os error 16)), so bound in copy mode".to_string(),
+            ),
+            ..summary.clone()
+        };
+        let up = xdp_startup_note(Some("ens5"), Some("native"), Some(Ok(&busy)));
+        assert!(
+            up.contains(
+                "(zero-copy bind refused: busy (Device or resource busy (os error 16)), so \
+                 bound in copy mode)"
+            ),
+            "{up}"
+        );
+        assert_eq!(up.matches("zero-copy").count(), 1, "{up}");
         // A refused zero-copy bind is named.
         let refused = XdpSummary {
             zero_copy_refused: Some("Invalid argument (os error 22)".to_string()),
@@ -4258,12 +4275,12 @@ mod tests {
         assert_eq!(state, want);
         // Copy on every queue: the refusal itself; zero-copy: none.
         let copy = XdpSummary {
-            zero_copy_refused: Some("zero-copy bind busy (x), so bound in copy mode".to_string()),
+            zero_copy_refused: Some("busy (x), so bound in copy mode".to_string()),
             ..summary(XskBindMode::Copy)
         };
         publish_xdp_state(&mut state, &copy, &c);
         want.bound_mode = "copy".to_string();
-        want.zero_copy_refused = Some("zero-copy bind busy (x), so bound in copy mode".to_string());
+        want.zero_copy_refused = Some("busy (x), so bound in copy mode".to_string());
         assert_eq!(state, want);
         let zc = XdpSummary {
             zero_copy_refused: Some("stale".to_string()),

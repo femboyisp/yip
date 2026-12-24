@@ -688,7 +688,9 @@ fn bare(cmd: &str) -> Option<ControlResponse> {
             rx_bytes: 0,
             tx_bytes: 0,
             path: Default::default(),
-            zero_copy_refused: Some("zero-copy bind busy (Device or resource busy (os error 16)), so bound in copy mode".into()),
+            zero_copy_refused: Some(
+                "busy (Device or resource busy (os error 16)), so bound in copy mode".into(),
+            ),
         },
         "get_config" => ControlResponse::Config {
             ok: true,
@@ -1955,7 +1957,7 @@ fn xdp() {
          \x20 Configured Mode:         auto\n\
          \x20 Bound Mode:              generic\n\
          \x20 Attached BPF Mode:       skb\n\
-         \x20 Zero-Copy:               \x1b[33mnot in use: zero-copy bind busy (Device or resource busy (os error 16)), so bound in copy mode\x1b[0m\n\
+         \x20 Zero-Copy:               \x1b[33mnot in use: busy (Device or resource busy (os error 16)), so bound in copy mode\x1b[0m\n\
          \x20 Queues:                  1 (offloaded queues: none)\n\
          \n\
          \x1b[1mUMEM Shared Memory Pool:\x1b[0m\n\
