@@ -564,6 +564,42 @@ fn a_peer_added_by_hand_has_its_route_until_it_is_removed() {
     }
 }
 
+/// With the mesh prefix routed, configured peers and the controller's keep a
+/// route of their own, which wins over any shorter one of the host.
+#[test]
+fn known_peers_have_their_own_route_beside_the_mesh_prefix() {
+    let mut pm = plain_pm();
+    pm.start_route_sync_on(Box::new(FakeIp::default()), "yip0", true);
+    let [ctrl, found] = [(); 2].map(|()| generate_keypair().public);
+    pm.apply_netmap_delta(&delta(
+        true,
+        vec![ctrl_peer(ctrl, Some("10.55.0.2/32"), &[])],
+        vec![],
+    ));
+    pm.add_peer(PeerConfig {
+        public_key: found,
+        endpoint: None,
+        alias: None,
+        kem: None,
+        pq_public_key: None,
+    })
+    .unwrap();
+    pm.sync_kernel_routes();
+    let has = |a| pm.ctrl_desired_routes().contains(&Route::v6(a, 128));
+    assert!(pm.peers[0].is_static && has(pm.peers[0].addr));
+    assert!(has(node_addr(&ctrl)));
+    assert!(!has(node_addr(&found)), "the prefix route leads there");
+}
+
+/// On a device that does not exist: `ip` changes nothing.
+#[test]
+fn the_route_thread_starts_with_the_real_ip_too() {
+    let mut pm = plain_pm();
+    pm.start_route_sync("yipd-no-dev", false);
+    assert!(pm.ctrl_route_sync.is_some());
+    assert!(!pm.routes_not_installed().is_empty());
+}
+
 /// An older version's default route on a persistent device: status must not
 /// say that the traffic leaves by the host's own route.
 #[test]

@@ -69,7 +69,7 @@ on "$R" sysctl -qw net.ipv4.ip_forward=1 net.ipv6.conf.all.forwarding=1
 ip -n "$R" addr add 198.51.100.7/32 dev lo; ip -n "$R" addr add 2001:db8:7::7/128 dev lo nodad
 # Only B has these, and R no route to them: an answer came through the tunnel.
 for a in 203.0.113.9 10.20.0.9 10.79.0.9 10.80.0.9; do ip -n "$B" addr add "$a/32" dev lo; done
-ip -n "$B" addr add 2001:db8:79::9/128 dev lo nodad
+for a in 2001:db8:78::9 2001:db8:79::9; do ip -n "$B" addr add "$a/128" dev lo nodad; done
 # The operator's own, one of them behind a metric.
 ip -n "$A" route add 10.77.0.0/16 via 10.241.1.254
 ip -n "$A" route add 10.78.0.0/16 via 10.241.1.254 metric 500
@@ -116,6 +116,7 @@ within 10 settled || { echo "[FAIL] A's addresses never settled"; exit 1; }
 all_routes > "$TMP/all-before"
 unchanged() { own_routes | diff "$TMP/before" - ; }
 online() { try 198.51.100.7 && try 2001:db8:7::7; }
+two_shards() { [ "$(cat /proc/"$PID_A"/task/*/comm | grep -c '^yipd-shard-')" -eq 2 ]; }
 expect() { # label a-withheld-route
     check "$1: the host's own routes are unchanged" unchanged
     check "$1: the host is online" online
@@ -152,6 +153,9 @@ for form in DEFAULT HALVES BUT_ONE NOT_PRIVATE SHARDED; do
     start_a
     expect "$form" "$first"
     check "$form: the log says so" grep -q "a full tunnel is not supported yet" "$TMP/yipA.log"
+    if [ "$form" = SHARDED ]; then
+        check "$form: two shards are running" two_shards
+    fi
     if [ "$form" = BUT_ONE ]; then
         check "$form: a private piece of it goes through the tunnel" within 10 try 10.20.0.9
     fi
@@ -173,8 +177,12 @@ check "status says where its traffic goes" says "traffic to it goes outside the 
 check "the tunnel works" within 15 try 10.238.0.2
 stop_a TERM
 
-LEARNED=10.79.0.0/16,10.80.0.0/16,2001:db8:79::/48
+LEARNED=10.79.0.0/16,10.80.0.0/16,2001:db8:78::/48,2001:db8:79::/48
+# An advertised on-link prefix, as the kernel installs it.
+ip -n "$A" -6 route add 2001:db8:78::/48 dev ftwan proto kernel metric 256 expires 1800
 conf_a "$LEARNED,10.20.0.0/16"; start_a
+check "an advertised on-link prefix does not take it out" within 15 try 2001:db8:78::9
+ip -n "$A" -6 route del 2001:db8:78::/48 dev ftwan
 check "a DHCP route does not take the prefix out of the tunnel" within 15 try 10.79.0.9
 check "nor does one with a metric" within 10 try 10.80.0.9
 check "nor does one from a router advertisement" within 10 try 2001:db8:79::9
@@ -191,6 +199,7 @@ conf_a "$LEARNED"
 "$YIPD" reload --control "$TMP/a.sock" > "$TMP/reload.txt"
 on_yip0() { ip -n "$A" route show dev yip0 | grep -q "^$1 "; }
 gone() { ! on_yip0 "$1"; }
+has_address() { ip -n "$A" addr show dev yip0 | grep -qw "inet $1"; }
 check "a reload removes a route" within 10 gone 10.20.0.0/16
 check "and only that one" on_yip0 10.79.0.0/16
 check "its reply has no warning" bash -c "! grep -q warning '$TMP/reload.txt'"
@@ -206,9 +215,14 @@ check "a route the operator adds on yip0 works" within 10 try 203.0.113.9
 stop_a TERM
 
 # The kernel routes an address's whole prefix to its device.
-conf_a "$DEFAULT"; sed -i 's|^ipv4=.*|ipv4=10.238.0.1/4|' "$TMP/a.conf"; start_a
-check "a very wide mesh prefix gets no route" gone 0.0.0.0/4
-check "a very wide mesh prefix: the tunnel works" within 15 try 10.238.0.2
+conf_a "$DEFAULT"; sed -i 's|^ipv4=.*|ipv4=172.16.0.1/4|' "$TMP/a.conf"; start_a
+check "a very wide mesh prefix: its address is on yip0" within 5 has_address 172.16.0.1/32
+check "a very wide mesh prefix gets no route" gone 160.0.0.0/4
+# B expects A's usual address.
+ip -n "$A" addr add 10.238.0.1/32 dev lo
+usual() { on "$A" ping -c 1 -W 1 -I 10.238.0.1 10.238.0.2 >/dev/null 2>&1; }
+check "a very wide mesh prefix: the tunnel works" within 15 usual
+ip -n "$A" addr del 10.238.0.1/32 dev lo
 check "a very wide mesh prefix: the host is online" online
 stop_a TERM
 

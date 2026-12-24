@@ -162,7 +162,9 @@ impl Space {
     /// Moves out of `routes` what is too much together with `kept`.
     fn trim(self, routes: &mut BTreeSet<Route>, kept: &BTreeSet<Route>) -> BTreeSet<Route> {
         let mut out = BTreeSet::new();
-        loop {
+        // Each round takes the widest that are left: one per prefix length is
+        // the most there can be.
+        for _ in 0..=128 {
             // In this order a route comes right before what it contains.
             let mut outermost: Vec<Route> = Vec::new();
             for r in routes.union(kept).filter(|r| self.covered(r) > 0) {
@@ -174,14 +176,11 @@ impl Space {
                 .iter()
                 .fold(0u128, |n, r| n.saturating_add(self.covered(r)));
             if covered < self.limit() {
-                return out;
+                break;
             }
-            let before = out.len();
             out.extend(outermost.into_iter().filter(|r| routes.remove(r)));
-            if out.len() == before {
-                return out;
-            }
         }
+        out
     }
 }
 
@@ -244,9 +243,20 @@ pub fn list(routes: &BTreeSet<Route>) -> String {
 
 /// Whether the network handed the host this route (a line of `ip route show`),
 /// and not its operator.
+///
+/// The kernel's own routes count too if it took them from a router
+/// advertisement: those are IPv6 and expire. Not a `/64`, though: that is most
+/// likely the LAN the host is on.
 fn is_learned(line: &str) -> bool {
-    let mut words = line.split_whitespace();
-    words.any(|w| w == "proto") && matches!(words.next(), Some("dhcp" | "ra" | "redirect"))
+    let words: Vec<&str> = line.split_whitespace().collect();
+    let proto = words.iter().position(|w| *w == "proto");
+    match proto.and_then(|i| words.get(i + 1)) {
+        Some(&("dhcp" | "ra" | "redirect")) => true,
+        Some(&"kernel") => {
+            words[0].contains(':') && words.contains(&"expires") && !words[0].ends_with("/64")
+        }
+        _ => false,
+    }
 }
 
 /// A line of `ip route show` without the lifetime, which counts down.
@@ -302,6 +312,21 @@ struct Report {
     leftover: BTreeSet<Route>,
 }
 
+impl Report {
+    /// What to log that `last` did not have: a retry does not repeat itself.
+    fn news(&self, last: &Report, device: &str) -> Vec<String> {
+        let refused = self.refused.iter().filter(|r| !last.refused.contains(r));
+        let mut out: Vec<String> = refused
+            .map(|(r, why)| format!("route {r} not installed: {why}"))
+            .collect();
+        if !self.leftover.is_empty() && self.leftover != last.leftover {
+            let warning = leftover_warning(&self.leftover, device);
+            out.push(format!("warning: {warning}"));
+        }
+        out
+    }
+}
+
 /// Brings the kernel's main table to the wanted routes.
 struct Router {
     ip: Box<dyn Ip>,
@@ -328,18 +353,12 @@ impl Router {
             others.extend(self.sync(v4, desired, &mut refused));
         }
         let leftover = withhold(&others, &BTreeSet::new(), None);
+        let now = Report { refused, leftover };
         let mut last = self.report.lock().unwrap_or_else(PoisonError::into_inner);
-        // A retry does not repeat what was said.
-        for r in refused.iter().filter(|r| !last.refused.contains(r)) {
-            eprintln!("yipd: route {} not installed: {}", r.0, r.1);
+        for line in now.news(&last, &self.device) {
+            eprintln!("yipd: {line}");
         }
-        if !leftover.is_empty() && leftover != last.leftover {
-            eprintln!(
-                "yipd: warning: {}",
-                leftover_warning(&leftover, &self.device)
-            );
-        }
-        *last = Report { refused, leftover };
+        *last = now;
     }
 
     /// One family. `refused` collects what could not go in; returned are the
@@ -384,7 +403,7 @@ impl Router {
         };
         let others = there
             .iter()
-            .filter(|r| !self.added.contains(r) && !desired.contains(r))
+            .filter(|r| !self.added.contains(r))
             .copied()
             .collect();
         for r in ours {
@@ -787,6 +806,12 @@ pub(crate) mod tests {
         assert_eq!(mesh("11.42.0.0/16"), set(&["128.0.0.0/1"]));
         assert_eq!(mesh("fd00::/8"), l);
         assert_eq!(mesh("0.0.0.0/0"), l);
+        assert_eq!(mesh("10.0.0.0/7"), l);
+        // Neither family goes with the other.
+        let l = set(&["::/0", "192.0.2.0/24"]);
+        assert_eq!(out_of(&l), set(&["::/0"]));
+        let l = set(&["0.0.0.0/0", "2001:db8::/32"]);
+        assert_eq!(out_of(&l), set(&["0.0.0.0/0"]));
     }
 
     #[test]
@@ -1006,6 +1031,9 @@ pub(crate) mod tests {
             "10.0.0.0/8 via 192.0.2.1 dev e proto dhcp src 192.0.2.7 metric 100",
             "2001:db8::/48 via fe80::1 dev e proto ra metric 1024 pref medium",
             "10.0.0.9 via 192.0.2.1 dev e proto redirect",
+            // An advertised on-link prefix, as the kernel installs it itself.
+            "fd00::/8 dev e proto kernel metric 256 expires 1797sec pref medium",
+            "fd00::2 dev e proto kernel metric 256 expires 1797sec pref medium",
         ] {
             assert!(is_learned(l), "{l}");
         }
@@ -1014,6 +1042,12 @@ pub(crate) mod tests {
             "10.0.0.0/8 dev dhcp proto static",
             "10.0.0.0/8 dev e proto kernel scope link src 10.0.0.1",
             "10.0.0.0/8 proto bird dev ra",
+            // Probably the LAN.
+            "2001:db8::/64 dev e proto kernel metric 256 expires 1797sec pref medium",
+            // From an address the operator set.
+            "fd00::/8 dev e proto kernel metric 256 pref medium",
+            "10.0.0.0/8 dev e proto kernel expires 1797sec",
+            "fd00::/8 dev e proto static expires 1797sec",
         ] {
             assert!(!is_learned(l), "{l}");
         }
@@ -1027,14 +1061,43 @@ pub(crate) mod tests {
         let mut said = Vec::new();
         for left in ["1797sec", "1767sec"] {
             ip.0.lock().unwrap().main = vec![row(
-                "2001:db8:5::/48",
+                "2001:db8:5::/64",
                 &format!("dev eth1 proto kernel metric 256 expires {left} pref medium"),
             )];
-            router.apply(&set(&["2001:db8:5::/48"]));
+            router.apply(&set(&["2001:db8:5::/64"]));
             said.push(router.report.lock().unwrap().refused.clone());
         }
         assert_eq!(said[0], said[1]);
         assert!(said[0][0].1.contains("metric 256 pref medium"), "{said:?}");
+    }
+
+    #[test]
+    fn only_what_is_new_is_logged() {
+        let refused = |l: &[(&str, &str)]| -> Refused {
+            l.iter()
+                .map(|(r, w)| (r.to_string(), w.to_string()))
+                .collect()
+        };
+        let one = Report {
+            refused: refused(&[("10.1.0.0/16", "a")]),
+            leftover: set(&["0.0.0.0/0"]),
+        };
+        let first = one.news(&Report::default(), DEV);
+        assert_eq!(first.len(), 2, "{first:?}");
+        assert_eq!(first[0], "route 10.1.0.0/16 not installed: a");
+        assert!(
+            first[1].starts_with("warning: 0.0.0.0/0 on yip0"),
+            "{first:?}"
+        );
+        assert!(one.news(&one, DEV).is_empty());
+        let two = Report {
+            refused: refused(&[("10.1.0.0/16", "a"), ("10.2.0.0/16", "b")]),
+            leftover: set(&["::/0"]),
+        };
+        let then = two.news(&one, DEV);
+        assert_eq!(then.len(), 2, "{then:?}");
+        assert!(then[0].contains("10.2.0.0/16") && then[1].contains("::/0"));
+        assert!(Report::default().news(&two, DEV).is_empty());
     }
 
     /// An older version's default route on a persistent device: it is not

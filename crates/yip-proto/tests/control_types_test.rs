@@ -849,3 +849,12 @@ fn fec_status_without_adaptive_block_still_parses() {
         other => panic!("expected FecStatus, got {other:?}"),
     }
 }
+
+#[test]
+fn a_short_list_says_how_many_it_leaves_out() {
+    use yip_proto::control::short_list;
+    let l = ["a", "b", "c"].map(String::from);
+    assert_eq!(short_list(&[], 2), "");
+    assert_eq!(short_list(&l[..2], 2), "a, b");
+    assert_eq!(short_list(&l, 2), "a, b and 1 more");
+}
