@@ -19,6 +19,7 @@ use io_uring::{cqueue, opcode, squeue, types, IoUring};
 
 use crate::gso::UdpSegmentCmsg;
 use crate::poll::{Dispatch, DispatchOut, EgressDatagram};
+use crate::send_error::{self, PlainProbe, RecvErrors};
 use crate::{sockaddr_to_std, std_to_sockaddr, MAX_DATAGRAM_BATCH, MAX_WIRE_DATAGRAM};
 
 // io_uring SQ depth (CQ is 2x this = the kernel default). Sized to hold the
@@ -115,6 +116,8 @@ const TICK_TIMEOUT_NS: u32 = 10_000_000;
 
 #[derive(Clone, Copy)]
 struct GsoMeta {
+    /// Sent again after a refusal that may not have been about GSO.
+    retry: bool,
     segment_size: u16,
     datagram_count: usize,
     /// Shared destination of every datagram in this coalesced send —
@@ -280,6 +283,7 @@ pub struct UringDriver {
     /// When true, the idle wait is bounded so `tick` fires on cadence.
     ext_arg: bool,
     gso_enabled: bool,
+    recv_errors: RecvErrors,
     started: Instant,
     /// Count of sends dropped because the in-flight slot table (bounded by
     /// `SEND_SLOTS`) was momentarily exhausted. Surfaced in the drop logs and
@@ -367,6 +371,7 @@ impl UringDriver {
             pending_gso: Vec::with_capacity(MAX_PENDING_GSO_DATAGRAMS),
             ext_arg,
             gso_enabled: true,
+            recv_errors: RecvErrors::new(),
             started: Instant::now(),
             dropped_sends: 0,
             #[cfg(test)]
@@ -642,7 +647,7 @@ impl UringDriver {
 
     fn send_df_clear_now(&self, dst: SocketAddr, bytes: &[u8]) {
         if let Err(e) = crate::local_mtu::send_df_clear(self.udp_fd, bytes, dst) {
-            eprintln!("uring: DF-clear send to {dst} dropped: {e}");
+            send_error::note_dropped(&e, 1);
         }
     }
 
@@ -797,7 +802,7 @@ impl UringDriver {
                     // `can_coalesce_gso_tagged` above), so any chunk's dst is that
                     // same shared destination.
                     let dst = chunk[0].dst;
-                    if self.queue_udp_gso(chunk, segment_size, dst)? {
+                    if self.queue_udp_gso(chunk, segment_size, dst, false)? {
                         continue;
                     }
                     eprintln!("uring: GSO submit failed, trying per-datagram sends");
@@ -863,6 +868,7 @@ impl UringDriver {
         datagrams: &[T],
         segment_size: u16,
         dst: SocketAddr,
+        retry: bool,
     ) -> io::Result<bool> {
         if datagrams.len() > MAX_GSO_DATAGRAMS {
             return Ok(false);
@@ -906,6 +912,7 @@ impl UringDriver {
             segment_size,
             datagram_count: datagrams.len(),
             dst,
+            retry,
         });
         let tag = TAG_SEND_SLOT | u64::try_from(slot_id).expect("slot id fits u64");
         let msg_ptr = std::ptr::from_ref(&ctx.msg);
@@ -978,17 +985,9 @@ impl UringDriver {
         datagrams
     }
 
-    fn is_gso_unsupported_errno(errno: i32) -> bool {
-        errno == libc::EIO
-            || errno == libc::EINVAL
-            || errno == libc::ENOPROTOOPT
-            || errno == libc::EOPNOTSUPP
-            || errno == libc::ENOTSUP
-    }
-
-    /// Transient UDP-send errno: the socket send buffer is momentarily full, so
-    /// drop this datagram rather than tear down the tunnel (parity with
-    /// `poll.rs::send_to_udp`).
+    /// Transient UDP-send errno: the socket send buffer is momentarily full, or
+    /// the datagram is too large. A GSO run that met one is retried per
+    /// datagram.
     fn is_transient_send_errno(errno: i32) -> bool {
         // EMSGSIZE: larger than the interface MTU on a socket that does not
         // fragment (`set_no_fragment`); dropped like a lost datagram.
@@ -1184,14 +1183,53 @@ impl UringDriver {
                     usize::try_from(slot_id_u64).expect("send slot id user_data fits usize");
                 if result < 0 {
                     let errno = -result;
-                    if self.gso_meta.get(slot_id).and_then(|meta| *meta).is_some() {
-                        let fallback_datagrams = self.recover_gso_fallback_datagrams(slot_id);
+                    if let Some(meta) = self.gso_meta.get(slot_id).and_then(|meta| *meta) {
+                        let mut fallback_datagrams = self.recover_gso_fallback_datagrams(slot_id);
                         self.release_in_flight_slot(slot_id);
-                        if Self::is_gso_unsupported_errno(errno) {
-                            self.gso_enabled = false;
-                            eprintln!(
-                                "uring: UDP_SEGMENT unsupported ({errno}); disabling GSO and retrying per datagram"
-                            );
+                        let err = io::Error::from_raw_os_error(errno);
+                        if send_error::may_be_gso_unsupported(errno) {
+                            // Also what an address that is not usable right
+                            // now gives (`EINVAL`): one plain send tells
+                            // which, and GSO gets one more try before it is
+                            // turned off.
+                            if let Some(first) = fallback_datagrams.first() {
+                                match send_error::probe_plain(
+                                    self.udp_fd,
+                                    &first.bytes,
+                                    first.dst,
+                                    fallback_datagrams.len(),
+                                )? {
+                                    PlainProbe::Sent => {
+                                        fallback_datagrams.remove(0);
+                                        if !meta.retry {
+                                            if fallback_datagrams.is_empty()
+                                                || self.queue_udp_gso(
+                                                    &fallback_datagrams,
+                                                    meta.segment_size,
+                                                    meta.dst,
+                                                    true,
+                                                )?
+                                            {
+                                                continue;
+                                            }
+                                        } else if self.gso_enabled {
+                                            self.gso_enabled = false;
+                                            eprintln!(
+                                                "uring: UDP_SEGMENT unsupported ({errno}); disabling GSO and retrying per datagram"
+                                            );
+                                        }
+                                    }
+                                    PlainProbe::TooBig => {}
+                                    PlainProbe::Dropped => fallback_datagrams.clear(),
+                                }
+                            }
+                        } else if send_error::is_fatal_send(&err) {
+                            return Err(err);
+                        } else if !Self::is_transient_send_errno(errno) {
+                            // The whole run has this one destination, which the
+                            // kernel will not send to (now).
+                            send_error::note_dropped(&err, fallback_datagrams.len());
+                            continue;
                         }
                         // Any other error (EMSGSIZE: segments past the
                         // interface MTU on a socket that does not fragment):
@@ -1207,10 +1245,11 @@ impl UringDriver {
                     // Non-GSO send/write completion error. Mirror the
                     // PollDriver contract (poll.rs `send_to_tun`/`send_to_udp`):
                     // a failed TUN write is always dropped (a lost inner frame
-                    // beats tearing down the tunnel), and a failed UDP send is
-                    // dropped only on transient buffer pressure — a genuinely
-                    // fatal error propagates so a supervisor can restart, rather
-                    // than the tunnel going silently dark forever.
+                    // beats tearing down the tunnel), and so is a datagram the
+                    // kernel will not send (full buffer, no route, network
+                    // down). An error of the socket itself propagates so a
+                    // supervisor can restart, rather than the tunnel going
+                    // silently dark forever.
                     let kind = self.send_kind.get(slot_id).and_then(|k| *k);
                     let err = io::Error::from_raw_os_error(errno);
                     let too_big_to = if errno == libc::EMSGSIZE {
@@ -1234,11 +1273,11 @@ impl UringDriver {
                                 crate::local_mtu::note_too_big(dst);
                                 continue;
                             }
-                            if Self::is_transient_send_errno(errno) {
-                                eprintln!("uring: udp send dropped on slot {slot_id}: {err}");
-                                continue;
+                            if send_error::is_fatal_send(&err) {
+                                return Err(err);
                             }
-                            return Err(err);
+                            send_error::note_dropped(&err, 1);
+                            continue;
                         }
                     }
                 } else if let Some(meta) = self.gso_meta.get(slot_id).and_then(|entry| *entry) {
@@ -1287,21 +1326,22 @@ impl UringDriver {
                 }
                 if result < 0 {
                     let errno = -result;
-                    // Transient: re-arm the same slot and keep going. Anything
+                    // Transient, or an earlier send's error reported once:
+                    // re-arm the same slot and keep going. Anything
                     // else is fatal — a permanently failing recv would otherwise
                     // silently blind the tunnel rather than propagating so a
                     // supervisor can restart (mirrors the TAG_TUN_RECV contract
                     // below and `poll.rs`'s `drain_udp`).
-                    if errno == libc::EAGAIN || errno == libc::EWOULDBLOCK || errno == libc::ENOBUFS
-                    {
+                    let err = io::Error::from_raw_os_error(errno);
+                    if self.recv_errors.soft(&err) {
                         self.arm_udp_recv_slot(slot_idx)?;
                         continue;
                     }
                     return Err(io::Error::other(format!(
-                        "udp recv completion error: {}",
-                        io::Error::from_raw_os_error(errno)
+                        "udp recv completion error: {err}"
                     )));
                 }
+                self.recv_errors.received();
                 let n = usize::try_from(result).expect("non-negative CQE result fits usize");
                 if n > MAX_WIRE_DATAGRAM {
                     self.arm_udp_recv_slot(slot_idx)?;
@@ -1986,9 +2026,178 @@ mod tests {
         ] {
             assert!(UringDriver::is_transient_send_errno(errno), "{errno}");
         }
-        for errno in [libc::EBADF, libc::EINVAL, libc::ENETUNREACH] {
+        // Dropped too, but not retried per datagram when a GSO run meets them.
+        for errno in [libc::EINVAL, libc::ENETUNREACH] {
             assert!(!UringDriver::is_transient_send_errno(errno), "{errno}");
+            assert!(!send_error::is_fatal_send(&io::Error::from_raw_os_error(
+                errno
+            )));
         }
+    }
+
+    /// Sends [`send_error::mixed_batch`] to `dst` for every TUN packet.
+    struct MixedDispatch {
+        dst: SocketAddr,
+    }
+
+    impl Dispatch for MixedDispatch {
+        fn on_udp(
+            &mut self,
+            _src: SocketAddr,
+            _dg: &[u8],
+            _now_ms: u64,
+            _out: &mut Vec<EgressDatagram>,
+        ) -> DispatchOut<'_> {
+            DispatchOut::None
+        }
+
+        fn on_tun(&mut self, _inner: &[u8], _now_ms: u64, out: &mut Vec<EgressDatagram>) {
+            out.extend(send_error::mixed_batch(self.dst));
+        }
+
+        fn tick(&mut self, _now_ms: u64, _out: &mut Vec<EgressDatagram>) {}
+    }
+
+    /// Datagrams to addresses the kernel refuses cost only themselves, with
+    /// GSO, without it, and on a socket that refuses GSO (only that turns it
+    /// off); a socket that is unusable still ends the driver.
+    #[test]
+    fn uring_skips_refused_destinations() {
+        let _guard = URING_SERIAL
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        for (gso_on, socket_refuses) in [(true, false), (false, false), (true, true)] {
+            let rx = UdpSocket::bind("127.0.0.1:0").expect("bind receiver");
+            rx.set_nonblocking(true).expect("nonblocking");
+            let sock = UdpSocket::bind("127.0.0.1:0").expect("bind uring socket");
+            if socket_refuses {
+                send_error::refuse_gso(&sock, true);
+            }
+            let (tun_rd, tun_wr) = make_pipe().expect("tun placeholder pipe");
+            let Ok(mut driver) = UringDriver::new(sock.as_raw_fd(), tun_rd) else {
+                eprintln!("SKIP uring_skips_refused_destinations: no io_uring");
+                return;
+            };
+            driver.gso_enabled = gso_on;
+            let mut dispatch = MixedDispatch {
+                dst: rx.local_addr().unwrap(),
+            };
+            // Twice: the second batch needs a driver still in order.
+            for _ in 0..2 {
+                let dropped = send_error::dropped_total();
+                write_pipe_once(tun_wr, b"go");
+                let mut got = Vec::new();
+                let mut buf = [0_u8; 2048];
+                for _ in 0..1024 {
+                    driver.poll_once(&mut dispatch).expect("poll_once goes on");
+                    while rx.recv(&mut buf).is_ok() {
+                        got.push(buf[0]);
+                    }
+                    if got.len() >= 6 && send_error::dropped_total() >= dropped + 9 {
+                        break;
+                    }
+                }
+                got.sort_unstable();
+                assert_eq!(got, [1, 2, 3, 4, 5, 6]);
+                assert!(send_error::dropped_total() >= dropped + 9);
+                assert_eq!(driver.gso_enabled, gso_on && !socket_refuses);
+            }
+            send_error::make_sends_fail(sock.as_raw_fd());
+            write_pipe_once(tun_wr, b"go");
+            let e = (0..1024)
+                .find_map(|_| driver.poll_once(&mut dispatch).err())
+                .expect("an unusable socket ends the driver");
+            assert_eq!(e.raw_os_error(), Some(libc::ENOTSOCK), "{e}");
+            drop(driver);
+            // SAFETY: these fds came from `pipe2` and are still open here.
+            unsafe { libc::close(tun_rd) };
+            // SAFETY: `tun_wr` is likewise open, owned here, and closed only once.
+            unsafe { libc::close(tun_wr) };
+        }
+    }
+
+    /// A GSO refusal that is over when the run is retried leaves GSO on.
+    #[test]
+    fn uring_passing_gso_refusal_keeps_gso_on() {
+        let _guard = URING_SERIAL
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let rx = UdpSocket::bind("127.0.0.1:0").expect("bind receiver");
+        rx.set_nonblocking(true).expect("nonblocking");
+        let dst = rx.local_addr().unwrap();
+        let sock = UdpSocket::bind("127.0.0.1:0").expect("bind uring socket");
+        let (tun_rd, tun_wr) = make_pipe().expect("tun placeholder pipe");
+        let Ok(mut driver) = UringDriver::new(sock.as_raw_fd(), tun_rd) else {
+            eprintln!("SKIP uring_passing_gso_refusal_keeps_gso_on: no io_uring");
+            return;
+        };
+        let run = send_error::mixed_batch(dst);
+        // Refused at submission, and no more when the completion is handled.
+        send_error::refuse_gso(&sock, true);
+        assert!(driver.queue_udp_gso(&run[..3], 200, dst, false).unwrap());
+        driver.ring.submit().unwrap();
+        send_error::refuse_gso(&sock, false);
+        let mut dispatch = MixedDispatch { dst };
+        let mut got = Vec::new();
+        let mut buf = [0_u8; 2048];
+        for _ in 0..1024 {
+            driver.poll_once(&mut dispatch).expect("poll_once goes on");
+            while rx.recv(&mut buf).is_ok() {
+                got.push(buf[0]);
+            }
+            if got.len() >= 3 {
+                break;
+            }
+        }
+        assert_eq!(got, [1, 2, 3]);
+        assert_eq!(driver.gso_submission_count(), 2, "sent with GSO again");
+        assert!(driver.gso_enabled);
+        drop(driver);
+        // SAFETY: these fds came from `pipe2` and are still open here.
+        unsafe { libc::close(tun_rd) };
+        // SAFETY: `tun_wr` is likewise open, owned here, and closed only once.
+        unsafe { libc::close(tun_wr) };
+    }
+
+    /// An earlier send's error, reported by a receive, does not end the
+    /// driver, and the receive is armed again.
+    #[test]
+    fn uring_goes_on_after_a_reported_send_error() {
+        let _guard = URING_SERIAL
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let sock = UdpSocket::bind("127.0.0.1:0").expect("bind uring socket");
+        // An address no other test binds.
+        let other = UdpSocket::bind("127.0.0.98:0").expect("bind other end");
+        let to = other.local_addr().unwrap();
+        drop(other);
+        sock.connect(to).unwrap();
+        let (tun_rd, tun_wr) = make_pipe().expect("tun placeholder pipe");
+        let Ok(mut driver) = UringDriver::new(sock.as_raw_fd(), tun_rd) else {
+            eprintln!("SKIP uring_goes_on_after_a_reported_send_error: no io_uring");
+            return;
+        };
+        let mut dispatch = EchoDispatch::new();
+        // Nobody is there: each of these reports an error to a receive, more
+        // of them than there are receive slots.
+        for _ in 0..UDP_RECV_DEPTH + 1 {
+            let _ = sock.send(b"x");
+            driver.poll_once(&mut dispatch).expect("poll_once goes on");
+        }
+        let other = UdpSocket::bind(to).expect("bind other end again");
+        other.set_nonblocking(true).unwrap();
+        other.send_to(b"hi", sock.local_addr().unwrap()).unwrap();
+        let mut buf = [0_u8; 64];
+        let echoed = (0..1024).any(|_| {
+            driver.poll_once(&mut dispatch).expect("poll_once goes on");
+            other.recv(&mut buf).is_ok_and(|n| &buf[..n] == b"hi")
+        });
+        assert!(echoed, "the driver no longer receives");
+        drop(driver);
+        // SAFETY: these fds came from `pipe2` and are still open here.
+        unsafe { libc::close(tun_rd) };
+        // SAFETY: `tun_wr` is likewise open, owned here, and closed only once.
+        unsafe { libc::close(tun_wr) };
     }
 
     /// Answers any datagram with one too large for a 1500-byte link and one

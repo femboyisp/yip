@@ -878,8 +878,15 @@ pub fn run_quic(
 
         // 8. Put everything on the wire.
         for p in &out {
-            let _ = sock.send_to(&p.bytes, p.dst);
+            send_packet(&sock, p);
         }
+    }
+}
+
+/// Send one packet; one that cannot be sent is dropped and counted.
+fn send_packet(sock: &UdpSocket, p: &OutPacket) {
+    if let Err(e) = sock.send_to(&p.bytes, p.dst) {
+        yip_io::send_error::note_dropped(&e, 1);
     }
 }
 
@@ -909,14 +916,17 @@ fn recv_all_udp(
     out: &mut Vec<OutPacket>,
 ) -> io::Result<()> {
     let mut buf = [0u8; MAX_WIRE_DATAGRAM];
+    let mut errors = yip_io::send_error::RecvErrors::new();
     // Bounded, like `drain_tun`, so that neither source starves the other.
     for _ in 0..yip_io::poll::MAX_UDP_BATCHES_PER_WAKE * yip_io::MAX_DATAGRAM_BATCH {
         match sock.recv_from(&mut buf) {
             Ok((n, from)) => {
+                errors.received();
                 qe.handle_datagram(now, from, BytesMut::from(&buf[..n]), out);
             }
             Err(e) if e.kind() == io::ErrorKind::WouldBlock => return Ok(()),
-            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            // Interrupted, or another error that leaves the socket usable.
+            Err(e) if errors.soft(&e) => continue,
             Err(e) => return Err(e),
         }
     }
@@ -1604,6 +1614,37 @@ mod tests {
         adopt_first_mds(&mut pm, &mut symbol_set, &[1162]);
         assert_eq!(pm.data_symbol(), (quic_symbol_size(1000), true));
         assert_eq!(pm.control_bucket(), 1000);
+    }
+
+    /// An earlier send's error does not end the receive, an unusable socket
+    /// does, and a packet that cannot be sent is counted.
+    #[test]
+    fn udp_errors_of_the_quic_loop() {
+        let sock = UdpSocket::bind("127.0.0.1:0").unwrap();
+        sock.set_nonblocking(true).unwrap();
+        let mut qe = QuicEndpoint::with_endpoint_config(EndpointConfig::default());
+        let mut out = Vec::new();
+        let before = yip_io::send_error::dropped_total();
+        send_packet(
+            &sock,
+            &OutPacket {
+                dst: "255.255.255.255:9".parse().unwrap(),
+                bytes: b"x".to_vec(),
+            },
+        );
+        assert!(yip_io::send_error::dropped_total() > before);
+
+        // An address no other test binds.
+        let closed = UdpSocket::bind("127.0.0.97:0").unwrap();
+        sock.connect(closed.local_addr().unwrap()).unwrap();
+        drop(closed);
+        sock.send(b"x").unwrap();
+        recv_all_udp(&sock, &mut qe, Instant::now(), &mut out).expect("goes on");
+
+        let null = std::fs::File::open("/dev/null").unwrap();
+        let null = UdpSocket::from(std::os::fd::OwnedFd::from(null));
+        let e = recv_all_udp(&null, &mut qe, Instant::now(), &mut out).unwrap_err();
+        assert_eq!(e.raw_os_error(), Some(libc::ENOTSOCK));
     }
 
     /// `run_quic` returns the error when it cannot watch its fds, rather
