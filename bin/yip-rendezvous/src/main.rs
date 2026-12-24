@@ -973,6 +973,15 @@ fn check_nat_alt(
         if !cfg!(target_os = "linux") {
             return Err("--nat-alt-ip needs Linux (IP_PKTINFO)".to_string());
         }
+        // Answers from the other IP leave from it, so it must be one of this
+        // host's addresses. On a cloud with 1:1 NAT the public address is
+        // not: such a host cannot offer one (see deploy/rendezvous/README.md).
+        if let Err(e) = std::net::UdpSocket::bind(SocketAddr::new(ip, 0)) {
+            return Err(format!(
+                "--nat-alt-ip {ip} is not an address of this host ({e}); \
+                 behind 1:1 NAT give only --nat-alt-port"
+            ));
+        }
     }
     Ok(())
 }
@@ -1350,7 +1359,11 @@ mod nat_alt_tests {
         assert!(check_nat_alt(fixed, None, ip2).is_err());
         assert!(check_nat_alt(wild, None, Some("2001:db8::2".parse().unwrap())).is_err());
         if cfg!(target_os = "linux") {
-            assert!(check_nat_alt(wild, Some(3479), ip2).is_ok());
+            // Loopback is this host's; the documentation address is not.
+            let lo = Some("127.0.0.2".parse().unwrap());
+            assert!(check_nat_alt(wild, Some(3479), lo).is_ok());
+            let err = check_nat_alt(wild, Some(3479), ip2).unwrap_err();
+            assert!(err.contains("not an address of this host"), "{err}");
         }
     }
 }

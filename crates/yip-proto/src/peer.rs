@@ -79,6 +79,15 @@ pub struct PeerStats {
     /// Absent from daemons before #568.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub path: Option<String>,
+    /// Resolved DNS device name from `NameTable` (#383).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    /// Provenance of the resolved device name (`local_alias`, `ca_pinned`, etc.).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name_source: Option<String>,
+    /// Whether this peer's base name collided with another node.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub name_collision: bool,
 }
 
 fn default_cert_status() -> String {

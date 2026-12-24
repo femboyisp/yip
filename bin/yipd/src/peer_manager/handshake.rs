@@ -421,18 +421,30 @@ impl PeerManager {
                 // lost. The Init proved the peer's key from `src`: send ours
                 // there instead (fresh), and the peer answers it.
                 // Only once ours has had a retry's time to be answered where
-                // it went: a peer that answered it (it reached us from
-                // another address) completes it, and a replayed Init cannot
-                // move the punch more than once a second.
+                // it went (a peer that answered it completes it); only from
+                // the IP address the relay sees the peer at or one it
+                // signed; only with a cert the Idle arm would admit; and
+                // only for an Init newer than the last one that moved the
+                // punch, so a captured Init cannot move it again.
                 let retarget = !h.via_relay
                     && h.target != src
                     && now_ms.saturating_sub(h.started_ms) >= HANDSHAKE_RETRY_MS
                     && self.peers[idx].path.stage() == PathStage::Punching
+                    && self.nat_src_plausible(idx, src)
+                    && self.peers[idx].last_retarget_ts.is_none_or(|t| init_ts > t)
+                    && (self.is_root(remote_static)
+                        || self.responder_cert_ok(initiator_cert, remote_static))
                     && self.accept_fresh_init(idx, &init_ts);
                 if retarget {
+                    eprintln!(
+                        "yipd: NAT: a punching peer's handshake came from a new mapping: \
+                         punching there"
+                    );
+                    self.peers[idx].last_retarget_ts = Some(init_ts);
                     self.peers[idx].path.on_peer_candidate(src, now_ms);
                     self.peers[idx].state = PeerSessionState::Idle;
                     if let Some(dgs) = self.begin_handshake(idx, src, false, now_ms) {
+                        self.peers[idx].retarget_to = Some((src, now_ms));
                         self.egress.clear();
                         self.egress.extend(dgs);
                         return DispatchOut::Udp(&self.egress);

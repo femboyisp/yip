@@ -509,6 +509,12 @@ impl Rendezvous for MockRdv {
     fn lookup(&mut self, node: NodeId) -> EgressDatagram {
         self.to_server(yip_rendezvous::Message::Lookup { node })
     }
+    fn nat_obs(&mut self, obs: yip_rendezvous::NatObservations) -> Option<EgressDatagram> {
+        Some(self.to_server(yip_rendezvous::Message::NatObs {
+            seen: None,
+            obs: Box::new(obs),
+        }))
+    }
     fn relay(&mut self, src: NodeId, dst: NodeId, payload: &[u8]) -> EgressDatagram {
         self.to_server(yip_rendezvous::Message::RelaySend {
             src,
@@ -536,6 +542,10 @@ impl Rendezvous for MockRdv {
             }
             Some(yip_rendezvous::Message::NotFound { node }) => RdvEvent::NotFound { node },
             Some(m @ yip_rendezvous::Message::Reflected { .. }) => RdvEvent::Reflected(Box::new(m)),
+            Some(yip_rendezvous::Message::NatObs {
+                seen: Some(seen),
+                obs,
+            }) => RdvEvent::NatObs { seen, obs },
             _ => RdvEvent::Ignored,
         }
     }
@@ -895,6 +905,7 @@ pub(super) fn mk_record(
         cert,
         endpoints,
         seq,
+        tags: Vec::new(),
         sig: [0u8; 64],
     };
     let body = record_signing_body(&r);

@@ -8,7 +8,7 @@ use std::sync::Arc;
 
 use yip_membership::Record;
 
-use crate::proto::{Message, NodeId};
+use crate::proto::{Message, NatObservations, NodeId};
 
 /// Clock-skew grace applied when verifying a `RegisterSigned` record's
 /// embedded cert/signature window. Mirrors `bin/yipd/src/membership.rs`'s
@@ -82,6 +82,10 @@ struct Reg {
     /// (#394). Set only by an accepted registration, never by other
     /// datagrams, so a spoofed source cannot redirect it.
     local: Option<IpAddr>,
+    /// The member's latest signed NAT observations (#568), from this
+    /// registration's address under its cert. Dropped when the
+    /// registration moves to another address or changes cert.
+    nat_obs: Option<Box<NatObservations>>,
 }
 
 /// Registrations are keyed by the network a verified `RegisterSigned` proved
@@ -549,6 +553,12 @@ impl RendezvousServer {
                 self.addr_index.remove(&old_addr);
             }
         }
+        // NAT observations hold for the address they were made from only.
+        let kept_obs = self
+            .regs
+            .get(&key)
+            .filter(|r| r.addr == src && r.expiry_ms > now_ms)
+            .and_then(|r| r.nat_obs.clone());
         self.addr_index.insert(src, key);
         self.regs.insert(
             key,
@@ -565,6 +575,7 @@ impl RendezvousServer {
                 record: None,
                 roots_gen: 0,
                 local: None,
+                nat_obs: kept_obs,
             },
         );
         true
@@ -627,13 +638,6 @@ impl RendezvousServer {
         true
     }
 
-    /// Process one received message; return datagrams to send as `(dst, msg)`.
-    /// `now_ms` is the monotonic clock used for TTL/rate-limit bookkeeping
-    /// (unchanged from before this task); `now_secs` is WALL-CLOCK seconds,
-    /// used to validate a `RegisterSigned` record's embedded cert
-    /// window and sequence freshness window — the two are intentionally distinct
-    /// clocks and must not be conflated (a monotonic clock has no relation to
-    /// wall-clock UNIX timestamps).
     /// Set the other port and IP address [`reflect`](Self::reflect) may
     /// answer from.
     pub fn set_nat_caps(&mut self, caps: NatCaps) {
@@ -685,6 +689,13 @@ impl RendezvousServer {
         })
     }
 
+    /// Process one received message; return datagrams to send as `(dst, msg)`.
+    /// `now_ms` is the monotonic clock used for TTL/rate-limit bookkeeping
+    /// (unchanged from before this task); `now_secs` is WALL-CLOCK seconds,
+    /// used to validate a `RegisterSigned` record's embedded cert
+    /// window and sequence freshness window — the two are intentionally distinct
+    /// clocks and must not be conflated (a monotonic clock has no relation to
+    /// wall-clock UNIX timestamps).
     pub fn handle(
         &mut self,
         src: SocketAddr,
@@ -693,6 +704,74 @@ impl RendezvousServer {
         now_secs: u64,
     ) -> Vec<(SocketAddr, Message)> {
         self.handle_on(src, None, msg, now_ms, now_secs)
+    }
+
+    /// Keep `obs` for the registration `src` holds (#568): a live signed
+    /// registration at exactly that address, the same cert, a newer `seq`, a
+    /// valid signature and at most [`crate::MAX_NAT_OBS`] addresses.
+    /// Anything else is dropped without an answer.
+    fn store_nat_obs(&mut self, src: SocketAddr, obs: NatObservations, now_ms: u64) {
+        let Some(key) = self.addr_index.get(&src).copied() else {
+            return;
+        };
+        let Some(reg) = self.regs.get_mut(&key) else {
+            return;
+        };
+        let ok = key.0.is_some()
+            && reg.addr == src
+            && reg.expiry_ms > now_ms
+            && key.1 == obs.node()
+            && reg.record.as_deref().is_some_and(|r| r.cert == obs.cert)
+            && reg.nat_obs.as_ref().is_none_or(|old| obs.seq > old.seq)
+            && obs.sig_ok();
+        if ok {
+            reg.nat_obs = Some(Box::new(obs));
+        }
+    }
+
+    /// The NAT observations a `Lookup` from `src` of the member at
+    /// `target_addr` sends (#568), only between members of one network
+    /// registered with signed records: the target's (if it has any) to
+    /// `src`, and `src`'s (an empty list included: it names the looker,
+    /// which a `PunchHint` does not) to the target, each with the address
+    /// this server sees the other at.
+    fn nat_obs_for_lookup(
+        &self,
+        src: SocketAddr,
+        target_addr: SocketAddr,
+        target_obs: Option<Box<NatObservations>>,
+        now_ms: u64,
+    ) -> Vec<(SocketAddr, Message)> {
+        let Scope::Signed(_) = self.scope_of(src, now_ms) else {
+            return Vec::new();
+        };
+        let mut out = Vec::new();
+        if let Some(obs) = target_obs.filter(|o| !o.addrs.is_empty()) {
+            out.push((
+                src,
+                Message::NatObs {
+                    seen: Some(target_addr),
+                    obs,
+                },
+            ));
+        }
+        if target_addr != src {
+            let looker_obs = self
+                .addr_index
+                .get(&src)
+                .and_then(|k| self.regs.get(k))
+                .and_then(|r| r.nat_obs.clone());
+            if let Some(obs) = looker_obs {
+                out.push((
+                    target_addr,
+                    Message::NatObs {
+                        seen: Some(src),
+                        obs,
+                    },
+                ));
+            }
+        }
+        out
     }
 
     /// [`handle`](Self::handle) for a datagram that arrived on the local
@@ -750,6 +829,9 @@ impl RendezvousServer {
                 }
                 if self.register_if_fresh_inner(key, record.seq, src, now_ms, true) {
                     if let Some(reg) = self.regs.get_mut(&key) {
+                        if reg.nat_obs.as_ref().is_some_and(|o| o.cert != record.cert) {
+                            reg.nat_obs = None;
+                        }
                         reg.record = Some(Box::new(record));
                         reg.roots_gen = roots_gen;
                         reg.local = local;
@@ -775,6 +857,7 @@ impl RendezvousServer {
                         // Tell the looked-up peer to punch back toward the
                         // requester, unless the requester is that peer (a
                         // node checking its own registration).
+                        let target_obs = reg.nat_obs.clone();
                         if peer_addr != src {
                             out.push((
                                 peer_addr,
@@ -784,6 +867,7 @@ impl RendezvousServer {
                                 },
                             ));
                         }
+                        out.extend(self.nat_obs_for_lookup(src, peer_addr, target_obs, now_ms));
                         out
                     }
                     _ => vec![(src, Message::NotFound { node })],
@@ -815,6 +899,12 @@ impl RendezvousServer {
                     _ => Vec::new(), // dst unknown: drop
                 }
             }
+            Message::NatObs { seen: None, obs } => {
+                self.store_nat_obs(src, *obs, now_ms);
+                Vec::new()
+            }
+            // Server -> client only.
+            Message::NatObs { seen: Some(_), .. } => Vec::new(),
             // Answered by `reflect`, which needs to know the socket the
             // datagram arrived on.
             Message::Reflect { .. } => Vec::new(),
@@ -1510,6 +1600,7 @@ mod tests {
             cert,
             endpoints,
             seq,
+            tags: Vec::new(),
             sig: [0u8; 64],
         };
         let body = yip_membership::record::record_signing_body(&r);
@@ -1563,6 +1654,7 @@ mod tests {
             cert,
             endpoints: vec![addr("203.0.113.66:9")],
             seq: 2, // > victim's seq (1)
+            tags: Vec::new(),
             sig: [0u8; 64],
         };
         let body = yip_membership::record::record_signing_body(&r);
@@ -3099,5 +3191,171 @@ mod tests {
         );
         assert_eq!(fwd.len(), 1);
         assert_eq!(fwd[0].0, addr("192.0.2.20:5000"));
+    }
+
+    /// #568: signed NAT observations for member 11 of `cache_relay`, at `seq`.
+    fn obs_of_11(seq: u64, addrs: &[SocketAddr]) -> NatObservations {
+        let (_, rec) = member_of(1, NET_A, 11, 1);
+        NatObservations::sign(rec.cert, seq, addrs, &[11; 32])
+    }
+
+    fn nat_obs_sent(
+        out: &[(SocketAddr, Message)],
+    ) -> Vec<(SocketAddr, SocketAddr, Vec<SocketAddr>)> {
+        out.iter()
+            .filter_map(|(d, m)| match m {
+                Message::NatObs {
+                    seen: Some(seen),
+                    obs,
+                } => Some((*d, *seen, obs.addrs.clone())),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn nat_observations_reach_the_looker_and_the_looked_up() {
+        let (mut s, rec, src, asker) = cache_relay();
+        let mapped = vec![addr("198.51.100.1:20002"), addr("198.51.100.1:20003")];
+        s.handle(
+            src,
+            Message::NatObs {
+                seen: None,
+                obs: Box::new(obs_of_11(2, &mapped)),
+            },
+            1,
+            0,
+        );
+        let out = s.handle(asker, Message::Lookup { node: rec.node_id }, 2, 0);
+        assert_eq!(
+            nat_obs_sent(&out),
+            vec![(asker, src, mapped.clone())],
+            "the looker gets the target's observations, with where it is seen"
+        );
+
+        // The asker publishes an (empty) list: the target learns who looked.
+        let (_, peer) = member_of(1, NET_A, 12, 1);
+        let empty = NatObservations::sign(peer.cert, 2, &[], &[12; 32]);
+        s.handle(
+            asker,
+            Message::NatObs {
+                seen: None,
+                obs: Box::new(empty),
+            },
+            3,
+            0,
+        );
+        let out = s.handle(asker, Message::Lookup { node: rec.node_id }, 4, 0);
+        let sent = nat_obs_sent(&out);
+        assert!(sent.contains(&(src, asker, vec![])), "{sent:?}");
+        assert!(sent.contains(&(asker, src, mapped)), "{sent:?}");
+    }
+
+    #[test]
+    fn nat_observations_are_refused_unless_they_belong_to_the_sender() {
+        let (mut s, rec, src, asker) = cache_relay();
+        let mapped = vec![addr("198.51.100.1:20002")];
+        let lookup = |s: &mut RendezvousServer, now| {
+            nat_obs_sent(&s.handle(asker, Message::Lookup { node: rec.node_id }, now, 0))
+        };
+        // From another address than the registration's.
+        s.handle(
+            addr("198.51.100.66:1000"),
+            Message::NatObs {
+                seen: None,
+                obs: Box::new(obs_of_11(2, &mapped)),
+            },
+            1,
+            0,
+        );
+        // A bad signature.
+        let mut forged = obs_of_11(3, &mapped);
+        forged.addrs[0] = addr("203.0.113.9:1");
+        s.handle(
+            src,
+            Message::NatObs {
+                seen: None,
+                obs: Box::new(forged),
+            },
+            1,
+            0,
+        );
+        // Another member's (valid) observations sent from this address.
+        let (_, other) = member_of(1, NET_A, 12, 1);
+        s.handle(
+            src,
+            Message::NatObs {
+                seen: None,
+                obs: Box::new(NatObservations::sign(other.cert, 5, &mapped, &[12; 32])),
+            },
+            1,
+            0,
+        );
+        // Claimed by a client as server-sent.
+        s.handle(
+            src,
+            Message::NatObs {
+                seen: Some(src),
+                obs: Box::new(obs_of_11(6, &mapped)),
+            },
+            1,
+            0,
+        );
+        assert!(lookup(&mut s, 2).is_empty());
+
+        // The real one, then an older one: the older does not replace it.
+        let send = |s: &mut RendezvousServer, seq, a: &[SocketAddr]| {
+            s.handle(
+                src,
+                Message::NatObs {
+                    seen: None,
+                    obs: Box::new(obs_of_11(seq, a)),
+                },
+                3,
+                0,
+            );
+        };
+        send(&mut s, 10, &mapped);
+        send(&mut s, 9, &[addr("198.51.100.1:29999")]);
+        assert_eq!(lookup(&mut s, 4), vec![(asker, src, mapped.clone())]);
+        // An empty list withdraws them.
+        send(&mut s, 11, &[]);
+        assert!(lookup(&mut s, 5).is_empty());
+        send(&mut s, 12, &mapped);
+
+        // A registration refresh from the same address keeps them; one
+        // from another address drops them.
+        let (_, again) = member_of(1, NET_A, 11, 2);
+        s.handle(src, Message::RegisterSigned { record: again }, 6, 0);
+        assert_eq!(lookup(&mut s, 7).len(), 1);
+        let (_, moved) = member_of(1, NET_A, 11, 3);
+        s.handle(
+            addr("198.51.100.9:9000"),
+            Message::RegisterSigned { record: moved },
+            8,
+            0,
+        );
+        assert!(lookup(&mut s, 9).is_empty());
+    }
+
+    #[test]
+    fn an_unregistered_looker_gets_no_nat_observations() {
+        let (mut s, rec, src, _) = cache_relay();
+        s.handle(
+            src,
+            Message::NatObs {
+                seen: None,
+                obs: Box::new(obs_of_11(2, &[addr("198.51.100.1:20002")])),
+            },
+            1,
+            0,
+        );
+        let out = s.handle(
+            addr("192.0.2.200:5000"),
+            Message::Lookup { node: rec.node_id },
+            2,
+            0,
+        );
+        assert!(nat_obs_sent(&out).is_empty());
     }
 }

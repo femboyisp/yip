@@ -197,6 +197,14 @@ impl PathState {
         true
     }
 
+    /// How long the punch stage has left (#568): 0 outside it.
+    pub fn punch_left_ms(&self, now_ms: u64) -> u64 {
+        if self.stage != PathStage::Punching || self.committed {
+            return 0;
+        }
+        PUNCH_MS.saturating_sub(now_ms.saturating_sub(self.stage_started_ms))
+    }
+
     /// Give up punching for the relay now (#568: both ends behind
     /// symmetric NATs, which no punch gets through). Only from the direct or
     /// punch stage, with a rendezvous.
@@ -318,7 +326,9 @@ mod tests {
     fn the_punch_window_is_extended_once_per_round() {
         let mut p = PathState::new(false, true, 0);
         p.on_peer_candidate(a("198.51.100.7:41000"), 0);
+        assert_eq!(p.punch_left_ms(1_000), PUNCH_MS - 1_000);
         assert!(p.extend_punch(4_000));
+        assert_eq!(p.punch_left_ms(4_000), PUNCH_MS);
         assert!(!p.extend_punch(8_000), "once per round");
         assert!(matches!(
             p.advance(4_000 + PUNCH_MS - 1),
@@ -326,6 +336,7 @@ mod tests {
         ));
         assert!(matches!(p.advance(4_000 + PUNCH_MS), PathAction::Relay));
         assert!(!p.extend_punch(10_000), "not from the relay stage");
+        assert_eq!(p.punch_left_ms(10_000), 0);
         p.reset(20_000);
         p.on_peer_candidate(a("198.51.100.7:41000"), 20_000);
         assert!(p.extend_punch(21_000), "a new round may extend again");

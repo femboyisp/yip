@@ -211,6 +211,9 @@ fn peer(n: u8, state: &str) -> yipd::peer_manager::PeerStats {
         cert_status: "CA valid".into(),
         allowed_ips: vec![],
         path: None,
+        name: None,
+        name_source: None,
+        name_collision: false,
     }
 }
 
@@ -244,6 +247,7 @@ fn nat_full() -> NatStatus {
         mapped: Some("203.0.113.5:20000".parse().unwrap()),
         port_delta: Some(1),
         predictable: true,
+        provisional: false,
         prediction_enabled: true,
         reason: Some("the server has no other address".into()),
         probes: vec![
@@ -303,7 +307,10 @@ fn full(cmd: &str) -> Option<ControlResponse> {
                 },
             ],
             netmap_key: Some("ab".repeat(32)),
-            nat: Some(nat_full()),
+            nat: Some(Box::new(nat_full())),
+            device_name: None,
+            network_name: None,
+            dns_suffix: None,
         },
         "list_peers" => ControlResponse::ListPeers {
             ok: true,
@@ -619,6 +626,9 @@ fn bare(cmd: &str) -> Option<ControlResponse> {
             relays: vec![],
             netmap_key: None,
             nat: None,
+            device_name: None,
+            network_name: None,
+            dns_suffix: None,
         },
         "list_peers" => ControlResponse::ListPeers {
             ok: true,
@@ -2744,6 +2754,7 @@ const YIPCTL_HELP: &str = "Usage: yipctl <COMMAND> [OPTIONS]\n\
     Commands:\n\
     \x20 status    Display daemon status and summary\n\
     \x20 peers     List connected peers and statistics\n\
+    \x20 rename    Rename this node's local device DNS label\n\
     \x20 config    Inspect active running daemon configuration\n\
     \x20 reload    Reload daemon configuration dynamically from file\n\
     \x20 crypto    Inspect active crypto session states or trigger rekeying\n\
@@ -2801,6 +2812,7 @@ const HELP: &[(&str, &str)] = &[
          Commands:\n\
          \x20 status    Display daemon status and summary\n\
          \x20 peers     List connected peers and statistics\n\
+         \x20 rename    Rename this node's local device DNS label\n\
          \x20 config    Inspect active running daemon configuration\n\
          \x20 reload    Reload daemon configuration dynamically from file\n\
          \x20 crypto    Inspect active crypto session states or trigger rekeying\n\

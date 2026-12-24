@@ -1,50 +1,71 @@
 //! NAT classification and symmetric-NAT port prediction in the peer manager
 //! (#568). The classifier itself is [`crate::nat::NatProber`]; this drives
 //! it against the primary UDP relay, publishes what it found, and acts on
-//! what peers publish:
+//! what peers publish.
 //!
-//! - **Behind a symmetric NAT** a node puts the public addresses of its
-//!   probe run's new mappings in its signed *registration* record (after
-//!   [`crate::nat::OBSERVATION_MARKER`]), registers again at once, and looks its
-//!   punching peers up again so the relay sends them a punch hint.
-//! - **Behind a cone NAT**, a node whose peer's verified registration record
-//!   carries such observations, with one port step, on the IP the relay
-//!   sees the peer at, opens its own NAT toward [`crate::nat::PREDICT_PORTS`]
+//! - **Behind a symmetric NAT** (any endpoint-dependent mapping) a mesh
+//!   member signs the public addresses its probe run's new mappings got as
+//!   [`yip_rendezvous::NatObservations`], a signed object of its own (never
+//!   part of a record), and sends it to its UDP relays with every
+//!   registration (an empty list withdraws it). It then looks its punching
+//!   peers up again.
+//! - **The relay**, on a lookup between two members of one network, sends
+//!   the looker the target's observations and the target the looker's,
+//!   each with the address it sees the other at. The receiver verifies the
+//!   cert against its roots and the signature against the cert, and
+//!   accepts only publishable addresses (any, from a private relay).
+//! - **Behind a cone NAT that filters by port**, a node whose punching peer
+//!   published observations with one port step, on the IP the relay sees
+//!   the peer at, opens its own NAT toward up to [`crate::nat::PREDICT_PORTS`]
 //!   of the peer's predicted ports ([`Prediction::targets_after`]): one
-//!   small junk datagram each, at most one every
-//!   [`crate::nat::PREDICT_INTERVAL_MS`] for all peers together, once per
-//!   punch round per peer, inside the punch window. The symmetric side
-//!   keeps sending its handshake to the cone side's stable address; the
-//!   datagram that matches its mapping lets that handshake in. Without
-//!   membership there is no signed record, so nothing is predicted.
-//! - **Both behind symmetric NATs** no punch toward a mapping gets
-//!   through: unless the peer signed an endpoint of its own, the peer goes
-//!   to the relay at once instead of after the punch window.
+//!   small junk datagram each, [`crate::nat::PREDICT_INTERVAL_MS`] apart for
+//!   all peers together, once per punch round per peer, only as many as the
+//!   punch window has time for. The symmetric side keeps sending its
+//!   handshake to the cone side's stable address; the datagram that matches
+//!   its mapping lets that handshake in. A node that was not punching
+//!   starts toward the peer when its observations arrive.
+//! - **Both behind symmetric NATs** no punch toward a mapping gets through:
+//!   unless the peer signed an endpoint of its own, or ours lets anything
+//!   in, the peer goes to the relay at once instead of after the window.
 //!
 //! The prediction datagrams go to one IP address only, the peer's, which
-//! it signed and the relay confirms; they are 17 to 48 bytes, 16 per round
-//! at 20 per second. That is a short burst toward consecutive ports, not a
-//! scan: nothing is sent to an address no authenticated peer announced.
+//! the relay sees it at and the peer signed in its observations; they are
+//! 17 to 48 bytes, at most 16 per round at 20 per second.
 
 use std::collections::{HashMap, VecDeque};
 use std::net::SocketAddr;
 
 use yip_io::poll::EgressDatagram;
 use yip_membership::Record;
-use yip_rendezvous::{encode, Message};
+use yip_rendezvous::{encode, Message, NatObservations};
 
 use super::{PeerManager, PeerSessionState};
-use crate::nat::{
-    split_observations, Filtering, NatProber, Prediction, PREDICT_INTERVAL_MS, PREDICT_PORTS,
-};
-use crate::path::{PathKind, PathStage, PUNCH_MS};
+use crate::nat::{Filtering, NatProber, Prediction, PREDICT_INTERVAL_MS, PREDICT_PORTS};
+use crate::path::{PathStage, PUNCH_MS};
 
 /// Largest number of prediction datagrams waiting to go.
 const MAX_SPRAY_QUEUE: usize = 4 * PREDICT_PORTS;
-/// Most lookups a peer's punch hints cause per punch window.
-const HINT_LOOKUPS_PER_ROUND: u32 = 3;
-/// Most peers waiting for a hint lookup.
-const MAX_HINT_PENDING: usize = 256;
+/// Prediction datagrams sent in one tick at most, catching up on a slow
+/// tick.
+const SPRAY_PER_TICK: usize = 4;
+// A full queue drains within one punch window.
+const _: () = assert!((MAX_SPRAY_QUEUE as u64) * PREDICT_INTERVAL_MS < PUNCH_MS);
+/// How long what a peer published is kept.
+const PEER_NAT_TTL_MS: u64 = 60_000;
+
+/// What we know of a peer's NAT (#568).
+#[derive(Debug, Clone, Default)]
+pub(super) struct PeerNat {
+    /// Where the relay sees the peer (from a lookup answer, a hint or its
+    /// observations).
+    pub(super) seen: Option<SocketAddr>,
+    /// The endpoints its verified record signs, when we have one.
+    pub(super) signed: Option<Vec<SocketAddr>>,
+    /// Its verified NAT observations, and their `seq`.
+    pub(super) obs: Vec<SocketAddr>,
+    pub(super) obs_seq: Option<u64>,
+    at_ms: u64,
+}
 
 /// The peer manager's NAT state.
 pub(super) struct NatState {
@@ -52,20 +73,17 @@ pub(super) struct NatState {
     /// `nat_port_prediction`: open our NAT toward a peer's predicted ports.
     pub(super) prediction: bool,
     /// The relay's other addresses, which probe answers come from; worker
-    /// shards forward datagrams from them to shard 0.
+    /// shards forward datagrams from them to shard 0 when they are answers.
     pub(super) probe_addrs: Vec<SocketAddr>,
-    /// Observations in the registration record.
+    /// Our observations, as sent with every registration.
     published: Vec<SocketAddr>,
-    /// Prediction datagrams waiting to go, oldest first.
-    spray: VecDeque<SocketAddr>,
+    /// Prediction datagrams waiting to go, oldest first, with their peer.
+    spray: VecDeque<([u8; 32], SocketAddr)>,
     next_spray_ms: u64,
     /// When each peer's last prediction round started.
     sprayed: HashMap<[u8; 32], u64>,
-    /// Peers whose relay hinted us to punch: their record is fetched again
-    /// (a lookup, at the usual one-per-second pace).
-    hint_pending: Vec<[u8; 32]>,
-    /// Per peer: when its hint lookups' window started, and how many.
-    hint_lookups: HashMap<[u8; 32], (u64, u32)>,
+    /// Per peer: what it published and where the relay sees it.
+    pub(super) peers: HashMap<[u8; 32], PeerNat>,
     /// Logged once: a peer behind a symmetric NAT like ours.
     both_symmetric_logged: bool,
 }
@@ -80,11 +98,18 @@ impl Default for NatState {
             spray: VecDeque::new(),
             next_spray_ms: 0,
             sprayed: HashMap::new(),
-            hint_pending: Vec::new(),
-            hint_lookups: HashMap::new(),
+            peers: HashMap::new(),
             both_symmetric_logged: false,
         }
     }
+}
+
+/// Whether a peer's or our own observed address may be published or acted
+/// on: a publishable one, or any from a relay that is itself private.
+fn observation_ok(addr: SocketAddr, relay: Option<SocketAddr>) -> bool {
+    addr.port() != 0
+        && (crate::membership::publishable_ip(addr.ip())
+            || relay.is_some_and(|r| !crate::membership::publishable_ip(r.ip())))
 }
 
 impl PeerManager {
@@ -107,6 +132,26 @@ impl PeerManager {
         !self.nat.probe_addrs.is_empty() && self.nat.probe_addrs.contains(&src)
     }
 
+    /// Whether `dg`, from `src`, is a NAT probe answer from one of the
+    /// relay's other addresses: a worker shard forwards those to shard 0
+    /// and nothing else from them (they may be a peer's too).
+    pub(super) fn is_nat_probe_answer(&self, src: SocketAddr, dg: &[u8]) -> bool {
+        if !self.is_nat_probe_src(src) {
+            return false;
+        }
+        let body = match self.obf_key {
+            Some(key) => match yip_obf::deobfuscate(&key, dg) {
+                Some((yip_obf::RDV_TYPE, body)) => body,
+                _ => return false,
+            },
+            None => dg.to_vec(),
+        };
+        matches!(
+            yip_rendezvous::decode(&body),
+            Some(Message::Reflected { .. })
+        )
+    }
+
     /// The NAT classification, for `yipctl nat` and `yipctl status`.
     pub fn nat_status(&self) -> yip_proto::control::NatStatus {
         let up = !self.relays.is_empty() && self.relays.is_up(0);
@@ -119,9 +164,9 @@ impl PeerManager {
     pub(super) fn path_label(p: &super::Peer) -> &'static str {
         if !matches!(p.state, PeerSessionState::Established(_)) {
             "pending"
-        } else if p.relay || matches!(p.path_kind, Some(PathKind::Relayed)) {
+        } else if p.relay || matches!(p.path_kind, Some(crate::path::PathKind::Relayed)) {
             "relay"
-        } else if matches!(p.path_kind, Some(PathKind::Punched)) {
+        } else if matches!(p.path_kind, Some(crate::path::PathKind::Punched)) {
             "punched"
         } else {
             "direct"
@@ -131,29 +176,55 @@ impl PeerManager {
     /// Register with relay slot `i` now: in mesh mode (membership
     /// configured) a fresh signed record at the next `reg_seq`, so the relay
     /// can verify it instead of trusting an unauthenticated counter (#37
-    /// Task 5); our endpoints, then our NAT observations while behind a
-    /// symmetric NAT (#568). Without membership the legacy `Register`.
+    /// Task 5), followed by our signed NAT observations at the same `seq`
+    /// (#568; an empty list when there are none, which withdraws them).
+    /// Without membership the legacy `Register`.
     pub(super) fn register_with(&mut self, i: usize, now_ms: u64) {
         let wall_ms = super::now_wall_clock_ms();
         self.reg_seq = self.reg_seq.max(wall_ms).saturating_add(1);
         let seq = self.reg_seq;
-        let signed: Option<Record> = self
+        let signed: Option<Record> = self.membership.as_ref().map(|m| m.sign_registration(seq));
+        let obs = self
             .membership
             .as_ref()
-            .map(|m| m.sign_registration_with(seq, &self.nat.published));
+            .map(|m| m.sign_nat_obs(seq, &self.nat.published));
         let node = self.local_node_id;
-        if let Some(dg) = self.relays.get(i).and_then(|r| r.register(node, signed)) {
-            self.tick_egress.push(dg);
+        if let Some(r) = self.relays.get(i) {
+            if let Some(dg) = r.register(node, signed) {
+                self.tick_egress.push(dg);
+            }
+            if let Some(dg) = obs.and_then(|o| r.nat_obs(o)) {
+                self.tick_egress.push(dg);
+                self.lookups_in_window = self.lookups_in_window.saturating_add(1);
+            }
         }
         self.relays.registered(i, now_ms);
     }
 
-    /// A datagram from one of the relay's other addresses: a probe answer,
-    /// or nothing.
-    pub(super) fn on_nat_datagram(&mut self, src: SocketAddr, body: &[u8]) {
-        if let Some(m @ Message::Reflected { .. }) = yip_rendezvous::decode(body) {
-            self.nat.prober.on_reflected(src, &m);
+    /// A datagram from one of the relay's other addresses: consumed only
+    /// when it is the answer to one of our probes. Anything else (a peer
+    /// may share that address) goes on to the normal receive path.
+    pub(super) fn on_nat_datagram(&mut self, src: SocketAddr, body: &[u8]) -> bool {
+        match yip_rendezvous::decode(body) {
+            Some(m @ Message::Reflected { .. }) => self.nat.prober.on_reflected(src, &m),
+            _ => false,
         }
+    }
+
+    /// The addresses the relay must not name as its other ones: our relays'
+    /// and every address a peer is or may be reached at.
+    fn nat_refused_addrs(&self) -> Vec<SocketAddr> {
+        let mut v = self.rdv_server_addrs.clone();
+        v.extend(self.relays.addrs());
+        for p in &self.peers {
+            v.extend(p.endpoint);
+            v.extend(p.path.candidate());
+        }
+        for pn in self.nat.peers.values() {
+            v.extend(pn.seen);
+            v.extend(pn.signed.iter().flatten().copied());
+        }
+        v
     }
 
     /// Run the classifier and send what it sends; act on a finished run;
@@ -169,7 +240,17 @@ impl PeerManager {
         } else {
             self.rdv_server_addrs.first().copied()
         };
-        self.nat.prober.set_server(server, now_ms);
+        if server != self.nat.prober.server() {
+            self.nat.prober.set_server(server, now_ms);
+            // What another relay showed says nothing about this one.
+            self.set_probe_addrs(Vec::new());
+            if !self.nat.published.is_empty() {
+                self.nat.published.clear();
+                for i in 0..self.relays.len() {
+                    self.register_with(i, now_ms);
+                }
+            }
+        }
         if server.is_some() {
             let listen = SocketAddr::new(self.listen_ip, self.listen_port);
             let is_local = move |a: SocketAddr| {
@@ -188,8 +269,12 @@ impl PeerManager {
                 self.server_retries_in_window = 0;
             }
             let mut out = Vec::new();
-            if self.lookups_in_window + 3 <= super::SERVER_SEND_BUDGET_PER_SEC {
-                self.nat.prober.poll(now_ms, &is_local, &mut out);
+            if self.lookups_in_window + 3 <= super::SERVER_SEND_BUDGET_PER_SEC
+                && self.nat.prober.wants_poll(now_ms)
+            {
+                let refused = self.nat_refused_addrs();
+                let refuse = move |a: SocketAddr| refused.contains(&a);
+                self.nat.prober.poll(now_ms, &is_local, &refuse, &mut out);
             }
             self.lookups_in_window += u32::try_from(out.len()).unwrap_or(u32::MAX);
             for (dst, msg) in out {
@@ -204,18 +289,28 @@ impl PeerManager {
             }
             let addrs = self.nat.prober.other_addrs();
             if addrs != self.nat.probe_addrs {
-                self.nat.probe_addrs.clone_from(&addrs);
-                if self.num_shards > 1 && self.shard_id == 0 {
-                    self.shard_msgs
-                        .push(crate::sharding::ShardMsg::NatProbeAddrs(addrs));
-                }
+                self.set_probe_addrs(addrs);
             }
             if self.nat.prober.take_finished() {
                 self.on_nat_classified(now_ms);
             }
         }
-        self.hint_lookups_due(now_ms);
+        self.nat
+            .peers
+            .retain(|_, pn| now_ms.saturating_sub(pn.at_ms) < PEER_NAT_TTL_MS);
         self.drain_spray(now_ms);
+    }
+
+    /// Set the relay's other addresses here and on the worker shards.
+    fn set_probe_addrs(&mut self, addrs: Vec<SocketAddr>) {
+        if addrs == self.nat.probe_addrs {
+            return;
+        }
+        self.nat.probe_addrs.clone_from(&addrs);
+        if self.num_shards > 1 && self.shard_id == 0 {
+            self.shard_msgs
+                .push(crate::sharding::ShardMsg::NatProbeAddrs(addrs));
+        }
     }
 
     fn on_nat_classified(&mut self, now_ms: u64) {
@@ -223,10 +318,11 @@ impl PeerManager {
             return;
         };
         eprintln!(
-            "yipd: NAT: {} (mapping {}, filtering {}){}{}",
+            "yipd: NAT: {} (mapping {}, filtering {}{}){}{}",
             r.nat_type.as_str(),
             r.mapping.as_str(),
             r.filtering.as_str(),
+            if r.provisional { ", provisional" } else { "" },
             r.mapped
                 .map(|m| format!(", public {m}"))
                 .unwrap_or_default(),
@@ -236,8 +332,17 @@ impl PeerManager {
                 _ => String::new(),
             }
         );
-        let published = if self.membership.is_some() && r.mapping.is_dependent() {
-            r.observations.clone()
+        // Any endpoint-dependent mapping publishes: a peer behind another
+        // symmetric NAT needs to know to use the relay at once, and a
+        // predictable one lets cone peers predict.
+        let relay = self.nat.prober.server();
+        let published: Vec<SocketAddr> = if self.membership.is_some() && r.mapping.is_dependent() {
+            r.observations
+                .iter()
+                .copied()
+                .filter(|a| observation_ok(*a, relay))
+                .take(yip_rendezvous::MAX_NAT_OBS)
+                .collect()
         } else {
             Vec::new()
         };
@@ -245,9 +350,9 @@ impl PeerManager {
             return;
         }
         self.nat.published = published;
-        // Peers must see the new record before their punch window closes:
-        // register again now, then (behind it on the same socket) look the
-        // punching peers up so the relay hints them to fetch it.
+        // Peers must see the new observations before their punch window
+        // closes: register again now (the observations follow), then look
+        // the punching peers up, so the relay sends them ours.
         for i in 0..self.relays.len() {
             self.register_with(i, now_ms);
         }
@@ -260,7 +365,10 @@ impl PeerManager {
             {
                 continue;
             }
-            self.peers[idx].path.extend_punch(now_ms);
+            // Only a predictable mapping is worth more of the window.
+            if r.predictable {
+                self.peers[idx].path.extend_punch(now_ms);
+            }
             self.peers[idx].last_lookup_ms = None;
             if let Some(dgs) = self.maybe_lookup(idx, now_ms) {
                 self.tick_egress.extend(dgs);
@@ -268,64 +376,44 @@ impl PeerManager {
         }
     }
 
-    /// A relay told us to punch toward `idx`, which it does when the peer
-    /// looks us up: after a NAT classification, to have us fetch its new
-    /// signed registration record, whose observations the hint cannot be
-    /// trusted to carry. A peer with a candidate is not looked up again
-    /// otherwise, so [`Self::hint_lookups_due`] does it.
-    pub(super) fn nat_on_punch_hint(&mut self, idx: usize) {
-        if self.membership.is_none() {
-            return;
-        }
-        let pk = self.peers[idx].pubkey;
-        if !self.nat.hint_pending.contains(&pk) && self.nat.hint_pending.len() < MAX_HINT_PENDING {
-            self.nat.hint_pending.push(pk);
+    /// Whether a handshake an Init from a new mapping moved (see
+    /// `handle_handshake_init`) is in flight to peer `idx`: the relay's
+    /// candidates do not move it back meanwhile.
+    pub(super) fn nat_retarget_active(&self, idx: usize) -> bool {
+        let p = &self.peers[idx];
+        match (&p.state, p.retarget_to) {
+            (PeerSessionState::Handshaking(h), Some((to, started))) => {
+                h.target == to && h.started_ms == started
+            }
+            _ => false,
         }
     }
 
-    /// Look up the peers that hinted us while punching, each when its lookup
-    /// is due, at most [`HINT_LOOKUPS_PER_ROUND`] per punch window.
-    fn hint_lookups_due(&mut self, now_ms: u64) {
-        if self.nat.hint_pending.is_empty() {
-            return;
-        }
-        let pending = std::mem::take(&mut self.nat.hint_pending);
-        for pk in pending {
-            let Some(idx) = self.index_of_pubkey(&pk) else {
-                continue;
-            };
-            if matches!(self.peers[idx].state, PeerSessionState::Established(_))
-                || self.peers[idx].path.stage() != PathStage::Punching
-            {
-                continue;
-            }
-            let round = self.nat.hint_lookups.entry(pk).or_insert((now_ms, 0));
-            if now_ms.saturating_sub(round.0) >= PUNCH_MS {
-                *round = (now_ms, 0);
-            }
-            if round.1 >= HINT_LOOKUPS_PER_ROUND {
-                continue;
-            }
-            match self.maybe_lookup(idx, now_ms) {
-                Some(dgs) => {
-                    self.tick_egress.extend(dgs);
-                    if let Some(r) = self.nat.hint_lookups.get_mut(&pk) {
-                        r.1 += 1;
-                    }
-                }
-                // Not due yet, or paced: next tick.
-                None => self.nat.hint_pending.push(pk),
-            }
-        }
-        self.nat
-            .hint_lookups
-            .retain(|_, r| now_ms.saturating_sub(r.0) < 2 * PUNCH_MS);
+    /// The relay sees peer `idx` at `addr` (a hint or lookup answer).
+    pub(super) fn nat_note_seen(&mut self, idx: usize, addr: SocketAddr, now_ms: u64) {
+        let pk = self.peers[idx].pubkey;
+        let pn = self.nat.peers.entry(pk).or_default();
+        pn.seen = Some(addr);
+        pn.at_ms = now_ms;
+    }
+
+    /// Whether `src` is where the relay sees peer `idx`, or on an IP address
+    /// it signed: where its Init may move our punch to (#568).
+    pub(super) fn nat_src_plausible(&self, idx: usize, src: SocketAddr) -> bool {
+        let Some(pn) = self.nat.peers.get(&self.peers[idx].pubkey) else {
+            return false;
+        };
+        let ip = src.ip().to_canonical();
+        pn.seen.is_some_and(|s| s.ip().to_canonical() == ip)
+            || pn
+                .signed
+                .iter()
+                .flatten()
+                .any(|e| e.ip().to_canonical() == ip)
     }
 
     /// Peer `idx`'s verified registration `record` arrived with the relay's
-    /// view of it, `seen` (#568). Picks the traversal: both ends symmetric,
-    /// the relay now; the peer symmetric and predictable and ours a cone that
-    /// filters by port, open our NAT toward its next ports.
+    /// view of it, `seen` (#568).
     pub(super) fn nat_on_peer_record(
         &mut self,
         idx: usize,
@@ -333,25 +421,117 @@ impl PeerManager {
         record: &Record,
         now_ms: u64,
     ) {
-        let Some(observations) = split_observations(&record.endpoints).1 else {
+        let pk = self.peers[idx].pubkey;
+        let pn = self.nat.peers.entry(pk).or_default();
+        pn.seen = Some(seen);
+        pn.signed = Some(record.endpoints.clone());
+        pn.at_ms = now_ms;
+        self.nat_evaluate(idx, now_ms);
+    }
+
+    /// A member's signed NAT observations arrived from relay `relay`, with
+    /// where the relay sees it (#568). Verified here: the cert against our
+    /// roots and for a peer we know, the signature against the cert, and a
+    /// `seq` no older than the last. A peer that was idle is punched toward
+    /// at once (the relay sends this when the peer looks us up). Returns
+    /// that handshake's datagrams.
+    pub(super) fn nat_on_peer_obs(
+        &mut self,
+        relay: SocketAddr,
+        seen: SocketAddr,
+        obs: &NatObservations,
+        now_ms: u64,
+    ) -> Option<Vec<EgressDatagram>> {
+        let m = self.membership.as_ref()?;
+        let idx = *self.by_node.get(&obs.node())?;
+        let pk = self.peers[idx].pubkey;
+        if obs.cert.member_pubkey != pk
+            || !m.verify_cert(&obs.cert, &pk, super::now_secs())
+            || !obs.sig_ok()
+        {
+            return None;
+        }
+        let pn = self.nat.peers.entry(pk).or_default();
+        if pn.obs_seq.is_some_and(|s| obs.seq < s) {
+            return None;
+        }
+        pn.obs_seq = Some(obs.seq);
+        pn.obs = obs
+            .addrs
+            .iter()
+            .copied()
+            .filter(|a| observation_ok(*a, Some(relay)))
+            .collect();
+        pn.seen = Some(seen);
+        pn.at_ms = now_ms;
+        if matches!(self.peers[idx].state, PeerSessionState::Established(_))
+            || self.nat_retarget_active(idx)
+        {
+            return None;
+        }
+        let mut out = None;
+        // Idle, with no candidate of its own (it did not look the peer up):
+        // the peer looked us up, so punch toward it now.
+        if matches!(self.peers[idx].state, PeerSessionState::Idle)
+            && self.peers[idx].path.candidate().is_none()
+            && matches!(
+                self.peers[idx].path.stage(),
+                PathStage::Direct | PathStage::Punching
+            )
+        {
+            self.peers[idx].path.on_peer_candidate(seen, now_ms);
+            out = self.begin_handshake(idx, seen, false, now_ms);
+        }
+        self.nat_evaluate(idx, now_ms);
+        out
+    }
+
+    /// Pick the traversal toward peer `idx` from what it published (#568):
+    /// both ends symmetric, the relay now; the peer symmetric and
+    /// predictable and ours a cone that filters by port, open our NAT toward
+    /// its next ports.
+    fn nat_evaluate(&mut self, idx: usize, now_ms: u64) {
+        let pk = self.peers[idx].pubkey;
+        let Some(pn) = self.nat.peers.get(&pk).cloned() else {
             return;
         };
-        if matches!(self.peers[idx].state, PeerSessionState::Established(_)) {
+        // No observations: the peer's mapping is not endpoint-dependent (or
+        // it predates #568).
+        if pn.obs.is_empty()
+            || matches!(self.peers[idx].state, PeerSessionState::Established(_))
+            || self.nat_retarget_active(idx)
+        {
             return;
         }
-        let ours = self.nat.prober.result();
-        if ours.is_some_and(|r| r.mapping.is_dependent()) {
+        let Some(seen) = pn.seen else {
+            return;
+        };
+        let ours = self.nat.prober.result().cloned();
+        if ours.as_ref().is_some_and(|r| r.mapping.is_dependent()) {
             // Both behind symmetric NATs: no punch toward a mapping gets
-            // through. Unless the peer can be reached some other way: an
-            // endpoint it signed (a LAN address, a forwarded port), one we
-            // were given, or our NAT letting anything in.
-            let dialable = real_endpoints(&record.endpoints)
-                .iter()
-                .any(|e| !e.ip().is_unspecified() && e.port() != 0);
+            // through. Unless the peer can be reached some other way: a
+            // public endpoint it signed (a forwarded port), one we were
+            // given, or our NAT letting anything in. Without its
+            // record we do not know, and the usual punch window runs.
+            let Some(signed) = &pn.signed else {
+                return;
+            };
+            // A private endpoint counts only when the relay sees the peer
+            // at our own public address (one LAN behind one NAT).
+            let same_nat = ours
+                .as_ref()
+                .and_then(|r| r.mapped)
+                .is_some_and(|m| m.ip() == seen.ip());
+            let dialable = signed.iter().any(|e| {
+                e.port() != 0
+                    && !e.ip().is_unspecified()
+                    && (crate::membership::publishable_ip(e.ip()) || same_nat)
+            });
             let reachable = dialable
                 || self.peers[idx].configured_endpoint
-                || self.peers[idx].endpoint.is_some()
-                || ours.is_some_and(|r| r.filtering == Filtering::EndpointIndependent);
+                || ours
+                    .as_ref()
+                    .is_some_and(|r| r.trusted_filtering() == Filtering::EndpointIndependent);
             if !reachable
                 && self.peers[idx].path.skip_to_relay(now_ms)
                 && !self.nat.both_symmetric_logged
@@ -369,18 +549,17 @@ impl PeerManager {
         }
         // Our NAT lets in any port of an address we sent to: the peer's
         // handshake gets through without prediction.
-        if ours.is_some_and(|r| {
+        if ours.as_ref().is_some_and(|r| {
             matches!(
-                r.filtering,
+                r.trusted_filtering(),
                 Filtering::EndpointIndependent | Filtering::AddressDependent
             )
         }) {
             return;
         }
-        let Some(pred) = Prediction::from_observations(observations, seen.ip()) else {
+        let Some(pred) = Prediction::from_observations(&pn.obs, seen.ip()) else {
             return;
         };
-        let pk = self.peers[idx].pubkey;
         if self
             .nat
             .sprayed
@@ -389,61 +568,76 @@ impl PeerManager {
         {
             return;
         }
-        let targets = pred.targets_after(seen.port(), PREDICT_PORTS);
-        if targets.is_empty() || self.nat.spray.len() + targets.len() > MAX_SPRAY_QUEUE {
+        let mut targets = pred.targets_after(seen.port(), PREDICT_PORTS);
+        self.peers[idx].path.extend_punch(now_ms);
+        // Only as many as go out before the punch window closes, behind
+        // those already waiting.
+        let room =
+            usize::try_from(self.peers[idx].path.punch_left_ms(now_ms) / PREDICT_INTERVAL_MS)
+                .unwrap_or(usize::MAX)
+                .saturating_sub(self.nat.spray.len())
+                .min(MAX_SPRAY_QUEUE.saturating_sub(self.nat.spray.len()));
+        targets.truncate(room);
+        if targets.is_empty() {
             return;
         }
         self.nat.sprayed.insert(pk, now_ms);
         self.nat
             .sprayed
             .retain(|_, t| now_ms.saturating_sub(*t) < 2 * PUNCH_MS);
-        self.nat.spray.extend(targets);
-        self.peers[idx].path.extend_punch(now_ms);
+        if self.nat.spray.is_empty() {
+            self.nat.next_spray_ms = now_ms;
+        }
+        let n = targets.len();
+        self.nat.spray.extend(targets.into_iter().map(|t| (pk, t)));
         eprintln!(
             "yipd: NAT: peer behind a symmetric NAT (ports step {}): opening ours toward \
-             {} of its predicted ports",
-            pred.delta,
-            self.nat.spray.len()
+             {n} of its predicted ports",
+            pred.delta
         );
     }
 
-    /// Send the next prediction datagram if one is due: `[JUNK_TYPE]` and
-    /// 16 to 47 random bytes (obfuscated like any junk when `obf_psk` is
-    /// set), which the peer drops if it ever arrives.
+    /// Send the prediction datagrams due: `[JUNK_TYPE]` and 16 to 47 random
+    /// bytes (obfuscated like any junk when `obf_psk` is set), which the
+    /// peer drops if it ever arrives. One every PREDICT_INTERVAL_MS,
+    /// catching up on a slow tick. A peer no longer punching gets no more.
     fn drain_spray(&mut self, now_ms: u64) {
-        if self.nat.spray.is_empty() || now_ms < self.nat.next_spray_ms {
-            return;
+        let mut sent = 0;
+        while sent < SPRAY_PER_TICK && now_ms >= self.nat.next_spray_ms {
+            let Some((pk, dst)) = self.nat.spray.pop_front() else {
+                return;
+            };
+            let punching = self.index_of_pubkey(&pk).is_some_and(|i| {
+                !matches!(self.peers[i].state, PeerSessionState::Established(_))
+                    && self.peers[i].path.stage() == PathStage::Punching
+            });
+            if !punching {
+                continue;
+            }
+            self.nat.next_spray_ms = self.nat.next_spray_ms.saturating_add(PREDICT_INTERVAL_MS);
+            let mut rnd = [0u8; 48];
+            if getrandom::fill(&mut rnd).is_err() {
+                return;
+            }
+            let len = 16 + usize::from(rnd[0] % 32);
+            let mut bytes = Vec::with_capacity(1 + len);
+            bytes.push(yip_obf::JUNK_TYPE);
+            bytes.extend_from_slice(&rnd[1..=len]);
+            self.tick_egress.push(EgressDatagram {
+                fate: 0,
+                dst,
+                bytes,
+                df_clear: true,
+            });
+            sent += 1;
         }
-        let Some(dst) = self.nat.spray.pop_front() else {
-            return;
-        };
-        self.nat.next_spray_ms = now_ms.saturating_add(PREDICT_INTERVAL_MS);
-        let mut rnd = [0u8; 48];
-        if getrandom::fill(&mut rnd).is_err() {
-            return;
-        }
-        let len = 16 + usize::from(rnd[0] % 32);
-        let mut bytes = Vec::with_capacity(1 + len);
-        bytes.push(yip_obf::JUNK_TYPE);
-        bytes.extend_from_slice(&rnd[1..=len]);
-        self.tick_egress.push(EgressDatagram {
-            fate: 0,
-            dst,
-            bytes,
-            df_clear: true,
-        });
     }
 
     /// The prediction datagrams still waiting (tests).
     #[cfg(test)]
     pub(super) fn nat_spray_queue(&self) -> Vec<SocketAddr> {
-        self.nat.spray.iter().copied().collect()
+        self.nat.spray.iter().map(|s| s.1).collect()
     }
-}
-
-/// A record's real endpoints: those before the NAT observations, if any.
-pub(super) fn real_endpoints(endpoints: &[SocketAddr]) -> &[SocketAddr] {
-    split_observations(endpoints).0
 }
 
 #[cfg(test)]
@@ -451,19 +645,17 @@ mod tests {
     use super::super::testutil::*;
     use super::super::*;
     use crate::handshake::PacketType;
-    use crate::nat::{OBSERVATION_MARKER, PREDICT_INTERVAL_MS, PREDICT_PORTS};
+    use crate::nat::{PREDICT_INTERVAL_MS, PREDICT_PORTS};
     use yip_crypto::generate_keypair;
     use yip_membership::node_id;
-    use yip_rendezvous::{decode, Message, CHANGE_PORT};
+    use yip_rendezvous::{decode, Message, NatObservations, CHANGE_IP, CHANGE_PORT};
 
-    /// The relay's other port, as `--nat-alt-port` gives it.
+    /// The relay's other port and IP, as `--nat-alt-port` and
+    /// `--nat-alt-ip` give them.
     const ALT_PORT: u16 = 51822;
+    const ALT_IP: [u8; 4] = [203, 0, 113, 2];
     /// Where the simulated NAT maps this node.
     const PUBLIC_IP: [u8; 4] = [203, 0, 113, 200];
-
-    fn alt_server() -> SocketAddr {
-        SocketAddr::new(mock_server().ip(), ALT_PORT)
-    }
 
     fn peer(kp: &yip_crypto::Keypair) -> PeerConfig {
         PeerConfig {
@@ -482,41 +674,54 @@ mod tests {
         }
     }
 
-    /// Answer every NAT probe in `out` as a relay with another port would,
-    /// behind a NAT that maps this node to `port_for(probe destination)` and,
-    /// when `port_filtering`, drops answers from a port it did not send to.
-    fn answer_probes(
-        pm: &mut PeerManager,
-        out: &[EgressDatagram],
-        port_for: &dyn Fn(SocketAddr) -> u16,
+    /// A NAT in front of the node: the public port for each destination,
+    /// and whether it drops answers from where it never sent
+    /// (port-restricted filtering).
+    struct SimNat<'a> {
+        port_for: &'a dyn Fn(SocketAddr) -> u16,
         port_filtering: bool,
-        now_ms: u64,
-    ) {
-        for d in out {
-            let Some(Message::Reflect { txid, change }) = decode(&d.bytes) else {
-                continue;
-            };
-            let applied = change & CHANGE_PORT;
-            let from = if applied != 0 {
-                if port_filtering {
+        sent: Vec<SocketAddr>,
+        /// The relay's other IP address, as its answers report it.
+        other_ip: [u8; 4],
+    }
+
+    impl SimNat<'_> {
+        /// Answer every NAT probe in `out` as a relay with another port and
+        /// IP address would.
+        fn answer(&mut self, pm: &mut PeerManager, out: &[EgressDatagram], now_ms: u64) {
+            for d in out {
+                let Some(Message::Reflect { txid, change }) = decode(&d.bytes) else {
+                    continue;
+                };
+                if !self.sent.contains(&d.dst) {
+                    self.sent.push(d.dst);
+                }
+                let mut from = d.dst;
+                let mut applied = 0;
+                if change & CHANGE_PORT != 0 {
+                    applied |= CHANGE_PORT;
+                    from.set_port(if d.dst.port() == ALT_PORT {
+                        mock_server().port()
+                    } else {
+                        ALT_PORT
+                    });
+                }
+                if change & CHANGE_IP != 0 {
+                    applied |= CHANGE_IP;
+                    from.set_ip(self.other_ip.into());
+                }
+                if self.port_filtering && !self.sent.contains(&from) {
                     continue;
                 }
-                if d.dst == mock_server() {
-                    alt_server()
-                } else {
-                    mock_server()
-                }
-            } else {
-                d.dst
-            };
-            let reply = Message::Reflected {
-                txid,
-                applied,
-                observed: SocketAddr::from((PUBLIC_IP, port_for(d.dst))),
-                other_port: Some(ALT_PORT),
-                other_ip: None,
-            };
-            let _ = pm.on_udp(from, &rdv_bytes(&reply), now_ms);
+                let reply = Message::Reflected {
+                    txid,
+                    applied,
+                    observed: SocketAddr::from((PUBLIC_IP, (self.port_for)(d.dst))),
+                    other_port: Some(ALT_PORT),
+                    other_ip: Some(self.other_ip.into()),
+                };
+                let _ = pm.on_udp(from, &rdv_bytes(&reply), now_ms);
+            }
         }
     }
 
@@ -526,9 +731,15 @@ mod tests {
         port_for: &dyn Fn(SocketAddr) -> u16,
         port_filtering: bool,
     ) -> u64 {
+        let mut nat = SimNat {
+            port_for,
+            port_filtering,
+            sent: Vec::new(),
+            other_ip: ALT_IP,
+        };
         for now in (0..20_000).step_by(50) {
             let out = pm.tick(now).map(<[_]>::to_vec).unwrap_or_default();
-            answer_probes(pm, &out, port_for, port_filtering, now);
+            nat.answer(pm, &out, now);
             if pm.nat_status().state == "done" {
                 return now;
             }
@@ -539,12 +750,17 @@ mod tests {
         );
     }
 
-    /// A symmetric NAT: a new port toward every server address.
+    /// A sequential symmetric NAT: a new port toward every server address,
+    /// one up each time.
     fn symmetric(dst: SocketAddr) -> u16 {
         if dst == mock_server() {
             20_000
-        } else {
+        } else if dst.ip() == mock_server().ip() {
             20_001
+        } else if dst.port() == mock_server().port() {
+            20_002
+        } else {
+            20_003
         }
     }
 
@@ -571,17 +787,19 @@ mod tests {
         assert_eq!(st.mapping, "endpoint_independent");
         assert_eq!(st.filtering, "address_and_port_dependent");
         assert_eq!(st.nat_type, "port_restricted");
+        assert!(!st.provisional);
         assert!(st
             .probes
             .iter()
             .any(|p| p.test == "change_port" && !p.answered));
         assert!(st.probes.iter().any(|p| p.test == "control" && p.answered));
         assert!(st.prediction_enabled);
-        assert!(!st.probes.is_empty());
     }
 
+    /// The observations are a signed message of their own: the record
+    /// carries only real endpoints (no marker, nothing undialable).
     #[test]
-    fn a_symmetric_node_publishes_its_mappings_in_its_signed_registration() {
+    fn a_symmetric_node_sends_its_mappings_as_signed_observations() {
         let ca = test_ca();
         let local = generate_keypair();
         let membership = membership_trusting_ca_via_roots(&ca, local.public);
@@ -589,19 +807,59 @@ mod tests {
         classify(&mut pm, &symmetric, true);
         let st = pm.nat_status();
         assert_eq!(st.nat_type, "symmetric", "{st:?}");
+        assert!(st.predictable);
+        let want: Vec<SocketAddr> = (20_001..=20_003)
+            .map(|p| SocketAddr::from((PUBLIC_IP, p)))
+            .collect();
+        let sent = sent.borrow();
+        let obs = sent
+            .iter()
+            .rev()
+            .find_map(|m| match m {
+                Message::NatObs { seen: None, obs } => Some(obs.clone()),
+                _ => None,
+            })
+            .expect("observations after the classification");
+        assert_eq!(obs.addrs, want);
+        assert!(obs.sig_ok());
+        assert_eq!(obs.cert.member_pubkey, local.public);
+        for m in sent.iter() {
+            if let Message::RegisterSigned { record } = m {
+                assert!(
+                    record
+                        .endpoints
+                        .iter()
+                        .all(|e| !e.ip().is_unspecified() && e.port() != 0 && !want.contains(e)),
+                    "{:?}",
+                    record.endpoints
+                );
+            }
+        }
+    }
+
+    /// A new primary relay: the old relay's observations are withdrawn and
+    /// its other addresses forgotten.
+    #[test]
+    fn a_relay_change_withdraws_the_observations() {
+        let ca = test_ca();
+        let local = generate_keypair();
+        let membership = membership_trusting_ca_via_roots(&ca, local.public);
+        let (mut pm, sent) = pm_with_mock_rdv_and_membership(&local, &[], membership);
+        let now = classify(&mut pm, &symmetric, true);
+        assert!(!pm.nat.probe_addrs.is_empty());
+        pm.set_rdv_server_addrs(vec!["198.51.100.250:51821".parse().unwrap()]);
+        let _ = pm.tick(now + 10);
+        assert!(pm.nat.probe_addrs.is_empty());
         let last = sent
             .borrow()
             .iter()
             .rev()
             .find_map(|m| match m {
-                Message::RegisterSigned { record } => Some(record.endpoints.clone()),
+                Message::NatObs { seen: None, obs } => Some(obs.addrs.clone()),
                 _ => None,
             })
-            .expect("a registration after the classification");
-        let (real, observed) = crate::nat::split_observations(&last);
-        assert!(!real.contains(&OBSERVATION_MARKER));
-        let observed = observed.expect("the observations follow the marker");
-        assert_eq!(observed, [SocketAddr::from((PUBLIC_IP, 20_001))]);
+            .unwrap();
+        assert!(last.is_empty(), "withdrawn: {last:?}");
     }
 
     /// A PeerInfo for `peer_kp`, seen by the relay at `seen`, with a signed
@@ -619,15 +877,35 @@ mod tests {
         })
     }
 
+    /// `peer_kp`'s signed NAT observations at `seq`.
+    fn peer_obs_msg(
+        ca: &ed25519_dalek::SigningKey,
+        peer_kp: &yip_crypto::Keypair,
+        addrs: &[SocketAddr],
+        seq: u64,
+    ) -> NatObservations {
+        let key = ed25519_dalek::SigningKey::from_bytes(&[55; 32]);
+        let cert = mk_cert(ca, peer_kp.public, key.verifying_key().to_bytes());
+        NatObservations::sign(cert, seq, addrs, &[55; 32])
+    }
+
+    fn obs_bytes(seen: SocketAddr, obs: NatObservations) -> Vec<u8> {
+        rdv_bytes(&Message::NatObs {
+            seen: Some(seen),
+            obs: Box::new(obs),
+        })
+    }
+
     /// A peer behind a sequential symmetric NAT: the relay saw it at :30000
     /// (its first flow), its mapping probes got :30002..=:30004, and its
-    /// record signs `listen` too.
-    fn symmetric_peer_endpoints() -> (SocketAddr, SocketAddr, Vec<SocketAddr>) {
+    /// record signs `listen`.
+    fn symmetric_peer() -> (SocketAddr, SocketAddr, Vec<SocketAddr>) {
         let listen: SocketAddr = "10.9.0.2:51820".parse().unwrap();
         let seen: SocketAddr = "198.51.100.40:30000".parse().unwrap();
-        let mut eps = vec![listen, OBSERVATION_MARKER];
-        eps.extend((30_002..=30_004).map(|p| SocketAddr::new(seen.ip(), p)));
-        (listen, seen, eps)
+        let obs = (30_002..=30_004)
+            .map(|p| SocketAddr::new(seen.ip(), p))
+            .collect();
+        (listen, seen, obs)
     }
 
     #[test]
@@ -638,14 +916,16 @@ mod tests {
         let membership = membership_trusting_ca_via_roots(&ca, local.public);
         let (mut pm, _sent) =
             pm_with_mock_rdv_and_membership(&local, &[peer(&peer_kp)], membership);
-        let (listen, seen, eps) = symmetric_peer_endpoints();
-        let _ = pm.on_udp(mock_server(), &peer_info(&ca, &peer_kp, seen, eps), 0);
-
-        assert_eq!(
-            pm.peers[0].path.candidate(),
-            Some(listen),
-            "the observations are not dialled as endpoints"
+        let (listen, seen, obs) = symmetric_peer();
+        let _ = pm.on_udp(
+            mock_server(),
+            &peer_info(&ca, &peer_kp, seen, vec![listen]),
+            0,
         );
+        assert!(pm.nat_spray_queue().is_empty(), "no observations yet");
+        let o = peer_obs_msg(&ca, &peer_kp, &obs, 7);
+        let _ = pm.on_udp(mock_server(), &obs_bytes(seen, o.clone()), 1);
+        assert_eq!(pm.peers[0].path.candidate(), Some(listen));
         // First the port between the relay's mapping and the probes' (the
         // peer's flow toward us, opened before its probes), then the next.
         let want: Vec<SocketAddr> = std::iter::once(30_001)
@@ -654,30 +934,58 @@ mod tests {
             .collect();
         assert_eq!(pm.nat_spray_queue(), want);
 
-        // One datagram per PREDICT_INTERVAL_MS, in port order, each a small
-        // junk datagram the peer drops.
+        // One datagram per PREDICT_INTERVAL_MS on average, in port order,
+        // each a small junk datagram the peer drops.
         let mut sprayed = Vec::new();
-        let mut now = 1;
+        let mut now = 2;
         while now < 2_000 {
             let out = pm.tick(now).map(<[_]>::to_vec).unwrap_or_default();
-            let here: Vec<_> = out.iter().filter(|d| d.dst.ip() == seen.ip()).collect();
-            assert!(here.len() <= 1, "at most one prediction datagram per tick");
-            for d in here {
+            for d in out
+                .iter()
+                .filter(|d| d.dst.ip() == seen.ip() && d.dst != seen)
+            {
                 assert_eq!(d.bytes[0], yip_obf::JUNK_TYPE);
                 assert!((17..=48).contains(&d.bytes.len()));
                 sprayed.push((now, d.dst));
             }
+            let count = sprayed.len() as u64;
+            assert!(
+                count <= now / PREDICT_INTERVAL_MS + 1,
+                "too fast: {count} by {now}"
+            );
             now += 10;
         }
         assert_eq!(sprayed.iter().map(|s| s.1).collect::<Vec<_>>(), want);
-        for w in sprayed.windows(2) {
-            assert!(w[1].0 - w[0].0 >= PREDICT_INTERVAL_MS, "{sprayed:?}");
-        }
 
-        // A second answer within the punch window sends nothing more.
-        let (_, seen2, eps2) = symmetric_peer_endpoints();
-        let _ = pm.on_udp(mock_server(), &peer_info(&ca, &peer_kp, seen2, eps2), now);
+        // The same observations again within the punch window: nothing more.
+        let _ = pm.on_udp(mock_server(), &obs_bytes(seen, o), now);
         assert!(pm.nat_spray_queue().is_empty());
+    }
+
+    /// Late in a punch window that was already extended, only the
+    /// datagrams that go out before it closes are queued.
+    #[test]
+    fn the_spray_fits_the_punch_window() {
+        let ca = test_ca();
+        let local = generate_keypair();
+        let peer_kp = generate_keypair();
+        let membership = membership_trusting_ca_via_roots(&ca, local.public);
+        let (mut pm, _) = pm_with_mock_rdv_and_membership(&local, &[peer(&peer_kp)], membership);
+        let (listen, seen, obs) = symmetric_peer();
+        let _ = pm.on_udp(
+            mock_server(),
+            &peer_info(&ca, &peer_kp, seen, vec![listen]),
+            0,
+        );
+        assert!(pm.peers[0].path.extend_punch(0));
+        let t = crate::path::PUNCH_MS - 500;
+        let o = peer_obs_msg(&ca, &peer_kp, &obs, 7);
+        let _ = pm.on_udp(mock_server(), &obs_bytes(seen, o), t);
+        assert_eq!(
+            pm.nat_spray_queue().len() as u64,
+            500 / PREDICT_INTERVAL_MS,
+            "only what drains in the 500 ms left"
+        );
     }
 
     #[test]
@@ -685,25 +993,93 @@ mod tests {
         let ca = test_ca();
         let local = generate_keypair();
         let peer_kp = generate_keypair();
-        let (_, seen, eps) = symmetric_peer_endpoints();
+        let (listen, seen, obs) = symmetric_peer();
 
         let membership = membership_trusting_ca_via_roots(&ca, local.public);
         let (mut pm, _) = pm_with_mock_rdv_and_membership(&local, &[peer(&peer_kp)], membership);
         pm.set_nat_port_prediction(false);
         let _ = pm.on_udp(
             mock_server(),
-            &peer_info(&ca, &peer_kp, seen, eps.clone()),
+            &peer_info(&ca, &peer_kp, seen, vec![listen]),
             0,
         );
+        let o = peer_obs_msg(&ca, &peer_kp, &obs, 7);
+        let _ = pm.on_udp(mock_server(), &obs_bytes(seen, o), 0);
         assert!(pm.nat_spray_queue().is_empty());
         assert!(!pm.nat_status().prediction_enabled);
 
-        // The relay sees the peer on another IP than it signed: no spray.
+        // The relay sees the peer on another IP than its observations: no
+        // spray.
         let membership = membership_trusting_ca_via_roots(&ca, local.public);
         let (mut pm, _) = pm_with_mock_rdv_and_membership(&local, &[peer(&peer_kp)], membership);
         let elsewhere: SocketAddr = "198.51.100.41:30000".parse().unwrap();
-        let _ = pm.on_udp(mock_server(), &peer_info(&ca, &peer_kp, elsewhere, eps), 0);
+        let _ = pm.on_udp(
+            mock_server(),
+            &peer_info(&ca, &peer_kp, elsewhere, vec![listen]),
+            0,
+        );
+        let o = peer_obs_msg(&ca, &peer_kp, &obs, 7);
+        let _ = pm.on_udp(mock_server(), &obs_bytes(elsewhere, o), 0);
         assert!(pm.nat_spray_queue().is_empty());
+    }
+
+    /// Observations that do not verify, belong to another member, are
+    /// older than the last, or name private addresses are not acted on.
+    #[test]
+    fn unverified_or_stale_observations_are_ignored() {
+        let ca = test_ca();
+        let local = generate_keypair();
+        let peer_kp = generate_keypair();
+        let other_kp = generate_keypair();
+        let (listen, seen, obs) = symmetric_peer();
+        let fresh = || {
+            let membership = membership_trusting_ca_via_roots(&ca, local.public);
+            let (mut pm, _) =
+                pm_with_mock_rdv_and_membership(&local, &[peer(&peer_kp)], membership);
+            let _ = pm.on_udp(
+                mock_server(),
+                &peer_info(&ca, &peer_kp, seen, vec![listen]),
+                0,
+            );
+            pm
+        };
+
+        // A bad signature.
+        let mut pm = fresh();
+        let mut o = peer_obs_msg(&ca, &peer_kp, &obs, 7);
+        o.addrs[0] = SocketAddr::new(seen.ip(), 31_000);
+        let _ = pm.on_udp(mock_server(), &obs_bytes(seen, o), 1);
+        assert!(pm.nat_spray_queue().is_empty(), "bad signature");
+
+        // A cert from a CA we do not trust.
+        let mut pm = fresh();
+        let rogue = ed25519_dalek::SigningKey::from_bytes(&[77; 32]);
+        let o = peer_obs_msg(&rogue, &peer_kp, &obs, 7);
+        let _ = pm.on_udp(mock_server(), &obs_bytes(seen, o), 1);
+        assert!(pm.nat_spray_queue().is_empty(), "untrusted cert");
+
+        // Another member's: not ours to act on (and not a peer).
+        let mut pm = fresh();
+        let o = peer_obs_msg(&ca, &other_kp, &obs, 7);
+        let _ = pm.on_udp(mock_server(), &obs_bytes(seen, o), 1);
+        assert!(pm.nat_spray_queue().is_empty(), "another member");
+
+        // Private addresses from a public relay.
+        let mut pm = fresh();
+        let private: Vec<SocketAddr> = (30_002..=30_004)
+            .map(|p| SocketAddr::from(([10, 1, 2, 3], p)))
+            .collect();
+        let o = peer_obs_msg(&ca, &peer_kp, &private, 7);
+        let _ = pm.on_udp(mock_server(), &obs_bytes(seen, o), 1);
+        assert!(pm.nat_spray_queue().is_empty(), "private addresses");
+
+        // An older seq than the last does not replace it.
+        let mut pm = fresh();
+        let o = peer_obs_msg(&ca, &peer_kp, &[], 9);
+        let _ = pm.on_udp(mock_server(), &obs_bytes(seen, o), 1);
+        let o = peer_obs_msg(&ca, &peer_kp, &obs, 8);
+        let _ = pm.on_udp(mock_server(), &obs_bytes(seen, o), 2);
+        assert!(pm.nat_spray_queue().is_empty(), "older seq");
     }
 
     #[test]
@@ -715,15 +1091,28 @@ mod tests {
         let (mut pm, _) = pm_with_mock_rdv_and_membership(&local, &[peer(&peer_kp)], membership);
         let now = classify(&mut pm, &symmetric, true);
         assert_eq!(pm.nat_status().nat_type, "symmetric");
+        let (_, seen, obs) = symmetric_peer();
 
-        // The peer signs no endpoint of its own: nothing but the relay
-        // reaches it.
-        let (_, seen, eps) = symmetric_peer_endpoints();
+        // The relay's hint starts a handshake toward where it sees the
+        // peer, which sets the peer's endpoint to that punch target: not a
+        // way to reach it.
+        let hint = rdv_bytes(&Message::PunchHint {
+            node: node_id(&peer_kp.public),
+            reflexive: seen,
+        });
+        let _ = pm.on_udp(mock_server(), &hint, now);
+        assert!(pm.peers[0].endpoint.is_some());
+
+        // Nothing but the relay reaches the peer.
+        // It signs only a LAN address, which is not ours.
+        let lan: SocketAddr = "10.9.0.2:51820".parse().unwrap();
         let _ = pm.on_udp(
             mock_server(),
-            &peer_info(&ca, &peer_kp, seen, eps[1..].to_vec()),
-            now,
+            &peer_info(&ca, &peer_kp, seen, vec![lan]),
+            now + 1,
         );
+        let o = peer_obs_msg(&ca, &peer_kp, &obs, 7);
+        let _ = pm.on_udp(mock_server(), &obs_bytes(seen, o), now + 2);
         assert_eq!(pm.peers[0].path.stage(), PathStage::Relaying);
         assert!(pm.nat_spray_queue().is_empty());
     }
@@ -736,55 +1125,38 @@ mod tests {
         let membership = membership_trusting_ca_via_roots(&ca, local.public);
         let (mut pm, _) = pm_with_mock_rdv_and_membership(&local, &[peer(&peer_kp)], membership);
         let now = classify(&mut pm, &symmetric, true);
-        let (listen, seen, eps) = symmetric_peer_endpoints();
-        let _ = pm.on_udp(mock_server(), &peer_info(&ca, &peer_kp, seen, eps), now);
+        let (_, seen, obs) = symmetric_peer();
+        // A forwarded port on its public address.
+        let fwd = SocketAddr::new(seen.ip(), 51_820);
+        let _ = pm.on_udp(
+            mock_server(),
+            &peer_info(&ca, &peer_kp, seen, vec![fwd]),
+            now,
+        );
+        let o = peer_obs_msg(&ca, &peer_kp, &obs, 7);
+        let _ = pm.on_udp(mock_server(), &obs_bytes(seen, o), now + 1);
         assert_eq!(pm.peers[0].path.stage(), PathStage::Punching);
-        assert_eq!(pm.peers[0].path.candidate(), Some(listen));
+        assert_eq!(pm.peers[0].path.candidate(), Some(fwd));
     }
 
-    /// The peer classified its NAT after we first fetched its record: its
-    /// look-up of us makes the relay hint us, and we fetch the record again.
+    /// The relay sends a member's observations to the members it looks
+    /// up: an idle node starts toward that member at once (a punch hint
+    /// does not name it).
     #[test]
-    fn a_punch_hint_fetches_the_peers_new_record() {
+    fn an_idle_node_punches_toward_a_member_that_looked_it_up() {
         let ca = test_ca();
         let local = generate_keypair();
         let peer_kp = generate_keypair();
         let membership = membership_trusting_ca_via_roots(&ca, local.public);
-        let (mut pm, sent) = pm_with_mock_rdv_and_membership(&local, &[peer(&peer_kp)], membership);
-        let (listen, seen, eps) = symmetric_peer_endpoints();
-        let node = node_id(&peer_kp.public);
-        let hint = rdv_bytes(&Message::PunchHint {
-            node,
-            reflexive: seen,
-        });
-        let lookups = |sent: &std::cell::RefCell<Vec<Message>>| {
-            sent.borrow()
-                .iter()
-                .filter(|m| matches!(m, Message::Lookup { node: n } if *n == node))
-                .count()
-        };
-
-        let _ = pm.on_udp(mock_server(), &hint, 0);
-        let _ = pm.on_udp(
-            mock_server(),
-            &peer_info(&ca, &peer_kp, seen, vec![listen]),
-            10,
+        let (mut pm, _) = pm_with_mock_rdv_and_membership(&local, &[peer(&peer_kp)], membership);
+        let seen: SocketAddr = "198.51.100.40:41000".parse().unwrap();
+        let o = peer_obs_msg(&ca, &peer_kp, &[], 3);
+        let out = udp_of(&pm.on_udp(mock_server(), &obs_bytes(seen, o), 0));
+        assert!(
+            out.iter()
+                .any(|d| d.dst == seen && d.bytes[0] == PacketType::HandshakeInit as u8),
+            "{out:?}"
         );
-        let _ = pm.tick(20);
-        let before = lookups(&sent);
-
-        // 1.3 s later the peer is classified and looks us up again.
-        let _ = pm.on_udp(mock_server(), &hint, 1_300);
-        for now in (1_300..2_500).step_by(50) {
-            let _ = pm.tick(now);
-        }
-        assert_eq!(
-            lookups(&sent),
-            before + 1,
-            "the hint fetches the record once"
-        );
-        let _ = pm.on_udp(mock_server(), &peer_info(&ca, &peer_kp, seen, eps), 2_500);
-        assert_eq!(pm.nat_spray_queue().len(), PREDICT_PORTS);
     }
 
     #[test]
@@ -806,10 +1178,91 @@ mod tests {
         assert_eq!(topo.relay_peers, 0, "a peer with no session is not relayed");
     }
 
+    /// A datagram from one of the relay's other addresses that is not the
+    /// answer to a probe is handled as from anyone: naming a peer's address
+    /// as the relay's other one does not cut that peer off.
+    #[test]
+    fn a_peer_at_a_probe_address_is_not_swallowed() {
+        let a = generate_keypair();
+        let b = generate_keypair();
+        let (mut pm_a, _) = pm_with_mock_rdv(&a, &[peer(&b)]);
+        let (mut pm_b, _) = pm_with_mock_rdv(&b, &[peer(&a)]);
+        let a_addr: SocketAddr = "198.51.100.60:51820".parse().unwrap();
+        let b_addr: SocketAddr = "198.51.100.61:51820".parse().unwrap();
+        let hint = rdv_bytes(&Message::PunchHint {
+            node: node_id(&a.public),
+            reflexive: a_addr,
+        });
+        let init = udp_of(&pm_b.on_udp(mock_server(), &hint, 0))
+            .into_iter()
+            .find(|d| d.bytes[0] == PacketType::HandshakeInit as u8)
+            .expect("b punches")
+            .bytes;
+        pm_a.set_nat_probe_addrs(vec![b_addr]);
+        assert_eq!(
+            resp_bytes(&pm_a.on_udp(b_addr, &init, 1)).len(),
+            1,
+            "the Init is answered"
+        );
+    }
+
+    /// A worker shard forwards from the relay's other addresses only the
+    /// answers to probes, not a peer's data that comes from there too.
+    #[test]
+    fn workers_forward_only_probe_answers_from_a_probe_address() {
+        let local = generate_keypair();
+        let (mut pm, _) = pm_with_mock_rdv(&local, &[]);
+        let at: SocketAddr = "198.51.100.61:51820".parse().unwrap();
+        pm.set_nat_probe_addrs(vec![at]);
+        let answer = rdv_bytes(&Message::Reflected {
+            txid: [1; 8],
+            applied: 0,
+            observed: SocketAddr::from((PUBLIC_IP, 1)),
+            other_port: None,
+            other_ip: None,
+        });
+        assert!(pm.is_shard0_control_datagram(at, &answer));
+        let mut data = vec![PacketType::Data as u8];
+        data.extend_from_slice(&[0u8; 40]);
+        assert!(!pm.is_shard0_control_datagram(at, &data));
+    }
+
+    /// The relay names a peer's endpoint as its other address: no probe
+    /// goes there.
+    #[test]
+    fn a_peer_address_named_as_the_relays_other_one_is_not_probed() {
+        let local = generate_keypair();
+        let peer_kp = generate_keypair();
+        let at = SocketAddr::new(ALT_IP.into(), mock_server().port());
+        let mut cfg = peer(&peer_kp);
+        cfg.endpoint = Some(at);
+        let (mut pm, _) = pm_with_mock_rdv(&local, &[cfg]);
+        let mut nat = SimNat {
+            port_for: &|_| 40_000,
+            port_filtering: true,
+            sent: Vec::new(),
+            other_ip: ALT_IP,
+        };
+        for now in (0..5_000).step_by(50) {
+            let out = pm.tick(now).map(<[_]>::to_vec).unwrap_or_default();
+            assert!(
+                !out.iter().any(|d| d.dst.ip() == at.ip()
+                    && matches!(decode(&d.bytes), Some(Message::Reflect { .. }))),
+                "a probe to the peer's address"
+            );
+            nat.answer(&mut pm, &out, now);
+        }
+        let st = pm.nat_status();
+        assert_eq!(st.state, "done");
+        assert!(st.reason.unwrap().contains("peer or relay"));
+    }
+
     /// The smaller key, punching toward where the relay saw its peer,
-    /// receives the peer's Init from another address (the new mapping a
-    /// symmetric NAT made toward it): it sends its own Init there instead,
-    /// and the two converge on one session.
+    /// receives the peer's Init from another address on the same IP (the
+    /// new mapping a symmetric NAT made toward it): it sends its own Init
+    /// there instead, and the two converge on one session. A replay of
+    /// that Init, one from another IP, or a late relay hint do not move
+    /// the punch again.
     #[test]
     fn an_init_from_a_new_mapping_retargets_the_punch() {
         let a = generate_keypair();
@@ -841,6 +1294,9 @@ mod tests {
 
         // Too soon: S's own Init may still be answered where it went.
         assert!(udp_of(&pm_s.on_udp(l_new, &l_init, 10)).is_empty());
+        // Another IP than the relay sees the peer at: not moved there.
+        let stranger: SocketAddr = "192.0.2.77:30001".parse().unwrap();
+        assert!(udp_of(&pm_s.on_udp(stranger, &l_init, 1_000)).is_empty());
 
         // L's retry reaches S from L's new mapping, not where S punches.
         let out = udp_of(&pm_s.on_udp(l_new, &l_init, 1_000));
@@ -851,9 +1307,21 @@ mod tests {
             .bytes
             .clone();
 
-        let resp = resp_bytes(&pm_l.on_udp(s_addr, &s_init, 1_010));
+        // A late relay hint does not move it back, nor does the next tick.
+        let _ = pm_s.on_udp(mock_server(), &hint(&large.public, l_seen), 1_005);
+        assert_eq!(pm_s.peers[0].path.candidate(), Some(l_new));
+        let ticked = pm_s.tick(1_006).map(<[_]>::to_vec).unwrap_or_default();
+        assert!(!ticked
+            .iter()
+            .any(|d| d.dst == l_seen && d.bytes[0] == PacketType::HandshakeInit as u8));
+        // The same Init again, from yet another port, a retry later: it is
+        // not newer, so the punch stays.
+        let l_other: SocketAddr = "198.51.100.50:30007".parse().unwrap();
+        assert!(udp_of(&pm_s.on_udp(l_other, &l_init, 2_100)).is_empty());
+
+        let resp = resp_bytes(&pm_l.on_udp(s_addr, &s_init, 2_110));
         assert_eq!(resp.len(), 1, "the larger key answers the new Init");
-        let _ = pm_s.on_udp(l_new, &resp[0], 1_020);
+        let _ = pm_s.on_udp(l_new, &resp[0], 2_120);
         let tag_s = established_tag(&pm_s, 0).expect("S established");
         let tag_l = established_tag(&pm_l, 0).expect("L established");
         assert_eq!(tag_s, tag_l);

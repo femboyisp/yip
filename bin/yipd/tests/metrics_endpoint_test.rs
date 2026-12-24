@@ -672,6 +672,9 @@ fn test_metrics_registry_cached_peer_stats_fallback_in_http_scraper() {
         alias: None,
         allowed_ips: Vec::new(),
         path: None,
+        name: None,
+        name_source: None,
+        name_collision: false,
     };
     registry.update_peer_stats(vec![peer]);
 

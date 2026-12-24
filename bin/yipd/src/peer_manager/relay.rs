@@ -269,17 +269,16 @@ impl PeerManager {
                         // Within a lookup round the first relay to answer
                         // drives punching; the others only add to `found`.
                         let first = *track.answered_by.get_or_insert(slot) == slot;
+                        // A handshake moved to where the peer's Init came
+                        // from (#568) is not moved back meanwhile.
                         if first
                             && !matches!(self.peers[idx].state, PeerSessionState::Established(_))
+                            && !self.nat_retarget_active(idx)
                         {
                             match (self.membership.as_ref(), record.as_deref()) {
                                 (Some(_), Some(r)) => {
                                     self.peers[idx].path.on_peer_candidate(addr, now_ms);
-                                    // Not the NAT observations (#568): those
-                                    // are where the peer was, not where it
-                                    // listens.
-                                    for ep in super::nat::real_endpoints(&r.endpoints).iter().rev()
-                                    {
+                                    for ep in r.endpoints.iter().rev() {
                                         if !ep.ip().is_unspecified() && ep.port() != 0 {
                                             self.peers[idx].path.on_peer_candidate(*ep, now_ms);
                                         }
@@ -287,6 +286,7 @@ impl PeerManager {
                                     self.nat_on_peer_record(idx, addr, r, now_ms);
                                 }
                                 _ => {
+                                    self.nat_note_seen(idx, addr, now_ms);
                                     self.peers[idx].path.on_peer_candidate(addr, now_ms);
                                 }
                             }
@@ -317,12 +317,12 @@ impl PeerManager {
                     }
                     // As for a lookup answer: the first relay to hint in a
                     // round drives punching; the others only add to `found`.
-                    if verified && *track.answered_by.get_or_insert(slot) == slot {
+                    if verified
+                        && *track.answered_by.get_or_insert(slot) == slot
+                        && !self.nat_retarget_active(idx)
+                    {
+                        self.nat_note_seen(idx, addr, now_ms);
                         self.peers[idx].path.on_peer_candidate(addr, now_ms);
-                        // The hint carries no signed record: fetch it (a
-                        // lookup, from the tick), for the peer's NAT
-                        // observations (#568).
-                        self.nat_on_punch_hint(idx);
                         // Open our own binding toward `addr` immediately so the
                         // two NATs punch simultaneously — but only if we are not
                         // already probing (keep the in-flight ephemeral).
@@ -361,6 +361,14 @@ impl PeerManager {
                 self.nat.prober.on_reflected(src, &m);
                 DispatchOut::None
             }
+            RdvEvent::NatObs { seen, obs } => match self.nat_on_peer_obs(src, seen, &obs, now_ms) {
+                Some(dgs) => {
+                    self.egress.clear();
+                    self.egress.extend(dgs);
+                    DispatchOut::Udp(&self.egress)
+                }
+                None => DispatchOut::None,
+            },
             RdvEvent::Ignored => DispatchOut::None,
         }
     }
@@ -926,6 +934,7 @@ impl PeerManager {
             Some(m) => m.on_gossip(msg, now_secs()),
             None => return DispatchOut::None,
         };
+        self.rebuild_name_table();
         if replies.is_empty() {
             return DispatchOut::None;
         }
@@ -1994,6 +2003,7 @@ mod tests {
             cert: expired_cert,
             endpoints: vec!["10.0.0.5:5000".parse().unwrap()],
             seq: 1,
+            tags: Vec::new(),
             sig: [0u8; 64],
         };
         let body = record_signing_body(&expired_rec);

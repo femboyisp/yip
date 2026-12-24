@@ -62,6 +62,11 @@ pub struct NatStatus {
     /// Symmetric NAT: three new mappings took one step, so peers may predict
     /// the next ports.
     pub predictable: bool,
+    /// An open filter (`full_cone`, `address_restricted`, or `cone` with
+    /// not-port-dependent filtering) not yet confirmed: flows toward the
+    /// server's other addresses may still have been open. The node acts on
+    /// it as unknown until a later run confirms it.
+    pub provisional: bool,
     /// `nat_port_prediction`: this node opens its NAT toward a peer's
     /// predicted ports.
     pub prediction_enabled: bool,
@@ -191,6 +196,7 @@ pub const COMMAND_NAMES: &[&str] = &[
     "reload",
     "get_config",
     "get_nat_status",
+    "rename",
 ];
 
 /// Inbound control commands received over the UNIX socket.
@@ -334,6 +340,9 @@ pub enum ControlCmd {
     /// The NAT classification (#568): [`ControlResponse::NatStatus`].
     #[serde(rename = "get_nat_status")]
     GetNatStatus,
+    /// Rename this node's local device name (admin tier, #383).
+    #[serde(rename = "rename")]
+    Rename { name: String },
 }
 
 /// How much power a control command needs, lowest first. A peer granted a
@@ -394,7 +403,8 @@ impl ControlCmd {
             | Self::TriggerRekey { .. }
             | Self::SetXdpMode { .. }
             | Self::CreateTicket { .. }
-            | Self::Reload { .. } => ControlTier::Admin,
+            | Self::Reload { .. }
+            | Self::Rename { .. } => ControlTier::Admin,
         }
     }
 
@@ -521,7 +531,16 @@ pub enum ControlResponse {
         netmap_key: Option<String>,
         /// The NAT classification (#568), with a UDP rendezvous server.
         #[serde(default, skip_serializing_if = "Option::is_none")]
-        nat: Option<NatStatus>,
+        nat: Option<Box<NatStatus>>,
+        /// Resolved local device name (#383).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        device_name: Option<String>,
+        /// Configured mesh network name (#383).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        network_name: Option<String>,
+        /// Configured DNS suffix (#383).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        dns_suffix: Option<String>,
     },
     ListPeers {
         ok: bool,
@@ -1362,6 +1381,7 @@ mod tests {
             mapped: Some("203.0.113.5:20000".parse().unwrap()),
             port_delta: Some(1),
             predictable: true,
+            provisional: false,
             prediction_enabled: true,
             reason: None,
             probes: vec![NatProbeResult {
@@ -1396,6 +1416,7 @@ mod tests {
                 "mapped": "203.0.113.5:20000",
                 "port_delta": 1,
                 "predictable": true,
+                "provisional": false,
                 "prediction_enabled": true,
                 "probes": [{
                     "test": "base",
@@ -1537,7 +1558,7 @@ mod tests {
             }
         }
         assert!(serde_json::from_str::<ControlCmd>(r#"{"cmd":"no_such"}"#).is_err());
-        assert_eq!(COMMAND_NAMES.len(), 29);
+        assert_eq!(COMMAND_NAMES.len(), 30);
         for cmd in [
             ControlCmd::Status,
             ControlCmd::ListPeers,
@@ -1593,6 +1614,7 @@ mod tests {
             r#"{"cmd":"set_xdp_mode","mode":"off"}"#,
             r#"{"cmd":"create_ticket"}"#,
             r#"{"cmd":"reload"}"#,
+            r#"{"cmd":"rename","name":"laptop"}"#,
         ] {
             assert_eq!(tier(json), ControlTier::Admin, "{json}");
         }

@@ -2,7 +2,7 @@
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 
 use subtle::ConstantTimeEq;
-use yip_membership::Record;
+use yip_membership::{Cert, Record};
 
 pub const RENDEZVOUS_NODE_ID_CONTEXT_V2: &str = "yip-v2-rendezvous-node-id";
 pub const RENDEZVOUS_REG_AUTH_KEY_CONTEXT_V2: &str = "yip-v2-reg-auth-key";
@@ -84,6 +84,7 @@ enum Tag {
     RegisterAuth = 8,
     Reflect = 9,
     Reflected = 10,
+    NatObs = 11,
 }
 
 /// [`Message::Reflect`] flag: answer from the server's other IP address
@@ -100,6 +101,77 @@ pub const REFLECT_LEN: usize = 64;
 /// The longest encoded [`Message::Reflected`]: tag, txid, flags, an IPv6
 /// observed address, the other port and an IPv6 other address.
 pub const REFLECTED_MAX_LEN: usize = 1 + 8 + 1 + 19 + 2 + 19;
+
+/// Most addresses one [`NatObservations`] carries.
+pub const MAX_NAT_OBS: usize = 8;
+/// Domain separation for a [`NatObservations`] signature: never a valid
+/// directory record or any other signed object.
+pub const NAT_OBS_CONTEXT: &[u8] = b"yip-nat-obs-v1";
+
+/// A member's NAT observations (#568): the public addresses its newest NAT
+/// mappings got, signed with its record-signing key. Not a directory record
+/// and never gossiped: it rides only in [`Message::NatObs`]. An empty list
+/// withdraws earlier observations. The cert is carried so a receiver can
+/// verify it without the member's record.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NatObservations {
+    pub cert: Cert,
+    /// Strictly increasing per member (its registration counter).
+    pub seq: u64,
+    pub addrs: Vec<SocketAddr>,
+    pub sig: [u8; 64],
+}
+
+impl NatObservations {
+    /// The signed bytes: [`NAT_OBS_CONTEXT`], the network id, the node id,
+    /// `seq`, the address count and the addresses.
+    pub fn signing_body(cert: &Cert, seq: u64, addrs: &[SocketAddr]) -> Vec<u8> {
+        let mut out = Vec::with_capacity(64 + addrs.len() * 19);
+        out.extend_from_slice(NAT_OBS_CONTEXT);
+        out.extend_from_slice(&cert.network_id);
+        out.extend_from_slice(&node_id(&cert.member_pubkey));
+        out.extend_from_slice(&seq.to_be_bytes());
+        out.push(u8::try_from(addrs.len()).unwrap_or(u8::MAX));
+        for a in addrs {
+            put_addr(&mut out, a);
+        }
+        out
+    }
+
+    /// Sign `addrs` (at most [`MAX_NAT_OBS`] are kept) at `seq` with the
+    /// member's record-signing key.
+    pub fn sign(cert: Cert, seq: u64, addrs: &[SocketAddr], sign_priv: &[u8; 32]) -> Self {
+        let addrs: Vec<SocketAddr> = addrs.iter().copied().take(MAX_NAT_OBS).collect();
+        let body = Self::signing_body(&cert, seq, &addrs);
+        let sig = yip_membership::record::sign(&body, sign_priv);
+        Self {
+            cert,
+            seq,
+            addrs,
+            sig,
+        }
+    }
+
+    /// The member's node id (from its cert).
+    pub fn node(&self) -> NodeId {
+        node_id(&self.cert.member_pubkey)
+    }
+
+    /// Whether `sig` is the cert's record-signing key's signature over the
+    /// body. The cert itself is not checked here: against the CA by the
+    /// receiver, against the stored registration by the server.
+    pub fn sig_ok(&self) -> bool {
+        if self.addrs.len() > MAX_NAT_OBS {
+            return false;
+        }
+        let Ok(key) = ed25519_dalek::VerifyingKey::from_bytes(&self.cert.member_sign_pubkey) else {
+            return false;
+        };
+        let body = Self::signing_body(&self.cert, self.seq, &self.addrs);
+        key.verify_strict(&body, &ed25519_dalek::Signature::from_bytes(&self.sig))
+            .is_ok()
+    }
+}
 
 /// A rendezvous/relay control message. See the 2b spec for direction/semantics.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -171,6 +243,15 @@ pub enum Message {
         other_port: Option<u16>,
         /// The server's other IP address (`--nat-alt-ip`), if it has one.
         other_ip: Option<IpAddr>,
+    },
+    /// A member's signed NAT observations (#568). Client -> server: `seen`
+    /// is `None`; the server keeps the latest for the sender's registration.
+    /// Server -> client: `seen` is where the server sees that member, and
+    /// the message goes to a member that looked it up, and to a member it
+    /// looked up. Members before #568 do not decode the tag and ignore it.
+    NatObs {
+        seen: Option<SocketAddr>,
+        obs: Box<NatObservations>,
     },
 }
 
@@ -310,7 +391,67 @@ pub fn encode(msg: &Message, out: &mut Vec<u8>) {
                 None => out.push(0),
             }
         }
+        Message::NatObs { seen, obs } => {
+            out.push(Tag::NatObs as u8);
+            match seen {
+                Some(a) => put_addr(out, a),
+                None => out.push(0),
+            }
+            let mut cert = Vec::new();
+            obs.cert.encode(&mut cert);
+            let len = u16::try_from(cert.len()).expect("cert fits in u16");
+            out.extend_from_slice(&len.to_be_bytes());
+            out.extend_from_slice(&cert);
+            out.extend_from_slice(&obs.seq.to_be_bytes());
+            let n = obs.addrs.len().min(MAX_NAT_OBS);
+            out.push(u8::try_from(n).unwrap_or(0));
+            for a in &obs.addrs[..n] {
+                put_addr(out, a);
+            }
+            out.extend_from_slice(&obs.sig);
+        }
     }
+}
+
+/// The body of a [`Message::NatObs`]; every byte must be used.
+fn decode_nat_obs(buf: &[u8]) -> Option<Message> {
+    let (seen, mut pos) = match buf.first()? {
+        0 => (None, 1),
+        _ => {
+            let (a, used) = take_addr(buf)?;
+            (Some(a), used)
+        }
+    };
+    let cert_len = usize::from(u16::from_be_bytes(buf.get(pos..pos + 2)?.try_into().ok()?));
+    pos += 2;
+    let cert = Cert::decode(buf.get(pos..pos + cert_len)?)?;
+    pos += cert_len;
+    let seq = u64::from_be_bytes(buf.get(pos..pos + 8)?.try_into().ok()?);
+    pos += 8;
+    let n = usize::from(*buf.get(pos)?);
+    pos += 1;
+    if n > MAX_NAT_OBS {
+        return None;
+    }
+    let mut addrs = Vec::with_capacity(n);
+    for _ in 0..n {
+        let (a, used) = take_addr(buf.get(pos..)?)?;
+        addrs.push(a);
+        pos += used;
+    }
+    let sig: [u8; 64] = buf.get(pos..pos + 64)?.try_into().ok()?;
+    if pos + 64 != buf.len() {
+        return None;
+    }
+    Some(Message::NatObs {
+        seen,
+        obs: Box::new(NatObservations {
+            cert,
+            seq,
+            addrs,
+            sig,
+        }),
+    })
 }
 
 /// Parse one datagram into a `Message`, or `None` if malformed/truncated.
@@ -414,6 +555,7 @@ pub fn decode(buf: &[u8]) -> Option<Message> {
                 other_ip,
             })
         }
+        t if t == Tag::NatObs as u8 => decode_nat_obs(rest),
         _ => None,
     }
 }
@@ -580,6 +722,7 @@ mod tests {
             cert,
             endpoints: vec![addr("192.0.2.1:8080")],
             seq: 1,
+            tags: Vec::new(),
             sig: [0u8; 64],
         };
         let body = record_signing_body(&record);
@@ -588,6 +731,103 @@ mod tests {
             member_sign_key.to_bytes().as_ref().try_into().unwrap(),
         );
         record
+    }
+
+    /// A member's signed NAT observations, and its record-signing key.
+    fn sample_nat_obs(addrs: &[SocketAddr]) -> (NatObservations, [u8; 32]) {
+        use ed25519_dalek::SigningKey;
+        use getrandom::SysRng;
+        use rand_core::UnwrapErr;
+        let key = SigningKey::generate(&mut UnwrapErr(SysRng));
+        let mut cert = sample_record().cert;
+        cert.member_sign_pubkey = key.verifying_key().to_bytes();
+        let priv_ = key.to_bytes();
+        (NatObservations::sign(cert, 9, addrs, &priv_), priv_)
+    }
+
+    #[test]
+    fn nat_observations_roundtrip_and_verify() {
+        let addrs = [addr("198.51.100.7:20002"), addr("[2001:db8::7]:20003")];
+        let (obs, _) = sample_nat_obs(&addrs);
+        assert!(obs.sig_ok());
+        assert_eq!(obs.node(), node_id(&obs.cert.member_pubkey));
+        roundtrip(Message::NatObs {
+            seen: None,
+            obs: Box::new(obs.clone()),
+        });
+        roundtrip(Message::NatObs {
+            seen: Some(addr("198.51.100.7:20000")),
+            obs: Box::new(obs.clone()),
+        });
+        // Withdrawal: no addresses.
+        let (empty, _) = sample_nat_obs(&[]);
+        assert!(empty.sig_ok());
+        roundtrip(Message::NatObs {
+            seen: None,
+            obs: Box::new(empty),
+        });
+
+        // Any change to the signed fields breaks the signature.
+        let mut moved = obs.clone();
+        moved.addrs[0] = addr("198.51.100.7:20009");
+        assert!(!moved.sig_ok());
+        let mut older = obs.clone();
+        older.seq -= 1;
+        assert!(!older.sig_ok());
+    }
+
+    #[test]
+    fn nat_observations_are_not_a_record_signature() {
+        // The same key signing the same addresses as a record gives another
+        // signature: neither can be passed off as the other.
+        let addrs = [addr("198.51.100.7:20002")];
+        let (obs, priv_) = sample_nat_obs(&addrs);
+        let rec = Record {
+            node_id: obs.node(),
+            cert: obs.cert.clone(),
+            endpoints: addrs.to_vec(),
+            seq: obs.seq,
+            tags: Vec::new(),
+            sig: [0u8; 64],
+        };
+        let rec_sig = yip_membership::record::sign(
+            &yip_membership::record::record_signing_body(&rec),
+            &priv_,
+        );
+        assert_ne!(rec_sig, obs.sig);
+        assert!(
+            NatObservations::signing_body(&obs.cert, obs.seq, &obs.addrs)
+                .starts_with(NAT_OBS_CONTEXT)
+        );
+    }
+
+    #[test]
+    fn nat_observations_refuse_trailing_bytes_and_too_many_addresses() {
+        let (obs, _) = sample_nat_obs(&[addr("198.51.100.7:20002")]);
+        let mut buf = Vec::new();
+        encode(
+            &Message::NatObs {
+                seen: None,
+                obs: Box::new(obs),
+            },
+            &mut buf,
+        );
+        let mut long = buf.clone();
+        long.push(0);
+        assert_eq!(decode(&long), None);
+        assert_eq!(decode(&buf[..buf.len() - 1]), None);
+
+        let many: Vec<SocketAddr> = (0..=MAX_NAT_OBS as u16)
+            .map(|i| SocketAddr::from(([198, 51, 100, 7], 20_000 + i)))
+            .collect();
+        let (mut obs, _) = sample_nat_obs(&many);
+        assert_eq!(
+            obs.addrs.len(),
+            MAX_NAT_OBS,
+            "signing keeps the first eight"
+        );
+        obs.addrs = many;
+        assert!(!obs.sig_ok());
     }
 
     #[test]

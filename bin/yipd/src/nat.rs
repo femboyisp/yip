@@ -24,24 +24,44 @@
 //! [`ATTEMPTS`] times [`RETRY_MS`] apart:
 //!
 //! 1. *base*: one probe to the main address; its answer says which other
-//!    addresses the server has;
+//!    addresses the server has (an address of a peer or another relay, or a
+//!    private one from a public server, is never probed);
 //! 2. *filtering*: change-IP and change-port probes, plus a control probe;
 //! 3. *mapping*: probes to the other port, the other IP and both, in that
 //!    order and back to back, so a NAT that hands out ports in sequence
 //!    shows its step ("delta") across three new mappings.
 //!
-//! A run takes about a second. It is repeated when the server changes, and
-//! a base probe every [`RECHECK_MS`] starts a new run when the public
-//! address moved. An answer is taken only from the address it was asked to
-//! come from, with the transaction id of its probe.
+//! What the answers can and cannot show:
+//!
+//! - A filtering answer that gets through may only show a flow toward that
+//!   address still open from an earlier run (or an earlier process on the
+//!   same port). An open filter is therefore *provisional* until a run with
+//!   nothing sent to the other addresses for [`FILTER_QUIET_MS`] confirms
+//!   it, and the peer manager acts on it only then
+//!   ([`NatResult::trusted_filtering`]).
+//! - A filtering answer that does not arrive counts as filtered only if the
+//!   control probe was answered and the same address reached us after we
+//!   sent to it (its mapping probe); otherwise it may have been lost, and
+//!   the filtering is unknown.
+//! - One mapping toward another port of the same address does not tell an
+//!   endpoint-independent mapping from an address-dependent one: without an
+//!   answer from the other IP address the mapping is unknown.
+//!
+//! A run takes about two seconds. Lost answers are retried after
+//! [`SOON_MS`] (a lost control answer before anything goes to the other
+//! addresses; lost mapping answers with a mapping-only run). A base probe
+//! every [`RECHECK_MS`] starts a full run when the public address moved, and
+//! the full run repeats every [`FULL_RECHECK_MS`] ([`FILTER_QUIET_MS`] after
+//! a provisional result). An answer is taken only from the address it was
+//! asked to come from, with the transaction id of its probe.
 //!
 //! The other half is prediction: a node behind a symmetric NAT publishes the
-//! public addresses its last three new mappings got (in its signed
-//! registration record, after [`OBSERVATION_MARKER`]), and a peer behind a
+//! public addresses its last three new mappings got, in a signed message of
+//! their own ([`yip_rendezvous::NatObservations`]), and a peer behind a
 //! cone NAT that filters by port opens its own NAT toward the ports that
 //! come next ([`Prediction`]).
 
-use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::net::{IpAddr, SocketAddr};
 
 use yip_proto::control::{NatProbeResult, NatStatus};
 use yip_rendezvous::{Message, CHANGE_IP, CHANGE_PORT};
@@ -54,6 +74,16 @@ pub const ATTEMPTS: u32 = 4;
 pub const PHASE_MS: u64 = RETRY_MS * ATTEMPTS as u64;
 /// How often a classified node checks that its public address still holds.
 pub const RECHECK_MS: u64 = 5 * 60_000;
+/// How long nothing must have gone to the server's other addresses before a
+/// filtering probe's answer from one of them shows an open filter rather
+/// than a flow still open toward it (NAT UDP timeouts are 2 to 5 minutes).
+pub const FILTER_QUIET_MS: u64 = 10 * 60_000;
+/// How often the full classification repeats.
+pub const FULL_RECHECK_MS: u64 = 30 * 60_000;
+/// Wait before retrying a run that lost answers.
+pub const SOON_MS: u64 = 30_000;
+/// Soon retries in a row, at most.
+pub const SOON_RETRIES: u32 = 3;
 /// First wait before probing a server that did not answer again; doubled
 /// per unanswered run up to [`NO_ANSWER_MAX_MS`].
 pub const NO_ANSWER_RETRY_MS: u64 = 30_000;
@@ -67,11 +97,6 @@ pub const MAX_PREDICT_DELTA: i32 = 64;
 pub const PREDICT_PORTS: usize = 16;
 /// Gap between two prediction datagrams (20 per second, all peers together).
 pub const PREDICT_INTERVAL_MS: u64 = 50;
-
-/// Separates a record's real endpoints from the NAT observations after it.
-/// An unspecified address with port 0 is never dialled (#527 drops such
-/// endpoints), so older members ignore it and what follows is only probed.
-pub const OBSERVATION_MARKER: SocketAddr = SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0);
 
 /// RFC 4787 mapping behaviour.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -235,9 +260,35 @@ pub struct NatResult {
     pub port_delta: Option<i32>,
     /// Three new mappings with one step: the next ports can be predicted.
     pub predictable: bool,
-    /// Why parts of the result are unknown.
+    /// The filtering lets more in than a port-restricted cone, but flows
+    /// toward the server's other addresses may still have been open (the
+    /// first run after start, or one within [`FILTER_QUIET_MS`] of an
+    /// earlier probe to them): not acted on until a later run confirms it.
+    pub provisional: bool,
+    /// Why parts of the result are unknown or provisional.
     pub reason: Option<String>,
     pub at_ms: u64,
+}
+
+impl NatResult {
+    /// The filtering to act on: a provisional open filter counts as unknown.
+    pub fn trusted_filtering(&self) -> Filtering {
+        if self.provisional {
+            Filtering::Unknown
+        } else {
+            self.filtering
+        }
+    }
+}
+
+/// Which probes a run sends.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RunKind {
+    /// Base, filtering and mapping.
+    Full,
+    /// Base and mapping again, keeping the last filtering probes: after
+    /// mapping probes went unanswered.
+    MappingOnly,
 }
 
 /// The NAT classifier: a pure state machine the peer manager drives with
@@ -249,9 +300,25 @@ pub struct NatProber {
     probes: Vec<Probe>,
     other_port: Option<u16>,
     other_ip: Option<IpAddr>,
+    /// The relay named an address of a peer or relay (or an unusable one)
+    /// as its other address this run.
+    other_refused: bool,
     result: Option<NatResult>,
-    /// When the next run (or recheck) starts.
+    /// When the next run (or recheck) starts, and what it is.
     next_run_ms: Option<u64>,
+    next_kind: RunKind,
+    kind: RunKind,
+    /// When the next full run is due.
+    next_full_ms: u64,
+    /// When this server was first probed.
+    since_ms: u64,
+    /// When a probe last went to one of the server's other addresses.
+    last_alt_send_ms: Option<u64>,
+    /// Whether the kept filtering probes ran with no flow toward the other
+    /// addresses possibly open.
+    filter_clean: bool,
+    /// Runs retried soon in a row (a lost answer).
+    soon_retries: u32,
     /// Unanswered runs in a row against this server.
     misses: u32,
     finished: bool,
@@ -278,6 +345,14 @@ fn os_txid() -> [u8; 8] {
     b
 }
 
+/// Whether filtering `f` lets in more than a port-restricted cone.
+fn permissive(f: Filtering) -> bool {
+    matches!(
+        f,
+        Filtering::EndpointIndependent | Filtering::AddressDependent | Filtering::NotPortDependent
+    )
+}
+
 impl NatProber {
     pub fn new() -> Self {
         Self::with_txids(Box::new(os_txid))
@@ -292,8 +367,16 @@ impl NatProber {
             probes: Vec::new(),
             other_port: None,
             other_ip: None,
+            other_refused: false,
             result: None,
             next_run_ms: None,
+            next_kind: RunKind::Full,
+            kind: RunKind::Full,
+            next_full_ms: 0,
+            since_ms: 0,
+            last_alt_send_ms: None,
+            filter_clean: false,
+            soon_retries: 0,
             misses: 0,
             finished: false,
             txid,
@@ -309,6 +392,7 @@ impl NatProber {
         *self = Self {
             server,
             next_run_ms: server.map(|_| now_ms),
+            since_ms: now_ms,
             txid: std::mem::replace(&mut self.txid, Box::new(os_txid)),
             ..Self::new()
         };
@@ -320,6 +404,14 @@ impl NatProber {
 
     pub fn result(&self) -> Option<&NatResult> {
         self.result.as_ref()
+    }
+
+    /// Whether [`poll`](Self::poll) has anything to do: a run or recheck
+    /// in progress, or one due to start.
+    pub fn wants_poll(&self, now_ms: u64) -> bool {
+        self.server.is_some()
+            && (!matches!(self.phase, Phase::Idle | Phase::Done)
+                || self.next_run_ms.is_some_and(|t| now_ms >= t))
     }
 
     /// Whether a run is in progress.
@@ -370,11 +462,18 @@ impl NatProber {
         self.phase_ms = now_ms;
     }
 
-    fn start_run(&mut self, now_ms: u64) {
+    fn start_run(&mut self, kind: RunKind, now_ms: u64) {
         let Some(s) = self.server else { return };
-        self.probes.clear();
+        // A mapping-only run keeps the filtering probes it does not repeat.
+        let keep = |t: Test| {
+            kind == RunKind::MappingOnly
+                && matches!(t, Test::ChangeIp | Test::ChangePort | Test::Control)
+        };
+        self.probes.retain(|p| keep(p.test));
+        self.kind = kind;
         self.other_port = None;
         self.other_ip = None;
+        self.other_refused = false;
         self.probe(Test::Base, s, 0, s);
         self.enter(Phase::Base, now_ms);
     }
@@ -405,24 +504,32 @@ impl NatProber {
 
     /// Advance the run: send due probes into `out` (destination and
     /// message) and move between phases. `is_local` says whether an address
-    /// is this node's own socket address (no NAT in front of it).
+    /// is this node's own socket address (no NAT in front of it); `refuse`
+    /// whether an address the server names as its other one must not be
+    /// probed (a peer's or another relay's).
     pub fn poll(
         &mut self,
         now_ms: u64,
         is_local: &dyn Fn(SocketAddr) -> bool,
+        refuse: &dyn Fn(SocketAddr) -> bool,
         out: &mut Vec<(SocketAddr, Message)>,
     ) {
-        if self.server.is_none() {
+        let Some(server) = self.server else {
             return;
-        }
+        };
         match self.phase {
             Phase::Idle | Phase::Done => {
                 if self.next_run_ms.is_some_and(|t| now_ms >= t) {
                     self.next_run_ms = None;
-                    if self.result.is_some() && self.phase == Phase::Done {
-                        self.start_recheck(now_ms);
+                    let kind = std::mem::replace(&mut self.next_kind, RunKind::Full);
+                    if self.result.is_none()
+                        || self.phase == Phase::Idle
+                        || kind == RunKind::MappingOnly
+                        || now_ms >= self.next_full_ms
+                    {
+                        self.start_run(kind, now_ms);
                     } else {
-                        self.start_run(now_ms);
+                        self.start_recheck(now_ms);
                     }
                 } else {
                     return;
@@ -438,12 +545,13 @@ impl NatProber {
             .all(|p| p.mapped.is_some());
         let timed_out = now_ms.saturating_sub(self.phase_ms) >= PHASE_MS;
         if all_answered || timed_out {
-            self.next_phase(now_ms, is_local);
+            self.next_phase(now_ms, is_local, refuse);
             if matches!(self.phase, Phase::Done | Phase::Idle) {
                 return;
             }
         }
         let tests = self.phase_tests();
+        let mut alt_sent = false;
         for p in &mut self.probes {
             if !tests.contains(&p.test) || p.mapped.is_some() || p.sent >= ATTEMPTS {
                 continue;
@@ -453,6 +561,7 @@ impl NatProber {
             }
             p.sent += 1;
             p.next_ms = now_ms.saturating_add(RETRY_MS);
+            alt_sent |= p.dst != server;
             out.push((
                 p.dst,
                 Message::Reflect {
@@ -461,9 +570,42 @@ impl NatProber {
                 },
             ));
         }
+        if alt_sent {
+            self.last_alt_send_ms = Some(now_ms);
+        }
     }
 
-    fn next_phase(&mut self, now_ms: u64, is_local: &dyn Fn(SocketAddr) -> bool) {
+    /// Drop the server's other addresses that must not be probed: one of
+    /// another family, a private one from a public server, or one `refuse`
+    /// names (a peer's or another relay's address).
+    fn check_other_addrs(&mut self, s: SocketAddr, refuse: &dyn Fn(SocketAddr) -> bool) {
+        if let Some(p) = self.other_port {
+            if refuse(SocketAddr::new(s.ip(), p)) {
+                self.other_port = None;
+                self.other_refused = true;
+            }
+        }
+        if let Some(ip) = self.other_ip {
+            let usable = ip.is_ipv4() == s.is_ipv4()
+                && (crate::membership::publishable_ip(ip)
+                    || !crate::membership::publishable_ip(s.ip()));
+            let refused = refuse(SocketAddr::new(ip, s.port()))
+                || self
+                    .other_port
+                    .is_some_and(|p| refuse(SocketAddr::new(ip, p)));
+            if !usable || refused {
+                self.other_ip = None;
+                self.other_refused = true;
+            }
+        }
+    }
+
+    fn next_phase(
+        &mut self,
+        now_ms: u64,
+        is_local: &dyn Fn(SocketAddr) -> bool,
+        refuse: &dyn Fn(SocketAddr) -> bool,
+    ) {
         let Some(s) = self.server else { return };
         match self.phase {
             Phase::Base => {
@@ -472,13 +614,25 @@ impl NatProber {
                     return;
                 }
                 self.misses = 0;
+                self.check_other_addrs(s, refuse);
                 if self.other_port.is_none() && self.other_ip.is_none() {
+                    self.probes.retain(|p| p.test == Test::Base);
                     self.finish(now_ms, is_local);
                     return;
                 }
+                if self.kind == RunKind::MappingOnly {
+                    self.enter_mapping(s, now_ms);
+                    return;
+                }
                 // Filtering first: nothing has gone to the other addresses
-                // yet, so only the NAT's filter decides what gets through.
-                if let Some(ip) = self.other_ip.filter(|ip| ip.is_ipv4() == s.is_ipv4()) {
+                // in this run yet, so only the NAT's filter (and flows an
+                // earlier run left open, see `filter_clean`) decides what
+                // gets through.
+                self.filter_clean = now_ms.saturating_sub(self.since_ms) >= FILTER_QUIET_MS
+                    && self
+                        .last_alt_send_ms
+                        .is_none_or(|t| now_ms.saturating_sub(t) >= FILTER_QUIET_MS);
+                if let Some(ip) = self.other_ip {
                     self.probe(Test::ChangeIp, s, CHANGE_IP, SocketAddr::new(ip, s.port()));
                 }
                 if let Some(p) = self.other_port {
@@ -488,20 +642,21 @@ impl NatProber {
                 self.enter(Phase::Filter, now_ms);
             }
             Phase::Filter => {
-                let ip = self.other_ip.filter(|ip| ip.is_ipv4() == s.is_ipv4());
-                if let Some(p) = self.other_port {
-                    let a = SocketAddr::new(s.ip(), p);
-                    self.probe(Test::MapOtherPort, a, 0, a);
+                if self.answered(Test::Control).is_none() && self.soon_retries < SOON_RETRIES {
+                    // The path broke down meanwhile: what did not arrive
+                    // says nothing. Retry soon, before anything goes to the
+                    // other addresses.
+                    self.soon_retries += 1;
+                    self.phase = if self.result.is_some() {
+                        Phase::Done
+                    } else {
+                        Phase::Idle
+                    };
+                    self.next_kind = RunKind::Full;
+                    self.next_run_ms = Some(now_ms.saturating_add(SOON_MS));
+                    return;
                 }
-                if let Some(ip) = ip {
-                    let a = SocketAddr::new(ip, s.port());
-                    self.probe(Test::MapOtherIp, a, 0, a);
-                    if let Some(p) = self.other_port {
-                        let a = SocketAddr::new(ip, p);
-                        self.probe(Test::MapOtherBoth, a, 0, a);
-                    }
-                }
-                self.enter(Phase::Mapping, now_ms);
+                self.enter_mapping(s, now_ms);
             }
             Phase::Mapping => self.finish(now_ms, is_local),
             Phase::Recheck => {
@@ -511,14 +666,35 @@ impl NatProber {
                     _ => false,
                 };
                 if moved {
-                    self.start_run(now_ms);
+                    self.start_run(RunKind::Full, now_ms);
                 } else {
                     self.phase = Phase::Done;
-                    self.next_run_ms = Some(now_ms.saturating_add(RECHECK_MS));
+                    self.schedule_recheck(now_ms);
                 }
             }
             Phase::Idle | Phase::Done => {}
         }
+    }
+
+    fn enter_mapping(&mut self, s: SocketAddr, now_ms: u64) {
+        if let Some(p) = self.other_port {
+            let a = SocketAddr::new(s.ip(), p);
+            self.probe(Test::MapOtherPort, a, 0, a);
+        }
+        if let Some(ip) = self.other_ip {
+            let a = SocketAddr::new(ip, s.port());
+            self.probe(Test::MapOtherIp, a, 0, a);
+            if let Some(p) = self.other_port {
+                let a = SocketAddr::new(ip, p);
+                self.probe(Test::MapOtherBoth, a, 0, a);
+            }
+        }
+        self.enter(Phase::Mapping, now_ms);
+    }
+
+    fn schedule_recheck(&mut self, now_ms: u64) {
+        self.next_kind = RunKind::Full;
+        self.next_run_ms = Some(now_ms.saturating_add(RECHECK_MS).min(self.next_full_ms));
     }
 
     fn no_answer(&mut self, now_ms: u64) {
@@ -526,76 +702,147 @@ impl NatProber {
         let wait = NO_ANSWER_RETRY_MS
             .saturating_mul(1u64 << self.misses.saturating_sub(1).min(8))
             .min(NO_ANSWER_MAX_MS);
-        self.phase = Phase::Idle;
+        self.phase = if self.result.is_some() {
+            Phase::Done
+        } else {
+            Phase::Idle
+        };
+        self.next_kind = RunKind::Full;
         self.next_run_ms = Some(now_ms.saturating_add(wait));
     }
 
     fn finish(&mut self, now_ms: u64, is_local: &dyn Fn(SocketAddr) -> bool) {
-        let r = self.classify(now_ms, is_local);
+        let (r, incomplete) = self.classify(now_ms, is_local);
+        let provisional = r.provisional;
         self.result = Some(r);
         self.finished = true;
         self.phase = Phase::Done;
-        self.next_run_ms = Some(now_ms.saturating_add(RECHECK_MS));
+        if incomplete && self.soon_retries < SOON_RETRIES {
+            self.soon_retries += 1;
+            self.next_kind = RunKind::MappingOnly;
+            self.next_run_ms = Some(now_ms.saturating_add(SOON_MS));
+            if provisional {
+                self.next_full_ms = now_ms.saturating_add(FILTER_QUIET_MS);
+            }
+            return;
+        }
+        self.soon_retries = 0;
+        // An open filter is confirmed by a full run once flows toward the
+        // other addresses have expired; otherwise the full run repeats
+        // every FULL_RECHECK_MS.
+        self.next_full_ms = now_ms.saturating_add(if provisional {
+            FILTER_QUIET_MS
+        } else {
+            FULL_RECHECK_MS
+        });
+        self.schedule_recheck(now_ms);
     }
 
-    fn classify(&self, now_ms: u64, is_local: &dyn Fn(SocketAddr) -> bool) -> NatResult {
+    /// The result of the probes held, and whether a mapping probe went
+    /// unanswered (worth a retry).
+    fn classify(&self, now_ms: u64, is_local: &dyn Fn(SocketAddr) -> bool) -> (NatResult, bool) {
         let mut reasons: Vec<&str> = Vec::new();
         let base = self.answered(Test::Base);
         let tested = |t: Test| self.get(t).is_some();
-        let fresh: Vec<SocketAddr> = [Test::MapOtherPort, Test::MapOtherIp, Test::MapOtherBoth]
+        let map_tests = [Test::MapOtherPort, Test::MapOtherIp, Test::MapOtherBoth];
+        let fresh: Vec<SocketAddr> = map_tests.iter().filter_map(|t| self.answered(*t)).collect();
+        let incomplete = map_tests
             .iter()
-            .filter_map(|t| self.answered(*t))
-            .collect();
+            .any(|t| tested(*t) && self.answered(*t).is_none());
+        if self.other_refused {
+            reasons.push(
+                "the server named an address of a peer or relay, or an unusable one, as its \
+                 other address: not probed",
+            );
+        }
 
         let mapping = match base {
             None => Mapping::Unknown,
             Some(m1) => {
-                let port = self.answered(Test::MapOtherPort).map(|o| o != m1);
-                let ip = self
-                    .answered(Test::MapOtherIp)
-                    .or(self.answered(Test::MapOtherBoth))
-                    .map(|o| o != m1);
-                match (port, ip) {
-                    (Some(true), _) => Mapping::AddressAndPortDependent,
-                    (Some(false), Some(true)) => Mapping::AddressDependent,
-                    (None, Some(true)) => Mapping::Dependent,
-                    (Some(false), _) | (None, Some(false)) => Mapping::EndpointIndependent,
-                    (None, None) => {
-                        if self.other_port.is_none() && self.other_ip.is_none() {
-                            reasons.push(
-                                "the rendezvous server has no other address \
-                                 (yip-rendezvous --nat-alt-port / --nat-alt-ip)",
-                            );
-                        } else {
-                            reasons.push("no mapping probe was answered");
-                        }
-                        Mapping::Unknown
+                let diff = |t: Test| self.answered(t).map(|o| o != m1);
+                let (p, i, b) = (
+                    diff(Test::MapOtherPort),
+                    diff(Test::MapOtherIp),
+                    diff(Test::MapOtherBoth),
+                );
+                if p == Some(true) {
+                    Mapping::AddressAndPortDependent
+                } else if i == Some(true) || b == Some(true) {
+                    if p == Some(false) {
+                        Mapping::AddressDependent
+                    } else {
+                        Mapping::Dependent
                     }
+                } else if i == Some(false) || b == Some(false) {
+                    // Another IP address got the same mapping: so does every
+                    // destination.
+                    Mapping::EndpointIndependent
+                } else {
+                    if self.other_port.is_none() && self.other_ip.is_none() {
+                        reasons.push(
+                            "the rendezvous server has no other address \
+                             (yip-rendezvous --nat-alt-port / --nat-alt-ip)",
+                        );
+                    } else if self.other_ip.is_none() {
+                        reasons.push(
+                            "the server has no other IP address: one mapping toward another \
+                             port of the same address does not show whether other addresses \
+                             get it too",
+                        );
+                    } else {
+                        reasons
+                            .push("the mapping probes to the other IP address were not answered");
+                    }
+                    Mapping::Unknown
                 }
             }
         };
+        if incomplete && mapping != Mapping::Unknown {
+            reasons.push("some mapping probes were not answered: checked again soon");
+        }
 
-        // A filtered answer counts only if the path worked meanwhile.
+        // An answer that did not arrive counts as filtered only if the main
+        // address answered meanwhile and the same address reached us once we
+        // had sent to it (its mapping probe): otherwise it may have been lost.
         let control = self.answered(Test::Control).is_some();
         let got = |t: Test| tested(t).then(|| self.answered(t).is_some());
+        let confirmed = |map: Test| control && self.answered(map).is_some();
         let (ci, cp) = (got(Test::ChangeIp), got(Test::ChangePort));
+        let ip_filtered = ci == Some(false) && confirmed(Test::MapOtherIp);
+        let port_filtered = cp == Some(false) && confirmed(Test::MapOtherPort);
         let filtering = match (ci, cp) {
             (Some(true), _) => Filtering::EndpointIndependent,
-            (Some(false), Some(true)) if control => Filtering::AddressDependent,
-            (None, Some(true)) | (Some(false), Some(true)) => Filtering::NotPortDependent,
-            (_, Some(false)) if control => Filtering::AddressAndPortDependent,
+            (_, Some(true)) if ip_filtered => Filtering::AddressDependent,
+            (_, Some(true)) => {
+                if ci.is_none() {
+                    reasons.push("the server has no other IP address to tell a full cone apart");
+                } else {
+                    reasons.push("the answer from the other IP address did not arrive: maybe lost");
+                }
+                Filtering::NotPortDependent
+            }
+            (_, Some(false)) if port_filtered => Filtering::AddressAndPortDependent,
             (None, None) => Filtering::Unknown,
             _ => {
                 if !control {
                     reasons.push("the server stopped answering during the filtering probes");
-                } else {
+                } else if cp.is_none() {
                     reasons.push("the server has no other port to tell port filtering apart");
+                } else {
+                    reasons.push(
+                        "an answer from another server address did not arrive, and that \
+                         address was not confirmed to reach this node: maybe lost",
+                    );
                 }
                 Filtering::Unknown
             }
         };
-        if ci.is_none() && cp == Some(true) {
-            reasons.push("the server has no other IP address to tell a full cone apart");
+        let provisional = permissive(filtering) && !self.filter_clean;
+        if provisional {
+            reasons.push(
+                "open filtering is provisional: flows toward the server's other addresses may \
+                 still have been open; confirmed by a later run",
+            );
         }
 
         let nat_type = match (base, mapping) {
@@ -630,7 +877,7 @@ impl NatProber {
             reasons.push("the new mappings' ports do not follow one step: not predicted");
         }
 
-        NatResult {
+        let r = NatResult {
             nat_type,
             mapping,
             filtering,
@@ -642,9 +889,11 @@ impl NatProber {
             },
             port_delta,
             predictable,
+            provisional,
             reason: (!reasons.is_empty()).then(|| reasons.join("; ")),
             at_ms: now_ms,
-        }
+        };
+        (r, incomplete)
     }
 
     /// Take an answer from `src`. Returns whether it answered a probe of
@@ -708,6 +957,7 @@ impl NatProber {
             st.mapped = r.mapped;
             st.port_delta = r.port_delta;
             st.predictable = r.predictable;
+            st.provisional = r.provisional;
             st.reason.clone_from(&r.reason);
             st.age_ms = Some(now_ms.saturating_sub(r.at_ms));
         } else if state == "no_answer" {
@@ -733,16 +983,6 @@ impl NatProber {
             })
             .collect();
         st
-    }
-}
-
-/// The endpoints a record publishes, split into real endpoints and the NAT
-/// observations after [`OBSERVATION_MARKER`] (`None`: no marker, the
-/// publisher is not behind a symmetric NAT, or predates #568).
-pub fn split_observations(endpoints: &[SocketAddr]) -> (&[SocketAddr], Option<&[SocketAddr]>) {
-    match endpoints.iter().position(|e| *e == OBSERVATION_MARKER) {
-        Some(i) => (&endpoints[..i], Some(&endpoints[i + 1..])),
-        None => (endpoints, None),
     }
 }
 
@@ -856,6 +1096,10 @@ mod tests {
         false
     }
 
+    fn never(_: SocketAddr) -> bool {
+        false
+    }
+
     /// Whether a NAT lets in an answer from an address, given where it sent.
     type Filter = Box<dyn Fn(SocketAddr, &[SocketAddr]) -> bool>;
 
@@ -890,19 +1134,31 @@ mod tests {
 
         /// Run the prober to its result, at 10 ms ticks.
         fn run(&mut self, p: &mut NatProber) -> NatResult {
-            let mut now = 0;
-            while now < 10_000 {
+            self.run_from(p, 0, 10_000, &never).expect("no result").1
+        }
+
+        /// Run the prober from `start` until its next result or `end`, at
+        /// 10 ms ticks: when the result came, and the result.
+        fn run_from(
+            &mut self,
+            p: &mut NatProber,
+            start: u64,
+            end: u64,
+            refuse: &dyn Fn(SocketAddr) -> bool,
+        ) -> Option<(u64, NatResult)> {
+            let mut now = start;
+            while now < end {
                 let mut out = Vec::new();
-                p.poll(now, &not_local, &mut out);
+                p.poll(now, &not_local, refuse, &mut out);
                 for (dst, m) in out {
                     self.deliver(p, dst, &m);
                 }
                 if p.take_finished() {
-                    return p.result().cloned().unwrap();
+                    return Some((now, p.result().cloned().unwrap()));
                 }
                 now += 10;
             }
-            panic!("no result");
+            None
         }
 
         fn deliver(&mut self, p: &mut NatProber, dst: SocketAddr, m: &Message) {
@@ -981,6 +1237,8 @@ mod tests {
         assert_eq!(r.filtering, Filtering::EndpointIndependent);
         assert_eq!(r.mapped, Some(a(PUBLIC)));
         assert!(r.observations.is_empty());
+        // The first run after start cannot rule out open flows.
+        assert!(r.provisional);
     }
 
     #[test]
@@ -1060,7 +1318,7 @@ mod tests {
         let local = |x: SocketAddr| x == a(PUBLIC);
         loop {
             let mut out = Vec::new();
-            p.poll(now, &local, &mut out);
+            p.poll(now, &local, &never, &mut out);
             for (dst, m) in out {
                 net.deliver(&mut p, dst, &m);
             }
@@ -1073,20 +1331,40 @@ mod tests {
     }
 
     /// One server IP, two ports: full cone and address-restricted look
-    /// alike, and the result says so rather than guessing.
+    /// alike, and the result says so rather than guessing. Nor does one
+    /// mapping toward another port show the mapping toward other addresses.
     #[test]
-    fn without_another_ip_a_cone_that_lets_other_ports_in_is_just_cone() {
+    fn without_another_ip_neither_mapping_nor_full_cone_is_claimed() {
         let mut net = Net::new(eim, adf);
         net.alt_ip = None;
         let r = net.run(&mut prober());
-        assert_eq!(r.mapping, Mapping::EndpointIndependent);
+        assert_eq!(r.mapping, Mapping::Unknown);
         assert_eq!(r.filtering, Filtering::NotPortDependent);
-        assert_eq!(r.nat_type, NatType::Cone);
+        assert_eq!(r.nat_type, NatType::Unknown);
         assert!(r.reason.unwrap().contains("no other IP"));
         // Port filtering is still told apart with one IP.
         let mut net = Net::new(eim, apdf);
         net.alt_ip = None;
-        assert_eq!(net.run(&mut prober()).nat_type, NatType::PortRestricted);
+        let r = net.run(&mut prober());
+        assert_eq!(r.filtering, Filtering::AddressAndPortDependent);
+        assert_eq!(r.mapping, Mapping::Unknown);
+    }
+
+    /// The other IP address never answers (a firewall in front of it): the
+    /// same mapping toward the other port is no proof of a cone.
+    #[test]
+    fn a_silent_other_ip_leaves_the_mapping_unknown() {
+        let alt_ip: IpAddr = ALT_IP.parse().unwrap();
+        let r = Net::new(eim, move |from: SocketAddr, sent: &[SocketAddr]| {
+            from.ip() != alt_ip && sent.contains(&from)
+        })
+        .run(&mut prober());
+        assert_eq!(r.mapping, Mapping::Unknown);
+        assert_eq!(r.nat_type, NatType::Unknown);
+        assert!(r
+            .reason
+            .unwrap()
+            .contains("other IP address were not answered"));
     }
 
     #[test]
@@ -1111,7 +1389,7 @@ mod tests {
         let mut now = 0;
         while !p.take_finished() {
             let mut out = Vec::new();
-            p.poll(now, &not_local, &mut out);
+            p.poll(now, &not_local, &never, &mut out);
             for (dst, m) in out {
                 if matches!(m, Message::Reflect { change, .. } if change != 0) {
                     assert!(
@@ -1131,21 +1409,119 @@ mod tests {
         assert!(first_other.is_some());
     }
 
-    /// A lost answer is not filtering when the server went quiet too.
+    /// A lost answer is not filtering: when the control probe goes
+    /// unanswered nothing goes to the other addresses, and the run is
+    /// retried soon.
     #[test]
-    fn a_silent_server_during_filtering_is_unknown_not_filtered() {
+    fn a_silent_server_during_filtering_retries_before_any_mapping_probe() {
+        let mut p = prober();
         let mut net = Net::new(eim, apdf);
         net.main_answers = Some(1); // the base probe only
-        let r = net.run(&mut prober());
-        assert_eq!(r.filtering, Filtering::Unknown);
-        assert!(r.reason.unwrap().contains("stopped answering"));
+        assert!(net.run_from(&mut p, 0, 3_000, &never).is_none());
+        assert!(
+            net.sent_to.iter().all(|d| *d == a(SERVER)),
+            "no mapping probe after a lost control answer: {:?}",
+            net.sent_to
+        );
+        net.main_answers = None;
+        let (at, r) = net
+            .run_from(&mut p, 3_000, 3_000 + SOON_MS + 5_000, &never)
+            .expect("retried soon");
+        assert!(at >= SOON_MS);
+        assert_eq!(r.nat_type, NatType::PortRestricted);
+    }
+
+    /// An answer from the other port that never arrives, from a port that
+    /// never answered anything (its mapping probe neither): lost, not
+    /// filtered.
+    #[test]
+    fn an_unconfirmed_missing_answer_is_unknown_filtering() {
+        let r = Net::new(eim, |from: SocketAddr, sent: &[SocketAddr]| {
+            from.port() != ALT_PORT && sent.contains(&from)
+        })
+        .run(&mut prober());
+        assert_eq!(r.filtering, Filtering::Unknown, "{r:?}");
+        assert_ne!(r.nat_type, NatType::PortRestricted);
+        assert!(r.reason.unwrap().contains("maybe lost"));
+    }
+
+    /// Flows toward the server's other addresses left open by an earlier
+    /// process on this port make a port-restricted NAT answer like a full
+    /// cone: the first result is provisional, not acted on, and a full run
+    /// once those flows have expired gives the real filtering.
+    #[test]
+    fn an_open_filter_is_provisional_until_a_quiet_run_confirms_it() {
+        let mut p = prober();
+        let mut net = Net::new(eim, apdf);
+        net.sent_to = vec![
+            a("198.51.100.1:51822"),
+            a("198.51.100.2:51821"),
+            a("198.51.100.2:51822"),
+        ];
+        let (at, r) = net.run_from(&mut p, 0, 10_000, &never).unwrap();
+        assert_eq!(r.nat_type, NatType::FullCone);
+        assert!(r.provisional);
+        assert_eq!(r.trusted_filtering(), Filtering::Unknown);
+        assert!(r.reason.as_deref().unwrap().contains("provisional"));
+        assert!(p.status(at, true, true).provisional);
+
+        // The flows expire; nothing goes to the other addresses before the
+        // quiet period is over (rechecks go to the main address only).
+        net.sent_to.clear();
+        let (at2, r2) = net
+            .run_from(&mut p, at + 10, at + FILTER_QUIET_MS + 10_000, &never)
+            .expect("a full run after the quiet period");
+        assert!(at2 >= at + FILTER_QUIET_MS);
+        assert_eq!(r2.nat_type, NatType::PortRestricted);
+        assert!(!r2.provisional);
+        assert_eq!(r2.trusted_filtering(), Filtering::AddressAndPortDependent);
+    }
+
+    /// A full cone found with nothing sent to the other addresses for the
+    /// quiet period is trusted.
+    #[test]
+    fn a_quiet_full_run_trusts_an_open_filter() {
+        let mut p = prober();
+        let mut net = Net::new(eim, eif);
+        let (at, r) = net.run_from(&mut p, 0, 10_000, &never).unwrap();
+        assert!(r.provisional);
+        let (_, r2) = net
+            .run_from(&mut p, at + 10, at + FILTER_QUIET_MS + 10_000, &never)
+            .unwrap();
+        assert_eq!(r2.nat_type, NatType::FullCone);
+        assert!(!r2.provisional);
+        assert_eq!(r2.trusted_filtering(), Filtering::EndpointIndependent);
+    }
+
+    /// The server names a peer's address (or a private one) as its other
+    /// address: nothing goes there, and the result says why.
+    #[test]
+    fn a_peer_or_private_address_named_as_the_other_one_is_never_probed() {
+        let peer = a("198.51.100.2:51821");
+        let mut p = prober();
+        let mut net = Net::new(eim, apdf);
+        let refuse = move |x: SocketAddr| x == peer;
+        let (_, r) = net.run_from(&mut p, 0, 10_000, &refuse).unwrap();
+        assert!(
+            !net.sent_to.iter().any(|d| d.ip() == peer.ip()),
+            "{:?}",
+            net.sent_to
+        );
+        assert!(r.reason.unwrap().contains("peer or relay"));
+
+        let mut net = Net::new(eim, apdf);
+        net.alt_ip = Some("10.0.0.2".parse().unwrap());
+        let mut p = prober();
+        let (_, r) = net.run_from(&mut p, 0, 10_000, &never).unwrap();
+        assert!(!net.sent_to.iter().any(|d| d.ip().to_string() == "10.0.0.2"));
+        assert!(r.reason.unwrap().contains("peer or relay"));
     }
 
     #[test]
     fn answers_from_the_wrong_address_or_with_a_foreign_txid_are_ignored() {
         let mut p = prober();
         let mut out = Vec::new();
-        p.poll(0, &not_local, &mut out);
+        p.poll(0, &not_local, &never, &mut out);
         let Message::Reflect { txid, .. } = out[0].1 else {
             panic!()
         };
@@ -1169,7 +1545,7 @@ mod tests {
         let mut now = 0;
         while now <= PHASE_MS + 10 {
             let mut out = Vec::new();
-            p.poll(now, &not_local, &mut out);
+            p.poll(now, &not_local, &never, &mut out);
             sent += out.len();
             now += 10;
         }
@@ -1178,9 +1554,9 @@ mod tests {
         assert_eq!(st.state, "no_answer");
         assert!(st.reason.unwrap().contains("before #568"));
         let mut out = Vec::new();
-        p.poll(now + NO_ANSWER_RETRY_MS - 100, &not_local, &mut out);
+        p.poll(now + NO_ANSWER_RETRY_MS - 100, &not_local, &never, &mut out);
         assert!(out.is_empty());
-        p.poll(now + NO_ANSWER_RETRY_MS + 10, &not_local, &mut out);
+        p.poll(now + NO_ANSWER_RETRY_MS + 10, &not_local, &never, &mut out);
         assert_eq!(out.len(), 1, "probed again after the back-off");
     }
 
@@ -1191,7 +1567,7 @@ mod tests {
         assert_eq!(r.nat_type, NatType::PortRestricted);
         let t = r.at_ms + RECHECK_MS;
         let mut out = Vec::new();
-        p.poll(t, &not_local, &mut out);
+        p.poll(t, &not_local, &never, &mut out);
         assert_eq!(out.len(), 1, "one recheck probe");
         let Message::Reflect { txid, .. } = out[0].1 else {
             panic!()
@@ -1208,11 +1584,11 @@ mod tests {
             }
         ));
         out.clear();
-        p.poll(t + 10, &not_local, &mut out);
+        p.poll(t + 10, &not_local, &never, &mut out);
         assert!(out.is_empty() && !p.probing());
         // Moved: a full run.
         let t = t + 10 + RECHECK_MS;
-        p.poll(t, &not_local, &mut out);
+        p.poll(t, &not_local, &never, &mut out);
         let Message::Reflect { txid, .. } = out[0].1 else {
             panic!()
         };
@@ -1227,7 +1603,7 @@ mod tests {
             }
         ));
         out.clear();
-        p.poll(t + 10, &not_local, &mut out);
+        p.poll(t + 10, &not_local, &never, &mut out);
         assert!(p.probing(), "a new run");
     }
 
@@ -1261,20 +1637,6 @@ mod tests {
         let change_port = &st.probes[2];
         assert!(!change_port.answered, "the port-restricted NAT dropped it");
         assert_eq!(change_port.reply_from, a("198.51.100.1:51822"));
-    }
-
-    #[test]
-    fn observations_follow_the_marker() {
-        let eps = [
-            a("192.0.2.1:443"),
-            OBSERVATION_MARKER,
-            a("203.0.113.5:20001"),
-            a("203.0.113.5:20002"),
-        ];
-        let (real, obs) = split_observations(&eps);
-        assert_eq!(real, [a("192.0.2.1:443")]);
-        assert_eq!(obs.unwrap().len(), 2);
-        assert_eq!(split_observations(&eps[..1]).1, None);
     }
 
     #[test]

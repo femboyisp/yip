@@ -23,38 +23,50 @@
 #                       inside host has sent to (address-dependent filtering)
 #   port_restricted     masquerade; only replies to flows the host opened
 #                       (address-and-port-dependent filtering)
-#   symmetric_seq       a new port per destination, one up each time, in the
-#                       order a starting yipd opens them: the relay's main
-#                       address 20000 (registration), the peer's :443 20001
-#                       (its first handshake, sent once the relay names the
-#                       peer), then the mapping probes to the relay's other
-#                       port, address and both 20002..20004
+#   symmetric_seq       a new port per destination, one up each time: the
+#                       relay's main address 20000 (registration), the
+#                       peer's :443 20001 (its first handshake, sent before
+#                       its NAT probes ran), then the mapping probes to the
+#                       relay's other port, address and both 20002..20004
+#   symmetric_seq_after the same, with the peer's flow made after the probes
+#                       (probes 20001..20003, peer 20004): the order once a
+#                       node has classified, which needs the ports past the
+#                       last observation
 #   symmetric_random    masquerade fully-random: a random port per flow
 #
 # Linux allocates SNAT ports from a random offset, so a sequential symmetric
 # NAT is built from one SNAT rule per destination, numbered in that order.
-# The peer's flow lies between the relay's mapping and the probes': the
-# prediction must try that gap, not only the ports after the probes. A real
-# NAT whose other flows take ports in between defeats prediction more often
-# than this one: the success count here is for this emulated NAT. Every router drops new
-# connections to itself from the internet, as a home router does.
+# These are emulated NATs: a real NAT whose other flows take ports in
+# between defeats prediction more often than these do, so the success count
+# here is for them only. Every router drops new connections to itself from
+# the internet, as a home router does.
+#
+# A's key is always the smaller one: on a glare the cone side (A) keeps its
+# own handshake, so the direct runs must take the path where A moves its
+# punch to the address B's Init came from. The script asserts that it did.
 #
 # Runs (each on fresh namespaces):
-#   1. A full_cone, B address_restricted: both classified; ping.
-#   2. A port_restricted, B symmetric_seq: both classified; ping; the tunnel
-#      is direct (B's ports predicted, relay-forwarded=0), NAT_RUNS times,
-#      and the success count is printed.
-#   3. The same with nat_port_prediction=false on A: the tunnel needs the
-#      relay (the control: prediction is what made run 2 direct).
-#   4. A symmetric_random, B port_restricted: A classified symmetric and not
+#   1. A full_cone, B address_restricted: both classified (provisionally:
+#      the first run cannot rule out open flows); ping.
+#   2. A port_restricted, B symmetric_seq and then symmetric_seq_after,
+#      NAT_RUNS times each: both classified; ping; the tunnel is direct (B's
+#      ports predicted, relay-forwarded=0) and A moved its punch; the
+#      success count is printed.
+#   3. A port_restricted, B symmetric_seq_after, traffic from A only: B
+#      learns of A from the relay (A's observations) and the tunnel is
+#      direct.
+#   4. The same as 2 with nat_port_prediction=false on A: the tunnel needs
+#      the relay (the control: prediction is what made run 2 direct).
+#   5. A symmetric_random, B port_restricted: A classified symmetric and not
 #      predictable; the ping goes through the relay; `yipctl peers` says
 #      "relay".
+#   6. A and B both symmetric_seq: they go to the relay at once.
 set -euo pipefail
 
 YIPD="${1:?Usage: $0 <yipd-binary> <yip-rendezvous-binary> [<yip-ca-binary>]}"
 RDV="${2:?Usage: $0 <yipd-binary> <yip-rendezvous-binary> [<yip-ca-binary>]}"
 [ -n "${3:-}" ] && YIPCA="$3"
-NAT_RUNS="${NAT_RUNS:-3}"
+NAT_RUNS="${NAT_RUNS:-2}"
 
 for tool in nft; do
     if ! command -v "$tool" >/dev/null 2>&1; then
@@ -112,6 +124,10 @@ gen_node() {
 }
 read -r PRIV_A PUB_A PQ_A <<<"$(gen_node)"
 read -r PRIV_B PUB_B PQ_B <<<"$(gen_node)"
+# A gets the smaller key (byte order: the keys are lowercase hex).
+if [[ "$(LC_ALL=C; [[ "$PUB_A" > "$PUB_B" ]] && echo swap)" == swap ]]; then
+    read -r PRIV_A PUB_A PQ_A PRIV_B PUB_B PQ_B <<<"$PRIV_B $PUB_B $PQ_B $PRIV_A $PUB_A $PQ_A"
+fi
 ADDR_A="$("$YIPD" --addr "$PUB_A")"
 ADDR_B="$("$YIPD" --addr "$PUB_B")"
 NODE_CFG_A="$(emit_signed_node_cfg "$PUB_A" "$PQ_A" "$KEEP_DIR/certA.hex")"
@@ -164,6 +180,14 @@ nat_router() {
                 oifname \"wan\" ip daddr $IP_T1 udp dport $RDV_ALT_PORT snat to $pub:20002
                 oifname \"wan\" ip daddr $IP_T2 udp dport $RDV_PORT snat to $pub:20003
                 oifname \"wan\" ip daddr $IP_T2 udp dport $RDV_ALT_PORT snat to $pub:20004
+                oifname \"wan\" masquerade random"
+            ;;
+        symmetric_seq_after)
+            snat="oifname \"wan\" ip daddr $IP_T1 udp dport $RDV_PORT snat to $pub:20000
+                oifname \"wan\" ip daddr $IP_T1 udp dport $RDV_ALT_PORT snat to $pub:20001
+                oifname \"wan\" ip daddr $IP_T2 udp dport $RDV_PORT snat to $pub:20002
+                oifname \"wan\" ip daddr $IP_T2 udp dport $RDV_ALT_PORT snat to $pub:20003
+                oifname \"wan\" ip daddr $peer udp dport $PORT snat to $pub:20004
                 oifname \"wan\" masquerade random"
             ;;
         symmetric_random)
@@ -326,6 +350,16 @@ ping_both() {
     [ "$s1" -eq 0 ] && [ "$s2" -eq 0 ]
 }
 
+# Ping B from A only; 0 when it gets replies.
+ping_from_a() {
+    ip netns exec "$NS_A" ping -6 -c 30 -i 0.5 -W 1 "$ADDR_B" >"$TMPDIR_TEST/pingAB.log" 2>&1
+}
+
+# `<log> <text>`: whether a node's log has a line.
+logged() {
+    grep -qF "$2" "$TMPDIR_TEST/$1.log"
+}
+
 # The relay's count of datagrams it forwarded (it logs it on exit).
 relay_forwarded() {
     kill "$PID_RDV" 2>/dev/null || true
@@ -349,38 +383,61 @@ echo "[PASS] A and B reach each other"
 teardown
 
 # ── run 2: port-restricted cone and a predictable symmetric NAT ─────────────
-direct=0
-for i in $(seq 1 "$NAT_RUNS"); do
-    echo "[run 2.$i] A port_restricted, B symmetric_seq (port prediction)"
-    setup_run port_restricted symmetric_seq ""
-    expect_nat "$NS_A" A port_restricted
-    expect_nat "$NS_B" B symmetric true
-    if ! ping_both; then
-        echo "[FAIL] ping"
-        dump_logs
-        exit 1
-    fi
-    path_a="$(peer_path "$NS_A" A)"
-    path_b="$(peer_path "$NS_B" B)"
-    fwd="$(relay_forwarded)"
-    echo "[check] path A: $path_a, path B: $path_b, relay-forwarded=${fwd:-0}"
-    if [ "${fwd:-0}" -eq 0 ] && [ "$path_a" != relay ] && [ "$path_b" != relay ]; then
-        direct=$((direct + 1))
-    else
-        echo "[info] run $i went through the relay"
-        dump_logs
-    fi
-    teardown
+direct=0; total=0
+for profile in symmetric_seq symmetric_seq_after; do
+    for i in $(seq 1 "$NAT_RUNS"); do
+        total=$((total + 1))
+        echo "[run 2.$profile.$i] A port_restricted, B $profile (port prediction)"
+        setup_run port_restricted "$profile" ""
+        expect_nat "$NS_A" A port_restricted
+        expect_nat "$NS_B" B symmetric true
+        if ! ping_both; then
+            echo "[FAIL] ping"
+            dump_logs
+            exit 1
+        fi
+        path_a="$(peer_path "$NS_A" A)"
+        path_b="$(peer_path "$NS_B" B)"
+        fwd="$(relay_forwarded)"
+        moved=no
+        logged yipA "punching there" && moved=yes
+        echo "[check] path A: $path_a, path B: $path_b, relay-forwarded=${fwd:-0}, A moved its punch: $moved"
+        if [ "${fwd:-0}" -eq 0 ] && [ "$path_a" != relay ] && [ "$path_b" != relay ] \
+            && [ "$moved" = yes ]; then
+            direct=$((direct + 1))
+        else
+            echo "[info] run $profile.$i was not direct through a moved punch"
+            dump_logs
+        fi
+        teardown
+    done
 done
-echo "[result] symmetric <-> port-restricted: direct in $direct of $NAT_RUNS runs"
-if [ "$direct" -ne "$NAT_RUNS" ]; then
+echo "[result] symmetric <-> port-restricted (emulated NATs): direct in $direct of $total runs"
+if [ "$direct" -ne "$total" ]; then
     echo "[FAIL] port prediction did not give a direct path every time"
     exit 1
 fi
 echo "[PASS] port prediction gives a direct path"
 
-# ── run 3: the control, without prediction ──────────────────────────────────
-echo "[run 3] A port_restricted (nat_port_prediction=false), B symmetric_seq"
+# ── run 3: traffic from the cone side only ──────────────────────────────────
+echo "[run 3] A port_restricted, B symmetric_seq_after, ping from A only"
+setup_run port_restricted symmetric_seq_after ""
+expect_nat "$NS_A" A port_restricted
+expect_nat "$NS_B" B symmetric true
+ping_from_a || { echo "[FAIL] ping from A"; dump_logs; exit 1; }
+path_a="$(peer_path "$NS_A" A)"
+fwd="$(relay_forwarded)"
+echo "[check] path A: $path_a, relay-forwarded=${fwd:-0}"
+if [ "${fwd:-0}" -ne 0 ] || [ "$path_a" = relay ]; then
+    echo "[FAIL] one-sided traffic did not get a direct path"
+    dump_logs
+    exit 1
+fi
+echo "[PASS] one-sided traffic gets a direct path"
+teardown
+
+# ── run 4: the control, without prediction ──────────────────────────────────
+echo "[run 4] A port_restricted (nat_port_prediction=false), B symmetric_seq"
 setup_run port_restricted symmetric_seq "nat_port_prediction=false"
 expect_nat "$NS_B" B symmetric true
 ping_both || { echo "[FAIL] ping through the relay"; dump_logs; exit 1; }
@@ -395,8 +452,8 @@ fi
 echo "[PASS] without prediction the tunnel goes through the relay"
 teardown
 
-# ── run 4: an unpredictable symmetric NAT falls back to the relay ───────────
-echo "[run 4] A symmetric_random, B port_restricted"
+# ── run 5: an unpredictable symmetric NAT falls back to the relay ───────────
+echo "[run 5] A symmetric_random, B port_restricted"
 setup_run symmetric_random port_restricted ""
 expect_nat "$NS_A" A symmetric false
 expect_nat "$NS_B" B port_restricted
@@ -413,5 +470,26 @@ if ctl "$NS_A" A peers | grep -qi derp; then
     exit 1
 fi
 echo "[PASS] an unpredictable symmetric NAT uses the relay, shown as \"relay\""
+teardown
+
+# ── run 6: two symmetric NATs go to the relay at once ───────────────────────
+echo "[run 6] A symmetric_seq, B symmetric_seq"
+setup_run symmetric_seq symmetric_seq ""
+expect_nat "$NS_A" A symmetric true
+expect_nat "$NS_B" B symmetric true
+ping_both || { echo "[FAIL] ping through the relay"; dump_logs; exit 1; }
+path_a="$(peer_path "$NS_A" A)"
+echo "[check] path A: $path_a"
+if [ "$path_a" != relay ]; then
+    echo "[FAIL] expected the relay path, got $path_a"
+    dump_logs
+    exit 1
+fi
+if ! logged yipA "using the relay at once" && ! logged yipB "using the relay at once"; then
+    echo "[FAIL] neither node went to the relay at once"
+    dump_logs
+    exit 1
+fi
+echo "[PASS] two symmetric NATs use the relay at once"
 teardown
 echo "[PASS] all NAT runs"
