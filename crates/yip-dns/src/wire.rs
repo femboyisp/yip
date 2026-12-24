@@ -705,7 +705,7 @@ fn encode_rr(rr: &ResourceRecord, out: &mut Vec<u8>) {
 
 /// Encode a dotted domain name (with or without trailing `.`) into uncompressed
 /// DNS wire labels terminated by `0x00`.
-fn encode_domain_name(name: &str, out: &mut Vec<u8>) {
+pub(crate) fn encode_domain_name(name: &str, out: &mut Vec<u8>) {
     let trimmed = name.trim_end_matches('.');
     if !trimmed.is_empty() {
         for label in trimmed.split('.') {

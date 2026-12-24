@@ -13,7 +13,7 @@ use yip_dns::wire::{
 };
 
 use super::forward::{servfail_response, DnsForwarder};
-use super::{is_source_allowed, DnsSnapshot};
+use super::{is_source_allowed, DnsSnapshot, SharedServiceCatalog};
 use crate::metrics::{DnsRcodeLabel, DnsTransportLabel, DnsZoneLabel, MetricsRegistry};
 
 /// Maximum concurrent TCP client connections (Slowloris guard).
@@ -79,6 +79,7 @@ pub(crate) async fn bind_dns_sockets(listen_addr: SocketAddr) -> BoundDnsSockets
 pub(crate) async fn run_server(
     sockets: BoundDnsSockets,
     snapshot: Arc<RwLock<Arc<DnsSnapshot>>>,
+    service_catalog: SharedServiceCatalog,
     forwarder: DnsForwarder,
     metrics: Option<Arc<MetricsRegistry>>,
     mut shutdown_rx: oneshot::Receiver<()>,
@@ -115,6 +116,7 @@ pub(crate) async fn run_server(
                             src,
                             &udp_buf[..len],
                             snap,
+                            Arc::clone(&service_catalog),
                             forwarder.clone(),
                             metrics.clone(),
                         )
@@ -144,11 +146,12 @@ pub(crate) async fn run_server(
                             continue;
                         };
                         let snap_handle = Arc::clone(&snapshot);
+                        let cat_handle = Arc::clone(&service_catalog);
                         let fwd = forwarder.clone();
                         let met = metrics.clone();
                         tokio::spawn(async move {
                             let _permit = permit;
-                            handle_tcp_connection(stream, snap_handle, fwd, met).await;
+                            handle_tcp_connection(stream, snap_handle, cat_handle, fwd, met).await;
                         });
                     }
                     Err(e) => {
@@ -183,11 +186,47 @@ fn rcode_from_parse_err(err: &WireParseError) -> Option<DnsRcodeLabel> {
     }
 }
 
+fn resolve_with_optional_catalog(
+    query: &yip_dns::wire::DnsQuery,
+    snap: &DnsSnapshot,
+    service_catalog: &SharedServiceCatalog,
+) -> DnsAction {
+    let catalog_arc = service_catalog
+        .read()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .clone();
+    if let Some(ref cat_lock) = catalog_arc {
+        let guard = cat_lock
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        resolve_query(
+            query,
+            &snap.names,
+            &snap.mesh_domain,
+            snap.mesh_ipv4_cidr,
+            &snap.split,
+            !snap.fallback_upstreams.is_empty(),
+            Some(&*guard),
+        )
+    } else {
+        resolve_query(
+            query,
+            &snap.names,
+            &snap.mesh_domain,
+            snap.mesh_ipv4_cidr,
+            &snap.split,
+            !snap.fallback_upstreams.is_empty(),
+            None,
+        )
+    }
+}
+
 async fn handle_udp_packet(
     sock: Arc<UdpSocket>,
     src: SocketAddr,
     pkt: &[u8],
     snap: Arc<DnsSnapshot>,
+    service_catalog: SharedServiceCatalog,
     forwarder: DnsForwarder,
     metrics: Option<Arc<MetricsRegistry>>,
 ) {
@@ -204,15 +243,7 @@ async fn handle_udp_packet(
         }
     };
 
-    let action = resolve_query(
-        &query,
-        &snap.names,
-        &snap.mesh_domain,
-        snap.mesh_ipv4_cidr,
-        &snap.split,
-        !snap.fallback_upstreams.is_empty(),
-        None,
-    );
+    let action = resolve_with_optional_catalog(&query, &snap, &service_catalog);
 
     match action {
         DnsAction::Respond(resp) => {
@@ -277,6 +308,7 @@ async fn handle_udp_packet(
 async fn handle_tcp_connection(
     mut stream: TcpStream,
     snapshot: Arc<RwLock<Arc<DnsSnapshot>>>,
+    service_catalog: SharedServiceCatalog,
     forwarder: DnsForwarder,
     metrics: Option<Arc<MetricsRegistry>>,
 ) {
@@ -301,15 +333,7 @@ async fn handle_tcp_connection(
         let reply = match parse_query(&msg_buf) {
             Ok(query) => {
                 let snap = load_snapshot(&snapshot);
-                let action = resolve_query(
-                    &query,
-                    &snap.names,
-                    &snap.mesh_domain,
-                    snap.mesh_ipv4_cidr,
-                    &snap.split,
-                    !snap.fallback_upstreams.is_empty(),
-                    None,
-                );
+                let action = resolve_with_optional_catalog(&query, &snap, &service_catalog);
                 match action {
                     DnsAction::Respond(resp) => {
                         if let Some(ref m) = metrics {
@@ -493,6 +517,7 @@ mod tests {
             allow_cidrs: Vec::new(),
             listen_addr: "127.0.0.1:0".parse().unwrap(),
         })));
+        let no_cat: SharedServiceCatalog = Arc::new(RwLock::new(None));
 
         // 1. UDP-only `run_server` (tcp = None): kills `udp.is_none() && tcp.is_none()` -> `||`
         //    and kills `delete !` in `handle_udp_packet` (`!snap.fallback_upstreams.is_empty()`).
@@ -506,6 +531,7 @@ mod tests {
                 bound_addr: Some(udp_addr),
             },
             Arc::clone(&snap),
+            Arc::clone(&no_cat),
             DnsForwarder::new(),
             None,
             shut_rx,
@@ -538,6 +564,7 @@ mod tests {
                 bound_addr: Some(tcp_addr),
             },
             Arc::clone(&snap),
+            Arc::clone(&no_cat),
             DnsForwarder::new(),
             None,
             shut_rx2,
@@ -619,5 +646,64 @@ mod tests {
         let _ = shut_tx2.send(());
         let _ = tcp_srv.await;
         up_udp_task.abort();
+    }
+
+    #[test]
+    fn resolve_with_optional_catalog_honors_fallback_upstreams_flag() {
+        use std::net::{IpAddr, Ipv4Addr};
+        use yip_dns::mdns::PeerServiceCatalog;
+        use yip_dns::split::SplitDnsTable;
+        use yip_dns::wire::{DnsQuery, QType};
+        use yip_membership::names::NameTable;
+
+        let q = DnsQuery {
+            id: 42,
+            rd: true,
+            opcode: 0,
+            qname_raw: b"\x07example\x03com\x00".to_vec(),
+            qname_labels_lower: vec!["example".to_owned(), "com".to_owned()],
+            qtype: QType::A.to_u16(),
+            qclass: 1,
+            edns: None,
+        };
+        let snap_no_fb = DnsSnapshot {
+            names: Arc::new(NameTable::default()),
+            mesh_domain: "yip.internal".to_owned(),
+            mesh_ipv4_cidr: None,
+            split: SplitDnsTable::default(),
+            fallback_upstreams: Vec::new(),
+            own_overlay_ipv6: "fd00:1234::1".parse().unwrap(),
+            allow_cidrs: Vec::new(),
+            listen_addr: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 5353),
+        };
+        let snap_with_fb = DnsSnapshot {
+            fallback_upstreams: vec![SocketAddr::new(IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1)), 53)],
+            ..snap_no_fb.clone()
+        };
+
+        let no_cat: SharedServiceCatalog = Arc::new(RwLock::new(None));
+        let with_cat: SharedServiceCatalog = Arc::new(RwLock::new(Some(Arc::new(RwLock::new(
+            PeerServiceCatalog::new(),
+        )))));
+
+        // Without fallback upstreams: external query must NOT forward (both None & Some catalog).
+        assert!(!matches!(
+            resolve_with_optional_catalog(&q, &snap_no_fb, &no_cat),
+            DnsAction::ForwardFallback
+        ));
+        assert!(!matches!(
+            resolve_with_optional_catalog(&q, &snap_no_fb, &with_cat),
+            DnsAction::ForwardFallback
+        ));
+
+        // With fallback upstreams: external query MUST forward (both None & Some catalog).
+        assert!(matches!(
+            resolve_with_optional_catalog(&q, &snap_with_fb, &no_cat),
+            DnsAction::ForwardFallback
+        ));
+        assert!(matches!(
+            resolve_with_optional_catalog(&q, &snap_with_fb, &with_cat),
+            DnsAction::ForwardFallback
+        ));
     }
 }
