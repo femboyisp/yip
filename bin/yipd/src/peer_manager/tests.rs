@@ -7451,6 +7451,10 @@ fn a_relay_via_lost_on_a_full_worker_queue_is_announced_again() {
         .push(ShardMsg::SessionDropped([0; 32]))
         .is_ok()
     {}
+    // A relay list queued during the hold is owed; the re-announced choice
+    // comes after it.
+    pm.shard_msgs
+        .push(ShardMsg::RelayAddrs(vec![mock_server(), mock_server2()]));
     let mut t = 100;
     while pm.relay_wrap(0, vec![0xAA]).map(|d| d.dst) != Some(mock_server2()) {
         assert!(t < 30_000, "the primary is never declared down");
@@ -7484,13 +7488,17 @@ fn a_relay_via_lost_on_a_full_worker_queue_is_announced_again() {
     // The queue drains; the switch reaches the worker on a later tick
     // (well within one registration refresh).
     let mut got = None;
+    let mut list_seen = false;
     for t in (t..t + 16_000).step_by(100) {
         step(&mut pm, t);
         while let Some(m) = rx.pop() {
-            if let ShardMsg::RelayVia { peer_pk, addr } = m {
-                if peer_pk == pk {
+            match m {
+                ShardMsg::RelayAddrs(_) => list_seen = true,
+                ShardMsg::RelayVia { peer_pk, addr } if peer_pk == pk => {
+                    assert!(list_seen, "a relay choice before the list naming it");
                     got = Some(addr);
                 }
+                _ => {}
             }
         }
         if got.is_some() {

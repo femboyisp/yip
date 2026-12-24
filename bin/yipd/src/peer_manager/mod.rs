@@ -743,9 +743,6 @@ pub struct PeerManager {
     new_epochs: Vec<crate::sharding::SessionEpochMsg>,
     /// Messages for every other shard.
     shard_msgs: Vec<crate::sharding::ShardMsg>,
-    /// Peers whose `ShardMsg::CertRoutesV4` a full worker queue dropped:
-    /// their current cert routes go out again at the next tick.
-    cert_routes_v4_lost: Vec<[u8; 32]>,
     /// Time the system has spent suspended, as every epoch's key steps count
     /// it (see [`DataPlane::set_clock_offset`]); refreshed each tick from
     /// `suspend_clock`.
@@ -769,8 +766,12 @@ pub struct PeerManager {
     ctrl_pq_ignored: HashSet<[u8; 32]>,
     /// A controller peer's IPv4 routes after the directory's ownership
     /// check: on shard 0, what the workers were last given; on a worker,
-    /// shard 0's set (`ShardMsg::CtrlRoutesV4`), the only one it uses.
+    /// shard 0's set (with each forwarded delta, or `ShardMsg::CtrlRoutesV4`
+    /// when owners change), the only one it uses.
     ctrl_v4_checked: HashMap<[u8; 32], Vec<(Ipv4Addr, u8)>>,
+    /// How often the static route table was rebuilt
+    /// ([`Self::refresh_allowed_ips`]); read by tests.
+    pub(crate) route_rebuilds: u64,
     /// Shard 0, during one reload: peers the config took from the
     /// controller, told to the workers once the reload is queued.
     reload_taken_from_ctrl: Vec<[u8; 32]>,
@@ -1264,7 +1265,6 @@ impl PeerManager {
             crypto_workers: 0,
             new_epochs: Vec::new(),
             shard_msgs: Vec::new(),
-            cert_routes_v4_lost: Vec::new(),
             clock_offset_ms: 0,
             suspend_clock: yip_io::clock::suspended_ms,
             pings: Vec::new(),
@@ -1274,6 +1274,7 @@ impl PeerManager {
             ctrl_pq_ignored: HashSet::new(),
             reload_taken_from_ctrl: Vec::new(),
             ctrl_v4_checked: HashMap::new(),
+            route_rebuilds: 0,
             worker_backlog: Vec::new(),
             worker_holds: Vec::new(),
             traffic_hold: None,
@@ -1381,6 +1382,7 @@ impl PeerManager {
     /// Rebuilds the route tables' explicit entries: static config first, then
     /// the controller's routes for its own peers.
     fn refresh_allowed_ips(&mut self) {
+        self.route_rebuilds += 1;
         let mut v4 = self.static_allowed_v4.clone();
         let mut withheld = HashSet::new();
         for pk in self.ctrl_routes_v4.keys() {
@@ -1396,12 +1398,20 @@ impl PeerManager {
             v4.insert(*pk, usable);
         }
         self.route_table_v4.set_ctrl_withheld(withheld);
+        self.route_table_v4.set_ctrl_static(
+            self.ctrl_routes_v4
+                .keys()
+                .filter(|pk| !self.static_allowed_v4.contains_key(*pk))
+                .copied()
+                .collect(),
+        );
         let mut v6 = self.static_allowed_v6.clone();
         for (pk, routes) in &self.ctrl_routes_v6 {
             v6.entry(*pk).or_insert_with(|| routes.clone());
         }
         self.route_table_v4.set_static_routes(v4);
         self.route_table_v6.set_static_routes(v6);
+        self.refresh_ctrl_yield();
     }
 
     /// Set the local mesh IPv4 address/prefix for `yipctl status` reporting.
@@ -1695,35 +1705,6 @@ impl PeerManager {
         if let Some(idx) = self.index_of_pubkey(peer_pk) {
             self.peers[idx].relay_track.via = None;
             self.rerun_relay_pass();
-        }
-    }
-
-    /// Shard 0: a worker queue dropped the `ShardMsg::CertRoutesV4` for
-    /// `peer_pk`. Its cert routes go out again from the next
-    /// [`tick`](Self::tick) (the rate a lost `RelayVia` is announced again
-    /// at, not every loop pass while a queue stays full), built then from
-    /// shard 0's table, so they are never older than anything sent since (a
-    /// session epoch carries routes too). Re-running the reconcile would
-    /// not do: shard 0's own table already holds the trimmed set, so it
-    /// finds nothing to withdraw.
-    pub fn cert_routes_v4_lost(&mut self, peer_pk: [u8; 32]) {
-        if !self.cert_routes_v4_lost.contains(&peer_pk) {
-            self.cert_routes_v4_lost.push(peer_pk);
-        }
-    }
-
-    /// Queue the cert routes of every peer in `cert_routes_v4_lost` again,
-    /// as shard 0's table holds them now.
-    fn requeue_lost_cert_routes_v4(&mut self) {
-        for peer_pk in std::mem::take(&mut self.cert_routes_v4_lost) {
-            let routes = self.route_table_v4.cert_routes_for(&peer_pk);
-            let withheld = self.route_table_v4.cert_withheld(&peer_pk);
-            self.shard_msgs
-                .push(crate::sharding::ShardMsg::CertRoutesV4 {
-                    peer_pk,
-                    routes,
-                    withheld,
-                });
         }
     }
 
@@ -3614,7 +3595,7 @@ impl PeerManager {
         if let Some(list) = &vetted.relays {
             self.set_relay_list(list, self.last_tick_ms);
         }
-        if self.shard_id == 0 {
+        if self.num_shards > 1 && self.shard_id == 0 {
             // Worker shards hold no CA keys: they get the vetted delta. Who
             // the controller drops, and whether each is released or
             // removed, shard 0 decided: `CtrlPeerReleased` and `PeerRemoval`
@@ -3630,18 +3611,24 @@ impl PeerManager {
                 crate::config::hex_to_32(&p.public_key)
                     .is_ok_and(|pk| self.ctrl_peers.contains(&pk))
             });
-            let upserted: Vec<[u8; 32]> = fwd
-                .upsert_peers
-                .iter()
-                .filter_map(|p| crate::config::hex_to_32(&p.public_key).ok())
-                .collect();
-            self.shard_msgs
-                .push(crate::sharding::ShardMsg::NetmapDelta(Box::new(fwd)));
-            // Then the IPv4 routes each may use: a mesh IPv4's `/32` only
-            // for its owner (workers hold no directory).
-            for pk in upserted {
-                self.send_ctrl_v4(pk);
+            // With the IPv4 routes each may use (a mesh IPv4's `/32` only
+            // for its owner; workers hold no directory), so a worker
+            // applies the delta and its checks as one.
+            let mut checked_v4 = Vec::new();
+            for p in &fwd.upsert_peers {
+                if let Ok(pk) = crate::config::hex_to_32(&p.public_key) {
+                    let routes = self.ctrl_v4_usable(&pk);
+                    self.ctrl_v4_checked.insert(pk, routes.clone());
+                    checked_v4.push((pk, routes));
+                }
             }
+            self.shard_msgs
+                .push(crate::sharding::ShardMsg::NetmapDelta(Box::new(
+                    crate::sharding::ShardDelta {
+                        delta: fwd,
+                        checked_v4,
+                    },
+                )));
         }
         vetted
     }
@@ -3916,6 +3903,21 @@ impl PeerManager {
     /// Applies a delta [`Self::vet_netmap_delta`] already vetted. Worker shards
     /// call this with what shard 0 forwards.
     pub fn apply_vetted_netmap_delta(&mut self, delta: &yip_proto::ctrl::NetmapDelta) {
+        self.apply_vetted_netmap_delta_checked(delta, &[]);
+    }
+
+    /// Worker shard: apply the delta shard 0 forwarded, with the IPv4
+    /// routes shard 0 checked for each peer in it, and rebuild the route
+    /// table once.
+    pub fn apply_shard_delta(&mut self, d: &crate::sharding::ShardDelta) {
+        self.apply_vetted_netmap_delta_checked(&d.delta, &d.checked_v4);
+    }
+
+    fn apply_vetted_netmap_delta_checked(
+        &mut self,
+        delta: &yip_proto::ctrl::NetmapDelta,
+        checked_v4: &[crate::sharding::CheckedV4],
+    ) {
         if delta.keepalive {
             return;
         }
@@ -4025,7 +4027,7 @@ impl PeerManager {
             } else {
                 self.ctrl_routes_v4.insert(pk, v4);
             }
-            // Until shard 0 checks the new set (a worker), or sends it.
+            // Until the check that comes with it (a worker), or is sent.
             self.ctrl_v4_checked.remove(&pk);
             let v6: Vec<(Ipv6Addr, u8)> = peer
                 .routes_v6
@@ -4062,6 +4064,11 @@ impl PeerManager {
                 }
             } else {
                 self.ctrl_cert_names.remove(&pk);
+            }
+        }
+        for (pk, routes) in checked_v4 {
+            if self.ctrl_peers.contains(pk) {
+                self.ctrl_v4_checked.insert(*pk, routes.clone());
             }
         }
 
@@ -4196,9 +4203,6 @@ impl PeerManager {
         }
     }
 
-    /// `pk` became the operator's or the config file's: drop the
-    /// controller's hold on it (routes, membership of `ctrl_peers`) and keep
-    /// what the operator or config sets. Returns whether it held it.
     /// The IPv4 routes controller peer `pk` may use: its listed ones less
     /// any mesh IPv4 the directory gives to another member
     /// ([`Self::owned_v4_routes`]). A worker, which holds no directory,
@@ -4255,6 +4259,9 @@ impl PeerManager {
         self.refresh_allowed_ips();
     }
 
+    /// `pk` became the operator's or the config file's: drop the
+    /// controller's hold on it (routes, membership of `ctrl_peers`) and keep
+    /// what the operator or config sets. Returns whether it held it.
     fn disown_ctrl_peer(&mut self, pk: &[u8; 32]) -> bool {
         self.drop_ctrl_names(pk);
         self.ctrl_v4_checked.remove(pk);
@@ -5069,7 +5076,9 @@ impl PeerManager {
         let was_static = self.peers[idx].is_static;
         if held_by_ctrl {
             // Rebuilt without its controller routes before step 2 drops
-            // the rest of its routes.
+            // the rest of its routes. Other peers need no rebuild here: the
+            // owners a controller route yields to do not depend on static
+            // routes.
             self.refresh_allowed_ips();
         }
 
@@ -6179,7 +6188,6 @@ impl PeerManager {
 
     pub fn tick(&mut self, now_ms: u64) -> Option<&[EgressDatagram]> {
         let _ = self.fresh_clock_offset();
-        self.requeue_lost_cert_routes_v4();
         let _ = self.tick_dispatch(now_ms);
         if self.obf_key.is_some() {
             let mut tick_egress = std::mem::take(&mut self.tick_egress);

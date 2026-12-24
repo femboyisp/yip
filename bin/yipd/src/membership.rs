@@ -935,6 +935,23 @@ impl Membership {
         }
     }
 
+    /// Every mesh IPv4 in the directory, with the member it belongs to
+    /// (`None`: contested, two certificates tie and nobody owns it).
+    pub fn v4_owners(&self) -> Vec<(std::net::Ipv4Addr, Option<[u8; 32]>)> {
+        let mut out: Vec<(std::net::Ipv4Addr, Option<[u8; 32]>)> = self
+            .by_v4
+            .iter()
+            .filter(|(addr, _)| !self.v4_contested.contains(*addr))
+            .filter_map(|(addr, nid)| {
+                self.directory
+                    .get(nid)
+                    .map(|rec| (*addr, Some(rec.cert.member_pubkey)))
+            })
+            .collect();
+        out.extend(self.v4_contested.iter().map(|addr| (*addr, None)));
+        out
+    }
+
     /// Whether `cert` is past its `not_after` (and the clock skew) at the
     /// latest wall clock this directory was given.
     fn expired(&self, cert: &Cert) -> bool {

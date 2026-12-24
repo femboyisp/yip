@@ -37,6 +37,22 @@ pub(super) struct RouteTableV4 {
     /// Bumped whenever [`Self::lookup`] or [`Self::routes_for`] may have
     /// changed.
     generation: u64,
+    /// Each peer's cert routes as offered, before the ownership check:
+    /// what [`PeerManager::reconcile_v4_owners`] checks again when owners
+    /// change.
+    offered_cert: HashMap<[u8; 32], Vec<(Ipv4Addr, u8)>>,
+    /// The peers whose static routes are the controller's, not the
+    /// operator's: a longer cert route (a mesh IPv4's owner) beats them.
+    ctrl_static: std::collections::HashSet<[u8; 32]>,
+    /// Every mesh IPv4 the directory gives a member other than this node,
+    /// with that member (`None`: contested, two certificates tie). Where
+    /// the longest static match is a controller route, such an address
+    /// goes only to its owner's own route, or nowhere (contested, or the
+    /// owner has no session yet). Kept whether or not a controller route
+    /// covers it, so it changes only with the owners, not with routes.
+    /// Shard 0 computes it; workers take shard 0's.
+    ctrl_yield: crate::sharding::V4Owners,
+    ctrl_yield_map: HashMap<Ipv4Addr, Option<[u8; 32]>>,
 }
 
 impl RouteTableV4 {
@@ -86,6 +102,39 @@ impl RouteTableV4 {
         self.generation = self.generation.wrapping_add(1);
         self.static_routes = map;
         self.compiled_static = Self::compile_map(&self.static_routes);
+    }
+
+    /// Which peers' static routes come from the controller.
+    pub(super) fn set_ctrl_static(&mut self, peers: std::collections::HashSet<[u8; 32]>) {
+        // [`Self::lookup`] depends on it, and so do the names' IPv4 (#596).
+        if self.ctrl_static != peers {
+            self.generation = self.generation.wrapping_add(1);
+            self.ctrl_static = peers;
+        }
+    }
+
+    pub(super) fn set_ctrl_yield(&mut self, owners: crate::sharding::V4Owners) {
+        let map: HashMap<Ipv4Addr, Option<[u8; 32]>> = owners.iter().copied().collect();
+        // As for `set_ctrl_static`: a changed yield changes [`Self::lookup`].
+        if map != self.ctrl_yield_map {
+            self.generation = self.generation.wrapping_add(1);
+        }
+        self.ctrl_yield_map = map;
+        self.ctrl_yield = owners;
+    }
+
+    pub(super) fn ctrl_yield(&self) -> &crate::sharding::V4Owners {
+        &self.ctrl_yield
+    }
+
+    /// `pubkey`'s cert routes as offered, before the ownership check.
+    pub(super) fn offered_cert_routes(&self, pubkey: &[u8; 32]) -> Vec<(Ipv4Addr, u8)> {
+        self.offered_cert.get(pubkey).cloned().unwrap_or_default()
+    }
+
+    /// The peers the ownership check withheld a mesh IPv4 from.
+    pub(super) fn cert_withheld_peers(&self) -> Vec<[u8; 32]> {
+        self.withheld_cert.iter().copied().collect()
     }
 
     /// Install all of `cert`'s IPv4 claims, unfiltered: tests only. Daemon
@@ -175,21 +224,49 @@ impl RouteTableV4 {
         }
         self.withheld_cert.remove(pubkey);
         self.withheld_ctrl.remove(pubkey);
+        self.offered_cert.remove(pubkey);
     }
 
     pub(super) fn lookup(&self, dst: Ipv4Addr) -> Option<[u8; 32]> {
         let dst_u32 = u32::from(dst);
+        let cert = || {
+            self.compiled_cert
+                .iter()
+                .find(|e| (dst_u32 & e.mask) == e.net)
+        };
         if let Some(entry) = self
             .compiled_static
             .iter()
             .find(|e| (dst_u32 & e.mask) == e.net)
         {
+            // The longest static match wins, unless it is the controller's:
+            // then another member's mesh IPv4 goes only to that member's
+            // own route, or nowhere (contested, or no session yet: the
+            // packet waits for, or makes shard 0 dial, the owner), and
+            // otherwise a longer cert route wins. The cert routes are
+            // scanned only then.
+            if self.ctrl_static.contains(&entry.pubkey) {
+                match self.ctrl_yield_map.get(&dst) {
+                    // The controller route's own peer's address: no
+                    // third member's longer cert route takes it.
+                    Some(Some(owner)) if *owner == entry.pubkey => return Some(entry.pubkey),
+                    Some(Some(owner)) => {
+                        return self
+                            .compiled_cert
+                            .iter()
+                            .find(|c| c.pubkey == *owner && (dst_u32 & c.mask) == c.net)
+                            .map(|c| c.pubkey);
+                    }
+                    Some(None) => return None,
+                    None => {}
+                }
+                if let Some(c) = cert().filter(|c| c.prefix > entry.prefix) {
+                    return Some(c.pubkey);
+                }
+            }
             return Some(entry.pubkey);
         }
-        self.compiled_cert
-            .iter()
-            .find(|e| (dst_u32 & e.mask) == e.net)
-            .map(|e| e.pubkey)
+        cert().map(|e| e.pubkey)
     }
 
     /// An index that answers [`Self::lookup`] without a scan, for looking
@@ -364,6 +441,9 @@ impl PeerManager {
         routes: Vec<(Ipv4Addr, u8)>,
     ) {
         let offered = routes.len();
+        self.route_table_v4
+            .offered_cert
+            .insert(pubkey, routes.clone());
         let routes = self.owned_v4_routes(&pubkey, routes);
         self.route_table_v4
             .set_cert_withheld(pubkey, routes.len() < offered);
@@ -382,6 +462,47 @@ impl PeerManager {
     ) {
         self.route_table_v4.set_cert_withheld(pubkey, withheld);
         self.route_table_v4.set_cert_routes(pubkey, routes);
+    }
+
+    /// Shard 0: recompute [`RouteTableV4::ctrl_yield`] (every mesh IPv4
+    /// the directory gives another member, or that is contested) while any
+    /// controller IPv4 route exists, and send the workers the result when
+    /// it changed. No peer is added here: a member is admitted and dialled
+    /// only once traffic is sent to it (the directory lookup in `on_tun`).
+    /// A member whose certificate expires leaves the directory, so its
+    /// address follows the controller route again.
+    pub(super) fn refresh_ctrl_yield(&mut self) {
+        if self.shard_id != 0 {
+            return;
+        }
+        let Some(m) = self.membership.as_ref() else {
+            return;
+        };
+        let mut owners: Vec<(Ipv4Addr, Option<[u8; 32]>)> = Vec::new();
+        if !self.ctrl_routes_v4.is_empty() {
+            owners.extend(
+                m.v4_owners()
+                    .into_iter()
+                    .filter(|(_, o)| *o != Some(self.local_pub)),
+            );
+            owners.sort_unstable();
+        }
+        if owners == **self.route_table_v4.ctrl_yield() {
+            return;
+        }
+        let owners = std::sync::Arc::new(owners);
+        if self.num_shards > 1 {
+            self.shard_msgs
+                .push(ShardMsg::CtrlYieldV4(std::sync::Arc::clone(&owners)));
+        }
+        self.route_table_v4.set_ctrl_yield(owners);
+    }
+
+    /// Worker shard: shard 0's [`RouteTableV4::ctrl_yield`]
+    /// ([`ShardMsg::CtrlYieldV4`]).
+    pub(crate) fn set_shard_ctrl_yield(&mut self, owners: &crate::sharding::V4Owners) {
+        self.route_table_v4
+            .set_ctrl_yield(std::sync::Arc::clone(owners));
     }
 
     /// Bring the installed mesh-IPv4 routes in line with the directory
@@ -406,6 +527,29 @@ impl PeerManager {
                 updates.push((pk, routes, true));
             }
         }
+        // A peer the check withheld an address from gets back whichever of
+        // its offered addresses are free again (with or without a record of
+        // its own in the directory), and stays withheld while any is not.
+        // Only a peer with a session and a valid certificate: its offered
+        // routes are what that certificate claimed. This replaces what the
+        // loop above computed for it.
+        let now_s = now_secs();
+        for pk in self.route_table_v4.cert_withheld_peers() {
+            let live = self.index_of_pubkey(&pk).is_some_and(|i| {
+                let p = &self.peers[i];
+                matches!(p.state, PeerSessionState::Established(_))
+                    && m.member_or_admitted_cert_valid(&pk, p.admitted_cert_not_after, now_s)
+            });
+            if !live {
+                continue;
+            }
+            let mut routes = self.route_table_v4.offered_cert_routes(&pk);
+            let offered = routes.len();
+            routes.retain(|(ip, len)| *len != 32 || m.may_route_v4(ip, &pk));
+            let withheld = routes.len() < offered;
+            updates.retain(|(u, ..)| *u != pk);
+            updates.push((pk, routes, withheld));
+        }
         for peer in &self.peers {
             if !matches!(peer.state, PeerSessionState::Established(_)) {
                 continue;
@@ -416,14 +560,23 @@ impl PeerManager {
             if m.v4_claim(&v4) != crate::membership::V4Claim::Owner(peer.pubkey) {
                 continue;
             }
-            let mut routes = match updates.iter().position(|(pk, ..)| *pk == peer.pubkey) {
-                Some(i) => updates.swap_remove(i).1,
-                None => self.route_table_v4.cert_routes_for(&peer.pubkey),
-            };
+            // Its `/32` back, and still marked if another of its addresses
+            // stays withheld.
+            let (mut routes, withheld) =
+                match updates.iter().position(|(pk, ..)| *pk == peer.pubkey) {
+                    Some(i) => {
+                        let (_, routes, withheld) = updates.swap_remove(i);
+                        (routes, withheld)
+                    }
+                    None => (
+                        self.route_table_v4.cert_routes_for(&peer.pubkey),
+                        self.route_table_v4.cert_withheld(&peer.pubkey),
+                    ),
+                };
             if !routes.contains(&(v4, 32)) {
                 routes.insert(0, (v4, 32));
             }
-            updates.push((peer.pubkey, routes, false));
+            updates.push((peer.pubkey, routes, withheld));
         }
         for (pk, routes, withheld) in updates {
             // An owner whose routes already hold its `/32` is re-pushed on
@@ -1093,6 +1246,29 @@ impl PeerManager {
 mod tests {
     use super::*;
     use crate::peer_manager::testutil::*;
+
+    /// The names' IPv4 follow `lookup` (#596), so whatever changes it bumps
+    /// the generation: the controller's static peers and the yield (#597)
+    /// too, and setting the same again does not.
+    #[test]
+    fn what_changes_lookup_bumps_the_generation() {
+        let mut t = RouteTableV4::default();
+        let g = t.generation();
+        t.set_ctrl_static([[1; 32]].into_iter().collect());
+        assert_ne!(t.generation(), g);
+        let g = t.generation();
+        t.set_ctrl_static([[1; 32]].into_iter().collect());
+        assert_eq!(t.generation(), g);
+        let owners: crate::sharding::V4Owners =
+            std::sync::Arc::new(vec![(Ipv4Addr::new(10, 0, 0, 7), Some([2; 32]))]);
+        t.set_ctrl_yield(std::sync::Arc::clone(&owners));
+        assert_ne!(t.generation(), g);
+        let g = t.generation();
+        t.set_ctrl_yield(std::sync::Arc::new(owners.to_vec()));
+        assert_eq!(t.generation(), g);
+        t.set_ctrl_yield(std::sync::Arc::new(Vec::new()));
+        assert_ne!(t.generation(), g);
+    }
 
     /// The index says what `lookup` says: ties, a static `/32` over a
     /// certificate's, a wider static route over a certificate's `/32`, and
