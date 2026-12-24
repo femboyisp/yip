@@ -31,6 +31,40 @@ log() { echo -e "\033[1;34m[setup-contenders]\033[0m $*"; }
 warn() { echo -e "\033[1;33m[setup-contenders:WARN]\033[0m $*"; }
 err() { echo -e "\033[1;31m[setup-contenders:ERROR]\033[0m $*" >&2; exit 1; }
 
+# pkg_install <tool> <package>...: install with the system package manager,
+# retrying a brief mirror failure (3 attempts, 10 s apart). The output is
+# kept and printed if <tool> is still missing afterwards, so a later
+# "binary missing" has a reason next to it.
+pkg_install() {
+    local tool=$1 out attempt
+    shift
+    out="$(mktemp /tmp/pkg-install.XXXXXX)"
+    for attempt in 1 2 3; do
+        if command -v apt-get >/dev/null 2>&1; then
+            DEBIAN_FRONTEND=noninteractive apt-get update -qq >>"$out" 2>&1 &&
+                DEBIAN_FRONTEND=noninteractive apt-get install -y -qq "$@" >>"$out" 2>&1 && break
+        elif command -v xbps-install >/dev/null 2>&1; then
+            xbps-install -Sy "$@" >>"$out" 2>&1 && break
+        elif command -v dnf >/dev/null 2>&1; then
+            dnf install -y -q "$@" >>"$out" 2>&1 && break
+        elif command -v pacman >/dev/null 2>&1; then
+            pacman -Sy --noconfirm "$@" >>"$out" 2>&1 && break
+        else
+            echo "no supported package manager" >>"$out"
+            break
+        fi
+        if [ "$attempt" -lt 3 ]; then
+            warn "installing $* failed (attempt $attempt of 3); retrying in 10 s"
+            sleep 10
+        fi
+    done
+    if ! command -v "$tool" >/dev/null 2>&1; then
+        warn "$tool is still missing after installing $*; package manager output:"
+        sed 's/^/    /' "$out"
+    fi
+    rm -f "$out"
+}
+
 check_status() {
     log "Checking contender tool availability:"
     printf "  %-12s : " "WireGuard"
@@ -105,7 +139,7 @@ setup_zerotier() {
         release="$(lsb_release -cs 2>/dev/null || echo 'noble')"
         curl -fsSL 'https://raw.githubusercontent.com/zerotier/ZeroTierOne/master/doc/contact%40zerotier.com.gpg' | gpg --dearmor -o /usr/share/keyrings/zerotierone-archive-keyring.gpg 2>/dev/null || true
         echo "deb [signed-by=/usr/share/keyrings/zerotierone-archive-keyring.gpg] http://download.zerotier.com/debian/$release $release main" > /etc/apt/sources.list.d/zerotier.list 2>/dev/null || true
-        apt-get update && apt-get install -y zerotier-one || warn "apt-get install zerotier-one failed"
+        pkg_install zerotier-one zerotier-one
     fi
     if ! command -v zerotier-one >/dev/null 2>&1 && command -v curl >/dev/null 2>&1 && command -v ar >/dev/null 2>&1; then
         log "Extracting prebuilt ZeroTier binary from debian pool..."
@@ -139,7 +173,7 @@ setup_n2n() {
     fi
     if [ "$need_install" = true ]; then
         if command -v apt-get >/dev/null 2>&1; then
-            apt-get update && apt-get install -y n2n autoconf automake libtool build-essential libssl-dev || true
+            pkg_install autoconf n2n autoconf automake libtool build-essential libssl-dev
         fi
         local cur_ver=""
         if command -v edge >/dev/null 2>&1; then
@@ -399,15 +433,7 @@ setup_netmaker() {
     fi
     if ! command -v mosquitto >/dev/null 2>&1; then
         log "Installing mosquitto MQTT broker..."
-        if command -v apt-get >/dev/null 2>&1; then
-            DEBIAN_FRONTEND=noninteractive apt-get update -qq && apt-get install -y -qq mosquitto >/dev/null 2>&1 || true
-        elif command -v xbps-install >/dev/null 2>&1; then
-            xbps-install -Sy mosquitto >/dev/null 2>&1 || true
-        elif command -v dnf >/dev/null 2>&1; then
-            dnf install -y -q mosquitto >/dev/null 2>&1 || true
-        elif command -v pacman >/dev/null 2>&1; then
-            pacman -Sy --noconfirm mosquitto >/dev/null 2>&1 || true
-        fi
+        pkg_install mosquitto mosquitto
     fi
     log "Netmaker setup step complete."
 }
