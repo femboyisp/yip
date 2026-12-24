@@ -6051,6 +6051,8 @@ impl PeerManager {
                 };
                 self.peers[i].state = new_state;
             }
+            // Shard 0 moves this shard's IPv4 routes by message.
+            self.refresh_names();
             self.tick_egress.append(&mut self.pending_control_egress);
             return if self.tick_egress.is_empty() {
                 None

@@ -372,3 +372,40 @@ fn a_reload_with_publish_hostname_off_withdraws_the_name() {
     deliver(&mut a, &mut m, dgs);
     assert_eq!(entry(&m.pm, &own).name, fallback);
 }
+
+/// A worker shard has no directory: its names follow the routes shard 0
+/// sends it, by its next tick.
+#[test]
+fn a_workers_names_follow_the_routes_shard_0_sends() {
+    let (_, m, mut worker) = shard0_and_worker(100);
+    let pk = m.kp.public;
+    let _ = worker.tick(20);
+    assert_eq!(entry(&worker, &pk).ipv4, Some(CLAIMED_V4));
+    worker.set_shard_cert_routes(pk, Vec::new(), true);
+    let _ = worker.tick(30);
+    assert_eq!(entry(&worker, &pk).ipv4, None);
+}
+
+/// A controller that names one peer with another's key does not redirect
+/// what the operator does to that key.
+#[test]
+fn a_controller_name_does_not_stand_in_for_a_key() {
+    let (mut a, x, y) = (one(145), one(146), one(147));
+    let y_hex = crate::config::hex_encode(&y.kp.public);
+    let mut named = ctrl_listing(&x);
+    named.name = Some(y_hex.clone());
+    let mut other = ctrl_listing(&y);
+    other.name = None;
+    ctrl_send(&mut a, ctrl_delta(false, vec![named, other], vec![]));
+    assert_eq!(
+        a.pm.find_peer_index_by_id(&y_hex),
+        a.pm.index_of_pubkey(&y.kp.public)
+    );
+    let out = cmd(
+        &mut a,
+        yip_proto::control::ControlCmd::RemovePeer { public_key: y_hex },
+    );
+    assert!(out.contains("peer removed"), "{out}");
+    assert!(a.pm.index_of_pubkey(&x.kp.public).is_some());
+    assert!(a.pm.index_of_pubkey(&y.kp.public).is_none());
+}
