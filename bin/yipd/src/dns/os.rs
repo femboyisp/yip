@@ -78,6 +78,10 @@ const DNS_PORT: u16 = 53;
 const MIN_BACKOFF: Duration = Duration::from_secs(60);
 const MAX_BACKOFF: Duration = Duration::from_secs(300);
 
+/// How long a [`Rejected`] is believed. Another program may have written at
+/// the same moment, and then the next attempt works.
+const REJECTED_FOR: Duration = Duration::from_secs(3600);
+
 /// Most warnings remembered to not repeat them.
 const MAX_SAID: usize = 32;
 
@@ -699,6 +703,14 @@ pub fn recover_at_start() {
     OsDnsManager::new().recover();
 }
 
+/// `openresolv`'s configuration, and the entry, with which it did not make the
+/// stub the first server.
+struct Rejected {
+    conf: String,
+    snippet: String,
+    until: Instant,
+}
+
 /// Manages host OS DNS integration across `systemd-resolved`, `openresolv`,
 /// and raw `/etc/resolv.conf`.
 pub struct OsDnsManager {
@@ -727,9 +739,7 @@ pub struct OsDnsManager {
     /// The last pause, and its end.
     backoff: Duration,
     retry_at: Option<Instant>,
-    /// `openresolv`'s configuration, and the entry, with which it did not make
-    /// the stub the first server. It won't the next time either.
-    rejected: Option<(String, String)>,
+    rejected: Option<Rejected>,
     /// Set once shutdown has begun: nothing is applied any more.
     stop: Arc<AtomicBool>,
     /// Set by [`Self::shutdown`]: the commands from here on are the last.
@@ -1658,16 +1668,23 @@ impl OsDnsManager {
             .ops
             .read_to_string(&self.resolvconf_conf_path)
             .unwrap_or_default();
-        let inputs = Some((conf, snippet.clone()));
-        if self.rejected == inputs {
+        let known = self
+            .rejected
+            .as_ref()
+            .is_some_and(|r| r.conf == conf && r.snippet == snippet && Instant::now() < r.until);
+        if known {
             // Trying again would only rewrite resolv.conf twice more.
             return Err(not_first);
         }
         self.record(OsDnsBackend::Resolvconf, cfg, Vec::new())?;
-        self.register_resolvconf(&iface, snippet)?;
+        self.register_resolvconf(&iface, snippet.clone())?;
         // Its configuration can put servers first, or keep it from writing.
         if self.openresolv_servers()?.first() != Some(&cfg.listen.ip()) {
-            self.rejected = inputs;
+            self.rejected = Some(Rejected {
+                conf,
+                snippet,
+                until: Instant::now() + REJECTED_FOR,
+            });
             return Err(not_first);
         }
         Ok(upstreams)
@@ -2979,23 +2996,33 @@ mod tests {
             assert!(mgr.last_notice.as_ref().unwrap().contains("first server"));
             assert_eq!(changes(&host), (1, 1));
         }
+        // Once more after an hour, and then not for another hour.
+        let left = mgr.rejected.as_ref().unwrap().until - Instant::now();
+        assert!(left > REJECTED_FOR - Duration::from_secs(60) && left <= REJECTED_FOR);
+        mgr.rejected.as_mut().unwrap().until = Instant::now();
+        for _ in 0..3 {
+            mgr.retry_at = None;
+            assert!(!mgr.retry().active);
+            assert_eq!(changes(&host), (2, 2));
+        }
         host.with(|h| {
             h.files.insert(
                 DEFAULT_RESOLVCONF_CONF_PATH.into(),
                 "prepend_nameservers=192.0.2.8\n".to_owned(),
             )
         });
+        mgr.retry_at = None;
         assert!(!mgr.retry().active);
-        assert_eq!(changes(&host), (2, 2));
+        assert_eq!(changes(&host), (3, 3));
         // Asked for: at once, whatever was found before, with the same
         // settings as with others.
         assert!(mgr.backing_off());
         assert!(!mgr.reconcile(DnsMode::Resolvconf, cfg()).active);
-        assert_eq!(changes(&host), (3, 3));
+        assert_eq!(changes(&host), (4, 4));
         let mut other = cfg();
         other.mesh_domain = "other.internal".to_owned();
         assert!(!mgr.reconcile(DnsMode::Resolvconf, other).active);
-        assert_eq!(changes(&host), (4, 4));
+        assert_eq!(changes(&host), (5, 5));
         assert_eq!(mgr.backoff, MIN_BACKOFF);
         host.with(|h| h.files.remove(Path::new(DEFAULT_RESOLVCONF_CONF_PATH)));
         mgr.retry_at = Some(Instant::now());

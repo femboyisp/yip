@@ -120,10 +120,34 @@ pub(crate) async fn bind_dns_sockets(listen_addr: SocketAddr) -> BoundDnsSockets
 static UDP_LOG: LogLimiter = LogLimiter::new();
 static TCP_LOG: LogLimiter = LogLimiter::new();
 
-/// How long to wait after a failed receive: not at all when the kernel only
-/// reported an earlier send's error, else [`ERROR_DELAY`], as it may fail again.
-fn recv_delay(errors: &mut RecvErrors, e: &std::io::Error) -> Option<Duration> {
-    (!errors.soft(e)).then_some(ERROR_DELAY)
+/// Most failed receives in a row without a pause.
+const MAX_FAILED_RECVS: u32 = 100;
+
+/// Decides how long to wait after a failed receive.
+///
+/// The limit is here and not in [`RecvErrors`]: the tunnel ends its loop at an
+/// error that isn't soft, and a peer that is down can refuse any number of
+/// sends in a row.
+#[derive(Default)]
+struct RecvPause {
+    errors: RecvErrors,
+    failed: u32,
+}
+
+impl RecvPause {
+    /// Not at all when the kernel only reported an earlier send's error, else
+    /// [`ERROR_DELAY`], as it may fail again. Also after [`MAX_FAILED_RECVS`]
+    /// in a row, so that no error can keep the CPU busy.
+    fn after(&mut self, e: &std::io::Error) -> Option<Duration> {
+        self.failed = self.failed.saturating_add(1);
+        let soft = self.errors.soft(e) && self.failed < MAX_FAILED_RECVS;
+        (!soft).then_some(ERROR_DELAY)
+    }
+
+    fn received(&mut self) {
+        self.failed = 0;
+        self.errors.received();
+    }
 }
 
 /// Run the UDP + TCP DNS stub server loop until `shutdown_rx` fires.
@@ -148,7 +172,7 @@ pub(crate) async fn run_server(
     let tcp_sem = Arc::new(Semaphore::new(MAX_CONCURRENT_TCP_CONNS));
     let mut udp_buf = vec![0u8; MAX_DNS_TCP_MSG];
     let mut sources = SourceGuard::new(bound_addr.map(|a| a.ip()));
-    let mut recv_errors = RecvErrors::new();
+    let mut recv_pause = RecvPause::default();
 
     loop {
         tokio::select! {
@@ -163,7 +187,7 @@ pub(crate) async fn run_server(
             } => {
                 match res {
                     Ok((len, src)) => {
-                        recv_errors.received();
+                        recv_pause.received();
                         let Some(sock) = udp.as_ref() else { continue };
                         let snap = load_snapshot(&snapshot);
                         if !sources.allow(src.ip(), &snap) {
@@ -182,7 +206,7 @@ pub(crate) async fn run_server(
                     }
                     Err(e) => {
                         UDP_LOG.log("DNS UDP receive", &e);
-                        if let Some(delay) = recv_delay(&mut recv_errors, &e) {
+                        if let Some(delay) = recv_pause.after(&e) {
                             tokio::time::sleep(delay).await;
                         }
                     }
@@ -783,10 +807,25 @@ mod tests {
 
     #[test]
     fn only_a_lasting_receive_error_delays_the_stub() {
-        let mut errors = RecvErrors::new();
-        let mut delay = |errno| recv_delay(&mut errors, &std::io::Error::from_raw_os_error(errno));
+        let mut pause = RecvPause::default();
+        let mut delay = |errno| pause.after(&std::io::Error::from_raw_os_error(errno));
         assert_eq!(delay(libc::ECONNREFUSED), None);
         assert_eq!(delay(libc::EINVAL), Some(ERROR_DELAY));
+    }
+
+    #[test]
+    fn receive_errors_without_end_delay_the_stub() {
+        let refused = std::io::Error::from_raw_os_error(libc::ECONNREFUSED);
+        let mut pause = RecvPause::default();
+        for _ in 0..2 {
+            let free = (0..1_000)
+                .take_while(|_| pause.after(&refused).is_none())
+                .count();
+            assert_eq!(free, 99);
+            // It stays that way until a receive works.
+            assert_eq!(pause.after(&refused), Some(ERROR_DELAY));
+            pause.received();
+        }
     }
 
     #[test]
