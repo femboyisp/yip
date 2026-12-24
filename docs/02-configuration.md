@@ -61,7 +61,7 @@ A baseline commented configuration file is maintained at [`example.config`](../e
 [node]          -> local_private, local_public, kem, listen, control_socket
 [interface]     -> device, device_kind, mtu, shards
 [transport]     -> transport, tls_sni
-[fec]           -> fec, fec_redundancy, fec_data_shards, fec_parity_shards
+[fec]           -> fec, fec_redundancy
 [obfuscation]   -> obf_psk, traffic_defense, defense_buckets, defense_cover_*
 [rendezvous]    -> rendezvous, ca_public, cert, roots, member_sign_private, network_id
 [peer]          -> public_key, endpoint (repeatable blocks)
@@ -618,16 +618,10 @@ Parameters governing userspace Galois Field $GF(2^8)$ Cauchy Reed-Solomon erasur
 > yip doesn't just blast redundant packets blindly. Its Cauchy Reed-Solomon engine continuously gauges link turbulence: on clean links it sends no parity at all for bulk traffic, and when packets start disappearing into the void it repairs them by retransmission, adding parity up front where a repair would take too long.
 
 > [!NOTE]
-> The Cauchy Reed-Solomon FEC engine (`crates/yip-transport/src/fec.rs`) is built into the `yip` transport layer and adds repair symbols adaptively from measured link loss. There is no `[fec]` table and no setting to turn the adaptive controller off: the keys below are flat `key=value` lines, and what they change is a parity **floor**. A `[fec]` header is skipped and keys such as `enabled`, `scheme` or `max_repair_ratio` under it are ignored without a warning.
+> The Cauchy Reed-Solomon FEC engine (`crates/yip-transport/src/fec.rs`) is built into the `yip` transport layer and adds repair symbols adaptively from measured link loss. There is no `[fec]` table: the keys below are flat `key=value` lines. They set a parity **floor** under the adaptive controller, and `fec_preset=off` turns FEC off (no parity or copies at any loss). A `[fec]` header is skipped and keys such as `enabled`, `scheme` or `max_repair_ratio` under it are ignored without a warning.
 
 | Configuration Directive | Type | Default Value | Valid Range / Format | Operational Impact |
 | :--- | :--- | :--- | :--- | :--- |
-| `enabled` | Boolean | `true` | `true`, `false` | Toggles userspace FEC erasure coding. When disabled, packets rely exclusively on link-layer retransmissions. |
-| `scheme` | String | `cauchy` | `cauchy`, `pq` | FEC generator matrix scheme. `cauchy` provides optimal MDS recovery for arbitrary $K+M$ symbol ratios; `pq` provides SIMD dual-parity XOR fast-paths. |
-| `initial_repair_ratio` | Float | `0.10` (10%) | `0.0` to `1.0` | Baseline ratio of redundant repair symbols generated per block of source datagrams. |
-| `max_repair_ratio` | Float | `0.50` (50%) | `0.0` to `2.0` | Maximum adaptive FEC repair symbol overhead dynamically allocated under extreme packet loss. |
-| `target_loss_fraction` | Float | `0.01` (1%) | `0.00` to `0.20` | Dynamic loss threshold that triggers automatic upward scaling of the FEC repair ratio. |
-| `arq_timeout_ms` | Integer | `30` | `5` to `500` ms | Selective retransmission timeout before unrecoverable erasure blocks request retransmission. |
 | `fec_preset`<br/>*(Alias: `fec`)* | String | `adaptive` | `off`, `low`, `adaptive`, `hostile`, `custom` | `adaptive` follows measured loss down to zero parity on a clean link. `low` (5%) and `hostile` (30%) pin that much parity as a floor. `off` sends no parity at any loss. |
 | `fec_redundancy`<br/>*(Alias: `fec_redundancy_pct`)* | Integer | *(from preset)* | `0` to `100` (%) | Parity floor, always sent regardless of measured loss. Given alone it means `fec_preset=custom`. With `low` or `hostile` it must equal the preset's own percentage, and `adaptive` takes none (startup error otherwise). Leave unset for fully adaptive behaviour. |
 

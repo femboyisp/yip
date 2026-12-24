@@ -3183,13 +3183,13 @@ impl PeerManager {
         Some(elapsed.saturating_mul(10) >= total_ttl.saturating_mul(7))
     }
 
-    /// Records the `rendezvous_secondary` this node started with.
     /// Record the settings this daemon started with that a reload cannot
     /// change (see [`StartConfig`]).
     pub fn set_start_config(&mut self, start: StartConfig) {
         self.start_config = Some(start);
     }
 
+    /// Record the `rendezvous_secondary` this node started with.
     pub fn set_configured_secondary(&mut self, secondary: Option<crate::config::Rendezvous>) {
         self.configured_secondary = secondary;
     }

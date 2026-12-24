@@ -4914,7 +4914,7 @@ mod tests {
                     service_type: "_ssh._tcp".into(),
                     instance: "host-b._ssh._tcp.local".into(),
                     host: "desktop-2.local".into(),
-                    port: 22,
+                    port: Some(22),
                     peer_node_id: "bb".repeat(16),
                 }],
             })

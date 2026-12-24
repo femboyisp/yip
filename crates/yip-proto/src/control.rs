@@ -505,8 +505,12 @@ pub enum ControlResponse {
         /// Configured DNS suffix (#383).
         #[serde(default, skip_serializing_if = "Option::is_none")]
         dns_suffix: Option<String>,
-        /// Whether yipd's DNS resolver is running and serves that zone
-        /// (#559); absent from a daemon that does not say.
+        /// Whether yipd's DNS resolver is turned on (#559); absent from a
+        /// daemon that does not say.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        dns_enabled: Option<bool>,
+        /// Whether it is listening, so serves that zone: it can be on and
+        /// not listening when binding its address failed (#559).
         #[serde(default, skip_serializing_if = "Option::is_none")]
         dns_served: Option<bool>,
     },
@@ -771,7 +775,10 @@ pub struct MdnsServiceInfo {
     pub service_type: String,
     pub instance: String,
     pub host: String,
-    pub port: u16,
+    /// `None` when the reflected record carried no SRV port (#559): `null`,
+    /// not port 0.
+    #[serde(default)]
+    pub port: Option<u16>,
     pub peer_node_id: String,
 }
 
@@ -1763,7 +1770,7 @@ mod tests {
                 service_type: "_ssh._tcp".into(),
                 instance: "host-b._ssh._tcp.local".into(),
                 host: "desktop-2.local".into(),
-                port: 22,
+                port: Some(22),
                 peer_node_id: "bb".repeat(16),
             }],
         };

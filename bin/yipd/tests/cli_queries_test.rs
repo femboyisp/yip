@@ -272,6 +272,7 @@ fn full(cmd: &str) -> Option<ControlResponse> {
             device_name: None,
             network_name: None,
             dns_suffix: None,
+            dns_enabled: None,
             dns_served: None,
         },
         "list_peers" => ControlResponse::ListPeers {
@@ -583,6 +584,7 @@ fn bare(cmd: &str) -> Option<ControlResponse> {
             device_name: None,
             network_name: None,
             dns_suffix: None,
+            dns_enabled: None,
             dns_served: None,
         },
         "list_peers" => ControlResponse::ListPeers {

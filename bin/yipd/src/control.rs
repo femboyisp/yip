@@ -1383,7 +1383,12 @@ pub fn dispatch_cmd(
                 device_name: pm.resolved_local_device_name(),
                 network_name: Some(pm.network_name().to_string()),
                 dns_suffix: Some(pm.dns_suffix().to_string()),
-                dns_served: Some(pm.dns_handle().is_some()),
+                dns_enabled: Some(pm.dns_handle().is_some()),
+                // A handle exists also when binding the address failed.
+                dns_served: Some(
+                    pm.dns_handle()
+                        .is_some_and(|h| h.actual_listen_addr().is_some()),
+                ),
             }
         }
         ControlCmd::ListPeers => {
@@ -1961,7 +1966,7 @@ pub fn dispatch_cmd(
                         service_type: s.service_type,
                         instance: s.instance_name,
                         host: s.target.unwrap_or_default(),
-                        port: s.port.unwrap_or(0),
+                        port: s.port,
                         peer_node_id: s.peer.iter().map(|b| format!("{b:02x}")).collect(),
                     })
                     .collect();
@@ -2122,6 +2127,16 @@ pub fn sparkline(values: &[f64]) -> String {
         .collect()
 }
 
+/// What `status` adds after the DNS zone (#559): nothing when the resolver
+/// serves it, or when an older daemon does not say.
+fn dns_zone_note(enabled: Option<bool>, served: Option<bool>) -> &'static str {
+    match (enabled, served) {
+        (_, Some(true)) | (_, None) => "",
+        (Some(true), Some(false)) => " (not served: DNS is on but not listening, see the log)",
+        (_, Some(false)) => " (not served: DNS is off)",
+    }
+}
+
 /// One line per reason, its routes first.
 fn not_routed(routes: &[RouteNotInstalled]) -> Vec<String> {
     let mut by_reason: Vec<(&str, Vec<String>)> = Vec::new();
@@ -2160,6 +2175,7 @@ pub fn format_cli_status(resp: &ControlResponse) -> Result<String, &str> {
             device_name,
             network_name,
             dns_suffix,
+            dns_enabled,
             dns_served,
         } => {
             if !ok {
@@ -2174,10 +2190,7 @@ pub fn format_cli_status(resp: &ControlResponse) -> Result<String, &str> {
             }
             if let (Some(net), Some(suffix)) = (network_name, dns_suffix) {
                 // Only a running resolver serves the zone (#559).
-                let note = match dns_served {
-                    Some(false) => " (not served: DNS is off)",
-                    _ => "",
-                };
+                let note = dns_zone_note(*dns_enabled, *dns_served);
                 let _ = writeln!(out, "  DNS Zone:   {net}.{suffix}{note}");
             }
             let _ = writeln!(out, "  Mesh IPv6:  \x1b[36m{node_addr}\x1b[0m");
@@ -4197,10 +4210,17 @@ pub fn mdns_status(query: &mut Query<'_>, json: bool, out: &mut dyn Write) -> st
             } else {
                 writeln!(out, "  Reflected Services ({}):", reflected_services.len())?;
                 for svc in reflected_services {
+                    // Unknown parts say so (#559), not an empty host or port 0.
+                    let host = if svc.host.is_empty() {
+                        "unknown"
+                    } else {
+                        svc.host.as_str()
+                    };
+                    let port = svc.port.map_or("unknown".to_string(), |p| p.to_string());
                     writeln!(
                         out,
-                        "    - {} ({}) -> {}:{} [peer {}]",
-                        svc.instance, svc.service_type, svc.host, svc.port, svc.peer_node_id
+                        "    - {} ({}) -> {host}:{port} [peer {}]",
+                        svc.instance, svc.service_type, svc.peer_node_id
                     )?;
                 }
             }
@@ -4979,6 +4999,7 @@ mod tests {
             device_name: None,
             network_name: None,
             dns_suffix: None,
+            dns_enabled: None,
             dns_served: None,
         };
         let text_zero = format_cli_status(&resp_zero).unwrap();
@@ -5008,6 +5029,7 @@ mod tests {
             device_name: None,
             network_name: None,
             dns_suffix: None,
+            dns_enabled: None,
             dns_served: None,
         };
         let text_nonzero = format_cli_status(&resp_nonzero).unwrap();
@@ -5049,6 +5071,7 @@ mod tests {
             device_name: None,
             network_name: None,
             dns_suffix: None,
+            dns_enabled: None,
             dns_served: None,
         };
         assert_eq!(
@@ -5080,6 +5103,7 @@ mod tests {
                 device_name: None,
                 network_name: None,
                 dns_suffix: None,
+                dns_enabled: None,
                 dns_served: None,
             })
             .unwrap()
@@ -5128,6 +5152,7 @@ mod tests {
                 device_name: None,
                 network_name: None,
                 dns_suffix: None,
+                dns_enabled: None,
                 dns_served: None,
             })
             .unwrap()
@@ -7535,6 +7560,7 @@ mod tests {
                 device_name,
                 network_name,
                 dns_suffix,
+                dns_enabled,
                 dns_served,
                 ..
             } => {
@@ -7543,6 +7569,7 @@ mod tests {
                 assert_eq!(dns_suffix.as_deref(), Some("internal"));
                 // #559: no resolver runs here, and status says so.
                 assert_eq!(dns_served, Some(false));
+                assert_eq!(dns_enabled, Some(false));
             }
             other => panic!("expected Status, got {other:?}"),
         }
@@ -7610,6 +7637,19 @@ mod tests {
             }
             other => panic!("expected Err for CA-pinned rename, got {other:?}"),
         }
+    }
+
+    /// #559: the zone is marked unserved when DNS is off, and differently
+    /// when it is on but not listening (its bind failed).
+    #[test]
+    fn the_dns_zone_says_whether_it_is_served() {
+        assert_eq!(super::dns_zone_note(Some(true), Some(true)), "");
+        assert_eq!(super::dns_zone_note(None, None), "");
+        assert_eq!(
+            super::dns_zone_note(Some(false), Some(false)),
+            " (not served: DNS is off)"
+        );
+        assert!(super::dns_zone_note(Some(true), Some(false)).contains("on but not listening"));
     }
 
     #[test]
@@ -7753,6 +7793,7 @@ mod tests {
             device_name: Some("workstation".into()),
             network_name: Some("corp".into()),
             dns_suffix: Some("internal".into()),
+            dns_enabled: Some(false),
             dns_served: Some(false),
             routes_not_installed: Vec::new(),
             route_warnings: Vec::new(),
@@ -7924,13 +7965,22 @@ mod tests {
             enabled: true,
             services: vec!["_ssh._tcp".to_owned()],
             interfaces: vec!["eth0".to_owned()],
-            reflected_services: vec![super::MdnsServiceInfo {
-                instance: "box._ssh._tcp.local".to_owned(),
-                service_type: "_ssh._tcp".to_owned(),
-                host: "box.local".to_owned(),
-                port: 22,
-                peer_node_id: "0102".to_owned(),
-            }],
+            reflected_services: vec![
+                super::MdnsServiceInfo {
+                    instance: "box._ssh._tcp.local".to_owned(),
+                    service_type: "_ssh._tcp".to_owned(),
+                    host: "box.local".to_owned(),
+                    port: Some(22),
+                    peer_node_id: "0102".to_owned(),
+                },
+                super::MdnsServiceInfo {
+                    instance: "pr._ipp._tcp.local".to_owned(),
+                    service_type: "_ipp._tcp".to_owned(),
+                    host: String::new(),
+                    port: None,
+                    peer_node_id: "0304".to_owned(),
+                },
+            ],
         };
         let mut q = |cmd: super::ControlCmd| {
             assert_eq!(cmd, super::ControlCmd::MdnsStatus);
@@ -7944,6 +7994,9 @@ mod tests {
         assert!(text.contains("_ssh._tcp"));
         assert!(text.contains("eth0"));
         assert!(text.contains("box._ssh._tcp.local"));
+        assert!(text.contains("-> box.local:22 "), "{text}");
+        // #559: a port the record did not carry is unknown, not 0.
+        assert!(text.contains("-> unknown:unknown [peer 0304]"), "{text}");
 
         let mut json_out = Vec::new();
         mdns_status(&mut q, true, &mut json_out).expect("json mdns_status");

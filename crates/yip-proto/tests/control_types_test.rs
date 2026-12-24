@@ -207,6 +207,7 @@ fn test_all_existing_control_response_variants_round_trip() {
             device_name: Some("laptop".to_string()),
             network_name: Some("yip".to_string()),
             dns_suffix: Some("internal".to_string()),
+            dns_enabled: Some(true),
             dns_served: Some(true),
         },
         ControlResponse::ListPeers {
