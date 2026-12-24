@@ -654,6 +654,7 @@ mod tests {
             cert,
             endpoints: vec!["192.0.2.1:9".parse().unwrap()],
             seq: now_wall_ms,
+            tags: Vec::new(),
             sig: [0u8; 64],
         };
         rec.sig = yip_membership::record::sign(
