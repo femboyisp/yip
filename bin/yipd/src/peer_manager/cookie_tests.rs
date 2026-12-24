@@ -1528,3 +1528,82 @@ fn a_capture_replayed_from_many_ports_meets_the_stale_fallback() {
         assert!(matches!(p.pm_r.peers[0].state, PeerSessionState::Idle));
     }
 }
+
+/// A repeated Init also moves the freshness limit. The responder answered
+/// Init 1 (the reply was lost), then answered the Init rebuilt for a
+/// cookie (same ephemeral, newer timestamp) from its cache. After the
+/// session drops, that rebuilt Init arriving again from another address is
+/// refused as stale, and the endpoint does not move.
+#[test]
+fn a_repeated_init_also_moves_the_freshness_limit() {
+    let mut p = pair(false);
+    let init = first_init(&mut p);
+    assert_eq!(
+        resp_bytes(&p.pm_r.on_udp(p.ep_i, &init, 0)).len(),
+        1,
+        "Init 1"
+    );
+    // The reply is lost; the retransmit meets a loaded responder.
+    p.pm_r.set_handshake_cookie_threshold(0);
+    let reply = udp(p.pm_r.on_udp(p.ep_i, &init, 1000)).pop().unwrap().bytes;
+    assert_eq!(reply[0], PacketType::HandshakeCookie as u8);
+    let rebuilt = udp(p.pm_i.on_udp(p.ep_r, &reply, 1001))
+        .pop()
+        .unwrap()
+        .bytes;
+    assert_eq!(rebuilt[0], PacketType::HandshakeInitCookie as u8);
+    let resp = resp_bytes(&p.pm_r.on_udp(p.ep_i, &rebuilt, 1002));
+    assert_eq!(resp.len(), 1, "Init 2 answered from the cache");
+    let _ = p.pm_i.on_udp(p.ep_r, &resp[0], 1003);
+    assert_eq!(established_tag(&p.pm_i, 0), established_tag(&p.pm_r, 0));
+
+    p.pm_r
+        .set_handshake_cookie_threshold(DEFAULT_COOKIE_THRESHOLD);
+    p.pm_r.drop_session(0, 2000);
+    let attacker: SocketAddr = "203.0.113.73:7373".parse().unwrap();
+    let out = resp_bytes(&p.pm_r.on_udp(attacker, &rebuilt, 3000));
+    assert!(out.is_empty(), "the repeated Init is refused as stale");
+    assert!(matches!(p.pm_r.peers[0].state, PeerSessionState::Idle));
+    assert_eq!(p.pm_r.peers[0].endpoint, Some(p.ep_i), "endpoint not moved");
+}
+
+/// The same over the relay: a relayed Init 1 is answered (reply lost), the
+/// Init rebuilt for a cookie is answered from the cache over the relay;
+/// after the session drops, that rebuilt Init arriving directly from
+/// another address is refused as stale and the endpoint does not move.
+#[test]
+fn a_repeated_relayed_init_also_moves_the_freshness_limit() {
+    let local = generate_keypair();
+    let peer_kp = generate_keypair();
+    let cfg = PeerConfig {
+        public_key: peer_kp.public,
+        endpoint: None,
+        alias: None,
+        kem: None,
+        pq_public_key: None,
+    };
+    let (mut pm, _sent) = pm_with_mock_rdv(&local, &[cfg]);
+    let (mut hs, init1) = HandshakeState::start_initiator(
+        &peer_kp.private,
+        &local.public,
+        &crate::handshake::frame_init_payload(&[]),
+    )
+    .unwrap();
+    let out = pm.on_udp(mock_server(), &relay_deliver(&peer_kp, init1), 0);
+    assert!(has_relayed_handshake_resp(&out), "Init 1");
+    let endpoint = pm.peers[0].endpoint;
+    let cookie = [5u8; yip_crypto::cookie::COOKIE_LEN];
+    let init2 = hs.rebuild_with_cookie(&cookie, &[]).unwrap();
+    let out = pm.on_udp(mock_server(), &relay_deliver(&peer_kp, init2.clone()), 10);
+    assert!(
+        has_relayed_handshake_resp(&out),
+        "Init 2 answered from the cache"
+    );
+
+    pm.drop_session(0, 20);
+    let attacker: SocketAddr = "203.0.113.74:7474".parse().unwrap();
+    let out = resp_bytes(&pm.on_udp(attacker, &init2, 30));
+    assert!(out.is_empty(), "the repeated Init is refused as stale");
+    assert!(matches!(pm.peers[0].state, PeerSessionState::Idle));
+    assert_eq!(pm.peers[0].endpoint, endpoint, "endpoint not moved");
+}

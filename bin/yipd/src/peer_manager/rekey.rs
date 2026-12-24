@@ -487,6 +487,7 @@ impl PeerManager {
         };
 
         if self.peers[idx].cached_resp_init_eph == Some(init_eph) {
+            self.note_repeated_init(idx, init_ts, cookie_issued, now_ms);
             return match self.peers[idx].cached_resp.clone() {
                 Some(resp) => {
                     self.egress.clear();
@@ -515,6 +516,7 @@ impl PeerManager {
         };
 
         if let Some(cached) = epochs.answer_init_again(&init_eph, now_ms) {
+            self.note_repeated_init(idx, init_ts, cookie_issued, now_ms);
             self.egress.clear();
             self.push_rekey_egress(
                 idx,

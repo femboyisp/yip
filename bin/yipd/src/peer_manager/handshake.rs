@@ -313,6 +313,30 @@ impl PeerManager {
         self.peers[idx].last_cookie_issued_ms = Some(spent);
     }
 
+    /// A repeated Init (one whose ephemeral was already answered) from peer
+    /// `idx`, answered again from the cache, also moves the freshness
+    /// limit: the watermark becomes the later of its current value and
+    /// `ts`, and every cookie issued up to now, or the one it carried, is
+    /// spent. An Init rebuilt for a cookie keeps its ephemeral but carries a
+    /// newer `ts`, so this keeps that Init from being accepted later.
+    pub(super) fn note_repeated_init(
+        &mut self,
+        idx: usize,
+        ts: [u8; 12],
+        cookie_issued: Option<u64>,
+        now_ms: u64,
+    ) {
+        let floor = self.boot_floor_ts;
+        let peer = &mut self.peers[idx];
+        peer.last_accepted_init_ts = Some(peer.last_accepted_init_ts.unwrap_or(floor).max(ts));
+        peer.last_cookie_issued_ms = Some(
+            peer.last_cookie_issued_ms
+                .unwrap_or(0)
+                .max(now_ms)
+                .max(cookie_issued.unwrap_or(0)),
+        );
+    }
+
     /// An authenticated Init from `src` missed the timestamp window: a
     /// cookie if [`Self::cookie_on_stale`], else nothing.
     pub(super) fn answer_stale_init(
