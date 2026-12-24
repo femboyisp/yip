@@ -133,7 +133,7 @@ fn write_daemon_usage(out: &mut dyn std::io::Write) -> std::io::Result<()> {
     )?;
     writeln!(
         out,
-        "      --allow-exit        Accept default routes (exit nodes) from the controller"
+        "      --allow-exit        Accept default routes from the controller (not installed yet, #573)"
     )?;
     writeln!(
         out,
@@ -309,7 +309,7 @@ fn write_cli_usage(subcmd: &str, out: &mut dyn std::io::Write) -> std::io::Resul
             )?;
             writeln!(
                 out,
-                "  -m, --route-mode <MODE>   Routing mode (MeshOnly, ExitNode, SplitTunnel)"
+                "  -m, --route-mode <MODE>   Label in the ticket (MeshOnly, ExitNode, SplitTunnel);\n                            it changes no routes: a full tunnel is not supported yet"
             )?;
             writeln!(
                 out,

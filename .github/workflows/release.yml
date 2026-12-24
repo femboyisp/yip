@@ -25,23 +25,29 @@ name: Release
       - 'tests/test_install_sh.sh'
       - '.github/workflows/release.yml'
       - 'rust-toolchain.toml'
+      # The yip-ctrl container commands there are run as written (oci).
+      - 'docs/01-getting-started.md'
   workflow_dispatch:
     inputs:
       # Only for tags at or after #543 (the first release built by this
-      # workflow); an older tag lacks the packaging these jobs run.
+      # workflow); an older tag lacks the packaging these jobs run. A
+      # dispatch publishes the GitHub release only: the repositories and
+      # images need a tag push (sign-repos, publish-repos, oci-publish).
       tag:
         description: 'Release tag (e.g. v0.4.0); only tags at or after #543'
         required: false
         type: string
 
-# Only publish-release writes (it creates the GitHub release).
+# Least privilege: jobs read; only the publishing jobs get write scopes.
 permissions:
   contents: read
 
 # A newer merge supersedes a main build. Other runs are never cancelled once
 # running. Dispatches are grouped by tag too, so releasing two tags never
 # collide; GitHub keeps one pending run per group, so a third dispatch for
-# the same tag replaces one still waiting (not one running).
+# the same tag replaces one still waiting (not one running). The publishing
+# jobs share one more group, release-publish, across all runs (see
+# publish-release).
 concurrency:
   group: release-${{ github.event_name }}-${{ github.ref }}-${{ inputs.tag }}
   cancel-in-progress: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
@@ -75,6 +81,13 @@ jobs:
     name: build (${{ matrix.target }})
     needs: resolve
     runs-on: ubuntu-24.04
+    # The packages' SHA-256 sums, one output per target (an output a leg
+    # does not set stays empty, so the legs do not overwrite each other):
+    # sign-repos checks what it downloads against these before signing.
+    outputs:
+      sums-x86_64-unknown-linux-musl: ${{ steps.sums.outputs.sums-x86_64-unknown-linux-musl }}
+      sums-aarch64-unknown-linux-musl: ${{ steps.sums.outputs.sums-aarch64-unknown-linux-musl }}
+      sums-armv7-unknown-linux-musleabihf: ${{ steps.sums.outputs.sums-armv7-unknown-linux-musleabihf }}
     strategy:
       fail-fast: false
       matrix:
@@ -159,8 +172,9 @@ jobs:
             if [[ "$REF" == refs/tags/* ]]; then
               TAG="$REF_NAME"
             else
-              # Snapshot builds: rpm and Arch versions cannot carry a hyphen.
-              TAG="v0.0.0"
+              # Snapshot builds (never published): above every release, so
+              # the upgrade tests from the previous release are upgrades.
+              TAG="v99.0.0"
             fi
           fi
           case "$TAG" in
@@ -204,6 +218,15 @@ jobs:
           TAG: ${{ steps.vars.outputs.tag }}
         run: bash packaging/build-packages.sh "$TARGET" "$TAG" "target/$TARGET/release" dist
 
+      - name: Record the package hashes
+        id: sums
+        env:
+          TARGET: ${{ matrix.target }}
+        run: |
+          cd dist
+          sha256sum -- *.tar.gz *.deb *.rpm *.apk
+          echo "sums-$TARGET=$(sha256sum -- *.tar.gz *.deb *.rpm *.apk | base64 -w0)" >> "$GITHUB_OUTPUT"
+
       - name: Upload release artifact
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
@@ -213,8 +236,174 @@ jobs:
           # A main build's artifacts are only a check; keep them a week.
           retention-days: ${{ (github.event_name == 'push' && github.ref == 'refs/heads/main') && 7 || 90 }}
 
+  # Signed APT and DNF repositories (packaging/repo/), for the install tests.
+  # Every run signs them with a throwaway key generated here, so the tests
+  # check real signatures; the release key is never used outside sign-repos,
+  # and nothing built here is published.
+  package-repos:
+    name: package repositories (test key)
+    needs: [resolve, build-release]
+    # A push to main only builds (see `on`).
+    if: github.event_name != 'push' || startsWith(github.ref, 'refs/tags/')
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          ref: ${{ needs.resolve.outputs.sha }}
+
+      - name: Download the .deb and .rpm packages
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          pattern: release-*-linux-musl*
+          merge-multiple: true
+          path: dist
+
+      - name: Install apt-ftparchive, createrepo_c and rpmsign
+        run: |
+          sudo rm -f /etc/apt/sources.list.d/microsoft-prod.* && sudo apt-get update
+          sudo apt-get install -y --no-install-recommends apt-utils createrepo-c rpm gnupg
+
+      - name: Generate a throwaway signing key
+        id: key
+        run: |
+          FPR="$(bash packaging/repo/setup-signing-key.sh --ephemeral "$RUNNER_TEMP/gpg-pass")"
+          echo "fpr=$FPR" >> "$GITHUB_OUTPUT"
+
+      - name: Build the repositories
+        env:
+          REPO_GPG_KEY: ${{ steps.key.outputs.fpr }}
+          REPO_GPG_PASSPHRASE_FILE: ${{ runner.temp }}/gpg-pass
+          PAGES_URL: https://${{ github.repository_owner }}.github.io/${{ github.event.repository.name }}
+        run: bash packaging/repo/build-repos.sh dist site "$PAGES_URL"
+
+      - name: Upload the test repositories
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: package-repos-test
+          path: site
+          if-no-files-found: error
+          retention-days: 14
+
+  # The repositories for publishing, signed with the release key. Only on a
+  # v* tag push of a release (not a pre-release such as v0.3.0-rc1: the key
+  # signs releases only), after the install tests, and in the
+  # packaging-release environment, which holds PACKAGING_GPG_PRIVATE_KEY and
+  # PACKAGING_GPG_PASSPHRASE as environment secrets and allows v* tags only
+  # (packaging/README.md). A dispatch from main is not a tag ref, so the
+  # environment would refuse it: it publishes the GitHub release only.
+  # Without the key it builds nothing and publish-repos is skipped.
+  sign-repos:
+    name: package repositories (release key)
+    needs: [resolve, build-release, test-packages]
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') && !contains(github.ref_name, '-')
+    runs-on: ubuntu-24.04
+    environment: packaging-release
+    outputs:
+      signed: ${{ steps.key.outputs.signed }}
+      artifact: ${{ steps.name.outputs.artifact }}
+      site-sha256: ${{ steps.pack.outputs.site-sha256 }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          ref: ${{ needs.resolve.outputs.sha }}
+
+      - name: Download the .deb and .rpm packages
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          pattern: release-*-linux-musl*
+          merge-multiple: true
+          path: dist
+
+      # Exactly the files build-release hashed, unchanged, before anything is
+      # signed.
+      - name: Check the packages against the build's hashes
+        env:
+          SUMS_X86_64: ${{ needs.build-release.outputs.sums-x86_64-unknown-linux-musl }}
+          SUMS_AARCH64: ${{ needs.build-release.outputs.sums-aarch64-unknown-linux-musl }}
+          SUMS_ARMV7: ${{ needs.build-release.outputs.sums-armv7-unknown-linux-musleabihf }}
+        run: |
+          cd dist
+          for v in "$SUMS_X86_64" "$SUMS_AARCH64" "$SUMS_ARMV7"; do
+            [ -n "$v" ] || { echo "a build leg recorded no hashes" >&2; exit 1; }
+            printf '%s' "$v" | base64 -d
+          done > ../build-sums
+          sha256sum --strict -c ../build-sums
+          ls -1 | sort > ../have
+          awk '{ print $2 }' ../build-sums | sort > ../want
+          diff -u ../want ../have
+
+      - name: Install apt-ftparchive, createrepo_c and rpmsign
+        run: |
+          sudo rm -f /etc/apt/sources.list.d/microsoft-prod.* && sudo apt-get update
+          sudo apt-get install -y --no-install-recommends apt-utils createrepo-c rpm gnupg gpgv
+
+      - name: Import the release signing key
+        id: key
+        env:
+          PACKAGING_GPG_PRIVATE_KEY: ${{ secrets.PACKAGING_GPG_PRIVATE_KEY }}
+          PACKAGING_GPG_PASSPHRASE: ${{ secrets.PACKAGING_GPG_PASSPHRASE }}
+        run: |
+          if [ -z "$PACKAGING_GPG_PRIVATE_KEY" ]; then
+            echo "::warning::PACKAGING_GPG_PRIVATE_KEY is not set in the packaging-release environment: the repositories are not published"
+            echo "signed=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          [ -z "$PACKAGING_GPG_PASSPHRASE" ] || echo "::add-mask::$PACKAGING_GPG_PASSPHRASE"
+          FPR="$(bash packaging/repo/setup-signing-key.sh --import "$RUNNER_TEMP/gpg-pass")"
+          echo "fpr=$FPR" >> "$GITHUB_OUTPUT"
+          echo "signed=true" >> "$GITHUB_OUTPUT"
+
+      # build-repos.sh checks every signature against the published keys
+      # before this step succeeds. packaging/repo/next-key.asc, when present,
+      # is a rotation's next public key, published alongside.
+      - name: Build the repositories
+        if: steps.key.outputs.signed == 'true'
+        env:
+          REPO_GPG_KEY: ${{ steps.key.outputs.fpr }}
+          REPO_GPG_PASSPHRASE_FILE: ${{ runner.temp }}/gpg-pass
+          PAGES_URL: https://${{ github.repository_owner }}.github.io/${{ github.event.repository.name }}
+        run: |
+          [ ! -f packaging/repo/next-key.asc ] || export REPO_GPG_EXTRA_KEYS=packaging/repo/next-key.asc
+          bash packaging/repo/build-repos.sh dist site "$PAGES_URL"
+
+      - name: Remove the key and passphrase
+        if: always()
+        run: |
+          rm -f "$RUNNER_TEMP/gpg-pass"
+          rm -rf "$HOME/.gnupg"
+
+      # Named per attempt: a re-run uploads afresh, and publish-repos takes
+      # the name from this job's output.
+      - name: Name the artifact
+        id: name
+        run: echo "artifact=github-pages-${{ github.run_attempt }}" >> "$GITHUB_OUTPUT"
+
+      # The Pages artifact itself, packed here once, as
+      # actions/upload-pages-artifact does (one artifact.tar: files and
+      # directories only, links resolved, no .git/.github). Its SHA-256 is a
+      # job output: publish-repos checks the tar against it, then deploys
+      # this same artifact without repacking it.
+      - name: Pack the repositories for Pages
+        if: steps.key.outputs.signed == 'true'
+        id: pack
+        run: |
+          chmod -R a+rX site
+          tar --dereference --hard-dereference --directory site -cf "$RUNNER_TEMP/artifact.tar" --exclude=.git --exclude=.github .
+          echo "site-sha256=$(sha256sum "$RUNNER_TEMP/artifact.tar" | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
+
+      - name: Upload the repositories
+        if: steps.key.outputs.signed == 'true'
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: ${{ steps.name.outputs.artifact }}
+          path: ${{ runner.temp }}/artifact.tar
+          retention-days: 14
+          if-no-files-found: error
+
   # install.sh in a sandbox (checksums, staging dirs, init detection), and
-  # this workflow's own job gates.
+  # this workflow's own job gates and release logic.
   install-sh:
     name: install.sh tests
     needs: resolve
@@ -244,15 +433,105 @@ jobs:
           done
 
       # Which jobs each trigger runs: a dispatch with a tag must publish,
-      # a push to main must only build.
-      - name: Check the release job gates
-        run: python3 packaging/scripts/check-release-gates.py
+      # a push to main must only build, a pre-release tag must not reach the
+      # repositories. Then what a tag may move (latest, X.Y), and the
+      # pre-release package versions.
+      - name: Check the release job gates and channels
+        run: |
+          python3 packaging/scripts/check-release-gates.py
+          python3 packaging/scripts/release-channel.py --self-test
+          for f in arch void openwrt-ipk openwrt-apk; do
+            test "$(sh packaging/scripts/pkg-version.sh "$f" 0.3.0)" = 0.3.0
+          done
+          test "$(sh packaging/scripts/pkg-version.sh arch 0.3.0-rc1)" = 0.3.0rc1
+          test "$(sh packaging/scripts/pkg-version.sh void 0.3.0-rc1)" = 0.3.0rc1
+          test "$(sh packaging/scripts/pkg-version.sh openwrt-ipk 0.3.0-rc1)" = '0.3.0~rc1'
+          test "$(sh packaging/scripts/pkg-version.sh openwrt-apk 0.3.0-rc1)" = 0.3.0_rc1
+          ! sh packaging/scripts/pkg-version.sh arch 0.3.0-rc.1 2>/dev/null
 
+  # Install the x86_64 packages in each distro and start the services, and
+  # upgrade from the previous release (packaging/upgrade-from.lock). No
+  # container boots an init system or runs privileged (see test-packages.sh).
   test-packages:
-    name: install-test packages
-    needs: [resolve, build-release]
+    name: install-test (${{ matrix.distro }})
+    needs: [resolve, build-release, package-repos]
     # A push to main only builds (see `on`); a dispatch from main is a
     # release and runs everything.
+    if: github.event_name != 'push' || startsWith(github.ref, 'refs/tags/')
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - distro: debian
+            upgrade: debian-upgrade
+          - distro: ubuntu
+          - distro: fedora
+            upgrade: fedora-upgrade
+          - distro: alpine
+            upgrade: alpine-upgrade
+          - distro: arch
+            upgrade: arch-upgrade
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          ref: ${{ needs.resolve.outputs.sha }}
+
+      - name: Download x86_64 artifacts
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: release-x86_64-unknown-linux-musl
+          path: dist
+
+      - name: Download the test-key package repositories
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: package-repos-test
+          path: repo
+
+      - name: Download the previous release (checked against packaging/upgrade-from.lock)
+        run: |
+          sh packaging/scripts/fetch-upgrade-from.sh upgrade-from \
+            yip_0.2.1-1_amd64.deb yip-0.2.1-1.x86_64.rpm yip_0.2.1-r1_x86_64.apk \
+            yip-v0.2.1-x86_64-unknown-linux-musl.tar.gz PKGBUILD
+
+      - name: Install, start and upgrade in ${{ matrix.distro }}
+        env:
+          DISTRO: ${{ matrix.distro }}
+          UPGRADE: ${{ matrix.upgrade }}
+        run: |
+          cd dist
+          sha256sum yip-*.tar.gz > SHA256SUMS
+          VERSION="$(ls yip-v*-x86_64-unknown-linux-musl.tar.gz | sed -E 's/^yip-v(.*)-x86_64-unknown-linux-musl\.tar\.gz$/\1/')"
+          cd ..
+          # Debian, Ubuntu and Fedora install from the signed repositories.
+          # shellcheck disable=SC2086 # UPGRADE is one word or empty
+          REPO_DIR=repo UPGRADE_FROM=upgrade-from bash packaging/test-packages.sh dist "$VERSION" "$DISTRO" $UPGRADE
+
+      # The runner is a VM booted with systemd: start the real units, sandbox
+      # and all (no container boots an init system). Once is enough.
+      - name: Smoke-test the yip-ctrl unit's sandbox under systemd
+        if: matrix.distro == 'debian'
+        run: |
+          mkdir unit-bin
+          tar -xzf dist/yip-v*-x86_64-unknown-linux-musl.tar.gz -C unit-bin --strip-components=1
+          sudo bash packaging/scripts/smoke-ctrl-unit.sh unit-bin/yip-ctrl
+
+      # Under the runner's real systemd: an upgrade from the previous .deb
+      # leaves the running yipd alone and says so; removal stops it.
+      - name: Upgrade and remove the .deb under systemd
+        if: matrix.distro == 'debian'
+        run: sudo bash packaging/scripts/smoke-upgrade-systemd.sh upgrade-from/yip_*_amd64.deb dist/yip_*_amd64.deb
+
+  # Void Linux: build the xbps-src template (packaging/void/) from the x86_64
+  # tarball in an unprivileged Void container, then install it and start the
+  # runit services. (The previous release had no Void package, so there is
+  # no upgrade to test.)
+  void:
+    name: void (xbps-src)
+    needs: [resolve, build-release]
+    # A push to main only builds (see `on`).
     if: github.event_name != 'push' || startsWith(github.ref, 'refs/tags/')
     runs-on: ubuntu-24.04
     steps:
@@ -267,26 +546,155 @@ jobs:
           name: release-x86_64-unknown-linux-musl
           path: dist
 
-      - name: Install in Debian, Fedora, Alpine and Arch
+      - name: Build and install-test the Void package
         run: |
-          cd dist
-          sha256sum yip-*.tar.gz > SHA256SUMS
-          VERSION="$(ls yip-v*-x86_64-unknown-linux-musl.tar.gz | sed -E 's/^yip-v(.*)-x86_64-unknown-linux-musl\.tar\.gz$/\1/')"
-          cd ..
-          bash packaging/test-packages.sh dist "$VERSION"
+          VERSION="$(ls dist/yip-v*-x86_64-unknown-linux-musl.tar.gz | sed -E 's/^dist\/yip-v(.*)-x86_64-unknown-linux-musl\.tar\.gz$/\1/')"
+          bash packaging/void/build-void.sh dist "$VERSION" void
+          VOID_DIR=void bash packaging/test-packages.sh dist "$VERSION" void
 
-      # The runner is a VM booted with systemd: start the real unit, sandbox
-      # and all (no container boots an init system).
-      - name: Smoke-test the yip-ctrl unit's sandbox under systemd
+      - name: Upload the Void package
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: void-x86_64
+          path: void/*
+          if-no-files-found: error
+          retention-days: 14
+
+  # OCI images for linux/amd64 and linux/arm64 (packaging/oci/Dockerfile),
+  # from the release's static binaries, built and tested here with read
+  # access only: an OCI archive with SBOM and provenance attestations, the
+  # amd64 image smoke-tested, and for yip-ctrl the documented container
+  # commands run as written. oci-publish pushes these archives, unchanged,
+  # on a v* tag push.
+  oci:
+    name: oci (${{ matrix.image }})
+    needs: [resolve, build-release]
+    if: github.event_name != 'push' || startsWith(github.ref, 'refs/tags/')
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    # The archive's digest and file hash per image, for oci-publish.
+    outputs:
+      digest-yipd: ${{ steps.export.outputs.digest-yipd }}
+      digest-yip-rendezvous: ${{ steps.export.outputs.digest-yip-rendezvous }}
+      digest-yip-ctrl: ${{ steps.export.outputs.digest-yip-ctrl }}
+      sha256-yipd: ${{ steps.export.outputs.sha256-yipd }}
+      sha256-yip-rendezvous: ${{ steps.export.outputs.sha256-yip-rendezvous }}
+      sha256-yip-ctrl: ${{ steps.export.outputs.sha256-yip-ctrl }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - image: yipd
+            smoke: --version
+          - image: yip-rendezvous
+            smoke: --version
+          - image: yip-ctrl
+            smoke: --help
+    env:
+      IMAGE_NAME: ${{ matrix.image }}
+      SMOKE_ARG: ${{ matrix.smoke }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          ref: ${{ needs.resolve.outputs.sha }}
+
+      - name: Download the x86_64 artifacts
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: release-x86_64-unknown-linux-musl
+          path: dist
+
+      - name: Download the aarch64 artifacts
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: release-aarch64-unknown-linux-musl
+          path: dist
+
+      # The images are built from these tarballs: check them against the
+      # hashes build-release recorded before anything is built from them.
+      - name: Check the tarballs against the build's hashes
+        env:
+          SUMS_X86_64: ${{ needs.build-release.outputs.sums-x86_64-unknown-linux-musl }}
+          SUMS_AARCH64: ${{ needs.build-release.outputs.sums-aarch64-unknown-linux-musl }}
         run: |
-          mkdir unit-bin
-          tar -xzf dist/yip-v*-x86_64-unknown-linux-musl.tar.gz -C unit-bin --strip-components=1
-          sudo bash packaging/scripts/smoke-ctrl-unit.sh unit-bin/yip-ctrl
+          set -o pipefail
+          [ -n "$SUMS_X86_64" ] && [ -n "$SUMS_AARCH64" ] || { echo "build-release recorded no hashes" >&2; exit 1; }
+          { base64 -d <<<"$SUMS_X86_64"; base64 -d <<<"$SUMS_AARCH64"; } | grep -E '  yip-v[^ /]+-(x86_64|aarch64)-unknown-linux-musl\.tar\.gz$' > tarball-sums
+          [ "$(wc -l < tarball-sums)" = 2 ] || { echo "expected one tarball hash per architecture" >&2; exit 1; }
+          (cd dist && sha256sum --strict -c ../tarball-sums)
+
+      - name: Unpack the binaries per architecture
+        id: vars
+        run: |
+          for pair in amd64:x86_64 arm64:aarch64; do
+            mkdir -p "oci/bin/${pair%%:*}"
+            tar -xzf dist/yip-v*-"${pair##*:}"-unknown-linux-musl.tar.gz -C "oci/bin/${pair%%:*}" --strip-components=1
+          done
+          cp packaging/oci/Dockerfile oci/
+          VERSION="$(ls dist/yip-v*-x86_64-unknown-linux-musl.tar.gz | sed -E 's/^dist\/yip-v(.*)-x86_64-unknown-linux-musl\.tar\.gz$/\1/')"
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+
+      # The emulators and the builder by digest, not the actions' moving
+      # defaults, and nothing from the Actions cache (which other branches'
+      # runs can write).
+      - name: Set up QEMU
+        uses: docker/setup-qemu-action@c7c53464625b32c7a7e944ae62b3e17d2b600130 # v3.7.0
+        with:
+          image: tonistiigi/binfmt:latest@sha256:400a4873b838d1b89194d982c45e5fb3cda4593fbfd7e08a02e76b03b21166f0
+          cache-image: false
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3.12.0
+        with:
+          driver-opts: image=moby/buildkit:buildx-stable-1@sha256:806a47f64ca083ba5729962932a9a5221cce2caf09948e20e671161835091f0c
+          cache-binary: false
+
+      - name: Build linux/amd64 and linux/arm64 into an OCI archive
+        id: export
+        env:
+          VERSION: ${{ steps.vars.outputs.version }}
+          REVISION: ${{ needs.resolve.outputs.sha }}
+          SOURCE: ${{ github.server_url }}/${{ github.repository }}
+          # BuildKit's default SBOM scanner (stable-1), by digest.
+          SBOM_SCANNER: docker.io/docker/buildkit-syft-scanner:stable-1@sha256:a190379321cf51fba8c284a1834555b55e7bf58d577d574db23370461defc430
+        run: |
+          docker buildx build --platform linux/amd64,linux/arm64 --target "$IMAGE_NAME" \
+            --provenance mode=max \
+            --attest "type=sbom,generator=$SBOM_SCANNER" \
+            --label "org.opencontainers.image.title=$IMAGE_NAME" \
+            --label org.opencontainers.image.licenses=AGPL-3.0-or-later \
+            --label "org.opencontainers.image.version=$VERSION" \
+            --label "org.opencontainers.image.revision=$REVISION" \
+            --label "org.opencontainers.image.source=$SOURCE" \
+            --output "type=oci,dest=$IMAGE_NAME.tar" oci
+          DIGEST="$(tar -xOf "$IMAGE_NAME.tar" index.json | jq -er 'if (.manifests | length) == 1 then .manifests[0].digest else error("expected one manifest") end')"
+          echo "digest-$IMAGE_NAME=$DIGEST" >> "$GITHUB_OUTPUT"
+          echo "sha256-$IMAGE_NAME=$(sha256sum "$IMAGE_NAME.tar" | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
+          echo "$IMAGE_NAME: $DIGEST"
+
+      - name: Smoke-test the amd64 image
+        run: |
+          docker buildx build --load --platform linux/amd64 --target "$IMAGE_NAME" -t "smoke-$IMAGE_NAME" oci
+          setsid -w docker run --rm --entrypoint "/usr/local/bin/$IMAGE_NAME" "smoke-$IMAGE_NAME" "$SMOKE_ARG" </dev/null
+
+      - name: Run the documented yip-ctrl container commands
+        if: matrix.image == 'yip-ctrl'
+        run: bash packaging/oci/smoke-docs-yip-ctrl.sh smoke-yip-ctrl
+
+      - name: Upload the OCI archive
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: oci-${{ matrix.image }}
+          path: ${{ matrix.image }}.tar
+          if-no-files-found: error
+          retention-days: 14
 
   # OpenWrt packages: the static musl binaries wrapped by the OpenWrt SDK with a
   # procd init script and UCI config. 24.10 makes .ipk (opkg), 25.12 .apk.
   # One SDK per package architecture; the x86-64 ones are install-tested in
-  # the matching OpenWrt rootfs.
+  # the matching OpenWrt rootfs, upgrading from the previous release too.
   openwrt:
     name: openwrt (${{ matrix.sdk }} ${{ matrix.release }})
     needs: [resolve, build-release]
@@ -294,6 +702,21 @@ jobs:
     # release and runs everything.
     if: github.event_name != 'push' || startsWith(github.ref, 'refs/tags/')
     runs-on: ubuntu-24.04
+    # The packages' SHA-256 sums, one output per leg (sums-<sdk>-<release>,
+    # dots as _), for publish-release to check what it downloads.
+    outputs:
+      sums-x86-64-24_10_5: ${{ steps.sums.outputs.sums-x86-64-24_10_5 }}
+      sums-x86-64-25_12_0: ${{ steps.sums.outputs.sums-x86-64-25_12_0 }}
+      sums-armsr-armv8-24_10_5: ${{ steps.sums.outputs.sums-armsr-armv8-24_10_5 }}
+      sums-armsr-armv8-25_12_0: ${{ steps.sums.outputs.sums-armsr-armv8-25_12_0 }}
+      sums-mediatek-filogic-24_10_5: ${{ steps.sums.outputs.sums-mediatek-filogic-24_10_5 }}
+      sums-mediatek-filogic-25_12_0: ${{ steps.sums.outputs.sums-mediatek-filogic-25_12_0 }}
+      sums-bcm27xx-bcm2711-24_10_5: ${{ steps.sums.outputs.sums-bcm27xx-bcm2711-24_10_5 }}
+      sums-bcm27xx-bcm2711-25_12_0: ${{ steps.sums.outputs.sums-bcm27xx-bcm2711-25_12_0 }}
+      sums-ipq40xx-generic-24_10_5: ${{ steps.sums.outputs.sums-ipq40xx-generic-24_10_5 }}
+      sums-ipq40xx-generic-25_12_0: ${{ steps.sums.outputs.sums-ipq40xx-generic-25_12_0 }}
+      sums-mvebu-cortexa9-24_10_5: ${{ steps.sums.outputs.sums-mvebu-cortexa9-24_10_5 }}
+      sums-mvebu-cortexa9-25_12_0: ${{ steps.sums.outputs.sums-mvebu-cortexa9-25_12_0 }}
     strategy:
       fail-fast: false
       matrix:
@@ -337,9 +760,23 @@ jobs:
           VERSION="$(ls dist-in/yip-v*-${{ matrix.target }}.tar.gz | sed -E 's/^dist-in\/yip-v(.*)-${{ matrix.target }}\.tar\.gz$/\1/')"
           bash packaging/openwrt/build-openwrt.sh "openwrt/sdk:${{ matrix.sdk }}-${{ matrix.release }}" "$VERSION" bins openwrt
 
-      - name: Install-test in the OpenWrt rootfs
+      - name: Install-test in the OpenWrt rootfs, and upgrade from the previous release
         if: matrix.sdk == 'x86-64'
-        run: bash packaging/openwrt/test-openwrt.sh "openwrt/rootfs:x86-64-${{ matrix.release }}" openwrt
+        run: |
+          sh packaging/scripts/fetch-upgrade-from.sh upgrade-from \
+            openwrt-yip_0.2.1-r1_x86_64.ipk openwrt-yip-rendezvous_0.2.1-r1_x86_64.ipk \
+            openwrt-yip_0.2.1-r1_x86_64.apk openwrt-yip-rendezvous_0.2.1-r1_x86_64.apk
+          bash packaging/openwrt/test-openwrt.sh "openwrt/rootfs:x86-64-${{ matrix.release }}" openwrt upgrade-from
+
+      - name: Record the package hashes
+        id: sums
+        env:
+          SDK: ${{ matrix.sdk }}
+          RELEASE: ${{ matrix.release }}
+        run: |
+          cd openwrt
+          sha256sum -- *
+          echo "sums-$SDK-${RELEASE//./_}=$(sha256sum -- * | base64 -w0)" >> "$GITHUB_OUTPUT"
 
       - name: Upload OpenWrt packages
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
@@ -348,31 +785,81 @@ jobs:
           path: openwrt/*
           if-no-files-found: error
 
+  # The publishing jobs, in this order, one after another: publish-release
+  # (the GitHub release), publish-repos (Pages), then oci-publish (images,
+  # latest last). They share the concurrency group release-publish across
+  # all runs and never cancel each other, so two release runs cannot
+  # interleave; each decides what it may move (packaging/scripts/
+  # release-channel.py) inside the group, from the releases published by
+  # then, so an older tag cannot replace a newer one. GitHub keeps one
+  # waiting job per group: if a third release run reaches it while one
+  # publishes and one waits, the waiting one is cancelled, visibly; re-run
+  # it.
   publish-release:
     name: publish
-    needs: [resolve, build-release, install-sh, test-packages, openwrt]
+    needs: [resolve, build-release, install-sh, test-packages, openwrt, void, oci]
     runs-on: ubuntu-24.04
     permissions:
       contents: write
+      # gh run download: this run's artifacts, by name.
+      actions: read
     if: startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'workflow_dispatch' && inputs.tag != '')
+    concurrency:
+      group: release-publish
+      cancel-in-progress: false
     steps:
       - name: Checkout repository
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           ref: ${{ needs.resolve.outputs.sha }}
 
-      - name: Download all release artifacts
-        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
-        with:
-          pattern: release-*
-          merge-multiple: true
-          path: dist
-
-      - name: Collate SHA256SUMS
+      # By explicit name, then checked against the hashes each build leg
+      # recorded: SHA256SUMS vouches only for what was built, and any file
+      # that is not on the combined list fails the job.
+      - name: Download the release artifacts by name
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
+          names=()
+          for t in x86_64-unknown-linux-musl aarch64-unknown-linux-musl armv7-unknown-linux-musleabihf; do
+            names+=(-n "release-$t")
+          done
+          for sdk in x86-64 armsr-armv8 mediatek-filogic bcm27xx-bcm2711 ipq40xx-generic mvebu-cortexa9; do
+            for rel in 24.10.5 25.12.0; do
+              names+=(-n "release-openwrt-$sdk-$rel")
+            done
+          done
+          gh run download "$GITHUB_RUN_ID" -R "$GITHUB_REPOSITORY" -D artifacts "${names[@]}"
+          mkdir dist
+          # One directory per artifact; no artifact may hold a subdirectory.
+          if find artifacts -mindepth 2 -type d | grep -q .; then
+            echo "an artifact holds a directory" >&2
+            exit 1
+          fi
+          find artifacts -mindepth 2 -type f -exec mv -n -t dist {} +
+          [ -z "$(find artifacts -type f)" ] || { echo "two artifacts hold the same file name" >&2; exit 1; }
+
+      - name: Check the files against the build's hashes
+        env:
+          OUTS: ${{ toJSON(needs.build-release.outputs) }}
+          OUTS_OPENWRT: ${{ toJSON(needs.openwrt.outputs) }}
+        run: |
+          python3 - <<'PY' > build-sums
+          import base64, json, os, sys
+          want = ["sums-" + t for t in ("x86_64-unknown-linux-musl", "aarch64-unknown-linux-musl", "armv7-unknown-linux-musleabihf")]
+          want += [f"sums-{sdk}-{rel}" for sdk in ("x86-64", "armsr-armv8", "mediatek-filogic", "bcm27xx-bcm2711", "ipq40xx-generic", "mvebu-cortexa9") for rel in ("24_10_5", "25_12_0")]
+          outs = {**json.loads(os.environ["OUTS"]), **json.loads(os.environ["OUTS_OPENWRT"])}
+          for k in want:
+              if not outs.get(k):
+                  sys.exit(f"no hashes recorded as {k}")
+              sys.stdout.write(base64.b64decode(outs[k]).decode())
+          PY
           cd dist
-          sha256sum yip-*.tar.gz *.deb *.rpm *.apk *.ipk > SHA256SUMS
-          cat SHA256SUMS
+          sha256sum --strict -c ../build-sums
+          ls -1 | sort > ../have
+          awk '{ print $2 }' ../build-sums | sort > ../want
+          [ -z "$(sort ../want | uniq -d)" ] || { echo "a file name is hashed twice" >&2; exit 1; }
+          diff -u ../want ../have
 
       - name: Resolve release tag
         id: vars
@@ -390,15 +877,65 @@ jobs:
           esac
           echo "tag=$TAG" >> $GITHUB_OUTPUT
 
+      # Whether this release becomes GitHub's latest (install.sh follows
+      # releases/latest): only the highest release, never a pre-release.
+      - name: Decide what this release moves
+        id: channel
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.vars.outputs.tag }}
+        run: |
+          set -o pipefail
+          gh api --paginate "repos/$GITHUB_REPOSITORY/releases?per_page=100" \
+            --jq '.[] | select(.draft == false and .prerelease == false) | .tag_name' > released
+          python3 packaging/scripts/release-channel.py "$TAG" < released | tee -a "$GITHUB_OUTPUT"
+
+      - name: Explain what is not moved
+        if: steps.channel.outputs.latest != 'true'
+        env:
+          TAG: ${{ steps.vars.outputs.tag }}
+        run: |
+          echo "::notice::$TAG is a pre-release or not the highest release, so it does not become GitHub's latest release"
+
+      # A pre-release's .deb, .rpm and .ipk names hold "~" (0.3.0~rc1), which
+      # GitHub renames on upload: rename them first so SHA256SUMS matches.
+      - name: Collate SHA256SUMS
+        run: |
+          cd dist
+          for f in *~*; do
+            [ -e "$f" ] || continue
+            mv -- "$f" "${f//\~/-}"
+          done
+          sha256sum yip-*.tar.gz *.deb *.rpm *.apk *.ipk > SHA256SUMS
+
       - name: Render the AUR PKGBUILD (yip-bin)
         env:
           TAG: ${{ steps.vars.outputs.tag }}
-        run: bash packaging/arch/render-pkgbuild.sh "$TAG" dist/SHA256SUMS > dist/PKGBUILD
+        run: |
+          bash packaging/arch/render-pkgbuild.sh "$TAG" dist/SHA256SUMS > dist/PKGBUILD
+          cp packaging/arch/yip-bin.install dist/
+
+      # Reproducible: the same template gives the same bytes.
+      - name: Render the Void xbps-src template
+        env:
+          TAG: ${{ steps.vars.outputs.tag }}
+        run: |
+          bash packaging/void/render-template.sh "$TAG" dist/SHA256SUMS void-srcpkgs
+          tar --sort=name --mtime='1970-01-01 00:00Z' --owner=0 --group=0 --numeric-owner \
+            -cf - -C void-srcpkgs yip | gzip -9n > dist/void-srcpkg-yip.tar.gz
+
+      - name: Add the rendered files to SHA256SUMS
+        run: |
+          cd dist
+          sha256sum PKGBUILD yip-bin.install void-srcpkg-yip.tar.gz >> SHA256SUMS
+          cat SHA256SUMS
 
       - name: Publish GitHub Release
         uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2.6.2
         with:
           tag_name: ${{ steps.vars.outputs.tag }}
+          prerelease: ${{ steps.channel.outputs.prerelease == 'true' }}
+          make_latest: ${{ steps.channel.outputs.latest == 'true' && 'true' || 'false' }}
           files: |
             dist/yip-*.tar.gz
             dist/*.deb
@@ -407,4 +944,174 @@ jobs:
             dist/*.ipk
             dist/SHA256SUMS
             dist/PKGBUILD
+            dist/yip-bin.install
+            dist/void-srcpkg-yip.tar.gz
           generate_release_notes: true
+
+  # Publish the release-key repositories from sign-repos to GitHub Pages, on
+  # a v* tag push of a release only, and only if it is the highest release.
+  # Pages must use "GitHub Actions" as its source, and the github-pages
+  # environment must allow v* tags (packaging/README.md).
+  publish-repos:
+    name: publish package repositories
+    needs: [resolve, sign-repos, publish-release]
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') && !contains(github.ref_name, '-') && needs.sign-repos.outputs.signed == 'true'
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      pages: write
+      id-token: write
+    concurrency:
+      group: release-publish
+      cancel-in-progress: false
+    environment:
+      name: github-pages
+      url: ${{ steps.deploy.outputs.page_url }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          ref: ${{ needs.resolve.outputs.sha }}
+          sparse-checkout: packaging/scripts
+
+      - name: Decide whether this release moves the repositories
+        id: channel
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          set -o pipefail
+          gh api --paginate "repos/$GITHUB_REPOSITORY/releases?per_page=100" \
+            --jq '.[] | select(.draft == false and .prerelease == false) | .tag_name' > released
+          python3 packaging/scripts/release-channel.py "$TAG" --require-released < released | tee -a "$GITHUB_OUTPUT"
+
+      - name: Explain the skip
+        if: steps.channel.outputs.latest != 'true'
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          echo "::notice::$TAG is not the highest release: the package repositories on Pages stay as they are"
+
+      - name: Download the package repositories
+        if: steps.channel.outputs.latest == 'true'
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: ${{ needs.sign-repos.outputs.artifact }}
+          path: pages
+
+      # Exactly the tar sign-repos packed, by the hash it recorded. Pages
+      # then deploys that same artifact (artifact_name below), unrepacked.
+      - name: Check the Pages artifact against sign-repos' hash
+        if: steps.channel.outputs.latest == 'true'
+        env:
+          SITE_SHA256: ${{ needs.sign-repos.outputs.site-sha256 }}
+        run: |
+          [ -n "$SITE_SHA256" ] || { echo "sign-repos recorded no site hash" >&2; exit 1; }
+          [ "$(ls -A pages)" = artifact.tar ] || { echo "the artifact must hold artifact.tar only" >&2; ls -A pages >&2; exit 1; }
+          echo "$SITE_SHA256  artifact.tar" > site.sha256
+          (cd pages && sha256sum --strict -c ../site.sha256)
+
+      - name: Deploy to GitHub Pages
+        if: steps.channel.outputs.latest == 'true'
+        id: deploy
+        uses: actions/deploy-pages@d6db90164ac5ed86f2b6aed7e0febac5b3c0c03e # v4.0.5
+        with:
+          artifact_name: ${{ needs.sign-repos.outputs.artifact }}
+
+  # Push the images oci built and tested, unchanged, on a v* tag push:
+  # each by digest, signed with cosign (keyless, GitHub OIDC) and verified,
+  # then its <version> tag, then <major>.<minor> and latest if this is the
+  # highest release (of the line, of all), latest last
+  # (packaging/oci/publish-images.sh). After the GitHub release, install.sh's
+  # tests and Pages. Any failure before it stops it. sign-repos and
+  # publish-repos may be skipped only for a known reason: sign-repos on a
+  # pre-release, publish-repos on a pre-release or when sign-repos found no
+  # key (it succeeded with signed != 'true'). A release that is not the
+  # highest still runs publish-repos, which then deploys nothing. A dispatch
+  # from main never pushes, so the cosign identity is always
+  # .../release.yml@refs/tags/v*.
+  oci-publish:
+    name: publish images
+    needs: [resolve, install-sh, oci, publish-release, sign-repos, publish-repos]
+    if: >-
+      !cancelled() && github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+      && needs.oci.result == 'success' && needs.install-sh.result == 'success'
+      && needs.publish-release.result == 'success'
+      && (needs.sign-repos.result == 'success'
+          || (needs.sign-repos.result == 'skipped' && contains(github.ref_name, '-')))
+      && (needs.publish-repos.result == 'success'
+          || (needs.publish-repos.result == 'skipped'
+              && (contains(github.ref_name, '-')
+                  || (needs.sign-repos.result == 'success' && needs.sign-repos.outputs.signed != 'true'))))
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      packages: write
+      id-token: write
+    concurrency:
+      group: release-publish
+      cancel-in-progress: false
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          ref: ${{ needs.resolve.outputs.sha }}
+          sparse-checkout: packaging
+
+      - name: Download the OCI archives
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          pattern: oci-*
+          merge-multiple: true
+          path: oci
+
+      - name: Check the archives against the oci job's hashes
+        env:
+          SHA_YIPD: ${{ needs.oci.outputs.sha256-yipd }}
+          SHA_YIP_RENDEZVOUS: ${{ needs.oci.outputs.sha256-yip-rendezvous }}
+          SHA_YIP_CTRL: ${{ needs.oci.outputs.sha256-yip-ctrl }}
+        run: |
+          {
+            echo "$SHA_YIPD  oci/yipd.tar"
+            echo "$SHA_YIP_RENDEZVOUS  oci/yip-rendezvous.tar"
+            echo "$SHA_YIP_CTRL  oci/yip-ctrl.tar"
+          } | sha256sum --strict -c -
+
+      - name: Decide what this release moves
+        id: channel
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          set -o pipefail
+          gh api --paginate "repos/$GITHUB_REPOSITORY/releases?per_page=100" \
+            --jq '.[] | select(.draft == false and .prerelease == false) | .tag_name' > released
+          if [[ "$TAG" == *-* ]]; then
+            python3 packaging/scripts/release-channel.py "$TAG" < released | tee -a "$GITHUB_OUTPUT"
+          else
+            python3 packaging/scripts/release-channel.py "$TAG" --require-released < released | tee -a "$GITHUB_OUTPUT"
+          fi
+
+      - name: Log in to GHCR
+        uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3.7.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Install cosign
+        uses: sigstore/cosign-installer@398d4b0eeef1380460a10c8013a76f728fb906ac # v3.9.1
+
+      - name: Push, sign and tag the images
+        env:
+          TAG: ${{ github.ref_name }}
+          IMAGE_PREFIX: ghcr.io/${{ github.repository_owner }}
+          DIGEST_yipd: ${{ needs.oci.outputs.digest-yipd }}
+          DIGEST_yip_rendezvous: ${{ needs.oci.outputs.digest-yip-rendezvous }}
+          DIGEST_yip_ctrl: ${{ needs.oci.outputs.digest-yip-ctrl }}
+          COSIGN_IDENTITY: ${{ github.server_url }}/${{ github.workflow_ref }}
+          MOVE_MINOR: ${{ steps.channel.outputs.minor_latest }}
+          MOVE_LATEST: ${{ steps.channel.outputs.latest }}
+        run: |
+          SKOPEO="$PWD/packaging/oci/skopeo.sh" SKOPEO_DIR="$PWD/oci" \
+            bash packaging/oci/publish-images.sh oci "$TAG" "$MOVE_MINOR" "$MOVE_LATEST"
