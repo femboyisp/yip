@@ -731,4 +731,52 @@ mod tests {
             server.await.unwrap();
         }
     }
+
+    #[tokio::test]
+    async fn a_slow_upstream_is_asked_once() {
+        let sock = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let addr = sock.local_addr().unwrap();
+        let raw = sample_query_bytes(7);
+        let server = tokio::spawn(async move {
+            let mut buf = [0u8; 512];
+            let (n, src) = sock.recv_from(&mut buf).await.unwrap();
+            let mut again = [0u8; 512];
+            let second = tokio::time::timeout(Duration::from_millis(100), sock.recv(&mut again));
+            let asked_twice = second.await.is_ok();
+            sock.send_to(&answered(&buf[..n]), src).await.unwrap();
+            asked_twice
+        });
+        // The second packet is due after half of this.
+        let got = exchange_udp(&raw, 7, addr, Duration::from_secs(10)).await;
+        assert_eq!(got.unwrap(), answered(&raw));
+        assert!(!server.await.unwrap());
+    }
+
+    #[tokio::test]
+    async fn the_shortest_tcp_answer_is_a_header() {
+        for len in [DNS_HEADER_LEN - 1, DNS_HEADER_LEN, DNS_HEADER_LEN + 1] {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let raw = sample_query_bytes(7);
+            // A refusal without the question.
+            let mut body = vec![0, 7, 0x81, 0x85];
+            body.resize(len, 0);
+            let sent = body.clone();
+            let server = tokio::spawn(async move {
+                let (mut s, _) = listener.accept().await.unwrap();
+                let mut query = vec![0u8; 2 + sample_query_bytes(7).len()];
+                s.read_exact(&mut query).await.unwrap();
+                let mut out = (sent.len() as u16).to_be_bytes().to_vec();
+                out.extend_from_slice(&sent);
+                s.write_all(&out).await.unwrap();
+            });
+            let got = exchange_tcp(&raw, 7, addr, Duration::from_secs(5)).await;
+            if len < DNS_HEADER_LEN {
+                assert_eq!(got, Err(UpstreamExchangeError::Io), "{len}");
+            } else {
+                assert_eq!(got, Ok(body), "{len}");
+            }
+            server.await.unwrap();
+        }
+    }
 }
