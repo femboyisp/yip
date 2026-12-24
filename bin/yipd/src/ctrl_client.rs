@@ -362,7 +362,6 @@ pub struct CtrlSyncClient {
     rx: mpsc::Receiver<NetmapDelta>,
     last_rev: Arc<AtomicU64>,
     stop: Arc<AtomicBool>,
-    controller: Arc<std::sync::Mutex<Vec<std::net::SocketAddr>>>,
     /// The key frames are verified against now (it moves on a rotation).
     pin: SharedPin,
     /// `control_require_signed_map`: with no pin, the map is refused.
@@ -427,7 +426,6 @@ impl CtrlSyncClient {
         resolve: Resolver,
     ) -> Result<Self, String> {
         let ep = parse_ctrl_url(control_url, opts)?;
-        let controller = ep.resolved_handle();
         let trust = NetmapTrust {
             mesh_id: mesh_id.clone(),
             node_id: node_id.clone(),
@@ -490,7 +488,6 @@ impl CtrlSyncClient {
             rx,
             last_rev,
             stop,
-            controller,
             pin: shown,
             require: pin_require,
         })
@@ -507,13 +504,6 @@ impl CtrlSyncClient {
     /// controller's map is refused rather than taken unverified.
     pub fn requires_signed_map(&self) -> bool {
         self.require
-    }
-
-    /// The controller's addresses as last resolved (empty before the first
-    /// attempt).
-    pub fn controller_ips(&self) -> Vec<std::net::IpAddr> {
-        let g = self.controller.lock().unwrap_or_else(|e| e.into_inner());
-        g.iter().map(|a| a.ip()).collect()
     }
 
     /// Last revision received from the controller.

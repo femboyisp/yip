@@ -1200,13 +1200,6 @@ fn create_peer_manager(
     Ok(manager)
 }
 
-fn should_assign_mesh_ipv4(
-    local_ipv4: Option<(std::net::Ipv4Addr, u8)>,
-    extra_v4_routes: &[(std::net::Ipv4Addr, u8)],
-) -> bool {
-    local_ipv4.is_some() || !extra_v4_routes.is_empty()
-}
-
 #[cfg(test)]
 fn should_forward_to_shard0(
     shard_id: usize,
@@ -1260,17 +1253,10 @@ pub fn run_sharded(config: Config, num_shards: usize) -> io::Result<()> {
     }
 
     let local_addr = crate::addr::node_addr(&config.local_public);
-    crate::tunnel::assign_mesh_address_from_config(&config, local_addr);
     let local_ipv4 = config
         .node_ipv4
         .or_else(|| config.cert.as_ref().and_then(|c| c.node_ipv4()));
-    let mut extra_v4_routes = Vec::new();
-    for cidrs in config.peer_allowed_ips.values() {
-        extra_v4_routes.extend(cidrs.iter().copied());
-    }
-    if should_assign_mesh_ipv4(local_ipv4, &extra_v4_routes) {
-        crate::tunnel::assign_mesh_ipv4(&config.device, local_ipv4, &extra_v4_routes);
-    }
+    crate::tunnel::assign_mesh_addresses(&config.device, local_addr, local_ipv4);
 
     let mut sockets =
         crate::port::bind_udp_reuseport(config.listen, config.listen_port_auto, num_shards)?;
@@ -1395,6 +1381,8 @@ pub fn run_sharded(config: Config, num_shards: usize) -> io::Result<()> {
                 // the bound one (#467).
                 manager.set_listen_addr(configured_listen);
                 manager.set_bound_listen_addr(cfg.listen);
+                manager
+                    .start_route_sync(&cfg.device, crate::tunnel::should_install_mesh_prefix(&cfg));
                 if shard_id == 0 {
                     let control_handle = if let Some(ref path) = cfg.control_socket {
                         Some(crate::control::ControlHandle::bind_configured(
@@ -3257,16 +3245,6 @@ mod tests {
 
     #[test]
     fn sharding_helpers_and_create_peer_manager_boundaries() {
-        assert!(!should_assign_mesh_ipv4(None, &[]));
-        assert!(should_assign_mesh_ipv4(
-            Some((std::net::Ipv4Addr::new(10, 0, 0, 1), 24)),
-            &[]
-        ));
-        assert!(should_assign_mesh_ipv4(
-            None,
-            &[(std::net::Ipv4Addr::new(10, 1, 0, 0), 16)]
-        ));
-
         let mut cfg = crate::config::Config::parse(
             "local_private=0101010101010101010101010101010101010101010101010101010101010101\n\
              local_public=0202020202020202020202020202020202020202020202020202020202020202\n\

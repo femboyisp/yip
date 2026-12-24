@@ -1307,6 +1307,8 @@ pub fn dispatch_cmd(
                 mesh_ipv4: pm.local_ipv4().map(|(ip, prefix)| format!("{ip}/{prefix}")),
                 relays: pm.relay_status(),
                 netmap_key: pm.netmap_key_status(),
+                routes_not_installed: pm.routes_not_installed(),
+                route_warnings: pm.route_warnings(),
                 device_name: pm.resolved_local_device_name(),
                 network_name: Some(pm.network_name().to_string()),
                 dns_suffix: Some(pm.dns_suffix().to_string()),
@@ -1365,18 +1367,24 @@ pub fn dispatch_cmd(
             };
             if let Some(tr) = transport {
                 match pm.add_peer_with_transport(cfg, Some(tr)) {
-                    Ok(()) => ControlResponse::Ack {
-                        ok: true,
-                        message: "peer added".into(),
-                    },
+                    Ok(()) => {
+                        pm.sync_kernel_routes();
+                        ControlResponse::Ack {
+                            ok: true,
+                            message: "peer added".into(),
+                        }
+                    }
                     Err(e) => ControlResponse::err(e),
                 }
             } else {
                 match pm.add_peer(cfg) {
-                    Ok(()) => ControlResponse::Ack {
-                        ok: true,
-                        message: "peer added".into(),
-                    },
+                    Ok(()) => {
+                        pm.sync_kernel_routes();
+                        ControlResponse::Ack {
+                            ok: true,
+                            message: "peer added".into(),
+                        }
+                    }
                     Err(e) => ControlResponse::err(e),
                 }
             }
@@ -1395,10 +1403,13 @@ pub fn dispatch_cmd(
                 }
             };
             match pm.remove_peer(&pk) {
-                Ok(()) => ControlResponse::Ack {
-                    ok: true,
-                    message: "peer removed".into(),
-                },
+                Ok(()) => {
+                    pm.sync_kernel_routes();
+                    ControlResponse::Ack {
+                        ok: true,
+                        message: "peer removed".into(),
+                    }
+                }
                 Err(e) => ControlResponse::err(e),
             }
         }
@@ -1933,6 +1944,21 @@ pub fn sparkline(values: &[f64]) -> String {
         .collect()
 }
 
+/// One line per reason, its routes first.
+fn not_routed(routes: &[RouteNotInstalled]) -> Vec<String> {
+    let mut by_reason: Vec<(&str, Vec<String>)> = Vec::new();
+    for r in routes {
+        match by_reason.iter_mut().find(|(why, _)| *why == r.reason) {
+            Some((_, l)) => l.push(r.route.clone()),
+            None => by_reason.push((&r.reason, vec![r.route.clone()])),
+        }
+    }
+    by_reason
+        .iter()
+        .map(|(why, l)| format!("{}: {why}", short_list(l, 4)))
+        .collect()
+}
+
 /// Format the text output for CLI daemon status.
 pub fn format_cli_status(resp: &ControlResponse) -> Result<String, &str> {
     match resp {
@@ -1951,6 +1977,8 @@ pub fn format_cli_status(resp: &ControlResponse) -> Result<String, &str> {
             mesh_ipv4,
             relays,
             netmap_key,
+            routes_not_installed,
+            route_warnings,
             device_name,
             network_name,
             dns_suffix,
@@ -2016,6 +2044,12 @@ pub fn format_cli_status(resp: &ControlResponse) -> Result<String, &str> {
                 Some(key) => {
                     let _ = writeln!(out, "  Netmap:     \x1b[32mverified\x1b[0m (key {key})");
                 }
+            }
+            for text in not_routed(routes_not_installed) {
+                let _ = writeln!(out, "  Not routed: \x1b[33m{text}\x1b[0m");
+            }
+            for text in route_warnings {
+                let _ = writeln!(out, "  Routes:     \x1b[33m{text}\x1b[0m");
             }
             if *spsc_queue_drops > 0 {
                 let _ = writeln!(out, "  Ring Drops: \x1b[31m{spsc_queue_drops}\x1b[0m");
@@ -4555,6 +4589,8 @@ mod tests {
             mesh_ipv4: None,
             relays: Vec::new(),
             netmap_key: None,
+            routes_not_installed: Vec::new(),
+            route_warnings: Vec::new(),
             device_name: None,
             network_name: None,
             dns_suffix: None,
@@ -4581,6 +4617,8 @@ mod tests {
             mesh_ipv4: None,
             relays: Vec::new(),
             netmap_key: None,
+            routes_not_installed: Vec::new(),
+            route_warnings: Vec::new(),
             device_name: None,
             network_name: None,
             dns_suffix: None,
@@ -4619,6 +4657,8 @@ mod tests {
             mesh_ipv4: None,
             relays: Vec::new(),
             netmap_key: None,
+            routes_not_installed: Vec::new(),
+            route_warnings: Vec::new(),
             device_name: None,
             network_name: None,
             dns_suffix: None,
@@ -4647,6 +4687,8 @@ mod tests {
                 mesh_ipv4: None,
                 relays: Vec::new(),
                 netmap_key,
+                routes_not_installed: Vec::new(),
+                route_warnings: Vec::new(),
                 device_name: None,
                 network_name: None,
                 dns_suffix: None,
@@ -4666,6 +4708,51 @@ mod tests {
         assert!(text.contains("refused"), "{text}");
         assert!(text.contains("(no pin: set control_public=)"), "{text}");
         assert!(!text.contains("verified"), "{text}");
+    }
+
+    #[test]
+    fn status_shows_the_routes_that_are_not_in() {
+        let with = |routes: &[(&str, &str)]| {
+            format_cli_status(&ControlResponse::Status {
+                ok: true,
+                version: "0.1.0".into(),
+                node_addr: "fd00::1".into(),
+                device: "yip0".into(),
+                public_key: "".into(),
+                listen_port: 0,
+                network_id: "".into(),
+                peers_count: 0,
+                uptime_secs: 1,
+                ca_status: None,
+                spsc_queue_drops: 0,
+                mesh_ipv4: None,
+                relays: Vec::new(),
+                netmap_key: None,
+                routes_not_installed: routes
+                    .iter()
+                    .map(|(route, reason)| RouteNotInstalled {
+                        route: route.to_string(),
+                        reason: reason.to_string(),
+                    })
+                    .collect(),
+                route_warnings: routes.iter().map(|r| format!("about {}", r.0)).collect(),
+                device_name: None,
+                network_name: None,
+                dns_suffix: None,
+            })
+            .unwrap()
+        };
+        assert!(!with(&[]).contains("Not routed"));
+        let full = crate::ctrl_routes::FULL_TUNNEL;
+        let text = with(&[("0.0.0.0/0", full), ("10.9.0.0/16", "x"), ("::/0", full)]);
+        assert_eq!(text.matches("Not routed:").count(), 2, "{text}");
+        assert!(text.contains(&format!("0.0.0.0/0, ::/0: {full}")), "{text}");
+        assert!(text.contains("10.9.0.0/16: x"), "{text}");
+        assert!(
+            text.contains("Routes:     \x1b[33mabout 10.9.0.0/16"),
+            "{text}"
+        );
+        assert!(text.contains("not supported yet"), "{text}");
     }
 
     #[test]
@@ -6782,6 +6869,8 @@ mod tests {
             device_name: Some("workstation".into()),
             network_name: Some("corp".into()),
             dns_suffix: Some("internal".into()),
+            routes_not_installed: Vec::new(),
+            route_warnings: Vec::new(),
         };
         let rendered_status = format_cli_status(&status).expect("status should format");
         assert!(

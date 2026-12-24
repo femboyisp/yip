@@ -6748,6 +6748,23 @@ fn reload_flags_a_changed_secondary_relay_as_restart_required() {
         added.summary()
     );
 
+    // A full tunnel (#573) is in the reply, after what else it says.
+    let full = reload(
+        &mut pm,
+        &format!(
+            "rendezvous_secondary=203.0.113.2:51821\n[peer]\npublic_key={}\n\
+             allowed_ips=0.0.0.0/0,192.168.7.0/24\n",
+            "04".repeat(32)
+        ),
+    );
+    let text = full.summary();
+    assert!(text.contains("restart required"), "{text}");
+    assert!(
+        text.contains("\nwarning: not routed: 0.0.0.0/0: a full tunnel is not supported yet"),
+        "{text}"
+    );
+    assert!(added.warning.is_none());
+
     // Configured at start: the same value is quiet, another one or none is flagged.
     pm.set_configured_secondary(Some(crate::config::Rendezvous::Udp(
         "203.0.113.2:51821".parse().unwrap(),
