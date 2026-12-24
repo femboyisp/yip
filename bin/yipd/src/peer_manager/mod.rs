@@ -4212,19 +4212,20 @@ impl PeerManager {
         self.static_allowed_v6.remove(pubkey);
         let node = node_id(pubkey);
         let Some(&idx) = self.by_node.get(&node) else {
+            self.refresh_allowed_ips();
             if held_by_ctrl {
-                self.refresh_allowed_ips();
                 self.sync_ctrl_kernel_routes();
             }
             return Err("peer not found");
         };
 
         let was_static = self.peers[idx].is_static;
-        if held_by_ctrl {
-            // Rebuilt without its controller routes before step 2 drops
-            // the rest of its routes.
-            self.refresh_allowed_ips();
-        }
+        // Rebuilt without its static and controller routes before step 2
+        // drops the rest of its routes, in every case: a route of its
+        // that covered part of a controller prefix changes which
+        // addresses the controller yields, and the workers get that
+        // before the removal.
+        self.refresh_allowed_ips();
 
         // 1. Tear down live session if established (removes conn_tags from by_tag).
         // The peer is removed below, so its path state's clock is moot.

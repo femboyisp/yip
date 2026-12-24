@@ -913,6 +913,8 @@ impl PeerManager {
             Some(m) => m.on_gossip(msg, now_secs()),
             None => return DispatchOut::None,
         };
+        // As for gossip on a direct path: owners may have changed.
+        self.reconcile_v4_owners();
         self.rebuild_name_table();
         if replies.is_empty() {
             return DispatchOut::None;

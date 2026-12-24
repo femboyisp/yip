@@ -608,6 +608,10 @@ fn available_cores() -> usize {
     std::thread::available_parallelism().map_or(1, std::num::NonZero::get)
 }
 
+/// Mesh IPv4s with their directory owner (`None`: contested), sorted;
+/// shared, as [`ShardMsg::CtrlYieldV4`] carries it to every worker.
+pub type V4Owners = std::sync::Arc<Vec<(std::net::Ipv4Addr, Option<[u8; 32]>)>>;
+
 /// Message passed across worker shards via lock-free SPSC ring buffers.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ShardMsg {
@@ -671,10 +675,11 @@ pub enum ShardMsg {
         peer_pk: [u8; 32],
         routes: Vec<(std::net::Ipv4Addr, u8)>,
     },
-    /// Shard 0's mesh IPv4s under a controller route that the directory
-    /// gives to another member, with that member: workers route none of
-    /// them to the controller's peer. The whole set, sent when it changes.
-    CtrlYieldV4(Vec<(std::net::Ipv4Addr, [u8; 32])>),
+    /// Shard 0's mesh IPv4 owners (`None`: contested), which a controller
+    /// route yields to. The whole set, shared, sent when it changes; a
+    /// newer one replaces one still owed (it depends on the owners only,
+    /// not on any route message, so its place in the stream is free).
+    CtrlYieldV4(V4Owners),
     /// Shard 0 handed a controller peer back (the controller released it,
     /// the operator added it, a reload lists it, or it became a root):
     /// worker shards drop its controller state too, keep the peer, and
@@ -1093,8 +1098,14 @@ pub(crate) fn share_with_shards<const CAP: usize>(
                 | ShardMsg::NetmapDelta(_)
                 | ShardMsg::RelayAddrs(_)
                 | ShardMsg::CtrlRoutesV4 { .. }
-                | ShardMsg::CtrlYieldV4(_)
                 | ShardMsg::CtrlPeerReleased { .. }) => {
+                    if owe(owed, m) {
+                        stuck.push(i);
+                    }
+                }
+                // Only the newest set of owners counts.
+                m @ ShardMsg::CtrlYieldV4(_) => {
+                    owed.retain(|o| !matches!(o, ShardMsg::CtrlYieldV4(_)));
                     if owe(owed, m) {
                         stuck.push(i);
                     }

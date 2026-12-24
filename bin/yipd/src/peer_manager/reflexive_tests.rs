@@ -3928,3 +3928,166 @@ fn an_owner_that_leaves_the_directory_gives_the_address_back_to_the_controller_r
     // c still owns its address.
     assert_eq!(worker.route_table_v4.lookup(CLAIMED_V4), None);
 }
+
+/// `a` with member `c` (admitted, no session) owning [`CLAIMED_V4`] (or
+/// contesting it, with `rival_not_before == 150`), and controller peer
+/// `b` listed with `ctrl` and holding `cert` as its cert routes.
+fn ctrl_peer_with_routes(
+    rival_not_before: u64,
+    ctrl: (Ipv4Addr, u8),
+    cert: Vec<(Ipv4Addr, u8)>,
+) -> (Node, Node, [u8; 32]) {
+    let (mut a, c) = claimed_v4_pair(rival_not_before);
+    let b = [47u8; 32];
+    a.pm.admit_member(b, vec!["203.0.113.47:443".parse().unwrap()], 0);
+    a.pm.ctrl_peers.insert(b);
+    a.pm.ctrl_routes_v4.insert(b, vec![ctrl]);
+    a.pm.install_owned_v4_routes(b, cert);
+    a.pm.refresh_allowed_ips();
+    (a, c, b)
+}
+
+/// An IPv4 packet from `src` to `dst`.
+fn ipv4_pkt_from(src: Ipv4Addr, dst: Ipv4Addr) -> Vec<u8> {
+    let mut p = ipv4_pkt_to(dst);
+    p[12..16].copy_from_slice(&src.octets());
+    p
+}
+
+/// A controller default route for `b`, whose certificate also grants it
+/// `10.99.0.0/16`: `c`'s address under it goes to nobody while `c` has no
+/// session (so `b` may not send from it either), and to `c` once it has
+/// one. A config reload keeps it so.
+#[test]
+fn a_controller_peers_longer_cert_route_does_not_take_an_owners_address() {
+    let (mut a, mut c, b) = ctrl_peer_with_routes(
+        100,
+        ("0.0.0.0".parse().unwrap(), 0),
+        vec![("10.99.0.0".parse().unwrap(), 16)],
+    );
+    let elsewhere: Ipv4Addr = "10.99.3.3".parse().unwrap();
+    assert_eq!(a.pm.route_table_v4.lookup(elsewhere), Some(b));
+    assert_eq!(a.pm.route_table_v4.lookup(CLAIMED_V4), None);
+    let bi = a.pm.index_of_pubkey(&b).unwrap();
+    let spoofed = ipv4_pkt_from(CLAIMED_V4, "10.99.0.1".parse().unwrap());
+    assert!(!a.pm.verify_ingress_ipv4(bi, &spoofed));
+
+    let p = generate_keypair().public;
+    let conf = write_conf_on(&a, &p, true, "yield-reload", "yip0", None);
+    a.pm.reload_config(Some(conf.to_str().unwrap())).unwrap();
+    assert!(a
+        .pm
+        .route_table_v4
+        .ctrl_yield()
+        .contains(&(CLAIMED_V4, Some(c.kp.public))));
+    assert_eq!(a.pm.route_table_v4.lookup(CLAIMED_V4), None);
+    let _ = std::fs::remove_dir_all(conf.parent().unwrap());
+
+    assert!(dial(&mut a, &mut c, "203.0.113.41:443", 0));
+    assert_eq!(a.pm.route_table_v4.lookup(CLAIMED_V4), Some(c.kp.public));
+    let bi = a.pm.index_of_pubkey(&b).unwrap();
+    let ci = a.pm.index_of_pubkey(&c.kp.public).unwrap();
+    assert!(!a.pm.verify_ingress_ipv4(bi, &spoofed));
+    assert!(a.pm.verify_ingress_ipv4(ci, &spoofed));
+}
+
+/// A contested mesh IPv4 (two certificates tie) under a controller route
+/// goes to nobody, not to the controller's peer.
+#[test]
+fn a_contested_address_under_a_controller_route_goes_nowhere() {
+    let (a, _c, b) = ctrl_peer_with_routes(150, ("10.99.0.0".parse().unwrap(), 24), vec![]);
+    assert_eq!(
+        a.pm.membership.as_ref().unwrap().v4_claim(&CLAIMED_V4),
+        crate::membership::V4Claim::Contested
+    );
+    assert_eq!(a.pm.route_table_v4.lookup(CLAIMED_V4), None);
+    assert_eq!(
+        a.pm.route_table_v4.lookup("10.99.0.77".parse().unwrap()),
+        Some(b)
+    );
+}
+
+/// Removing an operator peer whose route covered an owner's address under
+/// a controller prefix leaves that address the owner's, not the
+/// controller's peer's, on shard 0 and the worker.
+#[test]
+fn removing_an_operator_route_over_an_owners_address_keeps_it_the_owners() {
+    let (mut a, _b, c, mut worker) = owner_under_ctrl_prefix();
+    let (tx, rx) = yip_io::spsc::spsc_channel::<crate::sharding::ShardMsg, 64>();
+    let tx = [None, Some(tx)];
+    let p = generate_keypair().public;
+    let conf = write_conf_on(&a, &p, true, "yield-rm", "yip0", Some("10.99.0.0/25"));
+    a.pm.reload_config(Some(conf.to_str().unwrap())).unwrap();
+    deliver(&mut a, &mut worker, &tx, &rx);
+    assert_eq!(
+        a.pm.route_table_v4.lookup(CLAIMED_V4),
+        Some(p),
+        "the operator's"
+    );
+    a.pm.remove_peer(&p).unwrap();
+    deliver(&mut a, &mut worker, &tx, &rx);
+    assert_eq!(a.pm.route_table_v4.lookup(CLAIMED_V4), None);
+    assert_eq!(worker.route_table_v4.lookup(CLAIMED_V4), None);
+    let _ = c;
+    let _ = std::fs::remove_dir_all(conf.parent().unwrap());
+}
+
+/// Owners sets meeting a full worker queue: only the newest is owed.
+#[test]
+fn only_the_newest_owner_set_is_owed_to_a_full_worker() {
+    use crate::sharding::{share_with_shards, ShardMsg};
+    let (mut a, _m, mut worker) = shard0_and_worker(100);
+    let (tx, rx) = yip_io::spsc::spsc_channel::<ShardMsg, 4>();
+    let tx = [None, Some(tx)];
+    fill(&tx);
+    let older = std::sync::Arc::new(vec![(CLAIMED_V4, Some([5u8; 32]))]);
+    let newer = std::sync::Arc::new(vec![(CLAIMED_V4, Some([6u8; 32]))]);
+    a.pm.shard_msgs.push(ShardMsg::CtrlYieldV4(older));
+    share_with_shards(&mut a.pm, &tx);
+    a.pm.shard_msgs
+        .push(ShardMsg::CtrlYieldV4(std::sync::Arc::clone(&newer)));
+    share_with_shards(&mut a.pm, &tx);
+    while rx.pop().is_some() {}
+    let mut got = Vec::new();
+    for _ in 0..4 {
+        share_with_shards(&mut a.pm, &tx);
+        got.extend(drain_into(&mut worker, &rx));
+    }
+    let sets: Vec<_> = got
+        .iter()
+        .filter(|m| matches!(m, ShardMsg::CtrlYieldV4(_)))
+        .collect();
+    assert_eq!(
+        sets,
+        vec![&ShardMsg::CtrlYieldV4(std::sync::Arc::clone(&newer))]
+    );
+    assert_eq!(worker.route_table_v4.ctrl_yield(), &newer);
+}
+
+/// An owner that gets its own `/32` back while another of its addresses
+/// stays withheld keeps its withheld mark.
+#[test]
+fn an_owner_with_a_second_withheld_address_stays_marked() {
+    let (mut a, mut m) = claimed_v4_pair(100);
+    assert!(dial(&mut a, &mut m, "203.0.113.41:443", 0));
+    let now = now_secs();
+    let dir = a.pm.membership.as_mut().unwrap();
+    assert!(dir.ingest_record(
+        v4_record_until([48; 32], 49, OTHER_V4, 200, now + 800 * 86_400),
+        now
+    ));
+    a.pm.install_owned_v4_routes(m.kp.public, vec![(CLAIMED_V4, 32), (OTHER_V4, 32)]);
+    assert!(a.pm.route_table_v4.cert_withheld(&m.kp.public));
+    // Any owner change runs the reconcile again.
+    let dir = a.pm.membership.as_mut().unwrap();
+    assert!(dir.ingest_record(
+        v4_record_until([52; 32], 53, "10.99.0.12".parse().unwrap(), 200, now + 600),
+        now
+    ));
+    a.pm.reconcile_v4_owners();
+    assert_eq!(
+        a.pm.route_table_v4.cert_routes_for(&m.kp.public),
+        vec![(CLAIMED_V4, 32)]
+    );
+    assert!(a.pm.route_table_v4.cert_withheld(&m.kp.public));
+}
