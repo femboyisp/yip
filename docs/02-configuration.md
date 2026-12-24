@@ -886,7 +886,8 @@ Within one step, the node whose certificate was first issued earliest wins, then
 - The operator's aliases and the controller's names are local to one node: another node can know the same peer by another name.
 - `name_source` says how far to trust a name; `name_collision` does not. Any member can set the flag on an alias or a pinned name by claiming the same name, which takes nothing from the holder, and it is not set for a free name that a member simply claimed.
 - A suffixed name (`web-2`) is not stable: it can pass to another node when a member joins, leaves or renames itself.
-- Any member can take a name nobody else claims. A name from gossip is not stable without a suffix either: it moves to a member with an older certificate that claims it.
+- Only the operator's aliases and names pinned in certificates can be relied on. An operator's alias always wins, whatever a certificate, a member or the controller calls another node. (Two aliases that come out as the same DNS label are the operator's to tell apart: one gets a suffix.)
+- A name a node gives itself is a convenience: any member can take it while it is free, and a member with an older certificate can take it from a node already using it. Nodes do not keep the current holder, because each would then decide by what it heard first and they would disagree about the name. Pin the name or set an alias if it must stay.
 - A name's IPv4 can be missing (no address, or two members contest it), and for a member that is not a peer yet it can be routed to another peer by `allowed_ips`.
 - Above 256 names the table can be about a second behind.
 - With several shards, only shard 0's table is complete: the workers' have no names from gossip or from the mesh's certificates. `yipctl` asks shard 0.

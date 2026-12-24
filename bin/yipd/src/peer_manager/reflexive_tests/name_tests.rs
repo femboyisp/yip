@@ -780,3 +780,147 @@ fn a_target_that_is_also_another_peers_name_is_ambiguous() {
     }
     assert_eq!(a.pm.peer_index_for_command("nobody"), Ok(None));
 }
+
+/// What the DNS server answers from the manager's current snapshot:
+/// addresses, or the names a PTR query gets.
+fn dns(pm: &PeerManager, name: &str, qtype: yip_dns::wire::QType) -> Vec<String> {
+    use yip_dns::wire::RData;
+    let handle = pm.dns_handle().expect("DNS runs");
+    let snap = handle.snapshot();
+    let labels: Vec<String> = name.split('.').map(str::to_ascii_lowercase).collect();
+    let mut qname_raw = Vec::new();
+    for l in &labels {
+        qname_raw.push(u8::try_from(l.len()).unwrap());
+        qname_raw.extend_from_slice(l.as_bytes());
+    }
+    qname_raw.push(0);
+    let query = yip_dns::wire::DnsQuery {
+        id: 1,
+        rd: true,
+        opcode: 0,
+        qname_raw,
+        qname_labels_lower: labels,
+        qtype: qtype.to_u16(),
+        qclass: 1,
+        edns: None,
+    };
+    let action = yip_dns::resolver::resolve_query(
+        &query,
+        &snap.names,
+        &snap.mesh_domain,
+        snap.mesh_ipv4_cidr,
+        &snap.split,
+        false,
+        None,
+    );
+    let yip_dns::resolver::DnsAction::Respond(resp) = action else {
+        panic!("{name} is a mesh query");
+    };
+    resp.answers
+        .iter()
+        .map(|rr| match &rr.rdata {
+            RData::A(ip) => ip.to_string(),
+            RData::Aaaa(ip) => ip.to_string(),
+            RData::Ptr(to) => to.clone(),
+            other => panic!("unexpected answer {other:?}"),
+        })
+        .collect()
+}
+
+fn reverse(ip: std::net::IpAddr) -> String {
+    match ip {
+        std::net::IpAddr::V4(ip) => {
+            let [a, b, c, d] = ip.octets();
+            format!("{d}.{c}.{b}.{a}.in-addr.arpa")
+        }
+        std::net::IpAddr::V6(ip) => {
+            let hex = crate::config::hex_encode(&ip.octets());
+            let nibbles: Vec<String> = hex.chars().rev().map(String::from).collect();
+            format!("{}.ip6.arpa", nibbles.join("."))
+        }
+    }
+}
+
+/// An operator's alias always wins, in DNS too: `nas` stays the peer the
+/// operator calls that, forward and reverse, when another member renames
+/// itself `nas`, when its certificate, older than any, says `nas`, and
+/// when the alias is the later of the two.
+#[test]
+fn dns_answers_an_operators_alias_whoever_else_claims_the_name() {
+    use yip_dns::wire::QType;
+    for alias_first in [true, false] {
+        let (mut a, mut m) = claimed_v4_pair(100);
+        assert!(dial(&mut a, &mut m, "203.0.113.41:443", 0));
+        let cfg = crate::config::Config::parse(&format!(
+            "local_private={}\nlocal_public={}\npeer_public={}\n\
+             peer_endpoint=127.0.0.1:51820\nlisten=127.0.0.1:0\ndevice=yip0\n\
+             dns=on\ndns_listen=127.0.0.1:0\ndns_mode=none\n",
+            peer_id(&a.kp.private),
+            peer_id(&a.kp.public),
+            peer_id(&[39; 32]),
+        ))
+        .expect("valid config");
+        crate::tunnel::start_dns_if_enabled(&mut a.pm, &cfg);
+        let domain = a.pm.dns_handle().unwrap().snapshot().mesh_domain.clone();
+
+        let (nas, member) = ([40; 32], m.kp.public);
+        let nas_v4 = Ipv4Addr::new(10, 99, 0, 40);
+        let give_alias = |a: &mut Node| {
+            a.pm.add_peer(PeerConfig {
+                public_key: nas,
+                endpoint: None,
+                alias: Some("nas".into()),
+                kem: None,
+                pq_public_key: None,
+            })
+            .unwrap();
+            a.pm.set_peer_allowed_ips([(nas, vec![(nas_v4, 32)])].into());
+            a.pm.refresh_names();
+        };
+        let check = |a: &Node, who: &str, member_name: &str| {
+            let fqdn = format!("nas.{domain}");
+            let own = |name: &str| vec![format!("{name}.{domain}.")];
+            for name in [fqdn.as_str(), "nas"] {
+                let v6 = dns(&a.pm, name, QType::Aaaa);
+                assert_eq!(v6, [node_addr(&nas).to_string()], "{who}");
+                assert_eq!(dns(&a.pm, name, QType::A), [nas_v4.to_string()], "{who}");
+            }
+            for ip in [nas_v4.into(), node_addr(&nas).into()] {
+                assert_eq!(dns(&a.pm, &reverse(ip), QType::Ptr), own("nas"), "{who}");
+            }
+            for ip in [CLAIMED_V4.into(), node_addr(&member).into()] {
+                let got = dns(&a.pm, &reverse(ip), QType::Ptr);
+                assert_eq!(got, own(member_name), "{who}");
+            }
+        };
+
+        if alias_first {
+            give_alias(&mut a);
+        }
+        // The member renames itself at runtime, by its own signed gossip.
+        let (_, dgs) = m.pm.rename_local("nas", 20).unwrap();
+        assert!(!dgs.is_empty());
+        for d in dgs {
+            let _ = a.pm.on_udp(m.ep, &d.bytes, 21);
+        }
+        if !alias_first {
+            // Until the operator names a peer nas, the name is free.
+            assert_eq!(entry(&a.pm, &m.kp.public).name, "nas");
+            give_alias(&mut a);
+        }
+        check(&a, "renamed itself", "nas-2");
+
+        // Its next certificate pins the name and is the oldest of all.
+        let rec = resigned(own_record(&m), 42, |r| {
+            r.cert.set_device_name("nas").unwrap();
+            r.cert.set_first_issued(1);
+            r.seq += 1;
+        });
+        let dir = a.pm.membership.as_mut().unwrap();
+        assert!(dir.ingest_record(rec, 1_000));
+        a.pm.refresh_names();
+        assert_eq!(entry(&a.pm, &m.kp.public).source, NameSource::CaPinned);
+        check(&a, "pinned", "nas-2");
+        a.pm.dns_handle().unwrap().shutdown();
+    }
+}
