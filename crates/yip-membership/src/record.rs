@@ -8,24 +8,42 @@ use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
 
 use crate::cert::{put_addr, take_addr, verify_cert, Cert, CertError};
 use crate::ids::{node_id, NodeId};
+use crate::names::{validate_label, NameError};
+
+/// Wire extension version marker for v2 `Record` bodies carrying TLV tags.
+pub const RECORD_EXT_VERSION_2: u8 = 2;
+
+/// Record tag carrying the member's self-asserted canonical lowercase DNS device label.
+pub const REC_TAG_DEVICE_NAME: u8 = 1;
+
+/// Maximum number of TLV tags permitted in a v2 `Record`.
+pub const MAX_RECORD_TAGS: usize = 16;
+
+/// Maximum byte length of a single TLV tag value in a v2 `Record`.
+pub const MAX_RECORD_TAG_LEN: usize = 256;
 
 /// A member-signed directory entry: identity (`node_id`), the CA-issued
 /// `cert` proving membership, the node's currently-known reachable
 /// `endpoints`, a monotonic `seq` for anti-entropy freshness comparison,
-/// and the member's `sig` over everything else.
+/// optional forward-compatible v2 TLV `tags`, and the member's `sig` over
+/// everything else.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Record {
     pub node_id: NodeId,
     pub cert: Cert,
     pub endpoints: Vec<SocketAddr>,
     pub seq: u64,
+    pub tags: Vec<(u8, Vec<u8>)>,
     pub sig: [u8; 64],
 }
 
 /// Canonical bytes the member signs: `node_id`, then the embedded `cert`
 /// (length-prefixed with a big-endian `u16`, since `Cert::decode` requires
 /// an exact slice), then `endpoints` (`u16` count, then each address via
-/// the shared family-tagged codec), then `seq`.
+/// the shared family-tagged codec), then `seq`. When `r.tags` is non-empty,
+/// appends the v2 extension block `[RECORD_EXT_VERSION_2(1) | tag_count(u16 BE)
+/// | (tag(1) | len(u16 BE) | val)*]`; when `r.tags` is empty, the output is
+/// byte-identical to v1.
 pub fn record_signing_body(r: &Record) -> Vec<u8> {
     let mut out = Vec::new();
     out.extend_from_slice(&r.node_id);
@@ -43,6 +61,19 @@ pub fn record_signing_body(r: &Record) -> Vec<u8> {
     }
 
     out.extend_from_slice(&r.seq.to_be_bytes());
+
+    if !r.tags.is_empty() {
+        out.push(RECORD_EXT_VERSION_2);
+        let tag_count = u16::try_from(r.tags.len()).expect("record tags fit in u16");
+        out.extend_from_slice(&tag_count.to_be_bytes());
+        for (tag, val) in &r.tags {
+            out.push(*tag);
+            let len = u16::try_from(val.len()).expect("record tag value fits in u16");
+            out.extend_from_slice(&len.to_be_bytes());
+            out.extend_from_slice(val);
+        }
+    }
+
     out
 }
 
@@ -88,6 +119,48 @@ impl Record {
         let seq = u64::from_be_bytes(buf.get(pos..pos + 8)?.try_into().ok()?);
         pos += 8;
 
+        let remaining = buf.len() - pos;
+        let tags = match remaining.cmp(&64) {
+            std::cmp::Ordering::Equal => Vec::new(),
+            std::cmp::Ordering::Greater => {
+                let ext_ver = *buf.get(pos)?;
+                pos += 1;
+                if ext_ver != RECORD_EXT_VERSION_2 {
+                    return None;
+                }
+                let tag_count = u16::from_be_bytes(buf.get(pos..pos + 2)?.try_into().ok()?);
+                pos += 2;
+                let tag_count = usize::from(tag_count);
+                if tag_count == 0 || tag_count > MAX_RECORD_TAGS {
+                    return None;
+                }
+                let mut tags = Vec::with_capacity(tag_count);
+                let mut prev_tag: Option<u8> = None;
+                for _ in 0..tag_count {
+                    let tag = *buf.get(pos)?;
+                    pos += 1;
+                    if let Some(prev) = prev_tag {
+                        if tag <= prev {
+                            return None;
+                        }
+                    }
+                    prev_tag = Some(tag);
+
+                    let len = u16::from_be_bytes(buf.get(pos..pos + 2)?.try_into().ok()?);
+                    pos += 2;
+                    let len = usize::from(len);
+                    if len > MAX_RECORD_TAG_LEN {
+                        return None;
+                    }
+                    let val = buf.get(pos..pos + len)?.to_vec();
+                    pos += len;
+                    tags.push((tag, val));
+                }
+                tags
+            }
+            std::cmp::Ordering::Less => return None,
+        };
+
         let sig: [u8; 64] = buf.get(pos..pos + 64)?.try_into().ok()?;
         pos += 64;
 
@@ -100,8 +173,50 @@ impl Record {
             cert,
             endpoints,
             seq,
+            tags,
             sig,
         })
+    }
+
+    /// Retrieve the member's self-asserted device name if a single canonical
+    /// lowercase `REC_TAG_DEVICE_NAME` tag is present and valid.
+    pub fn device_name(&self) -> Option<&str> {
+        let mut matches = self
+            .tags
+            .iter()
+            .filter(|(tag, _)| *tag == REC_TAG_DEVICE_NAME);
+        let (_, val) = matches.next()?;
+        if matches.next().is_some() {
+            return None;
+        }
+        let s = std::str::from_utf8(val).ok()?;
+        match validate_label(s) {
+            Ok(normalized) if normalized == s => Some(s),
+            _ => None,
+        }
+    }
+
+    /// Validate `name` as a non-reserved DNS label, set (or replace)
+    /// `REC_TAG_DEVICE_NAME`, and keep `self.tags` sorted by tag ID.
+    pub fn set_device_name(&mut self, name: &str) -> Result<(), NameError> {
+        let label = validate_label(name)?;
+        self.tags.retain(|(tag, _)| *tag != REC_TAG_DEVICE_NAME);
+        self.tags.push((REC_TAG_DEVICE_NAME, label.into_bytes()));
+        self.tags.sort_by_key(|(t, _)| *t);
+        Ok(())
+    }
+
+    /// Resolve the effective device name and whether it is CA-pinned.
+    ///
+    /// Returns `Some((pinned, true))` when the embedded `cert` pins a
+    /// `TAG_DEVICE_NAME`, otherwise falls back to `self.device_name()` with
+    /// `false`.
+    pub fn effective_device_name(&self) -> Option<(&str, bool)> {
+        if let Some(pinned) = self.cert.device_name() {
+            Some((pinned, true))
+        } else {
+            self.device_name().map(|n| (n, false))
+        }
     }
 
     /// Verify record authenticity: (1) the embedded `cert` is a valid,
@@ -151,6 +266,32 @@ impl Record {
     }
 
     fn verify_member_signature(&self) -> Result<(), CertError> {
+        if self.tags.len() > MAX_RECORD_TAGS {
+            return Err(CertError::MalformedTag);
+        }
+        let mut prev_tag: Option<u8> = None;
+        for (tag, val) in &self.tags {
+            if val.len() > MAX_RECORD_TAG_LEN {
+                return Err(CertError::MalformedTag);
+            }
+            if let Some(prev) = prev_tag {
+                if *tag <= prev {
+                    return Err(CertError::MalformedTag);
+                }
+            }
+            prev_tag = Some(*tag);
+
+            if *tag == REC_TAG_DEVICE_NAME {
+                let Ok(s) = std::str::from_utf8(val) else {
+                    return Err(CertError::MalformedTag);
+                };
+                match validate_label(s) {
+                    Ok(norm) if norm == s => {}
+                    _ => return Err(CertError::MalformedTag),
+                }
+            }
+        }
+
         let vk = VerifyingKey::from_bytes(&self.cert.member_sign_pubkey)
             .map_err(|_| CertError::BadSig)?;
         let sig = Signature::from_bytes(&self.sig);
@@ -159,6 +300,12 @@ impl Record {
 
         if self.node_id != node_id(&self.cert.member_pubkey) {
             return Err(CertError::WrongMember);
+        }
+
+        if let (Some(pinned), Some(claimed)) = (self.cert.device_name(), self.device_name()) {
+            if claimed != pinned {
+                return Err(CertError::NameMismatch);
+            }
         }
 
         Ok(())
@@ -224,6 +371,7 @@ mod tests {
             cert,
             endpoints: addrs(),
             seq: 1,
+            tags: Vec::new(),
             sig: [0u8; 64],
         };
         let body = record_signing_body(&r);
@@ -339,6 +487,7 @@ mod tests {
             cert,
             endpoints: addrs(),
             seq: 1,
+            tags: Vec::new(),
             sig: [0u8; 64],
         };
         let body = record_signing_body(&r);
@@ -367,6 +516,7 @@ mod tests {
             cert,
             endpoints: addrs(),
             seq: 1,
+            tags: Vec::new(),
             sig: [0u8; 64],
         };
         let body = record_signing_body(&r);
@@ -387,5 +537,340 @@ mod tests {
         let mut buf = Vec::new();
         r.encode(&mut buf);
         assert_eq!(Record::decode(&buf), Some(r));
+    }
+
+    fn make_signed_record_with(
+        cert_name: Option<&str>,
+        tags: Vec<(u8, Vec<u8>)>,
+    ) -> (Record, [u8; 32], [u8; 16], MemberSigningKey) {
+        let ca_key = ca();
+        let ca_pub = ca_key.verifying_key().to_bytes();
+        let member = [1u8; 32];
+        let member_sign_key = MemberSigningKey::generate(&mut UnwrapErr(SysRng));
+        let member_sign_pub = member_sign_key.verifying_key().to_bytes();
+        let net = [7u8; 16];
+
+        let mut cert = make_cert(&ca_key, member, member_sign_pub, net, 100, 200);
+        if let Some(name) = cert_name {
+            cert.set_device_name(name).unwrap();
+            cert.ca_sig = ca_key
+                .sign(&crate::cert::cert_signing_body(&cert))
+                .to_bytes();
+        }
+
+        let mut r = Record {
+            node_id: node_id(&member),
+            cert,
+            endpoints: addrs(),
+            seq: 1,
+            tags,
+            sig: [0u8; 64],
+        };
+        let body = record_signing_body(&r);
+        r.sig = sign(
+            &body,
+            member_sign_key.to_bytes().as_ref().try_into().unwrap(),
+        );
+        (r, ca_pub, net, member_sign_key)
+    }
+
+    fn resign_record(r: &mut Record, member_sign_key: &MemberSigningKey) {
+        let body = record_signing_body(r);
+        r.sig = sign(
+            &body,
+            member_sign_key.to_bytes().as_ref().try_into().unwrap(),
+        );
+    }
+
+    #[test]
+    fn v1_wire_layout_is_byte_identical_when_tags_empty() {
+        let (r, ca_pub, net) = make_signed_record();
+        assert!(r.tags.is_empty());
+
+        let mut expected_body = Vec::new();
+        expected_body.extend_from_slice(&r.node_id);
+        let mut cert_bytes = Vec::new();
+        r.cert.encode(&mut cert_bytes);
+        expected_body.extend_from_slice(&(cert_bytes.len() as u16).to_be_bytes());
+        expected_body.extend_from_slice(&cert_bytes);
+        expected_body.extend_from_slice(&(r.endpoints.len() as u16).to_be_bytes());
+        for ep in &r.endpoints {
+            put_addr(&mut expected_body, ep);
+        }
+        expected_body.extend_from_slice(&r.seq.to_be_bytes());
+
+        assert_eq!(record_signing_body(&r), expected_body);
+
+        let mut expected_wire = expected_body;
+        expected_wire.extend_from_slice(&r.sig);
+
+        let mut encoded = Vec::new();
+        r.encode(&mut encoded);
+        assert_eq!(encoded, expected_wire);
+
+        let decoded = Record::decode(&encoded).expect("v1 record decodes");
+        assert_eq!(decoded, r);
+        assert!(decoded.verify(&[ca_pub], &net, 150, 0).is_ok());
+        assert_eq!(decoded.device_name(), None);
+        assert_eq!(decoded.effective_device_name(), None);
+    }
+
+    #[test]
+    fn v2_device_name_roundtrips_and_tampering_or_stripping_fails_verify() {
+        let (mut r, ca_pub, net, sign_key) = make_signed_record_with(None, Vec::new());
+        r.set_device_name("Web-01").unwrap();
+        resign_record(&mut r, &sign_key);
+
+        let mut wire = Vec::new();
+        r.encode(&mut wire);
+        let decoded = Record::decode(&wire).expect("v2 record decodes");
+        assert_eq!(decoded, r);
+        assert_eq!(decoded.device_name(), Some("web-01"));
+        assert_eq!(decoded.effective_device_name(), Some(("web-01", false)));
+        assert!(decoded.verify(&[ca_pub], &net, 150, 0).is_ok());
+
+        // Stripping v2 extension bytes (leaving a v1-shaped buffer with v2 signature) fails verify.
+        let mut stripped = decoded.clone();
+        stripped.tags.clear();
+        assert_eq!(
+            stripped.verify(&[ca_pub], &net, 150, 0),
+            Err(CertError::BadSig)
+        );
+        let mut stripped_wire = Vec::new();
+        stripped.encode(&mut stripped_wire);
+        let stripped_decoded = Record::decode(&stripped_wire).expect("v1 wire shape decodes");
+        assert_eq!(
+            stripped_decoded.verify(&[ca_pub], &net, 150, 0),
+            Err(CertError::BadSig)
+        );
+
+        // Tampering v2 extension bytes on the wire fails verify after decode.
+        let mut tampered_wire = wire.clone();
+        let tag_val_idx = tampered_wire.len() - 64 - 1;
+        tampered_wire[tag_val_idx] ^= 0x01;
+        // Decodes only if still valid TLV; even simpler: replace '1' -> '2' in "web-01".
+        let tampered_decoded =
+            Record::decode(&tampered_wire).expect("tampered ASCII label still decodes");
+        assert_eq!(
+            tampered_decoded.verify(&[ca_pub], &net, 150, 0),
+            Err(CertError::BadSig)
+        );
+    }
+
+    #[test]
+    fn decode_rejects_malformed_v2_and_short_records() {
+        let (r_v1, _, _) = make_signed_record();
+        let mut v1_wire = Vec::new();
+        r_v1.encode(&mut v1_wire);
+        let body_len = v1_wire.len() - 64;
+
+        // Helper to assemble body + custom extension + 64-byte sig.
+        let with_ext = |ext: &[u8]| -> Vec<u8> {
+            let mut out = Vec::with_capacity(body_len + ext.len() + 64);
+            out.extend_from_slice(&v1_wire[..body_len]);
+            out.extend_from_slice(ext);
+            out.extend_from_slice(&[0u8; 64]);
+            out
+        };
+
+        // remaining < 64
+        assert_eq!(Record::decode(&v1_wire[..v1_wire.len() - 1]), None);
+
+        // trailing bytes after v2 sig
+        let (mut r_v2, _, _, sign_key) = make_signed_record_with(None, Vec::new());
+        r_v2.set_device_name("app-1").unwrap();
+        resign_record(&mut r_v2, &sign_key);
+        let mut v2_wire = Vec::new();
+        r_v2.encode(&mut v2_wire);
+        let mut extra_trailing = v2_wire.clone();
+        extra_trailing.push(0);
+        assert_eq!(Record::decode(&extra_trailing), None);
+
+        // non-canonical v2: tag_count == 0
+        assert_eq!(
+            Record::decode(&with_ext(&[RECORD_EXT_VERSION_2, 0, 0])),
+            None
+        );
+
+        // unknown ext_version (3)
+        assert_eq!(
+            Record::decode(&with_ext(&[3, 0, 1, REC_TAG_DEVICE_NAME, 0, 1, b'a'])),
+            None
+        );
+
+        // tag_count > MAX_RECORD_TAGS (17 tags, ascending IDs 1..=17)
+        let mut too_many = vec![RECORD_EXT_VERSION_2];
+        too_many.extend_from_slice(&((MAX_RECORD_TAGS + 1) as u16).to_be_bytes());
+        for t in 1..=(MAX_RECORD_TAGS + 1) as u8 {
+            too_many.push(t);
+            too_many.extend_from_slice(&1u16.to_be_bytes());
+            too_many.push(b'x');
+        }
+        assert_eq!(Record::decode(&with_ext(&too_many)), None);
+
+        // tag_len > MAX_RECORD_TAG_LEN (257)
+        let mut too_long = vec![RECORD_EXT_VERSION_2, 0, 1, 10];
+        too_long.extend_from_slice(&((MAX_RECORD_TAG_LEN + 1) as u16).to_be_bytes());
+        too_long.extend(std::iter::repeat_n(b'a', MAX_RECORD_TAG_LEN + 1));
+        assert_eq!(Record::decode(&with_ext(&too_long)), None);
+
+        // unsorted tag IDs [(2, ..), (1, ..)]
+        let unsorted = [RECORD_EXT_VERSION_2, 0, 2, 2, 0, 1, b'a', 1, 0, 1, b'b'];
+        assert_eq!(Record::decode(&with_ext(&unsorted)), None);
+
+        // duplicate tag IDs [(1, ..), (1, ..)]
+        let duplicate = [RECORD_EXT_VERSION_2, 0, 2, 1, 0, 1, b'a', 1, 0, 1, b'b'];
+        assert_eq!(Record::decode(&with_ext(&duplicate)), None);
+
+        // truncated v2 (declared len 10, only 3 bytes before sig? No, total remaining > 64,
+        // so let's ensure declared tag length runs past end of buffer).
+        let mut truncated = v1_wire[..body_len].to_vec();
+        truncated.extend_from_slice(&[RECORD_EXT_VERSION_2, 0, 1, 1, 0, 80, b'a', b'b']);
+        truncated.extend_from_slice(&[0u8; 10]); // remaining > 64, but < 3 + 3 + 80 + 64
+        assert_eq!(Record::decode(&truncated), None);
+    }
+
+    #[test]
+    fn forward_compatible_unknown_tags_preserve_and_verify() {
+        let (mut r, ca_pub, net, sign_key) =
+            make_signed_record_with(None, vec![(42, vec![1, 2, 3, 4])]);
+        // set_device_name keeps tags sorted (1 before 42) and leaves unknown tags intact.
+        r.set_device_name("Edge-01").unwrap();
+        assert_eq!(r.tags[0].0, REC_TAG_DEVICE_NAME);
+        assert_eq!(r.tags[1], (42, vec![1, 2, 3, 4]));
+        // Invalid set_device_name preserves existing tags.
+        assert_eq!(
+            r.set_device_name("localhost"),
+            Err(NameError::ReservedLabel)
+        );
+        assert_eq!(r.device_name(), Some("edge-01"));
+
+        resign_record(&mut r, &sign_key);
+
+        let mut wire = Vec::new();
+        r.encode(&mut wire);
+        let decoded = Record::decode(&wire).expect("decodes with unknown tag 42");
+        assert_eq!(decoded, r);
+        assert_eq!(decoded.device_name(), Some("edge-01"));
+        assert_eq!(decoded.effective_device_name(), Some(("edge-01", false)));
+        assert!(decoded.verify(&[ca_pub], &net, 150, 0).is_ok());
+    }
+
+    #[test]
+    fn ca_pin_enforcement_accepts_empty_or_matching_and_rejects_mismatch() {
+        // CA-pinned "db-1", record has no REC_TAG_DEVICE_NAME -> passes, effective is ("db-1", true).
+        let (r_none, ca_pub, net, _) = make_signed_record_with(Some("db-1"), Vec::new());
+        assert_eq!(r_none.device_name(), None);
+        assert_eq!(r_none.effective_device_name(), Some(("db-1", true)));
+        assert!(r_none.verify(&[ca_pub], &net, 150, 0).is_ok());
+
+        // CA-pinned "db-1", record claims matching "db-1" -> passes, effective is ("db-1", true).
+        let (mut r_match, ca_pub, net, sign_key) =
+            make_signed_record_with(Some("db-1"), Vec::new());
+        r_match.set_device_name("db-1").unwrap();
+        resign_record(&mut r_match, &sign_key);
+        assert_eq!(r_match.device_name(), Some("db-1"));
+        assert_eq!(r_match.effective_device_name(), Some(("db-1", true)));
+        assert!(r_match.verify(&[ca_pub], &net, 150, 0).is_ok());
+
+        // CA-pinned "db-1", record claims conflicting "web-1" -> fails with NameMismatch.
+        let (mut r_mismatch, ca_pub, net, sign_key) =
+            make_signed_record_with(Some("db-1"), Vec::new());
+        r_mismatch.set_device_name("web-1").unwrap();
+        resign_record(&mut r_mismatch, &sign_key);
+        assert_eq!(
+            r_mismatch.verify(&[ca_pub], &net, 150, 0),
+            Err(CertError::NameMismatch)
+        );
+    }
+
+    #[test]
+    fn malformed_reserved_uppercase_or_invalid_structure_fails_verify() {
+        for bad_val in [
+            b"Web-01".to_vec(),        // uppercase (non-canonical)
+            b"localhost".to_vec(),     // reserved
+            b"wpad".to_vec(),          // reserved
+            b"xn--bcher-kva".to_vec(), // punycode prefix
+            b"_ssh".to_vec(),          // underscore prefix
+            b"-bad".to_vec(),          // leading hyphen
+            b"".to_vec(),              // empty
+            vec![0xff, 0xfe],          // invalid UTF-8
+        ] {
+            let (r, ca_pub, net, _) =
+                make_signed_record_with(None, vec![(REC_TAG_DEVICE_NAME, bad_val)]);
+            assert_eq!(r.device_name(), None);
+            assert_eq!(
+                r.verify(&[ca_pub], &net, 150, 0),
+                Err(CertError::MalformedTag)
+            );
+        }
+
+        // Duplicate/unsorted/oversized tags also fail verify with MalformedTag even if signed.
+        let (r_dup, ca_pub, net, _) = make_signed_record_with(
+            None,
+            vec![
+                (REC_TAG_DEVICE_NAME, b"a".to_vec()),
+                (REC_TAG_DEVICE_NAME, b"b".to_vec()),
+            ],
+        );
+        assert_eq!(r_dup.device_name(), None);
+        assert_eq!(
+            r_dup.verify(&[ca_pub], &net, 150, 0),
+            Err(CertError::MalformedTag)
+        );
+
+        let (r_unsorted, ca_pub, net, _) =
+            make_signed_record_with(None, vec![(2, vec![1]), (1, b"web-1".to_vec())]);
+        assert_eq!(
+            r_unsorted.verify(&[ca_pub], &net, 150, 0),
+            Err(CertError::MalformedTag)
+        );
+
+        let too_many_tags: Vec<(u8, Vec<u8>)> = (1..=(MAX_RECORD_TAGS + 1) as u8)
+            .map(|t| (t, vec![b'a']))
+            .collect();
+        let (r_too_many, ca_pub, net, _) = make_signed_record_with(None, too_many_tags);
+        assert_eq!(
+            r_too_many.verify(&[ca_pub], &net, 150, 0),
+            Err(CertError::MalformedTag)
+        );
+
+        let (r_too_long, ca_pub, net, _) =
+            make_signed_record_with(None, vec![(42, vec![0u8; MAX_RECORD_TAG_LEN + 1])]);
+        assert_eq!(
+            r_too_long.verify(&[ca_pub], &net, 150, 0),
+            Err(CertError::MalformedTag)
+        );
+    }
+
+    #[test]
+    fn v2_record_exact_tag_and_length_boundaries_and_replace_device_name() {
+        // Build exactly MAX_RECORD_TAGS (16) tags including an unknown tag of length
+        // MAX_RECORD_TAG_LEN (256), and replace REC_TAG_DEVICE_NAME twice.
+        let mut tags: Vec<(u8, Vec<u8>)> = (2..=(MAX_RECORD_TAGS as u8))
+            .map(|t| {
+                let len = if t == 2 { MAX_RECORD_TAG_LEN } else { 4 };
+                (t, vec![t; len])
+            })
+            .collect();
+        tags.insert(0, (REC_TAG_DEVICE_NAME, b"initial".to_vec()));
+        assert_eq!(tags.len(), MAX_RECORD_TAGS);
+
+        let (mut r, ca_pub, net, sign_key) = make_signed_record_with(None, tags);
+        r.set_device_name("First-Name").unwrap();
+        r.set_device_name("Second-Name").unwrap();
+        assert_eq!(r.tags.len(), MAX_RECORD_TAGS);
+        assert_eq!(r.device_name(), Some("second-name"));
+        assert_eq!(r.tags[0], (REC_TAG_DEVICE_NAME, b"second-name".to_vec()));
+        assert_eq!(r.tags[1], (2, vec![2u8; MAX_RECORD_TAG_LEN]));
+
+        resign_record(&mut r, &sign_key);
+
+        let mut wire = Vec::new();
+        r.encode(&mut wire);
+        let decoded = Record::decode(&wire).expect("decodes at exact MAX_RECORD_TAGS/LEN");
+        assert_eq!(decoded, r);
+        assert_eq!(decoded.device_name(), Some("second-name"));
+        assert!(decoded.verify(&[ca_pub], &net, 150, 0).is_ok());
     }
 }
