@@ -1427,24 +1427,26 @@ fn bind_egress_pool(
     crate::port::bind_udp_egress_pool(any, size).unwrap_or_default()
 }
 
-/// The socket to send a batch led by `first` from. Only established data uses
-/// the egress pool: the peer answers a handshake at the address it came from,
-/// and nothing reads the pool's sockets.
+/// The socket to send `batch` from. Only a batch that is all direct data to
+/// established peers uses the egress pool: a peer answers a handshake at the
+/// address it came from, nothing reads the pool's sockets, and a relay drops
+/// what does not come from the address a node registered from.
 pub(crate) fn select_egress_socket<'a>(
     default_sock: &'a std::net::UdpSocket,
     pool: &'a [std::net::UdpSocket],
     pkt: &[u8],
     is_tap: bool,
-    first: &yip_io::poll::EgressDatagram,
+    batch: &[yip_io::poll::EgressDatagram],
 ) -> &'a std::net::UdpSocket {
-    let is_data = first.bytes.first().is_some_and(|&t| {
-        t == crate::handshake::PacketType::Data as u8
-            || t == crate::handshake::PacketType::SteeredData as u8
-    });
-    if pool.is_empty() || !is_data {
+    let is_data = |dg: &yip_io::poll::EgressDatagram| {
+        dg.bytes.first().is_some_and(|&t| {
+            t == crate::handshake::PacketType::Data as u8
+                || t == crate::handshake::PacketType::SteeredData as u8
+        })
+    };
+    if pool.is_empty() || batch.is_empty() || !batch.iter().all(is_data) {
         return default_sock;
     }
-    let dst = first.dst;
     let ip_pkt = if is_tap {
         if pkt.len() >= 14
             && ((pkt[12] == 0x08 && pkt[13] == 0x00) || (pkt[12] == 0x86 && pkt[13] == 0xdd))
@@ -1462,7 +1464,10 @@ pub(crate) fn select_egress_socket<'a>(
         .unwrap_or(0);
     let chosen = &pool[(flow_hash as usize) % pool.len()];
     if let Ok(chosen_local) = chosen.local_addr() {
-        if dst.is_ipv6() != chosen_local.is_ipv6() {
+        if batch
+            .iter()
+            .any(|dg| dg.dst.is_ipv6() != chosen_local.is_ipv6())
+        {
             return default_sock;
         }
     }
@@ -2001,18 +2006,14 @@ pub fn run_sharded(config: Config, num_shards: usize) -> io::Result<()> {
                                         let egress = mgr.on_tun(pkt, now_ms);
                                         egress_buf.clear();
                                         egress_buf.extend_from_slice(egress);
-                                        let send_fd = if let Some(first_dg) = egress_buf.first() {
-                                            select_egress_socket(
-                                                &sock,
-                                                &egress_pool,
-                                                pkt,
-                                                is_tap,
-                                                first_dg,
-                                            )
-                                            .as_raw_fd()
-                                        } else {
-                                            sock_fd
-                                        };
+                                        let send_fd = select_egress_socket(
+                                            &sock,
+                                            &egress_pool,
+                                            pkt,
+                                            is_tap,
+                                            egress_buf,
+                                        )
+                                        .as_raw_fd();
                                         let _ = send_udp(xdp, send_fd, egress_buf, gso_scratch);
                                         mgr.recycle(&mut gso_scratch.recycle);
                                         share_with_shards(mgr, tx_chans);
@@ -2029,18 +2030,14 @@ pub fn run_sharded(config: Config, num_shards: usize) -> io::Result<()> {
 
                                 mgr.on_tun_into(pkt, now_ms, egress_buf);
                                 if egress_buf.len() >= yip_io::batch::BATCH_SIZE {
-                                    let send_fd = if let Some(first_dg) = egress_buf.first() {
-                                        select_egress_socket(
-                                            &sock,
-                                            &egress_pool,
-                                            pkt,
-                                            is_tap,
-                                            first_dg,
-                                        )
-                                        .as_raw_fd()
-                                    } else {
-                                        sock_fd
-                                    };
+                                    let send_fd = select_egress_socket(
+                                        &sock,
+                                        &egress_pool,
+                                        pkt,
+                                        is_tap,
+                                        egress_buf,
+                                    )
+                                    .as_raw_fd();
                                     let _ = send_udp(xdp, send_fd, egress_buf, gso_scratch);
                                     mgr.recycle(&mut gso_scratch.recycle);
                                 }
@@ -2126,18 +2123,14 @@ pub fn run_sharded(config: Config, num_shards: usize) -> io::Result<()> {
                         });
                         manager.finish_tun(cached_now_ms, &mut egress_batch);
                         if !egress_batch.is_empty() {
-                            let send_fd = if let Some(first_dg) = egress_batch.first() {
-                                select_egress_socket(
-                                    &sock,
-                                    &egress_pool,
-                                    &tun_buf[vnet_len..],
-                                    is_tap,
-                                    first_dg,
-                                )
-                                .as_raw_fd()
-                            } else {
-                                sock_fd
-                            };
+                            let send_fd = select_egress_socket(
+                                &sock,
+                                &egress_pool,
+                                &tun_buf[vnet_len..],
+                                is_tap,
+                                &egress_batch,
+                            )
+                            .as_raw_fd();
                             let _ = send_udp(&mut xdp_path, send_fd, &mut egress_batch, &mut gso);
                             manager.recycle(&mut gso.recycle);
                         }
@@ -2171,19 +2164,14 @@ pub fn run_sharded(config: Config, num_shards: usize) -> io::Result<()> {
                                                 let egress = manager.on_tun(pkt, cached_now_ms);
                                                 egress_batch.clear();
                                                 egress_batch.extend_from_slice(egress);
-                                                let send_fd =
-                                                    if let Some(first_dg) = egress_batch.first() {
-                                                        select_egress_socket(
-                                                            &sock,
-                                                            &egress_pool,
-                                                            pkt,
-                                                            is_tap,
-                                                            first_dg,
-                                                        )
-                                                        .as_raw_fd()
-                                                    } else {
-                                                        sock_fd
-                                                    };
+                                                let send_fd = select_egress_socket(
+                                                    &sock,
+                                                    &egress_pool,
+                                                    pkt,
+                                                    is_tap,
+                                                    &egress_batch,
+                                                )
+                                                .as_raw_fd();
                                                 let _ = send_udp(
                                                     &mut xdp_path,
                                                     send_fd,
@@ -2202,20 +2190,14 @@ pub fn run_sharded(config: Config, num_shards: usize) -> io::Result<()> {
                                                     &mut egress_batch,
                                                 );
                                                 if egress_batch_full(egress_batch.len()) {
-                                                    let send_fd = if let Some(first_dg) =
-                                                        egress_batch.first()
-                                                    {
-                                                        select_egress_socket(
-                                                            &sock,
-                                                            &egress_pool,
-                                                            pkt,
-                                                            is_tap,
-                                                            first_dg,
-                                                        )
-                                                        .as_raw_fd()
-                                                    } else {
-                                                        sock_fd
-                                                    };
+                                                    let send_fd = select_egress_socket(
+                                                        &sock,
+                                                        &egress_pool,
+                                                        pkt,
+                                                        is_tap,
+                                                        &egress_batch,
+                                                    )
+                                                    .as_raw_fd();
                                                     let _ = send_udp(
                                                         &mut xdp_path,
                                                         send_fd,
@@ -2293,18 +2275,14 @@ pub fn run_sharded(config: Config, num_shards: usize) -> io::Result<()> {
                         }
                         manager.finish_tun(cached_now_ms, &mut egress_batch);
                         if !egress_batch.is_empty() {
-                            let send_fd = if let Some(first_dg) = egress_batch.first() {
-                                select_egress_socket(
-                                    &sock,
-                                    &egress_pool,
-                                    &tun_buf[vnet_len..],
-                                    is_tap,
-                                    first_dg,
-                                )
-                                .as_raw_fd()
-                            } else {
-                                sock_fd
-                            };
+                            let send_fd = select_egress_socket(
+                                &sock,
+                                &egress_pool,
+                                &tun_buf[vnet_len..],
+                                is_tap,
+                                &egress_batch,
+                            )
+                            .as_raw_fd();
                             let _ = send_udp(&mut xdp_path, send_fd, &mut egress_batch, &mut gso);
                             manager.recycle(&mut gso.recycle);
                         }
@@ -3021,7 +2999,7 @@ mod tests {
         ] {
             let mut dg = data(dst);
             dg.bytes[0] = t as u8;
-            let chosen = select_egress_socket(&default, &pool, &[], false, &dg);
+            let chosen = select_egress_socket(&default, &pool, &[], false, &[dg.clone()]);
             assert_eq!(port(chosen), port(&default), "{t:?}");
         }
         // Both kinds of data: a peer with as many shards gets the steered one.
@@ -3031,9 +3009,46 @@ mod tests {
         ] {
             let mut dg = data(dst);
             dg.bytes[0] = t as u8;
-            let chosen = select_egress_socket(&default, &pool, &[], false, &dg);
+            let chosen = select_egress_socket(&default, &pool, &[], false, &[dg.clone()]);
             assert_ne!(port(chosen), port(&default), "{t:?}");
         }
+    }
+
+    /// A relay takes a node's packets only from the address it registered
+    /// from, so a batch with one of them leaves from the listen port whole.
+    #[test]
+    fn a_batch_with_anything_for_a_relay_leaves_from_the_listen_port() {
+        let default = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let pool =
+            crate::port::bind_udp_egress_pool(SocketAddr::from(([127, 0, 0, 1], 0)), 2).unwrap();
+        let direct = data("192.0.2.1:51820".parse().unwrap());
+        let mut steered = direct.clone();
+        steered.bytes[0] = crate::handshake::PacketType::SteeredData as u8;
+        let mut relayed = data("192.0.2.2:51821".parse().unwrap());
+        relayed.bytes.clear();
+        yip_rendezvous::encode(
+            &yip_rendezvous::Message::RelaySend {
+                src: [1; 16],
+                dst: [2; 16],
+                payload: direct.bytes.clone(),
+            },
+            &mut relayed.bytes,
+        );
+        let from_pool = |batch: &[yip_io::poll::EgressDatagram]| {
+            let chosen = select_egress_socket(&default, &pool, &[], false, batch);
+            chosen.as_raw_fd() != default.as_raw_fd()
+        };
+        assert!(from_pool(&[
+            direct.clone(),
+            steered.clone(),
+            direct.clone()
+        ]));
+        assert!(!from_pool(&[direct.clone(), relayed.clone()]));
+        assert!(!from_pool(&[relayed, direct.clone(), steered]));
+        assert!(!from_pool(&[]));
+        // One address family does for all of it, too.
+        let v6 = data("[2001:db8::1]:51820".parse().unwrap());
+        assert!(!from_pool(&[direct, v6]));
     }
 
     /// Obfuscated datagrams all leave from the listen port, whatever their
@@ -3053,7 +3068,7 @@ mod tests {
                 0,
                 &mut dg.bytes,
             ));
-            let chosen = select_egress_socket(&default, &pool, &[], false, &dg);
+            let chosen = select_egress_socket(&default, &pool, &[], false, &[dg.clone()]);
             assert_eq!(chosen.as_raw_fd(), default.as_raw_fd());
         }
 
@@ -3073,7 +3088,7 @@ mod tests {
         let v4_dst: SocketAddr = "192.0.2.1:51820".parse().unwrap();
 
         // 1. When pool is IPv4 and peer destination is IPv6 -> safely falls back to default socket
-        let selected = select_egress_socket(&v4_default, &v4_pool, &[], false, &data(v6_dst));
+        let selected = select_egress_socket(&v4_default, &v4_pool, &[], false, &[data(v6_dst)]);
         assert_eq!(
             selected.local_addr().unwrap().port(),
             v4_default.local_addr().unwrap().port(),
@@ -3081,7 +3096,7 @@ mod tests {
         );
 
         // 2. When pool is IPv4 and peer destination is IPv4 -> selects socket from pool
-        let selected = select_egress_socket(&v4_default, &v4_pool, &[], false, &data(v4_dst));
+        let selected = select_egress_socket(&v4_default, &v4_pool, &[], false, &[data(v4_dst)]);
         let selected_port = selected.local_addr().unwrap().port();
         assert!(
             selected_port == v4_pool[0].local_addr().unwrap().port()
@@ -3095,7 +3110,7 @@ mod tests {
                 crate::port::bind_udp_egress_pool(SocketAddr::from(([0u8; 16], 0)), 2)
             {
                 let selected_v6 =
-                    select_egress_socket(&v6_default, &v6_pool, &[], false, &data(v6_dst));
+                    select_egress_socket(&v6_default, &v6_pool, &[], false, &[data(v6_dst)]);
                 assert!(selected_v6.local_addr().unwrap().is_ipv6());
                 let selected_v6_port = selected_v6.local_addr().unwrap().port();
                 assert!(
@@ -3105,7 +3120,7 @@ mod tests {
 
                 // 4. When pool is IPv6 and destination is IPv4 -> safely falls back to default socket
                 let fallback_v4 =
-                    select_egress_socket(&v6_default, &v6_pool, &[], false, &data(v4_dst));
+                    select_egress_socket(&v6_default, &v6_pool, &[], false, &[data(v4_dst)]);
                 assert_eq!(
                     fallback_v4.local_addr().unwrap().port(),
                     v6_default.local_addr().unwrap().port()
