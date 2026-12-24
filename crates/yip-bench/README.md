@@ -379,7 +379,11 @@ that the cell had enough packets to tell its stated loss from none. A profile
 that fails any check is INVALID: its numbers are left out of every table and
 line, the table says why, and `STRICT=1` makes the run exit 1 (a driver that
 voids and reruns a round with `netem_round_void` passes if the rerun is clean;
-the voids are still counted and printed). Notes:
+the voids are still counted and printed). Only loss and a stated reorder rate
+are checked against the spec; what `duplicate`, `corrupt` and jitter do is not.
+The iperf, scp and compare sweeps (`run-iperf-compare.sh`, `run-scp-compare.sh`,
+`run-compare.sh`) do not use the wire yet (`NETEM_WIRE=0`): their netem still
+sees yipd's GSO batches whole. Notes:
 
 - **Every profile with jitter reorders most packets**, not only `reorder` and
   `metro-congested`: each packet gets its own delay, so later packets overtake

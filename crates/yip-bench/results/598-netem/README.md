@@ -5,10 +5,6 @@ correlated specs, the GSO control and the high-RTT queue in
 `crates/yip-bench/README.md`, `tests/run-chaos-compare.sh` and the CHANGELOG's
 #598 entry come from the files here. One run each.
 
-**No raw output** (local runs, named as such where they appear): the bare
-underlay's extra ping time across the wire (about 0.02 ms), and in #599's PR
-text yipd with the offloads on (28,382 bytes per skb, 0.05% counted).
-
 - **Harness:** commit `28b1098e5aea9b491c815a959c90563132244112` for the
   first runs (the working tree differed only in the oracle script, its tests
   and `test-netem-lib.sh`, none of which these runs use). The `ASSERT=true`

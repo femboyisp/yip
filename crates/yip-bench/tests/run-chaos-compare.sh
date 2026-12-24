@@ -59,8 +59,8 @@
 #   reorder %: reorder 12.5, baseline/corrupt/rate-50mbit 0; not stated where
 #              jitter reorders (85-97% of packets at 4000 packets/s, far more
 #              than any `reorder` argument) nor for duplicate (a duplicate
-#              may overtake now and then: 0.04% measured on loopback, 0 on a
-#              wire), so only measured there
+#              may overtake now and then; 0 measured on a wire), so only
+#              measured there
 #
 # Notes on what netem does with these:
 #   * every profile with jitter reorders most packets, without a rate too:
@@ -69,8 +69,8 @@
 #     95%, starlink 91%, wifi-lossy 85%, metro-congested 97% of packets
 #     arrived before one with a lower sequence number. So lte, starlink and
 #     wifi-lossy are not in-order links, and metro-congested's `reorder 2%` is
-#     lost in its jitter. duplicate reordered 0.04% on loopback (a duplicate
-#     sometimes overtakes) and 0 on a wire. How much jitter reorders depends on the packet rate.
+#     lost in its jitter. duplicate reordered 0 on a wire. How much jitter
+#     reorders depends on the packet rate.
 #   * `reorder 25% gap 5` (tc-netem(8)): the first gap-1 = 4 packets of
 #     each cycle are delayed by 10 ms; after that each packet is sent
 #     immediately with probability 25%, else delayed, and an early packet

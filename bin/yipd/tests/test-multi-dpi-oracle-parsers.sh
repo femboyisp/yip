@@ -478,6 +478,7 @@ if [ "$(id -u)" -ne 0 ] && sudo -n true 2>/dev/null; then
     assert_eq "root, no sudo: link repointed: written to the resolved folder, not the new target" "present absent" \
         "$(sudo -n test -e "$RB/safe/out/verdict-summary.md" && echo present || echo absent) $(sudo -n test -e "$RB/evil/out" && echo present || echo absent)"
     assert_eq "root, no sudo: folder created by another user before mkdir refused" "refused" "$(racepub "$RB/st2/out" plant)"
+    assert_eq "root, no sudo: the planted folder belongs to the other user" "$(id -u)" "$(sudo -n stat -c %u "$RB/st2/out")"
     assert_eq "root, no sudo: nothing written into the other user's folder" "0" "$(sudo -n find "$RB/st2/out" -mindepth 1 | wc -l)"
     sudo -n rm -rf -- "$SW" "$RB"
 elif [ "${ORACLE_SUDO_TEST:-0}" = 1 ]; then
