@@ -240,6 +240,11 @@ pub fn run(mut config: Config) -> io::Result<()> {
             "AF_XDP currently only supports raw UDP transport without TLS/REALITY relay-dial",
         ));
     }
+    // From here on the first SIGTERM or SIGINT makes the event loop return, so
+    // that what this process changed on the host is undone.
+    if let Err(e) = yip_io::signal::install() {
+        eprintln!("yipd: warning: cannot handle SIGTERM, SIGINT and SIGHUP: {e}");
+    }
     if should_use_sharded(&config, is_relay_tls_or_reality) {
         let shards = config.shards.max(1);
         if config.driver.as_deref() == Some("uring") && shards > 1 {
@@ -344,6 +349,9 @@ pub fn run(mut config: Config) -> io::Result<()> {
     // Build the mesh membership directory (2c) with our bound address.
     let membership = build_membership(&config)?;
     let signer = membership.as_ref().map(|m| m.registration_signer());
+    // Declared first to be dropped last: `manager` restores the host's DNS
+    // while the interface that it is set on still exists.
+    let tun: TunTap;
     let mut manager = PeerManager::new(
         config.local_private,
         config.local_public,
@@ -413,8 +421,7 @@ pub fn run(mut config: Config) -> io::Result<()> {
     let use_uring = (driver_is_uring || std::env::var_os("YIP_USE_URING").is_some())
         && yip_io::uring::uring_available();
     let want_vnet_hdr = !use_uring && config.transport != crate::config::TransportMode::Quic;
-    let tun =
-        TunTap::create(&config.device, device_kind, want_vnet_hdr).map_err(io::Error::other)?;
+    tun = TunTap::create(&config.device, device_kind, want_vnet_hdr).map_err(io::Error::other)?;
 
     let mtu = config.mtu.unwrap_or(DEFAULT_TUN_MTU);
     if let Err(e) = tun.set_mtu(mtu) {
@@ -661,21 +668,47 @@ pub(crate) fn build_membership(
     }
 }
 
+/// Port of the DNS stub where 53 can't be bound and only `systemd-resolved`,
+/// which is told the port, has to find it. Not 5353 or 5355: mDNS and LLMNR.
+const UNPRIVILEGED_DNS_PORT: u16 = 5354;
+
+/// The DNS stub's address without a `dns_listen=`: port 53 of `ip`, unless
+/// this process may not bind that (the shipped systemd unit doesn't let it)
+/// and another port does as well.
+fn default_dns_listen(ip: std::net::IpAddr, mode: crate::config::DnsMode) -> std::net::SocketAddr {
+    use crate::dns::os::{OsDnsBackend, OsDnsManager, RealOsDnsOps, DEFAULT_RESOLV_CONF_PATH};
+
+    let addr = std::net::SocketAddr::new(ip, 53);
+    let denied = matches!(std::net::UdpSocket::bind(addr),
+        Err(e) if e.kind() == io::ErrorKind::PermissionDenied);
+    let path = std::path::Path::new(DEFAULT_RESOLV_CONF_PATH);
+    if denied && OsDnsManager::detect(mode, &RealOsDnsOps, path) == OsDnsBackend::SystemdResolved {
+        eprintln!(
+            "yipd: port 53 needs CAP_NET_BIND_SERVICE; the DNS stub uses port \
+             {UNPRIVILEGED_DNS_PORT} and systemd-resolved is told so"
+        );
+        return std::net::SocketAddr::new(ip, UNPRIVILEGED_DNS_PORT);
+    }
+    addr
+}
+
 /// Start the unified `yipd` DNS stub server on this manager (single-shard or
 /// shard 0) when `config.effective_dns_enabled()` is true.
 pub(crate) fn start_dns_if_enabled(manager: &mut PeerManager, config: &Config) {
-    if !config.effective_dns_enabled() {
+    // After a stop there is no time to change the host and change it back.
+    if !config.effective_dns_enabled() || yip_io::signal::stop_requested() {
         return;
     }
     let own_overlay_ipv6 = manager.local_addr();
     let listen_addr = config
         .dns_listen
-        .unwrap_or_else(|| std::net::SocketAddr::new(std::net::IpAddr::V6(own_overlay_ipv6), 53));
+        .unwrap_or_else(|| default_dns_listen(own_overlay_ipv6.into(), config.dns_mode));
     let mesh_domain = format!("{}.{}", manager.network_name(), manager.dns_suffix());
     let local_ipv4 = config
         .node_ipv4
         .or_else(|| config.cert.as_ref().and_then(|c| c.node_ipv4()));
-    let split = yip_dns::split::SplitDnsTable::build(&config.split_dns, manager.ctrl_split_dns());
+    let split =
+        yip_dns::split::SplitDnsTable::build(&config.split_dns, &manager.accepted_ctrl_split_dns());
     let initial = crate::dns::DnsSnapshot {
         names: manager.name_table(),
         mesh_domain,
@@ -800,6 +833,7 @@ pub(crate) fn configure_manager(
     manager.set_learn_address(config.learn_address);
     manager.set_traffic_defense(config.traffic_defense.clone());
     manager.set_cert_override(config.cert_override.clone());
+    manager.set_accept_dns(config.accept_dns);
     if owns_membership {
         manager.set_threshold_ca_server(config.threshold_ca_server);
         manager.set_cert_path(config.cert_path.clone());
@@ -815,6 +849,7 @@ pub(crate) fn configure_manager(
                 config.control_accept_v4.clone(),
                 config.control_accept_v6.clone(),
             );
+            manager.set_ctrl_accept_split_dns(config.control_accept_split_dns.clone());
             let opts = crate::ctrl_client::CtrlOptions {
                 ca_file: config.control_ca.clone(),
                 insecure: config.control_insecure,
@@ -1364,6 +1399,16 @@ device=yip0
         );
         start_dns_if_enabled(&mut pm_off, &cfg_off);
         assert!(pm_off.dns_handle().is_none());
+        let cfg_default = Config::parse(base).expect("valid cfg");
+        start_dns_if_enabled(&mut pm_off, &cfg_default);
+        assert!(pm_off.dns_handle().is_none(), "off by default");
+
+        // Without a backend that can be told a port, it is always 53.
+        let ip = std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST);
+        assert_eq!(
+            default_dns_listen(ip, crate::config::DnsMode::ResolvConf).port(),
+            53
+        );
 
         let cfg_on = Config::parse(&format!(
             "{base}dns=on\ndns_listen=127.0.0.1:0\ndns_mode=none\n"
@@ -1382,6 +1427,41 @@ device=yip0
         let handle = pm_on.dns_handle().expect("dns handle should be started");
         assert!(handle.actual_listen_addr().is_some());
         handle.shutdown();
+    }
+
+    #[test]
+    fn the_transports_own_loops_return_when_asked_to_stop() {
+        static STOP: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+        type Loop = fn(std::os::fd::RawFd, &mut PeerManager) -> io::Result<()>;
+        let loops: [(&str, Loop); 3] = [
+            ("quic", |tun, m| {
+                let sock = UdpSocket::bind("127.0.0.1:0")?;
+                let peer = ([9; 32], sock.local_addr()?);
+                crate::quic::run_quic(sock, tun, m, [2; 32], &[peer])
+            }),
+            ("tls", |tun, m| {
+                let peer = ([1; 32], "127.0.0.1:9".parse().unwrap());
+                let listen = "127.0.0.1:0".parse().unwrap();
+                crate::tls::run_tls(tun, m, [2; 32], &[peer], listen, false, "example.com")
+            }),
+            ("relay", |tun, m| {
+                let (sock, _other) = UnixDatagram::pair()?;
+                let relay = "127.0.0.1:9".parse().unwrap();
+                crate::relay_client::run_relay_tls(tun, m, relay, sock)
+            }),
+        ];
+        for (name, run) in loops {
+            let (tx, rx) = std::sync::mpsc::channel();
+            std::thread::spawn(move || {
+                let (tun, _app) = UnixDatagram::pair().unwrap();
+                let mut m =
+                    PeerManager::new([1; 32], [2; 32], &[], TunnelMode::L3Tun, None, None, false);
+                m.set_stop_flag(&STOP);
+                let _ = tx.send(run(tun.as_raw_fd(), &mut m).map_err(|e| e.to_string()));
+            });
+            let got = rx.recv_timeout(std::time::Duration::from_secs(10));
+            assert_eq!(got, Ok(Ok(())), "{name}");
+        }
     }
 
     #[test]
@@ -1429,4 +1509,59 @@ device=yip0
         let handle = m_enabled.mdns_handle().expect("mdns handle started");
         handle.shutdown();
     }
+
+    #[test]
+    fn run_reports_a_config_it_can_not_run() {
+        let mut cfg = Config::parse(NODE).unwrap();
+        cfg.xdp = true;
+        cfg.transport = crate::config::TransportMode::Quic;
+        assert_eq!(run(cfg).unwrap_err().kind(), io::ErrorKind::InvalidInput);
+    }
+
+    /// The response code of the stub to a query for all service types.
+    fn ask_for_services(stub: std::net::SocketAddr, domain: &str) -> u8 {
+        let mut query = vec![0, 7, 1, 0, 0, 1, 0, 0, 0, 0, 0, 0];
+        for label in "_services._dns-sd._udp".split('.').chain(domain.split('.')) {
+            query.push(u8::try_from(label.len()).unwrap());
+            query.extend_from_slice(label.as_bytes());
+        }
+        query.extend_from_slice(&[0, 0, 12, 0, 1]);
+        let sock = UdpSocket::bind("127.0.0.1:0").unwrap();
+        sock.set_read_timeout(Some(std::time::Duration::from_secs(10)))
+            .unwrap();
+        sock.send_to(&query, stub).unwrap();
+        let mut buf = [0u8; 1500];
+        let n = sock.recv(&mut buf).unwrap();
+        assert!(n >= 12 && buf[1] == 7);
+        buf[3] & 0x0f
+    }
+
+    #[test]
+    fn without_mdns_the_stub_knows_no_services() {
+        let text = format!("{NODE}dns=on\ndns_listen=127.0.0.1:0\nmdns_services=_ssh._tcp\n");
+        let cfg = Config::parse(&text).unwrap();
+        let mut pm = PeerManager::new([1; 32], [2; 32], &[], TunnelMode::L3Tun, None, None, false);
+        configure_manager(&mut pm, &cfg, true).unwrap();
+        start_dns_if_enabled(&mut pm, &cfg);
+        start_mdns_if_enabled(&mut pm, &cfg);
+        assert!(pm.mdns_handle().is_none());
+        let dns = pm.dns_handle().unwrap();
+        assert!(!dns.has_service_catalog());
+        let stub = dns.actual_listen_addr().unwrap();
+        let domain = dns.snapshot().mesh_domain.clone();
+        assert_eq!(ask_for_services(stub, &domain), 3, "NXDOMAIN");
+
+        // With the reflector's catalog, even an empty one, the name exists.
+        dns.set_service_catalog(Some(Default::default()));
+        assert_eq!(ask_for_services(stub, &domain), 0, "NOERROR");
+    }
+
+    const NODE: &str = "\
+local_private=0101010101010101010101010101010101010101010101010101010101010101
+local_public=0202020202020202020202020202020202020202020202020202020202020202
+peer_public=0303030303030303030303030303030303030303030303030303030303030303
+peer_endpoint=127.0.0.1:51820
+listen=127.0.0.1:0
+device=yip0
+";
 }

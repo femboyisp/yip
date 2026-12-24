@@ -1473,7 +1473,7 @@ impl UringDriver {
     }
 }
 
-/// Run the io_uring loop forever for production use.
+/// Run the io_uring loop until [`Dispatch::should_stop`], for production use.
 ///
 /// The `tun_fd` here is always a plain device (`yipd` only opts into
 /// `IFF_VNET_HDR`/GSO offload for the poll driver — see `bin/yipd/src/
@@ -1492,7 +1492,17 @@ pub fn run_uring<D: Dispatch>(udp_fd: RawFd, tun_fd: RawFd, d: &mut D) -> io::Re
             return crate::poll::run_poll(udp_fd, tun_fd, false, false, d);
         }
     };
+    if !driver.ext_arg {
+        // Without it a wait has no timeout: an idle tunnel would neither tick
+        // nor notice that it is to stop.
+        eprintln!("uring: the kernel has no timed waits; falling back to PollDriver");
+        drop(driver);
+        return crate::poll::run_poll(udp_fd, tun_fd, false, false, d);
+    }
     loop {
+        if d.should_stop() {
+            return Ok(());
+        }
         if let Err(e) = driver.poll_once(d) {
             eprintln!("uring: fatal driver error ({e}); falling back to PollDriver");
             drop(driver);

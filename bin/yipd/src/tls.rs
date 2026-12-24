@@ -329,6 +329,10 @@ pub(crate) fn write_all_tls(
     mut buf: &[u8],
 ) -> io::Result<()> {
     while !buf.is_empty() {
+        // A peer that reads nothing must not hold up a stop.
+        if yip_io::signal::stop_requested() {
+            return Err(io::ErrorKind::ConnectionAborted.into());
+        }
         match stream.ssl_write(buf) {
             Ok(0) => {
                 return Err(io::Error::new(
@@ -722,9 +726,17 @@ pub(crate) trait TlsDispatch {
     fn tick(&mut self, now_ms: u64) -> Vec<EgressDatagram>;
     fn drain_tun(&mut self, out: &mut Vec<Vec<u8>>);
     fn is_peer_established(&self, pubkey: &[u8; 32]) -> bool;
+    /// Like [`Dispatch::should_stop`].
+    fn should_stop(&self) -> bool {
+        yip_io::signal::stop_requested()
+    }
 }
 
 impl TlsDispatch for PeerManager {
+    fn should_stop(&self) -> bool {
+        PeerManager::should_stop(self)
+    }
+
     fn on_udp(
         &mut self,
         src: SocketAddr,
@@ -882,6 +894,9 @@ pub(crate) fn pump<M: TlsDispatch>(
     let mut iters = 0;
 
     loop {
+        if manager.should_stop() {
+            return Ok(());
+        }
         if let Some(max) = max_iterations {
             if iters >= max {
                 return Ok(());

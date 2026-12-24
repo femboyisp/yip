@@ -84,7 +84,8 @@ fn write_daemon_usage(out: &mut dyn std::io::Write) -> std::io::Result<()> {
     )?;
     writeln!(
         out,
-        "      --accept-dns        Configure host OS DNS automatically (sets dns_mode=auto)"
+        "      --accept-dns        Resolve mesh names on this host: run the DNS stub and point\n\
+         \x20                         systemd-resolved or openresolv at it (dns_mode=auto)"
     )?;
     writeln!(out)?;
     writeln!(
@@ -138,6 +139,10 @@ fn write_daemon_usage(out: &mut dyn std::io::Write) -> std::io::Result<()> {
     writeln!(
         out,
         "      --accept-routes <cidrs> Accept these controller routes outside the mesh pool"
+    )?;
+    writeln!(
+        out,
+        "      --accept-split-dns <domains> Let the controller choose nameservers for these domains"
     )?;
     writeln!(out, "      --device <NAME>, --listen <ADDR>, --name <NAME>")?;
     writeln!(
@@ -631,7 +636,7 @@ fn write_cli_usage(subcmd: &str, out: &mut dyn std::io::Write) -> std::io::Resul
             writeln!(out)?;
             writeln!(
                 out,
-                "Inspect opt-in mDNS / DNS-SD mesh reflector status and reflected services."
+                "Inspect the mDNS / DNS-SD mesh reflector. It is not ready yet and can't be switched on."
             )?;
             writeln!(out)?;
             writeln!(out, "Subcommands:")?;
@@ -661,7 +666,7 @@ fn write_cli_usage(subcmd: &str, out: &mut dyn std::io::Write) -> std::io::Resul
             )?;
             writeln!(
                 out,
-                "  mdns      Inspect mDNS / DNS-SD reflector status and reflected services"
+                "  mdns      Inspect the mDNS / DNS-SD reflector (not ready yet)"
             )?;
             writeln!(
                 out,
@@ -1926,6 +1931,7 @@ fn run() -> std::io::Result<()> {
                 )
             })?;
             let cli = yipd::ctrl_state::parse_cli_control(url, &mut args)?;
+            yipd::dns::os::recover_at_start();
             let config =
                 yipd::ctrl_state::cli_config(&cli, &yipd::ctrl_client::enroll_with_controller)?;
             tunnel::run(config)
@@ -1943,6 +1949,9 @@ fn run() -> std::io::Result<()> {
         }
         Some(path) => {
             let overrides = parse_daemon_flags(&mut args)?;
+            // Before the config is read: a crashed run may have left the
+            // host without a working resolver, also if DNS is off now.
+            yipd::dns::os::recover_at_start();
 
             let text = std::fs::read_to_string(path)?;
             let mut config =
@@ -1981,7 +1990,7 @@ fn run() -> std::io::Result<()> {
                 config.xdp_mode = Some(mode);
             }
             if overrides.accept_dns {
-                config.dns_mode = config::DnsMode::Auto;
+                config.set_accept_dns()?;
             }
             yipd::ctrl_state::prepare(
                 &mut config,

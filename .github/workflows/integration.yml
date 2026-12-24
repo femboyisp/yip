@@ -76,7 +76,12 @@ jobs:
       - name: Build shared integration binaries once
         run: |
           mkdir -p target/ci-bins
+          # The mDNS reflector is not ready: only this binary accepts mdns=on.
+          # First, so that target/release/yipd is the normal build again after it.
+          cargo build --release -p yipd --features unstable-mdns
+          cp target/release/yipd target/ci-bins/yipd-mdns
           cargo build --release -p yipd
+          scripts/check-no-mdns.sh target/release/yipd
           cargo build --release -p yipd --example rekey_epoch_witness
           cargo build -p yip-rendezvous-bin -p yip-ca -p yip-ctrl
 
@@ -113,6 +118,7 @@ jobs:
             target/debug/yipd
             target/debug/yip-rendezvous
             target/debug/yip-ca
+            target/ci-bins/yipd-mdns
             target/debug/yip-ctrl
             target/ci-bins/tunnel_netns
             target/ci-bins/control_protocol_test
@@ -404,7 +410,7 @@ jobs:
         with:
           name: integration-bins
           path: target
-      - run: chmod +x target/release/yipd target/release/examples/rekey_epoch_witness target/debug/yip-rendezvous target/debug/yip-ca target/debug/yip-ctrl
+      - run: chmod +x target/release/yipd target/ci-bins/yipd-mdns target/release/examples/rekey_epoch_witness target/debug/yip-rendezvous target/debug/yip-ca target/debug/yip-ctrl
       - name: Install netns tooling and tshark
         run: |
           sudo rm -f /etc/apt/sources.list.d/microsoft-prod.* && sudo apt-get update
@@ -439,6 +445,48 @@ jobs:
           fi
           if grep -q "\[FAIL\]" /tmp/rekey-uring.log; then
             echo "::error::9a rekey money test (uring) failed — loss-free rotation or on-wire conn_tag rotation regressed"
+            exit 1
+          fi
+
+      - name: Run the DNS stub, mDNS reflector and host DNS tests under sudo
+        # run-netns-dns-stub-rfc.sh: two nodes; every record type, EDNS and
+        # error case with dig. run-netns-mdns-reflector.sh: services and names
+        # across two LANs, and the goodbye on a stop.
+        # run-netns-dns-os-adapters.sh: what yipd changes in resolv.conf,
+        # openresolv and systemd-resolved is undone by a stop, a crash and a
+        # reboot. It works on private copies of /etc, /run and
+        # /var/lib, and takes openresolv from an unpacked package: installing
+        # it would change the runner's own resolver.
+        run: |
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y dnsutils
+          mkdir -p /tmp/openresolv/root
+          (cd /tmp/openresolv && apt-get download openresolv && dpkg -x openresolv_*.deb root)
+          for d in sbin lib; do
+            if [ -d "/tmp/openresolv/root/$d" ]; then
+              cp -a "/tmp/openresolv/root/$d" /tmp/openresolv/root/usr/
+            fi
+          done
+          sudo bash bin/yipd/tests/run-netns-dns-stub-rfc.sh \
+            "$(pwd)/target/release/yipd" "$(pwd)/target/debug/yip-ca" | tee /tmp/dns-stub.log
+          grep -q '^\[PASS\] run-netns-dns-stub-rfc completed successfully$' /tmp/dns-stub.log || {
+            echo "::error::DNS stub test skipped or failed: expected root, dig and python3 in this job"
+            exit 1
+          }
+          sudo bash bin/yipd/tests/run-netns-mdns-reflector.sh \
+            "$(pwd)/target/ci-bins/yipd-mdns" "$(pwd)/target/debug/yip-ca" | tee /tmp/mdns.log
+          grep -q '^\[PASS\] run-netns-mdns-reflector completed successfully$' /tmp/mdns.log || {
+            echo "::error::mDNS reflector test skipped or failed: expected root, dig and python3 in this job"
+            exit 1
+          }
+          before=$(ls -l /etc/resolv.conf; md5sum /etc/resolv.conf)
+          sudo env OPENRESOLV_ROOT=/tmp/openresolv/root \
+            bash bin/yipd/tests/run-netns-dns-os-adapters.sh "$(pwd)/target/release/yipd" | tee /tmp/dns-os.log
+          grep -q '^\[PASS\] run-netns-dns-os-adapters completed successfully$' /tmp/dns-os.log || {
+            echo "::error::host DNS test skipped or failed: expected root, overlayfs and openresolv in this job"
+            exit 1
+          }
+          if [ "$before" != "$(ls -l /etc/resolv.conf; md5sum /etc/resolv.conf)" ]; then
+            echo "::error::the host DNS test changed the runner's own resolv.conf"
             exit 1
           fi
 

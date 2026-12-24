@@ -9548,6 +9548,35 @@ fn reload_flags_dns_enabled_and_dns_listen_changes_as_restart_required() {
     assert!(!r0.restart_required.contains(&"dns"));
     assert!(!r0.restart_required.contains(&"dns_listen"));
 
+    // A reload refuses what a start does.
+    #[cfg(not(feature = "unstable-mdns"))]
+    {
+        std::fs::write(&tmp_path, format!("{base}mdns=on\n")).unwrap();
+        let err = pm
+            .reload_config(Some(tmp_path.to_str().unwrap()))
+            .unwrap_err();
+        assert!(err.contains(crate::config::MDNS_NOT_READY), "{err}");
+        assert!(!pm.mdns_enabled());
+    }
+
+    // So is a dns_mode that starts the stub, and --accept-dns stays in force
+    // for a config that doesn't mention DNS.
+    std::fs::write(&tmp_path, format!("{base}dns_mode=auto\n")).unwrap();
+    let r = pm.reload_config(Some(tmp_path.to_str().unwrap())).unwrap();
+    assert!(r.restart_required.contains(&"dns"));
+    std::fs::write(&tmp_path, &base).unwrap();
+    pm.reload_config(Some(tmp_path.to_str().unwrap())).unwrap();
+    assert_eq!(pm.dns_mode, crate::config::DnsMode::None);
+    pm.set_accept_dns(true);
+    pm.reload_config(Some(tmp_path.to_str().unwrap())).unwrap();
+    assert_eq!(pm.dns_mode, crate::config::DnsMode::Auto);
+    std::fs::write(&tmp_path, format!("{base}dns=off\n")).unwrap();
+    let err = pm
+        .reload_config(Some(tmp_path.to_str().unwrap()))
+        .unwrap_err();
+    assert!(err.contains("--accept-dns"), "{err}");
+    pm.set_accept_dns(false);
+
     // Enabling dns and setting dns_listen must both be flagged in restart_required.
     std::fs::write(
         &tmp_path,
@@ -9685,60 +9714,8 @@ fn peer_manager_dns_handle_exit_routes_sync_and_reload_mode() {
         allow_cidrs: Vec::new(),
         listen_addr: "127.0.0.1:0".parse().unwrap(),
     };
-    // Use a no-op OsDnsOps so this test never mutates host `/etc/resolv.conf`
-    // or `/run/yipd/dns-state.json`, even when `cargo test` runs as root.
-    struct NoopOsDnsOps;
-    impl crate::dns::os::OsDnsOps for NoopOsDnsOps {
-        fn command_exists(&self, _program: &str) -> bool {
-            false
-        }
-        fn run_command(
-            &self,
-            _program: &str,
-            _args: &[&str],
-            _stdin: Option<&str>,
-        ) -> std::io::Result<crate::dns::os::CmdOutput> {
-            Err(std::io::Error::new(
-                std::io::ErrorKind::PermissionDenied,
-                "noop",
-            ))
-        }
-        fn read_link(&self, _path: &std::path::Path) -> std::io::Result<std::path::PathBuf> {
-            Err(std::io::Error::new(std::io::ErrorKind::NotFound, "noop"))
-        }
-        fn read_to_string(&self, _path: &std::path::Path) -> std::io::Result<String> {
-            Err(std::io::Error::new(std::io::ErrorKind::NotFound, "noop"))
-        }
-        fn file_mtime(&self, _path: &std::path::Path) -> std::io::Result<std::time::SystemTime> {
-            Err(std::io::Error::new(std::io::ErrorKind::NotFound, "noop"))
-        }
-        fn create_dir_0700(&self, _path: &std::path::Path) -> std::io::Result<()> {
-            Ok(())
-        }
-        fn write_file_0600(&self, _path: &std::path::Path, _content: &str) -> std::io::Result<()> {
-            Ok(())
-        }
-        fn write_atomic_with_fsync(
-            &self,
-            _target: &std::path::Path,
-            _content: &str,
-        ) -> std::io::Result<()> {
-            Ok(())
-        }
-        fn write_in_place_truncate(
-            &self,
-            _target: &std::path::Path,
-            _content: &str,
-        ) -> std::io::Result<()> {
-            Ok(())
-        }
-        fn remove_file(&self, _path: &std::path::Path) -> std::io::Result<()> {
-            Ok(())
-        }
-        fn path_exists(&self, _path: &std::path::Path) -> bool {
-            false
-        }
-    }
+    // A host in memory: the test must not touch the real one, also as root.
+    let host = crate::dns::os::fake::FakeHost::new(|_| ());
     struct RemoveOnDrop(std::path::PathBuf);
     impl Drop for RemoveOnDrop {
         fn drop(&mut self) {
@@ -9751,7 +9728,7 @@ fn peer_manager_dns_handle_exit_routes_sync_and_reload_mode() {
         DnsMode::None,
         "yip0",
         crate::dns::forward::DnsForwarder::new(),
-        std::sync::Arc::new(NoopOsDnsOps),
+        host,
     ));
     let local_rules = vec![SplitDnsRule {
         domain: "corp.example".to_owned(),
@@ -9802,6 +9779,88 @@ fn peer_manager_dns_handle_exit_routes_sync_and_reload_mode() {
     assert_eq!(pm.dns_mode, DnsMode::None);
     assert!(pm.exit_dns_warned);
     handle.shutdown();
+}
+
+/// A reload with the same `dns_mode` tries again at once what failed, and
+/// does nothing to a host that has the settings.
+#[test]
+fn a_reload_retries_the_hosts_dns_settings_and_repeats_nothing() {
+    use crate::config::DnsMode;
+
+    let local = generate_keypair();
+    let peer = generate_keypair();
+    let mut pm = PeerManager::new(
+        local.private,
+        local.public,
+        &[],
+        TunnelMode::L3Tun,
+        None,
+        None,
+        false,
+    );
+    let host = crate::dns::os::fake::FakeHost::new(|h| {
+        h.programs.insert("resolvectl");
+        h.failing.insert("resolvectl dnssec");
+    });
+    let handle = std::sync::Arc::new(crate::dns::DnsHandle::start_with_ops(
+        crate::dns::DnsSnapshot {
+            names: pm.name_table(),
+            mesh_domain: "yip.internal".to_owned(),
+            mesh_ipv4_cidr: None,
+            split: yip_dns::split::SplitDnsTable::default(),
+            fallback_upstreams: Vec::new(),
+            own_overlay_ipv6: pm.local_addr(),
+            allow_cidrs: Vec::new(),
+            listen_addr: "127.0.0.1:0".parse().unwrap(),
+        },
+        DnsMode::SystemdResolved,
+        "yip0",
+        crate::dns::forward::DnsForwarder::new(),
+        std::sync::Arc::clone(&host) as std::sync::Arc<dyn crate::dns::os::OsDnsOps>,
+    ));
+    pm.set_dns(
+        std::sync::Arc::clone(&handle),
+        Vec::new(),
+        DnsMode::SystemdResolved,
+        Vec::new(),
+        None,
+    );
+    handle.flush_os_reconcile();
+    assert_eq!(handle.os_backend(), "none");
+
+    let dir = std::env::temp_dir().join(format!("yip-reload-dns-retry-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let conf = dir.join("yipd.conf");
+    std::fs::write(
+        &conf,
+        format!(
+            "local_private={}\nlocal_public={}\ndevice=yip0\nlisten=127.0.0.1:{}\n\
+             dns_mode=systemd-resolved\n[peer]\npublic_key={}\nendpoint=198.51.100.1:51820\n",
+            crate::config::hex_encode(&local.private),
+            crate::config::hex_encode(&local.public),
+            pm.listen_port,
+            crate::config::hex_encode(&peer.public),
+        ),
+    )
+    .unwrap();
+
+    // Adds the peer, so that the next reload finds an unchanged file.
+    pm.reload_config(Some(conf.to_str().unwrap())).unwrap();
+    handle.flush_os_reconcile();
+    assert_eq!(handle.os_backend(), "none");
+
+    host.with(|h| h.failing.clear());
+    pm.reload_config(Some(conf.to_str().unwrap())).unwrap();
+    handle.flush_os_reconcile();
+    assert_eq!(handle.os_backend(), "systemd-resolved");
+
+    host.with(|h| h.commands.clear());
+    pm.reload_config(Some(conf.to_str().unwrap())).unwrap();
+    handle.flush_os_reconcile();
+    assert_eq!(handle.os_backend(), "systemd-resolved");
+    host.with(|h| assert!(h.commands.is_empty(), "{:?}", h.commands));
+    handle.shutdown();
+    std::fs::remove_dir_all(&dir).unwrap();
 }
 
 #[test]

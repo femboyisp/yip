@@ -29,6 +29,7 @@ A baseline commented configuration file is maintained at [`example.config`](../e
   - [Rendezvous, Relays & Mesh Discovery (`[rendezvous]`)](#rendezvous-relays--mesh-discovery-rendezvous)
   - [Relay Sharding with `yip-ctrl` (two relays per network)](#relay-sharding-with-yip-ctrl-two-relays-per-network)
   - [Peer Declarations (`[peer]`)](#peer-declarations-peer)
+  - [DNS: Mesh Names and the Host's Resolver](#dns-mesh-names-and-the-hosts-resolver)
 - [4. Configuration Validation & Hot-Reloading](#4-configuration-validation--hot-reloading)
   - [Configuration Validation & Safety Checks](#configuration-validation--safety-checks)
   - [Mutual Exclusivity & Conflict Matrix](#mutual-exclusivity--conflict-matrix)
@@ -661,7 +662,7 @@ Parameters governing NAT traversal, blind relays, and decentralized cryptographi
 | Configuration Directive | Type | Default Value | Valid Range / Format | Operational Impact |
 | :--- | :--- | :--- | :--- | :--- |
 | `rendezvous` | String | *None* (Optional) | `IP:port`, `tls://...`, `reality://...` | Coordinator address. Supports plain UDP (`IP:port`), TLS relay (`tls://host:port`), and REALITY relay dial (`reality://...`). |
-| `rendezvous_secondary` | String | *None* (Optional) | UDP `IP:port` or `host:port` (never `tls://` / `reality://`) | A second relay for the same network. The node registers with, and looks peers up at, both relays, and fails over between them. Needs `rendezvous=`, both must be UDP, and it must name a different endpoint, or the config is refused. A restart applies a change (SIGHUP keeps the running relays). See [Relay Sharding](#relay-sharding-with-yip-ctrl-two-relays-per-network). |
+| `rendezvous_secondary` | String | *None* (Optional) | UDP `IP:port` or `host:port` (never `tls://` / `reality://`) | A second relay for the same network. The node registers with, and looks peers up at, both relays, and fails over between them. Needs `rendezvous=`, both must be UDP, and it must name a different endpoint, or the config is refused. A restart applies a change (a reload keeps the running relays). See [Relay Sharding](#relay-sharding-with-yip-ctrl-two-relays-per-network). |
 | `ca_public` | String (Hex) | *None* (Repeatable) | 64 hex characters (32 bytes) | Trusted root CA Ed25519 public key(s). Used to verify membership certificates and the network root set. For a threshold CA, set to group verifying key from `dealer-gen`. |
 | `cert` | String (Path) | *None* | Filesystem path | Path to file containing this node's CA-signed membership certificate blob. |
 | `roots` | String (Path) | *None* | Filesystem path | Path to file containing the CA-signed root set. Verified against `ca_public` at boot. |
@@ -937,6 +938,44 @@ Within one step, the node whose certificate was first issued earliest wins, then
 
 ---
 
+### DNS: Mesh Names and the Host's Resolver
+
+`yipd` can answer DNS queries for the names of the mesh (`alpha.<network>.internal`) and forward all others. Both parts are off by default: the *stub*, a DNS server on the node, and pointing the *host* at it.
+
+| Configuration Directive | Type | Default Value | Valid Range / Format | Operational Impact |
+| :--- | :--- | :--- | :--- | :--- |
+| `dns` | Boolean | `on` with a `dns_mode` other than `none`, else `off` | `on` / `off` | Run the stub. `dns=on` alone changes nothing on the host. `dns=off` together with a `dns_mode` or `--accept-dns` is refused. |
+| `dns_mode` | String | `none` | `none`, `auto`, `systemd-resolved`, `resolvconf`, `resolv-conf` | What to point at the stub (table below). `--accept-dns` is the same as `dns_mode=auto`, unless the config names a mode, and also holds after a reload. |
+| `dns_listen` | String (`ip:port`) | Port 53 of the node's mesh IPv6 address | Socket address | Where the stub answers. Only `systemd-resolved` can be told another port than 53. |
+| `dns_allow_cidrs` | List (CIDR) | *Empty* | IPv4 and/or IPv6 CIDRs | Who else may ask the stub, such as containers. The host itself always may; other mesh nodes and the LAN may not. |
+| `split_dns` | String (Repeatable) | *Empty* | `<domain>:<ip>[:port][,...]` | Send queries for this domain, and the names under it, to these servers. |
+| `dns_suffix` | String | `internal` | Domain | The last part of mesh names. |
+| `control_accept_split_dns` | List | *Empty* | Domains, separated by commas | The domains for which, and for the names under which, the controller may choose the nameservers (`--accept-split-dns`). Its rules for all others are ignored and logged. A `split_dns` rule wins over the controller's for the same domain and for names under it. See [who is trusted with what](04-security-and-threat-model.md#dns-who-is-trusted-with-what). |
+
+| `dns_mode` | What `yipd` changes | Under the shipped systemd unit |
+| :--- | :--- | :--- |
+| `systemd-resolved` | The DNS settings of its own interface, with `resolvectl`. Only mesh names and split-DNS domains go to the stub. | Works. The unit has no `CAP_NET_BIND_SERVICE`, so the stub uses port 5354 there unless `dns_listen` is set. |
+| `resolvconf` | Registers with `openresolv` as the only server; the servers of the other interfaces become the stub's upstreams, and are read again every 10 s. Needs port 53. | Does not work: `/etc` is read-only and port 53 can't be bound. |
+| `resolv-conf` | Replaces `/etc/resolv.conf`, keeping `search` and `options`; its nameservers become the stub's upstreams. If another program writes the file, its new servers are adopted. Needs port 53. | Does not work, as above. |
+| `auto` | `systemd-resolved` if it is running, else `openresolv`, else nothing. Never replaces `/etc/resolv.conf`. | As for the backend. |
+
+The unit is not loosened for the last two: a daemon that may write all of `/etc` is a poor trade for hosts that don't need it. On a host without `systemd-resolved` or `openresolv`, run the stub alone and point your resolver at it for the mesh domain. Under the shipped unit that takes `dns=on` and `dns_listen=` with a port from 1024 up, such as `dns_listen=127.0.0.1:5354`, because port 53 can't be bound there either. The OpenRC and runit services run as root without a sandbox, and all modes work there. On OpenWrt `/etc/resolv.conf` is a symlink, which `resolv-conf` refuses; use `dns=on` and a `server=/<domain>/<address>` rule in dnsmasq.
+
+**What it refuses.** `yipd` leaves the host alone, and says why in its log, if `/etc/resolv.conf` is a symlink (another program writes the target), if there is no nameserver that the stub could forward to, if the stub isn't bound over UDP or, except for `systemd-resolved`, isn't on port 53, and if another `yipd` already manages this host's DNS. With `openresolv` also: if another entry is exclusive (`wg-quick` registers a VPN's that way), because only that VPN's servers are meant to be used, and if `resolvconf.conf` or an entry names a resolver on this host (`127.0.0.1` for a local dnsmasq), which could ask the stub in turn, or if `resolvconf.conf` sets `name_servers=`, which come before the stub (`name_servers_append=` is fine). A VPN that comes up later makes `yipd` withdraw within 10 s. What was refused is checked again every 30 s. An attempt that changed something and then failed is repeated after a minute, and then at growing intervals of up to 5 minutes. If `openresolv` did not put the stub first, that waits for an hour, or until `resolvconf.conf` changes. `yipctl reload` or a `SIGHUP` tries at once. The servers of private entries are not used as upstreams; name their domains in `split_dns`.
+
+**How it is undone.** Before the first change `yipd` stores the original and a record of the change in `/var/lib/yip/dns`. A normal stop (`SIGTERM` or `SIGINT`) puts everything back. After a crash or power loss the next start of `yipd` does, before it reads its configuration, so also with DNS turned off. If a restore fails, the record stays and the next start tries again. A `resolv.conf` that someone has repaired or edited since is left as it is. If an edited one still names the stub as its only server, the original goes back and the edited file is kept as `/etc/resolv.conf.yipd-edited` (with a number if there is one already); if it names the stub beside others, the log gives the command that puts the original back. On OpenWrt `/var` doesn't outlast a reboot, and neither does `resolv.conf`.
+
+If names don't resolve on a host where `yipd` crashed and won't start again:
+
+```sh
+head -n 1 /etc/resolv.conf                 # "# managed by yipd": still the stub's
+sudo cp /var/lib/yip/dns/resolv.conf.orig /etc/resolv.conf
+sudo resolvconf -f -d yip0.yip && sudo resolvconf -u    # openresolv; yip0: your device
+sudo resolvectl revert yip0                             # systemd-resolved
+```
+
+`yipctl dns status` shows the active backend and the upstreams, and `yipctl dns lookup <name>` what a mesh name resolves to.
+
 ## 4. Configuration Validation & Hot-Reloading
 
 ### Configuration Validation & Safety Checks
@@ -976,15 +1015,18 @@ flowchart TD
 
 ### Dynamic Reloading via SIGHUP
 
-`yipd` supports dynamic reconfiguration without terminating active sessions. Sending a `SIGHUP` signal instructs the daemon to reload `/etc/yip/yipd.conf`:
+`yipd` supports dynamic reconfiguration without terminating active sessions. A `SIGHUP`, or `yipctl reload`, makes the daemon read again the file it was started with. The result of a `SIGHUP` goes to the log; `yipctl reload` prints it:
 
 ```sh
 sudo kill -HUP $(pgrep yipd)
 ```
 
+A `yipd` started from a terminal therefore keeps running when the terminal is closed; stop it with `SIGTERM` (`sudo pkill yipd`).
+
 **Hot-Reloadable Parameters:**
 - Dynamic additions, removals, and endpoint modifications in `[peer]` blocks.
 - DAITA parameters (`defense_buckets`, `defense_cover_interval_ms`, `defense_jitter_max_ms`).
+- `dns_mode`, `split_dns`, `dns_allow_cidrs` and `control_accept_split_dns`, while the DNS stub is running. Starting or stopping the stub, and `dns_listen`, need a restart.
 
 **Immutable Parameters (Require Daemon Restart):**
 - Primary TUN device name (`device`) and encapsulation mode (`device_kind`).

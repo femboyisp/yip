@@ -150,7 +150,8 @@ fn cap_dedup_upstreams(upstreams: &[SocketAddr]) -> Vec<SocketAddr> {
 
 /// Check whether `qname` equals `domain` or is a strict subdomain of `domain`
 /// on a DNS label boundary (ASCII case-insensitive).
-pub(crate) fn is_subdomain_or_equal(qname: &str, domain: &str) -> bool {
+#[must_use]
+pub fn is_subdomain_or_equal(qname: &str, domain: &str) -> bool {
     if qname.is_empty() || domain.is_empty() {
         return false;
     }
@@ -170,8 +171,9 @@ impl SplitDnsTable {
     ///
     /// - Domains are normalized via [`validate_domain`]; invalid domains or
     ///   rules with zero upstreams are skipped.
-    /// - Local rules take precedence over controller rules on exact domain
-    ///   match and when enforcing [`MAX_SPLIT_DNS_RULES`].
+    /// - Local rules win: a controller rule for a local rule's domain, or for
+    ///   a name under it, is dropped, and local rules come first when
+    ///   enforcing [`MAX_SPLIT_DNS_RULES`].
     /// - Upstreams per rule are deduplicated and capped at
     ///   [`MAX_SPLIT_DNS_UPSTREAMS`].
     /// - Rules are ordered deterministically by descending domain length (then
@@ -204,7 +206,11 @@ impl SplitDnsTable {
             let Ok(domain) = validate_domain(&rule.domain) else {
                 continue;
             };
-            if merged.contains_key(&domain) {
+            let taken = |r: &SplitDnsRule| match r.origin {
+                RuleOrigin::Local => is_subdomain_or_equal(&domain, &r.domain),
+                RuleOrigin::Controller => domain == r.domain,
+            };
+            if merged.values().any(taken) {
                 continue;
             }
             if merged.len() >= MAX_SPLIT_DNS_RULES {
@@ -258,6 +264,36 @@ impl SplitDnsTable {
 mod tests {
     use super::*;
     use std::net::{Ipv4Addr, Ipv6Addr};
+
+    #[test]
+    fn a_local_rule_wins_over_more_specific_controller_rules() {
+        let rule = |domain: &str, upstream: &str, origin| SplitDnsRule {
+            domain: domain.to_owned(),
+            upstreams: vec![upstream.parse().unwrap()],
+            origin,
+        };
+        let local = [
+            rule("corp.example", "10.0.0.1:53", RuleOrigin::Local),
+            rule("a.b.other.example", "10.0.0.2:53", RuleOrigin::Local),
+        ];
+        let ctrl = [
+            rule("db.corp.example", "192.0.2.1:53", RuleOrigin::Controller),
+            rule("CORP.example", "192.0.2.1:53", RuleOrigin::Controller),
+            rule("notcorp.example", "192.0.2.1:53", RuleOrigin::Controller),
+            rule("b.other.example", "192.0.2.1:53", RuleOrigin::Controller),
+            rule("c.b.other.example", "192.0.2.2:53", RuleOrigin::Controller),
+        ];
+        let table = SplitDnsTable::build(&local, &ctrl);
+        let of = |name: &str| table.match_domain(name).unwrap().domain.as_str();
+        assert_eq!(of("x.db.corp.example"), "corp.example");
+        assert_eq!(of("notcorp.example"), "notcorp.example");
+        // A controller rule above a local one keeps the rest of its names,
+        // and one above another controller rule changes nothing.
+        assert_eq!(of("x.a.b.other.example"), "a.b.other.example");
+        assert_eq!(of("x.b.other.example"), "b.other.example");
+        assert_eq!(of("c.b.other.example"), "c.b.other.example");
+        assert_eq!(table.rules().len(), 5);
+    }
 
     fn rule(domain: &str, upstreams: &[SocketAddr], origin: RuleOrigin) -> SplitDnsRule {
         SplitDnsRule {
@@ -383,13 +419,14 @@ mod tests {
         let ctrl = vec![
             rule("corp.example", &[ctrl_ip], RuleOrigin::Controller),
             rule("eng.corp.example", &[ctrl_ip], RuleOrigin::Controller),
+            rule("other.dept.example", &[ctrl_ip], RuleOrigin::Controller),
         ];
 
         let table = SplitDnsTable::build(&local, &ctrl);
         assert_eq!(table.rules().len(), 2);
 
         // Longest domain comes first.
-        assert_eq!(table.rules()[0].domain, "eng.corp.example");
+        assert_eq!(table.rules()[0].domain, "other.dept.example");
         assert_eq!(table.rules()[0].origin, RuleOrigin::Controller);
         assert_eq!(table.rules()[1].domain, "corp.example");
         assert_eq!(table.rules()[1].origin, RuleOrigin::Local);

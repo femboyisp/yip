@@ -346,7 +346,7 @@ pub struct Config {
     /// Mesh DNS suffix TLD (`dns_suffix=<label>`, default `"internal"`).
     pub dns_suffix: String,
     /// Optional explicit toggle for the local DNS stub resolver (`dns=on|off`).
-    /// `None` enables the stub resolver when membership or controller is active.
+    /// `None`: only with a `dns_mode` other than `none`.
     pub dns_enabled: Option<bool>,
     /// Optional explicit listen address for the DNS stub resolver (`dns_listen=<ip:port>`).
     /// Defaults to `[<self_overlay_ipv6>]:53`.
@@ -357,9 +357,13 @@ pub struct Config {
     /// Host OS DNS integration mode (`dns_mode=none|auto|resolv-conf|resolvconf|systemd-resolved`).
     /// Defaults to [`DnsMode::None`]; `--accept-dns` sets [`DnsMode::Auto`].
     pub dns_mode: DnsMode,
+    /// `--accept-dns` was given: a reload applies it to the new config again.
+    pub accept_dns: bool,
     /// Local split-DNS forwarding rules (`split_dns=<domain>:<ip[:port]>,...`).
     pub split_dns: Vec<yip_dns::split::SplitDnsRule>,
-    /// Opt-in mDNS / DNS-SD mesh reflector toggle (`mdns=off|on`, default `false`).
+    /// mDNS / DNS-SD mesh reflector (`mdns=off|on`, default `false`). Not ready
+    /// yet: `on` is refused without the `unstable-mdns` feature. The keys below
+    /// are accepted, and do nothing without it.
     pub mdns_enabled: bool,
     /// Allowlisted DNS-SD service types reflected over the mesh
     /// (`mdns_services=_ssh._tcp,_http._tcp,...`, default empty).
@@ -512,6 +516,9 @@ pub struct Config {
     /// (`control_accept_routes=`, IPv4 and IPv6 CIDRs).
     pub control_accept_v4: Vec<(std::net::Ipv4Addr, u8)>,
     pub control_accept_v6: Vec<(std::net::Ipv6Addr, u8)>,
+    /// Domains for which (and for the names under them) the controller may
+    /// choose the nameservers (`control_accept_split_dns=`). Empty: none.
+    pub control_accept_split_dns: Vec<String>,
 }
 
 impl std::fmt::Debug for Config {
@@ -818,6 +825,33 @@ pub fn parse_ip_cidr_list(raw: &str) -> io::Result<Vec<IpCidr>> {
         }
     }
     Ok(out)
+}
+
+/// Why `mdns=on` is refused. The release workflow looks for this text in the
+/// binaries, to be sure that they do refuse it.
+#[cfg(not(feature = "unstable-mdns"))]
+pub const MDNS_NOT_READY: &str =
+    "the mDNS reflector is not ready in this version; remove the line or set mdns=off";
+
+/// Parse a comma-separated list of domains (`control_accept_split_dns=`).
+fn parse_domain_list(raw: &str) -> io::Result<Vec<String>> {
+    let trimmed = raw.trim();
+    trimmed
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(trimmed)
+        .split(',')
+        .map(|item| item.trim().trim_matches(&['"', '\''][..]).trim())
+        .filter(|item| !item.is_empty())
+        .map(|item| {
+            yip_dns::split::validate_domain(item).map_err(|e| {
+                io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("invalid control_accept_split_dns domain {item:?}: {e}"),
+                )
+            })
+        })
+        .collect()
 }
 
 /// Parse a comma-separated `split_dns=<domain>:<ip[:port]>,...` value into
@@ -1480,6 +1514,7 @@ impl Config {
         let mut control_allow_exit = false;
         let mut control_accept_v4 = Vec::new();
         let mut control_accept_v6 = Vec::new();
+        let mut control_accept_split_dns = Vec::new();
 
         for line in text.lines() {
             let line = line.trim();
@@ -1654,6 +1689,13 @@ impl Config {
                 }
                 "mdns" => {
                     mdns_enabled = parse_bool_key("mdns", val)?;
+                    #[cfg(not(feature = "unstable-mdns"))]
+                    if mdns_enabled {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            format!("mdns=on: {MDNS_NOT_READY}"),
+                        ));
+                    }
                 }
                 "mdns_services" => {
                     let inner = val
@@ -2143,6 +2185,9 @@ impl Config {
                     control_accept_v4.extend(v4);
                     control_accept_v6.extend(v6);
                 }
+                "control_accept_split_dns" => {
+                    control_accept_split_dns.extend(parse_domain_list(val)?);
+                }
                 "allowed_ips_v6" => {
                     let parsed = parse_ipv6_cidr_list(val)?;
                     if in_peer_block || cur_pk.is_some() {
@@ -2489,7 +2534,7 @@ impl Config {
             crypto_workers.unwrap_or(0)
         };
 
-        Ok(Config {
+        let config = Config {
             local_private: local_private.ok_or_else(|| missing("local_private"))?,
             local_public: local_public.ok_or_else(|| missing("local_public"))?,
             peers,
@@ -2506,6 +2551,7 @@ impl Config {
             dns_listen,
             dns_allow_cidrs,
             dns_mode,
+            accept_dns: false,
             split_dns,
             mdns_enabled,
             mdns_services,
@@ -2563,25 +2609,49 @@ impl Config {
             control_allow_exit,
             control_accept_v4,
             control_accept_v6,
-        })
+            control_accept_split_dns,
+        };
+        config.check_dns_mode()?;
+        Ok(config)
     }
 
-    /// Whether the local DNS stub resolver should be started.
-    ///
-    /// Explicit `dns=on|off` always wins; when omitted (`None`), defaults to
-    /// enabled whenever mesh membership or a `yip-ctrl` controller is active.
-    /// Strictly decoupled from [`Self::dns_mode`].
+    /// Whether the local DNS stub resolver should be started: `dns=on`, or a
+    /// `dns_mode` that points the host at it. Off by default.
     #[must_use]
     pub fn effective_dns_enabled(&self) -> bool {
-        if let Some(explicit) = self.dns_enabled {
-            return explicit;
+        self.dns_enabled.unwrap_or(self.dns_mode != DnsMode::None)
+    }
+
+    /// `dns=off` leaves nothing that a `dns_mode` could point the host at.
+    fn check_dns_mode(&self) -> io::Result<()> {
+        if self.dns_enabled == Some(false) && self.dns_mode != DnsMode::None {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!(
+                    "dns=off contradicts {}: remove one of them",
+                    if self.accept_dns {
+                        "--accept-dns".to_owned()
+                    } else {
+                        format!("dns_mode={}", self.dns_mode)
+                    }
+                ),
+            ));
         }
-        let mesh_mode = !self.ca_public.is_empty()
-            && self.cert.is_some()
-            && self.roots.is_some()
-            && self.member_sign_private.is_some()
-            && self.network_id.is_some();
-        mesh_mode || self.control_url.is_some()
+        Ok(())
+    }
+
+    /// Applies `--accept-dns`: `dns_mode=auto`, unless the config names a
+    /// mode itself.
+    ///
+    /// # Errors
+    ///
+    /// If the config says `dns=off`.
+    pub fn set_accept_dns(&mut self) -> io::Result<()> {
+        self.accept_dns = true;
+        if self.dns_mode == DnsMode::None {
+            self.dns_mode = DnsMode::Auto;
+        }
+        self.check_dns_mode()
     }
 
     /// Resolve this node's local device name with CA-pin precedence:
@@ -5396,16 +5466,43 @@ local_public=0000000000000000000000000000000000000000000000000000000000000002
         assert_eq!(cfg.dns_mode, DnsMode::None);
         assert!(cfg.split_dns.is_empty());
 
-        // Controller-backed config enables DNS by default while keeping dns_mode=None.
+        // A controller doesn't switch it on, and gets no domains by itself.
         let ctrl_cfg = parse_min_config("control_url = https://ctrl.example.com\n");
         assert_eq!(ctrl_cfg.dns_enabled, None);
-        assert!(ctrl_cfg.effective_dns_enabled());
+        assert!(!ctrl_cfg.effective_dns_enabled());
         assert_eq!(ctrl_cfg.dns_mode, DnsMode::None);
+        assert!(ctrl_cfg.control_accept_split_dns.is_empty());
+        let accept = parse_min_config(
+            "control_accept_split_dns = Corp.Example., lab.example,\n\
+             control_accept_split_dns = [\"a.example\", 'b.example']\n",
+        );
+        assert_eq!(
+            accept.control_accept_split_dns,
+            ["corp.example", "lab.example", "a.example", "b.example"]
+        );
 
-        // Explicit dns=off overrides controller default.
-        let ctrl_off = parse_min_config("control_url = https://ctrl.example.com\ndns = off\n");
-        assert_eq!(ctrl_off.dns_enabled, Some(false));
-        assert!(!ctrl_off.effective_dns_enabled());
+        // dns=on starts only the stub; a dns_mode starts it too.
+        let on = parse_min_config("dns = on\n");
+        assert!(on.effective_dns_enabled());
+        assert_eq!(on.dns_mode, DnsMode::None);
+        assert!(parse_min_config("dns_mode = auto\n").effective_dns_enabled());
+        assert!(!parse_min_config("dns_mode = none\n").effective_dns_enabled());
+
+        // --accept-dns: auto, or the mode that the config names.
+        let mut flag = parse_min_config("");
+        flag.set_accept_dns().unwrap();
+        assert!(flag.accept_dns && flag.effective_dns_enabled());
+        assert_eq!(flag.dns_mode, DnsMode::Auto);
+        let mut named = parse_min_config("dns_mode = resolv-conf\n");
+        named.set_accept_dns().unwrap();
+        assert_eq!(named.dns_mode, DnsMode::ResolvConf);
+
+        // dns=off with either is a contradiction.
+        let mut off = parse_min_config("dns = off\n");
+        assert!(!off.effective_dns_enabled());
+        let err = off.set_accept_dns().unwrap_err().to_string();
+        assert!(err.contains("--accept-dns"), "{err}");
+        assert!(parse_min_config_err("dns_mode = auto\ndns = off\n").contains("dns_mode=auto"));
 
         // Full DNS key parsing.
         let full = parse_min_config(
@@ -5488,54 +5585,14 @@ local_public=0000000000000000000000000000000000000000000000000000000000000002
             capped.split_dns[0].upstreams.len(),
             yip_dns::split::MAX_SPLIT_DNS_UPSTREAMS
         );
-
-        // Full vs partial mesh fields in `effective_dns_enabled`
-        // (kills `delete !` on `ca_public.is_empty()` and `&&` -> `||`).
-        let dummy_cert = Cert {
-            version: 1,
-            member_pubkey: [2u8; 32],
-            member_sign_pubkey: [3u8; 32],
-            network_id: [4u8; 16],
-            not_before: 0,
-            not_after: 1_000_000,
-            tags: vec![],
-            ca_sig: [0u8; 64],
-        };
-        let dummy_roots = RootSet {
-            pq_keys: Default::default(),
-            roots: vec![],
-            version: 1,
-            ca_sig: [0u8; 64],
-        };
-        let mut mesh_cfg = parse_min_config("");
-        assert!(!mesh_cfg.effective_dns_enabled());
-        mesh_cfg.ca_public = vec![[1u8; 32]];
-        mesh_cfg.cert = Some(dummy_cert.clone());
-        mesh_cfg.roots = Some(dummy_roots.clone());
-        mesh_cfg.member_sign_private = Some([3u8; 32]);
-        mesh_cfg.network_id = Some([2u8; 16]);
-        assert!(mesh_cfg.effective_dns_enabled());
-
-        // Missing `ca_public` with all other mesh fields present must stay false.
-        let mut no_ca = mesh_cfg.clone();
-        no_ca.ca_public.clear();
-        assert!(!no_ca.effective_dns_enabled());
-
-        // Missing `cert` with `roots` + `member_sign_private` + `network_id` present must stay false.
-        let mut no_cert = mesh_cfg.clone();
-        no_cert.cert = None;
-        assert!(!no_cert.effective_dns_enabled());
-
-        // Missing `roots` with all other mesh fields present must stay false.
-        let mut no_roots = mesh_cfg.clone();
-        no_roots.roots = None;
-        assert!(!no_roots.effective_dns_enabled());
     }
 
     #[test]
     fn dns_config_rejects_invalid_values() {
         assert!(parse_min_config_err("dns = maybe\n").contains("dns"));
         assert!(parse_min_config_err("dns_listen = not-an-addr\n").contains("dns_listen"));
+        assert!(parse_min_config_err("control_accept_split_dns = com\n")
+            .contains("control_accept_split_dns"));
         assert!(parse_min_config_err("dns_mode = magic\n").contains("dns_mode"));
         assert!(parse_min_config_err("dns_allow_cidrs = 10.0.0.1/99\n").contains("prefix"));
         assert!(parse_min_config_err("dns_allow_cidrs = fd00::1/129\n").contains("prefix"));
@@ -5557,13 +5614,13 @@ local_public=0000000000000000000000000000000000000000000000000000000000000002
         assert_eq!(def.mdns_rate_limit, DEFAULT_MDNS_RATE_LIMIT);
 
         let full = parse_min_config(
-            "mdns = on\n\
+            "mdns = off\n\
              mdns_services = _SSH._TCP.local, _http._tcp, _ssh._tcp\n\
              mdns_services = _ipp._tcp\n\
              mdns_interfaces = eth0, wlan0, eth0\n\
              mdns_rate_limit = 50\n",
         );
-        assert!(full.mdns_enabled);
+        assert!(!full.mdns_enabled);
         assert_eq!(
             full.mdns_services,
             vec!["_ssh._tcp", "_http._tcp", "_ipp._tcp"]
@@ -5572,8 +5629,18 @@ local_public=0000000000000000000000000000000000000000000000000000000000000002
         assert_eq!(full.mdns_rate_limit, 50);
 
         let dbg = format!("{full:?}");
-        assert!(dbg.contains("mdns_enabled: true"));
+        assert!(dbg.contains("mdns_enabled: false"));
         assert!(dbg.contains("mdns_rate_limit: 50"));
+    }
+
+    #[test]
+    fn mdns_can_only_be_switched_on_in_test_builds() {
+        #[cfg(feature = "unstable-mdns")]
+        assert!(parse_min_config("mdns = on\n").mdns_enabled);
+        #[cfg(not(feature = "unstable-mdns"))]
+        for text in ["mdns = on\n", "mdns = true\nmdns_services = _ssh._tcp\n"] {
+            assert!(parse_min_config_err(text).contains(MDNS_NOT_READY));
+        }
     }
 
     #[test]

@@ -2543,11 +2543,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "yip-dns"
+version = "0.2.1"
+dependencies = [
+ "yip-membership",
+]
+
+[[package]]
 name = "yip-fuzz"
 version = "0.0.0"
 dependencies = [
  "libfuzzer-sys",
  "serde_json",
+ "yip-dns",
  "yip-membership",
  "yip-obf",
  "yip-proto",
@@ -2668,6 +2676,7 @@ dependencies = [
  "yip-ca",
  "yip-crypto",
  "yip-device",
+ "yip-dns",
  "yip-io",
  "yip-membership",
  "yip-obf",

@@ -748,6 +748,9 @@ pub(crate) fn run_relay_tls(
     let start = Instant::now();
 
     loop {
+        if manager.should_stop() {
+            return Ok(());
+        }
         let ready = poller.wait(TICK_MS)?;
         let now_ms = u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX);
 

@@ -208,7 +208,10 @@ pub fn resolve_query(
         };
     }
 
-    // 3. Mesh reverse lookup (`QTYPE == PTR`).
+    // 3. Mesh reverse lookup (`QTYPE == PTR`). An address that no device has
+    // may still belong to a network with a split-DNS rule (a site's own ULA
+    // prefix, say), so a rule comes before the NXDOMAIN.
+    let split_rule = split.match_domain(&qname_lower);
     if query.qtype == QType::Ptr.to_u16() {
         if let Some(ip6) = parse_reverse_ipv6(&qname_lower) {
             if let Some(device) = names.by_ipv6(&ip6) {
@@ -219,7 +222,7 @@ pub fn resolve_query(
                 };
                 return DnsAction::Respond(authoritative_answer(query, vec![rr], has_fallback));
             }
-            if is_mesh_ipv6(ip6) {
+            if split_rule.is_none() && is_mesh_ipv6(ip6) {
                 return DnsAction::Respond(nxdomain_response(query, &mesh_domain, has_fallback));
             }
         } else if let Some(ip4) = parse_reverse_ipv4(&qname_lower) {
@@ -231,14 +234,16 @@ pub fn resolve_query(
                 };
                 return DnsAction::Respond(authoritative_answer(query, vec![rr], has_fallback));
             }
-            if mesh_ipv4_cidr.is_some_and(|(net, prefix)| ipv4_in_cidr(ip4, net, prefix)) {
+            if split_rule.is_none()
+                && mesh_ipv4_cidr.is_some_and(|(net, prefix)| ipv4_in_cidr(ip4, net, prefix))
+            {
                 return DnsAction::Respond(nxdomain_response(query, &mesh_domain, has_fallback));
             }
         }
     }
 
     // 4. Split-DNS longest-suffix match.
-    if let Some(rule) = split.match_domain(&qname_lower) {
+    if let Some(rule) = split_rule {
         return DnsAction::ForwardSplit {
             upstreams: rule.upstreams.clone(),
             domain: rule.domain.clone(),
@@ -879,5 +884,40 @@ mod tests {
             strip_domain_suffix("laptop.yip.internal", "yip.internal"),
             Some("laptop")
         );
+    }
+
+    #[test]
+    fn a_split_rule_for_a_reverse_zone_beats_the_mesh_nxdomain() {
+        let v6 = "9.9.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.d.c.b.a.0.0.d.f.ip6.arpa";
+        let v4 = "9.0.99.10.in-addr.arpa";
+        let rule = |domain: &str| SplitDnsRule {
+            domain: domain.to_owned(),
+            upstreams: vec!["192.0.2.1:53".parse().unwrap()],
+            origin: RuleOrigin::Local,
+        };
+        let split = SplitDnsTable::build(
+            &[rule("d.c.b.a.0.0.d.f.ip6.arpa"), rule("99.10.in-addr.arpa")],
+            &[],
+        );
+        let cidr = Some((Ipv4Addr::new(10, 99, 0, 0), 24));
+        for (name, with_rules) in [(v6, true), (v4, true), (v6, false), (v4, false)] {
+            let labels: Vec<&str> = name.split('.').collect();
+            let query = make_query(&labels, QType::Ptr, 1);
+            let table = if with_rules {
+                split.clone()
+            } else {
+                SplitDnsTable::default()
+            };
+            let names = NameTable::default();
+            let action = resolve_query(&query, &names, "yip.internal", cidr, &table, true, None);
+            assert_eq!(
+                matches!(action, DnsAction::ForwardSplit { .. }),
+                with_rules,
+                "{name}"
+            );
+            if let DnsAction::Respond(r) = action {
+                assert_eq!(r.rcode, Rcode::NxDomain);
+            }
+        }
     }
 }

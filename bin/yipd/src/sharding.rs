@@ -634,6 +634,9 @@ fn setup_xdp<D>(
 
 use crate::config::Config;
 
+/// How often `run` looks for the stop while an XDP program is attached.
+const XDP_STOP_POLL: std::time::Duration = std::time::Duration::from_millis(100);
+
 /// Receive batches a worker handles before its TUN queue gets its turn: as many
 /// datagrams as the poll driver handles.
 const MAX_UDP_BATCHES: usize = yip_io::poll::MAX_UDP_BATCHES_PER_WAKE * yip_io::MAX_DATAGRAM_BATCH
@@ -1063,6 +1066,10 @@ static SHUTDOWN: AtomicBool = AtomicBool::new(false);
 /// Signal all worker shard loops to stop gracefully.
 pub fn request_shutdown() {
     SHUTDOWN.store(true, Ordering::Relaxed);
+}
+
+fn stopping() -> bool {
+    SHUTDOWN.load(Ordering::Relaxed) || yip_io::signal::stop_requested()
 }
 
 /// Reset the shutdown state (for test cleanup).
@@ -1663,12 +1670,10 @@ pub fn run_sharded(config: Config, num_shards: usize) -> io::Result<()> {
     // and says why (#529).
     let mut xdp_paths: Vec<Option<XdpPath>> = (0..num_shards).map(|_| None).collect();
     let mut xdp_summary: Option<XdpSummary> = None;
-    // Held until every shard has stopped: dropping them detaches the
-    // program and stops the netlink thread. A SIGTERM or SIGINT stops the
-    // shards (and so reaches these drops) instead of killing the process
+    // Dropping them detaches the program and stops the netlink thread. A
+    // SIGTERM or SIGINT leads to that, below, instead of killing the process
     // with the program still attached.
-    let mut _xdp_filter = None;
-    let mut _xdp_monitor = None;
+    let mut xdp_attached = None;
     if config.xdp {
         let v6only = yip_io::af_xdp::socket_is_v6only(&sockets[0]);
         let listen = config.listen;
@@ -1681,15 +1686,8 @@ pub fn run_sharded(config: Config, num_shards: usize) -> io::Result<()> {
             for (slot, path) in xdp_paths.iter_mut().zip(dp.paths) {
                 *slot = Some(path);
             }
-            _xdp_filter = Some(dp.filter);
-            _xdp_monitor = Some(dp.monitor);
+            xdp_attached = Some((dp.filter, dp.monitor));
             xdp_summary = Some(summary);
-            if let Err(e) = yip_io::signal::stop_on_term(&SHUTDOWN) {
-                eprintln!(
-                    "yipd: warning: driver=xdp: cannot handle SIGTERM/SIGINT ({e}); \
-                     a signal will leave the XDP program attached until the link is closed"
-                );
-            }
         }
     }
 
@@ -1858,7 +1856,7 @@ pub fn run_sharded(config: Config, num_shards: usize) -> io::Result<()> {
                 let mut ack_compressor = yip_io::ack_coalesce::AckCompressor::new();
 
                 loop {
-                    if SHUTDOWN.load(Ordering::Relaxed) {
+                    if stopping() {
                         break;
                     }
 
@@ -1888,7 +1886,7 @@ pub fn run_sharded(config: Config, num_shards: usize) -> io::Result<()> {
                         poller.wait(timeout_ms)?
                     };
 
-                    if SHUTDOWN.load(Ordering::Relaxed) {
+                    if stopping() {
                         break;
                     }
 
@@ -2396,6 +2394,14 @@ pub fn run_sharded(config: Config, num_shards: usize) -> io::Result<()> {
         handles.push(handle);
     }
 
+    // Detach first, and not after the shards: shard 0 puts the host's DNS
+    // back as it stops, which can take longer than the process has.
+    if xdp_attached.is_some() {
+        while !yip_io::signal::stop_requested() && !handles.iter().all(|h| h.is_finished()) {
+            std::thread::sleep(XDP_STOP_POLL);
+        }
+        drop(xdp_attached);
+    }
     for handle in handles {
         match handle.join() {
             Ok(res) => res?,

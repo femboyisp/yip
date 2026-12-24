@@ -189,6 +189,9 @@ jobs:
           cargo build --release --target ${{ matrix.target }} \
             -p yipd -p yip-ca -p yip-rendezvous-bin -p yip-ctrl
 
+      - name: Check that yipd refuses mdns=on
+        run: scripts/check-no-mdns.sh "target/${{ matrix.target }}/release/yipd"
+
       - name: Verify static linkage
         run: |
           TARGET_DIR="target/${{ matrix.target }}/release"
@@ -690,6 +693,12 @@ jobs:
           path: ${{ matrix.image }}.tar
           if-no-files-found: error
           retention-days: 14
+
+      # The runner also has the real systemd-resolved, which no other test has.
+      - name: Test the yipd unit with systemd-resolved
+        run: |
+          sudo bash packaging/scripts/smoke-yipd-resolved.sh unit-bin/yipd | tee resolved.log
+          grep -q '^OK: ' resolved.log
 
   # OpenWrt packages: the static musl binaries wrapped by the OpenWrt SDK with a
   # procd init script and UCI config. 24.10 makes .ipk (opkg), 25.12 .apk.
