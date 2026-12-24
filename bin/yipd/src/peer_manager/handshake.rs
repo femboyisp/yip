@@ -165,11 +165,13 @@ impl PeerManager {
             let jc = usize::try_from(jc).expect("JUNK_BURST_MAX fits usize");
             let mut dgs = Vec::with_capacity(jc + dgs_init.len());
             for _ in 0..jc {
+                // DF clear like the Init they precede: a DF bit of their own
+                // would tell them apart.
                 dgs.push(EgressDatagram {
                     fate: 0,
                     dst: target,
                     bytes: self.build_junk(),
-                    df_clear: false,
+                    df_clear: true,
                 });
             }
             dgs.extend(dgs_init);
@@ -523,6 +525,7 @@ impl PeerManager {
         // and recompute the carrying mask without it (#455).
         self.peers[idx].relay_track.via = None;
         self.rerun_relay_pass();
+        let was_established = matches!(self.peers[idx].state, PeerSessionState::Established(_));
         let tags: Vec<u64> = if let PeerSessionState::Established(epochs) = &self.peers[idx].state {
             let mut t = vec![epochs.current.conn_tag()];
             if let Some(n) = epochs.next.as_ref() {
@@ -543,6 +546,11 @@ impl PeerManager {
         // Its report of our address stops counting a grace period later
         // (#527), unless the session comes back first.
         let pubkey = self.peers[idx].pubkey;
+        let peer_node = self.peers[idx].node;
+        if was_established {
+            self.mdns_rate_limiter.remove_peer(&peer_node);
+            self.record_mdns_evicted_peer(peer_node);
+        }
         self.reflexive.session_dropped(&pubkey, now_ms);
         self.peers[idx].admitted_cert_not_after = None;
         self.peer_stats_dirty = true;
@@ -1668,8 +1676,7 @@ mod tests {
 
     /// A rekey Init whose payload does not decode as a certificate at all
     /// (mesh mode) is dropped, and the live session stays: bytes that are
-    /// not a cert say nothing about revocation, and anyone who can replay
-    /// or reshape a captured Init could otherwise end the session (#566).
+    /// not a cert say nothing about revocation (#566).
     /// A cert that decodes and fails verification still drops the session
     /// (`rekey_init_with_expired_cert_drops_session` below, #41).
     #[test]
@@ -2206,6 +2213,10 @@ mod tests {
             assert_eq!(d.dst, target, "every datagram targets `target`");
         }
 
+        assert!(
+            dgs.iter().all(|d| d.df_clear),
+            "the burst goes with DF clear, as the Init does"
+        );
         let (junk, init) = dgs.split_at(dgs.len() - 1);
         assert!(!junk.is_empty(), "at least JUNK_BURST_MIN junk datagrams");
         for j in junk {

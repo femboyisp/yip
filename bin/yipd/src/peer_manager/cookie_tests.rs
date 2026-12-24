@@ -1504,6 +1504,11 @@ fn a_capture_replayed_from_many_ports_meets_the_stale_fallback() {
                 }
             }
         }
+        assert_eq!(
+            p.pm_r.over_budget.global_left(),
+            0,
+            "the global allowance is used up (obf {obf})"
+        );
         let counted = p.pm_r.handshake_load.current;
         assert!(
             counted <= super::cookie_limit::REPEAT_BURST + 1,

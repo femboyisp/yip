@@ -217,6 +217,12 @@ impl OverBudgetLimit {
     pub(super) fn handle(&mut self, now_ms: u64) -> bool {
         self.global.allow(now_ms)
     }
+
+    /// What is left of the global allowance, without spending any.
+    #[cfg(test)]
+    pub(super) fn global_left(&self) -> u32 {
+        self.global.tokens
+    }
 }
 
 /// Per-ephemeral budget for Inits arriving directly (see the module docs).
