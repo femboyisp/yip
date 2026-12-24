@@ -37,7 +37,7 @@ For automated benchmarks, performance analysis, and tuning, see [testing-and-ben
 - [5. Kernel-Bypass Data Plane Driver Engines](#5-kernel-bypass-data-plane-driver-engines)
   - [Driver Engine Capabilities & Performance Matrix](#driver-engine-capabilities--performance-matrix)
   - [Engine 1: Standard Vectorized Socket Engine (`sendmmsg` / `recvmmsg` + GSO)](#engine-1-standard-vectorized-socket-engine-sendmmsg--recvmmsg--gso)
-  - [Engine 2: `io_uring` Asynchronous Multishot Engine](#engine-2-io_uring-asynchronous-multishot-engine)
+  - [Engine 2: `io_uring` Asynchronous Engine](#engine-2-io_uring-asynchronous-engine)
   - [Engine 3: AF_XDP (XSK) Zero-Copy Engine](#engine-3-af_xdp-xsk-zero-copy-engine)
     - [eBPF XDP Packet Steering (`XDP_REDIRECT`)](#ebpf-xdp-packet-steering-xdp_redirect)
     - [Shared Memory UMEM Pool Architecture](#shared-memory-umem-pool-architecture)
@@ -88,7 +88,7 @@ For automated benchmarks, performance analysis, and tuning, see [testing-and-ben
 +-----------------------------------------------------------------------------------+
 |                           CONTROL PLANE (Out-of-Band)                            |
 |                                                                                   |
-|  - Ed25519 Node Identity & Root CA Tokens        - Out-of-Band STUN / Relay Coord |
+|  - Ed25519 Node Identity & Root CA Tokens        - Out-of-Band Rendezvous/Relay   |
 |  - PQNoise-IKpsk2 + ML-KEM-768 Handshakes        - Dynamic Peer Lifecycle Events  |
 |  - 120s Ephemeral Rekey Ratchet Scheduling       - Asynchronous State Replication |
 +-----------------------------------------------------------------------------------+
@@ -122,17 +122,19 @@ The `yip` codebase is organized into modular Rust crates with strict interface b
 | [`crates/yip-mesh`](../crates/yip-mesh) | Primary unified SDK facade crate exposing modular feature flags (`crypto`, `wire`, `transport`, `membership`, `device`, `io`, etc.). | `#![forbid(unsafe_code)]` |
 | [`crates/yip-crypto`](../crates/yip-crypto) | Native zero-alloc PQNoise-IKpsk2 state machine, ML-KEM-768/1024/512 post-quantum KDF, BLAKE3 ratchets, ChaCha20-Poly1305 AEAD, sliding replay window. | `#![forbid(unsafe_code)]` |
 | [`crates/yip-wire`](../crates/yip-wire) | Frame serialization, SipHash-1-3 coverage authentication, keyed header obfuscation. | `#![forbid(unsafe_code)]` |
-| [`crates/yip-transport`](../crates/yip-transport) | Flow classification, GF(256) Cauchy Reed-Solomon FEC, RLNC codec, thin ARQ, PLPMTU discovery. | `#![deny(unsafe_code)]`; `unsafe` only in `rs_simd` (SIMD GF(256) kernels and their dispatch) |
+| [`crates/yip-transport`](../crates/yip-transport) | Flow classification, GF(256) Cauchy Reed-Solomon FEC, RLNC codec (library only; `yipd` does not use it), thin ARQ, PLPMTU discovery. | `#![deny(unsafe_code)]`; `unsafe` only in `rs_simd` (SIMD GF(256) kernels and their dispatch) |
 | [`crates/yip-membership`](../crates/yip-membership) | Cryptographic identity certificates, RootSets, epidemic anti-entropy gossip, and TAI64N replay freshness. | `#![forbid(unsafe_code)]` |
 | [`crates/yip-device`](../crates/yip-device) | Multi-queue Linux TUN/TAP device provisioning, ioctl allocation, MTU negotiation. | Encapsulated |
-| [`crates/yip-io`](../crates/yip-io) | Vectorized `recvmmsg`/`sendmmsg`, GSO batching, `io_uring` multishot driver, AF_XDP/eBPF kernel bypass, lock-free SPSC rings. | Quarantined / Audited |
-| [`crates/yip-rendezvous`](../crates/yip-rendezvous) | NAT discovery, reflexive candidate harvesting, symmetric NAT port prediction, DERP relay fallback. | `#![forbid(unsafe_code)]` |
+| [`crates/yip-io`](../crates/yip-io) | Vectorized `recvmmsg`/`sendmmsg`, GSO batching, `io_uring` driver, opt-in AF_XDP driver, lock-free SPSC rings. | Contains `unsafe` (syscalls, rings); not externally audited |
+| [`crates/yip-rendezvous`](../crates/yip-rendezvous) | Rendezvous and relay control protocol: node-id derivation, wire `Message` codec, server state machine. No NAT-type classification or port prediction. | `#![forbid(unsafe_code)]` |
 | [`crates/yip-obf`](../crates/yip-obf) | Steganographic framing, SipHash-CTR masking, DAITA length quantization, and stochastic cover bursts. | `#![forbid(unsafe_code)]` |
 | [`crates/yip-utls`](../crates/yip-utls) | TLS 1.3 Chrome ClientHello mimicry, ML-KEM-768 hybrid KEX, and REALITY active-probe camouflage. | `#![forbid(unsafe_code)]` |
 | [`bin/yipd`](../bin/yipd) | Core routing daemon, CLI management, configuration parsing, multi-core worker thread sharding. | Application |
 | [`bin/yip-ca`](../bin/yip-ca) | Threshold (RFC 9591 FROST) & offline root CA daemon, ROAST consensus engine, and client enrollment CLI. | Application |
 | [`bin/yip-ctrl`](../bin/yip-ctrl) | Self-hosted coordination service: single-writer SQLite WAL store, in-memory presence, dual-stack IPAM, and resumable per-node NDJSON delta sync. | `#![forbid(unsafe_code)]` |
 | [`bin/yip-rendezvous`](../bin/yip-rendezvous) | Blind relay rendezvous daemon, authenticated relay Trojan front, and REALITY TCP splicing proxy. | Application |
+
+> **Kani proofs are not run in CI.** [`crates/yip-transport/src/rs_simd_kani.rs`](../crates/yip-transport/src/rs_simd_kani.rs) holds Kani harnesses (`#[cfg(kani)]`) checking that scalar models of the GFNI matrices and nibble tables (`eval_gfni_affine`, `eval_nibble_lookup`) match scalar `gf256::mul`; they do not check the SIMD intrinsics themselves. No CI job runs them; run them locally with the Kani verifier installed: `cargo kani -p yip-transport`. The exhaustive unit tests in the same file do run under `cargo test`.
 
 ---
 
@@ -252,8 +254,8 @@ Epoch N+1:                             [==== Active (TX + RX) =================>
 ### Topology Orchestration & Blind Relay Signaling
 
 When peers cannot achieve direct point-to-point UDP connectivity due to asymmetric or carrier-grade NATs (CGNAT), the control plane handles path migration automatically:
-- **STUN & Port Prediction**: Probes external mapping via rendezvous servers to detect port-preservation or sequential port allocations.
-- **Blind DERP Relaying**: If direct hole punching fails, traffic falls back to an authenticated, end-to-end encrypted relay server ([`crates/yip-rendezvous`](../crates/yip-rendezvous)). Relays forward opaque encrypted datagrams without possessing decryption keys.
+- **Reflexive Address Learning**: In the handshake response a peer reports the source address it saw (#527); a node publishes that address once two distinct authenticated peers agree on it ([`bin/yipd/src/reflexive.rs`](../bin/yipd/src/reflexive.rs)). There is no STUN client, NAT-type classification or port prediction.
+- **Blind Relaying**: If direct hole punching fails, traffic falls back to an authenticated, end-to-end encrypted relay server ([`crates/yip-rendezvous`](../crates/yip-rendezvous)). Relays forward opaque encrypted datagrams without possessing decryption keys.
 - **Dynamic Roaming**: When a mobile peer switches network paths (e.g., Wi-Fi to cellular), the data plane validates the peer's authenticating tag and automatically updates the remote endpoint mapping without renegotiating the Noise session.
 
 ### Relay Assignment, Moves & Roots Trust (`yip-ctrl`)
@@ -322,7 +324,7 @@ Self-certifying addresses eliminate entire classes of overlay network attacks:
 
 1. **Impossibility of IP Spoofing**: When a worker thread receives an inner decrypted IPv6 packet with source IP $S$, it verifies that:
    $$S = \text{node\_addr}(\text{SessionPublicKey})$$
-   Because $\text{SessionPublicKey}$ is authenticated by the Noise handshake, an attacker cannot emit packets purporting to originate from another node's IP address. Forged source addresses fail self-certification checks and are dropped immediately at line rate.
+   Because $\text{SessionPublicKey}$ is authenticated by the Noise handshake, an attacker cannot emit packets purporting to originate from another node's IP address. Forged source addresses fail self-certification checks and are dropped.
 2. **Impossibility of Address Squatting**: An adversary cannot register or preempt another peer's address without finding a preimage for BLAKE3.
 3. **Collision Resistance**: With 120 bits of cryptographic output entropy, the birthday bound requires generating approximately $2^{60}$ distinct keypairs before encountering a single collision across the entire global mesh.
 
@@ -417,14 +419,11 @@ $$\text{FlowHash} = \text{Hash}(\min(\text{SrcIP}, \text{DstIP}), \max(\text{Src
 
 ### NUMA Awareness & CPU Core Pinning
 
-On multi-socket NUMA hardware (e.g., dual AMD EPYC or Intel Xeon systems), cross-node memory access incurs severe latency penalties. `yip` achieves line-rate performance through:
-- **Thread Pinning (`pthread_setaffinity_np`)**: Worker threads bind 1:1 to dedicated physical CPU cores.
-- **Local Memory Allocation**: UMEM frame buffers and SPSC rings are allocated on the NUMA memory node local to the executing core.
-- **NIC Queue Alignment**: NIC RX/TX hardware queues are steered via `smp_affinity` directly to the corresponding pinned worker core.
+On multi-socket NUMA hardware (e.g., dual AMD EPYC or Intel Xeon systems), cross-node memory access adds latency. `yipd` pins shard worker threads to cores (`sched_setaffinity`, [`bin/yipd/src/sharding.rs`](../bin/yipd/src/sharding.rs)). NUMA-local allocation and NIC queue steering are not implemented.
 
 ### Parallel Cryptographic Worker Pool Subsystem
 
-To eliminate the historical ~2.35 Gbps single-core throughput ceiling on single TCP streams (PR #295 / Issue #252), `yipd` provides an intra-flow parallel cryptographic offload engine implemented in [`bin/yipd/src/crypto_pool`](../bin/yipd/src/crypto_pool).
+Aimed at the single-core throughput ceiling on single TCP streams (PR #295 / Issue #252; measured slower than inline crypto, see the note below), `yipd` provides an intra-flow parallel cryptographic offload engine implemented in [`bin/yipd/src/crypto_pool`](../bin/yipd/src/crypto_pool).
 
 ```
 +-----------------------------------------------------------------------------------+
@@ -451,7 +450,7 @@ To eliminate the historical ~2.35 Gbps single-core throughput ceiling on single 
 ```
 
 #### 1. Intra-Flow Cryptographic De-bottlenecking
-In traditional multi-core sharding architectures, packets belonging to the same TCP stream are pinned to a single worker shard to avoid TCP sequence reordering. However, this imposes an upper throughput ceiling: ChaCha20-Poly1305 AEAD sealing on a single physical core consumes approximately 634 ns per 1300-byte packet (~12.5–16.4 Gbps pure crypto ceiling, which drops to ~2.35 Gbps when integrated with TUN I/O, classification, FEC matrix arithmetic, and driver socket transitions).
+In traditional multi-core sharding architectures, packets belonging to the same TCP stream are pinned to a single worker shard to avoid TCP sequence reordering. However, this imposes an upper throughput ceiling: ChaCha20-Poly1305 AEAD sealing on a single physical core consumes approximately 634 ns per 1300-byte packet (about 16.4 Gbit/s of AEAD-only headroom per core, `crates/yip-bench/RESULTS.md` "Fast AEAD"; far less once TUN I/O, classification, FEC and socket work are added).
 
 The parallel crypto worker pool decouples packet encryption from single-flow core affinity by distributing AEAD operations across a dedicated pool of worker threads while guaranteeing in-order retirement.
 
@@ -468,6 +467,8 @@ Because worker threads may complete encryption out-of-order due to variable pack
 - The caller calls `rob.drain_contiguous()` to retire tasks in strict monotonic order (`next_retire_seq`), passing them to the wire framing and driver socket layer with zero TCP packet reordering.
 
 #### 4. `InboundCryptoPool` Architecture & Loss-Tolerant Replay Commit
+> **Not used by `yipd`.** `yipd` opens inbound packets inline; only the outbound pool is wired in (opt-in via `crypto_workers`, default 0, forced to 0 with more than one shard).
+
 For high-throughput ingress processing, `InboundCryptoPool` distributes ChaCha20-Poly1305 AEAD decryption and authentication across dedicated worker threads:
 - Incoming wire datagrams are dispatched to workers via lock-free SPSC task queues (`DecryptTask`).
 - Workers authenticate and open packets in parallel.
@@ -478,12 +479,11 @@ For high-throughput ingress processing, `InboundCryptoPool` distributes ChaCha20
 The parallel crypto pool strictly bounds resident memory usage:
 - Pre-allocated fixed-size buffers (`MAX_PACKET_LEN = 2048` bytes) prevent dynamic `malloc`/`free` heap allocations on the packet processing fast path.
 - Queue capacities (`QUEUE_CAP = 512`, `ROB_CAP = 2048`) are statically sized powers of two.
-- Total memory overhead across all worker threads remains strictly below 50 MB resident set size (RSS), adhering to `#![forbid(unsafe_code)]` and zero-leakage safety guarantees.
 
 #### 6. Configuration & Runtime Flags
 The crypto worker pool is configured in `yipd.conf` or overridden via CLI flags.
 
-> **Measured slower than inline crypto.** On a 12-core machine, one TCP stream through one shard ran at about 2,290 Mbit/s with `crypto_workers=0`, 2,130 with 1 worker, 2,040 with 2, 1,800 with 4 and 1,820 with `auto`. The workers only take the ChaCha20-Poly1305 step, and moving each packet to another core and back costs more than that step saves. Leave it at 0 (the default) unless your own measurements show a gain.
+> **Measured slower than inline crypto.** In a single-stream, single-shard test on a 12-core machine, every worker count (1, 2, 4 and `auto`) was slower than `crypto_workers=0`. The raw output of that test is not committed, so no figures are given here. The workers only take the ChaCha20-Poly1305 step, and moving each packet to another core and back costs more than that step saves. Leave it at 0 (the default) unless your own measurements show a gain.
 
 ```ini
 # /etc/yip/yipd.conf
@@ -510,19 +510,17 @@ yipd --crypto-workers 4 /etc/yip/yipd.conf
 
 > [!IMPORTANT]
 > **Universal Compatibility First: You Do NOT Need AF_XDP**
-> A common misconception is that `yip` requires `AF_XDP` kernel-bypass, root privileges, eBPF, and enterprise NICs to achieve line-rate throughput.
-> **This is entirely false.** The `AF_XDP` data path (`driver=xdp`, #531) is opt-in and experimental, and in copy mode slower than the kernel socket, and `yip`'s **Tier 1 Default Driver** operates on standard, unprivileged Linux sockets (`epoll` + GSO/GRO + `recvmmsg`/`sendmmsg`). Standard sockets deliver **21.56 Gbps** across 8 cores and multi-gigabit single-stream line rates via the parallel crypto worker pool on any Linux 5.x/6.x kernel without custom NICs or eBPF.
+> `yip` does not require `AF_XDP`, eBPF or special NICs. The `AF_XDP` data path is opt-in (`driver=xdp`, #537); in copy mode it is slower than the kernel socket. The **Tier 1 Default Driver** uses standard Linux sockets (`epoll` + GSO/GRO + `recvmmsg`/`sendmmsg`). Measured tunnel throughput is below WireGuard's: in the WAN run, median of 24 runs, yip 214.9 Mbit/s against WireGuard 401.15 Mbit/s (single TCP stream, `crates/yip-bench/wan/results/summary.csv`); the netns head-to-head (`run-netns-wireguard-comp.sh`) is pending: re-run with committed output.
 
 `yip` supports three interchangeable datapath driver backends within [`crates/yip-io`](../crates/yip-io). The protocol logic remains identical across all backends.
 
 ### Driver Engine Capabilities & Performance Matrix
 
-| Driver Tier | Technology | Minimum Kernel | Hardware Dependency | Required Capabilities | Multi-Core Throughput (8 cores) | Deployment Role |
+| Driver Tier | Technology | Minimum Kernel | Hardware Dependency | Required Capabilities | Measured Throughput | Deployment Role |
 | :--- | :--- | :--- | :--- | :--- | :---: | :--- |
-| **Tier 1 (Default)** | **Vectorized `epoll` + GSO/GRO** | Linux 3.10+ (5.x+ recommended) | None (Generic Linux / VPS) | `CAP_NET_ADMIN` (standard TUN) | **21.56 Gbps** (2.10 Mpps) | **Default production engine.** Runs anywhere with zero special privileges. |
-| **Tier 2** | **`io_uring` Multishot Rings** | Linux 5.11+ (6.x+ recommended) | Modern Kernel | `CAP_NET_ADMIN` | **22.10 Gbps** | High-performance asynchronous ring engine eliminating steady-state syscalls. |
-| **Tier 3 (Planned, #531)** | **`AF_XDP` (XSK)** | - | - | `CAP_NET_ADMIN` + `CAP_BPF` | Not measured | **Not implemented yet.** `driver=xdp` attaches no XDP program and runs on the kernel UDP socket. |
-| **Tier 0** | **Cross-Platform Userspace** | macOS (`utun`), iOS, Android, Windows | Standard network devices | Standard app sandbox | Device bound line-rate | Native mobile and desktop client applications. |
+| **Tier 1 (Default)** | **Vectorized `epoll` + GSO/GRO** | Linux 3.10+ (5.x+ recommended) | None (Generic Linux / VPS) | `CAP_NET_ADMIN` (standard TUN) | See the WAN and netns figures above | **Default production engine.** |
+| **Tier 2** | **`io_uring` Rings** | Linux 5.11+ (6.x+ recommended) | Modern Kernel | `CAP_NET_ADMIN` | Not measured | Asynchronous ring engine; single-shot `recvmsg` receives, runs single-shard. |
+| **Tier 3 (Opt-in, #537)** | **`AF_XDP` (XSK)** | - | - | `CAP_NET_ADMIN` + `CAP_BPF` | Pending re-measurement (0.3.0 EC2 run) | Opt-in `driver=xdp`; in copy mode slower than the kernel socket. |
 
 ---
 
@@ -542,12 +540,12 @@ If two symbols from the same FEC block were packed into the same GSO datagram an
 
 ---
 
-### Engine 2: `io_uring` Asynchronous Multishot Engine
+### Engine 2: `io_uring` Asynchronous Engine
 
 The `io_uring` engine ([`crates/yip-io/src/uring.rs`](../crates/yip-io/src/uring.rs)) operates over unified Submission Queue (SQ) and Completion Queue (CQ) rings:
 
 - **Ring Dimensions**: 1024 Submission Queue Entries (SQE) with a 2048-entry Completion Queue (CQ).
-- **Buffer Selection (`BUFFER_SELECT`)**: Uses kernel-provided buffer groups (`BUF_GROUP = 17`) to eliminate pre-allocated socket buffer copies.
+- **Buffer Selection (`BUFFER_SELECT`)**: TUN reads use a kernel-provided buffer group (`BUF_GROUP = 17`). UDP receives use single-shot `recvmsg` with a dedicated buffer per slot (no multishot).
 - **64-Bit Tag Tracking**: Submissions encode the request kind and slot index into a 64-bit `user_data` tag:
   - `TAG_UDP_RECV`: Socket datagram arrival.
   - `TAG_TUN_RECV`: Virtual interface frame read.
@@ -560,7 +558,7 @@ The `io_uring` engine ([`crates/yip-io/src/uring.rs`](../crates/yip-io/src/uring
 ### Engine 3: AF_XDP (XSK) Zero-Copy Engine
 
 > [!WARNING]
-> **Not implemented yet (#531).** The XSK rings are never mapped, so there is no AF_XDP data path: `driver=xdp` attaches no XDP program and carries tunnel traffic on the kernel UDP socket, with a startup warning. This section describes the intended design.
+> **Opt-in (`driver=xdp`, #537).** In copy mode it is slower than the kernel socket. The `yipd` data path ([`crates/yip-io/src/af_xdp/path.rs`](../crates/yip-io/src/af_xdp/path.rs)) gives each socket a pre-faulted, unlocked UMEM of 4,096 chunks of 4 KiB (16 MiB) and copies each received datagram out of its chunk. The `UmemSlab`, lazy-paging and `mlock` options described below are library primitives used by the `af_xdp_scale` microbenchmark, not by `yipd`.
 
 The AF_XDP engine ([`crates/yip-io/src/af_xdp.rs`](../crates/yip-io/src/af_xdp.rs)) bypasses the entire Linux network stack (including `sk_buff` allocation, netfilter, connection tracking, and routing lookup), steering raw Ethernet frames directly into userspace shared memory.
 
@@ -577,10 +575,10 @@ The AF_XDP engine ([`crates/yip-io/src/af_xdp.rs`](../crates/yip-io/src/af_xdp.r
 Packet memory is managed in a pre-allocated, page-aligned shared memory pool (`UmemPool`):
 - Allocated via `libc::mmap` with `MAP_ANONYMOUS | MAP_SHARED`.
 - Chunk size is 2,048 bytes (`UMEM_CHUNK_SIZE`), aligning with standard MTU envelopes and cache lines.
-- **Configurable Page Faulting (`UmemPoolConfig`)**: Supports both zero-tail-latency physical page pre-faulting (`pre_fault: true` with `MAP_POPULATE`) and instant on-demand lazy paging (`pre_fault: false` via `UmemPool::new_lazy`, cutting pool initialization time from ~1,590 µs to ~7 µs, a 219x reduction). Optional `lock_memory: true` calls `libc::mlock` to pin pages in physical RAM and prevent paging under memory pressure.
+- **Configurable Page Faulting (`UmemPoolConfig`)**: Supports both zero-tail-latency physical page pre-faulting (`pre_fault: true` with `MAP_POPULATE`) and instant on-demand lazy paging (`pre_fault: false` via `UmemPool::new_lazy`, which makes pool initialization faster). Optional `lock_memory: true` calls `libc::mlock` to pin pages in physical RAM and prevent paging under memory pressure.
 - **Per-Core `UmemSlab` Partitioning**: To eliminate centralized free-list serialization and cross-core cache invalidation under multi-worker scaling, `UmemPool` partitions chunks into disjoint per-core `UmemSlab`s (`UmemPool::new_slabs`). Each worker thread allocates and frees chunks locally from its dedicated slab without atomic locks or cross-core coordination.
 - **Lock-Free Batch Ring Recycling**: Completed TX chunk descriptors are recycled directly from the `CompletionRing` into the `FillRing` via `slab.recycle_from_rings`, spilling surplus chunks to the thread-local slab without heap allocations.
-- **Vectorized Ring Operations**: Circular descriptor rings (`FillRing`, `CompletionRing`, `RxRing`, `TxRing`) execute batch produce and consume using power-of-two masking and contiguous slice copies, sustaining over 4,000 Mops/s.
+- **Vectorized Ring Operations**: Circular descriptor rings (`FillRing`, `CompletionRing`, `RxRing`, `TxRing`) execute batch produce and consume using power-of-two masking and contiguous slice copies.
 
 #### The Four Descriptor Rings
 
@@ -699,21 +697,19 @@ To prevent chosen-ciphertext attacks, blind UDP port probing, and resource exhau
 
 $$\text{Tag} = \text{SipHash-1-3}(K_{\text{auth}}, \text{Header}_{\text{plain}} \mathbin{\Vert} \text{Ciphertext})$$
 
-- **Performance**: SipHash-1-3 completes verification in **16.76 nanoseconds** per header on standard x86_64 cores.
+- **Performance**: In the isolated `mac_candidates` bench ([`mac-candidates-58.md`](../crates/yip-bench/mac-candidates-58.md)) the SipHash-1-3 MAC over 63 B costs 16.7 ns on a Ryzen 5 7640U and 31.8 ns on an EPYC VPS; the full receive path costs more.
 - **Pre-Authentication Gate**: On ingress, `yipd` verifies the 8-byte tag in constant time (`subtle::ConstantTimeEq`). Invalid packets, DPI probes, or random internet scans are rejected and discarded immediately, without invoking ChaCha20-Poly1305 decryption or allocating heap buffers.
 
 ---
 
 ### Zero Magic Bytes & Uniform Entropy Guarantees
 
-Combined with optional traffic-analysis defense plugins ([`crates/yip-obf`](../crates/yip-obf)), `yip` frames pass all statistical randomness and entropy tests:
-- **Chi-Square Goodness-of-Fit**: Conforms to an ideal uniform distribution ($p > 0.95$).
-- **Bitwise Entropy**: Evaluates to $> 7.999$ bits per byte.
-- **Oracle Verification**: Validated against automated oracle test suites running nDPI, Zeek, Suricata, and Wireshark analyzers without triggering protocol detection signatures.
+With `obf_psk` set, `yip` frames carry no fixed bytes, so their content looks like random data (no chi-square or entropy figure is measured or published; nDPI's Suspicious Entropy risk does fire on raw obfuscated traffic):
+- **Oracle Verification**: With `obf_psk` set, checked against stock nDPI, Zeek, Suricata, and Wireshark (tshark) rule sets by `bin/yipd/tests/run-multi-dpi-oracle.sh`. For the raw transport the nDPI check requires an Unknown flow with no VPN match and no obfuscated-traffic risk; it does not fail on the suspicious-entropy risk.
 
 > [!TIP]
 > **Clever Fox Tip: Blending Into the Shadows**
-> By eliminating fixed protocol signatures and masking headers with per-packet keystreams, yip leaves no tracks for deep packet inspection engines. To a network monitor, your mesh traffic looks indistinguishable from benign, uniform random noise.
+> By eliminating fixed protocol signatures and masking headers with per-packet keystreams, yip leaves no fixed signature for DPI engines to match. With `obf_psk` set, stock nDPI classifies the raw transport as Unknown, with no VPN match and no obfuscated-traffic risk. CI does not fail the raw transport on nDPI's suspicious-entropy risk (`bin/yipd/tests/run-multi-dpi-oracle.sh`), so high-entropy traffic is not claimed to be invisible.
 
 ---
 
@@ -795,7 +791,7 @@ The ingress path reverses the processing stages with early verification gates:
 2. **Pre-Auth Check**: SipHash-1-3 tag is checked in constant time. Unauthorized or malformed packets are dropped instantly.
 3. **Deprotection**: The 4-byte header is recovered on the stack by XORing the keystream mask.
 4. **RS-FEC Reconstruction**: The FEC decoder checks object completion. If loss occurred but at least $K$ of $K+R$ symbols arrived, Gaussian elimination over $\text{GF}(256)$ recovers the missing symbols with zero retransmission latency.
-5. **AEAD Verification**: The AEAD layer verifies the Poly1305 MAC, checks the sliding replay bitmap, and decrypts the payload (offloaded to `InboundCryptoPool` across dedicated worker threads when `crypto_workers > 0`).
+5. **AEAD Verification**: The AEAD layer verifies the Poly1305 MAC, checks the sliding replay bitmap, and decrypts the payload (inline; the crypto pool only seals outbound packets).
 6. **Self-Certification Gate**: Inner source IP is validated against the peer's public key (`verify_addr`).
 7. **Host Injection**: The plaintext packet is written to the local multi-queue TUN interface.
 
@@ -840,7 +836,7 @@ For traffic flows where forward error correction is temporarily exhausted (e.g.,
 
 To defeat packet replay attacks across high-speed connections, `crates/yip-crypto` implements sliding bitmap replay verification:
 - **Standard Profile**: 8,192-bit window (128 words $\times$ 64 bits), providing robust defense for standard internet connections.
-- **High-Throughput Profile**: 131,072-bit window (2,048 words $\times$ 64 bits), specifically sized for 10G/40G line-rate streams to prevent packet drops caused by multi-queue packet reordering.
+- **High-Throughput Profile**: 131,072-bit window (2,048 words $\times$ 64 bits), sized for high packet rates (no yip throughput at 10G/40G has been measured) to prevent packet drops caused by multi-queue packet reordering.
 - **Atomic Window Progression**: Bitmaps advance monotonically; duplicate sequence counters are rejected prior to AEAD decryption.
 
 ### Side-Channel Mitigation & Memory Zeroization
@@ -853,7 +849,7 @@ To defeat packet replay attacks across high-speed connections, `crates/yip-crypt
 
 1. **State-Free Discard**: Forged UDP packets injected by third parties fail the 8-byte SipHash-1-3 tag check and are dropped in under 17 ns without allocating heap memory or modifying daemon state.
 2. **Amplification Prevention**: Handshake responses are strictly bounded in size (Message 2 is ~212 bytes with certificate, significantly smaller than Message 1's ~1,028 bytes). Senders cannot use `yipd` nodes as reflection amplification vectors.
-3. **Cookie / Rate Limiting**: In unauthenticated flood scenarios, nodes transition to stateless cryptographic challenge-cookie verification, requiring initiators to solve a lightweight proof before state allocations occur.
+3. **No Cookie Mechanism**: `yipd` has no challenge-cookie or proof-of-work step for handshake initiations. Unauthenticated handshake state is bounded: fragment reassembly is capped at 256 sessions (`MAX_REASSEMBLY_SESSIONS`, [`crates/yip-wire/src/fragment.rs`](../crates/yip-wire/src/fragment.rs)).
 
 ---
 
@@ -964,7 +960,7 @@ stateDiagram-v2
 In virtualized or cloud environments, VM snapshots, live migrations, and container crash-restarts present a catastrophic threat to threshold Schnorr signatures: if a signer rolls back its state and signs a distinct message with an identical nonce pair $(d_i, e_i)$, an attacker can solve for the signer's long-term private share $s_i$.
 
 `yip-ca` mitigates this via `EphemeralNonceVault`:
-1. **Physical Memory Locking (`mlock`)**: Nonce allocations are locked into non-swappable physical RAM to prevent core dumps or swap partition leakage.
+1. **In-Memory Only (no `mlock`)**: Nonces are held in a process-memory map and never written to disk. The pages are not locked, so they can be swapped or appear in a core dump.
 2. **Monotonic Boot Epoch Watermark**: At startup, the vault initializes a 128-bit CSPRNG `boot_epoch_id`. Any attempt to present nonces from a mismatched epoch is rejected.
 3. **Atomic Single-Use Extraction (`take_once`)**: Nonces are moved out of the vault atomically and zeroized (`ZeroizeOnDrop`) upon consumption. A nonce can never be reused.
 
