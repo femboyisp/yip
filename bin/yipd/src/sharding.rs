@@ -1437,7 +1437,10 @@ pub(crate) fn select_egress_socket<'a>(
     is_tap: bool,
     first: &yip_io::poll::EgressDatagram,
 ) -> &'a std::net::UdpSocket {
-    let is_data = first.bytes.first() == Some(&(crate::handshake::PacketType::Data as u8));
+    let is_data = first.bytes.first().is_some_and(|&t| {
+        t == crate::handshake::PacketType::Data as u8
+            || t == crate::handshake::PacketType::SteeredData as u8
+    });
     if pool.is_empty() || !is_data {
         return default_sock;
     }
@@ -3021,16 +3024,16 @@ mod tests {
             let chosen = select_egress_socket(&default, &pool, &[], false, &dg);
             assert_eq!(port(chosen), port(&default), "{t:?}");
         }
-        assert_ne!(
-            port(select_egress_socket(
-                &default,
-                &pool,
-                &[],
-                false,
-                &data(dst)
-            )),
-            port(&default)
-        );
+        // Both kinds of data: a peer with as many shards gets the steered one.
+        for t in [
+            crate::handshake::PacketType::Data,
+            crate::handshake::PacketType::SteeredData,
+        ] {
+            let mut dg = data(dst);
+            dg.bytes[0] = t as u8;
+            let chosen = select_egress_socket(&default, &pool, &[], false, &dg);
+            assert_ne!(port(chosen), port(&default), "{t:?}");
+        }
     }
 
     /// Obfuscated datagrams all leave from the listen port, whatever their
