@@ -255,6 +255,10 @@ impl BatchUdpSocket {
                 if raw == libc::EWOULDBLOCK || raw == libc::EAGAIN {
                     return Ok(0);
                 }
+                // An earlier send's error, reported once.
+                if crate::send_error::is_soft_recv(raw) {
+                    return Ok(0);
+                }
                 return Err(err);
             }
 

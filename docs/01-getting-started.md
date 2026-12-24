@@ -88,7 +88,7 @@ sudo setcap 'cap_net_admin,cap_net_raw,cap_bpf,cap_ipc_lock+ep' /usr/local/bin/y
 | :--- | :--- | :--- |
 | **Linux 5.15+** | Vectorized Sockets | Baseline datapath. Uses `recvmmsg(2)` and `sendmmsg(2)` with `UDP_SEGMENT` Generic Segmentation Offload (GSO). |
 | **Linux 6.1+** *(Recommended)* | `io_uring` | Asynchronous completion rings for socket I/O. |
-| *Opt-in* (Linux 5.4+; multi-buffer 6.6+) | `AF_XDP` (copy mode and zero-copy) | `driver=xdp`: tunnel datagrams through AF_XDP rings. Copy mode is slower than the kernel socket; zero-copy needs a driver that has it (for EC2, Amazon's out-of-tree ENA driver). See [Configuration: AF_XDP data path](02-configuration.md#af_xdp-data-path-driverxdp). |
+| *Opt-in* (Linux 5.4+; multi-buffer 6.6+) | `AF_XDP` (copy mode and zero-copy) | `driver=xdp`: tunnel datagrams through AF_XDP rings. Copy mode is expected to be slower than the kernel socket (the raw data from the run that showed it was not kept; to be re-measured on EC2); zero-copy needs a driver that has it (for EC2, Amazon's out-of-tree ENA driver). See [Configuration: AF_XDP data path](02-configuration.md#af_xdp-data-path-driverxdp). |
 
 ---
 
@@ -96,7 +96,16 @@ sudo setcap 'cap_net_admin,cap_net_raw,cap_bpf,cap_ipc_lock+ep' /usr/local/bin/y
 
 ### Distribution Packages
 
-Every [release](https://github.com/femboyisp/yip/releases) carries packages for x86_64, aarch64 and armv7, built from the same static binaries as the tarballs and listed in its `SHA256SUMS`. They install `yipd`, `yip-ca` and `yip-rendezvous` to `/usr/bin`, the service files (systemd units, or OpenRC scripts on Alpine), an empty `/etc/yip/` and an example config at `/usr/share/yip/example.config`. Nothing is enabled or started: write `/etc/yip/yipd.conf` first. To run `yip-rendezvous`, first choose how nodes register by uncommenting one line in `/etc/default/yip-rendezvous` (`/etc/conf.d/yip-rendezvous` on Alpine): signed registrations with `--roots` and `--network-id` (recommended), or `--allow-unsigned`. Until you do, the service exits at once and says so. On OpenWrt the same choice is a commented `list arg` block in `/etc/config/yip-rendezvous`.
+Every [release](https://github.com/femboyisp/yip/releases) carries packages for x86_64, aarch64 and armv7, built from the same static binaries as the tarballs and listed in its `SHA256SUMS`. They install `yipd`, `yip-ca`, `yip-rendezvous` and `yip-ctrl` to `/usr/bin`, the service files (systemd units, or OpenRC scripts on Alpine), an empty `/etc/yip/` and an example config at `/usr/share/yip/example.config`. Nothing is enabled or started: write `/etc/yip/yipd.conf` first. To run `yip-rendezvous`, first choose how nodes register by uncommenting one line in `/etc/default/yip-rendezvous` (`/etc/conf.d/yip-rendezvous` on Alpine): signed registrations with `--roots` and `--network-id` (recommended), or `--allow-unsigned`. Until you do, the service exits at once and says so. On OpenWrt the same choice is a commented `list arg` block in `/etc/config/yip-rendezvous`. To run the `yip-ctrl` coordination service, write an admin token of 16 characters or more to `/etc/yip-ctrl/admin-token`, owned `root:yip-ctrl` with mode `0440`, and enable `yip-ctrl`. It runs as the unprivileged `yip-ctrl` user the packages create, listens on `127.0.0.1:8080` with its database in `/var/lib/yip-ctrl` (owned by that user, `0700`), and takes further `serve` flags from `YIP_CTRL_ARGS` in `/etc/default/yip-ctrl` (`/etc/conf.d/yip-ctrl` on Alpine). Without the token it exits at once. Run the admin commands as the same user, so the database files stay its own: `sudo -u yip-ctrl yip-ctrl mesh create --db /var/lib/yip-ctrl/ctrl.db --name prod`. Installed from the tarball with `install.sh` as root (or through `sudo`/`doas`), the installer creates the `yip-ctrl` user (`useradd`, or BusyBox `adduser -S` on Alpine), `/etc/yip-ctrl` (`root:yip-ctrl`, `0750`) and `/var/lib/yip-ctrl` (`yip-ctrl`, `0700`) when it installs the services; otherwise it prints the commands to do so. If `yip-ctrl` once ran as root, files it left in `/var/lib/yip-ctrl` are root's. The systemd unit hands them back itself (`StateDirectory=`). The OpenRC and runit services and `install.sh` do not: they hand over a root-owned directory itself, but they refuse to start or finish while anything in it is not owned by `yip-ctrl`, and list the entries, with any unusual character in a name shown as `?`. The service user can write there, so a file it swapped for a hard link to `/etc/shadow` must never be chowned automatically, and the names it chose are never put into a command. Stop the service and any other `yip-ctrl` process and move away anything listed that you do not recognise. Then run the repair it prints, as root. The first command stops unless `fs.protected_hardlinks` is 1: otherwise the service user can hard-link a root file, and once root replaces that file (as `passwd` renames a new `/etc/shadow` into place) the planted link is the old file's only link and looks like a database. Without it, inspect each file by hand instead. The second command locks `yip-ctrl` out of the directory, so nothing can be swapped for a hard link under the third. The third hands over only root's single-link regular files named `ctrl.db`, `ctrl.db-*`, `ctrl.db.netmap-key` or `relay.key`:
+
+```sh
+[ "$(sysctl -n fs.protected_hardlinks 2>/dev/null)" = 1 ] || { echo "fs.protected_hardlinks is not 1; inspect each file by hand"; exit 1; }
+chown -h root:root /var/lib/yip-ctrl && chmod 0700 /var/lib/yip-ctrl
+find /var/lib/yip-ctrl -xdev -maxdepth 1 -type f -links 1 -user root \( -name ctrl.db -o -name 'ctrl.db-*' -o -name ctrl.db.netmap-key -o -name relay.key \) -exec chown yip-ctrl:yip-ctrl {} +
+chown -h yip-ctrl:yip-ctrl /var/lib/yip-ctrl
+```
+
+Anything still listed afterwards (a hard link, say) is not `yip-ctrl`'s to have: remove it. A root-owned `lost+found`, as on a dedicated mount, is left alone. The runit service also checks for the admin token, as OpenRC does, and retries every 10 s while it is missing instead of every second.
 
 The packages are not signed yet, so each package manager needs to be told to accept them. Check them against `SHA256SUMS` first.
 
@@ -122,6 +131,8 @@ The repository is a flake (x86_64-linux, aarch64-linux). It builds yip from sour
 nix run github:femboyisp/yip -- --version
 nix profile install github:femboyisp/yip
 ```
+
+The package ships the systemd units with the `sysusers.d` and `tmpfiles.d` files for the `yip-ctrl` user and its directories. On NixOS they apply when the package is in `systemd.packages` with `systemd.sysusers.enable = true`; otherwise declare `users.users.yip-ctrl` (a system user in group `yip-ctrl`, home `/var/lib/yip-ctrl`) yourself.
 
 On NixOS, the flake's module runs `yipd` (and optionally `yip-rendezvous`) with the same capabilities and sandboxing as the systemd units in `contrib/systemd/`:
 
@@ -161,7 +172,7 @@ Without the module (or with a `certFile` of `null`), do the same by hand: point 
 
 ### OpenWrt
 
-Releases also carry OpenWrt packages, built in the OpenWrt SDK from the same static binaries: `.ipk` for OpenWrt 24.10 (opkg) and `.apk` for 25.12. There are two packages: `yip` (`yipd`, `yip-ca`, a procd init script and `/etc/config/yip`, depending on `kmod-tun`) and `yip-rendezvous`. Each is built for these package architectures:
+Releases also carry OpenWrt packages, built in the OpenWrt SDK from the same static binaries: `.ipk` for OpenWrt 24.10 (opkg) and `.apk` for 25.12. There are two packages: `yip` (`yipd`, `yip-ca`, a procd init script and `/etc/config/yip`, depending on `kmod-tun`) and `yip-rendezvous`. `yip-ctrl` is not packaged for OpenWrt; run the coordination service on a server (it is in the release tarballs). Each is built for these package architectures:
 
 | Package architecture | Example devices |
 | :--- | :--- |
@@ -207,7 +218,7 @@ curl -fsSL https://raw.githubusercontent.com/femboyisp/yip/main/install.sh | \
 If you have Rust tools and [`cargo-binstall`](https://github.com/cargo-bins/cargo-binstall) installed:
 
 ```sh
-cargo binstall yipd yip-ca yip-rendezvous
+cargo binstall yipd yip-ca yip-rendezvous yip-ctrl
 ```
 
 ### Option C: Building from Source
@@ -230,6 +241,7 @@ cargo build --release --workspace
 sudo install -m 0755 target/release/yipd /usr/local/bin/yipd
 sudo install -m 0755 target/release/yip-ca /usr/local/bin/yip-ca
 sudo install -m 0755 target/release/yip-rendezvous /usr/local/bin/yip-rendezvous
+sudo install -m 0755 target/release/yip-ctrl /usr/local/bin/yip-ctrl
 
 # 4. Prepare configuration directory
 sudo mkdir -p /etc/yip

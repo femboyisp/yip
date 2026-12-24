@@ -3,19 +3,23 @@
 //! The thread that started the shards ([`crate::sharding::run_sharded`])
 //! does the change, so no shard blocks while another one drains:
 //!
-//! 1. It detaches the redirect program. From then on the NIC hands every
-//!    frame to the kernel stack, and the shards' kernel UDP sockets carry
-//!    the tunnel: nothing waits for the new path.
-//! 2. Each shard reads what is left on its RX rings, lets its TX rings
-//!    drain (for at most [`DRAIN`]), closes its AF_XDP sockets and says so.
-//!    Until then a queue cannot be bound again (`EBUSY`).
+//! 1. It detaches the redirect program. If that fails, it refuses the
+//!    change and nothing else happens: the program and its sockets stay as
+//!    they were. From then on the NIC hands every frame to the kernel stack,
+//!    and the shards' kernel UDP sockets carry the tunnel.
+//! 2. Each shard sends new datagrams on its kernel socket, reads what is
+//!    left on its RX rings, lets what it already sent complete (for at most
+//!    [`DRAIN`]), closes its AF_XDP sockets and says so. Until then a queue
+//!    cannot be bound again (`EBUSY`).
 //! 3. It opens the data path again in the new mode: sockets bound for that
-//!    mode, the program attached in it. If that fails it opens the previous
-//!    mode again; if that fails too, no program is attached and the kernel
-//!    sockets go on carrying the tunnel. The interface is never left with a
-//!    program that redirects to sockets nobody reads.
-//! 4. It hands each shard its new sockets; shard 0 publishes the new state
-//!    for `yipctl xdp status` and only then answers the request.
+//!    mode (a queue still busy is bound again within [`OPEN_BUDGET`]),
+//!    the program attached in it. If that fails it opens the previous mode
+//!    again; if that fails too, yipd's program is not attached and the
+//!    kernel sockets go on carrying the tunnel. The interface is never left
+//!    with a program that redirects to sockets nobody reads.
+//! 4. It hands each shard its new sockets and waits until every shard has
+//!    taken them (shard 0 publishes the new state for `yipctl xdp status`
+//!    first). Only then does it answer, with how long AF_XDP was off.
 //!
 //! Peer sessions live in the shards' peer managers, not in the data path,
 //! so they carry on across the change.
@@ -33,17 +37,43 @@ pub struct SwitchRequest {
     pub reply: Sender<ControlResponse>,
 }
 
-/// How long a shard keeps reading and sending on its rings, once asked to
-/// close them, before it closes them anyway.
+/// How long a shard keeps reading its rings and waiting for its sends to
+/// complete, once asked to close them, before it closes them anyway.
 pub(crate) const DRAIN: Duration = Duration::from_millis(20);
 
-/// How long the coordinator waits for every shard to close its sockets.
+/// How long the coordinator waits for every shard to close its sockets, and
+/// again for every shard to take its new ones.
 pub(crate) const RELEASE_WAIT: Duration = Duration::from_secs(2);
 
-/// How often a bind or attach refused with `EBUSY` is tried again: the
-/// kernel frees a closed socket's queue after the close returns.
-pub(crate) const BUSY_TRIES: u32 = 25;
-pub(crate) const BUSY_BACKOFF: Duration = Duration::from_millis(20);
+/// How long one open of a switch (the new mode, or the rollback, each its
+/// own) may spend binding queues the kernel has not freed yet. With
+/// [`RELEASE_WAIT`] twice it bounds a switch well inside `yipctl`'s 15 s
+/// ([`worst_case_switch`]).
+pub(crate) const OPEN_BUDGET: Duration = Duration::from_secs(1);
+
+/// How a switch's open, starting at `now`, binds queues the kernel has not
+/// freed yet again (`EBUSY`: a closed socket's queue is freed after the
+/// close returns): 25 tries 20 ms apart per bind mode, and none after
+/// [`OPEN_BUDGET`]. The rollback calls this again, so it always gets its own
+/// share. A stop ends it early.
+pub(crate) fn busy_retry(now: Instant) -> yip_io::af_xdp::BusyRetry {
+    yip_io::af_xdp::BusyRetry {
+        tries: 25,
+        pause: Duration::from_millis(20),
+        deadline: Some(now + OPEN_BUDGET),
+    }
+}
+
+/// The longest a switch can take before it answers: every shard's release
+/// ([`RELEASE_WAIT`]), the new mode's open and the rollback's (each
+/// [`OPEN_BUDGET`], plus one bind that started just before its deadline and
+/// the pause after it), and every shard taking its sockets
+/// ([`RELEASE_WAIT`]). Detaching, attaching and the netlink setup take
+/// milliseconds and are covered by the margin the test asks for.
+pub(crate) fn worst_case_switch() -> Duration {
+    let one_open = OPEN_BUDGET + busy_retry(Instant::now()).pause * 2;
+    RELEASE_WAIT * 2 + one_open * 2
+}
 
 /// Why `xdp_mode=offload` is refused on `ifname`, whose driver is `driver`.
 ///
@@ -63,6 +93,23 @@ pub(crate) fn offload_refusal(ifname: &str, driver: Result<&str, &io::Error>) ->
     )
 }
 
+/// Why a switch is refused when yipd's program cannot be detached from
+/// `ifname` (`e`): nothing changed, the mode open now (`prev`) stays.
+pub(crate) fn detach_refusal(ifname: &str, prev: Option<XdpMode>, e: &io::Error) -> String {
+    let kernel = if e.raw_os_error() == Some(libc::EINVAL) {
+        "; detaching it needs Linux 5.7 or later (XDP_FLAGS_REPLACE)"
+    } else {
+        ""
+    };
+    let stays = prev.map_or_else(String::new, |p| format!(": xdp_mode={p} stays"));
+    format!(
+        "could not detach yipd's XDP program from {ifname} ({e}){kernel}; nothing changed{stays}"
+    )
+}
+
+/// The answer when yipd stops during a switch.
+const STOPPING: &str = "yipd is stopping";
+
 /// What opening the data path in the new mode came to.
 #[derive(Debug)]
 pub(crate) enum Reopened<D> {
@@ -71,8 +118,8 @@ pub(crate) enum Reopened<D> {
     /// The new mode failed (`error`); open in the previous mode again.
     RolledBack { data: D, error: io::Error },
     /// The new mode failed (`error`), and so did the previous one
-    /// (`rollback`; `None` when nothing was open before): no program is
-    /// attached and the kernel socket carries the tunnel.
+    /// (`rollback`; `None` when nothing was open before): yipd's program is
+    /// not attached and the kernel socket carries the tunnel.
     Off {
         error: io::Error,
         rollback: Option<io::Error>,
@@ -104,25 +151,6 @@ pub(crate) fn reopen<D>(
     }
 }
 
-/// `f`, tried again (after `wait`) while it fails with `EBUSY`, at most
-/// `tries` times in all.
-pub(crate) fn retry_busy<T>(
-    tries: u32,
-    mut wait: impl FnMut(),
-    mut f: impl FnMut() -> io::Result<T>,
-) -> io::Result<T> {
-    let mut left = tries.max(1);
-    loop {
-        match f() {
-            Err(e) if e.kind() == io::ErrorKind::ResourceBusy && left > 1 => {
-                left -= 1;
-                wait();
-            }
-            r => return r,
-        }
-    }
-}
-
 /// What a data path opened by a switch is, for the answer.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct OpenedAs {
@@ -130,6 +158,13 @@ pub(crate) struct OpenedAs {
     pub attached_mode: &'static str,
     pub bound_mode: String,
     pub prog_id: Option<u32>,
+    pub multi_buffer: bool,
+    /// Why native mode was refused, when `auto` fell back to generic.
+    pub native_refused: Option<String>,
+    /// Why a zero-copy bind was refused, when one was tried.
+    pub zero_copy_refused: Option<String>,
+    /// Why the frags-aware program was refused, when it was asked for.
+    pub frags_refused: Option<String>,
 }
 
 impl OpenedAs {
@@ -138,16 +173,30 @@ impl OpenedAs {
             || "prog id unknown".to_string(),
             |id| format!("prog id {id}"),
         );
+        let why = |label: &str, r: &Option<String>| {
+            r.as_ref()
+                .map_or_else(String::new, |e| format!("; {label} refused: {e}"))
+        };
         format!(
-            "XDP program attached in {} mode ({id}), sockets bound in {} mode",
-            self.attached_mode, self.bound_mode
+            "XDP program attached in {} mode ({id}{}{}), sockets bound in {} mode ({}{})",
+            self.attached_mode,
+            why("native", &self.native_refused),
+            why("frags-aware program", &self.frags_refused),
+            self.bound_mode,
+            if self.multi_buffer {
+                "multi-buffer"
+            } else {
+                "single-buffer"
+            },
+            why("zero-copy", &self.zero_copy_refused),
         )
     }
 }
 
 /// The answer to `yipctl xdp set <want>` on `ifname`: what the switch came
-/// to, and how long the AF_XDP path was off (`off`, the kernel socket
-/// carrying the tunnel meanwhile). An error unless the new mode took.
+/// to, and how long the AF_XDP path was off (`off`, until every shard held
+/// its new sockets; the kernel socket carried the tunnel meanwhile). An
+/// error unless the new mode took.
 pub(crate) fn switch_answer(
     ifname: &str,
     want: XdpMode,
@@ -155,19 +204,21 @@ pub(crate) fn switch_answer(
     outcome: &Reopened<OpenedAs>,
     off: Duration,
 ) -> ControlResponse {
-    let off_ms = off.as_millis();
+    let off = format!(
+        "AF_XDP was off for {} ms, the kernel UDP socket carrying the tunnel meanwhile",
+        off.as_millis()
+    );
     match outcome {
         Reopened::Switched(o) => ControlResponse::Ack {
             ok: true,
             message: format!(
-                "xdp_mode={want} on {ifname}: {}; AF_XDP was off for {off_ms} ms, the kernel \
-                 UDP socket carrying the tunnel meanwhile (not kept across a restart: set \
+                "xdp_mode={want} on {ifname}: {}; {off} (not kept across a restart: set \
                  xdp_mode={want} in the config for that)",
                 o.describe()
             ),
         },
         Reopened::RolledBack { data, error } => ControlResponse::err(format!(
-            "xdp_mode={want} failed on {ifname} ({error}); rolled back to xdp_mode={}: {}",
+            "xdp_mode={want} failed on {ifname} ({error}); rolled back to xdp_mode={}: {}; {off}",
             data.mode,
             data.describe()
         )),
@@ -177,12 +228,21 @@ pub(crate) fn switch_answer(
                 _ => String::new(),
             };
             ControlResponse::err(format!(
-                "xdp_mode={want} failed on {ifname} ({error}){back}; no XDP program is \
-                 attached and the tunnel runs on the kernel UDP socket (yipctl xdp set tries \
-                 again)"
+                "xdp_mode={want} failed on {ifname} ({error}){back}; yipd's XDP program is not \
+                 attached and the tunnel runs on the kernel UDP socket since ({off}; yipctl xdp \
+                 set tries again)"
             ))
         }
     }
+}
+
+/// What asking the shards to close their sockets came to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Released {
+    /// Shards that did not say they had closed them in time.
+    pub late: usize,
+    /// yipd began to stop meanwhile.
+    pub stopped: bool,
 }
 
 /// What a switch does to the kernel and to the shards. The daemon's
@@ -193,67 +253,128 @@ pub(crate) trait SwitchOps {
     type Opened;
     /// The interface's driver, for refusing offload.
     fn driver(&self) -> io::Result<String>;
-    /// Detach the attached program, if any (a failure is only logged: the
-    /// open that follows says whether the program stayed).
-    fn detach(&mut self);
-    /// Have every shard close its AF_XDP sockets; how many did not in time.
-    fn release(&mut self) -> usize;
+    /// Whether yipd is stopping.
+    fn stopping(&self) -> bool;
+    /// Detach yipd's program, if attached. On an error the program, its
+    /// sockets and the mode stay as they were.
+    fn detach(&mut self) -> io::Result<()>;
+    /// Have every shard close its AF_XDP sockets.
+    fn release(&mut self) -> Released;
     /// Open the data path in `mode`.
     fn open(&mut self, mode: XdpMode) -> io::Result<Self::Opened>;
     /// What `opened` is, for the answer.
     fn opened_as(opened: &Self::Opened) -> OpenedAs;
+    /// Hand every shard its part of `opened` (or, with the reason nothing
+    /// opened, no sockets: the kernel socket only) and wait until each has
+    /// taken it; `mode` is the mode to show. Returns how many shards did not
+    /// in time.
+    fn install(&mut self, opened: Result<Self::Opened, String>, mode: XdpMode) -> usize;
 }
 
-/// What [`run_switch`] came to.
+/// What [`run_switch`] came to: the answer, and what to log beside it.
 #[derive(Debug)]
-pub(crate) enum SwitchDone<O> {
-    /// Refused before anything changed: send this answer, change nothing.
-    Refused(ControlResponse),
-    /// The program was detached and the sockets closed; `opened` (if any)
-    /// goes to the shards, `answer` to the asker. `late` shards did not
-    /// close their sockets in time.
-    Done {
-        opened: Option<O>,
-        answer: ControlResponse,
-        late: usize,
-    },
+pub(crate) struct SwitchDone {
+    pub answer: ControlResponse,
+    pub warnings: Vec<String>,
+}
+
+impl SwitchDone {
+    fn answer(answer: ControlResponse) -> Self {
+        Self {
+            answer,
+            warnings: Vec::new(),
+        }
+    }
 }
 
 /// `yipctl xdp set <want>` on `ifname`, where `prev` is the mode open now
-/// (if any): refuse offload, or detach, release, open `want` (or `prev`
-/// again) and say what came of it.
+/// (if any): refuse offload, or detach (refusing if that fails), release,
+/// open `want` (or `prev` again), install, and say what came of it.
 pub(crate) fn run_switch<S: SwitchOps>(
     ops: &mut S,
     ifname: &str,
     want: XdpMode,
     prev: Option<XdpMode>,
-) -> SwitchDone<S::Opened> {
+) -> SwitchDone {
     if want == XdpMode::Offload {
         let driver = ops.driver();
-        return SwitchDone::Refused(ControlResponse::err(offload_refusal(
+        return SwitchDone::answer(ControlResponse::err(offload_refusal(
             ifname,
             driver.as_deref(),
         )));
     }
+    if ops.stopping() {
+        return SwitchDone::answer(ControlResponse::err(STOPPING));
+    }
+    if let Err(e) = ops.detach() {
+        return SwitchDone::answer(ControlResponse::err(detach_refusal(ifname, prev, &e)));
+    }
     let started = Instant::now();
-    ops.detach();
-    let late = ops.release();
-    let (opened, shown) = match reopen(want, prev, |m| ops.open(m)) {
+    let released = ops.release();
+    let mut warnings: Vec<String> = late_note(released.late).into_iter().collect();
+    if released.stopped || ops.stopping() {
+        return SwitchDone {
+            answer: ControlResponse::err(format!(
+                "{STOPPING}: xdp set {want} on {ifname} stopped after the XDP program was \
+                 detached"
+            )),
+            warnings,
+        };
+    }
+    let outcome = reopen(want, prev, |m| {
+        if ops.stopping() {
+            Err(io::Error::new(io::ErrorKind::Interrupted, STOPPING))
+        } else {
+            ops.open(m)
+        }
+    });
+    let (opened, shown) = match outcome {
         Reopened::Switched(o) => {
             let v = S::opened_as(&o);
-            (Some(o), Reopened::Switched(v))
+            (Ok(o), Reopened::Switched(v))
         }
         Reopened::RolledBack { data, error } => {
             let v = S::opened_as(&data);
-            (Some(data), Reopened::RolledBack { data: v, error })
+            (Ok(data), Reopened::RolledBack { data: v, error })
         }
-        Reopened::Off { error, rollback } => (None, Reopened::Off { error, rollback }),
+        Reopened::Off { error, rollback } => (
+            Err(off_reason(want, prev, &error, rollback.as_ref())),
+            Reopened::Off { error, rollback },
+        ),
     };
+    let mode = shown_mode(&shown, want);
+    let late = ops.install(opened, mode);
+    if late != 0 {
+        warnings.push(format!(
+            "{late} shard(s) did not take their new AF_XDP sockets within {RELEASE_WAIT:?}"
+        ));
+    }
     let answer = switch_answer(ifname, want, prev, &shown, started.elapsed());
-    SwitchDone::Done {
-        opened,
-        answer,
-        late,
+    SwitchDone { answer, warnings }
+}
+
+/// Why nothing is attached after `xdp set <want>` failed with `error` (and
+/// the rollback to `prev` with `rollback`), for `yipctl xdp status`.
+fn off_reason(
+    want: XdpMode,
+    prev: Option<XdpMode>,
+    error: &io::Error,
+    rollback: Option<&io::Error>,
+) -> String {
+    match (prev, rollback) {
+        (Some(p), Some(b)) => {
+            format!("xdp set {want} failed ({error}), and xdp_mode={p} failed again ({b})")
+        }
+        _ => format!("xdp set {want} failed ({error})"),
+    }
+}
+
+/// The mode status shows after a switch: the one opened, or the one asked
+/// for when none opened.
+fn shown_mode(outcome: &Reopened<OpenedAs>, want: XdpMode) -> XdpMode {
+    match outcome {
+        Reopened::Switched(o) | Reopened::RolledBack { data: o, .. } => o.mode,
+        Reopened::Off { .. } => want,
     }
 }
 
@@ -303,8 +424,9 @@ pub(crate) fn wait_acks(
     asked - acked
 }
 
-/// A shard's pending "close your sockets": `ack` is told once the rings
-/// are idle, or [`DRAIN`] after the request, whichever comes first.
+/// A shard's pending "close your sockets": `ack` is told once nothing is
+/// left to read or to complete, or [`DRAIN`] after the request, whichever
+/// comes first.
 pub(crate) struct PendingRelease<A> {
     until: Instant,
     pub(crate) ack: A,
@@ -319,50 +441,64 @@ impl<A> PendingRelease<A> {
     }
 
     /// Whether to close the sockets now: nothing is left to read
-    /// (`rx_ready`) or to send (`tx_pending`), or the drain time is up.
-    pub(crate) fn due(&self, rx_ready: bool, tx_pending: bool, now: Instant) -> bool {
-        !(rx_ready || tx_pending) || now >= self.until
+    /// (`rx_ready`) or waiting to complete (`tx_in_flight`), or the drain
+    /// time is up.
+    pub(crate) fn due(&self, rx_ready: bool, tx_in_flight: bool, now: Instant) -> bool {
+        !(rx_ready || tx_in_flight) || now >= self.until
     }
 }
 
-/// What each of `shards` shards is handed after a switch, in the order to
-/// send it: shard k gets `paths[k]` (or no sockets), last shard first, and
-/// only shard 0, which goes last, gets `reply` to send once it is set up.
-pub(crate) fn plan_installs<P, R>(
-    paths: Vec<P>,
-    shards: usize,
-    reply: R,
-) -> Vec<(usize, Option<P>, Option<R>)> {
+/// Shard k's sockets after a switch: `paths[k]`, or none for the shards
+/// past the last queue's (one entry per each of `shards` shards).
+pub(crate) fn sockets_per_shard<P>(paths: Vec<P>, shards: usize) -> Vec<Option<P>> {
     let mut paths: Vec<Option<P>> = paths.into_iter().map(Some).collect();
     paths.resize_with(shards, || None);
-    let mut reply = Some(reply);
     paths
-        .into_iter()
-        .enumerate()
-        .rev()
-        .map(|(k, p)| (k, p, if k == 0 { reply.take() } else { None }))
-        .collect()
 }
 
-/// Serve requests from `rx` with `handle`, waking every `poll`, until
-/// `stopped` (shutdown) or `finished` (a shard has exited) says so or every
-/// sender is gone.
+/// Serve requests from `rx` with `handle` (`Some(request)`), waking at
+/// least every `poll` (`handle(None)` before each wait), until `stopped`
+/// (shutdown) or `finished` (a shard has exited) says so or every sender
+/// is gone.
 pub(crate) fn serve<R>(
     rx: &Receiver<R>,
     poll: Duration,
     stopped: impl Fn() -> bool,
     finished: impl Fn() -> bool,
-    mut handle: impl FnMut(R),
+    mut handle: impl FnMut(Option<R>),
 ) {
     loop {
         if stopped() || finished() {
             break;
         }
+        handle(None);
         match rx.recv_timeout(poll) {
-            Ok(r) => handle(r),
+            Ok(r) => handle(Some(r)),
             Err(RecvTimeoutError::Timeout) => {}
             Err(RecvTimeoutError::Disconnected) => break,
         }
+    }
+}
+
+/// How often the coordinator checks that yipd's program is still attached.
+pub(crate) const PROGRAM_CHECK: Duration = Duration::from_secs(1);
+
+/// Whether the program check is due: never done, or [`PROGRAM_CHECK`] ago.
+pub(crate) fn check_due(last: Option<Instant>, now: Instant) -> bool {
+    last.is_none_or(|l| now.saturating_duration_since(l) >= PROGRAM_CHECK)
+}
+
+/// Whether yipd's program (`ours`, its id if known) is attached, given the
+/// ids attached to the interface (`seen`), as an
+/// `yip_io::af_xdp::PROGRAM_*` state. An interface that is gone has no
+/// program.
+pub(crate) fn program_state(ours: Option<u32>, seen: &io::Result<Vec<u32>>) -> u8 {
+    use yip_io::af_xdp::{PROGRAM_ATTACHED, PROGRAM_GONE, PROGRAM_UNKNOWN};
+    match (ours, seen) {
+        (Some(id), Ok(ids)) if ids.contains(&id) => PROGRAM_ATTACHED,
+        (Some(_), Ok(_)) => PROGRAM_GONE,
+        (Some(_), Err(e)) if e.raw_os_error() == Some(libc::ENODEV) => PROGRAM_GONE,
+        _ => PROGRAM_UNKNOWN,
     }
 }
 
@@ -381,10 +517,6 @@ pub(crate) fn switch_sender_for<T>(
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    fn busy() -> io::Error {
-        io::Error::new(io::ErrorKind::ResourceBusy, "queue 0: busy")
-    }
 
     #[test]
     fn the_new_mode_is_opened_and_nothing_else() {
@@ -443,47 +575,25 @@ mod tests {
     }
 
     #[test]
-    fn busy_queues_are_tried_again_and_other_errors_are_not() {
-        let mut calls = 0;
-        let mut waits = 0;
-        let r = retry_busy(
-            5,
-            || waits += 1,
-            || {
-                calls += 1;
-                if calls < 3 {
-                    Err(busy())
-                } else {
-                    Ok(calls)
-                }
-            },
-        );
-        assert_eq!(r.unwrap(), 3);
-        assert_eq!(waits, 2);
+    fn a_switch_binds_busy_queues_within_its_budget() {
+        let t0 = Instant::now();
+        let r = busy_retry(t0);
+        assert_eq!((r.tries, r.pause), (25, Duration::from_millis(20)));
+        assert_eq!(r.deadline, Some(t0 + OPEN_BUDGET));
+        // The rollback, starting later, gets its own full share.
+        let later = t0 + OPEN_BUDGET;
+        assert_eq!(busy_retry(later).deadline, Some(later + OPEN_BUDGET));
+    }
 
-        let mut calls = 0;
-        let r: io::Result<()> = retry_busy(
-            4,
-            || {},
-            || {
-                calls += 1;
-                Err(busy())
-            },
-        );
-        assert_eq!(r.unwrap_err().kind(), io::ErrorKind::ResourceBusy);
-        assert_eq!(calls, 4);
-
-        let mut calls = 0;
-        let r: io::Result<()> = retry_busy(
-            4,
-            || {},
-            || {
-                calls += 1;
-                Err(io::Error::other("no"))
-            },
-        );
-        assert!(r.is_err());
-        assert_eq!(calls, 1);
+    #[test]
+    fn a_switch_answers_well_before_yipctl_gives_up() {
+        // yipctl waits 15 s for `xdp set` (control::XDP_SET_TIMEOUT); the
+        // switch, rollback included, must answer with time to spare.
+        let limit = crate::control::XDP_SET_TIMEOUT;
+        assert_eq!(limit, Duration::from_secs(15));
+        let worst = worst_case_switch();
+        assert!(worst <= Duration::from_secs(7), "{worst:?}");
+        assert!(worst * 2 <= limit, "{worst:?} against {limit:?}");
     }
 
     #[test]
@@ -499,17 +609,42 @@ mod tests {
             .contains("not supported by the driver of a0 (Operation not supported):"));
     }
 
+    #[test]
+    fn a_failed_detach_is_refused_and_older_kernels_are_named() {
+        let busy = io::Error::from_raw_os_error(libc::EBUSY);
+        let r = detach_refusal("a0", Some(XdpMode::Generic), &busy);
+        assert_eq!(
+            r,
+            format!(
+                "could not detach yipd's XDP program from a0 ({busy}); nothing changed: \
+                 xdp_mode=generic stays"
+            )
+        );
+        let old = io::Error::from_raw_os_error(libc::EINVAL);
+        let r = detach_refusal("a0", None, &old);
+        assert!(
+            r.ends_with(
+                "; detaching it needs Linux 5.7 or later (XDP_FLAGS_REPLACE); nothing changed"
+            ),
+            "{r}"
+        );
+    }
+
     fn opened(mode: XdpMode, attached: &'static str) -> OpenedAs {
         OpenedAs {
             mode,
             attached_mode: attached,
             bound_mode: "copy".to_string(),
             prog_id: Some(42),
+            multi_buffer: true,
+            native_refused: None,
+            zero_copy_refused: None,
+            frags_refused: None,
         }
     }
 
     #[test]
-    fn the_answer_says_what_took_and_what_did_not() {
+    fn the_answer_says_what_took_what_did_not_and_how_long_af_xdp_was_off() {
         let off = Duration::from_millis(37);
         let ok = switch_answer(
             "a0",
@@ -518,16 +653,17 @@ mod tests {
             &Reopened::Switched(opened(XdpMode::Native, "native")),
             off,
         );
-        match ok {
-            ControlResponse::Ack { ok: true, message } => assert_eq!(
-                message,
-                "xdp_mode=native on a0: XDP program attached in native mode (prog id 42), \
-                 sockets bound in copy mode; AF_XDP was off for 37 ms, the kernel UDP socket \
-                 carrying the tunnel meanwhile (not kept across a restart: set \
-                 xdp_mode=native in the config for that)"
-            ),
-            other => panic!("{other:?}"),
-        }
+        assert_eq!(
+            ok,
+            ControlResponse::Ack {
+                ok: true,
+                message: "xdp_mode=native on a0: XDP program attached in native mode (prog id \
+                          42), sockets bound in copy mode (multi-buffer); AF_XDP was off for 37 \
+                          ms, the kernel UDP socket carrying the tunnel meanwhile (not kept \
+                          across a restart: set xdp_mode=native in the config for that)"
+                    .to_string()
+            }
+        );
 
         let back = switch_answer(
             "a0",
@@ -544,7 +680,8 @@ mod tests {
             ControlResponse::err(
                 "xdp_mode=native failed on a0 (attach XDP program to a0: Invalid argument); \
                  rolled back to xdp_mode=generic: XDP program attached in generic mode \
-                 (prog id 42), sockets bound in copy mode"
+                 (prog id 42), sockets bound in copy mode (multi-buffer); AF_XDP was off for \
+                 37 ms, the kernel UDP socket carrying the tunnel meanwhile"
             )
         );
 
@@ -561,10 +698,31 @@ mod tests {
         assert_eq!(
             none,
             ControlResponse::err(
-                "xdp_mode=native failed on a0 (x); xdp_mode=generic failed again too (y); no \
-                 XDP program is attached and the tunnel runs on the kernel UDP socket (yipctl \
-                 xdp set tries again)"
+                "xdp_mode=native failed on a0 (x); xdp_mode=generic failed again too (y); \
+                 yipd's XDP program is not attached and the tunnel runs on the kernel UDP \
+                 socket since (AF_XDP was off for 37 ms, the kernel UDP socket carrying the \
+                 tunnel meanwhile; yipctl xdp set tries again)"
             )
+        );
+    }
+
+    #[test]
+    fn the_description_keeps_every_reason_a_feature_was_refused() {
+        let o = OpenedAs {
+            mode: XdpMode::Auto,
+            attached_mode: "generic",
+            bound_mode: "copy".to_string(),
+            prog_id: None,
+            multi_buffer: false,
+            native_refused: Some("Numerical result out of range".into()),
+            zero_copy_refused: Some("Operation not supported".into()),
+            frags_refused: Some("Invalid argument".into()),
+        };
+        assert_eq!(
+            o.describe(),
+            "XDP program attached in generic mode (prog id unknown; native refused: Numerical \
+             result out of range; frags-aware program refused: Invalid argument), sockets \
+             bound in copy mode (single-buffer; zero-copy refused: Operation not supported)"
         );
     }
 
@@ -572,8 +730,15 @@ mod tests {
     struct Fake {
         log: Vec<String>,
         driver: io::Result<String>,
-        late: usize,
+        detach: Option<i32>,
+        released: Released,
+        /// Stop once this many opens have been tried.
+        stop_after_opens: Option<usize>,
         opens: std::collections::VecDeque<io::Result<OpenedAs>>,
+        install_late: usize,
+        installed: Vec<(Option<OpenedAs>, XdpMode)>,
+        /// Why nothing was installed, for each install of nothing.
+        reasons: Vec<String>,
     }
 
     impl Fake {
@@ -581,9 +746,21 @@ mod tests {
             Self {
                 log: Vec::new(),
                 driver: Ok("veth".to_string()),
-                late: 0,
+                detach: None,
+                released: Released {
+                    late: 0,
+                    stopped: false,
+                },
+                stop_after_opens: None,
                 opens: opens.into(),
+                install_late: 0,
+                installed: Vec::new(),
+                reasons: Vec::new(),
             }
+        }
+
+        fn opens_tried(&self) -> usize {
+            self.log.iter().filter(|l| l.starts_with("open")).count()
         }
     }
 
@@ -595,12 +772,22 @@ mod tests {
                 Err(e) => Err(io::Error::new(e.kind(), e.to_string())),
             }
         }
-        fn detach(&mut self) {
-            self.log.push("detach".into());
+        fn stopping(&self) -> bool {
+            self.released.stopped
+                || self
+                    .stop_after_opens
+                    .is_some_and(|n| self.opens_tried() >= n)
         }
-        fn release(&mut self) -> usize {
+        fn detach(&mut self) -> io::Result<()> {
+            self.log.push("detach".into());
+            match self.detach {
+                Some(errno) => Err(io::Error::from_raw_os_error(errno)),
+                None => Ok(()),
+            }
+        }
+        fn release(&mut self) -> Released {
             self.log.push("release".into());
-            self.late
+            self.released
         }
         fn open(&mut self, mode: XdpMode) -> io::Result<OpenedAs> {
             self.log.push(format!("open {mode}"));
@@ -611,66 +798,211 @@ mod tests {
         fn opened_as(o: &OpenedAs) -> OpenedAs {
             o.clone()
         }
+        fn install(&mut self, opened: Result<OpenedAs, String>, mode: XdpMode) -> usize {
+            self.log.push(format!("install {mode}"));
+            match opened {
+                Ok(o) => self.installed.push((Some(o), mode)),
+                Err(why) => {
+                    self.installed.push((None, mode));
+                    self.reasons.push(why);
+                }
+            }
+            self.install_late
+        }
+    }
+
+    fn error_of(d: &SwitchDone) -> &str {
+        match &d.answer {
+            ControlResponse::Err { error, .. } => error,
+            other => panic!("not an error: {other:?}"),
+        }
     }
 
     #[test]
     fn offload_is_refused_before_anything_changes() {
         let mut f = Fake::new(vec![]);
-        let SwitchDone::Refused(r) =
-            run_switch(&mut f, "a0", XdpMode::Offload, Some(XdpMode::Generic))
-        else {
-            panic!("offload was not refused");
-        };
-        assert_eq!(r, ControlResponse::err(offload_refusal("a0", Ok("veth"))));
+        let d = run_switch(&mut f, "a0", XdpMode::Offload, Some(XdpMode::Generic));
+        assert_eq!(
+            d.answer,
+            ControlResponse::err(offload_refusal("a0", Ok("veth")))
+        );
         assert!(f.log.is_empty(), "{:?}", f.log);
     }
 
     #[test]
-    fn a_switch_detaches_then_releases_then_opens_the_new_mode() {
+    fn a_switch_detaches_releases_opens_then_installs_and_answers() {
         let mut f = Fake::new(vec![Ok(opened(XdpMode::Native, "native"))]);
-        f.late = 1;
-        let SwitchDone::Done {
-            opened: o,
-            answer,
-            late,
-        } = run_switch(&mut f, "a0", XdpMode::Native, Some(XdpMode::Generic))
-        else {
-            panic!("native was refused");
-        };
-        assert_eq!(f.log, ["detach", "release", "open native"]);
-        assert_eq!(o, Some(opened(XdpMode::Native, "native")));
-        assert_eq!(late, 1);
-        let ControlResponse::Ack { message, .. } = answer else {
-            panic!("not an ack: {answer:?}");
+        f.released.late = 1;
+        f.install_late = 2;
+        let d = run_switch(&mut f, "a0", XdpMode::Native, Some(XdpMode::Generic));
+        assert_eq!(
+            f.log,
+            ["detach", "release", "open native", "install native"]
+        );
+        assert_eq!(f.installed[0].0, Some(opened(XdpMode::Native, "native")));
+        let ControlResponse::Ack { message, .. } = &d.answer else {
+            panic!("not an ack: {:?}", d.answer);
         };
         assert!(
             message.starts_with("xdp_mode=native on a0: XDP program attached in native mode"),
             "{message}"
         );
+        assert_eq!(
+            d.warnings,
+            [
+                late_note(1).unwrap(),
+                format!("2 shard(s) did not take their new AF_XDP sockets within {RELEASE_WAIT:?}")
+            ]
+        );
     }
 
     #[test]
-    fn a_failed_switch_opens_the_previous_mode_and_hands_that_on() {
+    fn a_failed_detach_refuses_the_switch_and_keeps_the_old_mode() {
+        let mut f = Fake::new(vec![]);
+        f.detach = Some(libc::EBUSY);
+        let d = run_switch(&mut f, "a0", XdpMode::Native, Some(XdpMode::Generic));
+        assert_eq!(f.log, ["detach"], "no release, open or install");
+        assert!(
+            error_of(&d).contains("nothing changed: xdp_mode=generic stays"),
+            "{d:?}"
+        );
+    }
+
+    #[test]
+    fn a_failed_switch_opens_the_previous_mode_and_installs_that() {
         let mut f = Fake::new(vec![
             Err(io::Error::other("No space left on device")),
             Ok(opened(XdpMode::Generic, "generic")),
         ]);
-        let SwitchDone::Done {
-            opened: o,
-            answer,
-            late,
-        } = run_switch(&mut f, "a0", XdpMode::Native, Some(XdpMode::Generic))
-        else {
-            panic!("native was refused");
-        };
-        assert_eq!(f.log, ["detach", "release", "open native", "open generic"]);
-        assert_eq!(o, Some(opened(XdpMode::Generic, "generic")));
-        assert_eq!(late, 0);
-        assert!(
-            matches!(&answer, ControlResponse::Err { error, .. }
-                if error.contains("rolled back to xdp_mode=generic")),
-            "{answer:?}"
+        let d = run_switch(&mut f, "a0", XdpMode::Native, Some(XdpMode::Generic));
+        assert_eq!(
+            f.log,
+            [
+                "detach",
+                "release",
+                "open native",
+                "open generic",
+                "install generic"
+            ]
         );
+        assert_eq!(f.installed[0].0, Some(opened(XdpMode::Generic, "generic")));
+        assert!(
+            error_of(&d).contains("rolled back to xdp_mode=generic"),
+            "{d:?}"
+        );
+        assert!(error_of(&d).contains("AF_XDP was off for"), "{d:?}");
+        assert!(d.warnings.is_empty());
+    }
+
+    #[test]
+    fn the_reason_nothing_is_attached_names_each_failure() {
+        let e = io::Error::other("refused");
+        assert_eq!(
+            off_reason(XdpMode::Native, None, &e, None),
+            "xdp set native failed (refused)"
+        );
+        let b = io::Error::other("busy");
+        assert_eq!(
+            off_reason(XdpMode::Native, Some(XdpMode::Generic), &e, Some(&b)),
+            "xdp set native failed (refused), and xdp_mode=generic failed again (busy)"
+        );
+        // A previous mode but no rollback error: nothing more to say.
+        assert_eq!(
+            off_reason(XdpMode::Auto, Some(XdpMode::Generic), &e, None),
+            "xdp set auto failed (refused)"
+        );
+    }
+
+    #[test]
+    fn both_modes_failing_leaves_the_kernel_socket_and_a_later_set_recovers() {
+        // Another tool attached a program meanwhile: our attaches are
+        // refused both ways.
+        let mut f = Fake::new(vec![
+            Err(io::Error::from_raw_os_error(libc::EBUSY)),
+            Err(io::Error::from_raw_os_error(libc::EBUSY)),
+        ]);
+        let d = run_switch(&mut f, "a0", XdpMode::Native, Some(XdpMode::Generic));
+        assert_eq!(
+            f.installed,
+            [(None, XdpMode::Native)],
+            "every shard told: no sockets"
+        );
+        // Status says why nothing is attached: both failures.
+        let errno = io::Error::from_raw_os_error(libc::EBUSY).to_string();
+        assert_eq!(
+            f.reasons,
+            [format!(
+                "xdp set native failed ({errno}), and xdp_mode=generic failed again ({errno})"
+            )]
+        );
+        assert!(
+            error_of(&d).contains("yipd's XDP program is not attached"),
+            "{d:?}"
+        );
+        // Nothing is open now (prev None): the next set opens its mode, with
+        // nothing to roll back to.
+        let mut f = Fake::new(vec![Ok(opened(XdpMode::Generic, "generic"))]);
+        let d = run_switch(&mut f, "a0", XdpMode::Generic, None);
+        assert_eq!(
+            f.log,
+            ["detach", "release", "open generic", "install generic"]
+        );
+        assert!(matches!(d.answer, ControlResponse::Ack { .. }), "{d:?}");
+    }
+
+    #[test]
+    fn a_stop_during_a_switch_opens_nothing_more() {
+        // Stopping before anything: refused.
+        let mut f = Fake::new(vec![]);
+        f.released.stopped = true;
+        let d = run_switch(&mut f, "a0", XdpMode::Native, Some(XdpMode::Generic));
+        assert!(f.log.is_empty(), "{:?}", f.log);
+        assert_eq!(error_of(&d), STOPPING);
+
+        // Stopping while the shards released: no open, no install.
+        struct StopsAtRelease(Fake);
+        let mut s = StopsAtRelease(Fake::new(vec![]));
+        impl SwitchOps for StopsAtRelease {
+            type Opened = OpenedAs;
+            fn driver(&self) -> io::Result<String> {
+                self.0.driver()
+            }
+            fn stopping(&self) -> bool {
+                self.0.log.iter().any(|l| l == "release")
+            }
+            fn detach(&mut self) -> io::Result<()> {
+                self.0.detach()
+            }
+            fn release(&mut self) -> Released {
+                self.0.release()
+            }
+            fn open(&mut self, mode: XdpMode) -> io::Result<OpenedAs> {
+                self.0.open(mode)
+            }
+            fn opened_as(o: &OpenedAs) -> OpenedAs {
+                o.clone()
+            }
+            fn install(&mut self, opened: Result<OpenedAs, String>, mode: XdpMode) -> usize {
+                self.0.install(opened, mode)
+            }
+        }
+        let d = run_switch(&mut s, "a0", XdpMode::Native, Some(XdpMode::Generic));
+        assert_eq!(s.0.log, ["detach", "release"]);
+        assert!(
+            error_of(&d).starts_with("yipd is stopping: xdp set native"),
+            "{d:?}"
+        );
+
+        // Stopping after the new mode failed: no rollback open.
+        let mut f = Fake::new(vec![Err(io::Error::other("refused"))]);
+        f.stop_after_opens = Some(1);
+        let d = run_switch(&mut f, "a0", XdpMode::Native, Some(XdpMode::Generic));
+        assert_eq!(
+            f.log,
+            ["detach", "release", "open native", "install native"],
+            "the shards still hear there are no sockets"
+        );
+        assert!(error_of(&d).contains(STOPPING), "{d:?}");
     }
 
     #[test]
@@ -785,26 +1117,19 @@ mod tests {
         let p = PendingRelease::new(t0, ());
         assert!(p.due(false, false, t0), "idle: close now");
         assert!(!p.due(true, false, t0), "frames to read");
-        assert!(!p.due(false, true, t0), "frames to send");
+        assert!(!p.due(false, true, t0), "sends not completed");
         assert!(!p.due(true, true, t0 + DRAIN - Duration::from_millis(1)));
         assert!(p.due(true, false, t0 + DRAIN), "drain is up");
         assert!(p.due(false, true, t0 + DRAIN + Duration::from_millis(5)));
     }
 
     #[test]
-    fn installs_go_last_shard_first_and_only_shard_0_answers() {
-        let plan = plan_installs(vec!["q0", "q1"], 3, "answer");
+    fn every_shard_gets_its_sockets_or_none() {
         assert_eq!(
-            plan,
-            [
-                (2, None, None),
-                (1, Some("q1"), None),
-                (0, Some("q0"), Some("answer")),
-            ]
+            sockets_per_shard(vec!["q0", "q1"], 3),
+            [Some("q0"), Some("q1"), None]
         );
-        // Nothing opened: every shard is told so, shard 0 still answers.
-        let plan = plan_installs(Vec::<&str>::new(), 2, "answer");
-        assert_eq!(plan, [(1, None, None), (0, None, Some("answer"))]);
+        assert_eq!(sockets_per_shard(Vec::<&str>::new(), 2), [None, None]);
     }
 
     #[test]
@@ -827,6 +1152,8 @@ mod tests {
             |r| seen.push(r),
         );
         assert!(seen.is_empty(), "served after a stop: {seen:?}");
+        // Two requests at once are served one after the other, in order,
+        // with a tick before each wait.
         tx.send(2).unwrap();
         drop(tx);
         serve(
@@ -836,7 +1163,75 @@ mod tests {
             || false,
             |r| seen.push(r),
         );
-        assert_eq!(seen, [1, 2]);
+        assert_eq!(seen, [None, Some(1), None, Some(2), None]);
+    }
+
+    #[test]
+    fn two_sets_at_once_are_switched_one_after_the_other() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        tx.send(XdpMode::Native).unwrap();
+        tx.send(XdpMode::Generic).unwrap();
+        drop(tx);
+        let mut f = Fake::new(vec![
+            Ok(opened(XdpMode::Native, "native")),
+            Ok(opened(XdpMode::Generic, "generic")),
+        ]);
+        let mut prev = Some(XdpMode::Generic);
+        let mut answers = Vec::new();
+        serve(
+            &rx,
+            Duration::from_millis(1),
+            || false,
+            || false,
+            |m| {
+                if let Some(m) = m {
+                    let d = run_switch(&mut f, "a0", m, prev);
+                    prev = Some(m);
+                    answers.push(d.answer);
+                }
+            },
+        );
+        assert_eq!(
+            f.log,
+            [
+                "detach",
+                "release",
+                "open native",
+                "install native",
+                "detach",
+                "release",
+                "open generic",
+                "install generic"
+            ]
+        );
+        assert!(answers
+            .iter()
+            .all(|a| matches!(a, ControlResponse::Ack { .. })));
+    }
+
+    #[test]
+    fn the_program_is_checked_once_a_second() {
+        let t0 = Instant::now();
+        assert!(check_due(None, t0));
+        assert!(!check_due(
+            Some(t0),
+            t0 + PROGRAM_CHECK - Duration::from_millis(1)
+        ));
+        assert!(check_due(Some(t0), t0 + PROGRAM_CHECK));
+    }
+
+    #[test]
+    fn the_program_is_gone_once_the_interface_shows_another_or_none() {
+        use yip_io::af_xdp::{PROGRAM_ATTACHED, PROGRAM_GONE, PROGRAM_UNKNOWN};
+        assert_eq!(program_state(Some(7), &Ok(vec![7])), PROGRAM_ATTACHED);
+        assert_eq!(program_state(Some(7), &Ok(vec![3, 7])), PROGRAM_ATTACHED);
+        assert_eq!(program_state(Some(7), &Ok(vec![9])), PROGRAM_GONE);
+        assert_eq!(program_state(Some(7), &Ok(vec![])), PROGRAM_GONE);
+        let gone = Err(io::Error::from_raw_os_error(libc::ENODEV));
+        assert_eq!(program_state(Some(7), &gone), PROGRAM_GONE);
+        let other = Err(io::Error::from_raw_os_error(libc::EPERM));
+        assert_eq!(program_state(Some(7), &other), PROGRAM_UNKNOWN);
+        assert_eq!(program_state(None, &Ok(vec![7])), PROGRAM_UNKNOWN);
     }
 
     #[test]

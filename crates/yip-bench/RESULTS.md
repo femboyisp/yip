@@ -1003,7 +1003,7 @@ Evaluated across dedicated high-BDP network namespaces simulating a 2.0 Gbps phy
 
 ## Universal Kernel Compatibility: Demystifying Driver Tiers
 
-A common misconception is that `yip` requires `AF_XDP` to deliver high performance. It does not; `AF_XDP` is an optional, experimental Tier 3 data path (`driver=xdp`, #531), and in copy mode slower than the kernel socket:
+A common misconception is that `yip` requires `AF_XDP` to deliver high performance. It does not; `AF_XDP` is an optional, experimental Tier 3 data path (`driver=xdp`, #531), and in copy mode expected to be slower than the kernel socket (the raw data from the run that showed it was not kept; to be re-measured on EC2):
 
 | Driver Tier | Implementation | Kernel / Hardware Requirements | Multi-Core Throughput | Privileges Required |
 | :--- | :--- | :--- | :---: | :--- |

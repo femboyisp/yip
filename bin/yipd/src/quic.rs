@@ -878,7 +878,11 @@ pub fn run_quic(
 
         // 8. Put everything on the wire.
         for p in &out {
-            let _ = sock.send_to(&p.bytes, p.dst);
+            if let Err(e) = sock.send_to(&p.bytes, p.dst) {
+                if e.kind() != io::ErrorKind::WouldBlock {
+                    yip_io::send_error::note_dropped(&e, 1);
+                }
+            }
         }
     }
 }
@@ -916,7 +920,13 @@ fn recv_all_udp(
                 qe.handle_datagram(now, from, BytesMut::from(&buf[..n]), out);
             }
             Err(e) if e.kind() == io::ErrorKind::WouldBlock => return Ok(()),
-            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            // Interrupted, or an earlier send's error reported once.
+            Err(e)
+                if e.raw_os_error()
+                    .is_some_and(yip_io::send_error::is_soft_recv) =>
+            {
+                continue
+            }
             Err(e) => return Err(e),
         }
     }

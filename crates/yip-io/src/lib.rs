@@ -17,6 +17,7 @@ pub mod pipeline;
 #[cfg(target_os = "linux")]
 pub mod pktinfo;
 pub mod poll;
+pub mod send_error;
 pub mod signal;
 pub mod spsc;
 pub mod tun_offload;
@@ -36,6 +37,12 @@ pub(crate) type CmsgLen = usize;
 pub(crate) type IovLen = libc::c_int;
 #[cfg(not(target_env = "musl"))]
 pub(crate) type IovLen = libc::size_t;
+
+// ioctl(2)'s request argument: `c_int` in musl, `c_ulong` in glibc.
+#[cfg(target_env = "musl")]
+pub(crate) type IoctlReq = libc::c_int;
+#[cfg(not(target_env = "musl"))]
+pub(crate) type IoctlReq = libc::c_ulong;
 
 /// Steering of `SO_REUSEPORT` sockets.
 pub mod reuseport;

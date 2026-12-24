@@ -209,6 +209,9 @@ fn peer(n: u8, state: &str) -> yipd::peer_manager::PeerStats {
         fec_ratio_pct: 25,
         cert_status: "CA valid".into(),
         allowed_ips: vec![],
+        name: None,
+        name_source: None,
+        name_collision: false,
     }
 }
 
@@ -261,6 +264,9 @@ fn full(cmd: &str) -> Option<ControlResponse> {
                 },
             ],
             netmap_key: Some("ab".repeat(32)),
+            device_name: None,
+            network_name: None,
+            dns_suffix: None,
         },
         "list_peers" => ControlResponse::ListPeers {
             ok: true,
@@ -480,12 +486,13 @@ fn full(cmd: &str) -> Option<ControlResponse> {
             attached_mode: "drv".into(),
             zero_copy_supported: true,
             prog_id: Some(42),
+            inactive_reason: None,
             queues_count: 4,
             hardware_offload_queues: vec![0, 2],
             umem_slabs: 2,
             umem_chunk_size: 2048,
             umem_total_chunks: 400,
-            umem_free_chunks: 300,
+            umem_free_chunks: Some(300),
             fill_ring_drops: 1,
             rx_ring_drops: 2,
             tx_ring_drops: 3,
@@ -565,6 +572,9 @@ fn bare(cmd: &str) -> Option<ControlResponse> {
             mesh_ipv4: None,
             relays: vec![],
             netmap_key: None,
+            device_name: None,
+            network_name: None,
+            dns_suffix: None,
         },
         "list_peers" => ControlResponse::ListPeers {
             ok: true,
@@ -660,15 +670,16 @@ fn bare(cmd: &str) -> Option<ControlResponse> {
             interface: None,
             mode: "auto".into(),
             bound_mode: "generic".into(),
-            attached_mode: "skb".into(),
+            attached_mode: "none".into(),
             zero_copy_supported: false,
             prog_id: None,
+            inactive_reason: Some("AF_XDP setup on a0 failed: no such device".into()),
             queues_count: 1,
             hardware_offload_queues: vec![],
             umem_slabs: 0,
             umem_chunk_size: 0,
             umem_total_chunks: 0,
-            umem_free_chunks: 0,
+            umem_free_chunks: None,
             fill_ring_drops: 0,
             rx_ring_drops: 0,
             tx_ring_drops: 0,
@@ -1943,7 +1954,7 @@ fn xdp() {
          \x20 Interface:               none (unbound)\n\
          \x20 Configured Mode:         auto\n\
          \x20 Bound Mode:              generic\n\
-         \x20 Attached BPF Mode:       skb\n\
+         \x20 Attached BPF Mode:       none (not attached: AF_XDP setup on a0 failed: no such device)\n\
          \x20 Zero-Copy:               \x1b[33munsupported (using skb copy or fallback)\x1b[0m\n\
          \x20 Queues:                  1 (offloaded queues: none)\n\
          \n\
@@ -1951,7 +1962,7 @@ fn xdp() {
          \x20 Slabs:                   0\n\
          \x20 Chunk Size:              0 B\n\
          \x20 Total Chunks:            0\n\
-         \x20 Free Chunks:             0 (0.0% available)\n\
+         \x20 Free Chunks:             unknown\n\
          \n\
          \x1b[1mRing Drop Counters:\x1b[0m\n\
          \x20 Fill Ring Drops:         0\n\
@@ -2644,6 +2655,7 @@ const YIPCTL_HELP: &str = "Usage: yipctl <COMMAND> [OPTIONS]\n\
     Commands:\n\
     \x20 status    Display daemon status and summary\n\
     \x20 peers     List connected peers and statistics\n\
+    \x20 rename    Rename this node's local device DNS label\n\
     \x20 config    Inspect active running daemon configuration\n\
     \x20 reload    Reload daemon configuration dynamically from file\n\
     \x20 crypto    Inspect active crypto session states or trigger rekeying\n\
@@ -2700,6 +2712,7 @@ const HELP: &[(&str, &str)] = &[
          Commands:\n\
          \x20 status    Display daemon status and summary\n\
          \x20 peers     List connected peers and statistics\n\
+         \x20 rename    Rename this node's local device DNS label\n\
          \x20 config    Inspect active running daemon configuration\n\
          \x20 reload    Reload daemon configuration dynamically from file\n\
          \x20 crypto    Inspect active crypto session states or trigger rekeying\n\

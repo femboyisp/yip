@@ -160,6 +160,34 @@ printf '#!/bin/sh\nexit 1\n' >"$STUB/sysctl"
 fails "a failed sysctl fails prep's remote command" \
     "prep_cmd >'$TMP/prep.sh'; PATH='$STUB':\$PATH bash '$TMP/prep.sh'"
 
+# ── void rounds: B throttled, left out of the medians ──────────────────────
+echo "[void rounds]"
+passes "a counter that did not grow: not void" '[ "$(void_round 5 5)" = 0 ]'
+passes "a counter that grew: void" '[ "$(void_round 5 6)" = 1 ]'
+passes "a counter that went down (reset): not void" '[ "$(void_round 6 5)" = 0 ]'
+passes "an unreadable counter: void" '[ "$(void_round "" 5)" = 1 ] && [ "$(void_round 5 x)" = 1 ]'
+mkdir -p "$TMP/results/t"
+cat >"$TMP/results/t/bench.csv" <<'CSV'
+rep,mode,test,mbps,yipd_cpu,void
+1,zc,tcp4,100,10,0
+2,zc,tcp4,200,20,0
+3,zc,tcp4,9000,90,1
+1,k,tcp4,50,5,1
+CSV
+passes "table leaves void rounds out of the median" \
+    "table | grep -q '^| zc | - | 150 (100-200) | - | 15.0% |\$'"
+passes "table shows a mode whose every round is void as empty" "table | grep -q '^| k | - | - | - | - |\$'"
+passes "table says how many rounds were void" "table | grep -q '^Void rounds left out (B throttled): zc 1, k 1\$'"
+printf 'rep,mode,test,mbps,yipd_cpu\n1,zc,tcp4,100,10\n2,zc,tcp4,300,30\n' >"$TMP/results/t/bench.csv"
+passes "table reads a file without the void column" \
+    "table | grep -q '^| zc | - | 200 (100-300) | - | 20.0% |\$' && ! table | grep -q Void"
+
+# ── all: every phase, profile included ──────────────────────────────────────
+echo "[all]"
+passes "all runs every phase in order, profile included" \
+    "for f in preflight up prep driver bins bench profile table down; do eval \"\$f() { echo \$f >>'$TMP/phases'; }\"; done
+     rm -f '$TMP/phases'; (all); [ \"\$(tr '\n' ' ' <'$TMP/phases')\" = 'preflight up prep driver bins bench profile table down ' ]"
+
 # ── down: a failed teardown or an instance left fails ───────────────────────
 echo "[down]"
 FAKE="$TMP/fakewan"

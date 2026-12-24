@@ -14,16 +14,32 @@
 # - a 200-per-second ping across the tunnel runs through the switches: the
 #   script prints the longest gap between replies and how many were lost
 #   (the pause a switch causes), and fails only on a gap over 2 s;
-# - under the iperf3 load, A's free UMEM chunks (`umem_free_chunks`) drop
-#   below the total at least once, and never exceed it;
+# - under the iperf3 load, A's free UMEM chunks (`umem_free_chunks`, at
+#   least 8 known samples) stay above 0, drop below the total at least
+#   once, and never exceed it;
 # - offload is refused, naming the driver (veth), and nothing changes;
-# - SIGTERM stops A through its handler (not by killing it), and after the
-#   daemons stop no XDP program is left on a0.
+# - after each switch A's AF_XDP rx and tx counts rise;
+# - two `xdp set` at once are both answered, and status and the link agree
+#   on the mode served last;
+# - SIGTERM during an `xdp set` stops A through its handler (not by killing
+#   it), and after the daemons stop no XDP program is left on a0.
 #
 # Then (rollback): a0 has 1 RX queue and its peer b0 has 2 TX queues, which
 # veth refuses native XDP for ("XDP expects number of rx queues not less than
 # peer tx queues"). `xdp set native` must fail, roll back to generic and say
 # so; status, `ip link` and the tunnel stay as they were in generic mode.
+#
+# Then (link down), in generic and in native mode: with pings going into
+# the tunnel, a0 is set down (and then, separately, its peer b0, which takes
+# a0's carrier away) for 5 s. A must use under LINK_DOWN_CPU_PCT (default 20)
+# percent of one core meanwhile (CPU time of the whole process, from
+# /proc/<pid>/stat), not spin a shard on frames the ring cannot send; once
+# the link is back, pings must cross the tunnel again within 10 s and A's
+# AF_XDP tx count must rise.
+#
+# Last (link gone): a0 is deleted under a running A; within 2 s status must
+# show no program attached, with a reason (inactive_reason), and A must keep
+# answering.
 #
 # Usage: run-netns-xdp-switch.sh <path-to-yipd-binary>
 set -euo pipefail
@@ -31,7 +47,8 @@ set -euo pipefail
 YIPD="${1:?usage: run-netns-xdp-switch.sh <path-to-yipd>}"
 YIPD="$(readlink -f "$YIPD")"
 SHARD_COUNTS="${SHARD_COUNTS:-1 2}"
-IPERF_SECS="${IPERF_SECS:-14}"
+IPERF_SECS="${IPERF_SECS:-18}"
+LINK_DOWN_CPU_PCT="${LINK_DOWN_CPU_PCT:-20}"
 
 if [ "$(id -u)" -ne 0 ]; then
     echo "SKIP run-netns-xdp-switch: needs root"
@@ -161,6 +178,9 @@ check_mode() {
         fail "$tag: status says ${got:-?} prog id ${id:-?}; ip link shows ${lm:-nothing} id ${lid:-?} (want $want / $link_mode)"
         link_raw
     fi
+    local why
+    why="$(status inactive_reason)"
+    [ -z "$why" ] || fail "$tag: attached, yet status gives a reason for nothing attached: $why"
     if command -v bpftool >/dev/null 2>&1 && [ -n "$id" ]; then
         if ip netns exec $NS_A bpftool net show dev a0 2>/dev/null | grep -q "id $id"; then
             echo "[PASS] $tag: bpftool shows prog id $id on a0"
@@ -198,6 +218,39 @@ start_daemons() {
         fi
     done
     return $((1 - ok))
+}
+
+# sample_free <n>: n samples of A's free UMEM chunks, 0.3 s apart, into
+# FREE_MIN, FREE_MAX and FREE_N. An unknown count (`null`: a shard's
+# sockets have not reported yet) is not a sample.
+FREE_MIN="" FREE_MAX="" FREE_N=0
+sample_free() {
+    local f
+    for _ in $(seq 1 "$1"); do
+        sleep 0.3
+        f="$(status umem_free_chunks)"
+        [ -n "$f" ] || continue
+        FREE_N=$((FREE_N + 1))
+        if [ -z "$FREE_MIN" ] || [ "$f" -lt "$FREE_MIN" ]; then FREE_MIN="$f"; fi
+        if [ -z "$FREE_MAX" ] || [ "$f" -gt "$FREE_MAX" ]; then FREE_MAX="$f"; fi
+    done
+}
+
+# rings_move <tag>: while traffic runs, A's AF_XDP rx and tx counts both
+# rise within 1.5 s (status refreshes them once a second).
+rings_move() {
+    local rx0 tx0 rx1 tx1
+    rx0="$(status rx_packets)"
+    tx0="$(status tx_packets)"
+    sleep 1.5
+    rx1="$(status rx_packets)"
+    tx1="$(status tx_packets)"
+    if [ -n "$rx0" ] && [ -n "$rx1" ] && [ -n "$tx0" ] && [ -n "$tx1" ] \
+        && [ "$rx1" -gt "$rx0" ] && [ "$tx1" -gt "$tx0" ]; then
+        echo "[PASS] $1: the AF_XDP rings carry traffic (rx +$((rx1 - rx0)), tx +$((tx1 - tx0)))"
+    else
+        fail "$1: the AF_XDP rings do not carry traffic (rx ${rx0:-?} -> ${rx1:-?}, tx ${tx0:-?} -> ${tx1:-?})"
+    fi
 }
 
 # ping_report <file> <tag>: the longest gap between replies and the losses
@@ -246,14 +299,9 @@ run_switch_case() {
     PID_P=$!
 
     # Free chunks under load: sampled while iperf3 runs.
-    local min="" max="" f
-    for _ in $(seq 1 8); do
-        sleep 0.3
-        f="$(status umem_free_chunks)"
-        [ -n "$f" ] || continue
-        if [ -z "$min" ] || [ "$f" -lt "$min" ]; then min="$f"; fi
-        if [ -z "$max" ] || [ "$f" -gt "$max" ]; then max="$f"; fi
-    done
+    FREE_MIN="" FREE_MAX="" FREE_N=0
+    sample_free 8
+    rings_move "$tag generic"
 
     local r id1 id2
     sleep 1
@@ -265,16 +313,9 @@ run_switch_case() {
     fi
     check_mode "$tag native" native xdp
     id1="$LAST_ID"
+    rings_move "$tag native"
+    sample_free 6
 
-    for _ in $(seq 1 6); do
-        sleep 0.3
-        f="$(status umem_free_chunks)"
-        [ -n "$f" ] || continue
-        if [ -z "$min" ] || [ "$f" -lt "$min" ]; then min="$f"; fi
-        if [ -z "$max" ] || [ "$f" -gt "$max" ]; then max="$f"; fi
-    done
-
-    sleep 1
     r="$(xdp_set generic)"
     if grep -q '"ok": *true' <<<"$r"; then
         echo "[PASS] $tag: xdp set generic: $(grep -o '"message": *"[^"]*"' <<<"$r")"
@@ -283,6 +324,7 @@ run_switch_case() {
     fi
     check_mode "$tag generic again" generic xdpgeneric
     id2="$LAST_ID"
+    rings_move "$tag generic again"
     if [ -n "$id0" ] && [ "$id0" != "$id1" ] && [ "$id1" != "$id2" ]; then
         echo "[PASS] $tag: each switch attached a new program ($id0 -> $id1 -> $id2)"
     else
@@ -318,30 +360,64 @@ run_switch_case() {
         fail "$tag: the tunnel paused for $gap ms"
     fi
 
-    echo "      $tag: free UMEM chunks under load: min $min max $max of $total"
-    if [ -n "$min" ] && [ -n "$total" ] && [ "$min" -lt "$total" ] && [ "$max" -le "$total" ]; then
-        echo "[PASS] $tag: free chunks move under load and stay within the UMEM"
+    local min="$FREE_MIN" max="$FREE_MAX"
+    echo "      $tag: free UMEM chunks under load: $FREE_N samples, min ${min:-?} max ${max:-?} of $total"
+    if [ "$FREE_N" -ge 8 ] && [ -n "$total" ] && [ "$min" -gt 0 ] && [ "$min" -lt "$total" ] \
+        && [ "$max" -le "$total" ]; then
+        echo "[PASS] $tag: free chunks move under load, stay above 0 and within the UMEM"
     else
-        fail "$tag: free chunks did not move under load (min ${min:-?} max ${max:-?} of ${total:-?})"
+        fail "$tag: free chunks: $FREE_N samples, min ${min:-?} max ${max:-?} of ${total:-?} (want 8 or more, 0 < min < total, max <= total)"
+    fi
+
+    # Two `xdp set` at once: both are answered, one after the other, and
+    # status and the link agree on the one served last.
+    xdp_set native >"$TMP/set1.json" &
+    local p1=$!
+    xdp_set generic >"$TMP/set2.json" &
+    local p2=$!
+    wait "$p1" "$p2" || true
+    if grep -q '"ok": *true' "$TMP/set1.json" && grep -q '"ok": *true' "$TMP/set2.json"; then
+        echo "[PASS] $tag: two xdp set at once were both answered"
+    else
+        fail "$tag: two xdp set at once: $(cat "$TMP/set1.json") / $(cat "$TMP/set2.json")"
+    fi
+    local last
+    last="$(status mode)"
+    case "$last" in
+        native) check_mode "$tag after two sets at once" native xdp ;;
+        generic) check_mode "$tag after two sets at once" generic xdpgeneric ;;
+        *) fail "$tag: after two sets at once status mode is ${last:-?}" ;;
+    esac
+    if ip netns exec $NS_A ping -c 3 -i 0.2 -W 1 10.52.0.2 >/dev/null 2>&1; then
+        echo "[PASS] $tag: the tunnel carries pings after two sets at once"
+    else
+        fail "$tag: the tunnel stopped after two sets at once"
     fi
 
     if [ "$FAILED" -ne 0 ]; then
         echo "--- yipd-a log"; cat "$TMP/a.log"
         echo "--- yipd-b log"; cat "$TMP/b.log"
     fi
-    # SIGTERM must stop yipd-a through its handler, which the switch keeps
-    # installed, so it detaches the program itself. A yipd the signal
-    # killed exits 128+15, and a BPF-link attachment would vanish with it
-    # anyway, so the check below alone would not tell.
+    # SIGTERM during an `xdp set` must stop yipd-a through its handler, so
+    # it detaches whatever program it has. A yipd the signal killed exits
+    # 128+15, and a BPF-link attachment would vanish with it anyway, so the
+    # no-program check below alone would not tell.
+    local to=native
+    [ "$last" = native ] && to=generic
+    xdp_set "$to" >"$TMP/set-term.json" &
+    local ps=$!
+    sleep 0.02
     kill -TERM "$PID_A"
     local st=0
     wait "$PID_A" || st=$?
     PID_A=""
+    wait "$ps" || true
     if [ "$st" -lt 128 ]; then
-        echo "[PASS] $tag: yipd-a stopped on SIGTERM through its handler (exit $st)"
+        echo "[PASS] $tag: SIGTERM during xdp set $to stopped yipd-a through its handler (exit $st)"
     else
-        fail "$tag: SIGTERM killed yipd-a (exit $st): no SIGTERM handler was installed"
+        fail "$tag: SIGTERM during xdp set $to killed yipd-a (exit $st): no handler installed"
     fi
+    echo "      $tag: xdp set $to cut short by SIGTERM answered: $(tr -d '\n' <"$TMP/set-term.json" | head -c 300)"
     stop_daemons
     if [ -n "$(link_xdp)" ]; then
         fail "$tag: an XDP program is still attached to a0 after SIGTERM"
@@ -399,10 +475,135 @@ run_rollback_case() {
     del_ns
 }
 
+# cpu_ticks <pid>: user + system CPU time of the process, all threads, in
+# clock ticks.
+cpu_ticks() {
+    awk '{ sub(/^.*\) /, ""); print $12 + $13 }' "/proc/$1/stat"
+}
+
+# link_down_once <tag> <netns> <ifname>: with pings going into the tunnel,
+# set <ifname> down for 5 s, measure A's CPU meanwhile, set it up again and
+# require the tunnel and the AF_XDP TX ring to carry traffic again.
+link_down_once() {
+    local tag="$1" ns="$2" dev="$3" hz t0 t1 c0 c1 pct ok=0 tx0 tx1
+    hz="$(getconf CLK_TCK)"
+    ip netns exec $NS_A ping -i 0.05 -W 1 10.52.0.2 >/dev/null 2>&1 &
+    PID_P=$!
+    sleep 0.5
+    ip -n "$ns" link set "$dev" down
+    sleep 0.5
+    c0="$(cpu_ticks "$PID_A")"
+    t0="$(date +%s.%N)"
+    sleep 5
+    c1="$(cpu_ticks "$PID_A")"
+    t1="$(date +%s.%N)"
+    pct="$(python3 -c 'import sys; c0,c1,hz,t0,t1=map(float,sys.argv[1:]); print(int(round((c1-c0)/hz/(t1-t0)*100)))' \
+        "$c0" "$c1" "$hz" "$t0" "$t1")"
+    if [ "$pct" -lt "$LINK_DOWN_CPU_PCT" ]; then
+        echo "[PASS] $tag: A used ${pct}% of one core while $dev was down"
+    else
+        fail "$tag: A used ${pct}% of one core while $dev was down (limit ${LINK_DOWN_CPU_PCT}%)"
+    fi
+    ip -n "$ns" link set "$dev" up
+    kill "$PID_P" 2>/dev/null || true
+    wait "$PID_P" 2>/dev/null || true
+    PID_P=""
+    for _ in $(seq 1 10); do
+        if ip netns exec $NS_A ping -c 1 -W 1 10.52.0.2 >/dev/null 2>&1; then
+            ok=1
+            break
+        fi
+    done
+    if [ "$ok" -eq 1 ]; then
+        echo "[PASS] $tag: pings cross the tunnel again once $dev is up"
+    else
+        fail "$tag: no ping across the tunnel within 10 s of $dev coming back"
+    fi
+    tx0="$(status tx_packets)"
+    ip netns exec $NS_A ping -f -c 200 -W 1 10.52.0.2 >/dev/null 2>&1 || true
+    sleep 1.5
+    tx1="$(status tx_packets)"
+    if [ -n "$tx0" ] && [ -n "$tx1" ] && [ "$tx1" -gt "$tx0" ]; then
+        echo "[PASS] $tag: the AF_XDP TX ring sends again (tx +$((tx1 - tx0)))"
+    else
+        fail "$tag: the AF_XDP TX ring does not send after $dev came back (tx ${tx0:-?} -> ${tx1:-?})"
+    fi
+}
+
+# The link under a running yipd goes down and comes back, in <mode>.
+run_link_down_case() {
+    local mode="$1" tag="link down ($1)" r
+    echo "--- $tag"
+    setup 1 1 1
+    if ! start_daemons 1; then
+        fail "$tag: no ping across the tunnel within 15 s"
+        cat "$TMP/a.log" "$TMP/b.log"
+        stop_daemons
+        del_ns
+        return
+    fi
+    if [ "$mode" = native ]; then
+        r="$(xdp_set native)"
+        grep -q '"ok": *true' <<<"$r" || fail "$tag: xdp set native failed: $r"
+        check_mode "$tag start" native xdp
+    else
+        check_mode "$tag start" generic xdpgeneric
+    fi
+    link_down_once "$tag, a0 down" $NS_A a0
+    link_down_once "$tag, carrier off (b0 down)" $NS_B b0
+    if [ "$FAILED" -ne 0 ]; then
+        echo "--- yipd-a log"; cat "$TMP/a.log"
+    fi
+    stop_daemons
+    del_ns
+}
+
+# The interface goes away under a running yipd: status must stop showing
+# the program within 2 s (it checks once a second), and yipd must keep
+# answering.
+run_link_gone_case() {
+    local tag="link gone"
+    echo "--- $tag"
+    setup 1 1 1
+    if ! start_daemons 1; then
+        fail "$tag: no ping across the tunnel within 15 s"
+        cat "$TMP/a.log" "$TMP/b.log"
+        stop_daemons
+        del_ns
+        return
+    fi
+    check_mode "$tag start" generic xdpgeneric
+    ip -n $NS_A link del a0
+    sleep 2.5
+    local am pid
+    am="$(status attached_mode)"
+    pid="$(status prog_id)"
+    if [ "$am" = none ] && [ -z "$pid" ]; then
+        echo "[PASS] $tag: status shows no program once a0 is gone"
+    else
+        fail "$tag: a0 is gone but status shows attached_mode ${am:-?} prog id ${pid:-none}"
+    fi
+    local why
+    why="$(status inactive_reason)"
+    if [ -n "$why" ]; then
+        echo "[PASS] $tag: status says why: $why"
+    else
+        fail "$tag: status shows nothing attached without a reason (inactive_reason)"
+    fi
+    if [ "$FAILED" -ne 0 ]; then
+        echo "--- yipd-a log"; cat "$TMP/a.log"
+    fi
+    stop_daemons
+    del_ns
+}
+
 for s in $SHARD_COUNTS; do
     run_switch_case "$s"
 done
 run_rollback_case
+run_link_down_case generic
+run_link_down_case native
+run_link_gone_case
 
 if [ "$FAILED" -ne 0 ]; then
     echo "RESULT: FAIL"

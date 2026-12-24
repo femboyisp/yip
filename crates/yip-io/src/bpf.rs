@@ -268,6 +268,13 @@ pub union BpfAttr {
     pub pad: [u8; 152],
 }
 
+/// Whether a netlink detach (`XDP_FLAGS_REPLACE` naming our program)
+/// failed because our program is not attached any more: `ENODEV`, the
+/// interface is gone; `EEXIST`, another program (or none) is attached.
+fn detach_found_it_gone(e: &io::Error) -> bool {
+    matches!(e.raw_os_error(), Some(libc::ENODEV | libc::EEXIST))
+}
+
 /// A program id read by [`bpf_prog_id`], if it names a program: the
 /// kernel never hands out id 0.
 fn known_prog_id(read: io::Result<u32>) -> Option<u32> {
@@ -289,10 +296,13 @@ pub fn bpf_prog_id(prog_fd: RawFd) -> io::Result<u32> {
     };
     // SAFETY: `attr` is a zeroed `bpf_attr` with the `info` member set; it
     // points at `info`, a live buffer of `info_len` bytes the kernel writes.
+    // The kernel also writes `info_len` back into `attr` (the length it
+    // filled), so it gets a mutable pointer to the live, exclusively
+    // borrowed `attr`.
     let rc = unsafe {
         sys_bpf(
             BPF_OBJ_GET_INFO_BY_FD,
-            std::ptr::addr_of!(attr).cast::<libc::c_void>(),
+            std::ptr::addr_of_mut!(attr).cast::<libc::c_void>(),
             std::mem::size_of::<BpfAttr>(),
         )
     };
@@ -478,6 +488,12 @@ pub struct XdpFilterSpec {
     /// first buffer; a frame whose first buffer is shorter than its headers
     /// is passed to the kernel.
     pub frags: bool,
+    /// The sockets were bound without `XDP_USE_SG`: the multi-buffer-aware
+    /// program also passes a frame whose whole length is longer than its
+    /// first buffer (a fragmented buffer), as such a socket takes none and
+    /// kernels up to 6.5 refuse to redirect one to it at all. No effect on
+    /// the single-buffer program, which sees only linear frames.
+    pub linear_only: bool,
 }
 
 impl XdpFilterSpec {
@@ -554,6 +570,13 @@ pub fn bpf_prog_assemble_xdp_filtered(spec: &XdpFilterSpec) -> Vec<BpfInsn> {
     }
     op(&mut code, BpfInsn::ldx_mem_w(R7, R6, 0));
     op(&mut code, BpfInsn::ldx_mem_w(R8, R6, 4));
+    if spec.frags && spec.linear_only {
+        // r0 (the whole length, at most `max_frame` here) beyond the first
+        // buffer: fragmented, so it goes to the kernel stack.
+        op(&mut code, BpfInsn::mov64_reg(R4, R7));
+        op(&mut code, BpfInsn::add64_reg(R4, R0));
+        jmp(&mut code, BpfInsn::jgt_reg(R4, R8, 0), PASS);
+    }
     if !spec.frags {
         op(&mut code, BpfInsn::mov64_reg(R4, R7));
         op(&mut code, BpfInsn::add64_imm(R4, max_frame));
@@ -1116,17 +1139,9 @@ where
     } else {
         match attach(ifindex, prog_fd, XDP_FLAGS_DRV_MODE) {
             Ok(link_fd) => Ok(link_fd),
-            Err(e) => {
-                let is_unsupported = matches!(
-                    e.raw_os_error(),
-                    Some(libc::EOPNOTSUPP | libc::EINVAL | libc::ENOSYS | 524 /* ENOTSUPP */)
-                );
-                if is_unsupported {
-                    attach(ifindex, prog_fd, XDP_FLAGS_SKB_MODE)
-                } else {
-                    Err(e)
-                }
-            }
+            // The same errors as the data path's attach (ERANGE included).
+            Err(e) if is_mode_unsupported(&e) => attach(ifindex, prog_fd, XDP_FLAGS_SKB_MODE),
+            Err(e) => Err(e),
         }
     }
 }
@@ -1220,9 +1235,10 @@ enum AttachErr {
 /// the single-buffer one: generic XDP attaches at any MTU (it linearises),
 /// and a frags-aware program makes it copy each frame that lacks headroom
 /// into page-pool pages instead of growing its head, which is expected to
-/// cost more (not measured yet with raw files kept; #545). A program whose
-/// attach failed is closed before the next is loaded. When auto mode falls
-/// back to generic, the native refusal is kept for the startup line.
+/// cost more (not measured: an earlier veth run's raw data was not kept;
+/// #545). A program whose attach failed is closed before the next is
+/// loaded. When auto mode falls back to generic, the native refusal is
+/// kept for the startup line.
 fn attach_for_mode(
     ifindex: u32,
     flags: u32,
@@ -1502,16 +1518,37 @@ impl XdpRedirectFilter {
         known_prog_id(bpf_prog_id(self.prog_fd))
     }
 
-    /// Detach the program and close the descriptors now, reporting a
-    /// netlink detach that failed (the program may then still be attached:
-    /// a caller about to close the sockets it redirects to must not, #564).
-    /// A `BPF_LINK_CREATE` link detaches when its fd closes, which cannot
-    /// fail.
-    pub fn detach(mut self) -> io::Result<()> {
-        match self.release(netlink_detach_xdp) {
-            None => Ok(()),
-            Some((_, e)) => Err(e),
+    /// Detach the program and close the descriptors now (#564). A
+    /// `BPF_LINK_CREATE` link detaches when its fd closes, which cannot
+    /// fail. A netlink detach that fails leaves the filter as it was,
+    /// still attached and holding its descriptors, so the caller can keep
+    /// using it; one that finds the program gone already (the interface
+    /// was removed, or another program replaced it) counts as done.
+    /// Netlink detach needs `XDP_FLAGS_REPLACE` (Linux 5.7); older kernels
+    /// refuse it with `EINVAL`.
+    pub fn detach(&mut self) -> io::Result<()> {
+        self.detach_with(netlink_detach_xdp)
+    }
+
+    /// [`Self::detach`] with the netlink detach (`netlink_detach_xdp`)
+    /// passed in.
+    fn detach_with(
+        &mut self,
+        detach: impl FnOnce(u32, RawFd, u32) -> io::Result<()>,
+    ) -> io::Result<()> {
+        if let XdpAttachment::Netlink { ifindex, flags } = self.attachment {
+            if self.prog_fd >= 0 {
+                if let Err(e) = detach(ifindex, self.prog_fd, flags) {
+                    if !detach_found_it_gone(&e) {
+                        return Err(e);
+                    }
+                }
+            }
+            self.attachment = XdpAttachment::None;
         }
+        // Closes a link (detaching it) and the descriptors.
+        let _ = self.release(|_, _, _| Ok(()));
+        Ok(())
     }
 
     /// Consumes the filter container, returning raw file descriptors `(map_fd, prog_fd)`
@@ -1783,6 +1820,7 @@ mod tests {
             local_v6_fd: None,
             max_frame: 1500,
             frags: false,
+            linear_only: false,
         };
         assert!(bpf_prog_load_xdp_filtered(&spec).is_err());
     }
@@ -1804,6 +1842,7 @@ mod tests {
             local_v6_fd: Some(6),
             max_frame: 1500,
             frags,
+            linear_only: false,
         };
         for (asked, mode, want) in [
             (true, true, true),
@@ -1822,6 +1861,33 @@ mod tests {
                 }
             );
         }
+    }
+
+    #[test]
+    fn the_public_fallback_attach_takes_the_same_errors_as_the_data_path() {
+        for errno in [
+            libc::EOPNOTSUPP,
+            libc::EINVAL,
+            libc::ENOSYS,
+            libc::ERANGE,
+            524,
+        ] {
+            let mut modes = Vec::new();
+            let r = attach_xdp_with_fallback_impl(7, 3, 0, |_, _, m| {
+                modes.push(m);
+                if m == XDP_FLAGS_DRV_MODE {
+                    Err(io::Error::from_raw_os_error(errno))
+                } else {
+                    Ok(11)
+                }
+            });
+            assert_eq!(r.unwrap(), 11, "errno {errno}");
+            assert_eq!(modes, vec![XDP_FLAGS_DRV_MODE, XDP_FLAGS_SKB_MODE]);
+        }
+        let r = attach_xdp_with_fallback_impl(7, 3, 0, |_, _, _| {
+            Err(io::Error::from_raw_os_error(libc::EPERM))
+        });
+        assert_eq!(r.unwrap_err().raw_os_error(), Some(libc::EPERM));
     }
 
     #[test]
@@ -2017,6 +2083,7 @@ mod tests {
             local_v6_fd: None,
             max_frame: 1500,
             frags,
+            linear_only: false,
         };
         let helper = |i: &[BpfInsn]| i.iter().any(|x| x.code == 0x85 && x.imm == 188);
         // Taken with the flag: one load, the frags program.
@@ -2299,6 +2366,7 @@ mod tests {
             local_v6_fd: Some(6),
             max_frame: 7,
             frags: false,
+            linear_only: false,
         };
         assert_eq!(
             spec.with_xsk_map(10),
@@ -2392,6 +2460,64 @@ mod tests {
         assert!(peer_closed(link_kept), "link fd closed");
         assert!(peer_closed(map_kept), "map fd closed");
         assert!(peer_closed(prog_kept), "program fd closed");
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore = "socketpair")]
+    fn a_failed_detach_keeps_the_filter_attached() {
+        let attachment = XdpAttachment::Netlink {
+            ifindex: 9,
+            flags: XDP_FLAGS_SKB_MODE,
+        };
+        let (map, map_kept) = sock_pair();
+        let (prog, prog_kept) = sock_pair();
+        let mut f = filter(map, prog, attachment);
+        let e = f
+            .detach_with(|_, _, _| Err(io::Error::from_raw_os_error(libc::EBUSY)))
+            .unwrap_err();
+        assert_eq!(e.raw_os_error(), Some(libc::EBUSY));
+        assert_eq!(f.attachment(), attachment);
+        assert_eq!((f.map_fd(), f.prog_fd()), (map, prog));
+        assert!(!peer_closed(map_kept) && !peer_closed(prog_kept));
+
+        // Pre-5.7 kernels refuse XDP_FLAGS_REPLACE: kept as well.
+        assert!(f
+            .detach_with(|_, _, _| Err(io::Error::from_raw_os_error(libc::EINVAL)))
+            .is_err());
+        assert_eq!(f.attachment(), attachment);
+        // A later detach that works finishes the job (and keeps Drop from
+        // running the real netlink detach on the made-up ifindex).
+        f.detach_with(|_, _, _| Ok(())).unwrap();
+        assert_eq!(f.attachment(), XdpAttachment::None);
+        assert_eq!((f.map_fd(), f.prog_fd()), (-1, -1));
+
+        // Our program is gone already (interface removed, or replaced):
+        // done, and the descriptors are closed.
+        for gone in [libc::ENODEV, libc::EEXIST] {
+            let (map, map_kept) = sock_pair();
+            let (prog, prog_kept) = sock_pair();
+            let mut f = filter(map, prog, attachment);
+            f.detach_with(|i, p, fl| {
+                assert_eq!((i, p, fl), (9, prog, XDP_FLAGS_SKB_MODE));
+                Err(io::Error::from_raw_os_error(gone))
+            })
+            .unwrap();
+            assert_eq!(f.attachment(), XdpAttachment::None, "errno {gone}");
+            assert_eq!((f.map_fd(), f.prog_fd()), (-1, -1));
+            assert!(peer_closed(map_kept) && peer_closed(prog_kept));
+        }
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore = "socketpair")]
+    fn detaching_a_link_closes_it() {
+        let (link, link_kept) = sock_pair();
+        let (map, _mk) = sock_pair();
+        let (prog, _pk) = sock_pair();
+        let mut f = filter(map, prog, XdpAttachment::Link(link));
+        f.detach().unwrap();
+        assert_eq!(f.attachment(), XdpAttachment::None);
+        assert!(peer_closed(link_kept), "link fd closed");
     }
 
     #[test]

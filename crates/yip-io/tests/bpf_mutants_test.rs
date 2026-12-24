@@ -362,6 +362,7 @@ fn spec(v4: bool, v6: bool) -> XdpFilterSpec {
         local_v6_fd: v6.then_some(V6_MAP),
         max_frame: MAX_FRAME,
         frags: false,
+        linear_only: false,
     }
 }
 
@@ -690,6 +691,53 @@ fn frags_program_bounds_the_whole_frame_not_its_first_buffer() {
     // The frags program calls the helper first, on the context.
     assert_eq!(frags[1], BpfInsn::call_helper(188));
     assert!(!single.iter().any(|i| i.code == 0x85 && i.imm == 188));
+}
+
+#[test]
+fn a_frags_program_for_single_buffer_sockets_passes_fragmented_frames() {
+    use Verdict::{Pass, Redirect};
+    let linear = bpf_prog_assemble_xdp_filtered(&XdpFilterSpec {
+        frags: true,
+        linear_only: true,
+        ..spec(true, true)
+    });
+    let sg = bpf_prog_assemble_xdp_filtered(&XdpFilterSpec {
+        frags: true,
+        ..spec(true, true)
+    });
+    let f4 = V4 {
+        payload: 100,
+        ..V4::default()
+    }
+    .frame();
+    let f6 = V6::default().frame();
+    for (what, f) in [("v4", &f4), ("v6", &f6)] {
+        // All in one buffer: taken by both.
+        assert_eq!(run_mb(&linear, f, f.len()), Redirect, "{what} linear");
+        assert_eq!(run_mb(&sg, f, f.len()), Redirect, "{what} linear, sg");
+        // One byte in a fragment, well under max_frame: passed for single-
+        // buffer sockets, taken for multi-buffer ones.
+        assert_eq!(run_mb(&linear, f, f.len() + 1), Pass, "{what} fragmented");
+        assert_eq!(
+            run_mb(&sg, f, f.len() + 1),
+            Redirect,
+            "{what} fragmented, sg"
+        );
+        // Over max_frame: passed by both, as before.
+        assert_eq!(
+            run_mb(&linear, f, MAX_FRAME as usize + 1),
+            Pass,
+            "{what} long"
+        );
+    }
+    // The single-buffer program ignores the flag.
+    assert_eq!(
+        bpf_prog_assemble_xdp_filtered(&XdpFilterSpec {
+            linear_only: true,
+            ..spec(true, true)
+        }),
+        bpf_prog_assemble_xdp_filtered(&spec(true, true))
+    );
 }
 
 #[test]

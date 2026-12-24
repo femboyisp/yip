@@ -504,7 +504,9 @@ jobs:
         # native -> generic while iperf3 runs through the tunnel; the session
         # survives, status matches `ip link`, free UMEM chunks move under
         # load, offload is refused, and native on a veth that refuses it
-        # rolls back to generic. Prints the pause a switch causes.
+        # rolls back to generic. Prints the pause a switch causes. Then a0
+        # (and its carrier) go down for 5 s under pings, generic and native:
+        # A must stay under 20% of a core and carry traffic again after.
         run: |
           sudo bash bin/yipd/tests/run-netns-xdp-switch.sh "$(pwd)/target/release/yipd" | tee /tmp/xdp-switch.log
           if grep -q "^SKIP run-netns-xdp-switch" /tmp/xdp-switch.log; then
@@ -700,6 +702,22 @@ jobs:
           fi
           if grep -q "\[FAIL\]" /tmp/mtu-blackhole-uring.log; then
             echo "::error::MTU black-hole money test (uring) failed"
+            exit 1
+          fi
+
+      - name: Run the send-error test under sudo (poll, pipeline, 2 shards, uring)
+        # run-netns-send-errors.sh: a node loses its route, then its address,
+        # with traffic running. It must keep running, and the tunnel must work
+        # again once the network is back.
+        run: |
+          sudo bash bin/yipd/tests/run-netns-send-errors.sh \
+            "$(pwd)/target/release/yipd" | tee /tmp/send-errors.log
+          if grep -q "^SKIP run-netns-send-errors" /tmp/send-errors.log; then
+            echo "::error::send-error test skipped — expected root + its tools in this job"
+            exit 1
+          fi
+          if ! grep -q "^\[PASS\] run-netns-send-errors" /tmp/send-errors.log; then
+            echo "::error::send-error test failed"
             exit 1
           fi
 

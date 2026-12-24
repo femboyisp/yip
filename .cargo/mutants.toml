@@ -401,20 +401,24 @@ exclude_re = [
     #     covered by bin/yipd/tests/run-netns-xdp-switch.sh (CI: the
     #     Integration workflow's netns-money-scripts job):
     #     - bpf_prog_id (BPF_OBJ_GET_INFO_BY_FD) and XdpRedirectFilter::prog_id:
-    #       check_mode compares the status prog id with `ip link` and bpftool
-    #       after every switch and requires a new id per switch. Their id-0
-    #       filter is known_prog_id, unit-tested.
-    #     - The coordinator's detach (`<impl SwitchOps for XdpCoordinator>`):
-    #       native cannot attach while the generic program stays, so the
-    #       generic -> native switch and its `ip link` check fail without it.
-    #     - XdpRedirectFilter::detach -> Ok(()): equivalent but for the error
-    #       report. It takes `self`, so the mutant drops the filter, whose
-    #       Drop detaches the same way (`release`).
+    #       check_mode compares the status prog id with `ip -j link` and
+    #       bpftool after every switch and requires a new id per switch.
+    #       Their id-0 filter is known_prog_id, unit-tested.
+    #     - XdpCoordinator::tick's arm with a live program (it asks the
+    #       kernel which programs the interface has): the "link gone" case
+    #       deletes the interface and requires status to show no program.
+    #       program_state and check_due are unit-tested.
     #     - XdpCoordinator::handle_term installs the SIGTERM/SIGINT handler:
     #       the script requires yipd-a to exit on SIGTERM with a status
     #       below 128 (killed by the signal it exits 143).
-    "crates/yip-io/src/bpf\\.rs:.*replace (bpf_prog_id -> io::Result<u32>|XdpRedirectFilter::prog_id -> Option<u32>|XdpRedirectFilter::detach -> io::Result<\\(\\)>) with ",
-    "bin/yipd/src/sharding\\.rs:.*replace (XdpCoordinator::handle_term|<impl .*SwitchOps for XdpCoordinator>::detach) with \\(\\)",
+    #     - <impl SwitchOps for XdpCoordinator>::stopping -> false: it reads
+    #       SHUTDOWN, a process-wide flag no unit test can set without
+    #       stopping the others; release() reports a stop on its own, and the
+    #       SIGTERM-during-a-switch case covers it.
+    "crates/yip-io/src/bpf\\.rs:.*replace (bpf_prog_id -> io::Result<u32>|XdpRedirectFilter::prog_id -> Option<u32>) with ",
+    "bin/yipd/src/sharding\\.rs:.*replace XdpCoordinator::handle_term with \\(\\)",
+    "bin/yipd/src/sharding\\.rs:.*delete match arm \\(Some\\(live\\), Some\\(ifname\\)\\) in XdpCoordinator::tick",
+    "bin/yipd/src/sharding\\.rs:.*replace <impl .*SwitchOps for XdpCoordinator>::stopping -> bool with false",
 ]
 
 skip_calls = ["reserve"]

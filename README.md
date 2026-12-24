@@ -224,16 +224,19 @@ sudo yipd cert renew
 Join any node with a single ticket (`yipd --control <url> --ticket <ticket>`). `yip-ctrl` manages overlay IPAM (IPv4 + IPv6), per-node peer visibility, and resumable revisioned NDJSON delta sync over HTTP/1.1, without ever holding the mesh root CA key (`yip-ca` still issues certificates when configured):
 
 ```bash
-# 1. On the controller host: a mesh, a ticket, and the server (behind a TLS proxy)
-yip-ctrl mesh create --db /var/lib/yip-ctrl/ctrl.db --name prod --ipv4-cidr 10.42.0.0/16
-yip-ctrl ticket create --db /var/lib/yip-ctrl/ctrl.db --mesh <mesh_id> --max-uses 10
-yip-ctrl serve --listen 127.0.0.1:8080 --db /var/lib/yip-ctrl/ctrl.db \
+# 1. On the controller host, as the yip-ctrl user that owns the database:
+#    a mesh, a ticket, and the server (behind a TLS proxy)
+sudo -u yip-ctrl yip-ctrl mesh create --db /var/lib/yip-ctrl/ctrl.db --name prod --ipv4-cidr 10.42.0.0/16
+sudo -u yip-ctrl yip-ctrl ticket create --db /var/lib/yip-ctrl/ctrl.db --mesh <mesh_id> --max-uses 10
+sudo -u yip-ctrl yip-ctrl serve --listen 127.0.0.1:8080 --db /var/lib/yip-ctrl/ctrl.db \
   --admin-token-file /etc/yip-ctrl/admin-token --trusted-proxy 127.0.0.1
 
 # 2. On each node: enrol once, then live-sync peers and routes
 sudo yipd --control https://ctrl.example.net --ticket yip-tkt-... --device yip0 --listen 0.0.0.0:443
 ```
 
+- **Service:** release tarballs and the `.deb`, `.rpm`, `.apk` and AUR packages ship `yip-ctrl` with a service file (`contrib/systemd/yip-ctrl.service`, plus OpenRC and runit). It runs the `serve` line above on `127.0.0.1:8080` as the unprivileged `yip-ctrl` user (created by the packages; `contrib/sysusers/yip-ctrl.conf`), which owns `/var/lib/yip-ctrl`. It will not start until `/etc/yip-ctrl/admin-token` holds a token of 16 characters or more, owned `root:yip-ctrl` with mode `0440`. Run the admin commands as that user (`sudo -u yip-ctrl`, as above) so the database files stay its own. Extra flags (`--trusted-proxy`, `--relay-signing-key`) go in `YIP_CTRL_ARGS` in `/etc/default/yip-ctrl`.
+- **Container:** `docker build --target yip-ctrl .` gives an image that runs as uid 10001 and listens on `0.0.0.0:8080` inside the container, with `/var/lib/yip-ctrl` as a volume and the admin token read from the secret `/run/secrets/yip-ctrl-admin-token` (read-only, mode `0400`, owned by uid 10001). `yip-ctrl` has no TLS of its own: publish that port only to a TLS-terminating reverse proxy or a private network (for example `-p 127.0.0.1:8080:8080`), never on a public address.
 - **TLS:** `yipd` speaks plain `http://` only to a loopback controller (or with `--control-insecure`). Put `yip-ctrl` behind Caddy, Nginx or Traefik for `https://`; pin a private CA with `--control-ca <pem>`. Pass `--trusted-proxy` so the controller sees each node's real address.
 - **State:** the identity, certificate and last known map are saved (`/etc/yip/<device>.ctrl` by default), so a restart re-uses the enrolment and comes up on the saved map even while `yip-ctrl` is down.
 - **Endpoints:** peers are told the address each node connects from, with its listen port; set `control_endpoint=ip:port` when that is wrong (port forwards, split horizon).
@@ -287,7 +290,7 @@ flowchart TD
 ```
 
 ### 3. Kernel-Bypass Performance
-- **AF_XDP (XSK), opt-in and experimental (#531)**: `driver=xdp` carries tunnel datagrams through AF_XDP rings, one socket per RX queue, with an XDP program that takes only datagrams for the listen address and port. In copy mode it is slower than the kernel socket; see [docs/02-configuration.md](docs/02-configuration.md#af_xdp-data-path-driverxdp).
+- **AF_XDP (XSK), opt-in and experimental (#531)**: `driver=xdp` carries tunnel datagrams through AF_XDP rings, one socket per RX queue, with an XDP program that takes only datagrams for the listen address and port. In copy mode it is expected to be slower than the kernel socket (the raw data from the run that showed it was not kept; to be re-measured on EC2); see [docs/02-configuration.md](docs/02-configuration.md#af_xdp-data-path-driverxdp).
 - **Asynchronous `io_uring`**: High-performance multishot ring polling drives high packet rates without thread contention or syscall overhead.
 - **Multi-Queue TUN Sharding & Parallel Crypto Worker Pool**: `IFF_MULTI_QUEUE` worker isolation maps packet flows to dedicated CPU cores, while an intra-flow parallel crypto worker pool (`OutboundCryptoPool` / `InboundCryptoPool`) distributes ChaCha20-Poly1305 AEAD sealing across SPSC worker rings, eliminating single-core crypto bottlenecks on single TCP streams while preserving in-order delivery and strictly bounding RSS below 50 MB.
 - **Vectorized Socket I/O**: Batched `recvmmsg` and `sendmmsg` (tunable 32/64/128-packet bursts) with `UDP_SEGMENT` Generic Segmentation Offload (GSO) optimize standard POSIX network paths.
@@ -337,13 +340,13 @@ Deterministic benchmarks measured across multi-region cloud WANs (AWS `us-east-1
 
 ### Universal Kernel Compatibility: You Do NOT Need AF_XDP
 
-A common misconception is that `yip` requires `AF_XDP` (kernel-bypass, root privileges, eBPF, and specialized NIC drivers) to achieve line-rate performance. **This is false.** Standard Linux sockets (`epoll` + GSO/GRO) are Tier 1 default and deliver **21.56 Gbps** unprivileged. `AF_XDP` is an optional, experimental Tier 3 data path (`driver=xdp`, #531), and in copy mode slower than the kernel socket:
+A common misconception is that `yip` requires `AF_XDP` (kernel-bypass, root privileges, eBPF, and specialized NIC drivers) to achieve line-rate performance. **This is false.** Standard Linux sockets (`epoll` + GSO/GRO) are Tier 1 default and deliver **21.56 Gbps** unprivileged. `AF_XDP` is an optional, experimental Tier 3 data path (`driver=xdp`, #531), and in copy mode expected to be slower than the kernel socket (the raw data from the run that showed it was not kept; to be re-measured on EC2):
 
 | Driver Tier | Technology | Kernel / Platform Support | Multi-Core Throughput | Privileges Required |
 | :--- | :--- | :--- | :---: | :--- |
 | **Tier 1 (Default)** | **Vectorized `epoll` + GSO/GRO** | Any Linux kernel 5.x+, any cloud VPS | **21.56 Gbps** | **Standard unprivileged** (no root eBPF, no custom NICs) |
 | **Tier 2** | **`io_uring` Multishot Rings** | Linux kernel 6.x+, standard systems | **22.10 Gbps** | Unprivileged modern Linux ring buffers |
-| **Tier 3 (Opt-in)** | **`AF_XDP`** (`driver=xdp`) | Linux 5.4+; zero-copy needs a driver with it (on EC2, Amazon's out-of-tree ENA driver) | Copy mode below the kernel socket; zero-copy needs a driver with it (figures pending the v0.3.0 re-run, [details](docs/02-configuration.md#af_xdp-data-path-driverxdp)) | Requires root / CAP_NET_ADMIN & eBPF |
+| **Tier 3 (Opt-in)** | **`AF_XDP`** (`driver=xdp`) | Linux 5.4+; zero-copy needs a driver with it (on EC2, Amazon's out-of-tree ENA driver) | Copy mode expected below the kernel socket (not measured with raw data kept); zero-copy needs a driver with it (figures pending the v0.3.0 re-run, [details](docs/02-configuration.md#af_xdp-data-path-driverxdp)) | Requires root / CAP_NET_ADMIN & eBPF |
 | **Tier 0** | **Cross-Platform Userspace** | macOS (`utun`), iOS, Android, Windows | Device bound | Unprivileged mobile and desktop runtimes |
 
 ### 10-Contender Comparative Benchmark Matrix (2 Gbps Dedicated Link Under Loss)

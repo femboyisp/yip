@@ -123,6 +123,7 @@ pub const COMMAND_NAMES: &[&str] = &[
     "create_ticket",
     "reload",
     "get_config",
+    "rename",
 ];
 
 /// Inbound control commands received over the UNIX socket.
@@ -263,6 +264,9 @@ pub enum ControlCmd {
     },
     #[serde(rename = "get_config")]
     GetConfig,
+    /// Rename this node's local device name (admin tier, #383).
+    #[serde(rename = "rename")]
+    Rename { name: String },
 }
 
 /// How much power a control command needs, lowest first. A peer granted a
@@ -322,7 +326,8 @@ impl ControlCmd {
             | Self::TriggerRekey { .. }
             | Self::SetXdpMode { .. }
             | Self::CreateTicket { .. }
-            | Self::Reload { .. } => ControlTier::Admin,
+            | Self::Reload { .. }
+            | Self::Rename { .. } => ControlTier::Admin,
         }
     }
 
@@ -385,11 +390,13 @@ pub struct XdpPathCounters {
     /// Of `tx_kernel_fallbacks`: the frame could not be built.
     pub tx_build_errors: u64,
     /// Of `tx_kernel_fallbacks`: the TX ring was stalled, after a hard kick
-    /// error (link down) or after 2 s with frames on it and no completion.
+    /// error (link down) or after the kernel held a frame 2 s without
+    /// completing it (and a kick to nudge it did not help).
     pub tx_stalled: u64,
     /// Failed send calls (TX kick or kernel socket), plus staged frames the
-    /// TX ring had no room for (dropped; never expected), plus each time the
-    /// TX ring was stalled for making no progress.
+    /// TX ring had no room for (dropped; never expected), plus the datagrams
+    /// the kernel held when the TX ring was stalled for making no progress
+    /// (once per stall).
     pub tx_errors: u64,
     /// Frames received over more than one descriptor (multi-buffer, #542).
     pub rx_multi_buffer: u64,
@@ -462,6 +469,15 @@ pub enum ControlResponse {
         /// `control_require_signed_map`. Absent otherwise.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         netmap_key: Option<String>,
+        /// Resolved local device name (#383).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        device_name: Option<String>,
+        /// Configured mesh network name (#383).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        network_name: Option<String>,
+        /// Configured DNS suffix (#383).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        dns_suffix: Option<String>,
     },
     ListPeers {
         ok: bool,
@@ -573,12 +589,22 @@ pub enum ControlResponse {
         attached_mode: String,
         zero_copy_supported: bool,
         prog_id: Option<u32>,
+        /// Why no XDP program is attached (`attached_mode` `none`): AF_XDP
+        /// setup failed at startup, or a runtime mode change left nothing
+        /// attached, or one is in progress (#564). `None` while attached,
+        /// and from older daemons.
+        #[serde(default)]
+        inactive_reason: Option<String>,
         queues_count: usize,
         hardware_offload_queues: Vec<u32>,
         umem_slabs: usize,
         umem_chunk_size: usize,
         umem_total_chunks: usize,
-        umem_free_chunks: usize,
+        /// Free UMEM chunks, or `None` (JSON `null`) when the daemon does
+        /// not measure them (#560), or not yet (#564: until every shard's
+        /// sockets have reported, within a second of opening).
+        #[serde(default)]
+        umem_free_chunks: Option<usize>,
         fill_ring_drops: u64,
         rx_ring_drops: u64,
         tx_ring_drops: u64,
@@ -1403,7 +1429,7 @@ mod tests {
             }
         }
         assert!(serde_json::from_str::<ControlCmd>(r#"{"cmd":"no_such"}"#).is_err());
-        assert_eq!(COMMAND_NAMES.len(), 28);
+        assert_eq!(COMMAND_NAMES.len(), 29);
         for cmd in [
             ControlCmd::Status,
             ControlCmd::ListPeers,
@@ -1457,6 +1483,7 @@ mod tests {
             r#"{"cmd":"set_xdp_mode","mode":"off"}"#,
             r#"{"cmd":"create_ticket"}"#,
             r#"{"cmd":"reload"}"#,
+            r#"{"cmd":"rename","name":"laptop"}"#,
         ] {
             assert_eq!(tier(json), ControlTier::Admin, "{json}");
         }

@@ -887,7 +887,7 @@ pub fn rx_queues_in_use(ifname: &str) -> io::Result<Option<u32>> {
     // SAFETY: `fd` is the socket just opened; `ifr` names the interface and
     // points `ifru_data` at `ch`, a live `ethtool_channels` the kernel fills
     // in. Both outlive the call.
-    let rc = cvt(unsafe { libc::ioctl(fd, libc::SIOCETHTOOL, &raw mut ifr) });
+    let rc = cvt(unsafe { libc::ioctl(fd, libc::SIOCETHTOOL as crate::IoctlReq, &raw mut ifr) });
     // SAFETY: `fd` was opened above and is closed once.
     unsafe {
         libc::close(fd);
@@ -985,6 +985,66 @@ pub fn driver_name(ifname: &str) -> io::Result<String> {
 fn channels_in_use(ch: &EthtoolChannels) -> Option<u32> {
     let n = ch.rx_count.saturating_add(ch.combined_count);
     (n > 0).then_some(n)
+}
+
+const IFLA_XDP: u16 = 43;
+const IFLA_XDP_PROG_ID: u16 = 4;
+const IFLA_XDP_SKB_PROG_ID: u16 = 6;
+const IFLA_XDP_DRV_PROG_ID: u16 = 7;
+const IFLA_XDP_HW_PROG_ID: u16 = 8;
+/// The flag bits of an attribute type (`NLA_F_NESTED`, `NLA_F_NET_BYTEORDER`).
+const NLA_TYPE_MASK: u16 = 0x3fff;
+
+/// The ids of the XDP programs attached to the link in a reply to
+/// [`build_link_request`] (#564): one per attach mode (several only when
+/// more than one mode is in use), none when no program is attached.
+/// `Ok(None)` while the reply has not come.
+pub fn parse_link_xdp_reply(buf: &[u8], seq: u32) -> io::Result<Option<Vec<u32>>> {
+    for m in messages(buf).filter(|m| m.seq == seq) {
+        if m.ty == libc::NLMSG_ERROR as u16 {
+            nl_error(m.payload)?;
+            continue;
+        }
+        if m.ty != libc::RTM_NEWLINK || m.payload.len() < IFINFOMSG_LEN {
+            continue;
+        }
+        let mut ids = Vec::new();
+        for (ty, data) in attrs(m.payload, IFINFOMSG_LEN) {
+            if ty & NLA_TYPE_MASK != IFLA_XDP {
+                continue;
+            }
+            for (t, d) in attrs(data, 0) {
+                let id_attr = matches!(
+                    t & NLA_TYPE_MASK,
+                    IFLA_XDP_PROG_ID
+                        | IFLA_XDP_SKB_PROG_ID
+                        | IFLA_XDP_DRV_PROG_ID
+                        | IFLA_XDP_HW_PROG_ID
+                );
+                if id_attr && d.len() == 4 {
+                    let id = ne32(d, 0);
+                    if id != 0 && !ids.contains(&id) {
+                        ids.push(id);
+                    }
+                }
+            }
+        }
+        return Ok(Some(ids));
+    }
+    Ok(None)
+}
+
+/// The ids of the XDP programs attached to `ifname` (see
+/// [`parse_link_xdp_reply`]). An interface that does not exist is
+/// `ENODEV`, whether the name or the index is not found.
+pub fn xdp_prog_ids(ifname: &str) -> io::Result<Vec<u32>> {
+    let idx = if_index(ifname).map_err(|_| io::Error::from_raw_os_error(libc::ENODEV))?;
+    let mut nl = RtNetlink::open()?;
+    let seq = nl.next_seq();
+    let req = build_link_request(seq, idx);
+    nl.exchange(&req, 8, "no RTM_NEWLINK reply", |b| {
+        parse_link_xdp_reply(b, seq)
+    })
 }
 
 /// [`Lookup::link_get`] for `ifname`, on a one-off socket.
@@ -1620,6 +1680,70 @@ mod tests {
         assert_eq!(addr_from(&v4[..4]), None);
         assert_eq!(addr_from(&v4[..IFADDRMSG_LEN]), None);
         assert_eq!(addr_from(&v4), Some(IpAddr::from([10, 0, 0, 1])));
+    }
+
+    #[test]
+    fn link_xdp_reply_lists_the_attached_programs() {
+        let link = |xdp: &[(u16, u32)]| {
+            let mut p = vec![0u8; IFINFOMSG_LEN];
+            push_attr(&mut p, IFLA_MTU, &1500u32.to_ne_bytes());
+            if !xdp.is_empty() {
+                let mut nest = Vec::new();
+                push_attr(&mut nest, 2, &[1u8]); // IFLA_XDP_ATTACHED
+                for &(t, id) in xdp {
+                    push_attr(&mut nest, t, &id.to_ne_bytes());
+                }
+                // The kernel may set NLA_F_NESTED.
+                push_attr(&mut p, IFLA_XDP | 0x8000, &nest);
+            }
+            nlmsg(libc::RTM_NEWLINK, 5, &p)
+        };
+        assert_eq!(parse_link_xdp_reply(&link(&[]), 5).unwrap(), Some(vec![]));
+        // One program: its id comes as IFLA_XDP_PROG_ID and as the
+        // mode's own attribute; listed once.
+        let one = link(&[(IFLA_XDP_PROG_ID, 135), (IFLA_XDP_SKB_PROG_ID, 135)]);
+        assert_eq!(parse_link_xdp_reply(&one, 5).unwrap(), Some(vec![135]));
+        // Several modes at once (no IFLA_XDP_PROG_ID), and a zero id.
+        let multi = link(&[
+            (IFLA_XDP_DRV_PROG_ID, 7),
+            (IFLA_XDP_HW_PROG_ID, 9),
+            (IFLA_XDP_PROG_ID, 0),
+        ]);
+        assert_eq!(parse_link_xdp_reply(&multi, 5).unwrap(), Some(vec![7, 9]));
+        // A short id attribute is not an id.
+        let mut p = vec![0u8; IFINFOMSG_LEN];
+        let mut nest = Vec::new();
+        push_attr(&mut nest, IFLA_XDP_PROG_ID, &[1, 0]);
+        push_attr(&mut p, IFLA_XDP, &nest);
+        let short = nlmsg(libc::RTM_NEWLINK, 5, &p);
+        assert_eq!(parse_link_xdp_reply(&short, 5).unwrap(), Some(vec![]));
+        // Not ours yet, or another message: no answer.
+        assert_eq!(parse_link_xdp_reply(&link(&[]), 6).unwrap(), None);
+        assert_eq!(
+            parse_link_xdp_reply(&nlmsg(libc::RTM_NEWROUTE, 5, &p), 5).unwrap(),
+            None
+        );
+        assert_eq!(
+            parse_link_xdp_reply(&nlmsg(libc::RTM_NEWLINK, 5, &p[..4]), 5).unwrap(),
+            None
+        );
+        // An ACK first is skipped; a netlink error is the answer.
+        let mut acked = nlmsg(libc::NLMSG_ERROR as u16, 5, &err_payload(0));
+        acked.extend(link(&[(IFLA_XDP_PROG_ID, 3)]));
+        assert_eq!(parse_link_xdp_reply(&acked, 5).unwrap(), Some(vec![3]));
+        let e = parse_link_xdp_reply(
+            &nlmsg(libc::NLMSG_ERROR as u16, 5, &err_payload(-libc::ENODEV)),
+            5,
+        )
+        .unwrap_err();
+        assert_eq!(e.raw_os_error(), Some(libc::ENODEV));
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore = "makes syscalls")]
+    fn xdp_prog_ids_of_a_missing_link_is_an_error() {
+        let e = xdp_prog_ids("yip-no-such0").unwrap_err();
+        assert_eq!(e.raw_os_error(), Some(libc::ENODEV));
     }
 
     #[test]

@@ -21,8 +21,10 @@ mod path;
 pub(crate) mod ring;
 
 pub use path::{
-    open_xdp_data_path, open_xdp_data_path_counting, socket_is_v6only, NextHopEvent, XdpCounters,
-    XdpDataPath, XdpMonitor, XdpPath, XskQueue, XskQueueConfig, XSK_FRAME_HEADROOM,
+    open_xdp_data_path, open_xdp_data_path_counting, socket_is_v6only, BusyRetry, NextHopEvent,
+    TxRingNote, TxStallCause, XdpCounters, XdpDataPath, XdpMonitor, XdpPath, XskQueue,
+    XskQueueConfig, FREE_UNPUBLISHED, PROGRAM_ATTACHED, PROGRAM_GONE, PROGRAM_UNKNOWN,
+    XSK_FRAME_HEADROOM,
 };
 
 use std::ffi::CString;
@@ -911,6 +913,107 @@ pub(crate) fn bind_attempts(try_zero_copy: bool, try_copy: bool, opts: BindOpts)
     v
 }
 
+/// An error with what was being done in front, its cause kept as the
+/// source so [`os_errno`] still finds the errno.
+#[derive(Debug)]
+struct Context {
+    what: String,
+    source: io::Error,
+}
+
+impl std::fmt::Display for Context {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}: {}", self.what, self.source)
+    }
+}
+
+impl std::error::Error for Context {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(&self.source)
+    }
+}
+
+/// `e` with `what` in front ("queue 3: ..."), of the same kind, its errno
+/// still reachable through [`os_errno`].
+pub fn with_context(what: impl Into<String>, e: io::Error) -> io::Error {
+    io::Error::new(
+        e.kind(),
+        Context {
+            what: what.into(),
+            source: e,
+        },
+    )
+}
+
+/// The OS errno of `e`, or of the error [`with_context`] wrapped in it.
+pub fn os_errno(e: &io::Error) -> Option<i32> {
+    e.raw_os_error().or_else(|| {
+        e.get_ref()
+            .and_then(|i| i.downcast_ref::<Context>())
+            .and_then(|c| os_errno(&c.source))
+    })
+}
+
+/// Whether `e` is `EBUSY`: an AF_XDP queue still held, as by a socket closed
+/// moments ago (the kernel frees its queue asynchronously), and not a
+/// refused mode.
+pub fn is_busy(e: &io::Error) -> bool {
+    os_errno(e) == Some(libc::EBUSY)
+}
+
+/// Call `f` until it returns anything but `EBUSY`, at most `tries` times
+/// (at least once), `pause` apart. Shared by every AF_XDP bind that can
+/// meet a queue still being freed: startup, and switching modes at run
+/// time.
+pub fn retry_busy<T>(
+    tries: u32,
+    pause: std::time::Duration,
+    mut f: impl FnMut() -> io::Result<T>,
+) -> io::Result<T> {
+    let mut left = tries.max(1);
+    loop {
+        match f() {
+            Err(e) if is_busy(&e) && left > 1 => {
+                left -= 1;
+                std::thread::sleep(pause);
+            }
+            r => return r,
+        }
+    }
+}
+
+/// How a run of bind attempts ended ([`try_binds`]).
+#[derive(Debug)]
+pub(crate) enum BindTry {
+    /// Bound with these flags.
+    Bound(u16),
+    /// `EBUSY`: the queue is still held (the kernel frees a closed socket's
+    /// queue asynchronously). Not a refusal of the mode, so no weaker
+    /// attempt follows; the caller retries the whole bind.
+    Busy(io::Error),
+    /// Every attempt was refused; the errors are in the notes.
+    Refused,
+}
+
+/// Try `attempts` in order with `bind` (an `Err` carries the attempt's OS
+/// error), noting refusals ([`note_bind_error`]) and stopping at the first
+/// success or at `EBUSY`.
+pub(crate) fn try_binds(
+    attempts: &[u16],
+    bind: &mut dyn FnMut(u16) -> io::Result<()>,
+    zero_copy: &mut Option<io::Error>,
+    copy: &mut Option<io::Error>,
+) -> BindTry {
+    for &flags in attempts {
+        match bind(flags) {
+            Ok(()) => return BindTry::Bound(flags),
+            Err(e) if e.raw_os_error() == Some(libc::EBUSY) => return BindTry::Busy(e),
+            Err(e) => note_bind_error(flags, e, zero_copy, copy),
+        }
+    }
+    BindTry::Refused
+}
+
 /// Linux internal errno for unsupported operation (`ENOTSUPP`).
 pub const ENOTSUPP: i32 = 524;
 
@@ -1512,8 +1615,12 @@ impl XskSocket {
         let mut zero_copy_err: Option<io::Error> = None;
         let mut copy_err: Option<io::Error> = None;
 
-        // 7. Bind: zero-copy, then copy, each with multi-buffer first.
-        for flags in bind_attempts(try_zero_copy, try_copy, opts) {
+        // 7. Bind: zero-copy, then copy, each with multi-buffer first. EBUSY
+        // (the queue not yet freed) is returned as is, with its errno, for
+        // the caller to retry: falling to a weaker attempt would silently
+        // lose zero-copy or multi-buffer on a queue that is only busy.
+        let attempts = bind_attempts(try_zero_copy, try_copy, opts);
+        let mut bind = |flags: u16| {
             sxdp.sxdp_flags = flags;
             // SAFETY: `fd` is an open AF_XDP socket. `sxdp` is a valid stack-local sockaddr_xdp.
             // Size passed matches `sizeof(sockaddr_xdp)`. A refused bind leaves the socket
@@ -1526,6 +1633,13 @@ impl XskSocket {
                 )
             };
             if bind_succeeded(rc) {
+                Ok(())
+            } else {
+                Err(io::Error::last_os_error())
+            }
+        };
+        match try_binds(&attempts, &mut bind, &mut zero_copy_err, &mut copy_err) {
+            BindTry::Bound(flags) => {
                 // `sg` follows this attempt's flags only. The kernel can be
                 // more permissive: `xp_assign_dev` sets the UMEM's SG flag
                 // before it refuses a multi-buffer zero-copy bind and never
@@ -1550,8 +1664,8 @@ impl XskSocket {
                     filter: None,
                 });
             }
-            let e = io::Error::last_os_error();
-            note_bind_error(flags, e, &mut zero_copy_err, &mut copy_err);
+            BindTry::Busy(e) => return Err(e),
+            BindTry::Refused => {}
         }
 
         if let Some(copy_err) = copy_err {
@@ -1846,6 +1960,112 @@ impl Drop for XskSocket {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn busy_binds_are_retried_a_bounded_number_of_times() {
+        let z = std::time::Duration::ZERO;
+        let e = |n| io::Error::from_raw_os_error(n);
+        let mut calls = 0;
+        let r: io::Result<()> = retry_busy(3, z, || {
+            calls += 1;
+            Err(e(libc::EBUSY))
+        });
+        assert!(is_busy(&r.unwrap_err()));
+        assert_eq!(calls, 3, "gives up after `tries`");
+        let mut calls = 0;
+        let r = retry_busy(5, z, || {
+            calls += 1;
+            if calls < 3 {
+                Err(e(libc::EBUSY))
+            } else {
+                Ok(calls)
+            }
+        });
+        assert_eq!(r.unwrap(), 3);
+        let mut calls = 0;
+        let r: io::Result<()> = retry_busy(5, z, || {
+            calls += 1;
+            Err(e(libc::EINVAL))
+        });
+        assert_eq!(r.unwrap_err().raw_os_error(), Some(libc::EINVAL));
+        assert_eq!(calls, 1, "anything but EBUSY is final");
+        let mut calls = 0;
+        let _ = retry_busy(0, z, || -> io::Result<()> {
+            calls += 1;
+            Err(e(libc::EBUSY))
+        });
+        assert_eq!(calls, 1, "at least once");
+        // The errno survives added context, twice over.
+        let w = with_context("queue 2", with_context("bind", e(libc::EBUSY)));
+        assert_eq!(w.to_string(), format!("queue 2: bind: {}", e(libc::EBUSY)));
+        assert_eq!(w.kind(), e(libc::EBUSY).kind());
+        assert!(is_busy(&w));
+        assert_eq!(os_errno(&io::Error::other("no errno")), None);
+        assert!(!is_busy(&with_context("q", e(libc::EINVAL))));
+    }
+
+    #[test]
+    fn a_busy_queue_stops_the_bind_attempts_instead_of_weakening_them() {
+        let e = |n| io::Error::from_raw_os_error(n);
+        let attempts = [1u16, 2, 3, 4];
+        // EBUSY on the first (strongest) attempt: no weaker one follows,
+        // nothing is noted as a refusal, and the errno is kept.
+        let mut tried = Vec::new();
+        let (mut z, mut k) = (None, None);
+        let r = try_binds(
+            &attempts,
+            &mut |f| {
+                tried.push(f);
+                Err(e(libc::EBUSY))
+            },
+            &mut z,
+            &mut k,
+        );
+        assert!(matches!(&r, BindTry::Busy(b) if b.raw_os_error() == Some(libc::EBUSY)));
+        assert_eq!(tried, vec![1]);
+        assert!(z.is_none() && k.is_none());
+        // A refusal falls through to the next attempt; EBUSY there stops.
+        let mut tried = Vec::new();
+        let r = try_binds(
+            &attempts,
+            &mut |f| {
+                tried.push(f);
+                Err(e(if f == 1 {
+                    libc::EOPNOTSUPP
+                } else {
+                    libc::EBUSY
+                }))
+            },
+            &mut z,
+            &mut k,
+        );
+        assert!(matches!(r, BindTry::Busy(_)));
+        assert_eq!(tried, vec![1, 2]);
+        // The first success wins; every refusal before it is tried.
+        let mut tried = Vec::new();
+        let r = try_binds(
+            &attempts,
+            &mut |f| {
+                tried.push(f);
+                if f == 3 {
+                    Ok(())
+                } else {
+                    Err(e(libc::EINVAL))
+                }
+            },
+            &mut z,
+            &mut k,
+        );
+        assert!(matches!(r, BindTry::Bound(3)));
+        assert_eq!(tried, vec![1, 2, 3]);
+        // All refused.
+        let r = try_binds(&attempts, &mut |_| Err(e(libc::EINVAL)), &mut z, &mut k);
+        assert!(matches!(r, BindTry::Refused));
+        assert!(matches!(
+            try_binds(&[], &mut |_| Ok(()), &mut z, &mut k),
+            BindTry::Refused
+        ));
+    }
 
     #[test]
     fn bind_attempts_go_zero_copy_then_copy_each_with_multi_buffer_first() {

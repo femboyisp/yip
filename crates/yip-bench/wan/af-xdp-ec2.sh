@@ -12,14 +12,17 @@
 #
 #   YIPD=path/to/yipd YIPD_MAIN=path/to/yipd-base ./af-xdp-ec2.sh all
 #
-# Phases (run one at a time, or `all` = up prep driver bins bench table down):
+# Phases (run one at a time, or `all` = up prep driver bins bench profile
+# table down):
 #   up       two hosts via aws-up.sh (A: AWS_REGION_A, the sender; B: AWS_REGION_B)
 #   prep     packages, TCP buffers, perf
 #   driver   amzn-drivers ENA via DKMS, then reboot
 #   bins     copy the yipd binaries to both hosts
 #   bench    REPEATS interleaved rounds over MODES; results in $OUT
 #   profile  perf of each mode in MODES under TCP x4, into $OUT/perf
-#   table    medians and ranges from $OUT/bench.csv (default: the newest)
+#   table    medians and ranges from $OUT/bench.csv (default: the newest),
+#            leaving out void rounds (B throttled: bw_in_allowance_exceeded
+#            grew during the round) and saying how many there were
 #   down     aws-down.sh, then count instances left in both regions
 #
 # Binaries (release builds; md5 printed on both hosts by `bins`):
@@ -265,8 +268,8 @@ prep_cmd() {
     echo "set -e; export DEBIAN_FRONTEND=noninteractive; apt-get -qq update >/dev/null;
             apt-get -qq install -y iperf3 dkms build-essential git ethtool python3 \"linux-headers-\$(uname -r)\" \
                 \"linux-tools-\$(uname -r)\" linux-tools-common >/dev/null 2>&1;
-            # Ubuntu's 4 MiB tcp_wmem caps one TCP stream at about 530 Mbit/s
-            # at 55 ms RTT, which would hide every difference.
+            # Ubuntu's 4 MiB tcp_wmem caps one TCP stream below the tunnel's
+            # rate at 55 ms RTT, which would hide the differences.
             sysctl -qw net.ipv4.tcp_wmem='4096 65536 67108864' net.ipv4.tcp_rmem='4096 131072 67108864' \
                 net.core.rmem_max=67108864 net.core.wmem_max=67108864 net.core.netdev_max_backlog=5000;
             echo \"\$(hostname): \$(uname -r) \$(ethtool -i $NIC | sed -n 's/^\(driver\|version\): //p' | tr '\n' ' ')\""
@@ -518,12 +521,22 @@ iperf() {
 
 throttled() { B "ethtool -S $NIC | awk '/bw_in_allowance_exceeded/{print \$2}'"; }
 
+# 1 when B's bw_in_allowance_exceeded grew from $1 to $2 (the round is void),
+# else 0. An unreadable counter (empty) counts as void: it cannot be ruled out.
+void_round() {
+    [[ "$1" =~ ^[0-9]+$ && "$2" =~ ^[0-9]+$ ]] || {
+        echo 1
+        return
+    }
+    if (($2 > $1)); then echo 1; else echo 0; fi
+}
+
 bench() {
     load_env
     check_modes
     mkdir -p "$OUT"
-    local csv="$OUT/bench.csv" rep mode x1 x4 u t0 t1
-    [ -f "$csv" ] || echo "rep,mode,test,mbps,yipd_cpu" >"$csv"
+    local csv="$OUT/bench.csv" rep mode x1 x4 u t0 t1 void
+    [ -f "$csv" ] || echo "rep,mode,test,mbps,yipd_cpu,void" >"$csv"
     for rep in $(seq 1 "$REPEATS"); do
         for mode in $MODES; do
             start_mode "$mode" "$mode-$rep"
@@ -540,7 +553,9 @@ bench() {
             # Non-zero: B ran out of network burst credits; the round is void.
             echo "$rep $mode B bw_in_allowance_exceeded +$((t1 - t0))" >>"$OUT/throttle.txt"
             log "rep $rep $mode: tcp1 $x1 tcp4 $x4 udp $u Mbit/s (B throttled +$((t1 - t0)))"
-            printf '%s\n' "$rep,$mode,tcp1,${x1// /,}" "$rep,$mode,tcp4,${x4// /,}" "$rep,$mode,udp,${u// /,}" >>"$csv"
+            void="$(void_round "$t0" "$t1")"
+            printf '%s\n' "$rep,$mode,tcp1,${x1// /,},$void" "$rep,$mode,tcp4,${x4// /,},$void" \
+                "$rep,$mode,udp,${u// /,},$void" >>"$csv"
             stop_mode
         done
     done
@@ -584,7 +599,14 @@ table() {
     python3 - "$dir/bench.csv" <<'EOF'
 import csv, statistics, sys
 rows = {}
+void = {}
 for r in csv.DictReader(open(sys.argv[1])):
+    # Void rounds (B throttled) stay out of the medians; older files have no
+    # void column.
+    if r.get("void") == "1":
+        void.setdefault(r["mode"], set()).add(r["rep"])
+        rows.setdefault((r["mode"], r["test"]), [])
+        continue
     rows.setdefault((r["mode"], r["test"]), []).append(r)
 modes = list(dict.fromkeys(m for m, _ in rows))
 def cell(m, t, key="mbps"):
@@ -596,6 +618,10 @@ for m in modes:
     v = [float(r["yipd_cpu"]) for r in rows.get((m, "tcp4"), []) if r["yipd_cpu"] != "nan"]
     cpu = f"{statistics.median(v):.1f}%" if v else "-"
     print(f"| {m} | {cell(m, 'tcp1')} | {cell(m, 'tcp4')} | {cell(m, 'udp')} | {cpu} |")
+if void:
+    print()
+    print("Void rounds left out (B throttled): " + ", ".join(
+        f"{m} {len(v)}" for m, v in void.items()))
 EOF
 }
 
@@ -609,6 +635,7 @@ all() {
     driver
     bins
     bench
+    profile
     table | tee "$OUT/table.md"
 }
 

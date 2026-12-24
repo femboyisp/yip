@@ -199,6 +199,9 @@ fn test_all_existing_control_response_variants_round_trip() {
                 last_answer_ms_ago: Some(1_500),
             }],
             netmap_key: Some("ab".repeat(32)),
+            device_name: Some("laptop".to_string()),
+            network_name: Some("yip".to_string()),
+            dns_suffix: Some("internal".to_string()),
         },
         ControlResponse::ListPeers {
             ok: true,
@@ -219,6 +222,9 @@ fn test_all_existing_control_response_variants_round_trip() {
                 fec_ratio_pct: 12,
                 cert_status: "CA valid".to_string(),
                 allowed_ips: vec!["10.42.0.3/32".to_string()],
+                name: Some("peer-3".to_string()),
+                name_source: Some("local_alias".to_string()),
+                name_collision: false,
             }],
         },
         ControlResponse::CertStatus {
@@ -375,12 +381,13 @@ fn test_all_existing_control_response_variants_round_trip() {
             attached_mode: "generic".to_string(),
             zero_copy_supported: false,
             prog_id: Some(123),
+            inactive_reason: Some("xdp set native left nothing attached".to_string()),
             queues_count: 2,
             hardware_offload_queues: vec![],
             umem_slabs: 1,
             umem_chunk_size: 2048,
             umem_total_chunks: 1024,
-            umem_free_chunks: 512,
+            umem_free_chunks: Some(512),
             fill_ring_drops: 0,
             rx_ring_drops: 0,
             tx_ring_drops: 0,
@@ -666,6 +673,9 @@ fn test_peer_state_and_peer_stats_serde() {
         fec_ratio_pct: 10,
         cert_status: "CA valid".to_string(),
         allowed_ips: Vec::new(),
+        name: None,
+        name_source: None,
+        name_collision: false,
     };
 
     let json = serde_json::to_string(&stats).unwrap();

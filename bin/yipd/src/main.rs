@@ -564,12 +564,29 @@ fn write_cli_usage(subcmd: &str, out: &mut dyn std::io::Write) -> std::io::Resul
             writeln!(out, "      --json              Output raw JSON")?;
             writeln!(out, "  -h, --help              Print help")?;
         }
+        "rename" => {
+            writeln!(out, "Usage: yipctl rename <LABEL> [OPTIONS]")?;
+            writeln!(out)?;
+            writeln!(
+                out,
+                "Rename this node's local device DNS label (requires admin role)."
+            )?;
+            writeln!(out)?;
+            writeln!(out, "Options:")?;
+            writeln!(
+                out,
+                "  -c, --control <SOCKET>  Path to yipd UNIX control socket"
+            )?;
+            writeln!(out, "      --json              Output raw JSON")?;
+            writeln!(out, "  -h, --help              Print help")?;
+        }
         _ => {
             writeln!(out, "Usage: yipctl <COMMAND> [OPTIONS]")?;
             writeln!(out)?;
             writeln!(out, "Commands:")?;
             writeln!(out, "  status    Display daemon status and summary")?;
             writeln!(out, "  peers     List connected peers and statistics")?;
+            writeln!(out, "  rename    Rename this node's local device DNS label")?;
             writeln!(
                 out,
                 "  config    Inspect active running daemon configuration"
@@ -1336,6 +1353,15 @@ fn client_subcommand(
             let custom_path = positional.first().map(|s| s.as_str());
             control::reload(&mut ask, custom_path, json, out, err)
         }
+        "rename" => {
+            let label = positional.first().ok_or_else(|| {
+                std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "usage: yipctl rename <label> [--control <socket>] [--json]",
+                )
+            })?;
+            control::rename(&mut ask, label, json, out)
+        }
         "config" => control::show_config(&mut ask, json, out),
         _ => Err(std::io::Error::new(
             std::io::ErrorKind::InvalidInput,
@@ -1727,6 +1753,7 @@ fn run() -> std::io::Result<()> {
             Some("crypto") => return run_client_subcommand("crypto", args),
             Some("xdp") => return run_client_subcommand("xdp", args),
             Some("reload") => return run_client_subcommand("reload", args),
+            Some("rename") => return run_client_subcommand("rename", args),
             Some("config") => return run_client_subcommand("config", args),
             Some("genkey") | Some("--genkey") => return genkey(&mut out),
             Some(name @ ("addr" | "--addr")) => return print_addr(name, args.next(), &mut out),
@@ -1762,6 +1789,7 @@ fn run() -> std::io::Result<()> {
         Some("crypto") => run_client_subcommand("crypto", args),
         Some("xdp") => run_client_subcommand("xdp", args),
         Some("reload") => run_client_subcommand("reload", args),
+        Some("rename") => run_client_subcommand("rename", args),
         Some("config") => run_client_subcommand("config", args),
         Some("--version") | Some("-V") => print_version(&mut out),
         Some("--help") | Some("-h") => write_daemon_usage(&mut out),
@@ -2827,6 +2855,7 @@ mod tests {
             ),
             ("xdp", "Usage: yipctl xdp <status|set> [OPTIONS]"),
             ("reload", "Usage: yipctl reload [CONFIG_FILE] [OPTIONS]"),
+            ("rename", "Usage: yipctl rename <LABEL> [OPTIONS]"),
             ("config", "Usage: yipctl config [get] [OPTIONS]"),
             ("cert", "Usage: yipctl <COMMAND> [OPTIONS]"),
             ("", "Usage: yipctl <COMMAND> [OPTIONS]"),
@@ -2837,7 +2866,7 @@ mod tests {
         }
         let mut full = Vec::new();
         write_cli_usage("", &mut full).unwrap();
-        assert_eq!(String::from_utf8(full).unwrap().lines().count(), 25);
+        assert_eq!(String::from_utf8(full).unwrap().lines().count(), 26);
         let mut out = Vec::new();
         write_daemon_usage(&mut out).unwrap();
         let text = String::from_utf8(out).unwrap();
@@ -3129,6 +3158,41 @@ mod tests {
             &mut |_| false,
         );
         assert_eq!(r.unwrap_err().kind(), std::io::ErrorKind::BrokenPipe);
+    }
+
+    #[test]
+    fn client_subcommand_rename_dispatches_and_requires_label() {
+        let mut seen = Vec::new();
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        client_subcommand(
+            "rename",
+            ["beta", "-c", SOCK].into_iter().map(String::from),
+            &mut |_, cmd| {
+                seen.push(format!("{cmd:?}"));
+                Ok(serde_json::from_str(ACK).unwrap())
+            },
+            &mut out,
+            &mut err,
+            &mut |_| false,
+        )
+        .unwrap();
+        assert_eq!(seen.len(), 1);
+        assert!(
+            seen[0].contains("Rename") && seen[0].contains("beta"),
+            "{seen:?}"
+        );
+
+        let missing = client_subcommand(
+            "rename",
+            ["-c", SOCK].into_iter().map(String::from),
+            &mut |_, _| Ok(serde_json::from_str(ACK).unwrap()),
+            &mut out,
+            &mut err,
+            &mut |_| false,
+        )
+        .unwrap_err();
+        assert_eq!(missing.kind(), std::io::ErrorKind::InvalidInput);
     }
 
     fn ticket_reply(ok: bool, endpoint: bool, qr: &str) -> String {
@@ -4053,7 +4117,7 @@ mod tests {
              \x20 Slabs:                   0\n\
              \x20 Chunk Size:              0 B\n\
              \x20 Total Chunks:            0\n\
-             \x20 Free Chunks:             0 (0.0% available)\n\
+             \x20 Free Chunks:             unknown\n\
              \n\
              \x1b[1mRing Drop Counters:\x1b[0m\n\
              \x20 Fill Ring Drops:         0\n\
@@ -4599,7 +4663,7 @@ mod tests {
                 r#"{"ok":true,"interface":"eth0","mode":"native","bound_mode":"native","attached_mode":"drv","zero_copy_supported":true,"prog_id":42,"queues_count":4,"hardware_offload_queues":[0,2],"umem_slabs":2,"umem_chunk_size":2048,"umem_total_chunks":400,"umem_free_chunks":300,"fill_ring_drops":1,"rx_ring_drops":2,"tx_ring_drops":3,"completion_ring_drops":4,"rx_packets":5,"tx_packets":6,"rx_bytes":7,"tx_bytes":8}"#
             }
             ("bare", "get_xdp_status") => {
-                r#"{"ok":true,"interface":null,"mode":"auto","bound_mode":"generic","attached_mode":"skb","zero_copy_supported":false,"prog_id":null,"queues_count":1,"hardware_offload_queues":[],"umem_slabs":0,"umem_chunk_size":0,"umem_total_chunks":0,"umem_free_chunks":0,"fill_ring_drops":0,"rx_ring_drops":0,"tx_ring_drops":0,"completion_ring_drops":0,"rx_packets":0,"tx_packets":0,"rx_bytes":0,"tx_bytes":0}"#
+                r#"{"ok":true,"interface":null,"mode":"auto","bound_mode":"generic","attached_mode":"skb","zero_copy_supported":false,"prog_id":null,"queues_count":1,"hardware_offload_queues":[],"umem_slabs":0,"umem_chunk_size":0,"umem_total_chunks":0,"umem_free_chunks":null,"fill_ring_drops":0,"rx_ring_drops":0,"tx_ring_drops":0,"completion_ring_drops":0,"rx_packets":0,"tx_packets":0,"rx_bytes":0,"tx_bytes":0}"#
             }
             ("full", "get_config") => {
                 r#"{"ok":true,"config":{"device":"yip0","listen":"0.0.0.0:51820","public_key":"abcd","rendezvous":"rdv.example:443","network_id":"net-1","peers":[{"public_key":"k1","endpoint":"192.0.2.1:51820","alias":"pal","transport":"tls"},{"public_key":"k2"}],"fec":{"preset":"hostile","redundancy_pct":30,"data_shards":10,"parity_shards":4},"daita":{"preset":"max","buckets":[256,512],"cover_burst_max":3,"jitter_max_ms":2},"split_tunnel":{"enabled":true,"mode":"exclude","cidrs":[],"domains":[],"apps":[]}}}"#
