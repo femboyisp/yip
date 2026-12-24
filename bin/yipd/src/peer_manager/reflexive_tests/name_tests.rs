@@ -1057,3 +1057,105 @@ fn an_alias_without_a_dns_name_is_reported_once() {
     assert_eq!(set(None), (fallback.clone(), vec![]));
     assert_eq!(set(Some("test")).1.len(), 1, "set again after it was gone");
 }
+
+/// One reload is enough to move an alias to another peer, known or new, or
+/// to swap two, whichever peer the config lists first.
+#[test]
+fn a_reload_moves_and_swaps_aliases_in_either_order() {
+    const X: [u8; 32] = [0x78; 32];
+    const Y: [u8; 32] = [0x79; 32];
+    // The aliases of X and Y before and after; no Y: not in the config yet.
+    let cases = [
+        ("move", Some("nas"), Some(None), None, Some("nas")),
+        (
+            "move and rename",
+            Some("nas"),
+            Some(None),
+            Some("box"),
+            Some("nas"),
+        ),
+        (
+            "swap",
+            Some("nas"),
+            Some(Some("box")),
+            Some("box"),
+            Some("nas"),
+        ),
+        (
+            "other case",
+            Some("nas"),
+            Some(None),
+            Some("box"),
+            Some("NAS"),
+        ),
+        ("to a new peer", Some("nas"), None, None, Some("nas")),
+    ];
+    let mut wrong = Vec::new();
+    for (what, x0, y0, x1, y1) in cases {
+        for x_first in [true, false] {
+            let mut a = one(174);
+            let path = write_conf(&a, &X, false, "names-alias-move");
+            let base = std::fs::read_to_string(&path).unwrap();
+            let mut reload = |x: Option<&str>, y: Option<Option<&str>>| {
+                let peer = |pk: &[u8; 32], alias: Option<&str>| {
+                    let alias = alias.map(|n| format!("alias={n}\n")).unwrap_or_default();
+                    format!("[peer]\npublic_key={}\n{alias}", peer_id(pk))
+                };
+                let (x, y) = (peer(&X, x), y.map(|y| peer(&Y, y)).unwrap_or_default());
+                let peers = if x_first { x + &y } else { y + &x };
+                std::fs::write(&path, format!("{base}{peers}")).unwrap();
+                a.pm.reload_config(Some(path.to_str().unwrap()))
+                    .expect("reloads");
+                [X, Y].map(|pk| {
+                    let i = a.pm.index_of_pubkey(&pk)?;
+                    Some(a.pm.peers[i].alias.clone())
+                })
+            };
+            let state = |x: Option<&str>, y: Option<Option<&str>>| {
+                [Some(x), y].map(|p| p.map(|alias| alias.map(str::to_owned)))
+            };
+            assert_eq!(reload(x0, y0), state(x0, y0), "{what}: before");
+            let got = reload(x1, Some(y1));
+            if got != state(x1, Some(y1)) {
+                wrong.push(format!("{what}, X first {x_first}: {got:?}"));
+            } else {
+                assert_eq!(entry(&a.pm, &Y).name, y1.unwrap().to_ascii_lowercase());
+            }
+            let _ = std::fs::remove_file(&path);
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// An alias held by a peer that is not in the config is refused, as before:
+/// the peer keeps its old alias, unless the same reload gives that away.
+#[test]
+fn a_refused_alias_leaves_the_old_one_unless_it_moved() {
+    const X: [u8; 32] = [0x78; 32];
+    const Y: [u8; 32] = [0x79; 32];
+    let mut a = one(175);
+    let found = one(176).kp.public;
+    a.pm.admit_member(found, vec![], 0);
+    let i = a.pm.index_of_pubkey(&found).unwrap();
+    a.pm.peers[i].alias = Some("nas".into());
+    let path = write_conf(&a, &X, false, "names-alias-refused");
+    let base = std::fs::read_to_string(&path).unwrap();
+    let mut reload = |x: &str, y: &str| {
+        let peers = format!(
+            "[peer]\npublic_key={}\nalias={x}\n[peer]\npublic_key={}\nalias={y}\n",
+            peer_id(&X),
+            peer_id(&Y)
+        );
+        std::fs::write(&path, format!("{base}{peers}")).unwrap();
+        a.pm.reload_config(Some(path.to_str().unwrap()))
+            .expect("reloads");
+        [X, Y, found].map(|pk| {
+            let i = a.pm.index_of_pubkey(&pk).unwrap();
+            a.pm.peers[i].alias.clone().unwrap_or_default()
+        })
+    };
+    assert_eq!(reload("box", "db"), ["box", "db", "nas"]);
+    assert_eq!(reload("nas", "db"), ["box", "db", "nas"]);
+    assert_eq!(reload("nas", "box"), ["", "box", "nas"]);
+    let _ = std::fs::remove_file(&path);
+}
