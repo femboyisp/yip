@@ -6895,12 +6895,16 @@ fn reload_reports_every_key_it_cannot_apply() {
         ("pipeline=on\n", "pipeline"),
         ("advertise=198.51.100.9:443\n", "advertise"),
         ("dns=on\n", "dns"),
-        ("dns_listen=127.0.0.1:5354\n", "dns_listen"),
+        // Only while the stub runs (set up below).
+        ("dns=on\ndns_listen=127.0.0.1:5354\n", "dns_listen"),
         ("advertise_routes=10.50.0.0/24\n", "advertise_routes"),
         ("device_kind=tap\n", "device_kind"),
     ];
     for (extra, key) in cases {
         let mut h = ReloadHarness::new("each", "");
+        if *key == "dns_listen" {
+            h.pm.configured_dns_enabled = true;
+        }
         let mtu = h.pm.mtu;
         let report = h.reload(extra).unwrap();
         assert!(report.restart_required.contains(key), "{extra}: {report:?}");
@@ -9942,7 +9946,7 @@ fn a_reload_keeps_accept_dns_and_the_command_line_overrides() {
 }
 
 #[test]
-fn reload_flags_dns_enabled_and_dns_listen_changes_as_restart_required() {
+fn reload_flags_dns_enabled_changes_as_restart_required() {
     let local = generate_keypair();
     let peer1 = generate_keypair();
     let mut pm = PeerManager::new(
@@ -10008,7 +10012,18 @@ fn reload_flags_dns_enabled_and_dns_listen_changes_as_restart_required() {
     assert!(err.contains("--accept-dns"), "{err}");
     pm.set_accept_dns(false);
 
-    // Enabling dns and setting dns_listen must both be flagged in restart_required.
+    // With the stub off, a dns_listen is not a restart of its own, on
+    // every reload; turning the stub on is.
+    std::fs::write(
+        &tmp_path,
+        format!("{base}dns=off\ndns_listen=127.0.0.1:5353\n"),
+    )
+    .unwrap();
+    for _ in 0..2 {
+        let r = pm.reload_config(Some(tmp_path.to_str().unwrap())).unwrap();
+        assert!(!r.restart_required.contains(&"dns"), "{r:?}");
+        assert!(!r.restart_required.contains(&"dns_listen"), "{r:?}");
+    }
     std::fs::write(
         &tmp_path,
         format!("{base}dns=on\ndns_listen=127.0.0.1:5353\n"),
@@ -10017,7 +10032,6 @@ fn reload_flags_dns_enabled_and_dns_listen_changes_as_restart_required() {
     let r1 = pm.reload_config(Some(tmp_path.to_str().unwrap())).unwrap();
     let _ = std::fs::remove_file(&tmp_path);
     assert!(r1.restart_required.contains(&"dns"), "{r1:?}");
-    assert!(r1.restart_required.contains(&"dns_listen"), "{r1:?}");
 }
 
 /// #510's exit-node DNS warning meets #589's withheld full tunnels: a default

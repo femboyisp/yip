@@ -22,11 +22,11 @@
 //! [`InitRepeatLimit`]: the same table keyed by an Init's ephemeral key,
 //! for Inits without a cookie valid for their source. A real initiator
 //! sends one ephemeral a handful of times (its first Init, a retransmit a
-//! second, at most two rebuilds for a cookie); an observer replaying a
-//! captured Init sends it as often as it likes. Past [`REPEAT_BURST`]
-//! sightings, refilled one per [`REPEAT_REFILL_MS`], an Init is "over
-//! budget": it is not counted toward the load threshold, so replaying one
-//! capture cannot push the node over it.
+//! second, at most three rebuilds for a cookie, `MAX_COOKIE_REBUILDS`); an
+//! observer replaying a captured Init sends it as often as it likes. Past
+//! [`REPEAT_BURST`] sightings, refilled one per [`REPEAT_REFILL_MS`], an
+//! Init is "over budget": it is not counted toward the load threshold, so
+//! replaying one capture cannot push the node over it.
 //!
 //! The ephemeral key is not authenticated, so anyone who saw an Init can
 //! spend its budget, the real initiator's retransmits included. An

@@ -228,60 +228,58 @@ impl RouteTableV4 {
     }
 
     pub(super) fn lookup(&self, dst: Ipv4Addr) -> Option<[u8; 32]> {
+        self.decide(dst, &ScanV4(self))
+    }
+
+    /// The one routing decision, over the longest matches `m` finds: by
+    /// scan ([`Self::lookup`]) or by hash ([`RouteIndexV4::lookup`]).
+    fn decide(&self, dst: Ipv4Addr, m: &impl V4Matches) -> Option<[u8; 32]> {
         let dst_u32 = u32::from(dst);
-        let cert = || {
-            self.compiled_cert
-                .iter()
-                .find(|e| (dst_u32 & e.mask) == e.net)
+        let Some((static_pk, static_prefix)) = m.longest_static(dst_u32) else {
+            return m.longest_cert(dst_u32).map(|(pk, _)| pk);
         };
-        if let Some(entry) = self
-            .compiled_static
-            .iter()
-            .find(|e| (dst_u32 & e.mask) == e.net)
-        {
-            // The longest static match wins, unless it is the controller's:
-            // then another member's mesh IPv4 goes only to that member's
-            // own route, or nowhere (contested, or no session yet: the
-            // packet waits for, or makes shard 0 dial, the owner), and
-            // otherwise a longer cert route wins. The cert routes are
-            // scanned only then.
-            if self.ctrl_static.contains(&entry.pubkey) {
-                match self.ctrl_yield_map.get(&dst) {
-                    // The controller route's own peer's address: no
-                    // third member's longer cert route takes it.
-                    Some(Some(owner)) if *owner == entry.pubkey => return Some(entry.pubkey),
-                    Some(Some(owner)) => {
-                        return self
-                            .compiled_cert
-                            .iter()
-                            .find(|c| c.pubkey == *owner && (dst_u32 & c.mask) == c.net)
-                            .map(|c| c.pubkey);
-                    }
-                    Some(None) => return None,
-                    None => {}
-                }
-                if let Some(c) = cert().filter(|c| c.prefix > entry.prefix) {
-                    return Some(c.pubkey);
-                }
+        // The longest static match wins, unless it is the controller's:
+        // then another member's mesh IPv4 goes only to that member's own
+        // route, or nowhere (contested, or no session yet: the packet
+        // waits for, or makes shard 0 dial, the owner), and otherwise a
+        // longer cert route wins. The cert routes are looked at only then.
+        if self.ctrl_static.contains(&static_pk) {
+            match self.ctrl_yield_map.get(&dst) {
+                // The controller route's own peer's address: no third
+                // member's longer cert route takes it.
+                Some(Some(owner)) if *owner == static_pk => return Some(static_pk),
+                Some(Some(owner)) => return m.cert_covers(owner, dst_u32).then_some(*owner),
+                Some(None) => return None,
+                None => {}
             }
-            return Some(entry.pubkey);
+            if let Some((pk, _)) = m
+                .longest_cert(dst_u32)
+                .filter(|(_, prefix)| *prefix > static_prefix)
+            {
+                return Some(pk);
+            }
         }
-        cert().map(|e| e.pubkey)
+        Some(static_pk)
     }
 
     /// An index that answers [`Self::lookup`] without a scan, for looking
     /// up many addresses at once.
-    pub(super) fn index(&self) -> RouteIndexV4 {
-        RouteIndexV4([&self.compiled_static, &self.compiled_cert].map(|entries| {
-            // Sorted longest prefix first, so equal masks are adjacent.
+    pub(super) fn index(&self) -> RouteIndexV4<'_> {
+        let routes = [&self.compiled_static, &self.compiled_cert].map(|entries| {
+            // Sorted longest prefix first, so equal masks are adjacent; and
+            // by key, so each net's first key is the one that wins a tie.
             let mut masks: Vec<u32> = entries.iter().map(|e| e.mask).collect();
             masks.dedup();
-            let mut nets = HashMap::new();
+            let mut nets: HashMap<(u32, u32), Vec<[u8; 32]>> = HashMap::new();
             for e in entries {
-                nets.entry((e.mask, e.net)).or_insert(e.pubkey);
+                nets.entry((e.mask, e.net)).or_default().push(e.pubkey);
             }
             (masks, nets)
-        }))
+        });
+        RouteIndexV4 {
+            table: self,
+            routes,
+        }
     }
 
     pub(super) fn has_any_routes(&self) -> bool {
@@ -311,18 +309,87 @@ impl RouteTableV4 {
     }
 }
 
-/// Masks, longest first, and the owner of each `(mask, net)`.
-type IndexedRoutesV4 = (Vec<u32>, HashMap<(u32, u32), [u8; 32]>);
+/// The longest matches a [`RouteTableV4::decide`] needs.
+trait V4Matches {
+    /// The longest static route over `dst`: its peer (the lowest key of a
+    /// tie) and prefix.
+    fn longest_static(&self, dst: u32) -> Option<([u8; 32], u8)>;
+    /// The same for the certificate routes.
+    fn longest_cert(&self, dst: u32) -> Option<([u8; 32], u8)>;
+    /// Whether one of `owner`'s certificate routes covers `dst`.
+    fn cert_covers(&self, owner: &[u8; 32], dst: u32) -> bool;
+}
 
-/// [`RouteTableV4::index`]: static routes, then certificate routes.
-pub(super) struct RouteIndexV4([IndexedRoutesV4; 2]);
+/// [`RouteTableV4::lookup`]'s matches: a scan of the sorted entries.
+struct ScanV4<'a>(&'a RouteTableV4);
 
-impl RouteIndexV4 {
-    pub(super) fn lookup(&self, dst: Ipv4Addr) -> Option<[u8; 32]> {
-        let dst = u32::from(dst);
-        self.0
+impl V4Matches for ScanV4<'_> {
+    fn longest_static(&self, dst: u32) -> Option<([u8; 32], u8)> {
+        let e = self
+            .0
+            .compiled_static
             .iter()
-            .find_map(|(masks, nets)| masks.iter().find_map(|m| nets.get(&(*m, dst & m)).copied()))
+            .find(|e| dst & e.mask == e.net)?;
+        Some((e.pubkey, e.prefix))
+    }
+
+    fn longest_cert(&self, dst: u32) -> Option<([u8; 32], u8)> {
+        let e = self
+            .0
+            .compiled_cert
+            .iter()
+            .find(|e| dst & e.mask == e.net)?;
+        Some((e.pubkey, e.prefix))
+    }
+
+    fn cert_covers(&self, owner: &[u8; 32], dst: u32) -> bool {
+        self.0
+            .compiled_cert
+            .iter()
+            .any(|c| c.pubkey == *owner && dst & c.mask == c.net)
+    }
+}
+
+/// Masks, longest first, and the peers of each `(mask, net)`, lowest key
+/// first.
+type IndexedRoutesV4 = (Vec<u32>, HashMap<(u32, u32), Vec<[u8; 32]>>);
+
+/// [`RouteTableV4::index`]: static routes, then certificate routes, and the
+/// table, whose [`RouteTableV4::decide`] it shares.
+pub(super) struct RouteIndexV4<'a> {
+    table: &'a RouteTableV4,
+    routes: [IndexedRoutesV4; 2],
+}
+
+impl RouteIndexV4<'_> {
+    pub(super) fn lookup(&self, dst: Ipv4Addr) -> Option<[u8; 32]> {
+        self.table.decide(dst, self)
+    }
+
+    fn longest(&self, tier: usize, dst: u32) -> Option<([u8; 32], u8)> {
+        let (masks, nets) = &self.routes[tier];
+        masks.iter().find_map(|m| {
+            let pk = nets.get(&(*m, dst & m))?.first()?;
+            Some((*pk, u8::try_from(m.count_ones()).unwrap_or(32)))
+        })
+    }
+}
+
+impl V4Matches for RouteIndexV4<'_> {
+    fn longest_static(&self, dst: u32) -> Option<([u8; 32], u8)> {
+        self.longest(0, dst)
+    }
+
+    fn longest_cert(&self, dst: u32) -> Option<([u8; 32], u8)> {
+        self.longest(1, dst)
+    }
+
+    fn cert_covers(&self, owner: &[u8; 32], dst: u32) -> bool {
+        let (masks, nets) = &self.routes[1];
+        masks.iter().any(|m| {
+            nets.get(&(*m, dst & m))
+                .is_some_and(|pks| pks.contains(owner))
+        })
     }
 }
 
@@ -1247,7 +1314,8 @@ mod tests {
     use super::*;
     use crate::peer_manager::testutil::*;
 
-    /// The names' IPv4 follow `lookup` (#596), so whatever changes it bumps
+    /// The names' IPv4 follow the routing decision (#596: through the
+    /// index, which shares `lookup`'s), so whatever changes it bumps
     /// the generation: the controller's static peers and the yield (#597)
     /// too, and setting the same again does not.
     #[test]
@@ -1312,6 +1380,46 @@ mod tests {
             assert_eq!(t.lookup(dst), want, "{dst}");
         }
         assert_eq!(RouteTableV4::default().index().lookup(ip(5)), None);
+
+        // Controller routes: [10] has 0.0.0.0/0 and [11] 10.42.0.0/24.
+        // Members [12] (10.42.0.7, with a session) and [13] (10.42.0.8, no
+        // session yet: no cert route) own addresses in them; 10.42.0.9 is
+        // contested; 10.42.0.1 is [11]'s own.
+        let mesh = |d| Ipv4Addr::new(10, 42, 0, d);
+        let mut t = RouteTableV4::default();
+        t.set_static_routes(
+            [
+                ([10; 32], vec![(Ipv4Addr::UNSPECIFIED, 0)]),
+                ([11; 32], vec![(mesh(0), 24)]),
+            ]
+            .into(),
+        );
+        t.set_ctrl_static([[10; 32], [11; 32]].into());
+        t.set_cert_routes(
+            [12; 32],
+            vec![(mesh(7), 32), (Ipv4Addr::new(10, 50, 0, 1), 32)],
+        );
+        t.set_ctrl_yield(std::sync::Arc::new(vec![
+            (mesh(1), Some([11; 32])),
+            (mesh(7), Some([12; 32])),
+            (mesh(8), Some([13; 32])),
+            (mesh(9), None),
+            (Ipv4Addr::new(10, 50, 0, 2), Some([12; 32])),
+        ]));
+        let index = t.index();
+        for (dst, want) in [
+            (mesh(7), Some([12; 32])),                     // the owner, over the /24
+            (mesh(8), None),                               // the owner has no session yet
+            (mesh(9), None),                               // contested
+            (mesh(1), Some([11; 32])),                     // the controller route's own peer
+            (mesh(20), Some([11; 32])),                    // nobody's: the /24
+            (Ipv4Addr::new(10, 50, 0, 1), Some([12; 32])), // a longer cert route
+            (Ipv4Addr::new(10, 50, 0, 2), None),           // owned, but not by that route
+            (Ipv4Addr::new(192, 0, 2, 1), Some([10; 32])), // the /0
+        ] {
+            assert_eq!(index.lookup(dst), want, "{dst}");
+            assert_eq!(t.lookup(dst), want, "{dst}");
+        }
     }
 
     #[test]

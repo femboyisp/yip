@@ -4026,6 +4026,23 @@ fn a_controller_peers_longer_cert_route_does_not_take_an_owners_address() {
     assert!(a.pm.verify_ingress_ipv4(ci, &spoofed));
 }
 
+/// Under a controller default route, a member with a session and an
+/// operator alias keeps its mesh IPv4 in the name table: `db` has an
+/// address record and the reverse lookup finds it, as the packets go there.
+#[test]
+fn an_aliased_owner_under_a_controller_default_route_keeps_its_ipv4_name() {
+    let (mut a, mut c, _b) = ctrl_peer_with_routes(100, ("0.0.0.0".parse().unwrap(), 0), vec![]);
+    assert!(dial(&mut a, &mut c, "203.0.113.41:443", 0));
+    assert_eq!(a.pm.route_table_v4.lookup(CLAIMED_V4), Some(c.kp.public));
+    let ci = a.pm.index_of_pubkey(&c.kp.public).unwrap();
+    a.pm.peers[ci].alias = Some("db".into());
+    a.pm.rebuild_name_table();
+    let names = a.pm.name_table();
+    let db = names.by_name("db").expect("db is named");
+    assert_eq!(db.ipv4, Some(CLAIMED_V4));
+    assert_eq!(names.by_ipv4(&CLAIMED_V4), Some("db"));
+}
+
 /// A contested mesh IPv4 (two certificates tie) under a controller route
 /// goes to nobody, not to the controller's peer.
 #[test]

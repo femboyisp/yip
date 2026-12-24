@@ -294,10 +294,10 @@ pub struct ControlHandle {
     _worker: JoinHandle<()>,
     socket_path: PathBuf,
     metrics: MetricsSlot,
-    /// The roles the socket was bound with, resolved, and how to resolve
-    /// a new spec the same way.
+    /// The roles the socket was bound with, resolved.
     roles: std::sync::Arc<ControlRoles>,
-    access: SocketAccess,
+    /// And as configured: what a reload compares.
+    spec: ControlRolesSpec,
 }
 
 /// What the connection threads share to build telemetry frames without
@@ -416,6 +416,7 @@ impl ControlHandle {
         roles: &ControlRolesSpec,
     ) -> std::io::Result<Self> {
         use std::os::unix::fs::PermissionsExt;
+        let spec = roles.clone();
         let path = path.as_ref().to_path_buf();
         if let Some(parent) = path.parent() {
             let _ = std::fs::create_dir_all(parent);
@@ -481,15 +482,45 @@ impl ControlHandle {
             socket_path,
             metrics,
             roles,
-            access: access.clone(),
+            spec: spec.clone(),
         })
     }
 
-    /// Whether `spec` would give anyone a different role than the socket
-    /// was bound with; `reload` cannot change them. Compared once resolved,
-    /// so reordering the entries or naming a group by its gid is no change.
+    /// Whether `spec` configures other roles than the socket was bound
+    /// with; `reload` cannot change them. The entries as configured are
+    /// compared, both looked up now: so reordering or repeating them, or
+    /// naming a group by its gid, is no change, and neither is a user or
+    /// group that appeared or went while yipd runs (the `yip` group, made
+    /// after it started), which resolving only the new spec made one.
     pub fn changes_roles(&self, spec: &ControlRolesSpec) -> bool {
-        ControlRoles::resolve(spec, &self.access) != *self.roles
+        fn now(list: &Option<Vec<ControlPrincipal>>) -> Option<Vec<ControlPrincipal>> {
+            list.as_ref().map(|l| {
+                l.iter()
+                    .map(|p| match p {
+                        ControlPrincipal::User(n) => {
+                            lookup_user_uid(n).map_or_else(|| p.clone(), ControlPrincipal::Uid)
+                        }
+                        ControlPrincipal::Group(n) => {
+                            lookup_group_gid(n).map_or_else(|| p.clone(), ControlPrincipal::Gid)
+                        }
+                        _ => p.clone(),
+                    })
+                    .collect()
+            })
+        }
+        let same = |a: &Option<Vec<ControlPrincipal>>, b: &Option<Vec<ControlPrincipal>>| match (
+            now(a),
+            now(b),
+        ) {
+            (None, None) => true,
+            (Some(a), Some(b)) => {
+                a.iter().all(|p| b.contains(p)) && b.iter().all(|p| a.contains(p))
+            }
+            _ => false,
+        };
+        !(same(&self.spec.read, &spec.read)
+            && same(&self.spec.operate, &spec.operate)
+            && same(&self.spec.admin, &spec.admin))
     }
 
     /// Try to receive the next pending control request without blocking.
@@ -549,8 +580,8 @@ fn bind_private(path: &Path) -> std::io::Result<UnixListener> {
     // serves it), a file, a symlink (even a dangling one) or a directory
     // somebody put there.
     match std::fs::symlink_metadata(path) {
-        Ok(meta) if meta.file_type().is_socket() => {
-            if UnixStream::connect(path).is_ok() {
+        Ok(meta) if meta.file_type().is_socket() => match UnixStream::connect(path) {
+            Ok(_) => {
                 return Err(std::io::Error::new(
                     std::io::ErrorKind::AddrInUse,
                     format!(
@@ -560,8 +591,19 @@ fn bind_private(path: &Path) -> std::io::Result<UnixListener> {
                     ),
                 ));
             }
-            std::fs::remove_file(path)?;
-        }
+            // Only a refused connection says nobody listens; any other
+            // error (EACCES) leaves that open.
+            Err(e) if e.raw_os_error() == Some(libc::ECONNREFUSED) => std::fs::remove_file(path)?,
+            Err(e) => {
+                return Err(std::io::Error::new(
+                    e.kind(),
+                    format!(
+                        "control socket {} may be in use ({e}); not replacing it",
+                        path.display()
+                    ),
+                ));
+            }
+        },
         Ok(_) => {
             return Err(std::io::Error::other(format!(
                 "control socket path {} exists and is not a socket; not replacing it",
@@ -2062,20 +2104,31 @@ pub fn client_query_as(
 }
 
 /// [`client_query_as`] for a caller running as `me`.
+/// Why yipctl could not reach the socket at `path`, and what to do.
+fn connect_error(path: &Path, e: &std::io::Error) -> String {
+    if e.kind() == std::io::ErrorKind::PermissionDenied {
+        return format!(
+            "no permission to use the yipd control socket at {}: {e} (members of the \
+             `{DEFAULT_CONTROL_GROUP}` group may use it: usermod -aG {DEFAULT_CONTROL_GROUP} <user>, \
+             then log in again; or run yipctl as root)",
+            path.display()
+        );
+    }
+    format!(
+        "failed to connect to yipd control socket at {}: {e} (yipd opens a control \
+         socket only when its config sets control_socket= or it runs as `yipd <conf> \
+         --control <path>`; give yipctl that path with -c)",
+        path.display()
+    )
+}
+
 fn query_as_uid(
     socket_path: &Path,
     me: u32,
     server_user: Option<u32>,
     cmd: ControlCmd,
 ) -> Result<ControlResponse, String> {
-    let stream = UnixStream::connect(socket_path).map_err(|e| {
-        format!(
-            "failed to connect to yipd control socket at {}: {e} (yipd opens a control \
-             socket only when its config sets control_socket= or it runs as `yipd <conf> \
-             --control <path>`; give yipctl that path with -c)",
-            socket_path.display()
-        )
-    })?;
+    let stream = UnixStream::connect(socket_path).map_err(|e| connect_error(socket_path, &e))?;
     check_server(socket_path, &stream, me, server_user)?;
     stream
         .set_read_timeout(Some(client_wait(&cmd)))
@@ -4738,6 +4791,51 @@ mod tests {
         );
     }
 
+    /// A reload compares the role entries as configured: the defaults stay
+    /// the defaults even if their group appears later, the order does not
+    /// count, and a different entry is a change even if it names nobody.
+    #[test]
+    fn a_reload_compares_the_configured_role_entries() {
+        use super::{ControlHandle, SocketAccess};
+        use crate::config::{ControlPrincipal as P, ControlRolesSpec};
+        let dir = scratch("roles-reload");
+        let access = SocketAccess {
+            group: Some("no such group yip".into()),
+            mode: None,
+        };
+        let spec = ControlRolesSpec {
+            read: Some(vec![P::Uid(4242), P::Gid(4243)]),
+            ..ControlRolesSpec::default()
+        };
+        let h = ControlHandle::bind_with_roles(dir.join("ctl"), &access, &spec).unwrap();
+        assert!(!h.changes_roles(&spec));
+        let reordered = ControlRolesSpec {
+            read: Some(vec![P::Gid(4243), P::Uid(4242)]),
+            ..ControlRolesSpec::default()
+        };
+        assert!(!h.changes_roles(&reordered));
+        let root_by_name = ControlRolesSpec {
+            read: Some(vec![P::Uid(4242), P::Gid(4243)]),
+            admin: Some(vec![P::Group("root".into())]),
+            ..ControlRolesSpec::default()
+        };
+        let root_by_gid = ControlRolesSpec {
+            admin: Some(vec![P::Gid(0), P::Gid(0)]),
+            ..root_by_name.clone()
+        };
+        let h2 = ControlHandle::bind_with_roles(dir.join("ctl2"), &access, &root_by_name).unwrap();
+        assert!(!h2.changes_roles(&root_by_gid));
+        drop(h2);
+        let nobody_more = ControlRolesSpec {
+            admin: Some(vec![P::User("no such user yip".into())]),
+            ..spec.clone()
+        };
+        assert!(h.changes_roles(&nobody_more));
+        assert!(h.changes_roles(&ControlRolesSpec::default()));
+        drop(h);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// A configured name that does not exist is reported; a missing default
     /// group is not.
     #[test]
@@ -4898,6 +4996,27 @@ mod tests {
     }
 
     #[test]
+    fn a_socket_without_permission_names_the_group() {
+        let p = std::path::Path::new("/run/yipd/yip.sock");
+        let denied = super::connect_error(p, &std::io::ErrorKind::PermissionDenied.into());
+        assert!(denied.contains("usermod -aG yip <user>"), "{denied}");
+        let missing = super::connect_error(p, &std::io::ErrorKind::NotFound.into());
+        assert!(!missing.contains("usermod"), "{missing}");
+        assert!(missing.contains("-c"), "{missing}");
+    }
+
+    /// Whether the effective user is root, who connects to any socket.
+    fn running_as_root() -> bool {
+        std::fs::read_to_string("/proc/self/status")
+            .ok()
+            .and_then(|s| {
+                let uid = s.lines().find(|l| l.starts_with("Uid:"))?;
+                Some(uid.split_whitespace().nth(2) == Some("0"))
+            })
+            .unwrap_or(false)
+    }
+
+    #[test]
     fn bind_private_replaces_a_stale_socket_only() {
         let dir = scratch("bp-stale");
         let sock = dir.join("ctl");
@@ -4911,6 +5030,15 @@ mod tests {
             err.to_string().contains("served by another process"),
             "{err}"
         );
+        // One this user may not connect to is not known to be stale.
+        if !running_as_root() {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&sock, std::fs::Permissions::from_mode(0o000)).unwrap();
+            let err = bind_private(&sock).unwrap_err();
+            assert_eq!(err.kind(), std::io::ErrorKind::PermissionDenied, "{err}");
+            assert!(err.to_string().contains("not replacing it"), "{err}");
+            assert!(std::fs::symlink_metadata(&sock).is_ok());
+        }
         drop(live);
 
         let file = dir.join("file");

@@ -1021,6 +1021,8 @@ impl PeerManager {
             unreachable!("index was matched against PeerSessionState::Handshaking above");
         };
 
+        // Read before `read_response` consumes the handshake.
+        let first_init = handshaking.hs.cookie_rebuilds() == 0;
         match handshaking.hs.read_response(dg) {
             Ok((established, responder_payload)) => {
                 let (responder_payload, observed) =
@@ -1080,8 +1082,9 @@ impl PeerManager {
                 // `handle_handshake_init`).
                 self.peers[idx].relay = false;
                 // A resent Init's reply may answer an earlier copy: the
-                // round trip is known only if the Init went out once (#558).
-                let rtt = (handshaking.last_sent_ms == handshaking.started_ms)
+                // round trip is known only if the Init went out once (#558),
+                // and was not rebuilt for a cookie, however fast that came.
+                let rtt = (first_init && handshaking.last_sent_ms == handshaking.started_ms)
                     .then(|| (self.ping_clock)().saturating_sub(handshaking.sent_us));
                 self.record_rtt(idx, rtt);
 

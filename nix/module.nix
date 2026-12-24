@@ -134,6 +134,8 @@ in
           ExecReload = "${pkgs.coreutils}/bin/kill -HUP $MAINPID";
           Restart = "always";
           RestartSec = "3s";
+          # yipd gives itself 45 s to put routes and DNS back after SIGTERM.
+          TimeoutStopSec = 50;
 
           CapabilityBoundingSet = [
             "CAP_NET_ADMIN"

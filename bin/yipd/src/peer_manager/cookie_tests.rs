@@ -380,6 +380,68 @@ fn rekey_with_a_clock_that_went_back_completes_by_cookie() {
     assert_eq!(pm_b.peers[0].last_accepted_init_ts, Some(ahead));
 }
 
+/// An Init rebuilt for a cookie is not the one first sent: even when the
+/// cookie came back within the same millisecond, the reply to it times no
+/// round trip. The same exchange without a cookie does.
+#[test]
+fn a_handshake_completed_by_cookie_times_no_round_trip() {
+    for load in [false, true] {
+        let mut p = pair(false);
+        if load {
+            p.pm_r.set_handshake_cookie_threshold(0);
+        }
+        let mut to_r = vec![first_init(&mut p)];
+        while let Some(dg) = to_r.pop() {
+            for out in udp(p.pm_r.on_udp(p.ep_i, &dg, 0)) {
+                to_r.extend(
+                    udp(p.pm_i.on_udp(p.ep_r, &out.bytes, 0))
+                        .into_iter()
+                        .map(|e| e.bytes),
+                );
+            }
+        }
+        assert!(established_tag(&p.pm_i, 0).is_some(), "load {load}");
+        assert_eq!(p.pm_i.peers[0].rtt_us.is_some(), !load, "load {load}");
+    }
+}
+
+/// The same for a rekey.
+#[test]
+fn a_rekey_completed_by_cookie_times_no_round_trip() {
+    let (mut pm_a, mut pm_b, ep_a, ep_b, kp_a, kp_b) = established_pm_pair(1_000_000);
+    pm_b.set_handshake_cookie_threshold(0);
+    pm_a.peers[0].rtt_us = None;
+    let (hs, init_pkt) = HandshakeState::start_initiator(
+        &kp_a.private,
+        &kp_b.public,
+        &crate::handshake::frame_init_payload(&[]),
+    )
+    .unwrap();
+    {
+        let PeerSessionState::Established(epochs) = &mut pm_a.peers[0].state else {
+            panic!("pm_a must be Established");
+        };
+        epochs.rekey = Some(crate::epoch::RekeyInFlight {
+            hs,
+            init_pkt: init_pkt.clone(),
+            started_ms: 100,
+            last_sent_ms: 100,
+            retry_ms: 1000,
+            target: ep_b,
+            sent_us: 0,
+        });
+    }
+    let old_tag = established_tag(&pm_a, 0).unwrap();
+    let reply = udp(pm_b.on_udp(ep_a, &init_pkt, 100));
+    assert_eq!(reply[0].bytes[0], PacketType::HandshakeCookie as u8);
+    let retry = udp(pm_a.on_udp(ep_b, &reply[0].bytes, 100));
+    let resp = resp_bytes(&pm_b.on_udp(ep_a, &retry[0].bytes, 100));
+    assert_eq!(resp.len(), 1);
+    let _ = pm_a.on_udp(ep_b, &resp[0], 100);
+    assert_ne!(established_tag(&pm_a, 0).unwrap(), old_tag);
+    assert_eq!(pm_a.peers[0].rtt_us, None);
+}
+
 /// A cookie is refused from another source or for another ephemeral key; the Init is then judged as one without a cookie (so,
 /// under load, answered with a fresh cookie and nothing else).
 #[test]

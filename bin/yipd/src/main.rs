@@ -896,8 +896,9 @@ fn hoist_leading_options(args: Vec<String>) -> Vec<String> {
     out
 }
 
-/// The line yipd logs when `--control <path>` (as the packaged service
-/// files pass) replaces a different `control_socket=` from the file.
+/// The line yipd logs when `--control <path>` replaces a different
+/// `control_socket=` from the file. (The packaged service files pass
+/// `--control-default`, which a `control_socket=` in the file overrides.)
 fn control_socket_override_note(
     from_file: Option<&std::path::Path>,
     from_flag: Option<&std::path::Path>,

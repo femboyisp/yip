@@ -5298,7 +5298,8 @@ impl PeerManager {
     }
 
     /// Dynamically reload daemon configuration from disk, updating dynamic parameters
-    /// (peers, endpoints, aliases, FEC, DAITA, MTU) and preserving established sessions.
+    /// (peers, endpoints, aliases, FEC, DAITA) and preserving established sessions.
+    /// What it does not apply, the MTU among it, the report names as restart required.
     pub fn reload_config(&mut self, custom_path: Option<&str>) -> Result<ReloadReport, String> {
         let path = match custom_path {
             Some(p) => std::path::PathBuf::from(p),
@@ -5406,7 +5407,12 @@ impl PeerManager {
             );
             restart_required.push("dns");
         }
-        if self.shard_id == 0 && new_config.dns_listen != self.configured_dns_listen {
+        // Only a running stub has a bind address to keep.
+        if self.shard_id == 0
+            && self.configured_dns_enabled
+            && new_config.effective_dns_enabled()
+            && new_config.dns_listen != self.configured_dns_listen
+        {
             eprintln!(
                 "reload_config: dns_listen changed; keeping current DNS bind address (restart required)"
             );

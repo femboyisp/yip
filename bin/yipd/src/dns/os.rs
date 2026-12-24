@@ -744,6 +744,9 @@ pub struct OsDnsManager {
     stop: Arc<AtomicBool>,
     /// Set by [`Self::shutdown`]: the commands from here on are the last.
     finishing: bool,
+    /// Whether a signal asked yipd to stop. The first setup runs on the
+    /// main thread before the loop that would set `stop`, so it asks too.
+    signalled: fn() -> bool,
 }
 
 impl std::fmt::Debug for OsDnsManager {
@@ -787,6 +790,7 @@ impl OsDnsManager {
             rejected: None,
             stop: Arc::new(AtomicBool::new(false)),
             finishing: false,
+            signalled: yip_io::signal::stop_requested,
         }
     }
 
@@ -1089,7 +1093,7 @@ impl OsDnsManager {
     ) -> Result<CmdOutput, String> {
         // One command may be running when the stop comes, and shutdown() waits
         // for it; no other starts.
-        if self.stop.load(Ordering::Relaxed) && !self.finishing {
+        if (self.stop.load(Ordering::Relaxed) || (self.signalled)()) && !self.finishing {
             return Err("yipd is stopping".to_owned());
         }
         let mut limit = if program == "resolvconf" {
@@ -2683,6 +2687,24 @@ mod tests {
         assert!(mgr.apply_systemd_resolved(&cfg()).is_err());
         assert!(host.with(|h| h.commands.is_empty()));
         assert!(mgr.refresh().is_none());
+    }
+
+    #[test]
+    fn a_stop_signal_interrupts_the_first_setup_but_not_the_restore() {
+        let host = FakeHost::new(|h| {
+            h.programs = ["resolvectl"].into();
+        });
+        let mut mgr = manager(&host);
+        assert!(mgr.reconcile(DnsMode::SystemdResolved, cfg()).active);
+        let applied = host.with(|h| h.commands.len());
+        mgr.signalled = || true;
+        let mut other = cfg();
+        other.mesh_domain = "other.internal".to_owned();
+        assert!(mgr.apply_systemd_resolved(&other).is_err());
+        assert_eq!(host.with(|h| h.commands.len()), applied);
+        // The stop itself still puts the host back.
+        assert!(mgr.shutdown());
+        assert!(host.with(|h| h.commands.len() > applied && h.resolved.is_empty()));
     }
 
     #[test]

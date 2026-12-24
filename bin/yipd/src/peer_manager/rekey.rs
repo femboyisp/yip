@@ -696,6 +696,8 @@ impl PeerManager {
             rk.target
         };
 
+        // Read before `read_response` consumes the handshake.
+        let first_init = rk.hs.cookie_rebuilds() == 0;
         let (established, responder_payload) = match rk.hs.read_response(dg) {
             Ok(t) => t,
             Err(e) => {
@@ -720,9 +722,9 @@ impl PeerManager {
         if !via_relay {
             self.learn_reflexive(idx, observed, now_ms);
         }
-        // Only a rekey Init sent once times a round trip (#558); after a
-        // resend the RTT measured before stays.
-        if rk.last_sent_ms == rk.started_ms {
+        // Only a rekey Init sent once, and not rebuilt for a cookie, times
+        // a round trip (#558); otherwise the RTT measured before stays.
+        if first_init && rk.last_sent_ms == rk.started_ms {
             self.record_rtt(idx, Some((self.ping_clock)().saturating_sub(rk.sent_us)));
         }
 

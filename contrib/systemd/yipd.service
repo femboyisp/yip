@@ -17,6 +17,9 @@ ExecStart=/usr/local/bin/yipd /etc/yip/yipd.conf --control-default /run/yipd/yip
 ExecReload=/bin/kill -HUP $MAINPID
 Restart=always
 RestartSec=3s
+# yipd gives itself 45 s to put the host's routes and DNS back after
+# SIGTERM; the default 90 s is longer than needed, a shorter one cuts it off.
+TimeoutStopSec=50
 
 # Privileges and capabilities
 # CAP_CHOWN gives the control socket to the yip group.
