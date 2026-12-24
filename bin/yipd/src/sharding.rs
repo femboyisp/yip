@@ -1120,6 +1120,21 @@ pub(crate) fn share_with_shards<const CAP: usize>(
     }
 }
 
+/// Shard 0 gets every worker's hold, to set while that worker is too far
+/// behind; a worker gets its own, to obey.
+pub(crate) fn wire_traffic_holds(
+    manager: &mut crate::peer_manager::PeerManager,
+    shard_id: usize,
+    holds: &[TrafficHold],
+) {
+    if shard_id == 0 {
+        manager.worker_holds = holds.iter().skip(1).map(|h| Some(h.clone())).collect();
+        manager.worker_holds.insert(0, None);
+    } else {
+        manager.set_traffic_hold(holds[shard_id].clone());
+    }
+}
+
 /// How many messages shard 0 may owe one worker before it compacts them
 /// ([`owe`]). A queue holds 8192, and only a worker that stopped draining
 /// falls this far behind.
@@ -1639,12 +1654,7 @@ pub fn run_sharded(config: Config, num_shards: usize) -> io::Result<()> {
                 manager.set_metrics(shard_metrics);
                 manager.set_num_shards(num_shards);
                 manager.set_shard_id(shard_id);
-                if shard_id == 0 {
-                    manager.worker_holds = holds.iter().skip(1).map(|h| Some(h.clone())).collect();
-                    manager.worker_holds.insert(0, None);
-                } else {
-                    manager.set_traffic_hold(holds[shard_id].clone());
-                }
+                wire_traffic_holds(&mut manager, shard_id, &holds);
                 // `reload` compares the configured port; the rest uses
                 // the bound one (#467).
                 manager.set_listen_addr(configured_listen);
@@ -2265,6 +2275,44 @@ mod tests {
     use super::*;
     use std::net::SocketAddr;
     use std::str::FromStr;
+
+    /// The peer a session message is about, and whether it is an epoch or
+    /// a confirmation: teardowns, removals and other messages are about no
+    /// peer's session here.
+    #[test]
+    fn session_messages_name_their_peer() {
+        let p = [7u8; 32];
+        let confirm = ShardMsg::EpochConfirmed {
+            peer_pk: p,
+            conn_tag: 3,
+        };
+        let roam = ShardMsg::PeerRoamed {
+            peer_pk: p,
+            addr: "198.51.100.3:443".parse().unwrap(),
+        };
+        assert_eq!(session_peer(&confirm), Some(p));
+        assert_eq!(session_peer(&roam), Some(p));
+        assert_eq!(session_peer(&ShardMsg::SessionDropped(p)), None);
+        assert_eq!(session_peer(&ShardMsg::PeerRemoval(p)), None);
+        assert_eq!(epoch_or_confirm(&confirm), Some((p, false)));
+        assert_eq!(epoch_or_confirm(&roam), None);
+        assert_eq!(epoch_or_confirm(&ShardMsg::SessionDropped(p)), None);
+        let epoch = ShardMsg::SessionEpoch(SessionEpochMsg {
+            peer_pk: p,
+            send_key: [1; 32],
+            recv_key: [1; 32],
+            auth_key: [1; 16],
+            hp_key: [1; 16],
+            endpoint: None,
+            confirmed: true,
+            replay: yip_crypto::SharedReplay::for_peer_shards(2),
+            relay: false,
+            cert_routes_v4: Vec::new(),
+            cert_routes_v4_withheld: false,
+        });
+        assert_eq!(session_peer(&epoch), Some(p));
+        assert_eq!(epoch_or_confirm(&epoch), Some((p, true)));
+    }
 
     #[test]
     fn xdp_startup_note_names_what_was_bound_or_why_not() {
