@@ -474,17 +474,9 @@ impl ControlHandle {
     pub fn drain_and_dispatch(&self, pm: &mut PeerManager, device_name: &str, start_time: Instant) {
         while let Ok(req) = self.try_recv() {
             match req.cmd {
-                ControlCmd::PingPeer {
-                    peer_node_id,
-                    count,
-                    timeout_ms,
-                } => {
-                    pm.start_ping(&peer_node_id, count, timeout_ms, req.responder);
-                    pm.watch_client(req.client);
-                }
-                ControlCmd::TracePath { peer_node_id } => {
-                    pm.start_trace(&peer_node_id, req.responder);
-                    pm.watch_client(req.client);
+                // Answered later, from `tick`: see `handle_control_request`.
+                ControlCmd::PingPeer { .. } | ControlCmd::TracePath { .. } => {
+                    pm.handle_control_request(req);
                 }
                 cmd => {
                     let resp = dispatch_cmd(pm, cmd, device_name, start_time);
@@ -4678,6 +4670,52 @@ mod tests {
 
     use super::*;
 
+    /// RTTs under 10 ms keep a decimal, longer ones do not; none is `--`.
+    #[test]
+    fn fmt_rtt_keeps_a_decimal_under_10_ms() {
+        assert_eq!(fmt_rtt(Some(0.42)), "0.4 ms");
+        assert_eq!(fmt_rtt(Some(9.94)), "9.9 ms");
+        assert_eq!(fmt_rtt(Some(10.0)), "10 ms");
+        assert_eq!(fmt_rtt(Some(42.6)), "43 ms");
+        assert_eq!(fmt_rtt(None), "--");
+    }
+
+    /// A client that closes its control connection mid-ping stops the
+    /// wait, and the request's client token goes with it, so the event
+    /// loop drops the ping (#558).
+    #[test]
+    fn a_client_closing_mid_ping_stops_the_wait() {
+        let (client, server) = UnixStream::pair().unwrap();
+        let (req_tx, req_rx) = channel::<ControlRequest>();
+        let (done_tx, done_rx) = channel();
+        let waiter = thread::spawn(move || {
+            let cmd = ControlCmd::PingPeer {
+                peer_node_id: "peer".into(),
+                count: 5,
+                timeout_ms: 1000,
+            };
+            let _ = done_tx.send(run_on_event_loop(&req_tx, cmd, &server));
+        });
+        // The event loop holds the request (and its responder) unanswered.
+        let req = req_rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("the request reaches the event loop");
+        assert!(req.client.upgrade().is_some(), "client still there");
+        assert!(done_rx
+            .recv_timeout(std::time::Duration::from_millis(300))
+            .is_err());
+        drop(client);
+        let got = done_rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("the wait stops once the client has gone");
+        assert!(
+            matches!(&got, Err((_, msg)) if msg == "client went away"),
+            "{got:?}"
+        );
+        assert!(req.client.upgrade().is_none(), "client token dropped");
+        waiter.join().unwrap();
+    }
+
     fn setup_test_peer_manager() -> (PeerManager, Instant) {
         (
             crate::peer_manager::testutil::test_peer_manager(),
@@ -4975,7 +5013,7 @@ mod tests {
         };
         let resp = dispatch_cmd(&mut pm, set_tr_cmd, "yip0", start);
         assert!(matches!(resp, ControlResponse::Ack { .. }));
-        assert_eq!(pm.peer_stats()[1].transport, "TLS Over Proxy");
+        assert_eq!(pm.peer_stats()[1].transport, "None (set: TLS Over Proxy)");
 
         // Remove peer using alias instead of hex key
         let rm_cmd = ControlCmd::RemovePeer {

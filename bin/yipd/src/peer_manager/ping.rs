@@ -141,8 +141,12 @@ pub(super) struct PingRun {
     rtt_us: Vec<Option<u64>>,
     /// When the next probe is due.
     next_send_us: u64,
-    /// No more probes go out: the session closed.
-    stopped: bool,
+    /// No more probes go out, and why (the session closed, the peer was
+    /// removed, no way to send to it).
+    stopped: Option<&'static str>,
+    /// The path each probe sent went out on ([`PeerManager::rtt_path_key`]):
+    /// a reply, or a loss of every probe, says nothing about another path.
+    paths: Vec<(bool, Option<SocketAddr>)>,
     /// Answer as a trace with this hop, not as a ping.
     trace: Option<TraceHop>,
     responder: Sender<ControlResponse>,
@@ -155,7 +159,7 @@ pub(super) struct PingRun {
 
 impl PingRun {
     fn done(&self, now_us: u64) -> bool {
-        let all_sent = self.stopped || self.sent_at.len() >= self.count as usize;
+        let all_sent = self.stopped.is_some() || self.sent_at.len() >= self.count as usize;
         all_sent
             && self
                 .sent_at
@@ -170,7 +174,10 @@ impl PingRun {
         if let Some(hop) = &self.trace {
             let rtt = replies.first().copied().flatten();
             let hint = match (self.sent_at.is_empty(), rtt) {
-                (true, _) => Some("no probe sent: the session closed".to_string()),
+                (true, _) => Some(format!(
+                    "no probe sent: {}",
+                    self.stopped.unwrap_or("no way to the peer")
+                )),
                 (false, None) => Some(NO_REPLY_HINT.to_string()),
                 (false, Some(_)) => None,
             };
@@ -205,17 +212,16 @@ impl PingRun {
             let var = samples.iter().map(|s| (s - avg).powi(2)).sum::<f64>() / n;
             (Some(min), Some(avg), Some(max), Some(var.sqrt()))
         };
-        let hint = if sent == 0 {
-            Some("no probe sent: the session closed".to_string())
-        } else if received == 0 {
-            Some(NO_REPLY_HINT.to_string())
-        } else if self.stopped && sent < self.count {
-            Some(format!(
-                "the session closed after {sent} of {} probes",
-                self.count
-            ))
-        } else {
-            None
+        let count = self.count;
+        let hint = match (self.stopped, sent, received) {
+            (Some(why), 0, _) => Some(format!("no probe sent: {why}")),
+            (None, 0, _) => Some("no probe sent".to_string()),
+            (Some(why), _, 0) => Some(format!(
+                "{NO_REPLY_HINT}; then {why} after {sent} of {count} probes"
+            )),
+            (None, _, 0) => Some(NO_REPLY_HINT.to_string()),
+            (Some(why), _, _) => Some(format!("{why} after {sent} of {count} probes")),
+            (None, _, _) => None,
         };
         ControlResponse::PingPeer {
             ok: true,
@@ -336,7 +342,8 @@ impl PeerManager {
             sent_at: Vec::new(),
             rtt_us: Vec::new(),
             next_send_us: 0,
-            stopped: false,
+            stopped: None,
+            paths: Vec::new(),
             trace,
             responder: responder.clone(),
             client: None,
@@ -364,7 +371,10 @@ impl PeerManager {
         let now = (self.ping_clock)();
         for i in 0..self.pings.len() {
             let run = &self.pings[i];
-            if run.stopped || run.sent_at.len() >= run.count as usize || now < run.next_send_us {
+            if run.stopped.is_some()
+                || run.sent_at.len() >= run.count as usize
+                || now < run.next_send_us
+            {
                 continue;
             }
             let Ok(seq) = u16::try_from(run.sent_at.len()) else {
@@ -375,29 +385,46 @@ impl PeerManager {
             };
             let payload = encode_echo(run.id, seq, nonce);
             let pk = run.peer_pk;
-            let sent = self
-                .index_of_pubkey(&pk)
-                .and_then(|idx| self.seal_to_peer(idx, INNER_TYPE_ECHO_REQUEST, &payload, None))
-                .map(|d| self.tick_egress.push(d))
-                .is_some();
+            let sent = match self.index_of_pubkey(&pk) {
+                None => Err("the peer was removed"),
+                Some(idx) if !matches!(self.peers[idx].state, PeerSessionState::Established(_)) => {
+                    Err("the session closed")
+                }
+                Some(idx) => {
+                    let path = self.rtt_path_key(idx);
+                    match self.seal_to_peer(idx, INNER_TYPE_ECHO_REQUEST, &payload, None) {
+                        Some(d) => {
+                            self.tick_egress.push(d);
+                            Ok(path)
+                        }
+                        None => Err("no way to send to the peer"),
+                    }
+                }
+            };
             let run = &mut self.pings[i];
-            if sent {
-                run.sent_at.push(now);
-                run.nonces.push(nonce);
-                run.rtt_us.push(None);
-                run.next_send_us = now.saturating_add(PING_INTERVAL_MS * 1000);
-            } else {
-                run.stopped = true;
+            match sent {
+                Ok(path) => {
+                    run.sent_at.push(now);
+                    run.nonces.push(nonce);
+                    run.paths.push(path);
+                    run.rtt_us.push(None);
+                    run.next_send_us = now.saturating_add(PING_INTERVAL_MS * 1000);
+                }
+                Err(why) => run.stopped = Some(why),
             }
         }
         let mut i = 0;
         while i < self.pings.len() {
             if self.pings[i].done(now) {
                 let run = self.pings.swap_remove(i);
-                // Not one reply: the RTT measured before no longer holds.
+                // Not one reply: the RTT measured before no longer holds,
+                // if every probe went out on the path the peer is on now.
                 if !run.sent_at.is_empty() && run.rtt_us.iter().all(Option::is_none) {
                     if let Some(idx) = self.index_of_pubkey(&run.peer_pk) {
-                        self.record_rtt(idx, None);
+                        let path = self.rtt_path_key(idx);
+                        if run.paths.iter().all(|p| *p == path) {
+                            self.record_rtt(idx, None);
+                        }
                     }
                 }
                 let _ = run.responder.send(run.response());
@@ -447,7 +474,10 @@ impl PeerManager {
     /// full control bucket ([`OBF_MTU_BUDGET`], what every obfuscated probe
     /// is padded to) is answered. Its reply is then that long too, which
     /// leaves no room under the padding budget: neither the random pad nor
-    /// a DAITA bucket adds a byte, so the reply is never larger on the wire.
+    /// a DAITA bucket adds a byte, so on a direct path the reply datagram is
+    /// never larger than the request's. Through a relay, our `RelaySend`
+    /// to the relay carries 16 bytes more relay header than the
+    /// `RelayDeliver` we got (33 against 17); the relay strips it again.
     pub(super) fn on_echo_request(
         &mut self,
         idx: usize,
@@ -510,8 +540,12 @@ impl PeerManager {
         let rtt = now.saturating_sub(sent);
         if slot.is_none() && rtt <= run.timeout_us {
             *slot = Some(rtt);
-            // The peer's RTT as `peers`, `routes` and `topology` show it.
-            self.record_rtt(idx, Some(rtt));
+            let probe_path = run.paths.get(seq).copied();
+            // The peer's RTT as `peers`, `routes` and `topology` show it,
+            // if the peer is still on the path the probe took.
+            if probe_path == Some(self.rtt_path_key(idx)) {
+                self.record_rtt(idx, Some(rtt));
+            }
         }
     }
 }
@@ -600,11 +634,21 @@ mod tests {
                 samples,
                 replies,
                 min_rtt_ms,
+                avg_rtt_ms,
                 max_rtt_ms,
+                stddev_rtt_ms,
                 hint,
                 ..
             } => {
                 assert_eq!((sent, received), (3, 3));
+                // Mean 41/3; population deviation sqrt(296)/3.
+                let close =
+                    |got: Option<f64>, want: f64| (got.expect("measured") - want).abs() < 1e-9;
+                assert!(close(avg_rtt_ms, 41.0 / 3.0), "{avg_rtt_ms:?}");
+                assert!(
+                    close(stddev_rtt_ms, 296f64.sqrt() / 3.0),
+                    "{stddev_rtt_ms:?}"
+                );
                 assert_eq!(packet_loss_pct, Some(0.0));
                 assert_eq!(samples, vec![7.0, 13.0, 21.0]);
                 assert_eq!(replies, vec![Some(7.0), Some(13.0), Some(21.0)]);
@@ -798,6 +842,130 @@ mod tests {
         assert_eq!(udp_out(&b.on_udp(ep_a, &d.bytes, 1500)).len(), 1);
     }
 
+    /// The per-peer echo budget is pruned of windows older than a second
+    /// once it holds more than one entry per peer plus 64, not before.
+    #[test]
+    fn the_echo_budget_is_pruned() {
+        let (mut a, mut b, ep_a, _ep_b, _) = pair();
+        let idx = a.index_of_pubkey(&b.local_pub).unwrap();
+        let limit = b.peers.len() + 64;
+        let key = |i: usize| {
+            let mut k = [0xEEu8; 32];
+            k[..8].copy_from_slice(&(i as u64).to_le_bytes());
+            k
+        };
+        let mut echo = |b: &mut PeerManager, seq: u16, now_ms: u64| {
+            let d = a
+                .seal_to_peer(idx, INNER_TYPE_ECHO_REQUEST, &encode_echo(9, seq, 0), None)
+                .unwrap();
+            udp_out(&b.on_udp(ep_a, &d.bytes, now_ms)).len()
+        };
+        // At the limit: nothing pruned.
+        for i in 0..limit {
+            b.echo_budget.insert(key(i), (0, 1));
+        }
+        assert_eq!(echo(&mut b, 0, 5_000), 1);
+        assert_eq!(b.echo_budget.len(), limit + 1);
+        // Past it: stale windows go, a window under a second old stays.
+        b.echo_budget.insert(key(limit), (4_500, 1));
+        assert_eq!(echo(&mut b, 1, 5_000), 1);
+        let mut left: Vec<_> = b.echo_budget.keys().copied().collect();
+        left.sort_unstable();
+        let mut want = vec![key(limit), b.peers[0].pubkey];
+        want.sort_unstable();
+        assert_eq!(left, want);
+    }
+
+    /// A reply or a full loss on a path the peer has since left neither
+    /// records nor erases the RTT shown for its current path.
+    #[test]
+    fn a_probe_on_another_path_does_not_touch_the_rtt() {
+        let (mut a, mut b, ep_a, ep_b, target) = pair();
+        let other = (true, None);
+        // A reply to a probe sent on another path: counted, not recorded
+        // (the handshake's RTT, if any, stays).
+        let before = a.peer_stats()[0].rtt_ms;
+        assert_ne!(before, Some(9.0));
+        let (tx, rx) = channel();
+        a.start_ping(&target, 1, 1000, tx);
+        let probe = probes(&mut a, ep_b);
+        a.pings[0].paths[0] = other;
+        advance_ms(9);
+        let reply = answer(&mut b, ep_a, &probe[0]);
+        let _ = a.on_udp(ep_b, &reply[0], 0);
+        let _ = a.tick(0);
+        match result(&rx) {
+            ControlResponse::PingPeer { samples, .. } => assert_eq!(samples, vec![9.0]),
+            other => panic!("expected a ping result, got {other:?}"),
+        }
+        assert_eq!(a.peer_stats()[0].rtt_ms, before, "not recorded");
+        // Measured on the current path, then a full loss on another one.
+        ping_once(&mut a, &mut b, ep_a, ep_b, &target, 12_000);
+        let (tx, rx) = channel();
+        a.start_ping(&target, 1, 100, tx);
+        assert_eq!(probes(&mut a, ep_b).len(), 1);
+        a.pings[0].paths[0] = other;
+        advance_ms(100);
+        let _ = a.tick(0);
+        let _ = result(&rx);
+        assert_eq!(a.peer_stats()[0].rtt_ms, Some(12.0), "not erased");
+    }
+
+    /// Several peers: one direct, one relayed, one without a session.
+    /// The average is over the measured ones; each shows its real path.
+    #[test]
+    fn topology_and_peers_over_several_peers() {
+        let kp = yip_crypto::generate_keypair();
+        let cfgs = [
+            peer_cfg(31, "10.0.0.31:1000"),
+            peer_cfg(32, "10.0.0.32:1000"),
+            peer_cfg(33, "10.0.0.33:1000"),
+        ];
+        let mut pm = PeerManager::new(
+            kp.private,
+            kp.public,
+            &cfgs,
+            TunnelMode::L3Tun,
+            None,
+            None,
+            false,
+        );
+        for (idx, tag) in [(0usize, 0x31u64), (1, 0x32)] {
+            let ep = pm.peers[idx].endpoint.unwrap();
+            let dp = fake_established_dataplane(tag, ep);
+            pm.peers[idx].state = PeerSessionState::Established(Box::new(
+                crate::epoch::EpochSet::new(Box::new(dp), 0),
+            ));
+            pm.by_tag.insert(tag, idx);
+        }
+        pm.peers[1].relay = true;
+        pm.record_rtt(0, Some(10_000));
+        pm.record_rtt(1, Some(30_000));
+        let topo = pm.topology("yip0");
+        assert_eq!((topo.direct_peers, topo.relay_peers), (1, 1));
+        assert_eq!(topo.avg_rtt_ms, Some(20.0));
+        let metrics: Vec<_> = topo.links.iter().map(|l| l.metric).collect();
+        assert_eq!(metrics, vec![Some(10 + 10), Some(100 + 30 * 2), None]);
+        let shown = |pm: &PeerManager| -> Vec<String> {
+            pm.peer_stats().into_iter().map(|s| s.transport).collect()
+        };
+        assert_eq!(shown(&pm), ["Direct UDP", "Relay", "None"]);
+        // A set-transport label does not hide the real path.
+        for pk in [[31u8; 32], [32; 32], [33; 32]] {
+            pm.set_peer_transport(&pk, "tls".into());
+        }
+        assert_eq!(
+            shown(&pm),
+            [
+                "Direct UDP (set: tls)",
+                "Relay (set: tls)",
+                "None (set: tls)"
+            ]
+        );
+        pm.set_carrier(Some("QUIC"));
+        assert_eq!(shown(&pm)[0], "QUIC (set: tls)");
+    }
+
     #[test]
     fn malformed_echo_payloads_are_dropped() {
         let (mut a, mut b, ep_a, _ep_b, _) = pair();
@@ -948,7 +1116,7 @@ mod tests {
         pm.peers[0].relay = true;
         assert_eq!(pm.routes()[0].margin, None, "relayed: not fixed");
         pm.peers[0].relay = false;
-        pm.set_carrier("TLS");
+        pm.set_carrier(Some("TLS"));
         assert_eq!(pm.routes()[0].margin, None, "TLS: not fixed");
         assert_eq!(
             test_peer_manager().routes()[0].margin,
@@ -963,7 +1131,7 @@ mod tests {
     fn the_carrier_is_the_transport_shown() {
         for carrier in ["QUIC", "TLS"] {
             let (mut a, mut b, ep_a, ep_b, target) = pair();
-            a.set_carrier(carrier);
+            a.set_carrier(Some(carrier));
             assert_eq!(a.peer_stats()[0].transport, carrier);
             assert_eq!(a.routes()[0].margin, None);
             let (tx, rx) = channel();
@@ -1335,7 +1503,12 @@ mod tests {
                 } => {
                     assert_eq!((sent, received), (1, 1), "{name}");
                     assert_eq!(packet_loss_pct, Some(0.0), "{name}");
-                    assert!(hint.unwrap().contains("closed after 1 of 3"), "{name}");
+                    let want = if name == "drop" {
+                        "the session closed after 1 of 3 probes"
+                    } else {
+                        "the peer was removed after 1 of 3 probes"
+                    };
+                    assert_eq!(hint.as_deref(), Some(want), "{name}");
                 }
                 other => panic!("{name}: expected a ping result, got {other:?}"),
             }
@@ -1349,11 +1522,30 @@ mod tests {
             ControlResponse::PingPeer {
                 sent,
                 packet_loss_pct,
+                hint,
                 ..
             } => {
                 assert_eq!(sent, 0);
                 assert_eq!(packet_loss_pct, None, "nothing sent: no loss figure");
+                assert_eq!(hint.as_deref(), Some("no probe sent: the session closed"));
             }
+            other => panic!("expected a ping result, got {other:?}"),
+        }
+        // Unanswered probes, then the session closes: both are said.
+        let (mut a, _b, _, ep_b, target) = pair();
+        let (tx, rx) = channel();
+        a.start_ping(&target, 3, 100, tx);
+        assert_eq!(probes(&mut a, ep_b).len(), 1);
+        a.drop_session(0, 0);
+        advance_ms(PING_INTERVAL_MS);
+        let _ = a.tick(0);
+        match result(&rx) {
+            ControlResponse::PingPeer { hint, .. } => assert_eq!(
+                hint,
+                Some(format!(
+                    "{NO_REPLY_HINT}; then the session closed after 1 of 3 probes"
+                ))
+            ),
             other => panic!("expected a ping result, got {other:?}"),
         }
     }
@@ -1438,6 +1630,42 @@ mod tests {
         a.start_ping(&target, 1, 1000, tx);
         assert!(rx.try_recv().is_err(), "not refused as busy");
         assert_eq!(a.pings.len(), MAX_PINGS_IN_FLIGHT);
+    }
+
+    /// A ping or trace asked over the control socket is tied to its client:
+    /// once the client disconnects the run is dropped (its responder with it).
+    #[test]
+    fn a_control_request_ties_the_run_to_its_client() {
+        for trace in [false, true] {
+            let (mut a, _b, _, ep_b, target) = pair();
+            let cmd = if trace {
+                crate::control::ControlCmd::TracePath {
+                    peer_node_id: target,
+                }
+            } else {
+                crate::control::ControlCmd::PingPeer {
+                    peer_node_id: target,
+                    count: 5,
+                    timeout_ms: 1000,
+                }
+            };
+            let (tx, rx) = channel();
+            let alive = std::sync::Arc::new(());
+            a.handle_control_request(crate::control::ControlRequest {
+                cmd,
+                responder: tx,
+                client: std::sync::Arc::downgrade(&alive),
+            });
+            let _ = probes(&mut a, ep_b);
+            assert_eq!(a.pings.len(), 1);
+            drop(alive);
+            let _ = a.tick(0);
+            assert!(a.pings.is_empty(), "dropped with its client");
+            assert!(matches!(
+                rx.try_recv(),
+                Err(std::sync::mpsc::TryRecvError::Disconnected)
+            ));
+        }
     }
 
     /// On a sharded node a worker shard hands a probe to shard 0, which

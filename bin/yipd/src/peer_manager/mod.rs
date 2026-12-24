@@ -1688,27 +1688,37 @@ impl PeerManager {
         }
     }
 
-    /// The path a round trip measured now is on: see [`Self::measured_rtt_us`].
-    fn rtt_path_key(p: &Peer) -> (bool, Option<SocketAddr>) {
-        (p.relay, p.endpoint)
+    /// The path peer `idx` is on now, as a round trip is keyed by: relayed
+    /// and through which relay, or direct to which endpoint. See
+    /// [`Self::measured_rtt_us`].
+    pub(super) fn rtt_path_key(&self, idx: usize) -> (bool, Option<SocketAddr>) {
+        let p = &self.peers[idx];
+        if p.relay {
+            (true, self.relay_addr(idx))
+        } else {
+            (false, p.endpoint)
+        }
     }
 
     /// Record (or, with `None`, forget) the round trip to peer `idx`, as
     /// measured on its current path.
     pub(super) fn record_rtt(&mut self, idx: usize, rtt_us: Option<u64>) {
+        let key = self.rtt_path_key(idx);
         let p = &mut self.peers[idx];
         p.rtt_us = rtt_us;
-        p.rtt_path = Self::rtt_path_key(p);
+        p.rtt_path = key;
         self.peer_stats_dirty = true;
     }
 
-    /// The last round trip measured to `p`, in microseconds, if it still
-    /// holds: the session that measured it is up and the peer is on the
-    /// same path (relay or endpoint) as then. A drop, a switch between
-    /// direct and relayed, or a roam to another endpoint voids it (#558).
-    fn measured_rtt_us(p: &Peer) -> Option<u64> {
+    /// The last round trip measured to peer `idx`, in microseconds, if it
+    /// still holds: the session that measured it is up and the peer is on
+    /// the same path as then (the same relay, or the same endpoint). A
+    /// drop, a switch between direct and relayed, a relay failover or a
+    /// roam voids it (#558).
+    fn measured_rtt_us(&self, idx: usize) -> Option<u64> {
+        let p = &self.peers[idx];
         if !matches!(p.state, PeerSessionState::Established(_))
-            || p.rtt_path != Self::rtt_path_key(p)
+            || p.rtt_path != self.rtt_path_key(idx)
         {
             return None;
         }
@@ -1719,16 +1729,16 @@ impl PeerManager {
     /// so a peer that moves away from a path and back does not show the
     /// old figure again.
     fn forget_stale_rtts(&mut self) {
-        for p in &mut self.peers {
-            if p.rtt_us.is_some() && Self::measured_rtt_us(p).is_none() {
-                p.rtt_us = None;
+        for idx in 0..self.peers.len() {
+            if self.peers[idx].rtt_us.is_some() && self.measured_rtt_us(idx).is_none() {
+                self.peers[idx].rtt_us = None;
             }
         }
     }
 
     /// [`Self::measured_rtt_us`] in milliseconds.
-    fn measured_rtt_ms(p: &Peer) -> Option<f64> {
-        Self::measured_rtt_us(p).map(|us| us as f64 / 1000.0)
+    fn measured_rtt_ms(&self, idx: usize) -> Option<f64> {
+        self.measured_rtt_us(idx).map(|us| us as f64 / 1000.0)
     }
 
     /// The relay peer `idx`'s traffic goes through, if known.
@@ -1814,7 +1824,9 @@ impl PeerManager {
                     relayed: path == PeerPath::Relayed,
                     mtu: self.mtu as u16,
                     margin: self.wire_margin(p),
-                    metric: Self::measured_rtt_ms(p).map(|rtt| Self::rtt_metric(direct, rtt)),
+                    metric: self
+                        .measured_rtt_ms(idx)
+                        .map(|rtt| Self::rtt_metric(direct, rtt)),
                 }
             })
             .collect()
@@ -1848,7 +1860,7 @@ impl PeerManager {
         let mut measured: Vec<f64> = Vec::new();
         let total_peers = self.peers.len();
 
-        for p in &self.peers {
+        for (idx, p) in self.peers.iter().enumerate() {
             let path = Self::path_of(p);
             match path {
                 PeerPath::Direct => direct_peers += 1,
@@ -1856,7 +1868,7 @@ impl PeerManager {
                 PeerPath::NoPath => {}
             }
             let direct = path == PeerPath::Direct;
-            let rtt = Self::measured_rtt_ms(p);
+            let rtt = self.measured_rtt_ms(idx);
             measured.extend(rtt);
 
             let hex_id: String = p.pubkey[..8].iter().map(|b| format!("{b:02x}")).collect();
@@ -3281,16 +3293,21 @@ impl PeerManager {
         (self.data_symbol_size, self.data_symbol_pinned)
     }
 
-    /// The rendezvous/relay servers' addresses, as configured now.
-    pub fn rendezvous_addrs(&self) -> Vec<SocketAddr> {
-        self.rdv_server_addrs.clone()
+    /// Whether `src` is one of the rendezvous/relay servers configured now.
+    pub fn is_rendezvous_src(&self, src: SocketAddr) -> bool {
+        self.rdv_server_addrs.contains(&src)
     }
 
     /// Name what carries the tunnel when it is not raw UDP ("QUIC",
     /// "TLS"): `peers`, `routes` and `trace` show it as the transport, and
     /// no fixed wire margin is reported (#558).
-    pub fn set_carrier(&mut self, carrier: &'static str) {
-        self.carrier = Some(carrier);
+    pub fn set_carrier(&mut self, carrier: Option<&'static str>) {
+        self.carrier = carrier;
+    }
+
+    /// What [`Self::set_carrier`] set: `None` for raw UDP.
+    pub fn carrier(&self) -> Option<&'static str> {
+        self.carrier
     }
 
     /// Tell the manager the transport carries no datagram over `len` bytes
@@ -4203,28 +4220,27 @@ impl PeerManager {
         let now_s = now_secs();
         self.peers
             .iter()
-            .map(|p| {
+            .enumerate()
+            .map(|(idx, p)| {
                 let state_str = match &p.state {
                     PeerSessionState::Idle => PeerState::Idle.as_str(),
                     PeerSessionState::Handshaking(_) => PeerState::Handshaking.as_str(),
                     PeerSessionState::Established(_) => PeerState::Established.as_str(),
                 };
-                let transport = if let Some(t) = &p.transport_name {
-                    t.clone()
-                } else if p.relay {
-                    "Relay".to_string()
-                } else if let Some(c) = self.carrier {
-                    c.to_string()
-                } else if let Some(kind) = p.path_kind {
-                    match kind {
-                        PathKind::Direct => "Direct UDP".to_string(),
-                        PathKind::Punched => "Holepunched UDP".to_string(),
-                        PathKind::Relayed => "Relayed".to_string(),
-                    }
-                } else if p.endpoint.is_some() {
-                    "Direct UDP".to_string()
-                } else {
-                    "None".to_string()
+                // The real path, as `routes` shows it (#558); a label set
+                // with `set-transport` follows in parentheses.
+                let path = match Self::path_of(p) {
+                    PeerPath::NoPath => "None".to_string(),
+                    PeerPath::Relayed => "Relay".to_string(),
+                    PeerPath::Direct => match (self.carrier, p.path_kind) {
+                        (Some(c), _) => c.to_string(),
+                        (None, Some(PathKind::Punched)) => "Holepunched UDP".to_string(),
+                        (None, _) => "Direct UDP".to_string(),
+                    },
+                };
+                let transport = match &p.transport_name {
+                    Some(label) => format!("{path} (set: {label})"),
+                    None => path,
                 };
 
                 let (fec_ratio_pct, fec_recovered) = match &p.state {
@@ -4275,7 +4291,7 @@ impl PeerManager {
                     rx_packets: p.rx_packets,
                     fec_recovered,
                     transport,
-                    rtt_ms: Self::measured_rtt_ms(p),
+                    rtt_ms: self.measured_rtt_ms(idx),
                     fec_ratio_pct,
                     cert_status,
                     allowed_ips,

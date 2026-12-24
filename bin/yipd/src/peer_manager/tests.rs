@@ -16,7 +16,8 @@ fn test_peer_manager_transport_helpers() {
         .iter()
         .find(|s| s.public_key == cfg.public_key)
         .unwrap();
-    assert_eq!(found.transport, "Holepunched UDP");
+    // No session: no path; the label set follows it (#558).
+    assert_eq!(found.transport, "None (set: Holepunched UDP)");
 
     pm.set_peer_transport(&cfg.public_key, "TLS (REALITY)".into());
     let stats2 = pm.peer_stats();
@@ -24,7 +25,7 @@ fn test_peer_manager_transport_helpers() {
         .iter()
         .find(|s| s.public_key == cfg.public_key)
         .unwrap();
-    assert_eq!(found2.transport, "TLS (REALITY)");
+    assert_eq!(found2.transport, "None (set: TLS (REALITY))");
     assert_eq!(
         found2.cert_status, "static key",
         "no membership directory: no certificate to show"

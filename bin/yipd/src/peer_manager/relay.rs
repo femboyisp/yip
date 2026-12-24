@@ -2534,6 +2534,55 @@ mod tests {
         pm
     }
 
+    /// A relay failover voids the RTT measured through the first relay
+    /// (#558): the path key names the relay, not only "relayed".
+    #[test]
+    fn a_relay_failover_forgets_the_rtt() {
+        let mut pm = relayed_peer_two_relays();
+        let both = [mock_server(), mock_server2()];
+        let out = pm
+            .tick(0)
+            .map(<[EgressDatagram]>::to_vec)
+            .unwrap_or_default();
+        answer_self_lookups(&mut pm, &out, &both, 0);
+        pm.peers[0].relay_track.rx_slot = None;
+        pm.peers[0].relay_track.found = 0b01;
+        assert_eq!(pm.relay_slot(0), Some(0));
+        assert_eq!(pm.relay_addr(0), Some(mock_server()));
+        pm.record_rtt(0, Some(12_000));
+        assert_eq!(pm.peer_stats()[0].rtt_ms, Some(12.0));
+        assert_eq!(pm.routes()[0].metric, Some(100 + 12 * 2), "relayed metric");
+        // Fail over to the secondary.
+        pm.peers[0].relay_track.found = 0b10;
+        assert_eq!(pm.relay_addr(0), Some(mock_server2()));
+        assert_eq!(pm.peer_stats()[0].rtt_ms, None);
+        assert_eq!(pm.routes()[0].metric, None);
+        assert_eq!(pm.topology("yip0").links[0].rtt_ms, None);
+        // And back: the figure from the first relay does not return.
+        let _ = pm.tick(0);
+        pm.peers[0].relay_track.found = 0b01;
+        assert_eq!(pm.peer_stats()[0].rtt_ms, None, "forgotten");
+    }
+
+    /// Without relay clients (a worker shard), the relay is the one shard 0
+    /// announced for the peer if configured, else the first configured.
+    #[test]
+    fn relay_addr_without_relay_clients() {
+        let mut pm = relayed_peer_two_relays();
+        pm.relays = crate::relay_set::RelaySet::new(Vec::new());
+        pm.rdv_server_addrs = vec![mock_server(), mock_server2()];
+        pm.peers[0].relay_track.via = Some(mock_server2());
+        assert_eq!(pm.relay_addr(0), Some(mock_server2()));
+        pm.peers[0].relay_track.via = Some("192.0.2.200:9".parse().unwrap());
+        assert_eq!(pm.relay_addr(0), Some(mock_server()), "not configured");
+        pm.peers[0].relay_track.via = None;
+        assert_eq!(pm.relay_addr(0), Some(mock_server()));
+        assert!(pm.is_rendezvous_src(mock_server2()));
+        assert!(!pm.is_rendezvous_src("192.0.2.200:9".parse().unwrap()));
+        pm.rdv_server_addrs.clear();
+        assert_eq!(pm.relay_addr(0), None);
+    }
+
     #[test]
     fn a_relayed_peer_on_the_secondary_makes_it_carrying() {
         let mut pm = relayed_peer_two_relays();

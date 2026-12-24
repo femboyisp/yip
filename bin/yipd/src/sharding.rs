@@ -738,6 +738,32 @@ pub(crate) fn push_spsc<const CAP: usize>(
     }
 }
 
+/// Forward a datagram a worker shard does not handle to shard 0, and wake
+/// shard 0 for it unless it came from a relay: relayed bulk data takes this
+/// path too and must not wake shard 0 per packet (#558). Whether it was
+/// queued.
+fn forward_to_shard0<const CAP: usize>(
+    tx: &yip_io::spsc::SpscProducer<OutboundPacket, CAP>,
+    msg: OutboundPacket,
+    from_relay: bool,
+    wake: &yip_io::epoll::EventWake,
+) -> bool {
+    let pushed = push_spsc(tx, msg);
+    if pushed && !from_relay {
+        wake.wake();
+    }
+    pushed
+}
+
+/// On shard 0, consume a worker's wake (its fd reported ready as `other`)
+/// before the inboxes are read, so nothing it forwarded is missed and the
+/// next wake writes again.
+fn take_shard0_wake(shard_id: usize, other_ready: bool, wake: &yip_io::epoll::EventWake) {
+    if shard_id == 0 && other_ready {
+        wake.drain();
+    }
+}
+
 /// Coalesced timer for 20 Hz cadence ticks under multi-core packet traffic.
 #[derive(Debug, Clone)]
 pub struct CoalescedTimer {
@@ -1390,9 +1416,6 @@ pub fn run_sharded(config: Config, num_shards: usize) -> io::Result<()> {
                 if shard_id == 0 {
                     poller.add(shard0_wake.fd(), shard0_wake.fd() as u64)?;
                 }
-                // Datagrams from a relay are forwarded to shard 0 too, bulk
-                // data included: those do not wake it (#558).
-                let relay_srcs = manager.rendezvous_addrs();
                 // Whether the AF_XDP sockets are in the epoll set. While the
                 // loop spins (wait(0)) it reads the RX rings directly, so
                 // they are taken out: a socket nobody sleeps on costs the
@@ -1512,9 +1535,7 @@ pub fn run_sharded(config: Config, num_shards: usize) -> io::Result<()> {
 
                     // Consume a worker's wake before the inboxes are read
                     // below (step 3), so nothing it forwarded is missed.
-                    if shard_id == 0 && ready.other {
-                        shard0_wake.drain();
-                    }
+                    take_shard0_wake(shard_id, ready.other, &shard0_wake);
 
                     // Refresh cached_now_ms upon reactor wakeup
                     let wakeup_now = std::time::Instant::now();
@@ -1569,16 +1590,15 @@ pub fn run_sharded(config: Config, num_shards: usize) -> io::Result<()> {
                                     ) {
                                         crate::peer_manager::ShardUdpOutcome::ForwardToShard0 => {
                                             if let Some(Some(ref tx)) = tx_channels.first() {
-                                                if push_spsc(
+                                                let _ = forward_to_shard0(
                                                     tx,
                                                     ShardMsg::PeerDatagram(
                                                         payload.to_vec(),
                                                         dg.src,
                                                     ),
-                                                ) && !relay_srcs.contains(&dg.src)
-                                                {
-                                                    shard0_wake.wake();
-                                                }
+                                                    manager.is_rendezvous_src(dg.src),
+                                                    &shard0_wake,
+                                                );
                                             }
                                             continue;
                                         }
@@ -2093,6 +2113,49 @@ mod tests {
     use super::*;
     use std::net::SocketAddr;
     use std::str::FromStr;
+
+    /// Whether `wake`'s fd is readable now (a wake is pending).
+    fn woken(wake: &yip_io::epoll::EventWake) -> bool {
+        let ep = yip_io::epoll::Epoll::create().unwrap();
+        ep.add(wake.fd(), 1).unwrap();
+        let mut ready = Vec::new();
+        ep.wait_tokens(0, &mut ready).unwrap();
+        !ready.is_empty()
+    }
+
+    /// A worker's forward wakes shard 0, unless it came from a relay or
+    /// was not queued (#558).
+    #[test]
+    fn a_forward_to_shard0_wakes_it_unless_relayed() {
+        let src: SocketAddr = "192.0.2.1:9".parse().unwrap();
+        let msg = || ShardMsg::PeerDatagram(vec![1, 2, 3], src);
+        let (tx, rx) = yip_io::spsc::spsc_channel::<OutboundPacket, 2>();
+        let wake = yip_io::epoll::EventWake::new().unwrap();
+        assert!(forward_to_shard0(&tx, msg(), true, &wake));
+        assert!(!woken(&wake), "relayed: no wake");
+        assert!(forward_to_shard0(&tx, msg(), false, &wake));
+        assert!(woken(&wake), "direct: wakes shard 0");
+        wake.drain();
+        // The ring (capacity 2) is full now: not queued, no wake.
+        assert!(!forward_to_shard0(&tx, msg(), false, &wake));
+        assert!(!woken(&wake), "not queued: no wake");
+        drop(rx);
+    }
+
+    /// Only shard 0, and only when its wake fd was reported, consumes it.
+    #[test]
+    fn only_shard0_consumes_a_reported_wake() {
+        let wake = yip_io::epoll::EventWake::new().unwrap();
+        wake.wake();
+        take_shard0_wake(1, true, &wake);
+        assert!(woken(&wake), "a worker shard leaves it");
+        take_shard0_wake(0, false, &wake);
+        assert!(woken(&wake), "not reported: left for the next wait");
+        take_shard0_wake(0, true, &wake);
+        assert!(!woken(&wake), "consumed");
+        wake.wake();
+        assert!(woken(&wake), "the next wake writes again");
+    }
 
     #[test]
     fn xdp_startup_note_names_what_was_bound_or_why_not() {

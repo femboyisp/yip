@@ -397,6 +397,14 @@ exclude_re = [
     "bin/yipd/src/control\\.rs:.*replace run_cli_top -> Result<\\(\\), CliError> with ",
     # 54. Zeroizing Drop on Config (#484, same as #42/#43/#44: erases freed memory).
     "bin/yipd/src/config\\.rs:.*replace <impl Drop for Config>::drop with \\(\\)",
+    # 55. yip-io epoll helpers (#558), equivalent:
+    #     - `EFD_NONBLOCK | EFD_CLOEXEC` and `POLLHUP | POLLERR` to `^`: each
+    #       pair is two distinct single-bit flags, so OR and XOR are equal.
+    #     - `r > 0` to `>=` in peer_hung_up: on `r == 0` (or -1) poll left
+    #       `revents` at the 0 it was set to, so the mask test is false
+    #       either way.
+    "crates/yip-io/src/epoll\\.rs:.*replace \\| with \\^ in (EventWake::new|peer_hung_up)",
+    "crates/yip-io/src/epoll\\.rs:.*replace > with >= in peer_hung_up",
 ]
 
 skip_calls = ["reserve"]

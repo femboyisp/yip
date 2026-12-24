@@ -468,7 +468,6 @@ pub fn run(mut config: Config) -> io::Result<()> {
             .filter_map(|p| p.endpoint.map(|ep| (p.public_key, ep)))
             .collect();
         note_pipeline_unsupported(&config, "transport=quic", "the QUIC loop");
-        manager.set_carrier("QUIC");
         let sock = udp_sock
             .take()
             .expect("UDP socket bound up front for QUIC transport");
@@ -488,7 +487,6 @@ pub fn run(mut config: Config) -> io::Result<()> {
             .filter_map(|p| p.endpoint.map(|ep| (p.public_key, ep)))
             .collect();
         note_pipeline_unsupported(&config, "transport=tls", "the TLS loop");
-        manager.set_carrier("TLS");
         return crate::tls::run_tls(
             tun_fd,
             &mut manager,
@@ -682,6 +680,12 @@ pub(crate) fn configure_manager(manager: &mut PeerManager, config: &Config, owns
     // quinn sizes QUIC datagrams itself: the raw-path MTU checks (#536,
     // #538) do not apply.
     manager.set_blackhole_check(config.transport != crate::config::TransportMode::Quic);
+    // What `peers`, `routes` and `trace` show as the transport (#558).
+    manager.set_carrier(match config.transport {
+        crate::config::TransportMode::RawUdp => None,
+        crate::config::TransportMode::Quic => Some("QUIC"),
+        crate::config::TransportMode::Tls => Some("TLS"),
+    });
     // Controllers assign relays only in CA meshes (#386); a `--control`
     // node has CA keys but no roots, hence no membership.
     manager.set_ca_keys_configured(!config.ca_public.is_empty());
@@ -1195,6 +1199,14 @@ mod tests {
         let quic = Config::parse(&format!("{base}transport=quic\n")).expect("valid config");
         configure_manager(&mut pm, &quic, true);
         assert!(!pm.blackhole_check_enabled());
+        // The carrier shown as the transport (#558).
+        assert_eq!(pm.carrier(), Some("QUIC"));
+        let mut tls = Config::parse(&format!("{base}transport=quic\n")).expect("valid config");
+        tls.transport = crate::config::TransportMode::Tls;
+        configure_manager(&mut pm, &tls, true);
+        assert_eq!(pm.carrier(), Some("TLS"));
+        configure_manager(&mut pm, &Config::parse(base).unwrap(), true);
+        assert_eq!(pm.carrier(), None);
         assert_eq!(reason("cover_traffic_ms=50\n"), Some("cover_traffic_ms"));
         let defense =
             Config::parse(&format!("{base}{psk}traffic_defense=balanced\n")).expect("valid config");
