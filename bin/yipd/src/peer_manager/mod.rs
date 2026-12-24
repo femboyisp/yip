@@ -5132,10 +5132,10 @@ impl PeerManager {
         }
 
         self.rebuild_name_table();
-        if dns_mode_changed {
-            if let Some(ref handle) = self.dns_handle {
-                handle.reconcile_os_dns(self.dns_mode);
-            }
+        // Also with an unchanged mode: whoever reloads may have repaired what
+        // was in the way. Does nothing if the settings are applied.
+        if let Some(ref handle) = self.dns_handle {
+            handle.reconcile_os_dns(self.dns_mode);
         }
         self.metrics
             .update_shard_peer_stats(self.shard_id, self.list_peers());

@@ -61,8 +61,12 @@ pub const STATE_FILE_NAME: &str = "dns-state.json";
 /// Filename for the original `/etc/resolv.conf` backup inside the state directory.
 pub const BACKUP_FILE_NAME: &str = "resolv.conf.orig";
 
-/// Added to `resolv.conf` for the copy of one that somebody edited.
+/// Added to `resolv.conf` for the copy of one that somebody edited; a number
+/// follows if there is another one already.
 const EDITED_SUFFIX: &str = ".yipd-edited";
+
+/// Most copies of edited files that are kept.
+const MAX_EDITED: usize = 100;
 
 /// Held while a `yipd` process manages the host's DNS.
 const LOCK_FILE_NAME: &str = "lock";
@@ -72,7 +76,7 @@ const DNS_PORT: u16 = 53;
 /// The pause after an attempt that changed the host and then failed: every
 /// attempt rewrites files and restarts programs. Doubled up to the second.
 const MIN_BACKOFF: Duration = Duration::from_secs(60);
-const MAX_BACKOFF: Duration = Duration::from_secs(3600);
+const MAX_BACKOFF: Duration = Duration::from_secs(300);
 
 /// Most warnings remembered to not repeat them.
 const MAX_SAID: usize = 32;
@@ -197,8 +201,8 @@ pub trait OsDnsOps: Send + Sync {
     /// Replaces `path` atomically, on disk before it returns.
     fn write_file_0600(&self, path: &Path, content: &str) -> io::Result<()>;
     /// Replaces `target` atomically, on disk before it returns. The new file
-    /// has the mode of the old one, or `0644`.
-    fn write_atomic_with_fsync(&self, target: &Path, content: &str) -> io::Result<()>;
+    /// gets the mode of the regular file `like`, or `0644`.
+    fn write_atomic_with_fsync(&self, target: &Path, content: &str, like: &Path) -> io::Result<()>;
     fn write_in_place_truncate(&self, target: &Path, content: &str) -> io::Result<()>;
     fn remove_file(&self, path: &Path) -> io::Result<()>;
     fn path_exists(&self, path: &Path) -> bool;
@@ -460,11 +464,11 @@ impl OsDnsOps for RealOsDnsOps {
         replace_file(path, content, 0o600)
     }
 
-    fn write_atomic_with_fsync(&self, target: &Path, content: &str) -> io::Result<()> {
+    fn write_atomic_with_fsync(&self, target: &Path, content: &str, like: &Path) -> io::Result<()> {
         #[cfg(unix)]
         let mode = {
             use std::os::unix::fs::PermissionsExt;
-            fs::symlink_metadata(target)
+            fs::symlink_metadata(like)
                 .ok()
                 .filter(fs::Metadata::is_file)
                 .map_or(0o644, |m| m.permissions().mode() & 0o777)
@@ -679,7 +683,7 @@ fn write_resolv_conf_with_ebusy_fallback(
     path: &Path,
     content: &str,
 ) -> io::Result<()> {
-    match ops.write_atomic_with_fsync(path, content) {
+    match ops.write_atomic_with_fsync(path, content, path) {
         Ok(()) => Ok(()),
         // A bind mount (a container's resolv.conf) can't be renamed over.
         Err(err) if is_ebusy_error(&err) => ops.write_in_place_truncate(path, content),
@@ -723,6 +727,9 @@ pub struct OsDnsManager {
     /// The last pause, and its end.
     backoff: Duration,
     retry_at: Option<Instant>,
+    /// `openresolv`'s configuration, and the entry, with which it did not make
+    /// the stub the first server. It won't the next time either.
+    rejected: Option<(String, String)>,
     /// Set once shutdown has begun: nothing is applied any more.
     stop: Arc<AtomicBool>,
     /// Set by [`Self::shutdown`]: the commands from here on are the last.
@@ -767,6 +774,7 @@ impl OsDnsManager {
             touched: false,
             backoff: Duration::ZERO,
             retry_at: None,
+            rejected: None,
             stop: Arc::new(AtomicBool::new(false)),
             finishing: false,
         }
@@ -1202,6 +1210,30 @@ impl OsDnsManager {
         Ok(())
     }
 
+    /// Writes a copy of the edited `/etc/resolv.conf` beside it, never over
+    /// another one, and returns its path.
+    fn keep_edited(&self, text: &str) -> io::Result<PathBuf> {
+        for n in 0..MAX_EDITED {
+            let mut kept = self.resolv_conf_path.clone().into_os_string();
+            kept.push(EDITED_SUFFIX);
+            if n > 0 {
+                kept.push(format!(".{n}"));
+            }
+            let kept = PathBuf::from(kept);
+            match self.ops.read_to_string(&kept) {
+                Ok(there) if there == text => {}
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                _ => continue,
+            }
+            self.ops
+                .write_atomic_with_fsync(&kept, text, &self.resolv_conf_path)?;
+            return Ok(kept);
+        }
+        Err(io::Error::other(format!(
+            "there are {MAX_EDITED} of them already"
+        )))
+    }
+
     fn undo_raw_resolv_conf(&self, state: &OsDnsState) -> Result<(), UndoError> {
         let path = &self.resolv_conf_path;
         let current = self
@@ -1240,20 +1272,14 @@ impl OsDnsManager {
         })?;
         if edited {
             // The stub is its only server: left alone, nothing would resolve.
-            let mut kept = path.clone().into_os_string();
-            kept.push(EDITED_SUFFIX);
-            let kept = PathBuf::from(kept);
-            self.ops
-                .write_atomic_with_fsync(&kept, &current)
-                .map_err(|e| {
-                    format!(
-                        "{} was edited after yipd wrote it, and {} could not be written to keep \
-                         that: {e}; {}",
-                        path.display(),
-                        kept.display(),
-                        self.repair_command()
-                    )
-                })?;
+            let kept = self.keep_edited(&current).map_err(|e| {
+                format!(
+                    "{} was edited after yipd wrote it, and no copy of that could be written: \
+                     {e}; {}",
+                    path.display(),
+                    self.repair_command()
+                )
+            })?;
             eprintln!(
                 "yipd: {} was edited while it named only the DNS stub; the original is put back, \
                  and the edited file is kept as {}",
@@ -1276,13 +1302,19 @@ impl OsDnsManager {
     /// Fail-soft: if it can't, one warning is logged and the host is put back
     /// as it was, with only the stub running. If even that fails, the result
     /// is still `active`, with the upstreams the stub needs to serve the host.
+    ///
+    /// Somebody asked for it (new settings, a reload), so no pause after an
+    /// earlier failure holds it up.
     pub fn reconcile(&mut self, mode: DnsMode, cfg: OsDnsConfig) -> OsDnsApplyResult {
+        self.wanted = Some((mode, cfg));
+        self.backoff = Duration::ZERO;
+        self.retry_at = None;
+        self.rejected = None;
+        self.retry()
+    }
+
+    fn attempt(&mut self, mode: DnsMode, cfg: OsDnsConfig) -> OsDnsApplyResult {
         if !self.stop.load(Ordering::Relaxed) {
-            let wanted = Some((mode, cfg.clone()));
-            if self.wanted != wanted {
-                self.backoff = Duration::ZERO;
-                self.wanted = wanted;
-            }
             self.touched = false;
             self.settled = self.try_reconcile(mode, cfg);
             if !self.settled {
@@ -1297,7 +1329,7 @@ impl OsDnsManager {
     /// a while after an attempt that changed the host and failed.
     pub fn retry(&mut self) -> OsDnsApplyResult {
         match self.wanted.clone() {
-            Some((mode, cfg)) if !self.backing_off() => self.reconcile(mode, cfg),
+            Some((mode, cfg)) if !self.backing_off() => self.attempt(mode, cfg),
             _ => self.current(),
         }
     }
@@ -1616,16 +1648,27 @@ impl OsDnsManager {
             return Err(conflict);
         }
         let (upstreams, snippet) = Self::plan_resolvconf(cfg, &found.host)?;
+        let not_first = format!(
+            "openresolv did not make the DNS stub the first server in {} (see resolv_conf= and \
+             prepend_nameservers= in {}; after a change elsewhere, run `yipctl reload`)",
+            self.resolv_conf_path.display(),
+            self.resolvconf_conf_path.display()
+        );
+        let conf = self
+            .ops
+            .read_to_string(&self.resolvconf_conf_path)
+            .unwrap_or_default();
+        let inputs = Some((conf, snippet.clone()));
+        if self.rejected == inputs {
+            // Trying again would only rewrite resolv.conf twice more.
+            return Err(not_first);
+        }
         self.record(OsDnsBackend::Resolvconf, cfg, Vec::new())?;
         self.register_resolvconf(&iface, snippet)?;
         // Its configuration can put servers first, or keep it from writing.
         if self.openresolv_servers()?.first() != Some(&cfg.listen.ip()) {
-            return Err(format!(
-                "openresolv did not make the DNS stub the first server in {} (see resolv_conf= \
-                 and prepend_nameservers= in {})",
-                self.resolv_conf_path.display(),
-                self.resolvconf_conf_path.display()
-            ));
+            self.rejected = inputs;
+            return Err(not_first);
         }
         Ok(upstreams)
     }
@@ -2086,7 +2129,12 @@ pub(crate) mod fake {
             })
         }
 
-        fn write_atomic_with_fsync(&self, target: &Path, content: &str) -> io::Result<()> {
+        fn write_atomic_with_fsync(
+            &self,
+            target: &Path,
+            content: &str,
+            _like: &Path,
+        ) -> io::Result<()> {
             self.with(|h| {
                 if h.bind_mounted && target == Path::new(DEFAULT_RESOLV_CONF_PATH) {
                     return Err(io::Error::from_raw_os_error(libc::EBUSY));
@@ -2920,22 +2968,34 @@ mod tests {
         assert!(!mgr.retry().active && !mgr.backing_off());
         assert_eq!(changes(&host), (0, 0));
 
-        // Found out by trying: the pause grows.
+        // Found out by trying, once: with the same configuration
+        // the host is not touched again.
         let (host, mut mgr) = set_up("prepend_nameservers=192.0.2.9\n");
         assert_eq!(changes(&host), (1, 1));
         assert!(!mgr.retry().active && mgr.backing_off());
-        assert_eq!(changes(&host), (1, 1));
-        assert_eq!(mgr.backoff, MIN_BACKOFF);
-        for n in 2..10 {
-            mgr.retry_at = Some(Instant::now());
-            mgr.retry();
-            assert_eq!(changes(&host), (n, n));
+        for _ in 0..5 {
+            mgr.retry_at = None;
+            assert!(!mgr.retry().active);
+            assert!(mgr.last_notice.as_ref().unwrap().contains("first server"));
+            assert_eq!(changes(&host), (1, 1));
         }
-        assert_eq!(mgr.backoff, MAX_BACKOFF);
-        // Other settings are tried at once, and success ends the pause.
+        host.with(|h| {
+            h.files.insert(
+                DEFAULT_RESOLVCONF_CONF_PATH.into(),
+                "prepend_nameservers=192.0.2.8\n".to_owned(),
+            )
+        });
+        assert!(!mgr.retry().active);
+        assert_eq!(changes(&host), (2, 2));
+        // Asked for: at once, whatever was found before, with the same
+        // settings as with others.
+        assert!(mgr.backing_off());
+        assert!(!mgr.reconcile(DnsMode::Resolvconf, cfg()).active);
+        assert_eq!(changes(&host), (3, 3));
         let mut other = cfg();
         other.mesh_domain = "other.internal".to_owned();
         assert!(!mgr.reconcile(DnsMode::Resolvconf, other).active);
+        assert_eq!(changes(&host), (4, 4));
         assert_eq!(mgr.backoff, MIN_BACKOFF);
         host.with(|h| h.files.remove(Path::new(DEFAULT_RESOLVCONF_CONF_PATH)));
         mgr.retry_at = Some(Instant::now());
@@ -2962,6 +3022,17 @@ mod tests {
         host.with(|h| h.commands.clear());
         mgr.retry();
         assert!(host.with(|h| h.commands.is_empty()));
+        for _ in 0..8 {
+            mgr.retry_at = None;
+            mgr.retry();
+        }
+        assert_eq!(mgr.backoff, MAX_BACKOFF, "the pause grows up to this");
+        // New settings don't wait for the end of it.
+        host.with(|h| h.failing.clear());
+        let mut other = cfg();
+        other.mesh_domain = "other.internal".to_owned();
+        assert!(mgr.reconcile(DnsMode::SystemdResolved, other).active);
+        assert!(!mgr.backing_off());
     }
 
     #[test]
@@ -3036,6 +3107,20 @@ mod tests {
                 assert!(h.state_files().is_empty());
             });
         }
+
+        // An earlier copy is never overwritten.
+        let (host, mut mgr, edited) = edit(false, "options rotate\n");
+        let numbered = PathBuf::from("/etc/resolv.conf.yipd-edited.1");
+        host.with(|h| h.files.insert(kept.clone(), "older\n".to_owned()));
+        assert!(mgr.shutdown());
+        host.with(|h| {
+            assert_eq!(h.files[&kept], "older\n");
+            assert_eq!(h.files[&numbered], edited);
+        });
+        // The same text needs no second copy.
+        let mgr = manager(&host);
+        assert_eq!(mgr.keep_edited(&edited).unwrap(), numbered);
+        assert_eq!(mgr.keep_edited("older\n").unwrap(), kept);
 
         // With another server it works, if slowly: left alone, with the
         // command that repairs it and no promise to do so.
@@ -3307,11 +3392,17 @@ mod tests {
             if want == 0o600 {
                 ops.write_file_0600(&file, text).unwrap();
             } else {
-                ops.write_atomic_with_fsync(&file, text).unwrap();
+                ops.write_atomic_with_fsync(&file, text, &file).unwrap();
             }
             assert_eq!(ops.read_to_string(&file).unwrap(), text);
             assert_eq!(mode(&file), want);
         }
+        // A copy gets the mode of its original.
+        let copy = state.join("copy");
+        fs::set_permissions(&file, fs::Permissions::from_mode(0o640)).unwrap();
+        ops.write_atomic_with_fsync(&copy, "x", &file).unwrap();
+        assert_eq!(mode(&copy), 0o640);
+        ops.remove_file(&copy).unwrap();
         assert!(ops.path_exists(&file));
         assert_eq!(ops.list_dir(&state).unwrap(), ["f"], "no leftovers");
         assert!(ops.list_dir(&file).is_err());

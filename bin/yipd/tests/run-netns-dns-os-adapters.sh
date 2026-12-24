@@ -370,6 +370,7 @@ echo 'options rotate' >>/etc/resolv.conf
 ended TERM
 [ "$(cat /etc/resolv.conf)" = "$HOST_CONF" ] || fail "edited, with only the stub: not restored"
 grep -q '^options rotate' /etc/resolv.conf.yipd-edited || fail "the edited file is lost"
+[ "$(stat -c %a /etc/resolv.conf.yipd-edited)" = 600 ] || fail "the mode of the edited file changed"
 rm /etc/resolv.conf.yipd-edited
 no_state || fail "edited, with only the stub: state left behind"
 start

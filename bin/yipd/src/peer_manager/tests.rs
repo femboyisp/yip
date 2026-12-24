@@ -9845,6 +9845,83 @@ fn peer_manager_dns_handle_exit_routes_sync_and_reload_mode() {
     handle.shutdown();
 }
 
+/// A reload with the same `dns_mode` tries again at once what failed, and
+/// does nothing to a host that has the settings.
+#[test]
+fn a_reload_retries_the_hosts_dns_settings_and_repeats_nothing() {
+    use crate::config::DnsMode;
+
+    let local = generate_keypair();
+    let peer = generate_keypair();
+    let mut pm = PeerManager::new(
+        local.private,
+        local.public,
+        &[],
+        TunnelMode::L3Tun,
+        None,
+        None,
+        false,
+    );
+    let host = crate::dns::os::fake::FakeHost::new(|h| {
+        h.programs.insert("resolvectl");
+        h.failing.insert("resolvectl dnssec");
+    });
+    let handle = std::sync::Arc::new(crate::dns::DnsHandle::start_with_ops(
+        crate::dns::DnsSnapshot {
+            names: pm.name_table(),
+            mesh_domain: "yip.internal".to_owned(),
+            mesh_ipv4_cidr: None,
+            split: yip_dns::split::SplitDnsTable::default(),
+            fallback_upstreams: Vec::new(),
+            own_overlay_ipv6: pm.local_addr(),
+            allow_cidrs: Vec::new(),
+            listen_addr: "127.0.0.1:0".parse().unwrap(),
+        },
+        DnsMode::SystemdResolved,
+        "yip0",
+        crate::dns::forward::DnsForwarder::new(),
+        std::sync::Arc::clone(&host) as std::sync::Arc<dyn crate::dns::os::OsDnsOps>,
+    ));
+    pm.set_dns(
+        std::sync::Arc::clone(&handle),
+        Vec::new(),
+        DnsMode::SystemdResolved,
+        Vec::new(),
+        None,
+    );
+    handle.flush_os_reconcile();
+    assert_eq!(handle.os_backend(), "none");
+
+    let dir = std::env::temp_dir().join(format!("yip-reload-dns-retry-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let conf = dir.join("yipd.conf");
+    std::fs::write(
+        &conf,
+        format!(
+            "local_private={}\nlocal_public={}\ndevice=yip0\nlisten=127.0.0.1:{}\n\
+             dns_mode=systemd-resolved\n[peer]\npublic_key={}\nendpoint=198.51.100.1:51820\n",
+            crate::config::hex_encode(&local.private),
+            crate::config::hex_encode(&local.public),
+            pm.listen_port,
+            crate::config::hex_encode(&peer.public),
+        ),
+    )
+    .unwrap();
+
+    host.with(|h| h.failing.clear());
+    pm.reload_config(Some(conf.to_str().unwrap())).unwrap();
+    handle.flush_os_reconcile();
+    assert_eq!(handle.os_backend(), "systemd-resolved");
+
+    host.with(|h| h.commands.clear());
+    pm.reload_config(Some(conf.to_str().unwrap())).unwrap();
+    handle.flush_os_reconcile();
+    assert_eq!(handle.os_backend(), "systemd-resolved");
+    host.with(|h| assert!(h.commands.is_empty(), "{:?}", h.commands));
+    handle.shutdown();
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
 #[test]
 fn mdns_peer_manager_config_eviction_handle_and_pump() {
     use yip_dns::mdns::{encode_mdns_packet, MdnsPacket, MdnsRData, MdnsRecord};
