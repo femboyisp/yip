@@ -9908,6 +9908,11 @@ fn a_reload_retries_the_hosts_dns_settings_and_repeats_nothing() {
     )
     .unwrap();
 
+    // Adds the peer, so that the next reload finds an unchanged file.
+    pm.reload_config(Some(conf.to_str().unwrap())).unwrap();
+    handle.flush_os_reconcile();
+    assert_eq!(handle.os_backend(), "none");
+
     host.with(|h| h.failing.clear());
     pm.reload_config(Some(conf.to_str().unwrap())).unwrap();
     handle.flush_os_reconcile();
