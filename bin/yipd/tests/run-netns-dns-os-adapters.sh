@@ -1,271 +1,350 @@
 #!/usr/bin/env bash
-# End-to-end Linux mount+netns verification for yipd's systemd-free OsDnsManager
-# (Track 2, #383 + #375):
-#   1. Raw `/etc/resolv.conf` backup, apply (`# managed by yipd`), external DHCP
-#      overwrite recovery (debounced watcher updates fallback upstreams), and
-#      graceful restore on SIGTERM.
-#   2. Bind-mounted `/etc/resolv.conf` `EBUSY` fallback (in-place write + restore).
-#   3. Self-forwarding-loop poison rejection (`127.0.0.1`, `127.0.0.53`, `127.0.0.54`
-#      stripped; non-looping upstream retained; `yip_dns_loop_prevented_total >= 3`).
+# What yipd does to the host's DNS settings, and that it undoes all of it:
+#   1. For each backend (raw /etc/resolv.conf, openresolv, systemd-resolved):
+#      apply; SIGTERM; SIGINT; kill -9 and a start with DNS off; kill -9, a
+#      reboot (empty /run) and a start with DNS off; kill -9 and a start with
+#      the same config.
+#   2. resolv.conf: a DHCP client's overwrite, a bind mount, loop addresses,
+#      a symlink, no upstreams, a stub port other than 53.
+#   3. SIGTERM ends every event loop and restores resolv.conf; SIGHUP reloads.
 #
-# All `/etc/resolv.conf` and `/run/yipd` operations execute inside an isolated
-# `unshare --mount --net` namespace backed by OverlayFS, leaving the host
-# filesystem untouched.
+# openresolv is the real one (OPENRESOLV_ROOT: an unpacked package, else the
+# installed one). systemd-resolved needs a running systemd, so `resolvectl` is
+# a stand-in that keeps the settings of each link in a file.
+#
+# /etc, /run and /var/lib are private to a mount namespace, and yipd is not
+# started unless they are: the host's files are never touched.
 #
 # Usage: run-netns-dns-os-adapters.sh <path-to-yipd-binary>
 set -euo pipefail
 
 YIPD="${1:?Usage: $0 <yipd-binary>}"
+NAME=run-netns-dns-os-adapters
 
-# ── 0. root + tool preflight ──────────────────────────────────────────────────
 if [ "$(id -u)" -ne 0 ]; then
-    echo "SKIP run-netns-dns-os-adapters: needs root (mount/netns + TUN)"
+    echo "SKIP $NAME: needs root (mount and network namespaces, TUN)"
     exit 0
 fi
-for tool in python3 unshare mount ip; do
+for tool in python3 unshare mount ip timeout; do
     if ! command -v "$tool" >/dev/null 2>&1; then
-        echo "SKIP run-netns-dns-os-adapters: required tool '$tool' not found"
+        echo "SKIP $NAME: required tool '$tool' not found"
         exit 0
     fi
 done
 
 YIPD_ABS="$(realpath "$YIPD")"
-TMPDIR_TEST="$(mktemp -d /tmp/yipd-netns-dns-os-adapters.XXXXXX)"
-trap 'rm -rf "$TMPDIR_TEST"' EXIT
+WORK="$(mktemp -d /tmp/yipd-dns-os.XXXXXX)"
+trap 'rm -r -- "$WORK"' EXIT
 
-mkdir -p "$TMPDIR_TEST/etc-upper" "$TMPDIR_TEST/etc-work" "$TMPDIR_TEST/run-yipd"
-
-# Run the entire test inside a private mount + network namespace.
-unshare --mount --net bash -euo pipefail -s "$YIPD_ABS" "$TMPDIR_TEST" <<'INNER_EOF'
+timeout -k 10 600 unshare --mount --net bash -euo pipefail -s \
+    "$YIPD_ABS" "$WORK" "${OPENRESOLV_ROOT:-}" <<'INNER_EOF'
 YIPD="$1"
-TMPDIR_TEST="$2"
+WORK="$2"
+OPENRESOLV_ROOT="$3"
 
+fail() {
+    echo "[FAIL] $*"
+    echo "=== /etc/resolv.conf"; ls -l /etc/resolv.conf; cat /etc/resolv.conf || true
+    echo "=== /var/lib/yip/dns"; ls -la /var/lib/yip/dns 2>/dev/null || true
+    echo "=== yipd"; cat "$WORK/log" 2>/dev/null || true
+    exit 1
+}
+
+# ── a private host ────────────────────────────────────────────────────────────
 mount --make-rprivate /
+mount -t tmpfs tmpfs "$WORK"
+mkdir -p "$WORK"/{etc-upper,etc-work,bin,resolved}
+mount -t overlay overlay \
+    -o "lowerdir=/etc,upperdir=$WORK/etc-upper,workdir=$WORK/etc-work" /etc
+mount -t tmpfs tmpfs /var/lib
+# The links of this network namespace.
+mount -t sysfs sysfs /sys
+fake_run() {
+    mount -t tmpfs tmpfs /run
+    : >/run/.yip-dns-test
+}
+fake_run
+: >/etc/.yip-dns-test
+: >/var/lib/.yip-dns-test
+[ -e "$WORK/etc-upper/.yip-dns-test" ] || { echo "[FAIL] /etc is not private"; exit 1; }
 ip link set lo up
 
-# Isolate /etc with OverlayFS so host /etc/resolv.conf is never touched.
-if ! mount -t overlay overlay \
-    -o "lowerdir=/etc,upperdir=${TMPDIR_TEST}/etc-upper,workdir=${TMPDIR_TEST}/etc-work" \
-    /etc 2>/dev/null; then
-    echo "SKIP run-netns-dns-os-adapters: overlayfs mount on /etc not permitted"
-    exit 0
+if [ -n "$OPENRESOLV_ROOT" ]; then
+    mount -t overlay overlay -o "lowerdir=$OPENRESOLV_ROOT/usr:/usr" /usr
+    export PATH="$OPENRESOLV_ROOT/usr/sbin:$PATH"
 fi
+rm -f /etc/resolv.conf /etc/resolvconf.conf
+echo 'resolv_conf=/etc/resolv.conf' >/etc/resolvconf.conf
+hash -r
+resolvconf --version 2>/dev/null | grep -q '^openresolv' \
+    || { echo "SKIP run-netns-dns-os-adapters: openresolv not found"; exit 0; }
 
-# Isolate /run/yipd on a private temp directory.
-mkdir -p /run/yipd
-mount --bind "${TMPDIR_TEST}/run-yipd" /run/yipd
+# The stand-in for resolvectl. As with the real one, a link that is gone has
+# no settings, and asking for one is an error.
+cat >"$WORK/bin/resolvectl" <<EOF
+#!/usr/bin/env bash
+set -eu
+dir="$WORK/resolved"
+[ "\${1:-}" = status ] && exit 0
+[ -e "/sys/class/net/\$2" ] || { echo "Failed to resolve interface \"\$2\"" >&2; exit 1; }
+if [ "\$1" = revert ]; then rm -f "\$dir/\$2".*; exit 0; fi
+echo "\${*:3}" >"\$dir/\$2.\$1"
+EOF
+chmod +x "$WORK/bin/resolvectl"
+export PATH="$WORK/bin:$PATH"
 
-YIPCTL="${TMPDIR_TEST}/yipctl"
+YIPCTL="$WORK/yipctl"
 ln -s "$YIPD" "$YIPCTL"
-
 GK="$("$YIPD" --genkey)"
-PRIV="$(echo "$GK" | grep '^private=' | cut -d= -f2)"
-PUB="$(echo "$GK" | grep '^public=' | cut -d= -f2)"
+PRIV="$(sed -n 's/^private=//p' <<<"$GK")"
+PUB="$(sed -n 's/^public=//p' <<<"$GK")"
+PEER="$("$YIPD" --genkey | sed -n 's/^public=//p')"
 
+# ── yipd ─────────────────────────────────────────────────────────────────────
 PID=""
-stop_yipd() {
-    if [ -n "$PID" ]; then
-        kill -TERM "$PID" 2>/dev/null || true
-        for _ in $(seq 1 40); do
-            if ! kill -0 "$PID" 2>/dev/null; then
-                break
-            fi
-            sleep 0.1
-        done
-        kill -9 "$PID" 2>/dev/null || true
-        wait "$PID" 2>/dev/null || true
-        PID=""
-    fi
-}
-trap stop_yipd EXIT
+SOCK="$WORK/sock"
+CFG="$WORK/conf"
+trap '[ -z "$PID" ] || kill -9 "$PID" 2>/dev/null || true' EXIT
 
-wait_ready() {
-    local sock="$1"
-    for _ in $(seq 1 80); do
-        if ! kill -0 "$PID" 2>/dev/null; then
-            echo "[FAIL] yipd exited prematurely"
-            return 1
-        fi
-        if [ -S "$sock" ]; then
-            return 0
-        fi
+# config <line>...: the node with a peer that is away, plus these lines.
+config() {
+    {
+        printf '%s\n' "local_private=$PRIV" "local_public=$PUB" device=yip0 \
+            device_kind=tun "control_socket=$SOCK" \
+            "peer_public=$PEER" peer_endpoint=127.0.0.1:9
+        printf '%s\n' "$@"
+    } >"$CFG"
+}
+BASIC=(listen=127.0.0.1:51831)
+STUB=(dns_listen=127.0.0.1:53)
+
+start() {
+    for d in /etc /run /var/lib; do
+        [ -e "$d/.yip-dns-test" ] || { echo "[FAIL] $d is the host's"; exit 1; }
+    done
+    rm -f "$SOCK"
+    "$YIPD" "$CFG" >"$WORK/log" 2>&1 </dev/null &
+    PID=$!
+    local i
+    for i in $(seq 1 100); do
+        kill -0 "$PID" 2>/dev/null || fail "yipd exited at its start"
+        [ -S "$SOCK" ] && "$YIPCTL" dns status --json --control "$SOCK" >"$WORK/status" 2>/dev/null \
+            && return 0
         sleep 0.1
     done
-    echo "[FAIL] timed out waiting for control socket $sock"
-    return 1
+    fail "yipd did not answer on its control socket"
 }
 
-# ── Scenario 1: raw /etc/resolv.conf backup, apply, DHCP recovery, restore ───
-echo "[check 1] raw /etc/resolv.conf backup, apply, DHCP overwrite recovery, and restore"
-rm -f /etc/resolv.conf
-cat > /etc/resolv.conf <<'EOF'
-# original host resolv.conf
-nameserver 8.8.8.8
-EOF
+# ended <signal>: PID ends by itself within 8 s, with exit status 0.
+ended() {
+    local i rc=0
+    kill -s "$1" "$PID"
+    for i in $(seq 1 80); do
+        kill -0 "$PID" 2>/dev/null || break
+        sleep 0.1
+    done
+    kill -0 "$PID" 2>/dev/null && fail "still running 8 s after SIG$1"
+    wait "$PID" || rc=$?
+    PID=""
+    [ "$rc" -eq 0 ] || fail "exit status $rc after SIG$1"
+}
 
-SOCK1="${TMPDIR_TEST}/yip1.sock"
-CFG1="${TMPDIR_TEST}/yip1.conf"
-LOG1="${TMPDIR_TEST}/yip1.log"
-cat > "$CFG1" <<EOF
-local_private=${PRIV}
-local_public=${PUB}
-listen=127.0.0.1:51831
-device=yip0
-device_kind=tun
-control_socket=${SOCK1}
-dns=true
-dns_listen=127.0.0.1:15354
-dns_mode=resolv-conf
-EOF
+killed() {
+    kill -9 "$PID"
+    wait "$PID" 2>/dev/null || true
+    PID=""
+}
 
-"$YIPD" "$CFG1" >"$LOG1" 2>&1 &
-PID=$!
-wait_ready "$SOCK1"
+# status <python expression over d>
+status() {
+    "$YIPCTL" dns status --json --control "$SOCK" >"$WORK/status" 2>/dev/null || return 1
+    python3 -c "import json,sys; d=json.load(open(sys.argv[1])); sys.exit(0 if ($1) else 1)" \
+        "$WORK/status"
+}
+wait_for() {
+    local what="$1" i
+    shift
+    for i in $(seq 1 60); do
+        "$@" && return 0
+        sleep 0.25
+    done
+    fail "timed out: $what"
+}
 
-# Verify backup + managed header + status.
-if [ ! -f /run/yipd/resolv.conf.orig ]; then
-    echo "[FAIL] expected /run/yipd/resolv.conf.orig backup"
-    cat "$LOG1" || true
-    exit 1
-fi
-if ! head -n 1 /etc/resolv.conf | grep -q "^# managed by yipd"; then
-    echo "[FAIL] expected '# managed by yipd' header in /etc/resolv.conf:"
-    cat /etc/resolv.conf
-    exit 1
-fi
-if ! grep -q "^nameserver 127\.0\.0\.1$" /etc/resolv.conf; then
-    echo "[FAIL] expected 'nameserver 127.0.0.1' in /etc/resolv.conf:"
-    cat /etc/resolv.conf
-    exit 1
-fi
+managed() { grep -q '^# managed by yipd' /etc/resolv.conf; }
+no_state() {
+    [ -z "$(find /var/lib/yip/dns -type f ! -name lock 2>/dev/null)" ]
+}
 
-st1="$("$YIPCTL" dns status --json --control "$SOCK1")"
-python3 -c '
-import json, sys
-d = json.load(sys.stdin)
-assert d.get("os_backend") == "resolv-conf", d
-assert "8.8.8.8:53" in d.get("fallback_upstreams", []), d
-' <<<"$st1"
+# ── the backends ─────────────────────────────────────────────────────────────
+HOST_CONF=$'# the host\'s own\nnameserver 192.0.2.8\nsearch lan.example\noptions edns0'
 
-# Simulate DHCP lease renewal overwriting /etc/resolv.conf.
-cat > /etc/resolv.conf <<'EOF'
-# Generated by dhcpcd
-nameserver 9.9.9.9
-EOF
-
-recovered=0
-for _ in $(seq 1 30); do
-    if head -n 1 /etc/resolv.conf | grep -q "^# managed by yipd"; then
-        st_dhcp="$("$YIPCTL" dns status --json --control "$SOCK1" 2>/dev/null || true)"
-        if [ -n "$st_dhcp" ] && python3 -c '
-import json, sys
-d = json.load(sys.stdin)
-sys.exit(0 if "9.9.9.9:53" in d.get("fallback_upstreams", []) else 1)
-' <<<"$st_dhcp"; then
-            recovered=1
-            break
-        fi
+host_dns() { # what programs on this host would use
+    case "$1" in
+        resolved) cat "$WORK"/resolved/* 2>/dev/null || true ;;
+        resolvconf) resolvconf -l 2>/dev/null || true; cat /etc/resolv.conf ;;
+        raw) cat /etc/resolv.conf; stat -c '%a %U' /etc/resolv.conf ;;
+    esac
+}
+reset_host() {
+    rm -f /etc/resolv.conf "$WORK"/resolved/*
+    if [ "$1" = resolvconf ]; then
+        printf 'nameserver 192.0.2.8\nsearch lan.example\n' | resolvconf -a eth0
+        resolvconf -u
+    else
+        echo "$HOST_CONF" >/etc/resolv.conf
     fi
-    sleep 0.25
+}
+is_applied() {
+    status "d['os_backend'] == '$2'" || return 1
+    case "$1" in
+        resolved)
+            [ "$(cat "$WORK/resolved/yip0.dns")" = 127.0.0.1 ] \
+                && [ "$(cat "$WORK/resolved/yip0.default-route")" = false ] ;;
+        resolvconf)
+            # Alone: with another server beside it, mesh names would fail.
+            [ "$(grep -c ^nameserver /etc/resolv.conf)" = 1 ] \
+                && grep -q '^nameserver 127\.0\.0\.1$' /etc/resolv.conf \
+                && status "d['fallback_upstreams'] == ['192.0.2.8:53']" ;;
+        raw)
+            managed && grep -q '^nameserver 127\.0\.0\.1$' /etc/resolv.conf \
+                && grep -q '^search lan\.example yip\.internal' /etc/resolv.conf \
+                && grep -q '^options edns0' /etc/resolv.conf \
+                && [ "$(stat -c %a /etc/resolv.conf)" = 644 ] \
+                && status "d['fallback_upstreams'] == ['192.0.2.8:53']" ;;
+    esac
+}
+
+for backend in raw:resolv-conf resolvconf:resolvconf resolved:systemd-resolved; do
+    kind="${backend%%:*}"
+    mode="${backend#*:}"
+    restored() {
+        [ "$(host_dns "$kind")" = "$before" ] || fail "$mode: $1: not as before: $before"
+        no_state || fail "$mode: $1: state left behind"
+    }
+    on() { config "${BASIC[@]}" "${STUB[@]}" "dns_mode=$mode"; }
+    off() { config "${BASIC[@]}" dns=off; }
+    echo "[check] $mode"
+    reset_host "$kind"
+    before="$(host_dns "$kind")"
+
+    for sig in TERM INT; do
+        on; start
+        is_applied "$kind" "$mode" || fail "$mode: not applied"
+        ended "$sig"
+        restored "SIG$sig"
+    done
+
+    on; start; killed
+    [ "$kind" = resolved ] && { rm -f "$WORK"/resolved/yip0.*; }
+    off; start
+    restored "kill -9, start with DNS off"
+    ended TERM
+
+    on; start; killed
+    fake_run
+    rm -f "$WORK"/resolved/*
+    if [ "$kind" = resolvconf ]; then
+        # The network comes up before yipd does.
+        printf 'nameserver 192.0.2.8\nsearch lan.example\n' | resolvconf -a eth0
+    fi
+    off; start
+    restored "kill -9, reboot, start with DNS off"
+    ended TERM
+
+    on; start; killed
+    start
+    is_applied "$kind" "$mode" || fail "$mode: not applied after kill -9"
+    ended TERM
+    restored "kill -9, start, SIGTERM"
+    echo "[PASS] $mode: undone by SIGTERM and SIGINT, and after kill -9 or a reboot"
 done
-if [ "$recovered" -ne 1 ]; then
-    echo "[FAIL] DHCP overwrite recovery did not re-apply managed header + 9.9.9.9:53"
-    cat /etc/resolv.conf || true
-    "$YIPCTL" dns status --json --control "$SOCK1" || true
-    cat "$LOG1" || true
-    exit 1
-fi
 
-# Graceful SIGTERM restores the latest saved DHCP lease (9.9.9.9) without managed header.
-stop_yipd
-if ! grep -q "nameserver 9\.9\.9\.9" /etc/resolv.conf || grep -q "^# managed by yipd" /etc/resolv.conf; then
-    echo "[FAIL] graceful shutdown did not restore latest DHCP /etc/resolv.conf (9.9.9.9):"
-    cat /etc/resolv.conf
-    exit 1
-fi
-echo "[PASS] raw /etc/resolv.conf backup, apply, DHCP recovery, and restore verified"
+# ── resolv.conf ──────────────────────────────────────────────────────────────
+reset_host raw
+config "${BASIC[@]}" "${STUB[@]}" dns_mode=resolv-conf
+start
+lease=$'# Generated by dhcpcd\nnameserver 198.51.100.9'
+echo "$lease" >/etc/resolv.conf
+adopted() { managed && status "d['fallback_upstreams'] == ['198.51.100.9:53']"; }
+wait_for "the DHCP client's new server" adopted
+ended TERM
+[ "$(cat /etc/resolv.conf)" = "$lease" ] || fail "not the last lease"
+echo "[PASS] a DHCP client's new server is adopted and left in place"
 
-# ── Scenario 2: bind-mounted /etc/resolv.conf EBUSY fallback ─────────────────
-echo "[check 2] bind-mounted /etc/resolv.conf EBUSY in-place write fallback"
-BOUND_FILE="${TMPDIR_TEST}/bound-resolv.conf"
-cat > "$BOUND_FILE" <<'EOF'
-# container bind-mounted resolv.conf
-nameserver 1.0.0.1
-EOF
-mount --bind "$BOUND_FILE" /etc/resolv.conf
-
-SOCK2="${TMPDIR_TEST}/yip2.sock"
-CFG2="${TMPDIR_TEST}/yip2.conf"
-LOG2="${TMPDIR_TEST}/yip2.log"
-cat > "$CFG2" <<EOF
-local_private=${PRIV}
-local_public=${PUB}
-listen=127.0.0.1:51832
-device=yip0
-device_kind=tun
-control_socket=${SOCK2}
-dns=true
-dns_listen=127.0.0.1:15355
-dns_mode=resolv-conf
-EOF
-
-"$YIPD" "$CFG2" >"$LOG2" 2>&1 &
-PID=$!
-wait_ready "$SOCK2"
-
-if ! head -n 1 /etc/resolv.conf | grep -q "^# managed by yipd"; then
-    echo "[FAIL] EBUSY bind-mount fallback did not write managed header:"
-    cat /etc/resolv.conf
-    cat "$LOG2" || true
-    exit 1
-fi
-
-stop_yipd
-if ! grep -q "nameserver 1\.0\.0\.1" /etc/resolv.conf || grep -q "^# managed by yipd" /etc/resolv.conf; then
-    echo "[FAIL] EBUSY bind-mount restore failed:"
-    cat /etc/resolv.conf
-    exit 1
-fi
+echo "$HOST_CONF" >"$WORK/bound"
+mount --bind "$WORK/bound" /etc/resolv.conf
+start
+managed || fail "bind-mounted resolv.conf not written"
+killed
+start
+ended TERM
+[ "$(cat /etc/resolv.conf)" = "$HOST_CONF" ] || fail "bind-mounted resolv.conf not restored"
 umount /etc/resolv.conf
-echo "[PASS] bind-mounted /etc/resolv.conf EBUSY fallback and restore verified"
+echo "[PASS] a bind-mounted resolv.conf is written and restored"
 
-# ── Scenario 3: self-forwarding-loop poison rejection ────────────────────────
-echo "[check 3] self-forwarding-loop poison rejection"
-cat > /etc/resolv.conf <<'EOF'
-nameserver 127.0.0.1
-nameserver 127.0.0.53
-nameserver 127.0.0.54
-nameserver 1.1.1.1
-EOF
+printf 'nameserver %s\n' 127.0.0.1 127.0.0.53 127.0.0.54 192.0.2.8 >/etc/resolv.conf
+start
+status "d['fallback_upstreams'] == ['192.0.2.8:53']" || fail "loop addresses taken"
+ended TERM
+echo "[PASS] addresses that lead back to the stub are not upstreams"
 
-SOCK3="${TMPDIR_TEST}/yip3.sock"
-CFG3="${TMPDIR_TEST}/yip3.conf"
-LOG3="${TMPDIR_TEST}/yip3.log"
-cat > "$CFG3" <<EOF
-local_private=${PRIV}
-local_public=${PUB}
-listen=127.0.0.1:51833
-device=yip0
-device_kind=tun
-control_socket=${SOCK3}
-dns=true
-dns_listen=127.0.0.1:15356
-dns_mode=resolv-conf
-EOF
+# refused <what> <text in the log>
+refused() {
+    local was now
+    was="$(ls -l /etc/resolv.conf; cat /etc/resolv.conf)"
+    start
+    status "d['os_backend'] == 'none'" || fail "$1: applied"
+    grep -q "$2" "$WORK/log" || fail "$1: not explained"
+    now="$(ls -l /etc/resolv.conf; cat /etc/resolv.conf)"
+    [ "$was" = "$now" ] || fail "$1: resolv.conf changed"
+    ended TERM
+    no_state || fail "$1: state left behind"
+    echo "[PASS] $1 is refused"
+}
+echo "$HOST_CONF" >"$WORK/generated"
+ln -sf "$WORK/generated" /etc/resolv.conf
+refused "a symlinked resolv.conf" symlink
+rm -f /etc/resolv.conf
+echo 'nameserver 127.0.0.53' >/etc/resolv.conf
+refused "a resolv.conf without a usable nameserver" "names no nameserver"
+echo "$HOST_CONF" >/etc/resolv.conf
+config "${BASIC[@]}" dns_listen=127.0.0.1:15354 dns_mode=resolv-conf
+refused "a stub on another port than 53" "port 53"
 
-"$YIPD" "$CFG3" >"$LOG3" 2>&1 &
-PID=$!
-wait_ready "$SOCK3"
+# ── every event loop ─────────────────────────────────────────────────────────
+RAW=("${STUB[@]}" dns_mode=resolv-conf)
+OBF="obf_psk=$(printf '11%.0s' $(seq 32))"
+stops() {
+    local name="$1"
+    shift
+    config "${RAW[@]}" "$@"
+    start
+    managed || fail "$name: not applied"
+    ended TERM
+    [ "$(cat /etc/resolv.conf)" = "$HOST_CONF" ] || fail "$name: not restored"
+    no_state || fail "$name: state left behind"
+    echo "[PASS] $name stops on SIGTERM"
+}
+stops poll "${BASIC[@]}"
+YIP_USE_URING=1 stops uring "${BASIC[@]}"
+stops pipeline "${BASIC[@]}" pipeline=on
+stops sharded "${BASIC[@]}" shards=2
+stops quic "${BASIC[@]}" transport=quic
+stops tls "${BASIC[@]}" transport=tls
+stops relay "${BASIC[@]}" "rendezvous=tls://127.0.0.1:9" "$OBF"
 
-st3="$("$YIPCTL" dns status --json --control "$SOCK3")"
-python3 -c '
-import json, sys
-d = json.load(sys.stdin)
-ups = d.get("fallback_upstreams", [])
-assert ups == ["1.1.1.1:53"], f"expected only 1.1.1.1:53, got {ups}"
-' <<<"$st3"
-
-stop_yipd
-echo "[PASS] self-forwarding-loop poison rejection verified"
+# ── SIGHUP ───────────────────────────────────────────────────────────────────
+for shards in 1 2; do
+    config "${BASIC[@]}" "${STUB[@]}" dns_mode=resolv-conf "shards=$shards"
+    start
+    managed || fail "not applied"
+    config "${BASIC[@]}" "${STUB[@]}" dns=on dns_mode=none "shards=$shards"
+    kill -HUP "$PID"
+    wait_for "SIGHUP's reload" status "d['os_backend'] == 'none'"
+    [ "$(cat /etc/resolv.conf)" = "$HOST_CONF" ] || fail "SIGHUP to dns_mode=none: not restored"
+    ended TERM
+done
+echo "[PASS] SIGHUP reloads the configuration"
 echo "[PASS] run-netns-dns-os-adapters completed successfully"
 INNER_EOF

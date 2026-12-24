@@ -2653,7 +2653,7 @@ const YIPCTL_HELP: &str = "Usage: yipctl <COMMAND> [OPTIONS]\n\
     \x20 peers     List connected peers and statistics\n\
     \x20 rename    Rename this node's local device DNS label\n\
     \x20 dns       Inspect DNS stub resolver status or query the NameTable\n\
-    \x20 mdns      Inspect mDNS / DNS-SD reflector status and reflected services\n\
+    \x20 mdns      Inspect the mDNS / DNS-SD reflector (not ready yet)\n\
     \x20 config    Inspect active running daemon configuration\n\
     \x20 reload    Reload daemon configuration dynamically from file\n\
     \x20 crypto    Inspect active crypto session states or trigger rekeying\n\
@@ -2712,7 +2712,7 @@ const HELP: &[(&str, &str)] = &[
          \x20 peers     List connected peers and statistics\n\
          \x20 rename    Rename this node's local device DNS label\n\
          \x20 dns       Inspect DNS stub resolver status or query the NameTable\n\
-         \x20 mdns      Inspect mDNS / DNS-SD reflector status and reflected services\n\
+         \x20 mdns      Inspect the mDNS / DNS-SD reflector (not ready yet)\n\
          \x20 config    Inspect active running daemon configuration\n\
          \x20 reload    Reload daemon configuration dynamically from file\n\
          \x20 crypto    Inspect active crypto session states or trigger rekeying\n\

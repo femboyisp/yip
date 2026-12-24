@@ -175,6 +175,9 @@ jobs:
           cargo build --release --target ${{ matrix.target }} \
             -p yipd -p yip-ca -p yip-rendezvous-bin -p yip-ctrl
 
+      - name: Check that yipd refuses mdns=on
+        run: scripts/check-no-mdns.sh "target/${{ matrix.target }}/release/yipd"
+
       - name: Verify static linkage
         run: |
           TARGET_DIR="target/${{ matrix.target }}/release"

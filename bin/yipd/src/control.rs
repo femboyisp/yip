@@ -4064,6 +4064,13 @@ pub fn mdns_status(query: &mut Query<'_>, json: bool, out: &mut dyn Write) -> st
                 "  Enabled:            {}",
                 if enabled { "yes" } else { "no" }
             )?;
+            if !enabled {
+                writeln!(
+                    out,
+                    "  The mDNS reflector is not ready yet; it can't be switched on in this version."
+                )?;
+                return Ok(());
+            }
             if services.is_empty() {
                 writeln!(out, "  Services:           (none)")?;
             } else {
@@ -7386,6 +7393,23 @@ mod tests {
         assert!(String::from_utf8(json_out)
             .unwrap()
             .contains("\"_ssh._tcp\""));
+
+        let mut q_off = |_: super::ControlCmd| {
+            Ok(super::ControlResponse::MdnsStatus {
+                ok: true,
+                enabled: false,
+                services: Vec::new(),
+                interfaces: Vec::new(),
+                reflected_services: Vec::new(),
+            })
+        };
+        let mut off = Vec::new();
+        mdns_status(&mut q_off, false, &mut off).unwrap();
+        let off = String::from_utf8(off).unwrap();
+        assert!(
+            off.contains("no\n") && off.contains("not ready yet"),
+            "{off}"
+        );
 
         let mut q_err = |_: super::ControlCmd| {
             Ok(super::ControlResponse::MdnsStatus {

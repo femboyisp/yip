@@ -1465,3 +1465,35 @@ fn apply_vetted_netmap_delta_stores_ctrl_split_dns_and_respects_local_network_na
     pm.apply_vetted_netmap_delta(&vetted_ka);
     assert_eq!(pm.ctrl_split_dns().len(), 1);
 }
+
+#[test]
+fn the_controller_chooses_nameservers_only_for_accepted_domains() {
+    use yip_proto::ctrl::{CtrlDnsConfig, CtrlSplitDnsRule};
+
+    let mut pm = plain_pm();
+    let mut d = delta(true, vec![], vec![]);
+    let rule = |domain: &str| CtrlSplitDnsRule {
+        domain: domain.into(),
+        upstreams: vec!["10.0.0.53:53".into()],
+    };
+    d.dns = Some(CtrlDnsConfig {
+        mesh_name: None,
+        split_dns: vec![
+            rule("bank.example"),
+            rule("corp.example"),
+            rule("db.corp.example"),
+            rule("notcorp.example"),
+        ],
+    });
+    let vetted = pm.vet_netmap_delta(&d);
+    pm.apply_vetted_netmap_delta(&vetted);
+    let accepted = |pm: &mut PeerManager| -> Vec<String> {
+        let rules = pm.accepted_ctrl_split_dns();
+        rules.into_iter().map(|r| r.domain).collect()
+    };
+    assert!(accepted(&mut pm).is_empty(), "none by default");
+    assert_eq!(pm.refused_split_dns.len(), 4);
+    pm.set_ctrl_accept_split_dns(vec!["corp.example".into()]);
+    assert_eq!(accepted(&mut pm), ["corp.example", "db.corp.example"]);
+    assert_eq!(pm.refused_split_dns, ["bank.example", "notcorp.example"]);
+}

@@ -56,6 +56,12 @@ pub trait Dispatch {
     /// send on the UDP socket are appended directly to `out` (zero-copy).
     fn tick(&mut self, now_ms: u64, out: &mut Vec<EgressDatagram>);
 
+    /// Whether the loop driving this should return `Ok(())` now, which every
+    /// loop asks at least every 10 ms.
+    fn should_stop(&self) -> bool {
+        crate::signal::stop_requested()
+    }
+
     /// Optional hook allowing `Dispatch` to recycle datagram buffers that were
     /// sent by `flush_tx`.
     fn recycle(&mut self, _batch: &mut Vec<EgressDatagram>) {}
@@ -1194,6 +1200,11 @@ pub fn run_poll<D: Dispatch>(
     ];
 
     loop {
+        if d.should_stop() {
+            // SAFETY: `epoll_fd` is valid.
+            unsafe { libc::close(epoll_fd) };
+            return Ok(());
+        }
         let now_ms = u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX);
         let timeout_ms = match d.next_timeout_ms(now_ms) {
             Some(delay_ms) => {

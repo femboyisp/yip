@@ -12,6 +12,9 @@
 #   - Avahi #203 spoofed non-link-local source silent drop.
 #   - RFC 6762 `TTL = 0` goodbye emission on peer disconnect.
 #
+# The reflector is not ready yet, and a normal build refuses mdns=on: build with
+# `cargo build --release -p yipd --features unstable-mdns`.
+#
 # Usage: run-netns-mdns-reflector.sh <path-to-yipd-binary> <path-to-yip-ca-binary>
 set -euo pipefail
 

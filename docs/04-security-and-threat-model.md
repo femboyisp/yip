@@ -597,6 +597,16 @@ Against the adversaries detailed above, `yip` formally provides the following gu
 6. **Active Probing Resistance against ADV-4**: Unauthenticated probes sent to a `yip` endpoint are either silently dropped (UDP mode) or transparently spliced to authentic decoy web servers (REALITY TLS mode). The relay never responds with an error or distinctive behavior that confirms the existence of a VPN service.
 7. **DPI Signature Invariance against ADV-4**: Elimination of static magic bytes, SipHash-CTR header protection, and byte-accurate Chrome 150 uTLS emulation prevent DPI classifiers from identifying `yip` flows.
 
+### DNS: Who Is Trusted with What
+
+The DNS stub ([configuration](02-configuration.md#dns-mesh-names-and-the-hosts-resolver)) is off by default. When it runs:
+
+- **The local configuration** decides whether the host uses the stub, and its `split_dns` rules win over the controller's for the same domain and every name under it.
+- **The CA** vouches for device names pinned in certificates. Other names come from the controller or from the devices themselves and only ever resolve to an address of a mesh member, under the mesh's own suffix.
+- **The controller** may choose nameservers only for the domains listed in `control_accept_split_dns`, by default none. For a listed domain it is fully trusted: it can send those queries, and with them any login or mail for hosts under that domain, to a server of its choice. List the organisation's own domains, never one you use for anything else.
+- **Upstream servers** are those the host already used. Replies are matched by address, port, a random ID and the question, but plain DNS is not authenticated; `yipd` neither adds nor checks DNSSEC.
+- **Other machines** get no answer from the stub, mesh members included, unless `dns_allow_cidrs` lists them.
+
 ### Explicit Out-of-Scope Non-Goals
 
 To maintain realistic engineering boundaries, the following threats are explicitly out of scope:

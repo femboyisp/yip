@@ -802,6 +802,16 @@ pub struct PeerManager {
     ctrl_mesh_name: Option<String>,
     /// Vetted controller-supplied split-DNS rules from `NetmapDelta.dns` (#375).
     ctrl_split_dns: Vec<yip_dns::split::SplitDnsRule>,
+    /// Domains whose nameservers the controller may choose
+    /// (`control_accept_split_dns=`).
+    ctrl_accept_split_dns: Vec<String>,
+    /// The controller's domains last logged as refused.
+    refused_split_dns: Vec<String>,
+    /// `--accept-dns`, which a reload applies again.
+    accept_dns: bool,
+    /// In tests: stop on this instead of on a signal.
+    #[cfg(test)]
+    stop_flag: Option<&'static std::sync::atomic::AtomicBool>,
     /// Configured DNS suffix (default `"internal"`).
     dns_suffix: String,
     /// Optional unified DNS stub server handle (shard 0 / single-shard only).
@@ -1138,6 +1148,11 @@ impl PeerManager {
             local_network_name: None,
             ctrl_mesh_name: None,
             ctrl_split_dns: Vec::new(),
+            ctrl_accept_split_dns: Vec::new(),
+            refused_split_dns: Vec::new(),
+            accept_dns: false,
+            #[cfg(test)]
+            stop_flag: None,
             dns_suffix: crate::config::DEFAULT_DNS_SUFFIX.to_string(),
             dns_handle: None,
             local_split_dns: Vec::new(),
@@ -2466,6 +2481,20 @@ impl PeerManager {
         self.sync_dns_snapshot();
     }
 
+    /// Whether the event loop should return.
+    pub fn should_stop(&self) -> bool {
+        #[cfg(test)]
+        if let Some(flag) = self.stop_flag {
+            return flag.load(std::sync::atomic::Ordering::Relaxed);
+        }
+        yip_io::signal::stop_requested()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_stop_flag(&mut self, flag: &'static std::sync::atomic::AtomicBool) {
+        self.stop_flag = Some(flag);
+    }
+
     /// Return the attached DNS stub server handle, if active.
     pub fn dns_handle(&self) -> Option<std::sync::Arc<crate::dns::DnsHandle>> {
         self.dns_handle.as_ref().map(std::sync::Arc::clone)
@@ -2494,12 +2523,15 @@ impl PeerManager {
             crate::dns::warn_exit_node_without_os_dns(true, self.dns_mode);
             self.exit_dns_warned = true;
         }
+        if self.dns_handle.is_none() {
+            return;
+        }
+        let accepted = self.accepted_ctrl_split_dns();
         let Some(ref handle) = self.dns_handle else {
             return;
         };
         let mesh_domain = format!("{}.{}", self.network_name(), self.dns_suffix());
-        let split =
-            yip_dns::split::SplitDnsTable::build(&self.local_split_dns, &self.ctrl_split_dns);
+        let split = yip_dns::split::SplitDnsTable::build(&self.local_split_dns, &accepted);
         handle.update_peer_state(
             std::sync::Arc::clone(&self.name_table),
             mesh_domain,
@@ -3098,6 +3130,40 @@ impl PeerManager {
     pub fn set_ctrl_accept_routes(&mut self, v4: Vec<(Ipv4Addr, u8)>, v6: Vec<(Ipv6Addr, u8)>) {
         self.ctrl_accept_v4 = v4;
         self.ctrl_accept_v6 = v6;
+    }
+
+    /// Domains whose nameservers the controller may choose
+    /// (`control_accept_split_dns=`).
+    pub fn set_ctrl_accept_split_dns(&mut self, domains: Vec<String>) {
+        self.ctrl_accept_split_dns = domains;
+    }
+
+    /// Whether `--accept-dns` was given.
+    pub fn set_accept_dns(&mut self, accept: bool) {
+        self.accept_dns = accept;
+    }
+
+    /// The controller's split-DNS rules that this node accepts. Logs the
+    /// domains of the others when they change.
+    pub(crate) fn accepted_ctrl_split_dns(&mut self) -> Vec<yip_dns::split::SplitDnsRule> {
+        let (accepted, refused): (Vec<_>, Vec<_>) =
+            self.ctrl_split_dns.iter().cloned().partition(|rule| {
+                self.ctrl_accept_split_dns
+                    .iter()
+                    .any(|d| yip_dns::split::is_subdomain_or_equal(&rule.domain, d))
+            });
+        let refused: Vec<String> = refused.into_iter().map(|r| r.domain).collect();
+        if refused != self.refused_split_dns {
+            if !refused.is_empty() {
+                eprintln!(
+                    "yipd: ignoring the controller's split-DNS rules for {}: list the domains in \
+                     control_accept_split_dns to let it choose their nameservers",
+                    refused.join(", ")
+                );
+            }
+            self.refused_split_dns = refused;
+        }
+        accepted
     }
 
     /// The kernel routes this node wants for controller peers (for tests and status).
@@ -4262,6 +4328,11 @@ impl PeerManager {
             &mut |_| {},
         )
         .map_err(|e| format!("failed to parse config file: {e}"))?;
+        if self.accept_dns {
+            new_config
+                .set_accept_dns()
+                .map_err(|e| format!("invalid config file: {e}"))?;
+        }
         // Startup points the certificate at the controller state's `.cert`;
         // the same here, or a node with no `cert=` is refused. The state is
         // found from the path the node started with, as at startup.
@@ -4497,6 +4568,7 @@ impl PeerManager {
         }
         self.dns_suffix = new_config.dns_suffix.clone();
         self.local_split_dns = new_config.split_dns.clone();
+        self.ctrl_accept_split_dns = new_config.control_accept_split_dns.clone();
         self.dns_allow_cidrs = new_config.dns_allow_cidrs.clone();
         let dns_mode_changed = self.dns_mode != new_config.dns_mode;
         if dns_mode_changed {
@@ -4793,6 +4865,19 @@ impl PeerManager {
     }
 }
 
+impl Drop for PeerManager {
+    /// The host's DNS goes back before anything else is torn down.
+    fn drop(&mut self) {
+        if let Some(dns) = &self.dns_handle {
+            dns.shutdown();
+        }
+        // Says goodbye on the LAN for the services it announced there.
+        if let Some(mdns) = &self.mdns_handle {
+            mdns.shutdown();
+        }
+    }
+}
+
 impl Dispatch for PeerManager {
     fn on_udp(
         &mut self,
@@ -4833,6 +4918,10 @@ impl Dispatch for PeerManager {
         if let Some(pkts) = self.tick(now_ms) {
             out.extend(pkts.iter().cloned());
         }
+    }
+
+    fn should_stop(&self) -> bool {
+        self.should_stop()
     }
 
     fn drain_tun(&mut self, out: &mut Vec<Vec<u8>>) {
@@ -6257,6 +6346,13 @@ impl PeerManager {
                 if let Err(e) = self.start_cert_renewal() {
                     self.note_cert_renewal_failure(now_ms, e);
                 }
+            }
+        }
+
+        if self.shard_id == 0 && yip_io::signal::take_reload() {
+            match self.reload_config(None) {
+                Ok(report) => eprintln!("yipd: SIGHUP: {}", report.summary()),
+                Err(e) => eprintln!("yipd: SIGHUP: reload failed: {e}"),
             }
         }
 

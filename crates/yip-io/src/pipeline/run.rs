@@ -508,7 +508,7 @@ impl Ordered {
         let quit = move || stop.stopped() || threads.any_finished();
         let mut next_tick = start + TICK;
         loop {
-            if quit() {
+            if quit() || d.should_stop() {
                 return Ok(());
             }
             let now_ms = ms(Instant::now());

@@ -158,6 +158,10 @@ pub struct DnsQuery {
 pub enum WireParseError {
     /// Fewer than 12 bytes — cannot form a DNS response header; drop silently.
     TooShort,
+    /// A response (`QR = 1`), not a query — drop silently: answering one lets
+    /// a forged packet start two servers (or one with itself) on an endless
+    /// exchange of errors.
+    NotAQuery,
     /// Malformed header, question, name, or additional section → `FORMERR`.
     Malformed { id: u16, rd: bool },
     /// Non-`QUERY` opcode → `NOTIMP`.
@@ -243,7 +247,7 @@ pub fn parse_query(buf: &[u8]) -> Result<DnsQuery, WireParseError> {
     let arcount = u16::from_be_bytes([buf[10], buf[11]]);
 
     if qr != 0 {
-        return Err(WireParseError::Malformed { id, rd });
+        return Err(WireParseError::NotAQuery);
     }
     if opcode != 0 {
         return Err(WireParseError::NotImp { id, rd });
@@ -411,7 +415,7 @@ pub fn encode_response(resp: &DnsResponse, is_tcp: bool) -> Vec<u8> {
 #[must_use]
 pub fn encode_error_response(err: &WireParseError) -> Option<Vec<u8>> {
     let (id, rd, rcode, edns_client_max) = match *err {
-        WireParseError::TooShort => return None,
+        WireParseError::TooShort | WireParseError::NotAQuery => return None,
         WireParseError::Malformed { id, rd } => (id, rd, Rcode::FormErr, None),
         WireParseError::NotImp { id, rd } => (id, rd, Rcode::NotImp, None),
         WireParseError::BadVers { id, rd } => {
@@ -437,6 +441,23 @@ pub fn encode_error_response(err: &WireParseError) -> Option<Vec<u8>> {
         },
         false,
     ))
+}
+
+/// Whether `reply` answers the question in `query`: the same name (in any
+/// case), type and class. A reply without a question section is accepted if
+/// it has no answers either: some servers send errors that way.
+#[must_use]
+pub fn answers_question(query: &[u8], reply: &[u8]) -> bool {
+    let question = |msg: &[u8]| {
+        let (_, labels, next) = parse_name(msg, DNS_HEADER_LEN)?;
+        let type_and_class: [u8; 4] = msg.get(next..next + 4)?.try_into().ok()?;
+        Some((labels, type_and_class))
+    };
+    match reply.get(4..8) {
+        Some([0, 0, 0, 0]) => reply.len() >= DNS_HEADER_LEN,
+        Some([0, 1, ..]) => question(reply).is_some_and(|q| question(query) == Some(q)),
+        _ => false,
+    }
 }
 
 /// Truncate a forwarded raw UDP response if it exceeds the client's UDP ceiling.
@@ -802,16 +823,17 @@ mod tests {
     }
 
     #[test]
-    fn qr_response_bit_and_bad_qdcount_return_formerr() {
-        // QR = 1 (response bit set)
+    fn bad_qdcount_returns_formerr() {
+        // QDCOUNT = 0, RD = 1
         let mut pkt = build_query(
             0x1234,
-            0x8100,
+            0x0100,
             &wire_name(&["a", "yip", "internal"]),
             28,
             1,
             None,
         );
+        pkt[4..6].copy_from_slice(&0u16.to_be_bytes());
         let err = parse_query(&pkt).unwrap_err();
         assert_eq!(
             err,
@@ -827,17 +849,7 @@ mod tests {
         assert_eq!(flags & 0x0100, 0x0100); // RD=1
         assert_eq!(flags & 0x000F, Rcode::FormErr as u16);
 
-        // QDCOUNT = 0
         pkt[2..4].copy_from_slice(&0x0000u16.to_be_bytes());
-        pkt[4..6].copy_from_slice(&0u16.to_be_bytes());
-        assert_eq!(
-            parse_query(&pkt).unwrap_err(),
-            WireParseError::Malformed {
-                id: 0x1234,
-                rd: false
-            }
-        );
-
         // QDCOUNT = 2
         pkt[4..6].copy_from_slice(&2u16.to_be_bytes());
         assert_eq!(
@@ -1609,7 +1621,7 @@ mod tests {
             let res = parse_query(&data);
             if let Err(err) = res {
                 let encoded = encode_error_response(&err);
-                if data.len() < 12 {
+                if data.len() < 12 || data[2] & 0x80 != 0 {
                     prop_assert!(encoded.is_none());
                 } else {
                     prop_assert!(encoded.is_some());
@@ -1923,5 +1935,45 @@ mod tests {
         assert_eq!(trunc2.len(), 12);
         assert_eq!(u16::from_be_bytes([trunc2[4], trunc2[5]]), 0);
         assert_ne!(trunc2[2] & 0x02, 0);
+    }
+
+    #[test]
+    fn replies_are_matched_with_their_question() {
+        let msg = |counts: [u8; 4], name: &[u8], rest: [u8; 4]| {
+            let mut m = vec![0u8; 4];
+            m.extend_from_slice(&counts);
+            m.extend_from_slice(&[0; 4]);
+            m.extend_from_slice(name);
+            m.extend_from_slice(&rest);
+            m
+        };
+        let name = b"\x01a\x07example\x00";
+        let query = msg([0, 1, 0, 0], name, [0, 1, 0, 1]);
+        assert!(answers_question(&query, &query));
+        let upper = msg([0, 1, 0, 1], b"\x01A\x07EXAMPLE\x00", [0, 1, 0, 1]);
+        assert!(answers_question(&query, &upper));
+        for other in [
+            msg([0, 1, 0, 1], b"\x01b\x07example\x00", [0, 1, 0, 1]),
+            msg([0, 1, 0, 1], name, [0, 28, 0, 1]),
+            msg([0, 1, 0, 1], name, [0, 1, 0, 3]),
+            msg([0, 2, 0, 1], name, [0, 1, 0, 1]),
+            msg([1, 1, 0, 1], name, [0, 1, 0, 1]),
+            msg([0, 0, 0, 1], name, [0, 1, 0, 1]),
+        ] {
+            assert!(!answers_question(&query, &other), "{other:?}");
+        }
+        // Without a question section: only without answers.
+        assert!(answers_question(&query, &[0; 12]));
+        assert!(!answers_question(&query, &[0; 11]));
+        // Cut off, also in the query itself.
+        assert!(!answers_question(&query, &query[..query.len() - 1]));
+        assert!(!answers_question(&query[..12], &query[..12]));
+        assert!(!answers_question(&query, &[]));
+
+        // A response is not a query, and gets no answer.
+        let mut response = query.clone();
+        response[2] = 0x80;
+        assert_eq!(parse_query(&response), Err(WireParseError::NotAQuery));
+        assert_eq!(encode_error_response(&WireParseError::NotAQuery), None);
     }
 }

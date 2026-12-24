@@ -1,8 +1,8 @@
 //! Isolated Tokio UDP + TCP DNS stub server reading lock-free `Arc<DnsSnapshot>`.
 
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::sync::{Arc, RwLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream, UdpSocket};
@@ -22,11 +22,55 @@ pub const MAX_CONCURRENT_TCP_CONNS: usize = 64;
 pub const MAX_TCP_QUERIES_PER_CONN: usize = 16;
 /// Idle timeout for each TCP frame read/write.
 pub const TCP_IDLE_TIMEOUT: Duration = Duration::from_secs(5);
+/// Pause after a socket error: one that lasts (no free file descriptors)
+/// must not keep a CPU, and the log, busy.
+const ERROR_DELAY: Duration = Duration::from_millis(500);
+/// How long the host's own addresses are remembered.
+const LOCAL_ADDRS_TTL: Duration = Duration::from_secs(2);
+
+/// Decides whose queries are answered: [`is_source_allowed`], and the host's
+/// own at whatever address the stub listens on. A host that asks one of its
+/// own addresses does so from that address.
+struct SourceGuard {
+    listen_ip: Option<IpAddr>,
+    /// For a stub on a wildcard address.
+    local_addrs: Vec<IpAddr>,
+    read_at: Option<Instant>,
+}
+
+impl SourceGuard {
+    fn new(listen_ip: Option<IpAddr>) -> Self {
+        Self {
+            listen_ip,
+            local_addrs: Vec::new(),
+            read_at: None,
+        }
+    }
+
+    fn allow(&mut self, src: IpAddr, snap: &DnsSnapshot) -> bool {
+        if is_source_allowed(src, snap.own_overlay_ipv6, &snap.allow_cidrs) {
+            return true;
+        }
+        let src = src.to_canonical();
+        match self.listen_ip.map(|ip| ip.to_canonical()) {
+            Some(ip) if ip.is_unspecified() => {
+                if self.read_at.is_none_or(|t| t.elapsed() >= LOCAL_ADDRS_TTL) {
+                    self.local_addrs = yip_io::local_interface_addrs().unwrap_or_default();
+                    self.read_at = Some(Instant::now());
+                }
+                self.local_addrs.contains(&src)
+            }
+            ip => ip == Some(src),
+        }
+    }
+}
 
 /// Result of binding the UDP and TCP DNS stub sockets.
 pub(crate) struct BoundDnsSockets {
     pub udp: Option<Arc<UdpSocket>>,
     pub tcp: Option<TcpListener>,
+    /// Where the stub answers over UDP. TCP alone is not a resolver that a
+    /// host can be pointed at.
     pub bound_addr: Option<SocketAddr>,
 }
 
@@ -63,10 +107,7 @@ pub(crate) async fn bind_dns_sockets(listen_addr: SocketAddr) -> BoundDnsSockets
         }
     };
 
-    let bound_addr = udp
-        .as_ref()
-        .and_then(|u| u.local_addr().ok())
-        .or_else(|| tcp.as_ref().and_then(|t| t.local_addr().ok()));
+    let bound_addr = udp.as_ref().and_then(|u| u.local_addr().ok());
 
     BoundDnsSockets {
         udp,
@@ -84,7 +125,11 @@ pub(crate) async fn run_server(
     metrics: Option<Arc<MetricsRegistry>>,
     mut shutdown_rx: oneshot::Receiver<()>,
 ) {
-    let BoundDnsSockets { udp, tcp, .. } = sockets;
+    let BoundDnsSockets {
+        udp,
+        tcp,
+        bound_addr,
+    } = sockets;
     if udp.is_none() && tcp.is_none() {
         let _ = shutdown_rx.await;
         return;
@@ -92,6 +137,7 @@ pub(crate) async fn run_server(
 
     let tcp_sem = Arc::new(Semaphore::new(MAX_CONCURRENT_TCP_CONNS));
     let mut udp_buf = vec![0u8; MAX_DNS_TCP_MSG];
+    let mut sources = SourceGuard::new(bound_addr.map(|a| a.ip()));
 
     loop {
         tokio::select! {
@@ -108,7 +154,7 @@ pub(crate) async fn run_server(
                     Ok((len, src)) => {
                         let Some(sock) = udp.as_ref() else { continue };
                         let snap = load_snapshot(&snapshot);
-                        if !is_source_allowed(src.ip(), snap.own_overlay_ipv6, &snap.allow_cidrs) {
+                        if !sources.allow(src.ip(), &snap) {
                             continue;
                         }
                         handle_udp_packet(
@@ -124,6 +170,7 @@ pub(crate) async fn run_server(
                     }
                     Err(e) => {
                         eprintln!("yipd: warning: DNS UDP recv error: {e}");
+                        tokio::time::sleep(ERROR_DELAY).await;
                     }
                 }
             }
@@ -136,7 +183,7 @@ pub(crate) async fn run_server(
                 match res {
                     Ok((stream, src)) => {
                         let snap = load_snapshot(&snapshot);
-                        if !is_source_allowed(src.ip(), snap.own_overlay_ipv6, &snap.allow_cidrs) {
+                        if !sources.allow(src.ip(), &snap) {
                             drop(stream);
                             continue;
                         }
@@ -156,6 +203,7 @@ pub(crate) async fn run_server(
                     }
                     Err(e) => {
                         eprintln!("yipd: warning: DNS TCP accept error: {e}");
+                        tokio::time::sleep(ERROR_DELAY).await;
                     }
                 }
             }
@@ -179,7 +227,7 @@ fn rcode_from_wire(wire: &[u8]) -> DnsRcodeLabel {
 
 fn rcode_from_parse_err(err: &WireParseError) -> Option<DnsRcodeLabel> {
     match err {
-        WireParseError::TooShort => None,
+        WireParseError::TooShort | WireParseError::NotAQuery => None,
         WireParseError::Malformed { .. } => Some(DnsRcodeLabel::FormErr),
         WireParseError::NotImp { .. } => Some(DnsRcodeLabel::NotImp),
         WireParseError::BadVers { .. } => Some(DnsRcodeLabel::BadVers),
@@ -419,6 +467,77 @@ async fn handle_tcp_connection(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn snapshot(allow_cidrs: Vec<crate::config::IpCidr>) -> DnsSnapshot {
+        DnsSnapshot {
+            names: Arc::default(),
+            mesh_domain: "yip.internal".to_owned(),
+            mesh_ipv4_cidr: None,
+            split: yip_dns::split::SplitDnsTable::default(),
+            fallback_upstreams: Vec::new(),
+            own_overlay_ipv6: "fd12::1".parse().unwrap(),
+            allow_cidrs,
+            listen_addr: "127.0.0.1:53".parse().unwrap(),
+        }
+    }
+
+    #[test]
+    fn the_host_may_ask_at_the_address_the_stub_listens_on() {
+        let snap = snapshot(vec![crate::config::IpCidr::V4([172, 17, 0, 0].into(), 16)]);
+        let ip = |s: &str| s.parse::<IpAddr>().unwrap();
+        // The node's overlay IPv4 or LAN address: only that one.
+        let mut guard = SourceGuard::new(Some(ip("10.42.0.1")));
+        assert!(guard.allow(ip("10.42.0.1"), &snap));
+        assert!(guard.allow(ip("::ffff:10.42.0.1"), &snap));
+        assert!(!guard.allow(ip("10.42.0.2"), &snap));
+        // What was allowed before still is.
+        assert!(guard.allow(ip("127.0.0.1"), &snap));
+        assert!(guard.allow(ip("fd12::1"), &snap));
+        assert!(guard.allow(ip("172.17.0.9"), &snap));
+        assert!(!SourceGuard::new(None).allow(ip("10.42.0.1"), &snap));
+
+        // A wildcard: any address of the host, read at most every 2 s.
+        for wildcard in ["0.0.0.0", "::"] {
+            let mut guard = SourceGuard::new(Some(ip(wildcard)));
+            assert!(!guard.allow(ip("192.0.2.77"), &snap));
+            assert!(guard.read_at.is_some());
+            guard.local_addrs = vec![ip("192.0.2.77")];
+            assert!(guard.allow(ip("192.0.2.77"), &snap));
+            guard.read_at = Instant::now().checked_sub(LOCAL_ADDRS_TTL);
+            assert!(!guard.allow(ip("192.0.2.77"), &snap));
+        }
+    }
+
+    #[tokio::test]
+    async fn a_stub_without_udp_is_not_bound() {
+        let taken = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let sockets = bind_dns_sockets(taken.local_addr().unwrap()).await;
+        assert!(sockets.udp.is_none());
+        assert_eq!(sockets.bound_addr, None);
+    }
+
+    #[tokio::test]
+    async fn a_response_is_not_answered() {
+        let stub = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+        let client = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let to = client.local_addr().unwrap();
+        // An empty query gets an error, the same as a response nothing.
+        for (id, flags) in [(1u8, 0x80u8), (2, 0)] {
+            let mut pkt = [0u8; 12];
+            pkt[1] = id;
+            pkt[2] = flags;
+            let snap = Arc::new(snapshot(Vec::new()));
+            let stub = Arc::clone(&stub);
+            let no_cat = SharedServiceCatalog::default();
+            handle_udp_packet(stub, to, &pkt, snap, no_cat, DnsForwarder::new(), None).await;
+        }
+        let mut buf = [0u8; 64];
+        let (_, _) = tokio::time::timeout(Duration::from_secs(5), client.recv_from(&mut buf))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(buf[1], 2);
+    }
 
     #[test]
     fn rcode_from_wire_and_parse_err_mapping() {

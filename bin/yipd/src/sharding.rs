@@ -946,6 +946,10 @@ pub fn request_shutdown() {
     SHUTDOWN.store(true, Ordering::Relaxed);
 }
 
+fn stopping() -> bool {
+    SHUTDOWN.load(Ordering::Relaxed) || yip_io::signal::stop_requested()
+}
+
 /// Reset the shutdown state (for test cleanup).
 pub fn reset_shutdown() {
     SHUTDOWN.store(false, Ordering::Relaxed);
@@ -1307,12 +1311,6 @@ pub fn run_sharded(config: Config, num_shards: usize) -> io::Result<()> {
             _xdp_filter = Some(dp.filter);
             _xdp_monitor = Some(dp.monitor);
             xdp_summary = Some(summary);
-            if let Err(e) = yip_io::signal::stop_on_term(&SHUTDOWN) {
-                eprintln!(
-                    "yipd: warning: driver=xdp: cannot handle SIGTERM/SIGINT ({e}); \
-                     a signal will leave the XDP program attached until the link is closed"
-                );
-            }
         }
     }
 
@@ -1466,7 +1464,7 @@ pub fn run_sharded(config: Config, num_shards: usize) -> io::Result<()> {
                 let mut ack_compressor = yip_io::ack_coalesce::AckCompressor::new();
 
                 loop {
-                    if SHUTDOWN.load(Ordering::Relaxed) {
+                    if stopping() {
                         break;
                     }
 
@@ -1496,7 +1494,7 @@ pub fn run_sharded(config: Config, num_shards: usize) -> io::Result<()> {
                         poller.wait(timeout_ms)?
                     };
 
-                    if SHUTDOWN.load(Ordering::Relaxed) {
+                    if stopping() {
                         break;
                     }
 

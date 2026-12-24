@@ -809,6 +809,9 @@ pub fn run_quic(
     let mut tun_batch = Vec::new();
 
     loop {
+        if manager.should_stop() {
+            return Ok(());
+        }
         let now = Instant::now();
         let mut out: Vec<OutPacket> = Vec::new();
 
