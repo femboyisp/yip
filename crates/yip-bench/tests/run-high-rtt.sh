@@ -38,6 +38,11 @@
 #   SETUPS="veth wire"     which setups run (see above)
 #   WIRE_QUEUE_MS=         the wire's tbf queue, ms at RATE_MBIT (default: as
 #                          deep as the veth setup's, 2*(rtt+50) - rtt/2)
+#   WIRE_NETEM_LIMIT=200000  netem's limit on the wire, packets. It counts the
+#                          delay line too, so below the bandwidth-delay
+#                          product it drops at a constant round trip, like a
+#                          policer; those drops count as netem loss (INVALID
+#                          on a clean path), not as queue drops
 #   EVIDENCE_DIR=          for each bad run, keep the inner TCP's state sampled
 #                          every 200 ms, the iperf3 output and both yipd logs here
 set -euo pipefail
@@ -172,7 +177,7 @@ set_path() { # <rtt ms> <loss %>
     # trip in its delay line. netem's limit has to hold its delay line, which
     # fills at the rate packets arrive, not at the tbf's: a sender bursting at
     # veth speed for half a round trip. Overflowing it would count as loss.
-    limit=200000
+    limit="${WIRE_NETEM_LIMIT:-200000}"
     QUEUE_MS="${WIRE_QUEUE_MS:-$((2 * ($1 + 50) - $1 / 2))}"
     # At least one timer tick (1/250 s) of bytes at the rate.
     burst=$((RATE_MBIT * 500)); [ "$burst" -ge 15000 ] || burst=15000
@@ -410,7 +415,7 @@ done
 
 echo ""
 echo "Setups: veth (netem on each end's veth, as before) gates; wire (netem between the ends, every packet single) is measured,"
-echo "not gating yet: yipd adds repair for drops at a full queue. Queue: ${RATE_MBIT} Mbit/s for 2*(rtt+50) - rtt/2 ms;"
+echo "not gating yet: yipd adds repair for drops at a full queue. Queue: ${RATE_MBIT} Mbit/s for ${WIRE_QUEUE_MS:-2*(rtt+50) - rtt/2} ms;"
 echo "bandwidth-delay product: ${RATE_MBIT} Mbit/s * rtt. Wire checks that would have failed: $NOT_GATING."
 netem_void_summary
 if [ -n "$OUTPUT_JSON" ]; then

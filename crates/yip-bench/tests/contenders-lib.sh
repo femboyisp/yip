@@ -1060,7 +1060,11 @@ start_zerotier() {
         return 1
     fi
     local zt_dir_a="$ZT_ROOT/zt_a"; local zt_dir_b="$ZT_ROOT/zt_b"
-    mkdir -p "$zt_dir_a" "$zt_dir_b"
+    # The homes themselves are 0700 (zerotier-one chowns them to its user
+    # before it drops to it), and their identity and moon files are written
+    # under umask 077.
+    mkdir -m 0700 "$zt_dir_a" "$zt_dir_b" || { ZT_AVAILABLE=false; return 1; }
+    local zt_umask; zt_umask="$(umask)"; umask 077
 
     if command -v zerotier-idtool >/dev/null 2>&1; then
         zerotier-idtool generate "$zt_dir_a/identity.secret" "$zt_dir_a/identity.public" >/dev/null 2>&1 || true
@@ -1087,6 +1091,7 @@ with open('$zt_dir_a/moon.json', 'w') as f:
         fi
     fi
 
+    umask "$zt_umask"
     ip netns exec "$NS_ZA" zerotier-one "$zt_dir_a" >"$TMPDIR_TEST/zt-a.log" 2>&1 &
     PID_ZT_A=$!
     ip netns exec "$NS_ZB" zerotier-one "$zt_dir_b" >"$TMPDIR_TEST/zt-b.log" 2>&1 &

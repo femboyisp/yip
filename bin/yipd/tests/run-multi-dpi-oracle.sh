@@ -1536,6 +1536,18 @@ main() {
     else
         mkdir -p "$out_dir"
     fi
+    # As root, never write into a folder another user could plant links in:
+    # the output folder may not be a symlink, must belong to root or to the
+    # user who ran sudo, and may not be writable by group or others.
+    if [ "$(id -u)" -eq 0 ] && [ "$own_out_dir" = false ]; then
+        local owner perm
+        owner="$(stat -c %u "$out_dir")"; perm="$(stat -c %A "$out_dir")"
+        if [ -L "$out_dir" ] || { [ "$owner" != 0 ] && [ "$owner" != "${SUDO_UID:-0}" ]; } \
+            || [ "${perm:5:1}" = w ] || [ "${perm:8:1}" = w ]; then
+            echo "Error: refusing output directory '$out_dir' as root: it is a symlink, belongs to another user, or others can write it ($perm, uid $owner)"
+            exit 1
+        fi
+    fi
 
     # Handle PCAP directory ingestion
     if [ -n "$pcap_dir" ]; then
@@ -1576,12 +1588,13 @@ main() {
                 exit 1
             fi
 
-            # tcpdump runs with -Z root, so it writes its pcaps without
-            # dropping to another user, and no folder needs to be writable by
-            # anyone but root.
+            # tcpdump runs with -Z root and writes into a fresh 0700 folder of
+            # root's, so no path it opens can be a planted link; the pcaps are
+            # copied to <out_dir>/pcaps afterwards, never through a link.
             mkdir -p "$out_dir"
-            local pcap_capture_dir="$out_dir/pcaps"
-            mkdir -p "$pcap_capture_dir"
+            local pcap_capture_dir
+            pcap_capture_dir="$(mktemp -d)"
+            register_cleanup_dir "$pcap_capture_dir"
             obf_pcap="$pcap_capture_dir/raw-obf.pcap"
             quic_pcap="$pcap_capture_dir/quic.pcap"
             tls_pcap="$pcap_capture_dir/tls.pcap"
@@ -1600,12 +1613,26 @@ main() {
             echo "[capture 4/4] relay -> $relay_pcap"
             capture_relay "$yipd_bin" "$rdv_bin" "$relay_pcap"
 
-            # Readable, not writable, by the user who asked for the run. Only
-            # in a folder made here: in one the caller gave, a file could be
-            # a link to one elsewhere.
-            if [ "$own_out_dir" = true ]; then
-                chmod -R u=rwX,go=rX "$out_dir" 2>/dev/null || true
+            local out_pcaps="$out_dir/pcaps" f
+            if [ -L "$out_pcaps" ] || { [ -e "$out_pcaps" ] && [ ! -d "$out_pcaps" ]; }; then
+                echo "Error: '$out_pcaps' is not a plain directory"
+                exit 1
             fi
+            mkdir -p "$out_pcaps"
+            for f in "$pcap_capture_dir"/*.pcap; do
+                [ -f "$f" ] || continue
+                # --remove-destination: a link already at the name is
+                # replaced, not written through.
+                cp --no-dereference --remove-destination "$f" "$out_pcaps/"
+            done
+            obf_pcap="$out_pcaps/raw-obf.pcap"
+            quic_pcap="$out_pcaps/quic.pcap"
+            tls_pcap="$out_pcaps/tls.pcap"
+            relay_pcap="$out_pcaps/relay.pcap"
+
+            # Readable, not writable, by the user who asked for the run (the
+            # folder was checked above; chmod -R does not follow links).
+            chmod -R u=rwX,go=rX "$out_dir" 2>/dev/null || true
             echo "=== Live Netns Captures Completed ==="
         else
             echo "Error: no PCAP inputs provided and no yipd binary specified."

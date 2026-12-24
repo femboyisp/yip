@@ -29,6 +29,14 @@ for f in RECORDS NETEM_RECORDS; do grep -q "^$f=\"\$TMPDIR_TEST/" "$chaos" || fa
 # ZeroTier's homes are not in the 0700 folder (its daemon drops to its own user).
 grep -q 'ZT_ROOT="${TMPDIR_TEST}-zt"' "$TESTS_DIR/contenders-lib.sh" && grep -q 'mkdir -m 0711 "$ZT_ROOT"' "$TESTS_DIR/contenders-lib.sh" \
     || fail "contenders-lib.sh: ZeroTier's folder"
+grep -q 'mkdir -m 0700 "$zt_dir_a" "$zt_dir_b"' "$TESTS_DIR/contenders-lib.sh" && grep -q 'umask 077$' "$TESTS_DIR/contenders-lib.sh" \
+    || fail "contenders-lib.sh: ZeroTier homes not 0700, or their keys not under umask 077"
+# The DPI oracle captures as root into a fresh folder of its own, refuses an
+# output folder others could plant links in, and CI gives it no fixed /tmp path.
+oracle="$TESTS_DIR/../../../bin/yipd/tests/run-multi-dpi-oracle.sh"
+grep -q 'pcap_capture_dir="$(mktemp -d)"' "$oracle" && grep -q 'refusing output directory' "$oracle" \
+    && grep -q 'cp --no-dereference --remove-destination' "$oracle" || fail "run-multi-dpi-oracle.sh: capture folder"
+! grep -n '/tmp/multi-dpi-artifacts' "$TESTS_DIR/../../../.github/workflows/integration.yml" || fail "integration.yml: fixed /tmp output folder for the oracle"
 # Nor do the other root benchmark scripts, and none writes a fixed name in /tmp.
 for f in run-compare.sh run-iperf-compare.sh run-scp-compare.sh; do
     grep -q '^TMPDIR_TEST="$(private_dir ' "$TESTS_DIR/$f" || fail "$f: TMPDIR_TEST is not a private_dir"

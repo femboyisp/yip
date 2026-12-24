@@ -1057,7 +1057,7 @@ jobs:
           sudo -E env PATH="$PATH:/opt/zeek/bin" bash bin/yipd/tests/run-multi-dpi-oracle.sh \
             "$(pwd)/target/release/yipd" \
             /tmp/nDPI/example/ndpiReader \
-            /tmp/multi-dpi-artifacts | tee /tmp/multi-dpi-oracle.log
+            "$RUNNER_TEMP/multi-dpi-artifacts" | tee /tmp/multi-dpi-oracle.log
           if grep -q "SKIP run-multi-dpi-oracle" /tmp/multi-dpi-oracle.log; then
             echo "::error::multi-engine DPI oracle skipped — expected root + toolchains in CI"
             exit 1
@@ -1072,5 +1072,5 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: multi-engine-dpi-report
-          path: /tmp/multi-dpi-artifacts/
+          path: ${{ runner.temp }}/multi-dpi-artifacts/
           retention-days: 14
