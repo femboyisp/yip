@@ -308,6 +308,11 @@ fn full(cmd: &str) -> Option<ControlResponse> {
             ],
             netmap_key: Some("ab".repeat(32)),
             nat: Some(Box::new(nat_full())),
+            routes_not_installed: vec![yip_proto::control::RouteNotInstalled {
+                route: "0.0.0.0/0".into(),
+                reason: "why".into(),
+            }],
+            route_warnings: vec!["careful".into()],
             device_name: None,
             network_name: None,
             dns_suffix: None,
@@ -626,6 +631,8 @@ fn bare(cmd: &str) -> Option<ControlResponse> {
             relays: vec![],
             netmap_key: None,
             nat: None,
+            routes_not_installed: Vec::new(),
+            route_warnings: Vec::new(),
             device_name: None,
             network_name: None,
             dns_suffix: None,
@@ -816,6 +823,8 @@ fn status() {
              \x20 Relays:     relay.example:7000 (up), tls://relay2.example:443 (down)\n\
              \x20 Netmap:     \x1b[32mverified\x1b[0m (key abababababababababababababababababababababababababababababababab)\n\
              \x20 NAT:        symmetric (mapping address_and_port_dependent, filtering address_and_port_dependent), public 203.0.113.5:20000, ports predictable\n\
+             \x20 Not routed: \x1b[33m0.0.0.0/0: why\x1b[0m\n\
+             \x20 Routes:     \x1b[33mcareful\x1b[0m\n\
              \x20 Ring Drops: \x1b[31m7\x1b[0m\n",
             stderr: "",
         },
@@ -2755,6 +2764,8 @@ const YIPCTL_HELP: &str = "Usage: yipctl <COMMAND> [OPTIONS]\n\
     \x20 status    Display daemon status and summary\n\
     \x20 peers     List connected peers and statistics\n\
     \x20 rename    Rename this node's local device DNS label\n\
+    \x20 dns       Inspect DNS stub resolver status or query the NameTable\n\
+    \x20 mdns      Inspect mDNS / DNS-SD reflector status and reflected services\n\
     \x20 config    Inspect active running daemon configuration\n\
     \x20 reload    Reload daemon configuration dynamically from file\n\
     \x20 crypto    Inspect active crypto session states or trigger rekeying\n\
@@ -2813,6 +2824,8 @@ const HELP: &[(&str, &str)] = &[
          \x20 status    Display daemon status and summary\n\
          \x20 peers     List connected peers and statistics\n\
          \x20 rename    Rename this node's local device DNS label\n\
+         \x20 dns       Inspect DNS stub resolver status or query the NameTable\n\
+         \x20 mdns      Inspect mDNS / DNS-SD reflector status and reflected services\n\
          \x20 config    Inspect active running daemon configuration\n\
          \x20 reload    Reload daemon configuration dynamically from file\n\
          \x20 crypto    Inspect active crypto session states or trigger rekeying\n\

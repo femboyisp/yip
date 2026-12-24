@@ -78,7 +78,7 @@ jobs:
           mkdir -p target/ci-bins
           cargo build --release -p yipd
           cargo build --release -p yipd --example rekey_epoch_witness
-          cargo build -p yip-rendezvous-bin -p yip-ca
+          cargo build -p yip-rendezvous-bin -p yip-ca -p yip-ctrl
 
           TUNNEL_BIN=$(cargo test -p yipd --test tunnel_netns --no-run --message-format=json \
             | jq -r 'select(.executable != null) | .executable' \
@@ -113,6 +113,7 @@ jobs:
             target/debug/yipd
             target/debug/yip-rendezvous
             target/debug/yip-ca
+            target/debug/yip-ctrl
             target/ci-bins/tunnel_netns
             target/ci-bins/control_protocol_test
             target/ci-bins/netem_bench
@@ -403,11 +404,11 @@ jobs:
         with:
           name: integration-bins
           path: target
-      - run: chmod +x target/release/yipd target/release/examples/rekey_epoch_witness target/debug/yip-rendezvous target/debug/yip-ca
+      - run: chmod +x target/release/yipd target/release/examples/rekey_epoch_witness target/debug/yip-rendezvous target/debug/yip-ca target/debug/yip-ctrl
       - name: Install netns tooling and tshark
         run: |
           sudo rm -f /etc/apt/sources.list.d/microsoft-prod.* && sudo apt-get update
-          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y iproute2 iputils-ping iperf3 tcpdump iptables tshark socat nftables ethtool python3
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y iproute2 iputils-ping iperf3 tcpdump iptables tshark socat nftables ethtool python3 curl jq
 
       - name: Run the 9a rekey money test under sudo (poll driver)
         # run-netns-rekey.sh: two yipd peers held to YIP_REKEY_INTERVAL_MS=2000
@@ -624,6 +625,24 @@ jobs:
             exit 1
           fi
 
+      - name: Run the withheld full tunnel test under sudo (#573)
+        # run-netns-full-tunnel.sh: allowed_ips of 0.0.0.0/0, of paired /1s
+        # and of "everything but one host", at start, by a reload and from
+        # yip-ctrl, leave the host's routes alone, keep the tunnel up and show
+        # in status. Private subnets listed beside them go through the tunnel,
+        # and so does a prefix that DHCP or an RA has a route for.
+        run: |
+          sudo bash bin/yipd/tests/run-netns-full-tunnel.sh \
+            "$(pwd)/target/release/yipd" "$(pwd)/target/debug/yip-ctrl" | tee /tmp/full-tunnel.log
+          if grep -q "^SKIP run-netns-full-tunnel" /tmp/full-tunnel.log; then
+            echo "::error::full tunnel test skipped: expected root + its tools in this job"
+            exit 1
+          fi
+          if ! grep -q "^\[PASS\] run-netns-full-tunnel" /tmp/full-tunnel.log; then
+            echo "::error::full tunnel test failed"
+            exit 1
+          fi
+
       - name: Run the MTU black-hole money test under sudo (poll driver)
         # run-netns-mtu-blackhole.sh (#536, #538): A-R-B. (1) R starts
         # dropping A's packets over 1400 bytes mid-upload, with no ICMP: A
@@ -676,6 +695,22 @@ jobs:
           fi
           if grep -q "\[FAIL\]" /tmp/nat-types.log || ! grep -q "\[PASS\] all NAT runs" /tmp/nat-types.log; then
             echo "::error::NAT types money test failed"
+            exit 1
+          fi
+
+      - name: Run the send-error test under sudo (poll, pipeline, 2 shards, uring)
+        # run-netns-send-errors.sh: a node loses its route, then its address,
+        # with traffic running. It must keep running, and the tunnel must work
+        # again once the network is back.
+        run: |
+          sudo bash bin/yipd/tests/run-netns-send-errors.sh \
+            "$(pwd)/target/release/yipd" | tee /tmp/send-errors.log
+          if grep -q "^SKIP run-netns-send-errors" /tmp/send-errors.log; then
+            echo "::error::send-error test skipped — expected root + its tools in this job"
+            exit 1
+          fi
+          if ! grep -q "^\[PASS\] run-netns-send-errors" /tmp/send-errors.log; then
+            echo "::error::send-error test failed"
             exit 1
           fi
 

@@ -2383,4 +2383,38 @@ mod tests {
             "an earlier handshake was taken again"
         );
     }
+
+    /// A full worker queue: the relay's probe addresses are owed, not
+    /// dropped, and reach the worker in order after the relay list.
+    #[test]
+    fn nat_probe_addrs_wait_in_the_worker_backlog_in_order() {
+        use crate::sharding::{share_with_shards, ShardMsg};
+        let local = generate_keypair();
+        let (mut pm, _) = pm_with_mock_rdv(&local, &[]);
+        let (tx, rx) = yip_io::spsc::spsc_channel::<ShardMsg, 4>();
+        let tx = [Some(tx)];
+        share_with_shards(&mut pm, &tx);
+        while rx.pop().is_some() {}
+        while tx[0]
+            .as_ref()
+            .unwrap()
+            .push(ShardMsg::SessionDropped([0; 32]))
+            .is_ok()
+        {}
+        let relays = vec![mock_server()];
+        let probes: Vec<SocketAddr> = vec!["198.51.100.1:51822".parse().unwrap()];
+        pm.shard_msgs.push(ShardMsg::RelayAddrs(relays.clone()));
+        pm.shard_msgs.push(ShardMsg::NatProbeAddrs(probes.clone()));
+        share_with_shards(&mut pm, &tx);
+        while let Some(m) = rx.pop() {
+            assert!(matches!(m, ShardMsg::SessionDropped(_)), "{m:?}");
+        }
+        share_with_shards(&mut pm, &tx);
+        let got: Vec<_> = std::iter::from_fn(|| rx.pop()).collect();
+        assert!(
+            matches!(&got[..], [ShardMsg::RelayAddrs(r), ShardMsg::NatProbeAddrs(p)]
+                if *r == relays && *p == probes),
+            "{got:?}"
+        );
+    }
 }

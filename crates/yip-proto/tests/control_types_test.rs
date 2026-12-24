@@ -201,6 +201,11 @@ fn test_all_existing_control_response_variants_round_trip() {
             }],
             netmap_key: Some("ab".repeat(32)),
             nat: None,
+            routes_not_installed: vec![yip_proto::control::RouteNotInstalled {
+                route: "0.0.0.0/0".into(),
+                reason: "why".into(),
+            }],
+            route_warnings: vec!["careful".into()],
             device_name: Some("laptop".to_string()),
             network_name: Some("yip".to_string()),
             dns_suffix: Some("internal".to_string()),
@@ -847,4 +852,13 @@ fn fec_status_without_adaptive_block_still_parses() {
         ControlResponse::FecStatus { adaptive, .. } => assert_eq!(adaptive, None),
         other => panic!("expected FecStatus, got {other:?}"),
     }
+}
+
+#[test]
+fn a_short_list_says_how_many_it_leaves_out() {
+    use yip_proto::control::short_list;
+    let l = ["a", "b", "c"].map(String::from);
+    assert_eq!(short_list(&[], 2), "");
+    assert_eq!(short_list(&l[..2], 2), "a, b");
+    assert_eq!(short_list(&l, 2), "a, b and 1 more");
 }
