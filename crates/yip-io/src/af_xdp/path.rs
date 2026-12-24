@@ -3925,7 +3925,9 @@ mod tests {
         assert_eq!(e.raw_os_error(), Some(libc::ENETDOWN));
         assert!(r.path.queues[0].stalled());
         // Not backlog: the shard loop does not spin on it, and service
-        // does not kick it.
+        // does not kick it. (No last move, here and below: the ring is worth
+        // a spin however long the test took, so only the stall counts.)
+        r.path.queues[0].tx_moved = None;
         assert!(!r.path.tx_pending());
         r.path.service();
         assert_eq!(ld(&r.c().tx_errors), 1);
@@ -3942,6 +3944,7 @@ mod tests {
         r.path.queues[0].stalled_until = Some(std::time::Instant::now());
         r.path.queues[0].kick = kick_sendto;
         assert!(!r.path.queues[0].stalled());
+        r.path.queues[0].tx_moved = None;
         assert!(r.path.tx_pending());
         r.path.service();
         assert_eq!(r.kicks(0), 1);
