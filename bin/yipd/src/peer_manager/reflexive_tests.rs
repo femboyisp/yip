@@ -4091,3 +4091,94 @@ fn an_owner_with_a_second_withheld_address_stays_marked() {
     );
     assert!(a.pm.route_table_v4.cert_withheld(&m.kp.public));
 }
+
+/// The controller route's own peer `b` owns an address under its `/24`:
+/// a third member's longer cert route (`/28`) does not take it, even while
+/// `b` has no session.
+#[test]
+fn a_third_members_longer_cert_route_does_not_take_the_controller_peers_address() {
+    let (mut a, _c, b) = ctrl_peer_with_routes(100, ("10.99.0.0".parse().unwrap(), 24), vec![]);
+    let b_v4: Ipv4Addr = "10.99.0.20".parse().unwrap();
+    let d = [55u8; 32];
+    a.pm.admit_member(d, vec!["203.0.113.55:443".parse().unwrap()], 0);
+    a.pm.install_owned_v4_routes(d, vec![("10.99.0.16".parse().unwrap(), 28)]);
+    let dir = a.pm.membership.as_mut().unwrap();
+    assert!(dir.ingest_record(v4_record(b, 48, b_v4, 200), now_secs()));
+    a.pm.reconcile_v4_owners();
+    assert!(a.pm.route_table_v4.ctrl_yield().contains(&(b_v4, Some(b))));
+    assert_eq!(a.pm.route_table_v4.lookup(b_v4), Some(b));
+    // Elsewhere in its /28, `d`'s longer route still wins.
+    assert_eq!(
+        a.pm.route_table_v4.lookup("10.99.0.21".parse().unwrap()),
+        Some(d)
+    );
+}
+
+/// Gossip received through a relay checks address owners again at once:
+/// a holder superseded by a newer certificate loses its `/32`.
+#[test]
+fn relayed_gossip_rechecks_address_owners() {
+    let (mut a, mut m) = claimed_v4_pair(100);
+    assert!(dial(&mut a, &mut m, "203.0.113.41:443", 0));
+    assert_eq!(a.pm.route_table_v4.lookup(CLAIMED_V4), Some(m.kp.public));
+    let mut dg = vec![PacketType::Gossip as u8];
+    yip_membership::gossip::GossipMsg::Records(vec![v4_record([61; 32], 62, CLAIMED_V4, 200)])
+        .encode(&mut dg);
+    let mi = a.pm.index_of_pubkey(&m.kp.public).unwrap();
+    let _ = a.pm.relayed_gossip(mi, &dg, 0);
+    assert_eq!(
+        a.pm.membership.as_ref().unwrap().v4_claim(&CLAIMED_V4),
+        crate::membership::V4Claim::Owner([61; 32])
+    );
+    assert_ne!(a.pm.route_table_v4.lookup(CLAIMED_V4), Some(m.kp.public));
+}
+
+/// Owner sets owed to a full worker, around a route message: a newer
+/// non-empty set takes the older one's place (ahead of the route message),
+/// a set with none older owed queues behind it, and an empty set always
+/// goes last.
+#[test]
+fn owed_owner_sets_keep_their_place_against_route_messages() {
+    use crate::sharding::{share_with_shards, ShardMsg};
+    let (mut a, _m, mut worker) = shard0_and_worker(100);
+    let (tx, rx) = yip_io::spsc::spsc_channel::<ShardMsg, 4>();
+    let tx = [None, Some(tx)];
+    let set = |b: u8| ShardMsg::CtrlYieldV4(std::sync::Arc::new(vec![(CLAIMED_V4, Some([b; 32]))]));
+    let routes = ShardMsg::CtrlRoutesV4 {
+        peer_pk: [47; 32],
+        routes: vec![("10.99.0.0".parse().unwrap(), 24)],
+    };
+    let mut run = |msgs: Vec<ShardMsg>| {
+        // Drain whatever earlier steps queued, then fill the queue.
+        for _ in 0..4 {
+            share_with_shards(&mut a.pm, &tx);
+            drain_into(&mut worker, &rx);
+        }
+        fill(&tx);
+        for m in msgs {
+            a.pm.shard_msgs.push(m);
+            share_with_shards(&mut a.pm, &tx);
+        }
+        while rx.pop().is_some() {}
+        let mut got = Vec::new();
+        for _ in 0..4 {
+            share_with_shards(&mut a.pm, &tx);
+            got.extend(drain_into(&mut worker, &rx));
+        }
+        got.retain(|m| matches!(m, ShardMsg::CtrlYieldV4(_) | ShardMsg::CtrlRoutesV4 { .. }));
+        got
+    };
+    assert_eq!(
+        run(vec![set(5), routes.clone(), set(6)]),
+        vec![set(6), routes.clone()]
+    );
+    assert_eq!(
+        run(vec![routes.clone(), set(7)]),
+        vec![routes.clone(), set(7)]
+    );
+    let empty = ShardMsg::CtrlYieldV4(std::sync::Arc::new(Vec::new()));
+    assert_eq!(
+        run(vec![set(8), routes.clone(), empty.clone()]),
+        vec![routes, empty]
+    );
+}

@@ -676,9 +676,10 @@ pub enum ShardMsg {
         routes: Vec<(std::net::Ipv4Addr, u8)>,
     },
     /// Shard 0's mesh IPv4 owners (`None`: contested), which a controller
-    /// route yields to. The whole set, shared, sent when it changes; a
-    /// newer one replaces one still owed (it depends on the owners only,
-    /// not on any route message, so its place in the stream is free).
+    /// route yields to. The whole set, shared, sent when it changes. It
+    /// depends on no route message, but they depend on it: a newer
+    /// non-empty set takes the place of one still owed, an empty one goes
+    /// last.
     CtrlYieldV4(V4Owners),
     /// Shard 0 handed a controller peer back (the controller released it,
     /// the operator added it, a reload lists it, or it became a root):
@@ -1103,11 +1104,25 @@ pub(crate) fn share_with_shards<const CAP: usize>(
                         stuck.push(i);
                     }
                 }
-                // Only the newest set of owners counts.
+                // Only the newest set of owners counts. Route messages
+                // depend on it: a non-empty set takes the place of an older
+                // one still owed, so the worker yields no later than it
+                // would have; an empty set (no controller route left) goes
+                // last, so the yielding ends only after the route messages
+                // owed before it.
                 m @ ShardMsg::CtrlYieldV4(_) => {
-                    owed.retain(|o| !matches!(o, ShardMsg::CtrlYieldV4(_)));
-                    if owe(owed, m) {
-                        stuck.push(i);
+                    let empty = matches!(&m, ShardMsg::CtrlYieldV4(s) if s.is_empty());
+                    let older = owed
+                        .iter()
+                        .position(|o| matches!(o, ShardMsg::CtrlYieldV4(_)));
+                    match older {
+                        Some(at) if !empty => owed[at] = m,
+                        _ => {
+                            owed.retain(|o| !matches!(o, ShardMsg::CtrlYieldV4(_)));
+                            if owe(owed, m) {
+                                stuck.push(i);
+                            }
+                        }
                     }
                 }
                 // Only the latest address, or set of cert routes, counts:

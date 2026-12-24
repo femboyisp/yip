@@ -220,7 +220,9 @@ impl RouteTableV4 {
             // scanned only then.
             if self.ctrl_static.contains(&entry.pubkey) {
                 match self.ctrl_yield_map.get(&dst) {
-                    Some(Some(owner)) if *owner == entry.pubkey => {}
+                    // The controller route's own peer's address: no
+                    // third member's longer cert route takes it.
+                    Some(Some(owner)) if *owner == entry.pubkey => return Some(entry.pubkey),
                     Some(Some(owner)) => {
                         return self
                             .compiled_cert
@@ -539,7 +541,6 @@ impl PeerManager {
         }
         self.route_table_v4.v4_owner_gen = Some(generation);
         self.recheck_ctrl_v4_owners();
-        self.refresh_ctrl_yield();
     }
 
     /// Map a path stage to the committed [`PathKind`] for a session that
