@@ -1555,12 +1555,13 @@ impl DataPlane {
             self.caps_learned_at = Some(counter);
         }
         let to = step.min(self.ratchet_step(now_ms));
-        if to > self.session.recv_step() {
-            self.session.advance_recv_to(to);
-            // The pipeline workers open with `recv_cipher`: `step_keys`
-            // below finds the step already moved and would not refresh it.
-            self.refresh_recv_cipher();
-        }
+        // A no-op unless `to` is ahead of the receive step.
+        self.session.advance_recv_to(to);
+        // The pipeline workers open with `recv_cipher`: `step_keys` below
+        // finds the step already moved and would not refresh it. Rebuilt
+        // even when the step did not move: this runs once per lesson (it
+        // drops the fallback key that makes a packet open stepped).
+        self.refresh_recv_cipher();
         self.ctrl_codec.advance_recv_to(to);
         // No fallback from here on: its key goes.
         self.fallback_cipher = None;
