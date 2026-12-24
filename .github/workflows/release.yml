@@ -521,6 +521,15 @@ jobs:
           tar -xzf dist/yip-v*-x86_64-unknown-linux-musl.tar.gz -C unit-bin --strip-components=1
           sudo bash packaging/scripts/smoke-ctrl-unit.sh unit-bin/yip-ctrl
 
+      # The runner (ubuntu-24.04) also has the real systemd-resolved, which no
+      # other test has. unit-bin is unpacked by the step above.
+      - name: Test the yipd unit with systemd-resolved
+        if: matrix.distro == 'debian'
+        run: |
+          set -o pipefail
+          sudo bash packaging/scripts/smoke-yipd-resolved.sh unit-bin/yipd | tee resolved.log
+          grep -q '^OK: ' resolved.log
+
       # Under the runner's real systemd: an upgrade from the previous .deb
       # leaves the running yipd alone and says so; removal stops it.
       - name: Upgrade and remove the .deb under systemd
@@ -693,12 +702,6 @@ jobs:
           path: ${{ matrix.image }}.tar
           if-no-files-found: error
           retention-days: 14
-
-      # The runner also has the real systemd-resolved, which no other test has.
-      - name: Test the yipd unit with systemd-resolved
-        run: |
-          sudo bash packaging/scripts/smoke-yipd-resolved.sh unit-bin/yipd | tee resolved.log
-          grep -q '^OK: ' resolved.log
 
   # OpenWrt packages: the static musl binaries wrapped by the OpenWrt SDK with a
   # procd init script and UCI config. 24.10 makes .ipk (opkg), 25.12 .apk.

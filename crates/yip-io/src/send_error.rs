@@ -433,6 +433,14 @@ mod tests {
     }
 
     #[test]
+    fn the_log_clock_counts_milliseconds() {
+        let before = log_clock_ms();
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        let after = log_clock_ms();
+        assert!(after >= before + 20, "{before} then {after}");
+    }
+
+    #[test]
     fn the_plain_probe_tells_the_destination_from_gso() {
         let rx = UdpSocket::bind("127.0.0.1:0").unwrap();
         let tx = UdpSocket::bind("127.0.0.1:0").unwrap();

@@ -429,11 +429,13 @@ jobs:
           path: target
       - run: chmod +x target/release/yipd target/ci-bins/yipd-mdns target/release/examples/rekey_epoch_witness target/debug/yip-rendezvous target/debug/yip-ca target/debug/yip-ctrl
       - name: Install netns tooling and tshark
+        id: tools
         run: |
           sudo rm -f /etc/apt/sources.list.d/microsoft-prod.* && sudo apt-get update
           sudo DEBIAN_FRONTEND=noninteractive apt-get install -y iproute2 iputils-ping iperf3 tcpdump iptables tshark socat nftables ethtool python3 curl jq
 
       - name: Run the 9a rekey money test under sudo (poll driver)
+        if: ${{ !cancelled() && steps.tools.outcome == 'success' }}
         # run-netns-rekey.sh: two yipd peers held to YIP_REKEY_INTERVAL_MS=2000
         # (~10 rotations over a ~20s ping stream) must show (1) loss-free
         # continuity across every rotation and (2) >=3 distinct completed
@@ -454,6 +456,7 @@ jobs:
           fi
 
       - name: Run the 9a rekey money test under sudo (uring driver)
+        if: ${{ !cancelled() && steps.tools.outcome == 'success' }}
         run: |
           sudo -E env YIP_USE_URING=1 bash bin/yipd/tests/run-netns-rekey.sh "$(pwd)/target/release/yipd" | tee /tmp/rekey-uring.log
           if grep -q "^SKIP run-netns-rekey" /tmp/rekey-uring.log; then
@@ -465,36 +468,58 @@ jobs:
             exit 1
           fi
 
-      - name: Run the DNS stub, mDNS reflector and host DNS tests under sudo
-        # run-netns-dns-stub-rfc.sh: two nodes; every record type, EDNS and
-        # error case with dig. run-netns-mdns-reflector.sh: services and names
-        # across two LANs, and the goodbye on a stop.
-        # run-netns-dns-os-adapters.sh: what yipd changes in resolv.conf,
-        # openresolv and systemd-resolved is undone by a stop, a crash and a
-        # reboot. It works on private copies of /etc, /run and
-        # /var/lib, and takes openresolv from an unpacked package: installing
-        # it would change the runner's own resolver.
+      - name: Install dig and unpack openresolv
+        # run-netns-dns-os-adapters.sh takes openresolv from an unpacked
+        # package: installing it would change the runner's own resolver.
+        # Ubuntu 24.04 has no openresolv, so Debian's is fetched from
+        # snapshot.debian.org (which keeps every version) and checked against
+        # the sha256 in Debian's Packages index. Unpacked, never installed.
+        id: dnssetup
+        if: ${{ !cancelled() && steps.tools.outcome == 'success' }}
         run: |
           sudo DEBIAN_FRONTEND=noninteractive apt-get install -y dnsutils
           mkdir -p /tmp/openresolv/root
-          (cd /tmp/openresolv && apt-get download openresolv && dpkg -x openresolv_*.deb root)
+          deb=openresolv_3.13.2-3_all.deb
+          curl -fsSL --retry 5 --retry-all-errors --retry-delay 5 -o "/tmp/openresolv/$deb" \
+            "https://snapshot.debian.org/archive/debian/20240719T204327Z/pool/main/o/openresolv/$deb"
+          echo "f43a6e19f4674332971d1ab5ad570366ae3a5b67ef717cfad270722053c17cc3  /tmp/openresolv/$deb" | sha256sum -c -
+          dpkg -x "/tmp/openresolv/$deb" /tmp/openresolv/root
           for d in sbin lib; do
             if [ -d "/tmp/openresolv/root/$d" ]; then
               cp -a "/tmp/openresolv/root/$d" /tmp/openresolv/root/usr/
             fi
           done
+
+      - name: Run the DNS stub test under sudo
+        # run-netns-dns-stub-rfc.sh: two nodes; every record type, EDNS and
+        # error case with dig.
+        if: ${{ !cancelled() && steps.tools.outcome == 'success' && steps.dnssetup.outcome == 'success' }}
+        run: |
           sudo bash bin/yipd/tests/run-netns-dns-stub-rfc.sh \
             "$(pwd)/target/release/yipd" "$(pwd)/target/debug/yip-ca" | tee /tmp/dns-stub.log
           grep -q '^\[PASS\] run-netns-dns-stub-rfc completed successfully$' /tmp/dns-stub.log || {
             echo "::error::DNS stub test skipped or failed: expected root, dig and python3 in this job"
             exit 1
           }
+
+      - name: Run the mDNS reflector test under sudo
+        # run-netns-mdns-reflector.sh: services and names across two LANs,
+        # and the goodbye on a stop.
+        if: ${{ !cancelled() && steps.tools.outcome == 'success' && steps.dnssetup.outcome == 'success' }}
+        run: |
           sudo bash bin/yipd/tests/run-netns-mdns-reflector.sh \
             "$(pwd)/target/ci-bins/yipd-mdns" "$(pwd)/target/debug/yip-ca" | tee /tmp/mdns.log
           grep -q '^\[PASS\] run-netns-mdns-reflector completed successfully$' /tmp/mdns.log || {
             echo "::error::mDNS reflector test skipped or failed: expected root, dig and python3 in this job"
             exit 1
           }
+
+      - name: Run the host DNS test under sudo
+        # run-netns-dns-os-adapters.sh: what yipd changes in resolv.conf,
+        # openresolv and systemd-resolved is undone by a stop, a crash and a
+        # reboot. It works on private copies of /etc, /run and /var/lib.
+        if: ${{ !cancelled() && steps.tools.outcome == 'success' && steps.dnssetup.outcome == 'success' }}
+        run: |
           before=$(ls -l /etc/resolv.conf; md5sum /etc/resolv.conf)
           sudo env OPENRESOLV_ROOT=/tmp/openresolv/root \
             bash bin/yipd/tests/run-netns-dns-os-adapters.sh "$(pwd)/target/release/yipd" | tee /tmp/dns-os.log
@@ -508,6 +533,7 @@ jobs:
           fi
 
       - name: Run the relay money test with a two-address server, near and far (#394)
+        if: ${{ !cancelled() && steps.tools.outcome == 'success' }}
         # run-netns-relay.sh: A and B reach each other only through R's blind
         # relay; R holds an address on each subnet and binds 0.0.0.0.
         # RDV_TARGET=far has each peer target R's address on the OTHER subnet
@@ -521,6 +547,7 @@ jobs:
           done
 
       - name: Run the driver=xdp routed, NATed tunnel test (#529)
+        if: ${{ !cancelled() && steps.tools.outcome == 'success' }}
         # run-netns-xdp-routed.sh: A and B sit on separate subnets behind a
         # router doing 1:1 NAT (as EC2 does) and run driver=xdp,
         # xdp_mode=generic. A ping must cross the tunnel at shards=1 and 2,
@@ -533,6 +560,7 @@ jobs:
           fi
 
       - name: Run the AF_XDP ring and verifier tests under sudo (#545)
+        if: ${{ !cancelled() && steps.tools.outcome == 'success' }}
         # xsk_ring_test: frames through real AF_XDP rings over veth, single
         # and multi-buffer (jumbo, chained descriptors both ways).
         # bpf_test's verifier test: every redirect program variant loads.
@@ -549,11 +577,13 @@ jobs:
           grep -q "test result: ok. 1 passed" /tmp/bpf-verifier.log || { echo "::error::the verifier test did not pass"; exit 1; }
 
       - name: Run the WAN harness script tests (mocked AWS, stubbed hosts)
+        if: ${{ !cancelled() && steps.tools.outcome == 'success' }}
         run: |
           bash crates/yip-bench/wan/tests/test-aws-harness-args.sh
           bash crates/yip-bench/wan/tests/test-af-xdp-ec2.sh
 
       - name: Run the rekey.91 relay-forced money test under sudo (poll driver)
+        if: ${{ !cancelled() && steps.tools.outcome == 'success' }}
         # run-netns-rekey-relay.sh: the run-netns-relay.sh RELAY-FORCED
         # topology (A/B mutually unreachable except via R's blind relay)
         # held to the same YIP_REKEY_INTERVAL_MS=2000 cadence as the 9a
@@ -579,6 +609,7 @@ jobs:
           fi
 
       - name: Run the rekey.91 relay-forced money test under sudo (uring driver)
+        if: ${{ !cancelled() && steps.tools.outcome == 'success' }}
         run: |
           sudo -E env YIP_USE_URING=1 bash bin/yipd/tests/run-netns-rekey-relay.sh \
             "$(pwd)/target/release/yipd" \
@@ -593,6 +624,7 @@ jobs:
           fi
 
       - name: Run the hardening.36 path-switch convergence money test under sudo (poll driver)
+        if: ${{ !cancelled() && steps.tools.outcome == 'success' }}
         # run-netns-pathswitch-rehandshake.sh: proves the #36 INVERSION
         # (anti-replay.34 Task 4) -- a Punch->Relay path re-target now
         # legitimately draws a FRESH Noise ephemeral instead of preserving
@@ -638,6 +670,7 @@ jobs:
           fi
 
       - name: Run the anti-replay.34 endpoint-hijack/restart money test under sudo (poll driver)
+        if: ${{ !cancelled() && steps.tools.outcome == 'success' }}
         # run-netns-replay-hijack.sh: proves the #34 freshness gate end-to-end
         # -- a captured-and-replayed HandshakeInit from an off-path attacker
         # (a fourth netns, S) cannot redirect B's learned endpoint for A
@@ -660,6 +693,7 @@ jobs:
           fi
 
       - name: Run the anti-replay.34 endpoint-hijack/restart money test under sudo (uring driver)
+        if: ${{ !cancelled() && steps.tools.outcome == 'success' }}
         run: |
           sudo -E env YIP_USE_URING=1 bash bin/yipd/tests/run-netns-replay-hijack.sh \
             "$(pwd)/target/release/yipd" \
@@ -674,6 +708,7 @@ jobs:
           fi
 
       - name: Run the roaming.m2 NAT-rebind money test under sudo (poll driver)
+        if: ${{ !cancelled() && steps.tools.outcome == 'success' }}
         # run-netns-roaming.sh: proves M2 authenticated endpoint roaming
         # end-to-end. A direct, obfuscation-on peer A changes its on-wire
         # source address mid-session (a NAT rebind: A binds 0.0.0.0 and the
@@ -698,6 +733,7 @@ jobs:
           fi
 
       - name: Run the roaming.m2 NAT-rebind money test under sudo (uring driver)
+        if: ${{ !cancelled() && steps.tools.outcome == 'success' }}
         run: |
           sudo -E env YIP_USE_URING=1 bash bin/yipd/tests/run-netns-roaming.sh \
             "$(pwd)/target/release/yipd" \
@@ -712,6 +748,7 @@ jobs:
           fi
 
       - name: Run the withheld full tunnel test under sudo (#573)
+        if: ${{ !cancelled() && steps.tools.outcome == 'success' }}
         # run-netns-full-tunnel.sh: allowed_ips of 0.0.0.0/0, of paired /1s
         # and of "everything but one host", at start, by a reload and from
         # yip-ctrl, leave the host's routes alone, keep the tunnel up and show
@@ -730,6 +767,7 @@ jobs:
           fi
 
       - name: Run the MTU black-hole money test under sudo (poll driver)
+        if: ${{ !cancelled() && steps.tools.outcome == 'success' }}
         # run-netns-mtu-blackhole.sh (#536, #538): A-R-B. (1) R starts
         # dropping A's packets over 1400 bytes mid-upload, with no ICMP: A
         # must confirm it with probes and fall back within 3 s, the upload
@@ -750,6 +788,7 @@ jobs:
           fi
 
       - name: Run the MTU black-hole money test under sudo (uring driver)
+        if: ${{ !cancelled() && steps.tools.outcome == 'success' }}
         run: |
           sudo -E env YIP_USE_URING=1 bash bin/yipd/tests/run-netns-mtu-blackhole.sh \
             "$(pwd)/target/release/yipd" | tee /tmp/mtu-blackhole-uring.log
@@ -763,6 +802,7 @@ jobs:
           fi
 
       - name: Run the send-error test under sudo (poll, pipeline, 2 shards, uring)
+        if: ${{ !cancelled() && steps.tools.outcome == 'success' }}
         # run-netns-send-errors.sh: a node loses its route, then its address,
         # with traffic running. It must keep running, and the tunnel must work
         # again once the network is back.
@@ -779,6 +819,7 @@ jobs:
           fi
 
       - name: Run the hardening.41 cert-revocation money test under sudo (poll driver)
+        if: ${{ !cancelled() && steps.tools.outcome == 'success' }}
         # run-netns-cert-revocation.sh: proves the #41 fix -- a revoked
         # (cert-expired) mesh member loses its session within a bounded
         # window of expiry (not just at process restart) and cannot
@@ -811,6 +852,7 @@ jobs:
           fi
 
       - name: Run the rdv.37 registration-hijack money test under sudo (poll driver)
+        if: ${{ !cancelled() && steps.tools.outcome == 'success' }}
         # run-netns-registration-hijack.sh: proves the #37 fix -- a ROOTED
         # (mesh-mode, --roots/--network-id) standalone yip-rendezvous server
         # refuses a forged, unsigned `Register` claiming an established

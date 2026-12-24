@@ -1489,7 +1489,7 @@ pub fn run_uring<D: Dispatch>(udp_fd: RawFd, tun_fd: RawFd, d: &mut D) -> io::Re
         Ok(driver) => driver,
         Err(e) => {
             eprintln!("uring: init failed ({e}); falling back to PollDriver");
-            return crate::poll::run_poll(udp_fd, tun_fd, false, false, d);
+            return fall_back_to_poll(udp_fd, tun_fd, d);
         }
     };
     if !driver.ext_arg {
@@ -1497,7 +1497,7 @@ pub fn run_uring<D: Dispatch>(udp_fd: RawFd, tun_fd: RawFd, d: &mut D) -> io::Re
         // nor notice that it is to stop.
         eprintln!("uring: the kernel has no timed waits; falling back to PollDriver");
         drop(driver);
-        return crate::poll::run_poll(udp_fd, tun_fd, false, false, d);
+        return fall_back_to_poll(udp_fd, tun_fd, d);
     }
     loop {
         if d.should_stop() {
@@ -1506,9 +1506,23 @@ pub fn run_uring<D: Dispatch>(udp_fd: RawFd, tun_fd: RawFd, d: &mut D) -> io::Re
         if let Err(e) = driver.poll_once(d) {
             eprintln!("uring: fatal driver error ({e}); falling back to PollDriver");
             drop(driver);
-            return crate::poll::run_poll(udp_fd, tun_fd, false, false, d);
+            return fall_back_to_poll(udp_fd, tun_fd, d);
         }
     }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// How often `run_uring` gave up the ring for the poll loop on this
+    /// thread, so a test can tell which loop ran.
+    static POLL_FALLBACKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// `run_uring`'s way out to the poll loop.
+fn fall_back_to_poll<D: Dispatch>(udp_fd: RawFd, tun_fd: RawFd, d: &mut D) -> io::Result<()> {
+    #[cfg(test)]
+    POLL_FALLBACKS.with(|c| c.set(c.get() + 1));
+    crate::poll::run_poll(udp_fd, tun_fd, false, false, d)
 }
 
 /// Probe whether io_uring + provided-buffer registration is available.
@@ -1598,6 +1612,61 @@ mod tests {
         fn tick(&mut self, _now_ms: u64, _out: &mut Vec<EgressDatagram>) {
             self.ticks += 1;
         }
+    }
+
+    /// Stops its loop after three ticks.
+    struct StopAfterTicks(u32);
+
+    impl Dispatch for StopAfterTicks {
+        fn on_udp(
+            &mut self,
+            _src: SocketAddr,
+            _dg: &[u8],
+            _now_ms: u64,
+            _out: &mut Vec<EgressDatagram>,
+        ) -> DispatchOut<'_> {
+            DispatchOut::None
+        }
+
+        fn on_tun(&mut self, _inner: &[u8], _now_ms: u64, _out: &mut Vec<EgressDatagram>) {}
+
+        fn tick(&mut self, _now_ms: u64, _out: &mut Vec<EgressDatagram>) {
+            self.0 += 1;
+        }
+
+        fn should_stop(&self) -> bool {
+            self.0 >= 3
+        }
+    }
+
+    /// A ring that can wait with a timeout is kept: `run_uring` runs its own
+    /// loop to the stop, not the poll loop.
+    #[test]
+    #[cfg_attr(miri, ignore = "io_uring")]
+    fn run_uring_keeps_a_ring_with_timed_waits() {
+        let _guard = URING_SERIAL
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let udp = UdpSocket::bind("127.0.0.1:0").expect("bind");
+        let (tun_rd, tun_wr) = make_pipe().expect("tun placeholder pipe");
+        let usable = matches!(UringDriver::new(udp.as_raw_fd(), tun_rd), Ok(d) if d.ext_arg);
+        if usable {
+            let before = POLL_FALLBACKS.with(std::cell::Cell::get);
+            let mut d = StopAfterTicks(0);
+            run_uring(udp.as_raw_fd(), tun_rd, &mut d).expect("run_uring");
+            assert_eq!(d.0, 3);
+            assert_eq!(
+                POLL_FALLBACKS.with(std::cell::Cell::get),
+                before,
+                "fell back to poll"
+            );
+        } else {
+            eprintln!("SKIP run_uring_keeps_a_ring_with_timed_waits: no io_uring with EXT_ARG");
+        }
+        // SAFETY: `tun_rd` came from `pipe2`, is open, and is closed once.
+        unsafe { libc::close(tun_rd) };
+        // SAFETY: `tun_wr` likewise.
+        unsafe { libc::close(tun_wr) };
     }
 
     /// Returns 5 same-length datagrams all tagged with ONE fate group, i.e. the

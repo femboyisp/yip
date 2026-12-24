@@ -13,8 +13,9 @@ static HUP_FLAG: AtomicPtr<AtomicBool> = AtomicPtr::new(std::ptr::null_mut());
 
 /// Seconds from the first stop signal until the kernel ends the process,
 /// should it not be done by then. Longer than undoing the changes to the
-/// host's DNS can take (a check beside those limits), and shorter than the 90 s
-/// after which systemd kills a service.
+/// host's DNS can take (a check beside those limits), and shorter than the
+/// 50 s the packaged services allow before they kill yipd (`TimeoutStopSec=50`
+/// in the systemd unit and the NixOS module, OpenRC's and procd's 50 s).
 pub const STOP_LIMIT_SECS: u32 = 45;
 
 extern "C" fn on_signal(_sig: libc::c_int) {
@@ -123,11 +124,13 @@ mod tests {
         static HUP: AtomicBool = AtomicBool::new(false);
         install().unwrap();
         reload_on_hup(&HUP).unwrap();
-        assert!(!stop_requested());
+        assert!(!stop_requested() && !KeepsTheDefault.should_stop());
         raise(libc::SIGHUP);
         assert!(!stop_requested() && HUP.swap(false, Ordering::Relaxed));
         raise(libc::SIGTERM);
         assert!(stop_requested() && !HUP.load(Ordering::Relaxed));
+        // A loop's dispatcher stops on the signal unless it says otherwise.
+        assert!(KeepsTheDefault.should_stop());
         // SAFETY: alarm(2) has no memory-safety precondition.
         let left = unsafe { libc::alarm(0) };
         assert!(
@@ -201,6 +204,23 @@ mod tests {
             let mask = u64::from_str_radix(line[field.len()..].trim(), 16).unwrap();
             assert_eq!(mask & hup_bit, 0, "child {line}");
         }
+    }
+
+    /// Keeps `Dispatch::should_stop` as the trait has it.
+    struct KeepsTheDefault;
+
+    impl Dispatch for KeepsTheDefault {
+        fn on_udp(
+            &mut self,
+            _src: SocketAddr,
+            _dg: &[u8],
+            _now_ms: u64,
+            _out: &mut Vec<EgressDatagram>,
+        ) -> DispatchOut<'_> {
+            DispatchOut::None
+        }
+        fn on_tun(&mut self, _inner: &[u8], _now_ms: u64, _out: &mut Vec<EgressDatagram>) {}
+        fn tick(&mut self, _now_ms: u64, _out: &mut Vec<EgressDatagram>) {}
     }
 
     /// Asks its loop to stop after three ticks.

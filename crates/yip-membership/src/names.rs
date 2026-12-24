@@ -1129,6 +1129,13 @@ mod tests {
     }
 
     #[test]
+    fn a_table_built_from_no_claims_is_empty() {
+        let table = NameTable::build(std::iter::empty());
+        assert_eq!(table.len(), 0);
+        assert!(table.is_empty());
+    }
+
+    #[test]
     fn many_nodes_sharing_a_name_get_consecutive_suffixes() {
         let claims = (0..5_000u32).map(|i| {
             let mut id = [0u8; 16];

@@ -133,6 +133,10 @@ mod tests {
 
         let short = encode_init_with_cookie(&[5; COOKIE_LEN], &[1; 31]);
         assert_eq!(decode_init_with_cookie(&short), None);
+        // Exactly the ephemeral is enough.
+        let exact = encode_init_with_cookie(&[5; COOKIE_LEN], &[1; MIN_COOKIE_MSG1_LEN]);
+        let (_, m) = decode_init_with_cookie(&exact).unwrap();
+        assert_eq!(m.len(), MIN_COOKIE_MSG1_LEN);
         assert_eq!(decode_init_with_cookie(&dg[..10]), None);
         assert_eq!(decode_init_with_cookie(&[]), None);
         let mut other = dg.clone();
