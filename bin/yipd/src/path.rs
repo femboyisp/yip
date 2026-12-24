@@ -127,7 +127,8 @@ impl PathState {
         self.candidate = Some(addr);
         if self.stage == PathStage::Direct || self.stage == PathStage::Punching {
             if self.stage != PathStage::Punching {
-                self.stage_started_ms = now_ms;
+                // Not before a wait for a peer's handshake ends (#568).
+                self.stage_started_ms = self.stage_started_ms.max(now_ms);
             }
             self.stage = PathStage::Punching;
         }
@@ -204,6 +205,15 @@ impl PathState {
             return 0;
         }
         PUNCH_MS.saturating_sub(now_ms.saturating_sub(self.stage_started_ms))
+    }
+
+    /// Start the current direct or punch window at `until_ms` instead of
+    /// now (#568): while this node waits for the handshake of a peer that
+    /// looked it up, the wait does not use up the window.
+    pub fn defer_window(&mut self, until_ms: u64) {
+        if !self.committed && matches!(self.stage, PathStage::Direct | PathStage::Punching) {
+            self.stage_started_ms = self.stage_started_ms.max(until_ms);
+        }
     }
 
     /// Give up punching for the relay now (#568: both ends behind

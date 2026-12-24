@@ -354,6 +354,31 @@ impl PeerManager {
             }
         };
 
+        // #568: a peer on a relayed session that now reaches this node
+        // directly, with a new handshake (not a retransmit of the one that
+        // built the session), a valid certificate and a timestamp newer
+        // than every Init accepted from it, moves the session to the direct
+        // path. It does so after it came online later than this node and
+        // the relay carried the first session. As in the #34 relay
+        // adoption, an earlier accepted Init is required: a session this
+        // node started itself gives no baseline, and a captured Init must
+        // not end it.
+        if self.peers[idx].relay
+            && matches!(self.peers[idx].state, PeerSessionState::Established(_))
+            && self.peers[idx]
+                .last_accepted_init_ts
+                .is_some_and(|last| init_ts > last)
+            && crate::handshake::init_ephemeral(dg)
+                .is_some_and(|e| self.peers[idx].cached_resp_init_eph != Some(e))
+            && (self.is_root(remote_static)
+                || self.responder_cert_ok(initiator_cert, remote_static))
+        {
+            eprintln!(
+                "yipd: a peer on the relay reached this node directly: moving to the direct path"
+            );
+            self.drop_session(idx, now_ms);
+        }
+
         // `start_responder` above drew a fresh Noise ephemeral, so `established`
         // is a BRAND-NEW session distinct from any we already hold — installing
         // it unconditionally would silently rekey. Branch on our current state
@@ -477,6 +502,11 @@ impl PeerManager {
                 // hijack `endpoint` toward a spoofed source.
                 if !self.accept_fresh_init(idx, &init_ts) {
                     return DispatchOut::None;
+                }
+                if self.nat_answer_wait(idx, now_ms) {
+                    eprintln!(
+                        "yipd: NAT: answered the handshake of the member that looked this node up"
+                    );
                 }
                 let conn_tag = conn_tag_from_keys(&established.auth_key, &established.hp_key);
                 let sess_obf = self.session_obf_key_for(&established.hp_key);

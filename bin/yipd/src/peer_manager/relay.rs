@@ -275,9 +275,15 @@ impl PeerManager {
                             && !matches!(self.peers[idx].state, PeerSessionState::Established(_))
                             && !self.nat_retarget_active(idx)
                         {
+                            // Where the relay sees the peer, checked like any
+                            // observation (#568): a private address only
+                            // from a private relay.
+                            let addr_ok = super::nat::observation_ok(addr, Some(src));
                             match (self.membership.as_ref(), record.as_deref()) {
                                 (Some(_), Some(r)) => {
-                                    self.peers[idx].path.on_peer_candidate(addr, now_ms);
+                                    if addr_ok {
+                                        self.peers[idx].path.on_peer_candidate(addr, now_ms);
+                                    }
                                     for ep in r.endpoints.iter().rev() {
                                         if !ep.ip().is_unspecified() && ep.port() != 0 {
                                             self.peers[idx].path.on_peer_candidate(*ep, now_ms);
@@ -287,7 +293,9 @@ impl PeerManager {
                                 }
                                 _ => {
                                     self.nat_note_seen(idx, src, addr, now_ms);
-                                    self.peers[idx].path.on_peer_candidate(addr, now_ms);
+                                    if addr_ok {
+                                        self.peers[idx].path.on_peer_candidate(addr, now_ms);
+                                    }
                                 }
                             }
                         }
@@ -320,6 +328,7 @@ impl PeerManager {
                     if verified
                         && *track.answered_by.get_or_insert(slot) == slot
                         && !self.nat_retarget_active(idx)
+                        && super::nat::observation_ok(addr, Some(src))
                     {
                         self.nat_note_seen(idx, src, addr, now_ms);
                         self.peers[idx].path.on_peer_candidate(addr, now_ms);
