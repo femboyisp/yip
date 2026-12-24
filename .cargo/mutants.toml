@@ -480,10 +480,6 @@ exclude_re = [
     #       check_mode compares the status prog id with `ip -j link` and
     #       bpftool after every switch and requires a new id per switch.
     #       Their id-0 filter is known_prog_id, unit-tested.
-    #     - XdpCoordinator::tick's arm with a live program (it asks the
-    #       kernel which programs the interface has): the "link gone" case
-    #       deletes the interface and requires status to show no program.
-    #       program_state and check_due are unit-tested.
     #     - XdpCoordinator::handle_term installs the SIGTERM/SIGINT handler:
     #       the script requires yipd-a to exit on SIGTERM with a status
     #       below 128 (killed by the signal it exits 143).
@@ -493,7 +489,6 @@ exclude_re = [
     #       SIGTERM-during-a-switch case covers it.
     "crates/yip-io/src/bpf\\.rs:.*replace (bpf_prog_id -> io::Result<u32>|XdpRedirectFilter::prog_id -> Option<u32>) with ",
     "bin/yipd/src/sharding\\.rs:.*replace XdpCoordinator::handle_term with \\(\\)",
-    "bin/yipd/src/sharding\\.rs:.*delete match arm \\(Some\\(live\\), Some\\(ifname\\)\\) in XdpCoordinator::tick",
     "bin/yipd/src/sharding\\.rs:.*replace <impl .*SwitchOps for XdpCoordinator>::stopping -> bool with false",
 ]
 
