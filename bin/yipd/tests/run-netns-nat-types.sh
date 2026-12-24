@@ -531,6 +531,8 @@ relay_pkts() {
 # received at least 40 more datagrams meanwhile (keepalives and
 # registrations are far fewer), "direct" otherwise.
 if [ -n "$NAT_LATE_MATRIX" ]; then
+    # Which binaries ran, so a report can be matched to its build.
+    echo "[late] yipd sha256 $(sha256sum "$YIPD" | cut -d' ' -f1), yip-rendezvous sha256 $(sha256sum "$RDV" | cut -d' ' -f1)"
     late_fail=0
     for profile in ${LATE_PROFILES:-none full_cone address_restricted port_restricted}; do
         for order in A_smaller A_larger; do
@@ -733,7 +735,7 @@ if [ "${fwd:-0}" -ne 0 ] || [ "$path_b" = relay ]; then
     dump_logs
     exit 1
 fi
-echo "[PASS] the node looked up answers and the tunnel is direct"
+echo "[PASS] the node looked up takes the looker's handshake and the tunnel is direct"
 teardown
 
 # ── runs 7b and 7c: a peer that comes online later ─────────────────────────
@@ -750,9 +752,9 @@ for variant in "7b symmetric_seq_after 15" "7b symmetric_seq_after 15.4" \
     fwd="$(relay_forwarded)"
     again=no; answered=no
     # A tried a direct path again, or (A's relayed handshake crossed B's
-    # lookup) B moved the relayed session to the direct path.
+    # lookup) B moved from the relayed session to the direct one.
     logged yipA "trying a direct path again" && again=yes
-    logged yipB "moving to the direct path" && again=yes
+    logged yipB "answered on the direct path: moved to it" && again=yes
     logged yipA "answered the handshake of the member that looked this node up" && answered=yes
     echo "[check] path B: $path_b, relay-forwarded=${fwd:-0}, A tried direct again: $again, A answered while waiting: $answered"
     if [ "$again" != yes ] || [ "${fwd:-0}" -ne 0 ] || [ "$path_b" = relay ]; then

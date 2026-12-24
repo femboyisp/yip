@@ -324,6 +324,12 @@ yip-ca sign-cert \
 
 #### Step-by-Step Remediation
 
+##### Step 3.0: Check the NAT Classification
+```bash
+yipctl nat
+```
+It shows the NAT type this node found against its UDP relay (mapping and filtering) and every probe behind it. Two `symmetric` peers go to the relay at once; `yipctl peers --json` reports that peer's `path` as `relay`.
+
 ##### Step 3.1: Inspect JSON Control Telemetry
 Query detailed peer status via JSON:
 ```bash
