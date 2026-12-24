@@ -298,6 +298,8 @@ pub struct ControlHandle {
     roles: std::sync::Arc<ControlRoles>,
     /// And as configured: what a reload compares.
     spec: ControlRolesSpec,
+    /// How to resolve a spec the same way.
+    access: SocketAccess,
 }
 
 /// What the connection threads share to build telemetry frames without
@@ -483,6 +485,7 @@ impl ControlHandle {
             metrics,
             roles,
             spec: spec.clone(),
+            access: access.clone(),
         })
     }
 
@@ -521,6 +524,13 @@ impl ControlHandle {
         !(same(&self.spec.read, &spec.read)
             && same(&self.spec.operate, &spec.operate)
             && same(&self.spec.admin, &spec.admin))
+    }
+
+    /// Whether `spec`, looked up now, names other users or groups than the
+    /// socket was bound with: a group created, or given another gid, since
+    /// the start. The socket keeps the start's until a restart.
+    pub fn resolves_differently(&self, spec: &ControlRolesSpec) -> bool {
+        ControlRoles::resolve(spec, &self.access) != *self.roles
     }
 
     /// Try to receive the next pending control request without blocking.
@@ -2103,7 +2113,6 @@ pub fn client_query_as(
     query_as_uid(socket_path, yip_io::get_current_uid(), server_user, cmd)
 }
 
-/// [`client_query_as`] for a caller running as `me`.
 /// Why yipctl could not reach the socket at `path`, and what to do.
 fn connect_error(path: &Path, e: &std::io::Error) -> String {
     if e.kind() == std::io::ErrorKind::PermissionDenied {
@@ -2116,12 +2125,14 @@ fn connect_error(path: &Path, e: &std::io::Error) -> String {
     }
     format!(
         "failed to connect to yipd control socket at {}: {e} (yipd opens a control \
-         socket only when its config sets control_socket= or it runs as `yipd <conf> \
-         --control <path>`; give yipctl that path with -c)",
+         socket only when its config sets control_socket=, or it runs as `yipd <conf> \
+         --control <path>` or with --control-default <path>, which the packaged systemd, \
+         OpenRC, runit and NixOS services pass; give yipctl that path with -c)",
         path.display()
     )
 }
 
+/// [`client_query_as`] for a caller running as `me`.
 fn query_as_uid(
     socket_path: &Path,
     me: u32,
@@ -4823,8 +4834,15 @@ mod tests {
             admin: Some(vec![P::Gid(0), P::Gid(0)]),
             ..root_by_name.clone()
         };
-        let h2 = ControlHandle::bind_with_roles(dir.join("ctl2"), &access, &root_by_name).unwrap();
+        let mut h2 =
+            ControlHandle::bind_with_roles(dir.join("ctl2"), &access, &root_by_name).unwrap();
         assert!(!h2.changes_roles(&root_by_gid));
+        assert!(!h2.resolves_differently(&root_by_gid));
+        // As if `root` had not existed at the start: the same entries, but
+        // the socket's ids are not what they resolve to now.
+        h2.roles = std::sync::Arc::new(super::ControlRoles::default());
+        assert!(!h2.changes_roles(&root_by_name));
+        assert!(h2.resolves_differently(&root_by_name));
         drop(h2);
         let nobody_more = ControlRolesSpec {
             admin: Some(vec![P::User("no such user yip".into())]),

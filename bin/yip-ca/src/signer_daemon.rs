@@ -117,7 +117,7 @@ impl EphemeralNonceVault {
         if let Some(reason) = nonces.unlock_reason() {
             eprintln!(
                 "yip-ca: WARNING: the nonce vault's {} bytes are not locked in memory ({reason}): \
-                 nonces may be swapped out or written to a core dump (--allow-unlocked-memory). \
+                 nonces may be swapped out or written to a core dump (`--allow-unlocked-memory true`). \
                  Raise RLIMIT_MEMLOCK or grant CAP_IPC_LOCK to lock them.",
                 nonces.mapped_len()
             );

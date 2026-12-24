@@ -42,9 +42,6 @@ use crate::MAX_WIRE_DATAGRAM;
 /// (`XDP_PACKET_HEADROOM`): a received frame starts at `chunk + 256`.
 pub const XSK_FRAME_HEADROOM: usize = 256;
 
-/// TX kicks per [`XdpPath::send`]: copy mode sends at most 32 frames per
-/// kick, so this covers a 128-frame batch. What is left is kicked from the
-/// shard loop ([`XdpPath::service`]) rather than spun on here.
 /// `XDP_MAX_TX_SKB_BUDGET` (`linux/if_xdp.h`, Linux 6.17+): how many frames
 /// one copy-mode TX kick sends before it returns `EAGAIN`. The default is 32.
 const XDP_MAX_TX_SKB_BUDGET: libc::c_int = 9;
@@ -74,6 +71,9 @@ fn raise_tx_budget(fd: RawFd, want: u32) -> u32 {
     }
 }
 
+/// TX kicks per [`XdpPath::send`]: copy mode sends at most 32 frames per
+/// kick, so this covers a 128-frame batch. What is left is kicked from the
+/// shard loop ([`XdpPath::service`]) rather than spun on here.
 const MAX_KICKS_PER_SEND: usize = 4;
 
 /// Sizes for one [`XskQueue`].
@@ -1736,6 +1736,9 @@ impl XdpPath {
     /// iteration so the pool refills and queued frames leave even when
     /// nothing new is being sent.
     pub fn service(&mut self) {
+        // An idle shard sends nothing, so next-hop answers and link changes
+        // would wait in their queue until it did.
+        self.sync();
         let mut done = Done::default();
         let mut errors = 0u64;
         for q in &mut self.queues {
@@ -1759,8 +1762,8 @@ impl XdpPath {
             c.tx_packets.fetch_add(done.packets, Ordering::Relaxed);
             c.tx_bytes.fetch_add(done.bytes, Ordering::Relaxed);
         }
-        c.tx_errors
-            .fetch_add(done.unsent + done.wedged, Ordering::Relaxed);
+        // A shared counter: no write when there is nothing to add.
+        let errors = errors + done.unsent + done.wedged;
         if errors != 0 {
             c.tx_errors.fetch_add(errors, Ordering::Relaxed);
         }
@@ -1883,7 +1886,7 @@ pub fn open_xdp_data_path(
         v6only,
         cfg,
         &startup_retry(std::time::Instant::now()),
-        &|| false,
+        &crate::signal::stop_requested,
     )
 }
 
@@ -2972,6 +2975,15 @@ mod tests {
 
     #[test]
     #[cfg_attr(miri, ignore = "sockets, memfd and mmap of an fd")]
+    fn service_applies_next_hop_answers_on_an_idle_shard() {
+        let mut r = rig(1, cfg(8, 2048));
+        r.set("127.0.0.1", Ok(hop(LOCAL, PEER_MAC)), false);
+        r.path.service();
+        assert!(r.path.hops.contains_key(&ip("127.0.0.1")));
+        assert!(r.path.updates.try_recv().is_err(), "the queue is empty");
+    }
+
+    #[test]
     fn service_kicks_a_ring_the_kernel_has_not_emptied() {
         let mut r = rig(1, cfg(8, 2048));
         let n = sa("127.0.0.1:9");

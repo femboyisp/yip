@@ -5419,6 +5419,19 @@ impl PeerManager {
             restart_required.push("dns_listen");
         }
 
+        if self.shard_id == 0
+            && self
+                .control
+                .as_ref()
+                .is_some_and(|c| c.resolves_differently(&new_config.control_roles))
+        {
+            eprintln!(
+                "reload_config: a user or group in control_read, control_operate or control_admin \
+                 changed since the start; the socket keeps the start's (restart required)"
+            );
+            restart_required.push("control_roles");
+        }
+
         let report = self.apply_reload(path, &new_config, restart_required, skipped);
         if self.shard_id == 0 && self.num_shards > 1 {
             // In order with removals and epochs (a worker must not apply an

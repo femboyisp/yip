@@ -1396,7 +1396,7 @@ impl OsDnsManager {
 
     /// Says why, and puts the host back as it was. `false` if that failed.
     fn leave_alone(&mut self, backend: OsDnsBackend, why: &str) -> bool {
-        if self.stop.load(Ordering::Relaxed) {
+        if self.stop.load(Ordering::Relaxed) || (self.signalled)() {
             return false; // shutdown() does it.
         }
         self.notice(format!(
@@ -1436,6 +1436,13 @@ impl OsDnsManager {
         self.stop.store(true, Ordering::Relaxed);
         self.finishing = true;
         self.quiet();
+        if self.state.is_none() {
+            // Nothing of this run's, but a stop before the first setup
+            // undid what an earlier run left (the start's repair having
+            // failed) would leave that too: try it once more, as a start
+            // does. Another yipd's record stays (it holds the lock).
+            self.recover();
+        }
         self.restore()
     }
 
@@ -2705,6 +2712,39 @@ mod tests {
         // The stop itself still puts the host back.
         assert!(mgr.shutdown());
         assert!(host.with(|h| h.commands.len() > applied && h.resolved.is_empty()));
+    }
+
+    #[test]
+    fn an_interrupted_setup_does_not_promise_another_try() {
+        let host = FakeHost::new(|h| {
+            h.programs = ["resolvectl"].into();
+        });
+        let mut mgr = manager(&host);
+        mgr.signalled = || true;
+        assert!(!mgr.leave_alone(OsDnsBackend::SystemdResolved, "a test"));
+        assert_eq!(mgr.last_notice, None);
+        mgr.signalled = || false;
+        mgr.leave_alone(OsDnsBackend::SystemdResolved, "a test");
+        assert!(mgr
+            .last_notice
+            .as_deref()
+            .is_some_and(|n| n.contains("tries again")));
+    }
+
+    #[test]
+    fn a_stop_before_the_first_setup_still_undoes_an_earlier_runs_leftover() {
+        let host = FakeHost::new(|h| h.set_resolv_conf(HOST_CONF));
+        let mut mgr = manager(&host);
+        assert!(mgr.reconcile(DnsMode::ResolvConf, cfg()).active);
+        std::mem::forget(mgr);
+        host.with(|h| h.process_ended());
+        // The next run is stopped before its first setup.
+        let mut next = manager(&host);
+        assert!(next.shutdown());
+        host.with(|h| {
+            assert_eq!(h.resolv_conf(), HOST_CONF);
+            assert!(h.state_files().is_empty());
+        });
     }
 
     #[test]

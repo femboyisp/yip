@@ -44,8 +44,8 @@ impl std::fmt::Display for LockError {
                 f,
                 "could not lock the nonce vault's {bytes} bytes in memory ({what}: {err}); \
                  raise RLIMIT_MEMLOCK (systemd: LimitMEMLOCK=, shell: ulimit -l) or grant \
-                 CAP_IPC_LOCK, or pass --allow-unlocked-memory to run with nonces that may \
-                 be swapped out or written to a core dump"
+                 CAP_IPC_LOCK, or pass `--allow-unlocked-memory true` to run with nonces that \
+                 may be swapped out or written to a core dump"
             ),
         }
     }
@@ -331,7 +331,7 @@ mod tests {
             .expect("a slab that cannot be locked must be refused");
         let msg = err.to_string();
         assert!(msg.contains("RLIMIT_MEMLOCK"), "{msg}");
-        assert!(msg.contains("--allow-unlocked-memory"), "{msg}");
+        assert!(msg.contains("`--allow-unlocked-memory true`"), "{msg}");
         assert!(matches!(err, LockError::Lock { what: "mlock", .. }));
     }
 
