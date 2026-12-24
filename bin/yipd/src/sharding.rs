@@ -643,7 +643,7 @@ pub enum ShardMsg {
     /// Dynamic config reload broadcast alias.
     ReloadConfig(std::sync::Arc<ShardReload>),
     /// `yip-ctrl` netmap delta broadcast from Shard 0 to worker shards (#370).
-    NetmapDelta(Box<yip_proto::ctrl::NetmapDelta>),
+    NetmapDelta(Box<ShardDelta>),
     /// Shard 0 picked the relay at `addr` for the relayed peer `peer_pk`
     /// (#386): worker shards send its relayed egress there.
     RelayVia {
@@ -666,7 +666,7 @@ pub enum ShardMsg {
     },
     /// Shard 0 changed which of a controller peer's IPv4 routes it may use
     /// (the directory moved a mesh IPv4's owner): workers take the set as
-    /// is, in place of the one the delta gave them.
+    /// is, in place of the one that came with the peer's last delta.
     CtrlRoutesV4 {
         peer_pk: [u8; 32],
         routes: Vec<(std::net::Ipv4Addr, u8)>,
@@ -690,6 +690,18 @@ pub enum ShardMsg {
 /// Set by shard 0 while a worker is too far behind on peer-table messages
 /// to pass traffic ([`share_with_shards`]); one per worker.
 pub type TrafficHold = std::sync::Arc<std::sync::atomic::AtomicBool>;
+
+/// A controller delta as shard 0 vetted and applied it, for the workers
+/// ([`ShardMsg::NetmapDelta`]): only its upserts, each with the IPv4
+/// routes the directory lets that peer use.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ShardDelta {
+    pub delta: yip_proto::ctrl::NetmapDelta,
+    pub checked_v4: Vec<CheckedV4>,
+}
+
+/// A controller peer and the IPv4 routes shard 0's check lets it use.
+pub type CheckedV4 = ([u8; 32], Vec<(std::net::Ipv4Addr, u8)>);
 
 /// A config reload shard 0 read and checked, for the workers to apply as
 /// is ([`ShardMsg::ConfigReload`]).
@@ -1005,12 +1017,11 @@ pub fn reset_shutdown() {
 #[inline]
 /// Send what `manager` has for the other shards to each of them.
 ///
-/// A `RelayVia` or `CertRoutesV4` that a full worker queue drops is handed
-/// back to `manager`
-/// ([`PeerManager::relay_via_lost`](crate::peer_manager::PeerManager::relay_via_lost),
-/// [`PeerManager::cert_routes_v4_lost`](crate::peer_manager::PeerManager::cert_routes_v4_lost)),
-/// so it is sent again instead of leaving that worker sending to the old
-/// relay, or routing a mesh IPv4 to a peer that no longer owns it.
+/// A `RelayVia` that a full worker queue drops is handed back to
+/// `manager`
+/// ([`PeerManager::relay_via_lost`](crate::peer_manager::PeerManager::relay_via_lost)),
+/// so it is announced again instead of leaving that worker sending to the
+/// old relay.
 ///
 /// The peer-table stream reaches each worker
 /// whole, once, and in the order shard 0 queued it: a message a worker's
@@ -1018,8 +1029,8 @@ pub fn reset_shutdown() {
 /// (`PeerManager::worker_backlog`), and what comes after it for that
 /// worker waits behind it, sent from the next call on ([`owe`]). Other
 /// workers are not held back, and get nothing twice. While a worker is
-/// owed messages, a `PeerRoamed` replaces any older one for its peer, and
-/// datagrams and control frames for it are dropped.
+/// owed messages, a `PeerRoamed` or `CertRoutesV4` replaces any older one
+/// for its peer, and datagrams and control frames for it are dropped.
 pub(crate) fn share_with_shards<const CAP: usize>(
     manager: &mut crate::peer_manager::PeerManager,
     tx_channels: &[Option<yip_io::spsc::SpscProducer<OutboundPacket, CAP>>],
@@ -1047,7 +1058,6 @@ pub(crate) fn share_with_shards<const CAP: usize>(
     }
     // Allocates only when a message is dropped.
     let mut lost_relay: Vec<[u8; 32]> = Vec::new();
-    let mut lost_routes: Vec<[u8; 32]> = Vec::new();
     let mut stuck: Vec<usize> = Vec::new();
     for msg in manager.drain_shard_msgs() {
         for (i, (owed, tx)) in backlog.iter_mut().zip(tx_channels).enumerate() {
@@ -1064,7 +1074,6 @@ pub(crate) fn share_with_shards<const CAP: usize>(
                 // Sent again later as they stand then, behind whatever the
                 // worker is owed.
                 ShardMsg::RelayVia { peer_pk, .. } => lost_relay.push(peer_pk),
-                ShardMsg::CertRoutesV4 { peer_pk, .. } => lost_routes.push(peer_pk),
                 // Peer-table state: never dropped, in order (an epoch not
                 // before an older removal or teardown of its peer, nor a
                 // removal after a reload that adds it back, nor a
@@ -1084,16 +1093,16 @@ pub(crate) fn share_with_shards<const CAP: usize>(
                         stuck.push(i);
                     }
                 }
-                // Only the latest address counts.
-                ShardMsg::PeerRoamed { peer_pk, addr } => {
-                    owed.retain(
-                        |o| !matches!(o, ShardMsg::PeerRoamed { peer_pk: p, .. } if *p == peer_pk),
-                    );
-                    if owe(owed, ShardMsg::PeerRoamed { peer_pk, addr }) {
+                // Only the latest address, or set of cert routes, counts:
+                // it replaces any older one still owed, and goes last.
+                m @ (ShardMsg::PeerRoamed { .. } | ShardMsg::CertRoutesV4 { .. }) => {
+                    if let Some(key) = latest_key(&m) {
+                        owed.retain(|o| latest_key(o) != Some(key));
+                    }
+                    if owe(owed, m) {
                         stuck.push(i);
                     }
-                }
-                // Datagrams and control frames: stale by the time the worker
+                } // Datagrams and control frames: stale by the time the worker
                 // catches up.
                 ShardMsg::Packet(_)
                 | ShardMsg::PeerDatagram(..)
@@ -1114,9 +1123,6 @@ pub(crate) fn share_with_shards<const CAP: usize>(
     }
     for peer_pk in lost_relay {
         manager.relay_via_lost(&peer_pk);
-    }
-    for peer_pk in lost_routes {
-        manager.cert_routes_v4_lost(peer_pk);
     }
 }
 
@@ -1152,6 +1158,16 @@ fn session_peer(msg: &ShardMsg) -> Option<[u8; 32]> {
     }
 }
 
+/// What a newer message replaces among those owed: a peer's address, or
+/// its cert routes (each a full replacement).
+fn latest_key(msg: &ShardMsg) -> Option<(bool, [u8; 32])> {
+    match msg {
+        ShardMsg::PeerRoamed { peer_pk, .. } => Some((false, *peer_pk)),
+        ShardMsg::CertRoutesV4 { peer_pk, .. } => Some((true, *peer_pk)),
+        _ => None,
+    }
+}
+
 /// A worker holds at most a peer's previous, current and next epoch: older
 /// ones still owed are replaced by the time it installs these, so at the
 /// cap only this many of a peer's newest epochs (and confirmations) are
@@ -1179,9 +1195,10 @@ fn ends_session(msg: &ShardMsg) -> Option<[u8; 32]> {
 
 /// Owe `msg` to a worker. At [`MAX_WORKER_BACKLOG`] the owed messages are
 /// compacted: an epoch, confirmation or roam of a peer whose session a
-/// later teardown or removal ends is dropped, and of the rest only a
+/// later teardown or removal ends is dropped, as is a teardown with a
+/// later teardown or removal of the same peer, and of the rest only a
 /// peer's [`EPOCHS_KEPT_PER_PEER`] newest epochs and confirmations stay
-/// (a roam is already the latest only). Removals, teardowns,
+/// (a roam is already the latest only). Removals, a peer's last teardown,
 /// releases, reloads and controller updates are never dropped, so a worker
 /// that catches up is in step however long it took. Returns whether the
 /// worker is still owed at least [`MAX_WORKER_BACKLOG`] after compacting:
@@ -1199,7 +1216,12 @@ pub(crate) fn owe(owed: &mut std::collections::VecDeque<ShardMsg>, msg: ShardMsg
         std::collections::HashMap::new();
     let mut kept: std::collections::VecDeque<ShardMsg> = std::collections::VecDeque::new();
     for m in owed.drain(..).rev() {
-        if let Some(pk) = ends_session(&m) {
+        if let ShardMsg::SessionDropped(pk) = m {
+            // A later teardown or removal of the peer covers this one.
+            if !ended.insert(pk) {
+                continue;
+            }
+        } else if let Some(pk) = ends_session(&m) {
             ended.insert(pk);
         } else if session_peer(&m).is_some_and(|pk| ended.contains(&pk)) {
             continue;
@@ -1254,7 +1276,7 @@ pub(crate) fn apply_peer_msg(
         ShardMsg::CtrlRoutesV4 { peer_pk, routes } => {
             manager.set_shard_ctrl_routes_v4(*peer_pk, routes.clone());
         }
-        ShardMsg::NetmapDelta(delta) => manager.apply_vetted_netmap_delta(delta),
+        ShardMsg::NetmapDelta(delta) => manager.apply_shard_delta(delta),
         ShardMsg::CtrlPeerReleased {
             peer_pk,
             endpoint,

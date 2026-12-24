@@ -34,6 +34,13 @@ pub(super) struct RouteTableV4 {
     /// The same for the controller's routes
     /// ([`PeerManager::refresh_allowed_ips`]).
     withheld_ctrl: std::collections::HashSet<[u8; 32]>,
+    /// Each peer's cert routes as offered, before the ownership check:
+    /// what [`PeerManager::reconcile_v4_owners`] checks again when owners
+    /// change.
+    offered_cert: HashMap<[u8; 32], Vec<(Ipv4Addr, u8)>>,
+    /// The peers whose static routes are the controller's, not the
+    /// operator's: a longer cert route (a mesh IPv4's owner) beats them.
+    ctrl_static: std::collections::HashSet<[u8; 32]>,
 }
 
 impl RouteTableV4 {
@@ -74,6 +81,21 @@ impl RouteTableV4 {
     pub(super) fn set_static_routes(&mut self, map: HashMap<[u8; 32], Vec<(Ipv4Addr, u8)>>) {
         self.static_routes = map;
         self.compiled_static = Self::compile_map(&self.static_routes);
+    }
+
+    /// Which peers' static routes come from the controller.
+    pub(super) fn set_ctrl_static(&mut self, peers: std::collections::HashSet<[u8; 32]>) {
+        self.ctrl_static = peers;
+    }
+
+    /// `pubkey`'s cert routes as offered, before the ownership check.
+    pub(super) fn offered_cert_routes(&self, pubkey: &[u8; 32]) -> Vec<(Ipv4Addr, u8)> {
+        self.offered_cert.get(pubkey).cloned().unwrap_or_default()
+    }
+
+    /// The peers the ownership check withheld a mesh IPv4 from.
+    pub(super) fn cert_withheld_peers(&self) -> Vec<[u8; 32]> {
+        self.withheld_cert.iter().copied().collect()
     }
 
     /// Install all of `cert`'s IPv4 claims, unfiltered: tests only. Daemon
@@ -157,21 +179,31 @@ impl RouteTableV4 {
         }
         self.withheld_cert.remove(pubkey);
         self.withheld_ctrl.remove(pubkey);
+        self.offered_cert.remove(pubkey);
     }
 
     pub(super) fn lookup(&self, dst: Ipv4Addr) -> Option<[u8; 32]> {
         let dst_u32 = u32::from(dst);
+        let cert = self
+            .compiled_cert
+            .iter()
+            .find(|e| (dst_u32 & e.mask) == e.net);
         if let Some(entry) = self
             .compiled_static
             .iter()
             .find(|e| (dst_u32 & e.mask) == e.net)
         {
-            return Some(entry.pubkey);
+            // The operator's routes always win; the controller's lose to a
+            // longer cert route, so a shorter listed prefix cannot take a
+            // mesh IPv4 from its owner.
+            return match cert {
+                Some(c) if self.ctrl_static.contains(&entry.pubkey) && c.prefix > entry.prefix => {
+                    Some(c.pubkey)
+                }
+                _ => Some(entry.pubkey),
+            };
         }
-        self.compiled_cert
-            .iter()
-            .find(|e| (dst_u32 & e.mask) == e.net)
-            .map(|e| e.pubkey)
+        cert.map(|e| e.pubkey)
     }
 
     pub(super) fn has_any_routes(&self) -> bool {
@@ -315,6 +347,9 @@ impl PeerManager {
         routes: Vec<(Ipv4Addr, u8)>,
     ) {
         let offered = routes.len();
+        self.route_table_v4
+            .offered_cert
+            .insert(pubkey, routes.clone());
         let routes = self.owned_v4_routes(&pubkey, routes);
         self.route_table_v4
             .set_cert_withheld(pubkey, routes.len() < offered);
@@ -355,6 +390,19 @@ impl PeerManager {
             routes.retain(|(ip, len)| *len != 32 || m.may_route_v4(ip, &pk));
             if routes.len() != before {
                 updates.push((pk, routes, true));
+            }
+        }
+        // A peer the check withheld an address from, whose address is free
+        // again (with or without a record of its own in the directory):
+        // its offered routes, checked again.
+        // (Never one the loop above updated: that one still loses an
+        // address.)
+        for pk in self.route_table_v4.cert_withheld_peers() {
+            let mut routes = self.route_table_v4.offered_cert_routes(&pk);
+            let offered = routes.len();
+            routes.retain(|(ip, len)| *len != 32 || m.may_route_v4(ip, &pk));
+            if routes.len() == offered {
+                updates.push((pk, routes, false));
             }
         }
         for peer in &self.peers {
