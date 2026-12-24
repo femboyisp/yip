@@ -459,6 +459,11 @@ struct Peer {
     daita_engine: Option<yip_obf::DaitaEngine>,
 }
 
+/// The DNS label an alias or a controller's name for a peer gives, if any.
+fn label_of(name: &str) -> Option<String> {
+    validate_label(name).ok().or_else(|| sanitize_label(name))
+}
+
 /// Multi-peer router/demuxer + lazy in-loop handshake driver.
 ///
 /// Implements [`Dispatch`] so it can be driven directly by
@@ -845,6 +850,11 @@ pub struct PeerManager {
     /// Changes are coming in bulk: `rebuild_name_table` only marks
     /// `names_dirty` until the last one is in.
     names_hold: bool,
+    /// `name_table` was rebuilt since [`Self::new_aliases_without_name`]
+    /// last looked at the aliases.
+    aliases_unchecked: bool,
+    /// Peers whose alias gives no DNS name, with the alias, as last logged.
+    aliases_without_name: HashMap<[u8; 32], String>,
     /// Local device name (CA-pinned cert name, configured `device_name`, or renamed value).
     local_device_name: Option<String>,
     /// Explicit local `network_name` override from config (takes precedence over controller `mesh_name`).
@@ -1260,6 +1270,8 @@ impl PeerManager {
             names_built_ms: 0,
             names_dirty: false,
             names_hold: false,
+            aliases_unchecked: false,
+            aliases_without_name: HashMap::new(),
             name_table: std::sync::Arc::new(NameTable::default()),
             local_device_name: initial_local_device_name,
             local_network_name: None,
@@ -3051,7 +3063,7 @@ impl PeerManager {
                 (&p.ctrl_name, NameSource::ControllerName),
             ] {
                 let Some(name) = name else { continue };
-                if let Some(label) = validate_label(name).ok().or_else(|| sanitize_label(name)) {
+                if let Some(label) = label_of(name) {
                     claims.push(NameClaim {
                         node_id: nid,
                         base_name: label,
@@ -3082,8 +3094,30 @@ impl PeerManager {
                 .set_naming_collisions(table.collision_count() as u64);
         }
         self.name_table = table;
+        self.aliases_unchecked = true;
         self.sync_dns_snapshot();
         self.sync_mdns_identity();
+    }
+
+    /// The operator's aliases that give no DNS name (a reserved word, or
+    /// nothing a DNS label can hold), each once until it changes.
+    pub(super) fn new_aliases_without_name(&mut self) -> Vec<([u8; 32], String)> {
+        if !std::mem::take(&mut self.aliases_unchecked) {
+            return Vec::new();
+        }
+        let now: HashMap<[u8; 32], String> = self
+            .peers
+            .iter()
+            .filter_map(|p| Some((p.pubkey, p.alias.clone()?)))
+            .filter(|(_, alias)| label_of(alias).is_none())
+            .collect();
+        let new = now
+            .iter()
+            .filter(|(pk, alias)| self.aliases_without_name.get(*pk) != Some(*alias))
+            .map(|(pk, alias)| (*pk, alias.clone()))
+            .collect();
+        self.aliases_without_name = now;
+        new
     }
 
     fn names_generation(&self) -> NamesGeneration {
@@ -6898,6 +6932,15 @@ impl PeerManager {
             self.tick_gossip(now_ms);
         }
         self.refresh_names();
+        // Here and not in the rebuild: worker shards return above, so a
+        // sharded node logs it once.
+        for (pk, alias) in self.new_aliases_without_name() {
+            eprintln!(
+                "yipd: the alias {alias:?} of peer {} gives no DNS name (a reserved word, or no \
+                 usable letters or digits); yipctl still accepts it",
+                &crate::config::hex_encode(&pk)[..8]
+            );
+        }
 
         // ── idle cover traffic (3b Task 4 / DAITA) ──────────────────────────
         // Opt-in decoy traffic: only when obfuscation is on AND either

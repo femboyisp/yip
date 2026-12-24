@@ -924,3 +924,136 @@ fn dns_answers_an_operators_alias_whoever_else_claims_the_name() {
         a.pm.dns_handle().unwrap().shutdown();
     }
 }
+
+/// A reload that adds, changes, moves away or removes an alias changes what
+/// DNS answers, forward and reverse. The controller calls another peer
+/// `nas`, by its label or by a certificate: that peer has the name only
+/// while no alias takes it.
+#[test]
+fn dns_follows_an_alias_through_reloads_and_past_the_controller() {
+    use yip_dns::wire::QType;
+    const X: [u8; 32] = [0x78; 32];
+    for by_cert in [false, true] {
+        let mut a = one(170);
+        let c = node_with_cert(
+            171,
+            "203.0.113.171:443",
+            vec!["203.0.113.171:443".parse().unwrap()],
+            &[],
+            false,
+            |_, cert| {
+                if by_cert {
+                    cert.set_device_name("nas").unwrap();
+                }
+            },
+        );
+        let mut listing = ctrl_listing(&c);
+        listing.name = Some(if by_cert { "label" } else { "nas" }.into());
+        ctrl_send(&mut a, ctrl_delta(false, vec![listing], vec![]));
+
+        let path = write_conf(&a, &X, false, &format!("names-dns-reload-{by_cert}"));
+        let base = std::fs::read_to_string(&path).unwrap();
+        let conf = |top: &str, peers: &str| {
+            format!("dns=on\ndns_listen=127.0.0.1:0\ndns_mode=none\n{top}{base}{peers}")
+        };
+        let x_as = |alias: &str| {
+            format!(
+                "[peer]\npublic_key={}\nendpoint=198.51.100.71:443\n{alias}",
+                peer_id(&X)
+            )
+        };
+        let cfg = crate::config::Config::parse(&conf("", "")).expect("valid config");
+        crate::tunnel::start_dns_if_enabled(&mut a.pm, &cfg);
+        let domain = a.pm.dns_handle().unwrap().snapshot().mesh_domain.clone();
+        let reload = |a: &mut Node, top: &str, peers: &str| {
+            std::fs::write(&path, conf(top, peers)).unwrap();
+            a.pm.reload_config(Some(path.to_str().unwrap()))
+                .expect("reloads");
+        };
+        // `name` is `pk`'s, forward and reverse.
+        let is = |a: &Node, name: &str, pk: &[u8; 32]| {
+            let fqdn = format!("{name}.{domain}");
+            let ip = node_addr(pk);
+            assert_eq!(dns(&a.pm, &fqdn, QType::Aaaa), [ip.to_string()], "{name}");
+            let ptr = dns(&a.pm, &reverse(ip.into()), QType::Ptr);
+            assert_eq!(ptr, [format!("{fqdn}.")]);
+        };
+        let nobody = |a: &Node, name: &str| {
+            let got = dns(&a.pm, &format!("{name}.{domain}"), QType::Aaaa);
+            assert!(got.is_empty(), "{name}: {got:?}");
+        };
+        let ctrl = c.kp.public;
+        let fallback = yip_membership::names::fallback_device_name(&yip_membership::node_id(&X));
+        is(&a, "nas", &ctrl);
+
+        // Added with a new peer.
+        reload(&mut a, "", &x_as("alias=nas\n"));
+        is(&a, "nas", &X);
+        is(&a, "nas-2", &ctrl);
+        // Changed.
+        reload(&mut a, "", &x_as("alias=box\n"));
+        is(&a, "box", &X);
+        is(&a, "nas", &ctrl);
+        nobody(&a, "nas-2");
+        // Removed, the peer stays.
+        reload(&mut a, "", &x_as(""));
+        is(&a, &fallback, &X);
+        nobody(&a, "box");
+        is(&a, "nas", &ctrl);
+        // Added to a peer already there; the controller repeats itself.
+        reload(&mut a, "", &x_as("alias=nas\n"));
+        let mut again = ctrl_listing(&c);
+        again.name = Some(if by_cert { "label" } else { "nas" }.into());
+        ctrl_send(&mut a, ctrl_delta(false, vec![again], vec![]));
+        is(&a, "nas", &X);
+        is(&a, "nas-2", &ctrl);
+
+        // Our own name and a split-DNS rule in the same reload as an alias.
+        a.pm.last_tick_ms = 60_000;
+        reload(
+            &mut a,
+            "device_name=desk\nsplit_dns=corp.example:10.0.0.53\n",
+            &x_as("alias=store\n"),
+        );
+        is(&a, "store", &X);
+        is(&a, "nas", &ctrl);
+        is(&a, "desk", &a.kp.public);
+        let snap = a.pm.dns_handle().unwrap().snapshot();
+        assert!(snap.split.match_domain("host.corp.example").is_some());
+
+        // Gone with its peer.
+        reload(&mut a, "", "");
+        nobody(&a, "store");
+        assert!(a.pm.index_of_pubkey(&X).is_none());
+        let _ = std::fs::remove_file(&path);
+        a.pm.dns_handle().unwrap().shutdown();
+    }
+}
+
+/// What an alias becomes in DNS, and that one that becomes nothing is
+/// reported once, and again only when it changes.
+#[test]
+fn an_alias_without_a_dns_name_is_reported_once() {
+    let mut a = one(172);
+    let x = one(173).kp.public;
+    a.pm.admit_member(x, vec![], 0);
+    let i = a.pm.index_of_pubkey(&x).unwrap();
+    let mut set = |alias: Option<&str>| {
+        a.pm.peers[i].alias = alias.map(Into::into);
+        a.pm.rebuild_name_table();
+        let new = a.pm.new_aliases_without_name();
+        a.pm.rebuild_name_table();
+        assert!(a.pm.new_aliases_without_name().is_empty(), "only once");
+        (entry(&a.pm, &x).name, new)
+    };
+    for (alias, name) in [("My NAS", "my-nas"), ("web.corp", "web")] {
+        assert_eq!(set(Some(alias)), (name.into(), vec![]));
+    }
+    let fallback = yip_membership::names::fallback_device_name(&yip_membership::node_id(&x));
+    for alias in ["test", "Local", "_x", "\u{540d}"] {
+        let reported = vec![(x, alias.to_string())];
+        assert_eq!(set(Some(alias)), (fallback.clone(), reported), "{alias}");
+    }
+    assert_eq!(set(None), (fallback.clone(), vec![]));
+    assert_eq!(set(Some("test")).1.len(), 1, "set again after it was gone");
+}
