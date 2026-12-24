@@ -1163,6 +1163,9 @@ mod tests {
         let pubkey = pm.peers[0].pubkey;
         next || !pm.route_table_v4.cert_routes_for(&pubkey).is_empty()
             || !pm.drain_new_epochs().is_empty()
+            || pm
+                .drain_shard_msgs()
+                .any(|m| matches!(m, crate::sharding::ShardMsg::SessionEpoch(_)))
     }
 
     /// Any type the old worker check kept on the worker, at a nonce where the

@@ -247,9 +247,7 @@ pub fn enroll_with_controller(
         let ca_addr: std::net::SocketAddr = ca_addr_str
             .parse()
             .map_err(|e| format!("invalid ca_addr '{ca_addr_str}': {e}"))?;
-        let bs_bytes = decode_hex(bs_hex)?;
-        let bs_token: yip_ca::policy::BootstrapToken = serde_json::from_slice(&bs_bytes)
-            .map_err(|e| format!("decode bootstrap token: {e}"))?;
+        let bs_token = ticket_bootstrap_token(bs_hex)?;
         let tags = token_cert_tags(&bs_token, p.pq_public_key);
         let net_id = bs_token.network_id;
         let rt = tokio::runtime::Builder::new_current_thread()
@@ -320,6 +318,13 @@ fn token_cert_tags(
         ));
     }
     tags
+}
+
+/// The bootstrap token a controller ticket hands over
+/// (`bootstrap_token_hex`): `yip-ca issue-token`'s output, `token=` optional.
+pub fn ticket_bootstrap_token(hex: &str) -> Result<yip_ca::policy::BootstrapToken, String> {
+    yip_ca::policy::BootstrapToken::from_hex(hex)
+        .map_err(|e| format!("decode bootstrap token: {e}"))
 }
 
 /// Decodes lowercase or uppercase hex.
@@ -1480,6 +1485,38 @@ mod tests {
         h.join().unwrap();
     }
 
+    /// A ticket carries `yip-ca issue-token`'s `token=<hex>` line (pasted
+    /// into `yip-ctrl ticket create --bootstrap-token`), or the bare hex.
+    #[test]
+    fn a_ticket_token_is_read_as_issue_token_prints_it() {
+        let admin = ed25519_dalek::SigningKey::from_bytes(&[5; 32]);
+        let mut tok = yip_ca::policy::BootstrapToken {
+            token_id: [1; 16],
+            network_id: [2; 16],
+            node_id: [3; 32],
+            node_sign_pubkey: [4; 32],
+            node_ipv4: Some(([10, 42, 0, 7], 16)),
+            issued_at_unix: 1_700_000_000,
+            not_after_unix: 1_700_086_400,
+            admin_signature: [0; 64],
+        };
+        tok.sign(&admin);
+        // Byte for byte what `issue-token` prints (it hex-encodes `encode()`).
+        let line = format!("token={}", crate::config::hex_encode(&tok.encode()));
+        assert_eq!(ticket_bootstrap_token(&line), Ok(tok.clone()));
+        assert_eq!(
+            ticket_bootstrap_token(&line["token=".len()..]),
+            Ok(tok.clone())
+        );
+        // A JSON token, as yipd used to expect, is refused with the hint.
+        let json = crate::config::hex_encode(serde_json::to_string(&tok).unwrap().as_bytes());
+        let err = ticket_bootstrap_token(&json).unwrap_err();
+        assert!(
+            err.starts_with("decode bootstrap token: ") && err.contains("re-issue it"),
+            "{err}"
+        );
+    }
+
     #[test]
     fn token_tags_carry_the_pq_key_and_the_tokens_ipv4() {
         let mut tok = yip_ca::policy::BootstrapToken {
@@ -1488,6 +1525,7 @@ mod tests {
             node_id: [0; 32],
             node_sign_pubkey: [0; 32],
             node_ipv4: Some(([10, 42, 0, 7], 16)),
+            issued_at_unix: 0,
             not_after_unix: 0,
             admin_signature: [0; 64],
         };

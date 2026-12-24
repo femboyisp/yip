@@ -1365,28 +1365,21 @@ pub fn dispatch_cmd(
                 kem: None,
                 pq_public_key: parsed_pq_pk,
             };
-            if let Some(tr) = transport {
-                match pm.add_peer_with_transport(cfg, Some(tr)) {
-                    Ok(()) => {
-                        pm.sync_kernel_routes();
-                        ControlResponse::Ack {
-                            ok: true,
-                            message: "peer added".into(),
-                        }
+            let added = match transport {
+                Some(tr) => pm.add_peer_with_transport(cfg, Some(tr)),
+                None => pm.add_peer(cfg),
+            };
+            match added {
+                Ok(()) => {
+                    // Operator-owned: the controller never takes it over.
+                    pm.mark_operator_peer(pk);
+                    pm.sync_kernel_routes();
+                    ControlResponse::Ack {
+                        ok: true,
+                        message: "peer added".into(),
                     }
-                    Err(e) => ControlResponse::err(e),
                 }
-            } else {
-                match pm.add_peer(cfg) {
-                    Ok(()) => {
-                        pm.sync_kernel_routes();
-                        ControlResponse::Ack {
-                            ok: true,
-                            message: "peer added".into(),
-                        }
-                    }
-                    Err(e) => ControlResponse::err(e),
-                }
+                Err(e) => ControlResponse::err(e),
             }
         }
         ControlCmd::RemovePeer { public_key } => {

@@ -243,6 +243,13 @@ fn a_removed_peer_loses_its_kernel_routes() {
     assert_eq!(pm.ctrl_desired_routes().len(), 3, "its two addresses");
     pm.apply_netmap_delta(&delta(false, vec![], vec![hex(&b)]));
     assert_eq!(*pm.ctrl_desired_routes(), before);
+    // What stays is the configured peers' own /128s.
+    assert!(!pm
+        .ctrl_desired_routes()
+        .contains(&Route::v4("10.55.0.2".parse().unwrap(), 32)));
+    assert!(!pm
+        .ctrl_desired_routes()
+        .contains(&Route::v6(node_addr(&b), 128)));
     assert!(!pm.is_ctrl_peer(&b));
 }
 
