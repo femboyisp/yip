@@ -100,6 +100,8 @@ jobs:
           python3 crates/yip-bench/generate-wire-format.py --check
       - name: Benchmark script warm-up and failure handling (fake commands, no root)
         run: bash crates/yip-bench/tests/test-warmup.sh
+      - name: Benchmark netem profiles keep their stated rates (fake tc; real netem in a user namespace if allowed)
+        run: bash crates/yip-bench/tests/test-netem-lib.sh
       - name: Clippy
         run: cargo clippy --workspace --all-targets -- -D warnings
       - name: Build

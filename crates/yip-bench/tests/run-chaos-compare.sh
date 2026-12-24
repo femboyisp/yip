@@ -29,29 +29,46 @@
 #   baseline         delay 5ms                                                     -
 #   jitter-normal    delay 10ms 3ms distribution normal                            -
 #   jitter-pareto    delay 10ms 5ms distribution pareto                            -
-#   reorder          delay 10ms reorder 25% 50% gap 5                              -
+#   reorder          delay 10ms reorder 25% gap 5                                  -
 #   duplicate        delay 5ms duplicate 2%                                        -
 #   corrupt          delay 5ms corrupt 0.3%                                        -
 #   rate-50mbit      delay 5ms                                                     rate 50mbit burst 32kbit latency 50ms
 #   lte              delay 30ms 10ms distribution normal loss 0.5%                 rate 40mbit burst 64kbit latency 60ms
-#   starlink         delay 20ms 6ms distribution normal loss 1% 25%                rate 100mbit burst 128kbit latency 50ms
-#   wifi-lossy       delay 4ms 3ms distribution normal loss 3% 25% duplicate 0.5% corrupt 0.1%
+#   starlink         delay 20ms 6ms distribution normal loss gemodel 0.7576% 75% 100% 0%
+#                                                                                  rate 100mbit burst 128kbit latency 50ms
+#   wifi-lossy       delay 4ms 3ms distribution normal loss gemodel 2.3196% 75% 100% 0% duplicate 0.5% corrupt 0.1%
 #                                                                                  rate 20mbit burst 32kbit latency 40ms
-#   metro-congested  delay 15ms 8ms distribution pareto loss 0.5% reorder 2% 25%   rate 10mbit burst 16kbit latency 150ms
+#   metro-congested  delay 15ms 8ms distribution pareto loss 0.5% reorder 2%       rate 10mbit burst 16kbit latency 150ms
+#
+# Stated rates, each measured per direction on every run (netem-lib.sh):
+#   loss %:    lte 0.5, starlink 1, wifi-lossy 3, metro-congested 0.5, others 0
+#   reorder %: reorder 12.5, baseline/corrupt/rate-50mbit 0; not stated where
+#              jitter reorders (85-97% of packets at 4000 packets/s, far more
+#              than any `reorder` argument) nor for duplicate (a duplicate
+#              overtakes now and then: 0.04% measured), so only measured there
 #
 # Notes on what netem does with these:
 #   * jitter without a rate reorders packets: each one gets its own delay, so
 #     later packets overtake earlier ones. The jitter profiles therefore also
 #     exercise reordering, much more than `reorder` does at high packet rates.
-#   * `reorder 25% 50% gap 5` (tc-netem(8)): the first gap-1 = 4 packets of
+#   * `reorder 25% gap 5` (tc-netem(8)): the first gap-1 = 4 packets of
 #     each cycle are delayed by 10 ms; after that each packet is sent
-#     immediately with probability 25% (50% correlated), else delayed. Without
-#     `gap`, iproute2 sets an implicit `gap 1`, so `reorder 2% 25%` in
-#     metro-congested sends 2% of all packets early.
+#     immediately with probability 25%, else delayed, and an early packet
+#     starts the next cycle: 1 of every 4 + 1/0.25 = 8 packets, 12.5%, is
+#     early. Without `gap`, iproute2 sets an implicit `gap 1`, so `reorder 2%`
+#     in metro-congested sends 2% of all packets early.
 #     make_pair sets net.ipv4.tcp_reordering=20 in each netns.
+#   * No profile uses netem's correlation argument (`loss 1% 25%`, `reorder
+#     25% 50%`): the kernel averages each random draw with the previous one,
+#     so the stated rate is not kept. Measured on Linux 6.18: `loss 1% 25%`
+#     dropped 0 of 300,000 packets, `loss 3% 25%` 0.033%, `reorder 25% 50%
+#     gap 5` reordered 5.2% instead of 12.5%, `reorder 2% 25%` 0.01%. Bursty
+#     loss is Gilbert-Elliott instead: `loss gemodel p r 100% 0%` loses every
+#     packet in the bad state, leaves it with probability r (mean burst 1/r)
+#     and loses p / (p + r) of packets on average; r = 75% is the mean burst
+#     of 1.33 packets that 25% correlation means, and p = loss * r / (1 - loss).
 #   * `corrupt` flips one bit in the outer packet; both yip and WireGuard
 #     reject it on AEAD (or UDP checksum), so it reaches them as loss.
-#   * `loss X% 25%` is loss with 25% correlation (bursty).
 #   * tbf shapes wire bytes, so each tunnel's own overhead (headers, and FEC
 #     parity and retransmits for yip) counts against the rate. Bursts of
 #     16-32 kbit (2-4 KB) are only one to three MTU-sized packets.
@@ -77,6 +94,10 @@
 #   SCP_SIZE_MB=20              0 disables the scp leg
 #   OUTPUT_JSON=""              write the JSON summary here
 #   OUTPUT_MD=""                write the Markdown summary here (also printed)
+#   PROBE_N=4000 PROBE_PPS=2000 the reorder probe through each direction
+#   NETEM_TOL_PCT=20            see netem-lib.sh; a contender/profile whose
+#                               measured loss or reorder is off by more is
+#                               marked invalid (netem_valid: false), not failed
 #
 # Exit status: 1 if yip fails to start or its metrics can't be read, a
 # contender named in CONTENDERS (anything but "all") fails to start, tc
@@ -117,14 +138,23 @@ declare -A PROFILE_NETEM=(
     [baseline]="delay 5ms"
     [jitter-normal]="delay 10ms 3ms distribution normal"
     [jitter-pareto]="delay 10ms 5ms distribution pareto"
-    [reorder]="delay 10ms reorder 25% 50% gap 5"
+    [reorder]="delay 10ms reorder 25% gap 5"
     [duplicate]="delay 5ms duplicate 2%"
     [corrupt]="delay 5ms corrupt 0.3%"
     [rate-50mbit]="delay 5ms"
     [lte]="delay 30ms 10ms distribution normal loss 0.5%"
-    [starlink]="delay 20ms 6ms distribution normal loss 1% 25%"
-    [wifi-lossy]="delay 4ms 3ms distribution normal loss 3% 25% duplicate 0.5% corrupt 0.1%"
-    [metro-congested]="delay 15ms 8ms distribution pareto loss 0.5% reorder 2% 25%"
+    [starlink]="delay 20ms 6ms distribution normal loss gemodel 0.7576% 75% 100% 0%"
+    [wifi-lossy]="delay 4ms 3ms distribution normal loss gemodel 2.3196% 75% 100% 0% duplicate 0.5% corrupt 0.1%"
+    [metro-congested]="delay 15ms 8ms distribution pareto loss 0.5% reorder 2%"
+)
+# What each profile states, checked against what netem does (see the header).
+declare -A PROFILE_LOSS=(
+    [baseline]=0 [jitter-normal]=0 [jitter-pareto]=0 [reorder]=0 [duplicate]=0 [corrupt]=0
+    [rate-50mbit]=0 [lte]=0.5 [starlink]=1 [wifi-lossy]=3 [metro-congested]=0.5
+)
+declare -A PROFILE_REORDER=(
+    [baseline]=0 [jitter-normal]=- [jitter-pareto]=- [reorder]=12.5 [duplicate]=- [corrupt]=0
+    [rate-50mbit]=0 [lte]=- [starlink]=- [wifi-lossy]=- [metro-congested]=-
 )
 declare -A PROFILE_TBF=(
     [rate-50mbit]="rate 50mbit burst 32kbit latency 50ms"
@@ -155,6 +185,8 @@ SSH_PORT="${SSH_PORT:-2222}"
 OUTPUT_JSON="${OUTPUT_JSON:-}"
 OUTPUT_MD="${OUTPUT_MD:-}"
 PING_COUNT="${PING_COUNT:-50}"
+PROBE_N="${PROBE_N:-4000}"
+PROBE_PPS="${PROBE_PPS:-2000}"
 
 for p in $PROFILES; do
     if [ -z "${PROFILE_NETEM[$p]+x}" ]; then
@@ -176,6 +208,10 @@ TMPDIR_TEST="$(mktemp -d /dev/shm/yip-chaos-compare.XXXXXX 2>/dev/null || mktemp
 chmod 777 "$TMPDIR_TEST"
 RECORDS="$TMPDIR_TEST/records.tsv"
 : > "$RECORDS"
+# One row per contender, profile and direction: stated and measured netem.
+NETEM_RECORDS="$TMPDIR_TEST/netem.tsv"
+: > "$NETEM_RECORDS"
+declare -A NETEM_INVALID
 # yipd's FEC/ARQ counters come from its control socket.
 YIP_CONTROL_SOCKETS=true
 
@@ -183,6 +219,8 @@ YIP_CONTROL_SOCKETS=true
 source "$SCRIPT_DIR/contenders-lib.sh"
 # shellcheck source=./measure-lib.sh
 source "$SCRIPT_DIR/measure-lib.sh"
+# shellcheck source=./netem-lib.sh
+source "$SCRIPT_DIR/netem-lib.sh"
 
 cleanup() {
     echo "[cleanup] stopping contenders and removing namespaces"
@@ -410,6 +448,7 @@ for CONTENDER in $CONTENDERS; do
             continue
         fi
         sleep 1
+        netem_begin
         prepare_profile
 
         run_begin
@@ -475,6 +514,7 @@ for CONTENDER in $CONTENDERS; do
             fi
             rm -f "$REMOTE_DEST"
         fi
+        netem_end
     done
 
     stop_contender "$CONTENDER_CANONICAL"
@@ -511,7 +551,9 @@ render_md() {
             if [ -z "${STARTED[$c]:-}" ]; then
                 continue
             fi
-            local row="| $c | $(field "$c" "$p" ping 5) | $(field "$c" "$p" ping 6) |"
+            local name="$c"
+            [ -z "${NETEM_INVALID[$c/$p]:-}" ] || name="$c (INVALID: netem off its stated rates)"
+            local row="| $name | $(field "$c" "$p" ping 5) | $(field "$c" "$p" ping 6) |"
             for n in $STREAMS; do row="$row $(field "$c" "$p" "iperf-P$n" 4) |"; done
             if [ "$SCP_ENABLED" = true ]; then
                 row="$row $(field "$c" "$p" scp 5) | $(field "$c" "$p" scp 4) | $(field "$c" "$p" scp 6) |"
@@ -520,6 +562,7 @@ render_md() {
         done
         echo ""
     done
+    netem_md
     echo "### Daemon CPU, memory and yip FEC/ARQ counters per run"
     echo ""
     echo "CPU is the contender's daemons' CPU time over the run as % of one core (N/A: in-kernel, no daemon)."
@@ -533,7 +576,9 @@ render_md() {
 }
 
 render_json() {
-    awk -F'\t' -v ts="$(date -u +%Y-%m-%dT%H:%M:%SZ)" -v streams="$STREAMS" -v scp_mb="$SCP_SIZE_MB" \
+    local invalid
+    invalid="$(printf '%s\n' "${!NETEM_INVALID[@]}" | paste -sd' ')"
+    awk -F'\t' -v invalid=" $invalid " -v ts="$(date -u +%Y-%m-%dT%H:%M:%SZ)" -v streams="$STREAMS" -v scp_mb="$SCP_SIZE_MB" \
         -v dur="$IPERF_DURATION" -v cc="$TCP_CC" '
     function num(v) { return (v == "N/A" || v == "" || v == "TIMEOUT") ? "null" : v }
     function str(v) { return (v == "N/A" || v == "") ? "null" : "\"" v "\"" }
@@ -556,15 +601,18 @@ render_json() {
             printf ", \"throughput_mbps\": %s, \"tcp_retx_pct\": %s", num($4), num($5)
         }
         printf ", \"cpu_pct\": %s, \"rss_mb\": %s, \"peak_rss_mb\": %s", num($8), num($9), num($10)
-        printf ", \"fec_symbols_tx\": %s, \"fec_recovered_symbols\": %s, \"fec_unrecoverable_bursts\": %s, \"arq_retransmits\": %s, \"dropped_packets\": %s}", num($11), num($12), num($13), num($14), num($15)
+        printf ", \"fec_symbols_tx\": %s, \"fec_recovered_symbols\": %s, \"fec_unrecoverable_bursts\": %s, \"arq_retransmits\": %s, \"dropped_packets\": %s", num($11), num($12), num($13), num($14), num($15)
+        printf ", \"netem_valid\": %s}", (index(invalid, " " $1 "/" $2 " ") ? "false" : "true")
     }
-    END { printf "\n  ],\n  \"profiles\": {\n" }' "$RECORDS"
+    END { printf "\n  ],\n" }' "$RECORDS"
+    netem_json
     local first=1 p
     for p in $PROFILES; do
         [ "$first" -eq 1 ] || printf ',\n'
         first=0
-        printf '    "%s": {"netem": "%s", "tbf": %s}' "$p" "${PROFILE_NETEM[$p]}" \
-            "$([ -n "${PROFILE_TBF[$p]:-}" ] && printf '"%s"' "${PROFILE_TBF[$p]}" || echo null)"
+        printf '    "%s": {"netem": "%s", "tbf": %s, "loss_stated_pct": %s, "reorder_stated_pct": %s}' "$p" "${PROFILE_NETEM[$p]}" \
+            "$([ -n "${PROFILE_TBF[$p]:-}" ] && printf '"%s"' "${PROFILE_TBF[$p]}" || echo null)" \
+            "${PROFILE_LOSS[$p]}" "$([ "${PROFILE_REORDER[$p]}" = - ] && echo null || echo "${PROFILE_REORDER[$p]}")"
     done
     printf '\n  }\n}\n'
 }
