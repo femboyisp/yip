@@ -211,6 +211,8 @@ impl PeerManager {
     /// the next packet to the peer would wait forever.
     pub(super) fn drop_session(&mut self, idx: usize, now_ms: u64) {
         self.wake_peer(idx);
+        let pk = self.peers[idx].pubkey;
+        self.nat_forget_reopen_glare(&pk);
         // Re-announce the peer's relay to worker shards once it is back (#386),
         // and recompute the carrying mask without it (#455).
         self.peers[idx].relay_track.via = None;
@@ -502,6 +504,9 @@ impl PeerManager {
                     self.peers[idx].last_retarget_ts = Some(init_ts);
                     self.peers[idx].path.on_peer_candidate(src, now_ms);
                     self.peers[idx].state = PeerSessionState::Idle;
+                    // A direct handshake: its retries must not go over the
+                    // relay (an inbound relayed packet may have set this).
+                    self.peers[idx].relay = false;
                     if let Some(dgs) = self.begin_handshake(idx, src, false, now_ms) {
                         self.peers[idx].retarget_to = Some((src, now_ms));
                         self.egress.clear();

@@ -4792,6 +4792,7 @@ impl PeerManager {
     /// Dynamically remove an existing peer by public key, tearing down any session
     /// and cleaning up internal index mappings without invalidating remaining peer indices.
     pub fn remove_peer(&mut self, pubkey: &[u8; 32]) -> Result<(), &'static str> {
+        self.nat_forget_reopen_glare(pubkey);
         self.dial_candidates.remove(pubkey);
         self.dir_endpoints.remove(pubkey);
         let was_operator = self.operator_peers.remove(pubkey);
