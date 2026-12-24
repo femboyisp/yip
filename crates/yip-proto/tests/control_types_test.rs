@@ -199,9 +199,15 @@ fn test_all_existing_control_response_variants_round_trip() {
                 last_answer_ms_ago: Some(1_500),
             }],
             netmap_key: Some("ab".repeat(32)),
+            routes_not_installed: vec![yip_proto::control::RouteNotInstalled {
+                route: "0.0.0.0/0".into(),
+                reason: "why".into(),
+            }],
+            route_warnings: vec!["careful".into()],
             device_name: Some("laptop".to_string()),
             network_name: Some("yip".to_string()),
             dns_suffix: Some("internal".to_string()),
+            dns_served: Some(true),
         },
         ControlResponse::ListPeers {
             ok: true,
@@ -890,4 +896,13 @@ fn split_tunnel_counters_read_the_old_bypassed_names() {
         r#"{"bypassed_packets":1,"bypassed_bytes":2,"overlay_packets":3,"overlay_bytes":4}"#;
     let t: yip_proto::metrics::SplitTunnelTelemetry = serde_json::from_str(older).unwrap();
     assert_eq!((t.blocked_packets, t.blocked_bytes), (1, 2));
+}
+
+#[test]
+fn a_short_list_says_how_many_it_leaves_out() {
+    use yip_proto::control::short_list;
+    let l = ["a", "b", "c"].map(String::from);
+    assert_eq!(short_list(&[], 2), "");
+    assert_eq!(short_list(&l[..2], 2), "a, b");
+    assert_eq!(short_list(&l, 2), "a, b and 1 more");
 }

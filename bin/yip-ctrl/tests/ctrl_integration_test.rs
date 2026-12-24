@@ -2330,3 +2330,68 @@ async fn shutdown_drains_in_flight_requests() {
         .expect("serve_http did not return after draining")
         .unwrap();
 }
+
+#[tokio::test]
+async fn admin_mesh_dns_put_get_roundtrip_and_validation() {
+    let (addr, shutdown) = start_ctrl(std::path::Path::new(":memory:")).await;
+    let bearer = format!("Bearer {ADMIN_TOKEN}");
+
+    // Create a mesh.
+    let (st, body) = http_json(
+        addr,
+        "POST",
+        "/v1/admin/meshes",
+        Some(&bearer),
+        r#"{"name":"dns-mesh","ipv4_cidr":"10.88.0.0/24"}"#,
+    )
+    .await;
+    assert_eq!(st, 201, "{body}");
+    let mesh: yip_proto::ctrl::CreateMeshResponse = serde_json::from_str(&body).unwrap();
+    let dns_path = format!("/v1/admin/meshes/{}/dns", mesh.mesh_id);
+
+    // Unauthenticated GET and PUT return 401.
+    let (st, _) = http_json(addr, "GET", &dns_path, None, "").await;
+    assert_eq!(st, 401);
+    let (st, _) = http_json(addr, "PUT", &dns_path, None, "{}").await;
+    assert_eq!(st, 401);
+
+    // Initial GET returns 200 with null / empty config.
+    let (st, body) = http_json(addr, "GET", &dns_path, Some(&bearer), "").await;
+    assert_eq!(st, 200, "{body}");
+
+    // Invalid upstream (loopback / systemd-resolved stub) returns 400.
+    let bad_body = serde_json::json!({
+        "mesh_name": "acme",
+        "split_dns": [{"domain": "corp.example", "upstreams": ["127.0.0.53"]}]
+    })
+    .to_string();
+    let (st, _) = http_json(addr, "PUT", &dns_path, Some(&bearer), &bad_body).await;
+    assert_eq!(st, 400);
+
+    // Valid PUT persists config and bumps revision (1, then 2 on update — kills Ok(0)/Ok(1)).
+    let good_body = serde_json::json!({
+        "mesh_name": "acme",
+        "split_dns": [{"domain": "CORP.EXAMPLE.", "upstreams": ["10.88.0.53"]}]
+    })
+    .to_string();
+    let (st, body) = http_json(addr, "PUT", &dns_path, Some(&bearer), &good_body).await;
+    assert_eq!(st, 200, "{body}");
+    let put_val: serde_json::Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(put_val["revision"].as_u64(), Some(1));
+
+    let (st, body) = http_json(addr, "PUT", &dns_path, Some(&bearer), &good_body).await;
+    assert_eq!(st, 200, "{body}");
+    let put_val2: serde_json::Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(put_val2["revision"].as_u64(), Some(2));
+
+    // Subsequent GET returns the normalized persisted CtrlDnsConfig.
+    let (st, body) = http_json(addr, "GET", &dns_path, Some(&bearer), "").await;
+    assert_eq!(st, 200, "{body}");
+    let got: yip_proto::ctrl::CtrlDnsConfig = serde_json::from_str(&body).unwrap();
+    assert_eq!(got.mesh_name.as_deref(), Some("acme"));
+    assert_eq!(got.split_dns.len(), 1);
+    assert_eq!(got.split_dns[0].domain, "corp.example");
+    assert_eq!(got.split_dns[0].upstreams, vec!["10.88.0.53:53".to_owned()]);
+
+    let _ = shutdown.send(true);
+}

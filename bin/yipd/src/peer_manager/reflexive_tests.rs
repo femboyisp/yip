@@ -1723,6 +1723,7 @@ fn ctrl_delta(
         remove_peers: remove,
         keepalive: false,
         relays: None,
+        dns: None,
     }
 }
 
@@ -2121,13 +2122,16 @@ fn removing_a_controller_peer_drops_its_routes() {
         // On the worker, as shard 0 checked them.
         pm.ctrl_v4_checked.insert(pk, vec![(net, 24)]);
         pm.refresh_allowed_ips();
-        pm.sync_ctrl_kernel_routes();
+        pm.sync_kernel_routes();
         assert_eq!(pm.route_table_v4.lookup(inside), Some(pk));
-        assert!(pm.ctrl_desired_routes().contains(&Route::v4(net, 24)));
-        assert!(pm
-            .ctrl_desired_routes()
-            .contains(&Route::v6(node_addr(&pk), 128)));
     }
+    // Only shard 0 installs kernel routes.
+    assert!(worker.ctrl_desired_routes().is_empty());
+    assert!(a.pm.ctrl_desired_routes().contains(&Route::v4(net, 24)));
+    assert!(a
+        .pm
+        .ctrl_desired_routes()
+        .contains(&Route::v6(node_addr(&pk), 128)));
 
     let out = cmd(
         &mut a,
@@ -2142,11 +2146,12 @@ fn removing_a_controller_peer_drops_its_routes() {
         assert!(!pm.is_ctrl_peer(&pk));
         assert!(!pm.ctrl_routes_v4.contains_key(&pk));
         assert_eq!(pm.route_table_v4.lookup(inside), None);
-        assert!(!pm.ctrl_desired_routes().contains(&Route::v4(net, 24)));
-        assert!(!pm
-            .ctrl_desired_routes()
-            .contains(&Route::v6(node_addr(&pk), 128)));
     }
+    assert!(!a.pm.ctrl_desired_routes().contains(&Route::v4(net, 24)));
+    assert!(!a
+        .pm
+        .ctrl_desired_routes()
+        .contains(&Route::v6(node_addr(&pk), 128)));
 }
 
 /// A peer the controller took over gets back the alias and PQ key it had
@@ -2285,10 +2290,12 @@ fn only_a_sharded_shard_0_tells_workers_a_peer_is_the_operators() {
         a.pm.peers[i].pq_public_key = Some(vec![3; 32]);
         a.pm.drain_shard_msgs().for_each(drop);
         a.pm.mark_operator_peer(pk);
-        assert!(
+        // Only shard 0 installs kernel routes.
+        assert_eq!(
             a.pm.ctrl_desired_routes()
                 .contains(&crate::ctrl_routes::Route::v6(node_addr(&pk), 128)),
-            "the operator's peer has its /128"
+            shard == 0,
+            "the operator's peer has its /128 on shard 0"
         );
         a.pm.drain_shard_msgs()
             .filter_map(|m| match m {
@@ -3157,6 +3164,103 @@ fn a_controller_listing_does_not_override_the_lease_owner() {
     assert_eq!(sole_peer_gets_all_ipv4(&worker), (false, false));
 }
 
+/// With more than two shards too, an owner change sends the old holder's
+/// checked routes, without the address it lost, to the workers.
+#[test]
+fn an_owner_change_reaches_the_workers_of_a_three_shard_node() {
+    let (mut a, m) = claimed_v4_dir(100);
+    let (mut worker, tx, rx) = ctrl_worker(&mut a, &[]);
+    let mut listing = ctrl_listing(&m);
+    listing.routes_v4 = vec![format!("{CLAIMED_V4}/32")];
+    ctrl_send(&mut a, ctrl_delta(false, vec![listing], vec![]));
+    deliver(&mut a, &mut worker, &tx, &rx);
+    a.pm.drain_shard_msgs().for_each(drop);
+    a.pm.set_num_shards(3);
+    let dir = a.pm.membership.as_mut().unwrap();
+    assert!(dir.ingest_record(v4_record_seq(RIVAL_PK, 43, CLAIMED_V4, 300, 2), now_secs()));
+    a.pm.reconcile_v4_owners();
+    let sent: Vec<_> = a
+        .pm
+        .drain_shard_msgs()
+        .filter_map(|msg| match msg {
+            crate::sharding::ShardMsg::CtrlRoutesV4 { peer_pk, routes } => Some((peer_pk, routes)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(sent, vec![(m.kp.public, Vec::new())]);
+}
+
+/// A controller peer's name carries the address its cert claims only
+/// while that address routes to it: when the directory gives the address
+/// to another member, the name has none. (The peer has no directory
+/// record of its own here, so its name comes from the controller's copy
+/// of its cert.)
+#[test]
+fn a_controller_peers_name_loses_an_address_it_does_not_own() {
+    let (mut a, _) = claimed_v4_dir(300);
+    let m = node_with_cert(
+        44,
+        "203.0.113.44:443",
+        vec!["203.0.113.44:443".parse().unwrap()],
+        &[],
+        false,
+        |_, cert| {
+            cert.not_before = 160;
+            cert.set_node_ipv4(CLAIMED_V4, 24);
+            cert.set_device_name("m-box").unwrap();
+        },
+    );
+    let mut listing = ctrl_listing(&m);
+    listing.routes_v4 = vec![format!("{CLAIMED_V4}/32")];
+    ctrl_send(&mut a, ctrl_delta(false, vec![listing], vec![]));
+    assert!(a.pm.is_ctrl_peer(&m.kp.public));
+    assert!(!routes_claimed_v4(&a, &m), "the rival owns it");
+    let nid = yip_membership::node_id(&m.kp.public);
+    let table = a.pm.name_table();
+    let named = table.by_node(&nid).expect("named");
+    assert_eq!(named.source, yip_membership::NameSource::ControllerCert);
+    assert_eq!(named.name, "m-box");
+    assert_eq!(named.ipv4, None, "{named:?}");
+}
+
+/// Shard 0 holds every worker's traffic hold and obeys none; a worker
+/// obeys its own.
+#[test]
+fn shard_0_sets_the_holds_and_each_worker_obeys_its_own() {
+    use crate::sharding::{wire_traffic_holds, TrafficHold};
+    use std::sync::atomic::Ordering;
+    let holds: Vec<TrafficHold> = (0..3).map(|_| TrafficHold::default()).collect();
+    let mut s0 = node(
+        86,
+        "203.0.113.86:443",
+        vec!["203.0.113.86:443".parse().unwrap()],
+        &[],
+    );
+    wire_traffic_holds(&mut s0.pm, 0, &holds);
+    assert_eq!(s0.pm.worker_holds.len(), 3);
+    assert!(s0.pm.worker_holds[0].is_none());
+    for (h, want) in s0.pm.worker_holds.iter().zip(&holds).skip(1) {
+        let h = h.as_ref().expect("a worker's hold");
+        assert!(std::sync::Arc::ptr_eq(h, want));
+    }
+    holds[0].store(true, Ordering::Release);
+    assert!(!s0.pm.traffic_held());
+
+    let mut w = node(
+        87,
+        "203.0.113.87:443",
+        vec!["203.0.113.87:443".parse().unwrap()],
+        &[],
+    );
+    wire_traffic_holds(&mut w.pm, 2, &holds);
+    assert!(w.pm.worker_holds.is_empty());
+    assert!(!w.pm.traffic_held());
+    holds[1].store(true, Ordering::Release);
+    assert!(!w.pm.traffic_held(), "another worker's hold");
+    holds[2].store(true, Ordering::Release);
+    assert!(w.pm.traffic_held());
+}
+
 /// Epoch confirmations and relay lists meet a full worker queue and still
 /// arrive, in order: the relay list before any relay choice naming it.
 #[test]
@@ -3199,7 +3303,20 @@ fn confirmations_and_relay_lists_reach_a_full_worker_in_order() {
 /// until it has caught up.
 #[test]
 fn a_worker_too_far_behind_passes_no_traffic_until_it_catches_up() {
-    use crate::sharding::{share_with_shards, ShardMsg, TrafficHold, MAX_WORKER_BACKLOG};
+    use crate::sharding::{owe, share_with_shards, ShardMsg, TrafficHold, MAX_WORKER_BACKLOG};
+    // Below the cap nothing is compacted, so owing the backlog below
+    // takes one pass, not one per message.
+    let mut probe = std::collections::VecDeque::new();
+    let confirm = ShardMsg::EpochConfirmed {
+        peer_pk: [9; 32],
+        conn_tag: 1,
+    };
+    assert!(!owe(&mut probe, confirm.clone()));
+    assert!(!owe(&mut probe, ShardMsg::SessionDropped([9; 32])));
+    assert_eq!(
+        probe.into_iter().collect::<Vec<_>>(),
+        vec![confirm, ShardMsg::SessionDropped([9; 32])]
+    );
     let (mut a, m, mut worker) = shard0_and_worker(100);
     let hold = TrafficHold::default();
     a.pm.worker_holds = vec![None, Some(hold.clone())];

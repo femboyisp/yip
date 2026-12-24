@@ -784,7 +784,13 @@ impl Membership {
                     first_issued_at: rec.cert.first_issued().unwrap_or(rec.cert.not_before),
                     source,
                     ipv6: node_addr(&rec.cert.member_pubkey),
-                    ipv4: rec.cert.node_ipv4().map(|(ip, _)| ip),
+                    // Only an address this member owns now: a lease lost
+                    // to a newer cert, or contested, names nobody.
+                    ipv4: rec
+                        .cert
+                        .node_ipv4()
+                        .map(|(ip, _)| ip)
+                        .filter(|ip| self.v4_claim(ip) == V4Claim::Owner(rec.cert.member_pubkey)),
                 }
             })
             .collect()
@@ -1922,6 +1928,29 @@ mod tests {
             seq,
             &sk.to_bytes(),
         )
+    }
+
+    /// A name carries a mesh IPv4 only while its member owns it: once a
+    /// newer lease takes the address, the old holder's name has none and
+    /// the new holder's name has it.
+    #[test]
+    fn a_name_claim_carries_only_an_owned_ipv4() {
+        let ca = ca_key(1);
+        let net = [7u8; 16];
+        let v4 = std::net::Ipv4Addr::new(10, 99, 0, 7);
+        let (mut m, _) = fresh_membership(&ca, net, 10);
+        let claim_v4 = |m: &Membership, member: u8| {
+            m.name_claims()
+                .into_iter()
+                .find(|c| c.node_id == node_id(&[member; 32]))
+                .expect("claim")
+                .ipv4
+        };
+        assert!(m.ingest_record(leased_v4_record(&ca, net, v4, 30, 100, Some(100), 1), 500));
+        assert_eq!(claim_v4(&m, 30), Some(v4), "sole holder");
+        assert!(m.ingest_record(leased_v4_record(&ca, net, v4, 31, 200, Some(200), 1), 500));
+        assert_eq!(claim_v4(&m, 30), None, "lease taken by a newer cert");
+        assert_eq!(claim_v4(&m, 31), Some(v4));
     }
 
     /// The address moved from O (leased at 100) to N (leased at 200). O
