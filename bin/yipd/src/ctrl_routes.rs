@@ -913,6 +913,50 @@ pub(crate) mod tests {
         }
     }
 
+    /// `prepend` only for IPv4 with a learned route there: IPv6 routes carry
+    /// their own metric, so `add` never collides. A learned route's next
+    /// hops do not count as routes of their own.
+    #[test]
+    fn add_prepends_only_an_ipv4_route_in_front_of_a_learned_one() {
+        let cases = [
+            (true, None, "-4 route add 10.50.0.0/16 dev yip0"),
+            (
+                true,
+                Some("dev eth0 proto dhcp scope link"),
+                "-4 route prepend 10.50.0.0/16 dev yip0",
+            ),
+            (
+                false,
+                None,
+                "-6 route add 2001:db8:50::/48 dev yip0 metric 1",
+            ),
+            (
+                false,
+                Some("via fe80::1 dev eth0 proto ra metric 1024 pref medium"),
+                "-6 route add 2001:db8:50::/48 dev yip0 metric 1",
+            ),
+        ];
+        for (v4, learned, want) in cases.into_iter().chain([(
+            // A multipath route: its next hops are indented lines that
+            // belong to it, not routes of their own.
+            true,
+            Some("proto dhcp scope link \n\tnexthop via 192.0.2.1 dev eth0 weight 1"),
+            "-4 route prepend 10.50.0.0/16 dev yip0",
+        )]) {
+            let p = if v4 {
+                "10.50.0.0/16"
+            } else {
+                "2001:db8:50::/48"
+            };
+            let ip = FakeIp::default();
+            if let Some(rest) = learned {
+                ip.0.lock().unwrap().main.push(row(p, rest));
+            }
+            assert_eq!(ip.router().add(v4, p), Ok(()), "{want}");
+            assert_eq!(ip.0.lock().unwrap().changes, [want]);
+        }
+    }
+
     #[test]
     fn routes_go_in_come_back_and_come_out() {
         let ip = FakeIp::default();

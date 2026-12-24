@@ -136,7 +136,7 @@ impl LogLimiter {
         self.next_ms[slot]
             .compare_exchange(
                 next,
-                now_ms + LOG_INTERVAL_MS,
+                now_ms.saturating_add(LOG_INTERVAL_MS),
                 Ordering::Relaxed,
                 Ordering::Relaxed,
             )
@@ -150,8 +150,8 @@ impl LogLimiter {
 #[cold]
 pub fn note_dropped(e: &io::Error, n: usize) {
     static START: OnceLock<Instant> = OnceLock::new();
-    let now_ms = u64::try_from(START.get_or_init(Instant::now).elapsed().as_millis())
-        .unwrap_or(u64::MAX / 2);
+    let now_ms =
+        u64::try_from(START.get_or_init(Instant::now).elapsed().as_millis()).unwrap_or(u64::MAX);
     let n = u64::try_from(n).unwrap_or(u64::MAX);
     DROPPED.fetch_add(n, Ordering::Relaxed);
     if let Some(count) = LOG.note(e.raw_os_error().unwrap_or(0), n, now_ms) {

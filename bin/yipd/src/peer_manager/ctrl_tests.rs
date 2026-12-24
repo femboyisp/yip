@@ -1503,3 +1503,48 @@ fn a_configured_host_relay_keeps_its_state_when_the_controller_names_its_address
     // Not re-registered: its refresh timer was kept.
     assert!(!registered_at(&tick_out(&mut pm, 2_000)).contains(&mock_server()));
 }
+
+/// A peer gets its own `/128` for any one of four reasons (static, the
+/// controller's, the operator's, or no `fd00::/8` route), and not without one.
+#[test]
+fn each_reason_alone_gives_a_peer_its_own_128() {
+    let pk = [1u8; 32];
+    let mesh_v6 = Route::v6(
+        Ipv6Addr::new(0xfd00, 0, 0, 0, 0, 0, 0, 0),
+        crate::addr::MESH_PREFIX_LEN,
+    );
+    // (is_static, controller's, operator's, mesh prefix route)
+    let cases = [
+        ((true, false, false, true), true),
+        ((false, true, false, true), true),
+        ((false, false, true, true), true),
+        ((false, false, false, false), true),
+        ((false, false, false, true), false),
+    ];
+    for ((is_static, ctrl, operator, prefix), wanted) in cases {
+        let mut pm = test_peer_manager();
+        let i = pm.index_of_pubkey(&pk).unwrap();
+        pm.peers[i].is_static = is_static;
+        if ctrl {
+            pm.ctrl_peers.insert(pk);
+        }
+        if operator {
+            pm.operator_peers.insert(pk);
+        }
+        pm.mesh_prefix_route = prefix;
+        pm.sync_kernel_routes();
+        let own = Route::v6(pm.peers[i].addr, 128);
+        let mut want = std::collections::BTreeSet::new();
+        if prefix {
+            want.insert(mesh_v6);
+        }
+        if wanted {
+            want.insert(own);
+        }
+        assert_eq!(
+            *pm.ctrl_desired_routes(),
+            want,
+            "static {is_static}, controller {ctrl}, operator {operator}, prefix {prefix}"
+        );
+    }
+}
