@@ -18,6 +18,16 @@ if [ $# -ne 4 ]; then
 fi
 image=$1 version=$2 bin=$(realpath "$3") out=$4
 root=$(cd "$(dirname "$0")/../.." && pwd)
+# 24.10 packages are .ipk (opkg), later ones .apk: each spells a
+# pre-release (0.3.0-rc1) its own way (packaging/scripts/pkg-version.sh). File
+# names keep the release version as tagged.
+case "$image" in
+*-24.10.*) format=openwrt-ipk ;;
+*) format=openwrt-apk ;;
+esac
+pkgver=$(sh "$root/packaging/scripts/pkg-version.sh" "$format" "$version")
+# By digest (packaging/images.lock): the SDK builds the published packages.
+image=$(sh "$root/packaging/scripts/pinned-image.sh" "$image")
 
 for f in yipd yip-ca yip-rendezvous example.config; do
 	[ -e "$bin/$f" ] || { echo "missing $bin/$f" >&2; exit 1; }
@@ -30,8 +40,10 @@ work=$(mktemp -d)
 trap 'rm -r "$work"' EXIT
 chmod 0777 "$work"
 
-# The images default to an infra mirror that is not always reachable.
-docker run --rm \
+# The images default to an infra mirror that is not always reachable. No
+# TTY, stdin closed, own session: nothing in the container can reach the
+# caller's terminal.
+setsid -w docker run --rm \
 	-e UPSTREAM_URL="${OPENWRT_MIRROR:-https://downloads.openwrt.org}" \
 	-v "$root/packaging/openwrt/yip:/pkgsrc:ro" \
 	-v "$bin:/yipbin:ro" \
@@ -52,14 +64,14 @@ docker run --rm \
 		done
 		cp -r /pkgsrc /builder/package/yip
 		make defconfig >/dev/null
-		make package/yip/compile V=s YIP_VERSION="'"$version"'" YIP_BIN_DIR=/yipbin
+		make package/yip/compile V=s YIP_VERSION="'"$pkgver"'" YIP_BIN_DIR=/yipbin
 		# bin/packages/<package arch>/base/<file>: keep the arch for the name.
 		for f in $(find /builder/bin/packages -name "yip*" \( -name "*.ipk" -o -name "*.apk" \)); do
 			arch=$(basename "$(dirname "$(dirname "$f")")")
 			echo "$arch" > "/out/$(basename "$f").arch"
 			cp "$f" /out/
 		done
-	'
+	' </dev/null
 
 # Release names: openwrt-<package>_<version>_<arch>.<ipk|apk>. The 25.12 SDK
 # leaves the arch out of .apk names, and Alpine's .apk sits in the same release.

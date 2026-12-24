@@ -651,11 +651,14 @@ async fn yip_ca_handoff_verifies_cert_without_ctrl_holding_ca_key() {
         node_id: node_pk,
         node_sign_pubkey: node_sk.verifying_key().to_bytes(),
         node_ipv4: None,
+        issued_at_unix: now_unix() - 600,
         not_after_unix: now_unix() + 600,
         admin_signature: [0u8; 64],
     };
     bs_token.admin_signature = admin_sk.sign(&bs_token.signing_bytes()).to_bytes();
-    let bs_hex = hex_encode(serde_json::to_string(&bs_token).unwrap().as_bytes());
+    // As `yip-ca issue-token` prints it (`token=<hex>`), pasted whole into
+    // the ticket.
+    let bs_hex = format!("token={}", hex_encode(&bs_token.encode()));
 
     let (st, body) = http_json(
         ctrl_addr,
@@ -697,6 +700,19 @@ async fn yip_ca_handoff_verifies_cert_without_ctrl_holding_ca_key() {
         enrolled.ca_addr.as_deref(),
         Some(ca_addr.to_string().as_str())
     );
+
+    // The token yipd enrols with is the one the controller hands back,
+    // read exactly as yipd reads it (`ctrl_client::ticket_bootstrap_token`
+    // is this call), not the test's own copy.
+    let handed = BootstrapToken::from_hex(
+        enrolled
+            .bootstrap_token_hex
+            .as_deref()
+            .expect("the ticket's bootstrap token"),
+    )
+    .expect("yipd reads the controller's bootstrap token");
+    assert_eq!(handed, bs_token);
+    let bs_token = handed;
 
     // 5. Node obtains its FROST-signed Cert directly from yip-ca and uploads it to yip-ctrl.
     let cert = enroll_node_for_ca(
@@ -2313,4 +2329,69 @@ async fn shutdown_drains_in_flight_requests() {
         .await
         .expect("serve_http did not return after draining")
         .unwrap();
+}
+
+#[tokio::test]
+async fn admin_mesh_dns_put_get_roundtrip_and_validation() {
+    let (addr, shutdown) = start_ctrl(std::path::Path::new(":memory:")).await;
+    let bearer = format!("Bearer {ADMIN_TOKEN}");
+
+    // Create a mesh.
+    let (st, body) = http_json(
+        addr,
+        "POST",
+        "/v1/admin/meshes",
+        Some(&bearer),
+        r#"{"name":"dns-mesh","ipv4_cidr":"10.88.0.0/24"}"#,
+    )
+    .await;
+    assert_eq!(st, 201, "{body}");
+    let mesh: yip_proto::ctrl::CreateMeshResponse = serde_json::from_str(&body).unwrap();
+    let dns_path = format!("/v1/admin/meshes/{}/dns", mesh.mesh_id);
+
+    // Unauthenticated GET and PUT return 401.
+    let (st, _) = http_json(addr, "GET", &dns_path, None, "").await;
+    assert_eq!(st, 401);
+    let (st, _) = http_json(addr, "PUT", &dns_path, None, "{}").await;
+    assert_eq!(st, 401);
+
+    // Initial GET returns 200 with null / empty config.
+    let (st, body) = http_json(addr, "GET", &dns_path, Some(&bearer), "").await;
+    assert_eq!(st, 200, "{body}");
+
+    // Invalid upstream (loopback / systemd-resolved stub) returns 400.
+    let bad_body = serde_json::json!({
+        "mesh_name": "acme",
+        "split_dns": [{"domain": "corp.example", "upstreams": ["127.0.0.53"]}]
+    })
+    .to_string();
+    let (st, _) = http_json(addr, "PUT", &dns_path, Some(&bearer), &bad_body).await;
+    assert_eq!(st, 400);
+
+    // Valid PUT persists config and bumps revision (1, then 2 on update — kills Ok(0)/Ok(1)).
+    let good_body = serde_json::json!({
+        "mesh_name": "acme",
+        "split_dns": [{"domain": "CORP.EXAMPLE.", "upstreams": ["10.88.0.53"]}]
+    })
+    .to_string();
+    let (st, body) = http_json(addr, "PUT", &dns_path, Some(&bearer), &good_body).await;
+    assert_eq!(st, 200, "{body}");
+    let put_val: serde_json::Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(put_val["revision"].as_u64(), Some(1));
+
+    let (st, body) = http_json(addr, "PUT", &dns_path, Some(&bearer), &good_body).await;
+    assert_eq!(st, 200, "{body}");
+    let put_val2: serde_json::Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(put_val2["revision"].as_u64(), Some(2));
+
+    // Subsequent GET returns the normalized persisted CtrlDnsConfig.
+    let (st, body) = http_json(addr, "GET", &dns_path, Some(&bearer), "").await;
+    assert_eq!(st, 200, "{body}");
+    let got: yip_proto::ctrl::CtrlDnsConfig = serde_json::from_str(&body).unwrap();
+    assert_eq!(got.mesh_name.as_deref(), Some("acme"));
+    assert_eq!(got.split_dns.len(), 1);
+    assert_eq!(got.split_dns[0].domain, "corp.example");
+    assert_eq!(got.split_dns[0].upstreams, vec!["10.88.0.53:53".to_owned()]);
+
+    let _ = shutdown.send(true);
 }

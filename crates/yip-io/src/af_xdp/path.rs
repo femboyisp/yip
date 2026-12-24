@@ -1652,7 +1652,7 @@ impl XdpPath {
         for mut dg in tx.drain(..) {
             // The frames built here carry DF. A datagram to go with DF clear
             // (#538) goes on the kernel socket, which clears it for that send.
-            if dg.df_clear || crate::local_mtu::is_df_clear(dg.dst) {
+            if dg.df_clear {
                 fallback.push(dg);
                 continue;
             }
@@ -1897,12 +1897,12 @@ fn startup_retry(now: std::time::Instant) -> super::BusyRetry {
 }
 
 /// The deadline over all queues' binds at startup: past it, each remaining
-/// queue gets one try (with 64 queues the per-queue retries alone could
-/// take about a minute). It counts the time the binds themselves take, not
-/// only the retries: on a NIC that resets at every zero-copy bind, many
-/// queues can use it up without any being busy, and the
-/// remaining queues then get one try each, so a queue still busy then
-/// falls to copy mode (or fails) sooner.
+/// queue gets one zero-copy and one copy try, with no retries (with 64
+/// queues the per-queue retries alone could take about a minute). It counts
+/// the time the binds themselves take, not only the retries: on a NIC that
+/// resets at every zero-copy bind, many queues can use it up without any
+/// being busy, so a queue still busy after that falls to copy mode (or
+/// fails) sooner.
 const STARTUP_BIND_DEADLINE: std::time::Duration = std::time::Duration::from_secs(10);
 
 /// [`open_xdp_data_path`], retrying a busy queue's bind as `retry` allows
@@ -3102,17 +3102,14 @@ mod tests {
         r.path.send(&mut tx, fb.as_raw_fd(), &mut gso).unwrap();
         assert_eq!(got_n(&sink, 1), vec![100]);
         assert!(r.tx(0).is_empty());
-        // To a destination held DF-clear: the same.
+        // Unflagged, to a destination held DF-clear: the TX ring. Sessions
+        // flag their datagrams; the send path looks nothing up.
         crate::local_mtu::hold_df_clear(s);
         let sent = r.send(&[(s, fill(101, 2))], fb.as_raw_fd());
         crate::local_mtu::release_df_clear(s);
         sent.unwrap();
-        assert_eq!(got_n(&sink, 1), vec![101]);
-        assert!(r.tx(0).is_empty());
-        // Neither: the TX ring.
-        r.send(&[(s, fill(102, 3))], fb.as_raw_fd()).unwrap();
         assert_eq!(r.tx(0).len(), 1);
-        assert_eq!(ld(&r.path.counters().tx_kernel), 2);
+        assert_eq!(ld(&r.path.counters().tx_kernel), 1);
     }
 
     #[test]
