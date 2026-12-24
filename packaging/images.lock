@@ -1,0 +1,30 @@
+# Container images the release workflow and packaging scripts run, pinned by
+# digest: "<name:tag> <sha256:digest>". The digest is that of the multi-arch
+# index (or the single manifest), from `docker buildx imagetools inspect`.
+# packaging/scripts/pinned-image.sh turns a name:tag into name:tag@digest and
+# refuses one that is not listed, so a new image cannot slip in unpinned.
+# Bump deliberately: re-inspect and update the digest in the same commit.
+# (The OCI base in packaging/oci/Dockerfile, the binfmt and BuildKit images in
+# release.yml and the install.sh root-case images are pinned in place.)
+debian:stable-slim sha256:09afc6087a444deec19abd798c3329eb75ced50e45e37455e4fe638ef4bc84db
+ubuntu:24.04 sha256:541f4bc68ba6724c7bbf055e3f8e9fd1be134f690a5521a22e7904249ed82f09
+fedora:latest sha256:a7d72ba2745b100a3351087472e5ee7b2450af7cf331e7673007e3817612839c
+alpine:latest sha256:deacde40308b959536d03736c06b3d40e090189155a25fe244ec5c606cf9dc2e
+archlinux:latest sha256:ff915a70e9b20e35d4bd0b596df4d5955ad252c3df03b9fcc8f71890ea5ae334
+ghcr.io/void-linux/void-glibc-full:latest sha256:7e81d4d41eb8c5e98faf52cc600f4ccebb51681562898809d8ced34ec572fd5d
+openwrt/sdk:x86-64-24.10.5 sha256:df46cd5d68013d737a1cf45725108dc9f33e28ae6d3de48ad05ef8b81b7cbf35
+openwrt/sdk:armsr-armv8-24.10.5 sha256:3d09b35916e91af9d7d76e2994ad829d3ec625b2e8abe76257b09db558ae8bbf
+openwrt/sdk:mediatek-filogic-24.10.5 sha256:2828a631611dc72530d87d1b3acb7a230e67f8d32a317b577fc936635b8dc0a6
+openwrt/sdk:bcm27xx-bcm2711-24.10.5 sha256:4b8112df2521352128b145de8f2d16e207f35bd2383b3d8c06360a4fbf3b7254
+openwrt/sdk:ipq40xx-generic-24.10.5 sha256:a0b69a5f5cf2b67ecd02b16b70efcc1c01fc1f1dfc06408ebb3cdbd4d5ee1a17
+openwrt/sdk:mvebu-cortexa9-24.10.5 sha256:239d55ad9237b7086898c09386e2db110cf2b258ed027d20032096ee72e72bf3
+openwrt/rootfs:x86-64-24.10.5 sha256:46c12e45e9071aa5afb23ee0a1cda75e6a34f49eb0cf4f6fd171c6be2ce0162f
+openwrt/sdk:x86-64-25.12.0 sha256:0061d8c6bb7559a79931074ffb50fb0d71add1d26840d314397b50ebbc3bf7be
+openwrt/sdk:armsr-armv8-25.12.0 sha256:b403cdf37e30655eedf3fe1c380cfe23e946d4d6cc1b5e62f36721347e666632
+openwrt/sdk:mediatek-filogic-25.12.0 sha256:29bec37ac2a85c2d52ab52e30ffb5499c139ec63be4e0bbd23ea6972ac473331
+openwrt/sdk:bcm27xx-bcm2711-25.12.0 sha256:ba3b812f2f1fa5110219825599fd0f745f51b2da557f8f7eea41b1d78f9d7810
+openwrt/sdk:ipq40xx-generic-25.12.0 sha256:a139331ac0ade131abe4a6b7988d429b027c1f52cc8c325dea08e078953aac77
+openwrt/sdk:mvebu-cortexa9-25.12.0 sha256:1fb2503faac63c67e085524de7e952d7c729cb591a40068ae42c10ef16832838
+openwrt/rootfs:x86-64-25.12.0 sha256:1a7f3e9c66e6b77d4014b7e37ffbee7edf114275dc6f1811314a572e11a8e636
+# Pushes, retags and inspects the release images in the publishing job.
+quay.io/skopeo/stable:v1.25.1 sha256:c1a3090a906c76e4e5b3401765a30b1e10a0c7785a14464c539a8b887b7d5936

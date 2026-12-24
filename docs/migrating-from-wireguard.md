@@ -31,9 +31,9 @@ The following table maps standard WireGuard configuration directives directly to
 | `[Peer]` | `[peer]` | Peer definition block |
 | `PublicKey = <32-byte-base64>` | `public_key = <64-character-hex>` | Remote peer public identity (in hex) |
 | `Endpoint = 198.51.100.2:51820` | `endpoint = 198.51.100.2:443` | Remote peer UDP endpoint |
-| `AllowedIPs = 0.0.0.0/0, ::/0` | *(no equivalent)* | `yipd` has no exit-node / full-tunnel mode (#298) |
+| `AllowedIPs = 0.0.0.0/0, ::/0` | *Not supported yet* | A full tunnel is not installed: that traffic leaves by the host's own route ([details](02-configuration.md#full-tunnels-are-not-supported-yet)) |
 | `AllowedIPs = 10.0.0.2/32` | `allowed_ips = 10.0.0.2/32` (or cert `node_ipv4`) | Per-peer IPv4 routing + strict ingress RPF |
-| `AllowedIPs = 192.168.1.0/24` | `allowed_ips = 192.168.1.0/24` in `[peer]` | There is no `route_mode` key; `yipd` silently ignores unknown keys |
+| `AllowedIPs = 192.168.1.0/24` | `allowed_ips = 192.168.1.0/24` in `[peer]` | Subnet routing. There is no `route_mode` key; `yipd` silently ignores unknown keys |
 | `PersistentKeepalive = 25` | Handled automatically | `yip` sends adaptive heartbeats dynamically |
 | *(None / Classical only)* | `kem = mlkem768` | NIST FIPS 203 hybrid post-quantum KEM (`mlkem768`, `mlkem1024`, `mlkem512`) |
 
@@ -101,7 +101,9 @@ endpoint      = 203.0.113.2:443
 
 ### Example 2: Client to Internet Gateway (Exit Node): not supported
 
-`yipd` has no exit-node (full-tunnel default gateway) mode yet (#298). `route_mode` is not a `yipd` config key, and `yipd` silently ignores unknown keys, so `route_mode = "ExitNode"` does nothing. A WireGuard `AllowedIPs = 0.0.0.0/0, ::/0` client has no direct `yip` equivalent.
+**Not supported in v0.3.0.** `AllowedIPs = 0.0.0.0/0, ::/0` with `wg-quick` sends all of the client's traffic through the gateway. yipd does not do that yet (#573): it withholds these routes and warns. If you write `allowed_ips = 0.0.0.0/0, ::/0`, the tunnel to the peer comes up, but the default routes are not installed: **internet traffic keeps leaving by the client's own route, outside the tunnel**, and `yipctl status` says so. The same goes for two `/1` halves and for lists like "everything except one host". `route_mode` is not a `yipd` config key, and `yipd` silently ignores unknown keys, so `route_mode = "ExitNode"` does nothing.
+
+Keep WireGuard for this use until yip supports it. If an older yip version did this for you, see [what may stop working when you upgrade](02-configuration.md#full-tunnels-are-not-supported-yet).
 
 ---
 

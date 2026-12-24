@@ -915,14 +915,26 @@ fn recv_all_udp(
     now: Instant,
     out: &mut Vec<OutPacket>,
 ) -> io::Result<()> {
+    drain_udp_with(
+        |buf| sock.recv_from(buf),
+        |from, bytes| qe.handle_datagram(now, from, bytes, out),
+    )
+}
+
+/// [`recv_all_udp`]'s loop: `recv` until it would block, handing each
+/// datagram to `handle`.
+fn drain_udp_with(
+    mut recv: impl FnMut(&mut [u8]) -> io::Result<(usize, SocketAddr)>,
+    mut handle: impl FnMut(SocketAddr, BytesMut),
+) -> io::Result<()> {
     let mut buf = [0u8; MAX_WIRE_DATAGRAM];
     let mut errors = yip_io::send_error::RecvErrors::new();
     // Bounded, like `drain_tun`, so that neither source starves the other.
     for _ in 0..yip_io::poll::MAX_UDP_BATCHES_PER_WAKE * yip_io::MAX_DATAGRAM_BATCH {
-        match sock.recv_from(&mut buf) {
+        match recv(&mut buf) {
             Ok((n, from)) => {
                 errors.received();
-                qe.handle_datagram(now, from, BytesMut::from(&buf[..n]), out);
+                handle(from, BytesMut::from(&buf[..n]));
             }
             Err(e) if e.kind() == io::ErrorKind::WouldBlock => return Ok(()),
             // Interrupted, or another error that leaves the socket usable.
@@ -968,6 +980,78 @@ fn drain_tun(
 mod tests {
     use super::*;
     use std::time::Duration;
+
+    /// An empty socket ends the drain at the first receive: it does not
+    /// spin to the bound on would-block.
+    #[test]
+    fn drain_udp_stops_at_the_first_would_block() {
+        let mut calls = 0;
+        let mut handled = 0;
+        let r = drain_udp_with(
+            |_| {
+                calls += 1;
+                Err(io::Error::from_raw_os_error(libc::EAGAIN))
+            },
+            |_, _| handled += 1,
+        );
+        assert!(r.is_ok());
+        assert_eq!((calls, handled), (1, 0));
+    }
+
+    /// A socket that never runs dry is read at most
+    /// `MAX_UDP_BATCHES_PER_WAKE * MAX_DATAGRAM_BATCH` times per wake, so the
+    /// TUN side still gets its turn.
+    #[test]
+    fn drain_udp_stops_after_its_bound() {
+        use yip_io::{poll::MAX_UDP_BATCHES_PER_WAKE as B, MAX_DATAGRAM_BATCH as D};
+        // Else a bound of `B + D` would pass too.
+        assert_ne!(B * D, B + D);
+        let from: SocketAddr = "192.0.2.1:443".parse().unwrap();
+        let mut calls = 0;
+        let mut handled = 0;
+        let r = drain_udp_with(
+            |_| {
+                calls += 1;
+                Ok((1, from))
+            },
+            |_, _| handled += 1,
+        );
+        assert!(r.is_ok());
+        assert_eq!((calls, handled), (B * D, B * D));
+    }
+
+    /// An interrupted receive is retried, each datagram handed on, and an
+    /// error that leaves the socket unusable ends the drain with it.
+    #[test]
+    fn drain_udp_retries_soft_errors_and_returns_hard_ones() {
+        let from: SocketAddr = "192.0.2.1:443".parse().unwrap();
+        let mut script = vec![
+            Err(io::Error::from_raw_os_error(libc::EINTR)),
+            Ok(3),
+            Err(io::Error::from_raw_os_error(libc::EAGAIN)),
+        ]
+        .into_iter();
+        let mut calls = 0;
+        let mut got = Vec::new();
+        let r = drain_udp_with(
+            |buf| {
+                calls += 1;
+                let n = script.next().unwrap()?;
+                buf[..n].copy_from_slice(b"abc");
+                Ok((n, from))
+            },
+            |src, b| got.push((src, b.to_vec())),
+        );
+        assert!(r.is_ok());
+        assert_eq!(calls, 3);
+        assert_eq!(got, vec![(from, b"abc".to_vec())]);
+
+        let r = drain_udp_with(
+            |_| Err(io::Error::from_raw_os_error(libc::EBADF)),
+            |_, _| panic!("nothing to hand on"),
+        );
+        assert_eq!(r.unwrap_err().raw_os_error(), Some(libc::EBADF));
+    }
 
     /// An in-process client+server pair driven synchronously (no real sockets,
     /// no netns): packets are shuttled by destination address, `now` advances

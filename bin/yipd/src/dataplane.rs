@@ -1534,10 +1534,7 @@ impl DataPlane {
         }
         if step > self.session.recv_step() {
             self.session.advance_recv_to(step);
-            let mut key = *self.session.recv_key();
-            let cipher = ChaCha20Poly1305Cipher::new(key);
-            key.zeroize();
-            self.recv_cipher = Arc::new(cipher);
+            self.refresh_recv_cipher();
             // See [`FallbackCipher`]: it goes once the receive step moves.
             self.fallback_cipher = None;
         }
@@ -1549,6 +1546,15 @@ impl DataPlane {
             self.ctrl_codec.drop_previous_recv();
             self.prev_send_cipher = None;
         }
+    }
+
+    /// Rebuild the pipeline workers' receive cipher from the session's
+    /// current receive key.
+    fn refresh_recv_cipher(&mut self) {
+        let mut key = *self.session.recv_key();
+        let cipher = ChaCha20Poly1305Cipher::new(key);
+        key.zeroize();
+        self.recv_cipher = Arc::new(cipher);
     }
 
     /// The wire counter of `counter`, sent earlier from this shard: with the
@@ -1604,7 +1610,13 @@ impl DataPlane {
             self.caps_learned_at = Some(counter);
         }
         let to = step.min(self.ratchet_step(now_ms));
+        // A no-op unless `to` is ahead of the receive step.
         self.session.advance_recv_to(to);
+        // The pipeline workers open with `recv_cipher`: `step_keys` below
+        // finds the step already moved and would not refresh it. Rebuilt
+        // even when the step did not move: this runs once per lesson (it
+        // drops the fallback key that makes a packet open stepped).
+        self.refresh_recv_cipher();
         self.ctrl_codec.advance_recv_to(to);
         // No fallback from here on: its key goes.
         self.fallback_cipher = None;
@@ -5996,6 +6008,32 @@ mod tests {
                 "control: {control}"
             );
         }
+    }
+
+    /// Learning from a stepped packet moves the receive step: the pipeline
+    /// workers' key must move with it, or every packet they get fails to
+    /// open and takes the slow path until the next boundary.
+    #[test]
+    fn learning_from_a_stepped_packet_moves_the_workers_key_too() {
+        const CREATED: u64 = 1_000;
+        let (mut a, mut b) = ratcheting_pair(CREATED);
+        a.caps = PeerCapabilities::default();
+        let boundary = CREATED + ratchet_interval(&a);
+        let _ = a.tick(boundary);
+        let _ = b.tick(boundary);
+        let t = boundary + 1;
+        assert!(delivers(&mut a, &data_from(&mut b, t), t), "opens");
+        assert_eq!(a.session.recv_step(), 1);
+        let (_, cipher, phase) = a.inbound_worker_keys();
+        assert!(phase, "step 1's phase");
+        let mut buf = b"worker".to_vec();
+        buf.resize(buf.len() + 16, 0);
+        let ct_len = b.send_cipher.seal_in_place(77, &mut buf, 6).unwrap();
+        assert_eq!(
+            cipher.open_in_place(77, &mut buf, ct_len).ok(),
+            Some(6),
+            "the workers' key is step 1's"
+        );
     }
 
     /// With one shard there is no one to tell: learning from a stepped

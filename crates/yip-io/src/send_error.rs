@@ -41,7 +41,8 @@ pub(crate) fn is_unreachable(errno: i32) -> bool {
 }
 
 /// Receives refused in a row (`EACCES`, `EPERM`) after which the refusal counts
-/// as permanent.
+/// as permanent. The limit of 100 assumes unconnected sockets without
+/// `IP_RECVERR`.
 const MAX_DENIED_RECVS: u32 = 100;
 
 /// Tells receive errors that leave the socket usable from those that end the
@@ -62,7 +63,7 @@ impl RecvErrors {
     /// next call) or an interrupted call. A list of its own rather than the
     /// opposite of [`is_fatal_send`]: a receive that fails every time
     /// (`EINVAL`) must end the loop, not spin it, and so must one that is
-    /// refused [`MAX_DENIED_RECVS`] times in a row.
+    /// refused `MAX_DENIED_RECVS` (100) times in a row.
     pub fn soft(&mut self, e: &io::Error) -> bool {
         let errno = e.raw_os_error().unwrap_or(0);
         if matches!(errno, libc::EACCES | libc::EPERM) {
@@ -167,7 +168,7 @@ impl LogLimiter {
         self.next_ms[slot]
             .compare_exchange(
                 next,
-                now_ms + LOG_INTERVAL_MS,
+                now_ms.saturating_add(LOG_INTERVAL_MS),
                 Ordering::Relaxed,
                 Ordering::Relaxed,
             )
@@ -195,8 +196,8 @@ pub fn note_dropped(e: &io::Error, n: usize) {
     if reason != DropReason::Refused {
         return;
     }
-    let now_ms = u64::try_from(START.get_or_init(Instant::now).elapsed().as_millis())
-        .unwrap_or(u64::MAX / 2);
+    let now_ms =
+        u64::try_from(START.get_or_init(Instant::now).elapsed().as_millis()).unwrap_or(u64::MAX);
     let n = u64::try_from(n).unwrap_or(u64::MAX);
     if let Some(count) = LOG.note(e.raw_os_error().unwrap_or(0), n, now_ms) {
         eprintln!("udp: {count} datagram(s) not sent and dropped: {e} (logged at most every 10 s)");

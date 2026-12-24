@@ -2098,8 +2098,9 @@ mod tests {
         assert!(last >= 5_000 + 40, "last datagram stamped {last}");
     }
 
-    /// Records every time it is handed, and ends `run_poll` at its first tick
-    /// by queuing a datagram the IPv4 socket cannot send.
+    /// Records every time it is handed, and ends `run_poll` at its first tick:
+    /// it replaces the UDP socket with one that cannot send
+    /// (`send_error::make_sends_fail`), then queues a datagram.
     struct OneWakeup(SlowStamps, RawFd);
 
     impl Dispatch for OneWakeup {

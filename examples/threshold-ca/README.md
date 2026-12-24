@@ -171,8 +171,16 @@ cannot live in `environment.etc`.
 
 `--client-key` is the node's certificate signing key (`ca_private=` from the
 node's own `yip-ca genkey`). The certificate carries exactly the token's
-address. Renewal needs no token: `yipd` (or `yip-ca enroll --renew
-/etc/yip/node.cert`) presents the current, still-valid certificate, and the CA
+address, leased at the time the token was issued: to move an address to
+another node, issue that node a new token; the old holder enrolling again
+with its old token does not take it back. `issue-token` prints that time
+(`issued_at=`), read from the clock of the machine that issues the token, so
+"the later token wins" holds only while that clock is right; the CA also
+refuses a token issued more than about four minutes ahead of its own clock.
+Two tokens for one address issued in the same second tie, and the address
+then has no owner until one certificate expires or is replaced, so issue the
+new one at least a second after the old. Renewal needs no token: `yipd` (or
+`yip-ca enroll --renew /etc/yip/node.cert`) presents the current, still-valid certificate, and the CA
 issues one with the same keys, address and routes (for at most the CA's
 `--max-ttl`). Only certificates the online CA issued renew online, and it
 never grants advertised routes: a certificate with routes comes from
@@ -269,3 +277,9 @@ Two things wait until step 2 is done:
 - **Nodes still on 0.2.x.** A 0.3.0 CA refuses their renewals (they send no
   real credential). Such a node logs the refusal and, once its certificate
   expires, needs a bootstrap token.
+
+**Tokens from a pre-release build.** A bootstrap token records when it was
+issued, which becomes the lease time of the node's address. A token made by
+an earlier development build of `yip-ca issue-token` (from `main` before
+0.3.0; no released version issued tokens) lacks it and is refused: issue a
+new one. Certificates already issued, and their renewals, are unaffected.
