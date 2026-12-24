@@ -290,7 +290,7 @@ flowchart TD
 ```
 
 ### 3. Kernel-Bypass Performance
-- **AF_XDP (XSK), opt-in and experimental (#531)**: `driver=xdp` carries tunnel datagrams through AF_XDP rings, one socket per RX queue, with an XDP program that takes only datagrams for the listen address and port. In copy mode it is slower than the kernel socket; see [docs/02-configuration.md](docs/02-configuration.md#af_xdp-data-path-driverxdp).
+- **AF_XDP (XSK), opt-in and experimental (#531)**: `driver=xdp` carries tunnel datagrams through AF_XDP rings, one socket per RX queue, with an XDP program that takes only datagrams for the listen address and port. In copy mode it is expected to be slower than the kernel socket; see [docs/02-configuration.md](docs/02-configuration.md#af_xdp-data-path-driverxdp).
 - **Asynchronous `io_uring`**: An `io_uring` driver (single shard; single-shot `recvmsg` receives, not multishot) as an alternative to the default `epoll` loop.
 - **Multi-Queue TUN Sharding & Outbound Crypto Pool**: `IFF_MULTI_QUEUE` worker isolation maps packet flows to dedicated CPU cores. An opt-in outbound crypto pool (`crypto_workers=N`, default 0, forced to 0 with more than one shard) spreads ChaCha20-Poly1305 sealing of one peer's traffic over worker threads in order; received packets are opened inline.
 - **Vectorized Socket I/O**: Batched `recvmmsg` and `sendmmsg` (tunable 32/64/128-packet bursts) with `UDP_SEGMENT` Generic Segmentation Offload (GSO) optimize standard POSIX network paths.
@@ -334,7 +334,7 @@ Every figure here comes from raw output committed under [`crates/yip-bench`](cra
 
 ### Data Plane Drivers: You Do Not Need AF_XDP
 
-`yip` does not need `AF_XDP`, root eBPF or special NIC drivers. The default driver uses standard Linux sockets (`epoll` with GSO/GRO). `AF_XDP` is an optional, experimental data path (`driver=xdp`, #537), and in copy mode it is slower than the kernel socket:
+`yip` does not need `AF_XDP`, root eBPF or special NIC drivers. The default driver uses standard Linux sockets (`epoll` with GSO/GRO). `AF_XDP` is an optional, experimental data path (`driver=xdp`, #537), and in copy mode it is expected to be slower than the kernel socket:
 
 | Driver | Technology | Kernel / Platform Support | Privileges Required |
 | :--- | :--- | :--- | :--- |

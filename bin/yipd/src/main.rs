@@ -4213,9 +4213,10 @@ mod tests {
              \x1b[1mTraffic Counters:\x1b[0m\n\
              \x20 RX:                      5 pkts (7 B)\n\
              \x20 TX:                      6 pkts (8 B)\n\
-             \x20 RX Rejected:             0 malformed, 0 not for this host (dropped)\n\
-             \x20 TX via Kernel Socket:    0 (ring full 0, frame build failed 0)\n\
-             \x20 TX Send Errors:          0\n"),
+             \x20 RX Rejected:             0 malformed, 0 not for this host, 0 martian source, 0 bad UDP checksum (dropped)\n\
+             \x20 TX via Kernel Socket:    0 (ring full 0, frame build failed 0, ring stalled 0)\n\
+             \x20 TX Send Errors:          0 (dropped datagrams: yip_udp_send_dropped_total in yipctl metrics)\n\
+             \x20 Multi-buffer Frames:     rx 0 tx 0\n"),
             err: "",
         },
         QueryCase {
@@ -4229,14 +4230,14 @@ mod tests {
              \x20 Configured Mode:         auto\n\
              \x20 Bound Mode:              generic\n\
              \x20 Attached BPF Mode:       skb\n\
-             \x20 Zero-Copy:               \x1b[33munsupported (using skb copy or fallback)\x1b[0m\n\
+             \x20 Zero-Copy:               \x1b[33mnot in use (copy mode or fallback)\x1b[0m\n\
              \x20 Queues:                  1 (offloaded queues: none)\n\
              \n\
              \x1b[1mUMEM Shared Memory Pool:\x1b[0m\n\
              \x20 Slabs:                   0\n\
              \x20 Chunk Size:              0 B\n\
              \x20 Total Chunks:            0\n\
-             \x20 Free Chunks:             0 (0.0% available)\n\
+             \x20 Free Chunks:             unknown\n\
              \n\
              \x1b[1mRing Drop Counters:\x1b[0m\n\
              \x20 Fill Ring Drops:         0\n\
@@ -4249,9 +4250,10 @@ mod tests {
              \x1b[1mTraffic Counters:\x1b[0m\n\
              \x20 RX:                      0 pkts (0 B)\n\
              \x20 TX:                      0 pkts (0 B)\n\
-             \x20 RX Rejected:             0 malformed, 0 not for this host (dropped)\n\
-             \x20 TX via Kernel Socket:    0 (ring full 0, frame build failed 0)\n\
-             \x20 TX Send Errors:          0\n"),
+             \x20 RX Rejected:             0 malformed, 0 not for this host, 0 martian source, 0 bad UDP checksum (dropped)\n\
+             \x20 TX via Kernel Socket:    0 (ring full 0, frame build failed 0, ring stalled 0)\n\
+             \x20 TX Send Errors:          0 (dropped datagrams: yip_udp_send_dropped_total in yipctl metrics)\n\
+             \x20 Multi-buffer Frames:     rx 0 tx 0\n"),
             err: "",
         },
         QueryCase {
@@ -4781,7 +4783,7 @@ mod tests {
                 r#"{"ok":true,"interface":"eth0","mode":"native","bound_mode":"native","attached_mode":"drv","zero_copy_supported":true,"prog_id":42,"queues_count":4,"hardware_offload_queues":[0,2],"umem_slabs":2,"umem_chunk_size":2048,"umem_total_chunks":400,"umem_free_chunks":300,"fill_ring_drops":1,"rx_ring_drops":2,"tx_ring_drops":3,"completion_ring_drops":4,"rx_packets":5,"tx_packets":6,"rx_bytes":7,"tx_bytes":8}"#
             }
             ("bare", "get_xdp_status") => {
-                r#"{"ok":true,"interface":null,"mode":"auto","bound_mode":"generic","attached_mode":"skb","zero_copy_supported":false,"prog_id":null,"queues_count":1,"hardware_offload_queues":[],"umem_slabs":0,"umem_chunk_size":0,"umem_total_chunks":0,"umem_free_chunks":0,"fill_ring_drops":0,"rx_ring_drops":0,"tx_ring_drops":0,"completion_ring_drops":0,"rx_packets":0,"tx_packets":0,"rx_bytes":0,"tx_bytes":0}"#
+                r#"{"ok":true,"interface":null,"mode":"auto","bound_mode":"generic","attached_mode":"skb","zero_copy_supported":false,"prog_id":null,"queues_count":1,"hardware_offload_queues":[],"umem_slabs":0,"umem_chunk_size":0,"umem_total_chunks":0,"umem_free_chunks":null,"fill_ring_drops":0,"rx_ring_drops":0,"tx_ring_drops":0,"completion_ring_drops":0,"rx_packets":0,"tx_packets":0,"rx_bytes":0,"tx_bytes":0}"#
             }
             ("full", "get_config") => {
                 r#"{"ok":true,"config":{"device":"yip0","listen":"0.0.0.0:51820","public_key":"abcd","rendezvous":"rdv.example:443","network_id":"net-1","peers":[{"public_key":"k1","endpoint":"192.0.2.1:51820","alias":"pal","transport":"tls"},{"public_key":"k2"}],"fec":{"preset":"hostile","redundancy_pct":30,"data_shards":10,"parity_shards":4},"daita":{"preset":"max","buckets":[256,512],"cover_burst_max":3,"jitter_max_ms":2},"split_tunnel":{"enabled":true,"mode":"exclude","cidrs":[],"domains":[],"apps":[]}}}"#

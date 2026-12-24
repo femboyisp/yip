@@ -207,3 +207,160 @@ fn veth_round_trip_through_the_rings() {
     assert_eq!(k.tx_invalid_descs, 0);
     drop(dp);
 }
+
+const JUMBO_NS: &str = "x542ring";
+
+struct JumboNs;
+impl Drop for JumboNs {
+    fn drop(&mut self) {
+        let _ = Command::new("ip").args(["netns", "del", JUMBO_NS]).status();
+    }
+}
+
+/// Multi-buffer (#542) on a veth pair at MTU 9000 with 2048-byte chunks, in
+/// generic and then native mode:
+/// - native XDP attaches at that MTU (the program is frags-aware; without
+///   that the kernel refuses with `ERANGE`), and the sockets bind with
+///   `XDP_USE_SG`;
+/// - a datagram longer than one chunk's receive space arrives over chained
+///   RX descriptors and is delivered whole;
+/// - a frame longer than a TX chunk goes out over two descriptors and
+///   reaches the peer intact, as do frames that fit one.
+#[test]
+#[ignore = "needs root: creates network namespaces and attaches XDP"]
+fn jumbo_veth_carries_chained_frames_both_ways() {
+    // SAFETY: geteuid has no preconditions.
+    if unsafe { libc::geteuid() } != 0 {
+        eprintln!("skipping: needs root");
+        return;
+    }
+    // SAFETY: as in `veth_round_trip_through_the_rings`: only this thread
+    // moves into a new network namespace.
+    let rc = unsafe { libc::unshare(libc::CLONE_NEWNET) };
+    assert_eq!(rc, 0, "unshare: {}", std::io::Error::last_os_error());
+    let _ = Command::new("ip")
+        .args(["netns", "del", JUMBO_NS])
+        .stderr(std::process::Stdio::null())
+        .status();
+    ip(&["netns", "add", JUMBO_NS]);
+    let _guard = JumboNs;
+    ip(&["link", "set", "lo", "up"]);
+    ip(&["-n", JUMBO_NS, "link", "set", "lo", "up"]);
+    let listen: SocketAddr = "10.99.42.1:6542".parse().unwrap();
+    let peer_addr: SocketAddr = "10.99.42.2:7542".parse().unwrap();
+    let cfg = XskQueueConfig {
+        ring_size: 64,
+        chunk_size: 2048,
+    };
+    // 1792 bytes fit one RX chunk after the kernel's 256 of headroom; this
+    // frame (1950 + 42) does not.
+    let big_rx: Vec<u8> = (0..1950u32).map(|i| (i % 251) as u8).collect();
+    // A frame longer than a 2048-byte TX chunk (2030 + 42), and one that
+    // fits exactly (2006 + 42).
+    let big_tx: Vec<u8> = (0..2030u32).map(|i| (i % 241) as u8).collect();
+    let fits_tx: Vec<u8> = (0..2006u32).map(|i| (i % 239) as u8).collect();
+
+    for (mode, flags) in [
+        ("generic", yip_io::bpf::XDP_FLAGS_SKB_MODE),
+        ("native", yip_io::bpf::XDP_FLAGS_DRV_MODE),
+    ] {
+        // A fresh pair per mode: the previous sockets' queue is released
+        // only once the kernel frees their XSK map, after they are dropped.
+        ip(&[
+            "link", "add", "ja", "mtu", "9000", "type", "veth", "peer", "name", "jb", "mtu",
+            "9000", "netns", JUMBO_NS,
+        ]);
+        ip(&["addr", "add", "10.99.42.1/24", "dev", "ja"]);
+        ip(&["link", "set", "ja", "up"]);
+        ip(&["-n", JUMBO_NS, "addr", "add", "10.99.42.2/24", "dev", "jb"]);
+        ip(&["-n", JUMBO_NS, "link", "set", "jb", "up"]);
+        let kernel = UdpSocket::bind(listen).unwrap();
+        kernel.set_nonblocking(true).unwrap();
+        let peer = socket_in_ns(JUMBO_NS, "10.99.42.2:7542");
+        peer.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        let mut dp = open_xdp_data_path(
+            "ja",
+            1,
+            Some(mode),
+            flags,
+            "0.0.0.0:6542".parse().unwrap(),
+            false,
+            cfg,
+        )
+        .unwrap_or_else(|e| panic!("{mode}: AF_XDP data path on a 9000-byte veth: {e}"));
+        assert!(dp.multi_buffer, "{mode}: bound with XDP_USE_SG");
+        // The frags-aware program in native mode, where this MTU needs it;
+        // the single-buffer one in generic mode, which attaches at any MTU.
+        assert_eq!(dp.filter.frags(), mode == "native", "{mode}: program");
+        assert_eq!(dp.filter.attached_flags(), flags, "{mode}: attach mode");
+        let path = &mut dp.paths[0];
+        let c = std::sync::Arc::clone(path.counters());
+
+        // RX over a chain.
+        peer.send_to(&big_rx, listen).unwrap();
+        let mut bufs = vec![[0u8; MAX_WIRE_DATAGRAM]; 8];
+        let mut out = vec![ReceivedDatagram::empty(); 8];
+        let deadline = Instant::now() + Duration::from_secs(3);
+        let mut n = 0;
+        while n == 0 && Instant::now() < deadline {
+            n = path.recv_into(&mut bufs, &mut out);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(n, 1, "{mode}: the large datagram arrived on the ring");
+        assert_eq!(out[0].src, peer_addr);
+        assert!(bufs[0][..out[0].len] == big_rx[..], "{mode}: reassembled");
+        assert_eq!(c.rx_multi_buffer.load(Ordering::Relaxed), 1, "{mode}");
+        assert_eq!(c.rx_malformed.load(Ordering::Relaxed), 0, "{mode}");
+
+        // TX: until the next hop resolves, the kernel socket sends; then the
+        // ring, split over two descriptors for the longer frame.
+        let mut gso = GsoScratch::new();
+        let dg = |bytes: &[u8]| EgressDatagram {
+            fate: 0,
+            dst: peer_addr,
+            bytes: bytes.to_vec(),
+            df_clear: false,
+        };
+        let mut pbuf = vec![0u8; 9000];
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut via_ring = false;
+        while Instant::now() < deadline {
+            let before = c.tx_packets.load(Ordering::Relaxed);
+            let mut tx = vec![dg(&big_tx), dg(&fits_tx)];
+            path.send(&mut tx, kernel.as_raw_fd(), &mut gso).unwrap();
+            // Either may arrive first: they can leave by different paths.
+            let mut got: Vec<Vec<u8>> = (0..2)
+                .map(|_| {
+                    let (len, from) = peer.recv_from(&mut pbuf).expect("datagram at the peer");
+                    assert_eq!(from, listen);
+                    pbuf[..len].to_vec()
+                })
+                .collect();
+            got.sort_by_key(Vec::len);
+            assert!(
+                got[0] == fits_tx && got[1] == big_tx,
+                "{mode}: both datagrams intact (lengths {} and {})",
+                got[0].len(),
+                got[1].len()
+            );
+            path.service();
+            if c.tx_packets.load(Ordering::Relaxed) >= before + 2 {
+                via_ring = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(200));
+        }
+        assert!(via_ring, "{mode}: both frames went out through the TX ring");
+        assert!(
+            c.tx_multi_buffer.load(Ordering::Relaxed) >= 1,
+            "{mode}: the long frame was split"
+        );
+        path.publish_kernel_stats();
+        let k = c.kernel_totals();
+        assert_eq!(k.rx_invalid_descs, 0, "{mode}");
+        assert_eq!(k.tx_invalid_descs, 0, "{mode}");
+        assert_eq!(k.rx_dropped, 0, "{mode}");
+        drop(dp);
+        ip(&["link", "del", "ja"]);
+    }
+}

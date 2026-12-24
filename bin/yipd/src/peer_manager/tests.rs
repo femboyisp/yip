@@ -3865,23 +3865,12 @@ fn test_peer_manager_xdp_status_and_mode() {
         other => panic!("expected XdpStatus, got: {other:?}"),
     }
 
-    // Set XDP mode to native
-    let set_res = pm.set_xdp_mode("native").expect("set mode ok");
-    assert!(set_res.contains("native"));
-
-    // Verify status updated
-    let resp_after = pm.xdp_status();
-    match resp_after {
-        crate::control::ControlResponse::XdpStatus {
-            mode,
-            attached_mode,
-            ..
-        } => {
-            assert_eq!(mode, "native");
-            assert_eq!(attached_mode, "native");
-        }
-        other => panic!("expected XdpStatus, got: {other:?}"),
-    }
+    // Without a runtime switch (no sharded driver=xdp), a change is refused
+    // and nothing in the status moves (#560, #564).
+    let before = pm.xdp_state.clone();
+    let err = pm.set_xdp_mode("native").unwrap_err();
+    assert!(err.contains("driver=xdp is not in use"), "{err}");
+    assert_eq!(pm.xdp_state, before);
 
     // Set invalid mode fails
     let err = pm.set_xdp_mode("bad_mode").unwrap_err();
@@ -9960,4 +9949,31 @@ fn mdns_peer_manager_config_eviction_handle_and_pump() {
     }
     assert!(handle.catalog().read().unwrap().list_services().is_empty());
     handle.shutdown();
+}
+
+/// `yipctl xdp set` (#564): with no XDP switch the request is given back for
+/// the ordinary dispatch to answer; with one it goes to the switch, and a
+/// mode that does not parse is answered at once.
+#[test]
+fn an_xdp_set_goes_to_the_switch_or_back_to_the_dispatch() {
+    let mut pm = test_peer_manager();
+    let (reply, answers) = std::sync::mpsc::channel();
+    let back = pm.forward_xdp_set("native", reply);
+    assert!(back.is_some(), "no switch: given back");
+
+    let (switch_tx, switch_rx) = std::sync::mpsc::channel();
+    pm.set_xdp_switch(Some(switch_tx));
+    let (reply, _answer) = std::sync::mpsc::channel();
+    assert!(pm.forward_xdp_set("native", reply).is_none());
+    let req = switch_rx.try_recv().expect("forwarded to the switch");
+    assert_eq!(req.mode, crate::control::XdpMode::Native);
+
+    let (reply, answer) = std::sync::mpsc::channel();
+    assert!(pm.forward_xdp_set("sideways", reply).is_none());
+    assert!(matches!(
+        answer.try_recv(),
+        Ok(crate::control::ControlResponse::Err { .. })
+    ));
+    assert!(switch_rx.try_recv().is_err(), "a bad mode is not forwarded");
+    drop(answers);
 }

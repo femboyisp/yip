@@ -510,7 +510,7 @@ yipd --crypto-workers 4 /etc/yip/yipd.conf
 
 > [!IMPORTANT]
 > **Universal Compatibility First: You Do NOT Need AF_XDP**
-> `yip` does not require `AF_XDP`, eBPF or special NICs. The `AF_XDP` data path is opt-in (`driver=xdp`, #537); in copy mode it is slower than the kernel socket. The **Tier 1 Default Driver** uses standard Linux sockets (`epoll` + GSO/GRO + `recvmmsg`/`sendmmsg`). Measured tunnel throughput is below WireGuard's: in the WAN run, median of 24 runs, yip 214.9 Mbit/s against WireGuard 401.15 Mbit/s (single TCP stream, `crates/yip-bench/wan/results/summary.csv`); the netns head-to-head (`run-netns-wireguard-comp.sh`) is pending: re-run with committed output.
+> `yip` does not require `AF_XDP`, eBPF or special NICs. The `AF_XDP` data path is opt-in (`driver=xdp`, #537); in copy mode it is expected to be slower than the kernel socket. The **Tier 1 Default Driver** uses standard Linux sockets (`epoll` + GSO/GRO + `recvmmsg`/`sendmmsg`). Measured tunnel throughput is below WireGuard's: in the WAN run, median of 24 runs, yip 214.9 Mbit/s against WireGuard 401.15 Mbit/s (single TCP stream, `crates/yip-bench/wan/results/summary.csv`); the netns head-to-head (`run-netns-wireguard-comp.sh`) is pending: re-run with committed output.
 
 `yip` supports three interchangeable datapath driver backends within [`crates/yip-io`](../crates/yip-io). The protocol logic remains identical across all backends.
 
@@ -520,7 +520,7 @@ yipd --crypto-workers 4 /etc/yip/yipd.conf
 | :--- | :--- | :--- | :--- | :--- | :---: | :--- |
 | **Tier 1 (Default)** | **Vectorized `epoll` + GSO/GRO** | Linux 3.10+ (5.x+ recommended) | None (Generic Linux / VPS) | `CAP_NET_ADMIN` (standard TUN) | See the WAN and netns figures above | **Default production engine.** |
 | **Tier 2** | **`io_uring` Rings** | Linux 5.11+ (6.x+ recommended) | Modern Kernel | `CAP_NET_ADMIN` | Not measured | Asynchronous ring engine; single-shot `recvmsg` receives, runs single-shard. |
-| **Tier 3 (Opt-in, #537)** | **`AF_XDP` (XSK)** | - | - | `CAP_NET_ADMIN` + `CAP_BPF` | Pending re-measurement (0.3.0 EC2 run) | Opt-in `driver=xdp`; in copy mode slower than the kernel socket. |
+| **Tier 3 (Opt-in, #537)** | **`AF_XDP` (XSK)** | Linux 5.4+ (6.6+ for multi-buffer) | Zero-copy needs a driver with it (on EC2, Amazon's out-of-tree ENA driver); copy mode runs anywhere | `CAP_NET_ADMIN` + `CAP_BPF` | Pending re-measurement (0.3.0 EC2 run) | Opt-in `driver=xdp`: UMEM rings bound per RX queue, with an XDP redirect program; falls back to the kernel UDP socket when setup fails. In copy mode slower than the kernel socket. |
 
 ---
 
@@ -558,7 +558,7 @@ The `io_uring` engine ([`crates/yip-io/src/uring.rs`](../crates/yip-io/src/uring
 ### Engine 3: AF_XDP (XSK) Zero-Copy Engine
 
 > [!WARNING]
-> **Opt-in (`driver=xdp`, #537).** In copy mode it is slower than the kernel socket. The `yipd` data path ([`crates/yip-io/src/af_xdp/path.rs`](../crates/yip-io/src/af_xdp/path.rs)) gives each socket a pre-faulted, unlocked UMEM of 4,096 chunks of 4 KiB (16 MiB) and copies each received datagram out of its chunk. The `UmemSlab`, lazy-paging and `mlock` options described below are library primitives used by the `af_xdp_scale` microbenchmark, not by `yipd`.
+> **Opt-in (`driver=xdp`, #537).** In copy mode it is expected to be slower than the kernel socket. The `yipd` data path ([`crates/yip-io/src/af_xdp/path.rs`](../crates/yip-io/src/af_xdp/path.rs)) gives each socket a pre-faulted, unlocked UMEM of 4,096 chunks of 4 KiB (16 MiB) and copies each received datagram out of its chunk. The `UmemSlab`, lazy-paging and `mlock` options described below are library primitives used by the `af_xdp_scale` microbenchmark, not by `yipd`.
 
 The AF_XDP engine ([`crates/yip-io/src/af_xdp.rs`](../crates/yip-io/src/af_xdp.rs)) bypasses the entire Linux network stack (including `sk_buff` allocation, netfilter, connection tracking, and routing lookup), steering raw Ethernet frames directly into userspace shared memory.
 

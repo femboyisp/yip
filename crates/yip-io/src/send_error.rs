@@ -103,7 +103,8 @@ const ERRNO_SLOTS: usize = 136;
 /// Why a datagram was not sent.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DropReason {
-    /// No room in the send buffer (or in the io_uring driver's queue).
+    /// No room in the send buffer (or in the io_uring driver's queue, or on
+    /// an AF_XDP TX ring).
     Buffer,
     /// Larger than the interface takes, on a socket that does not fragment.
     TooBig,

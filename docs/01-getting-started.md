@@ -88,7 +88,7 @@ sudo setcap 'cap_net_admin,cap_net_raw,cap_bpf,cap_ipc_lock+ep' /usr/local/bin/y
 | :--- | :--- | :--- |
 | **Linux 5.15+** | Vectorized Sockets | Baseline datapath. Uses `recvmmsg(2)` and `sendmmsg(2)` with `UDP_SEGMENT` Generic Segmentation Offload (GSO). |
 | **Linux 6.1+** *(Recommended)* | `io_uring` | Asynchronous completion rings for socket I/O. |
-| *Opt-in (#537)* | `AF_XDP` (copy mode and zero-copy) | `driver=xdp` carries tunnel datagrams through AF_XDP rings. In copy mode it is slower than the kernel socket; see [AF_XDP data path](02-configuration.md#af_xdp-data-path-driverxdp). |
+| *Opt-in (#537)* (Linux 5.4+; multi-buffer 6.6+) | `AF_XDP` (copy mode and zero-copy) | `driver=xdp` carries tunnel datagrams through AF_XDP rings. In copy mode it is expected to be slower than the kernel socket; zero-copy needs a driver that has it (for EC2, Amazon's out-of-tree ENA driver); see [AF_XDP data path](02-configuration.md#af_xdp-data-path-driverxdp). |
 
 ---
 

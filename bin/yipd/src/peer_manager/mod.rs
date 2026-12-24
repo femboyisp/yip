@@ -782,6 +782,12 @@ pub struct PeerManager {
     pub split_tunnel: crate::control::SplitTunnelState,
     /// eBPF XDP hardware offload and zero-copy packet telemetry state (#186).
     pub xdp_state: crate::control::XdpState,
+    /// Where `yipctl xdp set` goes when the shards' thread can change the
+    /// XDP mode at runtime (#564; shard 0 with `driver=xdp` only).
+    xdp_switch: Option<std::sync::mpsc::Sender<crate::xdp_switch::SwitchRequest>>,
+    /// How many `yipctl xdp set` are with the switch now
+    /// ([`crate::xdp_switch::forward`]).
+    xdp_switch_queued: std::sync::Arc<std::sync::atomic::AtomicUsize>,
     /// Shared lock-free metrics registry for daemon and telemetry reporting.
     metrics: std::sync::Arc<crate::metrics::MetricsRegistry>,
     /// Monotonic timestamp in milliseconds of the last cached metrics peer stats update.
@@ -1171,6 +1177,8 @@ impl PeerManager {
             daita_stats: DaitaStats::default(),
             split_tunnel: crate::control::SplitTunnelState::default(),
             xdp_state: crate::control::XdpState::default(),
+            xdp_switch: None,
+            xdp_switch_queued: std::sync::Arc::default(),
             metrics: std::sync::Arc::new(crate::metrics::MetricsRegistry::new()),
             last_metrics_update_ms: 0,
             config_path: None,
@@ -2127,9 +2135,39 @@ impl PeerManager {
         self.xdp_state.status()
     }
 
-    /// Sets or updates the active XDP mode flags (#186).
+    /// `yipctl xdp set` without a runtime switch (#564): refused, see
+    /// [`crate::control::XdpState::set_mode`].
     pub fn set_xdp_mode(&mut self, mode_str: &str) -> Result<String, String> {
         self.xdp_state.set_mode(mode_str)
+    }
+
+    /// Send `yipctl xdp set` to `tx`, the thread that reattaches the XDP
+    /// program (#564), instead of refusing it.
+    pub fn set_xdp_switch(
+        &mut self,
+        tx: Option<std::sync::mpsc::Sender<crate::xdp_switch::SwitchRequest>>,
+    ) {
+        self.xdp_switch = tx;
+    }
+
+    /// Hand a `yipctl xdp set <mode>` to the XDP switch, which answers on
+    /// `reply` once the program is reattached (or the change failed). Gives
+    /// `reply` back when there is no switch, for the ordinary dispatch.
+    fn forward_xdp_set(
+        &self,
+        mode: &str,
+        reply: std::sync::mpsc::Sender<crate::control::ControlResponse>,
+    ) -> Option<std::sync::mpsc::Sender<crate::control::ControlResponse>> {
+        let Some(tx) = self.xdp_switch.as_ref() else {
+            return Some(reply);
+        };
+        match mode.parse::<crate::control::XdpMode>() {
+            Ok(mode) => crate::xdp_switch::forward(tx, &self.xdp_switch_queued, mode, reply),
+            Err(e) => {
+                let _ = reply.send(crate::control::ControlResponse::err(e));
+            }
+        }
+        None
     }
 
     /// Trace the multi-hop path and segment latencies across the mesh (#187).
@@ -6834,8 +6872,19 @@ impl PeerManager {
             }
             if !reqs.is_empty() {
                 for req in reqs {
-                    let resp = self.handle_control_cmd(req.cmd);
-                    let _ = req.responder.send(resp);
+                    let crate::control::ControlRequest { cmd, responder } = req;
+                    // Answered by the XDP switch once it is done (#564).
+                    let responder = match &cmd {
+                        crate::control::ControlCmd::SetXdpMode { mode } => {
+                            match self.forward_xdp_set(mode, responder) {
+                                Some(r) => r,
+                                None => continue,
+                            }
+                        }
+                        _ => responder,
+                    };
+                    let resp = self.handle_control_cmd(cmd);
+                    let _ = responder.send(resp);
                 }
             }
         }

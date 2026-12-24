@@ -114,6 +114,28 @@ impl Epoll {
     /// Sets `fd` to non-blocking mode as a side effect.
     pub fn add(&self, fd: RawFd, token: u64) -> io::Result<()> {
         set_nonblocking(fd)?;
+        self.ctl_add(fd, token)
+    }
+
+    /// Register `fd` again after [`Self::disarm`] (the shard loop does this
+    /// each time it stops spinning): no `fcntl` (it is non-blocking since its
+    /// first [`Self::add`]), and an fd that is still registered is fine.
+    pub fn rearm(&self, fd: RawFd, token: u64) -> io::Result<()> {
+        match self.ctl_add(fd, token) {
+            Err(e) if e.raw_os_error() == Some(libc::EEXIST) => Ok(()),
+            r => r,
+        }
+    }
+
+    /// [`Self::remove`], where an fd that is not registered is fine.
+    pub fn disarm(&self, fd: RawFd) -> io::Result<()> {
+        match self.remove(fd) {
+            Err(e) if e.raw_os_error() == Some(libc::ENOENT) => Ok(()),
+            r => r,
+        }
+    }
+
+    fn ctl_add(&self, fd: RawFd, token: u64) -> io::Result<()> {
         let mut ev = libc::epoll_event {
             events: libc::EPOLLIN as u32,
             u64: token,
@@ -356,6 +378,45 @@ mod tests {
         assert!(set_nonblocking(-1).is_err());
         assert!(read_fd(-1, &mut buf).is_err());
         assert!(write_fd(-1, b"fail").is_err());
+    }
+
+    #[test]
+    fn rearm_and_disarm_tolerate_the_state_they_leave() {
+        let epoll = Epoll::create().expect("create epoll");
+        let mut fds = [0; 2];
+        // SAFETY: `fds` is a valid 2-element array passed to pipe(2).
+        unsafe {
+            assert_eq!(libc::pipe(fds.as_mut_ptr()), 0);
+        }
+        let (rx, tx) = (fds[0], fds[1]);
+        epoll.add(rx, 5).unwrap();
+        // Already registered: rearm is fine, a plain add is not.
+        epoll.rearm(rx, 5).unwrap();
+        assert_eq!(
+            epoll.ctl_add(rx, 5).unwrap_err().raw_os_error(),
+            Some(libc::EEXIST)
+        );
+        epoll.disarm(rx).unwrap();
+        // Not registered: disarm is fine, a plain remove is not.
+        epoll.disarm(rx).unwrap();
+        assert_eq!(
+            epoll.remove(rx).unwrap_err().raw_os_error(),
+            Some(libc::ENOENT)
+        );
+        // Re-armed, it reports readiness again.
+        epoll.rearm(rx, 5).unwrap();
+        // SAFETY: `tx` is the pipe's open write end; a 1-byte stack buffer.
+        assert_eq!(unsafe { libc::write(tx, [1u8].as_ptr().cast(), 1) }, 1);
+        let mut ready = Vec::new();
+        epoll.wait_tokens(0, &mut ready).unwrap();
+        assert_eq!(ready, vec![5]);
+        // Other errors still surface.
+        assert!(epoll.rearm(-1, 5).is_err());
+        assert!(epoll.disarm(-1).is_err());
+        // SAFETY: `rx` is the pipe's read end made above, closed once.
+        unsafe { libc::close(rx) };
+        // SAFETY: `tx` is the pipe's write end made above, closed once.
+        unsafe { libc::close(tx) };
     }
 
     #[test]

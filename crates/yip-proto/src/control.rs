@@ -404,8 +404,25 @@ pub struct XdpPathCounters {
     pub tx_ring_full: u64,
     /// Of `tx_kernel_fallbacks`: the frame could not be built.
     pub tx_build_errors: u64,
-    /// Failed send calls (TX kick or kernel socket).
+    /// Of `tx_kernel_fallbacks`: the TX ring was stalled, after a hard kick
+    /// error (link down) or after the kernel held a frame 2 s without
+    /// completing it (and a kick to nudge it did not help).
+    pub tx_stalled: u64,
+    /// Failed send calls (TX kick or kernel socket), plus staged frames the
+    /// TX ring had no room for (dropped; never expected), plus the datagrams
+    /// the kernel held when the TX ring was stalled for making no progress
+    /// (once per stall).
     pub tx_errors: u64,
+    /// Frames received over more than one descriptor (multi-buffer, #542).
+    pub rx_multi_buffer: u64,
+    /// Frames sent over more than one descriptor (multi-buffer, #542).
+    pub tx_multi_buffer: u64,
+    /// Redirected datagrams from a martian source (loopback, multicast,
+    /// broadcast, unspecified, reserved) or this host's own address
+    /// (dropped).
+    pub rx_martian: u64,
+    /// Redirected datagrams with a wrong UDP checksum (dropped).
+    pub rx_bad_checksum: u64,
 }
 
 /// The adaptive FEC controller's state, summed over established peers (#522).
@@ -612,12 +629,22 @@ pub enum ControlResponse {
         attached_mode: String,
         zero_copy_supported: bool,
         prog_id: Option<u32>,
+        /// Why no XDP program is attached (`attached_mode` `none`): AF_XDP
+        /// setup failed at startup, or a runtime mode change left nothing
+        /// attached, or one is in progress (#564). `None` while attached,
+        /// and from older daemons.
+        #[serde(default)]
+        inactive_reason: Option<String>,
         queues_count: usize,
         hardware_offload_queues: Vec<u32>,
         umem_slabs: usize,
         umem_chunk_size: usize,
         umem_total_chunks: usize,
-        umem_free_chunks: usize,
+        /// Free UMEM chunks, or `None` (JSON `null`) when the daemon does
+        /// not measure them (#560), or not yet (#564: until every shard's
+        /// sockets have reported, within a second of opening).
+        #[serde(default)]
+        umem_free_chunks: Option<usize>,
         fill_ring_drops: u64,
         rx_ring_drops: u64,
         tx_ring_drops: u64,
@@ -629,6 +656,10 @@ pub enum ControlResponse {
         /// AF_XDP data path counters (#531); absent from older daemons.
         #[serde(default)]
         path: XdpPathCounters,
+        /// Why zero-copy is not in use when it was tried (refused, busy,
+        /// or only some queues bound zero-copy); absent from older daemons.
+        #[serde(default)]
+        zero_copy_refused: Option<String>,
     },
     Metrics {
         ok: bool,
