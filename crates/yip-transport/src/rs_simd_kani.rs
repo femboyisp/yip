@@ -15,12 +15,12 @@
 //!   stored GFNI matrix equals `gfni_matrix(coeff)`.
 //! - A scalar model of `GF2P8AFFINEQB` over `gfni_matrix(coeff)`, and a scalar model of the
 //!   nibble shuffle over `nibble_tables(coeff)`, both equal `gf256::mul(coeff, src)`.
+//! - `gf256::mul_slice_into` (the scalar fallback row path) does `dst[i] ^= mul(src[i], c)`
+//!   for every row of length 0 to `ROW_MAX`.
 //!
 //! The GFNI matrices the kernels use are shown correct only by these together: the
 //! stored matrix equals `gfni_matrix`, the instruction model over `gfni_matrix` equals
 //! `gf256::mul`, and `gf256::mul` equals `ref_mul`. No single proof says it alone.
-//! - `gf256::mul_slice_into` (the scalar fallback row path) does `dst[i] ^= mul(src[i], c)`
-//!   for every row of length 0 to `ROW_MAX`.
 //!
 //! What they do not prove: the SIMD kernels themselves. Kani 0.68 cannot run the x86
 //! intrinsics (a harness calling `mul_add_ssse3` stops at `llvm.x86.ssse3.pshuf.b.128`,

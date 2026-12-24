@@ -38,6 +38,8 @@ fn code_only(src: &str) -> String {
                 i += 1;
             }
         } else if c[i] == '/' && next == Some('*') {
+            // A comment separates tokens: `return/**/unsafe` must still show `unsafe`.
+            out.push(' ');
             let mut depth = 0usize;
             while i < c.len() {
                 if c[i] == '/' && c.get(i + 1) == Some(&'*') {
@@ -55,7 +57,7 @@ fn code_only(src: &str) -> String {
                 }
             }
         } else if let Some(hashes) = raw_string_start(&c, i) {
-            // r"..." / r#"..."# / br"...": ends at `"` followed by `hashes` `#`s.
+            // r"..." / r#"..."# / br"..." / cr#"..."#: ends at `"` followed by `hashes` `#`s.
             let open = c[i..].iter().position(|&ch| ch == '"').expect("raw start") + i;
             out.push('"');
             i = open + 1;
@@ -111,14 +113,14 @@ fn code_only(src: &str) -> String {
     out
 }
 
-/// `Some(hash count)` if a raw (byte) string literal starts at `i`.
+/// `Some(hash count)` if a raw string literal (`r`, `br` or `cr`) starts at `i`.
 fn raw_string_start(c: &[char], i: usize) -> Option<usize> {
     let prev_is_ident = i > 0 && (c[i - 1].is_alphanumeric() || c[i - 1] == '_');
     if prev_is_ident {
         return None;
     }
     let mut j = i;
-    if c.get(j) == Some(&'b') {
+    if matches!(c.get(j), Some('b' | 'c')) {
         j += 1;
     }
     if c.get(j) != Some(&'r') {
@@ -277,6 +279,20 @@ fn scanner_blanks_literals_but_keeps_the_code_after_them() {
         .map(|o| line_of(&code, o))
         .collect();
     assert_eq!(lines, [1, 2, 4, 5], "{code}");
+}
+
+#[test]
+fn scanner_handles_c_raw_strings_and_comments_between_tokens() {
+    let src = concat!(
+        "let s = cr#\"unsafe \" // \"#; unsafe { f() }\n",
+        "fn g() -> u8 { return/**/unsafe { h() }; }\n",
+    );
+    let code = code_only(src);
+    let lines: Vec<usize> = word_hits(&code, "unsafe")
+        .into_iter()
+        .map(|o| line_of(&code, o))
+        .collect();
+    assert_eq!(lines, [1, 2], "{code}");
 }
 
 #[test]

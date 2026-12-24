@@ -217,11 +217,14 @@ jobs:
           }
       - name: yip-transport tests (NEON kernel included)
         run: scripts/require-tests.sh -- cargo test -p yip-transport
+      # One call per test: `--each` counts passing tests per test binary, so a
+      # single call with two filters would pass if only one of them matched.
       - name: The NEON kernel tests ran
-        run: >
-          scripts/require-tests.sh --each -- cargo test -p yip-transport --lib --
-          rs_simd::tests::test_mul_add_neon_matches_scalar
-          rs_simd::tests::test_every_kernel_at_unaligned_offsets_matches_scalar
+        run: |
+          for t in rs_simd::tests::test_mul_add_neon_matches_scalar \
+                   rs_simd::tests::test_every_kernel_at_unaligned_offsets_matches_scalar; do
+            scripts/require-tests.sh --each -- cargo test -p yip-transport --lib -- --exact "$t"
+          done
 
   shear:
     needs: changes
