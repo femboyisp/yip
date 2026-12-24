@@ -515,6 +515,7 @@ fn full(cmd: &str) -> Option<ControlResponse> {
             rx_bytes: 7,
             tx_bytes: 8,
             path: Default::default(),
+            zero_copy_refused: None,
         },
         "get_config" => ControlResponse::Config {
             ok: true,
@@ -706,6 +707,9 @@ fn bare(cmd: &str) -> Option<ControlResponse> {
             rx_bytes: 0,
             tx_bytes: 0,
             path: Default::default(),
+            zero_copy_refused: Some(
+                "busy (Device or resource busy (os error 16)), so bound in copy mode".into(),
+            ),
         },
         "get_config" => ControlResponse::Config {
             ok: true,
@@ -1968,9 +1972,10 @@ fn xdp() {
          \x1b[1mTraffic Counters:\x1b[0m\n\
          \x20 RX:                      5 pkts (7 B)\n\
          \x20 TX:                      6 pkts (8 B)\n\
-         \x20 RX Rejected:             0 malformed, 0 not for this host (dropped)\n\
-         \x20 TX via Kernel Socket:    0 (ring full 0, frame build failed 0)\n\
-         \x20 TX Send Errors:          0\n",
+         \x20 RX Rejected:             0 malformed, 0 not for this host, 0 martian source, 0 bad UDP checksum (dropped)\n\
+         \x20 TX via Kernel Socket:    0 (ring full 0, frame build failed 0, ring stalled 0)\n\
+         \x20 TX Send Errors:          0\n\
+         \x20 Multi-buffer Frames:     rx 0 tx 0\n",
             stderr: "",
         },
     );
@@ -1986,7 +1991,7 @@ fn xdp() {
          \x20 Configured Mode:         auto\n\
          \x20 Bound Mode:              generic\n\
          \x20 Attached BPF Mode:       skb\n\
-         \x20 Zero-Copy:               \x1b[33munsupported (using skb copy or fallback)\x1b[0m\n\
+         \x20 Zero-Copy:               \x1b[33mnot in use: busy (Device or resource busy (os error 16)), so bound in copy mode\x1b[0m\n\
          \x20 Queues:                  1 (offloaded queues: none)\n\
          \n\
          \x1b[1mUMEM Shared Memory Pool:\x1b[0m\n\
@@ -2006,9 +2011,10 @@ fn xdp() {
          \x1b[1mTraffic Counters:\x1b[0m\n\
          \x20 RX:                      0 pkts (0 B)\n\
          \x20 TX:                      0 pkts (0 B)\n\
-         \x20 RX Rejected:             0 malformed, 0 not for this host (dropped)\n\
-         \x20 TX via Kernel Socket:    0 (ring full 0, frame build failed 0)\n\
-         \x20 TX Send Errors:          0\n",
+         \x20 RX Rejected:             0 malformed, 0 not for this host, 0 martian source, 0 bad UDP checksum (dropped)\n\
+         \x20 TX via Kernel Socket:    0 (ring full 0, frame build failed 0, ring stalled 0)\n\
+         \x20 TX Send Errors:          0\n\
+         \x20 Multi-buffer Frames:     rx 0 tx 0\n",
             stderr: "",
         },
     );

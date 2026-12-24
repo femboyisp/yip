@@ -211,7 +211,10 @@ pub(crate) fn secondary_relay(
 /// Run the tunnel event loop over `config`'s TUN/TAP device and selected
 /// I/O driver, handshaking lazily in-loop as [`PeerManager`] needs to.
 ///
-/// Only returns on a fatal I/O error.
+/// Returns on a fatal I/O error, or with `Ok(())` once the sharded data
+/// plane has stopped on SIGTERM or SIGINT (with `driver=xdp` it installs that
+/// handler, so it can detach its XDP program; the other drivers do not
+/// return on a signal, which ends the process).
 pub fn run(mut config: Config) -> io::Result<()> {
     // Regime B single-peer multi-core throughput scaling & AF_XDP kernel bypass:
     // When shards > 1 or AF_XDP kernel bypass is enabled on raw UDP (without TLS/REALITY relay-dial),

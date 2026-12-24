@@ -24,7 +24,7 @@
 #
 # - after the daemons stop (SIGTERM), no XDP program is left on A's link.
 #
-# Then (EXTRA, default "filter pmtu ifname"):
+# Then (EXTRA, default "filter pmtu ifname jumbo martian unequal"):
 # - filter: yipd with driver=xdp runs on the router R (xdp on ra). A UDP
 #   datagram from A to B's listen port crosses R and reaches B (transit
 #   traffic is not taken), with yipd on R bound to the wildcard and then to
@@ -40,6 +40,24 @@
 #   (which attached the redirect before #529) and 1: the tunnel comes up,
 #   both daemons say the settings are ignored, and no XDP program is
 #   attached to a0 or b0.
+# - jumbo: direct veth at MTU 9000, xdp_mode=native, 2048-byte chunks and a
+#   1960-byte tunnel MTU (#542): native XDP attaches (frags-aware program),
+#   the sockets bind multi-buffer, and over a flood of large pings A's
+#   multi-buffer counters rose by at least 200 each way, on the rings.
+# - unequal: direct, shards=2 on veths with 3 RX queues, then with 1. With
+#   3, every check above passes and the startup line gives shard 0 queues 0
+#   and 2 and shard 1 queue 1. With 1, the tunnel comes up and a ping flood
+#   crosses, and the line says shard 1 owns no queue (it sends on the
+#   kernel socket, so the ring-only check is skipped).
+# - martian: direct, yipd on A only. B writes raw Ethernet frames to A's MAC
+#   (AF_PACKET) for A's listen port: from 127.0.0.1 and from A's own
+#   address the redirect program passes them to the kernel, which drops
+#   and counts them (no AF_XDP delivery, kernel UDP +0, in_martian_src
+#   +10); from A's own IPv6 address the program drops them (no rings, no
+#   kernel UDP6), while a well-formed IPv6 one is delivered; from 169.254.7.7
+#   the shard
+#   drops them and counts rx_martian; a wrong UDP checksum counts
+#   rx_bad_checksum; a well-formed one is delivered.
 #
 # Optional: IPERF_SECS=<n> also runs iperf3 through the tunnel for each case
 # and prints the rate. DRIVERS adds kernel-socket runs on the same topology
@@ -56,11 +74,14 @@ YIPD="$(readlink -f "$YIPD")"
 SHARD_COUNTS="${SHARD_COUNTS:-1 2}"
 TOPOLOGIES="${TOPOLOGIES:-direct routed nat}"
 DRIVERS="${DRIVERS:-xdp}"
-EXTRA="${EXTRA-filter pmtu ifname}"
+EXTRA="${EXTRA-filter pmtu ifname jumbo martian unequal}"
 IPERF_SECS="${IPERF_SECS:-}"
 IPERF_ARGS="${IPERF_ARGS:-}"
 # XDP_MODE: xdp_mode= for the daemons (generic, native or auto).
 XDP_MODE="${XDP_MODE:-generic}"
+# UNDERLAY_MTU: MTU of every veth (default: the kernel's 1500). At 9000,
+# native XDP on veth only attaches with a frags-aware program (#542).
+UNDERLAY_MTU="${UNDERLAY_MTU:-}"
 PERF_DIR="${PERF_DIR:-}"
 PERF_WIDE="${PERF_WIDE:-}"
 CPU_A="${CPU_A:-}"
@@ -107,6 +128,11 @@ fail() {
     FAILED=1
 }
 
+# set_mtu <ns> <if>: UNDERLAY_MTU on the link, when set.
+set_mtu() {
+    [ -z "$UNDERLAY_MTU" ] || ip -n "$1" link set "$2" mtu "$UNDERLAY_MTU"
+}
+
 # setup_topology <topology> <queues>; sets EP_A / EP_B (what each peer dials)
 # and IF_A / IF_B.
 setup_topology() {
@@ -124,6 +150,8 @@ setup_topology() {
         ip -n $NS_A link set a0 up
         ip -n $NS_B link set b0 up
         EP_A=10.51.0.1 EP_B=10.51.0.2
+        set_mtu $NS_A a0
+        set_mtu $NS_B b0
     else
         ip netns add $NS_R
         ip -n $NS_R link set lo up
@@ -140,6 +168,10 @@ setup_topology() {
         ip -n $NS_A route add default via 10.51.1.1
         ip -n $NS_B route add default via 10.51.2.1
         ip netns exec $NS_R sysctl -qw net.ipv4.ip_forward=1
+        set_mtu $NS_A a0
+        set_mtu $NS_B b0
+        set_mtu $NS_R ra
+        set_mtu $NS_R rb
         EP_A=10.51.1.2 EP_B=10.51.2.2
         if [ "$topo" = nat ]; then
             local ipt=(ip netns exec $NS_R iptables -t nat)
@@ -200,11 +232,14 @@ xdp_left() {
     grep -Eq 'xdp|prog/xdp' <<<"$out"
 }
 
+# run_case <topology> <shards> <driver> [queues (default: shards)]
+#          [rings: 0 skips the check that the rings carried the traffic]
 run_case() {
-    local topo="$1" shards="$2" driver="$3" ka kb ok=0
+    local topo="$1" shards="$2" driver="$3" queues="${4:-$2}" rings="${5:-1}" ka kb ok=0
     local tag="$topo shards=$shards driver=$driver"
+    [ "$queues" = "$shards" ] || tag="$tag queues=$queues"
     echo "--- $tag"
-    setup_topology "$topo" "$shards"
+    setup_topology "$topo" "$queues"
     ka="$("$YIPD" --genkey)"
     kb="$("$YIPD" --genkey)"
     conf "$(k private "$ka")" "$(k public "$ka")" a0 "$shards" \
@@ -245,7 +280,7 @@ run_case() {
 
     if [ "$driver" = xdp ]; then
         for side in a b; do
-            if grep -q "yipd: driver=xdp (xdp_mode=$XDP_MODE): AF_XDP data path on ${side}0: $shards RX queue" "$TMP/$side.log"; then
+            if grep -q "yipd: driver=xdp (xdp_mode=$XDP_MODE): AF_XDP data path on ${side}0: $queues RX queue" "$TMP/$side.log"; then
                 echo "[PASS] $tag: yipd-$side brings up the AF_XDP data path"
             else
                 fail "$tag: yipd-$side does not log the AF_XDP data path"
@@ -268,7 +303,9 @@ run_case() {
         kin=$((k1[0] - k0[0]))
         kout=$((k1[1] - k0[1]))
         echo "      A over $FLOOD pings: AF_XDP rx +$((rx1 - rx0)) tx +$((tx1 - tx0)); kernel UDP in +$kin out +$kout"
-        if [ $((rx1 - rx0)) -ge $FLOOD ] && [ $((tx1 - tx0)) -ge $FLOOD ] \
+        if [ "$rings" = 0 ]; then
+            echo "      (a shard without a queue sends on the kernel socket: ring check skipped)"
+        elif [ $((rx1 - rx0)) -ge $FLOOD ] && [ $((tx1 - tx0)) -ge $FLOOD ] \
             && [ "$kin" -lt 20 ] && [ "$kout" -lt 20 ]; then
             echo "[PASS] $tag: the AF_XDP rings carried the traffic"
         else
@@ -465,6 +502,235 @@ run_pmtu_case() {
     del_ns
 }
 
+# jumbo (#542): direct veth at MTU 9000, native XDP, 2048-byte chunks
+# (YIP_XDP_CHUNK_SIZE) and a 1960-byte tunnel MTU, so a full-size tunnel
+# datagram's frame is longer than a chunk takes: it arrives over chained RX
+# descriptors and leaves over two TX descriptors. Native XDP only attaches
+# at this MTU with the frags-aware program.
+run_jumbo_case() {
+    local tag="jumbo" ok=0 side ka kb
+    echo "--- $tag"
+    local saved_mtu="$UNDERLAY_MTU" saved_mode="$XDP_MODE"
+    UNDERLAY_MTU=9000 XDP_MODE=native
+    setup_topology direct 1
+    ka="$("$YIPD" --genkey)"
+    kb="$("$YIPD" --genkey)"
+    conf "$(k private "$ka")" "$(k public "$ka")" a0 1 \
+        "$(k public "$kb")" "$EP_B" "$(k pq_public "$kb")" xdp "$TMP/a.sock" >"$TMP/a.conf"
+    conf "$(k private "$kb")" "$(k public "$kb")" b0 1 \
+        "$(k public "$ka")" "$EP_A" "$(k pq_public "$ka")" xdp "$TMP/b.sock" >"$TMP/b.conf"
+    sed -i 's/^mtu=.*/mtu=1960/' "$TMP/a.conf" "$TMP/b.conf"
+    rm -f "$TMP/a.sock" "$TMP/b.sock"
+    YIP_XDP_CHUNK_SIZE=2048 YIP_XDP_DEBUG=1 ip netns exec $NS_A "$YIPD" "$TMP/a.conf" >"$TMP/a.log" 2>&1 &
+    PID_A=$!
+    YIP_XDP_CHUNK_SIZE=2048 YIP_XDP_DEBUG=1 ip netns exec $NS_B "$YIPD" "$TMP/b.conf" >"$TMP/b.log" 2>&1 &
+    PID_B=$!
+    for _ in $(seq 1 50); do
+        ip -n $NS_A link show $TUN >/dev/null 2>&1 \
+            && ip -n $NS_B link show $TUN >/dev/null 2>&1 && break
+        sleep 0.2
+    done
+    ip -n $NS_A addr add 10.52.0.1/24 dev $TUN && ip -n $NS_A link set $TUN up || true
+    ip -n $NS_B addr add 10.52.0.2/24 dev $TUN && ip -n $NS_B link set $TUN up || true
+    for _ in $(seq 1 15); do
+        if ip netns exec $NS_A ping -c 1 -W 1 -s 1900 10.52.0.2 >/dev/null 2>&1; then
+            ok=1
+            break
+        fi
+    done
+    [ "$ok" -eq 1 ] || fail "$tag: no large ping across the tunnel"
+    for side in a b; do
+        if grep -q "AF_XDP data path on ${side}0: 1 RX queue, 2048-byte chunks, sockets bound in copy mode (multi-buffer.*attached in native mode (frags-aware)" "$TMP/$side.log"; then
+            echo "[PASS] $tag: yipd-$side attaches native XDP at MTU 9000 with multi-buffer sockets"
+        else
+            fail "$tag: yipd-$side did not come up native with multi-buffer: $(grep 'driver=xdp' "$TMP/$side.log" | head -n1)"
+        fi
+    done
+    ip netns exec $NS_A ping -c 3 -i 0.3 -W 1 -s 1900 10.52.0.2 >/dev/null 2>&1 || true
+    local rx0 tx0 mrx0 mtx0 rx1 tx1 mrx1 mtx1 k0 k1
+    rx0="$(xsk_count "$TMP/a.sock" rx_packets)"
+    tx0="$(xsk_count "$TMP/a.sock" tx_packets)"
+    mrx0="$(xsk_count "$TMP/a.sock" rx_multi_buffer)"
+    mtx0="$(xsk_count "$TMP/a.sock" tx_multi_buffer)"
+    read -r -a k0 <<<"$(udp_snmp $NS_A)"
+    ip netns exec $NS_A ping -f -c $FLOOD -W 1 -s 1928 10.52.0.2 >/dev/null 2>&1 \
+        || fail "$tag: large ping flood lost packets"
+    sleep 1.5
+    rx1="$(xsk_count "$TMP/a.sock" rx_packets)"
+    tx1="$(xsk_count "$TMP/a.sock" tx_packets)"
+    mrx1="$(xsk_count "$TMP/a.sock" rx_multi_buffer)"
+    mtx1="$(xsk_count "$TMP/a.sock" tx_multi_buffer)"
+    read -r -a k1 <<<"$(udp_snmp $NS_A)"
+    echo "      A over $FLOOD large pings: AF_XDP rx +$((rx1 - rx0)) (multi-buffer +$((mrx1 - mrx0))) tx +$((tx1 - tx0)) (multi-buffer +$((mtx1 - mtx0))); kernel UDP in +$((k1[0] - k0[0])) out +$((k1[1] - k0[1]))"
+    if [ $((mrx1 - mrx0)) -ge $FLOOD ] && [ $((mtx1 - mtx0)) -ge $FLOOD ] \
+        && [ $((rx1 - rx0)) -ge $FLOOD ] && [ $((tx1 - tx0)) -ge $FLOOD ] \
+        && [ $((k1[0] - k0[0])) -lt 20 ] && [ $((k1[1] - k0[1])) -lt 20 ]; then
+        echo "[PASS] $tag: large datagrams crossed the rings over chained descriptors both ways"
+    else
+        fail "$tag: large datagrams did not cross the rings chained"
+    fi
+    if [ "$FAILED" -ne 0 ]; then
+        echo "--- yipd-a log"; cat "$TMP/a.log"
+        echo "--- yipd-b log"; cat "$TMP/b.log"
+    fi
+    stop_daemons
+    if xdp_left $NS_A a0; then
+        fail "$tag: an XDP program is still attached to a0 after SIGTERM"
+    fi
+    del_ns
+    UNDERLAY_MTU="$saved_mtu" XDP_MODE="$saved_mode"
+}
+
+# martian_src <ns>: the kernel's martian-source drop count in the namespace
+# (/proc/net/stat/rt_cache in_martian_src, summed over CPUs).
+martian_src() {
+    ip netns exec "$1" python3 -c 'import sys
+rows = [l.split() for l in open("/proc/net/stat/rt_cache")]
+c = rows[0].index("in_martian_src")
+print(sum(int(r[c], 16) for r in rows[1:]))'
+}
+
+# udp6_in <ns>: UDP-over-IPv6 datagrams the namespace's stack delivered.
+udp6_in() {
+    ip netns exec "$1" awk '$1 == "Udp6InDatagrams" { print $2 }' /proc/net/snmp6
+}
+
+# inject <ns> <if> <dst-mac> <src-ip> <dst-ip> <dport> <count> [bad]: write
+# <count> UDP frames from <src-ip> straight onto <if> (AF_PACKET), with a
+# correct UDP checksum unless "bad".
+inject() {
+    ip netns exec "$1" python3 - "$@" <<'PY'
+import socket, struct, sys
+_ns, ifn, dmac, sip, dip, dport, count = sys.argv[1:8]
+bad = len(sys.argv) > 8
+def csum(b):
+    if len(b) % 2: b += b"\0"
+    s = sum(struct.unpack("!%dH" % (len(b) // 2), b))
+    while s >> 16: s = (s & 0xffff) + (s >> 16)
+    return ~s & 0xffff
+s = socket.socket(socket.AF_PACKET, socket.SOCK_RAW)
+s.bind((ifn, 0))
+smac = s.getsockname()[4]
+v6 = ":" in sip
+fam = socket.AF_INET6 if v6 else socket.AF_INET
+src, dst = socket.inet_pton(fam, sip), socket.inet_pton(fam, dip)
+payload = b"martian-probe-payload"
+ulen = 8 + len(payload)
+udp = struct.pack("!HHHH", 40000, int(dport), ulen, 0) + payload
+pseudo = src + dst + (struct.pack("!IxxxB", ulen, 17) if v6 else struct.pack("!BBH", 0, 17, ulen))
+c = csum(pseudo + udp) or 0xffff
+if bad: c ^= 0x5a5a
+udp = udp[:6] + struct.pack("!H", c) + udp[8:]
+if v6:
+    iph = struct.pack("!IHBB16s16s", 0x60000000, ulen, 17, 64, src, dst)
+    etype = b"\x86\xdd"
+else:
+    iph = struct.pack("!BBHHHBBH4s4s", 0x45, 0, 20 + ulen, 1, 0, 64, 17, 0, src, dst)
+    iph = iph[:10] + struct.pack("!H", csum(iph)) + iph[12:]
+    etype = b"\x08\x00"
+frame = bytes.fromhex(dmac.replace(":", "")) + smac + etype + iph + udp
+for _ in range(int(count)):
+    s.send(frame)
+PY
+}
+
+run_martian_case() {
+    local tag="martian" ka kb mac cnt=10
+    echo "--- $tag"
+    setup_topology direct 1
+    ka="$("$YIPD" --genkey)"
+    kb="$("$YIPD" --genkey)"
+    conf "$(k private "$ka")" "$(k public "$ka")" a0 1 \
+        "$(k public "$kb")" "$EP_B" "$(k pq_public "$kb")" xdp "$TMP/a.sock" >"$TMP/a.conf"
+    # Dual-stack, so the program takes IPv6 too.
+    ip -n $NS_A addr add fd00:51::1/64 dev a0 nodad
+    ip -n $NS_B addr add fd00:51::2/64 dev b0 nodad
+    sed -i "s/^listen=.*/listen=[::]:$PORT/" "$TMP/a.conf"
+    rm -f "$TMP/a.sock"
+    YIP_XDP_DEBUG=1 ip netns exec $NS_A "$YIPD" "$TMP/a.conf" >"$TMP/a.log" 2>&1 &
+    PID_A=$!
+    for _ in $(seq 1 50); do
+        grep -q "AF_XDP data path on a0" "$TMP/a.log" 2>/dev/null && [ -S "$TMP/a.sock" ] && break
+        sleep 0.2
+    done
+    mac="$(ip -n $NS_A -o link show a0 | sed -n 's/.*link\/ether \([0-9a-f:]*\).*/\1/p')"
+    # <label> <src-ip> [bad|-] [dst-ip]: inject n frames, then print the
+    # counter deltas "rx martian badsum kernel-in kernel-martian" (kernel-in
+    # is UDP over IPv6 for an IPv6 source).
+    probe() {
+        local r0 m0 b0 r1 m1 b1 k0 k1 km0 km1
+        r0="$(xsk_count "$TMP/a.sock" rx_packets)"
+        m0="$(xsk_count "$TMP/a.sock" rx_martian)"
+        b0="$(xsk_count "$TMP/a.sock" rx_bad_checksum)"
+        read -r -a k0 <<<"$(udp_snmp $NS_A)"
+        case "$2" in *:*) k0=("$(udp6_in $NS_A)") ;; esac
+        km0="$(martian_src $NS_A)"
+        local bad="${3:-}"
+        [ "$bad" = - ] && bad=""
+        inject $NS_B b0 "$mac" "$2" "${4:-10.51.0.1}" $PORT $cnt $bad
+        sleep 1.5
+        r1="$(xsk_count "$TMP/a.sock" rx_packets)"
+        m1="$(xsk_count "$TMP/a.sock" rx_martian)"
+        b1="$(xsk_count "$TMP/a.sock" rx_bad_checksum)"
+        read -r -a k1 <<<"$(udp_snmp $NS_A)"
+        case "$2" in *:*) k1=("$(udp6_in $NS_A)") ;; esac
+        km1="$(martian_src $NS_A)"
+        echo "$((r1 - r0)) $((m1 - m0)) $((b1 - b0)) $((k1[0] - k0[0])) $((km1 - km0))"
+    }
+    local got
+    for src in 127.0.0.1 10.51.0.1; do
+        got="$(probe "$src" "$src")"
+        echo "      from $src: AF_XDP rx, rx_martian, rx_bad_checksum, kernel UDP in, kernel in_martian_src: $got"
+        if [ "$got" = "0 0 0 0 $cnt" ]; then
+            echo "[PASS] $tag: from $src: passed to the kernel by the program, dropped and counted there (in_martian_src)"
+        else
+            fail "$tag: from $src: expected 0 0 0 0 $cnt, got $got"
+        fi
+    done
+    # IPv6 from A's own address: the kernel would accept it, so the program
+    # drops it (XDP_DROP): neither the rings nor the kernel socket get it.
+    got="$(probe own6 fd00:51::1 - fd00:51::1)"
+    echo "      from A's own IPv6 address: $got"
+    if [ "$got" = "0 0 0 0 0" ]; then
+        echo "[PASS] $tag: an IPv6 datagram from A's own address is dropped by the program"
+    else
+        fail "$tag: IPv6 own source: expected 0 0 0 0 0, got $got"
+    fi
+    got="$(probe good6 fd00:51::2 - fd00:51::1)"
+    echo "      well-formed IPv6 from B: $got"
+    if [ "$got" = "$cnt 0 0 0 0" ]; then
+        echo "[PASS] $tag: a well-formed IPv6 datagram from the peer is delivered through the rings"
+    else
+        fail "$tag: IPv6 well-formed: expected $cnt 0 0 0 0, got $got"
+    fi
+    got="$(probe ll 169.254.7.7)"
+    echo "      from 169.254.7.7: $got"
+    if [ "$got" = "0 $cnt 0 0 0" ]; then
+        echo "[PASS] $tag: a link-local source is dropped and counted as martian by the shard"
+    else
+        fail "$tag: link-local source: expected 0 $cnt 0 0 0, got $got"
+    fi
+    got="$(probe bad 10.51.0.2 bad)"
+    echo "      bad UDP checksum from 10.51.0.2: $got"
+    if [ "$got" = "0 0 $cnt 0 0" ]; then
+        echo "[PASS] $tag: a wrong UDP checksum is dropped and counted"
+    else
+        fail "$tag: bad checksum: expected 0 0 $cnt 0 0, got $got"
+    fi
+    got="$(probe good 10.51.0.2)"
+    echo "      well-formed from 10.51.0.2: $got"
+    if [ "$got" = "$cnt 0 0 0 0" ]; then
+        echo "[PASS] $tag: a well-formed datagram from the peer is delivered through the rings"
+    else
+        fail "$tag: well-formed: expected $cnt 0 0 0 0, got $got"
+    fi
+    if [ "$FAILED" -ne 0 ]; then
+        echo "--- yipd-a log"; cat "$TMP/a.log"
+    fi
+    stop_daemons
+    del_ns
+}
+
 run_ifname_case() {
     local s
     for s in 2 1; do run_ifname_shards "$s"; done
@@ -522,6 +788,26 @@ run_ifname_shards() {
     fi
     stop_daemons
     del_ns
+}
+
+# unequal: more RX queues than shards (one shard owns two), then fewer (a
+# shard owns none).
+run_unequal_case() {
+    local want
+    run_case direct 2 xdp 3
+    want="queues by shard: shard 0: 0,2; shard 1: 1"
+    if grep -q "$want" "$TMP/a.log" && grep -q "$want" "$TMP/b.log"; then
+        echo "[PASS] unequal 3 queues, 2 shards: $want"
+    else
+        fail "unequal 3 queues, 2 shards: no \"$want\" in the startup lines"
+    fi
+    run_case direct 2 xdp 1 0
+    want="queues by shard: shard 0: 0; shard 1: none (kernel socket only)"
+    if grep -q "$want" "$TMP/a.log" && grep -q "$want" "$TMP/b.log"; then
+        echo "[PASS] unequal 1 queue, 2 shards: $want"
+    else
+        fail "unequal 1 queue, 2 shards: no \"$want\" in the startup lines"
+    fi
 }
 
 for topo in $TOPOLOGIES; do

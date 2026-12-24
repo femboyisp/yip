@@ -56,6 +56,8 @@ pub enum ParseError {
     BadLength,
     /// The IPv4 header checksum is wrong.
     BadChecksum,
+    /// The UDP checksum is wrong, or zero over IPv6.
+    BadUdpChecksum,
 }
 
 #[inline]
@@ -65,12 +67,14 @@ fn be16(b: &[u8], at: usize) -> u16 {
 
 /// Find the UDP datagram in an Ethernet frame.
 ///
-/// The IPv4 header checksum is verified, as the kernel's IP layer would (it
-/// is always computed in software, so it is filled in even in copy mode). The
-/// UDP checksum is not: in copy (generic) mode the kernel may hand over a
-/// frame whose UDP checksum was never filled in (`CHECKSUM_PARTIAL` from a
-/// local or veth sender), and every tunnel payload is authenticated by its
-/// AEAD anyway.
+/// The IPv4 header checksum is verified, as the kernel's IP layer would. So
+/// is the UDP checksum, as the kernel's UDP layer would: over IPv6 always (a
+/// zero checksum is invalid there), over IPv4 unless it is zero ("none").
+/// One exception, see [`udp_checksum_ok`]: a checksum field holding just the
+/// pseudo-header sum, which is what a sender's `CHECKSUM_PARTIAL` buffer
+/// carries when it crosses a veth or virtio link without the checksum being
+/// finished; copy mode hands it over that way, without the `skb` flag that
+/// tells the kernel's own UDP layer to trust it.
 pub fn parse_udp_frame(frame: &[u8]) -> Result<UdpFrame<'_>, ParseError> {
     if frame.len() < ETH_HLEN {
         return Err(ParseError::Truncated);
@@ -107,7 +111,7 @@ fn parse_ipv4(ip: &[u8]) -> Result<UdpFrame<'_>, ParseError> {
     }
     let src = Ipv4Addr::new(ip[12], ip[13], ip[14], ip[15]);
     let dst = Ipv4Addr::new(ip[16], ip[17], ip[18], ip[19]);
-    let (sport, dport, payload) = parse_udp(&ip[ihl..total])?;
+    let (sport, dport, payload) = parse_udp(&ip[ihl..total], src.into(), dst.into())?;
     Ok(UdpFrame {
         src: SocketAddr::V4(SocketAddrV4::new(src, sport)),
         dst: SocketAddr::V4(SocketAddrV4::new(dst, dport)),
@@ -133,16 +137,19 @@ fn parse_ipv6(ip: &[u8]) -> Result<UdpFrame<'_>, ParseError> {
     s.copy_from_slice(&ip[8..24]);
     let mut d = [0u8; 16];
     d.copy_from_slice(&ip[24..40]);
-    let (sport, dport, payload) = parse_udp(&ip[IPV6_HLEN..IPV6_HLEN + plen])?;
+    let (src, dst) = (Ipv6Addr::from(s), Ipv6Addr::from(d));
+    let (sport, dport, payload) =
+        parse_udp(&ip[IPV6_HLEN..IPV6_HLEN + plen], src.into(), dst.into())?;
     Ok(UdpFrame {
-        src: SocketAddr::V6(SocketAddrV6::new(Ipv6Addr::from(s), sport, 0, 0)),
-        dst: SocketAddr::V6(SocketAddrV6::new(Ipv6Addr::from(d), dport, 0, 0)),
+        src: SocketAddr::V6(SocketAddrV6::new(src, sport, 0, 0)),
+        dst: SocketAddr::V6(SocketAddrV6::new(dst, dport, 0, 0)),
         payload,
     })
 }
 
-/// `l4` is the IP payload, already cut to the IP length.
-fn parse_udp(l4: &[u8]) -> Result<(u16, u16, &[u8]), ParseError> {
+/// `l4` is the IP payload, already cut to the IP length; `src`/`dst` the IP
+/// addresses, for the checksum's pseudo-header.
+fn parse_udp(l4: &[u8], src: IpAddr, dst: IpAddr) -> Result<(u16, u16, &[u8]), ParseError> {
     if l4.len() < UDP_HLEN {
         return Err(ParseError::Truncated);
     }
@@ -150,7 +157,84 @@ fn parse_udp(l4: &[u8]) -> Result<(u16, u16, &[u8]), ParseError> {
     if ulen < UDP_HLEN || ulen > l4.len() {
         return Err(ParseError::BadLength);
     }
+    if !udp_checksum_ok(src, dst, &l4[..ulen]) {
+        return Err(ParseError::BadUdpChecksum);
+    }
     Ok((be16(l4, 0), be16(l4, 2), &l4[UDP_HLEN..ulen]))
+}
+
+/// One's-complement sum (not folded) of the UDP pseudo-header for a datagram
+/// of `len` bytes between `src` and `dst`; mixed families sum to 0.
+fn pseudo_sum(src: IpAddr, dst: IpAddr, len: u32) -> u32 {
+    let acc = match (src, dst) {
+        (IpAddr::V4(s), IpAddr::V4(d)) => sum16(&d.octets(), sum16(&s.octets(), 0)),
+        (IpAddr::V6(s), IpAddr::V6(d)) => sum16(&d.octets(), sum16(&s.octets(), 0)),
+        _ => 0,
+    };
+    acc.wrapping_add(u32::from(IPPROTO_UDP))
+        .wrapping_add(len >> 16)
+        .wrapping_add(len & 0xffff)
+}
+
+/// Whether the received UDP datagram `udp` (header and payload, cut to the
+/// UDP length) between `src` and `dst` carries an acceptable checksum:
+/// - it sums to zero with its pseudo-header (a correct checksum); or
+/// - over IPv4, the field is 0: the sender computed none;
+/// - or the field holds exactly the folded pseudo-header sum: a
+///   `CHECKSUM_PARTIAL` buffer whose checksum the sending stack left for
+///   hardware that never ran (a veth or virtio peer on this host). The
+///   kernel trusts such a buffer by its `skb` flag, which copy mode does not
+///   pass on. A corrupted datagram matches this by chance about once in
+///   65536; every tunnel payload is authenticated by its AEAD anyway.
+pub fn udp_checksum_ok(src: IpAddr, dst: IpAddr, udp: &[u8]) -> bool {
+    if udp.len() < UDP_HLEN {
+        return false;
+    }
+    let field = be16(udp, 6);
+    if field == 0 {
+        return src.is_ipv4();
+    }
+    // UDP lengths never exceed u32.
+    let pseudo = pseudo_sum(src, dst, udp.len() as u32);
+    fold(sum16(udp, pseudo)) == 0 || field == fold16(pseudo)
+}
+
+/// Whether `src` is a source address yipd refuses to receive from. This is
+/// stricter than the kernel's martian-source filter, which, for one,
+/// accepts class E and some of `::/96`: unspecified, loopback, multicast,
+/// IPv4 `0.0.0.0/8`, class E and the limited broadcast (`240.0.0.0/4`),
+/// IPv6 `::/96` and `::ffff:0:0/96` (IPv4-compatible and -mapped, which
+/// `ipv6_rcv` drops). A link-local source is refused unless the datagram
+/// was sent to a link-local address too. (A subnet's directed broadcast is
+/// not caught here: the local-address set has no prefix lengths.)
+pub fn martian_source(src: IpAddr, dst: IpAddr) -> bool {
+    match src {
+        IpAddr::V4(s) => {
+            let o = s.octets();
+            o[0] == 0
+                || o[0] == 127
+                || o[0] >= 224
+                || (o[0] == 169 && o[1] == 254 && !is_link_local(dst))
+        }
+        IpAddr::V6(s) => {
+            let g = s.segments();
+            // ::/96 holds ::, ::1 and the IPv4-compatible addresses.
+            let v4_compat = g[..6] == [0; 6];
+            let v4_mapped = g[..5] == [0; 5] && g[5] == 0xffff;
+            v4_compat
+                || v4_mapped
+                || g[0] >> 8 == 0xff
+                || (g[0] & 0xffc0 == 0xfe80 && !is_link_local(dst))
+        }
+    }
+}
+
+/// `169.254.0.0/16` or `fe80::/10`.
+fn is_link_local(a: IpAddr) -> bool {
+    match a {
+        IpAddr::V4(a) => a.octets()[..2] == [169, 254],
+        IpAddr::V6(a) => a.segments()[0] & 0xffc0 == 0xfe80,
+    }
 }
 
 /// Header bytes [`build_udp_frame`] puts in front of a payload to `dst`.
@@ -219,21 +303,8 @@ pub fn ipv4_header_checksum(hdr: &[u8]) -> u16 {
 /// IPv6).
 pub fn udp_checksum(src: IpAddr, dst: IpAddr, udp: &[u8]) -> u16 {
     // UDP lengths never exceed u32; the IPv6 pseudo-header carries 32 bits.
-    let len = udp.len() as u32;
-    let mut acc = match (src, dst) {
-        (IpAddr::V4(s), IpAddr::V4(d)) => {
-            let acc = sum16(&s.octets(), 0);
-            sum16(&d.octets(), acc)
-        }
-        (IpAddr::V6(s), IpAddr::V6(d)) => {
-            let acc = sum16(&s.octets(), 0);
-            sum16(&d.octets(), acc)
-        }
-        // Mixed families never reach here: build_udp_frame refuses them.
-        _ => 0,
-    };
-    acc = acc.wrapping_add(u32::from(IPPROTO_UDP));
-    acc = acc.wrapping_add(len >> 16).wrapping_add(len & 0xffff);
+    // Mixed families never reach here: build_udp_frame refuses them.
+    let acc = pseudo_sum(src, dst, udp.len() as u32);
     match fold(sum16(udp, acc)) {
         0 => 0xffff,
         c => c,
@@ -895,6 +966,148 @@ mod tests {
         f
     }
 
+    /// Fill in the UDP checksum of `udp` (cut to its length) as sent from
+    /// `::1` to `::2`, [`raw_ipv6`]'s addresses.
+    fn sum6(udp: &mut [u8]) {
+        udp[6..8].fill(0);
+        let c = udp_checksum("::1".parse().unwrap(), "::2".parse().unwrap(), udp);
+        udp[6..8].copy_from_slice(&c.to_be_bytes());
+    }
+
+    fn ip(s: &str) -> IpAddr {
+        s.parse().unwrap()
+    }
+
+    #[test]
+    fn udp_checksums_are_verified_for_both_families() {
+        let (s4, d4, s6, d6) = (
+            ip("192.0.2.1"),
+            ip("192.0.2.2"),
+            ip("2001:db8::1"),
+            ip("2001:db8::2"),
+        );
+        for (s, d) in [(s4, d4), (s6, d6)] {
+            let mut u = vec![0u8; UDP_HLEN + 5];
+            u[0..2].copy_from_slice(&4000u16.to_be_bytes());
+            u[2..4].copy_from_slice(&4500u16.to_be_bytes());
+            u[4..6].copy_from_slice(&13u16.to_be_bytes());
+            u[8..].copy_from_slice(b"hello");
+            let c = udp_checksum(s, d, &u);
+            u[6..8].copy_from_slice(&c.to_be_bytes());
+            assert!(udp_checksum_ok(s, d, &u), "{s}: correct");
+            // One payload bit flipped.
+            let mut bad = u.clone();
+            bad[9] ^= 1;
+            assert!(!udp_checksum_ok(s, d, &bad), "{s}: payload bit");
+            // A pseudo-header field changed: another source.
+            let other = if s.is_ipv4() {
+                ip("192.0.2.9")
+            } else {
+                ip("2001:db8::9")
+            };
+            assert!(!udp_checksum_ok(other, d, &u), "{s}: other source");
+            // The checksum field itself off by one.
+            let mut off = u.clone();
+            off[7] ^= 1;
+            assert!(!udp_checksum_ok(s, d, &off), "{s}: field");
+            // A CHECKSUM_PARTIAL buffer: the field holds the folded
+            // pseudo-header sum.
+            let mut partial = u.clone();
+            let p = fold16(pseudo_sum(s, d, partial.len() as u32));
+            partial[6..8].copy_from_slice(&p.to_be_bytes());
+            assert!(udp_checksum_ok(s, d, &partial), "{s}: partial");
+            // Its complement is not that.
+            partial[6..8].copy_from_slice(&(!p).to_be_bytes());
+            assert!(!udp_checksum_ok(s, d, &partial) || !p == c, "{s}: !partial");
+            // A zero field: "no checksum" over IPv4, invalid over IPv6.
+            let mut zero = u.clone();
+            zero[6..8].fill(0);
+            assert_eq!(udp_checksum_ok(s, d, &zero), s.is_ipv4(), "{s}: zero");
+            // Shorter than a header.
+            assert!(!udp_checksum_ok(s, d, &u[..7]));
+        }
+        // A frame with a bad UDP checksum is refused by the parser.
+        let mut udp = [0u8; UDP_HLEN];
+        udp[4..6].copy_from_slice(&8u16.to_be_bytes());
+        udp[6..8].copy_from_slice(&0x1234u16.to_be_bytes());
+        assert_eq!(
+            parse_udp_frame(&raw_ipv4(28, IPPROTO_UDP, &udp)),
+            Err(ParseError::BadUdpChecksum)
+        );
+        assert_eq!(
+            parse_udp_frame(&raw_ipv6(8, IPPROTO_UDP, &udp)),
+            Err(ParseError::BadUdpChecksum)
+        );
+        // Zero: fine over IPv4, refused over IPv6.
+        udp[6..8].fill(0);
+        assert!(parse_udp_frame(&raw_ipv4(28, IPPROTO_UDP, &udp)).is_ok());
+        assert_eq!(
+            parse_udp_frame(&raw_ipv6(8, IPPROTO_UDP, &udp)),
+            Err(ParseError::BadUdpChecksum)
+        );
+    }
+
+    #[test]
+    fn martian_sources_are_recognised_for_both_families() {
+        let (d4, d6) = (ip("192.0.2.2"), ip("2001:db8::2"));
+        for m in [
+            "0.0.0.0",
+            "0.1.2.3",
+            "127.0.0.1",
+            "127.255.0.9",
+            "224.0.0.1",
+            "239.255.255.255",
+            "240.0.0.1",
+            "255.255.255.255",
+            "169.254.1.1",
+        ] {
+            assert!(martian_source(ip(m), d4), "{m}");
+        }
+        for ok in [
+            "1.0.0.0",
+            "126.255.255.255",
+            "128.0.0.1",
+            "223.255.255.255",
+            "169.253.0.1",
+            "169.255.0.1",
+            "10.0.0.1",
+        ] {
+            assert!(!martian_source(ip(ok), d4), "{ok}");
+        }
+        for m in [
+            "::",
+            "::1",
+            "::10.0.0.1",
+            "::ffff:10.0.0.1",
+            "ff02::1",
+            "ff0e::5",
+            "fe80::1",
+            "febf::1",
+        ] {
+            assert!(martian_source(ip(m), d6), "{m}");
+        }
+        for ok in [
+            "2001:db8::1",
+            "fec0::1",
+            "fe7f::1",
+            "1::",
+            "::1:0:0:1",
+            "0:0:0:0:0:fffe:a00:1",
+            "0:0:0:0:1:ffff:a00:1",
+            "fc00::1",
+        ] {
+            assert!(!martian_source(ip(ok), d6), "{ok}");
+        }
+        // Link-local sources are fine when sent to a link-local address.
+        assert!(!martian_source(ip("169.254.1.1"), ip("169.254.9.9")));
+        assert!(!martian_source(ip("fe80::1"), ip("fe80::2")));
+        assert!(!martian_source(ip("fe80::1"), ip("febf::2")));
+        assert!(martian_source(ip("fe80::1"), ip("fec0::2")));
+        assert!(martian_source(ip("169.254.1.1"), ip("169.255.9.9")));
+        // But loopback is martian even to a link-local destination.
+        assert!(martian_source(ip("127.0.0.1"), ip("169.254.9.9")));
+    }
+
     #[test]
     fn parse_boundaries_are_exact() {
         // Exactly an Ethernet header: classified by ethertype, not truncated.
@@ -946,7 +1159,9 @@ mod tests {
         assert_eq!(p.payload, b"");
         assert_eq!(p.src, v4([10, 0, 0, 1], 1111));
         assert_eq!(p.dst, v4([10, 0, 0, 2], 2222));
-        let f6 = raw_ipv6(8, IPPROTO_UDP, &udp);
+        let mut udp6 = udp;
+        sum6(&mut udp6);
+        let f6 = raw_ipv6(8, IPPROTO_UDP, &udp6);
         let p = parse_udp_frame(&f6).unwrap();
         assert_eq!(p.payload, b"");
         assert_eq!(p.src.port(), 1111);
@@ -971,6 +1186,7 @@ mod tests {
         udp[2..4].copy_from_slice(&9u16.to_be_bytes());
         udp[4..6].copy_from_slice(&11u16.to_be_bytes());
         udp[8..].copy_from_slice(b"abc");
+        sum6(&mut udp);
         // Exact fit.
         let f = raw_ipv6(11, IPPROTO_UDP, &udp);
         assert_eq!(parse_udp_frame(&f).unwrap().payload, b"abc");

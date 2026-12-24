@@ -404,8 +404,25 @@ pub struct XdpPathCounters {
     pub tx_ring_full: u64,
     /// Of `tx_kernel_fallbacks`: the frame could not be built.
     pub tx_build_errors: u64,
-    /// Failed send calls (TX kick or kernel socket).
+    /// Of `tx_kernel_fallbacks`: the TX ring was stalled, after a hard kick
+    /// error (link down) or after the kernel held a frame 2 s without
+    /// completing it (and a kick to nudge it did not help).
+    pub tx_stalled: u64,
+    /// Failed send calls (TX kick or kernel socket), plus staged frames the
+    /// TX ring had no room for (dropped; never expected), plus the datagrams
+    /// the kernel held when the TX ring was stalled for making no progress
+    /// (once per stall).
     pub tx_errors: u64,
+    /// Frames received over more than one descriptor (multi-buffer, #542).
+    pub rx_multi_buffer: u64,
+    /// Frames sent over more than one descriptor (multi-buffer, #542).
+    pub tx_multi_buffer: u64,
+    /// Redirected datagrams from a martian source (loopback, multicast,
+    /// broadcast, unspecified, reserved) or this host's own address
+    /// (dropped).
+    pub rx_martian: u64,
+    /// Redirected datagrams with a wrong UDP checksum (dropped).
+    pub rx_bad_checksum: u64,
 }
 
 /// The adaptive FEC controller's state, summed over established peers (#522).
@@ -646,6 +663,10 @@ pub enum ControlResponse {
         /// AF_XDP data path counters (#531); absent from older daemons.
         #[serde(default)]
         path: XdpPathCounters,
+        /// Why zero-copy is not in use when it was tried (refused, busy,
+        /// or only some queues bound zero-copy); absent from older daemons.
+        #[serde(default)]
+        zero_copy_refused: Option<String>,
     },
     Metrics {
         ok: bool,

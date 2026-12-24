@@ -520,7 +520,7 @@ yipd --crypto-workers 4 /etc/yip/yipd.conf
 | :--- | :--- | :--- | :--- | :--- | :---: | :--- |
 | **Tier 1 (Default)** | **Vectorized `epoll` + GSO/GRO** | Linux 3.10+ (5.x+ recommended) | None (Generic Linux / VPS) | `CAP_NET_ADMIN` (standard TUN) | See the WAN and netns figures above | **Default production engine.** |
 | **Tier 2** | **`io_uring` Rings** | Linux 5.11+ (6.x+ recommended) | Modern Kernel | `CAP_NET_ADMIN` | Not measured | Asynchronous ring engine; single-shot `recvmsg` receives, runs single-shard. |
-| **Tier 3 (Opt-in, #537)** | **`AF_XDP` (XSK)** | - | - | `CAP_NET_ADMIN` + `CAP_BPF` | Pending re-measurement (0.3.0 EC2 run) | Opt-in `driver=xdp`; in copy mode slower than the kernel socket. |
+| **Tier 3 (Opt-in, #537)** | **`AF_XDP` (XSK)** | Linux 5.4+ (6.6+ for multi-buffer) | Zero-copy needs a driver with it (on EC2, Amazon's out-of-tree ENA driver); copy mode runs anywhere | `CAP_NET_ADMIN` + `CAP_BPF` | Pending re-measurement (0.3.0 EC2 run) | Opt-in `driver=xdp`: UMEM rings bound per RX queue, with an XDP redirect program; falls back to the kernel UDP socket when setup fails. In copy mode slower than the kernel socket. |
 
 ---
 

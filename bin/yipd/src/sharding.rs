@@ -191,8 +191,8 @@ use std::os::fd::{AsRawFd, RawFd};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use yip_io::af_xdp::{
-    open_xdp_data_path, NextHopEvent, XdpCounters, XdpDataPath, XdpPath, XskBindMode,
-    XskQueueConfig,
+    open_xdp_data_path, NextHopEvent, TxRingNote, TxStallCause, XdpCounters, XdpDataPath, XdpPath,
+    XskBindMode, XskQueueConfig,
 };
 
 /// What the AF_XDP data path came up with, for the startup line and
@@ -202,6 +202,8 @@ struct XdpSummary {
     ifname: String,
     configured_mode: crate::control::XdpMode,
     bound_mode: XskBindMode,
+    /// Queues bound zero-copy; some but not all is a mixed bind.
+    zero_copy_queues: Vec<u32>,
     attached_mode: &'static str,
     /// Frames one TX kick sends.
     tx_budget: u32,
@@ -210,6 +212,79 @@ struct XdpSummary {
     shard_queues: Vec<Vec<u32>>,
     chunk_size: usize,
     chunks_per_queue: usize,
+    /// Sockets bound with `XDP_USE_SG` (#542).
+    multi_buffer: bool,
+    /// Sockets bound with `XDP_USE_NEED_WAKEUP`.
+    need_wakeup: bool,
+    /// Redirect program loaded with `BPF_F_XDP_HAS_FRAGS` (#542).
+    frags_program: bool,
+    /// Why the kernel refused the frags-aware program, when it was asked
+    /// for (native mode).
+    frags_refused: Option<String>,
+    /// Why native mode was refused, when auto mode fell back to generic.
+    native_refused: Option<String>,
+    /// Why a zero-copy bind that was tried was refused (#540).
+    zero_copy_refused: Option<String>,
+}
+
+impl XdpSummary {
+    /// Some queues bound zero-copy and the rest copy.
+    fn mixed_bind(&self) -> bool {
+        !self.zero_copy_queues.is_empty() && self.zero_copy_queues.len() < self.queues as usize
+    }
+
+    /// Why zero-copy is not in use on every queue, for `yipctl xdp status`:
+    /// in a mixed bind, which queues have it and why the rest do not; else
+    /// the refusal (or busy fallback), if zero-copy was tried.
+    fn zero_copy_note(&self) -> Option<String> {
+        if self.bound_mode == XskBindMode::ZeroCopy {
+            return None;
+        }
+        if self.mixed_bind() {
+            let q: Vec<String> = self.zero_copy_queues.iter().map(u32::to_string).collect();
+            let rest = self
+                .zero_copy_refused
+                .as_ref()
+                .map_or_else(String::new, |r| format!("; the rest: {r}"));
+            return Some(format!("zero-copy on queues {} only{rest}", q.join(",")));
+        }
+        self.zero_copy_refused.clone()
+    }
+
+    /// The bind mode for every queue: "zero-copy", "copy", or "mixed".
+    fn bound_text(&self) -> String {
+        if self.mixed_bind() {
+            "mixed".to_string()
+        } else {
+            self.bound_mode.to_string()
+        }
+    }
+
+    /// How the sockets were bound beyond the mode: which queues are
+    /// zero-copy in a mixed bind, "multi-buffer" or "single-buffer", and
+    /// "need-wakeup" when set.
+    fn bind_features(&self) -> String {
+        let mut f = Vec::new();
+        if self.mixed_bind() {
+            let q: Vec<String> = self.zero_copy_queues.iter().map(u32::to_string).collect();
+            f.push(format!(
+                "zero-copy on queues {}, copy on the rest",
+                q.join(",")
+            ));
+        }
+        f.push(
+            if self.multi_buffer {
+                "multi-buffer"
+            } else {
+                "single-buffer"
+            }
+            .to_string(),
+        );
+        if self.need_wakeup {
+            f.push("need-wakeup".to_string());
+        }
+        f.join(", ")
+    }
 }
 
 /// The startup line for `driver=xdp`: the interface, and either what was
@@ -241,14 +316,29 @@ fn xdp_startup_note(
                 .join("; ");
             return format!(
                 "yipd: driver=xdp (xdp_mode={mode}): AF_XDP data path on {}: {} RX queue{}, \
-                 sockets bound in {} mode, XDP program attached in {} mode, {} frames per TX \
-                 kick; queues by shard: {shards}",
+                 {}-byte chunks, sockets bound in {} mode ({}), XDP program attached in {} \
+                 mode ({}{}), {} frames per TX kick{}; queues by shard: {shards}",
                 s.ifname,
                 s.queues,
                 if s.queues == 1 { "" } else { "s" },
-                s.bound_mode,
+                s.chunk_size,
+                s.bound_text(),
+                s.bind_features(),
                 s.attached_mode,
+                match (s.frags_program, &s.frags_refused) {
+                    (true, _) => "frags-aware".to_string(),
+                    (false, Some(e)) => format!("single-buffer program; frags-aware refused: {e}"),
+                    (false, None) => "single-buffer program".to_string(),
+                },
+                match &s.native_refused {
+                    Some(e) => format!("; native refused: {e}"),
+                    None => String::new(),
+                },
                 s.tx_budget,
+                match &s.zero_copy_refused {
+                    Some(e) => format!(" (zero-copy bind refused: {e})"),
+                    None => String::new(),
+                },
             );
         }
         (Some(ifname), Some(Err(e))) => format!("AF_XDP setup on {ifname} failed: {e}"),
@@ -308,6 +398,39 @@ fn next_hop_note(ifname: &str, ev: &NextHopEvent) -> String {
         NextHopEvent::Unresolved { dst, reason } => format!(
             "yipd: driver=xdp: {dst} is not reachable through AF_XDP yet ({reason}); \
              using the kernel UDP socket for it"
+        ),
+    }
+}
+
+/// A TX ring stalled (traffic moves to the kernel socket) or drained
+/// again (#545: the fallback is not silent).
+fn tx_ring_note(ifname: &str, note: &TxRingNote) -> String {
+    match note {
+        TxRingNote::Stalled {
+            queue,
+            cause,
+            stranded,
+        } => {
+            let why = match cause {
+                TxStallCause::KickError(e) => format!("the TX kick failed: {e}"),
+                TxStallCause::NoProgress => {
+                    "the kernel completed nothing for 2 s, nor after a nudge".to_string()
+                }
+            };
+            format!(
+                "yipd: driver=xdp: TX ring of queue {queue} on {ifname} stalled ({why}); \
+                 {stranded} datagrams left with the kernel; sending on the kernel UDP \
+                 socket until it drains (noted at most once a minute)"
+            )
+        }
+        TxRingNote::Draining { queue } => format!(
+            "yipd: driver=xdp: TX ring of queue {queue} on {ifname} completes frames again; \
+             back on AF_XDP"
+        ),
+        TxRingNote::ChunksLost { queue, chunks } => format!(
+            "yipd: driver=xdp: the kernel never completed any of queue {queue}'s {chunks} TX \
+             chunks on {ifname} (the driver keeps sent frames without completing them); \
+             sending that queue's datagrams on the kernel UDP socket until one comes back"
         ),
     }
 }
@@ -431,6 +554,27 @@ fn xsk_arm_change(spin: bool, armed: bool, xsk_fds: &[RawFd]) -> Option<bool> {
     }
 }
 
+/// True the first time it sees `flag` clear, and sets it: a warn-once latch.
+fn first_time(flag: &mut bool) -> bool {
+    !std::mem::replace(flag, true)
+}
+
+/// Add (`arm`) or remove every fd in `fds` with `op`, all of them even if
+/// some fail; returns the first error.
+fn rearm_xsk(
+    arm: bool,
+    fds: &[RawFd],
+    mut op: impl FnMut(bool, RawFd) -> io::Result<()>,
+) -> Option<io::Error> {
+    let mut first = None;
+    for &fd in fds {
+        if let Err(e) = op(arm, fd) {
+            first.get_or_insert(e);
+        }
+    }
+    first
+}
+
 /// Whether the AF_XDP RX rings have something: epoll said so (`epoll_ready`),
 /// else `ring_ready` (asked only then) looks at the rings.
 fn xsk_rx_pending(epoll_ready: bool, ring_ready: impl FnOnce() -> bool) -> bool {
@@ -451,11 +595,13 @@ enum RxStep {
 }
 
 /// Drain the AF_XDP RX rings (`xsk_ready`) and the kernel UDP socket
-/// (`udp_ready`, which still gets whatever the redirect passes), at most
-/// `max_batches` batches: each batch comes from the rings while they have
-/// any, else from the kernel socket, until neither has more. `rx` does each
-/// [`RxStep`]. Returns the datagrams received, or `None` when neither was
-/// ready.
+/// (`udp_ready`, which still gets whatever the redirect passes: fragments,
+/// oversized frames, IPv6 with extension headers, the first datagrams of a
+/// new peer), for at most `max_batches` rounds. Each round takes a batch
+/// from each source that still has any, so a busy ring cannot starve the
+/// kernel socket (whose buffer would overflow), and stops once neither has
+/// more. `rx` does each [`RxStep`]. Returns the datagrams received, or
+/// `None` when neither was ready.
 fn drain_udp_rx(
     xsk_ready: bool,
     udp_ready: bool,
@@ -469,27 +615,30 @@ fn drain_udp_rx(
     let mut xsk_open = xsk_ready;
     let mut kernel_open = udp_ready;
     for _ in 0..max_batches {
-        let mut count = 0;
-        if xsk_open {
-            count = rx(RxStep::Xsk)?;
-            xsk_open = count > 0;
+        if !xsk_open && !kernel_open {
+            break;
         }
-        if count == 0 && kernel_open {
+        if xsk_open {
+            let n = rx(RxStep::Xsk)?;
+            xsk_open = n > 0;
+            if n > 0 {
+                packets = packets.wrapping_add(n as u64);
+                rx(RxStep::Handle(n))?;
+            }
+        }
+        if kernel_open {
             match rx(RxStep::Kernel) {
                 Ok(0) => kernel_open = false,
-                Ok(n) => count = n,
-                Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
-                    kernel_open = false;
+                Ok(n) => {
+                    packets = packets.wrapping_add(n as u64);
+                    rx(RxStep::Handle(n))?;
                 }
-                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => kernel_open = false,
+                // Retried next round.
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
                 Err(e) => return Err(e),
             }
         }
-        if count == 0 {
-            break;
-        }
-        packets = packets.wrapping_add(count as u64);
-        rx(RxStep::Handle(count))?;
     }
     Ok(Some(packets))
 }
@@ -503,9 +652,10 @@ fn publish_xdp_state(
     let k = counters.kernel_totals();
     state.configured_mode = summary.configured_mode;
     state.interface = Some(summary.ifname.clone());
-    state.bound_mode = summary.bound_mode.to_string();
+    state.bound_mode = summary.bound_text();
     state.attached_mode = summary.attached_mode.to_string();
     state.zero_copy_supported = summary.bound_mode == XskBindMode::ZeroCopy;
+    state.zero_copy_refused = summary.zero_copy_note();
     state.queues_count = summary.queues as usize;
     state.umem_slabs = summary.queues as usize;
     state.umem_chunk_size = summary.chunk_size;
@@ -513,7 +663,11 @@ fn publish_xdp_state(
     state.fill_ring_drops = k.rx_fill_ring_empty_descs;
     state.rx_ring_drops = k.rx_ring_full + k.rx_dropped;
     // Only what the kernel dropped: a datagram that found the TX ring full
-    // went to the kernel socket instead (`tx_kernel_fallbacks`).
+    // went to the kernel socket instead (`tx_kernel_fallbacks`). The kernel
+    // never completes an invalid TX descriptor, so each of these also took
+    // a UMEM chunk out of the TX pool for good: the pool has shrunk by this
+    // many (a ring bug if it is ever non-zero; yipd only writes descriptors
+    // inside its UMEM).
     state.tx_ring_drops = k.tx_invalid_descs;
     // The kernel keeps no completion-ring counter, and the ring cannot
     // overflow: it is as large as the TX chunk pool.
@@ -525,7 +679,12 @@ fn publish_xdp_state(
     state.path.tx_kernel_fallbacks = counters.tx_kernel.load(Ordering::Relaxed);
     state.path.tx_ring_full = counters.tx_ring_full.load(Ordering::Relaxed);
     state.path.tx_build_errors = counters.tx_build_errors.load(Ordering::Relaxed);
+    state.path.tx_stalled = counters.tx_stalled.load(Ordering::Relaxed);
     state.path.tx_errors = counters.tx_errors.load(Ordering::Relaxed);
+    state.path.rx_multi_buffer = counters.rx_multi_buffer.load(Ordering::Relaxed);
+    state.path.tx_multi_buffer = counters.tx_multi_buffer.load(Ordering::Relaxed);
+    state.path.rx_martian = counters.rx_martian.load(Ordering::Relaxed);
+    state.path.rx_bad_checksum = counters.rx_bad_checksum.load(Ordering::Relaxed);
     state.rx_packets = counters.rx_packets.load(Ordering::Relaxed);
     state.tx_packets = counters.tx_packets.load(Ordering::Relaxed);
     state.rx_bytes = counters.rx_bytes.load(Ordering::Relaxed);
@@ -536,18 +695,26 @@ fn publish_xdp_state(
 fn xdp_counters_note(c: &XdpCounters) -> String {
     let k = c.kernel_totals();
     format!(
-        "yipd: driver=xdp: AF_XDP rx {} tx {} datagrams; kernel socket rx {} tx {} \
-         (of which tx ring full {}, frame build failed {}); rx malformed {} not local {}; \
+        "yipd: driver=xdp: AF_XDP rx {} tx {} datagrams (multi-buffer rx {} tx {}); \
+         kernel socket rx {} tx {} \
+         (of which tx ring full {}, frame build failed {}, ring stalled {}); rx malformed {} \
+         not local {} \
+         martian {} bad checksum {}; \
          send errors {}; kernel: rx dropped {} rx_ring_full {} fill_empty {} \
-         invalid rx {} tx {} tx_ring_empty {}",
+         invalid rx {} tx {} (TX chunks lost) tx_ring_empty {}",
         c.rx_packets.load(Ordering::Relaxed),
         c.tx_packets.load(Ordering::Relaxed),
+        c.rx_multi_buffer.load(Ordering::Relaxed),
+        c.tx_multi_buffer.load(Ordering::Relaxed),
         c.rx_kernel.load(Ordering::Relaxed),
         c.tx_kernel.load(Ordering::Relaxed),
         c.tx_ring_full.load(Ordering::Relaxed),
         c.tx_build_errors.load(Ordering::Relaxed),
+        c.tx_stalled.load(Ordering::Relaxed),
         c.rx_malformed.load(Ordering::Relaxed),
         c.rx_not_local.load(Ordering::Relaxed),
+        c.rx_martian.load(Ordering::Relaxed),
+        c.rx_bad_checksum.load(Ordering::Relaxed),
         c.tx_errors.load(Ordering::Relaxed),
         k.rx_dropped,
         k.rx_ring_full,
@@ -562,10 +729,17 @@ fn xdp_counters_note(c: &XdpCounters) -> String {
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct XdpOpened {
     bound_mode: XskBindMode,
+    zero_copy_queues: Vec<u32>,
     attached_mode: &'static str,
     tx_budget: u32,
     queues: u32,
     shard_queues: Vec<Vec<u32>>,
+    multi_buffer: bool,
+    need_wakeup: bool,
+    frags_program: bool,
+    frags_refused: Option<String>,
+    native_refused: Option<String>,
+    zero_copy_refused: Option<String>,
 }
 
 impl XdpOpened {
@@ -573,11 +747,63 @@ impl XdpOpened {
     fn of(dp: &XdpDataPath) -> Self {
         Self {
             bound_mode: dp.bound_mode,
+            zero_copy_queues: dp.zero_copy_queues.clone(),
             attached_mode: yip_io::bpf::xdp_mode_name(dp.filter.attached_flags()),
             tx_budget: dp.tx_budget,
             queues: dp.queues,
             shard_queues: dp.paths.iter().map(XdpPath::queue_ids).collect(),
+            multi_buffer: dp.multi_buffer,
+            need_wakeup: dp.need_wakeup,
+            frags_program: dp.filter.frags(),
+            frags_refused: dp.filter.frags_refused().map(str::to_string),
+            native_refused: dp.filter.native_refused().map(str::to_string),
+            zero_copy_refused: dp.zero_copy_refused.clone(),
         }
+    }
+}
+
+/// The AF_XDP queue sizes: the defaults, with the chunk size from
+/// `YIP_XDP_CHUNK_SIZE` (`env`) when it is 2048 or 4096. 2048-byte chunks
+/// halve the UMEM (8 MiB per RX queue instead of 16); a frame longer than
+/// one then spans two descriptors on a multi-buffer socket (#542), and goes
+/// on the kernel socket on one without. Anything else is ignored, with a
+/// warning to print.
+fn xdp_queue_config(env: Option<&str>) -> (XskQueueConfig, Option<String>) {
+    let mut cfg = XskQueueConfig::default();
+    let warn = match env.map(str::trim) {
+        None | Some("") => None,
+        Some(v) => match v.parse::<usize>() {
+            Ok(n @ (2048 | 4096)) => {
+                cfg.chunk_size = n;
+                None
+            }
+            _ => Some(format!(
+                "yipd: warning: YIP_XDP_CHUNK_SIZE={v} ignored (2048 or 4096); using {}",
+                cfg.chunk_size
+            )),
+        },
+    };
+    (cfg, warn)
+}
+
+/// The mode the AF_XDP sockets bind for: `xdp_mode` (`mode`), unless
+/// `YIP_XDP_BIND=copy` (`env`) asks for a copy bind whatever the attach
+/// mode, as on a driver without zero-copy (to compare the two on one NIC;
+/// #540). `generic` binds copy only, every other mode tries zero-copy
+/// first. Anything else in `env` is ignored, with a warning to print.
+fn xdp_bind_mode<'a>(
+    mode: Option<&'a str>,
+    env: Option<&str>,
+) -> (Option<&'a str>, Option<String>) {
+    match env.map(str::trim) {
+        None | Some("") => (mode, None),
+        Some(v) if v.eq_ignore_ascii_case("copy") => (Some("generic"), None),
+        Some(v) => (
+            mode,
+            Some(format!(
+                "yipd: warning: YIP_XDP_BIND={v} ignored (only copy is known)"
+            )),
+        ),
     }
 }
 
@@ -608,19 +834,33 @@ fn setup_xdp<D>(
         .and_then(|m| m.parse::<crate::control::XdpMode>().ok())
         .unwrap_or(crate::control::XdpMode::Auto);
     let flags = configured_mode.to_flags();
-    let cfg = XskQueueConfig::default();
-    match open(&ifname, mode, flags, cfg) {
+    let (cfg, warn) = xdp_queue_config(std::env::var("YIP_XDP_CHUNK_SIZE").ok().as_deref());
+    if let Some(w) = warn {
+        eprintln!("{w}");
+    }
+    let (bind_mode, warn) = xdp_bind_mode(mode, std::env::var("YIP_XDP_BIND").ok().as_deref());
+    if let Some(w) = warn {
+        eprintln!("{w}");
+    }
+    match open(&ifname, bind_mode, flags, cfg) {
         Ok((dp, opened)) => {
             let summary = XdpSummary {
                 ifname: ifname.clone(),
                 configured_mode,
                 bound_mode: opened.bound_mode,
+                zero_copy_queues: opened.zero_copy_queues,
                 attached_mode: opened.attached_mode,
                 tx_budget: opened.tx_budget,
                 queues: opened.queues,
                 shard_queues: opened.shard_queues,
                 chunk_size: cfg.chunk_size,
                 chunks_per_queue: chunks_per_queue(&cfg),
+                multi_buffer: opened.multi_buffer,
+                need_wakeup: opened.need_wakeup,
+                frags_program: opened.frags_program,
+                frags_refused: opened.frags_refused,
+                native_refused: opened.native_refused,
+                zero_copy_refused: opened.zero_copy_refused,
             };
             eprintln!(
                 "{}",
@@ -1875,6 +2115,7 @@ pub fn run_sharded(config: Config, num_shards: usize) -> io::Result<()> {
                 // sleeps; adding a socket that is already readable reports it
                 // at once, so nothing that arrived meanwhile is missed.
                 let mut xsk_armed = true;
+                let mut rearm_warned = false;
                 let xdp_ifname = xdp_summary
                     .as_ref()
                     .map(|s| s.ifname.clone())
@@ -1961,11 +2202,20 @@ pub fn run_sharded(config: Config, num_shards: usize) -> io::Result<()> {
                     let xsk_tx_backlog = xdp_path.as_mut().is_some_and(XdpPath::tx_pending);
                     let spin = reactor_spins(is_busy_polling, xsk_tx_backlog);
                     if let Some(arm) = xsk_arm_change(spin, xsk_armed, &xsk_fds) {
-                        for &fd in &xsk_fds {
-                            if arm {
-                                poller.add(fd, fd as u64)?;
+                        // A failed re-arm is retried by the next change and
+                        // must not stop the shard: say so once.
+                        if let Some(e) = rearm_xsk(arm, &xsk_fds, |a, fd| {
+                            if a {
+                                poller.rearm(fd, fd as u64)
                             } else {
-                                poller.remove(fd)?;
+                                poller.disarm(fd)
+                            }
+                        }) {
+                            if first_time(&mut rearm_warned) {
+                                eprintln!(
+                                    "yipd: warning: driver=xdp: shard {shard_id}: epoll \
+                                     re-arm of the AF_XDP sockets failed: {e}; continuing"
+                                );
                             }
                         }
                         xsk_armed = arm;
@@ -2439,6 +2689,9 @@ pub fn run_sharded(config: Config, num_shards: usize) -> io::Result<()> {
                                 for ev in p.drain_events() {
                                     eprintln!("{}", next_hop_note(&xdp_ifname, &ev));
                                 }
+                                for note in p.drain_tx_notes() {
+                                    eprintln!("{}", tx_ring_note(&xdp_ifname, &note));
+                                }
                                 if xdp_stats_due(now.duration_since(xdp_last_stats)) {
                                     xdp_last_stats = now;
                                     p.publish_kernel_stats();
@@ -2601,22 +2854,133 @@ mod tests {
         // attach modes, and which shard reads which queue.
         let summary = XdpSummary {
             ifname: "ens5".to_string(),
-            configured_mode: crate::control::XdpMode::Generic,
+            configured_mode: crate::control::XdpMode::Native,
             bound_mode: XskBindMode::Copy,
-            attached_mode: "generic",
+            zero_copy_queues: vec![],
+            attached_mode: "native",
             tx_budget: 2048,
             queues: 2,
             shard_queues: vec![vec![0], vec![1], vec![]],
             chunk_size: 4096,
             chunks_per_queue: 4096,
+            multi_buffer: true,
+            need_wakeup: true,
+            frags_program: true,
+            frags_refused: None,
+            native_refused: None,
+            zero_copy_refused: None,
         };
-        let up = xdp_startup_note(Some("ens5"), Some("generic"), Some(Ok(&summary)));
+        let up = xdp_startup_note(Some("ens5"), Some("native"), Some(Ok(&summary)));
         assert_eq!(
             up,
-            "yipd: driver=xdp (xdp_mode=generic): AF_XDP data path on ens5: 2 RX queues, \
-             sockets bound in copy mode, XDP program attached in generic mode, 2048 frames \
-             per TX kick; queues by shard: shard 0: 0; shard 1: 1; shard 2: none (kernel \
-             socket only)"
+            "yipd: driver=xdp (xdp_mode=native): AF_XDP data path on ens5: 2 RX queues, \
+             4096-byte chunks, sockets bound in copy mode (multi-buffer, need-wakeup), XDP \
+             program attached in native mode (frags-aware), 2048 frames per TX kick; queues \
+             by shard: shard 0: 0; shard 1: 1; shard 2: none (kernel socket only)"
+        );
+        // A kernel without multi-buffer or need-wakeup, and a program
+        // loaded without frags: the line says so.
+        let old = XdpSummary {
+            multi_buffer: false,
+            need_wakeup: false,
+            frags_program: false,
+            frags_refused: None,
+            queues: 1,
+            chunk_size: 2048,
+            configured_mode: crate::control::XdpMode::Generic,
+            attached_mode: "generic",
+            ..summary.clone()
+        };
+        let up = xdp_startup_note(Some("ens5"), Some("generic"), Some(Ok(&old)));
+        assert!(
+            up.contains(
+                "1 RX queue, 2048-byte chunks, sockets bound in copy mode (single-buffer), \
+                 XDP program attached in generic mode (single-buffer program),"
+            ),
+            "{up}"
+        );
+        // A refused frags-aware program is named.
+        let no_frags = XdpSummary {
+            frags_program: false,
+            frags_refused: Some("Invalid argument (os error 22)".to_string()),
+            ..summary.clone()
+        };
+        let up = xdp_startup_note(Some("ens5"), Some("native"), Some(Ok(&no_frags)));
+        assert!(
+            up.contains(
+                "(single-buffer program; frags-aware refused: Invalid argument (os error 22))"
+            ),
+            "{up}"
+        );
+        // Auto mode that fell back to generic says why native was refused.
+        let fell_back = XdpSummary {
+            configured_mode: crate::control::XdpMode::Auto,
+            attached_mode: "generic",
+            frags_program: false,
+            native_refused: Some("Numerical result out of range (os error 34)".to_string()),
+            ..summary.clone()
+        };
+        let up = xdp_startup_note(Some("ens5"), None, Some(Ok(&fell_back)));
+        assert!(
+            up.contains(
+                "XDP program attached in generic mode (single-buffer program; native refused: \
+                 Numerical result out of range (os error 34)), 2048 frames"
+            ),
+            "{up}"
+        );
+        // A mixed bind says so and names the zero-copy queues, not the
+        // last queue's mode.
+        let mixed = XdpSummary {
+            zero_copy_queues: vec![1],
+            ..summary.clone()
+        };
+        let up = xdp_startup_note(Some("ens5"), Some("native"), Some(Ok(&mixed)));
+        assert!(
+            up.contains(
+                "sockets bound in mixed mode (zero-copy on queues 1, copy on the rest, \
+                 multi-buffer"
+            ),
+            "{up}"
+        );
+        let all_zc = XdpSummary {
+            bound_mode: XskBindMode::ZeroCopy,
+            zero_copy_queues: vec![0, 1],
+            ..summary.clone()
+        };
+        let up = xdp_startup_note(Some("ens5"), Some("native"), Some(Ok(&all_zc)));
+        assert!(
+            up.contains("sockets bound in zero-copy mode (multi-buffer"),
+            "{up}"
+        );
+        // A zero-copy bind that stayed busy: said once, not "zero-copy
+        // bind refused: zero-copy bind busy".
+        let busy = XdpSummary {
+            zero_copy_refused: Some(
+                "busy (Device or resource busy (os error 16)), so bound in copy mode".to_string(),
+            ),
+            ..summary.clone()
+        };
+        let up = xdp_startup_note(Some("ens5"), Some("native"), Some(Ok(&busy)));
+        assert!(
+            up.contains(
+                "(zero-copy bind refused: busy (Device or resource busy (os error 16)), so \
+                 bound in copy mode)"
+            ),
+            "{up}"
+        );
+        assert_eq!(up.matches("zero-copy").count(), 1, "{up}");
+        // A refused zero-copy bind is named.
+        let refused = XdpSummary {
+            zero_copy_refused: Some("Invalid argument (os error 22)".to_string()),
+            ..summary.clone()
+        };
+        let up = xdp_startup_note(Some("ens5"), Some("native"), Some(Ok(&refused)));
+        assert!(
+            up.contains(
+                "2048 frames per TX kick (zero-copy bind refused: Invalid argument (os error \
+                 22)); queues by shard:"
+            ),
+            "{up}"
         );
 
         // #529: when it cannot come up, the line says why and that the tunnel
@@ -2665,6 +3029,42 @@ mod tests {
                 "{note}"
             );
         }
+    }
+
+    #[test]
+    fn tx_ring_notes_name_the_queue_the_cause_and_the_stranded_datagrams() {
+        let kick = TxRingNote::Stalled {
+            queue: 3,
+            cause: TxStallCause::KickError("Network is down (os error 100)".to_string()),
+            stranded: 7,
+        };
+        assert_eq!(
+            tx_ring_note("ens5", &kick),
+            "yipd: driver=xdp: TX ring of queue 3 on ens5 stalled (the TX kick failed: \
+             Network is down (os error 100)); 7 datagrams left with the kernel; sending on \
+             the kernel UDP socket until it drains (noted at most once a minute)"
+        );
+        let wedged = TxRingNote::Stalled {
+            queue: 0,
+            cause: TxStallCause::NoProgress,
+            stranded: 0,
+        };
+        assert!(tx_ring_note("ens5", &wedged).contains(
+            "queue 0 on ens5 stalled (the kernel completed nothing for 2 s, nor after a \
+             nudge); 0 datagrams"
+        ));
+        assert!(tx_ring_note(
+            "ens5",
+            &TxRingNote::ChunksLost {
+                queue: 1,
+                chunks: 2048
+            }
+        )
+        .contains("never completed any of queue 1's 2048 TX chunks on ens5"));
+        assert_eq!(
+            tx_ring_note("ens5", &TxRingNote::Draining { queue: 3 }),
+            "yipd: driver=xdp: TX ring of queue 3 on ens5 completes frames again; back on AF_XDP"
+        );
     }
 
     #[test]
@@ -4237,6 +4637,38 @@ mod tests {
     }
 
     #[test]
+    fn first_time_is_true_once() {
+        let mut warned = false;
+        assert!(first_time(&mut warned));
+        assert!(warned);
+        assert!(!first_time(&mut warned));
+        assert!(!first_time(&mut warned));
+    }
+
+    #[test]
+    fn rearm_xsk_tries_every_fd_and_keeps_the_first_error() {
+        let mut seen = Vec::new();
+        let err = rearm_xsk(true, &[3, 4, 5], |arm, fd| {
+            seen.push((arm, fd));
+            if fd == 3 {
+                Ok(())
+            } else {
+                Err(io::Error::from_raw_os_error(fd))
+            }
+        });
+        assert_eq!(seen, [(true, 3), (true, 4), (true, 5)]);
+        assert_eq!(err.and_then(|e| e.raw_os_error()), Some(4));
+        let mut seen = Vec::new();
+        assert!(rearm_xsk(false, &[7], |arm, fd| {
+            seen.push((arm, fd));
+            Ok(())
+        })
+        .is_none());
+        assert_eq!(seen, [(false, 7)]);
+        assert!(rearm_xsk(true, &[], |_, _| Err(io::Error::other("x"))).is_none());
+    }
+
+    #[test]
     fn drain_udp_rx_reads_nothing_when_nothing_is_ready() {
         let mut rx = FakeRx::new(&[], vec![]);
         assert_eq!(rx.run(false, false, 8).unwrap(), None);
@@ -4244,9 +4676,10 @@ mod tests {
     }
 
     #[test]
-    fn drain_udp_rx_takes_the_rings_first_then_the_kernel_socket() {
+    fn drain_udp_rx_takes_a_batch_from_each_source_every_round() {
         use RxStep::{Handle, Kernel, Xsk};
-        // Both ready: rings until empty, then the kernel socket until empty.
+        // Both ready: a ring batch, then a kernel batch, each round, until
+        // both are empty.
         let mut rx = FakeRx::new(&[3, 2, 0], vec![Ok(4), Ok(0)]);
         assert_eq!(rx.run(true, true, 8).unwrap(), Some(9));
         assert_eq!(
@@ -4254,12 +4687,12 @@ mod tests {
             [
                 Xsk,
                 Handle(3),
-                Xsk,
-                Handle(2),
-                Xsk,
                 Kernel,
                 Handle(4),
-                Kernel
+                Xsk,
+                Handle(2),
+                Kernel,
+                Xsk
             ]
         );
 
@@ -4281,10 +4714,23 @@ mod tests {
             [Xsk, Kernel, Handle(2), Kernel, Handle(1), Kernel]
         );
 
-        // A ring batch skips the socket for that turn.
-        let mut rx = FakeRx::new(&[1, 1], vec![]);
-        assert_eq!(rx.run(true, true, 2).unwrap(), Some(2));
-        assert_eq!(rx.steps, [Xsk, Handle(1), Xsk, Handle(1)]);
+        // Busy rings do not starve the kernel socket: it gets a batch every
+        // round while it has any.
+        let mut rx = FakeRx::new(&[1, 1], vec![Ok(5), Ok(6)]);
+        assert_eq!(rx.run(true, true, 2).unwrap(), Some(13));
+        assert_eq!(
+            rx.steps,
+            [
+                Xsk,
+                Handle(1),
+                Kernel,
+                Handle(5),
+                Xsk,
+                Handle(1),
+                Kernel,
+                Handle(6)
+            ]
+        );
 
         // At most `max_batches` batches.
         let mut rx = FakeRx::new(&[], vec![Ok(7), Ok(7), Ok(7)]);
@@ -4331,6 +4777,11 @@ mod tests {
         XdpSummary {
             ifname: "eth7".to_string(),
             configured_mode: crate::control::XdpMode::Native,
+            zero_copy_queues: if bound_mode == XskBindMode::ZeroCopy {
+                vec![0, 1, 2]
+            } else {
+                vec![]
+            },
             bound_mode,
             attached_mode: "native",
             tx_budget: 32,
@@ -4338,6 +4789,12 @@ mod tests {
             shard_queues: vec![vec![0, 2], vec![1]],
             chunk_size: 4096,
             chunks_per_queue: 4096,
+            multi_buffer: true,
+            need_wakeup: false,
+            frags_program: true,
+            frags_refused: None,
+            native_refused: None,
+            zero_copy_refused: None,
         }
     }
 
@@ -4357,6 +4814,11 @@ mod tests {
         set(&c.tx_ring_full, 109);
         set(&c.tx_build_errors, 110);
         set(&c.tx_errors, 111);
+        set(&c.rx_multi_buffer, 112);
+        set(&c.tx_multi_buffer, 113);
+        set(&c.rx_martian, 114);
+        set(&c.rx_bad_checksum, 115);
+        set(&c.tx_stalled, 116);
         // rx_dropped, rx_invalid, tx_invalid, rx_ring_full, fill_empty, tx_ring_empty
         for (i, v) in [3u64, 20, 30, 11, 50, 60].into_iter().enumerate() {
             set(&c.kernel[0][i], v);
@@ -4398,6 +4860,11 @@ mod tests {
                 tx_ring_full: 109,
                 tx_build_errors: 110,
                 tx_errors: 111,
+                rx_multi_buffer: 112,
+                tx_multi_buffer: 113,
+                rx_martian: 114,
+                rx_bad_checksum: 115,
+                tx_stalled: 116,
             },
             ..crate::control::XdpState::default()
         };
@@ -4407,16 +4874,55 @@ mod tests {
         want.bound_mode = "zero-copy".to_string();
         want.zero_copy_supported = true;
         assert_eq!(state, want);
+
+        // Mixed: reported as such, and not as zero-copy.
+        let mixed = XdpSummary {
+            zero_copy_queues: vec![2],
+            ..summary(XskBindMode::Copy)
+        };
+        publish_xdp_state(&mut state, &mixed, &c);
+        want.bound_mode = "mixed".to_string();
+        want.zero_copy_supported = false;
+        want.zero_copy_refused = Some("zero-copy on queues 2 only".to_string());
+        assert_eq!(state, want);
+        // With the rest's reason.
+        let mixed = XdpSummary {
+            zero_copy_queues: vec![0, 2],
+            zero_copy_refused: Some("busy".to_string()),
+            ..summary(XskBindMode::Copy)
+        };
+        publish_xdp_state(&mut state, &mixed, &c);
+        want.zero_copy_refused = Some("zero-copy on queues 0,2 only; the rest: busy".to_string());
+        assert_eq!(state, want);
+        // Copy on every queue: the refusal itself; zero-copy: none.
+        let copy = XdpSummary {
+            zero_copy_refused: Some("busy (x), so bound in copy mode".to_string()),
+            ..summary(XskBindMode::Copy)
+        };
+        publish_xdp_state(&mut state, &copy, &c);
+        want.bound_mode = "copy".to_string();
+        want.zero_copy_refused = Some("busy (x), so bound in copy mode".to_string());
+        assert_eq!(state, want);
+        let zc = XdpSummary {
+            zero_copy_refused: Some("stale".to_string()),
+            ..summary(XskBindMode::ZeroCopy)
+        };
+        publish_xdp_state(&mut state, &zc, &c);
+        want.bound_mode = "zero-copy".to_string();
+        want.zero_copy_supported = true;
+        want.zero_copy_refused = None;
+        assert_eq!(state, want);
     }
 
     #[test]
     fn xdp_counters_note_lists_every_counter() {
         assert_eq!(
             xdp_counters_note(&counters()),
-            "yipd: driver=xdp: AF_XDP rx 101 tx 103 datagrams; kernel socket rx 105 tx 106 \
-             (of which tx ring full 109, frame build failed 110); rx malformed 107 not local \
-             108; send errors 111; kernel: rx dropped 303 rx_ring_full 1111 fill_empty 5050 \
-             invalid rx 2020 tx 3030 tx_ring_empty 6060"
+            "yipd: driver=xdp: AF_XDP rx 101 tx 103 datagrams (multi-buffer rx 112 tx 113); \
+             kernel socket rx 105 tx 106 \
+             (of which tx ring full 109, frame build failed 110, ring stalled 116); rx \
+             malformed 107 not local 108 martian 114 bad checksum 115; send errors 111; kernel: rx dropped 303 rx_ring_full 1111 fill_empty 5050 \
+             invalid rx 2020 tx 3030 (TX chunks lost) tx_ring_empty 6060"
         );
     }
 
@@ -4434,10 +4940,62 @@ mod tests {
     fn opened() -> XdpOpened {
         XdpOpened {
             bound_mode: XskBindMode::Copy,
+            zero_copy_queues: vec![],
             attached_mode: "native",
             tx_budget: 32,
             queues: 3,
             shard_queues: vec![vec![0, 2], vec![1]],
+            multi_buffer: true,
+            need_wakeup: false,
+            frags_program: true,
+            frags_refused: None,
+            native_refused: None,
+            zero_copy_refused: None,
+        }
+    }
+
+    #[test]
+    fn the_bind_mode_follows_xdp_mode_unless_copy_is_forced() {
+        assert_eq!(xdp_bind_mode(Some("native"), None), (Some("native"), None));
+        assert_eq!(xdp_bind_mode(None, Some(" ")), (None, None));
+        assert_eq!(
+            xdp_bind_mode(Some("native"), Some("copy")),
+            (Some("generic"), None)
+        );
+        assert_eq!(xdp_bind_mode(None, Some(" COPY ")), (Some("generic"), None));
+        assert_eq!(
+            xdp_bind_mode(Some("auto"), Some("zc")),
+            (
+                Some("auto"),
+                Some("yipd: warning: YIP_XDP_BIND=zc ignored (only copy is known)".to_string())
+            )
+        );
+    }
+
+    #[test]
+    fn the_chunk_size_comes_from_the_environment_when_valid() {
+        let d = XskQueueConfig::default();
+        assert_eq!(xdp_queue_config(None), (d, None));
+        assert_eq!(xdp_queue_config(Some("")), (d, None));
+        for n in [2048usize, 4096] {
+            let (c, w) = xdp_queue_config(Some(&format!(" {n} ")));
+            assert_eq!(w, None);
+            assert_eq!(c.chunk_size, n);
+            assert_eq!(c.ring_size, d.ring_size);
+        }
+        for bad in ["1024", "8192", "4095", "big"] {
+            let (c, w) = xdp_queue_config(Some(bad));
+            assert_eq!(c, d, "{bad}");
+            assert_eq!(
+                w.as_deref(),
+                Some(
+                    format!(
+                        "yipd: warning: YIP_XDP_CHUNK_SIZE={bad} ignored (2048 or 4096); \
+                         using 4096"
+                    )
+                    .as_str()
+                )
+            );
         }
     }
 

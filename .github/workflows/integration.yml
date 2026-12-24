@@ -108,6 +108,16 @@ jobs:
             | tail -n1)
           test -n "$DEV_BIN" || { echo "::error::could not locate yip-device test binary"; exit 1; }
           cp "$DEV_BIN" target/ci-bins/yip_device_test
+
+          # The root-only AF_XDP tests (#545): rings over veth, and the
+          # redirect programs through the kernel's verifier.
+          for t in xsk_ring_test bpf_test; do
+            T_BIN=$(cargo test -p yip-io --test "$t" --no-run --message-format=json \
+              | jq -r 'select(.executable != null) | .executable' \
+              | grep "$t" | tail -n1)
+            test -n "$T_BIN" || { echo "::error::could not locate $t test binary"; exit 1; }
+            cp "$T_BIN" "target/ci-bins/$t"
+          done
       - name: Upload shared integration binaries
         uses: actions/upload-artifact@v4
         with:
@@ -124,6 +134,8 @@ jobs:
             target/ci-bins/control_protocol_test
             target/ci-bins/netem_bench
             target/ci-bins/yip_device_test
+            target/ci-bins/xsk_ring_test
+            target/ci-bins/bpf_test
           retention-days: 1
 
   bench-smoke:
@@ -514,6 +526,27 @@ jobs:
             echo "::error::driver=xdp routed test skipped: expected root, ip, iptables, ping, socat and timeout in this job"
             exit 1
           fi
+
+      - name: Run the AF_XDP ring and verifier tests under sudo (#545)
+        # xsk_ring_test: frames through real AF_XDP rings over veth, single
+        # and multi-buffer (jumbo, chained descriptors both ways).
+        # bpf_test's verifier test: every redirect program variant loads.
+        # Both are #[ignore]d for runs without root.
+        run: |
+          chmod +x target/ci-bins/xsk_ring_test target/ci-bins/bpf_test
+          sudo "$(pwd)/target/ci-bins/xsk_ring_test" --ignored --nocapture --test-threads=1 2>&1 | tee /tmp/xsk-ring.log
+          sudo "$(pwd)/target/ci-bins/bpf_test" --ignored --exact filtered_programs_pass_the_verifier --nocapture 2>&1 | tee /tmp/bpf-verifier.log
+          if grep -q "skipping: needs root" /tmp/xsk-ring.log /tmp/bpf-verifier.log; then
+            echo "::error::AF_XDP root tests skipped: expected root in this job"
+            exit 1
+          fi
+          grep -q "test result: ok. 2 passed" /tmp/xsk-ring.log || { echo "::error::xsk_ring_test did not pass both tests"; exit 1; }
+          grep -q "test result: ok. 1 passed" /tmp/bpf-verifier.log || { echo "::error::the verifier test did not pass"; exit 1; }
+
+      - name: Run the WAN harness script tests (mocked AWS, stubbed hosts)
+        run: |
+          bash crates/yip-bench/wan/tests/test-aws-harness-args.sh
+          bash crates/yip-bench/wan/tests/test-af-xdp-ec2.sh
 
       - name: Run the rekey.91 relay-forced money test under sudo (poll driver)
         # run-netns-rekey-relay.sh: the run-netns-relay.sh RELAY-FORCED

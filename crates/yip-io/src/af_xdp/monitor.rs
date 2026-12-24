@@ -37,7 +37,7 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use super::frame;
-use super::nexthop::{cvt, union, Lookup, NlEvent, RtNetlink};
+use super::nexthop::{cvt, in_prefix, union, Lookup, NlEvent, RtNetlink};
 use crate::bpf::AutoCloseFd;
 
 /// How often every known destination is looked up again (path MTU changes
@@ -307,7 +307,14 @@ impl FilterMaps {
 pub(crate) fn local_set(listen: Listen, all: &[IpAddr]) -> AddrSet {
     match listen {
         Listen::One(a) => std::iter::once(a).collect(),
-        Listen::Any { .. } => all.iter().copied().filter(|ip| listen.takes(ip)).collect(),
+        // Loopback addresses never arrive on the interface, and a source
+        // in this set reads as one of this host's own addresses: leave them
+        // out.
+        Listen::Any { .. } => all
+            .iter()
+            .copied()
+            .filter(|ip| !ip.is_loopback() && listen.takes(ip))
+            .collect(),
     }
 }
 
@@ -334,8 +341,11 @@ struct Touched {
     link: bool,
     /// The local addresses.
     addrs: bool,
-    /// Routes: every destination, after [`ROUTE_DEBOUNCE`].
+    /// Routes: every destination, after [`ROUTE_DEBOUNCE`] (a lost
+    /// notification, a link change, a route without a readable prefix).
     routes: bool,
+    /// Routes whose prefix is known: the destinations inside them.
+    route_prefixes: Vec<(IpAddr, u8)>,
     /// Neighbours on the interface: the destinations behind them.
     neighs: HashSet<IpAddr>,
 }
@@ -348,6 +358,7 @@ fn touched(evs: &[NlEvent], lost: bool, ifindex: u32) -> Touched {
         link: lost,
         addrs: lost,
         routes: lost,
+        route_prefixes: Vec::new(),
         neighs: HashSet::new(),
     };
     for e in evs {
@@ -359,7 +370,8 @@ fn touched(evs: &[NlEvent], lost: bool, ifindex: u32) -> Touched {
             }
             NlEvent::Link { .. } => {}
             NlEvent::Addr => t.addrs = true,
-            NlEvent::Route => t.routes = true,
+            NlEvent::Route { prefix: Some(p) } => t.route_prefixes.push(p),
+            NlEvent::Route { prefix: None } => t.routes = true,
             NlEvent::Neigh { ifindex: i, ip } if i == ifindex => {
                 t.neighs.insert(ip);
             }
@@ -536,21 +548,36 @@ impl<N: Lookup> Worker<N> {
         }
         if now >= self.next_refresh {
             let all: Vec<IpAddr> = self.table.keys().copied().collect();
-            for dst in all {
-                self.refresh(dst, false, now);
+            if !self.refresh_all(all, now) {
+                return;
             }
             self.full_pass_done(now);
-        } else if !t.neighs.is_empty() {
+        } else {
+            // A neighbour change re-resolves what goes through it; a route
+            // change with a known prefix, what lies inside it.
             let hit: Vec<IpAddr> = self
                 .table
                 .iter()
-                .filter(|(_, e)| e.nh.is_some_and(|nh| t.neighs.contains(&nh)))
+                .filter(|(d, e)| {
+                    e.nh.is_some_and(|nh| t.neighs.contains(&nh))
+                        || t.route_prefixes.iter().any(|&p| in_prefix(**d, p))
+                })
                 .map(|(d, _)| *d)
                 .collect();
-            for dst in hit {
-                self.refresh(dst, false, now);
-            }
+            self.refresh_all(hit, now);
         }
+    }
+
+    /// Re-resolve `dsts`, stopping early when the thread is asked to stop.
+    /// Returns whether it got through them all.
+    fn refresh_all(&mut self, dsts: Vec<IpAddr>, now: Instant) -> bool {
+        for dst in dsts {
+            if self.shared.stop.load(Ordering::Acquire) {
+                return false;
+            }
+            self.refresh(dst, false, now);
+        }
+        true
     }
 
     fn run(mut self) {
@@ -617,11 +644,30 @@ impl Drop for NetMonitor {
     }
 }
 
+/// The next-hop channels for shards that do (`true`) or do not have an RX
+/// queue: a sender for each shard with one, and a receiver for every shard.
+/// A shard without a queue never reads its receiver (it sends on the kernel
+/// socket only), so it gets one whose sender is dropped at once: broadcasts
+/// skip it and its channel stays empty.
+fn shard_channels(with_queue: &[bool]) -> (Vec<Sender<HopMsg>>, Vec<Receiver<HopMsg>>) {
+    let mut senders = Vec::with_capacity(with_queue.len());
+    let mut receivers = Vec::with_capacity(with_queue.len());
+    for &q in with_queue {
+        let (tx, rx) = mpsc::channel();
+        if q {
+            senders.push(tx);
+        }
+        receivers.push(rx);
+    }
+    (senders, receivers)
+}
+
 /// What [`NetMonitor::start`] hands back.
 pub(crate) struct Started {
     pub monitor: NetMonitor,
     pub shared: Arc<Shared>,
-    /// One receiver per shard.
+    /// One receiver per shard; a shard without an RX queue gets one whose
+    /// sender is gone, so nothing piles up for it.
     pub receivers: Vec<Receiver<HopMsg>>,
     /// Map fds for the redirect program (owned by the thread).
     pub map_fds: (RawFd, Option<RawFd>, Option<RawFd>),
@@ -633,7 +679,9 @@ impl NetMonitor {
     /// Subscribe to changes, read the interface and the local addresses, fill
     /// the redirect program's maps, then start the thread. Everything the
     /// program and the shards need is in place when this returns.
-    pub fn start(ifindex: u32, listen: Listen, shards: usize) -> io::Result<Started> {
+    /// `with_queue[s]`: whether shard `s` has an RX queue (and so a path
+    /// that reads the next-hop answers).
+    pub fn start(ifindex: u32, listen: Listen, with_queue: &[bool]) -> io::Result<Started> {
         let ctx = |what: &str, e: io::Error| io::Error::new(e.kind(), format!("{what}: {e}"));
         // Subscribe first, so nothing changes unseen between the reads below
         // and the thread's first look at the socket.
@@ -658,7 +706,7 @@ impl NetMonitor {
         let local_arc = Arc::new(local.clone());
         let shared =
             Arc::new(Shared::new(link, Arc::clone(&local_arc)).map_err(|e| ctx("eventfd", e))?);
-        let (senders, receivers): (Vec<_>, Vec<_>) = (0..shards).map(|_| mpsc::channel()).unzip();
+        let (senders, receivers) = shard_channels(with_queue);
         let map_fds = maps.fds();
         let worker = Worker {
             shared: Arc::clone(&shared),
@@ -729,8 +777,38 @@ mod tests {
     }
 
     #[test]
+    fn shards_without_a_queue_get_no_next_hop_messages() {
+        let (senders, receivers) = shard_channels(&[true, false, true]);
+        assert_eq!((senders.len(), receivers.len()), (2, 3));
+        for s in &senders {
+            s.send(HopMsg::Flush).unwrap();
+        }
+        assert!(matches!(receivers[0].try_recv(), Ok(HopMsg::Flush)));
+        assert!(matches!(
+            receivers[1].try_recv(),
+            Err(mpsc::TryRecvError::Disconnected)
+        ));
+        assert!(matches!(receivers[2].try_recv(), Ok(HopMsg::Flush)));
+        let (senders, receivers) = shard_channels(&[false]);
+        assert!(senders.is_empty());
+        assert_eq!(receivers.len(), 1);
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore = "makes syscalls")]
+    fn a_stopped_thread_leaves_a_pass_unfinished() {
+        let (mut w, _rx) = worker(any4());
+        let (a, b) = (ip("192.0.2.1"), ip("192.0.2.2"));
+        assert!(w.refresh_all(vec![a, b], Instant::now()));
+        assert_eq!(w.nl.routed.drain(..).count(), 2);
+        w.shared.stop.store(true, Ordering::Release);
+        assert!(!w.refresh_all(vec![a, b], Instant::now()));
+        assert_eq!(w.nl.routed.len(), 0);
+    }
+
+    #[test]
     fn local_set_keeps_only_what_the_listener_takes() {
-        let all: Vec<IpAddr> = ["10.0.0.1", "10.0.0.2", "2001:db8::1"]
+        let all: Vec<IpAddr> = ["10.0.0.1", "10.0.0.2", "2001:db8::1", "127.0.0.1", "::1"]
             .iter()
             .map(|s| s.parse().unwrap())
             .collect();
@@ -739,6 +817,10 @@ mod tests {
         assert!(!v4.contains(&all[2]), "a v4-only listener takes no IPv6");
         let dual = local_set(Listen::new(sa("[::]:1"), false), &all);
         assert_eq!(dual.len(), 3);
+        assert!(
+            !dual.contains(&all[3]) && !dual.contains(&all[4]),
+            "no loopback"
+        );
         let one = local_set(Listen::new(sa("10.0.0.2:1"), false), &all);
         assert_eq!(one, std::iter::once(all[1]).collect());
     }
@@ -1320,6 +1402,7 @@ mod tests {
                 link: false,
                 addrs: false,
                 routes: false,
+                route_prefixes: vec![],
                 neighs: [ip("10.0.0.254")].into_iter().collect(),
             }
         );
@@ -1327,7 +1410,7 @@ mod tests {
         assert!(t.link && t.routes && !t.addrs);
         let t = touched(&[NlEvent::Addr], false, IF);
         assert!(t.addrs && !t.link && !t.routes);
-        let t = touched(&[NlEvent::Route], false, IF);
+        let t = touched(&[NlEvent::Route { prefix: None }], false, IF);
         assert!(t.routes && !t.link && !t.addrs);
         let t = touched(&[], true, IF);
         assert!(t.link && t.addrs && t.routes && t.neighs.is_empty());
@@ -1382,11 +1465,41 @@ mod tests {
 
         // A route change brings the full pass forward to ROUTE_DEBOUNCE
         // after the last one.
-        w.step(at(1520), vec![], &[NlEvent::Route], false);
+        w.step(at(1520), vec![], &[NlEvent::Route { prefix: None }], false);
         assert_eq!(routed(&mut w), vec![a, b], "1520 >= 1000 + 100");
-        w.step(at(1550), vec![], &[NlEvent::Route], false);
+        w.step(at(1550), vec![], &[NlEvent::Route { prefix: None }], false);
         assert!(routed(&mut w).is_empty(), "1550 < 1520 + 100");
         w.step(at(1620), vec![], &[], false);
+        assert_eq!(routed(&mut w), vec![a, b]);
+
+        // A route change with a known prefix re-resolves what lies inside
+        // it, at once, and leaves the full pass where it was.
+        w.step(
+            at(1600),
+            vec![],
+            &[NlEvent::Route {
+                prefix: Some((b, 32)),
+            }],
+            false,
+        );
+        assert_eq!(routed(&mut w), vec![b]);
+        w.step(
+            at(1601),
+            vec![],
+            &[NlEvent::Route {
+                prefix: Some(("198.51.100.0".parse().unwrap(), 24)),
+            }],
+            false,
+        );
+        assert!(routed(&mut w).is_empty(), "neither is in 198.51.100.0/24");
+        w.step(
+            at(1602),
+            vec![],
+            &[NlEvent::Route {
+                prefix: Some(("192.0.2.0".parse().unwrap(), 24)),
+            }],
+            false,
+        );
         assert_eq!(routed(&mut w), vec![a, b]);
 
         // A link change re-reads the interface and counts as a route change.
