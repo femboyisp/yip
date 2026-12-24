@@ -270,6 +270,15 @@ The order of upgrades does not matter then.
 3. **Check the old certificates' lifetimes.** A renewal asks for the old
    certificate's lifetime, capped at the CA's `--max-ttl` (default 30 days).
 
+Certificates from 0.2.1 or earlier do not say when they were first issued,
+and renewing one does not add it. For a device name that several members
+want, their holders rank last until you re-issue their certificates: a
+certificate enrolled with a bootstrap token, or signed with
+`yip-ca sign-cert`, carries the time. It is the token's issue time, or for
+`sign-cert` today, so the member is still behind everyone issued earlier;
+`sign-cert --first-issued` with the old certificate's `not_before` keeps its
+place (docs/02-configuration.md, "Device names").
+
 Two things wait until step 2 is done:
 
 - **New nodes.** A 0.2.x CA cannot read a bootstrap token, so `yip-ca enroll

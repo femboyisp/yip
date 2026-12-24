@@ -853,6 +853,10 @@ Parameters defined within repeatable `[peer]` blocks to establish connections to
 | `advertise_routes` | String / List (CIDR) | *Empty* | Comma-separated or TOML array of IPv4 CIDRs | Subnets advertised by this node in its signed mesh certificate (`TAG_ADVERTISED_ROUTES_V4`). |
 | `advertise` | String / List (`ip:port`) | *Empty* | Up to 8 comma-separated or repeated `ip:port` endpoints (no wildcard IP, no port 0) | Endpoints this mesh member publishes to every other member. When empty, a wildcard `listen` publishes the host's **public** interface addresses only: private ones (RFC 1918, `100.64.0.0/10`, IPv6 `fc00::/7`), and addresses inside routed subnets, are never published by default, so a member's LAN, container and VPN layout stays private. A node behind NAT or on a cloud VM (private interface address only) starts out publishing nothing; it then learns its public address from its peers and publishes that (see [Members behind NAT](#members-behind-nat-without-a-rendezvous-server)). Set `advertise=` to publish a LAN address (two members on one LAN) or a public address the host does not see on its interfaces (an elastic IP); with `advertise=` set, nothing learned is published. |
 | `learn_address` | Boolean | `true` | `true` / `false` | Learn this member's public address from what its peers report in their handshake responses, and publish it once they agree (see [Members behind NAT](#members-behind-nat-without-a-rendezvous-server)). `false`: count no report, dial no root to collect one. A reload (SIGHUP) applies a change. |
+| `device_name` | String | OS hostname | DNS label: 1-63 of `a-z`, `0-9`, `-` (reserved names such as `localhost` are refused) | This node's name in the mesh (see [Device names](#device-names)). Refused if the certificate pins another name, or if it is another node's `node-<hex>` name. A reload applies a change. |
+| `publish_hostname` | Boolean | `true` | `true` / `false` | Without `device_name` or a name in the certificate, use the OS hostname as this node's name, which every mesh member sees. `false`: publish only `node-<hex>`, made from the node id. A reload applies `false`, also over a name set with `yipctl rename`, but not within 10 s of a rename (it is logged; reload again). `true` again takes a restart. |
+| `network_name` | String | `yip` | DNS label | The mesh's name, the middle part of `<device>.<network_name>.<dns_suffix>`. |
+| `dns_suffix` | String | `internal` | One DNS label, not `local` | The last part of that name. |
 | `control_url` | String (URL) | *None* (Optional) | `https://host[:port][/prefix]` (`http://` only to loopback or with `control_insecure`) | `yip-ctrl` coordination server URL (or pass `--control <url>` on the CLI). Enables resumable per-node delta sync without static `[peer]` entries. |
 | `control_ticket` | String | *None* (Optional) | `yip-tkt-...` | Enrolment ticket issued by `yip-ctrl ticket create` (or pass `--ticket <ticket>` on the CLI). Used once: the enrolment is saved in `control_state`. |
 | `control_state` | String (Path) | `<config>.ctrl` (CLI: `/etc/yip/<device>.ctrl`) | Writable path | Saved enrolment (identity JSON, 0600), with `<state>.cert` (renewed certificate) and `<state>.netmap` (last known map, used to start while the controller is down; sealed to the node's static key, mesh and node id, so a tampered, copied or pre-#371 unsealed map is ignored and logged; it holds the controller's signed frames, which are verified again under the pinned key when it is loaded, so a map saved before #464 is ignored too). |
@@ -864,6 +868,34 @@ Parameters defined within repeatable `[peer]` blocks to establish connections to
 | `control_endpoint` | String (`ip:port`) | *None* (observed) | Socket address | The UDP endpoint peers should dial (`--endpoint`). Unset, the controller uses the address the node connects from with its `listen` port; connections try the `listen` address's family first, and yipd warns once if it reached the controller over the other family, since peers would then get an address it does not listen on. |
 | `control_allow_exit` | Boolean | `false` | `true` / `false` | Accept any route from the controller, `0.0.0.0/0` / `::/0` included (`--allow-exit`); still never one over the node's own address. **It does not make a full tunnel in this version:** a default route is accepted but [not installed](#full-tunnels-are-not-supported-yet). |
 | `control_accept_routes` | String / List (CIDR) | *Empty* | IPv4 and/or IPv6 CIDRs | In a mesh without a CA, controller routes must fall inside this node's mesh pool (its leased `ip/prefix`) or be a ULA `/128`; list further prefixes here (`--accept-routes`). A default route split into halves, or a prefix over the host's LAN, is refused without it. In a CA mesh the certificate decides. The pool comes from the controller's lease, which must lie inside 10/8, 172.16/12, 192.168/16 or 100.64/10 (an explicit `ipv4=` takes precedence). |
+
+#### Device names
+
+Every node has a name in the mesh, shown by `yipctl peers` and `yipctl status`: a DNS label, by default the OS hostname. If two nodes want the same name, each node decides who gets it, in this order:
+
+1. The local operator's alias for the peer (`[peer] alias=`, `yipctl peer add --alias`). Nothing the mesh or a controller sends takes it.
+2. A name in the peer's certificate (`yip-ca sign-cert --device-name`), from the mesh, then one the controller passed on.
+3. The name the node gives itself: `device_name=`, `yipctl rename`, or its hostname. Any member can claim any name here.
+4. The controller's label for the peer.
+5. `node-<hex>`, the first 8 hex digits of the node id. A member cannot claim the one of another node; if two ids share those digits, both are flagged as below.
+
+Within one step, the node whose certificate was first issued earliest wins, then the lowest node id. Certificates record that time: `yip-ca sign-cert` writes the time it signs or the one given with `--first-issued`, an online enrolment the time the administrator issued its bootstrap token. An online renewal keeps it. A certificate signed again with `yip-ca sign-cert` counts as newly issued unless you copy the old one's time (`first_issued=` in `yip-ca show-cert`) into `--first-issued`, and so does an enrolment with a new token. A certificate without the time ranks last: those issued by 0.2.1 or earlier have none, and a renewal does not add it. If their holders' own names matter, re-issue them with `--first-issued` set to the old certificate's `not_before`, or an earlier issue time you have on record. The others get `-2`, `-3` and so on, and `yipctl peers --json` reports `name_collision: true` for everyone involved. For access decisions use the peer's key, or an unsuffixed name whose `name_source` is `local_alias` or `ca_pinned`; never one that is `gossip_hint` or `controller_name`.
+
+**What names guarantee.** For code and scripts that use the names:
+
+- The operator's aliases and the controller's names are local to one node: another node can know the same peer by another name.
+- `name_source` says how far to trust a name; `name_collision` does not. Any member can set the flag on an alias or a pinned name by claiming the same name, which takes nothing from the holder, and it is not set for a free name that a member simply claimed.
+- A suffixed name (`web-2`) is not stable: it can pass to another node when a member joins, leaves or renames itself.
+- Only the operator's aliases and names pinned in certificates can be relied on. An operator's alias always wins, whatever a certificate, a member or the controller calls another node. (Two aliases that come out as the same DNS label are the operator's to tell apart: one gets a suffix.)
+- An alias is not always the DNS name as written. It is lowercased, cut at the first dot, and other characters become `-`: `My NAS` gives `my-nas`, `web.corp` gives `web`. Reserved words such as `test`, `local` or `internal`, aliases that start with `_` or `xn--`, and ones without ASCII letters or digits give none. yipd then logs a warning once and the peer goes by its next name; `yipctl` commands still accept the alias.
+- DNS answers may be cached for up to 60 seconds, so an old one can outlive a change by that long.
+- A name a node gives itself is a convenience: any member can take it while it is free, and a member with an older certificate can take it from a node already using it. Nodes do not keep the current holder, because each would then decide by what it heard first and they would disagree about the name. Pin the name or set an alias if it must stay.
+- A name's IPv4 can be missing (no address, or two members contest it), and for a member that is not a peer yet it can be routed to another peer by `allowed_ips`.
+- Above 256 names the table can be about a second behind.
+- With several shards, only shard 0's table is complete: the workers' have no names from gossip or from the mesh's certificates. `yipctl` asks shard 0.
+- `alias` in `yipctl peers --json` is only ever the operator's; the controller's name for the peer is `controller_name`. Commands that take a peer (`peer rm`, `peer set-transport`, `ping`, `trace`, `crypto rekey`) accept the controller's name only if no other peer has it from the controller and the table gives that peer exactly that name. A full public key always means that key. `ping`, `trace` and `crypto` also take a key prefix, address, endpoint or peer number, before the controller's name; if that is also the listed name of another node, they answer that it is ambiguous and name both. An alias of the operator's is never ambiguous.
+
+**Who sees the name.** The name a node gives itself travels only in gossip, inside encrypted sessions with mesh members. The record a node registers with a rendezvous server does not carry it, so neither the relay's operator nor anyone who looks the node up there learns the hostname. A name pinned in the certificate is part of the certificate, which registrations do contain: do not pin a name the relay must not see. Set `publish_hostname=false` to keep the hostname from mesh members too. A peer known only through the rendezvous server is `node-<hex>` until its gossip arrives.
 
 #### Full tunnels are not supported yet
 
@@ -1127,6 +1159,7 @@ yip-ca sign-cert \
   (--days <N> | --secs <N>) \
   [--node-ipv4 <ip/cidr> | --ipv4-pool <net/cidr> [--pool-state <file>]] \
   [--leased-at <unix-secs>] \
+  [--device-name <label>] [--first-issued <unix-secs>] \
   [--ca-private <64-byte-hex>]
 
 # A cert with an IPv4 address records when the address was leased: the
@@ -1137,8 +1170,17 @@ yip-ca sign-cert \
 # cert's not_before: a renewed cert starts later than its lease, and passing
 # its start would make the re-issue outrank whoever holds the address now.
 
-# Print a certificate's fields, the lease time included (`v4_leased_at=`;
-# `none` for a cert from before lease times, which ranks below any lease)
+# Between members that want one device name, the cert first issued earliest
+# wins. A new cert counts as first issued at its start; when re-issuing one,
+# copy the old cert's first issue time into --first-issued, or the member can
+# lose its name to another. If show-cert says `first_issued=none`, use the old
+# cert's not_before instead. 0 and times after the new cert's start are
+# refused, and sign-cert prints the date it took on stderr, or without the
+# flag that the cert counts as newly issued.
+
+# Print a certificate's fields, the lease time (`v4_leased_at=`; `none` for a
+# cert from before lease times, which ranks below any lease) and the first
+# issue time (`first_issued=`; `none` ranks below any) included
 yip-ca show-cert --cert <path-to-cert>
 
 # Sign bootstrap network root set

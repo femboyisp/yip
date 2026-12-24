@@ -904,7 +904,12 @@ impl PeerManager {
     /// back through the server sealed as encrypted control frames (#207).
     ///
     /// Fail-closed gate: strictly restricted to peers in `PeerSessionState::Established`.
-    fn relayed_gossip(&mut self, idx: usize, dg: &[u8], _now_ms: u64) -> DispatchOut<'_> {
+    pub(super) fn relayed_gossip(
+        &mut self,
+        idx: usize,
+        dg: &[u8],
+        _now_ms: u64,
+    ) -> DispatchOut<'_> {
         if !matches!(self.peers[idx].state, PeerSessionState::Established(_)) {
             return DispatchOut::None;
         }
@@ -915,7 +920,8 @@ impl PeerManager {
             Some(m) => m.on_gossip(msg, now_secs()),
             None => return DispatchOut::None,
         };
-        self.rebuild_name_table();
+        self.reconcile_v4_owners();
+        self.refresh_names();
         if replies.is_empty() {
             return DispatchOut::None;
         }

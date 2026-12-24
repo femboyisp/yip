@@ -14,7 +14,9 @@ use std::io;
 use std::net::{IpAddr, SocketAddr};
 
 use crate::mode::TunnelMode;
-use yip_membership::names::{fallback_device_name, sanitize_label, validate_label};
+use yip_membership::names::{
+    fallback_device_name, sanitize_label, validate_label, validate_own_label,
+};
 use yip_membership::{Cert, NodeId, RootSet};
 
 /// Default mesh DNS suffix (ICANN-reserved `.internal`).
@@ -334,6 +336,10 @@ pub struct Config {
     pub device: String,
     /// Optional human-readable mesh device label (`device_name=<label>`).
     pub device_name: Option<String>,
+    /// Whether the OS hostname is this node's device name when neither the
+    /// CA nor `device_name=` gives one (`publish_hostname=`, default `true`).
+    /// `false`: the mesh sees only `node-<hex>`.
+    pub publish_hostname: bool,
     /// Optional mesh network DNS label (`network_name=<label>`; defaults to
     /// `"yip"` at FQDN construction time when omitted).
     pub network_name: Option<String>,
@@ -1401,6 +1407,7 @@ impl Config {
         let mut learn_address = true;
         let mut device: Option<String> = None;
         let mut device_name: Option<String> = None;
+        let mut publish_hostname = true;
         let mut network_name: Option<String> = None;
         let mut dns_suffix: Option<String> = None;
         let mut dns_enabled: Option<bool> = None;
@@ -1604,6 +1611,7 @@ impl Config {
                     })?;
                     device_name = Some(validated);
                 }
+                "publish_hostname" => publish_hostname = parse_bool_key("publish_hostname", val)?,
                 "network_name" => {
                     let validated = validate_label(val).map_err(|e| {
                         io::Error::new(
@@ -2491,6 +2499,7 @@ impl Config {
             learn_address,
             device: device.ok_or_else(|| missing("device"))?,
             device_name,
+            publish_hostname,
             network_name,
             dns_suffix: dns_suffix.unwrap_or_else(|| DEFAULT_DNS_SUFFIX.to_owned()),
             dns_enabled,
@@ -2578,9 +2587,11 @@ impl Config {
     /// Resolve this node's local device name with CA-pin precedence:
     /// 1. If `own_cert` has a CA-pinned `TAG_DEVICE_NAME`, fail closed if
     ///    `self.device_name` contradicts it, else return the pinned name.
-    /// 2. Otherwise return explicit `self.device_name` if configured.
+    /// 2. Otherwise return explicit `self.device_name` if configured (an
+    ///    error if it is another node's `node-<hex>` name).
     /// 3. Otherwise fall back to the sanitized OS hostname, or
-    ///    `fallback_device_name(own_node_id)` if unavailable/invalid.
+    ///    `fallback_device_name(own_node_id)` if unavailable/invalid or
+    ///    `publish_hostname=false`.
     pub fn resolve_local_device_name(
         &self,
         own_cert: Option<&Cert>,
@@ -2607,10 +2618,13 @@ impl Config {
             return Ok(pinned.to_owned());
         }
         if let Some(ref cfg) = self.device_name {
-            return Ok(cfg.clone());
+            return validate_own_label(cfg, own_node_id)
+                .map_err(|e| format!("invalid device_name {cfg:?}: {e}"));
         }
         Ok(hostname
+            .filter(|_| self.publish_hostname)
             .and_then(sanitize_label)
+            .and_then(|n| validate_own_label(&n, own_node_id).ok())
             .unwrap_or_else(|| fallback_device_name(own_node_id)))
     }
 }
@@ -5263,6 +5277,35 @@ local_public=0000000000000000000000000000000000000000000000000000000000000002
                 .unwrap(),
             "node-deadbeef"
         );
+        // So does one that reads as another node's.
+        assert_eq!(
+            cfg_empty
+                .resolve_local_device_name_with_hostname(None, &nid, Some("node-0badcafe"))
+                .unwrap(),
+            "node-deadbeef"
+        );
+
+        // 7. publish_hostname=false keeps the hostname private; an explicit
+        // name and a CA-pinned one still apply.
+        let quiet = parse_min_config("publish_hostname=false\n");
+        assert!(cfg_empty.publish_hostname && !quiet.publish_hostname);
+        let host = Some("alices-laptop");
+        let resolve = |cfg: &Config, cert: Option<&Cert>| {
+            cfg.resolve_local_device_name_with_hostname(cert, &nid, host)
+                .unwrap()
+        };
+        assert_eq!(resolve(&quiet, None), "node-deadbeef");
+        assert_eq!(resolve(&quiet, Some(&pinned_cert)), "pinned-host");
+        let named = parse_min_config("publish_hostname=false\ndevice_name=gw\n");
+        assert_eq!(resolve(&named, None), "gw");
+
+        // 8. Another node's fallback name is refused, our own is not.
+        let err = parse_min_config("device_name=node-0badcafe\n")
+            .resolve_local_device_name(None, &nid)
+            .unwrap_err();
+        assert!(err.contains("invalid device_name"), "{err}");
+        let own = parse_min_config("device_name=node-deadbeef\n");
+        assert_eq!(resolve(&own, None), "node-deadbeef");
     }
 
     #[test]

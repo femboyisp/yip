@@ -91,6 +91,9 @@ enum Refusal {
         handshaking: bool,
     },
     Busy,
+    /// The target names one peer and the name table lists it under
+    /// another node (#596): an error, not an unreachable peer.
+    Ambiguous(String),
     Other(String),
 }
 
@@ -108,7 +111,7 @@ impl Refusal {
             Refusal::Busy => format!(
                 "{MAX_PINGS_IN_FLIGHT} pings or traces are already in progress; try again shortly"
             ),
-            Refusal::Other(e) => e.clone(),
+            Refusal::Ambiguous(e) | Refusal::Other(e) => e.clone(),
         }
     }
 }
@@ -269,6 +272,9 @@ impl PeerManager {
         match self.new_ping(target, 1, TRACE_TIMEOUT_MS, true, &responder) {
             Ok(run) => self.pings.push(run),
             Err(Refusal::Busy) => Self::refuse_busy(&responder, target),
+            Err(Refusal::Ambiguous(e)) => {
+                let _ = responder.send(ControlResponse::err(e));
+            }
             Err(refusal) => {
                 let _ = responder.send(ControlResponse::TracePath {
                     ok: true,
@@ -301,7 +307,8 @@ impl PeerManager {
             return Err(Refusal::Other("pings are sent by shard 0".into()));
         }
         let idx = self
-            .find_peer_index_by_id(target)
+            .peer_index_for_command(target)
+            .map_err(Refusal::Ambiguous)?
             .ok_or(Refusal::NotFound)?;
         let peer = &self.peers[idx];
         match peer.state {

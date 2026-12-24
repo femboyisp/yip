@@ -125,6 +125,8 @@ async fn a_token_enrols_a_node_and_its_cert_renews() {
     // The address's lease time is added at enrolment: the token's issue time.
     assert_eq!(cert.tags[..2], tags[..]);
     assert_eq!(cert.v4_leased_at(), Some(issued));
+    // So is its first issue time, which ranks it for a contested name.
+    assert_eq!(cert.first_issued(), Some(issued));
     let now = now_unix();
     verify_cert(&cert, &[ca.root_pk], &NET, &node_id, now, 10).unwrap();
 
@@ -142,6 +144,7 @@ async fn a_token_enrols_a_node_and_its_cert_renews() {
         Some(issued),
         "and the original lease time"
     );
+    assert_eq!(renewed.name_seniority(), issued, "and its seniority");
     assert_eq!(
         renewed.not_after - renewed.not_before,
         cert.not_after - cert.not_before,
@@ -250,10 +253,13 @@ async fn a_token_without_an_address_gets_no_lease_time() {
         ttl_secs: 3_600,
     };
     let token = token_for(&ca, node_id, &node_sign, None);
+    let issued = token.issued_at_unix;
     let cert = enroll_node(ca.addr, &node_sign, request, EnrollAuth::Token(token))
         .await
         .expect("a token enrolment without an address must succeed");
-    assert_eq!(cert.tags, tags);
+    assert_eq!(cert.tags[..1], tags[..]);
+    assert_eq!(cert.tags.len(), 2, "its own tag and the first issue time");
+    assert_eq!(cert.first_issued(), Some(issued));
     assert_eq!(cert.v4_leased_at(), None);
 }
 

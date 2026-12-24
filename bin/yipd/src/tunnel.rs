@@ -360,7 +360,7 @@ pub fn run(mut config: Config) -> io::Result<()> {
         manager.add_relay(id, rdv);
     }
     manager.set_configured_secondary(config.rendezvous_secondary.clone());
-    configure_manager(&mut manager, &config, true);
+    configure_manager(&mut manager, &config, true)?;
     // `reload` compares the configured port; status, heartbeat, self-cert
     // addresses, and the own-address check use the bound one (#467, #474).
     manager.set_listen_addr(configured_listen);
@@ -746,7 +746,14 @@ pub(crate) fn start_mdns_if_enabled(manager: &mut PeerManager, config: &Config) 
 /// one and not the other (#431: `kem=` and `threshold_ca_server` used to
 /// skip sharded nodes). `owns_membership` is true for the manager holding
 /// the membership directory (shard 0): only it renews the certificate.
-pub(crate) fn configure_manager(manager: &mut PeerManager, config: &Config, owns_membership: bool) {
+///
+/// Fails if `device_name=` is refused: the node must not start under
+/// another name than the one its operator set.
+pub(crate) fn configure_manager(
+    manager: &mut PeerManager,
+    config: &Config,
+    owns_membership: bool,
+) -> io::Result<()> {
     // Enable anti-DPI obfuscation (3a) when the network `obf_psk` is configured.
     // `None` leaves the manager on the byte-identical 2a/2b/2c plaintext path.
     manager.set_obf_psk(config.obf_psk);
@@ -773,19 +780,13 @@ pub(crate) fn configure_manager(manager: &mut PeerManager, config: &Config, owns
     let own_nid = yip_membership::node_id(&config.local_public);
     let resolved_name = config
         .resolve_local_device_name(config.cert.as_ref(), &own_nid)
-        .ok()
-        .or_else(|| {
-            config
-                .cert
-                .as_ref()
-                .and_then(|c| c.device_name().map(str::to_owned))
-        });
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
     manager.set_mdns_config(
         owns_membership && config.mdns_enabled,
         config.mdns_rate_limit,
     );
     manager.set_naming_config(
-        resolved_name,
+        Some(resolved_name),
         config.network_name.clone(),
         config.dns_suffix.clone(),
     );
@@ -865,6 +866,7 @@ pub(crate) fn configure_manager(manager: &mut PeerManager, config: &Config, owns
         manager.set_fec_config(fec);
     }
     manager.set_crypto_workers(config.crypto_workers);
+    Ok(())
 }
 
 /// Clamps the reactor poll timeout (in milliseconds) to the soonest scheduled micro-jitter
@@ -965,6 +967,30 @@ pub(crate) fn assign_mesh_addresses(
 
 #[cfg(test)]
 mod tests {
+    /// A `device_name=` this node may not use stops the start, whatever
+    /// the mode: it does not run under another name instead.
+    #[test]
+    fn a_refused_device_name_stops_the_start() {
+        let mut cfg = crate::config::Config::parse(
+            "local_private=0101010101010101010101010101010101010101010101010101010101010101\n\
+             local_public=0202020202020202020202020202020202020202020202020202020202020202\n\
+             peer_public=0303030303030303030303030303030303030303030303030303030303030303\n\
+             peer_endpoint=127.0.0.1:51820\n\
+             listen=127.0.0.1:51821\ndevice=yip0\n",
+        )
+        .expect("valid config");
+        let other = yip_membership::fallback_device_name(&[0xAB; 16]);
+        for (name, ok) in [("front-desk", true), (other.as_str(), false)] {
+            cfg.device_name = Some(name.to_owned());
+            let mut pm = crate::peer_manager::testutil::test_peer_manager();
+            let res = super::configure_manager(&mut pm, &cfg, true);
+            assert_eq!(res.is_ok(), ok, "{name}: {res:?}");
+            if let Err(e) = res {
+                assert!(e.to_string().contains("invalid device_name"), "{e}");
+            }
+        }
+    }
+
     use super::*;
 
     /// A resolver that answers each lookup with a new address (round-robin
@@ -1137,24 +1163,24 @@ mod tests {
         // every shard.
         for owns in [true, false] {
             let mut pm = crate::peer_manager::testutil::test_peer_manager();
-            configure_manager(&mut pm, &ctrl, owns);
+            configure_manager(&mut pm, &ctrl, owns).unwrap();
             assert!(pm.ca_keys_configured(), "owns_membership={owns}");
         }
         let mut pm = crate::peer_manager::testutil::test_peer_manager();
-        configure_manager(&mut pm, &Config::parse(base).unwrap(), true);
+        configure_manager(&mut pm, &Config::parse(base).unwrap(), true).unwrap();
         assert!(!pm.ca_keys_configured());
         // The raw-path MTU checks (#536): on for raw UDP, off under QUIC.
         assert!(pm.blackhole_check_enabled());
         let quic = Config::parse(&format!("{base}transport=quic\n")).expect("valid config");
-        configure_manager(&mut pm, &quic, true);
+        configure_manager(&mut pm, &quic, true).unwrap();
         assert!(!pm.blackhole_check_enabled());
         // The carrier shown as the transport (#558).
         assert_eq!(pm.carrier(), Some("QUIC"));
         let mut tls = Config::parse(&format!("{base}transport=quic\n")).expect("valid config");
         tls.transport = crate::config::TransportMode::Tls;
-        configure_manager(&mut pm, &tls, true);
+        configure_manager(&mut pm, &tls, true).unwrap();
         assert_eq!(pm.carrier(), Some("TLS"));
-        configure_manager(&mut pm, &Config::parse(base).unwrap(), true);
+        configure_manager(&mut pm, &Config::parse(base).unwrap(), true).unwrap();
         assert_eq!(pm.carrier(), None);
         assert_eq!(reason("cover_traffic_ms=50\n"), Some("cover_traffic_ms"));
         let defense =
@@ -1384,12 +1410,12 @@ device=yip0
         // configure_manager: mdns_enabled requires BOTH owns_membership && config.mdns_enabled.
         cfg.mdns_enabled = true;
         let mut m_non_owner = new_mgr();
-        configure_manager(&mut m_non_owner, &cfg, false);
+        configure_manager(&mut m_non_owner, &cfg, false).unwrap();
         assert!(!m_non_owner.mdns_enabled());
 
         cfg.mdns_enabled = false;
         let mut m_disabled = new_mgr();
-        configure_manager(&mut m_disabled, &cfg, true);
+        configure_manager(&mut m_disabled, &cfg, true).unwrap();
         assert!(!m_disabled.mdns_enabled());
         start_mdns_if_enabled(&mut m_disabled, &cfg);
         assert!(m_disabled.mdns_handle().is_none());
@@ -1397,7 +1423,7 @@ device=yip0
         cfg.mdns_enabled = true;
         cfg.mdns_services = vec!["_ssh._tcp".to_owned()];
         let mut m_enabled = new_mgr();
-        configure_manager(&mut m_enabled, &cfg, true);
+        configure_manager(&mut m_enabled, &cfg, true).unwrap();
         assert!(m_enabled.mdns_enabled());
         start_mdns_if_enabled(&mut m_enabled, &cfg);
         let handle = m_enabled.mdns_handle().expect("mdns handle started");

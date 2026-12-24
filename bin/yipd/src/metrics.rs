@@ -1045,9 +1045,9 @@ as the FEC encoder is set per peer\n",
 
         // Device naming metrics (#383)
         let naming_collisions = self.naming_collisions.load(Ordering::Relaxed);
-        out.push_str("# HELP yip_naming_collisions_total Current count of mesh devices experiencing a base-name collision\n");
-        out.push_str("# TYPE yip_naming_collisions_total gauge\n");
-        let _ = writeln!(out, "yip_naming_collisions_total {naming_collisions}");
+        out.push_str("# HELP yip_naming_collisions Current count of mesh devices experiencing a base-name collision\n");
+        out.push_str("# TYPE yip_naming_collisions gauge\n");
+        let _ = writeln!(out, "yip_naming_collisions {naming_collisions}");
 
         let name_renames = self.name_renames.load(Ordering::Relaxed);
         out.push_str("# HELP yip_name_renames_total Total successful local device renames\n");
@@ -1432,6 +1432,7 @@ mod tests {
         crate::peer_manager::PeerStats {
             public_key: [key; 32],
             alias: None,
+            controller_name: None,
             endpoint: None,
             node_addr: std::net::Ipv6Addr::UNSPECIFIED,
             state: state.to_string(),
@@ -1694,6 +1695,7 @@ mod tests {
             fec_ratio_pct: 5,
             cert_status: "CA valid".into(),
             alias: None,
+            controller_name: None,
             allowed_ips: Vec::new(),
             name: None,
             name_source: None,
@@ -1899,6 +1901,7 @@ mod tests {
             fec_ratio_pct: 10,
             cert_status: "CA valid".into(),
             alias: None,
+            controller_name: None,
             allowed_ips: Vec::new(),
             name: None,
             name_source: None,
@@ -1930,7 +1933,7 @@ mod tests {
     fn test_naming_metrics_prometheus_rendering() {
         let registry = MetricsRegistry::new();
         let initial = registry.render_prometheus(&[]);
-        assert!(initial.contains("yip_naming_collisions_total 0"));
+        assert!(initial.contains("yip_naming_collisions 0"));
         assert!(initial.contains("yip_name_renames_total 0"));
 
         registry.set_naming_collisions(3);
@@ -1941,8 +1944,8 @@ mod tests {
         assert_eq!(registry.name_renames(), 2);
 
         let updated = registry.render_prometheus(&[]);
-        assert!(updated.contains("# TYPE yip_naming_collisions_total gauge\n"));
-        assert!(updated.contains("yip_naming_collisions_total 3\n"));
+        assert!(updated.contains("# TYPE yip_naming_collisions gauge\n"));
+        assert!(updated.contains("yip_naming_collisions 3\n"));
         assert!(updated.contains("# TYPE yip_name_renames_total counter\n"));
         assert!(updated.contains("yip_name_renames_total 2\n"));
     }

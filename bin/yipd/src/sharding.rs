@@ -1523,7 +1523,24 @@ fn create_peer_manager(
     manager.set_rdv_server_addrs(rdv_server_addrs);
     manager.set_has_membership(has_membership);
     // Shard 0 holds the membership, so it alone renews the certificate.
-    crate::tunnel::configure_manager(&mut manager, config, shard_id == 0);
+    crate::tunnel::configure_manager(&mut manager, config, shard_id == 0)?;
+    Ok(manager)
+}
+
+/// Shard `shard_id` of `num_shards`, counting into the registry `metrics`
+/// all of them share. It knows which shard it is before it gets the
+/// registry: only shard 0 writes the node-wide figures there.
+fn create_shard_manager(
+    config: &Config,
+    peers: &[crate::config::PeerConfig],
+    (shard_id, num_shards): (usize, usize),
+    relay_addrs: &crate::tunnel::RelayAddrs,
+    metrics: std::sync::Arc<crate::metrics::MetricsRegistry>,
+) -> io::Result<crate::peer_manager::PeerManager> {
+    let mut manager = create_peer_manager(config, peers, shard_id, relay_addrs)?;
+    manager.set_num_shards(num_shards);
+    manager.set_shard_id(shard_id);
+    manager.set_metrics(metrics);
     Ok(manager)
 }
 
@@ -1710,10 +1727,13 @@ pub fn run_sharded(config: Config, num_shards: usize) -> io::Result<()> {
                     );
                 }
 
-                let mut manager = create_peer_manager(&cfg, &peers, shard_id, &relay_addrs)?;
-                manager.set_metrics(shard_metrics);
-                manager.set_num_shards(num_shards);
-                manager.set_shard_id(shard_id);
+                let mut manager = create_shard_manager(
+                    &cfg,
+                    &peers,
+                    (shard_id, num_shards),
+                    &relay_addrs,
+                    shard_metrics,
+                )?;
                 wire_traffic_holds(&mut manager, shard_id, &holds);
                 // `reload` compares the configured port; the rest uses
                 // the bound one (#467).
@@ -3515,6 +3535,34 @@ mod tests {
     /// `cfg`'s relay addresses (`ip:port` entries only: no DNS).
     fn resolved(cfg: &crate::config::Config) -> crate::tunnel::RelayAddrs {
         crate::tunnel::resolve_relays(cfg).expect("ip:port relays")
+    }
+
+    /// A worker starts with a name table of its own, which counts only the
+    /// collisions it can see: it leaves shard 0's figure in the shared
+    /// registry alone.
+    #[test]
+    fn a_starting_worker_leaves_the_collision_count_to_shard_0() {
+        let cfg = crate::config::Config::parse(
+            "local_private=0101010101010101010101010101010101010101010101010101010101010101\n\
+             local_public=0202020202020202020202020202020202020202020202020202020202020202\n\
+             peer_public=0303030303030303030303030303030303030303030303030303030303030303\n\
+             peer_endpoint=127.0.0.1:51820\n\
+             listen=127.0.0.1:51821\ndevice=yip0\n",
+        )
+        .expect("valid config");
+        let registry = std::sync::Arc::new(crate::metrics::MetricsRegistry::new());
+        registry.set_naming_collisions(9);
+        for (shard, want) in [(1, 9), (0, 0)] {
+            let _ = create_shard_manager(
+                &cfg,
+                &cfg.peers,
+                (shard, 2),
+                &resolved(&cfg),
+                std::sync::Arc::clone(&registry),
+            )
+            .expect("starts");
+            assert_eq!(registry.naming_collisions(), want, "after shard {shard}");
+        }
     }
 
     #[test]

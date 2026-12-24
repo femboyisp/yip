@@ -34,9 +34,17 @@ pub(super) struct RouteTableV4 {
     /// The same for the controller's routes
     /// ([`PeerManager::refresh_allowed_ips`]).
     withheld_ctrl: std::collections::HashSet<[u8; 32]>,
+    /// Bumped whenever [`Self::lookup`] or [`Self::routes_for`] may have
+    /// changed.
+    generation: u64,
 }
 
 impl RouteTableV4 {
+    /// Changes whenever a route does.
+    pub(super) fn generation(&self) -> u64 {
+        self.generation
+    }
+
     fn mask_for(prefix: u8) -> u32 {
         if prefix == 0 {
             0
@@ -72,6 +80,10 @@ impl RouteTableV4 {
     }
 
     pub(super) fn set_static_routes(&mut self, map: HashMap<[u8; 32], Vec<(Ipv4Addr, u8)>>) {
+        if self.static_routes == map {
+            return;
+        }
+        self.generation = self.generation.wrapping_add(1);
         self.static_routes = map;
         self.compiled_static = Self::compile_map(&self.static_routes);
     }
@@ -109,6 +121,10 @@ impl RouteTableV4 {
     /// [`PeerManager::install_owned_v4_routes`], so no path skips the mesh
     /// IPv4 ownership filter.
     fn set_cert_routes(&mut self, pubkey: [u8; 32], routes: Vec<(Ipv4Addr, u8)>) {
+        if self.cert_routes.get(&pubkey).map_or(&[][..], Vec::as_slice) == routes {
+            return;
+        }
+        self.generation = self.generation.wrapping_add(1);
         if routes.is_empty() {
             self.cert_routes.remove(&pubkey);
         } else {
@@ -150,9 +166,11 @@ impl RouteTableV4 {
 
     pub(super) fn remove_peer(&mut self, pubkey: &[u8; 32]) {
         if self.static_routes.remove(pubkey).is_some() {
+            self.generation = self.generation.wrapping_add(1);
             self.compiled_static = Self::compile_map(&self.static_routes);
         }
         if self.cert_routes.remove(pubkey).is_some() {
+            self.generation = self.generation.wrapping_add(1);
             self.compiled_cert = Self::compile_map(&self.cert_routes);
         }
         self.withheld_cert.remove(pubkey);
@@ -172,6 +190,21 @@ impl RouteTableV4 {
             .iter()
             .find(|e| (dst_u32 & e.mask) == e.net)
             .map(|e| e.pubkey)
+    }
+
+    /// An index that answers [`Self::lookup`] without a scan, for looking
+    /// up many addresses at once.
+    pub(super) fn index(&self) -> RouteIndexV4 {
+        RouteIndexV4([&self.compiled_static, &self.compiled_cert].map(|entries| {
+            // Sorted longest prefix first, so equal masks are adjacent.
+            let mut masks: Vec<u32> = entries.iter().map(|e| e.mask).collect();
+            masks.dedup();
+            let mut nets = HashMap::new();
+            for e in entries {
+                nets.entry((e.mask, e.net)).or_insert(e.pubkey);
+            }
+            (masks, nets)
+        }))
     }
 
     pub(super) fn has_any_routes(&self) -> bool {
@@ -198,6 +231,21 @@ impl RouteTableV4 {
             }
         }
         out
+    }
+}
+
+/// Masks, longest first, and the owner of each `(mask, net)`.
+type IndexedRoutesV4 = (Vec<u32>, HashMap<(u32, u32), [u8; 32]>);
+
+/// [`RouteTableV4::index`]: static routes, then certificate routes.
+pub(super) struct RouteIndexV4([IndexedRoutesV4; 2]);
+
+impl RouteIndexV4 {
+    pub(super) fn lookup(&self, dst: Ipv4Addr) -> Option<[u8; 32]> {
+        let dst = u32::from(dst);
+        self.0
+            .iter()
+            .find_map(|(masks, nets)| masks.iter().find_map(|m| nets.get(&(*m, dst & m)).copied()))
     }
 }
 
@@ -303,6 +351,7 @@ impl PeerManager {
     /// keeping only the mesh IPv4s `pubkey` owns ([`Self::owned_v4_routes`]).
     pub(super) fn install_cert_routes(&mut self, pubkey: [u8; 32], cert: &Cert) {
         self.install_owned_v4_routes(pubkey, routing::RouteTableV4::routes_from_cert(cert));
+        self.refresh_names();
     }
 
     /// Replace `pubkey`'s cert routes with `routes`, less any mesh IPv4 it
@@ -1044,6 +1093,50 @@ impl PeerManager {
 mod tests {
     use super::*;
     use crate::peer_manager::testutil::*;
+
+    /// The index says what `lookup` says: ties, a static `/32` over a
+    /// certificate's, a wider static route over a certificate's `/32`, and
+    /// addresses with no route of their own or none at all.
+    #[test]
+    fn the_route_index_agrees_with_lookup() {
+        let ip = |d| Ipv4Addr::new(10, 0, 0, d);
+        let other = |d| Ipv4Addr::new(10, 1, 0, d);
+        let cert_only = |d| Ipv4Addr::new(10, 9, 0, d);
+        let mut t = RouteTableV4::default();
+        t.set_static_routes(
+            [
+                ([1; 32], vec![(ip(0), 24), (other(1), 32)]),
+                ([2; 32], vec![(ip(5), 32), (other(1), 32)]),
+                ([3; 32], vec![(ip(0), 16)]),
+            ]
+            .into(),
+        );
+        for (pk, routes) in [
+            ([4; 32], vec![(ip(5), 32), (ip(6), 32), (other(7), 32)]),
+            ([5; 32], vec![(other(1), 32), (other(7), 32)]),
+            ([6; 32], vec![(cert_only(1), 32), (cert_only(0), 24)]),
+            ([7; 32], vec![(cert_only(1), 32), (cert_only(2), 32)]),
+        ] {
+            t.set_cert_routes(pk, routes);
+        }
+        let index = t.index();
+        for (dst, want) in [
+            (ip(5), Some([2; 32])),
+            (ip(6), Some([1; 32])), // the static /24, not the cert's /32
+            (ip(99), Some([1; 32])),
+            (Ipv4Addr::new(10, 0, 9, 1), Some([3; 32])),
+            (other(1), Some([1; 32])), // the lower key
+            (other(7), Some([4; 32])),
+            (other(8), None),
+            (cert_only(1), Some([6; 32])),
+            (cert_only(2), Some([7; 32])), // the longer prefix
+            (cert_only(3), Some([6; 32])),
+        ] {
+            assert_eq!(index.lookup(dst), want, "{dst}");
+            assert_eq!(t.lookup(dst), want, "{dst}");
+        }
+        assert_eq!(RouteTableV4::default().index().lookup(ip(5)), None);
+    }
 
     #[test]
     fn route_tun_index_picks_peer_owning_the_inner_ipv6_dst() {

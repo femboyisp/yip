@@ -8,6 +8,8 @@ use yip_crypto::{generate_keypair, Keypair};
 use yip_membership::record::{record_signing_body, sign as record_sign};
 use yip_membership::RootSet;
 
+mod name_tests;
+
 /// What member A looks like from outside its NAT.
 const A_NAT: &str = "198.51.100.10:443";
 
@@ -741,7 +743,7 @@ fn learn_address_is_configurable_and_on_by_default() {
     let cfg = crate::config::Config::parse(&format!("{base}learn_address=false\n")).unwrap();
     assert!(!cfg.learn_address);
     let mut pm = test_peer_manager();
-    crate::tunnel::configure_manager(&mut pm, &cfg, true);
+    crate::tunnel::configure_manager(&mut pm, &cfg, true).unwrap();
     assert!(!pm.learn_address);
 }
 
@@ -1850,21 +1852,20 @@ fn a_peer_the_controller_took_over_keeps_its_session_when_dropped() {
 
 /// Make `pk` a peer the controller took over from discovery by hand (root
 /// sets are fixed per run, so a root can only be one this way): pointed at
-/// `ep`, renamed `from-ctrl`, with a route.
+/// `ep`, called `from-ctrl`, with a route.
 fn adopt_by_hand(pm: &mut PeerManager, pk: [u8; 32], ep: SocketAddr) {
     let i = pm.index_of_pubkey(&pk).unwrap();
     pm.ctrl_peers.insert(pk);
     pm.ctrl_adopted.insert(
         pk,
         CtrlAdoption {
-            alias: pm.peers[i].alias.clone(),
             pq_public_key: pm.peers[i].pq_public_key.clone(),
             ..CtrlAdoption::default()
         },
     );
     pm.point_at_configured_endpoint(i, ep);
     pm.peers[i].configured_endpoint = true;
-    pm.set_ctrl_alias_pq(i, Some(&"from-ctrl".to_string()), None);
+    pm.set_ctrl_name_pq(i, Some(&"from-ctrl".to_string()), None);
     pm.ctrl_routes_v4
         .insert(pk, vec![("192.168.77.0".parse().unwrap(), 24)]);
 }
@@ -1873,7 +1874,7 @@ fn adopt_by_hand(pm: &mut PeerManager, pk: [u8; 32], ep: SocketAddr) {
 /// name it; root sets are fixed per run today, so the state is set up by
 /// hand) is released at the next controller delta, on every shard: its
 /// controller routes go, its session stays, it goes back to the root set's
-/// endpoint and its own alias, and dropping it later from the controller
+/// endpoint and keeps the operator's alias, and dropping it later from the controller
 /// leaves it be.
 #[test]
 fn a_controller_peer_that_is_a_root_is_released() {
@@ -2019,10 +2020,25 @@ fn ctrl_view(pm: &PeerManager, pk: &[u8; 32]) -> Option<CtrlView> {
 }
 
 fn cmd(a: &mut Node, c: yip_proto::control::ControlCmd) -> String {
-    format!(
-        "{:?}",
-        crate::control::dispatch_cmd(&mut a.pm, c, "yip0", std::time::Instant::now())
-    )
+    use yip_proto::control::ControlCmd;
+    // Ping and trace are answered by the event loop's probes (#558): a
+    // refusal comes at once.
+    let (tx, rx) = std::sync::mpsc::channel();
+    match c {
+        ControlCmd::PingPeer {
+            peer_node_id,
+            count,
+            timeout_ms,
+        } => a.pm.start_ping(&peer_node_id, count, timeout_ms, tx),
+        ControlCmd::TracePath { peer_node_id } => a.pm.start_trace(&peer_node_id, tx),
+        c => {
+            return format!(
+                "{:?}",
+                crate::control::dispatch_cmd(&mut a.pm, c, "yip0", std::time::Instant::now())
+            )
+        }
+    }
+    format!("{:?}", rx.try_recv().expect("refused at once"))
 }
 
 /// The operator removes a peer the controller added and adds it again: it
@@ -2155,11 +2171,12 @@ fn removing_a_controller_peer_drops_its_routes() {
         .contains(&Route::v6(node_addr(&pk), 128)));
 }
 
-/// A peer the controller took over gets back the alias and PQ key it had
-/// when the controller drops it, on shard 0 and the worker alike; one the
-/// operator renamed meanwhile keeps the new name.
+/// A peer the controller took over keeps the operator's alias throughout,
+/// and gets back the PQ key it had when the controller drops it, on shard 0
+/// and the worker alike; one the operator renamed meanwhile keeps the new
+/// name.
 #[test]
-fn a_peer_handed_back_gets_its_alias_and_pq_key_back() {
+fn a_peer_handed_back_keeps_its_alias_and_gets_its_pq_key_back() {
     let mut a = node(
         56,
         "203.0.113.56:443",
@@ -2195,7 +2212,7 @@ fn a_peer_handed_back_gets_its_alias_and_pq_key_back() {
     let taken = Some((
         true,
         Some(ctrl_ep),
-        Some("from-ctrl".to_string()),
+        Some("mine".to_string()),
         Some(cert_pq),
         false,
     ));
@@ -2397,7 +2414,7 @@ fn a_certificate_that_drops_its_pq_key_clears_it() {
         let i = pm.index_of_pubkey(&pk).unwrap();
         pm.ctrl_peers.insert(pk);
         pm.peers[i].pq_public_key = Some(vec![5; 32]);
-        pm.set_ctrl_alias_pq(i, None, None);
+        pm.set_ctrl_name_pq(i, None, None);
         assert_eq!(pm.peers[i].pq_public_key, None);
     }
     // Without CA keys, no key listed changes nothing.
@@ -2413,7 +2430,7 @@ fn a_certificate_that_drops_its_pq_key_clears_it() {
     plain.admit_member(pk, vec![x.ep], 0);
     let i = plain.index_of_pubkey(&pk).unwrap();
     plain.peers[i].pq_public_key = Some(vec![5; 32]);
-    plain.set_ctrl_alias_pq(i, None, None);
+    plain.set_ctrl_name_pq(i, None, None);
     assert_eq!(plain.peers[i].pq_public_key, Some(vec![5; 32]));
 }
 
@@ -2750,10 +2767,11 @@ fn one_full_worker_holds_back_only_itself() {
     assert!(rx2.pop().is_none(), "nothing again for the healthy worker");
 }
 
-/// A controller peer shard 0's own `add_peer` refuses (its alias is taken)
-/// is not forwarded: the workers never hold it.
+/// The controller's name for a peer is not an alias: one the operator
+/// already gave another peer does not keep the peer out, on any shard, and
+/// the operator's peer keeps the name.
 #[test]
-fn a_peer_shard_0_failed_to_add_is_not_forwarded() {
+fn a_controller_name_equal_to_an_alias_does_not_keep_the_peer_out() {
     let mut a = node(
         74,
         "203.0.113.74:443",
@@ -2773,9 +2791,18 @@ fn a_peer_shard_0_failed_to_add_is_not_forwarded() {
     a.pm.peers[i].alias = Some("from-ctrl".into());
     ctrl_send(&mut a, ctrl_delta(false, vec![ctrl_listing(&x)], vec![]));
     deliver(&mut a, &mut worker, &tx, &rx);
-    assert!(a.pm.index_of_pubkey(&x.kp.public).is_none());
-    assert!(worker.index_of_pubkey(&x.kp.public).is_none());
-    assert!(!worker.is_ctrl_peer(&x.kp.public));
+    assert!(a.pm.is_ctrl_peer(&x.kp.public));
+    assert!(worker.is_ctrl_peer(&x.kp.public));
+    let table = a.pm.name_table();
+    let name = |pk: &[u8; 32]| table.by_node(&yip_membership::node_id(pk)).unwrap();
+    assert_eq!(name(&y).name, "from-ctrl");
+    assert_eq!(name(&x.kp.public).name, "from-ctrl-2");
+    assert!(name(&x.kp.public).name_collision);
+    assert_eq!(
+        a.pm.find_peer_by_alias("from-ctrl"),
+        a.pm.index_of_pubkey(&y),
+        "the operator's name decides"
+    );
 }
 
 /// A `CtrlPeerReleased` that meets a full worker queue is not lost, and
