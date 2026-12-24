@@ -192,28 +192,19 @@ impl RouteTableV4 {
             .map(|e| e.pubkey)
     }
 
-    /// [`Self::lookup`] of every address with a `/32` route, in one pass:
-    /// a static route of any length goes before a certificate's `/32`.
-    pub(super) fn host_owners(&self) -> HashMap<Ipv4Addr, [u8; 32]> {
-        // Sorted longest prefix first, so equal masks are adjacent.
-        let mut masks: Vec<u32> = self.compiled_static.iter().map(|e| e.mask).collect();
-        masks.dedup();
-        let mut nets: HashMap<(u32, u32), [u8; 32]> = HashMap::new();
-        for e in &self.compiled_static {
-            nets.entry((e.mask, e.net)).or_insert(e.pubkey);
-        }
-        let mut owners = HashMap::new();
-        for e in self.compiled_static.iter().chain(&self.compiled_cert) {
-            if e.prefix == 32 {
-                owners.entry(e.addr).or_insert_with(|| {
-                    masks
-                        .iter()
-                        .find_map(|m| nets.get(&(*m, e.net & m)).copied())
-                        .unwrap_or(e.pubkey)
-                });
+    /// An index that answers [`Self::lookup`] without a scan, for looking
+    /// up many addresses at once.
+    pub(super) fn index(&self) -> RouteIndexV4 {
+        RouteIndexV4([&self.compiled_static, &self.compiled_cert].map(|entries| {
+            // Sorted longest prefix first, so equal masks are adjacent.
+            let mut masks: Vec<u32> = entries.iter().map(|e| e.mask).collect();
+            masks.dedup();
+            let mut nets = HashMap::new();
+            for e in entries {
+                nets.entry((e.mask, e.net)).or_insert(e.pubkey);
             }
-        }
-        owners
+            (masks, nets)
+        }))
     }
 
     pub(super) fn has_any_routes(&self) -> bool {
@@ -240,6 +231,21 @@ impl RouteTableV4 {
             }
         }
         out
+    }
+}
+
+/// Masks, longest first, and the owner of each `(mask, net)`.
+type IndexedRoutesV4 = (Vec<u32>, HashMap<(u32, u32), [u8; 32]>);
+
+/// [`RouteTableV4::index`]: static routes, then certificate routes.
+pub(super) struct RouteIndexV4([IndexedRoutesV4; 2]);
+
+impl RouteIndexV4 {
+    pub(super) fn lookup(&self, dst: Ipv4Addr) -> Option<[u8; 32]> {
+        let dst = u32::from(dst);
+        self.0
+            .iter()
+            .find_map(|(masks, nets)| masks.iter().find_map(|m| nets.get(&(*m, dst & m)).copied()))
     }
 }
 
@@ -1088,13 +1094,14 @@ mod tests {
     use super::*;
     use crate::peer_manager::testutil::*;
 
-    /// The owner map says what `lookup` says, for every `/32`: ties, a
-    /// static `/32` over a certificate's, and a wider static route over a
-    /// certificate's `/32`.
+    /// The index says what `lookup` says: ties, a static `/32` over a
+    /// certificate's, a wider static route over a certificate's `/32`, and
+    /// addresses with no route of their own or none at all.
     #[test]
-    fn host_owners_agrees_with_lookup() {
+    fn the_route_index_agrees_with_lookup() {
         let ip = |d| Ipv4Addr::new(10, 0, 0, d);
         let other = |d| Ipv4Addr::new(10, 1, 0, d);
+        let cert_only = |d| Ipv4Addr::new(10, 9, 0, d);
         let mut t = RouteTableV4::default();
         t.set_static_routes(
             [
@@ -1107,20 +1114,28 @@ mod tests {
         for (pk, routes) in [
             ([4; 32], vec![(ip(5), 32), (ip(6), 32), (other(7), 32)]),
             ([5; 32], vec![(other(1), 32), (other(7), 32)]),
-            ([6; 32], vec![(Ipv4Addr::new(10, 9, 0, 1), 32)]),
-            ([7; 32], vec![(Ipv4Addr::new(10, 9, 0, 1), 32)]),
+            ([6; 32], vec![(cert_only(1), 32), (cert_only(0), 24)]),
+            ([7; 32], vec![(cert_only(1), 32), (cert_only(2), 32)]),
         ] {
             t.set_cert_routes(pk, routes);
         }
-        let owners = t.host_owners();
-        assert_eq!(owners.len(), 5);
-        for (ip, pk) in &owners {
-            assert_eq!(t.lookup(*ip), Some(*pk), "{ip}");
+        let index = t.index();
+        for (dst, want) in [
+            (ip(5), Some([2; 32])),
+            (ip(6), Some([1; 32])), // the static /24, not the cert's /32
+            (ip(99), Some([1; 32])),
+            (Ipv4Addr::new(10, 0, 9, 1), Some([3; 32])),
+            (other(1), Some([1; 32])), // the lower key
+            (other(7), Some([4; 32])),
+            (other(8), None),
+            (cert_only(1), Some([6; 32])),
+            (cert_only(2), Some([7; 32])), // the longer prefix
+            (cert_only(3), Some([6; 32])),
+        ] {
+            assert_eq!(index.lookup(dst), want, "{dst}");
+            assert_eq!(t.lookup(dst), want, "{dst}");
         }
-        assert_eq!(owners[&ip(5)], [2; 32]);
-        assert_eq!(owners[&ip(6)], [1; 32], "the static /24 goes first");
-        assert_eq!(owners[&other(1)], [1; 32], "the lower key");
-        assert_eq!(owners[&Ipv4Addr::new(10, 9, 0, 1)], [6; 32]);
+        assert_eq!(RouteTableV4::default().index().lookup(ip(5)), None);
     }
 
     #[test]

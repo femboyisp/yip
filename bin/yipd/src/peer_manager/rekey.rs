@@ -244,7 +244,7 @@ impl PeerManager {
     /// Trigger immediate on-demand session rekeying for a peer without traffic interruption (#185).
     pub fn trigger_rekey(&mut self, target: &str, now_ms: u64) -> Result<String, String> {
         let idx = self
-            .find_peer_index_by_id(target)
+            .peer_index_for_command(target)?
             .ok_or_else(|| format!("peer '{target}' not found in mesh routing table"))?;
 
         let relay = self.peers[idx].relay;

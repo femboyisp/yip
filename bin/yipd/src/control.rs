@@ -1653,16 +1653,16 @@ pub fn dispatch_cmd(
                 Err(e) => ControlResponse::err(e),
             }
         }
-        ControlCmd::TracePath { peer_node_id } => {
-            let (reachable, hops, total_rtt) = pm.trace_path(&peer_node_id);
-            ControlResponse::TracePath {
+        ControlCmd::TracePath { peer_node_id } => match pm.trace_path(&peer_node_id) {
+            Ok((reachable, hops, total_rtt)) => ControlResponse::TracePath {
                 ok: true,
                 target: peer_node_id,
                 reachable,
                 hops,
                 total_rtt_ms: total_rtt,
-            }
-        }
+            },
+            Err(e) => ControlResponse::err(e),
+        },
         ControlCmd::PingPeer {
             peer_node_id,
             count,

@@ -304,9 +304,9 @@ struct NameAllocator {
     aliases: HashSet<String>,
     /// Assigned names some other node wanted.
     contested: HashSet<String>,
-    /// Per base name, the lowest suffix not yet tried: many nodes sharing
-    /// one name (`debian`) do not each count up from 2.
-    next_suffix: HashMap<String, usize>,
+    /// Per base name, the suffixes not yet tried: many nodes sharing one
+    /// name (`debian`) do not each count up from 2.
+    suffixes: HashMap<String, std::ops::RangeFrom<usize>>,
 }
 
 impl NameAllocator {
@@ -315,11 +315,10 @@ impl NameAllocator {
             return base_name.to_owned();
         }
         self.contested.insert(base_name.to_owned());
-        let next = self.next_suffix.entry(base_name.to_owned()).or_insert(2);
-        // Every candidate differs and only names in the two sets are
-        // skipped, so this ends after at most that many steps.
-        let end = next.saturating_add(self.used.len() + self.aliases.len() + 1);
-        for n in *next..=end {
+        let suffixes = self.suffixes.entry(base_name.to_owned()).or_insert(2..);
+        // Ends: every candidate differs, and only the names in the two sets
+        // are skipped.
+        for n in suffixes.by_ref() {
             let suffix = format!("-{n}");
             let max_prefix_len = MAX_LABEL_LEN.saturating_sub(suffix.len());
             let raw_prefix = &base_name[..base_name.len().min(max_prefix_len)];
@@ -328,11 +327,10 @@ impl NameAllocator {
                 self.contested.insert(candidate);
                 continue;
             }
-            *next = n + 1;
             self.used.insert(candidate.clone());
             return candidate;
         }
-        unreachable!("more candidates than names in use")
+        unreachable!("the suffixes do not run out")
     }
 }
 

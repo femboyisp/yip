@@ -426,8 +426,14 @@ fn cmd_network_id(args: &[String]) -> Result<String, String> {
 
 fn cmd_sign_cert(args: &[String]) -> Result<(), String> {
     let cert = sign_cert_from_args(args)?;
-    if !parse_flags(args)?.contains_key("first-issued") {
-        eprintln!("{}", new_for_names_note(cert.not_before));
+    let first_issued = cert.first_issued().unwrap_or(cert.not_before);
+    if parse_flags(args)?.contains_key("first-issued") {
+        eprintln!(
+            "first issued, for device names: {} (first_issued={first_issued})",
+            utc_date(first_issued)
+        );
+    } else {
+        eprintln!("{}", new_for_names_note(first_issued));
     }
     let mut buf = Vec::new();
     cert.encode(&mut buf);
@@ -439,9 +445,38 @@ fn cmd_sign_cert(args: &[String]) -> Result<(), String> {
 fn new_for_names_note(first_issued: u64) -> String {
     format!(
         "note: no --first-issued: this certificate counts as newly issued for device names \
-         (first_issued={first_issued}), so a member with an older one wins a contested name. \
-         To re-issue a certificate, pass the old one's first_issued= from `yip-ca show-cert`."
+         ({}, first_issued={first_issued}), so a member with an older one wins a contested name. \
+         To re-issue a certificate, pass the old one's first_issued= from `yip-ca show-cert`, \
+         or its not_before= if that says none.",
+        utc_date(first_issued)
     )
+}
+
+/// The UTC day of a Unix time, `YYYY-MM-DD`.
+fn utc_date(unix: u64) -> String {
+    let leap = |y: u64| y.is_multiple_of(4) && (!y.is_multiple_of(100) || y.is_multiple_of(400));
+    // The calendar repeats every 400 years (146,097 days).
+    let days = unix / 86_400;
+    let mut year = 1970 + days / 146_097 * 400;
+    let mut left = days % 146_097;
+    loop {
+        let len = if leap(year) { 366 } else { 365 };
+        if left < len {
+            break;
+        }
+        left -= len;
+        year += 1;
+    }
+    let feb = if leap(year) { 29 } else { 28 };
+    let mut month = 1;
+    for len in [31, feb, 31, 30, 31, 30, 31, 31, 30, 31, 30] {
+        if left < len {
+            break;
+        }
+        left -= len;
+        month += 1;
+    }
+    format!("{year:04}-{month:02}-{:02}", left + 1)
 }
 
 fn sign_cert_from_args(args: &[String]) -> Result<Cert, String> {
@@ -577,9 +612,19 @@ fn parse_first_issued(raw: Option<&str>, not_before: u64) -> Result<u64, String>
     let Some(raw) = raw else {
         return Ok(not_before);
     };
+    if raw == "none" {
+        return Err(
+            "--first-issued none: the old certificate does not say when it was first issued; \
+             pass its not_before= from `yip-ca show-cert`"
+                .to_string(),
+        );
+    }
     let at: u64 = raw
         .parse()
         .map_err(|e| format!("bad --first-issued {raw:?}: {e}"))?;
+    if at == 0 {
+        return Err("--first-issued 0 is not a time: give Unix seconds".to_string());
+    }
     if at > not_before {
         return Err(format!(
             "--first-issued {at} is after the certificate's start {not_before}"
@@ -1095,6 +1140,33 @@ mod tests {
             .unwrap_err()
             .contains("after the certificate's start"));
         assert!(parse_first_issued(Some("x"), 100).is_err());
+        assert!(parse_first_issued(Some("0"), 100)
+            .unwrap_err()
+            .contains("not a time"));
+        assert_eq!(parse_first_issued(Some("1"), 100), Ok(1));
+        assert!(parse_first_issued(Some("none"), 100)
+            .unwrap_err()
+            .contains("pass its not_before="));
+    }
+
+    #[test]
+    fn utc_date_knows_the_calendar() {
+        for (unix, want) in [
+            (0, "1970-01-01"),
+            (86_399, "1970-01-01"),
+            (86_400, "1970-01-02"),
+            (951_782_400, "2000-02-29"),
+            (951_868_800, "2000-03-01"),
+            (1_700_000_000, "2023-11-14"),
+            (1_704_067_199, "2023-12-31"),
+            (1_704_067_200, "2024-01-01"),
+            (1_735_603_200, "2024-12-31"),
+            (4_107_542_399, "2100-02-28"),
+            (4_107_542_400, "2100-03-01"),
+            (12_622_780_800, "2370-01-01"),
+        ] {
+            assert_eq!(super::utc_date(unix), want, "{unix}");
+        }
     }
 
     #[test]

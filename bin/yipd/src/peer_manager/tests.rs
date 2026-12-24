@@ -3411,7 +3411,7 @@ fn trace_path_and_ping_peer_telemetry() {
     let (mut pm, _tag, ep) = pm_with_established_peer([1u8; 32], [2u8; 32], 100);
 
     // 1. Direct established peer trace
-    let (reachable, hops, total_rtt) = pm.trace_path("02020202");
+    let (reachable, hops, total_rtt) = pm.trace_path("02020202").unwrap();
     assert!(reachable, "established peer must be reachable");
     assert_eq!(hops.len(), 1, "direct peer must have single hop");
     assert_eq!(hops[0].hop_index, 1);
@@ -3443,7 +3443,7 @@ fn trace_path_and_ping_peer_telemetry() {
 
     // 4. Trace and ping relayed peer
     pm.peers[0].relay = true;
-    let (rel_reachable, rel_hops, rel_total_rtt) = pm.trace_path("02020202");
+    let (rel_reachable, rel_hops, rel_total_rtt) = pm.trace_path("02020202").unwrap();
     assert!(rel_reachable);
     assert_eq!(
         rel_hops.len(),
@@ -3465,7 +3465,7 @@ fn trace_path_and_ping_peer_telemetry() {
     assert!(bad_ping.is_err());
     assert!(bad_ping.unwrap_err().contains("not found"));
 
-    let (bad_reach, bad_hops, bad_rtt) = pm.trace_path("ffffffff");
+    let (bad_reach, bad_hops, bad_rtt) = pm.trace_path("ffffffff").unwrap();
     assert!(!bad_reach);
     assert!(bad_hops.is_empty());
     assert_eq!(bad_rtt, 0.0);

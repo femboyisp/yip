@@ -2046,8 +2046,39 @@ impl PeerManager {
     }
 
     /// Lookup a peer by full hex public key, short hex prefix, IPv6 address, endpoint, or index (#187).
-    fn find_peer_by_id(&self, target: &str) -> Option<&Peer> {
-        self.find_peer_index_by_id(target).map(|i| &self.peers[i])
+    fn find_peer_by_id(&self, target: &str) -> Result<Option<&Peer>, String> {
+        Ok(self.peer_index_for_command(target)?.map(|i| &self.peers[i]))
+    }
+
+    /// [`Self::find_peer_index_by_id`] for a command. Fails if `target` is
+    /// a key prefix, address, endpoint or number of one peer and the name
+    /// the name table lists another node under: neither is what the
+    /// operator surely meant. The operator's own alias decides, and a full
+    /// key is too long to be a name.
+    fn peer_index_for_command(&self, target: &str) -> Result<Option<usize>, String> {
+        let Some(idx) = self.find_peer_index_by_id(target) else {
+            return Ok(None);
+        };
+        if self.find_peer_by_operator_alias(target) == Some(idx) {
+            return Ok(Some(idx));
+        }
+        let peer = &self.peers[idx];
+        match self.name_table.by_name(target.trim()) {
+            Some(listed) if listed.node_id != peer.node => {
+                let name = self
+                    .name_table
+                    .by_node(&peer.node)
+                    .map_or("unnamed", |e| e.name.as_str());
+                Err(format!(
+                    "'{}' is ambiguous: it matches peer {name} ({}) and is the name of {}; \
+                     use a full public key",
+                    target.trim(),
+                    peer.addr,
+                    listed.ipv6
+                ))
+            }
+            _ => Ok(Some(idx)),
+        }
     }
 
     fn peer_crypto_status(&self, p: &Peer, now_ms: u64) -> crate::control::PeerCryptoStatus {
@@ -2130,7 +2161,7 @@ impl PeerManager {
     ) -> Result<Vec<crate::control::PeerCryptoStatus>, String> {
         if let Some(t) = target {
             let p = self
-                .find_peer_by_id(t)
+                .find_peer_by_id(t)?
                 .ok_or_else(|| format!("peer '{t}' not found in mesh routing table"))?;
             Ok(vec![self.peer_crypto_status(p, now_ms)])
         } else {
@@ -2153,12 +2184,18 @@ impl PeerManager {
     }
 
     /// Trace the multi-hop path and segment latencies across the mesh (#187).
-    pub fn trace_path(&self, target_id: &str) -> (bool, Vec<crate::control::HopTrace>, f64) {
-        let peer = match self.find_peer_by_id(target_id) {
-            Some(p) => p,
-            None => return (false, Vec::new(), 0.0),
-        };
+    ///
+    /// An unknown target is unreachable; an ambiguous one is an error.
+    pub fn trace_path(
+        &self,
+        target_id: &str,
+    ) -> Result<(bool, Vec<crate::control::HopTrace>, f64), String> {
+        Ok(self
+            .find_peer_by_id(target_id)?
+            .map_or_else(|| (false, Vec::new(), 0.0), |peer| self.trace_peer(peer)))
+    }
 
+    fn trace_peer(&self, peer: &Peer) -> (bool, Vec<crate::control::HopTrace>, f64) {
         let direct = matches!(
             peer.path_kind,
             Some(PathKind::Direct) | Some(PathKind::Punched)
@@ -2222,7 +2259,7 @@ impl PeerManager {
         timeout_ms: u64,
     ) -> Result<crate::control::PingPeerResult, String> {
         let peer = self
-            .find_peer_by_id(target_id)
+            .find_peer_by_id(target_id)?
             .ok_or_else(|| format!("peer '{target_id}' not found in mesh routing table"))?;
 
         let direct = matches!(
@@ -2656,13 +2693,8 @@ impl PeerManager {
             });
         }
 
-        let host_owners = self.route_table_v4.host_owners();
-        let v4_goes_to = |ip: &Ipv4Addr| {
-            host_owners
-                .get(ip)
-                .copied()
-                .or_else(|| self.route_table_v4.lookup(*ip))
-        };
+        let routes_v4 = self.route_table_v4.index();
+        let v4_goes_to = |ip: &Ipv4Addr| routes_v4.lookup(*ip);
         for p in &self.peers {
             let nid = p.node;
             let ipv6 = p.addr;

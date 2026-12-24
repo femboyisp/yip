@@ -729,3 +729,54 @@ fn a_released_peer_loses_the_controllers_name_at_once() {
     a.pm.release_ctrl_roots();
     assert_eq!(entry(&a.pm, &pk).source, NameSource::Fallback);
 }
+
+/// A member goes by a name that is also another peer's key prefix or number:
+/// the diagnostic commands name both and act on
+/// neither. The operator's alias still decides.
+#[test]
+fn a_target_that_is_also_another_peers_name_is_ambiguous() {
+    use yip_proto::control::ControlCmd;
+    let member = [0x5E; 32];
+    let peer = [0xAB; 32];
+    let mut a = one(162);
+    a.pm.admit_member(peer, vec!["198.51.100.7:443".parse().unwrap()], 0);
+    let i = a.pm.index_of_pubkey(&peer).unwrap();
+    for (seq, target) in [(1, "abab".to_string()), (2, (i + 1).to_string())] {
+        assert_eq!(a.pm.peer_index_for_command(&target), Ok(Some(i)));
+        let rec = v4_record_seq(member, 93, CLAIMED_V4, 100, seq);
+        let rec = resigned(rec, 93, |r| r.set_device_name(&target).unwrap());
+        assert!(a.pm.membership.as_mut().unwrap().ingest_record(rec, 1_000));
+        a.pm.refresh_names();
+        for c in [
+            ControlCmd::PingPeer {
+                peer_node_id: target.clone(),
+                count: 1,
+                timeout_ms: 10,
+            },
+            ControlCmd::TracePath {
+                peer_node_id: target.clone(),
+            },
+            ControlCmd::TriggerRekey {
+                peer: target.clone(),
+            },
+            ControlCmd::GetCryptoStatus {
+                peer: Some(target.clone()),
+            },
+        ] {
+            let out = cmd(&mut a, c);
+            assert!(out.contains("ambiguous"), "{out}");
+            for pk in [peer, member] {
+                assert!(out.contains(&node_addr(&pk).to_string()), "{out}");
+            }
+        }
+        assert_eq!(
+            a.pm.peer_index_for_command(&peer_id(&peer)),
+            Ok(Some(i)),
+            "a full key"
+        );
+        a.pm.peers[i].alias = Some(target.clone());
+        assert_eq!(a.pm.peer_index_for_command(&target), Ok(Some(i)));
+        a.pm.peers[i].alias = None;
+    }
+    assert_eq!(a.pm.peer_index_for_command("nobody"), Ok(None));
+}

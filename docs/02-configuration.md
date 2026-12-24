@@ -888,15 +888,18 @@ Every node has a name in the mesh, shown by `yipctl peers` and `yipctl status`: 
 4. The controller's label for the peer.
 5. `node-<hex>`, the first 8 hex digits of the node id. A member cannot claim the one of another node; if two ids share those digits, both are flagged as below.
 
-Within one step, the node whose certificate was first issued earliest wins, then the lowest node id. Certificates record that time: `yip-ca sign-cert` writes the time it signs or the one given with `--first-issued`, an online enrolment the time the administrator issued its bootstrap token. An online renewal keeps it. A certificate signed again with `yip-ca sign-cert` counts as newly issued unless you copy the old one's time (`first_issued=` in `yip-ca show-cert`) into `--first-issued`, and so does an enrolment with a new token. A certificate without the time ranks last: those issued by 0.2.1 or earlier have none, and a renewal does not add it. If their holders' own names matter, re-issue them with `--first-issued` set to the old certificate's `not_before`, or an earlier issue time you have on record. The others get `-2`, `-3` and so on, and `yipctl peers --json` reports `name_collision: true` for everyone involved. A suffixed name can move when a member joins or leaves, so for access decisions use an alias, a pinned name or the peer's key, not a name with `name_collision` or with `name_source` `gossip_hint` or `controller_name`.
+Within one step, the node whose certificate was first issued earliest wins, then the lowest node id. Certificates record that time: `yip-ca sign-cert` writes the time it signs or the one given with `--first-issued`, an online enrolment the time the administrator issued its bootstrap token. An online renewal keeps it. A certificate signed again with `yip-ca sign-cert` counts as newly issued unless you copy the old one's time (`first_issued=` in `yip-ca show-cert`) into `--first-issued`, and so does an enrolment with a new token. A certificate without the time ranks last: those issued by 0.2.1 or earlier have none, and a renewal does not add it. If their holders' own names matter, re-issue them with `--first-issued` set to the old certificate's `not_before`, or an earlier issue time you have on record. The others get `-2`, `-3` and so on, and `yipctl peers --json` reports `name_collision: true` for everyone involved. For access decisions use the peer's key, or an unsuffixed name whose `name_source` is `local_alias` or `ca_pinned`; never one that is `gossip_hint` or `controller_name`.
 
 **What names guarantee.** For code and scripts that use the names:
 
 - The operator's aliases and the controller's names are local to one node: another node can know the same peer by another name.
-- `name_source` says how far to trust a name; `name_collision` does not. It is not set for a free name that a member simply claimed.
+- `name_source` says how far to trust a name; `name_collision` does not. Any member can set the flag on an alias or a pinned name by claiming the same name, which takes nothing from the holder, and it is not set for a free name that a member simply claimed.
 - A suffixed name (`web-2`) is not stable: it can pass to another node when a member joins, leaves or renames itself.
-- Any member can take a name nobody else claims.
-- `alias` in `yipctl peers --json` is only ever the operator's; the controller's name for the peer is `controller_name`. Commands that take a peer (`peer rm`, `peer set-transport`, `ping`, `trace`, `crypto rekey`) accept the controller's name only if no other peer has it from the controller and the table gives that peer exactly that name. A full public key always means that key.
+- Any member can take a name nobody else claims. A name from gossip is not stable without a suffix either: it moves to a member with an older certificate that claims it.
+- A name's IPv4 can be missing (no address, or two members contest it), and for a member that is not a peer yet it can be routed to another peer by `allowed_ips`.
+- Above 256 names the table can be about a second behind.
+- With several shards, only shard 0's table is complete: the workers' have no names from gossip or from the mesh's certificates. `yipctl` asks shard 0.
+- `alias` in `yipctl peers --json` is only ever the operator's; the controller's name for the peer is `controller_name`. Commands that take a peer (`peer rm`, `peer set-transport`, `ping`, `trace`, `crypto rekey`) accept the controller's name only if no other peer has it from the controller and the table gives that peer exactly that name. A full public key always means that key. `ping`, `trace` and `crypto` also take a key prefix, address, endpoint or peer number, before the controller's name; if that is also the listed name of another node, they answer that it is ambiguous and name both. An alias of the operator's is never ambiguous.
 
 **Who sees the name.** The name a node gives itself travels only in gossip, inside encrypted sessions with mesh members. The record a node registers with a rendezvous server does not carry it, so neither the relay's operator nor anyone who looks the node up there learns the hostname. A name pinned in the certificate is part of the certificate, which registrations do contain: do not pin a name the relay must not see. Set `publish_hostname=false` to keep the hostname from mesh members too. A peer known only through the rendezvous server is `node-<hex>` until its gossip arrives.
 
@@ -1151,8 +1154,10 @@ yip-ca sign-cert \
 # Between members that want one device name, the cert first issued earliest
 # wins. A new cert counts as first issued at its start; when re-issuing one,
 # copy the old cert's first issue time into --first-issued, or the member can
-# lose its name to another. It may not be after the new cert's start. Without
-# it sign-cert says on stderr that the cert counts as newly issued.
+# lose its name to another. If show-cert says `first_issued=none`, use the old
+# cert's not_before instead. 0 and times after the new cert's start are
+# refused, and sign-cert prints the date it took on stderr, or without the
+# flag that the cert counts as newly issued.
 
 # Print a certificate's fields, the lease time (`v4_leased_at=`; `none` for a
 # cert from before lease times, which ranks below any lease) and the first

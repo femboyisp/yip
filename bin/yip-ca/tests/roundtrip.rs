@@ -517,7 +517,9 @@ fn an_offline_re_issue_keeps_the_first_issue_time() {
     let kept = decode(&out);
     assert_eq!(kept.first_issued(), Some(1_700_000_000));
     assert!(kept.name_seniority() < fresh.name_seniority());
-    assert!(!String::from_utf8_lossy(&out.stderr).contains("newly issued"));
+    let said = String::from_utf8_lossy(&out.stderr).into_owned();
+    assert!(said.contains("2023-11-14"), "{said}");
+    assert!(!said.contains("newly issued"), "{said}");
 
     let file = std::env::temp_dir().join(format!("yip-ca-first-issued-{}", std::process::id()));
     std::fs::write(&file, &out.stdout).unwrap();
