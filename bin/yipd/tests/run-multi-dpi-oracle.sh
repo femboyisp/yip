@@ -1459,67 +1459,45 @@ format_verdict_table() {
 # Output folder handling for runs as root
 # -----------------------------------------------------------------------------
 
-# oracle_safe_out_dir <dir>: create <dir> if needed and print its canonical
-# path, or fail. Every folder on the canonical path must belong to root or to
-# the calling user (SUDO_UID, else our uid); a folder others can write must be
-# sticky, and <dir> itself may not be writable by others at all. The existing
-# part of the path is checked before anything is created under it, so no
-# trailing slash, link in a parent folder or later swap can redirect it.
-oracle_safe_out_dir() {
-    local dir="${1:?Usage: oracle_safe_out_dir <dir>}" caller="${SUDO_UID:-$(id -u)}"
-    local head="$dir" canon c owner perm
-    while [ ! -e "$head" ]; do
-        head="$(dirname -- "$head")"
-    done
-    canon="$(realpath -e -- "$head")" || return 1
-    c="$canon"
-    while :; do
-        owner="$(stat -c %u -- "$c")" || return 1
-        perm="$(stat -c %A -- "$c")" || return 1
-        local bad=false
-        { [ "$owner" != 0 ] && [ "$owner" != "$caller" ]; } && bad=true
-        [ -d "$c" ] || bad=true
-        if { [ "${perm:5:1}" = w ] || [ "${perm:8:1}" = w ]; } && [ "${perm:9:1}" != t ] && [ "${perm:9:1}" != T ]; then
-            bad=true
-        fi
-        if [ "$bad" = true ]; then
-            echo "Error: refusing output directory '$dir' as root: '$c' belongs to another user, is not a folder, or others can write it ($perm, uid $owner)" >&2
-            return 1
-        fi
-        [ "$c" = / ] && break
-        c="$(dirname -- "$c")"
-    done
-    mkdir -p -- "$dir" || return 1
-    canon="$(realpath -e -- "$dir")" || return 1
-    perm="$(stat -c %A -- "$canon")"; owner="$(stat -c %u -- "$canon")"
-    if { [ "$owner" != 0 ] && [ "$owner" != "$caller" ]; } || [ "${perm:5:1}" = w ] || [ "${perm:8:1}" = w ]; then
-        echo "Error: refusing output directory '$dir' as root: others can write it ($perm, uid $owner)" >&2
-        return 1
-    fi
-    printf '%s\n' "$canon"
+# oracle_out_dir_is_link <dir>: true if <dir> (trailing slashes ignored) is a
+# symlink. A run as root refuses such an output folder.
+oracle_out_dir_is_link() {
+    local d="${1:?Usage: oracle_out_dir_is_link <dir>}"
+    while [[ "$d" == */ && "$d" != / ]]; do d="${d%/}"; done
+    [ -L "$d" ]
 }
 
-# oracle_publish <work_dir> <out_dir>: copy the finished files of this run to
-# <out_dir> without following links. Modes are set on the copies in the work
-# folder only (readable, not writable, by others), so files already in
-# <out_dir> keep theirs.
+# oracle_as_caller <cmd...>: run <cmd> as the user who ran sudo (SUDO_UID,
+# SUDO_GID, no supplementary groups) when we are root by sudo; else as we are.
+oracle_as_caller() {
+    if [ "$(id -u)" -eq 0 ] && [ -n "${SUDO_UID:-}" ] && [ "$SUDO_UID" != 0 ]; then
+        setpriv --reuid "$SUDO_UID" --regid "${SUDO_GID:-$SUDO_UID}" --clear-groups -- "$@"
+    else
+        "$@"
+    fi
+}
+
+# oracle_publish <work_dir> <out_dir>: hand the finished files of this run to
+# <out_dir>. Root never writes there: the work folder is packed as root and
+# unpacked by the calling user (oracle_as_caller), who also creates <out_dir>,
+# so the files are theirs and nothing can be planted for root to follow.
+# Without sudo, root unpacks into its own folder. Folders already in
+# <out_dir> keep their modes (--no-overwrite-dir); the new files are readable,
+# not writable, by others.
 oracle_publish() {
-    local work="${1:?Usage: oracle_publish <work_dir> <out_dir>}" out="${2:?}" e
+    local work="${1:?Usage: oracle_publish <work_dir> <out_dir>}" out="${2:?}"
     find "$work" -mindepth 1 \( -type f -o -type d \) -exec chmod u=rwX,go=rX {} + || return 1
-    # Folders already in <out_dir> are reused as they are (mode untouched);
-    # a link where this run puts a folder is replaced by a new folder.
-    while IFS= read -r -d '' e; do
-        local rel="${e#"$work"/}"
-        if [ -L "$out/$rel" ] || { [ -e "$out/$rel" ] && [ ! -d "$out/$rel" ]; }; then
-            rm -f -- "$out/$rel" || return 1
-        fi
-        [ -d "$out/$rel" ] || mkdir -m 0755 -- "$out/$rel" || return 1
-    done < <(find "$work" -mindepth 1 -type d -print0 | sort -z)
-    while IFS= read -r -d '' e; do
-        local rel="${e#"$work"/}"
-        cp --no-dereference --remove-destination --preserve=mode,timestamps -- "$e" "$out/$rel" || return 1
-    done < <(find "$work" -mindepth 1 ! -type d -print0)
-    echo "Results copied to $out"
+    if oracle_out_dir_is_link "$out"; then
+        echo "Error: refusing output directory '$out': it is a symlink" >&2
+        return 1
+    fi
+    oracle_as_caller mkdir -p -- "$out" || return 1
+    if oracle_out_dir_is_link "$out"; then
+        echo "Error: refusing output directory '$out': it is a symlink" >&2
+        return 1
+    fi
+    tar -C "$work" -cf - . | oracle_as_caller tar -xf - --no-same-owner --no-overwrite-dir -C "$out" || return 1
+    echo "Results written to $out"
 }
 
 main() {
@@ -1596,16 +1574,19 @@ main() {
     done
 
     # Resolve output directory. As root, every file is written into a fresh
-    # 0700 work folder of root's and only the finished files are copied to a
-    # caller-supplied out_dir at the end (oracle_publish), into a folder that
-    # oracle_safe_out_dir has checked along its whole canonical path.
+    # 0700 work folder of root's; at the end oracle_publish hands the results
+    # to a caller-supplied out_dir as the user who ran sudo. Root never
+    # writes into out_dir, and refuses one that is a symlink.
     local own_out_dir=false work_dir
     if [ -z "$out_dir" ]; then
         out_dir="$(mktemp -d /tmp/yipd-multi-dpi-oracle.XXXXXX)"
         own_out_dir=true
         work_dir="$out_dir"
     elif [ "$(id -u)" -eq 0 ]; then
-        out_dir="$(oracle_safe_out_dir "$out_dir")" || exit 1
+        if oracle_out_dir_is_link "$out_dir"; then
+            echo "Error: refusing output directory '$out_dir': it is a symlink"
+            exit 1
+        fi
         work_dir="$(mktemp -d)"
         register_cleanup_dir "$work_dir"
     else
@@ -1684,7 +1665,7 @@ main() {
 
     echo "=== Running Multi-Engine DPI Oracle ==="
     echo "Output directory: $out_dir"
-    [ "$work_dir" = "$out_dir" ] || echo "Work directory:   $work_dir (copied to the output directory at the end)"
+    [ "$work_dir" = "$out_dir" ] || echo "Work directory:   $work_dir (handed to the output directory at the end)"
     echo "TLS Target SNI:   $TLS_SNI"
 
     local pcap_map=(

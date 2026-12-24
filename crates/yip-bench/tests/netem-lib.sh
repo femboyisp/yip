@@ -95,8 +95,9 @@ netem_sd_factor() {
 }
 
 # netem_min_packets <stated %> [<sd factor>]: the fewest packets at which a
-# measured 0% would fail netem_check: 16 f^2 (1 - p) / p, rounded up (about
-# 3,200 at 0.5%). 1 for a stated 0%, 0 when nothing is stated. Below it the
+# measured 0% would fail netem_check: the first count above 16 f^2 (1 - p) / p
+# (at exactly that count four standard deviations equal the rate, and the
+# check passes d <= tol), 3,185 at 0.5%. 1 for a stated 0%, 0 when nothing is stated. Below it the
 # check could not tell netem doing nothing from netem doing its job.
 netem_min_packets() {
     awk -v s="$1" -v f="${2:-1}" 'BEGIN {
@@ -104,7 +105,7 @@ netem_min_packets() {
         p = s / 100
         if (p <= 0) { print 1; exit }
         n = 16 * f * f * (1 - p) / p
-        printf "%d\n", (n == int(n)) ? n : int(n) + 1
+        printf "%d\n", int(n) + 1
     }'
 }
 

@@ -31,11 +31,11 @@ grep -q 'ZT_ROOT="${TMPDIR_TEST}-zt"' "$TESTS_DIR/contenders-lib.sh" && grep -q 
     || fail "contenders-lib.sh: ZeroTier's folder"
 grep -q 'mkdir -m 0700 "$zt_dir_a" "$zt_dir_b"' "$TESTS_DIR/contenders-lib.sh" && grep -q 'umask 077$' "$TESTS_DIR/contenders-lib.sh" \
     || fail "contenders-lib.sh: ZeroTier homes not 0700, or their keys not under umask 077"
-# The DPI oracle works as root in a fresh folder of its own and copies the
-# results out at the end (behaviour tested in test-multi-dpi-oracle-parsers.sh);
+# The DPI oracle works as root in a fresh folder of its own and hands the
+# results to the output folder as the user who ran sudo (behaviour tested in test-multi-dpi-oracle-parsers.sh);
 # CI gives it no fixed /tmp path.
 oracle="$TESTS_DIR/../../../bin/yipd/tests/run-multi-dpi-oracle.sh"
-grep -q 'out_dir="$(oracle_safe_out_dir "$out_dir")" || exit 1' "$oracle" && grep -q 'oracle_publish "$work_dir" "$out_dir"' "$oracle" \
+grep -q 'oracle_as_caller tar -xf -' "$oracle" && grep -q 'oracle_publish "$work_dir" "$out_dir"' "$oracle" \
     || fail "run-multi-dpi-oracle.sh: work folder"
 ! grep -n '/tmp/multi-dpi-artifacts' "$TESTS_DIR/../../../.github/workflows/integration.yml" || fail "integration.yml: fixed /tmp output folder for the oracle"
 # Nor do the other root benchmark scripts, and none writes a fixed name in /tmp.
@@ -43,9 +43,7 @@ for f in run-compare.sh run-iperf-compare.sh run-scp-compare.sh; do
     grep -q '^TMPDIR_TEST="$(private_dir ' "$TESTS_DIR/$f" || fail "$f: TMPDIR_TEST is not a private_dir"
 done
 for f in "$TESTS_DIR"/*.sh "$TESTS_DIR"/../../../bin/yipd/tests/*.sh; do
-    # The two tests make world-writable folders on purpose, inside their own
-    # 0700 temp folder, to check that the scripts refuse them.
-    case "$f" in */test-netem-lib.sh|*/test-multi-dpi-oracle-parsers.sh) continue ;; esac
+    case "$f" in */test-netem-lib.sh) continue ;; esac
     ! grep -nE 'chmod +(-R +)?(0?7[0-7]7|1777|a\+rwX?|[ao]\+w)' "$f" || fail "$f makes something world-writable"
     ! grep -nE '="?/(tmp|dev/shm)/[A-Za-z0-9_${}.-]+"?$' "$f" | grep -v mktemp || fail "$f uses a fixed path in /tmp"
 done
@@ -91,11 +89,15 @@ check 3 0.033 300000 20 INVALID          # loss 3% 25%, measured
 check 1 1.25 300000 20 INVALID           # 25% off, more than 20% and 4 sd
 check 1 1.25 1600 20 ok                  # 4 sd of 1600 packets is 0.99%
 # Too few packets: below netem_min_packets a measured 0% could pass.
-[ "$(netem_min_packets 0.5)" = 3184 ] || fail "netem_min_packets 0.5: $(netem_min_packets 0.5)"
+[ "$(netem_min_packets 0.5)" = 3185 ] || fail "netem_min_packets 0.5: $(netem_min_packets 0.5)"
+[ "$(netem_min_packets 1)" = 1585 ] || fail "netem_min_packets 1: $(netem_min_packets 1)"
 [ "$(netem_min_packets 1 1.281)" = 2600 ] || fail "netem_min_packets 1 1.281: $(netem_min_packets 1 1.281)"
 [ "$(netem_min_packets 0)" = 1 ] && [ "$(netem_min_packets -)" = 0 ] || fail "netem_min_packets 0 / -"
 check 0.5 0.500 3000 20 INVALID          # right rate, too few packets to tell
 check 0.5 0.000 3100 20 INVALID          # without the floor, 0% passed here
+check 0.5 0.000 3184 20 INVALID          # exactly 16(1-p)/p: 4 sd equals the rate, and 0% passed (d <= tol)
+check 1 0.000 1584 20 INVALID            # the same at 1%
+check 0.5 0.000 3185 20 INVALID          # at the floor, 0% fails on the tolerance too
 check 0.5 0.500 3200 20 ok
 check 1 1.25 1000 20 INVALID             # below 1584 packets for 1%
 check 12.5 5.19 20000 20 INVALID         # reorder 25% 50% gap 5, measured
