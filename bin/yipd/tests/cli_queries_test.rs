@@ -2542,6 +2542,22 @@ fn yipctl_help() {
     assert!(String::from_utf8(out.stdout)
         .unwrap()
         .contains("yipd\x1b[0m v9.9.9"));
+    // The options every command takes may come first, as the refusal and
+    // the CHANGELOG show them.
+    let d = FakeDaemon::start("yipctl-lead", full);
+    let out = Command::new(env!("CARGO_BIN_EXE_yipd"))
+        .arg0("yipctl")
+        .args(["--server-user", "root", "-c"])
+        .arg(&d.path)
+        .arg("status")
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(d.requests(), [serde_json::json!({"cmd": "status"})]);
 }
 
 /// Reads `top`'s stdout until `frames` frames have started and one more
@@ -2712,8 +2728,10 @@ const YIPCTL_HELP: &str = "Usage: yipctl <COMMAND> [OPTIONS]\n\
     \x20 cert      Display certificate status or trigger manual renewal\n\
     \n\
     Options:\n\
-    \x20 -V, --version  Print version\n\
-    \x20 -h, --help     Print help\n";
+    \x20 -c, --control <SOCKET>    yipd's control socket (default /run/yipd/yip.sock)\n\
+    \x20     --server-user <USER>  Also trust a socket this user serves (yipd's own user)\n\
+    \x20 -V, --version             Print version\n\
+    \x20 -h, --help                Print help\n";
 
 const TOP_FRAMES: &str = "\x1b[?25l\x1b[2J\x1b[H\x1b[1;36myipctl top\x1b[0m — \x1b[1myipd\x1b[0m v9.9.9 (Uptime: 1h 2m 5s)\n\
     Device: \x1b[1myip0\x1b[0m  Node: \x1b[36mfd00::1\x1b[0m  Peers: \x1b[1;32m3\x1b[0m  Total Healed: \x1b[1;32m6 pkts\x1b[0m\n\
@@ -2738,7 +2756,7 @@ const TOP_FRAMES: &str = "\x1b[?25l\x1b[2J\x1b[H\x1b[1;36myipctl top\x1b[0m — 
     ──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────\n\
     1/3 peers established  |  Reed-Solomon FEC: \x1b[1;32m6 packets repaired\x1b[0m\n";
 
-const TOP_NONE: &str = "\x1b[?25l\x1b[2J\x1b[H\x1b[1;31mError connecting to yipd control socket:\x1b[0m failed to connect to yipd control socket at /nonexistent/yipd-cli-q.sock: No such file or directory (os error 2)\n\
+const TOP_NONE: &str = "\x1b[?25l\x1b[2J\x1b[H\x1b[1;31mError connecting to yipd control socket:\x1b[0m failed to connect to yipd control socket at /nonexistent/yipd-cli-q.sock: No such file or directory (os error 2) (yipd opens a control socket only when its config sets control_socket= or it runs as `yipd <conf> --control <path>`; give yipctl that path with -c)\n\
     Retrying in 50ms... (press Ctrl+C to exit)\n";
 
 const TOP_ODD: &str = "\x1b[?25l\x1b[2J\x1b[HWaiting for daemon telemetry...\n";
@@ -2771,8 +2789,10 @@ const HELP: &[(&str, &str)] = &[
          \x20 cert      Display certificate status or trigger manual renewal\n\
          \n\
          Options:\n\
-         \x20 -V, --version  Print version\n\
-         \x20 -h, --help     Print help\n"),
+         \x20 -c, --control <SOCKET>    yipd's control socket (default /run/yipd/yip.sock)\n\
+         \x20     --server-user <USER>  Also trust a socket this user serves (yipd's own user)\n\
+         \x20 -V, --version             Print version\n\
+         \x20 -h, --help                Print help\n"),
     ("config", "Usage: yipctl config [get] [OPTIONS]\n\
          \n\
          Inspect active running daemon configuration.\n\
@@ -2821,6 +2841,7 @@ const HELP: &[(&str, &str)] = &[
          Options:\n\
          \x20 -c, --control <SOCKET>    Path to yipd UNIX control socket\n\
          \x20 -p, --preset <PRESET>     Preset (off, low, adaptive, hostile, custom)\n\
+         \x20                           off: no fixed parity; still adds some under loss\n\
          \x20 -r, --redundancy <PCT>    Redundancy percentage (0..100)\n\
          \x20     --k <SHARDS>          Data shards count (K >= 1)\n\
          \x20     --m <SHARDS>          Parity shards count (M)\n\

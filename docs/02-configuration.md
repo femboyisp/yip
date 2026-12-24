@@ -52,11 +52,11 @@ A baseline commented configuration file is maintained at [`example.config`](../e
    - **32 hex characters (16 bytes)**: Mesh `network_id`.
    - **16 hex characters (8 bytes)**: REALITY `short_id` tokens.
 4. **Peer blocks**: Multiple remote peers are defined using repeatable `[peer]` block headers, followed by peer-scoped `public_key` and optional `endpoint` directives.
-5. **Forward compatibility**: Unrecognized configuration keys are silently ignored, permitting older or newer daemon releases to share configuration files without failing.
+5. **Unknown keys are errors**: a key yipd does not read stops the load (at start, and on `SIGHUP`, which then keeps the running config) with the key's name and line number, for example `line 12: unknown config key 'log_levle'`. The value is never printed. Keys that older versions of this page listed but yipd has no feature for (`log_level`, `flow_class`, the removed `initiate`, and `enabled`, `scheme`, `initial_repair_ratio`, `max_repair_ratio`, `target_loss_fraction` and `arq_timeout_ms` under `[fec]`) are refused with the reason. `mdns_services`, `mdns_interfaces` and `mdns_rate_limit` are refused too unless `mdns=on`, which this version does not support yet.
 
 ### Key-Value Directive Mapping
 
-`yip` is migrating toward a fully structured TOML schema. Today, `bin/yipd/src/config.rs` parses the unified key-value format while logically segmenting parameters into functional domains:
+`bin/yipd/src/config.rs` parses flat `key=value` lines. The groups below are a way to read the reference; there is no TOML form and no alternative key names beyond the aliases listed in the tables. A `[section]` header other than `[peer]` / `[[peer]]` only matters for the refused `[fec]` keys (`enabled`, `scheme`); keys keep their flat names in any section:
 
 ```
 [node]          -> local_private, local_public, kem, listen, control_socket
@@ -68,7 +68,7 @@ A baseline commented configuration file is maintained at [`example.config`](../e
 [peer]          -> public_key, endpoint (repeatable blocks)
 ```
 
-These groups are only a way to read the reference below. The parser reads flat `key=value` lines: a `[section]` header other than `[peer]` / `[[peer]]` is skipped, and keys keep their flat names inside it (`fec_redundancy=10`, not `redundancy=10` under `[fec]`). The parameter dictionary below lists the exact key names accepted by [`bin/yipd/src/config.rs`](../bin/yipd/src/config.rs).
+These groups are only a way to read the reference below. The parser reads flat `key=value` lines: a `[section]` header other than `[peer]` / `[[peer]]` is skipped, and keys keep their flat names inside it (`fec_redundancy=10`, not `redundancy=10` under `[fec]`). An unknown key is refused, in any section. The parameter dictionary below lists the exact key names accepted by [`bin/yipd/src/config.rs`](../bin/yipd/src/config.rs).
 
 ### File Security and Linux Capabilities
 
@@ -548,7 +548,7 @@ Parameters governing node identity, cryptographic keys, network listening, and a
 | `local_public` | String (Hex) | *None* (Required) | 64 hex characters (32 bytes) | Public half of the node's X25519 keypair. Determines the node's self-certifying IPv6 address (`yipd --addr`). |
 | `kem` | String | `mlkem768` | `mlkem768`, `mlkem1024`, `mlkem512` | Post-quantum KEM algorithm selection (NIST FIPS 203). Combined with X25519 and ChaCha20-Poly1305 in hybrid PQNoise-IKpsk2. |
 | `listen` | String | `0.0.0.0:443` | `IP:port` or `IP` | Local socket bind address. If port is omitted or absent, defaults to port 443 with fallback to 8443 if unprivileged. |
-| `control_socket` | String (Path) | `/run/yipd/yip.sock` | Absolute filesystem path | Path to UNIX domain control socket for `yipctl` command-and-control and live telemetry. |
+| `control_socket` | String (Path) | *None*: no control socket | Absolute filesystem path | Path of the UNIX domain control socket for `yipctl` (status, telemetry, `yipctl reload`). yipd itself has no default: run by hand, it opens a control socket only when this key or `yipd <conf> --control <path>` is given. The packaged service files pass `--control-default /run/yipd/yip.sock`, so a packaged yipd has one unless this key names another: the systemd unit (deb, rpm, Arch, `install.sh`), the OpenRC script (apk; `YIPD_CONTROL=` in `/etc/conf.d/yipd` turns it off, and instance `yipd.NAME` defaults to `/run/yipd/yipd.NAME.sock`), runit (`YIPD_CONTROL=`) and the NixOS module (`services.yip.controlSocket`, `null` for none). A `--control-default` socket that cannot be opened is logged and yipd runs without it; one named by this key or `--control` stops yipd if it cannot be opened. `--control` overrides this key, and yipd logs it when they differ. yipd does not take over a socket another process is serving. `yipctl` talks to `/run/yipd/yip.sock`, or the `-c <path>` it is given, and only when root, the calling user, or the user named with `yipctl --server-user <name|uid>` serves it (checked with `SO_PEERCRED`); give `--server-user` when yipd runs as its own user. `systemctl reload yipd` (SIGHUP) works without a control socket. The socket belongs to group `yip` (mode 0660): root and yipd's own user control yipd, `yip` members read its status, and a `yip-operators` member must also be in `yip` to connect. |
 
 #### Port Plausibility & Fallback Rules
 `yipd` avoids identifiable default VPN ports (such as `51820` for WireGuard, `1194` for OpenVPN, and `500`/`4500` for IPsec). When `listen` is omitted or provided as an IP without a port (e.g. `listen=0.0.0.0`), port **443** is auto-selected. If binding 443 fails with `EACCES` / `PermissionDenied` (e.g. unprivileged execution without `CAP_NET_BIND_SERVICE`), `yipd` falls back to port **8443** and logs a warning.
@@ -563,6 +563,10 @@ Parameters governing the virtual Linux network adapter and kernel packet datapat
 | :--- | :--- | :--- | :--- | :--- |
 | `device` | String | *None* (Required) | String (e.g. `yip0`, `tun1`) | Virtual network adapter name registered with the Linux network stack. |
 | `device_kind` | String | `tun` | `tun`, `tap` | Selects datapath encapsulation mode: `tun` creates an L3 (IP) tunnel; `tap` creates an L2 (Ethernet frame) tunnel for bridging. |
+| `device_name` | String | *None* | DNS label (letters, digits, `-`) | This node's mesh device name, used in its mesh DNS name. A name pinned in the certificate wins. |
+| `network_name` | String | `yip` | DNS label | The network's label in mesh DNS names (`<device>.<network_name>.<dns_suffix>`). |
+| `dns_suffix` | String | `internal` | DNS label | The top-level label of mesh DNS names. `lan`, `vpn`, `corp`, `mail` and `private` are accepted with a warning: they can collide with external DNS. |
+| `overlay_ip` | String (CIDR) | *None* | IPv4 CIDR (e.g. `10.42.0.1/24`; a bare address is `/32`) | The tunnel interface's IPv4 address: the same setting as `ipv4=`. Setting both to different addresses is refused. The IPv6 overlay address is derived from `local_public` (`yipd --addr`) and cannot be set, so an IPv6 value is refused. A change needs a restart. |
 | `mtu` | Integer | `1400` | `576` to `65535` | Maximum Transmission Unit. Fixed raw-UDP wire overhead is guaranteed at **100 B (IPv6)** / **80 B (IPv4)** (`52 B` UDP payload; `+10 B` minimum with `obf_psk`), so the default `1400` fits 1500 B Ethernet over IPv6 with zero fragmentation. Use `1392` (IPv6) / `1412` (IPv4) on 1492 B PPPoE links, or up to `9000` on jumbo-frame LANs. |
 | `shards`<br/>*(Alias: `threads`)* | Integer / String | `auto` | `1` to `N`, or `auto` | Number of worker execution threads. `auto` selects `1` for single-peer configs (allowing `pipeline = auto`) and `min(CPUs, 8)` for multi-peer or `cert` mesh configs. Values > 1 allocate `IFF_MULTI_QUEUE` descriptors, pin workers to discrete cores, and force `crypto_workers = 0`. |
 | `shard_cpu_offset` | Integer | `0` | `0` to `N` | First CPU core for worker shards: shard `k` is pinned to core `(offset + k) % cores`. Give two daemons on one machine different offsets so their shards do not share cores. |
@@ -631,6 +635,7 @@ Parameters governing the external wire encapsulation and mimicry costume.
 | :--- | :--- | :--- | :--- | :--- |
 | `transport` | String | `raw` | `raw`, `udp`, `quic`, `tls` | Wire encapsulation mode: `raw` runs directly over UDP; `quic` mimics QUIC / HTTP-3 (RFC 9221); `tls` runs TLS 1.3 over TCP/443. |
 | `tls_sni` | String | `www.apple.com` | Fully Qualified Domain Name | Server Name Indication presented in the outer TLS `ClientHello` when `transport=tls`. |
+| `daita_padding` | Boolean | `false` | `true`, `false` | `true` pads every obfuscated datagram up to the next `defense_buckets` size (the `balanced` buckets unless set), without the cover traffic, jitter or DAITA machine of a `traffic_defense` preset (`yipctl daita` shows it as preset `balanced` with no cover interval and 0 ms jitter). Needs `obf_psk` and raw UDP, like `traffic_defense`. A preset pads already; `false` with a preset or `defense_buckets`, or `true` with `traffic_defense=off`, is refused. `defense_buckets` without a preset now pads the same way. Reloadable. |
 
 > [!WARNING]
 > `transport=quic` and `transport=tls` provide their own transport-layer obfuscation and are **mutually exclusive** with `obf_psk` and `traffic_defense`.
@@ -646,11 +651,11 @@ Parameters governing userspace Galois Field $GF(2^8)$ Cauchy Reed-Solomon erasur
 > yip doesn't just blast redundant packets blindly. Its Cauchy Reed-Solomon engine continuously gauges link turbulence: on clean links it sends no parity at all for bulk traffic, and when packets start disappearing into the void it repairs them by retransmission, adding parity up front where a repair would take too long.
 
 > [!NOTE]
-> The Cauchy Reed-Solomon FEC engine (`crates/yip-transport/src/fec.rs`) is built into the `yip` transport layer and adds repair symbols adaptively from measured link loss. There is no `[fec]` table and no setting to turn the adaptive controller off: the keys below are flat `key=value` lines, and what they change is a parity **floor**. A `[fec]` header is skipped and keys such as `enabled`, `scheme` or `max_repair_ratio` under it are ignored without a warning.
+> The Cauchy Reed-Solomon FEC engine (`crates/yip-transport/src/fec.rs`) is built into the `yip` transport layer and adds repair symbols adaptively from measured link loss. There is no `[fec]` table and no setting to turn the adaptive controller off: the keys below are flat `key=value` lines, and what they change is a parity **floor**. The codec, the repair ratios, the loss target and the retransmission timing are not configurable: `enabled`, `scheme`, `initial_repair_ratio`, `max_repair_ratio`, `target_loss_fraction` and `arq_timeout_ms` are refused with the reason, which names the setting that comes closest, if any.
 
 | Configuration Directive | Type | Default Value | Valid Range / Format | Operational Impact |
 | :--- | :--- | :--- | :--- | :--- |
-| `fec`<br/>*(Alias: `fec_preset`)* | String | `adaptive` | `off`, `low`, `adaptive`, `hostile`, `custom` | Picks a preset. `adaptive` sets no floor: parity follows measured loss, down to zero on a clean link. `off` pins a 0% floor, `low` 5%, `hostile` 30%, `custom` 15%. Above the floor the adaptive controller still raises parity under loss, so `off` does not switch FEC off. |
+| `fec`<br/>*(Alias: `fec_preset`)* | String | `adaptive` | `off`, `low`, `adaptive`, `hostile`, `custom` | Picks a preset. `adaptive` sets no floor: parity follows measured loss, down to zero on a clean link. `off` pins a 0% floor and drops the realtime and ACK classes' own floors too; `low` pins 5%, `hostile` 30%, `custom` 15%. Above the floor the adaptive controller still raises parity once it measures loss, so `off` does not switch FEC off. |
 | `fec_redundancy`<br/>*(Alias: `fec_redundancy_pct`)* | Integer | *(from preset)* | `0` to `100` (%) | Parity floor in percent, always sent regardless of measured loss. Values above 100 are refused. Setting it turns `off`, `low` and `hostile` into `custom`; with `adaptive` (or no preset) it pins that floor too, except that exactly `12`, the preset's nominal value, leaves `adaptive` with no floor. |
 | `fec_data_shards`<br/>*(Alias: `fec_k`)* | Integer | `10` | `1` or more | Data shards (K) recorded in the FEC configuration and shown by `yipctl fec`. `0` is refused. It does not change how the data plane encodes. |
 | `fec_parity_shards`<br/>*(Alias: `fec_m`)* | Integer | *(from preset)* | `0` or more | Parity shards (M) recorded in the FEC configuration and shown by `yipctl fec`. It does not change how the data plane encodes. |
@@ -671,6 +676,8 @@ Parameters governing wire masking, DAITA packet-size bucketing, and decoy cover 
 | `defense_cover_interval_ms` | Integer | *Preset default* | Integer > 0 (Milliseconds) | Cadence between stochastic cover traffic bursts emitted during idle periods. |
 | `defense_cover_burst_max` | Integer | *Preset default* | `1` to `8` | Maximum number of dummy decoy datagrams (`ptype == JUNK_TYPE`) transmitted in a single cover burst. |
 | `defense_jitter_max_ms` | Integer | *Preset default* | `0` to `10` (Milliseconds) | Maximum bounded random egress delay injected into the packet scheduling queue to disrupt inter-arrival timing signatures. |
+| `reality_sni` | String | *None* | Domain Name | Borrowed SNI host presented in the REALITY `ClientHello`: the `sni=` of a `rendezvous=reality://` URL, which may then leave it out. Set in both places, they must match. Needs a `reality://` rendezvous. A change needs a restart. |
+| `reality_public_key`<br/>*(Param: `pbk`)* | String (Hex) | *None* | 64 hex characters (32 bytes) | Public X25519 key of the REALITY relay: the `pbk=` of a `rendezvous=reality://` URL, which may then leave it out. Set in both places, they must match. `sid=` stays in the URL. Needs a `reality://` rendezvous. A change needs a restart. |
 
 #### DAITA Preset Reference Table
 
@@ -1057,28 +1064,34 @@ flowchart TD
 
 ### Dynamic Reloading via SIGHUP
 
-`yipd` supports dynamic reconfiguration without terminating active sessions. A `SIGHUP`, or `yipctl reload`, makes the daemon read again the file it was started with. The result of a `SIGHUP` goes to the log; `yipctl reload` prints it:
+`yipd` re-reads its config file without dropping sessions on `SIGHUP`, or on `yipctl reload` (which needs a control socket: the packaged service files open one, a yipd run by hand only with `control_socket=`, `--control` or `--control-default`):
 
 ```sh
-sudo kill -HUP $(pgrep yipd)
+sudo systemctl reload yipd      # systemd (ExecReload sends SIGHUP)
+sudo rc-service yipd reload     # OpenRC
+sudo sv hup yipd                # runit
+sudo kill -HUP "$(pidof yipd)"  # anything else
 ```
 
 A `yipd` started from a terminal therefore keeps running when the terminal is closed; stop it with `SIGTERM` (`sudo pkill yipd`).
 
-**Hot-Reloadable Parameters:**
-- Dynamic additions, removals, and endpoint modifications in `[peer]` blocks.
-- DAITA parameters (`defense_buckets`, `defense_cover_interval_ms`, `defense_jitter_max_ms`).
-- `dns_mode`, `split_dns`, `dns_allow_cidrs` and `control_accept_split_dns`, while the DNS stub is running. Starting or stopping the stub, and `dns_listen`, need a restart.
+The reload runs on the daemon's next tick (within about 10 ms), and several signals in a row are one reload. Its result goes to the log (stderr, so the journal under systemd): `yipd: SIGHUP: configuration reloaded from …`, or `configuration partly reloaded from …; NOT applied (restart required): …` naming each changed key it could not apply, or `yipd: SIGHUP: reload failed, the running configuration is kept: …` with the error. A file with an unknown or refused key fails the reload, and nothing in it is applied. Daemon flags given on the command line (`--mtu`, `--shards`, …) still override the file after a reload. With shards, shard 0 logs the report; each worker shard logs `yipd: shard N: followed the reload from …`.
 
-**Immutable Parameters (Require Daemon Restart):**
-- Primary TUN device name (`device`) and encapsulation mode (`device_kind`).
-- Worker shard count (`shards`).
-- Local listening socket (`listen`).
-- The second relay (`rendezvous_secondary`): a SIGHUP that changes it logs `restart required` and keeps the running relays.
+**Applied by a reload:**
+- `[peer]` blocks: added, removed, and a changed `endpoint`, `alias` or per-peer `kem`.
+- `allowed_ips` / `allowed_ips_v4` / `allowed_ips_v6`.
+- A set `fec_preset` / `fec_redundancy`, the default `kem`, and `learn_address`.
+- `device_name` (a changed name; a removed one keeps the running name until a restart), `network_name` and `dns_suffix`.
+- `dns_mode`, `split_dns`, `dns_allow_cidrs` and `control_accept_split_dns`, while the DNS stub is running. Starting or stopping the stub, and `dns_listen`, need a restart.
+- DAITA: `traffic_defense`, `daita_padding`, `defense_buckets`, `defense_cover_interval_ms`, `defense_cover_burst_max`, `defense_jitter_max_ms`, `cover_traffic_ms`.
+
+**Refused by a reload** (the reload fails; restart to change them): `local_private`, `local_public`, `device`, the `listen` port, `control_read` / `control_operate` / `control_admin`, and in a mesh the `cert=` path and `threshold_ca_server`.
+
+**Reported as `restart required`** (the reload applies the rest and keeps the running value): `control_allow_exit`, `control_accept_routes`, `allow_plaintext_gossip`, `ca_public`, `roots`, `network_id`, the certificate's contents (an inline `cert=` replaced, new contents in its file, or a `cert=` added to a node without membership; a renewal yipd saved is not a change), a peer's `pq_public_key` or a removed per-peer `kem`, `member_sign_private`, `control_public`, `control_require_signed_map`, `control_allow_unsigned_map`, `control_insecure`, `control_ca`, `obf_psk`, `transport`, `tls_sni`, `shards` and `crypto_workers` as set (auto is not reported when the peer count changes what it picks), `shard_cpu_offset`, `pipeline`, `pipeline_workers`, `driver`, `xdp`, `xdp_ifname`, `xdp_mode`, `metrics_listen`, `control_socket`, `mtu`, a removed `fec_preset`, `rendezvous` (with `reality_sni` / `reality_public_key`), `rendezvous_secondary`, `ipv4` / `overlay_ip`, the `listen` address, `advertise`, `advertise_routes`, `device_kind`, a removed `device_name`, `dns` (starting or stopping the DNS stub) and `dns_listen`, `threshold_ca_server`, `control_url`, `control_endpoint` and `control_state`.
 
 ### Runtime Socket Management (`yipctl`)
 
-For headless systems and orchestrators, `yipd` exposes an IPC server over its UNIX domain control socket (`control_socket=/run/yipd/yip.sock`). The companion CLI `yipctl` communicates with the running daemon:
+For headless systems and orchestrators, `yipd` can serve an IPC server over a UNIX domain control socket. It does so only when the config sets one (for example `control_socket=/run/yipd/yip.sock`) or yipd runs as `yipd <conf> --control <path>`; there is no default. The companion CLI `yipctl` communicates with the running daemon:
 
 ```sh
 # Query daemon status and uptime
@@ -1150,7 +1163,7 @@ group the socket is owner-only (`0600`) whatever the mode. Giving the socket to 
 fails, yipd says so and the socket is for root and its own user only.
 
 The packages create both groups. Add a user with `usermod -aG yip <user>`
-(and `usermod -aG yip-operators <user>` to operate); they must log in again.
+(and also `usermod -aG yip-operators <user>` to operate: an operator needs both groups, because only `yip` may open the socket); they must log in again.
 On platforms other than Linux the credentials cannot be read and every
 connection is refused.
 

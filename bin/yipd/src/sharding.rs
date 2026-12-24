@@ -1658,7 +1658,12 @@ pub(crate) fn apply_peer_msg(
             let _ = manager.remove_peer(pk);
         }
         ShardMsg::ConfigReload(reload) | ShardMsg::ReloadConfig(reload) => {
-            let _ = manager.apply_shard_reload(reload);
+            let report = manager.apply_shard_reload(reload);
+            eprintln!(
+                "yipd: shard {}: {}",
+                manager.shard_id(),
+                report.follower_summary()
+            );
         }
         ShardMsg::CtrlRoutesV4 { peer_pk, routes } => {
             manager.set_shard_ctrl_routes_v4(*peer_pk, routes.clone());
@@ -1860,7 +1865,6 @@ fn create_peer_manager(
         if let Some((id, rdv)) = secondary {
             manager.add_relay(id, rdv);
         }
-        manager.set_configured_secondary(config.rendezvous_secondary.clone());
     }
     manager.set_rdv_server_addrs(rdv_server_addrs);
     manager.set_has_membership(has_membership);
@@ -2075,14 +2079,7 @@ pub fn run_sharded(config: Config, num_shards: usize) -> io::Result<()> {
                 manager
                     .start_route_sync(&cfg.device, crate::tunnel::should_install_mesh_prefix(&cfg));
                 if shard_id == 0 {
-                    let control_handle = if let Some(ref path) = cfg.control_socket {
-                        Some(crate::control::ControlHandle::bind_configured(
-                            path,
-                            &cfg.control_roles,
-                        )?)
-                    } else {
-                        None
-                    };
+                    let control_handle = crate::control::ControlHandle::open_configured(&cfg)?;
                     manager.set_control(
                         control_handle,
                         cfg.device.clone(),
@@ -4103,6 +4100,41 @@ mod tests {
         let status = m0.relay_status();
         assert_eq!(status[0].id, "relay-a.test:51822");
         assert_eq!(status[1].id, "relay-b.test:51824");
+    }
+
+    /// The sharded start-up wiring (#567): shard 0 reloads on `SIGHUP` and
+    /// reports a changed `rendezvous` against what it started with; the
+    /// worker shards follow shard 0's reload and do not take the signal.
+    #[test]
+    fn create_peer_manager_wires_reload_on_shard0_only() {
+        let text =
+            "local_private=0101010101010101010101010101010101010101010101010101010101010101\n\
+             local_public=0202020202020202020202020202020202020202020202020202020202020202\n\
+             peer_public=0303030303030303030303030303030303030303030303030303030303030303\n\
+             peer_endpoint=127.0.0.1:51820\n\
+             listen=127.0.0.1:51821\ndevice=yip0\nshards=2\n\
+             rendezvous=127.0.0.1:51822\n";
+        let cfg = crate::config::Config::parse(text).expect("valid config");
+        let mut m0 = create_peer_manager(&cfg, &cfg.peers, 0, &resolved(&cfg)).expect("shard 0");
+        let mut m1 = create_peer_manager(&cfg, &cfg.peers, 1, &resolved(&cfg)).expect("shard 1");
+        assert!(m0.reloads_on_signal(), "shard 0 takes SIGHUP");
+        assert!(!m1.reloads_on_signal(), "a worker does not");
+
+        let dir = std::env::temp_dir().join(format!("yipd-shard-reload-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let conf = dir.join("yipd.conf");
+        std::fs::write(&conf, text).unwrap();
+        let same = m0.reload_config(Some(conf.to_str().unwrap()));
+        std::fs::write(&conf, text.replace("51822", "51829")).unwrap();
+        let moved = m0.reload_config(Some(conf.to_str().unwrap()));
+        // A worker follows the same file and leaves the report to shard 0.
+        // The shard thread sets its id after create_peer_manager.
+        m1.set_shard_id(1);
+        let followed = m1.reload_config(Some(conf.to_str().unwrap()));
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(same.unwrap().restart_required.is_empty());
+        assert!(moved.unwrap().restart_required.contains(&"rendezvous"));
+        assert!(followed.unwrap().restart_required.is_empty());
     }
 
     #[test]

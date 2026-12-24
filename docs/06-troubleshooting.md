@@ -4,7 +4,7 @@ This guide is the authoritative operational runbook, diagnostic workflow referen
 
 For deployment and initial configuration, refer to:
 - [01-getting-started.md](01-getting-started.md): System requirements, installation, and init service setups.
-- [02-configuration.md](02-configuration.md): Comprehensive configuration reference (`yip.toml`).
+- [02-configuration.md](02-configuration.md): Comprehensive configuration reference (`yipd.conf`).
 - [03-architecture.md](03-architecture.md): Datapath pipeline, kernel bypass, and crypto engine.
 - [04-security-and-threat-model.md](04-security-and-threat-model.md): Threat model, zero-trust admission, and censorship resistance.
 - [05-benchmarking-and-performance.md](05-benchmarking-and-performance.md): Hardware tuning, microbenchmarks, and scaling.
@@ -158,7 +158,7 @@ sudo chmod 0666 /dev/net/tun
 ```
 
 ##### Step 1.2: Grant Explicit Linux Ambient Capabilities
-If running `yipd` as a non-root dedicated service user (e.g., `yip`), assign capabilities directly to the binary using file capabilities:
+If running `yipd` as a non-root dedicated service user (e.g., `yip`), assign capabilities directly to the binary using file capabilities (then run `yipctl` with `--server-user yip`, see [Control Socket Telemetry](#control-socket-telemetry-yipctl)):
 ```bash
 sudo setcap 'cap_net_admin,cap_net_raw,cap_ipc_lock,cap_bpf+ep' /usr/local/bin/yipd
 ```
@@ -200,7 +200,7 @@ sudo systemctl restart yipd
 If launching `yipd` manually from a test shell with AF_XDP or io_uring:
 ```bash
 ulimit -l unlimited
-yipd /etc/yip/node.toml
+yipd /etc/yip/yipd.conf
 ```
 
 ---
@@ -230,7 +230,7 @@ yipd /etc/yip/node.toml
 1. **Public Key / Node Address Mismatch:** Host A's configuration specifies a `public_key` that does not correspond to Host B's active private key.
 2. **Initiator Clock Behind:** The Noise-IK Init carries the initiator's TAI64N timestamp. The responder refuses an Init whose timestamp is not newer than the last one it accepted from that peer, or (for the first) not newer than its own boot time minus 5 s (`stale/replayed Init refused`). There is no fixed skew window: an initiator whose clock is behind the responder's boot time, or went back, is refused until it catches up. Since #566 a node without `obf_psk` answers such an Init with a cookie, and the initiator's retry gets in (`Init outside the timestamp window admitted by cookie`), costing one round trip per handshake while the clock stays behind. With `obf_psk` this is off by default (`YIP_HANDSHAKE_COOKIE_ON_STALE=on` turns it on), so fix the clock. Relayed handshakes never get the cookie.
 3. **Firewall Blocking Underlay UDP Port:** The underlay transit port (default `443/udp`) is dropped by cloud security groups (AWS VPC Security Groups, GCP Firewall Rules), `iptables`, or `nftables`. Note that `yipd` natively selects port 443 to blend with HTTPS traffic and evade blocks on standard VPN ports.
-4. **Zero-Trust CA Admission Failure:** If `[ca]` is enforced, a peer presenting an expired or untrusted Ed25519 node certificate is rejected immediately (`peer_manager: responder cert rejected`).
+4. **Zero-Trust CA Admission Failure:** If mesh certificates (`ca_public`) are configured, a peer presenting an expired or untrusted Ed25519 node certificate is rejected immediately (`peer_manager: responder cert rejected`).
 
 #### Step-by-Step Remediation
 
@@ -240,8 +240,8 @@ Check the public key on Host B:
 # Extract public key from Host B's config or yipctl
 yipctl status
 ```
-Verify that Host B's hex public key matches the entry in Host A's `/etc/yip/node.toml`:
-```toml
+Verify that Host B's hex public key matches the entry in Host A's `/etc/yip/yipd.conf`:
+```ini
 [[peer]]
 public_key = "<HOST_B_HEX_PUBLIC_KEY>"
 endpoint = "198.51.100.10:443"
@@ -537,7 +537,7 @@ It writes `/tmp/dpi-results/verdict-summary.md`, one row per mode (raw/obf, quic
 
 ## 3. CLI Diagnostic Command Cheat Sheet
 
-The `yipctl` command-line utility communicates directly with the running `yipd` instance via its local UNIX domain socket (`/run/yipd/yip.sock` or fallback `/tmp/yipd.sock`).
+The `yipctl` command-line utility communicates directly with the running `yipd` instance via its local UNIX domain socket (`/run/yipd/yip.sock`, or the path given with `-c`). The packaged service files open it (`--control-default /run/yipd/yip.sock`; if it cannot be opened, yipd logs an error and runs without it); a yipd run by hand opens it only when its config sets `control_socket=` or it is given `--control <path>`. `yipctl` checks which user runs the server (`SO_PEERCRED`) and uses the socket only when that is root or the calling user. When yipd runs as its own user (for example `yip`, as in [Step 1.2](#step-12-grant-explicit-linux-ambient-capabilities)), name that user: `yipctl status --server-user yip` (a name or a uid). There is no config or environment default for it, and the socket file's owner does not count.
 
 ### Control Socket Telemetry (`yipctl`)
 

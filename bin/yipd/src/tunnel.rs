@@ -246,7 +246,7 @@ pub fn run(mut config: Config) -> io::Result<()> {
     // From here on the first SIGTERM or SIGINT makes the event loop return, so
     // that what this process changed on the host is undone.
     if let Err(e) = yip_io::signal::install() {
-        eprintln!("yipd: warning: cannot handle SIGTERM, SIGINT and SIGHUP: {e}");
+        eprintln!("yipd: warning: cannot handle SIGTERM and SIGINT: {e}");
     }
     if should_use_sharded(&config, is_relay_tls_or_reality) {
         let shards = config.shards.max(1);
@@ -370,7 +370,6 @@ pub fn run(mut config: Config) -> io::Result<()> {
     if let Some((id, rdv)) = secondary_relay(&config, &relay_addrs) {
         manager.add_relay(id, rdv);
     }
-    manager.set_configured_secondary(config.rendezvous_secondary.clone());
     configure_manager(&mut manager, &config, true)?;
     // `reload` compares the configured port; status, heartbeat, self-cert
     // addresses, and the own-address check use the bound one (#467, #474).
@@ -379,14 +378,7 @@ pub fn run(mut config: Config) -> io::Result<()> {
     let local_ipv4 = config
         .node_ipv4
         .or_else(|| config.cert.as_ref().and_then(|c| c.node_ipv4()));
-    let control_handle = if let Some(ref path) = config.control_socket {
-        Some(crate::control::ControlHandle::bind_configured(
-            path,
-            &config.control_roles,
-        )?)
-    } else {
-        None
-    };
+    let control_handle = crate::control::ControlHandle::open_configured(&config)?;
     manager.set_control(
         control_handle,
         config.device.clone(),
@@ -897,6 +889,13 @@ pub(crate) fn configure_manager(
     }
     manager.set_listen_addr(config.listen);
     manager.set_config_path(config.config_path.clone());
+    // A reload reports what it cannot apply against this (#567), and the
+    // manager that owns the control socket (single-shard, or shard 0)
+    // reloads on SIGHUP and tells the other shards.
+    manager.set_running_config(config);
+    if owns_membership {
+        manager.set_reload_signal(Some(&crate::peer_manager::SIGHUP));
+    }
     if let Some(mtu) = config.mtu {
         manager.set_mtu(mtu);
     }
@@ -1541,8 +1540,10 @@ device=yip0
 
     #[test]
     fn without_mdns_the_stub_knows_no_services() {
-        let text = format!("{NODE}dns=on\ndns_listen=127.0.0.1:0\nmdns_services=_ssh._tcp\n");
-        let cfg = Config::parse(&text).unwrap();
+        let text = format!("{NODE}dns=on\ndns_listen=127.0.0.1:0\n");
+        let mut cfg = Config::parse(&text).unwrap();
+        // The file refuses `mdns_services` without `mdns=on` (#567).
+        cfg.mdns_services = vec!["_ssh._tcp".to_owned()];
         let mut pm = PeerManager::new([1; 32], [2; 32], &[], TunnelMode::L3Tun, None, None, false);
         configure_manager(&mut pm, &cfg, true).unwrap();
         start_dns_if_enabled(&mut pm, &cfg);

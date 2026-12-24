@@ -51,6 +51,7 @@ fn write_daemon_usage(out: &mut dyn std::io::Write) -> std::io::Result<()> {
         out,
         "  -c, --control <SOCKET>  UNIX domain control socket path"
     )?;
+    writeln!(out, "      --control-default <SOCKET> Control socket unless the config sets control_socket=; yipd runs without it if it cannot be opened")?;
     writeln!(out, "      --cert <PATH>       Node certificate file, overriding the config's cert= (renewals are saved there)")?;
     writeln!(out, "      --kem <ALGO>        Post-quantum KEM algorithm: mlkem768, mlkem1024, mlkem512 (default: mlkem768)")?;
     writeln!(
@@ -369,6 +370,10 @@ fn write_cli_usage(subcmd: &str, out: &mut dyn std::io::Write) -> std::io::Resul
             writeln!(
                 out,
                 "  -p, --preset <PRESET>     Preset (off, low, adaptive, hostile, custom)"
+            )?;
+            writeln!(
+                out,
+                "                            off: no fixed parity; still adds some under loss"
             )?;
             writeln!(
                 out,
@@ -716,8 +721,16 @@ fn write_cli_usage(subcmd: &str, out: &mut dyn std::io::Write) -> std::io::Resul
             )?;
             writeln!(out)?;
             writeln!(out, "Options:")?;
-            writeln!(out, "  -V, --version  Print version")?;
-            writeln!(out, "  -h, --help     Print help")?;
+            writeln!(
+                out,
+                "  -c, --control <SOCKET>    yipd's control socket (default /run/yipd/yip.sock)"
+            )?;
+            writeln!(
+                out,
+                "      --server-user <USER>  Also trust a socket this user serves (yipd's own user)"
+            )?;
+            writeln!(out, "  -V, --version             Print version")?;
+            writeln!(out, "  -h, --help                Print help")?;
         }
     }
     Ok(())
@@ -849,10 +862,11 @@ fn cert_renew(
 /// A CLI subcommand against the real control socket, printing to the
 /// terminal.
 fn run_client_subcommand(subcmd: &str, args: impl Iterator<Item = String>) -> std::io::Result<()> {
+    let (server_user, args) = take_server_user(args)?;
     client_subcommand(
         subcmd,
-        args,
-        &mut control::client_query,
+        args.into_iter(),
+        &mut |path, cmd| control::client_query_as(path, server_user, cmd),
         &mut std::io::stdout(),
         &mut std::io::stderr(),
         &mut |interval| {
@@ -860,6 +874,68 @@ fn run_client_subcommand(subcmd: &str, args: impl Iterator<Item = String>) -> st
             true
         },
     )
+}
+
+/// `yipctl --server-user <USER> -c <SOCKET> <COMMAND> …`: the options that
+/// apply to every command may come before it. They are moved after the
+/// command, where its own option parsing takes them.
+fn hoist_leading_options(args: Vec<String>) -> Vec<String> {
+    let mut leading = Vec::new();
+    let mut rest = args.into_iter().peekable();
+    while let Some(arg) =
+        rest.next_if(|a| matches!(a.as_str(), "--server-user" | "-c" | "--control"))
+    {
+        leading.push(arg);
+        if let Some(value) = rest.next() {
+            leading.push(value);
+        }
+    }
+    let mut out: Vec<String> = rest.next().into_iter().collect();
+    out.extend(leading);
+    out.extend(rest);
+    out
+}
+
+/// The line yipd logs when `--control <path>` (as the packaged service
+/// files pass) replaces a different `control_socket=` from the file.
+fn control_socket_override_note(
+    from_file: Option<&std::path::Path>,
+    from_flag: Option<&std::path::Path>,
+) -> Option<String> {
+    match (from_file, from_flag) {
+        (Some(file), Some(flag)) if file != flag => Some(format!(
+            "control_socket={} from the config is replaced by --control {}",
+            file.display(),
+            flag.display()
+        )),
+        _ => None,
+    }
+}
+
+/// `yipctl --server-user <name|uid>`, taken out of `args`: the one user
+/// besides root and the caller whose control socket yipctl trusts. It is
+/// only ever given on the command line (#567).
+fn take_server_user(
+    mut args: impl Iterator<Item = String>,
+) -> std::io::Result<(Option<u32>, Vec<String>)> {
+    let mut server_user = None;
+    let mut rest = Vec::new();
+    while let Some(arg) = args.next() {
+        if arg == "--server-user" {
+            let name = args.next().ok_or_else(|| {
+                std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "--server-user requires a user name or uid",
+                )
+            })?;
+            let uid = control::resolve_server_user(&name)
+                .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, e))?;
+            server_user = Some(uid);
+        } else {
+            rest.push(arg);
+        }
+    }
+    Ok((server_user, rest))
 }
 
 /// The daemon behind a socket path: [`control::client_query`] in
@@ -1566,6 +1642,7 @@ fn print_cert_status(
 #[derive(Debug, Default, PartialEq, Eq)]
 pub(crate) struct DaemonOverrides {
     pub control: Option<std::path::PathBuf>,
+    pub control_default: Option<std::path::PathBuf>,
     pub cert: Option<std::path::PathBuf>,
     pub kem: Option<yip_crypto::PqKemAlgorithm>,
     pub mtu: Option<u32>,
@@ -1592,6 +1669,14 @@ pub(crate) fn parse_daemon_flags(
                 )
             })?;
             overrides.control = Some(std::path::PathBuf::from(cpath));
+        } else if arg == "--control-default" {
+            let cpath = args.next().ok_or_else(|| {
+                std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "--control-default requires a socket path argument",
+                )
+            })?;
+            overrides.control_default = Some(std::path::PathBuf::from(cpath));
         } else if arg == "--cert" {
             let cpath = args.next().ok_or_else(|| {
                 std::io::Error::new(
@@ -1843,6 +1928,15 @@ fn exit_code(result: std::io::Result<()>, err: &mut dyn std::io::Write) -> std::
     }
 }
 
+/// `SIGHUP` reloads the config file instead of killing the daemon (#567).
+/// Installed before the file is first read: a `SIGHUP` during start is
+/// held for the first tick.
+fn install_sighup() {
+    if let Err(e) = yipd::peer_manager::install_sighup() {
+        eprintln!("yipd: warning: cannot handle SIGHUP ({e}); a SIGHUP will stop yipd");
+    }
+}
+
 fn main() -> std::process::ExitCode {
     exit_code(run(), &mut std::io::stderr())
 }
@@ -1859,6 +1953,7 @@ fn run() -> std::io::Result<()> {
         .unwrap_or(false);
 
     if is_yipctl {
+        let mut args = hoist_leading_options(args.collect()).into_iter();
         match args.next().as_deref() {
             Some("--version") | Some("-V") => return print_version(&mut out),
             Some("--help") | Some("-h") | None => return write_cli_usage("", &mut out),
@@ -1924,6 +2019,7 @@ fn run() -> std::io::Result<()> {
         Some("--version") | Some("-V") => print_version(&mut out),
         Some("--help") | Some("-h") => write_daemon_usage(&mut out),
         Some("--control") => {
+            install_sighup();
             let url = args.next().ok_or_else(|| {
                 std::io::Error::new(
                     std::io::ErrorKind::InvalidInput,
@@ -1948,6 +2044,7 @@ fn run() -> std::io::Result<()> {
             ))
         }
         Some(path) => {
+            install_sighup();
             let overrides = parse_daemon_flags(&mut args)?;
             // Before the config is read: a crashed run may have left the
             // host without a working resolver, also if DNS is off now.
@@ -1959,36 +2056,26 @@ fn run() -> std::io::Result<()> {
                     eprintln!("yipd: {notice}")
                 })?;
             config.config_path = Some(std::path::PathBuf::from(path));
-            if let Some(sock_path) = overrides.control {
-                config.control_socket = Some(sock_path);
+            if let Some(note) = control_socket_override_note(
+                config.control_socket.as_deref(),
+                overrides.control.as_deref(),
+            ) {
+                eprintln!("yipd: {note}");
             }
-            if let Some(kem) = overrides.kem {
-                config.kem = kem;
+            yipd::config::CliOverrides {
+                control_socket: overrides.control,
+                control_default: overrides.control_default,
+                kem: overrides.kem,
+                mtu: overrides.mtu,
+                metrics_listen: overrides.metrics_listen,
+                shards: overrides.shards,
+                crypto_workers: overrides.crypto_workers,
+                driver: overrides.driver,
+                xdp: overrides.xdp,
+                xdp_ifname: overrides.xdp_ifname,
+                xdp_mode: overrides.xdp_mode,
             }
-            if let Some(mtu) = overrides.mtu {
-                config.mtu = Some(mtu);
-            }
-            if let Some(maddr) = overrides.metrics_listen {
-                config.metrics_listen = Some(maddr);
-            }
-            if let Some(shards) = overrides.shards {
-                config.shards = shards;
-            }
-            if let Some(cw) = overrides.crypto_workers {
-                config.crypto_workers = cw;
-            }
-            if let Some(driver) = overrides.driver {
-                config.driver = Some(driver);
-            }
-            if let Some(xdp) = overrides.xdp {
-                config.xdp = xdp;
-            }
-            if let Some(ifname) = overrides.xdp_ifname {
-                config.xdp_ifname = Some(ifname);
-            }
-            if let Some(mode) = overrides.xdp_mode {
-                config.xdp_mode = Some(mode);
-            }
+            .apply_to(&mut config);
             if overrides.accept_dns {
                 config.set_accept_dns()?;
             }
@@ -2646,6 +2733,84 @@ mod tests {
             ),
             "{e}"
         );
+        // It names the setting that opens a socket, which has no default.
+        assert!(e.to_string().contains("control_socket="), "{e}");
+    }
+
+    #[test]
+    fn a_control_flag_over_a_different_file_socket_is_logged() {
+        use std::path::Path;
+        let note = control_socket_override_note(
+            Some(Path::new("/run/me/ctl.sock")),
+            Some(Path::new("/run/yipd/yip.sock")),
+        )
+        .unwrap();
+        assert_eq!(
+            note,
+            "control_socket=/run/me/ctl.sock from the config is replaced by --control /run/yipd/yip.sock"
+        );
+        let same = Some(Path::new("/run/yipd/yip.sock"));
+        assert_eq!(control_socket_override_note(same, same), None);
+        assert_eq!(control_socket_override_note(None, same), None);
+        assert_eq!(control_socket_override_note(same, None), None);
+    }
+
+    #[test]
+    fn options_before_the_command_are_moved_after_it() {
+        let v = |a: &[&str]| a.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        assert_eq!(
+            hoist_leading_options(v(&["--server-user", "yip", "status"])),
+            v(&["status", "--server-user", "yip"])
+        );
+        assert_eq!(
+            hoist_leading_options(v(&["--server-user", "998", "-c", "/s", "peers", "--json"])),
+            v(&["peers", "--server-user", "998", "-c", "/s", "--json"])
+        );
+        assert_eq!(
+            hoist_leading_options(v(&["status", "--json"])),
+            v(&["status", "--json"])
+        );
+        assert_eq!(hoist_leading_options(v(&["--help"])), v(&["--help"]));
+        // A flag with no command after it is left for the command parser.
+        assert_eq!(
+            hoist_leading_options(v(&["--server-user", "yip"])),
+            v(&["--server-user", "yip"])
+        );
+    }
+
+    #[test]
+    fn server_user_is_taken_from_anywhere_in_the_arguments() {
+        let args = |a: &[&str]| a.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        let (uid, rest) =
+            take_server_user(args(&["-c", "/s", "--server-user", "998", "--json"]).into_iter())
+                .unwrap();
+        assert_eq!(uid, Some(998));
+        assert_eq!(rest, args(&["-c", "/s", "--json"]));
+        let (uid, rest) = take_server_user(args(&["--server-user", "root"]).into_iter()).unwrap();
+        assert_eq!((uid, rest.len()), (Some(0), 0));
+        let (uid, _) = take_server_user(args(&["--json"]).into_iter()).unwrap();
+        assert_eq!(uid, None, "no default: only the flag names one");
+        let e =
+            take_server_user(args(&["--server-user", "no-such-user-567"]).into_iter()).unwrap_err();
+        assert!(
+            e.to_string().contains("no such user 'no-such-user-567'"),
+            "{e}"
+        );
+        let e = take_server_user(args(&["--server-user"]).into_iter()).unwrap_err();
+        assert!(e.to_string().contains("--server-user requires"), "{e}");
+        // An unknown user fails before any socket is tried.
+        let e = run_client_subcommand(
+            "status",
+            args(&[
+                "-c",
+                "/nonexistent/yipd-test.sock",
+                "--server-user",
+                "no-such-user-567",
+            ])
+            .into_iter(),
+        )
+        .unwrap_err();
+        assert!(e.to_string().contains("no such user"), "{e}");
     }
 
     #[test]
@@ -3013,7 +3178,7 @@ mod tests {
         }
         let mut full = Vec::new();
         write_cli_usage("", &mut full).unwrap();
-        assert_eq!(String::from_utf8(full).unwrap().lines().count(), 28);
+        assert_eq!(String::from_utf8(full).unwrap().lines().count(), 30);
         let mut out = Vec::new();
         write_daemon_usage(&mut out).unwrap();
         let text = String::from_utf8(out).unwrap();

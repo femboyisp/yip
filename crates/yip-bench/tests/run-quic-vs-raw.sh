@@ -112,7 +112,6 @@ pq_public_key=${PQ_PUB_B}
 listen=${VETH_A_IP}:${PORT_A}
 peer_endpoint=${VETH_B_IP}:${PORT_B}
 device=${TUN_DEV}
-initiate=false
 ${transport_line}
 EOF
     cat > "$CFG_B" <<EOF
@@ -123,7 +122,6 @@ pq_public_key=${PQ_PUB_A}
 listen=${VETH_B_IP}:${PORT_B}
 peer_endpoint=${VETH_A_IP}:${PORT_A}
 device=${TUN_DEV}
-initiate=true
 ${transport_line}
 EOF
 

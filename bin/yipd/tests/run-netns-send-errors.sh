@@ -53,7 +53,7 @@ fail() {
 
 KA="$("$YIPD" --genkey)"; KB="$("$YIPD" --genkey)"
 g() { echo "$1" | grep "^$2=" | cut -d= -f2; }
-conf() { # self peer listen endpoint initiate extra-line
+conf() { # self peer listen endpoint (unused: initiate= is refused) extra-line
     cat <<EOF
 local_private=$(g "$1" private)
 local_public=$(g "$1" public)
@@ -62,7 +62,6 @@ pq_public_key=$(g "$2" pq_public)
 listen=$3:443
 peer_endpoint=$4:443
 device=yip0
-initiate=$5
 $6
 EOF
 }

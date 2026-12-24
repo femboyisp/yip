@@ -111,7 +111,7 @@ field() { grep "^$2=" <<<"$1" | cut -d= -f2; }
 KEYS_A="$("$YIPD" --genkey)"
 KEYS_B="$("$YIPD" --genkey)"
 
-write_config() { # <file> <own keys> <peer keys> <own ip> <peer ip> <initiate>
+write_config() { # <file> <own keys> <peer keys> <own ip> <peer ip>
     cat >"$WORK/$1" <<CFG
 local_private=$(field "$2" private)
 local_public=$(field "$2" public)
@@ -120,12 +120,11 @@ pq_public_key=$(field "$3" pq_public)
 listen=$4:443
 peer_endpoint=$5:443
 device=yip0
-initiate=$6
 shards=$SHARDS
 CFG
 }
-write_config a.conf "$KEYS_A" "$KEYS_B" 10.0.0.1 10.0.0.2 false
-write_config b.conf "$KEYS_B" "$KEYS_A" 10.0.0.2 10.0.0.1 true
+write_config a.conf "$KEYS_A" "$KEYS_B" 10.0.0.1 10.0.0.2
+write_config b.conf "$KEYS_B" "$KEYS_A" 10.0.0.2 10.0.0.1
 
 ip netns add "$NS_A"
 ip netns add "$NS_B"

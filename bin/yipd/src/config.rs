@@ -10,6 +10,7 @@
 // this module's own tests.
 #![allow(dead_code)]
 
+use std::collections::HashMap;
 use std::io;
 use std::net::{IpAddr, SocketAddr};
 
@@ -170,9 +171,15 @@ fn auto_pipeline_workers_for(cpus: usize) -> usize {
 }
 
 fn auto_pipeline_workers() -> usize {
-    std::thread::available_parallelism()
-        .map(|p| auto_pipeline_workers_for(p.get()))
-        .unwrap_or(1)
+    auto_pipeline_workers_for(available_cpus())
+}
+
+/// How many CPUs yipd may use, counted once: a reload or a join reads the
+/// config on a thread that may be pinned to one of them, and what `auto`
+/// means must not change with that.
+fn available_cpus() -> usize {
+    static CPUS: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *CPUS.get_or_init(|| std::thread::available_parallelism().map_or(1, |p| p.get()))
 }
 
 /// Default SNI presented by `transport=tls` when `tls_sni` is not
@@ -363,7 +370,7 @@ pub struct Config {
     pub split_dns: Vec<yip_dns::split::SplitDnsRule>,
     /// mDNS / DNS-SD mesh reflector (`mdns=off|on`, default `false`). Not ready
     /// yet: `on` is refused without the `unstable-mdns` feature. The keys below
-    /// are accepted, and do nothing without it.
+    /// are refused without `mdns=on` (#567).
     pub mdns_enabled: bool,
     /// Allowlisted DNS-SD service types reflected over the mesh
     /// (`mdns_services=_ssh._tcp,_http._tcp,...`, default empty).
@@ -440,6 +447,11 @@ pub struct Config {
     /// Dedicated parallel worker crypto threads (`crypto_workers=N|auto` or `--crypto-workers <N|auto>`).
     /// Defaults to 0 (inline crypto).
     pub crypto_workers: usize,
+    /// `shards=` and `crypto_workers=` as the file or the command line set
+    /// them (`None`: auto). A reload compares these, not the counts auto
+    /// derives from the peers (#567).
+    pub shards_set: Option<usize>,
+    pub crypto_workers_set: Option<usize>,
     /// Threaded data plane (`pipeline=off|on|auto`). Defaults to `auto`.
     pub pipeline: PipelineMode,
     /// Pipeline worker threads (`pipeline_workers=1..64|auto`); auto is
@@ -519,6 +531,78 @@ pub struct Config {
     /// Domains for which (and for the names under them) the controller may
     /// choose the nameservers (`control_accept_split_dns=`). Empty: none.
     pub control_accept_split_dns: Vec<String>,
+    /// The daemon flags that override the file (`yipd <conf> --mtu …`),
+    /// kept so a reload applies them again (#567). Empty for a parsed file.
+    pub cli_overrides: CliOverrides,
+    /// The control socket came from `--control-default`: if it cannot be
+    /// opened, yipd logs it and runs without one.
+    pub control_socket_optional: bool,
+}
+
+/// Daemon command-line flags that override the config file. A reload
+/// re-reads the file and applies these again, so a flag keeps winning and
+/// is not mistaken for a change the reload cannot apply.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct CliOverrides {
+    pub control_socket: Option<std::path::PathBuf>,
+    /// `--control-default <path>` (the packaged service files): a control
+    /// socket when neither the config nor `--control` names one, which
+    /// yipd runs without if it cannot be opened.
+    pub control_default: Option<std::path::PathBuf>,
+    pub kem: Option<yip_crypto::PqKemAlgorithm>,
+    pub mtu: Option<u32>,
+    pub metrics_listen: Option<SocketAddr>,
+    pub shards: Option<usize>,
+    pub crypto_workers: Option<usize>,
+    pub driver: Option<String>,
+    pub xdp: Option<bool>,
+    pub xdp_ifname: Option<String>,
+    pub xdp_mode: Option<String>,
+}
+
+impl CliOverrides {
+    /// Override `config`'s values with the flags given, and keep them in it.
+    pub fn apply_to(self, config: &mut Config) {
+        if let Some(path) = &self.control_socket {
+            config.control_socket = Some(path.clone());
+        }
+        if config.control_socket.is_none() {
+            if let Some(path) = &self.control_default {
+                config.control_socket = Some(path.clone());
+                config.control_socket_optional = true;
+            }
+        }
+        if let Some(kem) = self.kem {
+            config.kem = kem;
+        }
+        if let Some(mtu) = self.mtu {
+            config.mtu = Some(mtu);
+        }
+        if let Some(addr) = self.metrics_listen {
+            config.metrics_listen = Some(addr);
+        }
+        if let Some(shards) = self.shards {
+            config.shards = shards;
+            config.shards_set = Some(shards);
+        }
+        if let Some(workers) = self.crypto_workers {
+            config.crypto_workers = workers;
+            config.crypto_workers_set = Some(workers);
+        }
+        if let Some(driver) = &self.driver {
+            config.driver = Some(driver.clone());
+        }
+        if let Some(xdp) = self.xdp {
+            config.xdp = xdp;
+        }
+        if let Some(ifname) = &self.xdp_ifname {
+            config.xdp_ifname = Some(ifname.clone());
+        }
+        if let Some(mode) = &self.xdp_mode {
+            config.xdp_mode = Some(mode.clone());
+        }
+        config.cli_overrides = self;
+    }
 }
 
 impl std::fmt::Debug for Config {
@@ -1225,6 +1309,17 @@ fn parse_rendezvous_host_port<'a>(rest: &'a str, scheme: &str) -> io::Result<(St
 /// not rejected, since it is occasionally a deliberate operator choice (e.g.
 /// debugging against a relay that hasn't rotated its REALITY key yet).
 fn parse_reality_rendezvous(rest: &str) -> io::Result<Rendezvous> {
+    parse_reality_rendezvous_with(rest, None, None)
+}
+
+/// [`parse_reality_rendezvous`], with `reality_sni=` and
+/// `reality_public_key=` from the config supplying `sni=` and `pbk=` when
+/// the URL leaves them out (#567). Set in both places, they must agree.
+fn parse_reality_rendezvous_with(
+    rest: &str,
+    config_sni: Option<&str>,
+    config_pbk: Option<[u8; 32]>,
+) -> io::Result<Rendezvous> {
     let (hostport, query) = rest.split_once('?').ok_or_else(|| {
         io::Error::new(
             io::ErrorKind::InvalidData,
@@ -1311,12 +1406,36 @@ fn parse_reality_rendezvous(rest: &str) -> io::Result<Rendezvous> {
         }
     }
 
-    let pubkey =
-        pbk.ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "reality:// missing pbk="))?;
+    if pbk.is_some() && config_pbk.is_some() && pbk != config_pbk {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "reality_public_key differs from the rendezvous URL's pbk=; set it in one place",
+        ));
+    }
+    if let (Some(url_sni), Some(cfg_sni)) = (sni.as_deref(), config_sni) {
+        if url_sni != cfg_sni {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "reality_sni differs from the rendezvous URL's sni=; set it in one place",
+            ));
+        }
+    }
+    let pubkey = pbk.or(config_pbk).ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            "reality:// missing pbk= (or reality_public_key=)",
+        )
+    })?;
     let short_id =
         sid.ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "reality:// missing sid="))?;
-    let sni =
-        sni.ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "reality:// missing sni="))?;
+    let sni = sni
+        .or_else(|| config_sni.map(str::to_owned))
+        .ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                "reality:// missing sni= (or reality_sni=)",
+            )
+        })?;
     let verify = verify.unwrap_or(true);
     if !verify {
         eprintln!(
@@ -1332,6 +1451,78 @@ fn parse_reality_rendezvous(rest: &str) -> io::Result<Rendezvous> {
         short_id,
         sni,
         verify,
+    })
+}
+
+// ── keys with nothing behind them (#567) ─────────────────────────────────────
+
+/// Why `key` (read in `[section]`, lowercased, empty before any header) is
+/// refused, for keys an earlier docs/02 listed that yipd has no feature
+/// for. `None` for any other key, which is then simply unknown. These are
+/// refused rather than accepted and ignored: a config that sets them
+/// expects a behaviour yipd does not have.
+fn unsupported_key_reason(section: &str, key: &str) -> Option<&'static str> {
+    Some(match key {
+        "initiate" => "removed: both peers start the handshake; delete this line",
+        "log_level" => {
+            "yipd has no log levels and no setting for them; it writes every message to \
+             stderr (the journal under systemd); remove this line"
+        }
+        "flow_class" => {
+            "yipd classifies each packet itself (pure TCP ACKs, then DSCP marks, then flow \
+             rate) and picks the FEC block, deadline and retransmission per class; no setting \
+             forces a class: an application gets the low-latency class by marking its packets \
+             DSCP EF (46); remove this line"
+        }
+        "enabled" if section == "fec" => {
+            "FEC cannot be switched off and no setting does it: fec_preset=off removes the \
+             fixed parity, but the adaptive controller still adds parity when it measures \
+             loss; remove this line"
+        }
+        "scheme" if section == "fec" => {
+            "yip has one FEC codec (Reed-Solomon over GF(2^8)) and no setting to choose \
+             another; remove this line"
+        }
+        "initial_repair_ratio" => {
+            "the setting for fixed parity is fec_redundancy= (a floor, in percent) or \
+             fec_preset=; remove this line"
+        }
+        "max_repair_ratio" => {
+            "no setting caps adaptive parity (the controller goes up to 50% under heavy loss); \
+             fec_redundancy= sets only the floor; remove this line"
+        }
+        "target_loss_fraction" => {
+            "no setting changes the loss target (the controller aims for under 0.1% loss \
+             after FEC); fec_redundancy= sets only the parity floor; remove this line"
+        }
+        "arq_timeout_ms" => {
+            "the retransmission (NACK) retry interval is derived from the measured RTT and \
+             is not configurable: there is no setting for it; remove this line"
+        }
+        _ => return None,
+    })
+}
+
+/// `overlay_ip=` (#567): the tunnel interface's IPv4 address, the same
+/// setting as `ipv4=`. The IPv6 overlay address is derived from
+/// `local_public` and cannot be set.
+fn parse_overlay_ip(val: &str, line_no: usize) -> io::Result<(std::net::Ipv4Addr, u8)> {
+    let addr = unquote(val);
+    let host = addr.split_once('/').map_or(addr, |(h, _)| h);
+    if host.parse::<std::net::Ipv6Addr>().is_ok() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!(
+                "line {line_no}: overlay_ip takes an IPv4 address: the IPv6 overlay address is \
+                 derived from local_public (see `yipd --addr`) and cannot be set"
+            ),
+        ));
+    }
+    parse_ipv4_cidr(addr).map_err(|e| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("line {line_no}: invalid overlay_ip: {e}"),
+        )
     })
 }
 
@@ -1398,6 +1589,42 @@ fn flush_peer_block(
     Ok(())
 }
 
+/// A `[peer]` block that ends without its `public_key` (#567): it used to
+/// be dropped, with any `allowed_ips` in it.
+fn peer_without_key(header_line: usize) -> io::Error {
+    io::Error::new(
+        io::ErrorKind::InvalidData,
+        format!("line {header_line}: [peer] block has no public_key"),
+    )
+}
+
+/// The spellings of the traffic-defense keys, for errors that name one.
+const DEFENSE_PRESET_KEYS: &[&str] = &["traffic_defense", "daita", "daita_preset"];
+const DEFENSE_BUCKET_KEYS: &[&str] = &["defense_buckets", "daita_buckets"];
+const DEFENSE_TUNING_KEYS: &[&str] = &[
+    "defense_buckets",
+    "daita_buckets",
+    "defense_cover_interval_ms",
+    "daita_cover_interval_ms",
+    "defense_cover_burst_max",
+    "daita_cover_burst_max",
+    "defense_jitter_max_ms",
+    "daita_jitter_max_ms",
+];
+
+/// `line N: key` for whichever of `names` (one key's spellings) the file
+/// set last, or the first name when it set none of them.
+fn key_at(key_lines: &HashMap<String, usize>, names: &[&str]) -> String {
+    names
+        .iter()
+        .filter_map(|n| key_lines.get(*n).map(|line| (*line, *n)))
+        .max()
+        .map_or_else(
+            || names[0].to_owned(),
+            |(line, name)| format!("line {line}: {name}"),
+        )
+}
+
 // ── Config::parse ─────────────────────────────────────────────────────────────
 
 impl Config {
@@ -1421,6 +1648,8 @@ impl Config {
         cert_override: Option<&std::path::Path>,
         notice: &mut dyn FnMut(String),
     ) -> io::Result<Config> {
+        // Before anything is pinned, also if this file needs no `auto`.
+        let _ = available_cpus();
         let mut config_cert: Option<String> = None;
         let mut local_private: Option<[u8; 32]> = None;
         let mut local_public: Option<[u8; 32]> = None;
@@ -1453,6 +1682,9 @@ impl Config {
         let mut mdns_services: Vec<String> = Vec::new();
         let mut mdns_interfaces: Vec<String> = Vec::new();
         let mut mdns_rate_limit: u32 = DEFAULT_MDNS_RATE_LIMIT;
+        // The first `mdns_services` / `mdns_interfaces` / `mdns_rate_limit`
+        // line: without `mdns=on` they do nothing, so they are refused (#567).
+        let mut mdns_detail_line: Option<(usize, &'static str)> = None;
         let mut device_kind = TunnelMode::default();
         let mut rendezvous: Option<Rendezvous> = None;
         let mut rendezvous_secondary: Option<Rendezvous> = None;
@@ -1515,8 +1747,23 @@ impl Config {
         let mut control_accept_v4 = Vec::new();
         let mut control_accept_v6 = Vec::new();
         let mut control_accept_split_dns = Vec::new();
+        // #567: `overlay_ip=` (an alias of `ipv4=`), `daita_padding=`, the
+        // REALITY sugar keys, and the `reality://` URL they complete.
+        let mut overlay_ip: Option<(std::net::Ipv4Addr, u8)> = None;
+        let mut daita_padding: Option<bool> = None;
+        let mut reality_sni: Option<String> = None;
+        let mut reality_public_key: Option<[u8; 32]> = None;
+        let mut reality_url: Option<String> = None;
+        let mut section = String::new();
+        // Each key as spelt in the file and the line it was last set on, for
+        // the errors found after the loop (#567).
+        let mut key_lines: HashMap<String, usize> = HashMap::new();
+        // The line of the open `[peer]` header, if one is open.
+        let mut peer_header: Option<usize> = None;
+        let mut legacy_pq_line: Option<usize> = None;
 
-        for line in text.lines() {
+        for (line_no, line) in text.lines().enumerate() {
+            let line_no = line_no + 1;
             let line = line.trim();
             if line.is_empty() || line.starts_with('#') {
                 continue;
@@ -1524,6 +1771,10 @@ impl Config {
 
             // Check for section headers (e.g. [peer], [mesh], [node], [general])
             if line.starts_with('[') && line.ends_with(']') {
+                section = line
+                    .trim_matches(|c| c == '[' || c == ']')
+                    .trim()
+                    .to_ascii_lowercase();
                 if let Some(pk) = cur_pk {
                     if !cur_allowed_ips.is_empty() {
                         peer_allowed_ips
@@ -1540,6 +1791,9 @@ impl Config {
                 }
                 cur_allowed_ips.clear();
                 cur_allowed_ips_v6.clear();
+                if let (Some(header), None) = (peer_header, cur_pk) {
+                    return Err(peer_without_key(header));
+                }
                 flush_peer_block(cur_pk, cur_ep, cur_alias, cur_kem, cur_pq_pk, &mut peers)?;
                 cur_pk = None;
                 cur_ep = None;
@@ -1548,16 +1802,19 @@ impl Config {
                 cur_pq_pk = None;
                 in_peer_block =
                     line.eq_ignore_ascii_case("[peer]") || line.eq_ignore_ascii_case("[[peer]]");
+                peer_header = in_peer_block.then_some(line_no);
                 continue;
             }
 
+            // Only the line number: the line may hold a key (#567).
             let (key, val) = line.split_once('=').ok_or_else(|| {
                 io::Error::new(
                     io::ErrorKind::InvalidData,
-                    format!("malformed config line (no '='): {line}"),
+                    format!("line {line_no}: malformed config line (no '=')"),
                 )
             })?;
             let key = key.trim();
+            key_lines.insert(key.to_owned(), line_no);
             let val = val.trim().trim_matches(|c| c == '"' || c == '\'').trim();
             match key {
                 "local_private" => local_private = Some(hex_to_32(val)?),
@@ -1641,7 +1898,7 @@ impl Config {
                     let validated = validate_label(val).map_err(|e| {
                         io::Error::new(
                             io::ErrorKind::InvalidData,
-                            format!("invalid device_name {val:?}: {e}"),
+                            format!("line {line_no}: invalid device_name {val:?}: {e}"),
                         )
                     })?;
                     device_name = Some(validated);
@@ -1651,13 +1908,14 @@ impl Config {
                     let validated = validate_label(val).map_err(|e| {
                         io::Error::new(
                             io::ErrorKind::InvalidData,
-                            format!("invalid network_name {val:?}: {e}"),
+                            format!("line {line_no}: invalid network_name {val:?}: {e}"),
                         )
                     })?;
                     network_name = Some(validated);
                 }
                 "dns_suffix" => {
-                    let validated = validate_dns_suffix(val)?;
+                    let validated = validate_dns_suffix(val)
+                        .map_err(|e| io::Error::new(e.kind(), format!("line {line_no}: {e}")))?;
                     if RISKY_DNS_SUFFIXES.contains(&validated.as_str()) {
                         notice(format!(
                             "warning: dns_suffix={validated:?} is an unreserved TLD that may \
@@ -1679,7 +1937,12 @@ impl Config {
                     dns_listen = Some(addr);
                 }
                 "dns_allow_cidrs" => {
-                    dns_allow_cidrs.extend(parse_ip_cidr_list(val)?);
+                    dns_allow_cidrs.extend(parse_ip_cidr_list(val).map_err(|e| {
+                        io::Error::new(
+                            e.kind(),
+                            format!("line {line_no}: invalid dns_allow_cidrs: {e}"),
+                        )
+                    })?);
                 }
                 "dns_mode" => {
                     dns_mode = DnsMode::parse(val)?;
@@ -1698,6 +1961,7 @@ impl Config {
                     }
                 }
                 "mdns_services" => {
+                    mdns_detail_line.get_or_insert((line_no, "mdns_services"));
                     let inner = val
                         .strip_prefix('[')
                         .and_then(|s| s.strip_suffix(']'))
@@ -1720,6 +1984,7 @@ impl Config {
                     }
                 }
                 "mdns_interfaces" => {
+                    mdns_detail_line.get_or_insert((line_no, "mdns_interfaces"));
                     let inner = val
                         .strip_prefix('[')
                         .and_then(|s| s.strip_suffix(']'))
@@ -1735,6 +2000,7 @@ impl Config {
                     }
                 }
                 "mdns_rate_limit" => {
+                    mdns_detail_line.get_or_insert((line_no, "mdns_rate_limit"));
                     let rate = val.parse::<u32>().map_err(|e| {
                         io::Error::new(
                             io::ErrorKind::InvalidData,
@@ -1751,7 +2017,15 @@ impl Config {
                 }
                 "device_kind" => device_kind = TunnelMode::parse_device_kind(val)?,
                 "rendezvous" => {
-                    rendezvous = Some(parse_rendezvous(val)?);
+                    // A `reality://` URL is parsed after the loop, once
+                    // `reality_sni=` / `reality_public_key=` are known (#567).
+                    if val.starts_with("reality://") {
+                        reality_url = Some(val.to_owned());
+                        rendezvous = None;
+                    } else {
+                        rendezvous = Some(parse_rendezvous(val)?);
+                        reality_url = None;
+                    }
                 }
                 "rendezvous_secondary" => rendezvous_secondary = Some(parse_rendezvous(val)?),
                 "ca_public" => ca_public.push(hex_to_32(val)?),
@@ -1928,16 +2202,10 @@ impl Config {
                 }
                 "crypto_workers" | "crypto_threads" => {
                     let n = if val.eq_ignore_ascii_case("auto") {
-                        std::thread::available_parallelism()
-                            .map(|p| {
-                                let count = p.get();
-                                if count > 2 {
-                                    (count / 2).min(4)
-                                } else {
-                                    0
-                                }
-                            })
-                            .unwrap_or(0)
+                        match available_cpus() {
+                            0..=2 => 0,
+                            n => (n / 2).min(4),
+                        }
                     } else {
                         val.parse::<usize>().map_err(|e| {
                             io::Error::new(
@@ -2040,10 +2308,8 @@ impl Config {
                     }
                 },
                 "xdp" => {
-                    xdp = val.eq_ignore_ascii_case("true")
-                        || val == "1"
-                        || val.eq_ignore_ascii_case("yes")
-                        || val.eq_ignore_ascii_case("on");
+                    xdp = parse_bool_key("xdp", val)
+                        .map_err(|e| io::Error::new(e.kind(), format!("line {line_no}: {e}")))?;
                 }
                 "xdp_ifname" => {
                     xdp_ifname = Some(val.to_owned());
@@ -2080,6 +2346,7 @@ impl Config {
                         cur_pq_pk = Some(bytes);
                     } else {
                         legacy_pq_public = Some(bytes);
+                        legacy_pq_line = Some(line_no);
                     }
                 }
                 "allow_plaintext_gossip" => {
@@ -2199,14 +2466,58 @@ impl Config {
                         ));
                     }
                 }
-                // Silently ignore unknown keys for forward-compatibility. The
-                // netns config files still contain `initiate=true|false` from
-                // before Task 5 removed the field; this is intentional so
-                // those fixtures don't need editing (verified by
-                // `parse_config_unknown_key_is_silently_ignored`, which this
-                // arm's removal now also exercises for `initiate` itself).
-                _ => {}
+                "overlay_ip" => {
+                    overlay_ip = Some(parse_overlay_ip(val, line_no)?);
+                }
+                "daita_padding" => daita_padding = Some(parse_bool_key("daita_padding", val)?),
+                "reality_sni" => {
+                    if val.is_empty() {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            format!("line {line_no}: reality_sni is empty"),
+                        ));
+                    }
+                    reality_sni = Some(val.to_owned());
+                }
+                "reality_public_key" => {
+                    reality_public_key = Some(hex_to_32(val).map_err(|e| {
+                        io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            format!("line {line_no}: invalid reality_public_key: {e}"),
+                        )
+                    })?)
+                }
+                // An unknown key is an error (#567): a typo or a key from
+                // another tool must not be silently dropped. Keys that were
+                // documented but have nothing behind them are refused with
+                // the reason. Only the key is named, never the value, which
+                // may be a secret.
+                _ => {
+                    if let Some(reason) = unsupported_key_reason(&section, key) {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            format!("line {line_no}: {key} is not supported: {reason}"),
+                        ));
+                    }
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!(
+                            "line {line_no}: unknown config key '{key}' (see \
+                             docs/02-configuration.md for the keys yipd reads)"
+                        ),
+                    ));
+                }
             }
+        }
+
+        if let (false, Some((line, key))) = (mdns_enabled, mdns_detail_line) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!(
+                    "line {line}: {key} is not supported: it has no effect without mdns=on, \
+                     and the mDNS reflector is not ready yet; remove this line"
+                ),
+            ));
         }
 
         // Flush any trailing peer block
@@ -2224,7 +2535,74 @@ impl Config {
                     .append(&mut cur_allowed_ips_v6);
             }
         }
+        if let (Some(header), None) = (peer_header, cur_pk) {
+            return Err(peer_without_key(header));
+        }
         flush_peer_block(cur_pk, cur_ep, cur_alias, cur_kem, cur_pq_pk, &mut peers)?;
+        let at = |names: &[&str]| key_at(&key_lines, names);
+
+        // `overlay_ip=` is `ipv4=` under its docs/02 name (#567); both
+        // naming different addresses is a mistake, not a precedence rule.
+        if let Some((ip, prefix)) = overlay_ip {
+            match node_ipv4 {
+                Some((v4, v4_prefix)) if (v4, v4_prefix) != (ip, prefix) => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!(
+                            "{}={ip}/{prefix} and {}={v4}/{v4_prefix} name different \
+                             addresses; set one of them",
+                            at(&["overlay_ip"]),
+                            at(&["ipv4"]),
+                        ),
+                    ));
+                }
+                _ => node_ipv4 = Some((ip, prefix)),
+            }
+        }
+
+        // A `reality://` rendezvous, completed by `reality_sni=` /
+        // `reality_public_key=` (#567).
+        if let Some(url) = reality_url {
+            let rest = url.strip_prefix("reality://").unwrap_or(&url);
+            rendezvous = Some(
+                parse_reality_rendezvous_with(rest, reality_sni.as_deref(), reality_public_key)
+                    .map_err(|e| {
+                        io::Error::new(e.kind(), format!("{}: {e}", at(&["rendezvous"])))
+                    })?,
+            );
+        } else if reality_sni.is_some() || reality_public_key.is_some() {
+            let key = if reality_sni.is_some() {
+                at(&["reality_sni"])
+            } else {
+                at(&["reality_public_key"])
+            };
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("{key} needs rendezvous=reality://host:port?sid=<16 hex>"),
+            ));
+        }
+
+        // The single-peer keys and `[peer]` blocks do not mix: with blocks,
+        // the single-peer keys used to be dropped in silence (#567).
+        if !peers.is_empty() {
+            let single = if legacy_peer_public.is_some() {
+                Some(at(&["peer_public"]))
+            } else if legacy_peer_endpoint.is_some() {
+                Some(at(&["peer_endpoint"]))
+            } else {
+                legacy_pq_line.map(|line| format!("line {line}: pq_public_key"))
+            };
+            if let Some(key) = single {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!(
+                        "{key} is a single-peer key, and this file has [peer] blocks: \
+                         move it into its peer's [peer] block (peer_public= is public_key=, \
+                         peer_endpoint= is endpoint=)"
+                    ),
+                ));
+            }
+        }
 
         // If no [peer] blocks, try legacy single-peer format
         if peers.is_empty() {
@@ -2316,16 +2694,75 @@ impl Config {
             }
         }
 
+        // `daita_padding` (#567): bucket padding on its own. The data path
+        // pads only under a preset (`obf_egress`), so padding without one
+        // runs under `Balanced` with none of its cover traffic, jitter or
+        // DAITA machine; `defense_buckets=` without a preset does the same
+        // (it used to be accepted and never applied).
+        let off = yip_obf::TrafficDefensePreset::Off;
+        let padding_asked = daita_padding == Some(true) || raw_defense_buckets.is_some();
+        if daita_padding == Some(false) {
+            if let Some(p) = raw_defense_preset.filter(|&p| p != off) {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!(
+                        "{}=false conflicts with {}={}, which pads every datagram; \
+                         remove one of them",
+                        at(&["daita_padding"]),
+                        at(DEFENSE_PRESET_KEYS),
+                        if p == yip_obf::TrafficDefensePreset::Paranoid {
+                            "paranoid"
+                        } else {
+                            "balanced"
+                        }
+                    ),
+                ));
+            }
+            if raw_defense_buckets.is_some() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!(
+                        "{}=false conflicts with {}; remove one of them",
+                        at(&["daita_padding"]),
+                        at(DEFENSE_BUCKET_KEYS)
+                    ),
+                ));
+            }
+        }
+        if raw_defense_preset == Some(off) && padding_asked {
+            let padding = if daita_padding == Some(true) {
+                format!("{}=true", at(&["daita_padding"]))
+            } else {
+                at(DEFENSE_BUCKET_KEYS)
+            };
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!(
+                    "{}=off conflicts with {padding}; remove one of them",
+                    at(DEFENSE_PRESET_KEYS)
+                ),
+            ));
+        }
+        let padding_only = padding_asked && raw_defense_preset.is_none();
+
         // Traffic defense (DAITA) preset expansion and granular overrides
-        let defense_enabled = raw_defense_preset
-            .is_some_and(|p| p != yip_obf::TrafficDefensePreset::Off)
+        let defense_enabled = padding_only
+            || raw_defense_preset.is_some_and(|p| p != yip_obf::TrafficDefensePreset::Off)
             || raw_defense_buckets.is_some()
             || raw_defense_cover_interval_ms.is_some()
             || raw_defense_cover_burst_max.is_some()
             || raw_defense_jitter_max_ms.is_some();
 
         let preset = raw_defense_preset.unwrap_or(yip_obf::TrafficDefensePreset::Off);
-        let buckets = raw_defense_buckets.unwrap_or_else(|| preset.default_buckets().to_vec());
+        let buckets = raw_defense_buckets.unwrap_or_else(|| {
+            if padding_only {
+                yip_obf::TrafficDefensePreset::Balanced
+                    .default_buckets()
+                    .to_vec()
+            } else {
+                preset.default_buckets().to_vec()
+            }
+        });
         let cover_interval_ms = raw_defense_cover_interval_ms
             .or(cover_traffic_ms)
             .or_else(|| preset.default_cover_interval_ms());
@@ -2341,7 +2778,11 @@ impl Config {
         };
 
         let traffic_defense = TrafficDefenseConfig {
-            preset,
+            preset: if padding_only {
+                yip_obf::TrafficDefensePreset::Balanced
+            } else {
+                preset
+            },
             buckets,
             cover_interval_ms,
             cover_burst_max,
@@ -2350,16 +2791,32 @@ impl Config {
         };
 
         if defense_enabled {
+            // Name the key in the file that turned the defense on.
+            let enabled_by = if raw_defense_preset.is_some() {
+                at(DEFENSE_PRESET_KEYS)
+            } else if daita_padding == Some(true) {
+                format!("{}=true", at(&["daita_padding"]))
+            } else {
+                at(DEFENSE_TUNING_KEYS)
+            };
             if transport == TransportMode::Quic || transport == TransportMode::Tls {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidData,
-                    "traffic_defense is mutually exclusive with transport=quic and transport=tls",
+                    format!(
+                        "{enabled_by} (traffic defense) is mutually exclusive with {}={}",
+                        at(&["transport"]),
+                        if transport == TransportMode::Quic {
+                            "quic"
+                        } else {
+                            "tls"
+                        }
+                    ),
                 ));
             }
             if obf_psk.is_none() {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidData,
-                    "traffic_defense requires obf_psk",
+                    format!("{enabled_by} (traffic defense) requires obf_psk"),
                 ));
             }
             if traffic_defense.buckets.is_empty() {
@@ -2521,9 +2978,7 @@ impl Config {
 
         let resolved_shards = shards.unwrap_or_else(|| {
             if peers.len() > 1 || cert.is_some() {
-                std::thread::available_parallelism()
-                    .map(|p| p.get().min(8))
-                    .unwrap_or(1)
+                available_cpus().min(8)
             } else {
                 1
             }
@@ -2576,6 +3031,8 @@ impl Config {
             shards: resolved_shards,
             shard_cpu_offset,
             crypto_workers: resolved_crypto_workers,
+            shards_set: shards,
+            crypto_workers_set: crypto_workers,
             pipeline,
             pipeline_workers: pipeline_workers.unwrap_or_else(auto_pipeline_workers),
             control_socket,
@@ -2610,6 +3067,8 @@ impl Config {
             control_accept_v4,
             control_accept_v6,
             control_accept_split_dns,
+            cli_overrides: CliOverrides::default(),
+            control_socket_optional: false,
         };
         config.check_dns_mode()?;
         Ok(config)
@@ -2743,7 +3202,7 @@ mod tests {
 
     #[test]
     fn parse_config_from_kv() {
-        let text = "device=yip0\nlisten=0.0.0.0:443\npeer_endpoint=10.0.0.2:443\ninitiate=true\n\
+        let text = "device=yip0\nlisten=0.0.0.0:443\npeer_endpoint=10.0.0.2:443\n\
                     local_private=00000000000000000000000000000000000000000000000000000000000000ff\n\
                     local_public=00000000000000000000000000000000000000000000000000000000000000aa\n\
                     peer_public=00000000000000000000000000000000000000000000000000000000000000bb\n";
@@ -2947,7 +3406,6 @@ device=yip1
 
 listen=127.0.0.1:443
 peer_endpoint=127.0.0.1:51821
-initiate=false
 local_private=0000000000000000000000000000000000000000000000000000000000000001
 local_public=0000000000000000000000000000000000000000000000000000000000000002
 peer_public=0000000000000000000000000000000000000000000000000000000000000003
@@ -2963,7 +3421,6 @@ peer_public=0000000000000000000000000000000000000000000000000000000000000003
         let text = "\
 device=yip0
 peer_endpoint=10.0.0.2:443
-initiate=true
 local_private=0000000000000000000000000000000000000000000000000000000000000001
 local_public=0000000000000000000000000000000000000000000000000000000000000002
 peer_public=0000000000000000000000000000000000000000000000000000000000000003
@@ -2979,7 +3436,6 @@ peer_public=0000000000000000000000000000000000000000000000000000000000000003
 device=yip0
 listen=0.0.0.0:443
 peer_endpoint=10.0.0.2:443
-initiate=true
 local_private=zzzz0000000000000000000000000000000000000000000000000000000000ff
 local_public=00000000000000000000000000000000000000000000000000000000000000aa
 peer_public=00000000000000000000000000000000000000000000000000000000000000bb
@@ -2994,7 +3450,6 @@ peer_public=00000000000000000000000000000000000000000000000000000000000000bb
 device=yip0
 listen=0.0.0.0:443
 peer_endpoint=10.0.0.2:443
-initiate=true
 local_private=deadbeef
 local_public=00000000000000000000000000000000000000000000000000000000000000aa
 peer_public=00000000000000000000000000000000000000000000000000000000000000bb
@@ -3010,7 +3465,6 @@ peer_public=00000000000000000000000000000000000000000000000000000000000000bb
 device=yip0
 listen=0.0.0.0:443
 peer_endpoint=10.0.0.2:443
-initiate=true
 local_private=0000000000000000000000000000000000000000000000000000000000000001
 local_public=0000000000000000000000000000000000000000000000000000000000000002
 peer_public=0000000000000000000000000000000000000000000000000000000000000003
@@ -3020,12 +3474,97 @@ THISISMALFORMED
     }
 
     #[test]
+    fn a_malformed_line_is_reported_by_number_only() {
+        // `local_private <hex>` (a missing `=`) must not reach the log (#567).
+        let secret = "4".repeat(64);
+        let err = parse_min_config_err(&format!("local_private {secret}\n"));
+        assert!(err.contains("line 7: malformed config line"), "{err}");
+        assert!(!err.contains(&secret), "{err}");
+    }
+
+    #[test]
+    fn xdp_takes_a_boolean_or_fails() {
+        // `xdp=ture` used to mean false.
+        assert!(parse_min_config("xdp=on\n").xdp);
+        assert!(!parse_min_config("xdp=false\n").xdp);
+        let err = parse_min_config_err("xdp=ture\n");
+        assert!(
+            err.contains("line 7: invalid boolean value for xdp"),
+            "{err}"
+        );
+    }
+
+    /// Two keys, no `peer_public`: the single-peer form's `BASE_CFG` minus it.
+    const PEERLESS: &str = "device=yip0\nlisten=0.0.0.0:443\n\
+        local_private=0000000000000000000000000000000000000000000000000000000000000001\n\
+        local_public=0000000000000000000000000000000000000000000000000000000000000002\n";
+
+    #[test]
+    fn single_peer_keys_beside_peer_blocks_are_refused() {
+        let block = format!("[peer]\npublic_key={}\n", "05".repeat(32));
+        // They used to be dropped in silence.
+        let err = Config::parse(&format!(
+            "{PEERLESS}peer_public={}\n{block}",
+            "03".repeat(32)
+        ))
+        .unwrap_err()
+        .to_string();
+        assert!(
+            err.contains("line 5: peer_public is a single-peer key"),
+            "{err}"
+        );
+        let err = Config::parse(&format!("{PEERLESS}peer_endpoint=10.0.0.2:443\n{block}"))
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("line 5: peer_endpoint is a single-peer key"),
+            "{err}"
+        );
+        let err = Config::parse(&format!("{PEERLESS}pq_public_key=00ff\n{block}"))
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("line 5: pq_public_key is a single-peer key"),
+            "{err}"
+        );
+        // Blocks alone are fine.
+        assert_eq!(
+            Config::parse(&format!("{PEERLESS}{block}"))
+                .unwrap()
+                .peers
+                .len(),
+            1
+        );
+    }
+
+    #[test]
+    fn a_peer_block_without_public_key_is_refused() {
+        let good = format!("[peer]\npublic_key={}\n", "05".repeat(32));
+        for (text, line) in [
+            // Empty, at the end.
+            (format!("{PEERLESS}{good}[peer]\n"), 7),
+            // Only allowed_ips, which used to be dropped with the block.
+            (
+                format!("{PEERLESS}[peer]\nallowed_ips=10.1.0.0/24\n{good}"),
+                5,
+            ),
+            // Empty, followed by another section.
+            (format!("{PEERLESS}{good}[peer]\n[mesh]\n"), 7),
+        ] {
+            let err = Config::parse(&text).unwrap_err().to_string();
+            assert!(
+                err.contains(&format!("line {line}: [peer] block has no public_key")),
+                "{text}: {err}"
+            );
+        }
+    }
+
+    #[test]
     fn parse_config_bad_peer_endpoint_returns_error() {
         let text = "\
 device=yip0
 listen=0.0.0.0:443
 peer_endpoint=not_a_valid_addr
-initiate=true
 local_private=0000000000000000000000000000000000000000000000000000000000000001
 local_public=0000000000000000000000000000000000000000000000000000000000000002
 peer_public=0000000000000000000000000000000000000000000000000000000000000003
@@ -3039,7 +3578,6 @@ peer_public=0000000000000000000000000000000000000000000000000000000000000003
 device=yip0
 listen=not_valid
 peer_endpoint=10.0.0.2:443
-initiate=true
 local_private=0000000000000000000000000000000000000000000000000000000000000001
 local_public=0000000000000000000000000000000000000000000000000000000000000002
 peer_public=0000000000000000000000000000000000000000000000000000000000000003
@@ -3047,20 +3585,337 @@ peer_public=0000000000000000000000000000000000000000000000000000000000000003
         assert!(Config::parse(text).is_err());
     }
 
+    // ── unknown and unsupported keys (#567) ─────────────────────────────
+
     #[test]
-    fn parse_config_unknown_key_is_silently_ignored() {
-        // Unknown keys must not cause an error (forward-compat).
-        let text = "\
-device=yip0
-listen=0.0.0.0:443
-peer_endpoint=10.0.0.2:443
-initiate=false
-local_private=0000000000000000000000000000000000000000000000000000000000000001
-local_public=0000000000000000000000000000000000000000000000000000000000000002
-peer_public=0000000000000000000000000000000000000000000000000000000000000003
-future_key=whatever
-";
-        assert!(Config::parse(text).is_ok());
+    fn unknown_key_is_an_error_naming_the_key_and_line() {
+        // Line 7: BASE_CFG is six lines.
+        let err = parse_min_config_err("future_key=whatever\n");
+        assert!(err.contains("line 7"), "{err}");
+        assert!(err.contains("unknown config key 'future_key'"), "{err}");
+    }
+
+    #[test]
+    fn unknown_key_error_never_echoes_the_value() {
+        // A misspelt key carrying a secret must not put the secret in logs.
+        let secret = "ab".repeat(32);
+        let err = parse_min_config_err(&format!("local_privat={secret}\n"));
+        assert!(err.contains("local_privat"), "{err}");
+        assert!(!err.contains(&secret), "{err}");
+    }
+
+    #[test]
+    fn unknown_key_line_counts_comments_and_blank_lines() {
+        let err = parse_min_config_err("# comment\n\n[node]\ntypo_key=1\n");
+        assert!(err.contains("line 10"), "{err}");
+    }
+
+    #[test]
+    fn initiate_is_refused_as_removed() {
+        let err = parse_min_config_err("initiate=true\n");
+        assert!(err.contains("line 7: initiate is not supported"), "{err}");
+        assert!(err.contains("delete this line"), "{err}");
+    }
+
+    #[test]
+    fn log_level_is_refused_with_the_reason() {
+        let err = parse_min_config_err("log_level=debug\n");
+        assert!(err.contains("log_level is not supported"), "{err}");
+        assert!(err.contains("no setting for them"), "{err}");
+        assert!(err.contains("no log levels"), "{err}");
+    }
+
+    #[test]
+    fn flow_class_is_refused_with_the_reason() {
+        let err = parse_min_config_err("flow_class=bulk\n");
+        assert!(err.contains("flow_class is not supported"), "{err}");
+        assert!(err.contains("classifies each packet"), "{err}");
+        assert!(err.contains("DSCP EF"), "names what covers it: {err}");
+    }
+
+    #[test]
+    fn fec_section_knobs_are_refused_by_name() {
+        for (line, needle) in [
+            ("enabled=false", "cannot be switched off"),
+            ("scheme=cauchy", "one FEC codec"),
+            ("initial_repair_ratio=0.1", "fec_redundancy"),
+            ("max_repair_ratio=0.5", "fec_redundancy"),
+            ("target_loss_fraction=0.01", "fec_redundancy"),
+            ("arq_timeout_ms=30", "not configurable"),
+        ] {
+            let key = line.split('=').next().unwrap();
+            let err = parse_min_config_err(&format!("[fec]\n{line}\n"));
+            assert!(
+                err.contains(&format!("line 8: {key} is not supported")),
+                "{err}"
+            );
+            assert!(err.contains(needle), "{line}: {err}");
+        }
+    }
+
+    #[test]
+    fn fec_generic_names_outside_fec_section_are_unknown_keys() {
+        for line in ["enabled=true", "scheme=cauchy"] {
+            let err = parse_min_config_err(&format!("[transport]\n{line}\n"));
+            assert!(err.contains("unknown config key"), "{line}: {err}");
+        }
+    }
+
+    #[test]
+    fn fec_section_still_takes_the_real_fec_keys() {
+        let c = parse_min_config("[fec]\nfec_preset=hostile\nfec_redundancy=20\n");
+        let fec = c.fec.expect("fec set");
+        assert_eq!(fec.redundancy_pct, 20);
+    }
+
+    // ── overlay_ip (#567) ────────────────────────────────────────────────
+
+    #[test]
+    fn overlay_ip_sets_the_interface_ipv4() {
+        let c = parse_min_config("overlay_ip=10.99.0.5/24\n");
+        assert_eq!(c.node_ipv4, Some(("10.99.0.5".parse().unwrap(), 24)));
+        let bare = parse_min_config("overlay_ip=10.99.0.5\n");
+        assert_eq!(bare.node_ipv4, Some(("10.99.0.5".parse().unwrap(), 32)));
+    }
+
+    #[test]
+    fn overlay_ip_agreeing_with_ipv4_is_accepted_and_a_conflict_is_refused() {
+        let same = parse_min_config("ipv4=10.99.0.5/24\noverlay_ip=10.99.0.5/24\n");
+        assert_eq!(same.node_ipv4, Some(("10.99.0.5".parse().unwrap(), 24)));
+        // Either order is a conflict.
+        for extra in [
+            "ipv4=10.99.0.5/24\noverlay_ip=10.99.0.6/24\n",
+            "overlay_ip=10.99.0.6/24\nipv4=10.99.0.5/24\n",
+            "ipv4=10.99.0.5/24\noverlay_ip=10.99.0.5/16\n",
+        ] {
+            let err = parse_min_config_err(extra);
+            assert!(err.contains("name different addresses"), "{extra}: {err}");
+        }
+        // Both keys, as written, with their lines (#567).
+        let err = parse_min_config_err("ipv4=10.99.0.5/24\noverlay_ip=10.99.0.6/24\n");
+        assert!(
+            err.contains("line 8: overlay_ip=10.99.0.6/24 and line 7: ipv4=10.99.0.5/24"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn overlay_ip_refuses_ipv6_and_garbage() {
+        let err = parse_min_config_err("overlay_ip=fd00::1/64\n");
+        assert!(err.contains("derived from local_public"), "{err}");
+        let err = parse_min_config_err("overlay_ip=not-an-ip\n");
+        assert!(err.contains("line 7: invalid overlay_ip"), "{err}");
+    }
+
+    // ── daita_padding (#567) ─────────────────────────────────────────────
+
+    const OBF: &str = "obf_psk=00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff\n";
+
+    #[test]
+    fn daita_padding_turns_on_bucket_padding_alone() {
+        let c = parse_min_config(&format!("{OBF}daita_padding=true\n"));
+        let td = &c.traffic_defense;
+        // The data path pads only under a preset (`obf_egress`).
+        assert_ne!(td.preset, yip_obf::TrafficDefensePreset::Off);
+        assert_eq!(
+            td.buckets,
+            yip_obf::TrafficDefensePreset::Balanced.default_buckets()
+        );
+        // Padding only: no cover traffic, jitter or DAITA machine.
+        assert_eq!(td.cover_interval_ms, None);
+        assert_eq!(td.jitter_max_ms, 0);
+        assert_eq!(td.daita_profile, yip_obf::DaitaProfile::Off);
+    }
+
+    #[test]
+    fn daita_padding_takes_explicit_buckets() {
+        let c = parse_min_config(&format!(
+            "{OBF}daita_padding=true\ndefense_buckets=512,1024\n"
+        ));
+        assert_eq!(c.traffic_defense.buckets, vec![512, 1024]);
+        assert_ne!(c.traffic_defense.preset, yip_obf::TrafficDefensePreset::Off);
+    }
+
+    #[test]
+    fn defense_buckets_without_a_preset_now_pads() {
+        // Accepted and never applied before #567.
+        let c = parse_min_config(&format!("{OBF}defense_buckets=512,1024\n"));
+        assert_ne!(c.traffic_defense.preset, yip_obf::TrafficDefensePreset::Off);
+        assert_eq!(c.traffic_defense.cover_interval_ms, None);
+    }
+
+    #[test]
+    fn daita_padding_needs_obf_psk_and_raw_udp() {
+        // The same check `traffic_defense` (and #559's `daita set`) uses.
+        // The error names the key the user wrote, and its line (#567).
+        let err = parse_min_config_err("daita_padding=true\n");
+        assert!(
+            err.contains("line 7: daita_padding=true (traffic defense) requires obf_psk"),
+            "{err}"
+        );
+        let err = parse_min_config_err("daita_padding=true\ntransport=quic\n");
+        assert!(
+            err.contains(
+                "line 7: daita_padding=true (traffic defense) is mutually exclusive with \
+                 line 8: transport=quic"
+            ),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn daita_padding_conflicts_are_refused() {
+        for (extra, want) in [
+            (
+                format!("{OBF}daita_padding=false\ntraffic_defense=balanced\n"),
+                "line 8: daita_padding=false conflicts with line 9: traffic_defense=balanced",
+            ),
+            (
+                format!("{OBF}daita_padding=false\ndaita_buckets=512\n"),
+                "line 8: daita_padding=false conflicts with line 9: daita_buckets",
+            ),
+            (
+                format!("{OBF}daita_padding=true\ndaita=off\n"),
+                "line 9: daita=off conflicts with line 8: daita_padding=true",
+            ),
+        ] {
+            let err = parse_min_config_err(&extra);
+            assert!(err.contains(want), "{extra}: {err}");
+        }
+    }
+
+    #[test]
+    fn daita_padding_false_or_with_a_preset_changes_nothing() {
+        let plain = parse_min_config("");
+        let off = parse_min_config("daita_padding=false\n");
+        assert_eq!(off.traffic_defense, plain.traffic_defense);
+        let preset = parse_min_config(&format!("{OBF}traffic_defense=paranoid\n"));
+        let both = parse_min_config(&format!(
+            "{OBF}traffic_defense=paranoid\ndaita_padding=true\n"
+        ));
+        assert_eq!(both.traffic_defense, preset.traffic_defense);
+    }
+
+    #[test]
+    fn daita_padding_rejects_a_non_boolean() {
+        let err = parse_min_config_err(&format!("{OBF}daita_padding=maybe\n"));
+        assert!(
+            err.contains("invalid boolean value for daita_padding"),
+            "{err}"
+        );
+    }
+
+    // ── reality_sni / reality_public_key (#567) ──────────────────────────
+
+    fn reality_cfg(rendezvous: &str, extra: &str) -> io::Result<Config> {
+        Config::parse(&format!("{BASE_CFG}{OBF}rendezvous={rendezvous}\n{extra}"))
+    }
+
+    #[test]
+    fn reality_sugar_keys_complete_the_url() {
+        let pbk = "a".repeat(64);
+        let sugar = reality_cfg(
+            "reality://relay.example.test:8443?sid=0011223344556677",
+            &format!("reality_sni=www.microsoft.com\nreality_public_key={pbk}\n"),
+        )
+        .unwrap();
+        let url = reality_cfg(
+            &format!(
+                "reality://relay.example.test:8443?pbk={pbk}&sid=0011223344556677&sni=www.microsoft.com"
+            ),
+            "",
+        )
+        .unwrap();
+        assert_eq!(sugar.rendezvous, url.rendezvous);
+        assert!(matches!(sugar.rendezvous, Some(Rendezvous::Reality { .. })));
+    }
+
+    #[test]
+    fn reality_sugar_keys_may_come_before_the_url_and_may_repeat_it() {
+        let pbk = "a".repeat(64);
+        let text = format!(
+            "{BASE_CFG}{OBF}reality_sni=www.microsoft.com\nreality_public_key={pbk}\n\
+             rendezvous=reality://relay.example.test:8443?sid=0011223344556677&sni=www.microsoft.com\n"
+        );
+        let c = Config::parse(&text).unwrap();
+        match c.rendezvous.clone() {
+            Some(Rendezvous::Reality { sni, pubkey, .. }) => {
+                assert_eq!(sni, "www.microsoft.com");
+                assert_eq!(pubkey, [0xAA; 32]);
+            }
+            other => panic!("expected Reality, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn reality_sugar_keys_disagreeing_with_the_url_are_refused() {
+        let pbk = "a".repeat(64);
+        let other = "b".repeat(64);
+        let err = reality_cfg(
+            &format!("reality://r.example.test:443?pbk={pbk}&sid=0011223344556677&sni=a.test"),
+            &format!("reality_public_key={other}\n"),
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("reality_public_key differs"), "{err}");
+        let err = reality_cfg(
+            &format!("reality://r.example.test:443?pbk={pbk}&sid=0011223344556677&sni=a.test"),
+            "reality_sni=b.test\n",
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("reality_sni differs"), "{err}");
+    }
+
+    #[test]
+    fn reality_sugar_keys_need_a_reality_rendezvous() {
+        let err = parse_min_config_err("reality_sni=www.microsoft.com\n");
+        assert!(
+            err.contains("line 7: reality_sni needs rendezvous=reality://"),
+            "{err}"
+        );
+        let err = reality_cfg("203.0.113.1:443", "reality_public_key=00\n")
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("reality_public_key"), "{err}");
+        let err = reality_cfg(
+            "203.0.113.1:443",
+            &format!("reality_public_key={}\n", "a".repeat(64)),
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(
+            err.contains(": reality_public_key needs rendezvous=reality://"),
+            "{err}"
+        );
+        // A later plain rendezvous replaces an earlier reality:// one.
+        let pbk = "a".repeat(64);
+        let text = format!(
+            "{BASE_CFG}{OBF}rendezvous=reality://r.example.test:443?pbk={pbk}&sid=0011223344556677&sni=a.test\n\
+             rendezvous=203.0.113.1:443\n"
+        );
+        assert!(matches!(
+            Config::parse(&text).unwrap().rendezvous,
+            Some(Rendezvous::Udp(_))
+        ));
+    }
+
+    #[test]
+    fn reality_sugar_keys_still_need_every_field() {
+        let err = reality_cfg(
+            "reality://r.example.test:443?sid=0011223344556677",
+            "reality_sni=a.test\n",
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(
+            err.contains("missing pbk= (or reality_public_key=)"),
+            "{err}"
+        );
+        let err = parse_min_config_err("reality_public_key=zz\n");
+        assert!(err.contains("line 7: invalid reality_public_key"), "{err}");
+        let err = parse_min_config_err("reality_sni=\n");
+        assert!(err.contains("reality_sni is empty"), "{err}");
     }
 
     #[test]
@@ -3070,7 +3925,6 @@ device=yip0
 device_kind=tun
 listen=0.0.0.0:443
 peer_endpoint=10.0.0.2:443
-initiate=false
 local_private=0000000000000000000000000000000000000000000000000000000000000001
 local_public=0000000000000000000000000000000000000000000000000000000000000002
 peer_public=0000000000000000000000000000000000000000000000000000000000000003
@@ -3086,7 +3940,6 @@ device=yip0
 device_kind=tap
 listen=0.0.0.0:443
 peer_endpoint=10.0.0.2:443
-initiate=false
 local_private=0000000000000000000000000000000000000000000000000000000000000001
 local_public=0000000000000000000000000000000000000000000000000000000000000002
 peer_public=0000000000000000000000000000000000000000000000000000000000000003
@@ -3101,7 +3954,6 @@ peer_public=0000000000000000000000000000000000000000000000000000000000000003
 device=yip0
 listen=0.0.0.0:443
 peer_endpoint=10.0.0.2:443
-initiate=false
 local_private=0000000000000000000000000000000000000000000000000000000000000001
 local_public=0000000000000000000000000000000000000000000000000000000000000002
 peer_public=0000000000000000000000000000000000000000000000000000000000000003
@@ -3117,7 +3969,6 @@ device=yip0
 device_kind=foo
 listen=0.0.0.0:443
 peer_endpoint=10.0.0.2:443
-initiate=false
 local_private=0000000000000000000000000000000000000000000000000000000000000001
 local_public=0000000000000000000000000000000000000000000000000000000000000002
 peer_public=0000000000000000000000000000000000000000000000000000000000000003
@@ -4698,7 +5549,8 @@ local_public=0000000000000000000000000000000000000000000000000000000000000002
                     traffic_defense=balanced\n";
         let err = Config::parse(text).unwrap_err();
         assert!(
-            err.to_string().contains("traffic_defense requires obf_psk"),
+            err.to_string()
+                .contains("line 7: traffic_defense (traffic defense) requires obf_psk"),
             "unexpected error: {err}"
         );
     }
@@ -4747,7 +5599,8 @@ local_public=0000000000000000000000000000000000000000000000000000000000000002
         let err_quic = Config::parse(quic_text).unwrap_err();
         assert!(
             err_quic.to_string().contains(
-                "traffic_defense is mutually exclusive with transport=quic and transport=tls"
+                "line 8: traffic_defense (traffic defense) is mutually exclusive with \
+                 line 7: transport=quic"
             ),
             "unexpected error: {err_quic}"
         );
@@ -4761,7 +5614,8 @@ local_public=0000000000000000000000000000000000000000000000000000000000000002
         let err_tls = Config::parse(tls_text).unwrap_err();
         assert!(
             err_tls.to_string().contains(
-                "traffic_defense is mutually exclusive with transport=quic and transport=tls"
+                "line 8: traffic_defense (traffic defense) is mutually exclusive with \
+                 line 7: transport=tls"
             ),
             "unexpected error: {err_tls}"
         );
@@ -5030,6 +5884,27 @@ local_public=0000000000000000000000000000000000000000000000000000000000000002
 
         let outside_peer = format!("{base}allowed_ips_v6=fdcd:edcb:d76f::/64\n");
         assert!(Config::parse(&outside_peer).is_err());
+    }
+
+    #[test]
+    fn auto_does_not_change_on_a_pinned_thread() {
+        let read = || {
+            let c = Config::parse(&format!("{BASE_CFG}crypto_workers=auto\n")).unwrap();
+            (c.crypto_workers_set, c.pipeline_workers)
+        };
+        let before = read();
+        let pinned = std::thread::spawn(move || {
+            let core = (0..1024)
+                .find(|&c| yip_io::pin_current_thread(c).is_ok())
+                .expect("a CPU to pin to");
+            assert_eq!(
+                std::thread::available_parallelism().unwrap().get(),
+                1,
+                "pinned to {core}"
+            );
+            read()
+        });
+        assert_eq!(pinned.join().unwrap(), before);
     }
 
     #[test]
@@ -5613,24 +6488,31 @@ local_public=0000000000000000000000000000000000000000000000000000000000000002
         assert!(def.mdns_interfaces.is_empty());
         assert_eq!(def.mdns_rate_limit, DEFAULT_MDNS_RATE_LIMIT);
 
-        let full = parse_min_config(
-            "mdns = off\n\
-             mdns_services = _SSH._TCP.local, _http._tcp, _ssh._tcp\n\
-             mdns_services = _ipp._tcp\n\
-             mdns_interfaces = eth0, wlan0, eth0\n\
-             mdns_rate_limit = 50\n",
-        );
-        assert!(!full.mdns_enabled);
-        assert_eq!(
-            full.mdns_services,
-            vec!["_ssh._tcp", "_http._tcp", "_ipp._tcp"]
-        );
-        assert_eq!(full.mdns_interfaces, vec!["eth0", "wlan0"]);
-        assert_eq!(full.mdns_rate_limit, 50);
+        assert!(!parse_min_config("mdns = off\n").mdns_enabled);
 
-        let dbg = format!("{full:?}");
-        assert!(dbg.contains("mdns_enabled: false"));
-        assert!(dbg.contains("mdns_rate_limit: 50"));
+        let keys = "mdns_services = _SSH._TCP.local, _http._tcp, _ssh._tcp\n\
+                    mdns_services = _ipp._tcp\n\
+                    mdns_interfaces = eth0, wlan0, eth0\n\
+                    mdns_rate_limit = 50\n";
+        // Without `mdns=on` they do nothing, so they are refused (#567).
+        let err = parse_min_config_err(&format!("mdns = off\n{keys}"));
+        assert!(err.contains("mdns_services is not supported"), "{err}");
+
+        #[cfg(feature = "unstable-mdns")]
+        {
+            let full = parse_min_config(&format!("mdns = on\n{keys}"));
+            assert!(full.mdns_enabled);
+            assert_eq!(
+                full.mdns_services,
+                vec!["_ssh._tcp", "_http._tcp", "_ipp._tcp"]
+            );
+            assert_eq!(full.mdns_interfaces, vec!["eth0", "wlan0"]);
+            assert_eq!(full.mdns_rate_limit, 50);
+
+            let dbg = format!("{full:?}");
+            assert!(dbg.contains("mdns_enabled: true"));
+            assert!(dbg.contains("mdns_rate_limit: 50"));
+        }
     }
 
     #[test]
@@ -5654,5 +6536,48 @@ local_public=0000000000000000000000000000000000000000000000000000000000000002
         assert!(parse_min_config_err("mdns_rate_limit = 0\n").contains("mdns_rate_limit"));
         assert!(parse_min_config_err("mdns_rate_limit = -5\n").contains("mdns_rate_limit"));
         assert!(parse_min_config_err("mdns_rate_limit = fast\n").contains("mdns_rate_limit"));
+    }
+
+    /// Without `mdns=on` the reflector's own keys do nothing, so they are
+    /// refused with the line, like any key without effect (#567).
+    #[test]
+    fn mdns_detail_keys_without_mdns_on_are_refused() {
+        let base_lines = BASE_CFG.lines().count();
+        for (extra, key) in [
+            ("mdns_services = _ssh._tcp\n", "mdns_services"),
+            ("mdns_interfaces = eth0\n", "mdns_interfaces"),
+            ("mdns_rate_limit = 50\n", "mdns_rate_limit"),
+            ("mdns = off\nmdns_rate_limit = 50\n", "mdns_rate_limit"),
+        ] {
+            let err = parse_min_config_err(extra);
+            let line = base_lines + extra.lines().count();
+            assert!(
+                err.contains(&format!("line {line}: {key} is not supported")),
+                "{extra}: {err}"
+            );
+            assert!(err.contains("not ready yet"), "{err}");
+        }
+        // The first such line is named.
+        let err = parse_min_config_err("mdns_interfaces = eth0\nmdns_services = _ssh._tcp\n");
+        assert!(
+            err.contains(&format!("line {}: mdns_interfaces", base_lines + 1)),
+            "{err}"
+        );
+        // With mdns=on, before or after them, they are read.
+        #[cfg(feature = "unstable-mdns")]
+        {
+            let on = parse_min_config("mdns_rate_limit = 50\nmdns = on\n");
+            assert_eq!(on.mdns_rate_limit, 50);
+        }
+    }
+
+    #[test]
+    fn dns_allow_cidrs_errors_name_the_key_and_line() {
+        let err = parse_min_config_err("dns_allow_cidrs = 192.0.2.0/33\n");
+        let line = BASE_CFG.lines().count() + 1;
+        assert!(
+            err.contains(&format!("line {line}: invalid dns_allow_cidrs")),
+            "{err}"
+        );
     }
 }
