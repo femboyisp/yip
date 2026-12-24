@@ -1,0 +1,2950 @@
+//! NAT classification and symmetric-NAT port prediction in the peer manager
+//! (#568). The classifier itself is [`crate::nat::NatProber`]; this drives
+//! it against the primary UDP relay, publishes what it found, and acts on
+//! what peers publish.
+//!
+//! - **Behind a symmetric NAT** (any endpoint-dependent mapping) a mesh
+//!   member signs the public addresses its probe run's new mappings got as
+//!   [`yip_rendezvous::NatObservations`], a signed object of its own (never
+//!   part of a record), and sends it to its UDP relays with every
+//!   registration (an empty list withdraws it). It then looks its punching
+//!   peers up again.
+//! - **The relay**, on a lookup between two members of one network, sends
+//!   the looker the target's observations and the target the looker's,
+//!   each with the address it sees the other at. The receiver verifies the
+//!   cert against its roots and the signature against the cert, and
+//!   accepts only publishable addresses (any, from a private relay).
+//! - **Behind a cone NAT that filters by port**, a node whose punching peer
+//!   published observations with one port step, on the IP the relay sees
+//!   the peer at, opens its own NAT toward up to [`crate::nat::PREDICT_PORTS`]
+//!   of the peer's predicted ports ([`Prediction::targets_after`]): one
+//!   small junk datagram each, [`crate::nat::PREDICT_INTERVAL_MS`] apart for
+//!   all peers together, once per punch round per peer, only as many as the
+//!   punch window has time for. The symmetric side keeps sending its
+//!   handshake to the cone side's stable address; the datagram that matches
+//!   its mapping lets that handshake in.
+//! - **Looked up while idle** (the relay sends a looker's observations to
+//!   the member it looks up): the node opens its NAT toward the looker
+//!   with one junk datagram, looks it up, and leaves the handshake to it
+//!   for [`ANSWER_WAIT_MS`], answering its Init, before starting its own;
+//!   at most once per peer in [`HOLD_GAP_MS`], and never for a handshake in
+//!   flight, a session or a rekey.
+//! - **Both behind symmetric NATs** no punch toward a mapping gets through:
+//!   unless the peer signed an endpoint of its own, or ours lets anything
+//!   in, the peer goes to the relay at once instead of after the window.
+//!
+//! The prediction datagrams go to one IP address only, the peer's, which
+//! the relay sees it at and the peer signed in its observations; they are
+//! 17 to 48 bytes, at most 16 per round at 20 per second.
+
+use std::collections::{HashMap, VecDeque};
+use std::net::SocketAddr;
+
+use yip_io::poll::EgressDatagram;
+use yip_membership::Record;
+use yip_rendezvous::{encode, Message, NatObservations};
+
+use super::{PeerManager, PeerSessionState};
+use crate::nat::{Filtering, NatProber, Prediction, PREDICT_INTERVAL_MS, PREDICT_PORTS};
+use crate::path::{PathStage, PUNCH_MS};
+
+/// Largest number of prediction datagrams waiting to go.
+const MAX_SPRAY_QUEUE: usize = 4 * PREDICT_PORTS;
+/// Prediction datagrams sent in one tick at most, catching up on a slow
+/// tick.
+const SPRAY_PER_TICK: usize = 4;
+// A full queue drains within one punch window.
+const _: () = assert!((MAX_SPRAY_QUEUE as u64) * PREDICT_INTERVAL_MS < PUNCH_MS);
+/// How long what a peer published is kept.
+const PEER_NAT_TTL_MS: u64 = 60_000;
+/// After a member looks this node up, how long this node leaves the
+/// handshake to it: its Init (sent at once and retried after a second)
+/// reaches an idle node through the hole the junk datagram opened, and is
+/// answered. Only then does this node start its own.
+pub(super) const ANSWER_WAIT_MS: u64 = 1_500;
+/// At most one hold per peer in this time, whatever the relay or the peer
+/// sends: a member (or relay) that looks this node up every second cannot
+/// keep it from starting its own handshake. Covers a punch window and the
+/// hold before it.
+pub(super) const HOLD_GAP_MS: u64 = 2 * PUNCH_MS;
+
+/// What we know of a peer's NAT (#568).
+#[derive(Debug, Clone, Default)]
+pub(super) struct PeerNat {
+    /// Where the relay sees the peer (from a lookup answer or its
+    /// observations).
+    pub(super) seen: Option<SocketAddr>,
+    /// The endpoints its verified record signs, when we have one.
+    pub(super) signed: Option<Vec<SocketAddr>>,
+    /// Its verified NAT observations.
+    pub(super) obs: Vec<SocketAddr>,
+    at_ms: u64,
+}
+
+/// A hold of our own handshake toward a peer that looked this node up.
+#[derive(Debug, Clone, Copy)]
+struct Hold {
+    started_ms: u64,
+    logged: bool,
+}
+
+/// The peer manager's NAT state.
+pub(super) struct NatState {
+    pub(super) prober: NatProber,
+    /// `nat_port_prediction`: open our NAT toward a peer's predicted ports.
+    pub(super) prediction: bool,
+    /// The relay's other addresses, which probe answers come from; worker
+    /// shards forward datagrams from them to shard 0 when they are answers.
+    pub(super) probe_addrs: Vec<SocketAddr>,
+    /// Our observations, as sent with every registration.
+    published: Vec<SocketAddr>,
+    /// Prediction datagrams waiting to go, oldest first, with their peer.
+    spray: VecDeque<([u8; 32], SocketAddr)>,
+    next_spray_ms: u64,
+    /// When each peer's last prediction round started.
+    sprayed: HashMap<[u8; 32], u64>,
+    /// Per peer: what it published and where the relay sees it.
+    pub(super) peers: HashMap<[u8; 32], PeerNat>,
+    /// Per peer: the `seq` of its last accepted observations. Kept past
+    /// `PEER_NAT_TTL_MS`, so an older set replayed later is still refused.
+    obs_seq: HashMap<[u8; 32], u64>,
+    /// Per peer that looked this node up: when its handshake was left to it
+    /// (for `ANSWER_WAIT_MS`), and whether the end of that wait was logged.
+    /// Kept `HOLD_GAP_MS`, so there is no new hold before then.
+    holds: HashMap<[u8; 32], Hold>,
+    /// Per peer: when a verified `NatObs` last moved it from the relay
+    /// stage back to a direct attempt. At most once per `HOLD_GAP_MS`.
+    reopened: HashMap<[u8; 32], u64>,
+    /// Per peer: the `NatObs` sequence number of the last reopen. Only a
+    /// newer one reopens again.
+    reopen_seq: HashMap<[u8; 32], u64>,
+    /// Logged once: a peer behind a symmetric NAT like ours.
+    both_symmetric_logged: bool,
+}
+
+impl Default for NatState {
+    fn default() -> Self {
+        Self {
+            prober: NatProber::new(),
+            prediction: true,
+            probe_addrs: Vec::new(),
+            published: Vec::new(),
+            spray: VecDeque::new(),
+            next_spray_ms: 0,
+            sprayed: HashMap::new(),
+            peers: HashMap::new(),
+            obs_seq: HashMap::new(),
+            holds: HashMap::new(),
+            reopened: HashMap::new(),
+            reopen_seq: HashMap::new(),
+            both_symmetric_logged: false,
+        }
+    }
+}
+
+/// Whether a peer's or our own observed address may be published or acted
+/// on: a publishable one, or any from a relay that is itself private.
+pub(super) fn observation_ok(addr: SocketAddr, relay: Option<SocketAddr>) -> bool {
+    addr.port() != 0
+        && (crate::membership::publishable_ip(addr.ip())
+            || relay.is_some_and(|r| !crate::membership::publishable_ip(r.ip())))
+}
+
+impl PeerManager {
+    /// Turn NAT port prediction toward peers on or off
+    /// (`nat_port_prediction`, default on).
+    pub fn set_nat_port_prediction(&mut self, on: bool) {
+        self.nat.prediction = on;
+        if !on {
+            self.nat.spray.clear();
+        }
+    }
+
+    /// Set the relay addresses NAT probe answers come from (worker shards).
+    pub fn set_nat_probe_addrs(&mut self, addrs: Vec<SocketAddr>) {
+        self.nat.probe_addrs = addrs;
+    }
+
+    /// Whether `src` is one of the relay's other addresses (#568).
+    pub(super) fn is_nat_probe_src(&self, src: SocketAddr) -> bool {
+        !self.nat.probe_addrs.is_empty() && self.nat.probe_addrs.contains(&src)
+    }
+
+    /// Whether `dg`, from `src`, is a NAT probe answer from one of the
+    /// relay's other addresses: a worker shard forwards those to shard 0
+    /// and nothing else from them (they may be a peer's too).
+    pub(super) fn is_nat_probe_answer(&self, src: SocketAddr, dg: &[u8]) -> bool {
+        if !self.is_nat_probe_src(src) {
+            return false;
+        }
+        let body = match self.obf_key {
+            Some(key) => match yip_obf::deobfuscate(&key, dg) {
+                Some((yip_obf::RDV_TYPE, body)) => body,
+                _ => return false,
+            },
+            None => dg.to_vec(),
+        };
+        matches!(
+            yip_rendezvous::decode(&body),
+            Some(Message::Reflected { .. })
+        )
+    }
+
+    /// The NAT classification, for `yipctl nat` and `yipctl status`.
+    pub fn nat_status(&self) -> yip_proto::control::NatStatus {
+        let up = !self.relays.is_empty() && self.relays.is_up(0);
+        self.nat
+            .prober
+            .status(self.last_tick_ms, up, self.nat.prediction)
+    }
+
+    /// The path a peer's traffic takes, as `path` in `yipctl peers`.
+    pub(super) fn path_label(p: &super::Peer) -> &'static str {
+        if !matches!(p.state, PeerSessionState::Established(_)) {
+            "pending"
+        } else if p.relay || matches!(p.path_kind, Some(crate::path::PathKind::Relayed)) {
+            "relay"
+        } else if matches!(p.path_kind, Some(crate::path::PathKind::Punched)) {
+            "punched"
+        } else {
+            "direct"
+        }
+    }
+
+    /// Register with relay slot `i` now: in mesh mode (membership
+    /// configured) a fresh signed record at the next `reg_seq`, so the relay
+    /// can verify it instead of trusting an unauthenticated counter (#37
+    /// Task 5), followed by our signed NAT observations at the same `seq`
+    /// (#568; an empty list when there are none, which withdraws them).
+    /// Without membership the legacy `Register`.
+    pub(super) fn register_with(&mut self, i: usize, now_ms: u64) {
+        let wall_ms = super::now_wall_clock_ms();
+        self.reg_seq = self.reg_seq.max(wall_ms).saturating_add(1);
+        let seq = self.reg_seq;
+        let signed: Option<Record> = self.membership.as_ref().map(|m| m.sign_registration(seq));
+        let obs = self
+            .membership
+            .as_ref()
+            .map(|m| m.sign_nat_obs(seq, &self.nat.published));
+        let node = self.local_node_id;
+        if let Some(r) = self.relays.get(i) {
+            if let Some(dg) = r.register(node, signed) {
+                self.tick_egress.push(dg);
+            }
+            if let Some(dg) = obs.and_then(|o| r.nat_obs(o)) {
+                self.tick_egress.push(dg);
+                self.lookups_in_window = self.lookups_in_window.saturating_add(1);
+            }
+        }
+        self.relays.registered(i, now_ms);
+    }
+
+    /// A datagram from one of the relay's other addresses: consumed only
+    /// when it is the answer to one of our probes. Anything else (a peer
+    /// may share that address) goes on to the normal receive path.
+    pub(super) fn on_nat_datagram(&mut self, src: SocketAddr, body: &[u8]) -> bool {
+        match yip_rendezvous::decode(body) {
+            Some(m @ Message::Reflected { .. }) => self.nat.prober.on_reflected(src, &m),
+            _ => false,
+        }
+    }
+
+    /// The addresses the relay must not name as its other ones: our relays'
+    /// and every address a peer is or may be reached at.
+    fn nat_refused_addrs(&self) -> Vec<SocketAddr> {
+        let mut v = self.rdv_server_addrs.clone();
+        v.extend(self.relays.addrs());
+        for p in &self.peers {
+            v.extend(p.endpoint);
+            v.extend(p.path.candidate());
+        }
+        for pn in self.nat.peers.values() {
+            v.extend(pn.seen);
+            v.extend(pn.signed.iter().flatten().copied());
+        }
+        v
+    }
+
+    /// Run the classifier and send what it sends; act on a finished run;
+    /// send due prediction datagrams. Shard 0 only.
+    pub(super) fn tick_nat(&mut self, now_ms: u64) {
+        // Only the shard with the relay clients (shard 0) probes: worker
+        // shards hold the relay addresses only to forward to it.
+        if self.relays.is_empty() || self.shard_id != 0 {
+            return;
+        }
+        let server = if self.relay_only {
+            None
+        } else {
+            self.rdv_server_addrs.first().copied()
+        };
+        if server != self.nat.prober.server() {
+            self.nat.prober.set_server(server, now_ms);
+            // What another relay showed says nothing about this one.
+            self.set_probe_addrs(Vec::new());
+            if !self.nat.published.is_empty() {
+                self.nat.published.clear();
+                for i in 0..self.relays.len() {
+                    self.register_with(i, now_ms);
+                }
+            }
+        }
+        if server.is_some() {
+            let listen = SocketAddr::new(self.listen_ip, self.listen_port);
+            let is_local = move |a: SocketAddr| {
+                a.port() == listen.port()
+                    && (a.ip() == listen.ip()
+                        || (listen.ip().is_unspecified()
+                            && crate::relay_set::interface_ips().contains(&a.ip())))
+            };
+            // The probes share the per-second budget of messages to the
+            // relay with lookups (its per-source limit). This runs before
+            // the peers' lookups each tick, so a probe round (at most three)
+            // goes first in a window with room for it, and waits otherwise.
+            if now_ms.saturating_sub(self.lookup_window_start_ms) >= 1_000 {
+                self.lookup_window_start_ms = now_ms;
+                self.lookups_in_window = 0;
+                self.server_retries_in_window = 0;
+            }
+            let mut out = Vec::new();
+            if self.lookups_in_window + 3 <= super::SERVER_SEND_BUDGET_PER_SEC
+                && self.nat.prober.wants_poll(now_ms)
+            {
+                let refused = self.nat_refused_addrs();
+                let refuse = move |a: SocketAddr| refused.contains(&a);
+                self.nat.prober.poll(now_ms, &is_local, &refuse, &mut out);
+            }
+            self.lookups_in_window += u32::try_from(out.len()).unwrap_or(u32::MAX);
+            for (dst, msg) in out {
+                let mut bytes = Vec::with_capacity(yip_rendezvous::REFLECT_LEN);
+                encode(&msg, &mut bytes);
+                self.tick_egress.push(EgressDatagram {
+                    fate: 0,
+                    dst,
+                    bytes,
+                    df_clear: true,
+                });
+            }
+            let addrs = self.nat.prober.other_addrs();
+            if addrs != self.nat.probe_addrs {
+                self.set_probe_addrs(addrs);
+            }
+            if self.nat.prober.take_finished() {
+                self.on_nat_classified(now_ms);
+            }
+        }
+        self.nat
+            .peers
+            .retain(|_, pn| now_ms.saturating_sub(pn.at_ms) < PEER_NAT_TTL_MS);
+        self.nat
+            .holds
+            .retain(|_, h| now_ms.saturating_sub(h.started_ms) < HOLD_GAP_MS);
+        self.nat
+            .reopened
+            .retain(|_, t| now_ms.saturating_sub(*t) < HOLD_GAP_MS);
+        if self.nat.obs_seq.len() > self.peers.len() {
+            let known: std::collections::HashSet<[u8; 32]> =
+                self.peers.iter().map(|p| p.pubkey).collect();
+            self.nat.obs_seq.retain(|pk, _| known.contains(pk));
+            self.nat.reopen_seq.retain(|pk, _| known.contains(pk));
+        }
+        self.drain_spray(now_ms);
+    }
+
+    /// Set the relay's other addresses here and on the worker shards.
+    fn set_probe_addrs(&mut self, addrs: Vec<SocketAddr>) {
+        if addrs == self.nat.probe_addrs {
+            return;
+        }
+        self.nat.probe_addrs.clone_from(&addrs);
+        if self.num_shards > 1 && self.shard_id == 0 {
+            self.shard_msgs
+                .push(crate::sharding::ShardMsg::NatProbeAddrs(addrs));
+        }
+    }
+
+    fn on_nat_classified(&mut self, now_ms: u64) {
+        let Some(r) = self.nat.prober.result().cloned() else {
+            return;
+        };
+        eprintln!(
+            "yipd: NAT: {} (mapping {}, filtering {}{}){}{}",
+            r.nat_type.as_str(),
+            r.mapping.as_str(),
+            r.filtering.as_str(),
+            if r.provisional { ", provisional" } else { "" },
+            r.mapped
+                .map(|m| format!(", public {m}"))
+                .unwrap_or_default(),
+            match (r.port_delta, r.predictable) {
+                (Some(d), true) => format!(", ports step {d}: predictable"),
+                (Some(d), false) => format!(", ports step {d}: not predictable"),
+                _ => String::new(),
+            }
+        );
+        // Any endpoint-dependent mapping publishes: a peer behind another
+        // symmetric NAT needs to know to use the relay at once, and a
+        // predictable one lets cone peers predict.
+        let relay = self.nat.prober.server();
+        let published: Vec<SocketAddr> = if self.membership.is_some() && r.mapping.is_dependent() {
+            r.observations
+                .iter()
+                .copied()
+                .filter(|a| observation_ok(*a, relay))
+                .take(yip_rendezvous::MAX_NAT_OBS)
+                .collect()
+        } else {
+            Vec::new()
+        };
+        if published == self.nat.published {
+            return;
+        }
+        self.nat.published = published;
+        // Peers must see the new observations before their punch window
+        // closes: register again now (the observations follow), then look
+        // the punching peers up, so the relay sends them ours.
+        for i in 0..self.relays.len() {
+            self.register_with(i, now_ms);
+        }
+        if self.nat.published.is_empty() {
+            return;
+        }
+        for idx in 0..self.peers.len() {
+            if matches!(self.peers[idx].state, PeerSessionState::Established(_))
+                || self.peers[idx].path.stage() != PathStage::Punching
+            {
+                continue;
+            }
+            // Only a predictable mapping is worth more of the window.
+            if r.predictable {
+                self.peers[idx].path.extend_punch(now_ms);
+            }
+            self.peers[idx].last_lookup_ms = None;
+            if let Some(dgs) = self.maybe_lookup(idx, now_ms) {
+                self.tick_egress.extend(dgs);
+            }
+        }
+    }
+
+    /// Whether a handshake an Init from a new mapping moved (see
+    /// `handle_handshake_init`) is in flight to peer `idx`: the relay's
+    /// candidates do not move it back meanwhile.
+    pub(super) fn nat_retarget_active(&self, idx: usize) -> bool {
+        let p = &self.peers[idx];
+        match (&p.state, p.retarget_to) {
+            (PeerSessionState::Handshaking(h), Some((to, started))) => {
+                h.target == to && h.started_ms == started
+            }
+            _ => false,
+        }
+    }
+
+    /// Relay `relay` sees peer `idx` at `addr` (a lookup answer without a
+    /// record). Kept only if it may be acted on (`observation_ok`).
+    pub(super) fn nat_note_seen(
+        &mut self,
+        idx: usize,
+        relay: SocketAddr,
+        addr: SocketAddr,
+        now_ms: u64,
+    ) {
+        if !observation_ok(addr, Some(relay)) {
+            return;
+        }
+        let pk = self.peers[idx].pubkey;
+        let pn = self.nat.peers.entry(pk).or_default();
+        pn.seen = Some(addr);
+        pn.at_ms = now_ms;
+    }
+
+    /// Whether `src` is where the relay sees peer `idx`, or on an IP address
+    /// it signed: where its Init may move our punch to (#568).
+    pub(super) fn nat_src_plausible(&self, idx: usize, src: SocketAddr) -> bool {
+        let Some(pn) = self.nat.peers.get(&self.peers[idx].pubkey) else {
+            return false;
+        };
+        let ip = src.ip().to_canonical();
+        pn.seen.is_some_and(|s| s.ip().to_canonical() == ip)
+            || pn
+                .signed
+                .iter()
+                .flatten()
+                .any(|e| e.ip().to_canonical() == ip)
+    }
+
+    /// Peer `idx`'s verified registration `record` arrived from relay
+    /// `relay` with its view of the peer, `seen` (#568).
+    pub(super) fn nat_on_peer_record(
+        &mut self,
+        idx: usize,
+        relay: SocketAddr,
+        seen: SocketAddr,
+        record: &Record,
+        now_ms: u64,
+    ) {
+        let pk = self.peers[idx].pubkey;
+        let pn = self.nat.peers.entry(pk).or_default();
+        if observation_ok(seen, Some(relay)) {
+            pn.seen = Some(seen);
+        }
+        pn.signed = Some(record.endpoints.clone());
+        pn.at_ms = now_ms;
+        self.nat_evaluate(idx, now_ms);
+    }
+
+    /// A member's signed NAT observations arrived from relay `relay`, with
+    /// where the relay sees it (#568). Verified here: the cert against our
+    /// roots and for a peer we know, the signature against the cert, and a
+    /// `seq` no older than the last.
+    ///
+    /// The relay sends them to the member a lookup names, so they also say
+    /// that the peer looked this node up and is about to send its Init. An
+    /// idle node with no candidate of its own does not start a handshake
+    /// of its own then (with the smaller key it would keep that one and
+    /// drop the peer's, which may come from elsewhere than the relay saw).
+    /// It opens its NAT toward the peer with one junk datagram, leaves the
+    /// handshake to the peer for `ANSWER_WAIT_MS` so that it answers the
+    /// Init, and looks the peer up to learn its signed endpoints. Returns
+    /// what to send.
+    pub(super) fn nat_on_peer_obs(
+        &mut self,
+        relay: SocketAddr,
+        seen: SocketAddr,
+        obs: &NatObservations,
+        now_ms: u64,
+    ) -> Option<Vec<EgressDatagram>> {
+        let m = self.membership.as_ref()?;
+        let idx = *self.by_node.get(&obs.node())?;
+        let pk = self.peers[idx].pubkey;
+        if obs.cert.member_pubkey != pk
+            || !m.verify_cert(&obs.cert, &pk, super::now_secs())
+            || !obs.sig_ok()
+        {
+            return None;
+        }
+        if self.nat.obs_seq.get(&pk).is_some_and(|s| obs.seq < *s) {
+            return None;
+        }
+        self.nat.obs_seq.insert(pk, obs.seq);
+        let seen = observation_ok(seen, Some(relay)).then_some(seen);
+        let pn = self.nat.peers.entry(pk).or_default();
+        pn.obs = obs
+            .addrs
+            .iter()
+            .copied()
+            .filter(|a| observation_ok(*a, Some(relay)))
+            .collect();
+        if seen.is_some() {
+            pn.seen = seen;
+        }
+        pn.at_ms = now_ms;
+        if matches!(self.peers[idx].state, PeerSessionState::Established(_))
+            || self.nat_retarget_active(idx)
+        {
+            return None;
+        }
+        // The peer is online and looked us up: a peer we gave up on for the
+        // relay (it was not there yet) gets a direct attempt again.
+        self.nat_reopen(idx, obs.seq, now_ms);
+        // Idle with no candidate: not the looker (a lookup answer comes
+        // before the observations and leaves one), so the one looked up.
+        let looked_up = matches!(self.peers[idx].state, PeerSessionState::Idle)
+            && self.peers[idx].path.candidate().is_none()
+            && matches!(
+                self.peers[idx].path.stage(),
+                PathStage::Direct | PathStage::Punching
+            );
+        self.nat_evaluate(idx, now_ms);
+        // Both behind symmetric NATs: the relay, at once, and nothing else.
+        if !looked_up || self.peers[idx].path.stage() == PathStage::Relaying {
+            return None;
+        }
+        // Behind a mapping that depends on the destination, the junk
+        // datagram would open a mapping the looker does not know, and its
+        // Init cannot reach us: no wait, our own handshake goes at once
+        // (toward what the lookup brings).
+        let ours_dependent = self
+            .nat
+            .prober
+            .result()
+            .is_some_and(|r| r.mapping.is_dependent());
+        let held_lately = self
+            .nat
+            .holds
+            .get(&pk)
+            .is_some_and(|h| now_ms.saturating_sub(h.started_ms) < HOLD_GAP_MS);
+        let mut out = Vec::new();
+        if let (Some(seen), false, false) = (seen, ours_dependent, held_lately) {
+            self.nat.holds.insert(
+                pk,
+                Hold {
+                    started_ms: now_ms,
+                    logged: false,
+                },
+            );
+            // The wait does not use up the punch window.
+            self.peers[idx]
+                .path
+                .defer_window(now_ms.saturating_add(ANSWER_WAIT_MS));
+            eprintln!("yipd: NAT: a member looked this node up: opening ours toward it");
+            out.extend(Self::junk_to(seen));
+        }
+        if let Some(dgs) = self.maybe_lookup(idx, now_ms) {
+            out.extend(dgs);
+        }
+        (!out.is_empty()).then_some(out)
+    }
+
+    /// Peer `idx`, with no session, is on the relay stage (it was not
+    /// online when we tried it), and a verified `NatObs` shows it online
+    /// now: start over with a direct attempt. A relayed handshake in flight
+    /// is dropped for it. At most once per `HOLD_GAP_MS` per peer, and only
+    /// for observations newer (`seq`) than those of the last reopen, so
+    /// the same observations sent again cannot keep a node punching.
+    fn nat_reopen(&mut self, idx: usize, seq: u64, now_ms: u64) -> bool {
+        let pk = self.peers[idx].pubkey;
+        let no_session = match &self.peers[idx].state {
+            PeerSessionState::Idle => true,
+            PeerSessionState::Handshaking(h) => h.via_relay,
+            PeerSessionState::Established(_) => false,
+        };
+        if !no_session
+            || self.peers[idx].path.stage() != PathStage::Relaying
+            || self
+                .nat
+                .reopened
+                .get(&pk)
+                .is_some_and(|t| now_ms.saturating_sub(*t) < HOLD_GAP_MS)
+            || self.nat.reopen_seq.get(&pk).is_some_and(|s| seq <= *s)
+        {
+            return false;
+        }
+        self.nat.reopened.insert(pk, now_ms);
+        self.nat.reopen_seq.insert(pk, seq);
+        self.peers[idx].state = PeerSessionState::Idle;
+        self.peers[idx].relay = false;
+        self.peers[idx].path.reset(now_ms);
+        eprintln!("yipd: NAT: a peer on the relay came online: trying a direct path again");
+        true
+    }
+
+    /// Whether our handshake toward idle peer `idx` waits: it looked this
+    /// node up less than `ANSWER_WAIT_MS` ago and its Init is on the way.
+    /// Never for a peer with a handshake in flight or a session (a rekey is
+    /// never held), and at most once per `HOLD_GAP_MS`.
+    pub(super) fn nat_answer_wait(&self, idx: usize, now_ms: u64) -> bool {
+        matches!(self.peers[idx].state, PeerSessionState::Idle)
+            && self
+                .nat
+                .holds
+                .get(&self.peers[idx].pubkey)
+                .is_some_and(|h| now_ms.saturating_sub(h.started_ms) < ANSWER_WAIT_MS)
+    }
+
+    /// Our own handshake toward peer `idx` starts: if a hold for it ended
+    /// without the peer's Init, say so once.
+    pub(super) fn nat_note_own_start(&mut self, idx: usize) {
+        if let Some(h) = self.nat.holds.get_mut(&self.peers[idx].pubkey) {
+            if !h.logged {
+                h.logged = true;
+                eprintln!(
+                    "yipd: NAT: no handshake came from the member that looked this node up: \
+                     starting ours"
+                );
+            }
+        }
+    }
+
+    /// Start a hold for peer `idx` at `now_ms` (tests).
+    #[cfg(test)]
+    pub(super) fn nat_hold_for_test(&mut self, idx: usize, now_ms: u64) {
+        self.nat.holds.insert(
+            self.peers[idx].pubkey,
+            Hold {
+                started_ms: now_ms,
+                logged: false,
+            },
+        );
+    }
+
+    /// A junk datagram to `dst`: `[JUNK_TYPE]` and 16 to 47 random bytes
+    /// (obfuscated like any junk when `obf_psk` is set), which a peer drops.
+    /// Sent to open our NAT toward `dst`.
+    fn junk_to(dst: SocketAddr) -> Option<EgressDatagram> {
+        let mut rnd = [0u8; 48];
+        getrandom::fill(&mut rnd).ok()?;
+        let len = 16 + usize::from(rnd[0] % 32);
+        let mut bytes = Vec::with_capacity(1 + len);
+        bytes.push(yip_obf::JUNK_TYPE);
+        bytes.extend_from_slice(&rnd[1..=len]);
+        Some(EgressDatagram {
+            fate: 0,
+            dst,
+            bytes,
+            df_clear: true,
+        })
+    }
+
+    /// Pick the traversal toward peer `idx` from what it published (#568):
+    /// both ends symmetric, the relay now; the peer symmetric and
+    /// predictable and ours a cone that filters by port, open our NAT toward
+    /// its next ports.
+    fn nat_evaluate(&mut self, idx: usize, now_ms: u64) {
+        let pk = self.peers[idx].pubkey;
+        let Some(pn) = self.nat.peers.get(&pk).cloned() else {
+            return;
+        };
+        // No observations: the peer's mapping is not endpoint-dependent (or
+        // it predates #568).
+        if pn.obs.is_empty()
+            || matches!(self.peers[idx].state, PeerSessionState::Established(_))
+            || self.nat_retarget_active(idx)
+        {
+            return;
+        }
+        let Some(seen) = pn.seen else {
+            return;
+        };
+        let ours = self.nat.prober.result().cloned();
+        if ours.as_ref().is_some_and(|r| r.mapping.is_dependent()) {
+            // Both behind symmetric NATs: no punch toward a mapping gets
+            // through. Unless the peer can be reached some other way: a
+            // public endpoint it signed (a forwarded port), one we were
+            // given, or our NAT letting anything in. Without its
+            // record we do not know, and the usual punch window runs.
+            let Some(signed) = &pn.signed else {
+                return;
+            };
+            // A private endpoint counts only when the relay sees the peer
+            // at our own public address (one LAN behind one NAT).
+            let same_nat = ours
+                .as_ref()
+                .and_then(|r| r.mapped)
+                .is_some_and(|m| m.ip() == seen.ip());
+            let dialable = signed.iter().any(|e| {
+                e.port() != 0
+                    && !e.ip().is_unspecified()
+                    && (crate::membership::publishable_ip(e.ip()) || same_nat)
+            });
+            let reachable = dialable
+                || self.peers[idx].configured_endpoint
+                || ours
+                    .as_ref()
+                    .is_some_and(|r| r.trusted_filtering() == Filtering::EndpointIndependent);
+            if !reachable
+                && self.peers[idx].path.skip_to_relay(now_ms)
+                && !self.nat.both_symmetric_logged
+            {
+                self.nat.both_symmetric_logged = true;
+                eprintln!(
+                    "yipd: NAT: this node and a peer are both behind symmetric NATs: \
+                     using the relay at once"
+                );
+            }
+            return;
+        }
+        if !self.nat.prediction || self.peers[idx].path.stage() != PathStage::Punching {
+            return;
+        }
+        // Our NAT lets in any port of an address we sent to: the peer's
+        // handshake gets through without prediction.
+        if ours.as_ref().is_some_and(|r| {
+            matches!(
+                r.trusted_filtering(),
+                Filtering::EndpointIndependent | Filtering::AddressDependent
+            )
+        }) {
+            return;
+        }
+        let Some(pred) = Prediction::from_observations(&pn.obs, seen.ip()) else {
+            return;
+        };
+        if self
+            .nat
+            .sprayed
+            .get(&pk)
+            .is_some_and(|t| now_ms.saturating_sub(*t) < PUNCH_MS)
+        {
+            return;
+        }
+        let mut targets = pred.targets_after(seen.port(), PREDICT_PORTS);
+        self.peers[idx].path.extend_punch(now_ms);
+        // Only as many as go out before the punch window closes, behind
+        // those already waiting.
+        let room =
+            usize::try_from(self.peers[idx].path.punch_left_ms(now_ms) / PREDICT_INTERVAL_MS)
+                .unwrap_or(usize::MAX)
+                .saturating_sub(self.nat.spray.len())
+                .min(MAX_SPRAY_QUEUE.saturating_sub(self.nat.spray.len()));
+        targets.truncate(room);
+        if targets.is_empty() {
+            return;
+        }
+        self.nat.sprayed.insert(pk, now_ms);
+        self.nat
+            .sprayed
+            .retain(|_, t| now_ms.saturating_sub(*t) < 2 * PUNCH_MS);
+        if self.nat.spray.is_empty() {
+            self.nat.next_spray_ms = now_ms;
+        }
+        let n = targets.len();
+        self.nat.spray.extend(targets.into_iter().map(|t| (pk, t)));
+        eprintln!(
+            "yipd: NAT: peer behind a symmetric NAT (ports step {}): opening ours toward \
+             {n} of its predicted ports",
+            pred.delta
+        );
+    }
+
+    /// Send the prediction datagrams due, junk datagrams (`junk_to`) the
+    /// peer drops if one ever arrives. One every PREDICT_INTERVAL_MS,
+    /// catching up on a slow tick. A peer no longer punching gets no more.
+    fn drain_spray(&mut self, now_ms: u64) {
+        let mut sent = 0;
+        while sent < SPRAY_PER_TICK && now_ms >= self.nat.next_spray_ms {
+            let Some((pk, dst)) = self.nat.spray.pop_front() else {
+                return;
+            };
+            let punching = self.index_of_pubkey(&pk).is_some_and(|i| {
+                !matches!(self.peers[i].state, PeerSessionState::Established(_))
+                    && self.peers[i].path.stage() == PathStage::Punching
+            });
+            if !punching {
+                continue;
+            }
+            self.nat.next_spray_ms = self.nat.next_spray_ms.saturating_add(PREDICT_INTERVAL_MS);
+            let Some(d) = Self::junk_to(dst) else {
+                return;
+            };
+            self.tick_egress.push(d);
+            sent += 1;
+        }
+    }
+
+    /// The prediction datagrams still waiting (tests).
+    #[cfg(test)]
+    pub(super) fn nat_spray_queue(&self) -> Vec<SocketAddr> {
+        self.nat.spray.iter().map(|s| s.1).collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::testutil::*;
+    use super::super::*;
+    use super::{ANSWER_WAIT_MS, HOLD_GAP_MS, PEER_NAT_TTL_MS};
+    use crate::handshake::PacketType;
+    use crate::nat::{PREDICT_INTERVAL_MS, PREDICT_PORTS};
+    use yip_crypto::generate_keypair;
+    use yip_membership::node_id;
+    use yip_rendezvous::{decode, Message, NatObservations, CHANGE_IP, CHANGE_PORT};
+
+    /// The relay's other port and IP, as `--nat-alt-port` and
+    /// `--nat-alt-ip` give them.
+    const ALT_PORT: u16 = 51822;
+    const ALT_IP: [u8; 4] = [203, 0, 113, 2];
+    /// Where the simulated NAT maps this node.
+    const PUBLIC_IP: [u8; 4] = [203, 0, 113, 200];
+
+    fn peer(kp: &yip_crypto::Keypair) -> PeerConfig {
+        PeerConfig {
+            public_key: kp.public,
+            endpoint: None,
+            alias: None,
+            kem: None,
+            pq_public_key: None,
+        }
+    }
+
+    fn udp_of(out: &DispatchOut<'_>) -> Vec<EgressDatagram> {
+        match out {
+            DispatchOut::Udp(e) | DispatchOut::Both(_, e) => e.to_vec(),
+            _ => Vec::new(),
+        }
+    }
+
+    /// Whether `d` is a handshake Init to `dst`. Not a relay message: the
+    /// relay's `Register` tag is the same byte as `HandshakeInit`.
+    fn is_init_to(d: &EgressDatagram, dst: SocketAddr) -> bool {
+        d.dst == dst && d.dst != mock_server() && d.bytes[0] == PacketType::HandshakeInit as u8
+    }
+
+    /// Tick `pm` at `now` (the path machine starts a handshake toward its
+    /// candidate, as for any idle peer) and return its Init to `dst`.
+    fn tick_init_to(pm: &mut PeerManager, now: u64, dst: SocketAddr) -> Option<Vec<u8>> {
+        pm.tick(now)?
+            .iter()
+            .find(|d| is_init_to(d, dst))
+            .map(|d| d.bytes.clone())
+    }
+
+    /// A NAT in front of the node: the public port for each destination,
+    /// and whether it drops answers from where it never sent
+    /// (port-restricted filtering).
+    struct SimNat<'a> {
+        port_for: &'a dyn Fn(SocketAddr) -> u16,
+        port_filtering: bool,
+        sent: Vec<SocketAddr>,
+        /// The relay's other IP address, as its answers report it.
+        other_ip: [u8; 4],
+    }
+
+    impl SimNat<'_> {
+        /// Answer every NAT probe in `out` as a relay with another port and
+        /// IP address would.
+        fn answer(&mut self, pm: &mut PeerManager, out: &[EgressDatagram], now_ms: u64) {
+            for d in out {
+                let Some(Message::Reflect { txid, change }) = decode(&d.bytes) else {
+                    continue;
+                };
+                if !self.sent.contains(&d.dst) {
+                    self.sent.push(d.dst);
+                }
+                let mut from = d.dst;
+                let mut applied = 0;
+                if change & CHANGE_PORT != 0 {
+                    applied |= CHANGE_PORT;
+                    from.set_port(if d.dst.port() == ALT_PORT {
+                        mock_server().port()
+                    } else {
+                        ALT_PORT
+                    });
+                }
+                if change & CHANGE_IP != 0 {
+                    applied |= CHANGE_IP;
+                    from.set_ip(self.other_ip.into());
+                }
+                if self.port_filtering && !self.sent.contains(&from) {
+                    continue;
+                }
+                let reply = Message::Reflected {
+                    txid,
+                    applied,
+                    observed: SocketAddr::from((PUBLIC_IP, (self.port_for)(d.dst))),
+                    other_port: Some(ALT_PORT),
+                    other_ip: Some(self.other_ip.into()),
+                };
+                let _ = pm.on_udp(from, &rdv_bytes(&reply), now_ms);
+            }
+        }
+    }
+
+    /// Tick `pm` until its NAT classification is done, answering its probes.
+    fn classify(
+        pm: &mut PeerManager,
+        port_for: &dyn Fn(SocketAddr) -> u16,
+        port_filtering: bool,
+    ) -> u64 {
+        let mut nat = SimNat {
+            port_for,
+            port_filtering,
+            sent: Vec::new(),
+            other_ip: ALT_IP,
+        };
+        for now in (0..20_000).step_by(50) {
+            let out = pm.tick(now).map(<[_]>::to_vec).unwrap_or_default();
+            nat.answer(pm, &out, now);
+            if pm.nat_status().state == "done" {
+                return now;
+            }
+        }
+        panic!(
+            "the NAT classification never finished: {:?}",
+            pm.nat_status()
+        );
+    }
+
+    /// A sequential symmetric NAT: a new port toward every server address,
+    /// one up each time.
+    fn symmetric(dst: SocketAddr) -> u16 {
+        if dst == mock_server() {
+            20_000
+        } else if dst.ip() == mock_server().ip() {
+            20_001
+        } else if dst.port() == mock_server().port() {
+            20_002
+        } else {
+            20_003
+        }
+    }
+
+    #[test]
+    fn the_node_probes_its_primary_relay_and_reports_what_it_found() {
+        let local = generate_keypair();
+        let (mut pm, _sent) = pm_with_mock_rdv(&local, &[]);
+        // No relay picked yet (the first tick picks the primary one).
+        assert_eq!(pm.nat_status().state, "unavailable");
+        let out = pm.tick(0).map(<[_]>::to_vec).unwrap_or_default();
+        assert_eq!(pm.nat_status().state, "probing");
+        let probes: Vec<_> = out
+            .iter()
+            .filter(|d| matches!(decode(&d.bytes), Some(Message::Reflect { .. })))
+            .collect();
+        assert_eq!(probes.len(), 1, "one base probe first");
+        assert_eq!(probes[0].dst, mock_server());
+        assert_eq!(probes[0].bytes.len(), yip_rendezvous::REFLECT_LEN);
+
+        classify(&mut pm, &|_| 40_000, true);
+        let st = pm.nat_status();
+        assert_eq!(st.server, Some(mock_server()));
+        assert_eq!(st.mapped, Some(SocketAddr::from((PUBLIC_IP, 40_000))));
+        assert_eq!(st.mapping, "endpoint_independent");
+        assert_eq!(st.filtering, "address_and_port_dependent");
+        assert_eq!(st.nat_type, "port_restricted");
+        assert!(!st.provisional);
+        assert!(st
+            .probes
+            .iter()
+            .any(|p| p.test == "change_port" && !p.answered));
+        assert!(st.probes.iter().any(|p| p.test == "control" && p.answered));
+        assert!(st.prediction_enabled);
+    }
+
+    /// The observations are a signed message of their own: the record
+    /// carries only real endpoints (no marker, nothing undialable).
+    #[test]
+    fn a_symmetric_node_sends_its_mappings_as_signed_observations() {
+        let ca = test_ca();
+        let local = generate_keypair();
+        let membership = membership_trusting_ca_via_roots(&ca, local.public);
+        let (mut pm, sent) = pm_with_mock_rdv_and_membership(&local, &[], membership);
+        classify(&mut pm, &symmetric, true);
+        let st = pm.nat_status();
+        assert_eq!(st.nat_type, "symmetric", "{st:?}");
+        assert!(st.predictable);
+        let want: Vec<SocketAddr> = (20_001..=20_003)
+            .map(|p| SocketAddr::from((PUBLIC_IP, p)))
+            .collect();
+        let sent = sent.borrow();
+        let obs = sent
+            .iter()
+            .rev()
+            .find_map(|m| match m {
+                Message::NatObs { seen: None, obs } => Some(obs.clone()),
+                _ => None,
+            })
+            .expect("observations after the classification");
+        assert_eq!(obs.addrs, want);
+        assert!(obs.sig_ok());
+        assert_eq!(obs.cert.member_pubkey, local.public);
+        for m in sent.iter() {
+            if let Message::RegisterSigned { record } = m {
+                assert!(
+                    record
+                        .endpoints
+                        .iter()
+                        .all(|e| !e.ip().is_unspecified() && e.port() != 0 && !want.contains(e)),
+                    "{:?}",
+                    record.endpoints
+                );
+            }
+        }
+    }
+
+    /// A new primary relay: the old relay's observations are withdrawn and
+    /// its other addresses forgotten.
+    #[test]
+    fn a_relay_change_withdraws_the_observations() {
+        let ca = test_ca();
+        let local = generate_keypair();
+        let membership = membership_trusting_ca_via_roots(&ca, local.public);
+        let (mut pm, sent) = pm_with_mock_rdv_and_membership(&local, &[], membership);
+        let now = classify(&mut pm, &symmetric, true);
+        assert!(!pm.nat.probe_addrs.is_empty());
+        pm.set_rdv_server_addrs(vec!["198.51.100.250:51821".parse().unwrap()]);
+        let _ = pm.tick(now + 10);
+        assert!(pm.nat.probe_addrs.is_empty());
+        let last = sent
+            .borrow()
+            .iter()
+            .rev()
+            .find_map(|m| match m {
+                Message::NatObs { seen: None, obs } => Some(obs.addrs.clone()),
+                _ => None,
+            })
+            .unwrap();
+        assert!(last.is_empty(), "withdrawn: {last:?}");
+    }
+
+    /// A PeerInfo for `peer_kp`, seen by the relay at `seen`, with a signed
+    /// record of `endpoints`.
+    fn peer_info(
+        ca: &ed25519_dalek::SigningKey,
+        peer_kp: &yip_crypto::Keypair,
+        seen: SocketAddr,
+        endpoints: Vec<SocketAddr>,
+    ) -> Vec<u8> {
+        rdv_bytes(&Message::PeerInfo {
+            node: node_id(&peer_kp.public),
+            reflexive: seen,
+            record: Some(mk_record(ca, 55, peer_kp.public, endpoints, 1)),
+        })
+    }
+
+    /// `peer_kp`'s signed NAT observations at `seq`.
+    fn peer_obs_msg(
+        ca: &ed25519_dalek::SigningKey,
+        peer_kp: &yip_crypto::Keypair,
+        addrs: &[SocketAddr],
+        seq: u64,
+    ) -> NatObservations {
+        let key = ed25519_dalek::SigningKey::from_bytes(&[55; 32]);
+        let cert = mk_cert(ca, peer_kp.public, key.verifying_key().to_bytes());
+        NatObservations::sign(cert, seq, addrs, &[55; 32])
+    }
+
+    fn obs_bytes(seen: SocketAddr, obs: NatObservations) -> Vec<u8> {
+        rdv_bytes(&Message::NatObs {
+            seen: Some(seen),
+            obs: Box::new(obs),
+        })
+    }
+
+    /// A peer behind a sequential symmetric NAT: the relay saw it at :30000
+    /// (its first flow), its mapping probes got :30002..=:30004, and its
+    /// record signs `listen`.
+    fn symmetric_peer() -> (SocketAddr, SocketAddr, Vec<SocketAddr>) {
+        let listen: SocketAddr = "10.9.0.2:51820".parse().unwrap();
+        let seen: SocketAddr = "198.51.100.40:30000".parse().unwrap();
+        let obs = (30_002..=30_004)
+            .map(|p| SocketAddr::new(seen.ip(), p))
+            .collect();
+        (listen, seen, obs)
+    }
+
+    #[test]
+    fn a_cone_node_opens_its_nat_toward_a_symmetric_peers_next_ports() {
+        let ca = test_ca();
+        let local = generate_keypair();
+        let peer_kp = generate_keypair();
+        let membership = membership_trusting_ca_via_roots(&ca, local.public);
+        let (mut pm, _sent) =
+            pm_with_mock_rdv_and_membership(&local, &[peer(&peer_kp)], membership);
+        let (listen, seen, obs) = symmetric_peer();
+        let _ = pm.on_udp(
+            mock_server(),
+            &peer_info(&ca, &peer_kp, seen, vec![listen]),
+            0,
+        );
+        assert!(pm.nat_spray_queue().is_empty(), "no observations yet");
+        let o = peer_obs_msg(&ca, &peer_kp, &obs, 7);
+        let _ = pm.on_udp(mock_server(), &obs_bytes(seen, o.clone()), 1);
+        assert_eq!(pm.peers[0].path.candidate(), Some(listen));
+        // First the port between the relay's mapping and the probes' (the
+        // peer's flow toward us, opened before its probes), then the next.
+        let want: Vec<SocketAddr> = std::iter::once(30_001)
+            .chain(30_005..30_005 + PREDICT_PORTS as u16 - 1)
+            .map(|p| SocketAddr::new(seen.ip(), p))
+            .collect();
+        assert_eq!(pm.nat_spray_queue(), want);
+
+        // One datagram per PREDICT_INTERVAL_MS on average, in port order,
+        // each a small junk datagram the peer drops.
+        let mut sprayed = Vec::new();
+        let mut now = 2;
+        while now < 2_000 {
+            let out = pm.tick(now).map(<[_]>::to_vec).unwrap_or_default();
+            for d in out
+                .iter()
+                .filter(|d| d.dst.ip() == seen.ip() && d.dst != seen)
+            {
+                assert_eq!(d.bytes[0], yip_obf::JUNK_TYPE);
+                assert!((17..=48).contains(&d.bytes.len()));
+                sprayed.push((now, d.dst));
+            }
+            let count = sprayed.len() as u64;
+            assert!(
+                count <= now / PREDICT_INTERVAL_MS + 1,
+                "too fast: {count} by {now}"
+            );
+            now += 10;
+        }
+        assert_eq!(sprayed.iter().map(|s| s.1).collect::<Vec<_>>(), want);
+
+        // The same observations again within the punch window: nothing more.
+        let _ = pm.on_udp(mock_server(), &obs_bytes(seen, o), now);
+        assert!(pm.nat_spray_queue().is_empty());
+    }
+
+    /// Late in a punch window that was already extended, only the
+    /// datagrams that go out before it closes are queued.
+    #[test]
+    fn the_spray_fits_the_punch_window() {
+        let ca = test_ca();
+        let local = generate_keypair();
+        let peer_kp = generate_keypair();
+        let membership = membership_trusting_ca_via_roots(&ca, local.public);
+        let (mut pm, _) = pm_with_mock_rdv_and_membership(&local, &[peer(&peer_kp)], membership);
+        let (listen, seen, obs) = symmetric_peer();
+        let _ = pm.on_udp(
+            mock_server(),
+            &peer_info(&ca, &peer_kp, seen, vec![listen]),
+            0,
+        );
+        assert!(pm.peers[0].path.extend_punch(0));
+        let t = crate::path::PUNCH_MS - 500;
+        let o = peer_obs_msg(&ca, &peer_kp, &obs, 7);
+        let _ = pm.on_udp(mock_server(), &obs_bytes(seen, o), t);
+        assert_eq!(
+            pm.nat_spray_queue().len() as u64,
+            500 / PREDICT_INTERVAL_MS,
+            "only what drains in the 500 ms left"
+        );
+    }
+
+    #[test]
+    fn no_prediction_without_the_setting_or_on_an_unconfirmed_ip() {
+        let ca = test_ca();
+        let local = generate_keypair();
+        let peer_kp = generate_keypair();
+        let (listen, seen, obs) = symmetric_peer();
+
+        let membership = membership_trusting_ca_via_roots(&ca, local.public);
+        let (mut pm, _) = pm_with_mock_rdv_and_membership(&local, &[peer(&peer_kp)], membership);
+        pm.set_nat_port_prediction(false);
+        let _ = pm.on_udp(
+            mock_server(),
+            &peer_info(&ca, &peer_kp, seen, vec![listen]),
+            0,
+        );
+        let o = peer_obs_msg(&ca, &peer_kp, &obs, 7);
+        let _ = pm.on_udp(mock_server(), &obs_bytes(seen, o), 0);
+        assert!(pm.nat_spray_queue().is_empty());
+        assert!(!pm.nat_status().prediction_enabled);
+
+        // The relay sees the peer on another IP than its observations: no
+        // spray.
+        let membership = membership_trusting_ca_via_roots(&ca, local.public);
+        let (mut pm, _) = pm_with_mock_rdv_and_membership(&local, &[peer(&peer_kp)], membership);
+        let elsewhere: SocketAddr = "198.51.100.41:30000".parse().unwrap();
+        let _ = pm.on_udp(
+            mock_server(),
+            &peer_info(&ca, &peer_kp, elsewhere, vec![listen]),
+            0,
+        );
+        let o = peer_obs_msg(&ca, &peer_kp, &obs, 7);
+        let _ = pm.on_udp(mock_server(), &obs_bytes(elsewhere, o), 0);
+        assert!(pm.nat_spray_queue().is_empty());
+    }
+
+    /// Observations that do not verify, belong to another member, are
+    /// older than the last, or name private addresses are not acted on.
+    #[test]
+    fn unverified_or_stale_observations_are_ignored() {
+        let ca = test_ca();
+        let local = generate_keypair();
+        let peer_kp = generate_keypair();
+        let other_kp = generate_keypair();
+        let (listen, seen, obs) = symmetric_peer();
+        let fresh = || {
+            let membership = membership_trusting_ca_via_roots(&ca, local.public);
+            let (mut pm, _) =
+                pm_with_mock_rdv_and_membership(&local, &[peer(&peer_kp)], membership);
+            let _ = pm.on_udp(
+                mock_server(),
+                &peer_info(&ca, &peer_kp, seen, vec![listen]),
+                0,
+            );
+            pm
+        };
+
+        // A bad signature.
+        let mut pm = fresh();
+        let mut o = peer_obs_msg(&ca, &peer_kp, &obs, 7);
+        o.addrs[0] = SocketAddr::new(seen.ip(), 31_000);
+        let _ = pm.on_udp(mock_server(), &obs_bytes(seen, o), 1);
+        assert!(pm.nat_spray_queue().is_empty(), "bad signature");
+
+        // A cert from a CA we do not trust.
+        let mut pm = fresh();
+        let rogue = ed25519_dalek::SigningKey::from_bytes(&[77; 32]);
+        let o = peer_obs_msg(&rogue, &peer_kp, &obs, 7);
+        let _ = pm.on_udp(mock_server(), &obs_bytes(seen, o), 1);
+        assert!(pm.nat_spray_queue().is_empty(), "untrusted cert");
+
+        // Another member's: not ours to act on (and not a peer).
+        let mut pm = fresh();
+        let o = peer_obs_msg(&ca, &other_kp, &obs, 7);
+        let _ = pm.on_udp(mock_server(), &obs_bytes(seen, o), 1);
+        assert!(pm.nat_spray_queue().is_empty(), "another member");
+
+        // Private addresses from a public relay.
+        let mut pm = fresh();
+        let private: Vec<SocketAddr> = (30_002..=30_004)
+            .map(|p| SocketAddr::from(([10, 1, 2, 3], p)))
+            .collect();
+        let o = peer_obs_msg(&ca, &peer_kp, &private, 7);
+        let _ = pm.on_udp(mock_server(), &obs_bytes(seen, o), 1);
+        assert!(pm.nat_spray_queue().is_empty(), "private addresses");
+
+        // An older seq than the last does not replace it.
+        let mut pm = fresh();
+        let o = peer_obs_msg(&ca, &peer_kp, &[], 9);
+        let _ = pm.on_udp(mock_server(), &obs_bytes(seen, o), 1);
+        let o = peer_obs_msg(&ca, &peer_kp, &obs, 8);
+        let _ = pm.on_udp(mock_server(), &obs_bytes(seen, o), 2);
+        assert!(pm.nat_spray_queue().is_empty(), "older seq");
+    }
+
+    #[test]
+    fn two_symmetric_nats_go_to_the_relay_at_once() {
+        let ca = test_ca();
+        let local = generate_keypair();
+        let peer_kp = generate_keypair();
+        let membership = membership_trusting_ca_via_roots(&ca, local.public);
+        let (mut pm, _) = pm_with_mock_rdv_and_membership(&local, &[peer(&peer_kp)], membership);
+        let now = classify(&mut pm, &symmetric, true);
+        assert_eq!(pm.nat_status().nat_type, "symmetric");
+        let (_, seen, obs) = symmetric_peer();
+
+        // The lookup answer: the peer signs only a LAN address, which is
+        // not ours. A handshake starts toward it, which sets the
+        // peer's endpoint to that punch target: not a way to reach it.
+        let lan: SocketAddr = "10.9.0.2:51820".parse().unwrap();
+        let _ = pm.on_udp(
+            mock_server(),
+            &peer_info(&ca, &peer_kp, seen, vec![lan]),
+            now,
+        );
+        assert!(tick_init_to(&mut pm, now + 1, lan).is_some());
+        assert!(pm.peers[0].endpoint.is_some());
+
+        // Nothing but the relay reaches the peer.
+        let o = peer_obs_msg(&ca, &peer_kp, &obs, 7);
+        let _ = pm.on_udp(mock_server(), &obs_bytes(seen, o), now + 2);
+        assert_eq!(pm.peers[0].path.stage(), PathStage::Relaying);
+        assert!(pm.nat_spray_queue().is_empty());
+    }
+
+    #[test]
+    fn two_symmetric_nats_still_punch_toward_a_signed_endpoint() {
+        let ca = test_ca();
+        let local = generate_keypair();
+        let peer_kp = generate_keypair();
+        let membership = membership_trusting_ca_via_roots(&ca, local.public);
+        let (mut pm, _) = pm_with_mock_rdv_and_membership(&local, &[peer(&peer_kp)], membership);
+        let now = classify(&mut pm, &symmetric, true);
+        let (_, seen, obs) = symmetric_peer();
+        // A forwarded port on its public address.
+        let fwd = SocketAddr::new(seen.ip(), 51_820);
+        let _ = pm.on_udp(
+            mock_server(),
+            &peer_info(&ca, &peer_kp, seen, vec![fwd]),
+            now,
+        );
+        let o = peer_obs_msg(&ca, &peer_kp, &obs, 7);
+        let _ = pm.on_udp(mock_server(), &obs_bytes(seen, o), now + 1);
+        assert_eq!(pm.peers[0].path.stage(), PathStage::Punching);
+        assert_eq!(pm.peers[0].path.candidate(), Some(fwd));
+    }
+
+    /// The relay sends a member's observations to the member it looks up.
+    /// An idle node opens its NAT toward the looker with one junk datagram,
+    /// looks it up, and starts no handshake of its own for
+    /// `ANSWER_WAIT_MS`, so that the looker's Init is answered.
+    #[test]
+    fn a_looked_up_node_opens_its_nat_and_waits_for_the_lookers_init() {
+        let ca = test_ca();
+        let local = generate_keypair();
+        let peer_kp = generate_keypair();
+        let membership = membership_trusting_ca_via_roots(&ca, local.public);
+        let (mut pm, _) = pm_with_mock_rdv_and_membership(&local, &[peer(&peer_kp)], membership);
+        let seen: SocketAddr = "198.51.100.40:41000".parse().unwrap();
+        let o = peer_obs_msg(&ca, &peer_kp, &[], 3);
+        let out = udp_of(&pm.on_udp(mock_server(), &obs_bytes(seen, o.clone()), 0));
+        let junk: Vec<_> = out.iter().filter(|d| d.dst == seen).collect();
+        assert_eq!(junk.len(), 1, "{out:?}");
+        assert_eq!(junk[0].bytes[0], yip_obf::JUNK_TYPE);
+        assert!(
+            rdv_msgs_to(&out, mock_server()).iter().any(
+                |m| matches!(m, Message::Lookup { node } if *node == node_id(&peer_kp.public))
+            ),
+            "it looks the peer up: {out:?}"
+        );
+        assert!(matches!(pm.peers[0].state, PeerSessionState::Idle));
+
+        // Its lookup answer arrives: still no Init within the wait.
+        let _ = pm.on_udp(
+            mock_server(),
+            &peer_info(&ca, &peer_kp, seen, vec![seen]),
+            10,
+        );
+        for now in (20..ANSWER_WAIT_MS).step_by(50) {
+            let out = pm.tick(now).map(<[_]>::to_vec).unwrap_or_default();
+            assert!(
+                !out.iter().any(|d| is_init_to(d, seen)),
+                "an Init of its own at {now}"
+            );
+        }
+        // The same observations again: no second junk datagram.
+        let out = udp_of(&pm.on_udp(mock_server(), &obs_bytes(seen, o), 30));
+        assert!(!out.iter().any(|d| d.dst == seen), "{out:?}");
+        // Unanswered, it starts its own once the wait is over.
+        let out = pm
+            .tick(ANSWER_WAIT_MS + 10)
+            .map(<[_]>::to_vec)
+            .unwrap_or_default();
+        assert!(out.iter().any(|d| is_init_to(d, seen)), "{out:?}");
+    }
+
+    /// Two mesh nodes that trust `ca`, `small` with the smaller key.
+    fn mesh_pair(
+        ca: &ed25519_dalek::SigningKey,
+        peer_ca: &ed25519_dalek::SigningKey,
+    ) -> (
+        PeerManager,
+        PeerManager,
+        yip_crypto::Keypair,
+        yip_crypto::Keypair,
+    ) {
+        let a = generate_keypair();
+        let b = generate_keypair();
+        let (small, large) = if a.public < b.public { (a, b) } else { (b, a) };
+        let (pm_s, _) = pm_with_mock_rdv_and_membership(
+            &small,
+            &[peer(&large)],
+            membership_trusting_ca_via_roots(ca, small.public),
+        );
+        let (pm_l, _) = pm_with_mock_rdv_and_membership(
+            &large,
+            &[peer(&small)],
+            membership_trusting_ca_via_roots(peer_ca, large.public),
+        );
+        (pm_s, pm_l, small, large)
+    }
+
+    /// The looked-up node has the smaller key, and the looker's Init comes
+    /// from another address than the relay saw it at (a second address, or
+    /// a new mapping). The looked-up node answers it: idle, it has no
+    /// handshake of its own to prefer.
+    #[test]
+    fn a_looked_up_node_with_the_smaller_key_answers_an_init_from_elsewhere() {
+        let ca = test_ca();
+        let (mut pm_s, mut pm_l, small, large) = mesh_pair(&ca, &ca);
+        let l_seen: SocketAddr = "198.51.100.50:30000".parse().unwrap();
+        let l_other: SocketAddr = "198.51.100.51:40000".parse().unwrap();
+        let s_addr: SocketAddr = "198.51.100.60:51820".parse().unwrap();
+
+        // L looks S up and starts toward it.
+        let _ = pm_l.on_udp(
+            mock_server(),
+            &rdv_bytes(&Message::PeerInfo {
+                node: node_id(&small.public),
+                reflexive: s_addr,
+                record: None,
+            }),
+            0,
+        );
+        let l_init = tick_init_to(&mut pm_l, 1, s_addr).expect("the looker starts");
+        // The relay gives S the looker's observations.
+        let o = peer_obs_msg(&ca, &large, &[], 3);
+        let _ = pm_s.on_udp(mock_server(), &obs_bytes(l_seen, o), 2);
+        let _ = pm_s.tick(3);
+        let resp = resp_bytes(&pm_s.on_udp(l_other, &l_init, 4));
+        assert_eq!(resp.len(), 1, "the smaller key answers the looker's Init");
+        let _ = pm_l.on_udp(s_addr, &resp[0], 5);
+        let tag_s = established_tag(&pm_s, 0).expect("S established");
+        let tag_l = established_tag(&pm_l, 0).expect("L established");
+        assert_eq!(tag_s, tag_l);
+    }
+
+    /// The looked-up node behind a symmetric NAT gets the observations of a
+    /// looker behind one too. Once its lookup brings the looker's record
+    /// (no endpoint it can reach), it goes to the relay at once, with no
+    /// direct handshake of its own.
+    #[test]
+    fn a_looked_up_symmetric_node_goes_to_the_relay_for_a_symmetric_looker() {
+        let ca = test_ca();
+        let local = generate_keypair();
+        let peer_kp = generate_keypair();
+        let membership = membership_trusting_ca_via_roots(&ca, local.public);
+        let (mut pm, _) = pm_with_mock_rdv_and_membership(&local, &[peer(&peer_kp)], membership);
+        let now = classify(&mut pm, &symmetric, true);
+        let (lan, seen, obs) = symmetric_peer();
+        let o = peer_obs_msg(&ca, &peer_kp, &obs, 7);
+        let _ = pm.on_udp(mock_server(), &obs_bytes(seen, o), now);
+        // It looks the looker up (at once, or within a lookup interval when
+        // it just did), and the answer comes back.
+        let _ = pm.on_udp(
+            mock_server(),
+            &peer_info(&ca, &peer_kp, seen, vec![lan]),
+            now + 1,
+        );
+        assert_eq!(pm.peers[0].path.stage(), PathStage::Relaying);
+        let out = pm.tick(now + 2).map(<[_]>::to_vec).unwrap_or_default();
+        assert!(has_relayed_handshake_init(Some(&out)), "{out:?}");
+        assert!(!out
+            .iter()
+            .any(|d| is_init_to(d, seen) || is_init_to(d, lan)));
+    }
+
+    /// The relay's view of a peer is checked like any observation: a
+    /// private one from a public relay is neither kept nor sent to.
+    #[test]
+    fn a_private_seen_address_from_a_public_relay_is_ignored() {
+        let ca = test_ca();
+        let local = generate_keypair();
+        let peer_kp = generate_keypair();
+        let membership = membership_trusting_ca_via_roots(&ca, local.public);
+        let (mut pm, _) = pm_with_mock_rdv_and_membership(&local, &[peer(&peer_kp)], membership);
+        let seen: SocketAddr = "10.1.2.3:41000".parse().unwrap();
+        let o = peer_obs_msg(&ca, &peer_kp, &[], 3);
+        let out = udp_of(&pm.on_udp(mock_server(), &obs_bytes(seen, o), 0));
+        assert!(!out.iter().any(|d| d.dst == seen), "{out:?}");
+        assert_eq!(pm.nat.peers[&peer_kp.public].seen, None);
+    }
+
+    /// An older seq is refused after what the peer published expired.
+    #[test]
+    fn an_older_seq_is_refused_after_the_observations_expire() {
+        let ca = test_ca();
+        let local = generate_keypair();
+        let peer_kp = generate_keypair();
+        let membership = membership_trusting_ca_via_roots(&ca, local.public);
+        let (mut pm, _) = pm_with_mock_rdv_and_membership(&local, &[peer(&peer_kp)], membership);
+        let (_, seen, obs) = symmetric_peer();
+        let o = peer_obs_msg(&ca, &peer_kp, &obs, 9);
+        let _ = pm.on_udp(mock_server(), &obs_bytes(seen, o), 0);
+        let later = PEER_NAT_TTL_MS + 1_000;
+        let _ = pm.tick(later);
+        assert!(!pm.nat.peers.contains_key(&peer_kp.public), "expired");
+        let o = peer_obs_msg(&ca, &peer_kp, &obs, 8);
+        let _ = pm.on_udp(mock_server(), &obs_bytes(seen, o), later + 1);
+        assert!(
+            !pm.nat.peers.contains_key(&peer_kp.public),
+            "an older seq is not taken"
+        );
+        let o = peer_obs_msg(&ca, &peer_kp, &obs, 10);
+        let _ = pm.on_udp(mock_server(), &obs_bytes(seen, o), later + 2);
+        assert!(pm.nat.peers.contains_key(&peer_kp.public));
+    }
+
+    #[test]
+    fn the_path_is_called_relay_never_derp() {
+        let (pm, _, _, _) = established_relay_pm(u64::MAX);
+        let routes = pm.routes();
+        assert!(!routes.is_empty());
+        for r in &routes {
+            assert_eq!(r.next_hop, "relay");
+            assert!(!r.direct);
+        }
+        assert_eq!(pm.peer_stats()[0].path.as_deref(), Some("relay"));
+
+        let local = generate_keypair();
+        let peer_kp = generate_keypair();
+        let (pm, _) = pm_with_mock_rdv(&local, &[peer(&peer_kp)]);
+        assert_eq!(pm.peer_stats()[0].path.as_deref(), Some("pending"));
+        let topo = pm.topology("yip0");
+        assert_eq!(topo.relay_peers, 0, "a peer with no session is not relayed");
+    }
+
+    /// A datagram from one of the relay's other addresses that is not the
+    /// answer to a probe is handled as from anyone: naming a peer's address
+    /// as the relay's other one does not cut that peer off. With and
+    /// without `obf_psk`.
+    #[test]
+    fn a_peer_at_a_probe_address_is_not_swallowed() {
+        for psk in [None, Some([6u8; 32])] {
+            let a = generate_keypair();
+            let b = generate_keypair();
+            let (mut pm_a, _) = pm_with_mock_rdv(&a, &[peer(&b)]);
+            let (mut pm_b, _) = pm_with_mock_rdv(&b, &[peer(&a)]);
+            pm_a.set_obf_psk(psk);
+            pm_b.set_obf_psk(psk);
+            let a_addr: SocketAddr = "198.51.100.60:51820".parse().unwrap();
+            let b_addr: SocketAddr = "198.51.100.61:51820".parse().unwrap();
+            let mut answer = rdv_bytes(&Message::PeerInfo {
+                node: node_id(&a.public),
+                reflexive: a_addr,
+                record: None,
+            });
+            if let Some(psk) = psk {
+                // From the relay, wrapped like all its traffic.
+                let key = yip_obf::derive_key(&psk);
+                answer = yip_obf::obfuscate(&key, yip_obf::RDV_TYPE, &answer, 0).expect("obf");
+            }
+            let _ = pm_b.on_udp(mock_server(), &answer, 0);
+            // The tick sends it, obfuscated (maybe in fragments, with
+            // decoys, held back a few ms for jitter) when `obf_psk` is set.
+            let sent: Vec<EgressDatagram> = (1..500)
+                .step_by(10)
+                .flat_map(|now| pm_b.tick(now).map(<[_]>::to_vec).unwrap_or_default())
+                .filter(|d| d.dst == a_addr)
+                .collect();
+            assert!(!sent.is_empty(), "b punches (obf {})", psk.is_some());
+            pm_a.set_nat_probe_addrs(vec![b_addr]);
+            // The answer, obfuscated, may be held back for jitter too.
+            let mut out = Vec::new();
+            for d in &sent {
+                out.extend(udp_of(&pm_a.on_udp(b_addr, &d.bytes, 2)));
+            }
+            for now in (3..500).step_by(10) {
+                out.extend(pm_a.tick(now).map(<[_]>::to_vec).unwrap_or_default());
+            }
+            assert!(
+                out.iter().any(|d| d.dst == b_addr),
+                "the Init is answered (obf {})",
+                psk.is_some()
+            );
+        }
+    }
+
+    /// A worker shard forwards from the relay's other addresses only the
+    /// answers to probes, not a peer's data that comes from there too.
+    /// With and without `obf_psk`.
+    #[test]
+    fn workers_forward_only_probe_answers_from_a_probe_address() {
+        for psk in [None, Some([6u8; 32])] {
+            let local = generate_keypair();
+            let (mut pm, _) = pm_with_mock_rdv(&local, &[]);
+            pm.set_obf_psk(psk);
+            let at: SocketAddr = "198.51.100.61:51820".parse().unwrap();
+            pm.set_nat_probe_addrs(vec![at]);
+            let mut answer = rdv_bytes(&Message::Reflected {
+                txid: [1; 8],
+                applied: 0,
+                observed: SocketAddr::from((PUBLIC_IP, 1)),
+                other_port: None,
+                other_ip: None,
+            });
+            let mut data = vec![PacketType::Data as u8];
+            data.extend_from_slice(&[0u8; 40]);
+            if let Some(psk) = psk {
+                // Wrapped as relay traffic, like any rendezvous message; a
+                // wrapped message that is not a probe answer is not one.
+                let key = yip_obf::derive_key(&psk);
+                answer = yip_obf::obfuscate(&key, yip_obf::RDV_TYPE, &answer, 0).expect("obf");
+                let other = rdv_bytes(&Message::NotFound { node: [9; 16] });
+                data = yip_obf::obfuscate(&key, yip_obf::RDV_TYPE, &other, 0).expect("obf");
+            }
+            assert!(
+                pm.is_shard0_control_datagram(at, &answer),
+                "obf {}",
+                psk.is_some()
+            );
+            assert!(
+                !pm.is_shard0_control_datagram(at, &data),
+                "obf {}",
+                psk.is_some()
+            );
+        }
+    }
+
+    /// The relay names a peer's endpoint as its other address: no probe
+    /// goes there.
+    #[test]
+    fn a_peer_address_named_as_the_relays_other_one_is_not_probed() {
+        let local = generate_keypair();
+        let peer_kp = generate_keypair();
+        let at = SocketAddr::new(ALT_IP.into(), mock_server().port());
+        let mut cfg = peer(&peer_kp);
+        cfg.endpoint = Some(at);
+        let (mut pm, _) = pm_with_mock_rdv(&local, &[cfg]);
+        let mut nat = SimNat {
+            port_for: &|_| 40_000,
+            port_filtering: true,
+            sent: Vec::new(),
+            other_ip: ALT_IP,
+        };
+        for now in (0..5_000).step_by(50) {
+            let out = pm.tick(now).map(<[_]>::to_vec).unwrap_or_default();
+            assert!(
+                !out.iter().any(|d| d.dst.ip() == at.ip()
+                    && matches!(decode(&d.bytes), Some(Message::Reflect { .. }))),
+                "a probe to the peer's address"
+            );
+            nat.answer(&mut pm, &out, now);
+        }
+        let st = pm.nat_status();
+        assert_eq!(st.state, "done");
+        assert!(st.reason.unwrap().contains("peer or relay"));
+    }
+
+    /// The smaller key, punching toward where the relay saw its peer,
+    /// receives the peer's Init from another address on the same IP (the
+    /// new mapping a symmetric NAT made toward it): it sends its own Init
+    /// there instead, and the two converge on one session. A replay of
+    /// that Init, one from another IP, or a late lookup answer do not move
+    /// the punch again.
+    #[test]
+    fn an_init_from_a_new_mapping_retargets_the_punch() {
+        let a = generate_keypair();
+        let b = generate_keypair();
+        let (small, large) = if a.public < b.public { (a, b) } else { (b, a) };
+        let (mut pm_s, _) = pm_with_mock_rdv(&small, &[peer(&large)]);
+        let (mut pm_l, _) = pm_with_mock_rdv(&large, &[peer(&small)]);
+        let l_seen: SocketAddr = "198.51.100.50:30000".parse().unwrap();
+        let l_new: SocketAddr = "198.51.100.50:30001".parse().unwrap();
+        let s_addr: SocketAddr = "198.51.100.60:51820".parse().unwrap();
+
+        // Each looks the other up and starts toward it.
+        let answer = |node: &[u8; 32], reflexive| {
+            rdv_bytes(&Message::PeerInfo {
+                node: node_id(node),
+                reflexive,
+                record: None,
+            })
+        };
+        let _ = pm_s.on_udp(mock_server(), &answer(&large.public, l_seen), 0);
+        assert!(tick_init_to(&mut pm_s, 0, l_seen).is_some());
+        let _ = pm_l.on_udp(mock_server(), &answer(&small.public, s_addr), 0);
+        let l_init = tick_init_to(&mut pm_l, 0, s_addr).expect("the larger key punches too");
+
+        // Too soon: S's own Init may still be answered where it went.
+        assert!(udp_of(&pm_s.on_udp(l_new, &l_init, 10)).is_empty());
+        // Another IP than the relay sees the peer at: not moved there.
+        let stranger: SocketAddr = "192.0.2.77:30001".parse().unwrap();
+        assert!(udp_of(&pm_s.on_udp(stranger, &l_init, 1_000)).is_empty());
+
+        // L's retry reaches S from L's new mapping, not where S punches.
+        let out = udp_of(&pm_s.on_udp(l_new, &l_init, 1_000));
+        let s_init = out
+            .iter()
+            .find(|d| d.dst == l_new && d.bytes[0] == PacketType::HandshakeInit as u8)
+            .expect("the punch moves to where the peer's Init came from")
+            .bytes
+            .clone();
+
+        // A late lookup answer does not move it back, nor does the next
+        // tick.
+        let _ = pm_s.on_udp(mock_server(), &answer(&large.public, l_seen), 1_005);
+        assert_eq!(pm_s.peers[0].path.candidate(), Some(l_new));
+        let ticked = pm_s.tick(1_006).map(<[_]>::to_vec).unwrap_or_default();
+        assert!(!ticked
+            .iter()
+            .any(|d| d.dst == l_seen && d.bytes[0] == PacketType::HandshakeInit as u8));
+        // The same Init again, from yet another port, a retry later: it is
+        // not newer, so the punch stays.
+        let l_other: SocketAddr = "198.51.100.50:30007".parse().unwrap();
+        assert!(udp_of(&pm_s.on_udp(l_other, &l_init, 2_100)).is_empty());
+
+        let resp = resp_bytes(&pm_l.on_udp(s_addr, &s_init, 2_110));
+        assert_eq!(resp.len(), 1, "the larger key answers the new Init");
+        let _ = pm_s.on_udp(l_new, &resp[0], 2_120);
+        let tag_s = established_tag(&pm_s, 0).expect("S established");
+        let tag_l = established_tag(&pm_l, 0).expect("L established");
+        assert_eq!(tag_s, tag_l);
+    }
+
+    /// The smaller key punches toward the endpoint the larger one signed
+    /// (`l_signed`), and the larger one's Init arrives from a new port on
+    /// that endpoint's IP address, not the one the relay sees it at. Returns
+    /// whether the punch moved there.
+    fn mesh_retarget(peer_ca: &ed25519_dalek::SigningKey) -> bool {
+        let ca = test_ca();
+        let (mut pm_s, mut pm_l, small, large) = mesh_pair(&ca, peer_ca);
+        let l_seen: SocketAddr = "198.51.100.50:30000".parse().unwrap();
+        let l_signed: SocketAddr = "198.51.100.70:51820".parse().unwrap();
+        let l_new: SocketAddr = "198.51.100.70:30001".parse().unwrap();
+        let s_addr: SocketAddr = "198.51.100.60:51820".parse().unwrap();
+        let _ = pm_s.on_udp(
+            mock_server(),
+            &peer_info(&ca, &large, l_seen, vec![l_signed]),
+            0,
+        );
+        assert!(tick_init_to(&mut pm_s, 0, l_signed).is_some());
+        let _ = pm_l.on_udp(
+            mock_server(),
+            &rdv_bytes(&Message::PeerInfo {
+                node: node_id(&small.public),
+                reflexive: s_addr,
+                record: None,
+            }),
+            0,
+        );
+        let l_init = tick_init_to(&mut pm_l, 0, s_addr).expect("the larger key punches too");
+        udp_of(&pm_s.on_udp(l_new, &l_init, 1_000))
+            .iter()
+            .any(|d| is_init_to(d, l_new))
+    }
+
+    /// An Init from the IP address of an endpoint the peer signed moves the
+    /// punch, though the relay sees the peer elsewhere.
+    #[test]
+    fn an_init_from_a_signed_address_retargets_the_punch() {
+        assert!(mesh_retarget(&test_ca()));
+    }
+
+    /// The same Init with a certificate our roots do not sign does not.
+    #[test]
+    fn an_init_with_a_bad_certificate_does_not_retarget_the_punch() {
+        let rogue = ed25519_dalek::SigningKey::from_bytes(&[77; 32]);
+        assert!(!mesh_retarget(&rogue));
+    }
+
+    /// A looked-up node is sent the looker's observations every 500 ms for
+    /// 10 s (a relay or member doing it on purpose), and its lookups are
+    /// answered. Its own Init still goes out once the first hold is over,
+    /// through `step` (traffic or the tick). Returns when it went.
+    fn first_own_init(step: &dyn Fn(&mut PeerManager, u64) -> Vec<EgressDatagram>) -> u64 {
+        let ca = test_ca();
+        let local = generate_keypair();
+        let peer_kp = generate_keypair();
+        let membership = membership_trusting_ca_via_roots(&ca, local.public);
+        let (mut pm, _) = pm_with_mock_rdv_and_membership(&local, &[peer(&peer_kp)], membership);
+        let seen: SocketAddr = "198.51.100.40:41000".parse().unwrap();
+        let mut seq = 1;
+        for now in (0..10_000).step_by(50) {
+            if now % 500 == 0 {
+                seq += 1;
+                let o = peer_obs_msg(&ca, &peer_kp, &[], seq);
+                let _ = pm.on_udp(mock_server(), &obs_bytes(seen, o), now);
+            }
+            if now % 1_000 == 50 {
+                let _ = pm.on_udp(
+                    mock_server(),
+                    &peer_info(&ca, &peer_kp, seen, vec![seen]),
+                    now,
+                );
+            }
+            if step(&mut pm, now).iter().any(|d| is_init_to(d, seen)) {
+                return now;
+            }
+        }
+        panic!("no Init of its own in 10 s");
+    }
+
+    #[test]
+    fn repeated_observations_hold_our_handshake_once_with_traffic_waiting() {
+        let at = first_own_init(&|pm, now| {
+            let dst = pm.peers[0].addr;
+            pm.on_tun(&ipv6_pkt_to(dst), now).to_vec()
+        });
+        assert!(
+            (ANSWER_WAIT_MS..=ANSWER_WAIT_MS + 100).contains(&at),
+            "{at}"
+        );
+    }
+
+    #[test]
+    fn repeated_observations_hold_our_handshake_once_through_the_tick() {
+        let at = first_own_init(&|pm, now| pm.tick(now).map(<[_]>::to_vec).unwrap_or_default());
+        assert!(
+            (ANSWER_WAIT_MS..=ANSWER_WAIT_MS + 100).contains(&at),
+            "{at}"
+        );
+    }
+
+    /// Within `HOLD_GAP_MS` of a hold, observations that arrive when the
+    /// node is idle again with no candidate start no new one.
+    #[test]
+    fn a_hold_is_not_renewed_within_the_gap() {
+        let ca = test_ca();
+        let local = generate_keypair();
+        let peer_kp = generate_keypair();
+        let membership = membership_trusting_ca_via_roots(&ca, local.public);
+        let (mut pm, _) = pm_with_mock_rdv_and_membership(&local, &[peer(&peer_kp)], membership);
+        let seen: SocketAddr = "198.51.100.40:41000".parse().unwrap();
+        let o = peer_obs_msg(&ca, &peer_kp, &[], 2);
+        let _ = pm.on_udp(mock_server(), &obs_bytes(seen, o), 0);
+        assert!(pm.nat_answer_wait(0, 1));
+        assert!(!pm.nat_answer_wait(0, ANSWER_WAIT_MS));
+        pm.peers[0].path.reset(2_000);
+        let o = peer_obs_msg(&ca, &peer_kp, &[], 3);
+        let out = udp_of(&pm.on_udp(mock_server(), &obs_bytes(seen, o), 2_000));
+        assert!(!pm.nat_answer_wait(0, 2_001), "renewed");
+        assert!(!out.iter().any(|d| d.dst == seen), "{out:?}");
+        // After the gap, a new lookup holds again.
+        let later = HOLD_GAP_MS + 1;
+        pm.peers[0].path.reset(later);
+        let o = peer_obs_msg(&ca, &peer_kp, &[], 4);
+        let _ = pm.on_udp(mock_server(), &obs_bytes(seen, o), later);
+        assert!(pm.nat_answer_wait(0, later + 1));
+    }
+
+    /// A hold never delays a rekey: the rekey Init goes out at the same
+    /// tick with and without one.
+    #[test]
+    fn a_hold_does_not_delay_a_rekey() {
+        let first_rekey = |hold: bool| {
+            let (mut pm, _, _) = pm_with_established_peer([1u8; 32], [2u8; 32], 100);
+            if hold {
+                pm.nat_hold_for_test(0, 0);
+            }
+            (0..2_000)
+                .step_by(10)
+                .find(|now| has_handshake_init(pm.tick(*now)))
+        };
+        let with = first_rekey(true);
+        assert!(with.is_some(), "no rekey at all");
+        assert_eq!(with, first_rekey(false));
+    }
+
+    /// The payload of every handshake message `out` sends through the relay.
+    fn relayed(out: &[EgressDatagram], ty: PacketType) -> Vec<Vec<u8>> {
+        out.iter()
+            .filter(|d| d.dst == mock_server())
+            .filter_map(|d| match decode(&d.bytes) {
+                Some(Message::RelaySend { payload, .. })
+                    if payload.first() == Some(&(ty as u8)) =>
+                {
+                    Some(payload)
+                }
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// The Init of `pm`'s relayed handshake toward its peer, if one is in
+    /// flight (read from its state: other relayed datagrams can start with
+    /// the Init's type byte).
+    fn relayed_init_in_flight(pm: &PeerManager) -> Option<Vec<u8>> {
+        match &pm.peers[0].state {
+            PeerSessionState::Handshaking(h) if h.via_relay => Some(h.init_pkt.clone()),
+            _ => None,
+        }
+    }
+
+    /// S (the smaller key) has been up for a while: its lookups of L found
+    /// nothing, and it is on the relay stage with a relayed handshake in
+    /// flight. Returns the time and that relayed Init.
+    fn s_on_the_relay(pm_s: &mut PeerManager) -> (u64, Vec<u8>) {
+        let mut now = 0;
+        let mut init = None;
+        while init.is_none() {
+            let _ = pm_s.tick(now);
+            if pm_s.peers[0].path.stage() == PathStage::Relaying {
+                init = relayed_init_in_flight(pm_s);
+            }
+            now += 100;
+            assert!(now < 20_000, "never gave up for the relay");
+        }
+        assert!(matches!(pm_s.peers[0].state, PeerSessionState::Handshaking(ref h) if h.via_relay));
+        (now, init.unwrap())
+    }
+
+    /// A peer that comes online later than this node: this node gave up
+    /// on it for the relay (and keeps a relayed handshake going). The
+    /// peer's lookup brings its observations: this node, the smaller key,
+    /// starts over with a direct attempt, waits for the peer's Init and
+    /// answers it, so the tunnel is direct.
+    #[test]
+    fn a_peer_that_comes_online_later_gets_a_direct_path() {
+        let ca = test_ca();
+        let (mut pm_s, mut pm_l, small, large) = mesh_pair(&ca, &ca);
+        let s_addr: SocketAddr = "198.51.100.60:51820".parse().unwrap();
+        let l_seen: SocketAddr = "198.51.100.50:30000".parse().unwrap();
+        let (now, _) = s_on_the_relay(&mut pm_s);
+
+        // L comes online (its own clock starts at 0) and looks S up: it
+        // starts toward S, and the relay gives S its observations.
+        let _ = pm_l.on_udp(
+            mock_server(),
+            &rdv_bytes(&Message::PeerInfo {
+                node: node_id(&small.public),
+                reflexive: s_addr,
+                record: None,
+            }),
+            0,
+        );
+        let l_init = tick_init_to(&mut pm_l, 1, s_addr).expect("L starts");
+        let o = peer_obs_msg(&ca, &large, &[], 3);
+        let _ = pm_s.on_udp(mock_server(), &obs_bytes(l_seen, o.clone()), now + 1);
+        assert_ne!(pm_s.peers[0].path.stage(), PathStage::Relaying);
+        assert!(matches!(pm_s.peers[0].state, PeerSessionState::Idle));
+        assert!(pm_s.nat_answer_wait(0, now + 2));
+
+        let resp = resp_bytes(&pm_s.on_udp(l_seen, &l_init, now + 3));
+        assert_eq!(resp.len(), 1, "S answers L's direct Init");
+        let _ = pm_l.on_udp(s_addr, &resp[0], 5);
+        assert_eq!(
+            established_tag(&pm_s, 0).expect("S established"),
+            established_tag(&pm_l, 0).expect("L established")
+        );
+        assert!(!pm_s.peers[0].relay, "a direct session");
+    }
+
+    /// Back on the relay stage within `HOLD_GAP_MS`, more observations do
+    /// not start another direct attempt: a relay replaying them cannot
+    /// keep a node punching.
+    #[test]
+    fn observations_reopen_the_punch_window_at_most_once_per_gap() {
+        let ca = test_ca();
+        let local = generate_keypair();
+        let peer_kp = generate_keypair();
+        let membership = membership_trusting_ca_via_roots(&ca, local.public);
+        let (mut pm, _) = pm_with_mock_rdv_and_membership(&local, &[peer(&peer_kp)], membership);
+        let seen: SocketAddr = "198.51.100.40:41000".parse().unwrap();
+        let mut now = 0;
+        let to_relay = |pm: &mut PeerManager, now: &mut u64| {
+            while pm.peers[0].path.stage() != PathStage::Relaying {
+                let _ = pm.tick(*now);
+                *now += 100;
+            }
+        };
+        to_relay(&mut pm, &mut now);
+        let o = peer_obs_msg(&ca, &peer_kp, &[], 3);
+        let reopened = now;
+        let _ = pm.on_udp(mock_server(), &obs_bytes(seen, o), now);
+        assert_ne!(pm.peers[0].path.stage(), PathStage::Relaying, "reopened");
+        to_relay(&mut pm, &mut now);
+        assert!(now - reopened < HOLD_GAP_MS, "{now}");
+        let o = peer_obs_msg(&ca, &peer_kp, &[], 4);
+        let _ = pm.on_udp(mock_server(), &obs_bytes(seen, o), now);
+        assert_eq!(pm.peers[0].path.stage(), PathStage::Relaying, "not again");
+        // After the gap, newer observations may.
+        let later = reopened + HOLD_GAP_MS + 100;
+        let _ = pm.tick(later);
+        let o5 = peer_obs_msg(&ca, &peer_kp, &[], 5);
+        let _ = pm.on_udp(mock_server(), &obs_bytes(seen, o5.clone()), later + 1);
+        assert_ne!(pm.peers[0].path.stage(), PathStage::Relaying);
+        // After another gap, the same observations again do not; newer
+        // ones do.
+        let mut now = later + 2;
+        to_relay(&mut pm, &mut now);
+        let again = (later + 1 + HOLD_GAP_MS + 100).max(now);
+        let _ = pm.tick(again);
+        let _ = pm.on_udp(mock_server(), &obs_bytes(seen, o5), again + 1);
+        assert_eq!(
+            pm.peers[0].path.stage(),
+            PathStage::Relaying,
+            "the same observations"
+        );
+        let o = peer_obs_msg(&ca, &peer_kp, &[], 6);
+        let _ = pm.on_udp(mock_server(), &obs_bytes(seen, o), again + 2);
+        assert_ne!(pm.peers[0].path.stage(), PathStage::Relaying);
+    }
+
+    /// The wait does not use up the punch window: when it ends, the whole
+    /// window is left.
+    #[test]
+    fn the_wait_does_not_use_up_the_punch_window() {
+        let ca = test_ca();
+        let local = generate_keypair();
+        let peer_kp = generate_keypair();
+        let membership = membership_trusting_ca_via_roots(&ca, local.public);
+        let (mut pm, _) = pm_with_mock_rdv_and_membership(&local, &[peer(&peer_kp)], membership);
+        let seen: SocketAddr = "198.51.100.40:41000".parse().unwrap();
+        let _ = pm.tick(0);
+        let o = peer_obs_msg(&ca, &peer_kp, &[], 3);
+        let _ = pm.on_udp(mock_server(), &obs_bytes(seen, o), 100);
+        let _ = pm.on_udp(
+            mock_server(),
+            &peer_info(&ca, &peer_kp, seen, vec![seen]),
+            110,
+        );
+        assert_eq!(pm.peers[0].path.stage(), PathStage::Punching);
+        assert_eq!(
+            pm.peers[0].path.punch_left_ms(100 + ANSWER_WAIT_MS),
+            crate::path::PUNCH_MS
+        );
+    }
+
+    /// Behind a mapping that depends on the destination, a looked-up node
+    /// does not wait (the looker's Init cannot reach it) and sends no junk
+    /// datagram: it looks the looker up and starts its own handshake.
+    #[test]
+    fn a_node_behind_a_dependent_mapping_does_not_wait() {
+        let ca = test_ca();
+        let local = generate_keypair();
+        let peer_kp = generate_keypair();
+        let membership = membership_trusting_ca_via_roots(&ca, local.public);
+        let (mut pm, _) = pm_with_mock_rdv_and_membership(&local, &[peer(&peer_kp)], membership);
+        // A port-preserving NAT toward the relay, a new port elsewhere: a
+        // dependent mapping, not predictable enough to matter here.
+        let now = classify(&mut pm, &symmetric, true);
+        assert!(matches!(pm.peers[0].state, PeerSessionState::Idle));
+        assert!(pm.peers[0].path.candidate().is_none());
+        assert_eq!(pm.peers[0].path.stage(), PathStage::Punching);
+        let seen: SocketAddr = "198.51.100.40:41000".parse().unwrap();
+        // A cone looker (no observations of its own), well after the last
+        // lookup.
+        let now = now + LOOKUP_INTERVAL_MS;
+        let o = peer_obs_msg(&ca, &peer_kp, &[], 3);
+        let out = udp_of(&pm.on_udp(mock_server(), &obs_bytes(seen, o), now));
+        assert!(!pm.nat_answer_wait(0, now + 1));
+        assert!(!out.iter().any(|d| d.dst == seen), "{out:?}");
+        assert!(
+            out.iter()
+                .any(|d| matches!(decode(&d.bytes), Some(Message::Lookup { .. }))),
+            "it looks the looker up: {out:?}"
+        );
+    }
+
+    /// S's relayed Init, sent before L's observations reached it, still
+    /// gets to L, which accepts it: L is on the relay, S no longer has that
+    /// handshake. L answers S's own direct Init (after its wait) and stays
+    /// on the relay until S, done, sends its first frame directly: then
+    /// both are on one direct session.
+    #[test]
+    fn a_crossing_relayed_handshake_ends_on_the_direct_path() {
+        let ca = test_ca();
+        let (mut pm_s, mut pm_l, small, large) = mesh_pair(&ca, &ca);
+        let s_addr: SocketAddr = "198.51.100.60:51820".parse().unwrap();
+        let l_seen: SocketAddr = "198.51.100.50:30000".parse().unwrap();
+        let (now, s_relayed_init) = s_on_the_relay(&mut pm_s);
+
+        // L comes online; S's relayed Init gets there first.
+        let out = udp_of(&pm_l.on_udp(mock_server(), &relay_deliver(&small, s_relayed_init), now));
+        let l_resp = relayed(&out, PacketType::HandshakeResp);
+        assert_eq!(l_resp.len(), 1, "L answers the relayed Init");
+        assert!(pm_l.peers[0].relay);
+        // L's lookup brings S its observations before L's answer.
+        let o = peer_obs_msg(&ca, &large, &[], 3);
+        let _ = pm_s.on_udp(mock_server(), &obs_bytes(l_seen, o), now + 1);
+        assert!(matches!(pm_s.peers[0].state, PeerSessionState::Idle));
+        let _ = pm_s.on_udp(
+            mock_server(),
+            &relay_deliver(&large, l_resp[0].clone()),
+            now + 2,
+        );
+        assert!(
+            established_tag(&pm_s, 0).is_none(),
+            "the dropped handshake does not complete"
+        );
+
+        // S's lookup answer, then its own handshake once the wait is over.
+        let _ = pm_s.on_udp(
+            mock_server(),
+            &peer_info(&ca, &large, l_seen, vec![l_seen]),
+            now + 3,
+        );
+        let mut s_init = None;
+        for t in (now + 4..now + 3_000).step_by(50) {
+            if let Some(i) = tick_init_to(&mut pm_s, t, l_seen) {
+                s_init = Some((t, i));
+                break;
+            }
+        }
+        let (t, s_init) = s_init.expect("S starts its own handshake after the wait");
+        assert!(t >= now + 1 + ANSWER_WAIT_MS, "{t}");
+        let resp = resp_bytes(&pm_l.on_udp(s_addr, &s_init, t + 1));
+        assert_eq!(resp.len(), 1, "L answers on the direct path");
+        assert!(pm_l.peers[0].relay, "L stays on the relay for now");
+        let frames = udp_of(&pm_s.on_udp(l_seen, &resp[0], t + 2));
+        assert!(!frames.is_empty(), "S sends a frame when it is done");
+        let s_tag = established_tag(&pm_s, 0).expect("S established");
+        assert_ne!(established_tag(&pm_l, 0), Some(s_tag));
+        for f in &frames {
+            let _ = pm_l.on_udp(s_addr, &f.bytes, t + 3);
+        }
+        assert_eq!(established_tag(&pm_l, 0), Some(s_tag));
+        assert!(!pm_s.peers[0].relay && !pm_l.peers[0].relay);
+        assert_eq!(pm_l.peers[0].endpoint, Some(s_addr));
+        assert!(
+            pm_l.take_mdns_evicted_peers().is_empty(),
+            "the session was not ended"
+        );
+    }
+
+    /// The relayed handshake completes before L's observations reach S:
+    /// the session runs over the relay, and the observations do not
+    /// interrupt it (a direct retry during a relayed session is not done).
+    #[test]
+    fn observations_do_not_interrupt_a_relayed_session() {
+        let ca = test_ca();
+        let (mut pm_s, mut pm_l, small, large) = mesh_pair(&ca, &ca);
+        let l_seen: SocketAddr = "198.51.100.50:30000".parse().unwrap();
+        let (now, s_relayed_init) = s_on_the_relay(&mut pm_s);
+        let out = udp_of(&pm_l.on_udp(mock_server(), &relay_deliver(&small, s_relayed_init), now));
+        let l_resp = relayed(&out, PacketType::HandshakeResp);
+        let _ = pm_s.on_udp(
+            mock_server(),
+            &relay_deliver(&large, l_resp[0].clone()),
+            now + 1,
+        );
+        let tag = established_tag(&pm_s, 0).expect("S established over the relay");
+        assert_eq!(Some(tag), established_tag(&pm_l, 0));
+        let o = peer_obs_msg(&ca, &large, &[], 3);
+        let _ = pm_s.on_udp(mock_server(), &obs_bytes(l_seen, o), now + 2);
+        let _ = pm_s.tick(now + 3);
+        assert_eq!(established_tag(&pm_s, 0), Some(tag));
+        assert!(pm_s.peers[0].relay);
+    }
+
+    /// A node on a relayed session does not move to the direct path for a
+    /// copy of the Init that built the session, sent to it directly.
+    #[test]
+    fn a_replayed_init_does_not_move_a_relayed_session() {
+        let ca = test_ca();
+        let (mut pm_s, mut pm_l, small, _large) = mesh_pair(&ca, &ca);
+        let (now, s_relayed_init) = s_on_the_relay(&mut pm_s);
+        let _ = pm_l.on_udp(
+            mock_server(),
+            &relay_deliver(&small, s_relayed_init.clone()),
+            now,
+        );
+        let tag = established_tag(&pm_l, 0).expect("L established over the relay");
+        let attacker: SocketAddr = "203.0.113.9:4000".parse().unwrap();
+        let out = resp_bytes(&pm_l.on_udp(attacker, &s_relayed_init, now + 1));
+        assert!(out.is_empty());
+        assert_eq!(established_tag(&pm_l, 0), Some(tag));
+        assert!(pm_l.peers[0].relay);
+    }
+
+    // ── #568: moving a relayed session to the direct path ───────────────
+
+    /// An Init from `from` to `to` stamped `ts`, with a certificate for
+    /// `from` signed by `ca` and valid until `not_after`.
+    fn crafted_init(
+        from: &yip_crypto::Keypair,
+        to: &[u8; 32],
+        ts: [u8; crate::handshake::TAI64N_LEN],
+        ca: &ed25519_dalek::SigningKey,
+        not_after: Option<u64>,
+    ) -> Vec<u8> {
+        use ed25519_dalek::Signer as _;
+        let sign = ed25519_dalek::SigningKey::from_bytes(&[77; 32]);
+        let mut cert = mk_cert(ca, from.public, sign.verifying_key().to_bytes());
+        if let Some(t) = not_after {
+            cert.not_before = 0;
+            cert.not_after = t;
+            cert.ca_sig = ca
+                .sign(&yip_membership::cert::cert_signing_body(&cert))
+                .to_bytes();
+        }
+        let mut cb = Vec::new();
+        cert.encode(&mut cb);
+        let payload = init_payload_with_ts(ts, &cb);
+        crate::handshake::HandshakeState::start_initiator(&from.private, to, &payload)
+            .unwrap()
+            .1
+    }
+
+    /// S and L on one session over the relay (S's relayed Init, L's
+    /// relayed answer). Returns the time.
+    fn relayed_session(
+        pm_s: &mut PeerManager,
+        pm_l: &mut PeerManager,
+        small: &yip_crypto::Keypair,
+        large: &yip_crypto::Keypair,
+    ) -> u64 {
+        let (now, s_relayed_init) = s_on_the_relay(pm_s);
+        let out = udp_of(&pm_l.on_udp(mock_server(), &relay_deliver(small, s_relayed_init), now));
+        let l_resp = relayed(&out, PacketType::HandshakeResp);
+        let _ = pm_s.on_udp(
+            mock_server(),
+            &relay_deliver(large, l_resp[0].clone()),
+            now + 1,
+        );
+        assert!(established_tag(pm_s, 0).is_some());
+        assert_eq!(established_tag(pm_s, 0), established_tag(pm_l, 0));
+        assert!(pm_s.peers[0].relay && pm_l.peers[0].relay);
+        now + 2
+    }
+
+    /// Neither an older Init (with a new ephemeral) nor an Init with a
+    /// certificate from another CA or an expired one is answered on a
+    /// relayed session; a fresh one with a valid certificate is, as a new
+    /// epoch next to the relayed one, which stays.
+    #[test]
+    fn only_a_fresh_init_with_a_valid_certificate_is_answered_on_a_relayed_session() {
+        let ca = test_ca();
+        let other_ca = ed25519_dalek::SigningKey::from_bytes(&[99; 32]);
+        let (mut pm_s, mut pm_l, small, large) = mesh_pair(&ca, &ca);
+        let now = relayed_session(&mut pm_s, &mut pm_l, &small, &large);
+        let tag = established_tag(&pm_l, 0);
+        let s_addr: SocketAddr = "198.51.100.60:51820".parse().unwrap();
+        let ts = crate::handshake::now_tai64n();
+        for (what, init) in [
+            (
+                "older",
+                crafted_init(&small, &large.public, older_ts(ts), &ca, None),
+            ),
+            (
+                "other CA",
+                crafted_init(&small, &large.public, newer_ts(ts), &other_ca, None),
+            ),
+            (
+                "expired",
+                crafted_init(&small, &large.public, newer_ts(ts), &ca, Some(1)),
+            ),
+        ] {
+            let out = resp_bytes(&pm_l.on_udp(s_addr, &init, now));
+            assert!(out.is_empty(), "{what}");
+            assert_eq!(established_tag(&pm_l, 0), tag, "{what}");
+            assert!(pm_l.peers[0].relay, "{what}");
+        }
+        let endpoint = pm_l.peers[0].endpoint;
+        let init = crafted_init(&small, &large.public, newer_ts(ts), &ca, None);
+        let out = resp_bytes(&pm_l.on_udp(s_addr, &init, now + 1));
+        assert_eq!(out.len(), 1);
+        assert_eq!(established_tag(&pm_l, 0), tag);
+        assert_ne!(Some(next_conn_tag(&pm_l)), tag);
+        assert!(pm_l.peers[0].relay);
+        assert_eq!(pm_l.peers[0].endpoint, endpoint);
+    }
+
+    /// Packets of the relayed session still on their way when a direct
+    /// handshake is answered arrive as before.
+    #[test]
+    fn packets_of_the_relayed_session_arrive_while_a_direct_handshake_is_open() {
+        let ca = test_ca();
+        let (mut pm_s, mut pm_l, small, large) = mesh_pair(&ca, &ca);
+        let now = relayed_session(&mut pm_s, &mut pm_l, &small, &large);
+        // S sends over the relayed session.
+        let out = pm_s
+            .on_tun(&ipv6_pkt_to(yip_membership::node_addr(&large.public)), now)
+            .to_vec();
+        let in_flight: Vec<Vec<u8>> = out
+            .iter()
+            .filter_map(|d| match decode(&d.bytes) {
+                Some(Message::RelaySend { payload, .. }) => Some(payload),
+                _ => None,
+            })
+            .collect();
+        assert!(!in_flight.is_empty(), "{out:?}");
+        let s_addr: SocketAddr = "198.51.100.60:51820".parse().unwrap();
+        let ts = newer_ts(crate::handshake::now_tai64n());
+        let init = crafted_init(&small, &large.public, ts, &ca, None);
+        assert_eq!(resp_bytes(&pm_l.on_udp(s_addr, &init, now + 1)).len(), 1);
+        let tag = established_tag(&pm_l, 0);
+        let rx = pm_l.peers[0].rx_packets;
+        for p in in_flight {
+            let _ = pm_l.on_udp(mock_server(), &relay_deliver(&small, p), now + 2);
+        }
+        assert_eq!(established_tag(&pm_l, 0), tag);
+        assert!(pm_l.peers[0].relay);
+        assert!(pm_l.peers[0].rx_packets > rx);
+    }
+
+    /// The direct path carries S's Init to L but not L's answer back. L
+    /// stays on the relay; S keeps retrying (the same handshake, answered
+    /// again), and at the end of its punch window starts a relayed
+    /// handshake, which L takes: both end on one session over the relay,
+    /// within one punch window of the first direct Init.
+    #[test]
+    fn a_direct_path_that_works_one_way_falls_back_to_the_relay() {
+        let ca = test_ca();
+        let (mut pm_s, mut pm_l, small, large) = mesh_pair(&ca, &ca);
+        let s_addr: SocketAddr = "198.51.100.60:51820".parse().unwrap();
+        let l_seen: SocketAddr = "198.51.100.50:30000".parse().unwrap();
+        let (now, s_relayed_init) = s_on_the_relay(&mut pm_s);
+        let _ = pm_l.on_udp(mock_server(), &relay_deliver(&small, s_relayed_init), now);
+        let o = peer_obs_msg(&ca, &large, &[], 3);
+        let _ = pm_s.on_udp(mock_server(), &obs_bytes(l_seen, o), now + 1);
+        let _ = pm_s.on_udp(
+            mock_server(),
+            &peer_info(&ca, &large, l_seen, vec![l_seen]),
+            now + 2,
+        );
+        let mut moved_at = None;
+        let mut t = now + 3;
+        while t < now + 20_000 {
+            let out = pm_s.tick(t).map(<[_]>::to_vec).unwrap_or_default();
+            for d in &out {
+                if is_init_to(d, l_seen) {
+                    // L takes it; its answer is lost.
+                    let _ = pm_l.on_udp(s_addr, &d.bytes, t);
+                    moved_at.get_or_insert(t);
+                }
+            }
+            if let Some(init) = relayed_init_in_flight(&pm_s) {
+                let moved = moved_at.expect("L saw the direct Init first");
+                assert!(pm_l.peers[0].relay, "L stays on the relay");
+                let back = udp_of(&pm_l.on_udp(mock_server(), &relay_deliver(&small, init), t));
+                let resp = relayed(&back, PacketType::HandshakeResp);
+                assert_eq!(resp.len(), 1, "L takes the relayed handshake");
+                let _ = pm_s.on_udp(
+                    mock_server(),
+                    &relay_deliver(&large, resp[0].clone()),
+                    t + 1,
+                );
+                // L took it as a new epoch of its session (#34): S's
+                // traffic over the relay reaches L and makes it current.
+                let s_tag = established_tag(&pm_s, 0).expect("S established");
+                assert_eq!(next_conn_tag(&pm_l), s_tag);
+                let out = pm_s
+                    .on_tun(
+                        &ipv6_pkt_to(yip_membership::node_addr(&large.public)),
+                        t + 2,
+                    )
+                    .to_vec();
+                let rx = pm_l.peers[0].rx_packets;
+                for d in out.iter().filter(|d| d.dst == mock_server()) {
+                    if let Some(Message::RelaySend { payload, .. }) = decode(&d.bytes) {
+                        let _ = pm_l.on_udp(mock_server(), &relay_deliver(&small, payload), t + 3);
+                    }
+                }
+                assert!(pm_l.peers[0].rx_packets > rx, "S's traffic reaches L");
+                assert_eq!(established_tag(&pm_l, 0), Some(s_tag));
+                assert!(pm_s.peers[0].relay && pm_l.peers[0].relay);
+                assert!(
+                    t - moved <= crate::path::PUNCH_MS + 1_000,
+                    "on the relay {} ms after the direct Init",
+                    t - moved
+                );
+                return;
+            }
+            t += 50;
+        }
+        panic!("S never went back to the relay");
+    }
+
+    /// Fresh handshakes alternating between the direct path and the relay
+    /// each give a new `next` epoch; L stays on the relay (nothing used the
+    /// direct one), and none of the earlier handshakes is taken again.
+    #[test]
+    fn repeated_handshakes_on_both_paths_follow_the_latest() {
+        let ca = test_ca();
+        let (mut pm_s, mut pm_l, small, large) = mesh_pair(&ca, &ca);
+        let now = relayed_session(&mut pm_s, &mut pm_l, &small, &large);
+        let tag = established_tag(&pm_l, 0);
+        let s_addr: SocketAddr = "198.51.100.60:51820".parse().unwrap();
+        let mut ts = crate::handshake::now_tai64n();
+        let mut sent = Vec::new();
+        let mut next = None;
+        for round in 0..4u64 {
+            ts = newer_ts(ts);
+            let init = crafted_init(&small, &large.public, ts, &ca, None);
+            let direct = round % 2 == 0;
+            let out = if direct {
+                udp_of(&pm_l.on_udp(s_addr, &init, now + round))
+            } else {
+                udp_of(&pm_l.on_udp(
+                    mock_server(),
+                    &relay_deliver(&small, init.clone()),
+                    now + round,
+                ))
+            };
+            assert!(!out.is_empty(), "round {round}");
+            assert_ne!(Some(next_conn_tag(&pm_l)), next, "round {round}");
+            next = Some(next_conn_tag(&pm_l));
+            assert!(pm_l.peers[0].relay, "round {round}");
+            assert_eq!(established_tag(&pm_l, 0), tag, "round {round}");
+            sent.push((direct, init));
+        }
+        for (direct, init) in sent.into_iter().take(3) {
+            if direct {
+                let _ = pm_l.on_udp(s_addr, &init, now + 10);
+            } else {
+                let _ = pm_l.on_udp(mock_server(), &relay_deliver(&small, init), now + 10);
+            }
+        }
+        assert_eq!(
+            Some(next_conn_tag(&pm_l)),
+            next,
+            "an earlier handshake was taken again"
+        );
+    }
+
+    /// Both ways over the relay: what `from` sends to `to`'s node arrives
+    /// at `to`.
+    fn relay_traffic_arrives(
+        from: &mut PeerManager,
+        to: &mut PeerManager,
+        from_kp: &yip_crypto::Keypair,
+        to_kp: &yip_crypto::Keypair,
+        now: u64,
+    ) -> bool {
+        let out = from
+            .on_tun(&ipv6_pkt_to(yip_membership::node_addr(&to_kp.public)), now)
+            .to_vec();
+        let rx = to.peers[0].rx_packets;
+        for d in &out {
+            assert_eq!(d.dst, mock_server(), "sent past the relay: {d:?}");
+            if let Some(Message::RelaySend { payload, .. }) = decode(&d.bytes) {
+                let _ = to.on_udp(mock_server(), &relay_deliver(from_kp, payload), now);
+            }
+        }
+        to.peers[0].rx_packets > rx
+    }
+
+    /// A fresh direct Init that never completes, from an address that is
+    /// not the peer's, is answered, but changes nothing on the relayed
+    /// session: traffic goes on both ways over the relay, the endpoint
+    /// stays, and a retransmit of it is answered again without a new
+    /// epoch.
+    #[test]
+    fn a_direct_handshake_that_never_completes_leaves_the_relayed_session_working() {
+        let ca = test_ca();
+        let (mut pm_s, mut pm_l, small, large) = mesh_pair(&ca, &ca);
+        let now = relayed_session(&mut pm_s, &mut pm_l, &small, &large);
+        let tag = established_tag(&pm_l, 0);
+        let endpoint = pm_l.peers[0].endpoint;
+        let elsewhere: SocketAddr = "203.0.113.77:40000".parse().unwrap();
+        let init = crafted_init(
+            &small,
+            &large.public,
+            newer_ts(crate::handshake::now_tai64n()),
+            &ca,
+            None,
+        );
+        assert_eq!(resp_bytes(&pm_l.on_udp(elsewhere, &init, now)).len(), 1);
+        let next = next_conn_tag(&pm_l);
+        for t in [now + 1, now + 1_000, now + 10_000] {
+            let _ = pm_l.tick(t);
+            let _ = pm_s.tick(t);
+            assert!(relay_traffic_arrives(
+                &mut pm_s, &mut pm_l, &small, &large, t
+            ));
+            assert!(relay_traffic_arrives(
+                &mut pm_l, &mut pm_s, &large, &small, t
+            ));
+            assert_eq!(established_tag(&pm_l, 0), tag);
+            assert!(pm_l.peers[0].relay);
+            assert_eq!(pm_l.peers[0].endpoint, endpoint);
+        }
+        assert_eq!(
+            resp_bytes(&pm_l.on_udp(elsewhere, &init, now + 10_001)).len(),
+            1,
+            "a retransmit is answered again"
+        );
+        assert_eq!(next_conn_tag(&pm_l), next, "with the same epoch");
+        assert!(pm_l.take_mdns_evicted_peers().is_empty());
+    }
+
+    /// A rekey over the relay whose Init also reaches L directly, and
+    /// first: L answers both, the rekey completes over the relay, the new
+    /// epoch is current at both ends, and L stays on the relay with its
+    /// endpoint unchanged.
+    #[test]
+    fn a_relayed_rekey_whose_init_also_arrives_directly_completes_on_the_relay() {
+        let ca = test_ca();
+        let (mut pm_s, mut pm_l, small, large) = mesh_pair(&ca, &ca);
+        let now = relayed_session(&mut pm_s, &mut pm_l, &small, &large);
+        let endpoint = pm_l.peers[0].endpoint;
+        assert!(relay_traffic_arrives(
+            &mut pm_s, &mut pm_l, &small, &large, now
+        ));
+        assert!(relay_traffic_arrives(
+            &mut pm_l, &mut pm_s, &large, &small, now
+        ));
+        pm_s.rekey_interval_ms = 1_000;
+        let mut rekey_init = None;
+        for t in (now + 1..now + 5_000).step_by(100) {
+            let out = pm_s.tick(t).map(<[_]>::to_vec).unwrap_or_default();
+            if let Some(p) = relayed(&out, PacketType::HandshakeInit).into_iter().next() {
+                rekey_init = Some((t, p));
+                break;
+            }
+        }
+        let (t, init) = rekey_init.expect("S rekeys over the relay");
+        let elsewhere: SocketAddr = "203.0.113.77:40000".parse().unwrap();
+        let _ = pm_l.on_udp(elsewhere, &init, t);
+        let out = udp_of(&pm_l.on_udp(mock_server(), &relay_deliver(&small, init), t + 1));
+        let resp = relayed(&out, PacketType::HandshakeResp);
+        assert_eq!(resp.len(), 1, "L answers over the relay");
+        let out = udp_of(&pm_s.on_udp(
+            mock_server(),
+            &relay_deliver(&large, resp[0].clone()),
+            t + 2,
+        ));
+        let s_tag = established_tag(&pm_s, 0).expect("S established");
+        for d in &out {
+            if let Some(Message::RelaySend { payload, .. }) = decode(&d.bytes) {
+                let _ = pm_l.on_udp(mock_server(), &relay_deliver(&small, payload), t + 3);
+            }
+        }
+        assert_eq!(
+            established_tag(&pm_l, 0),
+            Some(s_tag),
+            "the rekey completed"
+        );
+        assert!(pm_l.peers[0].relay);
+        assert_eq!(pm_l.peers[0].endpoint, endpoint);
+        assert!(relay_traffic_arrives(
+            &mut pm_l,
+            &mut pm_s,
+            &large,
+            &small,
+            t + 4
+        ));
+        assert!(relay_traffic_arrives(
+            &mut pm_s,
+            &mut pm_l,
+            &small,
+            &large,
+            t + 4
+        ));
+    }
+
+    /// Sharded: a worker learns the direct epoch of a peer on the relay
+    /// and keeps the peer on the relay; it moves when shard 0 reports that
+    /// epoch used directly.
+    #[test]
+    fn a_worker_moves_a_relayed_peer_only_when_the_direct_epoch_is_used_directly() {
+        use crate::sharding::ShardMsg;
+        let ca = test_ca();
+        let (mut pm_s, mut pm_l, small, large) = mesh_pair(&ca, &ca);
+        pm_l.set_num_shards(2);
+        let now = relayed_session(&mut pm_s, &mut pm_l, &small, &large);
+        let epochs = |pm_l: &mut PeerManager| -> Vec<crate::sharding::SessionEpochMsg> {
+            pm_l.drain_shard_msgs()
+                .filter_map(|m| match m {
+                    ShardMsg::SessionEpoch(e) => Some(e),
+                    _ => None,
+                })
+                .collect()
+        };
+        let first = epochs(&mut pm_l);
+        let make_worker = || {
+            let mut worker = PeerManager::new(
+                large.private,
+                large.public,
+                &[peer(&small)],
+                TunnelMode::L3Tun,
+                None,
+                None,
+                false,
+            );
+            worker.set_shard_id(1);
+            worker.set_num_shards(2);
+            for e in &first {
+                worker.install_shard_epoch(e, now);
+            }
+            worker
+        };
+        let mut direct = make_worker();
+        assert!(direct.peers[0].relay);
+        let endpoint = direct.peers[0].endpoint;
+        let s_addr: SocketAddr = "198.51.100.60:51820".parse().unwrap();
+        let init = crafted_init(
+            &small,
+            &large.public,
+            newer_ts(crate::handshake::now_tai64n()),
+            &ca,
+            None,
+        );
+        assert_eq!(resp_bytes(&pm_l.on_udp(s_addr, &init, now)).len(), 1);
+        let next = next_conn_tag(&pm_l);
+        let later = epochs(&mut pm_l);
+        assert!(!later.is_empty());
+        for e in &later {
+            assert!(!e.relay && e.endpoint == Some(s_addr), "{e:?}");
+            direct.install_shard_epoch(e, now);
+        }
+        assert!(direct.peers[0].relay, "not before it is used");
+        assert_eq!(direct.peers[0].endpoint, endpoint);
+        direct.confirm_shard_epoch(&small.public, next, true, now + 1);
+        assert!(!direct.peers[0].relay, "used directly");
+        assert_eq!(direct.peers[0].endpoint, Some(s_addr));
+    }
+
+    /// S and L on a relayed session, L with two shards: L as shard 0 and a
+    /// worker that took every epoch shard 0 shared. Traffic went both ways.
+    /// Returns the worker and the time.
+    fn sharded_relayed_session(
+        ca: &ed25519_dalek::SigningKey,
+        pm_s: &mut PeerManager,
+        pm_l: &mut PeerManager,
+        small: &yip_crypto::Keypair,
+        large: &yip_crypto::Keypair,
+    ) -> (PeerManager, u64) {
+        pm_l.set_num_shards(2);
+        let now = relayed_session(pm_s, pm_l, small, large);
+        let (mut worker, _) = pm_with_mock_rdv_and_membership(
+            large,
+            &[peer(small)],
+            membership_trusting_ca_via_roots(ca, large.public),
+        );
+        worker.set_shard_id(1);
+        worker.set_num_shards(2);
+        to_worker(pm_l, &mut worker, now);
+        assert!(worker.peers[0].relay);
+        assert!(relay_traffic_arrives(pm_s, pm_l, small, large, now));
+        assert!(relay_traffic_arrives(pm_l, pm_s, large, small, now));
+        (worker, now)
+    }
+
+    /// Everything shard 0 queued for the other shards, applied to `worker`.
+    fn to_worker(pm_l: &mut PeerManager, worker: &mut PeerManager, now: u64) {
+        let msgs: Vec<_> = pm_l.drain_shard_msgs().collect();
+        for m in &msgs {
+            crate::sharding::apply_peer_msg(worker, m, now);
+        }
+    }
+
+    /// S rekeys over the relay. `direct_copy_from`: its Init also reaches L
+    /// directly from there, first. What L queues for its other shards goes
+    /// to `worker`. Returns the time and S's new epoch, once S's first frame
+    /// on it reached L over the relay.
+    fn rekey_over_the_relay(
+        pm_s: &mut PeerManager,
+        pm_l: &mut PeerManager,
+        small: &yip_crypto::Keypair,
+        large: &yip_crypto::Keypair,
+        now: u64,
+        direct_copy_from: Option<SocketAddr>,
+        worker: &mut PeerManager,
+    ) -> (u64, u64) {
+        pm_s.rekey_interval_ms = 1_000;
+        let mut rekey_init = None;
+        for t in (now + 1..now + 5_000).step_by(100) {
+            let out = pm_s.tick(t).map(<[_]>::to_vec).unwrap_or_default();
+            if let Some(p) = relayed(&out, PacketType::HandshakeInit).into_iter().next() {
+                rekey_init = Some((t, p));
+                break;
+            }
+        }
+        pm_s.rekey_interval_ms = 3_600_000;
+        let (t, init) = rekey_init.expect("S rekeys over the relay");
+        if let Some(from) = direct_copy_from {
+            let _ = pm_l.on_udp(from, &init, t);
+        }
+        {
+            let w = worker;
+            to_worker(pm_l, w, t);
+            let out = udp_of(&pm_l.on_udp(mock_server(), &relay_deliver(small, init), t + 1));
+            let resp = relayed(&out, PacketType::HandshakeResp);
+            assert_eq!(resp.len(), 1, "L answers over the relay");
+            let out =
+                udp_of(&pm_s.on_udp(mock_server(), &relay_deliver(large, resp[0].clone()), t + 2));
+            for d in &out {
+                if let Some(Message::RelaySend { payload, .. }) = decode(&d.bytes) {
+                    let _ = pm_l.on_udp(mock_server(), &relay_deliver(small, payload), t + 3);
+                }
+            }
+            to_worker(pm_l, w, t + 3);
+        }
+        let s_tag = established_tag(pm_s, 0).expect("S established");
+        assert_eq!(established_tag(pm_l, 0), Some(s_tag), "the rekey completed");
+        (t + 4, s_tag)
+    }
+
+    /// A rekey the peer starts over the relay, with two shards: the other
+    /// shards follow the epoch confirmed over the relay, and what a worker
+    /// sends still reaches the peer after the old epoch's grace period,
+    /// with no further rekey.
+    #[test]
+    fn the_other_shards_follow_an_epoch_confirmed_over_the_relay() {
+        let ca = test_ca();
+        let (mut pm_s, mut pm_l, small, large) = mesh_pair(&ca, &ca);
+        let (mut worker, now) = sharded_relayed_session(&ca, &mut pm_s, &mut pm_l, &small, &large);
+        let (t, s_tag) =
+            rekey_over_the_relay(&mut pm_s, &mut pm_l, &small, &large, now, None, &mut worker);
+        assert_eq!(
+            established_tag(&worker, 0),
+            Some(s_tag),
+            "the worker follows"
+        );
+        let later = t + 16_000;
+        let _ = pm_s.tick(later);
+        assert!(relay_traffic_arrives(
+            &mut worker,
+            &mut pm_s,
+            &large,
+            &small,
+            later
+        ));
+        let out = pm_s.tick(later + 1).map(<[_]>::to_vec).unwrap_or_default();
+        assert!(
+            relayed(&out, PacketType::HandshakeInit).is_empty(),
+            "no further rekey"
+        );
+        assert_eq!(established_tag(&pm_s, 0), Some(s_tag));
+    }
+
+    /// The same, with S's rekey Init also reaching L directly, and first:
+    /// shard 0 shares that epoch as a direct one, and confirms it over the
+    /// relay. The worker stays on the relay, with its endpoint, and the
+    /// epoch sends to the relay, as on shard 0.
+    #[test]
+    fn a_worker_stays_on_the_relay_when_the_epoch_is_confirmed_over_it() {
+        let ca = test_ca();
+        let (mut pm_s, mut pm_l, small, large) = mesh_pair(&ca, &ca);
+        let (mut worker, now) = sharded_relayed_session(&ca, &mut pm_s, &mut pm_l, &small, &large);
+        let endpoint = worker.peers[0].endpoint;
+        let elsewhere: SocketAddr = "203.0.113.77:40000".parse().unwrap();
+        let (t, s_tag) = rekey_over_the_relay(
+            &mut pm_s,
+            &mut pm_l,
+            &small,
+            &large,
+            now,
+            Some(elsewhere),
+            &mut worker,
+        );
+        for (pm, who) in [(&pm_l, "shard 0"), (&worker, "worker")] {
+            assert_eq!(established_tag(pm, 0), Some(s_tag), "{who}");
+            assert!(pm.peers[0].relay, "{who}");
+            let PeerSessionState::Established(epochs) = &pm.peers[0].state else {
+                panic!("{who}");
+            };
+            assert_eq!(epochs.current().peer_addr(), mock_server(), "{who}");
+        }
+        assert_eq!(worker.peers[0].endpoint, endpoint);
+        assert!(relay_traffic_arrives(
+            &mut worker,
+            &mut pm_s,
+            &large,
+            &small,
+            t
+        ));
+    }
+
+    /// Hand what each of `pms`, the shards of one node, has for the others to
+    /// them, until nobody has anything. Returns the `EpochConfirmed` seen.
+    fn share_all(pms: [&mut PeerManager; 2], now: u64) -> Vec<(u64, bool)> {
+        use crate::sharding::ShardMsg;
+        let mut confirmed = Vec::new();
+        for _ in 0..4 {
+            for (from, to) in [(0, 1), (1, 0)] {
+                let msgs: Vec<ShardMsg> = pms[from].drain_shard_msgs().collect();
+                for m in &msgs {
+                    match m {
+                        ShardMsg::DataFrom { peer_pk, addr } => {
+                            pms[to].data_from(peer_pk, *addr, now);
+                        }
+                        ShardMsg::SharedControl(c) => {
+                            let _ = pms[to].on_shared_control(c, now);
+                        }
+                        m => crate::sharding::apply_peer_msg(pms[to], m, now),
+                    }
+                    if let ShardMsg::EpochConfirmed {
+                        conn_tag, direct, ..
+                    } = m
+                    {
+                        confirmed.push((*conn_tag, *direct));
+                    }
+                }
+            }
+        }
+        confirmed
+    }
+
+    /// Where `pm` has peer 0 and where its session sends.
+    fn sends_to(pm: &PeerManager) -> (Option<SocketAddr>, SocketAddr) {
+        let PeerSessionState::Established(epochs) = &pm.peers[0].state else {
+            panic!("no session");
+        };
+        (pm.peers[0].endpoint, epochs.current().peer_addr())
+    }
+
+    /// S leaves the relay with a new direct session, and its address differs
+    /// from the one its Init was seen at. L stays on the relay, on every
+    /// shard and asking no address, until S uses the new session directly.
+    /// Then L asks where S sends from, and with the answer every shard sends
+    /// there. The switch is confirmed to the other shards once, whichever
+    /// shard saw it.
+    #[test]
+    fn a_new_session_follows_the_peers_confirmed_address() {
+        for first in [0, 1] {
+            let ca = test_ca();
+            let (mut pm_s, mut pm_l, small, large) = mesh_pair(&ca, &ca);
+            let (mut worker, now) =
+                sharded_relayed_session(&ca, &mut pm_s, &mut pm_l, &small, &large);
+            let _ = share_all([&mut pm_l, &mut worker], now);
+            let old = established_tag(&pm_l, 0);
+            let before = [sends_to(&pm_l), sends_to(&worker)];
+            let l_addr: SocketAddr = "198.51.100.50:30000".parse().unwrap();
+            let init_from: SocketAddr = "203.0.113.77:40000".parse().unwrap();
+            let s_addr: SocketAddr = "198.51.100.60:51820".parse().unwrap();
+
+            // S starts over, directly.
+            pm_s.revoke_session(0, now);
+            pm_s.peers[0].relay = false;
+            let init = pm_s.begin_handshake(0, l_addr, false, now + 1).unwrap();
+            let mut resp = Vec::new();
+            for d in init.iter().filter(|d| is_init_to(d, l_addr)) {
+                resp.extend(resp_bytes(&pm_l.on_udp(init_from, &d.bytes, now + 2)));
+            }
+            assert_eq!(resp.len(), 1);
+            assert!(share_all([&mut pm_l, &mut worker], now + 3).is_empty());
+            for t in [now + 4, now + 200, now + 400] {
+                for pm in [&mut pm_l, &mut worker] {
+                    let sent = pm.tick(t).map(<[_]>::to_vec).unwrap_or_default();
+                    assert!(
+                        sent.iter().all(|d| d.dst != init_from && d.dst != s_addr),
+                        "{sent:?}"
+                    );
+                }
+                let _ = share_all([&mut pm_l, &mut worker], t);
+            }
+            for (pm, before) in [(&pm_l, before[0]), (&worker, before[1])] {
+                assert!(pm.peers[0].relay, "on the relay until S is heard directly");
+                assert_eq!(established_tag(pm, 0), old);
+                assert_eq!(sends_to(pm), before);
+            }
+
+            // S's first packet on the new session reaches shard `first`.
+            let _ = pm_s.on_udp(l_addr, &resp[0], now + 401);
+            let new = established_tag(&pm_s, 0).expect("S has the new session");
+            let to_l = ipv6_pkt_to(yip_membership::node_addr(&large.public));
+            let data = pm_s.on_tun(&to_l, now + 402).to_vec();
+            assert!(!data.is_empty());
+            for d in &data {
+                assert_eq!(d.dst, l_addr);
+                let pm = if first == 0 { &mut pm_l } else { &mut worker };
+                let _ = pm.on_udp(s_addr, &d.bytes, now + 403);
+            }
+            let confirmed = share_all([&mut pm_l, &mut worker], now + 404);
+            assert_eq!(confirmed, [(new, true)], "first shard {first}");
+            for pm in [&pm_l, &worker] {
+                assert!(!pm.peers[0].relay);
+                assert_eq!(established_tag(pm, 0), Some(new));
+            }
+
+            // L asks S's address, and moves with the answer.
+            let ask = tick_to(&mut pm_l, s_addr, now + 510);
+            assert!(!ask.is_empty(), "L asks where S sends from");
+            let answer = deliver(&mut pm_s, l_addr, &ask, now + 520);
+            deliver(&mut pm_l, s_addr, &answer, now + 530);
+            assert!(share_all([&mut pm_l, &mut worker], now + 540).is_empty());
+            let to_s = ipv6_pkt_to(yip_membership::node_addr(&small.public));
+            for pm in [&mut pm_l, &mut worker] {
+                assert_eq!(sends_to(pm), (Some(s_addr), s_addr), "first shard {first}");
+                let sent = pm.on_tun(&to_s, now + 550).to_vec();
+                assert!(!sent.is_empty() && sent.iter().all(|d| d.dst == s_addr));
+                let rx = pm_s.peers[0].rx_packets;
+                for d in &sent {
+                    let _ = pm_s.on_udp(l_addr, &d.bytes, now + 560);
+                }
+                assert!(pm_s.peers[0].rx_packets > rx);
+            }
+        }
+    }
+
+    /// With several workers, shard 0's `PeerRoamed` can reach one before
+    /// another worker's `EpochConfirmed` does: it still ends up where shard 0
+    /// is. Until then it stays on the relay.
+    #[test]
+    fn a_worker_told_of_the_address_before_the_switch_goes_there() {
+        let ca = test_ca();
+        let (mut pm_s, mut pm_l, small, large) = mesh_pair(&ca, &ca);
+        let (mut worker, now) = sharded_relayed_session(&ca, &mut pm_s, &mut pm_l, &small, &large);
+        let before = sends_to(&worker);
+        let ts = newer_ts(crate::handshake::now_tai64n());
+        let init = crafted_init(&small, &large.public, ts, &ca, None);
+        let init_from: SocketAddr = "203.0.113.77:40000".parse().unwrap();
+        let _ = pm_l.on_udp(init_from, &init, now);
+        to_worker(&mut pm_l, &mut worker, now);
+        let next = next_conn_tag(&worker);
+
+        let s_addr: SocketAddr = "198.51.100.60:51820".parse().unwrap();
+        worker.follow_roam(&small.public, s_addr);
+        assert!(worker.peers[0].relay);
+        assert_eq!(sends_to(&worker), before);
+        worker.confirm_shard_epoch(&small.public, next, true, now + 1);
+        assert!(!worker.peers[0].relay);
+        assert_eq!(sends_to(&worker), (Some(s_addr), s_addr));
+        assert!(!worker.peers[0].has_roamed(), "a confirmed address");
+    }
+
+    /// A full worker queue: the relay's probe addresses are owed, not
+    /// dropped, only the latest list of them, and it reaches the worker
+    /// after the relay list.
+    #[test]
+    fn nat_probe_addrs_wait_in_the_worker_backlog_in_order() {
+        use crate::sharding::{share_with_shards, ShardMsg};
+        let local = generate_keypair();
+        let (mut pm, _) = pm_with_mock_rdv(&local, &[]);
+        let (tx, rx) = yip_io::spsc::spsc_channel::<ShardMsg, 4>();
+        let tx = [Some(tx)];
+        share_with_shards(&mut pm, &tx);
+        while rx.pop().is_some() {}
+        while tx[0]
+            .as_ref()
+            .unwrap()
+            .push(ShardMsg::SessionDropped([0; 32]))
+            .is_ok()
+        {}
+        let relays = vec![mock_server()];
+        let probes: Vec<SocketAddr> = vec!["198.51.100.1:51822".parse().unwrap()];
+        pm.shard_msgs.push(ShardMsg::RelayAddrs(relays.clone()));
+        pm.shard_msgs
+            .push(ShardMsg::NatProbeAddrs(vec![mock_server()]));
+        pm.shard_msgs.push(ShardMsg::NatProbeAddrs(probes.clone()));
+        share_with_shards(&mut pm, &tx);
+        while let Some(m) = rx.pop() {
+            assert!(matches!(m, ShardMsg::SessionDropped(_)), "{m:?}");
+        }
+        share_with_shards(&mut pm, &tx);
+        let got: Vec<_> = std::iter::from_fn(|| rx.pop()).collect();
+        assert!(
+            matches!(&got[..], [ShardMsg::RelayAddrs(r), ShardMsg::NatProbeAddrs(p)]
+                if *r == relays && *p == probes),
+            "{got:?}"
+        );
+    }
+}

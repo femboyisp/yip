@@ -514,6 +514,12 @@ impl Rendezvous for MockRdv {
     fn lookup(&mut self, node: NodeId) -> EgressDatagram {
         self.to_server(yip_rendezvous::Message::Lookup { node })
     }
+    fn nat_obs(&mut self, obs: yip_rendezvous::NatObservations) -> Option<EgressDatagram> {
+        Some(self.to_server(yip_rendezvous::Message::NatObs {
+            seen: None,
+            obs: Box::new(obs),
+        }))
+    }
     fn relay(&mut self, src: NodeId, dst: NodeId, payload: &[u8]) -> EgressDatagram {
         self.to_server(yip_rendezvous::Message::RelaySend {
             src,
@@ -540,6 +546,11 @@ impl Rendezvous for MockRdv {
                 RdvEvent::Relayed { src, payload }
             }
             Some(yip_rendezvous::Message::NotFound { node }) => RdvEvent::NotFound { node },
+            Some(m @ yip_rendezvous::Message::Reflected { .. }) => RdvEvent::Reflected(Box::new(m)),
+            Some(yip_rendezvous::Message::NatObs {
+                seen: Some(seen),
+                obs,
+            }) => RdvEvent::NatObs { seen, obs },
             _ => RdvEvent::Ignored,
         }
     }

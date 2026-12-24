@@ -362,6 +362,57 @@ impl PeerManager {
             }
         };
 
+        // #568: a peer on a relayed session that now reaches this node
+        // directly, with a new handshake (not a retransmit of the one that
+        // built the session), a valid certificate and a timestamp newer
+        // than every Init accepted from it, gets the direct session as the
+        // `next` epoch, as a rekey would. The relayed session keeps the
+        // traffic until the peer sends on the new epoch directly
+        // (`follow_next_path`); a direct handshake that never completes
+        // costs it nothing. As in the #34 relay adoption, an earlier
+        // accepted Init is required as the baseline for "newer". A
+        // retransmit of that handshake gets its answer again.
+        let last = self.peers[idx].last_accepted_init_ts;
+        let fresh = last.is_some_and(|last| init_ts > last);
+        if self.peers[idx].relay
+            && matches!(self.peers[idx].state, PeerSessionState::Established(_))
+            && (fresh || last == Some(init_ts))
+        {
+            let Some(init_eph) = crate::handshake::init_ephemeral(dg) else {
+                return DispatchOut::None;
+            };
+            if self.peers[idx].cached_resp_init_eph == Some(init_eph)
+                || !(self.is_root(remote_static)
+                    || self.responder_cert_ok(initiator_cert, remote_static))
+            {
+                return DispatchOut::None;
+            }
+            if fresh {
+                if let Some(cert) = Cert::decode(initiator_cert) {
+                    self.peers[idx].admitted_cert_not_after = Some(cert.not_after);
+                    self.install_cert_routes(remote_static, &cert);
+                }
+                eprintln!(
+                    "yipd: a peer on the relay reached this node directly: trying the direct path"
+                );
+                self.peers[idx].next_path = Some(super::NextPath {
+                    conn_tag: conn_tag_from_keys(&established.auth_key, &established.hp_key),
+                    relay: false,
+                    addr: src,
+                });
+            }
+            return self.rekey_init_core(
+                idx,
+                established,
+                resp_pkt,
+                init_eph,
+                init_ts,
+                src,
+                false,
+                now_ms,
+            );
+        }
+
         // `start_responder` above drew a fresh Noise ephemeral, so `established`
         // is a BRAND-NEW session distinct from any we already hold — installing
         // it unconditionally would silently rekey. Branch on our current state
@@ -419,8 +470,45 @@ impl PeerManager {
             // ONE session: the larger public key adopts the responder role
             // (accepts this `Init`); the smaller key is the designated
             // initiator and ignores the competing `Init`, keeping its own
-            // attempt (it completes when the peer's `[HandshakeResp]` arrives).
-            PeerSessionState::Handshaking(_) if self.local_pub < self.peers[idx].pubkey => {
+            // attempt (it completes when the peer's `[HandshakeResp]` arrives),
+            // unless it is punching toward another address (below).
+            PeerSessionState::Handshaking(h) if self.local_pub < self.peers[idx].pubkey => {
+                // The peer's Init came from where ours does not go, while
+                // punching (#568): behind a symmetric NAT, its handshake
+                // reached us from the new mapping our prediction datagrams
+                // opened, and ours, aimed at the mapping the relay saw, is
+                // lost. The Init proved the peer's key from `src`: send ours
+                // there instead (fresh), and the peer answers it.
+                // Only once ours has had a retry's time to be answered where
+                // it went (a peer that answered it completes it); only from
+                // the IP address the relay sees the peer at or one it
+                // signed; only with a cert the Idle arm would admit; and
+                // only for an Init newer than the last one that moved the
+                // punch, so a captured Init cannot move it again.
+                let retarget = !h.via_relay
+                    && h.target != src
+                    && now_ms.saturating_sub(h.started_ms) >= HANDSHAKE_RETRY_MS
+                    && self.peers[idx].path.stage() == PathStage::Punching
+                    && self.nat_src_plausible(idx, src)
+                    && self.peers[idx].last_retarget_ts.is_none_or(|t| init_ts > t)
+                    && (self.is_root(remote_static)
+                        || self.responder_cert_ok(initiator_cert, remote_static))
+                    && self.accept_fresh_init(idx, &init_ts);
+                if retarget {
+                    eprintln!(
+                        "yipd: NAT: a punching peer's handshake came from a new mapping: \
+                         punching there"
+                    );
+                    self.peers[idx].last_retarget_ts = Some(init_ts);
+                    self.peers[idx].path.on_peer_candidate(src, now_ms);
+                    self.peers[idx].state = PeerSessionState::Idle;
+                    if let Some(dgs) = self.begin_handshake(idx, src, false, now_ms) {
+                        self.peers[idx].retarget_to = Some((src, now_ms));
+                        self.egress.clear();
+                        self.egress.extend(dgs);
+                        return DispatchOut::Udp(&self.egress);
+                    }
+                }
                 DispatchOut::None
             }
             // `Idle` (no competition — whoever initiates first wins, preserving
@@ -448,6 +536,11 @@ impl PeerManager {
                 // hijack `endpoint` toward a spoofed source.
                 if !self.accept_fresh_init(idx, &init_ts) {
                     return DispatchOut::None;
+                }
+                if self.nat_answer_wait(idx, now_ms) {
+                    eprintln!(
+                        "yipd: NAT: answered the handshake of the member that looked this node up"
+                    );
                 }
                 let conn_tag = conn_tag_from_keys(&established.auth_key, &established.hp_key);
                 let sess_obf = self.session_obf_key_for(&established.hp_key);
@@ -625,6 +718,13 @@ impl PeerManager {
                     let out = dp.on_tun_packet(inner, now_ms);
                     self.metrics.record_fec_tx(out.len() as u64);
                     self.egress.extend(out.iter().cloned());
+                }
+                // #568: one frame on the new session even with nothing
+                // queued, so a responder that kept a relayed session until
+                // this one is used moves to it at once.
+                if pending.is_empty() {
+                    self.egress
+                        .extend(dp.on_tun_packet(&[], now_ms).iter().cloned());
                 }
                 let mut epoch_set = Box::new(crate::epoch::EpochSet::new(dp, now_ms));
                 epoch_set.apply_fec_config(&self.fec_config);

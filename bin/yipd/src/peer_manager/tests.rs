@@ -4306,8 +4306,12 @@ impl ShardedPair {
                     for msg in &msgs {
                         match msg {
                             ShardMsg::SessionEpoch(e) => pm.install_shard_epoch(e, now_ms),
-                            ShardMsg::EpochConfirmed { peer_pk, conn_tag } => {
-                                pm.confirm_shard_epoch(peer_pk, *conn_tag, now_ms);
+                            ShardMsg::EpochConfirmed {
+                                peer_pk,
+                                conn_tag,
+                                direct,
+                            } => {
+                                pm.confirm_shard_epoch(peer_pk, *conn_tag, *direct, now_ms);
                             }
                             ShardMsg::SharedControl(c) => {
                                 let _ = pm.on_shared_control(c, now_ms);
@@ -9978,6 +9982,9 @@ fn gossip_under_a_new_epoch_counts_one_rekey() {
     }
     let _ = a.on_udp(ep_b, &resp[0], 5_002);
     assert_ne!(established_tag(&b, 0), established_tag(&a, 0));
+    // Other shards hear of the switch, once.
+    b.set_num_shards(2);
+    let _ = b.drain_shard_msgs();
     let mut rekeys = Vec::new();
     for now in [5_003, 5_004, 5_005] {
         rekeys.push(b.metrics.snapshot(&[]).crypto.rekeys);
@@ -9991,6 +9998,16 @@ fn gossip_under_a_new_epoch_counts_one_rekey() {
     }
     assert_eq!(rekeys[1], rekeys[0] + 1, "the switch");
     assert_eq!(rekeys[2], rekeys[1], "no switch");
+    let confirmed: Vec<ShardMsg> = b
+        .drain_shard_msgs()
+        .filter(|m| matches!(m, ShardMsg::EpochConfirmed { .. }))
+        .collect();
+    let once = ShardMsg::EpochConfirmed {
+        peer_pk: b.peers[0].pubkey,
+        conn_tag: established_tag(&b, 0).unwrap(),
+        direct: true,
+    };
+    assert_eq!(confirmed, [once]);
 }
 
 /// Data matched by trying sessions counts as activity like any other.

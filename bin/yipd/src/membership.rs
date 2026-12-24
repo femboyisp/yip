@@ -810,6 +810,13 @@ impl Membership {
         )
     }
 
+    /// This node's NAT observations (#568), signed at `seq`: a separate
+    /// signed object, never part of a record (see
+    /// [`yip_rendezvous::NatObservations`]).
+    pub fn sign_nat_obs(&self, seq: u64, addrs: &[SocketAddr]) -> yip_rendezvous::NatObservations {
+        yip_rendezvous::NatObservations::sign(self.own_cert.clone(), seq, addrs, &self.sign_priv)
+    }
+
     /// Return a lightweight, thread-safe handle for signing registration records
     /// (used by the TLS relay client thread without borrowing Membership).
     pub fn registration_signer(&self) -> RegistrationSigner {

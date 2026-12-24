@@ -2970,6 +2970,7 @@ fn the_backlog_cap_compacts_and_never_drops_removals() {
         ShardMsg::EpochConfirmed {
             peer_pk: p,
             conn_tag: 1,
+            direct: true,
         },
         ShardMsg::SessionDropped(p),
     ];
@@ -2993,6 +2994,7 @@ fn the_backlog_cap_compacts_and_never_drops_removals() {
             ShardMsg::EpochConfirmed {
                 peer_pk: p,
                 conn_tag: n,
+                direct: true,
             },
         );
     }
@@ -3001,6 +3003,7 @@ fn the_backlog_cap_compacts_and_never_drops_removals() {
         ShardMsg::EpochConfirmed {
             peer_pk: q,
             conn_tag: 7,
+            direct: true,
         },
     );
     owe(&mut owed, ShardMsg::SessionDropped(p));
@@ -3044,6 +3047,7 @@ fn the_backlog_cap_compacts_and_never_drops_removals() {
             ShardMsg::EpochConfirmed {
                 peer_pk: p,
                 conn_tag: n,
+                direct: true,
             },
         );
     }
@@ -3053,7 +3057,8 @@ fn the_backlog_cap_compacts_and_never_drops_removals() {
         (MAX_WORKER_BACKLOG as u64 - 3..MAX_WORKER_BACKLOG as u64)
             .map(|n| ShardMsg::EpochConfirmed {
                 peer_pk: p,
-                conn_tag: n
+                conn_tag: n,
+                direct: true,
             })
             .collect::<Vec<_>>()
     );
@@ -3280,6 +3285,7 @@ fn confirmations_and_relay_lists_reach_a_full_worker_in_order() {
     a.pm.shard_msgs.push(ShardMsg::EpochConfirmed {
         peer_pk: m.kp.public,
         conn_tag: 7,
+        direct: true,
     });
     share_with_shards(&mut a.pm, &tx);
     while rx.pop().is_some() {}
@@ -3311,6 +3317,7 @@ fn a_worker_too_far_behind_passes_no_traffic_until_it_catches_up() {
     let confirm = ShardMsg::EpochConfirmed {
         peer_pk: [9; 32],
         conn_tag: 1,
+        direct: true,
     };
     assert!(!owe(&mut probe, confirm.clone()));
     assert!(!owe(&mut probe, ShardMsg::SessionDropped([9; 32])));

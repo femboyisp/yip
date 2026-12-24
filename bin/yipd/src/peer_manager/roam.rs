@@ -369,6 +369,14 @@ impl PeerManager {
     /// Shard 0 moved peer `peer_pk` to `addr`.
     pub fn follow_roam(&mut self, peer_pk: &[u8; 32], addr: SocketAddr) {
         if let Some(idx) = self.index_of_pubkey(peer_pk) {
+            // Shard 0 moves only a peer that is off the relay. If it still is
+            // on it here, the `EpochConfirmed` that takes it off is on its way
+            // from another worker (#568): it then goes to `addr`.
+            if self.peers[idx].relay {
+                if let Some(np) = self.peers[idx].next_path.as_mut().filter(|np| !np.relay) {
+                    np.addr = addr;
+                }
+            }
             self.move_endpoint(idx, addr);
             // What came from where before says nothing now.
             self.peers[idx].roam.told.clear();

@@ -78,7 +78,7 @@ impl PeerManager {
         now_ms: u64,
         relayed: bool,
     ) -> DispatchOut<'_> {
-        match self.open_encrypted_control(peer_idx, dg, now_ms) {
+        match self.open_encrypted_control(peer_idx, dg, !relayed, now_ms) {
             Some((inner_type, payload)) => {
                 self.on_opened_control(peer_idx, inner_type, &payload, now_ms, relayed)
             }
@@ -87,11 +87,13 @@ impl PeerManager {
     }
 
     /// Open `dg` under peer `peer_idx`'s control keys: its inner type and
-    /// payload, or `None` if none of its epochs opens it.
+    /// payload, or `None` if none of its epochs opens it. `direct`: it did not
+    /// come over the relay, which matters if it is the first on a new epoch.
     fn open_encrypted_control(
         &mut self,
         peer_idx: usize,
         dg: &[u8],
+        direct: bool,
         now_ms: u64,
     ) -> Option<(u8, Vec<u8>)> {
         let est = self.peers[peer_idx].state.as_established_mut()?;
@@ -102,6 +104,8 @@ impl PeerManager {
             self.peers[peer_idx].session_obf_key = obf;
             self.note_rekey();
             self.metrics.set_current_epoch(new_epoch);
+            self.share_epoch_confirmed(peer_idx, direct);
+            self.follow_next_path(peer_idx, direct, now_ms);
         }
         opened.ok()
     }
@@ -208,7 +212,8 @@ impl PeerManager {
         // Peers that roamed behind one NAT can share `src`: the keys tell.
         let candidates: Vec<usize> = self.all_established_at(src).collect();
         for idx in candidates {
-            if let Some((inner_type, payload)) = self.open_encrypted_control(idx, dg, now_ms) {
+            if let Some((inner_type, payload)) = self.open_encrypted_control(idx, dg, true, now_ms)
+            {
                 self.heard_from(idx, src, None, now_ms);
                 return self.on_opened_control(idx, inner_type, &payload, now_ms, false);
             }

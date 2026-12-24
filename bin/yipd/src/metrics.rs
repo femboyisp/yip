@@ -1442,6 +1442,7 @@ mod tests {
             name_source: None,
             name_collision: false,
             allowed_ips: Vec::new(),
+            path: None,
         }
     }
 
@@ -1684,6 +1685,7 @@ mod tests {
             cert_status: "CA valid".into(),
             alias: None,
             allowed_ips: Vec::new(),
+            path: None,
             name: None,
             name_source: None,
             name_collision: false,
@@ -1868,6 +1870,7 @@ mod tests {
             cert_status: "CA valid".into(),
             alias: None,
             allowed_ips: Vec::new(),
+            path: None,
             name: None,
             name_source: None,
             name_collision: false,

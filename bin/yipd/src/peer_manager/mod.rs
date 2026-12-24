@@ -111,6 +111,7 @@ mod cert_renewal;
 pub(crate) use cert_renewal::{save_cert, write_private_atomic};
 mod gossip;
 mod handshake;
+mod nat;
 mod obf;
 mod rekey;
 mod relay;
@@ -384,6 +385,13 @@ struct Peer {
     /// `drop_session`: a peer that is dropped and later re-establishes must
     /// still reject a replay of an Init from before the drop.
     last_accepted_init_ts: Option<[u8; 12]>,
+    /// The Init timestamp of the last Init that moved our punch to its
+    /// source (#568): a later retarget needs a newer one.
+    last_retarget_ts: Option<[u8; 12]>,
+    /// Where such an Init moved our punch, and when our handshake there
+    /// started: while that handshake is in flight, the relay's candidates
+    /// for this peer do not move it back.
+    retarget_to: Option<(SocketAddr, u64)>,
     /// The `not_after` expiration timestamp (wall-clock seconds) of the CA-signed
     /// certificate presented by the peer when it was admitted during handshake.
     /// Used by the periodic cert-liveness sweep as a fallback while gossip
@@ -433,6 +441,10 @@ struct Peer {
     /// Which relays hold this peer and which one its relayed egress uses
     /// (#386); see [`relay::RelayTrack`].
     relay_track: relay::RelayTrack,
+    /// #568: the path of the `next` epoch, when it differs from the peer's
+    /// (a peer on the relay that built it over the direct path). The peer
+    /// stays on its path until it sends on that epoch over the new one.
+    next_path: Option<NextPath>,
     /// Per-peer session obfuscation key = `yip_obf::derive_key(&hp_key)`, set
     /// when the peer reaches `Established` *and* obfuscation is enabled
     /// (`PeerManager::obf_key.is_some()`); `None` otherwise. Used to wrap/unwrap
@@ -551,6 +563,9 @@ pub struct PeerManager {
     /// relay clients, so they forward relay replies to shard 0 and wrap
     /// relayed egress).
     rdv_server_addrs: Vec<SocketAddr>,
+    /// NAT classification against the primary relay, and port prediction
+    /// toward peers behind symmetric NATs (#568).
+    nat: nat::NatState,
     /// The relay slot delivering the `Relayed` datagram being handled; the
     /// relayed handlers credit it (`note_relayed_ok`) once the payload opens.
     relay_rx_pending: Option<usize>,
@@ -1072,6 +1087,8 @@ impl PeerManager {
                 cached_resp: None,
                 cached_resp_init_eph: None,
                 last_accepted_init_ts: None,
+                last_retarget_ts: None,
+                retarget_to: None,
                 admitted_cert_not_after: None,
                 is_static: true,
                 configured_endpoint: p.endpoint.is_some(),
@@ -1083,6 +1100,7 @@ impl PeerManager {
                 roam: roam::RoamState::default(),
                 last_lookup_ms: None,
                 relay_track: relay::RelayTrack::default(),
+                next_path: None,
                 session_obf_key: None,
                 last_activity_ms: 0,
                 next_idle_tick_ms: 0,
@@ -1121,6 +1139,7 @@ impl PeerManager {
             lookup_cursor: 0,
             lookup_refused_at: None,
             rdv_server_addrs: rendezvous.iter().map(|r| r.server_addr()).collect(),
+            nat: nat::NatState::default(),
             relay_rx_pending: None,
             relay_carrying: 0,
             relay_pass_ms: None,
@@ -1384,6 +1403,8 @@ impl PeerManager {
             cached_resp: None,
             cached_resp_init_eph: None,
             last_accepted_init_ts: None,
+            last_retarget_ts: None,
+            retarget_to: None,
             admitted_cert_not_after: None,
             is_static: false,
             configured_endpoint: false,
@@ -1395,6 +1416,7 @@ impl PeerManager {
             roam: roam::RoamState::default(),
             last_lookup_ms: None,
             relay_track: relay::RelayTrack::default(),
+            next_path: None,
             session_obf_key: None,
             last_activity_ms: 0,
             next_idle_tick_ms: 0,
@@ -1664,7 +1686,7 @@ impl PeerManager {
         // large multi-peer meshes cannot trigger unbounded O(N_peers) work.
         const MAX_ROAM_PEEK_KEYS: u32 = 64;
 
-        if self.rdv_server_addrs.contains(&src) {
+        if self.rdv_server_addrs.contains(&src) || self.is_nat_probe_answer(src, dg) {
             return true;
         }
         if self.obf_key.is_none() {
@@ -1695,7 +1717,7 @@ impl PeerManager {
         if shard_id == 0 {
             return ShardUdpOutcome::Local(self.on_udp(src, dg, now_ms));
         }
-        if self.rdv_server_addrs.contains(&src) {
+        if self.rdv_server_addrs.contains(&src) || self.is_nat_probe_answer(src, dg) {
             return ShardUdpOutcome::ForwardToShard0;
         }
         if self.traffic_held() {
@@ -1836,12 +1858,13 @@ impl PeerManager {
                     p.path_kind,
                     Some(PathKind::Direct) | Some(PathKind::Punched)
                 ) || (p.endpoint.is_some() && !p.relay);
-                let next_hop = if let Some(ep) = p.endpoint {
+                // The rendezvous relay is yip's own blind relay, not DERP.
+                let next_hop = if p.relay {
+                    "relay".to_string()
+                } else if let Some(ep) = p.endpoint {
                     ep.to_string()
-                } else if p.relay {
-                    "DERP Relay".to_string()
                 } else {
-                    "P2P Direct (pending)".to_string()
+                    "pending".to_string()
                 };
                 let peer_name: String = p.pubkey[..8].iter().map(|b| format!("{b:02x}")).collect();
                 let rtt = p.rtt_ms.unwrap_or(if direct { 10 } else { 45 });
@@ -1893,9 +1916,10 @@ impl PeerManager {
                 p.path_kind,
                 Some(PathKind::Direct) | Some(PathKind::Punched)
             ) || (p.endpoint.is_some() && !p.relay);
+            // A peer with no session yet is neither direct nor relayed.
             if direct {
                 direct_peers += 1;
-            } else {
+            } else if p.relay {
                 relay_peers += 1;
             }
             let rtt = p.rtt_ms.unwrap_or(if direct { 10 } else { 45 }) as f64;
@@ -1910,7 +1934,7 @@ impl PeerManager {
                 label,
                 ip: p.addr.to_string(),
                 is_self: false,
-                is_relay: !direct,
+                is_relay: p.relay,
                 rtt_ms: rtt,
                 kem_algo: "ML-KEM-768".to_string(),
                 rx_bytes: p.rx_bytes,
@@ -4303,18 +4327,28 @@ impl PeerManager {
         let cert_routes_v4 = self.route_table_v4.cert_routes_for(&peer_pk);
         let withheld = self.route_table_v4.cert_withheld(&peer_pk);
         let peer = &mut self.peers[idx];
-        let relay = peer.relay;
+        let next_path = peer.next_path;
         if let PeerSessionState::Established(ref mut epochs) = peer.state {
             if let Some(next) = epochs.next_mut() {
+                // A `next` on a path of its own takes it to the workers too.
+                let (relay, endpoint, confirmed_endpoint) = match next_path {
+                    Some(np) if np.conn_tag == next.conn_tag() && !np.relay => {
+                        (false, Some(np.addr), Some(np.addr))
+                    }
+                    Some(np) if np.conn_tag == next.conn_tag() => {
+                        (true, peer.endpoint, peer.confirmed_endpoint)
+                    }
+                    _ => (peer.relay, peer.endpoint, peer.confirmed_endpoint),
+                };
                 let mut msg = epoch_msg(
                     peer_pk,
                     next,
-                    peer.endpoint,
+                    endpoint,
                     false,
                     relay,
                     (cert_routes_v4, withheld),
                 );
-                msg.confirmed_endpoint = peer.confirmed_endpoint;
+                msg.confirmed_endpoint = confirmed_endpoint;
                 self.share_epoch(msg);
             }
         }
@@ -4354,21 +4388,92 @@ impl PeerManager {
             msg.confirmed,
             msg.relay,
         );
-        // `install_epoch` took the endpoint as confirmed; it may be a roamed one.
-        if let (Some(_), Some(idx)) = (msg.endpoint, self.index_of_pubkey(&msg.peer_pk)) {
-            self.peers[idx].confirmed_endpoint = msg.confirmed_endpoint;
+        // `install_epoch` took the endpoint as confirmed; it may be a roamed
+        // one. An epoch with a path of its own has not moved the peer yet.
+        if let (Some(ep), Some(idx)) = (msg.endpoint, self.index_of_pubkey(&msg.peer_pk)) {
+            if self.peers[idx].endpoint == Some(ep) {
+                self.peers[idx].confirmed_endpoint = msg.confirmed_endpoint;
+            }
         }
     }
 
-    /// Switch peer `peer_pk` to its unconfirmed epoch `conn_tag`.
-    pub fn confirm_shard_epoch(&mut self, peer_pk: &[u8; 32], conn_tag: u64, now_ms: u64) {
+    /// Switch peer `peer_pk` to its unconfirmed epoch `conn_tag`, which the
+    /// peer used directly (`direct`) or over the relay.
+    pub fn confirm_shard_epoch(
+        &mut self,
+        peer_pk: &[u8; 32],
+        conn_tag: u64,
+        direct: bool,
+        now_ms: u64,
+    ) {
         let Some(idx) = self.index_of_pubkey(peer_pk) else {
             return;
         };
         let peer = &mut self.peers[idx];
-        if let PeerSessionState::Established(ref mut epochs) = peer.state {
-            epochs.confirm_next(conn_tag, now_ms);
+        let promoted = match peer.state {
+            PeerSessionState::Established(ref mut epochs) => {
+                let promoted = epochs.confirm_next(conn_tag, now_ms);
+                if promoted {
+                    peer.session_obf_key = epochs.current_obf_key();
+                }
+                promoted
+            }
+            _ => false,
+        };
+        if promoted {
+            self.follow_next_path(idx, direct, now_ms);
         }
+    }
+
+    /// Peer `idx`'s `next` epoch became current here, on a packet that came
+    /// directly (`direct`) or over the relay: the other shards follow.
+    pub(super) fn share_epoch_confirmed(&mut self, idx: usize, direct: bool) {
+        if self.num_shards <= 1 {
+            return;
+        }
+        let peer_pk = self.peers[idx].pubkey;
+        if let PeerSessionState::Established(epochs) = &self.peers[idx].state {
+            let conn_tag = epochs.conn_tag();
+            self.shard_msgs
+                .push(crate::sharding::ShardMsg::EpochConfirmed {
+                    peer_pk,
+                    conn_tag,
+                    direct,
+                });
+        }
+    }
+
+    /// #568: peer `idx`'s `next` epoch became current, on a packet that came
+    /// directly (`direct`) or over the relay. A peer on the relay whose new
+    /// epoch was built over the direct path moves to it only when that
+    /// packet came directly; otherwise it stays on the relay, and the
+    /// epoch sends there too.
+    pub(super) fn follow_next_path(&mut self, idx: usize, direct: bool, now_ms: u64) {
+        let Some(np) = self.peers[idx].next_path.take() else {
+            return;
+        };
+        let on_relay = self.peers[idx].relay;
+        let server = self.server_addr();
+        let PeerSessionState::Established(epochs) = &mut self.peers[idx].state else {
+            return;
+        };
+        if epochs.conn_tag() != np.conn_tag || np.relay || !on_relay {
+            return;
+        }
+        if !direct {
+            epochs.set_peer_addr(server);
+            return;
+        }
+        epochs.set_peer_addr(np.addr);
+        self.peers[idx].relay = false;
+        self.set_endpoint(idx, Some(np.addr));
+        self.peers[idx].path.reset(now_ms);
+        self.peers[idx].path.committed(PathKind::Direct);
+        self.peers[idx].path_kind = Some(PathKind::Direct);
+        self.peers[idx].relay_track.via = None;
+        self.rerun_relay_pass();
+        self.peer_stats_dirty = true;
+        eprintln!("yipd: a peer on the relay answered on the direct path: moved to it");
     }
 
     /// Read how long the system has spent suspended, hand it to every epoch,
@@ -4523,8 +4628,19 @@ impl PeerManager {
         let peer_ep = endpoint
             .or(self.peers[idx].endpoint)
             .unwrap_or_else(|| "0.0.0.0:0".parse().unwrap());
-
-        if let Some(ep) = endpoint {
+        // #568: a direct `next` for a peer on the relay: the peer stays on
+        // the relay until it uses that epoch directly.
+        let defer = !confirmed
+            && !relay
+            && self.peers[idx].relay
+            && matches!(self.peers[idx].state, PeerSessionState::Established(_));
+        if defer {
+            self.peers[idx].next_path = Some(NextPath {
+                conn_tag,
+                relay,
+                addr: peer_ep,
+            });
+        } else if let Some(ep) = endpoint {
             self.set_endpoint(idx, Some(ep));
             self.peers[idx].path.on_direct_addr(ep);
         }
@@ -4551,15 +4667,17 @@ impl PeerManager {
         self.by_tag.insert(conn_tag, idx);
         let addr = node_addr(peer_pk);
         self.by_addr.insert(addr, idx);
-        self.peers[idx].session_obf_key = sess_obf;
-        self.peers[idx].relay = relay;
-        let path_kind = if relay {
-            PathKind::Relayed
-        } else {
-            PathKind::Direct
-        };
-        self.peers[idx].path.committed(path_kind);
-        self.peers[idx].path_kind = Some(path_kind);
+        if !defer {
+            self.peers[idx].session_obf_key = sess_obf;
+            self.peers[idx].relay = relay;
+            let path_kind = if relay {
+                PathKind::Relayed
+            } else {
+                PathKind::Direct
+            };
+            self.peers[idx].path.committed(path_kind);
+            self.peers[idx].path_kind = Some(path_kind);
+        }
         let fec_config = self.fec_config;
         if let PeerSessionState::Established(ref mut epochs) = self.peers[idx].state {
             if confirmed {
@@ -4705,6 +4823,8 @@ impl PeerManager {
             cached_resp: None,
             cached_resp_init_eph: None,
             last_accepted_init_ts: None,
+            last_retarget_ts: None,
+            retarget_to: None,
             admitted_cert_not_after: None,
             is_static: false,
             configured_endpoint: cfg.endpoint.is_some(),
@@ -4716,6 +4836,7 @@ impl PeerManager {
             roam: roam::RoamState::default(),
             last_lookup_ms: None,
             relay_track: relay::RelayTrack::default(),
+            next_path: None,
             session_obf_key: None,
             last_activity_ms: 0,
             next_idle_tick_ms: 0,
@@ -5090,6 +5211,7 @@ impl PeerManager {
         self.set_traffic_defense(new_config.traffic_defense.clone());
         self.set_cover_traffic_ms(new_config.cover_traffic_ms);
         self.set_learn_address(new_config.learn_address);
+        self.set_nat_port_prediction(new_config.nat_port_prediction);
 
         // 5. Update MTU and static allowed_ips tables if configured
         if let Some(mtu) = new_config.mtu {
@@ -5297,6 +5419,7 @@ impl PeerManager {
                     fec_ratio_pct,
                     cert_status,
                     allowed_ips,
+                    path: Some(Self::path_label(p).to_string()),
                     name: resolved_name.map(|r| r.name.clone()),
                     name_source: resolved_name.map(|r| r.source.as_str().to_string()),
                     name_collision: resolved_name.is_some_and(|r| r.name_collision),
@@ -5718,7 +5841,19 @@ impl PeerManager {
         // unwrap it before handing the plaintext `yip_rendezvous::Message`
         // bytes to `on_rdv`, then wrap only the peer-directed egress it
         // yields. Wrong key / wrong ptype ⇒ drop (fail-closed), never a panic.
-        if self.rdv_server_addrs.contains(&src) {
+        // One of the relay's other addresses (#568): only the answer to one
+        // of our probes is taken here. Anything else from it, or what does
+        // not unwrap as a relay message, takes the normal path (a peer may
+        // share the address).
+        if self.is_nat_probe_src(src) && !self.rdv_server_addrs.contains(&src) {
+            if let Some(key) = self.obf_key {
+                if let Some((yip_obf::RDV_TYPE, body)) = yip_obf::deobfuscate(&key, dg) {
+                    if self.on_nat_datagram(src, &body) {
+                        return DispatchOut::None;
+                    }
+                }
+            }
+        } else if self.rdv_server_addrs.contains(&src) {
             let Some(key) = self.obf_key else {
                 return DispatchOut::None;
             };
@@ -5860,6 +5995,12 @@ impl PeerManager {
         // rendezvous is configured (pure-2a: no server-addr check at all).
         if self.relays.slot_of(src).is_some() {
             return self.on_rdv(src, dg, now_ms);
+        }
+        // The answer to one of our NAT probes, from one of the relay's
+        // other addresses (#568). Anything else from there is handled as
+        // from anyone: a peer may share the address.
+        if self.is_nat_probe_src(src) && self.on_nat_datagram(src, dg) {
+            return DispatchOut::None;
         }
         if self.worker_refuses_handshake(dg[0]) {
             return DispatchOut::None;
@@ -6141,7 +6282,13 @@ impl PeerManager {
             }
         };
         let dgs = match action {
-            PathAction::Probe(addr) => self.begin_handshake(idx, addr, false, now_ms),
+            // The peer just looked us up: its Init is on the way and the
+            // packet waits for that session (#568).
+            PathAction::Probe(_) if self.nat_answer_wait(idx, now_ms) => None,
+            PathAction::Probe(addr) => {
+                self.nat_note_own_start(idx);
+                self.begin_handshake(idx, addr, false, now_ms)
+            }
             PathAction::Relay => {
                 let server = self.server_addr();
                 self.begin_handshake(idx, server, true, now_ms)
@@ -6292,16 +6439,7 @@ impl PeerManager {
             // the server can verify authenticity instead of trusting an
             // unauthenticated `counter` (#37 Task 5). Non-mesh keeps the
             // legacy `Register`.
-            let wall_ms = now_wall_clock_ms();
-            self.reg_seq = self.reg_seq.max(wall_ms).saturating_add(1);
-            let signed = self
-                .membership
-                .as_ref()
-                .map(|m| m.sign_registration(self.reg_seq));
-            if let Some(dg) = self.relays.get(i).and_then(|r| r.register(node, signed)) {
-                self.tick_egress.push(dg);
-            }
-            self.relays.registered(i, now_ms);
+            self.register_with(i, now_ms);
         }
         // TLS/REALITY relay-dial nodes send no `Lookup` (the relay only
         // relays), so they have no liveness signal: their one relay stays up.
@@ -6522,6 +6660,8 @@ impl PeerManager {
         if !self.relays.is_empty() {
             self.tick_relays(now_ms);
         }
+        // ── NAT classification and port prediction (#568) ─────────────────
+        self.tick_nat(now_ms);
 
         for i in 0..self.peers.len() {
             // ── proactive escalation of an in-flight direct/punch handshake ──
@@ -7116,6 +7256,15 @@ fn obf_pad_max(ptype: u8, dg_len: usize) -> usize {
     } else {
         room.min(OBF_DATA_PAD_MAX)
     }
+}
+
+/// #568: where the `next` epoch `conn_tag` of a peer sends: over the relay
+/// or directly to `addr`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct NextPath {
+    pub(super) conn_tag: u64,
+    pub(super) relay: bool,
+    pub(super) addr: SocketAddr,
 }
 
 /// The message that gives the other shards the epoch `dp`.

@@ -33,6 +33,15 @@ pub enum RdvEvent {
     Relayed { src: NodeId, payload: Vec<u8> },
     /// The looked-up peer is not registered.
     NotFound { node: NodeId },
+    /// The answer to a NAT probe (#568): a [`Message::Reflected`], for
+    /// [`crate::nat::NatProber::on_reflected`].
+    Reflected(Box<Message>),
+    /// A member's signed NAT observations (#568), with where the server
+    /// sees it. Verified by `PeerManager`, not here.
+    NatObs {
+        seen: SocketAddr,
+        obs: Box<yip_rendezvous::NatObservations>,
+    },
     /// Not a message we act on.
     Ignored,
 }
@@ -55,6 +64,11 @@ pub trait Rendezvous {
     fn relay(&mut self, src: NodeId, dst: NodeId, payload: &[u8]) -> EgressDatagram;
     fn parse(&self, dg: &[u8]) -> RdvEvent;
     fn server_addr(&self) -> SocketAddr;
+    /// Send this node's signed NAT observations (#568) to the server. UDP
+    /// servers only: `None` elsewhere.
+    fn nat_obs(&mut self, _obs: yip_rendezvous::NatObservations) -> Option<EgressDatagram> {
+        None
+    }
 }
 
 /// Talks to a single configured rendezvous+relay server.
@@ -96,6 +110,12 @@ impl Rendezvous for ConfiguredServerRendezvous {
     fn lookup(&mut self, node: NodeId) -> EgressDatagram {
         self.to_server(&Message::Lookup { node })
     }
+    fn nat_obs(&mut self, obs: yip_rendezvous::NatObservations) -> Option<EgressDatagram> {
+        Some(self.to_server(&Message::NatObs {
+            seen: None,
+            obs: Box::new(obs),
+        }))
+    }
     fn relay(&mut self, src: NodeId, dst: NodeId, payload: &[u8]) -> EgressDatagram {
         self.to_server(&Message::RelaySend {
             src,
@@ -120,6 +140,11 @@ impl Rendezvous for ConfiguredServerRendezvous {
             },
             Some(Message::RelayDeliver { src, payload }) => RdvEvent::Relayed { src, payload },
             Some(Message::NotFound { node }) => RdvEvent::NotFound { node },
+            Some(m @ Message::Reflected { .. }) => RdvEvent::Reflected(Box::new(m)),
+            Some(Message::NatObs {
+                seen: Some(seen),
+                obs,
+            }) => RdvEvent::NatObs { seen, obs },
             _ => RdvEvent::Ignored,
         }
     }
@@ -355,6 +380,74 @@ mod tests {
             matches!(r.parse(&buf), RdvEvent::Relayed { src, payload } if src == n && payload == vec![1, 2])
         );
         assert!(matches!(r.parse(&[0xFF]), RdvEvent::Ignored));
+        buf.clear();
+        let reflected = Message::Reflected {
+            txid: [1; 8],
+            applied: 0,
+            observed: a,
+            other_port: None,
+            other_ip: None,
+        };
+        encode(&reflected, &mut buf);
+        assert_eq!(r.parse(&buf), RdvEvent::Reflected(Box::new(reflected)));
+    }
+
+    /// #568: a member's NAT observations from the server parse with where it
+    /// sees the member; ours go only to a UDP server.
+    #[test]
+    fn nat_observations_parse_and_go_to_udp_servers_only() {
+        let cert = yip_membership::Cert {
+            version: 1,
+            member_pubkey: [7; 32],
+            member_sign_pubkey: [8; 32],
+            network_id: [9; 16],
+            not_before: 0,
+            not_after: 1,
+            tags: vec![],
+            ca_sig: [0; 64],
+        };
+        let obs = yip_rendezvous::NatObservations::sign(
+            cert,
+            3,
+            &["198.51.100.7:20001".parse().unwrap()],
+            &[8; 32],
+        );
+        let seen: SocketAddr = "198.51.100.7:20000".parse().unwrap();
+        let mut r = ConfiguredServerRendezvous::new(server());
+        let mut buf = Vec::new();
+        encode(
+            &Message::NatObs {
+                seen: Some(seen),
+                obs: Box::new(obs.clone()),
+            },
+            &mut buf,
+        );
+        assert_eq!(
+            r.parse(&buf),
+            RdvEvent::NatObs {
+                seen,
+                obs: Box::new(obs.clone())
+            }
+        );
+        // Client-to-server form: not something a server sends.
+        buf.clear();
+        encode(
+            &Message::NatObs {
+                seen: None,
+                obs: Box::new(obs.clone()),
+            },
+            &mut buf,
+        );
+        assert_eq!(r.parse(&buf), RdvEvent::Ignored);
+
+        let dg = r.nat_obs(obs.clone()).expect("UDP servers get them");
+        assert_eq!(dg.dst, server());
+        assert!(matches!(
+            yip_rendezvous::decode(&dg.bytes),
+            Some(Message::NatObs { seen: None, .. })
+        ));
+        let mut tls = TlsRelayRendezvous::new("203.0.113.9:443".parse().unwrap());
+        assert!(tls.nat_obs(obs).is_none());
     }
 
     #[test]

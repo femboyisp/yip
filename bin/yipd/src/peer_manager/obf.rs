@@ -336,6 +336,14 @@ impl PeerManager {
             self.rdv_server_addrs.first().copied(),
             self.rdv_server_addrs.get(1).copied(),
         ];
+        // The primary relay's other addresses (#568): a NAT probe to one is
+        // a relay message, chosen by what it is, not where it goes (a peer
+        // may share the address).
+        let probe_addrs = [
+            self.nat.probe_addrs.first().copied(),
+            self.nat.probe_addrs.get(1).copied(),
+            self.nat.probe_addrs.get(2).copied(),
+        ];
         let defense_active = self.traffic_defense.preset != yip_obf::TrafficDefensePreset::Off
             && !self.traffic_defense.buckets.is_empty();
         let max_budget = 1420.max(OBF_MTU_BUDGET);
@@ -347,7 +355,13 @@ impl PeerManager {
             if d.bytes.is_empty() {
                 return true;
             }
-            if servers.contains(&Some(d.dst)) {
+            let nat_probe = probe_addrs.contains(&Some(d.dst))
+                && d.bytes.len() == yip_rendezvous::REFLECT_LEN
+                && matches!(
+                    yip_rendezvous::decode(&d.bytes),
+                    Some(yip_rendezvous::Message::Reflect { .. })
+                );
+            if servers.contains(&Some(d.dst)) || nat_probe {
                 let Some(key) = self.obf_key else {
                     return true;
                 };

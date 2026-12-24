@@ -445,7 +445,10 @@ impl PeerManager {
     /// egress into `tick_egress`. Only called when a rendezvous is configured.
     pub(super) fn drive_path_idle(&mut self, idx: usize, now_ms: u64) {
         match self.peers[idx].path.advance(now_ms) {
+            // The peer just looked us up: its Init is on the way (#568).
+            PathAction::Probe(_) if self.nat_answer_wait(idx, now_ms) => {}
             PathAction::Probe(addr) => {
+                self.nat_note_own_start(idx);
                 if let Some(dgs) = self.begin_handshake(idx, addr, false, now_ms) {
                     self.tick_egress.extend(dgs);
                 }
@@ -723,6 +726,7 @@ impl PeerManager {
         if self.num_shards <= 1 {
             return;
         }
+        let direct = !self.rdv_server_addrs.contains(&src);
         let peer_pk = self.peers[idx].pubkey;
         let PeerSessionState::Established(epochs) = &mut self.peers[idx].state else {
             return;
@@ -731,6 +735,7 @@ impl PeerManager {
             self.shard_msgs.push(ShardMsg::EpochConfirmed {
                 peer_pk,
                 conn_tag: epochs.conn_tag(),
+                direct,
             });
         }
         // Each of the (at most three) epochs holds at most two: an opened
@@ -827,6 +832,8 @@ impl PeerManager {
             self.peers[idx].session_obf_key = obf;
             self.note_rekey();
             self.metrics.set_current_epoch(ep);
+            let direct = !self.rdv_server_addrs.contains(&src);
+            self.follow_next_path(idx, direct, now_ms);
         }
         if let Some(heard) = heard {
             self.heard_from(idx, src, heard.path_ack, now_ms);
@@ -1018,6 +1025,8 @@ impl PeerManager {
                 self.peers[idx].session_obf_key = obf;
                 self.note_rekey();
                 self.metrics.set_current_epoch(ep);
+                let direct = !self.rdv_server_addrs.contains(&src);
+                self.follow_next_path(idx, direct, now_ms);
             }
             if rec_diff > 0 {
                 self.metrics.record_fec_recovered(rec_diff);

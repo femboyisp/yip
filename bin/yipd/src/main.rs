@@ -188,6 +188,26 @@ fn write_cli_usage(subcmd: &str, out: &mut dyn std::io::Write) -> std::io::Resul
             writeln!(out, "      --json              Output raw JSON")?;
             writeln!(out, "  -h, --help              Print help")?;
         }
+        "nat" => {
+            writeln!(out, "Usage: yipctl nat [OPTIONS]")?;
+            writeln!(out)?;
+            writeln!(
+                out,
+                "Display this node's NAT type (RFC 4787 mapping and filtering), found by"
+            )?;
+            writeln!(
+                out,
+                "probing the primary UDP relay, and every probe the classification rests on."
+            )?;
+            writeln!(out)?;
+            writeln!(out, "Options:")?;
+            writeln!(
+                out,
+                "  -c, --control <SOCKET>  Path to yipd UNIX control socket"
+            )?;
+            writeln!(out, "      --json              Output raw JSON")?;
+            writeln!(out, "  -h, --help              Print help")?;
+        }
         "metrics" => {
             writeln!(out, "Usage: yipctl metrics [OPTIONS]")?;
             writeln!(out)?;
@@ -664,6 +684,10 @@ fn write_cli_usage(subcmd: &str, out: &mut dyn std::io::Write) -> std::io::Resul
                 "  xdp       Inspect eBPF XDP telemetry or configure hardware offload mode"
             )?;
             writeln!(out, "  metrics   Display runtime metrics and telemetry")?;
+            writeln!(
+                out,
+                "  nat       Display this node's NAT type and the probes behind it"
+            )?;
             writeln!(out, "  routes    Display live mesh overlay routing table")?;
             writeln!(out, "  topology  Display mesh topology graph projection")?;
             writeln!(
@@ -1361,6 +1385,7 @@ fn client_subcommand(
             }
         }
         "metrics" => control::show_metrics(&mut ask, json, out).map_err(cli_io),
+        "nat" => control::nat_status(&mut ask, json, out).map_err(cli_io),
         "xdp" => {
             let action = positional.first().map(|s| s.as_str()).unwrap_or("status");
             match action {
@@ -1853,6 +1878,7 @@ fn run() -> std::io::Result<()> {
             Some("topology") => return run_client_subcommand("topology", args),
             Some("split") | Some("split-tunnel") => return run_client_subcommand("split", args),
             Some("metrics") => return run_client_subcommand("metrics", args),
+            Some("nat") => return run_client_subcommand("nat", args),
             Some("crypto") => return run_client_subcommand("crypto", args),
             Some("xdp") => return run_client_subcommand("xdp", args),
             Some("reload") => return run_client_subcommand("reload", args),
@@ -1891,6 +1917,7 @@ fn run() -> std::io::Result<()> {
         Some("topology") => run_client_subcommand("topology", args),
         Some("split") | Some("split-tunnel") => run_client_subcommand("split", args),
         Some("metrics") => run_client_subcommand("metrics", args),
+        Some("nat") => run_client_subcommand("nat", args),
         Some("crypto") => run_client_subcommand("crypto", args),
         Some("xdp") => run_client_subcommand("xdp", args),
         Some("reload") => run_client_subcommand("reload", args),
@@ -2952,6 +2979,7 @@ mod tests {
             ("status", "Usage: yipctl status [OPTIONS]"),
             ("peers", "Usage: yipctl peers [OPTIONS]"),
             ("metrics", "Usage: yipctl metrics [OPTIONS]"),
+            ("nat", "Usage: yipctl nat [OPTIONS]"),
             ("top", "Usage: yipctl top [OPTIONS]"),
             ("ping", "Usage: yipctl ping <PEER> [OPTIONS]"),
             ("trace", "Usage: yipctl trace <PEER> [OPTIONS]"),
@@ -2986,7 +3014,7 @@ mod tests {
         }
         let mut full = Vec::new();
         write_cli_usage("", &mut full).unwrap();
-        assert_eq!(String::from_utf8(full).unwrap().lines().count(), 28);
+        assert_eq!(String::from_utf8(full).unwrap().lines().count(), 29);
         let mut out = Vec::new();
         write_daemon_usage(&mut out).unwrap();
         let text = String::from_utf8(out).unwrap();

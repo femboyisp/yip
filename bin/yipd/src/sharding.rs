@@ -664,7 +664,12 @@ pub enum ShardMsg {
     /// Control packet opened by another shard, for this one to act on as well.
     SharedControl(SharedControlMsg),
     /// Another shard saw the peer use a rekey's new epoch: switch to it.
-    EpochConfirmed { peer_pk: [u8; 32], conn_tag: u64 },
+    EpochConfirmed {
+        peer_pk: [u8; 32],
+        conn_tag: u64,
+        /// The packet that confirmed it came directly, not over the relay.
+        direct: bool,
+    },
     /// Another shard found the step clock of epoch `conn_tag` out of line
     /// with the peer's: shard 0 rekeys.
     ForceRekey { peer_pk: [u8; 32], conn_tag: u64 },
@@ -702,6 +707,9 @@ pub enum ShardMsg {
     /// shards forward datagrams from these addresses to shard 0 and send
     /// relayed egress to them. Sent before any `RelayVia` that names one.
     RelayAddrs(Vec<std::net::SocketAddr>),
+    /// The primary relay's other addresses, which answer NAT probes (#568):
+    /// worker shards forward datagrams from them to shard 0.
+    NatProbeAddrs(Vec<std::net::SocketAddr>),
     /// Shard 0 changed a peer's cert routes after the directory moved a
     /// mesh IPv4's owner: worker shards, which hold no directory, take the
     /// new set as is (a superseded or expired holder's `/32` withdrawn).
@@ -1136,6 +1144,13 @@ pub(crate) fn share_with_shards<const CAP: usize>(
                         stuck.push(i);
                     }
                 }
+                // Only the latest list counts.
+                ShardMsg::NatProbeAddrs(addrs) => {
+                    owed.retain(|o| !matches!(o, ShardMsg::NatProbeAddrs(_)));
+                    if owe(owed, ShardMsg::NatProbeAddrs(addrs)) {
+                        stuck.push(i);
+                    }
+                }
                 // Only the latest address counts.
                 ShardMsg::PeerRoamed { peer_pk, addr } => {
                     owed.retain(
@@ -1295,8 +1310,12 @@ pub(crate) fn apply_peer_msg(
     match msg {
         ShardMsg::SessionEpoch(epoch) => manager.install_shard_epoch(epoch, now_ms),
         ShardMsg::SessionDropped(pk) => manager.drop_shard_session(pk, now_ms),
-        ShardMsg::EpochConfirmed { peer_pk, conn_tag } => {
-            manager.confirm_shard_epoch(peer_pk, *conn_tag, now_ms);
+        ShardMsg::EpochConfirmed {
+            peer_pk,
+            conn_tag,
+            direct,
+        } => {
+            manager.confirm_shard_epoch(peer_pk, *conn_tag, *direct, now_ms);
         }
         ShardMsg::PeerRoamed { peer_pk, addr } => manager.follow_roam(peer_pk, *addr),
         ShardMsg::PeerRemoval(pk) | ShardMsg::RemovePeer(pk) => {
@@ -1319,6 +1338,7 @@ pub(crate) fn apply_peer_msg(
         }
         ShardMsg::RelayVia { peer_pk, addr } => manager.set_relay_via(*peer_pk, *addr),
         ShardMsg::RelayAddrs(addrs) => manager.set_rdv_server_addrs(addrs.clone()),
+        ShardMsg::NatProbeAddrs(addrs) => manager.set_nat_probe_addrs(addrs.clone()),
         ShardMsg::CertRoutesV4 {
             peer_pk,
             routes,
@@ -2261,6 +2281,7 @@ pub fn run_sharded(config: Config, num_shards: usize) -> io::Result<()> {
                                     }
                                     ShardMsg::RelayVia { .. }
                                     | ShardMsg::RelayAddrs(_)
+                                    | ShardMsg::NatProbeAddrs(_)
                                     | ShardMsg::CertRoutesV4 { .. } => {
                                         apply_peer_msg(&mut manager, msg, cached_now_ms);
                                     }
@@ -2391,6 +2412,7 @@ mod tests {
         let confirm = ShardMsg::EpochConfirmed {
             peer_pk: p,
             conn_tag: 3,
+            direct: true,
         };
         let roam = ShardMsg::PeerRoamed {
             peer_pk: p,

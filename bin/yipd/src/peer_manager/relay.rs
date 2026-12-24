@@ -269,20 +269,33 @@ impl PeerManager {
                         // Within a lookup round the first relay to answer
                         // drives punching; the others only add to `found`.
                         let first = *track.answered_by.get_or_insert(slot) == slot;
+                        // A handshake moved to where the peer's Init came
+                        // from (#568) is not moved back meanwhile.
                         if first
                             && !matches!(self.peers[idx].state, PeerSessionState::Established(_))
+                            && !self.nat_retarget_active(idx)
                         {
+                            // Where the relay sees the peer, checked like any
+                            // observation (#568): a private address only
+                            // from a private relay.
+                            let addr_ok = super::nat::observation_ok(addr, Some(src));
                             match (self.membership.as_ref(), record.as_deref()) {
                                 (Some(_), Some(r)) => {
-                                    self.peers[idx].path.on_peer_candidate(addr, now_ms);
+                                    if addr_ok {
+                                        self.peers[idx].path.on_peer_candidate(addr, now_ms);
+                                    }
                                     for ep in r.endpoints.iter().rev() {
                                         if !ep.ip().is_unspecified() && ep.port() != 0 {
                                             self.peers[idx].path.on_peer_candidate(*ep, now_ms);
                                         }
                                     }
+                                    self.nat_on_peer_record(idx, src, addr, r, now_ms);
                                 }
                                 _ => {
-                                    self.peers[idx].path.on_peer_candidate(addr, now_ms);
+                                    self.nat_note_seen(idx, src, addr, now_ms);
+                                    if addr_ok {
+                                        self.peers[idx].path.on_peer_candidate(addr, now_ms);
+                                    }
                                 }
                             }
                         }
@@ -312,7 +325,12 @@ impl PeerManager {
                     }
                     // As for a lookup answer: the first relay to hint in a
                     // round drives punching; the others only add to `found`.
-                    if verified && *track.answered_by.get_or_insert(slot) == slot {
+                    if verified
+                        && *track.answered_by.get_or_insert(slot) == slot
+                        && !self.nat_retarget_active(idx)
+                        && super::nat::observation_ok(addr, Some(src))
+                    {
+                        self.nat_note_seen(idx, src, addr, now_ms);
                         self.peers[idx].path.on_peer_candidate(addr, now_ms);
                         // Open our own binding toward `addr` immediately so the
                         // two NATs punch simultaneously — but only if we are not
@@ -348,6 +366,18 @@ impl PeerManager {
                 }
                 DispatchOut::None
             }
+            RdvEvent::Reflected(m) => {
+                self.nat.prober.on_reflected(src, &m);
+                DispatchOut::None
+            }
+            RdvEvent::NatObs { seen, obs } => match self.nat_on_peer_obs(src, seen, &obs, now_ms) {
+                Some(dgs) => {
+                    self.egress.clear();
+                    self.egress.extend(dgs);
+                    DispatchOut::Udp(&self.egress)
+                }
+                None => DispatchOut::None,
+            },
             RdvEvent::Ignored => DispatchOut::None,
         }
     }
@@ -857,6 +887,8 @@ impl PeerManager {
             self.peers[idx].session_obf_key = obf;
             self.note_rekey();
             self.metrics.set_current_epoch(ep);
+            self.share_epoch_confirmed(idx, false);
+            self.follow_next_path(idx, false, now_ms);
         }
         self.egress.clear();
         for b in udp {
