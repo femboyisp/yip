@@ -427,10 +427,15 @@ and reordered columns are what netem did on a wire on Linux 6.18, with each
 profile's full spec and tbf (`tests/netem-check.sh --profiles`: qdisc counters
 over 300,000 packets; a sequenced probe of 20,000 packets at 4,000 packets/s,
 where a packet counts as reordered if it arrived before one with a lower
-sequence number). Every run measures loss, reorder and the mean bytes per skb
-entering netem again, per profile and direction. A profile off its stated rate,
-or whose netem saw GSO batches, is INVALID: its numbers are left out of every
-table and line, and `STRICT=1` makes the run exit 1. Notes:
+sequence number). Every run measures loss and reorder again, per profile and
+direction, and checks that no GSO batches reached netem (mean bytes per skb at
+most one frame, and netem saw no more packets than entered the wire), that
+nothing dropped on the path outside netem, that the offloads are still off and
+that the cell had enough packets to tell its stated loss from none. A profile
+that fails any check is INVALID: its numbers are left out of every table and
+line, the table says why, and `STRICT=1` makes the run exit 1 (a driver that
+voids and reruns a round with `netem_round_void` passes if the rerun is clean;
+the voids are still counted and printed). Notes:
 
 - **Every profile with jitter reorders most packets**, not only `reorder` and
   `metro-congested`: each packet gets its own delay, so later packets overtake

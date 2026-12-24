@@ -11,14 +11,16 @@
 #       ("-" for nothing stated, or no tbf)
 #   netem-check.sh --gso-control
 #       the batch check's positive control: UDP GSO batches through the wire
-#       with the sender's offloads on must fail it, and pass with them off
+#       with the sender's offloads on must fail it, also batches of 60-byte
+#       segments whose mean size is under one frame (the packet counts catch
+#       those), and single packets with the offloads off must pass
 #   netem-check.sh --can-run
 #       exit 0 if netem on a wire works here, else 1
 #
 # For each spec, applied with its tbf as run-chaos-compare.sh does: the loss
-# of N_LOSS packets sent at BLAST_PPS (qdisc counters, drops on the path
-# outside netem added, the tbf's own drops left out), the mean bytes per skb
-# entering netem, and the share of N_REORDER probe packets at PPS reordered
+# of N_LOSS packets sent at BLAST_PPS (qdisc counters, the tbf's own drops
+# left out), the batch check, drops on the path outside netem (any voids the
+# spec), the offloads read back, and the share of N_REORDER probe packets at PPS reordered
 # (netem_probe.py, for every spec with a delay). Each is checked against the
 # stated rate (netem-lib.sh). Exit status 1 if any check is INVALID.
 #   N_LOSS=300000 BLAST_PPS=50000 N_REORDER=20000 PPS=4000
@@ -111,17 +113,18 @@ build_wire
 
 if [ "${1:-}" = "--gso-control" ]; then
     bad=0
-    echo "| sender offloads | bytes/skb at netem | check |"
-    echo "|---|---|---|"
-    for off in on off; do
+    echo "| sender offloads | GSO segment bytes | bytes/skb at netem | skbs in | packets netem saw | batch check | offloads read back |"
+    echo "|---|---|---|---|---|---|---|"
+    for c in "on 1200" "on 60" "off 1200"; do
+        read -r off seg <<<"$c"
         ip netns exec "$NS_A" ethtool -K "$VA" gso "$off" tx-udp-segmentation "$off" >/dev/null 2>&1 || true
         shape "loss 1%" -
         sleep 0.2
         netem_cell_begin g "$NS_A" "$VA"
-        blast 50000 20000 0 1200
+        blast 50000 20000 0 "$seg"
         sleep 0.3
-        netem_cell_end g "$NS_A" "$VA" - "loss 1%"
-        echo "| $off | $NETEM_CELL_SKB | $NETEM_CELL_SKB_CHECK |"
+        netem_cell_end g "$NS_A" "$VA" - "loss 1%" 2>/dev/null
+        echo "| $off | $seg | $NETEM_CELL_SKB | $NETEM_CELL_IN | $NETEM_CELL_PACKETS | $NETEM_CELL_SKB_CHECK | $NETEM_CELL_OFFLOAD_CHECK |"
         want=ok; [ "$off" = on ] && want=INVALID
         [ "$NETEM_CELL_SKB_CHECK" = "$want" ] || bad=1
     done
@@ -138,12 +141,12 @@ else
 fi
 
 bad=0
-echo "| profile | netem spec | tbf | loss stated % | measured % | packets | check | bytes/skb | check | dropped outside netem | reorder stated % | measured % | packets | check |"
-echo "|---|---|---|---|---|---|---|---|---|---|---|---|---|---|"
+echo "| profile | netem spec | tbf | loss stated % | measured % | packets | check | bytes/skb | check | dropped outside netem | reorder stated % | measured % | packets | check | INVALID because |"
+echo "|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|"
 for arg in "${specs[@]}"; do
     IFS='|' read -r s_loss s_reo spec tbf name <<<"$arg"
     tbf="${tbf:--}"; name="${name:--}"
-    loss="N/A"; n=0; lc=n/a; skb=N/A; sc=n/a; drops=N/A
+    loss="N/A"; n=0; lc=n/a; skb=N/A; sc=n/a; drops=N/A; why=-
     if [ "$s_loss" != "-" ]; then
         shape "$spec" "$tbf"
         sleep 0.2
@@ -153,7 +156,7 @@ for arg in "${specs[@]}"; do
         sleep 1
         netem_cell_end l "$NS_A" "$VA" "$s_loss" "$spec"
         loss="$NETEM_CELL_LOSS"; n="$NETEM_CELL_PACKETS"; lc="$NETEM_CELL_LOSS_CHECK"
-        skb="$NETEM_CELL_SKB"; sc="$NETEM_CELL_SKB_CHECK"; drops="$NETEM_CELL_DROPS"
+        skb="$NETEM_CELL_SKB"; sc="$NETEM_CELL_SKB_CHECK"; drops="$NETEM_CELL_DROPS"; why="$NETEM_CELL_WHY"
     fi
     reo="N/A"; rn=0
     # Reorder is measured wherever packets are delayed, checked where stated.
@@ -164,7 +167,10 @@ for arg in "${specs[@]}"; do
         reo="$(probe_field "$line" reordered_pct)"; rn="$(probe_field "$line" received)"
     fi
     rc="$(netem_check "$s_reo" "$reo" "$rn")"
-    [ "$lc" != INVALID ] && [ "$sc" != INVALID ] && [ "$rc" != INVALID ] || bad=1
-    echo "| $name | \`$spec\` | $tbf | $s_loss | $loss | $n | $lc | $skb | $sc | $drops | $s_reo | $reo | $rn | $rc |"
+    if [ "$rc" = INVALID ]; then
+        if [ "$why" = - ]; then why=reorder; else why+=" reorder"; fi
+    fi
+    [ "$why" = - ] || bad=1
+    echo "| $name | \`$spec\` | $tbf | $s_loss | $loss | $n | $lc | $skb | $sc | $drops | $s_reo | $reo | $rn | $rc | $why |"
 done
 exit "$bad"

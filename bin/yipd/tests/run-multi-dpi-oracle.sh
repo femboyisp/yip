@@ -1455,6 +1455,73 @@ format_verdict_table() {
 # Main CLI & Dispatcher
 # -----------------------------------------------------------------------------
 
+# -----------------------------------------------------------------------------
+# Output folder handling for runs as root
+# -----------------------------------------------------------------------------
+
+# oracle_safe_out_dir <dir>: create <dir> if needed and print its canonical
+# path, or fail. Every folder on the canonical path must belong to root or to
+# the calling user (SUDO_UID, else our uid); a folder others can write must be
+# sticky, and <dir> itself may not be writable by others at all. The existing
+# part of the path is checked before anything is created under it, so no
+# trailing slash, link in a parent folder or later swap can redirect it.
+oracle_safe_out_dir() {
+    local dir="${1:?Usage: oracle_safe_out_dir <dir>}" caller="${SUDO_UID:-$(id -u)}"
+    local head="$dir" canon c owner perm
+    while [ ! -e "$head" ]; do
+        head="$(dirname -- "$head")"
+    done
+    canon="$(realpath -e -- "$head")" || return 1
+    c="$canon"
+    while :; do
+        owner="$(stat -c %u -- "$c")" || return 1
+        perm="$(stat -c %A -- "$c")" || return 1
+        local bad=false
+        { [ "$owner" != 0 ] && [ "$owner" != "$caller" ]; } && bad=true
+        [ -d "$c" ] || bad=true
+        if { [ "${perm:5:1}" = w ] || [ "${perm:8:1}" = w ]; } && [ "${perm:9:1}" != t ] && [ "${perm:9:1}" != T ]; then
+            bad=true
+        fi
+        if [ "$bad" = true ]; then
+            echo "Error: refusing output directory '$dir' as root: '$c' belongs to another user, is not a folder, or others can write it ($perm, uid $owner)" >&2
+            return 1
+        fi
+        [ "$c" = / ] && break
+        c="$(dirname -- "$c")"
+    done
+    mkdir -p -- "$dir" || return 1
+    canon="$(realpath -e -- "$dir")" || return 1
+    perm="$(stat -c %A -- "$canon")"; owner="$(stat -c %u -- "$canon")"
+    if { [ "$owner" != 0 ] && [ "$owner" != "$caller" ]; } || [ "${perm:5:1}" = w ] || [ "${perm:8:1}" = w ]; then
+        echo "Error: refusing output directory '$dir' as root: others can write it ($perm, uid $owner)" >&2
+        return 1
+    fi
+    printf '%s\n' "$canon"
+}
+
+# oracle_publish <work_dir> <out_dir>: copy the finished files of this run to
+# <out_dir> without following links. Modes are set on the copies in the work
+# folder only (readable, not writable, by others), so files already in
+# <out_dir> keep theirs.
+oracle_publish() {
+    local work="${1:?Usage: oracle_publish <work_dir> <out_dir>}" out="${2:?}" e
+    find "$work" -mindepth 1 \( -type f -o -type d \) -exec chmod u=rwX,go=rX {} + || return 1
+    # Folders already in <out_dir> are reused as they are (mode untouched);
+    # a link where this run puts a folder is replaced by a new folder.
+    while IFS= read -r -d '' e; do
+        local rel="${e#"$work"/}"
+        if [ -L "$out/$rel" ] || { [ -e "$out/$rel" ] && [ ! -d "$out/$rel" ]; }; then
+            rm -f -- "$out/$rel" || return 1
+        fi
+        [ -d "$out/$rel" ] || mkdir -m 0755 -- "$out/$rel" || return 1
+    done < <(find "$work" -mindepth 1 -type d -print0 | sort -z)
+    while IFS= read -r -d '' e; do
+        local rel="${e#"$work"/}"
+        cp --no-dereference --remove-destination --preserve=mode,timestamps -- "$e" "$out/$rel" || return 1
+    done < <(find "$work" -mindepth 1 ! -type d -print0)
+    echo "Results copied to $out"
+}
+
 main() {
     trap cleanup_all EXIT INT TERM
 
@@ -1528,25 +1595,22 @@ main() {
         esac
     done
 
-    # Resolve output directory
-    local own_out_dir=false
+    # Resolve output directory. As root, every file is written into a fresh
+    # 0700 work folder of root's and only the finished files are copied to a
+    # caller-supplied out_dir at the end (oracle_publish), into a folder that
+    # oracle_safe_out_dir has checked along its whole canonical path.
+    local own_out_dir=false work_dir
     if [ -z "$out_dir" ]; then
         out_dir="$(mktemp -d /tmp/yipd-multi-dpi-oracle.XXXXXX)"
         own_out_dir=true
+        work_dir="$out_dir"
+    elif [ "$(id -u)" -eq 0 ]; then
+        out_dir="$(oracle_safe_out_dir "$out_dir")" || exit 1
+        work_dir="$(mktemp -d)"
+        register_cleanup_dir "$work_dir"
     else
         mkdir -p "$out_dir"
-    fi
-    # As root, never write into a folder another user could plant links in:
-    # the output folder may not be a symlink, must belong to root or to the
-    # user who ran sudo, and may not be writable by group or others.
-    if [ "$(id -u)" -eq 0 ] && [ "$own_out_dir" = false ]; then
-        local owner perm
-        owner="$(stat -c %u "$out_dir")"; perm="$(stat -c %A "$out_dir")"
-        if [ -L "$out_dir" ] || { [ "$owner" != 0 ] && [ "$owner" != "${SUDO_UID:-0}" ]; } \
-            || [ "${perm:5:1}" = w ] || [ "${perm:8:1}" = w ]; then
-            echo "Error: refusing output directory '$out_dir' as root: it is a symlink, belongs to another user, or others can write it ($perm, uid $owner)"
-            exit 1
-        fi
+        work_dir="$out_dir"
     fi
 
     # Handle PCAP directory ingestion
@@ -1588,17 +1652,14 @@ main() {
                 exit 1
             fi
 
-            # tcpdump runs with -Z root and writes into a fresh 0700 folder of
-            # root's, so no path it opens can be a planted link; the pcaps are
-            # copied to <out_dir>/pcaps afterwards, never through a link.
-            mkdir -p "$out_dir"
-            local pcap_capture_dir
-            pcap_capture_dir="$(mktemp -d)"
-            register_cleanup_dir "$pcap_capture_dir"
-            obf_pcap="$pcap_capture_dir/raw-obf.pcap"
-            quic_pcap="$pcap_capture_dir/quic.pcap"
-            tls_pcap="$pcap_capture_dir/tls.pcap"
-            relay_pcap="$pcap_capture_dir/relay.pcap"
+            # tcpdump runs with -Z root and writes into work_dir/pcaps: a
+            # fresh 0700 folder of root's, so no path it opens can be a
+            # planted link.
+            mkdir -p "$work_dir/pcaps"
+            obf_pcap="$work_dir/pcaps/raw-obf.pcap"
+            quic_pcap="$work_dir/pcaps/quic.pcap"
+            tls_pcap="$work_dir/pcaps/tls.pcap"
+            relay_pcap="$work_dir/pcaps/relay.pcap"
 
             echo "=== Executing Live Netns Capture Pipeline ==="
             echo "[capture 1/4] raw-obf -> $obf_pcap"
@@ -1613,26 +1674,6 @@ main() {
             echo "[capture 4/4] relay -> $relay_pcap"
             capture_relay "$yipd_bin" "$rdv_bin" "$relay_pcap"
 
-            local out_pcaps="$out_dir/pcaps" f
-            if [ -L "$out_pcaps" ] || { [ -e "$out_pcaps" ] && [ ! -d "$out_pcaps" ]; }; then
-                echo "Error: '$out_pcaps' is not a plain directory"
-                exit 1
-            fi
-            mkdir -p "$out_pcaps"
-            for f in "$pcap_capture_dir"/*.pcap; do
-                [ -f "$f" ] || continue
-                # --remove-destination: a link already at the name is
-                # replaced, not written through.
-                cp --no-dereference --remove-destination "$f" "$out_pcaps/"
-            done
-            obf_pcap="$out_pcaps/raw-obf.pcap"
-            quic_pcap="$out_pcaps/quic.pcap"
-            tls_pcap="$out_pcaps/tls.pcap"
-            relay_pcap="$out_pcaps/relay.pcap"
-
-            # Readable, not writable, by the user who asked for the run (the
-            # folder was checked above; chmod -R does not follow links).
-            chmod -R u=rwX,go=rX "$out_dir" 2>/dev/null || true
             echo "=== Live Netns Captures Completed ==="
         else
             echo "Error: no PCAP inputs provided and no yipd binary specified."
@@ -1643,6 +1684,7 @@ main() {
 
     echo "=== Running Multi-Engine DPI Oracle ==="
     echo "Output directory: $out_dir"
+    [ "$work_dir" = "$out_dir" ] || echo "Work directory:   $work_dir (copied to the output directory at the end)"
     echo "TLS Target SNI:   $TLS_SNI"
 
     local pcap_map=(
@@ -1663,13 +1705,13 @@ main() {
         echo "PCAP file: $pcap"
 
         local v_ndpi v_tshark v_suricata v_zeek
-        v_ndpi="$(eval_ndpi "$transport" "$pcap" "$out_dir")"
+        v_ndpi="$(eval_ndpi "$transport" "$pcap" "$work_dir")"
         echo "  nDPI:     $v_ndpi"
-        v_tshark="$(eval_tshark "$transport" "$pcap" "$out_dir")"
+        v_tshark="$(eval_tshark "$transport" "$pcap" "$work_dir")"
         echo "  tshark:   $v_tshark"
-        v_suricata="$(eval_suricata "$transport" "$pcap" "$out_dir")"
+        v_suricata="$(eval_suricata "$transport" "$pcap" "$work_dir")"
         echo "  Suricata: $v_suricata"
-        v_zeek="$(eval_zeek "$transport" "$pcap" "$out_dir")"
+        v_zeek="$(eval_zeek "$transport" "$pcap" "$work_dir")"
         echo "  Zeek:     $v_zeek"
 
         verdict_args+=("${t_key}_ndpi=$v_ndpi")
@@ -1678,8 +1720,14 @@ main() {
         verdict_args+=("${t_key}_zeek=$v_zeek")
     done
 
-    format_verdict_table "$out_dir" "${verdict_args[@]}"
-    local rc=$?
+    local rc=0
+    format_verdict_table "$work_dir" "${verdict_args[@]}" || rc=$?
+    if [ "$work_dir" != "$out_dir" ]; then
+        oracle_publish "$work_dir" "$out_dir" || rc=1
+    elif [ "$own_out_dir" = true ]; then
+        # Our own mktemp folder: readable by the user who asked for the run.
+        chmod -R u=rwX,go=rX "$out_dir" 2>/dev/null || true
+    fi
     exit $rc
 }
 

@@ -15,12 +15,13 @@
 #   wire  netem in a wire namespace between the ends (netem_wire_link in
 #         netem-lib.sh), where every packet is single, with the rate in a tbf
 #         under it. A queue the sender overfills drops packets there, as at a
-#         real bottleneck. Measured and reported, NOT GATING YET: yipd adds
-#         repair for drops at a full queue, which pushes the clean-path wire
-#         ratio above MAX_CLEAN_WIRE_RATIO. Once a yipd meets the ratio on the
-#         wire, the wire becomes the gate. Each wire run checks that netem saw
-#         single packets and dropped the stated share of them; a run that
-#         fails either is INVALID (netem_valid false, numbers left out of the
+#         real bottleneck. Measured and reported, NOT GATING YET: yipd puts
+#         more bytes on the wire when the queue overflows; cause not yet
+#         separated. That pushes the clean-path wire ratio above
+#         MAX_CLEAN_WIRE_RATIO. Once a yipd meets the ratio on the wire, the
+#         wire becomes the gate. Each wire run checks that netem saw single
+#         packets, dropped the stated share of them, and that nothing dropped
+#         outside netem (netem-lib.sh); a run that fails any is INVALID (netem_valid false, numbers left out of the
 #         table, and with STRICT=1 the script exits 1). Each wire run also
 #         records the queue (bytes and ms), the bandwidth-delay product and
 #         the drops at the queue.
@@ -333,14 +334,14 @@ for rtt in $RTTS; do
                 fi
                 out="$(in_b timeout $((DURATION + 30)) iperf3 -c 10.9.0.1 -C "$cc" -t "$DURATION" -J --get-server-output 2>"$WORK/client.err" || true)"
                 after="$(wire_bytes)"
-                valid=true; ack_loss=N/A; NETEM_CELL_LOSS=N/A; NETEM_CELL_SKB=N/A; NETEM_CELL_QUEUE_DROPS=N/A
+                valid=true; ack_loss=N/A; ack_why=-; NETEM_CELL_LOSS=N/A; NETEM_CELL_SKB=N/A; NETEM_CELL_QUEUE_DROPS=N/A
                 if [ "$SETUP" = wire ]; then
                     netem_cell_end acks "$NS_A" e0 "$loss" "loss $loss%"
-                    ack_loss="$NETEM_CELL_LOSS"; valid="$NETEM_CELL_VALID"
+                    ack_loss="$NETEM_CELL_LOSS"; ack_why="$NETEM_CELL_WHY"; valid="$NETEM_CELL_VALID"
                     netem_cell_end data "$NS_B" e0 "$loss" "loss $loss%"
                     [ "$NETEM_CELL_VALID" = true ] || valid=false
                 fi
-                [ "$valid" = true ] || echo "[invalid] rtt=${rtt}ms loss=${loss}% cc=$cc run=$run: netem data ${NETEM_CELL_LOSS}% of $NETEM_CELL_PACKETS ($NETEM_CELL_LOSS_CHECK, $NETEM_CELL_DROPS of them dropped outside netem), ${NETEM_CELL_SKB} bytes/skb ($NETEM_CELL_SKB_CHECK); acks ${ack_loss}%"
+                [ "$valid" = true ] || echo "[invalid] rtt=${rtt}ms loss=${loss}% cc=$cc run=$run: netem data ${NETEM_CELL_LOSS}% of $NETEM_CELL_PACKETS ($NETEM_CELL_LOSS_CHECK), $NETEM_CELL_DROPS dropped outside netem, ${NETEM_CELL_SKB} bytes/skb, $NETEM_CELL_IN skbs in, INVALID because: $NETEM_CELL_WHY; acks ${ack_loss}%, INVALID because: $ack_why"
                 [ -z "$sampler" ] || kill "$sampler" 2>/dev/null || true
                 kill "$server" 2>/dev/null || true
                 wait "$server" 2>/dev/null || true
@@ -359,7 +360,7 @@ for rtt in $RTTS; do
                            .run = (if $b == 0 then .run + 1 else 0 end) | .max = ([.max, .run] | max))
                         | .max)
                     ] | @tsv' <<<"$out" 2>/dev/null)"; then
-                    echo "| $rtt | $loss | $cc | $run | FAILED | | | | |"
+                    echo "| $SETUP | $rtt | $loss | $cc | $run | FAILED | | | | | | | |"
                     bad_run "$cell: iperf3 produced no result:" \
                         "client: $(jq -r '.error // "no error"' <<<"$out" 2>/dev/null) $(head -c 200 "$WORK/client.err")" \
                         "server: $(jq -r '.error // "no error"' "$WORK/server.json" 2>/dev/null)"
@@ -415,14 +416,14 @@ done
 
 echo ""
 echo "Setups: veth (netem on each end's veth, as before) gates; wire (netem between the ends, every packet single) is measured,"
-echo "not gating yet: yipd adds repair for drops at a full queue. Queue: ${RATE_MBIT} Mbit/s for ${WIRE_QUEUE_MS:-2*(rtt+50) - rtt/2} ms;"
+echo "not gating yet: more bytes on the wire when the queue overflows; cause not yet separated. Queue: ${RATE_MBIT} Mbit/s for ${WIRE_QUEUE_MS:-2*(rtt+50) - rtt/2} ms;"
 echo "bandwidth-delay product: ${RATE_MBIT} Mbit/s * rtt. Wire checks that would have failed: $NOT_GATING."
 netem_void_summary
 if [ -n "$OUTPUT_JSON" ]; then
     jq -s --argjson rate "$RATE_MBIT" --argjson secs "$DURATION" --arg shards "$SHARDS" \
         --argjson ng "$NOT_GATING" --argjson voided "$NETEM_CELLS_INVALID" --argjson checked "$NETEM_CELLS_CHECKED" \
         '{benchmark:"high-rtt",rate_mbit:$rate,duration_s:$secs,shards:$shards,gating_setup:"veth",
-          wire_note:"not gating yet: yipd adds repair for drops at a full queue",
+          wire_note:"not gating yet: more bytes on the wire when the queue overflows; cause not yet separated",
           wire_checks_not_gating:$ng,netem_cells_checked:$checked,netem_cells_invalid:$voided,results:.}' \
         "$RECORDS" >"$OUTPUT_JSON"
 fi

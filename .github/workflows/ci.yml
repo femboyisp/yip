@@ -189,11 +189,15 @@ jobs:
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
-      - name: Install iproute2, ethtool, iperf3
+      - name: Install iproute2, ethtool, python3
         run: |
           sudo rm -f /etc/apt/sources.list.d/microsoft-prod.* && sudo apt-get update
           sudo apt-get install -y --no-install-recommends iproute2 ethtool python3 kmod
           sudo modprobe -a sch_netem sch_tbf bridge veth || true
+      # The receiver's backlog must hold a 50,000 packets/s blast: a frame it
+      # has no room for drops outside netem, which voids the cell.
+      - name: Raise netdev_max_backlog
+        run: sudo sysctl -w net.core.netdev_max_backlog=10000
       - name: test-netem-lib.sh as root, real netem required
         run: sudo env NETEM_REAL=1 bash crates/yip-bench/tests/test-netem-lib.sh
 

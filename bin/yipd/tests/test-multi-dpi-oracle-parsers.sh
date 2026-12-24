@@ -397,5 +397,38 @@ rc=$?
 set -e
 assert_eq "format_verdict_table returns 1 on SKIP in CI (honesty guard)" "1" "$rc"
 
+# 7. Output folder as root (oracle_safe_out_dir / oracle_publish)
+echo "--- Output folder checks ---"
+OD="$TMP_TEST_DIR/outdir"
+mkdir -p "$OD/ok" "$OD/ww" "$OD/sticky"
+chmod 0755 "$OD/ok"; chmod 0777 "$OD/ww"; chmod 1777 "$OD/sticky"
+ln -s "$OD/ww" "$OD/link"
+refused() { if oracle_safe_out_dir "$1" >/dev/null 2>&1; then echo accepted; else echo refused; fi; }
+assert_eq "plain own folder accepted" "$(realpath "$OD/ok")" "$(oracle_safe_out_dir "$OD/ok")"
+assert_eq "new folder under own folder accepted" "$(realpath "$OD/ok")/new" "$(oracle_safe_out_dir "$OD/ok/new/")"
+assert_eq "world-writable folder refused" "refused" "$(refused "$OD/ww")"
+assert_eq "link to world-writable folder refused" "refused" "$(refused "$OD/link")"
+assert_eq "link with trailing slash refused" "refused" "$(refused "$OD/link/")"
+assert_eq "link in a parent folder refused" "refused" "$(refused "$OD/link/sub")"
+assert_eq "nothing created through a parent link" "absent" "$([ -e "$OD/ww/sub" ] && echo present || echo absent)"
+assert_eq "folder under a world-writable parent refused" "refused" "$(refused "$OD/ww/sub2")"
+assert_eq "own folder under a sticky parent accepted" "$(realpath "$OD/sticky")/mine" "$(oracle_safe_out_dir "$OD/sticky/mine")"
+
+WK="$TMP_TEST_DIR/work"; OUT="$OD/ok"
+mkdir -p "$WK/pcaps" "$OUT/pcaps"
+echo new >"$WK/verdict-summary.md"; echo pcap >"$WK/pcaps/quic.pcap"
+chmod 0600 "$WK/verdict-summary.md"
+echo mine >"$OUT/callers-file"; chmod 0600 "$OUT/callers-file"; chmod 0700 "$OUT/pcaps"
+echo victim >"$OD/victim"; chmod 0600 "$OD/victim"
+ln -s "$OD/victim" "$OUT/pcaps/quic.pcap"
+chmod 0750 "$OUT"
+oracle_publish "$WK" "$OUT" >/dev/null
+assert_eq "caller's own file keeps its mode" "600" "$(stat -c %a "$OUT/callers-file")"
+assert_eq "caller's folder keeps its mode" "750" "$(stat -c %a "$OUT")"
+assert_eq "caller's subfolder keeps its mode" "700" "$(stat -c %a "$OUT/pcaps")"
+assert_eq "copied file readable by others" "644" "$(stat -c %a "$OUT/verdict-summary.md")"
+assert_eq "link at a copied name replaced, not followed" "pcap|victim" "$(cat "$OUT/pcaps/quic.pcap")|$(cat "$OD/victim")"
+assert_eq "copied pcap is a plain file" "no" "$([ -L "$OUT/pcaps/quic.pcap" ] && echo yes || echo no)"
+
 echo ""
 echo "=== All $PASSED_TESTS/$TOTAL_TESTS Multi-Engine DPI Oracle parser unit tests passed! ==="
