@@ -4473,6 +4473,24 @@ impl PeerManager {
         }
     }
 
+    /// Peer `idx`'s `next` epoch became current here, on a packet that came
+    /// directly (`direct`) or over the relay: the other shards follow.
+    pub(super) fn share_epoch_confirmed(&mut self, idx: usize, direct: bool) {
+        if self.num_shards <= 1 {
+            return;
+        }
+        let peer_pk = self.peers[idx].pubkey;
+        if let PeerSessionState::Established(epochs) = &self.peers[idx].state {
+            let conn_tag = epochs.conn_tag();
+            self.shard_msgs
+                .push(crate::sharding::ShardMsg::EpochConfirmed {
+                    peer_pk,
+                    conn_tag,
+                    direct,
+                });
+        }
+    }
+
     /// #568: peer `idx`'s `next` epoch became current, on a packet that came
     /// directly (`direct`) or over the relay. A peer on the relay whose new
     /// epoch was built over the direct path moves to it only when that
@@ -7248,7 +7266,6 @@ fn obf_pad_max(ptype: u8, dg_len: usize) -> usize {
     }
 }
 
-/// The message that gives the other shards the epoch `dp`.
 /// #568: where the `next` epoch `conn_tag` of a peer sends: over the relay
 /// or directly to `addr`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -7258,6 +7275,7 @@ pub(super) struct NextPath {
     pub(super) addr: SocketAddr,
 }
 
+/// The message that gives the other shards the epoch `dp`.
 fn epoch_msg(
     peer_pk: [u8; 32],
     dp: &mut DataPlane,

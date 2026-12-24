@@ -1136,6 +1136,12 @@ impl DataPlane {
         self.conn_tag
     }
 
+    /// Where this epoch sends.
+    #[cfg(test)]
+    pub(crate) fn peer_addr(&self) -> SocketAddr {
+        self.peer_addr
+    }
+
     /// Redirect this data plane's egress to a new peer address — WireGuard-style
     /// roaming, after the peer's authenticated source moved (M2). Every
     /// subsequently-built egress datagram (data, ARQ retransmit, tick feedback)

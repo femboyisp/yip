@@ -60,6 +60,8 @@
 #   5. A symmetric_random, B port_restricted: A classified symmetric and not
 #      predictable; the ping goes through the relay; `yipctl peers` says
 #      "relay".
+#  5b. As 5 with two shards on both nodes and a rekey every 8 s: 40 s of
+#      pings both ways over the relay get at least 70 of 80 replies each.
 #   6. A and B both symmetric_seq, traffic from A only: they go to the
 #      relay at once.
 #   7. A port_restricted, B symmetric_seq_after, A started 2 s before B and
@@ -129,7 +131,7 @@ teardown() {
         [ -n "$p" ] && kill -9 "$p" 2>/dev/null || true
     done
     PID_RDV=""; PID_A=""; PID_B=""
-    LAN=0; DROP_B_AT_RA=0; BEFORE_B=""; EXTRA_B=""
+    LAN=0; DROP_B_AT_RA=0; BEFORE_B=""; EXTRA_B=""; SHARDS=1; NODE_ENV=()
     # Delete the veths here: a deleted namespace is freed asynchronously,
     # and the next run would find its links still there.
     for l in vNtTh vNtRAh vNtRBh vNtAh vNtBh; do
@@ -302,8 +304,9 @@ NFT
 # Knobs for one run, reset by `teardown`: LAN=1 puts A and B behind RA on
 # one LAN; DROP_B_AT_RA=1 drops everything from B's public address at RA;
 # BEFORE_B names a function run once A is up, before B starts (with a
-# delay); EXTRA_B is an extra config line for B.
-LAN=0; DROP_B_AT_RA=0; BEFORE_B=""; EXTRA_B=""
+# delay); EXTRA_B is an extra config line for B; SHARDS is both nodes'
+# shard count; NODE_ENV is extra environment for both daemons.
+LAN=0; DROP_B_AT_RA=0; BEFORE_B=""; EXTRA_B=""; SHARDS=1; NODE_ENV=()
 IP_B_LAN="192.168.10.3"
 
 # `<A profile> <B profile> <extra config line for A> [<seconds before B starts>]`
@@ -353,6 +356,7 @@ NFT
 
     write_cfg() {
         local n="$1" priv="$2" pub="$3" node_cfg="$4" peer_pub="$5" peer_pq="$6" extra="$7"
+        node_cfg="${node_cfg/shards=1/shards=$SHARDS}"
         cat > "$TMPDIR_TEST/yip$n.conf" <<EOF
 local_private=${priv}
 local_public=${pub}
@@ -397,7 +401,7 @@ launch_node() {
     mkfifo "$fifo"
     (while IFS= read -r l; do printf '%s %s\n' "$(date +%s.%N)" "$l"; done \
         <"$fifo" >"$log") &
-    ip netns exec "$ns" "$YIPD" "$TMPDIR_TEST/yip$n.conf" >"$fifo" 2>&1 &
+    ip netns exec "$ns" env "${NODE_ENV[@]}" "$YIPD" "$TMPDIR_TEST/yip$n.conf" >"$fifo" 2>&1 &
     if [ "$n" = A ]; then PID_A=$!; else PID_B=$!; fi
 }
 
@@ -667,6 +671,32 @@ if ctl "$NS_A" A peers | grep -qi derp; then
     exit 1
 fi
 echo "[PASS] an unpredictable symmetric NAT uses the relay, shown as \"relay\""
+teardown
+
+# ── run 5b: two shards over the relay, through rekeys ───────────────────────
+echo "[run 5b] as 5, two shards on both nodes, a rekey every 8 s, 40 s of pings both ways"
+SHARDS=2; NODE_ENV=(YIP_REKEY_INTERVAL_MS=8000)
+setup_run symmetric_random port_restricted ""
+expect_nat "$NS_A" A symmetric false
+set +e
+ip netns exec "$NS_A" ping -6 -c 80 -i 0.5 -W 1 "$ADDR_B" >"$TMPDIR_TEST/pingAB.log" 2>&1 &
+p1=$!
+ip netns exec "$NS_B" ping -6 -c 80 -i 0.5 -W 1 "$ADDR_A" >"$TMPDIR_TEST/pingBA.log" 2>&1 &
+p2=$!
+wait "$p1"; wait "$p2"
+set -e
+got_ab="$(grep -oE '[0-9]+ received' "$TMPDIR_TEST/pingAB.log" | cut -d' ' -f1)"
+got_ba="$(grep -oE '[0-9]+ received' "$TMPDIR_TEST/pingBA.log" | cut -d' ' -f1)"
+path_a="$(peer_path "$NS_A" A)"
+echo "[check] path A: $path_a, replies A->B ${got_ab:-0}/80, B->A ${got_ba:-0}/80"
+# The first replies wait for the tunnel: at least 70 of 80 replies each
+# way, across the rekeys.
+if [ "$path_a" != relay ] || [ "${got_ab:-0}" -lt 70 ] || [ "${got_ba:-0}" -lt 70 ]; then
+    echo "[FAIL] two shards over the relay lost traffic across rekeys"
+    dump_logs
+    exit 1
+fi
+echo "[PASS] two shards over the relay keep working through rekeys"
 teardown
 
 # ── run 6: two symmetric NATs go to the relay at once ───────────────────────

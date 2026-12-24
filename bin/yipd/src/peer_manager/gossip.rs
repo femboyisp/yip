@@ -96,6 +96,7 @@ impl PeerManager {
                 self.peers[peer_idx].session_obf_key = obf;
                 self.note_rekey();
                 self.metrics.set_current_epoch(new_epoch);
+                self.share_epoch_confirmed(peer_idx, !relayed);
                 self.follow_next_path(peer_idx, !relayed, now_ms);
             }
             match opened {
