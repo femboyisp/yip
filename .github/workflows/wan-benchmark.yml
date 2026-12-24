@@ -169,9 +169,29 @@ jobs:
         if: steps.check-secrets.outputs.skip != 'true'
         run: bash crates/yip-bench/wan/run-wan-bench.sh
 
+      # collect.sh prints only what the run's wan.csv and summary.csv hold:
+      # a tunnel the run did not measure gets no row, and setup facts not
+      # given here print as "not recorded".
       - name: reduce results
         if: steps.check-secrets.outputs.skip != 'true'
-        run: bash crates/yip-bench/wan/collect.sh
+        env:
+          MODE: ${{ steps.check-secrets.outputs.mode }}
+          REGION_A: ${{ steps.check-secrets.outputs.region_a }}
+          REGION_B: ${{ steps.check-secrets.outputs.region_b }}
+        run: |
+          if [ "$MODE" = "aws" ]; then
+            export SETUP="AWS EC2 ${AWS_INSTANCE_TYPE:-t3.small} in $REGION_A and $REGION_B"
+          fi
+          bash crates/yip-bench/wan/collect.sh
+
+      # Refuse to propose results that name a tunnel no committed run
+      # measured, by CSV ID or label, in the snippet, README or RESULTS.md.
+      # Fails, instead of passing, when no tunnel row is found at all.
+      - name: check results come from measured data
+        if: steps.check-secrets.outputs.skip != 'true'
+        run: |
+          python3 crates/yip-bench/tests/test_graphs.py
+          python3 crates/yip-bench/wan/check_measured.py
 
       - name: teardown overlays
         if: always() && steps.check-secrets.outputs.skip != 'true'
@@ -192,6 +212,7 @@ jobs:
           path: |
             crates/yip-bench/RESULTS.md
             crates/yip-bench/wan/results/history.csv
+            crates/yip-bench/wan/results/summary.csv
             crates/yip-bench/wan/results/readme-snippet.md
             crates/yip-bench/wan/results/*/wan.csv
           retention-days: 30
@@ -234,7 +255,7 @@ jobs:
           set -euo pipefail
           # upload-artifact roots the files at their common ancestor,
           # crates/yip-bench/. Copy in only the expected regular files:
-          # RESULTS.md, history.csv, readme-snippet.md and <run>/wan.csv,
+          # RESULTS.md, history.csv, summary.csv, readme-snippet.md and <run>/wan.csv,
           # never a symlink or anything else the artifact might hold.
           copy_file() {  # src dst
             if [ -f "$1" ] && [ ! -L "$1" ]; then
@@ -244,6 +265,7 @@ jobs:
           }
           copy_file "$RESULTS_DIR/RESULTS.md" crates/yip-bench/RESULTS.md
           copy_file "$RESULTS_DIR/wan/results/history.csv" crates/yip-bench/wan/results/history.csv
+          copy_file "$RESULTS_DIR/wan/results/summary.csv" crates/yip-bench/wan/results/summary.csv
           copy_file "$RESULTS_DIR/wan/results/readme-snippet.md" crates/yip-bench/wan/results/readme-snippet.md
           for csv in "$RESULTS_DIR"/wan/results/*/wan.csv; do
             [ -e "$csv" ] || continue
@@ -255,6 +277,9 @@ jobs:
           done
           # README.md comes from main's checkout; splice the new snippet in.
           bash crates/yip-bench/wan/sync-readme.sh crates/yip-bench/wan/results/readme-snippet.md README.md
+          # The charts read summary.csv; refuse to propose any table row that
+          # names a tunnel no committed run measured (#561).
+          python3 crates/yip-bench/wan/check_measured.py
           git config user.name "github-actions[bot]"
           git config user.email "github-actions[bot]@users.noreply.github.com"
           python3 crates/yip-bench/generate-graphs.py

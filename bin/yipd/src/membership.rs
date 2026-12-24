@@ -365,9 +365,10 @@ pub struct Membership {
     /// Bumped whenever `by_v4` or `v4_contested` changes, so the peer
     /// manager re-checks the routes it installed for mesh IPv4s.
     v4_generation: u64,
-    /// The latest wall clock (Unix seconds) this directory was given
-    /// ([`Membership::sweep`]): a cert past `not_after` (and the skew) by
-    /// then owns no mesh IPv4.
+    /// The wall clock (Unix seconds) at the last [`Membership::sweep`]: a
+    /// cert past `not_after` (and the skew) by then owns no mesh IPv4. The
+    /// latest reading, not the largest: after a clock step forward is
+    /// corrected, certs it made look expired own their addresses again.
     clock_secs: u64,
     ca_pubkeys: Vec<[u8; 32]>,
     network_id: [u8; 16],
@@ -783,7 +784,13 @@ impl Membership {
                     first_issued_at: rec.cert.first_issued().unwrap_or(rec.cert.not_before),
                     source,
                     ipv6: node_addr(&rec.cert.member_pubkey),
-                    ipv4: rec.cert.node_ipv4().map(|(ip, _)| ip),
+                    // Only an address this member owns now: a lease lost
+                    // to a newer cert, or contested, names nobody.
+                    ipv4: rec
+                        .cert
+                        .node_ipv4()
+                        .map(|(ip, _)| ip)
+                        .filter(|ip| self.v4_claim(ip) == V4Claim::Owner(rec.cert.member_pubkey)),
                 }
             })
             .collect()
@@ -900,15 +907,15 @@ impl Membership {
         ))
     }
 
-    /// Who owns mesh IPv4 `addr` in the directory (see `by_v4`). An owner
-    /// whose cert has expired by the latest wall clock seen (it is evicted
-    /// at the next [`sweep`](Self::sweep)) owns nothing: no owner.
+    /// Who owns mesh IPv4 `addr` in the directory (see `by_v4`). A cert
+    /// expired at the last [`sweep`](Self::sweep) owns nothing: the sweep
+    /// recomputes the address of every cert that expired since the one
+    /// before, our own (never evicted) included.
     pub fn v4_claim(&self, addr: &std::net::Ipv4Addr) -> V4Claim {
         if self.v4_contested.contains(addr) {
             return V4Claim::Contested;
         }
         match self.by_v4.get(addr).and_then(|nid| self.directory.get(nid)) {
-            Some(rec) if self.expired(&rec.cert) => V4Claim::Contested,
             Some(rec) => V4Claim::Owner(rec.cert.member_pubkey),
             None => V4Claim::Unclaimed,
         }
@@ -924,11 +931,28 @@ impl Membership {
     /// seconds), and recompute the mesh IPv4s they held. Runs on every
     /// ingested record and periodically from the gossip tick: in a
     /// converged mesh no records arrive, only digests, so an expired
-    /// owner would otherwise keep its address. Returns whether anything
-    /// was evicted.
+    /// owner would otherwise keep its address. Our own record is never
+    /// evicted, so the address of any cert that expires (or, the clock
+    /// stepped back, stops being expired) between the last sweep and `now`
+    /// is recomputed too. Returns whether anything was evicted.
     pub fn sweep(&mut self, now: u64) -> bool {
-        self.clock_secs = self.clock_secs.max(now);
-        self.sweep_expired(now)
+        let skew = clock_skew_secs();
+        let (was, is) = (self.clock_secs, now);
+        let flipped: Vec<std::net::Ipv4Addr> = self
+            .directory
+            .values()
+            .filter(|rec| {
+                let end = rec.cert.not_after.saturating_add(skew);
+                (end < was) != (end < is)
+            })
+            .filter_map(|rec| rec.cert.node_ipv4().map(|(a, _)| a))
+            .collect();
+        self.clock_secs = now;
+        let evicted = self.sweep_expired(now);
+        for v4 in flipped {
+            self.recompute_v4(v4);
+        }
+        evicted
     }
 
     /// Whether a route to `addr` may point at `pubkey`: it owns the address,
@@ -1906,6 +1930,29 @@ mod tests {
         )
     }
 
+    /// A name carries a mesh IPv4 only while its member owns it: once a
+    /// newer lease takes the address, the old holder's name has none and
+    /// the new holder's name has it.
+    #[test]
+    fn a_name_claim_carries_only_an_owned_ipv4() {
+        let ca = ca_key(1);
+        let net = [7u8; 16];
+        let v4 = std::net::Ipv4Addr::new(10, 99, 0, 7);
+        let (mut m, _) = fresh_membership(&ca, net, 10);
+        let claim_v4 = |m: &Membership, member: u8| {
+            m.name_claims()
+                .into_iter()
+                .find(|c| c.node_id == node_id(&[member; 32]))
+                .expect("claim")
+                .ipv4
+        };
+        assert!(m.ingest_record(leased_v4_record(&ca, net, v4, 30, 100, Some(100), 1), 500));
+        assert_eq!(claim_v4(&m, 30), Some(v4), "sole holder");
+        assert!(m.ingest_record(leased_v4_record(&ca, net, v4, 31, 200, Some(200), 1), 500));
+        assert_eq!(claim_v4(&m, 30), None, "lease taken by a newer cert");
+        assert_eq!(claim_v4(&m, 31), Some(v4));
+    }
+
     /// The address moved from O (leased at 100) to N (leased at 200). O
     /// renews: the CA re-issues its cert with a later `not_before` and the
     /// same tags, lease time included. Gossiped, the renewal does not take
@@ -2035,7 +2082,7 @@ mod tests {
     /// `not_after` and the skew) it owns no mesh IPv4 in our directory, and
     /// a valid claimant arriving later owns it instead.
     #[test]
-    fn an_expired_cert_owns_no_ipv4_even_unswept() {
+    fn an_expired_own_cert_owns_no_ipv4() {
         let ca = ca_key(1);
         let net = [7u8; 16];
         let v4 = std::net::Ipv4Addr::new(10, 99, 0, 9);
@@ -2068,11 +2115,100 @@ mod tests {
         );
         m.sweep(edge + 1);
         assert!(m.record_for(&[10u8; 32]).is_some(), "ours is kept");
-        assert_eq!(m.v4_claim(&v4), V4Claim::Contested, "but owns nothing");
+        assert_eq!(m.v4_claim(&v4), V4Claim::Unclaimed, "but owns nothing");
+        // The clock steps back to the last valid second: ours again.
+        m.sweep(edge);
+        assert_eq!(m.v4_claim(&v4), V4Claim::Owner([10u8; 32]));
+        m.sweep(edge + 1);
+        assert_eq!(m.v4_claim(&v4), V4Claim::Unclaimed);
         // An older lease, still valid, now wins over the expired newer one.
         let other = leased_v4_record(&ca, net, v4, 30, 100, None, 1);
         assert!(m.ingest_record(other, edge + 1));
         assert_eq!(m.v4_claim(&v4), V4Claim::Owner([30u8; 32]));
+    }
+
+    /// Our own cert expires while a valid peer, with an older lease, also
+    /// claims our address: the sweep that crosses the expiry hands it to the
+    /// peer, though no record arrives and ours is not evicted.
+    #[test]
+    fn our_own_expiry_hands_our_ipv4_to_a_valid_claimant() {
+        let ca = ca_key(1);
+        let net = [7u8; 16];
+        let v4 = std::net::Ipv4Addr::new(10, 99, 0, 9);
+        let sk = SigningKey::from_bytes(&[11u8; 32]);
+        let mut own = make_cert(
+            &ca,
+            [10u8; 32],
+            sk.verifying_key().to_bytes(),
+            net,
+            200,
+            1_000,
+        );
+        own.set_node_ipv4(v4, 24);
+        own.set_v4_leased_at(200);
+        own.ca_sig = ca.sign(&cert_signing_body(&own)).to_bytes();
+        let mut m = Membership::new(
+            vec![ca.verifying_key().to_bytes()],
+            net,
+            own,
+            sk.to_bytes(),
+            empty_roots(),
+            vec![],
+        );
+        assert!(m.ingest_record(leased_v4_record(&ca, net, v4, 30, 100, Some(100), 1), 500));
+        assert_eq!(
+            m.v4_claim(&v4),
+            V4Claim::Owner([10u8; 32]),
+            "the newer lease"
+        );
+        let generation = m.v4_generation();
+        m.sweep(1_000 + clock_skew_secs() + 1);
+        assert!(m.record_for(&[10u8; 32]).is_some(), "ours is kept");
+        assert_eq!(m.v4_claim(&v4), V4Claim::Owner([30u8; 32]));
+        assert_ne!(m.v4_generation(), generation, "routes are re-checked");
+    }
+
+    /// The clock jumps far ahead, then is corrected. The bogus time evicted
+    /// a peer's record and made ours look expired; once corrected, ours owns
+    /// its address again and the peer's record, gossiped back, owns its own.
+    #[test]
+    fn a_clock_step_forward_then_back_leaves_no_cert_expired() {
+        let ca = ca_key(1);
+        let net = [7u8; 16];
+        let ours = std::net::Ipv4Addr::new(10, 99, 0, 9);
+        let theirs = std::net::Ipv4Addr::new(10, 99, 0, 10);
+        let sk = SigningKey::from_bytes(&[11u8; 32]);
+        let mut own = make_cert(
+            &ca,
+            [10u8; 32],
+            sk.verifying_key().to_bytes(),
+            net,
+            0,
+            1_000_000,
+        );
+        own.set_node_ipv4(ours, 24);
+        own.ca_sig = ca.sign(&cert_signing_body(&own)).to_bytes();
+        let mut m = Membership::new(
+            vec![ca.verifying_key().to_bytes()],
+            net,
+            own,
+            sk.to_bytes(),
+            empty_roots(),
+            vec![],
+        );
+        let peer = v4_record(&ca, net, theirs, 30, 100, 1);
+        assert!(m.ingest_record(peer.clone(), 500));
+        assert_eq!(m.v4_claim(&ours), V4Claim::Owner([10u8; 32]));
+        assert_eq!(m.v4_claim(&theirs), V4Claim::Owner([30u8; 32]));
+
+        m.sweep(5_000_000);
+        assert_eq!(m.v4_claim(&ours), V4Claim::Unclaimed, "looks expired");
+        assert_eq!(m.v4_claim(&theirs), V4Claim::Unclaimed, "evicted");
+
+        m.sweep(600);
+        assert_eq!(m.v4_claim(&ours), V4Claim::Owner([10u8; 32]));
+        let _ = m.on_gossip(GossipMsg::Records(vec![peer]), 600);
+        assert_eq!(m.v4_claim(&theirs), V4Claim::Owner([30u8; 32]));
     }
 
     #[test]

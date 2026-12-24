@@ -651,11 +651,14 @@ async fn yip_ca_handoff_verifies_cert_without_ctrl_holding_ca_key() {
         node_id: node_pk,
         node_sign_pubkey: node_sk.verifying_key().to_bytes(),
         node_ipv4: None,
+        issued_at_unix: now_unix() - 600,
         not_after_unix: now_unix() + 600,
         admin_signature: [0u8; 64],
     };
     bs_token.admin_signature = admin_sk.sign(&bs_token.signing_bytes()).to_bytes();
-    let bs_hex = hex_encode(serde_json::to_string(&bs_token).unwrap().as_bytes());
+    // As `yip-ca issue-token` prints it (`token=<hex>`), pasted whole into
+    // the ticket.
+    let bs_hex = format!("token={}", hex_encode(&bs_token.encode()));
 
     let (st, body) = http_json(
         ctrl_addr,
@@ -697,6 +700,19 @@ async fn yip_ca_handoff_verifies_cert_without_ctrl_holding_ca_key() {
         enrolled.ca_addr.as_deref(),
         Some(ca_addr.to_string().as_str())
     );
+
+    // The token yipd enrols with is the one the controller hands back,
+    // read exactly as yipd reads it (`ctrl_client::ticket_bootstrap_token`
+    // is this call), not the test's own copy.
+    let handed = BootstrapToken::from_hex(
+        enrolled
+            .bootstrap_token_hex
+            .as_deref()
+            .expect("the ticket's bootstrap token"),
+    )
+    .expect("yipd reads the controller's bootstrap token");
+    assert_eq!(handed, bs_token);
+    let bs_token = handed;
 
     // 5. Node obtains its FROST-signed Cert directly from yip-ca and uploads it to yip-ctrl.
     let cert = enroll_node_for_ca(

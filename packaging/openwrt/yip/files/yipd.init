@@ -5,6 +5,15 @@ START=95
 STOP=10
 USE_PROCD=1
 
+# A package upgrade runs the installed init script's stop (OpenWrt's
+# default_prerm, with PKG_UPGRADE=1), then start: leave a running yipd
+# alone instead, since stopping yipd drops its tunnels. start then finds the
+# procd instance unchanged and keeps it. Removal (no PKG_UPGRADE) stops it.
+if [ "${PKG_UPGRADE:-}" = 1 ] && [ "${action:-}" = stop ]; then
+	echo "yipd: package upgrade: leaving the running service alone; restart it with /etc/init.d/yipd restart"
+	exit 0
+fi
+
 start_service() {
 	local enabled config
 

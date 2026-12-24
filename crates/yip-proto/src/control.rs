@@ -424,6 +424,23 @@ pub struct FecAdaptiveStatus {
     pub bulk_proactive: bool,
 }
 
+/// A route left out of the kernel (see [`ControlResponse::Status`]).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RouteNotInstalled {
+    /// The prefix, e.g. `0.0.0.0/0`.
+    pub route: String,
+    pub reason: String,
+}
+
+/// `items` for a message: the first `shown`, and how many more.
+pub fn short_list(items: &[String], shown: usize) -> String {
+    let head = items[..items.len().min(shown)].join(", ");
+    match items.len().saturating_sub(shown) {
+        0 => head,
+        more => format!("{head} and {more} more"),
+    }
+}
+
 /// Outbound control command responses returned to clients.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(untagged)]
@@ -467,6 +484,14 @@ pub enum ControlResponse {
         /// `control_require_signed_map`. Absent otherwise.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         netmap_key: Option<String>,
+        /// Routes this node wants that are not in the kernel, and why: a full
+        /// tunnel (#573), or a prefix the host already has a route for.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        routes_not_installed: Vec<RouteNotInstalled>,
+        /// What to know about routes on the tunnel device that yipd did not
+        /// install, e.g. a default route an older version left (#573).
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        route_warnings: Vec<String>,
         /// Resolved local device name (#383).
         #[serde(default, skip_serializing_if = "Option::is_none")]
         device_name: Option<String>,

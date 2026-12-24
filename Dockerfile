@@ -55,7 +55,8 @@ CMD ["/etc/yip/yipd.conf"]
 # It runs as uid/gid 10001 (yip-ctrl), which owns /var/lib/yip-ctrl (database
 # and signing keys; a bind mount there must be owned by 10001, mode 0700). Mount
 # the admin token (16 characters or more) as a read-only secret at
-# /run/secrets/yip-ctrl-admin-token, owned by 10001 and mode 0400, e.g. with
+# /run/secrets/yip-ctrl-admin-token: a token file of its own, owned by 10001
+# and mode 0400 (docs/01-getting-started.md has the commands), e.g. with
 # Compose secrets or -v /path/to/token:/run/secrets/yip-ctrl-admin-token:ro.
 # Admin commands run as the same user: docker exec <container> yip-ctrl mesh
 # create --db /var/lib/yip-ctrl/ctrl.db ...
@@ -78,12 +79,20 @@ EXPOSE 8080
 ENTRYPOINT ["/usr/local/bin/yip-ctrl"]
 CMD ["serve", "--listen", "0.0.0.0:8080", "--db", "/var/lib/yip-ctrl/ctrl.db", "--admin-token-file", "/run/secrets/yip-ctrl-admin-token"]
 
-# Stage 4: yip-rendezvous
+# Stage 4: yip-rendezvous. Runs as uid/gid 10002 (no need for root), so it
+# listens on a high port in the container and the host maps 443 to it, e.g.
+# -p 443:8443/udp ... --listen-udp 0.0.0.0:8443. Files it reads (roots, TLS
+# keys) must be readable by 10002.
 FROM alpine:latest AS yip-rendezvous
 
 RUN apk add --no-cache ca-certificates libstdc++
 
 COPY --from=builder /usr/local/bin/yip-rendezvous /usr/local/bin/yip-rendezvous
 COPY --from=builder /usr/local/bin/yip-ca /usr/local/bin/yip-ca
+
+RUN addgroup -S -g 10002 yip-rendezvous && \
+    adduser -S -D -H -u 10002 -G yip-rendezvous -h /nonexistent -s /sbin/nologin yip-rendezvous
+
+USER 10002:10002
 
 ENTRYPOINT ["/usr/local/bin/yip-rendezvous"]

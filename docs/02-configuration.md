@@ -17,14 +17,14 @@ A baseline commented configuration file is maintained at [`example.config`](../e
   - [File Security and Linux Capabilities](#file-security-and-linux-capabilities)
 - [2. Starter Topology Catalog](#2-starter-topology-catalog)
   - [Scenario A: Static Direct Point-to-Point (VPS-to-VPS)](#scenario-a-static-direct-point-to-point-vps-to-vps)
-  - [Scenario B: Dynamic NAT Traversal (STUN & Blind Relay)](#scenario-b-dynamic-nat-traversal-stun--blind-relay)
+  - [Scenario B: Dynamic NAT Traversal (Hole Punching & Blind Relay)](#scenario-b-dynamic-nat-traversal-hole-punching--blind-relay)
   - [Scenario C: Censorship-Circumvention Transport (REALITY + uTLS + DAITA)](#scenario-c-censorship-circumvention-transport-reality--utls--daita)
   - [Scenario D: Multi-Queue Sharded Enterprise Gateway (10G/40G/100G NICs)](#scenario-d-multi-queue-sharded-enterprise-gateway-10g40g100g-nics)
 - [3. Annotated Parameter Reference Dictionary](#3-annotated-parameter-reference-dictionary)
   - [Node & Control (`[node]`)](#node--control-node)
   - [Interface & Kernel Driver (`[interface]`)](#interface--kernel-driver-interface)
   - [Wire Transport (`[transport]`)](#wire-transport-transport)
-  - [Forward Error Correction (`[fec]`)](#forward-error-correction-fec)
+  - [Forward Error Correction (`fec_*` keys)](#forward-error-correction-fec_-keys)
   - [Anti-DPI Obfuscation & Traffic Defense (`[obfuscation]`)](#anti-dpi-obfuscation--traffic-defense-obfuscation)
   - [Rendezvous, Relays & Mesh Discovery (`[rendezvous]`)](#rendezvous-relays--mesh-discovery-rendezvous)
   - [Relay Sharding with `yip-ctrl` (two relays per network)](#relay-sharding-with-yip-ctrl-two-relays-per-network)
@@ -62,13 +62,13 @@ A baseline commented configuration file is maintained at [`example.config`](../e
 [node]          -> local_private, local_public, kem, listen, control_socket
 [interface]     -> device, device_kind, mtu, shards
 [transport]     -> transport, tls_sni
-[fec]           -> systematic Cauchy RS-FEC / P+Q engine parameters
+[fec]           -> fec, fec_redundancy, fec_data_shards, fec_parity_shards
 [obfuscation]   -> obf_psk, traffic_defense, defense_buckets, defense_cover_*
 [rendezvous]    -> rendezvous, ca_public, cert, roots, member_sign_private, network_id
 [peer]          -> public_key, endpoint (repeatable blocks)
 ```
 
-In the parameter dictionary below, both the canonical section structure and the exact wire key names accepted by [`bin/yipd/src/config.rs`](../bin/yipd/src/config.rs) are provided.
+These groups are only a way to read the reference below. The parser reads flat `key=value` lines: a `[section]` header other than `[peer]` / `[[peer]]` is skipped, and keys keep their flat names inside it (`fec_redundancy=10`, not `redundancy=10` under `[fec]`). The parameter dictionary below lists the exact key names accepted by [`bin/yipd/src/config.rs`](../bin/yipd/src/config.rs).
 
 ### File Security and Linux Capabilities
 
@@ -83,7 +83,7 @@ sudo chmod 0600 /etc/yip/yipd.conf
 - `CAP_NET_ADMIN`: Allocate and configure TUN/TAP devices and interface IP addresses.
 - `CAP_NET_RAW`: Construct and bind low-level sockets.
 - `CAP_NET_BIND_SERVICE`: Bind privileged low-number ports (e.g. `443/UDP` or `443/TCP`).
-- `CAP_IPC_LOCK`: Lock memory pages for io_uring buffers (`ulimit -l unlimited`). The planned AF_XDP data path (#531) will need it for UMEM rings; today `driver=xdp` runs on the kernel UDP socket.
+- `CAP_IPC_LOCK`: Lock memory pages for io_uring buffers (`ulimit -l unlimited`). The opt-in AF_XDP data path (`driver=xdp`, #537) needs it for UMEM rings.
 
 ---
 
@@ -187,7 +187,7 @@ yipctl top
 
 ---
 
-### Scenario B: Dynamic NAT Traversal (STUN & Blind Relay)
+### Scenario B: Dynamic NAT Traversal (Hole Punching & Blind Relay)
 
 This scenario connects two nodes residing behind residential or carrier-grade NAT (CGNAT) without public IP addresses. Both nodes coordinate through an intermediate, unprivileged `yip-rendezvous` server.
 
@@ -206,12 +206,12 @@ sequenceDiagram
     Rendezvous-->>ClientA: Punch Candidate (Reflected Endpoint B)
     Rendezvous-->>ClientB: Punch Candidate (Reflected Endpoint A)
 
-    ClientA->>ClientB: STUN / Direct Probe
-    ClientB->>ClientA: STUN / Direct Probe
+    ClientA->>ClientB: Direct Probe (Noise handshake)
+    ClientB->>ClientA: Direct Probe (Noise handshake)
 
     alt Hole-Punch Succeeds (Cone / Restricted NAT)
         ClientA<<-->>ClientB: Direct Encrypted Datagrams (Noise-IK + RS-FEC)
-    else Symmetric NAT / UDP Filtering
+    else No handshake within the punch window
         ClientA->>Rendezvous: RelaySend [Encrypted Payload]
         Rendezvous->>ClientB: RelayDeliver [Encrypted Payload]
     end
@@ -273,7 +273,7 @@ pq_public_key=<pq_public-hex-from-Node-A-yipd-genkey>
 ```
 
 > [!TIP]
-> **Escalation Path**: Nodes begin in the `Direct` probe state. If direct packets are not acknowledged, they transition to `Punch` (coordinated bidirectional UDP hole punching). If symmetric NAT mapping is detected, traffic transparently fails over to `Relay` blind forwarding. The rendezvous server only sees ciphertext and cannot inspect inner tunnel contents.
+> **Escalation Path**: Nodes begin in the `Direct` probe state. If no handshake completes within 3 s, they transition to `Punch` (coordinated bidirectional UDP hole punching at the address the rendezvous server reports). If no handshake completes within the next 5 s, traffic fails over to `Relay` blind forwarding. yipd does not classify the NAT type (there is no STUN client); it escalates on these timers (`bin/yipd/src/path.rs`). The rendezvous server only sees ciphertext and cannot inspect inner tunnel contents.
 
 ---
 
@@ -282,7 +282,7 @@ pq_public_key=<pq_public-hex-from-Node-A-yipd-genkey>
 This scenario is designed for highly hostile network environments subject to active probing, machine learning traffic classification, and stateful Deep Packet Inspection (DPI).
 
 It deploys:
-1. **uTLS Chrome Impersonation**: Outbound TLS `ClientHello` messages mimic Google Chrome byte-for-byte.
+1. **uTLS Chrome Impersonation**: The relay-dial `ClientHello` carries Chrome 150's extension contents. Its extension order is shuffled per connection, as Chrome's is, so its JA4 matches a Chrome 150 capture and its JA3 varies (`crates/yip-utls/tests/ja_diff.rs`).
 2. **Xray-REALITY TLS 1.3 Certificate Borrowing**: The server steals a live TLS 1.3 leaf certificate from a high-reputation domain (e.g. `www.microsoft.com`). Unauthenticated active probers are transparently spliced into the real target site.
 3. **DAITA Traffic Analysis Defenses**: Quantizes packet sizes into fixed buckets and injects stochastic decoy cover bursts during idle periods.
 
@@ -351,7 +351,7 @@ pq_public_key=<pq_public-hex-from-peer-yipd-genkey>
 This scenario configures a high-throughput enterprise edge gateway serving hundreds of concurrent tunnels across a multi-core server with hardware RSS packet steering and multi-queue TUN allocations.
 
 > [!NOTE]
-> This scenario uses the sharded kernel-socket data plane (`shards=8`) and does not set `driver=xdp`, which is opt-in and experimental (#531).
+> This scenario uses the sharded kernel-socket data plane (`shards=8`) and does not set `driver=xdp`, which is opt-in (#537) and, in copy mode, slower than the kernel socket.
 
 ```mermaid
 flowchart TD
@@ -363,10 +363,10 @@ flowchart TD
     end
 
     subgraph Datapath ["yipd Multi-Queue Worker Shards"]
-        W0[Worker Shard 0<br/>CPU Core 0 / io_uring]
-        W1[Worker Shard 1<br/>CPU Core 1 / io_uring]
-        W2[Worker Shard 2<br/>CPU Core 2 / io_uring]
-        W3[Worker Shard 3<br/>CPU Core 3 / io_uring]
+        W0[Worker Shard 0<br/>CPU Core 0 / epoll]
+        W1[Worker Shard 1<br/>CPU Core 1 / epoll]
+        W2[Worker Shard 2<br/>CPU Core 2 / epoll]
+        W3[Worker Shard 3<br/>CPU Core 3 / epoll]
     end
 
     subgraph TUN ["Multi-Queue TUN Device (IFF_MULTI_QUEUE)"]
@@ -428,10 +428,9 @@ sudo sysctl -w net.core.netdev_max_backlog=250000
 # 3. Match physical NIC RSS queues to worker shards (e.g. 8 cores)
 sudo ethtool -L eth0 combined 8
 
-# 4. Launch daemon with io_uring busy-polling enabled
-export YIP_USE_URING=1
-export YIP_URING_BUSYPOLL=1
-sudo -E yipd /etc/yip/yipd.conf
+# 4. Launch the daemon (io_uring runs single-shard only, so shards=8 uses
+#    the sharded epoll loop; YIP_USE_URING has no effect here)
+sudo yipd /etc/yip/yipd.conf
 ```
 
 > [!NOTE]
@@ -545,12 +544,11 @@ Parameters governing node identity, cryptographic keys, network listening, and a
 
 | Configuration Directive | Type | Default Value | Valid Range / Format | Operational Impact |
 | :--- | :--- | :--- | :--- | :--- |
-| `local_private`<br/>*(TOML: `node_key`)* | String (Hex) | *None* (Required) | 64 hex characters (32 bytes) | Defines this node's long-term X25519 private key. Kept strictly secret. Used to authenticate handshakes via Noise-IK. |
+| `local_private` | String (Hex) | *None* (Required) | 64 hex characters (32 bytes) | Defines this node's long-term X25519 private key. Kept strictly secret. Used to authenticate handshakes via Noise-IK. |
 | `local_public` | String (Hex) | *None* (Required) | 64 hex characters (32 bytes) | Public half of the node's X25519 keypair. Determines the node's self-certifying IPv6 address (`yipd --addr`). |
 | `kem` | String | `mlkem768` | `mlkem768`, `mlkem1024`, `mlkem512` | Post-quantum KEM algorithm selection (NIST FIPS 203). Combined with X25519 and ChaCha20-Poly1305 in hybrid PQNoise-IKpsk2. |
-| `listen`<br/>*(TOML: `listen_port`)* | String | `0.0.0.0:443` | `IP:port` or `IP` | Local socket bind address. If port is omitted or absent, defaults to port 443 with fallback to 8443 if unprivileged. |
+| `listen` | String | `0.0.0.0:443` | `IP:port` or `IP` | Local socket bind address. If port is omitted or absent, defaults to port 443 with fallback to 8443 if unprivileged. |
 | `control_socket` | String (Path) | `/run/yipd/yip.sock` | Absolute filesystem path | Path to UNIX domain control socket for `yipctl` command-and-control and live telemetry. |
-| `log_level` | String | `info` | `trace`, `debug`, `info`, `warn`, `error` | Output verbosity emitted to stderr and systemd journal. |
 
 #### Port Plausibility & Fallback Rules
 `yipd` avoids identifiable default VPN ports (such as `51820` for WireGuard, `1194` for OpenVPN, and `500`/`4500` for IPsec). When `listen` is omitted or provided as an IP without a port (e.g. `listen=0.0.0.0`), port **443** is auto-selected. If binding 443 fails with `EACCES` / `PermissionDenied` (e.g. unprivileged execution without `CAP_NET_BIND_SERVICE`), `yipd` falls back to port **8443** and logs a warning.
@@ -563,9 +561,8 @@ Parameters governing the virtual Linux network adapter and kernel packet datapat
 
 | Configuration Directive | Type | Default Value | Valid Range / Format | Operational Impact |
 | :--- | :--- | :--- | :--- | :--- |
-| `device`<br/>*(TOML: `name`)* | String | *None* (Required) | String (e.g. `yip0`, `tun1`) | Virtual network adapter name registered with the Linux network stack. |
+| `device` | String | *None* (Required) | String (e.g. `yip0`, `tun1`) | Virtual network adapter name registered with the Linux network stack. |
 | `device_kind` | String | `tun` | `tun`, `tap` | Selects datapath encapsulation mode: `tun` creates an L3 (IP) tunnel; `tap` creates an L2 (Ethernet frame) tunnel for bridging. |
-| `overlay_ip` | String (CIDR) | *Self-derived* | IPv4 or IPv6 CIDR address | Overlay IP address assigned to the tunnel interface. Can be configured manually or derived via `yipd --addr`. |
 | `mtu` | Integer | `1400` | `576` to `65535` | Maximum Transmission Unit. Fixed raw-UDP wire overhead is guaranteed at **100 B (IPv6)** / **80 B (IPv4)** (`52 B` UDP payload; `+10 B` minimum with `obf_psk`), so the default `1400` fits 1500 B Ethernet over IPv6 with zero fragmentation. Use `1392` (IPv6) / `1412` (IPv4) on 1492 B PPPoE links, or up to `9000` on jumbo-frame LANs. |
 | `shards`<br/>*(Alias: `threads`)* | Integer / String | `auto` | `1` to `N`, or `auto` | Number of worker execution threads. `auto` selects `1` for single-peer configs (allowing `pipeline = auto`) and `min(CPUs, 8)` for multi-peer or `cert` mesh configs. Values > 1 allocate `IFF_MULTI_QUEUE` descriptors, pin workers to discrete cores, and force `crypto_workers = 0`. |
 | `shard_cpu_offset` | Integer | `0` | `0` to `N` | First CPU core for worker shards: shard `k` is pinned to core `(offset + k) % cores`. Give two daemons on one machine different offsets so their shards do not share cores. |
@@ -595,7 +592,7 @@ Parameters governing the virtual Linux network adapter and kernel packet datapat
 - `YIP_EGRESS_POOL` source ports are not used for datagrams sent through AF_XDP: they leave from the listen port.
 - TOS/traffic class is 0, as on the kernel socket, which yipd does not mark either; the inner packet's ECN bits are not copied to the outer header on either path.
 
-**Performance: `driver=xdp` is opt-in and still slower than the kernel socket.** In copy mode (generic XDP, and native XDP on drivers without zero-copy, which includes veth and the mainline ENA driver), every datagram is copied into UMEM on send and on receive, each sent frame is a separate kernel buffer (no UDP GSO), and generic XDP wakes the socket per received frame. On EC2 (c7i.large pair, us-east-1 to us-west-2, kernel 7.0 with the in-tree ENA driver, medians of 3) it was about 8% below the same sharded loop on the kernel socket for TCP (2.78 against 3.03 Gbit/s, one stream) and about 3-4% below for unlimited UDP (1.63-1.65 against 1.70 Gbit/s delivered); native and generic attach measured the same. On veth (one shard, both daemons on their own cores) it reaches about 66% of that loop for TCP and 79% for UDP, because there the kernel socket's GSO buffer crosses the veth pair as one packet. AF_XDP zero-copy on ENA needs Amazon's out-of-tree driver (amzn-drivers 2.13 or later); it was not measured. Measure on your own NIC before using it.
+**Performance: `driver=xdp` is opt-in and still slower than the kernel socket.** In copy mode (generic XDP, and native XDP on drivers without zero-copy, which includes veth and the mainline ENA driver), every datagram is copied into UMEM on send and on receive, each sent frame is a separate kernel buffer (no UDP GSO), and generic XDP wakes the socket per received frame. On veth the kernel socket's GSO buffer also crosses the veth pair as one packet, which widens the gap there. Throughput against the kernel socket, on EC2 and on veth: pending re-measurement (0.3.0 EC2 run). AF_XDP zero-copy on ENA needs Amazon's out-of-tree driver (amzn-drivers 2.13 or later); it was not measured. Measure on your own NIC before using it.
 
 ---
 
@@ -605,17 +602,15 @@ Parameters governing the external wire encapsulation and mimicry costume.
 
 | Configuration Directive | Type | Default Value | Valid Range / Format | Operational Impact |
 | :--- | :--- | :--- | :--- | :--- |
-| `transport`<br/>*(TOML: `kind`)* | String | `raw` | `raw`, `udp`, `quic`, `tls` | Wire encapsulation mode: `raw` runs directly over UDP; `quic` mimics QUIC / HTTP-3 (RFC 9221); `tls` runs TLS 1.3 over TCP/443. |
+| `transport` | String | `raw` | `raw`, `udp`, `quic`, `tls` | Wire encapsulation mode: `raw` runs directly over UDP; `quic` mimics QUIC / HTTP-3 (RFC 9221); `tls` runs TLS 1.3 over TCP/443. |
 | `tls_sni` | String | `www.apple.com` | Fully Qualified Domain Name | Server Name Indication presented in the outer TLS `ClientHello` when `transport=tls`. |
-| `flow_class` | String | `default` | `interactive`, `bulk`, `default` | Classifies traffic for scheduling and FEC redundancy. `interactive` enforces low latency; `bulk` optimizes throughput. |
-| `daita_padding` | Boolean | `false` | `true`, `false` | Enables deterministic packet length quantization. Activated automatically via `traffic_defense`. |
 
 > [!WARNING]
 > `transport=quic` and `transport=tls` provide their own transport-layer obfuscation and are **mutually exclusive** with `obf_psk` and `traffic_defense`.
 
 ---
 
-### Forward Error Correction (`[fec]`)
+### Forward Error Correction (`fec_*` keys)
 
 Parameters governing userspace Galois Field $GF(2^8)$ Cauchy Reed-Solomon erasure coding and loss recovery.
 
@@ -624,35 +619,31 @@ Parameters governing userspace Galois Field $GF(2^8)$ Cauchy Reed-Solomon erasur
 > yip doesn't just blast redundant packets blindly. Its Cauchy Reed-Solomon engine continuously gauges link turbulence: on clean links it sends no parity at all for bulk traffic, and when packets start disappearing into the void it repairs them by retransmission, adding parity up front where a repair would take too long.
 
 > [!NOTE]
-> The Cauchy Reed-Solomon FEC engine (`crates/yip-transport/src/fec.rs`) is built into the `yip` transport layer and automatically generates proactive repair symbols adaptively based on real-time link loss. The parameters below document default internal values and planned configuration overrides.
+> The Cauchy Reed-Solomon FEC engine (`crates/yip-transport/src/fec.rs`) is built into the `yip` transport layer and adds repair symbols adaptively from measured link loss. There is no `[fec]` table and no setting to turn the adaptive controller off: the keys below are flat `key=value` lines, and what they change is a parity **floor**. A `[fec]` header is skipped and keys such as `enabled`, `scheme` or `max_repair_ratio` under it are ignored without a warning.
 
 | Configuration Directive | Type | Default Value | Valid Range / Format | Operational Impact |
 | :--- | :--- | :--- | :--- | :--- |
-| `enabled` | Boolean | `true` | `true`, `false` | Toggles userspace FEC erasure coding. When disabled, packets rely exclusively on link-layer retransmissions. |
-| `scheme` | String | `cauchy` | `cauchy`, `pq` | FEC generator matrix scheme. `cauchy` provides optimal MDS recovery for arbitrary $K+M$ symbol ratios; `pq` provides SIMD dual-parity XOR fast-paths. |
-| `initial_repair_ratio` | Float | `0.10` (10%) | `0.0` to `1.0` | Baseline ratio of redundant repair symbols generated per block of source datagrams. |
-| `max_repair_ratio` | Float | `0.50` (50%) | `0.0` to `2.0` | Maximum adaptive FEC repair symbol overhead dynamically allocated under extreme packet loss. |
-| `target_loss_fraction` | Float | `0.01` (1%) | `0.00` to `0.20` | Dynamic loss threshold that triggers automatic upward scaling of the FEC repair ratio. |
-| `arq_timeout_ms` | Integer | `30` | `5` to `500` ms | Selective retransmission timeout before unrecoverable erasure blocks request retransmission. |
-| `fec_preset` | String | `adaptive` | `off`, `low`, `adaptive`, `hostile`, `custom` | `adaptive` follows measured loss down to zero parity on a clean link. `low` (5%) and `hostile` (30%) pin that much parity as a floor. |
-| `fec_redundancy` | Integer | *(from preset)* | `0` to `100` (%) | Parity floor, always sent regardless of measured loss. Leave unset for fully adaptive behaviour. |
+| `fec`<br/>*(Alias: `fec_preset`)* | String | `adaptive` | `off`, `low`, `adaptive`, `hostile`, `custom` | Picks a preset. `adaptive` sets no floor: parity follows measured loss, down to zero on a clean link. `off` pins a 0% floor, `low` 5%, `hostile` 30%, `custom` 15%. Above the floor the adaptive controller still raises parity under loss, so `off` does not switch FEC off. |
+| `fec_redundancy`<br/>*(Alias: `fec_redundancy_pct`)* | Integer | *(from preset)* | `0` to `100` (%) | Parity floor in percent, always sent regardless of measured loss. Values above 100 are refused. Setting it turns `off`, `low` and `hostile` into `custom`; with `adaptive` (or no preset) it pins that floor too, except that exactly `12`, the preset's nominal value, leaves `adaptive` with no floor. |
+| `fec_data_shards`<br/>*(Alias: `fec_k`)* | Integer | `10` | `1` or more | Data shards (K) recorded in the FEC configuration and shown by `yipctl fec`. `0` is refused. It does not change how the data plane encodes. |
+| `fec_parity_shards`<br/>*(Alias: `fec_m`)* | Integer | *(from preset)* | `0` or more | Parity shards (M) recorded in the FEC configuration and shown by `yipctl fec`. It does not change how the data plane encodes. |
+
+If none of these keys is set, the daemon keeps its built-in per-class defaults. The same settings can be changed at run time through the control socket (`yipctl fec`).
 
 ---
 
 ### Anti-DPI Obfuscation & Traffic Defense (`[obfuscation]`)
 
-Parameters governing wire masking, DAITA packet-size bucketing, decoy cover traffic, and REALITY probing defenses.
+Parameters governing wire masking, DAITA packet-size bucketing, and decoy cover traffic. The REALITY SNI, relay public key and short id are not separate keys: they go in the `rendezvous=reality://...?pbk=...&sid=...&sni=...` URL (see [Rendezvous Dial Scheme Formats](#rendezvous-dial-scheme-formats)).
 
 | Configuration Directive | Type | Default Value | Valid Range / Format | Operational Impact |
 | :--- | :--- | :--- | :--- | :--- |
-| `obf_psk`<br/>*(TOML: `psk`)* | String (Hex) | *None* (Optional) | 64 hex characters (32 bytes) | Network-wide shared secret. Transforms wire datagrams into uniform pseudorandom noise with no static headers or magic bytes. |
+| `obf_psk` | String (Hex) | *None* (Optional) | 64 hex characters (32 bytes) | Network-wide shared secret. Transforms wire datagrams into uniform pseudorandom noise with no static headers or magic bytes. |
 | `traffic_defense` | String | `off` | `off`, `balanced`, `paranoid` | DAITA defense preset against statistical packet-size and timing analysis attacks. |
 | `defense_buckets` | String | *Preset default* | Comma-separated integers (`64`..`1500`) | Explicit packet byte size quantization targets (must be strictly ascending). Outbound datagrams are padded up to the nearest bucket. |
 | `defense_cover_interval_ms` | Integer | *Preset default* | Integer > 0 (Milliseconds) | Cadence between stochastic cover traffic bursts emitted during idle periods. |
 | `defense_cover_burst_max` | Integer | *Preset default* | `1` to `8` | Maximum number of dummy decoy datagrams (`ptype == JUNK_TYPE`) transmitted in a single cover burst. |
 | `defense_jitter_max_ms` | Integer | *Preset default* | `0` to `10` (Milliseconds) | Maximum bounded random egress delay injected into the packet scheduling queue to disrupt inter-arrival timing signatures. |
-| `reality_sni` | String | *None* | Domain Name | Borrowed SNI host presented in the REALITY `ClientHello` handshake. |
-| `reality_public_key`<br/>*(Param: `pbk`)* | String (Hex) | *None* | 64 hex characters (32 bytes) | Public X25519 key of the remote REALITY relay server. |
 
 #### DAITA Preset Reference Table
 
@@ -670,7 +661,7 @@ Parameters governing NAT traversal, blind relays, and decentralized cryptographi
 
 | Configuration Directive | Type | Default Value | Valid Range / Format | Operational Impact |
 | :--- | :--- | :--- | :--- | :--- |
-| `rendezvous`<br/>*(TOML: `server`)* | String | *None* (Optional) | `IP:port`, `tls://...`, `reality://...` | Coordinator address. Supports plain UDP (`IP:port`), TLS relay (`tls://host:port`), and REALITY relay dial (`reality://...`). |
+| `rendezvous` | String | *None* (Optional) | `IP:port`, `tls://...`, `reality://...` | Coordinator address. Supports plain UDP (`IP:port`), TLS relay (`tls://host:port`), and REALITY relay dial (`reality://...`). |
 | `rendezvous_secondary` | String | *None* (Optional) | UDP `IP:port` or `host:port` (never `tls://` / `reality://`) | A second relay for the same network. The node registers with, and looks peers up at, both relays, and fails over between them. Needs `rendezvous=`, both must be UDP, and it must name a different endpoint, or the config is refused. A restart applies a change (a reload keeps the running relays). See [Relay Sharding](#relay-sharding-with-yip-ctrl-two-relays-per-network). |
 | `ca_public` | String (Hex) | *None* (Repeatable) | 64 hex characters (32 bytes) | Trusted root CA Ed25519 public key(s). Used to verify membership certificates and the network root set. For a threshold CA, set to group verifying key from `dealer-gen`. |
 | `cert` | String (Path) | *None* | Filesystem path | Path to file containing this node's CA-signed membership certificate blob. |
@@ -695,7 +686,7 @@ A member behind NAT (or on a cloud VM whose interface shows only a private addre
 - `advertise=` overrides all of this: an `advertise=` list is published as is, and learned addresses are not.
 - `learn_address=false` (default `true`) turns learning off: the member counts no report and dials no root to collect one, and publishes only its `advertise=` or interface addresses. Its peers still get its reports of their addresses.
 - A member whose directory record changes (it learned a new address) is dialled at the new endpoints the next time a peer opens a session with it. A peer whose endpoint was configured (config file, `yipctl add-peer`, the controller), a root and a live session keep their endpoint.
-- After a restart, a member's record starts again at sequence 0 while its peers still hold the last run's record (with the old learned address); when that record comes back to it through gossip, the member re-signs what it publishes now above it, so the old address does not come back.
+- A member's record sequence starts at the wall clock in milliseconds and each new record takes the larger of that and the last sequence plus one, so after a restart the new record outranks the last run's (with the old learned address) at its peers. If the clock went back across the restart and its peers still hold a higher sequence, the member re-signs above it when that record comes back to it through gossip, so the old address does not come back.
 - A peer whose session ends because it was revoked, its cert expired or it was removed stops counting at once, without the 60-second grace.
 - With `obf_psk`, a response that the report alone would push past the obfuscation MTU budget (a PQ key in the cert and an IPv6 address) goes without it, so the handshake keeps its padding; the member learns its address from other peers, and the responder logs this once. A response too large to be padded anyway (a cert with advertised routes) keeps the report.
 - Turning `learn_address` off with a reload withdraws a learned address already published (the record is re-signed without it).
@@ -850,10 +841,10 @@ Parameters defined within repeatable `[peer]` blocks to establish connections to
 | Configuration Directive | Type | Default Value | Valid Range / Format | Operational Impact |
 | :--- | :--- | :--- | :--- | :--- |
 | `public_key` | String (Hex) | *None* (Required) | 64 hex characters (32 bytes) | Remote peer's public X25519 key. Authenticates the peer during Noise-IK key exchange. |
-| `endpoint` | String | *None* (Optional) | `IP:port` (IPv4 or `[IPv6]:port`) | Direct UDP endpoint. If omitted, the peer is reached via rendezvous STUN hole punching or blind relaying. |
+| `endpoint` | String | *None* (Optional) | `IP:port` (IPv4 or `[IPv6]:port`) | Direct UDP endpoint. If omitted, the peer is reached via rendezvous-coordinated hole punching or blind relaying. |
 | `kem` | String | *Inherits node `kem`* | `mlkem768`, `mlkem1024`, `mlkem512` | Optional per-peer post-quantum KEM override. |
 | `pq_public_key` | String (Hex) | *Required for static peers* (optional with CA `cert`) | Hex string (1,184 B / 2,368 hex chars for `mlkem768`, 1,568 B for `1024`, 800 B for `512`) | Static post-quantum public encapsulation key for this peer (`pq_public=` from `yipd --genkey`). Required for static `[peer]` blocks when no CA membership `cert` distributes keys (GHSA-cw9q-4c58-hv9p). |
-| `allowed_ips` | String / List (CIDR) | *None* (Optional) | Comma-separated or TOML array of IPv4 and/or IPv6 CIDRs (`10.42.0.2/32`, `fdcd:edcb:d76f::/64`) | Static per-peer IPv4/IPv6 routes and ingress RPF allowlist (aliases: `allowed_ips_v4`, `allowed_ips_v6`). Takes precedence over cert-advertised routes and installs matching kernel routes on `device`. |
+| `allowed_ips` | String / List (CIDR) | *None* (Optional) | Comma-separated or TOML array of IPv4 and/or IPv6 CIDRs (`10.42.0.2/32`, `fdcd:edcb:d76f::/64`) | Static per-peer IPv4/IPv6 routes and ingress RPF allowlist (aliases: `allowed_ips_v4`, `allowed_ips_v6`). Takes precedence over cert-advertised routes and installs matching kernel routes on `device`. A route the host already has for the same prefix is left alone and shown by `yipctl status`; one that came from the host's network [usually does not keep yipd's out](#full-tunnels-are-not-supported-yet). Full tunnels are [not supported yet](#full-tunnels-are-not-supported-yet). |
 
 #### Node-Level IPv4 Mesh Directives (`[node]` / Top-Level)
 
@@ -872,8 +863,34 @@ Parameters defined within repeatable `[peer]` blocks to establish connections to
 | `control_allow_unsigned_map` | Boolean | `false` | `true` / `false` | Enrol with a controller that does not sign its map (older than #464; `--control-allow-unsigned-map`). Such a node pins no key and never verifies its map. Without it, enrolment with such a controller is refused: upgrade `yip-ctrl` first. |
 | `control_require_signed_map` | Boolean | `false` (becomes `true` in 0.4.0) | `true` / `false` | Refuse the controller's map unless a pinned key verifies it, on a node with no pin too (`--control-require-signed-map`). An unpinned node then refuses every frame and its saved map, logging `set control_public=<hex>` (the key `yip-ctrl serve` prints as `netmap signing key:`), and a controller that offers no key is refused at enrolment. **Planned change:** in 0.4.0 the default becomes `true` and unpinned nodes no longer accept unsigned maps; pin them with `control_public=` before upgrading. |
 | `control_endpoint` | String (`ip:port`) | *None* (observed) | Socket address | The UDP endpoint peers should dial (`--endpoint`). Unset, the controller uses the address the node connects from with its `listen` port; connections try the `listen` address's family first, and yipd warns once if it reached the controller over the other family, since peers would then get an address it does not listen on. |
-| `control_allow_exit` | Boolean | `false` | `true` / `false` | Accept any route from the controller, `0.0.0.0/0` / `::/0` included (`--allow-exit`); still never one over the node's own address. A default route is installed as two `/1` halves on `<device>`, so the host's default route stays. First, each peer endpoint and controller address of that family gets a host route copying its current path (`ip route get`, or the default route), keeping yipd's own traffic out of the tunnel; the halves wait until all of them are in. A host route already there for an address is used and never changed or removed. They are re-applied every 30 s and when a peer moves, so a host route the kernel dropped with a link comes back; one whose gateway changed while the link stayed up keeps the old gateway until yipd restarts. Other underlay traffic (rendezvous, relays, DNS) goes through the exit unless you route it yourself. |
+| `control_allow_exit` | Boolean | `false` | `true` / `false` | Accept any route from the controller, `0.0.0.0/0` / `::/0` included (`--allow-exit`); still never one over the node's own address. **It does not make a full tunnel in this version:** a default route is accepted but [not installed](#full-tunnels-are-not-supported-yet). |
 | `control_accept_routes` | String / List (CIDR) | *Empty* | IPv4 and/or IPv6 CIDRs | In a mesh without a CA, controller routes must fall inside this node's mesh pool (its leased `ip/prefix`) or be a ULA `/128`; list further prefixes here (`--accept-routes`). A default route split into halves, or a prefix over the host's LAN, is refused without it. In a CA mesh the certificate decides. The pool comes from the controller's lease, which must lie inside 10/8, 172.16/12, 192.168/16 or 100.64/10 (an explicit `ipv4=` takes precedence). |
+
+#### Full tunnels are not supported yet
+
+**Sending all of a host's traffic through a peer is not supported in v0.3.0** (#573). A default route on the tunnel would carry yipd's own packets too. So yipd withholds such routes from the kernel and warns, whether they come from `allowed_ips`, a reload or the controller, and whatever `control_allow_exit` says. **That traffic leaves by the host's own route, in the clear.** yipd starts normally and the mesh stays up. The log, `yipctl status` and the reply to `yipctl reload` name the routes:
+
+```text
+  Not routed: 0.0.0.0/0, ::/0: a full tunnel is not supported yet; traffic to it leaves by this host's own route
+```
+
+- **What is withheld:** the routes of all peers, when together they cover a `/7` of IPv4 or more, or a `/12` of IPv6. That is any IPv4 route shorter than `/8`, a default route in halves, and every piece of a list like "everything except one host", split across peers or not. `64:ff9b::/96` (NAT64) is all of IPv4 and counts like it.
+- **What is always installed, and not counted:** routes inside `10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16`, `100.64.0.0/10`, `fc00::/7`, and the mesh's own prefixes. A private subnet listed beside a full tunnel goes through the tunnel, and so do the private pieces of a list like "everything except one host": leave out private networks that the host reaches through its own gateway.
+- **A public subnet beside a full tunnel** is installed if it lies inside one of the withheld routes (`0.0.0.0/0, 203.0.113.0/24` installs the `/24`). Otherwise it counts as a piece of the full tunnel and is withheld; status lists it first.
+- **Configured routes come first:** the controller's are judged against what is left, so none of its offers can keep a configured route out.
+- **`allowed_ips` itself is unchanged:** the peer may send from every address listed. If you route traffic into the tunnel yourself, with policy routing that keeps yipd's own packets out, that works.
+
+**Routes the host already has.** For a prefix that the host has its own route for, yipd's stays out, and status says that the traffic goes outside the tunnel. A route that came from the host's network stays too, but yipd puts its own in front of it: one marked `proto dhcp`, `ra` or `redirect` in `ip route`, or an IPv6 one marked `proto kernel` that expires, unless it is a `/64`. An advertised `/64` is probably the LAN the host is on, so it counts as the host's own route. **Limit:** a hostile network can still keep an IPv6 prefix out of the tunnel by advertising the same prefix as a `/64` or with an unlimited lifetime before yipd installs its route; `yipctl status` then lists it under `Not routed`, and its traffic leaves outside the tunnel. yipd looks at the routes every 30 seconds. Until then, a DHCP client that replaces yipd's route wins. If the client does not mark its routes `proto dhcp`, the route counts as yours, and the traffic stays outside the tunnel until you remove it.
+
+**Persistent TUN devices.** Normally the device and its routes go away with yipd, however it ends. On a device that you created yourself (`ip tuntap add`), the routes stay when yipd stops, and the traffic to them is dropped. After a restart, yipd treats them as yours: it uses them and never removes them, not even when a reload drops the prefix. An older version may also have left a default route there; status then shows `Routes: 0.0.0.0/0 on yip0, not installed by this yipd`. Delete it with `ip route del default dev yip0`.
+
+**What may stop working when you upgrade:**
+
+- **A full tunnel that worked**, for example to a peer on the same LAN: its traffic now leaves directly. Check this before upgrading if you rely on the tunnel for privacy.
+- **A single wide route**, such as `allowed_ips = 128.0.0.0/1` or `2000::/3`: withheld as well. Cut into smaller routes or split across peers it is withheld too. List only the subnets behind the peer.
+- **A prefix the host has its own route for:** older versions replaced that route. Now the host's route stays and yipd's is left out. Delete the host's route if the tunnel should carry the prefix.
+- **A mesh address with a prefix shorter than `/8`**, such as `ipv4 = 172.16.0.1/4`: assigned as a `/32`, with a warning.
+- **A default route that an older version replaced** does not come back by itself. Reconnect the network or reboot after the upgrade.
 
 **The signed network map (#464).** `yip-ctrl` signs every frame of a node's sync stream (snapshots, deltas, presence updates and keepalives) with its network map key (Ed25519, domain `yip-ctrl netmap frame v1`). The signature covers the mesh id, the node id, the nonce of the request that opened the stream, the frame's position in it (`seq`), the revision it was built on (`base_rev`) and every field of the frame. A node with a pinned key acts on a frame only if the frame verifies, is the next one in its stream, and was built on the revision the node holds. Otherwise it logs `yipd: refusing the controller's network map: <reason>; keeping the current map`, drops the stream and reconnects with backoff. So a proxy, a path attacker or a certificate mis-issued for the control URL cannot hand a node a forged or replayed peer list. A node enrolled before #464 has no pin: it keeps syncing unverified, warning on every connection, until `control_public=` is set (or refuses the map, with `control_require_signed_map=true`, which becomes the default in 0.4.0). It never pins a key from the stream.
 
@@ -977,7 +994,6 @@ A `yipd` started from a terminal therefore keeps running when the terminal is cl
 **Hot-Reloadable Parameters:**
 - Dynamic additions, removals, and endpoint modifications in `[peer]` blocks.
 - DAITA parameters (`defense_buckets`, `defense_cover_interval_ms`, `defense_jitter_max_ms`).
-- Logging levels (`log_level`).
 - `dns_mode`, `split_dns`, `dns_allow_cidrs` and `control_accept_split_dns`, while the DNS stub is running. Starting or stopping the stub, and `dns_listen`, need a restart.
 
 **Immutable Parameters (Require Daemon Restart):**
@@ -1151,7 +1167,21 @@ yip-ca sign-cert \
   --member-sign <32-byte-hex> \
   --network <16-byte-hex> \
   (--days <N> | --secs <N>) \
+  [--node-ipv4 <ip/cidr> | --ipv4-pool <net/cidr> [--pool-state <file>]] \
+  [--leased-at <unix-secs>] \
   [--ca-private <64-byte-hex>]
+
+# A cert with an IPv4 address records when the address was leased: the
+# cert's start, or --leased-at. Mesh peers give an address two valid certs
+# claim to the later lease, so when re-issuing a cert for an address the
+# node keeps, copy the old cert's lease time into --leased-at: otherwise the
+# re-issue counts as a new lease. Use the lease time itself, not the old
+# cert's not_before: a renewed cert starts later than its lease, and passing
+# its start would make the re-issue outrank whoever holds the address now.
+
+# Print a certificate's fields, the lease time included (`v4_leased_at=`;
+# `none` for a cert from before lease times, which ranks below any lease)
+yip-ca show-cert --cert <path-to-cert>
 
 # Sign bootstrap network root set
 yip-ca sign-roots \

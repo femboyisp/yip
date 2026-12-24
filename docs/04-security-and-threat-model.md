@@ -33,7 +33,7 @@ For automated benchmarks, performance analysis, and tuning, see [testing-and-ben
   - [Zeroization & Secure Memory Erasure](#zeroization--secure-memory-erasure)
 - [5. Active Censorship-Resistance Architecture](#5-active-censorship-resistance-architecture)
   - [Keyed Header Protection & SipHash-CTR Keystream](#keyed-header-protection--siphash-ctr-keystream)
-  - [SipHash-1-3 Authentication Pre-Filter (16.76 ns Fast Rejection)](#siphash-1-3-authentication-pre-filter-1676-ns-fast-rejection)
+  - [SipHash-1-3 Authentication Pre-Filter (Fast Rejection)](#siphash-1-3-authentication-pre-filter-fast-rejection)
   - [Obfuscation Envelope (`yip-obf`)](#obfuscation-envelope-yip-obf)
   - [Authentic uTLS Browser Fingerprinting (`yip-utls`)](#authentic-utls-browser-fingerprinting-yip-utls)
   - [Xray-REALITY TLS 1.3 Certificate Borrowing & Splicing](#xray-reality-tls-13-certificate-borrowing--splicing)
@@ -52,7 +52,7 @@ For automated benchmarks, performance analysis, and tuning, see [testing-and-ben
 
 ## 1. Executive Security Summary & Cryptographic Primitives
 
-`yip` is an encrypted overlay network and transport layer engineered specifically for untrusted, hostile, and actively censored network environments. Its security architecture combines post-quantum cryptographic primitives, zero-observable wire signatures, and kernel-bypass performance to achieve robust confidentiality, authentication, and censorship circumvention.
+`yip` is an encrypted overlay network and transport layer engineered specifically for untrusted, hostile, and actively censored network environments. Its security architecture combines post-quantum cryptographic primitives and keyed, signature-free wire framing to achieve robust confidentiality, authentication, and censorship circumvention.
 
 ### Cryptographic Suite Overview
 
@@ -65,9 +65,9 @@ The table below summarizes the core cryptographic primitives employed across `yi
 | **Anti-Replay Window** | Sliding Bitmap Ring | Ring Buffer (131,072 bits) | HighThroughput: 16 KB, Standard: 1 KB | Zero false positives, monotonic upper bound tracking |
 | **Session Ratchet** | Epoch Rekeying (120s) | In-band ephemeral rekey | 20s dual-receive grace window | Bounded key lifetime, forward secrecy against late compromise |
 | **Header Protection** | SipHash-CTR Keystream | [SipHash](https://131002.net/siphash/) CTR mode | Key: 16 B, Header Mask: 15 B | Wire signature elimination, uniform randomness |
-| **Pre-Filter MAC** | SipHash-1-3 Tag | SipHash-1-3 streaming MAC | Key: 16 B, Tag: 8 B (64-bit) | 16.76 ns unauthorized probe drop before AEAD |
+| **Pre-Filter MAC** | SipHash-1-3 Tag | SipHash-1-3 streaming MAC | Key: 16 B, Tag: 8 B (64-bit) | Cheap MAC check (16.7 ns at 63 B, Zen4, isolated bench) drops unauthorized probes before AEAD |
 | **Obfuscation Envelope** | `yip-obf` Masking | SipHash-2-4 CTR + BLAKE3 | Nonce: 8 B, Key: 16 B | Anti-DPI entropy normalization, packet-length hiding |
-| **uTLS Emulation** | Chrome 150 Profile | [RFC 8701](https://www.rfc-editor.org/rfc/rfc8701) (GREASE), TLS 1.3 | JA3 / JA4 exact parity | Indistinguishable from legitimate Google Chrome traffic |
+| **uTLS Emulation** | Chrome 150 Profile (REALITY relay dial) | [RFC 8701](https://www.rfc-editor.org/rfc/rfc8701) (GREASE), TLS 1.3 | JA4 matches a Chrome 150 capture; JA3 varies per connection (extension order shuffled, as Chrome does) | ClientHello fingerprint of Chrome 150 |
 | **TLS Trojan / Relay** | Xray-REALITY Splicing | TLS 1.3 Certificate Borrowing | X25519: 32 B, Poly1305 Tag: 16 B | Active probe redirection via transparent TCP splicing |
 | **Node Identity & CA** | Ed25519 Signatures | [RFC 8032](https://www.rfc-editor.org/rfc/rfc8032) | Public Key: 32 B, Sig: 64 B | Offline CA-signed member authorization and gossip identity |
 
@@ -76,9 +76,9 @@ The table below summarizes the core cryptographic primitives employed across `yi
 The architecture enforces five fundamental security invariants across all implementations:
 
 1. **Defense in Depth via Hybrid Construction**: Every session derivation combines classical elliptic-curve Diffie-Hellman (X25519) with lattice-based post-quantum encapsulation (ML-KEM-768 by default, supporting ML-KEM-1024 and ML-KEM-512). Breaking forward secrecy requires breaking **both** hardness assumptions simultaneously.
-2. **Zero Fixed Wire Signatures**: No static magic numbers, unencrypted packet-type tags, constant protocol identifiers, or deterministic byte sequences exist anywhere on the wire. All headers are keystream-masked.
+2. **No Fixed Wire Signatures with `obf_psk`**: With `obf_psk` set, every datagram is masked, so no static magic numbers, packet-type tags or constant protocol identifiers appear on the wire. Without `obf_psk`, handshake datagrams start with a plaintext 1-byte packet type (see Message 1 below) and handshake fragments with type `5`; data-packet headers are keystream-masked either way.
 3. **Fail-Closed Processing**: Any packet failing authentication, tampering checks, modulus verification, or anti-replay validation is discarded immediately with zero error responses emitted to the network, preventing oracle side-channels.
-4. **Denial-of-Service Asymmetry Protection**: Inexpensive operations always precede expensive operations. Cheap 64-bit SipHash-1-3 verification (16.76 ns) and read-only anti-replay checks reject unauthorized probes before triggering costly AEAD decryptions or cryptographic state allocations.
+4. **Denial-of-Service Asymmetry Protection**: Inexpensive operations always precede expensive operations. Cheap 64-bit SipHash-1-3 verification (16.7 ns for the MAC at 63 B in an isolated bench) and read-only anti-replay checks reject unauthorized probes before triggering costly AEAD decryptions or cryptographic state allocations.
 5. **Memory Hygiene by Default**: All sensitive memory (decapsulation keys, intermediate shared secrets, symmetric keys) is wrapped in [`zeroize::Zeroizing`](https://docs.rs/zeroize) and scrubbed immediately after consumption or upon session retirement.
 
 ---
@@ -230,7 +230,7 @@ Once the PQNoise handshake completes, transport keys are extracted directly via 
 
 - **Cipher**: ChaCha20 stream cipher with 20 rounds (RFC 8439).
 - **Authenticator**: Poly1305 one-time authenticator evaluating a polynomial over the Galois field $\text{GF}(2^{130} - 5)$ with a 128-bit authenticating tag.
-- **Hardware Acceleration**: Automatically dispatches to AVX2, AVX-512, or ARM NEON SIMD implementations in `ring`, reaching line-rate throughput on modern x86_64 and aarch64 CPUs.
+- **Hardware Acceleration**: Automatically dispatches to AVX2, AVX-512, or ARM NEON SIMD implementations in `ring` on x86_64 and aarch64 CPUs.
 - **Inner Frame Sealing**: The plaintext packet is authenticated and encrypted in-place; the 16-byte Poly1305 authentication tag is appended to the ciphertext.
 
 ### Explicit Monotonic Nonce Construction
@@ -376,7 +376,7 @@ Traditional VPN protocols (including WireGuard, OpenVPN, and IPsec) expose fixed
    $$\text{Mask} = (\text{Block}_0 \parallel \text{Block}_1)[0..15]$$
 2. **Entropy Indistinguishability**: To any observer without `hp_key`, the first 15 bytes are indistinguishable from uniform random noise. Every single datagram produces a completely distinct header mask because the 8-byte tag differs on every transmission.
 
-### SipHash-1-3 Authentication Pre-Filter (16.76 ns Fast Rejection)
+### SipHash-1-3 Authentication Pre-Filter (Fast Rejection)
 
 Before passing incoming datagrams to the cryptographic AEAD engine, `yip` evaluates a 64-bit coverage-authentication tag computed by `SipHasher13` over the header and payload ([`crates/yip-wire/src/lib.rs`](../crates/yip-wire/src/lib.rs#L55-L60)).
 
@@ -384,14 +384,14 @@ Benchmark results from [`crates/yip-bench/mac-candidates-58.md`](../crates/yip-b
 
 | Datagram Size | Candidate Algorithm | VPS AMD EPYC (ns) | Dev Zen4 (ns) | CPU Overhead Reduction |
 | :---: | :---: | :---: | :---: | :---: |
-| **63 Bytes** | **SipHash-1-3** | **31.8 ns** | **16.7 ns** | **-45% CPU vs SipHash-2-4** |
+| **63 Bytes** | **SipHash-1-3** | **31.8 ns** | **16.7 ns** | **-37% CPU vs SipHash-2-4** |
 | 63 Bytes | SipHash-2-4 | 50.5 ns | 25.1 ns | Baseline |
 | 63 Bytes | BLAKE3 (keyed) | 104.0 ns | 65.5 ns | +106% CPU (slower due to setup) |
 | **1,415 Bytes** | **SipHash-1-3** | **420.0 ns** | **241.0 ns** | **-45% CPU vs SipHash-2-4** |
 | 1,415 Bytes | SipHash-2-4 | 758.0 ns | 433.0 ns | Baseline |
 | 1,415 Bytes | BLAKE3 (keyed) | 1,888.0 ns | 1,223.0 ns | +149% CPU |
 
-- **Sub-17 ns Probe Dropping**: Unauthorized scanning probes, fuzzing packets, and blind replay attacks are dropped in **16.7 ns** (on Zen4) / **31.8 ns** (on EPYC) without executing heavy ChaCha20-Poly1305 state allocations.
+- **Cheap Probe Dropping**: Unauthorized scanning probes, fuzzing packets, and blind replay attacks fail the MAC check before any ChaCha20-Poly1305 work. The MAC itself costs **16.7 ns** (Zen4) / **31.8 ns** (EPYC) at 63 B in the isolated `mac_candidates` bench; the full receive path costs more.
 - **Constant-Time Verification**: The authentication tag comparison uses `subtle::ConstantTimeEq`, preventing timing side-channel attacks.
 
 ### Obfuscation Envelope (`yip-obf`)
@@ -404,13 +404,13 @@ For deployments subjected to aggressive UDP entropy analysis, the transport enve
 
 ### Authentic uTLS Browser Fingerprinting (`yip-utls`)
 
-When running in TCP/TLS transport mode, network middleboxes inspect the TLS `ClientHello` handshake for signs of custom VPN software. Go-based or naive TLS clients produce distinctive extension lists, cipher orderings, and elliptic curve choices easily identified by JA3 and JA4 fingerprinting.
+On TLS transports, network middleboxes inspect the TLS `ClientHello` handshake for signs of custom VPN software. Go-based or naive TLS clients produce distinctive extension lists, cipher orderings, and elliptic curve choices easily identified by JA3 and JA4 fingerprinting.
 
-`yip` incorporates `yip-utls` ([`crates/yip-utls/src/lib.rs`](../crates/yip-utls/src/lib.rs)), a specialized TLS client engine that produces byte-accurate Google Chrome 150 TLS handshakes:
+`yip` incorporates `yip-utls` ([`crates/yip-utls/src/lib.rs`](../crates/yip-utls/src/lib.rs)), a TLS client engine that crafts a Chrome 150 `ClientHello` for the REALITY relay dial (`rendezvous=reality://`). (`transport=tls` uses BoringSSL with GREASE, Chrome's group list and ALPN `h2`/`http/1.1`; its fingerprint is not checked against Chrome.)
 - **GREASE Injection (RFC 8701)**: Generates valid GREASE (Generate Random Extensions And Sustain Extensibility) values in cipher suites, extension lists, supported groups, and ALPN tokens.
-- **Extension Sequence Parity**: Matches Chrome's exact extension ordering: `server_name` (0), `extended_master_secret` (23), `renegotiation_info` (65281), `supported_groups` (10), `ec_point_formats` (11), `session_ticket` (35), `alpn` (16), `status_request` (5), `signature_algorithms` (13), `signed_certificate_timestamp` (18), `key_share` (51), `psk_key_exchange_modes` (45), `supported_versions` (43), `compress_certificate` (27).
+- **Extension Contents and Order**: The 16 real extensions carry the same contents as a Chrome 150 capture, including the `X25519MLKEM768` key share. Their order is shuffled per connection (Fisher-Yates), with one GREASE extension first and one last, because modern Chrome also permutes its extension order. A fixed order would be easier to fingerprint ([`crates/yip-utls/src/hello.rs`](../crates/yip-utls/src/hello.rs)).
 - **ALPN & Cipher Suites**: Negotiates `h2` and `http/1.1` with Chrome's prioritized TLS 1.3 and TLS 1.2 cipher suites (`TLS_AES_128_GCM_SHA256`, `TLS_AES_256_GCM_SHA384`, `TLS_CHACHA20_POLY1305_SHA256`).
-- **Fingerprint Verification**: Verified in CI against FoxIO JA4 and Salesforce JA3 algorithms ([`crates/yip-utls/src/ja.rs`](../crates/yip-utls/src/ja.rs)), guaranteeing 100% fingerprint match with legitimate Chrome browsers.
+- **Fingerprint Verification**: A unit test ([`crates/yip-utls/tests/ja_diff.rs`](../crates/yip-utls/tests/ja_diff.rs), using [`crates/yip-utls/src/ja.rs`](../crates/yip-utls/src/ja.rs)) locks the crafted `ClientHello`'s JA4 to a real Chrome 150 capture and checks that its JA3 differs between connections. Only JA4 matches Chrome; JA3 is order-sensitive and changes with every connection, as real Chrome's does.
 
 ### Xray-REALITY TLS 1.3 Certificate Borrowing & Splicing
 
@@ -447,17 +447,17 @@ flowchart TD
 
 ## 6. Continuous 4-Engine DPI Test Oracle Verification
 
-To prove that anti-DPI mechanisms remain effective against commercial, enterprise, and nation-state network monitoring equipment, `yip` includes an automated multi-engine test oracle test suite ([`bin/yipd/tests/run-multi-dpi-oracle.sh`](../bin/yipd/tests/run-multi-dpi-oracle.sh)).
+To catch regressions that would make yip traffic easy to classify, `yip` includes an automated multi-engine test oracle ([`bin/yipd/tests/run-multi-dpi-oracle.sh`](../bin/yipd/tests/run-multi-dpi-oracle.sh)). It runs four open-source engines with their stock rules on short netns captures. Passing it means these engines, as configured in CI, do not flag the captures; it is not a test against commercial or nation-state DPI equipment.
 
 ### DPI Inspection Landscape & Engine Matrix
 
-The oracle verifies traffic captures across four industry-standard DPI engines, each representing a distinct class of middlebox inspection technology:
+The oracle checks each capture with four DPI engines. CI uses a pinned nDPI commit, Ubuntu's `suricata` and `tshark` packages with their default configuration (no extra rule set such as ET Open is fetched), and Zeek's stock `local` policy:
 
 ```
 +-------------------------------------------------------------------------------+
 |                       Multi-Engine DPI Evaluation Suite                       |
 +-------------------------------------------------------------------------------+
-| 1. nDPI (ntop)                   Commercial Deep Packet Inspection Library    |
+| 1. nDPI (ntop)                   Open-Source Deep Packet Inspection Library   |
 |   - Inspection Methods:          Protocol signatures, entropy analysis,       |
 |                                  statistical payload modeling, risk flags.    |
 |   - Threat Detections:           "WireGuard", "OpenVPN", "Obfuscated Traffic",|
@@ -470,7 +470,7 @@ The oracle verifies traffic captures across four industry-standard DPI engines, 
 |                                  streams, SSL/TLS validation anomalies.       |
 +-------------------------------------------------------------------------------+
 | 3. Suricata                      Open-Source IDS / IPS Engine                 |
-|   - Inspection Methods:          Rule-based signature matching (ET Open/Pro),  |
+|   - Inspection Methods:          Rule-based signature matching (stock rules),  |
 |                                  protocol decoders, flow inspection.          |
 |   - Threat Detections:           Anomalous TLS certificates, known VPN ports, |
 |                                  tunnel signature alerts.                     |
@@ -491,23 +491,23 @@ The test oracle evaluates PCAP traffic captures across all four supported `yip` 
 +-------------------------------------------------------------------------------+
 | Mode             Target Transport     Expected Classification                 |
 +-------------------------------------------------------------------------------+
-| raw-obf          UDP Datagrams        Generic "Data / UDP" or "Unknown"       |
-|                  (Header-Protected)   Zero VPN or Obfuscation alerts          |
+| raw-obf          UDP, obf_psk set     nDPI "Unknown", tshark "data/udp"       |
+|                                       No VPN alert, no Obfuscated Traffic risk|
 +-------------------------------------------------------------------------------+
-| quic             QUIC Mimicry         Standard "QUIC / Google QUIC"           |
-|                                       Clean protocol hierarchy, no anomalies  |
+| quic             transport=quic       nDPI and tshark: QUIC                   |
+|                  (no obf_psk)         No VPN, entropy or obfuscation risk     |
 +-------------------------------------------------------------------------------+
-| tls              uTLS Chrome 150      Authentic "TLS / SSL"                   |
-|                                       Valid SNI, JA3/JA4 browser match        |
+| tls              transport=tls        TLS with the configured SNI             |
+|                  (BoringSSL, no obf)  No VPN, entropy or obfuscation risk     |
 +-------------------------------------------------------------------------------+
-| relay            REALITY Front        Legitimate CDN Web Traffic              |
-|                                       Transparent upstream certificate match  |
+| relay            rendezvous=tls://    TLS, no VPN classification              |
+|                  relay, obf_psk set                                           |
 +-------------------------------------------------------------------------------+
 ```
 
 ### Pass/Fail Invariants & Statistical Thresholds
 
-The automated CI test harness ([`bin/yipd/tests/run-multi-dpi-oracle.sh`](../bin/yipd/tests/run-multi-dpi-oracle.sh#L960-L1160)) enforces rigorous pass/fail criteria:
+The CI job ([`bin/yipd/tests/run-multi-dpi-oracle.sh`](../bin/yipd/tests/run-multi-dpi-oracle.sh#L960-L1380)) fails on any `FAIL` verdict and on any engine skipped in CI. The checks, simplified:
 
 ```mermaid
 flowchart TD
@@ -516,27 +516,34 @@ flowchart TD
     PCAP --> RunSuricata["Run Suricata IDS"]
     PCAP --> RunZeek["Run Zeek Network Monitor"]
 
-    RunNDPI --> ChkNDPI{"nDPI Rules:<br/>1. No 'VPN / Proxy' Alert<br/>2. No 'Obfuscated Traffic' Risk<br/>3. No 'Suspicious Entropy' Risk"}
+    RunNDPI --> ChkNDPI{"nDPI Rules:<br/>1. Expected protocol (Unknown / QUIC / TLS)<br/>2. No WireGuard, OpenVPN, Tor or proxy match<br/>3. No 'Obfuscated Traffic' / 'Susp Entropy' risk (quic, tls only)"}
     ChkNDPI -- "Violation Detected" --> Fail["FAIL CI BUILD"]
     ChkNDPI -- "Pass" --> Pass1["nDPI PASS"]
 
-    RunTshark --> ChkTshark{"tshark Rules:<br/>1. No WireGuard/OpenVPN Dissector<br/>2. Protocol Hierarchy Clean<br/>3. Valid TLS/QUIC Framing"}
+    RunTshark --> ChkTshark{"tshark Rules:<br/>1. No VPN-type dissector<br/>2. Expected protocol in hierarchy (data/udp, quic, tls)<br/>3. SNI present (tls)"}
     ChkTshark -- "Violation Detected" --> Fail
     ChkTshark -- "Pass" --> Pass2["tshark PASS"]
 
-    RunSuricata --> ChkSuri{"Suricata Rules:<br/>Zero IDS/IPS Alert Signatures Triggered"}
+    RunSuricata --> ChkSuri{"Suricata Rules (stock):<br/>Zero alerts; app_proto as expected"}
     ChkSuri -- "Alert Generated" --> Fail
     ChkSuri -- "Pass" --> Pass3["Suricata PASS"]
 
-    RunZeek --> ChkZeek{"Zeek Rules:<br/>Clean Connection State, No Weird Alerts"}
+    RunZeek --> ChkZeek{"Zeek Rules (local policy):<br/>No tunnel/VPN notice; expected service in conn.log"}
     ChkZeek -- "Anomaly Detected" --> Fail
     ChkZeek -- "Pass" --> Pass4["Zeek PASS"]
 
     Pass1 & Pass2 & Pass3 & Pass4 --> Success["CI VERIFICATION SUITE PASSED"]
 ```
 
-- **Zero Tolerance for Fingerprinting**: Any PCAP triggering a VPN dissector, protocol anomaly alert, or "Suspicious Obfuscation" warning in any of the four engines fails CI immediately.
-- **Continuous Regressive Testing**: Ensures that performance optimizations or wire framing updates never inadvertently reintroduce static signatures or statistical distinguishers.
+- **What fails CI**: a VPN classification or dissector, any Suricata alert, a Zeek notice naming a tunnel, VPN or anomaly, or the wrong protocol for the mode.
+- **Risks CI accepts** (as the script shows):
+  - raw-obf: nDPI's `Susp Entropy` risk is not gated (the nDPI-only oracle, `run-ndpi-oracle.sh`, reports it as expected, since any encrypted payload has high entropy). The flow only has to be `Unknown`.
+  - relay: neither the `Obfuscated Traffic` nor the `Susp Entropy` risk is gated; only TLS classification and no VPN match are checked.
+  - quic: Suricata and Zeek pass whether they see QUIC or plain UDP.
+  - Zeek's `weird.log` is not read, and for tls a missing `ssl.log` is not an error.
+  - No engine compares the JA3/JA4 fingerprint or the server certificate with a real browser session or the real `dest`.
+  - Captures are short netns runs (a ping across the tunnel), not long or bulk flows, so flow-level statistical classifiers are not exercised.
+- **Scope**: raw-obf and relay run with `obf_psk` set; quic and tls run without it (they cannot be combined with it). The REALITY relay dial has its own CI test (`run-netns-reality-5d.sh`), not this oracle.
 
 ---
 
@@ -595,7 +602,7 @@ Against the adversaries detailed above, `yip` formally provides the following gu
 4. **Key Compromise Impersonation (KCI) Protection**: Noise-IKpsk2 guarantees that an adversary who compromises initiator Node A's static private key **cannot** forge incoming handshakes pretending to be uncompromised Node B communicating with Node A.
 5. **Initiator Identity Concealment against ADV-1**: Initiator static public keys and CA certificates are encrypted under the ephemeral Diffie-Hellman key before transmission in Message 1; a passive observer cannot learn the identity of the node establishing the tunnel.
 6. **Active Probing Resistance against ADV-4**: Unauthenticated probes sent to a `yip` endpoint are either silently dropped (UDP mode) or transparently spliced to authentic decoy web servers (REALITY TLS mode). The relay never responds with an error or distinctive behavior that confirms the existence of a VPN service.
-7. **DPI Signature Invariance against ADV-4**: Elimination of static magic bytes, SipHash-CTR header protection, and byte-accurate Chrome 150 uTLS emulation prevent DPI classifiers from identifying `yip` flows.
+7. **DPI Signature Invariance against ADV-4**: Elimination of static magic bytes, SipHash-CTR header protection, `obf_psk` masking, and a Chrome 150 `ClientHello` (JA4 match) for the REALITY dial remove the fixed signatures DPI rules match on. The multi-engine oracle checks this against four open-source engines with stock rules; it does not show that no classifier can identify `yip` flows (see [section 6](#6-continuous-4-engine-dpi-test-oracle-verification) for what is checked).
 
 ### DNS: Who Is Trusted with What
 
@@ -613,11 +620,11 @@ To maintain realistic engineering boundaries, the following threats are explicit
 
 1. **Compromised Host Endpoints**: If an adversary obtains root access, kernel execution privileges, or arbitrary memory inspection capabilities on the host running `yipd`, the adversary can read plaintext packets before encryption or extract active keys from memory. Host security is the responsibility of the host operating system.
 2. **Anonymity & Mix-Net Routing (Tor Alternative)**: `yip` is a secure VPN and overlay network, **not** an anonymous communication network like Tor or I2P. Direct peer-to-peer mesh connections reveal the public IP addresses of participating peers to each other. Users requiring sender/receiver unlinkability must route traffic through multi-hop anonymizing overlays.
-3. **Traffic Volume & Flow-Correlation without Padding**: While `yip` provides packet padding and junk datagram insertion, an adversary capable of simultaneously observing traffic entering and leaving a node can perform statistical traffic correlation (packet timing and volume correlation) if padding (`daita_padding`) is disabled.
+3. **Traffic Volume & Flow-Correlation without Padding**: While `yip` provides packet padding and junk datagram insertion, an adversary capable of simultaneously observing traffic entering and leaving a node can perform statistical traffic correlation (packet timing and volume correlation) if padding (`traffic_defense`) is disabled.
 4. **Compromised Private Root CA & Threshold Quorum Defense**:
    - *Offline Single CA*: If the private signing key of an offline `yip-ca` is compromised, an adversary can issue valid certificates for rogue nodes. CA keys must be maintained offline in secure enclaves or hardware security modules (HSMs).
    - *Decentralized Threshold CA (*t*-of-*n* FROST)*: To eliminate single-point-of-compromise risks in online networks, `yip-ca` distributes signing authority across *n* independent signer daemons using RFC 9591 FROST over Ed25519. An adversary must compromise at least *t* signers simultaneously to reconstruct the root scalar or forge credentials; compromising fewer than *t* signers yields zero cryptographic advantage.
-   - *VM Snapshot Nonce Reuse Protection*: Signers manage single-use signing nonces inside a memory-locked (`mlock`) `EphemeralNonceVault` tied to a 128-bit CSPRNG `boot_epoch_id` and consumed via atomic `take_once()`, preventing private-key extraction attacks if a signer VM is snapshot-rolled back or restarted.
+   - *VM Snapshot Nonce Reuse Protection*: Signers manage single-use signing nonces inside an in-memory `EphemeralNonceVault` (a map behind a mutex; it is not `mlock`ed, so its pages can be swapped out) tied to a 128-bit CSPRNG `boot_epoch_id` and consumed via `take_once()`, so a signer refuses nonce slots from before a restart. It does not protect against a restored VM snapshot, which restores the vault and its `boot_epoch_id` with it.
    - *Proactive Mobile Adversary Defense*: Periodic zero-knowledge polynomial share refreshing updates all signers' key shares without altering the group public key, invalidating past compromised shares against slow-moving adaptive attackers (hardened against CVE-2025-58359).
    - *Byzantine Liveness via ROAST*: The coordinator's signing loop employs the Robust Asynchronous Schnorr Threshold state machine. If up to *n* - *t* signers stall, crash, or submit malformed shares, `verify_signature_share` pinpoint-identifies the culprit, reassigns the signing package to an alternate responsive signer, and issues the certificate without liveness degradation.
 
@@ -636,10 +643,10 @@ The table below provides a quick reference to all cryptographic algorithms, key 
 | **Data AEAD** | ChaCha20-Poly1305 (RFC 8439) | Key: 32 B, Nonce: 12 B, Tag: 16 B | [`crates/yip-crypto/src/lib.rs`](../crates/yip-crypto/src/lib.rs#L550-L649) | Inner payload confidentiality & integrity |
 | **Replay Window** | Monotonic Circular Bit Ring | 131,072 bits (16 KB) / 8,192 bits (1 KB) | [`crates/yip-crypto/src/lib.rs`](../crates/yip-crypto/src/lib.rs#L120-L297) | Anti-replay with zero false positives |
 | **Wire Codec** | SipHash-CTR Keystream | Key: 16 B, Header: 15 B | [`crates/yip-wire/src/lib.rs`](../crates/yip-wire/src/lib.rs#L61-L90) | Keyed header protection, zero magic bytes |
-| **Wire Tag** | SipHash-1-3 MAC | Key: 16 B, Tag: 8 B (64 bits) | [`crates/yip-wire/src/lib.rs`](../crates/yip-wire/src/lib.rs#L51-L60) | 16.76 ns unauthorized probe pre-filter |
+| **Wire Tag** | SipHash-1-3 MAC | Key: 16 B, Tag: 8 B (64 bits) | [`crates/yip-wire/src/lib.rs`](../crates/yip-wire/src/lib.rs#L51-L60) | Unauthorized probe pre-filter (16.7 ns MAC at 63 B, isolated bench) |
 | **Epoch Ratchet** | Rekey Schedule (120s / 20s Grace) | Overlap: 20,000 ms | [`bin/yipd/src/epoch.rs`](../bin/yipd/src/epoch.rs#L14-L20) | Continuous forward secrecy, zero drop |
 | **Obfuscation** | `yip-obf` Envelope Masking | Nonce: 8 B, Key: 16 B | [`crates/yip-obf/src/lib.rs`](../crates/yip-obf/src/lib.rs#L85-L150) | DPI entropy & length randomization |
-| **Browser Mimicry** | Chrome 150 TLS Profile | JA3 / JA4 Byte Match | [`crates/yip-utls/src/hello.rs`](../crates/yip-utls/src/hello.rs) | Censorship bypass via browser mimicry |
+| **Browser Mimicry** | Chrome 150 TLS Profile | JA4 match (JA3 varies per connection) | [`crates/yip-utls/src/hello.rs`](../crates/yip-utls/src/hello.rs) | Censorship bypass via browser mimicry |
 | **REALITY Front** | TLS 1.3 Certificate Borrowing | Auth Seal: 32 B in `legacy_session_id` | [`bin/yip-rendezvous/src/reality.rs`](../bin/yip-rendezvous/src/reality.rs) | Active probe redirection via TCP splicing |
 | **CA Signatures** | Ed25519 (RFC 8032) | Public: 32 B, Signature: 64 B | [`crates/yip-membership/src/cert.rs`](../crates/yip-membership/src/cert.rs#L1-L50) | Node authorization without online PKI |
 | **Threshold CA** | RFC 9591 FROST(Ed25519, SHA-512) | Group PK: 32 B, Share: 32 B, Sig: 64 B | [`bin/yip-ca/src/threshold/mod.rs`](../bin/yip-ca/src/threshold/mod.rs) | *t*-of-*n* decentralized issuance & ROAST quorum |
@@ -654,8 +661,8 @@ OpenZiti, Netmaker, and `yip` all target zero-trust overlay networking, but they
 | Dimension | OpenZiti (`ziti` + `ziti-edge-tunnel`) | Netmaker (`netmaker` + `netclient`) | `yip` (`yipd` + `yip-ca`) |
 | :--- | :--- | :--- | :--- |
 | **Control & Trust Root** | Centralized Controller + X.509 PKI (classical ECDSA/RSA) issuing edge identities and policy ACLs | Centralized REST API + external MQTT broker (`mosquitto`) distributing WireGuard keys and ACLs | Offline root CA or decentralized **RFC 9591 FROST *t*-of-*n* Threshold CA** (ROAST Byzantine-resilient quorum) |
-| **Data-Plane Topology** | Controller + Edge Router fabric (traffic traverses edge router(s) for dial/bind mediation) | Direct P2P WireGuard mesh (kernel `wg` managed by `netclient`) with optional relay/egress gateway | **Direct P2P mesh** with STUN hole punching + optional blind encrypted relay fallback |
+| **Data-Plane Topology** | Controller + Edge Router fabric (traffic traverses edge router(s) for dial/bind mediation) | Direct P2P WireGuard mesh (kernel `wg` managed by `netclient`) with optional relay/egress gateway | **Direct P2P mesh** with rendezvous-coordinated UDP hole punching (no STUN or NAT-type detection) + optional blind encrypted relay fallback |
 | **Key Exchange & PQ** | Classical TLS/mTLS (X.509 certificates; no built-in ML-KEM hybrid) | Classical X25519 Noise_IK (standard WireGuard; no built-in ML-KEM hybrid) | **Hybrid Post-Quantum Noise** (`PQNoise_IKpsk2_25519_MLKEM768_ChaChaPoly_BLAKE3`) |
 | **Addressing & Anti-Spoofing** | Service-level DNS/IP interception (`intercept.v1` / `host.v1`) via `ziti-edge-tunnel` | Control-plane assigned IPv4/IPv6 with WireGuard `AllowedIPs` cryptokey routing | Cryptographic `fd00::/8` IPv6 (`BLAKE3-120`) + signed-cert/static IPv4 routing with strict ingress RPF |
-| **Loss Resilience** | TCP/TLS transport over underlay: vulnerable to TCP-over-TCP head-of-line blocking under packet loss | Unmitigated UDP/WireGuard: inner TCP collapses under 1–10% underlay loss | UDP datagram plane with **in-flight Cauchy RS-FEC** (`GF(256)`), preventing TCP collapse up to ~5-10% loss |
+| **Loss Resilience** | TCP/TLS transport over underlay: vulnerable to TCP-over-TCP head-of-line blocking under packet loss | Unmitigated UDP/WireGuard: inner TCP collapses under 1–10% underlay loss | UDP datagram plane with **in-flight Cauchy RS-FEC** (`GF(256)`); see [05-benchmarking-and-performance.md](05-benchmarking-and-performance.md) for measured goodput under loss |
 | **DPI / Censorship Resistance** | Standard TLS 1.3 ALPN/SNI handshakes (identifiable by active TLS probing unless fronted) | Standard WireGuard UDP headers/handshake (easily fingerprinted by DPI) | Zero-magic-byte SipHash-CTR wire codec, `yip-obf` masking, Chrome TLS profile, and **REALITY** splice-on-probe |

@@ -3097,6 +3097,97 @@ fn decoy_burst_emits_multiple_bucket_sized_packets() {
     }
 }
 
+/// Cover traffic and DAITA padding to a peer held DF-clear go with DF
+/// clear, as its data does (#538): a DF bit of their own would tell padding
+/// from data, and a hop narrower than the floor would drop them.
+#[test]
+fn padding_to_a_df_clear_peer_goes_df_clear() {
+    use std::time::{Duration, Instant};
+    const TAG: u64 = 0x5566_7788_99aa_bbcc;
+    // An address of its own: DF-clear holds are process-wide.
+    let peer_ep: SocketAddr = "10.0.0.77:7077".parse().unwrap();
+    let peer = peer_cfg(77, "10.0.0.77:7077");
+    let mut pm = PeerManager::new(
+        [1u8; 32],
+        [2u8; 32],
+        &[peer],
+        TunnelMode::L3Tun,
+        None,
+        None,
+        false,
+    );
+    pm.set_obf_psk(Some([0xAAu8; 32]));
+    pm.set_cover_traffic_ms(Some(COVER_TEST_NOW_MS));
+    pm.peers[0].state = PeerSessionState::Established(Box::new(crate::epoch::EpochSet::new(
+        Box::new(fake_established_dataplane(TAG, peer_ep)),
+        0,
+    )));
+    pm.peers[0].session_obf_key = Some([0xBBu8; 16]);
+    pm.by_tag.insert(TAG, 0);
+    pm.daita_ever = true;
+    pm.peers[0].daita_engine = Some(yip_obf::DaitaEngine::new_test_padding_on_timer(
+        Duration::from_millis(1),
+        Duration::ZERO,
+        Instant::now(),
+    ));
+    std::thread::sleep(Duration::from_millis(5));
+    yip_io::local_mtu::hold_df_clear(peer_ep);
+    let out = pm.tick(COVER_TEST_NOW_MS).map(<[_]>::to_vec);
+    // DAITA padding on a send.
+    let mut sent = Vec::new();
+    pm.peers[0].daita_engine = Some(yip_obf::DaitaEngine::new_test_padding_on_tunnel_sent(
+        Duration::ZERO,
+        Instant::now(),
+    ));
+    pm.on_tun_into(&dummy_tun_pkt(), COVER_TEST_NOW_MS + 1, &mut sent);
+    yip_io::local_mtu::release_df_clear(peer_ep);
+    let out = out.expect("cover padding");
+    assert!(!out.is_empty());
+    assert!(out.iter().all(|d| d.df_clear), "tick's padding is DF-clear");
+    assert!(out.iter().all(|d| d.fate == yip_io::poll::PADDING_FATE));
+    assert!(!sent.is_empty());
+    assert!(
+        sent.iter().all(|d| d.df_clear),
+        "data and its DAITA padding are DF-clear"
+    );
+    // Released: DF set again.
+    pm.peers[0].last_cover_ms = 0;
+    pm.peers[0].last_activity_ms = 0;
+    pm.peers[0].next_cover_interval_ms = None;
+    let out = pm
+        .tick(COVER_TEST_NOW_MS + 2)
+        .expect("cover again once idle");
+    assert!(!out.is_empty());
+    assert!(out.iter().all(|d| !d.df_clear));
+    // And DAITA padding, from its timer (a send arms it) and on a send.
+    pm.peers[0].daita_engine = Some(yip_obf::DaitaEngine::new_test_padding_on_timer(
+        Duration::from_millis(1),
+        Duration::ZERO,
+        Instant::now(),
+    ));
+    let mut sent = Vec::new();
+    pm.on_tun_into(&dummy_tun_pkt(), COVER_TEST_NOW_MS + 3, &mut sent);
+    assert!(sent.iter().all(|d| !d.df_clear));
+    std::thread::sleep(Duration::from_millis(5));
+    let out = pm
+        .tick(COVER_TEST_NOW_MS + 4)
+        .expect("DAITA timer padding")
+        .to_vec();
+    assert!(!out.is_empty());
+    assert!(out.iter().all(|d| !d.df_clear), "timer padding is DF-set");
+    let mut sent = Vec::new();
+    pm.peers[0].daita_engine = Some(yip_obf::DaitaEngine::new_test_padding_on_tunnel_sent(
+        Duration::ZERO,
+        Instant::now(),
+    ));
+    pm.on_tun_into(&dummy_tun_pkt(), COVER_TEST_NOW_MS + 5, &mut sent);
+    assert!(sent.len() > 1, "data and its padding");
+    assert!(
+        sent.iter().all(|d| !d.df_clear),
+        "padding on a send is DF-set"
+    );
+}
+
 #[test]
 fn stochastic_cover_cadence_jitters_interval() {
     const TAG: u64 = 0x2233_4455_6677_8899;
@@ -6441,6 +6532,7 @@ fn install_shard_epoch_replicates_cert_routes_v4_to_worker_shard() {
         replay: yip_crypto::SharedReplay::for_peer_shards(4),
         relay: false,
         cert_routes_v4: shard0.route_table_v4.cert_routes_for(&peer_pk),
+        cert_routes_v4_withheld: false,
     };
     worker.install_shard_epoch(&msg, 1_010);
     assert_eq!(
@@ -6656,6 +6748,23 @@ fn reload_flags_a_changed_secondary_relay_as_restart_required() {
         "{}",
         added.summary()
     );
+
+    // A full tunnel (#573) is in the reply, after what else it says.
+    let full = reload(
+        &mut pm,
+        &format!(
+            "rendezvous_secondary=203.0.113.2:51821\n[peer]\npublic_key={}\n\
+             allowed_ips=0.0.0.0/0,192.168.7.0/24\n",
+            "04".repeat(32)
+        ),
+    );
+    let text = full.summary();
+    assert!(text.contains("restart required"), "{text}");
+    assert!(
+        text.contains("\nwarning: not routed: 0.0.0.0/0: a full tunnel is not supported yet"),
+        "{text}"
+    );
+    assert!(added.warning.is_none());
 
     // Configured at start: the same value is quiet, another one or none is flagged.
     pm.set_configured_secondary(Some(crate::config::Rendezvous::Udp(
@@ -9544,6 +9653,45 @@ fn reload_flags_dns_enabled_and_dns_listen_changes_as_restart_required() {
     assert!(r1.restart_required.contains(&"dns_listen"), "{r1:?}");
 }
 
+/// #510's exit-node DNS warning meets #589's withheld full tunnels: a default
+/// route counts only once yipd installs it, which shard 0 alone does, so a
+/// worker with `dns_mode=none` never warns about a route it does not route.
+#[test]
+fn only_an_installed_default_route_draws_the_exit_dns_warning() {
+    use crate::config::DnsMode;
+    use crate::ctrl_routes::Route;
+
+    let peer = generate_keypair();
+    for shard in [0usize, 1] {
+        let local = generate_keypair();
+        let mut pm = PeerManager::new(
+            local.private,
+            local.public,
+            &[],
+            TunnelMode::L3Tun,
+            None,
+            None,
+            false,
+        );
+        pm.set_shard_id(shard);
+        pm.dns_mode = DnsMode::None;
+        pm.static_allowed_v4
+            .insert(peer.public, vec![(std::net::Ipv4Addr::UNSPECIFIED, 0)]);
+        pm.sync_kernel_routes();
+        pm.sync_dns_snapshot();
+        assert!(!pm.exit_dns_warned, "shard {shard}: withheld /0 warned");
+        assert!(pm.ctrl_desired_routes().is_empty(), "shard {shard}");
+
+        // Once installed (shard 0 only), the same route warns once.
+        if shard == 0 {
+            pm.ctrl_desired_routes
+                .insert(Route::v4(std::net::Ipv4Addr::UNSPECIFIED, 0));
+            pm.sync_dns_snapshot();
+            assert!(pm.exit_dns_warned);
+        }
+    }
+}
+
 #[test]
 fn peer_manager_dns_handle_exit_routes_sync_and_reload_mode() {
     use crate::config::{DnsMode, IpCidr};
@@ -9579,17 +9727,34 @@ fn peer_manager_dns_handle_exit_routes_sync_and_reload_mode() {
         peer1.public,
         vec![("fd00:1::".parse::<Ipv6Addr>().unwrap(), 64)],
     );
+    pm.sync_kernel_routes();
     assert!(!pm.has_active_exit_route());
 
-    // IPv4 default exit route (`0.0.0.0/0`) alone triggers `has_active_exit_route`.
+    // A configured default route is withheld (full tunnels are not supported
+    // yet), so it is not active and `dns_mode=none` draws no exit warning.
     pm.static_allowed_v4
         .insert(peer1.public, vec![(std::net::Ipv4Addr::UNSPECIFIED, 0)]);
-    assert!(pm.has_active_exit_route());
-
-    // IPv6 default exit route (`::/0`) alone triggers `has_active_exit_route`.
-    pm.static_allowed_v4.clear();
     pm.static_allowed_v6
         .insert(peer1.public, vec![(Ipv6Addr::UNSPECIFIED, 0)]);
+    pm.sync_kernel_routes();
+    assert_eq!(pm.withheld_routes.len(), 2, "{:?}", pm.withheld_routes);
+    assert!(!pm.has_active_exit_route());
+    pm.sync_dns_snapshot();
+    assert!(!pm.exit_dns_warned);
+    pm.static_allowed_v4.clear();
+    pm.static_allowed_v6.clear();
+    pm.sync_kernel_routes();
+
+    // A default route yipd installs counts: IPv4 (`0.0.0.0/0`) alone ...
+    use crate::ctrl_routes::Route;
+    pm.ctrl_desired_routes
+        .insert(Route::v4(std::net::Ipv4Addr::UNSPECIFIED, 0));
+    assert!(pm.has_active_exit_route());
+
+    // ... and IPv6 (`::/0`) alone.
+    pm.ctrl_desired_routes.clear();
+    pm.ctrl_desired_routes
+        .insert(Route::v6(Ipv6Addr::UNSPECIFIED, 0));
     assert!(pm.has_active_exit_route());
 
     // With exit route active and `dns_mode != None`, `sync_dns_snapshot` must NOT warn.
