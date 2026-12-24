@@ -4906,6 +4906,16 @@ impl PeerManager {
         self.idle_until_ms.remove(idx);
         self.reindex_endpoints();
 
+        // What this tick already holds for the peers after it is still theirs
+        // (a control command removes peers in the middle of a tick).
+        for owner in &mut self.tick_owners {
+            *owner = match *owner {
+                Some(i) if i == idx => None,
+                Some(i) if i > idx => Some(i - 1),
+                other => other,
+            };
+        }
+
         // 4. Shift down indices greater than idx in by_node, by_addr, and by_tag.
         for v in self.by_node.values_mut() {
             if *v > idx {

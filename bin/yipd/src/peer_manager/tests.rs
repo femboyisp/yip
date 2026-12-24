@@ -10173,6 +10173,50 @@ fn a_queued_packet_keeps_its_peer_when_another_one_is_removed() {
     assert!(net.unmasked_by(1, &sent).iter().all(|&m| m));
 }
 
+/// A peer is removed through the control socket in the middle of a tick, after
+/// the tick has made packets for a later peer: they still get that peer's
+/// keys, and it opens them.
+#[test]
+fn a_removal_during_a_tick_leaves_later_peers_their_keys() {
+    use std::io::Write as _;
+    use std::time::{Duration, Instant};
+    let nat: SocketAddr = NAT.parse().unwrap();
+    let hub_ep: SocketAddr = "10.0.0.9:2000".parse().unwrap();
+    let mut net = HubAndSpokes::new([NAT, NAT], Some([7; 32]));
+    // Takes the index of the peer the packets are for.
+    net.hub.add_peer(peer_cfg(42, "10.0.0.42:51820")).unwrap();
+    let path = std::env::temp_dir().join(format!("yipd-tick-removal-{}.sock", std::process::id()));
+    let control = crate::control::ControlHandle::bind(&path).unwrap();
+    net.hub
+        .set_control(Some(control), "yip0".into(), Instant::now());
+
+    let first = crate::config::hex_encode(&net.hub.peers[0].pubkey);
+    let mut client = std::os::unix::net::UnixStream::connect(&path).unwrap();
+    writeln!(client, r#"{{"cmd":"remove_peer","public_key":"{first}"}}"#).unwrap();
+    let later = ipv6_pkt_to(net.hub.peers[1].addr);
+    let deadline = Instant::now() + Duration::from_secs(20);
+    let mut now = 1_000;
+    // Every tick has something for the later peer, so the one that runs the
+    // command does too.
+    let sent = loop {
+        assert!(Instant::now() < deadline, "the command never ran");
+        net.hub.on_tun(&later, now);
+        let sent = tick_to(&mut net.hub, nat, now + 50);
+        if net.hub.peers.len() == 2 {
+            break sent;
+        }
+        now += 100;
+        std::thread::sleep(Duration::from_millis(5));
+    };
+    let own: Vec<_> = std::iter::zip(net.unmasked_by(1, &sent), sent)
+        .filter_map(|(mine, dg)| mine.then_some(dg))
+        .collect();
+    assert!(!own.is_empty(), "nothing got the later peer's keys");
+    net.spokes[1].opened = false;
+    deliver(&mut net.spokes[1], hub_ep, &own, now + 60);
+    assert!(net.spokes[1].opened, "the later peer opens it");
+}
+
 /// What goes to a relay server is wrapped for the server, under the network
 /// key, also when it is sent on behalf of a peer.
 #[test]
