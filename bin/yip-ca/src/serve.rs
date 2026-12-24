@@ -529,22 +529,39 @@ async fn stop_signal() {
     #[cfg(unix)]
     {
         use tokio::signal::unix::{signal, SignalKind};
-        match signal(SignalKind::terminate()) {
-            Ok(mut term) => {
-                tokio::select! {
-                    _ = term.recv() => {}
-                    _ = tokio::signal::ctrl_c() => {}
-                }
-            }
+        let term = match signal(SignalKind::terminate()) {
+            Ok(term) => Some(term),
             Err(e) => {
                 eprintln!("yip-ca: cannot catch SIGTERM ({e}); only SIGINT wipes the nonces");
-                let _ = tokio::signal::ctrl_c().await;
+                None
             }
+        };
+        let sigterm = async {
+            match term {
+                Some(mut term) => {
+                    term.recv().await;
+                }
+                None => std::future::pending::<()>().await,
+            }
+        };
+        tokio::select! {
+            () = sigterm => {}
+            () = ctrl_c_or_pending() => {}
         }
     }
     #[cfg(not(unix))]
     {
-        let _ = tokio::signal::ctrl_c().await;
+        ctrl_c_or_pending().await;
+    }
+}
+
+/// Wait for SIGINT (Ctrl-C). If it cannot be caught, say so and wait
+/// forever instead: failing to register a handler is not a request to
+/// stop, so the signer keeps running.
+async fn ctrl_c_or_pending() {
+    if let Err(e) = tokio::signal::ctrl_c().await {
+        eprintln!("yip-ca: cannot catch SIGINT ({e}); it will not wipe the nonces");
+        std::future::pending::<()>().await;
     }
 }
 

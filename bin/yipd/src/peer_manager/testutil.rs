@@ -175,12 +175,27 @@ pub(crate) fn dummy_tun_pkt() -> Vec<u8> {
 
 // ── #34: handshake anti-replay test helpers ─────────────────────────────
 
-/// Build a msg1 app payload `[ts || cert]` with an EXPLICIT, caller-chosen
+/// Build a plain msg1 app payload `[form || ts || cert]` with an EXPLICIT, caller-chosen
 /// `ts` label — the test-only counterpart of `handshake::frame_init_payload`
 /// (which always stamps `now_tai64n()`), needed to hand-craft stale/fresh
 /// Inits deterministically.
 pub(super) fn init_payload_with_ts(ts: [u8; crate::handshake::TAI64N_LEN], cert: &[u8]) -> Vec<u8> {
-    let mut out = ts.to_vec();
+    let mut out = vec![crate::handshake::INIT_FORM_PLAIN];
+    out.extend_from_slice(&ts);
+    out.extend_from_slice(cert);
+    out
+}
+
+/// The cookie-echoing counterpart of [`init_payload_with_ts`] (#566):
+/// `[form || ts || cookie || cert]`.
+pub(super) fn init_payload_with_ts_and_cookie(
+    ts: [u8; crate::handshake::TAI64N_LEN],
+    cookie: &[u8],
+    cert: &[u8],
+) -> Vec<u8> {
+    let mut out = vec![crate::handshake::INIT_FORM_COOKIE];
+    out.extend_from_slice(&ts);
+    out.extend_from_slice(cookie);
     out.extend_from_slice(cert);
     out
 }

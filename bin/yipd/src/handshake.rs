@@ -434,8 +434,24 @@ pub fn tai64n_sub_duration(
 /// the responder prior to decapsulation.
 pub const MAX_INIT_CERT_LEN: usize = 2048;
 
-/// Build the msg1 Noise payload: the anti-replay TAI64N label followed by the
-/// (optional) membership cert. Empty `cert` (2a/2b) yields a 12-byte payload.
+/// Length of the form byte that leads every msg1 payload (#566).
+pub const INIT_FORM_LEN: usize = 1;
+
+/// Form byte of a plain Init's msg1 payload: `form ‖ ts ‖ cert`.
+pub const INIT_FORM_PLAIN: u8 = 0;
+
+/// Form byte of the msg1 payload of an Init that echoes a cookie:
+/// `form ‖ ts ‖ cookie ‖ cert`.
+pub const INIT_FORM_COOKIE: u8 = 1;
+
+/// Build the msg1 Noise payload: the form byte ([`INIT_FORM_PLAIN`]), the
+/// anti-replay TAI64N label, then the (optional) membership cert. Empty
+/// `cert` (2a/2b) yields a 13-byte payload.
+///
+/// The outer packet type is not authenticated (anyone holding the
+/// responder's public key can recompute `mac1`), so the encrypted payload
+/// says which form it has, and a responder drops an Init whose payload
+/// form does not match its outer type (#566).
 pub fn frame_init_payload(cert: &[u8]) -> Vec<u8> {
     assert!(
         cert.len() <= MAX_INIT_CERT_LEN,
@@ -443,26 +459,34 @@ pub fn frame_init_payload(cert: &[u8]) -> Vec<u8> {
         cert.len(),
         MAX_INIT_CERT_LEN
     );
-    let mut out = Vec::with_capacity(TAI64N_LEN + cert.len());
+    let mut out = Vec::with_capacity(INIT_FORM_LEN + TAI64N_LEN + cert.len());
+    out.push(INIT_FORM_PLAIN);
     out.extend_from_slice(&now_tai64n());
     out.extend_from_slice(cert);
     out
 }
 
-/// Split a received msg1 payload into `(ts_label, cert_remainder)`.
-/// `None` (fail-closed) if it is shorter than the 12-byte label.
+/// Split a plain Init's msg1 payload into `(ts_label, cert_remainder)`.
+/// `None` (fail-closed) if it does not start with [`INIT_FORM_PLAIN`] or
+/// is too short to hold the label.
 pub fn parse_init_payload(payload: &[u8]) -> Option<([u8; TAI64N_LEN], &[u8])> {
-    let ts: [u8; TAI64N_LEN] = payload.get(..TAI64N_LEN)?.try_into().ok()?;
-    Some((ts, &payload[TAI64N_LEN..]))
+    let (&form, rest) = payload.split_first()?;
+    if form != INIT_FORM_PLAIN {
+        return None;
+    }
+    let ts: [u8; TAI64N_LEN] = rest.get(..TAI64N_LEN)?.try_into().ok()?;
+    Some((ts, &rest[TAI64N_LEN..]))
 }
 
-/// The msg1 payload of an Init that echoes a cookie (#566): the TAI64N
-/// label, the cookie, then the (optional) membership cert. The cookie rides
-/// inside the encrypted payload too, sealed under keys only the holder of
-/// the initiator's static key can make, so echoing it proves more than
-/// owning the source address.
+/// The msg1 payload of an Init that echoes a cookie (#566): the form byte
+/// ([`INIT_FORM_COOKIE`]), the TAI64N label, the cookie, then the
+/// (optional) membership cert. The cookie rides inside the encrypted
+/// payload too, sealed under keys only the holder of the initiator's
+/// static key can make, so echoing it proves more than owning the source
+/// address.
 pub fn frame_init_payload_with_cookie(cookie: &yip_crypto::cookie::Cookie, cert: &[u8]) -> Vec<u8> {
-    let mut out = Vec::with_capacity(TAI64N_LEN + cookie.len() + cert.len());
+    let mut out = Vec::with_capacity(INIT_FORM_LEN + TAI64N_LEN + cookie.len() + cert.len());
+    out.push(INIT_FORM_COOKIE);
     out.extend_from_slice(&now_tai64n());
     out.extend_from_slice(cookie);
     out.extend_from_slice(cert);
@@ -470,11 +494,17 @@ pub fn frame_init_payload_with_cookie(cookie: &yip_crypto::cookie::Cookie, cert:
 }
 
 /// Split the msg1 payload of an Init that echoes a cookie into
-/// `(ts_label, cookie, cert_remainder)`. `None` if it is too short.
+/// `(ts_label, cookie, cert_remainder)`. `None` if it does not start with
+/// [`INIT_FORM_COOKIE`] or is too short.
 pub fn parse_init_payload_with_cookie(
     payload: &[u8],
 ) -> Option<([u8; TAI64N_LEN], yip_crypto::cookie::Cookie, &[u8])> {
-    let (ts, rest) = parse_init_payload(payload)?;
+    let (&form, rest) = payload.split_first()?;
+    if form != INIT_FORM_COOKIE {
+        return None;
+    }
+    let ts: [u8; TAI64N_LEN] = rest.get(..TAI64N_LEN)?.try_into().ok()?;
+    let rest = &rest[TAI64N_LEN..];
     let cookie: yip_crypto::cookie::Cookie = rest
         .get(..yip_crypto::cookie::COOKIE_LEN)?
         .try_into()
@@ -698,7 +728,7 @@ impl HandshakeState {
         // - ML-KEM-512:  1 (type) + 32 (e) + 48 (s) +  768 (ct) + 16 (tag) = 865 B  (msg_len = 864)
         // - ML-KEM-768:  1 (type) + 32 (e) + 48 (s) + 1088 (ct) + 16 (tag) = 1185 B (msg_len = 1184)
         // - ML-KEM-1024: 1 (type) + 32 (e) + 48 (s) + 1568 (ct) + 16 (tag) = 1665 B (msg_len = 1664)
-        // With MAX_INIT_CERT_LEN = 280 B and TAI64N_LEN = 12 B, max payload is 292 B, strictly less
+        // With MAX_INIT_CERT_LEN = 280 B, TAI64N_LEN = 12 B and the 1 B form byte, max payload is 293 B, strictly less
         // than the 320 B delta between ML-KEM-512 and ML-KEM-768, and the 480 B delta between
         // ML-KEM-768 and ML-KEM-1024.
         let kem = if msg_len >= 1664 {
@@ -1052,14 +1082,14 @@ mod tests {
         // frame/parse roundtrip: ts prefix split from the cert remainder.
         let cert = b"a-cert-blob";
         let framed = frame_init_payload(cert);
-        assert_eq!(framed.len(), TAI64N_LEN + cert.len());
+        assert_eq!(framed.len(), INIT_FORM_LEN + TAI64N_LEN + cert.len());
         let (ts, rest) = parse_init_payload(&framed).expect("parses");
         assert_eq!(rest, cert);
-        assert_eq!(&framed[..TAI64N_LEN], &ts);
+        assert_eq!(&framed[INIT_FORM_LEN..INIT_FORM_LEN + TAI64N_LEN], &ts);
 
-        // empty cert (2a/2b): payload is exactly the 12-byte ts.
+        // empty cert (2a/2b): payload is the form byte and the 12-byte ts.
         let framed_empty = frame_init_payload(&[]);
-        assert_eq!(framed_empty.len(), TAI64N_LEN);
+        assert_eq!(framed_empty.len(), INIT_FORM_LEN + TAI64N_LEN);
         let (_ts, rest) = parse_init_payload(&framed_empty).expect("parses");
         assert!(rest.is_empty());
 
@@ -1206,8 +1236,28 @@ mod tests {
 
     #[test]
     fn parse_init_payload_rejects_short_payload() {
-        assert!(parse_init_payload(&[0u8; TAI64N_LEN - 1]).is_none());
+        assert!(parse_init_payload(&[0u8; INIT_FORM_LEN + TAI64N_LEN - 1]).is_none());
         assert!(parse_init_payload(&[]).is_none());
+    }
+
+    /// #566: each form's payload parses only as that form, so an Init whose
+    /// outer type was changed in flight cannot be read as the other form.
+    #[test]
+    fn an_init_payload_parses_only_as_the_form_it_says_it_has() {
+        let cookie = [7u8; yip_crypto::cookie::COOKIE_LEN];
+        let plain = frame_init_payload(b"cert");
+        let with_cookie = frame_init_payload_with_cookie(&cookie, b"cert");
+        assert_eq!(plain[0], INIT_FORM_PLAIN);
+        assert_eq!(with_cookie[0], INIT_FORM_COOKIE);
+        assert!(parse_init_payload(&plain).is_some());
+        assert!(parse_init_payload_with_cookie(&plain).is_none());
+        assert!(parse_init_payload_with_cookie(&with_cookie).is_some());
+        assert!(parse_init_payload(&with_cookie).is_none());
+        // Any other form byte parses as neither.
+        let mut other = plain.clone();
+        other[0] = 2;
+        assert!(parse_init_payload(&other).is_none());
+        assert!(parse_init_payload_with_cookie(&other).is_none());
     }
 
     #[test]

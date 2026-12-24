@@ -418,6 +418,8 @@ impl PeerManager {
     /// is bound to the address the initiator had on the direct path, and a
     /// relayed Init's source is the relay, so it grants nothing here: the
     /// Init is judged like a plain one, its payload read past the cookie.
+    /// Its payload must still say it carries a cookie, and that cookie
+    /// must be the one outside; otherwise it is dropped.
     fn relayed_handshake_init_any(
         &mut self,
         idx: usize,
@@ -425,33 +427,36 @@ impl PeerManager {
         now_ms: u64,
     ) -> DispatchOut<'_> {
         if !crate::handshake::init_mac1_ok(&self.mac1_key, dg) {
+            self.note_bad_mac1(now_ms);
             return DispatchOut::None;
         }
         if dg[0] == PacketType::HandshakeInit as u8 {
-            return self.relayed_handshake_init(idx, dg, false, now_ms);
+            return self.relayed_handshake_init(idx, dg, None, now_ms);
         }
         let Some(body) = yip_wire::cookie::split_mac1(dg) else {
             return DispatchOut::None;
         };
-        let Some((_, msg1)) = yip_wire::cookie::decode_init_with_cookie(body) else {
+        let Some((outer, msg1)) = yip_wire::cookie::decode_init_with_cookie(body) else {
             return DispatchOut::None;
         };
         let mut plain = Vec::with_capacity(1 + msg1.len() + yip_wire::cookie::MAC1_LEN);
         plain.push(PacketType::HandshakeInit as u8);
         plain.extend_from_slice(msg1);
         plain.extend_from_slice(&dg[body.len()..]);
-        self.relayed_handshake_init(idx, &plain, true, now_ms)
+        self.relayed_handshake_init(idx, &plain, Some(outer), now_ms)
     }
 
     /// Relay-path counterpart of [`handle_handshake_init`]: admit a relayed
     /// `[HandshakeInit]` from peer `idx` (its `mac1` already checked),
     /// reply and drain via the relay, and commit `PathKind::Relayed`.
-    /// `with_cookie`: its msg1 payload is `ts ‖ cookie ‖ cert`.
+    /// `outer_cookie`: the Init came as `HandshakeInitCookie` with this
+    /// cookie outside, so its msg1 payload must be the cookie form carrying
+    /// the same cookie.
     fn relayed_handshake_init(
         &mut self,
         idx: usize,
         dg: &[u8],
-        with_cookie: bool,
+        outer_cookie: Option<yip_crypto::cookie::Cookie>,
         now_ms: u64,
     ) -> DispatchOut<'_> {
         // Present our cert in msg2 (2c mutual proof); empty when membership is
@@ -481,14 +486,16 @@ impl PeerManager {
             return DispatchOut::None;
         }
 
-        // #34: the msg1 payload is [ts || cert]. Split the anti-replay label
-        // off; the cert remainder is what admission checks. Too short to hold
-        // the label ⇒ malformed ⇒ fail closed.
-        let parsed = if with_cookie {
-            crate::handshake::parse_init_payload_with_cookie(&initiator_payload)
-                .map(|(ts, _, cert)| (ts, cert))
-        } else {
-            crate::handshake::parse_init_payload(&initiator_payload)
+        // #34: the msg1 payload is [form || ts || cert]. Split the
+        // anti-replay label off; the cert remainder is what admission checks.
+        // Too short to hold the label ⇒ malformed ⇒ fail closed. #566: the
+        // form byte must match the outer type (the outer type is not
+        // authenticated), and a cookie form's cookie must be the outer one.
+        let parsed = match outer_cookie {
+            Some(outer) => crate::handshake::parse_init_payload_with_cookie(&initiator_payload)
+                .filter(|(_, inner, _)| yip_crypto::cookie::cookies_equal(inner, &outer))
+                .map(|(ts, _, cert)| (ts, cert)),
+            None => crate::handshake::parse_init_payload(&initiator_payload),
         };
         let Some((init_ts, initiator_cert)) = parsed else {
             return DispatchOut::None;
@@ -532,7 +539,11 @@ impl PeerManager {
                 // (mesh mode). A revoked/expired member presenting a stale cert
                 // loses its session within a rekey interval instead of at process
                 // restart. Checked before the #34/#36 adoption so a revoked peer
-                // is never adopted onto the relay.
+                // is never adopted onto the relay. A payload that holds no
+                // certificate at all proves nothing about revocation: drop it.
+                if !self.is_root(remote_static) && self.cert_undecodable(initiator_cert) {
+                    return DispatchOut::None;
+                }
                 if !self.is_root(remote_static)
                     && !self.responder_cert_ok(initiator_cert, remote_static)
                 {
@@ -1719,7 +1730,7 @@ mod tests {
 
         assert!(
             matches!(
-                pm.relayed_handshake_init(0, &init_pkt, false, 100),
+                pm.relayed_handshake_init(0, &init_pkt, None, 100),
                 DispatchOut::None
             ),
             "no rendezvous -> relay_wrap fails -> no egress"

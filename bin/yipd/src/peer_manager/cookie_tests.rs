@@ -145,11 +145,20 @@ fn spoofed_source_flood_under_load_allocates_no_session_state() {
         let mut p = pair(obf);
         p.pm_r.set_handshake_cookie_threshold(0);
         let legit = first_init(&mut p);
+        let mut answered = 0u32;
         for n in 0..512u32 {
             let src = SocketAddr::from(([198, 18, (n >> 8) as u8, n as u8], 40_000 + n as u16));
             let dg = &legit;
             let out = udp(p.pm_r.on_udp(src, dg, u64::from(n)));
-            assert_eq!(out.len(), 1, "one reply per Init (obf {obf})");
+            // One captured Init is answered only for as many sightings as a
+            // real initiator would send it; then nothing.
+            if n < super::cookie_limit::REPEAT_BURST {
+                assert_eq!(out.len(), 1, "one reply per Init (obf {obf})");
+            }
+            if out.is_empty() {
+                continue;
+            }
+            answered += 1;
             assert_eq!(out[0].dst, src, "the reply goes where the Init came from");
             assert!(
                 out[0].bytes.len() <= dg.len(),
@@ -162,9 +171,39 @@ fn spoofed_source_flood_under_load_allocates_no_session_state() {
                 PacketType::HandshakeCookie as u8
             );
         }
+        let refills = 512 / u32::try_from(super::cookie_limit::REPEAT_REFILL_MS).unwrap();
+        assert!(
+            answered <= super::cookie_limit::REPEAT_BURST + refills,
+            "{answered} replies to one replayed Init (obf {obf})"
+        );
         assert_no_session_state(&p.pm_r, None);
         assert_eq!(p.pm_r.peers[0].last_accepted_init_ts, None);
     }
+}
+
+/// Under obfuscation a stale Init gets no cookie, and replaying one capture
+/// fast enough to pass the load threshold must not change that: past a
+/// few sightings the capture is neither counted toward the load nor
+/// answered, so the node stays silent to it and below the threshold.
+#[test]
+fn replaying_one_capture_under_obfuscation_neither_loads_the_node_nor_draws_replies() {
+    let mut p = pair(true);
+    let captured = first_init(&mut p);
+    let resp = udp(p.pm_r.on_udp(p.ep_i, &captured, 0));
+    assert_eq!(resp.len(), 1, "the real handshake");
+    p.pm_r.drop_session(0, 1);
+    let attacker: SocketAddr = "203.0.113.70:7070".parse().unwrap();
+    let mut replies = 0;
+    for n in 0..1_000u64 {
+        replies += udp(p.pm_r.on_udp(attacker, &captured, 10 + n / 2)).len();
+    }
+    assert_eq!(replies, 0, "a replayed capture draws nothing");
+    let counted = p.pm_r.handshake_load.current;
+    assert!(
+        counted <= super::cookie_limit::REPEAT_BURST + 2,
+        "{counted} Inits counted toward the load"
+    );
+    assert!(counted < DEFAULT_COOKIE_THRESHOLD);
 }
 
 /// A scanner that does not know the responder's public key gets nothing
@@ -468,6 +507,8 @@ fn a_cookie_reply_never_outgrows_its_init_on_the_wire() {
                 });
         }
         let init = first_init(&mut p);
+        // One Init many times, to draw padding: lift the repeat limit.
+        p.pm_r.init_repeats = super::cookie_limit::InitRepeatLimit::unlimited();
         let mut largest = 0;
         for n in 0..400u64 {
             let src = SocketAddr::from(([198, 19, 0, (n % 250) as u8], 5000 + n as u16));
@@ -654,9 +695,11 @@ fn a_spent_cookie_installs_no_next_epoch_in_a_later_session() {
 }
 
 /// The hijack check in membership mode, where msg1's payload carries a
-/// certificate long enough to parse as `ts ‖ cookie ‖ cert`: what stops the
-/// echoed cookie is that the cookie inside msg1 is not the one outside. The
+/// certificate long enough to read as `ts ‖ cookie ‖ cert`: the payload
+/// says it is the plain form, so the cookie-bearing Init is dropped. The
 /// initiator is a root, so no certificate check stands in for that one.
+/// (`a_captured_cookie_init_rewrapped_with_a_new_cookie_does_not_hijack`
+/// covers the inner/outer cookie comparison.)
 #[test]
 fn a_replayed_init_with_an_echoed_cookie_does_not_hijack_in_membership_mode() {
     let ca = test_ca();
@@ -964,7 +1007,7 @@ fn a_cookie_bearing_init_resent_over_the_relay_completes() {
     let (_hs, plain) = HandshakeState::start_initiator(
         &peer_kp.private,
         &local.public,
-        &init_payload_with_ts(older_ts(pm.boot_floor_ts), &cookie),
+        &init_payload_with_ts_and_cookie(older_ts(pm.boot_floor_ts), &cookie, &[]),
     )
     .unwrap();
     let stale = echo_cookie(&cookie, &plain, &local.public);
@@ -1033,6 +1076,8 @@ fn obfuscated_cookie_replies_are_spread_out_and_on_bucket() {
     let mut p = pair(true);
     p.pm_r.set_handshake_cookie_threshold(0);
     let init = first_init(&mut p);
+    // One Init many times, to draw padding: lift the repeat limit.
+    p.pm_r.init_repeats = super::cookie_limit::InitRepeatLimit::unlimited();
     let mut sizes = Vec::new();
     for n in 0..2_000u64 {
         let src = SocketAddr::from(([198, 20, (n >> 8) as u8, n as u8], 7000));
@@ -1060,6 +1105,7 @@ fn obfuscated_cookie_replies_are_spread_out_and_on_bucket() {
             ..Default::default()
         });
     let init = first_init(&mut p);
+    p.pm_r.init_repeats = super::cookie_limit::InitRepeatLimit::unlimited();
     let mut seen = std::collections::BTreeSet::new();
     for n in 0..600u64 {
         let src = SocketAddr::from(([198, 21, (n >> 8) as u8, n as u8], 7000));
@@ -1072,5 +1118,197 @@ fn obfuscated_cookie_replies_are_spread_out_and_on_bucket() {
         seen.into_iter().collect::<Vec<_>>(),
         vec![128, 300, 512],
         "every bucket under the cap is used"
+    );
+}
+
+/// A captured cookie-bearing Init, its cookie swapped for a fresh one the
+/// attacker was issued for its own address: the cookie sealed inside msg1
+/// is the old one, so the Init is dropped. This is the case where the
+/// inner/outer comparison is what decides (the payload form matches).
+#[test]
+fn a_captured_cookie_init_rewrapped_with_a_new_cookie_does_not_hijack() {
+    let mut p = pair(false);
+    p.pm_r.set_handshake_cookie_threshold(0);
+    let init = first_init(&mut p);
+    let reply = udp(p.pm_r.on_udp(p.ep_i, &init, 0));
+    let retry = udp(p.pm_i.on_udp(p.ep_r, &reply[0].bytes, 1))
+        .pop()
+        .unwrap()
+        .bytes;
+    let resp = resp_bytes(&p.pm_r.on_udp(p.ep_i, &retry, 2));
+    assert_eq!(resp.len(), 1, "the real handshake completes");
+    p.pm_r.drop_session(0, 3);
+    let watermark = p.pm_r.peers[0].last_accepted_init_ts;
+
+    let attacker: SocketAddr = "203.0.113.68:6868".parse().unwrap();
+    let reply = udp(p.pm_r.on_udp(attacker, &retry, 10));
+    assert_eq!(reply.len(), 1, "a cookie for the attacker's address");
+    let fresh = cookie_in(&reply[0].bytes);
+    let (_, msg1) =
+        yip_wire::cookie::decode_init_with_cookie(yip_wire::cookie::split_mac1(&retry).unwrap())
+            .unwrap();
+    let mut rewrapped = yip_wire::cookie::encode_init_with_cookie(&fresh, msg1);
+    crate::handshake::seal_init(&mut rewrapped, &p.kp_r.public);
+    let out = resp_bytes(&p.pm_r.on_udp(attacker, &rewrapped, 20));
+    assert!(out.is_empty(), "no handshake for the attacker");
+    assert!(matches!(p.pm_r.peers[0].state, PeerSessionState::Idle));
+    assert_eq!(
+        p.pm_r.peers[0].endpoint,
+        Some(p.ep_i),
+        "endpoint not hijacked"
+    );
+    assert_eq!(p.pm_r.peers[0].last_accepted_init_ts, watermark);
+}
+
+/// The private key of `pm`'s first peer, as `pm_mesh_established_peer`
+/// registered it.
+fn mesh_peer_priv(pm: &PeerManager) -> [u8; 32] {
+    peer_test_key_registry()
+        .lock()
+        .unwrap()
+        .get(&pm.peers[0].pubkey)
+        .expect("registered by pm_mesh_established_peer")
+        .0
+}
+
+/// The outer packet type of an Init is not authenticated: anyone with the
+/// responder's public key can recompute `mac1`. A cookie-form Init sent on
+/// under the plain type must be dropped before its certificate is read,
+/// leaving the live session alone.
+#[test]
+fn a_cookie_form_init_sent_as_plain_leaves_the_session_alone() {
+    let (mut pm, tag) = pm_mesh_established_peer([31u8; 32], [32u8; 32], 100_000);
+    let cert = valid_cert_bytes(&pm, 0);
+    let cookie = [9u8; yip_crypto::cookie::COOKIE_LEN];
+    // `start_initiator` frames `[HandshakeInit] ‖ msg1 ‖ mac1`: the plain
+    // type around a cookie-form payload.
+    let (_hs, flipped) = HandshakeState::start_initiator(
+        &mesh_peer_priv(&pm),
+        &pm.local_pub,
+        &crate::handshake::frame_init_payload_with_cookie(&cookie, &cert),
+    )
+    .unwrap();
+    let out = resp_bytes(&pm.on_udp(peer_src(&pm, 0), &flipped, 200_000));
+    assert!(out.is_empty(), "no handshake");
+    assert_eq!(established_tag(&pm, 0), Some(tag), "the session stays");
+}
+
+/// The other flip: a plain Init sent on as `HandshakeInitCookie` with the
+/// certificate's first bytes as its outer cookie. The payload says it is
+/// plain, so it is dropped; the live session stays.
+#[test]
+fn a_plain_init_sent_with_a_cookie_type_leaves_the_session_alone() {
+    let (mut pm, tag) = pm_mesh_established_peer([33u8; 32], [34u8; 32], 100_000);
+    let cert = valid_cert_bytes(&pm, 0);
+    let plain = rekey_init_with_payload(&pm, 0, &cert);
+    let outer: yip_crypto::cookie::Cookie =
+        cert[..yip_crypto::cookie::COOKIE_LEN].try_into().unwrap();
+    let flipped = echo_cookie(&outer, &plain, &pm.local_pub);
+    let src = peer_src(&pm, 0);
+    let out = resp_bytes(&pm.on_udp(src, &flipped, 200_000));
+    assert!(out.is_empty(), "no handshake");
+    assert_eq!(established_tag(&pm, 0), Some(tag), "the session stays");
+}
+
+/// A mesh responder with one non-root member established over the relay:
+/// `(pm, local, peer, peer cert, conn_tag)`.
+fn relay_mesh() -> (
+    PeerManager,
+    yip_crypto::Keypair,
+    yip_crypto::Keypair,
+    Vec<u8>,
+    u64,
+) {
+    let ca = test_ca();
+    let local = generate_keypair();
+    let peer = generate_keypair();
+    let cfg = PeerConfig {
+        public_key: peer.public,
+        endpoint: None,
+        alias: None,
+        kem: None,
+        pq_public_key: None,
+    };
+    let (mut pm, _sent) =
+        pm_with_mock_rdv_and_membership(&local, &[cfg], membership_for(&ca, local.public));
+    let sign = ed25519_dalek::SigningKey::from_bytes(&[35u8; 32]);
+    let mut cert = Vec::new();
+    mk_cert(&ca, peer.public, sign.verifying_key().to_bytes()).encode(&mut cert);
+    assert!(!pm.is_root(peer.public));
+    let (_hs, init) = HandshakeState::start_initiator(
+        &peer.private,
+        &local.public,
+        &crate::handshake::frame_init_payload(&cert),
+    )
+    .unwrap();
+    let out = pm.on_udp(mock_server(), &relay_deliver(&peer, init), 0);
+    assert!(has_relayed_handshake_resp(&out));
+    assert!(pm.peers[0].relay);
+    let tag = established_tag(&pm, 0).expect("established over the relay");
+    (pm, local, peer, cert, tag)
+}
+
+/// Both flips over the relay, which takes the cookie form from any sender
+/// (the cookie grants nothing there): neither ends the live session.
+#[test]
+fn flipped_inits_over_the_relay_leave_the_session_alone() {
+    // Cookie form under the plain type.
+    let (mut pm, local, peer, cert, tag) = relay_mesh();
+    let cookie = [9u8; yip_crypto::cookie::COOKIE_LEN];
+    let (_hs, flipped) = HandshakeState::start_initiator(
+        &peer.private,
+        &local.public,
+        &crate::handshake::frame_init_payload_with_cookie(&cookie, &cert),
+    )
+    .unwrap();
+    let out = pm.on_udp(mock_server(), &relay_deliver(&peer, flipped), 10);
+    assert!(!has_relayed_handshake_resp(&out));
+    assert_eq!(established_tag(&pm, 0), Some(tag), "cookie form as plain");
+
+    // Plain form under the cookie type, the cert's first bytes outside.
+    let (_hs, plain) = HandshakeState::start_initiator(
+        &peer.private,
+        &local.public,
+        &crate::handshake::frame_init_payload(&cert),
+    )
+    .unwrap();
+    let outer: yip_crypto::cookie::Cookie =
+        cert[..yip_crypto::cookie::COOKIE_LEN].try_into().unwrap();
+    let flipped = echo_cookie(&outer, &plain, &local.public);
+    let out = pm.on_udp(mock_server(), &relay_deliver(&peer, flipped), 20);
+    assert!(!has_relayed_handshake_resp(&out));
+    assert_eq!(established_tag(&pm, 0), Some(tag), "plain form as cookie");
+}
+
+/// Over the relay, a cookie-form Init whose outer cookie is not the one
+/// sealed inside is dropped, as on the direct path.
+#[test]
+fn a_relayed_cookie_init_with_another_outer_cookie_is_dropped() {
+    let (mut pm, local, peer, cert, tag) = relay_mesh();
+    let inner = [9u8; yip_crypto::cookie::COOKIE_LEN];
+    let other = [10u8; yip_crypto::cookie::COOKIE_LEN];
+    let (_hs, init) = HandshakeState::start_initiator(
+        &peer.private,
+        &local.public,
+        &crate::handshake::frame_init_payload_with_cookie(&inner, &cert),
+    )
+    .unwrap();
+    let swapped = echo_cookie(&other, &init, &local.public);
+    let out = pm.on_udp(mock_server(), &relay_deliver(&peer, swapped), 10);
+    assert!(!has_relayed_handshake_resp(&out));
+    assert_eq!(established_tag(&pm, 0), Some(tag));
+
+    // The same Init with its own cookie outside is a real rekey.
+    let (_hs, init) = HandshakeState::start_initiator(
+        &peer.private,
+        &local.public,
+        &crate::handshake::frame_init_payload_with_cookie(&inner, &cert),
+    )
+    .unwrap();
+    let matched = echo_cookie(&inner, &init, &local.public);
+    let out = pm.on_udp(mock_server(), &relay_deliver(&peer, matched), 20);
+    assert!(
+        has_relayed_handshake_resp(&out),
+        "the matching cookie rekeys"
     );
 }

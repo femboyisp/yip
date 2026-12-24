@@ -364,10 +364,13 @@ struct Peer {
     /// `drop_session`: a peer that is dropped and later re-establishes must
     /// still reject a replay of an Init from before the drop.
     last_accepted_init_ts: Option<[u8; 12]>,
-    /// #566: the issue time (our monotonic ms) of the latest cookie that let
-    /// an Init from this peer past the timestamp gate. A cookie-bearing Init
-    /// skips the gate only with a cookie issued after this one, so a replay
-    /// of it gains nothing. Never reset, like `last_accepted_init_ts`.
+    /// #566: cookies issued (our monotonic ms) up to this time are spent for
+    /// this peer. Every accepted Init from it, fresh or let in by cookie,
+    /// moves this to at least the time it was accepted and the issue time
+    /// of any cookie it carried (`record_accepted_init`). A cookie-bearing
+    /// Init skips the timestamp gate only with a cookie issued after this,
+    /// so a replay of an accepted Init gains nothing from its cookie. Never
+    /// reset, like `last_accepted_init_ts`.
     last_cookie_issued_ms: Option<u64>,
     /// The `not_after` expiration timestamp (wall-clock seconds) of the CA-signed
     /// certificate presented by the peer when it was admitted during handshake.
@@ -705,12 +708,18 @@ pub struct PeerManager {
     cookie_on_stale: Option<bool>,
     /// #566: per-source budget of Inits that echo a valid cookie.
     cookie_sources: cookie_limit::CookieSourceLimit,
+    /// #566: how often each Init ephemeral has been seen; replays past a
+    /// few are neither counted toward the load threshold nor answered.
+    init_repeats: cookie_limit::InitRepeatLimit,
     /// #566: the wire length of the Init the cookie reply now in `egress`
     /// answers. The reply's padding never takes it past this.
     cookie_reply_cap: usize,
     /// #566: Inits with a valid `mac1` but shorter than a whole Flight 1
     /// of our KEM, dropped since the last log line, and when that was.
     short_inits: (u64, Option<u64>),
+    /// #566: Inits dropped for a missing or wrong `mac1` since the last log
+    /// line, and when that line was written.
+    bad_mac1_inits: (u64, Option<u64>),
     /// Worker shard index for multi-core scaling.
     shard_id: usize,
     /// Number of worker shards for multi-core scaling.
@@ -1131,8 +1140,10 @@ impl PeerManager {
                 _ => None,
             },
             cookie_sources: cookie_limit::CookieSourceLimit::new(),
+            init_repeats: cookie_limit::InitRepeatLimit::new(),
             cookie_reply_cap: 0,
             short_inits: (0, None),
+            bad_mac1_inits: (0, None),
             shard_id: 0,
             num_shards: 1,
             crypto_workers: 0,

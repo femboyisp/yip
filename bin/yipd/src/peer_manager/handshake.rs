@@ -178,6 +178,14 @@ impl PeerManager {
         Some(dgs_init)
     }
 
+    /// Whether, with membership on, `payload` does not decode as a
+    /// certificate at all (#566). Such an Init is dropped rather than
+    /// ending a session: a cert that decodes and fails verification is
+    /// evidence of revocation, bytes that are not a cert are not.
+    pub(super) fn cert_undecodable(&self, payload: &[u8]) -> bool {
+        self.membership.is_some() && Cert::decode(payload).is_none()
+    }
+
     /// Whether a handshake `payload` carries a cert that admits the peer whose
     /// static key is `peer_pub`. With membership disabled the payload is
     /// ignored (returns `true` — byte-identical to 2a/2b). With membership
@@ -341,6 +349,28 @@ impl PeerManager {
         }
     }
 
+    /// Count an Init dropped for a missing or wrong `mac1` (#566), and say
+    /// so at most once a minute with the count since the last line: an
+    /// older peer, or one with a stale copy of our public key, looks like
+    /// this from here. Counted in the handshake-failure metric too.
+    pub(super) fn note_bad_mac1(&mut self, now_ms: u64) {
+        self.metrics.record_handshake_failure();
+        self.bad_mac1_inits.0 += 1;
+        if self
+            .bad_mac1_inits
+            .1
+            .is_none_or(|last| now_ms.saturating_sub(last) >= 60_000)
+        {
+            eprintln!(
+                "peer_manager: dropped {} Init(s) without this node's mac1; a peer \
+                 running an older version, or holding another public key for this \
+                 node, sends these",
+                self.bad_mac1_inits.0
+            );
+            self.bad_mac1_inits = (0, Some(now_ms));
+        }
+    }
+
     /// Answer an Init of `init_len` bytes from `src` with ephemeral key
     /// `init_eph` with a cookie (#566) and nothing else: no handshake, no
     /// state. The reply is 41 bytes; obfuscated, its padding never takes it
@@ -379,6 +409,7 @@ impl PeerManager {
         now_ms: u64,
     ) -> DispatchOut<'_> {
         if !crate::handshake::init_mac1_ok(&self.mac1_key, dg) {
+            self.note_bad_mac1(now_ms);
             return DispatchOut::None;
         }
         let Some((body, mac1)) = yip_wire::cookie::split_mac1(dg).map(|b| (b, &dg[b.len()..]))
@@ -550,6 +581,7 @@ impl PeerManager {
         // #566: nothing is answered, not even with a cookie, unless the Init
         // ends in our `mac1`, which takes knowing our public key.
         if !crate::handshake::init_mac1_ok(&self.mac1_key, dg) {
+            self.note_bad_mac1(now_ms);
             return DispatchOut::None;
         }
         self.handshake_init_core(src, dg, None, now_ms)
@@ -574,6 +606,7 @@ impl PeerManager {
         };
         let min_len = 1
             + self.default_kem.flight_1_base_len()
+            + crate::handshake::INIT_FORM_LEN
             + crate::handshake::TAI64N_LEN
             + echoed_len
             + yip_wire::cookie::MAC1_LEN;
@@ -582,6 +615,14 @@ impl PeerManager {
         };
         if dg.len() < min_len {
             self.note_short_init(dg.len(), min_len, now_ms);
+            return DispatchOut::None;
+        }
+        // #566: one ephemeral seen more often than a real initiator sends it
+        // is a replay. Past its budget it is neither counted toward the load
+        // threshold nor answered, so replaying a capture can neither push
+        // the node over the threshold nor draw replies from it. Fresh
+        // ephemerals always pass (see `cookie_limit`).
+        if !self.init_repeats.allow(&init_eph, now_ms) {
             return DispatchOut::None;
         }
         // #566 load gate, before any DH or KEM work: past the threshold, an
@@ -641,11 +682,13 @@ impl PeerManager {
             }
         };
 
-        // #34: the msg1 payload is [ts || cert]. Split the anti-replay label
-        // off; the cert remainder is what admission checks. Too short to hold
-        // the label ⇒ malformed ⇒ fail closed. #566: an Init that echoed a
-        // cookie carries [ts || cookie || cert], and the cookie inside must
-        // be the one outside. Only then may a valid cookie stand in for a
+        // #34: the msg1 payload is [form || ts || cert]. Split the
+        // anti-replay label off; the cert remainder is what admission checks.
+        // Too short to hold the label ⇒ malformed ⇒ fail closed. #566: the
+        // form byte must match the outer type, which is not authenticated
+        // (a mismatch is dropped here, before anything reads the cert). An
+        // Init that echoed a cookie carries [form || ts || cookie || cert],
+        // and the cookie inside must be the one outside. Only then may a valid cookie stand in for a
         // stale ts: a replayer cannot seal it into msg1 without the
         // initiator's static key.
         let (init_ts, initiator_cert, cookie_issued) = match echoed {
@@ -738,7 +781,11 @@ impl PeerManager {
                 // #41: a mid-session rekey Init must carry a currently-valid cert
                 // (mesh mode). A revoked/expired member presenting a stale cert
                 // loses its session within a rekey interval instead of at process
-                // restart.
+                // restart. A payload that holds no certificate at all proves
+                // nothing about revocation: drop it.
+                if !self.is_root(remote_static) && self.cert_undecodable(initiator_cert) {
+                    return DispatchOut::None;
+                }
                 if !self.is_root(remote_static)
                     && !self.responder_cert_ok(initiator_cert, remote_static)
                 {
@@ -1593,12 +1640,14 @@ mod tests {
         }
     }
 
-    /// A rekey Init whose payload is NOT a currently-valid cert (mesh mode)
-    /// must drop the session (revert to `Idle`, purge `by_tag`, no reply)
-    /// instead of completing the rekey — else a revoked/expired member keeps
-    /// its live session until process restart (#41).
+    /// A rekey Init whose payload does not decode as a certificate at all
+    /// (mesh mode) is dropped, and the live session stays: bytes that are
+    /// not a cert say nothing about revocation, and anyone who can replay
+    /// or reshape a captured Init could otherwise end the session (#566).
+    /// A cert that decodes and fails verification still drops the session
+    /// (`rekey_init_with_expired_cert_drops_session` below, #41).
     #[test]
-    fn rekey_init_with_invalid_cert_drops_session() {
+    fn rekey_init_whose_payload_is_not_a_cert_is_dropped_and_the_session_stays() {
         // Mesh Established peer; `rekey_init_with_payload` crafts each rekey
         // Init with a real, later `now_tai64n()` ts, so #34's freshness gate
         // admits it regardless of `interval_ms`.
@@ -1606,7 +1655,6 @@ mod tests {
             pm_mesh_established_peer([5u8; 32], [6u8; 32], /*age past interval/2*/ 100_000);
         assert_eq!(established_tag(&pm, 0), Some(tag));
 
-        // A rekey Init from that peer carrying an INVALID cert payload (membership on).
         let init = rekey_init_with_payload(&pm, 0, /*payload=*/ b"not-a-valid-cert");
         let out = match pm.on_udp(peer_src(&pm, 0), &init, 200_000) {
             DispatchOut::Udp(e) | DispatchOut::Both(_, e) => Some(e),
@@ -1614,10 +1662,30 @@ mod tests {
         }
         .map(<[EgressDatagram]>::to_vec);
 
-        // Session dropped: Idle, by_tag entry gone, no resp emitted.
+        assert_eq!(established_tag(&pm, 0), Some(tag), "the session stays");
+        assert!(out.is_none_or(|o| o.is_empty()), "no resp");
+    }
+
+    /// A rekey Init whose cert decodes but no longer verifies (expired, mesh
+    /// mode) drops the session (revert to `Idle`, purge `by_tag`, no reply)
+    /// instead of completing the rekey — else a revoked/expired member keeps
+    /// its live session until process restart (#41).
+    #[test]
+    fn rekey_init_with_expired_cert_drops_session() {
+        let (mut pm, tag) =
+            pm_mesh_established_peer([5u8; 32], [6u8; 32], /*age past interval/2*/ 100_000);
+        assert_eq!(established_tag(&pm, 0), Some(tag));
+
+        let init = rekey_init_with_payload(&pm, 0, &expired_cert_bytes(&pm, 0));
+        let out = match pm.on_udp(peer_src(&pm, 0), &init, 200_000) {
+            DispatchOut::Udp(e) | DispatchOut::Both(_, e) => Some(e),
+            _ => None,
+        }
+        .map(<[EgressDatagram]>::to_vec);
+
         assert!(
             matches!(pm.peers[0].state, PeerSessionState::Idle),
-            "invalid-cert rekey drops the session"
+            "expired-cert rekey drops the session"
         );
         assert!(
             !pm.by_tag.values().any(|&i| i == 0),
@@ -1629,7 +1697,7 @@ mod tests {
         );
     }
 
-    /// Control for the test above: a VALID cert on the rekey Init still
+    /// Control for `rekey_init_with_expired_cert_drops_session`: a VALID cert on the rekey Init still
     /// rekeys normally — the #41a guard must be a no-op on the legitimate
     /// path.
     #[test]
