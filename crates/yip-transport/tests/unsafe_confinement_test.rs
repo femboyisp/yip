@@ -22,50 +22,119 @@ fn rust_sources(dir: &Path, out: &mut Vec<PathBuf>) {
     }
 }
 
-/// The source with `//` comments (including doc comments) and `/* */` comments
-/// removed, so prose that mentions `unsafe` does not count.
+/// The source with comments (`//`, doc comments, nested `/* */`) and the contents
+/// of string, raw string, byte string and char literals blanked out, so neither
+/// prose nor a string that mentions `unsafe` counts, and a `//` or `/*` inside a
+/// string does not hide the code after it. Newlines are kept, so line numbers hold.
 fn code_only(src: &str) -> String {
+    let c: Vec<char> = src.chars().collect();
     let mut out = String::with_capacity(src.len());
-    let mut in_block = false;
-    for line in src.lines() {
-        let mut rest = line;
-        loop {
-            if in_block {
-                match rest.find("*/") {
-                    Some(end) => {
-                        rest = &rest[end + 2..];
-                        in_block = false;
-                    }
-                    None => break,
-                }
-            } else {
-                let line_comment = rest.find("//");
-                let block_comment = rest.find("/*");
-                match (line_comment, block_comment) {
-                    (Some(l), Some(b)) if b < l => {
-                        out.push_str(&rest[..b]);
-                        rest = &rest[b + 2..];
-                        in_block = true;
-                    }
-                    (Some(l), _) => {
-                        out.push_str(&rest[..l]);
+    let blank = |ch: char| if ch == '\n' { '\n' } else { ' ' };
+    let mut i = 0;
+    while i < c.len() {
+        let next = c.get(i + 1).copied();
+        if c[i] == '/' && next == Some('/') {
+            while i < c.len() && c[i] != '\n' {
+                i += 1;
+            }
+        } else if c[i] == '/' && next == Some('*') {
+            let mut depth = 0usize;
+            while i < c.len() {
+                if c[i] == '/' && c.get(i + 1) == Some(&'*') {
+                    depth += 1;
+                    i += 2;
+                } else if c[i] == '*' && c.get(i + 1) == Some(&'/') {
+                    depth -= 1;
+                    i += 2;
+                    if depth == 0 {
                         break;
                     }
-                    (None, Some(b)) => {
-                        out.push_str(&rest[..b]);
-                        rest = &rest[b + 2..];
-                        in_block = true;
-                    }
-                    (None, None) => {
-                        out.push_str(rest);
-                        break;
-                    }
+                } else {
+                    out.push(blank(c[i]));
+                    i += 1;
                 }
             }
+        } else if let Some(hashes) = raw_string_start(&c, i) {
+            // r"..." / r#"..."# / br"...": ends at `"` followed by `hashes` `#`s.
+            let open = c[i..].iter().position(|&ch| ch == '"').expect("raw start") + i;
+            out.push('"');
+            i = open + 1;
+            while i < c.len() {
+                if c[i] == '"'
+                    && c[i + 1..]
+                        .iter()
+                        .take(hashes)
+                        .filter(|&&h| h == '#')
+                        .count()
+                        == hashes
+                {
+                    i += 1 + hashes;
+                    break;
+                }
+                out.push(blank(c[i]));
+                i += 1;
+            }
+            out.push('"');
+        } else if c[i] == '"' {
+            out.push('"');
+            i += 1;
+            while i < c.len() && c[i] != '"' {
+                if c[i] == '\\' {
+                    out.push(' ');
+                    i += 1;
+                }
+                if i < c.len() {
+                    out.push(blank(c[i]));
+                    i += 1;
+                }
+            }
+            out.push('"');
+            i += 1;
+        } else if c[i] == '\'' && is_char_literal(&c, i) {
+            // 'x' or '\n' / '\u{..}'; a lifetime ('a) is left alone.
+            out.push('\'');
+            i += 1;
+            while i < c.len() && c[i] != '\'' {
+                if c[i] == '\\' {
+                    i += 1;
+                }
+                i += 1;
+                out.push(' ');
+            }
+            out.push('\'');
+            i += 1;
+        } else {
+            out.push(c[i]);
+            i += 1;
         }
-        out.push('\n');
     }
     out
+}
+
+/// `Some(hash count)` if a raw (byte) string literal starts at `i`.
+fn raw_string_start(c: &[char], i: usize) -> Option<usize> {
+    let prev_is_ident = i > 0 && (c[i - 1].is_alphanumeric() || c[i - 1] == '_');
+    if prev_is_ident {
+        return None;
+    }
+    let mut j = i;
+    if c.get(j) == Some(&'b') {
+        j += 1;
+    }
+    if c.get(j) != Some(&'r') {
+        return None;
+    }
+    j += 1;
+    let hashes = c[j..].iter().take_while(|&&h| h == '#').count();
+    (c.get(j + hashes) == Some(&'"')).then_some(hashes)
+}
+
+/// Whether the `'` at `i` opens a char literal rather than a lifetime or label.
+fn is_char_literal(c: &[char], i: usize) -> bool {
+    matches!(
+        (c.get(i + 1), c.get(i + 2)),
+        (Some('\\'), _) | (Some(_), Some('\''))
+    )
 }
 
 /// Byte offsets of `word` in `code` where it is not part of a longer identifier.
@@ -102,6 +171,26 @@ fn unsafe_code_attrs(code: &str) -> Vec<(usize, String)> {
         .collect()
 }
 
+/// Offsets of `path = …` inside an attribute (`#[path]`, `cfg_attr` included) and of
+/// `include!` invocations.
+fn path_or_include(code: &str) -> Vec<(usize, &'static str)> {
+    let mut hits = Vec::new();
+    for o in word_hits(code, "path") {
+        let in_attr = code[..o]
+            .rfind('#')
+            .is_some_and(|h| !code[h..o].contains(']'));
+        if in_attr && code[o + 4..].trim_start().starts_with('=') {
+            hits.push((o, "#[path]"));
+        }
+    }
+    for o in word_hits(code, "include") {
+        if code[o + 7..].trim_start().starts_with('!') {
+            hits.push((o, "include!"));
+        }
+    }
+    hits
+}
+
 #[test]
 fn unsafe_is_confined_to_the_simd_module() {
     let src_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
@@ -129,6 +218,14 @@ fn unsafe_is_confined_to_the_simd_module() {
                 ["#![allow(unsafe_code)]"],
                 "src/{SIMD_MODULE} must carry exactly one #![allow(unsafe_code)]"
             );
+        }
+
+        // `#[path]` or `include!` could pull code into the crate from a file
+        // this scan does not see.
+        for (offset, what) in path_or_include(&code) {
+            violations.push(format!("src/{rel}:{}: `{what}`", line_of(&code, offset)));
+        }
+        if rel == SIMD_MODULE {
             continue;
         }
 
@@ -163,6 +260,36 @@ fn crate_root_denies_unsafe_code() {
         attrs.iter().any(|(_, a)| a == "#![deny(unsafe_code)]"),
         "src/lib.rs must be #![deny(unsafe_code)], found {attrs:?}"
     );
+}
+
+#[test]
+fn scanner_blanks_literals_but_keeps_the_code_after_them() {
+    let src = concat!(
+        "let a = \"// not a comment\"; unsafe { f() }\n",
+        "let b = \"/* nor this\"; unsafe { g() }\n",
+        "let c = r#\"unsafe \" // \"#; let d = b\"unsafe\";\n",
+        "let e = '\"'; let f = '\\''; unsafe { h() }\n",
+        "fn l<'a>(x: &'a u8) {} /* outer /* unsafe */ still comment */ unsafe {}\n",
+    );
+    let code = code_only(src);
+    let lines: Vec<usize> = word_hits(&code, "unsafe")
+        .into_iter()
+        .map(|o| line_of(&code, o))
+        .collect();
+    assert_eq!(lines, [1, 2, 4, 5], "{code}");
+}
+
+#[test]
+fn scanner_flags_path_and_include() {
+    for (src, hits) in [
+        ("#[path = \"x.rs\"] mod m;", 1),
+        ("#[cfg_attr(test, path = \"x.rs\")] mod m;", 1),
+        ("include!(\"x.rs\");", 1),
+        ("let path = 1; include_str!(\"x\"); // include!(\"y\")", 0),
+    ] {
+        let found = path_or_include(&code_only(src)).len();
+        assert_eq!(found, hits, "{src}");
+    }
 }
 
 #[test]

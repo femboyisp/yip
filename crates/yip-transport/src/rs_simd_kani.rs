@@ -10,18 +10,26 @@
 //! What the Kani harnesses (`#[cfg(kani)]`) prove, for every symbolic input:
 //! - `gf256::mul` equals an 8-step shift-and-xor multiply (`ref_mul`), so its compile-time
 //!   log/antilog tables are right.
-//! - Every entry the kernels load from the compile-time `rs_simd` tables (all 32 bytes of
-//!   each low/high nibble row, and each GFNI matrix) equals the value `ref_mul` gives.
+//! - Every byte of the low/high nibble rows the kernels load from the compile-time
+//!   `rs_simd` tables (all 32 of each row) equals the value `ref_mul` gives, and each
+//!   stored GFNI matrix equals `gfni_matrix(coeff)`.
 //! - A scalar model of `GF2P8AFFINEQB` over `gfni_matrix(coeff)`, and a scalar model of the
 //!   nibble shuffle over `nibble_tables(coeff)`, both equal `gf256::mul(coeff, src)`.
+//!
+//! The GFNI matrices the kernels use are shown correct only by these together: the
+//! stored matrix equals `gfni_matrix`, the instruction model over `gfni_matrix` equals
+//! `gf256::mul`, and `gf256::mul` equals `ref_mul`. No single proof says it alone.
 //! - `gf256::mul_slice_into` (the scalar fallback row path) does `dst[i] ^= mul(src[i], c)`
 //!   for every row of length 0 to `ROW_MAX`.
 //!
-//! What they do not prove: the SIMD kernels themselves. Kani 0.68 cannot run the x86/NEON
+//! What they do not prove: the SIMD kernels themselves. Kani 0.68 cannot run the x86
 //! intrinsics (a harness calling `mul_add_ssse3` stops at `llvm.x86.ssse3.pshuf.b.128`,
 //! "not currently supported by Kani"), so the vector loops, their pointer arithmetic
 //! and their scalar tails are covered only by the SIMD-vs-scalar tests in `rs_simd.rs`
-//! and `tests/rs_simd_test.rs`, on CPUs that have the feature.
+//! and `tests/rs_simd_test.rs`, and only on CPUs that have the feature (CI prints the
+//! features each runner reports). CI runs the x86 kernel tests on `ubuntu-24.04`, and the
+//! NEON kernel tests on the `ubuntu-24.04-arm` runner. The WASM SIMD128 kernel is not
+//! tested anywhere: off wasm32 its test only reaches the scalar fallback.
 //!
 //! Each proof carries `kani::cover!` checks (CI fails if one is not satisfied, so no
 //! proof passes vacuously) and has a `#[kani::should_panic]` twin that checks a

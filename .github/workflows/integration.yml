@@ -45,7 +45,7 @@ jobs:
         run: |
           code=true
           if [ "${{ github.event_name }}" = pull_request ] &&
-             files="$(git diff --name-only "origin/${{ github.base_ref }}...HEAD")" &&
+             files="$(git diff --name-only --no-renames "origin/${{ github.base_ref }}...HEAD")" &&
              [ -n "$files" ] &&
              ! grep -qvE '^(crates/yip-bench/RESULTS\.md|crates/yip-bench/wan/results/|assets/|docs/)|\.md$' <<<"$files"; then
             code=false
@@ -54,7 +54,7 @@ jobs:
 
   build-integration-bins:
     needs: changes
-    if: needs.changes.outputs.code == 'true'
+    if: ${{ !cancelled() && needs.changes.outputs.code != 'false' }}
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
@@ -121,7 +121,7 @@ jobs:
 
   bench-smoke:
     needs: changes
-    if: needs.changes.outputs.code == 'true'
+    if: ${{ !cancelled() && needs.changes.outputs.code != 'false' }}
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
@@ -148,7 +148,7 @@ jobs:
 
   netem-comparison:
     needs: [changes, build-integration-bins]
-    if: needs.changes.outputs.code == 'true'
+    if: ${{ !cancelled() && needs.changes.outputs.code != 'false' }}
     runs-on: ubuntu-24.04
     # About 35 minutes with four contenders. The full field of twelve with a
     # 10 MB scp copy adds roughly 30-40 more. 120 leaves headroom without letting a wedged
@@ -281,7 +281,7 @@ jobs:
 
   device-tests:
     needs: [changes, build-integration-bins]
-    if: needs.changes.outputs.code == 'true'
+    if: ${{ !cancelled() && needs.changes.outputs.code != 'false' }}
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
@@ -308,7 +308,7 @@ jobs:
 
   netns-tunnel-poll:
     needs: [changes, build-integration-bins]
-    if: needs.changes.outputs.code == 'true'
+    if: ${{ !cancelled() && needs.changes.outputs.code != 'false' }}
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
@@ -360,7 +360,7 @@ jobs:
 
   netns-tunnel-uring:
     needs: [changes, build-integration-bins]
-    if: needs.changes.outputs.code == 'true'
+    if: ${{ !cancelled() && needs.changes.outputs.code != 'false' }}
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
@@ -394,7 +394,7 @@ jobs:
 
   netns-money-scripts:
     needs: [changes, build-integration-bins]
-    if: needs.changes.outputs.code == 'true'
+    if: ${{ !cancelled() && needs.changes.outputs.code != 'false' }}
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
@@ -730,7 +730,7 @@ jobs:
   # Required status check aggregator for main branch protection.
   netns-tunnel-test:
     needs: [changes, netns-tunnel-poll, netns-tunnel-uring, netns-money-scripts]
-    if: "!cancelled() && always() && needs.changes.outputs.code == 'true'"
+    if: ${{ !cancelled() && needs.changes.outputs.code != 'false' }}
     runs-on: ubuntu-24.04
     steps:
       - name: Verify all netns tunnel shards passed
@@ -747,7 +747,7 @@ jobs:
 
   dpi-undetectability:
     needs: [changes, build-integration-bins]
-    if: needs.changes.outputs.code == 'true'
+    if: ${{ !cancelled() && needs.changes.outputs.code != 'false' }}
     # The anti-DPI undetectability merge gate (3a Task 7): fails the build if
     # a wire/obfuscation change reintroduces a DPI-recognizable fingerprint.
     # Uses nDPI/nDPId's `ndpiReader` as the adversary, per CLAUDE.md's stated

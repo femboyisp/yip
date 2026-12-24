@@ -20,6 +20,8 @@ on:
       - 'crates/yip-transport/src/gf256.rs'
       - 'crates/yip-transport/src/lib.rs'
       - 'crates/yip-transport/Cargo.toml'
+      - 'Cargo.toml'
+      - 'Cargo.lock'
       - '.github/workflows/kani.yml'
   pull_request:
   schedule:
@@ -30,7 +32,7 @@ permissions:
   contents: read
 
 concurrency:
-  group: kani-${{ github.ref }}
+  group: kani-${{ github.event_name }}-${{ github.ref }}-${{ github.event_name == 'pull_request' && 'pr' || github.event_name == 'workflow_dispatch' && github.run_id || github.sha }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
@@ -51,7 +53,7 @@ jobs:
         run: |
           simd=true
           if [ "${{ github.event_name }}" = pull_request ] &&
-             files="$(git diff --name-only "origin/${{ github.base_ref }}...HEAD")" &&
+             files="$(git diff --name-only --no-renames "origin/${{ github.base_ref }}...HEAD")" &&
              ! grep -qE '^(crates/yip-transport/src/(rs_simd|rs_simd_kani|gf256|lib)\.rs|crates/yip-transport/Cargo\.toml|Cargo\.toml|Cargo\.lock|\.github/workflows/kani\.yml)$' <<<"$files"; then
             simd=false
           fi
@@ -59,7 +61,7 @@ jobs:
 
   kani:
     needs: changes
-    if: needs.changes.outputs.simd == 'true'
+    if: ${{ !cancelled() && needs.changes.outputs.simd != 'false' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     steps:
@@ -107,9 +109,12 @@ jobs:
         run: |
           src=crates/yip-transport/src/rs_simd_kani.rs
           mapfile -t harnesses < <(grep -A4 '#\[kani::proof\]' "$src" | grep -oP 'pub fn \K\w+')
+          # Every `#[kani::proof]` must have been picked up by name, and there
+          # must be at least as many as this PR added.
+          declared=$(grep -c '#\[kani::proof\]' "$src")
           min=12
-          if [ "${#harnesses[@]}" -lt "$min" ]; then
-            echo "::error::found ${#harnesses[@]} Kani harnesses in $src, expected at least $min"
+          if [ "${#harnesses[@]}" -ne "$declared" ] || [ "$declared" -lt "$min" ]; then
+            echo "::error::$src declares $declared #[kani::proof] harnesses, found ${#harnesses[@]} by name, expected at least $min"
             exit 1
           fi
           ulimit -v 12582912

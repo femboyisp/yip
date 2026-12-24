@@ -43,7 +43,7 @@ jobs:
         run: |
           code=true
           if [ "${{ github.event_name }}" = pull_request ] &&
-             files="$(git diff --name-only "origin/${{ github.base_ref }}...HEAD")" &&
+             files="$(git diff --name-only --no-renames "origin/${{ github.base_ref }}...HEAD")" &&
              [ -n "$files" ] &&
              ! grep -qvE '^(crates/yip-bench/RESULTS\.md|crates/yip-bench/wan/results/|assets/|docs/)|\.md$' <<<"$files"; then
             code=false
@@ -53,7 +53,7 @@ jobs:
   changelog:
     needs: changes
     name: Enforce CHANGELOG update
-    if: needs.changes.outputs.code == 'true' && (github.event_name == 'pull_request')
+    if: ${{ !cancelled() && needs.changes.outputs.code != 'false' && github.event_name == 'pull_request' }}
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
@@ -70,7 +70,7 @@ jobs:
 
   build-test:
     needs: changes
-    if: needs.changes.outputs.code == 'true'
+    if: ${{ !cancelled() && needs.changes.outputs.code != 'false' }}
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
@@ -104,6 +104,16 @@ jobs:
         run: cargo clippy --workspace --all-targets -- -D warnings
       - name: Build
         run: cargo build --workspace
+      # The SIMD kernel tests skip a kernel the CPU lacks; show which ones ran.
+      - name: CPU features for the SIMD kernel tests
+        run: |
+          for f in ssse3 avx2 avx512f avx512bw gfni; do
+            if grep -m1 '^flags' /proc/cpuinfo | grep -qw "$f"; then
+              echo "$f: yes"
+            else
+              echo "$f: no (its kernel tests skip)"
+            fi
+          done
       - name: Test
         # This job runs as root in a container without netns/`ip` tooling, so the
         # root-gated netns/netem integration tests must skip here (they have
@@ -175,9 +185,47 @@ jobs:
         env:
           MIRIFLAGS: "-Zmiri-strict-provenance -Zmiri-symbolic-alignment-check -Zmiri-disable-isolation"
 
+  # The only CI run of the NEON GF(256) kernel: release.yml cross-builds aarch64
+  # but runs nothing on it. GitHub's standard arm64 runners are free for public
+  # repositories.
+  test-aarch64:
+    needs: changes
+    if: ${{ !cancelled() && needs.changes.outputs.code != 'false' }}
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Cache Cargo registry and build artifacts
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry/index/
+            ~/.cargo/registry/cache/
+            ~/.cargo/git/db/
+            target/
+          key: ${{ runner.os }}-arm64-transport-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-arm64-transport-
+      - name: CPU features for the SIMD kernel tests
+        run: |
+          uname -m
+          grep -m1 '^Features' /proc/cpuinfo
+          grep -m1 '^Features' /proc/cpuinfo | grep -qw asimd || {
+            echo "::error::no asimd (NEON) on this runner; the NEON kernel test would fail"
+            exit 1
+          }
+      - name: yip-transport tests (NEON kernel included)
+        run: scripts/require-tests.sh -- cargo test -p yip-transport
+      - name: The NEON kernel tests ran
+        run: >
+          scripts/require-tests.sh --each -- cargo test -p yip-transport --lib --
+          rs_simd::tests::test_mul_add_neon_matches_scalar
+          rs_simd::tests::test_every_kernel_at_unaligned_offsets_matches_scalar
+
   shear:
     needs: changes
-    if: needs.changes.outputs.code == 'true'
+    if: ${{ !cancelled() && needs.changes.outputs.code != 'false' }}
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
@@ -195,7 +243,7 @@ jobs:
 
   deny:
     needs: changes
-    if: needs.changes.outputs.code == 'true'
+    if: ${{ !cancelled() && needs.changes.outputs.code != 'false' }}
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4

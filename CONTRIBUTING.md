@@ -51,7 +51,7 @@ guidelines](https://github.com/mullvad/mullvadvpn-app/blob/main/CODING_GUIDELINE
   (TUN/TAP ioctls), `yip-verify` (test support) and `yip-transport`. `yip-transport` is
   `#![deny(unsafe_code)]`, and only its `rs_simd` module (the SIMD GF(256) kernels and their
   dispatch) may allow it; `tests/unsafe_confinement_test.rs` fails on `unsafe` anywhere else in
-  the crate. Any `unsafe` carries a `// SAFETY:` comment, does one unsafe operation per block,
+  the crate's `src/`, and on `#[path]` or `include!` anywhere in it. Any `unsafe` carries a `// SAFETY:` comment, does one unsafe operation per block,
   and inside an `unsafe fn` still needs its own block.
 - Pinned dependency versions; `cargo-deny` and `cargo-shear` run in CI.
 - Prefer small, focused files and functions. When a file grows unwieldy, splitting it is fair
