@@ -454,6 +454,31 @@ if [ "$(id -u)" -ne 0 ] && sudo -n true 2>/dev/null; then
     assert_eq "root, no sudo: folder under a world-writable parent refused" "refused" "$(rootpub "$RB/open/x/out")"
     assert_eq "root, no sudo: nothing created under the refused paths" "absent absent" \
         "$([ -e "$TMP_TEST_DIR/rootout" ] && echo present || echo absent) $(sudo -n test -e "$RB/open/x/out" && echo present || echo absent)"
+    # Races: the path is resolved once and checked again after mkdir. The
+    # first call of oracle_root_dir_safe (the check) is wrapped to change the
+    # path right after it passes.
+    sudo -n sh -c 'mkdir -m 0700 "$1/safe" "$1/evil" && ln -s safe "$1/plink" && mkdir -m 1777 "$1/st2"' _ "$RB"
+    racepub() { # <out> <action after the check: repoint|plant>
+        if sudo -n env -u SUDO_UID -u SUDO_GID -u SUDO_USER bash -c '
+            source "$1"; eval "orig_$(declare -f oracle_root_dir_safe)"
+            raced=0 rb="$4" act="$5" uid="$6"
+            oracle_root_dir_safe() {
+                orig_oracle_root_dir_safe "$@" || return 1
+                if [ "$raced" = 0 ]; then
+                    raced=1
+                    case "$act" in
+                        repoint) ln -sfn evil "$rb/plink" ;;
+                        plant) mkdir "$rb/st2/out" && chown "$uid:$uid" "$rb/st2/out" ;;
+                    esac
+                fi
+            }
+            oracle_publish "$2" "$3"' _ "$ORACLE_SCRIPT" "$SW" "$1" "$RB" "$2" "$(id -u)" >/dev/null 2>&1; then echo published; else echo refused; fi
+    }
+    assert_eq "root, no sudo: link repointed after the check -> results go to the checked folder" "published" "$(racepub "$RB/plink/out" repoint)"
+    assert_eq "root, no sudo: link repointed: written to the resolved folder, not the new target" "present absent" \
+        "$(sudo -n test -e "$RB/safe/out/verdict-summary.md" && echo present || echo absent) $(sudo -n test -e "$RB/evil/out" && echo present || echo absent)"
+    assert_eq "root, no sudo: folder created by another user before mkdir refused" "refused" "$(racepub "$RB/st2/out" plant)"
+    assert_eq "root, no sudo: nothing written into the other user's folder" "0" "$(sudo -n find "$RB/st2/out" -mindepth 1 | wc -l)"
     sudo -n rm -rf -- "$SW" "$RB"
 elif [ "${ORACLE_SUDO_TEST:-0}" = 1 ]; then
     echo "  [FAIL] ORACLE_SUDO_TEST=1, but passwordless sudo is not available"; exit 1

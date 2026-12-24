@@ -393,9 +393,10 @@ the voids are still counted and printed). Notes:
   implies `gap 1`, so `reorder 2%` sends 2% of all packets early.
 - No profile uses netem's correlation argument (`loss 1% 25%`, `reorder 25%
   50%`). The kernel averages each random draw with the previous one, so the
-  stated rate is not kept: measured, `loss 1% 25%` dropped 0.001% and
-  `loss 3% 25%` 0.03%, `reorder 25% 50% gap 5` reordered 5.2% and
-  `reorder 2% 25%` 0.01%. `starlink` and `wifi-lossy` use Gilbert-Elliott loss
+  stated rate is not kept: measured on a wire, `loss 1% 25%` dropped nothing
+  of 299,929 packets and `loss 3% 25%` 0.034%, `reorder 25% 50% gap 5`
+  reordered 5.73% and `reorder 2% 25%` 0.02%
+  ([raw output](results/598-netem/netem-check-old-correlated-specs.md)). `starlink` and `wifi-lossy` use Gilbert-Elliott loss
   instead: `loss gemodel p r 100% 0%` loses every packet in the bad state and
   leaves it with probability r, so bursts average 1/r packets and p / (p + r)
   of packets are lost. r = 75% is the 1.33-packet mean burst that 25%

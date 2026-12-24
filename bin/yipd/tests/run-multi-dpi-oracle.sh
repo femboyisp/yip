@@ -1511,8 +1511,10 @@ oracle_as_caller() {
 # unpacked by the calling user (oracle_as_caller), who also creates <out_dir>,
 # so the files are theirs and nothing can be planted for root to follow.
 # As root without sudo, root unpacks itself, and only into a folder whose
-# whole path is root's and closed to other users (oracle_root_dir_safe).
-# Folders already in
+# whole path is root's and closed to other users (oracle_root_dir_safe). The
+# path is resolved once (realpath -m) and only the resolved path is used from
+# then on; it is checked again after mkdir, in case another user created the
+# folder in a sticky folder in between. Folders already in
 # <out_dir> keep their modes (--no-overwrite-dir); the new files are readable,
 # not writable, by others.
 oracle_publish() {
@@ -1522,9 +1524,20 @@ oracle_publish() {
         echo "Error: refusing output directory '$out': it is a symlink" >&2
         return 1
     fi
-    if [ "$(id -u)" -eq 0 ] && ! oracle_by_sudo && ! oracle_root_dir_safe "$out"; then
-        echo "Error: refusing output directory '$out' as root: a folder on its path belongs to another user or others can write it" >&2
-        return 1
+    if [ "$(id -u)" -eq 0 ] && ! oracle_by_sudo; then
+        out="$(realpath -m -- "$out")" || return 1
+        if ! oracle_root_dir_safe "$out"; then
+            echo "Error: refusing output directory '$out' as root: a folder on its path belongs to another user or others can write it" >&2
+            return 1
+        fi
+        mkdir -p -- "$out" || return 1
+        if [ "$(realpath -e -- "$out" 2>/dev/null)" != "$out" ] || ! oracle_root_dir_safe "$out"; then
+            echo "Error: refusing output directory '$out' as root: it changed after the check (a link, or a folder of another user)" >&2
+            return 1
+        fi
+        tar -C "$work" -cf - . | tar -xf - --no-same-owner --no-overwrite-dir -C "$out" || return 1
+        echo "Results written to $out"
+        return 0
     fi
     oracle_as_caller mkdir -p -- "$out" || return 1
     if oracle_out_dir_is_link "$out"; then
@@ -1624,9 +1637,13 @@ main() {
             echo "Error: refusing output directory '$out_dir': it is a symlink"
             exit 1
         fi
-        if ! oracle_by_sudo && ! oracle_root_dir_safe "$out_dir"; then
-            echo "Error: refusing output directory '$out_dir' as root: a folder on its path belongs to another user or others can write it"
-            exit 1
+        if ! oracle_by_sudo; then
+            # Resolved once; oracle_publish checks it again before writing.
+            out_dir="$(realpath -m -- "$out_dir")"
+            if ! oracle_root_dir_safe "$out_dir"; then
+                echo "Error: refusing output directory '$out_dir' as root: a folder on its path belongs to another user or others can write it"
+                exit 1
+            fi
         fi
         work_dir="$(mktemp -d)"
         register_cleanup_dir "$work_dir"

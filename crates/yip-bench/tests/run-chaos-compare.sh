@@ -80,9 +80,10 @@
 #     make_pair sets net.ipv4.tcp_reordering=20 in each netns.
 #   * No profile uses netem's correlation argument (`loss 1% 25%`, `reorder
 #     25% 50%`): the kernel averages each random draw with the previous one,
-#     so the stated rate is not kept. Measured on Linux 6.18: `loss 1% 25%`
-#     dropped 0 of 300,000 packets, `loss 3% 25%` 0.033%, `reorder 25% 50%
-#     gap 5` reordered 5.2% instead of 12.5%, `reorder 2% 25%` 0.01%. Bursty
+#     so the stated rate is not kept. Measured on a wire on Linux 6.18
+#     (results/598-netem/netem-check-old-correlated-specs.md): `loss 1% 25%`
+#     dropped 0 of 299,929 packets, `loss 3% 25%` 0.034%, `reorder 25% 50%
+#     gap 5` reordered 5.73% instead of 12.5%, `reorder 2% 25%` 0.02%. Bursty
 #     loss is Gilbert-Elliott instead: `loss gemodel p r 100% 0%` loses every
 #     packet in the bad state, leaves it with probability r (mean burst 1/r)
 #     and loses p / (p + r) of packets on average; r = 75% is the mean burst
