@@ -115,6 +115,9 @@ pub(super) struct NatState {
     /// Per peer: when a verified `NatObs` last moved it from the relay
     /// stage back to a direct attempt. At most once per `HOLD_GAP_MS`.
     reopened: HashMap<[u8; 32], u64>,
+    /// Per peer: the `NatObs` sequence number of the last reopen. Only a
+    /// newer one reopens again.
+    reopen_seq: HashMap<[u8; 32], u64>,
     /// Logged once: a peer behind a symmetric NAT like ours.
     both_symmetric_logged: bool,
 }
@@ -133,6 +136,7 @@ impl Default for NatState {
             obs_seq: HashMap::new(),
             holds: HashMap::new(),
             reopened: HashMap::new(),
+            reopen_seq: HashMap::new(),
             both_symmetric_logged: false,
         }
     }
@@ -342,6 +346,7 @@ impl PeerManager {
             let known: std::collections::HashSet<[u8; 32]> =
                 self.peers.iter().map(|p| p.pubkey).collect();
             self.nat.obs_seq.retain(|pk, _| known.contains(pk));
+            self.nat.reopen_seq.retain(|pk, _| known.contains(pk));
         }
         self.drain_spray(now_ms);
     }
@@ -540,7 +545,7 @@ impl PeerManager {
         }
         // The peer is online and looked us up: a peer we gave up on for the
         // relay (it was not there yet) gets a direct attempt again.
-        self.nat_reopen(idx, now_ms);
+        self.nat_reopen(idx, obs.seq, now_ms);
         // Idle with no candidate: not the looker (a lookup answer comes
         // before the observations and leaves one), so the one looked up.
         let looked_up = matches!(self.peers[idx].state, PeerSessionState::Idle)
@@ -593,9 +598,10 @@ impl PeerManager {
     /// Peer `idx`, with no session, is on the relay stage (it was not
     /// online when we tried it), and a verified `NatObs` shows it online
     /// now: start over with a direct attempt. A relayed handshake in flight
-    /// is dropped for it. At most once per `HOLD_GAP_MS` per peer, so a
-    /// relay replaying observations cannot keep a node punching.
-    fn nat_reopen(&mut self, idx: usize, now_ms: u64) -> bool {
+    /// is dropped for it. At most once per `HOLD_GAP_MS` per peer, and only
+    /// for observations newer (`seq`) than those of the last reopen, so
+    /// the same observations sent again cannot keep a node punching.
+    fn nat_reopen(&mut self, idx: usize, seq: u64, now_ms: u64) -> bool {
         let pk = self.peers[idx].pubkey;
         let no_session = match &self.peers[idx].state {
             PeerSessionState::Idle => true,
@@ -609,10 +615,12 @@ impl PeerManager {
                 .reopened
                 .get(&pk)
                 .is_some_and(|t| now_ms.saturating_sub(*t) < HOLD_GAP_MS)
+            || self.nat.reopen_seq.get(&pk).is_some_and(|s| seq <= *s)
         {
             return false;
         }
         self.nat.reopened.insert(pk, now_ms);
+        self.nat.reopen_seq.insert(pk, seq);
         self.peers[idx].state = PeerSessionState::Idle;
         self.peers[idx].relay = false;
         self.peers[idx].path.reset(now_ms);
@@ -1974,11 +1982,26 @@ mod tests {
         let o = peer_obs_msg(&ca, &peer_kp, &[], 4);
         let _ = pm.on_udp(mock_server(), &obs_bytes(seen, o), now);
         assert_eq!(pm.peers[0].path.stage(), PathStage::Relaying, "not again");
-        // After the gap it may.
+        // After the gap, newer observations may.
         let later = reopened + HOLD_GAP_MS + 100;
         let _ = pm.tick(later);
-        let o = peer_obs_msg(&ca, &peer_kp, &[], 5);
-        let _ = pm.on_udp(mock_server(), &obs_bytes(seen, o), later + 1);
+        let o5 = peer_obs_msg(&ca, &peer_kp, &[], 5);
+        let _ = pm.on_udp(mock_server(), &obs_bytes(seen, o5.clone()), later + 1);
+        assert_ne!(pm.peers[0].path.stage(), PathStage::Relaying);
+        // After another gap, the same observations again do not; newer
+        // ones do.
+        let mut now = later + 2;
+        to_relay(&mut pm, &mut now);
+        let again = (later + 1 + HOLD_GAP_MS + 100).max(now);
+        let _ = pm.tick(again);
+        let _ = pm.on_udp(mock_server(), &obs_bytes(seen, o5), again + 1);
+        assert_eq!(
+            pm.peers[0].path.stage(),
+            PathStage::Relaying,
+            "the same observations"
+        );
+        let o = peer_obs_msg(&ca, &peer_kp, &[], 6);
+        let _ = pm.on_udp(mock_server(), &obs_bytes(seen, o), again + 2);
         assert_ne!(pm.peers[0].path.stage(), PathStage::Relaying);
     }
 
