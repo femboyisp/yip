@@ -133,16 +133,21 @@ contents:
     packager: apk
     file_info: { mode: 0755 }
 
+# postinstall.sh never starts or restarts a service; preremove.sh stops them
+# on removal only, not on upgrade.
 overrides:
   deb:
     scripts:
       postinstall: ./postinstall.sh
+      preremove: ./preremove.sh
   rpm:
     scripts:
       postinstall: ./postinstall.sh
+      preremove: ./preremove.sh
   apk:
     scripts:
       postinstall: ./postinstall.sh
+      preremove: ./preremove.sh
 
 # apk runs post-install on a fresh install only; an upgrade from a release
 # without the control groups needs them too. (nFPM takes upgrade scripts

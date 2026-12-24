@@ -8,7 +8,7 @@ Why yip Exists: The Mathematics of Loss, the Failure of Traditional VPNs, and An
 
 Every widely deployed virtual private network protocol in modern computing (Linux kernel WireGuard, OpenVPN, IPsec, and classic WireGuard implementations) was engineered under a foundational assumption: **the underlying IP network is a lossless, benign substrate.**
 
-In controlled laboratory environments, local data centers, and clean fiber local area networks, that assumption holds. Packets enter one interface and exit the other with sub-millisecond jitter and near-zero packet drop rates. Under these sterile conditions, traditional point-to-point tunnels perform admirably. WireGuard, operating inside ring-0 of the Linux kernel, processes raw Ethernet frames at near line rate by avoiding userspace context switches.
+In controlled laboratory environments, local data centers, and clean fiber local area networks, that assumption holds. Packets enter one interface and exit the other with sub-millisecond jitter and near-zero packet drop rates. Under these sterile conditions, traditional point-to-point tunnels perform admirably. WireGuard, operating inside ring-0 of the Linux kernel, processes packets without userspace context switches.
 
 However, modern networks in the physical world are neither sterile nor benign. They are characterized by:
 - **Radio channel volatility:** Dynamic packet loss on 4G LTE, 5G NR, and congested Wi-Fi networks caused by physical fading, multipath interference, carrier-grade NAT queues, and cellular base station handovers.
@@ -86,7 +86,7 @@ The state's approach of enumerating and blocking commercial VPN IP ranges succee
 `yip`'s response is purely architectural:
 - **Zero Data-Center Dependency:** `yip` forms a decentralized, CA-gated peer-to-peer overlay network. Endpoints run on residential nodes, mobile hardware, private edge compute, or ad-hoc servers. There is no centralized data-center egress pool to enumerate.
 - **Cryptographic Self-Certifying Addressing:** Overlay IPv6 addresses are derived directly from the cryptographic hash of each node's static public key within the RFC 4193 `fd00::/8` Unique Local Address prefix. Identity cannot be spoofed, squatted, or intercepted by DNS spoofing.
-- **Zero Fixed Wire Signatures:** Packets carry no magic bytes, no unencrypted protocol flags, and no predictable packet header structures. To an intermediate network observer, every frame is indistinguishable from cryptographic white noise or an authentic TLS 1.3 session.
+- **No Fixed Wire Signatures (with `obf_psk`):** With `obf_psk` set, packets carry no magic bytes, no unencrypted protocol flags and no predictable header structure. In CI, nDPI (stock rules) reports such traffic as Unknown, though it does flag its Suspicious Entropy risk; the `quic` and `tls` modes are classified as QUIC and TLS. That is what has been tested, not indistinguishability from any real protocol.
 
 We do not provide instructions for violating local laws; we build robust, open protocols so that private, high-performance networking remains universally accessible regardless of geographic location or hostile network conditions.
 
@@ -206,23 +206,23 @@ When packet loss increases beyond 3% to 5%, the classical Mathis equation become
 
 ### Numerical Impact: LAN vs. WAN Throughput Collapse
 
-Consider the theoretical maximum TCP throughput calculated via the Mathis equation (MSS = 1,420 bytes, $C = 1.22$) across three distinct network environments:
+Consider the theoretical maximum TCP throughput calculated via the Mathis equation, with the same inputs as [`05-benchmarking-and-performance.md`](05-benchmarking-and-performance.md): MSS = 1,340 bytes (assumed), $C = 1.22$, and for the WAN column the measured RTT of this repo's EC2 runs (55.3 ms, the median idle baseline in `summary.csv`). The LAN and satellite columns are illustrative RTTs, not measurements:
 
-| Channel Loss Rate ($p$) | Local LAN (RTT = 0.5 ms) | Continental WAN (RTT = 60 ms) | Satellite / Intercontinental (RTT = 150 ms) |
+| Channel Loss Rate ($p$) | Local LAN (RTT = 0.5 ms) | EC2 continental WAN (RTT = 55.3 ms, measured) | Satellite / Intercontinental (RTT = 150 ms) |
 |:-----------------------|:----------------------------------------|:---------------------------------------------|:-----------------------------------------------------------|
-| **0.01% ($p = 0.0001$)**| 2,771 Mbit/s (Line rate bound)          | 230.9 Mbit/s                                 | 92.4 Mbit/s                                                |
-| **0.1% ($p = 0.001$)**  | 876.4 Mbit/s                            | 73.0 Mbit/s                                  | 29.2 Mbit/s                                                |
-| **1.0% ($p = 0.01$)**   | 277.1 Mbit/s                            | 23.1 Mbit/s                                  | 9.2 Mbit/s                                                 |
-| **3.0% ($p = 0.03$)**   | 159.9 Mbit/s                            | 13.3 Mbit/s (Empirical: ~9.6 Mbit/s)         | 5.3 Mbit/s                                                 |
-| **5.0% ($p = 0.05$)**   | 123.9 Mbit/s                            | 10.3 Mbit/s (Empirical: ~1.8 Mbit/s)         | 4.1 Mbit/s                                                 |
-| **10.0% ($p = 0.10$)**  | 87.6 Mbit/s                             | 7.3 Mbit/s (Empirical: ~0.1 Mbit/s / Stall)  | 2.9 Mbit/s (Empirical: Complete Stall)                     |
+| **0.01% ($p = 0.0001$)**| 2,616 Mbit/s                            | 23.7 Mbit/s                                  | 8.7 Mbit/s                                                 |
+| **0.1% ($p = 0.001$)**  | 827.2 Mbit/s                            | 7.5 Mbit/s                                   | 2.8 Mbit/s                                                 |
+| **1.0% ($p = 0.01$)**   | 261.6 Mbit/s                            | 2.37 Mbit/s (EC2 WireGuard, median of 24 runs: 2.25 Mbit/s) | 0.87 Mbit/s                                                |
+| **3.0% ($p = 0.03$)**   | 151.0 Mbit/s                            | 1.37 Mbit/s (EC2 WireGuard, median of 24 runs: 1.2 Mbit/s) | 0.50 Mbit/s                                                |
+| **5.0% ($p = 0.05$)**   | 117.0 Mbit/s                            | 1.06 Mbit/s (EC2 WireGuard, median of 24 runs: 0.8 Mbit/s) | 0.39 Mbit/s                                                |
+| **10.0% ($p = 0.10$)**  | 82.7 Mbit/s                             | 0.75 Mbit/s (EC2 WireGuard, median of 24 runs: 0.5 Mbit/s) | 0.28 Mbit/s                                                |
 
-Notice the stark divergence between the theoretical Mathis estimate and real-world empirical performance:
+The measured EC2 WireGuard medians (`us-east-1` ↔ `us-west-2`, 24 runs) are below the Mathis bound at every loss rate, by about 5% at 1% loss and about a third at 10%:
 - In the clean laboratory (LAN, RTT = 0.5 ms), even 5% packet loss leaves enough bandwidth for interactive use because the 0.5 ms feedback loop allows the TCP sender to recover within a few milliseconds.
-- On a continental WAN (RTT = 60 ms), at 5% loss, theoretical Reno throughput is 10.3 Mbit/s, but empirical WireGuard throughput drops to **1.8 Mbit/s**.
-- At 10% loss on a WAN, empirical WireGuard throughput collapses to **0.1 Mbit/s** (a 99.98% drop from its 0% baseline). The connection effectively freezes.
+- On the EC2 WAN (RTT = 55.3 ms), at 5% loss, the bound is 1.06 Mbit/s and measured WireGuard throughput is **0.8 Mbit/s**.
+- At 10% loss on the same WAN, WireGuard's median throughput is **0.5 Mbit/s**, against 401.15 Mbit/s clean (single stream).
 
-Why does empirical performance collapse far worse than the Mathis equation predicts? The answers lie in **Head-of-Line blocking**, **exponential backoff**, and **bufferbloat**.
+Why does TCP fall this far under loss? The answers lie in **Head-of-Line blocking**, **exponential backoff**, and **bufferbloat**.
 
 ### Head-of-Line (HoL) Blocking in Byte-Stream Protocols
 
@@ -304,7 +304,7 @@ Traditional tunnels rely entirely on **Automatic Repeat reQuest (ARQ)**: wait fo
 
 `yip` uses **Systematic Cauchy Reed-Solomon Erasure Coding** over the finite field $GF(2^8)$:
 - For every block of $K$ source data packets, the encoder computes $R$ redundant parity packets.
-- The transmission ratio is configured dynamically (typically ~10% to 15% parity overhead).
+- The repair ratio is adaptive; on a clean link it can fall to zero.
 - Parity packets are interleaved directly into the outbound UDP datagram stream.
 - When an intermediate router drops up to $R$ packets out of the $K + R$ block, the receiver uses vectorized Galois Field matrix arithmetic to **algebraically reconstruct the missing packets in-place**.
 
@@ -336,33 +336,23 @@ Reed-Solomon erasure coding operates over Galois Fields (finite fields). `yip` i
 
 Because reconstruction completes in sub-microsecond time, the repair overhead is negligible compared to physical network transit latency.
 
-### Line-Rate Clean Performance & The Real-World Loss Dynamic
+### Clean Performance & The Real-World Loss Dynamic
 
-A central tenet of `yip`'s systems philosophy is **engineering for real-world hostility while maintaining line-rate clean performance**.
+On a clean path `yip` is slower than kernel WireGuard. Single-stream TCP over the EC2 WAN path was 214.9 Mbit/s for yip against 401.15 Mbit/s for WireGuard (median of 24 runs); the local netns head-to-head is pending: re-run with committed output. An AF_XDP data path is opt-in (`driver=xdp`, #537); in copy mode it is expected to be slower than the kernel socket.
 
-With standard socket GSO/GRO offloads (`recvmmsg`/`sendmmsg` super-frames) `yip` eliminates the historical userspace syscall bottleneck:
-- On clean gigabit and multi-gigabit links (0% loss), `yip` saturates the wire at line rate (e.g. **1,980 Mbit/s** on 2 Gbps links, matching in-kernel WireGuard's 1,985 Mbit/s) with negligible CPU overhead on modern systems.
-- In multi-core throughput scaling, `yip` delivers **21.56 Gbps** over standard unprivileged Linux sockets; an optional, experimental AF_XDP data path (`driver=xdp`, #531) is opt-in and in copy mode is expected to be slower than the kernel socket (the raw data from the run that showed it was not kept; to be re-measured on EC2).
-
-However, modern network connections rarely remain sterile. On cellular data, satellite, crowded Wi-Fi, and cross-continental WAN transit, packet loss strikes frequently. As soon as link quality degrades by even a single percent, **the performance dynamic between WireGuard and yip completely reverses**.
+On cellular data, satellite, crowded Wi-Fi, and cross-continental WAN transit, packet loss is common. Once loss appears, **the order between WireGuard and yip reverses**.
 
 ### Empirical Head-to-Head Performance Benchmark
 
-The following table presents verified empirical TCP goodput measured across an AWS inter-region transit path (`us-east-1` to `us-west-2`, ~54.6 ms base RTT, kernel 6.12) with symmetric packet loss injected via Linux `tc-netem`:
+TCP goodput across an AWS inter-region path (`us-east-1` to `us-west-2`, ~55 ms base RTT, `t3.small`) with loss injected via Linux `tc-netem`: median of 24 runs, min–max in brackets ([`crates/yip-bench/wan/results/summary.csv`](../crates/yip-bench/wan/results/summary.csv)). The runs span many commits as well as cloud variance.
 
-| Injected Loss Rate | Linux Kernel WireGuard | OpenVPN (UDP) | yip (`yip0`) | yip Performance Advantage |
-|:------------------|:-----------------------|:--------------|:-------------|:--------------------------|
-| **0.0% (Clean)**  | 410.3 Mbit/s           | 29.3 Mbit/s   | **312.9 Mbit/s** | Near line-rate single-vCPU parity |
-| **1.0% Loss**     | 2.7 Mbit/s             | 2.9 Mbit/s    | **349.3 Mbit/s** | **129x Faster**           |
-| **3.0% Loss**     | 1.1 Mbit/s             | 1.0 Mbit/s    | **372.3 Mbit/s** | **338x Faster**           |
-| **5.0% Loss**     | 0.7 Mbit/s             | 0.8 Mbit/s    | **348.1 Mbit/s** | **497x Faster**           |
-| **10.0% Loss**    | 0.4 Mbit/s (Collapsed) | 0.5 Mbit/s    | **200.1 Mbit/s** | **500x Faster**           |
-
-On dedicated 2 Gbps links, this advantage is even more pronounced: `yip` sustains **1,880 Mbit/s at 5% loss** (134x faster than WireGuard's 14 Mbit/s) and **1,050 Mbit/s at 10% loss**, delivering full multi-gigabit speeds when standard tunnels stall.
-
-When the transit link suffers 3% packet drop, WireGuard collapses by 99.7% down to 1.1 Mbit/s. `yip` sustains **372.3 Mbit/s**, delivering **338 times higher throughput**.
-
-Under severe 10% packet loss (representative of congested mobile wireless or contested satellite links), WireGuard completely breaks down, stalling at 0.4 Mbit/s. `yip` continues delivering **200.1 Mbit/s**, a **500x advantage**, keeping SSH sessions responsive, TLS handshakes instant, and data streams moving.
+| Injected Loss Rate | Linux Kernel WireGuard | OpenVPN (UDP) | yip (`yip0`) |
+|:------------------|:-----------------------|:--------------|:-------------|
+| **0.0% (Clean, single stream)** | 401.15 (311.9–453.1) Mbit/s | 25.4 (16.6–42.7) Mbit/s | **214.9 (92.3–312.9) Mbit/s** |
+| **1.0% Loss**     | 2.25 (1.6–3.5) Mbit/s  | 2.65 (1.9–3.8) Mbit/s | **128.05 (11.3–349.3) Mbit/s** |
+| **3.0% Loss**     | 1.2 (0.9–1.6) Mbit/s   | 1.2 (0.8–1.9) Mbit/s  | **124.2 (11.6–372.3) Mbit/s** |
+| **5.0% Loss**     | 0.8 (0.7–1.2) Mbit/s   | 0.85 (0.7–1.3) Mbit/s | **68.65 (12.4–348.1) Mbit/s** |
+| **10.0% Loss**    | 0.5 (0.4–0.6) Mbit/s   | 0.5 (0.4–0.7) Mbit/s  | **41.8 (5.2–200.1) Mbit/s** |
 
 ### The TCP Preservation Illusion
 
@@ -409,7 +399,7 @@ To help different engineering disciplines navigate our technical documentation, 
 If your responsibility is deploying, configuring, monitoring, and maintaining secure tunnel infrastructure in production:
 
 1. **Production Deployment Topologies:**
-   - Review [02-configuration.md#2-starter-topology-catalog](02-configuration.md#2-starter-topology-catalog) to choose between direct point-to-point VPS links, dynamic NAT hole-punching via blind rendezvous coordinators, REALITY censorship-circumvention relays, or high-throughput 100GbE multi-queue AF_XDP gateways.
+   - Review [02-configuration.md#2-starter-topology-catalog](02-configuration.md#2-starter-topology-catalog) to choose between direct point-to-point VPS links, dynamic NAT hole-punching via blind rendezvous coordinators, REALITY censorship-circumvention relays, or multi-queue gateways (AF_XDP is opt-in, #537).
 2. **Init Service Hardening and Privilege Dropping:**
    - Consult [01-getting-started.md#3-init-service-integration](01-getting-started.md#3-init-service-integration) for production systemd unit files and OpenRC service definitions.
    - Configure Linux capabilities (`CAP_NET_ADMIN`, `CAP_NET_BIND_SERVICE`, `CAP_NET_RAW`) to run the daemon without full root privileges.
@@ -428,15 +418,14 @@ If your goal is contributing to the codebase, extending driver backends, or audi
 
 1. **Modular Rust Workspace Architecture:**
    - Inspect [03-architecture.md#repository-crate-topology](03-architecture.md#repository-crate-topology) for the modular crate breakdown:
-     - `yip-core`: Core primitives, state machines, and configuration schema.
      - `yip-crypto`: Cryptographic primitives, Noise-IKpsk2, ML-KEM-768/1024/512, and ChaCha20-Poly1305.
-     - `yip-fec`: Systematic Cauchy Reed-Solomon encoder and Galois field arithmetic.
-     - `yip-net`: Wire framing, packet parsing, and network socket abstractions.
-     - `yip-driver`: Driver backends (vectorized epoll and io_uring; AF_XDP is opt-in and experimental, #531).
-     - `yip-flow`: SPSC lock-free ring buffers, flow hashing, and multi-core work sharding.
-     - `yip-p2p`: STUN hole punching, blind relays, and mesh rendezvous.
-     - `yipd`: Multi-threaded daemon binary and service runner.
-     - `yip-cli`: Command-line interface and `yipctl` runtime control socket client.
+     - `yip-transport`: Systematic Cauchy Reed-Solomon FEC, Galois field arithmetic, reassembly and thin ARQ.
+     - `yip-wire` / `yip-proto`: Wire framing and protocol definitions.
+     - `yip-io`: Driver backends (vectorized epoll and io_uring; AF_XDP is opt-in, #537).
+     - `yip-rendezvous`: Rendezvous and relay protocol (no STUN client).
+     - `yip-membership`, `yip-obf`, `yip-utls`, `yip-device`: Certificates and gossip, wire obfuscation, TLS mimicry, TUN devices.
+     - `yipd`: The daemon binary; run as `yipctl` (same binary, another name) it is the control-socket client.
+     - `yip-ca`, `yip-ctrl`: Threshold CA and self-hosted coordination service.
 2. **Lock-Free Multi-Core Datapath:**
    - Review [03-architecture.md#4-lock-free-data-plane--multi-core-sharding](03-architecture.md#4-lock-free-data-plane--multi-core-sharding).
    - Understand how Single-Producer Single-Consumer (SPSC) ring buffers pass packets between driver worker threads and cryptographic workers with zero mutex locking.
@@ -445,8 +434,8 @@ If your goal is contributing to the codebase, extending driver backends, or audi
    - Deep-dive into [03-architecture.md#5-kernel-bypass-data-plane-driver-engines](03-architecture.md#5-kernel-bypass-data-plane-driver-engines) and [02-configuration.md#interface--kernel-driver-interface](02-configuration.md#interface--kernel-driver-interface).
    - Understand the three driver tiers:
      - Tier 1: Standard POSIX vectorized sockets (`sendmmsg` / `recvmmsg` with GSO/GRO).
-     - Tier 2: Linux `io_uring` asynchronous multishot rings for efficient batching.
-     - Tier 3 (opt-in, experimental, #531): Linux `AF_XDP` (XSK) driver with dedicated UMEM frame rings (`driver=xdp`). In copy mode it is expected to be slower than the kernel socket (the raw data from the run that showed it was not kept; to be re-measured on EC2).
+     - Tier 2: Linux `io_uring` asynchronous rings (single-shot `recvmsg` receives).
+     - Tier 3 (opt-in, #537): Linux `AF_XDP` (XSK) driver with dedicated UMEM frame rings (`driver=xdp`). In copy mode it is expected to be slower than the kernel socket.
 
 ### Pathway 3: For Network Researchers and Academics
 
@@ -460,7 +449,7 @@ If you are evaluating mathematical models of forward error correction, validatin
    - Read [05-benchmarking-and-performance.md#1-benchmark-reading-guide--mental-model](05-benchmarking-and-performance.md#1-benchmark-reading-guide--mental-model).
    - Compare empirical testbed results against Mathis equation predictions across symmetric drop rates from 0.0% to 10.0%.
 3. **Hardware Testbed Methodologies:**
-   - Inspect [05-benchmarking-and-performance.md#3-hardware-testbed-methodologies--architectures](05-benchmarking-and-performance.md#3-hardware-testbed-methodologies--architectures) for exact hardware configurations across AWS inter-region WAN, 100GbE bare-metal dual-socket Xeon servers, and isolated network namespace testbeds.
+   - Inspect [05-benchmarking-and-performance.md#3-hardware-testbed-methodologies--architectures](05-benchmarking-and-performance.md#3-hardware-testbed-methodologies--architectures) for exact hardware configurations across AWS inter-region WAN, a local AMD Ryzen 5 7640U host, and isolated network namespace testbeds.
 4. **Deterministic Reproduction Harness:**
    - Execute the automated test harness detailed in [05-benchmarking-and-performance.md#5-comprehensive-reproduction-instructions](05-benchmarking-and-performance.md#5-comprehensive-reproduction-instructions) using the benchmarking suite in [`crates/yip-bench/`](../crates/yip-bench/).
    - Generate reproducible vector SVG charts deterministically using the historical dataset.

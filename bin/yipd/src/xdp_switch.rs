@@ -337,11 +337,37 @@ pub(crate) trait SwitchOps {
     fn install(&mut self, opened: Result<Self::Opened, String>, mode: XdpMode) -> usize;
 }
 
-/// What [`run_switch`] came to: the answer, and what to log beside it.
+/// How long each step of a switch took, for the log: where the time off
+/// went.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct Phases {
+    pub detach: Duration,
+    pub release: Duration,
+    /// Every open: the new mode's, and the rollback's if there was one.
+    pub open: Duration,
+    pub install: Duration,
+}
+
+impl std::fmt::Display for Phases {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "detach {} ms, release {} ms, open {} ms, install {} ms",
+            self.detach.as_millis(),
+            self.release.as_millis(),
+            self.open.as_millis(),
+            self.install.as_millis()
+        )
+    }
+}
+
+/// What [`run_switch`] came to: the answer, what to log beside it, and how
+/// long its steps took.
 #[derive(Debug)]
 pub(crate) struct SwitchDone {
     pub answer: ControlResponse,
     pub warnings: Vec<String>,
+    pub phases: Phases,
 }
 
 impl SwitchDone {
@@ -349,6 +375,7 @@ impl SwitchDone {
         Self {
             answer,
             warnings: Vec::new(),
+            phases: Phases::default(),
         }
     }
 }
@@ -372,11 +399,15 @@ pub(crate) fn run_switch<S: SwitchOps>(
     if ops.stopping() {
         return SwitchDone::answer(ControlResponse::err(STOPPING));
     }
+    let mut phases = Phases::default();
+    let t = Instant::now();
     if let Err(e) = ops.detach() {
         return SwitchDone::answer(ControlResponse::err(detach_refusal(ifname, prev, &e)));
     }
+    phases.detach = t.elapsed();
     let started = Instant::now();
     let released = ops.release();
+    phases.release = started.elapsed();
     let mut warnings: Vec<String> = late_note(released.late).into_iter().collect();
     if released.stopped || ops.stopping() {
         return SwitchDone {
@@ -385,8 +416,10 @@ pub(crate) fn run_switch<S: SwitchOps>(
                  detached"
             )),
             warnings,
+            phases,
         };
     }
+    let t = Instant::now();
     let outcome = reopen(want, prev, |m| {
         if ops.stopping() {
             Err(io::Error::new(io::ErrorKind::Interrupted, STOPPING))
@@ -408,15 +441,22 @@ pub(crate) fn run_switch<S: SwitchOps>(
             Reopened::Off { error, rollback },
         ),
     };
+    phases.open = t.elapsed();
     let mode = shown_mode(&shown, want);
+    let t = Instant::now();
     let late = ops.install(opened, mode);
+    phases.install = t.elapsed();
     if late != 0 {
         warnings.push(format!(
             "{late} shard(s) did not take their new AF_XDP sockets within {RELEASE_WAIT:?}"
         ));
     }
     let answer = switch_answer(ifname, want, prev, &shown, started.elapsed());
-    SwitchDone { answer, warnings }
+    SwitchDone {
+        answer,
+        warnings,
+        phases,
+    }
 }
 
 /// Why nothing is attached after `xdp set <want>` failed with `error` (and
@@ -848,6 +888,8 @@ mod tests {
         installed: Vec<(Option<OpenedAs>, XdpMode)>,
         /// Why nothing was installed, for each install of nothing.
         reasons: Vec<String>,
+        /// How long each open takes.
+        open_takes: Duration,
     }
 
     impl Fake {
@@ -865,6 +907,7 @@ mod tests {
                 install_late: 0,
                 installed: Vec::new(),
                 reasons: Vec::new(),
+                open_takes: Duration::ZERO,
             }
         }
 
@@ -900,6 +943,7 @@ mod tests {
         }
         fn open(&mut self, mode: XdpMode) -> io::Result<OpenedAs> {
             self.log.push(format!("open {mode}"));
+            std::thread::sleep(self.open_takes);
             self.opens
                 .pop_front()
                 .expect("an open the test did not expect")
@@ -925,6 +969,28 @@ mod tests {
             ControlResponse::Err { error, .. } => error,
             other => panic!("not an error: {other:?}"),
         }
+    }
+
+    #[test]
+    fn the_steps_times_put_the_opens_under_open() {
+        let mut f = Fake::new(vec![
+            Err(io::Error::other("refused")),
+            Ok(opened(XdpMode::Generic, "skb")),
+        ]);
+        f.open_takes = Duration::from_millis(30);
+        let d = run_switch(&mut f, "a0", XdpMode::Native, Some(XdpMode::Generic));
+        // The new mode's open and the rollback's.
+        assert!(d.phases.open >= Duration::from_millis(60), "{:?}", d.phases);
+        let shown = d.phases.to_string();
+        assert!(shown.starts_with("detach "), "{shown}");
+        assert!(shown.contains(" ms, open "), "{shown}");
+        assert!(shown.ends_with(" ms"), "{shown}");
+
+        // A refused detach takes no step.
+        let mut f = Fake::new(vec![]);
+        f.detach = Some(libc::EPERM);
+        let d = run_switch(&mut f, "a0", XdpMode::Native, Some(XdpMode::Generic));
+        assert_eq!(d.phases, Phases::default());
     }
 
     #[test]

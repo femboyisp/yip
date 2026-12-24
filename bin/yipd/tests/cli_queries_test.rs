@@ -264,6 +264,11 @@ fn full(cmd: &str) -> Option<ControlResponse> {
                 },
             ],
             netmap_key: Some("ab".repeat(32)),
+            routes_not_installed: vec![yip_proto::control::RouteNotInstalled {
+                route: "0.0.0.0/0".into(),
+                reason: "why".into(),
+            }],
+            route_warnings: vec!["careful".into()],
             device_name: None,
             network_name: None,
             dns_suffix: None,
@@ -573,6 +578,8 @@ fn bare(cmd: &str) -> Option<ControlResponse> {
             mesh_ipv4: None,
             relays: vec![],
             netmap_key: None,
+            routes_not_installed: Vec::new(),
+            route_warnings: Vec::new(),
             device_name: None,
             network_name: None,
             dns_suffix: None,
@@ -824,6 +831,8 @@ fn status() {
              \x20 Peers:      3 configured\n\
              \x20 Relays:     relay.example:7000 (up), tls://relay2.example:443 (down)\n\
              \x20 Netmap:     \x1b[32mverified\x1b[0m (key abababababababababababababababababababababababababababababababab)\n\
+             \x20 Not routed: \x1b[33m0.0.0.0/0: why\x1b[0m\n\
+             \x20 Routes:     \x1b[33mcareful\x1b[0m\n\
              \x20 Ring Drops: \x1b[31m7\x1b[0m\n",
             stderr: "",
         },
@@ -2001,7 +2010,7 @@ fn xdp() {
          \x20 TX:                      6 pkts (8 B)\n\
          \x20 RX Rejected:             0 malformed, 0 not for this host, 0 martian source, 0 bad UDP checksum (dropped)\n\
          \x20 TX via Kernel Socket:    0 (ring full 0, frame build failed 0, ring stalled 0)\n\
-         \x20 TX Send Errors:          0\n\
+         \x20 TX Send Errors:          0 (dropped datagrams: yip_udp_send_dropped_total in yipctl metrics)\n\
          \x20 Multi-buffer Frames:     rx 0 tx 0\n",
             stderr: "",
         },
@@ -2040,7 +2049,7 @@ fn xdp() {
          \x20 TX:                      0 pkts (0 B)\n\
          \x20 RX Rejected:             0 malformed, 0 not for this host, 0 martian source, 0 bad UDP checksum (dropped)\n\
          \x20 TX via Kernel Socket:    0 (ring full 0, frame build failed 0, ring stalled 0)\n\
-         \x20 TX Send Errors:          0\n\
+         \x20 TX Send Errors:          0 (dropped datagrams: yip_udp_send_dropped_total in yipctl metrics)\n\
          \x20 Multi-buffer Frames:     rx 0 tx 0\n",
             stderr: "",
         },
@@ -2079,7 +2088,7 @@ fn xdp() {
          \x20 TX:                      0 pkts (0 B)\n\
          \x20 RX Rejected:             0 malformed, 0 not for this host, 0 martian source, 0 bad UDP checksum (dropped)\n\
          \x20 TX via Kernel Socket:    0 (ring full 0, frame build failed 0, ring stalled 0)\n\
-         \x20 TX Send Errors:          0\n\
+         \x20 TX Send Errors:          0 (dropped datagrams: yip_udp_send_dropped_total in yipctl metrics)\n\
          \x20 Multi-buffer Frames:     rx 0 tx 0\n",
             stderr: "",
         },
@@ -2758,6 +2767,8 @@ const YIPCTL_HELP: &str = "Usage: yipctl <COMMAND> [OPTIONS]\n\
     \x20 status    Display daemon status and summary\n\
     \x20 peers     List connected peers and statistics\n\
     \x20 rename    Rename this node's local device DNS label\n\
+    \x20 dns       Inspect DNS stub resolver status or query the NameTable\n\
+    \x20 mdns      Inspect mDNS / DNS-SD reflector status and reflected services\n\
     \x20 config    Inspect active running daemon configuration\n\
     \x20 reload    Reload daemon configuration dynamically from file\n\
     \x20 crypto    Inspect active crypto session states or trigger rekeying\n\
@@ -2815,6 +2826,8 @@ const HELP: &[(&str, &str)] = &[
          \x20 status    Display daemon status and summary\n\
          \x20 peers     List connected peers and statistics\n\
          \x20 rename    Rename this node's local device DNS label\n\
+         \x20 dns       Inspect DNS stub resolver status or query the NameTable\n\
+         \x20 mdns      Inspect mDNS / DNS-SD reflector status and reflected services\n\
          \x20 config    Inspect active running daemon configuration\n\
          \x20 reload    Reload daemon configuration dynamically from file\n\
          \x20 crypto    Inspect active crypto session states or trigger rekeying\n\

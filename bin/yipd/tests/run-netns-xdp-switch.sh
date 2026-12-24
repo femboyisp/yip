@@ -279,7 +279,8 @@ rings_move() {
     fi
 }
 
-# ping_report <file> <tag>: the longest gap between replies and the losses
+# ping_report <file> <tag>: the longest gap between replies, the losses, the
+# pings sent and when (epoch seconds) the longest gap began
 # of a `ping -D` log.
 ping_report() {
     python3 - "$1" "$2" <<'EOF'
@@ -293,8 +294,8 @@ for line in open(path):
     m = re.search(r"(\d+) packets transmitted, (\d+) received", line)
     if m:
         sent = int(m.group(1))
-gap = max((b - a for a, b in zip(ts, ts[1:])), default=0.0)
-print(f"{gap * 1000:.0f} {sent - len(ts)} {sent}")
+gap, at = max(((b - a, a) for a, b in zip(ts, ts[1:])), default=(0.0, 0.0))
+print(f"{gap * 1000:.0f} {sent - len(ts)} {sent} {at:.3f}")
 EOF
 }
 
@@ -329,9 +330,11 @@ run_switch_case() {
     sample_free 8
     rings_move "$tag generic"
 
-    local r id1 id2
+    local r id1 id2 s1 e1 s2 e2
     sleep 1
+    s1="$(date +%s.%N)"
     r="$(xdp_set native)"
+    e1="$(date +%s.%N)"
     if grep -q '"ok": *true' <<<"$r"; then
         echo "[PASS] $tag: xdp set native: $(grep -o '"message": *"[^"]*"' <<<"$r")"
     else
@@ -342,7 +345,9 @@ run_switch_case() {
     rings_move "$tag native"
     sample_free 6
 
+    s2="$(date +%s.%N)"
     r="$(xdp_set generic)"
+    e2="$(date +%s.%N)"
     if grep -q '"ok": *true' <<<"$r"; then
         echo "[PASS] $tag: xdp set generic: $(grep -o '"message": *"[^"]*"' <<<"$r")"
     else
@@ -378,9 +383,14 @@ run_switch_case() {
     PID_P=""
     wait "$PID_I" 2>/dev/null || true
     PID_I=""
-    local gap lost sent
-    read -r gap lost sent <<<"$(ping_report "$TMP/ping.log" "$tag")"
+    local gap lost sent at
+    read -r gap lost sent at <<<"$(ping_report "$TMP/ping.log" "$tag")"
     echo "      $tag: 200/s ping across two switches: longest gap between replies $gap ms, $lost of $sent lost"
+    # Where the gap fell, against the two sets (sent .. answered), in ms
+    # from the native set being sent; and the load the run had.
+    python3 -c 'import sys; s1,e1,s2,e2,at=map(float,sys.argv[1:]); r=lambda t: round((t-s1)*1000); print(f"      timeline (ms): set native {r(s1)}..{r(e1)}, set generic {r(s2)}..{r(e2)}, longest gap from {r(at)}")' \
+        "$s1" "$e1" "$s2" "$e2" "$at"
+    echo "      load: $(cut -d' ' -f1-3 /proc/loadavg) on $(nproc) CPUs"
     grep "xdp set" "$TMP/a.log" | sed 's/^/      yipd-a: /'
     if [ "${gap:-99999}" -gt 2000 ]; then
         fail "$tag: the tunnel paused for $gap ms"
@@ -554,6 +564,13 @@ link_down_once() {
                 echo "[PASS] $tag: frames a0 refused count as failed sends (+$((d1 - d0)))"
             else
                 fail "$tag: yip_udp_send_dropped_total did not rise while $dev was down (${d0:-?} -> ${d1:-?})"
+            fi
+            # Pinned, the next hop stays known: the frames go to the ring
+            # and are refused there, none moves to the kernel socket.
+            if [ -n "$k0" ] && [ -n "$k1" ] && [ "$k1" -eq "$k0" ]; then
+                echo "[PASS] $tag: tx_kernel_fallbacks stayed at $k1 (the frames went to the ring)"
+            else
+                fail "$tag: tx_kernel_fallbacks moved while $dev was down with the neighbour pinned (${k0:-?} -> ${k1:-?})"
             fi
         fi
         if [ -n "$tx0" ] && [ -n "$tx1" ] && [ "$tx1" -eq "$tx0" ]; then

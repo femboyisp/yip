@@ -10,7 +10,7 @@ documentation.workspace = true
 keywords.workspace = true
 categories.workspace = true
 rust-version.workspace = true
-description = "I/O engines for yip: vectorized recvmmsg/sendmmsg, io_uring, and AF_XDP building blocks (data path not yet implemented)"
+description = "I/O engines for yip: vectorized recvmmsg/sendmmsg, io_uring, and an AF_XDP data path"
 
 [dependencies]
 crossbeam-utils = "0.8.22"

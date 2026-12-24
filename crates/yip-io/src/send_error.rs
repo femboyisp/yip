@@ -40,28 +40,59 @@ pub(crate) fn is_unreachable(errno: i32) -> bool {
     )
 }
 
-/// Whether a failed receive leaves the socket usable: errors of earlier sends,
-/// which the kernel reports once on the next call, and interrupted calls. A
-/// list of its own rather than the opposite of [`is_fatal_send`]: a receive
-/// that fails every time (`EINVAL`) must end the loop, not spin it.
-pub fn is_soft_recv(errno: i32) -> bool {
-    matches!(
-        errno,
-        libc::ECONNREFUSED
-            | libc::ECONNRESET
-            | libc::ENETUNREACH
-            | libc::EHOSTUNREACH
-            | libc::ENETDOWN
-            | libc::EHOSTDOWN
-            | libc::ENOPROTOOPT
-            | libc::EPROTO
-            | libc::EMSGSIZE
-            | libc::EACCES
-            | libc::EPERM
-            | libc::ETIMEDOUT
-            | libc::ENOBUFS
-            | libc::EINTR
-    )
+/// Receives refused in a row (`EACCES`, `EPERM`) after which the refusal counts
+/// as permanent. The limit of 100 assumes unconnected sockets without
+/// `IP_RECVERR`.
+const MAX_DENIED_RECVS: u32 = 100;
+
+/// Tells receive errors that leave the socket usable from those that end the
+/// loop.
+#[derive(Debug, Default)]
+pub struct RecvErrors {
+    /// Refusals since the last receive that was not refused.
+    denied: u32,
+}
+
+impl RecvErrors {
+    pub const fn new() -> Self {
+        Self { denied: 0 }
+    }
+
+    /// Whether the loop can go on after a receive failed with `e`: nothing to
+    /// read, an earlier send's error (which the kernel reports once, on the
+    /// next call) or an interrupted call. A list of its own rather than the
+    /// opposite of [`is_fatal_send`]: a receive that fails every time
+    /// (`EINVAL`) must end the loop, not spin it, and so must one that is
+    /// refused `MAX_DENIED_RECVS` (100) times in a row.
+    pub fn soft(&mut self, e: &io::Error) -> bool {
+        let errno = e.raw_os_error().unwrap_or(0);
+        if matches!(errno, libc::EACCES | libc::EPERM) {
+            self.denied += 1;
+            return self.denied < MAX_DENIED_RECVS;
+        }
+        self.denied = 0;
+        errno == libc::EAGAIN
+            || matches!(
+                errno,
+                libc::ECONNREFUSED
+                    | libc::ECONNRESET
+                    | libc::ENETUNREACH
+                    | libc::EHOSTUNREACH
+                    | libc::ENETDOWN
+                    | libc::EHOSTDOWN
+                    | libc::ENOPROTOOPT
+                    | libc::EPROTO
+                    | libc::EMSGSIZE
+                    | libc::ETIMEDOUT
+                    | libc::ENOBUFS
+                    | libc::EINTR
+            )
+    }
+
+    /// A receive worked.
+    pub fn received(&mut self) {
+        self.denied = 0;
+    }
 }
 
 /// At most one log line per errno in this time.
@@ -105,7 +136,7 @@ impl LogLimiter {
         self.next_ms[slot]
             .compare_exchange(
                 next,
-                now_ms + LOG_INTERVAL_MS,
+                now_ms.saturating_add(LOG_INTERVAL_MS),
                 Ordering::Relaxed,
                 Ordering::Relaxed,
             )
@@ -114,28 +145,18 @@ impl LogLimiter {
     }
 }
 
-/// Log `n` datagrams dropped because of `e`, at most one line per errno every
-/// ten seconds and without addresses.
-#[cold]
-pub(crate) fn log_dropped(e: &io::Error, n: usize) {
-    static START: OnceLock<Instant> = OnceLock::new();
-    let now_ms = u64::try_from(START.get_or_init(Instant::now).elapsed().as_millis())
-        .unwrap_or(u64::MAX / 2);
-    let n = u64::try_from(n).unwrap_or(u64::MAX);
-    if let Some(count) = LOG.note(e.raw_os_error().unwrap_or(0), n, now_ms) {
-        eprintln!(
-            "udp: {count} datagram(s) not sent and dropped: {e} (logged at most every {} s)",
-            LOG_INTERVAL_MS / 1000
-        );
-    }
-}
-
-/// Count `n` datagrams dropped because sending failed with `e`, and log them
-/// (rate-limited).
+/// Count `n` datagrams dropped because sending failed with `e`, and log them:
+/// at most one line per errno every ten seconds, without addresses.
 #[cold]
 pub fn note_dropped(e: &io::Error, n: usize) {
-    DROPPED.fetch_add(u64::try_from(n).unwrap_or(u64::MAX), Ordering::Relaxed);
-    log_dropped(e, n);
+    static START: OnceLock<Instant> = OnceLock::new();
+    let now_ms =
+        u64::try_from(START.get_or_init(Instant::now).elapsed().as_millis()).unwrap_or(u64::MAX);
+    let n = u64::try_from(n).unwrap_or(u64::MAX);
+    DROPPED.fetch_add(n, Ordering::Relaxed);
+    if let Some(count) = LOG.note(e.raw_os_error().unwrap_or(0), n, now_ms) {
+        eprintln!("udp: {count} datagram(s) not sent and dropped: {e} (logged at most every 10 s)");
+    }
 }
 
 /// Datagrams counted by [`note_dropped`] since the process started.
@@ -151,18 +172,16 @@ pub(crate) fn may_be_gso_unsupported(errno: i32) -> bool {
         || errno == libc::EINVAL
         || errno == libc::ENOPROTOOPT
         || errno == libc::EOPNOTSUPP
-        || errno == libc::ENOTSUP
 }
 
 /// What happened to the datagram of [`probe_plain`].
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum PlainProbe {
-    /// It was sent: the refusal was about GSO, not about the destination.
+    /// It was sent: the refusal was about GSO, or is over by now.
     Sent,
     /// Too large for the interface, which says nothing about GSO either.
     TooBig,
-    /// Dropped, like the rest of its run would be. Already counted, unless the
-    /// send buffer was full.
+    /// Dropped, like the rest of its run would be. Already counted.
     Dropped,
 }
 
@@ -188,18 +207,17 @@ pub(crate) fn probe_plain(
             fd,
             bytes.as_ptr().cast::<libc::c_void>(),
             bytes.len(),
-            libc::MSG_NOSIGNAL | libc::MSG_DONTWAIT,
+            libc::MSG_NOSIGNAL,
             std::ptr::from_ref(&storage).cast::<libc::sockaddr>(),
             len,
         )
     };
-    if rc >= 0 {
+    if rc != -1 {
         return Ok(PlainProbe::Sent);
     }
     let e = io::Error::last_os_error();
     match e.raw_os_error() {
         Some(libc::EMSGSIZE) => Ok(PlainProbe::TooBig),
-        Some(libc::EAGAIN | libc::ENOBUFS) => Ok(PlainProbe::Dropped),
         _ if is_fatal_send(&e) => Err(e),
         _ => {
             note_dropped(&e, run_len);
@@ -208,23 +226,23 @@ pub(crate) fn probe_plain(
     }
 }
 
-/// Destinations a plain IPv4 UDP socket cannot send to, whatever the host's
-/// routes, for the send paths' tests: `EINVAL`, `EAFNOSUPPORT` and `EACCES`.
+/// Destinations the tests use for refused sends.
 #[cfg(test)]
 pub(crate) const REFUSED: [&str; 3] = ["127.0.0.1:0", "[::1]:9", "255.255.255.255:9"];
 
-/// Make `sock` send without a UDP checksum, which `UDP_SEGMENT` refuses
-/// (`EINVAL`) and a plain send does not: a socket without GSO.
+/// Make `sock` send without a UDP checksum (or with one again), which
+/// `UDP_SEGMENT` refuses (`EINVAL`) and a plain send does not: a socket
+/// without GSO.
 #[cfg(test)]
-pub(crate) fn refuse_gso(sock: &std::net::UdpSocket) {
-    let one: libc::c_int = 1;
-    // SAFETY: `sock` is open; `one` is a live `c_int` whose size is passed.
+pub(crate) fn refuse_gso(sock: &std::net::UdpSocket, refuse: bool) {
+    let value = libc::c_int::from(refuse);
+    // SAFETY: `sock` is open; `value` is a live `c_int` whose size is passed.
     let rc = unsafe {
         libc::setsockopt(
             std::os::fd::AsRawFd::as_raw_fd(sock),
             libc::SOL_SOCKET,
             libc::SO_NO_CHECK,
-            std::ptr::from_ref(&one).cast::<libc::c_void>(),
+            std::ptr::from_ref(&value).cast::<libc::c_void>(),
             libc::socklen_t::try_from(std::mem::size_of::<libc::c_int>()).unwrap(),
         )
     };
@@ -310,14 +328,35 @@ mod tests {
     }
 
     #[test]
-    fn a_receive_that_fails_every_time_is_not_soft() {
+    fn errors_that_mean_an_unreachable_destination_or_no_gso() {
+        for errno in [libc::ENETUNREACH, libc::EACCES, libc::EINVAL] {
+            assert!(is_unreachable(errno), "{errno}");
+        }
+        // A firewall can refuse one datagram and take the next.
+        for errno in [libc::EPERM, libc::ENOMEM, 0] {
+            assert!(!is_unreachable(errno), "{errno}");
+        }
+        for errno in [libc::EIO, libc::EINVAL, libc::ENOPROTOOPT, libc::EOPNOTSUPP] {
+            assert!(may_be_gso_unsupported(errno), "{errno}");
+        }
+        for errno in [libc::ENETUNREACH, libc::EACCES, libc::EAGAIN, 0] {
+            assert!(!may_be_gso_unsupported(errno), "{errno}");
+        }
+    }
+
+    #[test]
+    fn soft_receive_errors() {
+        let mut errors = RecvErrors::new();
+        let mut soft = |errno| errors.soft(&io::Error::from_raw_os_error(errno));
         for errno in [
+            libc::EAGAIN,
             libc::ECONNREFUSED,
             libc::EHOSTUNREACH,
             libc::ENETUNREACH,
             libc::ENETDOWN,
+            libc::EINTR,
         ] {
-            assert!(is_soft_recv(errno), "{errno}");
+            assert!(soft(errno), "{errno}");
         }
         for errno in [
             libc::EBADF,
@@ -326,8 +365,26 @@ mod tests {
             libc::EFAULT,
             libc::ENOTCONN,
         ] {
-            assert!(!is_soft_recv(errno), "{errno}");
+            assert!(!soft(errno), "{errno}");
         }
+    }
+
+    /// Only refusals in a row count as permanent: a receive that works, or
+    /// finds nothing, starts the count again.
+    #[test]
+    fn a_receive_refused_every_time_is_not_soft() {
+        let mut errors = RecvErrors::new();
+        let denied = |errno| io::Error::from_raw_os_error(errno);
+        let run = |errors: &mut RecvErrors| {
+            (0..1_000)
+                .take_while(|i| errors.soft(&denied([libc::EACCES, libc::EPERM][i % 2])))
+                .count()
+        };
+        assert_eq!(run(&mut errors), 99);
+        errors.received();
+        assert_eq!(run(&mut errors), 99);
+        assert!(errors.soft(&denied(libc::EAGAIN)));
+        assert_eq!(run(&mut errors), 99);
     }
 
     #[test]
@@ -341,6 +398,7 @@ mod tests {
         assert_eq!(l.note(libc::EPERM, 1, 7), Some(1));
         assert_eq!(l.note(-1, 1, 7), Some(1));
         assert_eq!(l.note(100_000, 1, 8), None);
+        assert_eq!(l.note(i32::try_from(ERRNO_SLOTS).unwrap(), 1, 8), None);
         // The next line carries what was not logged.
         assert_eq!(
             l.note(libc::ENETUNREACH, 1, 5 + LOG_INTERVAL_MS),

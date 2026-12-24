@@ -2082,9 +2082,9 @@ mod tests {
         let mut calls = 0;
         let res: io::Result<()> = retry_busy(
             &BusyRetry {
-                tries: 100,
-                pause: Duration::from_secs(10),
-                deadline: Some(Instant::now() + Duration::from_secs(5)),
+                tries: 3,
+                pause: Duration::from_millis(50),
+                deadline: Some(Instant::now() + Duration::from_millis(20)),
             },
             &go,
             || {
@@ -2094,6 +2094,37 @@ mod tests {
         );
         assert!(is_busy(&res.unwrap_err()));
         assert_eq!(calls, 1);
+        // A deadline far off leaves the tries to `tries`.
+        let mut calls = 0;
+        let _ = retry_busy(
+            &BusyRetry {
+                tries: 3,
+                pause: Duration::ZERO,
+                deadline: Some(Instant::now() + Duration::from_secs(10)),
+            },
+            &go,
+            || -> io::Result<()> {
+                calls += 1;
+                Err(e(libc::EBUSY))
+            },
+        );
+        assert_eq!(calls, 3);
+        // The pause is slept in full between tries.
+        let t0 = Instant::now();
+        let _ = retry_busy(
+            &BusyRetry {
+                tries: 2,
+                pause: Duration::from_millis(30),
+                deadline: None,
+            },
+            &go,
+            || -> io::Result<()> { Err(e(libc::EBUSY)) },
+        );
+        assert!(
+            t0.elapsed() >= Duration::from_millis(30),
+            "{:?}",
+            t0.elapsed()
+        );
         // The errno survives added context, twice over.
         let w = with_context("queue 2", with_context("bind", e(libc::EBUSY)));
         assert_eq!(w.to_string(), format!("queue 2: bind: {}", e(libc::EBUSY)));

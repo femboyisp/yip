@@ -1326,8 +1326,11 @@ pub struct XdpCounters {
     pub tx_ring_full: AtomicU64,
     /// Of `tx_kernel`: datagrams whose frame could not be built.
     pub tx_build_errors: AtomicU64,
-    /// Failed sends: a hard error kicking the TX ring, or the kernel socket
-    /// refusing a batch (`sendmmsg`/GSO), counted per failed call; and
+    /// Failed sends: a hard error kicking the TX ring, or a kernel-socket
+    /// send (`sendmmsg`/GSO) failing because the socket itself is unusable,
+    /// counted per failed call (a datagram the kernel socket refuses for
+    /// any other reason, such as no route, is dropped and counted only in
+    /// `yip_udp_send_dropped_total`, see [`crate::send_error`]); and
     /// staged frames the TX ring turned out to have no room for, counted per
     /// frame (dropped; never expected: staging checks the room); and the
     /// datagrams left on a TX ring that stopped completing without an error
@@ -1879,7 +1882,7 @@ impl XdpPath {
         for mut dg in tx.drain(..) {
             // The frames built here carry DF. A datagram to go with DF clear
             // (#538) goes on the kernel socket, which clears it for that send.
-            if dg.df_clear || crate::local_mtu::is_df_clear(dg.dst) {
+            if dg.df_clear {
                 fallback.push(dg);
                 continue;
             }
@@ -2128,17 +2131,27 @@ pub fn open_xdp_data_path(
         listen,
         v6only,
         cfg,
-        &super::BusyRetry {
-            deadline: Some(std::time::Instant::now() + STARTUP_BIND_DEADLINE),
-            ..super::BusyRetry::STARTUP
-        },
+        &startup_retry(std::time::Instant::now()),
         &|| false,
     )
 }
 
-/// The longest startup spends retrying busy binds, over all queues: past
-/// it, each remaining queue gets one try (with 64 queues the per-queue
-/// retries alone could take about a minute).
+/// The busy retry for startup from `now`: [`super::BusyRetry::STARTUP`]
+/// per queue, under one [`STARTUP_BIND_DEADLINE`] for all queues.
+fn startup_retry(now: std::time::Instant) -> super::BusyRetry {
+    super::BusyRetry {
+        deadline: Some(now + STARTUP_BIND_DEADLINE),
+        ..super::BusyRetry::STARTUP
+    }
+}
+
+/// The deadline over all queues' binds at startup: past it, each remaining
+/// queue gets one zero-copy and one copy try, with no retries (with 64
+/// queues the per-queue retries alone could take about a minute). It counts
+/// the time the binds themselves take, not only the retries: on a NIC that
+/// resets at every zero-copy bind, many queues can use it up without any
+/// being busy, so a queue still busy after that falls to copy mode (or
+/// fails) sooner.
 pub const STARTUP_BIND_DEADLINE: std::time::Duration = std::time::Duration::from_secs(10);
 
 /// [`open_xdp_data_path`], retrying a busy queue's bind as `retry` allows
@@ -3526,17 +3539,14 @@ mod tests {
         r.path.send(&mut tx, fb.as_raw_fd(), &mut gso).unwrap();
         assert_eq!(got_n(&sink, 1), vec![100]);
         assert!(r.tx(0).is_empty());
-        // To a destination held DF-clear: the same.
+        // Unflagged, to a destination held DF-clear: the TX ring. Sessions
+        // flag their datagrams; the send path looks nothing up.
         crate::local_mtu::hold_df_clear(s);
         let sent = r.send(&[(s, fill(101, 2))], fb.as_raw_fd());
         crate::local_mtu::release_df_clear(s);
         sent.unwrap();
-        assert_eq!(got_n(&sink, 1), vec![101]);
-        assert!(r.tx(0).is_empty());
-        // Neither: the TX ring.
-        r.send(&[(s, fill(102, 3))], fb.as_raw_fd()).unwrap();
         assert_eq!(r.tx(0).len(), 1);
-        assert_eq!(ld(&r.path.counters().tx_kernel), 2);
+        assert_eq!(ld(&r.path.counters().tx_kernel), 1);
     }
 
     #[test]
@@ -3738,7 +3748,8 @@ mod tests {
     }
 
     /// The kick itself drops the frame (no test calls `note_kick`): through
-    /// the send path's kicks and through the probe after a stall, each
+    /// the send path's kicks, the probe after a stall and the no-progress
+    /// check's nudge, each
     /// dropped frame counts as a failed send and not under `tx_packets` or
     /// `tx_bytes`.
     #[test]
@@ -3753,9 +3764,11 @@ mod tests {
         let dropped = crate::send_error::dropped_total();
         r.send(&[(n, fill(20, 1)), (n, fill(30, 2))], -1).unwrap();
         r.path.service();
-        assert!(crate::send_error::dropped_total() >= dropped + 2);
+        // Checked first: the drop count is process-wide, so other tests
+        // running at the same time can raise it.
         assert_eq!(ld(&r.c().tx_packets), 0);
         assert_eq!(ld(&r.c().tx_bytes), 0);
+        assert!(crate::send_error::dropped_total() >= dropped + 2);
         assert!(r.path.queues[0].tx_dropped.is_empty());
         assert_eq!(r.path.queues[0].tx_drop_unmatched, 0);
         // The probe after a stall (`probe_stall`).
@@ -3769,10 +3782,33 @@ mod tests {
         let dropped = crate::send_error::dropped_total();
         let mut done = Done::default();
         assert!(q.probe_stall(&mut done).is_ok());
-        assert!(crate::send_error::dropped_total() > dropped);
         assert_eq!((done.packets, done.bytes), (0, 0));
+        assert!(crate::send_error::dropped_total() > dropped);
         assert!(q.tx_dropped.is_empty());
         assert!(!q.stalled(), "a dropped frame is no stall");
+        // The no-progress check's nudge (`no_progress`): a frame held past
+        // TX_NO_PROGRESS gets one kick, which drops it.
+        let mut r = rig(1, cfg(8, 2048));
+        r.set("127.0.0.1", Ok(hop(LOCAL, PEER_MAC)), false);
+        r.send(&[(n, fill(40, 1))], -1).unwrap();
+        r.kicks(0);
+        drop_on_kick(&r.k[0]);
+        let q = &mut r.path.queues[0];
+        q.kick = kick_drops_one;
+        let now = std::time::Instant::now();
+        q.tx_age.batches[0].1 = now - TX_NO_PROGRESS;
+        let dropped = crate::send_error::dropped_total();
+        let mut done = Done::default();
+        assert!(!q.no_progress(now, &mut done));
+        assert_eq!(
+            (done.packets, done.bytes),
+            (0, 0),
+            "the nudged frame was dropped"
+        );
+        assert!(crate::send_error::dropped_total() > dropped);
+        assert!(q.tx_dropped.is_empty());
+        assert_eq!(q.tx_drop_unmatched, 0);
+        assert!(!q.stalled());
     }
 
     #[test]
@@ -4298,6 +4334,16 @@ mod tests {
         })
         .unwrap_err();
         assert_eq!((e.kind(), calls), (io::ErrorKind::Interrupted, 1));
+    }
+
+    #[test]
+    fn startup_retries_ten_times_under_one_ten_second_deadline() {
+        let now = std::time::Instant::now();
+        let r = startup_retry(now);
+        assert_eq!(r.tries, 10);
+        assert_eq!(r.pause, std::time::Duration::from_millis(100));
+        assert_eq!(r.deadline, Some(now + std::time::Duration::from_secs(10)));
+        assert_eq!(STARTUP_BIND_DEADLINE, std::time::Duration::from_secs(10));
     }
 
     #[test]
@@ -5329,6 +5375,39 @@ mod tests {
     }
 
     #[test]
+    fn a_note_is_due_again_exactly_one_minute_on() {
+        let t0 = std::time::Instant::now();
+        let lost = || TxRingNote::ChunksLost {
+            queue: 0,
+            chunks: 1,
+        };
+        let stall = || TxRingNote::Stalled {
+            queue: 0,
+            cause: TxStallCause::KickError(String::new()),
+            stranded: 0,
+        };
+        let mut n = TxNotes::default();
+        n.chunks_lost(t0, lost());
+        n.chunks_lost(
+            t0 + TX_NOTE_EVERY - std::time::Duration::from_millis(1),
+            lost(),
+        );
+        assert_eq!(n.pending.len(), 1);
+        n.chunks_lost(t0 + TX_NOTE_EVERY, lost());
+        assert_eq!(n.pending.len(), 2);
+        let mut n = TxNotes::default();
+        n.stalled(t0, stall());
+        n.noted = false;
+        n.stalled(
+            t0 + TX_NOTE_EVERY - std::time::Duration::from_millis(1),
+            stall(),
+        );
+        assert_eq!(n.pending.len(), 1);
+        n.stalled(t0 + TX_NOTE_EVERY, stall());
+        assert_eq!(n.pending.len(), 2);
+    }
+
+    #[test]
     #[cfg_attr(miri, ignore = "sockets, memfd and mmap of an fd")]
     fn every_chunk_lost_is_noted_once_per_episode_and_once_a_minute() {
         let near = udp("127.0.0.1:0");
@@ -5375,6 +5454,28 @@ mod tests {
         q.all_lost_noted = false;
         q.write_off();
         assert_eq!(lost(&mut r), 1);
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore = "sockets, memfd and mmap of an fd")]
+    fn a_completion_after_the_stall_ran_out_but_before_the_probe_is_no_recovery() {
+        let n = sa("127.0.0.1:9");
+        let mut r = rig(1, cfg(8, 2048));
+        r.set("127.0.0.1", Ok(hop(LOCAL, PEER_MAC)), false);
+        r.send(&[(n, fill(1, 1))], -1).unwrap();
+        let held = r.tx(0);
+        age_out(&mut r.path.queues[0]);
+        r.path.service();
+        assert!(r.path.queues[0].stalled());
+        r.path.drain_tx_notes();
+        // The stall has run out (not stalled any more) but nothing probed
+        // it yet when the held frame completes.
+        expire(&mut r);
+        assert!(!r.path.queues[0].stalled());
+        r.k[0].comp.produce(&[held[0].addr]);
+        r.path.service();
+        assert_eq!(ld(&r.c().tx_packets), 1);
+        assert!(r.path.drain_tx_notes().is_empty());
     }
 
     #[test]
