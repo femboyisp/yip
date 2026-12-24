@@ -1882,17 +1882,27 @@ pub fn open_xdp_data_path(
         listen,
         v6only,
         cfg,
-        &super::BusyRetry {
-            deadline: Some(std::time::Instant::now() + STARTUP_BIND_DEADLINE),
-            ..super::BusyRetry::STARTUP
-        },
+        &startup_retry(std::time::Instant::now()),
         &|| false,
     )
 }
 
-/// The longest startup spends retrying busy binds, over all queues: past
-/// it, each remaining queue gets one try (with 64 queues the per-queue
-/// retries alone could take about a minute).
+/// The busy retry for startup from `now`: [`super::BusyRetry::STARTUP`]
+/// per queue, under one [`STARTUP_BIND_DEADLINE`] for all queues.
+fn startup_retry(now: std::time::Instant) -> super::BusyRetry {
+    super::BusyRetry {
+        deadline: Some(now + STARTUP_BIND_DEADLINE),
+        ..super::BusyRetry::STARTUP
+    }
+}
+
+/// The deadline over all queues' binds at startup: past it, each remaining
+/// queue gets one try (with 64 queues the per-queue retries alone could
+/// take about a minute). It counts the time the binds themselves take, not
+/// only the retries: on a NIC that resets at every zero-copy bind, many
+/// queues can use it up without any being busy, and the
+/// remaining queues then get one try each, so a queue still busy then
+/// falls to copy mode (or fails) sooner.
 const STARTUP_BIND_DEADLINE: std::time::Duration = std::time::Duration::from_secs(10);
 
 /// [`open_xdp_data_path`], retrying a busy queue's bind as `retry` allows
@@ -3769,6 +3779,16 @@ mod tests {
     }
 
     #[test]
+    fn startup_retries_ten_times_under_one_ten_second_deadline() {
+        let now = std::time::Instant::now();
+        let r = startup_retry(now);
+        assert_eq!(r.tries, 10);
+        assert_eq!(r.pause, std::time::Duration::from_millis(100));
+        assert_eq!(r.deadline, Some(now + std::time::Duration::from_secs(10)));
+        assert_eq!(STARTUP_BIND_DEADLINE, std::time::Duration::from_secs(10));
+    }
+
+    #[test]
     fn the_bind_mode_is_zero_copy_only_when_every_queue_is() {
         let b = BindSummary::default();
         assert_eq!(b.bound_mode(), XskBindMode::Copy, "no queue");
@@ -4696,6 +4716,39 @@ mod tests {
     }
 
     #[test]
+    fn a_note_is_due_again_exactly_one_minute_on() {
+        let t0 = std::time::Instant::now();
+        let lost = || TxRingNote::ChunksLost {
+            queue: 0,
+            chunks: 1,
+        };
+        let stall = || TxRingNote::Stalled {
+            queue: 0,
+            cause: TxStallCause::KickError(String::new()),
+            stranded: 0,
+        };
+        let mut n = TxNotes::default();
+        n.chunks_lost(t0, lost());
+        n.chunks_lost(
+            t0 + TX_NOTE_EVERY - std::time::Duration::from_millis(1),
+            lost(),
+        );
+        assert_eq!(n.pending.len(), 1);
+        n.chunks_lost(t0 + TX_NOTE_EVERY, lost());
+        assert_eq!(n.pending.len(), 2);
+        let mut n = TxNotes::default();
+        n.stalled(t0, stall());
+        n.noted = false;
+        n.stalled(
+            t0 + TX_NOTE_EVERY - std::time::Duration::from_millis(1),
+            stall(),
+        );
+        assert_eq!(n.pending.len(), 1);
+        n.stalled(t0 + TX_NOTE_EVERY, stall());
+        assert_eq!(n.pending.len(), 2);
+    }
+
+    #[test]
     #[cfg_attr(miri, ignore = "sockets, memfd and mmap of an fd")]
     fn every_chunk_lost_is_noted_once_per_episode_and_once_a_minute() {
         let near = udp("127.0.0.1:0");
@@ -4742,6 +4795,28 @@ mod tests {
         q.all_lost_noted = false;
         q.write_off();
         assert_eq!(lost(&mut r), 1);
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore = "sockets, memfd and mmap of an fd")]
+    fn a_completion_after_the_stall_ran_out_but_before_the_probe_is_no_recovery() {
+        let n = sa("127.0.0.1:9");
+        let mut r = rig(1, cfg(8, 2048));
+        r.set("127.0.0.1", Ok(hop(LOCAL, PEER_MAC)), false);
+        r.send(&[(n, fill(1, 1))], -1).unwrap();
+        let held = r.tx(0);
+        age_out(&mut r.path.queues[0]);
+        r.path.service();
+        assert!(r.path.queues[0].stalled());
+        r.path.drain_tx_notes();
+        // The stall has run out (not stalled any more) but nothing probed
+        // it yet when the held frame completes.
+        expire(&mut r);
+        assert!(!r.path.queues[0].stalled());
+        r.k[0].comp.produce(&[held[0].addr]);
+        r.path.service();
+        assert_eq!(ld(&r.c().tx_packets), 1);
+        assert!(r.path.drain_tx_notes().is_empty());
     }
 
     #[test]
