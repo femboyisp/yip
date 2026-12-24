@@ -1797,6 +1797,89 @@ pub fn dispatch_cmd(
                 Err(e) => ControlResponse::err(e),
             }
         }
+        ControlCmd::DnsStatus => {
+            if let Some(handle) = pm.dns_handle() {
+                let st = handle.status();
+                let split_rules = st
+                    .split_rules
+                    .into_iter()
+                    .map(|r| SplitDnsRuleInfo {
+                        domain: r.domain,
+                        upstreams: r.upstreams.into_iter().map(|u| u.to_string()).collect(),
+                        origin: match r.origin {
+                            yip_dns::split::RuleOrigin::Local => "local".to_owned(),
+                            yip_dns::split::RuleOrigin::Controller => "ctrl".to_owned(),
+                        },
+                    })
+                    .collect();
+                ControlResponse::DnsStatus {
+                    ok: true,
+                    enabled: st.enabled,
+                    listen_addr: st.listen_addr.map(|a| a.to_string()),
+                    os_backend: st.os_backend,
+                    mesh_domain: st.mesh_domain,
+                    fallback_upstreams: st
+                        .fallback_upstreams
+                        .into_iter()
+                        .map(|u| u.to_string())
+                        .collect(),
+                    split_rules,
+                }
+            } else {
+                ControlResponse::DnsStatus {
+                    ok: true,
+                    enabled: false,
+                    listen_addr: None,
+                    os_backend: "none".to_owned(),
+                    mesh_domain: format!("{}.{}", pm.network_name(), pm.dns_suffix()),
+                    fallback_upstreams: Vec::new(),
+                    split_rules: Vec::new(),
+                }
+            }
+        }
+        ControlCmd::DnsLookup { name } => {
+            let (mesh_domain, resolved) = if let Some(handle) = pm.dns_handle() {
+                let snap = handle.snapshot();
+                (snap.mesh_domain.clone(), handle.lookup(&name))
+            } else {
+                let domain = format!("{}.{}", pm.network_name(), pm.dns_suffix());
+                let trimmed = name.trim().strip_suffix('.').unwrap_or(name.trim());
+                let entry = if trimmed.is_empty() {
+                    None
+                } else {
+                    let lower = trimmed.to_ascii_lowercase();
+                    let suffix = format!(".{}", domain.to_ascii_lowercase());
+                    let label = lower.strip_suffix(&suffix).unwrap_or(&lower);
+                    pm.name_table().by_name(label).cloned()
+                };
+                (domain, entry)
+            };
+            match resolved {
+                Some(entry) => {
+                    let fqdn = format!("{}.{mesh_domain}", entry.name);
+                    ControlResponse::DnsLookup {
+                        ok: true,
+                        query: name,
+                        found: true,
+                        canonical_name: Some(entry.name),
+                        fqdn: Some(fqdn),
+                        ipv6: Some(entry.ipv6.to_string()),
+                        ipv4: entry.ipv4.map(|v4| v4.to_string()),
+                        source: Some(entry.source.as_str().to_owned()),
+                    }
+                }
+                None => ControlResponse::DnsLookup {
+                    ok: true,
+                    query: name,
+                    found: false,
+                    canonical_name: None,
+                    fqdn: None,
+                    ipv6: None,
+                    ipv4: None,
+                    source: None,
+                },
+            }
+        }
     }
 }
 
@@ -3822,6 +3905,129 @@ pub fn rename(
             } else {
                 Err(std::io::Error::other(message))
             }
+        }
+        ControlResponse::Err { error, .. } => Err(std::io::Error::other(error)),
+        other => Err(std::io::Error::other(format!(
+            "unexpected response: {other:?}"
+        ))),
+    }
+}
+
+/// Inspect runtime DNS stub resolver and split-DNS status via the control socket (#383, #375).
+pub fn dns_status(query: &mut Query<'_>, json: bool, out: &mut dyn Write) -> std::io::Result<()> {
+    let resp = query(ControlCmd::DnsStatus).map_err(std::io::Error::other)?;
+    if json {
+        let text = serde_json::to_string_pretty(&resp).map_err(std::io::Error::other)?;
+        return writeln!(out, "{text}");
+    }
+    match resp {
+        ControlResponse::DnsStatus {
+            ok,
+            enabled,
+            listen_addr,
+            os_backend,
+            mesh_domain,
+            fallback_upstreams,
+            split_rules,
+        } => {
+            if !ok {
+                return Err(std::io::Error::other("failed to retrieve DNS status"));
+            }
+            writeln!(out, "DNS Status:")?;
+            writeln!(
+                out,
+                "  Enabled:            {}",
+                if enabled { "yes" } else { "no" }
+            )?;
+            writeln!(
+                out,
+                "  Listen Address:     {}",
+                listen_addr.as_deref().unwrap_or("(none)")
+            )?;
+            writeln!(out, "  OS Backend:         {os_backend}")?;
+            writeln!(out, "  Mesh Domain:        {mesh_domain}")?;
+            if fallback_upstreams.is_empty() {
+                writeln!(out, "  Fallback Upstreams: (none)")?;
+            } else {
+                writeln!(
+                    out,
+                    "  Fallback Upstreams: {}",
+                    fallback_upstreams.join(", ")
+                )?;
+            }
+            if split_rules.is_empty() {
+                writeln!(out, "  Split-DNS Rules:    (none)")?;
+            } else {
+                writeln!(out, "  Split-DNS Rules ({}):", split_rules.len())?;
+                for rule in split_rules {
+                    writeln!(
+                        out,
+                        "    - {} -> [{}] ({})",
+                        rule.domain,
+                        rule.upstreams.join(", "),
+                        rule.origin
+                    )?;
+                }
+            }
+            Ok(())
+        }
+        ControlResponse::Err { error, .. } => Err(std::io::Error::other(error)),
+        other => Err(std::io::Error::other(format!(
+            "unexpected response: {other:?}"
+        ))),
+    }
+}
+
+/// Query the daemon's `NameTable` directly via the control socket (#383).
+pub fn dns_lookup(
+    query: &mut Query<'_>,
+    name: &str,
+    json: bool,
+    out: &mut dyn Write,
+) -> std::io::Result<()> {
+    let resp = query(ControlCmd::DnsLookup {
+        name: name.to_string(),
+    })
+    .map_err(std::io::Error::other)?;
+    if json {
+        let text = serde_json::to_string_pretty(&resp).map_err(std::io::Error::other)?;
+        return writeln!(out, "{text}");
+    }
+    match resp {
+        ControlResponse::DnsLookup {
+            ok,
+            query: q,
+            found,
+            canonical_name,
+            fqdn,
+            ipv6,
+            ipv4,
+            source,
+        } => {
+            if !ok {
+                return Err(std::io::Error::other("DNS lookup failed"));
+            }
+            if !found {
+                writeln!(out, "DNS Lookup: {q} (not found)")?;
+                return Ok(());
+            }
+            writeln!(out, "DNS Lookup: {q}")?;
+            if let Some(c) = canonical_name {
+                writeln!(out, "  Name:   {c}")?;
+            }
+            if let Some(f) = fqdn {
+                writeln!(out, "  FQDN:   {f}")?;
+            }
+            if let Some(v6) = ipv6 {
+                writeln!(out, "  IPv6:   {v6}")?;
+            }
+            if let Some(v4) = ipv4 {
+                writeln!(out, "  IPv4:   {v4}")?;
+            }
+            if let Some(s) = source {
+                writeln!(out, "  Source: {s}")?;
+            }
+            Ok(())
         }
         ControlResponse::Err { error, .. } => Err(std::io::Error::other(error)),
         other => Err(std::io::Error::other(format!(
@@ -6841,6 +7047,92 @@ mod tests {
     }
 
     #[test]
+    fn test_dns_status_and_lookup_rbac_and_dispatch() {
+        use super::{admit, dispatch_cmd, ControlCmd, ControlResponse, Grant};
+        use yip_proto::control::ControlTier::Read;
+
+        let status_cmd = ControlCmd::DnsStatus;
+        let lookup_cmd = ControlCmd::DnsLookup {
+            name: "laptop".into(),
+        };
+        assert_eq!(status_cmd.tier(), Read);
+        assert_eq!(lookup_cmd.tier(), Read);
+        assert!(!status_cmd.is_privileged());
+        assert!(!lookup_cmd.is_privileged());
+
+        let read_grant = Grant {
+            tier: Read,
+            owner: false,
+        };
+        assert_eq!(admit(&status_cmd, read_grant, 1), Ok(None));
+        assert_eq!(admit(&lookup_cmd, read_grant, 1), Ok(None));
+
+        // Dispatch without a running DnsHandle: enabled=false, lookup still queries NameTable.
+        let (mut pm, start) = setup_test_peer_manager();
+        let _ = pm.rename_local("laptop", 1_000).unwrap();
+
+        match dispatch_cmd(&mut pm, ControlCmd::DnsStatus, "yip0", start) {
+            ControlResponse::DnsStatus {
+                ok: true,
+                enabled: false,
+                listen_addr: None,
+                os_backend,
+                mesh_domain,
+                fallback_upstreams,
+                split_rules,
+            } => {
+                assert_eq!(os_backend, "none");
+                assert_eq!(mesh_domain, "yip.internal");
+                assert!(fallback_upstreams.is_empty());
+                assert!(split_rules.is_empty());
+            }
+            other => panic!("expected disabled DnsStatus, got {other:?}"),
+        }
+
+        match dispatch_cmd(
+            &mut pm,
+            ControlCmd::DnsLookup {
+                name: "LAPTOP.yip.internal.".into(),
+            },
+            "yip0",
+            start,
+        ) {
+            ControlResponse::DnsLookup {
+                ok: true,
+                found: true,
+                canonical_name,
+                fqdn,
+                ipv6,
+                source,
+                ..
+            } => {
+                assert_eq!(canonical_name.as_deref(), Some("laptop"));
+                assert_eq!(fqdn.as_deref(), Some("laptop.yip.internal"));
+                assert!(ipv6.is_some());
+                assert!(source.is_some());
+            }
+            other => panic!("expected found DnsLookup, got {other:?}"),
+        }
+
+        match dispatch_cmd(
+            &mut pm,
+            ControlCmd::DnsLookup {
+                name: "no-such-host".into(),
+            },
+            "yip0",
+            start,
+        ) {
+            ControlResponse::DnsLookup {
+                ok: true,
+                found: false,
+                canonical_name: None,
+                ..
+            } => {}
+            other => panic!("expected not-found DnsLookup, got {other:?}"),
+        }
+    }
+
+    #[test]
     fn test_rename_cli_status_and_show_peers_formatting() {
         use super::{format_cli_status, show_peers, ControlResponse, PeerStats};
 
@@ -6963,5 +7255,64 @@ mod tests {
             !rendered_peers.contains("()"),
             "show_peers must not render empty name parens:\n{rendered_peers}"
         );
+    }
+
+    #[test]
+    fn test_cli_dns_lookup_found_not_found_and_error() {
+        use super::{dns_lookup, ControlResponse};
+
+        // Found case: ok=true, found=true renders full record.
+        let found_resp = ControlResponse::DnsLookup {
+            ok: true,
+            query: "alice".into(),
+            found: true,
+            canonical_name: Some("alice".into()),
+            fqdn: Some("alice.yip.internal".into()),
+            ipv6: Some("fd00::2".into()),
+            ipv4: Some("10.100.0.2".into()),
+            source: Some("ca_pinned".into()),
+        };
+        let mut out = Vec::new();
+        dns_lookup(&mut |_| Ok(found_resp.clone()), "alice", false, &mut out)
+            .expect("found lookup should succeed");
+        let rendered = String::from_utf8(out).unwrap();
+        assert!(rendered.contains("DNS Lookup: alice"));
+        assert!(rendered.contains("Name:   alice"));
+        assert!(rendered.contains("FQDN:   alice.yip.internal"));
+        assert!(rendered.contains("IPv6:   fd00::2"));
+        assert!(rendered.contains("IPv4:   10.100.0.2"));
+        assert!(rendered.contains("Source: ca_pinned"));
+        assert!(!rendered.contains("(not found)"));
+
+        // Not-found case: ok=true, found=false prints "(not found)".
+        let missing_resp = ControlResponse::DnsLookup {
+            ok: true,
+            query: "ghost".into(),
+            found: false,
+            canonical_name: None,
+            fqdn: None,
+            ipv6: None,
+            ipv4: None,
+            source: None,
+        };
+        let mut out = Vec::new();
+        dns_lookup(&mut |_| Ok(missing_resp.clone()), "ghost", false, &mut out)
+            .expect("not-found lookup should succeed");
+        let rendered = String::from_utf8(out).unwrap();
+        assert!(rendered.contains("DNS Lookup: ghost (not found)"));
+
+        // Failure case: ok=false returns an error.
+        let failed_resp = ControlResponse::DnsLookup {
+            ok: false,
+            query: "alice".into(),
+            found: false,
+            canonical_name: None,
+            fqdn: None,
+            ipv6: None,
+            ipv4: None,
+            source: None,
+        };
+        let mut out = Vec::new();
+        assert!(dns_lookup(&mut |_| Ok(failed_resp.clone()), "alice", false, &mut out).is_err());
     }
 }

@@ -11,6 +11,151 @@ use std::time::{Duration, Instant};
 /// Maximum concurrent HTTP client connections allowed to the scraper server.
 pub const MAX_CONCURRENT_HTTP_CLIENTS: usize = 16;
 
+/// DNS response code label for `yip_dns_queries_total` (#383, #375).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(usize)]
+pub enum DnsRcodeLabel {
+    NoError = 0,
+    FormErr = 1,
+    ServFail = 2,
+    NxDomain = 3,
+    NotImp = 4,
+    Refused = 5,
+    BadVers = 6,
+    Other = 7,
+}
+
+impl DnsRcodeLabel {
+    const ALL: [Self; 8] = [
+        Self::NoError,
+        Self::FormErr,
+        Self::ServFail,
+        Self::NxDomain,
+        Self::NotImp,
+        Self::Refused,
+        Self::BadVers,
+        Self::Other,
+    ];
+
+    /// Canonical uppercase DNS RCODE label string.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::NoError => "NOERROR",
+            Self::FormErr => "FORMERR",
+            Self::ServFail => "SERVFAIL",
+            Self::NxDomain => "NXDOMAIN",
+            Self::NotImp => "NOTIMP",
+            Self::Refused => "REFUSED",
+            Self::BadVers => "BADVERS",
+            Self::Other => "OTHER",
+        }
+    }
+
+    /// Map a 12-bit DNS RCODE (including EDNS0 extended RCODE) to a metric label.
+    #[must_use]
+    pub const fn from_rcode_u16(code: u16) -> Self {
+        match code {
+            0 => Self::NoError,
+            1 => Self::FormErr,
+            2 => Self::ServFail,
+            3 => Self::NxDomain,
+            4 => Self::NotImp,
+            5 => Self::Refused,
+            16 => Self::BadVers,
+            _ => Self::Other,
+        }
+    }
+}
+
+/// DNS routing zone label for `yip_dns_queries_total` (#383, #375).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(usize)]
+pub enum DnsZoneLabel {
+    Mesh = 0,
+    Split = 1,
+    Fallback = 2,
+    Error = 3,
+}
+
+impl DnsZoneLabel {
+    const ALL: [Self; 4] = [Self::Mesh, Self::Split, Self::Fallback, Self::Error];
+
+    /// Canonical lowercase zone label string.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Mesh => "mesh",
+            Self::Split => "split",
+            Self::Fallback => "fallback",
+            Self::Error => "error",
+        }
+    }
+}
+
+/// DNS transport label for `yip_dns_queries_total` (#383, #375).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(usize)]
+pub enum DnsTransportLabel {
+    Udp = 0,
+    Tcp = 1,
+}
+
+impl DnsTransportLabel {
+    const ALL: [Self; 2] = [Self::Udp, Self::Tcp];
+
+    /// Canonical lowercase transport label string.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Udp => "udp",
+            Self::Tcp => "tcp",
+        }
+    }
+}
+
+/// Upstream forwarding error reason label for `yip_dns_upstream_errors_total` (#383, #375).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(usize)]
+pub enum DnsUpstreamErrorReason {
+    Timeout = 0,
+    ServFail = 1,
+    Saturated = 2,
+    Io = 3,
+}
+
+impl DnsUpstreamErrorReason {
+    const ALL: [Self; 4] = [Self::Timeout, Self::ServFail, Self::Saturated, Self::Io];
+
+    /// Canonical lowercase error reason label string.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Timeout => "timeout",
+            Self::ServFail => "servfail",
+            Self::Saturated => "saturated",
+            Self::Io => "io",
+        }
+    }
+}
+
+const DNS_QUERY_BUCKETS: usize =
+    DnsRcodeLabel::ALL.len() * DnsZoneLabel::ALL.len() * DnsTransportLabel::ALL.len();
+const DNS_LATENCY_BUCKET_BOUNDS_SECS: [f64; 9] =
+    [0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5];
+const DNS_LATENCY_BUCKET_LABELS: [&str; 9] = [
+    "0.005", "0.01", "0.025", "0.05", "0.1", "0.25", "0.5", "1", "2.5",
+];
+
+const fn dns_query_index(
+    rcode: DnsRcodeLabel,
+    zone: DnsZoneLabel,
+    transport: DnsTransportLabel,
+) -> usize {
+    ((rcode as usize) * DnsZoneLabel::ALL.len() + (zone as usize)) * DnsTransportLabel::ALL.len()
+        + (transport as usize)
+}
+
 /// Lock-free metrics registry holding data-plane counters and gauges.
 #[derive(Debug)]
 pub struct MetricsRegistry {
@@ -54,6 +199,13 @@ pub struct MetricsRegistry {
     // Device naming (#383)
     naming_collisions: AtomicU64,
     name_renames: AtomicU64,
+    // Unified DNS & Split-DNS (#383, #375)
+    dns_queries: [AtomicU64; DNS_QUERY_BUCKETS],
+    dns_upstream_errors: [AtomicU64; DnsUpstreamErrorReason::ALL.len()],
+    dns_upstream_latency_buckets: [AtomicU64; DNS_LATENCY_BUCKET_BOUNDS_SECS.len() + 1],
+    dns_upstream_latency_sum_nanos: AtomicU64,
+    dns_upstream_latency_count: AtomicU64,
+    dns_loop_prevented: AtomicU64,
 }
 
 impl Default for MetricsRegistry {
@@ -89,6 +241,12 @@ impl MetricsRegistry {
             cert_renewal_failures: AtomicU64::new(0),
             naming_collisions: AtomicU64::new(0),
             name_renames: AtomicU64::new(0),
+            dns_queries: std::array::from_fn(|_| AtomicU64::new(0)),
+            dns_upstream_errors: std::array::from_fn(|_| AtomicU64::new(0)),
+            dns_upstream_latency_buckets: std::array::from_fn(|_| AtomicU64::new(0)),
+            dns_upstream_latency_sum_nanos: AtomicU64::new(0),
+            dns_upstream_latency_count: AtomicU64::new(0),
+            dns_loop_prevented: AtomicU64::new(0),
             current_epoch: AtomicU64::new(1),
             split_bypassed_packets: AtomicU64::new(0),
             tun_link_scoped_dropped: AtomicU64::new(0),
@@ -272,6 +430,45 @@ impl MetricsRegistry {
     /// Total successful local device renames (#383).
     pub fn name_renames(&self) -> u64 {
         self.name_renames.load(Ordering::Relaxed)
+    }
+
+    /// Record a completed DNS stub query (#383, #375).
+    pub fn record_dns_query(
+        &self,
+        rcode: DnsRcodeLabel,
+        zone: DnsZoneLabel,
+        transport: DnsTransportLabel,
+    ) {
+        let idx = dns_query_index(rcode, zone, transport);
+        self.dns_queries[idx].fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Record an upstream DNS forwarding error (#383, #375).
+    pub fn record_dns_upstream_error(&self, reason: DnsUpstreamErrorReason) {
+        self.dns_upstream_errors[reason as usize].fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Record an upstream DNS forwarding round-trip duration (#383, #375).
+    pub fn record_dns_upstream_latency(&self, elapsed: Duration) {
+        let secs = elapsed.as_secs_f64();
+        let nanos = u64::try_from(elapsed.as_nanos()).unwrap_or(u64::MAX);
+        self.dns_upstream_latency_sum_nanos
+            .fetch_add(nanos, Ordering::Relaxed);
+        self.dns_upstream_latency_count
+            .fetch_add(1, Ordering::Relaxed);
+        let mut idx = DNS_LATENCY_BUCKET_BOUNDS_SECS.len();
+        for (i, &bound) in DNS_LATENCY_BUCKET_BOUNDS_SECS.iter().enumerate() {
+            if secs <= bound {
+                idx = i;
+                break;
+            }
+        }
+        self.dns_upstream_latency_buckets[idx].fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Record looping upstream DNS entries stripped by the loop guard (#383, #375).
+    pub fn record_dns_loop_prevented(&self, count: u64) {
+        self.dns_loop_prevented.fetch_add(count, Ordering::Relaxed);
     }
 
     /// Update the current active cryptographic epoch ID.
@@ -731,6 +928,79 @@ impl MetricsRegistry {
         out.push_str("# HELP yip_name_renames_total Total successful local device renames\n");
         out.push_str("# TYPE yip_name_renames_total counter\n");
         let _ = writeln!(out, "yip_name_renames_total {name_renames}");
+
+        // Unified DNS & Split-DNS metrics (#383, #375)
+        out.push_str(
+            "# HELP yip_dns_queries_total Total DNS stub queries handled by rcode, zone, and transport\n",
+        );
+        out.push_str("# TYPE yip_dns_queries_total counter\n");
+        for rcode in DnsRcodeLabel::ALL {
+            for zone in DnsZoneLabel::ALL {
+                for transport in DnsTransportLabel::ALL {
+                    let count = self.dns_queries[dns_query_index(rcode, zone, transport)]
+                        .load(Ordering::Relaxed);
+                    if count > 0 {
+                        let _ = writeln!(
+                            out,
+                            "yip_dns_queries_total{{rcode=\"{}\",zone=\"{}\",transport=\"{}\"}} {count}",
+                            rcode.as_str(),
+                            zone.as_str(),
+                            transport.as_str()
+                        );
+                    }
+                }
+            }
+        }
+
+        out.push_str(
+            "# HELP yip_dns_upstream_errors_total Total upstream DNS forwarding errors by reason\n",
+        );
+        out.push_str("# TYPE yip_dns_upstream_errors_total counter\n");
+        for reason in DnsUpstreamErrorReason::ALL {
+            let count = self.dns_upstream_errors[reason as usize].load(Ordering::Relaxed);
+            let _ = writeln!(
+                out,
+                "yip_dns_upstream_errors_total{{reason=\"{}\"}} {count}",
+                reason.as_str()
+            );
+        }
+
+        out.push_str(
+            "# HELP yip_dns_upstream_latency_seconds Upstream DNS forwarding latency in seconds\n",
+        );
+        out.push_str("# TYPE yip_dns_upstream_latency_seconds histogram\n");
+        let mut cumulative = 0u64;
+        for (i, label) in DNS_LATENCY_BUCKET_LABELS.iter().enumerate() {
+            cumulative += self.dns_upstream_latency_buckets[i].load(Ordering::Relaxed);
+            let _ = writeln!(
+                out,
+                "yip_dns_upstream_latency_seconds_bucket{{le=\"{label}\"}} {cumulative}"
+            );
+        }
+        cumulative += self.dns_upstream_latency_buckets[DNS_LATENCY_BUCKET_BOUNDS_SECS.len()]
+            .load(Ordering::Relaxed);
+        let _ = writeln!(
+            out,
+            "yip_dns_upstream_latency_seconds_bucket{{le=\"+Inf\"}} {cumulative}"
+        );
+        let latency_sum_secs =
+            self.dns_upstream_latency_sum_nanos.load(Ordering::Relaxed) as f64 / 1_000_000_000.0;
+        let latency_count = self.dns_upstream_latency_count.load(Ordering::Relaxed);
+        let _ = writeln!(
+            out,
+            "yip_dns_upstream_latency_seconds_sum {latency_sum_secs:.6}"
+        );
+        let _ = writeln!(
+            out,
+            "yip_dns_upstream_latency_seconds_count {latency_count}"
+        );
+
+        let loop_prevented = self.dns_loop_prevented.load(Ordering::Relaxed);
+        out.push_str(
+            "# HELP yip_dns_loop_prevented_total Total looping upstream DNS resolvers stripped\n",
+        );
+        out.push_str("# TYPE yip_dns_loop_prevented_total counter\n");
+        let _ = writeln!(out, "yip_dns_loop_prevented_total {loop_prevented}");
 
         out
     }
@@ -1487,5 +1757,79 @@ mod tests {
         assert!(updated.contains("yip_naming_collisions_total 3\n"));
         assert!(updated.contains("# TYPE yip_name_renames_total counter\n"));
         assert!(updated.contains("yip_name_renames_total 2\n"));
+    }
+
+    #[test]
+    fn test_dns_metrics_prometheus_rendering() {
+        // Verify all DnsRcodeLabel::from_rcode_u16 arms and unique dns_query_index mapping.
+        assert_eq!(DnsRcodeLabel::from_rcode_u16(0), DnsRcodeLabel::NoError);
+        assert_eq!(DnsRcodeLabel::from_rcode_u16(1), DnsRcodeLabel::FormErr);
+        assert_eq!(DnsRcodeLabel::from_rcode_u16(2), DnsRcodeLabel::ServFail);
+        assert_eq!(DnsRcodeLabel::from_rcode_u16(3), DnsRcodeLabel::NxDomain);
+        assert_eq!(DnsRcodeLabel::from_rcode_u16(4), DnsRcodeLabel::NotImp);
+        assert_eq!(DnsRcodeLabel::from_rcode_u16(5), DnsRcodeLabel::Refused);
+        assert_eq!(DnsRcodeLabel::from_rcode_u16(16), DnsRcodeLabel::BadVers);
+        assert_eq!(DnsRcodeLabel::from_rcode_u16(99), DnsRcodeLabel::Other);
+
+        let mut seen_indices = std::collections::HashSet::new();
+        for rcode in DnsRcodeLabel::ALL {
+            for zone in DnsZoneLabel::ALL {
+                for transport in DnsTransportLabel::ALL {
+                    let idx = dns_query_index(rcode, zone, transport);
+                    assert!(idx < DNS_QUERY_BUCKETS);
+                    assert!(
+                        seen_indices.insert(idx),
+                        "duplicate dns_query_index {idx} for ({rcode:?}, {zone:?}, {transport:?})"
+                    );
+                }
+            }
+        }
+        assert_eq!(seen_indices.len(), DNS_QUERY_BUCKETS);
+
+        let registry = MetricsRegistry::new();
+        registry.record_dns_query(
+            DnsRcodeLabel::NoError,
+            DnsZoneLabel::Mesh,
+            DnsTransportLabel::Udp,
+        );
+        registry.record_dns_query(
+            DnsRcodeLabel::NxDomain,
+            DnsZoneLabel::Split,
+            DnsTransportLabel::Tcp,
+        );
+        registry.record_dns_upstream_error(DnsUpstreamErrorReason::Timeout);
+        registry.record_dns_upstream_error(DnsUpstreamErrorReason::ServFail);
+        registry.record_dns_upstream_error(DnsUpstreamErrorReason::Saturated);
+        registry.record_dns_upstream_error(DnsUpstreamErrorReason::Io);
+        registry.record_dns_upstream_latency(Duration::from_millis(20));
+        registry.record_dns_upstream_latency(Duration::from_millis(200));
+        // Overflow (+Inf) latency bucket so `+Inf` cumulative addition (`+=` vs `-=`) is non-zero.
+        registry.record_dns_upstream_latency(Duration::from_secs(5));
+        registry.record_dns_loop_prevented(0);
+        registry.record_dns_loop_prevented(3);
+
+        let rendered = registry.render_prometheus(&[]);
+        assert!(rendered.contains("# TYPE yip_dns_queries_total counter\n"));
+        assert!(rendered.contains(
+            "yip_dns_queries_total{rcode=\"NOERROR\",zone=\"mesh\",transport=\"udp\"} 1\n"
+        ));
+        assert!(rendered.contains(
+            "yip_dns_queries_total{rcode=\"NXDOMAIN\",zone=\"split\",transport=\"tcp\"} 1\n"
+        ));
+        // Unobserved combinations must not be emitted (kills `count > 0` -> `>= 0`).
+        assert!(!rendered.contains("yip_dns_queries_total{rcode=\"REFUSED\""));
+        assert!(rendered.contains("# TYPE yip_dns_upstream_errors_total counter\n"));
+        assert!(rendered.contains("yip_dns_upstream_errors_total{reason=\"timeout\"} 1\n"));
+        assert!(rendered.contains("yip_dns_upstream_errors_total{reason=\"servfail\"} 1\n"));
+        assert!(rendered.contains("yip_dns_upstream_errors_total{reason=\"saturated\"} 1\n"));
+        assert!(rendered.contains("yip_dns_upstream_errors_total{reason=\"io\"} 1\n"));
+        assert!(rendered.contains("# TYPE yip_dns_upstream_latency_seconds histogram\n"));
+        assert!(rendered.contains("yip_dns_upstream_latency_seconds_bucket{le=\"0.025\"} 1\n"));
+        assert!(rendered.contains("yip_dns_upstream_latency_seconds_bucket{le=\"0.25\"} 2\n"));
+        assert!(rendered.contains("yip_dns_upstream_latency_seconds_bucket{le=\"+Inf\"} 3\n"));
+        assert!(rendered.contains("yip_dns_upstream_latency_seconds_sum 5.220000\n"));
+        assert!(rendered.contains("yip_dns_upstream_latency_seconds_count 3\n"));
+        assert!(rendered.contains("# TYPE yip_dns_loop_prevented_total counter\n"));
+        assert!(rendered.contains("yip_dns_loop_prevented_total 3\n"));
     }
 }

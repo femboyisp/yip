@@ -41,6 +41,7 @@ fn delta(full: bool, upsert: Vec<CtrlPeer>, remove: Vec<String>) -> NetmapDelta 
         remove_peers: remove,
         keepalive: false,
         relays: None,
+        dns: None,
     }
 }
 
@@ -1547,4 +1548,148 @@ fn each_reason_alone_gives_a_peer_its_own_128() {
             "static {is_static}, controller {ctrl}, operator {operator}, prefix {prefix}"
         );
     }
+}
+
+#[test]
+fn vet_netmap_delta_filters_invalid_looping_and_oversized_split_dns_rules() {
+    use yip_dns::split::{MAX_SPLIT_DNS_RULES, MAX_SPLIT_DNS_UPSTREAMS};
+    use yip_proto::ctrl::{CtrlDnsConfig, CtrlSplitDnsRule};
+
+    let pm = plain_pm();
+    let self_v6 = node_addr(&pm.local_pub);
+
+    let mut rules = vec![
+        // Valid rule with mixed-case domain, trailing dot, and mix of good + bad upstreams.
+        CtrlSplitDnsRule {
+            domain: "Corp.Example.".into(),
+            upstreams: vec![
+                self_v6.to_string(),
+                format!("[{self_v6}]:5353"),
+                "127.0.0.53".into(),
+                "127.0.0.54:53".into(),
+                "0.0.0.0".into(),
+                "::".into(),
+                "::ffff:0.0.0.0".into(),
+                "224.0.0.251".into(),
+                "ff02::fb".into(),
+                "10.0.0.1:0".into(),
+                "10.0.0.1".into(),
+                "10.0.0.2:5353".into(),
+                "10.0.0.2:5353".into(), // duplicate
+                "10.0.0.3".into(),
+                "10.0.0.4".into(),
+                "10.0.0.5".into(), // exceeds MAX_SPLIT_DNS_UPSTREAMS (4)
+            ],
+        },
+        // Duplicate domain (case-insensitive) -> skipped.
+        CtrlSplitDnsRule {
+            domain: "corp.example".into(),
+            upstreams: vec!["10.9.9.9".into()],
+        },
+        // Invalid domains -> skipped.
+        CtrlSplitDnsRule {
+            domain: "singlelabel".into(),
+            upstreams: vec!["10.0.0.1".into()],
+        },
+        CtrlSplitDnsRule {
+            domain: "bad..example".into(),
+            upstreams: vec!["10.0.0.1".into()],
+        },
+        // All-looping upstreams -> rule dropped.
+        CtrlSplitDnsRule {
+            domain: "loop.example".into(),
+            upstreams: vec![
+                self_v6.to_string(),
+                "127.0.0.53".into(),
+                "127.0.0.54".into(),
+            ],
+        },
+    ];
+    // Add 70 more valid rules to verify MAX_SPLIT_DNS_RULES (64) cap.
+    for i in 0..70 {
+        rules.push(CtrlSplitDnsRule {
+            domain: format!("r{i}.example"),
+            upstreams: vec!["10.1.0.53".into()],
+        });
+    }
+
+    let mut d = delta(true, vec![], vec![]);
+    d.dns = Some(CtrlDnsConfig {
+        mesh_name: Some("Acme".into()),
+        split_dns: rules,
+    });
+
+    let vetted = pm.vet_netmap_delta(&d);
+    let dns = vetted.dns.as_ref().expect("vetted dns present");
+    assert_eq!(dns.mesh_name.as_deref(), Some("acme"));
+    assert_eq!(dns.split_dns.len(), MAX_SPLIT_DNS_RULES);
+    assert_eq!(dns.split_dns[0].domain, "corp.example");
+    assert_eq!(dns.split_dns[0].upstreams.len(), MAX_SPLIT_DNS_UPSTREAMS);
+    assert_eq!(
+        dns.split_dns[0].upstreams,
+        vec![
+            "10.0.0.1:53".to_string(),
+            "10.0.0.2:5353".to_string(),
+            "10.0.0.3:53".to_string(),
+            "10.0.0.4:53".to_string(),
+        ]
+    );
+    assert!(!dns.split_dns.iter().any(|r| r.domain == "loop.example"));
+
+    // Invalid mesh_name is dropped to None.
+    let mut bad_name = delta(true, vec![], vec![]);
+    bad_name.dns = Some(CtrlDnsConfig {
+        mesh_name: Some("localhost".into()),
+        split_dns: vec![],
+    });
+    let vetted_bad = pm.vet_netmap_delta(&bad_name);
+    assert_eq!(vetted_bad.dns.as_ref().unwrap().mesh_name, None);
+}
+
+#[test]
+fn apply_vetted_netmap_delta_stores_ctrl_split_dns_and_respects_local_network_name() {
+    use yip_dns::split::RuleOrigin;
+    use yip_proto::ctrl::{CtrlDnsConfig, CtrlSplitDnsRule};
+
+    let mut pm = plain_pm();
+    assert_eq!(pm.network_name(), crate::config::DEFAULT_NETWORK_NAME);
+    assert!(pm.ctrl_split_dns().is_empty());
+
+    let mut d = delta(true, vec![], vec![]);
+    d.dns = Some(CtrlDnsConfig {
+        mesh_name: Some("acme".into()),
+        split_dns: vec![CtrlSplitDnsRule {
+            domain: "corp.example".into(),
+            upstreams: vec!["10.0.0.53:53".into()],
+        }],
+    });
+    let vetted = pm.vet_netmap_delta(&d);
+    pm.apply_vetted_netmap_delta(&vetted);
+
+    assert_eq!(pm.ctrl_mesh_name(), Some("acme"));
+    assert_eq!(pm.network_name(), "acme");
+    assert_eq!(pm.ctrl_split_dns().len(), 1);
+    assert_eq!(pm.ctrl_split_dns()[0].domain, "corp.example");
+    assert_eq!(pm.ctrl_split_dns()[0].origin, RuleOrigin::Controller);
+    assert_eq!(
+        pm.ctrl_split_dns()[0].upstreams,
+        vec!["10.0.0.53:53".parse::<SocketAddr>().unwrap()]
+    );
+
+    // Local `network_name` override takes precedence over controller `mesh_name`.
+    pm.set_naming_config(None, Some("localnet".into()), "internal".into());
+    assert_eq!(pm.network_name(), "localnet");
+    assert_eq!(pm.ctrl_mesh_name(), Some("acme"));
+
+    // Keepalive delta leaves stored controller split-DNS intact.
+    let mut ka = delta(false, vec![], vec![]);
+    ka.keepalive = true;
+    ka.dns = Some(CtrlDnsConfig {
+        mesh_name: None,
+        split_dns: vec![],
+    });
+    let vetted_ka = pm.vet_netmap_delta(&ka);
+    assert_eq!(vetted_ka.dns, None);
+    pm.apply_vetted_netmap_delta(&vetted_ka);
+    assert_eq!(pm.ctrl_split_dns().len(), 1);
 }

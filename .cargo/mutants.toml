@@ -397,6 +397,27 @@ exclude_re = [
     "bin/yipd/src/control\\.rs:.*replace run_cli_top -> Result<\\(\\), CliError> with ",
     # 54. Zeroizing Drop on Config (#484, same as #42/#43/#44: erases freed memory).
     "bin/yipd/src/config\\.rs:.*replace <impl Drop for Config>::drop with \\(\\)",
+    # 55. crates/yip-dns proven equivalent mutants (#383, #375):
+    #     - `parse_reverse_ipv6`: `(hi << 4) | lo` combines disjoint nibbles (bits 4..7 vs 0..3).
+    #     - `parse_name`: `(usize::from(len_byte & 0x3F) << 8) | usize::from(low)` combines disjoint bytes (bits 8..13 vs 0..7).
+    #     - `is_subdomain_or_equal`: `qname.len() == domain.len()` already returned on the preceding line,
+    #       so `qname.len() > domain.len()` and `>=` are mathematically identical.
+    "crates/yip-dns/src/resolver\\.rs:.*replace \\| with \\^ in parse_reverse_ipv6",
+    "crates/yip-dns/src/wire\\.rs:.*replace \\| with \\^ in parse_name",
+    "crates/yip-dns/src/split\\.rs:.*replace > with >= in is_subdomain_or_equal",
+    # 56. Unified DNS OS/syscall adapters and diagnostic-only warnings (#383, #375):
+    #     - `RealOsDnsOps` methods are thin OS filesystem/subprocess wrappers covered by
+    #       privileged Linux netns tests (`run-netns-dns-os-adapters.sh`).
+    #     - `warn_exit_node_without_os_dns` and `OsDnsManager::warn_permission_once` are
+    #       diagnostic-only `eprintln!` helpers (same as #46).
+    #     - `random_txid` OS-RNG fallback path (same as #52 `os_rng`).
+    "bin/yipd/src/dns/os\\.rs:.*(in |replace )(<impl OsDnsOps for RealOsDnsOps>::|RealOsDnsOps::|OsDnsManager::warn_permission_once)",
+    "bin/yipd/src/dns/mod\\.rs:.*(in |replace )warn_exit_node_without_os_dns",
+    "bin/yipd/src/dns/forward\\.rs:.*replace (\\^|>>) with .* in random_txid",
+    # 57. `sanitize_snapshot` fast-path guards (`stripped_fb > 0`, `stripped_split > 0`):
+    #     When `stripped == 0`, `fetch_add(0)` and `record_dns_loop_prevented(0)` are no-ops
+    #     and `SplitDnsTable::build(&local_rules, &ctrl_rules)` rebuilds the identical table.
+    "bin/yipd/src/dns/mod\\.rs:.*replace > with >= in sanitize_snapshot",
 ]
 
 skip_calls = ["reserve"]

@@ -9148,6 +9148,7 @@ fn name_table_netmap_delta_ignores_unverified_cert_hex_without_membership() {
         remove_peers: Vec::new(),
         keepalive: false,
         relays: None,
+        dns: None,
     };
 
     pm.apply_vetted_netmap_delta(&delta);
@@ -9483,7 +9484,11 @@ fn name_table_ipv4_and_local_fallback_boundaries() {
     // Local IPv4 must apply ONLY to local_node_id, never to remote peers (kills 2246 ==/&&).
     pm.set_local_ipv4(Some((std::net::Ipv4Addr::new(10, 77, 0, 1), 24)));
     // Unpinned cert with no gossip own_device_name uses local_device_name fallback (kills 2251 &&).
-    pm.set_naming_config(Some("local-box".into()), "yip".into(), "internal".into());
+    pm.set_naming_config(
+        Some("local-box".into()),
+        Some("yip".into()),
+        "internal".into(),
+    );
 
     let nt = pm.name_table();
     let local_entry = nt.by_node(&node_id(&local.public)).unwrap();
@@ -9560,11 +9565,306 @@ fn name_table_ipv4_and_local_fallback_boundaries() {
         Some(pinned_membership),
         false,
     );
-    pm_pinned.set_naming_config(Some("other".into()), "yip".into(), "internal".into());
+    pm_pinned.set_naming_config(Some("other".into()), Some("yip".into()), "internal".into());
     let pinned_entry = pm_pinned
         .name_table()
         .by_node(&node_id(&local.public))
         .unwrap()
         .clone();
     assert_eq!(pinned_entry.name, "pinned");
+}
+
+#[test]
+fn reload_flags_dns_enabled_and_dns_listen_changes_as_restart_required() {
+    let local = generate_keypair();
+    let peer1 = generate_keypair();
+    let mut pm = PeerManager::new(
+        local.private,
+        local.public,
+        &[],
+        TunnelMode::L3Tun,
+        None,
+        None,
+        false,
+    );
+
+    let tmp_path = std::env::temp_dir().join(format!(
+        "yip-reload-dns-restart-{}-{}.conf",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+
+    let base = format!(
+        "local_private={}\nlocal_public={}\ndevice=yip0\nlisten=127.0.0.1:{}\n\
+         [peer]\npublic_key={}\nendpoint=198.51.100.1:51820\n",
+        crate::config::hex_encode(&local.private),
+        crate::config::hex_encode(&local.public),
+        pm.listen_port,
+        crate::config::hex_encode(&peer1.public),
+    );
+
+    // Baseline reload: dns=off (default for static peer), dns_listen=None -> no restart flags.
+    std::fs::write(&tmp_path, &base).unwrap();
+    let r0 = pm.reload_config(Some(tmp_path.to_str().unwrap())).unwrap();
+    assert!(!r0.restart_required.contains(&"dns"));
+    assert!(!r0.restart_required.contains(&"dns_listen"));
+
+    // Enabling dns and setting dns_listen must both be flagged in restart_required.
+    std::fs::write(
+        &tmp_path,
+        format!("{base}dns=on\ndns_listen=127.0.0.1:5353\n"),
+    )
+    .unwrap();
+    let r1 = pm.reload_config(Some(tmp_path.to_str().unwrap())).unwrap();
+    let _ = std::fs::remove_file(&tmp_path);
+    assert!(r1.restart_required.contains(&"dns"), "{r1:?}");
+    assert!(r1.restart_required.contains(&"dns_listen"), "{r1:?}");
+}
+
+/// #510's exit-node DNS warning meets #589's withheld full tunnels: a default
+/// route counts only once yipd installs it, which shard 0 alone does, so a
+/// worker with `dns_mode=none` never warns about a route it does not route.
+#[test]
+fn only_an_installed_default_route_draws_the_exit_dns_warning() {
+    use crate::config::DnsMode;
+    use crate::ctrl_routes::Route;
+
+    let peer = generate_keypair();
+    for shard in [0usize, 1] {
+        let local = generate_keypair();
+        let mut pm = PeerManager::new(
+            local.private,
+            local.public,
+            &[],
+            TunnelMode::L3Tun,
+            None,
+            None,
+            false,
+        );
+        pm.set_shard_id(shard);
+        pm.dns_mode = DnsMode::None;
+        pm.static_allowed_v4
+            .insert(peer.public, vec![(std::net::Ipv4Addr::UNSPECIFIED, 0)]);
+        pm.sync_kernel_routes();
+        pm.sync_dns_snapshot();
+        assert!(!pm.exit_dns_warned, "shard {shard}: withheld /0 warned");
+        assert!(pm.ctrl_desired_routes().is_empty(), "shard {shard}");
+
+        // Once installed (shard 0 only), the same route warns once.
+        if shard == 0 {
+            pm.ctrl_desired_routes
+                .insert(Route::v4(std::net::Ipv4Addr::UNSPECIFIED, 0));
+            pm.sync_dns_snapshot();
+            assert!(pm.exit_dns_warned);
+        }
+    }
+}
+
+#[test]
+fn peer_manager_dns_handle_exit_routes_sync_and_reload_mode() {
+    use crate::config::{DnsMode, IpCidr};
+    use crate::dns::{DnsHandle, DnsSnapshot};
+    use yip_dns::split::{RuleOrigin, SplitDnsRule, SplitDnsTable};
+
+    let local = generate_keypair();
+    let peer1 = generate_keypair();
+    let mut pm = PeerManager::new(
+        local.private,
+        local.public,
+        &[],
+        TunnelMode::L3Tun,
+        None,
+        None,
+        false,
+    );
+
+    assert!(pm.dns_handle().is_none());
+    assert!(!pm.has_active_exit_route());
+    assert!(!pm.exit_dns_warned);
+
+    // Syncing without an exit route must NOT set `exit_dns_warned`.
+    pm.sync_dns_snapshot();
+    assert!(!pm.exit_dns_warned);
+
+    // Non-default routes (prefix != 0) must NOT count as exit routes.
+    pm.static_allowed_v4.insert(
+        peer1.public,
+        vec![(std::net::Ipv4Addr::new(10, 0, 0, 0), 8)],
+    );
+    pm.static_allowed_v6.insert(
+        peer1.public,
+        vec![("fd00:1::".parse::<Ipv6Addr>().unwrap(), 64)],
+    );
+    pm.sync_kernel_routes();
+    assert!(!pm.has_active_exit_route());
+
+    // A configured default route is withheld (full tunnels are not supported
+    // yet), so it is not active and `dns_mode=none` draws no exit warning.
+    pm.static_allowed_v4
+        .insert(peer1.public, vec![(std::net::Ipv4Addr::UNSPECIFIED, 0)]);
+    pm.static_allowed_v6
+        .insert(peer1.public, vec![(Ipv6Addr::UNSPECIFIED, 0)]);
+    pm.sync_kernel_routes();
+    assert_eq!(pm.withheld_routes.len(), 2, "{:?}", pm.withheld_routes);
+    assert!(!pm.has_active_exit_route());
+    pm.sync_dns_snapshot();
+    assert!(!pm.exit_dns_warned);
+    pm.static_allowed_v4.clear();
+    pm.static_allowed_v6.clear();
+    pm.sync_kernel_routes();
+
+    // A default route yipd installs counts: IPv4 (`0.0.0.0/0`) alone ...
+    use crate::ctrl_routes::Route;
+    pm.ctrl_desired_routes
+        .insert(Route::v4(std::net::Ipv4Addr::UNSPECIFIED, 0));
+    assert!(pm.has_active_exit_route());
+
+    // ... and IPv6 (`::/0`) alone.
+    pm.ctrl_desired_routes.clear();
+    pm.ctrl_desired_routes
+        .insert(Route::v6(Ipv6Addr::UNSPECIFIED, 0));
+    assert!(pm.has_active_exit_route());
+
+    // With exit route active and `dns_mode != None`, `sync_dns_snapshot` must NOT warn.
+    pm.dns_mode = DnsMode::ResolvConf;
+    pm.sync_dns_snapshot();
+    assert!(!pm.exit_dns_warned);
+
+    // With exit route active and `dns_mode == None`, `sync_dns_snapshot` sets `exit_dns_warned`.
+    pm.dns_mode = DnsMode::None;
+    pm.sync_dns_snapshot();
+    assert!(pm.exit_dns_warned);
+
+    // `set_dns` attaches the handle and pushes local split-DNS rules into the live snapshot.
+    let initial = DnsSnapshot {
+        names: pm.name_table(),
+        mesh_domain: "yip.internal".to_owned(),
+        mesh_ipv4_cidr: None,
+        split: SplitDnsTable::default(),
+        fallback_upstreams: Vec::new(),
+        own_overlay_ipv6: pm.local_addr(),
+        allow_cidrs: Vec::new(),
+        listen_addr: "127.0.0.1:0".parse().unwrap(),
+    };
+    // Use a no-op OsDnsOps so this test never mutates host `/etc/resolv.conf`
+    // or `/run/yipd/dns-state.json`, even when `cargo test` runs as root.
+    struct NoopOsDnsOps;
+    impl crate::dns::os::OsDnsOps for NoopOsDnsOps {
+        fn command_exists(&self, _program: &str) -> bool {
+            false
+        }
+        fn run_command(
+            &self,
+            _program: &str,
+            _args: &[&str],
+            _stdin: Option<&str>,
+        ) -> std::io::Result<crate::dns::os::CmdOutput> {
+            Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "noop",
+            ))
+        }
+        fn read_link(&self, _path: &std::path::Path) -> std::io::Result<std::path::PathBuf> {
+            Err(std::io::Error::new(std::io::ErrorKind::NotFound, "noop"))
+        }
+        fn read_to_string(&self, _path: &std::path::Path) -> std::io::Result<String> {
+            Err(std::io::Error::new(std::io::ErrorKind::NotFound, "noop"))
+        }
+        fn file_mtime(&self, _path: &std::path::Path) -> std::io::Result<std::time::SystemTime> {
+            Err(std::io::Error::new(std::io::ErrorKind::NotFound, "noop"))
+        }
+        fn create_dir_0700(&self, _path: &std::path::Path) -> std::io::Result<()> {
+            Ok(())
+        }
+        fn write_file_0600(&self, _path: &std::path::Path, _content: &str) -> std::io::Result<()> {
+            Ok(())
+        }
+        fn write_atomic_with_fsync(
+            &self,
+            _target: &std::path::Path,
+            _content: &str,
+        ) -> std::io::Result<()> {
+            Ok(())
+        }
+        fn write_in_place_truncate(
+            &self,
+            _target: &std::path::Path,
+            _content: &str,
+        ) -> std::io::Result<()> {
+            Ok(())
+        }
+        fn remove_file(&self, _path: &std::path::Path) -> std::io::Result<()> {
+            Ok(())
+        }
+        fn path_exists(&self, _path: &std::path::Path) -> bool {
+            false
+        }
+    }
+    struct RemoveOnDrop(std::path::PathBuf);
+    impl Drop for RemoveOnDrop {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(&self.0);
+        }
+    }
+
+    let handle = std::sync::Arc::new(DnsHandle::start_with_ops(
+        initial,
+        DnsMode::None,
+        "yip0",
+        crate::dns::forward::DnsForwarder::new(),
+        std::sync::Arc::new(NoopOsDnsOps),
+    ));
+    let local_rules = vec![SplitDnsRule {
+        domain: "corp.example".to_owned(),
+        upstreams: vec!["1.1.1.1:53".parse().unwrap()],
+        origin: RuleOrigin::Local,
+    }];
+    pm.set_dns(
+        std::sync::Arc::clone(&handle),
+        local_rules,
+        DnsMode::None,
+        vec![IpCidr::V4(std::net::Ipv4Addr::new(10, 0, 0, 0), 8)],
+        Some("127.0.0.1:0".parse().unwrap()),
+    );
+    assert!(pm.dns_handle().is_some());
+    assert_eq!(handle.snapshot().split.rules().len(), 1);
+    assert_eq!(handle.snapshot().split.rules()[0].domain, "corp.example");
+
+    // `reload_config`: changing `dns_mode` from None -> ResolvConf updates `pm.dns_mode`
+    // and clears `exit_dns_warned`; changing ResolvConf -> None updates `pm.dns_mode`
+    // while keeping `exit_dns_warned` set if already warned.
+    let tmp_path = std::env::temp_dir().join(format!(
+        "yip-reload-dns-mode-{}-{}.conf",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let _tmp_guard = RemoveOnDrop(tmp_path.clone());
+    let base = format!(
+        "local_private={}\nlocal_public={}\ndevice=yip0\nlisten=127.0.0.1:{}\n\
+         [peer]\npublic_key={}\nendpoint=198.51.100.1:51820\n",
+        crate::config::hex_encode(&local.private),
+        crate::config::hex_encode(&local.public),
+        pm.listen_port,
+        crate::config::hex_encode(&peer1.public),
+    );
+
+    pm.exit_dns_warned = true;
+    std::fs::write(&tmp_path, format!("{base}dns_mode=resolv-conf\n")).unwrap();
+    pm.reload_config(Some(tmp_path.to_str().unwrap())).unwrap();
+    assert_eq!(pm.dns_mode, DnsMode::ResolvConf);
+    assert!(!pm.exit_dns_warned);
+
+    pm.exit_dns_warned = true;
+    std::fs::write(&tmp_path, format!("{base}dns_mode=none\n")).unwrap();
+    pm.reload_config(Some(tmp_path.to_str().unwrap())).unwrap();
+    assert_eq!(pm.dns_mode, DnsMode::None);
+    assert!(pm.exit_dns_warned);
+
+    handle.shutdown();
 }

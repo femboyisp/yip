@@ -1723,6 +1723,7 @@ fn ctrl_delta(
         remove_peers: remove,
         keepalive: false,
         relays: None,
+        dns: None,
     }
 }
 
