@@ -9865,6 +9865,99 @@ fn peer_manager_dns_handle_exit_routes_sync_and_reload_mode() {
     pm.reload_config(Some(tmp_path.to_str().unwrap())).unwrap();
     assert_eq!(pm.dns_mode, DnsMode::None);
     assert!(pm.exit_dns_warned);
+    handle.shutdown();
+}
 
+#[test]
+fn mdns_peer_manager_config_eviction_handle_and_pump() {
+    use yip_dns::mdns::{encode_mdns_packet, MdnsPacket, MdnsRData, MdnsRecord};
+    use yip_dns::wire::QType;
+
+    let local = generate_keypair();
+    let mut pm = PeerManager::new(
+        local.private,
+        local.public,
+        &[],
+        TunnelMode::L3Tun,
+        None,
+        None,
+        false,
+    );
+
+    // 1. set_mdns_config(true, ...) preserves existing inbox/evicted; set_mdns_config(false, ...) clears them.
+    pm.set_mdns_config(true, 1_000);
+    let peer_a: NodeId = [0xAA; 16];
+    pm.record_mdns_evicted_peer(peer_a);
+    pm.set_mdns_config(true, 1_000);
+    assert_eq!(pm.mdns_evicted_peers.len(), 1);
+    pm.set_mdns_config(false, 1_000);
+    assert!(pm.mdns_evicted_peers.is_empty());
+    assert!(pm.mdns_inbox.is_empty());
+
+    // 2. record_mdns_evicted_peer respects mdns_enabled, dedups, and caps at MAX_MDNS_EVICTED_PEERS.
+    pm.record_mdns_evicted_peer(peer_a);
+    assert!(pm.take_mdns_evicted_peers().is_empty());
+    pm.set_mdns_config(true, 1_000);
+    pm.record_mdns_evicted_peer(peer_a);
+    pm.record_mdns_evicted_peer(peer_a);
+    assert_eq!(pm.take_mdns_evicted_peers().len(), 1);
+    for i in 0..(MAX_MDNS_EVICTED_PEERS + 2) {
+        let mut id = [0u8; 16];
+        id[0..2].copy_from_slice(&(i as u16).to_be_bytes());
+        pm.record_mdns_evicted_peer(id);
+    }
+    assert_eq!(pm.take_mdns_evicted_peers().len(), MAX_MDNS_EVICTED_PEERS);
+
+    // 3. set_mdns_handle, mdns_handle, and pump_mdns.
+    let handle = std::sync::Arc::new(crate::mdns::MdnsHandle::start(
+        crate::mdns::MdnsReflectorConfig {
+            services: vec!["_ssh._tcp".to_owned()],
+            bound_interfaces: Vec::new(),
+            local_host_ips: Vec::new(),
+            own_overlay_ipv6: pm.local_addr(),
+            own_overlay_ipv4: None,
+            resolved_node_name: "local".to_owned(),
+        },
+        pm.name_table(),
+    ));
+    pm.set_mdns_handle(std::sync::Arc::clone(&handle));
+    assert!(pm.mdns_handle().is_some());
+
+    let peer_resp = encode_mdns_packet(
+        &MdnsPacket {
+            id: 0,
+            is_response: true,
+            questions: Vec::new(),
+            answers: vec![MdnsRecord {
+                name: "_ssh._tcp.local".to_owned(),
+                rtype: QType::Ptr.to_u16(),
+                class: 1,
+                cache_flush: false,
+                ttl: 60,
+                rdata: MdnsRData::Ptr("p._ssh._tcp.local".to_owned()),
+            }],
+            additionals: Vec::new(),
+        },
+        false,
+    );
+    pm.mdns_inbox
+        .push_back((peer_a, crate::mdns::MdnsCtrlKind::Response, peer_resp));
+    pm.pump_mdns();
+    for _ in 0..200 {
+        if !handle.catalog().read().unwrap().list_services().is_empty() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    assert_eq!(handle.catalog().read().unwrap().list_services().len(), 1);
+    pm.record_mdns_evicted_peer(peer_a);
+    pm.pump_mdns();
+    for _ in 0..200 {
+        if handle.catalog().read().unwrap().list_services().is_empty() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    assert!(handle.catalog().read().unwrap().list_services().is_empty());
     handle.shutdown();
 }

@@ -438,6 +438,7 @@ pub fn run(mut config: Config) -> io::Result<()> {
     assign_mesh_addresses(&config.device, local_addr, local_ipv4);
     manager.start_route_sync(&config.device, should_install_mesh_prefix(&config));
     start_dns_if_enabled(&mut manager, &config);
+    start_mdns_if_enabled(&mut manager, &config);
 
     // Set TUN non-blocking before entering the epoll loop.  run_poll also
     // calls fcntl internally (belt-and-suspenders; idempotent).
@@ -702,6 +703,45 @@ pub(crate) fn start_dns_if_enabled(manager: &mut PeerManager, config: &Config) {
     );
 }
 
+/// Start the opt-in `yipd` mDNS / DNS-SD mesh reflector on this manager
+/// (single-shard or shard 0) when `config.mdns_enabled` is true, and wire its
+/// shared `PeerServiceCatalog` into Track 2's `DnsHandle` for unicast DNS-SD.
+pub(crate) fn start_mdns_if_enabled(manager: &mut PeerManager, config: &Config) {
+    if !config.mdns_enabled {
+        return;
+    }
+    let (bound_interfaces, local_host_ips) =
+        crate::mdns::discover_local_interfaces(&config.mdns_interfaces, Some(&config.device));
+    let own_node_id = yip_membership::node_id(&config.local_public);
+    let names = manager.name_table();
+    let resolved_node_name = names
+        .by_node(&own_node_id)
+        .map(|r| r.name.clone())
+        .unwrap_or_else(|| yip_membership::names::fallback_device_name(&own_node_id));
+    let local_ipv4 = config
+        .node_ipv4
+        .or_else(|| config.cert.as_ref().and_then(|c| c.node_ipv4()))
+        .map(|(ip, _)| ip);
+
+    let mdns_cfg = crate::mdns::MdnsReflectorConfig {
+        services: config.mdns_services.clone(),
+        bound_interfaces,
+        local_host_ips,
+        own_overlay_ipv6: manager.local_addr(),
+        own_overlay_ipv4: local_ipv4,
+        resolved_node_name,
+    };
+    let handle = std::sync::Arc::new(crate::mdns::MdnsHandle::start_with_metrics(
+        mdns_cfg,
+        names,
+        Some(manager.metrics()),
+    ));
+    if let Some(dns) = manager.dns_handle() {
+        dns.set_service_catalog(Some(handle.catalog()));
+    }
+    manager.set_mdns_handle(handle);
+}
+
 /// Applies every per-node setting from `config` to a `PeerManager`. Both
 /// the single-shard path ([`run`]) and each shard of the sharded path
 /// (`sharding::create_peer_manager`) call this, so a setting cannot reach
@@ -736,6 +776,10 @@ pub(crate) fn configure_manager(manager: &mut PeerManager, config: &Config, owns
                 .as_ref()
                 .and_then(|c| c.device_name().map(str::to_owned))
         });
+    manager.set_mdns_config(
+        owns_membership && config.mdns_enabled,
+        config.mdns_rate_limit,
+    );
     manager.set_naming_config(
         resolved_name,
         config.network_name.clone(),
@@ -1299,6 +1343,52 @@ device=yip0
         start_dns_if_enabled(&mut pm_on, &cfg_on);
         let handle = pm_on.dns_handle().expect("dns handle should be started");
         assert!(handle.actual_listen_addr().is_some());
+        handle.shutdown();
+    }
+
+    #[test]
+    fn configure_manager_and_start_mdns_if_enabled_honor_flags() {
+        let raw = "\
+local_private=0101010101010101010101010101010101010101010101010101010101010101
+local_public=0202020202020202020202020202020202020202020202020202020202020202
+peer_public=0303030303030303030303030303030303030303030303030303030303030303
+peer_endpoint=127.0.0.1:51820
+listen=127.0.0.1:0
+device=yip0
+";
+        let mut cfg = Config::parse(raw).expect("valid config");
+        let new_mgr = || {
+            PeerManager::new(
+                cfg.local_private,
+                cfg.local_public,
+                &[],
+                crate::mode::TunnelMode::L3Tun,
+                None,
+                None,
+                false,
+            )
+        };
+
+        // configure_manager: mdns_enabled requires BOTH owns_membership && config.mdns_enabled.
+        cfg.mdns_enabled = true;
+        let mut m_non_owner = new_mgr();
+        configure_manager(&mut m_non_owner, &cfg, false);
+        assert!(!m_non_owner.mdns_enabled());
+
+        cfg.mdns_enabled = false;
+        let mut m_disabled = new_mgr();
+        configure_manager(&mut m_disabled, &cfg, true);
+        assert!(!m_disabled.mdns_enabled());
+        start_mdns_if_enabled(&mut m_disabled, &cfg);
+        assert!(m_disabled.mdns_handle().is_none());
+
+        cfg.mdns_enabled = true;
+        cfg.mdns_services = vec!["_ssh._tcp".to_owned()];
+        let mut m_enabled = new_mgr();
+        configure_manager(&mut m_enabled, &cfg, true);
+        assert!(m_enabled.mdns_enabled());
+        start_mdns_if_enabled(&mut m_enabled, &cfg);
+        let handle = m_enabled.mdns_handle().expect("mdns handle started");
         handle.shutdown();
     }
 }

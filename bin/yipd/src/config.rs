@@ -23,6 +23,9 @@ pub const DEFAULT_DNS_SUFFIX: &str = "internal";
 /// Default mesh network name when `network_name=` is omitted.
 pub const DEFAULT_NETWORK_NAME: &str = "yip";
 
+/// Default per-peer mDNS control message rate limit (messages/sec).
+pub const DEFAULT_MDNS_RATE_LIMIT: u32 = 20;
+
 /// Unreserved TLDs that are accepted for `dns_suffix=` but trigger a load-time
 /// warning because they commonly collide with external or enterprise DNS.
 const RISKY_DNS_SUFFIXES: &[&str] = &["lan", "vpn", "corp", "mail", "private"];
@@ -350,6 +353,17 @@ pub struct Config {
     pub dns_mode: DnsMode,
     /// Local split-DNS forwarding rules (`split_dns=<domain>:<ip[:port]>,...`).
     pub split_dns: Vec<yip_dns::split::SplitDnsRule>,
+    /// Opt-in mDNS / DNS-SD mesh reflector toggle (`mdns=off|on`, default `false`).
+    pub mdns_enabled: bool,
+    /// Allowlisted DNS-SD service types reflected over the mesh
+    /// (`mdns_services=_ssh._tcp,_http._tcp,...`, default empty).
+    pub mdns_services: Vec<String>,
+    /// Optional explicit LAN interface allowlist for mDNS reflection
+    /// (`mdns_interfaces=eth0,wlan0`, default empty).
+    pub mdns_interfaces: Vec<String>,
+    /// Per-peer mDNS control message rate limit in messages/sec
+    /// (`mdns_rate_limit=<u32>`, default `20`, must be `>= 1`).
+    pub mdns_rate_limit: u32,
     /// Tunnel mode selected from `device_kind=tun|tap` (`tun` by default).
     pub device_kind: TunnelMode,
     /// Configured rendezvous+relay server, if any (`rendezvous=<IP:port>` or
@@ -531,6 +545,10 @@ impl std::fmt::Debug for Config {
             .field("dns_enabled", &self.dns_enabled)
             .field("dns_listen", &self.dns_listen)
             .field("dns_mode", &self.dns_mode)
+            .field("mdns_enabled", &self.mdns_enabled)
+            .field("mdns_services", &self.mdns_services)
+            .field("mdns_interfaces", &self.mdns_interfaces)
+            .field("mdns_rate_limit", &self.mdns_rate_limit)
             .finish_non_exhaustive()
     }
 }
@@ -1390,6 +1408,10 @@ impl Config {
         let mut dns_allow_cidrs: Vec<IpCidr> = Vec::new();
         let mut dns_mode = DnsMode::None;
         let mut split_dns: Vec<yip_dns::split::SplitDnsRule> = Vec::new();
+        let mut mdns_enabled = false;
+        let mut mdns_services: Vec<String> = Vec::new();
+        let mut mdns_interfaces: Vec<String> = Vec::new();
+        let mut mdns_rate_limit: u32 = DEFAULT_MDNS_RATE_LIMIT;
         let mut device_kind = TunnelMode::default();
         let mut rendezvous: Option<Rendezvous> = None;
         let mut rendezvous_secondary: Option<Rendezvous> = None;
@@ -1621,6 +1643,61 @@ impl Config {
                 }
                 "split_dns" => {
                     parse_split_dns_rules(val, &mut split_dns)?;
+                }
+                "mdns" => {
+                    mdns_enabled = parse_bool_key("mdns", val)?;
+                }
+                "mdns_services" => {
+                    let inner = val
+                        .strip_prefix('[')
+                        .and_then(|s| s.strip_suffix(']'))
+                        .unwrap_or(val);
+                    for item in inner.split(',') {
+                        let clean = item.trim().trim_matches(&['"', '\''][..]).trim();
+                        if clean.is_empty() {
+                            continue;
+                        }
+                        let canonical =
+                            yip_dns::mdns::validate_service_type(clean).map_err(|e| {
+                                io::Error::new(
+                                    io::ErrorKind::InvalidData,
+                                    format!("invalid mdns_services entry {clean:?}: {e}"),
+                                )
+                            })?;
+                        if !mdns_services.contains(&canonical) {
+                            mdns_services.push(canonical);
+                        }
+                    }
+                }
+                "mdns_interfaces" => {
+                    let inner = val
+                        .strip_prefix('[')
+                        .and_then(|s| s.strip_suffix(']'))
+                        .unwrap_or(val);
+                    for item in inner.split(',') {
+                        let clean = item.trim().trim_matches(&['"', '\''][..]).trim();
+                        if clean.is_empty() {
+                            continue;
+                        }
+                        if !mdns_interfaces.iter().any(|existing| existing == clean) {
+                            mdns_interfaces.push(clean.to_owned());
+                        }
+                    }
+                }
+                "mdns_rate_limit" => {
+                    let rate = val.parse::<u32>().map_err(|e| {
+                        io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            format!("invalid mdns_rate_limit {val:?}: {e}"),
+                        )
+                    })?;
+                    if rate == 0 {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            "invalid mdns_rate_limit: must be >= 1",
+                        ));
+                    }
+                    mdns_rate_limit = rate;
                 }
                 "device_kind" => device_kind = TunnelMode::parse_device_kind(val)?,
                 "rendezvous" => {
@@ -2421,6 +2498,10 @@ impl Config {
             dns_allow_cidrs,
             dns_mode,
             split_dns,
+            mdns_enabled,
+            mdns_services,
+            mdns_interfaces,
+            mdns_rate_limit,
             device_kind,
             rendezvous,
             rendezvous_secondary,
@@ -5422,5 +5503,46 @@ local_public=0000000000000000000000000000000000000000000000000000000000000002
         assert!(
             parse_min_config_err("split_dns = corp.example:10.0.0.53:0\n").contains("split_dns")
         );
+    }
+
+    #[test]
+    fn mdns_config_defaults_and_parsing() {
+        let def = parse_min_config("");
+        assert!(!def.mdns_enabled);
+        assert!(def.mdns_services.is_empty());
+        assert!(def.mdns_interfaces.is_empty());
+        assert_eq!(def.mdns_rate_limit, DEFAULT_MDNS_RATE_LIMIT);
+
+        let full = parse_min_config(
+            "mdns = on\n\
+             mdns_services = _SSH._TCP.local, _http._tcp, _ssh._tcp\n\
+             mdns_services = _ipp._tcp\n\
+             mdns_interfaces = eth0, wlan0, eth0\n\
+             mdns_rate_limit = 50\n",
+        );
+        assert!(full.mdns_enabled);
+        assert_eq!(
+            full.mdns_services,
+            vec!["_ssh._tcp", "_http._tcp", "_ipp._tcp"]
+        );
+        assert_eq!(full.mdns_interfaces, vec!["eth0", "wlan0"]);
+        assert_eq!(full.mdns_rate_limit, 50);
+
+        let dbg = format!("{full:?}");
+        assert!(dbg.contains("mdns_enabled: true"));
+        assert!(dbg.contains("mdns_rate_limit: 50"));
+    }
+
+    #[test]
+    fn mdns_config_rejects_invalid_values() {
+        assert!(parse_min_config_err("mdns = maybe\n").contains("mdns"));
+        assert!(parse_min_config_err("mdns_services = ssh._tcp\n").contains("mdns_services"));
+        assert!(parse_min_config_err("mdns_services = _ssh._sctp\n").contains("mdns_services"));
+        assert!(
+            parse_min_config_err("mdns_services = _bad._tcp._extra\n").contains("mdns_services")
+        );
+        assert!(parse_min_config_err("mdns_rate_limit = 0\n").contains("mdns_rate_limit"));
+        assert!(parse_min_config_err("mdns_rate_limit = -5\n").contains("mdns_rate_limit"));
+        assert!(parse_min_config_err("mdns_rate_limit = fast\n").contains("mdns_rate_limit"));
     }
 }
