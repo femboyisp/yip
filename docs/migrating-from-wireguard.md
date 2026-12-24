@@ -8,11 +8,11 @@ This guide provides a practical, step-by-step walkthrough for migrating existing
 
 While WireGuard revolutionized VPN technology with its Noise IK handshake and minimal codebase, modern network reality imposes severe constraints on traditional tunnels:
 
-1. **In-Flight Loss Immunity**: WireGuard treats all packet drops as congestion signals, throttling TCP goodput by 98%+ under minor 1%–5% loss. `yip` computes Cauchy Reed-Solomon forward error correction in-flight, sustaining line-rate multi-gigabit throughput (>1.88 Gbps at 5% loss on 2G links).
+1. **In-Flight Loss Immunity**: WireGuard treats all packet drops as congestion signals, throttling TCP goodput by 98%+ under minor 1%–5% loss. `yip` computes Cauchy Reed-Solomon forward error correction in-flight. On an AWS `us-east-1` ↔ `us-west-2` path at 5% injected loss, TCP goodput was 68.65 Mbit/s for yip against 0.8 Mbit/s for WireGuard (median of 24 runs). On a clean path yip is slower: 214.9 against 401.15 Mbit/s single-stream.
 2. **Post-Quantum Forward Secrecy**: WireGuard's static Curve25519 keys are vulnerable to store-now-decrypt-later adversaries. `yip` implements NIST FIPS 203 ML-KEM-768/1024/512 hybrid handshakes out of the box.
 3. **Censorship & DPI Resistance**: WireGuard headers and fixed handshakes are trivially fingerprinted and filtered by state firewalls. `yip` provides 4 anti-DPI armor modes, including authentic Chrome TLS 1.3 mimicry (`yip-utls`).
-4. **Built-in NAT Traversal**: WireGuard requires static public IPs or manual port forwarding. `yip` features native STUN hole punching and blind relays.
-5. **No Kernel Module Requirement**: `yip` runs in userspace with standard Linux sockets (`epoll` + GSO/GRO) reaching **21.56 Gbps**, eliminating the need for out-of-tree kernel modules or root eBPF loaders.
+4. **Built-in NAT Traversal**: WireGuard requires static public IPs or manual port forwarding. `yip` learns its public address from peers' handshake reports (#527; there is no STUN client) and falls back to blind relays.
+5. **No Kernel Module Requirement**: `yip` runs in userspace with standard Linux sockets (`epoll` + GSO/GRO), with no out-of-tree kernel module or eBPF loader.
 
 ---
 
@@ -31,9 +31,9 @@ The following table maps standard WireGuard configuration directives directly to
 | `[Peer]` | `[peer]` | Peer definition block |
 | `PublicKey = <32-byte-base64>` | `public_key = <64-character-hex>` | Remote peer public identity (in hex) |
 | `Endpoint = 198.51.100.2:51820` | `endpoint = 198.51.100.2:443` | Remote peer UDP endpoint |
-| `AllowedIPs = 0.0.0.0/0, ::/0` | `control_allow_exit = true` (controller-managed nodes only) | No static equivalent: the exit gateway (#298) is not available yet. A node enrolled with `yip-ctrl` can opt in to accepting a default route from the controller with `control_allow_exit` (off by default) |
+| `AllowedIPs = 0.0.0.0/0, ::/0` | *Not supported yet* | A full tunnel is not installed: that traffic leaves by the host's own route ([details](02-configuration.md#full-tunnels-are-not-supported-yet)) |
 | `AllowedIPs = 10.0.0.2/32` | `allowed_ips = 10.0.0.2/32` (or cert `node_ipv4`) | Per-peer IPv4 routing + strict ingress RPF |
-| `AllowedIPs = 192.168.1.0/24` | `allowed_ips = 192.168.1.0/24` in `[peer]` | There is no `route_mode` key: `yipd` refuses it, like any unknown key |
+| `AllowedIPs = 192.168.1.0/24` | `allowed_ips = 192.168.1.0/24` in `[peer]` | Subnet routing. There is no `route_mode` key: `yipd` refuses it, like any unknown key |
 | `PersistentKeepalive = 25` | Handled automatically | `yip` sends adaptive heartbeats dynamically |
 | *(None / Classical only)* | `kem = mlkem768` | NIST FIPS 203 hybrid post-quantum KEM (`mlkem768`, `mlkem1024`, `mlkem512`) |
 
@@ -99,9 +99,11 @@ endpoint      = 203.0.113.2:443
 
 ---
 
-### Example 2: Client to Internet Gateway (Exit Node): not available yet
+### Example 2: Client to Internet Gateway (Exit Node): not supported
 
-`route_mode` is not a `yipd` config key, and `yipd` refuses unknown keys, so a config with `route_mode = "ExitNode"` does not start (`unknown config key 'route_mode'`). The exit gateway side (#298) is not available yet, so a static config has no equivalent of a WireGuard `AllowedIPs = 0.0.0.0/0, ::/0` client. On the client side, a node enrolled with `yip-ctrl` accepts an exit (default) route from the controller only if it opts in with `control_allow_exit = true` (`--allow-exit`; off by default). See `control_allow_exit` in [02-configuration.md](02-configuration.md).
+**Not supported in v0.3.0.** `AllowedIPs = 0.0.0.0/0, ::/0` with `wg-quick` sends all of the client's traffic through the gateway. yipd does not do that yet (#573): it withholds these routes and warns. If you write `allowed_ips = 0.0.0.0/0, ::/0`, the tunnel to the peer comes up, but the default routes are not installed: **internet traffic keeps leaving by the client's own route, outside the tunnel**, and `yipctl status` says so. The same goes for two `/1` halves and for lists like "everything except one host". `route_mode` is not a `yipd` config key, and `yipd` refuses unknown keys, so a config with `route_mode = "ExitNode"` does not start (`unknown config key 'route_mode'`).
+
+Keep WireGuard for this use until yip supports it. If an older yip version did this for you, see [what may stop working when you upgrade](02-configuration.md#full-tunnels-are-not-supported-yet).
 
 ---
 
@@ -130,7 +132,7 @@ After starting `yipd`:
    Verify that the peer session state is `Established`, noting the negotiated RTT and active driver engine (`epoll` or `io_uring`).
 
 2. **Verify Loss Resilience**:
-   Test line-rate transfer using `iperf3`:
+   Test throughput using `iperf3`:
    ```bash
    # Server (Host B)
    iperf3 -s
@@ -144,4 +146,4 @@ After starting `yipd`:
    ```bash
    sudo tc qdisc add dev eth0 root netem loss 5%
    ```
-   Re-run `iperf3`. While WireGuard drops to single-digit megabits, `yip` sustains near line-rate throughput without connection stalling.
+   Re-run `iperf3`. WireGuard drops to a few Mbit/s or less; `yip` keeps far more throughput than WireGuard under loss, though less than on a clean link (EC2 medians at 5% loss: 68.65 against 0.8 Mbit/s).

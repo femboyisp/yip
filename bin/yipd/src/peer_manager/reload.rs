@@ -2,7 +2,7 @@
 //!
 //! A reload (`SIGHUP`, or `yipctl reload`) re-reads the file and applies
 //! what can change while running: peers, allowed IPs, FEC, DAITA, `kem`,
-//! `learn_address`. Everything else is bound at start. [`not_applied`]
+//! `learn_address`, the mesh names and the DNS stub's rules. Everything else is bound at start. [`not_applied`]
 //! names each such key the new file changes, so the reload reports it as
 //! `restart required` instead of taking it in silence. It destructures
 //! [`Config`] and [`PeerConfig`] without `..`: a new field does not
@@ -103,6 +103,16 @@ pub(super) fn not_applied(running: &Config, new: &Config) -> Vec<&'static str> {
         peer_allowed_ips: _,
         peer_allowed_ips_v6: _,
         fec,
+        network_name: _,
+        dns_suffix: _,
+        dns_mode: _,
+        split_dns: _,
+        dns_allow_cidrs: _,
+        // A set name applies; a removed one leaves the running name.
+        device_name,
+        // Compared by `reload_config` with the DNS stub as it runs.
+        dns_enabled: _,
+        dns_listen: _,
         // Not a key: the command line's `--cert`, the file's own path, and
         // the overrides, which `reload_config` applies again.
         cert_override: _,
@@ -119,9 +129,10 @@ pub(super) fn not_applied(running: &Config, new: &Config) -> Vec<&'static str> {
         listen_port_auto,
         advertise,
         device_kind,
-        device_name,
-        network_name,
-        dns_suffix,
+        mdns_enabled,
+        mdns_services,
+        mdns_interfaces,
+        mdns_rate_limit,
         rendezvous,
         rendezvous_secondary,
         ca_public,
@@ -264,9 +275,17 @@ pub(super) fn not_applied(running: &Config, new: &Config) -> Vec<&'static str> {
         "advertise_routes",
     );
     flag(*device_kind != r.device_kind, "device_kind");
-    flag(*device_name != r.device_name, "device_name");
-    flag(*network_name != r.network_name, "network_name");
-    flag(*dns_suffix != r.dns_suffix, "dns_suffix");
+    flag(
+        device_name.is_none() && r.device_name.is_some(),
+        "device_name",
+    );
+    flag(
+        *mdns_enabled != r.mdns_enabled
+            || *mdns_services != r.mdns_services
+            || *mdns_interfaces != r.mdns_interfaces
+            || *mdns_rate_limit != r.mdns_rate_limit,
+        "mdns",
+    );
     flag(
         *threshold_ca_server != r.threshold_ca_server,
         "threshold_ca_server",
@@ -307,5 +326,8 @@ pub(super) fn carry_applied(running: &mut Config, new: &Config) {
     running.peers = peers;
     if new.fec.is_some() {
         running.fec = new.fec;
+    }
+    if new.device_name.is_some() {
+        running.device_name.clone_from(&new.device_name);
     }
 }

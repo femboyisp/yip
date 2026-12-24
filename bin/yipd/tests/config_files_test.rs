@@ -87,22 +87,40 @@ fn config_lines(origin: &str, first_line: usize, text: &[&str], commented: bool)
 fn script_configs(path: &Path) -> Vec<Line> {
     let text = std::fs::read_to_string(path).unwrap();
     let lines: Vec<&str> = text.lines().collect();
+    let origin = path.strip_prefix(repo_root()).unwrap_or(path);
     let mut out = Vec::new();
+    heredoc_configs(&origin.display().to_string(), &lines, 1, &mut out);
+    out
+}
+
+/// The heredoc a shell line starts (`<<EOF`, `<<-'EOF'`, ...): its
+/// terminator. A here-string (`<<<`) starts none.
+fn heredoc_term(line: &str) -> Option<String> {
+    if line.trim_start().starts_with('#') {
+        return None;
+    }
+    let (_, rest) = line.split_once("<<")?;
+    if rest.starts_with('<') {
+        return None;
+    }
+    let term = rest
+        .trim_start_matches('-')
+        .trim_start()
+        .trim_start_matches(['\'', '"'])
+        .chars()
+        .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
+        .collect::<String>();
+    term.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_')
+        .then_some(term)
+}
+
+/// The yipd configs among the heredocs in `lines` (line `first` of
+/// `origin` is `lines[0]`). A heredoc that holds heredocs itself (a whole
+/// script fed to `bash -s`) is searched in turn rather than read as one.
+fn heredoc_configs(origin: &str, lines: &[&str], first: usize, out: &mut Vec<Line>) {
     let mut i = 0;
     while i < lines.len() {
-        let line = lines[i];
-        let term = (!line.trim_start().starts_with('#'))
-            .then(|| line.split_once("<<"))
-            .flatten()
-            .map(|(_, rest)| {
-                rest.trim_start_matches('-')
-                    .trim_start()
-                    .trim_start_matches(['\'', '"'])
-                    .chars()
-                    .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
-                    .collect::<String>()
-            })
-            .filter(|t| t.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_'));
+        let term = heredoc_term(lines[i]);
         i += 1;
         let Some(term) = term else { continue };
         let start = i;
@@ -110,27 +128,33 @@ fn script_configs(path: &Path) -> Vec<Line> {
             i += 1;
         }
         let body = &lines[start..i];
+        if body.iter().any(|l| heredoc_term(l).is_some()) {
+            heredoc_configs(origin, body, first + start, out);
+            continue;
+        }
         let is_config = body.iter().any(|l| {
             key_value(l)
                 .is_some_and(|(k, _)| matches!(k, "local_private" | "peer_public" | "device"))
         });
         if is_config {
-            let origin = path.strip_prefix(repo_root()).unwrap_or(path);
-            out.extend(config_lines(
-                &origin.display().to_string(),
-                start + 1,
-                body,
-                false,
-            ));
+            out.extend(config_lines(origin, first + start, body, false));
         }
     }
-    out
 }
 
 /// The error for `line` read on its own, if it is the unknown-key or
 /// unsupported-key error.
 fn key_refused(line: &Line) -> Option<String> {
-    let text = format!("{BASE}[{}]\n{}={}\n", line.section, line.key, line.value);
+    // The mDNS reflector's own keys are read only beside `mdns=on`.
+    let mdns = if line.key.starts_with("mdns_") {
+        "mdns=on\n"
+    } else {
+        ""
+    };
+    let text = format!(
+        "{BASE}{mdns}[{}]\n{}={}\n",
+        line.section, line.key, line.value
+    );
     match Config::parse(&text) {
         Err(e) => {
             let e = e.to_string();
@@ -257,18 +281,17 @@ fn markdown_configs(path: &Path) -> Vec<Line> {
         }
         let body = &lines[start..i.min(lines.len())];
         i += 1;
-        let is_config = matches!(tag.as_str(), "ini" | "toml" | "conf")
-            || body.iter().any(|l| {
-                key_value(l)
-                    .is_some_and(|(k, _)| matches!(k, "local_private" | "peer_public" | "device"))
-            });
-        if is_config {
-            out.extend(config_lines(
-                &origin.display().to_string(),
-                start + 1,
-                body,
-                false,
-            ));
+        let yipd_lines = body.iter().any(|l| {
+            key_value(l)
+                .is_some_and(|(k, _)| matches!(k, "local_private" | "peer_public" | "device"))
+        });
+        let lines = config_lines(&origin.display().to_string(), start + 1, body, false);
+        // A package repository file (`baseurl=`, for dnf) is not a yipd
+        // config.
+        let tagged = matches!(tag.as_str(), "ini" | "toml" | "conf")
+            && !lines.iter().any(|l| l.key == "baseurl");
+        if yipd_lines || tagged {
+            out.extend(lines);
         }
     }
     out
@@ -338,6 +361,28 @@ fn the_scan_catches_a_dead_key() {
         .filter_map(|l| key_refused(l).map(|_| l.key.as_str()))
         .collect();
     assert_eq!(refused, ["persistent_keepalive"]);
+
+    // A dnf repository file is skipped; a config inside a script fed to
+    // `bash -s` through a heredoc is found, the script itself is not.
+    let dir = std::env::temp_dir().join(format!("yipd-config-nest-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let md = dir.join("r.md");
+    std::fs::write(&md, "```ini\n[yip]\nname=yip\nbaseurl=https://x\n```\n").unwrap();
+    assert!(markdown_configs(&md).is_empty());
+    let script = dir.join("n.sh");
+    std::fs::write(
+        &script,
+        "bash -s <<'OUTER'\nst=\"$(true)\"\ndevice=yip0\ncat > a.conf <<EOF\n\
+         local_private=$K\ndevice=yip0\nlog_level=info\nEOF\nout=1 <<<\"$st\"\nOUTER\n",
+    )
+    .unwrap();
+    let lines = script_configs(&script);
+    let _ = std::fs::remove_dir_all(&dir);
+    let refused: Vec<_> = lines
+        .iter()
+        .filter_map(|l| key_refused(l).map(|_| l.origin.as_str()))
+        .collect();
+    assert_eq!(refused, [format!("{}:7", script.display())]);
 
     let example = [
         "# obf_psk=<64hex>",

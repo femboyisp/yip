@@ -83,6 +83,10 @@ fn write_daemon_usage(out: &mut dyn std::io::Write) -> std::io::Result<()> {
         out,
         "      --xdp-mode <MODE>   XDP driver mode: auto, generic, native, offload"
     )?;
+    writeln!(
+        out,
+        "      --accept-dns        Configure host OS DNS automatically (sets dns_mode=auto)"
+    )?;
     writeln!(out)?;
     writeln!(
         out,
@@ -130,7 +134,7 @@ fn write_daemon_usage(out: &mut dyn std::io::Write) -> std::io::Result<()> {
     )?;
     writeln!(
         out,
-        "      --allow-exit        Accept default routes (exit nodes) from the controller"
+        "      --allow-exit        Accept default routes from the controller (not installed yet, #573)"
     )?;
     writeln!(
         out,
@@ -306,7 +310,7 @@ fn write_cli_usage(subcmd: &str, out: &mut dyn std::io::Write) -> std::io::Resul
             )?;
             writeln!(
                 out,
-                "  -m, --route-mode <MODE>   Routing mode (MeshOnly, ExitNode, SplitTunnel)"
+                "  -m, --route-mode <MODE>   Label in the ticket (MeshOnly, ExitNode, SplitTunnel);\n                            it changes no routes: a full tunnel is not supported yet"
             )?;
             writeln!(
                 out,
@@ -585,6 +589,54 @@ fn write_cli_usage(subcmd: &str, out: &mut dyn std::io::Write) -> std::io::Resul
             writeln!(out, "      --json              Output raw JSON")?;
             writeln!(out, "  -h, --help              Print help")?;
         }
+        "dns" => {
+            writeln!(out, "Usage: yipctl dns <status|lookup <NAME>> [OPTIONS]")?;
+            writeln!(out)?;
+            writeln!(
+                out,
+                "Inspect DNS stub resolver status or query the local NameTable."
+            )?;
+            writeln!(out)?;
+            writeln!(out, "Subcommands:")?;
+            writeln!(
+                out,
+                "  status                  Show active OS DNS backend, bind address, and split-DNS rules"
+            )?;
+            writeln!(
+                out,
+                "  lookup <NAME>           Look up a device label or FQDN in the daemon NameTable"
+            )?;
+            writeln!(out)?;
+            writeln!(out, "Options:")?;
+            writeln!(
+                out,
+                "  -c, --control <SOCKET>  Path to yipd UNIX control socket"
+            )?;
+            writeln!(out, "      --json              Output raw JSON")?;
+            writeln!(out, "  -h, --help              Print help")?;
+        }
+        "mdns" => {
+            writeln!(out, "Usage: yipctl mdns <status> [OPTIONS]")?;
+            writeln!(out)?;
+            writeln!(
+                out,
+                "Inspect opt-in mDNS / DNS-SD mesh reflector status and reflected services."
+            )?;
+            writeln!(out)?;
+            writeln!(out, "Subcommands:")?;
+            writeln!(
+                out,
+                "  status                  Show mDNS allowlist, bound LAN interfaces, and reflected services"
+            )?;
+            writeln!(out)?;
+            writeln!(out, "Options:")?;
+            writeln!(
+                out,
+                "  -c, --control <SOCKET>  Path to yipd UNIX control socket"
+            )?;
+            writeln!(out, "      --json              Output raw JSON")?;
+            writeln!(out, "  -h, --help              Print help")?;
+        }
         _ => {
             writeln!(out, "Usage: yipctl <COMMAND> [OPTIONS]")?;
             writeln!(out)?;
@@ -592,6 +644,14 @@ fn write_cli_usage(subcmd: &str, out: &mut dyn std::io::Write) -> std::io::Resul
             writeln!(out, "  status    Display daemon status and summary")?;
             writeln!(out, "  peers     List connected peers and statistics")?;
             writeln!(out, "  rename    Rename this node's local device DNS label")?;
+            writeln!(
+                out,
+                "  dns       Inspect DNS stub resolver status or query the NameTable"
+            )?;
+            writeln!(
+                out,
+                "  mdns      Inspect mDNS / DNS-SD reflector status and reflected services"
+            )?;
             writeln!(
                 out,
                 "  config    Inspect active running daemon configuration"
@@ -1438,6 +1498,46 @@ fn client_subcommand(
             })?;
             control::rename(&mut ask, label, json, out)
         }
+        "dns" => {
+            let action = positional.first().map(|s| s.as_str()).unwrap_or("status");
+            match action {
+                "status" => control::dns_status(&mut ask, json, out),
+                "lookup" => {
+                    let name = positional.get(1).ok_or_else(|| {
+                        std::io::Error::new(
+                            std::io::ErrorKind::InvalidInput,
+                            "usage: yipctl dns lookup <name> [--control <socket>] [--json]",
+                        )
+                    })?;
+                    control::dns_lookup(&mut ask, name, json, out)
+                }
+                other => {
+                    writeln!(err, "Unknown dns action: {other}")?;
+                    Err(std::io::Error::new(
+                        std::io::ErrorKind::InvalidInput,
+                        format!("unknown dns action: {other} (valid: status, lookup)"),
+                    ))
+                }
+            }
+        }
+        "mdns" => {
+            let action = positional.first().map(|s| s.as_str()).ok_or_else(|| {
+                std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "usage: yipctl mdns status [--control <socket>] [--json]",
+                )
+            })?;
+            match action {
+                "status" => control::mdns_status(&mut ask, json, out),
+                other => {
+                    writeln!(err, "Unknown mdns action: {other}")?;
+                    Err(std::io::Error::new(
+                        std::io::ErrorKind::InvalidInput,
+                        format!("unknown mdns action: {other} (valid: status)"),
+                    ))
+                }
+            }
+        }
         "config" => control::show_config(&mut ask, json, out),
         _ => Err(std::io::Error::new(
             std::io::ErrorKind::InvalidInput,
@@ -1532,6 +1632,7 @@ pub(crate) struct DaemonOverrides {
     pub xdp: Option<bool>,
     pub xdp_ifname: Option<String>,
     pub xdp_mode: Option<String>,
+    pub accept_dns: bool,
 }
 
 pub(crate) fn parse_daemon_flags(
@@ -1696,6 +1797,8 @@ pub(crate) fn parse_daemon_flags(
             overrides.xdp = Some(true);
         } else if arg == "--no-xdp" {
             overrides.xdp = Some(false);
+        } else if arg == "--accept-dns" {
+            overrides.accept_dns = true;
         } else if arg == "--xdp-ifname" {
             let ifname = args.next().ok_or_else(|| {
                 std::io::Error::new(
@@ -1849,6 +1952,8 @@ fn run() -> std::io::Result<()> {
             Some("xdp") => return run_client_subcommand("xdp", args),
             Some("reload") => return run_client_subcommand("reload", args),
             Some("rename") => return run_client_subcommand("rename", args),
+            Some("dns") => return run_client_subcommand("dns", args),
+            Some("mdns") => return run_client_subcommand("mdns", args),
             Some("config") => return run_client_subcommand("config", args),
             Some("genkey") | Some("--genkey") => return genkey(&mut out),
             Some(name @ ("addr" | "--addr")) => return print_addr(name, args.next(), &mut out),
@@ -1885,6 +1990,8 @@ fn run() -> std::io::Result<()> {
         Some("xdp") => run_client_subcommand("xdp", args),
         Some("reload") => run_client_subcommand("reload", args),
         Some("rename") => run_client_subcommand("rename", args),
+        Some("dns") => run_client_subcommand("dns", args),
+        Some("mdns") => run_client_subcommand("mdns", args),
         Some("config") => run_client_subcommand("config", args),
         Some("--version") | Some("-V") => print_version(&mut out),
         Some("--help") | Some("-h") => write_daemon_usage(&mut out),
@@ -1942,6 +2049,9 @@ fn run() -> std::io::Result<()> {
                 xdp_mode: overrides.xdp_mode,
             }
             .apply_to(&mut config);
+            if overrides.accept_dns {
+                config.dns_mode = config::DnsMode::Auto;
+            }
             yipd::ctrl_state::prepare(
                 &mut config,
                 None,
@@ -2945,6 +3055,14 @@ mod tests {
         let overrides_reset = parse_daemon_flags(&mut args_reset.into_iter()).unwrap();
         assert_eq!(overrides_reset.driver.as_deref(), Some("epoll"));
         assert_eq!(overrides_reset.xdp, Some(false));
+        assert!(!overrides_reset.accept_dns);
+    }
+
+    #[test]
+    fn test_parse_daemon_flags_accept_dns() {
+        let args = vec!["--accept-dns".to_string()];
+        let overrides = parse_daemon_flags(&mut args.into_iter()).unwrap();
+        assert!(overrides.accept_dns);
     }
 
     #[test]
@@ -3021,6 +3139,8 @@ mod tests {
             ("xdp", "Usage: yipctl xdp <status|set> [OPTIONS]"),
             ("reload", "Usage: yipctl reload [CONFIG_FILE] [OPTIONS]"),
             ("rename", "Usage: yipctl rename <LABEL> [OPTIONS]"),
+            ("dns", "Usage: yipctl dns <status|lookup <NAME>> [OPTIONS]"),
+            ("mdns", "Usage: yipctl mdns <status> [OPTIONS]"),
             ("config", "Usage: yipctl config [get] [OPTIONS]"),
             ("cert", "Usage: yipctl <COMMAND> [OPTIONS]"),
             ("", "Usage: yipctl <COMMAND> [OPTIONS]"),
@@ -3031,7 +3151,7 @@ mod tests {
         }
         let mut full = Vec::new();
         write_cli_usage("", &mut full).unwrap();
-        assert_eq!(String::from_utf8(full).unwrap().lines().count(), 28);
+        assert_eq!(String::from_utf8(full).unwrap().lines().count(), 30);
         let mut out = Vec::new();
         write_daemon_usage(&mut out).unwrap();
         let text = String::from_utf8(out).unwrap();
@@ -4866,4 +4986,219 @@ mod tests {
         1/3 peers established  |  Reed-Solomon FEC: \x1b[1;32m6 packets repaired\x1b[0m\n";
 
     const TOP_ODD: &str = "\x1b[?25l\x1b[2J\x1b[HWaiting for daemon telemetry...\n";
+
+    #[test]
+    fn client_subcommand_dns_dispatch_and_validation() {
+        let mut pause = |_| false;
+
+        // 1. `dns status` sends ControlCmd::DnsStatus and renders human output.
+        let mut seen_cmds = Vec::new();
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        let mut query = |_sock: &std::path::Path, cmd: control::ControlCmd| {
+            seen_cmds.push(cmd);
+            Ok(control::ControlResponse::DnsStatus {
+                ok: true,
+                enabled: true,
+                listen_addr: Some("[fd12::1]:53".into()),
+                os_backend: "resolv-conf".into(),
+                mesh_domain: "yip.internal".into(),
+                fallback_upstreams: vec!["1.1.1.1:53".into()],
+                split_rules: vec![control::SplitDnsRuleInfo {
+                    domain: "corp.example".into(),
+                    upstreams: vec!["10.0.0.53:53".into()],
+                    origin: "local".into(),
+                }],
+            })
+        };
+        client_subcommand(
+            "dns",
+            ["status".to_owned()].into_iter(),
+            &mut query,
+            &mut out,
+            &mut err,
+            &mut pause,
+        )
+        .unwrap();
+        assert_eq!(seen_cmds, vec![control::ControlCmd::DnsStatus]);
+        let text = String::from_utf8(out).unwrap();
+        assert!(text.contains("resolv-conf"), "{text}");
+        assert!(text.contains("corp.example"), "{text}");
+        assert!(text.contains("local"), "{text}");
+
+        // 2. `dns lookup alpha --json` sends ControlCmd::DnsLookup and outputs JSON.
+        let mut seen_cmds = Vec::new();
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        let mut query = |_sock: &std::path::Path, cmd: control::ControlCmd| {
+            seen_cmds.push(cmd);
+            Ok(control::ControlResponse::DnsLookup {
+                ok: true,
+                query: "alpha".into(),
+                found: true,
+                canonical_name: Some("alpha".into()),
+                fqdn: Some("alpha.yip.internal".into()),
+                ipv6: Some("fd12::1".into()),
+                ipv4: Some("10.99.0.1".into()),
+                source: Some("ca_pinned".into()),
+            })
+        };
+        client_subcommand(
+            "dns",
+            ["lookup".to_owned(), "alpha".to_owned(), "--json".to_owned()].into_iter(),
+            &mut query,
+            &mut out,
+            &mut err,
+            &mut pause,
+        )
+        .unwrap();
+        assert_eq!(
+            seen_cmds,
+            vec![control::ControlCmd::DnsLookup {
+                name: "alpha".into()
+            }]
+        );
+        let json_out = String::from_utf8(out).unwrap();
+        assert!(
+            json_out.contains("\"fqdn\": \"alpha.yip.internal\""),
+            "{json_out}"
+        );
+
+        // 3. `dns lookup` without `<name>` returns InvalidInput without querying.
+        let mut queried = false;
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        let mut query = |_sock: &std::path::Path, _cmd: control::ControlCmd| {
+            queried = true;
+            Ok(control::ControlResponse::Ack {
+                ok: true,
+                message: String::new(),
+            })
+        };
+        let res = client_subcommand(
+            "dns",
+            ["lookup".to_owned()].into_iter(),
+            &mut query,
+            &mut out,
+            &mut err,
+            &mut pause,
+        );
+        assert!(res.is_err());
+        assert_eq!(res.unwrap_err().kind(), std::io::ErrorKind::InvalidInput);
+        assert!(!queried);
+    }
+
+    #[test]
+    fn client_subcommand_mdns_dispatch_and_validation() {
+        let mut pause = |_| false;
+
+        // 1. `mdns status` sends ControlCmd::MdnsStatus and renders human output.
+        let mut seen_cmds = Vec::new();
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        let mut query = |_sock: &std::path::Path, cmd: control::ControlCmd| {
+            seen_cmds.push(cmd);
+            Ok(control::ControlResponse::MdnsStatus {
+                ok: true,
+                enabled: true,
+                services: vec!["_ssh._tcp".into()],
+                interfaces: vec!["eth0".into()],
+                reflected_services: vec![control::MdnsServiceInfo {
+                    service_type: "_ssh._tcp".into(),
+                    instance: "host-b._ssh._tcp.local".into(),
+                    host: "desktop-2.local".into(),
+                    port: 22,
+                    peer_node_id: "bb".repeat(16),
+                }],
+            })
+        };
+        client_subcommand(
+            "mdns",
+            ["status".to_owned()].into_iter(),
+            &mut query,
+            &mut out,
+            &mut err,
+            &mut pause,
+        )
+        .unwrap();
+        assert_eq!(seen_cmds, vec![control::ControlCmd::MdnsStatus]);
+        let text = String::from_utf8(out).unwrap();
+        assert!(text.contains("mDNS Status:"), "{text}");
+        assert!(text.contains("_ssh._tcp"), "{text}");
+        assert!(text.contains("eth0"), "{text}");
+        assert!(text.contains("desktop-2.local:22"), "{text}");
+
+        // 2. `mdns status --json` outputs JSON.
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        let mut query = |_sock: &std::path::Path, _cmd: control::ControlCmd| {
+            Ok(control::ControlResponse::MdnsStatus {
+                ok: true,
+                enabled: true,
+                services: vec!["_ssh._tcp".into()],
+                interfaces: vec!["eth0".into()],
+                reflected_services: Vec::new(),
+            })
+        };
+        client_subcommand(
+            "mdns",
+            ["status".to_owned(), "--json".to_owned()].into_iter(),
+            &mut query,
+            &mut out,
+            &mut err,
+            &mut pause,
+        )
+        .unwrap();
+        let json_out = String::from_utf8(out).unwrap();
+        assert!(json_out.contains("\"_ssh._tcp\""), "{json_out}");
+
+        // 3. Missing subcommand (`mdns`) returns InvalidInput without querying.
+        let mut queried = false;
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        let mut query = |_sock: &std::path::Path, _cmd: control::ControlCmd| {
+            queried = true;
+            Ok(control::ControlResponse::Ack {
+                ok: true,
+                message: String::new(),
+            })
+        };
+        let res = client_subcommand(
+            "mdns",
+            std::iter::empty(),
+            &mut query,
+            &mut out,
+            &mut err,
+            &mut pause,
+        );
+        assert!(res.is_err());
+        assert_eq!(res.unwrap_err().kind(), std::io::ErrorKind::InvalidInput);
+        assert!(!queried);
+
+        // 4. Unknown subcommand (`mdns bogus`) returns InvalidInput without querying.
+        let mut queried = false;
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        let mut query = |_sock: &std::path::Path, _cmd: control::ControlCmd| {
+            queried = true;
+            Ok(control::ControlResponse::Ack {
+                ok: true,
+                message: String::new(),
+            })
+        };
+        let res = client_subcommand(
+            "mdns",
+            ["bogus".to_owned()].into_iter(),
+            &mut query,
+            &mut out,
+            &mut err,
+            &mut pause,
+        );
+        assert!(res.is_err());
+        assert_eq!(res.unwrap_err().kind(), std::io::ErrorKind::InvalidInput);
+        assert!(!queried);
+        assert!(String::from_utf8(err)
+            .unwrap()
+            .contains("Unknown mdns action: bogus"));
+    }
 }

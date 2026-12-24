@@ -3097,6 +3097,97 @@ fn decoy_burst_emits_multiple_bucket_sized_packets() {
     }
 }
 
+/// Cover traffic and DAITA padding to a peer held DF-clear go with DF
+/// clear, as its data does (#538): a DF bit of their own would tell padding
+/// from data, and a hop narrower than the floor would drop them.
+#[test]
+fn padding_to_a_df_clear_peer_goes_df_clear() {
+    use std::time::{Duration, Instant};
+    const TAG: u64 = 0x5566_7788_99aa_bbcc;
+    // An address of its own: DF-clear holds are process-wide.
+    let peer_ep: SocketAddr = "10.0.0.77:7077".parse().unwrap();
+    let peer = peer_cfg(77, "10.0.0.77:7077");
+    let mut pm = PeerManager::new(
+        [1u8; 32],
+        [2u8; 32],
+        &[peer],
+        TunnelMode::L3Tun,
+        None,
+        None,
+        false,
+    );
+    pm.set_obf_psk(Some([0xAAu8; 32]));
+    pm.set_cover_traffic_ms(Some(COVER_TEST_NOW_MS));
+    pm.peers[0].state = PeerSessionState::Established(Box::new(crate::epoch::EpochSet::new(
+        Box::new(fake_established_dataplane(TAG, peer_ep)),
+        0,
+    )));
+    pm.peers[0].session_obf_key = Some([0xBBu8; 16]);
+    pm.by_tag.insert(TAG, 0);
+    pm.daita_ever = true;
+    pm.peers[0].daita_engine = Some(yip_obf::DaitaEngine::new_test_padding_on_timer(
+        Duration::from_millis(1),
+        Duration::ZERO,
+        Instant::now(),
+    ));
+    std::thread::sleep(Duration::from_millis(5));
+    yip_io::local_mtu::hold_df_clear(peer_ep);
+    let out = pm.tick(COVER_TEST_NOW_MS).map(<[_]>::to_vec);
+    // DAITA padding on a send.
+    let mut sent = Vec::new();
+    pm.peers[0].daita_engine = Some(yip_obf::DaitaEngine::new_test_padding_on_tunnel_sent(
+        Duration::ZERO,
+        Instant::now(),
+    ));
+    pm.on_tun_into(&dummy_tun_pkt(), COVER_TEST_NOW_MS + 1, &mut sent);
+    yip_io::local_mtu::release_df_clear(peer_ep);
+    let out = out.expect("cover padding");
+    assert!(!out.is_empty());
+    assert!(out.iter().all(|d| d.df_clear), "tick's padding is DF-clear");
+    assert!(out.iter().all(|d| d.fate == yip_io::poll::PADDING_FATE));
+    assert!(!sent.is_empty());
+    assert!(
+        sent.iter().all(|d| d.df_clear),
+        "data and its DAITA padding are DF-clear"
+    );
+    // Released: DF set again.
+    pm.peers[0].last_cover_ms = 0;
+    pm.peers[0].last_activity_ms = 0;
+    pm.peers[0].next_cover_interval_ms = None;
+    let out = pm
+        .tick(COVER_TEST_NOW_MS + 2)
+        .expect("cover again once idle");
+    assert!(!out.is_empty());
+    assert!(out.iter().all(|d| !d.df_clear));
+    // And DAITA padding, from its timer (a send arms it) and on a send.
+    pm.peers[0].daita_engine = Some(yip_obf::DaitaEngine::new_test_padding_on_timer(
+        Duration::from_millis(1),
+        Duration::ZERO,
+        Instant::now(),
+    ));
+    let mut sent = Vec::new();
+    pm.on_tun_into(&dummy_tun_pkt(), COVER_TEST_NOW_MS + 3, &mut sent);
+    assert!(sent.iter().all(|d| !d.df_clear));
+    std::thread::sleep(Duration::from_millis(5));
+    let out = pm
+        .tick(COVER_TEST_NOW_MS + 4)
+        .expect("DAITA timer padding")
+        .to_vec();
+    assert!(!out.is_empty());
+    assert!(out.iter().all(|d| !d.df_clear), "timer padding is DF-set");
+    let mut sent = Vec::new();
+    pm.peers[0].daita_engine = Some(yip_obf::DaitaEngine::new_test_padding_on_tunnel_sent(
+        Duration::ZERO,
+        Instant::now(),
+    ));
+    pm.on_tun_into(&dummy_tun_pkt(), COVER_TEST_NOW_MS + 5, &mut sent);
+    assert!(sent.len() > 1, "data and its padding");
+    assert!(
+        sent.iter().all(|d| !d.df_clear),
+        "padding on a send is DF-set"
+    );
+}
+
 #[test]
 fn stochastic_cover_cadence_jitters_interval() {
     const TAG: u64 = 0x2233_4455_6677_8899;
@@ -6441,6 +6532,7 @@ fn install_shard_epoch_replicates_cert_routes_v4_to_worker_shard() {
         replay: yip_crypto::SharedReplay::for_peer_shards(4),
         relay: false,
         cert_routes_v4: shard0.route_table_v4.cert_routes_for(&peer_pk),
+        cert_routes_v4_withheld: false,
     };
     worker.install_shard_epoch(&msg, 1_010);
     assert_eq!(
@@ -6622,6 +6714,30 @@ fn reload_flags_a_changed_secondary_relay_as_restart_required() {
         "{}",
         added.summary()
     );
+    // A full tunnel (#573) is in the reply, after what else it says.
+    // The same peer as a [peer] block, which must come last.
+    let single_peer_base = h.base.clone();
+    h.base = h
+        .base
+        .lines()
+        .filter(|l| !l.starts_with("peer_public=") && !l.starts_with("peer_endpoint="))
+        .map(|l| format!("{l}\n"))
+        .collect();
+    let full = h
+        .reload(&format!(
+            "rendezvous_secondary=203.0.113.2:51821\n[peer]\npublic_key={}\n\
+             endpoint=127.0.0.1:51820\nallowed_ips=0.0.0.0/0,192.168.7.0/24\n",
+            "03".repeat(32)
+        ))
+        .unwrap();
+    h.base = single_peer_base;
+    let text = full.summary();
+    assert!(text.contains("restart required"), "{text}");
+    assert!(
+        text.contains("\nwarning: not routed: 0.0.0.0/0: a full tunnel is not supported yet"),
+        "{text}"
+    );
+    assert!(added.warning.is_none());
     assert!(flagged(
         &h.reload("rendezvous_secondary=203.0.113.2:51821\n")
             .unwrap()
@@ -6792,6 +6908,25 @@ fn reload_flags_start_only_keys_as_restart_required() {
     assert!(psk.restart_required.contains(&"obf_psk"), "{psk:?}");
 }
 
+/// The mesh names apply on reload and are not reported; removing
+/// `device_name` keeps the running name, which is reported (#567).
+#[test]
+fn reload_applies_the_names_and_reports_a_removed_device_name() {
+    let mut h = ReloadHarness::new("names", "");
+    let named = h
+        .reload("device_name=laptop\nnetwork_name=office\ndns_suffix=home\n")
+        .unwrap();
+    assert!(named.restart_required.is_empty(), "{named:?}");
+    assert!(named.skipped.is_empty(), "{named:?}");
+    assert!(
+        named.summary().starts_with("configuration reloaded"),
+        "{}",
+        named.summary()
+    );
+    let removed = h.reload("network_name=office\ndns_suffix=home\n").unwrap();
+    assert_eq!(removed.restart_required, ["device_name"], "{removed:?}");
+}
+
 /// Every key a running node cannot apply is reported, security keys
 /// first, and the reply does not claim a full reload (#567 review).
 #[test]
@@ -6821,9 +6956,8 @@ fn reload_reports_every_key_it_cannot_apply() {
         ("crypto_workers=3\n", "crypto_workers"),
         ("pipeline=on\n", "pipeline"),
         ("advertise=198.51.100.9:443\n", "advertise"),
-        ("device_name=laptop\n", "device_name"),
-        ("network_name=office\n", "network_name"),
-        ("dns_suffix=home\n", "dns_suffix"),
+        ("dns=on\n", "dns"),
+        ("dns_listen=127.0.0.1:5354\n", "dns_listen"),
         ("advertise_routes=10.50.0.0/24\n", "advertise_routes"),
         ("device_kind=tap\n", "device_kind"),
     ];
@@ -9379,6 +9513,7 @@ fn name_table_netmap_delta_ignores_unverified_cert_hex_without_membership() {
         remove_peers: Vec::new(),
         keepalive: false,
         relays: None,
+        dns: None,
     };
 
     pm.apply_vetted_netmap_delta(&delta);
@@ -9714,7 +9849,11 @@ fn name_table_ipv4_and_local_fallback_boundaries() {
     // Local IPv4 must apply ONLY to local_node_id, never to remote peers (kills 2246 ==/&&).
     pm.set_local_ipv4(Some((std::net::Ipv4Addr::new(10, 77, 0, 1), 24)));
     // Unpinned cert with no gossip own_device_name uses local_device_name fallback (kills 2251 &&).
-    pm.set_naming_config(Some("local-box".into()), "yip".into(), "internal".into());
+    pm.set_naming_config(
+        Some("local-box".into()),
+        Some("yip".into()),
+        "internal".into(),
+    );
 
     let nt = pm.name_table();
     let local_entry = nt.by_node(&node_id(&local.public)).unwrap();
@@ -9791,13 +9930,401 @@ fn name_table_ipv4_and_local_fallback_boundaries() {
         Some(pinned_membership),
         false,
     );
-    pm_pinned.set_naming_config(Some("other".into()), "yip".into(), "internal".into());
+    pm_pinned.set_naming_config(Some("other".into()), Some("yip".into()), "internal".into());
     let pinned_entry = pm_pinned
         .name_table()
         .by_node(&node_id(&local.public))
         .unwrap()
         .clone();
     assert_eq!(pinned_entry.name, "pinned");
+}
+
+#[test]
+fn reload_flags_dns_enabled_and_dns_listen_changes_as_restart_required() {
+    let local = generate_keypair();
+    let peer1 = generate_keypair();
+    let mut pm = PeerManager::new(
+        local.private,
+        local.public,
+        &[],
+        TunnelMode::L3Tun,
+        None,
+        None,
+        false,
+    );
+
+    let tmp_path = std::env::temp_dir().join(format!(
+        "yip-reload-dns-restart-{}-{}.conf",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+
+    let base = format!(
+        "local_private={}\nlocal_public={}\ndevice=yip0\nlisten=127.0.0.1:{}\n\
+         [peer]\npublic_key={}\nendpoint=198.51.100.1:51820\n",
+        crate::config::hex_encode(&local.private),
+        crate::config::hex_encode(&local.public),
+        pm.listen_port,
+        crate::config::hex_encode(&peer1.public),
+    );
+
+    // Baseline reload: dns=off (default for static peer), dns_listen=None -> no restart flags.
+    std::fs::write(&tmp_path, &base).unwrap();
+    let r0 = pm.reload_config(Some(tmp_path.to_str().unwrap())).unwrap();
+    assert!(!r0.restart_required.contains(&"dns"));
+    assert!(!r0.restart_required.contains(&"dns_listen"));
+
+    // Enabling dns and setting dns_listen must both be flagged in restart_required.
+    std::fs::write(
+        &tmp_path,
+        format!("{base}dns=on\ndns_listen=127.0.0.1:5353\n"),
+    )
+    .unwrap();
+    let r1 = pm.reload_config(Some(tmp_path.to_str().unwrap())).unwrap();
+    let _ = std::fs::remove_file(&tmp_path);
+    assert!(r1.restart_required.contains(&"dns"), "{r1:?}");
+    assert!(r1.restart_required.contains(&"dns_listen"), "{r1:?}");
+}
+
+/// #510's exit-node DNS warning meets #589's withheld full tunnels: a default
+/// route counts only once yipd installs it, which shard 0 alone does, so a
+/// worker with `dns_mode=none` never warns about a route it does not route.
+#[test]
+fn only_an_installed_default_route_draws_the_exit_dns_warning() {
+    use crate::config::DnsMode;
+    use crate::ctrl_routes::Route;
+
+    let peer = generate_keypair();
+    for shard in [0usize, 1] {
+        let local = generate_keypair();
+        let mut pm = PeerManager::new(
+            local.private,
+            local.public,
+            &[],
+            TunnelMode::L3Tun,
+            None,
+            None,
+            false,
+        );
+        pm.set_shard_id(shard);
+        pm.dns_mode = DnsMode::None;
+        pm.static_allowed_v4
+            .insert(peer.public, vec![(std::net::Ipv4Addr::UNSPECIFIED, 0)]);
+        pm.sync_kernel_routes();
+        pm.sync_dns_snapshot();
+        assert!(!pm.exit_dns_warned, "shard {shard}: withheld /0 warned");
+        assert!(pm.ctrl_desired_routes().is_empty(), "shard {shard}");
+
+        // Once installed (shard 0 only), the same route warns once.
+        if shard == 0 {
+            pm.ctrl_desired_routes
+                .insert(Route::v4(std::net::Ipv4Addr::UNSPECIFIED, 0));
+            pm.sync_dns_snapshot();
+            assert!(pm.exit_dns_warned);
+        }
+    }
+}
+
+#[test]
+fn peer_manager_dns_handle_exit_routes_sync_and_reload_mode() {
+    use crate::config::{DnsMode, IpCidr};
+    use crate::dns::{DnsHandle, DnsSnapshot};
+    use yip_dns::split::{RuleOrigin, SplitDnsRule, SplitDnsTable};
+
+    let local = generate_keypair();
+    let peer1 = generate_keypair();
+    let mut pm = PeerManager::new(
+        local.private,
+        local.public,
+        &[],
+        TunnelMode::L3Tun,
+        None,
+        None,
+        false,
+    );
+
+    assert!(pm.dns_handle().is_none());
+    assert!(!pm.has_active_exit_route());
+    assert!(!pm.exit_dns_warned);
+
+    // Syncing without an exit route must NOT set `exit_dns_warned`.
+    pm.sync_dns_snapshot();
+    assert!(!pm.exit_dns_warned);
+
+    // Non-default routes (prefix != 0) must NOT count as exit routes.
+    pm.static_allowed_v4.insert(
+        peer1.public,
+        vec![(std::net::Ipv4Addr::new(10, 0, 0, 0), 8)],
+    );
+    pm.static_allowed_v6.insert(
+        peer1.public,
+        vec![("fd00:1::".parse::<Ipv6Addr>().unwrap(), 64)],
+    );
+    pm.sync_kernel_routes();
+    assert!(!pm.has_active_exit_route());
+
+    // A configured default route is withheld (full tunnels are not supported
+    // yet), so it is not active and `dns_mode=none` draws no exit warning.
+    pm.static_allowed_v4
+        .insert(peer1.public, vec![(std::net::Ipv4Addr::UNSPECIFIED, 0)]);
+    pm.static_allowed_v6
+        .insert(peer1.public, vec![(Ipv6Addr::UNSPECIFIED, 0)]);
+    pm.sync_kernel_routes();
+    assert_eq!(pm.withheld_routes.len(), 2, "{:?}", pm.withheld_routes);
+    assert!(!pm.has_active_exit_route());
+    pm.sync_dns_snapshot();
+    assert!(!pm.exit_dns_warned);
+    pm.static_allowed_v4.clear();
+    pm.static_allowed_v6.clear();
+    pm.sync_kernel_routes();
+
+    // A default route yipd installs counts: IPv4 (`0.0.0.0/0`) alone ...
+    use crate::ctrl_routes::Route;
+    pm.ctrl_desired_routes
+        .insert(Route::v4(std::net::Ipv4Addr::UNSPECIFIED, 0));
+    assert!(pm.has_active_exit_route());
+
+    // ... and IPv6 (`::/0`) alone.
+    pm.ctrl_desired_routes.clear();
+    pm.ctrl_desired_routes
+        .insert(Route::v6(Ipv6Addr::UNSPECIFIED, 0));
+    assert!(pm.has_active_exit_route());
+
+    // With exit route active and `dns_mode != None`, `sync_dns_snapshot` must NOT warn.
+    pm.dns_mode = DnsMode::ResolvConf;
+    pm.sync_dns_snapshot();
+    assert!(!pm.exit_dns_warned);
+
+    // With exit route active and `dns_mode == None`, `sync_dns_snapshot` sets `exit_dns_warned`.
+    pm.dns_mode = DnsMode::None;
+    pm.sync_dns_snapshot();
+    assert!(pm.exit_dns_warned);
+
+    // `set_dns` attaches the handle and pushes local split-DNS rules into the live snapshot.
+    let initial = DnsSnapshot {
+        names: pm.name_table(),
+        mesh_domain: "yip.internal".to_owned(),
+        mesh_ipv4_cidr: None,
+        split: SplitDnsTable::default(),
+        fallback_upstreams: Vec::new(),
+        own_overlay_ipv6: pm.local_addr(),
+        allow_cidrs: Vec::new(),
+        listen_addr: "127.0.0.1:0".parse().unwrap(),
+    };
+    // Use a no-op OsDnsOps so this test never mutates host `/etc/resolv.conf`
+    // or `/run/yipd/dns-state.json`, even when `cargo test` runs as root.
+    struct NoopOsDnsOps;
+    impl crate::dns::os::OsDnsOps for NoopOsDnsOps {
+        fn command_exists(&self, _program: &str) -> bool {
+            false
+        }
+        fn run_command(
+            &self,
+            _program: &str,
+            _args: &[&str],
+            _stdin: Option<&str>,
+        ) -> std::io::Result<crate::dns::os::CmdOutput> {
+            Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "noop",
+            ))
+        }
+        fn read_link(&self, _path: &std::path::Path) -> std::io::Result<std::path::PathBuf> {
+            Err(std::io::Error::new(std::io::ErrorKind::NotFound, "noop"))
+        }
+        fn read_to_string(&self, _path: &std::path::Path) -> std::io::Result<String> {
+            Err(std::io::Error::new(std::io::ErrorKind::NotFound, "noop"))
+        }
+        fn file_mtime(&self, _path: &std::path::Path) -> std::io::Result<std::time::SystemTime> {
+            Err(std::io::Error::new(std::io::ErrorKind::NotFound, "noop"))
+        }
+        fn create_dir_0700(&self, _path: &std::path::Path) -> std::io::Result<()> {
+            Ok(())
+        }
+        fn write_file_0600(&self, _path: &std::path::Path, _content: &str) -> std::io::Result<()> {
+            Ok(())
+        }
+        fn write_atomic_with_fsync(
+            &self,
+            _target: &std::path::Path,
+            _content: &str,
+        ) -> std::io::Result<()> {
+            Ok(())
+        }
+        fn write_in_place_truncate(
+            &self,
+            _target: &std::path::Path,
+            _content: &str,
+        ) -> std::io::Result<()> {
+            Ok(())
+        }
+        fn remove_file(&self, _path: &std::path::Path) -> std::io::Result<()> {
+            Ok(())
+        }
+        fn path_exists(&self, _path: &std::path::Path) -> bool {
+            false
+        }
+    }
+    struct RemoveOnDrop(std::path::PathBuf);
+    impl Drop for RemoveOnDrop {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(&self.0);
+        }
+    }
+
+    let handle = std::sync::Arc::new(DnsHandle::start_with_ops(
+        initial,
+        DnsMode::None,
+        "yip0",
+        crate::dns::forward::DnsForwarder::new(),
+        std::sync::Arc::new(NoopOsDnsOps),
+    ));
+    let local_rules = vec![SplitDnsRule {
+        domain: "corp.example".to_owned(),
+        upstreams: vec!["1.1.1.1:53".parse().unwrap()],
+        origin: RuleOrigin::Local,
+    }];
+    pm.set_dns(
+        std::sync::Arc::clone(&handle),
+        local_rules,
+        DnsMode::None,
+        vec![IpCidr::V4(std::net::Ipv4Addr::new(10, 0, 0, 0), 8)],
+        Some("127.0.0.1:0".parse().unwrap()),
+    );
+    assert!(pm.dns_handle().is_some());
+    assert_eq!(handle.snapshot().split.rules().len(), 1);
+    assert_eq!(handle.snapshot().split.rules()[0].domain, "corp.example");
+
+    // `reload_config`: changing `dns_mode` from None -> ResolvConf updates `pm.dns_mode`
+    // and clears `exit_dns_warned`; changing ResolvConf -> None updates `pm.dns_mode`
+    // while keeping `exit_dns_warned` set if already warned.
+    let tmp_path = std::env::temp_dir().join(format!(
+        "yip-reload-dns-mode-{}-{}.conf",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let _tmp_guard = RemoveOnDrop(tmp_path.clone());
+    let base = format!(
+        "local_private={}\nlocal_public={}\ndevice=yip0\nlisten=127.0.0.1:{}\n\
+         [peer]\npublic_key={}\nendpoint=198.51.100.1:51820\n",
+        crate::config::hex_encode(&local.private),
+        crate::config::hex_encode(&local.public),
+        pm.listen_port,
+        crate::config::hex_encode(&peer1.public),
+    );
+
+    pm.exit_dns_warned = true;
+    std::fs::write(&tmp_path, format!("{base}dns_mode=resolv-conf\n")).unwrap();
+    pm.reload_config(Some(tmp_path.to_str().unwrap())).unwrap();
+    assert_eq!(pm.dns_mode, DnsMode::ResolvConf);
+    assert!(!pm.exit_dns_warned);
+
+    pm.exit_dns_warned = true;
+    std::fs::write(&tmp_path, format!("{base}dns_mode=none\n")).unwrap();
+    pm.reload_config(Some(tmp_path.to_str().unwrap())).unwrap();
+    assert_eq!(pm.dns_mode, DnsMode::None);
+    assert!(pm.exit_dns_warned);
+    handle.shutdown();
+}
+
+#[test]
+fn mdns_peer_manager_config_eviction_handle_and_pump() {
+    use yip_dns::mdns::{encode_mdns_packet, MdnsPacket, MdnsRData, MdnsRecord};
+    use yip_dns::wire::QType;
+
+    let local = generate_keypair();
+    let mut pm = PeerManager::new(
+        local.private,
+        local.public,
+        &[],
+        TunnelMode::L3Tun,
+        None,
+        None,
+        false,
+    );
+
+    // 1. set_mdns_config(true, ...) preserves existing inbox/evicted; set_mdns_config(false, ...) clears them.
+    pm.set_mdns_config(true, 1_000);
+    let peer_a: NodeId = [0xAA; 16];
+    pm.record_mdns_evicted_peer(peer_a);
+    pm.set_mdns_config(true, 1_000);
+    assert_eq!(pm.mdns_evicted_peers.len(), 1);
+    pm.set_mdns_config(false, 1_000);
+    assert!(pm.mdns_evicted_peers.is_empty());
+    assert!(pm.mdns_inbox.is_empty());
+
+    // 2. record_mdns_evicted_peer respects mdns_enabled, dedups, and caps at MAX_MDNS_EVICTED_PEERS.
+    pm.record_mdns_evicted_peer(peer_a);
+    assert!(pm.take_mdns_evicted_peers().is_empty());
+    pm.set_mdns_config(true, 1_000);
+    pm.record_mdns_evicted_peer(peer_a);
+    pm.record_mdns_evicted_peer(peer_a);
+    assert_eq!(pm.take_mdns_evicted_peers().len(), 1);
+    for i in 0..(MAX_MDNS_EVICTED_PEERS + 2) {
+        let mut id = [0u8; 16];
+        id[0..2].copy_from_slice(&(i as u16).to_be_bytes());
+        pm.record_mdns_evicted_peer(id);
+    }
+    assert_eq!(pm.take_mdns_evicted_peers().len(), MAX_MDNS_EVICTED_PEERS);
+
+    // 3. set_mdns_handle, mdns_handle, and pump_mdns.
+    let handle = std::sync::Arc::new(crate::mdns::MdnsHandle::start(
+        crate::mdns::MdnsReflectorConfig {
+            services: vec!["_ssh._tcp".to_owned()],
+            bound_interfaces: Vec::new(),
+            local_host_ips: Vec::new(),
+            own_overlay_ipv6: pm.local_addr(),
+            own_overlay_ipv4: None,
+            resolved_node_name: "local".to_owned(),
+        },
+        pm.name_table(),
+    ));
+    pm.set_mdns_handle(std::sync::Arc::clone(&handle));
+    assert!(pm.mdns_handle().is_some());
+
+    let peer_resp = encode_mdns_packet(
+        &MdnsPacket {
+            id: 0,
+            is_response: true,
+            questions: Vec::new(),
+            answers: vec![MdnsRecord {
+                name: "_ssh._tcp.local".to_owned(),
+                rtype: QType::Ptr.to_u16(),
+                class: 1,
+                cache_flush: false,
+                ttl: 60,
+                rdata: MdnsRData::Ptr("p._ssh._tcp.local".to_owned()),
+            }],
+            additionals: Vec::new(),
+        },
+        false,
+    );
+    pm.mdns_inbox
+        .push_back((peer_a, crate::mdns::MdnsCtrlKind::Response, peer_resp));
+    pm.pump_mdns();
+    for _ in 0..200 {
+        if !handle.catalog().read().unwrap().list_services().is_empty() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    assert_eq!(handle.catalog().read().unwrap().list_services().len(), 1);
+    pm.record_mdns_evicted_peer(peer_a);
+    pm.pump_mdns();
+    for _ in 0..200 {
+        if handle.catalog().read().unwrap().list_services().is_empty() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    assert!(handle.catalog().read().unwrap().list_services().is_empty());
+    handle.shutdown();
 }
 
 /// `shards` and `crypto_workers` left on auto follow the peer count, so a
@@ -9940,6 +10467,7 @@ fn a_worker_shard_does_not_claim_a_complete_reload() {
         preserved_peers: 2,
         restart_required: Vec::new(),
         skipped: Vec::new(),
+        warning: None,
     };
     let line = report.follower_summary();
     assert!(!line.contains("configuration reloaded"), "{line}");
@@ -9999,6 +10527,25 @@ fn reload_reports_each_part_of_a_combined_key() {
     );
 }
 
+/// A warning (a route the file asks for and does not get) is not a
+/// complete reload either.
+#[test]
+fn reload_with_a_warning_is_a_partial_reload() {
+    let report = ReloadReport {
+        path: "/etc/yip/yipd.conf".into(),
+        added_peers: 0,
+        removed_peers: 0,
+        updated_peers: 0,
+        preserved_peers: 0,
+        restart_required: Vec::new(),
+        skipped: Vec::new(),
+        warning: Some("not routed: 0.0.0.0/0".into()),
+    };
+    let line = report.summary();
+    assert!(line.starts_with("configuration partly reloaded"), "{line}");
+    assert!(line.ends_with("\nwarning: not routed: 0.0.0.0/0"), "{line}");
+}
+
 /// The summary adds a "NOT applied" part only for what was not applied.
 #[test]
 fn reload_summary_names_only_what_was_skipped() {
@@ -10010,6 +10557,7 @@ fn reload_summary_names_only_what_was_skipped() {
         preserved_peers: 0,
         restart_required: vec!["mtu"],
         skipped: Vec::new(),
+        warning: None,
     };
     let line = report.summary();
     assert!(line.contains("partly reloaded"), "{line}");
@@ -10185,9 +10733,7 @@ fn reload_reports_each_start_only_key_alone() {
             "advertise_routes",
         ),
         (|c| c.device_kind = TunnelMode::L2Tap, "device_kind"),
-        (|c| c.device_name = Some("laptop".into()), "device_name"),
-        (|c| c.network_name = Some("office".into()), "network_name"),
-        (|c| c.dns_suffix = "home".into(), "dns_suffix"),
+        (|c| c.mdns_rate_limit += 1, "mdns"),
         (
             |c| c.threshold_ca_server = Some("127.0.0.1:4443".parse().unwrap()),
             "threshold_ca_server",
@@ -10211,4 +10757,18 @@ fn reload_reports_each_start_only_key_alone() {
     let mut set = base.clone();
     set.fec = Some(yip_proto::control::FecPreset::Hostile.default_config());
     assert_eq!(super::reload::not_applied(&set, &base), vec!["fec_preset"]);
+    // The names and the DNS stub's rules apply; a removed device_name does
+    // not (the node keeps its name).
+    let mut named = base.clone();
+    named.device_name = Some("laptop".into());
+    named.network_name = Some("office".into());
+    named.dns_suffix = "home".into();
+    named.dns_mode = crate::config::DnsMode::Auto;
+    crate::config::parse_split_dns_rules("corp.example:192.0.2.53", &mut named.split_dns).unwrap();
+    named.dns_allow_cidrs = vec![crate::config::IpCidr::V4("192.0.2.0".parse().unwrap(), 24)];
+    assert!(super::reload::not_applied(&base, &named).is_empty());
+    assert_eq!(
+        super::reload::not_applied(&named, &base),
+        vec!["device_name"]
+    );
 }

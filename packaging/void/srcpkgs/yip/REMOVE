@@ -1,0 +1,14 @@
+# On removal (not on upgrade) stop the runit services and drop their
+# /var/service links, which would point at the removed /etc/sv/<service>.
+case "${ACTION}" in
+pre)
+	[ "${UPDATE}" = yes ] && exit 0
+	for _s in yipd yip-rendezvous yip-ctrl; do
+		if [ -L "var/service/$_s" ]; then
+			sv force-stop "/var/service/$_s" >/dev/null 2>&1 || true
+			rm -f "var/service/$_s"
+			echo "Stopped and disabled $_s."
+		fi
+	done
+	;;
+esac

@@ -7,7 +7,7 @@ For deployment and initial configuration, refer to:
 - [02-configuration.md](02-configuration.md): Comprehensive configuration reference (`yipd.conf`).
 - [03-architecture.md](03-architecture.md): Datapath pipeline, kernel bypass, and crypto engine.
 - [04-security-and-threat-model.md](04-security-and-threat-model.md): Threat model, zero-trust admission, and censorship resistance.
-- [05-benchmarking-and-performance.md](05-benchmarking-and-performance.md): Hardware tuning, microbenchmarks, and line-rate scaling.
+- [05-benchmarking-and-performance.md](05-benchmarking-and-performance.md): Hardware tuning, microbenchmarks, and scaling.
 
 ---
 
@@ -55,7 +55,7 @@ flowchart TD
 
     Check3 -- "Yes" --> Check4{"Check 4: Is underlay path direct or stuck behind symmetric NAT?"}
 
-    Check4 -- "Stuck / High Jitter" --> C4_Diag["Test rendezvous reachability & STUN mapping"]
+    Check4 -- "Stuck / High Jitter" --> C4_Diag["Test rendezvous reachability & reported endpoints"]
     C4_Diag --> Fix4["Remedy: Enable blind relay fallback, check rendezvous UDP reachability"]
 
     Check4 -- "Direct / Relay OK" --> Check5{"Check 5: ICMP ping passes, but bulk TCP transfers stall?"}
@@ -95,7 +95,7 @@ flowchart TD
    Check whether the state is `Established` or stuck in `Handshaking`/`Idle`. Check the `CERT` column to confirm whether zero-trust admission rejected the peer. If unestablished, proceed to [Symptom 2](#symptom-2-peer-session-fails-to-establish--noise-handshake-timeout--100-loss).
 
 4. **Check 4: NAT Traversal & Endpoint Resolution**
-   Inspect the active endpoint and transport mechanism reported by `yipctl peers --json`. If peers behind carrier-grade NAT (CGNAT) or symmetric NAT cannot discover each other via STUN hole-punching, proceed to [Symptom 3](#symptom-3-nat-traversal-stalls--endpoint-stuck-behind-symmetric-nat).
+   Inspect the active endpoint and transport mechanism reported by `yipctl peers --json`. If peers behind carrier-grade NAT (CGNAT) or symmetric NAT cannot reach each other via rendezvous-coordinated hole punching, proceed to [Symptom 3](#symptom-3-nat-traversal-stalls--endpoint-stuck-behind-symmetric-nat).
 
 5. **Check 5: Datapath & MTU Health**
    Test basic round-trip latency and small packet transmission:
@@ -131,9 +131,9 @@ flowchart TD
 
 #### Root Causes
 1. **Missing or Misconfigured `/dev/net/tun` Device Node:** The character device `/dev/net/tun` (major 10, minor 200) does not exist in containerized environments or lacks read/write permissions for the daemon user.
-2. **Missing Linux Capabilities:** Running unprivileged without `CAP_NET_ADMIN` (required for TUN/TAP device creation and routing table manipulation) and `CAP_NET_RAW` (required for raw packet captures). BPF offloads need `CAP_BPF`, `CAP_NET_ADMIN`, and `CAP_IPC_LOCK` (as will the planned AF_XDP data path, #531).
+2. **Missing Linux Capabilities:** Running unprivileged without `CAP_NET_ADMIN` (required for TUN/TAP device creation and routing table manipulation) and `CAP_NET_RAW` (required for raw packet captures). BPF offloads need `CAP_BPF`, `CAP_NET_ADMIN`, and `CAP_IPC_LOCK` (as does the opt-in AF_XDP data path, `driver=xdp`, #537).
 3. **Restrictive systemd Security Sandboxing:** A systemd service file configured with `ProtectDevices=yes` or `ProtectDevices=strict` isolates `/dev/` and prevents the process from opening `/dev/net/tun`.
-4. **`RLIMIT_MEMLOCK` Exhaustion:** The kernel enforces a ceiling on locked memory (`mlock`). io_uring buffers (and, once #531 lands, AF_XDP UMEM pools) require pinned physical pages that fail when `LimitMEMLOCK` is default (often 64 KiB).
+4. **`RLIMIT_MEMLOCK` Exhaustion:** The kernel enforces a ceiling on locked memory (`mlock`). io_uring buffers and AF_XDP UMEM pools (`driver=xdp`) require pinned physical pages that fail when `LimitMEMLOCK` is default (often 64 KiB).
 
 #### Step-by-Step Remediation
 
@@ -314,22 +314,13 @@ yip-ca sign-cert \
 ### Symptom 3: NAT Traversal Stalls / Endpoint Stuck Behind Symmetric NAT
 
 #### Observed Indicators
-- Endpoint displays dynamic address with rapid port hopping or fails to transition from STUN discovery to peer-to-peer data flow.
-- `yipctl peers` shows:
-  ```text
-  PEER         ENDPOINT                 RTT    STATE         TRANSPORT
-  7f2a1b...4c  192.0.2.1:49152 (STUN)   -      Handshaking   raw-obf
-  ```
-- Stderr log prints:
-  ```text
-  rendezvous: failed to discover public endpoint: STUN request timed out
-  relay_client: resolving relay rendezvous.example.com:443 failed: Name or service not known
-  ```
+- Endpoint displays dynamic address with rapid port hopping, or the peer never moves from `Handshaking` to an established direct path.
+- `yipctl peers` shows the peer stuck in `Handshaking` with no RTT.
 
 #### Root Causes
 1. **Symmetric NAT / Address-and-Port-Dependent Mapping:** Both endpoints sit behind symmetric CGNAT gateways that allocate a new external port for every distinct destination IP/port combination. Direct UDP hole-punching mathematically fails under symmetric-to-symmetric topologies.
 2. **Unreachable Rendezvous Server:** The configured rendezvous coordinator is unreachable due to DNS failure, port filtering, or server downtime.
-3. **UDP Binding Timeout:** The NAT gateway drops UDP translation state after 30 seconds of inactivity because keepalive packets are disabled or set too infrequently.
+3. **UDP Binding Timeout:** The NAT gateway drops UDP translation state faster than yipd's idle keepalive (about every 25 s) refreshes it.
 
 #### Step-by-Step Remediation
 
@@ -379,7 +370,7 @@ Restart `yipd` to establish the relay tunnel:
 sudo systemctl restart yipd
 yipctl peers
 ```
-See Scenario B in [02-configuration.md](02-configuration.md) for a full two-node example.
+See [Scenario B](02-configuration.md#scenario-b-dynamic-nat-traversal-hole-punching--blind-relay) for a full two-node example.
 
 ---
 
@@ -489,16 +480,11 @@ Examine `FEC PARITY` and `RECOVERED` counters. If `RECOVERED` is incrementing ra
 #### Observed Indicators
 - Connection to remote node works for several seconds or minutes, then suddenly drops completely with zero inbound packets.
 - TCP connections reset with `Connection reset by peer` immediately after the initial TLS ClientHello handshake.
-- Active probing detected in daemon logs:
-  ```text
-  relay_tls: listener received non-REALITY probe from 203.0.113.88: fallback triggered
-  relay_client(reality): REALITY handshake to gateway.icloud.com timed out
-  ```
 - DPI engines (e.g., nDPI, Suricata, Zeek) classify wire traffic as `Unknown / Suspicious Protocol` or detect protocol entropy anomalies.
 
 #### Root Causes
 1. **Fixed UDP Port Blocking or Protocol Inspection:** While `yipd` natively binds port `443` to blend with HTTPS/QUIC traffic and evade standard VPN port blocks (like `51820`), restrictive censors or deep packet inspection middleboxes may drop raw UDP on port 443 unless it conforms to standard QUIC handshakes, or filter non-standard UDP protocols entirely.
-2. **Decoy Domain SNI Mismatch or Target Blocked:** When using TLS / REALITY mimicry (`[transport] kind = "tls"`), the configured `reality_sni` domain is blocked, does not support TLS 1.3, or negotiates an unexpected ALPN.
+2. **Decoy Domain SNI Mismatch or Target Blocked:** When using TLS / REALITY mimicry (`transport=tls`, or `rendezvous=reality://...`), the configured SNI domain (`tls_sni=`, or `sni=` in the `reality://` URL) is blocked, does not support TLS 1.3, or negotiates an unexpected ALPN.
 3. **Active Prober Detection:** Censors replay captured handshakes or probe open ports with random payloads. Without REALITY authorization, unauthorized probes reveal the daemon.
 4. **Traffic Analysis & Flow Shaping Heuristics:** Advanced DPI middleboxes detect packet size distributions, burst entropy, and inter-arrival timing patterns consistent with encrypted tunnels.
 
@@ -540,16 +526,11 @@ defense_cover_interval_ms=500
 ```
 
 ##### Step 5.4: Validate Against the Local Multi-Engine DPI Oracle
-Before deploying into production in hostile network environments, test your traffic capture against the repository's automated DPI test oracle:
+Before deploying into production in hostile network environments, run the repository's automated DPI test oracle against your `yipd` build. It needs root (it builds netns tunnels and captures them itself), or use `--pcap-dir <dir>` to check captures you already have:
 ```bash
-./bin/yipd/tests/run-multi-dpi-oracle.sh /usr/local/bin/yipd ndpiReader /tmp/dpi-results
+sudo ./bin/yipd/tests/run-multi-dpi-oracle.sh /usr/local/bin/yipd ndpiReader /tmp/dpi-results
 ```
-Verify that all four inspection engines (nDPI, tshark, Suricata, Zeek) classify the traffic as ordinary TLS 1.3 (`TLS / HTTPS`) with zero signature alerts:
-```text
-[PASS] nDPI: classified as TLS.iCloud / TLS.Web
-[PASS] tshark: valid TLS 1.3 record framing observed
-[PASS] suricata: zero anomaly alerts triggered
-```
+It writes `/tmp/dpi-results/verdict-summary.md`, one row per mode (raw/obf, quic, tls, relay) with a `PASS`, `FAIL` or `SKIP` verdict from each engine (nDPI, tshark, Suricata, Zeek). Expect raw/obf to be `Unknown` to nDPI, quic to be QUIC, and tls and relay to be TLS. A pass means these four engines, with their stock rules, do not flag those short captures; see [the oracle section of 04-security-and-threat-model.md](04-security-and-threat-model.md#6-continuous-4-engine-dpi-test-oracle-verification) for the risks it accepts.
 
 ---
 
@@ -609,7 +590,7 @@ e4b1029c...890123                      203.0.113.50:443       32ms     Establish
 ### Network & Driver Inspection (`ethtool` / `bpftool` / `ss`)
 
 #### AF_XDP (`driver=xdp`)
-`driver=xdp` (or `xdp=true`, `--xdp`) is opt-in and experimental (#531). At startup `yipd` prints one line. When the data path is up:
+`driver=xdp` (or `xdp=true`, `--xdp`) is opt-in (#537); in copy mode it is slower than the kernel socket. At startup `yipd` prints one line. When the data path is up:
 
 ```text
 yipd: driver=xdp (xdp_mode=<mode>): AF_XDP data path on <if>: <n> RX queues, sockets bound in <copy|zero-copy> mode, XDP program attached in <generic|native> mode; queues by shard: ...

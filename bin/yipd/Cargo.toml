@@ -29,6 +29,7 @@ yip-transport = { workspace = true }
 yip-device = { workspace = true }
 yip-rendezvous = { workspace = true }
 yip-membership = { workspace = true }
+yip-dns = { workspace = true }
 yip-obf = { workspace = true }
 blake3 = { workspace = true }
 getrandom = "0.4"
