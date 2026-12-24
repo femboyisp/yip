@@ -19,18 +19,41 @@
 //! lifetime: its rate of full handshakes is then bounded by its bandwidth,
 //! not by this table.
 //!
-//! [`InitRepeatLimit`]: the same table keyed by an Init's ephemeral key.
-//! A real initiator sends one ephemeral a handful of times (its first
-//! Init, a retransmit a second, at most two rebuilds for a cookie); an
-//! observer replaying a captured Init sends it as often as it likes. Past
-//! [`REPEAT_BURST`] sightings, refilled one per [`REPEAT_REFILL_MS`], an
-//! ephemeral is neither counted toward the load threshold nor answered,
-//! so replaying one capture cannot push the node over the threshold and
-//! then draw cookie replies from it. Fresh ephemerals are never refused
-//! (a collision only hands the newcomer a full budget), so nobody else
-//! goes unanswered. What is left: replaying many different captures
-//! multiplies the budget, and past about [`SLOTS`] captures they evict
-//! each other and the limit stops binding.
+//! [`InitRepeatLimit`]: the same table keyed by an Init's ephemeral key,
+//! for Inits without a cookie valid for their source. A real initiator
+//! sends one ephemeral a handful of times (its first Init, a retransmit a
+//! second, at most two rebuilds for a cookie); an observer replaying a
+//! captured Init sends it as often as it likes. Past [`REPEAT_BURST`]
+//! sightings, refilled one per [`REPEAT_REFILL_MS`], an Init is "over
+//! budget": it is not counted toward the load threshold, so replaying one
+//! capture cannot push the node over it.
+//!
+//! The ephemeral key is not authenticated, so anyone who saw an Init can
+//! spend its budget, the real initiator's retransmits included. An
+//! over-budget Init is therefore not dropped outright ([`OverBudgetLimit`]):
+//! - each source address and port gets [`OVER_BUDGET_BURST`] of them, then
+//!   one per [`OVER_BUDGET_REFILL_MS`], so a replayer on one address does
+//!   not use up what the initiator's own address gets;
+//! - under load it gets a cookie (no larger than the Init), and the
+//!   initiator's retry with it is judged by its cookie, not this table;
+//! - not under load, up to [`OVER_BUDGET_GLOBAL_BURST`] a second, refilled
+//!   one per [`OVER_BUDGET_GLOBAL_REFILL_MS`], are handled like any Init
+//!   (a stale replay is then refused by the timestamp gate as usual);
+//! - past that global cap it is answered as a stale Init would be: a
+//!   cookie without `obf_psk`, nothing with it.
+//!
+//! What is left: replaying many different captures multiplies the
+//! budget, and past about [`SLOTS`] captures they evict each other and the
+//! limit stops binding. Under `obf_psk`, a sender cycling many source
+//! ports can use up the global cap; an initiator whose ephemeral is being
+//! replayed then gets through only once the replays stop or it draws a
+//! fresh ephemeral: up to 90 s per attempt (`HANDSHAKE_TOTAL_MS`), and an
+//! observer fast enough to beat each new Init can repeat it. With a relay
+//! configured, the initiator moves there with a fresh key. Under load,
+//! over-budget replays get cookies: 2 at once per source address and port,
+//! then 1 a second, so the total grows with the number of source ports.
+//! Someone spoofing the initiator's own address and port can spend that
+//! address's budget.
 
 use std::net::SocketAddr;
 
@@ -44,6 +67,14 @@ pub(crate) const REFILL_MS: u64 = 250;
 pub(crate) const REPEAT_BURST: u32 = 8;
 /// Time for one ephemeral to earn one more sighting.
 pub(crate) const REPEAT_REFILL_MS: u64 = 250;
+/// Over-budget Inits one source address and port may send at once.
+pub(crate) const OVER_BUDGET_BURST: u32 = 2;
+/// Time for a source to earn one more.
+pub(crate) const OVER_BUDGET_REFILL_MS: u64 = 1_000;
+/// Over-budget Inits handled like any Init, not under load, at once.
+pub(crate) const OVER_BUDGET_GLOBAL_BURST: u32 = 16;
+/// Time to earn one more (16 a second).
+pub(crate) const OVER_BUDGET_GLOBAL_REFILL_MS: u64 = 62;
 
 #[derive(Clone, Copy, Default)]
 struct Slot {
@@ -115,14 +146,76 @@ impl CookieSourceLimit {
 
     /// Spend one of `src`'s Inits at `now_ms`; `false` if it has none left.
     pub(super) fn allow(&mut self, src: SocketAddr, now_ms: u64) -> bool {
-        let ip = match src.ip().to_canonical() {
-            std::net::IpAddr::V4(v4) => v4.to_ipv6_mapped(),
-            std::net::IpAddr::V6(v6) => v6,
-        };
-        let mut id = [0u8; 18];
-        id[..16].copy_from_slice(&ip.octets());
-        id[16..].copy_from_slice(&src.port().to_be_bytes());
-        self.0.allow(&id, now_ms)
+        self.0.allow(&source_id(src), now_ms)
+    }
+}
+
+/// `src`'s canonical address and port, as a table key.
+fn source_id(src: SocketAddr) -> [u8; 18] {
+    let ip = match src.ip().to_canonical() {
+        std::net::IpAddr::V4(v4) => v4.to_ipv6_mapped(),
+        std::net::IpAddr::V6(v6) => v6,
+    };
+    let mut id = [0u8; 18];
+    id[..16].copy_from_slice(&ip.octets());
+    id[16..].copy_from_slice(&src.port().to_be_bytes());
+    id
+}
+
+/// A single token bucket.
+struct Bucket {
+    tokens: u32,
+    last_ms: u64,
+    burst: u32,
+    refill_ms: u64,
+}
+
+impl Bucket {
+    fn allow(&mut self, now_ms: u64) -> bool {
+        let earned = now_ms.saturating_sub(self.last_ms) / self.refill_ms;
+        if earned > 0 {
+            let earned = u32::try_from(earned).unwrap_or(u32::MAX);
+            self.tokens = self.tokens.saturating_add(earned).min(self.burst);
+            self.last_ms = now_ms;
+        }
+        if self.tokens == 0 {
+            return false;
+        }
+        self.tokens -= 1;
+        true
+    }
+}
+
+/// What may be done with an Init over its ephemeral's budget (see the
+/// module docs): a per-source budget, then a global one for handling it
+/// like any Init when not under load.
+pub(super) struct OverBudgetLimit {
+    sources: RateTable,
+    global: Bucket,
+}
+
+impl OverBudgetLimit {
+    pub(super) fn new() -> Self {
+        Self {
+            sources: RateTable::new(OVER_BUDGET_BURST, OVER_BUDGET_REFILL_MS),
+            global: Bucket {
+                tokens: OVER_BUDGET_GLOBAL_BURST,
+                last_ms: 0,
+                burst: OVER_BUDGET_GLOBAL_BURST,
+                refill_ms: OVER_BUDGET_GLOBAL_REFILL_MS,
+            },
+        }
+    }
+
+    /// Spend one of `src`'s over-budget Inits; `false`: drop it.
+    pub(super) fn source(&mut self, src: SocketAddr, now_ms: u64) -> bool {
+        self.sources.allow(&source_id(src), now_ms)
+    }
+
+    /// Spend one of the global allowance for handling an over-budget Init
+    /// like any other; `false`: answer it as a stale Init instead.
+    pub(super) fn handle(&mut self, now_ms: u64) -> bool {
+        self.global.allow(now_ms)
     }
 }
 
@@ -225,5 +318,23 @@ mod tests {
         for s in 1..=90u64 {
             assert!(l.allow(&eph, s * 1_000), "retransmit at {s} s");
         }
+    }
+
+    #[test]
+    fn over_budget_inits_are_limited_per_source_and_globally() {
+        let mut l = OverBudgetLimit::new();
+        let replayer: SocketAddr = "203.0.113.9:5000".parse().unwrap();
+        let initiator: SocketAddr = "198.51.100.1:4000".parse().unwrap();
+        for _ in 0..OVER_BUDGET_BURST {
+            assert!(l.source(replayer, 0));
+        }
+        assert!(!l.source(replayer, 0), "the replayer's budget is spent");
+        assert!(l.source(initiator, 0), "another address keeps its own");
+        assert!(l.source(replayer, OVER_BUDGET_REFILL_MS));
+        for _ in 0..OVER_BUDGET_GLOBAL_BURST {
+            assert!(l.handle(0));
+        }
+        assert!(!l.handle(0), "the global allowance is spent");
+        assert!(l.handle(OVER_BUDGET_GLOBAL_REFILL_MS));
     }
 }

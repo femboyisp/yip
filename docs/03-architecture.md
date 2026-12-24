@@ -872,17 +872,24 @@ To defeat packet replay attacks across high-speed connections, `crates/yip-crypt
    - Only the copy inside msg1, which a replayer cannot seal without the initiator's static key, lets an Init past the timestamp gate. Every accepted Init, fresh or let in by a cookie, spends every cookie issued up to then (`last_cookie_issued_ms` moves to the time of acceptance), so a cookie gets an Init past the timestamp gate at most once and never after a later accept. The freshness watermark never goes down.
    - A cookie-bearing Init that arrives over the relay (the initiator moved there mid-attempt) is answered like a plain one: its cookie grants nothing there. Its payload must still be the cookie form, carrying the same cookie as outside; otherwise it is dropped.
 
-   **Replays of one Init.** A fixed table of 4096 slots, indexed by a keyed hash of the Init's ephemeral key, gives each ephemeral 8 sightings at once and one more each 250 ms. A real initiator sends one ephemeral a handful of times (a retransmit a second, at most two cookie rebuilds). Past its budget a direct Init is neither counted toward the load threshold nor answered. A new ephemeral always gets a full budget (a collision only resets the slot to full), so nobody else is silenced.
+   **Replays of one Init.** A fixed table of 4096 slots, indexed by a keyed hash of the Init's ephemeral key, gives each ephemeral 8 sightings at once and one more each 250 ms. A real initiator sends one ephemeral a handful of times (a retransmit a second, at most two cookie rebuilds). The table applies only to Inits without a cookie valid for their source; those with one are limited per source as above. Past its budget a direct Init is not counted toward the load threshold. The ephemeral key is not authenticated, so a replayer can spend the real initiator's budget; an over-budget Init is therefore not simply dropped:
+   - each source address and port may send 2 of them at once, then one per second; past that they are dropped;
+   - under load, it gets a cookie, and the initiator's retry with that cookie is judged by the cookie;
+   - not under load, up to 16 a second (all sources together) are handled like any Init, so a stale replay meets the timestamp gate and a real retransmit gets its handshake;
+   - past that allowance it is answered as a stale Init would be: a cookie without `obf_psk`, nothing with it.
+
+   A new ephemeral always gets a full budget (a collision only resets the slot to full).
 
    **Size.** The reply is never larger than the Init it answers: 41 bytes plain. With `obf_psk` it is masked like every other handshake datagram, with padding drawn uniformly up to 512 bytes on the wire (or the Init's length if that is smaller); with traffic-defense buckets it is padded to a bucket drawn from those that fit under that bound, else under the Init's length.
 
    **Not covered.**
    - Relayed handshakes: their source is the relay, so a cookie proves nothing. They keep the timestamp gate's silent drop and are never asked for a cookie.
    - The handshake fragment reassembler runs before the cookie check, so its bounded per-source state is not covered by "no state".
-   - Under load, a replayed captured Init (from any address) still gets cookie replies within its sighting budget. `mac1` cannot tell a replay; the sighting table only bounds how often.
+   - Under load, a replayed captured Init (from any address) still gets cookie replies, over-budget replays included: 2 at once per source address and port, then 1 a second, so the total grows with the number of source ports. `mac1` cannot tell a replay.
    - The load counter is global: a flood makes every honest initiator pay the extra round trip while it lasts.
    - A sender with many source ports gets a cookie budget per port, and its own ports that share a slot refill each other on eviction, so cycling enough ports it can resend its cookies for their whole lifetime: its rate of full handshakes is bounded by its bandwidth, not by the table.
-   - Replaying one captured Init no longer crosses the load threshold, but a prober holding about 16 or more different captured Inits (128 per second at 8 sightings each), or one that adds them to real load, can still put the node past it and then get cookie replies, `obf_psk` or not. Past about 4096 different captures they evict each other in the sighting table and the limit stops binding.
+   - Replaying one captured Init does not cross the load threshold, but a prober holding about 16 or more different captured Inits (128 per second at 8 sightings each), or one that adds them to real load, can still put the node past it and then get cookie replies, `obf_psk` or not. Past about 4096 different captures they evict each other in the sighting table and the limit stops binding.
+   - Under `obf_psk`, a sender cycling many source ports can use up the 16-a-second allowance for over-budget Inits. An initiator whose ephemeral is being replayed meanwhile gets through only once the replays stop, the node comes under load (it then gets a cookie), or it draws a fresh ephemeral: up to 90 s per attempt; an observer fast enough to beat each new Init can repeat it. With a relay configured, the initiator moves there with a fresh key. Someone spoofing the initiator's own address and port can spend that address's over-budget allowance.
 
 ---
 

@@ -349,12 +349,12 @@ impl PeerManager {
         }
     }
 
-    /// Count an Init dropped for a missing or wrong `mac1` (#566), and say
-    /// so at most once a minute with the count since the last line: an
-    /// older peer, or one with a stale copy of our public key, looks like
-    /// this from here. Counted in the handshake-failure metric too.
+    /// Count an Init dropped for a missing or wrong `mac1` (#566) in
+    /// `yip_handshake_init_bad_mac1_total`, and say so at most once a
+    /// minute with the count since the last line: an older peer, or one
+    /// with another public key for this node, looks like this from here.
     pub(super) fn note_bad_mac1(&mut self, now_ms: u64) {
-        self.metrics.record_handshake_failure();
+        self.metrics.record_bad_mac1();
         self.bad_mac1_inits.0 += 1;
         if self
             .bad_mac1_inits
@@ -617,21 +617,47 @@ impl PeerManager {
             self.note_short_init(dg.len(), min_len, now_ms);
             return DispatchOut::None;
         }
-        // #566: one ephemeral seen more often than a real initiator sends it
-        // is a replay. Past its budget it is neither counted toward the load
-        // threshold nor answered, so replaying a capture can neither push
-        // the node over the threshold nor draw replies from it. Fresh
-        // ephemerals always pass (see `cookie_limit`).
-        if !self.init_repeats.allow(&init_eph, now_ms) {
-            return DispatchOut::None;
-        }
-        // #566 load gate, before any DH or KEM work: past the threshold, an
-        // Init without a valid cookie gets one and nothing else. Counting it
-        // is the only state it touches.
-        let loaded = self.handshake_load.note(now_ms, self.cookie_threshold);
+        // #566: an Init echoing a cookie valid for its source is judged by
+        // that cookie: past the load gate, limited per source by
+        // `cookie_sources` (already spent above), and never by the
+        // ephemeral table below, which anyone who saw the Init can fill.
         let cookie_ok = echoed.is_some_and(|c| c.issued_ms.is_some());
-        if loaded && !cookie_ok {
-            return self.send_cookie(src, &init_eph, dg.len(), now_ms);
+        // #566: without one, an ephemeral seen more often than a real
+        // initiator sends it is over budget, and is not counted toward the
+        // load threshold, so replaying one capture cannot push the node
+        // over it. The ephemeral is not authenticated, though: a replayer
+        // can spend the budget of the real initiator, whose retransmits
+        // must still get through. So an over-budget Init is
+        // - dropped once its source address and port has sent a few (a
+        //   replayer on another address leaves the initiator's alone);
+        // - under load, answered with a cookie (stateless, no larger than
+        //   the Init), which the initiator echoes from its own address and
+        //   which then gets it past this table and the load gate;
+        // - not under load, handled like any Init within a small global
+        //   allowance: no reply is new here, as a stale replay still meets
+        //   the timestamp gate and a real retransmit gets its handshake;
+        // - past that allowance, answered as a stale Init would be (a
+        //   cookie without `obf_psk`, nothing with it, so a replayed
+        //   capture under `obf_psk` still draws nothing while the node is
+        //   not under load).
+        if !cookie_ok && !self.init_repeats.allow(&init_eph, now_ms) {
+            if !self.over_budget.source(src, now_ms) {
+                return DispatchOut::None;
+            }
+            if self.handshake_load.loaded(now_ms, self.cookie_threshold) {
+                return self.send_cookie(src, &init_eph, dg.len(), now_ms);
+            }
+            if !self.over_budget.handle(now_ms) {
+                return self.answer_stale_init(src, &init_eph, dg.len(), now_ms);
+            }
+        } else {
+            // #566 load gate, before any DH or KEM work: past the
+            // threshold, an Init without a valid cookie gets one and
+            // nothing else. Counting it is the only state it touches.
+            let loaded = self.handshake_load.note(now_ms, self.cookie_threshold);
+            if loaded && !cookie_ok {
+                return self.send_cookie(src, &init_eph, dg.len(), now_ms);
+            }
         }
         // Present our cert in msg2 (2c); empty when membership is None. With
         // it, tell the initiator the address its Init came from (#527): this

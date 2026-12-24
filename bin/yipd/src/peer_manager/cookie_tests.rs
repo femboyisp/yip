@@ -145,20 +145,11 @@ fn spoofed_source_flood_under_load_allocates_no_session_state() {
         let mut p = pair(obf);
         p.pm_r.set_handshake_cookie_threshold(0);
         let legit = first_init(&mut p);
-        let mut answered = 0u32;
         for n in 0..512u32 {
             let src = SocketAddr::from(([198, 18, (n >> 8) as u8, n as u8], 40_000 + n as u16));
             let dg = &legit;
             let out = udp(p.pm_r.on_udp(src, dg, u64::from(n)));
-            // One captured Init is answered only for as many sightings as a
-            // real initiator would send it; then nothing.
-            if n < super::cookie_limit::REPEAT_BURST {
-                assert_eq!(out.len(), 1, "one reply per Init (obf {obf})");
-            }
-            if out.is_empty() {
-                continue;
-            }
-            answered += 1;
+            assert_eq!(out.len(), 1, "one reply per Init (obf {obf})");
             assert_eq!(out[0].dst, src, "the reply goes where the Init came from");
             assert!(
                 out[0].bytes.len() <= dg.len(),
@@ -171,11 +162,6 @@ fn spoofed_source_flood_under_load_allocates_no_session_state() {
                 PacketType::HandshakeCookie as u8
             );
         }
-        let refills = 512 / u32::try_from(super::cookie_limit::REPEAT_REFILL_MS).unwrap();
-        assert!(
-            answered <= super::cookie_limit::REPEAT_BURST + refills,
-            "{answered} replies to one replayed Init (obf {obf})"
-        );
         assert_no_session_state(&p.pm_r, None);
         assert_eq!(p.pm_r.peers[0].last_accepted_init_ts, None);
     }
@@ -183,10 +169,10 @@ fn spoofed_source_flood_under_load_allocates_no_session_state() {
 
 /// Under obfuscation a stale Init gets no cookie, and replaying one capture
 /// fast enough to pass the load threshold must not change that: past a
-/// few sightings the capture is neither counted toward the load nor
-/// answered, so the node stays silent to it and below the threshold.
+/// few sightings the capture is no longer counted toward the load, so the
+/// node stays below the threshold and silent to it.
 #[test]
-fn replaying_one_capture_under_obfuscation_neither_loads_the_node_nor_draws_replies() {
+fn replaying_one_capture_under_obfuscation_does_not_load_the_node_or_draw_replies() {
     let mut p = pair(true);
     let captured = first_init(&mut p);
     let resp = udp(p.pm_r.on_udp(p.ep_i, &captured, 0));
@@ -1311,4 +1297,229 @@ fn a_relayed_cookie_init_with_another_outer_cookie_is_dropped() {
         has_relayed_handshake_resp(&out),
         "the matching cookie rekeys"
     );
+}
+
+/// Deliver everything `pm_i` sends toward the responder to `pm_r` (as from
+/// `p.ep_i`) and every reply for `p.ep_i` back to `pm_i`, at `now`.
+fn deliver_both_ways(p: &mut Pair, from_i: Vec<EgressDatagram>, now: u64) {
+    let mut pending = from_i;
+    while !pending.is_empty() {
+        let mut back = Vec::new();
+        for d in pending.drain(..).filter(|d| d.dst == p.ep_r) {
+            back.extend(
+                udp(p.pm_r.on_udp(p.ep_i, &d.bytes, now))
+                    .into_iter()
+                    .filter(|r| r.dst == p.ep_i),
+            );
+        }
+        for r in back {
+            pending.extend(udp(p.pm_i.on_udp(p.ep_r, &r.bytes, now)));
+        }
+    }
+}
+
+/// Whether a data packet from `pm_i` reaches `pm_r`'s TUN.
+fn data_flows(p: &mut Pair, now: u64) -> bool {
+    let data = p.pm_i.on_tun(&dummy_tun_pkt(), now).to_vec();
+    data.iter().any(|d| {
+        matches!(
+            p.pm_r.on_udp(p.ep_i, &d.bytes, now),
+            DispatchOut::Tun(_) | DispatchOut::Both(..) | DispatchOut::TunBatch(_)
+        )
+    })
+}
+
+/// The ephemeral budget is not authenticated, so someone else replaying
+/// the initiator's Init can spend it. An Init with a cookie valid for its
+/// source is judged by that cookie, not by the budget: the initiator's
+/// retry completes.
+#[test]
+fn a_cookie_retry_completes_after_another_address_spends_the_ephemeral() {
+    for obf in [false, true] {
+        let mut p = pair(obf);
+        p.pm_r.set_handshake_cookie_threshold(0);
+        let init = first_init(&mut p);
+        let reply = udp(p.pm_r.on_udp(p.ep_i, &init, 10));
+        assert_eq!(reply.len(), 1);
+        let attacker: SocketAddr = "203.0.113.71:7171".parse().unwrap();
+        for n in 0..50u64 {
+            let _ = p.pm_r.on_udp(attacker, &init, 11 + n);
+        }
+        let retry = udp(p.pm_i.on_udp(p.ep_r, &reply[0].bytes, 70));
+        assert_eq!(retry.len(), 1);
+        let resp = udp(p.pm_r.on_udp(p.ep_i, &retry[0].bytes, 80));
+        assert_eq!(resp.len(), 1, "the retry is answered (obf {obf})");
+        assert_eq!(
+            ptype_of(&mut p.pm_i, p.ep_r, &resp[0].bytes),
+            PacketType::HandshakeResp as u8,
+            "with a handshake (obf {obf})"
+        );
+        let _ = p.pm_i.on_udp(p.ep_r, &resp[0].bytes, 90);
+        assert!(established_tag(&p.pm_i, 0).is_some());
+        assert_eq!(established_tag(&p.pm_i, 0), established_tag(&p.pm_r, 0));
+        assert!(data_flows(&mut p, 100), "data flows (obf {obf})");
+    }
+}
+
+/// An initiator holding no cookie, whose reply to its first Init was lost,
+/// while another address replays that Init 100 times a second: its next
+/// retransmit (about 1 s later) still completes the handshake, with and
+/// without obfuscation, loaded (through a cookie) or not (handled within
+/// the over-budget allowance).
+#[test]
+fn an_initiator_without_a_cookie_completes_while_its_ephemeral_is_replayed() {
+    for obf in [false, true] {
+        for loaded in [false, true] {
+            let mut p = pair(obf);
+            if loaded {
+                p.pm_r.set_handshake_cookie_threshold(0);
+            }
+            let init = first_init(&mut p);
+            // The reply to the first Init (a handshake or a cookie) is lost.
+            assert_eq!(udp(p.pm_r.on_udp(p.ep_i, &init, 0)).len(), 1);
+            let attacker: SocketAddr = "203.0.113.72:7272".parse().unwrap();
+            let mut done_at = None;
+            for t in (10..=3_000u64).step_by(10) {
+                let _ = p.pm_r.on_udp(attacker, &init, t);
+                let out = p.pm_i.tick(t).map(<[EgressDatagram]>::to_vec);
+                deliver_both_ways(&mut p, out.unwrap_or_default(), t);
+                if established_tag(&p.pm_i, 0).is_some() {
+                    done_at = Some(t);
+                    break;
+                }
+            }
+            let done_at = done_at
+                .unwrap_or_else(|| panic!("no handshake in 3 s (obf {obf}, loaded {loaded})"));
+            assert!(
+                done_at <= 2_500,
+                "completed at {done_at} ms (obf {obf}, loaded {loaded})"
+            );
+            assert_eq!(established_tag(&p.pm_i, 0), established_tag(&p.pm_r, 0));
+            assert!(
+                data_flows(&mut p, done_at + 10),
+                "data flows (obf {obf}, loaded {loaded})"
+            );
+        }
+    }
+}
+
+/// Over the relay, a rekey Init whose certificate field does not decode is
+/// dropped and the live session stays; one whose certificate decodes but
+/// has expired ends it.
+#[test]
+fn a_relayed_rekey_init_ends_the_session_only_for_a_cert_that_fails_verification() {
+    use ed25519_dalek::Signer;
+    let (mut pm, local, peer, _cert, tag) = relay_mesh();
+    let (_hs, junk) = HandshakeState::start_initiator(
+        &peer.private,
+        &local.public,
+        &crate::handshake::frame_init_payload(b"not-a-valid-cert"),
+    )
+    .unwrap();
+    let out = pm.on_udp(mock_server(), &relay_deliver(&peer, junk), 10);
+    assert!(!has_relayed_handshake_resp(&out));
+    assert_eq!(
+        established_tag(&pm, 0),
+        Some(tag),
+        "undecodable: the session stays"
+    );
+
+    let ca = test_ca();
+    let sign = ed25519_dalek::SigningKey::from_bytes(&[35u8; 32]);
+    let mut expired = mk_cert(&ca, peer.public, sign.verifying_key().to_bytes());
+    expired.not_after = 1;
+    expired.ca_sig = ca
+        .sign(&yip_membership::cert::cert_signing_body(&expired))
+        .to_bytes();
+    let mut expired_bytes = Vec::new();
+    expired.encode(&mut expired_bytes);
+    let (_hs, init) = HandshakeState::start_initiator(
+        &peer.private,
+        &local.public,
+        &crate::handshake::frame_init_payload(&expired_bytes),
+    )
+    .unwrap();
+    let out = pm.on_udp(mock_server(), &relay_deliver(&peer, init), 20);
+    assert!(!has_relayed_handshake_resp(&out));
+    assert!(
+        matches!(pm.peers[0].state, PeerSessionState::Idle),
+        "expired: the session ends"
+    );
+    assert!(!pm.by_tag.values().any(|&i| i == 0));
+}
+
+/// Inits without our `mac1` are counted in a metric of their own (not the
+/// handshake-failure one), and the log line says so at most once a minute,
+/// with the count since the last line.
+#[test]
+fn inits_without_our_mac1_are_counted_and_logged_once_a_minute() {
+    let mut p = pair(false);
+    let stranger = first_init(&mut pair(false));
+    let src: SocketAddr = "198.18.7.7:7777".parse().unwrap();
+    let failures_before = p.pm_r.metrics().snapshot(&[]).crypto.handshake_failures;
+    let _ = p.pm_r.on_udp(src, &stranger, 0);
+    assert_eq!(p.pm_r.metrics().bad_mac1_dropped(), 1);
+    assert_eq!(p.pm_r.bad_mac1_inits, (0, Some(0)), "the first is logged");
+    for t in 1..=5u64 {
+        let _ = p.pm_r.on_udp(src, &stranger, t * 1_000);
+    }
+    assert_eq!(p.pm_r.metrics().bad_mac1_dropped(), 6);
+    assert_eq!(p.pm_r.bad_mac1_inits, (5, Some(0)), "counted, not logged");
+    let _ = p.pm_r.on_udp(src, &stranger, 60_000);
+    assert_eq!(
+        p.pm_r.bad_mac1_inits,
+        (0, Some(60_000)),
+        "logged after a minute"
+    );
+    assert_eq!(p.pm_r.metrics().bad_mac1_dropped(), 7);
+    assert_eq!(
+        p.pm_r.metrics().snapshot(&[]).crypto.handshake_failures,
+        failures_before
+    );
+}
+
+/// The fallback past the global over-budget allowance: one stale capture
+/// replayed from 40 source ports, below the load threshold. Every port has
+/// its own over-budget allowance, so together they use up the global one.
+/// With `obf_psk` nothing is sent back and the load count stays low;
+/// without it, the fallback answers as for a stale Init, with a cookie.
+#[test]
+fn a_capture_replayed_from_many_ports_meets_the_stale_fallback() {
+    for obf in [false, true] {
+        let mut p = pair(obf);
+        let captured = first_init(&mut p);
+        assert_eq!(udp(p.pm_r.on_udp(p.ep_i, &captured, 0)).len(), 1);
+        p.pm_r.drop_session(0, 1);
+        let mut replies = 0usize;
+        let mut cookies = 0usize;
+        // 8 sightings spend the ephemeral's budget, then 40 ports send
+        // their 2 over-budget Inits each (80 > the global 16) at once.
+        for n in 0..(8 + 80u16) {
+            let port = 20_000 + n / 2;
+            let src = SocketAddr::from(([203, 0, 113, 80], port));
+            for d in udp(p.pm_r.on_udp(src, &captured, 10)) {
+                replies += 1;
+                if !obf && d.bytes[0] == PacketType::HandshakeCookie as u8 {
+                    cookies += 1;
+                }
+            }
+        }
+        let counted = p.pm_r.handshake_load.current;
+        assert!(
+            counted <= super::cookie_limit::REPEAT_BURST + 1,
+            "{counted} counted"
+        );
+        assert!(counted < DEFAULT_COOKIE_THRESHOLD);
+        if obf {
+            assert_eq!(replies, 0, "nothing back under obf_psk");
+        } else {
+            // Every replay is a stale Init answered with a cookie: the 7
+            // left in the ephemeral's budget and the 16 of the global
+            // allowance after a full handshake attempt, the rest by the
+            // fallback, without one.
+            assert_eq!(replies, 88, "every replay gets a cookie");
+            assert_eq!(cookies, replies, "and nothing else");
+        }
+        assert!(matches!(p.pm_r.peers[0].state, PeerSessionState::Idle));
+    }
 }

@@ -708,9 +708,12 @@ pub struct PeerManager {
     cookie_on_stale: Option<bool>,
     /// #566: per-source budget of Inits that echo a valid cookie.
     cookie_sources: cookie_limit::CookieSourceLimit,
-    /// #566: how often each Init ephemeral has been seen; replays past a
-    /// few are neither counted toward the load threshold nor answered.
+    /// #566: how often each Init ephemeral has been seen (Inits without a
+    /// cookie valid for their source); past a few, an Init is not counted
+    /// toward the load threshold (see `cookie_limit`).
     init_repeats: cookie_limit::InitRepeatLimit,
+    /// #566: what an Init over its ephemeral's budget may still get.
+    over_budget: cookie_limit::OverBudgetLimit,
     /// #566: the wire length of the Init the cookie reply now in `egress`
     /// answers. The reply's padding never takes it past this.
     cookie_reply_cap: usize,
@@ -904,6 +907,23 @@ impl HandshakeLoad {
     /// Count one Init at `now_ms`, then say whether either window is over
     /// `threshold` (`0`: always).
     pub(super) fn note(&mut self, now_ms: u64, threshold: u32) -> bool {
+        self.roll(now_ms);
+        self.current = self.current.saturating_add(1);
+        self.over(threshold)
+    }
+
+    /// Whether either window is over `threshold` at `now_ms`, without
+    /// counting anything.
+    pub(super) fn loaded(&mut self, now_ms: u64, threshold: u32) -> bool {
+        self.roll(now_ms);
+        self.over(threshold)
+    }
+
+    fn over(&self, threshold: u32) -> bool {
+        threshold == 0 || self.current > threshold || self.previous > threshold
+    }
+
+    fn roll(&mut self, now_ms: u64) {
         let w = now_ms / 1_000;
         if w != self.window {
             self.previous = if w == self.window + 1 {
@@ -914,8 +934,6 @@ impl HandshakeLoad {
             self.current = 0;
             self.window = w;
         }
-        self.current = self.current.saturating_add(1);
-        threshold == 0 || self.current > threshold || self.previous > threshold
     }
 }
 
@@ -1141,6 +1159,7 @@ impl PeerManager {
             },
             cookie_sources: cookie_limit::CookieSourceLimit::new(),
             init_repeats: cookie_limit::InitRepeatLimit::new(),
+            over_budget: cookie_limit::OverBudgetLimit::new(),
             cookie_reply_cap: 0,
             short_inits: (0, None),
             bad_mac1_inits: (0, None),
