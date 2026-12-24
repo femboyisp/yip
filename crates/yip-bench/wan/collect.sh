@@ -90,7 +90,7 @@ V = {(r["tunnel"], r["profile"], r["param"]): r["value"] for r in rows}
 # the relay, not the tunnel: its loss sweeps are left out. NetBird says "P2P"
 # for a direct path.
 relayed = {t for t, f in facts.items() if re.search(r"relay|derp", f.get("path", ""), re.I)}
-V = {k: v for k, v in V.items() if not (k[0] in relayed and k[1].startswith(("loss_", "burst_")))}
+V = {k: v for k, v in V.items() if not (k[0] in relayed and k[1].startswith(("loss_", "burst_", "sloss_", "sburst_")))}
 order = ["baseline", "yip", "yip-sharded", "yip-obf", "yip-quic", "yip-uring", "yip-xdp", "wireguard", "wireguard-go", "amneziawg", "tailscale",
          "netbird", "nebula", "zerotier", "n2n", "openziti", "netmaker", "openvpn"]
 label = {"baseline": "no tunnel (baseline)", "yip": "yip", "yip-sharded": "yip (4 shards)",
@@ -127,7 +127,11 @@ L.append(f"\nHost tuning, identical on both hosts and for every tunnel: `{facts.
 run = facts.get("run", {})
 L.append(f"Each tunnel runs alone (the previous one is stopped first). TCP runs last {run.get('dur_s', '?')} s; "
          f"UDP offers {run.get('udp_rate', '?')} for {run.get('udp_dur_s', '?')} s; each loss step sends "
-         f"{run.get('ping_count', '?')} pings. Loss is injected with netem on host A's egress to host B only.\n")
+         f"{run.get('ping_count', '?')} pings. Loss is injected with netem on the receiver's ingress (an ifb, "
+         f"receive offloads off), so every packet is drawn on its own; each step is checked against its stated "
+         f"rate and voided if netem saw joined packets or anything dropped outside netem (netem-raw.tsv). "
+         f"Runs before #598's fix put netem on host A's egress, where GSO/TSO batches were dropped whole: "
+         f"not comparable.\n")
 
 L.append("### Tunnels\n")
 L.append("| tunnel | status | version | MTU | path / notes |")
@@ -150,36 +154,42 @@ for t in measured:
         g(t, "cpu_used", "sender_all_cores", "%"), g(t, "cpu_used", "sender_busiest_core", "%"),
         g(t, "cpu_used", "receiver_all_cores", "%"), g(t, "cpu_used", "receiver_busiest_core", "%")))
 
-steps = sorted({int(k[2][len("injected="):-3]) for k in V if k[1] == "loss_goodput"})
-bursts = sorted({k[2] for k in V if k[1] == "burst_goodput"},
-                key=lambda p: float(p.split(",")[0][len("avg="):-3]))
 def loss_table(title, prof, unit, params, show):
     L.append(f"\n{title}\n")
     L.append("| injected | " + " | ".join(label.get(t, t) for t in measured) + " |")
     L.append("|---|" + "|".join("--:" for _ in measured) + "|")
     for p in params:
         L.append(f"| {show(p)} | " + " | ".join(gr(t, prof, p, unit) for t in measured) + " |")
-rnd_p = [f"injected={s}pct" for s in steps]
 rnd_show = lambda p: p[len("injected="):-3] + "%"
-if steps:
-    L.append("\n### Under random loss\n")
-    L.append("netem drops each packet independently (`loss N%`) on A's egress to B. This is "
-             "the easiest loss for FEC to repair; see the burst-loss tables below.")
-    loss_table("TCP goodput, 1 stream (Mbit/s; median of the repeated runs, range in brackets):", "loss_goodput", "", rnd_p, rnd_show)
-    loss_table("Bytes sent on the wire per byte delivered (FEC parity, retransmissions, headers):",
-               "loss_wire_cost", "", rnd_p, rnd_show)
-    loss_table("Loss seen inside the tunnel (ping):", "loss_effective", "%", rnd_p, rnd_show)
-    loss_table("RTT p99 inside the tunnel (ms, replies only):", "loss_rtt_p99", "", rnd_p, rnd_show)
-if bursts:
-    blen = bursts[0].split("burst=")[-1]
-    burst_show = lambda p: p.split(";")[0][len("avg="):-3] + f"% avg, bursts of {blen}"
-    L.append("\n### Under burst loss\n")
-    L.append(f"netem's Gilbert-Elliott model (`loss gemodel`): packets are lost in runs, "
-             f"{blen} packets long on average, at the average rate shown — closer to Wi-Fi, "
-             f"cellular and congested links than independent drops.")
-    loss_table("TCP goodput, 1 stream (Mbit/s):", "burst_goodput", "", bursts, burst_show)
-    loss_table("Bytes sent on the wire per byte delivered:", "burst_wire_cost", "", bursts, burst_show)
-    loss_table("Loss seen inside the tunnel (ping):", "burst_effective", "%", bursts, burst_show)
+# (random-loss prefix, burst prefix, which directions)
+for lp, bp, where in (("loss", "burst", "from A to B only (the data; B's ACKs and feedback get through untouched)"),
+                      ("sloss", "sburst", "in both directions (the data, and the ACKs and feedback back)")):
+    steps = sorted({int(k[2][len("injected="):-3]) for k in V if k[1] == f"{lp}_goodput"})
+    bursts = sorted({k[2] for k in V if k[1] == f"{bp}_goodput"},
+                    key=lambda p: float(p.split(";")[0][len("avg="):-3]))
+    rnd_p = [f"injected={s}pct" for s in steps]
+    if steps:
+        L.append(f"\n### Under random loss, {where.split(' (')[0]}\n")
+        L.append(f"netem drops each packet independently (`loss N%`) {where}. This is "
+                 "the easiest loss for FEC to repair; see the burst-loss tables below. The 0% step has the loss "
+                 "set-up in place (receive offloads off, the ifb) with nothing dropped: its cost against the clean path.")
+        loss_table("TCP goodput, 1 stream (Mbit/s; median of the repeated runs, range in brackets):", f"{lp}_goodput", "", rnd_p, rnd_show)
+        loss_table("Bytes sent on the wire per byte delivered (FEC parity, retransmissions, headers):",
+                   f"{lp}_wire_cost", "", rnd_p, rnd_show)
+        loss_table("Loss seen inside the tunnel (ping):", f"{lp}_effective", "%", rnd_p, rnd_show)
+        loss_table("RTT p99 inside the tunnel (ms, replies only):", f"{lp}_rtt_p99", "", rnd_p, rnd_show)
+    if bursts:
+        blen = bursts[0].split("burst=")[-1]
+        burst_show = lambda p, blen=blen: p.split(";")[0][len("avg="):-3] + f"% avg, bursts of {blen}"
+        L.append(f"\n### Under burst loss, {where.split(' (')[0]}\n")
+        L.append(f"netem's Gilbert-Elliott model (`loss gemodel`): packets are lost in runs, "
+                 f"{blen} packets long on average (the measured mean is in netem-calibration.tsv), at the average "
+                 f"rate shown, {where} — closer to Wi-Fi, cellular and congested links than independent drops.")
+        loss_table("TCP goodput, 1 stream (Mbit/s):", f"{bp}_goodput", "", bursts, burst_show)
+        loss_table("Bytes sent on the wire per byte delivered:", f"{bp}_wire_cost", "", bursts, burst_show)
+        loss_table("Loss seen inside the tunnel (ping):", f"{bp}_effective", "%", bursts, burst_show)
+bursts = sorted({k[2] for k in V if k[1] == "burst_goodput"},
+                key=lambda p: float(p.split(";")[0][len("avg="):-3]))
 L.append("\n— = not measured. OpenZiti does not carry ICMP, so its ping rows are empty"
          + (f"; {', '.join(label.get(t, t) for t in sorted(relayed))} ran over a relay, which the injected loss does not touch, so their loss rows are left out." if relayed else "."))
 L.append("\nReproduce: `crates/yip-bench/wan/aws-up.sh && ./provision.sh && ./run-wan-bench.sh && ./collect.sh && ./aws-down.sh`.")
@@ -199,7 +209,7 @@ splice(os.path.join(root, "crates/yip-bench/RESULTS.md"), "<!-- WAN-BENCHMARK-ST
 # README: the headline table only.
 R = [f"<!-- generated by crates/yip-bench/wan/collect.sh; full results in crates/yip-bench/RESULTS.md -->",
      f"*{ha} ↔ {hb}, {facts.get('path', {}).get('rtt_ms', '?')} ms RTT, measured {date[:10]} at yip `{commit}`.*\n",
-     "| tunnel | TCP 1 stream | TCP 4 streams | TCP @1% random loss | TCP @5% random loss | TCP @5% burst loss | wire bytes per delivered byte @5% random |",
+     "| tunnel | TCP 1 stream | TCP 4 streams | TCP @1% random loss (A→B) | TCP @5% random loss (A→B) | TCP @5% burst loss (A→B) | wire bytes per delivered byte @5% random (A→B) |",
      "|---|--:|--:|--:|--:|--:|--:|"]
 b5 = next((p for p in bursts if p.startswith("avg=5pct")), None)
 for t in measured:

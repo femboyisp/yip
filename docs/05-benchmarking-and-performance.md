@@ -217,10 +217,23 @@ each tunnel:
 - CPU on both hosts during a 4-stream run: all-core average **and the busiest core**, which shows
   when a single-threaded tunnel is CPU-bound;
 - a **random-loss** sweep (0, 1, 3, 5, 10 %): `tc netem loss N%` drops each packet independently
-  on host A's egress to host B only, so the outer tunnel packets lose them and SSH does not;
+  on the **receiver's ingress** (`crates/yip-bench/wan/loss-lib.sh`): packets from the other host
+  are redirected to an ifb and netem sits on it, so it sees single frames after the NIC, never a
+  GSO/TSO batch, and SSH from host A is not touched. Receive offloads (GRO, GRO list, UDP GRO
+  forwarding, hardware GRO, LRO) are turned off on the receiver for the whole sweep, 0% step
+  included, read back, and restored afterwards. `LOSS_DIRS` picks the sweeps: `ab` (A→B only, as
+  in runs before #598, but now on single packets) and `both` (both directions, so ACKs are lost
+  too; the fairer headline);
 - a **burst-loss** sweep (1, 3, 5 % on average): netem's Gilbert-Elliott model (`loss gemodel`)
   drops packets in runs averaging 4 packets, the way Wi-Fi, cellular and congested queues lose
-  them;
+  them; a sequenced UDP probe measures the mean burst length actually produced;
+- every step is checked: loss measured from the netem and mirred counters within 20% (never below
+  four standard deviations) of the stated rate, no batches reaching netem, no drops outside netem
+  (NIC `rx_dropped`/`rx_missed`/`rx_fifo`, and on ENA the `*_allowance_exceeded` counters), the
+  offloads still off, and enough packets to tell the stated rate from none. A step that fails is
+  void: its numbers are withheld and `netem-raw.tsv` says why. Before each sweep a probe at 0%
+  measures the path's own loss; a path that loses packets voids that sweep. Contenders that take
+  frames before tc (AF_XDP, DPDK) are not loss-tested;
 - at every loss step: loss and RTT p50/p99 seen by ping inside the tunnel, single-stream TCP
   goodput, and the **wire cost**: bytes A sent toward B (an nftables counter at OUTPUT, before
   netem drops anything) per byte iperf3 delivered. It shows what FEC parity, retransmissions and
