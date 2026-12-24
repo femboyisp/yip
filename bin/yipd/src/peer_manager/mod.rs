@@ -789,10 +789,29 @@ pub struct PeerManager {
     name_table: std::sync::Arc<NameTable>,
     /// Local device name (CA-pinned cert name, configured `device_name`, or renamed value).
     local_device_name: Option<String>,
-    /// Configured mesh network name for DNS display (default `"yip"`).
-    network_name: String,
+    /// Explicit local `network_name` override from config (takes precedence over controller `mesh_name`).
+    local_network_name: Option<String>,
+    /// Vetted controller-supplied `mesh_name` from `NetmapDelta.dns` (#375).
+    ctrl_mesh_name: Option<String>,
+    /// Vetted controller-supplied split-DNS rules from `NetmapDelta.dns` (#375).
+    ctrl_split_dns: Vec<yip_dns::split::SplitDnsRule>,
     /// Configured DNS suffix (default `"internal"`).
     dns_suffix: String,
+    /// Optional unified DNS stub server handle (shard 0 / single-shard only).
+    /// Swapped off the hot path; never touched by dataplane/sharding locks.
+    dns_handle: Option<std::sync::Arc<crate::dns::DnsHandle>>,
+    /// Locally configured split-DNS rules (merged with `ctrl_split_dns`).
+    local_split_dns: Vec<yip_dns::split::SplitDnsRule>,
+    /// Configured host OS DNS mode (`dns_mode=`).
+    dns_mode: crate::config::DnsMode,
+    /// Configured `dns_allow_cidrs=` for the DNS stub server.
+    dns_allow_cidrs: Vec<crate::config::IpCidr>,
+    /// Startup `dns_listen=` setting for `reload_config` restart-required checks.
+    configured_dns_listen: Option<SocketAddr>,
+    /// Startup `effective_dns_enabled()` for `reload_config` restart-required checks.
+    configured_dns_enabled: bool,
+    /// Whether we already emitted the exit-node + `dns_mode=none` warning.
+    exit_dns_warned: bool,
     /// Count of successful local renames performed on this manager.
     rename_count: u64,
     /// Monotonic timestamp of the last static-mode (`membership.is_none()`) rename.
@@ -1096,8 +1115,17 @@ impl PeerManager {
             ctrl_cert_names: HashMap::new(),
             name_table: std::sync::Arc::new(NameTable::default()),
             local_device_name: initial_local_device_name,
-            network_name: crate::config::DEFAULT_NETWORK_NAME.to_string(),
+            local_network_name: None,
+            ctrl_mesh_name: None,
+            ctrl_split_dns: Vec::new(),
             dns_suffix: crate::config::DEFAULT_DNS_SUFFIX.to_string(),
+            dns_handle: None,
+            local_split_dns: Vec::new(),
+            dns_mode: crate::config::DnsMode::None,
+            dns_allow_cidrs: Vec::new(),
+            configured_dns_listen: None,
+            configured_dns_enabled: false,
+            exit_dns_warned: false,
             rename_count: 0,
             last_static_rename_ms: None,
         };
@@ -2344,10 +2372,10 @@ impl PeerManager {
     pub fn set_naming_config(
         &mut self,
         device_name: Option<String>,
-        network_name: String,
+        network_name: Option<String>,
         dns_suffix: String,
     ) {
-        self.network_name = network_name;
+        self.local_network_name = network_name;
         self.dns_suffix = dns_suffix;
         let pinned = self
             .membership
@@ -2370,14 +2398,88 @@ impl PeerManager {
             .or_else(|| self.local_device_name.clone())
     }
 
-    /// Configured mesh network name (default `"yip"`).
+    /// Effective mesh network name: local `network_name` override > controller `mesh_name` > `"yip"`.
     pub fn network_name(&self) -> &str {
-        &self.network_name
+        self.local_network_name
+            .as_deref()
+            .or(self.ctrl_mesh_name.as_deref())
+            .unwrap_or(crate::config::DEFAULT_NETWORK_NAME)
+    }
+
+    /// Vetted controller-supplied split-DNS rules (#375).
+    pub fn ctrl_split_dns(&self) -> &[yip_dns::split::SplitDnsRule] {
+        &self.ctrl_split_dns
+    }
+
+    /// Vetted controller-supplied mesh network name, if any (#375).
+    pub fn ctrl_mesh_name(&self) -> Option<&str> {
+        self.ctrl_mesh_name.as_deref()
     }
 
     /// Configured mesh DNS suffix (default `"internal"`).
     pub fn dns_suffix(&self) -> &str {
         &self.dns_suffix
+    }
+
+    /// Attach the running unified DNS stub server handle (single-shard or shard 0).
+    pub fn set_dns(
+        &mut self,
+        handle: std::sync::Arc<crate::dns::DnsHandle>,
+        local_split_dns: Vec<yip_dns::split::SplitDnsRule>,
+        dns_mode: crate::config::DnsMode,
+        allow_cidrs: Vec<crate::config::IpCidr>,
+        configured_dns_listen: Option<SocketAddr>,
+    ) {
+        self.dns_handle = Some(handle);
+        self.local_split_dns = local_split_dns;
+        self.dns_mode = dns_mode;
+        self.dns_allow_cidrs = allow_cidrs;
+        self.configured_dns_listen = configured_dns_listen;
+        self.configured_dns_enabled = true;
+        self.sync_dns_snapshot();
+    }
+
+    /// Return the attached DNS stub server handle, if active.
+    pub fn dns_handle(&self) -> Option<std::sync::Arc<crate::dns::DnsHandle>> {
+        self.dns_handle.as_ref().map(std::sync::Arc::clone)
+    }
+
+    /// Returns `true` if any active peer/controller route is a default exit route (`0.0.0.0/0` or `::/0`).
+    fn has_active_exit_route(&self) -> bool {
+        let v4_exit = self
+            .ctrl_routes_v4
+            .values()
+            .chain(self.static_allowed_v4.values())
+            .any(|routes| routes.iter().any(|&(_, prefix)| prefix == 0));
+        let v6_exit = self
+            .ctrl_routes_v6
+            .values()
+            .chain(self.static_allowed_v6.values())
+            .any(|routes| routes.iter().any(|&(_, prefix)| prefix == 0));
+        v4_exit || v6_exit
+    }
+
+    /// Push a fresh immutable `DnsSnapshot` to the background DNS stub server
+    /// whenever `NameTable`, split-DNS rules, or naming config change.
+    fn sync_dns_snapshot(&mut self) {
+        let has_exit = self.has_active_exit_route();
+        if has_exit && self.dns_mode == crate::config::DnsMode::None && !self.exit_dns_warned {
+            crate::dns::warn_exit_node_without_os_dns(true, self.dns_mode);
+            self.exit_dns_warned = true;
+        }
+        let Some(ref handle) = self.dns_handle else {
+            return;
+        };
+        let mesh_domain = format!("{}.{}", self.network_name(), self.dns_suffix());
+        let split =
+            yip_dns::split::SplitDnsTable::build(&self.local_split_dns, &self.ctrl_split_dns);
+        handle.update_peer_state(
+            std::sync::Arc::clone(&self.name_table),
+            mesh_domain,
+            self.local_ipv4,
+            split,
+            self.dns_allow_cidrs.clone(),
+        );
     }
 
     /// Number of successful local renames performed on this manager.
@@ -2520,6 +2622,7 @@ impl PeerManager {
         self.metrics
             .set_naming_collisions(table.collision_count() as u64);
         self.name_table = table;
+        self.sync_dns_snapshot();
     }
 
     /// Rename this node's local device name, updating `NameTable`, metrics, and
@@ -2864,6 +2967,7 @@ impl PeerManager {
             keepalive: delta.keepalive,
             // Checked where it is used (`set_relay_list`); workers ignore it.
             relays: delta.relays.clone(),
+            dns: None,
         };
         if delta.keepalive {
             return out;
@@ -2999,6 +3103,76 @@ impl PeerManager {
                     out.remove_peers.push(h.clone());
                 }
             }
+        }
+        if let Some(ref dns_cfg) = delta.dns {
+            let mut self_ips = vec![
+                std::net::IpAddr::V6(node_addr(&self.local_pub)),
+                std::net::IpAddr::V4(Ipv4Addr::LOCALHOST),
+                std::net::IpAddr::V6(std::net::Ipv6Addr::LOCALHOST),
+                std::net::IpAddr::V4(Ipv4Addr::new(127, 0, 0, 53)),
+                std::net::IpAddr::V4(Ipv4Addr::new(127, 0, 0, 54)),
+            ];
+            if let Some((ip4, _)) = self.local_ipv4 {
+                self_ips.push(std::net::IpAddr::V4(ip4));
+            }
+            if let Some(listen) = self.configured_dns_listen {
+                self_ips.push(listen.ip());
+            }
+            if let Some(listen) = self
+                .dns_handle
+                .as_ref()
+                .and_then(|h| h.actual_listen_addr())
+            {
+                self_ips.push(listen.ip());
+            }
+            let mesh_name = dns_cfg
+                .mesh_name
+                .as_deref()
+                .and_then(|n| yip_membership::names::validate_label(n).ok());
+            let mut seen_domains = HashSet::new();
+            let mut vetted_rules = Vec::with_capacity(
+                dns_cfg
+                    .split_dns
+                    .len()
+                    .min(yip_dns::split::MAX_SPLIT_DNS_RULES),
+            );
+            for rule in &dns_cfg.split_dns {
+                if vetted_rules.len() >= yip_dns::split::MAX_SPLIT_DNS_RULES {
+                    break;
+                }
+                let Ok(domain) = yip_dns::split::validate_domain(&rule.domain) else {
+                    continue;
+                };
+                if !seen_domains.insert(domain.clone()) {
+                    continue;
+                }
+                let mut seen_ups = HashSet::new();
+                let mut upstreams = Vec::with_capacity(
+                    rule.upstreams
+                        .len()
+                        .min(yip_dns::split::MAX_SPLIT_DNS_UPSTREAMS),
+                );
+                for raw in &rule.upstreams {
+                    if upstreams.len() >= yip_dns::split::MAX_SPLIT_DNS_UPSTREAMS {
+                        break;
+                    }
+                    let Ok(addr) = yip_dns::split::parse_and_validate_upstream(raw, &self_ips)
+                    else {
+                        continue;
+                    };
+                    if seen_ups.insert(addr) {
+                        upstreams.push(addr.to_string());
+                    }
+                }
+                if upstreams.is_empty() {
+                    continue;
+                }
+                vetted_rules.push(yip_proto::ctrl::CtrlSplitDnsRule { domain, upstreams });
+            }
+            out.dns = Some(yip_proto::ctrl::CtrlDnsConfig {
+                mesh_name,
+                split_dns: vetted_rules,
+            });
         }
         out
     }
@@ -3143,6 +3317,51 @@ impl PeerManager {
             } else {
                 self.ctrl_cert_names.remove(&pk);
             }
+        }
+
+        if let Some(ref dns_cfg) = delta.dns {
+            self.ctrl_mesh_name = dns_cfg
+                .mesh_name
+                .as_deref()
+                .and_then(|n| yip_membership::names::validate_label(n).ok());
+            let mut rules = Vec::with_capacity(
+                dns_cfg
+                    .split_dns
+                    .len()
+                    .min(yip_dns::split::MAX_SPLIT_DNS_RULES),
+            );
+            for rule in &dns_cfg.split_dns {
+                if rules.len() >= yip_dns::split::MAX_SPLIT_DNS_RULES {
+                    break;
+                }
+                let Ok(domain) = yip_dns::split::validate_domain(&rule.domain) else {
+                    continue;
+                };
+                let mut upstreams = Vec::with_capacity(
+                    rule.upstreams
+                        .len()
+                        .min(yip_dns::split::MAX_SPLIT_DNS_UPSTREAMS),
+                );
+                for raw in &rule.upstreams {
+                    if upstreams.len() >= yip_dns::split::MAX_SPLIT_DNS_UPSTREAMS {
+                        break;
+                    }
+                    if let Ok(addr) = yip_dns::split::parse_and_validate_upstream(raw, &[]) {
+                        if !upstreams.contains(&addr) {
+                            upstreams.push(addr);
+                        }
+                    }
+                }
+                if upstreams.is_empty() {
+                    continue;
+                }
+                rules.push(yip_dns::split::SplitDnsRule {
+                    domain,
+                    upstreams,
+                    origin: yip_dns::split::RuleOrigin::Controller,
+                });
+            }
+            self.ctrl_split_dns = rules;
         }
 
         self.refresh_allowed_ips();
@@ -3891,6 +4110,18 @@ impl PeerManager {
             );
             restart_required.push("rendezvous_secondary");
         }
+        if self.shard_id == 0 && new_config.effective_dns_enabled() != self.configured_dns_enabled {
+            eprintln!(
+                "reload_config: dns enabled state changed; keeping current DNS server state (restart required)"
+            );
+            restart_required.push("dns");
+        }
+        if self.shard_id == 0 && new_config.dns_listen != self.configured_dns_listen {
+            eprintln!(
+                "reload_config: dns_listen changed; keeping current DNS bind address (restart required)"
+            );
+            restart_required.push("dns_listen");
+        }
 
         // Keep the node's own config path when another file was named: the
         // controller state is found from it.
@@ -4051,15 +4282,20 @@ impl PeerManager {
             &reload_v4,
         );
 
-        // 6. Update naming metadata (`network_name`, `dns_suffix`, `device_name`).
-        let new_network_name = new_config
-            .network_name
-            .clone()
-            .unwrap_or_else(|| crate::config::DEFAULT_NETWORK_NAME.to_string());
-        if self.network_name != new_network_name {
-            self.network_name = new_network_name;
+        // 6. Update naming & DNS metadata (`network_name`, `dns_suffix`, `device_name`, `split_dns`, `dns_allow_cidrs`, `dns_mode`).
+        if self.local_network_name != new_config.network_name {
+            self.local_network_name = new_config.network_name.clone();
         }
         self.dns_suffix = new_config.dns_suffix.clone();
+        self.local_split_dns = new_config.split_dns.clone();
+        self.dns_allow_cidrs = new_config.dns_allow_cidrs.clone();
+        let dns_mode_changed = self.dns_mode != new_config.dns_mode;
+        if dns_mode_changed {
+            self.dns_mode = new_config.dns_mode;
+            if self.dns_mode != crate::config::DnsMode::None {
+                self.exit_dns_warned = false;
+            }
+        }
         if let Some(ref new_name) = new_config.device_name {
             if self.local_device_name.as_deref() != Some(new_name.as_str()) {
                 let now_ms = self
@@ -4075,6 +4311,11 @@ impl PeerManager {
         }
 
         self.rebuild_name_table();
+        if dns_mode_changed {
+            if let Some(ref handle) = self.dns_handle {
+                handle.reconcile_os_dns(self.dns_mode);
+            }
+        }
         self.metrics
             .update_shard_peer_stats(self.shard_id, self.list_peers());
 

@@ -14,6 +14,7 @@ pub mod ctrl_routes;
 pub mod ctrl_state;
 pub mod ctrl_verify;
 pub mod dataplane;
+pub mod dns;
 mod epoch;
 pub mod flow;
 pub mod handshake;
