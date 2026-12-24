@@ -911,6 +911,75 @@ pub(crate) fn bind_attempts(try_zero_copy: bool, try_copy: bool, opts: BindOpts)
     v
 }
 
+/// An error with what was being done in front, its cause kept as the
+/// source so [`os_errno`] still finds the errno.
+#[derive(Debug)]
+struct Context {
+    what: String,
+    source: io::Error,
+}
+
+impl std::fmt::Display for Context {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}: {}", self.what, self.source)
+    }
+}
+
+impl std::error::Error for Context {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(&self.source)
+    }
+}
+
+/// `e` with `what` in front ("queue 3: ..."), of the same kind, its errno
+/// still reachable through [`os_errno`].
+pub fn with_context(what: impl Into<String>, e: io::Error) -> io::Error {
+    io::Error::new(
+        e.kind(),
+        Context {
+            what: what.into(),
+            source: e,
+        },
+    )
+}
+
+/// The OS errno of `e`, or of the error [`with_context`] wrapped in it.
+pub fn os_errno(e: &io::Error) -> Option<i32> {
+    e.raw_os_error().or_else(|| {
+        e.get_ref()
+            .and_then(|i| i.downcast_ref::<Context>())
+            .and_then(|c| os_errno(&c.source))
+    })
+}
+
+/// Whether `e` is `EBUSY`: an AF_XDP queue still held, as by a socket closed
+/// moments ago (the kernel frees its queue asynchronously), and not a
+/// refused mode.
+pub fn is_busy(e: &io::Error) -> bool {
+    os_errno(e) == Some(libc::EBUSY)
+}
+
+/// Call `f` until it returns anything but `EBUSY`, at most `tries` times
+/// (at least once), `pause` apart. Shared by every AF_XDP bind that can
+/// meet a queue still being freed: startup, and switching modes at run
+/// time.
+pub fn retry_busy<T>(
+    tries: u32,
+    pause: std::time::Duration,
+    mut f: impl FnMut() -> io::Result<T>,
+) -> io::Result<T> {
+    let mut left = tries.max(1);
+    loop {
+        match f() {
+            Err(e) if is_busy(&e) && left > 1 => {
+                left -= 1;
+                std::thread::sleep(pause);
+            }
+            r => return r,
+        }
+    }
+}
+
 /// How a run of bind attempts ended ([`try_binds`]).
 #[derive(Debug)]
 pub(crate) enum BindTry {
@@ -1889,6 +1958,49 @@ impl Drop for XskSocket {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn busy_binds_are_retried_a_bounded_number_of_times() {
+        let z = std::time::Duration::ZERO;
+        let e = |n| io::Error::from_raw_os_error(n);
+        let mut calls = 0;
+        let r: io::Result<()> = retry_busy(3, z, || {
+            calls += 1;
+            Err(e(libc::EBUSY))
+        });
+        assert!(is_busy(&r.unwrap_err()));
+        assert_eq!(calls, 3, "gives up after `tries`");
+        let mut calls = 0;
+        let r = retry_busy(5, z, || {
+            calls += 1;
+            if calls < 3 {
+                Err(e(libc::EBUSY))
+            } else {
+                Ok(calls)
+            }
+        });
+        assert_eq!(r.unwrap(), 3);
+        let mut calls = 0;
+        let r: io::Result<()> = retry_busy(5, z, || {
+            calls += 1;
+            Err(e(libc::EINVAL))
+        });
+        assert_eq!(r.unwrap_err().raw_os_error(), Some(libc::EINVAL));
+        assert_eq!(calls, 1, "anything but EBUSY is final");
+        let mut calls = 0;
+        let _ = retry_busy(0, z, || -> io::Result<()> {
+            calls += 1;
+            Err(e(libc::EBUSY))
+        });
+        assert_eq!(calls, 1, "at least once");
+        // The errno survives added context, twice over.
+        let w = with_context("queue 2", with_context("bind", e(libc::EBUSY)));
+        assert_eq!(w.to_string(), format!("queue 2: bind: {}", e(libc::EBUSY)));
+        assert_eq!(w.kind(), e(libc::EBUSY).kind());
+        assert!(is_busy(&w));
+        assert_eq!(os_errno(&io::Error::other("no errno")), None);
+        assert!(!is_busy(&with_context("q", e(libc::EINVAL))));
+    }
 
     #[test]
     fn a_busy_queue_stops_the_bind_attempts_instead_of_weakening_them() {
