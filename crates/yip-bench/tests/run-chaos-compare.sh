@@ -66,7 +66,7 @@
 #   * every profile with jitter reorders most packets, without a rate too:
 #     each one gets its own delay, so later packets overtake earlier ones.
 #     Measured at 4000 packets/s: jitter-normal 85%, jitter-pareto 95%, lte
-#     95%, starlink 92%, wifi-lossy 85%, metro-congested 97% of packets
+#     95%, starlink 91%, wifi-lossy 85%, metro-congested 97% of packets
 #     arrived before one with a lower sequence number. So lte, starlink and
 #     wifi-lossy are not in-order links, and metro-congested's `reorder 2%` is
 #     lost in its jitter. duplicate reordered 0.04% on loopback (a duplicate

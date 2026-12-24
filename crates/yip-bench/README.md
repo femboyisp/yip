@@ -340,8 +340,9 @@ spirit of [Comcast](https://github.com/tylertreat/comcast).
 netem does not sit on the endpoints' own veths. A UDP GSO skb (yipd sends
 batches of up to 32 datagrams) passes a qdisc whole and is only split after
 it, so netem there drops whole batches and counts each as one drop: with yipd,
-`loss 1%` on the sender's veth showed as 0.04% in netem's counters, offloads off
-or not, while about 1% of datagrams were lost, in bursts of a whole batch. Each pair is
+`loss 1%` on the sender's veth showed as 0.043% in netem's counters, offloads off,
+while 1.040% of the datagrams were lost, in bursts of a whole batch (one run, raw
+output in [`results/598-netem/`](results/598-netem/)). Each pair is
 therefore linked through a wire namespace (`netem_wire_link` in
 `tests/netem-lib.sh`): endpoint veth, bridge, endpoint veth, with offloads off
 at the ends and GRO off on the bridge's ports. netem and tbf sit on the
@@ -360,7 +361,7 @@ every summary.
 | `corrupt` | `delay 5ms corrupt 0.3%` | - | 0 | 0 |
 | `rate-50mbit` | `delay 5ms` | `rate 50mbit burst 32kbit latency 50ms` | 0 | 0 |
 | `lte` | `delay 30ms 10ms distribution normal loss 0.5%` | `rate 40mbit burst 64kbit latency 60ms` | 0.5% | 95% |
-| `starlink` | `delay 20ms 6ms distribution normal loss gemodel 0.7576% 75% 100% 0%` | `rate 100mbit burst 128kbit latency 50ms` | 1% | 92% |
+| `starlink` | `delay 20ms 6ms distribution normal loss gemodel 0.7576% 75% 100% 0%` | `rate 100mbit burst 128kbit latency 50ms` | 1% | 91% |
 | `wifi-lossy` | `delay 4ms 3ms distribution normal loss gemodel 2.3196% 75% 100% 0% duplicate 0.5% corrupt 0.1%` | `rate 20mbit burst 32kbit latency 40ms` | 3% | 85% |
 | `metro-congested` | `delay 15ms 8ms distribution pareto loss 0.5% reorder 2%` | `rate 10mbit burst 16kbit latency 150ms` | 0.5% | 97% |
 
@@ -369,7 +370,8 @@ and reordered columns are what netem did on a wire on Linux 6.18, with each
 profile's full spec and tbf (`tests/netem-check.sh --profiles`: qdisc counters
 over 300,000 packets; a sequenced probe of 20,000 packets at 4,000 packets/s,
 where a packet counts as reordered if it arrived before one with a lower
-sequence number). Every run measures loss and reorder again, per profile and
+sequence number). The raw output of that run, with commit, kernel and command,
+is in [`results/598-netem/`](results/598-netem/). Every run measures loss and reorder again, per profile and
 direction, and checks that no GSO batches reached netem (mean bytes per skb at
 most one frame, and netem saw no more packets than entered the wire), that
 nothing dropped on the path outside netem, that the offloads are still off and

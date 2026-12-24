@@ -442,7 +442,19 @@ if [ "$(id -u)" -ne 0 ] && sudo -n true 2>/dev/null; then
     set -e
     assert_eq "sudo: link to a directory refused" "1" "$rc"
     assert_eq "sudo: nothing written through the link" "0" "$(find "$OD/elsewhere" -mindepth 1 | wc -l)"
-    sudo -n rm -rf -- "$SW"
+    # Logged in as root without sudo (no SUDO_UID): root writes itself, only
+    # where the whole path is root's and closed to other users.
+    RB="$(sudo -n mktemp -d)"          # root's, 0700, under sticky /tmp
+    sudo -n sh -c 'mkdir -m 0777 "$1/open" "$1/open/x" 2>/dev/null; chmod 0777 "$1/open"; mkdir -m 1777 "$1/sticky"; mkdir -m 0755 "$1/sticky/mine"' _ "$RB"
+    rootpub() { if sudo -n env -u SUDO_UID -u SUDO_GID -u SUDO_USER bash -c 'source "$1"; oracle_publish "$2" "$3"' _ "$ORACLE_SCRIPT" "$SW" "$1" >/dev/null 2>&1; then echo published; else echo refused; fi; }
+    assert_eq "root, no sudo: root's own folder accepted" "published" "$(rootpub "$RB/out")"
+    assert_eq "root, no sudo: results stay root's" "0" "$(sudo -n stat -c %u "$RB/out/verdict-summary.md")"
+    assert_eq "root, no sudo: folder under a sticky root folder accepted" "published" "$(rootpub "$RB/sticky/mine/out")"
+    assert_eq "root, no sudo: folder another user owns refused" "refused" "$(rootpub "$TMP_TEST_DIR/rootout")"
+    assert_eq "root, no sudo: folder under a world-writable parent refused" "refused" "$(rootpub "$RB/open/x/out")"
+    assert_eq "root, no sudo: nothing created under the refused paths" "absent absent" \
+        "$([ -e "$TMP_TEST_DIR/rootout" ] && echo present || echo absent) $(sudo -n test -e "$RB/open/x/out" && echo present || echo absent)"
+    sudo -n rm -rf -- "$SW" "$RB"
 elif [ "${ORACLE_SUDO_TEST:-0}" = 1 ]; then
     echo "  [FAIL] ORACLE_SUDO_TEST=1, but passwordless sudo is not available"; exit 1
 else

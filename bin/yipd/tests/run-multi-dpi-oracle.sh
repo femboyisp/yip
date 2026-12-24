@@ -1467,10 +1467,39 @@ oracle_out_dir_is_link() {
     [ -L "$d" ]
 }
 
+# oracle_root_dir_safe <dir>: for a run as root without sudo, where root
+# itself writes the results: true if every existing folder on <dir>'s
+# canonical path belongs to root and no other user can write it (a sticky
+# folder such as /tmp is fine), and <dir> itself, if it exists, is a folder
+# that only root can write. So no other user can redirect what root writes.
+oracle_root_dir_safe() {
+    local d="${1:?Usage: oracle_root_dir_safe <dir>}" c owner perm
+    while [ ! -e "$d" ] && [ ! -L "$d" ]; do d="$(dirname -- "$d")"; done
+    c="$(realpath -e -- "$d")" || return 1
+    if [ "$c" = "$(realpath -m -- "${1}")" ]; then
+        perm="$(stat -c %A -- "$c")"
+        [ -d "$c" ] && [ "${perm:5:1}" != w ] && [ "${perm:8:1}" != w ] || return 1
+    fi
+    while :; do
+        owner="$(stat -c %u -- "$c")" || return 1
+        perm="$(stat -c %A -- "$c")" || return 1
+        [ "$owner" = 0 ] || return 1
+        if { [ "${perm:5:1}" = w ] || [ "${perm:8:1}" = w ]; } && [ "${perm:9:1}" != t ] && [ "${perm:9:1}" != T ]; then
+            return 1
+        fi
+        [ "$c" = / ] && return 0
+        c="$(dirname -- "$c")"
+    done
+}
+
+# oracle_by_sudo: true if we are root by sudo for another user (results are
+# then handed over as that user).
+oracle_by_sudo() { [ "$(id -u)" -eq 0 ] && [ -n "${SUDO_UID:-}" ] && [ "$SUDO_UID" != 0 ]; }
+
 # oracle_as_caller <cmd...>: run <cmd> as the user who ran sudo (SUDO_UID,
 # SUDO_GID, no supplementary groups) when we are root by sudo; else as we are.
 oracle_as_caller() {
-    if [ "$(id -u)" -eq 0 ] && [ -n "${SUDO_UID:-}" ] && [ "$SUDO_UID" != 0 ]; then
+    if oracle_by_sudo; then
         setpriv --reuid "$SUDO_UID" --regid "${SUDO_GID:-$SUDO_UID}" --clear-groups -- "$@"
     else
         "$@"
@@ -1481,7 +1510,9 @@ oracle_as_caller() {
 # <out_dir>. Root never writes there: the work folder is packed as root and
 # unpacked by the calling user (oracle_as_caller), who also creates <out_dir>,
 # so the files are theirs and nothing can be planted for root to follow.
-# Without sudo, root unpacks into its own folder. Folders already in
+# As root without sudo, root unpacks itself, and only into a folder whose
+# whole path is root's and closed to other users (oracle_root_dir_safe).
+# Folders already in
 # <out_dir> keep their modes (--no-overwrite-dir); the new files are readable,
 # not writable, by others.
 oracle_publish() {
@@ -1489,6 +1520,10 @@ oracle_publish() {
     find "$work" -mindepth 1 \( -type f -o -type d \) -exec chmod u=rwX,go=rX {} + || return 1
     if oracle_out_dir_is_link "$out"; then
         echo "Error: refusing output directory '$out': it is a symlink" >&2
+        return 1
+    fi
+    if [ "$(id -u)" -eq 0 ] && ! oracle_by_sudo && ! oracle_root_dir_safe "$out"; then
+        echo "Error: refusing output directory '$out' as root: a folder on its path belongs to another user or others can write it" >&2
         return 1
     fi
     oracle_as_caller mkdir -p -- "$out" || return 1
@@ -1575,8 +1610,10 @@ main() {
 
     # Resolve output directory. As root, every file is written into a fresh
     # 0700 work folder of root's; at the end oracle_publish hands the results
-    # to a caller-supplied out_dir as the user who ran sudo. Root never
-    # writes into out_dir, and refuses one that is a symlink.
+    # to a caller-supplied out_dir as the user who ran sudo, so root never
+    # writes into out_dir; it refuses one that is a symlink. Logged in as
+    # root without sudo, root writes the results itself, only into a folder
+    # whose whole path is root's and closed to other users.
     local own_out_dir=false work_dir
     if [ -z "$out_dir" ]; then
         out_dir="$(mktemp -d /tmp/yipd-multi-dpi-oracle.XXXXXX)"
@@ -1585,6 +1622,10 @@ main() {
     elif [ "$(id -u)" -eq 0 ]; then
         if oracle_out_dir_is_link "$out_dir"; then
             echo "Error: refusing output directory '$out_dir': it is a symlink"
+            exit 1
+        fi
+        if ! oracle_by_sudo && ! oracle_root_dir_safe "$out_dir"; then
+            echo "Error: refusing output directory '$out_dir' as root: a folder on its path belongs to another user or others can write it"
             exit 1
         fi
         work_dir="$(mktemp -d)"
