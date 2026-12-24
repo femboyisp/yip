@@ -487,6 +487,7 @@ mod tests {
             cert,
             endpoints: vec![addr("192.0.2.1:8080")],
             seq: 1,
+            tags: Vec::new(),
             sig: [0u8; 64],
         };
         let body = record_signing_body(&record);

@@ -120,6 +120,7 @@ impl PeerManager {
             None => return DispatchOut::None,
         };
         self.reconcile_v4_owners();
+        self.rebuild_name_table();
         if replies.is_empty() {
             return DispatchOut::None;
         }
@@ -212,6 +213,7 @@ impl PeerManager {
             None => return DispatchOut::None,
         };
         self.reconcile_v4_owners();
+        self.rebuild_name_table();
         if replies.is_empty() {
             return DispatchOut::None;
         }
@@ -904,6 +906,7 @@ mod tests {
             cert: big_cert,
             endpoints: vec!["192.0.2.99:6000".parse().unwrap()],
             seq: 1,
+            tags: Vec::new(),
             sig: [0u8; 64],
         };
         big_rec.sig = record_sign(&record_signing_body(&big_rec), &big_sign.to_bytes());
