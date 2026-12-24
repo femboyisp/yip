@@ -36,8 +36,10 @@ const MAX_STARTS_PER_SEC: u8 = 8;
 
 /// How long data from an address that did not answer starts no challenge.
 const SILENT_MS: u64 = 60_000;
-/// Such addresses remembered per peer.
-const MAX_SILENT: usize = 32;
+/// Such addresses remembered per peer. A peer sends data from its shards times
+/// its pool size (4 by default): with more than this many, those that nobody
+/// answers at are asked again sooner.
+const MAX_SILENT: usize = 128;
 /// Challenge ids remembered per peer: more than are sent and acknowledged
 /// within the life of one challenge.
 const MAX_ISSUED: usize = 64;
@@ -47,7 +49,9 @@ const DATA_FROM_GAP_MS: u64 = 50;
 /// leaves an address that did not answer alone for longer ([`SILENT_MS`]).
 const MAX_DATA_FROM_GAP_MS: u64 = 15_000;
 /// Addresses a worker remembers having told of per peer.
-const MAX_TOLD: usize = 32;
+const MAX_TOLD: usize = MAX_SILENT;
+/// The least time between two log lines about one peer's moves.
+const LOG_GAP: std::time::Duration = std::time::Duration::from_secs(10);
 
 /// An address a peer may have moved to.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -82,6 +86,9 @@ pub(super) struct RoamState {
     /// A worker: the addresses it told shard 0 of, and when it may tell again.
     told: Vec<Told>,
     tell_from_ms: u64,
+    /// When a move was last logged, and the moves since.
+    logged: Option<std::time::Instant>,
+    unlogged: u32,
     /// A worker's queue dropped the last `ShardMsg::PeerRoamed`: say it again.
     announce: bool,
 }
@@ -126,6 +133,18 @@ impl RoamState {
         self.add(addr, id, true, now_ms);
     }
 
+    /// An id for a new challenge, from `draw`, that none of the last ones had.
+    /// `answer` forgives those, so whoever got one of them could otherwise try
+    /// it on every new challenge for free, and be right some day.
+    fn fresh_id(&self, mut draw: impl FnMut() -> u16) -> u16 {
+        loop {
+            let id = draw();
+            if !self.issued.contains(&id) {
+                return id;
+            }
+        }
+    }
+
     fn add(&mut self, addr: SocketAddr, id: u16, left: bool, now_ms: u64) {
         if self.candidates.len() >= MAX_CANDIDATES {
             if let Some(oldest) = self.candidates.iter().position(|c| !c.left) {
@@ -151,7 +170,7 @@ impl RoamState {
             0..1_000 => self.starts.1,
             _ => 0,
         };
-        self.candidates.len() < MAX_CANDIDATES / 2
+        self.candidates.iter().filter(|c| !c.left).count() < MAX_CANDIDATES / 2
             && starts < MAX_STARTS_PER_SEC / 2
             && !self.candidates.iter().any(|c| c.addr == addr)
             && !self
@@ -160,9 +179,24 @@ impl RoamState {
                 .any(|&(a, at)| a == addr && now_ms.saturating_sub(at) < SILENT_MS)
     }
 
+    /// The peer moved: how many moves went unlogged before, if this one is to
+    /// be logged. A member with two addresses can move with every round trip.
+    fn log_move(&mut self, now: std::time::Instant) -> Option<u32> {
+        if self
+            .logged
+            .is_some_and(|at| now.duration_since(at) < LOG_GAP)
+        {
+            self.unlogged = self.unlogged.saturating_add(1);
+            return None;
+        }
+        self.logged = Some(now);
+        Some(std::mem::take(&mut self.unlogged))
+    }
+
     /// The peer acknowledged challenge `id` from `src`. A made-up id ends the
     /// challenge of `src`: each one allows a single guess. The id of another
-    /// recent challenge is a late answer to that one, and changes nothing.
+    /// recent challenge is a late answer to that one, and changes nothing: it
+    /// cannot be right here (see [`Self::fresh_id`]).
     fn answer(&mut self, src: SocketAddr, id: u16) -> Answer {
         match self.candidates.iter().position(|c| c.addr == src) {
             Some(at) if self.candidates[at].id == id => {
@@ -311,7 +345,8 @@ impl PeerManager {
     }
 
     fn challenge(&mut self, idx: usize, addr: SocketAddr, now_ms: u64) {
-        if self.peers[idx].roam.start(addr, challenge_id(), now_ms) {
+        let id = self.peers[idx].roam.fresh_id(challenge_id);
+        if self.peers[idx].roam.start(addr, id, now_ms) {
             self.wake_peer(idx);
         }
     }
@@ -325,7 +360,8 @@ impl PeerManager {
             self.announce_roam(idx);
         }
         if let Some(old) = old {
-            self.peers[idx].roam.start_left(old, challenge_id(), now_ms);
+            let id = self.peers[idx].roam.fresh_id(challenge_id);
+            self.peers[idx].roam.start_left(old, id, now_ms);
             self.wake_peer(idx);
         }
     }
@@ -374,10 +410,19 @@ impl PeerManager {
                 self.peers[i].confirmed_endpoint = None;
             }
             self.write_endpoint(idx, Some(addr));
+            let now = std::time::Instant::now();
             if old.map(|o| o.ip()) != Some(addr.ip()) {
-                self.repin_after_roam(idx, std::time::Instant::now());
+                self.repin_after_roam(idx, now);
             }
-            eprintln!("peer_manager: relearn_endpoint: peer {idx} roamed to {addr}");
+            match self.peers[idx].roam.log_move(now) {
+                Some(0) => {
+                    eprintln!("peer_manager: relearn_endpoint: peer {idx} roamed to {addr}");
+                }
+                Some(n) => eprintln!(
+                    "peer_manager: relearn_endpoint: peer {idx} roamed to {addr} ({n} moves before not logged)"
+                ),
+                None => {}
+            }
         }
         self.peers[idx].confirmed_endpoint = Some(addr);
         if let PeerSessionState::Established(epochs) = &mut self.peers[idx].state {
@@ -470,13 +515,37 @@ mod tests {
         assert!(r.data_counts(addr(60), 5_000));
         assert!(r.data_counts(addr(0), 5_000 + SILENT_MS));
         assert!(r.start(addr(0), 1, 5_000), "control still counts");
-        for (p, t) in (100..200).zip((6_000..).step_by(10_000)) {
+        for (p, t) in (100..300).zip((6_000..).step_by(10_000)) {
             r.start(addr(p), 1, t);
             for t in (t..t + 10_000).step_by(100) {
                 r.due(t);
             }
         }
         assert_eq!(r.silent.len(), MAX_SILENT);
+    }
+
+    /// The address the traffic left takes none of the room data has.
+    #[test]
+    fn the_address_left_behind_leaves_data_its_room() {
+        let mut r = RoamState::default();
+        r.start_left(addr(50), 1, 0);
+        for p in 0..2 {
+            assert!(r.data_counts(addr(p), 0), "address {p}");
+            r.start(addr(p), 2, 0);
+        }
+        assert!(!r.data_counts(addr(2), 0));
+    }
+
+    #[test]
+    fn moves_are_logged_sparingly() {
+        let mut r = RoamState::default();
+        let t = std::time::Instant::now();
+        let ms = std::time::Duration::from_millis;
+        assert_eq!(r.log_move(t), Some(0));
+        assert_eq!(r.log_move(t + ms(50)), None);
+        assert_eq!(r.log_move(t + ms(9_999)), None);
+        assert_eq!(r.log_move(t + ms(10_000)), Some(2));
+        assert_eq!(r.log_move(t + ms(20_000)), Some(0));
     }
 
     /// Half the starts a second are for data, and an address that stayed
@@ -514,6 +583,38 @@ mod tests {
             r.candidates.clear();
         }
         assert_eq!(r.issued.len(), MAX_ISSUED);
+    }
+
+    /// Whoever got the last 64 ids and tries each on a new challenge of an
+    /// address that is not its own is never right, even if the random numbers
+    /// repeat themselves.
+    #[test]
+    fn earlier_ids_are_never_right_for_a_new_challenge() {
+        let mut r = RoamState::default();
+        let mut random = (0..100).chain(0..200);
+        for n in 0..100 {
+            let id = r.fresh_id(|| random.next().unwrap());
+            assert_eq!(id, n);
+            assert!(r.start(addr(1), id, u64::from(n) * 1_000));
+            r.candidates.clear();
+        }
+        // It would draw 0..=35 next, which are forgotten.
+        let mut random = random.skip(36);
+        for left in [false, true] {
+            let issued = r.issued.clone();
+            assert_eq!(issued.len(), MAX_ISSUED);
+            let id = r.fresh_id(|| random.next().unwrap());
+            assert!(!issued.contains(&id), "{id} was drawn again");
+            if left {
+                r.start_left(addr(2), id, 200_000);
+            } else {
+                assert!(r.start(addr(2), id, 200_000));
+            }
+            for old in r.issued.clone().into_iter().filter(|&old| old != id) {
+                assert_eq!(r.answer(addr(2), old), Answer::Wrong);
+            }
+            assert_eq!(r.answer(addr(2), id), Answer::Valid, "still asked");
+        }
     }
 
     /// The address the traffic left is asked with all starts spent, and stays
@@ -563,7 +664,7 @@ mod tests {
         assert!(r.tell(addr(2), 90_000));
         assert!(!r.tell(addr(3), 90_049));
         assert!(r.tell(addr(3), 90_050));
-        for (p, t) in (10..100).zip((100_000..).step_by(50)) {
+        for (p, t) in (10..200).zip((100_000..).step_by(50)) {
             assert!(r.tell(addr(p), t));
         }
         assert_eq!(r.told.len(), MAX_TOLD);

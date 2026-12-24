@@ -9006,17 +9006,19 @@ fn workers_report_data_from_elsewhere_sparingly() {
     let new: SocketAddr = "198.51.100.7:40001".parse().unwrap();
     let _ = pair.b[1].drain_shard_msgs().count();
     let mut told = Vec::new();
-    for now in [100, 149, 150, 199, 200] {
+    for now in [100, 149, 150, 199, 200, 250] {
         pair.b[1].heard_data(0, new, now);
         told.push(pair.b[1].drain_shard_msgs().count());
     }
-    assert_eq!(told, [1, 0, 1, 0, 0], "the same address, more rarely");
-    pair.b[1].heard_data(0, "198.51.100.7:40002".parse().unwrap(), 200);
+    assert_eq!(told, [1, 0, 1, 0, 0, 1], "the same one more rarely");
+    pair.b[1].heard_data(0, "198.51.100.7:40002".parse().unwrap(), 300);
     assert_eq!(pair.b[1].drain_shard_msgs().count(), 1, "another one");
+    pair.b[1].heard_data(0, new, 350);
+    assert_eq!(pair.b[1].drain_shard_msgs().count(), 0, "not before 450");
     // The peer moved: what was told before no longer counts.
     let pk = pair.b[1].peers[0].pubkey;
     pair.b[1].follow_roam(&pk, "198.51.100.7:40003".parse().unwrap());
-    pair.b[1].heard_data(0, new, 250);
+    pair.b[1].heard_data(0, new, 350);
     assert_eq!(pair.b[1].drain_shard_msgs().count(), 1);
 
     let (mut a, mut b, _) = established_pair_for_roaming();
@@ -9402,11 +9404,11 @@ fn a_rekey_from_a_new_address_is_followed_once_answered() {
     deliver(&mut a, here, &resp, 1_003);
     let data = a.on_tun(&dummy_tun_pkt(), 1_004)[0].bytes.clone();
     assert!(delivers(&b.on_udp(new, &data, 1_005)));
-    let challenge = tick_to(&mut b, new, 1_300);
-    let answer = deliver(&mut a, here, &challenge, 1_301);
-    deliver(&mut b, new, &answer, 1_302);
+    let challenge = tick_to(&mut b, new, 1_400);
+    let answer = deliver(&mut a, here, &challenge, 1_401);
+    deliver(&mut b, new, &answer, 1_402);
     assert_eq!(b.peers[0].endpoint, Some(new));
-    let sent = b.on_tun(&dummy_tun_pkt(), 1_303).to_vec();
+    let sent = b.on_tun(&dummy_tun_pkt(), 1_403).to_vec();
     assert!(sent.iter().all(|d| d.dst == new));
 }
 

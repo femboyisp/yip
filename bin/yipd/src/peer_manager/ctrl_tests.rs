@@ -811,6 +811,13 @@ fn repeated_roams_of_one_peer_are_re_pinned_together() {
     let mut pm = plain_pm();
     pm.set_ctrl_allow_exit(true);
     pm.set_ctrl_sync(Some(offline_client(None)));
+    // The client's thread looks up the controller's address, which rebuilds the
+    // routes as well: not in the middle of this.
+    let start = Instant::now();
+    while pm.ctrl_sync.as_ref().unwrap().controller_ips().is_empty() {
+        assert!(start.elapsed() < Duration::from_secs(20), "never looked up");
+        std::thread::sleep(Duration::from_millis(1));
+    }
     let b = generate_keypair().public;
     pm.apply_netmap_delta(&delta(
         true,

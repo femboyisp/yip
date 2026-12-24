@@ -899,7 +899,9 @@ impl PeerManager {
             known.push(i);
         }
         // Anyone can make us search, so that is budgeted.
-        let share = self.trials.begin(src, self.peers.len(), now_ms);
+        let share = self
+            .trials
+            .begin(src, self.peers.len(), trial::cost(dg), now_ms);
         let others =
             (0..if share.is_some() { self.peers.len() } else { 0 }).filter(|i| !known.contains(i));
         for (n, idx) in known.iter().copied().chain(others).enumerate() {
