@@ -21,7 +21,8 @@ COPY bin ./bin
 
 # Build release binaries and place them into /usr/local/bin
 RUN cargo build --release --bin yipd --bin yip-ca --bin yip-rendezvous --bin yip-ctrl && \
-    grep -aq 'the mDNS reflector is not ready in this version' target/release/yipd && \
+    echo mdns=on >/tmp/mdns.conf && \
+    target/release/yipd /tmp/mdns.conf 2>&1 | grep -q 'the mDNS reflector is not ready' && \
     cp target/release/yipd /usr/local/bin/yipd && \
     cp target/release/yip-ca /usr/local/bin/yip-ca && \
     cp target/release/yip-rendezvous /usr/local/bin/yip-rendezvous && \

@@ -450,9 +450,10 @@ jobs:
       - name: Run the DNS stub, mDNS reflector and host DNS tests under sudo
         # run-netns-dns-stub-rfc.sh: two nodes; every record type, EDNS and
         # error case with dig. run-netns-mdns-reflector.sh: services and names
-        # across two LANs, and the goodbye on a stop. run-netns-dns-os-adapters.sh: what yipd changes
-        # in resolv.conf, openresolv and systemd-resolved is undone by a stop, a
-        # crash and a reboot. It works on private copies of /etc, /run and
+        # across two LANs, and the goodbye on a stop.
+        # run-netns-dns-os-adapters.sh: what yipd changes in resolv.conf,
+        # openresolv and systemd-resolved is undone by a stop, a crash and a
+        # reboot. It works on private copies of /etc, /run and
         # /var/lib, and takes openresolv from an unpacked package: installing
         # it would change the runner's own resolver.
         run: |
