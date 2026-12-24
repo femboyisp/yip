@@ -1,10 +1,11 @@
 ---
-# Kani bounded model checking for the yip-transport SIMD GF(256) table proofs in
-# crates/yip-transport/src/rs_simd_kani.rs (#569). The harnesses prove that the
-# GFNI bit matrices and nibble tables the SIMD kernels load (`gfni_matrix`,
-# `nibble_tables`), evaluated through scalar models of the instructions, equal
-# `gf256::mul` for every (coeff, src). They do not model the intrinsics or the
-# kernels' pointer arithmetic; those are covered by the SIMD-vs-scalar tests.
+# Kani bounded model checking for the yip-transport GF(256) proofs in
+# crates/yip-transport/src/rs_simd_kani.rs (#569): `gf256::mul` against a
+# shift-and-xor multiply, every byte the SIMD kernels load from the compile-time
+# nibble and GFNI tables, scalar models of GF2P8AFFINEQB and the nibble shuffle,
+# and the scalar fallback row. Kani cannot run the x86 intrinsics, so the SIMD
+# kernels themselves are covered by the SIMD-vs-scalar tests, not here. The
+# module doc lists exactly what each proof covers.
 #
 # The workflow runs on every pull request so the `kani` check always reports.
 # The job itself only runs when the SIMD module, its proofs, the field code they
@@ -88,9 +89,13 @@ jobs:
             cargo kani setup
           fi
 
-      # Fail unless every harness ran and verified, so a renamed, cfg'd-out or
-      # deleted harness cannot silently drop out. Raise the minimum when adding
-      # harnesses.
+      # One harness at a time, each with its own time and memory limit, so a slow
+      # or runaway proof is named instead of stalling the job. The list comes from
+      # the source, so a new harness runs without editing this file. A proof
+      # passes only if Kani reports SUCCESSFUL and, for `verify_*` harnesses,
+      # every `kani::cover!` is satisfied (so it cannot pass vacuously); each
+      # `broken_*` harness is `#[kani::should_panic]` and must fail as expected.
+      #
       # Kani injects `#[macro_use] extern crate` for its std macro overrides,
       # which the workspace's `macro_use_extern_crate = "deny"` would reject.
       # RUSTFLAGS come after the [lints] flags, so this allows it for the Kani
@@ -100,11 +105,42 @@ jobs:
         env:
           RUSTFLAGS: -A macro_use_extern_crate
         run: |
-          min=3
-          log=$(mktemp)
-          cargo kani -p yip-transport 2>&1 | tee "$log"
-          ok=$(sed -nE 's/^Complete - ([0-9]+) successfully verified harnesses?, 0 failures.*/\1/p' "$log")
-          if [ -z "$ok" ] || [ "$ok" -lt "$min" ]; then
-            echo "::error::Kani verified ${ok:-0} harnesses with no failures, expected at least $min"
+          src=crates/yip-transport/src/rs_simd_kani.rs
+          mapfile -t harnesses < <(grep -A4 '#\[kani::proof\]' "$src" | grep -oP 'pub fn \K\w+')
+          min=12
+          if [ "${#harnesses[@]}" -lt "$min" ]; then
+            echo "::error::found ${#harnesses[@]} Kani harnesses in $src, expected at least $min"
             exit 1
           fi
+          ulimit -v 12582912
+          failed=0
+          for h in "${harnesses[@]}"; do
+            log=$(mktemp)
+            start=$(date +%s)
+            rc=0
+            timeout 900 cargo kani -p yip-transport --exact \
+              --harness "rs_simd_kani::kani_proofs::$h" >"$log" 2>&1 || rc=$?
+            secs=$(( $(date +%s) - start ))
+            ok=true
+            if [ "$rc" -ne 0 ] || ! grep -q '^VERIFICATION:- SUCCESSFUL' "$log"; then
+              ok=false
+            fi
+            case "$h" in
+              broken_*)
+                # Must fail on its own assertion, not on an unwinding bound or an
+                # unsupported construct.
+                grep -q 'encountered one or more panics as expected' "$log" || ok=false
+                grep -q '^Failed Checks: assertion failed' "$log" || ok=false
+                if grep -E '^Failed Checks:' "$log" | grep -vq 'assertion failed'; then ok=false; fi ;;
+              *)
+                covers=$(sed -nE 's/^ \*\* ([0-9]+) of ([0-9]+) cover properties satisfied.*/\1 \2/p' "$log")
+                if [ -z "$covers" ] || [ "${covers% *}" != "${covers#* }" ]; then ok=false; fi ;;
+            esac
+            echo "$h: rc=$rc ${secs}s ok=$ok"
+            if [ "$ok" != true ]; then
+              cat "$log"
+              echo "::error::Kani harness $h failed (rc=$rc after ${secs}s)"
+              failed=1
+            fi
+          done
+          exit "$failed"

@@ -14,8 +14,6 @@
 //! `unsafe` or an `unsafe_code` lint override appears in any other source file.
 #![allow(unsafe_code)]
 
-use std::sync::OnceLock;
-
 #[cfg(target_arch = "x86_64")]
 use core::arch::x86_64::*;
 
@@ -27,7 +25,10 @@ struct SimdTables {
     gfni: [u64; 256],
 }
 
-static TABLES: OnceLock<SimdTables> = OnceLock::new();
+/// The kernels' lookup tables, computed by the compiler from `gf256::mul` (#569),
+/// so the kernels read them with no lazy-initialisation check and the Kani proofs
+/// in `rs_simd_kani.rs` see their values instead of unrolling the builder.
+static TABLES: SimdTables = build_tables();
 
 /// Computes the 8x8 Galois field bit-matrix $A$ representing multiplication by `coeff`
 /// in $GF(2^8)$ under polynomial $x^8 + x^4 + x^3 + x^2 + 1$ (0x11d).
@@ -35,38 +36,60 @@ static TABLES: OnceLock<SimdTables> = OnceLock::new();
 /// In GFNI `GF2P8AFFINEQB`, bit `i` of the output byte is computed as the parity of
 /// `src AND byte[7-i]` of the 64-bit matrix operand. Therefore, byte `7-i` has bit `k`
 /// equal to bit `i` of `coeff * (1 << k)`.
-pub fn gfni_matrix(coeff: u8) -> u64 {
+pub const fn gfni_matrix(coeff: u8) -> u64 {
     let mut matrix_bytes = [0u8; 8];
-    for k in 0..8 {
+    let mut k = 0;
+    while k < 8 {
         let c_k = crate::gf256::mul(coeff, 1 << k);
-        for i in 0..8 {
+        let mut i = 0;
+        while i < 8 {
             if (c_k & (1 << i)) != 0 {
                 matrix_bytes[7 - i] |= 1 << k;
             }
+            i += 1;
         }
+        k += 1;
     }
     u64::from_le_bytes(matrix_bytes)
 }
 
-fn tables() -> &'static SimdTables {
-    TABLES.get_or_init(|| {
-        let mut lo = [[0u8; 32]; 256];
-        let mut hi = [[0u8; 32]; 256];
-        let mut gfni = [0u64; 256];
-        for coeff in 0..=255u8 {
-            let c = coeff as usize;
-            for b in 0..16u8 {
-                let v_lo = crate::gf256::mul(coeff, b);
-                let v_hi = crate::gf256::mul(coeff, b << 4);
-                lo[c][b as usize] = v_lo;
-                lo[c][b as usize + 16] = v_lo;
-                hi[c][b as usize] = v_hi;
-                hi[c][b as usize + 16] = v_hi;
-            }
-            gfni[c] = gfni_matrix(coeff);
+// `as` below: a `const fn` cannot call `From`, and every cast is a lossless `u8` ->
+// `usize` or a `usize` < 256 -> `u8`.
+const fn build_tables() -> SimdTables {
+    let mut lo = [[0u8; 32]; 256];
+    let mut hi = [[0u8; 32]; 256];
+    let mut gfni = [0u64; 256];
+    let mut c = 0usize;
+    while c < 256 {
+        let coeff = c as u8;
+        let mut b = 0usize;
+        while b < 16 {
+            let v_lo = crate::gf256::mul(coeff, b as u8);
+            let v_hi = crate::gf256::mul(coeff, (b as u8) << 4);
+            lo[c][b] = v_lo;
+            lo[c][b + 16] = v_lo;
+            hi[c][b] = v_hi;
+            hi[c][b + 16] = v_hi;
+            b += 1;
         }
-        SimdTables { lo, hi, gfni }
-    })
+        gfni[c] = gfni_matrix(coeff);
+        c += 1;
+    }
+    SimdTables { lo, hi, gfni }
+}
+
+#[inline]
+fn tables() -> &'static SimdTables {
+    &TABLES
+}
+
+/// The 32-byte low/high nibble rows and the GFNI matrix the kernels load for
+/// `coeff`, for the proofs and tests in `rs_simd_kani.rs`.
+#[cfg(any(test, kani))]
+pub(crate) fn kernel_tables(coeff: u8) -> (&'static [u8; 32], &'static [u8; 32], u64) {
+    let t = tables();
+    let c = usize::from(coeff);
+    (&t.lo[c], &t.hi[c], t.gfni[c])
 }
 
 /// Returns the 16-entry low and high nibble multiplication tables for `coeff`.
@@ -75,10 +98,14 @@ fn tables() -> &'static SimdTables {
 /// - `hi[b] = mul(coeff, b << 4)` for `b ∈ 0..16`.
 pub fn nibble_tables(coeff: u8) -> ([u8; 16], [u8; 16]) {
     let t = tables();
-    let mut lo = [0u8; 16];
-    let mut hi = [0u8; 16];
-    lo.copy_from_slice(&t.lo[coeff as usize][..16]);
-    hi.copy_from_slice(&t.hi[coeff as usize][..16]);
+    let c = usize::from(coeff);
+    // Element by element rather than a 16-byte block copy: Kani 0.68 mis-models
+    // block copies out of this static (both `copy_from_slice` and `*first_chunk()`
+    // gave it a nonzero `lo[0] ^ hi[0]` for coeff 16, which is 0 at run time), so
+    // the nibble proofs failed on correct values. Only the NEON and WASM kernels
+    // call this, once per row.
+    let lo = core::array::from_fn(|b| t.lo[c][b]);
+    let hi = core::array::from_fn(|b| t.hi[c][b]);
     (lo, hi)
 }
 
@@ -867,6 +894,47 @@ mod tests {
                     dst_simd, dst_scalar,
                     "mismatch for coeff={coeff}, len={len}"
                 );
+            }
+        }
+    }
+
+    /// `mul_add_gfni` runs only its widest variant on a given CPU, so call each GFNI
+    /// width directly: on an AVX-512 machine the 256- and 128-bit variants would
+    /// otherwise never run in any test.
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn test_mul_add_gfni_every_width_matches_scalar() {
+        if !gfni_supported() {
+            return;
+        }
+        let mut src = [0u8; 256];
+        for (i, b) in src.iter_mut().enumerate() {
+            *b = (i as u8).wrapping_mul(29).wrapping_add(5);
+        }
+        let has_512 = std::is_x86_feature_detected!("avx512f");
+        let has_256 = std::is_x86_feature_detected!("avx2");
+        for coeff in [2u8, 0x1d, 0x57, 0xff] {
+            let mat = tables().gfni[coeff as usize];
+            for len in [0, 1, 15, 16, 17, 31, 32, 33, 63, 64, 65, 128, 200, 256] {
+                let mut want = vec![0x3c; len];
+                crate::gf256::mul_slice_into(&mut want, &src[..len], coeff);
+
+                if has_512 {
+                    let mut got = vec![0x3c; len];
+                    // SAFETY: GFNI and AVX-512F detected above; slice lengths match.
+                    unsafe { mul_add_gfni_512(mat, coeff, &src[..len], &mut got) };
+                    assert_eq!(got, want, "gfni_512 coeff={coeff} len={len}");
+                }
+                if has_256 {
+                    let mut got = vec![0x3c; len];
+                    // SAFETY: GFNI and AVX2 detected above; slice lengths match.
+                    unsafe { mul_add_gfni_256(mat, coeff, &src[..len], &mut got) };
+                    assert_eq!(got, want, "gfni_256 coeff={coeff} len={len}");
+                }
+                let mut got = vec![0x3c; len];
+                // SAFETY: GFNI detected above; slice lengths match.
+                unsafe { mul_add_gfni_128(mat, coeff, &src[..len], &mut got) };
+                assert_eq!(got, want, "gfni_128 coeff={coeff} len={len}");
             }
         }
     }
