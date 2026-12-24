@@ -742,7 +742,7 @@ fn learn_address_is_configurable_and_on_by_default() {
     let cfg = crate::config::Config::parse(&format!("{base}learn_address=false\n")).unwrap();
     assert!(!cfg.learn_address);
     let mut pm = test_peer_manager();
-    crate::tunnel::configure_manager(&mut pm, &cfg, true);
+    crate::tunnel::configure_manager(&mut pm, &cfg, true).unwrap();
     assert!(!pm.learn_address);
 }
 

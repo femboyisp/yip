@@ -208,6 +208,7 @@ fn test_all_existing_control_response_variants_round_trip() {
             peers: vec![PeerStats {
                 public_key: [3u8; 32],
                 alias: Some("peer-3".to_string()),
+                controller_name: Some("ctrl-3".to_string()),
                 endpoint: Some("1.2.3.4:51820".parse().unwrap()),
                 node_addr: "fd00::3".parse().unwrap(),
                 state: "established".to_string(),
@@ -653,6 +654,7 @@ fn test_peer_state_and_peer_stats_serde() {
     let stats = PeerStats {
         public_key: [7u8; 32],
         alias: Some("gateway".to_string()),
+        controller_name: None,
         endpoint: Some(SocketAddr::from(([192, 0, 2, 1], 51820))),
         node_addr: Ipv6Addr::from_str("fd00::7").unwrap(),
         state: "established".to_string(),

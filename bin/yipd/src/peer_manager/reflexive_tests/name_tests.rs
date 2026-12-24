@@ -121,9 +121,15 @@ fn a_controller_name_is_fit_to_print() {
     let shown = |a: &Node| {
         let peers = a.pm.list_peers();
         let p = peers.iter().find(|p| p.public_key == m.kp.public).unwrap();
-        p.alias.clone()
+        assert_eq!(p.alias, None, "not the operator's");
+        p.controller_name.clone()
     };
     assert_eq!(shown(&a).as_deref(), Some("[2Jweb"));
+    assert_eq!(
+        clean_ctrl_name("a\u{180e}b\u{fff9}c\u{fffa}d\u{fffb}e\u{e0000}f\u{e0041}g\u{e007f}h")
+            .as_deref(),
+        Some("abcdefgh")
+    );
     assert_eq!(clean_ctrl_name(&"x".repeat(500)).unwrap().len(), 64);
     assert_eq!(clean_ctrl_name(" \u{7}\t\u{2066} "), None);
     assert_eq!(
@@ -269,23 +275,28 @@ fn gossip_that_changes_nothing_builds_no_name_table() {
     assert!(!std::sync::Arc::ptr_eq(&before, &a.pm.name_table()));
 }
 
+/// Admits enough members for a large name table, built at `now_ms`.
+fn crowd(pm: &mut PeerManager, now_ms: u64) {
+    pm.names_hold = true;
+    for n in 0..=NAME_REBUILD_INLINE_MAX {
+        let mut pk = [0xEE; 32];
+        pk[..8].copy_from_slice(&(n as u64).to_be_bytes());
+        pm.admit_member(pk, vec![], 0);
+    }
+    pm.names_hold = false;
+    pm.last_tick_ms = now_ms;
+    pm.rebuild_name_table();
+    assert!(pm.name_table().len() > NAME_REBUILD_INLINE_MAX);
+}
+
 /// A large table is rebuilt at most once a second; the last change is not
 /// lost but applied by a later tick.
 #[test]
 fn a_large_name_table_is_rebuilt_at_most_once_a_second() {
     let mut a = one(143);
     let last = generate_keypair().public;
-    a.pm.names_hold = true;
-    for n in 0..=NAME_REBUILD_INLINE_MAX {
-        let mut pk = [0xEE; 32];
-        pk[..8].copy_from_slice(&(n as u64).to_be_bytes());
-        a.pm.admit_member(pk, vec![], 0);
-    }
     a.pm.admit_member(last, vec![], 0);
-    a.pm.names_hold = false;
-    a.pm.last_tick_ms = 5_000;
-    a.pm.rebuild_name_table();
-    assert!(a.pm.name_table().len() > NAME_REBUILD_INLINE_MAX);
+    crowd(&mut a.pm, 5_000);
 
     let v4 = Ipv4Addr::new(10, 99, 0, 78);
     a.pm.route_table_v4
@@ -408,4 +419,313 @@ fn a_controller_name_does_not_stand_in_for_a_key() {
     assert!(out.contains("peer removed"), "{out}");
     assert!(a.pm.index_of_pubkey(&x.kp.public).is_some());
     assert!(a.pm.index_of_pubkey(&y.kp.public).is_none());
+}
+
+fn peer_id(pk: &[u8; 32]) -> String {
+    crate::config::hex_encode(pk)
+}
+
+/// `rec` changed by `edit`, its certificate and itself signed again.
+fn resigned(
+    mut rec: yip_membership::Record,
+    seed: u8,
+    edit: impl FnOnce(&mut yip_membership::Record),
+) -> yip_membership::Record {
+    edit(&mut rec);
+    rec.cert.ca_sig = test_ca()
+        .sign(&yip_membership::cert::cert_signing_body(&rec.cert))
+        .to_bytes();
+    rec.sig = record_sign(&record_signing_body(&rec), &[seed; 32]);
+    rec
+}
+
+/// A member gossips the name the controller gave another peer, and the
+/// name table gives it to the member. No command takes that name for the
+/// controller's peer, and the listing does not call it an alias.
+#[test]
+fn a_controller_name_another_node_holds_reaches_no_peer() {
+    use yip_proto::control::ControlCmd;
+    let (mut a, x) = (one(148), one(149));
+    let mut l = ctrl_listing(&x);
+    l.name = Some("db".into());
+    ctrl_send(&mut a, ctrl_delta(false, vec![l], vec![]));
+    let i = a.pm.index_of_pubkey(&x.kp.public);
+    assert_eq!(a.pm.find_peer_by_alias("db"), i, "listed as db");
+    assert_eq!(a.pm.find_peer_by_alias("DB "), i);
+
+    let rec = resigned(v4_record([32; 32], 92, CLAIMED_V4, 100), 92, |r| {
+        r.set_device_name("db").unwrap();
+    });
+    assert!(a.pm.membership.as_mut().unwrap().ingest_record(rec, 1_000));
+    a.pm.refresh_names();
+    assert_eq!(entry(&a.pm, &[32; 32]).name, "db");
+    assert_eq!(entry(&a.pm, &x.kp.public).name, "db-2");
+
+    let stats = a.pm.list_peers();
+    let shown = stats.iter().find(|p| p.public_key == x.kp.public).unwrap();
+    assert_eq!(shown.alias, None);
+    assert_eq!(shown.controller_name.as_deref(), Some("db"));
+    let json = serde_json::to_string(shown).unwrap();
+    assert!(json.contains(r#""controller_name":"db""#), "{json}");
+    assert!(!json.contains(r#""alias""#), "{json}");
+
+    let target = || "db".to_string();
+    for (c, refusal) in [
+        (
+            ControlCmd::RemovePeer {
+                public_key: target(),
+            },
+            "unknown peer alias",
+        ),
+        (
+            ControlCmd::SetTransport {
+                public_key: target(),
+                transport: "tls".into(),
+            },
+            "unknown peer alias",
+        ),
+        (
+            ControlCmd::PingPeer {
+                peer_node_id: target(),
+                count: 1,
+                timeout_ms: 10,
+            },
+            "not found",
+        ),
+        (
+            ControlCmd::TracePath {
+                peer_node_id: target(),
+            },
+            "reachable: false",
+        ),
+        (ControlCmd::TriggerRekey { peer: target() }, "not found"),
+        (
+            ControlCmd::GetCryptoStatus {
+                peer: Some(target()),
+            },
+            "not found",
+        ),
+    ] {
+        let out = cmd(&mut a, c);
+        assert!(out.contains(refusal), "{out}");
+    }
+    assert_eq!(a.pm.index_of_pubkey(&x.kp.public), i, "still there");
+}
+
+/// Two peers the controller calls the same: the name reaches neither, and
+/// the suffixed name the table gives one of them is nobody's.
+#[test]
+fn a_controller_name_two_peers_share_reaches_neither() {
+    let (mut a, x, y) = (one(150), one(151), one(152));
+    ctrl_send(
+        &mut a,
+        ctrl_delta(false, vec![ctrl_listing(&x), ctrl_listing(&y)], vec![]),
+    );
+    for name in ["from-ctrl", "from-ctrl-2"] {
+        assert!(a.pm.name_table().by_name(name).is_some());
+        assert_eq!(a.pm.find_peer_by_ctrl_name(name), None, "{name}");
+        assert_eq!(a.pm.find_peer_index_by_id(name), None, "{name}");
+    }
+    ctrl_send(&mut a, drop_msg(&y.kp.public));
+    assert_eq!(
+        a.pm.find_peer_by_ctrl_name("from-ctrl"),
+        a.pm.index_of_pubkey(&x.kp.public)
+    );
+}
+
+/// An alias that spells out another peer's key does not take that key's
+/// place, whether or not the key's peer is here.
+#[test]
+fn a_full_key_goes_before_an_alias() {
+    let mut a = one(153);
+    let (x, y) = ([33; 32], [34; 32]);
+    a.pm.admit_member(x, vec![], 0);
+    a.pm.peers[0].alias = Some(peer_id(&y));
+    assert_eq!(a.pm.find_peer_index_by_id(&peer_id(&y)), None);
+    a.pm.admit_member(y, vec![], 0);
+    let to = |id: &str| a.pm.find_peer_index_by_id(id);
+    assert_eq!(to(&peer_id(&y)), a.pm.index_of_pubkey(&y));
+    assert_eq!(to(&peer_id(&y).to_uppercase()), a.pm.index_of_pubkey(&y));
+    assert_eq!(to(&peer_id(&x)[..6]), a.pm.index_of_pubkey(&x), "a prefix");
+}
+
+/// Our own name, without a mesh: not another node's `node-<hex>`.
+#[test]
+fn a_rename_without_membership_refuses_another_nodes_fallback_name() {
+    let mut pm = test_peer_manager();
+    let own = yip_membership::names::fallback_device_name(&pm.local_node_id);
+    let other = yip_membership::names::fallback_device_name(&[0xAB; 16]);
+    let err = pm.rename_local(&other, 60_000).unwrap_err();
+    assert!(err.contains("invalid device name"), "{err}");
+    assert_ne!(pm.local_device_name.as_deref(), Some(other.as_str()));
+    assert_eq!(pm.rename_local(&own, 60_000).unwrap().0, own);
+}
+
+/// A worker's rename (a reload renames on every shard) reports its peers
+/// as its own, not in place of shard 0's.
+#[test]
+fn a_workers_rename_leaves_shard_0s_statistics() {
+    let registry = std::sync::Arc::new(crate::metrics::MetricsRegistry::new());
+    let (mut a, m) = (one(154), [35; 32]);
+    a.pm.admit_member(m, vec![], 0);
+    registry.update_shard_peer_stats(0, a.pm.list_peers());
+    let mut worker = test_peer_manager();
+    worker.set_shard_id(1);
+    worker.set_num_shards(2);
+    worker.set_metrics(registry.clone());
+    worker.rename_local("front-desk", 60_000).unwrap();
+    assert!(registry
+        .get_cached_peer_stats()
+        .iter()
+        .any(|p| p.public_key == m));
+}
+
+/// A rename's gossip fits the transport: over QUIC a frame padded to the
+/// raw path's size would not go out.
+#[test]
+fn a_rename_fits_a_quic_datagram() {
+    const LIMIT: usize = 1162;
+    let (mut a, mut m) = claimed_v4_pair(100);
+    assert!(dial(&mut a, &mut m, "203.0.113.41:443", 0));
+    a.pm.set_max_egress_len(LIMIT);
+    let (_, out) = a.pm.rename_local("front-desk", 20).unwrap();
+    assert!(!out.is_empty());
+    for d in &out {
+        assert!(d.bytes.len() <= LIMIT, "{} bytes", d.bytes.len());
+        let _ = m.pm.on_udp(a.ep, &d.bytes, 21);
+    }
+    assert_eq!(entry(&m.pm, &a.kp.public).name, "front-desk");
+}
+
+/// An aliased member has the address the directory gives it before any
+/// handshake, as it would without the alias; not one that routes to
+/// somebody else.
+#[test]
+fn an_aliased_member_keeps_its_ipv4() {
+    let (mut a, _) = claimed_v4_dir(200);
+    a.pm.admit_member(RIVAL_PK, vec![], 0);
+    let i = a.pm.index_of_pubkey(&RIVAL_PK).unwrap();
+    a.pm.peers[i].alias = Some("printer".into());
+    a.pm.rebuild_name_table();
+    let e = entry(&a.pm, &RIVAL_PK);
+    assert_eq!(
+        (e.name.as_str(), e.source, e.ipv4),
+        ("printer", NameSource::LocalAlias, Some(CLAIMED_V4))
+    );
+    a.pm.set_peer_allowed_ips([([36; 32], vec![(CLAIMED_V4, 32)])].into());
+    a.pm.refresh_names();
+    assert_eq!(entry(&a.pm, &RIVAL_PK).ipv4, None);
+}
+
+/// The controller still hands out a certificate the member has replaced:
+/// once the directory holds the newer one, the old one's name is gone.
+#[test]
+fn a_replaced_certificates_name_does_not_come_back_from_the_controller() {
+    let mut a = one(155);
+    let ep: SocketAddr = "203.0.113.156:443".parse().unwrap();
+    let m = node_with_cert(156, "203.0.113.156:443", vec![ep], &[], false, |_, c| {
+        c.not_before = 100;
+        c.set_device_name("gateway").unwrap();
+    });
+    let pk = m.kp.public;
+    a.pm.admit_member(pk, vec![m.ep], 0);
+    ctrl_send(&mut a, ctrl_delta(false, vec![ctrl_listing(&m)], vec![]));
+    let nameless = |not_before, seq| {
+        resigned(own_record(&m), 156, |r| {
+            r.cert.not_before = not_before;
+            r.cert
+                .tags
+                .retain(|(t, _)| *t != yip_membership::cert::TAG_DEVICE_NAME);
+            r.tags.clear();
+            r.seq = seq;
+        })
+    };
+    for (not_before, seq, want) in [
+        (99, 1_000, ("gateway", NameSource::ControllerCert)),
+        (101, 1_001, ("from-ctrl", NameSource::ControllerName)),
+    ] {
+        let rec = nameless(not_before, u64::MAX - 2_000 + seq);
+        let dir = a.pm.membership.as_mut().unwrap();
+        assert!(dir.ingest_record(rec, 1_000));
+        a.pm.refresh_names();
+        let e = entry(&a.pm, &pk);
+        assert_eq!((e.name.as_str(), e.source), want);
+    }
+}
+
+/// Members and operator peers join a large mesh at one rebuild a second,
+/// not one each.
+#[test]
+fn joining_peers_do_not_each_rebuild_a_large_name_table() {
+    let mut a = one(157);
+    crowd(&mut a.pm, 5_000);
+    let before = a.pm.name_table();
+    let (member, added) = ([37; 32], [38; 32]);
+    a.pm.admit_member(member, vec![], 5_000);
+    a.pm.add_peer(PeerConfig {
+        public_key: added,
+        endpoint: None,
+        alias: Some("printer".into()),
+        kem: None,
+        pq_public_key: None,
+    })
+    .unwrap();
+    assert!(std::sync::Arc::ptr_eq(&before, &a.pm.name_table()));
+    assert!(
+        a.pm.find_peer_by_alias("printer").is_some(),
+        "found already"
+    );
+    let _ = a.pm.tick(5_000 + NAME_REBUILD_MIN_MS);
+    assert_eq!(entry(&a.pm, &added).name, "printer");
+    assert_eq!(entry(&a.pm, &member).source, NameSource::Fallback);
+}
+
+/// A certificate that runs out while another change waits for the next
+/// rebuild: the tick keeps both waiting, it does not cancel them out.
+#[test]
+fn an_expired_certs_name_waits_with_other_changes() {
+    let mut a = one(158);
+    let ep: SocketAddr = "203.0.113.159:443".parse().unwrap();
+    let m = node_with_cert(159, "203.0.113.159:443", vec![ep], &[], false, |_, c| {
+        c.set_device_name("gateway").unwrap();
+    });
+    let pk = m.kp.public;
+    a.pm.admit_member(pk, vec![m.ep], 0);
+    ctrl_send(&mut a, ctrl_delta(false, vec![ctrl_listing(&m)], vec![]));
+    let now = a.pm.rekey_interval_ms;
+    crowd(&mut a.pm, now);
+    a.pm.names_dirty = true;
+    a.pm.ctrl_cert_names.get_mut(&pk).unwrap().not_after = 1;
+    let _ = a.pm.tick(now);
+    assert!(a.pm.ctrl_cert_names.is_empty(), "the sweep ran");
+    assert!(a.pm.names_dirty);
+    let _ = a.pm.tick(now + NAME_REBUILD_MIN_MS);
+    assert_eq!(entry(&a.pm, &pk).source, NameSource::ControllerName);
+}
+
+/// Letting go of a controller's peer takes its name out of the table in
+/// the same step: on a worker told by shard 0, and on shard 0 when the
+/// peer turns out to be a root.
+#[test]
+fn a_released_peer_loses_the_controllers_name_at_once() {
+    let (mut a, x) = (one(160), one(161));
+    let pk = x.kp.public;
+    let (mut worker, tx, rx) = ctrl_worker(&mut a, &[&x]);
+    ctrl_send(&mut a, ctrl_delta(false, vec![ctrl_listing(&x)], vec![]));
+    deliver(&mut a, &mut worker, &tx, &rx);
+    assert_eq!(entry(&worker, &pk).source, NameSource::ControllerName);
+    worker.apply_ctrl_peer_released(&pk, None, &Some("mine".into()), &None);
+    let e = entry(&worker, &pk);
+    assert_eq!(
+        (e.name.as_str(), e.source),
+        ("mine", NameSource::LocalAlias)
+    );
+
+    let (mut a, r1, _r2) = mesh();
+    let pk = r1.kp.public;
+    adopt_by_hand(&mut a.pm, pk, r1.ep);
+    a.pm.rebuild_name_table();
+    assert_eq!(entry(&a.pm, &pk).source, NameSource::ControllerName);
+    a.pm.release_ctrl_roots();
+    assert_eq!(entry(&a.pm, &pk).source, NameSource::Fallback);
 }

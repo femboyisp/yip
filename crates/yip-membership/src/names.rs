@@ -1092,6 +1092,44 @@ mod tests {
         );
     }
 
+    /// The suffix search gets past every name in use or reserved: names
+    /// other nodes hold as written, and aliases that two nodes share.
+    #[test]
+    fn a_suffix_is_found_past_names_held_and_reserved() {
+        let hint = |tag, name, at| make_claim(tag, name, false, at, NameSource::GossipHint);
+        let table = build_any_order(&[
+            hint(1, "web", 1),
+            hint(2, "web-2", 2),
+            hint(3, "web-3", 3),
+            hint(4, "web-4", 4),
+            hint(5, "web", 5),
+            hint(6, "web", 6),
+        ]);
+        assert_eq!(named(&table, 5), ("web-5", true));
+        assert_eq!(named(&table, 6), ("web-6", true));
+
+        let alias = |tag, name| make_claim(tag, name, false, u64::MAX, NameSource::LocalAlias);
+        let table = build_any_order(&[
+            alias(1, "web"),
+            alias(2, "web-2"),
+            alias(3, "web-3"),
+            alias(4, "web-4"),
+            hint(5, "web", 5),
+        ]);
+        assert_eq!(named(&table, 5), ("web-5", true));
+
+        // The second "web" is handed out before "web-2" to "web-4" are.
+        let table = build_any_order(&[
+            alias(1, "web"),
+            alias(2, "web"),
+            alias(3, "web-2"),
+            alias(4, "web-3"),
+            alias(5, "web-4"),
+        ]);
+        assert_eq!(named(&table, 2), ("web-5", true));
+        assert_eq!(named(&table, 5), ("web-4", true));
+    }
+
     #[test]
     fn many_nodes_sharing_a_name_get_consecutive_suffixes() {
         let claims = (0..5_000u32).map(|i| {

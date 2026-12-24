@@ -195,6 +195,7 @@ fn peer(n: u8, state: &str) -> yipd::peer_manager::PeerStats {
     yipd::peer_manager::PeerStats {
         public_key: [n; 32],
         alias: None,
+        controller_name: None,
         endpoint: Some(format!("192.0.2.{n}:51820").parse().unwrap()),
         node_addr: format!("fd00::{n}").parse().unwrap(),
         state: state.into(),

@@ -481,3 +481,53 @@ fn no_subcommand_prints_usage_with_the_roots_file_format() {
         "{err}"
     );
 }
+
+/// Re-issuing a named member's cert offline keeps its rank for the name:
+/// `show-cert` prints the first issue time and `--first-issued` carries it
+/// over. Without the flag the output says the cert counts as new.
+#[test]
+fn an_offline_re_issue_keeps_the_first_issue_time() {
+    let key = genkey();
+    let (member, sign, net) = ("11".repeat(32), "22".repeat(32), "33".repeat(16));
+    let sign_cert = |extra: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_yip-ca"))
+            .args(["sign-cert", "--member", &member, "--member-sign", &sign])
+            .args(["--network", &net, "--days", "30", "--device-name", "web"])
+            .args(["--ca-private", &key.ca_private])
+            .args(extra)
+            .output()
+            .expect("yip-ca runs")
+    };
+    let decode = |out: &std::process::Output| {
+        assert!(out.status.success(), "{out:?}");
+        let hex = String::from_utf8(out.stdout.clone()).unwrap();
+        Cert::decode(&hex_decode(hex.trim())).expect("stdout is only the cert")
+    };
+
+    let out = sign_cert(&[]);
+    let fresh = decode(&out);
+    assert_eq!(fresh.first_issued(), Some(fresh.not_before));
+    let said = String::from_utf8_lossy(&out.stderr).into_owned();
+    assert!(
+        said.contains("counts as newly issued for device names"),
+        "{said}"
+    );
+
+    let out = sign_cert(&["--first-issued", "1700000000"]);
+    let kept = decode(&out);
+    assert_eq!(kept.first_issued(), Some(1_700_000_000));
+    assert!(kept.name_seniority() < fresh.name_seniority());
+    assert!(!String::from_utf8_lossy(&out.stderr).contains("newly issued"));
+
+    let file = std::env::temp_dir().join(format!("yip-ca-first-issued-{}", std::process::id()));
+    std::fs::write(&file, &out.stdout).unwrap();
+    let shown = run(&["show-cert", "--cert", file.to_str().unwrap()]);
+    let _ = std::fs::remove_file(&file);
+    assert!(shown.contains("first_issued=1700000000\n"), "{shown}");
+
+    let future = (now_secs() + 3_600).to_string();
+    let out = sign_cert(&["--first-issued", &future]);
+    assert!(!out.status.success());
+    let err = String::from_utf8_lossy(&out.stderr).into_owned();
+    assert!(err.contains("after the certificate's start"), "{err}");
+}

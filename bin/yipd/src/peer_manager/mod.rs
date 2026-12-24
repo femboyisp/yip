@@ -850,6 +850,7 @@ struct CtrlCertName {
     /// `Cert::name_seniority`.
     seniority: u64,
     ipv4: Option<Ipv4Addr>,
+    not_before: u64,
     not_after: u64,
 }
 
@@ -878,10 +879,13 @@ fn clean_ctrl_name(raw: &str) -> Option<String> {
                     c,
                     '\u{ad}'
                         | '\u{61c}'
+                        | '\u{180e}'
                         | '\u{200b}'..='\u{200f}'
                         | '\u{2028}'..='\u{202e}'
                         | '\u{2060}'..='\u{206f}'
                         | '\u{feff}'
+                        | '\u{fff9}'..='\u{fffb}'
+                        | '\u{e0000}'..='\u{e007f}'
                 )
         })
         .take(MAX_CTRL_NAME_CHARS)
@@ -1377,7 +1381,7 @@ impl PeerManager {
             daita_engine: None,
         });
         self.idle_until_ms.push(0);
-        self.rebuild_name_table();
+        self.names_changed();
     }
 
     /// Enable (or disable) anti-DPI obfuscation for this manager from the
@@ -1967,11 +1971,18 @@ impl PeerManager {
         Ok(self.split_tunnel.config())
     }
 
-    /// Lookup a peer index by full hex public key, short hex prefix, IPv6 address, endpoint, or index (#187, #185).
+    /// Lookup a peer index by full hex public key, operator's alias, short hex
+    /// prefix, IPv6 address, endpoint, index (#187, #185), or the controller's
+    /// name ([`Self::find_peer_by_ctrl_name`]), in that order.
     pub fn find_peer_index_by_id(&self, target: &str) -> Option<usize> {
         let cleaned = target.trim().to_ascii_lowercase();
         if cleaned.is_empty() {
             return if self.peers.is_empty() { None } else { Some(0) };
+        }
+
+        // A full key is that peer or none, whatever anything is called.
+        if let Ok(pk) = crate::config::hex_to_32(&cleaned) {
+            return self.index_of_pubkey(&pk);
         }
 
         // 0. Match human-readable alias (case-insensitive)
@@ -1983,10 +1994,10 @@ impl PeerManager {
             }
         }
 
-        // 1. Match full hex or prefix hex
+        // 1. Match prefix hex
         for (i, p) in self.peers.iter().enumerate() {
             let full_hex: String = p.pubkey.iter().map(|b| format!("{b:02x}")).collect();
-            if full_hex == cleaned || (cleaned.len() >= 4 && full_hex.starts_with(&cleaned)) {
+            if cleaned.len() >= 4 && full_hex.starts_with(&cleaned) {
                 return Some(i);
             }
         }
@@ -2595,8 +2606,13 @@ impl PeerManager {
                     .is_none_or(|m| m.may_route_v4(ip, &self.local_pub))
             });
 
+        // The mesh IPv4 the directory gives each member.
+        let mut dir_v4: HashMap<NodeId, Ipv4Addr> = HashMap::new();
         if let Some(m) = self.membership.as_ref() {
             for mut claim in m.name_claims() {
+                if let Some(ip) = claim.ipv4 {
+                    dir_v4.insert(claim.node_id, ip);
+                }
                 if claim.node_id == self.local_node_id && claim.ipv4.is_none() {
                     claim.ipv4 = own_v4;
                 }
@@ -2640,21 +2656,44 @@ impl PeerManager {
             });
         }
 
+        let host_owners = self.route_table_v4.host_owners();
+        let v4_goes_to = |ip: &Ipv4Addr| {
+            host_owners
+                .get(ip)
+                .copied()
+                .or_else(|| self.route_table_v4.lookup(*ip))
+        };
         for p in &self.peers {
             let nid = p.node;
             let ipv6 = p.addr;
-            // Only addresses that route to this peer.
-            let routed = |ip: &Ipv4Addr| self.route_table_v4.lookup(*ip) == Some(p.pubkey);
+            // Only addresses that route to this peer, or, before the
+            // handshake installs its routes, the one the directory gives
+            // it if that routes to nobody else.
+            let routed = |ip: &Ipv4Addr| v4_goes_to(ip) == Some(p.pubkey);
             let peer_v4 = self
                 .peer_routes_v4(&p.pubkey)
                 .into_iter()
                 .find(|(ip, prefix)| *prefix == 32 && routed(ip))
-                .map(|(ip, _)| ip);
+                .map(|(ip, _)| ip)
+                .or_else(|| {
+                    dir_v4
+                        .get(&nid)
+                        .copied()
+                        .filter(|ip| v4_goes_to(ip).is_none_or(|pk| pk == p.pubkey))
+                });
 
+            // A name from a certificate the member has since replaced no
+            // longer counts: the directory has the newer one.
+            let replaced = |cert: &CtrlCertName| {
+                self.membership
+                    .as_ref()
+                    .and_then(|m| m.record_for(&p.pubkey))
+                    .is_some_and(|rec| rec.cert.not_before > cert.not_before)
+            };
             if let Some(cert) = self
                 .ctrl_cert_names
                 .get(&p.pubkey)
-                .filter(|_| self.ctrl_peers.contains(&p.pubkey))
+                .filter(|cert| self.ctrl_peers.contains(&p.pubkey) && !replaced(cert))
             {
                 claims.push(NameClaim {
                     node_id: nid,
@@ -2712,6 +2751,13 @@ impl PeerManager {
             self.membership.as_ref().map(Membership::name_generation),
             self.route_table_v4.generation(),
         )
+    }
+
+    /// A peer was added: [`Self::refresh_names`], whatever the generations
+    /// say. Members arrive as fast as others make them.
+    fn names_changed(&mut self) {
+        self.names_dirty = true;
+        self.refresh_names();
     }
 
     /// Rebuild the name table if a name, the owner of a mesh IPv4 or an
@@ -2797,7 +2843,8 @@ impl PeerManager {
                 self.metrics.record_name_rename();
             }
             self.rebuild_name_table();
-            self.metrics.update_peer_stats(self.list_peers());
+            self.metrics
+                .update_shard_peer_stats(self.shard_id, self.list_peers());
             Ok((validated, Vec::new()))
         }
     }
@@ -3417,6 +3464,7 @@ impl PeerManager {
                             name: cert_name.to_owned(),
                             seniority: cert.name_seniority(),
                             ipv4: cert.node_ipv4().map(|(ip, _)| ip),
+                            not_before: cert.not_before,
                             not_after: cert.not_after,
                         };
                         self.ctrl_cert_names.insert(pk, entry);
@@ -4318,7 +4366,7 @@ impl PeerManager {
             daita_engine: None,
         });
         self.idle_until_ms.push(0);
-        self.rebuild_name_table();
+        self.names_changed();
         self.metrics
             .update_shard_peer_stats(self.shard_id, self.list_peers());
         Ok(())
@@ -4877,7 +4925,8 @@ impl PeerManager {
                 let resolved_name = self.name_table.by_node(&p.node);
                 PeerStats {
                     public_key: p.pubkey,
-                    alias: p.alias.clone().or_else(|| p.ctrl_name.clone()),
+                    alias: p.alias.clone(),
+                    controller_name: p.ctrl_name.clone(),
                     endpoint: p.endpoint,
                     node_addr: p.addr,
                     state: state_str.to_string(),
@@ -4906,7 +4955,8 @@ impl PeerManager {
     }
 
     /// Lookup peer index by human-readable alias (case-insensitive): the
-    /// operator's, else the controller's name if only one peer has it.
+    /// operator's, else the controller's name
+    /// ([`Self::find_peer_by_ctrl_name`]).
     pub fn find_peer_by_alias(&self, alias: &str) -> Option<usize> {
         self.find_peer_by_operator_alias(alias)
             .or_else(|| self.find_peer_by_ctrl_name(alias))
@@ -4924,6 +4974,10 @@ impl PeerManager {
         })
     }
 
+    /// The peer the controller calls `name`, if no other peer has that name
+    /// from it and the name table, which `yipctl peers` shows, gives this
+    /// peer exactly that name: a command must not reach another peer than
+    /// the one listed under it.
     fn find_peer_by_ctrl_name(&self, name: &str) -> Option<usize> {
         let clean = name.trim();
         let mut found = self.peers.iter().enumerate().filter(|(_, p)| {
@@ -4931,10 +4985,11 @@ impl PeerManager {
                 .as_deref()
                 .is_some_and(|n| n.eq_ignore_ascii_case(clean))
         });
-        match (found.next(), found.next()) {
-            (Some((idx, _)), None) => Some(idx),
-            _ => None,
-        }
+        let (Some((idx, peer)), None) = (found.next(), found.next()) else {
+            return None;
+        };
+        let listed = self.name_table.by_name(clean)?;
+        (listed.node_id == peer.node).then_some(idx)
     }
 
     /// Retrieve public key for peer at index.

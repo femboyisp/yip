@@ -50,8 +50,8 @@ fn usage() -> String {
     "usage: yip-ca <genkey|sign-cert|show-cert|sign-roots|dealer-gen|serve|issue-token|enroll|network-id> [args]\n\
      \n\
      yip-ca genkey\n\
-     yip-ca sign-cert --member <hex32> --member-sign <hex32> --network <hex16> (--days <N> | --secs <N>) [--ca-private <hex>] [--pq-key <hex>] [--node-ipv4 <ip/cidr>] [--ipv4-pool <net/cidr> [--pool-state <file>]] [--leased-at <unix>] [--advertise-routes <cidr,...>] [--device-name <label>]\n\
-     yip-ca show-cert --cert <FILE>   (prints its fields; copy v4_leased_at= into --leased-at when re-issuing)\n\
+     yip-ca sign-cert --member <hex32> --member-sign <hex32> --network <hex16> (--days <N> | --secs <N>) [--ca-private <hex>] [--pq-key <hex>] [--node-ipv4 <ip/cidr>] [--ipv4-pool <net/cidr> [--pool-state <file>]] [--leased-at <unix>] [--advertise-routes <cidr,...>] [--device-name <label>] [--first-issued <unix>]\n\
+     yip-ca show-cert --cert <FILE>   (prints its fields; when re-issuing, copy v4_leased_at= into --leased-at and first_issued= into --first-issued)\n\
      yip-ca sign-roots --roots <file> --version <N> [--ca-private <hex>]   (file lines: <pubkey hex> <ip:port> [<pq_public hex>])\n\
      yip-ca dealer-gen --threshold <T> --signers <N> --out-dir <DIR>\n\
      yip-ca serve --role coordinator --bind <ADDR> --threshold <T> --pubkey <FILE> [--admin-pubkey <hex32>] [--max-ttl <SECS>]\n\
@@ -294,7 +294,8 @@ fn cmd_show_cert(args: &[String]) -> Result<(), String> {
 }
 
 /// A certificate's fields, one `key=value` per line. `v4_leased_at` is what
-/// `sign-cert --leased-at` needs to re-issue the cert without a new lease.
+/// `sign-cert --leased-at` needs to re-issue the cert without a new lease,
+/// `first_issued` what `--first-issued` needs to keep its rank for names.
 fn show_cert(cert: &Cert) -> String {
     let opt = |v: Option<String>| v.unwrap_or_else(|| "none".to_string());
     let routes: Vec<String> = cert
@@ -304,7 +305,8 @@ fn show_cert(cert: &Cert) -> String {
         .collect();
     format!(
         "member={}\nmember_sign={}\nnetwork={}\nnot_before={}\nnot_after={}\n\
-         node_ipv4={}\nv4_leased_at={}\nadvertised_routes={}\npq_key={}\n",
+         node_ipv4={}\nv4_leased_at={}\ndevice_name={}\nfirst_issued={}\n\
+         advertised_routes={}\npq_key={}\n",
         hex_encode(&cert.member_pubkey),
         hex_encode(&cert.member_sign_pubkey),
         hex_encode(&cert.network_id),
@@ -312,6 +314,8 @@ fn show_cert(cert: &Cert) -> String {
         cert.not_after,
         opt(cert.node_ipv4().map(|(ip, len)| format!("{ip}/{len}"))),
         opt(cert.v4_leased_at().map(|at| at.to_string())),
+        opt(cert.device_name().map(str::to_owned)),
+        opt(cert.first_issued().map(|at| at.to_string())),
         if routes.is_empty() {
             "none".to_string()
         } else {
@@ -422,10 +426,22 @@ fn cmd_network_id(args: &[String]) -> Result<String, String> {
 
 fn cmd_sign_cert(args: &[String]) -> Result<(), String> {
     let cert = sign_cert_from_args(args)?;
+    if !parse_flags(args)?.contains_key("first-issued") {
+        eprintln!("{}", new_for_names_note(cert.not_before));
+    }
     let mut buf = Vec::new();
     cert.encode(&mut buf);
     println!("{}", hex_encode(&buf));
     Ok(())
+}
+
+/// Said when `--first-issued` is not given, on stderr: stdout is the cert.
+fn new_for_names_note(first_issued: u64) -> String {
+    format!(
+        "note: no --first-issued: this certificate counts as newly issued for device names \
+         (first_issued={first_issued}), so a member with an older one wins a contested name. \
+         To re-issue a certificate, pass the old one's first_issued= from `yip-ca show-cert`."
+    )
 }
 
 fn sign_cert_from_args(args: &[String]) -> Result<Cert, String> {
@@ -467,6 +483,8 @@ fn sign_cert_from_args(args: &[String]) -> Result<Cert, String> {
         flags.contains_key("node-ipv4") || flags.contains_key("ipv4-pool"),
         not_before,
     )?;
+    let first_issued =
+        parse_first_issued(flags.get("first-issued").map(String::as_str), not_before)?;
     let node_ipv4 = match (flags.get("node-ipv4"), flags.get("ipv4-pool")) {
         (Some(_), Some(_)) => {
             return Err("cannot specify both --node-ipv4 and --ipv4-pool".to_string());
@@ -519,7 +537,7 @@ fn sign_cert_from_args(args: &[String]) -> Result<Cert, String> {
         yip_membership::validate_own_label(device_name, &yip_membership::node_id(&member_pubkey))
             .map_err(|e| format!("invalid --device-name: {e}"))?;
     }
-    cert.set_first_issued(not_before);
+    cert.set_first_issued(first_issued);
     let sig = ca_key.sign(&cert_signing_body(&cert));
     cert.ca_sig = sig.to_bytes();
 
@@ -550,6 +568,24 @@ fn parse_leased_at(
         ));
     }
     Ok(Some(at))
+}
+
+/// `--first-issued`: keep a member's rank for contested device names when
+/// re-issuing its cert offline. Without it the cert is newly issued: its
+/// start, `not_before`, which this may not be after.
+fn parse_first_issued(raw: Option<&str>, not_before: u64) -> Result<u64, String> {
+    let Some(raw) = raw else {
+        return Ok(not_before);
+    };
+    let at: u64 = raw
+        .parse()
+        .map_err(|e| format!("bad --first-issued {raw:?}: {e}"))?;
+    if at > not_before {
+        return Err(format!(
+            "--first-issued {at} is after the certificate's start {not_before}"
+        ));
+    }
+    Ok(at)
 }
 
 // --- sign-roots ---------------------------------------------------------
@@ -834,10 +870,14 @@ mod tests {
         assert!(out.contains("not_after=900\n"), "{out}");
         assert!(out.contains("node_ipv4=none\n"), "{out}");
         assert!(out.contains("v4_leased_at=none\n"), "{out}");
+        assert!(out.contains("device_name=none\n"), "{out}");
+        assert!(out.contains("first_issued=none\n"), "{out}");
         assert!(out.contains("advertised_routes=none\n"), "{out}");
         assert!(out.contains("pq_key=no\n"), "{out}");
         cert.set_node_ipv4(std::net::Ipv4Addr::new(10, 0, 0, 5), 24);
         cert.set_v4_leased_at(123);
+        cert.set_first_issued(45);
+        cert.set_device_name("web").unwrap();
         cert.set_advertised_routes_v4(&[(std::net::Ipv4Addr::new(192, 168, 1, 0), 24)]);
         cert.tags
             .push((yip_membership::cert::TAG_PQ_ENCAPS_KEY, vec![1; 800]));
@@ -856,6 +896,8 @@ mod tests {
         );
         assert!(out.contains("node_ipv4=10.0.0.5/24\n"), "{out}");
         assert!(out.contains("v4_leased_at=123\n"), "{out}");
+        assert!(out.contains("device_name=web\n"), "{out}");
+        assert!(out.contains("first_issued=45\n"), "{out}");
         assert!(out.contains("advertised_routes=192.168.1.0/24\n"), "{out}");
         assert!(out.contains("pq_key=yes\n"), "{out}");
     }
@@ -1014,9 +1056,51 @@ mod tests {
         }
     }
 
+    /// The CA signs no name that is another node's `node-<hex>`; the
+    /// member's own is fine.
+    #[test]
+    fn sign_cert_refuses_another_nodes_fallback_name() {
+        let member = [0x22; 32];
+        let sign = |name: String| {
+            let hex = |b: &[u8]| hex_encode(b);
+            sign_cert_from_args(&[
+                "--member".into(),
+                hex(&member),
+                "--member-sign".into(),
+                hex(&[0x33; 32]),
+                "--network".into(),
+                hex(&[0x44; 16]),
+                "--secs".into(),
+                "3600".into(),
+                "--ca-private".into(),
+                hex(&[0x11; 32]),
+                "--device-name".into(),
+                name,
+            ])
+        };
+        let own = yip_membership::fallback_device_name(&yip_membership::node_id(&member));
+        assert_eq!(sign(own.clone()).unwrap().device_name(), Some(own.as_str()));
+        let other = yip_membership::fallback_device_name(&yip_membership::node_id(&[0x55; 32]));
+        let err = sign(other).unwrap_err();
+        assert!(err.contains("invalid --device-name"), "{err}");
+    }
+
+    #[test]
+    fn first_issued_is_the_start_or_earlier() {
+        use super::parse_first_issued;
+        assert_eq!(parse_first_issued(None, 100), Ok(100));
+        assert_eq!(parse_first_issued(Some("100"), 100), Ok(100));
+        assert_eq!(parse_first_issued(Some("7"), 100), Ok(7));
+        assert!(parse_first_issued(Some("101"), 100)
+            .unwrap_err()
+            .contains("after the certificate's start"));
+        assert!(parse_first_issued(Some("x"), 100).is_err());
+    }
+
     #[test]
     fn usage_documents_device_name_flag() {
         let text = usage();
+        assert!(text.contains("--first-issued"));
         assert!(text.contains("--device-name"));
     }
 }

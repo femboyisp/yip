@@ -218,9 +218,10 @@ impl Cert {
     }
 
     /// This cert's rank for a contested device name: the smaller wins. The
-    /// first issue time, which renewals keep; `u64::MAX` for a cert without
-    /// one, since its `not_before` moves with every renewal and would hand
-    /// its name to another node.
+    /// first issue time, which an online renewal keeps and an offline
+    /// re-issue keeps only with `yip-ca sign-cert --first-issued`;
+    /// `u64::MAX` for a cert without one, since its `not_before` moves with
+    /// every renewal and would hand its name to another node.
     pub fn name_seniority(&self) -> u64 {
         self.first_issued().unwrap_or(u64::MAX)
     }

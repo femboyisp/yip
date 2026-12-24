@@ -994,6 +994,7 @@ mod tests {
         crate::peer_manager::PeerStats {
             public_key: [key; 32],
             alias: None,
+            controller_name: None,
             endpoint: None,
             node_addr: std::net::Ipv6Addr::UNSPECIFIED,
             state: state.to_string(),
@@ -1238,6 +1239,7 @@ mod tests {
             fec_ratio_pct: 5,
             cert_status: "CA valid".into(),
             alias: None,
+            controller_name: None,
             allowed_ips: Vec::new(),
             name: None,
             name_source: None,
@@ -1422,6 +1424,7 @@ mod tests {
             fec_ratio_pct: 10,
             cert_status: "CA valid".into(),
             alias: None,
+            controller_name: None,
             allowed_ips: Vec::new(),
             name: None,
             name_source: None,

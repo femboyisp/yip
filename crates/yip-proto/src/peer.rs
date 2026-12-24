@@ -55,8 +55,13 @@ impl FromStr for PeerState {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PeerStats {
     pub public_key: [u8; 32],
+    /// The local operator's alias for the peer (`[peer] alias=`,
+    /// `yipctl peer add --alias`), never a name anybody else chose.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub alias: Option<String>,
+    /// The controller's name for the peer: a label to show, not to trust.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub controller_name: Option<String>,
     pub endpoint: Option<SocketAddr>,
     pub node_addr: Ipv6Addr,
     pub state: String,
