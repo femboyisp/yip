@@ -324,7 +324,7 @@ EOF
     ip netns exec "$ns_b" ip link set lo up
 
     local tcpdump_pid
-    ip netns exec "$ns_b" tcpdump -nn -i "$veth_b" -w "$pcap_out" -U "udp port $port" \
+    ip netns exec "$ns_b" tcpdump -Z root -nn -i "$veth_b" -w "$pcap_out" -U "udp port $port" \
         >"$tmp_dir/tcpdump.log" 2>&1 &
     tcpdump_pid=$!
     register_pid "$tcpdump_pid"
@@ -482,7 +482,7 @@ EOF
     ip netns exec "$ns_b" ip link set lo up
 
     local tcpdump_pid
-    ip netns exec "$ns_b" tcpdump -nn -i "$veth_b" -w "$pcap_out" -U "udp port $port" \
+    ip netns exec "$ns_b" tcpdump -Z root -nn -i "$veth_b" -w "$pcap_out" -U "udp port $port" \
         >"$tmp_dir/tcpdump.log" 2>&1 &
     tcpdump_pid=$!
     register_pid "$tcpdump_pid"
@@ -643,7 +643,7 @@ EOF
     ip netns exec "$ns_b" ip link set lo up
 
     local tcpdump_pid
-    ip netns exec "$ns_b" tcpdump -nn -i "$veth_b" -w "$pcap_out" -U "tcp port $port" \
+    ip netns exec "$ns_b" tcpdump -Z root -nn -i "$veth_b" -w "$pcap_out" -U "tcp port $port" \
         >"$tmp_dir/tcpdump.log" 2>&1 &
     tcpdump_pid=$!
     register_pid "$tcpdump_pid"
@@ -880,7 +880,7 @@ EOF
     sleep 0.5
 
     local tcpdump_pid
-    ip netns exec "$ns_a" tcpdump -nn -i "$veth_a_n" -w "$pcap_out" -U "tcp port $rdv_tcp_port" \
+    ip netns exec "$ns_a" tcpdump -Z root -nn -i "$veth_a_n" -w "$pcap_out" -U "tcp port $rdv_tcp_port" \
         >"$tmp_dir/tcpdump.log" 2>&1 &
     tcpdump_pid=$!
     register_pid "$tcpdump_pid"
@@ -1455,6 +1455,51 @@ format_verdict_table() {
 # Main CLI & Dispatcher
 # -----------------------------------------------------------------------------
 
+# -----------------------------------------------------------------------------
+# Output folder handling for runs as root
+# -----------------------------------------------------------------------------
+
+# oracle_out_dir_is_link <dir>: true if <dir> (trailing slashes ignored) is a
+# symlink. A run as root refuses such an output folder.
+oracle_out_dir_is_link() {
+    local d="${1:?Usage: oracle_out_dir_is_link <dir>}"
+    while [[ "$d" == */ && "$d" != / ]]; do d="${d%/}"; done
+    [ -L "$d" ]
+}
+
+# oracle_as_caller <cmd...>: run <cmd> as the user who ran sudo (SUDO_UID,
+# SUDO_GID, no supplementary groups) when we are root by sudo; else as we are.
+oracle_as_caller() {
+    if [ "$(id -u)" -eq 0 ] && [ -n "${SUDO_UID:-}" ] && [ "$SUDO_UID" != 0 ]; then
+        setpriv --reuid "$SUDO_UID" --regid "${SUDO_GID:-$SUDO_UID}" --clear-groups -- "$@"
+    else
+        "$@"
+    fi
+}
+
+# oracle_publish <work_dir> <out_dir>: hand the finished files of this run to
+# <out_dir>. Root never writes there: the work folder is packed as root and
+# unpacked by the calling user (oracle_as_caller), who also creates <out_dir>,
+# so the files are theirs and nothing can be planted for root to follow.
+# Without sudo, root unpacks into its own folder. Folders already in
+# <out_dir> keep their modes (--no-overwrite-dir); the new files are readable,
+# not writable, by others.
+oracle_publish() {
+    local work="${1:?Usage: oracle_publish <work_dir> <out_dir>}" out="${2:?}"
+    find "$work" -mindepth 1 \( -type f -o -type d \) -exec chmod u=rwX,go=rX {} + || return 1
+    if oracle_out_dir_is_link "$out"; then
+        echo "Error: refusing output directory '$out': it is a symlink" >&2
+        return 1
+    fi
+    oracle_as_caller mkdir -p -- "$out" || return 1
+    if oracle_out_dir_is_link "$out"; then
+        echo "Error: refusing output directory '$out': it is a symlink" >&2
+        return 1
+    fi
+    tar -C "$work" -cf - . | oracle_as_caller tar -xf - --no-same-owner --no-overwrite-dir -C "$out" || return 1
+    echo "Results written to $out"
+}
+
 main() {
     trap cleanup_all EXIT INT TERM
 
@@ -1528,11 +1573,25 @@ main() {
         esac
     done
 
-    # Resolve output directory
+    # Resolve output directory. As root, every file is written into a fresh
+    # 0700 work folder of root's; at the end oracle_publish hands the results
+    # to a caller-supplied out_dir as the user who ran sudo. Root never
+    # writes into out_dir, and refuses one that is a symlink.
+    local own_out_dir=false work_dir
     if [ -z "$out_dir" ]; then
         out_dir="$(mktemp -d /tmp/yipd-multi-dpi-oracle.XXXXXX)"
+        own_out_dir=true
+        work_dir="$out_dir"
+    elif [ "$(id -u)" -eq 0 ]; then
+        if oracle_out_dir_is_link "$out_dir"; then
+            echo "Error: refusing output directory '$out_dir': it is a symlink"
+            exit 1
+        fi
+        work_dir="$(mktemp -d)"
+        register_cleanup_dir "$work_dir"
     else
         mkdir -p "$out_dir"
+        work_dir="$out_dir"
     fi
 
     # Handle PCAP directory ingestion
@@ -1574,15 +1633,14 @@ main() {
                 exit 1
             fi
 
-            mkdir -p "$out_dir"
-            chmod 777 "$out_dir" 2>/dev/null || true
-            local pcap_capture_dir="$out_dir/pcaps"
-            mkdir -p "$pcap_capture_dir"
-            chmod 777 "$pcap_capture_dir" 2>/dev/null || true
-            obf_pcap="$pcap_capture_dir/raw-obf.pcap"
-            quic_pcap="$pcap_capture_dir/quic.pcap"
-            tls_pcap="$pcap_capture_dir/tls.pcap"
-            relay_pcap="$pcap_capture_dir/relay.pcap"
+            # tcpdump runs with -Z root and writes into work_dir/pcaps: a
+            # fresh 0700 folder of root's, so no path it opens can be a
+            # planted link.
+            mkdir -p "$work_dir/pcaps"
+            obf_pcap="$work_dir/pcaps/raw-obf.pcap"
+            quic_pcap="$work_dir/pcaps/quic.pcap"
+            tls_pcap="$work_dir/pcaps/tls.pcap"
+            relay_pcap="$work_dir/pcaps/relay.pcap"
 
             echo "=== Executing Live Netns Capture Pipeline ==="
             echo "[capture 1/4] raw-obf -> $obf_pcap"
@@ -1597,7 +1655,6 @@ main() {
             echo "[capture 4/4] relay -> $relay_pcap"
             capture_relay "$yipd_bin" "$rdv_bin" "$relay_pcap"
 
-            chmod -R a+rwX "$out_dir" 2>/dev/null || true
             echo "=== Live Netns Captures Completed ==="
         else
             echo "Error: no PCAP inputs provided and no yipd binary specified."
@@ -1608,6 +1665,7 @@ main() {
 
     echo "=== Running Multi-Engine DPI Oracle ==="
     echo "Output directory: $out_dir"
+    [ "$work_dir" = "$out_dir" ] || echo "Work directory:   $work_dir (handed to the output directory at the end)"
     echo "TLS Target SNI:   $TLS_SNI"
 
     local pcap_map=(
@@ -1628,13 +1686,13 @@ main() {
         echo "PCAP file: $pcap"
 
         local v_ndpi v_tshark v_suricata v_zeek
-        v_ndpi="$(eval_ndpi "$transport" "$pcap" "$out_dir")"
+        v_ndpi="$(eval_ndpi "$transport" "$pcap" "$work_dir")"
         echo "  nDPI:     $v_ndpi"
-        v_tshark="$(eval_tshark "$transport" "$pcap" "$out_dir")"
+        v_tshark="$(eval_tshark "$transport" "$pcap" "$work_dir")"
         echo "  tshark:   $v_tshark"
-        v_suricata="$(eval_suricata "$transport" "$pcap" "$out_dir")"
+        v_suricata="$(eval_suricata "$transport" "$pcap" "$work_dir")"
         echo "  Suricata: $v_suricata"
-        v_zeek="$(eval_zeek "$transport" "$pcap" "$out_dir")"
+        v_zeek="$(eval_zeek "$transport" "$pcap" "$work_dir")"
         echo "  Zeek:     $v_zeek"
 
         verdict_args+=("${t_key}_ndpi=$v_ndpi")
@@ -1643,8 +1701,14 @@ main() {
         verdict_args+=("${t_key}_zeek=$v_zeek")
     done
 
-    format_verdict_table "$out_dir" "${verdict_args[@]}"
-    local rc=$?
+    local rc=0
+    format_verdict_table "$work_dir" "${verdict_args[@]}" || rc=$?
+    if [ "$work_dir" != "$out_dir" ]; then
+        oracle_publish "$work_dir" "$out_dir" || rc=1
+    elif [ "$own_out_dir" = true ]; then
+        # Our own mktemp folder: readable by the user who asked for the run.
+        chmod -R u=rwX,go=rX "$out_dir" 2>/dev/null || true
+    fi
     exit $rc
 }
 

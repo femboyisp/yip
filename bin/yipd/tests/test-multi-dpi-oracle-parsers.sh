@@ -397,5 +397,57 @@ rc=$?
 set -e
 assert_eq "format_verdict_table returns 1 on SKIP in CI (honesty guard)" "1" "$rc"
 
+# 7. Output folder (oracle_out_dir_is_link / oracle_publish)
+echo "--- Output folder ---"
+OD="$TMP_TEST_DIR/outdir"
+mkdir -p "$OD/ok" "$OD/elsewhere"
+ln -s "$OD/elsewhere" "$OD/link"
+pub() { if oracle_publish "$1" "$2" >/dev/null 2>&1; then echo published; else echo refused; fi; }
+
+WK="$TMP_TEST_DIR/work"; OUT="$OD/ok"
+mkdir -p "$WK/pcaps" "$OUT/pcaps"
+echo new >"$WK/verdict-summary.md"; echo pcap >"$WK/pcaps/quic.pcap"
+chmod 0600 "$WK/verdict-summary.md"
+assert_eq "link to a directory refused" "refused" "$(pub "$WK" "$OD/link")"
+assert_eq "link with a trailing slash refused" "refused" "$(pub "$WK" "$OD/link/")"
+assert_eq "nothing written through the link" "0" "$(find "$OD/elsewhere" -mindepth 1 | wc -l)"
+echo mine >"$OUT/callers-file"; chmod 0600 "$OUT/callers-file"; chmod 0700 "$OUT/pcaps"
+echo victim >"$OD/victim"; chmod 0600 "$OD/victim"
+ln -s "$OD/victim" "$OUT/pcaps/quic.pcap"
+chmod 0750 "$OUT"
+assert_eq "plain folder published" "published" "$(pub "$WK" "$OUT")"
+assert_eq "caller's own file keeps its mode" "600" "$(stat -c %a "$OUT/callers-file")"
+assert_eq "caller's folder keeps its mode" "750" "$(stat -c %a "$OUT")"
+assert_eq "caller's subfolder keeps its mode" "700" "$(stat -c %a "$OUT/pcaps")"
+assert_eq "published file readable by others" "644" "$(stat -c %a "$OUT/verdict-summary.md")"
+assert_eq "link at a published name replaced, not followed" "pcap|victim" "$(cat "$OUT/pcaps/quic.pcap")|$(cat "$OD/victim")"
+assert_eq "new output folder created" "published" "$(pub "$WK" "$OD/new/deeper")"
+
+# The sudo run as in integration.yml: root packs its 0700 work folder, the
+# user who ran sudo creates the output folder and unpacks; CI reads the
+# results afterwards as that user. Needs passwordless sudo (CI has it);
+# ORACLE_SUDO_TEST=1 makes it required.
+if [ "$(id -u)" -ne 0 ] && sudo -n true 2>/dev/null; then
+    SW="$(sudo -n mktemp -d)"
+    sudo -n sh -c 'mkdir -p "$1/pcaps" && echo v >"$1/verdict-summary.md" && echo p >"$1/pcaps/raw-obf.pcap" && chmod 0600 "$1/verdict-summary.md"' _ "$SW"
+    SO="$TMP_TEST_DIR/multi-dpi-artifacts"
+    sudo -n bash -c 'source "$1"; oracle_publish "$2" "$3"' _ "$ORACLE_SCRIPT" "$SW" "$SO" >/dev/null
+    assert_eq "sudo: output folder belongs to the caller" "$(id -u)" "$(stat -c %u "$SO")"
+    assert_eq "sudo: results belong to the caller" "$(id -u) $(id -u)" "$(stat -c %u "$SO/verdict-summary.md") $(stat -c %u "$SO/pcaps/raw-obf.pcap")"
+    assert_eq "sudo: caller reads the results" "v p" "$(cat "$SO/verdict-summary.md") $(cat "$SO/pcaps/raw-obf.pcap")"
+    ln -s "$OD/elsewhere" "$TMP_TEST_DIR/sudo-link"
+    set +e
+    sudo -n bash -c 'source "$1"; oracle_publish "$2" "$3"' _ "$ORACLE_SCRIPT" "$SW" "$TMP_TEST_DIR/sudo-link/" >/dev/null 2>&1
+    rc=$?
+    set -e
+    assert_eq "sudo: link to a directory refused" "1" "$rc"
+    assert_eq "sudo: nothing written through the link" "0" "$(find "$OD/elsewhere" -mindepth 1 | wc -l)"
+    sudo -n rm -rf -- "$SW"
+elif [ "${ORACLE_SUDO_TEST:-0}" = 1 ]; then
+    echo "  [FAIL] ORACLE_SUDO_TEST=1, but passwordless sudo is not available"; exit 1
+else
+    echo "  [SKIP] sudo publish: no passwordless sudo here (ORACLE_SUDO_TEST=1 makes this a failure)"
+fi
+
 echo ""
 echo "=== All $PASSED_TESTS/$TOTAL_TESTS Multi-Engine DPI Oracle parser unit tests passed! ==="
