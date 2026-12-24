@@ -921,6 +921,20 @@ impl Membership {
         }
     }
 
+    /// Every mesh IPv4 the directory gives one member, with that member
+    /// (contested addresses have none).
+    pub fn v4_owners(&self) -> Vec<(std::net::Ipv4Addr, [u8; 32])> {
+        self.by_v4
+            .iter()
+            .filter(|(addr, _)| !self.v4_contested.contains(*addr))
+            .filter_map(|(addr, nid)| {
+                self.directory
+                    .get(nid)
+                    .map(|rec| (*addr, rec.cert.member_pubkey))
+            })
+            .collect()
+    }
+
     /// Whether `cert` is past its `not_after` (and the clock skew) at the
     /// latest wall clock this directory was given.
     fn expired(&self, cert: &Cert) -> bool {

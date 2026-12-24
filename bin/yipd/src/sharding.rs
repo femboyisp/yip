@@ -671,6 +671,10 @@ pub enum ShardMsg {
         peer_pk: [u8; 32],
         routes: Vec<(std::net::Ipv4Addr, u8)>,
     },
+    /// Shard 0's mesh IPv4s under a controller route that the directory
+    /// gives to another member, with that member: workers route none of
+    /// them to the controller's peer. The whole set, sent when it changes.
+    CtrlYieldV4(Vec<(std::net::Ipv4Addr, [u8; 32])>),
     /// Shard 0 handed a controller peer back (the controller released it,
     /// the operator added it, a reload lists it, or it became a root):
     /// worker shards drop its controller state too, keep the peer, and
@@ -1089,6 +1093,7 @@ pub(crate) fn share_with_shards<const CAP: usize>(
                 | ShardMsg::NetmapDelta(_)
                 | ShardMsg::RelayAddrs(_)
                 | ShardMsg::CtrlRoutesV4 { .. }
+                | ShardMsg::CtrlYieldV4(_)
                 | ShardMsg::CtrlPeerReleased { .. }) => {
                     if owe(owed, m) {
                         stuck.push(i);
@@ -1314,6 +1319,7 @@ pub(crate) fn apply_peer_msg(
         ShardMsg::CtrlRoutesV4 { peer_pk, routes } => {
             manager.set_shard_ctrl_routes_v4(*peer_pk, routes.clone());
         }
+        ShardMsg::CtrlYieldV4(owners) => manager.set_shard_ctrl_yield(owners),
         ShardMsg::NetmapDelta(delta) => manager.apply_shard_delta(delta),
         ShardMsg::CtrlPeerReleased {
             peer_pk,
@@ -2209,6 +2215,7 @@ pub fn run_sharded(config: Config, num_shards: usize) -> io::Result<()> {
                                     | ShardMsg::ConfigReload(_)
                                     | ShardMsg::ReloadConfig(_)
                                     | ShardMsg::CtrlRoutesV4 { .. }
+                                    | ShardMsg::CtrlYieldV4(_)
                                     | ShardMsg::NetmapDelta(_)
                                     | ShardMsg::CtrlPeerReleased { .. } => {
                                         apply_peer_msg(&mut manager, msg, cached_now_ms);

@@ -3833,3 +3833,98 @@ fn a_withheld_peer_without_a_session_or_valid_cert_gets_nothing_back() {
     a.pm.reconcile_v4_owners();
     assert!(a.pm.route_table_v4.cert_routes_for(&stranger).is_empty());
 }
+
+/// Shard 0 `a` and a worker; member `c` owns [`CLAIMED_V4`] in `a`'s
+/// directory but has no session, and another member owns
+/// [`LEAVING_V4`] until `now + 600`; controller peer `b` is listed with
+/// `10.99.0.0/24`, which covers both.
+fn owner_under_ctrl_prefix() -> (Node, Node, Node, PeerManager) {
+    let (mut a, c) = claimed_v4_dir(100);
+    let now = now_secs();
+    assert!(a.pm.membership.as_mut().unwrap().ingest_record(
+        v4_record_until([50; 32], 51, LEAVING_V4, 200, now + 600),
+        now
+    ));
+    let (mut worker, tx, rx) = ctrl_worker(&mut a, &[]);
+    // As on a mesh node's worker (it holds no directory itself).
+    worker.set_has_membership(true);
+    let b = node_with_cert(
+        47,
+        "203.0.113.47:443",
+        vec!["203.0.113.47:443".parse().unwrap()],
+        &[],
+        false,
+        |_, cert| {
+            cert.set_advertised_routes_v4(&[("10.99.0.0".parse().unwrap(), 24)]);
+        },
+    );
+    let mut listing = ctrl_listing(&b);
+    listing.routes_v4 = vec!["10.99.0.0/24".into()];
+    ctrl_send(&mut a, ctrl_delta(false, vec![listing], vec![]));
+    deliver(&mut a, &mut worker, &tx, &rx);
+    assert!(a.pm.is_ctrl_peer(&b.kp.public));
+    let elsewhere: Ipv4Addr = "10.99.0.77".parse().unwrap();
+    assert_eq!(a.pm.route_table_v4.lookup(elsewhere), Some(b.kp.public));
+    assert_eq!(worker.route_table_v4.lookup(elsewhere), Some(b.kp.public));
+    (a, b, c, worker)
+}
+
+/// A flow to a member's mesh IPv4 under another peer's controller prefix,
+/// while the member has no session and only a worker sees the flow: the
+/// worker does not send it to the controller's peer but hands it on (the
+/// shard loop passes a packet whose target has no session to shard 0),
+/// and shard 0 dials the member, not the controller's peer. Nothing was
+/// admitted before the traffic.
+#[test]
+fn a_worker_flow_to_an_owner_under_a_controller_prefix_makes_shard_0_dial_it() {
+    let (mut a, b, c, worker) = owner_under_ctrl_prefix();
+    assert!(
+        a.pm.index_of_pubkey(&c.kp.public).is_none(),
+        "not admitted yet"
+    );
+    assert_eq!(worker.route_table_v4.lookup(CLAIMED_V4), None);
+    assert_eq!(a.pm.route_table_v4.lookup(CLAIMED_V4), None);
+    let pkt = ipv4_pkt_to(CLAIMED_V4);
+    assert!(worker.route_tun_index(&pkt).is_none());
+    assert!(!worker.is_tun_target_established(&pkt));
+
+    let _ = a.pm.on_tun(&pkt, 10);
+    let ci = a.pm.index_of_pubkey(&c.kp.public).expect("c admitted");
+    assert!(
+        !a.pm.peers[ci].pending_tun.is_empty(),
+        "the packet waits for c"
+    );
+    let bi = a.pm.index_of_pubkey(&b.kp.public).unwrap();
+    assert!(a.pm.peers[bi].pending_tun.is_empty(), "nothing for b");
+    assert!(!matches!(
+        a.pm.peers[bi].state,
+        PeerSessionState::Handshaking(_)
+    ));
+    assert_eq!(a.pm.route_table_v4.lookup(CLAIMED_V4), Some(c.kp.public));
+}
+
+/// A member's address under [`owner_under_ctrl_prefix`]'s controller
+/// prefix whose certificate expires.
+const LEAVING_V4: Ipv4Addr = Ipv4Addr::new(10, 99, 0, 11);
+
+/// Once the owner's certificate expires and its record leaves the
+/// directory, the address is the controller route's again, on shard 0 and
+/// the worker.
+#[test]
+fn an_owner_that_leaves_the_directory_gives_the_address_back_to_the_controller_route() {
+    let (mut a, b, _c, mut worker) = owner_under_ctrl_prefix();
+    assert_eq!(a.pm.route_table_v4.lookup(LEAVING_V4), None);
+    assert_eq!(worker.route_table_v4.lookup(LEAVING_V4), None);
+    let (tx, rx) = yip_io::spsc::spsc_channel::<crate::sharding::ShardMsg, 64>();
+    let tx = [None, Some(tx)];
+    a.pm.membership
+        .as_mut()
+        .unwrap()
+        .sweep(now_secs() + 400 * 86_400);
+    a.pm.reconcile_v4_owners();
+    deliver(&mut a, &mut worker, &tx, &rx);
+    assert_eq!(a.pm.route_table_v4.lookup(LEAVING_V4), Some(b.kp.public));
+    assert_eq!(worker.route_table_v4.lookup(LEAVING_V4), Some(b.kp.public));
+    // c still owns its address.
+    assert_eq!(worker.route_table_v4.lookup(CLAIMED_V4), None);
+}

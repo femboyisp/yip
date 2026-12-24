@@ -41,6 +41,11 @@ pub(super) struct RouteTableV4 {
     /// The peers whose static routes are the controller's, not the
     /// operator's: a longer cert route (a mesh IPv4's owner) beats them.
     ctrl_static: std::collections::HashSet<[u8; 32]>,
+    /// Mesh IPv4s under a controller route that the directory gives to
+    /// another member, with that member: the controller's peer never gets
+    /// them, only the owner's own route (or none, until it has a session).
+    /// Shard 0 computes it; workers take shard 0's.
+    ctrl_yield: HashMap<Ipv4Addr, [u8; 32]>,
 }
 
 impl RouteTableV4 {
@@ -86,6 +91,25 @@ impl RouteTableV4 {
     /// Which peers' static routes come from the controller.
     pub(super) fn set_ctrl_static(&mut self, peers: std::collections::HashSet<[u8; 32]>) {
         self.ctrl_static = peers;
+    }
+
+    pub(super) fn set_ctrl_yield(&mut self, owners: HashMap<Ipv4Addr, [u8; 32]>) {
+        self.ctrl_yield = owners;
+    }
+
+    pub(super) fn ctrl_yield(&self) -> &HashMap<Ipv4Addr, [u8; 32]> {
+        &self.ctrl_yield
+    }
+
+    /// The controller peer whose route is the longest static match for
+    /// `dst`, if that match is the controller's.
+    pub(super) fn ctrl_static_match(&self, dst: Ipv4Addr) -> Option<[u8; 32]> {
+        let dst_u32 = u32::from(dst);
+        self.compiled_static
+            .iter()
+            .find(|e| (dst_u32 & e.mask) == e.net)
+            .map(|e| e.pubkey)
+            .filter(|pk| self.ctrl_static.contains(pk))
     }
 
     /// `pubkey`'s cert routes as offered, before the ownership check.
@@ -201,6 +225,13 @@ impl RouteTableV4 {
             if self.ctrl_static.contains(&entry.pubkey) {
                 if let Some(c) = cert().filter(|c| c.prefix > entry.prefix) {
                     return Some(c.pubkey);
+                }
+                // Another member's mesh IPv4: its own route, or none (the
+                // packet then waits for, or makes shard 0 dial, the owner).
+                if let Some(owner) = self.ctrl_yield.get(&dst) {
+                    if *owner != entry.pubkey {
+                        return cert().filter(|c| c.pubkey == *owner).map(|c| c.pubkey);
+                    }
                 }
             }
             return Some(entry.pubkey);
@@ -370,6 +401,52 @@ impl PeerManager {
     ) {
         self.route_table_v4.set_cert_withheld(pubkey, withheld);
         self.route_table_v4.set_cert_routes(pubkey, routes);
+    }
+
+    /// Shard 0: recompute which mesh IPv4s under a controller route the
+    /// directory gives to another member ([`RouteTableV4::ctrl_yield`]),
+    /// and send the workers the result when it changed. No peer is added
+    /// here: a member is admitted and dialled only once traffic is sent to
+    /// it (the directory lookup in `on_tun`). A member whose certificate
+    /// expires or is revoked leaves the directory, so its address is the
+    /// controller route's again.
+    pub(super) fn refresh_ctrl_yield(&mut self) {
+        if self.shard_id != 0 {
+            return;
+        }
+        let Some(m) = self.membership.as_ref() else {
+            return;
+        };
+        let mut owners = HashMap::new();
+        if !self.ctrl_routes_v4.is_empty() {
+            for (addr, owner) in m.v4_owners() {
+                if owner == self.local_pub {
+                    continue;
+                }
+                if let Some(ctrl) = self.route_table_v4.ctrl_static_match(addr) {
+                    if ctrl != owner {
+                        owners.insert(addr, owner);
+                    }
+                }
+            }
+        }
+        if owners == *self.route_table_v4.ctrl_yield() {
+            return;
+        }
+        if self.num_shards > 1 {
+            let mut list: Vec<(Ipv4Addr, [u8; 32])> =
+                owners.iter().map(|(a, o)| (*a, *o)).collect();
+            list.sort_unstable();
+            self.shard_msgs.push(ShardMsg::CtrlYieldV4(list));
+        }
+        self.route_table_v4.set_ctrl_yield(owners);
+    }
+
+    /// Worker shard: shard 0's [`RouteTableV4::ctrl_yield`]
+    /// ([`ShardMsg::CtrlYieldV4`]).
+    pub(crate) fn set_shard_ctrl_yield(&mut self, owners: &[(Ipv4Addr, [u8; 32])]) {
+        self.route_table_v4
+            .set_ctrl_yield(owners.iter().copied().collect());
     }
 
     /// Bring the installed mesh-IPv4 routes in line with the directory

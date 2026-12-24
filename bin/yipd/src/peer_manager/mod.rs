@@ -1220,6 +1220,7 @@ impl PeerManager {
         }
         self.route_table_v4.set_static_routes(v4);
         self.route_table_v6.set_static_routes(v6);
+        self.refresh_ctrl_yield();
     }
 
     /// Set the local mesh IPv4 address/prefix for `yipctl status` reporting.
