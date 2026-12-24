@@ -1,0 +1,374 @@
+//! Whose name a peer gets, and when the name table follows: the
+//! controller's names and the operator's, mesh IPv4 owners, renames.
+
+use super::*;
+use yip_membership::names::ResolvedName as NameEntry;
+use yip_membership::NameSource;
+
+fn entry(pm: &PeerManager, pk: &[u8; 32]) -> NameEntry {
+    pm.name_table()
+        .by_node(&yip_membership::node_id(pk))
+        .expect("in the name table")
+        .clone()
+}
+
+fn one(seed: u8) -> Node {
+    let ep = format!("203.0.113.{seed}:443");
+    node(seed, &ep, vec![ep.parse().unwrap()], &[])
+}
+
+fn drop_msg(pk: &[u8; 32]) -> yip_proto::ctrl::NetmapDelta {
+    ctrl_delta(false, vec![], vec![crate::config::hex_encode(pk)])
+}
+
+/// The controller's name for a peer never counts as the operator's: not for
+/// a peer it added, not for one it took over, and not after it let go.
+#[test]
+fn a_controller_name_is_never_a_local_alias() {
+    let (mut a, added, found) = (one(130), one(131), one(132));
+    a.pm.admit_member(found.kp.public, vec![found.ep], 0);
+    let mut second = ctrl_listing(&found);
+    second.name = Some("also-ctrl".into());
+    ctrl_send(
+        &mut a,
+        ctrl_delta(false, vec![ctrl_listing(&added), second], vec![]),
+    );
+    for (n, name) in [(&added, "from-ctrl"), (&found, "also-ctrl")] {
+        let e = entry(&a.pm, &n.kp.public);
+        assert_eq!(
+            (e.name.as_str(), e.source),
+            (name, NameSource::ControllerName)
+        );
+        let i = a.pm.index_of_pubkey(&n.kp.public).unwrap();
+        assert_eq!(a.pm.peers[i].alias, None);
+        assert_eq!(a.pm.find_peer_by_alias(name), Some(i), "still found by it");
+    }
+
+    ctrl_send(&mut a, drop_msg(&found.kp.public));
+    assert!(!a.pm.is_ctrl_peer(&found.kp.public));
+    let e = entry(&a.pm, &found.kp.public);
+    assert_eq!(e.source, NameSource::Fallback);
+    assert_eq!(a.pm.find_peer_by_alias("also-ctrl"), None);
+
+    // The operator takes the other one over: the controller's name goes.
+    a.pm.mark_operator_peer(added.kp.public);
+    assert_eq!(entry(&a.pm, &added.kp.public).source, NameSource::Fallback);
+}
+
+/// The operator's alias outranks the controller's name while the controller
+/// holds the peer, and is still there afterwards.
+#[test]
+fn an_operator_alias_survives_the_controller() {
+    let (mut a, m) = (one(133), one(134));
+    let pk = m.kp.public;
+    a.pm.admit_member(pk, vec![m.ep], 0);
+    let i = a.pm.index_of_pubkey(&pk).unwrap();
+    a.pm.peers[i].alias = Some("mine".into());
+    ctrl_send(&mut a, ctrl_delta(false, vec![ctrl_listing(&m)], vec![]));
+    assert!(a.pm.is_ctrl_peer(&pk));
+    for _ in 0..2 {
+        let e = entry(&a.pm, &pk);
+        assert_eq!(
+            (e.name.as_str(), e.source),
+            ("mine", NameSource::LocalAlias)
+        );
+        assert_eq!(a.pm.find_peer_by_alias("mine"), a.pm.index_of_pubkey(&pk));
+        ctrl_send(&mut a, drop_msg(&pk));
+        assert!(!a.pm.is_ctrl_peer(&pk));
+    }
+}
+
+/// A name from a certificate the controller handed over goes when the
+/// controller lets go of the peer, and when the certificate runs out.
+#[test]
+fn a_controller_certs_name_goes_with_the_controller_or_the_cert() {
+    let mut a = one(135);
+    let m = node_with_cert(
+        136,
+        "203.0.113.136:443",
+        vec!["203.0.113.136:443".parse().unwrap()],
+        &[],
+        false,
+        |_, c| c.set_device_name("gateway").unwrap(),
+    );
+    let pk = m.kp.public;
+    a.pm.admit_member(pk, vec![m.ep], 0);
+    let listed = || ctrl_delta(false, vec![ctrl_listing(&m)], vec![]);
+    ctrl_send(&mut a, listed());
+    let e = entry(&a.pm, &pk);
+    assert_eq!(
+        (e.name.as_str(), e.source),
+        ("gateway", NameSource::ControllerCert)
+    );
+    ctrl_send(&mut a, drop_msg(&pk));
+    assert!(a.pm.ctrl_cert_names.is_empty());
+    assert_eq!(entry(&a.pm, &pk).source, NameSource::Fallback);
+
+    ctrl_send(&mut a, listed());
+    a.pm.ctrl_cert_names.get_mut(&pk).unwrap().not_after = 1;
+    let _ = a.pm.tick(a.pm.rekey_interval_ms);
+    assert_eq!(entry(&a.pm, &pk).source, NameSource::ControllerName);
+}
+
+/// A controller cannot put terminal escapes or text-direction tricks into
+/// what `yipctl` prints, or names of any length.
+#[test]
+fn a_controller_name_is_fit_to_print() {
+    let (mut a, m) = (one(137), one(138));
+    let mut l = ctrl_listing(&m);
+    l.name = Some("\u{1b}[2J\u{202e}web\u{200b}\n\u{feff}".into());
+    ctrl_send(&mut a, ctrl_delta(false, vec![l], vec![]));
+    let shown = |a: &Node| {
+        let peers = a.pm.list_peers();
+        let p = peers.iter().find(|p| p.public_key == m.kp.public).unwrap();
+        p.alias.clone()
+    };
+    assert_eq!(shown(&a).as_deref(), Some("[2Jweb"));
+    assert_eq!(clean_ctrl_name(&"x".repeat(500)).unwrap().len(), 64);
+    assert_eq!(clean_ctrl_name(" \u{7}\t\u{2066} "), None);
+    assert_eq!(
+        clean_ctrl_name(" caf\u{e9} 1 ").as_deref(),
+        Some("caf\u{e9} 1")
+    );
+}
+
+/// This node's own name does not carry an address the directory gives to
+/// another member, or that two members contest.
+#[test]
+fn our_own_name_has_no_ipv4_another_member_owns() {
+    let (mut a, _) = claimed_v4_dir(200);
+    let own = a.kp.public;
+    a.pm.set_local_ipv4(Some((CLAIMED_V4, 24)));
+    assert_eq!(entry(&a.pm, &own).ipv4, None);
+    assert_eq!(entry(&a.pm, &RIVAL_PK).ipv4, Some(CLAIMED_V4));
+    let free = Ipv4Addr::new(10, 99, 0, 200);
+    a.pm.set_local_ipv4(Some((free, 24)));
+    assert_eq!(entry(&a.pm, &own).ipv4, Some(free));
+
+    let (mut a, _) = claimed_v4_dir(150);
+    a.pm.set_local_ipv4(Some((CLAIMED_V4, 24)));
+    assert_eq!(entry(&a.pm, &a.kp.public).ipv4, None, "contested");
+}
+
+/// Two peers configured with the same address: only the one it routes to
+/// is named with it.
+#[test]
+fn a_peers_name_has_only_an_ipv4_that_routes_to_it() {
+    let mut a = one(139);
+    let (x, y) = (generate_keypair().public, generate_keypair().public);
+    for pk in [x, y] {
+        a.pm.admit_member(pk, vec![], 0);
+    }
+    let v4 = Ipv4Addr::new(10, 99, 0, 77);
+    a.pm.set_peer_allowed_ips([(x, vec![(v4, 32)]), (y, vec![(v4, 32)])].into());
+    a.pm.refresh_names();
+    let to = a.pm.route_table_v4.lookup(v4).unwrap();
+    let other = if to == x { y } else { x };
+    assert_eq!(entry(&a.pm, &to).ipv4, Some(v4));
+    assert_eq!(entry(&a.pm, &other).ipv4, None);
+}
+
+/// The owner of an address leaves by its certificate running out, seen only
+/// by the gossip tick's sweep: the names follow at that tick.
+#[test]
+fn names_follow_an_owner_that_expires_on_the_gossip_tick() {
+    let mut a = one(140);
+    let old = v4_record([30; 32], 90, CLAIMED_V4, 100);
+    let mut newer = v4_record([31; 32], 91, CLAIMED_V4, 200);
+    newer.cert.not_after = 5_000;
+    newer.cert.ca_sig = test_ca()
+        .sign(&yip_membership::cert::cert_signing_body(&newer.cert))
+        .to_bytes();
+    newer.sig = record_sign(&record_signing_body(&newer), &[91; 32]);
+    let dir = a.pm.membership.as_mut().unwrap();
+    assert!(dir.ingest_record(old, 1_000));
+    assert!(dir.ingest_record(newer, 1_000));
+    a.pm.refresh_names();
+    assert_eq!(entry(&a.pm, &[30; 32]).ipv4, None);
+    assert_eq!(entry(&a.pm, &[31; 32]).ipv4, Some(CLAIMED_V4));
+
+    assert!(10_000 < a.pm.rekey_interval_ms, "not the certificate sweep");
+    let _ = a.pm.tick(10_000);
+    assert_eq!(entry(&a.pm, &[30; 32]).ipv4, Some(CLAIMED_V4));
+    assert!(a
+        .pm
+        .name_table()
+        .by_node(&yip_membership::node_id(&[31; 32]))
+        .is_none());
+}
+
+/// A handshake installs the peer's certificate routes: its name gets the
+/// address at once, with no gossip.
+#[test]
+fn names_follow_the_routes_a_handshake_installs() {
+    let mut r = node_with_cert(
+        141,
+        "203.0.113.141:443",
+        vec!["203.0.113.141:443".parse().unwrap()],
+        &[],
+        false,
+        |_, c| c.set_node_ipv4(CLAIMED_V4, 24),
+    );
+    let mut a = node(142, "192.168.1.2:443", Vec::new(), &[(&r, ())]);
+    assert_eq!(entry(&a.pm, &r.kp.public).ipv4, None);
+    assert!(dial(&mut a, &mut r, "192.0.2.50:443", 0));
+    assert_eq!(a.pm.route_table_v4.lookup(CLAIMED_V4), Some(r.kp.public));
+    assert_eq!(entry(&a.pm, &r.kp.public).ipv4, Some(CLAIMED_V4));
+}
+
+fn gossip_dg(msg: &GossipMsg) -> Vec<u8> {
+    let mut dg = vec![PacketType::Gossip as u8];
+    msg.encode(&mut dg);
+    dg
+}
+
+/// A newer owner arrives by relayed gossip: the old one loses the address
+/// in the name table in the same step, not one message later.
+#[test]
+fn names_follow_an_owner_change_in_relayed_gossip() {
+    let (mut a, mut m) = claimed_v4_pair(100);
+    assert!(dial(&mut a, &mut m, "203.0.113.41:443", 0));
+    assert_eq!(entry(&a.pm, &m.kp.public).ipv4, Some(CLAIMED_V4));
+    let i = a.pm.index_of_pubkey(&m.kp.public).unwrap();
+    let newer = v4_record_seq(RIVAL_PK, 43, CLAIMED_V4, 200, 2);
+    let _ =
+        a.pm.relayed_gossip(i, &gossip_dg(&GossipMsg::Records(vec![newer])), 1);
+    assert_eq!(entry(&a.pm, &m.kp.public).ipv4, None);
+    assert_eq!(entry(&a.pm, &RIVAL_PK).ipv4, Some(CLAIMED_V4));
+}
+
+/// Gossip that changes no name, owner or route builds no new table: any
+/// member can send it as fast as it likes.
+#[test]
+fn gossip_that_changes_nothing_builds_no_name_table() {
+    let (mut a, mut m) = claimed_v4_pair(100);
+    assert!(dial(&mut a, &mut m, "203.0.113.41:443", 0));
+    let i = a.pm.index_of_pubkey(&m.kp.public).unwrap();
+    let before = a.pm.name_table();
+    let known = v4_record(RIVAL_PK, 43, CLAIMED_V4, 100);
+    let mut moved = known.clone();
+    moved.seq = 7;
+    moved.endpoints = vec!["198.51.100.9:443".parse().unwrap()];
+    moved.sig = record_sign(&record_signing_body(&moved), &[43; 32]);
+    for msg in [
+        GossipMsg::Digest(vec![(yip_membership::node_id(&RIVAL_PK), 1)]),
+        GossipMsg::Records(vec![known]),
+        GossipMsg::Records(vec![moved]),
+    ] {
+        let _ = a.pm.relayed_gossip(i, &gossip_dg(&msg), 1);
+        let _ = a.pm.on_gossip(m.ep, &gossip_dg(&msg), 1);
+        assert!(std::sync::Arc::ptr_eq(&before, &a.pm.name_table()));
+    }
+    let dir = a.pm.membership.as_ref().unwrap();
+    assert_eq!(dir.record_for(&RIVAL_PK).unwrap().seq, 7, "it was read");
+
+    // The table of a mesh this small follows a real change at once.
+    let newer = v4_record_seq(RIVAL_PK, 43, CLAIMED_V4, 200, 8);
+    let _ =
+        a.pm.relayed_gossip(i, &gossip_dg(&GossipMsg::Records(vec![newer])), 1);
+    assert!(!std::sync::Arc::ptr_eq(&before, &a.pm.name_table()));
+}
+
+/// A large table is rebuilt at most once a second; the last change is not
+/// lost but applied by a later tick.
+#[test]
+fn a_large_name_table_is_rebuilt_at_most_once_a_second() {
+    let mut a = one(143);
+    let last = generate_keypair().public;
+    a.pm.names_hold = true;
+    for n in 0..=NAME_REBUILD_INLINE_MAX {
+        let mut pk = [0xEE; 32];
+        pk[..8].copy_from_slice(&(n as u64).to_be_bytes());
+        a.pm.admit_member(pk, vec![], 0);
+    }
+    a.pm.admit_member(last, vec![], 0);
+    a.pm.names_hold = false;
+    a.pm.last_tick_ms = 5_000;
+    a.pm.rebuild_name_table();
+    assert!(a.pm.name_table().len() > NAME_REBUILD_INLINE_MAX);
+
+    let v4 = Ipv4Addr::new(10, 99, 0, 78);
+    a.pm.route_table_v4
+        .set_static_routes([(last, vec![(v4, 32)])].into());
+    a.pm.last_tick_ms = 5_000 + NAME_REBUILD_MIN_MS - 1;
+    a.pm.refresh_names();
+    assert_eq!(entry(&a.pm, &last).ipv4, None, "put off");
+    let _ = a.pm.tick(5_000 + NAME_REBUILD_MIN_MS);
+    assert_eq!(entry(&a.pm, &last).ipv4, Some(v4));
+}
+
+/// With two shards, a rename reaches a peer at once: shard 0, which takes
+/// the command, holds every session, the workers only copies.
+#[test]
+fn a_rename_on_a_sharded_node_reaches_its_peers_at_once() {
+    let (mut a, mut m, worker) = shard0_and_worker(100);
+    let i = worker.index_of_pubkey(&m.kp.public).unwrap();
+    assert!(
+        established_tag(&worker, i).is_some(),
+        "the worker has it too"
+    );
+    let out = cmd(
+        &mut a,
+        yip_proto::control::ControlCmd::Rename {
+            name: "front-desk".into(),
+        },
+    );
+    assert!(out.contains("front-desk"), "{out}");
+    let sent = a.pm.tick(20).map(<[_]>::to_vec).unwrap_or_default();
+    for d in sent.iter().filter(|d| d.dst == m.ep) {
+        let _ = m.pm.on_udp(a.ep, &d.bytes, 21);
+    }
+    let e = entry(&m.pm, &a.kp.public);
+    assert_eq!(
+        (e.name.as_str(), e.source),
+        ("front-desk", NameSource::GossipHint)
+    );
+}
+
+/// The shards share one metrics registry: a worker, which knows only its
+/// peers' names, leaves the collision count to shard 0.
+#[test]
+fn only_shard_0_reports_name_collisions() {
+    let registry = std::sync::Arc::new(crate::metrics::MetricsRegistry::new());
+    registry.set_naming_collisions(9);
+    let mut worker = one(144).pm;
+    worker.set_num_shards(2);
+    worker.set_shard_id(1);
+    worker.set_metrics(registry.clone());
+    worker.rebuild_name_table();
+    assert_eq!(registry.naming_collisions(), 9);
+    worker.set_shard_id(0);
+    worker.rebuild_name_table();
+    assert_eq!(registry.naming_collisions(), 0);
+}
+
+/// `publish_hostname=false` in a reload withdraws the name the node had,
+/// from its peers too.
+#[test]
+fn a_reload_with_publish_hostname_off_withdraws_the_name() {
+    let (mut a, mut m) = claimed_v4_pair(100);
+    assert!(dial(&mut a, &mut m, "203.0.113.41:443", 0));
+    let own = a.kp.public;
+    let deliver = |a: &mut Node, m: &mut Node, dgs: Vec<EgressDatagram>| {
+        // Wherever they go: the reload moves m's endpoint.
+        for d in dgs {
+            let _ = m.pm.on_udp(a.ep, &d.bytes, 2);
+        }
+    };
+    let (_, dgs) = a.pm.rename_local("alices-laptop", 1).unwrap();
+    deliver(&mut a, &mut m, dgs);
+    assert_eq!(entry(&m.pm, &own).name, "alices-laptop");
+
+    a.pm.last_tick_ms = 60_000;
+    let path = write_conf(&a, &m.kp.public, true, "names-publish");
+    let conf = std::fs::read_to_string(&path).unwrap();
+    std::fs::write(&path, format!("publish_hostname=false\n{conf}")).unwrap();
+    let res = a.pm.reload_config(Some(path.to_str().unwrap()));
+    let _ = std::fs::remove_file(&path);
+    res.expect("reloads");
+    let fallback = yip_membership::names::fallback_device_name(&yip_membership::node_id(&own));
+    assert_eq!(entry(&a.pm, &own).name, fallback);
+    let dgs = a.pm.drain_tick_egress();
+    deliver(&mut a, &mut m, dgs);
+    assert_eq!(entry(&m.pm, &own).name, fallback);
+}

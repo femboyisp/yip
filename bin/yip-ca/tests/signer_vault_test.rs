@@ -123,11 +123,16 @@ fn a_signer_signs_a_request_with_a_valid_token() {
         admin_signature: [0; 64],
     };
     token.sign(&admin);
+    let mut tbs = tbs_for(&node_sign);
+    tbs.tags = vec![(
+        yip_membership::TAG_FIRST_ISSUED,
+        token.issued_at_unix.to_be_bytes().to_vec(),
+    )];
     let req = sign_request(
         &signer,
         &kp,
         &kp2,
-        tbs_for(&node_sign),
+        tbs,
         EnrollmentCredential::BootstrapToken(token),
         &node_sign,
     );

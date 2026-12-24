@@ -76,8 +76,8 @@ use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
 
 use yip_io::poll::{Dispatch, DispatchOut, EgressDatagram};
 use yip_membership::{
-    fallback_device_name, sanitize_label, validate_label, Cert, GossipMsg, NameClaim, NameSource,
-    NameTable,
+    fallback_device_name, sanitize_label, validate_label, validate_own_label, Cert, GossipMsg,
+    NameClaim, NameSource, NameTable,
 };
 use yip_rendezvous::{node_id, NodeId};
 
@@ -308,7 +308,12 @@ impl ControlSession for crate::epoch::EpochSet {
 /// One configured remote peer plus its live handshake/session state.
 struct Peer {
     pubkey: [u8; 32],
+    /// The operator's name for the peer (`[peer] alias=`, `yipctl
+    /// add-peer --alias`); never the controller's.
     alias: Option<String>,
+    /// The controller's name for the peer ([`clean_ctrl_name`]), while the
+    /// controller holds it.
+    ctrl_name: Option<String>,
     /// This peer's self-certifying inner IPv6 address (`node_addr(pubkey)`).
     /// Routing itself goes through `by_addr` (kept alongside for tests and
     /// future logging/debugging use).
@@ -788,7 +793,7 @@ pub struct PeerManager {
     /// The part of `ctrl_peers` the controller took over from mesh
     /// discovery (not added by it): when the controller drops one, only its
     /// controller state goes, and the peer and its session stay, with the
-    /// alias and PQ key it had before.
+    /// PQ key it had before.
     ctrl_adopted: HashMap<[u8; 32], CtrlAdoption>,
     /// Peers the operator added through the control socket (`yipctl
     /// add-peer`): configured locally even without an endpoint, so the
@@ -812,11 +817,20 @@ pub struct PeerManager {
     /// A peer's endpoint address changed since the kernel routes were built
     /// (an exit route pins endpoints outside the tunnel).
     ctrl_underlay_dirty: bool,
-    /// Verified controller-supplied peer cert naming metadata: `(device_name, first_issued_at, ipv4)`.
-    ctrl_cert_names: HashMap<[u8; 32], (String, u64, Option<Ipv4Addr>)>,
+    /// Names from verified controller-supplied peer certs.
+    ctrl_cert_names: HashMap<[u8; 32], CtrlCertName>,
     /// Immutable snapshot of resolved mesh device names, swapped on mutations (#383).
     /// Zero shared locks with `dataplane.rs` / `sharding.rs`.
     name_table: std::sync::Arc<NameTable>,
+    /// The [`Self::names_generation`] `name_table` was built from.
+    names_seen: NamesGeneration,
+    /// `last_tick_ms` when `name_table` was built.
+    names_built_ms: u64,
+    /// Names changed and `name_table` was not rebuilt yet.
+    names_dirty: bool,
+    /// Changes are coming in bulk: `rebuild_name_table` only marks
+    /// `names_dirty` until the last one is in.
+    names_hold: bool,
     /// Local device name (CA-pinned cert name, configured `device_name`, or renamed value).
     local_device_name: Option<String>,
     /// Configured mesh network name for DNS display (default `"yip"`).
@@ -829,14 +843,59 @@ pub struct PeerManager {
     last_static_rename_ms: Option<u64>,
 }
 
+/// What a controller-supplied certificate says about a peer's name.
+#[derive(Debug, Clone)]
+struct CtrlCertName {
+    name: String,
+    /// `Cert::name_seniority`.
+    seniority: u64,
+    ipv4: Option<Ipv4Addr>,
+    not_after: u64,
+}
+
+/// Tables larger than this are rebuilt at most once per
+/// [`NAME_REBUILD_MIN_MS`]: a joining node takes in the whole directory a
+/// few records at a time.
+const NAME_REBUILD_INLINE_MAX: usize = 256;
+const NAME_REBUILD_MIN_MS: u64 = 1_000;
+
+/// What the name table was built from: the directory's names and mesh IPv4
+/// owners (`Membership::name_generation`), and the IPv4 routes.
+type NamesGeneration = (Option<(u64, u64)>, u64);
+
+/// Longest controller-supplied peer name kept, in characters.
+const MAX_CTRL_NAME_CHARS: usize = 64;
+
+/// A controller's name for a peer, fit to print: without control characters
+/// and the Unicode ones that reorder or hide text, trimmed, and at most
+/// [`MAX_CTRL_NAME_CHARS`] long. `None` if nothing is left.
+fn clean_ctrl_name(raw: &str) -> Option<String> {
+    let kept: String = raw
+        .chars()
+        .filter(|c| {
+            !c.is_control()
+                && !matches!(
+                    c,
+                    '\u{ad}'
+                        | '\u{61c}'
+                        | '\u{200b}'..='\u{200f}'
+                        | '\u{2028}'..='\u{202e}'
+                        | '\u{2060}'..='\u{206f}'
+                        | '\u{feff}'
+                )
+        })
+        .take(MAX_CTRL_NAME_CHARS)
+        .collect();
+    let kept = kept.trim();
+    (!kept.is_empty()).then(|| kept.to_owned())
+}
+
 /// What a peer the controller took over had before, and what the
 /// controller has set since: handing it back restores the former where the
 /// latter is still in place.
 #[derive(Debug, Clone, Default)]
 struct CtrlAdoption {
-    alias: Option<String>,
     pq_public_key: Option<Vec<u8>>,
-    ctrl_alias: Option<String>,
     /// `Some` once the controller set the PQ key (to `None`: cleared, as a
     /// certificate without one says).
     ctrl_pq_public_key: Option<Option<Vec<u8>>>,
@@ -979,6 +1038,7 @@ impl PeerManager {
             peers.push(Peer {
                 pubkey: p.public_key,
                 alias: p.alias.clone(),
+                ctrl_name: None,
                 addr,
                 kem: peer_kem,
                 explicit_kem,
@@ -1144,6 +1204,10 @@ impl PeerManager {
             ctrl_controller_ips: Vec::new(),
             ctrl_underlay_dirty: false,
             ctrl_cert_names: HashMap::new(),
+            names_seen: NamesGeneration::default(),
+            names_built_ms: 0,
+            names_dirty: false,
+            names_hold: false,
             name_table: std::sync::Arc::new(NameTable::default()),
             local_device_name: initial_local_device_name,
             network_name: crate::config::DEFAULT_NETWORK_NAME.to_string(),
@@ -1279,6 +1343,7 @@ impl PeerManager {
         self.peers.push(Peer {
             pubkey,
             alias: None,
+            ctrl_name: None,
             addr,
             kem: self.default_kem,
             explicit_kem: false,
@@ -1964,7 +2029,9 @@ impl PeerManager {
             }
         }
 
-        None
+        // 5. The controller's name, last: it must not stand in for another
+        // peer's key or address.
+        self.find_peer_by_ctrl_name(&cleaned)
     }
 
     /// Lookup a peer by full hex public key, short hex prefix, IPv6 address, endpoint, or index (#187).
@@ -2370,7 +2437,9 @@ impl PeerManager {
 
     /// Use `metrics` as this manager's registry; shards share one (#514).
     pub fn set_metrics(&mut self, metrics: std::sync::Arc<crate::metrics::MetricsRegistry>) {
-        metrics.set_naming_collisions(self.name_table.collision_count() as u64);
+        if self.shard_id == 0 {
+            metrics.set_naming_collisions(self.name_table.collision_count() as u64);
+        }
         self.metrics = metrics;
     }
 
@@ -2383,7 +2452,9 @@ impl PeerManager {
         mut self,
         metrics: std::sync::Arc<crate::metrics::MetricsRegistry>,
     ) -> Self {
-        metrics.set_naming_collisions(self.name_table.collision_count() as u64);
+        if self.shard_id == 0 {
+            metrics.set_naming_collisions(self.name_table.collision_count() as u64);
+        }
         self.metrics = metrics;
         self
     }
@@ -2494,10 +2565,35 @@ impl PeerManager {
     /// 1. Local node identity + `local_device_name` / `own_cert`,
     /// 2. `self.membership` (`Membership::name_claims()`),
     /// 3. Active `self.peers` (static `[peer] alias` -> `LocalAlias`, controller cert/name -> `ControllerCert`/`ControllerName`, plus `Fallback`).
+    ///
+    /// Only marks the table stale while `names_hold` is set.
     pub fn rebuild_name_table(&mut self) {
+        if self.names_hold {
+            self.names_dirty = true;
+            return;
+        }
+        self.names_dirty = false;
+        self.names_built_ms = self.last_tick_ms;
+        self.names_seen = self.names_generation();
         let mut claims: Vec<NameClaim> = Vec::new();
         let own_v6 = node_addr(&self.local_pub);
-        let own_v4 = self.local_ipv4.map(|(ip, _)| ip);
+        // Our own address too only while the directory gives it to nobody
+        // else.
+        let own_v4 = self
+            .local_ipv4
+            .map(|(ip, _)| ip)
+            .into_iter()
+            .chain(
+                self.membership
+                    .as_ref()
+                    .and_then(|m| m.own_cert().node_ipv4())
+                    .map(|(ip, _)| ip),
+            )
+            .find(|ip| {
+                self.membership
+                    .as_ref()
+                    .is_none_or(|m| m.may_route_v4(ip, &self.local_pub))
+            });
 
         if let Some(m) = self.membership.as_ref() {
             for mut claim in m.name_claims() {
@@ -2508,18 +2604,15 @@ impl PeerManager {
             }
             if m.own_device_name().is_none() {
                 if let Some(ref name) = self.local_device_name {
-                    if let Ok(valid) = validate_label(name) {
+                    if let Ok(valid) = validate_own_label(name, &self.local_node_id) {
                         claims.push(NameClaim {
                             node_id: self.local_node_id,
                             base_name: valid,
                             is_ca_pinned: false,
-                            first_issued_at: m
-                                .own_cert()
-                                .first_issued()
-                                .unwrap_or(m.own_cert().not_before),
+                            first_issued_at: m.own_cert().name_seniority(),
                             source: NameSource::GossipHint,
                             ipv6: own_v6,
-                            ipv4: own_v4.or_else(|| m.own_cert().node_ipv4().map(|(ip, _)| ip)),
+                            ipv4: own_v4,
                         });
                     }
                 }
@@ -2528,7 +2621,7 @@ impl PeerManager {
             let (base_name, source) = match self
                 .local_device_name
                 .as_deref()
-                .and_then(|n| validate_label(n).ok())
+                .and_then(|n| validate_own_label(n, &self.local_node_id).ok())
             {
                 Some(valid) => (valid, NameSource::GossipHint),
                 None => (
@@ -2550,53 +2643,44 @@ impl PeerManager {
         for p in &self.peers {
             let nid = p.node;
             let ipv6 = p.addr;
+            // Only addresses that route to this peer.
+            let routed = |ip: &Ipv4Addr| self.route_table_v4.lookup(*ip) == Some(p.pubkey);
             let peer_v4 = self
                 .peer_routes_v4(&p.pubkey)
                 .into_iter()
-                .find(|(_, prefix)| *prefix == 32)
+                .find(|(ip, prefix)| *prefix == 32 && routed(ip))
                 .map(|(ip, _)| ip);
 
-            if self.ctrl_peers.contains(&p.pubkey) {
-                if let Some((cert_name, first_issued, cert_ip4)) =
-                    self.ctrl_cert_names.get(&p.pubkey)
-                {
-                    claims.push(NameClaim {
-                        node_id: nid,
-                        base_name: cert_name.clone(),
-                        is_ca_pinned: true,
-                        first_issued_at: *first_issued,
-                        source: NameSource::ControllerCert,
-                        ipv6,
-                        // The cert's address only while it routes to
-                        // this peer (the lease and ownership checks).
-                        ipv4: cert_ip4
-                            .filter(|ip| self.route_table_v4.lookup(*ip) == Some(p.pubkey))
-                            .or(peer_v4),
-                    });
-                }
-                if let Some(ref alias) = p.alias {
-                    if let Some(label) =
-                        validate_label(alias).ok().or_else(|| sanitize_label(alias))
-                    {
-                        claims.push(NameClaim {
-                            node_id: nid,
-                            base_name: label,
-                            is_ca_pinned: false,
-                            first_issued_at: u64::MAX,
-                            source: NameSource::ControllerName,
-                            ipv6,
-                            ipv4: peer_v4,
-                        });
-                    }
-                }
-            } else if let Some(ref alias) = p.alias {
-                if let Some(label) = validate_label(alias).ok().or_else(|| sanitize_label(alias)) {
+            if let Some(cert) = self
+                .ctrl_cert_names
+                .get(&p.pubkey)
+                .filter(|_| self.ctrl_peers.contains(&p.pubkey))
+            {
+                claims.push(NameClaim {
+                    node_id: nid,
+                    base_name: cert.name.clone(),
+                    is_ca_pinned: true,
+                    first_issued_at: cert.seniority,
+                    source: NameSource::ControllerCert,
+                    ipv6,
+                    ipv4: cert.ipv4.filter(routed).or(peer_v4),
+                });
+            }
+            // The operator's name and the controller's, each as what it is:
+            // the first outranks every other source, the second none but
+            // the fallback.
+            for (name, source) in [
+                (&p.alias, NameSource::LocalAlias),
+                (&p.ctrl_name, NameSource::ControllerName),
+            ] {
+                let Some(name) = name else { continue };
+                if let Some(label) = validate_label(name).ok().or_else(|| sanitize_label(name)) {
                     claims.push(NameClaim {
                         node_id: nid,
                         base_name: label,
                         is_ca_pinned: false,
                         first_issued_at: u64::MAX,
-                        source: NameSource::LocalAlias,
+                        source,
                         ipv6,
                         ipv4: peer_v4,
                     });
@@ -2615,9 +2699,36 @@ impl PeerManager {
         }
 
         let table = std::sync::Arc::new(NameTable::build(claims));
-        self.metrics
-            .set_naming_collisions(table.collision_count() as u64);
+        // The shards share one registry; only shard 0 knows every name.
+        if self.shard_id == 0 {
+            self.metrics
+                .set_naming_collisions(table.collision_count() as u64);
+        }
         self.name_table = table;
+    }
+
+    fn names_generation(&self) -> NamesGeneration {
+        (
+            self.membership.as_ref().map(Membership::name_generation),
+            self.route_table_v4.generation(),
+        )
+    }
+
+    /// Rebuild the name table if a name, the owner of a mesh IPv4 or an
+    /// IPv4 route changed: at once while the table is small, else at most
+    /// every [`NAME_REBUILD_MIN_MS`], the rest left to the next tick. Most
+    /// gossip (digests, pulls, records already held) changes nothing, and
+    /// any member can send it.
+    pub(super) fn refresh_names(&mut self) {
+        if self.names_generation() != self.names_seen {
+            self.names_dirty = true;
+        }
+        if self.names_dirty
+            && (self.name_table.len() <= NAME_REBUILD_INLINE_MAX
+                || self.last_tick_ms.saturating_sub(self.names_built_ms) >= NAME_REBUILD_MIN_MS)
+        {
+            self.rebuild_name_table();
+        }
     }
 
     /// Rename this node's local device name, updating `NameTable`, metrics, and
@@ -2635,7 +2746,8 @@ impl PeerManager {
             self.rebuild_name_table();
 
             let mut out = Vec::new();
-            let target_bucket = OBF_MTU_BUDGET;
+            // As other gossip: a larger frame would not fit a QUIC datagram.
+            let target_bucket = self.control_bucket();
             for peer_idx in 0..self.peers.len() {
                 let relay = self.peers[peer_idx].relay;
                 let peer_ep = self.peers[peer_idx].endpoint;
@@ -2666,8 +2778,8 @@ impl PeerManager {
                 .update_shard_peer_stats(self.shard_id, self.list_peers());
             Ok((validated, out))
         } else {
-            let validated =
-                validate_label(new_name).map_err(|e| format!("invalid device name: {e}"))?;
+            let validated = validate_own_label(new_name, &self.local_node_id)
+                .map_err(|e| format!("invalid device name: {e}"))?;
             if let Some(last) = self.last_static_rename_ms {
                 let elapsed = now_ms.saturating_sub(last);
                 if elapsed < crate::membership::RENAME_COOLDOWN_MS {
@@ -2680,7 +2792,10 @@ impl PeerManager {
             self.local_device_name = Some(validated.clone());
             self.last_static_rename_ms = Some(now_ms);
             self.rename_count = self.rename_count.saturating_add(1);
-            self.metrics.record_name_rename();
+            // Every shard applies a reload; the shared counter counts it once.
+            if self.shard_id == 0 {
+                self.metrics.record_name_rename();
+            }
             self.rebuild_name_table();
             self.metrics.update_peer_stats(self.list_peers());
             Ok((validated, Vec::new()))
@@ -3171,6 +3286,8 @@ impl PeerManager {
         if delta.keepalive {
             return;
         }
+        // One name table for the whole delta, not one per peer.
+        self.names_hold = true;
         if delta.full_snapshot {
             let keep: HashSet<[u8; 32]> = delta
                 .upsert_peers
@@ -3222,7 +3339,7 @@ impl PeerManager {
                             self.point_at_configured_endpoint(idx, ep);
                         }
                     }
-                    self.set_ctrl_alias_pq(idx, peer.name.as_ref(), pq_public_key);
+                    self.set_ctrl_name_pq(idx, peer.name.as_ref(), pq_public_key);
                 }
                 // Discovered through the mesh: the controller's entry takes
                 // it over.
@@ -3231,7 +3348,6 @@ impl PeerManager {
                     self.ctrl_adopted.insert(
                         pk,
                         CtrlAdoption {
-                            alias: self.peers[idx].alias.clone(),
                             pq_public_key: self.peers[idx].pq_public_key.clone(),
                             ..CtrlAdoption::default()
                         },
@@ -3244,14 +3360,14 @@ impl PeerManager {
                             self.point_at_configured_endpoint(idx, ep);
                         }
                     }
-                    self.set_ctrl_alias_pq(idx, peer.name.as_ref(), pq_public_key);
+                    self.set_ctrl_name_pq(idx, peer.name.as_ref(), pq_public_key);
                 }
                 None => {
                     if self
                         .add_peer(PeerConfig {
                             public_key: pk,
                             endpoint,
-                            alias: peer.name.clone(),
+                            alias: None,
                             kem: None,
                             pq_public_key,
                         })
@@ -3260,6 +3376,9 @@ impl PeerManager {
                         continue;
                     }
                     self.ctrl_peers.insert(pk);
+                    if let Some(p) = self.peers.last_mut() {
+                        p.ctrl_name = peer.name.as_deref().and_then(clean_ctrl_name);
+                    }
                 }
             }
 
@@ -3294,10 +3413,13 @@ impl PeerManager {
                     .filter(|c| m.verify_cert(c, &pk, now_secs()))
                 {
                     if let Some(cert_name) = cert.device_name() {
-                        let first_issued = cert.first_issued().unwrap_or(cert.not_before);
-                        let cert_ip4 = cert.node_ipv4().map(|(ip, _)| ip);
-                        self.ctrl_cert_names
-                            .insert(pk, (cert_name.to_owned(), first_issued, cert_ip4));
+                        let entry = CtrlCertName {
+                            name: cert_name.to_owned(),
+                            seniority: cert.name_seniority(),
+                            ipv4: cert.node_ipv4().map(|(ip, _)| ip),
+                            not_after: cert.not_after,
+                        };
+                        self.ctrl_cert_names.insert(pk, entry);
                     } else {
                         self.ctrl_cert_names.remove(&pk);
                     }
@@ -3311,6 +3433,7 @@ impl PeerManager {
 
         self.refresh_allowed_ips();
         self.sync_ctrl_kernel_routes();
+        self.names_hold = false;
         self.rebuild_name_table();
         self.metrics
             .update_shard_peer_stats(self.shard_id, self.list_peers());
@@ -3334,17 +3457,21 @@ impl PeerManager {
 
     /// Hand `pk` back from the controller: its controller routes and pinned
     /// endpoint go, the peer and its session stay. A peer it took over gets
-    /// back the alias and PQ key it had, unless something else has changed
-    /// them since; `endpoint` (a root's, from the signed root set) replaces
+    /// back the PQ key it had, unless something else has changed it since
+    /// (its alias was never the controller's); `endpoint` (a root's, from the signed root set) replaces
     /// the controller's. Does nothing for a peer the controller does not
     /// hold, so a late `ShardMsg::CtrlPeerReleased` cannot touch a peer
     /// removed and added again since.
+    ///
+    /// The controller's name for it goes too; the caller rebuilds the name
+    /// table.
     fn release_ctrl_peer(&mut self, pk: &[u8; 32], endpoint: Option<SocketAddr>) -> bool {
         if !self.ctrl_peers.remove(pk) {
             return false;
         }
         self.ctrl_routes_v4.remove(pk);
         self.ctrl_routes_v6.remove(pk);
+        self.drop_ctrl_names(pk);
         let adoption = self.ctrl_adopted.remove(pk);
         let Some(idx) = self.index_of_pubkey(pk) else {
             self.tell_workers_released(pk, endpoint);
@@ -3352,9 +3479,6 @@ impl PeerManager {
         };
         self.peers[idx].configured_endpoint = false;
         if let Some(a) = adoption {
-            if a.ctrl_alias.is_some() && self.peers[idx].alias == a.ctrl_alias {
-                self.peers[idx].alias = a.alias;
-            }
             if a.ctrl_pq_public_key.as_ref() == Some(&self.peers[idx].pq_public_key) {
                 self.peers[idx].pq_public_key = a.pq_public_key;
             }
@@ -3453,6 +3577,7 @@ impl PeerManager {
     }
 
     fn disown_ctrl_peer(&mut self, pk: &[u8; 32]) -> bool {
+        self.drop_ctrl_names(pk);
         self.ctrl_v4_checked.remove(pk);
         // Controller routes exist only for peers in `ctrl_peers`.
         self.ctrl_routes_v4.remove(pk);
@@ -3461,16 +3586,22 @@ impl PeerManager {
         self.ctrl_peers.remove(pk)
     }
 
-    /// The controller sets the alias and PQ key of controller peer `idx`; a
-    /// peer it took over remembers them, so handing it back can tell
-    /// whether they are still the controller's.
-    fn set_ctrl_alias_pq(&mut self, idx: usize, alias: Option<&String>, pq: Option<Vec<u8>>) {
+    /// Forget the names the controller gave `pk`, its own and its
+    /// certificate's. The operator's alias stays.
+    fn drop_ctrl_names(&mut self, pk: &[u8; 32]) {
+        self.ctrl_cert_names.remove(pk);
+        if let Some(idx) = self.index_of_pubkey(pk) {
+            self.peers[idx].ctrl_name = None;
+        }
+    }
+
+    /// The controller sets its name for controller peer `idx`, and its PQ
+    /// key; a peer it took over remembers the key, so handing it back can
+    /// tell whether it is still the controller's.
+    fn set_ctrl_name_pq(&mut self, idx: usize, name: Option<&String>, pq: Option<Vec<u8>>) {
         let pk = self.peers[idx].pubkey;
-        if let Some(alias) = alias {
-            self.peers[idx].alias = Some(alias.clone());
-            if let Some(a) = self.ctrl_adopted.get_mut(&pk) {
-                a.ctrl_alias = Some(alias.clone());
-            }
+        if let Some(name) = name {
+            self.peers[idx].ctrl_name = clean_ctrl_name(name);
         }
         // In a CA mesh the vetted listing carries the certificate's key, so
         // none means the certificate has none (a renewal may drop it): the
@@ -3504,6 +3635,7 @@ impl PeerManager {
         }
         self.refresh_allowed_ips();
         self.sync_ctrl_kernel_routes();
+        self.rebuild_name_table();
     }
 
     /// Shard 0, before each controller delta: a controller peer that has
@@ -3534,6 +3666,7 @@ impl PeerManager {
         }
         self.refresh_allowed_ips();
         self.sync_ctrl_kernel_routes();
+        self.rebuild_name_table();
     }
 
     /// Point peer `idx` at `ep`, a new configured address: its path and, if
@@ -3562,6 +3695,7 @@ impl PeerManager {
         // A worker may still hold it as the controller's: it is the
         // operator's there too.
         self.tell_workers_released(&pk, None);
+        self.rebuild_name_table();
     }
 
     /// Hands the kernel routes for controller peers (plus static ones, so they
@@ -4121,7 +4255,7 @@ impl PeerManager {
         }
         let normalized_alias = match cfg.alias.as_deref().map(str::trim) {
             Some(clean) if !clean.is_empty() => {
-                if self.find_peer_by_alias(clean).is_some() {
+                if self.find_peer_by_operator_alias(clean).is_some() {
                     return Err("duplicate peer alias");
                 }
                 Some(clean.to_string())
@@ -4150,6 +4284,7 @@ impl PeerManager {
         self.peers.push(Peer {
             pubkey: cfg.public_key,
             alias: normalized_alias,
+            ctrl_name: None,
             addr,
             kem: peer_kem,
             explicit_kem,
@@ -4462,7 +4597,7 @@ impl PeerManager {
                     .map(String::from);
                 if self.peers[idx].alias != normalized_alias {
                     if let Some(ref clean) = normalized_alias {
-                        if let Some(other_idx) = self.find_peer_by_alias(clean) {
+                        if let Some(other_idx) = self.find_peer_by_operator_alias(clean) {
                             if other_idx != idx {
                                 eprintln!(
                                     "reload_config: peer alias collision '{}' for peer {}, ignoring alias update",
@@ -4563,7 +4698,23 @@ impl PeerManager {
             self.network_name = new_network_name;
         }
         self.dns_suffix = new_config.dns_suffix.clone();
-        if let Some(ref new_name) = new_config.device_name {
+        // Without either key a name set by `yipctl rename` stays.
+        let new_name = if new_config.device_name.is_some() || !new_config.publish_hostname {
+            new_config
+                .resolve_local_device_name(
+                    // The cert in use: an enrolled one is not in the config.
+                    self.membership
+                        .as_ref()
+                        .map(Membership::own_cert)
+                        .or(new_config.cert.as_ref()),
+                    &self.local_node_id,
+                )
+                .inspect_err(|e| eprintln!("reload_config: {e}"))
+                .ok()
+        } else {
+            None
+        };
+        if let Some(ref new_name) = new_name {
             if self.local_device_name.as_deref() != Some(new_name.as_str()) {
                 let now_ms = self
                     .last_tick_ms
@@ -4726,7 +4877,7 @@ impl PeerManager {
                 let resolved_name = self.name_table.by_node(&p.node);
                 PeerStats {
                     public_key: p.pubkey,
-                    alias: p.alias.clone(),
+                    alias: p.alias.clone().or_else(|| p.ctrl_name.clone()),
                     endpoint: p.endpoint,
                     node_addr: p.addr,
                     state: state_str.to_string(),
@@ -4754,8 +4905,14 @@ impl PeerManager {
         self.peer_stats()
     }
 
-    /// Lookup peer index by human-readable alias (case-insensitive).
+    /// Lookup peer index by human-readable alias (case-insensitive): the
+    /// operator's, else the controller's name if only one peer has it.
     pub fn find_peer_by_alias(&self, alias: &str) -> Option<usize> {
+        self.find_peer_by_operator_alias(alias)
+            .or_else(|| self.find_peer_by_ctrl_name(alias))
+    }
+
+    fn find_peer_by_operator_alias(&self, alias: &str) -> Option<usize> {
         let clean = alias.trim();
         if clean.is_empty() {
             return None;
@@ -4763,9 +4920,21 @@ impl PeerManager {
         self.peers.iter().position(|p| {
             p.alias
                 .as_deref()
-                .map(|a| a.trim().eq_ignore_ascii_case(clean))
-                .unwrap_or(false)
+                .is_some_and(|a| a.trim().eq_ignore_ascii_case(clean))
         })
+    }
+
+    fn find_peer_by_ctrl_name(&self, name: &str) -> Option<usize> {
+        let clean = name.trim();
+        let mut found = self.peers.iter().enumerate().filter(|(_, p)| {
+            p.ctrl_name
+                .as_deref()
+                .is_some_and(|n| n.eq_ignore_ascii_case(clean))
+        });
+        match (found.next(), found.next()) {
+            (Some((idx, _)), None) => Some(idx),
+            _ => None,
+        }
     }
 
     /// Retrieve public key for peer at index.
@@ -6150,6 +6319,7 @@ impl PeerManager {
         if self.membership.is_some() {
             self.tick_gossip(now_ms);
         }
+        self.refresh_names();
 
         // ── idle cover traffic (3b Task 4 / DAITA) ──────────────────────────
         // Opt-in decoy traffic: only when obfuscation is on AND either
@@ -6307,14 +6477,20 @@ impl PeerManager {
             for i in stale {
                 self.revoke_session(i, now_ms);
             }
-            if self
+            let _ = self
                 .membership
                 .as_mut()
                 .expect("checked is_some above")
-                .sweep_expired(now_s)
-            {
-                self.rebuild_name_table();
-            }
+                .sweep_expired(now_s);
+            // A controller-supplied cert names its peer only while valid.
+            let known = self.ctrl_cert_names.len();
+            self.ctrl_cert_names.retain(|_, c| {
+                now_s
+                    <= c.not_after
+                        .saturating_add(crate::membership::clock_skew_secs())
+            });
+            self.names_dirty |= self.ctrl_cert_names.len() != known;
+            self.refresh_names();
         }
 
         // ── threshold CA certificate auto-renewal (70% TTL), off-thread ───────

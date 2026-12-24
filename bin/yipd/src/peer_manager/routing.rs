@@ -34,9 +34,17 @@ pub(super) struct RouteTableV4 {
     /// The same for the controller's routes
     /// ([`PeerManager::refresh_allowed_ips`]).
     withheld_ctrl: std::collections::HashSet<[u8; 32]>,
+    /// Bumped whenever [`Self::lookup`] or [`Self::routes_for`] may have
+    /// changed.
+    generation: u64,
 }
 
 impl RouteTableV4 {
+    /// Changes whenever a route does.
+    pub(super) fn generation(&self) -> u64 {
+        self.generation
+    }
+
     fn mask_for(prefix: u8) -> u32 {
         if prefix == 0 {
             0
@@ -72,6 +80,10 @@ impl RouteTableV4 {
     }
 
     pub(super) fn set_static_routes(&mut self, map: HashMap<[u8; 32], Vec<(Ipv4Addr, u8)>>) {
+        if self.static_routes == map {
+            return;
+        }
+        self.generation = self.generation.wrapping_add(1);
         self.static_routes = map;
         self.compiled_static = Self::compile_map(&self.static_routes);
     }
@@ -109,6 +121,10 @@ impl RouteTableV4 {
     /// [`PeerManager::install_owned_v4_routes`], so no path skips the mesh
     /// IPv4 ownership filter.
     fn set_cert_routes(&mut self, pubkey: [u8; 32], routes: Vec<(Ipv4Addr, u8)>) {
+        if self.cert_routes.get(&pubkey).map_or(&[][..], Vec::as_slice) == routes {
+            return;
+        }
+        self.generation = self.generation.wrapping_add(1);
         if routes.is_empty() {
             self.cert_routes.remove(&pubkey);
         } else {
@@ -150,9 +166,11 @@ impl RouteTableV4 {
 
     pub(super) fn remove_peer(&mut self, pubkey: &[u8; 32]) {
         if self.static_routes.remove(pubkey).is_some() {
+            self.generation = self.generation.wrapping_add(1);
             self.compiled_static = Self::compile_map(&self.static_routes);
         }
         if self.cert_routes.remove(pubkey).is_some() {
+            self.generation = self.generation.wrapping_add(1);
             self.compiled_cert = Self::compile_map(&self.cert_routes);
         }
         self.withheld_cert.remove(pubkey);
@@ -303,6 +321,7 @@ impl PeerManager {
     /// keeping only the mesh IPv4s `pubkey` owns ([`Self::owned_v4_routes`]).
     pub(super) fn install_cert_routes(&mut self, pubkey: [u8; 32], cert: &Cert) {
         self.install_owned_v4_routes(pubkey, routing::RouteTableV4::routes_from_cert(cert));
+        self.refresh_names();
     }
 
     /// Replace `pubkey`'s cert routes with `routes`, less any mesh IPv4 it

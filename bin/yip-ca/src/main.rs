@@ -516,6 +516,8 @@ fn sign_cert_from_args(args: &[String]) -> Result<Cert, String> {
     if let Some(device_name) = flags.get("device-name") {
         cert.set_device_name(device_name)
             .map_err(|e| format!("invalid --device-name: {e}"))?;
+        yip_membership::validate_own_label(device_name, &yip_membership::node_id(&member_pubkey))
+            .map_err(|e| format!("invalid --device-name: {e}"))?;
     }
     cert.set_first_issued(not_before);
     let sig = ca_key.sign(&cert_signing_body(&cert));

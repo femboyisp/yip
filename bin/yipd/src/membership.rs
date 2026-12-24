@@ -24,7 +24,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Instant;
 
 use yip_membership::names::{
-    fallback_device_name, validate_label, NameClaim, NameError, NameSource,
+    fallback_device_name, validate_own_label, NameClaim, NameError, NameSource,
 };
 use yip_membership::record;
 use yip_membership::{node_addr, node_id, Cert, GossipMsg, NodeId, Record, RootSet};
@@ -402,6 +402,16 @@ pub struct Membership {
     /// (#37 Task 4) can mint fresh, freshly-`seq`'d registration `Record`s
     /// on demand without re-deriving/re-plumbing the key from the caller.
     sign_priv: [u8; 32],
+    /// Each member's last signed device-name hint. Kept apart from the
+    /// records: a relay registration is a validly signed record too, newer
+    /// than the gossiped one and without a name, and any member can fetch it
+    /// from the rendezvous server and gossip it. That must not take the
+    /// member's name away (and free it for somebody else). To withdraw its
+    /// name a member signs its `node-<hex>` one instead.
+    name_hints: HashMap<NodeId, String>,
+    /// Bumped whenever [`Self::name_claims`] may have changed other than by
+    /// `v4_generation`.
+    names_generation: u64,
     /// Local device name: CA-pinned name from `own_cert` when present, or the
     /// self-asserted gossip hint embedded in `REC_TAG_DEVICE_NAME` when unpinned.
     own_device_name: Option<String>,
@@ -545,7 +555,7 @@ impl Membership {
         } else {
             own_device_name
                 .as_deref()
-                .and_then(|n| validate_label(n).ok())
+                .and_then(|n| validate_own_label(n, &own_node_id).ok())
         };
         let own_record = build_signed_record_with_name(
             own_cert,
@@ -557,7 +567,6 @@ impl Membership {
         let signer = Arc::new(Mutex::new(SignerView {
             cert: own_cert_stored.clone(),
             endpoints: own_endpoints_stored.clone(),
-            device_name: resolved_name.clone(),
         }));
 
         let mut m = Membership {
@@ -577,6 +586,8 @@ impl Membership {
             own_endpoints: own_endpoints_stored,
             endpoints_fixed: false,
             sign_priv: own_sign_priv,
+            name_hints: HashMap::new(),
+            names_generation: 0,
             own_device_name: resolved_name,
             last_rename_ms: None,
             peer_seq_buckets: HashMap::new(),
@@ -663,7 +674,6 @@ impl Membership {
         *self.signer.lock().unwrap_or_else(PoisonError::into_inner) = SignerView {
             cert: self.own_cert.clone(),
             endpoints: self.own_endpoints.clone(),
-            device_name: self.own_device_name.clone(),
         };
         rec
     }
@@ -747,7 +757,8 @@ impl Membership {
         if let Some(pinned) = self.own_cert.device_name() {
             return Err(RenameError::CaPinned(pinned.to_owned()));
         }
-        let validated = validate_label(new_name).map_err(RenameError::InvalidName)?;
+        let validated =
+            validate_own_label(new_name, &self.own_node_id).map_err(RenameError::InvalidName)?;
         if let Some(last) = self.last_rename_ms {
             let elapsed = now_ms.saturating_sub(last);
             if elapsed < RENAME_COOLDOWN_MS {
@@ -771,17 +782,20 @@ impl Membership {
                 let (base_name, is_ca_pinned, source) = match rec.effective_device_name() {
                     Some((name, true)) => (name.to_owned(), true, NameSource::CaPinned),
                     Some((name, false)) => (name.to_owned(), false, NameSource::GossipHint),
-                    None => (
-                        fallback_device_name(&rec.node_id),
-                        false,
-                        NameSource::Fallback,
-                    ),
+                    None => match self.name_hints.get(&rec.node_id) {
+                        Some(hint) => (hint.clone(), false, NameSource::GossipHint),
+                        None => (
+                            fallback_device_name(&rec.node_id),
+                            false,
+                            NameSource::Fallback,
+                        ),
+                    },
                 };
                 NameClaim {
                     node_id: rec.node_id,
                     base_name,
                     is_ca_pinned,
-                    first_issued_at: rec.cert.first_issued().unwrap_or(rec.cert.not_before),
+                    first_issued_at: rec.cert.name_seniority(),
                     source,
                     ipv6: node_addr(&rec.cert.member_pubkey),
                     // Only an address this member owns now: a lease lost
@@ -796,16 +810,22 @@ impl Membership {
             .collect()
     }
 
+    /// Changes whenever [`Self::name_claims`] may have.
+    pub fn name_generation(&self) -> (u64, u64) {
+        (self.names_generation, self.v4_generation)
+    }
+
     /// Mint a fresh, self-signed registration `Record` at `seq` (the
-    /// rendezvous freshness counter). Reuses the gossip record machinery —
-    /// same cert, same endpoints, monotonic `seq` — so the registration and
-    /// the gossip directory entry are the same signed object (#37).
+    /// rendezvous freshness counter), with the gossip record's cert and
+    /// endpoints (#37) but without the device name: the relay operator, and
+    /// anyone who asks the server for this node id, can read it, and the
+    /// name defaults to the machine's hostname. A name the CA put into the
+    /// cert is still there.
     pub fn sign_registration(&self, seq: u64) -> Record {
-        build_signed_record_with_name(
+        build_signed_record(
             self.own_cert.clone(),
             self.own_endpoints.clone(),
             seq,
-            self.own_device_name.as_deref(),
             &self.sign_priv,
         )
     }
@@ -840,12 +860,12 @@ pub struct RegistrationSigner {
     sign_priv: [u8; 32],
 }
 
-/// The cert, endpoints, and device name a [`RegistrationSigner`] signs.
+/// The cert and endpoints a [`RegistrationSigner`] signs (never the device
+/// name, see [`Membership::sign_registration`]).
 #[derive(Clone, Debug)]
 struct SignerView {
     cert: Cert,
     endpoints: Vec<SocketAddr>,
-    device_name: Option<String>,
 }
 
 impl RegistrationSigner {
@@ -855,13 +875,7 @@ impl RegistrationSigner {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .clone();
-        build_signed_record_with_name(
-            view.cert,
-            view.endpoints,
-            seq,
-            view.device_name.as_deref(),
-            &self.sign_priv,
-        )
+        build_signed_record(view.cert, view.endpoints, seq, &self.sign_priv)
     }
 }
 
@@ -1218,6 +1232,20 @@ impl Membership {
             .and_then(|old| old.cert.node_ipv4())
             .map(|(a, _)| a);
         let new_v4 = rec.cert.node_ipv4().map(|(a, _)| a);
+        let same_cert = self
+            .directory
+            .get(&rec.node_id)
+            .is_some_and(|old| old.cert == rec.cert);
+        let new_hint = rec
+            .device_name()
+            .filter(|n| self.name_hints.get(&rec.node_id).map(String::as_str) != Some(*n))
+            .map(str::to_owned);
+        if !same_cert || new_hint.is_some() {
+            self.names_generation = self.names_generation.wrapping_add(1);
+        }
+        if let Some(hint) = new_hint {
+            self.name_hints.insert(rec.node_id, hint);
+        }
         self.directory.insert(rec.node_id, rec);
         if let Some(v4) = old_v4 {
             self.recompute_v4(v4);
@@ -1309,6 +1337,8 @@ impl Membership {
                 self.recompute_v4(v4);
             }
             self.peer_seq_buckets.remove(nid);
+            self.name_hints.remove(nid);
+            self.names_generation = self.names_generation.wrapping_add(1);
             true
         } else {
             false
@@ -3236,6 +3266,99 @@ mod tests {
         );
     }
 
+    /// What goes to a rendezvous server never names the device, from either
+    /// signer, before or after a rename; the gossiped record does.
+    #[test]
+    fn no_registration_carries_the_device_name() {
+        let ca = ca_key(1);
+        let net = [7u8; 16];
+        let pk = [10u8; 32];
+        let sk = SigningKey::from_bytes(&[11u8; 32]);
+        let cert = make_cert(&ca, pk, sk.verifying_key().to_bytes(), net, 100, 1_000_000);
+        let mut m = Membership::with_device_name(
+            vec![ca.verifying_key().to_bytes()],
+            net,
+            cert,
+            sk.to_bytes(),
+            empty_roots(),
+            vec!["10.0.0.1:51820".parse().unwrap()],
+            Some("alices-laptop".to_owned()),
+        );
+        let signer = m.registration_signer();
+        let holds = |rec: &Record, name: &str| {
+            let mut bytes = Vec::new();
+            rec.encode(&mut bytes);
+            bytes.windows(name.len()).any(|w| w == name.as_bytes())
+        };
+        for name in ["alices-laptop", "bobs-desktop"] {
+            if m.own_device_name() != Some(name) {
+                m.rename(name, 1_000).unwrap();
+            }
+            assert!(holds(m.record_for(&pk).unwrap(), name), "gossiped");
+            for rec in [m.sign_registration(9), signer.sign(9)] {
+                assert!(rec.tags.is_empty());
+                assert!(!holds(&rec, name), "{name} sent to the server");
+                assert!(m.verify_record(&rec, 500));
+            }
+        }
+    }
+
+    /// A member's registration is a validly signed record, newer than its
+    /// gossiped one, that anyone can fetch from the server: gossiped by
+    /// somebody else, it does not take the member's name away.
+    #[test]
+    fn a_replayed_registration_does_not_take_the_name_away() {
+        let ca = ca_key(1);
+        let net = [7u8; 16];
+        let (mut m, _) = fresh_membership(&ca, net, 10);
+        let pk = [30u8; 32];
+        let sk = SigningKey::from_bytes(&[31u8; 32]);
+        let cert = make_cert(&ca, pk, sk.verifying_key().to_bytes(), net, 450, 1_000_000);
+        let rec = |seq, name| {
+            build_signed_record_with_name(cert.clone(), vec![], seq, name, &sk.to_bytes())
+        };
+        let name = |m: &Membership| {
+            let claims = m.name_claims();
+            let c = claims.iter().find(|c| c.node_id == node_id(&pk)).unwrap();
+            (c.base_name.clone(), c.source)
+        };
+        assert!(m.ingest_record(rec(1, Some("db")), 600));
+        assert_eq!(name(&m), ("db".to_owned(), NameSource::GossipHint));
+
+        let before = m.name_generation();
+        assert!(m.ingest_record(rec(1_000, None), 600), "taken as newer");
+        assert_eq!(name(&m), ("db".to_owned(), NameSource::GossipHint));
+        assert_eq!(m.name_generation(), before, "no name changed");
+        // An older named record does not come back either.
+        let _ = m.ingest_record(rec(5, Some("old")), 600);
+        assert_eq!(name(&m).0, "db");
+
+        // The member itself renames, or withdraws the name.
+        assert!(m.ingest_record(rec(1_001, Some("db-new")), 600));
+        assert_eq!(name(&m).0, "db-new");
+        assert_ne!(m.name_generation(), before);
+        let fallback = fallback_device_name(&node_id(&pk));
+        assert!(m.ingest_record(rec(1_002, Some(&fallback)), 600));
+        assert_eq!(name(&m).0, fallback);
+
+        // An evicted member's name goes with it.
+        let before = m.name_generation();
+        assert!(m.sweep(2_000_000));
+        assert!(m.name_hints.is_empty());
+        assert_ne!(m.name_generation(), before);
+    }
+
+    #[test]
+    fn another_nodes_fallback_name_is_not_ours_to_take() {
+        let (mut m, own_nid) = fresh_membership(&ca_key(1), [7u8; 16], 10);
+        assert_eq!(
+            m.rename("node-00000000", 1_000),
+            Err(RenameError::InvalidName(NameError::ForeignNodeName))
+        );
+        let own = fallback_device_name(&own_nid);
+        assert_eq!(m.rename(&own, 1_000).unwrap().0, own);
+    }
+
     #[test]
     fn name_claims_covers_ca_pinned_gossip_hint_and_fallback_with_first_issued() {
         let ca = ca_key(1);
@@ -3262,7 +3385,7 @@ mod tests {
         let rec_a = build_signed_record(cert_a, vec![], 1, &sk_a.to_bytes());
         assert!(m.ingest_record(rec_a, 600));
 
-        // Peer B: unpinned, self-asserted GossipHint, no TAG_FIRST_ISSUED (uses not_before).
+        // Peer B: unpinned, self-asserted GossipHint, no TAG_FIRST_ISSUED (ranks last).
         let pk_b = [30u8; 32];
         let sk_b = SigningKey::from_bytes(&[31u8; 32]);
         let cert_b = make_cert(
@@ -3284,7 +3407,7 @@ mod tests {
         assert_eq!(own_claim.base_name, fallback_device_name(&own_nid));
         assert_eq!(own_claim.source, NameSource::Fallback);
         assert!(!own_claim.is_ca_pinned);
-        assert_eq!(own_claim.first_issued_at, 0);
+        assert_eq!(own_claim.first_issued_at, u64::MAX);
 
         let claim_a = claims.iter().find(|c| c.node_id == node_id(&pk_a)).unwrap();
         assert_eq!(claim_a.base_name, "pinned-a");
@@ -3298,7 +3421,7 @@ mod tests {
         assert_eq!(claim_b.base_name, "hint-b");
         assert_eq!(claim_b.source, NameSource::GossipHint);
         assert!(!claim_b.is_ca_pinned);
-        assert_eq!(claim_b.first_issued_at, 450);
+        assert_eq!(claim_b.first_issued_at, u64::MAX);
         assert_eq!(claim_b.ipv6, node_addr(&pk_b));
         assert_eq!(claim_b.ipv4, None);
     }

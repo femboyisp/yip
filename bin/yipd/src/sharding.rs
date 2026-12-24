@@ -1636,9 +1636,9 @@ pub fn run_sharded(config: Config, num_shards: usize) -> io::Result<()> {
                 }
 
                 let mut manager = create_peer_manager(&cfg, &peers, shard_id, &relay_addrs)?;
-                manager.set_metrics(shard_metrics);
                 manager.set_num_shards(num_shards);
                 manager.set_shard_id(shard_id);
+                manager.set_metrics(shard_metrics);
                 if shard_id == 0 {
                     manager.worker_holds = holds.iter().skip(1).map(|h| Some(h.clone())).collect();
                     manager.worker_holds.insert(0, None);
