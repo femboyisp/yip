@@ -1136,18 +1136,18 @@ impl DataPlane {
         self.conn_tag
     }
 
-    /// Redirect this data plane's egress to a new peer address — WireGuard-style
-    /// roaming, after the peer's authenticated source moved (M2). Every
-    /// subsequently-built egress datagram (data, ARQ retransmit, tick feedback)
-    /// is stamped with `addr`. Callers gate this on a cryptographically
-    /// authenticated, non-replayed inbound packet, so it cannot be steered by a
-    /// spoofed source.
     /// Where this epoch sends.
     #[cfg(test)]
     pub(crate) fn peer_addr(&self) -> SocketAddr {
         self.peer_addr
     }
 
+    /// Redirect this data plane's egress to a new peer address — WireGuard-style
+    /// roaming, after the peer's authenticated source moved (M2). Every
+    /// subsequently-built egress datagram (data, ARQ retransmit, tick feedback)
+    /// is stamped with `addr`. Callers gate this on a cryptographically
+    /// authenticated, non-replayed inbound packet, so it cannot be steered by a
+    /// spoofed source.
     pub fn set_peer_addr(&mut self, addr: SocketAddr) {
         if self.peer_addr != addr {
             let is_initial = self.peer_addr.port() == 0 && self.peer_addr.ip().is_unspecified();

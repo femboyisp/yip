@@ -2647,8 +2647,13 @@ mod tests {
 
     /// S rekeys over the relay. `direct_copy_from`: its Init also reaches L
     /// directly from there, first. What L queues for its other shards goes
-    /// to `worker`. Returns the time and S's new epoch, once S's first frame
-    /// on it reached L over the relay.
+    /// to `worker`. `deliver_frames`: S's first frames on the new epoch
+    /// reach L over the relay (else L has it as `next` only). Returns the
+    /// time and S's new epoch.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "both nodes, their keys, and the three ways the tests vary it"
+    )]
     fn rekey_over_the_relay(
         pm_s: &mut PeerManager,
         pm_l: &mut PeerManager,
@@ -2657,6 +2662,7 @@ mod tests {
         now: u64,
         direct_copy_from: Option<SocketAddr>,
         worker: &mut PeerManager,
+        deliver_frames: bool,
     ) -> (u64, u64) {
         pm_s.rekey_interval_ms = 1_000;
         let mut rekey_init = None;
@@ -2680,15 +2686,21 @@ mod tests {
             assert_eq!(resp.len(), 1, "L answers over the relay");
             let out =
                 udp_of(&pm_s.on_udp(mock_server(), &relay_deliver(large, resp[0].clone()), t + 2));
-            for d in &out {
-                if let Some(Message::RelaySend { payload, .. }) = decode(&d.bytes) {
-                    let _ = pm_l.on_udp(mock_server(), &relay_deliver(small, payload), t + 3);
+            if deliver_frames {
+                for d in &out {
+                    if let Some(Message::RelaySend { payload, .. }) = decode(&d.bytes) {
+                        let _ = pm_l.on_udp(mock_server(), &relay_deliver(small, payload), t + 3);
+                    }
                 }
+                to_worker(pm_l, w, t + 3);
             }
-            to_worker(pm_l, w, t + 3);
         }
         let s_tag = established_tag(pm_s, 0).expect("S established");
-        assert_eq!(established_tag(pm_l, 0), Some(s_tag), "the rekey completed");
+        if deliver_frames {
+            assert_eq!(established_tag(pm_l, 0), Some(s_tag), "the rekey completed");
+        } else {
+            assert_eq!(next_conn_tag(pm_l), s_tag);
+        }
         (t + 4, s_tag)
     }
 
@@ -2701,8 +2713,16 @@ mod tests {
         let ca = test_ca();
         let (mut pm_s, mut pm_l, small, large) = mesh_pair(&ca, &ca);
         let (mut worker, now) = sharded_relayed_session(&ca, &mut pm_s, &mut pm_l, &small, &large);
-        let (t, s_tag) =
-            rekey_over_the_relay(&mut pm_s, &mut pm_l, &small, &large, now, None, &mut worker);
+        let (t, s_tag) = rekey_over_the_relay(
+            &mut pm_s,
+            &mut pm_l,
+            &small,
+            &large,
+            now,
+            None,
+            &mut worker,
+            true,
+        );
         assert_eq!(
             established_tag(&worker, 0),
             Some(s_tag),
@@ -2725,6 +2745,66 @@ mod tests {
         assert_eq!(established_tag(&pm_s, 0), Some(s_tag));
     }
 
+    /// A rekey the peer starts over the relay, with two shards, whose first
+    /// packet on the new epoch at L is a control frame (over the relay, or
+    /// directly): shard 0 tells the other shards, once, and says which.
+    fn a_control_frame_confirms_the_epoch_for_the_other_shards(direct: bool) {
+        use crate::sharding::ShardMsg;
+        let ca = test_ca();
+        let (mut pm_s, mut pm_l, small, large) = mesh_pair(&ca, &ca);
+        let (mut worker, now) = sharded_relayed_session(&ca, &mut pm_s, &mut pm_l, &small, &large);
+        let (t, s_tag) = rekey_over_the_relay(
+            &mut pm_s,
+            &mut pm_l,
+            &small,
+            &large,
+            now,
+            None,
+            &mut worker,
+            false,
+        );
+        pm_l.drain_shard_msgs().for_each(drop);
+        let frame = {
+            let est = pm_s.peers[0]
+                .state
+                .as_established_mut()
+                .expect("S established");
+            super::super::gossip::seal_mdns_frame(est, &[], 1420).expect("sealed")
+        };
+        if direct {
+            let _ = pm_l.process_encrypted_control(0, &frame, t, false);
+        } else {
+            let _ = pm_l.on_udp(mock_server(), &relay_deliver(&small, frame), t);
+        }
+        assert_eq!(
+            established_tag(&pm_l, 0),
+            Some(s_tag),
+            "the frame confirmed it"
+        );
+        let confirmed: Vec<_> = pm_l
+            .drain_shard_msgs()
+            .filter(|m| matches!(m, ShardMsg::EpochConfirmed { .. }))
+            .collect();
+        assert!(
+            matches!(
+                &confirmed[..],
+                [ShardMsg::EpochConfirmed { conn_tag, direct: d, .. }]
+                    if *conn_tag == s_tag && *d == direct
+            ),
+            "{confirmed:?}"
+        );
+    }
+
+    #[test]
+    fn a_control_frame_over_the_relay_confirms_the_epoch_for_the_other_shards() {
+        a_control_frame_confirms_the_epoch_for_the_other_shards(false);
+    }
+
+    #[test]
+    fn a_direct_control_frame_confirms_the_epoch_for_the_other_shards() {
+        a_control_frame_confirms_the_epoch_for_the_other_shards(true);
+    }
+
     /// The same, with S's rekey Init also reaching L directly, and first:
     /// shard 0 shares that epoch as a direct one, and confirms it over the
     /// relay. The worker stays on the relay, with its endpoint, and the
@@ -2744,6 +2824,7 @@ mod tests {
             now,
             Some(elsewhere),
             &mut worker,
+            true,
         );
         for (pm, who) in [(&pm_l, "shard 0"), (&worker, "worker")] {
             assert_eq!(established_tag(pm, 0), Some(s_tag), "{who}");
