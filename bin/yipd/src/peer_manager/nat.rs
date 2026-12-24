@@ -2550,8 +2550,8 @@ mod tests {
     }
 
     /// Sharded: a worker learns the direct epoch of a peer on the relay
-    /// and keeps the peer on the relay; it moves only when shard 0 reports
-    /// that epoch used directly.
+    /// and keeps the peer on the relay; it moves when shard 0 reports that
+    /// epoch used directly.
     #[test]
     fn a_worker_moves_a_relayed_peer_only_when_the_direct_epoch_is_used_directly() {
         use crate::sharding::ShardMsg;
@@ -2585,7 +2585,7 @@ mod tests {
             }
             worker
         };
-        let (mut over_relay, mut direct) = (make_worker(), make_worker());
+        let mut direct = make_worker();
         assert!(direct.peers[0].relay);
         let endpoint = direct.peers[0].endpoint;
         let s_addr: SocketAddr = "198.51.100.60:51820".parse().unwrap();
@@ -2602,17 +2602,165 @@ mod tests {
         assert!(!later.is_empty());
         for e in &later {
             assert!(!e.relay && e.endpoint == Some(s_addr), "{e:?}");
-            over_relay.install_shard_epoch(e, now);
             direct.install_shard_epoch(e, now);
         }
         assert!(direct.peers[0].relay, "not before it is used");
         assert_eq!(direct.peers[0].endpoint, endpoint);
-        over_relay.confirm_shard_epoch(&small.public, next, false, now + 1);
-        assert!(over_relay.peers[0].relay, "used over the relay");
-        assert_eq!(over_relay.peers[0].endpoint, endpoint);
         direct.confirm_shard_epoch(&small.public, next, true, now + 1);
         assert!(!direct.peers[0].relay, "used directly");
         assert_eq!(direct.peers[0].endpoint, Some(s_addr));
+    }
+
+    /// S and L on a relayed session, L with two shards: L as shard 0 and a
+    /// worker that took every epoch shard 0 shared. Traffic went both ways.
+    /// Returns the worker and the time.
+    fn sharded_relayed_session(
+        ca: &ed25519_dalek::SigningKey,
+        pm_s: &mut PeerManager,
+        pm_l: &mut PeerManager,
+        small: &yip_crypto::Keypair,
+        large: &yip_crypto::Keypair,
+    ) -> (PeerManager, u64) {
+        pm_l.set_num_shards(2);
+        let now = relayed_session(pm_s, pm_l, small, large);
+        let (mut worker, _) = pm_with_mock_rdv_and_membership(
+            large,
+            &[peer(small)],
+            membership_trusting_ca_via_roots(ca, large.public),
+        );
+        worker.set_shard_id(1);
+        worker.set_num_shards(2);
+        to_worker(pm_l, &mut worker, now);
+        assert!(worker.peers[0].relay);
+        assert!(relay_traffic_arrives(pm_s, pm_l, small, large, now));
+        assert!(relay_traffic_arrives(pm_l, pm_s, large, small, now));
+        (worker, now)
+    }
+
+    /// Everything shard 0 queued for the other shards, applied to `worker`.
+    fn to_worker(pm_l: &mut PeerManager, worker: &mut PeerManager, now: u64) {
+        let msgs: Vec<_> = pm_l.drain_shard_msgs().collect();
+        for m in &msgs {
+            crate::sharding::apply_peer_msg(worker, m, now);
+        }
+    }
+
+    /// S rekeys over the relay. `direct_copy_from`: its Init also reaches L
+    /// directly from there, first. What L queues for its other shards goes
+    /// to `worker`. Returns the time and S's new epoch, once S's first frame
+    /// on it reached L over the relay.
+    fn rekey_over_the_relay(
+        pm_s: &mut PeerManager,
+        pm_l: &mut PeerManager,
+        small: &yip_crypto::Keypair,
+        large: &yip_crypto::Keypair,
+        now: u64,
+        direct_copy_from: Option<SocketAddr>,
+        worker: &mut PeerManager,
+    ) -> (u64, u64) {
+        pm_s.rekey_interval_ms = 1_000;
+        let mut rekey_init = None;
+        for t in (now + 1..now + 5_000).step_by(100) {
+            let out = pm_s.tick(t).map(<[_]>::to_vec).unwrap_or_default();
+            if let Some(p) = relayed(&out, PacketType::HandshakeInit).into_iter().next() {
+                rekey_init = Some((t, p));
+                break;
+            }
+        }
+        pm_s.rekey_interval_ms = 3_600_000;
+        let (t, init) = rekey_init.expect("S rekeys over the relay");
+        if let Some(from) = direct_copy_from {
+            let _ = pm_l.on_udp(from, &init, t);
+        }
+        {
+            let w = worker;
+            to_worker(pm_l, w, t);
+            let out = udp_of(&pm_l.on_udp(mock_server(), &relay_deliver(small, init), t + 1));
+            let resp = relayed(&out, PacketType::HandshakeResp);
+            assert_eq!(resp.len(), 1, "L answers over the relay");
+            let out =
+                udp_of(&pm_s.on_udp(mock_server(), &relay_deliver(large, resp[0].clone()), t + 2));
+            for d in &out {
+                if let Some(Message::RelaySend { payload, .. }) = decode(&d.bytes) {
+                    let _ = pm_l.on_udp(mock_server(), &relay_deliver(small, payload), t + 3);
+                }
+            }
+            to_worker(pm_l, w, t + 3);
+        }
+        let s_tag = established_tag(pm_s, 0).expect("S established");
+        assert_eq!(established_tag(pm_l, 0), Some(s_tag), "the rekey completed");
+        (t + 4, s_tag)
+    }
+
+    /// A rekey the peer starts over the relay, with two shards: the other
+    /// shards follow the epoch confirmed over the relay, and what a worker
+    /// sends still reaches the peer after the old epoch's grace period,
+    /// with no further rekey.
+    #[test]
+    fn the_other_shards_follow_an_epoch_confirmed_over_the_relay() {
+        let ca = test_ca();
+        let (mut pm_s, mut pm_l, small, large) = mesh_pair(&ca, &ca);
+        let (mut worker, now) = sharded_relayed_session(&ca, &mut pm_s, &mut pm_l, &small, &large);
+        let (t, s_tag) =
+            rekey_over_the_relay(&mut pm_s, &mut pm_l, &small, &large, now, None, &mut worker);
+        assert_eq!(
+            established_tag(&worker, 0),
+            Some(s_tag),
+            "the worker follows"
+        );
+        let later = t + 16_000;
+        let _ = pm_s.tick(later);
+        assert!(relay_traffic_arrives(
+            &mut worker,
+            &mut pm_s,
+            &large,
+            &small,
+            later
+        ));
+        let out = pm_s.tick(later + 1).map(<[_]>::to_vec).unwrap_or_default();
+        assert!(
+            relayed(&out, PacketType::HandshakeInit).is_empty(),
+            "no further rekey"
+        );
+        assert_eq!(established_tag(&pm_s, 0), Some(s_tag));
+    }
+
+    /// The same, with S's rekey Init also reaching L directly, and first:
+    /// shard 0 shares that epoch as a direct one, and confirms it over the
+    /// relay. The worker stays on the relay, with its endpoint, and the
+    /// epoch sends to the relay, as on shard 0.
+    #[test]
+    fn a_worker_stays_on_the_relay_when_the_epoch_is_confirmed_over_it() {
+        let ca = test_ca();
+        let (mut pm_s, mut pm_l, small, large) = mesh_pair(&ca, &ca);
+        let (mut worker, now) = sharded_relayed_session(&ca, &mut pm_s, &mut pm_l, &small, &large);
+        let endpoint = worker.peers[0].endpoint;
+        let elsewhere: SocketAddr = "203.0.113.77:40000".parse().unwrap();
+        let (t, s_tag) = rekey_over_the_relay(
+            &mut pm_s,
+            &mut pm_l,
+            &small,
+            &large,
+            now,
+            Some(elsewhere),
+            &mut worker,
+        );
+        for (pm, who) in [(&pm_l, "shard 0"), (&worker, "worker")] {
+            assert_eq!(established_tag(pm, 0), Some(s_tag), "{who}");
+            assert!(pm.peers[0].relay, "{who}");
+            let PeerSessionState::Established(epochs) = &pm.peers[0].state else {
+                panic!("{who}");
+            };
+            assert_eq!(epochs.current().peer_addr(), mock_server(), "{who}");
+        }
+        assert_eq!(worker.peers[0].endpoint, endpoint);
+        assert!(relay_traffic_arrives(
+            &mut worker,
+            &mut pm_s,
+            &large,
+            &small,
+            t
+        ));
     }
 
     /// A full worker queue: the relay's probe addresses are owed, not

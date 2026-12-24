@@ -883,6 +883,7 @@ impl PeerManager {
             self.peers[idx].session_obf_key = obf;
             self.note_rekey();
             self.metrics.set_current_epoch(ep);
+            self.share_epoch_confirmed(idx, false);
             self.follow_next_path(idx, false, now_ms);
         }
         self.egress.clear();

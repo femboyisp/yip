@@ -1142,6 +1142,12 @@ impl DataPlane {
     /// is stamped with `addr`. Callers gate this on a cryptographically
     /// authenticated, non-replayed inbound packet, so it cannot be steered by a
     /// spoofed source.
+    /// Where this epoch sends.
+    #[cfg(test)]
+    pub(crate) fn peer_addr(&self) -> SocketAddr {
+        self.peer_addr
+    }
+
     pub fn set_peer_addr(&mut self, addr: SocketAddr) {
         if self.peer_addr != addr {
             let is_initial = self.peer_addr.port() == 0 && self.peer_addr.ip().is_unspecified();
