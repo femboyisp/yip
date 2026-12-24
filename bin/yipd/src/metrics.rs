@@ -276,6 +276,8 @@ pub struct MetricsRegistry {
     // Split tunnel
     split_bypassed_packets: AtomicU64,
     tun_link_scoped_dropped: AtomicU64,
+    /// Inits dropped for a missing or wrong `mac1` (#566).
+    handshake_bad_mac1: AtomicU64,
     split_bypassed_bytes: AtomicU64,
     split_overlay_packets: AtomicU64,
     split_overlay_bytes: AtomicU64,
@@ -344,6 +346,7 @@ impl MetricsRegistry {
             current_epoch: AtomicU64::new(1),
             split_bypassed_packets: AtomicU64::new(0),
             tun_link_scoped_dropped: AtomicU64::new(0),
+            handshake_bad_mac1: AtomicU64::new(0),
             split_bypassed_bytes: AtomicU64::new(0),
             split_overlay_packets: AtomicU64::new(0),
             split_overlay_bytes: AtomicU64::new(0),
@@ -602,6 +605,16 @@ impl MetricsRegistry {
     /// TUN packets dropped for a link-scoped destination (#392).
     pub fn link_scoped_dropped(&self) -> u64 {
         self.tun_link_scoped_dropped.load(Ordering::Relaxed)
+    }
+
+    /// Record an Init dropped for a missing or wrong `mac1` (#566).
+    pub fn record_bad_mac1(&self) {
+        self.handshake_bad_mac1.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Inits dropped for a missing or wrong `mac1` (#566).
+    pub fn bad_mac1_dropped(&self) -> u64 {
+        self.handshake_bad_mac1.load(Ordering::Relaxed)
     }
 
     /// Record split-tunnel bypassed direct packets and bytes.
@@ -1004,6 +1017,14 @@ impl MetricsRegistry {
             out,
             "yip_tun_link_scoped_dropped_total {}",
             self.tun_link_scoped_dropped.load(Ordering::Relaxed)
+        );
+
+        out.push_str("# HELP yip_handshake_init_bad_mac1_total Inits dropped for a missing or wrong mac1 (an older peer, or one holding another public key for this node)\n");
+        out.push_str("# TYPE yip_handshake_init_bad_mac1_total counter\n");
+        let _ = writeln!(
+            out,
+            "yip_handshake_init_bad_mac1_total {}",
+            self.handshake_bad_mac1.load(Ordering::Relaxed)
         );
 
         // Split tunnel metrics
@@ -1916,6 +1937,21 @@ mod tests {
         assert!(updated.contains("yip_naming_collisions_total 3\n"));
         assert!(updated.contains("# TYPE yip_name_renames_total counter\n"));
         assert!(updated.contains("yip_name_renames_total 2\n"));
+    }
+
+    #[test]
+    fn bad_mac1_drops_have_a_counter_of_their_own() {
+        let registry = MetricsRegistry::new();
+        assert!(registry
+            .render_prometheus(&[])
+            .contains("yip_handshake_init_bad_mac1_total 0\n"));
+        registry.record_bad_mac1();
+        registry.record_bad_mac1();
+        assert_eq!(registry.bad_mac1_dropped(), 2);
+        let rendered = registry.render_prometheus(&[]);
+        assert!(rendered.contains("# TYPE yip_handshake_init_bad_mac1_total counter\n"));
+        assert!(rendered.contains("yip_handshake_init_bad_mac1_total 2\n"));
+        assert!(rendered.contains("yip_crypto_handshake_failures_total 0"));
     }
 
     #[test]

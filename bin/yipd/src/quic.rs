@@ -611,6 +611,7 @@ impl QuicEndpoint {
         let splittable = matches!(
             bytes.first(),
             Some(&t) if t == PacketType::HandshakeInit as u8
+                || t == PacketType::HandshakeInitCookie as u8
                 || t == PacketType::HandshakeResp as u8
                 || t == PacketType::EncryptedControl as u8
         );
@@ -1511,6 +1512,8 @@ mod tests {
 
             for (ptype, len) in [
                 (PacketType::HandshakeInit, 1336usize),
+                // #566: an Init rebuilt with a cookie is 24 bytes longer.
+                (PacketType::HandshakeInitCookie, 1360),
                 (PacketType::HandshakeResp, 1196),
                 // A gossip frame holding one record with a post-quantum cert.
                 (PacketType::EncryptedControl, 1520),
@@ -1561,6 +1564,15 @@ mod tests {
             let first = ids(&mut pair);
             assert!(first.len() > 1 && first.iter().all(|&id| id == first[0]));
             assert_eq!(ids(&mut pair), first, "a retransmit reuses the id");
+
+            // #566: a cookie reply is small and goes whole.
+            let mut cookie = vec![0x22u8; yip_wire::cookie::COOKIE_REPLY_LEN];
+            cookie[0] = PacketType::HandshakeCookie as u8;
+            pair.recvd.clear();
+            pair.send_client_yip(&cookie)
+                .expect("a cookie reply goes whole");
+            pair.run(30);
+            assert!(pair.recvd.iter().any(|(_, b)| *b == cookie));
 
             // Anything else still goes whole, or not at all: data, and a
             // `HandshakeFrag` (already split by `PeerManager`, never re-split).

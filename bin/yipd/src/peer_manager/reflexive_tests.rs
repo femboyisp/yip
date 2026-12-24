@@ -1037,8 +1037,8 @@ fn a_revoked_or_removed_peers_report_stops_counting_at_once() {
     assert_eq!(own_endpoints(&a).0, vec![], "unpublished at once");
 }
 
-/// A member whose rekey Init carries an invalid cert is revoked: its
-/// report goes at once.
+/// A member whose rekey Init carries a cert that no longer verifies
+/// (expired) is revoked: its report goes at once.
 #[test]
 fn a_member_revoked_on_rekey_takes_its_report_at_once() {
     let (mut a, mut r1, _) = mesh();
@@ -1053,7 +1053,7 @@ fn a_member_revoked_on_rekey_takes_its_report_at_once() {
     assert!(dial(&mut a, &mut b, A_NAT, 0));
     assert!(a.pm.reflexive.has_report(&b.kp.public));
     let i = a.pm.index_of_pubkey(&b.kp.public).unwrap();
-    let init = rekey_init_with_payload(&a.pm, i, b"not-a-valid-cert");
+    let init = rekey_init_with_payload(&a.pm, i, &expired_cert_bytes(&a.pm, i));
     let _ = a.pm.on_udp(b.ep, &init, 200_000);
     assert!(matches!(a.pm.peers[i].state, PeerSessionState::Idle));
     assert!(!a.pm.reflexive.has_report(&b.kp.public));

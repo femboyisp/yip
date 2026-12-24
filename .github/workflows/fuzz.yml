@@ -55,6 +55,7 @@ jobs:
         fuzz_handshake_payload
         fuzz_transport_control
         fuzz_yip_sig_header
+        fuzz_cookie_decode
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@nightly

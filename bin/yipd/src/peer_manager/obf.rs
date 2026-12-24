@@ -409,6 +409,15 @@ impl PeerManager {
                 } else {
                     random_pad(obf_pad_max(ptype, d.bytes.len()))
                 };
+                // #566: a cookie reply must stay no larger than the Init it
+                // answers, so its padding is drawn within that bound (never
+                // drawn wide and then clamped, which would pile replies up
+                // at the cap).
+                let pad = if ptype == PacketType::HandshakeCookie as u8 {
+                    self.cookie_reply_pad(raw_wire, defense_active)
+                } else {
+                    pad
+                };
                 if yip_obf::obfuscate_into(&key, ptype, &d.bytes[1..], pad, &mut self.obf_scratch) {
                     std::mem::swap(&mut d.bytes, &mut self.obf_scratch);
                     if ptype == yip_obf::JUNK_TYPE {
@@ -426,6 +435,38 @@ impl PeerManager {
                 }
             }
         });
+    }
+
+    /// #566: the padding of an obfuscated cookie reply whose unpadded wire
+    /// length is `raw_wire`. Uniform up to [`COOKIE_REPLY_MAX_WIRE`] (or the
+    /// Init's length, if smaller). With traffic-defense buckets, a bucket
+    /// drawn uniformly from those that fit under that bound, else from
+    /// those no larger than the Init, so the reply stays on a bucket. Only
+    /// when no bucket fits under the Init's length is it padded off-bucket.
+    /// The Init's length is its plaintext length (`cookie_reply_cap`),
+    /// which its own obfuscation only adds to.
+    pub(super) fn cookie_reply_pad(&mut self, raw_wire: usize, defense_active: bool) -> usize {
+        let limit = self.cookie_reply_cap.max(raw_wire);
+        let soft = COOKIE_REPLY_MAX_WIRE.min(limit).max(raw_wire);
+        if defense_active {
+            let fits = |hi: usize, buckets: &[usize]| -> Vec<usize> {
+                buckets
+                    .iter()
+                    .copied()
+                    .filter(|&b| b >= raw_wire && b <= hi)
+                    .collect()
+            };
+            let mut choices = fits(soft, &self.traffic_defense.buckets);
+            if choices.is_empty() {
+                choices = fits(limit, &self.traffic_defense.buckets);
+            }
+            if !choices.is_empty() {
+                let last = u64::try_from(choices.len() - 1).unwrap_or(0);
+                let i = usize::try_from(self.junk_rng.gen_range(0, last)).unwrap_or(0);
+                return choices[i] - raw_wire;
+            }
+        }
+        random_pad(soft - raw_wire)
     }
 
     /// Obfuscate egress datagrams and apply micro-jitter scheduling to outbound data datagrams.
@@ -605,8 +646,11 @@ mod tests {
             PacketType::HandshakeInit,
             PacketType::HandshakeResp,
             PacketType::HandshakeFrag,
+            PacketType::HandshakeCookie,
+            PacketType::HandshakeInitCookie,
         ] {
             assert!(!is_session_type(t as u8), "type {}", t as u8);
+            assert!(is_handshake_type(t as u8), "type {}", t as u8);
         }
         assert!(!is_session_type(yip_obf::JUNK_TYPE));
     }

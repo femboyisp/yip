@@ -150,7 +150,8 @@ pub fn shard_for_fec_control(payload: &[u8], num_shards: usize) -> Option<usize>
 }
 
 /// Returns true if the outer datagram payload is a peer control frame destined
-/// for Shard 0 (HandshakeInit, HandshakeResp, HandshakeFrag, Gossip, or EncryptedControl).
+/// for Shard 0 (HandshakeInit, HandshakeResp, HandshakeFrag, HandshakeCookie,
+/// HandshakeInitCookie, Gossip, or EncryptedControl).
 #[inline]
 pub fn is_peer_control(payload: &[u8]) -> bool {
     if payload.is_empty() {
@@ -160,6 +161,8 @@ pub fn is_peer_control(payload: &[u8]) -> bool {
     pt == crate::handshake::PacketType::HandshakeInit as u8
         || pt == crate::handshake::PacketType::HandshakeResp as u8
         || pt == crate::handshake::PacketType::HandshakeFrag as u8
+        || pt == crate::handshake::PacketType::HandshakeCookie as u8
+        || pt == crate::handshake::PacketType::HandshakeInitCookie as u8
         || pt == crate::handshake::PacketType::Gossip as u8
         || pt == crate::handshake::PacketType::EncryptedControl as u8
 }
@@ -3352,11 +3355,13 @@ mod tests {
             "EncryptedControl on worker shard must be forwarded to Shard 0 as PeerDatagram"
         );
 
-        // 2. HandshakeInit, HandshakeResp, HandshakeFrag, and Gossip on worker shard must also be forwarded to Shard 0
+        // 2. HandshakeInit, HandshakeResp, HandshakeFrag, the cookie types and Gossip on worker shard must also be forwarded to Shard 0
         for pt in [
             crate::handshake::PacketType::HandshakeInit,
             crate::handshake::PacketType::HandshakeResp,
             crate::handshake::PacketType::HandshakeFrag,
+            crate::handshake::PacketType::HandshakeCookie,
+            crate::handshake::PacketType::HandshakeInitCookie,
             crate::handshake::PacketType::Gossip,
         ] {
             let dg = vec![pt as u8, 10, 20, 30];

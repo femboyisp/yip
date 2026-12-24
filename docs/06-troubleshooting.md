@@ -228,7 +228,7 @@ yipd /etc/yip/node.toml
 
 #### Root Causes
 1. **Public Key / Node Address Mismatch:** Host A's configuration specifies a `public_key` that does not correspond to Host B's active private key.
-2. **Clock Skew Exceeding Replay Window (> 60 Seconds):** The Noise-IK handshake encapsulates a TAI64N high-resolution timestamp. If either host has system clock drift exceeding the anti-replay window, the responder refuses the initial handshake message (`stale/replayed Init refused`).
+2. **Initiator Clock Behind:** The Noise-IK Init carries the initiator's TAI64N timestamp. The responder refuses an Init whose timestamp is not newer than the last one it accepted from that peer, or (for the first) not newer than its own boot time minus 5 s (`stale/replayed Init refused`). There is no fixed skew window: an initiator whose clock is behind the responder's boot time, or went back, is refused until it catches up. Since #566 a node without `obf_psk` answers such an Init with a cookie, and the initiator's retry gets in (`Init outside the timestamp window admitted by cookie`), costing one round trip per handshake while the clock stays behind. With `obf_psk` this is off by default (`YIP_HANDSHAKE_COOKIE_ON_STALE=on` turns it on), so fix the clock. Relayed handshakes never get the cookie.
 3. **Firewall Blocking Underlay UDP Port:** The underlay transit port (default `443/udp`) is dropped by cloud security groups (AWS VPC Security Groups, GCP Firewall Rules), `iptables`, or `nftables`. Note that `yipd` natively selects port 443 to blend with HTTPS traffic and evade blocks on standard VPN ports.
 4. **Zero-Trust CA Admission Failure:** If `[ca]` is enforced, a peer presenting an expired or untrusted Ed25519 node certificate is rejected immediately (`peer_manager: responder cert rejected`).
 
@@ -270,7 +270,7 @@ journalctl -u systemd-timesyncd -e --no-pager
 ```
 
 > [!IMPORTANT]
-> The Noise handshake replay guard will unconditionally reject handshake packets if host clocks deviate by more than 60 seconds or if a timestamp is earlier than the node's boot floor timestamp (`boot_floor_ts`).
+> The handshake replay guard refuses an Init whose timestamp is not newer than the last one accepted from that peer, or is earlier than the responder's boot floor (`boot_floor_ts`, boot time minus 5 s). A responder without `obf_psk` (or with `YIP_HANDSHAKE_COOKIE_ON_STALE=on`) lets such an initiator in after one extra round trip with a cookie (#566); otherwise the Init is dropped silently and the clock must be fixed.
 
 ##### Step 2.3: Verify Underlay Transit Reachability with Packet Captures
 On the listening host (Host B), inspect incoming UDP traffic on the listening port:
@@ -659,8 +659,9 @@ The table below maps exact log output patterns emitted by `yipd` and its subsyst
 | :--- | :--- | :--- | :--- |
 | `failed to open TUN device /dev/net/tun: Permission denied` | `yip-device` | Missing `CAP_NET_ADMIN` or incorrect permissions on `/dev/net/tun`. | Run `sudo chmod 0666 /dev/net/tun` or set `setcap 'cap_net_admin+ep' yipd`. |
 | `Failed to allocate UMEM / io_uring ring: Cannot allocate memory` | `yip-io` | `RLIMIT_MEMLOCK` limit too low for zero-copy memory pinning. | Set `LimitMEMLOCK=infinity` in systemd service or run `ulimit -l unlimited`. |
-| `peer_manager: stale/replayed Init refused (freshness gate)` | `peer_manager` | Peer's handshake timestamp is earlier than or equal to the last accepted timestamp (clock skew or replay attack). | Sync clocks using `chronyc -a makestep` or restart `systemd-timesyncd`. |
-| `peer_manager: stale/replayed Init refused (boot floor gate)` | `peer_manager` | Peer's timestamp is older than local node boot timestamp. | Verify remote host system clock is not set to epoch zero or running behind. |
+| `peer_manager: stale/replayed Init refused (freshness gate)` | `peer_manager` | Peer's handshake timestamp is earlier than or equal to the last accepted timestamp (clock skew or replay attack). | Sync clocks using `chronyc -a makestep` or restart `systemd-timesyncd`. Without `obf_psk` (or with `YIP_HANDSHAKE_COOKIE_ON_STALE=on`) the Init is answered with a cookie and the retry gets in (#566). |
+| `peer_manager: stale/replayed Init refused (boot floor gate)` | `peer_manager` | Peer's timestamp is older than local node boot timestamp. | Verify remote host system clock is not set to epoch zero or running behind. Without `obf_psk` (or with `YIP_HANDSHAKE_COOKIE_ON_STALE=on`) the Init is answered with a cookie and the retry gets in (#566). |
+| `peer_manager: dropped N Init(s) without this node's mac1; ...` | `peer_manager` | Inits that do not end in the `mac1` keyed from this node's public key (#566): a peer on a version from before it, or one configured with another public key for this node. Logged at most once a minute with the count; also counted in `yip_handshake_init_bad_mac1_total`. | Upgrade the peer, and check the public key it has for this node. A steady trickle from unknown sources is scanning and needs nothing. |
 | `peer_manager: responder cert rejected` | `peer_manager` | Remote node certificate failed Ed25519 root CA signature verification or has expired. | Reissue peer certificate with `yip-ca` or verify root public key configuration. |
 | `peer_manager: failed to start handshake: Connection timed out` | `peer_manager` | UDP packets dropped by intermediate firewall or endpoint IP unreachable. | Check security groups; test reachability with `nc -u -z -v <ip> <port>`. |
 | `relay_client: resolving relay <host>:<port> failed` | `relay_client` | DNS lookup failed for configured rendezvous server. | Verify `/etc/resolv.conf`, test with `dig +short <host>`, or use explicit IP. |

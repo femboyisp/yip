@@ -105,3 +105,10 @@ path = "fuzz_targets/fuzz_yip_sig_header.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "fuzz_cookie_decode"
+path = "fuzz_targets/fuzz_cookie_decode.rs"
+test = false
+doc = false
+bench = false
