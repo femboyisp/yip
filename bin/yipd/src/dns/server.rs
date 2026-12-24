@@ -11,6 +11,7 @@ use yip_dns::resolver::{resolve_query, DnsAction};
 use yip_dns::wire::{
     encode_error_response, encode_response, parse_query, WireParseError, MAX_DNS_TCP_MSG,
 };
+use yip_io::send_error::{LogLimiter, RecvErrors};
 
 use super::forward::{servfail_response, DnsForwarder};
 use super::{is_source_allowed, DnsSnapshot, SharedServiceCatalog};
@@ -116,6 +117,15 @@ pub(crate) async fn bind_dns_sockets(listen_addr: SocketAddr) -> BoundDnsSockets
     }
 }
 
+static UDP_LOG: LogLimiter = LogLimiter::new();
+static TCP_LOG: LogLimiter = LogLimiter::new();
+
+/// How long to wait after a failed receive: not at all when the kernel only
+/// reported an earlier send's error, else [`ERROR_DELAY`], as it may fail again.
+fn recv_delay(errors: &mut RecvErrors, e: &std::io::Error) -> Option<Duration> {
+    (!errors.soft(e)).then_some(ERROR_DELAY)
+}
+
 /// Run the UDP + TCP DNS stub server loop until `shutdown_rx` fires.
 pub(crate) async fn run_server(
     sockets: BoundDnsSockets,
@@ -138,6 +148,7 @@ pub(crate) async fn run_server(
     let tcp_sem = Arc::new(Semaphore::new(MAX_CONCURRENT_TCP_CONNS));
     let mut udp_buf = vec![0u8; MAX_DNS_TCP_MSG];
     let mut sources = SourceGuard::new(bound_addr.map(|a| a.ip()));
+    let mut recv_errors = RecvErrors::new();
 
     loop {
         tokio::select! {
@@ -152,6 +163,7 @@ pub(crate) async fn run_server(
             } => {
                 match res {
                     Ok((len, src)) => {
+                        recv_errors.received();
                         let Some(sock) = udp.as_ref() else { continue };
                         let snap = load_snapshot(&snapshot);
                         if !sources.allow(src.ip(), &snap) {
@@ -169,8 +181,10 @@ pub(crate) async fn run_server(
                         .await;
                     }
                     Err(e) => {
-                        eprintln!("yipd: warning: DNS UDP recv error: {e}");
-                        tokio::time::sleep(ERROR_DELAY).await;
+                        UDP_LOG.log("DNS UDP receive", &e);
+                        if let Some(delay) = recv_delay(&mut recv_errors, &e) {
+                            tokio::time::sleep(delay).await;
+                        }
                     }
                 }
             }
@@ -202,7 +216,7 @@ pub(crate) async fn run_server(
                         });
                     }
                     Err(e) => {
-                        eprintln!("yipd: warning: DNS TCP accept error: {e}");
+                        TCP_LOG.log("DNS TCP accept", &e);
                         tokio::time::sleep(ERROR_DELAY).await;
                     }
                 }
@@ -765,6 +779,14 @@ mod tests {
         let _ = shut_tx2.send(());
         let _ = tcp_srv.await;
         up_udp_task.abort();
+    }
+
+    #[test]
+    fn only_a_lasting_receive_error_delays_the_stub() {
+        let mut errors = RecvErrors::new();
+        let mut delay = |errno| recv_delay(&mut errors, &std::io::Error::from_raw_os_error(errno));
+        assert_eq!(delay(libc::ECONNREFUSED), None);
+        assert_eq!(delay(libc::EINVAL), Some(ERROR_DELAY));
     }
 
     #[test]
