@@ -5088,7 +5088,13 @@ impl PeerManager {
             }
         };
         let dgs = match action {
-            PathAction::Probe(addr) => self.begin_handshake(idx, addr, false, now_ms),
+            // The peer just looked us up: its Init is on the way and the
+            // packet waits for that session (#568).
+            PathAction::Probe(_) if self.nat_answer_wait(idx, now_ms) => None,
+            PathAction::Probe(addr) => {
+                self.nat_note_own_start(idx);
+                self.begin_handshake(idx, addr, false, now_ms)
+            }
             PathAction::Relay => {
                 let server = self.server_addr();
                 self.begin_handshake(idx, server, true, now_ms)

@@ -362,7 +362,10 @@ impl PeerManager {
     /// egress into `tick_egress`. Only called when a rendezvous is configured.
     pub(super) fn drive_path_idle(&mut self, idx: usize, now_ms: u64) {
         match self.peers[idx].path.advance(now_ms) {
+            // The peer just looked us up: its Init is on the way (#568).
+            PathAction::Probe(_) if self.nat_answer_wait(idx, now_ms) => {}
             PathAction::Probe(addr) => {
+                self.nat_note_own_start(idx);
                 if let Some(dgs) = self.begin_handshake(idx, addr, false, now_ms) {
                     self.tick_egress.extend(dgs);
                 }

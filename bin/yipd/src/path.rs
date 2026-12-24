@@ -121,8 +121,9 @@ impl PathState {
     }
 
     pub fn on_peer_candidate(&mut self, addr: SocketAddr, now_ms: u64) {
-        // A reflexive addr arrived (from PeerInfo or a PunchHint): enter/refresh
-        // the punch stage targeting it.
+        // A reflexive addr arrived (from a lookup answer, a signed endpoint or
+        // a handshake from a new mapping): enter/refresh the punch stage
+        // targeting it.
         self.candidate = Some(addr);
         if self.stage == PathStage::Direct || self.stage == PathStage::Punching {
             if self.stage != PathStage::Punching {

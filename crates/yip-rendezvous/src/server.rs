@@ -854,9 +854,14 @@ impl RendezvousServer {
                                 record: reg.record.as_deref().cloned(),
                             },
                         )];
-                        // Tell the looked-up peer to punch back toward the
-                        // requester, unless the requester is that peer (a
-                        // node checking its own registration).
+                        // A `PunchHint` to the looked-up peer, unless the
+                        // requester is that peer (a node checking its own
+                        // registration). It names the looked-up node itself,
+                        // not the requester, so clients cannot match it to a
+                        // peer and it does nothing; it stays for the wire
+                        // format older clients expect. Since #568 the
+                        // requester's `NatObs` (below) names it, with its
+                        // certificate and where this server sees it.
                         let target_obs = reg.nat_obs.clone();
                         if peer_addr != src {
                             out.push((
@@ -3357,5 +3362,33 @@ mod tests {
             0,
         );
         assert!(nat_obs_sent(&out).is_empty());
+    }
+
+    /// A registration with a new certificate for the same member, from the
+    /// same address, drops what it published under the old one.
+    #[test]
+    fn nat_observations_are_dropped_when_the_certificate_changes() {
+        let (mut s, rec, src, asker) = cache_relay();
+        s.handle(
+            src,
+            Message::NatObs {
+                seen: None,
+                obs: Box::new(obs_of_11(2, &[addr("198.51.100.1:20002")])),
+            },
+            1,
+            0,
+        );
+        let lookup = |s: &mut RendezvousServer, now| {
+            nat_obs_sent(&s.handle(asker, Message::Lookup { node: rec.node_id }, now, 0))
+        };
+        assert_eq!(lookup(&mut s, 2).len(), 1);
+        let ca = SigningKey::from_bytes(&[1; 32]);
+        let new_sign = SigningKey::from_bytes(&[111; 32]);
+        let cert = mk_cert(&ca, [11; 32], new_sign.verifying_key().to_bytes(), NET_A);
+        assert_ne!(cert, rec.cert);
+        let renewed = build_signed_record(cert, vec![], 5, &new_sign.to_bytes());
+        assert_eq!(renewed.node_id, rec.node_id);
+        s.handle(src, Message::RegisterSigned { record: renewed }, 3, 0);
+        assert!(lookup(&mut s, 4).is_empty());
     }
 }

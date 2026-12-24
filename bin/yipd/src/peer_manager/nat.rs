@@ -22,8 +22,13 @@
 //!   all peers together, once per punch round per peer, only as many as the
 //!   punch window has time for. The symmetric side keeps sending its
 //!   handshake to the cone side's stable address; the datagram that matches
-//!   its mapping lets that handshake in. A node that was not punching
-//!   starts toward the peer when its observations arrive.
+//!   its mapping lets that handshake in.
+//! - **Looked up while idle** (the relay sends a looker's observations to
+//!   the member it looks up): the node opens its NAT toward the looker
+//!   with one junk datagram, looks it up, and leaves the handshake to it
+//!   for [`ANSWER_WAIT_MS`], answering its Init, before starting its own;
+//!   at most once per peer in [`HOLD_GAP_MS`], and never for a handshake in
+//!   flight, a session or a rekey.
 //! - **Both behind symmetric NATs** no punch toward a mapping gets through:
 //!   unless the peer signed an endpoint of its own, or ours lets anything
 //!   in, the peer goes to the relay at once instead of after the window.
@@ -52,19 +57,35 @@ const SPRAY_PER_TICK: usize = 4;
 const _: () = assert!((MAX_SPRAY_QUEUE as u64) * PREDICT_INTERVAL_MS < PUNCH_MS);
 /// How long what a peer published is kept.
 const PEER_NAT_TTL_MS: u64 = 60_000;
+/// After a member looks this node up, how long this node leaves the
+/// handshake to it: its Init (sent at once and retried after a second)
+/// reaches an idle node through the hole the junk datagram opened, and is
+/// answered. Only then does this node start its own.
+pub(super) const ANSWER_WAIT_MS: u64 = 1_500;
+/// At most one hold per peer in this time, whatever the relay or the peer
+/// sends: a member (or relay) that looks this node up every second cannot
+/// keep it from starting its own handshake. Covers a punch window and the
+/// hold before it.
+pub(super) const HOLD_GAP_MS: u64 = 2 * PUNCH_MS;
 
 /// What we know of a peer's NAT (#568).
 #[derive(Debug, Clone, Default)]
 pub(super) struct PeerNat {
-    /// Where the relay sees the peer (from a lookup answer, a hint or its
+    /// Where the relay sees the peer (from a lookup answer or its
     /// observations).
     pub(super) seen: Option<SocketAddr>,
     /// The endpoints its verified record signs, when we have one.
     pub(super) signed: Option<Vec<SocketAddr>>,
-    /// Its verified NAT observations, and their `seq`.
+    /// Its verified NAT observations.
     pub(super) obs: Vec<SocketAddr>,
-    pub(super) obs_seq: Option<u64>,
     at_ms: u64,
+}
+
+/// A hold of our own handshake toward a peer that looked this node up.
+#[derive(Debug, Clone, Copy)]
+struct Hold {
+    started_ms: u64,
+    logged: bool,
 }
 
 /// The peer manager's NAT state.
@@ -84,6 +105,13 @@ pub(super) struct NatState {
     sprayed: HashMap<[u8; 32], u64>,
     /// Per peer: what it published and where the relay sees it.
     pub(super) peers: HashMap<[u8; 32], PeerNat>,
+    /// Per peer: the `seq` of its last accepted observations. Kept past
+    /// `PEER_NAT_TTL_MS`, so an older set replayed later is still refused.
+    obs_seq: HashMap<[u8; 32], u64>,
+    /// Per peer that looked this node up: when its handshake was left to it
+    /// (for `ANSWER_WAIT_MS`), and whether the end of that wait was logged.
+    /// Kept `HOLD_GAP_MS`, so there is no new hold before then.
+    holds: HashMap<[u8; 32], Hold>,
     /// Logged once: a peer behind a symmetric NAT like ours.
     both_symmetric_logged: bool,
 }
@@ -99,6 +127,8 @@ impl Default for NatState {
             next_spray_ms: 0,
             sprayed: HashMap::new(),
             peers: HashMap::new(),
+            obs_seq: HashMap::new(),
+            holds: HashMap::new(),
             both_symmetric_logged: false,
         }
     }
@@ -298,6 +328,14 @@ impl PeerManager {
         self.nat
             .peers
             .retain(|_, pn| now_ms.saturating_sub(pn.at_ms) < PEER_NAT_TTL_MS);
+        self.nat
+            .holds
+            .retain(|_, h| now_ms.saturating_sub(h.started_ms) < HOLD_GAP_MS);
+        if self.nat.obs_seq.len() > self.peers.len() {
+            let known: std::collections::HashSet<[u8; 32]> =
+                self.peers.iter().map(|p| p.pubkey).collect();
+            self.nat.obs_seq.retain(|pk, _| known.contains(pk));
+        }
         self.drain_spray(now_ms);
     }
 
@@ -389,8 +427,18 @@ impl PeerManager {
         }
     }
 
-    /// The relay sees peer `idx` at `addr` (a hint or lookup answer).
-    pub(super) fn nat_note_seen(&mut self, idx: usize, addr: SocketAddr, now_ms: u64) {
+    /// Relay `relay` sees peer `idx` at `addr` (a lookup answer without a
+    /// record). Kept only if it may be acted on (`observation_ok`).
+    pub(super) fn nat_note_seen(
+        &mut self,
+        idx: usize,
+        relay: SocketAddr,
+        addr: SocketAddr,
+        now_ms: u64,
+    ) {
+        if !observation_ok(addr, Some(relay)) {
+            return;
+        }
         let pk = self.peers[idx].pubkey;
         let pn = self.nat.peers.entry(pk).or_default();
         pn.seen = Some(addr);
@@ -412,18 +460,21 @@ impl PeerManager {
                 .any(|e| e.ip().to_canonical() == ip)
     }
 
-    /// Peer `idx`'s verified registration `record` arrived with the relay's
-    /// view of it, `seen` (#568).
+    /// Peer `idx`'s verified registration `record` arrived from relay
+    /// `relay` with its view of the peer, `seen` (#568).
     pub(super) fn nat_on_peer_record(
         &mut self,
         idx: usize,
+        relay: SocketAddr,
         seen: SocketAddr,
         record: &Record,
         now_ms: u64,
     ) {
         let pk = self.peers[idx].pubkey;
         let pn = self.nat.peers.entry(pk).or_default();
-        pn.seen = Some(seen);
+        if observation_ok(seen, Some(relay)) {
+            pn.seen = Some(seen);
+        }
         pn.signed = Some(record.endpoints.clone());
         pn.at_ms = now_ms;
         self.nat_evaluate(idx, now_ms);
@@ -432,9 +483,17 @@ impl PeerManager {
     /// A member's signed NAT observations arrived from relay `relay`, with
     /// where the relay sees it (#568). Verified here: the cert against our
     /// roots and for a peer we know, the signature against the cert, and a
-    /// `seq` no older than the last. A peer that was idle is punched toward
-    /// at once (the relay sends this when the peer looks us up). Returns
-    /// that handshake's datagrams.
+    /// `seq` no older than the last.
+    ///
+    /// The relay sends them to the member a lookup names, so they also say
+    /// that the peer looked this node up and is about to send its Init. An
+    /// idle node with no candidate of its own does not start a handshake
+    /// of its own then (with the smaller key it would keep that one and
+    /// drop the peer's, which may come from elsewhere than the relay saw).
+    /// It opens its NAT toward the peer with one junk datagram, leaves the
+    /// handshake to the peer for `ANSWER_WAIT_MS` so that it answers the
+    /// Init, and looks the peer up to learn its signed endpoints. Returns
+    /// what to send.
     pub(super) fn nat_on_peer_obs(
         &mut self,
         relay: SocketAddr,
@@ -451,39 +510,118 @@ impl PeerManager {
         {
             return None;
         }
-        let pn = self.nat.peers.entry(pk).or_default();
-        if pn.obs_seq.is_some_and(|s| obs.seq < s) {
+        if self.nat.obs_seq.get(&pk).is_some_and(|s| obs.seq < *s) {
             return None;
         }
-        pn.obs_seq = Some(obs.seq);
+        self.nat.obs_seq.insert(pk, obs.seq);
+        let seen = observation_ok(seen, Some(relay)).then_some(seen);
+        let pn = self.nat.peers.entry(pk).or_default();
         pn.obs = obs
             .addrs
             .iter()
             .copied()
             .filter(|a| observation_ok(*a, Some(relay)))
             .collect();
-        pn.seen = Some(seen);
+        if seen.is_some() {
+            pn.seen = seen;
+        }
         pn.at_ms = now_ms;
         if matches!(self.peers[idx].state, PeerSessionState::Established(_))
             || self.nat_retarget_active(idx)
         {
             return None;
         }
-        let mut out = None;
-        // Idle, with no candidate of its own (it did not look the peer up):
-        // the peer looked us up, so punch toward it now.
-        if matches!(self.peers[idx].state, PeerSessionState::Idle)
+        // Idle with no candidate: not the looker (a lookup answer comes
+        // before the observations and leaves one), so the one looked up.
+        let looked_up = matches!(self.peers[idx].state, PeerSessionState::Idle)
             && self.peers[idx].path.candidate().is_none()
             && matches!(
                 self.peers[idx].path.stage(),
                 PathStage::Direct | PathStage::Punching
-            )
-        {
-            self.peers[idx].path.on_peer_candidate(seen, now_ms);
-            out = self.begin_handshake(idx, seen, false, now_ms);
-        }
+            );
         self.nat_evaluate(idx, now_ms);
-        out
+        let seen = seen?;
+        // Both behind symmetric NATs: the relay, at once, and nothing else.
+        if !looked_up
+            || self.peers[idx].path.stage() == PathStage::Relaying
+            || self
+                .nat
+                .holds
+                .get(&pk)
+                .is_some_and(|h| now_ms.saturating_sub(h.started_ms) < HOLD_GAP_MS)
+        {
+            return None;
+        }
+        self.nat.holds.insert(
+            pk,
+            Hold {
+                started_ms: now_ms,
+                logged: false,
+            },
+        );
+        eprintln!("yipd: NAT: a member looked this node up: opening ours toward it");
+        let mut out: Vec<EgressDatagram> = Self::junk_to(seen).into_iter().collect();
+        if let Some(dgs) = self.maybe_lookup(idx, now_ms) {
+            out.extend(dgs);
+        }
+        Some(out)
+    }
+
+    /// Whether our handshake toward idle peer `idx` waits: it looked this
+    /// node up less than `ANSWER_WAIT_MS` ago and its Init is on the way.
+    /// Never for a peer with a handshake in flight or a session (a rekey is
+    /// never held), and at most once per `HOLD_GAP_MS`.
+    pub(super) fn nat_answer_wait(&self, idx: usize, now_ms: u64) -> bool {
+        matches!(self.peers[idx].state, PeerSessionState::Idle)
+            && self
+                .nat
+                .holds
+                .get(&self.peers[idx].pubkey)
+                .is_some_and(|h| now_ms.saturating_sub(h.started_ms) < ANSWER_WAIT_MS)
+    }
+
+    /// Our own handshake toward peer `idx` starts: if a hold for it ended
+    /// without the peer's Init, say so once.
+    pub(super) fn nat_note_own_start(&mut self, idx: usize) {
+        if let Some(h) = self.nat.holds.get_mut(&self.peers[idx].pubkey) {
+            if !h.logged {
+                h.logged = true;
+                eprintln!(
+                    "yipd: NAT: no handshake came from the member that looked this node up: \
+                     starting ours"
+                );
+            }
+        }
+    }
+
+    /// Start a hold for peer `idx` at `now_ms` (tests).
+    #[cfg(test)]
+    pub(super) fn nat_hold_for_test(&mut self, idx: usize, now_ms: u64) {
+        self.nat.holds.insert(
+            self.peers[idx].pubkey,
+            Hold {
+                started_ms: now_ms,
+                logged: false,
+            },
+        );
+    }
+
+    /// A junk datagram to `dst`: `[JUNK_TYPE]` and 16 to 47 random bytes
+    /// (obfuscated like any junk when `obf_psk` is set), which a peer drops.
+    /// Sent to open our NAT toward `dst`.
+    fn junk_to(dst: SocketAddr) -> Option<EgressDatagram> {
+        let mut rnd = [0u8; 48];
+        getrandom::fill(&mut rnd).ok()?;
+        let len = 16 + usize::from(rnd[0] % 32);
+        let mut bytes = Vec::with_capacity(1 + len);
+        bytes.push(yip_obf::JUNK_TYPE);
+        bytes.extend_from_slice(&rnd[1..=len]);
+        Some(EgressDatagram {
+            fate: 0,
+            dst,
+            bytes,
+            df_clear: true,
+        })
     }
 
     /// Pick the traversal toward peer `idx` from what it published (#568):
@@ -597,9 +735,8 @@ impl PeerManager {
         );
     }
 
-    /// Send the prediction datagrams due: `[JUNK_TYPE]` and 16 to 47 random
-    /// bytes (obfuscated like any junk when `obf_psk` is set), which the
-    /// peer drops if it ever arrives. One every PREDICT_INTERVAL_MS,
+    /// Send the prediction datagrams due, junk datagrams (`junk_to`) the
+    /// peer drops if one ever arrives. One every PREDICT_INTERVAL_MS,
     /// catching up on a slow tick. A peer no longer punching gets no more.
     fn drain_spray(&mut self, now_ms: u64) {
         let mut sent = 0;
@@ -615,20 +752,10 @@ impl PeerManager {
                 continue;
             }
             self.nat.next_spray_ms = self.nat.next_spray_ms.saturating_add(PREDICT_INTERVAL_MS);
-            let mut rnd = [0u8; 48];
-            if getrandom::fill(&mut rnd).is_err() {
+            let Some(d) = Self::junk_to(dst) else {
                 return;
-            }
-            let len = 16 + usize::from(rnd[0] % 32);
-            let mut bytes = Vec::with_capacity(1 + len);
-            bytes.push(yip_obf::JUNK_TYPE);
-            bytes.extend_from_slice(&rnd[1..=len]);
-            self.tick_egress.push(EgressDatagram {
-                fate: 0,
-                dst,
-                bytes,
-                df_clear: true,
-            });
+            };
+            self.tick_egress.push(d);
             sent += 1;
         }
     }
@@ -644,6 +771,7 @@ impl PeerManager {
 mod tests {
     use super::super::testutil::*;
     use super::super::*;
+    use super::{ANSWER_WAIT_MS, HOLD_GAP_MS, PEER_NAT_TTL_MS};
     use crate::handshake::PacketType;
     use crate::nat::{PREDICT_INTERVAL_MS, PREDICT_PORTS};
     use yip_crypto::generate_keypair;
@@ -672,6 +800,21 @@ mod tests {
             DispatchOut::Udp(e) | DispatchOut::Both(_, e) => e.to_vec(),
             _ => Vec::new(),
         }
+    }
+
+    /// Whether `d` is a handshake Init to `dst`. Not a relay message: the
+    /// relay's `Register` tag is the same byte as `HandshakeInit`.
+    fn is_init_to(d: &EgressDatagram, dst: SocketAddr) -> bool {
+        d.dst == dst && d.dst != mock_server() && d.bytes[0] == PacketType::HandshakeInit as u8
+    }
+
+    /// Tick `pm` at `now` (the path machine starts a handshake toward its
+    /// candidate, as for any idle peer) and return its Init to `dst`.
+    fn tick_init_to(pm: &mut PeerManager, now: u64, dst: SocketAddr) -> Option<Vec<u8>> {
+        pm.tick(now)?
+            .iter()
+            .find(|d| is_init_to(d, dst))
+            .map(|d| d.bytes.clone())
     }
 
     /// A NAT in front of the node: the public port for each destination,
@@ -1093,24 +1236,19 @@ mod tests {
         assert_eq!(pm.nat_status().nat_type, "symmetric");
         let (_, seen, obs) = symmetric_peer();
 
-        // The relay's hint starts a handshake toward where it sees the
-        // peer, which sets the peer's endpoint to that punch target: not a
-        // way to reach it.
-        let hint = rdv_bytes(&Message::PunchHint {
-            node: node_id(&peer_kp.public),
-            reflexive: seen,
-        });
-        let _ = pm.on_udp(mock_server(), &hint, now);
-        assert!(pm.peers[0].endpoint.is_some());
-
-        // Nothing but the relay reaches the peer.
-        // It signs only a LAN address, which is not ours.
+        // The lookup answer: the peer signs only a LAN address, which is
+        // not ours. A handshake starts toward it, which sets the
+        // peer's endpoint to that punch target: not a way to reach it.
         let lan: SocketAddr = "10.9.0.2:51820".parse().unwrap();
         let _ = pm.on_udp(
             mock_server(),
             &peer_info(&ca, &peer_kp, seen, vec![lan]),
-            now + 1,
+            now,
         );
+        assert!(tick_init_to(&mut pm, now + 1, lan).is_some());
+        assert!(pm.peers[0].endpoint.is_some());
+
+        // Nothing but the relay reaches the peer.
         let o = peer_obs_msg(&ca, &peer_kp, &obs, 7);
         let _ = pm.on_udp(mock_server(), &obs_bytes(seen, o), now + 2);
         assert_eq!(pm.peers[0].path.stage(), PathStage::Relaying);
@@ -1139,11 +1277,12 @@ mod tests {
         assert_eq!(pm.peers[0].path.candidate(), Some(fwd));
     }
 
-    /// The relay sends a member's observations to the members it looks
-    /// up: an idle node starts toward that member at once (a punch hint
-    /// does not name it).
+    /// The relay sends a member's observations to the member it looks up.
+    /// An idle node opens its NAT toward the looker with one junk datagram,
+    /// looks it up, and starts no handshake of its own for
+    /// `ANSWER_WAIT_MS`, so that the looker's Init is answered.
     #[test]
-    fn an_idle_node_punches_toward_a_member_that_looked_it_up() {
+    fn a_looked_up_node_opens_its_nat_and_waits_for_the_lookers_init() {
         let ca = test_ca();
         let local = generate_keypair();
         let peer_kp = generate_keypair();
@@ -1151,12 +1290,172 @@ mod tests {
         let (mut pm, _) = pm_with_mock_rdv_and_membership(&local, &[peer(&peer_kp)], membership);
         let seen: SocketAddr = "198.51.100.40:41000".parse().unwrap();
         let o = peer_obs_msg(&ca, &peer_kp, &[], 3);
-        let out = udp_of(&pm.on_udp(mock_server(), &obs_bytes(seen, o), 0));
+        let out = udp_of(&pm.on_udp(mock_server(), &obs_bytes(seen, o.clone()), 0));
+        let junk: Vec<_> = out.iter().filter(|d| d.dst == seen).collect();
+        assert_eq!(junk.len(), 1, "{out:?}");
+        assert_eq!(junk[0].bytes[0], yip_obf::JUNK_TYPE);
         assert!(
-            out.iter()
-                .any(|d| d.dst == seen && d.bytes[0] == PacketType::HandshakeInit as u8),
-            "{out:?}"
+            rdv_msgs_to(&out, mock_server()).iter().any(
+                |m| matches!(m, Message::Lookup { node } if *node == node_id(&peer_kp.public))
+            ),
+            "it looks the peer up: {out:?}"
         );
+        assert!(matches!(pm.peers[0].state, PeerSessionState::Idle));
+
+        // Its lookup answer arrives: still no Init within the wait.
+        let _ = pm.on_udp(
+            mock_server(),
+            &peer_info(&ca, &peer_kp, seen, vec![seen]),
+            10,
+        );
+        for now in (20..ANSWER_WAIT_MS).step_by(50) {
+            let out = pm.tick(now).map(<[_]>::to_vec).unwrap_or_default();
+            assert!(
+                !out.iter().any(|d| is_init_to(d, seen)),
+                "an Init of its own at {now}"
+            );
+        }
+        // The same observations again: no second junk datagram.
+        let out = udp_of(&pm.on_udp(mock_server(), &obs_bytes(seen, o), 30));
+        assert!(!out.iter().any(|d| d.dst == seen), "{out:?}");
+        // Unanswered, it starts its own once the wait is over.
+        let out = pm
+            .tick(ANSWER_WAIT_MS + 10)
+            .map(<[_]>::to_vec)
+            .unwrap_or_default();
+        assert!(out.iter().any(|d| is_init_to(d, seen)), "{out:?}");
+    }
+
+    /// Two mesh nodes that trust `ca`, `small` with the smaller key.
+    fn mesh_pair(
+        ca: &ed25519_dalek::SigningKey,
+        peer_ca: &ed25519_dalek::SigningKey,
+    ) -> (
+        PeerManager,
+        PeerManager,
+        yip_crypto::Keypair,
+        yip_crypto::Keypair,
+    ) {
+        let a = generate_keypair();
+        let b = generate_keypair();
+        let (small, large) = if a.public < b.public { (a, b) } else { (b, a) };
+        let (pm_s, _) = pm_with_mock_rdv_and_membership(
+            &small,
+            &[peer(&large)],
+            membership_trusting_ca_via_roots(ca, small.public),
+        );
+        let (pm_l, _) = pm_with_mock_rdv_and_membership(
+            &large,
+            &[peer(&small)],
+            membership_trusting_ca_via_roots(peer_ca, large.public),
+        );
+        (pm_s, pm_l, small, large)
+    }
+
+    /// The looked-up node has the smaller key, and the looker's Init comes
+    /// from another address than the relay saw it at (a second address, or
+    /// a new mapping). The looked-up node answers it: idle, it has no
+    /// handshake of its own to prefer.
+    #[test]
+    fn a_looked_up_node_with_the_smaller_key_answers_an_init_from_elsewhere() {
+        let ca = test_ca();
+        let (mut pm_s, mut pm_l, small, large) = mesh_pair(&ca, &ca);
+        let l_seen: SocketAddr = "198.51.100.50:30000".parse().unwrap();
+        let l_other: SocketAddr = "198.51.100.51:40000".parse().unwrap();
+        let s_addr: SocketAddr = "198.51.100.60:51820".parse().unwrap();
+
+        // L looks S up and starts toward it.
+        let _ = pm_l.on_udp(
+            mock_server(),
+            &rdv_bytes(&Message::PeerInfo {
+                node: node_id(&small.public),
+                reflexive: s_addr,
+                record: None,
+            }),
+            0,
+        );
+        let l_init = tick_init_to(&mut pm_l, 1, s_addr).expect("the looker starts");
+        // The relay gives S the looker's observations.
+        let o = peer_obs_msg(&ca, &large, &[], 3);
+        let _ = pm_s.on_udp(mock_server(), &obs_bytes(l_seen, o), 2);
+        let _ = pm_s.tick(3);
+        let resp = resp_bytes(&pm_s.on_udp(l_other, &l_init, 4));
+        assert_eq!(resp.len(), 1, "the smaller key answers the looker's Init");
+        let _ = pm_l.on_udp(s_addr, &resp[0], 5);
+        let tag_s = established_tag(&pm_s, 0).expect("S established");
+        let tag_l = established_tag(&pm_l, 0).expect("L established");
+        assert_eq!(tag_s, tag_l);
+    }
+
+    /// The looked-up node behind a symmetric NAT gets the observations of a
+    /// looker behind one too. Once its lookup brings the looker's record
+    /// (no endpoint it can reach), it goes to the relay at once, with no
+    /// direct handshake of its own.
+    #[test]
+    fn a_looked_up_symmetric_node_goes_to_the_relay_for_a_symmetric_looker() {
+        let ca = test_ca();
+        let local = generate_keypair();
+        let peer_kp = generate_keypair();
+        let membership = membership_trusting_ca_via_roots(&ca, local.public);
+        let (mut pm, _) = pm_with_mock_rdv_and_membership(&local, &[peer(&peer_kp)], membership);
+        let now = classify(&mut pm, &symmetric, true);
+        let (lan, seen, obs) = symmetric_peer();
+        let o = peer_obs_msg(&ca, &peer_kp, &obs, 7);
+        let _ = pm.on_udp(mock_server(), &obs_bytes(seen, o), now);
+        // It looks the looker up (at once, or within a lookup interval when
+        // it just did), and the answer comes back.
+        let _ = pm.on_udp(
+            mock_server(),
+            &peer_info(&ca, &peer_kp, seen, vec![lan]),
+            now + 1,
+        );
+        assert_eq!(pm.peers[0].path.stage(), PathStage::Relaying);
+        let out = pm.tick(now + 2).map(<[_]>::to_vec).unwrap_or_default();
+        assert!(has_relayed_handshake_init(Some(&out)), "{out:?}");
+        assert!(!out
+            .iter()
+            .any(|d| is_init_to(d, seen) || is_init_to(d, lan)));
+    }
+
+    /// The relay's view of a peer is checked like any observation: a
+    /// private one from a public relay is neither kept nor sent to.
+    #[test]
+    fn a_private_seen_address_from_a_public_relay_is_ignored() {
+        let ca = test_ca();
+        let local = generate_keypair();
+        let peer_kp = generate_keypair();
+        let membership = membership_trusting_ca_via_roots(&ca, local.public);
+        let (mut pm, _) = pm_with_mock_rdv_and_membership(&local, &[peer(&peer_kp)], membership);
+        let seen: SocketAddr = "10.1.2.3:41000".parse().unwrap();
+        let o = peer_obs_msg(&ca, &peer_kp, &[], 3);
+        let out = udp_of(&pm.on_udp(mock_server(), &obs_bytes(seen, o), 0));
+        assert!(!out.iter().any(|d| d.dst == seen), "{out:?}");
+        assert_eq!(pm.nat.peers[&peer_kp.public].seen, None);
+    }
+
+    /// An older seq is refused after what the peer published expired.
+    #[test]
+    fn an_older_seq_is_refused_after_the_observations_expire() {
+        let ca = test_ca();
+        let local = generate_keypair();
+        let peer_kp = generate_keypair();
+        let membership = membership_trusting_ca_via_roots(&ca, local.public);
+        let (mut pm, _) = pm_with_mock_rdv_and_membership(&local, &[peer(&peer_kp)], membership);
+        let (_, seen, obs) = symmetric_peer();
+        let o = peer_obs_msg(&ca, &peer_kp, &obs, 9);
+        let _ = pm.on_udp(mock_server(), &obs_bytes(seen, o), 0);
+        let later = PEER_NAT_TTL_MS + 1_000;
+        let _ = pm.tick(later);
+        assert!(!pm.nat.peers.contains_key(&peer_kp.public), "expired");
+        let o = peer_obs_msg(&ca, &peer_kp, &obs, 8);
+        let _ = pm.on_udp(mock_server(), &obs_bytes(seen, o), later + 1);
+        assert!(
+            !pm.nat.peers.contains_key(&peer_kp.public),
+            "an older seq is not taken"
+        );
+        let o = peer_obs_msg(&ca, &peer_kp, &obs, 10);
+        let _ = pm.on_udp(mock_server(), &obs_bytes(seen, o), later + 2);
+        assert!(pm.nat.peers.contains_key(&peer_kp.public));
     }
 
     #[test]
@@ -1180,51 +1479,94 @@ mod tests {
 
     /// A datagram from one of the relay's other addresses that is not the
     /// answer to a probe is handled as from anyone: naming a peer's address
-    /// as the relay's other one does not cut that peer off.
+    /// as the relay's other one does not cut that peer off. With and
+    /// without `obf_psk`.
     #[test]
     fn a_peer_at_a_probe_address_is_not_swallowed() {
-        let a = generate_keypair();
-        let b = generate_keypair();
-        let (mut pm_a, _) = pm_with_mock_rdv(&a, &[peer(&b)]);
-        let (mut pm_b, _) = pm_with_mock_rdv(&b, &[peer(&a)]);
-        let a_addr: SocketAddr = "198.51.100.60:51820".parse().unwrap();
-        let b_addr: SocketAddr = "198.51.100.61:51820".parse().unwrap();
-        let hint = rdv_bytes(&Message::PunchHint {
-            node: node_id(&a.public),
-            reflexive: a_addr,
-        });
-        let init = udp_of(&pm_b.on_udp(mock_server(), &hint, 0))
-            .into_iter()
-            .find(|d| d.bytes[0] == PacketType::HandshakeInit as u8)
-            .expect("b punches")
-            .bytes;
-        pm_a.set_nat_probe_addrs(vec![b_addr]);
-        assert_eq!(
-            resp_bytes(&pm_a.on_udp(b_addr, &init, 1)).len(),
-            1,
-            "the Init is answered"
-        );
+        for psk in [None, Some([6u8; 32])] {
+            let a = generate_keypair();
+            let b = generate_keypair();
+            let (mut pm_a, _) = pm_with_mock_rdv(&a, &[peer(&b)]);
+            let (mut pm_b, _) = pm_with_mock_rdv(&b, &[peer(&a)]);
+            pm_a.set_obf_psk(psk);
+            pm_b.set_obf_psk(psk);
+            let a_addr: SocketAddr = "198.51.100.60:51820".parse().unwrap();
+            let b_addr: SocketAddr = "198.51.100.61:51820".parse().unwrap();
+            let mut answer = rdv_bytes(&Message::PeerInfo {
+                node: node_id(&a.public),
+                reflexive: a_addr,
+                record: None,
+            });
+            if let Some(psk) = psk {
+                // From the relay, wrapped like all its traffic.
+                let key = yip_obf::derive_key(&psk);
+                answer = yip_obf::obfuscate(&key, yip_obf::RDV_TYPE, &answer, 0).expect("obf");
+            }
+            let _ = pm_b.on_udp(mock_server(), &answer, 0);
+            // The tick sends it, obfuscated (maybe in fragments, with
+            // decoys, held back a few ms for jitter) when `obf_psk` is set.
+            let sent: Vec<EgressDatagram> = (1..500)
+                .step_by(10)
+                .flat_map(|now| pm_b.tick(now).map(<[_]>::to_vec).unwrap_or_default())
+                .filter(|d| d.dst == a_addr)
+                .collect();
+            assert!(!sent.is_empty(), "b punches (obf {})", psk.is_some());
+            pm_a.set_nat_probe_addrs(vec![b_addr]);
+            // The answer, obfuscated, may be held back for jitter too.
+            let mut out = Vec::new();
+            for d in &sent {
+                out.extend(udp_of(&pm_a.on_udp(b_addr, &d.bytes, 2)));
+            }
+            for now in (3..500).step_by(10) {
+                out.extend(pm_a.tick(now).map(<[_]>::to_vec).unwrap_or_default());
+            }
+            assert!(
+                out.iter().any(|d| d.dst == b_addr),
+                "the Init is answered (obf {})",
+                psk.is_some()
+            );
+        }
     }
 
     /// A worker shard forwards from the relay's other addresses only the
     /// answers to probes, not a peer's data that comes from there too.
+    /// With and without `obf_psk`.
     #[test]
     fn workers_forward_only_probe_answers_from_a_probe_address() {
-        let local = generate_keypair();
-        let (mut pm, _) = pm_with_mock_rdv(&local, &[]);
-        let at: SocketAddr = "198.51.100.61:51820".parse().unwrap();
-        pm.set_nat_probe_addrs(vec![at]);
-        let answer = rdv_bytes(&Message::Reflected {
-            txid: [1; 8],
-            applied: 0,
-            observed: SocketAddr::from((PUBLIC_IP, 1)),
-            other_port: None,
-            other_ip: None,
-        });
-        assert!(pm.is_shard0_control_datagram(at, &answer));
-        let mut data = vec![PacketType::Data as u8];
-        data.extend_from_slice(&[0u8; 40]);
-        assert!(!pm.is_shard0_control_datagram(at, &data));
+        for psk in [None, Some([6u8; 32])] {
+            let local = generate_keypair();
+            let (mut pm, _) = pm_with_mock_rdv(&local, &[]);
+            pm.set_obf_psk(psk);
+            let at: SocketAddr = "198.51.100.61:51820".parse().unwrap();
+            pm.set_nat_probe_addrs(vec![at]);
+            let mut answer = rdv_bytes(&Message::Reflected {
+                txid: [1; 8],
+                applied: 0,
+                observed: SocketAddr::from((PUBLIC_IP, 1)),
+                other_port: None,
+                other_ip: None,
+            });
+            let mut data = vec![PacketType::Data as u8];
+            data.extend_from_slice(&[0u8; 40]);
+            if let Some(psk) = psk {
+                // Wrapped as relay traffic, like any rendezvous message; a
+                // wrapped message that is not a probe answer is not one.
+                let key = yip_obf::derive_key(&psk);
+                answer = yip_obf::obfuscate(&key, yip_obf::RDV_TYPE, &answer, 0).expect("obf");
+                let other = rdv_bytes(&Message::NotFound { node: [9; 16] });
+                data = yip_obf::obfuscate(&key, yip_obf::RDV_TYPE, &other, 0).expect("obf");
+            }
+            assert!(
+                pm.is_shard0_control_datagram(at, &answer),
+                "obf {}",
+                psk.is_some()
+            );
+            assert!(
+                !pm.is_shard0_control_datagram(at, &data),
+                "obf {}",
+                psk.is_some()
+            );
+        }
     }
 
     /// The relay names a peer's endpoint as its other address: no probe
@@ -1261,7 +1603,7 @@ mod tests {
     /// receives the peer's Init from another address on the same IP (the
     /// new mapping a symmetric NAT made toward it): it sends its own Init
     /// there instead, and the two converge on one session. A replay of
-    /// that Init, one from another IP, or a late relay hint do not move
+    /// that Init, one from another IP, or a late lookup answer do not move
     /// the punch again.
     #[test]
     fn an_init_from_a_new_mapping_retargets_the_punch() {
@@ -1274,23 +1616,18 @@ mod tests {
         let l_new: SocketAddr = "198.51.100.50:30001".parse().unwrap();
         let s_addr: SocketAddr = "198.51.100.60:51820".parse().unwrap();
 
-        let hint = |node: &[u8; 32], reflexive| {
-            rdv_bytes(&Message::PunchHint {
+        // Each looks the other up and starts toward it.
+        let answer = |node: &[u8; 32], reflexive| {
+            rdv_bytes(&Message::PeerInfo {
                 node: node_id(node),
                 reflexive,
+                record: None,
             })
         };
-        let s_out = udp_of(&pm_s.on_udp(mock_server(), &hint(&large.public, l_seen), 0));
-        assert!(s_out
-            .iter()
-            .any(|d| d.dst == l_seen && d.bytes[0] == PacketType::HandshakeInit as u8));
-        let l_out = udp_of(&pm_l.on_udp(mock_server(), &hint(&small.public, s_addr), 0));
-        let l_init = l_out
-            .iter()
-            .find(|d| d.bytes[0] == PacketType::HandshakeInit as u8)
-            .expect("the larger key punches too")
-            .bytes
-            .clone();
+        let _ = pm_s.on_udp(mock_server(), &answer(&large.public, l_seen), 0);
+        assert!(tick_init_to(&mut pm_s, 0, l_seen).is_some());
+        let _ = pm_l.on_udp(mock_server(), &answer(&small.public, s_addr), 0);
+        let l_init = tick_init_to(&mut pm_l, 0, s_addr).expect("the larger key punches too");
 
         // Too soon: S's own Init may still be answered where it went.
         assert!(udp_of(&pm_s.on_udp(l_new, &l_init, 10)).is_empty());
@@ -1307,8 +1644,9 @@ mod tests {
             .bytes
             .clone();
 
-        // A late relay hint does not move it back, nor does the next tick.
-        let _ = pm_s.on_udp(mock_server(), &hint(&large.public, l_seen), 1_005);
+        // A late lookup answer does not move it back, nor does the next
+        // tick.
+        let _ = pm_s.on_udp(mock_server(), &answer(&large.public, l_seen), 1_005);
         assert_eq!(pm_s.peers[0].path.candidate(), Some(l_new));
         let ticked = pm_s.tick(1_006).map(<[_]>::to_vec).unwrap_or_default();
         assert!(!ticked
@@ -1325,5 +1663,149 @@ mod tests {
         let tag_s = established_tag(&pm_s, 0).expect("S established");
         let tag_l = established_tag(&pm_l, 0).expect("L established");
         assert_eq!(tag_s, tag_l);
+    }
+
+    /// The smaller key punches toward the endpoint the larger one signed
+    /// (`l_signed`), and the larger one's Init arrives from a new port on
+    /// that endpoint's IP address, not the one the relay sees it at. Returns
+    /// whether the punch moved there.
+    fn mesh_retarget(peer_ca: &ed25519_dalek::SigningKey) -> bool {
+        let ca = test_ca();
+        let (mut pm_s, mut pm_l, small, large) = mesh_pair(&ca, peer_ca);
+        let l_seen: SocketAddr = "198.51.100.50:30000".parse().unwrap();
+        let l_signed: SocketAddr = "198.51.100.70:51820".parse().unwrap();
+        let l_new: SocketAddr = "198.51.100.70:30001".parse().unwrap();
+        let s_addr: SocketAddr = "198.51.100.60:51820".parse().unwrap();
+        let _ = pm_s.on_udp(
+            mock_server(),
+            &peer_info(&ca, &large, l_seen, vec![l_signed]),
+            0,
+        );
+        assert!(tick_init_to(&mut pm_s, 0, l_signed).is_some());
+        let _ = pm_l.on_udp(
+            mock_server(),
+            &rdv_bytes(&Message::PeerInfo {
+                node: node_id(&small.public),
+                reflexive: s_addr,
+                record: None,
+            }),
+            0,
+        );
+        let l_init = tick_init_to(&mut pm_l, 0, s_addr).expect("the larger key punches too");
+        udp_of(&pm_s.on_udp(l_new, &l_init, 1_000))
+            .iter()
+            .any(|d| is_init_to(d, l_new))
+    }
+
+    /// An Init from the IP address of an endpoint the peer signed moves the
+    /// punch, though the relay sees the peer elsewhere.
+    #[test]
+    fn an_init_from_a_signed_address_retargets_the_punch() {
+        assert!(mesh_retarget(&test_ca()));
+    }
+
+    /// The same Init with a certificate our roots do not sign does not.
+    #[test]
+    fn an_init_with_a_bad_certificate_does_not_retarget_the_punch() {
+        let rogue = ed25519_dalek::SigningKey::from_bytes(&[77; 32]);
+        assert!(!mesh_retarget(&rogue));
+    }
+
+    /// A looked-up node is sent the looker's observations every 500 ms for
+    /// 10 s (a relay or member doing it on purpose), and its lookups are
+    /// answered. Its own Init still goes out once the first hold is over,
+    /// through `step` (traffic or the tick). Returns when it went.
+    fn first_own_init(step: &dyn Fn(&mut PeerManager, u64) -> Vec<EgressDatagram>) -> u64 {
+        let ca = test_ca();
+        let local = generate_keypair();
+        let peer_kp = generate_keypair();
+        let membership = membership_trusting_ca_via_roots(&ca, local.public);
+        let (mut pm, _) = pm_with_mock_rdv_and_membership(&local, &[peer(&peer_kp)], membership);
+        let seen: SocketAddr = "198.51.100.40:41000".parse().unwrap();
+        let mut seq = 1;
+        for now in (0..10_000).step_by(50) {
+            if now % 500 == 0 {
+                seq += 1;
+                let o = peer_obs_msg(&ca, &peer_kp, &[], seq);
+                let _ = pm.on_udp(mock_server(), &obs_bytes(seen, o), now);
+            }
+            if now % 1_000 == 50 {
+                let _ = pm.on_udp(
+                    mock_server(),
+                    &peer_info(&ca, &peer_kp, seen, vec![seen]),
+                    now,
+                );
+            }
+            if step(&mut pm, now).iter().any(|d| is_init_to(d, seen)) {
+                return now;
+            }
+        }
+        panic!("no Init of its own in 10 s");
+    }
+
+    #[test]
+    fn repeated_observations_hold_our_handshake_once_with_traffic_waiting() {
+        let at = first_own_init(&|pm, now| {
+            let dst = pm.peers[0].addr;
+            pm.on_tun(&ipv6_pkt_to(dst), now).to_vec()
+        });
+        assert!(
+            (ANSWER_WAIT_MS..=ANSWER_WAIT_MS + 100).contains(&at),
+            "{at}"
+        );
+    }
+
+    #[test]
+    fn repeated_observations_hold_our_handshake_once_through_the_tick() {
+        let at = first_own_init(&|pm, now| pm.tick(now).map(<[_]>::to_vec).unwrap_or_default());
+        assert!(
+            (ANSWER_WAIT_MS..=ANSWER_WAIT_MS + 100).contains(&at),
+            "{at}"
+        );
+    }
+
+    /// Within `HOLD_GAP_MS` of a hold, observations that arrive when the
+    /// node is idle again with no candidate start no new one.
+    #[test]
+    fn a_hold_is_not_renewed_within_the_gap() {
+        let ca = test_ca();
+        let local = generate_keypair();
+        let peer_kp = generate_keypair();
+        let membership = membership_trusting_ca_via_roots(&ca, local.public);
+        let (mut pm, _) = pm_with_mock_rdv_and_membership(&local, &[peer(&peer_kp)], membership);
+        let seen: SocketAddr = "198.51.100.40:41000".parse().unwrap();
+        let o = peer_obs_msg(&ca, &peer_kp, &[], 2);
+        let _ = pm.on_udp(mock_server(), &obs_bytes(seen, o), 0);
+        assert!(pm.nat_answer_wait(0, 1));
+        assert!(!pm.nat_answer_wait(0, ANSWER_WAIT_MS));
+        pm.peers[0].path.reset(2_000);
+        let o = peer_obs_msg(&ca, &peer_kp, &[], 3);
+        let out = udp_of(&pm.on_udp(mock_server(), &obs_bytes(seen, o), 2_000));
+        assert!(!pm.nat_answer_wait(0, 2_001), "renewed");
+        assert!(!out.iter().any(|d| d.dst == seen), "{out:?}");
+        // After the gap, a new lookup holds again.
+        let later = HOLD_GAP_MS + 1;
+        pm.peers[0].path.reset(later);
+        let o = peer_obs_msg(&ca, &peer_kp, &[], 4);
+        let _ = pm.on_udp(mock_server(), &obs_bytes(seen, o), later);
+        assert!(pm.nat_answer_wait(0, later + 1));
+    }
+
+    /// A hold never delays a rekey: the rekey Init goes out at the same
+    /// tick with and without one.
+    #[test]
+    fn a_hold_does_not_delay_a_rekey() {
+        let first_rekey = |hold: bool| {
+            let (mut pm, _, _) = pm_with_established_peer([1u8; 32], [2u8; 32], 100);
+            if hold {
+                pm.nat_hold_for_test(0, 0);
+            }
+            (0..2_000)
+                .step_by(10)
+                .find(|now| has_handshake_init(pm.tick(*now)))
+        };
+        let with = first_rekey(true);
+        assert!(with.is_some(), "no rekey at all");
+        assert_eq!(with, first_rekey(false));
     }
 }

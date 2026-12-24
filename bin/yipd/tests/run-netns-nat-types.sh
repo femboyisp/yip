@@ -60,7 +60,25 @@
 #   5. A symmetric_random, B port_restricted: A classified symmetric and not
 #      predictable; the ping goes through the relay; `yipctl peers` says
 #      "relay".
-#   6. A and B both symmetric_seq: they go to the relay at once.
+#   6. A and B both symmetric_seq, traffic from A only: they go to the
+#      relay at once.
+#   7. A port_restricted, B symmetric_seq_after, A started 2 s before B and
+#      traffic from B only: B looks A up, so A (the smaller key) is the node
+#      looked up. It opens its NAT toward B and answers B's handshake (or
+#      moves its punch to it), and the tunnel is direct.
+#   8. A and B on one LAN behind one port-restricted NAT (no hairpin), each
+#      advertising its LAN address, A started first, traffic from B only:
+#      B's handshake reaches A from its LAN address, not
+#      the public one the relay sees; A, looked up with the smaller key,
+#      answers it and the tunnel is direct.
+#   9. The cost of the wait: A and B port_restricted, A started first with
+#      its own traffic, everything B sends A directly dropped. A is looked
+#      up, waits for B's handshake, which never arrives, and then starts its
+#      own; the time between the two is printed (the wait is 1.5 s) and the
+#      ping goes through the relay.
+#
+# In runs 2 and 3 the direct path comes from A moving its punch to B's
+# handshake or, when B looked A up while A was idle, from A answering it.
 set -euo pipefail
 
 YIPD="${1:?Usage: $0 <yipd-binary> <yip-rendezvous-binary> [<yip-ca-binary>]}"
@@ -100,10 +118,20 @@ teardown() {
         [ -n "$p" ] && kill -9 "$p" 2>/dev/null || true
     done
     PID_RDV=""; PID_A=""; PID_B=""
+    LAN=0; DROP_B_AT_RA=0; TS_A=0; BEFORE_B=""; EXTRA_B=""
+    # Delete the veths here: a deleted namespace is freed asynchronously,
+    # and the next run would find its links still there.
+    for l in vNtTh vNtRAh vNtRBh; do
+        ip link del "$l" 2>/dev/null || true
+    done
     for ns in "$NS_A" "$NS_B" "$NS_RA" "$NS_RB" "$NS_T"; do
         ip netns del "$ns" 2>/dev/null || true
     done
     ip link del "$BR" 2>/dev/null || true
+    for _ in $(seq 1 50); do
+        ip link show "$BR" >/dev/null 2>&1 || ip link show vNtTh >/dev/null 2>&1 || break
+        sleep 0.1
+    done
 }
 cleanup() {
     teardown
@@ -198,7 +226,7 @@ nat_router() {
     ip netns exec "$r" nft -f - <<EOF
 table ip yipnat {
     set contacted { type ipv4_addr; flags dynamic,timeout; timeout 2m; }
-    chain mark {
+    chain track {
         type filter hook prerouting priority -150; policy accept;
         $mark
     }
@@ -218,9 +246,51 @@ table ip yipnat {
 EOF
 }
 
-# `<A profile> <B profile> <extra config line for A>`
+# A and B on one LAN (192.168.10.0/24) behind RA, a port-restricted NAT.
+lan_router() {
+    local r="$NS_RA" h rest hin port
+    ip netns exec "$r" ip link add lanbr type bridge
+    ip netns exec "$r" ip addr add "$IP_RA_IN/24" dev lanbr
+    ip netns exec "$r" ip link set lanbr up
+    for pair in "$NS_A:$IP_A:lanA" "$NS_B:$IP_B_LAN:lanB"; do
+        h="${pair%%:*}"
+        rest="${pair#*:}"
+        hin="${rest%%:*}"
+        port="${rest#*:}"
+        ip link add "$port" type veth peer name hlan
+        ip link set "$port" netns "$r"
+        ip link set hlan netns "$h"
+        ip netns exec "$r" ip link set "$port" master lanbr
+        ip netns exec "$r" ip link set "$port" up
+        ip netns exec "$h" ip addr add "$hin/24" dev hlan
+        ip netns exec "$h" ip link set hlan up
+        ip netns exec "$h" ip route add default via "$IP_RA_IN"
+    done
+    ip netns exec "$r" sysctl -q -w net.ipv4.ip_forward=1
+    ip netns exec "$r" nft -f - <<NFT
+table ip yipnat {
+    chain post {
+        type nat hook postrouting priority srcnat; policy accept;
+        oifname "wan" masquerade
+    }
+    chain input {
+        type filter hook input priority 0; policy accept;
+        iifname "wan" ct state new drop
+    }
+}
+NFT
+}
+
+# Knobs for one run, reset by `teardown`: LAN=1 puts A and B behind RA on
+# one LAN; DROP_B_AT_RA=1 drops everything from B's public address at RA;
+# TS_A=1 timestamps A's log lines; BEFORE_B names a function run once A is
+# up, before B starts (with a delay); EXTRA_B is an extra config line for B.
+LAN=0; DROP_B_AT_RA=0; TS_A=0; BEFORE_B=""; EXTRA_B=""
+IP_B_LAN="192.168.10.3"
+
+# `<A profile> <B profile> <extra config line for A> [<seconds before B starts>]`
 setup_run() {
-    local pa="$1" pb="$2" extra_a="$3"
+    local pa="$1" pb="$2" extra_a="$3" delay_b="${4:-0}"
     TMPDIR_TEST="$(mktemp -d "$KEEP_DIR/run.XXXXXX")"
     for ns in "$NS_T" "$NS_RA" "$NS_RB" "$NS_A" "$NS_B"; do
         ip netns add "$ns"
@@ -230,9 +300,19 @@ setup_run() {
     ip link set "$BR" up
     internet_leg "$NS_T" vNtTh vNtTn "$IP_T1" "$IP_T2"
     internet_leg "$NS_RA" vNtRAh wan "$IP_RA"
-    internet_leg "$NS_RB" vNtRBh wan "$IP_RB"
-    nat_router "$NS_RA" "$NS_A" "$IP_RA_IN" "$IP_A" "$IP_RA" "$pa" "$IP_RB"
-    nat_router "$NS_RB" "$NS_B" "$IP_RB_IN" "$IP_B" "$IP_RB" "$pb" "$IP_RA"
+    if [ "$LAN" = 1 ]; then
+        lan_router
+    else
+        internet_leg "$NS_RB" vNtRBh wan "$IP_RB"
+        nat_router "$NS_RA" "$NS_A" "$IP_RA_IN" "$IP_A" "$IP_RA" "$pa" "$IP_RB"
+        nat_router "$NS_RB" "$NS_B" "$IP_RB_IN" "$IP_B" "$IP_RB" "$pb" "$IP_RA"
+    fi
+    if [ "$DROP_B_AT_RA" = 1 ]; then
+        ip netns exec "$NS_RA" nft add table ip yipdrop
+        ip netns exec "$NS_RA" nft add chain ip yipdrop pre \
+            '{ type filter hook prerouting priority -300; policy accept; }'
+        ip netns exec "$NS_RA" nft add rule ip yipdrop pre iifname wan ip saddr "$IP_RB" drop
+    fi
 
     write_cfg() {
         local n="$1" priv="$2" pub="$3" node_cfg="$4" peer_pub="$5" peer_pq="$6" extra="$7"
@@ -252,39 +332,58 @@ pq_public_key=${peer_pq}
 EOF
     }
     write_cfg A "$PRIV_A" "$PUB_A" "$NODE_CFG_A" "$PUB_B" "$PQ_B" "$extra_a"
-    write_cfg B "$PRIV_B" "$PUB_B" "$NODE_CFG_B" "$PUB_A" "$PQ_A" ""
+    write_cfg B "$PRIV_B" "$PUB_B" "$NODE_CFG_B" "$PUB_A" "$PQ_A" "$EXTRA_B"
 
     ip netns exec "$NS_T" "$RDV" "0.0.0.0:${RDV_PORT}" "${RDV_SIGNED_ARGS[@]}" \
         --nat-alt-port "$RDV_ALT_PORT" --nat-alt-ip "$IP_T2" \
         >"$TMPDIR_TEST/rdv.log" 2>&1 &
     PID_RDV=$!
     sleep 0.3
-    ip netns exec "$NS_A" "$YIPD" "$TMPDIR_TEST/yipA.conf" >"$TMPDIR_TEST/yipA.log" 2>&1 &
-    PID_A=$!
-    ip netns exec "$NS_B" "$YIPD" "$TMPDIR_TEST/yipB.conf" >"$TMPDIR_TEST/yipB.log" 2>&1 &
-    PID_B=$!
+    launch_node A "$NS_A"
+    if [ "$delay_b" != 0 ]; then
+        tun_up "$NS_A" "$ADDR_A"
+        if [ -n "$BEFORE_B" ]; then "$BEFORE_B"; fi
+        sleep "$delay_b"
+        launch_node B "$NS_B"
+    else
+        launch_node B "$NS_B"
+        tun_up "$NS_A" "$ADDR_A"
+    fi
+    tun_up "$NS_B" "$ADDR_B"
+}
 
-    local up=0
+# `<A|B> <ns>`: start a node's yipd (A's log lines timestamped with TS_A=1).
+launch_node() {
+    local n="$1" ns="$2" log="$TMPDIR_TEST/yip$1.log"
+    if [ "$n" = A ] && [ "$TS_A" = 1 ]; then
+        mkfifo "$TMPDIR_TEST/yipA.fifo"
+        (while IFS= read -r l; do printf '%s %s\n' "$(date +%s.%N)" "$l"; done \
+            <"$TMPDIR_TEST/yipA.fifo" >"$log") &
+        log="$TMPDIR_TEST/yipA.fifo"
+    fi
+    ip netns exec "$ns" "$YIPD" "$TMPDIR_TEST/yip$n.conf" >"$log" 2>&1 &
+    if [ "$n" = A ]; then PID_A=$!; else PID_B=$!; fi
+}
+
+# `<ns> <addr>`: wait for a node's TUN device and give it its address.
+tun_up() {
+    local ns="$1" addr="$2" up=no
     for _ in $(seq 1 80); do
-        up=0
-        for ns in "$NS_A" "$NS_B"; do
-            ip netns exec "$ns" ip link show "$TUN_DEV" >/dev/null 2>&1 && up=$((up + 1))
-        done
-        [ "$up" -eq 2 ] && break
+        if ip netns exec "$ns" ip link show "$TUN_DEV" >/dev/null 2>&1; then
+            up=yes
+            break
+        fi
         alive
         sleep 0.25
     done
-    if [ "$up" -ne 2 ]; then
-        echo "[FAIL] TUN devices did not come up"
+    if [ "$up" != yes ]; then
+        echo "[FAIL] TUN device did not come up in $ns"
         dump_logs
         exit 1
     fi
-    for pair in "$NS_A:$ADDR_A" "$NS_B:$ADDR_B"; do
-        local ns="${pair%%:*}" addr="${pair#*:}"
-        ip netns exec "$ns" ip -6 addr add "${addr}/128" dev "$TUN_DEV" 2>/dev/null || true
-        ip netns exec "$ns" ip link set "$TUN_DEV" up
-        ip netns exec "$ns" ip -6 route add fd00::/8 dev "$TUN_DEV" 2>/dev/null || true
-    done
+    ip netns exec "$ns" ip -6 addr add "${addr}/128" dev "$TUN_DEV" 2>/dev/null || true
+    ip netns exec "$ns" ip link set "$TUN_DEV" up
+    ip netns exec "$ns" ip -6 route add fd00::/8 dev "$TUN_DEV" 2>/dev/null || true
 }
 
 dump_logs() {
@@ -296,6 +395,7 @@ dump_logs() {
 
 alive() {
     for p in "$PID_RDV" "$PID_A" "$PID_B"; do
+        [ -z "$p" ] && continue
         if ! kill -0 "$p" 2>/dev/null; then
             echo "[error] a daemon died"
             dump_logs
@@ -355,6 +455,11 @@ ping_from_a() {
     ip netns exec "$NS_A" ping -6 -c 30 -i 0.5 -W 1 "$ADDR_B" >"$TMPDIR_TEST/pingAB.log" 2>&1
 }
 
+# Ping A from B only; 0 when it gets replies.
+ping_from_b() {
+    ip netns exec "$NS_B" ping -6 -c 30 -i 0.5 -W 1 "$ADDR_A" >"$TMPDIR_TEST/pingBA.log" 2>&1
+}
+
 # `<log> <text>`: whether a node's log has a line.
 logged() {
     grep -qF "$2" "$TMPDIR_TEST/$1.log"
@@ -401,12 +506,14 @@ for profile in symmetric_seq symmetric_seq_after; do
         fwd="$(relay_forwarded)"
         moved=no
         logged yipA "punching there" && moved=yes
-        echo "[check] path A: $path_a, path B: $path_b, relay-forwarded=${fwd:-0}, A moved its punch: $moved"
+        looked=no
+        logged yipA "a member looked this node up" && looked=yes
+        echo "[check] path A: $path_a, path B: $path_b, relay-forwarded=${fwd:-0}, A moved its punch: $moved, A was looked up: $looked"
         if [ "${fwd:-0}" -eq 0 ] && [ "$path_a" != relay ] && [ "$path_b" != relay ] \
-            && [ "$moved" = yes ]; then
+            && { [ "$moved" = yes ] || [ "$looked" = yes ]; }; then
             direct=$((direct + 1))
         else
-            echo "[info] run $profile.$i was not direct through a moved punch"
+            echo "[info] run $profile.$i was not direct (through a moved punch or an answer)"
             dump_logs
         fi
         teardown
@@ -473,11 +580,11 @@ echo "[PASS] an unpredictable symmetric NAT uses the relay, shown as \"relay\""
 teardown
 
 # ── run 6: two symmetric NATs go to the relay at once ───────────────────────
-echo "[run 6] A symmetric_seq, B symmetric_seq"
+echo "[run 6] A symmetric_seq, B symmetric_seq, ping from A only"
 setup_run symmetric_seq symmetric_seq ""
 expect_nat "$NS_A" A symmetric true
 expect_nat "$NS_B" B symmetric true
-ping_both || { echo "[FAIL] ping through the relay"; dump_logs; exit 1; }
+ping_from_a || { echo "[FAIL] ping through the relay"; dump_logs; exit 1; }
 path_a="$(peer_path "$NS_A" A)"
 echo "[check] path A: $path_a"
 if [ "$path_a" != relay ]; then
@@ -491,5 +598,81 @@ if ! logged yipA "using the relay at once" && ! logged yipB "using the relay at 
     exit 1
 fi
 echo "[PASS] two symmetric NATs use the relay at once"
+teardown
+
+# ── run 7: the node looked up has the smaller key ───────────────────────────
+echo "[run 7] A port_restricted (started first), B symmetric_seq_after, ping from B only"
+setup_run port_restricted symmetric_seq_after "" 2
+expect_nat "$NS_A" A port_restricted
+expect_nat "$NS_B" B symmetric true
+ping_from_b || { echo "[FAIL] ping from B"; dump_logs; exit 1; }
+path_b="$(peer_path "$NS_B" B)"
+fwd="$(relay_forwarded)"
+looked=no
+logged yipA "a member looked this node up" && looked=yes
+echo "[check] path B: $path_b, relay-forwarded=${fwd:-0}, A was looked up: $looked"
+if [ "$looked" != yes ]; then
+    echo "[FAIL] A was never the node looked up"
+    dump_logs
+    exit 1
+fi
+if [ "${fwd:-0}" -ne 0 ] || [ "$path_b" = relay ]; then
+    echo "[FAIL] the node looked up, with the smaller key, did not get a direct path"
+    dump_logs
+    exit 1
+fi
+echo "[PASS] the node looked up answers and the tunnel is direct"
+teardown
+
+# ── run 8: one LAN behind one NAT ───────────────────────────────────────────
+echo "[run 8] A and B on one LAN behind a port-restricted NAT, A started first, ping from B only"
+# Both publish their LAN address (the router does not hairpin): B dials A's,
+# and its handshake comes from B's LAN address, not the public one the relay
+# sees.
+LAN=1; EXTRA_B="advertise=$IP_B_LAN:$PORT"
+setup_run port_restricted port_restricted "advertise=$IP_A:$PORT" 2
+ping_from_b || { echo "[FAIL] ping from B"; dump_logs; exit 1; }
+path_b="$(peer_path "$NS_B" B)"
+fwd="$(relay_forwarded)"
+looked=no
+logged yipA "a member looked this node up" && looked=yes
+echo "[check] path B: $path_b, relay-forwarded=${fwd:-0}, A was looked up: $looked"
+if [ "${fwd:-0}" -ne 0 ] || [ "$path_b" = relay ]; then
+    echo "[FAIL] two nodes on one LAN did not get a direct path"
+    dump_logs
+    exit 1
+fi
+echo "[PASS] on one LAN the node looked up answers and the tunnel is direct"
+teardown
+
+# ── run 9: the cost of the wait ─────────────────────────────────────────────
+ping_a_bg() {
+    ip netns exec "$NS_A" ping -6 -c 60 -i 0.5 -W 1 "$ADDR_B" >"$TMPDIR_TEST/pingAB.log" 2>&1 &
+    PING_A_PID=$!
+}
+echo "[run 9] A and B port_restricted, A started first with traffic, B's packets to A dropped"
+DROP_B_AT_RA=1; TS_A=1; BEFORE_B=ping_a_bg; PING_A_PID=""
+setup_run port_restricted port_restricted "" 2
+set +e; wait "$PING_A_PID"; ping_ok=$?; set -e
+t_looked="$(grep -F "a member looked this node up" "$TMPDIR_TEST/yipA.log" | head -1 | cut -d' ' -f1)"
+t_own="$(grep -F "starting ours" "$TMPDIR_TEST/yipA.log" | head -1 | cut -d' ' -f1)"
+if [ -z "$t_looked" ] || [ -z "$t_own" ]; then
+    echo "[FAIL] A was not looked up, or never started its own handshake after waiting"
+    dump_logs
+    exit 1
+fi
+wait_s="$(awk -v a="$t_looked" -v b="$t_own" 'BEGIN { printf "%.2f", b - a }')"
+echo "[result] looked up, own traffic, peer's handshake blocked: own handshake ${wait_s} s after the lookup (wait 1.5 s)"
+if ! awk -v w="$wait_s" 'BEGIN { exit !(w >= 1.4 && w <= 2.5) }'; then
+    echo "[FAIL] the wait was not about 1.5 s"
+    dump_logs
+    exit 1
+fi
+if [ "$ping_ok" -ne 0 ]; then
+    echo "[FAIL] ping from A through the relay"
+    dump_logs
+    exit 1
+fi
+echo "[PASS] the wait costs about 1.5 s when the peer's handshake never arrives"
 teardown
 echo "[PASS] all NAT runs"

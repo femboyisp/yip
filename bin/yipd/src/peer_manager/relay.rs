@@ -283,10 +283,10 @@ impl PeerManager {
                                             self.peers[idx].path.on_peer_candidate(*ep, now_ms);
                                         }
                                     }
-                                    self.nat_on_peer_record(idx, addr, r, now_ms);
+                                    self.nat_on_peer_record(idx, src, addr, r, now_ms);
                                 }
                                 _ => {
-                                    self.nat_note_seen(idx, addr, now_ms);
+                                    self.nat_note_seen(idx, src, addr, now_ms);
                                     self.peers[idx].path.on_peer_candidate(addr, now_ms);
                                 }
                             }
@@ -321,7 +321,7 @@ impl PeerManager {
                         && *track.answered_by.get_or_insert(slot) == slot
                         && !self.nat_retarget_active(idx)
                     {
-                        self.nat_note_seen(idx, addr, now_ms);
+                        self.nat_note_seen(idx, src, addr, now_ms);
                         self.peers[idx].path.on_peer_candidate(addr, now_ms);
                         // Open our own binding toward `addr` immediately so the
                         // two NATs punch simultaneously — but only if we are not
