@@ -318,6 +318,11 @@ mod tests {
         let mut jar = CookieJar::new();
         let c = jar.issue(5_000, src(), &eph);
         assert_eq!(jar.verify(4_999, src(), &eph, &c), None);
+        assert_eq!(
+            jar.verify(5_000, src(), &eph, &c),
+            Some(5_000),
+            "valid from the millisecond it was issued"
+        );
     }
 
     #[test]

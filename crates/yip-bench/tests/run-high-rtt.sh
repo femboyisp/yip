@@ -380,14 +380,17 @@ for rtt in $RTTS; do
                 echo "| $SETUP | $rtt | $loss | $cc | $run | $goodput | $retr | $ratio | $srtt | $stalled | ${NETEM_CELL_LOSS}, ${ack_loss} | ${NETEM_CELL_SKB} | ${NETEM_CELL_QUEUE_DROPS} |"
                 jq -nc --arg setup "$SETUP" --argjson gating "$([ "$SETUP" = veth ] && echo true || echo false)" \
                     --argjson rtt "$rtt" --argjson loss "$loss" --arg cc "$cc" --argjson run "$run" \
-                    --argjson g "$goodput" --argjson r "$retr" --argjson w "$ratio" \
+                    --argjson g "$goodput" --argjson r "$retr" --argjson w "$ratio" --argjson ws "$sent_ratio" \
                     --argjson s "$srtt" --argjson st "$stalled" \
                     --argjson ml "$(jnum "$NETEM_CELL_LOSS")" --argjson al "$(jnum "$ack_loss")" --argjson skb "$(jnum "$NETEM_CELL_SKB")" \
                     --argjson qd "$(jnum "$NETEM_CELL_QUEUE_DROPS")" --argjson qb "$queue_bytes" --argjson qms "$QUEUE_MS" --argjson bdp "$bdp_bytes" \
-                    '{setup:$setup,gating:$gating,rtt_ms:$rtt,loss_pct:$loss,cc:$cc,run:$run,goodput_mbit:$g,retransmits:$r,wire_per_goodput:$w,srtt_ms:$s,stalled_s:$st,
+                    '{setup:$setup,gating:$gating,rtt_ms:$rtt,loss_pct:$loss,cc:$cc,run:$run,goodput_mbit:$g,retransmits:$r,wire_per_goodput:$w,wire_per_sent:$ws,srtt_ms:$s,stalled_s:$st,
                       loss_measured_pct:$ml,ack_loss_measured_pct:$al,skb_mean_bytes:$skb,queue_bytes:$qb,queue_ms:$qms,bdp_bytes:$bdp,queue_drops:$qd,
                       netem_valid:(if $setup == "wire" then true else null end)}' \
                     >>"$RECORDS"
+                # The clean-path gate compares this ratio (wire bytes per byte
+                # iperf3 sent) with MAX_CLEAN_WIRE_RATIO; print it either way.
+                echo "[ratio] $SETUP $cell: $sent_ratio wire bytes per byte sent (gate: max $MAX_CLEAN_WIRE_RATIO on a clean path, checked with ASSERT=true)"
                 if below "$best" "$goodput"; then
                     best="$goodput"
                 fi
@@ -416,14 +419,18 @@ done
 echo ""
 echo "Setups: veth (netem on each end's veth, as before) gates; wire (netem between the ends, every packet single) is measured,"
 echo "not gating yet: more bytes on the wire when the queue overflows; cause not yet separated. Queue: ${RATE_MBIT} Mbit/s for ${WIRE_QUEUE_MS:-2*(rtt+50) - rtt/2} ms;"
-echo "bandwidth-delay product: ${RATE_MBIT} Mbit/s * rtt. Wire checks that would have failed: $NOT_GATING."
+if [ "$ASSERT" = true ]; then
+    echo "bandwidth-delay product: ${RATE_MBIT} Mbit/s * rtt. Wire checks that would have failed: $NOT_GATING."
+else
+    echo "bandwidth-delay product: ${RATE_MBIT} Mbit/s * rtt. Checks not run (ASSERT=false): no limit was checked."
+fi
 netem_void_summary
 if [ -n "$OUTPUT_JSON" ]; then
     jq -s --argjson rate "$RATE_MBIT" --argjson secs "$DURATION" --arg shards "$SHARDS" \
-        --argjson ng "$NOT_GATING" --argjson voided "$NETEM_CELLS_INVALID" --argjson checked "$NETEM_CELLS_CHECKED" \
+        --argjson ng "$([ "$ASSERT" = true ] && echo "$NOT_GATING" || echo null)" --argjson asserted "$([ "$ASSERT" = true ] && echo true || echo false)" --argjson voided "$NETEM_CELLS_INVALID" --argjson checked "$NETEM_CELLS_CHECKED" \
         '{benchmark:"high-rtt",rate_mbit:$rate,duration_s:$secs,shards:$shards,gating_setup:"veth",
           wire_note:"not gating yet: more bytes on the wire when the queue overflows; cause not yet separated",
-          wire_checks_not_gating:$ng,netem_cells_checked:$checked,netem_cells_invalid:$voided,results:.}' \
+          asserted:$asserted,wire_checks_not_gating:$ng,netem_cells_checked:$checked,netem_cells_invalid:$voided,results:.}' \
         "$RECORDS" >"$OUTPUT_JSON"
 fi
 

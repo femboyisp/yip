@@ -59,18 +59,18 @@
 #   reorder %: reorder 12.5, baseline/corrupt/rate-50mbit 0; not stated where
 #              jitter reorders (85-97% of packets at 4000 packets/s, far more
 #              than any `reorder` argument) nor for duplicate (a duplicate
-#              may overtake now and then: 0.04% measured on loopback, 0 on a
-#              wire), so only measured there
+#              may overtake now and then; 0 measured on a wire), so only
+#              measured there
 #
 # Notes on what netem does with these:
 #   * every profile with jitter reorders most packets, without a rate too:
 #     each one gets its own delay, so later packets overtake earlier ones.
 #     Measured at 4000 packets/s: jitter-normal 85%, jitter-pareto 95%, lte
-#     95%, starlink 92%, wifi-lossy 85%, metro-congested 97% of packets
+#     95%, starlink 91%, wifi-lossy 85%, metro-congested 97% of packets
 #     arrived before one with a lower sequence number. So lte, starlink and
 #     wifi-lossy are not in-order links, and metro-congested's `reorder 2%` is
-#     lost in its jitter. duplicate reordered 0.04% on loopback (a duplicate
-#     sometimes overtakes) and 0 on a wire. How much jitter reorders depends on the packet rate.
+#     lost in its jitter. duplicate reordered 0 on a wire. How much jitter
+#     reorders depends on the packet rate.
 #   * `reorder 25% gap 5` (tc-netem(8)): the first gap-1 = 4 packets of
 #     each cycle are delayed by 10 ms; after that each packet is sent
 #     immediately with probability 25%, else delayed, and an early packet
@@ -80,9 +80,10 @@
 #     make_pair sets net.ipv4.tcp_reordering=20 in each netns.
 #   * No profile uses netem's correlation argument (`loss 1% 25%`, `reorder
 #     25% 50%`): the kernel averages each random draw with the previous one,
-#     so the stated rate is not kept. Measured on Linux 6.18: `loss 1% 25%`
-#     dropped 0 of 300,000 packets, `loss 3% 25%` 0.033%, `reorder 25% 50%
-#     gap 5` reordered 5.2% instead of 12.5%, `reorder 2% 25%` 0.01%. Bursty
+#     so the stated rate is not kept. Measured on a wire on Linux 6.18
+#     (results/598-netem/netem-check-old-correlated-specs.md): `loss 1% 25%`
+#     dropped 0 of 299,929 packets, `loss 3% 25%` 0.034%, `reorder 25% 50%
+#     gap 5` reordered 5.73% instead of 12.5%, `reorder 2% 25%` 0.02%. Bursty
 #     loss is Gilbert-Elliott instead: `loss gemodel p r 100% 0%` loses every
 #     packet in the bad state, leaves it with probability r (mean burst 1/r)
 #     and loses p / (p + r) of packets on average; r = 75% is the mean burst

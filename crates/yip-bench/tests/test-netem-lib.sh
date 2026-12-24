@@ -43,7 +43,9 @@ for f in run-compare.sh run-iperf-compare.sh run-scp-compare.sh; do
     grep -q '^TMPDIR_TEST="$(private_dir ' "$TESTS_DIR/$f" || fail "$f: TMPDIR_TEST is not a private_dir"
 done
 for f in "$TESTS_DIR"/*.sh "$TESTS_DIR"/../../../bin/yipd/tests/*.sh; do
-    case "$f" in */test-netem-lib.sh) continue ;; esac
+    # The parser test makes root-owned world-writable folders on purpose (in
+    # a private mktemp folder) to check that the oracle refuses them.
+    case "$f" in */test-netem-lib.sh|*/test-multi-dpi-oracle-parsers.sh) continue ;; esac
     ! grep -nE 'chmod +(-R +)?(0?7[0-7]7|1777|a\+rwX?|[ao]\+w)' "$f" || fail "$f makes something world-writable"
     ! grep -nE '="?/(tmp|dev/shm)/[A-Za-z0-9_${}.-]+"?$' "$f" | grep -v mktemp || fail "$f uses a fixed path in /tmp"
 done

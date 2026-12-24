@@ -262,8 +262,9 @@ The order of upgrades does not matter then.
 
 **If they could not**, upgrade in this order:
 
-1. **Upgrade every `yipd` node.** A 0.3.0 node still renews against the 0.2.x
-   CA, presenting its current certificate.
+1. **Upgrade every `yipd` node, and restart them all together:** a 0.3.0
+   node cannot connect to one still on 0.2.x. A 0.3.0 node still renews
+   against the 0.2.x CA, presenting its current certificate.
 2. **Upgrade the coordinator and every signer together**, all to 0.3.0, with
    the same `--admin-pubkey` and `--max-ttl`. A 0.2.x signer and a 0.3.0
    coordinator (or the reverse) do not mix.

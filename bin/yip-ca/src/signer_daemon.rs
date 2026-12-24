@@ -401,6 +401,20 @@ mod tests {
     }
 
     #[test]
+    fn a_vault_is_empty_until_filled_and_again_once_every_nonce_is_taken() {
+        let (_pk, key_packages) = dealer_generate(2, 3).unwrap();
+        let kp = key_packages.values().next().unwrap();
+        let mut vault = EphemeralNonceVault::with_lock(false, fake_lock).unwrap();
+        assert!(vault.is_empty());
+        let batch = vault.preprocess_batch(kp.signing_share(), 2).unwrap();
+        for (slot, _) in &batch {
+            assert!(!vault.is_empty());
+            assert!(vault.take_once(slot).is_some());
+        }
+        assert!(vault.is_empty());
+    }
+
+    #[test]
     fn taking_a_nonce_zeroes_the_memory_it_was_kept_in() {
         let (_pk, key_packages) = dealer_generate(2, 3).unwrap();
         let kp = key_packages.values().next().unwrap();

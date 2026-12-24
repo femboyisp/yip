@@ -138,7 +138,7 @@ probe_field() { grep -oP "(^| )$2=\\K[^ ]+" <<<"$1" || echo N/A; }
 # and the wire's ports have GRO off, so nothing joins them again: netem on a
 # port's egress shapes single frames, as a real link would. netem for traffic
 # leaving vethA goes on wb (netem_where), and the reverse on wa. The extra hop
-# adds no qdisc of its own; ping across a clean wire took 0.02 ms longer.
+# adds no qdisc of its own.
 # The wire namespace is "<nsA>w" (netem_wire_ns); deleting it deletes both
 # links. Exits non-zero if any offload stays on (read back with ethtool -k).
 declare -A NETEM_AT NETEM_INGRESS

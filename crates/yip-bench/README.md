@@ -340,8 +340,9 @@ spirit of [Comcast](https://github.com/tylertreat/comcast).
 netem does not sit on the endpoints' own veths. A UDP GSO skb (yipd sends
 batches of up to 32 datagrams) passes a qdisc whole and is only split after
 it, so netem there drops whole batches and counts each as one drop: with yipd,
-`loss 1%` on the sender's veth showed as 0.04% in netem's counters, offloads off
-or not, while about 1% of datagrams were lost, in bursts of a whole batch. Each pair is
+`loss 1%` on the sender's veth showed as 0.043% in netem's counters, offloads off,
+while 1.040% of the datagrams were lost, in bursts of a whole batch (one run, raw
+output in [`results/598-netem/`](results/598-netem/)). Each pair is
 therefore linked through a wire namespace (`netem_wire_link` in
 `tests/netem-lib.sh`): endpoint veth, bridge, endpoint veth, with offloads off
 at the ends and GRO off on the bridge's ports. netem and tbf sit on the
@@ -360,7 +361,7 @@ every summary.
 | `corrupt` | `delay 5ms corrupt 0.3%` | - | 0 | 0 |
 | `rate-50mbit` | `delay 5ms` | `rate 50mbit burst 32kbit latency 50ms` | 0 | 0 |
 | `lte` | `delay 30ms 10ms distribution normal loss 0.5%` | `rate 40mbit burst 64kbit latency 60ms` | 0.5% | 95% |
-| `starlink` | `delay 20ms 6ms distribution normal loss gemodel 0.7576% 75% 100% 0%` | `rate 100mbit burst 128kbit latency 50ms` | 1% | 92% |
+| `starlink` | `delay 20ms 6ms distribution normal loss gemodel 0.7576% 75% 100% 0%` | `rate 100mbit burst 128kbit latency 50ms` | 1% | 91% |
 | `wifi-lossy` | `delay 4ms 3ms distribution normal loss gemodel 2.3196% 75% 100% 0% duplicate 0.5% corrupt 0.1%` | `rate 20mbit burst 32kbit latency 40ms` | 3% | 85% |
 | `metro-congested` | `delay 15ms 8ms distribution pareto loss 0.5% reorder 2%` | `rate 10mbit burst 16kbit latency 150ms` | 0.5% | 97% |
 
@@ -369,7 +370,8 @@ and reordered columns are what netem did on a wire on Linux 6.18, with each
 profile's full spec and tbf (`tests/netem-check.sh --profiles`: qdisc counters
 over 300,000 packets; a sequenced probe of 20,000 packets at 4,000 packets/s,
 where a packet counts as reordered if it arrived before one with a lower
-sequence number). Every run measures loss and reorder again, per profile and
+sequence number). The raw output of that run, with commit, kernel and command,
+is in [`results/598-netem/`](results/598-netem/). Every run measures loss and reorder again, per profile and
 direction, and checks that no GSO batches reached netem (mean bytes per skb at
 most one frame, and netem saw no more packets than entered the wire), that
 nothing dropped on the path outside netem, that the offloads are still off and
@@ -377,7 +379,11 @@ that the cell had enough packets to tell its stated loss from none. A profile
 that fails any check is INVALID: its numbers are left out of every table and
 line, the table says why, and `STRICT=1` makes the run exit 1 (a driver that
 voids and reruns a round with `netem_round_void` passes if the rerun is clean;
-the voids are still counted and printed). Notes:
+the voids are still counted and printed). Only loss and a stated reorder rate
+are checked against the spec; what `duplicate`, `corrupt` and jitter do is not.
+The iperf, scp and compare sweeps (`run-iperf-compare.sh`, `run-scp-compare.sh`,
+`run-compare.sh`) do not use the wire yet (`NETEM_WIRE=0`): their netem still
+sees yipd's GSO batches whole. Notes:
 
 - **Every profile with jitter reorders most packets**, not only `reorder` and
   `metro-congested`: each packet gets its own delay, so later packets overtake
@@ -391,9 +397,10 @@ the voids are still counted and printed). Notes:
   implies `gap 1`, so `reorder 2%` sends 2% of all packets early.
 - No profile uses netem's correlation argument (`loss 1% 25%`, `reorder 25%
   50%`). The kernel averages each random draw with the previous one, so the
-  stated rate is not kept: measured, `loss 1% 25%` dropped 0.001% and
-  `loss 3% 25%` 0.03%, `reorder 25% 50% gap 5` reordered 5.2% and
-  `reorder 2% 25%` 0.01%. `starlink` and `wifi-lossy` use Gilbert-Elliott loss
+  stated rate is not kept: measured on a wire, `loss 1% 25%` dropped nothing
+  of 299,929 packets and `loss 3% 25%` 0.034%, `reorder 25% 50% gap 5`
+  reordered 5.73% and `reorder 2% 25%` 0.02%
+  ([raw output](results/598-netem/netem-check-old-correlated-specs.md)). `starlink` and `wifi-lossy` use Gilbert-Elliott loss
   instead: `loss gemodel p r 100% 0%` loses every packet in the bad state and
   leaves it with probability r, so bursts average 1/r packets and p / (p + r)
   of packets are lost. r = 75% is the 1.33-packet mean burst that 25%

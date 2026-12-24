@@ -195,11 +195,14 @@ fn example_configs() -> Vec<PathBuf> {
 
 fn scripts() -> Vec<PathBuf> {
     let root = repo_root();
+    // A script under a bench `results/` folder records a run against the
+    // yipd it names (0.2.1, say) and is kept as it ran.
+    let results = root.join("crates/yip-bench/results");
     let mut files = Vec::new();
     for dir in ["bin", "crates", "scripts", "tests", "packaging"] {
         files_under(
             &root.join(dir),
-            &|p| p.extension().is_some_and(|e| e == "sh"),
+            &|p| p.extension().is_some_and(|e| e == "sh") && !p.starts_with(&results),
             &mut files,
         );
     }

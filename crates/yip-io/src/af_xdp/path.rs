@@ -3706,7 +3706,7 @@ mod tests {
             pause: std::time::Duration::ZERO,
             deadline: None,
         };
-        let go = || false;
+        let go = super::super::tests::never_stop();
         let busy = || io::Error::from_raw_os_error(libc::EBUSY);
         let is_busy = super::super::is_busy;
         // Busy twice, then free: bound as asked, no fallback.
