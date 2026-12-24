@@ -1607,3 +1607,71 @@ fn a_repeated_relayed_init_also_moves_the_freshness_limit() {
     assert!(matches!(pm.peers[0].state, PeerSessionState::Idle));
     assert_eq!(pm.peers[0].endpoint, endpoint, "endpoint not moved");
 }
+
+/// A repeated rekey Init in a live session (answered again from the next
+/// epoch's cached reply) also moves the freshness limit: rebuilt for a
+/// cookie, it carries a newer timestamp, and after the session drops it
+/// is refused when it arrives again from another address.
+#[test]
+fn a_repeated_rekey_init_also_moves_the_freshness_limit() {
+    let mut p = pair(false);
+    let init = first_init(&mut p);
+    let resp = resp_bytes(&p.pm_r.on_udp(p.ep_i, &init, 0));
+    let _ = p.pm_i.on_udp(p.ep_r, &resp[0], 1);
+    assert!(established_tag(&p.pm_r, 0).is_some());
+
+    // A rekey Init from the peer (new ephemeral); its reply is lost.
+    let (mut hs, rekey) = HandshakeState::start_initiator(
+        &p.kp_i.private,
+        &p.kp_r.public,
+        &crate::handshake::frame_init_payload(&[]),
+    )
+    .unwrap();
+    assert_eq!(resp_bytes(&p.pm_r.on_udp(p.ep_i, &rekey, 1_000)).len(), 1);
+    // Rebuilt for a cookie: same ephemeral, newer timestamp, answered again.
+    let cookie = [6u8; yip_crypto::cookie::COOKIE_LEN];
+    let rebuilt = hs.rebuild_with_cookie(&cookie, &[]).unwrap();
+    assert_eq!(
+        resp_bytes(&p.pm_r.on_udp(p.ep_i, &rebuilt, 1_010)).len(),
+        1,
+        "answered from the cached reply"
+    );
+
+    p.pm_r.drop_session(0, 2_000);
+    let attacker: SocketAddr = "203.0.113.75:7575".parse().unwrap();
+    let out = resp_bytes(&p.pm_r.on_udp(attacker, &rebuilt, 3_000));
+    assert!(out.is_empty(), "the repeated Init is refused as stale");
+    assert!(matches!(p.pm_r.peers[0].state, PeerSessionState::Idle));
+    assert_eq!(p.pm_r.peers[0].endpoint, Some(p.ep_i), "endpoint not moved");
+}
+
+/// An unchanged repeat (the same Init again) spends none of the peer's
+/// cookies; one that moves the freshness limit, or carried a valid cookie,
+/// spends those issued so far.
+#[test]
+fn only_a_repeat_that_moves_the_limit_or_carries_a_cookie_spends_cookies() {
+    let mut p = pair(false);
+    let init = first_init(&mut p);
+    assert_eq!(resp_bytes(&p.pm_r.on_udp(p.ep_i, &init, 0)).len(), 1);
+    let spent = p.pm_r.peers[0].last_cookie_issued_ms;
+    let ts = p.pm_r.peers[0].last_accepted_init_ts.unwrap();
+
+    // The same Init again, later: answered from the cache, nothing spent.
+    assert_eq!(resp_bytes(&p.pm_r.on_udp(p.ep_i, &init, 5_000)).len(), 1);
+    assert_eq!(p.pm_r.peers[0].last_cookie_issued_ms, spent);
+    assert_eq!(p.pm_r.peers[0].last_accepted_init_ts, Some(ts));
+
+    // Same timestamp, but it carried a cookie issued at 7 s: spent.
+    p.pm_r.note_repeated_init(0, ts, Some(7_000), 6_000);
+    assert_eq!(p.pm_r.peers[0].last_cookie_issued_ms, Some(7_000));
+    assert_eq!(p.pm_r.peers[0].last_accepted_init_ts, Some(ts));
+
+    // A newer timestamp and no cookie: spent up to now.
+    p.pm_r.note_repeated_init(0, newer_ts(ts), None, 9_000);
+    assert_eq!(p.pm_r.peers[0].last_cookie_issued_ms, Some(9_000));
+    assert_eq!(p.pm_r.peers[0].last_accepted_init_ts, Some(newer_ts(ts)));
+
+    // The same again: nothing more.
+    p.pm_r.note_repeated_init(0, newer_ts(ts), None, 12_000);
+    assert_eq!(p.pm_r.peers[0].last_cookie_issued_ms, Some(9_000));
+}
