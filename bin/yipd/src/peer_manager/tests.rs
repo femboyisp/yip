@@ -6901,6 +6901,7 @@ fn reload_keeps_command_line_overrides_and_reports_nothing_unchanged() {
         kem: Some(yip_crypto::PqKemAlgorithm::MlKem1024),
         metrics_listen: Some("127.0.0.1:9109".parse().unwrap()),
         control_socket: Some("/run/yipd/cli.sock".into()),
+        control_default: None,
         driver: Some("epoll".into()),
         xdp: Some(false),
         xdp_ifname: Some("eth9".into()),
@@ -10029,4 +10030,185 @@ fn reload_summary_names_only_what_was_skipped() {
     };
     assert!(clean.summary().starts_with("configuration reloaded from"));
     assert!(!clean.summary().contains("NOT applied"));
+}
+
+/// A file holding an older certificate than the one the node runs with is
+/// a renewal that was not saved: the reload says so, and does not ask for
+/// the restart that would load the older one (#567).
+#[test]
+fn reload_says_a_renewal_was_not_saved() {
+    let hex = |b: &[u8]| b.iter().map(|x| format!("{x:02x}")).collect::<String>();
+    let cert_hex = |c: &Cert| {
+        let mut b = Vec::new();
+        c.encode(&mut b);
+        hex(&b)
+    };
+    let ca = SigningKey::from_bytes(&[0x61; 32]);
+    let local = generate_keypair();
+    let sign_pub = SigningKey::from_bytes(&[0x62; 32])
+        .verifying_key()
+        .to_bytes();
+    let saved = mk_cert(&ca, local.public, sign_pub);
+    let mut renewed = saved.clone();
+    renewed.not_before = 100;
+    renewed.ca_sig = ca.sign(&cert_signing_body(&renewed)).to_bytes();
+    let membership = Membership::new(
+        vec![ca.verifying_key().to_bytes()],
+        TEST_NET,
+        renewed,
+        [0x62; 32],
+        empty_roots(),
+        vec![],
+    );
+    let mut pm = PeerManager::new(
+        local.private,
+        local.public,
+        &[],
+        TunnelMode::L3Tun,
+        None,
+        Some(membership),
+        false,
+    );
+    let dir = std::env::temp_dir().join(format!("yipd-reload-unsaved-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    #[cfg(unix)]
+    std::fs::set_permissions(&dir, std::os::unix::fs::PermissionsExt::from_mode(0o700)).unwrap();
+    let conf = dir.join("yipd.conf");
+    let text = format!(
+        "local_private={}\nlocal_public={}\ncert={}\n\
+         peer_public=0303030303030303030303030303030303030303030303030303030303030303\n\
+         peer_endpoint=127.0.0.1:51820\nlisten=127.0.0.1:{}\ndevice=yip0\n",
+        hex(&local.private),
+        hex(&local.public),
+        cert_hex(&saved),
+        pm.listen_port
+    );
+    pm.set_running_config(&crate::config::Config::parse(&text).unwrap());
+    std::fs::write(&conf, &text).unwrap();
+    let report = pm.reload_config(Some(conf.to_str().unwrap())).unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+    assert!(!report.restart_required.contains(&"cert"), "{report:?}");
+    assert!(
+        report
+            .skipped
+            .iter()
+            .any(|s| s.contains("the renewed certificate is not saved")),
+        "{report:?}"
+    );
+    assert!(report.summary().contains("partly reloaded"));
+}
+
+/// Every key `not_applied` reports, changed on its own, is reported under
+/// its name and nothing else: the security keys first (#567).
+#[test]
+fn reload_reports_each_start_only_key_alone() {
+    use crate::config::{Config, PipelineMode, TransportMode};
+    let base = Config::parse(
+        "device=yip0\nlisten=127.0.0.1:443\n\
+         local_private=00000000000000000000000000000000000000000000000000000000000000ff\n\
+         local_public=00000000000000000000000000000000000000000000000000000000000000aa\n\
+         [peer]\npublic_key=00000000000000000000000000000000000000000000000000000000000000bb\n",
+    )
+    .unwrap();
+    type Edit = fn(&mut Config);
+    let cases: &[(Edit, &str)] = &[
+        // What the node accepts, and from whom.
+        (|c| c.roots = Some(empty_roots()), "roots"),
+        (
+            |c| c.member_sign_private = Some([1; 32]),
+            "member_sign_private",
+        ),
+        (|c| c.control_public = Some([2; 32]), "control_public"),
+        (
+            |c| c.control_require_signed_map = !c.control_require_signed_map,
+            "control_require_signed_map",
+        ),
+        (
+            |c| c.control_allow_unsigned_map = !c.control_allow_unsigned_map,
+            "control_allow_unsigned_map",
+        ),
+        (
+            |c| c.control_insecure = !c.control_insecure,
+            "control_insecure",
+        ),
+        (
+            |c| c.control_ca = Some("/etc/yip/ca.pem".into()),
+            "control_ca",
+        ),
+        (
+            |c| c.control_allow_exit = !c.control_allow_exit,
+            "control_allow_exit",
+        ),
+        (
+            |c| c.control_accept_v4 = vec![("192.168.9.0".parse().unwrap(), 24)],
+            "control_accept_routes",
+        ),
+        (
+            |c| c.allow_plaintext_gossip = Some(true),
+            "allow_plaintext_gossip",
+        ),
+        (|c| c.ca_public = vec![[3; 32]], "ca_public"),
+        (|c| c.network_id = Some([4; 16]), "network_id"),
+        (|c| c.obf_psk = Some([5; 32]), "obf_psk"),
+        // The transport and the event loop.
+        (|c| c.transport = TransportMode::Quic, "transport"),
+        (|c| c.tls_sni = "example.org".into(), "tls_sni"),
+        (|c| c.shards_set = Some(3), "shards"),
+        (|c| c.shard_cpu_offset += 1, "shard_cpu_offset"),
+        (|c| c.crypto_workers_set = Some(3), "crypto_workers"),
+        (|c| c.pipeline = PipelineMode::On, "pipeline"),
+        (|c| c.pipeline_workers += 1, "pipeline_workers"),
+        (|c| c.driver = Some("uring".into()), "driver"),
+        (|c| c.xdp = !c.xdp, "xdp"),
+        (|c| c.xdp_ifname = Some("eth9".into()), "xdp_ifname"),
+        (|c| c.xdp_mode = Some("native".into()), "xdp_mode"),
+        (
+            |c| c.metrics_listen = Some("127.0.0.1:9101".parse().unwrap()),
+            "metrics_listen",
+        ),
+        (
+            |c| c.control_socket = Some("/run/yipd/other.sock".into()),
+            "control_socket",
+        ),
+        (|c| c.mtu = Some(1280), "mtu"),
+        // Addresses and names.
+        (
+            |c| c.node_ipv4 = Some(("10.9.0.1".parse().unwrap(), 24)),
+            "ipv4",
+        ),
+        (
+            |c| c.advertise = vec!["198.51.100.9:443".parse().unwrap()],
+            "advertise",
+        ),
+        (
+            |c| c.advertise_routes_v4 = vec![("10.8.0.0".parse().unwrap(), 16)],
+            "advertise_routes",
+        ),
+        (|c| c.device_kind = TunnelMode::L2Tap, "device_kind"),
+        (|c| c.device_name = Some("laptop".into()), "device_name"),
+        (|c| c.network_name = Some("office".into()), "network_name"),
+        (|c| c.dns_suffix = "home".into(), "dns_suffix"),
+        (
+            |c| c.threshold_ca_server = Some("127.0.0.1:4443".parse().unwrap()),
+            "threshold_ca_server",
+        ),
+        // The controller connection.
+        (
+            |c| c.control_url = Some("https://ctrl.example".into()),
+            "control_url",
+        ),
+        (
+            |c| c.control_endpoint = Some("ctrl.example:443".into()),
+            "control_endpoint",
+        ),
+    ];
+    for (edit, key) in cases {
+        let mut new = base.clone();
+        edit(&mut new);
+        assert_eq!(super::reload::not_applied(&base, &new), vec![*key], "{key}");
+    }
+    // A removed fec_preset.
+    let mut set = base.clone();
+    set.fec = Some(yip_proto::control::FecPreset::Hostile.default_config());
+    assert_eq!(super::reload::not_applied(&set, &base), vec!["fec_preset"]);
 }

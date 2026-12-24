@@ -1353,14 +1353,7 @@ pub fn run_sharded(config: Config, num_shards: usize) -> io::Result<()> {
                 manager.set_listen_addr(configured_listen);
                 manager.set_bound_listen_addr(cfg.listen);
                 if shard_id == 0 {
-                    let control_handle = if let Some(ref path) = cfg.control_socket {
-                        Some(crate::control::ControlHandle::bind_configured(
-                            path,
-                            &cfg.control_roles,
-                        )?)
-                    } else {
-                        None
-                    };
+                    let control_handle = crate::control::ControlHandle::open_configured(&cfg)?;
                     manager.set_control(
                         control_handle,
                         cfg.device.clone(),

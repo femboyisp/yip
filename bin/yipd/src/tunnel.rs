@@ -370,14 +370,7 @@ pub fn run(mut config: Config) -> io::Result<()> {
     let local_ipv4 = config
         .node_ipv4
         .or_else(|| config.cert.as_ref().and_then(|c| c.node_ipv4()));
-    let control_handle = if let Some(ref path) = config.control_socket {
-        Some(crate::control::ControlHandle::bind_configured(
-            path,
-            &config.control_roles,
-        )?)
-    } else {
-        None
-    };
+    let control_handle = crate::control::ControlHandle::open_configured(&config)?;
     manager.set_control(
         control_handle,
         config.device.clone(),

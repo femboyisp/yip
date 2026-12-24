@@ -3930,6 +3930,17 @@ impl PeerManager {
             eprintln!("reload_config: {key} changed; the running value is kept (restart required)");
         }
         let mut skipped: Vec<String> = Vec::new();
+        if self.shard_id == 0
+            && self
+                .running_config
+                .as_ref()
+                .is_some_and(|running| reload::holds_an_older_cert(running, &new_config))
+        {
+            let note = "cert: the renewed certificate is not saved (the file holds an older one, \
+                        which a restart would load)";
+            eprintln!("reload_config: {note}");
+            skipped.push(note.to_owned());
+        }
 
         // Keep the node's own config path when another file was named: the
         // controller state is found from it.

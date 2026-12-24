@@ -2502,6 +2502,22 @@ fn yipctl_help() {
     assert!(String::from_utf8(out.stdout)
         .unwrap()
         .contains("yipd\x1b[0m v9.9.9"));
+    // The options every command takes may come first, as the refusal and
+    // the CHANGELOG show them.
+    let d = FakeDaemon::start("yipctl-lead", full);
+    let out = Command::new(env!("CARGO_BIN_EXE_yipd"))
+        .arg0("yipctl")
+        .args(["--server-user", "root", "-c"])
+        .arg(&d.path)
+        .arg("status")
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(d.requests(), [serde_json::json!({"cmd": "status"})]);
 }
 
 /// Reads `top`'s stdout until `frames` frames have started and one more
@@ -2781,6 +2797,7 @@ const HELP: &[(&str, &str)] = &[
          Options:\n\
          \x20 -c, --control <SOCKET>    Path to yipd UNIX control socket\n\
          \x20 -p, --preset <PRESET>     Preset (off, low, adaptive, hostile, custom)\n\
+         \x20                           off: no fixed parity; still adds some under loss\n\
          \x20 -r, --redundancy <PCT>    Redundancy percentage (0..100)\n\
          \x20     --k <SHARDS>          Data shards count (K >= 1)\n\
          \x20     --m <SHARDS>          Parity shards count (M)\n\

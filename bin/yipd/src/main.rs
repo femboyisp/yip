@@ -51,6 +51,7 @@ fn write_daemon_usage(out: &mut dyn std::io::Write) -> std::io::Result<()> {
         out,
         "  -c, --control <SOCKET>  UNIX domain control socket path"
     )?;
+    writeln!(out, "      --control-default <SOCKET> Control socket unless the config sets control_socket=; yipd runs without it if it cannot be opened")?;
     writeln!(out, "      --cert <PATH>       Node certificate file, overriding the config's cert= (renewals are saved there)")?;
     writeln!(out, "      --kem <ALGO>        Post-quantum KEM algorithm: mlkem768, mlkem1024, mlkem512 (default: mlkem768)")?;
     writeln!(
@@ -344,6 +345,10 @@ fn write_cli_usage(subcmd: &str, out: &mut dyn std::io::Write) -> std::io::Resul
             writeln!(
                 out,
                 "  -p, --preset <PRESET>     Preset (off, low, adaptive, hostile, custom)"
+            )?;
+            writeln!(
+                out,
+                "                            off: no fixed parity; still adds some under loss"
             )?;
             writeln!(
                 out,
@@ -788,6 +793,26 @@ fn run_client_subcommand(subcmd: &str, args: impl Iterator<Item = String>) -> st
             true
         },
     )
+}
+
+/// `yipctl --server-user <USER> -c <SOCKET> <COMMAND> …`: the options that
+/// apply to every command may come before it. They are moved after the
+/// command, where its own option parsing takes them.
+fn hoist_leading_options(args: Vec<String>) -> Vec<String> {
+    let mut leading = Vec::new();
+    let mut rest = args.into_iter().peekable();
+    while let Some(arg) =
+        rest.next_if(|a| matches!(a.as_str(), "--server-user" | "-c" | "--control"))
+    {
+        leading.push(arg);
+        if let Some(value) = rest.next() {
+            leading.push(value);
+        }
+    }
+    let mut out: Vec<String> = rest.next().into_iter().collect();
+    out.extend(leading);
+    out.extend(rest);
+    out
 }
 
 /// The line yipd logs when `--control <path>` (as the packaged service
@@ -1496,6 +1521,7 @@ fn print_cert_status(
 #[derive(Debug, Default, PartialEq, Eq)]
 pub(crate) struct DaemonOverrides {
     pub control: Option<std::path::PathBuf>,
+    pub control_default: Option<std::path::PathBuf>,
     pub cert: Option<std::path::PathBuf>,
     pub kem: Option<yip_crypto::PqKemAlgorithm>,
     pub mtu: Option<u32>,
@@ -1521,6 +1547,14 @@ pub(crate) fn parse_daemon_flags(
                 )
             })?;
             overrides.control = Some(std::path::PathBuf::from(cpath));
+        } else if arg == "--control-default" {
+            let cpath = args.next().ok_or_else(|| {
+                std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "--control-default requires a socket path argument",
+                )
+            })?;
+            overrides.control_default = Some(std::path::PathBuf::from(cpath));
         } else if arg == "--cert" {
             let cpath = args.next().ok_or_else(|| {
                 std::io::Error::new(
@@ -1793,6 +1827,7 @@ fn run() -> std::io::Result<()> {
         .unwrap_or(false);
 
     if is_yipctl {
+        let mut args = hoist_leading_options(args.collect()).into_iter();
         match args.next().as_deref() {
             Some("--version") | Some("-V") => return print_version(&mut out),
             Some("--help") | Some("-h") | None => return write_cli_usage("", &mut out),
@@ -1895,6 +1930,7 @@ fn run() -> std::io::Result<()> {
             }
             yipd::config::CliOverrides {
                 control_socket: overrides.control,
+                control_default: overrides.control_default,
                 kem: overrides.kem,
                 mtu: overrides.mtu,
                 metrics_listen: overrides.metrics_listen,
@@ -2580,6 +2616,29 @@ mod tests {
         assert_eq!(control_socket_override_note(same, same), None);
         assert_eq!(control_socket_override_note(None, same), None);
         assert_eq!(control_socket_override_note(same, None), None);
+    }
+
+    #[test]
+    fn options_before_the_command_are_moved_after_it() {
+        let v = |a: &[&str]| a.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        assert_eq!(
+            hoist_leading_options(v(&["--server-user", "yip", "status"])),
+            v(&["status", "--server-user", "yip"])
+        );
+        assert_eq!(
+            hoist_leading_options(v(&["--server-user", "998", "-c", "/s", "peers", "--json"])),
+            v(&["peers", "--server-user", "998", "-c", "/s", "--json"])
+        );
+        assert_eq!(
+            hoist_leading_options(v(&["status", "--json"])),
+            v(&["status", "--json"])
+        );
+        assert_eq!(hoist_leading_options(v(&["--help"])), v(&["--help"]));
+        // A flag with no command after it is left for the command parser.
+        assert_eq!(
+            hoist_leading_options(v(&["--server-user", "yip"])),
+            v(&["--server-user", "yip"])
+        );
     }
 
     #[test]

@@ -52,8 +52,8 @@
             noSocket = unitWith { services.yip.controlSocket = null; };
           in
           pkgs.runCommand "yip-module-cert-file" { } ''
-            grep -E '^ExecStart=.*yipd" "/etc/yip/yipd.conf" "--cert" "/var/lib/yip/node.cert" "--control" "/run/yipd/yip.sock"$' ${withCert}/yipd.service
-            grep -E '^ExecStart=.*yipd" "/etc/yip/yipd.conf" "--control" "/run/yipd/yip.sock"$' ${noCert}/yipd.service
+            grep -E '^ExecStart=.*yipd" "/etc/yip/yipd.conf" "--cert" "/var/lib/yip/node.cert" "--control-default" "/run/yipd/yip.sock"$' ${withCert}/yipd.service
+            grep -E '^ExecStart=.*yipd" "/etc/yip/yipd.conf" "--control-default" "/run/yipd/yip.sock"$' ${noCert}/yipd.service
             grep -E '^ExecStart=.*yipd" "/etc/yip/yipd.conf"$' ${noSocket}/yipd.service
             if grep -q -e '--cert' ${noCert}/yipd.service; then
               echo "unexpected --cert in the default unit"

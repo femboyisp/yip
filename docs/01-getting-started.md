@@ -314,7 +314,8 @@ Documentation=https://github.com/femboyisp/yip
 
 [Service]
 Type=simple
-ExecStart=/usr/local/bin/yipd /etc/yip/yipd.conf
+ExecStart=/usr/local/bin/yipd /etc/yip/yipd.conf --control-default /run/yipd/yip.sock
+ExecReload=/bin/kill -HUP $MAINPID
 Restart=always
 RestartSec=3s
 
@@ -360,15 +361,29 @@ For Alpine Linux and Gentoo systems using OpenRC ([contrib/openrc/yipd](../contr
 
 ```sh
 #!/sbin/openrc-run
+# OpenRC service script for yipd
+
 name="yipd"
 description="yip high-performance obfuscated mesh VPN daemon"
 
 command="/usr/local/bin/yipd"
-command_args="${YIPD_CONF:-/etc/yip/yipd.conf}"
+yipd_conf="${YIPD_CONF:-/etc/yip/yipd.conf}"
+# The control socket is on: root and yipd's own user control yipd, and
+# members of the yip group read its status. control_socket= in the config
+# wins; if the socket cannot be opened, yipd logs it and runs without one.
+# YIPD_CONTROL= (in /etc/conf.d/yipd) turns it off. Another instance
+# (yipd.NAME) defaults to its own /run/yipd/yipd.NAME.sock.
+if [ "${RC_SVCNAME}" = "yipd" ]; then
+	yipd_control="${YIPD_CONTROL-/run/yipd/yip.sock}"
+else
+	yipd_control="${YIPD_CONTROL-/run/yipd/${RC_SVCNAME}.sock}"
+fi
+command_args="${yipd_conf}${yipd_control:+ --control-default ${yipd_control}}"
 supervisor="supervise-daemon"
 capabilities="^cap_net_admin,^cap_net_raw,^cap_bpf,^cap_ipc_lock"
 
 rc_ulimit="-l unlimited"
+extra_started_commands="reload"
 
 depend() {
 	need net
@@ -377,11 +392,19 @@ depend() {
 }
 
 start_pre() {
-	checkpath -d -m 0755 /run/yipd
-	if [ ! -f "${command_args}" ]; then
-		eerror "Config file ${command_args} not found!"
+	checkpath -d -m 0755 -o "${command_user:-root}" /run/yipd
+	if [ ! -f "${yipd_conf}" ]; then
+		eerror "Config file ${yipd_conf} not found!"
 		return 1
 	fi
+}
+
+# `rc-service yipd reload`: SIGHUP re-reads the config (see docs/02); a
+# refused file is logged and the running config is kept.
+reload() {
+	ebegin "Reloading ${RC_SVCNAME}"
+	supervise-daemon "${RC_SVCNAME}" --signal HUP
+	eend $?
 }
 ```
 
@@ -407,6 +430,16 @@ chmod 0755 /run/yipd
 
 CONF="${YIPD_CONF:-/etc/yip/yipd.conf}"
 
+# `sv hup yipd` sends SIGHUP, which re-reads the config (see docs/02).
+# The control socket is on: root and yipd's own user control yipd, and
+# members of the yip group read its status. control_socket= in the config
+# wins; if the socket cannot be opened (another instance holds it), yipd
+# logs it and runs without one. YIPD_CONTROL= turns it off; give each
+# instance its own YIPD_CONTROL path.
+CONTROL="${YIPD_CONTROL-/run/yipd/yip.sock}"
+if [ -n "$CONTROL" ]; then
+    exec /usr/local/bin/yipd "$CONF" --control-default "$CONTROL"
+fi
 exec /usr/local/bin/yipd "$CONF"
 ```
 

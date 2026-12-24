@@ -67,9 +67,15 @@ fn auto_pipeline_workers_for(cpus: usize) -> usize {
 }
 
 fn auto_pipeline_workers() -> usize {
-    std::thread::available_parallelism()
-        .map(|p| auto_pipeline_workers_for(p.get()))
-        .unwrap_or(1)
+    auto_pipeline_workers_for(available_cpus())
+}
+
+/// How many CPUs yipd may use, counted once: a reload or a join reads the
+/// config on a thread that may be pinned to one of them, and what `auto`
+/// means must not change with that.
+fn available_cpus() -> usize {
+    static CPUS: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *CPUS.get_or_init(|| std::thread::available_parallelism().map_or(1, |p| p.get()))
 }
 
 /// Default SNI presented by `transport=tls` when `tls_sni` is not
@@ -388,6 +394,9 @@ pub struct Config {
     /// The daemon flags that override the file (`yipd <conf> --mtu …`),
     /// kept so a reload applies them again (#567). Empty for a parsed file.
     pub cli_overrides: CliOverrides,
+    /// The control socket came from `--control-default`: if it cannot be
+    /// opened, yipd logs it and runs without one.
+    pub control_socket_optional: bool,
 }
 
 /// Daemon command-line flags that override the config file. A reload
@@ -396,6 +405,10 @@ pub struct Config {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct CliOverrides {
     pub control_socket: Option<std::path::PathBuf>,
+    /// `--control-default <path>` (the packaged service files): a control
+    /// socket when neither the config nor `--control` names one, which
+    /// yipd runs without if it cannot be opened.
+    pub control_default: Option<std::path::PathBuf>,
     pub kem: Option<yip_crypto::PqKemAlgorithm>,
     pub mtu: Option<u32>,
     pub metrics_listen: Option<SocketAddr>,
@@ -412,6 +425,12 @@ impl CliOverrides {
     pub fn apply_to(self, config: &mut Config) {
         if let Some(path) = &self.control_socket {
             config.control_socket = Some(path.clone());
+        }
+        if config.control_socket.is_none() {
+            if let Some(path) = &self.control_default {
+                config.control_socket = Some(path.clone());
+                config.control_socket_optional = true;
+            }
         }
         if let Some(kem) = self.kem {
             config.kem = kem;
@@ -1182,30 +1201,42 @@ fn parse_reality_rendezvous_with(
 /// refused rather than accepted and ignored: a config that sets them
 /// expects a behaviour yipd does not have.
 fn unsupported_key_reason(section: &str, key: &str) -> Option<&'static str> {
-    const FEC_KNOBS: &str = "the FEC parity floor is the only FEC setting: use fec_preset= \
-                             or fec_redundancy=; remove this line";
     Some(match key {
         "initiate" => "removed: both peers start the handshake; delete this line",
         "log_level" => {
-            "yipd has no log levels; it writes every message to stderr (the journal under \
-             systemd); remove this line"
+            "yipd has no log levels and no setting for them; it writes every message to \
+             stderr (the journal under systemd); remove this line"
         }
         "flow_class" => {
             "yipd classifies each packet itself (pure TCP ACKs, then DSCP marks, then flow \
-             rate) and picks the FEC block, deadline and retransmission per class; it cannot \
-             be forced from the config; remove this line"
+             rate) and picks the FEC block, deadline and retransmission per class; no setting \
+             forces a class: an application gets the low-latency class by marking its packets \
+             DSCP EF (46); remove this line"
         }
         "enabled" if section == "fec" => {
-            "FEC cannot be switched off: fec_preset=off removes the parity floor, but the \
-             adaptive controller still adds parity when it measures loss; remove this line"
+            "FEC cannot be switched off and no setting does it: fec_preset=off removes the \
+             fixed parity, but the adaptive controller still adds parity when it measures \
+             loss; remove this line"
         }
         "scheme" if section == "fec" => {
-            "yip has one FEC codec (Reed-Solomon over GF(2^8)); remove this line"
+            "yip has one FEC codec (Reed-Solomon over GF(2^8)) and no setting to choose \
+             another; remove this line"
         }
-        "initial_repair_ratio" | "max_repair_ratio" | "target_loss_fraction" => FEC_KNOBS,
+        "initial_repair_ratio" => {
+            "the setting for fixed parity is fec_redundancy= (a floor, in percent) or \
+             fec_preset=; remove this line"
+        }
+        "max_repair_ratio" => {
+            "no setting caps adaptive parity (the controller goes up to 50% under heavy loss); \
+             fec_redundancy= sets only the floor; remove this line"
+        }
+        "target_loss_fraction" => {
+            "no setting changes the loss target (the controller aims for under 0.1% loss \
+             after FEC); fec_redundancy= sets only the parity floor; remove this line"
+        }
         "arq_timeout_ms" => {
             "the retransmission (NACK) retry interval is derived from the measured RTT and \
-             is not configurable; remove this line"
+             is not configurable: there is no setting for it; remove this line"
         }
         _ => return None,
     })
@@ -1356,6 +1387,8 @@ impl Config {
         cert_override: Option<&std::path::Path>,
         notice: &mut dyn FnMut(String),
     ) -> io::Result<Config> {
+        // Before anything is pinned, also if this file needs no `auto`.
+        let _ = available_cpus();
         let mut config_cert: Option<String> = None;
         let mut local_private: Option<[u8; 32]> = None;
         let mut local_public: Option<[u8; 32]> = None;
@@ -1802,16 +1835,10 @@ impl Config {
                 }
                 "crypto_workers" | "crypto_threads" => {
                     let n = if val.eq_ignore_ascii_case("auto") {
-                        std::thread::available_parallelism()
-                            .map(|p| {
-                                let count = p.get();
-                                if count > 2 {
-                                    (count / 2).min(4)
-                                } else {
-                                    0
-                                }
-                            })
-                            .unwrap_or(0)
+                        match available_cpus() {
+                            0..=2 => 0,
+                            n => (n / 2).min(4),
+                        }
                     } else {
                         val.parse::<usize>().map_err(|e| {
                             io::Error::new(
@@ -2571,9 +2598,7 @@ impl Config {
 
         let resolved_shards = shards.unwrap_or_else(|| {
             if peers.len() > 1 || cert.is_some() {
-                std::thread::available_parallelism()
-                    .map(|p| p.get().min(8))
-                    .unwrap_or(1)
+                available_cpus().min(8)
             } else {
                 1
             }
@@ -2651,6 +2676,7 @@ impl Config {
             control_accept_v4,
             control_accept_v6,
             cli_overrides: CliOverrides::default(),
+            control_socket_optional: false,
         })
     }
 
@@ -3157,6 +3183,7 @@ peer_public=0000000000000000000000000000000000000000000000000000000000000003
     fn log_level_is_refused_with_the_reason() {
         let err = parse_min_config_err("log_level=debug\n");
         assert!(err.contains("log_level is not supported"), "{err}");
+        assert!(err.contains("no setting for them"), "{err}");
         assert!(err.contains("no log levels"), "{err}");
     }
 
@@ -3165,6 +3192,7 @@ peer_public=0000000000000000000000000000000000000000000000000000000000000003
         let err = parse_min_config_err("flow_class=bulk\n");
         assert!(err.contains("flow_class is not supported"), "{err}");
         assert!(err.contains("classifies each packet"), "{err}");
+        assert!(err.contains("DSCP EF"), "names what covers it: {err}");
     }
 
     #[test]
@@ -5418,6 +5446,27 @@ local_public=0000000000000000000000000000000000000000000000000000000000000002
 
         let outside_peer = format!("{base}allowed_ips_v6=fdcd:edcb:d76f::/64\n");
         assert!(Config::parse(&outside_peer).is_err());
+    }
+
+    #[test]
+    fn auto_does_not_change_on_a_pinned_thread() {
+        let read = || {
+            let c = Config::parse(&format!("{BASE_CFG}crypto_workers=auto\n")).unwrap();
+            (c.crypto_workers_set, c.pipeline_workers)
+        };
+        let before = read();
+        let pinned = std::thread::spawn(move || {
+            let core = (0..1024)
+                .find(|&c| yip_io::pin_current_thread(c).is_ok())
+                .expect("a CPU to pin to");
+            assert_eq!(
+                std::thread::available_parallelism().unwrap().get(),
+                1,
+                "pinned to {core}"
+            );
+            read()
+        });
+        assert_eq!(pinned.join().unwrap(), before);
     }
 
     #[test]

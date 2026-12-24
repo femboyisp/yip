@@ -377,6 +377,29 @@ impl ControlHandle {
         Self::bind_with_roles(path, &SocketAccess::from_env(), roles)
     }
 
+    /// The config's control socket, if it names one. One from
+    /// `--control-default` (the packaged service files) that cannot be
+    /// opened is logged and left out, so turning the socket on never stops
+    /// the tunnel; one the operator named (`control_socket=`, `--control`)
+    /// is an error.
+    pub fn open_configured(config: &crate::config::Config) -> std::io::Result<Option<Self>> {
+        let Some(path) = &config.control_socket else {
+            return Ok(None);
+        };
+        match Self::bind_configured(path, &config.control_roles) {
+            Ok(handle) => Ok(Some(handle)),
+            Err(e) if config.control_socket_optional => {
+                eprintln!(
+                    "yipd: error: cannot open the control socket at {}: {e}; running without \
+                     it (yipctl cannot reach this yipd; SIGHUP still reloads)",
+                    path.display()
+                );
+                Ok(None)
+            }
+            Err(e) => Err(e),
+        }
+    }
+
     /// [`bind_with`](Self::bind_with) and the roles that say who may run
     /// what, see [`ControlRoles`].
     pub fn bind_with_roles(
@@ -506,10 +529,23 @@ impl Drop for ControlHandle {
 /// chmodded and renamed into place; the rename is atomic.
 fn bind_private(path: &Path) -> std::io::Result<UnixListener> {
     use std::os::unix::fs::FileTypeExt;
-    // Only a stale socket may be replaced: never a file, a symlink (even a
-    // dangling one) or a directory somebody put there.
+    // Only a stale socket may be replaced: never a live one (another yipd
+    // serves it), a file, a symlink (even a dangling one) or a directory
+    // somebody put there.
     match std::fs::symlink_metadata(path) {
-        Ok(meta) if meta.file_type().is_socket() => std::fs::remove_file(path)?,
+        Ok(meta) if meta.file_type().is_socket() => {
+            if UnixStream::connect(path).is_ok() {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::AddrInUse,
+                    format!(
+                        "control socket {} is served by another process (another yipd?); \
+                         not taking it over",
+                        path.display()
+                    ),
+                ));
+            }
+            std::fs::remove_file(path)?;
+        }
         Ok(_) => {
             return Err(std::io::Error::other(format!(
                 "control socket path {} exists and is not a socket; not replacing it",
@@ -1840,11 +1876,12 @@ fn check_server(
         })?;
         if !server_is_trusted(cred.uid, me, server_user) {
             return Err(format!(
-                "refusing the control socket at {}: it is served by uid {}, which is not root, \
-                 you (uid {me}) or the --server-user given; if yipd runs as its own user, \
-                 pass `yipctl --server-user <name|uid>`",
-                socket_path.display(),
-                cred.uid
+                "refusing the control socket at {path}: it is served by uid {uid}, which is not \
+                 root, you (uid {me}) or the --server-user given. If uid {uid} runs yipd, add \
+                 `--server-user {uid}` to the command, for example: \
+                 yipctl --server-user {uid} -c {path} status",
+                path = socket_path.display(),
+                uid = cred.uid
             ));
         }
         Ok(())
@@ -1874,6 +1911,16 @@ pub fn client_query_as(
     server_user: Option<u32>,
     cmd: ControlCmd,
 ) -> Result<ControlResponse, String> {
+    query_as_uid(socket_path, yip_io::get_current_uid(), server_user, cmd)
+}
+
+/// [`client_query_as`] for a caller running as `me`.
+fn query_as_uid(
+    socket_path: &Path,
+    me: u32,
+    server_user: Option<u32>,
+    cmd: ControlCmd,
+) -> Result<ControlResponse, String> {
     let stream = UnixStream::connect(socket_path).map_err(|e| {
         format!(
             "failed to connect to yipd control socket at {}: {e} (yipd opens a control \
@@ -1882,7 +1929,7 @@ pub fn client_query_as(
             socket_path.display()
         )
     })?;
-    check_server(socket_path, &stream, yip_io::get_current_uid(), server_user)?;
+    check_server(socket_path, &stream, me, server_user)?;
     stream
         .set_read_timeout(Some(std::time::Duration::from_secs(3)))
         .map_err(|e| e.to_string())?;
@@ -4357,7 +4404,15 @@ mod tests {
         let sock = dir.join("ctl");
         drop(bind_private(&sock).unwrap());
         // The first listener is gone but its socket file stays: stale.
-        assert!(bind_private(&sock).is_ok(), "stale socket replaced");
+        let live = bind_private(&sock).expect("stale socket replaced");
+        // A socket something still listens on is not taken over.
+        let err = bind_private(&sock).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::AddrInUse);
+        assert!(
+            err.to_string().contains("served by another process"),
+            "{err}"
+        );
+        drop(live);
 
         let file = dir.join("file");
         std::fs::write(&file, b"keep").unwrap();
@@ -4378,6 +4433,51 @@ mod tests {
         std::fs::create_dir(&sub).unwrap();
         assert!(bind_private(&sub).is_err(), "directory refused");
         assert!(no_temp_dirs(&dir));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A control socket from `--control-default` that cannot be opened is
+    /// left out and yipd runs on; one the operator named stops it (#567).
+    #[test]
+    fn only_a_default_control_socket_may_fail_to_open() {
+        let dir = scratch("open-default");
+        let blocker = dir.join("file");
+        std::fs::write(&blocker, b"x").unwrap();
+        let mut config = crate::config::Config::parse(
+            "device=yip0\nlisten=127.0.0.1:443\n\
+             local_private=00000000000000000000000000000000000000000000000000000000000000ff\n\
+             local_public=00000000000000000000000000000000000000000000000000000000000000aa\n\
+             [peer]\npublic_key=00000000000000000000000000000000000000000000000000000000000000bb\n",
+        )
+        .unwrap();
+        assert!(ControlHandle::open_configured(&config).unwrap().is_none());
+        crate::config::CliOverrides {
+            control_default: Some(blocker.join("yip.sock")),
+            ..Default::default()
+        }
+        .apply_to(&mut config);
+        assert!(config.control_socket_optional);
+        assert!(ControlHandle::open_configured(&config).unwrap().is_none());
+        config.control_socket_optional = false;
+        assert!(ControlHandle::open_configured(&config).is_err());
+        // The config's own control_socket= wins over the default.
+        let mut named = crate::config::Config::parse(
+            "control_socket=/run/me/ctl.sock\ndevice=yip0\nlisten=127.0.0.1:443\n\
+             local_private=00000000000000000000000000000000000000000000000000000000000000ff\n\
+             local_public=00000000000000000000000000000000000000000000000000000000000000aa\n\
+             [peer]\npublic_key=00000000000000000000000000000000000000000000000000000000000000bb\n",
+        )
+        .unwrap();
+        crate::config::CliOverrides {
+            control_default: Some("/run/yipd/yip.sock".into()),
+            ..Default::default()
+        }
+        .apply_to(&mut named);
+        assert_eq!(
+            named.control_socket.as_deref(),
+            Some(Path::new("/run/me/ctl.sock"))
+        );
+        assert!(!named.control_socket_optional);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -5177,12 +5277,43 @@ mod tests {
         let path = Path::new("/run/yipd/yip.sock");
         let err = check_server(path, &stream, me + 1, None).unwrap_err();
         assert!(
-            err.contains(&format!("served by uid {me}")) && err.contains("--server-user"),
+            err.contains(&format!("served by uid {me}"))
+                && err.ends_with(&format!(
+                    "yipctl --server-user {me} -c /run/yipd/yip.sock status"
+                )),
             "{err}"
         );
         assert!(check_server(path, &stream, me + 1, Some(me + 2)).is_err());
         assert_eq!(check_server(path, &stream, me + 1, Some(me)), Ok(()));
         assert_eq!(check_server(path, &stream, me, None), Ok(()));
+    }
+
+    /// A query checks who serves the socket before it sends anything: as
+    /// another uid, this test's own listener is a stranger (#567).
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn a_query_checks_the_server_before_sending() {
+        let me = yip_io::get_current_uid();
+        if me == 0 {
+            return;
+        }
+        let dir = std::env::temp_dir().join(format!("yipd-querycheck-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let sock = dir.join("ctl.sock");
+        let listener = std::os::unix::net::UnixListener::bind(&sock).unwrap();
+        let serve = std::thread::spawn(move || {
+            let (s, _) = listener.accept().unwrap();
+            let mut line = String::new();
+            let _ = BufReader::new(s).read_line(&mut line);
+            line
+        });
+        let refused = query_as_uid(&sock, me + 1, None, ControlCmd::Status);
+        let received = serve.join().unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        let err = refused.unwrap_err();
+        assert!(err.contains("refusing the control socket"), "{err}");
+        assert_eq!(received, "", "nothing was sent to the stranger");
     }
 
     #[test]

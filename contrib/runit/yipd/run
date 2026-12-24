@@ -10,9 +10,12 @@ CONF="${YIPD_CONF:-/etc/yip/yipd.conf}"
 
 # `sv hup yipd` sends SIGHUP, which re-reads the config (see docs/02).
 # The control socket is on: root and yipd's own user control yipd, and
-# members of the yip group read its status. YIPD_CONTROL= turns it off.
+# members of the yip group read its status. control_socket= in the config
+# wins; if the socket cannot be opened (another instance holds it), yipd
+# logs it and runs without one. YIPD_CONTROL= turns it off; give each
+# instance its own YIPD_CONTROL path.
 CONTROL="${YIPD_CONTROL-/run/yipd/yip.sock}"
 if [ -n "$CONTROL" ]; then
-    exec /usr/local/bin/yipd "$CONF" --control "$CONTROL"
+    exec /usr/local/bin/yipd "$CONF" --control-default "$CONTROL"
 fi
 exec /usr/local/bin/yipd "$CONF"

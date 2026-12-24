@@ -8,8 +8,10 @@ Documentation=https://github.com/femboyisp/yip
 Type=simple
 # The control socket is on: root and yipd's own user control yipd, and
 # members of the yip group read its status (yipctl status, peers).
-# To change or drop it, override ExecStart (systemctl edit yipd).
-ExecStart=/usr/local/bin/yipd /etc/yip/yipd.conf --control /run/yipd/yip.sock
+# control_socket= in the config wins; if the socket cannot be opened, yipd
+# logs it and runs without one. To drop it, override ExecStart
+# (systemctl edit yipd).
+ExecStart=/usr/local/bin/yipd /etc/yip/yipd.conf --control-default /run/yipd/yip.sock
 # `systemctl reload yipd`: SIGHUP re-reads the config (see docs/02); a
 # refused file is logged and the running config is kept.
 ExecReload=/bin/kill -HUP $MAINPID

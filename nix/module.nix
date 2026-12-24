@@ -43,8 +43,9 @@ in
       type = types.nullOr types.str;
       default = "/run/yipd/yip.sock";
       description = ''
-        yipd's control socket, passed as `--control`, which overrides the
-        config's `control_socket=`. Root and yipd's own user control yipd;
+        yipd's control socket, passed as `--control-default`: the config's
+        `control_socket=` wins, and if the socket cannot be opened yipd logs
+        it and runs without one. Root and yipd's own user control yipd;
         members of the `yip` group read its status (`yipctl status`, `peers`).
         `null` opens no control socket; `systemctl reload yipd` works either way.
       '';
@@ -125,7 +126,7 @@ in
               cfg.certFile
             ]
             ++ lib.optionals (cfg.controlSocket != null) [
-              "--control"
+              "--control-default"
               cfg.controlSocket
             ]
           );

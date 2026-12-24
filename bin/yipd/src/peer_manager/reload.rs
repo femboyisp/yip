@@ -69,6 +69,15 @@ fn effective_ipv4(c: &Config) -> Option<(std::net::Ipv4Addr, u8)> {
         .or_else(|| c.cert.as_ref().and_then(|cert| cert.node_ipv4()))
 }
 
+/// Whether the file's certificate is older than the one the node runs
+/// with: a renewal that could not be saved over it (#567).
+pub(super) fn holds_an_older_cert(running: &Config, new: &Config) -> bool {
+    match (&running.cert, &new.cert) {
+        (Some(run), Some(file)) => file.not_before < run.not_before,
+        _ => false,
+    }
+}
+
 /// The keys `new` changes that a running node cannot apply, in the order
 /// they matter: what widens what the node accepts first.
 ///
@@ -99,6 +108,7 @@ pub(super) fn not_applied(running: &Config, new: &Config) -> Vec<&'static str> {
         cert_override: _,
         config_path: _,
         cli_overrides: _,
+        control_socket_optional: _,
         // Compared with the certificate the node runs with, which
         // `reload_config` puts in `running` (a renewal replaces it).
         cert,
@@ -179,7 +189,10 @@ pub(super) fn not_applied(running: &Config, new: &Config) -> Vec<&'static str> {
     flag(*ca_public != r.ca_public, "ca_public");
     flag(*roots != r.roots, "roots");
     flag(*network_id != r.network_id, "network_id");
-    flag(*cert != r.cert, "cert");
+    // An older certificate in the file is a renewal that was not saved:
+    // `reload_config` says so instead of asking for a restart that would
+    // load it.
+    flag(*cert != r.cert && !holds_an_older_cert(r, new), "cert");
     for p in peers {
         let PeerConfig {
             public_key,
