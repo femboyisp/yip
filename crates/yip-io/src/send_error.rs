@@ -106,7 +106,8 @@ pub enum DropReason {
     /// No room in the send buffer (or in the io_uring driver's queue, or on
     /// an AF_XDP TX ring).
     Buffer,
-    /// Larger than the interface takes, on a socket that does not fragment.
+    /// Larger than the interface takes, on a socket that does not fragment, or
+    /// than any datagram yipd sends ([`crate::MAX_WIRE_DATAGRAM`], io_uring).
     TooBig,
     /// Anything else: no route, network down, a firewall verdict.
     Refused,

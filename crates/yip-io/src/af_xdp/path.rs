@@ -485,7 +485,8 @@ struct Done {
     packets: u64,
     bytes: u64,
     /// Staged frames the TX ring had no room for, dropped (their chunks
-    /// back in the pool) and counted under `tx_errors`.
+    /// back in the pool) and counted under `tx_errors`, and in
+    /// `yip_udp_send_dropped_total` as `buffer`.
     /// [`XskQueue::stage_tx`] checks the room, so this stays 0; it is
     /// counted, not asserted, so a release build shows it.
     unsent: u64,

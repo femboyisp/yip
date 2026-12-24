@@ -659,15 +659,26 @@ impl UringDriver {
 
     /// Send one addressed datagram via `sendmsg` (the socket is unconnected —
     /// the addressed seam — so every UDP send needs an explicit destination).
-    /// On an error the datagram is dropped, and counted.
+    /// On an error the datagram is dropped, and counted. One larger than a send
+    /// slot is dropped and counted alone, without an error, as one too large
+    /// for the interface is.
     fn queue_udp_send(&mut self, dg: &EgressDatagram) -> io::Result<()> {
         if dg.df_clear {
             self.queue_df_clear(dg.dst, &dg.bytes, dg.fate);
             return Ok(());
         }
-        let slot_id = self
-            .alloc_in_flight_slot_copy(&dg.bytes, MAX_WIRE_DATAGRAM)
-            .inspect_err(|_| count_dropped(DropReason::Buffer, 1))?;
+        let slot_id = match self.alloc_in_flight_slot_copy(&dg.bytes, MAX_WIRE_DATAGRAM) {
+            Ok(slot_id) => slot_id,
+            Err(_) if dg.bytes.len() > MAX_WIRE_DATAGRAM => {
+                self.dropped_sends += 1;
+                count_dropped(DropReason::TooBig, 1);
+                return Ok(());
+            }
+            Err(e) => {
+                count_dropped(DropReason::Buffer, 1);
+                return Err(e);
+            }
+        };
         self.send_kind[slot_id] = Some(SendKind::Udp);
         let (payload_ptr, payload_len) = {
             let slot_buf = self.in_flight[slot_id]
@@ -2188,10 +2199,22 @@ mod tests {
             eprintln!("SKIP uring_counts_what_finds_no_send_slot: no io_uring");
             return;
         };
+        // One larger than a slot is too big, not short of room, and the rest
+        // of its batch goes on.
+        let before = send_error::dropped(DropReason::TooBig);
+        let dropped = driver.dropped_sends();
+        let mixed = [dg(0, MAX_WIRE_DATAGRAM + 1), dg(1, MAX_WIRE_DATAGRAM)];
+        driver.queue_udp_batch_tagged(&mixed, false).unwrap();
+        assert!(send_error::dropped(DropReason::TooBig) > before);
+        assert_eq!(driver.dropped_sends(), dropped + 1);
+        assert_eq!(driver.udp_in_flight(), 1, "the one that fits is queued");
+
         let batch: Vec<_> = (0..100).map(|i| dg(i, 100)).collect();
         while driver.free_slots_for_others() > 0 {
             driver.queue_udp_send(&batch[0]).unwrap();
         }
+        // The largest that fits a slot lacks room.
+        assert!(driver.queue_udp_send(&mixed[1]).is_err());
         for allow_gso in [false, true] {
             let before = send_error::dropped(DropReason::Buffer);
             assert!(driver.queue_udp_batch_tagged(&batch, allow_gso).is_err());
