@@ -147,10 +147,12 @@ fn stale_replayed_init_is_rejected_and_endpoint_unchanged() {
     )
     .unwrap();
     let spoofed: SocketAddr = "203.0.113.66:6".parse().unwrap();
-    match pm_r.on_udp(spoofed, &init_pkt_2, 100) {
-        DispatchOut::None => {}
-        _ => panic!("a stale-ts new-ephemeral Init must be silently dropped"),
-    }
+    let out = pm_r.on_udp(spoofed, &init_pkt_2, 100);
+    assert_cookie_reply_only(
+        &out,
+        spoofed,
+        "a stale-ts new-ephemeral Init gets at most a cookie (#566)",
+    );
     assert_eq!(
         established_tag(&pm_r, 0),
         Some(tag1),

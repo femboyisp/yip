@@ -20,6 +20,9 @@ pub struct SignerPolicy {
     pub max_ttl_secs: u64,
     pub admin_provisioning_pubkey: Option<ed25519_dalek::VerifyingKey>,
     pub ipv4_network_mask: Option<(u32, u32)>,
+    /// Run with the nonce vault unlocked when its memory cannot be locked
+    /// (`--allow-unlocked-memory`), instead of refusing to start.
+    pub allow_unlocked_memory: bool,
 }
 
 impl SignerPolicy {
@@ -51,28 +54,87 @@ impl Default for SignerPolicy {
             max_ttl_secs: 7 * 86_400, // 7 days max TTL
             admin_provisioning_pubkey: None,
             ipv4_network_mask: None,
+            allow_unlocked_memory: false,
         }
     }
 }
 
+/// Most nonces a vault holds at once. A signer publishes 16 and replaces
+/// each one it spends, so it never holds more than that; the rest is
+/// headroom. Small enough (a few pages) to fit a default `RLIMIT_MEMLOCK`.
+pub const VAULT_CAPACITY: usize = 32;
+
+/// Why a vault could not be created or filled.
+#[derive(Debug)]
+pub enum VaultError {
+    /// Its memory could not be mapped, or locked when locking is required.
+    Memory(crate::locked_mem::LockError),
+    /// Every slot already holds a nonce.
+    Full,
+}
+
+impl std::fmt::Display for VaultError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            VaultError::Memory(e) => e.fmt(f),
+            VaultError::Full => write!(f, "the nonce vault is full ({VAULT_CAPACITY} nonces)"),
+        }
+    }
+}
+
+impl std::error::Error for VaultError {}
+
 /// Ephemeral, in-memory vault for single-use FROST signing nonces.
-/// Bound to a CSPRNG-generated `boot_epoch_id` to guarantee rollback immunity.
+/// Bound to a CSPRNG-generated `boot_epoch_id`, so a nonce slot named under
+/// another run of the signer is refused.
+///
+/// The secret nonces live in a [`LockedSlab`](crate::locked_mem::LockedSlab):
+/// their own pages, locked into RAM, left out of core dumps, and zeroed as
+/// each nonce is taken and when the vault is dropped. Only slot indices are
+/// kept in ordinary heap memory.
 pub struct EphemeralNonceVault {
     boot_epoch_id: u128,
     next_gen_idx: u64,
-    active_nonces: BTreeMap<NonceSlotId, frost::round1::SigningNonces>,
+    slots: BTreeMap<NonceSlotId, usize>,
+    nonces: crate::locked_mem::LockedSlab<frost::round1::SigningNonces>,
 }
 
 impl EphemeralNonceVault {
-    /// Creates a fresh vault instance with a unique 128-bit boot epoch ID.
-    pub fn new() -> Self {
+    /// Creates a vault with a fresh 128-bit boot epoch ID, its nonce memory
+    /// locked. Fails closed if the memory cannot be locked, unless
+    /// `allow_unlocked_memory`, in which case it warns and goes on unlocked.
+    pub fn new(allow_unlocked_memory: bool) -> Result<Self, VaultError> {
+        Self::with_lock(allow_unlocked_memory, crate::locked_mem::os_lock)
+    }
+
+    pub(crate) fn with_lock(
+        allow_unlocked_memory: bool,
+        lock: crate::locked_mem::LockFn,
+    ) -> Result<Self, VaultError> {
+        let nonces =
+            crate::locked_mem::LockedSlab::new(VAULT_CAPACITY, allow_unlocked_memory, lock)
+                .map_err(VaultError::Memory)?;
+        if let Some(reason) = nonces.unlock_reason() {
+            eprintln!(
+                "yip-ca: WARNING: the nonce vault's {} bytes are not locked in memory ({reason}): \
+                 nonces may be swapped out or written to a core dump (--allow-unlocked-memory). \
+                 Raise RLIMIT_MEMLOCK or grant CAP_IPC_LOCK to lock them.",
+                nonces.mapped_len()
+            );
+        }
         let mut bytes = [0u8; 16];
         OsRng.fill_bytes(&mut bytes);
-        Self {
+        Ok(Self {
             boot_epoch_id: u128::from_le_bytes(bytes),
             next_gen_idx: 1,
-            active_nonces: BTreeMap::new(),
-        }
+            slots: BTreeMap::new(),
+            nonces,
+        })
+    }
+
+    /// Whether the nonce memory is locked and kept out of core dumps.
+    pub fn is_locked(&self) -> bool {
+        self.nonces.is_locked()
     }
 
     /// The 128-bit boot epoch identifier for this vault instance.
@@ -80,15 +142,20 @@ impl EphemeralNonceVault {
         self.boot_epoch_id
     }
 
-    /// Generates `count` fresh nonces and returns public commitments for the Coordinator.
+    /// Generates `count` fresh nonces and returns public commitments for the
+    /// Coordinator. Fails, keeping the nonces made so far, once the vault is
+    /// full.
     pub fn preprocess_batch(
         &mut self,
         signing_share: &frost::keys::SigningShare,
         count: usize,
-    ) -> Vec<(NonceSlotId, frost::round1::SigningCommitments)> {
+    ) -> Result<Vec<(NonceSlotId, frost::round1::SigningCommitments)>, VaultError> {
         let mut out = Vec::with_capacity(count);
         let mut rng = OsRng;
         for _ in 0..count {
+            if self.slots.len() >= VAULT_CAPACITY {
+                return Err(VaultError::Full);
+            }
             let seq = self.next_gen_idx;
             self.next_gen_idx = self
                 .next_gen_idx
@@ -99,35 +166,33 @@ impl EphemeralNonceVault {
                 boot_epoch_id: self.boot_epoch_id,
                 sequence_idx: seq,
             };
-            self.active_nonces.insert(slot, nonces);
+            // Dropping a nonce handed back zeroizes it (ZeroizeOnDrop).
+            let idx = self.nonces.insert(nonces).map_err(|_| VaultError::Full)?;
+            self.slots.insert(slot, idx);
             out.push((slot, commitments));
         }
-        out
+        Ok(out)
     }
 
-    /// Atomically removes and returns the secret SigningNonces for `slot`.
+    /// Atomically removes and returns the secret SigningNonces for `slot`,
+    /// zeroing the memory it was kept in.
     /// Enforces the single-use invariant: once taken, subsequent calls return None.
     pub fn take_once(&mut self, slot: &NonceSlotId) -> Option<frost::round1::SigningNonces> {
         if slot.boot_epoch_id != self.boot_epoch_id {
             return None;
         }
-        self.active_nonces.remove(slot)
+        let idx = self.slots.remove(slot)?;
+        self.nonces.take(idx)
     }
 
     /// Count of active unconsumed nonces.
     pub fn len(&self) -> usize {
-        self.active_nonces.len()
+        self.slots.len()
     }
 
     /// Checks if the vault is empty.
     pub fn is_empty(&self) -> bool {
-        self.active_nonces.is_empty()
-    }
-}
-
-impl Default for EphemeralNonceVault {
-    fn default() -> Self {
-        Self::new()
+        self.slots.is_empty()
     }
 }
 
@@ -140,17 +205,20 @@ pub struct SignerState {
 }
 
 impl SignerState {
+    /// A signer with an empty nonce vault, locked as `policy` requires
+    /// (see [`EphemeralNonceVault::new`]).
     pub fn new(
         key_package: frost::keys::KeyPackage,
         pubkey_package: frost::keys::PublicKeyPackage,
         policy: SignerPolicy,
-    ) -> Self {
-        Self {
+    ) -> Result<Self, VaultError> {
+        let vault = EphemeralNonceVault::new(policy.allow_unlocked_memory)?;
+        Ok(Self {
             key_package,
             pubkey_package,
             policy,
-            vault: Mutex::new(EphemeralNonceVault::new()),
-        }
+            vault: Mutex::new(vault),
+        })
     }
 
     /// Handles a sign request from the Coordinator: validates payload and policy,
@@ -215,7 +283,8 @@ impl SignerState {
             };
             let rep = vault
                 .preprocess_batch(self.key_package.signing_share(), 1)
-                .pop();
+                .ok()
+                .and_then(|mut v| v.pop());
             (n, rep)
         };
 
@@ -275,7 +344,8 @@ impl SignerState {
             vault.take_once(slot_id).and_then(|_| {
                 vault
                     .preprocess_batch(self.key_package.signing_share(), 1)
-                    .pop()
+                    .ok()
+                    .and_then(|mut v| v.pop())
                     .map(Box::new)
             })
         };
@@ -291,7 +361,72 @@ impl SignerState {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::locked_mem::LockedSlab;
     use crate::threshold::dealer_generate;
+
+    fn refuse_lock(_: *mut u8, _: usize) -> Result<(), (&'static str, std::io::Error)> {
+        Err(("mlock", std::io::Error::from_raw_os_error(libc::EPERM)))
+    }
+
+    fn fake_lock(_: *mut u8, _: usize) -> Result<(), (&'static str, std::io::Error)> {
+        Ok(())
+    }
+
+    #[test]
+    fn vault_fails_closed_when_its_memory_cannot_be_locked() {
+        let err = EphemeralNonceVault::with_lock(false, refuse_lock)
+            .err()
+            .expect("an unlockable vault must be refused");
+        let msg = err.to_string();
+        assert!(msg.contains("RLIMIT_MEMLOCK"), "{msg}");
+        assert!(matches!(err, VaultError::Memory(_)));
+
+        // Told to go on anyway, it does, and says it is unlocked.
+        let vault = EphemeralNonceVault::with_lock(true, refuse_lock).unwrap();
+        assert!(!vault.is_locked());
+        let vault = EphemeralNonceVault::with_lock(false, fake_lock).unwrap();
+        assert!(vault.is_locked());
+    }
+
+    #[test]
+    fn signer_refuses_to_start_without_locked_nonce_memory() {
+        let (pubkey_package, key_packages) = dealer_generate(2, 3).unwrap();
+        let kp = key_packages.values().next().unwrap().clone();
+        // A real lock attempt: it either locks or, refused, the signer is
+        // refused with the RLIMIT_MEMLOCK hint. It is never silently unlocked.
+        match SignerState::new(kp, pubkey_package, SignerPolicy::default()) {
+            Ok(s) => assert!(s.vault.lock().unwrap().is_locked()),
+            Err(e) => assert!(e.to_string().contains("RLIMIT_MEMLOCK"), "{e}"),
+        }
+    }
+
+    #[test]
+    fn taking_a_nonce_zeroes_the_memory_it_was_kept_in() {
+        let (_pk, key_packages) = dealer_generate(2, 3).unwrap();
+        let kp = key_packages.values().next().unwrap();
+        let mut vault = EphemeralNonceVault::with_lock(false, fake_lock).unwrap();
+        let batch = vault.preprocess_batch(kp.signing_share(), 2).unwrap();
+        let (slot0, _) = batch[0];
+        let (slot1, _) = batch[1];
+        let idx0 = vault.slots[&slot0];
+        let idx1 = vault.slots[&slot1];
+        type Slab = LockedSlab<frost::round1::SigningNonces>;
+        let held = |v: &EphemeralNonceVault, idx| {
+            v.nonces.raw_bytes()[Slab::slot_range(idx)]
+                .iter()
+                .any(|b| *b != 0)
+        };
+        assert!(held(&vault, idx0) && held(&vault, idx1));
+
+        let nonces = vault.take_once(&slot0).unwrap();
+        assert!(!held(&vault, idx0), "a taken nonce's slot must be zeroed");
+        assert!(held(&vault, idx1), "other nonces stay");
+        drop(nonces);
+
+        // What drop does before unmapping: every remaining nonce is wiped.
+        vault.nonces.wipe_all();
+        assert!(vault.nonces.raw_bytes().iter().all(|b| *b == 0));
+    }
 
     #[test]
     fn check_policy_request_validates_ttl_window_and_message() {
@@ -301,7 +436,11 @@ mod tests {
             max_ttl_secs: 3_600,
             ..SignerPolicy::default()
         };
-        let signer = SignerState::new(kp, pubkey_package, policy);
+        let policy = SignerPolicy {
+            allow_unlocked_memory: true,
+            ..policy
+        };
+        let signer = SignerState::new(kp, pubkey_package, policy).unwrap();
         let now = 10_000;
         let max_valid = now + POLICY_LIFETIME_SECS + CLOCK_SKEW_SECS;
 
@@ -350,6 +489,7 @@ mod tests {
             .lock()
             .unwrap()
             .preprocess_batch(signer.key_package.signing_share(), 1)
+            .unwrap()
             .pop()
             .unwrap();
         let bad_valid = now_unix() + POLICY_LIFETIME_SECS;

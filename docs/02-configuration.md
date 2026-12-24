@@ -655,6 +655,17 @@ Parameters governing wire masking, DAITA packet-size bucketing, and decoy cover 
 
 ---
 
+#### Handshake cookies (environment)
+
+A responder can answer an Init with a 41-byte cookie instead of a handshake, and the initiator retries with it: one extra round trip, and no state kept for the first Init (#566). Two environment variables of `yipd` set when:
+
+| Variable | Default | Effect |
+| :--- | :--- | :--- |
+| `YIP_HANDSHAKE_COOKIE_THRESHOLD` | `128` | Inits per second (in the current or the previous second) above which every Init without a valid cookie gets a cookie and nothing else, before any X25519 or ML-KEM work. `0`: always. |
+| `YIP_HANDSHAKE_COOKIE_ON_STALE` | `on` without `obf_psk`, `off` with it | Whether an authenticated Init whose timestamp is outside the window (an RTC-less router whose clock is behind, a clock that stepped back) gets a cookie, which lets its retry in once, instead of being dropped. `on`/`1`/`true` or `off`/`0`/`false`. With `obf_psk` the default is off: an on-path observer who replays a captured Init would otherwise get a reply that tells it this is a yip node. Replaying one captured Init faster does not get it there either: past 8 sightings of one ephemeral key (then one more each 250 ms) an Init without a valid cookie is not counted toward `YIP_HANDSHAKE_COOKIE_THRESHOLD`; below the threshold it is handled like any Init within a small allowance (16 a second, and from one address and port 2 at once, then 1 a second), so a stale replay still draws nothing under `obf_psk`. An observer holding many different captured Inits, or real load from elsewhere, can still put the node past the threshold, and replays are then answered with cookies (once over the sighting budget, 2 at once per address and port, then 1 a second). |
+
+Every Init ends in a `mac1` keyed from the responder's public key, and nothing, not even a cookie, is sent to an Init without it, so only a sender that knows the node's key gets any reply. One source address and port may send at most 4 Inits with a valid cookie at once, then one more each 250 ms. That bounds an honest-looking sender, not one that cycles many source ports. Inits dropped for a missing or wrong `mac1` (a peer on an older version, or one holding another public key for this node) are counted in `yip_handshake_init_bad_mac1_total` and logged at most once a minute with their count.
+
 ### Rendezvous, Relays & Mesh Discovery (`[rendezvous]`)
 
 Parameters governing NAT traversal, blind relays, and decentralized cryptographic membership mesh operation.
@@ -1260,7 +1271,8 @@ yip-ca serve \
   --key <path-to-signer_N.json> \
   --pubkey <path-to-pubkey_package.json> \
   [--admin-pubkey <32-byte-hex>] \
-  [--max-ttl <secs>]
+  [--max-ttl <secs>] \
+  [--allow-unlocked-memory true]
 
 # Issue a bootstrap token for one node's first certificate (admin key from stdin
 # or --admin-private)
@@ -1290,6 +1302,21 @@ address and the node's own post-quantum key. A renewal presents a still-valid
 certificate from this CA and keeps its tags. `--max-ttl` (default 30 days)
 caps every certificate's lifetime. Advertised routes are only issued offline,
 with `yip-ca sign-cert`.
+
+A signer keeps its unspent FROST nonces in memory of their own, locked into
+RAM (`mlock`), left out of core dumps (`MADV_DONTDUMP` on Linux,
+`MADV_NOCORE` on FreeBSD and DragonFly, `MAP_CONCEAL` on OpenBSD) and zeroed
+as each nonce is spent and when the signer stops on SIGTERM, SIGINT or a
+closed coordinator connection. SIGKILL or a crash skips that last wipe; the
+pages were never swapped or dumped, and the kernel frees them. It needs about
+16 KiB of locked memory. If it cannot lock it, the signer refuses to start
+and names `RLIMIT_MEMLOCK`: raise it (`LimitMEMLOCK=` in a systemd unit,
+`ulimit -l` in a shell) or grant `CAP_IPC_LOCK`. `--allow-unlocked-memory
+true` starts it anyway, with a warning that names the call that failed and
+the OS error, and says its nonces may be swapped out or dumped. On a platform
+with no way to keep pages out of a core dump (macOS, NetBSD) the flag is
+required. This is not protection against a restored VM snapshot, which
+restores the nonces with it.
 
 ---
 
