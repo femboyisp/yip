@@ -1,9 +1,11 @@
 #!/usr/bin/env bash
-# test-netem-lib.sh — netem-lib.sh and netem_probe.py: measured loss and
-# reorder against a profile's stated rates, and the invalid mark. Needs no
-# root: ip and tc are fakes, the probe runs on loopback. With
-# NETEM_REAL=1 (or when `unshare -Urn` works) it also measures real netem
-# in a user network namespace.
+# test-netem-lib.sh — netem-lib.sh and netem_probe.py: measured loss, batch
+# size and reorder against a profile's stated rates, and the invalid mark.
+# Needs no root: ip and tc are fakes, the probe runs on loopback. Where netem
+# works (as root, or in a user namespace) it also measures every profile of
+# run-chaos-compare.sh on a real wire, and the batch check's positive control.
+# NETEM_REAL=1 makes that part required: the test fails if it can't run (CI
+# runs it so, as root).
 set -euo pipefail
 TESTS_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # shellcheck source=./netem-lib.sh
@@ -24,6 +26,31 @@ grep -q '^TMPDIR_TEST="$(private_dir ' "$chaos" || fail "run-chaos-compare.sh: T
 ! grep -nE 'chmod +(0?7[0-7]7|1777|[ao]\+w)' "$chaos" || fail "run-chaos-compare.sh makes a directory world-writable"
 grep -q '^SCP_DIR="$(private_dir ' "$chaos" && grep -q '^chmod 0755 "$SCP_DIR"$' "$chaos" || fail "run-chaos-compare.sh: SCP_DIR"
 for f in RECORDS NETEM_RECORDS; do grep -q "^$f=\"\$TMPDIR_TEST/" "$chaos" || fail "$f is not in TMPDIR_TEST"; done
+# ZeroTier's homes are not in the 0700 folder (its daemon drops to its own user).
+grep -q 'ZT_ROOT="${TMPDIR_TEST}-zt"' "$TESTS_DIR/contenders-lib.sh" && grep -q 'mkdir -m 0711 "$ZT_ROOT"' "$TESTS_DIR/contenders-lib.sh" \
+    || fail "contenders-lib.sh: ZeroTier's folder"
+# Nor do the other root benchmark scripts, and none writes a fixed name in /tmp.
+for f in run-compare.sh run-iperf-compare.sh run-scp-compare.sh; do
+    grep -q '^TMPDIR_TEST="$(private_dir ' "$TESTS_DIR/$f" || fail "$f: TMPDIR_TEST is not a private_dir"
+done
+for f in "$TESTS_DIR"/*.sh "$TESTS_DIR"/../../../bin/yipd/tests/*.sh; do
+    case "$f" in */test-netem-lib.sh) continue ;; esac
+    ! grep -nE 'chmod +(-R +)?(0?7[0-7]7|1777|a\+rwX?|[ao]\+w)' "$f" || fail "$f makes something world-writable"
+    ! grep -nE '="?/(tmp|dev/shm)/[A-Za-z0-9_${}.-]+"?$' "$f" | grep -v mktemp || fail "$f uses a fixed path in /tmp"
+done
+
+echo "==> run-chaos-compare.sh: the wire, its profile list, its workflow"
+grep -q '^NETEM_WIRE=1$' "$chaos" || fail "run-chaos-compare.sh does not link its pairs through a wire"
+grep -q 'read -r ns dev <<<"$(netem_where $pair)"' "$chaos" || fail "apply_profile does not shape on the wire"
+! grep -nE '^ +make_pair "\$NS_[A-Z]+" .*_IP"$' "$TESTS_DIR/contenders-lib.sh" || fail "a make_pair failure is ignored"
+grep -q 'netem_wire_link "$NS_A" e0 "$NS_B" e0' "$TESTS_DIR/run-high-rtt.sh" || fail "run-high-rtt.sh has no wire"
+list="$(bash "$chaos" --list-profiles)"
+[ "$(wc -l <<<"$list")" = 11 ] || fail "--list-profiles: $list"
+grep -qP '^starlink\t1\t-\tdelay 20ms 6ms distribution normal loss gemodel 0.7576% 75% 100% 0%\trate 100mbit' <<<"$list" || fail "--list-profiles starlink: $list"
+grep -qP '^reorder\t0\t12.5\t.*\t-$' <<<"$list" || fail "--list-profiles reorder: $list"
+wf="$TESTS_DIR/../../../.github/workflows/chaos-benchmark.yml"
+for f in netem-lib.sh netem_probe.py; do grep -q "crates/yip-bench/tests/$f" "$wf" || fail "chaos-benchmark.yml paths: $f"; done
+grep -q 'ethtool' "$wf" || fail "chaos-benchmark.yml does not install ethtool"
 
 echo "==> netem_probe.py"
 python3 "$TESTS_DIR/netem_probe.py" selftest >/dev/null || fail "netem_probe selftest"
@@ -35,59 +62,101 @@ echo "==> qdisc_counts / counted_loss / netem_check"
 printf 'qdisc netem 1: root refcnt 2 limit 50000\n Sent 99000 bytes 990 pkt (dropped 30, overlimits 0 requeues 0)\nqdisc tbf 10: parent 1:1 rate 20Mbit\n Sent 99000 bytes 990 pkt (dropped 20, overlimits 4 requeues 0)\n' >"$TEMP_DIR/tc"
 c="$(qdisc_counts cat "$TEMP_DIR/tc")"
 [ "$c" = "990 30 20" ] || fail "qdisc_counts: $c"
-# 10 lost to netem (30 - the tbf's 20) of 1000.
-[ "$(counted_loss "0 0 0" "$c")" = "1.000 1000" ] || fail "counted_loss: $(counted_loss "0 0 0" "$c")"
+# 10 lost to netem (30 - the tbf's 20) of the 1020 netem took in.
+[ "$(counted_loss "0 0 0" "$c")" = "0.980 1020" ] || fail "counted_loss: $(counted_loss "0 0 0" "$c")"
+# Drops on the path outside netem count as loss: 10 + 5 of 1025.
+[ "$(counted_loss "0 0 0" "$c" 5)" = "1.463 1025" ] || fail "counted_loss with path drops: $(counted_loss "0 0 0" "$c" 5)"
 [ "$(counted_loss "$c" "$c")" = "N/A 0" ] || fail "counted_loss without packets"
-check() { [ "$(NETEM_TOL_PCT="${4:-20}" netem_check "$1" "$2" "$3")" = "$5" ] || fail "netem_check $1 $2 $3 tol ${4:-20}: want $5"; }
+# A child that dropped more than netem counted: never a negative loss.
+[ "$(counted_loss "0 0 0" "100 5 10")" = "N/A 105" ] || fail "negative loss: $(counted_loss "0 0 0" "100 5 10")"
+[ "$(netem_check 0 N/A 105)" = INVALID ] || fail "a negative count is not INVALID"
+[ "$(netem_sd_factor "delay 20ms 6ms distribution normal loss gemodel 0.7576% 75% 100% 0%")" = 1.281 ] || fail "sd factor starlink"
+[ "$(netem_sd_factor "loss gemodel 2.3196% 75% 100% 0% duplicate 0.5%")" = 1.260 ] || fail "sd factor wifi-lossy"
+[ "$(netem_sd_factor "delay 5ms loss 0.5%")" = 1 ] || fail "sd factor without gemodel"
+check() { [ "$(NETEM_TOL_PCT="${4:-20}" netem_check "$1" "$2" "$3" "${6:-1}")" = "$5" ] || fail "netem_check $1 $2 $3 tol ${4:-20} factor ${6:-1}: want $5"; }
 check 1 0.985 300000 20 ok
 check 1 0.000 300000 20 INVALID          # loss 1% 25%, measured
 check 3 0.033 300000 20 INVALID          # loss 3% 25%, measured
-check 1 1.25 300000 20 INVALID           # 25% off, more than 20% and 3 sd
-check 1 1.25 1000 20 ok                  # 3 sd of 1000 packets is 0.94%
+check 1 1.25 300000 20 INVALID           # 25% off, more than 20% and 4 sd
+check 1 1.25 1000 20 ok                  # 4 sd of 1000 packets is 1.26%
 check 12.5 5.19 20000 20 INVALID         # reorder 25% 50% gap 5, measured
 check 0 0.000 5000 20 ok
 check 0 0.020 5000 20 INVALID            # a lossless profile that lost
 check - 3.1 5000 20 n/a
-check 1 N/A 0 20 n/a
+check - N/A 0 20 n/a                     # nothing stated, nothing measured
+check 1 N/A 0 20 INVALID                 # stated, and the probe or counters gave nothing
+check 0 N/A 0 20 INVALID
+check 1 0.55 10000 20 INVALID            # 0.45 off; 4 sd of 10000 independent drops is 0.40
+check 1 0.55 10000 20 ok 1.281           # bursty (starlink): 4 sd is 0.51
+# The broken old specs still fail at the counts a run gets: 5000 packets for
+# loss (a profile's traffic is far more), the 4000-packet probe for reorder.
+check 1 0.001 5000 20 INVALID 1.281      # starlink's loss 1% 25%
+check 3 0.033 5000 20 INVALID 1.260      # wifi-lossy's loss 3% 25%
+check 12.5 5.19 4000 20 INVALID          # reorder 25% 50% gap 5
+check 2 0.010 4000 20 INVALID            # metro-congested's reorder 2% 25%
 
 echo "==> netem_begin / netem_end with fake ip and tc"
 mkdir "$TEMP_DIR/bin"
 cat >"$TEMP_DIR/bin/ip" <<'SH'
 #!/usr/bin/env bash
-# netns exec runs the command here, with underlay addresses on loopback.
+# netns exec runs the command here, with underlay addresses on loopback, and
+# device statistics from counters: each reading of rx_packets adds 1000, of
+# rx_bytes 1000 skbs of FAKE_SKB_BYTES. Drops stay 0, except FAKE_DROP=<dev>
+# <stat>, which adds 7 per reading.
 if [ "$1 $2" = "netns exec" ]; then
     ns="$3"; shift 3
+    if [ "$1" = cat ] && [[ "$2" == /sys/class/net/* ]]; then
+        stat="${2##*/}"
+        case "$stat" in
+            mtu) echo 1500 ;;
+            rx_packets|rx_bytes)
+                f="$FAKE_DIR/stat-$ns-$(tr / _ <<<"$2")"; n=$(( $(cat "$f" 2>/dev/null || echo 0) + 1 )); echo "$n" >"$f"
+                if [ "$stat" = rx_packets ]; then echo $((n * 1000)); else echo $((n * 1000 * ${FAKE_SKB_BYTES:-1300})); fi ;;
+            *) f="$FAKE_DIR/stat-$ns-$(tr / _ <<<"$2")"; n=$(( $(cat "$f" 2>/dev/null || echo 0) + 1 )); echo "$n" >"$f"
+               if [ "${FAKE_DROP:-}" = "${2#/sys/class/net/}" ]; then echo $((n * 7)); else echo 0; fi ;;
+        esac
+        exit 0
+    fi
     args=()
     for a in "$@"; do [[ "$a" =~ ^10\.[0-9.]+$ ]] && a=127.0.0.1; args+=("$a"); done
     NS="$ns" exec "${args[@]}"
 fi
 exit 0
 SH
-# Each reading adds 1000 packets offered; nsA loses 1% of them, nsB none.
+# Each reading adds 10000 packets offered; the wire's port towards B (A-B)
+# loses 1% of them, the one towards A almost none.
 cat >"$TEMP_DIR/bin/tc" <<'SH'
 #!/usr/bin/env bash
-f="$FAKE_DIR/tc-$NS"; n=$(( $(cat "$f" 2>/dev/null || echo 0) + 1 )); echo "$n" >"$f"
-case "$NS" in nsA) d=$((n * 10)) ;; *) d=$((n / 5)) ;; esac
+dev="${*: -1}"
+f="$FAKE_DIR/tc-$NS-$dev"; n=$(( $(cat "$f" 2>/dev/null || echo 0) + 1 )); echo "$n" >"$f"
+case "$dev" in wb) d=$((n * 100)) ;; *) d=$((n / 5)) ;; esac
 echo "qdisc netem 1: root refcnt 2 limit 50000"
-echo " Sent $((n * 100000)) bytes $((n * 1000 - d)) pkt (dropped $d, overlimits 0 requeues 0)"
+echo " Sent $((n * 1000000)) bytes $((n * 10000 - d)) pkt (dropped $d, overlimits 0 requeues 0)"
 SH
 chmod +x "$TEMP_DIR/bin/ip" "$TEMP_DIR/bin/tc"
 export FAKE_DIR="$TEMP_DIR"
-(
+# fake_profile <records file>: one profile through the fake wire.
+fake_profile() (
     PATH="$TEMP_DIR/bin:$PATH"
     NS_A=nsA NS_B=nsB VETH_A=va VETH_B=vb VETH_A_IP=10.9.0.1 VETH_B_IP=10.9.0.2
+    NETEM_AT=([nsA/va]="nsW wb" [nsB/vb]="nsW wa"); NETEM_INGRESS=([nsA/va]="nsW wa" [nsB/vb]="nsW wb")
     CONTENDER_CANONICAL=yip PROFILE=starlink PROBE_N=300 PROBE_PPS=3000 TMPDIR_TEST="$TEMP_DIR"
-    declare -A PROFILE_LOSS=([starlink]=1) PROFILE_REORDER=([starlink]=0)
-    NETEM_RECORDS="$TEMP_DIR/netem.tsv"; : >"$NETEM_RECORDS"
+    declare -A PROFILE_LOSS=([starlink]=1) PROFILE_REORDER=([starlink]=0) PROFILE_NETEM=([starlink]="loss gemodel 0.7576% 75% 100% 0%")
+    NETEM_RECORDS="$1"; : >"$NETEM_RECORDS"
     declare -A NETEM_INVALID
     netem_begin
     netem_end >"$TEMP_DIR/end.out"
-    [ "${NETEM_INVALID[yip/starlink]:-}" = 1 ] || fail "B-A lost nothing of a stated 1%: not marked invalid"
+    # Two cells, at least B-A voided, and the summary says so.
+    [ "$NETEM_CELLS_CHECKED" = 2 ] && [ "$NETEM_CELLS_INVALID" -ge 1 ] || fail "cell counts: $NETEM_CELLS_CHECKED $NETEM_CELLS_INVALID"
+    [[ "$(netem_void_summary)" == "netem: $NETEM_CELLS_INVALID of 2 cells INVALID (voided)" ]] || fail "void summary: $(netem_void_summary)"
+    [ "$NETEM_CELL_QUEUE_DROPS" = 0 ] || fail "queue drops without a tbf: $NETEM_CELL_QUEUE_DROPS"
+    [ "${NETEM_INVALID[yip/starlink]:-}" = 1 ] || fail "B-A lost nothing of a stated 1%: not marked invalid: $(cat "$TEMP_DIR/end.out")"
     netem_md >"$TEMP_DIR/md"
     netem_json >"$TEMP_DIR/json"
-) || exit 1
+)
+fake_profile "$TEMP_DIR/netem.tsv" || exit 1
 grep -q $'^yip\tstarlink\tA-B\t1\t1.000\t' "$TEMP_DIR/netem.tsv" || fail "A-B row: $(cat "$TEMP_DIR/netem.tsv")"
-grep -q $'^yip\tstarlink\tA-B\t1\t1.000\t[0-9]*\tok\t0\t0.000\t300\tok$' "$TEMP_DIR/netem.tsv" || fail "A-B checks: $(cat "$TEMP_DIR/netem.tsv")"
+grep -q $'^yip\tstarlink\tA-B\t1\t1.000\t[0-9]*\tok\t0\t0.000\t300\tok\t1300\tok\t0$' "$TEMP_DIR/netem.tsv" || fail "A-B checks: $(cat "$TEMP_DIR/netem.tsv")"
 grep -q $'^yip\tstarlink\tB-A\t1\t0.0[0-9]*\t[0-9]*\tINVALID\t' "$TEMP_DIR/netem.tsv" || fail "B-A row: $(cat "$TEMP_DIR/netem.tsv")"
 grep -q "| yip | starlink | B-A | 1 | 0.0" "$TEMP_DIR/md" && grep -q "| INVALID |" "$TEMP_DIR/md" || fail "md: $(cat "$TEMP_DIR/md")"
 { cat "$TEMP_DIR/json"; echo '"x": {}}}'; } | sed '1s/^/{/' | python3 -c '
@@ -95,20 +164,59 @@ import json, sys
 d = json.load(sys.stdin)
 rows = {r["direction"]: r for r in d["netem_checks"]}
 assert rows["A-B"]["loss_check"] == "ok" and rows["A-B"]["loss_measured_pct"] == 1.0, rows
+assert rows["A-B"]["skb_mean_bytes"] == 1300 and rows["A-B"]["skb_check"] == "ok", rows
+assert rows["A-B"]["drops_outside_netem"] == 0, rows
 assert rows["B-A"]["loss_check"] == "INVALID", rows
 ' || fail "json: $(cat "$TEMP_DIR/json")"
+# GSO batches into netem: the A-B loss is right, but its batch check fails.
+rm -f "$TEMP_DIR"/stat-* "$TEMP_DIR"/tc-*
+FAKE_SKB_BYTES=28000 fake_profile "$TEMP_DIR/netem-gso.tsv" || exit 1
+grep -q $'^yip\tstarlink\tA-B\t1\t1.000\t[0-9]*\tok\t.*\t28000\tINVALID\t0$' "$TEMP_DIR/netem-gso.tsv" || fail "GSO batches: $(cat "$TEMP_DIR/netem-gso.tsv")"
+# A drop on the wire counts in its own direction only, never in both: A-B
+# enters at wa (rx) and leaves at wb (tx), B-A enters at wb and leaves at wa.
+for drop in "wb/statistics/tx_dropped A-B" "wa/statistics/rx_dropped A-B" "wb/statistics/rx_dropped B-A" "wa/statistics/tx_dropped B-A"; do
+    read -r path dir <<<"$drop"
+    rm -f "$TEMP_DIR"/stat-* "$TEMP_DIR"/tc-*
+    FAKE_DROP="$path" fake_profile "$TEMP_DIR/netem-drop.tsv" || exit 1
+    for d in A-B B-A; do
+        want=0; [ "$d" = "$dir" ] && want=7
+        awk -F'\t' -v d="$d" -v w="$want" '$3 == d && $14 != w { exit 1 }' "$TEMP_DIR/netem-drop.tsv" \
+            || fail "a drop at $path: $d should count $want: $(cat "$TEMP_DIR/netem-drop.tsv")"
+    done
+done
+# Without a wire netem can't be checked: every cell is INVALID.
+(
+    PATH="$TEMP_DIR/bin:$PATH"
+    netem_cell_begin x nsA va
+    netem_cell_end x nsA va 0 "delay 5ms"
+    [ "$NETEM_CELL_SKB_CHECK" = INVALID ] && [ "$NETEM_CELL_VALID" = false ] || fail "no wire: $NETEM_CELL_SKB_CHECK $NETEM_CELL_VALID"
+) || exit 1
+# STRICT=1 turns any INVALID into a failure.
+( NETEM_ANY_INVALID=1; STRICT=1 netem_strict_status 2>/dev/null ) && fail "STRICT=1 passed an INVALID cell"
+( NETEM_ANY_INVALID=1; STRICT=0 netem_strict_status ) || fail "STRICT=0 failed"
+( NETEM_ANY_INVALID=0; STRICT=1 netem_strict_status ) || fail "STRICT=1 failed without an INVALID cell"
 
-echo "==> netem-check.sh with real netem in a user namespace"
-if unshare -Urn true 2>/dev/null && unshare -Urn tc qdisc add dev lo root netem delay 1ms 2>/dev/null; then
+echo "==> netem-check.sh: every profile of run-chaos-compare.sh on a real wire"
+if bash "$TESTS_DIR/netem-check.sh" --can-run; then
     out="$TEMP_DIR/real"
-    N_LOSS=100000 N_REORDER=4000 bash "$TESTS_DIR/netem-check.sh" \
-        "1|-|loss gemodel 0.7576% 75% 100% 0%" "3|-|loss gemodel 2.3196% 75% 100% 0%" \
-        "-|12.5|delay 10ms reorder 25% gap 5" "-|2|delay 15ms reorder 2%" >"$out" \
-        || fail "a profile spec is off its stated rate: $(cat "$out")"
+    bash "$TESTS_DIR/netem-check.sh" --gso-control >"$out" || fail "the batch check missed GSO batches: $(cat "$out")"
+    cat "$out"
+    # 20000 probe packets: reorder's 12.5% is then about 10 standard deviations
+    # from the 20% tolerance.
+    N_LOSS=100000 N_REORDER=20000 bash "$TESTS_DIR/netem-check.sh" --profiles >"$out" \
+        || fail "a profile is off its stated rates: $(cat "$out")"
+    cat "$out"
+    # metro-congested's reorder argument on its own, with enough packets that
+    # the 20% tolerance is about 4 standard deviations.
+    N_REORDER=40000 PPS=8000 bash "$TESTS_DIR/netem-check.sh" "-|2|delay 15ms reorder 2%" >"$out" \
+        || fail "reorder 2% is off its rate: $(cat "$out")"
+    cat "$out"
     N_LOSS=100000 bash "$TESTS_DIR/netem-check.sh" "1|-|loss 1% 25%" >"$out" \
         && fail "loss 1% 25% kept its rate: $(cat "$out")"
-    grep -q "| \`loss 1% 25%\` | 1 | 0.0" "$out" || fail "correlated loss row: $(cat "$out")"
+    grep -q "| \`loss 1% 25%\` | - | 1 | 0.0" "$out" || fail "correlated loss row: $(cat "$out")"
+elif [ "${NETEM_REAL:-0}" = 1 ]; then
+    fail "NETEM_REAL=1, but netem on a wire does not work here (root, or user namespaces with netem, needed)"
 else
-    echo "SKIP: no user namespaces with netem here"
+    echo "SKIP: netem on a wire does not work here (no root, no user namespaces with netem); NETEM_REAL=1 makes this a failure"
 fi
 echo "test-netem-lib: ok"

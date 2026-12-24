@@ -1,15 +1,32 @@
 #!/usr/bin/env bash
-# netem-lib.sh — what netem really did, against what a profile states.
+# netem-lib.sh — netem where it shapes single packets, and what it really did
+# against what a profile states.
 #
-# netem's correlation arguments (`loss 1% 25%`, `reorder 25% 50%`) do not keep
-# the stated rate: the kernel averages each random draw with the previous one,
-# so few draws fall below a small threshold, and `loss 1% 25%` drops almost
-# nothing. Profiles therefore state a rate, and every run measures it:
-#   loss    from the qdisc counters of each direction
+# Two ways netem misleads a benchmark, both measured on Linux 6.18:
+#   * A UDP GSO skb (yipd sends batches of up to 32 datagrams) goes through a
+#     qdisc whole and is only split after dequeue (validate_xmit_skb). So netem
+#     on the sender's own veth drops whole batches, and counts each as one drop
+#     against all its packets: with yipd, `loss 1%` there showed as 0.04% in
+#     the counters, while about 1% of datagrams went, in bursts of a batch.
+#     Turning the veth's offloads off doesn't change it. netem_wire_link puts
+#     netem in a namespace between the two ends instead (see there).
+#   * netem's correlation arguments (`loss 1% 25%`, `reorder 25% 50%`) don't
+#     keep the stated rate: the kernel averages each random draw with the
+#     previous one, so few draws fall below a small threshold, and `loss 1% 25%`
+#     drops almost nothing.
+# So profiles state a rate, and every cell measures it:
+#   loss    from netem's qdisc counters, plus drops elsewhere on the path
+#   batches mean bytes per skb entering netem, at most one Ethernet frame
 #   reorder from a sequenced probe through each direction (netem_probe.py)
-# and a measurement off by more than the tolerance marks the run invalid.
-#   NETEM_TOL_PCT=20   tolerance, % of the stated rate; never below three
-#                      binomial standard deviations for the packets counted
+# and a cell whose measurement is off is INVALID. With STRICT=1 a harness exits
+# non-zero if any cell is (netem_strict_status).
+#   NETEM_TOL_PCT=20   tolerance, % of the stated rate; never below four
+#                      standard deviations for the packets counted (wider for
+#                      bursty Gilbert-Elliott loss, see netem_sd_factor): a
+#                      right measurement fails about once in 16,000 checks.
+#                      The old correlated specs still fail at 5000 packets.
+# A cell voided by a failed check may be rerun, but every harness prints how
+# many cells it voided (netem_void_summary), so reruns can't hide a pattern.
 
 # private_dir [<base>]: a new directory, mode 0700 and owned by us, for
 # bookkeeping, keys and configs of a script that runs as root. A directory
@@ -42,27 +59,49 @@ qdisc_counts() {
         END { if (!seen) exit 1; printf "%d %d %d\n", sent, drop, child }'
 }
 
-# counted_loss <counts before> <counts after>: "<loss %> <packets offered>"
-# between two qdisc_counts readings ("N/A 0" without packets). netem's own
-# queue-limit drops count as loss too: keep the limit above the queue.
+# counted_loss <counts before> <counts after> [<drops elsewhere>]: "<loss %>
+# <packets offered>" between two qdisc_counts readings ("N/A 0" without
+# packets). Offered is everything netem took in: sent, lost, and what the tbf
+# under it dropped. netem's own queue-limit drops count as loss too: keep the
+# limit above the queue. Drops elsewhere on the path (netem_path_drops) count
+# as loss. A count that would make loss negative gives "N/A <packets>", which
+# is INVALID wherever a rate is stated.
 counted_loss() {
-    awk -v b="$1" -v a="$2" 'BEGIN {
+    awk -v b="$1" -v a="$2" -v extra="${3:-0}" 'BEGIN {
         split(b, x, " "); split(a, y, " ")
-        sent = y[1] - x[1]; lost = (y[2] - x[2]) - (y[3] - x[3])
-        if (sent + lost <= 0) { print "N/A 0"; exit }
-        printf "%.3f %d\n", 100 * lost / (sent + lost), sent + lost
+        sent = y[1] - x[1]; drop = y[2] - x[2]; lost = drop - (y[3] - x[3]) + extra
+        offered = sent + drop + extra
+        if (offered <= 0) { print "N/A 0"; exit }
+        if (lost < 0 || sent < 0) { printf "N/A %d\n", offered; exit }
+        printf "%.3f %d\n", 100 * lost / offered, offered
     }'
 }
 
-# netem_check <stated %> <measured %> <packets>: "ok", "INVALID" (off by more
-# than the tolerance), or "n/a" (nothing stated or measured).
+# netem_sd_factor <netem spec>: how much more a measured loss rate varies than
+# independent drops would. Gilbert-Elliott loss (`loss gemodel p r 100% 0%`)
+# comes in bursts: successive drops correlate with lambda = 1 - p - r, and the
+# standard deviation grows by sqrt((1 + lambda) / (1 - lambda)), 1.28 for
+# starlink's spec. 1 for anything else.
+netem_sd_factor() {
+    awk '{
+        for (i = 1; i < NF; i++) if ($i == "gemodel") { p = $(i + 1); r = $(i + 2) }
+        if (p == "") { print 1; exit }
+        sub(/%/, "", p); sub(/%/, "", r); l = 1 - p / 100 - r / 100
+        printf "%.3f\n", (l > -1 && l < 1) ? sqrt((1 + l) / (1 - l)) : 1
+    }' <<<"$1"
+}
+
+# netem_check <stated %> <measured %> <packets> [<sd factor>]: "ok",
+# "INVALID" (off by more than the tolerance, or a rate is stated and nothing
+# was measured), or "n/a" (nothing stated).
 netem_check() {
-    awk -v s="$1" -v m="$2" -v n="$3" -v rel="${NETEM_TOL_PCT:-20}" 'BEGIN {
-        if (s == "" || s == "-" || m == "N/A" || n + 0 <= 0) { print "n/a"; exit }
+    awk -v s="$1" -v m="$2" -v n="$3" -v f="${4:-1}" -v rel="${NETEM_TOL_PCT:-20}" 'BEGIN {
+        if (s == "" || s == "-") { print "n/a"; exit }
+        if (m == "N/A" || m == "" || n + 0 <= 0) { print "INVALID"; exit }
         p = s / 100
         tol = s * rel / 100
-        sd3 = 300 * sqrt(p * (1 - p) / n)
-        if (sd3 > tol) tol = sd3
+        sd4 = 400 * f * sqrt(p * (1 - p) / n)
+        if (sd4 > tol) tol = sd4
         d = m - s; if (d < 0) d = -d
         print (d <= tol ? "ok" : "INVALID")
     }'
@@ -71,20 +110,183 @@ netem_check() {
 # probe_field <netem_probe.py line> <key>
 probe_field() { grep -oP "(^| )$2=\\K[^ ]+" <<<"$1" || echo N/A; }
 
+# ── the wire ────────────────────────────────────────────────────────────────
+# netem_wire_link <nsA> <vethA> <nsB> <vethB>: connect two namespaces through a
+# third, the wire: vethA -- wa [bridge br0] wb -- vethB. Each end's veth has
+# its offloads off, so it splits every GSO batch before the batch crosses,
+# and the wire's ports have GRO off, so nothing joins them again: netem on a
+# port's egress shapes single frames, as a real link would. netem for traffic
+# leaving vethA goes on wb (netem_where), and the reverse on wa. The extra hop
+# adds no qdisc of its own; ping across a clean wire took 0.02 ms longer.
+# The wire namespace is "<nsA>w" (netem_wire_ns); deleting it deletes both
+# links. Exits non-zero if any offload stays on (read back with ethtool -k).
+declare -A NETEM_AT NETEM_INGRESS
+netem_wire_ns() { echo "${1}w"; }
+netem_wire_link() {
+    local nsA="$1" vA="$2" nsB="$3" vB="$4" w d
+    w="$(netem_wire_ns "$nsA")"
+    ip netns del "$w" 2>/dev/null || true
+    ip netns exec "$nsA" ip link del "$vA" 2>/dev/null || true
+    ip netns exec "$nsB" ip link del "$vB" 2>/dev/null || true
+    ip netns add "$w" || return 1
+    ip link add "$vA" netns "$nsA" type veth peer name wa netns "$w" || return 1
+    ip link add "$vB" netns "$nsB" type veth peer name wb netns "$w" || return 1
+    ip netns exec "$w" sysctl -qw net.ipv6.conf.all.disable_ipv6=1 net.ipv6.conf.default.disable_ipv6=1 2>/dev/null || true
+    ip netns exec "$w" ip link add br0 type bridge || return 1
+    for d in wa wb; do
+        ip netns exec "$w" ip link set "$d" master br0 || return 1
+        netem_offloads_off "$w" "$d" || return 1
+        ip netns exec "$w" ip link set dev "$d" txqueuelen 10000
+        ip netns exec "$w" ip link set "$d" up
+    done
+    ip netns exec "$w" ip link set br0 up
+    ip netns exec "$w" ip link set lo up
+    netem_offloads_off "$nsA" "$vA" || return 1
+    netem_offloads_off "$nsB" "$vB" || return 1
+    NETEM_AT["$nsA/$vA"]="$w wb"; NETEM_AT["$nsB/$vB"]="$w wa"
+    NETEM_INGRESS["$nsA/$vA"]="$w wa"; NETEM_INGRESS["$nsB/$vB"]="$w wb"
+}
+
+# netem_offloads_off <ns> <dev>: GSO, TSO, UDP segmentation and GRO off, read
+# back; fails naming the first that stays on. A kernel without a feature has
+# no line for it, which is fine: it cannot do it either.
+netem_offloads_off() {
+    local k f line
+    ip netns exec "$1" ethtool -K "$2" gso off tso off tx-udp-segmentation off gro off >/dev/null 2>&1 || true
+    if ! k="$(ip netns exec "$1" ethtool -k "$2" 2>&1)"; then
+        echo "[error] ethtool -k $2 in $1 failed: $k" >&2
+        return 1
+    fi
+    for f in generic-segmentation-offload tcp-segmentation-offload tx-udp-segmentation generic-receive-offload; do
+        line="$(grep "^$f:" <<<"$k" || true)"
+        if [ -n "$line" ] && [[ "$line" != "$f: off"* ]]; then
+            echo "[error] $1/$2: could not turn $f off ($line); netem would see GSO batches" >&2
+            return 1
+        fi
+    done
+}
+
+# netem_where <ns> <veth>: "<ns> <dev>", where the netem for traffic leaving
+# that veth goes: the wire's far port, or the veth itself without a wire.
+netem_where() { echo "${NETEM_AT["$1/$2"]:-$1 $2}"; }
+
+# netem_dev_stat <ns> <dev> <statistic>: /sys/class/net/<dev>/statistics/<statistic>
+netem_dev_stat() { ip netns exec "$1" cat "/sys/class/net/$2/statistics/$3" 2>/dev/null || echo 0; }
+
+# netem_path_counts <ns> <veth>: "<skbs in> <bytes in> <drops>" for traffic
+# leaving the veth through a wire: what entered the wire's near port (one per
+# skb: what netem sees, as GRO is off), and the drops on the way outside netem
+# in that direction only: the sender's veth (tx), the near port (rx), the far
+# port (tx). A frame the receiver's backlog has no room for counts on the far
+# port (veth_xmit), so the hop's own capacity drops are all here. The
+# receiver's own rx_dropped is left out: it also counts frames netem's corrupt
+# made undeliverable, which are the profile's.
+# "N/A N/A N/A" without a wire.
+netem_path_counts() {
+    local in w a b
+    in="${NETEM_INGRESS["$1/$2"]:-}"
+    if [ -z "$in" ]; then echo "N/A N/A N/A"; return; fi
+    read -r w a <<<"$in"; read -r _ b <<<"$(netem_where "$1" "$2")"
+    echo "$(netem_dev_stat "$w" "$a" rx_packets) $(netem_dev_stat "$w" "$a" rx_bytes)" \
+        "$(( $(netem_dev_stat "$1" "$2" tx_dropped) + $(netem_dev_stat "$w" "$a" rx_dropped) \
+            + $(netem_dev_stat "$w" "$b" tx_dropped) ))"
+}
+
+# netem_cell_begin <key> <ns> <veth> / netem_cell_end <key> <ns> <veth>
+# <stated loss %> [<netem spec>]: what netem did to traffic leaving the veth
+# between the two calls. netem_cell_end sets
+#   NETEM_CELL_LOSS     measured loss % (netem's drops and drops elsewhere)
+#   NETEM_CELL_PACKETS  packets offered
+#   NETEM_CELL_SKB      mean bytes per skb entering netem (N/A without a wire)
+#   NETEM_CELL_DROPS    drops on the path outside netem
+#   NETEM_CELL_QUEUE_DROPS  drops by the qdisc under netem (a tbf's full queue:
+#                       congestion, not loss)
+#   NETEM_CELL_LOSS_CHECK, NETEM_CELL_SKB_CHECK   ok / INVALID / n/a
+#   NETEM_CELL_VALID    true, or false if either check is INVALID
+# and NETEM_ANY_INVALID=1 when false; NETEM_CELLS_CHECKED and
+# NETEM_CELLS_INVALID count the cells. The batch check fails if the mean is
+# above one frame (the port's MTU plus 14 bytes of Ethernet header), if
+# nothing entered, or without a wire, where netem can't be checked at all.
+declare -A NETEM_CB_Q NETEM_CB_P
+NETEM_ANY_INVALID=0
+NETEM_CELLS_CHECKED=0
+NETEM_CELLS_INVALID=0
+netem_cell_begin() {
+    local wns wdev
+    read -r wns wdev <<<"$(netem_where "$2" "$3")"
+    NETEM_CB_Q["$1"]="$(qdisc_counts ip netns exec "$wns" tc -s qdisc show dev "$wdev" || echo "N/A")"
+    NETEM_CB_P["$1"]="$(netem_path_counts "$2" "$3")"
+}
+netem_cell_end() {
+    local key="$1" ns="$2" veth="$3" stated="$4" spec="${5:-}" wns wdev q0 q1 p1 mtu in_dev
+    local -a p0a p1a
+    read -r wns wdev <<<"$(netem_where "$ns" "$veth")"
+    q0="${NETEM_CB_Q[$key]:-N/A}"
+    q1="$(qdisc_counts ip netns exec "$wns" tc -s qdisc show dev "$wdev" || echo "N/A")"
+    p1="$(netem_path_counts "$ns" "$veth")"
+    read -r -a p0a <<<"${NETEM_CB_P[$key]:-N/A N/A N/A}"; read -r -a p1a <<<"$p1"
+    NETEM_CELL_SKB="N/A"; NETEM_CELL_DROPS="N/A"
+    local drops=0 skbs=0
+    if [ "${p0a[0]}" != N/A ] && [ "${p1a[0]}" != N/A ]; then
+        skbs=$((p1a[0] - p0a[0])); drops=$((p1a[2] - p0a[2])); NETEM_CELL_DROPS="$drops"
+        [ "$skbs" -gt 0 ] && NETEM_CELL_SKB=$(((p1a[1] - p0a[1]) / skbs))
+    fi
+    NETEM_CELL_QUEUE_DROPS=N/A
+    if [ "$q0" = N/A ] || [ "$q1" = N/A ]; then
+        NETEM_CELL_LOSS="N/A"; NETEM_CELL_PACKETS=0
+    else
+        NETEM_CELL_QUEUE_DROPS=$(( $(cut -d' ' -f3 <<<"$q1") - $(cut -d' ' -f3 <<<"$q0") ))
+        read -r NETEM_CELL_LOSS NETEM_CELL_PACKETS <<<"$(counted_loss "$q0" "$q1" "$drops")"
+    fi
+    NETEM_CELL_LOSS_CHECK="$(netem_check "$stated" "$NETEM_CELL_LOSS" "$NETEM_CELL_PACKETS" "$(netem_sd_factor "$spec")")"
+    NETEM_CELL_SKB_CHECK=INVALID
+    if [ "$NETEM_CELL_SKB" != N/A ]; then
+        read -r _ in_dev <<<"${NETEM_INGRESS["$ns/$veth"]}"
+        mtu="$(ip netns exec "$wns" cat "/sys/class/net/$in_dev/mtu" 2>/dev/null || echo 1500)"
+        [ "$NETEM_CELL_SKB" -le $((mtu + 14)) ] && NETEM_CELL_SKB_CHECK=ok
+    fi
+    NETEM_CELL_VALID=true
+    NETEM_CELLS_CHECKED=$((NETEM_CELLS_CHECKED + 1))
+    if [ "$NETEM_CELL_LOSS_CHECK" = INVALID ] || [ "$NETEM_CELL_SKB_CHECK" = INVALID ]; then
+        NETEM_CELL_VALID=false; NETEM_ANY_INVALID=1
+        NETEM_CELLS_INVALID=$((NETEM_CELLS_INVALID + 1))
+    fi
+}
+
+# netem_void_summary: "netem: <invalid> of <checked> cells INVALID (voided)",
+# always printed, so a voided-and-rerun pattern stays visible.
+netem_void_summary() {
+    echo "netem: $NETEM_CELLS_INVALID of $NETEM_CELLS_CHECKED cells INVALID (voided)"
+}
+
+# netem_strict_status: with STRICT=1, 1 (and a message) if any cell was
+# INVALID; else 0.
+netem_strict_status() {
+    if [ "${STRICT:-0}" = 1 ] && [ "$NETEM_ANY_INVALID" = 1 ]; then
+        echo "[fail] STRICT=1: netem was off its stated rates or saw GSO batches in $NETEM_CELLS_INVALID of $NETEM_CELLS_CHECKED cells (INVALID above)" >&2
+        return 1
+    fi
+    return 0
+}
+
 # ── per profile, in run-chaos-compare.sh ─────────────────────────────────────
 # These use the caller's NS_A NS_B VETH_A VETH_B VETH_A_IP VETH_B_IP,
-# CONTENDER_CANONICAL, PROFILE, PROFILE_LOSS / PROFILE_REORDER (stated %, "-"
-# for nothing stated), PROBE_N, PROBE_PPS, TMPDIR_TEST, NETEM_RECORDS (a TSV
-# file) and NETEM_INVALID (an associative array, "<contender>/<profile>").
+# CONTENDER_CANONICAL, PROFILE, PROFILE_NETEM, PROFILE_LOSS / PROFILE_REORDER
+# (stated %, "-" for nothing stated), PROBE_N, PROBE_PPS, TMPDIR_TEST,
+# NETEM_RECORDS (a TSV file) and NETEM_INVALID (an associative array,
+# "<contender>/<profile>").
 NETEM_PROBE="${NETEM_PROBE:-$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/netem_probe.py}"
 
-# netem_begin: qdisc counters of both directions, and the reorder probe through
-# each (A->B is the egress of A's veth). netem_end: the loss each direction
-# dropped since, checked with the probe's reorder against the profile's stated
-# rates; one NETEM_RECORDS row per direction.
+# netem_begin: a cell for each direction (A-B is traffic leaving A's veth),
+# and the reorder probe through each. netem_end: what each direction did since,
+# checked against the profile's stated rates; one NETEM_RECORDS row per
+# direction:
+#   contender profile direction loss_stated loss packets loss_check
+#   reorder_stated reorder probe_packets reorder_check skb_bytes skb_check
+#   drops_outside_netem
 netem_begin() {
-    NETEM_C0_A="$(qdisc_counts ip netns exec "$NS_A" tc -s qdisc show dev "$VETH_A")"
-    NETEM_C0_B="$(qdisc_counts ip netns exec "$NS_B" tc -s qdisc show dev "$VETH_B")"
+    netem_cell_begin A-B "$NS_A" "$VETH_A"
+    netem_cell_begin B-A "$NS_B" "$VETH_B"
     NETEM_REO_AB="$(netem_probe_dir "$NS_A" "$NS_B" "$VETH_B_IP")"
     NETEM_REO_BA="$(netem_probe_dir "$NS_B" "$NS_A" "$VETH_A_IP")"
 }
@@ -99,23 +301,24 @@ netem_probe_dir() {
     cat "$out"
 }
 netem_end() {
-    local dir c0 c1 probe loss n reo rn lc rc s_loss="${PROFILE_LOSS[$PROFILE]}" s_reo="${PROFILE_REORDER[$PROFILE]}"
+    local dir ns veth probe reo rn rc valid s_loss="${PROFILE_LOSS[$PROFILE]}" s_reo="${PROFILE_REORDER[$PROFILE]}"
+    local spec="${PROFILE_NETEM[$PROFILE]:-}"
     for dir in A-B B-A; do
-        if [ "$dir" = A-B ]; then
-            c0="$NETEM_C0_A"; probe="$NETEM_REO_AB"
-            c1="$(qdisc_counts ip netns exec "$NS_A" tc -s qdisc show dev "$VETH_A")"
-        else
-            c0="$NETEM_C0_B"; probe="$NETEM_REO_BA"
-            c1="$(qdisc_counts ip netns exec "$NS_B" tc -s qdisc show dev "$VETH_B")"
-        fi
-        read -r loss n <<<"$(counted_loss "$c0" "$c1")"
+        if [ "$dir" = A-B ]; then ns="$NS_A"; veth="$VETH_A"; probe="$NETEM_REO_AB"
+        else ns="$NS_B"; veth="$VETH_B"; probe="$NETEM_REO_BA"; fi
+        netem_cell_end "$dir" "$ns" "$veth" "$s_loss" "$spec"
+        valid="$NETEM_CELL_VALID"
         reo="$(probe_field "$probe" reordered_pct)"; rn="$(probe_field "$probe" received)"
-        lc="$(netem_check "$s_loss" "$loss" "$n")"; rc="$(netem_check "$s_reo" "$reo" "$rn")"
-        printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$CONTENDER_CANONICAL" "$PROFILE" "$dir" \
-            "$s_loss" "$loss" "$n" "$lc" "$s_reo" "$reo" "$rn" "$rc" >> "$NETEM_RECORDS"
-        echo "[$CONTENDER_CANONICAL] [$PROFILE] netem $dir: loss stated ${s_loss}% measured ${loss}% of $n ($lc);" \
-            "reorder stated ${s_reo}% measured ${reo}% of $rn ($rc)"
-        if [ "$lc" = INVALID ] || [ "$rc" = INVALID ]; then
+        rc="$(netem_check "$s_reo" "$reo" "$rn")"
+        if [ "$rc" = INVALID ] && [ "$valid" = true ]; then
+            valid=false; NETEM_ANY_INVALID=1; NETEM_CELLS_INVALID=$((NETEM_CELLS_INVALID + 1))
+        fi
+        printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$CONTENDER_CANONICAL" "$PROFILE" "$dir" \
+            "$s_loss" "$NETEM_CELL_LOSS" "$NETEM_CELL_PACKETS" "$NETEM_CELL_LOSS_CHECK" "$s_reo" "$reo" "$rn" "$rc" \
+            "$NETEM_CELL_SKB" "$NETEM_CELL_SKB_CHECK" "$NETEM_CELL_DROPS" >> "$NETEM_RECORDS"
+        echo "[$CONTENDER_CANONICAL] [$PROFILE] netem $dir: loss stated ${s_loss}% measured ${NETEM_CELL_LOSS}% of $NETEM_CELL_PACKETS ($NETEM_CELL_LOSS_CHECK);" \
+            "reorder stated ${s_reo}% measured ${reo}% of $rn ($rc); ${NETEM_CELL_SKB} bytes/skb ($NETEM_CELL_SKB_CHECK); ${NETEM_CELL_DROPS} dropped outside netem"
+        if [ "$valid" = false ]; then
             NETEM_INVALID["$CONTENDER_CANONICAL/$PROFILE"]=1
         fi
     done
@@ -125,11 +328,11 @@ netem_end() {
 netem_md() {
     echo "### What netem did"
     echo ""
-    echo "Stated against measured, per direction (A-B: egress of the server's veth). Loss from the qdisc counters over the whole profile (a tbf child's drops left out), reorder from a ${PROBE_N}-packet probe at ${PROBE_PPS} packets/s. A measurement more than ${NETEM_TOL_PCT:-20}% of the stated rate (and three standard deviations) off is INVALID; - means nothing stated."
+    echo "Stated against measured, per direction (A-B: traffic leaving the server's veth), over the whole profile. Loss: netem's qdisc counters (a tbf child's drops left out) plus drops on the path outside netem. Bytes/skb: the mean size of what entered netem, at most one frame (MTU + 14), or netem dropped GSO batches whole. Reorder: a ${PROBE_N}-packet probe at ${PROBE_PPS} packets/s. A rate more than ${NETEM_TOL_PCT:-20}% of the stated one (and four standard deviations, wider for bursty loss) off is INVALID, and so is a stated rate nothing measured; - means nothing stated. An INVALID profile's results are left out of every table."
     echo ""
-    echo "| contender | profile | direction | loss stated % | loss measured % | packets | check | reorder stated % | reorder measured % | packets | check |"
-    echo "|---|---|---|---|---|---|---|---|---|---|---|"
-    awk -F'\t' '{ printf "| %s | %s | %s | %s | %s | %s | %s | %s | %s | %s | %s |\n", $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11 }' "$NETEM_RECORDS"
+    echo "| contender | profile | direction | loss stated % | loss measured % | packets | check | reorder stated % | reorder measured % | packets | check | bytes/skb | check | dropped outside netem |"
+    echo "|---|---|---|---|---|---|---|---|---|---|---|---|---|---|"
+    awk -F'\t' '{ printf "| %s | %s | %s | %s | %s | %s | %s | %s | %s | %s | %s | %s | %s | %s |\n", $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14 }' "$NETEM_RECORDS"
     echo ""
 }
 
@@ -140,7 +343,7 @@ netem_json() {
     BEGIN { printf "  \"netem_checks\": [\n"; first = 1 }
     {
         if (!first) printf ",\n"; first = 0
-        printf "    {\"contender\": \"%s\", \"profile\": \"%s\", \"direction\": \"%s\", \"loss_stated_pct\": %s, \"loss_measured_pct\": %s, \"loss_packets\": %s, \"loss_check\": \"%s\", \"reorder_stated_pct\": %s, \"reorder_measured_pct\": %s, \"reorder_packets\": %s, \"reorder_check\": \"%s\"}", $1, $2, $3, num($4), num($5), num($6), $7, num($8), num($9), num($10), $11
+        printf "    {\"contender\": \"%s\", \"profile\": \"%s\", \"direction\": \"%s\", \"loss_stated_pct\": %s, \"loss_measured_pct\": %s, \"loss_packets\": %s, \"loss_check\": \"%s\", \"reorder_stated_pct\": %s, \"reorder_measured_pct\": %s, \"reorder_packets\": %s, \"reorder_check\": \"%s\", \"skb_mean_bytes\": %s, \"skb_check\": \"%s\", \"drops_outside_netem\": %s}", $1, $2, $3, num($4), num($5), num($6), $7, num($8), num($9), num($10), $11, num($12), $13, num($14)
     }
     END { printf "\n  ],\n  \"profiles\": {\n" }' "$NETEM_RECORDS"
 }

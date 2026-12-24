@@ -324,7 +324,7 @@ EOF
     ip netns exec "$ns_b" ip link set lo up
 
     local tcpdump_pid
-    ip netns exec "$ns_b" tcpdump -nn -i "$veth_b" -w "$pcap_out" -U "udp port $port" \
+    ip netns exec "$ns_b" tcpdump -Z root -nn -i "$veth_b" -w "$pcap_out" -U "udp port $port" \
         >"$tmp_dir/tcpdump.log" 2>&1 &
     tcpdump_pid=$!
     register_pid "$tcpdump_pid"
@@ -482,7 +482,7 @@ EOF
     ip netns exec "$ns_b" ip link set lo up
 
     local tcpdump_pid
-    ip netns exec "$ns_b" tcpdump -nn -i "$veth_b" -w "$pcap_out" -U "udp port $port" \
+    ip netns exec "$ns_b" tcpdump -Z root -nn -i "$veth_b" -w "$pcap_out" -U "udp port $port" \
         >"$tmp_dir/tcpdump.log" 2>&1 &
     tcpdump_pid=$!
     register_pid "$tcpdump_pid"
@@ -643,7 +643,7 @@ EOF
     ip netns exec "$ns_b" ip link set lo up
 
     local tcpdump_pid
-    ip netns exec "$ns_b" tcpdump -nn -i "$veth_b" -w "$pcap_out" -U "tcp port $port" \
+    ip netns exec "$ns_b" tcpdump -Z root -nn -i "$veth_b" -w "$pcap_out" -U "tcp port $port" \
         >"$tmp_dir/tcpdump.log" 2>&1 &
     tcpdump_pid=$!
     register_pid "$tcpdump_pid"
@@ -880,7 +880,7 @@ EOF
     sleep 0.5
 
     local tcpdump_pid
-    ip netns exec "$ns_a" tcpdump -nn -i "$veth_a_n" -w "$pcap_out" -U "tcp port $rdv_tcp_port" \
+    ip netns exec "$ns_a" tcpdump -Z root -nn -i "$veth_a_n" -w "$pcap_out" -U "tcp port $rdv_tcp_port" \
         >"$tmp_dir/tcpdump.log" 2>&1 &
     tcpdump_pid=$!
     register_pid "$tcpdump_pid"
@@ -1529,8 +1529,10 @@ main() {
     done
 
     # Resolve output directory
+    local own_out_dir=false
     if [ -z "$out_dir" ]; then
         out_dir="$(mktemp -d /tmp/yipd-multi-dpi-oracle.XXXXXX)"
+        own_out_dir=true
     else
         mkdir -p "$out_dir"
     fi
@@ -1574,11 +1576,12 @@ main() {
                 exit 1
             fi
 
+            # tcpdump runs with -Z root, so it writes its pcaps without
+            # dropping to another user, and no folder needs to be writable by
+            # anyone but root.
             mkdir -p "$out_dir"
-            chmod 777 "$out_dir" 2>/dev/null || true
             local pcap_capture_dir="$out_dir/pcaps"
             mkdir -p "$pcap_capture_dir"
-            chmod 777 "$pcap_capture_dir" 2>/dev/null || true
             obf_pcap="$pcap_capture_dir/raw-obf.pcap"
             quic_pcap="$pcap_capture_dir/quic.pcap"
             tls_pcap="$pcap_capture_dir/tls.pcap"
@@ -1597,7 +1600,12 @@ main() {
             echo "[capture 4/4] relay -> $relay_pcap"
             capture_relay "$yipd_bin" "$rdv_bin" "$relay_pcap"
 
-            chmod -R a+rwX "$out_dir" 2>/dev/null || true
+            # Readable, not writable, by the user who asked for the run. Only
+            # in a folder made here: in one the caller gave, a file could be
+            # a link to one elsewhere.
+            if [ "$own_out_dir" = true ]; then
+                chmod -R u=rwX,go=rX "$out_dir" 2>/dev/null || true
+            fi
             echo "=== Live Netns Captures Completed ==="
         else
             echo "Error: no PCAP inputs provided and no yipd binary specified."

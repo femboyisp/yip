@@ -7,8 +7,23 @@
 # the wire than it should on a clean path.
 #
 # Unlike run-iperf-compare.sh this caps the link rate, so redundancy costs
-# goodput as it does on a real path, and it turns NIC offloads off on the
-# underlay, so netem drops packets rather than whole GSO trains.
+# goodput as it does on a real path. Each cell runs in two setups (SETUPS):
+#   veth  netem (with its `rate`) on each end's own veth, offloads off, as
+#         before: the gating setup. yipd's GSO batches reach netem whole, so
+#         it draws loss once per batch, in bursts of up to 32 datagrams, and a
+#         full queue holds yipd back through its socket buffer.
+#   wire  netem in a wire namespace between the ends (netem_wire_link in
+#         netem-lib.sh), where every packet is single, with the rate in a tbf
+#         under it. A queue the sender overfills drops packets there, as at a
+#         real bottleneck. Measured and reported, NOT GATING YET: yipd adds
+#         repair for drops at a full queue, which pushes the clean-path wire
+#         ratio above MAX_CLEAN_WIRE_RATIO. Once a yipd meets the ratio on the
+#         wire, the wire becomes the gate. Each wire run checks that netem saw
+#         single packets and dropped the stated share of them; a run that
+#         fails either is INVALID (netem_valid false, numbers left out of the
+#         table, and with STRICT=1 the script exits 1). Each wire run also
+#         records the queue (bytes and ms), the bandwidth-delay product and
+#         the drops at the queue.
 #
 # Usage: sudo run-high-rtt.sh <path-to-yipd>
 #   RTTS="100 200 300"     round trips, ms (even numbers)
@@ -19,18 +34,25 @@
 #   SHARDS=1               yipd shards
 #   ASSERT=false           enforce thresholds
 #   OUTPUT_JSON=           write results here
+#   STRICT=0               1: exit 1 if any wire run is INVALID
+#   SETUPS="veth wire"     which setups run (see above)
+#   WIRE_QUEUE_MS=         the wire's tbf queue, ms at RATE_MBIT (default: as
+#                          deep as the veth setup's, 2*(rtt+50) - rtt/2)
 #   EVIDENCE_DIR=          for each bad run, keep the inner TCP's state sampled
 #                          every 200 ms, the iperf3 output and both yipd logs here
 set -euo pipefail
 
 # shellcheck source=./warmup-lib.sh
 source "$(dirname "${BASH_SOURCE[0]}")/warmup-lib.sh"
+# shellcheck source=./netem-lib.sh
+source "$(dirname "${BASH_SOURCE[0]}")/netem-lib.sh"
 
 YIPD="${1:?usage: run-high-rtt.sh <path-to-yipd>}"
 RTTS="${RTTS:-100 200 300}"
 LOSSES="${LOSSES:-0 1 5 10}"
 CCS="${CCS:-cubic bbr}"
 RATE_MBIT="${RATE_MBIT:-200}"
+SETUPS="${SETUPS:-veth wire}"
 DURATION="${DURATION:-20}"
 RUNS="${RUNS:-1}"
 SHARDS="${SHARDS:-1}"
@@ -71,6 +93,7 @@ cleanup() {
     sleep 0.3
     ip netns del "$NS_A" 2>/dev/null || true
     ip netns del "$NS_B" 2>/dev/null || true
+    ip netns del "$(netem_wire_ns "$NS_A")" 2>/dev/null || true
     rm -rf -- "$WORK"
 }
 trap cleanup EXIT
@@ -100,28 +123,65 @@ write_config b.conf "$KEYS_B" "$KEYS_A" 10.0.0.2 10.0.0.1 true
 
 ip netns add "$NS_A"
 ip netns add "$NS_B"
-ip link add e0 netns "$NS_A" type veth peer name e0 netns "$NS_B"
-in_a ip addr add 10.0.0.1/24 dev e0
-in_b ip addr add 10.0.0.2/24 dev e0
 for run in in_a in_b; do
     $run ip link set lo up
-    $run ip link set e0 up
-    $run ethtool -K e0 gso off tso off tx-udp-segmentation off gro off >/dev/null 2>&1 ||
-        echo "[note] could not disable underlay offloads"
     $run sysctl -qw net.ipv4.tcp_rmem="4096 131072 67108864"
     $run sysctl -qw net.ipv4.tcp_wmem="4096 65536 67108864"
     $run sysctl -qw net.ipv4.tcp_no_metrics_save=1
 done
 
+# link_setup <veth|wire>: e0 in each namespace, directly or through the wire.
+link_setup() {
+    ip netns del "$(netem_wire_ns "$NS_A")" 2>/dev/null || true
+    in_a ip link del e0 2>/dev/null || true
+    in_b ip link del e0 2>/dev/null || true
+    NETEM_AT=(); NETEM_INGRESS=()
+    if [ "$1" = wire ]; then
+        netem_wire_link "$NS_A" e0 "$NS_B" e0 || { echo "[error] could not build the wire between $NS_A and $NS_B" >&2; exit 2; }
+    else
+        ip link add e0 netns "$NS_A" type veth peer name e0 netns "$NS_B"
+        netem_offloads_off "$NS_A" e0 && netem_offloads_off "$NS_B" e0 || exit 2
+    fi
+    in_a ip addr add 10.0.0.1/24 dev e0
+    in_b ip addr add 10.0.0.2/24 dev e0
+    in_a ip link set e0 up
+    in_b ip link set e0 up
+}
+
 set_path() { # <rtt ms> <loss %>
-    local run limit
-    # One round trip of packets at line rate, at least 1000, for the queue; the
-    # same again because netem's limit also counts packets in its delay line.
-    limit=$((RATE_MBIT * 1000 * ($1 + 50) / 1400 / 8))
-    [ "$limit" -ge 1000 ] || limit=1000
-    for run in in_a in_b; do
-        $run tc qdisc replace dev e0 root netem \
-            delay "$(($1 / 2))ms" loss "$2%" rate "${RATE_MBIT}mbit" limit "$((limit * 2))"
+    local limit burst ns dev
+    if [ "$SETUP" = veth ]; then
+        # As on main: netem with its own rate on each end's veth. One round
+        # trip plus 50 ms of packets at line rate, at least 1000, for the
+        # queue; the same again because netem's limit also counts packets in
+        # its delay line.
+        limit=$((RATE_MBIT * 1000 * ($1 + 50) / 1400 / 8))
+        [ "$limit" -ge 1000 ] || limit=1000
+        QUEUE_MS=$((2 * ($1 + 50) - $1 / 2))
+        for ns in "$NS_A" "$NS_B"; do
+            ip netns exec "$ns" tc qdisc replace dev e0 root netem \
+                delay "$(($1 / 2))ms" loss "$2%" rate "${RATE_MBIT}mbit" limit "$((limit * 2))"
+        done
+        return
+    fi
+    # The wire: netem delays and drops; a tbf under it caps the rate and holds
+    # the queue, so its overflow drops stay apart from netem's (counted_loss
+    # leaves them out) and a full queue on a clean path isn't loss. The queue
+    # is as deep as netem's rate queue is in the veth setup: netem's limit, two
+    # round trips plus 100 ms of packets at line rate, less the half round
+    # trip in its delay line. netem's limit has to hold its delay line, which
+    # fills at the rate packets arrive, not at the tbf's: a sender bursting at
+    # veth speed for half a round trip. Overflowing it would count as loss.
+    limit=200000
+    QUEUE_MS="${WIRE_QUEUE_MS:-$((2 * ($1 + 50) - $1 / 2))}"
+    # At least one timer tick (1/250 s) of bytes at the rate.
+    burst=$((RATE_MBIT * 500)); [ "$burst" -ge 15000 ] || burst=15000
+    for ns in "$NS_A" "$NS_B"; do
+        read -r ns dev <<<"$(netem_where "$ns" e0)"
+        ip netns exec "$ns" tc qdisc replace dev "$dev" root handle 1: netem \
+            delay "$(($1 / 2))ms" loss "$2%" limit "$limit"
+        ip netns exec "$ns" tc qdisc replace dev "$dev" parent 1:1 handle 10: tbf \
+            rate "${RATE_MBIT}mbit" burst "$burst" latency "${QUEUE_MS}ms"
     done
 }
 
@@ -170,7 +230,13 @@ FAILED=0
 RECORDS="$WORK/records"
 : >"$RECORDS"
 
+NOT_GATING=0
 fail() {
+    if [ "$SETUP" = wire ]; then
+        echo "[not gating yet] $SETUP: $*"
+        NOT_GATING=$((NOT_GATING + 1))
+        return
+    fi
     echo "[fail] $*"
     FAILED=$((FAILED + 1))
 }
@@ -215,8 +281,10 @@ check() { # <cell> <loss> <goodput mbit> <wire/sent ratio> <longest stall, s>
     fi
 }
 
-echo "| rtt ms | loss % | cc | run | goodput Mbit/s | retransmits | wire/goodput | srtt ms | stalled s |"
-echo "|--------|--------|----|-----|----------------|-------------|--------------|---------|-----------|"
+echo "| setup | rtt ms | loss % | cc | run | goodput Mbit/s | retransmits | wire/goodput | srtt ms | stalled s | netem loss % (data, acks) | bytes/skb | queue drops (data) |"
+echo "|-------|--------|--------|----|-----|----------------|-------------|--------------|---------|-----------|------|------|------|"
+for SETUP in $SETUPS; do
+link_setup "$SETUP"
 for rtt in $RTTS; do
     set_path "$rtt" 0
     start_tunnel
@@ -228,8 +296,10 @@ for rtt in $RTTS; do
             fi
             best=0
             bad=0
+            valid_runs=0
             for run in $(seq 1 "$RUNS"); do
                 set_path "$rtt" "$loss"
+                queue_bytes=$((RATE_MBIT * 125 * QUEUE_MS)); bdp_bytes=$((RATE_MBIT * 125 * rtt))
                 sleep 1
                 in_a iperf3 -s -1 -J >"$WORK/server.json" 2>/dev/null &
                 server=$!
@@ -241,6 +311,11 @@ for rtt in $RTTS; do
                     sleep 0.1
                 done
                 before="$(wire_bytes)"
+                # Data leaves B's e0, acks A's. Only the wire can be checked.
+                if [ "$SETUP" = wire ]; then
+                    netem_cell_begin data "$NS_B" e0
+                    netem_cell_begin acks "$NS_A" e0
+                fi
                 run_t0=$(($(date +%s) - tunnel_t0))
                 sampler=
                 if [ -n "$EVIDENCE_DIR" ]; then
@@ -253,6 +328,14 @@ for rtt in $RTTS; do
                 fi
                 out="$(in_b timeout $((DURATION + 30)) iperf3 -c 10.9.0.1 -C "$cc" -t "$DURATION" -J --get-server-output 2>"$WORK/client.err" || true)"
                 after="$(wire_bytes)"
+                valid=true; ack_loss=N/A; NETEM_CELL_LOSS=N/A; NETEM_CELL_SKB=N/A; NETEM_CELL_QUEUE_DROPS=N/A
+                if [ "$SETUP" = wire ]; then
+                    netem_cell_end acks "$NS_A" e0 "$loss" "loss $loss%"
+                    ack_loss="$NETEM_CELL_LOSS"; valid="$NETEM_CELL_VALID"
+                    netem_cell_end data "$NS_B" e0 "$loss" "loss $loss%"
+                    [ "$NETEM_CELL_VALID" = true ] || valid=false
+                fi
+                [ "$valid" = true ] || echo "[invalid] rtt=${rtt}ms loss=${loss}% cc=$cc run=$run: netem data ${NETEM_CELL_LOSS}% of $NETEM_CELL_PACKETS ($NETEM_CELL_LOSS_CHECK, $NETEM_CELL_DROPS of them dropped outside netem), ${NETEM_CELL_SKB} bytes/skb ($NETEM_CELL_SKB_CHECK); acks ${ack_loss}%"
                 [ -z "$sampler" ] || kill "$sampler" 2>/dev/null || true
                 kill "$server" 2>/dev/null || true
                 wait "$server" 2>/dev/null || true
@@ -278,11 +361,27 @@ for rtt in $RTTS; do
                     continue
                 fi
                 IFS=$'\t' read -r goodput retr ratio sent_ratio srtt stalled <<<"$row"
-                echo "| $rtt | $loss | $cc | $run | $goodput | $retr | $ratio | $srtt | $stalled |"
-                jq -nc --argjson rtt "$rtt" --argjson loss "$loss" --arg cc "$cc" --argjson run "$run" \
+                jnum() { [[ "$1" =~ ^[0-9.]+$ ]] && echo "$1" || echo null; }
+                if [ "$valid" != true ]; then
+                    echo "| $SETUP | $rtt | $loss | $cc | $run | INVALID | - | - | - | - | ${NETEM_CELL_LOSS}, ${ack_loss} | ${NETEM_CELL_SKB} | ${NETEM_CELL_QUEUE_DROPS} |"
+                    jq -nc --arg setup "$SETUP" --argjson rtt "$rtt" --argjson loss "$loss" --arg cc "$cc" --argjson run "$run" \
+                        --argjson ml "$(jnum "$NETEM_CELL_LOSS")" --argjson al "$(jnum "$ack_loss")" --argjson skb "$(jnum "$NETEM_CELL_SKB")" \
+                        --argjson qd "$(jnum "$NETEM_CELL_QUEUE_DROPS")" --argjson qb "$queue_bytes" --argjson qms "$QUEUE_MS" --argjson bdp "$bdp_bytes" \
+                        '{setup:$setup,gating:false,rtt_ms:$rtt,loss_pct:$loss,cc:$cc,run:$run,goodput_mbit:null,retransmits:null,wire_per_goodput:null,srtt_ms:null,stalled_s:null,
+                          loss_measured_pct:$ml,ack_loss_measured_pct:$al,skb_mean_bytes:$skb,queue_bytes:$qb,queue_ms:$qms,bdp_bytes:$bdp,queue_drops:$qd,netem_valid:false}' >>"$RECORDS"
+                    continue
+                fi
+                valid_runs=$((valid_runs + 1))
+                echo "| $SETUP | $rtt | $loss | $cc | $run | $goodput | $retr | $ratio | $srtt | $stalled | ${NETEM_CELL_LOSS}, ${ack_loss} | ${NETEM_CELL_SKB} | ${NETEM_CELL_QUEUE_DROPS} |"
+                jq -nc --arg setup "$SETUP" --argjson gating "$([ "$SETUP" = veth ] && echo true || echo false)" \
+                    --argjson rtt "$rtt" --argjson loss "$loss" --arg cc "$cc" --argjson run "$run" \
                     --argjson g "$goodput" --argjson r "$retr" --argjson w "$ratio" \
                     --argjson s "$srtt" --argjson st "$stalled" \
-                    '{rtt_ms:$rtt,loss_pct:$loss,cc:$cc,run:$run,goodput_mbit:$g,retransmits:$r,wire_per_goodput:$w,srtt_ms:$s,stalled_s:$st}' \
+                    --argjson ml "$(jnum "$NETEM_CELL_LOSS")" --argjson al "$(jnum "$ack_loss")" --argjson skb "$(jnum "$NETEM_CELL_SKB")" \
+                    --argjson qd "$(jnum "$NETEM_CELL_QUEUE_DROPS")" --argjson qb "$queue_bytes" --argjson qms "$QUEUE_MS" --argjson bdp "$bdp_bytes" \
+                    '{setup:$setup,gating:$gating,rtt_ms:$rtt,loss_pct:$loss,cc:$cc,run:$run,goodput_mbit:$g,retransmits:$r,wire_per_goodput:$w,srtt_ms:$s,stalled_s:$st,
+                      loss_measured_pct:$ml,ack_loss_measured_pct:$al,skb_mean_bytes:$skb,queue_bytes:$qb,queue_ms:$qms,bdp_bytes:$bdp,queue_drops:$qd,
+                      netem_valid:(if $setup == "wire" then true else null end)}' \
                     >>"$RECORDS"
                 if below "$best" "$goodput"; then
                     best="$goodput"
@@ -293,8 +392,11 @@ for rtt in $RTTS; do
             done
             # A single lossy CUBIC run leaves slow start early now and then (#312);
             # the floor is for a cell that is always slow.
-            if [ "$ASSERT" = true ]; then
+            if [ "$ASSERT" = true ] && [ "$valid_runs" -gt 0 ]; then
+                # (in the wire setup, fail only reports: not gating yet)
                 check_goodput "rtt=${rtt}ms loss=${loss}% cc=$cc" "$loss" "$best"
+            elif [ "$ASSERT" = true ]; then
+                echo "[invalid] rtt=${rtt}ms loss=${loss}% cc=$cc: every run INVALID, goodput not judged (STRICT=1 fails the sweep)"
             fi
             # With a single run there is nothing to tolerate it with.
             if [ "$bad" -gt 1 ] || { [ "$bad" = 1 ] && [ "$RUNS" = 1 ]; }; then
@@ -304,10 +406,19 @@ for rtt in $RTTS; do
     done
     stop_tunnel
 done
+done
 
+echo ""
+echo "Setups: veth (netem on each end's veth, as before) gates; wire (netem between the ends, every packet single) is measured,"
+echo "not gating yet: yipd adds repair for drops at a full queue. Queue: ${RATE_MBIT} Mbit/s for 2*(rtt+50) - rtt/2 ms;"
+echo "bandwidth-delay product: ${RATE_MBIT} Mbit/s * rtt. Wire checks that would have failed: $NOT_GATING."
+netem_void_summary
 if [ -n "$OUTPUT_JSON" ]; then
     jq -s --argjson rate "$RATE_MBIT" --argjson secs "$DURATION" --arg shards "$SHARDS" \
-        '{benchmark:"high-rtt",rate_mbit:$rate,duration_s:$secs,shards:$shards,results:.}' \
+        --argjson ng "$NOT_GATING" --argjson voided "$NETEM_CELLS_INVALID" --argjson checked "$NETEM_CELLS_CHECKED" \
+        '{benchmark:"high-rtt",rate_mbit:$rate,duration_s:$secs,shards:$shards,gating_setup:"veth",
+          wire_note:"not gating yet: yipd adds repair for drops at a full queue",
+          wire_checks_not_gating:$ng,netem_cells_checked:$checked,netem_cells_invalid:$voided,results:.}' \
         "$RECORDS" >"$OUTPUT_JSON"
 fi
 
@@ -315,4 +426,5 @@ if [ "$FAILED" -gt 0 ]; then
     echo "[fail] $FAILED check(s) failed"
     exit 1
 fi
+netem_strict_status || exit 1
 echo "[done] high-RTT sweep complete"

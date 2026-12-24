@@ -17,9 +17,23 @@
 # Topology, contender lifecycles and the measurement helpers are the shared
 # ones in contenders-lib.sh and measure-lib.sh.
 #
+# ── Where netem sits ────────────────────────────────────────────────────────
+# Each contender's pair is linked through a wire namespace (NETEM_WIRE=1,
+# netem_wire_link in netem-lib.sh): endpoint veth -- bridge -- endpoint veth,
+# offloads off on the endpoints and GRO off on the bridge's ports. netem on
+# an endpoint's own veth would see yipd's UDP GSO batches (up to 32 datagrams)
+# whole, as they are only split after the qdisc, and drop them whole: with
+# yipd, `loss 1%` there showed as 0.04% in netem's counters, while about 1% of
+# datagrams went, in bursts of a whole batch. On the wire's ports every packet is
+# single. No chaos number from before this change is comparable to one after.
+# Each profile cell checks it: the mean skb entering netem must be at most
+# one frame (see "What netem did" in the summary). Before the contenders,
+# the bare underlay is measured over a direct link and over the wire
+# (underlay_check), to show what the extra hop costs.
+#
 # ── Profiles ────────────────────────────────────────────────────────────────
-# Each profile is applied identically to the egress of BOTH underlay veths, so
-# delays are one-way (RTT is twice the delay) and rates apply per direction.
+# Each profile is applied identically to both directions, so delays are one-way
+# (RTT is twice the delay) and rates apply per direction.
 # The netem arguments below are passed verbatim, followed by
 # `limit $NETEM_LIMIT`; a tbf argument string, when present, becomes a child
 # of netem: `tc qdisc add dev X root handle 1: netem ... ;
@@ -45,12 +59,18 @@
 #   reorder %: reorder 12.5, baseline/corrupt/rate-50mbit 0; not stated where
 #              jitter reorders (85-97% of packets at 4000 packets/s, far more
 #              than any `reorder` argument) nor for duplicate (a duplicate
-#              overtakes now and then: 0.04% measured), so only measured there
+#              may overtake now and then: 0.04% measured on loopback, 0 on a
+#              wire), so only measured there
 #
 # Notes on what netem does with these:
-#   * jitter without a rate reorders packets: each one gets its own delay, so
-#     later packets overtake earlier ones. The jitter profiles therefore also
-#     exercise reordering, much more than `reorder` does at high packet rates.
+#   * every profile with jitter reorders most packets, without a rate too:
+#     each one gets its own delay, so later packets overtake earlier ones.
+#     Measured at 4000 packets/s: jitter-normal 85%, jitter-pareto 95%, lte
+#     95%, starlink 92%, wifi-lossy 85%, metro-congested 97% of packets
+#     arrived before one with a lower sequence number. So lte, starlink and
+#     wifi-lossy are not in-order links, and metro-congested's `reorder 2%` is
+#     lost in its jitter. duplicate reordered 0.04% on loopback (a duplicate
+#     sometimes overtakes) and 0 on a wire. How much jitter reorders depends on the packet rate.
 #   * `reorder 25% gap 5` (tc-netem(8)): the first gap-1 = 4 packets of
 #     each cycle are delayed by 10 ms; after that each packet is sent
 #     immediately with probability 25%, else delayed, and an early packet
@@ -96,41 +116,22 @@
 #   OUTPUT_MD=""                write the Markdown summary here (also printed)
 #   PROBE_N=4000 PROBE_PPS=2000 the reorder probe through each direction
 #   NETEM_TOL_PCT=20            see netem-lib.sh; a contender/profile whose
-#                               measured loss or reorder is off by more is
-#                               marked invalid (netem_valid: false), not failed
+#                               measured loss or reorder is off by more, or
+#                               whose netem saw GSO batches, is INVALID: its
+#                               numbers are left out of every table and line
+#                               (netem_valid: false, numbers null in the JSON)
+#   STRICT=0                    1: exit 1 if any contender/profile is INVALID
+#   UL_ROUNDS=2 UL_SECONDS=5    the underlay check (0 rounds: skip it)
 #
-# Exit status: 1 if yip fails to start or its metrics can't be read, a
+# Exit status: 1 if yip fails to start or its metrics can't be read, the
+# wire can't be built or its offloads turned off, STRICT=1 and a cell is
+# INVALID, a
 # contender named in CONTENDERS (anything but "all") fails to start, tc
 # rejects a profile, yip's scp copy times out, or any copy arrives corrupted.
 # Throughput is reported, never asserted.
 #
 # Usage: sudo run-chaos-compare.sh [<path-to-yipd>]
 set -euo pipefail
-
-if ! command -v iperf3 >/dev/null 2>&1; then
-    echo "[SKIP] iperf3 not found — skipping chaos comparison"
-    exit 0
-fi
-
-SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-WORKSPACE_ROOT="$(cd "$SCRIPT_DIR/../../.." && pwd)"
-
-# ── binary ────────────────────────────────────────────────────────────────────
-if [ $# -ge 1 ] && [ -n "${1:-}" ]; then
-    YIPD="$1"
-else
-    if [ -n "${SUDO_USER:-}" ]; then
-        sudo -u "$SUDO_USER" bash -lc "cargo build --release -p yipd --quiet --manifest-path '$WORKSPACE_ROOT/Cargo.toml'" 2>/dev/null || true
-    elif command -v cargo >/dev/null 2>&1; then
-        cargo build --release -p yipd --quiet --manifest-path "$WORKSPACE_ROOT/Cargo.toml" 2>/dev/null || true
-    fi
-    if [ ! -x "$WORKSPACE_ROOT/target/release/yipd" ]; then
-        echo "[error] target/release/yipd does not exist and cargo build failed" >&2
-        exit 1
-    fi
-    YIPD="$WORKSPACE_ROOT/target/release/yipd"
-fi
-[ -e "$YIPD" ] && YIPD="$(cd "$(dirname "$YIPD")" && pwd)/$(basename "$YIPD")"
 
 # ── profiles ──────────────────────────────────────────────────────────────────
 ALL_PROFILES="baseline jitter-normal jitter-pareto reorder duplicate corrupt rate-50mbit lte starlink wifi-lossy metro-congested"
@@ -164,6 +165,43 @@ declare -A PROFILE_TBF=(
     [metro-congested]="rate 10mbit burst 16kbit latency 150ms"
 )
 
+# --list-profiles: one line per profile, tab-separated: name, stated loss %,
+# stated reorder % ("-": not stated), netem arguments, tbf arguments ("-":
+# none). netem-check.sh measures these, so the test checks the specs this
+# script runs, not copies of them.
+if [ "${1:-}" = "--list-profiles" ]; then
+    for p in $ALL_PROFILES; do
+        printf '%s\t%s\t%s\t%s\t%s\n' "$p" "${PROFILE_LOSS[$p]}" "${PROFILE_REORDER[$p]}" \
+            "${PROFILE_NETEM[$p]}" "${PROFILE_TBF[$p]:--}"
+    done
+    exit 0
+fi
+
+if ! command -v iperf3 >/dev/null 2>&1; then
+    echo "[SKIP] iperf3 not found — skipping chaos comparison"
+    exit 0
+fi
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+WORKSPACE_ROOT="$(cd "$SCRIPT_DIR/../../.." && pwd)"
+
+# ── binary ────────────────────────────────────────────────────────────────────
+if [ $# -ge 1 ] && [ -n "${1:-}" ]; then
+    YIPD="$1"
+else
+    if [ -n "${SUDO_USER:-}" ]; then
+        sudo -u "$SUDO_USER" bash -lc "cargo build --release -p yipd --quiet --manifest-path '$WORKSPACE_ROOT/Cargo.toml'" 2>/dev/null || true
+    elif command -v cargo >/dev/null 2>&1; then
+        cargo build --release -p yipd --quiet --manifest-path "$WORKSPACE_ROOT/Cargo.toml" 2>/dev/null || true
+    fi
+    if [ ! -x "$WORKSPACE_ROOT/target/release/yipd" ]; then
+        echo "[error] target/release/yipd does not exist and cargo build failed" >&2
+        exit 1
+    fi
+    YIPD="$WORKSPACE_ROOT/target/release/yipd"
+fi
+[ -e "$YIPD" ] && YIPD="$(cd "$(dirname "$YIPD")" && pwd)/$(basename "$YIPD")"
+
 # ── configuration ─────────────────────────────────────────────────────────────
 ALL_CONTENDERS="yip wireguard wireguard-go amneziawg openvpn n2n zerotier tailscale netbird nebula openziti netmaker"
 CONTENDERS="${CONTENDERS:-yip wireguard}"
@@ -187,6 +225,10 @@ OUTPUT_MD="${OUTPUT_MD:-}"
 PING_COUNT="${PING_COUNT:-50}"
 PROBE_N="${PROBE_N:-4000}"
 PROBE_PPS="${PROBE_PPS:-2000}"
+STRICT="${STRICT:-0}"
+UL_ROUNDS="${UL_ROUNDS:-2}"
+UL_SECONDS="${UL_SECONDS:-5}"
+UL_NS_A="chulA"; UL_NS_B="chulB"
 
 for p in $PROFILES; do
     if [ -z "${PROFILE_NETEM[$p]+x}" ]; then
@@ -220,6 +262,9 @@ NETEM_RECORDS="$TMPDIR_TEST/netem.tsv"
 declare -A NETEM_INVALID
 # yipd's FEC/ARQ counters come from its control socket.
 YIP_CONTROL_SOCKETS=true
+# Each pair runs through a wire namespace, where netem shapes single packets
+# (netem-lib.sh); on the endpoints' own veths it would drop GSO batches whole.
+NETEM_WIRE=1
 
 # shellcheck source=./contenders-lib.sh
 source "$SCRIPT_DIR/contenders-lib.sh"
@@ -236,24 +281,75 @@ cleanup() {
     if type stop_all_contenders >/dev/null 2>&1; then
         stop_all_contenders
     fi
-    for ns in "${ALL_NETNS_LIST[@]}"; do
-        ip netns pids "$ns" 2>/dev/null | xargs -r kill -9 2>/dev/null || true
-        ip netns del "$ns" 2>/dev/null || true
-    done
+    # Also deletes each pair's wire namespace.
+    clean_netns "${ALL_NETNS_LIST[@]}"
     rm -rf -- "$TMPDIR_TEST" "$SCP_DIR"
 }
 trap cleanup EXIT INT TERM HUP
 
+# The underlay check's pair (underlay_check).
+ALL_NETNS_LIST+=("$UL_NS_A" "$UL_NS_B")
 clean_netns "${ALL_NETNS_LIST[@]}"
 [ "$SCP_ENABLED" = true ] && gen_ssh_keys
+
+# ── underlay: a direct link against the wire ─────────────────────────────────
+# The wire adds a hop. Before any contender, measure the bare underlay both ways,
+# interleaved, UL_ROUNDS times: TCP iperf3 -P 4 for UL_SECONDS and ping, each
+# with no qdisc and with baseline's netem (on the sender's veth for the direct
+# link, on the wire's port for the wire). Offloads are off on both, as the
+# contenders run. Reported, not judged.
+UL_ROWS=()
+underlay_check() {
+    local round mode qd ns dev mbps rtt
+    for round in $(seq 1 "$UL_ROUNDS"); do
+        for mode in direct wire; do
+            clean_netns "$UL_NS_A" "$UL_NS_B"
+            ip netns add "$UL_NS_A"; ip netns add "$UL_NS_B"
+            if [ "$mode" = wire ]; then
+                netem_wire_link "$UL_NS_A" ula "$UL_NS_B" ulb || return 1
+            else
+                NETEM_AT=(); NETEM_INGRESS=()
+                ip link add ula netns "$UL_NS_A" type veth peer name ulb netns "$UL_NS_B"
+                netem_offloads_off "$UL_NS_A" ula && netem_offloads_off "$UL_NS_B" ulb || return 1
+            fi
+            ip netns exec "$UL_NS_A" ip addr add 10.251.0.1/24 dev ula
+            ip netns exec "$UL_NS_B" ip addr add 10.251.0.2/24 dev ulb
+            for ns in "$UL_NS_A" "$UL_NS_B"; do
+                ip netns exec "$ns" ip link set lo up
+                ip netns exec "$ns" ip link set "$( [ "$ns" = "$UL_NS_A" ] && echo ula || echo ulb)" up
+            done
+            for qd in none "${PROFILE_NETEM[baseline]}"; do
+                if [ "$qd" != none ]; then
+                    read -r ns dev <<<"$(netem_where "$UL_NS_A" ula)"
+                    # shellcheck disable=SC2086
+                    ip netns exec "$ns" tc qdisc replace dev "$dev" root netem $qd limit "$NETEM_LIMIT"
+                    read -r ns dev <<<"$(netem_where "$UL_NS_B" ulb)"
+                    # shellcheck disable=SC2086
+                    ip netns exec "$ns" tc qdisc replace dev "$dev" root netem $qd limit "$NETEM_LIMIT"
+                fi
+                sleep 0.5
+                ip netns exec "$UL_NS_A" iperf3 -s -1 -D -B 10.251.0.1 >/dev/null 2>&1 || true
+                sleep 0.5
+                mbps="$(ip netns exec "$UL_NS_B" timeout $((UL_SECONDS + 20)) iperf3 -c 10.251.0.1 -P 4 -t "$UL_SECONDS" -J 2>/dev/null \
+                    | jq -r '.end.sum_received.bits_per_second / 1e6 | . * 10 | round / 10' 2>/dev/null || echo N/A)"
+                rtt="$(ip netns exec "$UL_NS_B" ping -c 20 -i 0.05 -q 10.251.0.1 2>/dev/null | awk -F/ '/^rtt|^round-trip/ {print $5}')"
+                UL_ROWS+=("$round"$'\t'"$mode"$'\t'"$qd"$'\t'"${mbps:-N/A}"$'\t'"${rtt:-N/A}")
+                echo "[underlay] round $round $mode, qdisc '$qd': ${mbps:-N/A} Mbit/s, ping ${rtt:-N/A} ms"
+            done
+        done
+    done
+    clean_netns "$UL_NS_A" "$UL_NS_B"
+    NETEM_AT=(); NETEM_INGRESS=()
+}
 
 # ── profile application ───────────────────────────────────────────────────────
 # apply_profile <ns_a> <ns_b> <veth_a> <veth_b> <profile>; fails if tc refuses.
 apply_profile() {
     local ns_a="$1" ns_b="$2" va="$3" vb="$4" profile="$5" ns dev
     local netem="${PROFILE_NETEM[$profile]}" tbf="${PROFILE_TBF[$profile]:-}"
-    for pair in "$ns_a:$va" "$ns_b:$vb"; do
-        ns="${pair%%:*}"; dev="${pair#*:}"
+    for pair in "$ns_a $va" "$ns_b $vb"; do
+        # shellcheck disable=SC2086 # "<ns> <veth>"
+        read -r ns dev <<<"$(netem_where $pair)"
         ip netns exec "$ns" tc qdisc del dev "$dev" root 2>/dev/null || true
         # shellcheck disable=SC2086 # the profile strings are tc argument lists
         if ! ip netns exec "$ns" tc qdisc add dev "$dev" root handle 1: netem $netem limit "$NETEM_LIMIT"; then
@@ -404,10 +500,30 @@ record() {
         "$RUN_FEC_TX" "$RUN_FEC_REC" "$RUN_FEC_UNREC" "$RUN_ARQ" "$RUN_DROP" >> "$RECORDS"
 }
 
+# ── console lines ─────────────────────────────────────────────────────────────
+# A profile's results are only known valid at its end (netem_end), so its
+# result lines wait until then; an INVALID profile prints none of its numbers.
+PROFILE_LINES=()
+say() { # <label> <line>
+    PROFILE_LINES+=("$1"$'\t'"$2")
+    echo "[$CONTENDER_CANONICAL] [$PROFILE] $1 done"
+}
+flush_profile() {
+    local entry
+    for entry in "${PROFILE_LINES[@]}"; do
+        if [ -n "${NETEM_INVALID[$CONTENDER_CANONICAL/$PROFILE]:-}" ]; then
+            echo "[$CONTENDER_CANONICAL] [$PROFILE] ${entry%%$'\t'*}: INVALID (netem off its stated rates, or GSO batches): numbers withheld"
+        else
+            echo "${entry#*$'\t'}"
+        fi
+    done
+    PROFILE_LINES=()
+}
+
 # ── sweep ─────────────────────────────────────────────────────────────────────
 BENCH_FAILED=false
 FAIL_REASONS=()
-declare -A STARTED
+declare -A STARTED SKIPPED
 
 echo "=========================================================="
 echo "  Chaos degradation benchmark (#278)"
@@ -415,6 +531,10 @@ echo "  Profiles:   ${PROFILES}"
 echo "  Contenders: ${CONTENDERS}"
 echo "  iperf3 -P:  ${STREAMS} (${IPERF_DURATION}s, ${TCP_CC}) | scp: ${SCP_SIZE_MB} MB ($([ "$SCP_ENABLED" = true ] && echo on || echo off))"
 echo "=========================================================="
+
+if [ "$UL_ROUNDS" != 0 ]; then
+    underlay_check || { BENCH_FAILED=true; FAIL_REASONS+=("underlay check: could not build its links"); }
+fi
 
 if [ "$SCP_ENABLED" = true ]; then
     PAYLOAD="$SCP_DIR/payload_${SCP_SIZE_MB}MB"
@@ -432,6 +552,7 @@ for CONTENDER in $CONTENDERS; do
     fi
     if ! start_contender "$CONTENDER_CANONICAL"; then
         echo "[$CONTENDER_CANONICAL] SKIP: startup skipped or failed"
+        SKIPPED["$CONTENDER_CANONICAL"]=1
         stop_contender "$CONTENDER_CANONICAL" 2>/dev/null || true
         if [ "$CONTENDER_CANONICAL" = "yip" ] || [ "$CONTENDERS_EXPLICIT" = true ]; then
             BENCH_FAILED=true; FAIL_REASONS+=("$CONTENDER_CANONICAL failed to start")
@@ -459,7 +580,7 @@ for CONTENDER in $CONTENDERS; do
         read -r P_LOSS P_RTT <<< "$(measure_ping "$CLI_NS" "$SRV_IP")"
         run_end
         record ping "N/A" "$P_LOSS" "$P_RTT" "N/A"
-        echo "[$CONTENDER_CANONICAL] [$PROFILE] ping loss=${P_LOSS}% rtt=${P_RTT}ms"
+        say ping "[$CONTENDER_CANONICAL] [$PROFILE] ping loss=${P_LOSS}% rtt=${P_RTT}ms"
 
         for N in $STREAMS; do
             run_begin
@@ -478,7 +599,7 @@ for CONTENDER in $CONTENDERS; do
             run_end
             MBPS="$(median "${samples[@]}")"; RETX="$(median "${retxs[@]}")"
             record "iperf-P$N" "$MBPS" "$RETX" "N/A" "N/A"
-            echo "[$CONTENDER_CANONICAL] [$PROFILE] iperf3 -P $N: ${MBPS} Mbit/s retx=${RETX}% cpu=${RUN_CPU}% rss=${RUN_RSS_MB}MB fec_rec=${RUN_FEC_REC} unrec=${RUN_FEC_UNREC} arq=${RUN_ARQ}"
+            say "iperf3 -P $N" "[$CONTENDER_CANONICAL] [$PROFILE] iperf3 -P $N: ${MBPS} Mbit/s retx=${RETX}% cpu=${RUN_CPU}% rss=${RUN_RSS_MB}MB fec_rec=${RUN_FEC_REC} unrec=${RUN_FEC_UNREC} arq=${RUN_ARQ}"
             sleep 0.5
         done
 
@@ -512,13 +633,14 @@ for CONTENDER in $CONTENDERS; do
                     fi
                 fi
                 record scp "$smbps" "$secs" "$integrity" "N/A"
-                echo "[$CONTENDER_CANONICAL] [$PROFILE] scp ${SCP_SIZE_MB}MB: ${secs}s ${smbps} Mbit/s integrity=${integrity} cpu=${RUN_CPU}%"
+                say scp "[$CONTENDER_CANONICAL] [$PROFILE] scp ${SCP_SIZE_MB}MB: ${secs}s ${smbps} Mbit/s integrity=${integrity} cpu=${RUN_CPU}%"
             else
                 echo "[$CONTENDER_CANONICAL] [$PROFILE] scp leg skipped: sshd did not start"
             fi
             rm -f "$REMOTE_DEST"
         fi
         netem_end
+        flush_profile
     done
 
     stop_contender "$CONTENDER_CANONICAL"
@@ -552,12 +674,17 @@ render_md() {
         for c in $CONTENDERS; do
             get_contender_info "$c" || continue
             c="$CONTENDER_CANONICAL"
+            local cols=$((2 + $(wc -w <<<"$STREAMS") + ($([ "$SCP_ENABLED" = true ] && echo 3 || echo 0))))
             if [ -z "${STARTED[$c]:-}" ]; then
+                # Visible, not silently left out.
+                [ -n "${SKIPPED[$c]:-}" ] && echo "| $c (skipped: did not start, see the log) |$(printf ' - |%.0s' $(seq 1 "$cols"))"
                 continue
             fi
-            local name="$c"
-            [ -z "${NETEM_INVALID[$c/$p]:-}" ] || name="$c (INVALID: netem off its stated rates)"
-            local row="| $name | $(field "$c" "$p" ping 5) | $(field "$c" "$p" ping 6) |"
+            if [ -n "${NETEM_INVALID[$c/$p]:-}" ]; then
+                echo "| $c (INVALID: netem off its stated rates, see below) |$(printf ' - |%.0s' $(seq 1 "$cols"))"
+                continue
+            fi
+            local row="| $c | $(field "$c" "$p" ping 5) | $(field "$c" "$p" ping 6) |"
             for n in $STREAMS; do row="$row $(field "$c" "$p" "iperf-P$n" 4) |"; done
             if [ "$SCP_ENABLED" = true ]; then
                 row="$row $(field "$c" "$p" scp 5) | $(field "$c" "$p" scp 4) | $(field "$c" "$p" scp 6) |"
@@ -567,6 +694,9 @@ render_md() {
         echo ""
     done
     netem_md
+    echo "$(netem_void_summary): each INVALID cell is one direction of one contender/profile."
+    echo ""
+    underlay_md
     echo "### Daemon CPU, memory and yip FEC/ARQ counters per run"
     echo ""
     echo "CPU is the contender's daemons' CPU time over the run as % of one core (N/A: in-kernel, no daemon)."
@@ -575,17 +705,35 @@ render_md() {
     echo ""
     echo "| contender | profile | test | Mbit/s | CPU % | RSS MB | peak RSS MB | FEC symbols tx | FEC recovered | FEC unrecoverable | ARQ retx | dropped |"
     echo "|---|---|---|---|---|---|---|---|---|---|---|---|"
-    awk -F'\t' '$3 != "ping" { printf "| %s | %s | %s | %s | %s | %s | %s | %s | %s | %s | %s | %s |\n", $1, $2, $3, $4, $8, $9, $10, $11, $12, $13, $14, $15 }' "$RECORDS"
+    awk -F'\t' -v invalid=" $(invalid_list) " '$3 != "ping" {
+        if (index(invalid, " " $1 "/" $2 " ")) { printf "| %s | %s | %s | INVALID | - | - | - | - | - | - | - | - |\n", $1, $2, $3; next }
+        printf "| %s | %s | %s | %s | %s | %s | %s | %s | %s | %s | %s | %s |\n", $1, $2, $3, $4, $8, $9, $10, $11, $12, $13, $14, $15 }' "$RECORDS"
+    echo ""
+}
+
+# invalid_list: the INVALID "<contender>/<profile>" cells, space-separated.
+invalid_list() { printf '%s\n' "${!NETEM_INVALID[@]}" | paste -sd' '; }
+
+underlay_md() {
+    [ "${#UL_ROWS[@]}" -gt 0 ] || return 0
+    echo "### Underlay: a direct link against the wire"
+    echo ""
+    echo "The bare underlay (no tunnel), offloads off, TCP iperf3 -P 4 for ${UL_SECONDS}s and ping, rounds interleaved. Direct: one veth pair, netem on the sender's veth. Wire: through the wire namespace the contenders use, netem on the wire's port. Reported, not judged."
+    echo ""
+    echo "| round | link | netem | Mbit/s | ping ms |"
+    echo "|---|---|---|---|---|"
+    printf '%s\n' "${UL_ROWS[@]}" | awk -F'\t' '{ printf "| %s | %s | %s | %s | %s |\n", $1, $2, $3, $4, $5 }'
     echo ""
 }
 
 render_json() {
     local invalid
-    invalid="$(printf '%s\n' "${!NETEM_INVALID[@]}" | paste -sd' ')"
+    invalid="$(invalid_list)"
     awk -F'\t' -v invalid=" $invalid " -v ts="$(date -u +%Y-%m-%dT%H:%M:%SZ)" -v streams="$STREAMS" -v scp_mb="$SCP_SIZE_MB" \
         -v dur="$IPERF_DURATION" -v cc="$TCP_CC" '
-    function num(v) { return (v == "N/A" || v == "" || v == "TIMEOUT") ? "null" : v }
-    function str(v) { return (v == "N/A" || v == "") ? "null" : "\"" v "\"" }
+    # An INVALID cell keeps no numbers.
+    function num(v) { return (inv || v == "N/A" || v == "" || v == "TIMEOUT") ? "null" : v }
+    function str(v) { return (inv || v == "N/A" || v == "") ? "null" : "\"" v "\"" }
     BEGIN {
         printf "{\n  \"benchmark\": \"chaos-compare\",\n  \"timestamp\": \"%s\",\n", ts
         printf "  \"iperf_duration_s\": %s,\n  \"tcp_cc\": \"%s\",\n  \"scp_size_mb\": %s,\n", dur, cc, scp_mb
@@ -596,6 +744,7 @@ render_json() {
     }
     {
         if (!first) printf ",\n"; first = 0
+        inv = index(invalid, " " $1 "/" $2 " ") > 0
         printf "    {\"contender\": \"%s\", \"profile\": \"%s\", \"test\": \"%s\"", $1, $2, $3
         if ($3 == "ping") {
             printf ", \"ping_loss_pct\": %s, \"rtt_ms\": %s", num($5), num($6)
@@ -606,9 +755,15 @@ render_json() {
         }
         printf ", \"cpu_pct\": %s, \"rss_mb\": %s, \"peak_rss_mb\": %s", num($8), num($9), num($10)
         printf ", \"fec_symbols_tx\": %s, \"fec_recovered_symbols\": %s, \"fec_unrecoverable_bursts\": %s, \"arq_retransmits\": %s, \"dropped_packets\": %s", num($11), num($12), num($13), num($14), num($15)
-        printf ", \"netem_valid\": %s}", (index(invalid, " " $1 "/" $2 " ") ? "false" : "true")
+        printf ", \"netem_valid\": %s}", (inv ? "false" : "true")
     }
     END { printf "\n  ],\n" }' "$RECORDS"
+    printf '  "netem_cells_checked": %s,\n  "netem_cells_invalid": %s,\n' "$NETEM_CELLS_CHECKED" "$NETEM_CELLS_INVALID"
+    printf '  "strict": %s,\n  "skipped_contenders": [%s],\n' "$([ "$STRICT" = 1 ] && echo true || echo false)" \
+        "$(for c in "${!SKIPPED[@]}"; do printf '"%s"\n' "$c"; done | paste -sd,)"
+    printf '  "underlay": [%s],\n' "$(printf '%s\n' "${UL_ROWS[@]}" | awk -F'\t' 'NF {
+        printf "%s{\"round\": %s, \"link\": \"%s\", \"netem\": \"%s\", \"mbps\": %s, \"ping_ms\": %s}", (n++ ? ", " : ""), $1, $2, $3,
+            ($4 == "N/A" ? "null" : $4), ($5 == "N/A" ? "null" : $5) }')"
     netem_json
     local first=1 p
     for p in $PROFILES; do
@@ -638,6 +793,8 @@ if [ "$BENCH_FAILED" = true ]; then
     printf '[fail] %s\n' "${FAIL_REASONS[@]}" >&2
     exit 1
 fi
+netem_void_summary
+netem_strict_status || exit 1
 if [ "$ISOLATION_FAILED" = true ]; then
     echo "[fail] resource leak detected during isolation verification" >&2
     exit 1

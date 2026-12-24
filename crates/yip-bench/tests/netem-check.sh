@@ -1,62 +1,170 @@
 #!/usr/bin/env bash
-# netem-check.sh — measure netem specs on the loopback of a throwaway user
-# network namespace: no root, nothing outside the namespace changes.
+# netem-check.sh — measure netem specs on a real wire (netem_wire_link in
+# netem-lib.sh) between two throwaway namespaces. As root it uses ordinary
+# network namespaces and removes them on exit; otherwise it runs inside
+# `unshare -Urnm`, where nothing outside changes.
 #
-# Usage: netem-check.sh "<stated loss %>|<stated reorder %>|<netem spec>" ...
-#   ("-" for nothing stated). For each spec: the loss netem dropped (qdisc
-#   counters, N_LOSS packets) and the share of packets reordered (netem_probe.py,
-#   N_REORDER packets at PPS), each checked against the stated rate
-#   (netem-lib.sh); reorder is measured for every spec with a delay. Exit
-#   status 1 if any check is INVALID.
-#   N_LOSS=300000 N_REORDER=20000 PPS=4000
+# Usage:
+#   netem-check.sh --profiles
+#       every profile of run-chaos-compare.sh, from its --list-profiles
+#   netem-check.sh "<stated loss %>|<stated reorder %>|<netem spec>[|<tbf>]" ...
+#       ("-" for nothing stated, or no tbf)
+#   netem-check.sh --gso-control
+#       the batch check's positive control: UDP GSO batches through the wire
+#       with the sender's offloads on must fail it, and pass with them off
+#   netem-check.sh --can-run
+#       exit 0 if netem on a wire works here, else 1
+#
+# For each spec, applied with its tbf as run-chaos-compare.sh does: the loss
+# of N_LOSS packets sent at BLAST_PPS (qdisc counters, drops on the path
+# outside netem added, the tbf's own drops left out), the mean bytes per skb
+# entering netem, and the share of N_REORDER probe packets at PPS reordered
+# (netem_probe.py, for every spec with a delay). Each is checked against the
+# stated rate (netem-lib.sh). Exit status 1 if any check is INVALID.
+#   N_LOSS=300000 BLAST_PPS=50000 N_REORDER=20000 PPS=4000
 set -euo pipefail
 TESTS_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-if [ "${NETEM_CHECK_INSIDE:-}" != 1 ]; then
-    NETEM_CHECK_INSIDE=1 exec unshare -Urn bash "$0" "$@"
+if [ "$(id -u)" -ne 0 ] && [ "${NETEM_CHECK_INSIDE:-}" != 1 ]; then
+    NETEM_CHECK_INSIDE=1 exec unshare -Urnm bash "$0" "$@"
+fi
+if [ "${NETEM_CHECK_INSIDE:-}" = 1 ]; then
+    # Our own /run, for `ip netns`, in our own mount namespace.
+    mount -t tmpfs none /run
 fi
 # shellcheck source=./netem-lib.sh
 source "$TESTS_DIR/netem-lib.sh"
-N_LOSS="${N_LOSS:-300000}"; N_REORDER="${N_REORDER:-20000}"; PPS="${PPS:-4000}"
-ip link set lo up
-bad=0
-echo "| netem spec | stated loss % | measured loss % | packets | loss check | stated reorder % | measured reorder % | packets | reorder check |"
-echo "|---|---|---|---|---|---|---|---|---|"
-for arg in "$@"; do
-    IFS='|' read -r s_loss s_reo spec <<<"$arg"
-    loss="N/A"; n=0; reo="N/A"; rn=0
-    if [ "$s_loss" != "-" ]; then
-        # Loss alone, without delay, so a fast blast does not fill the queue.
-        loss_only="$(grep -oP '(loss .*?)(?=( (delay|reorder|duplicate|corrupt|rate|limit) |$))' <<<"$spec" || true)"
-        # shellcheck disable=SC2086 # tc argument list
-        tc qdisc replace dev lo root netem $loss_only limit 100000
-        c0="$(qdisc_counts tc -s qdisc show dev lo)"
-        python3 -I -c '
-import socket, sys
-n = int(sys.argv[1]); s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-r = socket.socket(socket.AF_INET, socket.SOCK_DGRAM); r.bind(("127.0.0.1", 0)); r.setblocking(False)
-dst = r.getsockname()
-for i in range(n):
-    s.sendto(b"x" * 16, dst)
-    try:
-        while True: r.recv(64)
-    except BlockingIOError: pass
-' "$N_LOSS"
-        c1="$(qdisc_counts tc -s qdisc show dev lo)"
-        read -r loss n <<<"$(counted_loss "$c0" "$c1")"
-        tc qdisc del dev lo root
+N_LOSS="${N_LOSS:-300000}"; BLAST_PPS="${BLAST_PPS:-50000}"
+N_REORDER="${N_REORDER:-20000}"; PPS="${PPS:-4000}"
+NS_A="nck$$a"; NS_B="nck$$b"; VA=nca; VB=ncb; IP_A=10.252.0.1; IP_B=10.252.0.2
+TMPDIR_TEST="$(mktemp -d)"
+cleanup() {
+    ip netns pids "$NS_A" 2>/dev/null | xargs -r kill 2>/dev/null || true
+    ip netns pids "$NS_B" 2>/dev/null | xargs -r kill 2>/dev/null || true
+    ip netns del "$NS_A" 2>/dev/null || true
+    ip netns del "$NS_B" 2>/dev/null || true
+    ip netns del "$(netem_wire_ns "$NS_A")" 2>/dev/null || true
+    rm -rf -- "$TMPDIR_TEST"
+}
+trap cleanup EXIT
+
+build_wire() {
+    ip netns add "$NS_A" && ip netns add "$NS_B" || return 1
+    netem_wire_link "$NS_A" "$VA" "$NS_B" "$VB" || return 1
+    ip netns exec "$NS_A" ip addr add "$IP_A/24" dev "$VA"
+    ip netns exec "$NS_B" ip addr add "$IP_B/24" dev "$VB"
+    local ns
+    for ns in "$NS_A" "$NS_B"; do ip netns exec "$ns" ip link set lo up; done
+    ip netns exec "$NS_A" ip link set "$VA" up
+    ip netns exec "$NS_B" ip link set "$VB" up
+}
+
+# shape <netem spec> <tbf or ->: on the wire's port towards B
+shape() {
+    local ns dev
+    read -r ns dev <<<"$(netem_where "$NS_A" "$VA")"
+    ip netns exec "$ns" tc qdisc del dev "$dev" root 2>/dev/null || true
+    # shellcheck disable=SC2086 # tc argument lists
+    ip netns exec "$ns" tc qdisc add dev "$dev" root handle 1: netem $1 limit 100000 || return 1
+    if [ "$2" != - ]; then
+        # shellcheck disable=SC2086
+        ip netns exec "$ns" tc qdisc add dev "$dev" parent 1:1 handle 10: tbf $2 || return 1
     fi
+}
+
+# blast <packets> <pps> <payload bytes> [<gso segment size>]: UDP from A to a
+# draining receiver in B. With a segment size, each send is a UDP GSO batch
+# of 10 segments.
+blast() {
+    ip netns exec "$NS_B" python3 -I -c '
+import socket, sys, time
+r = socket.socket(socket.AF_INET, socket.SOCK_DGRAM); r.bind((sys.argv[1], 7798)); r.settimeout(1.0)
+try:
+    while True: r.recv(65536)
+except socket.timeout: pass
+' "$IP_B" &
+    local rx=$!
+    sleep 0.3
+    ip netns exec "$NS_A" python3 -I -c '
+import socket, sys, time
+n, pps, size, seg = int(sys.argv[2]), int(sys.argv[3]), int(sys.argv[4]), int(sys.argv[5])
+s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+if seg:
+    s.setsockopt(socket.SOL_UDP, 103, seg)  # UDP_SEGMENT
+    data = b"x" * (seg * 10); n //= 10; pps = max(1, pps // 10)
+else:
+    data = b"x" * size
+dst = (sys.argv[1], 7798); t0 = time.monotonic()
+for i in range(n):
+    s.sendto(data, dst)
+    if i % 100 == 0:
+        ahead = t0 + i / pps - time.monotonic()
+        if ahead > 0: time.sleep(ahead)
+' "$IP_B" "$1" "$2" "$3" "${4:-0}"
+    wait "$rx" || true
+}
+
+if [ "${1:-}" = "--can-run" ]; then
+    build_wire >/dev/null 2>&1 && shape "delay 1ms" - >/dev/null 2>&1
+    exit
+fi
+build_wire
+
+if [ "${1:-}" = "--gso-control" ]; then
+    bad=0
+    echo "| sender offloads | bytes/skb at netem | check |"
+    echo "|---|---|---|"
+    for off in on off; do
+        ip netns exec "$NS_A" ethtool -K "$VA" gso "$off" tx-udp-segmentation "$off" >/dev/null 2>&1 || true
+        shape "loss 1%" -
+        sleep 0.2
+        netem_cell_begin g "$NS_A" "$VA"
+        blast 50000 20000 0 1200
+        sleep 0.3
+        netem_cell_end g "$NS_A" "$VA" - "loss 1%"
+        echo "| $off | $NETEM_CELL_SKB | $NETEM_CELL_SKB_CHECK |"
+        want=ok; [ "$off" = on ] && want=INVALID
+        [ "$NETEM_CELL_SKB_CHECK" = "$want" ] || bad=1
+    done
+    exit "$bad"
+fi
+
+specs=()
+if [ "${1:-}" = "--profiles" ]; then
+    while IFS=$'\t' read -r name s_loss s_reo netem tbf; do
+        specs+=("$s_loss|$s_reo|$netem|$tbf|$name")
+    done < <(bash "$TESTS_DIR/run-chaos-compare.sh" --list-profiles)
+else
+    specs=("$@")
+fi
+
+bad=0
+echo "| profile | netem spec | tbf | loss stated % | measured % | packets | check | bytes/skb | check | dropped outside netem | reorder stated % | measured % | packets | check |"
+echo "|---|---|---|---|---|---|---|---|---|---|---|---|---|---|"
+for arg in "${specs[@]}"; do
+    IFS='|' read -r s_loss s_reo spec tbf name <<<"$arg"
+    tbf="${tbf:--}"; name="${name:--}"
+    loss="N/A"; n=0; lc=n/a; skb=N/A; sc=n/a; drops=N/A
+    if [ "$s_loss" != "-" ]; then
+        shape "$spec" "$tbf"
+        sleep 0.2
+        netem_cell_begin l "$NS_A" "$VA"
+        blast "$N_LOSS" "$BLAST_PPS" 16
+        # Let the delay line and the tbf drain.
+        sleep 1
+        netem_cell_end l "$NS_A" "$VA" "$s_loss" "$spec"
+        loss="$NETEM_CELL_LOSS"; n="$NETEM_CELL_PACKETS"; lc="$NETEM_CELL_LOSS_CHECK"
+        skb="$NETEM_CELL_SKB"; sc="$NETEM_CELL_SKB_CHECK"; drops="$NETEM_CELL_DROPS"
+    fi
+    reo="N/A"; rn=0
     # Reorder is measured wherever packets are delayed, checked where stated.
     if [ "$s_reo" != "-" ] || grep -qE '(^| )(delay|reorder) ' <<<"$spec"; then
-        # The whole spec but its loss, as the probe measures order, not loss.
-        no_loss="$(sed -E 's/loss (gemodel [^a-z]*|[0-9.]+%( [0-9.]+%)?)//' <<<"$spec")"
-        # shellcheck disable=SC2086
-        tc qdisc replace dev lo root netem $no_loss limit 100000
-        line="$(python3 "$TESTS_DIR/netem_probe.py" loop "$N_REORDER" "$PPS")"
-        reo="$(probe_field "$line" reordered_pct)"; rn="$(probe_field "$line" received | cut -d' ' -f1)"
-        tc qdisc del dev lo root
+        shape "$spec" "$tbf"
+        sleep 0.2
+        line="$(PROBE_N="$N_REORDER" PROBE_PPS="$PPS" netem_probe_dir "$NS_A" "$NS_B" "$IP_B")"
+        reo="$(probe_field "$line" reordered_pct)"; rn="$(probe_field "$line" received)"
     fi
-    lc="$(netem_check "$s_loss" "$loss" "$n")"; rc="$(netem_check "$s_reo" "$reo" "$rn")"
-    [ "$lc" != INVALID ] && [ "$rc" != INVALID ] || bad=1
-    echo "| \`$spec\` | $s_loss | $loss | $n | $lc | $s_reo | $reo | $rn | $rc |"
+    rc="$(netem_check "$s_reo" "$reo" "$rn")"
+    [ "$lc" != INVALID ] && [ "$sc" != INVALID ] && [ "$rc" != INVALID ] || bad=1
+    echo "| $name | \`$spec\` | $tbf | $s_loss | $loss | $n | $lc | $skb | $sc | $drops | $s_reo | $reo | $rn | $rc |"
 done
 exit "$bad"
