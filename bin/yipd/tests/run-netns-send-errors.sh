@@ -5,8 +5,8 @@
 # Needs root, iproute2 and ping; prints "SKIP run-netns-send-errors: ..."
 # and exits 0 without them.
 #
-# Topology: A --10.239.1.0/24-- B, one veth pair. For each data path (the
-# default pipeline=off, pipeline=on, 2 shards, io_uring) A pings B through the
+# Topology: A --10.239.1.0/24-- B, one veth pair. For each data path
+# (pipeline=off, pipeline=on, 2 shards, io_uring) A pings B through the
 # tunnel without a pause while A
 #   1. loses its route to B for 4 s (sends fail with ENETUNREACH), over a
 #      rekey, then

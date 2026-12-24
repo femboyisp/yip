@@ -1624,7 +1624,7 @@ mod tests {
         sock.set_nonblocking(true).unwrap();
         let mut qe = QuicEndpoint::with_endpoint_config(EndpointConfig::default());
         let mut out = Vec::new();
-        let before = yip_io::send_error::dropped_total();
+        let before = yip_io::send_error::dropped(yip_io::send_error::DropReason::Refused);
         send_packet(
             &sock,
             &OutPacket {
@@ -1632,7 +1632,7 @@ mod tests {
                 bytes: b"x".to_vec(),
             },
         );
-        assert!(yip_io::send_error::dropped_total() > before);
+        assert!(yip_io::send_error::dropped(yip_io::send_error::DropReason::Refused) > before);
 
         // An address no other test binds.
         let closed = UdpSocket::bind("127.0.0.97:0").unwrap();

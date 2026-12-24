@@ -531,10 +531,16 @@ impl MetricsRegistry {
         out.push_str("# TYPE yip_spsc_queue_drops_total counter\n");
         let _ = writeln!(out, "yip_spsc_queue_drops_total {spsc_drops}");
 
-        let send_drops = yip_io::send_error::dropped_total();
-        out.push_str("# HELP yip_udp_send_dropped_total Datagrams dropped because the kernel would not send them (no route, network down, refused)\n");
+        out.push_str("# HELP yip_udp_send_dropped_total Datagrams not sent and dropped\n");
         out.push_str("# TYPE yip_udp_send_dropped_total counter\n");
-        let _ = writeln!(out, "yip_udp_send_dropped_total {send_drops}");
+        for reason in yip_io::send_error::DropReason::ALL {
+            let _ = writeln!(
+                out,
+                "yip_udp_send_dropped_total{{reason=\"{}\"}} {}",
+                reason.label(),
+                yip_io::send_error::dropped(reason)
+            );
+        }
 
         // Per-peer metrics
         if !peer_stats.is_empty() {
@@ -1171,16 +1177,24 @@ mod tests {
 
     #[test]
     fn prometheus_exposition_has_dropped_sends() {
-        let before = yip_io::send_error::dropped_total();
-        yip_io::send_error::note_dropped(&std::io::Error::from_raw_os_error(libc::ENETUNREACH), 7);
-        let rendered = MetricsRegistry::new().render_prometheus(&[]);
-        assert!(rendered.contains("# TYPE yip_udp_send_dropped_total counter\n"));
-        let value: u64 = rendered
-            .lines()
-            .find_map(|l| l.strip_prefix("yip_udp_send_dropped_total "))
-            .and_then(|v| v.parse().ok())
-            .expect("yip_udp_send_dropped_total");
-        assert!(value >= before + 7, "{value} after {before}");
+        use yip_io::send_error::{dropped, note_dropped, DropReason};
+        for (errno, reason, label) in [
+            (libc::EAGAIN, DropReason::Buffer, "buffer"),
+            (libc::EMSGSIZE, DropReason::TooBig, "too_big"),
+            (libc::ENETUNREACH, DropReason::Refused, "refused"),
+        ] {
+            let before = dropped(reason);
+            note_dropped(&std::io::Error::from_raw_os_error(errno), 7);
+            let rendered = MetricsRegistry::new().render_prometheus(&[]);
+            assert!(rendered.contains("# TYPE yip_udp_send_dropped_total counter\n"));
+            let series = format!("yip_udp_send_dropped_total{{reason=\"{label}\"}} ");
+            let value: u64 = rendered
+                .lines()
+                .find_map(|l| l.strip_prefix(&series))
+                .and_then(|v| v.parse().ok())
+                .expect(label);
+            assert!(value >= before + 7, "{label}: {value} after {before}");
+        }
     }
 
     #[test]
