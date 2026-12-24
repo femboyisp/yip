@@ -705,7 +705,8 @@ fn default_dns_listen(ip: std::net::IpAddr, mode: crate::config::DnsMode) -> std
 /// Start the unified `yipd` DNS stub server on this manager (single-shard or
 /// shard 0) when `config.effective_dns_enabled()` is true.
 pub(crate) fn start_dns_if_enabled(manager: &mut PeerManager, config: &Config) {
-    if !config.effective_dns_enabled() {
+    // After a stop there is no time to change the host and change it back.
+    if !config.effective_dns_enabled() || yip_io::signal::stop_requested() {
         return;
     }
     let own_overlay_ipv6 = manager.local_addr();

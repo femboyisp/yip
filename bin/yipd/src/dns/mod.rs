@@ -246,7 +246,8 @@ impl OsReconcileContext {
     }
 
     /// Watches for changes of the host's own DNS settings: an overwritten
-    /// `/etc/resolv.conf`, or other servers in `openresolv`.
+    /// `/etc/resolv.conf`, or other entries in `openresolv`. Also tries again
+    /// what failed.
     fn ensure_watcher_running(self: &Arc<Self>) {
         #[cfg(not(test))]
         const POLL_INTERVAL: Duration = Duration::from_secs(1);
@@ -258,6 +259,8 @@ impl OsReconcileContext {
         const DEBOUNCE_DELAY: Duration = Duration::from_millis(10);
         /// Asking openresolv runs a program, so not at every poll.
         const RESOLVCONF_POLLS: u32 = 10;
+        /// Between two tries of something that failed.
+        const RETRY_POLLS: u32 = 30;
 
         let Ok(mut thread_guard) = self.watcher_thread.lock() else {
             return;
@@ -283,24 +286,32 @@ impl OsReconcileContext {
                 let mut polls = 0u32;
                 while !stopped(POLL_INTERVAL) {
                     polls = polls.wrapping_add(1);
-                    let (overwritten, ask) = {
+                    let (overwritten, ask, retry) = {
                         let mgr = ctx.lock_manager();
                         (
                             mgr.needs_external_overwrite_recovery(),
                             mgr.active_backend() == os::OsDnsBackend::Resolvconf
                                 && polls.is_multiple_of(RESOLVCONF_POLLS),
+                            !mgr.settled() && polls.is_multiple_of(RETRY_POLLS),
                         )
                     };
-                    if !overwritten && !ask {
+                    if !overwritten && !ask && !retry {
                         continue;
                     }
                     // Let a DHCP client that writes in several steps finish.
                     if overwritten && stopped(DEBOUNCE_DELAY) {
                         break;
                     }
-                    let refreshed = ctx.lock_manager().refresh();
-                    if let Some(upstreams) = refreshed {
-                        ctx.replace_fallback_upstreams(upstreams);
+                    let mut mgr = ctx.lock_manager();
+                    let before = mgr.current();
+                    if retry {
+                        mgr.retry();
+                    } else {
+                        mgr.refresh();
+                    }
+                    let now = mgr.current();
+                    if now != before {
+                        ctx.publish(now);
                     }
                 }
             })
@@ -334,18 +345,31 @@ impl OsReconcileContext {
         };
         let snap = self.snapshot();
         let os_cfg = build_os_dns_config(&self.dev, &snap, bound.unwrap_or(snap.listen_addr));
-        let result = self.lock_manager().reconcile(mode, os_cfg);
+        let watch = {
+            let mut mgr = self.lock_manager();
+            let result = mgr.reconcile(mode, os_cfg);
+            let backend = result.backend;
+            self.publish(result);
+            !mgr.settled()
+                || matches!(
+                    backend,
+                    os::OsDnsBackend::ResolvConf | os::OsDnsBackend::Resolvconf
+                )
+        };
+        if watch {
+            self.ensure_watcher_running();
+        } else {
+            self.stop_watcher();
+        }
+    }
 
+    /// Tells the stub and `yipctl`. Called with the manager locked, so that
+    /// the last change is also the last one told.
+    fn publish(&self, result: os::OsDnsApplyResult) {
         self.set_os_backend(result.backend.as_str());
         // Still the upstreams in use if the host could not be put back: it
         // depends on the stub then.
         self.replace_fallback_upstreams(result.fallback_upstreams);
-        match result.backend {
-            os::OsDnsBackend::ResolvConf | os::OsDnsBackend::Resolvconf => {
-                self.ensure_watcher_running();
-            }
-            os::OsDnsBackend::None | os::OsDnsBackend::SystemdResolved => self.stop_watcher(),
-        }
     }
 }
 
@@ -1518,6 +1542,17 @@ mod tests {
         assert_eq!(handle.os_backend(), "resolvconf");
         host.with(|h| h.entries[0].1 = "nameserver 192.0.2.8\n".into());
         wait_for("openresolv", || upstream() == addr("192.0.2.8:53"));
+
+        // A VPN takes the host's DNS over, and gives it back.
+        host.with(|h| {
+            h.entries
+                .push(("wg0".into(), "nameserver 10.0.0.1\n".into(), true));
+        });
+        wait_for("the withdrawal", || handle.os_backend() == "none");
+        assert_eq!(upstream(), None);
+        host.with(|h| h.entries.retain(|e| e.0 != "wg0"));
+        wait_for("the return", || handle.os_backend() == "resolvconf");
+        assert_eq!(upstream(), addr("192.0.2.8:53"));
 
         // Dropped without a shutdown().
         drop(handle);

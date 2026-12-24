@@ -9,8 +9,10 @@ static STOP: AtomicBool = AtomicBool::new(false);
 static RELOAD: AtomicBool = AtomicBool::new(false);
 
 /// Seconds from the first stop signal until the kernel ends the process,
-/// should it not be done by then.
-const STOP_LIMIT_SECS: libc::c_uint = 15;
+/// should it not be done by then. Longer than undoing the changes to the
+/// host's DNS can take (a check beside those limits), and shorter than the 90 s
+/// after which systemd kills a service.
+pub const STOP_LIMIT_SECS: u32 = 45;
 
 extern "C" fn on_signal(sig: libc::c_int) {
     if sig == libc::SIGHUP {
@@ -29,7 +31,7 @@ extern "C" fn on_signal(sig: libc::c_int) {
 /// From here on the first SIGTERM or SIGINT sets [`stop_requested`] instead of
 /// ending the process, and SIGHUP makes [`take_reload`] return true once. A
 /// second SIGTERM or SIGINT, of either kind, ends the process at once, as does
-/// taking longer than 15 seconds after the first.
+/// taking longer than [`STOP_LIMIT_SECS`] after the first.
 ///
 /// # Errors
 ///
@@ -101,7 +103,10 @@ mod tests {
         assert!(stop_requested() && !take_reload());
         // SAFETY: alarm(2) has no memory-safety precondition.
         let left = unsafe { libc::alarm(0) };
-        assert!((14..=15).contains(&left), "{left}");
+        assert!(
+            (STOP_LIMIT_SECS - 1..=STOP_LIMIT_SECS).contains(&left),
+            "{left}"
+        );
         match what.as_str() {
             "stops" => {}
             "second" => raise(libc::SIGINT),

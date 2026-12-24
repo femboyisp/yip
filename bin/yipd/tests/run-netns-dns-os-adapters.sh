@@ -4,9 +4,12 @@
 #      apply; SIGTERM; SIGINT; kill -9 and a start with DNS off; kill -9, a
 #      reboot (empty /run) and a start with DNS off; kill -9 and a start with
 #      the same config.
-#   2. resolv.conf: a DHCP client's overwrite, a bind mount, loop addresses,
+#   2. openresolv: killed halfway through removing yipd's entry, a VPN's
+#      exclusive entry before and after yipd's, private entries, a local
+#      resolver in its configuration.
+#   3. resolv.conf: a DHCP client's overwrite, a bind mount, loop addresses,
 #      a symlink, no upstreams, a stub port other than 53.
-#   3. SIGTERM ends every event loop and restores resolv.conf; SIGHUP reloads.
+#   4. SIGTERM ends every event loop and restores resolv.conf; SIGHUP reloads.
 #
 # openresolv is the real one (OPENRESOLV_ROOT: an unpacked package, else the
 # installed one). systemd-resolved needs a running systemd, so `resolvectl` is
@@ -79,16 +82,18 @@ hash -r
 resolvconf --version 2>/dev/null | grep -q '^openresolv' \
     || { echo "SKIP run-netns-dns-os-adapters: openresolv not found"; exit 0; }
 
-# The stand-in for resolvectl. As with the real one, a link that is gone has
-# no settings, and asking for one is an error.
+# The stand-in for resolvectl. As with the real one, the settings are those of
+# a link's index: a link that is gone has none, asking for one is an error,
+# and a new link of the same name starts without any.
 cat >"$WORK/bin/resolvectl" <<EOF
 #!/usr/bin/env bash
 set -eu
 dir="$WORK/resolved"
 [ "\${1:-}" = status ] && exit 0
 [ -e "/sys/class/net/\$2" ] || { echo "Failed to resolve interface \"\$2\"" >&2; exit 1; }
-if [ "\$1" = revert ]; then rm -f "\$dir/\$2".*; exit 0; fi
-echo "\${*:3}" >"\$dir/\$2.\$1"
+link="\$(cat "/sys/class/net/\$2/ifindex")"
+if [ "\$1" = revert ]; then rm -f "\$dir/\$link".*; exit 0; fi
+echo "\${*:3}" >"\$dir/\$link.\$1"
 EOF
 chmod +x "$WORK/bin/resolvectl"
 export PATH="$WORK/bin:$PATH"
@@ -135,15 +140,15 @@ start() {
     fail "yipd did not answer on its control socket"
 }
 
-# ended <signal>: PID ends by itself within 8 s, with exit status 0.
+# ended <signal> [seconds]: PID ends by itself in time, with exit status 0.
 ended() {
-    local i rc=0
+    local i rc=0 limit="${2:-8}"
     kill -s "$1" "$PID"
-    for i in $(seq 1 80); do
+    for i in $(seq 1 "${limit}0"); do
         kill -0 "$PID" 2>/dev/null || break
         sleep 0.1
     done
-    kill -0 "$PID" 2>/dev/null && fail "still running 8 s after SIG$1"
+    kill -0 "$PID" 2>/dev/null && fail "still running $limit s after SIG$1"
     wait "$PID" || rc=$?
     PID=""
     [ "$rc" -eq 0 ] || fail "exit status $rc after SIG$1"
@@ -164,7 +169,7 @@ status() {
 wait_for() {
     local what="$1" i
     shift
-    for i in $(seq 1 60); do
+    for i in $(seq 1 180); do
         "$@" && return 0
         sleep 0.25
     done
@@ -179,9 +184,16 @@ no_state() {
 # ── the backends ─────────────────────────────────────────────────────────────
 HOST_CONF=$'# the host\'s own\nnameserver 192.0.2.8\nsearch lan.example\noptions edns0'
 
+# resolved_setting <file name pattern>: of the links that exist.
+resolved_setting() {
+    local link
+    for link in /sys/class/net/*/ifindex; do
+        cat "$WORK/resolved/$(cat "$link")".$1 2>/dev/null || true
+    done
+}
 host_dns() { # what programs on this host would use
     case "$1" in
-        resolved) cat "$WORK"/resolved/* 2>/dev/null || true ;;
+        resolved) resolved_setting '*' ;;
         resolvconf) resolvconf -l 2>/dev/null || true; cat /etc/resolv.conf ;;
         raw) cat /etc/resolv.conf; stat -c '%a %U' /etc/resolv.conf ;;
     esac
@@ -199,8 +211,8 @@ is_applied() {
     status "d['os_backend'] == '$2'" || return 1
     case "$1" in
         resolved)
-            [ "$(cat "$WORK/resolved/yip0.dns")" = 127.0.0.1 ] \
-                && [ "$(cat "$WORK/resolved/yip0.default-route")" = false ] ;;
+            [ "$(resolved_setting dns)" = 127.0.0.1 ] \
+                && [ "$(resolved_setting default-route)" = false ] ;;
         resolvconf)
             # Alone: with another server beside it, mesh names would fail.
             [ "$(grep -c ^nameserver /etc/resolv.conf)" = 1 ] \
@@ -233,10 +245,11 @@ for backend in raw:resolv-conf resolvconf:resolvconf resolved:systemd-resolved; 
         is_applied "$kind" "$mode" || fail "$mode: not applied"
         ended "$sig"
         restored "SIG$sig"
+        # Reverted, and not only gone with the link.
+        [ -z "$(ls "$WORK/resolved")" ] || fail "$mode: SIG$sig: not reverted"
     done
 
     on; start; killed
-    [ "$kind" = resolved ] && { rm -f "$WORK"/resolved/yip0.*; }
     off; start
     restored "kill -9, start with DNS off"
     ended TERM
@@ -260,6 +273,72 @@ for backend in raw:resolv-conf resolvconf:resolvconf resolved:systemd-resolved; 
     echo "[PASS] $mode: undone by SIGTERM and SIGINT, and after kill -9 or a reboot"
 done
 
+# ── openresolv ───────────────────────────────────────────────────────────────
+reset_host resolvconf
+before="$(host_dns resolvconf)"
+config "${BASIC[@]}" "${STUB[@]}" dns_mode=resolvconf
+
+# A program that openresolv runs before it writes resolv.conf hangs, once.
+start
+is_applied resolvconf resolvconf || fail "not applied"
+cp -r /usr/lib/resolvconf "$WORK/libexec"
+mount --bind "$WORK/libexec" /usr/lib/resolvconf
+cat >"$WORK/libexec/aa_slow" <<EOF
+#!/bin/sh
+[ -e "$WORK/slow" ] || exit 0
+rm "$WORK/slow"
+exec sleep 20
+EOF
+chmod +x "$WORK/libexec/aa_slow"
+: >"$WORK/slow"
+ended TERM 30
+[ ! -e "$WORK/slow" ] || fail "openresolv did not run the slow program"
+[ "$(host_dns resolvconf)" = "$before" ] || fail "slow openresolv: not as before: $before"
+no_state || fail "slow openresolv: state left behind"
+umount /usr/lib/resolvconf
+echo "[PASS] openresolv killed halfway: resolv.conf is still put back"
+
+# As wg-quick does it.
+vpn_up() { echo 'nameserver 10.0.0.1' | resolvconf -a wg0 -m 0 -x; }
+vpns_alone() {
+    status "d['os_backend'] == 'none' and d['fallback_upstreams'] == []" || return 1
+    [ "$(grep ^nameserver /etc/resolv.conf)" = 'nameserver 10.0.0.1' ] || return 1
+    ! grep -q yip0 <<<"$(resolvconf -l)" && no_state
+}
+vpn_up
+start
+vpns_alone || fail "a VPN was up first: its DNS is bypassed"
+grep -q 'entry wg0 is exclusive' "$WORK/log" || fail "a VPN was up first: not explained"
+resolvconf -d wg0
+wait_for "the retry after the VPN" is_applied resolvconf resolvconf
+vpn_up
+wait_for "making way for the VPN" vpns_alone
+ended TERM
+[ "$(grep ^nameserver /etc/resolv.conf)" = 'nameserver 10.0.0.1' ] || fail "the VPN's DNS is gone"
+resolvconf -d wg0
+[ "$(host_dns resolvconf)" = "$before" ] || fail "after the VPN: not as before: $before"
+echo "[PASS] a VPN's exclusive entry keeps its DNS, whichever came first"
+
+echo 'nameserver 10.0.0.1' | resolvconf -a tun0 -p
+start
+is_applied resolvconf resolvconf || fail "a private entry's server became an upstream"
+ended TERM
+resolvconf -d tun0
+echo "[PASS] a private entry's server is not an upstream"
+
+echo 'name_servers=127.0.0.1' >>/etc/resolvconf.conf
+resolvconf -u
+before="$(host_dns resolvconf)"
+start
+status "d['os_backend'] == 'none'" || fail "applied beside a local resolver"
+grep -q 'already uses a resolver on this host' "$WORK/log" || fail "a local resolver: not explained"
+ended TERM
+[ "$(host_dns resolvconf)" = "$before" ] || fail "a local resolver: not as before: $before"
+no_state || fail "a local resolver: state left behind"
+echo 'resolv_conf=/etc/resolv.conf' >/etc/resolvconf.conf
+resolvconf -d eth0
+echo "[PASS] a local resolver in resolvconf.conf is refused"
+
 # ── resolv.conf ──────────────────────────────────────────────────────────────
 reset_host raw
 config "${BASIC[@]}" "${STUB[@]}" dns_mode=resolv-conf
@@ -271,6 +350,22 @@ wait_for "the DHCP client's new server" adopted
 ended TERM
 [ "$(cat /etc/resolv.conf)" = "$lease" ] || fail "not the last lease"
 echo "[PASS] a DHCP client's new server is adopted and left in place"
+
+rm /etc/resolv.conf
+(umask 077; echo "$HOST_CONF" >/etc/resolv.conf)
+start
+managed || fail "not applied"
+ended TERM
+[ "$(stat -c %a /etc/resolv.conf)" = 600 ] || fail "the mode of resolv.conf changed"
+start
+echo 'options rotate' >>/etc/resolv.conf
+ended TERM
+managed && grep -q '^options rotate' /etc/resolv.conf || fail "an edited resolv.conf was overwritten"
+grep -q 'was edited after yipd wrote it' "$WORK/log" || fail "the edit: not explained"
+[ -s /var/lib/yip/dns/resolv.conf.orig ] || fail "the edit: the original is gone"
+rm /etc/resolv.conf
+echo "$HOST_CONF" >/etc/resolv.conf
+echo "[PASS] the mode is kept, and an edited managed file is left alone"
 
 echo "$HOST_CONF" >"$WORK/bound"
 mount --bind "$WORK/bound" /etc/resolv.conf
@@ -321,6 +416,9 @@ stops() {
     config "${RAW[@]}" "$@"
     start
     managed || fail "$name: not applied"
+    if [ "$name" = uring ]; then
+        ls -l "/proc/$PID/fd" | grep -q 'io_uring' || fail "uring: fell back to the poll loop"
+    fi
     ended TERM
     [ "$(cat /etc/resolv.conf)" = "$HOST_CONF" ] || fail "$name: not restored"
     no_state || fail "$name: state left behind"

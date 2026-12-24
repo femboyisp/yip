@@ -910,11 +910,11 @@ Parameters defined within repeatable `[peer]` blocks to establish connections to
 | `resolv-conf` | Replaces `/etc/resolv.conf`, keeping `search` and `options`; its nameservers become the stub's upstreams. If another program writes the file, its new servers are adopted. Needs port 53. | Does not work, as above. |
 | `auto` | `systemd-resolved` if it is running, else `openresolv`, else nothing. Never replaces `/etc/resolv.conf`. | As for the backend. |
 
-The unit is not loosened for the last two: a daemon that may write all of `/etc` is a poor trade for hosts that don't need it. On a host without `systemd-resolved` or `openresolv`, run the stub alone (`dns=on`) and point your resolver at it for the mesh domain. The OpenRC and runit services run as root without a sandbox, and all modes work there. On OpenWrt `/etc/resolv.conf` is a symlink, which `resolv-conf` refuses; use `dns=on` and a `server=/<domain>/<address>` rule in dnsmasq.
+The unit is not loosened for the last two: a daemon that may write all of `/etc` is a poor trade for hosts that don't need it. On a host without `systemd-resolved` or `openresolv`, run the stub alone and point your resolver at it for the mesh domain. Under the shipped unit that takes `dns=on` and `dns_listen=` with a port from 1024 up, such as `dns_listen=127.0.0.1:5354`, because port 53 can't be bound there either. The OpenRC and runit services run as root without a sandbox, and all modes work there. On OpenWrt `/etc/resolv.conf` is a symlink, which `resolv-conf` refuses; use `dns=on` and a `server=/<domain>/<address>` rule in dnsmasq.
 
-**What it refuses.** `yipd` leaves the host alone, and says why in its log, if `/etc/resolv.conf` is a symlink (another program writes the target), if there is no nameserver that the stub could forward to, if the stub isn't bound over UDP or, except for `systemd-resolved`, isn't on port 53, and if another `yipd` already manages this host's DNS.
+**What it refuses.** `yipd` leaves the host alone, and says why in its log, if `/etc/resolv.conf` is a symlink (another program writes the target), if there is no nameserver that the stub could forward to, if the stub isn't bound over UDP or, except for `systemd-resolved`, isn't on port 53, and if another `yipd` already manages this host's DNS. With `openresolv` also: if another entry is exclusive (`wg-quick` registers a VPN's that way), because only that VPN's servers are meant to be used, and if `resolvconf.conf` or an entry names a resolver on this host (`name_servers=127.0.0.1` for a local dnsmasq), which could ask the stub in turn. A VPN that comes up later makes `yipd` withdraw within 10 s. What was refused or failed is tried again every 30 s. The servers of private entries are not used as upstreams; name their domains in `split_dns`.
 
-**How it is undone.** Before the first change `yipd` stores the original and a record of the change in `/var/lib/yip/dns`. A normal stop (`SIGTERM` or `SIGINT`) puts everything back. After a crash or power loss the next start of `yipd` does, before it reads its configuration, so also with DNS turned off. If a restore fails, the record stays and the next start tries again. A `resolv.conf` that someone has repaired since is left as it is. On OpenWrt `/var` doesn't outlast a reboot, and neither does `resolv.conf`.
+**How it is undone.** Before the first change `yipd` stores the original and a record of the change in `/var/lib/yip/dns`. A normal stop (`SIGTERM` or `SIGINT`) puts everything back. After a crash or power loss the next start of `yipd` does, before it reads its configuration, so also with DNS turned off. If a restore fails, the record stays and the next start tries again. A `resolv.conf` that someone has repaired or edited since is left as it is; if an edited one still names the stub, the log says so. On OpenWrt `/var` doesn't outlast a reboot, and neither does `resolv.conf`.
 
 If names don't resolve on a host where `yipd` crashed and won't start again:
 
@@ -971,6 +971,8 @@ flowchart TD
 ```sh
 sudo kill -HUP $(pgrep yipd)
 ```
+
+A `yipd` started from a terminal therefore keeps running when the terminal is closed; stop it with `SIGTERM` (`sudo pkill yipd`).
 
 **Hot-Reloadable Parameters:**
 - Dynamic additions, removals, and endpoint modifications in `[peer]` blocks.
