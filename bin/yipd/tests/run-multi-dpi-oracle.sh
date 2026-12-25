@@ -1450,6 +1450,11 @@ LUA
         return 0
     fi
 
+    if [ -f "$log_file" ] && grep -qiE '^FATAL:|Fatal Error|caught fatal signal' "$log_file" 2>/dev/null; then
+        echo "FAIL (snort3 fatal error)"
+        return 0
+    fi
+
     # Check for any Snort 3 JSON alerts (non-empty alert_json.txt)
     if [ -f "$alert_file" ] && [ -s "$alert_file" ]; then
         if grep -qiE 'vpn|tunnel|wireguard|openvpn|tor|shadowsocks|proxy' "$alert_file" 2>/dev/null; then

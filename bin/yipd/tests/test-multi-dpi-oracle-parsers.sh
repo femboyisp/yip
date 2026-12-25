@@ -392,6 +392,13 @@ EOF
 res="$(eval_snort "relay" "dummy.pcap" "$TMP_TEST_DIR/snort_relay_pass")"
 assert_eq "eval_snort relay PASS" "PASS (0 alerts, ssl)" "$res"
 
+mkdir -p "$TMP_TEST_DIR/snort_fatal"
+cat > "$TMP_TEST_DIR/snort_fatal/snort.log" <<'EOF'
+FATAL: OpenAlertFile() => fopen() alert file /tmp/snort3-quic/alert_json.txt: Permission denied
+EOF
+res="$(eval_snort "quic" "dummy.pcap" "$TMP_TEST_DIR/snort_fatal")"
+assert_match "eval_snort FAIL on fatal error" "^FAIL.*fatal" "$res"
+
 # -----------------------------------------------------------------------------
 # 6. Verdict Table & Exit Code Tests
 # -----------------------------------------------------------------------------

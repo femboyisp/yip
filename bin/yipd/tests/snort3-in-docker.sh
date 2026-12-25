@@ -51,10 +51,11 @@ for arg in "$@"; do
     esac
 done
 
-# Override the image's interactive shell entrypoint and resolve `snort` on PATH
-# (or common install prefixes inside ciscotalos/snort3).
+# Override the image's interactive shell entrypoint, run as the caller's uid:gid
+# so Snort 3 can read/write the caller's 0700 work dir without chmod 777, and
+# resolve `snort` on PATH (or common install prefixes inside ciscotalos/snort3).
 # shellcheck disable=SC2086 # $mounts is a list of flags, split on purpose.
-exec docker run --rm --network none --entrypoint /bin/sh $mounts -w "$PWD" "$IMAGE" -c '
+exec docker run --rm --network none -u "$(id -u):$(id -g)" --entrypoint /bin/sh $mounts -w "$PWD" "$IMAGE" -c '
     for p in /usr/local/bin/snort /usr/bin/snort /home/snorty/snort3/bin/snort; do
         if [ -x "$p" ]; then
             exec "$p" "$@"
