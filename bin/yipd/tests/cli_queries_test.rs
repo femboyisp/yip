@@ -2756,7 +2756,7 @@ const TOP_FRAMES: &str = "\x1b[?25l\x1b[2J\x1b[H\x1b[1;36myipctl top\x1b[0m — 
     ──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────\n\
     1/3 peers established  |  Reed-Solomon FEC: \x1b[1;32m6 packets repaired\x1b[0m\n";
 
-const TOP_NONE: &str = "\x1b[?25l\x1b[2J\x1b[H\x1b[1;31mError connecting to yipd control socket:\x1b[0m failed to connect to yipd control socket at /nonexistent/yipd-cli-q.sock: No such file or directory (os error 2) (yipd opens a control socket only when its config sets control_socket=, or it runs as `yipd <conf> --control <path>` or with --control-default <path>, which the packaged systemd, OpenRC, runit and NixOS services pass; give yipctl that path with -c)\n\
+const TOP_NONE: &str = "\x1b[?25l\x1b[2J\x1b[H\x1b[1;31mError connecting to yipd control socket:\x1b[0m failed to connect to yipd control socket at /nonexistent/yipd-cli-q.sock: No such file or directory (os error 2) (yipd opens a control socket only when its config sets control_socket=, or it runs as `yipd <conf> --control <path>` or with --control-default <path>, which the packaged systemd, OpenRC, runit, NixOS and OpenWrt services and the container images pass; give yipctl that path with -c)\n\
     Retrying in 50ms... (press Ctrl+C to exit)\n";
 
 const TOP_ODD: &str = "\x1b[?25l\x1b[2J\x1b[HWaiting for daemon telemetry...\n";

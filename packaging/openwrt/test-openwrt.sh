@@ -100,12 +100,51 @@ setsid -w docker run --rm -v "$pkgs:/pkgs:ro" -v "$old:/old:ro" \
 	mode=$(ls -l /var/run/yipd/yip.sock | cut -c1-10)
 	[ "$mode" = srw------- ] || { echo "FAIL: control socket mode $mode, expected srw-------"; exit 1; }
 	yipctl status >/tmp/yipctl.log 2>&1 || { echo "FAIL: yipctl status as root"; cat /tmp/yipctl.log /tmp/yipd.log; exit 1; }
-	# An upgrade while yipd runs skips start too: procd would restart an
-	# instance whose command changed.
-	out=$(PKG_UPGRADE=1 /etc/init.d/yipd start 2>&1) || { echo "FAIL: yipd start on upgrade failed: $out"; exit 1; }
-	echo "$out" | grep -q "leaving the running service alone" || { echo "FAIL: yipd start on upgrade did not skip: $out"; exit 1; }
 	kill "$yp"
 	wait "$yp" 2>/dev/null || true
+
+	# start_service with procd stubbed: the command it gives procd, for the
+	# default control socket, a custom one and none.
+	cat >/tmp/start-service.sh <<-"EOS"
+	. /lib/functions.sh
+	procd_open_instance() { cmd=; }
+	procd_set_param() { [ "$1" != command ] || { shift; cmd="$*"; }; }
+	procd_append_param() { [ "$1" != command ] || { shift; cmd="$cmd $*"; }; }
+	procd_close_instance() { echo "$cmd"; }
+	. /etc/init.d/yipd
+	start_service
+	EOS
+	uci set yip.main.enabled=1
+	want="/usr/bin/yipd /etc/yip/yipd.conf --control-default /var/run/yipd/yip.sock"
+	got=$(sh /tmp/start-service.sh)
+	[ "$got" = "$want" ] || { echo "FAIL: default command: $got"; exit 1; }
+	uci set yip.main.control_socket=/tmp/other.sock
+	got=$(sh /tmp/start-service.sh)
+	[ "$got" = "/usr/bin/yipd /etc/yip/yipd.conf --control-default /tmp/other.sock" ] || { echo "FAIL: custom socket command: $got"; exit 1; }
+	uci set yip.main.control_socket=none
+	got=$(sh /tmp/start-service.sh)
+	[ "$got" = "/usr/bin/yipd /etc/yip/yipd.conf" ] || { echo "FAIL: control_socket none command: $got"; exit 1; }
+	uci delete yip.main.control_socket
+	uci set yip.main.enabled=0
+
+	# On upgrade, start is skipped only while procd runs the yipd service:
+	# a stand-in ubus answers procd for that case. Without it (procd not
+	# running yipd) start runs.
+	mkdir -p /tmp/fakeubus
+	cat >/tmp/fakeubus/ubus <<-"EOS"
+	#!/bin/sh
+	case "$*" in
+	"call service list"*) echo "{\"yipd\":{\"instances\":{\"instance1\":{\"running\":true}}}}" ;;
+	*) echo "{}" ;;
+	esac
+	EOS
+	chmod +x /tmp/fakeubus/ubus
+	out=$(PATH=/tmp/fakeubus:$PATH PKG_UPGRADE=1 /etc/init.d/yipd start 2>&1) || { echo "FAIL: yipd start on upgrade failed: $out"; exit 1; }
+	echo "$out" | grep -q "leaving the running service alone" || { echo "FAIL: yipd start on upgrade did not skip while running: $out"; exit 1; }
+	out=$(PKG_UPGRADE=1 /etc/init.d/yipd start 2>&1) || true
+	if echo "$out" | grep -q "leaving the running service alone"; then
+		echo "FAIL: yipd start on upgrade skipped although yipd is not running"; exit 1
+	fi
 	rm -f /etc/yip/yipd.conf
 	echo "PASS openwrt $ext: yipctl answers root on the default control socket"
 
@@ -127,8 +166,16 @@ setsid -w docker run --rm -v "$pkgs:/pkgs:ro" -v "$old:/old:ro" \
 	pid=$!
 	sleep 3
 	kill -0 "$pid" 2>/dev/null || { echo "FAIL: the previous yipd did not start"; cat /tmp/old-yipd.log; exit 1; }
+	# procd (the stand-in) runs the service: the new start must skip. apk
+	# runs package scripts with its own PATH, so the stand-in takes the real
+	# ubus place for the upgrade.
+	real_ubus=$(command -v ubus)
+	mv "$real_ubus" /tmp/ubus.real
+	cp /tmp/fakeubus/ubus "$real_ubus"
 	upgrade >/tmp/upgrade.log 2>&1 || { cat /tmp/upgrade.log; exit 1; }
+	mv /tmp/ubus.real "$real_ubus"
 	cat /tmp/upgrade.log
+	grep -q "yipd: package upgrade: leaving the running service alone" /tmp/upgrade.log || { echo "FAIL: the upgrade did not skip start"; exit 1; }
 	kill -0 "$pid" 2>/dev/null || { echo "FAIL: the upgrade stopped the running yipd"; exit 1; }
 	readlink "/proc/$pid/exe" | grep -q "(deleted)" || { echo "FAIL: yipd was restarted, or not upgraded"; exit 1; }
 	grep -qF "still running the version it was started with: yipd(pid $pid)" /tmp/upgrade.log || { echo "FAIL: no restart notice"; exit 1; }

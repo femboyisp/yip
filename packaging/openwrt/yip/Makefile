@@ -83,9 +83,10 @@ define Package/yip-rendezvous/install
 endef
 
 # On upgrade opkg (24.10) runs the installed init script's stop, then start;
-# apk (25.12) only start. The init scripts skip that stop (files/*.init), and start
-# leaves the unchanged procd instance alone, so nothing restarts yipd (that
-# drops its tunnels). Say what still runs the old binary. Removal stops the
+# apk (25.12) only start. The init scripts skip that stop (files/*.init), and
+# yipd's skips start too while procd runs the service, since procd restarts
+# an instance whose command changed; so nothing restarts yipd (that drops its
+# tunnels). Say what still runs the old binary. Removal stops the
 # services (default_prerm). On 24.10 an upgrade from v0.2.1 runs v0.2.1's
 # init script, which has no such skip: that one upgrade restarts them.
 define Package/yip/postinst

@@ -2127,7 +2127,8 @@ fn connect_error(path: &Path, e: &std::io::Error) -> String {
         "failed to connect to yipd control socket at {}: {e} (yipd opens a control \
          socket only when its config sets control_socket=, or it runs as `yipd <conf> \
          --control <path>` or with --control-default <path>, which the packaged systemd, \
-         OpenRC, runit and NixOS services pass; give yipctl that path with -c)",
+         OpenRC, runit, NixOS and OpenWrt services and the container images pass; give \
+         yipctl that path with -c)",
         path.display()
     )
 }

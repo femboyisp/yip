@@ -16,12 +16,11 @@
 #
 # The services are then started and must stay up
 # (packaging/scripts/check-services-start.sh): OpenRC on Alpine through
-# rc-service, runit on Void through runsvdir, and on Debian, Ubuntu and Fedora
-# each unit is checked with systemd-analyze verify and its ExecStart run in
+# rc-service, runit on Void through runsvdir, and on Debian, Ubuntu, Fedora
+# and Arch each unit is checked with systemd-analyze verify and its ExecStart run in
 # the foreground as the unit would. No container boots an init system or runs
 # privileged: the service containers get /dev/net/tun and the capabilities
-# yipd needs (NET_ADMIN, BPF, IPC_LOCK), nothing more. Arch only checks the
-# files.
+# yipd needs (NET_ADMIN, BPF, IPC_LOCK), nothing more.
 #
 #   REPO_DIR  the signed repositories from packaging/repo/build-repos.sh. Debian
 #             and Ubuntu then install with apt and Fedora with dnf from them,

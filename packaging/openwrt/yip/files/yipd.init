@@ -8,13 +8,14 @@ USE_PROCD=1
 # A package upgrade runs the installed init script's stop (OpenWrt's
 # default_prerm, with PKG_UPGRADE=1), then start: leave a running yipd
 # alone instead, since stopping yipd drops its tunnels. start is skipped too
-# while yipd runs, since procd restarts an instance whose command changed;
-# the new version and settings apply at the next restart. Removal (no
+# while procd runs this service's yipd, since procd restarts an instance
+# whose command changed; the new version and settings apply at the next
+# restart. If the service is not running, start runs as usual. Removal (no
 # PKG_UPGRADE) stops it.
 if [ "${PKG_UPGRADE:-}" = 1 ]; then
 	case "${action:-}" in
 	stop | start)
-		if [ "$action" = stop ] || pidof yipd >/dev/null 2>&1; then
+		if [ "$action" = stop ] || { . /lib/functions/procd.sh && procd_running yipd 2>/dev/null; }; then
 			echo "yipd: package upgrade: leaving the running service alone; restart it with /etc/init.d/yipd restart"
 			exit 0
 		fi
@@ -28,8 +29,10 @@ start_service() {
 	config_load yip
 	config_get_bool enabled main enabled 0
 	config_get config main config /etc/yip/yipd.conf
-	# yipd's control socket (yipctl); option control_socket '' opens none.
+	# yipd's control socket (yipctl); option control_socket 'none' opens
+	# none (uci cannot hold an empty option).
 	config_get control main control_socket /var/run/yipd/yip.sock
+	[ "$control" != none ] || control=
 
 	[ "$enabled" = 1 ] || return 0
 	if [ ! -f "$config" ]; then

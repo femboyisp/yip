@@ -5,7 +5,7 @@
 # checks the control socket it opens by default: /run/yipd/yip.sock, root
 # only in the image (0600), and `docker exec <container> yipctl status`
 # answers. The container gets its TUN device and capabilities, nothing more;
-# no TTY, stdin closed, its own session, removed afterwards.
+# no TTY, stdin closed, its own session; removed by the exit trap.
 set -euo pipefail
 
 image=${1:?usage: $0 <image> <config>}
@@ -17,7 +17,8 @@ cleanup() {
 }
 trap cleanup EXIT
 
-setsid -w docker run -d --rm --name "$name" \
+# No --rm: if yipd exits early, docker logs still has its output.
+setsid -w docker run -d --name "$name" \
     --device /dev/net/tun --cap-add NET_ADMIN --cap-add BPF --cap-add IPC_LOCK \
     --ulimit memlock=-1:-1 \
     -v "$config:/etc/yip/yipd.conf:ro" "$image" </dev/null >/dev/null

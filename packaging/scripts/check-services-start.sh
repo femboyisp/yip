@@ -203,8 +203,8 @@ check_control() {
         cat /tmp/yipctl-root.log >&2
         return 1
     fi
-    add_user yipmember yip
-    add_user yipother
+    add_user yipmember yip || { echo "could not create a member of yip" >&2; return 1; }
+    add_user yipother || { echo "could not create a user outside yip" >&2; return 1; }
     if ! as_user yipmember "$yipctl" status >/tmp/yipctl-member.log 2>&1; then
         echo "yipctl status failed for a member of yip:" >&2
         cat /tmp/yipctl-member.log >&2
@@ -212,6 +212,12 @@ check_control() {
     fi
     if as_user yipother "$yipctl" status >/tmp/yipctl-other.log 2>&1; then
         echo "yipctl status worked for a user outside yip:" >&2
+        cat /tmp/yipctl-other.log >&2
+        return 1
+    fi
+    # Refused by the socket's permissions, not by something else going wrong.
+    if ! grep -q "no permission to use the yipd control socket" /tmp/yipctl-other.log; then
+        echo "yipctl status failed for a user outside yip, but not with the permission error:" >&2
         cat /tmp/yipctl-other.log >&2
         return 1
     fi
