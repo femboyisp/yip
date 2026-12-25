@@ -225,8 +225,8 @@ To ensure rigorous, reproducible results free from benchmark gaming, `yip` is ev
 |                                      TESTBED TOPOLOGIES EVALUATED                                  |
 |                                                                                                    |
 |  [Testbed 1: Cloud WAN]                                                                            |
-|  AWS us-east-1 (Debian 13)  ==== Public Internet (~55 ms RTT) ===> AWS us-west-2 (Debian 13)       |
-|  - 1 vCPU, 2GB RAM, Netem Loss Sweep (0% -> 10%)                                                   |
+|  AWS us-east-1 (t3.small)   ==== Public Internet (~55 ms RTT) ===> AWS us-west-2 (t3.small)        |
+|  - Loss sweep (0% -> 10%)                                                                          |
 |                                                                                                    |
 |  [Testbed 2: Multi-Core UMEM Microbenchmark (af_xdp_scale)]                                        |
 |  Userspace only: no NIC, no AF_XDP socket (not the `driver=xdp` data path, #531)                    |
@@ -242,10 +242,10 @@ To ensure rigorous, reproducible results free from benchmark gaming, `yip` is ev
 
 The Cloud WAN testbed measures real-world performance over commodity cloud infrastructure subject to transit routing jitter, multi-tenant hypervisor scheduling, and strict vCPU limits.
 
-- **Host Instances & CPU Architecture:** Two AWS `t3.small` virtual machines powered by **Intel(R) Xeon(R) Platinum 8259CL (Cascade Lake) @ 2.50 GHz** (Turbo boost up to 3.10 GHz, 1 physical core / 2 vCPUs pinned, 2 GB DDR4 RAM, Nitro hypervisor, burstable CPU credit allocation).
-- **Regions & Base Transit:** Origin in AWS `us-east-1` (North Virginia), destination in AWS `us-west-2` (Oregon). Measured baseline round-trip time: **~55 ms RTT** (median idle 55.266 ms over 24 runs) across ~2,500 miles of public transcontinental fiber transit.
-- **NIC & Underlay Network Hardware:** AWS Elastic Network Adapter (ENA) operating with single Gbit burst baseline (up to 5 Gbps burst capacity), physical underlay MTU 1500 bytes.
-- **Operating System & Kernel:** Debian GNU/Linux 13 (Trixie), Linux kernel `6.12.63+deb13-cloud-amd64`.
+- **Host Instances:** Two AWS `t3.small` instances (burstable, 2 vCPUs per AWS's instance spec). The CPU model was not recorded.
+- **Regions & Base Transit:** Origin in AWS `us-east-1` (North Virginia), destination in AWS `us-west-2` (Oregon). Measured baseline round-trip time: **~55 ms RTT** (median idle 55.266 ms over 24 runs).
+- **NIC & Underlay Network Hardware:** AWS Elastic Network Adapter (ENA; `t3.small` is rated "up to 5 Gigabit" by AWS). The path MTU was not recorded; the tunnels ran at MTU 1380 (`wan/provision.sh`).
+- **Operating System & Kernel:** Not recorded for the committed runs (`wan/collect.sh` records the kernel from now on). `wan/aws-up.sh` selects a Debian 12 AMI unless `--ami-a`/`--ami-b` is given.
 - **System Tuning:** Socket buffer ceilings adjusted equally across all tunnels:
   ```sh
   sysctl -w net.core.rmem_max=16777216
@@ -333,7 +333,7 @@ Unlike loss-based CUBIC, BBR (Bottleneck Bandwidth and Round-trip propagation ti
 
 The Local Network Namespace Parity testbed removes cross-cloud internet transit variance, allowing direct, deterministic side-by-side comparison between the Linux in-kernel WireGuard module and `yipd`.
 
-- **Host Platform & CPU Architecture:** AMD Ryzen 5 7640U w/ Radeon 760M Graphics (6 physical cores / 12 threads @ 4.30 GHz base / up to 4.90 GHz boost, 16 MB L3 cache, AVX-512 & AVX2 support), Linux 6.12 x86_64 multi-core system.
+- **Host Platform:** AMD Ryzen 5 7640U dev box (AVX-512 and AVX2). The kernel version was not recorded.
 - **Namespace Topology:** Two network namespaces (`wg_ns_a` ↔ `wg_ns_b`) interconnected via a high-speed virtual Ethernet (`veth`) pair (`10.44.0.1/24` ↔ `10.44.0.2/24`), no `txqueuelen` or MTU set by the harness.
 - **TCP Congestion Control:** Linux default CUBIC (`net.ipv4.tcp_congestion_control = cubic`), queuing discipline `fq_codel`.
 - **Interface Bindings & MTU Sizing:**

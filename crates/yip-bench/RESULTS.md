@@ -5,11 +5,11 @@ Generated: 2026-06-30 19:51:19 UTC
 ## yip vs kernel WireGuard — netem loss sweep
 
 ### Test Environment & Methodology Transparency
-- **Host & CPU Architecture:** AMD Ryzen 5 7640U w/ Radeon 760M Graphics (6 physical cores / 12 threads @ 4.30 GHz base / up to 4.90 GHz boost, 16 MB L3 cache), Linux 6.12 x86_64 platform.
-- **Topology:** Two isolated Linux network namespaces interconnected via kernel `veth` pair (`txqueuelen 10000`, underlying MTU 1500 bytes).
-- **Interface Bindings & MTU:** `wg0` and `yip0`, overlay MTU 1380 bytes uniformly configured.
-- **Loss Injection Settings (`tc netem`):** Symmetric packet loss (0%, 1%, 3%, 5%, 10%) with 5 ms delay per direction (10 ms total round-trip time) injected on outer transit interfaces: `tc qdisc add dev veth0 root netem delay 5ms loss <P>%`.
-- **TCP Congestion Control & Tooling:** Linux default CUBIC (`net.ipv4.tcp_congestion_control = cubic`), ICMP ping (`ping -c 100 -i 0.05 -W 1`).
+- **Host:** AMD Ryzen 5 7640U dev box. The run recorded no kernel version; this block was added later (#297), not written by the harness.
+- **Topology:** Two isolated Linux network namespaces per tunnel, each pair joined by a `veth` pair. `run-compare.sh` sets no `txqueuelen` and no MTU.
+- **Interface Bindings & MTU:** `wg0` and `yip0` at their defaults (the harness sets no MTU).
+- **Loss Injection Settings (`tc netem`):** Symmetric packet loss (0%, 1%, 3%, 5%, 10%) with 5 ms delay per direction (10 ms total round-trip time) applied to both ends of each tunnel's veth pair: `tc qdisc replace dev <veth> root netem loss <P>% delay 5ms`.
+- **Tooling:** ICMP ping (`ping -c 100 -i 0.05 -W 1`); the congestion control in use was not recorded.
 
 | injected% | yip_loss% | wg_loss%  | yip_rtt_ms | wg_rtt_ms |
 |-----------|-----------|-----------|------------|-----------|
@@ -309,8 +309,8 @@ iperf-compare harness).
 ## 4a GSO spike — UDP_SEGMENT vs plain sendmmsg on virtio (decision gate)
 
 Throwaway send-path microbenchmark (`gso_spike.c`, not committed) run on a real
-target box: `root@45.61.149.155` (1-core AMD EPYC, virtio, kernel 6.12), blasting
-1200-byte UDP to `144.172.98.216:9999` over the public path, 4 s × 3 runs each.
+target box (a 1-core AMD EPYC VPS, virtio, kernel 6.12), blasting
+1200-byte UDP to a remote host over the public path, 4 s × 3 runs each.
 Metric = **datagrams sent per CPU-second** (getrusage utime+stime), which isolates
 send-path CPU cost independent of the network's throughput ceiling.
 
@@ -329,8 +329,8 @@ as the dominant single-core cost.
 
 ## 4a send-side GSO (poll path) — real-hardware before/after
 
-A/B on two 1-core AMD EPYC / 967 MB virtio VPSes (Y1 `45.61.149.155`, Y2
-`144.172.98.216`, 23.5 ms apart), same-session back-to-back so network conditions
+A/B on two 1-core AMD EPYC / 967 MB virtio VPSes (Y1 and Y2,
+23.5 ms apart), same-session back-to-back so network conditions
 cancel in the delta. Baseline binary = main `e030a39` (#54 batched I/O, **no GSO**);
 4a binary = this branch (GSO on the poll send path). UDP, 1200-byte payloads, yip0
 MTU 1380. Sender-side (`Y1`) yipd CPU sampled via `/proc/<pid>/stat` delta.
@@ -370,7 +370,7 @@ separately; FEC per-symbol loss-independence is preserved by the fate-safe group
 
 ## 4b TUN-offload spike — vnet-hdr GSO write vs per-packet (decision gate + confirmed constants)
 
-Throwaway probe (`tun_gso_spike.c`, not committed) on `root@45.61.149.155` (1-core AMD EPYC,
+Throwaway probe (`tun_gso_spike.c`, not committed) on the same VPS (1-core AMD EPYC,
 virtio, kernel 6.12): open a TUN with `IFF_TUN|IFF_NO_PI|IFF_VNET_HDR` + `TUNSETOFFLOAD`, write
 1400-byte TCP segments two ways, 4 s × 3.
 
@@ -395,7 +395,7 @@ for Tasks 1/3/4.
 
 ## 4b TUN vnet-hdr GSO/GRO offload — real-hardware before/after
 
-A/B on Y1 `45.61.149.155` ↔ Y2 `144.172.98.216` (1-core AMD EPYC, virtio, 24 ms apart),
+A/B on Y1 ↔ Y2 (1-core AMD EPYC, virtio, 24 ms apart),
 same session, baseline = main `ec3ae21` (no offload) vs this branch (`yip4b0` device, separate
 port; the user's `yip0` tunnel untouched). Bulk **TCP** in-tunnel (`iperf3 -P 32`), `perf` on
 the **receiver** (Y2) yipd — the side whose `tun_chr_write_iter` cost this lever targets.
@@ -532,7 +532,7 @@ Generated: 2026-10-08 07:51 UTC
 Harness: `sudo ./bin/yipd/tests/run-netns-wireguard-comp.sh ./target/release/yipd`
 
 ### Test Environment & Methodology Transparency
-- **Host & CPU Architecture:** AMD Ryzen 5 7640U w/ Radeon 760M Graphics (6 physical cores / 12 threads @ 4.30 GHz base / up to 4.90 GHz boost, 16 MB L3 cache, AVX-512 & AVX2 support), Linux 6.12 x86_64 platform.
+- **Host:** AMD Ryzen 5 7640U dev box (AVX-512 and AVX2). The kernel version was not recorded.
 - **Topology:** Two isolated Linux network namespaces (`wg_ns_a` $\leftrightarrow$ `wg_ns_b`) interconnected via high-speed virtual Ethernet (`veth`) pair (`10.44.0.1/24` $\leftrightarrow$ `10.44.0.2/24`). The harness sets no `txqueuelen` or MTU.
 - **Kernel WireGuard:** In-tree kernel WireGuard module (`wg0`), IPs `10.88.0.1/24` $\leftrightarrow$ `10.88.0.2/24`, default MTU.
 - **`yip` Daemon:** Release multi-core `yipd` (`yip0`) with Regime D optimizations (AVX2 SIMD FEC) on the default `epoll` kernel UDP socket driver (busy-polling exists only for `io_uring`, via `YIP_URING_BUSYPOLL`, which the harness does not set) (the harness sets no `driver` key, and the AF_XDP data path did not exist until #537), IPs `10.99.0.1/24` $\leftrightarrow$ `10.99.0.2/24`, default MTU. Framing overhead: yip = 76 bytes, WireGuard = 60 bytes.

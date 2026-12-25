@@ -35,7 +35,8 @@ A baseline commented configuration file is maintained at [`example.config`](../e
   - [Mutual Exclusivity & Conflict Matrix](#mutual-exclusivity--conflict-matrix)
   - [Dynamic Reloading via SIGHUP](#dynamic-reloading-via-sighup)
   - [Runtime Socket Management (`yipctl`)](#runtime-socket-management-yipctl)
-- [5. Troubleshooting Common Failures](#5-troubleshooting-common-failures)
+- [5. `yip-ca` Command-Line Reference](#5-yip-ca-command-line-reference)
+- [6. Troubleshooting Common Failures](#6-troubleshooting-common-failures)
 
 ---
 
@@ -1041,7 +1042,7 @@ sudo yipd /etc/yip/yipd.conf
 2. **MTU boundaries**: Verifies `mtu` falls within `576..=65535`.
 3. **Bucket monotonic ordering**: Ensures `defense_buckets` contains strictly ascending values between 64 and 1500 bytes.
 4. **Root signature verification**: In mesh mode, verifies that `roots` is cryptographically signed by an anchor present in `ca_public`.
-5. **Port conflict & plausibility**: Emits warnings if a listen address collides with fingerprinted VPN ports (51820, 1194, 500, etc.), falling back to 8443 if unprivileged.
+5. **Port plausibility**: Warns if a listen address uses a fingerprinted VPN port (51820, 1194, 500, etc.). (The 8443 fallback is separate: it happens at bind time, only for an auto-selected port, see above.)
 
 ### Mutual Exclusivity & Conflict Matrix
 
@@ -1364,7 +1365,7 @@ restores the nonces with it.
 
 ### 1. `PermissionDenied` when binding port 443
 - **Cause**: Unprivileged process attempting to bind a network port below 1024.
-- **Remediation**: Grant `CAP_NET_BIND_SERVICE` or allow `yipd` to automatically fall back to port 8443:
+- **Remediation**: Grant `CAP_NET_BIND_SERVICE`. When `listen` is absent or has no port, `yipd` already falls back to port 8443 with a warning; a port set explicitly (`listen=0.0.0.0:443`) never falls back:
   ```sh
   sudo setcap cap_net_bind_service+ep /usr/local/bin/yipd
   ```

@@ -125,6 +125,9 @@ jobs:
         run: |
           python3 crates/yip-bench/generate-graphs.py --check
           python3 crates/yip-bench/generate-wire-format.py --check
+          python3 -m unittest discover -s crates/yip-bench/tests -p 'test_wire_format.py'
+      - name: Markdown links and anchors resolve
+        run: python3 scripts/check-md-links.py
       - name: Benchmark charts and WAN tables come from measured data only
         run: |
           python3 crates/yip-bench/tests/test_graphs.py

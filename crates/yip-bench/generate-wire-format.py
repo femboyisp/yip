@@ -228,7 +228,7 @@ def generate_wire_format_svg() -> str:
     canvas.text(112.0, 35.0, "yip Wire Protocol & Cryptographic Ceremony", fill=COLOR_TEXT_MAIN, font_size=18.0, font_weight="700")
     canvas.text(
         112.0, 52.0,
-        "Zero-Fixed-Signature Keyed Header Protection • Noise-IKpsk2 + ML-KEM-768 PQ Hybrid • 120s Ratchet Overlap • Self-Certifying IPv6",
+        "Keyed Header Protection • Noise-IKpsk2 + ML-KEM-768 PQ Hybrid • 120s Ratchet Overlap • Self-Certifying IPv6",
         fill=COLOR_TEXT_MUTED, font_size=11.0
     )
 
@@ -305,10 +305,10 @@ def generate_wire_format_svg() -> str:
     canvas.rect(40.0, cb_y, 454.0, 72.0, rx=6.0, fill="#1c1917", stroke=COLOR_OBF, stroke_width=1.0)
     # Shield icon path
     canvas.path(f"M 54.00,{cb_y + 18.0:.2f} L 60.00,{cb_y + 15.0:.2f} L 66.00,{cb_y + 18.0:.2f} L 66.00,{cb_y + 25.0:.2f} C 66.00,{cb_y + 32.0:.2f} 60.00,{cb_y + 36.0:.2f} 60.00,{cb_y + 36.0:.2f} C 60.00,{cb_y + 36.0:.2f} 54.00,{cb_y + 32.0:.2f} 54.00,{cb_y + 25.0:.2f} Z", fill=COLOR_OBF_LIGHT)
-    canvas.text(74.0, cb_y + 20.0, "Anti-DPI Guarantee: Zero Static Signatures", fill=COLOR_TEXT_MAIN, font_size=10.5, font_weight="700")
+    canvas.text(74.0, cb_y + 20.0, "Anti-DPI: No Static Signature in Data Packets", fill=COLOR_TEXT_MAIN, font_size=10.5, font_weight="700")
     canvas.text(74.0, cb_y + 35.0, "15B header protected by SipHash-1-3 CTR keystream seeded by 8B trailing auth tag.", fill=COLOR_TEXT_MUTED, font_size=9.0)
-    canvas.text(74.0, cb_y + 48.0, "Eliminates magic bytes, packet types, and static discriminators across the entire wire.", fill=COLOR_TEXT_MUTED, font_size=9.0)
-    canvas.text(74.0, cb_y + 62.0, "Constant-time SipHash MAC tag check rejects forged headers in <12ns prior to decode.", fill=COLOR_TEXT_DIM, font_size=8.5)
+    canvas.text(74.0, cb_y + 48.0, "No magic bytes or cleartext packet type; handshakes need obf_psk for the same.", fill=COLOR_TEXT_MUTED, font_size=9.0)
+    canvas.text(74.0, cb_y + 62.0, "Constant-time SipHash MAC tag check rejects forged headers before decode (16.7 ns at 63 B).", fill=COLOR_TEXT_DIM, font_size=8.5)
 
     # Outcome banner
     ob_y = 344.0
@@ -324,56 +324,53 @@ def generate_wire_format_svg() -> str:
     canvas.rect(546.0, 84.0, 82.0, 20.0, rx=4.0, fill=COLOR_PQ_BG, stroke=COLOR_PQ, stroke_width=1.0)
     canvas.text(587.0, 98.0, "PANEL B", fill=COLOR_PQ_LIGHT, font_size=9.5, font_family=FONT_MONO, font_weight="700", text_anchor="middle")
     canvas.text(638.0, 98.0, "Post-Quantum Hybrid Handshake", fill=COLOR_TEXT_MAIN, font_size=13.0, font_weight="700")
-    canvas.text(546.0, 118.0, "Noise-IKpsk2 + ML-KEM-768 (Kyber) • Sub-1400B Single-RTT", fill=COLOR_TEXT_MUTED, font_size=10.5)
+    canvas.text(546.0, 118.0, "Noise-IKpsk2 + ML-KEM-768 • One Round Trip", fill=COLOR_TEXT_MUTED, font_size=10.5)
 
-    # Message 1 Breakdown (1,348 Bytes)
-    canvas.text(546.0, 137.0, "Message 1 (Initiator → Responder) — 1,348 Bytes:", fill=COLOR_PQ_LIGHT, font_size=9.5, font_family=FONT_MONO, font_weight="700")
+    # Message 1 (handshake v2, #566): type byte + Flight 1 (yip_crypto
+    # FLIGHT_1_BASE_LEN = 1184 for ML-KEM-768) + the payload's form byte and
+    # 12-byte TAI64N timestamp + the membership cert, if any + 16-byte mac1.
+    canvas.text(546.0, 137.0, "Message 1 (Initiator → Responder) — 1,214 Bytes + cert:", fill=COLOR_PQ_LIGHT, font_size=9.5, font_family=FONT_MONO, font_weight="700")
     m1_y = 144.0
-    # Segments: Hdr(4B): 44px, ek_A(1184B): 182px, e_A(32B): 76px, Enc(s_A||Cert_A)+Tag(144B): 146px (sum=448+6=454)
-    canvas.rect(546.0, m1_y, 44.0, 34.0, rx=3.0, fill=COLOR_CARD_BG, stroke=COLOR_OBF, stroke_width=1.0)
-    canvas.text(568.0, m1_y + 14.0, "Hdr", fill=COLOR_OBF_LIGHT, font_size=8.5, font_family=FONT_MONO, font_weight="700", text_anchor="middle")
-    canvas.text(568.0, m1_y + 26.0, "4B", fill=COLOR_TEXT_MUTED, font_size=8.0, text_anchor="middle")
+    canvas.rect(546.0, m1_y, 34.0, 34.0, rx=3.0, fill=COLOR_CARD_BG, stroke=COLOR_OBF, stroke_width=1.0)
+    canvas.text(563.0, m1_y + 14.0, "Type", fill=COLOR_OBF_LIGHT, font_size=8.5, font_family=FONT_MONO, font_weight="700", text_anchor="middle")
+    canvas.text(563.0, m1_y + 26.0, "1B", fill=COLOR_TEXT_MUTED, font_size=8.0, text_anchor="middle")
+    canvas.rect(582.0, m1_y, 70.0, 34.0, rx=3.0, fill=COLOR_NOISE_BG, stroke=COLOR_NOISE_LIGHT, stroke_width=1.0)
+    canvas.text(617.0, m1_y + 14.0, "e_i (32B)", fill=COLOR_NOISE_LIGHT, font_size=8.5, font_family=FONT_MONO, font_weight="700", text_anchor="middle")
+    canvas.text(617.0, m1_y + 26.0, "Noise Ephem", fill=COLOR_TEXT_MUTED, font_size=8.0, text_anchor="middle")
+    canvas.rect(654.0, m1_y, 88.0, 34.0, rx=3.0, fill=COLOR_DATA_BG, stroke=COLOR_DATA, stroke_width=1.0)
+    canvas.text(698.0, m1_y + 14.0, "Enc(s_i)+Tag", fill=COLOR_DATA_LIGHT, font_size=8.5, font_family=FONT_MONO, font_weight="700", text_anchor="middle")
+    canvas.text(698.0, m1_y + 26.0, "48B Static Key", fill=COLOR_TEXT_MUTED, font_size=8.0, text_anchor="middle")
+    canvas.rect(744.0, m1_y, 128.0, 34.0, rx=3.0, fill=COLOR_PQ_BG, stroke=COLOR_PQ, stroke_width=1.0)
+    canvas.text(808.0, m1_y + 14.0, "ct (1088B)", fill=COLOR_PQ_LIGHT, font_size=8.5, font_family=FONT_MONO, font_weight="700", text_anchor="middle")
+    canvas.text(808.0, m1_y + 26.0, "Encaps to Responder pk", fill=COLOR_TEXT_MUTED, font_size=8.0, text_anchor="middle")
+    canvas.rect(874.0, m1_y, 76.0, 34.0, rx=3.0, fill=COLOR_DATA_BG, stroke=COLOR_DATA, stroke_width=1.0)
+    canvas.text(912.0, m1_y + 14.0, "Enc(payload)", fill=COLOR_DATA_LIGHT, font_size=8.5, font_family=FONT_MONO, font_weight="700", text_anchor="middle")
+    canvas.text(912.0, m1_y + 26.0, "+16B Tag", fill=COLOR_TEXT_MUTED, font_size=8.0, text_anchor="middle")
+    canvas.rect(952.0, m1_y, 48.0, 34.0, rx=3.0, fill=COLOR_CARD_BG, stroke=COLOR_OBF, stroke_width=1.0)
+    canvas.text(976.0, m1_y + 14.0, "mac1", fill=COLOR_OBF_LIGHT, font_size=8.5, font_family=FONT_MONO, font_weight="700", text_anchor="middle")
+    canvas.text(976.0, m1_y + 26.0, "16B", fill=COLOR_TEXT_MUTED, font_size=8.0, text_anchor="middle")
 
-    canvas.rect(592.0, m1_y, 182.0, 34.0, rx=3.0, fill=COLOR_PQ_BG, stroke=COLOR_PQ, stroke_width=1.0)
-    canvas.text(683.0, m1_y + 14.0, "ek_A (1184B ML-KEM-768 pk)", fill=COLOR_PQ_LIGHT, font_size=9.0, font_family=FONT_MONO, font_weight="700", text_anchor="middle")
-    canvas.text(683.0, m1_y + 26.0, "Post-Quantum Encapsulation Key", fill=COLOR_TEXT_MUTED, font_size=8.0, text_anchor="middle")
-
-    canvas.rect(776.0, m1_y, 76.0, 34.0, rx=3.0, fill=COLOR_NOISE_BG, stroke=COLOR_NOISE_LIGHT, stroke_width=1.0)
-    canvas.text(814.0, m1_y + 14.0, "e_A (32B)", fill=COLOR_NOISE_LIGHT, font_size=8.5, font_family=FONT_MONO, font_weight="700", text_anchor="middle")
-    canvas.text(814.0, m1_y + 26.0, "Noise Ephem", fill=COLOR_TEXT_MUTED, font_size=8.0, text_anchor="middle")
-
-    canvas.rect(854.0, m1_y, 146.0, 34.0, rx=3.0, fill=COLOR_DATA_BG, stroke=COLOR_DATA, stroke_width=1.0)
-    canvas.text(927.0, m1_y + 14.0, "Enc(s_A ‖ Cert_A) + Tag", fill=COLOR_DATA_LIGHT, font_size=8.5, font_family=FONT_MONO, font_weight="700", text_anchor="middle")
-    canvas.text(927.0, m1_y + 26.0, "Static Key + CA Cert (144B)", fill=COLOR_TEXT_MUTED, font_size=8.0, text_anchor="middle")
-
-    # Message 2 Breakdown (1,268 Bytes)
-    canvas.text(546.0, 193.0, "Message 2 (Responder → Initiator) — 1,268 Bytes:", fill=COLOR_PQ_LIGHT, font_size=9.5, font_family=FONT_MONO, font_weight="700")
+    # Message 2: type byte + Flight 2 (FLIGHT_2_BASE_LEN = 48) + payload.
+    canvas.text(546.0, 193.0, "Message 2 (Responder → Initiator) — 49 Bytes + cert:", fill=COLOR_PQ_LIGHT, font_size=9.5, font_family=FONT_MONO, font_weight="700")
     m2_y = 200.0
-    # Segments: Hdr(4B): 44px, ct(1088B): 182px, e_B(32B): 76px, Enc(Cert_B)+Tag(144B): 146px (sum=454)
-    canvas.rect(546.0, m2_y, 44.0, 34.0, rx=3.0, fill=COLOR_CARD_BG, stroke=COLOR_OBF, stroke_width=1.0)
-    canvas.text(568.0, m2_y + 14.0, "Hdr", fill=COLOR_OBF_LIGHT, font_size=8.5, font_family=FONT_MONO, font_weight="700", text_anchor="middle")
-    canvas.text(568.0, m2_y + 26.0, "4B", fill=COLOR_TEXT_MUTED, font_size=8.0, text_anchor="middle")
-
-    canvas.rect(592.0, m2_y, 182.0, 34.0, rx=3.0, fill=COLOR_PQ_BG, stroke=COLOR_PQ, stroke_width=1.0)
-    canvas.text(683.0, m2_y + 14.0, "ct (1088B ML-KEM-768 ct)", fill=COLOR_PQ_LIGHT, font_size=9.0, font_family=FONT_MONO, font_weight="700", text_anchor="middle")
-    canvas.text(683.0, m2_y + 26.0, "Post-Quantum Ciphertext Envelope", fill=COLOR_TEXT_MUTED, font_size=8.0, text_anchor="middle")
-
-    canvas.rect(776.0, m2_y, 76.0, 34.0, rx=3.0, fill=COLOR_NOISE_BG, stroke=COLOR_NOISE_LIGHT, stroke_width=1.0)
-    canvas.text(814.0, m2_y + 14.0, "e_B (32B)", fill=COLOR_NOISE_LIGHT, font_size=8.5, font_family=FONT_MONO, font_weight="700", text_anchor="middle")
-    canvas.text(814.0, m2_y + 26.0, "Noise Ephem", fill=COLOR_TEXT_MUTED, font_size=8.0, text_anchor="middle")
-
-    canvas.rect(854.0, m2_y, 146.0, 34.0, rx=3.0, fill=COLOR_DATA_BG, stroke=COLOR_DATA, stroke_width=1.0)
-    canvas.text(927.0, m2_y + 14.0, "Enc(Cert_B) + Tag", fill=COLOR_DATA_LIGHT, font_size=8.5, font_family=FONT_MONO, font_weight="700", text_anchor="middle")
-    canvas.text(927.0, m2_y + 26.0, "Responder CA Cert (144B)", fill=COLOR_TEXT_MUTED, font_size=8.0, text_anchor="middle")
+    canvas.rect(546.0, m2_y, 34.0, 34.0, rx=3.0, fill=COLOR_CARD_BG, stroke=COLOR_OBF, stroke_width=1.0)
+    canvas.text(563.0, m2_y + 14.0, "Type", fill=COLOR_OBF_LIGHT, font_size=8.5, font_family=FONT_MONO, font_weight="700", text_anchor="middle")
+    canvas.text(563.0, m2_y + 26.0, "1B", fill=COLOR_TEXT_MUTED, font_size=8.0, text_anchor="middle")
+    canvas.rect(582.0, m2_y, 70.0, 34.0, rx=3.0, fill=COLOR_NOISE_BG, stroke=COLOR_NOISE_LIGHT, stroke_width=1.0)
+    canvas.text(617.0, m2_y + 14.0, "e_r (32B)", fill=COLOR_NOISE_LIGHT, font_size=8.5, font_family=FONT_MONO, font_weight="700", text_anchor="middle")
+    canvas.text(617.0, m2_y + 26.0, "Noise Ephem", fill=COLOR_TEXT_MUTED, font_size=8.0, text_anchor="middle")
+    canvas.rect(654.0, m2_y, 346.0, 34.0, rx=3.0, fill=COLOR_DATA_BG, stroke=COLOR_DATA, stroke_width=1.0)
+    canvas.text(827.0, m2_y + 14.0, "Enc(cert ‖ seen addr) + Tag", fill=COLOR_DATA_LIGHT, font_size=8.5, font_family=FONT_MONO, font_weight="700", text_anchor="middle")
+    canvas.text(827.0, m2_y + 26.0, "Empty Without Membership; +16B Tag", fill=COLOR_TEXT_MUTED, font_size=8.0, text_anchor="middle")
 
     # Technical Details Sub-card
     info_y = 246.0
     canvas.rect(546.0, info_y, 454.0, 90.0, rx=6.0, fill=COLOR_SUB_CARD_BG, stroke=COLOR_CANVAS_BORDER, stroke_width=1.0)
-    canvas.text(558.0, info_y + 17.0, "✓ Sub-1,400B MTU: Msg 1 (1,348B) & Msg 2 (1,268B) < 1,420B OBF_MTU_BUDGET", fill=COLOR_PQ_LIGHT, font_size=9.0, font_family=FONT_MONO, font_weight="700")
-    canvas.text(558.0, info_y + 33.0, "• Deadlock-Free: Initiator parses cleartext ct at [4..1092], computes", fill=COLOR_TEXT_MUTED, font_size=9.0)
-    canvas.text(558.0, info_y + 46.0, "  Decaps(dk_A, ct) -> ss, and calls set_psk(2, &ss) before decrypting.", fill=COLOR_TEXT_MUTED, font_size=9.0)
-    canvas.text(558.0, info_y + 61.0, "• FIPS 203 §7.2: Modulus (< 3329) validated; IND-CCA2 rejection on tamper.", fill=COLOR_PQ_LIGHT, font_size=9.0, font_weight="700")
-    canvas.text(558.0, info_y + 75.0, "• Ephemeral Zeroize: Decapsulation keys and intermediate secrets scrubbed on Drop.", fill=COLOR_TEXT_DIM, font_size=8.5)
+    canvas.text(558.0, info_y + 17.0, "✓ Without a cert: Msg 1 1,214B, Msg 2 49B (< 1,420B OBF_MTU_BUDGET)", fill=COLOR_PQ_LIGHT, font_size=9.0, font_family=FONT_MONO, font_weight="700")
+    canvas.text(558.0, info_y + 33.0, "• The initiator encapsulates to the responder's static ML-KEM-768", fill=COLOR_TEXT_MUTED, font_size=9.0)
+    canvas.text(558.0, info_y + 46.0, "  key (pq_public_key); the responder decapsulates with its own.", fill=COLOR_TEXT_MUTED, font_size=9.0)
+    canvas.text(558.0, info_y + 61.0, "• Msg 1 payload: form byte ‖ 12B TAI64N ‖ cert (if any); then mac1.", fill=COLOR_PQ_LIGHT, font_size=9.0, font_weight="700")
+    canvas.text(558.0, info_y + 75.0, "• Msg 2 payload is empty without membership (yipd frame_resp_payload).", fill=COLOR_TEXT_DIM, font_size=8.5)
 
     # Outcome banner
     ob2_y = 344.0
@@ -389,13 +386,13 @@ def generate_wire_format_svg() -> str:
     canvas.rect(40.0, 440.0, 82.0, 20.0, rx=4.0, fill=COLOR_EPOCH_BG, stroke=COLOR_EPOCH, stroke_width=1.0)
     canvas.text(81.0, 454.0, "PANEL C", fill=COLOR_EPOCH_LIGHT, font_size=9.5, font_family=FONT_MONO, font_weight="700", text_anchor="middle")
     canvas.text(132.0, 454.0, "120s Epoch Ratchet Overlap", fill=COLOR_TEXT_MAIN, font_size=13.0, font_weight="700")
-    canvas.text(40.0, 474.0, "Continuous Forward Secrecy • Zero-Drop Rekey Transition", fill=COLOR_TEXT_MUTED, font_size=10.5)
+    canvas.text(40.0, 474.0, "Continuous Forward Secrecy • 15 s Receive Grace on Rekey", fill=COLOR_TEXT_MUTED, font_size=10.5)
 
     # Timeline diagram
     # Usable width: 454. Axis: x from 60 to 470 (w = 410).
     # Overlap Window Shading (260s to 440s: x = 260 to 440, w = 180)
     canvas.rect(260.0, 492.0, 180.0, 68.0, rx=4.0, fill=COLOR_EPOCH, stroke=COLOR_EPOCH_LIGHT, stroke_width=1.0, opacity=0.15, stroke_dasharray="3,3")
-    canvas.text(350.0, 488.0, "20s Overlap Window (110s..130s)", fill=COLOR_EPOCH_LIGHT, font_size=8.5, font_family=FONT_MONO, font_weight="700", text_anchor="middle")
+    canvas.text(350.0, 488.0, "15 s RX Grace after the Switch", fill=COLOR_EPOCH_LIGHT, font_size=8.5, font_family=FONT_MONO, font_weight="700", text_anchor="middle")
 
     # Epoch N Bar (y = 500, h = 24)
     # Active: x=60 to 260 (w=200). Grace RX: x=260 to 440 (w=180)
@@ -417,11 +414,9 @@ def generate_wire_format_svg() -> str:
     canvas.line(60.0, 563.0, 470.0, 563.0, stroke=COLOR_CANVAS_BORDER, stroke_width=1.0)
     # Ticks with non-colliding labels (time on top line, event on bottom line)
     ticks = [
-        (60.0, "t = 0s", None, COLOR_TEXT_MUTED),
-        (160.0, "t = 60s", None, COLOR_TEXT_DIM),
-        (260.0, "t = 110s", "Rekey HS", COLOR_OBF_LIGHT),
-        (350.0, "t = 120s", "Epoch End", COLOR_TEXT_MUTED),
-        (440.0, "t = 130s", "Zeroize", COLOR_RED),
+        (60.0, "age 0", None, COLOR_TEXT_MUTED),
+        (260.0, "age 96-120 s", "Rekey HS + switch", COLOR_OBF_LIGHT),
+        (440.0, "switch + 15 s", "Zeroize", COLOR_RED),
     ]
     for tx, tlabel, sublabel, tcol in ticks:
         canvas.line(tx, 560.0, tx, 566.0, stroke=COLOR_TEXT_DIM, stroke_width=1.0)
@@ -432,16 +427,16 @@ def generate_wire_format_svg() -> str:
     # Explanatory subcard
     ratchet_info_y = 596.0
     canvas.rect(40.0, ratchet_info_y, 454.0, 102.0, rx=6.0, fill=COLOR_SUB_CARD_BG, stroke=COLOR_CANVAS_BORDER, stroke_width=1.0)
-    canvas.text(54.0, ratchet_info_y + 18.0, "• Seamless Egress Switch: Outbound frames jump to Epoch N+1 immediately.", fill=COLOR_TEXT_MUTED, font_size=9.0)
-    canvas.text(54.0, ratchet_info_y + 35.0, "• Dual-Receive Window (110s..130s): Accepts packets encrypted under both", fill=COLOR_TEXT_MUTED, font_size=9.0)
-    canvas.text(54.0, ratchet_info_y + 49.0, "  Epoch N and Epoch N+1 without drops or decryption errors.", fill=COLOR_TEXT_MUTED, font_size=9.0)
-    canvas.text(54.0, ratchet_info_y + 68.0, "• Zeroize on Retire: At t = 130s, Epoch N secrets scrubbed from RAM.", fill=COLOR_EPOCH_LIGHT, font_size=9.0, font_weight="700")
-    canvas.text(54.0, ratchet_info_y + 86.0, "• 0% Packet Loss: Eliminates rekey stalls and head-of-line blocking.", fill=COLOR_PQ_LIGHT, font_size=9.0, font_weight="700")
+    canvas.text(54.0, ratchet_info_y + 18.0, "• Switch: the initiator sends under N+1 once the handshake completes;", fill=COLOR_TEXT_MUTED, font_size=9.0)
+    canvas.text(54.0, ratchet_info_y + 35.0, "  the responder on the first packet that opens under N+1.", fill=COLOR_TEXT_MUTED, font_size=9.0)
+    canvas.text(54.0, ratchet_info_y + 49.0, "• RX grace: epoch N still opens late or reordered packets for 15 s.", fill=COLOR_TEXT_MUTED, font_size=9.0)
+    canvas.text(54.0, ratchet_info_y + 68.0, "• Zeroize on Retire: after the 15 s, Epoch N keys are zeroized.", fill=COLOR_EPOCH_LIGHT, font_size=9.0, font_weight="700")
+    canvas.text(54.0, ratchet_info_y + 86.0, "• Rekey at epoch age 96-120 s (120 s, spread per session).", fill=COLOR_PQ_LIGHT, font_size=9.0, font_weight="700")
 
     # Outcome banner
     ob3_y = 704.0
     canvas.rect(40.0, ob3_y, 454.0, 24.0, rx=4.0, fill="#2e1065", stroke=COLOR_EPOCH, stroke_width=1.0)
-    canvas.text(267.0, ob3_y + 16.0, "Rotation Guarantee: 0% Dropped Packets During Continuous Key Refresh", fill=COLOR_EPOCH_LIGHT, font_size=9.5, font_family=FONT_MONO, font_weight="700", text_anchor="middle")
+    canvas.text(267.0, ob3_y + 16.0, "Rekey every 96-120 s • Old Epoch Receive-Only for 15 s", fill=COLOR_EPOCH_LIGHT, font_size=9.5, font_family=FONT_MONO, font_weight="700", text_anchor="middle")
 
     # =========================================================================
     # PANEL D: CRYPTOGRAPHIC NODE ADDRESSING (FD00::/8)
@@ -458,7 +453,7 @@ def generate_wire_format_svg() -> str:
     flow_y = 492.0
     # Box 1: Node Keypair
     canvas.rect(546.0, flow_y, 126.0, 44.0, rx=4.0, fill=COLOR_NOISE_BG, stroke=COLOR_NOISE_LIGHT, stroke_width=1.0)
-    canvas.text(609.0, flow_y + 16.0, "Ed25519 Identity", fill=COLOR_NOISE_LIGHT, font_size=9.5, font_weight="700", text_anchor="middle")
+    canvas.text(609.0, flow_y + 16.0, "X25519 Static Key", fill=COLOR_NOISE_LIGHT, font_size=9.5, font_weight="700", text_anchor="middle")
     canvas.text(609.0, flow_y + 30.0, "32-byte Public Key", fill=COLOR_TEXT_MUTED, font_size=8.5, font_family=FONT_MONO, text_anchor="middle")
 
     # Arrow 1
@@ -496,8 +491,8 @@ def generate_wire_format_svg() -> str:
     # Explanatory subcard
     addr_info_y = 598.0
     canvas.rect(546.0, addr_info_y, 454.0, 98.0, rx=6.0, fill=COLOR_SUB_CARD_BG, stroke=COLOR_CANVAS_BORDER, stroke_width=1.0)
-    canvas.text(558.0, addr_info_y + 17.0, "• Self-Certifying: Address IS public key digest; IP spoofing impossible.", fill=COLOR_TEXT_MUTED, font_size=9.0)
-    canvas.text(558.0, addr_info_y + 34.0, "• Zero Central Infrastructure: Autonomous routing without DHCP/IPAM/coordinators.", fill=COLOR_TEXT_MUTED, font_size=9.0)
+    canvas.text(558.0, addr_info_y + 17.0, "• Self-Certifying: the address is a digest of the public key; no node can claim another's.", fill=COLOR_TEXT_MUTED, font_size=9.0)
+    canvas.text(558.0, addr_info_y + 34.0, "• No Address Server: every node derives the address itself, without DHCP or IPAM.", fill=COLOR_TEXT_MUTED, font_size=9.0)
     canvas.text(558.0, addr_info_y + 51.0, "• Collision Resistance: 120-bit BLAKE3 digest provides 2^60 collision floor.", fill=COLOR_TEXT_MUTED, font_size=9.0)
     canvas.text(558.0, addr_info_y + 68.0, "• Zero-Trust Admission: Node identity bound to CA Root Cert before admission.", fill=COLOR_NOISE, font_size=9.0, font_weight="700")
     canvas.text(558.0, addr_info_y + 85.0, "• Autonomous Routing: Nodes route directly to fd00::/8 ULA addresses across mesh.", fill=COLOR_TEXT_DIM, font_size=8.5)
@@ -513,7 +508,7 @@ def generate_wire_format_svg() -> str:
     canvas.line(24.0, 780.0, w - 24.0, 780.0, stroke=COLOR_CANVAS_BORDER, stroke_width=1.0)
     canvas.text(
         28.0, 800.0,
-        "Protocol: PQNoise_IKpsk2 • NIST FIPS 203 ML-KEM-768 • SipHash-CTR/2-4 • ChaCha20-Poly1305 • BLAKE3",
+        "Protocol: PQNoise_IKpsk2 • NIST FIPS 203 ML-KEM-768 • SipHash-1-3 CTR • ChaCha20-Poly1305 • BLAKE3",
         fill=COLOR_TEXT_DIM, font_size=9.0, font_family=FONT_MONO
     )
     canvas.text(

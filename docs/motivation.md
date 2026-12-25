@@ -47,7 +47,7 @@ This document details the socio-legal origins, the mathematical mechanics of TCP
 - [5. The Proactive Solution: Systematic Cauchy Reed-Solomon Erasure Coding](#5-the-proactive-solution-systematic-cauchy-reed-solomon-erasure-coding)
   - [Proactive FEC vs. Reactive ARQ](#proactive-fec-vs-reactive-arq)
   - [Galois Field Arithmetic and Cauchy Matrices](#galois-field-arithmetic-and-cauchy-matrices)
-  - [The Clean-Link vs. Degraded-Link Trade-Off](#the-clean-link-vs-degraded-link-trade-off)
+  - [Clean Performance & The Real-World Loss Dynamic](#clean-performance--the-real-world-loss-dynamic)
   - [Empirical Head-to-Head Performance Benchmark](#empirical-head-to-head-performance-benchmark)
   - [The TCP Preservation Illusion](#the-tcp-preservation-illusion)
 - [6. Tailored Documentation Reading Pathways](#6-tailored-documentation-reading-pathways)
@@ -431,7 +431,7 @@ If your goal is contributing to the codebase, extending driver backends, or audi
    - Understand how Single-Producer Single-Consumer (SPSC) ring buffers pass packets between driver worker threads and cryptographic workers with zero mutex locking.
    - Examine how 64-byte cache-line padding prevents CPU false sharing across high-core-count processors.
 3. **Pluggable Kernel-Bypass Driver Engines:**
-   - Deep-dive into [03-architecture.md#5-kernel-bypass-data-plane-driver-engines](03-architecture.md#5-kernel-bypass-data-plane-driver-engines) and [02-configuration.md#interface--kernel-driver-interface](02-configuration.md#interface--kernel-driver-interface).
+   - Deep-dive into [03-architecture.md#5-universal-data-plane-driver-engines-standard-sockets-io_uring-and-af_xdp](03-architecture.md#5-universal-data-plane-driver-engines-standard-sockets-io_uring-and-af_xdp) and [02-configuration.md#interface--kernel-driver-interface](02-configuration.md#interface--kernel-driver-interface).
    - Understand the three driver tiers:
      - Tier 1: Standard POSIX vectorized sockets (`sendmmsg` / `recvmmsg` with GSO/GRO).
      - Tier 2: Linux `io_uring` asynchronous rings (single-shot `recvmsg` receives).

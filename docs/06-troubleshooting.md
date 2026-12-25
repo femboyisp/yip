@@ -25,7 +25,7 @@ For deployment and initial configuration, refer to:
 - [3. CLI Diagnostic Command Cheat Sheet](#3-cli-diagnostic-command-cheat-sheet)
   - [Control Socket Telemetry (yipctl)](#control-socket-telemetry-yipctl)
   - [Systemd & Kernel Journal Telemetry](#systemd--kernel-journal-telemetry)
-  - [Network & Driver Inspection (ethtool / bpftool / ss)](#network--driver-inspection-ethtool--bpftool--ss)
+  - [Network & Driver Inspection (ip / ss)](#network--driver-inspection-ip--ss)
 - [4. Operational Log Signature Reference](#4-operational-log-signature-reference)
 
 ---
@@ -48,9 +48,9 @@ flowchart TD
     Check2 -- "No" --> C2_Diag["Verify daemon process liveness & socket permissions"]
     C2_Diag --> Fix2["Remedy: Restart daemon, fix /run/yipd socket path permissions"]
 
-    Check2 -- "Yes" --> Check3{"Check 3: Is Peer State 'Established' in 'yipctl peers'?"}
+    Check2 -- "Yes" --> Check3{"Check 3: Is Peer State 'established' in 'yipctl peers'?"}
 
-    Check3 -- "No / Handshaking" --> C3_Diag["Examine Noise handshake, keys, clock skew & CA certs"]
+    Check3 -- "No / handshaking" --> C3_Diag["Examine Noise handshake, keys, clock skew & CA certs"]
     C3_Diag --> Fix3["Remedy: Keypair match, chrony NTP sync, underlay UDP firewall"]
 
     Check3 -- "Yes" --> Check4{"Check 4: Is underlay path direct or stuck behind symmetric NAT?"}
@@ -85,14 +85,14 @@ flowchart TD
    ```bash
    yipctl status
    ```
-   If connection is refused or the socket `/run/yipd/yip.sock` is missing, inspect process status with `systemctl status yipd` and jump to [Symptom 1](#symptom-1-tunnel-interface-yip0-fails-to-appear--permission-denied--eperm).
+   The packaged services open the control socket at `/run/yipd/yip.sock` (`--control-default`); a `yipd` run by hand opens one only when `control_socket=` or `--control <path>` (after the config file) is set. If the connection is refused or the socket is missing, check those, then inspect process status with `systemctl status yipd` and jump to [Symptom 1](#symptom-1-tunnel-interface-yip0-fails-to-appear--permission-denied--eperm).
 
 3. **Check 3: Handshake & Peer Session Establishment**
    Inspect active peer sessions and cryptographic states:
    ```bash
    yipctl peers
    ```
-   Check whether the state is `Established` or stuck in `Handshaking`/`Idle`. Check the `CERT` column to confirm whether zero-trust admission rejected the peer. If unestablished, proceed to [Symptom 2](#symptom-2-peer-session-fails-to-establish--noise-handshake-timeout--100-loss).
+   Check whether the state is `established` or stuck in `handshaking`/`idle`. Check the `CERT` column to confirm whether zero-trust admission rejected the peer. If unestablished, proceed to [Symptom 2](#symptom-2-peer-session-fails-to-establish--noise-handshake-timeout--100-loss).
 
 4. **Check 4: NAT Traversal & Endpoint Resolution**
    Inspect the active endpoint and transport mechanism reported by `yipctl peers --json`. If peers behind carrier-grade NAT (CGNAT) or symmetric NAT cannot reach each other via rendezvous-coordinated hole punching, proceed to [Symptom 3](#symptom-3-nat-traversal-stalls--endpoint-stuck-behind-symmetric-nat).
@@ -100,7 +100,6 @@ flowchart TD
 5. **Check 5: Datapath & MTU Health**
    Test basic round-trip latency and small packet transmission:
    ```bash
-   yipctl ping <PEER_OVERLAY_IP>
    ping -6 -c 4 <PEER_OVERLAY_IP>
    ```
    If small ICMP packets succeed, but HTTP requests, SSH sessions, or iperf3 bulk transfers stall or freeze, proceed to [Symptom 4](#symptom-4-packet-loss-tcp-stalls-or-path-mtu-blackholing).
@@ -186,7 +185,7 @@ AmbientCapabilities=CAP_NET_ADMIN CAP_NET_RAW CAP_BPF CAP_IPC_LOCK
 # Unlock locked memory limit for AF_XDP UMEM registration & io_uring
 LimitMEMLOCK=infinity
 
-# Ensure runtime directory exists for control socket (/run/yipd/yip.sock)
+# Runtime directory for the control socket under /run/yipd (/run/yipd/yip.sock)
 RuntimeDirectory=yipd
 RuntimeDirectoryMode=0755
 ```
@@ -208,19 +207,10 @@ yipd /etc/yip/yipd.conf
 ### Symptom 2: Peer Session Fails to Establish / Noise Handshake Timeout / 100% Loss
 
 #### Observed Indicators
-- `yipctl peers` reports peer state `Handshaking` or `Idle`:
-  ```text
-  PEER                                    ENDPOINT               RTT      STATE         TRANSPORT
-  a3f89b...e2                             198.51.100.10:443      -        Handshaking   raw-obf
-  ```
-- Overlay ping fails completely:
-  ```text
-  $ yipctl ping fd00:yip:a3f8::1
-  ✗ Error: no session with peer 'fd00:yip:a3f8::1' yet (handshake in progress): not probed
-  ```
+- `yipctl peers` reports peer state `handshaking` or `idle`, with `--` under `RTT`.
+- Overlay ping gets no reply (`ping -6 -c 4 <PEER_MESH_IPV6>` reports 100% packet loss), and `yipctl ping <PEER_MESH_IPV6>` does not probe a peer without a session and exits with status 1.
 - Daemon journal (`journalctl -u yipd`) displays:
   ```text
-  peer_manager: failed to start handshake: Connection timed out
   peer_manager: stale/replayed Init refused (freshness gate)
   peer_manager: stale/replayed Init refused (boot floor gate)
   peer_manager: responder cert rejected
@@ -314,8 +304,8 @@ yip-ca sign-cert \
 ### Symptom 3: NAT Traversal Stalls / Endpoint Stuck Behind Symmetric NAT
 
 #### Observed Indicators
-- Endpoint displays dynamic address with rapid port hopping, or the peer never moves from `Handshaking` to an established direct path.
-- `yipctl peers` shows the peer stuck in `Handshaking` with no RTT.
+- Endpoint displays dynamic address with rapid port hopping, or the peer never moves from `handshaking` to an established direct path.
+- `yipctl peers` shows the peer stuck in `handshaking` with no RTT (`--`).
 
 #### Root Causes
 1. **Symmetric NAT / Address-and-Port-Dependent Mapping:** Both endpoints sit behind symmetric CGNAT gateways that allocate a new external port for every distinct destination IP/port combination. Direct UDP hole-punching mathematically fails under symmetric-to-symmetric topologies.
@@ -332,14 +322,15 @@ yipctl peers --json
 Inspect the output fields:
 ```json
 {
-  "public_key": "7f2a...",
+  "public_key": [127, 42, ...],
   "endpoint": "198.51.100.5:41234",
-  "node_addr": "fd00:yip:7f2a::1",
-  "state": "Handshaking",
-  "transport": "raw-obf",
+  "node_addr": "<PEER_MESH_IPV6>",
+  "state": "handshaking",
+  "transport": "Direct UDP",
   "rtt_ms": null
 }
 ```
+(`public_key` is a byte array; the excerpt leaves out the counters.)
 
 ##### Step 3.2: Verify Rendezvous Server Reachability
 Check whether the rendezvous server resolves and responds to UDP/TCP probes:
@@ -380,12 +371,12 @@ See [Scenario B](02-configuration.md#scenario-b-dynamic-nat-traversal-hole-punch
 #### Observed Indicators
 - ICMP pings succeed with minimal latency:
   ```bash
-  ping -6 -c 3 fd00:yip:peer::1
-  # 3 packets transmitted, 3 received, 0% packet loss, rtt min/avg/max = 24.1/24.3/24.5 ms
+  ping -6 -c 3 <PEER_MESH_IPV6>
+  # 3 packets transmitted, 3 received, 0% packet loss
   ```
 - SSH sessions connect, but freeze immediately when running `ls -la /usr/bin` or displaying large text output.
 - HTTP/HTTPS downloads hang indefinitely after initial TLS negotiation.
-- `iperf3 -c fd00:yip:peer::1` achieves zero throughput or drops to a few kilobytes per second.
+- `iperf3 -c <PEER_MESH_IPV6>` achieves zero throughput or drops to a few kilobytes per second.
 
 #### Root Causes
 1. **Encapsulation Overhead Exceeding Physical Underlay MTU:** Standard Ethernet MTU is 1500 bytes. For a non-obfuscated, single-symbol (`K = 1`) raw-UDP data packet, `yip` has an **exact fixed overhead** of **52 bytes of UDP payload** (**80 bytes over IPv4**, **100 bytes over IPv6**):
@@ -417,13 +408,13 @@ Run a binary search with do-not-fragment (`-M do` / `-M dont`) ICMP probes acros
 
 ```bash
 # IPv6: 1352 B ICMP payload + 8 B ICMPv6 + 40 B IPv6 = 1400 B inner packet (1500 B outer IPv6)
-ping -6 -M do -s 1352 fd00:yip:peer::1
+ping -6 -M do -s 1352 <PEER_MESH_IPV6>
 
 # PPPoE (1492 B underlay): 1344 B payload + 48 B = 1392 B inner packet (1492 B outer IPv6)
-ping -6 -M do -s 1344 fd00:yip:peer::1
+ping -6 -M do -s 1344 <PEER_MESH_IPV6>
 
 # Step down further if transit underlay is smaller (e.g. 1280 B cellular/mobile)
-ping -6 -M do -s 1232 fd00:yip:peer::1
+ping -6 -M do -s 1232 <PEER_MESH_IPV6>
 ```
 Notice the largest payload size $S$ that completes with 0% loss. The maximum safe overlay MTU is $S + 48$ for IPv6 (40 B IPv6 + 8 B ICMPv6) or $S + 28$ for IPv4 (20 B IPv4 + 8 B ICMPv4).
 
@@ -472,7 +463,7 @@ Check if Reed-Solomon FEC is actively recovering loss caused by marginal MTU fra
 ```bash
 yipctl peers
 ```
-Examine `FEC PARITY` and `RECOVERED` counters. If `RECOVERED` is incrementing rapidly alongside high `FEC RATIO`, packet loss is occurring in transit and being reconstructed by vector SIMD Galois field arithmetic.
+Examine the `FEC PARITY` and `FEC RECOVERED` columns. If `FEC RECOVERED` keeps climbing, packets are being lost in transit and rebuilt from parity.
 
 ---
 
@@ -543,37 +534,38 @@ The `yipctl` command-line utility communicates directly with the running `yipd` 
 
 | Command | Description |
 | :--- | :--- |
-| `yipctl status` | Displays daemon version, device name, self-certifying IPv6 address, connected peer count, and uptime. |
-| `yipctl status --json` | Outputs machine-readable status JSON for monitoring integration (Prometheus, Telegraf, Zabbix). |
-| `yipctl peers` | Displays formatted table of all peers: public key, endpoint IP, RTT, connection state, transport type, and FEC statistics. |
-| `yipctl peers --json` | Outputs full array of peer objects with byte and packet counters. |
-| `yipctl top` | Launches an interactive, curses-style real-time dashboard updating every 500 ms with bandwidth and FEC recovery graphs. |
-| `yipctl top -i 200` | Real-time ANSI telemetry updating at a custom refresh interval (e.g., 200 ms). |
+| `yipctl status` | Daemon version, device, mesh name and DNS zone, mesh IPv6 (and mesh IPv4 if leased), public key, listen port, network ID, CA gating, uptime, configured peer count and relays; with a controller, whether its network map is verified; and warnings (unrouted prefixes, routes, ring drops) when there are any. |
+| `yipctl status --json` | The same status as JSON. |
+| `yipctl peers` | Table of peers: mesh address (and name or alias), endpoint, RTT (`--` when not measured), state, transport, certificate status, TX / RX bytes, FEC parity and FEC-recovered packets. |
+| `yipctl peers --json` | The peer list as JSON, with byte and packet counters. |
+| `yipctl top` | Redraws a dashboard every 500 ms: TX/RX rate bars and totals, then the peer table. |
+| `yipctl top -i <ms>` | The same at another refresh interval (`--interval`, milliseconds). |
 | `yipctl ping <PEER>` | Sends echo probes (1 to 20, one every 200 ms) over the peer's encrypted session and prints each reply's round trip, or a timeout. A peer without a session is not probed. Exit status 0 if any reply came back, 1 otherwise. Peers older than 0.3.0 do not answer. |
 | `yipctl trace <PEER>` | Sends one echo probe and reports the hop to the peer (direct, or through its relay) with the measured round trip. Exit status 0 if the peer answered, 1 otherwise. |
 | `yipctl peer add <KEY> <ENDPOINT> <TRANSPORT>` | Dynamically admits a peer into the active routing table without restarting `yipd`. |
 | `yipctl peer rm <KEY>` | Evicts a peer from the runtime table and immediately tears down active session epochs. |
 | `yipctl peer set-transport <KEY> <TRANSPORT>` | Dynamically hot-swaps transport protocol (`raw-obf`, `quic`, `tls`, `relay`). |
-| `yipctl --addr <HEX_PUBKEY>` | Offline derivation tool: calculates the canonical self-certifying `fd00:yip::/64` mesh address from an Ed25519 public key. |
-| `yipctl --genkey` | Offline key generation: outputs a cryptographically secure 256-bit private/public keypair. |
+| `yipctl addr <HEX_PUBKEY>` | Offline: prints the mesh IPv6 address derived from a node's public key (`fd` followed by 15 bytes of a BLAKE3 hash of the key, in `fd00::/8`). `--addr` also works. |
+| `yipctl genkey` | Offline: prints a new X25519 key pair and its ML-KEM-768 public key as `private=`, `public=` and `pq_public=` lines. `--genkey` also works. |
 
-#### Example: `yipctl status` Output
+#### Shape of `yipctl status` Output
+Placeholders in angle brackets; lines for unset features are left out (`format_cli_status` in [`bin/yipd/src/control.rs`](../bin/yipd/src/control.rs)).
 ```text
-● yipd v0.0.0
+● yipd v<version>
   Device:     yip0
-  Mesh IPv6:  fd00:yip:5a71:2c94:83bb:67ff:fe12:3456
-  CA Gating:  Enforced (Root Ed25519): Zero-Trust Admission
-  Uptime:     18h 42m 15s
-  Peers:      3 active
+  Name:       <device name>
+  DNS Zone:   <network_name>.<dns_suffix>
+  Mesh IPv6:  <mesh IPv6>
+  Public Key: <hex public key>
+  Listen:     :<port>
+  CA Gating:  Off (no membership directory; peers by static key)
+  Uptime:     <h>h <m>m <s>s
+  Peers:      <n> configured
 ```
+With a membership directory the CA line reads `Enforced (CA-signed membership certificates)`.
 
-#### Example: `yipctl peers` Output
-```text
-PEER                                    ENDPOINT               RTT      STATE         TRANSPORT        CERT        TX / RX                  FEC PARITY   RECOVERED
-5a712c94...123456                      198.51.100.22:443      18ms     Established   raw-obf          CA Valid    1.42 GB / 3.81 GB        20%          1,482
-e4b1029c...890123                      203.0.113.50:443       32ms     Established   tls (reality)    CA Valid    412 MB / 890 MB          15%          319
-90fa3128...456789                      192.0.2.80:443         -        Handshaking   relay            CA Valid    12 KB / 0 B              0%           0
-```
+#### Columns of `yipctl peers`
+`PEER` (mesh IPv6, with the peer's name and its source, or the alias, in parentheses), `ENDPOINT` (`none` when unknown), `RTT` (`<n> ms`, or `--`), `STATE` (`established`, `handshaking` or `idle`), `TRANSPORT` (for example `Direct UDP`, `Holepunched UDP`, `Relayed`, `Relay`), `CERT` (`static key`, `CA valid` or `CA invalid`), `TX / RX`, `FEC PARITY` (percent) and `FEC RECOVERED` (`<n> pkts`). A peer with routed prefixes gets an extra `allowed_ips:` line.
 
 ---
 
@@ -589,7 +581,7 @@ e4b1029c...890123                      203.0.113.50:443       32ms     Establish
 
 ---
 
-### Network & Driver Inspection (`ethtool` / `bpftool` / `ss`)
+### Network & Driver Inspection (`ip` / `ss`)
 
 #### AF_XDP (`driver=xdp`)
 `driver=xdp` (or `xdp=true`, `--xdp`) is opt-in (#537); in copy mode it is slower than the kernel socket. At startup `yipd` prints one line. When the data path is up:
@@ -636,32 +628,32 @@ ss -tlpn | grep yipd
 ```
 
 #### Routing Table & Address Verification
-Ensure that the mesh IPv6 subnet is routed through `yip0`:
+Check the mesh routes on `yip0`:
 
 ```bash
 # Verify interface IP
 ip -6 addr show dev yip0
 
-# Verify overlay routing table entry
+# Verify overlay routing table entries
 ip -6 route show dev yip0
-# Expected: fd00:yip::/64 dev yip0 proto kernel metric 256 pref medium
+# Expected: the node's own /128, a /128 per configured peer and any IPv6
+# allowed_ips prefixes; plus fd00::/8 when cert, rendezvous or roots is set
+# (see the IPv6 /128 addressing note in 02-configuration.md)
 ```
 
 ---
 
 ## 4. Operational Log Signature Reference
 
-The table below maps exact log output patterns emitted by `yipd` and its subsystems to immediate operational root causes and corrective actions:
+The table below maps log lines `yipd` and its subsystems emit (`<...>`, `N`, `M` and `R` mark text filled in at run time, and a trailing `: <error>` is left off; the rest is as printed) to immediate operational root causes and corrective actions:
 
 | Log Signature | Subsystem | Root Cause | Immediate Action |
 | :--- | :--- | :--- | :--- |
-| `failed to open TUN device /dev/net/tun: Permission denied` | `yip-device` | Missing `CAP_NET_ADMIN` or incorrect permissions on `/dev/net/tun`. | Run `sudo chmod 0666 /dev/net/tun` or set `setcap 'cap_net_admin+ep' yipd`. |
-| `Failed to allocate UMEM / io_uring ring: Cannot allocate memory` | `yip-io` | `RLIMIT_MEMLOCK` limit too low for zero-copy memory pinning. | Set `LimitMEMLOCK=infinity` in systemd service or run `ulimit -l unlimited`. |
 | `peer_manager: stale/replayed Init refused (freshness gate)` | `peer_manager` | Peer's handshake timestamp is earlier than or equal to the last accepted timestamp (clock skew or replay attack). | Sync clocks using `chronyc -a makestep` or restart `systemd-timesyncd`. Without `obf_psk` (or with `YIP_HANDSHAKE_COOKIE_ON_STALE=on`) the Init is answered with a cookie and the retry gets in (#566). |
 | `peer_manager: stale/replayed Init refused (boot floor gate)` | `peer_manager` | Peer's timestamp is older than local node boot timestamp. | Verify remote host system clock is not set to epoch zero or running behind. Without `obf_psk` (or with `YIP_HANDSHAKE_COOKIE_ON_STALE=on`) the Init is answered with a cookie and the retry gets in (#566). |
 | `peer_manager: dropped N Init(s) without this node's mac1; ...` | `peer_manager` | Inits that do not end in the `mac1` keyed from this node's public key (#566): a peer on a version from before it, or one configured with another public key for this node. Logged at most once a minute with the count; also counted in `yip_handshake_init_bad_mac1_total`. | Upgrade the peer, and check the public key it has for this node. A steady trickle from unknown sources is scanning and needs nothing. |
 | `peer_manager: responder cert rejected` | `peer_manager` | Remote node certificate failed Ed25519 root CA signature verification or has expired. | Reissue peer certificate with `yip-ca` or verify root public key configuration. |
-| `peer_manager: failed to start handshake: Connection timed out` | `peer_manager` | UDP packets dropped by intermediate firewall or endpoint IP unreachable. | Check security groups; test reachability with `nc -u -z -v <ip> <port>`. |
+| `peer_manager: failed to start handshake: <error>` | `peer_manager` | Building the handshake Init failed locally (an error from `yip-crypto`, for example a malformed peer ML-KEM key); nothing was sent. | Check the peer's `public_key` and `pq_public_key`. |
 | `relay_client: resolving relay <host>:<port> failed` | `relay_client` | DNS lookup failed for configured rendezvous server. | Verify `/etc/resolv.conf`, test with `dig +short <host>`, or use explicit IP. |
 | `relay_client(reality): REALITY handshake to <sni> failed` | `relay_client` | Decoy SNI domain rejected connection, does not support TLS 1.3, or altered key. | Test decoy with `curl -Iv https://<sni>` or choose an alternative high-reputation domain. |
 | `relay_client: socketpair backpressure, dropping a datagram` | `relay_client` | Dataplane event loop cannot keep pace with ingress relay socket rate. | Enable CPU core pinning or increase channel ring buffer capacity. |
@@ -673,8 +665,6 @@ The table below maps exact log output patterns emitted by `yipd` and its subsyst
 | `yip-ctrl: refused roots for network <id>: <reason>` | `yip-rendezvous` | The relay refused a network's root set chain (pin conflict, wrong genesis for a self-certifying id, lower version). The network is reported to the controller as failed. | Check the chain uploaded to `yip-ctrl`; for a legacy-id network whose CA legitimately changed, run `yip-rendezvous --roots-dir <dir> --unpin <id>` on that relay. |
 | `yipd: refusing the controller's relay list: <why>; keeping the current relays` | `yipd` | The controller sent a relay list the node will not use (empty, more than two entries, TLS/REALITY, unresolvable or non-unicast address). | The node keeps its last good list; fix the relay `uri` in `yip-ctrl`. |
 | `warning: failed to set mtu <mtu> on <dev>` | `tunnel` | Configured MTU exceeds physical parent interface MTU or disallowed by kernel. | Ensure MTU is $\ge 576$ and $\le$ physical link MTU; run `ip link set dev <dev> mtu <mtu>`. |
-| `dataplane ingress: deframe error` | `dataplane` | Corrupted packet, underlay MTU truncation, or mismatched SipHash authentication key. | Check MTU sizing; confirm `[auth]` secret keys match between nodes. |
-| `dataplane ingress: open error` | `dataplane` | ChaCha20-Poly1305 AEAD decryption failure; packet tampered with or desynchronized key epoch. | Check the session with `yipctl peers`; the daemon rekeys on its own (`yipctl ping` does not start a handshake or rekey). |
 
 ---
 
