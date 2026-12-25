@@ -1003,7 +1003,7 @@ Within one step, the node whose certificate was first issued earliest wins, then
 
 | `dns_mode` | What `yipd` changes | Under the shipped systemd unit |
 | :--- | :--- | :--- |
-| `systemd-resolved` | The DNS settings of its own interface, with `resolvectl`. Only mesh names and split-DNS domains go to the stub. | Works. The unit has no `CAP_NET_BIND_SERVICE`, so the stub uses port 5354 there unless `dns_listen` is set. |
+| `systemd-resolved` | The DNS settings of its own interface, with `resolvectl`. Only mesh names and split-DNS domains go to the stub. The mesh domain is also a search domain, so short names such as `laptop` work, and while `yipd` runs `/etc/resolv.conf` lists it in its `search` line. | Works. The unit has no `CAP_NET_BIND_SERVICE`, so the stub uses port 5354 there unless `dns_listen` is set. |
 | `resolvconf` | Registers with `openresolv` as the only server; the servers of the other interfaces become the stub's upstreams, and are read again every 10 s. Needs port 53. | Does not work: `/etc` is read-only and port 53 can't be bound. |
 | `resolv-conf` | Replaces `/etc/resolv.conf`, keeping `search` and `options`; its nameservers become the stub's upstreams. If another program writes the file, its new servers are adopted. Needs port 53. | Does not work, as above. |
 | `auto` | `systemd-resolved` if it is running, else `openresolv`, else nothing. Never replaces `/etc/resolv.conf`. | As for the backend. |

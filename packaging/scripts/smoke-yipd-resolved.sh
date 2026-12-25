@@ -32,6 +32,7 @@ fi
 unit=/run/systemd/system/yipd.service
 dev=yipsmoke0
 name=smoke.yip.internal
+mesh=yip.internal
 
 cleanup() {
     systemctl stop yipd.service 2>/dev/null || true
@@ -104,6 +105,29 @@ wait_applied() {
 unchanged() {
     [ "$(host_dns)" = "$before" ] || fail "$1: the host's settings changed: $(host_dns)"
 }
+# resolv.conf's search line; with $1 = 1, without the mesh domain. A line
+# with no domain left, or only `.` (resolved's line when there is none), is
+# left out.
+search_line() {
+    awk -v mesh="$mesh" -v drop="$1" '
+        /^search([ \t]|$)/ {
+            out = ""
+            for (i = 2; i <= NF; i++) if (!(drop && $i == mesh)) out = out " " $i
+            if (out == "" || out == " .") next
+            print "search" out
+            next
+        }
+        { print }'
+}
+# While yipd runs: as before, except that resolved may add the mesh domain,
+# and nothing else, to resolv.conf's search list. yipd gives it as a search
+# domain, so short names work.
+unchanged_while_running() {
+    local now
+    now="$(host_dns)"
+    [ "$(search_line 1 <<<"$now")" = "$(search_line 0 <<<"$before")" ] \
+        || fail "$1: the host's settings changed: $now"
+}
 stopped() {
     systemctl stop yipd.service
     [ "$(systemctl show -p Result --value yipd.service)" = success ] \
@@ -122,7 +146,7 @@ stopped() {
 
 start
 wait_applied "start"
-unchanged "start"
+unchanged_while_running "start"
 stopped "stop"
 
 start
@@ -137,7 +161,7 @@ for _ in $(seq 100); do
 done
 [ "$now" != "$pid" ] && [ "$now" != 0 ] || fail "not started again after kill -9"
 wait_applied "after kill -9"
-unchanged "after kill -9"
+unchanged_while_running "after kill -9"
 
 systemctl reset-failed yipd.service 2>/dev/null || true
 systemctl restart yipd.service
