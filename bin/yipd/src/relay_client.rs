@@ -707,6 +707,15 @@ fn send_egress_to_relay_thread(sock: &UnixDatagram, egress: &[EgressDatagram]) -
     Ok(())
 }
 
+/// How long the relay-TLS loop waits: [`TICK_MS`], or less if a FEC copy
+/// (#522) or other egress falls due sooner, so a lone copy is not held a
+/// whole tick past the peer's reordering grace.
+pub(crate) fn relay_tls_wait_ms(manager: &PeerManager, now_ms: u64) -> i32 {
+    yip_io::poll::Dispatch::next_timeout_ms(manager, now_ms).map_or(TICK_MS, |d| {
+        TICK_MS.min(i32::try_from(d).unwrap_or(TICK_MS))
+    })
+}
+
 /// The data-plane end of the 3c.4 TLS relay-dial path: drives [`PeerManager`]
 /// over the socketpair to [`spawn`]'s relay thread instead of a UDP socket.
 /// Mirrors `crate::tls::run_tls`'s pump ordering (readable-side → de-frame →
@@ -733,15 +742,6 @@ fn send_egress_to_relay_thread(sock: &UnixDatagram, egress: &[EgressDatagram]) -
 /// relay thread dying) and distinct from ordinary per-datagram backpressure,
 /// which never reaches this far — it is dropped silently inside
 /// `send_socketpair`.
-/// How long the relay-TLS loop waits: [`TICK_MS`], or less if a FEC copy
-/// (#522) or other egress falls due sooner, so a lone copy is not held a
-/// whole tick past the peer's reordering grace.
-pub(crate) fn relay_tls_wait_ms(manager: &PeerManager, now_ms: u64) -> i32 {
-    yip_io::poll::Dispatch::next_timeout_ms(manager, now_ms).map_or(TICK_MS, |d| {
-        TICK_MS.min(i32::try_from(d).unwrap_or(TICK_MS))
-    })
-}
-
 pub(crate) fn run_relay_tls(
     tun_fd: RawFd,
     manager: &mut PeerManager,
