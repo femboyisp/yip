@@ -223,9 +223,10 @@ each tunnel:
   forwarding, hardware GRO, LRO) are turned off on the receiver for the whole sweep, 0% step
   included (so the tables' loss columns are all with GRO off, unlike the clean numbers), read
   back, and restored afterwards; the run stops if the clean-up can't be confirmed (ifb, ingress
-  filter and offloads), and `teardown.sh` fails the same way. `LOSS_DIRS` picks the sweeps: `ab`
-  (A→B only, as in runs before #598, but now on single packets) and `both` (both directions, so
-  ACKs are lost too; the headline in the README and the charts);
+  filter and offloads), and `teardown.sh` fails the same way. `LOSS_DIRS` picks the sweeps: `both`
+  (both directions, so ACKs are lost too; the default, and the headline in the README and the
+  charts; about 3.5 h for the matrix on one host pair) and, optionally, `ab` (A→B only, as in
+  runs before #598, but now on single packets);
 - a **burst-loss** sweep (1, 3, 5 % on average): netem's Gilbert-Elliott model (`loss gemodel`)
   drops packets in runs averaging 4 packets, the way Wi-Fi, cellular and congested queues lose
   them; a sequenced UDP probe measures the mean burst length actually produced;
@@ -234,20 +235,34 @@ each tunnel:
   a joined frame's segments, the ifb's own `tx_packets` one per skb, so the two must match); every
   packet the filter redirected seen by netem; no drops outside netem on the receiver (NIC
   `rx_dropped`/`rx_missed`/`rx_fifo`, on ENA the `*_allowance_exceeded` counters) or the sender
-  (root qdisc, `tx_dropped`, ENA allowances); every offload explicitly `off` (unreadable counts as
+  (root qdisc, `tx_dropped`, ENA allowances) beyond a limit fixed beforehand: 10 % of the stated
+  loss, at least 0.01 % of the packets (such drops depend on the contender, so they are always
+  published, `<sweep>_outside_drops`, and only void above that; a tenth of the stated loss moves
+  what a tunnel sees by half the tolerance netem's own rate gets); every offload explicitly `off` (unreadable counts as
   not off); a driver counter that can't be read (no `ethtool -i`) voids too; and enough packets
-  to tell the stated rate from none. Probe traffic outside the tunnel runs alongside each step, so
-  a slow tunnel still gives netem enough packets. A step that fails is void (`void: <reason>` in
+  to tell the stated rate from none. Probe traffic outside the tunnel follows the TCP runs in each
+  step, before the counters are read, so a slow tunnel still gives netem enough packets; sent
+  after them, it shares no burst with the tunnel's packets and is not in the wire cost. A step
+  that fails is run once more, the same for every contender; if it fails again it is void (`void: <reason>` in
   the tables, its numbers withheld; `netem-raw.tsv` has the counters and the checks made); a step
   no TCP run survived reads `failed`, and the tables show how many of the runs completed. Before
   any tunnel, a probe through each step's netem is checked against its rate and burst length
-  (`netem-calibration.tsv`); a step that fails it is void for every tunnel. Before each sweep a
-  probe at 0% measures the path's own loss, once more if it lost packets; a path that still loses
-  packets voids that sweep. Contenders that take frames before tc (AF_XDP, DPDK) are not
+  (`netem-calibration.tsv`, one retry); a step that still fails it is void for every tunnel, and
+  if the loss set-up itself fails the run stops (`provision.sh` and `run-wan-bench.sh` first
+  check that both hosts have ifb, netem and an ingress qdisc). Before each sweep a 20,000-packet
+  probe at 0% measures the path's own loss, published as `<sweep>_path_loss`; above 0.05 % it is
+  tried once more, and a path that still loses more voids that sweep. The charts break a line at
+  a void or failed step and mark it. Contenders that take frames before tc (AF_XDP, DPDK) are not
   loss-tested. OpenVPN runs in user space (`--disable-dco` where it knows the option, the device
-  read back as `tun`; a DCO device fails its start). `aws-down.sh` exits non-zero and keeps the
-  session file until both instances are confirmed terminated, and the instances power off, and so
-  terminate, by themselves after `--max-lifetime-min` (400) minutes;
+  read back as `tun`; a DCO device fails its start). `aws-down.sh` finds the run's instances by
+  the session's ids and by the run's tag, retries by itself, and exits non-zero, keeping the
+  session file, until all are confirmed terminated (an unreadable session fails too); the
+  workflow runs it before anything else after the benchmark, and gives the benchmark its own time
+  limit so it fits. The instances power off, and so terminate, by themselves after
+  `--max-lifetime-min` (400) minutes. In a GitHub job every host address, the runner's address
+  and each generated password or token is masked before its first use, ssh's messages and AWS
+  errors reach the log without addresses, account id or user name, and the session file is kept
+  out of the artifact;
 - at every loss step: loss and RTT p50/p99 seen by ping inside the tunnel, single-stream TCP
   goodput, and the **wire cost**: bytes A sent toward B (an nftables counter at OUTPUT, before
   netem drops anything) per byte iperf3 delivered. It shows what FEC parity, retransmissions and

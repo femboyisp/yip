@@ -60,8 +60,13 @@ echo "==> 2. loss sweep: path probe, voids, failed steps, run counts, stop"
     # Path probe: lossy once, then clean -> the sweep runs; two rows written.
     # (wl_probe runs in a command substitution: count in a file)
     : >"$TMP/probes"; wl_probe() { echo x >>"$TMP/probes"; if [ "$(wc -l <"$TMP/probes")" = 1 ]; then echo "lost_pct=0.200 bursts=3 mean_burst=1.00 received=19960"; else echo "lost_pct=0.000 bursts=0 mean_burst=NA received=20000"; fi; }
-    path_probe ab yip 2>/dev/null || fail "path_probe gave up after one lossy try"
+    path_probe ab yip loss 2>/dev/null || fail "path_probe gave up after one lossy try"
     [ "$(grep -c path-try "$CAL_FILE")" = 2 ] || fail "path_probe: $(cat "$CAL_FILE")"
+    grep -q ',yip,loss_path_loss,dir=A-B;try=1,pct,0.200,limit_0.05pct' "$CSV_FILE" || fail "path loss not published: $(grep path_loss "$CSV_FILE")"
+    # 2 lost of 20,000 (0.01%) is under the 0.05% limit: no retry needed.
+    : >"$CAL_FILE"; wl_probe() { echo "lost_pct=0.010 bursts=2 mean_burst=1.00 received=19998"; }
+    path_probe ab yip loss 2>/dev/null || fail "path_probe voided 0.01% (limit 0.05%)"
+    [ "$(grep -c path-try "$CAL_FILE")" = 1 ] || fail "path_probe retried within the limit"
     # Lossy twice -> the sweep is voided without a step being run.
     wl_probe() { echo "lost_pct=0.200 bursts=3 mean_burst=1.00 received=19960"; }
     loss_step() { fail "loss_step ran on a lossy path"; }
@@ -81,19 +86,39 @@ echo "==> 2. loss sweep: path probe, voids, failed steps, run counts, stop"
     RAW_FILE="$RESULTS_DIR/raw.tsv"; CAL_FILE="$RESULTS_DIR/cal.tsv"; : >"$RAW_FILE"; : >"$CAL_FILE"
     REPEATS=3 FILL_S=1 EP_A=a EP_B=b
     wl_shape() { :; }; wl_fill_start() { :; }; wl_fill_wait() { :; }; has_icmp() { return 1; }; sleep() { :; }
-    wl_read() { echo "R$1"; }; wl_read_tx() { echo "T$1"; }
-    # Sender drops in the B->A direction of a both-ways step void the step.
-    wl_check() { WL_LOSS=1.0 WL_PACKETS=5000 WL_IN=5000 WL_SKB=1200 WL_DROPS=0 WL_OFFLOADS=off WL_CHECKED="loss,tx-drops"
+    # The order inside a step: counters, ping/TCP, THEN the probe traffic,
+    # then counters again (the filler must not share netem's bursts with the
+    # tunnel, nor count into the wire cost read around each TCP run).
+    : >"$TMP/order"
+    wl_read() { echo read >>"$TMP/order"; echo "R$1"; }; wl_read_tx() { echo "T$1"; }
+    wl_fill_start() { echo fill >>"$TMP/order"; }
+    tcp_runs() { echo tcp >>"$TMP/order"; printf '10000000 1.1\n'; }
+    wl_check() { WL_LOSS=1.0 WL_PACKETS=5000 WL_IN=5000 WL_SKB=1200 WL_DROPS=0 WL_TXDROPS=0 WL_DROP_LIMIT=1 WL_OFFLOADS=off WL_CHECKED=loss WL_WHY=- WL_VALID=true; }
+    loss_step tun dst loss "injected=1pct" 1 "1%" ab 2>/dev/null
+    [ "$(paste -sd' ' "$TMP/order")" = "read tcp fill read" ] || fail "step order: $(paste -sd' ' "$TMP/order")"
+    wl_read() { echo "R$1"; }; wl_fill_start() { :; }
+    # Sender drops above the limit in the B->A direction of a both-ways step
+    # void it; it is run once more (the same for every contender), voided
+    # again, and the drops are published for both tries.
+    wl_check() { WL_LOSS=1.0 WL_PACKETS=5000 WL_IN=5000 WL_SKB=1200 WL_DROPS=0 WL_DROP_LIMIT=1 WL_OFFLOADS=off WL_CHECKED="loss,tx-drops"
         if [ "$5" = TB ]; then WL_TXDROPS=7 WL_WHY=sender-drops WL_VALID=false; else WL_TXDROPS=0 WL_WHY=- WL_VALID=true; fi; }
-    tcp_runs() { printf '10000000 1.1\n'; }
     loss_step tun dst sloss "injected=1pct" 1 "1%" both 2>/dev/null
-    grep -q ',tun,sloss_void,injected=1pct,reason,B-A:sender-drops,' "$CSV_FILE" || fail "sender drops not voided: $(cat "$CSV_FILE")"
+    [ "$(grep -c ',tun,sloss_void,injected=1pct,reason,B-A:sender-drops,' "$CSV_FILE")" = 1 ] || fail "sender drops not voided once: $(cat "$CSV_FILE")"
     grep -q 'sloss_goodput' "$CSV_FILE" && fail "a voided step published goodput"
-    [ "$(wc -l <"$RAW_FILE")" = 2 ] || fail "one raw row per direction: $(cat "$RAW_FILE")"
-    awk -F'\t' '$4 == "B-A" && $9 == "TB" && $16 == 7 && $18 == "loss,tx-drops" && $19 == "sender-drops" { f = 1 } END { exit !f }' "$RAW_FILE" \
-        || fail "raw row lacks the sender counters or the checks made: $(cat "$RAW_FILE")"
+    grep -q ',tun,sloss_outside_drops,injected=1pct,packets_try1,7,' "$CSV_FILE" && grep -q ',tun,sloss_outside_drops,injected=1pct,packets_try2,7,' "$CSV_FILE" \
+        || fail "drops not published for both tries: $(grep outside "$CSV_FILE")"
+    [ "$(grep -c $'\tboth\t' "$RAW_FILE")" = 4 ] || fail "one raw row per direction and try: $(cat "$RAW_FILE")"
+    awk -F'\t' '$4 == "B-A" && $9 == "TB" && $16 == 7 && $17 == 1 && $19 == "loss,tx-drops" && $20 == "sender-drops" && $21 == 2 { f = 1 } END { exit !f }' "$RAW_FILE" \
+        || fail "raw row lacks the sender counters, the limit, the checks made or the try: $(cat "$RAW_FILE")"
+    # Voided once, valid on the retry: published.
+    : >"$TMP/tries"
+    wl_check() { echo x >>"$TMP/tries"; WL_LOSS=1.0 WL_PACKETS=5000 WL_IN=5000 WL_SKB=1200 WL_DROPS=0 WL_DROP_LIMIT=1 WL_OFFLOADS=off WL_CHECKED=loss
+        if [ "$(wc -l <"$TMP/tries")" = 1 ]; then WL_TXDROPS=3 WL_WHY=sender-drops WL_VALID=false; else WL_TXDROPS=0 WL_WHY=- WL_VALID=true; fi; }
+    loss_step tun dst loss "injected=10pct" 10 "10%" ab 2>/dev/null
+    grep -q ',tun,loss_goodput,injected=10pct,mbit_s,' "$CSV_FILE" || fail "a step valid on its retry was not published"
+    grep -q ',tun,loss_void,injected=10pct,' "$CSV_FILE" && fail "a step valid on its retry was voided"
     # A valid step whose TCP runs all failed: "failed", and 0 of 3 runs.
-    wl_check() { WL_LOSS=1.0 WL_PACKETS=5000 WL_IN=5000 WL_SKB=1200 WL_DROPS=0 WL_TXDROPS=0 WL_OFFLOADS=off WL_CHECKED=loss WL_WHY=- WL_VALID=true; }
+    wl_check() { WL_LOSS=1.0 WL_PACKETS=5000 WL_IN=5000 WL_SKB=1200 WL_DROPS=0 WL_TXDROPS=0 WL_DROP_LIMIT=1 WL_OFFLOADS=off WL_CHECKED=loss WL_WHY=- WL_VALID=true; }
     tcp_runs() { :; }
     loss_step tun dst loss "injected=3pct" 3 "3%" ab 2>/dev/null
     grep -q ',tun,loss_failed,injected=3pct,reason,no TCP run completed,' "$CSV_FILE" || fail "no 'failed' row"
@@ -103,17 +128,29 @@ echo "==> 2. loss sweep: path probe, voids, failed steps, run counts, stop"
     loss_step tun dst loss "injected=5pct" 5 "5%" ab 2>/dev/null
     grep -q ',tun,loss_runs,injected=5pct,of_3,2,' "$CSV_FILE" || fail "run count 2 of 3"
     grep -q ',tun,loss_goodput,injected=5pct,mbit_s,' "$CSV_FILE" || fail "goodput of a valid step"
-    # Calibration off its spec voids that step for every tunnel.
+    # Calibration: one retry for every step (0% loses 1 of 20,000 by luck
+    # once: under the limit anyway; then 0.1% once and clean on the retry);
+    # 3% off its spec twice voids that step for every tunnel, without a retry
+    # per tunnel.
     wl_setup() { :; }; wl_teardown() { :; }
-    wl_probe() { if [ "$(cat "$TMP/spec")" = "3%" ]; then echo "lost_pct=9.000 bursts=900 mean_burst=1.00 received=18200"; else echo "lost_pct=0.000 bursts=0 mean_burst=NA received=20000"; fi; }
+    : >"$TMP/zero"
+    wl_probe() { if [ "$(cat "$TMP/spec")" = "3%" ]; then echo "lost_pct=9.000 bursts=900 mean_burst=1.00 received=18200"
+        else echo x >>"$TMP/zero"; if [ "$(wc -l <"$TMP/zero")" = 1 ]; then echo "lost_pct=0.100 bursts=20 mean_burst=1.00 received=19980"; else echo "lost_pct=0.005 bursts=1 mean_burst=1.00 received=19999"; fi; fi; }
     loss_shape() { echo "$2" >"$TMP/spec"; }
     LOSS_STEPS=(0 3) BURST_STEPS=()
     calibrate ab 2>/dev/null
     [ "${CAL_BAD[ab|3%]:-}" = 1 ] || fail "calibration at 3% not flagged"
-    [ -z "${CAL_BAD[ab|0%]:-}" ] || fail "calibration at 0% flagged"
-    grep -q $'calibration\tab\tA-B\t3%\t3%\tlost_pct=9.000.*\tINVALID:loss' "$CAL_FILE" || fail "calibration row: $(cat "$CAL_FILE")"
+    [ -z "${CAL_BAD[ab|0%]:-}" ] || fail "calibration at 0% flagged although its retry passed"
+    grep -q $'calibration-try2\tab\tA-B\t0%\t0%\tlost_pct=0.005.*\tok' "$CAL_FILE" || fail "0% calibration retry: $(cat "$CAL_FILE")"
+    grep -q $'calibration-try2\tab\tA-B\t3%\t3%\tlost_pct=9.000.*\tINVALID:loss' "$CAL_FILE" || fail "calibration row: $(cat "$CAL_FILE")"
+    : >"$RAW_FILE"
     loss_step tun dst loss "injected=3pct" 3 "3%" ab 2>/dev/null
     grep -q ',tun,loss_void,injected=3pct,reason,A-B:calibration,' "$CSV_FILE" || fail "a step with failed calibration was not voided"
+    [ "$(wc -l <"$RAW_FILE")" = 1 ] || fail "a calibration void was retried: $(cat "$RAW_FILE")"
+    # A loss set-up that fails at calibration stops the run.
+    wl_setup() { return 1; }
+    ( calibrate ab ) 2>/dev/null && fail "calibrate went on without a loss set-up"
+    true
 )
 # Clean TCP: the run count, and "failed" when no run completed.
 (
@@ -217,6 +254,18 @@ s, both = gg.wan_loss_pick(run, "loss_goodput")
 assert both and s == {"yip": {1: 800.0}}, (s, both)
 s, both = gg.wan_loss_pick({"rows": run["rows"][:1]}, "loss_goodput")
 assert not both and s == {"yip": {1: 700.0}}, (s, both)
+# A void breaks the line and is marked; "failed" counts for TCP figures only.
+rows = [row("sloss_goodput", "injected=0pct", "800"), row("sloss_void", "injected=1pct", "B-A:sender-drops"),
+        row("sloss_goodput", "injected=5pct", "700"), row("sloss_failed", "injected=10pct", "no TCP run completed")]
+g = gg.wan_loss_gaps({"rows": rows}, "loss_goodput", True)
+assert g == {"yip": {1: "void", 10: "failed"}}, g
+assert gg.wan_loss_gaps({"rows": rows}, "loss_effective", True) == {"yip": {1: "void"}}
+series, _ = gg.wan_loss_pick({"rows": rows}, "loss_goodput")
+svg = gg.line_chart("t", "s", series, gg.TUNNEL_STYLE, gg.TUNNEL_ORDER, gg._loss_levels(series, g), "x", "y", "f", gaps=g)
+assert "<polyline" not in svg, "a line was drawn across the void"
+assert "\u00d7 void" in svg and "\u00d7 failed" in svg, "gaps not marked"
+series2 = {"yip": {0: 800.0, 1: 790.0, 5: 700.0}}
+assert gg.line_chart("t", "s", series2, gg.TUNNEL_STYLE, gg.TUNNEL_ORDER, [0, 1, 5], "x", "y", "f").count("<polyline") == 1
 PY
 ok
 
@@ -224,10 +273,38 @@ echo "==> 7. workflows"
 wf="$(cat "$REPO/.github/workflows/wan-benchmark.yml")"
 hasnt "$wf" 'aws-down\.sh *\|\| *true' "wan-benchmark.yml swallows a failed aws-down"
 hasnt "$wf" 'teardown\.sh *\|\| *true' "wan-benchmark.yml swallows a failed teardown"
+# AWS mode: aws-down.sh first (a cancelled job has only minutes), the overlay
+# teardown only on static hosts; step time limits leave room before 6 h; a
+# good run is committed even if a teardown failed; no session in the artifact.
+python3 - "$REPO/.github/workflows/wan-benchmark.yml" <<'PY' || fail "wan-benchmark.yml: AWS teardown order or limits"
+import re, sys
+steps = re.split(r"\n      - name: ", open(sys.argv[1]).read())
+def step(name):
+    m = [s for s in steps if s.startswith(name)]
+    assert m, name
+    return m[0], steps.index(m[0])
+down, i_down = step("teardown aws instances")
+over, i_over = step("teardown overlays")
+assert i_down < i_over, "aws-down.sh must run before the overlay teardown"
+assert "mode == 'aws'" in down and "always()" in down, down
+assert "mode == 'static'" in over, "the overlay teardown must be skipped in AWS mode"
+total = sum(int(m) for s in steps for m in re.findall(r"timeout-minutes: (\d+)", s.split("\n      - name: ")[0]) if not s.startswith(("teardown", "commit", "upload")))
+bench, _ = step("run benchmark matrix")
+assert "timeout-minutes:" in bench, "the benchmark step needs its own time limit"
+assert total + int(re.search(r"timeout-minutes: (\d+)", down).group(1)) <= 350, f"steps up to the AWS teardown may take {total} min"
+commit, _ = step("commit results to repository")
+assert "always()" in commit and "steps.collect.outcome == 'success'" in commit, commit
+up, _ = step("upload wan benchmark artifacts")
+assert "!crates/yip-bench/wan/results/.aws-session.json" in up, up
+bench_env = bench
+assert "LOSS_DIRS: ${{ inputs.loss_dirs || 'both' }}" in bench_env, bench_env
+PY
 ci="$(cat "$REPO/.github/workflows/ci.yml")"
 has "$ci" "WAN_LOSS_REAL=1 bash crates/yip-bench/wan/tests/test-wan-loss.sh" "ci.yml runs test-wan-loss.sh"
 has "$ci" "bash crates/yip-bench/wan/tests/test-wan-harness.sh" "ci.yml runs test-wan-harness.sh"
 has "$ci" "bash crates/yip-bench/wan/tests/test-aws-harness-args.sh" "ci.yml runs test-aws-harness-args.sh"
+hasnt "$ci" 'modprobe -a sch_netem ifb veth *\|\|' "ci.yml hides a failed modprobe"
+grep -q '^LOSS_DIRS="${LOSS_DIRS:-both}"' "$WAN/run-wan-bench.sh" || fail "the main run's default sweep is not both directions"
 ok
 
 echo "test-wan-harness: ok ($PASS blocks)"

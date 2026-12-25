@@ -30,6 +30,8 @@ if [ "$(id -u)" -ne 0 ] && [ "${WL_INSIDE:-}" != 1 ]; then
     WL_INSIDE=1 exec unshare -Urnm bash "$0" "$@"
 fi
 [ "${WL_INSIDE:-}" = 1 ] && mount -t tmpfs none /run
+# What this log was made with (the raw log is committed: #530).
+echo "kernel $(uname -r); tree $(git -C "$HERE" rev-parse HEAD 2>/dev/null || echo unknown)$(git -C "$HERE" diff --quiet HEAD -- . ../loss-lib.sh 2>/dev/null || echo ' with uncommitted changes to these files'); loss-lib.sh sha256 $(sha256sum "$HERE/../loss-lib.sh" | cut -c1-16); test sha256 $(sha256sum "$0" | cut -c1-16)"
 # shellcheck source=../loss-lib.sh
 . "$HERE/../loss-lib.sh"
 
@@ -146,7 +148,8 @@ echo "    loss ${WL_LOSS}% of $WL_PACKETS -> $WL_WHY"
 [ "$WL_VALID" = true ] || fail "gemodel cell: $WL_WHY"
 [ "$(wl_probe_check "lost_pct=1.000 bursts=200 mean_burst=1.00 received=39600" 1 "gemodel 0.2525% 25% 100% 0%" 4)" = INVALID:burst-length ] || fail "a mean burst of 1 not caught"
 [ "$(wl_probe_check "lost_pct=3.000 bursts=600 mean_burst=1.00 received=19400" 1 "1%" -)" = INVALID:loss ] || fail "3% for 1% not caught"
-[ "$(wl_probe_check "lost_pct=0.010 bursts=2 mean_burst=1.00 received=19998" 0 "0%" -)" = INVALID:loss ] || fail "path loss at 0% not caught"
+[ "$(wl_probe_check "lost_pct=0.100 bursts=20 mean_burst=1.00 received=19980" 0 "0%" -)" = INVALID:loss ] || fail "path loss of 0.1% at 0% not caught"
+[ "$(wl_probe_check "lost_pct=0.010 bursts=2 mean_burst=1.00 received=19998" 0 "0%" -)" = ok ] || fail "2 of 20,000 lost at 0% voided (limit ${WL_PATH_LIMIT_PCT}%)"
 [ "$(wl_probe_check "" 1 "1%" -)" = INVALID:no-probe-result ] || fail "missing probe result not caught"
 
 echo "==> 4. GRO really on: joined frames are seen on the counts"
@@ -186,6 +189,14 @@ void sender-drops "$Z" "$(fake 2000 0 2000 2000 2400000 0 NA-not-ena)" 0 "0%" "0
 void counters "$Z" "$(fake 2000 0 2000 2000 2400000 0 NA-not-ena)" 0 "0%" "0 0 NA" "0 0 NA"
 void counters "$Z" "$(fake 2000 0 2000 2000 2400000 0 NA-not-ena)" 0 "0%" "NA 0 NA-not-ena" "NA 0 NA-not-ena"
 void loss "$Z" "$(fake 1000 10 1010 1000 1200000 0 NA-not-ena)" 1 "1%"      # 1010 < 1585 packets
+# Drops outside netem: published, and void only above the limit fixed in
+# loss-lib.sh (10% of the stated loss, at least 0.01% of the packets).
+[ "$(wl_drop_limit 1 100000)" = 100 ] && [ "$(wl_drop_limit 0 100000)" = 10 ] && [ "$(wl_drop_limit 0 2000)" = 1 ] || fail "wl_drop_limit"
+ok "sender drops within the limit" "$Z" "$(fake 99000 1000 100000 99000 118800000 0 NA-not-ena)" 1 "1%" "0 0 NA-not-ena" "60 40 NA-not-ena"
+[ "$WL_TXDROPS" = 100 ] && [ "$WL_DROP_LIMIT" = 100 ] || fail "published counts: tx $WL_TXDROPS limit $WL_DROP_LIMIT"
+void sender-drops "$Z" "$(fake 99000 1000 100000 99000 118800000 0 NA-not-ena)" 1 "1%" "0 0 NA-not-ena" "61 40 NA-not-ena"
+ok "receiver drops within the limit" "$Z" "$(fake 99000 1000 100000 99000 118800000 100 NA-not-ena)" 1 "1%"
+void drops-outside-netem "$Z" "$(fake 99000 1000 100000 99000 118800000 101 NA-not-ena)" 1 "1%"
 [ "$(wl_min_packets 1)" = 1585 ] || fail "wl_min_packets 1: $(wl_min_packets 1)"
 # A host where ethtool -i fails: the driver counter reads NA, which voids.
 Bnoeth()  { B "ethtool() { if [ \"\$1\" = -i ]; then return 1; fi; command ethtool \"\$@\"; }; $*"; }
@@ -199,6 +210,16 @@ Bnok()  { B "ethtool() { if [ \"\$1\" = -k ]; then return 1; fi; command ethtool
 Bnokq() { Bnok "$@" || true; }
 WL_STATE="$TMP/wl-state-nok" wl_setup Bnok "$IPA" 2>/dev/null && fail "wl_setup accepted unreadable offloads"
 [ ! -e "$TMP/wl-state-nok.vb" ] || fail "wl_setup recorded unreadable offloads"
+# wl_preflight: a host without ifb (or netem) is refused before anything runs.
+wl_preflight B || fail "wl_preflight refused a host with ifb and netem"
+Bnoifb()  { B "ip() { if [ \"\$1 \$2\" = 'link add' ]; then return 1; fi; command ip \"\$@\"; }; $*"; }
+Bnoifbq() { Bnoifb "$@" || true; }
+wl_preflight Bnoifb 2>"$TMP/pf.err" && fail "wl_preflight accepted a host without ifb"
+grep -q 'no ifb' "$TMP/pf.err" || fail "wl_preflight reason: $(cat "$TMP/pf.err")"
+Bnonetem()  { B "tc() { if [ \"\$1 \$2\" = 'qdisc add' ]; then return 1; fi; command tc \"\$@\"; }; $*"; }
+Bnonetemq() { Bnonetem "$@" || true; }
+wl_preflight Bnonetem 2>"$TMP/pf.err" && fail "wl_preflight accepted a host without netem"
+grep -q 'no netem' "$TMP/pf.err" || fail "wl_preflight reason: $(cat "$TMP/pf.err")"
 read -r -a tx <<<"$(wl_read_tx A "$IPB")"
 [[ "${tx[0]}" =~ ^[0-9]+$ && "${tx[1]}" =~ ^[0-9]+$ && "${tx[2]}" = NA-not-ena ]] || fail "wl_read_tx: ${tx[*]}"
 

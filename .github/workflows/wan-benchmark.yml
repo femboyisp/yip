@@ -22,6 +22,15 @@ name: wan-benchmark
         required: false
         type: string
         default: 'us-west-2'
+      loss_dirs:
+        description: 'Loss sweeps: both (the headline, about 3.5 h), or "ab both" to add A->B only'
+        required: false
+        type: choice
+        options:
+          - both
+          - ab both
+          - ab
+        default: 'both'
 
 permissions:
   contents: write
@@ -83,6 +92,7 @@ jobs:
 
       - name: build release yipd
         if: steps.check-secrets.outputs.skip != 'true'
+        timeout-minutes: 30
         run: cargo build --release -p yipd
 
       - name: configure aws credentials
@@ -95,6 +105,7 @@ jobs:
 
       - name: spin up ephemeral aws instances
         if: steps.check-secrets.outputs.skip != 'true' && steps.check-secrets.outputs.mode == 'aws'
+        timeout-minutes: 20
         run: |
           bash crates/yip-bench/wan/aws-up.sh \
             --region-a "${{ steps.check-secrets.outputs.region_a }}" \
@@ -133,31 +144,46 @@ jobs:
 
       - name: provision hosts and overlays
         if: steps.check-secrets.outputs.skip != 'true'
+        timeout-minutes: 45
         run: bash crates/yip-bench/wan/provision.sh
 
+      # Step time limits: 30 + 20 + 45 + 220 + 10 = 325 minutes at most, so
+      # the AWS teardown below still fits before the job's 6 h limit.
       - name: run benchmark matrix
+        id: bench
         if: steps.check-secrets.outputs.skip != 'true'
+        timeout-minutes: 220
+        env:
+          LOSS_DIRS: ${{ inputs.loss_dirs || 'both' }}
         run: bash crates/yip-bench/wan/run-wan-bench.sh
 
       - name: reduce results
+        id: collect
         if: steps.check-secrets.outputs.skip != 'true'
+        timeout-minutes: 10
         run: bash crates/yip-bench/wan/collect.sh
 
-      - name: teardown overlays
-        if: always() && steps.check-secrets.outputs.skip != 'true'
-        # Fails unless both hosts are confirmed clean; the AWS teardown below
-        # runs regardless (always()).
-        run: bash crates/yip-bench/wan/teardown.sh
-
+      # AWS first: a cancelled job gets only a few minutes for these steps,
+      # and the instances are thrown away anyway, so the overlay teardown
+      # (many ssh calls) is skipped in AWS mode.
       - name: teardown aws instances
-        if: always() && steps.check-secrets.outputs.skip != 'true'
-        # Fails, keeping the session file, unless both instances are
-        # confirmed terminated. They also end by themselves at the latest
-        # after aws-up.sh's --max-lifetime-min.
+        if: always() && steps.check-secrets.outputs.skip != 'true' && steps.check-secrets.outputs.mode == 'aws'
+        # Fails, keeping the session file, unless every instance of the run
+        # (session ids and the run's tag) is confirmed terminated; it retries
+        # by itself. They also end by themselves at the latest after
+        # aws-up.sh's --max-lifetime-min.
+        timeout-minutes: 15
         run: bash crates/yip-bench/wan/aws-down.sh
 
+      - name: teardown overlays
+        if: always() && steps.check-secrets.outputs.skip != 'true' && steps.check-secrets.outputs.mode == 'static'
+        # Fails unless both hosts are confirmed clean.
+        timeout-minutes: 15
+        run: bash crates/yip-bench/wan/teardown.sh
+
+      # A good run is committed even if a teardown above failed.
       - name: commit results to repository
-        if: steps.check-secrets.outputs.skip != 'true'
+        if: always() && steps.check-secrets.outputs.skip != 'true' && steps.collect.outcome == 'success'
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
@@ -189,5 +215,9 @@ jobs:
           path: |
             crates/yip-bench/RESULTS.md
             crates/yip-bench/wan/results/
+            !crates/yip-bench/wan/results/.aws-session.json
+            !crates/yip-bench/wan/results/.*.log
+            !crates/yip-bench/wan/results/.yipconf/
+            !crates/yip-bench/wan/results/.wgconf/
           retention-days: 30
           if-no-files-found: ignore

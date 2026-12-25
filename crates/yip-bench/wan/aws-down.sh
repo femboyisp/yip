@@ -70,32 +70,38 @@ fi
 
 log "reading session state from $SESSION_FILE"
 
-# ── parse session json ──────────────────────────────────────────────────────
-# Safe parsing via python3
-read_meta() {
-    python3 -c "
-import sys, json
-try:
-    with open('$SESSION_FILE', 'r') as f:
-        d = json.load(f)
-    print(d.get('key_name', ''))
-    print(d.get('key_file', ''))
-    print(d.get('region_a', {}).get('region', ''))
-    print(d.get('region_a', {}).get('instance_id', ''))
-    print(d.get('region_a', {}).get('security_group_id', ''))
-    print(d.get('region_b', {}).get('region', ''))
-    print(d.get('region_b', {}).get('instance_id', ''))
-    print(d.get('region_b', {}).get('security_group_id', ''))
-except Exception as e:
-    sys.stderr.write(f'JSON parse error: {e}\n')
-    sys.exit(1)
-"
+# aws_scrub: an AWS error with the account id, ARNs and IAM user names taken
+# out (they end up in the job log).
+aws_scrub() {
+    sed -E -e 's#arn:aws[a-z-]*:[a-z0-9-]*:[a-z0-9-]*:[0-9]{12}:[^ ,"]*#<arn>#g' \
+           -e 's/\b[0-9]{12}\b/<account>/g' \
+           -e 's/(user|User|role|Role)[ :]+[A-Za-z0-9+=,.@_\/-]+/\1 <name>/g'
 }
 
+# ── parse session json ──────────────────────────────────────────────────────
+# A session file that can't be read, or lacks the run's tag and regions,
+# fails: nothing could be confirmed terminated. The file is kept.
+read_meta() {
+    python3 - "$SESSION_FILE" <<'PY'
+import json, sys
+try:
+    d = json.load(open(sys.argv[1]))
+    a, b = d.get("region_a") or {}, d.get("region_b") or {}
+    out = [d.get("key_name", ""), d.get("key_file", ""), a.get("region", ""), a.get("instance_id", ""),
+           a.get("security_group_id", ""), b.get("region", ""), b.get("instance_id", ""),
+           b.get("security_group_id", ""), d.get("tag", "")]
+    if not out[8] or not out[2] or not out[5]:
+        raise ValueError("no tag or region in the session")
+    print("\n".join(str(x) for x in out))
+except Exception as e:
+    sys.stderr.write(f"cannot read the session: {e}\n")
+    sys.exit(1)
+PY
+}
+
+META_OUT="$(read_meta)" || { warn "$SESSION_FILE is unreadable or incomplete; keeping it. Look up instances tagged yip-wan-bench by hand."; exit 1; }
 METADATA=()
-while IFS= read -r line; do
-    METADATA+=("$line")
-done < <(read_meta)
+while IFS= read -r line; do METADATA+=("$line"); done <<<"$META_OUT"
 
 KEY_NAME="${METADATA[0]:-}"
 KEY_FILE="${METADATA[1]:-}"
@@ -105,11 +111,13 @@ SG_A="${METADATA[4]:-}"
 REGION_B="${METADATA[5]:-}"
 INST_B="${METADATA[6]:-}"
 SG_B="${METADATA[7]:-}"
+TAG="${METADATA[8]:-}"
 
 log "session details:"
 log "  Key Name:   $KEY_NAME"
-log "  Region A:   $REGION_A (Instance: $INST_A, SG: $SG_A)"
-log "  Region B:   $REGION_B (Instance: $INST_B, SG: $SG_B)"
+log "  Tag:        $TAG"
+log "  Region A:   $REGION_A (Instance: ${INST_A:-none recorded}, SG: $SG_A)"
+log "  Region B:   $REGION_B (Instance: ${INST_B:-none recorded}, SG: $SG_B)"
 if [[ "$DRY_RUN" == "1" ]]; then
     log "mode:         DRY RUN"
 fi
@@ -131,35 +139,79 @@ if [[ "$DRY_RUN" == "1" ]]; then
 fi
 
 # ── terminate instances, and confirm it ──────────────────────────────────
+# Instances are found two ways: the ids in the session, and every instance
+# in the region tagged with the run's tag (set at launch), so one that was
+# launched but whose id never reached the session is found too. A region
+# whose tag lookup fails, with no id recorded either, counts as unconfirmed.
+# The whole round is retried in the script (the runner, and with it the
+# session file and key, may be gone before anyone could rerun it).
+RETRIES="${AWS_DOWN_RETRIES:-3}" RETRY_SLEEP="${AWS_DOWN_RETRY_SLEEP:-20}"
+
+# tagged <region>: the ids of the run's instances not yet terminated; fails
+# if the lookup fails.
+tagged() {
+    local out
+    out=$(aws ec2 describe-instances --region "$1" \
+        --filters "Name=tag:Name,Values=$TAG" "Name=instance-state-name,Values=pending,running,stopping,stopped,shutting-down" \
+        --query 'Reservations[].Instances[].InstanceId' --output text 2>&1) || { warn "tag lookup failed in $1: $(aws_scrub <<<"$out")"; return 1; }
+    tr -s '[:space:]' '\n' <<<"$out" | grep -E '^i-[0-9a-zA-Z]+$' || true
+}
+
 # terminate_confirmed <region> <instance>: 0 once the instance is terminated
 # (or no longer exists), 1 if that can't be confirmed.
 terminate_confirmed() {
     local region="$1" inst="$2" out err=0 state
-    [[ -n "$region" && -n "$inst" ]] || return 0
     log "terminating instance $inst in $region..."
     out=$(aws ec2 terminate-instances --region "$region" --instance-ids "$inst" 2>&1) || err=$?
     if (( err != 0 )); then
         if grep -q "InvalidInstanceID.NotFound" <<<"$out"; then
             log "instance $inst no longer exists"; return 0
         fi
-        warn "terminate-instances failed for $inst in $region: $out"
+        warn "terminate-instances failed for $inst in $region: $(aws_scrub <<<"$out")"
     fi
     log "waiting for instance $inst to terminate..."
     aws ec2 wait instance-terminated --region "$region" --instance-ids "$inst" >/dev/null 2>&1 || true
     state=$(aws ec2 describe-instances --region "$region" --instance-ids "$inst" \
         --query 'Reservations[0].Instances[0].State.Name' --output text 2>&1) || {
         grep -q "InvalidInstanceID.NotFound" <<<"$state" && return 0
-        warn "could not read the state of $inst in $region: $state"; return 1; }
+        warn "could not read the state of $inst in $region: $(aws_scrub <<<"$state")"; return 1; }
     [[ "$state" == terminated ]] && return 0
     warn "instance $inst in $region is '$state', not terminated"
     return 1
 }
 
-FAILED=0
-terminate_confirmed "$REGION_A" "$INST_A" || FAILED=1
-terminate_confirmed "$REGION_B" "$INST_B" || FAILED=1
+# region_down <region> <recorded id>: every instance of the run there gone.
+region_down() {
+    local region="$1" rec ids found rc=0 i
+    rec="$(grep -E '^i-[0-9a-zA-Z]+$' <<<"$2" || true)"
+    if found="$(tagged "$region")"; then
+        ids="$(printf '%s\n%s\n' "$rec" "$found" | grep -E '^i-' | sort -u)"
+    elif [[ -n "$rec" ]]; then
+        ids="$rec"
+    else
+        warn "no instance id recorded in $region and the tag lookup failed: can't confirm"
+        return 1
+    fi
+    for i in $ids; do terminate_confirmed "$region" "$i" || rc=1; done
+    return $rc
+}
+
+for attempt in $(seq 1 "$RETRIES"); do
+    FAILED=0
+    if [[ "$REGION_B" == "$REGION_A" ]]; then
+        region_down "$REGION_A" "$(printf '%s\n%s' "$INST_A" "$INST_B")" || FAILED=1
+    else
+        region_down "$REGION_A" "$INST_A" || FAILED=1
+        region_down "$REGION_B" "$INST_B" || FAILED=1
+    fi
+    (( FAILED )) || break
+    if (( attempt < RETRIES )); then
+        warn "termination not confirmed (attempt $attempt of $RETRIES); again in ${RETRY_SLEEP} s"
+        sleep "$RETRY_SLEEP"
+    fi
+done
 if (( FAILED )); then
-    warn "termination NOT confirmed; keeping $SESSION_FILE and the key for another try (rerun aws-down.sh)"
+    warn "termination NOT confirmed after $RETRIES attempts; keeping $SESSION_FILE and the key (rerun aws-down.sh; the instances also power off, and terminate, by themselves after aws-up.sh's --max-lifetime-min)"
     exit 1
 fi
 
@@ -179,7 +231,7 @@ delete_security_group() {
         fi
         sleep 4
     done
-    warn "could not delete security group $sg in $region (may require manual removal): $out"
+    warn "could not delete security group $sg in $region (may require manual removal): $(aws_scrub <<<"$out")"
 }
 
 delete_security_group "$REGION_A" "$SG_A"

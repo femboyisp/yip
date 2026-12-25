@@ -28,6 +28,8 @@ OVL_A="" OVL_B=""
 # the peer host: aws-up.sh admits nothing else beyond SSH).
 ZITI_PW="$(head -c 18 /dev/urandom | base64 | tr -dc A-Za-z0-9)"
 NM_KEY="$(head -c 18 /dev/urandom | base64 | tr -dc A-Za-z0-9)"
+# Hidden in the job log (gh_mask, lib.sh), as is every token below.
+declare -F gh_mask >/dev/null && gh_mask "$ZITI_PW" "$NM_KEY"
 
 # run_unit <host-fn> <unit> <cmd...>: start a transient unit on that host.
 run_unit() {
@@ -136,8 +138,9 @@ down_yip() { stop_units yip; Aq "ip link del yb-yip 2>/dev/null"; Bq "ip link de
 # The yip variants CI benchmarks, each differing from the yip row in one
 # setting only: anti-DPI obfuscation, the QUIC transport, and the io_uring and
 # AF_XDP I/O drivers.
-up_yip-obf() { _up_yip yip-obf "mtu=$OVERLAY_MTU
-obf_psk=$(head -c 32 /dev/urandom | od -An -tx1 | tr -d ' \n')
+up_yip-obf() { local psk; psk="$(head -c 32 /dev/urandom | od -An -tx1 | tr -d ' \n')"; gh_mask "$psk"
+    _up_yip yip-obf "mtu=$OVERLAY_MTU
+obf_psk=$psk
 "; }
 up_yip-quic() { _up_yip yip-quic "mtu=$OVERLAY_MTU
 transport=quic
@@ -292,7 +295,7 @@ up_zerotier() {
     local h na nb tok net da db path
     for h in A B; do "$h" "systemctl start zerotier-one && for i in \$(seq 1 60); do zerotier-cli info 2>/dev/null | grep -q ONLINE && break; sleep 1; done"; done
     na="$(A "zerotier-cli info | awk '{print \$3}'")"; nb="$(B "zerotier-cli info | awk '{print \$3}'")"
-    tok="$(A "cat /var/lib/zerotier-one/authtoken.secret")"
+    tok="$(A "cat /var/lib/zerotier-one/authtoken.secret")"; gh_mask "$tok"
     net="${na}ffffff"
     A "curl -fsS -H 'X-ZT1-Auth: $tok' -X POST -d '{\"name\":\"yipbench\",\"private\":true,\"v4AssignMode\":{\"zt\":true},\"routes\":[{\"target\":\"10.77.6.0/24\"}],\"ipAssignmentPools\":[{\"ipRangeStart\":\"10.77.6.1\",\"ipRangeEnd\":\"10.77.6.254\"}]}' \
        http://127.0.0.1:9993/controller/network/$net >/dev/null"
@@ -353,7 +356,7 @@ EOF
     A "for i in \$(seq 1 30); do [ -S /var/run/headscale.sock ] && break; sleep 0.5; done; \
        headscale -c $ETC/headscale/config.yaml users create bench >/dev/null 2>&1; true"
     key="$(A "headscale -c $ETC/headscale/config.yaml preauthkeys create --user bench --reusable --expiration 2h 2>/dev/null \
-              || headscale -c $ETC/headscale/config.yaml preauthkeys create --user 1 --reusable --expiration 2h" | tail -1)"
+              || headscale -c $ETC/headscale/config.yaml preauthkeys create --user 1 --reusable --expiration 2h" | tail -1)"; gh_mask "$key"
     for h in A B; do
         run_unit "$h" "yb-tailscale-${h,,}" tailscaled --state=/var/lib/yb-tailscale.state --socket=/run/yb-tailscale.sock --tun=yb-ts
         "$h" "sleep 2; timeout 90 tailscale --socket=/run/yb-tailscale.sock up --login-server=http://yb-coord:8080 --auth-key=$key \
@@ -533,7 +536,7 @@ EOF
     A "curl -fsS -X POST http://127.0.0.1:8081/api/networks -H 'Authorization: Bearer $NM_KEY' -H 'Content-Type: application/json' \
        -d '{\"netid\":\"yipbench\",\"addressrange\":\"10.77.11.0/24\"}' >/dev/null"
     tok="$(A "curl -fsS -X POST http://127.0.0.1:8081/api/v1/enrollment-keys -H 'Authorization: Bearer $NM_KEY' -H 'Content-Type: application/json' \
-       -d '{\"type\":2,\"uses_remaining\":2,\"networks\":[\"yipbench\"],\"unlimited\":false,\"tags\":[\"yb-bench-key\"]}' | python3 -c 'import sys,json; print(json.load(sys.stdin)[\"token\"])'")"
+       -d '{\"type\":2,\"uses_remaining\":2,\"networks\":[\"yipbench\"],\"unlimited\":false,\"tags\":[\"yb-bench-key\"]}' | python3 -c 'import sys,json; print(json.load(sys.stdin)[\"token\"])'")"; gh_mask "$tok"
     # (creating the network already made a key tagged "yipbench"; tags are unique)
     # A host left joined to an earlier run's server refuses the new tenant: wipe it.
     for h in A B; do "$h" "systemctl stop netclient 2>/dev/null; rm -rf /etc/netclient; mkdir -p $d && netclient join -t $tok > $d/join.log 2>&1; true"

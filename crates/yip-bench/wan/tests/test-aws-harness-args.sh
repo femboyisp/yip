@@ -191,6 +191,7 @@ case "$*" in
         echo '{"Return": true}'
         ;;
     *"ec2 run-instances"*)
+        if [[ -n "${MOCK_RUN_FAIL:-}" ]]; then echo "$MOCK_RUN_FAIL" >&2; exit 254; fi
         prev=""
         for a in "$@"; do
             [[ "$prev" == --user-data ]] && cp "${a#file://}" "${MOCK_LOG_FILE}.user-data"
@@ -200,6 +201,10 @@ case "$*" in
         ;;
     *"ec2 wait instance-running"*)
         exit 0
+        ;;
+    *"ec2 describe-instances"*"tag:Name"*)
+        if [[ -n "${MOCK_TAG_FAIL:-}" ]]; then echo "An error occurred (UnauthorizedOperation): User: arn:aws:iam::123456789012:user/alice is not authorized" >&2; exit 254; fi
+        echo "${MOCK_TAGGED:-}"
         ;;
     *"ec2 describe-instances"*"State.Name"*)
         echo "${MOCK_STATE:-terminated}"
@@ -227,6 +232,9 @@ case "$*" in
 esac
 EOF
 chmod +x "$MOCK_BIN_DIR/aws"
+# No test reaches the internet: the runner's address comes from a mock curl.
+printf '#!/bin/sh\necho 198.51.100.77\n' > "$MOCK_BIN_DIR/curl"; chmod +x "$MOCK_BIN_DIR/curl"
+export AWS_DOWN_RETRY_SLEEP=0
 
 MOCK_SESSION="$TMP_DIR/mock_live_session.json"
 MOCK_ENV="$TMP_DIR/mock_live_wan.env"
@@ -298,6 +306,59 @@ assert_success "--max-lifetime-min reaches the user data" \
                      --env-file "$TMP_DIR/tlife.env" --key-file "$TMP_DIR/tlife.key"
 assert_success "... as a 90 min power-off" grep -q 'on-active=90min' "$TMP_DIR/tlife.log.user-data"
 assert_failure "--max-lifetime-min rejects a non-number" "$UP_SCRIPT" --dry-run --max-lifetime-min soon
+
+# ── 8c. No addresses or account details in the job log (#530 review 5) ─────
+test_start "aws-up.sh/aws-down.sh: masked addresses, scrubbed AWS errors"
+rm -f "$TMP_DIR"/gh.*
+out=$(env PATH="$MOCK_BIN_DIR:$PATH" MOCK_LOG_FILE="$TMP_DIR/gh.log" GITHUB_ACTIONS=true \
+    "$UP_SCRIPT" --skip-ssh-wait --session-file "$TMP_DIR/gh.json" --env-file "$TMP_DIR/gh.env" --key-file "$TMP_DIR/gh.key" 2>&1)
+assert_contains "The runner's address is masked" "^::add-mask::198.51.100.77$" "$out"
+assert_contains "The hosts' addresses are masked" "^::add-mask::203.0.113.88$" "$out"
+unmasked=$(grep -E '([0-9]{1,3}\.){3}[0-9]{1,3}' <<<"$out" | grep -v '^::add-mask::' || true)
+assert_success "No address is printed outside a mask command (got: ${unmasked:0:120})" test -z "$unmasked"
+first_mask=$(grep -n '^::add-mask::198.51.100.77$' <<<"$out" | head -1 | cut -d: -f1)
+first_auth=$(grep -n 'authorizing SSH' <<<"$out" | head -1 | cut -d: -f1)
+assert_success "The runner's mask comes before the address is used" test "${first_mask:-999}" -lt "${first_auth:-0}"
+out=$(env PATH="$MOCK_BIN_DIR:$PATH" MOCK_LOG_FILE="$TMP_DIR/gh2.log" \
+    MOCK_RUN_FAIL="An error occurred (UnauthorizedOperation) when calling the RunInstances operation: User: arn:aws:iam::123456789012:user/alice is not authorized to perform: ec2:RunInstances" \
+    "$UP_SCRIPT" --skip-ssh-wait --session-file "$TMP_DIR/gh2.json" --env-file "$TMP_DIR/gh2.env" --key-file "$TMP_DIR/gh2.key" 2>&1 || true)
+assert_contains "aws-up.sh still says why AWS refused" "UnauthorizedOperation" "$out"
+assert_failure "aws-up.sh prints no account id" grep -q 123456789012 <<<"$out"
+assert_failure "aws-up.sh prints no IAM user name" grep -q alice <<<"$out"
+fresh_session gh3
+out=$(env PATH="$MOCK_BIN_DIR:$PATH" MOCK_LOG_FILE="$TMP_DIR/gh3.log" MOCK_STATE=running AWS_DOWN_RETRIES=1 \
+    MOCK_TERMINATE_FAIL="An error occurred (UnauthorizedOperation): User: arn:aws:iam::123456789012:user/alice is not authorized" \
+    "$DOWN_SCRIPT" --session "$TMP_DIR/gh3.json" 2>&1 || true)
+assert_contains "aws-down.sh still says why AWS refused" "UnauthorizedOperation" "$out"
+assert_failure "aws-down.sh prints no account id" grep -q 123456789012 <<<"$out"
+assert_failure "aws-down.sh prints no IAM user name" grep -q alice <<<"$out"
+
+# ── 8d. aws-down.sh: bad sessions fail, tagged instances are found (review 7) ──
+test_start "aws-down.sh fails on a bad session and finds instances by the run's tag"
+mksession() { # <file> <inst a> <inst b> [tag]
+    cat > "$1" <<JSON
+{"run_id": "t", "tag": "${4-yip-wan-bench-t}", "key_name": "k", "key_file": "$TMP_DIR/none.key",
+ "region_a": {"region": "us-east-1", "instance_id": "$2", "security_group_id": ""},
+ "region_b": {"region": "us-west-2", "instance_id": "$3", "security_group_id": ""}}
+JSON
+}
+mksession "$TMP_DIR/s1.json" "" ""
+assert_success "No instance recorded, the tag finds one: it is terminated" \
+    env PATH="$MOCK_BIN_DIR:$PATH" MOCK_LOG_FILE="$TMP_DIR/s1.log" MOCK_TAGGED="i-0launchedbutlost" "$DOWN_SCRIPT" --session "$TMP_DIR/s1.json"
+assert_success "... terminate-instances was called for it" grep -q "terminate-instances.*i-0launchedbutlost" "$TMP_DIR/s1.log"
+mksession "$TMP_DIR/s2.json" "" ""
+assert_failure "No instance recorded and the tag lookup fails: not confirmed" \
+    env PATH="$MOCK_BIN_DIR:$PATH" MOCK_LOG_FILE="$TMP_DIR/s2.log" MOCK_TAG_FAIL=1 AWS_DOWN_RETRIES=2 "$DOWN_SCRIPT" --session "$TMP_DIR/s2.json"
+assert_success "... the session file is kept" test -f "$TMP_DIR/s2.json"
+assert_success "... and the script retried by itself" test "$(grep -c 'tag:Name' "$TMP_DIR/s2.log")" -ge 4
+printf '{"run_id": "t", "region_a": ' > "$TMP_DIR/s3.json"
+assert_failure "An unreadable session file fails" env PATH="$MOCK_BIN_DIR:$PATH" MOCK_LOG_FILE="$TMP_DIR/s3.log" "$DOWN_SCRIPT" --session "$TMP_DIR/s3.json"
+assert_success "... and is kept" test -f "$TMP_DIR/s3.json"
+mksession "$TMP_DIR/s4.json" "i-0a" "i-0b" ""
+assert_failure "A session without the run's tag fails" env PATH="$MOCK_BIN_DIR:$PATH" MOCK_LOG_FILE="$TMP_DIR/s4.log" "$DOWN_SCRIPT" --session "$TMP_DIR/s4.json"
+assert_success "... and is kept" test -f "$TMP_DIR/s4.json"
+assert_success "Every launch is tagged with the run's tag" \
+    test "$(grep -c "run-instances.*ResourceType=instance,Tags=\[{Key=Name,Value=yip-wan-bench-" "$MOCK_LOG")" = 2
 
 # ── 9. Intermediate provisioning failure triggers automatic teardown ────────
 test_start "Intermediate provisioning failure triggers automatic teardown"

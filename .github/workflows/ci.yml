@@ -132,7 +132,9 @@ jobs:
         run: |
           sudo rm -f /etc/apt/sources.list.d/microsoft-prod.* && sudo apt-get update
           sudo apt-get install -y --no-install-recommends iproute2 ethtool iperf3 python3 kmod
-          sudo modprobe -a sch_netem ifb veth || true
+          # ifb ships in linux-modules-extra on some runner kernels; the job fails if a module won't load.
+          sudo apt-get install -y --no-install-recommends "linux-modules-extra-$(uname -r)" || true
+          sudo modprobe -a sch_netem ifb veth
       - name: test-aws-harness-args.sh (aws-up/aws-down against a mocked AWS CLI)
         run: bash crates/yip-bench/wan/tests/test-aws-harness-args.sh
       - name: test-wan-harness.sh (address scrubbing, git-ignored logs, OpenVPN DCO, results tables)

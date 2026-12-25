@@ -31,6 +31,21 @@ WL_IFB="${WL_IFB:-yb-ifb}"
 # (at 25 Gbit/s, 1 ms of 1500-byte frames is about 2,100 packets).
 WL_NETEM_LIMIT="${WL_NETEM_LIMIT:-100000}"
 WL_TOL_PCT="${WL_TOL_PCT:-20}"
+# Drops outside netem (the receiving NIC and ENA allowance; the sender's
+# qdisc, NIC and ENA allowance) are counted and published for every step, and
+# void it only above this limit, fixed before any run: WL_DROP_SHARE_PCT % of
+# the loss netem was told to draw (10 %), never below WL_DROP_FLOOR_PCT % of
+# the packets (0.01 %, for the 0 % step). Why: extra drops up to a tenth of
+# the stated loss move the loss a tunnel sees by at most a tenth of the stated
+# rate, half of the 20 % that netem's own rate may miss by (WL_TOL_PCT); and
+# such drops depend on the contender (how it bursts, how many packets it
+# sends), so a single one must not void a step for one tunnel and not another.
+WL_DROP_SHARE_PCT="${WL_DROP_SHARE_PCT:-10}"
+WL_DROP_FLOOR_PCT="${WL_DROP_FLOOR_PCT:-0.01}"
+# A probe at a stated 0 % (the path's own loss, and the 0 % calibration) may
+# lose up to this share of its packets: 0 of 20,000 is luck on a path that
+# loses 1 in 20,000.
+WL_PATH_LIMIT_PCT="${WL_PATH_LIMIT_PCT:-0.05}"
 # Where a host keeps its NIC's receive features as they were before wl_setup
 # (one file per device), so a later run or teardown.sh can restore them after
 # an abort: "<feature>=<on|off> ...".
@@ -104,6 +119,24 @@ wl_setup() {
           tc filter add dev $dev parent ffff: protocol ip prio 1 u32 match ip src $src/32 \
              action mirred egress redirect dev $WL_IFB && \
           tc qdisc add dev $WL_IFB root handle 1: netem limit $WL_NETEM_LIMIT loss 0%"
+}
+
+# wl_preflight <host fn>: 0 if the host can do all of this (ifb, netem on it,
+# an ingress qdisc, ethtool), else 1 with the reason. Run before anything is
+# measured (provision.sh, run-wan-bench.sh): without it every loss step would
+# be void, after hours of paid servers.
+wl_preflight() {
+    local out
+    out="$("${1}q" "command -v ethtool >/dev/null || { echo 'no ethtool'; exit 1; }
+        modprobe ifb numifbs=0 2>/dev/null; modprobe sch_netem 2>/dev/null
+        ip link del yb-wlchk 2>/dev/null
+        ip link add yb-wlchk type ifb 2>/dev/null || { echo 'no ifb'; exit 1; }
+        r=ok; tc qdisc add dev yb-wlchk root netem limit 1000 loss 1% 2>/dev/null || r='no netem'
+        [ \"\$r\" = ok ] && { tc qdisc add dev yb-wlchk handle ffff: ingress 2>/dev/null || r='no ingress qdisc'; }
+        ip link del yb-wlchk 2>/dev/null; echo \"\$r\"")"
+    if [ "$out" = ok ]; then return 0; fi
+    echo "wl_preflight: host $1 can't run the loss sweep: ${out:-unreachable}" >&2
+    return 1
 }
 
 # wl_shape <rx host fn> <netem loss spec>: the loss netem draws ("0%" for none).
@@ -211,6 +244,12 @@ wl_min_packets() {
     awk -v s="$1" -v f="${2:-1}" 'BEGIN { p = s / 100; if (p <= 0) { print 1; exit }
         printf "%d\n", int(16 * f * f * (1 - p) / p) + 1 }'
 }
+# wl_drop_limit <stated %> <packets>: the most drops outside netem a step may
+# have (see WL_DROP_SHARE_PCT).
+wl_drop_limit() {
+    awk -v s="$1" -v n="$2" -v sh="$WL_DROP_SHARE_PCT" -v fl="$WL_DROP_FLOOR_PCT" 'BEGIN {
+        p = s * sh / 100; if (p < fl) p = fl; l = n * p / 100; i = int(l); if (i < l) i++; print i }'
+}
 wl_check_rate() { # <stated %> <measured %> <packets> <factor>
     local min; min="$(wl_min_packets "$1" "$4")"
     awk -v s="$1" -v m="$2" -v n="$3" -v f="$4" -v rel="$WL_TOL_PCT" -v min="$min" 'BEGIN {
@@ -228,6 +267,7 @@ wl_check_rate() { # <stated %> <measured %> <packets> <factor>
 #   WL_SKB              mean bytes per packet leaving netem
 #   WL_DROPS            receiver NIC drops plus ENA allowance drops (outside netem)
 #   WL_TXDROPS          the sender's qdisc, NIC and ENA allowance drops
+#   WL_DROP_LIMIT       the most of either that does not void (wl_drop_limit)
 #   WL_OFFLOADS         the receive features at the end
 #   WL_CHECKED          the checks that were made, comma-separated
 #   WL_WHY              what failed, space-separated, "-" if nothing
@@ -242,7 +282,7 @@ wl_check() {
     read -r -a b <<<"${1%%|*}"; read -r -a a <<<"${2%%|*}"
     local stated="$3" spec="$4" i bad="" mtu="${WL_MTU:-1500}" checked="loss,min-packets,batches,not-seen-by-netem,rx-drops,offloads"
     WL_OFFLOADS="${2#*|}"; WL_OFFLOADS="${WL_OFFLOADS//|/ }"
-    WL_LOSS=NA WL_PACKETS=0 WL_IN=NA WL_SKB=NA WL_DROPS=NA WL_TXDROPS=NA
+    WL_LOSS=NA WL_PACKETS=0 WL_IN=NA WL_SKB=NA WL_DROPS=NA WL_TXDROPS=NA WL_DROP_LIMIT=NA
     for i in 0 1 2 3 4 5 6 7 8 9; do [[ "${a[$i]:-}" =~ ^[0-9]+$ && "${b[$i]:-}" =~ ^[0-9]+$ ]] || { bad+=" counters"; break; }; done
     if [ -z "$bad" ]; then
         local sent=$((a[0] - b[0])) drop=$((a[1] - b[1])) ifb=$((a[5] - b[5])) backlog=$((a[2] - b[2]))
@@ -255,7 +295,8 @@ wl_check() {
         elif [ "${a[10]:-}" != NA-not-ena ] || [ "${b[10]:-}" != NA-not-ena ]; then
             bad+=" counters"
         fi
-        [ "$WL_DROPS" = 0 ] || bad+=" drops-outside-netem"
+        WL_DROP_LIMIT="$(wl_drop_limit "$stated" "$WL_PACKETS")"
+        [ "$WL_DROPS" -le "$WL_DROP_LIMIT" ] || bad+=" drops-outside-netem"
         if [ "$WL_SKB" = NA ] || [ "$WL_SKB" -gt $((mtu + 14)) ] || [ "$sent" -gt $((ifb + ifb / 1000 + 64)) ]; then
             bad+=" batches"
         fi
@@ -272,7 +313,7 @@ wl_check() {
             elif [ "${ta[2]:-}" != NA-not-ena ] || [ "${tb[2]:-}" != NA-not-ena ]; then
                 bad+=" counters"
             fi
-            [ "$WL_TXDROPS" = 0 ] || bad+=" sender-drops"
+            [ "$WL_TXDROPS" -le "$(wl_drop_limit "$stated" "$WL_PACKETS")" ] || bad+=" sender-drops"
         else
             bad+=" counters"
         fi
@@ -361,7 +402,7 @@ for i in range(n):
 
 # wl_probe_check <probe line> <stated %> <spec> <burst len or "-">: "ok" or
 # "INVALID:<what>" for a calibration probe: the loss it saw against the stated
-# rate (wl_check_rate; a stated 0% must lose nothing), and for a burst spec
+# rate (wl_check_rate; at a stated 0 %, at most WL_PATH_LIMIT_PCT), and for a burst spec
 # the mean burst length within four standard deviations of the stated one
 # (a run length is geometric: sd = sqrt(1 - r) / r with r = 1 / length, over
 # the number of bursts seen).
@@ -373,7 +414,11 @@ wl_probe_check() {
     mb="$(grep -oE 'mean_burst=[0-9.]+' <<<"$p" | cut -d= -f2)"
     if [ -z "$lost" ] || [ -z "$n" ]; then echo "INVALID:no-probe-result"; return; fi
     n="$(awk -v r="$n" -v l="$lost" 'BEGIN { printf "%d", (l < 100) ? r / (1 - l / 100) : 0 }')"
-    [ "$(wl_check_rate "$stated" "$lost" "$n" "$(wl_sd_factor "$spec")")" = ok ] || why+="loss,"
+    if awk -v s="$stated" 'BEGIN { exit !(s + 0 == 0) }'; then
+        awk -v l="$lost" -v m="$WL_PATH_LIMIT_PCT" 'BEGIN { exit !(l <= m) }' || why+="loss,"
+    else
+        [ "$(wl_check_rate "$stated" "$lost" "$n" "$(wl_sd_factor "$spec")")" = ok ] || why+="loss,"
+    fi
     if [ "$blen" != - ]; then
         awk -v m="${mb:-NA}" -v b="${bursts:-0}" -v len="$blen" 'BEGIN {
             if (m == "NA" || b + 0 < 1) exit 1

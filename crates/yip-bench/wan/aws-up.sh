@@ -10,6 +10,22 @@ REPO_ROOT="$(cd "$SCRIPT_DIR/../../.." && pwd)"
 # ── logging ─────────────────────────────────────────────────────────────────
 log()  { printf '\033[1;36m[%s]\033[0m %s\n' "$(date +%H:%M:%S)" "$*" >&2; }
 warn() { printf '\033[1;33m[%s] WARN:\033[0m %s\n' "$(date +%H:%M:%S)" "$*" >&2; }
+# gh_mask <value>...: in a GitHub Actions job, hide each value in the log
+# from here on (the runner's and the hosts' addresses). Printed before the
+# value is first used anywhere.
+gh_mask() {
+    [[ "${GITHUB_ACTIONS:-}" == true ]] || return 0
+    local v; for v in "$@"; do [[ -n "$v" && "$v" != None ]] && printf '::add-mask::%s\n' "$v"; done; return 0
+}
+# aws_scrub / aws: every AWS CLI error reaches the log with the account id,
+# ARNs and IAM user or role names taken out.
+aws_scrub() {
+    sed -u -E -e 's#arn:aws[a-z-]*:[a-z0-9-]*:[a-z0-9-]*:[0-9]{12}:[^ ,"]*#<arn>#g' \
+              -e 's/\b[0-9]{12}\b/<account>/g' \
+              -e 's/(user|User|role|Role)[ :]+[A-Za-z0-9+=,.@_\/-]+/\1 <name>/g'
+}
+aws() { command aws "$@" 2> >(aws_scrub >&2); }
+
 die()  {
     printf '\033[1;31m[%s] FATAL:\033[0m %s\n' "$(date +%H:%M:%S)" "$*" >&2
     # Only tear down what this run created: SESSION_FILE may name another,
@@ -143,11 +159,12 @@ done
 
 # ── validation ──────────────────────────────────────────────────────────────
 if [[ "$DRY_RUN" != "1" ]]; then
-    command -v aws >/dev/null 2>&1 || die "AWS CLI (aws) is required but not installed in PATH."
+    type -P aws >/dev/null 2>&1 || die "AWS CLI (aws) is required but not installed in PATH."
 fi
 command -v ssh-keygen >/dev/null 2>&1 || die "ssh-keygen is required but not installed in PATH."
 
-RUN_ID="$(date +%s)"
+# Seconds alone could collide between two jobs started together.
+RUN_ID="$(date +%s)-$(od -An -N3 -tx1 /dev/urandom | tr -d ' \n')"
 TAG="yip-wan-bench-${RUN_ID}"
 KEY_NAME="yip-wan-key-${RUN_ID}"
 SG_NAME="yip-wan-sg-${RUN_ID}"
@@ -239,7 +256,8 @@ else
     RUNNER_IP="$(get_runner_ip || true)"
     if [[ -n "$RUNNER_IP" ]]; then
         RUNNER_CIDR="$RUNNER_IP/32"
-        log "runner public IP detected: $RUNNER_IP"
+        gh_mask "$RUNNER_IP"
+        log "runner public IP detected (not printed)"
     else
         warn "could not detect runner public IP, falling back to 0.0.0.0/0 for SSH ingress"
         RUNNER_IP="0.0.0.0"
@@ -317,7 +335,7 @@ else
         --query 'GroupId' --output text)
     write_session
 
-    log "authorizing SSH in $REGION_A from $RUNNER_CIDR..."
+    log "authorizing SSH in $REGION_A from the runner's address..."
     aws ec2 authorize-security-group-ingress \
         --region "$REGION_A" \
         --group-id "$SG_A" \
@@ -337,7 +355,7 @@ else
         --query 'GroupId' --output text)
     write_session
 
-    log "authorizing SSH in $REGION_B from $RUNNER_CIDR..."
+    log "authorizing SSH in $REGION_B from the runner's address..."
     aws ec2 authorize-security-group-ingress \
         --region "$REGION_B" \
         --group-id "$SG_B" \
@@ -388,11 +406,11 @@ EOF
         local out i
         for i in 1 2 3 4 5 6; do
             if out=$(aws ec2 run-instances "$@" 2>&1); then printf '%s\n' "$out"; return 0; fi
-            grep -q "InvalidGroup.NotFound" <<<"$out" || { printf '%s\n' "$out" >&2; return 1; }
+            grep -q "InvalidGroup.NotFound" <<<"$out" || { aws_scrub <<<"$out" >&2; return 1; }
             warn "security group not visible yet; retrying in $((i * 5)) s"
             sleep $((i * 5))
         done
-        printf '%s\n' "$out" >&2; return 1
+        aws_scrub <<<"$out" >&2; return 1
     }
     log "launching instance in $REGION_A ($INSTANCE_TYPE, $AMI_A)..."
     INST_A=$(launch \
@@ -445,11 +463,13 @@ EOF
         --query 'Reservations[0].Instances[0].PublicIpAddress' --output text)
     IP_B=$(aws ec2 describe-instances --region "$REGION_B" --instance-ids "$INST_B" \
         --query 'Reservations[0].Instances[0].PublicIpAddress' --output text)
+    gh_mask "$IP_A" "$IP_B"
 
     PRIV_A=$(aws ec2 describe-instances --region "$REGION_A" --instance-ids "$INST_A" \
         --query 'Reservations[0].Instances[0].PrivateIpAddress' --output text)
     PRIV_B=$(aws ec2 describe-instances --region "$REGION_B" --instance-ids "$INST_B" \
         --query 'Reservations[0].Instances[0].PrivateIpAddress' --output text)
+    gh_mask "$PRIV_A" "$PRIV_B"
     [[ -n "$IP_A" && "$IP_A" != "None" ]] || die "failed to obtain public IP for instance $INST_A"
     [[ -n "$IP_B" && "$IP_B" != "None" ]] || die "failed to obtain public IP for instance $INST_B"
     write_session
@@ -497,7 +517,7 @@ log "emitted benchmark environment -> $ENV_FILE"
 
 # ── SSH availability check ──────────────────────────────────────────────────
 if [[ "$SKIP_SSH_WAIT" != "1" && "$DRY_RUN" != "1" ]]; then
-    log "waiting for SSH accessibility on $HOST_A ($IP_A) and $HOST_B ($IP_B)..."
+    log "waiting for SSH accessibility on both hosts..."
     wait_for_ssh() {
         local host="$1"
         local deadline=$((SECONDS + 180))
@@ -519,14 +539,14 @@ if [[ "$SKIP_SSH_WAIT" != "1" && "$DRY_RUN" != "1" ]]; then
         return 1
     }
 
-    wait_for_ssh "$IP_A" || die "timed out waiting for SSH on Host A ($IP_A)"
-    wait_for_ssh "$IP_B" || die "timed out waiting for SSH on Host B ($IP_B)"
+    wait_for_ssh "$IP_A" || die "timed out waiting for SSH on Host A ($INST_A)"
+    wait_for_ssh "$IP_B" || die "timed out waiting for SSH on Host B ($INST_B)"
     log "SSH is ready on both hosts!"
 fi
 
 trap - ERR
 
 log "ephemeral AWS environment is UP and ready."
-log "  Host A: $IP_A ($REGION_A)"
-log "  Host B: $IP_B ($REGION_B)"
+log "  Host A: $INST_A ($REGION_A)"
+log "  Host B: $INST_B ($REGION_B)"
 log "To tear down when finished, run: $(dirname "$0")/aws-down.sh"

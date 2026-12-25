@@ -8,6 +8,8 @@
 SUITE_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # shellcheck source=lib.sh
 . "$SUITE_DIR/lib.sh"
+# shellcheck source=loss-lib.sh
+. "$SUITE_DIR/loss-lib.sh"
 
 FACTS_FILE="$SUITE_DIR/results/.facts"
 mkdir -p "$SUITE_DIR/results"; : > "$FACTS_FILE"
@@ -22,7 +24,9 @@ apt-get update -qq
 apt-get install -y -qq --no-install-recommends \
     iperf3 iputils-ping iproute2 wireguard-tools openvpn n2n mgen sqlite3 mosquitto \
     curl ca-certificates git make build-essential pkg-config cmake clang libclang-dev \
-    python3 jq docker.io sysstat gpg socat nftables >/dev/null
+    python3 jq docker.io sysstat gpg socat nftables ethtool >/dev/null
+# ifb (the loss sweep's netem device) ships in linux-modules-extra on some kernels.
+apt-get install -y -qq --no-install-recommends "linux-modules-extra-$(uname -r)" >/dev/null 2>&1 || true
 systemctl disable --now mosquitto >/dev/null 2>&1 || true
 if ! /usr/local/go/bin/go version 2>/dev/null | grep -q "go$1"; then
     rm -rf /usr/local/go
@@ -126,6 +130,9 @@ main() {
     ship_source A & ship_source B & wait
     log "installing base packages and Go on both hosts"
     install_base A & install_base B & wait
+    # The loss sweep needs ifb, netem and an ingress qdisc: stop now rather
+    # than pay for hours of void steps.
+    for h in A B; do wl_preflight "$h" || die "host $h can't run the loss sweep (see above)"; done
     log "building yipd on A while both hosts install contenders (several minutes)"
     build_yipd &
     local pb=$!

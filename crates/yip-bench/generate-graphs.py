@@ -410,8 +410,13 @@ def placeholder_chart(title: str, message: str, how: str) -> str:
 
 
 def line_chart(title, subtitle, series, styles, order, xs, x_label, y_label,
-               footer, log=False, x_fmt=lambda x: f"{x}%", y_unit=""):
-    """series: {name: {x: y}}. Only names present in series are drawn."""
+               footer, log=False, x_fmt=lambda x: f"{x}%", y_unit="", gaps=None):
+    """series: {name: {x: y}}. Only names present in series are drawn.
+    gaps: {name: {x: "void" | "failed"}}, steps that have no value on purpose.
+    A line never runs across an x without a value: it breaks there, and a
+    gap is marked with an "x" (and its word) on the x axis in the line's
+    colour."""
+    gaps = gaps or {}
     names = [n for n in order if n in series and series[n]]
     names += sorted(n for n in series if n not in order and series[n])
     legend_items = [styles.get(n, (n, COLOR_TEXT_MUTED, "", 1.6)) for n in reversed(names)]
@@ -461,8 +466,18 @@ def line_chart(title, subtitle, series, styles, order, xs, x_label, y_label,
     for name in names:
         label, color, dash, width = styles.get(name, (name, COLOR_TEXT_MUTED, "", 1.6))
         pts = [(x_pos[x], to_y(series[name][x])) for x in xs if x in series[name]]
-        if len(pts) >= 2:
-            canvas.polyline(pts, stroke=color, stroke_width=width, stroke_dasharray=dash)
+        run = []
+        for x in xs + [None]:
+            if x is not None and x in series[name]:
+                run.append((x_pos[x], to_y(series[name][x])))
+                continue
+            if len(run) >= 2:
+                canvas.polyline(run, stroke=color, stroke_width=width, stroke_dasharray=dash)
+            run = []
+        for x, why in sorted((x, w) for x, w in gaps.get(name, {}).items() if x in x_pos):
+            gy = plot_bottom - 6.0 - 11.0 * (names.index(name) % 4)
+            canvas.text(x_pos[x], gy, f"\u00d7 {why}", fill=color, font_size=9,
+                        font_family=FONT_MONO, text_anchor="middle")
         primary = name in ("yip", "yip-sharded") or (name not in TUNNEL_STYLE and name == "af_xdp")
         for px, py in pts:
             canvas.circle(px, py, 4.5 if primary else 3.0, fill=color,
@@ -558,52 +573,78 @@ def wan_loss_pick(run, base: str):
     return wan_loss_series(run, base), False
 
 
+def wan_loss_gaps(run, base: str, both: bool):
+    """{tunnel: {loss_pct: "void" | "failed"}} for the sweep wan_loss_pick
+    chose: steps voided by a check, and (for TCP figures) steps no TCP run
+    survived."""
+    prefix = ("s" if both else "") + base.split("_", 1)[0]
+    kinds = {"void": "void"}
+    if base.endswith(("goodput", "wire_cost")):
+        kinds["failed"] = "failed"
+    out = {}
+    if run is None:
+        return out
+    for r in run["rows"]:
+        k = r["profile"][len(prefix) + 1:] if r["profile"].startswith(prefix + "_") else None
+        if k not in kinds or not r["param"].startswith("injected="):
+            continue
+        try:
+            pct = int(r["param"][len("injected="):].removesuffix("pct"))
+        except ValueError:
+            continue
+        out.setdefault(r["tunnel"], {})[pct] = kinds[k]
+    return out
+
+
 def _loss_where(both: bool, what: str) -> str:
     if both:
         return what + ", netem loss on each receiver's ingress, both directions, receive offloads off"
     return what + ", netem loss on the outer A\u2192B path"
 
 
-def _loss_levels(series):
-    return sorted({x for s in series.values() for x in s})
+def _loss_levels(series, gaps=None):
+    return sorted({x for s in series.values() for x in s} | {x for g in (gaps or {}).values() for x in g})
 
 
 def generate_throughput_loss_chart(run) -> str:
     title = "WAN TCP Goodput vs Injected Packet Loss"
     series, both = wan_loss_pick(run, "loss_goodput")
+    gaps = wan_loss_gaps(run, "loss_goodput", both)
     if not series:
         return placeholder_chart(title, "No loss-sweep goodput rows in the latest WAN run.", WAN_HOW)
     return line_chart(
         title, _wan_subtitle(run, _loss_where(both, "iperf3 1 stream")),
-        series, TUNNEL_STYLE, TUNNEL_ORDER, _loss_levels(series),
+        series, TUNNEL_STYLE, TUNNEL_ORDER, _loss_levels(series, gaps),
         "Injected packet loss on the outer path", "TCP goodput (Mbit/s, log scale)",
-        provenance(run, WAN_SOURCE), log=True)
+        provenance(run, WAN_SOURCE), log=True, gaps=gaps)
 
 
 def generate_fec_recovery_chart(run) -> str:
     title = "Effective Loss Seen Inside the Tunnel"
     series, both = wan_loss_pick(run, "loss_effective")
+    gaps = wan_loss_gaps(run, "loss_effective", both)
     if not series:
         return placeholder_chart(title, "No effective-loss rows in the latest WAN run.", WAN_HOW)
     return line_chart(
         title, _wan_subtitle(run, "ping loss through the tunnel vs loss injected outside it"
                              + (" (both directions, receive offloads off)" if both else "")),
-        series, TUNNEL_STYLE, TUNNEL_ORDER, _loss_levels(series),
+        series, TUNNEL_STYLE, TUNNEL_ORDER, _loss_levels(series, gaps),
         "Injected packet loss on the outer path", "Packet loss inside the tunnel (%)",
-        provenance(run, WAN_SOURCE), y_unit="%")
+        provenance(run, WAN_SOURCE), y_unit="%", gaps=gaps)
 
 
 def generate_bench_latency_jitter(run) -> str:
     title = "p99 Round-Trip Time Under Packet Loss"
     series, both = wan_loss_pick(run, "loss_rtt_p99")
+    gaps = wan_loss_gaps(run, "loss_rtt_p99", both)
     if not series:
         return placeholder_chart(title, "The latest WAN run has no per-loss RTT percentiles.", WAN_HOW)
     return line_chart(
         title, _wan_subtitle(run, "ping p99 through the tunnel, lost probes excluded"
                              + (" (both directions, receive offloads off)" if both else "")),
-        series, TUNNEL_STYLE, TUNNEL_ORDER, _loss_levels(series),
+        series, TUNNEL_STYLE, TUNNEL_ORDER, _loss_levels(series, gaps),
         "Injected packet loss on the outer path", "p99 RTT (ms)",
-        provenance(run, WAN_SOURCE), y_unit=" ms")
+        provenance(run, WAN_SOURCE), y_unit=" ms", gaps=gaps)
 
 
 def generate_multicore_scaling_chart(scale) -> str:

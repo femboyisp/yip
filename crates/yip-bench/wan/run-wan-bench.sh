@@ -13,7 +13,7 @@
 #      REPEATS fresh connections, with the min and max recorded beside it. One
 #      connection that loses packets early can stay slow for the whole run, so
 #      a single run can land anywhere in a wide range.
-#      LOSS_DIRS ("ab both"): which loss sweeps run. "ab" drops packets from A
+#      LOSS_DIRS ("both"): which loss sweeps run. "ab" drops packets from A
 #      to B only (the data; ACKs and feedback get through), as the runs before
 #      #598's fix did, so it is the one to compare with them (marked as
 #      measured differently: those put netem on A's egress, where GSO/TSO
@@ -65,7 +65,10 @@ BURST_LEN="${BURST_LEN:-4}"
 IPERF_PORT=5201
 read -r -a RUN_TUNNELS <<<"${ONLY:-${TUNNELS[*]}}"
 
-LOSS_DIRS="${LOSS_DIRS:-ab both}"
+# The main run sweeps both directions only (the headline; about 3.5 h for the
+# matrix on one host pair). "ab both" adds the A->B-only sweep, comparable in
+# direction with runs before #598.
+LOSS_DIRS="${LOSS_DIRS:-both}"
 PROBE_N="${PROBE_N:-20000}" PROBE_PPS="${PROBE_PPS:-4000}" FILL_S="${FILL_S:-20}"
 for m in $LOSS_DIRS; do [[ "$m" == ab || "$m" == both ]] || die "LOSS_DIRS: unknown mode $m (ab, both)"; done
 
@@ -263,28 +266,47 @@ cpu_profile() { # <tunnel> <dst>
     log "  $1 CPU (TCP x4): sender ${a_all:-NA}% avg / ${a_peak:-NA}% busiest core; receiver ${b_all:-NA}% / ${b_peak:-NA}%"
 }
 
-# One loss step: in-tunnel loss and RTT (ping), TCP goodput, wire cost, with
-# probe traffic outside the tunnel alongside (wl_fill_start). The counters of
-# each direction, receiver and sender, are read once before and once after; a
-# step that fails a check in any direction is voided (no numbers written;
-# netem-raw.tsv has the counters, the checks made and the reason).
+# One loss step: in-tunnel loss and RTT (ping), TCP goodput, wire cost. The
+# counters of each direction, receiver and sender, are read once before and
+# once after; a step that fails a check in any direction is voided (no numbers
+# written; netem-raw.tsv has the counters, the checks made and the reason) and
+# run once more, the same for every contender. The drops outside netem are
+# published for every attempt (<prefix>_outside_drops).
+#
+# Probe traffic outside the tunnel (wl_fill_start) goes AFTER ping and the
+# TCP runs, before the "after" counters: netem draws enough packets to judge
+# its rate even for a slow tunnel, but shares none of its burst state with the
+# tunnel's traffic (it would soak up part of every burst), and the nftables
+# wire counter (read around each TCP run only) never counts it.
 loss_step() { # <tunnel> <dst> <profile prefix> <param> <stated %> <netem spec> <mode>
-    local eff p50 p99 runs good lo hi cost d h tx rxip dir valid=true why="" n
+    local try
+    for try in 1 2; do
+        loss_step_once "$@" "$try" && return 0
+        [[ "$LS_RETRY" == yes && "$try" == 1 ]] || break
+        warn "  $1 $3 $4: voided ($LS_WHY); once more"
+    done
+    csv_row "$1" "${3}_void" "$4" reason "$LS_WHY" "netem_$4"
+}
+# loss_step_once <loss_step args> <try>: 0 and the numbers written if valid;
+# else 1 with LS_WHY, and LS_RETRY=no when a retry can't change the outcome.
+loss_step_once() {
+    local eff p50 p99 runs good lo hi cost d h tx rxip dir valid=true why="" n drops=0 try="$8"
     local -A before after txb txa
-    loss_shape "$7" "$6" || { warn "$1 $3 $4: netem would not take '$6'"; csv_row "$1" "${3}_void" "$4" reason "netem-spec" "netem_$4"; return; }
+    LS_RETRY=yes
+    loss_shape "$7" "$6" || { warn "$1 $3 $4: netem would not take '$6'"; LS_WHY="netem-spec" LS_RETRY=no; return 1; }
     n="$(wl_fill_packets "$5" "$6")"
     for d in $(loss_dirs "$7"); do
         h="${d%%:*}"; read -r tx rxip <<<"$(dir_tx "$h")"
         before[$h]="$(wl_read "$h")"; txb[$h]="$(wl_read_tx "$tx" "$rxip")"
     done
-    for d in $(loss_dirs "$7"); do
-        h="${d%%:*}"; read -r tx rxip <<<"$(dir_tx "$h")"
-        wl_fill_start "$tx" "$h" "$rxip" "$n" "$FILL_S"
-    done
     if has_icmp "$1"; then
         read -r eff p50 p99 <<<"$(ping_stats "$PING_COUNT" "$PING_INTERVAL" "$2")"
     fi
     runs="$(tcp_runs "$1" "$2" 1)"
+    for d in $(loss_dirs "$7"); do
+        h="${d%%:*}"; read -r tx rxip <<<"$(dir_tx "$h")"
+        wl_fill_start "$tx" "$h" "$rxip" "$n" "$FILL_S"
+    done
     for d in $(loss_dirs "$7"); do
         h="${d%%:*}"; read -r tx rxip <<<"$(dir_tx "$h")"
         wl_fill_wait "$tx" "$((FILL_S + 30))" || warn "$1 $3 $4: probe traffic did not finish"
@@ -296,17 +318,21 @@ loss_step() { # <tunnel> <dst> <profile prefix> <param> <stated %> <netem spec> 
         wl_check "${before[$h]}" "${after[$h]}" "$5" "$6" "${txb[$h]}" "${txa[$h]}"
         if [[ -n "${CAL_BAD[$7|$6]:-}" ]]; then
             WL_VALID=false; if [[ "$WL_WHY" == - ]]; then WL_WHY=calibration; else WL_WHY+=" calibration"; fi
+            LS_RETRY=no
         fi
-        printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$1" "$7" "$4" "$dir" "$5" "$6" \
+        [[ "$WL_DROPS" =~ ^[0-9]+$ ]] && drops=$((drops + WL_DROPS))
+        [[ "$WL_TXDROPS" =~ ^[0-9]+$ ]] && drops=$((drops + WL_TXDROPS))
+        printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$1" "$7" "$4" "$dir" "$5" "$6" \
             "${before[$h]%%|*}" "${after[$h]%%|*}" "${txb[$h]}" "${txa[$h]}" "$WL_LOSS" "$WL_PACKETS" "$WL_IN" "$WL_SKB" \
-            "$WL_DROPS" "$WL_TXDROPS" "$WL_OFFLOADS" "$WL_CHECKED" "$WL_WHY" >>"$RAW_FILE"
-        log "  $1 $3 $4 $dir: netem ${WL_LOSS}% of $WL_PACKETS, $WL_SKB B/packet, $WL_DROPS dropped outside netem, $WL_TXDROPS by the sender -> ${WL_WHY}"
+            "$WL_DROPS" "$WL_TXDROPS" "$WL_DROP_LIMIT" "$WL_OFFLOADS" "$WL_CHECKED" "$WL_WHY" "$try" >>"$RAW_FILE"
+        log "  $1 $3 $4 $dir: netem ${WL_LOSS}% of $WL_PACKETS, $WL_SKB B/packet, $WL_DROPS dropped outside netem and $WL_TXDROPS by the sender (limit $WL_DROP_LIMIT) -> ${WL_WHY}"
         [[ "$WL_VALID" == true ]] || { valid=false; why+=" $dir:${WL_WHY// /,}"; }
     done
+    csv_row "$1" "${3}_outside_drops" "$4" "packets_try$try" "$drops" "netem_$4"
     if [[ "$valid" != true ]]; then
-        warn "  $1 $3 $4: VOIDED ($why ) - numbers withheld"
-        csv_row "$1" "${3}_void" "$4" reason "${why# }" "netem_$4"
-        return
+        LS_WHY="${why# }"
+        warn "  $1 $3 $4: VOIDED ($LS_WHY) - numbers withheld"
+        return 1
     fi
     csv_row "$1" "${3}_runs" "$4" "of_$REPEATS" "$(grep -c . <<<"$runs")" "netem_$4"
     if [[ -z "$runs" ]]; then
@@ -318,7 +344,7 @@ loss_step() { # <tunnel> <dst> <profile prefix> <param> <stated %> <netem spec> 
         csv_row "$1" "${3}_rtt_p50"   "$4" ms  "${p50:-NA}" "netem_$4"
         csv_row "$1" "${3}_rtt_p99"   "$4" ms  "${p99:-NA}" "netem_$4"
     fi
-    [[ -n "$runs" ]] || return
+    [[ -n "$runs" ]] || return 0
     read -r good lo hi <<<"$(median_of 1 <<<"$runs")"
     read -r cost _ _ <<<"$(median_of 2 <<<"$runs")"
     good="$(rnd "$good" 2 1e6)"; lo="$(rnd "$lo" 2 1e6)"; hi="$(rnd "$hi" 2 1e6)"
@@ -329,18 +355,23 @@ loss_step() { # <tunnel> <dst> <profile prefix> <param> <stated %> <netem spec> 
     log "  $1 $3 $4: in-tunnel loss ${eff:-NA}%, RTT p99 ${p99:-NA} ms, TCP median ${good} Mbit/s (${lo}-${hi}), ${cost} wire B per delivered B"
 }
 
-# path_probe <mode> <tunnel>: the path's own loss at 0% netem (set up), each
-# direction, one retry. 0 if it lost nothing, else 1 (and says so).
+# path_probe <mode> <tunnel> <loss prefix>: the path's own loss at 0% netem
+# (set up), each direction, one retry; at most WL_PATH_LIMIT_PCT may be lost.
+# The measured value is printed and published (<prefix>_path_loss). 0 if
+# within the limit, else 1.
 path_probe() {
-    local d h tx rxip p try ok
+    local d h tx rxip p try ok c
     for d in $(loss_dirs "$1"); do
         h="${d%%:*}"; read -r tx rxip <<<"$(dir_tx "$h")"
         ok=0
         for try in 1 2; do
             p="$(wl_probe "$tx" "$h" "$rxip" "$PROBE_N" "$PROBE_PPS")"
-            printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$2" "$1" "$(dir_name "$h")" "path-try$try" "0%" "$p" "$(wl_probe_check "$p" 0 "0%" -)" >>"$CAL_FILE"
-            if [[ "$(wl_probe_check "$p" 0 "0%" -)" == ok ]]; then ok=1; break; fi
-            warn "  $2 $1 $(dir_name "$h"): the path itself lost packets ($p)$([[ $try == 1 ]] && echo '; once more')"
+            c="$(wl_probe_check "$p" 0 "0%" -)"
+            printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$2" "$1" "$(dir_name "$h")" "path-try$try" "0%" "$p" "$c" >>"$CAL_FILE"
+            csv_row "$2" "${3}_path_loss" "dir=$(dir_name "$h");try=$try" pct "$(grep -oE 'lost_pct=[0-9.]+' <<<"$p" | cut -d= -f2)" "limit_${WL_PATH_LIMIT_PCT}pct"
+            log "  $2 $1 $(dir_name "$h"): path probe $p (limit ${WL_PATH_LIMIT_PCT}%) -> $c"
+            if [[ "$c" == ok ]]; then ok=1; break; fi
+            warn "  $2 $1 $(dir_name "$h"): the path itself lost more than ${WL_PATH_LIMIT_PCT}% ($p)$([[ $try == 1 ]] && echo '; once more')"
         done
         [[ "$ok" == 1 ]] || return 1
     done
@@ -362,7 +393,7 @@ loss_sweep() { # <tunnel> <dst>
             warn "$1: loss set-up failed ($mode); sweep not run"
             loss_void_all "$1" "$lp" "$bp" "setup-failed"; loss_teardown_or_stop; continue
         fi
-        if ! path_probe "$mode" "$1"; then
+        if ! path_probe "$mode" "$1" "$lp"; then
             warn "$1: the path loses packets on its own ($mode, after one retry); sweep not run"
             loss_void_all "$1" "$lp" "$bp" "path-loss"; loss_teardown_or_stop; continue
         fi
@@ -376,16 +407,15 @@ loss_sweep() { # <tunnel> <dst>
 
 # calibrate <mode>: before any tunnel, the probe through each step's netem in
 # each direction: measured loss and mean burst length per step, each checked
-# against the spec (wl_probe_check). A step whose calibration fails is voided
-# for every tunnel ("calibration").
+# against the spec (wl_probe_check), with one retry. A step whose calibration
+# still fails is voided for every tunnel ("calibration"). If the loss set-up
+# itself fails, the run stops here.
 declare -gA CAL_BAD
 calibrate() {
-    local mode="$1" d h tx rxip spec L p c stated blen
+    local mode="$1" d h tx rxip spec L p c stated blen try
     if ! loss_setup "$mode"; then
-        warn "calibration: loss set-up failed ($mode)"; loss_teardown_or_stop
-        for L in "${LOSS_STEPS[@]}"; do CAL_BAD["$mode|${L}%"]=1; done
-        for L in "${BURST_STEPS[@]}"; do CAL_BAD["$mode|$(burst_spec "$L")"]=1; done
-        return
+        loss_teardown || true
+        die "calibration: the loss set-up (ifb, ingress filter, offloads) failed ($mode); stopping before any tunnel is measured: every loss step would be void"
     fi
     for spec in $(printf '%s%% ' "${LOSS_STEPS[@]}") $(for L in "${BURST_STEPS[@]}"; do printf '%s ' "$(burst_spec "$L" | tr ' ' '_')"; done); do
         spec="${spec//_/ }"
@@ -397,10 +427,13 @@ calibrate() {
         loss_shape "$mode" "$spec"
         for d in $(loss_dirs "$mode"); do
             h="${d%%:*}"; read -r tx rxip <<<"$(dir_tx "$h")"
-            p="$(wl_probe "$tx" "$h" "$rxip" "$PROBE_N" "$PROBE_PPS")"
-            c="$(wl_probe_check "$p" "$stated" "$spec" "$blen")"
-            printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\n' calibration "$mode" "$(dir_name "$h")" "$spec" "$spec" "$p" "$c" >>"$CAL_FILE"
-            log "  calibration $mode $(dir_name "$h") '$spec': $p -> $c"
+            for try in 1 2; do
+                p="$(wl_probe "$tx" "$h" "$rxip" "$PROBE_N" "$PROBE_PPS")"
+                c="$(wl_probe_check "$p" "$stated" "$spec" "$blen")"
+                printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "calibration-try$try" "$mode" "$(dir_name "$h")" "$spec" "$spec" "$p" "$c" >>"$CAL_FILE"
+                log "  calibration $mode $(dir_name "$h") '$spec' (try $try): $p -> $c"
+                [[ "$c" == ok ]] && break
+            done
             if [[ "$c" != ok ]]; then
                 CAL_BAD["$mode|$spec"]=1; warn "calibration: '$spec' ($mode) is off its spec ($c); that step is voided for every tunnel"
             fi
@@ -420,7 +453,7 @@ FACTS_FILE="$RESULTS_DIR/facts.txt"
 [[ -f "$SUITE_DIR/results/.facts" ]] && cp "$SUITE_DIR/results/.facts" "$FACTS_FILE"
 fact run "dur_s=$DUR udp_dur_s=$UDP_DUR udp_rate=${UDP_RATE/#0/unlimited} udp_streams=$UDP_STREAMS ping_count=$PING_COUNT ping_interval_s=$PING_INTERVAL repeats=$REPEATS loss_steps=${LOSS_STEPS[*]// /,} burst_steps=${BURST_STEPS[*]// /,} burst_len=$BURST_LEN"
 RAW_FILE="$RESULTS_DIR/netem-raw.tsv"
-printf 'tunnel\tmode\tstep\tdirection\tstated_pct\tspec\tbefore\tafter\ttx_before\ttx_after\tloss_pct\tpackets\tin\tbytes_per_packet\tdrops_outside_netem\tsender_drops\toffloads\tchecked\tinvalid_why\n' >"$RAW_FILE"
+printf 'tunnel\tmode\tstep\tdirection\tstated_pct\tspec\tbefore\tafter\ttx_before\ttx_after\tloss_pct\tpackets\tin\tbytes_per_packet\tdrops_outside_netem\tsender_drops\tdrop_limit\toffloads\tchecked\tinvalid_why\ttry\n' >"$RAW_FILE"
 CAL_FILE="$RESULTS_DIR/netem-calibration.tsv"
 printf 'scope\tmode\tdirection\tstep\tspec\tprobe\tcheck\n' >"$CAL_FILE"
 # What was measured, with no addresses or keys.
@@ -432,6 +465,7 @@ fact loss "placement=receiver-ingress-ifb rx_offloads=off-for-every-loss-step di
 log "results -> $RESULTS_DIR (loss on the receiver's ingress, sweeps: $LOSS_DIRS)"
 
 trap cleanup EXIT
+for h in A B; do wl_preflight "$h" || die "host $h can't run the loss sweep (see above); stopping before anything is measured"; done
 set +e
 iperf_up
 wire_up || warn "nftables wire counter unavailable; wire_cost will be NA"
