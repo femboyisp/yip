@@ -25,6 +25,9 @@ pub struct Ready {
     pub udp: bool,
     /// The TUN/TAP device has at least one frame to read.
     pub tun: bool,
+    /// Some other fd registered with [`Epoll::add`] (an AF_XDP socket, #531)
+    /// is readable.
+    pub other: bool,
 }
 
 /// An `epoll` instance watching a UDP socket fd and a TUN/TAP fd for `EPOLLIN`.
@@ -36,6 +39,9 @@ pub struct Epoll {
     epoll_fd: RawFd,
     udp_fd: RawFd,
     tun_fd: RawFd,
+    /// Fds registered with [`Epoll::add`], so [`Epoll::wait`] can take an
+    /// event for each of them in one call.
+    registered: std::sync::atomic::AtomicUsize,
 }
 
 /// Set a file descriptor to non-blocking mode via `fcntl(O_NONBLOCK)`.
@@ -99,6 +105,7 @@ impl Epoll {
             epoll_fd,
             udp_fd: -1,
             tun_fd: -1,
+            registered: std::sync::atomic::AtomicUsize::new(0),
         })
     }
 
@@ -107,6 +114,28 @@ impl Epoll {
     /// Sets `fd` to non-blocking mode as a side effect.
     pub fn add(&self, fd: RawFd, token: u64) -> io::Result<()> {
         set_nonblocking(fd)?;
+        self.ctl_add(fd, token)
+    }
+
+    /// Register `fd` again after [`Self::disarm`] (the shard loop does this
+    /// each time it stops spinning): no `fcntl` (it is non-blocking since its
+    /// first [`Self::add`]), and an fd that is still registered is fine.
+    pub fn rearm(&self, fd: RawFd, token: u64) -> io::Result<()> {
+        match self.ctl_add(fd, token) {
+            Err(e) if e.raw_os_error() == Some(libc::EEXIST) => Ok(()),
+            r => r,
+        }
+    }
+
+    /// [`Self::remove`], where an fd that is not registered is fine.
+    pub fn disarm(&self, fd: RawFd) -> io::Result<()> {
+        match self.remove(fd) {
+            Err(e) if e.raw_os_error() == Some(libc::ENOENT) => Ok(()),
+            r => r,
+        }
+    }
+
+    fn ctl_add(&self, fd: RawFd, token: u64) -> io::Result<()> {
         let mut ev = libc::epoll_event {
             events: libc::EPOLLIN as u32,
             u64: token,
@@ -119,6 +148,8 @@ impl Epoll {
         if rc < 0 {
             return Err(io::Error::last_os_error());
         }
+        self.registered
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         Ok(())
     }
 
@@ -131,6 +162,12 @@ impl Epoll {
         };
         if rc < 0 {
             return Err(io::Error::last_os_error());
+        }
+        // `add` counted it; the count only sizes `wait`'s buffer, so a
+        // racing add/remove pair can at worst size it one off.
+        if self.registered.load(std::sync::atomic::Ordering::Relaxed) > 0 {
+            self.registered
+                .fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
         }
         Ok(())
     }
@@ -185,11 +222,26 @@ impl Epoll {
     /// ready; an `EINTR` is reported as "nothing ready" so the caller retries
     /// its loop (running its timers) rather than erroring out.
     pub fn wait(&self, timeout_ms: i32) -> io::Result<Ready> {
-        // Two watched fds ⇒ at most two ready events per wait.
-        let mut events = [libc::epoll_event { events: 0, u64: 0 }; 2];
+        // The UDP and TUN fds, plus any added with `add` (AF_XDP sockets, one
+        // per RX queue the shard owns): room for an event from each, so a
+        // shard with many queues cannot crowd UDP or TUN out of a wait.
+        const ON_STACK: usize = 64;
+        let n = self
+            .registered
+            .load(std::sync::atomic::Ordering::Relaxed)
+            .max(2);
+        let mut stack = [libc::epoll_event { events: 0, u64: 0 }; ON_STACK];
+        let mut heap = Vec::new();
+        let events: &mut [libc::epoll_event] = if n <= ON_STACK {
+            &mut stack[..]
+        } else {
+            heap.resize(n, libc::epoll_event { events: 0, u64: 0 });
+            &mut heap[..]
+        };
         // SAFETY: `self.epoll_fd` is a valid epoll fd. `events` is a valid,
-        // stack-allocated array whose length we pass as `maxevents`. The kernel
-        // writes at most `maxevents` initialised entries, which we read below.
+        // initialised array (on the stack or the heap) whose length we pass as
+        // `maxevents`. The kernel writes at most `maxevents` initialised
+        // entries, which we read below.
         let nfds = unsafe {
             libc::epoll_wait(
                 self.epoll_fd,
@@ -213,6 +265,8 @@ impl Epoll {
                 ready.udp = true;
             } else if fd == self.tun_fd {
                 ready.tun = true;
+            } else {
+                ready.other = true;
             }
         }
         Ok(ready)
@@ -224,6 +278,90 @@ impl Drop for Epoll {
         // SAFETY: `self.epoll_fd` is a valid fd we created in `new` and have not
         // closed elsewhere; closing it exactly once here is correct.
         unsafe { libc::close(self.epoll_fd) };
+    }
+}
+
+/// Whether the other end of the connected socket `fd` has closed it
+/// completely (`POLLHUP` or `POLLERR`), without reading from it. A peer
+/// that only shut down its write side (it still reads) does not count: for
+/// a Unix stream socket that is `POLLRDHUP`, not `POLLHUP`. yipd's control
+/// socket uses it to notice a client that went away mid-ping (#558).
+pub fn peer_hung_up(fd: RawFd) -> bool {
+    let mut pfd = libc::pollfd {
+        fd,
+        events: 0,
+        revents: 0,
+    };
+    // SAFETY: one valid pollfd for the duration of the call; a zero timeout
+    // never blocks.
+    let r = unsafe { libc::poll(&raw mut pfd, 1, 0) };
+    r > 0 && pfd.revents & (libc::POLLHUP | libc::POLLERR) != 0
+}
+
+/// An eventfd one thread writes to wake another that sleeps in
+/// [`Epoll::wait`] with [`EventWake::fd`] added: yipd's worker shards wake
+/// shard 0 when they forward it a control frame, so an echo probe is
+/// answered and timed at once, not at shard 0's next poll timeout (#558).
+///
+/// Wakes coalesce: after one [`EventWake::wake`], further ones cost no
+/// syscall until the waiter calls [`EventWake::drain`].
+pub struct EventWake {
+    fd: std::os::fd::OwnedFd,
+    pending: std::sync::atomic::AtomicBool,
+}
+
+impl EventWake {
+    /// A fresh, non-blocking eventfd with nothing pending.
+    pub fn new() -> io::Result<Self> {
+        use std::os::fd::FromRawFd;
+        // SAFETY: plain eventfd(2) call with no pointers; the result is checked.
+        let fd = unsafe { libc::eventfd(0, libc::EFD_NONBLOCK | libc::EFD_CLOEXEC) };
+        if fd < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: eventfd(2) just returned this fd and nothing else owns it.
+        let fd = unsafe { std::os::fd::OwnedFd::from_raw_fd(fd) };
+        Ok(Self {
+            fd,
+            pending: std::sync::atomic::AtomicBool::new(false),
+        })
+    }
+
+    /// The fd to add to the waiter's [`Epoll`]; readable once woken.
+    pub fn fd(&self) -> RawFd {
+        use std::os::fd::AsRawFd;
+        self.fd.as_raw_fd()
+    }
+
+    /// Make [`EventWake::fd`] readable, unless a wake is already pending.
+    /// Call it after publishing the work (e.g. pushing to a ring).
+    pub fn wake(&self) {
+        use std::os::fd::AsRawFd;
+        if self.pending.swap(true, std::sync::atomic::Ordering::SeqCst) {
+            return;
+        }
+        let one: u64 = 1;
+        // SAFETY: writes 8 bytes from a live u64 to our own open eventfd.
+        // A failed write (EAGAIN at counter saturation) already means "woken".
+        let _ = unsafe { libc::write(self.fd.as_raw_fd(), std::ptr::from_ref(&one).cast(), 8) };
+    }
+
+    /// Consume a wake, before looking for the work: the fd is no longer
+    /// readable and the next [`EventWake::wake`] writes again. Work
+    /// published by a wake that found one still pending is published
+    /// before this returns, so the waiter's look afterwards sees it.
+    pub fn drain(&self) {
+        use std::os::fd::AsRawFd;
+        let mut buf: u64 = 0;
+        // SAFETY: reads 8 bytes into a live u64 from our own nonblocking
+        // eventfd; EAGAIN (nothing to drain) is fine.
+        let _ = unsafe { libc::read(self.fd.as_raw_fd(), std::ptr::from_mut(&mut buf).cast(), 8) };
+        // Cleared after the read: a wake between the two found `pending`
+        // set and skipped its write, and its work is already published.
+        // A swap (a read-modify-write) synchronizes with that wake's swap,
+        // so the work it published is visible here.
+        self.pending
+            .swap(false, std::sync::atomic::Ordering::SeqCst);
     }
 }
 
@@ -271,6 +409,30 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(miri, ignore = "real sockets and epoll")]
+    fn many_ready_extra_fds_do_not_hide_udp_or_tun() {
+        // 80 readable "AF_XDP" fds, more than the old 16-event array and the
+        // 64 on the stack: the UDP and TUN fds must still be reported in the
+        // same wait.
+        let udp_rx = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let tun_rx = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let tx = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let ep = Epoll::new(udp_rx.as_raw_fd(), tun_rx.as_raw_fd()).unwrap();
+        let extra: Vec<UdpSocket> = (0..80)
+            .map(|_| UdpSocket::bind("127.0.0.1:0").unwrap())
+            .collect();
+        for (i, s) in extra.iter().enumerate() {
+            ep.add(s.as_raw_fd(), 1000 + i as u64).unwrap();
+            tx.send_to(b"x", s.local_addr().unwrap()).unwrap();
+        }
+        tx.send_to(b"u", udp_rx.local_addr().unwrap()).unwrap();
+        tx.send_to(b"t", tun_rx.local_addr().unwrap()).unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        let r = ep.wait(200).unwrap();
+        assert!(r.udp && r.tun && r.other, "{r:?}");
+    }
+
+    #[test]
     fn wait_times_out_with_nothing_ready() {
         let a = UdpSocket::bind("127.0.0.1:0").unwrap();
         let b = UdpSocket::bind("127.0.0.1:0").unwrap();
@@ -303,6 +465,45 @@ mod tests {
     }
 
     #[test]
+    fn rearm_and_disarm_tolerate_the_state_they_leave() {
+        let epoll = Epoll::create().expect("create epoll");
+        let mut fds = [0; 2];
+        // SAFETY: `fds` is a valid 2-element array passed to pipe(2).
+        unsafe {
+            assert_eq!(libc::pipe(fds.as_mut_ptr()), 0);
+        }
+        let (rx, tx) = (fds[0], fds[1]);
+        epoll.add(rx, 5).unwrap();
+        // Already registered: rearm is fine, a plain add is not.
+        epoll.rearm(rx, 5).unwrap();
+        assert_eq!(
+            epoll.ctl_add(rx, 5).unwrap_err().raw_os_error(),
+            Some(libc::EEXIST)
+        );
+        epoll.disarm(rx).unwrap();
+        // Not registered: disarm is fine, a plain remove is not.
+        epoll.disarm(rx).unwrap();
+        assert_eq!(
+            epoll.remove(rx).unwrap_err().raw_os_error(),
+            Some(libc::ENOENT)
+        );
+        // Re-armed, it reports readiness again.
+        epoll.rearm(rx, 5).unwrap();
+        // SAFETY: `tx` is the pipe's open write end; a 1-byte stack buffer.
+        assert_eq!(unsafe { libc::write(tx, [1u8].as_ptr().cast(), 1) }, 1);
+        let mut ready = Vec::new();
+        epoll.wait_tokens(0, &mut ready).unwrap();
+        assert_eq!(ready, vec![5]);
+        // Other errors still surface.
+        assert!(epoll.rearm(-1, 5).is_err());
+        assert!(epoll.disarm(-1).is_err());
+        // SAFETY: `rx` is the pipe's read end made above, closed once.
+        unsafe { libc::close(rx) };
+        // SAFETY: `tx` is the pipe's write end made above, closed once.
+        unsafe { libc::close(tx) };
+    }
+
+    #[test]
     fn epoll_dynamic_add_remove_and_wait_tokens() {
         let epoll = Epoll::create().expect("create epoll");
         let mut fds = [0; 2];
@@ -332,9 +533,70 @@ mod tests {
         assert!(ready.is_empty());
 
         // SAFETY: `rx` and `tx` are valid open pipe fds created by pipe(2) above.
+        unsafe { libc::close(rx) };
+        // SAFETY: `tx` is likewise open, owned here, and closed only once.
+        unsafe { libc::close(tx) };
+    }
+
+    #[test]
+    fn remove_counts_down_and_never_below_zero() {
+        use std::sync::atomic::Ordering::Relaxed;
+        let epoll = Epoll::create().expect("create epoll");
+        let mut fds = [0; 2];
+        // SAFETY: `fds` is a valid 2-element array passed to pipe(2).
         unsafe {
-            libc::close(rx);
-            libc::close(tx);
+            assert_eq!(libc::pipe(fds.as_mut_ptr()), 0);
         }
+        let (rx, tx) = (fds[0], fds[1]);
+        epoll.add(rx, 7).expect("add");
+        assert_eq!(epoll.registered.load(Relaxed), 1);
+        epoll.remove(rx).expect("remove");
+        assert_eq!(epoll.registered.load(Relaxed), 0);
+        // Registered but not counted (a racing add/remove pair): the
+        // count stays at zero instead of wrapping.
+        epoll.add(rx, 7).expect("add again");
+        epoll.registered.store(0, Relaxed);
+        epoll.remove(rx).expect("remove again");
+        assert_eq!(epoll.registered.load(Relaxed), 0);
+        // A failed remove leaves the count alone.
+        epoll.registered.store(3, Relaxed);
+        assert!(epoll.remove(rx).is_err(), "rx is no longer registered");
+        assert_eq!(epoll.registered.load(Relaxed), 3);
+        // SAFETY: `rx` and `tx` are pipe fds created above.
+        unsafe { libc::close(rx) };
+        // SAFETY: `tx` is likewise open, owned here, and closed only once.
+        unsafe { libc::close(tx) };
+    }
+
+    #[test]
+    fn event_wake_wakes_epoll_once_until_drained() {
+        let (a, b) = std::os::unix::net::UnixDatagram::pair().unwrap();
+        let (c, d) = std::os::unix::net::UnixDatagram::pair().unwrap();
+        use std::os::fd::AsRawFd;
+        let ep = Epoll::new(a.as_raw_fd(), c.as_raw_fd()).unwrap();
+        let w = EventWake::new().unwrap();
+        ep.add(w.fd(), w.fd() as u64).unwrap();
+        assert_eq!(ep.wait(0).unwrap(), Ready::default(), "nothing yet");
+        w.wake();
+        w.wake();
+        assert!(ep.wait(1000).unwrap().other, "woken");
+        w.drain();
+        assert_eq!(ep.wait(0).unwrap(), Ready::default(), "drained");
+        w.wake();
+        assert!(ep.wait(1000).unwrap().other, "woken again after a drain");
+        drop((b, d));
+    }
+
+    #[test]
+    fn peer_hung_up_on_close_but_not_on_write_shutdown() {
+        // A fd that was never opened: poll reports POLLNVAL, not a hang-up.
+        assert!(!peer_hung_up(i32::MAX));
+        use std::os::fd::AsRawFd;
+        let (a, b) = std::os::unix::net::UnixStream::pair().unwrap();
+        assert!(!peer_hung_up(a.as_raw_fd()), "connected");
+        b.shutdown(std::net::Shutdown::Write).unwrap();
+        assert!(!peer_hung_up(a.as_raw_fd()), "half-closed: still reading");
+        drop(b);
+        assert!(peer_hung_up(a.as_raw_fd()), "closed");
     }
 }

@@ -11,11 +11,14 @@ pub mod clock;
 pub mod epoll;
 pub(crate) mod gso;
 pub mod ifaddrs;
+pub mod local_mtu;
 pub mod nonce;
 pub mod pipeline;
 #[cfg(target_os = "linux")]
 pub mod pktinfo;
 pub mod poll;
+pub mod send_error;
+pub mod signal;
 pub mod spsc;
 pub mod tun_offload;
 pub mod uring;
@@ -35,13 +38,19 @@ pub(crate) type IovLen = libc::c_int;
 #[cfg(not(target_env = "musl"))]
 pub(crate) type IovLen = libc::size_t;
 
+// ioctl(2)'s request argument: `c_int` in musl, `c_ulong` in glibc.
+#[cfg(target_env = "musl")]
+pub(crate) type IoctlReq = libc::c_int;
+#[cfg(not(target_env = "musl"))]
+pub(crate) type IoctlReq = libc::c_ulong;
+
 /// Steering of `SO_REUSEPORT` sockets.
 pub mod reuseport;
 
 pub use ack_coalesce::AckCompressor;
 pub use addr::{sockaddr_to_std, std_to_sockaddr};
 pub use bpf::{BpfFilterStatus, XdpRedirectFilter};
-pub use ifaddrs::local_interface_addrs;
+pub use ifaddrs::{local_interface_addrs, local_interfaces, LocalInterfaceInfo};
 
 /// Parse the default gateway interface name from the contents of Linux `/proc/net/route`.
 pub fn parse_default_gateway_from_route(content: &str) -> Option<String> {
@@ -630,6 +639,132 @@ pub fn set_socket_buffers(sock: &UdpSocket, bytes: usize) -> io::Result<()> {
     Ok(())
 }
 
+/// Never fragment `sock`'s datagrams: set DF and send at the interface MTU
+/// whatever ICMP says (`IP_PMTUDISC_PROBE`, and `IPV6_PMTUDISC_PROBE` on an
+/// IPv6 socket, whose IPv4-mapped traffic follows the IPv4 option).
+///
+/// yip finds the path MTU itself (PLPMTUD, RFC 8899), which needs probes to be
+/// lost when they do not fit rather than fragmented on the way: with the
+/// kernel default (`IP_PMTUDISC_WANT`) a 1530-byte probe "fits" a 1500-byte
+/// link by being split in two. A datagram larger than the interface MTU now
+/// fails with `EMSGSIZE`, which the send paths drop like any lost datagram.
+/// `PROBE` rather than `DO`: ICMP "fragmentation needed" messages, which
+/// anyone on the path can forge, do not shrink what the socket may send.
+///
+/// A no-op on other platforms.
+pub fn set_no_fragment(sock: &UdpSocket) -> io::Result<()> {
+    #[cfg(target_os = "linux")]
+    {
+        let fd = sock.as_raw_fd();
+        let is_v6 = sock.local_addr()?.is_ipv6();
+        let set = |level: libc::c_int, name: libc::c_int, value: libc::c_int| -> io::Result<()> {
+            // SAFETY: `fd` is a valid open socket owned by `sock`; `value` is a
+            // live `c_int` whose size is passed as the option length.
+            let rc = unsafe {
+                libc::setsockopt(
+                    fd,
+                    level,
+                    name,
+                    std::ptr::from_ref(&value).cast::<libc::c_void>(),
+                    libc::socklen_t::try_from(std::mem::size_of::<libc::c_int>())
+                        .expect("c_int size fits socklen_t"),
+                )
+            };
+            if rc == 0 {
+                Ok(())
+            } else {
+                Err(io::Error::last_os_error())
+            }
+        };
+        if is_v6 {
+            set(
+                libc::IPPROTO_IPV6,
+                libc::IPV6_MTU_DISCOVER,
+                libc::IPV6_PMTUDISC_PROBE,
+            )?;
+        }
+        // On a dual-stack IPv6 socket this covers IPv4-mapped destinations;
+        // an IPv6-only one has none.
+        if !is_v6 || !is_v6_only(sock)? {
+            set(
+                libc::IPPROTO_IP,
+                libc::IP_MTU_DISCOVER,
+                libc::IP_PMTUDISC_PROBE,
+            )?;
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = sock;
+    Ok(())
+}
+
+/// Whether the IPv6 socket `sock` is IPv6-only (`IPV6_V6ONLY`).
+#[cfg(target_os = "linux")]
+fn is_v6_only(sock: &UdpSocket) -> io::Result<bool> {
+    let mut value: libc::c_int = 0;
+    let mut len = libc::socklen_t::try_from(std::mem::size_of::<libc::c_int>())
+        .expect("c_int size fits socklen_t");
+    // SAFETY: `sock` owns an open socket; `value` and `len` are live locals
+    // sized for a `c_int`.
+    let rc = unsafe {
+        libc::getsockopt(
+            sock.as_raw_fd(),
+            libc::IPPROTO_IPV6,
+            libc::IPV6_V6ONLY,
+            std::ptr::from_mut(&mut value).cast::<libc::c_void>(),
+            &raw mut len,
+        )
+    };
+    if rc == 0 {
+        Ok(value != 0)
+    } else {
+        Err(io::Error::last_os_error())
+    }
+}
+
+/// Whether [`set_no_fragment`] is in effect on `sock` (for both families, on
+/// a dual-stack IPv6 socket). Always `true` on other platforms.
+pub fn is_no_fragment(sock: &UdpSocket) -> io::Result<bool> {
+    #[cfg(target_os = "linux")]
+    {
+        let fd = sock.as_raw_fd();
+        let get = |level: libc::c_int, name: libc::c_int| -> io::Result<libc::c_int> {
+            let mut value: libc::c_int = 0;
+            let mut len = libc::socklen_t::try_from(std::mem::size_of::<libc::c_int>())
+                .expect("c_int size fits socklen_t");
+            // SAFETY: `fd` is a valid open socket owned by `sock`; `value` and
+            // `len` are live locals sized for a `c_int`.
+            let rc = unsafe {
+                libc::getsockopt(
+                    fd,
+                    level,
+                    name,
+                    std::ptr::from_mut(&mut value).cast::<libc::c_void>(),
+                    &raw mut len,
+                )
+            };
+            if rc == 0 {
+                Ok(value)
+            } else {
+                Err(io::Error::last_os_error())
+            }
+        };
+        let is_v6 = sock.local_addr()?.is_ipv6();
+        if is_v6 && get(libc::IPPROTO_IPV6, libc::IPV6_MTU_DISCOVER)? != libc::IPV6_PMTUDISC_PROBE {
+            return Ok(false);
+        }
+        if is_v6 && is_v6_only(sock)? {
+            return Ok(true);
+        }
+        Ok(get(libc::IPPROTO_IP, libc::IP_MTU_DISCOVER)? == libc::IP_PMTUDISC_PROBE)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = sock;
+        Ok(true)
+    }
+}
+
 /// Enable kernel UDP Generic Receive Offload (GRO) on `sock` if supported.
 ///
 /// On Linux kernels >= 4.18, `SOL_UDP` / `UDP_GRO` allows the kernel networking
@@ -680,13 +815,16 @@ pub fn enable_udp_gro(sock: &UdpSocket) -> io::Result<()> {
 ///
 /// Returns `Ok(())` on success, or an `io::Error` if affinity could not be set.
 pub fn pin_current_thread(core: usize) -> io::Result<()> {
-    // SAFETY: `set` is a valid, fully-initialized `cpu_set_t` local; `CPU_SET`
-    // and `sched_setaffinity` only read/write within its bounds, and
-    // `size_of::<cpu_set_t>()` matches the buffer we pass.
+    // SAFETY: `cpu_set_t` is a plain bit array; all-zero bytes are a valid value.
+    let mut set: libc::cpu_set_t = unsafe { std::mem::zeroed() };
+    // SAFETY: `set` is a valid, initialized local; `CPU_ZERO` writes only within it.
+    unsafe { libc::CPU_ZERO(&mut set) };
+    // SAFETY: `set` is a valid local; `CPU_SET` indexes its bit array (a bounds-checked
+    // slice index, so an out-of-range `core` panics instead of writing outside it).
+    unsafe { libc::CPU_SET(core, &mut set) };
+    // SAFETY: `set` is a fully-initialized `cpu_set_t`, and `size_of::<cpu_set_t>()`
+    // is the size of the buffer we pass; the kernel only reads it.
     let rc = unsafe {
-        let mut set: libc::cpu_set_t = std::mem::zeroed();
-        libc::CPU_ZERO(&mut set);
-        libc::CPU_SET(core, &mut set);
         libc::sched_setaffinity(0, std::mem::size_of::<libc::cpu_set_t>(), &raw const set)
     };
     if rc != 0 {
@@ -701,14 +839,18 @@ pub fn pin_current_thread(core: usize) -> io::Result<()> {
 /// Every CPU is asked for; the kernel keeps only those the process's
 /// cpuset allows.
 pub fn unpin_current_thread() -> io::Result<()> {
+    // SAFETY: `cpu_set_t` is a plain bit array; all-zero bytes are a valid value.
+    let mut set: libc::cpu_set_t = unsafe { std::mem::zeroed() };
+    // SAFETY: `set` is a valid, initialized local; `CPU_ZERO` writes only within it.
+    unsafe { libc::CPU_ZERO(&mut set) };
+    for cpu in 0..libc::CPU_SETSIZE as usize {
+        // SAFETY: `set` is a valid local and `cpu < CPU_SETSIZE`, so `CPU_SET`
+        // writes a bit inside its array.
+        unsafe { libc::CPU_SET(cpu, &mut set) };
+    }
     // SAFETY: as in `pin_current_thread`: a fully-initialized local
-    // `cpu_set_t`, written within its bounds, passed with its own size.
+    // `cpu_set_t`, passed with its own size; the kernel only reads it.
     let rc = unsafe {
-        let mut set: libc::cpu_set_t = std::mem::zeroed();
-        libc::CPU_ZERO(&mut set);
-        for cpu in 0..libc::CPU_SETSIZE as usize {
-            libc::CPU_SET(cpu, &mut set);
-        }
         libc::sched_setaffinity(0, std::mem::size_of::<libc::cpu_set_t>(), &raw const set)
     };
     if rc != 0 {
@@ -730,6 +872,42 @@ pub fn select_backend(socket: UdpSocket) -> Box<dyn DataPlaneIo> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn set_no_fragment_on_v4_and_dual_stack_sockets() {
+        let v4 = UdpSocket::bind("127.0.0.1:0").unwrap();
+        assert!(!is_no_fragment(&v4).unwrap() || cfg!(not(target_os = "linux")));
+        set_no_fragment(&v4).unwrap();
+        assert!(is_no_fragment(&v4).unwrap());
+        if let Ok(v6) = UdpSocket::bind("[::]:0") {
+            assert!(!is_v6_only(&v6).unwrap() || cfg!(not(target_os = "linux")));
+            set_no_fragment(&v6).unwrap();
+            assert!(is_no_fragment(&v6).unwrap());
+        }
+    }
+
+    /// An IPv6-only socket takes the IPv6 option; it has no IPv4 side.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn set_no_fragment_on_an_ipv6_only_socket() {
+        use socket2::{Domain, Protocol, Socket, Type};
+        let Ok(sock) = Socket::new(Domain::IPV6, Type::DGRAM, Some(Protocol::UDP)) else {
+            return;
+        };
+        sock.set_only_v6(true).unwrap();
+        if sock
+            .bind(&"[::1]:0".parse::<std::net::SocketAddr>().unwrap().into())
+            .is_err()
+        {
+            return; // no IPv6 here
+        }
+        let sock: UdpSocket = sock.into();
+        assert!(is_v6_only(&sock).unwrap());
+        set_no_fragment(&sock).unwrap();
+        assert!(is_no_fragment(&sock).unwrap());
+        let v4 = UdpSocket::bind("127.0.0.1:0").unwrap();
+        assert!(is_v6_only(&v4).is_err(), "no IPV6_V6ONLY on an IPv4 socket");
+    }
+
     use super::*;
 
     // io_uring setup and teardown is asynchronous in the kernel: the ring's locked-memory
@@ -877,15 +1055,18 @@ mod tests {
                 libc::SO_RCVBUF,
                 std::ptr::addr_of!(small_val).cast(),
                 len,
-            );
+            )
+        };
+        // SAFETY: as above, for SO_SNDBUF.
+        unsafe {
             libc::setsockopt(
                 sock.as_raw_fd(),
                 libc::SOL_SOCKET,
                 libc::SO_SNDBUF,
                 std::ptr::addr_of!(small_val).cast(),
                 len,
-            );
-        }
+            )
+        };
         let initial_rcv = query_buffer(libc::SO_RCVBUF);
         let initial_snd = query_buffer(libc::SO_SNDBUF);
 
@@ -977,7 +1158,13 @@ mod tests {
         let mut lens = [0usize; 8];
         // recvmmsg may return fewer than sent per call; loop until we have 2.
         let mut got: Vec<Vec<u8>> = Vec::new();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
         while got.len() < 2 {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "received {} of 2 datagrams in 5 s",
+                got.len()
+            );
             let n = rx_io.recv_batch(&mut bufs, &mut lens).unwrap();
             for i in 0..n {
                 got.push(bufs[i][..lens[i]].to_vec());
@@ -1052,16 +1239,53 @@ mod tests {
 
     /// The CPUs the calling thread may run on.
     fn allowed_cpus() -> usize {
-        // SAFETY: a zeroed local `cpu_set_t`, filled by the kernel within
-        // the size passed.
-        unsafe {
-            let mut set: libc::cpu_set_t = std::mem::zeroed();
-            assert_eq!(
-                libc::sched_getaffinity(0, std::mem::size_of::<libc::cpu_set_t>(), &raw mut set),
-                0
-            );
-            libc::CPU_COUNT(&set) as usize
-        }
+        // SAFETY: `cpu_set_t` is a plain bit array; all-zero bytes are a valid value.
+        let mut set: libc::cpu_set_t = unsafe { std::mem::zeroed() };
+        // SAFETY: a valid local `cpu_set_t`, filled by the kernel within the size passed.
+        let rc = unsafe {
+            libc::sched_getaffinity(0, std::mem::size_of::<libc::cpu_set_t>(), &raw mut set)
+        };
+        assert_eq!(rc, 0);
+        // SAFETY: `set` is a fully-initialized `cpu_set_t`; `CPU_COUNT` only reads it.
+        unsafe { libc::CPU_COUNT(&set) as usize }
+    }
+
+    /// The calling thread's affinity mask.
+    fn affinity() -> libc::cpu_set_t {
+        // SAFETY: `cpu_set_t` is a plain bit array; all-zero bytes are a valid value.
+        let mut set: libc::cpu_set_t = unsafe { std::mem::zeroed() };
+        // SAFETY: a valid local `cpu_set_t`, filled by the kernel within the size passed.
+        let rc = unsafe {
+            libc::sched_getaffinity(0, std::mem::size_of::<libc::cpu_set_t>(), &raw mut set)
+        };
+        assert_eq!(rc, 0, "sched_getaffinity: {}", io::Error::last_os_error());
+        set
+    }
+
+    /// Pinning leaves the thread allowed on exactly the requested core.
+    #[test]
+    fn pin_current_thread_allows_exactly_that_core() {
+        std::thread::spawn(|| {
+            let before = affinity();
+            let cpus: Vec<usize> = (0..libc::CPU_SETSIZE as usize)
+                // SAFETY: `before` is a fully-initialized `cpu_set_t`; `CPU_ISSET`
+                // bounds-checks `cpu` and only reads it.
+                .filter(|&cpu| unsafe { libc::CPU_ISSET(cpu, &before) })
+                .collect();
+            // Pin to the last allowed CPU, so a no-op pin (which leaves every
+            // allowed CPU set) cannot pass when more than one is allowed.
+            let core = *cpus.last().expect("at least one allowed CPU");
+            pin_current_thread(core).expect("pin to an allowed CPU");
+            let after = affinity();
+            // SAFETY: `after` is a fully-initialized `cpu_set_t`; `CPU_COUNT` only reads it.
+            let count = unsafe { libc::CPU_COUNT(&after) };
+            assert_eq!(count, 1, "pinned thread may run on {count} CPUs, not 1");
+            // SAFETY: as above; `CPU_ISSET` bounds-checks `core` and only reads `after`.
+            let pinned = unsafe { libc::CPU_ISSET(core, &after) };
+            assert!(pinned, "pinned to CPU {core}");
+        })
+        .join()
+        .unwrap();
     }
 
     /// A thread spawned from a pinned one gets back every CPU the process
@@ -1230,6 +1454,30 @@ mod tests {
     }
 
     #[test]
+    fn try_bind_with_mode_names_the_failure() {
+        // #529: a failed bind must say why, not quietly fall back. A missing
+        // interface fails at socket() (unprivileged), at UMEM registration
+        // (root, but no locked-memory allowance) or at the interface lookup
+        // (root); every error names the step.
+        use crate::af_xdp::{UmemPool, XskSocket, UMEM_CHUNK_SIZE};
+        let umem = UmemPool::new(16, UMEM_CHUNK_SIZE).expect("allocate UMEM pool");
+        let err = XskSocket::try_bind_with_mode("yip-no-such-if0", 0, &umem, Some("generic"))
+            .err()
+            .expect("binding a missing interface must fail");
+        let msg = err.to_string();
+        assert!(
+            msg.starts_with("socket(AF_XDP)")
+                || msg.starts_with("setsockopt(")
+                || msg.contains("\"yip-no-such-if0\""),
+            "unexpected error: {msg}"
+        );
+        // The non-`try` form keeps its fallback contract.
+        let sock = XskSocket::bind_with_mode("yip-no-such-if0", 0, &umem, Some("generic"))
+            .expect("bind_with_mode never errors");
+        assert_eq!(sock.mode(), crate::af_xdp::XskBindMode::FallbackRecvmmsg);
+    }
+
+    #[test]
     fn test_attach_xdp_with_fallback_in_lib() {
         use crate::bpf::{
             attach_xdp_with_fallback, attach_xdp_with_fallback_impl, XDP_FLAGS_DRV_MODE,
@@ -1291,8 +1539,10 @@ mod peer_cred_tests {
     fn a_peer_reports_this_processes_user_and_groups() {
         let (a, _b) = std::os::unix::net::UnixStream::pair().expect("pair");
         let cred = get_unix_peer_cred(&a).expect("cred");
-        // SAFETY: getegid/geteuid have no preconditions.
-        let (uid, gid) = unsafe { (libc::geteuid(), libc::getegid()) };
+        // SAFETY: geteuid has no preconditions.
+        let uid = unsafe { libc::geteuid() };
+        // SAFETY: getegid has no preconditions.
+        let gid = unsafe { libc::getegid() };
         assert_eq!((cred.uid, cred.gid), (uid, gid));
         assert!(cred.in_group(gid));
         // SAFETY: a zero-length query returns the count and writes nothing.

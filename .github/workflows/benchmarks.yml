@@ -21,15 +21,18 @@ on:
 permissions:
   contents: read
 
+# A newer push to a PR cancels the older run. Every other run gets its own
+# group: per commit for pushes and schedules, per run for manual dispatches.
+# With cancel-in-progress off, a run sharing a group would still cancel a
+# *pending* one, so a merge or a nightly run could drop another commit's run.
 concurrency:
-  group: benchmarks-${{ github.ref }}
+  group: benchmarks-${{ github.event_name }}-${{ github.ref }}-${{ github.event_name == 'pull_request' && 'pr' || github.event_name == 'workflow_dispatch' && github.run_id || github.sha }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   build-yipd:
     name: build-yipd (release)
     runs-on: ubuntu-24.04
-    environment: benchmark-approval
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -59,7 +62,6 @@ jobs:
 
   benchmarks:
     runs-on: ubuntu-24.04
-    environment: benchmark-approval
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -98,7 +100,6 @@ jobs:
     name: iperf-netem (${{ matrix.config.name }})
     needs: [build-yipd]
     runs-on: ubuntu-24.04
-    environment: benchmark-approval
     strategy:
       fail-fast: false
       matrix:
@@ -195,7 +196,9 @@ jobs:
     name: high-rtt-netem (${{ matrix.rtt }} ms, ${{ matrix.cc }})
     needs: [build-yipd]
     runs-on: ubuntu-24.04
-    environment: benchmark-approval
+    # Two setups x 4 losses x 3 runs of at most DURATION + 30 s each, plus
+    # 8 tunnel starts: at most about 25 minutes.
+    timeout-minutes: 60
     strategy:
       fail-fast: false
       matrix:
@@ -211,6 +214,9 @@ jobs:
         run: |
           sudo modprobe tcp_bbr 2>/dev/null || echo "[note] tcp_bbr module unavailable"
           sudo sysctl -w net.core.rmem_max=67108864 net.core.wmem_max=67108864
+          # A frame the receiver's backlog has no room for drops outside
+          # netem, which voids a wire run.
+          sudo sysctl -w net.core.netdev_max_backlog=10000
       - name: Download prebuilt yipd release binary
         uses: actions/download-artifact@v4
         with:
@@ -252,7 +258,6 @@ jobs:
     name: scp-transfer-netem
     needs: [build-yipd]
     runs-on: ubuntu-24.04
-    environment: benchmark-approval
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-go@v5
@@ -317,7 +322,6 @@ jobs:
     name: pipeline-vs-poll
     needs: [build-yipd]
     runs-on: ubuntu-24.04
-    environment: benchmark-approval
     steps:
       - uses: actions/checkout@v4
       - name: Install networking tools
@@ -357,7 +361,6 @@ jobs:
     name: high-rtt-contenders (${{ matrix.rtt }} ms, ${{ matrix.loss }}% loss, ${{ matrix.cc }})
     needs: [build-yipd]
     runs-on: ubuntu-24.04
-    environment: benchmark-approval
     strategy:
       fail-fast: false
       matrix:

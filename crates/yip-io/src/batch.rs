@@ -8,6 +8,8 @@ use std::io;
 use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4, UdpSocket};
 use std::os::fd::{AsRawFd, RawFd};
 
+use crate::gso::UdpSegmentCmsg;
+use crate::send_error::RecvErrors;
 use crate::MAX_WIRE_DATAGRAM;
 
 /// Maximum number of datagrams transferred in a single default batched syscall.
@@ -53,6 +55,7 @@ pub struct BatchUdpSocket {
     fd: RawFd,
     gso_enabled: bool,
     gso_segment_size: Option<u16>,
+    recv_errors: RecvErrors,
 }
 
 impl BatchUdpSocket {
@@ -67,6 +70,7 @@ impl BatchUdpSocket {
             fd,
             gso_enabled,
             gso_segment_size: None,
+            recv_errors: RecvErrors::new(),
         }
     }
 
@@ -80,6 +84,7 @@ impl BatchUdpSocket {
             fd,
             gso_enabled: false,
             gso_segment_size: None,
+            recv_errors: RecvErrors::new(),
         }
     }
 
@@ -194,8 +199,8 @@ impl BatchUdpSocket {
     ///
     /// # Errors
     ///
-    /// Returns an [`io::Error`] if the underlying `recvmmsg` syscall fails with any error
-    /// other than `EAGAIN` or `EWOULDBLOCK`.
+    /// Returns an [`io::Error`] if the underlying `recvmmsg` syscall fails with an error
+    /// that does not leave the socket usable ([`RecvErrors::soft`]).
     pub fn recvmmsg_batch<const N: usize>(
         &mut self,
         buffers: &mut [[u8; MAX_WIRE_DATAGRAM]; N],
@@ -251,12 +256,14 @@ impl BatchUdpSocket {
                 if raw == libc::EINTR {
                     continue;
                 }
-                if raw == libc::EWOULDBLOCK || raw == libc::EAGAIN {
+                // Nothing queued, or an error that leaves the socket usable.
+                if self.recv_errors.soft(&err) {
                     return Ok(0);
                 }
                 return Err(err);
             }
 
+            self.recv_errors.received();
             let received = usize::try_from(ret).expect("recvmmsg return fits usize");
             assert!(received <= N, "recvmmsg returned count exceeding N");
 
@@ -671,33 +678,15 @@ impl BatchUdpSocket {
             iovecs[k].iov_len = pkt.0.len();
         }
 
-        let mut control = [0u64; 8];
+        let mut control = UdpSegmentCmsg::new();
         // SAFETY: msghdr is plain-old-data; zeroed is a valid initial state.
         let mut msg: libc::msghdr = unsafe { std::mem::zeroed() };
         msg.msg_name = std::ptr::from_mut(&mut storage).cast::<libc::c_void>();
         msg.msg_namelen = addr_len;
         msg.msg_iov = iovecs.as_mut_ptr();
         msg.msg_iovlen = run.len().min(N) as crate::IovLen;
-        msg.msg_control = control.as_mut_ptr().cast::<libc::c_void>();
-        // SAFETY: CMSG_SPACE is a pure size computation.
-        let cmsg_space =
-            usize::try_from(unsafe { libc::CMSG_SPACE(std::mem::size_of::<u16>() as u32) })
-                .unwrap_or(std::mem::size_of_val(&control));
-        msg.msg_controllen = cmsg_space as crate::CmsgLen;
-
-        // SAFETY: msg points to valid control storage; write SOL_UDP / UDP_SEGMENT cmsg.
-        unsafe {
-            let cmsg = libc::CMSG_FIRSTHDR(&raw const msg);
-            if cmsg.is_null() {
-                return Err(io::Error::other("failed to acquire cmsg header"));
-            }
-            (*cmsg).cmsg_level = libc::SOL_UDP;
-            (*cmsg).cmsg_type = libc::UDP_SEGMENT;
-            (*cmsg).cmsg_len = usize::try_from(libc::CMSG_LEN(std::mem::size_of::<u16>() as u32))
-                .unwrap_or(0) as crate::CmsgLen;
-            let seg_ptr = libc::CMSG_DATA(cmsg).cast::<u16>();
-            *seg_ptr = segment_size;
-        }
+        // `control` stays in place (unmoved, unborrowed) until `sendmsg` returns.
+        control.attach(&mut msg, segment_size);
 
         loop {
             // SAFETY: msg is fully initialized and points to valid stack frame structures.
@@ -735,33 +724,15 @@ impl BatchUdpSocket {
             iovecs[k].iov_len = dg.bytes.len();
         }
 
-        let mut control = [0u64; 8];
+        let mut control = UdpSegmentCmsg::new();
         // SAFETY: msghdr is plain-old-data; zeroed is a valid initial state.
         let mut msg: libc::msghdr = unsafe { std::mem::zeroed() };
         msg.msg_name = std::ptr::from_mut(&mut storage).cast::<libc::c_void>();
         msg.msg_namelen = addr_len;
         msg.msg_iov = iovecs.as_mut_ptr();
         msg.msg_iovlen = run.len().min(N) as crate::IovLen;
-        msg.msg_control = control.as_mut_ptr().cast::<libc::c_void>();
-        // SAFETY: CMSG_SPACE is a pure size computation.
-        let cmsg_space =
-            usize::try_from(unsafe { libc::CMSG_SPACE(std::mem::size_of::<u16>() as u32) })
-                .unwrap_or(std::mem::size_of_val(&control));
-        msg.msg_controllen = cmsg_space as crate::CmsgLen;
-
-        // SAFETY: msg points to valid control storage; write SOL_UDP / UDP_SEGMENT cmsg.
-        unsafe {
-            let cmsg = libc::CMSG_FIRSTHDR(&raw const msg);
-            if cmsg.is_null() {
-                return Err(io::Error::other("failed to acquire cmsg header"));
-            }
-            (*cmsg).cmsg_level = libc::SOL_UDP;
-            (*cmsg).cmsg_type = libc::UDP_SEGMENT;
-            (*cmsg).cmsg_len = usize::try_from(libc::CMSG_LEN(std::mem::size_of::<u16>() as u32))
-                .unwrap_or(0) as crate::CmsgLen;
-            let seg_ptr = libc::CMSG_DATA(cmsg).cast::<u16>();
-            *seg_ptr = segment_size;
-        }
+        // `control` stays in place (unmoved, unborrowed) until `sendmsg` returns.
+        control.attach(&mut msg, segment_size);
 
         loop {
             // SAFETY: msg is fully initialized and points to valid stack frame structures.
@@ -838,33 +809,15 @@ fn send_gso_superpacket_fd(
         iov_base: payload.as_ptr().cast_mut().cast::<libc::c_void>(),
         iov_len: payload.len(),
     };
-    let mut control = [0u64; 8];
+    let mut control = UdpSegmentCmsg::new();
     // SAFETY: msghdr is POD; zeroed is a valid initial state.
     let mut msg: libc::msghdr = unsafe { std::mem::zeroed() };
     msg.msg_name = std::ptr::from_mut(&mut storage).cast::<libc::c_void>();
     msg.msg_namelen = addr_len;
     msg.msg_iov = &raw mut iov;
     msg.msg_iovlen = 1;
-    msg.msg_control = control.as_mut_ptr().cast::<libc::c_void>();
-    // SAFETY: CMSG_SPACE is a pure size computation.
-    let cmsg_space =
-        usize::try_from(unsafe { libc::CMSG_SPACE(std::mem::size_of::<u16>() as u32) })
-            .unwrap_or(std::mem::size_of_val(&control));
-    msg.msg_controllen = cmsg_space as crate::CmsgLen;
-
-    // SAFETY: msg points to valid control storage; write SOL_UDP / UDP_SEGMENT cmsg.
-    unsafe {
-        let cmsg = libc::CMSG_FIRSTHDR(&raw const msg);
-        if cmsg.is_null() {
-            return Err(io::Error::other("failed to acquire cmsg header"));
-        }
-        (*cmsg).cmsg_level = libc::SOL_UDP;
-        (*cmsg).cmsg_type = libc::UDP_SEGMENT;
-        (*cmsg).cmsg_len = usize::try_from(libc::CMSG_LEN(std::mem::size_of::<u16>() as u32))
-            .unwrap_or(0) as crate::CmsgLen;
-        let seg_ptr = libc::CMSG_DATA(cmsg).cast::<u16>();
-        *seg_ptr = segment_size;
-    }
+    // `control` stays in place (unmoved, unborrowed) until `sendmsg` returns.
+    control.attach(&mut msg, segment_size);
 
     loop {
         // SAFETY: msg is fully initialized and points to valid stack frame structures.

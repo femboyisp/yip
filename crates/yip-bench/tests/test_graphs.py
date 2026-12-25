@@ -1,19 +1,103 @@
 #!/usr/bin/env python3
-"""Tests for generate-graphs.py: charts come only from measured rows."""
+"""
+Unit tests for deterministic graph generators in crates/yip-bench.
+
+The charts must draw only measured data: every tunnel and value in a chart
+comes from wan/results/summary.csv (or, for a receiver-side run, from that
+run's rows in history.csv), and nothing is filled in for a tunnel that was
+not measured.
+"""
 
 import csv
 import sys
 import tempfile
+from pathlib import Path
 import unittest
 import xml.etree.ElementTree as ET
-from importlib.machinery import SourceFileLoader
-from pathlib import Path
 
 BENCH_DIR = Path(__file__).resolve().parent.parent
-gg = SourceFileLoader("generate_graphs", str(BENCH_DIR / "generate-graphs.py")).load_module()
+sys.path.insert(0, str(BENCH_DIR))
+
+import importlib.util
+
+_spec = importlib.util.spec_from_file_location(
+    "generate_graphs", BENCH_DIR / "generate-graphs.py"
+)
+assert _spec is not None and _spec.loader is not None
+generate_graphs_module = importlib.util.module_from_spec(_spec)
+_spec.loader.exec_module(generate_graphs_module)
+
+FIELDS = ["host_pair", "tunnel", "profile", "param", "metric", "n", "median",
+          "min", "max", "first_ts", "last_ts", "commits"]
+
+
+def write_summary(path: Path, rows):
+    with path.open("w", newline="", encoding="utf-8") as f:
+        w = csv.DictWriter(f, fieldnames=FIELDS, lineterminator="\n")
+        w.writeheader()
+        for r in rows:
+            w.writerow(r)
+
+
+def row(pair, tunnel, profile, param, med, lo, hi, n=3, last="2026-01-01T00:00:00Z"):
+    return {"host_pair": pair, "tunnel": tunnel, "profile": profile, "param": param,
+            "metric": "mbit_s", "n": str(n), "median": str(med), "min": str(lo),
+            "max": str(hi), "first_ts": last, "last_ts": last, "commits": "abc1234"}
+
+
+class TestGraphGenerators(unittest.TestCase):
+    def test_throughput_loss_chart_valid_xml(self):
+        svg_str = generate_graphs_module.generate_throughput_loss_chart()
+        root = ET.fromstring(svg_str)
+        self.assertEqual(root.tag, "{http://www.w3.org/2000/svg}svg")
+        self.assertIn("WAN TCP Goodput vs. Packet Loss", svg_str)
+
+    def test_fec_recovery_chart_valid_xml(self):
+        svg_str = generate_graphs_module.generate_fec_recovery_chart()
+        root = ET.fromstring(svg_str)
+        self.assertEqual(root.tag, "{http://www.w3.org/2000/svg}svg")
+        self.assertIn("FEC Recovery: Effective Loss vs. Injected Loss", svg_str)
+
+    def test_determinism(self):
+        for fn in (generate_graphs_module.generate_throughput_loss_chart,
+                   generate_graphs_module.generate_fec_recovery_chart):
+            self.assertEqual(fn(), fn())
+
+    def test_only_measured_tunnels_are_drawn(self):
+        with tempfile.TemporaryDirectory() as d:
+            p = Path(d) / "summary.csv"
+            pair = "Host A->Host B"
+            write_summary(p, [
+                row(pair, "yip", "loss_goodput", "injected=0pct", 100, 90, 110),
+                row(pair, "yip", "loss_goodput", "injected=5pct", 50, 40, 60),
+                row(pair, "wireguard", "loss_goodput", "injected=0pct", 200, 190, 210),
+                row(pair, "wireguard", "loss_goodput", "injected=5pct", 1, 0.5, 2),
+            ])
+            data = generate_graphs_module.load_wan_summary(p)
+            self.assertEqual(set(data["goodput"]), {"yip", "wireguard"})
+            svg = generate_graphs_module.generate_throughput_loss_chart(data)
+            for absent in ("Tailscale", "NetBird", "AmneziaWG", "WireGuard-Go", "Nebula",
+                           "ZeroTier", "n2n", "OpenZiti", "OpenVPN"):
+                self.assertNotIn(absent, svg)
+            self.assertIn("median of 3 runs", svg)
+            # No invented multipliers.
+            self.assertNotIn("\u00d7", svg)
+
+    def test_latest_host_pair_is_chosen_and_pairs_are_not_pooled(self):
+        with tempfile.TemporaryDirectory() as d:
+            p = Path(d) / "summary.csv"
+            write_summary(p, [
+                row("old", "yip", "loss_goodput", "injected=0pct", 1, 1, 1, last="2025-01-01T00:00:00Z"),
+                row("new", "yip", "loss_goodput", "injected=0pct", 7, 6, 8, last="2026-01-01T00:00:00Z"),
+            ])
+            data = generate_graphs_module.load_wan_summary(p)
+            self.assertEqual(data["host_pair"], "new")
+            self.assertEqual(data["goodput"]["yip"][0], (7.0, 6.0, 8.0))
+
+
+# ── the latest receiver-side run, from history.csv (#530) ────────────────────
 
 WAN_HEADER = ["ts", "host_pair", "commit", "tunnel", "profile", "param", "metric", "value", "conditions"]
-SCALE_HEADER = ["ts", "host_pair", "instance_type", "commit", "io", "shards", "streams", "metric", "value"]
 
 
 def write_csv(path: Path, header, rows):
@@ -24,43 +108,58 @@ def write_csv(path: Path, header, rows):
         w.writerows(rows)
 
 
-def wan_rows(commit, hosts, tunnels, ts="2026-12-01T00:00:00Z"):
+def wan_rows(commit, hosts, tunnels, ts="2026-12-01T00:00:00Z", prefix="sloss"):
+    """A receiver-side run: the sweep in both directions (sloss_*)."""
     rows = []
     for t in tunnels:
         rows.append([ts, hosts, commit, t, "tcp_throughput", "streams=1", "mbit_s", "100", "clean"])
         for pct, v in ((0, 100), (1, 50), (10, 5)):
-            rows.append([ts, hosts, commit, t, "loss_goodput", f"injected={pct}pct", "mbit_s", str(v), "netem"])
-            rows.append([ts, hosts, commit, t, "loss_effective", f"injected={pct}pct", "pct", str(pct), "netem"])
+            rows.append([ts, hosts, commit, t, f"{prefix}_goodput", f"injected={pct}pct", "mbit_s", str(v), "netem"])
+            rows.append([ts, hosts, commit, t, f"{prefix}_effective", f"injected={pct}pct", "pct", str(pct), "netem"])
+            rows.append([ts, hosts, commit, t, f"{prefix}_outside_drops", f"injected={pct}pct", "packets_try1", "0", "netem"])
     return rows
 
 
-class GraphTests(unittest.TestCase):
+class TestLatestRunCharts(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         self.root = Path(self.tmp.name)
         self.history = self.root / "crates/yip-bench/wan/results/history.csv"
-        self.scale = self.root / "crates/yip-bench/results/scale.csv"
+        self.summary = self.root / "crates/yip-bench/wan/results/summary.csv"
+        self.summary.parent.mkdir(parents=True)
+        write_summary(self.summary, [row("old", "tailscale", "loss_goodput", "injected=0pct", 1, 1, 1)])
 
     def tearDown(self):
         self.tmp.cleanup()
 
     def targets(self):
-        return {p.name: s for p, s in gg.build_targets(self.root).items()}
+        return {p.name: s for p, s in generate_graphs_module.build_targets(self.root).items()}
 
-    def test_no_data_gives_placeholders_not_numbers(self):
-        for name, svg in self.targets().items():
-            ET.fromstring(svg)
-            self.assertIn("No measured data in the repository yet", svg, name)
+    def test_no_run_gives_a_placeholder_clean_matrix(self):
+        svg = self.targets()["bench-clean-matrix.svg"]
+        ET.fromstring(svg)
+        self.assertIn("No measured data in the repository yet", svg)
 
-    def test_only_measured_tunnels_are_drawn(self):
+    def test_receiver_side_run_is_drawn_from_its_own_rows(self):
         write_csv(self.history, WAN_HEADER, wan_rows("abc1234", "A->B", ["yip", "wireguard"]))
         svgs = self.targets()
         for name in ("bench-throughput-loss.svg", "bench-fec-recovery.svg", "bench-clean-matrix.svg"):
             svg = svgs[name]
+            ET.fromstring(svg)
             self.assertIn(">yip<", svg)
             self.assertIn("WireGuard (kernel)", svg)
             for absent in ("Tailscale", "NetBird", "Nebula", "ZeroTier", "OpenZiti", "OpenVPN", "n2n"):
                 self.assertNotIn(absent, svg, f"{name} drew unmeasured {absent}")
+        self.assertIn("both directions", svgs["bench-throughput-loss.svg"])
+
+    def test_older_run_uses_the_summary(self):
+        # A run without the receiver-side sweep: the loss charts stay on
+        # summary.csv (here: only Tailscale), the clean matrix shows the run.
+        write_csv(self.history, WAN_HEADER, [r for r in wan_rows("abc1234", "A->B", ["yip"], prefix="loss")
+                                             if not r[4].endswith("_outside_drops")])
+        svgs = self.targets()
+        self.assertIn("Tailscale", svgs["bench-throughput-loss.svg"])
+        self.assertIn(">yip<", svgs["bench-clean-matrix.svg"])
 
     def test_latest_run_only(self):
         rows = wan_rows("old0000", "A->B", ["yip", "tailscale"], "2026-11-01T00:00:00Z")
@@ -72,7 +171,7 @@ class GraphTests(unittest.TestCase):
 
     def test_na_values_are_skipped(self):
         rows = wan_rows("abc1234", "A->B", ["yip"])
-        rows.append(["2026-12-01T00:00:00Z", "A->B", "abc1234", "openvpn", "loss_goodput",
+        rows.append(["2026-12-01T00:00:00Z", "A->B", "abc1234", "openvpn", "sloss_goodput",
                      "injected=10pct", "mbit_s", "NA", "netem"])
         write_csv(self.history, WAN_HEADER, rows)
         self.assertNotIn("OpenVPN", self.targets()["bench-throughput-loss.svg"])
@@ -82,25 +181,6 @@ class GraphTests(unittest.TestCase):
         svg = self.targets()["bench-throughput-loss.svg"]
         self.assertIn("Measured 2026-12-01", svg)
         self.assertIn("yip abc1234", svg)
-
-    def test_scale_chart_from_csv(self):
-        write_csv(self.scale, SCALE_HEADER, [
-            ["2026-12-01T00:00:00Z", "A->B", "c7i.8xlarge", "abc1234", io, str(s), "16", "gbit_s", str(s * 2.0)]
-            for io in ("recvmmsg", "af_xdp") for s in (1, 2, 4)
-        ])
-        svg = self.targets()["bench-multicore-scaling.svg"]
-        self.assertIn("c7i.8xlarge", svg)
-        self.assertIn("AF_XDP", svg)
-        self.assertNotIn("io_uring", svg)
-
-    def test_scale_reference_drawn_flat(self):
-        rows = [["2026-12-01T00:00:00Z", "A->B", "c7i.8xlarge", "abc1234", "recvmmsg", str(s), "32", "gbit_s", str(s)]
-                for s in (1, 2, 4)]
-        rows.append(["2026-12-01T00:00:00Z", "A->B", "c7i.8xlarge", "abc1234", "wireguard", "0", "32", "gbit_s", "9.5"])
-        write_csv(self.scale, SCALE_HEADER, rows)
-        svg = self.targets()["bench-multicore-scaling.svg"]
-        self.assertIn("WireGuard (kernel, all cores)", svg)
-        self.assertIn("80.00,125.00 485.00,125.00 890.00,125.00", svg)  # flat at 9.5 across 1,2,4
 
     def test_deterministic(self):
         write_csv(self.history, WAN_HEADER, wan_rows("abc1234", "A->B", ["yip", "wireguard"]))

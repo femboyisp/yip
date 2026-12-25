@@ -11,6 +11,27 @@ use zeroize::Zeroize;
 /// Inner payload type for gossip anti-entropy records.
 pub const INNER_TYPE_GOSSIP: u8 = 0x01;
 
+/// Inner payload type for an echo probe (`yipctl ping`, #558): the peer
+/// answers with [`INNER_TYPE_ECHO_REPLY`] carrying the same payload. Peers
+/// older than 0.3.0 drop it, which shows as loss.
+pub const INNER_TYPE_ECHO_REQUEST: u8 = 0x02;
+
+/// Inner payload type for the answer to an [`INNER_TYPE_ECHO_REQUEST`].
+pub const INNER_TYPE_ECHO_REPLY: u8 = 0x03;
+
+/// Length of an echo request or reply payload: an 8-byte probe-run id, a
+/// 2-byte sequence number (both big-endian) and an 8-byte random value
+/// drawn for each probe, so no reply can be sent before its request is
+/// read. Any other length is dropped.
+pub const ECHO_PAYLOAD_LEN: usize = 18;
+
+/// Inner payload type for opt-in mDNS / DNS-SD mesh reflection frames (#383).
+pub const INNER_TYPE_MDNS: u8 = 0x04;
+
+// Next free inner type: 0x05, kept for BERT (#557). Every inner type above
+// must stay distinct (`inner_types_are_distinct`); a peer drops any type it
+// does not know.
+
 /// Minimum valid length for an encrypted control frame:
 /// 1 (packet type) + 8 (nonce) + 16 (Poly1305 tag) + 3 (inner type + payload length header).
 pub const MIN_CONTROL_FRAME_LEN: usize = 1 + 8 + 16 + 3;
@@ -69,6 +90,11 @@ fn erase(slot: &mut Option<[u8; 32]>) {
     }
     *slot = None;
 }
+
+/// Bytes [`ControlCodec::seal`] adds around a payload: packet type (1),
+/// nonce (8), inner type and length (3), AEAD tag (16). A frame never pads
+/// below `payload + SEAL_OVERHEAD`.
+pub const SEAL_OVERHEAD: usize = 1 + 8 + 3 + 16;
 
 /// In-session encrypted control codec with uniform padding and anti-replay protection.
 pub struct ControlCodec {
@@ -334,6 +360,21 @@ impl ControlCodec {
 
 #[cfg(test)]
 mod tests {
+    /// Echo (#558) and mDNS (#383) both took 0x02 once: no two inner types
+    /// may share a value.
+    #[test]
+    fn inner_types_are_distinct() {
+        let all = [
+            super::INNER_TYPE_GOSSIP,
+            super::INNER_TYPE_ECHO_REQUEST,
+            super::INNER_TYPE_ECHO_REPLY,
+            super::INNER_TYPE_MDNS,
+        ];
+        let set: std::collections::BTreeSet<u8> = all.iter().copied().collect();
+        assert_eq!(set.len(), all.len(), "{all:?}");
+        assert!(!all.contains(&0x05), "0x05 is kept for BERT (#557)");
+    }
+
     use super::*;
 
     #[test]
@@ -360,6 +401,18 @@ mod tests {
             ControlCodec::step_from(&key, 0, None),
             rekey_control_key(&key)
         );
+    }
+
+    /// `SEAL_OVERHEAD` is exactly what an unpadded seal adds to a payload:
+    /// gossip batches over QUIC are sized from it (#533).
+    #[test]
+    fn seal_overhead_is_what_an_unpadded_seal_adds() {
+        assert_eq!(SEAL_OVERHEAD, 28);
+        let codec = ControlCodec::new([3u8; 32], [4u8; 32]);
+        for len in [0usize, 1, 100, 1134] {
+            let sealed = codec.seal(0, 1, &vec![0x5a; len], 0);
+            assert_eq!(sealed.len(), len + SEAL_OVERHEAD, "payload of {len}");
+        }
     }
 
     #[test]

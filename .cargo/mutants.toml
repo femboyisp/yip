@@ -397,6 +397,123 @@ exclude_re = [
     "bin/yipd/src/control\\.rs:.*replace run_cli_top -> Result<\\(\\), CliError> with ",
     # 54. Zeroizing Drop on Config (#484, same as #42/#43/#44: erases freed memory).
     "bin/yipd/src/config\\.rs:.*replace <impl Drop for Config>::drop with \\(\\)",
+    # 55. crates/yip-dns proven equivalent mutants (#383, #375):
+    #     - `parse_reverse_ipv6`: `(hi << 4) | lo` combines disjoint nibbles (bits 4..7 vs 0..3).
+    #     - `parse_name`: `(usize::from(len_byte & 0x3F) << 8) | usize::from(low)` combines disjoint bytes (bits 8..13 vs 0..7).
+    #     - `is_subdomain_or_equal`: `qname.len() == domain.len()` already returned on the preceding line,
+    #       so `qname.len() > domain.len()` and `>=` are mathematically identical.
+    "crates/yip-dns/src/resolver\\.rs:.*replace \\| with \\^ in parse_reverse_ipv6",
+    "crates/yip-dns/src/wire\\.rs:.*replace \\| with \\^ in parse_name",
+    "crates/yip-dns/src/split\\.rs:.*replace > with >= in is_subdomain_or_equal",
+    # 56. Unified DNS OS/syscall adapters and diagnostic-only warnings (#383, #375):
+    #     - `recover_at_start` works on the host's own /etc and /var/lib, which unit tests
+    #       must not touch. `run-netns-dns-os-adapters.sh`, which CI runs, fails without it.
+    #     - `warn_exit_node_without_os_dns` is a diagnostic-only `eprintln!` helper (same
+    #       as #46).
+    #     - `random_txid` OS-RNG fallback path (same as #52 `os_rng`).
+    "bin/yipd/src/dns/os\\.rs:.*replace recover_at_start with \\(\\)",
+    "bin/yipd/src/dns/mod\\.rs:.*(in |replace )warn_exit_node_without_os_dns",
+    "bin/yipd/src/dns/forward\\.rs:.*replace (\\^|>>) with .* in random_txid",
+    # 57. `sanitize_snapshot` fast-path guards (`stripped_fb > 0`, `stripped_split > 0`):
+    #     When `stripped == 0`, `fetch_add(0)` and `record_dns_loop_prevented(0)` are no-ops
+    #     and `SplitDnsTable::build(&local_rules, &ctrl_rules)` rebuilds the identical table.
+    "bin/yipd/src/dns/mod\\.rs:.*replace > with >= in sanitize_snapshot",
+    # 58. crates/yip-dns/src/mdns.rs proven equivalent / infinite-loop mutants (#383):
+    #     - Disjoint-bitmask `|` vs `^` (same as #4, #34, #38, #55):
+    #       encode_mdns_packet (bit 15 vs 0..14), encode_mdns_rr (bit 15 vs 0..14),
+    #       parse_mdns_name (bits 8..13 vs 0..7), parse_nsec_type_bitmaps (bits 8..15 vs 0..7).
+    #     - sha256 Ch/Maj Boolean identities: `(e & f) ^ ((!e) & g) == (e & f) | ((!e) & g)`
+    #       and `(a & b) ^ (a & c) ^ (b & c) == (a & b) | (a & c) | (b & c)`.
+    #     - split_response_packets: `rr_len > MDNS_MAX_SINGLE_RR (9000)` is strictly subsumed
+    #       by `DNS_HEADER_LEN + rr_len > MDNS_MAX_MESH_PAYLOAD (1232)`.
+    #     - synthesize_local_name_response: `NameTable` only stores non-empty single-label
+    #       RFC 1123 hostnames, so `names.by_name` returns None for empty or dotted names.
+    #     - parse_mdns_rr SRV `rdlength < 6` -> `<= 6`: any 6-byte SRV has no target name
+    #       and fails `parse_mdns_name` / `next != rdata_end` identically.
+    #     - parse_nsec_type_bitmaps `data.len() < 2` -> `<= 2`: any 2-byte block fails the
+    #       following `bitmap_len == 0 || data.len() < 2 + bitmap_len` check identically.
+    #     - parse_txt_rdata `pos += 1` -> `pos *= 1`: infinite loop when `pos == 0` and
+    #       first TXT chunk is empty (len == 0).
+    "crates/yip-dns/src/mdns\\.rs:.*replace \\| with \\^ in (encode_mdns_packet|encode_mdns_rr|parse_mdns_name|parse_nsec_type_bitmaps)",
+    "crates/yip-dns/src/mdns\\.rs:(1711|1718):.*replace \\^ with \\| in sha256",
+    "crates/yip-dns/src/mdns\\.rs:578:19:.*replace > with (==|>=) in split_response_packets",
+    "crates/yip-dns/src/mdns\\.rs:635:.*replace \\|\\| with && in synthesize_local_name_response",
+    "crates/yip-dns/src/mdns\\.rs:.*replace < with <= in parse_mdns_rr",
+    "crates/yip-dns/src/mdns\\.rs:1353:.*replace < with <= in parse_nsec_type_bitmaps",
+    "crates/yip-dns/src/mdns\\.rs:.*replace \\+= with \\*= in parse_txt_rdata",
+    # 59. bin/yipd Track 3 mDNS equivalent & OS-multicast-socket exclusions (#383):
+    #     - metrics.rs: `2 * 2 == 2 + 2 == 4` for MDNS_REFLECTED_BUCKETS; `count > 0` -> `>= 0`
+    #       in record_mdns_dropped_n / record_mdns_goodbyes_sent (fetch_add(0) is a no-op).
+    #     - mdns/state.rs: `elapsed_ms > 0` -> `>= 0` in MdnsPeerRateLimiter::allow
+    #       (0 ms elapsed adds 0 millitokens and leaves last_ms unchanged).
+    #     - mdns/socket.rs: OS UDP multicast port-5353 bind/join/send wrappers and diagnostic
+    #       eprintln! helper (`log_bind_error`), verified by privileged Linux netns tests
+    #       (`run-netns-mdns-reflector.sh`, which CI runs).
+    #     - mdns/mod.rs:
+    #       - `oversized > 0` in handle_mesh_message/handle_peer_evicted/shutdown_goodbyes:
+    #         catalog records are already bounded <= 1232 B so oversized == 0, and
+    #         `record_dropped_n(_, 0)` is an immediate no-op.
+    #       - `handle_worker_msg -> false`: prevents `WorkerMsg::Shutdown` from exiting
+    #         `run_worker_loop`, causing `MdnsHandle::shutdown()` to hang until timeout.
+    #       - `MdnsHandle::drop` / `run_worker_loop` / `drain_lan_socket` / `emit_lan_outbound`:
+    #         background thread poll loop & UDP port-5353 I/O dispatch (both WouldBlock and
+    #         Err(_) execute `break` identically in drain_lan_socket).
+    #       - `PeerManager::sync_mdns_identity` and `MdnsHandle::try_recv_mesh_outbound`:
+    #         async channel forwarding exercised end-to-end in netns tests.
+    "bin/yipd/src/metrics\\.rs:231:.*replace \\* with \\+",
+    "bin/yipd/src/metrics\\.rs:.*replace > with >= in MetricsRegistry::(record_mdns_dropped_n|record_mdns_goodbyes_sent)",
+    "bin/yipd/src/mdns/state\\.rs:.*replace > with >= in MdnsPeerRateLimiter::allow",
+    "bin/yipd/src/mdns/socket\\.rs:.*(in |replace )(log_bind_error|bind_mdns_ipv4|bind_mdns_ipv6|send_multicast_v4|send_multicast_v6)",
+    "bin/yipd/src/mdns/mod\\.rs:.*replace > with (==|<|>=) in MdnsReflectorEngine::(handle_mesh_message|handle_peer_evicted|shutdown_goodbyes)",
+    "bin/yipd/src/mdns/mod\\.rs:422:.*replace > with >= in MdnsReflectorEngine::handle_lan_packet",
+    "bin/yipd/src/mdns/mod\\.rs:.*replace handle_worker_msg -> bool with false",
+    "bin/yipd/src/mdns/mod\\.rs:.*(in |replace )(<impl Drop for MdnsHandle>::drop|run_worker_loop|drain_lan_socket|emit_lan_outbound|MdnsHandle::try_recv_mesh_outbound)",
+    "bin/yipd/src/peer_manager/mod\\.rs:.*replace PeerManager::sync_mdns_identity with \\(\\)",
+    # 60. yip-io epoll helpers (#558), equivalent:
+    #     - `EFD_NONBLOCK | EFD_CLOEXEC` and `POLLHUP | POLLERR` to `^`: each
+    #       pair is two distinct single-bit flags, so OR and XOR are equal.
+    #     - `r > 0` to `>=` in peer_hung_up: on `r == 0` (or -1) poll left
+    #       `revents` at the 0 it was set to, so the mask test is false
+    #       either way.
+    "crates/yip-io/src/epoll\\.rs:.*replace \\| with \\^ in (EventWake::new|peer_hung_up)",
+    "crates/yip-io/src/epoll\\.rs:.*replace > with >= in peer_hung_up",
+    # 61. Not equivalent, but no practical test reaches it: `fd < 0` in
+    #     EventWake::new is the eventfd(2) failure check (fd or process
+    #     limit reached); a test cannot make eventfd fail without exhausting
+    #     the process's fds.
+    "crates/yip-io/src/epoll\\.rs:.*replace < with (==|<=) in EventWake::new",
+    # 62. bin/yip-ca/src/locked_mem.rs, never compiled on the Linux runner
+    #     (cfg for another OS), so no test here can see a change: the
+    #     FreeBSD/DragonFly `exclude_from_dumps` (lines 84-85), the one for
+    #     platforms with no dump exclusion (105), and OpenBSD's MAP_FLAGS
+    #     (115). By line, because the Linux ones have the same names and are
+    #     tested.
+    "bin/yip-ca/src/locked_mem\\.rs:(84|85|105):.*exclude_from_dumps",
+    "bin/yip-ca/src/locked_mem\\.rs:115:.*replace \\| with (&|\\^)",
+    # 63. bin/yip-ca/src/locked_mem.rs, equivalent:
+    #     - `MAP_PRIVATE | MAP_ANON` to `^` (117): two distinct single-bit
+    #       flags, so OR and XOR are equal.
+    #     - `p > 0` in page_size: to `>=` differs only if
+    #       sysconf(_SC_PAGESIZE) returned 0, which it never does. To `<` or
+    #       `==` falls back to 4096, which is the page size on the x86_64
+    #       runner; with larger pages,
+    #       `the_mapping_is_whole_pages_and_holds_every_slot` fails on it.
+    "bin/yip-ca/src/locked_mem\\.rs:117:.*replace \\| with \\^",
+    "bin/yip-ca/src/locked_mem\\.rs:.*replace > with (<|==|>=) in page_size",
+    # 64. bin/yipd/src/peer_manager/cookie_limit.rs, RateTable::allow,
+    #     equivalent in practice: the slot tag is a keyed hash `| 1`, so
+    #     that it is never the 0 of an empty slot. `| 1` puts two hashes on
+    #     one tag and `^ 1` swaps them in pairs instead; either way two ids
+    #     share a tag only one time in 2^63, and `^ 1` gives 0 for one hash
+    #     in 2^64, which no test (or peer) can produce: the table is keyed
+    #     with a random key per start.
+    "bin/yipd/src/peer_manager/cookie_limit\\.rs:.*replace \\| with \\^ in RateTable::allow",
+    # 65. bin/yipd/src/peer_manager/mod.rs, apply_reload, the guard
+    #     `other != idx` to `true`: equivalent. Before this loop the reload
+    #     takes every alias that changes off its peer, so when the peer's
+    #     alias differs from the configured one it has none, and the lookup
+    #     of the new alias can only find another peer. `false` is caught.
+    "bin/yipd/src/peer_manager/mod\\.rs:.*replace match guard other != idx with true in PeerManager::apply_reload",
 ]
 
 skip_calls = ["reserve"]

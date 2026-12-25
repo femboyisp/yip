@@ -51,6 +51,7 @@ fn write_daemon_usage(out: &mut dyn std::io::Write) -> std::io::Result<()> {
         out,
         "  -c, --control <SOCKET>  UNIX domain control socket path"
     )?;
+    writeln!(out, "      --control-default <SOCKET> Control socket unless the config sets control_socket=; yipd runs without it if it cannot be opened")?;
     writeln!(out, "      --cert <PATH>       Node certificate file, overriding the config's cert= (renewals are saved there)")?;
     writeln!(out, "      --kem <ALGO>        Post-quantum KEM algorithm: mlkem768, mlkem1024, mlkem512 (default: mlkem768)")?;
     writeln!(
@@ -81,6 +82,11 @@ fn write_daemon_usage(out: &mut dyn std::io::Write) -> std::io::Result<()> {
     writeln!(
         out,
         "      --xdp-mode <MODE>   XDP driver mode: auto, generic, native, offload"
+    )?;
+    writeln!(
+        out,
+        "      --accept-dns        Resolve mesh names on this host: run the DNS stub and point\n\
+         \x20                         systemd-resolved or openresolv at it (dns_mode=auto)"
     )?;
     writeln!(out)?;
     writeln!(
@@ -129,11 +135,15 @@ fn write_daemon_usage(out: &mut dyn std::io::Write) -> std::io::Result<()> {
     )?;
     writeln!(
         out,
-        "      --allow-exit        Accept default routes (exit nodes) from the controller"
+        "      --allow-exit        Accept default routes from the controller (not installed yet, #573)"
     )?;
     writeln!(
         out,
         "      --accept-routes <cidrs> Accept these controller routes outside the mesh pool"
+    )?;
+    writeln!(
+        out,
+        "      --accept-split-dns <domains> Let the controller choose nameservers for these domains"
     )?;
     writeln!(out, "      --device <NAME>, --listen <ADDR>, --name <NAME>")?;
     writeln!(
@@ -221,7 +231,15 @@ fn write_cli_usage(subcmd: &str, out: &mut dyn std::io::Write) -> std::io::Resul
             writeln!(out)?;
             writeln!(
                 out,
-                "Send latency probes to a mesh peer through the active transport."
+                "Send echo probes to a mesh peer over its encrypted session and time the replies."
+            )?;
+            writeln!(
+                out,
+                "Probes go one every 200 ms; a peer without a session is not probed."
+            )?;
+            writeln!(
+                out,
+                "Exit status: 0 if at least one reply came back; 1 if none did, or on any error."
             )?;
             writeln!(out)?;
             writeln!(out, "Options:")?;
@@ -231,11 +249,11 @@ fn write_cli_usage(subcmd: &str, out: &mut dyn std::io::Write) -> std::io::Resul
             )?;
             writeln!(
                 out,
-                "  -n, --count <COUNT>     Number of probes to transmit [default: 4]"
+                "  -n, --count <COUNT>     Number of probes to transmit, 1 to 20 [default: 4]"
             )?;
             writeln!(
                 out,
-                "  -W, --timeout <MILLIS>  Probe response timeout in milliseconds [default: 2000]"
+                "  -W, --timeout <MILLIS>  Probe response timeout in milliseconds, up to 10000 [default: 2000]"
             )?;
             writeln!(out, "      --json              Output raw JSON")?;
             writeln!(out, "  -h, --help              Print help")?;
@@ -245,7 +263,15 @@ fn write_cli_usage(subcmd: &str, out: &mut dyn std::io::Write) -> std::io::Resul
             writeln!(out)?;
             writeln!(
                 out,
-                "Trace the multi-hop path and segment latencies across the mesh."
+                "Send one echo probe to a mesh peer and report the hop to it (direct or"
+            )?;
+            writeln!(
+                out,
+                "through its relay) with the measured round trip. No session: not probed."
+            )?;
+            writeln!(
+                out,
+                "Exit status: 0 if the peer answered; 1 if it did not, or on any error."
             )?;
             writeln!(out)?;
             writeln!(out, "Options:")?;
@@ -305,7 +331,7 @@ fn write_cli_usage(subcmd: &str, out: &mut dyn std::io::Write) -> std::io::Resul
             )?;
             writeln!(
                 out,
-                "  -m, --route-mode <MODE>   Routing mode (MeshOnly, ExitNode, SplitTunnel)"
+                "  -m, --route-mode <MODE>   Label in the ticket (MeshOnly, ExitNode, SplitTunnel);\n                            it changes no routes: a full tunnel is not supported yet"
             )?;
             writeln!(
                 out,
@@ -344,6 +370,10 @@ fn write_cli_usage(subcmd: &str, out: &mut dyn std::io::Write) -> std::io::Resul
             writeln!(
                 out,
                 "  -p, --preset <PRESET>     Preset (off, low, adaptive, hostile, custom)"
+            )?;
+            writeln!(
+                out,
+                "                            off: no fixed parity; still adds some under loss"
             )?;
             writeln!(
                 out,
@@ -564,12 +594,85 @@ fn write_cli_usage(subcmd: &str, out: &mut dyn std::io::Write) -> std::io::Resul
             writeln!(out, "      --json              Output raw JSON")?;
             writeln!(out, "  -h, --help              Print help")?;
         }
+        "rename" => {
+            writeln!(out, "Usage: yipctl rename <LABEL> [OPTIONS]")?;
+            writeln!(out)?;
+            writeln!(
+                out,
+                "Rename this node's local device DNS label (requires admin role)."
+            )?;
+            writeln!(out)?;
+            writeln!(out, "Options:")?;
+            writeln!(
+                out,
+                "  -c, --control <SOCKET>  Path to yipd UNIX control socket"
+            )?;
+            writeln!(out, "      --json              Output raw JSON")?;
+            writeln!(out, "  -h, --help              Print help")?;
+        }
+        "dns" => {
+            writeln!(out, "Usage: yipctl dns <status|lookup <NAME>> [OPTIONS]")?;
+            writeln!(out)?;
+            writeln!(
+                out,
+                "Inspect DNS stub resolver status or query the local NameTable."
+            )?;
+            writeln!(out)?;
+            writeln!(out, "Subcommands:")?;
+            writeln!(
+                out,
+                "  status                  Show active OS DNS backend, bind address, and split-DNS rules"
+            )?;
+            writeln!(
+                out,
+                "  lookup <NAME>           Look up a device label or FQDN in the daemon NameTable"
+            )?;
+            writeln!(out)?;
+            writeln!(out, "Options:")?;
+            writeln!(
+                out,
+                "  -c, --control <SOCKET>  Path to yipd UNIX control socket"
+            )?;
+            writeln!(out, "      --json              Output raw JSON")?;
+            writeln!(out, "  -h, --help              Print help")?;
+        }
+        "mdns" => {
+            writeln!(out, "Usage: yipctl mdns <status> [OPTIONS]")?;
+            writeln!(out)?;
+            writeln!(
+                out,
+                "Inspect the mDNS / DNS-SD mesh reflector. It is not ready yet and can't be switched on."
+            )?;
+            writeln!(out)?;
+            writeln!(out, "Subcommands:")?;
+            writeln!(
+                out,
+                "  status                  Show mDNS allowlist, bound LAN interfaces, and reflected services"
+            )?;
+            writeln!(out)?;
+            writeln!(out, "Options:")?;
+            writeln!(
+                out,
+                "  -c, --control <SOCKET>  Path to yipd UNIX control socket"
+            )?;
+            writeln!(out, "      --json              Output raw JSON")?;
+            writeln!(out, "  -h, --help              Print help")?;
+        }
         _ => {
             writeln!(out, "Usage: yipctl <COMMAND> [OPTIONS]")?;
             writeln!(out)?;
             writeln!(out, "Commands:")?;
             writeln!(out, "  status    Display daemon status and summary")?;
             writeln!(out, "  peers     List connected peers and statistics")?;
+            writeln!(out, "  rename    Rename this node's local device DNS label")?;
+            writeln!(
+                out,
+                "  dns       Inspect DNS stub resolver status or query the NameTable"
+            )?;
+            writeln!(
+                out,
+                "  mdns      Inspect the mDNS / DNS-SD reflector (not ready yet)"
+            )?;
             writeln!(
                 out,
                 "  config    Inspect active running daemon configuration"
@@ -597,7 +700,7 @@ fn write_cli_usage(subcmd: &str, out: &mut dyn std::io::Write) -> std::io::Resul
             writeln!(out, "  ping      Probe round-trip latency to a peer")?;
             writeln!(
                 out,
-                "  trace     Trace multi-hop path and segment latencies across mesh"
+                "  trace     Show the hop to a peer and its measured round trip"
             )?;
             writeln!(out, "  peer      Dynamically add or remove peers")?;
             writeln!(
@@ -618,8 +721,16 @@ fn write_cli_usage(subcmd: &str, out: &mut dyn std::io::Write) -> std::io::Resul
             )?;
             writeln!(out)?;
             writeln!(out, "Options:")?;
-            writeln!(out, "  -V, --version  Print version")?;
-            writeln!(out, "  -h, --help     Print help")?;
+            writeln!(
+                out,
+                "  -c, --control <SOCKET>    yipd's control socket (default /run/yipd/yip.sock)"
+            )?;
+            writeln!(
+                out,
+                "      --server-user <USER>  Also trust a socket this user serves (yipd's own user)"
+            )?;
+            writeln!(out, "  -V, --version             Print version")?;
+            writeln!(out, "  -h, --help                Print help")?;
         }
     }
     Ok(())
@@ -751,10 +862,11 @@ fn cert_renew(
 /// A CLI subcommand against the real control socket, printing to the
 /// terminal.
 fn run_client_subcommand(subcmd: &str, args: impl Iterator<Item = String>) -> std::io::Result<()> {
+    let (server_user, args) = take_server_user(args)?;
     client_subcommand(
         subcmd,
-        args,
-        &mut control::client_query,
+        args.into_iter(),
+        &mut |path, cmd| control::client_query_as(path, server_user, cmd),
         &mut std::io::stdout(),
         &mut std::io::stderr(),
         &mut |interval| {
@@ -762,6 +874,69 @@ fn run_client_subcommand(subcmd: &str, args: impl Iterator<Item = String>) -> st
             true
         },
     )
+}
+
+/// `yipctl --server-user <USER> -c <SOCKET> <COMMAND> …`: the options that
+/// apply to every command may come before it. They are moved after the
+/// command, where its own option parsing takes them.
+fn hoist_leading_options(args: Vec<String>) -> Vec<String> {
+    let mut leading = Vec::new();
+    let mut rest = args.into_iter().peekable();
+    while let Some(arg) =
+        rest.next_if(|a| matches!(a.as_str(), "--server-user" | "-c" | "--control"))
+    {
+        leading.push(arg);
+        if let Some(value) = rest.next() {
+            leading.push(value);
+        }
+    }
+    let mut out: Vec<String> = rest.next().into_iter().collect();
+    out.extend(leading);
+    out.extend(rest);
+    out
+}
+
+/// The line yipd logs when `--control <path>` replaces a different
+/// `control_socket=` from the file. (The packaged service files pass
+/// `--control-default`, which a `control_socket=` in the file overrides.)
+fn control_socket_override_note(
+    from_file: Option<&std::path::Path>,
+    from_flag: Option<&std::path::Path>,
+) -> Option<String> {
+    match (from_file, from_flag) {
+        (Some(file), Some(flag)) if file != flag => Some(format!(
+            "control_socket={} from the config is replaced by --control {}",
+            file.display(),
+            flag.display()
+        )),
+        _ => None,
+    }
+}
+
+/// `yipctl --server-user <name|uid>`, taken out of `args`: the one user
+/// besides root and the caller whose control socket yipctl trusts. It is
+/// only ever given on the command line (#567).
+fn take_server_user(
+    mut args: impl Iterator<Item = String>,
+) -> std::io::Result<(Option<u32>, Vec<String>)> {
+    let mut server_user = None;
+    let mut rest = Vec::new();
+    while let Some(arg) = args.next() {
+        if arg == "--server-user" {
+            let name = args.next().ok_or_else(|| {
+                std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "--server-user requires a user name or uid",
+                )
+            })?;
+            let uid = control::resolve_server_user(&name)
+                .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, e))?;
+            server_user = Some(uid);
+        } else {
+            rest.push(arg);
+        }
+    }
+    Ok((server_user, rest))
 }
 
 /// The daemon behind a socket path: [`control::client_query`] in
@@ -1336,6 +1511,55 @@ fn client_subcommand(
             let custom_path = positional.first().map(|s| s.as_str());
             control::reload(&mut ask, custom_path, json, out, err)
         }
+        "rename" => {
+            let label = positional.first().ok_or_else(|| {
+                std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "usage: yipctl rename <label> [--control <socket>] [--json]",
+                )
+            })?;
+            control::rename(&mut ask, label, json, out)
+        }
+        "dns" => {
+            let action = positional.first().map(|s| s.as_str()).unwrap_or("status");
+            match action {
+                "status" => control::dns_status(&mut ask, json, out),
+                "lookup" => {
+                    let name = positional.get(1).ok_or_else(|| {
+                        std::io::Error::new(
+                            std::io::ErrorKind::InvalidInput,
+                            "usage: yipctl dns lookup <name> [--control <socket>] [--json]",
+                        )
+                    })?;
+                    control::dns_lookup(&mut ask, name, json, out)
+                }
+                other => {
+                    writeln!(err, "Unknown dns action: {other}")?;
+                    Err(std::io::Error::new(
+                        std::io::ErrorKind::InvalidInput,
+                        format!("unknown dns action: {other} (valid: status, lookup)"),
+                    ))
+                }
+            }
+        }
+        "mdns" => {
+            let action = positional.first().map(|s| s.as_str()).ok_or_else(|| {
+                std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "usage: yipctl mdns status [--control <socket>] [--json]",
+                )
+            })?;
+            match action {
+                "status" => control::mdns_status(&mut ask, json, out),
+                other => {
+                    writeln!(err, "Unknown mdns action: {other}")?;
+                    Err(std::io::Error::new(
+                        std::io::ErrorKind::InvalidInput,
+                        format!("unknown mdns action: {other} (valid: status)"),
+                    ))
+                }
+            }
+        }
         "config" => control::show_config(&mut ask, json, out),
         _ => Err(std::io::Error::new(
             std::io::ErrorKind::InvalidInput,
@@ -1419,6 +1643,7 @@ fn print_cert_status(
 #[derive(Debug, Default, PartialEq, Eq)]
 pub(crate) struct DaemonOverrides {
     pub control: Option<std::path::PathBuf>,
+    pub control_default: Option<std::path::PathBuf>,
     pub cert: Option<std::path::PathBuf>,
     pub kem: Option<yip_crypto::PqKemAlgorithm>,
     pub mtu: Option<u32>,
@@ -1429,6 +1654,7 @@ pub(crate) struct DaemonOverrides {
     pub xdp: Option<bool>,
     pub xdp_ifname: Option<String>,
     pub xdp_mode: Option<String>,
+    pub accept_dns: bool,
 }
 
 pub(crate) fn parse_daemon_flags(
@@ -1444,6 +1670,14 @@ pub(crate) fn parse_daemon_flags(
                 )
             })?;
             overrides.control = Some(std::path::PathBuf::from(cpath));
+        } else if arg == "--control-default" {
+            let cpath = args.next().ok_or_else(|| {
+                std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "--control-default requires a socket path argument",
+                )
+            })?;
+            overrides.control_default = Some(std::path::PathBuf::from(cpath));
         } else if arg == "--cert" {
             let cpath = args.next().ok_or_else(|| {
                 std::io::Error::new(
@@ -1585,6 +1819,8 @@ pub(crate) fn parse_daemon_flags(
             overrides.xdp = Some(true);
         } else if arg == "--no-xdp" {
             overrides.xdp = Some(false);
+        } else if arg == "--accept-dns" {
+            overrides.accept_dns = true;
         } else if arg == "--xdp-ifname" {
             let ifname = args.next().ok_or_else(|| {
                 std::io::Error::new(
@@ -1680,6 +1916,8 @@ fn exit_code(result: std::io::Result<()>, err: &mut dyn std::io::Write) -> std::
         // The reader went away (`yipctl status | head`): not an error, as
         // for any other Unix tool.
         Err(e) if e.kind() == std::io::ErrorKind::BrokenPipe => ExitCode::SUCCESS,
+        // Already printed (a ping with no reply, an unreachable trace).
+        Err(e) if control::is_result_failure(&e) => ExitCode::FAILURE,
         Err(e) if control::is_write_failure(&e) => {
             let _ = writeln!(err, "yipd: {e}");
             ExitCode::FAILURE
@@ -1688,6 +1926,15 @@ fn exit_code(result: std::io::Result<()>, err: &mut dyn std::io::Write) -> std::
             let _ = writeln!(err, "Error: {e:?}");
             ExitCode::FAILURE
         }
+    }
+}
+
+/// `SIGHUP` reloads the config file instead of killing the daemon (#567).
+/// Installed before the file is first read: a `SIGHUP` during start is
+/// held for the first tick.
+fn install_sighup() {
+    if let Err(e) = yipd::peer_manager::install_sighup() {
+        eprintln!("yipd: warning: cannot handle SIGHUP ({e}); a SIGHUP will stop yipd");
     }
 }
 
@@ -1707,6 +1954,7 @@ fn run() -> std::io::Result<()> {
         .unwrap_or(false);
 
     if is_yipctl {
+        let mut args = hoist_leading_options(args.collect()).into_iter();
         match args.next().as_deref() {
             Some("--version") | Some("-V") => return print_version(&mut out),
             Some("--help") | Some("-h") | None => return write_cli_usage("", &mut out),
@@ -1727,6 +1975,9 @@ fn run() -> std::io::Result<()> {
             Some("crypto") => return run_client_subcommand("crypto", args),
             Some("xdp") => return run_client_subcommand("xdp", args),
             Some("reload") => return run_client_subcommand("reload", args),
+            Some("rename") => return run_client_subcommand("rename", args),
+            Some("dns") => return run_client_subcommand("dns", args),
+            Some("mdns") => return run_client_subcommand("mdns", args),
             Some("config") => return run_client_subcommand("config", args),
             Some("genkey") | Some("--genkey") => return genkey(&mut out),
             Some(name @ ("addr" | "--addr")) => return print_addr(name, args.next(), &mut out),
@@ -1762,10 +2013,14 @@ fn run() -> std::io::Result<()> {
         Some("crypto") => run_client_subcommand("crypto", args),
         Some("xdp") => run_client_subcommand("xdp", args),
         Some("reload") => run_client_subcommand("reload", args),
+        Some("rename") => run_client_subcommand("rename", args),
+        Some("dns") => run_client_subcommand("dns", args),
+        Some("mdns") => run_client_subcommand("mdns", args),
         Some("config") => run_client_subcommand("config", args),
         Some("--version") | Some("-V") => print_version(&mut out),
         Some("--help") | Some("-h") => write_daemon_usage(&mut out),
         Some("--control") => {
+            install_sighup();
             let url = args.next().ok_or_else(|| {
                 std::io::Error::new(
                     std::io::ErrorKind::InvalidInput,
@@ -1773,6 +2028,7 @@ fn run() -> std::io::Result<()> {
                 )
             })?;
             let cli = yipd::ctrl_state::parse_cli_control(url, &mut args)?;
+            yipd::dns::os::recover_at_start();
             let config =
                 yipd::ctrl_state::cli_config(&cli, &yipd::ctrl_client::enroll_with_controller)?;
             tunnel::run(config)
@@ -1789,7 +2045,11 @@ fn run() -> std::io::Result<()> {
             ))
         }
         Some(path) => {
+            install_sighup();
             let overrides = parse_daemon_flags(&mut args)?;
+            // Before the config is read: a crashed run may have left the
+            // host without a working resolver, also if DNS is off now.
+            yipd::dns::os::recover_at_start();
 
             let text = std::fs::read_to_string(path)?;
             let mut config =
@@ -1797,35 +2057,28 @@ fn run() -> std::io::Result<()> {
                     eprintln!("yipd: {notice}")
                 })?;
             config.config_path = Some(std::path::PathBuf::from(path));
-            if let Some(sock_path) = overrides.control {
-                config.control_socket = Some(sock_path);
+            if let Some(note) = control_socket_override_note(
+                config.control_socket.as_deref(),
+                overrides.control.as_deref(),
+            ) {
+                eprintln!("yipd: {note}");
             }
-            if let Some(kem) = overrides.kem {
-                config.kem = kem;
+            yipd::config::CliOverrides {
+                control_socket: overrides.control,
+                control_default: overrides.control_default,
+                kem: overrides.kem,
+                mtu: overrides.mtu,
+                metrics_listen: overrides.metrics_listen,
+                shards: overrides.shards,
+                crypto_workers: overrides.crypto_workers,
+                driver: overrides.driver,
+                xdp: overrides.xdp,
+                xdp_ifname: overrides.xdp_ifname,
+                xdp_mode: overrides.xdp_mode,
             }
-            if let Some(mtu) = overrides.mtu {
-                config.mtu = Some(mtu);
-            }
-            if let Some(maddr) = overrides.metrics_listen {
-                config.metrics_listen = Some(maddr);
-            }
-            if let Some(shards) = overrides.shards {
-                config.shards = shards;
-            }
-            if let Some(cw) = overrides.crypto_workers {
-                config.crypto_workers = cw;
-            }
-            if let Some(driver) = overrides.driver {
-                config.driver = Some(driver);
-            }
-            if let Some(xdp) = overrides.xdp {
-                config.xdp = xdp;
-            }
-            if let Some(ifname) = overrides.xdp_ifname {
-                config.xdp_ifname = Some(ifname);
-            }
-            if let Some(mode) = overrides.xdp_mode {
-                config.xdp_mode = Some(mode);
+            .apply_to(&mut config);
+            if overrides.accept_dns {
+                config.set_accept_dns()?;
             }
             yipd::ctrl_state::prepare(
                 &mut config,
@@ -2481,6 +2734,84 @@ mod tests {
             ),
             "{e}"
         );
+        // It names the setting that opens a socket, which has no default.
+        assert!(e.to_string().contains("control_socket="), "{e}");
+    }
+
+    #[test]
+    fn a_control_flag_over_a_different_file_socket_is_logged() {
+        use std::path::Path;
+        let note = control_socket_override_note(
+            Some(Path::new("/run/me/ctl.sock")),
+            Some(Path::new("/run/yipd/yip.sock")),
+        )
+        .unwrap();
+        assert_eq!(
+            note,
+            "control_socket=/run/me/ctl.sock from the config is replaced by --control /run/yipd/yip.sock"
+        );
+        let same = Some(Path::new("/run/yipd/yip.sock"));
+        assert_eq!(control_socket_override_note(same, same), None);
+        assert_eq!(control_socket_override_note(None, same), None);
+        assert_eq!(control_socket_override_note(same, None), None);
+    }
+
+    #[test]
+    fn options_before_the_command_are_moved_after_it() {
+        let v = |a: &[&str]| a.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        assert_eq!(
+            hoist_leading_options(v(&["--server-user", "yip", "status"])),
+            v(&["status", "--server-user", "yip"])
+        );
+        assert_eq!(
+            hoist_leading_options(v(&["--server-user", "998", "-c", "/s", "peers", "--json"])),
+            v(&["peers", "--server-user", "998", "-c", "/s", "--json"])
+        );
+        assert_eq!(
+            hoist_leading_options(v(&["status", "--json"])),
+            v(&["status", "--json"])
+        );
+        assert_eq!(hoist_leading_options(v(&["--help"])), v(&["--help"]));
+        // A flag with no command after it is left for the command parser.
+        assert_eq!(
+            hoist_leading_options(v(&["--server-user", "yip"])),
+            v(&["--server-user", "yip"])
+        );
+    }
+
+    #[test]
+    fn server_user_is_taken_from_anywhere_in_the_arguments() {
+        let args = |a: &[&str]| a.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        let (uid, rest) =
+            take_server_user(args(&["-c", "/s", "--server-user", "998", "--json"]).into_iter())
+                .unwrap();
+        assert_eq!(uid, Some(998));
+        assert_eq!(rest, args(&["-c", "/s", "--json"]));
+        let (uid, rest) = take_server_user(args(&["--server-user", "root"]).into_iter()).unwrap();
+        assert_eq!((uid, rest.len()), (Some(0), 0));
+        let (uid, _) = take_server_user(args(&["--json"]).into_iter()).unwrap();
+        assert_eq!(uid, None, "no default: only the flag names one");
+        let e =
+            take_server_user(args(&["--server-user", "no-such-user-567"]).into_iter()).unwrap_err();
+        assert!(
+            e.to_string().contains("no such user 'no-such-user-567'"),
+            "{e}"
+        );
+        let e = take_server_user(args(&["--server-user"]).into_iter()).unwrap_err();
+        assert!(e.to_string().contains("--server-user requires"), "{e}");
+        // An unknown user fails before any socket is tried.
+        let e = run_client_subcommand(
+            "status",
+            args(&[
+                "-c",
+                "/nonexistent/yipd-test.sock",
+                "--server-user",
+                "no-such-user-567",
+            ])
+            .into_iter(),
+        )
+        .unwrap_err();
+        assert!(e.to_string().contains("no such user"), "{e}");
     }
 
     #[test]
@@ -2752,6 +3083,14 @@ mod tests {
         let overrides_reset = parse_daemon_flags(&mut args_reset.into_iter()).unwrap();
         assert_eq!(overrides_reset.driver.as_deref(), Some("epoll"));
         assert_eq!(overrides_reset.xdp, Some(false));
+        assert!(!overrides_reset.accept_dns);
+    }
+
+    #[test]
+    fn test_parse_daemon_flags_accept_dns() {
+        let args = vec!["--accept-dns".to_string()];
+        let overrides = parse_daemon_flags(&mut args.into_iter()).unwrap();
+        assert!(overrides.accept_dns);
     }
 
     #[test]
@@ -2827,6 +3166,9 @@ mod tests {
             ),
             ("xdp", "Usage: yipctl xdp <status|set> [OPTIONS]"),
             ("reload", "Usage: yipctl reload [CONFIG_FILE] [OPTIONS]"),
+            ("rename", "Usage: yipctl rename <LABEL> [OPTIONS]"),
+            ("dns", "Usage: yipctl dns <status|lookup <NAME>> [OPTIONS]"),
+            ("mdns", "Usage: yipctl mdns <status> [OPTIONS]"),
             ("config", "Usage: yipctl config [get] [OPTIONS]"),
             ("cert", "Usage: yipctl <COMMAND> [OPTIONS]"),
             ("", "Usage: yipctl <COMMAND> [OPTIONS]"),
@@ -2837,7 +3179,7 @@ mod tests {
         }
         let mut full = Vec::new();
         write_cli_usage("", &mut full).unwrap();
-        assert_eq!(String::from_utf8(full).unwrap().lines().count(), 25);
+        assert_eq!(String::from_utf8(full).unwrap().lines().count(), 30);
         let mut out = Vec::new();
         write_daemon_usage(&mut out).unwrap();
         let text = String::from_utf8(out).unwrap();
@@ -2961,7 +3303,7 @@ mod tests {
             r.result.as_ref().unwrap();
             assert!(
                 r.out.contains(&format!(
-                    "2 packets transmitted, 1 received, {line}\x1b[0m\n"
+                    "2 probes transmitted, 1 received, {line}\x1b[0m\n"
                 )),
                 "{loss}: {}",
                 r.out
@@ -3129,6 +3471,41 @@ mod tests {
             &mut |_| false,
         );
         assert_eq!(r.unwrap_err().kind(), std::io::ErrorKind::BrokenPipe);
+    }
+
+    #[test]
+    fn client_subcommand_rename_dispatches_and_requires_label() {
+        let mut seen = Vec::new();
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        client_subcommand(
+            "rename",
+            ["beta", "-c", SOCK].into_iter().map(String::from),
+            &mut |_, cmd| {
+                seen.push(format!("{cmd:?}"));
+                Ok(serde_json::from_str(ACK).unwrap())
+            },
+            &mut out,
+            &mut err,
+            &mut |_| false,
+        )
+        .unwrap();
+        assert_eq!(seen.len(), 1);
+        assert!(
+            seen[0].contains("Rename") && seen[0].contains("beta"),
+            "{seen:?}"
+        );
+
+        let missing = client_subcommand(
+            "rename",
+            ["-c", SOCK].into_iter().map(String::from),
+            &mut |_, _| Ok(serde_json::from_str(ACK).unwrap()),
+            &mut out,
+            &mut err,
+            &mut |_| false,
+        )
+        .unwrap_err();
+        assert_eq!(missing.kind(), std::io::ErrorKind::InvalidInput);
     }
 
     fn ticket_reply(ok: bool, endpoint: bool, qr: &str) -> String {
@@ -3312,7 +3689,7 @@ mod tests {
             out: Some("\x1b[1;32m●\x1b[0m \x1b[1myipd\x1b[0m v9.9.9\n\
              \x20 Device:     \x1b[1myip0\x1b[0m\n\
              \x20 Mesh IPv6:  \x1b[36mfd00::1\x1b[0m\n\
-             \x20 CA Gating:  \x1b[32mEnforced (Root Ed25519) — Zero-Trust Admission\x1b[0m\n\
+             \x20 CA Gating:  \x1b[33munknown (daemon did not report it)\x1b[0m\n\
              \x20 Uptime:     5s\n\
              \x20 Peers:      0 configured\n"),
             err: "",
@@ -3369,10 +3746,10 @@ mod tests {
             sent: &[r#"{"cmd":"list_peers"}"#],
             fails: None,
             out: Some("\x1b[1;4mPEER                                    ENDPOINT               RTT      STATE         TRANSPORT        CERT       TX / RX                  FEC PARITY FEC RECOVERED\x1b[0m\n\
-             fd00::1 (pal)                           192.0.2.1:51820        12 ms    \x1b[32mestablished\x1b[0m   udp              \x1b[32mCA Valid\x1b[0m   2.0 KiB / 3.00 MiB       25%        1 pkts      \n\
+             fd00::1 (pal)                           192.0.2.1:51820        12 ms    \x1b[32mestablished\x1b[0m   udp              \x1b[32mCA valid\x1b[0m   2.0 KiB / 3.00 MiB       25%        1 pkts      \n\
              \x20 allowed_ips: 10.0.0.0/24, 10.1.0.0/24\n\
-             fd00::2                                 none                   --       \x1b[33mhandshaking\x1b[0m   udp              \x1b[32mCA Valid\x1b[0m   4.0 KiB / 3.00 MiB       25%        2 pkts      \n\
-             fd00::3                                 192.0.2.3:51820        12 ms    \x1b[90midle\x1b[0m          udp              \x1b[32mCA Valid\x1b[0m   6.0 KiB / 3.00 MiB       25%        3 pkts      \n"),
+             fd00::2                                 none                   --       \x1b[33mhandshaking\x1b[0m   udp              \x1b[32mCA valid\x1b[0m   4.0 KiB / 3.00 MiB       25%        2 pkts      \n\
+             fd00::3                                 192.0.2.3:51820        12 ms    \x1b[90midle\x1b[0m          udp              \x1b[32mCA valid\x1b[0m   6.0 KiB / 3.00 MiB       25%        3 pkts      \n"),
             err: "",
         },
         QueryCase {
@@ -3426,12 +3803,12 @@ mod tests {
             daemon: "full",
             sent: &[r#"{"cmd":"ping_peer","count":3,"peer_node_id":"fd00::2","timeout_ms":500}"#],
             fails: None,
-            out: Some("\x1b[1mPING\x1b[0m \x1b[36mfd00::2\x1b[0m (192.0.2.2:51820): 56 data bytes\n\
-             64 bytes from fd00::2: seq=1 time=1.25 ms\n\
-             64 bytes from fd00::2: seq=2 time=3.75 ms\n\
+            out: Some("\x1b[1mPING\x1b[0m \x1b[36mfd00::2\x1b[0m (192.0.2.2:51820): echo probes over the session\n\
+             reply from fd00::2: seq=1 time=1.250 ms\n\
+             reply from fd00::2: seq=2 time=3.750 ms\n\
              \n\
              --- fd00::2 ping statistics ---\n\
-             3 packets transmitted, 2 received, \x1b[31m33.3% packet loss\x1b[0m\n\
+             3 probes transmitted, 2 received, \x1b[31m33.3% packet loss\x1b[0m\n\
              rtt min/avg/max/stddev = 1.25/2.50/3.75/0.50 ms\n"),
             err: "",
         },
@@ -3440,13 +3817,13 @@ mod tests {
             args: &["ping", "fd00::2", "--count", "2", "--timeout", "100"],
             daemon: "bare",
             sent: &[r#"{"cmd":"ping_peer","count":2,"peer_node_id":"fd00::2","timeout_ms":100}"#],
-            fails: None,
-            out: Some("\x1b[1mPING\x1b[0m \x1b[36mfd00::2\x1b[0m (overlay-mesh): 56 data bytes\n\
+            fails: Some((std::io::ErrorKind::Other, "no reply")),
+            out: Some("\x1b[1mPING\x1b[0m \x1b[36mfd00::2\x1b[0m (overlay-mesh): echo probes over the session\n\
              Request timeout for seq 1\n\
              Request timeout for seq 2\n\
              \n\
              --- fd00::2 ping statistics ---\n\
-             2 packets transmitted, 0 received, \x1b[31m100.0% packet loss\x1b[0m\n"),
+             2 probes transmitted, 0 received, \x1b[31m100.0% packet loss\x1b[0m\n"),
             err: "",
         },
         QueryCase {
@@ -3455,12 +3832,12 @@ mod tests {
             daemon: "full",
             sent: &[r#"{"cmd":"ping_peer","count":4,"peer_node_id":"","timeout_ms":2000}"#],
             fails: None,
-            out: Some("\x1b[1mPING\x1b[0m \x1b[36mfd00::2\x1b[0m (192.0.2.2:51820): 56 data bytes\n\
-             64 bytes from fd00::2: seq=1 time=1.25 ms\n\
-             64 bytes from fd00::2: seq=2 time=3.75 ms\n\
+            out: Some("\x1b[1mPING\x1b[0m \x1b[36mfd00::2\x1b[0m (192.0.2.2:51820): echo probes over the session\n\
+             reply from fd00::2: seq=1 time=1.250 ms\n\
+             reply from fd00::2: seq=2 time=3.750 ms\n\
              \n\
              --- fd00::2 ping statistics ---\n\
-             3 packets transmitted, 2 received, \x1b[31m33.3% packet loss\x1b[0m\n\
+             3 probes transmitted, 2 received, \x1b[31m33.3% packet loss\x1b[0m\n\
              rtt min/avg/max/stddev = 1.25/2.50/3.75/0.50 ms\n"),
             err: "",
         },
@@ -3470,6 +3847,26 @@ mod tests {
             daemon: "full",
             sent: &[r#"{"cmd":"ping_peer","count":4,"peer_node_id":"fd00::2","timeout_ms":2000}"#],
             fails: None,
+            out: None,
+            err: "",
+        },
+        QueryCase {
+            // No reply: the JSON is printed and the exit status fails (#558).
+            name: "ping-json-no-reply",
+            args: &["ping", "fd00::2", "--json"],
+            daemon: "bare",
+            sent: &[r#"{"cmd":"ping_peer","count":4,"peer_node_id":"fd00::2","timeout_ms":2000}"#],
+            fails: Some((std::io::ErrorKind::Other, "no reply")),
+            out: None,
+            err: "",
+        },
+        QueryCase {
+            // Not reachable: the same for a trace.
+            name: "trace-json-unreachable",
+            args: &["trace", "fd00::3", "--json"],
+            daemon: "bare",
+            sent: &[r#"{"cmd":"trace_path","peer_node_id":"fd00::3"}"#],
+            fails: Some((std::io::ErrorKind::Other, "unreachable")),
             out: None,
             err: "",
         },
@@ -3508,9 +3905,9 @@ mod tests {
             args: &["trace", "fd00::3"],
             daemon: "bare",
             sent: &[r#"{"cmd":"trace_path","peer_node_id":"fd00::3"}"#],
-            fails: None,
+            fails: Some((std::io::ErrorKind::Other, "unreachable")),
             out: Some("traceroute to fd00::3 (1 hops max):\n\
-             \x20 \x1b[1;31m* * * Destination unreachable (session not established or peer offline)\x1b[0m\n"),
+             \x20 \x1b[1;31m* * * not probed\x1b[0m\n"),
             err: "",
         },
         QueryCase {
@@ -4023,10 +4420,16 @@ mod tests {
              \x20 RX Ring Drops:           2\n\
              \x20 TX Ring Drops:           3\n\
              \x20 Completion Ring Drops:   4\n\
+             \x20 RX Invalid Descs:        0\n\
+             \x20 TX Ring Empty (kicks):   0\n\
              \n\
              \x1b[1mTraffic Counters:\x1b[0m\n\
              \x20 RX:                      5 pkts (7 B)\n\
-             \x20 TX:                      6 pkts (8 B)\n"),
+             \x20 TX:                      6 pkts (8 B)\n\
+             \x20 RX Rejected:             0 malformed, 0 not for this host, 0 martian source, 0 bad UDP checksum (dropped)\n\
+             \x20 TX via Kernel Socket:    0 (ring full 0, frame build failed 0, ring stalled 0)\n\
+             \x20 TX Send Errors:          0\n\
+             \x20 Multi-buffer Frames:     rx 0 tx 0\n"),
             err: "",
         },
         QueryCase {
@@ -4040,7 +4443,7 @@ mod tests {
              \x20 Configured Mode:         auto\n\
              \x20 Bound Mode:              generic\n\
              \x20 Attached BPF Mode:       skb\n\
-             \x20 Zero-Copy:               \x1b[33munsupported (using skb copy or fallback)\x1b[0m\n\
+             \x20 Zero-Copy:               \x1b[33mnot in use (copy mode or fallback)\x1b[0m\n\
              \x20 Queues:                  1 (offloaded queues: none)\n\
              \n\
              \x1b[1mUMEM Shared Memory Pool:\x1b[0m\n\
@@ -4054,10 +4457,16 @@ mod tests {
              \x20 RX Ring Drops:           0\n\
              \x20 TX Ring Drops:           0\n\
              \x20 Completion Ring Drops:   0\n\
+             \x20 RX Invalid Descs:        0\n\
+             \x20 TX Ring Empty (kicks):   0\n\
              \n\
              \x1b[1mTraffic Counters:\x1b[0m\n\
              \x20 RX:                      0 pkts (0 B)\n\
-             \x20 TX:                      0 pkts (0 B)\n"),
+             \x20 TX:                      0 pkts (0 B)\n\
+             \x20 RX Rejected:             0 malformed, 0 not for this host, 0 martian source, 0 bad UDP checksum (dropped)\n\
+             \x20 TX via Kernel Socket:    0 (ring full 0, frame build failed 0, ring stalled 0)\n\
+             \x20 TX Send Errors:          0\n\
+             \x20 Multi-buffer Frames:     rx 0 tx 0\n"),
             err: "",
         },
         QueryCase {
@@ -4530,7 +4939,7 @@ mod tests {
                 r#"{"ok":true,"version":"9.9.9","node_addr":"fd00::1","device":"yip0","public_key":"","listen_port":0,"network_id":"","peers_count":0,"uptime_secs":5,"ca_status":null,"spsc_queue_drops":0}"#
             }
             ("full", "list_peers") => {
-                r#"{"ok":true,"peers":[{"public_key":[1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1],"alias":"pal","endpoint":"192.0.2.1:51820","node_addr":"fd00::1","state":"established","last_activity_ms":5,"tx_bytes":2048,"rx_bytes":3145728,"tx_packets":10,"rx_packets":20,"fec_recovered":1,"transport":"udp","rtt_ms":12,"fec_ratio_pct":25,"cert_status":"CA Valid","allowed_ips":["10.0.0.0/24","10.1.0.0/24"]},{"public_key":[2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2],"alias":"","endpoint":null,"node_addr":"fd00::2","state":"handshaking","last_activity_ms":5,"tx_bytes":4096,"rx_bytes":3145728,"tx_packets":10,"rx_packets":20,"fec_recovered":2,"transport":"udp","rtt_ms":null,"fec_ratio_pct":25,"cert_status":"CA Valid"},{"public_key":[3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3],"endpoint":"192.0.2.3:51820","node_addr":"fd00::3","state":"idle","last_activity_ms":5,"tx_bytes":6144,"rx_bytes":3145728,"tx_packets":10,"rx_packets":20,"fec_recovered":3,"transport":"udp","rtt_ms":12,"fec_ratio_pct":25,"cert_status":"CA Valid"}]}"#
+                r#"{"ok":true,"peers":[{"public_key":[1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1],"alias":"pal","endpoint":"192.0.2.1:51820","node_addr":"fd00::1","state":"established","last_activity_ms":5,"tx_bytes":2048,"rx_bytes":3145728,"tx_packets":10,"rx_packets":20,"fec_recovered":1,"transport":"udp","rtt_ms":12,"fec_ratio_pct":25,"cert_status":"CA valid","allowed_ips":["10.0.0.0/24","10.1.0.0/24"]},{"public_key":[2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2],"alias":"","endpoint":null,"node_addr":"fd00::2","state":"handshaking","last_activity_ms":5,"tx_bytes":4096,"rx_bytes":3145728,"tx_packets":10,"rx_packets":20,"fec_recovered":2,"transport":"udp","rtt_ms":null,"fec_ratio_pct":25,"cert_status":"CA valid"},{"public_key":[3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3],"endpoint":"192.0.2.3:51820","node_addr":"fd00::3","state":"idle","last_activity_ms":5,"tx_bytes":6144,"rx_bytes":3145728,"tx_packets":10,"rx_packets":20,"fec_recovered":3,"transport":"udp","rtt_ms":12,"fec_ratio_pct":25,"cert_status":"CA valid"}]}"#
             }
             ("bare", "list_peers") => r#"{"ok":true,"peers":[]}"#,
             ("full", "ping_peer") => {
@@ -4558,11 +4967,11 @@ mod tests {
                 r#"{"ok":true,"preset":"off","buckets":[],"cover_interval_ms":null,"cover_burst_max":0,"jitter_max_ms":0,"authentic_bytes_tx":0,"padding_bytes_tx":0,"decoy_packets_tx":0,"decoy_bytes_tx":0,"padding_ratio_pct":0.0}"#
             }
             ("full", "get_routes") => {
-                r#"{"ok":true,"routes":[{"prefix":"fd00::2/128","next_hop":"fd00::2","peer_name":"pal","direct":true,"mtu":1400,"margin":80,"metric":1},{"prefix":"10.9.0.0/16","next_hop":"fd00::3","peer_name":"far","direct":false,"mtu":1280,"margin":120,"metric":5}]}"#
+                r#"{"ok":true,"routes":[{"prefix":"fd00::2/128","next_hop":"fd00::2","peer_name":"pal","direct":true,"mtu":1400,"margin":80,"metric":1},{"prefix":"10.9.0.0/16","next_hop":"fd00::3","peer_name":"far","direct":false,"relayed":true,"mtu":1280,"margin":120,"metric":5}]}"#
             }
             ("bare", "get_routes") => r#"{"ok":true,"routes":[]}"#,
             ("full", "get_topology") => {
-                r#"{"ok":true,"topology":{"nodes":[{"id":"a","label":"me","ip":"fd00::1","is_self":true,"is_relay":true,"rtt_ms":0.0,"kem_algo":"mlkem768","rx_bytes":0,"tx_bytes":0},{"id":"b","label":"relay","ip":"fd00::2","is_self":false,"is_relay":true,"rtt_ms":4.25,"kem_algo":"mlkem1024","rx_bytes":1,"tx_bytes":2},{"id":"c","label":"pal","ip":"fd00::3","is_self":false,"is_relay":false,"rtt_ms":30.5,"kem_algo":"none","rx_bytes":1,"tx_bytes":2}],"links":[{"source":"a","target":"b","direct":true,"rtt_ms":4.25,"metric":1,"latency_category":"Optimal"},{"source":"b","target":"c","direct":false,"rtt_ms":26.25,"metric":3,"latency_category":"Normal"},{"source":"a","target":"c","direct":false,"rtt_ms":300.0,"metric":9,"latency_category":"Elevated"}],"total_peers":2,"direct_peers":1,"relay_peers":1,"avg_rtt_ms":17.375}}"#
+                r#"{"ok":true,"topology":{"nodes":[{"id":"a","label":"me","ip":"fd00::1","is_self":true,"is_relay":true,"rtt_ms":0.0,"kem_algo":"mlkem768","rx_bytes":0,"tx_bytes":0},{"id":"b","label":"relay","ip":"fd00::2","is_self":false,"is_relay":true,"rtt_ms":4.25,"kem_algo":"mlkem1024","rx_bytes":1,"tx_bytes":2},{"id":"c","label":"pal","ip":"fd00::3","is_self":false,"is_relay":false,"rtt_ms":30.5,"kem_algo":"none","rx_bytes":1,"tx_bytes":2}],"links":[{"source":"a","target":"b","direct":true,"rtt_ms":4.25,"metric":1,"latency_category":"Optimal"},{"source":"b","target":"c","direct":false,"relayed":true,"rtt_ms":26.25,"metric":3,"latency_category":"Normal"},{"source":"a","target":"c","direct":false,"relayed":true,"rtt_ms":300.0,"metric":9,"latency_category":"Elevated"}],"total_peers":2,"direct_peers":1,"relay_peers":1,"avg_rtt_ms":17.375}}"#
             }
             ("bare", "get_topology") => {
                 r#"{"ok":true,"topology":{"nodes":[{"id":"","label":"me","ip":"fd00::1","is_self":true,"is_relay":false,"rtt_ms":0.0,"kem_algo":"","rx_bytes":0,"tx_bytes":0}],"links":[],"total_peers":0,"direct_peers":0,"relay_peers":0,"avg_rtt_ms":0.0}}"#
@@ -4604,27 +5013,242 @@ mod tests {
     const ODD: &str = r#"{"ok":true,"routes":[]}"#;
 
     const TOP_FRAMES: &str = "\x1b[?25l\x1b[2J\x1b[H\x1b[1;36myipctl top\x1b[0m — \x1b[1myipd\x1b[0m v9.9.9 (Uptime: 1h 2m 5s)\n\
-        Device: \x1b[1myip0\x1b[0m  Node: \x1b[36mfd00::1\x1b[0m  Peers: \x1b[1;32m3\x1b[0m  CA: \x1b[32mEnforced (Zero-Trust)\x1b[0m  Total Healed: \x1b[1;32m6 pkts\x1b[0m\n\
+        Device: \x1b[1myip0\x1b[0m  Node: \x1b[36mfd00::1\x1b[0m  Peers: \x1b[1;32m3\x1b[0m  Total Healed: \x1b[1;32m6 pkts\x1b[0m\n\
         Throughput:  \x1b[34mTX:\x1b[0m [\x1b[34m░░░░░░░░░░░░░░░░░░░░\x1b[0m]      0 bps (Total: 12.0 KiB)\n\
         \x20            \x1b[35mRX:\x1b[0m [\x1b[35m░░░░░░░░░░░░░░░░░░░░\x1b[0m]      0 bps (Total: 9.00 MiB)\n\
         ──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────\n\
         \x1b[1;4mPEER                                    ENDPOINT               RTT      STATE         TRANSPORT        CERT       TX / RX                  FEC PARITY FEC RECOVERED\x1b[0m\n\
-        fd00::1                                 192.0.2.1:51820        12 ms    \x1b[32mestablished\x1b[0m   udp              \x1b[32mCA Valid\x1b[0m   2.0 KiB / 3.00 MiB       25%        1 pkts      \n\
-        fd00::2                                 none                   --       \x1b[33mhandshaking\x1b[0m   udp              \x1b[32mCA Valid\x1b[0m   4.0 KiB / 3.00 MiB       25%        2 pkts      \n\
-        fd00::3                                 192.0.2.3:51820        12 ms    \x1b[90midle\x1b[0m          udp              \x1b[32mCA Valid\x1b[0m   6.0 KiB / 3.00 MiB       25%        3 pkts      \n\
+        fd00::1                                 192.0.2.1:51820        12 ms    \x1b[32mestablished\x1b[0m   udp              \x1b[32mCA valid\x1b[0m   2.0 KiB / 3.00 MiB       25%        1 pkts      \n\
+        fd00::2                                 none                   --       \x1b[33mhandshaking\x1b[0m   udp              \x1b[32mCA valid\x1b[0m   4.0 KiB / 3.00 MiB       25%        2 pkts      \n\
+        fd00::3                                 192.0.2.3:51820        12 ms    \x1b[90midle\x1b[0m          udp              \x1b[32mCA valid\x1b[0m   6.0 KiB / 3.00 MiB       25%        3 pkts      \n\
         ──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────\n\
-        \x1b[1m[● MESH HEALTHY]\x1b[0m  Zero TCP Retransmissions  |  Reed-Solomon FEC: \x1b[1;32mActive (100% loss concealment)\x1b[0m\n\
+        1/3 peers established  |  Reed-Solomon FEC: \x1b[1;32m6 packets repaired\x1b[0m\n\
         \x1b[2J\x1b[H\x1b[1;36myipctl top\x1b[0m — \x1b[1myipd\x1b[0m v9.9.9 (Uptime: 1h 2m 5s)\n\
-        Device: \x1b[1myip0\x1b[0m  Node: \x1b[36mfd00::1\x1b[0m  Peers: \x1b[1;32m3\x1b[0m  CA: \x1b[32mEnforced (Zero-Trust)\x1b[0m  Total Healed: \x1b[1;32m6 pkts\x1b[0m\n\
+        Device: \x1b[1myip0\x1b[0m  Node: \x1b[36mfd00::1\x1b[0m  Peers: \x1b[1;32m3\x1b[0m  Total Healed: \x1b[1;32m6 pkts\x1b[0m\n\
         Throughput:  \x1b[34mTX:\x1b[0m [\x1b[34m░░░░░░░░░░░░░░░░░░░░\x1b[0m]      0 bps (Total: 12.0 KiB)\n\
         \x20            \x1b[35mRX:\x1b[0m [\x1b[35m░░░░░░░░░░░░░░░░░░░░\x1b[0m]      0 bps (Total: 9.00 MiB)\n\
         ──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────\n\
         \x1b[1;4mPEER                                    ENDPOINT               RTT      STATE         TRANSPORT        CERT       TX / RX                  FEC PARITY FEC RECOVERED\x1b[0m\n\
-        fd00::1                                 192.0.2.1:51820        12 ms    \x1b[32mestablished\x1b[0m   udp              \x1b[32mCA Valid\x1b[0m   2.0 KiB / 3.00 MiB       25%        1 pkts      \n\
-        fd00::2                                 none                   --       \x1b[33mhandshaking\x1b[0m   udp              \x1b[32mCA Valid\x1b[0m   4.0 KiB / 3.00 MiB       25%        2 pkts      \n\
-        fd00::3                                 192.0.2.3:51820        12 ms    \x1b[90midle\x1b[0m          udp              \x1b[32mCA Valid\x1b[0m   6.0 KiB / 3.00 MiB       25%        3 pkts      \n\
+        fd00::1                                 192.0.2.1:51820        12 ms    \x1b[32mestablished\x1b[0m   udp              \x1b[32mCA valid\x1b[0m   2.0 KiB / 3.00 MiB       25%        1 pkts      \n\
+        fd00::2                                 none                   --       \x1b[33mhandshaking\x1b[0m   udp              \x1b[32mCA valid\x1b[0m   4.0 KiB / 3.00 MiB       25%        2 pkts      \n\
+        fd00::3                                 192.0.2.3:51820        12 ms    \x1b[90midle\x1b[0m          udp              \x1b[32mCA valid\x1b[0m   6.0 KiB / 3.00 MiB       25%        3 pkts      \n\
         ──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────\n\
-        \x1b[1m[● MESH HEALTHY]\x1b[0m  Zero TCP Retransmissions  |  Reed-Solomon FEC: \x1b[1;32mActive (100% loss concealment)\x1b[0m\n";
+        1/3 peers established  |  Reed-Solomon FEC: \x1b[1;32m6 packets repaired\x1b[0m\n";
 
     const TOP_ODD: &str = "\x1b[?25l\x1b[2J\x1b[HWaiting for daemon telemetry...\n";
+
+    #[test]
+    fn client_subcommand_dns_dispatch_and_validation() {
+        let mut pause = |_| false;
+
+        // 1. `dns status` sends ControlCmd::DnsStatus and renders human output.
+        let mut seen_cmds = Vec::new();
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        let mut query = |_sock: &std::path::Path, cmd: control::ControlCmd| {
+            seen_cmds.push(cmd);
+            Ok(control::ControlResponse::DnsStatus {
+                ok: true,
+                enabled: true,
+                listen_addr: Some("[fd12::1]:53".into()),
+                os_backend: "resolv-conf".into(),
+                mesh_domain: "yip.internal".into(),
+                fallback_upstreams: vec!["1.1.1.1:53".into()],
+                split_rules: vec![control::SplitDnsRuleInfo {
+                    domain: "corp.example".into(),
+                    upstreams: vec!["10.0.0.53:53".into()],
+                    origin: "local".into(),
+                }],
+            })
+        };
+        client_subcommand(
+            "dns",
+            ["status".to_owned()].into_iter(),
+            &mut query,
+            &mut out,
+            &mut err,
+            &mut pause,
+        )
+        .unwrap();
+        assert_eq!(seen_cmds, vec![control::ControlCmd::DnsStatus]);
+        let text = String::from_utf8(out).unwrap();
+        assert!(text.contains("resolv-conf"), "{text}");
+        assert!(text.contains("corp.example"), "{text}");
+        assert!(text.contains("local"), "{text}");
+
+        // 2. `dns lookup alpha --json` sends ControlCmd::DnsLookup and outputs JSON.
+        let mut seen_cmds = Vec::new();
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        let mut query = |_sock: &std::path::Path, cmd: control::ControlCmd| {
+            seen_cmds.push(cmd);
+            Ok(control::ControlResponse::DnsLookup {
+                ok: true,
+                query: "alpha".into(),
+                found: true,
+                canonical_name: Some("alpha".into()),
+                fqdn: Some("alpha.yip.internal".into()),
+                ipv6: Some("fd12::1".into()),
+                ipv4: Some("10.99.0.1".into()),
+                source: Some("ca_pinned".into()),
+            })
+        };
+        client_subcommand(
+            "dns",
+            ["lookup".to_owned(), "alpha".to_owned(), "--json".to_owned()].into_iter(),
+            &mut query,
+            &mut out,
+            &mut err,
+            &mut pause,
+        )
+        .unwrap();
+        assert_eq!(
+            seen_cmds,
+            vec![control::ControlCmd::DnsLookup {
+                name: "alpha".into()
+            }]
+        );
+        let json_out = String::from_utf8(out).unwrap();
+        assert!(
+            json_out.contains("\"fqdn\": \"alpha.yip.internal\""),
+            "{json_out}"
+        );
+
+        // 3. `dns lookup` without `<name>` returns InvalidInput without querying.
+        let mut queried = false;
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        let mut query = |_sock: &std::path::Path, _cmd: control::ControlCmd| {
+            queried = true;
+            Ok(control::ControlResponse::Ack {
+                ok: true,
+                message: String::new(),
+            })
+        };
+        let res = client_subcommand(
+            "dns",
+            ["lookup".to_owned()].into_iter(),
+            &mut query,
+            &mut out,
+            &mut err,
+            &mut pause,
+        );
+        assert!(res.is_err());
+        assert_eq!(res.unwrap_err().kind(), std::io::ErrorKind::InvalidInput);
+        assert!(!queried);
+    }
+
+    #[test]
+    fn client_subcommand_mdns_dispatch_and_validation() {
+        let mut pause = |_| false;
+
+        // 1. `mdns status` sends ControlCmd::MdnsStatus and renders human output.
+        let mut seen_cmds = Vec::new();
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        let mut query = |_sock: &std::path::Path, cmd: control::ControlCmd| {
+            seen_cmds.push(cmd);
+            Ok(control::ControlResponse::MdnsStatus {
+                ok: true,
+                enabled: true,
+                services: vec!["_ssh._tcp".into()],
+                interfaces: vec!["eth0".into()],
+                reflected_services: vec![control::MdnsServiceInfo {
+                    service_type: "_ssh._tcp".into(),
+                    instance: "host-b._ssh._tcp.local".into(),
+                    host: "desktop-2.local".into(),
+                    port: 22,
+                    peer_node_id: "bb".repeat(16),
+                }],
+            })
+        };
+        client_subcommand(
+            "mdns",
+            ["status".to_owned()].into_iter(),
+            &mut query,
+            &mut out,
+            &mut err,
+            &mut pause,
+        )
+        .unwrap();
+        assert_eq!(seen_cmds, vec![control::ControlCmd::MdnsStatus]);
+        let text = String::from_utf8(out).unwrap();
+        assert!(text.contains("mDNS Status:"), "{text}");
+        assert!(text.contains("_ssh._tcp"), "{text}");
+        assert!(text.contains("eth0"), "{text}");
+        assert!(text.contains("desktop-2.local:22"), "{text}");
+
+        // 2. `mdns status --json` outputs JSON.
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        let mut query = |_sock: &std::path::Path, _cmd: control::ControlCmd| {
+            Ok(control::ControlResponse::MdnsStatus {
+                ok: true,
+                enabled: true,
+                services: vec!["_ssh._tcp".into()],
+                interfaces: vec!["eth0".into()],
+                reflected_services: Vec::new(),
+            })
+        };
+        client_subcommand(
+            "mdns",
+            ["status".to_owned(), "--json".to_owned()].into_iter(),
+            &mut query,
+            &mut out,
+            &mut err,
+            &mut pause,
+        )
+        .unwrap();
+        let json_out = String::from_utf8(out).unwrap();
+        assert!(json_out.contains("\"_ssh._tcp\""), "{json_out}");
+
+        // 3. Missing subcommand (`mdns`) returns InvalidInput without querying.
+        let mut queried = false;
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        let mut query = |_sock: &std::path::Path, _cmd: control::ControlCmd| {
+            queried = true;
+            Ok(control::ControlResponse::Ack {
+                ok: true,
+                message: String::new(),
+            })
+        };
+        let res = client_subcommand(
+            "mdns",
+            std::iter::empty(),
+            &mut query,
+            &mut out,
+            &mut err,
+            &mut pause,
+        );
+        assert!(res.is_err());
+        assert_eq!(res.unwrap_err().kind(), std::io::ErrorKind::InvalidInput);
+        assert!(!queried);
+
+        // 4. Unknown subcommand (`mdns bogus`) returns InvalidInput without querying.
+        let mut queried = false;
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        let mut query = |_sock: &std::path::Path, _cmd: control::ControlCmd| {
+            queried = true;
+            Ok(control::ControlResponse::Ack {
+                ok: true,
+                message: String::new(),
+            })
+        };
+        let res = client_subcommand(
+            "mdns",
+            ["bogus".to_owned()].into_iter(),
+            &mut query,
+            &mut out,
+            &mut err,
+            &mut pause,
+        );
+        assert!(res.is_err());
+        assert_eq!(res.unwrap_err().kind(), std::io::ErrorKind::InvalidInput);
+        assert!(!queried);
+        assert!(String::from_utf8(err)
+            .unwrap()
+            .contains("Unknown mdns action: bogus"));
+    }
 }

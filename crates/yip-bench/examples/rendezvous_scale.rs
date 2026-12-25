@@ -116,6 +116,7 @@ fn hex(bytes: &[u8]) -> String {
 /// A root set with one CA key, signed by that key.
 fn root_set_hex(ca: &SigningKey) -> String {
     let mut rs = RootSet {
+        pq_keys: Default::default(),
         roots: vec![(
             ca.verifying_key().to_bytes(),
             SocketAddr::from(([192, 0, 2, 1], 443)),
@@ -161,6 +162,7 @@ fn member_record(ca: &SigningKey, net: [u8; 16], n: usize, m: usize, now_secs: u
         cert,
         endpoints: vec![],
         seq: now_secs * 1000,
+        tags: Vec::new(),
         sig: [0u8; 64],
     };
     rec.sig = yip_membership::record::sign(

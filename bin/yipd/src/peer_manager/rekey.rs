@@ -25,7 +25,8 @@ impl PeerManager {
     /// `RelaySend`'s own fate is `relay_wrap`'s, moot for the inner one).
     fn push_rekey_egress(&mut self, idx: usize, dg: EgressDatagram, via_relay: bool) {
         if via_relay {
-            if let Some(d) = self.relay_wrap(idx, dg.bytes) {
+            if let Some(mut d) = self.relay_wrap(idx, dg.bytes) {
+                d.df_clear = dg.df_clear;
                 self.egress.push(d);
             }
         } else {
@@ -108,12 +109,10 @@ impl PeerManager {
             // #34: frame the msg1 payload as [ts || cert] (see begin_handshake).
             let payload = crate::handshake::frame_init_payload(&cert);
             let kem = self.peers[idx].kem;
-            let remote_pq_ek = self.peers[idx].pq_public_key.as_deref().or_else(|| {
-                self.membership
-                    .as_ref()
-                    .and_then(|m| m.record_for(&pubkey))
-                    .and_then(|rec| rec.cert.pq_encaps_key())
-            });
+            let remote_pq_ek = self.peers[idx]
+                .pq_public_key
+                .as_deref()
+                .or_else(|| self.membership.as_ref().and_then(|m| m.pq_key_for(&pubkey)));
             #[cfg(test)]
             let test_ek_holder;
             #[cfg(test)]
@@ -162,19 +161,13 @@ impl PeerManager {
                 init_pkt: init_pkt.clone(),
                 started_ms: now_ms,
                 last_sent_ms: now_ms,
+                sent_us: (self.ping_clock)(),
                 retry_ms,
                 target,
             });
             epochs.force_rekey = false;
-            let pkts = if init_pkt.len() > 1400 {
-                yip_wire::fragment::chunk_handshake_datagram(
-                    &init_pkt,
-                    1400,
-                    self.junk_rng.next_u64() as u32,
-                )
-            } else {
-                vec![init_pkt]
-            };
+            let frag_len = handshake_frag_len_for(self.max_egress_len);
+            let pkts = handshake_packets(&init_pkt, frag_len, &mut self.junk_rng);
             for p in pkts {
                 if relay {
                     if let Some(d) = self.relay_wrap(idx, p) {
@@ -185,6 +178,7 @@ impl PeerManager {
                         fate: 0,
                         dst: target,
                         bytes: p,
+                        df_clear: true,
                     });
                 }
             }
@@ -221,15 +215,8 @@ impl PeerManager {
         // Resend the SAME `init_pkt` verbatim, relay-wrapped when `relay`
         // (a `relay_wrap` `None` skips this send only — the round stays in
         // flight and retries again next tick), else direct to `target`.
-        let pkts = if pkt.len() > 1400 {
-            yip_wire::fragment::chunk_handshake_datagram(
-                &pkt,
-                1400,
-                self.junk_rng.next_u64() as u32,
-            )
-        } else {
-            vec![pkt]
-        };
+        let frag_len = handshake_frag_len_for(self.max_egress_len);
+        let pkts = handshake_packets(&pkt, frag_len, &mut self.junk_rng);
         for p in pkts {
             if relay {
                 if let Some(d) = self.relay_wrap(idx, p) {
@@ -240,6 +227,7 @@ impl PeerManager {
                     fate: 0,
                     dst: target,
                     bytes: p,
+                    df_clear: true,
                 });
             }
         }
@@ -257,7 +245,7 @@ impl PeerManager {
     /// Trigger immediate on-demand session rekeying for a peer without traffic interruption (#185).
     pub fn trigger_rekey(&mut self, target: &str, now_ms: u64) -> Result<String, String> {
         let idx = self
-            .find_peer_index_by_id(target)
+            .peer_index_for_command(target)?
             .ok_or_else(|| format!("peer '{target}' not found in mesh routing table"))?;
 
         let relay = self.peers[idx].relay;
@@ -303,12 +291,10 @@ impl PeerManager {
             .unwrap_or_default();
         let payload = crate::handshake::frame_init_payload(&cert);
         let kem = self.peers[idx].kem;
-        let remote_pq_ek = self.peers[idx].pq_public_key.as_deref().or_else(|| {
-            self.membership
-                .as_ref()
-                .and_then(|m| m.record_for(&pubkey))
-                .and_then(|rec| rec.cert.pq_encaps_key())
-        });
+        let remote_pq_ek = self.peers[idx]
+            .pq_public_key
+            .as_deref()
+            .or_else(|| self.membership.as_ref().and_then(|m| m.pq_key_for(&pubkey)));
         #[cfg(test)]
         let test_ek_holder;
         #[cfg(test)]
@@ -356,6 +342,7 @@ impl PeerManager {
                     init_pkt: init_pkt.clone(),
                     started_ms: now_ms,
                     last_sent_ms: now_ms,
+                    sent_us: (self.ping_clock)(),
                     retry_ms,
                     target: target_ep,
                 });
@@ -364,15 +351,8 @@ impl PeerManager {
             _ => unreachable!(),
         };
 
-        let pkts = if init_pkt.len() > 1400 {
-            yip_wire::fragment::chunk_handshake_datagram(
-                &init_pkt,
-                1400,
-                self.junk_rng.next_u64() as u32,
-            )
-        } else {
-            vec![init_pkt]
-        };
+        let frag_len = handshake_frag_len_for(self.max_egress_len);
+        let pkts = handshake_packets(&init_pkt, frag_len, &mut self.junk_rng);
         for p in pkts {
             if relay {
                 if let Some(d) = self.relay_wrap(idx, p) {
@@ -383,6 +363,7 @@ impl PeerManager {
                     fate: 0,
                     dst: target_ep,
                     bytes: p,
+                    df_clear: true,
                 });
             }
         }
@@ -423,7 +404,9 @@ impl PeerManager {
     /// 3. `!self.accept_fresh_init(idx, &init_ts)` (#34): `init_ts` is not
     ///    strictly newer than the greatest label we have accepted from this
     ///    peer in a session-building Init — a stale/replayed Init, or a
-    ///    backwards-clock peer. SILENT DROP (`DispatchOut::None`): unlike the
+    ///    backwards-clock peer. Direct: answered with a cookie (#566), which
+    ///    lets a backwards-clock peer through on its retry; relayed: SILENT
+    ///    DROP (`DispatchOut::None`). Unlike the
     ///    retired age gate, this does NOT fall back to resending
     ///    `cached_resp` — a stale-ts Init is either an attacker replay or a
     ///    clock regression, and either way it gets no reply. Case 1 above
@@ -454,6 +437,8 @@ impl PeerManager {
         resp_pkt: Vec<u8>,
         init_ts: [u8; 12],
         init_eph: [u8; 32],
+        cookie_issued: Option<u64>,
+        init_len: usize,
         now_ms: u64,
     ) -> DispatchOut<'_> {
         self.rekey_init_core(
@@ -462,6 +447,8 @@ impl PeerManager {
             resp_pkt,
             init_eph,
             init_ts,
+            cookie_issued,
+            init_len,
             src,
             false,
             now_ms,
@@ -489,6 +476,8 @@ impl PeerManager {
         resp_pkt: Vec<u8>,
         init_eph: [u8; 32],
         init_ts: [u8; 12],
+        cookie_issued: Option<u64>,
+        init_len: usize,
         direct_src: SocketAddr,
         via_relay: bool,
         now_ms: u64,
@@ -500,6 +489,7 @@ impl PeerManager {
         };
 
         if self.peers[idx].cached_resp_init_eph == Some(init_eph) {
+            self.note_repeated_init(idx, init_ts, cookie_issued, now_ms);
             return match self.peers[idx].cached_resp.clone() {
                 Some(resp) => {
                     self.egress.clear();
@@ -509,6 +499,7 @@ impl PeerManager {
                             fate: 0,
                             dst: peer_addr,
                             bytes: resp,
+                            df_clear: true,
                         },
                         via_relay,
                     );
@@ -527,6 +518,7 @@ impl PeerManager {
         };
 
         if let Some(cached) = epochs.answer_init_again(&init_eph, now_ms) {
+            self.note_repeated_init(idx, init_ts, cookie_issued, now_ms);
             self.egress.clear();
             self.push_rekey_egress(
                 idx,
@@ -534,6 +526,7 @@ impl PeerManager {
                     fate: 0,
                     dst: peer_addr,
                     bytes: cached,
+                    df_clear: true,
                 },
                 via_relay,
             );
@@ -550,8 +543,18 @@ impl PeerManager {
         // `handle_rekey_init`'s doc comment (case 3) for why this is a
         // silent drop rather than the retired age gate's cached-resp
         // fallback.
-        if !self.accept_fresh_init(idx, &init_ts) {
-            return DispatchOut::None;
+        //
+        // #566: on the direct path the miss may be answered with a cookie
+        // instead (`cookie_on_stale`), which a valid one echoed inside msg1 then stands in for
+        // (see `init_ts_gate`): a peer whose clock went back can rekey. A
+        // relayed Init's source is the relay, which a cookie cannot vouch
+        // for, so it stays a silent drop.
+        let verdict = self.init_ts_gate(idx, &init_ts, cookie_issued);
+        if verdict == super::handshake::InitTs::Miss {
+            if via_relay {
+                return DispatchOut::None;
+            }
+            return self.answer_stale_init(direct_src, &init_eph, init_len, now_ms);
         }
 
         // NOTE: `session_obf_key` (the outer anti-DPI wrap key, keyed off
@@ -567,6 +570,9 @@ impl PeerManager {
             self.data_symbol_size,
         ));
         dp.set_clock_offset(self.fresh_clock_offset());
+        if self.data_symbol_pinned {
+            dp.pin_symbol_size();
+        }
         if self.num_shards > 1 {
             dp.set_shard(self.shard_id, self.num_shards);
         }
@@ -583,7 +589,7 @@ impl PeerManager {
         }
         // #34: record the accepted label so a replay of this same round (or
         // anything older) can never be re-accepted.
-        self.peers[idx].last_accepted_init_ts = Some(init_ts);
+        self.record_accepted_init(idx, init_ts, verdict, now_ms);
 
         self.egress.clear();
         self.push_rekey_egress(
@@ -592,6 +598,7 @@ impl PeerManager {
                 fate: 0,
                 dst: peer_addr,
                 bytes: resp_pkt,
+                df_clear: true,
             },
             via_relay,
         );
@@ -689,6 +696,8 @@ impl PeerManager {
             rk.target
         };
 
+        // Read before `read_response` consumes the handshake.
+        let first_init = rk.hs.cookie_rebuilds() == 0;
         let (established, responder_payload) = match rk.hs.read_response(dg) {
             Ok(t) => t,
             Err(e) => {
@@ -696,18 +705,28 @@ impl PeerManager {
                 return DispatchOut::None;
             }
         };
+        let (responder_payload, observed) =
+            crate::handshake::parse_resp_payload(&responder_payload);
         if !self.is_root(self.peers[idx].pubkey)
-            && !self.responder_cert_ok(&responder_payload, self.peers[idx].pubkey)
+            && !self.responder_cert_ok(responder_payload, self.peers[idx].pubkey)
         {
             eprintln!("peer_manager: rekey responder cert rejected");
             return DispatchOut::None;
         }
-        if let Some(cert) = Cert::decode(&responder_payload) {
+        if let Some(cert) = Cert::decode(responder_payload) {
             self.peers[idx].admitted_cert_not_after = Some(cert.not_after);
-            self.route_table_v4
-                .set_cert_routes_from_cert(self.peers[idx].pubkey, &cert);
+            self.install_cert_routes(self.peers[idx].pubkey, &cert);
         }
-        self.peers[idx].rtt_ms = Some(now_ms.saturating_sub(rk.last_sent_ms) as u32);
+        // A direct rekey refreshes the peer's report of our address (#527);
+        // through a relay, what a responder reports is not where we are.
+        if !via_relay {
+            self.learn_reflexive(idx, observed, now_ms);
+        }
+        // Only a rekey Init sent once, and not rebuilt for a cookie, times
+        // a round trip (#558); otherwise the RTT measured before stays.
+        if first_init && rk.last_sent_ms == rk.started_ms {
+            self.record_rtt(idx, Some((self.ping_clock)().saturating_sub(rk.sent_us)));
+        }
 
         let conn_tag = conn_tag_from_keys(&established.auth_key, &established.hp_key);
         let mut dp = Box::new(DataPlane::new(
@@ -719,6 +738,9 @@ impl PeerManager {
             self.data_symbol_size,
         ));
         dp.set_clock_offset(self.fresh_clock_offset());
+        if self.data_symbol_pinned {
+            dp.pin_symbol_size();
+        }
         if self.num_shards > 1 {
             dp.set_shard(self.shard_id, self.num_shards);
         }
@@ -767,7 +789,7 @@ impl PeerManager {
         self.by_tag.remove(&old_tag);
         self.by_tag.insert(conn_tag, idx);
         self.record_new_epoch(idx);
-        self.metrics.record_rekey();
+        self.note_rekey();
         self.metrics.set_current_epoch(new_epoch);
 
         if self.egress.is_empty() {
@@ -1013,6 +1035,7 @@ mod tests {
                 init_pkt: init_pkt.clone(),
                 started_ms: 100,
                 last_sent_ms: 100,
+                sent_us: 0,
                 retry_ms: 1000,
                 target: ep_b,
             });
@@ -1141,6 +1164,7 @@ mod tests {
                 init_pkt: init_pkt.clone(),
                 started_ms: 100,
                 last_sent_ms: 100,
+                sent_us: 0,
                 retry_ms: 1000,
                 target: ep_b,
             });
@@ -1270,6 +1294,7 @@ mod tests {
                 init_pkt: init_pkt.clone(),
                 started_ms: 100,
                 last_sent_ms: 100,
+                sent_us: 0,
                 retry_ms: 1000,
                 target: ep_b,
             });
@@ -1400,10 +1425,12 @@ mod tests {
             &init_payload_with_ts(t_stale, &[]),
         )
         .unwrap();
-        match pm_b.on_udp(ep_a, &init_pkt_stale, 100_000) {
-            DispatchOut::None => {}
-            _ => panic!("a stale-ts rekey Init must be dropped"),
-        }
+        let out = pm_b.on_udp(ep_a, &init_pkt_stale, 100_000);
+        assert_cookie_reply_only(
+            &out,
+            ep_a,
+            "a stale-ts rekey Init gets at most a cookie (#566)",
+        );
         assert_eq!(
             pm_b.peers[0].last_accepted_init_ts,
             Some(t_fresh),
@@ -1509,6 +1536,7 @@ mod tests {
                 init_pkt: init_pkt.clone(),
                 started_ms: 100,
                 last_sent_ms: 100,
+                sent_us: 0,
                 retry_ms: 1000,
                 target: ep_b,
             });
@@ -1519,6 +1547,7 @@ mod tests {
             fate: 0,
             dst: ep_b,
             bytes: init_pkt,
+            df_clear: false,
         }];
         pm_a.obf_egress(&mut dgs);
         let wrapped_init = dgs[0].bytes.clone();

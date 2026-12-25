@@ -175,12 +175,27 @@ pub(crate) fn dummy_tun_pkt() -> Vec<u8> {
 
 // ── #34: handshake anti-replay test helpers ─────────────────────────────
 
-/// Build a msg1 app payload `[ts || cert]` with an EXPLICIT, caller-chosen
+/// Build a plain msg1 app payload `[form || ts || cert]` with an EXPLICIT, caller-chosen
 /// `ts` label — the test-only counterpart of `handshake::frame_init_payload`
 /// (which always stamps `now_tai64n()`), needed to hand-craft stale/fresh
 /// Inits deterministically.
 pub(super) fn init_payload_with_ts(ts: [u8; crate::handshake::TAI64N_LEN], cert: &[u8]) -> Vec<u8> {
-    let mut out = ts.to_vec();
+    let mut out = vec![crate::handshake::INIT_FORM_PLAIN];
+    out.extend_from_slice(&ts);
+    out.extend_from_slice(cert);
+    out
+}
+
+/// The cookie-echoing counterpart of [`init_payload_with_ts`] (#566):
+/// `[form || ts || cookie || cert]`.
+pub(super) fn init_payload_with_ts_and_cookie(
+    ts: [u8; crate::handshake::TAI64N_LEN],
+    cookie: &[u8],
+    cert: &[u8],
+) -> Vec<u8> {
+    let mut out = vec![crate::handshake::INIT_FORM_COOKIE];
+    out.extend_from_slice(&ts);
+    out.extend_from_slice(cookie);
     out.extend_from_slice(cert);
     out
 }
@@ -487,6 +502,7 @@ impl MockRdv {
             fate: 0,
             dst: self.server,
             bytes,
+            df_clear: false,
         }
     }
 }
@@ -612,6 +628,7 @@ pub(super) fn membership_trusting_ca_via_roots(ca: &SigningKey, local_pub: [u8; 
     let own_sign = SigningKey::from_bytes(&[201u8; 32]);
     let own_cert = mk_cert(ca, local_pub, own_sign.verifying_key().to_bytes());
     let roots = RootSet {
+        pq_keys: Default::default(),
         roots: vec![(ca_pub, "10.0.0.99:51820".parse().unwrap())],
         version: 0,
         ca_sig: [0u8; 64],
@@ -852,6 +869,7 @@ pub(super) fn mk_cert(ca: &SigningKey, member_pubkey: [u8; 32], member_sign_pub:
 
 pub(super) fn empty_roots() -> RootSet {
     RootSet {
+        pq_keys: Default::default(),
         roots: vec![],
         version: 0,
         ca_sig: [0u8; 64],
@@ -891,6 +909,7 @@ pub(super) fn mk_record(
         cert,
         endpoints,
         seq,
+        tags: Vec::new(),
         sig: [0u8; 64],
     };
     let body = record_signing_body(&r);
@@ -1191,5 +1210,32 @@ pub(super) fn answer_peer_lookups(
             continue;
         };
         let _ = pm.on_udp(d.dst, &rdv_bytes(&answer), now_ms);
+    }
+}
+
+thread_local! {
+    /// Replaces the wall clock (`now_secs`) on this test thread: certs
+    /// expire without waiting for them.
+    pub(crate) static TEST_WALL_SECS: std::cell::Cell<Option<u64>> =
+        const { std::cell::Cell::new(None) };
+}
+
+/// #566: a stale-timestamp Init is answered by at most one cookie reply to
+/// where it came from, never by a handshake response. Panics with `why`
+/// otherwise. (Plaintext types only: callers run without obfuscation.)
+pub(super) fn assert_cookie_reply_only(out: &DispatchOut<'_>, src: SocketAddr, why: &str) {
+    let egress: &[EgressDatagram] = match out {
+        DispatchOut::None => &[],
+        DispatchOut::Udp(e) => e,
+        _ => panic!("{why}"),
+    };
+    assert!(egress.len() <= 1, "{why}");
+    for d in egress {
+        assert_eq!(
+            d.bytes.first(),
+            Some(&(PacketType::HandshakeCookie as u8)),
+            "{why}"
+        );
+        assert_eq!(d.dst, src, "{why}");
     }
 }

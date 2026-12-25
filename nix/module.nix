@@ -39,6 +39,18 @@ in
       '';
     };
 
+    controlSocket = mkOption {
+      type = types.nullOr types.str;
+      default = "/run/yipd/yip.sock";
+      description = ''
+        yipd's control socket, passed as `--control-default`: the config's
+        `control_socket=` wins, and if the socket cannot be opened yipd logs
+        it and runs without one. Root and yipd's own user control yipd;
+        members of the `yip` group read its status (`yipctl status`, `peers`).
+        `null` opens no control socket; `systemctl reload yipd` works either way.
+      '';
+    };
+
     certFile = mkOption {
       type = types.nullOr types.str;
       default = null;
@@ -113,9 +125,17 @@ in
               "--cert"
               cfg.certFile
             ]
+            ++ lib.optionals (cfg.controlSocket != null) [
+              "--control-default"
+              cfg.controlSocket
+            ]
           );
+          # `systemctl reload yipd`: SIGHUP re-reads the config.
+          ExecReload = "${pkgs.coreutils}/bin/kill -HUP $MAINPID";
           Restart = "always";
           RestartSec = "3s";
+          # yipd gives itself 45 s to put routes and DNS back after SIGTERM.
+          TimeoutStopSec = 50;
 
           CapabilityBoundingSet = [
             "CAP_NET_ADMIN"

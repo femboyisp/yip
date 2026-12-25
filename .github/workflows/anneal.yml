@@ -1,0 +1,65 @@
+---
+# Verifies the Lean proof units under verify/anneal/ (Receipt v3, untainted).
+# Only functions whose source file builds with core/std alone can be captured by
+# cargo-anneal 0.2.0-alpha.19 (no --extern support). The #490 targets that are
+# not eligible (yip-wire, yip-obf, yip-io SPSC ring math, the yip-transport FEC
+# bitset) and the reason for each are listed in verify/anneal/README.md.
+name: Anneal Formal Verification
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'verify/anneal/**'
+      - 'crates/yip-transport/src/gf256.rs'
+      - 'crates/yip-transport/src/pmtu.rs'
+      - '.github/workflows/anneal.yml'
+  pull_request:
+    paths:
+      - 'verify/anneal/**'
+      - 'crates/yip-transport/src/gf256.rs'
+      - 'crates/yip-transport/src/pmtu.rs'
+      - '.github/workflows/anneal.yml'
+  schedule:
+    - cron: '0 4 * * 1'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+# A newer push to a PR cancels the older run. Every other run gets its own
+# group: per commit for pushes and schedules, per run for manual dispatches.
+# With cancel-in-progress off, a run sharing a group would still cancel a
+# *pending* one, so a merge or a nightly run could drop another commit's run.
+concurrency:
+  group: anneal-${{ github.event_name }}-${{ github.ref }}-${{ github.event_name == 'pull_request' && 'pr' || github.event_name == 'workflow_dispatch' && github.run_id || github.sha }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  anneal-verify:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+
+      - name: Install bubblewrap sandbox for untainted Receipt v3 elaboration
+        run: |
+          sudo rm -f /etc/apt/sources.list.d/microsoft-prod.* && sudo apt-get update
+          sudo apt-get install -y --no-install-recommends bubblewrap
+
+      - name: Cache cargo-anneal binary and Lean/MIR toolchain
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/bin/cargo-anneal
+            ~/.cache/anneal
+          key: ${{ runner.os }}-anneal-0.2.0-alpha.19
+
+      - name: Install cargo-anneal and toolchain
+        run: |
+          if ! command -v cargo-anneal >/dev/null 2>&1; then
+            cargo install cargo-anneal --version 0.2.0-alpha.19 --locked
+          fi
+          cargo-anneal setup
+
+      - name: Verify all Anneal proof units (untainted Receipt v3)
+        run: ./verify/anneal/run-anneal.sh

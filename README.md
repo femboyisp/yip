@@ -3,7 +3,7 @@
 <img src="assets/yip.png" alt="yip logo" width="340" />
 
 **Low-latency P2P mesh VPN in Rust.**<br/>
-*Reed-Solomon FEC loss immunity • Multi-core sharded data plane • Decentralized threshold PKI • Anti-DPI TLS mimicry*
+*Reed-Solomon FEC loss recovery • Multi-core sharded data plane • Decentralized threshold PKI • Anti-DPI TLS mimicry*
 
 <p align="center">
   <a href="https://crates.io/crates/yip-mesh"><img src="https://img.shields.io/crates/v/yip-mesh.svg?logo=rust" alt="Crates.io" /></a>
@@ -13,7 +13,7 @@
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-AGPL--3.0-blue.svg" alt="License: AGPL-3.0" /></a>
   <a href="https://www.rust-lang.org"><img src="https://img.shields.io/badge/rust-1.89%2B-orange.svg" alt="Rust 1.89+" /></a>
   <a href="docs/01-getting-started.md"><img src="https://img.shields.io/badge/platform-linux-lightgrey.svg" alt="Platform: Linux" /></a>
-  <a href="bin/yipd/tests/run-multi-dpi-oracle.sh"><img src="https://img.shields.io/badge/dpi%20oracle-4%20engines%20clean-brightgreen.svg" alt="DPI Oracle" /></a>
+  <a href="bin/yipd/tests/run-multi-dpi-oracle.sh"><img src="https://img.shields.io/badge/dpi%20oracle-4%20engines%2C%20stock%20rules-brightgreen.svg" alt="DPI Oracle: 4 engines, stock rules" /></a>
 </p>
 
 <p align="center">
@@ -26,11 +26,11 @@
 
 ## What is yip?
 
-Standard VPNs collapse the moment a physical link drops packets. WireGuard delivers exceptional throughput on clean fiber, but on lossy Wi-Fi, cellular networks, or congested trans-oceanic routes, even 2% packet loss forces TCP into exponential backoff, cutting effective speeds by up to 99%.
+Standard VPNs collapse the moment a physical link drops packets. WireGuard delivers exceptional throughput on clean fiber, but on lossy Wi-Fi, cellular networks, or congested trans-oceanic routes, a few percent of packet loss forces TCP into backoff. In this repo's WAN runs (AWS us-east-1 to us-west-2, ~55 ms RTT, median of 24 runs), WireGuard's single TCP stream fell from 407.9 Mbit/s of goodput at 0% injected loss to 2.25 Mbit/s at 1%.
 
-**yip fixes this at the root.** It is a high-performance peer-to-peer mesh VPN in Rust that bakes Reed-Solomon forward error correction (FEC) directly into the datapath. Missing packets are reconstructed in-flight before the kernel TCP stack or user applications ever realize a drop occurred.
+**yip fixes this at the root.** It is a high-performance peer-to-peer mesh VPN in Rust that bakes Reed-Solomon forward error correction (FEC) directly into the datapath. Missing packets are reconstructed from parity in-flight, so most drops never reach the kernel TCP stack.
 
-Under the hood, yip pairs proactive loss recovery with a **multi-core sharded data plane** (optional `io_uring` and `AF_XDP` drivers), post-quantum **ML-KEM-768 handshakes** (with ML-KEM-1024 and ML-KEM-512 support), an online ***t*-of-*n* Decentralized Threshold CA** (RFC 9591 FROST), and authentic **Chrome TLS mimicry** to glide past aggressive DPI firewalls unnoticed.
+Under the hood, yip pairs proactive loss recovery with a **multi-core sharded data plane** (with an opt-in AF_XDP data path, `driver=xdp`), post-quantum **ML-KEM-768 handshakes** (with ML-KEM-1024 and ML-KEM-512 support), an online ***t*-of-*n* Decentralized Threshold CA** (RFC 9591 FROST), and **Chrome-like TLS mimicry** (the REALITY relay dial's ClientHello matches Chrome's JA4) for networks that block unknown protocols.
 
 > [!TIP]
 > **Decentralized Threshold CA Hero Feature**:
@@ -64,9 +64,9 @@ The open internet is not a clean datacenter cross-connect. On cellular data, sat
 
 $$T \le \frac{MSS}{RTT} \times \frac{C}{\sqrt{p}}$$
 
-Because throughput is inversely proportional to the square root of loss probability ($p$), injecting just 3% packet loss on a 100 Mbit/s link (60ms RTT) slashes transfer speeds from 95 Mbit/s down to under 10 Mbit/s. At 10% loss, connections stall completely.
+Because throughput is inversely proportional to the square root of loss probability ($p$), loss caps TCP far below the link's capacity. In the WAN runs above, WireGuard's single stream fell to a median 1.2 Mbit/s at 3% injected loss and 0.5 Mbit/s at 10%.
 
-**yip's answer is proactive in-flight repair.** Instead of waiting for timeout expirations and reactive retransmissions, yip computes Cauchy Reed-Solomon erasure coding over Galois Field $GF(2^8)$ directly in the datapath. For every block of packets, yip generates mathematical parity symbols in-flight. Missing symbols are reconstructed in **117 ns** with zero heap allocations before TCP stacks detect a gap.
+**yip's answer is proactive in-flight repair.** Instead of waiting for timeout expirations and reactive retransmissions, yip computes Cauchy Reed-Solomon erasure coding over Galois Field $GF(2^8)$ directly in the datapath. For every block of packets, yip generates parity symbols in-flight. In the `fec_reassemble` microbenchmark, repairing one lost packet of a 3-packet block takes about 630 ns, with no heap allocation ([05. Benchmarks](docs/05-benchmarking-and-performance.md)).
 
 ---
 
@@ -77,10 +77,11 @@ yip is engineered as a modern, direct successor to WireGuard for Linux and Andro
 | Capability | Linux Kernel WireGuard | yip | Why It Matters |
 | :--- | :--- | :--- | :--- |
 | **Point-to-Point Simplicity** | 5-line static `wg0.conf` | 5-line static `yipd.conf` (Mode 1) | Drop-in operational parity; no complex CA or mesh required for simple tunnels |
-| **Lossy links** | Inner TCP sees every drop and backs off | FEC repairs most drops before the inner TCP sees them | Goodput holds up on lossy paths ([measured](#performance--benchmark-highlights)) |
+| **Clean-Path Throughput** | 401 Mbit/s TCP, 1 stream (WAN median); netns figure pending: re-run with committed output | 214.9 Mbit/s TCP, 1 stream (WAN median); netns figure pending: re-run with committed output | yip is slower than in-kernel WireGuard on clean paths; it spends the CPU on userspace crypto and FEC |
+| **Lossy Links (1%–10% Loss)** | 2.25 Mbit/s at 1%, 0.8 at 5%, 0.5 at 10% (WAN medians) | 128 Mbit/s at 1%, 68.7 at 5%, 41.8 at 10% (WAN medians; runs ranged widely) | Proactive Cauchy RS-FEC repairs most drops before TCP sees them |
 | **Post-Quantum Cryptography** | Vulnerable (Classical Curve25519) | NIST FIPS 203 ML-KEM-768/1024/512 Hybrid | Immune to store-now-decrypt-later attacks against Curve25519 |
-| **Censorship & DPI Resistance** | None (Trivially fingerprinted & filtered) | 4 Anti-DPI Modes (TLS mimicry, QUIC, Obf, Blind Relays) | Defeats active probing and state firewalls without external wrappers |
-| **NAT Traversal & Roaming** | Roaming only (Requires open ports/STUN) | Native STUN hole-punching + blind relays + authenticated roaming | Direct P2P behind CGNAT without centralized controller lock-in |
+| **Censorship & DPI Resistance** | None (Trivially fingerprinted & filtered) | 4 Anti-DPI Modes (TLS mimicry, QUIC, Obf, Blind Relays) | Tested against 4 DPI engines with stock rules; no external wrappers needed |
+| **NAT Traversal & Roaming** | Roaming only (Requires open ports) | Hole-punching through a `yip-rendezvous` server, blind relay fallback, authenticated roaming | Reaches peers behind NAT, falling back to a relay when punching fails |
 | **Zero-Trust Mesh & Certificate Renewal** | None (Static keys manually distributed) | Optional decentralized *t*-of-*n* threshold CA with automated renewal | Scales from 2 nodes to enterprise meshes without single point of failure |
 
 > [!NOTE]
@@ -223,21 +224,24 @@ sudo yipd cert renew
 Join any node with a single ticket (`yipd --control <url> --ticket <ticket>`). `yip-ctrl` manages overlay IPAM (IPv4 + IPv6), per-node peer visibility, and resumable revisioned NDJSON delta sync over HTTP/1.1, without ever holding the mesh root CA key (`yip-ca` still issues certificates when configured):
 
 ```bash
-# 1. On the controller host: a mesh, a ticket, and the server (behind a TLS proxy)
-yip-ctrl mesh create --db /var/lib/yip-ctrl/ctrl.db --name prod --ipv4-cidr 10.42.0.0/16
-yip-ctrl ticket create --db /var/lib/yip-ctrl/ctrl.db --mesh <mesh_id> --max-uses 10
-yip-ctrl serve --listen 127.0.0.1:8080 --db /var/lib/yip-ctrl/ctrl.db \
+# 1. On the controller host, as the yip-ctrl user that owns the database:
+#    a mesh, a ticket, and the server (behind a TLS proxy)
+sudo -u yip-ctrl yip-ctrl mesh create --db /var/lib/yip-ctrl/ctrl.db --name prod --ipv4-cidr 10.42.0.0/16
+sudo -u yip-ctrl yip-ctrl ticket create --db /var/lib/yip-ctrl/ctrl.db --mesh <mesh_id> --max-uses 10
+sudo -u yip-ctrl yip-ctrl serve --listen 127.0.0.1:8080 --db /var/lib/yip-ctrl/ctrl.db \
   --admin-token-file /etc/yip-ctrl/admin-token --trusted-proxy 127.0.0.1
 
 # 2. On each node: enrol once, then live-sync peers and routes
 sudo yipd --control https://ctrl.example.net --ticket yip-tkt-... --device yip0 --listen 0.0.0.0:443
 ```
 
+- **Service:** release tarballs and the `.deb`, `.rpm`, `.apk` and AUR packages ship `yip-ctrl` with a service file (`contrib/systemd/yip-ctrl.service`, plus OpenRC and runit). It runs the `serve` line above on `127.0.0.1:8080` as the unprivileged `yip-ctrl` user (created by the packages; `contrib/sysusers/yip-ctrl.conf`), which owns `/var/lib/yip-ctrl`. It will not start until `/etc/yip-ctrl/admin-token` holds a token of 16 characters or more, owned `root:yip-ctrl` with mode `0440`. Run the admin commands as that user (`sudo -u yip-ctrl`, as above) so the database files stay its own. Extra flags (`--trusted-proxy`, `--relay-signing-key`) go in `YIP_CTRL_ARGS` in `/etc/default/yip-ctrl`.
+- **Container:** `docker build --target yip-ctrl .` gives an image that runs as uid 10001 and listens on `0.0.0.0:8080` inside the container, with `/var/lib/yip-ctrl` as a volume and the admin token read from the secret `/run/secrets/yip-ctrl-admin-token` (read-only, mode `0400`, owned by uid 10001). `yip-ctrl` has no TLS of its own: publish that port only to a TLS-terminating reverse proxy or a private network (for example `-p 127.0.0.1:8080:8080`), never on a public address.
 - **TLS:** `yipd` speaks plain `http://` only to a loopback controller (or with `--control-insecure`). Put `yip-ctrl` behind Caddy, Nginx or Traefik for `https://`; pin a private CA with `--control-ca <pem>`. Pass `--trusted-proxy` so the controller sees each node's real address.
 - **State:** the identity, certificate and last known map are saved (`/etc/yip/<device>.ctrl` by default), so a restart re-uses the enrolment and comes up on the saved map even while `yip-ctrl` is down.
 - **Endpoints:** peers are told the address each node connects from, with its listen port; set `control_endpoint=ip:port` when that is wrong (port forwards, split horizon).
 - **Signed map:** `yip-ctrl` signs every map frame with its own key (`--netmap-signing-key`, default `<db>.netmap-key`); nodes pin that key at enrolment and refuse any frame that is unsigned, forged, replayed or out of order. A node enrolled before this pins with `control_public=<key>` (printed by `yip-ctrl serve` as `netmap signing key:`).
-- **Trust:** `yipd` checks every peer and route the controller sends: in a CA mesh only addresses a valid certificate grants; otherwise only prefixes inside the mesh pool or `control_accept_routes`. Nothing wider (a default route, or one split into halves) without `control_allow_exit`, and never a prefix over the node's own address.
+- **Trust:** `yipd` checks every peer and route the controller sends: in a CA mesh only addresses a valid certificate grants; otherwise only prefixes inside the mesh pool or `control_accept_routes`. Nothing wider (a default route, or one split into halves) without `control_allow_exit`, and never a prefix over the node's own address. Sending all traffic through a peer is [not supported in v0.3.0](docs/02-configuration.md#full-tunnels-are-not-supported-yet).
 
 Killing `yip-ctrl` leaves all existing tunnels and routes running undisturbed; when `yip-ctrl` restarts, nodes reconnect with `?since=<last_rev>` and receive only missed deltas.
 
@@ -248,17 +252,17 @@ Killing `yip-ctrl` leaves all existing tunnels and routes running undisturbed; w
 ## Comprehensive 6-Pillar Feature Showcase
 
 ### 1. Galois Field Proactive FEC
-- **Systematic Cauchy RS + RLNC Streaming**: In-flight erasure coding over $GF(2^8)$ pairs Cauchy Reed-Solomon block codes with Random Linear Network Coding streaming fountain codes.
+- **Systematic Cauchy RS**: In-flight erasure coding over $GF(2^8)$ with Cauchy Reed-Solomon block codes. (An RLNC codec exists in `yip-transport` as a library; `yipd` does not use it.)
 - **Poly-Vector SIMD Acceleration**: Hardware-accelerated matrix multiplication across AVX-512BW, Intel GFNI, AVX2, SSSE3, ARM NEON, and WebAssembly SIMD128.
 - **Adaptive Repair Scaling**: Real-time sliding window telemetry dynamically adjusts repair symbol overhead based on observed channel loss, eliminating goodput waste on clean links.
-- **Zero-Allocation Hot-Path Reassembly**: Pre-allocated contiguous object buffers and in-place Cauchy RS repair (`reconstruct_missing_sources`) deliver clean packets in **117 ns** with zero heap allocations.
+- **Zero-Allocation Hot-Path Reassembly**: Pre-allocated contiguous object buffers and in-place Cauchy RS repair (`reconstruct_missing_sources`). In the `fec_reassemble` microbenchmark a clean single-packet object is delivered in about 117 ns and one lost packet of a 3-packet block is repaired in about 630 ns, with no heap allocation.
 
 ### 2. Zero-Trust PKI & Decentralized Mesh Membership
 - **Dual Cryptographic CA Architecture**: Supports both an air-gapped, offline master key root CA (`yip-ca sign-cert`) and an online, decentralized ***t*-of-*n* Threshold CA** (`yip-ca serve --role coordinator|signer`).
 - **RFC 9591 FROST Ed25519 Quorum**: Threshold signers collaborate using the FROST(Ed25519, SHA-512) ciphersuite. Because Schnorr threshold signatures aggregate linearly into a standard 64-byte Ed25519 signature, threshold credentials are 100% byte-for-byte indistinguishable from single-signer certificates, requiring zero changes to existing node verifiers.
 - **Single-Round (1-RTT) Online Enrollment**: Pre-generated nonce pools (`frost_ed25519::round1::preprocess`) pre-cached at the coordinator collapse online certificate enrollment from two network round-trips to a single RPC round-trip.
 - **Asynchronous Robustness (ROAST)**: Coordinator signing loop is wrapped in a ROAST state machine, guaranteeing progress and unforgeable issuance even if up to *n* - *t* signers are unresponsive, delayed, or Byzantine.
-- **Rollback-Immune Nonce Vault**: Memory-locked (`mlock`), zeroized-on-drop ephemeral nonce pools bound to 128-bit CSPRNG boot-epoch IDs eliminate nonce-reuse private key extraction under VM snapshots.
+- **Single-Use Nonce Vault**: Ephemeral nonce pools held in locked memory (`mlock`, left out of core dumps, zeroed when spent and when the signer stops), each nonce taken once and bound to a 128-bit CSPRNG boot-epoch ID, so a nonce slot from before a signer restart is refused. A restored VM snapshot restores the vault with it, so this does not protect against snapshot rollback.
 - **Automated Lifecycle & Background Renewal**: Proactive zero-knowledge polynomial share refreshing (CVE-2025-58359 hardened), lost-share repair, and automated zero-touch renewal inside `bin/yipd` at ≥ 70% of certificate TTL.
 
 ```mermaid
@@ -286,28 +290,28 @@ flowchart TD
 ```
 
 ### 3. Kernel-Bypass Performance
-- **Zero-Copy AF_XDP (XSK)**: Direct UMEM memory ring driver with per-core slab partitioning and lock-free ring recycling bypasses the Linux network stack (optional; root and a NIC driver with XDP support).
-- **Asynchronous `io_uring`**: High-performance multishot ring polling drives high packet rates without thread contention or syscall overhead.
-- **Multi-Queue TUN Sharding & Parallel Crypto Worker Pool**: `IFF_MULTI_QUEUE` worker isolation maps packet flows to dedicated CPU cores, while an intra-flow parallel crypto worker pool (`OutboundCryptoPool` / `InboundCryptoPool`) distributes ChaCha20-Poly1305 AEAD sealing across SPSC worker rings, eliminating single-core crypto bottlenecks on single TCP streams while preserving in-order delivery and strictly bounding RSS below 50 MB.
+- **AF_XDP (XSK), opt-in and experimental (#531)**: `driver=xdp` carries tunnel datagrams through AF_XDP rings, one socket per RX queue, with an XDP program that takes only datagrams for the listen address and port. In copy mode it is slower than the kernel socket; see [docs/02-configuration.md](docs/02-configuration.md#af_xdp-data-path-driverxdp).
+- **Asynchronous `io_uring`**: An `io_uring` driver (single shard; single-shot `recvmsg` receives, not multishot) as an alternative to the default `epoll` loop.
+- **Multi-Queue TUN Sharding & Outbound Crypto Pool**: `IFF_MULTI_QUEUE` worker isolation maps packet flows to dedicated CPU cores. An opt-in outbound crypto pool (`crypto_workers=N`, default 0, forced to 0 with more than one shard) spreads ChaCha20-Poly1305 sealing of one peer's traffic over worker threads in order; received packets are opened inline.
 - **Vectorized Socket I/O**: Batched `recvmmsg` and `sendmmsg` (tunable 32/64/128-packet bursts) with `UDP_SEGMENT` Generic Segmentation Offload (GSO) optimize standard POSIX network paths.
 - **Flat Open-Addressing Tables**: Replaces dynamic pointer maps with bounded flat slot tables using SplitMix64 fast hashing and backward-shift deletion with zero tombstones.
 
 ### 4. Post-Quantum Cryptography & Identity
-- **Single-RTT Hybrid Handshake**: Blends native zero-allocation PQNoise_IKpsk2 (Curve25519) with NIST FIPS 203 ML-KEM-768 (Kyber) by default, supporting ML-KEM-1024 and ML-KEM-512 with sub-microsecond wire chunking and reassembly.
+- **Single-RTT Hybrid Handshake**: Blends native zero-allocation PQNoise_IKpsk2 (Curve25519) with NIST FIPS 203 ML-KEM-768 (Kyber) by default, supporting ML-KEM-1024 and ML-KEM-512.
 - **120-Second Epoch Ratcheting**: With a peer running this version, every data and control key a session uses, idle or not, is replaced within about 120 s of its last use. With an older peer, including the Android `yip_core` engine, keys last until the next full handshake, up to about 10 minutes while idle. Forward secrecy only; the [threat model](docs/04-security-and-threat-model.md#continuous-forward-secrecy--cadence) lists what the ratchet does not cover. The key it replaces is kept 15 s so reordered packets still open. A full post-quantum handshake also runs within 120 s of data, or every 10 minutes while idle, which is what recovers a session after a key compromise. A separate 20-second dual-receive window keeps packets flowing across those handshakes.
 - **Rigorous Memory Hygiene**: Cryptographic secrets implement explicit `Zeroize` traits to purge private key material from memory buffers immediately upon drop.
 - **Self-Certifying IPv6 Addressing**: Cryptographic BLAKE3 key derivation derives immutable, anti-spoofing overlay addresses in the `fd00::/8` ULA space directly from node public keys.
 
 ### 5. 4-Mode Anti-DPI Armor
 - **`raw-obf`**: SipHash-CTR keystream masking with a 64-bit SipHash-1-3 coverage authentication tag strips all fixed wire headers, leaving uniform high-entropy payload noise.
-- **`quic` Masquerade**: Encapsulates tunnel traffic inside standard RFC 9221 HTTP/3 datagrams indistinguishable from ordinary web media traffic.
-- **`tls` Emulation**: Authentic TLS 1.3 framing paired with uTLS Google Chrome ClientHello fingerprints evades SNI inspection and protocol whitelisting.
+- **`quic` Masquerade**: Encapsulates tunnel traffic inside RFC 9221 HTTP/3 datagrams. In CI, nDPI (pinned commit, stock rules) classifies it as QUIC with no Suspicious Entropy risk; that is not proof it is indistinguishable from real web media.
+- **`tls` Emulation**: A real BoringSSL TLS 1.3 session with GREASE and a Chrome-like ALPN and group list. In CI, nDPI classifies it as TLS with the configured SNI and no VPN, obfuscation or entropy risk; its JA3/JA4 is printed but not compared with a browser. The REALITY relay dial uses a separate hand-built Chrome 150 ClientHello (`yip-utls`) whose JA4 matches a Chrome capture; its extension order is shuffled per connection, so its JA3 varies.
 - **`relay` (REALITY)**: Advanced certificate borrowing and transparent TCP splicing forward unauthorized probes to authentic upstream target servers.
 - **DAITA Cover Defense**: Discrete packet-length bucketing and randomized decoy traffic defeat statistical packet-size analysis and website fingerprinting.
-- **4-Engine DPI Oracle Verified**: Continuously tested and verified clean against nDPI, Zeek, Suricata, and Wireshark inspection rules.
+- **DPI Oracle**: CI runs nDPI (pinned commit, stock rules): raw obfuscated traffic (`obf_psk` set) must be Unknown, and `transport=quic` must classify as QUIC. CI also runs `bin/yipd/tests/run-multi-dpi-oracle.sh` (nDPI, Zeek, Suricata, tshark) over the four modes. Accepted risk: raw obfuscated traffic trips nDPI's Suspicious Entropy risk, which CI does not gate.
 
 ### 6. NAT Traversal & Blind Relays
-- **STUN UDP Hole-Punching**: Embedded STUN resolver discovers public reflexive mappings and classifies symmetric, full-cone, and port-restricted NAT topologies.
+- **UDP Hole-Punching**: A `yip-rendezvous` server reports each peer's observed address and asks both sides to punch; mesh members also learn their public address from peers (#527). There is no STUN client and no NAT-type classification.
 - **Zero-Knowledge Blind Relays**: Untrusted rendezvous nodes (`yip-rendezvous`) relay encrypted envelopes without possessing decryption keys or inspecting packet contents.
 - **Seamless Roaming**: Cryptographic session binding automatically maintains connection state when roaming between Wi-Fi, Ethernet, and cellular interfaces.
 - **Headless Daemon Control**: Full management and real-time observability over a protected UNIX domain control socket using the `yipctl` command-line utility.
@@ -316,38 +320,62 @@ flowchart TD
 
 ## Performance & Benchmark Highlights
 
-Measured on AWS with the harness in [`crates/yip-bench/wan/`](crates/yip-bench/wan/): every tunnel
-runs alone on the same pair of hosts, and each chart names its run (date, hosts, yip commit) in its
-footer. Full tables, host facts and every tunnel's version and MTU are in
-[`crates/yip-bench/RESULTS.md`](crates/yip-bench/RESULTS.md); method in
-[05. Benchmarks & Performance](docs/05-benchmarking-and-performance.md).
+Every figure here comes from raw output committed under [`crates/yip-bench`](crates/yip-bench/RESULTS.md), produced by a committed harness. The WAN runs are two AWS EC2 `t3.small` hosts, `us-east-1` to `us-west-2` (~55 ms base RTT); figures are the median (and range) of the 24 committed runs, which span several commits.
 
 <p align="center">
-  <img src="assets/bench-throughput-loss.svg" width="49%" alt="TCP goodput under packet loss" />
-  <img src="assets/bench-multicore-scaling.svg" width="49%" alt="Multi-core scaling" />
+  <img src="assets/bench-throughput-loss.svg" width="49%" alt="TCP goodput under injected packet loss, median and range of the WAN runs" />
+  <img src="assets/bench-fec-recovery.svg" width="49%" alt="Effective packet loss under injected loss, median and range of the WAN runs" />
 </p>
 
-<!-- FINDINGS-START -->
-<!-- FINDINGS-END -->
+- **Under loss, yip keeps TCP moving where WireGuard and OpenVPN collapse**: at 5% injected loss, yip's single TCP stream had a median 68.65 Mbit/s (12.4 to 348.1 across runs) against WireGuard's 0.8 (0.7 to 1.2); at 10%, 41.8 Mbit/s (5.2 to 200.1) against 0.5 (0.4 to 0.6).
+- **Effective loss**: at 10% injected loss, ping loss through yip had a median of 1% (0 to 4%), against 11% (5 to 14%) through WireGuard.
+- **Clean paths cost throughput**: with no loss, yip's single stream had a median 214.9 Mbit/s against WireGuard's 401.15 Mbit/s on the same hosts. The local netns comparison (`run-netns-wireguard-comp.sh`) is pending: re-run with committed output: its RESULTS.md table was typed in from one run with no raw file.
+- **The runs vary a lot**: yip's goodput at 5% loss ranged from 12.4 to 348.1 Mbit/s across the 24 runs, so read single figures with care. Raw data: `crates/yip-bench/wan/results/*/wan.csv`; summary: `crates/yip-bench/wan/results/summary.csv` (`reduce_runs.py`).
+
+### Data Plane Drivers: You Do Not Need AF_XDP
+
+`yip` does not need `AF_XDP`, root eBPF or special NIC drivers. The default driver uses standard Linux sockets (`epoll` with GSO/GRO). `AF_XDP` is an optional, experimental data path (`driver=xdp`, #537), and in copy mode it is slower than the kernel socket:
+
+| Driver | Technology | Kernel / Platform Support | Privileges Required |
+| :--- | :--- | :--- | :--- |
+| **Default** | **Vectorized `epoll` + GSO/GRO** | Linux | `CAP_NET_ADMIN` for the TUN device |
+| **`io_uring`** | **`io_uring` (single shard, single-shot receives)** | Linux with `io_uring` | `CAP_NET_ADMIN` |
+| **Opt-in (#537)** | **`AF_XDP`** (`driver=xdp`) | Linux; copy mode on drivers without zero-copy | Root / `CAP_NET_ADMIN` and eBPF |
+
+No multi-core throughput figure is published for these drivers yet (#561).
+
+### Comparison With Other Tunnels
+
+Pending: measured in the 0.3.0 WAN run (17 contenders)
+
+The WAN runs so far measured yip, WireGuard (kernel) and OpenVPN against a no-tunnel baseline:
+
+<details>
+<summary><b>Click to expand multi-region cloud WAN netem benchmark data (AWS us-east-1 to us-west-2)</b></summary>
 
 <!-- BENCHMARK-TABLE-START -->
+
+<!-- generated by crates/yip-bench/wan/collect.sh from results/summary.csv -->
+*`EC2 us-east-1 (t3.small)` to `EC2 us-west-2 (t3.small)`. Median (min-max) of 24 runs, the latest at commit `882b61a`. TCP is one iperf3 stream; loss is `tc netem` on the outer path.*
+
+| tunnel | TCP clean (Mbit/s) | TCP at 0% loss (Mbit/s) | TCP at 1% loss (Mbit/s) | TCP at 3% loss (Mbit/s) | TCP at 5% loss (Mbit/s) | TCP at 10% loss (Mbit/s) | Effective loss at 10% injected |
+| :--- | --: | --: | --: | --: | --: | --: | --: |
+| `baseline` | 362.3 (216.3-428.3) | 362 (153.1-497.9) | 3.75 (2.7-36.4) | 1.8 (1.6-3.7) | 1.3 (0.8-1.6) | 0.7 (0.4-1) | 11% (3-17) |
+| `yip` | 214.9 (92.3-312.9) | 189.6 (65.1-412) | 128.05 (11.3-349.3) | 124.2 (11.6-372.3) | 68.65 (12.4-348.1) | 41.8 (5.2-200.1) | 1% (0-4) |
+| `wireguard` | 401.15 (311.9-453.1) | 407.9 (258.5-455.6) | 2.25 (1.6-3.5) | 1.2 (0.9-1.6) | 0.8 (0.7-1.2) | 0.5 (0.4-0.6) | 11% (5-14) |
+| `openvpn` | 25.4 (16.6-42.7) | 22.45 (16.9-40.9) | 2.65 (1.9-3.8) | 1.2 (0.8-1.9) | 0.85 (0.7-1.3) | 0.5 (0.4-0.7) | 10% (3-21) |
+
 <!-- BENCHMARK-TABLE-END -->
 
-> [!NOTE]
-> **How to read the loss columns.** *Random loss* drops packets independently: the easiest case for
-> FEC, so treat it as yip's best case. *Burst loss* drops them in runs, as Wi-Fi, cellular and
-> congested links do, and FEC recovers less of it. FEC's repair data also uses bandwidth: the wire
-> cost column is bytes sent per byte delivered. Details:
-> [what the loss numbers do and do not show](docs/05-benchmarking-and-performance.md#what-the-loss-numbers-do-and-do-not-show).
+> **Methodology notes:**
+> - **Hosts:** two AWS EC2 `t3.small` instances, `us-east-1` and `us-west-2`, ~55 ms base RTT. Runs span 2026-10-18 to 2026-11-25 and several commits.
+> - **Overlay MTU:** 1380 bytes for every tunnel; underlay MTU 1500.
+> - **Loss injection:** `tc netem` loss on host A's outer egress, filtered to the tunnel's UDP port.
+> - **From the next run on:** the harness drops single packets on each receiver's ingress (an ifb, receive offloads off), in both directions, and checks the injected loss at every step; a step that fails the check is shown as void. Those runs are summarised apart from the runs above, which are not comparable with them. Method: [05. Benchmarks & Performance](docs/05-benchmarking-and-performance.md).
+> - **TCP:** the hosts' default congestion control, one `iperf3` stream.
+> - **Variance:** large. yip's single-stream goodput with no loss ranged from 92.3 to 312.9 Mbit/s across the runs.
 
-You do not need `AF_XDP`: the default driver uses ordinary unprivileged Linux sockets (`epoll` +
-GSO/GRO + `recvmmsg`/`sendmmsg`). `io_uring` (Linux 6.x) and `AF_XDP` (root, a NIC driver with XDP
-support) are optional; the multi-core chart shows what each one measured.
-
-> [!IMPORTANT]
-> Figures this README used to quote (129×–500× WireGuard under loss, 21.56 / 40.27 Gbps, the
-> 2 Gbps ten-contender table) had no measurement behind them and are withdrawn. The numbers above
-> replace them.
+</details>
 
 Full methodology and reproducible test harnesses are documented in [`crates/yip-bench/RESULTS.md`](crates/yip-bench/RESULTS.md) and [`05. Benchmarks & Performance`](docs/05-benchmarking-and-performance.md).
 
@@ -380,7 +408,7 @@ Full methodology and reproducible test harnesses are documented in [`crates/yip-
 ```
 
 - **Threshold Signature Security**: An adversary compromising fewer than *t* signers obtains zero knowledge of the master CA private scalar.
-- **Rollback Immunity**: Ephemeral nonces in `EphemeralNonceVault` are memory-locked (`mlock`) and consumed via atomic single-use primitives to eliminate nonce-reuse private key extraction under VM snapshots.
+- **Single-Use Nonces**: Ephemeral nonces in `EphemeralNonceVault` (a fixed slab of `mlock`ed memory left out of core dumps) are taken once and bound to a per-boot epoch ID, so a slot from before a signer restart is refused. They are not written to swap or core dumps (hibernation, which saves all of RAM, and `--allow-unlocked-memory` are exceptions); a restored VM snapshot would restore them too.
 - **Identifiable Aborts (ROAST)**: Honest coordinators pinpoint dishonest signers and continue signing without denial-of-service stalls.
 
 ---
@@ -393,7 +421,7 @@ Explore the full documentation curriculum organized by role and interest:
 | :--- | :--- | :--- |
 | [`01. Getting Started`](docs/01-getting-started.md) | **Beginner / Operator** | Platform requirements, installation, first tunnel setup, and CA mesh bootstrap |
 | [`02. Configuration Reference`](docs/02-configuration.md) | **Operator / Admin** | Comprehensive parameter reference, deployment recipes, and `yipctl` command guide |
-| [`03. Architecture & Internals`](docs/03-architecture.md) | **Developer / Architect** | Control vs data plane, zero-copy AF_XDP queues, Cauchy RS-FEC, and FROST threshold CA |
+| [`03. Architecture & Internals`](docs/03-architecture.md) | **Developer / Architect** | Control vs data plane, sharded socket I/O (opt-in AF_XDP), Cauchy RS-FEC, and FROST threshold CA |
 | [`04. Security & Threat Model`](docs/04-security-and-threat-model.md) | **Security Reviewer** | Post-quantum hybrid handshake, adversary model, anti-DPI verification, and crypto ledger |
 | [`05. Benchmarks & Performance`](docs/05-benchmarking-and-performance.md) | **Researcher / Tester** | Real-world WAN test data, multi-core scaling charts, loss-recovery mathematical proofs |
 | [`06. Troubleshooting Runbook`](docs/06-troubleshooting.md) | **Operator / SRE** | Diagnostic flowcharts, MTU discovery issues, NAT traversal debugging, and telemetry inspection |
@@ -408,7 +436,7 @@ The `yip` workspace publishes a unified facade crate [`yip-mesh`](crates/yip-mes
 
 ```toml
 [dependencies]
-yip-mesh = { version = "0.1", features = ["full"] }
+yip-mesh = { version = "0.2", features = ["full"] }
 ```
 
 ### Modular Feature Flags
@@ -419,7 +447,7 @@ yip-mesh = { version = "0.1", features = ["full"] }
 - **`membership`** (default): Cryptographic node identity, self-certifying IPv6 mesh addresses, certificate verification, root sets, and anti-entropy gossip.
 - **`device`**: TUN/TAP virtual network device abstractions across Linux.
 - **`io`**: High-throughput I/O engines supporting Linux `epoll` and `io_uring` with ring buffer pools.
-- **`rendezvous`**: STUN/TURN-independent symmetric NAT traversal with authenticated ticket exchange.
+- **`rendezvous`**: Rendezvous and relay protocol (node ids, message codec, server state machine) used for hole-punching and relay fallback.
 - **`obf`**: Steganographic wire framing, padding transforms, and timing-jitter obfuscation.
 - **`utls`**: TLS 1.3 browser mimicry and REALITY camouflage transport.
 - **`ca`**: RFC 9591 FROST threshold certificate authority signer and coordinator protocols.

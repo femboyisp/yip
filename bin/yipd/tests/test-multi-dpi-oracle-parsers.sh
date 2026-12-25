@@ -397,5 +397,95 @@ rc=$?
 set -e
 assert_eq "format_verdict_table returns 1 on SKIP in CI (honesty guard)" "1" "$rc"
 
+# 7. Output folder (oracle_out_dir_is_link / oracle_publish)
+echo "--- Output folder ---"
+OD="$TMP_TEST_DIR/outdir"
+mkdir -p "$OD/ok" "$OD/elsewhere"
+ln -s "$OD/elsewhere" "$OD/link"
+pub() { if oracle_publish "$1" "$2" >/dev/null 2>&1; then echo published; else echo refused; fi; }
+
+WK="$TMP_TEST_DIR/work"; OUT="$OD/ok"
+mkdir -p "$WK/pcaps" "$OUT/pcaps"
+echo new >"$WK/verdict-summary.md"; echo pcap >"$WK/pcaps/quic.pcap"
+chmod 0600 "$WK/verdict-summary.md"
+assert_eq "link to a directory refused" "refused" "$(pub "$WK" "$OD/link")"
+assert_eq "link with a trailing slash refused" "refused" "$(pub "$WK" "$OD/link/")"
+assert_eq "nothing written through the link" "0" "$(find "$OD/elsewhere" -mindepth 1 | wc -l)"
+echo mine >"$OUT/callers-file"; chmod 0600 "$OUT/callers-file"; chmod 0700 "$OUT/pcaps"
+echo victim >"$OD/victim"; chmod 0600 "$OD/victim"
+ln -s "$OD/victim" "$OUT/pcaps/quic.pcap"
+chmod 0750 "$OUT"
+assert_eq "plain folder published" "published" "$(pub "$WK" "$OUT")"
+assert_eq "caller's own file keeps its mode" "600" "$(stat -c %a "$OUT/callers-file")"
+assert_eq "caller's folder keeps its mode" "750" "$(stat -c %a "$OUT")"
+assert_eq "caller's subfolder keeps its mode" "700" "$(stat -c %a "$OUT/pcaps")"
+assert_eq "published file readable by others" "644" "$(stat -c %a "$OUT/verdict-summary.md")"
+assert_eq "link at a published name replaced, not followed" "pcap|victim" "$(cat "$OUT/pcaps/quic.pcap")|$(cat "$OD/victim")"
+assert_eq "new output folder created" "published" "$(pub "$WK" "$OD/new/deeper")"
+
+# The sudo run as in integration.yml: root packs its 0700 work folder, the
+# user who ran sudo creates the output folder and unpacks; CI reads the
+# results afterwards as that user. Needs passwordless sudo (CI has it);
+# ORACLE_SUDO_TEST=1 makes it required.
+if [ "$(id -u)" -ne 0 ] && sudo -n true 2>/dev/null; then
+    SW="$(sudo -n mktemp -d)"
+    sudo -n sh -c 'mkdir -p "$1/pcaps" && echo v >"$1/verdict-summary.md" && echo p >"$1/pcaps/raw-obf.pcap" && chmod 0600 "$1/verdict-summary.md"' _ "$SW"
+    SO="$TMP_TEST_DIR/multi-dpi-artifacts"
+    sudo -n bash -c 'source "$1"; oracle_publish "$2" "$3"' _ "$ORACLE_SCRIPT" "$SW" "$SO" >/dev/null
+    assert_eq "sudo: output folder belongs to the caller" "$(id -u)" "$(stat -c %u "$SO")"
+    assert_eq "sudo: results belong to the caller" "$(id -u) $(id -u)" "$(stat -c %u "$SO/verdict-summary.md") $(stat -c %u "$SO/pcaps/raw-obf.pcap")"
+    assert_eq "sudo: caller reads the results" "v p" "$(cat "$SO/verdict-summary.md") $(cat "$SO/pcaps/raw-obf.pcap")"
+    ln -s "$OD/elsewhere" "$TMP_TEST_DIR/sudo-link"
+    set +e
+    sudo -n bash -c 'source "$1"; oracle_publish "$2" "$3"' _ "$ORACLE_SCRIPT" "$SW" "$TMP_TEST_DIR/sudo-link/" >/dev/null 2>&1
+    rc=$?
+    set -e
+    assert_eq "sudo: link to a directory refused" "1" "$rc"
+    assert_eq "sudo: nothing written through the link" "0" "$(find "$OD/elsewhere" -mindepth 1 | wc -l)"
+    # Logged in as root without sudo (no SUDO_UID): root writes itself, only
+    # where the whole path is root's and closed to other users.
+    RB="$(sudo -n mktemp -d)"          # root's, 0700, under sticky /tmp
+    sudo -n sh -c 'mkdir -m 0777 "$1/open" "$1/open/x" 2>/dev/null; chmod 0777 "$1/open"; mkdir -m 1777 "$1/sticky"; mkdir -m 0755 "$1/sticky/mine"' _ "$RB"
+    rootpub() { if sudo -n env -u SUDO_UID -u SUDO_GID -u SUDO_USER bash -c 'source "$1"; oracle_publish "$2" "$3"' _ "$ORACLE_SCRIPT" "$SW" "$1" >/dev/null 2>&1; then echo published; else echo refused; fi; }
+    assert_eq "root, no sudo: root's own folder accepted" "published" "$(rootpub "$RB/out")"
+    assert_eq "root, no sudo: results stay root's" "0" "$(sudo -n stat -c %u "$RB/out/verdict-summary.md")"
+    assert_eq "root, no sudo: folder under a sticky root folder accepted" "published" "$(rootpub "$RB/sticky/mine/out")"
+    assert_eq "root, no sudo: folder another user owns refused" "refused" "$(rootpub "$TMP_TEST_DIR/rootout")"
+    assert_eq "root, no sudo: folder under a world-writable parent refused" "refused" "$(rootpub "$RB/open/x/out")"
+    assert_eq "root, no sudo: nothing created under the refused paths" "absent absent" \
+        "$([ -e "$TMP_TEST_DIR/rootout" ] && echo present || echo absent) $(sudo -n test -e "$RB/open/x/out" && echo present || echo absent)"
+    # Races: the path is resolved once and checked again after mkdir. The
+    # first call of oracle_root_dir_safe (the check) is wrapped to change the
+    # path right after it passes.
+    sudo -n sh -c 'mkdir -m 0700 "$1/safe" "$1/evil" && ln -s safe "$1/plink" && mkdir -m 1777 "$1/st2"' _ "$RB"
+    racepub() { # <out> <action after the check: repoint|plant>
+        if sudo -n env -u SUDO_UID -u SUDO_GID -u SUDO_USER bash -c '
+            source "$1"; eval "orig_$(declare -f oracle_root_dir_safe)"
+            raced=0 rb="$4" act="$5" uid="$6"
+            oracle_root_dir_safe() {
+                orig_oracle_root_dir_safe "$@" || return 1
+                if [ "$raced" = 0 ]; then
+                    raced=1
+                    case "$act" in
+                        repoint) ln -sfn evil "$rb/plink" ;;
+                        plant) mkdir "$rb/st2/out" && chown "$uid:$uid" "$rb/st2/out" ;;
+                    esac
+                fi
+            }
+            oracle_publish "$2" "$3"' _ "$ORACLE_SCRIPT" "$SW" "$1" "$RB" "$2" "$(id -u)" >/dev/null 2>&1; then echo published; else echo refused; fi
+    }
+    assert_eq "root, no sudo: link repointed after the check -> results go to the checked folder" "published" "$(racepub "$RB/plink/out" repoint)"
+    assert_eq "root, no sudo: link repointed: written to the resolved folder, not the new target" "present absent" \
+        "$(sudo -n test -e "$RB/safe/out/verdict-summary.md" && echo present || echo absent) $(sudo -n test -e "$RB/evil/out" && echo present || echo absent)"
+    assert_eq "root, no sudo: folder created by another user before mkdir refused" "refused" "$(racepub "$RB/st2/out" plant)"
+    assert_eq "root, no sudo: the planted folder belongs to the other user" "$(id -u)" "$(sudo -n stat -c %u "$RB/st2/out")"
+    assert_eq "root, no sudo: nothing written into the other user's folder" "0" "$(sudo -n find "$RB/st2/out" -mindepth 1 | wc -l)"
+    sudo -n rm -rf -- "$SW" "$RB"
+elif [ "${ORACLE_SUDO_TEST:-0}" = 1 ]; then
+    echo "  [FAIL] ORACLE_SUDO_TEST=1, but passwordless sudo is not available"; exit 1
+else
+    echo "  [SKIP] sudo publish: no passwordless sudo here (ORACLE_SUDO_TEST=1 makes this a failure)"
+fi
+
 echo ""
 echo "=== All $PASSED_TESTS/$TOTAL_TESTS Multi-Engine DPI Oracle parser unit tests passed! ==="

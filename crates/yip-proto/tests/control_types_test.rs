@@ -199,12 +199,21 @@ fn test_all_existing_control_response_variants_round_trip() {
                 last_answer_ms_ago: Some(1_500),
             }],
             netmap_key: Some("ab".repeat(32)),
+            routes_not_installed: vec![yip_proto::control::RouteNotInstalled {
+                route: "0.0.0.0/0".into(),
+                reason: "why".into(),
+            }],
+            route_warnings: vec!["careful".into()],
+            device_name: Some("laptop".to_string()),
+            network_name: Some("yip".to_string()),
+            dns_suffix: Some("internal".to_string()),
         },
         ControlResponse::ListPeers {
             ok: true,
             peers: vec![PeerStats {
                 public_key: [3u8; 32],
                 alias: Some("peer-3".to_string()),
+                controller_name: Some("ctrl-3".to_string()),
                 endpoint: Some("1.2.3.4:51820".parse().unwrap()),
                 node_addr: "fd00::3".parse().unwrap(),
                 state: "established".to_string(),
@@ -215,10 +224,13 @@ fn test_all_existing_control_response_variants_round_trip() {
                 rx_packets: 20,
                 fec_recovered: 1,
                 transport: "raw_udp".to_string(),
-                rtt_ms: Some(15),
+                rtt_ms: Some(15.0),
                 fec_ratio_pct: 12,
-                cert_status: "CA Valid".to_string(),
+                cert_status: "CA valid".to_string(),
                 allowed_ips: vec!["10.42.0.3/32".to_string()],
+                name: Some("peer-3".to_string()),
+                name_source: Some("local_alias".to_string()),
+                name_collision: false,
             }],
         },
         ControlResponse::CertStatus {
@@ -249,6 +261,12 @@ fn test_all_existing_control_response_variants_round_trip() {
             recovered_symbols_rx: 20,
             unrecoverable_burst_drops: 0,
             loss_recovery_rate_pct: 99.5,
+            adaptive: Some(yip_proto::control::FecAdaptiveStatus {
+                source_symbols_tx: 400,
+                repair_symbols_tx: 100,
+                bulk_raw_loss_pct: 1.5,
+                bulk_proactive: true,
+            }),
         },
         ControlResponse::DaitaStatus {
             ok: true,
@@ -270,9 +288,10 @@ fn test_all_existing_control_response_variants_round_trip() {
                 next_hop: "fd00::2".to_string(),
                 peer_name: "peer2".to_string(),
                 direct: true,
+                relayed: false,
                 mtu: 1420,
-                margin: 0,
-                metric: 10,
+                margin: Some(0),
+                metric: Some(10),
             }],
         },
         ControlResponse::Topology {
@@ -284,7 +303,7 @@ fn test_all_existing_control_response_variants_round_trip() {
                     ip: "fd00::1".to_string(),
                     is_self: true,
                     is_relay: false,
-                    rtt_ms: 0.0,
+                    rtt_ms: Some(0.0),
                     kem_algo: "ml-kem-768".to_string(),
                     rx_bytes: 100,
                     tx_bytes: 200,
@@ -293,14 +312,15 @@ fn test_all_existing_control_response_variants_round_trip() {
                     source: "n1".to_string(),
                     target: "n2".to_string(),
                     direct: true,
-                    rtt_ms: 12.5,
-                    metric: 10,
-                    latency_category: LatencyCategory::Optimal,
+                    relayed: false,
+                    rtt_ms: Some(12.5),
+                    metric: Some(10),
+                    latency_category: Some(LatencyCategory::Optimal),
                 }],
                 total_peers: 1,
                 direct_peers: 1,
                 relay_peers: 0,
-                avg_rtt_ms: 12.5,
+                avg_rtt_ms: Some(12.5),
             },
         },
         ControlResponse::SplitTunnelStatus {
@@ -323,11 +343,12 @@ fn test_all_existing_control_response_variants_round_trip() {
                 hop_index: 1,
                 node_id: "node-hop-1".to_string(),
                 endpoint: Some("1.2.3.4:443".to_string()),
-                rtt_ms: 5.2,
+                rtt_ms: Some(5.2),
                 is_direct: true,
                 transport: "raw_udp".to_string(),
             }],
-            total_rtt_ms: 5.2,
+            total_rtt_ms: Some(5.2),
+            hint: None,
         },
         ControlResponse::PingPeer {
             ok: true,
@@ -335,12 +356,14 @@ fn test_all_existing_control_response_variants_round_trip() {
             endpoint: Some("1.2.3.4:443".to_string()),
             sent: 4,
             received: 4,
-            packet_loss_pct: 0.0,
+            packet_loss_pct: Some(0.0),
             min_rtt_ms: Some(10.0),
             avg_rtt_ms: Some(11.0),
             max_rtt_ms: Some(12.0),
             stddev_rtt_ms: Some(0.8),
             samples: vec![10.0, 11.0, 11.0, 12.0],
+            replies: vec![Some(10.0), Some(11.0), Some(11.0), Some(12.0)],
+            hint: None,
         },
         ControlResponse::CryptoStatus {
             ok: true,
@@ -383,6 +406,22 @@ fn test_all_existing_control_response_variants_round_trip() {
             tx_packets: 200,
             rx_bytes: 1024,
             tx_bytes: 2048,
+            path: yip_proto::control::XdpPathCounters {
+                rx_invalid_descs: 1,
+                tx_ring_empty_descs: 2,
+                rx_malformed: 3,
+                rx_not_local: 4,
+                tx_kernel_fallbacks: 5,
+                tx_ring_full: 6,
+                tx_build_errors: 7,
+                tx_stalled: 13,
+                tx_errors: 8,
+                rx_multi_buffer: 9,
+                tx_multi_buffer: 10,
+                rx_martian: 11,
+                rx_bad_checksum: 12,
+            },
+            zero_copy_refused: Some("busy".into()),
         },
         ControlResponse::Metrics {
             ok: true,
@@ -631,6 +670,7 @@ fn test_peer_state_and_peer_stats_serde() {
     let stats = PeerStats {
         public_key: [7u8; 32],
         alias: Some("gateway".to_string()),
+        controller_name: None,
         endpoint: Some(SocketAddr::from(([192, 0, 2, 1], 51820))),
         node_addr: Ipv6Addr::from_str("fd00::7").unwrap(),
         state: "established".to_string(),
@@ -641,10 +681,13 @@ fn test_peer_state_and_peer_stats_serde() {
         rx_packets: 8,
         fec_recovered: 2,
         transport: "raw_udp".to_string(),
-        rtt_ms: Some(25),
+        rtt_ms: Some(25.0),
         fec_ratio_pct: 10,
-        cert_status: "CA Valid".to_string(),
+        cert_status: "CA valid".to_string(),
         allowed_ips: Vec::new(),
+        name: None,
+        name_source: None,
+        name_collision: false,
     };
 
     let json = serde_json::to_string(&stats).unwrap();
@@ -668,7 +711,7 @@ fn test_peer_state_and_peer_stats_serde() {
         "fec_ratio_pct": 0
     }"#;
     let min_stats: PeerStats = serde_json::from_str(min_json).unwrap();
-    assert_eq!(min_stats.cert_status, "CA Valid");
+    assert_eq!(min_stats.cert_status, "unknown");
 }
 
 #[test]
@@ -700,9 +743,9 @@ fn test_telemetry_item_and_ping_result_serde() {
         tx_packets: 1,
         rx_packets: 2,
         fec_recovered: 0,
-        rtt_ms: Some(10),
+        rtt_ms: Some(10.0),
         fec_ratio_pct: 0,
-        cert_status: "CA Valid".to_string(),
+        cert_status: "CA valid".to_string(),
     };
     let json = serde_json::to_string(&item).unwrap();
     let dec: PeerTelemetryItem = serde_json::from_str(&json).unwrap();
@@ -788,4 +831,43 @@ fn a_cert_status_without_renewal_fields_still_decodes() {
             cert_save_error: None,
         }
     );
+}
+
+/// A reply from a daemon that predates the AF_XDP path counters (#531) still
+/// reads as `XdpStatus`, with zero counters.
+#[test]
+fn xdp_status_without_path_counters_still_parses() {
+    let json = r#"{"ok":true,"interface":null,"mode":"auto","bound_mode":"copy",
+        "attached_mode":"generic","zero_copy_supported":false,"prog_id":null,
+        "queues_count":1,"hardware_offload_queues":[],"umem_slabs":1,
+        "umem_chunk_size":4096,"umem_total_chunks":4096,"umem_free_chunks":0,
+        "fill_ring_drops":0,"rx_ring_drops":0,"tx_ring_drops":0,
+        "completion_ring_drops":0,"rx_packets":1,"tx_packets":2,"rx_bytes":3,
+        "tx_bytes":4}"#;
+    match serde_json::from_str::<ControlResponse>(json).unwrap() {
+        ControlResponse::XdpStatus { path, tx_bytes, .. } => {
+            assert_eq!(tx_bytes, 4);
+            assert_eq!(path, yip_proto::control::XdpPathCounters::default());
+        }
+        other => panic!("parsed as {other:?}"),
+    }
+}
+
+/// A pre-0.3.0 daemon's FEC status has no `adaptive` block: it still parses.
+#[test]
+fn fec_status_without_adaptive_block_still_parses() {
+    let old = r#"{"ok":true,"preset":"adaptive","redundancy_pct":12,"data_shards":10,"parity_shards":2,"total_symbols_tx":5,"recovered_symbols_rx":1,"unrecoverable_burst_drops":0,"loss_recovery_rate_pct":100.0}"#;
+    match serde_json::from_str::<ControlResponse>(old).expect("parses") {
+        ControlResponse::FecStatus { adaptive, .. } => assert_eq!(adaptive, None),
+        other => panic!("expected FecStatus, got {other:?}"),
+    }
+}
+
+#[test]
+fn a_short_list_says_how_many_it_leaves_out() {
+    use yip_proto::control::short_list;
+    let l = ["a", "b", "c"].map(String::from);
+    assert_eq!(short_list(&[], 2), "");
+    assert_eq!(short_list(&l[..2], 2), "a, b");
+    assert_eq!(short_list(&l, 2), "a, b and 1 more");
 }

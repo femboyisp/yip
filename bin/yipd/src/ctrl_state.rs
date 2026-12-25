@@ -19,7 +19,9 @@ use std::io;
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
-use yip_proto::ctrl::{CtrlEnrollResponse, CtrlPeer, NetmapDelta, NetmapFrame, RelayEndpoint};
+use yip_proto::ctrl::{
+    CtrlDnsConfig, CtrlEnrollResponse, CtrlPeer, NetmapDelta, NetmapFrame, RelayEndpoint,
+};
 
 use crate::config::{hex_encode, hex_to_32, Config};
 use crate::ctrl_client::{CtrlOptions, EnrollParams};
@@ -570,6 +572,10 @@ pub struct CliControl {
     pub allow_exit: bool,
     /// `control_accept_routes=` (comma-separated CIDRs).
     pub accept_routes: Option<String>,
+    /// `control_accept_split_dns=` (comma-separated domains).
+    pub accept_split_dns: Option<String>,
+    /// Configure host OS DNS automatically (`--accept-dns` -> `dns_mode=auto`).
+    pub accept_dns: bool,
 }
 
 impl std::fmt::Debug for CliControl {
@@ -590,6 +596,8 @@ impl std::fmt::Debug for CliControl {
             .field("endpoint", &self.endpoint)
             .field("allow_exit", &self.allow_exit)
             .field("accept_routes", &self.accept_routes)
+            .field("accept_split_dns", &self.accept_split_dns)
+            .field("accept_dns", &self.accept_dns)
             .finish()
     }
 }
@@ -626,6 +634,8 @@ pub fn parse_cli_control(
             "--control-insecure" => cli.insecure = true,
             "--allow-exit" => cli.allow_exit = true,
             "--accept-routes" => cli.accept_routes = Some(value()?),
+            "--accept-split-dns" => cli.accept_split_dns = Some(value()?),
+            "--accept-dns" => cli.accept_dns = true,
             other => {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidInput,
@@ -721,7 +731,13 @@ pub fn cli_config(cli: &CliControl, enroll: EnrollFn<'_>) -> io::Result<Config> 
     if let Some(r) = &cli.accept_routes {
         lines.push(("control_accept_routes", r));
     }
+    if let Some(d) = &cli.accept_split_dns {
+        lines.push(("control_accept_split_dns", d));
+    }
     let mut config = Config::parse(&config_text(&lines))?;
+    if cli.accept_dns {
+        config.set_accept_dns()?;
+    }
     config.control_state = Some(state);
     prepare(&mut config, cli.name.clone(), true, enroll)?;
     Ok(config)
@@ -790,6 +806,8 @@ pub struct NetmapCache {
     /// entries, which load the same): a restart without the controller
     /// resolves and uses it, not a `rendezvous=` from before a move.
     pub relays: Option<Vec<RelayEndpoint>>,
+    /// The controller's latest DNS / split-DNS configuration (#375).
+    pub dns: Option<CtrlDnsConfig>,
     /// The relays in use (`ip:port` entries): the last list that resolved
     /// and passed the checks, so a restart starts on them without waiting
     /// on DNS (#455). It lags `relays` while a new list waits for DNS, and
@@ -828,6 +846,10 @@ impl NetmapCache {
         // `None` leaves the list as it was, on a snapshot too.
         if d.relays.is_some() {
             self.relays = d.relays.clone();
+        }
+        // `None` leaves the DNS config as it was, on a snapshot too.
+        if d.dns.is_some() {
+            self.dns = d.dns.clone();
         }
         // A snapshot sets the revision outright (see the sync client).
         self.rev = if d.full_snapshot {
@@ -918,6 +940,7 @@ impl NetmapCache {
             remove_peers: Vec::new(),
             keepalive: false,
             relays: self.relays.clone(),
+            dns: self.dns.clone(),
         }
     }
 
@@ -1753,8 +1776,17 @@ mod tests {
         assert!(cli.allow_unsigned_map);
         assert!(cli.require_signed_map);
 
-        let d =
-            parse_cli_control("u".into(), &mut args(&["--accept-routes", "10.9.0.0/16"])).unwrap();
+        let d = parse_cli_control(
+            "u".into(),
+            &mut args(&[
+                "--accept-routes",
+                "10.9.0.0/16",
+                "--accept-split-dns",
+                "corp.example",
+            ]),
+        )
+        .unwrap();
+        assert_eq!(d.accept_split_dns.as_deref(), Some("corp.example"));
         assert_eq!(d.url, "u");
         assert_eq!(d.accept_routes.as_deref(), Some("10.9.0.0/16"));
         assert_eq!(
@@ -1898,6 +1930,7 @@ mod tests {
             remove_peers: rm.iter().map(|s| s.to_string()).collect(),
             keepalive: false,
             relays: None,
+            dns: None,
         }
     }
 

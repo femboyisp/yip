@@ -1,24 +1,81 @@
 #!/usr/bin/env bash
-# Reduce the newest results/<ts>/ run into:
+# Reduce a WAN run into:
 #   - crates/yip-bench/RESULTS.md, between <!-- WAN-BENCHMARK-START/END -->
-#   - README.md, between <!-- BENCHMARK-TABLE-START/END -->
-#   - results/history.csv (appended, host pair written as labels, not IPs)
-# then regenerate the charts. Everything printed comes from the run's wan.csv
-# and facts.txt; a tunnel that was not measured shows as "not measured".
-# Pure local text processing.
+#   - results/history.csv (appended; host pair written as labels, never IPs)
+#   - results/summary.csv (median, min, max and n over every committed run,
+#     per host pair and loss method; see reduce_runs.py)
+#   - results/readme-snippet.md, synced into README.md between
+#     <!-- BENCHMARK-TABLE-START/END -->
+# then regenerate the charts.
 #
-# Usage: ./collect.sh [results/<ts>]
+# Every number printed comes from the run's wan.csv and facts.txt, or from
+# summary.csv. A tunnel or value the run did not measure prints as "—" (or
+# gets no row); setup facts the run did not record print as "not recorded".
+# A step voided by a check of the injected loss prints as "void: <why>", one
+# that no TCP run survived as "failed". Nothing is filled in.
+#
+# Usage: ./collect.sh [results/<ts>/wan.csv | results/<ts>]
+#   Without an argument, the newest results/<UTC timestamp>/wan.csv by name.
+# Environment:
+#   HOST_A_LABEL / HOST_B_LABEL  how the hosts are named in output (default
+#                                "Host A" / "Host B"; IPs are never printed)
+#   INCOMPLETE=1                 the benchmark step did not finish: the tables
+#                                say so, and history.csv and summary.csv are
+#                                left alone
+#   ALLOW_PARTIAL=1              publish a run the completeness check refused
+#   SKIP_GRAPHS=1                do not regenerate the charts
+#   OUT, README, SNIPPET, HISTORY, SUMMARY   override output paths (tests)
+# Pure local text processing.
 set -euo pipefail
+
 SUITE_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-REPO_ROOT="$(cd "$SUITE_DIR/../../.." && pwd)"
-RUN_DIR="${1:-$(ls -1dt "$SUITE_DIR"/results/*/ 2>/dev/null | head -1)}"
-RUN_DIR="${RUN_DIR%/}"
-[[ -f "$RUN_DIR/wan.csv" ]] || { echo "no results/<ts>/wan.csv found (run run-wan-bench.sh first)" >&2; exit 1; }
+# Labels given on the command line win over wan.env / wan.env.example.
+_ENV_HOST_A_LABEL="${HOST_A_LABEL:-}"
+_ENV_HOST_B_LABEL="${HOST_B_LABEL:-}"
+ALLOW_EXAMPLE_ENV=1
+# shellcheck source=lib.sh
+. "$SUITE_DIR/lib.sh"
 
-HOST_A_LABEL="${HOST_A_LABEL:-}" HOST_B_LABEL="${HOST_B_LABEL:-}"
-[[ -f "$SUITE_DIR/wan.env" ]] && eval "$(grep -E '^HOST_[AB]_LABEL=' "$SUITE_DIR/wan.env")"
+latest_csv() {
+    # Run directories are named by UTC timestamp (YYYYmmddTHHMMSSZ), so the
+    # newest is the last by name. Modification times mean nothing in a fresh
+    # checkout, and other directories under results/ are not runs.
+    find "$SUITE_DIR/results" -mindepth 2 -maxdepth 2 -name wan.csv -print 2>/dev/null \
+        | grep -E '/results/[0-9]{8}T[0-9]{6}Z/wan\.csv$' | sort | tail -1
+}
 
-# Publish only a complete run: every tunnel in contenders.sh measured, with its
+CSV="${1:-$(latest_csv)}"
+[[ -d "$CSV" ]] && CSV="${CSV%/}/wan.csv"
+[[ -n "$CSV" && -f "$CSV" ]] || die "no results CSV found (run run-wan-bench.sh first)"
+RUN_DIR="$(cd "$(dirname "$CSV")" && pwd)"
+OUT="${OUT:-$REPO_ROOT/crates/yip-bench/RESULTS.md}"
+README="${README:-$REPO_ROOT/README.md}"
+SNIPPET="${SNIPPET:-$SUITE_DIR/results/readme-snippet.md}"
+HISTORY="${HISTORY:-$SUITE_DIR/results/history.csv}"
+SUMMARY="${SUMMARY:-$SUITE_DIR/results/summary.csv}"
+log "reducing $CSV -> $OUT"
+
+HOST_A_LABEL="${_ENV_HOST_A_LABEL:-${HOST_A_LABEL:-Host A}}"
+HOST_B_LABEL="${_ENV_HOST_B_LABEL:-${HOST_B_LABEL:-Host B}}"
+
+# 1. Relabel the run's host pair first, so no address stays in wan.csv
+#    whatever happens next (a refused or incomplete run is still uploaded).
+CSV="$CSV" HA="$HOST_A_LABEL" HB="$HOST_B_LABEL" python3 <<'PY'
+import csv, os
+csvf = os.environ['CSV']
+pair = f"{os.environ['HA']}->{os.environ['HB']}"
+fields = ['ts', 'host_pair', 'commit', 'tunnel', 'profile', 'param', 'metric', 'value', 'conditions']
+with open(csvf, newline='', encoding='utf-8') as f:
+    rows = list(csv.DictReader(f))
+for r in rows:
+    r['host_pair'] = pair
+with open(csvf, 'w', newline='', encoding='utf-8') as f:
+    w = csv.DictWriter(f, fieldnames=fields, lineterminator='\n')
+    w.writeheader()
+    w.writerows(rows)
+PY
+
+# 2. Publish only a complete run: every tunnel in contenders.sh measured, with its
 # clean TCP, UDP and loss-sweep numbers. A tunnel that failed is named so it
 # can be re-run (ONLY="..."); ALLOW_PARTIAL=1 publishes anyway, marked as such.
 TUNNEL_LIST="$(bash -c '. "$1/contenders.sh" >/dev/null 2>&1; echo "${TUNNELS[*]}"' _ "$SUITE_DIR")"
@@ -59,7 +116,7 @@ for t in os.environ["TUNNEL_LIST"].split():
         gaps.append(f"{t}: no " + ", ".join(bad))
 # A relayed path measures the relay, not the tunnel, and its loss sweep is
 # left out of the charts: re-run it until it connects directly.
-for line in open(os.path.join(run_dir, "facts.txt")):
+for line in (open(facts_path) if os.path.exists(facts_path) else []):
     t, _, rest = line.partition(" ")
     m = re.search(r"path=(\S+)", rest)
     if t in os.environ["TUNNEL_LIST"].split() and m and re.search(r"relay|derp", m.group(1), re.I):
@@ -70,14 +127,50 @@ if gaps:
     sys.exit(1)
 PY
 
-RUN_DIR="$RUN_DIR" REPO_ROOT="$REPO_ROOT" HISTORY="$SUITE_DIR/results/history.csv" \
-HA="${HOST_A_LABEL:-host A}" HB="${HOST_B_LABEL:-host B}" python3 <<'PY'
-import csv, os, re
+# 3. history.csv and summary.csv: a finished run only.
+if [[ "${INCOMPLETE:-0}" == "1" ]]; then
+    log "incomplete run: history.csv and summary.csv left alone"
+else
+    CSV="$CSV" HISTORY="$HISTORY" python3 <<'PY'
+import csv, os
+csvf, history_path = os.environ['CSV'], os.environ['HISTORY']
+fields = ['ts', 'host_pair', 'commit', 'tunnel', 'profile', 'param', 'metric', 'value', 'conditions']
+with open(csvf, newline='', encoding='utf-8') as f:
+    rows = list(csv.DictReader(f))
+key = lambda r: (r['ts'], r['commit'], r['tunnel'], r['profile'], r['param'], r['metric'])
+seen = set()
+exists = os.path.exists(history_path) and os.path.getsize(history_path) > 0
+if exists:
+    with open(history_path, newline='', encoding='utf-8') as f:
+        seen = {key(r) for r in csv.DictReader(f)}
+os.makedirs(os.path.dirname(history_path), exist_ok=True)
+appended = 0
+with open(history_path, 'a', newline='', encoding='utf-8') as f:
+    w = csv.DictWriter(f, fieldnames=fields, lineterminator='\n')
+    if not exists:
+        w.writeheader()
+    for r in rows:
+        if key(r) not in seen:
+            w.writerow({k: r[k] for k in fields})
+            seen.add(key(r))
+            appended += 1
+print(f'appended {appended} rows to {history_path}')
+PY
+    # Median and range over every committed run, per host pair and method.
+    python3 "$SUITE_DIR/reduce_runs.py" "$SUMMARY" "$(dirname "$RUN_DIR")"/2*/wan.csv
+fi
+
+# 4. RESULTS.md block and README snippet.
+RUN_DIR="$RUN_DIR" REPO_ROOT="$REPO_ROOT" OUT="$OUT" SNIPPET="$SNIPPET" SUMMARY="$SUMMARY" \
+SUITE_DIR="$SUITE_DIR" HA="$HOST_A_LABEL" HB="$HOST_B_LABEL" python3 <<'PY'
+import csv, os, re, sys
 
 run_dir = os.environ["RUN_DIR"]
 root = os.environ["REPO_ROOT"]
 ha, hb = os.environ["HA"], os.environ["HB"]
-rows = list(csv.DictReader(open(os.path.join(run_dir, "wan.csv"))))
+sys.path.insert(0, os.environ["SUITE_DIR"])
+from reduce_runs import pair_key
+rows = list(csv.DictReader(open(os.path.join(run_dir, "wan.csv"), encoding="utf-8")))
 if not rows:
     raise SystemExit("wan.csv is empty")
 commit = rows[0]["commit"]
@@ -196,12 +289,12 @@ def checks(lp, params, show):
     if pl:
         L.append("\nPath loss before the sweep (20,000-packet probe at 0%; above 0.05% twice voids the sweep): "
                  + "; ".join(f"{label.get(t, t)} {', '.join(sorted(v))}" for t, v in sorted(pl.items())) + ".")
-L.append(f"**Run:** {date} · yip `{commit}` · {ha} ↔ {hb}, {facts.get('path', {}).get('rtt_ms', '?')} ms RTT\n")
+L.append(f"**Run:** {date} · yip `{commit}` · {ha} ↔ {hb}, {facts.get('path', {}).get('rtt_ms', 'not recorded')} ms RTT\n")
 L.append("| | host A | host B |")
 L.append("|---|---|---|")
 for k, name in (("instance", "instance"), ("cpu", "CPU"), ("vcpus", "vCPUs"), ("os", "OS"), ("kernel", "kernel"),
                 ("cc", "TCP congestion control"), ("qdisc", "default qdisc"), ("iperf3", "iperf3")):
-    L.append(f"| {name} | {host_a.get(k, '?')} | {host_b.get(k, '?')} |")
+    L.append(f"| {name} | {host_a.get(k, 'not recorded')} | {host_b.get(k, 'not recorded')} |")
 L.append(f"\nHost tuning, identical on both hosts and for every tunnel: `{facts.get('host', {}).get('sysctl', '?')}`.")
 run = facts.get("run", {})
 L.append(f"Each tunnel runs alone (the previous one is stopped first). TCP runs last {run.get('dur_s', '?')} s; "
@@ -278,26 +371,50 @@ for lp, bp, where in (("sloss", "sburst", "in both directions (the data, and the
 HL, HB, HDIR = ("sloss", "sburst", "both directions") if any(k[1].startswith("sloss_") for k in V) else ("loss", "burst", "A\u2192B")
 bursts = sorted({k[2] for k in V if k[1] in (f"{HB}_goodput", f"{HB}_void", f"{HB}_failed")},
                 key=lambda p: float(p.split(";")[0][len("avg="):-3]))
-L.append("\n— = not measured. OpenZiti does not carry ICMP, so its ping rows are empty"
-         + (f"; {', '.join(label.get(t, t) for t in sorted(relayed))} ran over a relay, which the injected loss does not touch, so their loss rows are left out." if relayed else "."))
+L.append("\n— = not measured."
+         + (" OpenZiti does not carry ICMP, so its ping rows are empty." if "openziti" in measured else "")
+         + (f" {', '.join(label.get(t, t) for t in sorted(relayed))} ran over a relay, which the injected loss does not touch, so their loss rows are left out." if relayed else ""))
+# Every committed run of this method on this host pair: median (min-max, n),
+# from summary.csv (reduce_runs.py keeps receiver-side runs apart from older
+# ones). Only numbers reach summary.csv: a void or failed step is not counted.
+S = {}
+if os.path.exists(os.environ["SUMMARY"]):
+    pair = pair_key(f"{ha}->{hb}", rows)
+    with open(os.environ["SUMMARY"], newline="", encoding="utf-8") as f:
+        S = {(r["tunnel"], r["profile"], r["param"]): r for r in csv.DictReader(f) if r["host_pair"] == pair}
+s_tuns = [t for t in order if any(k[0] == t for k in S)]
+s_steps = sorted({int(k[2][len("injected="):-3]) for k in S if k[1] == f"{HL}_goodput" and k[2].startswith("injected=")})
+if s_tuns:
+    n_runs = max(int(r["n"]) for r in S.values())
+    def mr(t, prof, param):
+        r = S.get((t, prof, param))
+        return "—" if r is None else f"{r['median']} ({r['min']}–{r['max']}, n={r['n']})"
+    L.append("\n### Every run on this host pair and loss method: median (min–max, n)\n")
+    L.append(f"{n_runs} run(s) so far (`results/summary.csv`). The runs may span several commits, so the range "
+             "holds code changes as well as cloud variance. A void or failed step is not counted.\n")
+    L.append("| tunnel | TCP 1 stream (Mbit/s) | " + " | ".join(f"TCP at {s}% random loss, {HDIR} (Mbit/s)" for s in s_steps) + " |")
+    L.append("|---|--:|" + "|".join("--:" for _ in s_steps) + "|")
+    for t in s_tuns:
+        L.append(f"| {label.get(t, t)} | {mr(t, 'tcp_throughput', 'streams=1')} | "
+                 + " | ".join(mr(t, f"{HL}_goodput", f"injected={s}pct") for s in s_steps) + " |")
 L.append("\nReproduce: `crates/yip-bench/wan/aws-up.sh && ./provision.sh && ./run-wan-bench.sh && ./collect.sh && ./aws-down.sh`.")
 body = "\n".join(L)
 
-def splice(path, start, end, text):
-    s = open(path, encoding="utf-8").read()
-    i, j = s.find(start), s.find(end)
-    if i == -1 or j == -1 or j < i:
-        print(f"markers {start} / {end} not found in {path}; skipped")
-        return
-    open(path, "w", encoding="utf-8").write(s[:i + len(start)] + "\n" + text + "\n" + s[j:])
-    print("updated", path)
+out = os.environ["OUT"]
+start_tag, end_tag = "<!-- WAN-BENCHMARK-START -->", "<!-- WAN-BENCHMARK-END -->"
+existing = open(out, encoding="utf-8").read() if os.path.exists(out) else "# yip-bench Results\n"
+i, j = existing.find(start_tag), existing.find(end_tag)
+if i != -1 and j != -1 and i < j:
+    new = existing[:i + len(start_tag)] + "\n" + body + "\n" + existing[j:]
+else:
+    new = existing + f"\n\n## Real-world WAN benchmarks\n\n{start_tag}\n{body}\n{end_tag}\n"
+open(out, "w", encoding="utf-8").write(new)
+print("updated", out)
 
-splice(os.path.join(root, "crates/yip-bench/RESULTS.md"), "<!-- WAN-BENCHMARK-START -->", "<!-- WAN-BENCHMARK-END -->", body)
-
-# README: the headline table only.
+# README snippet (sync-readme.sh splices it in): the headline table only.
 R = [f"<!-- generated by crates/yip-bench/wan/collect.sh; full results in crates/yip-bench/RESULTS.md -->",
      *(["**INCOMPLETE RUN: not published.**\n"] if INCOMPLETE else []),
-     f"*{ha} ↔ {hb}, {facts.get('path', {}).get('rtt_ms', '?')} ms RTT, measured {date[:10]} at yip `{commit}`.*\n",
+     f"*{ha} ↔ {hb}, {facts.get('path', {}).get('rtt_ms', 'not recorded')} ms RTT, measured {date[:10]} at yip `{commit}`.*\n",
      f"| tunnel | TCP 1 stream | TCP 4 streams | TCP @1% random loss ({HDIR}) | TCP @5% random loss ({HDIR}) | TCP @5% burst loss ({HDIR}) | wire bytes per delivered byte @5% random ({HDIR}) |",
      "|---|--:|--:|--:|--:|--:|--:|"]
 b5 = next((p for p in bursts if p.startswith("avg=5pct")), None)
@@ -316,22 +433,21 @@ R.append(f"\nMbit/s unless marked; each TCP figure is the median of {facts.get('
          "), closer to Wi-Fi, cellular and congested links. FEC's repair data costs bandwidth: "
          "the last column is the bytes sent per byte delivered. Full tables: "
          "[RESULTS.md](crates/yip-bench/RESULTS.md).")
-splice(os.path.join(root, "README.md"), "<!-- BENCHMARK-TABLE-START -->", "<!-- BENCHMARK-TABLE-END -->", "\n".join(R))
-
-# history.csv: append this run with host labels instead of IPs.
-hist = os.environ["HISTORY"]
-if INCOMPLETE:
-    print("incomplete run: history.csv not appended")
-    raise SystemExit(0)
-fields = ["ts", "host_pair", "commit", "tunnel", "profile", "param", "metric", "value", "conditions"]
-new = not os.path.exists(hist) or os.path.getsize(hist) == 0
-with open(hist, "a", newline="") as hf:
-    w = csv.DictWriter(hf, fieldnames=fields, lineterminator="\n")
-    if new:
-        w.writeheader()
-    for r in rows:
-        w.writerow({**{k: r[k] for k in fields}, "host_pair": f"{ha}->{hb}"})
-print(f"appended {len(rows)} rows to {hist}")
+snip = os.environ["SNIPPET"]
+os.makedirs(os.path.dirname(snip) or ".", exist_ok=True)
+open(snip, "w", encoding="utf-8").write("\n".join(R) + "\n")
+print("wrote", snip)
 PY
 
-python3 "$REPO_ROOT/crates/yip-bench/generate-graphs.py"
+# 5. Charts, from history.csv and summary.csv.
+if [[ "${SKIP_GRAPHS:-0}" != "1" && -f "$REPO_ROOT/crates/yip-bench/generate-graphs.py" ]]; then
+    log "regenerating benchmark graphs..."
+    python3 "$REPO_ROOT/crates/yip-bench/generate-graphs.py"
+fi
+
+# 6. Sync the snippet into README.md between the markers (sync-readme.sh,
+#    #551; it does nothing if a file or a marker is missing).
+log "syncing snippet into README.md markers..."
+"$SUITE_DIR/sync-readme.sh" "$SNIPPET" "$README"
+
+log "done: $OUT"

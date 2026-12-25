@@ -12,14 +12,13 @@ use std::net::SocketAddr;
 use std::os::fd::RawFd;
 use std::time::Instant;
 
+use crate::gso::UdpSegmentCmsg;
+use crate::send_error::{
+    is_fatal_send, may_be_gso_unsupported, probe_plain, PlainProbe, RecvErrors,
+};
 use crate::{sockaddr_to_std, std_to_sockaddr, MAX_DATAGRAM_BATCH, MAX_WIRE_DATAGRAM};
 
 pub use crate::batch::BatchUdpSocket;
-
-/// `UDP_SEGMENT` cmsg payload is a single `u16` (the segment size).
-const GSO_CONTROL_PAYLOAD_LEN: u32 = 2;
-/// Control-message scratch space for one `UDP_SEGMENT` cmsg.
-const GSO_CONTROL_SPACE: usize = 64;
 
 /// A single-threaded data-plane dispatch interface.
 ///
@@ -59,6 +58,12 @@ pub trait Dispatch {
     /// Called at least every 10 ms. Addressed feedback/keepalive datagrams to
     /// send on the UDP socket are appended directly to `out` (zero-copy).
     fn tick(&mut self, now_ms: u64, out: &mut Vec<EgressDatagram>);
+
+    /// Whether the loop driving this should return `Ok(())` now, which every
+    /// loop asks at least every 10 ms.
+    fn should_stop(&self) -> bool {
+        crate::signal::stop_requested()
+    }
 
     /// Optional hook allowing `Dispatch` to recycle datagram buffers that were
     /// sent by `flush_tx`.
@@ -123,6 +128,14 @@ pub trait Dispatch {
     }
 }
 
+/// The `fate` of padding and cover datagrams: no FEC object of their own,
+/// but not 0 either, so a driver that sets control datagrams (`fate` 0:
+/// handshakes, rekeys, gossip) apart counts them with data (the io_uring
+/// DF-clear backlog). Sharing one fate, padding loses GSO coalescing: a GSO
+/// send takes one datagram per fate, so a DAITA or cover burst goes as
+/// separate skbs. A real FEC object 0xFFFF only loses coalescing with them.
+pub const PADDING_FATE: u16 = u16::MAX;
+
 /// One egress datagram: its destination, plus the FEC "fate group" it
 /// belongs to.
 ///
@@ -141,6 +154,13 @@ pub struct EgressDatagram {
     pub fate: u16,
     pub dst: SocketAddr,
     pub bytes: Vec<u8>,
+    /// Send this one datagram with DF clear, so the kernel and routers may
+    /// fragment it (#538). For control-plane datagrams whose size yip cannot
+    /// cut (handshake flights, gossip records, rendezvous registrations):
+    /// the data sockets otherwise never fragment
+    /// ([`crate::set_no_fragment`]). Data and MTU probes keep it `false`.
+    /// Sent one by one, outside any batch.
+    pub df_clear: bool,
 }
 
 impl AsRef<[u8]> for EgressDatagram {
@@ -208,6 +228,8 @@ fn drain_udp(
     vnet_hdr: bool,
     coalescer: &mut crate::tun_offload::Coalescer,
 ) -> io::Result<()> {
+    let mut clock = BurstClock::new(Instant::now(), now_ms);
+    let mut now_ms = now_ms;
     for _ in 0..MAX_UDP_BATCHES_PER_WAKE {
         let n = recv_mmsg(udp_fd, bufs, lens, srcs, &mut gso.rx_arena)?;
         if n == 0 {
@@ -215,6 +237,9 @@ fn drain_udp(
         }
         for i in 0..n {
             let dg = &bufs[i][..lens[i]];
+            if let Some(ms) = clock.after_packets(1, Instant::now) {
+                now_ms = ms;
+            }
             let out = d.on_udp(srcs[i], dg, now_ms, tx);
             route_dispatch_out(
                 out,
@@ -279,9 +304,11 @@ fn copy_egress(
             fate: s.fate,
             dst: s.dst,
             bytes: Vec::with_capacity(crate::MAX_WIRE_DATAGRAM),
+            df_clear: s.df_clear,
         });
         slot.fate = s.fate;
         slot.dst = s.dst;
+        slot.df_clear = s.df_clear;
         slot.bytes.clear();
         slot.bytes.extend_from_slice(&s.bytes);
         tx.push(slot);
@@ -325,6 +352,52 @@ pub(crate) fn write_to_tun_with(
     }
 }
 
+/// Packets handled between reads of the clock within one wakeup.
+///
+/// One wakeup drains up to [`MAX_TUN_READS_PER_WAKE`] TUN reads of up to 64 GRO
+/// segments each, or [`MAX_UDP_BATCHES_PER_WAKE`] full receive batches: tens of
+/// milliseconds of packets at a few hundred Mbit/s. Stamped with the wakeup's
+/// millisecond, every send in them looked as old as the wakeup, round-trip
+/// samples read that much high, and rate limits and timers driven by the clock
+/// stood still for the whole burst. Reading it (vDSO, ~20 ns) every 64 packets
+/// costs well under a nanosecond per packet.
+pub const CLOCK_REFRESH_PACKETS: u32 = 64;
+
+/// A millisecond clock for one burst of packets: read when the burst starts and
+/// again every [`CLOCK_REFRESH_PACKETS`] packets in it.
+#[derive(Debug, Clone)]
+pub struct BurstClock {
+    origin: Instant,
+    origin_ms: u64,
+    since_read: u32,
+}
+
+impl BurstClock {
+    /// A clock reading `origin_ms` at `origin`.
+    pub fn new(origin: Instant, origin_ms: u64) -> Self {
+        Self {
+            origin,
+            origin_ms,
+            since_read: 0,
+        }
+    }
+
+    /// The time at `at` in milliseconds, starting a new count of packets.
+    pub fn read(&mut self, at: Instant) -> u64 {
+        self.since_read = 0;
+        let elapsed = u64::try_from(at.saturating_duration_since(self.origin).as_millis())
+            .unwrap_or(u64::MAX);
+        self.origin_ms.saturating_add(elapsed)
+    }
+
+    /// Count `n` handled packets. Once [`CLOCK_REFRESH_PACKETS`] have gone by
+    /// since the last read, read the clock from `now` and return it.
+    pub fn after_packets(&mut self, n: u32, now: impl FnOnce() -> Instant) -> Option<u64> {
+        self.since_read = self.since_read.saturating_add(n);
+        (self.since_read >= CLOCK_REFRESH_PACKETS).then(|| self.read(now()))
+    }
+}
+
 /// Drain pending TUN frames, accumulating each frame's egress datagrams into `tx`
 /// and flushing them with `send_mmsg` (chunked at the batch cap).
 ///
@@ -334,6 +407,7 @@ struct TunEmitter<'a, D: Dispatch> {
     gso: &'a mut GsoScratch,
     udp_fd: RawFd,
     now_ms: u64,
+    clock: BurstClock,
     err: Option<io::Error>,
 }
 
@@ -342,6 +416,9 @@ impl<D: Dispatch> TunEmitter<'_, D> {
     fn emit(&mut self, pkt: &[u8]) {
         if self.err.is_some() {
             return;
+        }
+        if let Some(ms) = self.clock.after_packets(1, Instant::now) {
+            self.now_ms = ms;
         }
         self.d.on_tun(pkt, self.now_ms, self.tx);
         if self.tx.len() >= MAX_DATAGRAM_BATCH {
@@ -387,6 +464,7 @@ pub fn drain_tun(
     split_offs: &mut Vec<(usize, usize)>,
 ) -> io::Result<()> {
     let mut ack_compressor = crate::ack_coalesce::AckCompressor::new();
+    let mut now_ms = now_ms;
 
     {
         let mut emitter = TunEmitter {
@@ -395,6 +473,7 @@ pub fn drain_tun(
             gso,
             udp_fd,
             now_ms,
+            clock: BurstClock::new(Instant::now(), now_ms),
             err: None,
         };
 
@@ -421,6 +500,7 @@ pub fn drain_tun(
         if let Some(e) = emitter.err {
             return Err(e);
         }
+        now_ms = emitter.now_ms;
     }
 
     d.finish_tun(now_ms, tx);
@@ -509,6 +589,8 @@ pub struct MmsgBatchArena {
     pub iovecs: [libc::iovec; MAX_DATAGRAM_BATCH],
     pub storages: [libc::sockaddr_storage; MAX_DATAGRAM_BATCH],
     pub addrlens: [libc::socklen_t; MAX_DATAGRAM_BATCH],
+    /// Errors of the receives made with this arena.
+    recv_errors: RecvErrors,
 }
 
 impl MmsgBatchArena {
@@ -518,7 +600,7 @@ impl MmsgBatchArena {
     /// allocating ~27 KB on the stack even during startup.
     pub fn new() -> Self {
         // SAFETY: `MmsgBatchArena` consists entirely of plain-old-data structs
-        // (`libc::mmsghdr`, `libc::iovec`, `libc::sockaddr_storage`, `libc::socklen_t`)
+        // (`libc::mmsghdr`, `libc::iovec`, `libc::sockaddr_storage`, `libc::socklen_t`, `u32`)
         // where an all-zero byte pattern is a valid representation.
         unsafe { std::mem::zeroed() }
     }
@@ -531,13 +613,13 @@ impl MmsgBatchArena {
         // SAFETY: `MmsgBatchArena` consists of plain-old-data structs for which
         // zeroed memory is valid. Allocating via `alloc_zeroed` guarantees zeroed
         // memory without creating a large stack temporary.
-        unsafe {
-            let ptr = std::alloc::alloc_zeroed(layout).cast::<Self>();
-            if ptr.is_null() {
-                std::alloc::handle_alloc_error(layout);
-            }
-            Box::from_raw(ptr)
+        let ptr = unsafe { std::alloc::alloc_zeroed(layout) }.cast::<Self>();
+        if ptr.is_null() {
+            std::alloc::handle_alloc_error(layout);
         }
+        // SAFETY: `ptr` is a non-null, zeroed (valid, see above) allocation made with
+        // `Layout::new::<Self>()` by the global allocator, so `Box` may own it.
+        unsafe { Box::from_raw(ptr) }
     }
 }
 
@@ -628,6 +710,9 @@ pub fn flush_tx(
     tx: &mut Vec<EgressDatagram>,
     gso: &mut GsoScratch,
 ) -> io::Result<()> {
+    if tx.iter().any(|dg| dg.df_clear) {
+        send_df_clear_datagrams(udp_fd, tx);
+    }
     if tx.is_empty() {
         return Ok(());
     }
@@ -657,9 +742,18 @@ pub fn flush_tx(
                 match send_gso_indexed(udp_fd, tx, &run.members, run.segment_size, dst) {
                     Ok(GsoSend::Done) => {}
                     Ok(GsoSend::TooBig) => plain_indices.extend_from_slice(&run.members),
+                    // The whole run has this one destination.
+                    Ok(GsoSend::Refused(e)) => {
+                        crate::send_error::note_dropped(&e, run.members.len());
+                    }
                     Ok(GsoSend::Unsupported) => {
-                        *enabled = false; // latch: GSO unsupported here
-                        plain_indices.extend_from_slice(&run.members);
+                        match retry_refused_gso(udp_fd, tx, run, dst, plain_indices) {
+                            Ok(works) => *enabled = works,
+                            Err(e) => {
+                                res = Err(e);
+                                break;
+                            }
+                        }
                     }
                     Err(e) => {
                         res = Err(e);
@@ -687,6 +781,56 @@ pub fn flush_tx(
     outcome
 }
 
+/// A GSO send of `run` was refused as if GSO were unsupported, which is also
+/// what an address that is not usable right now gives (`EINVAL`). Send its
+/// first datagram plain, to tell the two apart, and if that goes, the rest with
+/// GSO once more. Datagrams left to send plain are added to `plain`. False when
+/// GSO was refused again: it is not available here.
+#[cold]
+fn retry_refused_gso(
+    udp_fd: RawFd,
+    tx: &[EgressDatagram],
+    run: &crate::gso::GsoRun,
+    dst: SocketAddr,
+    plain: &mut Vec<usize>,
+) -> io::Result<bool> {
+    let first = &tx[run.members[0]].bytes;
+    match probe_plain(udp_fd, first, dst, run.members.len())? {
+        PlainProbe::TooBig => plain.extend_from_slice(&run.members),
+        PlainProbe::Dropped => {}
+        PlainProbe::Sent => {
+            let rest = &run.members[1..];
+            match send_gso_indexed(udp_fd, tx, rest, run.segment_size, dst)? {
+                GsoSend::Done => {}
+                GsoSend::TooBig => plain.extend_from_slice(rest),
+                GsoSend::Refused(e) => crate::send_error::note_dropped(&e, rest.len()),
+                GsoSend::Unsupported => {
+                    plain.extend_from_slice(rest);
+                    return Ok(false);
+                }
+            }
+        }
+    }
+    Ok(true)
+}
+
+/// Send, one by one with DF clear, the datagrams of `tx` that ask for it
+/// ([`EgressDatagram::df_clear`]), and take them out of `tx` (#538). They go
+/// before the rest of `tx`. Rare: control-plane datagrams yip cannot cut, and
+/// peers behind a path narrower than yip's smallest datagram (whose sessions
+/// flag their datagrams). The flag alone decides: no lookup per datagram.
+fn send_df_clear_datagrams(udp_fd: RawFd, tx: &mut Vec<EgressDatagram>) {
+    tx.retain(|dg| {
+        if !dg.df_clear {
+            return true;
+        }
+        if let Err(e) = crate::local_mtu::send_df_clear(udp_fd, &dg.bytes, dg.dst) {
+            crate::send_error::note_dropped(&e, 1);
+        }
+        false
+    });
+}
+
 /// Write one packet to the TUN device.
 ///
 /// Errors are logged and swallowed — a single failed TUN write should not
@@ -707,9 +851,31 @@ fn send_to_tun(tun_fd: RawFd, buf: &[u8]) {
     }
 }
 
+/// `sendmmsg` failed with `e` on the first datagram of a batch going to
+/// `dsts`: drop it like a lost datagram and return how many to go past, so the
+/// caller goes on with the rest. When the destination cannot be reached that
+/// takes in the datagrams right behind it for the same destination, so a batch
+/// to one dead destination costs one failed call. An error of the socket
+/// itself is returned.
+#[cold]
+fn skip_refused(e: io::Error, mut dsts: impl Iterator<Item = SocketAddr>) -> io::Result<usize> {
+    if is_fatal_send(&e) {
+        return Err(e);
+    }
+    let first = dsts.next();
+    let same = if crate::send_error::is_unreachable(e.raw_os_error().unwrap_or(0)) {
+        dsts.take_while(|&d| Some(d) == first).count()
+    } else {
+        0
+    };
+    crate::send_error::note_dropped(&e, 1 + same);
+    Ok(1 + same)
+}
+
 /// Send up to `datagrams.len().min(MAX_DATAGRAM_BATCH)` datagrams in one
-/// `sendmmsg(2)`, each to its own [`EgressDatagram::dst`]. Returns the count the
-/// kernel accepted (may be fewer; the caller loops the remainder).
+/// `sendmmsg(2)`, each to its own [`EgressDatagram::dst`]. Returns the count
+/// done with, sent or dropped as unsendable (may be fewer; the caller loops the
+/// remainder). Fails only when the socket itself is unusable.
 pub fn send_mmsg(
     udp_fd: RawFd,
     datagrams: &[EgressDatagram],
@@ -770,14 +936,21 @@ pub fn send_mmsg(
         if matches!(raw, libc::EWOULDBLOCK | libc::EAGAIN | libc::ENOBUFS) {
             return Ok(0);
         }
-        return Err(e);
+        // The first datagram is larger than the interface MTU, and the socket
+        // does not fragment (`set_no_fragment`): drop it like a lost datagram
+        // and go on with the rest.
+        if raw == libc::EMSGSIZE {
+            crate::local_mtu::note_too_big(datagrams[0].dst);
+            return Ok(1);
+        }
+        return skip_refused(e, datagrams[..count].iter().map(|dg| dg.dst));
     }
     Ok(usize::try_from(ret).expect("non-negative sendmmsg return fits usize"))
 }
 
 /// Send up to `indices.len().min(MAX_DATAGRAM_BATCH)` indexed datagrams from `tx` in one
-/// `sendmmsg(2)`, each to its own [`EgressDatagram::dst`]. Returns the count the
-/// kernel accepted (may be fewer; the caller loops the remainder).
+/// `sendmmsg(2)`, each to its own [`EgressDatagram::dst`]. Returns the count
+/// done with, as [`send_mmsg`] does.
 pub fn send_mmsg_indexed(
     udp_fd: RawFd,
     tx: &[EgressDatagram],
@@ -829,22 +1002,36 @@ pub fn send_mmsg_indexed(
         if matches!(raw, libc::EWOULDBLOCK | libc::EAGAIN | libc::ENOBUFS) {
             return Ok(0);
         }
-        return Err(e);
+        // The first datagram is larger than the interface MTU, and the socket
+        // does not fragment (`set_no_fragment`): drop it like a lost datagram
+        // and go on with the rest.
+        if raw == libc::EMSGSIZE {
+            if let Some(&first) = indices.first() {
+                crate::local_mtu::note_too_big(tx[first].dst);
+            }
+            return Ok(1);
+        }
+        return skip_refused(e, indices[..count].iter().map(|&i| tx[i].dst));
     }
     Ok(usize::try_from(ret).expect("non-negative sendmmsg return fits usize"))
 }
 
 /// Send an already-assembled `payload` (N × `segment_size` bytes) as ONE
 /// Result of a `UDP_SEGMENT` send.
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug)]
 enum GsoSend {
     /// Accepted, or dropped by a momentarily full send buffer (acceptable
     /// single-burst loss, as in `send_mmsg`).
     Done,
-    /// Segments exceed the path MTU: this run must be sent plain, so that IP can
-    /// fragment it.
+    /// Segments exceed the interface MTU: this run is sent plain, where each
+    /// datagram too large to go is dropped on its own (or fragmented, on a
+    /// socket that allows it).
     TooBig,
-    /// The socket or path cannot do GSO.
+    /// The kernel will not send to this destination (now): the run is
+    /// dropped, and GSO stays on.
+    Refused(io::Error),
+    /// The socket or path cannot do GSO, or the destination is refused with
+    /// an error that looks the same.
     Unsupported,
 }
 
@@ -853,8 +1040,9 @@ impl GsoSend {
         match e.raw_os_error().unwrap_or(0) {
             libc::EWOULDBLOCK | libc::ENOBUFS => Ok(Self::Done),
             libc::EMSGSIZE => Ok(Self::TooBig),
-            libc::EIO | libc::EINVAL => Ok(Self::Unsupported),
-            _ => Err(e),
+            errno if may_be_gso_unsupported(errno) => Ok(Self::Unsupported),
+            _ if is_fatal_send(&e) => Err(e),
+            _ => Ok(Self::Refused(e)),
         }
     }
 }
@@ -873,7 +1061,7 @@ fn send_gso_payload(
         iov_base: payload.as_ptr().cast_mut().cast::<libc::c_void>(),
         iov_len: payload.len(),
     };
-    let mut control = [0u8; GSO_CONTROL_SPACE];
+    let mut control = UdpSegmentCmsg::new();
     // SAFETY: msghdr is plain-old-data; zeroed is a valid initial state we fully
     // populate below before the syscall.
     let mut msg: libc::msghdr = unsafe { std::mem::zeroed() };
@@ -881,29 +1069,7 @@ fn send_gso_payload(
     msg.msg_namelen = addr_len;
     msg.msg_iov = &raw mut iov;
     msg.msg_iovlen = 1;
-    msg.msg_control = control.as_mut_ptr().cast::<libc::c_void>();
-    // SAFETY: `CMSG_SPACE` is a pure size computation; no pointer deref.
-    let cmsg_space = usize::try_from(unsafe { libc::CMSG_SPACE(GSO_CONTROL_PAYLOAD_LEN) })
-        .expect("cmsg space fits usize");
-    if cmsg_space > control.len() {
-        return Err(io::Error::other("GSO control buffer too small"));
-    }
-    msg.msg_controllen = cmsg_space as crate::CmsgLen;
-
-    // SAFETY: `msg` points to valid in-frame iovec/control storage; we write
-    // exactly one SOL_UDP/UDP_SEGMENT cmsg (a u16 segment size) into `control`.
-    unsafe {
-        let cmsg = libc::CMSG_FIRSTHDR(&raw const msg);
-        if cmsg.is_null() {
-            return Err(io::Error::other("missing first cmsg header"));
-        }
-        (*cmsg).cmsg_level = libc::SOL_UDP;
-        (*cmsg).cmsg_type = libc::UDP_SEGMENT;
-        (*cmsg).cmsg_len = usize::try_from(libc::CMSG_LEN(GSO_CONTROL_PAYLOAD_LEN))
-            .expect("cmsg len fits usize") as crate::CmsgLen;
-        let seg_ptr = libc::CMSG_DATA(cmsg).cast::<u16>();
-        *seg_ptr = segment_size;
-    }
+    control.attach(&mut msg, segment_size);
 
     // SAFETY: `msg` is fully initialised; its iov/name/control point into this
     // frame's storage, valid until sendmsg returns. MSG_NOSIGNAL suppresses SIGPIPE.
@@ -962,37 +1128,14 @@ fn send_gso_indexed(
         iovecs[k].iov_len = tx[i].bytes.len();
     }
 
-    let mut control = [0u8; GSO_CONTROL_SPACE];
+    let mut control = UdpSegmentCmsg::new();
     // SAFETY: msghdr is plain-old-data; zeroed is a valid initial state.
     let mut msg: libc::msghdr = unsafe { std::mem::zeroed() };
     msg.msg_name = std::ptr::from_mut(&mut storage).cast::<libc::c_void>();
     msg.msg_namelen = addr_len;
     msg.msg_iov = iovecs.as_mut_ptr();
     msg.msg_iovlen = count as crate::IovLen;
-    msg.msg_control = control.as_mut_ptr().cast::<libc::c_void>();
-
-    // SAFETY: CMSG_SPACE is a pure size computation with no pointer dereference.
-    let cmsg_space = usize::try_from(unsafe { libc::CMSG_SPACE(GSO_CONTROL_PAYLOAD_LEN) })
-        .expect("cmsg space fits usize");
-    if cmsg_space > control.len() {
-        return Err(io::Error::other("GSO control buffer too small"));
-    }
-    msg.msg_controllen = cmsg_space as crate::CmsgLen;
-
-    // SAFETY: `msg` points to valid in-frame control storage; we write
-    // exactly one SOL_UDP/UDP_SEGMENT cmsg (a u16 segment size) into `control`.
-    unsafe {
-        let cmsg = libc::CMSG_FIRSTHDR(&raw const msg);
-        if cmsg.is_null() {
-            return Err(io::Error::other("missing first cmsg header"));
-        }
-        (*cmsg).cmsg_level = libc::SOL_UDP;
-        (*cmsg).cmsg_type = libc::UDP_SEGMENT;
-        (*cmsg).cmsg_len = usize::try_from(libc::CMSG_LEN(GSO_CONTROL_PAYLOAD_LEN))
-            .expect("cmsg len fits usize") as crate::CmsgLen;
-        let seg_ptr = libc::CMSG_DATA(cmsg).cast::<u16>();
-        *seg_ptr = segment_size;
-    }
+    control.attach(&mut msg, segment_size);
 
     // SAFETY: `msg` is fully initialised; its iov points to `iovecs` which borrows from `tx`,
     // valid until sendmsg returns. MSG_NOSIGNAL suppresses SIGPIPE on closed peer.
@@ -1065,16 +1208,14 @@ pub fn recv_mmsg(
     };
     if ret.is_negative() {
         let e = io::Error::last_os_error();
-        let raw = e.raw_os_error().unwrap_or(0);
-        #[expect(
-            unreachable_patterns,
-            reason = "EWOULDBLOCK and EAGAIN share numeric value on Linux"
-        )]
-        if matches!(raw, libc::EWOULDBLOCK | libc::EAGAIN) {
+        // Nothing queued, or an error that leaves the socket usable: what is
+        // queued is read on the next (level-triggered) wake.
+        if arena.recv_errors.soft(&e) {
             return Ok(0);
         }
         return Err(e);
     }
+    arena.recv_errors.received();
     let received = usize::try_from(ret).expect("non-negative recvmmsg return fits usize");
     for i in 0..received {
         lens[i] = usize::try_from(arena.msgs[i].msg_len).expect("msg_len fits usize");
@@ -1096,6 +1237,9 @@ pub fn recv_mmsg(
 /// The function returns when:
 /// - `drain_udp` or `drain_tun` returns a fatal I/O error, OR
 /// - `flush_tx` (via `send_mmsg`) returns a fatal I/O error (e.g. socket closed).
+///
+/// A datagram the kernel will not send (no route, network down) is dropped and
+/// is not fatal: see [`crate::send_error`].
 ///
 /// `vnet_hdr` must reflect whether `tun_fd` was actually opened with
 /// `IFF_VNET_HDR` + kernel GSO/GRO offload (`TunTap::vnet_hdr_len().is_some()`
@@ -1197,6 +1341,11 @@ pub fn run_poll<D: Dispatch>(
     ];
 
     loop {
+        if d.should_stop() {
+            // SAFETY: `epoll_fd` is valid.
+            unsafe { libc::close(epoll_fd) };
+            return Ok(());
+        }
         let now_ms = u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX);
         let timeout_ms = match d.next_timeout_ms(now_ms) {
             Some(delay_ms) => {
@@ -1230,9 +1379,10 @@ pub fn run_poll<D: Dispatch>(
             return Err(e);
         }
 
-        let now_ms = u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX);
-
         for ev in &events[..usize::try_from(nfds).expect("non-negative nfds fits usize")] {
+            // Read per event: a drain can take tens of ms, and the next one
+            // must not start from the time before it.
+            let now_ms = u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX);
             let ready_fd = ev.u64 as RawFd;
             if ready_fd == udp_fd {
                 if let Err(e) = drain_udp(
@@ -1283,7 +1433,9 @@ pub fn run_poll<D: Dispatch>(
             }
         }
 
-        // Always tick — even on timeout with no events.
+        // Always tick — even on timeout with no events. The drains above can
+        // take tens of ms, so read the clock again.
+        let now_ms = u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX);
         let prev_len = tx_batch.len();
         d.tick(now_ms, &mut tx_batch);
         if tx_batch.len() > prev_len {
@@ -1356,6 +1508,8 @@ mod tests {
         // Two connected loopback sockets.
         let a = UdpSocket::bind("127.0.0.1:0").unwrap();
         let b = UdpSocket::bind("127.0.0.1:0").unwrap();
+        b.set_read_timeout(Some(std::time::Duration::from_secs(5)))
+            .unwrap();
         a.connect(b.local_addr().unwrap()).unwrap();
         b.connect(a.local_addr().unwrap()).unwrap();
 
@@ -1404,6 +1558,8 @@ mod tests {
     fn drain_udp_drains_multiple_datagrams() {
         let a = UdpSocket::bind("127.0.0.1:0").unwrap();
         let b = UdpSocket::bind("127.0.0.1:0").unwrap();
+        b.set_read_timeout(Some(std::time::Duration::from_secs(5)))
+            .unwrap();
         a.connect(b.local_addr().unwrap()).unwrap();
         b.connect(a.local_addr().unwrap()).unwrap();
         set_nonblocking(b.as_raw_fd()).unwrap();
@@ -1481,6 +1637,7 @@ mod tests {
                 fate: 0,
                 dst: src,
                 bytes: self.reply.clone(),
+                df_clear: false,
             });
             DispatchOut::None
         }
@@ -1499,6 +1656,8 @@ mod tests {
         // Two connected loopback sockets: a ↔ b.
         let a = UdpSocket::bind("127.0.0.1:0").unwrap();
         let b = UdpSocket::bind("127.0.0.1:0").unwrap();
+        b.set_read_timeout(Some(std::time::Duration::from_secs(5)))
+            .unwrap();
         a.connect(b.local_addr().unwrap()).unwrap();
         b.connect(a.local_addr().unwrap()).unwrap();
 
@@ -1567,22 +1726,27 @@ mod tests {
                 fate: 0,
                 dst: dst_a,
                 bytes: b"to-a-1".to_vec(),
+                df_clear: false,
             },
             EgressDatagram {
                 fate: 0,
                 dst: dst_b,
                 bytes: b"to-b".to_vec(),
+                df_clear: false,
             },
             EgressDatagram {
                 fate: 0,
                 dst: dst_a,
                 bytes: b"to-a-2".to_vec(),
+                df_clear: false,
             },
         ];
         let mut arena = MmsgBatchArena::new_boxed();
         let mut sent = 0;
         while sent < batch.len() {
-            sent += send_mmsg(tx.as_raw_fd(), &batch[sent..], &mut arena).unwrap();
+            let n = send_mmsg(tx.as_raw_fd(), &batch[sent..], &mut arena).unwrap();
+            assert!(n > 0, "send_mmsg made no progress");
+            sent += n;
         }
         assert_eq!(sent, 3);
 
@@ -1601,6 +1765,8 @@ mod tests {
     fn recv_mmsg_returns_bytes_and_source_per_datagram() {
         use std::net::UdpSocket;
         let rx = UdpSocket::bind("127.0.0.1:0").unwrap();
+        rx.set_read_timeout(Some(std::time::Duration::from_secs(5)))
+            .unwrap();
         let tx = UdpSocket::bind("127.0.0.1:0").unwrap();
         let rx_addr = rx.local_addr().unwrap();
         let tx_addr = tx.local_addr().unwrap();
@@ -1625,6 +1791,8 @@ mod tests {
     fn recv_mmsg_returns_zero_when_nothing_queued() {
         use std::net::UdpSocket;
         let rx = UdpSocket::bind("127.0.0.1:0").unwrap();
+        rx.set_read_timeout(Some(std::time::Duration::from_secs(5)))
+            .unwrap();
         let mut bufs = [[0u8; MAX_WIRE_DATAGRAM]; 4];
         let mut lens = [0usize; 4];
         let mut srcs = [std::net::SocketAddr::from(([0, 0, 0, 0], 0)); 4];
@@ -1648,22 +1816,25 @@ mod tests {
                 fate: 1,
                 dst: rx_addr,
                 bytes: vec![0xAA; 1000],
+                df_clear: false,
             },
             EgressDatagram {
                 fate: 2,
                 dst: rx_addr,
                 bytes: vec![0xBB; 1000],
+                df_clear: false,
             },
             EgressDatagram {
                 fate: 3,
                 dst: rx_addr,
                 bytes: vec![0xCC; 1000],
+                df_clear: false,
             },
         ];
         let mut payload = Vec::new();
         let accepted =
             send_gso(tx.as_raw_fd(), &run, 1000, rx_addr, &mut payload).expect("send_gso");
-        if accepted != GsoSend::Done {
+        if !matches!(accepted, GsoSend::Done) {
             return; // kernel lacks UDP_SEGMENT here — nothing to assert.
         }
         std::thread::sleep(std::time::Duration::from_millis(50));
@@ -1691,6 +1862,7 @@ mod tests {
                 fate: f,
                 dst: rx_addr,
                 bytes: vec![f as u8; 1000],
+                df_clear: false,
             })
             .collect();
         let mut gso = GsoScratch::new();
@@ -1730,6 +1902,7 @@ mod tests {
                 fate: 0,
                 dst,
                 bytes: vec![1; 32],
+                df_clear: false,
             }));
             DispatchOut::None
         }
@@ -1747,6 +1920,268 @@ mod tests {
             udp: 0,
             reply,
         }
+    }
+
+    /// A burst of `packets` handled while a fake clock advances 1 ms every
+    /// `per_ms` packets; returns each packet's stamp and the clock reads made.
+    fn stamp_burst(packets: u32, per_ms: u32) -> (Vec<u64>, Vec<u64>, u32) {
+        let start = std::time::Instant::now();
+        let mut clock = BurstClock::new(start, 0);
+        let mut now_ms = clock.read(start);
+        let (mut stamps, mut truth, mut reads) = (Vec::new(), Vec::new(), 0);
+        for i in 0..packets {
+            let at = start + std::time::Duration::from_millis(u64::from(i / per_ms));
+            if let Some(ms) = clock.after_packets(1, || {
+                reads += 1;
+                at
+            }) {
+                now_ms = ms;
+            }
+            stamps.push(now_ms);
+            truth.push(u64::from(i / per_ms));
+        }
+        (stamps, truth, reads)
+    }
+
+    #[test]
+    fn burst_clock_advances_within_one_long_burst() {
+        // 10,000 packets at 20 per ms: 500 ms inside one wakeup.
+        let (stamps, truth, reads) = stamp_burst(10_000, 20);
+        let lag = stamps.iter().zip(&truth).map(|(s, t)| t - s).max().unwrap();
+        // 64 packets at 20/ms is 3.2 ms: never more than 4 ms behind.
+        assert!(lag <= 4, "clock lags {lag} ms");
+        // The last read was at packet 9,983 (the 156th multiple of 64, less one).
+        assert_eq!(*stamps.last().unwrap(), 9_983 / 20);
+        assert_eq!(
+            reads,
+            10_000 / CLOCK_REFRESH_PACKETS,
+            "one read per 64 packets"
+        );
+    }
+
+    #[test]
+    fn burst_clock_reads_only_after_enough_packets() {
+        let start = std::time::Instant::now();
+        let mut clock = BurstClock::new(start, 0);
+        let later = start + std::time::Duration::from_millis(7);
+        for _ in 1..CLOCK_REFRESH_PACKETS {
+            assert_eq!(clock.after_packets(1, || panic!("read too early")), None);
+        }
+        assert_eq!(clock.after_packets(1, || later), Some(7));
+        // The count starts over after a read, and after a wakeup's read.
+        assert_eq!(clock.after_packets(1, || panic!("read too early")), None);
+        assert_eq!(clock.read(later), 7);
+        assert_eq!(
+            clock.after_packets(CLOCK_REFRESH_PACKETS - 1, || panic!("read too early")),
+            None
+        );
+        assert_eq!(clock.after_packets(1, || later), Some(7));
+    }
+
+    #[test]
+    fn burst_clock_counts_from_its_origin_reading() {
+        let origin = std::time::Instant::now();
+        let mut clock = BurstClock::new(origin, 1_000);
+        assert_eq!(clock.read(origin), 1_000);
+        assert_eq!(
+            clock.read(origin + std::time::Duration::from_millis(25)),
+            1_025
+        );
+        // A reading from before the origin is the origin's.
+        assert_eq!(
+            BurstClock::new(origin + std::time::Duration::from_millis(5), 9).read(origin),
+            9
+        );
+    }
+
+    /// Takes `delay` over each packet and keeps the time each was handed.
+    struct SlowStamps {
+        delay: std::time::Duration,
+        stamps: Vec<u64>,
+        finish: Option<u64>,
+    }
+
+    impl Dispatch for SlowStamps {
+        fn on_udp(
+            &mut self,
+            _src: SocketAddr,
+            _dg: &[u8],
+            now_ms: u64,
+            _out: &mut Vec<EgressDatagram>,
+        ) -> DispatchOut<'_> {
+            std::thread::sleep(self.delay);
+            self.stamps.push(now_ms);
+            DispatchOut::None
+        }
+
+        fn on_tun(&mut self, _inner: &[u8], now_ms: u64, _out: &mut Vec<EgressDatagram>) {
+            std::thread::sleep(self.delay);
+            self.stamps.push(now_ms);
+        }
+
+        fn finish_tun(&mut self, now_ms: u64, _out: &mut Vec<EgressDatagram>) {
+            self.finish = Some(now_ms);
+        }
+
+        fn tick(&mut self, _now_ms: u64, _out: &mut Vec<EgressDatagram>) {}
+    }
+
+    fn slow_stamps() -> SlowStamps {
+        SlowStamps {
+            delay: std::time::Duration::from_micros(300),
+            stamps: Vec::new(),
+            finish: None,
+        }
+    }
+
+    /// The clock moves on through one long TUN burst: 256 packets at 0.3 ms
+    /// each are ~77 ms, and the last ones (and `finish_tun`) see that.
+    #[test]
+    fn drain_tun_reads_the_clock_through_a_long_burst() {
+        let tun = std::fs::File::open("/dev/zero").unwrap();
+        let udp = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let mut d = slow_stamps();
+        drain_tun(
+            tun.as_raw_fd(),
+            udp.as_raw_fd(),
+            &mut d,
+            5_000,
+            &mut Vec::new(),
+            &mut GsoScratch::new(),
+            false,
+            &mut [0u8; 64],
+            &mut Vec::new(),
+            &mut Vec::new(),
+        )
+        .unwrap();
+        assert_eq!(d.stamps.len(), MAX_TUN_READS_PER_WAKE);
+        assert_eq!(d.stamps[0], 5_000);
+        assert!(d.stamps.windows(2).all(|w| w[0] <= w[1]));
+        let last = *d.stamps.last().unwrap();
+        assert!(last >= 5_000 + 40, "last packet stamped {last}");
+        assert!(d.finish.unwrap() >= last);
+    }
+
+    /// The same through one long receive drain.
+    #[test]
+    fn drain_udp_reads_the_clock_through_a_long_burst() {
+        let udp = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        udp.set_nonblocking(true).unwrap();
+        crate::set_socket_buffers(&udp, 4 << 20).unwrap();
+        let me = udp.local_addr().unwrap();
+        for _ in 0..256 {
+            udp.send_to(&[1; 32], me).unwrap();
+        }
+        let tun = std::fs::File::options()
+            .write(true)
+            .open("/dev/null")
+            .unwrap();
+        let mut d = slow_stamps();
+        drain_udp(
+            udp.as_raw_fd(),
+            tun.as_raw_fd(),
+            &mut d,
+            5_000,
+            &mut Box::new([[0u8; MAX_WIRE_DATAGRAM]; MAX_DATAGRAM_BATCH]),
+            &mut [0; MAX_DATAGRAM_BATCH],
+            &mut [me; MAX_DATAGRAM_BATCH],
+            &mut Vec::new(),
+            &mut GsoScratch::new(),
+            false,
+            &mut crate::tun_offload::Coalescer::new(false),
+        )
+        .unwrap();
+        assert_eq!(d.stamps.len(), 256);
+        assert_eq!(d.stamps[0], 5_000);
+        assert!(d.stamps.windows(2).all(|w| w[0] <= w[1]));
+        let last = *d.stamps.last().unwrap();
+        assert!(last >= 5_000 + 40, "last datagram stamped {last}");
+    }
+
+    /// Records every time it is handed, and ends `run_poll` at its first tick:
+    /// it replaces the UDP socket with one that cannot send
+    /// (`send_error::make_sends_fail`), then queues a datagram.
+    struct OneWakeup(SlowStamps, RawFd);
+
+    impl Dispatch for OneWakeup {
+        fn on_udp(
+            &mut self,
+            src: SocketAddr,
+            dg: &[u8],
+            now_ms: u64,
+            out: &mut Vec<EgressDatagram>,
+        ) -> DispatchOut<'_> {
+            self.0.on_udp(src, dg, now_ms, out)
+        }
+
+        fn on_tun(&mut self, inner: &[u8], now_ms: u64, out: &mut Vec<EgressDatagram>) {
+            self.0.on_tun(inner, now_ms, out);
+        }
+
+        fn finish_tun(&mut self, now_ms: u64, _out: &mut Vec<EgressDatagram>) {
+            self.0.stamps.push(now_ms);
+        }
+
+        fn tick(&mut self, now_ms: u64, out: &mut Vec<EgressDatagram>) {
+            self.0.stamps.push(now_ms);
+            // The send below ends the loop.
+            crate::send_error::make_sends_fail(self.1);
+            out.push(EgressDatagram {
+                fate: 0,
+                dst: "127.0.0.1:9".parse().unwrap(),
+                bytes: vec![0],
+                df_clear: false,
+            });
+        }
+    }
+
+    /// The UDP and TUN drains of one wakeup: the second starts from the time
+    /// the first ended at, not from the wakeup's, so times never go back.
+    #[test]
+    fn run_poll_times_never_go_back_across_one_wakeup() {
+        use std::os::fd::IntoRawFd;
+        let sock = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        crate::set_socket_buffers(&sock, 4 << 20).unwrap();
+        let me = sock.local_addr().unwrap();
+        for _ in 0..256 {
+            sock.send_to(&[1; 32], me).unwrap();
+        }
+        let udp_fd = sock.into_raw_fd();
+        // A pipe stands in for the TUN device, holding more than one wakeup
+        // reads (256 reads of up to `MAX_WIRE_DATAGRAM`).
+        let mut fds = [0 as libc::c_int; 2];
+        // SAFETY: `fds` is a valid 2-element array.
+        let made = unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_NONBLOCK) };
+        assert_eq!(made, 0);
+        let (tun_rd, tun_wr) = (fds[0], fds[1]);
+        // SAFETY: `tun_wr` is an open pipe fd.
+        unsafe { libc::fcntl(tun_wr, libc::F_SETPIPE_SZ, 1 << 20) };
+        let chunk = [0u8; MAX_WIRE_DATAGRAM];
+        let mut queued = 0;
+        while queued < 300 * MAX_WIRE_DATAGRAM {
+            // SAFETY: `tun_wr` is open and `chunk` is valid for its length.
+            let n = unsafe { libc::write(tun_wr, chunk.as_ptr().cast(), chunk.len()) };
+            if n <= 0 {
+                break;
+            }
+            queued += usize::try_from(n).unwrap();
+        }
+        assert!(
+            queued > 256 * MAX_WIRE_DATAGRAM,
+            "pipe holds {queued} bytes"
+        );
+
+        let mut d = OneWakeup(slow_stamps(), udp_fd);
+        assert!(run_poll(udp_fd, tun_rd, false, false, &mut d).is_err());
+        for fd in [udp_fd, tun_rd, tun_wr] {
+            // SAFETY: each fd is open, owned by this test, and closed once.
+            unsafe { libc::close(fd) };
+        }
+        let stamps = &d.0.stamps;
+        assert!(stamps.len() > 400, "{} stamps", stamps.len());
+        let back = stamps.windows(2).position(|w| w[1] < w[0]);
+        assert_eq!(back, None, "time went back: {stamps:?}");
+        assert!(*stamps.last().unwrap() >= 100, "two ~77 ms drains");
     }
 
     /// A TUN device that always has another packet must not keep the driver from
@@ -1836,6 +2271,7 @@ mod tests {
                     fate: 0,
                     dst,
                     bytes: vec![7; len],
+                    df_clear: false,
                 };
                 3
             ];
@@ -1869,21 +2305,26 @@ mod tests {
                 fate: 1,
                 dst,
                 bytes: b"batch-1-msg-1".to_vec(),
+                df_clear: false,
             },
             EgressDatagram {
                 fate: 2,
                 dst,
                 bytes: b"batch-1-msg-2-extended".to_vec(),
+                df_clear: false,
             },
             EgressDatagram {
                 fate: 3,
                 dst,
                 bytes: b"batch-1-msg-3".to_vec(),
+                df_clear: false,
             },
         ];
         let mut sent = 0;
         while sent < burst1.len() {
-            sent += send_mmsg(tx.as_raw_fd(), &burst1[sent..], &mut arena).unwrap();
+            let n = send_mmsg(tx.as_raw_fd(), &burst1[sent..], &mut arena).unwrap();
+            assert!(n > 0, "send_mmsg made no progress");
+            sent += n;
         }
         assert_eq!(sent, 3);
 
@@ -1903,6 +2344,7 @@ mod tests {
             fate: 4,
             dst,
             bytes: b"batch-2-single".to_vec(),
+            df_clear: false,
         }];
         let n2 = send_mmsg(tx.as_raw_fd(), &burst2, &mut arena).unwrap();
         assert_eq!(n2, 1);
@@ -1919,11 +2361,14 @@ mod tests {
                 fate: i as u16,
                 dst,
                 bytes: format!("batch-3-item-{}", i).into_bytes(),
+                df_clear: false,
             })
             .collect();
         let mut sent = 0;
         while sent < burst3.len() {
-            sent += send_mmsg(tx.as_raw_fd(), &burst3[sent..], &mut arena).unwrap();
+            let n = send_mmsg(tx.as_raw_fd(), &burst3[sent..], &mut arena).unwrap();
+            assert!(n > 0, "send_mmsg made no progress");
+            sent += n;
         }
         assert_eq!(sent, 8);
 
@@ -1937,6 +2382,8 @@ mod tests {
     fn recv_mmsg_with_reused_arena_repeated_bursts_and_partial_batches() {
         use std::net::UdpSocket;
         let rx = UdpSocket::bind("127.0.0.1:0").unwrap();
+        rx.set_read_timeout(Some(std::time::Duration::from_secs(5)))
+            .unwrap();
         let tx = UdpSocket::bind("127.0.0.1:0").unwrap();
         let rx_addr = rx.local_addr().unwrap();
         let tx_addr = tx.local_addr().unwrap();
@@ -2013,11 +2460,13 @@ mod tests {
                 fate: 0,
                 dst,
                 bytes: b"test1".to_vec(),
+                df_clear: false,
             },
             EgressDatagram {
                 fate: 0,
                 dst,
                 bytes: b"test2".to_vec(),
+                df_clear: false,
             },
         ];
 
@@ -2043,6 +2492,8 @@ mod tests {
         use std::net::UdpSocket;
         let mut arena = MmsgBatchArena::new_boxed();
         let rx = UdpSocket::bind("127.0.0.1:0").unwrap();
+        rx.set_read_timeout(Some(std::time::Duration::from_secs(5)))
+            .unwrap();
         let rx_addr = rx.local_addr().unwrap();
         let tx = UdpSocket::bind("127.0.0.1:0").unwrap();
 
@@ -2051,21 +2502,25 @@ mod tests {
                 fate: 0,
                 dst: rx_addr,
                 bytes: b"zero".to_vec(),
+                df_clear: false,
             },
             EgressDatagram {
                 fate: 0,
                 dst: rx_addr,
                 bytes: b"one".to_vec(),
+                df_clear: false,
             },
             EgressDatagram {
                 fate: 0,
                 dst: rx_addr,
                 bytes: b"two".to_vec(),
+                df_clear: false,
             },
             EgressDatagram {
                 fate: 0,
                 dst: rx_addr,
                 bytes: b"three".to_vec(),
+                df_clear: false,
             },
         ];
 
@@ -2090,6 +2545,8 @@ mod tests {
         use std::net::UdpSocket;
         let mut arena = MmsgBatchArena::new_boxed();
         let rx = UdpSocket::bind("127.0.0.1:0").unwrap();
+        rx.set_read_timeout(Some(std::time::Duration::from_secs(5)))
+            .unwrap();
         let rx_addr = rx.local_addr().unwrap();
         let tx = UdpSocket::bind("127.0.0.1:0").unwrap();
 
@@ -2098,16 +2555,19 @@ mod tests {
                 fate: 0,
                 dst: rx_addr,
                 bytes: b"alpha".to_vec(),
+                df_clear: false,
             },
             EgressDatagram {
                 fate: 0,
                 dst: rx_addr,
                 bytes: b"beta".to_vec(),
+                df_clear: false,
             },
             EgressDatagram {
                 fate: 0,
                 dst: rx_addr,
                 bytes: b"gamma".to_vec(),
+                df_clear: false,
             },
         ];
 
@@ -2121,6 +2581,338 @@ mod tests {
         assert_eq!(&buf[..len2], b"gamma");
     }
 
+    /// A datagram the kernel refuses as too large (`EMSGSIZE`: past the
+    /// interface MTU on a socket that does not fragment, or past 65507 bytes as
+    /// here) is dropped on its own; the rest of the batch still goes (#536).
+    #[test]
+    fn flush_tx_drops_a_too_large_datagram_and_sends_the_rest() {
+        for gso_on in [false, true] {
+            let rx = UdpSocket::bind("127.0.0.1:0").unwrap();
+            rx.set_read_timeout(Some(std::time::Duration::from_secs(2)))
+                .unwrap();
+            let dst = rx.local_addr().unwrap();
+            let sock = UdpSocket::bind("127.0.0.1:0").unwrap();
+            crate::set_no_fragment(&sock).unwrap();
+            let mut gso = GsoScratch::new();
+            gso.enabled = gso_on;
+            let dg = |fate, bytes: Vec<u8>| EgressDatagram {
+                fate,
+                dst,
+                bytes,
+                df_clear: false,
+            };
+            let mut tx = vec![
+                dg(0, vec![1; 1200]),
+                dg(0, vec![2; 65_508]),
+                dg(0, vec![3; 1200]),
+                dg(0, vec![4; 1200]),
+            ];
+            flush_tx(sock.as_raw_fd(), &mut tx, &mut gso).expect("flush_tx");
+            let mut got = Vec::new();
+            let mut buf = vec![0u8; 70_000];
+            for _ in 0..3 {
+                let (n, _) = rx.recv_from(&mut buf).expect("datagram");
+                got.push((buf[0], n));
+            }
+            got.sort_unstable();
+            assert_eq!(got, [(1, 1200), (3, 1200), (4, 1200)], "gso {gso_on}");
+        }
+    }
+
+    /// First bytes of the datagrams waiting on `rx`, in order.
+    fn first_bytes(rx: &std::net::UdpSocket) -> Vec<u8> {
+        rx.set_nonblocking(true).unwrap();
+        let mut buf = [0u8; 2048];
+        let mut got = Vec::new();
+        while rx.recv(&mut buf).is_ok() {
+            got.push(buf[0]);
+        }
+        got
+    }
+
+    /// Datagrams to addresses the kernel refuses cost only themselves: the
+    /// rest of the batch goes, in order, and GSO stays on.
+    #[test]
+    fn flush_tx_skips_refused_destinations() {
+        for gso_on in [false, true] {
+            let rx = UdpSocket::bind("127.0.0.1:0").unwrap();
+            let sock = UdpSocket::bind("127.0.0.1:0").unwrap();
+            let mut gso = GsoScratch::new();
+            gso.enabled = gso_on;
+            let before = crate::send_error::dropped_total();
+            let mut tx = crate::send_error::mixed_batch(rx.local_addr().unwrap());
+            flush_tx(sock.as_raw_fd(), &mut tx, &mut gso).expect("not fatal");
+            assert!(tx.is_empty());
+            assert_eq!(first_bytes(&rx), [1, 2, 3, 4, 5, 6], "gso {gso_on}");
+            assert_eq!(gso.enabled, gso_on, "an address must not turn GSO off");
+            assert!(crate::send_error::dropped_total() >= before + 9);
+        }
+    }
+
+    /// A socket that cannot do GSO still turns it off, and the run it was
+    /// found out with goes out whole.
+    #[test]
+    fn flush_tx_turns_gso_off_when_the_socket_refuses_it() {
+        let rx = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let sock = UdpSocket::bind("127.0.0.1:0").unwrap();
+        crate::send_error::refuse_gso(&sock, true);
+        let mut gso = GsoScratch::new();
+        let mut tx = crate::send_error::mixed_batch(rx.local_addr().unwrap());
+        flush_tx(sock.as_raw_fd(), &mut tx, &mut gso).expect("not fatal");
+        assert!(!gso.enabled);
+        assert_eq!(first_bytes(&rx), [1, 2, 3, 4, 5, 6]);
+    }
+
+    /// A refusal that is over when the run is retried leaves GSO on, and so
+    /// does a run too large for the interface.
+    #[test]
+    fn a_passing_gso_refusal_keeps_gso_on() {
+        let rx = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let dst = rx.local_addr().unwrap();
+        let sock = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let fd = sock.as_raw_fd();
+        let tx = crate::send_error::mixed_batch(dst);
+        let run = |segment_size| crate::gso::GsoRun {
+            members: vec![0, 1, 2],
+            segment_size,
+        };
+        let mut plain = Vec::new();
+        assert!(retry_refused_gso(fd, &tx, &run(200), dst, &mut plain).unwrap());
+        assert!(plain.is_empty());
+        assert_eq!(first_bytes(&rx), [1, 2, 3]);
+
+        crate::send_error::refuse_gso(&sock, true);
+        assert!(!retry_refused_gso(fd, &tx, &run(200), dst, &mut plain).unwrap());
+        assert_eq!(plain, [1, 2]);
+        assert_eq!(first_bytes(&rx), [1]);
+
+        let big: Vec<_> = (0..3)
+            .map(|fate| EgressDatagram {
+                fate,
+                dst,
+                bytes: vec![0; 65_508],
+                df_clear: false,
+            })
+            .collect();
+        plain.clear();
+        assert!(retry_refused_gso(fd, &big, &run(65_508), dst, &mut plain).unwrap());
+        assert_eq!(plain, [0, 1, 2]);
+    }
+
+    #[test]
+    fn gso_send_errors() {
+        let of = |errno| GsoSend::from_error(io::Error::from_raw_os_error(errno));
+        for errno in [libc::EAGAIN, libc::ENOBUFS] {
+            assert!(matches!(of(errno), Ok(GsoSend::Done)), "{errno}");
+        }
+        assert!(matches!(of(libc::EMSGSIZE), Ok(GsoSend::TooBig)));
+        for errno in [libc::EINVAL, libc::EIO, libc::EOPNOTSUPP] {
+            assert!(matches!(of(errno), Ok(GsoSend::Unsupported)), "{errno}");
+        }
+        for errno in [libc::ENETUNREACH, libc::EACCES, libc::EPERM] {
+            assert!(matches!(of(errno), Ok(GsoSend::Refused(_))), "{errno}");
+        }
+        assert!(of(libc::EBADF).is_err());
+    }
+
+    /// One failed call goes past every datagram to the refused destination at
+    /// the front, and no further.
+    #[test]
+    fn send_mmsg_goes_past_refused_datagrams() {
+        let rx = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let sock = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let fd = sock.as_raw_fd();
+        let batch = crate::send_error::mixed_batch(rx.local_addr().unwrap());
+        let mut arena = MmsgBatchArena::new_boxed();
+        // 0..3 go; 3..6, 6..9 and 9..12 are refused; 12..15 go.
+        for (from, n) in [(0, 3), (3, 3), (6, 3), (9, 3), (12, 3)] {
+            assert_eq!(send_mmsg(fd, &batch[from..], &mut arena).unwrap(), n);
+        }
+        assert_eq!(first_bytes(&rx), [1, 2, 3, 4, 5, 6]);
+
+        let indices = [3, 0, 4, 5, 6, 12];
+        for (from, n) in [(0, 1), (1, 1), (2, 2), (4, 1), (5, 1)] {
+            let sent = send_mmsg_indexed(fd, &batch, &indices[from..], &mut arena).unwrap();
+            assert_eq!(sent, n, "from {from}");
+        }
+        assert_eq!(first_bytes(&rx), [1, 4]);
+    }
+
+    #[test]
+    fn flush_tx_fails_when_the_socket_is_unusable() {
+        let null = std::fs::File::open("/dev/null").unwrap();
+        for gso_on in [false, true] {
+            let mut gso = GsoScratch::new();
+            gso.enabled = gso_on;
+            let mut tx = crate::send_error::mixed_batch("127.0.0.1:9".parse().unwrap());
+            let e = flush_tx(null.as_raw_fd(), &mut tx, &mut gso).unwrap_err();
+            assert_eq!(e.raw_os_error(), Some(libc::ENOTSOCK), "gso {gso_on}");
+        }
+    }
+
+    /// An earlier send's error, reported by the next receive, does not end
+    /// the loop.
+    #[test]
+    fn a_reported_send_error_does_not_fail_the_receive() {
+        let sock = UdpSocket::bind("127.0.0.1:0").unwrap();
+        sock.set_nonblocking(true).unwrap();
+        // An address no other test binds.
+        let closed = UdpSocket::bind("127.0.0.99:0").unwrap();
+        let to = closed.local_addr().unwrap();
+        drop(closed);
+        sock.connect(to).unwrap();
+        let mut bufs = [[0u8; MAX_WIRE_DATAGRAM]; 2];
+        let mut lens = [0usize; 2];
+        let mut srcs = [to; 2];
+        let mut arena = MmsgBatchArena::new_boxed();
+        sock.send(b"x").unwrap();
+        let n = recv_mmsg(
+            sock.as_raw_fd(),
+            &mut bufs,
+            &mut lens,
+            &mut srcs,
+            &mut arena,
+        );
+        assert_eq!(n.unwrap(), 0);
+
+        // The error is there to be had: a plain receive reports it.
+        sock.send(b"x").unwrap();
+        let e = sock.recv(&mut bufs[0]).unwrap_err();
+        assert_eq!(e.raw_os_error(), Some(libc::ECONNREFUSED));
+
+        sock.send(b"x").unwrap();
+        let mut out = [crate::batch::ReceivedDatagram { len: 0, src: to }; 2];
+        let n = crate::batch::BatchUdpSocket::new(&sock).recvmmsg_batch(&mut bufs, &mut out);
+        assert_eq!(n.unwrap(), 0);
+    }
+
+    /// DF-clear datagrams go first and one by one; the rest keep their
+    /// order and batching.
+    #[test]
+    fn flush_tx_sends_df_clear_datagrams_first() {
+        let _serial = crate::local_mtu::DF_CLEAR_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let rx = UdpSocket::bind("127.0.0.1:0").unwrap();
+        rx.set_read_timeout(Some(std::time::Duration::from_secs(2)))
+            .unwrap();
+        let held = UdpSocket::bind("127.0.0.1:0").unwrap();
+        held.set_read_timeout(Some(std::time::Duration::from_secs(2)))
+            .unwrap();
+        let sock = UdpSocket::bind("127.0.0.1:0").unwrap();
+        crate::set_no_fragment(&sock).unwrap();
+        let dg = |b: u8, dst, df_clear| EgressDatagram {
+            fate: u16::from(b),
+            dst,
+            bytes: vec![b; 200],
+            df_clear,
+        };
+        let to = rx.local_addr().unwrap();
+        for gso_on in [false, true] {
+            let mut gso = GsoScratch::new();
+            gso.enabled = gso_on;
+            let mut tx = vec![dg(1, to, false), dg(2, to, false), dg(3, to, true)];
+            flush_tx(sock.as_raw_fd(), &mut tx, &mut gso).unwrap();
+            let mut buf = [0u8; 512];
+            let got: Vec<u8> = (0..3)
+                .map(|_| {
+                    rx.recv(&mut buf).unwrap();
+                    buf[0]
+                })
+                .collect();
+            assert_eq!(got, [3, 1, 2], "gso {gso_on}");
+            assert!(crate::is_no_fragment(&sock).unwrap());
+        }
+        // A destination held DF-clear is the sessions' business: unflagged,
+        // a datagram to it keeps DF set and its batch.
+        let held_to = held.local_addr().unwrap();
+        crate::local_mtu::hold_df_clear(held_to);
+        let mut gso = GsoScratch::new();
+        gso.enabled = false;
+        let mut tx = vec![dg(4, to, false), dg(5, held_to, false)];
+        let lookups = &crate::local_mtu::DF_CLEAR_LOOKUPS;
+        let before = lookups.load(std::sync::atomic::Ordering::Relaxed);
+        flush_tx(sock.as_raw_fd(), &mut tx, &mut gso).unwrap();
+        let after = lookups.load(std::sync::atomic::Ordering::Relaxed);
+        crate::local_mtu::release_df_clear(held_to);
+        assert_eq!(after, before, "no lookup of the held set");
+        let mut buf = [0u8; 512];
+        rx.recv(&mut buf).unwrap();
+        assert_eq!(buf[0], 4);
+        held.recv(&mut buf).unwrap();
+        assert_eq!(buf[0], 5);
+    }
+
+    /// A GSO run whose segments are larger than the interface MTU, on a
+    /// socket that does not fragment, is refused with `EMSGSIZE` (checked on
+    /// Linux 6.18), not `EINVAL`: the run goes plain, each too-large datagram
+    /// is dropped, and GSO stays on for the next batch (#538).
+    ///
+    /// Needs a 1500-byte interface: the test re-runs itself in a fresh user
+    /// and network namespace (`unshare -rn`) with `lo` at MTU 1500, and skips
+    /// where that is not allowed.
+    #[test]
+    fn gso_run_above_the_interface_mtu_keeps_gso_enabled() {
+        const CHILD: &str = "YIP_IO_GSO_MTU_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let exe = std::env::current_exe().expect("test binary");
+            let script = format!(
+                "ip link set lo mtu 1500 up || exit 77; exec '{}' --exact \
+                 poll::tests::gso_run_above_the_interface_mtu_keeps_gso_enabled \
+                 --nocapture --test-threads=1",
+                exe.display()
+            );
+            let status = std::process::Command::new("unshare")
+                .args(["-rn", "sh", "-c", &script])
+                .env(CHILD, "1")
+                .status();
+            match status {
+                Ok(s) if s.success() => {}
+                Ok(s) if s.code() == Some(77) => {
+                    eprintln!("skipped: cannot set the lo MTU in a namespace");
+                }
+                // libtest exits 101 when a test fails.
+                Ok(s) if s.code() == Some(101) => panic!("child run failed: {s}"),
+                Ok(s) => eprintln!("skipped: unshare -rn not allowed here ({s})"),
+                Err(e) => eprintln!("skipped: no unshare ({e})"),
+            }
+            return;
+        }
+        let rx = UdpSocket::bind("127.0.0.1:0").unwrap();
+        rx.set_read_timeout(Some(std::time::Duration::from_millis(500)))
+            .unwrap();
+        let dst = rx.local_addr().unwrap();
+        let sock = UdpSocket::bind("127.0.0.1:0").unwrap();
+        crate::set_no_fragment(&sock).unwrap();
+        let mut gso = GsoScratch::new();
+        assert!(gso.enabled);
+        // Distinct fates, so the three form one GSO run.
+        let dg = |b: u8, len: usize| EgressDatagram {
+            fate: u16::from(b),
+            dst,
+            bytes: vec![b; len],
+            df_clear: false,
+        };
+        let mut tx = vec![dg(1, 1600), dg(2, 1600), dg(3, 1600)];
+        crate::gso::partition_fate_safe(&tx, MAX_DATAGRAM_BATCH, &mut gso.runs);
+        assert_eq!(gso.runs.len(), 1, "one GSO run");
+        flush_tx(sock.as_raw_fd(), &mut tx, &mut gso).expect("flush_tx");
+        assert!(gso.enabled, "GSO stays on after an over-MTU run");
+        let mut buf = vec![0u8; 4096];
+        assert!(rx.recv_from(&mut buf).is_err(), "nothing over the MTU goes");
+        // GSO still carries runs that fit.
+        let mut tx = vec![dg(4, 1400), dg(5, 1400), dg(6, 1400)];
+        flush_tx(sock.as_raw_fd(), &mut tx, &mut gso).expect("flush_tx");
+        assert!(gso.enabled, "GSO stays on for segments that fit");
+        let mut got = Vec::new();
+        for _ in 0..3 {
+            let (n, _) = rx.recv_from(&mut buf).expect("datagram");
+            got.push((buf[0], n));
+        }
+        got.sort_unstable();
+        assert_eq!(got, [(4, 1400), (5, 1400), (6, 1400)]);
+    }
+
     #[test]
     fn flush_tx_when_gso_disabled_skips_gso_partitioning() {
         let mut gso = GsoScratch::new();
@@ -2132,11 +2924,13 @@ mod tests {
                 fate: 0,
                 dst,
                 bytes: vec![1, 2, 3],
+                df_clear: false,
             },
             EgressDatagram {
                 fate: 1,
                 dst,
                 bytes: vec![4, 5, 6],
+                df_clear: false,
             },
         ];
         flush_tx(sock.as_raw_fd(), &mut tx, &mut gso).unwrap();
@@ -2154,10 +2948,9 @@ mod tests {
         assert_eq!(rc, 0, "pipe creation succeeds");
         let (rd, wr) = (fds[0], fds[1]);
         // SAFETY: `rd` is a valid open file descriptor returned by `libc::pipe`.
-        unsafe {
-            let flags = libc::fcntl(rd, libc::F_GETFL);
-            libc::fcntl(rd, libc::F_SETFL, flags | libc::O_NONBLOCK);
-        }
+        let flags = unsafe { libc::fcntl(rd, libc::F_GETFL) };
+        // SAFETY: `rd` is still open; F_SETFL only changes its status flags.
+        unsafe { libc::fcntl(rd, libc::F_SETFL, flags | libc::O_NONBLOCK) };
 
         // 1. send_to_tun with empty slice writes nothing
         send_to_tun(wr, &[]);
@@ -2190,10 +2983,9 @@ mod tests {
         assert_eq!(&buf[..direct.len()], direct);
 
         // SAFETY: `rd` and `wr` are valid open file descriptors.
-        unsafe {
-            libc::close(rd);
-            libc::close(wr);
-        }
+        unsafe { libc::close(rd) };
+        // SAFETY: `wr` is likewise open, owned here, and closed only once.
+        unsafe { libc::close(wr) };
     }
 
     #[test]
@@ -2220,17 +3012,6 @@ mod tests {
         assert!(out.is_empty());
     }
 
-    /// Point `fd` at something that is not a socket, so the next send on it fails
-    /// and [`run_poll`] returns. Closing it instead would free the number for
-    /// another test running in parallel, whose descriptor the loop would then use
-    /// and close.
-    fn make_sends_fail(fd: RawFd) {
-        let null = std::fs::File::open("/dev/null").unwrap();
-        // SAFETY: both descriptors are open; dup2 atomically replaces `fd`.
-        let rc = unsafe { libc::dup2(std::os::fd::AsRawFd::as_raw_fd(&null), fd) };
-        assert_eq!(rc, fd);
-    }
-
     #[test]
     fn test_run_poll_with_xsk_fd() {
         struct XskDispatch {
@@ -2254,6 +3035,7 @@ mod tests {
                         fate: 0,
                         dst: SocketAddr::from(([127, 0, 0, 1], 1234)),
                         bytes: vec![1, 2, 3],
+                        df_clear: false,
                     });
                 }
             }
@@ -2263,9 +3045,10 @@ mod tests {
                         fate: 0,
                         dst: SocketAddr::from(([127, 0, 0, 1], 1234)),
                         bytes: vec![1, 2, 3],
+                        df_clear: false,
                     });
                     // Force exit for negative fd test
-                    make_sends_fail(self.udp_fd);
+                    crate::send_error::make_sends_fail(self.udp_fd);
                 }
             }
             fn xsk_fd(&self) -> Option<RawFd> {
@@ -2277,8 +3060,9 @@ mod tests {
                     fate: 0,
                     dst: SocketAddr::from(([127, 0, 0, 1], 1234)),
                     bytes: vec![1, 2, 3],
+                    df_clear: false,
                 });
-                make_sends_fail(self.udp_fd);
+                crate::send_error::make_sends_fail(self.udp_fd);
                 1
             }
         }
@@ -2302,11 +3086,11 @@ mod tests {
             };
             let _ = run_poll(udp_fd, tun_rd, false, false, &mut d);
             // SAFETY: all three are open and owned here
-            unsafe {
-                libc::close(udp_fd);
-                libc::close(tun_rd);
-                libc::close(tun_wr);
-            }
+            unsafe { libc::close(udp_fd) };
+            // SAFETY: `tun_rd` is likewise open, owned here, and closed only once.
+            unsafe { libc::close(tun_rd) };
+            // SAFETY: `tun_wr` is likewise open, owned here, and closed only once.
+            unsafe { libc::close(tun_wr) };
         }
 
         // 2. Ready xsk_fd dispatches on_xsk and flushes tx
@@ -2343,13 +3127,15 @@ mod tests {
             assert!(d.on_xsk_called, "on_xsk must have been called");
 
             // SAFETY: all five are open and owned here
-            unsafe {
-                libc::close(udp_fd);
-                libc::close(tun_rd);
-                libc::close(tun_wr);
-                libc::close(xsk_rd);
-                libc::close(xsk_wr);
-            }
+            unsafe { libc::close(udp_fd) };
+            // SAFETY: `tun_rd` is likewise open, owned here, and closed only once.
+            unsafe { libc::close(tun_rd) };
+            // SAFETY: `tun_wr` is likewise open, owned here, and closed only once.
+            unsafe { libc::close(tun_wr) };
+            // SAFETY: `xsk_rd` is likewise open, owned here, and closed only once.
+            unsafe { libc::close(xsk_rd) };
+            // SAFETY: `xsk_wr` is likewise open, owned here, and closed only once.
+            unsafe { libc::close(xsk_wr) };
         }
     }
 

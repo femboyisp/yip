@@ -1,0 +1,1 @@
+yip://join?name=test&net=00112233445566778899aabbccddeeff

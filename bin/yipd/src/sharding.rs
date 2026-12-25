@@ -150,7 +150,8 @@ pub fn shard_for_fec_control(payload: &[u8], num_shards: usize) -> Option<usize>
 }
 
 /// Returns true if the outer datagram payload is a peer control frame destined
-/// for Shard 0 (HandshakeInit, HandshakeResp, HandshakeFrag, Gossip, or EncryptedControl).
+/// for Shard 0 (HandshakeInit, HandshakeResp, HandshakeFrag, HandshakeCookie,
+/// HandshakeInitCookie, Gossip, or EncryptedControl).
 #[inline]
 pub fn is_peer_control(payload: &[u8]) -> bool {
     if payload.is_empty() {
@@ -160,6 +161,8 @@ pub fn is_peer_control(payload: &[u8]) -> bool {
     pt == crate::handshake::PacketType::HandshakeInit as u8
         || pt == crate::handshake::PacketType::HandshakeResp as u8
         || pt == crate::handshake::PacketType::HandshakeFrag as u8
+        || pt == crate::handshake::PacketType::HandshakeCookie as u8
+        || pt == crate::handshake::PacketType::HandshakeInitCookie as u8
         || pt == crate::handshake::PacketType::Gossip as u8
         || pt == crate::handshake::PacketType::EncryptedControl as u8
 }
@@ -188,10 +191,709 @@ use std::os::fd::{AsRawFd, RawFd};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use yip_io::af_xdp::{
-    FillRing, UmemPool, UmemPoolConfig, XskBindMode, XskDesc, XskSocket, UMEM_RING_SIZE,
+    open_xdp_data_path, NextHopEvent, TxRingNote, TxStallCause, XdpCounters, XdpDataPath, XdpPath,
+    XskBindMode, XskQueueConfig,
 };
 
+/// What the AF_XDP data path came up with, for the startup line and
+/// `yipctl xdp status` (#531).
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct XdpSummary {
+    ifname: String,
+    configured_mode: crate::control::XdpMode,
+    bound_mode: XskBindMode,
+    /// Queues bound zero-copy; some but not all is a mixed bind.
+    zero_copy_queues: Vec<u32>,
+    attached_mode: &'static str,
+    /// Frames one TX kick sends.
+    tx_budget: u32,
+    queues: u32,
+    /// RX queues owned by each shard.
+    shard_queues: Vec<Vec<u32>>,
+    chunk_size: usize,
+    chunks_per_queue: usize,
+    /// Sockets bound with `XDP_USE_SG` (#542).
+    multi_buffer: bool,
+    /// Sockets bound with `XDP_USE_NEED_WAKEUP`.
+    need_wakeup: bool,
+    /// Redirect program loaded with `BPF_F_XDP_HAS_FRAGS` (#542).
+    frags_program: bool,
+    /// Why the kernel refused the frags-aware program, when it was asked
+    /// for (native mode).
+    frags_refused: Option<String>,
+    /// Why native mode was refused, when auto mode fell back to generic.
+    native_refused: Option<String>,
+    /// Why a zero-copy bind that was tried was refused (#540).
+    zero_copy_refused: Option<String>,
+}
+
+impl XdpSummary {
+    /// Some queues bound zero-copy and the rest copy.
+    fn mixed_bind(&self) -> bool {
+        !self.zero_copy_queues.is_empty() && self.zero_copy_queues.len() < self.queues as usize
+    }
+
+    /// Why zero-copy is not in use on every queue, for `yipctl xdp status`:
+    /// in a mixed bind, which queues have it and why the rest do not; else
+    /// the refusal (or busy fallback), if zero-copy was tried.
+    fn zero_copy_note(&self) -> Option<String> {
+        if self.bound_mode == XskBindMode::ZeroCopy {
+            return None;
+        }
+        if self.mixed_bind() {
+            let q: Vec<String> = self.zero_copy_queues.iter().map(u32::to_string).collect();
+            let rest = self
+                .zero_copy_refused
+                .as_ref()
+                .map_or_else(String::new, |r| format!("; the rest: {r}"));
+            return Some(format!("zero-copy on queues {} only{rest}", q.join(",")));
+        }
+        self.zero_copy_refused.clone()
+    }
+
+    /// The bind mode for every queue: "zero-copy", "copy", or "mixed".
+    fn bound_text(&self) -> String {
+        if self.mixed_bind() {
+            "mixed".to_string()
+        } else {
+            self.bound_mode.to_string()
+        }
+    }
+
+    /// How the sockets were bound beyond the mode: which queues are
+    /// zero-copy in a mixed bind, "multi-buffer" or "single-buffer", and
+    /// "need-wakeup" when set.
+    fn bind_features(&self) -> String {
+        let mut f = Vec::new();
+        if self.mixed_bind() {
+            let q: Vec<String> = self.zero_copy_queues.iter().map(u32::to_string).collect();
+            f.push(format!(
+                "zero-copy on queues {}, copy on the rest",
+                q.join(",")
+            ));
+        }
+        f.push(
+            if self.multi_buffer {
+                "multi-buffer"
+            } else {
+                "single-buffer"
+            }
+            .to_string(),
+        );
+        if self.need_wakeup {
+            f.push("need-wakeup".to_string());
+        }
+        f.join(", ")
+    }
+}
+
+/// The startup line for `driver=xdp`: the interface, and either what was
+/// bound and attached, or why AF_XDP is not in use and the tunnel runs on the
+/// kernel UDP socket (#529, #531).
+fn xdp_startup_note(
+    ifname: Option<&str>,
+    mode: Option<&str>,
+    outcome: Option<Result<&XdpSummary, &io::Error>>,
+) -> String {
+    let mode = mode.unwrap_or("auto");
+    let failure = match (ifname, outcome) {
+        (None, _) | (Some(_), None) => {
+            "no xdp_ifname set and no default-route interface found".to_string()
+        }
+        (Some(_), Some(Ok(s))) => {
+            let shards = s
+                .shard_queues
+                .iter()
+                .enumerate()
+                .map(|(i, q)| match q.as_slice() {
+                    [] => format!("shard {i}: none (kernel socket only)"),
+                    q => format!(
+                        "shard {i}: {}",
+                        q.iter().map(u32::to_string).collect::<Vec<_>>().join(",")
+                    ),
+                })
+                .collect::<Vec<_>>()
+                .join("; ");
+            return format!(
+                "yipd: driver=xdp (xdp_mode={mode}): AF_XDP data path on {}: {} RX queue{}, \
+                 {}-byte chunks, sockets bound in {} mode ({}), XDP program attached in {} \
+                 mode ({}{}), {} frames per TX kick{}; queues by shard: {shards}",
+                s.ifname,
+                s.queues,
+                if s.queues == 1 { "" } else { "s" },
+                s.chunk_size,
+                s.bound_text(),
+                s.bind_features(),
+                s.attached_mode,
+                match (s.frags_program, &s.frags_refused) {
+                    (true, _) => "frags-aware".to_string(),
+                    (false, Some(e)) => format!("single-buffer program; frags-aware refused: {e}"),
+                    (false, None) => "single-buffer program".to_string(),
+                },
+                match &s.native_refused {
+                    Some(e) => format!("; native refused: {e}"),
+                    None => String::new(),
+                },
+                s.tx_budget,
+                match &s.zero_copy_refused {
+                    Some(e) => format!(" (zero-copy bind refused: {e})"),
+                    None => String::new(),
+                },
+            );
+        }
+        (Some(ifname), Some(Err(e))) => format!("AF_XDP setup on {ifname} failed: {e}"),
+    };
+    format!(
+        "yipd: warning: driver=xdp (xdp_mode={mode}): {failure}; no XDP program is attached \
+         and tunnel traffic uses the kernel UDP socket"
+    )
+}
+
+/// The startup line when AF_XDP settings are given (`xdp_ifname=`, else
+/// `YIP_XDP_IFNAME` from the environment, and `xdp_mode=`) but AF_XDP itself
+/// is not switched on (`xdp` false), or `None` when there is nothing to say.
+/// Before #529 an interface name alone attached the XDP redirect with
+/// `shards > 1`; now only `driver=xdp` uses them, on any path, and yipd says
+/// so. `tunnel::run` prints it before choosing the event loop.
+pub(crate) fn xdp_settings_ignored_note(
+    xdp: bool,
+    xdp_ifname: Option<&str>,
+    env_ifname: Option<&str>,
+    xdp_mode: Option<&str>,
+) -> Option<String> {
+    if xdp {
+        return None;
+    }
+    let mut ignored = Vec::new();
+    if let Some(ifname) = xdp_ifname {
+        ignored.push(format!("xdp_ifname={ifname}"));
+    } else if let Some(ifname) = env_ifname {
+        ignored.push(format!("YIP_XDP_IFNAME={ifname}"));
+    }
+    if let Some(mode) = xdp_mode {
+        ignored.push(format!("xdp_mode={mode}"));
+    }
+    if ignored.is_empty() {
+        return None;
+    }
+    Some(format!(
+        "yipd: warning: {} ignored: AF_XDP is used only with driver=xdp (or xdp=true, \
+         --xdp); no XDP program is attached and tunnel traffic uses the kernel UDP socket",
+        ignored.join(", ")
+    ))
+}
+
+/// How a next-hop change is logged.
+fn next_hop_note(ifname: &str, ev: &NextHopEvent) -> String {
+    match ev {
+        NextHopEvent::Resolved { dst, via, mac, src } => {
+            let mac = mac
+                .iter()
+                .map(|b| format!("{b:02x}"))
+                .collect::<Vec<_>>()
+                .join(":");
+            let via = via.map_or_else(|| "on-link".to_string(), |g| format!("via {g}"));
+            format!("yipd: driver=xdp: frames to {dst} go to {mac} ({via}) on {ifname}, from {src}")
+        }
+        NextHopEvent::Unresolved { dst, reason } => format!(
+            "yipd: driver=xdp: {dst} is not reachable through AF_XDP yet ({reason}); \
+             using the kernel UDP socket for it"
+        ),
+    }
+}
+
+/// A TX ring stalled (traffic moves to the kernel socket) or drained
+/// again (#545: the fallback is not silent).
+fn tx_ring_note(ifname: &str, note: &TxRingNote) -> String {
+    match note {
+        TxRingNote::Stalled {
+            queue,
+            cause,
+            stranded,
+        } => {
+            let why = match cause {
+                TxStallCause::KickError(e) => format!("the TX kick failed: {e}"),
+                TxStallCause::NoProgress => {
+                    "the kernel completed nothing for 2 s, nor after a nudge".to_string()
+                }
+            };
+            format!(
+                "yipd: driver=xdp: TX ring of queue {queue} on {ifname} stalled ({why}); \
+                 {stranded} datagrams left with the kernel; sending on the kernel UDP \
+                 socket until it drains (noted at most once a minute)"
+            )
+        }
+        TxRingNote::Draining { queue } => format!(
+            "yipd: driver=xdp: TX ring of queue {queue} on {ifname} completes frames again; \
+             back on AF_XDP"
+        ),
+        TxRingNote::ChunksLost { queue, chunks } => format!(
+            "yipd: driver=xdp: the kernel never completed any of queue {queue}'s {chunks} TX \
+             chunks on {ifname} (the driver keeps sent frames without completing them); \
+             sending that queue's datagrams on the kernel UDP socket until one comes back"
+        ),
+    }
+}
+
+/// Send `tx` on the AF_XDP path when the shard has one, else on `fd`.
+#[inline]
+fn send_udp(
+    xdp: &mut Option<XdpPath>,
+    fd: RawFd,
+    tx: &mut Vec<yip_io::poll::EgressDatagram>,
+    gso: &mut yip_io::poll::GsoScratch,
+) -> io::Result<()> {
+    match xdp {
+        Some(p) => p.send(tx, fd, gso),
+        None => yip_io::poll::flush_tx(fd, tx, gso),
+    }
+}
+
+/// [`send_udp`] when `tx` holds anything; an empty `tx` is not handed to the
+/// AF_XDP path at all.
+fn send_udp_if_any(
+    xdp: &mut Option<XdpPath>,
+    fd: RawFd,
+    tx: &mut Vec<yip_io::poll::EgressDatagram>,
+    gso: &mut yip_io::poll::GsoScratch,
+) -> io::Result<()> {
+    if tx.is_empty() {
+        return Ok(());
+    }
+    send_udp(xdp, fd, tx, gso)
+}
+
+/// Whether the device carries L2 frames (TAP) rather than IP packets.
+fn is_tap_device(kind: crate::mode::TunnelMode) -> bool {
+    kind == crate::mode::TunnelMode::L2Tap
+}
+
+/// Whether TUN reads and writes carry a `virtio_net_hdr` (`vnet_len` bytes).
+fn has_vnet_hdr(vnet_len: usize) -> bool {
+    vnet_len > 0
+}
+
+/// Whether this shard handles a TUN packet for a peer with no session yet
+/// (starting the handshake): only shard 0 does; the others pass it there.
+fn starts_sessions(shard_id: usize) -> bool {
+    shard_id == 0
+}
+
+/// Whether this shard runs the control socket, the DNS stub and mDNS, and
+/// sleeps on the wake the other shards send it: only shard 0 does.
+fn is_shard_zero(shard_id: usize) -> bool {
+    shard_id == 0
+}
+
+/// Waits until every shard has finished, or until `signalled` says a stop
+/// signal came: then the process has only seconds left, and the caller
+/// goes on without the shards.
+fn wait_for_shards<T>(handles: &[std::thread::JoinHandle<T>], signalled: impl Fn() -> bool) {
+    while !signalled() && !handles.iter().all(std::thread::JoinHandle::is_finished) {
+        std::thread::sleep(XDP_STOP_POLL);
+    }
+}
+
+/// What a shard does with a packet read from TUN.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TunPacketStep {
+    /// The peer has a session: seal and send it.
+    Send,
+    /// No session yet, and this shard starts them: handshake.
+    StartSession,
+    /// No session yet: shard 0 starts it.
+    PassToShardZero,
+}
+
+fn tun_packet_step(established: bool, shard_id: usize) -> TunPacketStep {
+    if established {
+        TunPacketStep::Send
+    } else if starts_sessions(shard_id) {
+        TunPacketStep::StartSession
+    } else {
+        TunPacketStep::PassToShardZero
+    }
+}
+
+/// Counts `n` packets handled on the shard loop's clock, moving `now_ms` on
+/// whenever the clock is read again (every [`CLOCK_REFRESH_PACKETS`]).
+///
+/// [`CLOCK_REFRESH_PACKETS`]: yip_io::poll::CLOCK_REFRESH_PACKETS
+fn count_packets(
+    clock: &mut yip_io::poll::BurstClock,
+    n: u32,
+    now_ms: &mut u64,
+    now: impl FnOnce() -> std::time::Instant,
+) {
+    if let Some(ms) = clock.after_packets(n, now) {
+        *now_ms = ms;
+    }
+}
+
+/// Whether a worker's batch of egress datagrams is due to be sent.
+fn egress_batch_full(len: usize) -> bool {
+    len >= yip_io::batch::BATCH_SIZE
+}
+
+/// How often the AF_XDP counters are copied into `yipctl xdp status`.
+const XDP_STATS_PERIOD: std::time::Duration = std::time::Duration::from_secs(1);
+/// How often `YIP_XDP_DEBUG=1` prints the AF_XDP counters.
+const XDP_DEBUG_PERIOD: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// Whether the AF_XDP counters are due to be published, `since` the last time.
+fn xdp_stats_due(since: std::time::Duration) -> bool {
+    since >= XDP_STATS_PERIOD
+}
+
+/// Whether the `YIP_XDP_DEBUG` counters line is due, `since` the last one.
+fn xdp_debug_due(debug: bool, since: std::time::Duration) -> bool {
+    debug && since >= XDP_DEBUG_PERIOD
+}
+
+/// Whether the reactor spins (`wait(0)`) this turn: while busy polling, or
+/// while frames are left on an AF_XDP TX ring (copy mode sends 32 per kick)
+/// that need another kick.
+fn reactor_spins(busy_polling: bool, xsk_tx_backlog: bool) -> bool {
+    busy_polling || xsk_tx_backlog
+}
+
+/// How the AF_XDP sockets' epoll registration changes: `Some(true)` adds
+/// `xsk_fds` back (the loop is about to sleep), `Some(false)` takes them out
+/// (the loop spins and reads the rings itself), `None` leaves it. `armed` is
+/// whether they are in the epoll set now; the caller stores the new value.
+fn xsk_arm_change(spin: bool, armed: bool, xsk_fds: &[RawFd]) -> Option<bool> {
+    if spin == armed && !xsk_fds.is_empty() {
+        Some(!spin)
+    } else {
+        None
+    }
+}
+
+/// True the first time it sees `flag` clear, and sets it: a warn-once latch.
+fn first_time(flag: &mut bool) -> bool {
+    !std::mem::replace(flag, true)
+}
+
+/// Add (`arm`) or remove every fd in `fds` with `op`, all of them even if
+/// some fail; returns the first error.
+fn rearm_xsk(
+    arm: bool,
+    fds: &[RawFd],
+    mut op: impl FnMut(bool, RawFd) -> io::Result<()>,
+) -> Option<io::Error> {
+    let mut first = None;
+    for &fd in fds {
+        if let Err(e) = op(arm, fd) {
+            first.get_or_insert(e);
+        }
+    }
+    first
+}
+
+/// Whether the AF_XDP RX rings have something: epoll said so (`epoll_ready`),
+/// else `ring_ready` (asked only then) looks at the rings.
+fn xsk_rx_pending(epoll_ready: bool, ring_ready: impl FnOnce() -> bool) -> bool {
+    epoll_ready || ring_ready()
+}
+
+/// One step [`drain_udp_rx`] asks of the worker's receive side.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RxStep {
+    /// Take a batch off the AF_XDP RX rings into the receive buffers;
+    /// returns how many (0 with no AF_XDP path).
+    Xsk,
+    /// `recvmmsg` a batch from the kernel UDP socket into the receive
+    /// buffers; returns how many.
+    Kernel,
+    /// Handle the first `n` datagrams in the receive buffers.
+    Handle(usize),
+}
+
+/// Drain the AF_XDP RX rings (`xsk_ready`) and the kernel UDP socket
+/// (`udp_ready`, which still gets whatever the redirect passes: fragments,
+/// oversized frames, IPv6 with extension headers, the first datagrams of a
+/// new peer), for at most `max_batches` rounds. Each round takes a batch
+/// from each source that still has any, so a busy ring cannot starve the
+/// kernel socket (whose buffer would overflow), and stops once neither has
+/// more. `rx` does each [`RxStep`]. Returns the datagrams received, or
+/// `None` when neither was ready.
+fn drain_udp_rx(
+    xsk_ready: bool,
+    udp_ready: bool,
+    max_batches: usize,
+    mut rx: impl FnMut(RxStep) -> io::Result<usize>,
+) -> io::Result<Option<u64>> {
+    if !udp_ready && !xsk_ready {
+        return Ok(None);
+    }
+    let mut packets: u64 = 0;
+    let mut xsk_open = xsk_ready;
+    let mut kernel_open = udp_ready;
+    for _ in 0..max_batches {
+        if !xsk_open && !kernel_open {
+            break;
+        }
+        if xsk_open {
+            let n = rx(RxStep::Xsk)?;
+            xsk_open = n > 0;
+            if n > 0 {
+                packets = packets.wrapping_add(n as u64);
+                rx(RxStep::Handle(n))?;
+            }
+        }
+        if kernel_open {
+            match rx(RxStep::Kernel) {
+                Ok(0) => kernel_open = false,
+                Ok(n) => {
+                    packets = packets.wrapping_add(n as u64);
+                    rx(RxStep::Handle(n))?;
+                }
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => kernel_open = false,
+                // Retried next round.
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+                Err(e) => return Err(e),
+            }
+        }
+    }
+    Ok(Some(packets))
+}
+
+/// Copy the AF_XDP counters into `yipctl xdp status`'s state.
+fn publish_xdp_state(
+    state: &mut crate::control::XdpState,
+    summary: &XdpSummary,
+    counters: &XdpCounters,
+) {
+    let k = counters.kernel_totals();
+    state.configured_mode = summary.configured_mode;
+    state.interface = Some(summary.ifname.clone());
+    state.bound_mode = summary.bound_text();
+    state.attached_mode = summary.attached_mode.to_string();
+    state.zero_copy_supported = summary.bound_mode == XskBindMode::ZeroCopy;
+    state.zero_copy_refused = summary.zero_copy_note();
+    state.queues_count = summary.queues as usize;
+    state.umem_slabs = summary.queues as usize;
+    state.umem_chunk_size = summary.chunk_size;
+    state.umem_total_chunks = summary.chunks_per_queue * summary.queues as usize;
+    state.fill_ring_drops = k.rx_fill_ring_empty_descs;
+    state.rx_ring_drops = k.rx_ring_full + k.rx_dropped;
+    // Only what the kernel dropped: a datagram that found the TX ring full
+    // went to the kernel socket instead (`tx_kernel_fallbacks`). The kernel
+    // never completes an invalid TX descriptor, so each of these also took
+    // a UMEM chunk out of the TX pool for good: the pool has shrunk by this
+    // many (a ring bug if it is ever non-zero; yipd only writes descriptors
+    // inside its UMEM).
+    state.tx_ring_drops = k.tx_invalid_descs;
+    // The kernel keeps no completion-ring counter, and the ring cannot
+    // overflow: it is as large as the TX chunk pool.
+    state.completion_ring_drops = 0;
+    state.path.rx_invalid_descs = k.rx_invalid_descs;
+    state.path.tx_ring_empty_descs = k.tx_ring_empty_descs;
+    state.path.rx_malformed = counters.rx_malformed.load(Ordering::Relaxed);
+    state.path.rx_not_local = counters.rx_not_local.load(Ordering::Relaxed);
+    state.path.tx_kernel_fallbacks = counters.tx_kernel.load(Ordering::Relaxed);
+    state.path.tx_ring_full = counters.tx_ring_full.load(Ordering::Relaxed);
+    state.path.tx_build_errors = counters.tx_build_errors.load(Ordering::Relaxed);
+    state.path.tx_stalled = counters.tx_stalled.load(Ordering::Relaxed);
+    state.path.tx_errors = counters.tx_errors.load(Ordering::Relaxed);
+    state.path.rx_multi_buffer = counters.rx_multi_buffer.load(Ordering::Relaxed);
+    state.path.tx_multi_buffer = counters.tx_multi_buffer.load(Ordering::Relaxed);
+    state.path.rx_martian = counters.rx_martian.load(Ordering::Relaxed);
+    state.path.rx_bad_checksum = counters.rx_bad_checksum.load(Ordering::Relaxed);
+    state.rx_packets = counters.rx_packets.load(Ordering::Relaxed);
+    state.tx_packets = counters.tx_packets.load(Ordering::Relaxed);
+    state.rx_bytes = counters.rx_bytes.load(Ordering::Relaxed);
+    state.tx_bytes = counters.tx_bytes.load(Ordering::Relaxed);
+}
+
+/// One line of AF_XDP counters (`YIP_XDP_DEBUG=1` prints it every 10 s).
+fn xdp_counters_note(c: &XdpCounters) -> String {
+    let k = c.kernel_totals();
+    format!(
+        "yipd: driver=xdp: AF_XDP rx {} tx {} datagrams (multi-buffer rx {} tx {}); \
+         kernel socket rx {} tx {} \
+         (of which tx ring full {}, frame build failed {}, ring stalled {}); rx malformed {} \
+         not local {} \
+         martian {} bad checksum {}; \
+         send errors {}; kernel: rx dropped {} rx_ring_full {} fill_empty {} \
+         invalid rx {} tx {} (TX chunks lost) tx_ring_empty {}",
+        c.rx_packets.load(Ordering::Relaxed),
+        c.tx_packets.load(Ordering::Relaxed),
+        c.rx_multi_buffer.load(Ordering::Relaxed),
+        c.tx_multi_buffer.load(Ordering::Relaxed),
+        c.rx_kernel.load(Ordering::Relaxed),
+        c.tx_kernel.load(Ordering::Relaxed),
+        c.tx_ring_full.load(Ordering::Relaxed),
+        c.tx_build_errors.load(Ordering::Relaxed),
+        c.tx_stalled.load(Ordering::Relaxed),
+        c.rx_malformed.load(Ordering::Relaxed),
+        c.rx_not_local.load(Ordering::Relaxed),
+        c.rx_martian.load(Ordering::Relaxed),
+        c.rx_bad_checksum.load(Ordering::Relaxed),
+        c.tx_errors.load(Ordering::Relaxed),
+        k.rx_dropped,
+        k.rx_ring_full,
+        k.rx_fill_ring_empty_descs,
+        k.rx_invalid_descs,
+        k.tx_invalid_descs,
+        k.tx_ring_empty_descs,
+    )
+}
+
+/// What an opened AF_XDP data path reports for [`XdpSummary`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct XdpOpened {
+    bound_mode: XskBindMode,
+    zero_copy_queues: Vec<u32>,
+    attached_mode: &'static str,
+    tx_budget: u32,
+    queues: u32,
+    shard_queues: Vec<Vec<u32>>,
+    multi_buffer: bool,
+    need_wakeup: bool,
+    frags_program: bool,
+    frags_refused: Option<String>,
+    native_refused: Option<String>,
+    zero_copy_refused: Option<String>,
+}
+
+impl XdpOpened {
+    /// What `dp` came up with.
+    fn of(dp: &XdpDataPath) -> Self {
+        Self {
+            bound_mode: dp.bound_mode,
+            zero_copy_queues: dp.zero_copy_queues.clone(),
+            attached_mode: yip_io::bpf::xdp_mode_name(dp.filter.attached_flags()),
+            tx_budget: dp.tx_budget,
+            queues: dp.queues,
+            shard_queues: dp.paths.iter().map(XdpPath::queue_ids).collect(),
+            multi_buffer: dp.multi_buffer,
+            need_wakeup: dp.need_wakeup,
+            frags_program: dp.filter.frags(),
+            frags_refused: dp.filter.frags_refused().map(str::to_string),
+            native_refused: dp.filter.native_refused().map(str::to_string),
+            zero_copy_refused: dp.zero_copy_refused.clone(),
+        }
+    }
+}
+
+/// The AF_XDP queue sizes: the defaults, with the chunk size from
+/// `YIP_XDP_CHUNK_SIZE` (`env`) when it is 2048 or 4096. 2048-byte chunks
+/// halve the UMEM (8 MiB per RX queue instead of 16); a frame longer than
+/// one then spans two descriptors on a multi-buffer socket (#542), and goes
+/// on the kernel socket on one without. Anything else is ignored, with a
+/// warning to print.
+fn xdp_queue_config(env: Option<&str>) -> (XskQueueConfig, Option<String>) {
+    let mut cfg = XskQueueConfig::default();
+    let warn = match env.map(str::trim) {
+        None | Some("") => None,
+        Some(v) => match v.parse::<usize>() {
+            Ok(n @ (2048 | 4096)) => {
+                cfg.chunk_size = n;
+                None
+            }
+            _ => Some(format!(
+                "yipd: warning: YIP_XDP_CHUNK_SIZE={v} ignored (2048 or 4096); using {}",
+                cfg.chunk_size
+            )),
+        },
+    };
+    (cfg, warn)
+}
+
+/// The mode the AF_XDP sockets bind for: `xdp_mode` (`mode`), unless
+/// `YIP_XDP_BIND=copy` (`env`) asks for a copy bind whatever the attach
+/// mode, as on a driver without zero-copy (to compare the two on one NIC;
+/// #540). `generic` binds copy only, every other mode tries zero-copy
+/// first. Anything else in `env` is ignored, with a warning to print.
+fn xdp_bind_mode<'a>(
+    mode: Option<&'a str>,
+    env: Option<&str>,
+) -> (Option<&'a str>, Option<String>) {
+    match env.map(str::trim) {
+        None | Some("") => (mode, None),
+        Some(v) if v.eq_ignore_ascii_case("copy") => (Some("generic"), None),
+        Some(v) => (
+            mode,
+            Some(format!(
+                "yipd: warning: YIP_XDP_BIND={v} ignored (only copy is known)"
+            )),
+        ),
+    }
+}
+
+/// UMEM chunks each AF_XDP socket gets: one fill ring's worth for receive
+/// and one TX ring's worth for send.
+fn chunks_per_queue(cfg: &XskQueueConfig) -> usize {
+    cfg.ring_size as usize * 2
+}
+
+/// Bring up the AF_XDP data path for `driver=xdp`, or say why not. `open`
+/// opens it ([`open_xdp_data_path`] in the daemon) on an interface, with the
+/// configured `xdp_mode`, its `XDP_FLAGS_*` and the queue sizes.
+fn setup_xdp<D>(
+    config: &Config,
+    open: impl FnOnce(&str, Option<&str>, u32, XskQueueConfig) -> io::Result<(D, XdpOpened)>,
+) -> Option<(D, XdpSummary)> {
+    let ifname = config
+        .xdp_ifname
+        .clone()
+        .or_else(|| std::env::var("YIP_XDP_IFNAME").ok())
+        .or_else(yip_io::find_default_gateway_interface);
+    let mode = config.xdp_mode.as_deref();
+    let Some(ifname) = ifname else {
+        eprintln!("{}", xdp_startup_note(None, mode, None));
+        return None;
+    };
+    let configured_mode = mode
+        .and_then(|m| m.parse::<crate::control::XdpMode>().ok())
+        .unwrap_or(crate::control::XdpMode::Auto);
+    let flags = configured_mode.to_flags();
+    let (cfg, warn) = xdp_queue_config(std::env::var("YIP_XDP_CHUNK_SIZE").ok().as_deref());
+    if let Some(w) = warn {
+        eprintln!("{w}");
+    }
+    let (bind_mode, warn) = xdp_bind_mode(mode, std::env::var("YIP_XDP_BIND").ok().as_deref());
+    if let Some(w) = warn {
+        eprintln!("{w}");
+    }
+    match open(&ifname, bind_mode, flags, cfg) {
+        Ok((dp, opened)) => {
+            let summary = XdpSummary {
+                ifname: ifname.clone(),
+                configured_mode,
+                bound_mode: opened.bound_mode,
+                zero_copy_queues: opened.zero_copy_queues,
+                attached_mode: opened.attached_mode,
+                tx_budget: opened.tx_budget,
+                queues: opened.queues,
+                shard_queues: opened.shard_queues,
+                chunk_size: cfg.chunk_size,
+                chunks_per_queue: chunks_per_queue(&cfg),
+                multi_buffer: opened.multi_buffer,
+                need_wakeup: opened.need_wakeup,
+                frags_program: opened.frags_program,
+                frags_refused: opened.frags_refused,
+                native_refused: opened.native_refused,
+                zero_copy_refused: opened.zero_copy_refused,
+            };
+            eprintln!(
+                "{}",
+                xdp_startup_note(Some(&ifname), mode, Some(Ok(&summary)))
+            );
+            Some((dp, summary))
+        }
+        Err(e) => {
+            eprintln!("{}", xdp_startup_note(Some(&ifname), mode, Some(Err(&e))));
+            None
+        }
+    }
+}
+
 use crate::config::Config;
+
+/// How often `run` looks for the stop while an XDP program is attached.
+const XDP_STOP_POLL: std::time::Duration = std::time::Duration::from_millis(100);
 
 /// Receive batches a worker handles before its TUN queue gets its turn: as many
 /// datagrams as the poll driver handles.
@@ -208,6 +910,10 @@ fn shard_core(offset: usize, shard_id: usize, cores: usize) -> usize {
 fn available_cores() -> usize {
     std::thread::available_parallelism().map_or(1, std::num::NonZero::get)
 }
+
+/// Mesh IPv4s with their directory owner (`None`: contested), sorted;
+/// shared, as [`ShardMsg::CtrlYieldV4`] carries it to every worker.
+pub type V4Owners = std::sync::Arc<Vec<(std::net::Ipv4Addr, Option<[u8; 32]>)>>;
 
 /// Message passed across worker shards via lock-free SPSC ring buffers.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -238,12 +944,13 @@ pub enum ShardMsg {
     RemovePeer([u8; 32]),
     /// Peer session teardown (e.g. cert expiry/revocation) broadcast from Shard 0 to worker shards.
     SessionDropped([u8; 32]),
-    /// Dynamic config reload broadcast from Shard 0 to worker shards.
-    ConfigReload(Option<String>),
+    /// Dynamic config reload broadcast from Shard 0 to worker shards: the
+    /// config as shard 0 read and checked it.
+    ConfigReload(std::sync::Arc<ShardReload>),
     /// Dynamic config reload broadcast alias.
-    ReloadConfig(Option<String>),
+    ReloadConfig(std::sync::Arc<ShardReload>),
     /// `yip-ctrl` netmap delta broadcast from Shard 0 to worker shards (#370).
-    NetmapDelta(Box<yip_proto::ctrl::NetmapDelta>),
+    NetmapDelta(Box<ShardDelta>),
     /// Shard 0 picked the relay at `addr` for the relayed peer `peer_pk`
     /// (#386): worker shards send its relayed egress there.
     RelayVia {
@@ -254,7 +961,85 @@ pub enum ShardMsg {
     /// shards forward datagrams from these addresses to shard 0 and send
     /// relayed egress to them. Sent before any `RelayVia` that names one.
     RelayAddrs(Vec<std::net::SocketAddr>),
+    /// Shard 0 changed a peer's cert routes after the directory moved a
+    /// mesh IPv4's owner: worker shards, which hold no directory, take the
+    /// new set as is (a superseded or expired holder's `/32` withdrawn).
+    CertRoutesV4 {
+        peer_pk: [u8; 32],
+        routes: Vec<(std::net::Ipv4Addr, u8)>,
+        /// The check took a mesh IPv4 from them: IPv4 routing is in use
+        /// for this peer even if no route is left.
+        withheld: bool,
+    },
+    /// Shard 0 changed which of a controller peer's IPv4 routes it may use
+    /// (the directory moved a mesh IPv4's owner): workers take the set as
+    /// is, in place of the one that came with the peer's last delta.
+    CtrlRoutesV4 {
+        peer_pk: [u8; 32],
+        routes: Vec<(std::net::Ipv4Addr, u8)>,
+    },
+    /// Shard 0's mesh IPv4 owners (`None`: contested), which a controller
+    /// route yields to. The whole set, shared, sent when it changes. It
+    /// depends on no route message, but they depend on it: a newer
+    /// non-empty set takes the place of one still owed, an empty one goes
+    /// last.
+    CtrlYieldV4(V4Owners),
+    /// Shard 0 handed a controller peer back (the controller released it,
+    /// the operator added it, a reload lists it, or it became a root):
+    /// worker shards drop its controller state too, keep the peer, and
+    /// point it at `endpoint` (the root set's) if given. A full worker
+    /// queue owes it in order with the rest ([`share_with_shards`]), so it
+    /// never lands after a later delta.
+    CtrlPeerReleased {
+        peer_pk: [u8; 32],
+        endpoint: Option<std::net::SocketAddr>,
+        /// The alias and PQ key shard 0 left it with (its own from before
+        /// the controller, or the operator's): workers take them as they
+        /// are, whatever they had.
+        alias: Option<String>,
+        pq_public_key: Option<Vec<u8>>,
+    },
 }
+
+/// Set by shard 0 while a worker is too far behind on peer-table messages
+/// to pass traffic ([`share_with_shards`]); one per worker.
+pub type TrafficHold = std::sync::Arc<std::sync::atomic::AtomicBool>;
+
+/// A controller delta as shard 0 vetted and applied it, for the workers
+/// ([`ShardMsg::NetmapDelta`]): only its upserts, each with the IPv4
+/// routes the directory lets that peer use.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ShardDelta {
+    pub delta: yip_proto::ctrl::NetmapDelta,
+    pub checked_v4: Vec<CheckedV4>,
+}
+
+/// A controller peer and the IPv4 routes shard 0's check lets it use.
+pub type CheckedV4 = ([u8; 32], Vec<(std::net::Ipv4Addr, u8)>);
+
+/// A config reload shard 0 read and checked, for the workers to apply as
+/// is ([`ShardMsg::ConfigReload`]).
+pub struct ShardReload {
+    pub path: std::path::PathBuf,
+    pub config: crate::config::Config,
+}
+
+/// The path only: the config holds the node's private key.
+impl std::fmt::Debug for ShardReload {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ShardReload")
+            .field("path", &self.path)
+            .finish_non_exhaustive()
+    }
+}
+
+/// Two reloads are the same only if they are the same one.
+impl PartialEq for ShardReload {
+    fn eq(&self, other: &Self) -> bool {
+        std::ptr::eq(self, other)
+    }
+}
+impl Eq for ShardReload {}
 
 /// Established session epoch parameters replicated across worker shards.
 #[derive(Debug, Clone)]
@@ -276,6 +1061,9 @@ pub struct SessionEpochMsg {
     /// `advertised_routes_v4`), replicated from Shard 0 so worker shards can
     /// route outbound IPv4 packets and pass `verify_ingress_ipv4` RPF checks.
     pub cert_routes_v4: Vec<(std::net::Ipv4Addr, u8)>,
+    /// Shard 0's ownership check took a mesh IPv4 from `cert_routes_v4`:
+    /// IPv4 routing is in use for this peer even if none are left.
+    pub cert_routes_v4_withheld: bool,
 }
 
 impl PartialEq for SessionEpochMsg {
@@ -289,6 +1077,7 @@ impl PartialEq for SessionEpochMsg {
             && self.confirmed == other.confirmed
             && self.relay == other.relay
             && self.cert_routes_v4 == other.cert_routes_v4
+            && self.cert_routes_v4_withheld == other.cert_routes_v4_withheld
             && self.replay.same_window(&other.replay)
     }
 }
@@ -323,6 +1112,32 @@ pub(crate) fn push_spsc<const CAP: usize>(
             SPSC_QUEUE_DROPS.fetch_add(1, Ordering::Relaxed);
             false
         }
+    }
+}
+
+/// Forward a datagram a worker shard does not handle to shard 0, and wake
+/// shard 0 for it unless it came from a relay: relayed bulk data takes this
+/// path too and must not wake shard 0 per packet (#558). Whether it was
+/// queued.
+fn forward_to_shard0<const CAP: usize>(
+    tx: &yip_io::spsc::SpscProducer<OutboundPacket, CAP>,
+    msg: OutboundPacket,
+    from_relay: bool,
+    wake: &yip_io::epoll::EventWake,
+) -> bool {
+    let pushed = push_spsc(tx, msg);
+    if pushed && !from_relay {
+        wake.wake();
+    }
+    pushed
+}
+
+/// On shard 0, consume a worker's wake (its fd reported ready as `other`)
+/// before the inboxes are read, so nothing it forwarded is missed and the
+/// next wake writes again.
+fn take_shard0_wake(shard_id: usize, other_ready: bool, wake: &yip_io::epoll::EventWake) {
+    if shard_id == 0 && other_ready {
+        wake.drain();
     }
 }
 
@@ -534,6 +1349,10 @@ pub fn request_shutdown() {
     SHUTDOWN.store(true, Ordering::Relaxed);
 }
 
+fn stopping() -> bool {
+    SHUTDOWN.load(Ordering::Relaxed) || yip_io::signal::stop_requested()
+}
+
 /// Reset the shutdown state (for test cleanup).
 pub fn reset_shutdown() {
     SHUTDOWN.store(false, Ordering::Relaxed);
@@ -542,27 +1361,351 @@ pub fn reset_shutdown() {
 #[inline]
 /// Send what `manager` has for the other shards to each of them.
 ///
-/// A `RelayVia` that a full worker queue drops is handed back to `manager`
+/// A `RelayVia` that a full worker queue drops is handed back to
+/// `manager`
 /// ([`PeerManager::relay_via_lost`](crate::peer_manager::PeerManager::relay_via_lost)),
-/// so the next tick announces it again instead of leaving that worker
-/// sending to the old relay.
+/// so it is announced again instead of leaving that worker sending to the
+/// old relay.
+///
+/// The peer-table stream reaches each worker
+/// whole, once, and in the order shard 0 queued it: a message a worker's
+/// full queue refuses is owed to that worker alone
+/// (`PeerManager::worker_backlog`), and what comes after it for that
+/// worker waits behind it, sent from the next call on ([`owe`]). Other
+/// workers are not held back, and get nothing twice. While a worker is
+/// owed messages, a `PeerRoamed` or `CertRoutesV4` replaces any older one
+/// for its peer, and datagrams and control frames for it are dropped.
 pub(crate) fn share_with_shards<const CAP: usize>(
     manager: &mut crate::peer_manager::PeerManager,
     tx_channels: &[Option<yip_io::spsc::SpscProducer<OutboundPacket, CAP>>],
 ) {
-    // Allocates only when a `RelayVia` is dropped.
-    let mut lost: Vec<[u8; 32]> = Vec::new();
-    for msg in manager.drain_shard_msgs() {
-        let mut delivered = true;
-        for tx in tx_channels.iter().flatten() {
-            delivered &= push_spsc(tx, msg.clone());
+    if tx_channels.iter().all(Option::is_none) {
+        // No workers to give the epochs to (`driver=xdp` runs one shard
+        // here).
+        drop(manager.drain_new_epochs());
+    }
+    let mut backlog = std::mem::take(&mut manager.worker_backlog);
+    // Indexed like `tx_channels`, which are the same on every call.
+    backlog.resize_with(tx_channels.len(), std::collections::VecDeque::new);
+    // What each worker is owed goes first, in order.
+    for (i, (owed, tx)) in backlog.iter_mut().zip(tx_channels).enumerate() {
+        let Some(tx) = tx else { continue };
+        while let Some(msg) = owed.pop_front() {
+            if let Err(msg) = tx.push(msg) {
+                owed.push_front(msg);
+                break;
+            }
         }
-        if let (false, ShardMsg::RelayVia { peer_pk, .. }) = (delivered, &msg) {
-            lost.push(*peer_pk);
+        if owed.is_empty() {
+            set_hold(&manager.worker_holds, i, false);
         }
     }
-    for peer_pk in lost {
+    // Allocates only when a message is dropped.
+    let mut lost_relay: Vec<[u8; 32]> = Vec::new();
+    let mut stuck: Vec<usize> = Vec::new();
+    for msg in manager.drain_shard_msgs() {
+        for (i, (owed, tx)) in backlog.iter_mut().zip(tx_channels).enumerate() {
+            let Some(tx) = tx else { continue };
+            let refused = if owed.is_empty() {
+                match tx.push(msg.clone()) {
+                    Ok(()) => continue,
+                    Err(m) => m,
+                }
+            } else {
+                msg.clone()
+            };
+            match refused {
+                // Sent again later as they stand then, behind whatever the
+                // worker is owed.
+                ShardMsg::RelayVia { peer_pk, .. } => lost_relay.push(peer_pk),
+                // Peer-table state: never dropped, in order (an epoch not
+                // before an older removal or teardown of its peer, nor a
+                // removal after a reload that adds it back, nor a
+                // `RelayVia` before the `RelayAddrs` naming its relay).
+                m @ (ShardMsg::SessionEpoch(_)
+                | ShardMsg::EpochConfirmed { .. }
+                | ShardMsg::PeerRemoval(_)
+                | ShardMsg::RemovePeer(_)
+                | ShardMsg::SessionDropped(_)
+                | ShardMsg::ConfigReload(_)
+                | ShardMsg::ReloadConfig(_)
+                | ShardMsg::NetmapDelta(_)
+                | ShardMsg::RelayAddrs(_)
+                | ShardMsg::CtrlRoutesV4 { .. }
+                | ShardMsg::CtrlPeerReleased { .. }) => {
+                    if owe(owed, m) {
+                        stuck.push(i);
+                    }
+                }
+                // Only the newest set of owners counts. Route messages
+                // depend on it: a non-empty set takes the place of an older
+                // one still owed, so the worker yields no later than it
+                // would have; an empty set (no controller route left) goes
+                // last, so the yielding ends only after the route messages
+                // owed before it.
+                m @ ShardMsg::CtrlYieldV4(_) => {
+                    let empty = matches!(&m, ShardMsg::CtrlYieldV4(s) if s.is_empty());
+                    let older = owed
+                        .iter()
+                        .position(|o| matches!(o, ShardMsg::CtrlYieldV4(_)));
+                    match older {
+                        Some(at) if !empty => owed[at] = m,
+                        _ => {
+                            owed.retain(|o| !matches!(o, ShardMsg::CtrlYieldV4(_)));
+                            if owe(owed, m) {
+                                stuck.push(i);
+                            }
+                        }
+                    }
+                }
+                // Only the latest address, or set of cert routes, counts:
+                // it replaces any older one still owed, and goes last.
+                m @ (ShardMsg::PeerRoamed { .. } | ShardMsg::CertRoutesV4 { .. }) => {
+                    if let Some(key) = latest_key(&m) {
+                        owed.retain(|o| latest_key(o) != Some(key));
+                    }
+                    if owe(owed, m) {
+                        stuck.push(i);
+                    }
+                }
+                // Datagrams and control frames: stale by the time the
+                // worker catches up.
+                ShardMsg::Packet(_)
+                | ShardMsg::PeerDatagram(..)
+                | ShardMsg::HandshakeForward(..)
+                | ShardMsg::SharedControl(_)
+                | ShardMsg::ForceRekey { .. } => {
+                    SPSC_QUEUE_DROPS.fetch_add(1, Ordering::Relaxed);
+                }
+            }
+        }
+    }
+    manager.worker_backlog = backlog;
+    // Once per peer, however many workers lost it.
+    lost_relay.sort_unstable();
+    lost_relay.dedup();
+    for i in stuck {
+        set_hold(&manager.worker_holds, i, true);
+    }
+    for peer_pk in lost_relay {
         manager.relay_via_lost(&peer_pk);
+    }
+}
+
+/// Shard 0 gets every worker's hold, to set while that worker is too far
+/// behind; a worker gets its own, to obey.
+pub(crate) fn wire_traffic_holds(
+    manager: &mut crate::peer_manager::PeerManager,
+    shard_id: usize,
+    holds: &[TrafficHold],
+) {
+    if shard_id == 0 {
+        manager.worker_holds = holds.iter().skip(1).map(|h| Some(h.clone())).collect();
+        manager.worker_holds.insert(0, None);
+    } else {
+        manager.set_traffic_hold(holds[shard_id].clone());
+    }
+}
+
+/// How many messages shard 0 may owe one worker before it compacts them
+/// ([`owe`]). A queue holds 8192, and only a worker that stopped draining
+/// falls this far behind.
+pub(crate) const MAX_WORKER_BACKLOG: usize = 65_536;
+
+/// How many owed messages a worker may have before [`owe`] first compacts
+/// them; it compacts again at each power of two. Each owed session epoch
+/// pins its replay windows until delivered, so they are compacted long
+/// before the hold at [`MAX_WORKER_BACKLOG`].
+pub(crate) const COMPACT_FROM: usize = 1024;
+
+/// The peer a per-peer session message is about: what a later teardown or
+/// removal of that peer makes redundant.
+fn session_peer(msg: &ShardMsg) -> Option<[u8; 32]> {
+    match msg {
+        ShardMsg::SessionEpoch(e) => Some(e.peer_pk),
+        ShardMsg::EpochConfirmed { peer_pk, .. } | ShardMsg::PeerRoamed { peer_pk, .. } => {
+            Some(*peer_pk)
+        }
+        _ => None,
+    }
+}
+
+/// What a newer message replaces among those owed: a peer's address, or
+/// its cert routes (each a full replacement).
+fn latest_key(msg: &ShardMsg) -> Option<(bool, [u8; 32])> {
+    match msg {
+        ShardMsg::PeerRoamed { peer_pk, .. } => Some((false, *peer_pk)),
+        ShardMsg::CertRoutesV4 { peer_pk, .. } => Some((true, *peer_pk)),
+        _ => None,
+    }
+}
+
+/// A worker holds at most a peer's previous, current and next epoch: older
+/// ones still owed are replaced by the time it installs these, so at the
+/// cap only this many of a peer's newest epochs (and confirmations) are
+/// kept. One peer, however often it rekeys, then holds a bounded share of
+/// the backlog.
+const EPOCHS_KEPT_PER_PEER: usize = 3;
+
+/// `(peer, is_epoch)` for a session epoch or an epoch confirmation.
+fn epoch_or_confirm(msg: &ShardMsg) -> Option<([u8; 32], bool)> {
+    match msg {
+        ShardMsg::SessionEpoch(e) => Some((e.peer_pk, true)),
+        ShardMsg::EpochConfirmed { peer_pk, .. } => Some((*peer_pk, false)),
+        _ => None,
+    }
+}
+
+fn ends_session(msg: &ShardMsg) -> Option<[u8; 32]> {
+    match msg {
+        ShardMsg::SessionDropped(pk) | ShardMsg::PeerRemoval(pk) | ShardMsg::RemovePeer(pk) => {
+            Some(*pk)
+        }
+        _ => None,
+    }
+}
+
+/// Owe `msg` to a worker. From [`COMPACT_FROM`] messages on, at each power
+/// of two and each multiple of [`MAX_WORKER_BACKLOG`], the owed messages
+/// are compacted: an epoch, confirmation or roam of a peer whose session a
+/// later teardown or removal ends is dropped (a dropped epoch's cert routes
+/// stay, as a cert routes message, unless a later one replaces them or
+/// the peer is removed), as is
+/// a teardown with a
+/// later teardown or removal of the same peer, and of the rest only a
+/// peer's [`EPOCHS_KEPT_PER_PEER`] newest epochs and confirmations stay
+/// (a roam is already the latest only). Removals, a peer's last teardown,
+/// releases, reloads and controller updates are never dropped, so a worker
+/// that catches up is in step however long it took. Returns whether the
+/// worker is still owed at least [`MAX_WORKER_BACKLOG`] after compacting:
+/// it must then pass no traffic until it has caught up.
+pub(crate) fn owe(owed: &mut std::collections::VecDeque<ShardMsg>, msg: ShardMsg) -> bool {
+    owed.push_back(msg);
+    // From [`COMPACT_FROM`] on, at each power of two and each multiple of
+    // the cap, so what owed epochs pin stays small and a worker stuck far
+    // behind is not rescanned on every message.
+    let n = owed.len();
+    if !(n >= COMPACT_FROM && n.is_power_of_two()) && !n.is_multiple_of(MAX_WORKER_BACKLOG) {
+        return false;
+    }
+    let mut ended: std::collections::HashSet<[u8; 32]> = std::collections::HashSet::new();
+    // Peers a later message still owed removes.
+    let mut removed: std::collections::HashSet<[u8; 32]> = std::collections::HashSet::new();
+    // Peers whose cert routes a later message still owed sets.
+    let mut routes_later: std::collections::HashSet<[u8; 32]> = std::collections::HashSet::new();
+    // Per peer, how many of its newest epochs and confirmations are kept.
+    let mut newest: std::collections::HashMap<([u8; 32], bool), usize> =
+        std::collections::HashMap::new();
+    let mut kept: std::collections::VecDeque<ShardMsg> = std::collections::VecDeque::new();
+    for m in owed.drain(..).rev() {
+        if let ShardMsg::SessionDropped(pk) = m {
+            // A later teardown or removal of the peer covers this one.
+            if !ended.insert(pk) {
+                continue;
+            }
+        } else if let Some(pk) = ends_session(&m) {
+            ended.insert(pk);
+            removed.insert(pk);
+        } else if session_peer(&m).is_some_and(|pk| ended.contains(&pk)) {
+            // A dropped epoch's cert routes still go, unless a later set
+            // replaces them or the peer is removed: the worker must not
+            // keep the peer's old ones.
+            if let ShardMsg::SessionEpoch(e) = &m {
+                if !removed.contains(&e.peer_pk) && routes_later.insert(e.peer_pk) {
+                    kept.push_front(ShardMsg::CertRoutesV4 {
+                        peer_pk: e.peer_pk,
+                        routes: e.cert_routes_v4.clone(),
+                        withheld: e.cert_routes_v4_withheld,
+                    });
+                }
+            }
+            continue;
+        } else if let Some(key) = epoch_or_confirm(&m) {
+            let n = newest.entry(key).or_insert(0);
+            if *n == EPOCHS_KEPT_PER_PEER {
+                continue;
+            }
+            *n += 1;
+        }
+        match &m {
+            ShardMsg::SessionEpoch(SessionEpochMsg { peer_pk, .. })
+            | ShardMsg::CertRoutesV4 { peer_pk, .. } => {
+                routes_later.insert(*peer_pk);
+            }
+            _ => {}
+        }
+        kept.push_front(m);
+    }
+    *owed = kept;
+    if owed.len() < MAX_WORKER_BACKLOG {
+        return false;
+    }
+    eprintln!(
+        "yipd: a worker shard is {} peer-table messages behind; it passes no traffic until it catches up",
+        owed.len()
+    );
+    true
+}
+
+/// Set or clear worker `i`'s traffic hold, if it has one.
+fn set_hold(holds: &[Option<TrafficHold>], i: usize, held: bool) {
+    if let Some(Some(h)) = holds.get(i) {
+        h.store(held, Ordering::Release);
+    }
+}
+
+/// A worker shard applies a peer-table message from shard 0: a session
+/// epoch, a removal, a config reload, a vetted controller delta, or a
+/// controller peer handed back. Ownership is shard 0's to decide; this only follows it.
+pub(crate) fn apply_peer_msg(
+    manager: &mut crate::peer_manager::PeerManager,
+    msg: &ShardMsg,
+    now_ms: u64,
+) {
+    match msg {
+        ShardMsg::SessionEpoch(epoch) => manager.install_shard_epoch(epoch, now_ms),
+        ShardMsg::SessionDropped(pk) => manager.drop_shard_session(pk, now_ms),
+        ShardMsg::EpochConfirmed { peer_pk, conn_tag } => {
+            manager.confirm_shard_epoch(peer_pk, *conn_tag, now_ms);
+        }
+        ShardMsg::PeerRoamed { peer_pk, addr } => manager.follow_roam(peer_pk, *addr),
+        ShardMsg::PeerRemoval(pk) | ShardMsg::RemovePeer(pk) => {
+            let _ = manager.remove_peer(pk);
+        }
+        ShardMsg::ConfigReload(reload) | ShardMsg::ReloadConfig(reload) => {
+            let report = manager.apply_shard_reload(reload);
+            eprintln!(
+                "yipd: shard {}: {}",
+                manager.shard_id(),
+                report.follower_summary()
+            );
+        }
+        ShardMsg::CtrlRoutesV4 { peer_pk, routes } => {
+            manager.set_shard_ctrl_routes_v4(*peer_pk, routes.clone());
+        }
+        ShardMsg::CtrlYieldV4(owners) => manager.set_shard_ctrl_yield(owners),
+        ShardMsg::NetmapDelta(delta) => manager.apply_shard_delta(delta),
+        ShardMsg::CtrlPeerReleased {
+            peer_pk,
+            endpoint,
+            alias,
+            pq_public_key,
+        } => {
+            manager.apply_ctrl_peer_released(peer_pk, *endpoint, alias, pq_public_key);
+        }
+        ShardMsg::RelayVia { peer_pk, addr } => manager.set_relay_via(*peer_pk, *addr),
+        ShardMsg::RelayAddrs(addrs) => manager.set_rdv_server_addrs(addrs.clone()),
+        ShardMsg::CertRoutesV4 {
+            peer_pk,
+            routes,
+            withheld,
+        } => manager.set_shard_cert_routes(*peer_pk, routes.clone(), *withheld),
+        // Traffic, handled by the worker loop where it can send.
+        ShardMsg::Packet(_)
+        | ShardMsg::PeerDatagram(..)
+        | ShardMsg::HandshakeForward(..)
+        | ShardMsg::SharedControl(_)
+        | ShardMsg::ForceRekey { .. } => {}
     }
 }
 
@@ -571,7 +1714,7 @@ fn handle_dispatch_out(
     tun_fd: RawFd,
     vnet_hdr: bool,
     coalescer: &mut yip_io::tun_offload::Coalescer,
-    udp_fd: RawFd,
+    (udp_fd, xdp): (RawFd, &mut Option<XdpPath>),
     gso: &mut yip_io::poll::GsoScratch,
     udp_scratch: &mut Vec<yip_io::poll::EgressDatagram>,
 ) {
@@ -584,7 +1727,7 @@ fn handle_dispatch_out(
             if !dgs.is_empty() {
                 udp_scratch.clear();
                 udp_scratch.extend_from_slice(dgs);
-                let _ = yip_io::poll::flush_tx(udp_fd, udp_scratch, gso);
+                let _ = send_udp(xdp, udp_fd, udp_scratch, gso);
             }
         }
         yip_io::poll::DispatchOut::Both(inner, dgs) => {
@@ -592,7 +1735,7 @@ fn handle_dispatch_out(
             if !dgs.is_empty() {
                 udp_scratch.clear();
                 udp_scratch.extend_from_slice(dgs);
-                let _ = yip_io::poll::flush_tx(udp_fd, udp_scratch, gso);
+                let _ = send_udp(xdp, udp_fd, udp_scratch, gso);
             }
         }
         yip_io::poll::DispatchOut::TunBatch(batch) => {
@@ -607,7 +1750,7 @@ fn handle_dispatch_out(
             if !dgs.is_empty() {
                 udp_scratch.clear();
                 udp_scratch.extend_from_slice(dgs);
-                let _ = yip_io::poll::flush_tx(udp_fd, udp_scratch, gso);
+                let _ = send_udp(xdp, udp_fd, udp_scratch, gso);
             }
         }
     }
@@ -704,26 +1847,7 @@ fn create_peer_manager(
 ) -> io::Result<crate::peer_manager::PeerManager> {
     let rendezvous = crate::tunnel::primary_relay(config, relay_addrs);
 
-    let membership = match (
-        &config.cert,
-        &config.roots,
-        config.member_sign_private,
-        config.network_id,
-    ) {
-        (Some(cert), Some(roots), Some(sign_priv), Some(network_id))
-            if !config.ca_public.is_empty() =>
-        {
-            Some(crate::membership::Membership::new(
-                config.ca_public.clone(),
-                network_id,
-                cert.clone(),
-                sign_priv,
-                roots.clone(),
-                vec![config.listen],
-            ))
-        }
-        _ => None,
-    };
+    let membership = crate::tunnel::build_membership(config)?;
 
     let relay_only = matches!(
         config.rendezvous,
@@ -756,22 +1880,32 @@ fn create_peer_manager(
         if let Some((id, rdv)) = secondary {
             manager.add_relay(id, rdv);
         }
-        manager.set_configured_secondary(config.rendezvous_secondary.clone());
     }
     manager.set_rdv_server_addrs(rdv_server_addrs);
     manager.set_has_membership(has_membership);
     // Shard 0 holds the membership, so it alone renews the certificate.
-    crate::tunnel::configure_manager(&mut manager, config, shard_id == 0);
+    crate::tunnel::configure_manager(&mut manager, config, shard_id == 0)?;
     Ok(manager)
 }
 
-fn should_assign_mesh_ipv4(
-    local_ipv4: Option<(std::net::Ipv4Addr, u8)>,
-    extra_v4_routes: &[(std::net::Ipv4Addr, u8)],
-) -> bool {
-    local_ipv4.is_some() || !extra_v4_routes.is_empty()
+/// Shard `shard_id` of `num_shards`, counting into the registry `metrics`
+/// all of them share. It knows which shard it is before it gets the
+/// registry: only shard 0 writes the node-wide figures there.
+fn create_shard_manager(
+    config: &Config,
+    peers: &[crate::config::PeerConfig],
+    (shard_id, num_shards): (usize, usize),
+    relay_addrs: &crate::tunnel::RelayAddrs,
+    metrics: std::sync::Arc<crate::metrics::MetricsRegistry>,
+) -> io::Result<crate::peer_manager::PeerManager> {
+    let mut manager = create_peer_manager(config, peers, shard_id, relay_addrs)?;
+    manager.set_num_shards(num_shards);
+    manager.set_shard_id(shard_id);
+    manager.set_metrics(metrics);
+    Ok(manager)
 }
 
+#[cfg(test)]
 fn should_forward_to_shard0(
     shard_id: usize,
     manager: &crate::peer_manager::PeerManager,
@@ -824,17 +1958,10 @@ pub fn run_sharded(config: Config, num_shards: usize) -> io::Result<()> {
     }
 
     let local_addr = crate::addr::node_addr(&config.local_public);
-    crate::tunnel::assign_mesh_address_from_config(&config, local_addr);
     let local_ipv4 = config
         .node_ipv4
         .or_else(|| config.cert.as_ref().and_then(|c| c.node_ipv4()));
-    let mut extra_v4_routes = Vec::new();
-    for cidrs in config.peer_allowed_ips.values() {
-        extra_v4_routes.extend(cidrs.iter().copied());
-    }
-    if should_assign_mesh_ipv4(local_ipv4, &extra_v4_routes) {
-        crate::tunnel::assign_mesh_ipv4(&config.device, local_ipv4, &extra_v4_routes);
-    }
+    crate::tunnel::assign_mesh_addresses(&config.device, local_addr, local_ipv4);
 
     let mut sockets =
         crate::port::bind_udp_reuseport(config.listen, config.listen_port_auto, num_shards)?;
@@ -850,6 +1977,11 @@ pub fn run_sharded(config: Config, num_shards: usize) -> io::Result<()> {
     ) {
         eprintln!("yipd: cannot steer packets to shards ({e}); one shard will receive all of a peer's traffic");
     }
+
+    // Worker shards wake shard 0 when they forward it a peer control frame,
+    // so it answers and times echo probes at once, not at its next poll
+    // timeout (#558).
+    let shard0_wake = std::sync::Arc::new(yip_io::epoll::EventWake::new()?);
 
     // Set up N x (N - 1) SPSC ring buffer matrix
     let mut tx_matrix: Vec<Vec<Option<yip_io::spsc::SpscProducer<OutboundPacket, 8192>>>> = (0
@@ -884,95 +2016,46 @@ pub fn run_sharded(config: Config, num_shards: usize) -> io::Result<()> {
         }
     }
 
-    // Resolve underlay network interface for AF_XDP
-    let xsk_ifname_opt = config
-        .xdp_ifname
-        .clone()
-        .or_else(|| std::env::var("YIP_XDP_IFNAME").ok())
-        .or_else(|| {
-            if config.xdp {
-                yip_io::find_default_gateway_interface()
-            } else {
-                None
-            }
+    // AF_XDP (#531): one socket per RX queue of the interface, queue q to
+    // shard q % N, and a redirect program that passes anything it does not
+    // take (another port, a fragment, an oversized frame, a queue without a
+    // socket) to the kernel stack. Every shard keeps reading its kernel UDP
+    // socket too. If any of that fails, `driver=xdp` runs on the kernel socket
+    // and says why (#529).
+    let mut xdp_paths: Vec<Option<XdpPath>> = (0..num_shards).map(|_| None).collect();
+    let mut xdp_summary: Option<XdpSummary> = None;
+    // Dropping them detaches the program and stops the netlink thread. A
+    // SIGTERM or SIGINT leads to that, below, instead of killing the process
+    // with the program still attached.
+    let mut xdp_attached = None;
+    if config.xdp {
+        let v6only = yip_io::af_xdp::socket_is_v6only(&sockets[0]);
+        let listen = config.listen;
+        let opened = setup_xdp(&config, |ifname, mode, flags, cfg| {
+            let dp = open_xdp_data_path(ifname, num_shards, mode, flags, listen, v6only, cfg)?;
+            let opened = XdpOpened::of(&dp);
+            Ok((dp, opened))
         });
-
-    // Allocate single shared UMEM pool partitioned into per-worker slabs for AF_XDP
-    let (umem_pool, mut slabs) = if let Some(ref _ifname) = xsk_ifname_opt {
-        let lazy = std::env::var("YIP_UMEM_LAZY")
-            .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
-            .unwrap_or(false);
-        let mlock = std::env::var("YIP_UMEM_MLOCK")
-            .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
-            .unwrap_or(false);
-        let pool_cfg = UmemPoolConfig {
-            num_chunks: 2048 * num_shards,
-            chunk_size: 4096,
-            pre_fault: !lazy,
-            lock_memory: mlock,
-        };
-        match UmemPool::new_slabs_with_config(pool_cfg, num_shards) {
-            Ok((p, s)) => (Some(p), Some(s)),
-            Err(_) => (None, None),
-        }
-    } else {
-        (None, None)
-    };
-
-    // Pre-bind AF_XDP sockets and attach eBPF redirect filter if interface and UMEM are active
-    let mut xsk_sockets: Vec<XskSocket> = match (&xsk_ifname_opt, &umem_pool) {
-        (Some(ifname), Some(pool)) => {
-            let mut socks = Vec::with_capacity(num_shards);
-            for shard_id in 0..num_shards {
-                let sock = XskSocket::bind_with_mode(
-                    ifname,
-                    shard_id as u32,
-                    pool,
-                    config.xdp_mode.as_deref(),
-                )
-                .unwrap_or_else(|_| XskSocket::fallback());
-                socks.push(sock);
+        if let Some((dp, summary)) = opened {
+            for (slot, path) in xdp_paths.iter_mut().zip(dp.paths) {
+                *slot = Some(path);
             }
-
-            let has_active_xsk = socks
-                .iter()
-                .any(|s| s.mode() != XskBindMode::FallbackRecvmmsg && s.fd() >= 0);
-            if has_active_xsk {
-                let bpf_flags = match config.xdp_mode.as_deref() {
-                    Some("generic") => yip_io::bpf::XDP_FLAGS_SKB_MODE,
-                    Some("native") => yip_io::bpf::XDP_FLAGS_DRV_MODE,
-                    Some("offload") => yip_io::bpf::XDP_FLAGS_HW_MODE,
-                    _ => 0,
-                };
-                if num_shards == 1 {
-                    let _ = socks[0].attach_bpf_filter_with_flags(
-                        ifname,
-                        config.listen.port(),
-                        0,
-                        bpf_flags,
-                    );
-                } else {
-                    let queue_fds: Vec<(u32, RawFd)> = socks
-                        .iter()
-                        .enumerate()
-                        .map(|(qid, s)| (qid as u32, s.fd()))
-                        .collect();
-                    let _ = socks[0].attach_bpf_filter_multi_queue_with_flags(
-                        ifname,
-                        config.listen.port(),
-                        &queue_fds,
-                        bpf_flags,
-                    );
-                }
-            }
-            socks
+            xdp_attached = Some((dp.filter, dp.monitor));
+            xdp_summary = Some(summary);
         }
-        _ => (0..num_shards).map(|_| XskSocket::fallback()).collect(),
-    };
+    }
 
     let mut handles = Vec::with_capacity(num_shards);
+    // One registry for every shard (#514): the data plane of any shard counts
+    // into it, and shard 0's control socket reports the whole node.
+    let shared_metrics = std::sync::Arc::new(crate::metrics::MetricsRegistry::new());
+
+    // Shard 0 sets a worker's while it is too far behind to pass traffic.
+    let holds: Vec<TrafficHold> = (0..num_shards).map(|_| TrafficHold::default()).collect();
 
     for shard_id in 0..num_shards {
+        let shard_metrics = std::sync::Arc::clone(&shared_metrics);
+        let holds = holds.clone();
         let sock = sockets.remove(0);
         let tun_dev = tun_queues.remove(0);
         let tx_channels = std::mem::take(&mut tx_matrix[shard_id]);
@@ -980,14 +2063,9 @@ pub fn run_sharded(config: Config, num_shards: usize) -> io::Result<()> {
         let peers = all_peers.clone();
         let cfg = config.clone();
         let relay_addrs = relay_addrs.clone();
-        let mut xsk_sock = xsk_sockets.remove(0);
-        let mut slab = slabs.as_mut().and_then(|s| {
-            if !s.is_empty() {
-                Some(s.remove(0))
-            } else {
-                None
-            }
-        });
+        let mut xdp_path = xdp_paths[shard_id].take();
+        let xdp_summary = xdp_summary.clone();
+        let shard0_wake = std::sync::Arc::clone(&shard0_wake);
 
         let handle = std::thread::Builder::new()
             .name(format!("yipd-shard-{shard_id}"))
@@ -1001,44 +2079,70 @@ pub fn run_sharded(config: Config, num_shards: usize) -> io::Result<()> {
                     );
                 }
 
-                let mut manager = create_peer_manager(&cfg, &peers, shard_id, &relay_addrs)?;
-                manager.set_num_shards(num_shards);
-                manager.set_shard_id(shard_id);
+                let mut manager = create_shard_manager(
+                    &cfg,
+                    &peers,
+                    (shard_id, num_shards),
+                    &relay_addrs,
+                    shard_metrics,
+                )?;
+                wire_traffic_holds(&mut manager, shard_id, &holds);
                 // `reload` compares the configured port; the rest uses
                 // the bound one (#467).
                 manager.set_listen_addr(configured_listen);
                 manager.set_bound_listen_addr(cfg.listen);
-                if shard_id == 0 {
-                    let control_handle = if let Some(ref path) = cfg.control_socket {
-                        Some(crate::control::ControlHandle::bind_configured(path, &cfg.control_roles)?)
-                    } else {
-                        None
-                    };
+                manager
+                    .start_route_sync(&cfg.device, crate::tunnel::should_install_mesh_prefix(&cfg));
+                if is_shard_zero(shard_id) {
+                    let control_handle = crate::control::ControlHandle::open_configured(&cfg)?;
                     manager.set_control(
                         control_handle,
                         cfg.device.clone(),
                         std::time::Instant::now(),
                     );
+                    crate::tunnel::start_dns_if_enabled(&mut manager, &cfg);
+                    crate::tunnel::start_mdns_if_enabled(&mut manager, &cfg);
                 }
                 let derived_symbol_size = u16::try_from(mtu.saturating_add(48)).unwrap_or(u16::MAX);
                 manager.set_data_symbol_size(derived_symbol_size);
                 let tun_fd = tun_dev.as_raw_fd();
 
-                let mut fill_ring = FillRing::new(UMEM_RING_SIZE);
-                if let Some(ref mut s) = slab {
-                    s.populate_fill_ring(&mut fill_ring, UMEM_RING_SIZE as usize);
-                }
-
-                let sock_fd =
-                    if xsk_sock.mode() != XskBindMode::FallbackRecvmmsg && xsk_sock.fd() >= 0 {
-                        xsk_sock.fd()
-                    } else {
-                        sock.as_raw_fd()
-                    };
+                let sock_fd = sock.as_raw_fd();
                 let poller = yip_io::epoll::Epoll::new(sock_fd, tun_fd)?;
+                let xdp_counters = xdp_path
+                    .as_ref()
+                    .map(|p| std::sync::Arc::clone(p.counters()));
+                let xsk_fds = xdp_path.as_ref().map(XdpPath::fds).unwrap_or_default();
+                for &fd in &xsk_fds {
+                    poller.add(fd, fd as u64)?;
+                }
+                if is_shard_zero(shard_id) {
+                    poller.add(shard0_wake.fd(), shard0_wake.fd() as u64)?;
+                }
+                // Whether the AF_XDP sockets are in the epoll set. While the
+                // loop spins (wait(0)) it reads the RX rings directly, so
+                // they are taken out: a socket nobody sleeps on costs the
+                // kernel no wakeup per received frame (generic XDP wakes the
+                // socket for every frame). They go back in before the loop
+                // sleeps; adding a socket that is already readable reports it
+                // at once, so nothing that arrived meanwhile is missed.
+                let mut xsk_armed = true;
+                let mut rearm_warned = false;
+                let xdp_ifname = xdp_summary
+                    .as_ref()
+                    .map(|s| s.ifname.clone())
+                    .unwrap_or_default();
+                let xdp_debug = std::env::var_os("YIP_XDP_DEBUG").is_some();
+                let mut xdp_last_stats = std::time::Instant::now();
+                let mut xdp_last_debug = std::time::Instant::now();
+                if let (0, Some(summary), Some(c)) = (shard_id, &xdp_summary, &xdp_counters) {
+                    publish_xdp_state(&mut manager.xdp_state, summary, c);
+                }
                 let vnet_len = tun_dev.vnet_hdr_len().unwrap_or(0);
-                let is_tap = cfg.device_kind == crate::mode::TunnelMode::L2Tap;
-                let egress_pool: Vec<std::net::UdpSocket> = if std::env::var_os("YIP_EGRESS_POOL").is_some() {
+                let is_tap = is_tap_device(cfg.device_kind);
+                let egress_pool: Vec<std::net::UdpSocket> = if std::env::var_os("YIP_EGRESS_POOL")
+                    .is_some()
+                {
                     let egress_bind = if cfg.listen.is_ipv6() {
                         std::net::SocketAddr::from(([0u8; 16], 0))
                     } else {
@@ -1054,9 +2158,10 @@ pub fn run_sharded(config: Config, num_shards: usize) -> io::Result<()> {
                 };
                 let mut coalescer = yip_io::tun_offload::Coalescer::new(tun_dev.has_uso());
                 let mut coalesced_timer = CoalescedTimer::new();
-                let (min_spin_us, max_spin_us) = if let Some(fixed) = std::env::var("YIP_BUSY_POLL_US")
-                    .ok()
-                    .and_then(|s| s.parse::<u64>().ok())
+                let (min_spin_us, max_spin_us) = if let Some(fixed) =
+                    std::env::var("YIP_BUSY_POLL_US")
+                        .ok()
+                        .and_then(|s| s.parse::<u64>().ok())
                 {
                     (fixed, fixed)
                 } else {
@@ -1076,7 +2181,8 @@ pub fn run_sharded(config: Config, num_shards: usize) -> io::Result<()> {
                 let mut rx_buffers =
                     Box::new([[0u8; yip_io::MAX_WIRE_DATAGRAM]; yip_io::batch::BATCH_SIZE_64]);
                 let mut rx_datagrams = Box::new(
-                    [const { yip_io::batch::ReceivedDatagram::empty() }; yip_io::batch::BATCH_SIZE_64],
+                    [const { yip_io::batch::ReceivedDatagram::empty() };
+                        yip_io::batch::BATCH_SIZE_64],
                 );
                 let tun_buf_len = if vnet_len > 0 {
                     vnet_len + 65536
@@ -1088,6 +2194,7 @@ pub fn run_sharded(config: Config, num_shards: usize) -> io::Result<()> {
                 let mut split_offs = Vec::new();
                 let start = std::time::Instant::now();
                 let mut cached_now_ms: u64 = 0;
+                let mut clock = yip_io::poll::BurstClock::new(start, 0);
                 let mut spsc_batch = Vec::with_capacity(128);
                 let mut tun_batch = Vec::new();
                 let mut drained_jitter = Vec::with_capacity(32);
@@ -1097,13 +2204,35 @@ pub fn run_sharded(config: Config, num_shards: usize) -> io::Result<()> {
                 let mut ack_compressor = yip_io::ack_coalesce::AckCompressor::new();
 
                 loop {
-                    if SHUTDOWN.load(Ordering::Relaxed) {
+                    if stopping() {
                         break;
                     }
 
-                    let is_busy_polling =
-                        auto_poller.should_busy_poll(std::time::Instant::now());
-                    let ready = if is_busy_polling {
+                    let is_busy_polling = auto_poller.should_busy_poll(std::time::Instant::now());
+                    // Frames left on an AF_XDP TX ring (copy mode sends 32 per
+                    // kick) need another kick: do not sleep on them.
+                    let xsk_tx_backlog = xdp_path.as_mut().is_some_and(XdpPath::tx_pending);
+                    let spin = reactor_spins(is_busy_polling, xsk_tx_backlog);
+                    if let Some(arm) = xsk_arm_change(spin, xsk_armed, &xsk_fds) {
+                        // A failed re-arm is retried by the next change and
+                        // must not stop the shard: say so once.
+                        if let Some(e) = rearm_xsk(arm, &xsk_fds, |a, fd| {
+                            if a {
+                                poller.rearm(fd, fd as u64)
+                            } else {
+                                poller.disarm(fd)
+                            }
+                        }) {
+                            if first_time(&mut rearm_warned) {
+                                eprintln!(
+                                    "yipd: warning: driver=xdp: shard {shard_id}: epoll \
+                                     re-arm of the AF_XDP sockets failed: {e}; continuing"
+                                );
+                            }
+                        }
+                        xsk_armed = arm;
+                    }
+                    let ready = if spin {
                         std::hint::spin_loop();
                         poller.wait(0)?
                     } else {
@@ -1114,144 +2243,105 @@ pub fn run_sharded(config: Config, num_shards: usize) -> io::Result<()> {
                         poller.wait(timeout_ms)?
                     };
 
-                    if SHUTDOWN.load(Ordering::Relaxed) {
+                    if stopping() {
                         break;
                     }
 
+                    // Consume a worker's wake before the inboxes are read
+                    // below (step 3), so nothing it forwarded is missed.
+                    take_shard0_wake(shard_id, ready.other, &shard0_wake);
+
                     // Refresh cached_now_ms upon reactor wakeup
-                    let wakeup_now = std::time::Instant::now();
-                    cached_now_ms = u64::try_from(wakeup_now.duration_since(start).as_millis())
-                        .unwrap_or(u64::MAX);
+                    cached_now_ms = clock.read(std::time::Instant::now());
+
+                    // AF_XDP: return completed TX chunks, kick a TX ring the
+                    // kernel has not emptied.
+                    if let Some(p) = xdp_path.as_mut() {
+                        p.service();
+                    }
 
                     // Drain scheduled micro-jitter datagrams due on wakeup and transmit to socket
                     drained_jitter.clear();
                     manager.drain_scheduled_egress(cached_now_ms, &mut drained_jitter);
-                    if !drained_jitter.is_empty() {
-                        let _ = yip_io::poll::flush_tx(sock_fd, &mut drained_jitter, &mut gso);
-                    }
+                    let _ = send_udp_if_any(&mut xdp_path, sock_fd, &mut drained_jitter, &mut gso);
 
-                    let xsk_rx_ready = xsk_sock.mode() != XskBindMode::FallbackRecvmmsg
-                        && !xsk_sock.rx_ring().is_empty();
+                    let xsk_rx_ready = xsk_rx_pending(ready.other, || {
+                        xdp_path.as_mut().is_some_and(XdpPath::rx_ready)
+                    });
                     let ready_none = !ready.udp && !ready.tun && !xsk_rx_ready;
                     let mut packets_this_iter: u64 = 0;
 
-                    // 1. Drain local UDP socket / AF_XDP RX ring via on_udp
-                    if ready.udp || xsk_rx_ready {
-                        if xsk_sock.mode() == XskBindMode::FallbackRecvmmsg {
-                            for _ in 0..MAX_UDP_BATCHES {
-                                match batch_sock.recvmmsg_batch(&mut rx_buffers, &mut rx_datagrams) {
-                                    Ok(0) => break,
-                                    Ok(count) => {
-                                        packets_this_iter =
-                                            packets_this_iter.wrapping_add(count as u64);
-                                        for i in 0..count {
-                                            let dg = &rx_datagrams[i];
-                                            let payload = &rx_buffers[i][..dg.len];
-
-                                            if should_forward_to_shard0(
-                                                shard_id, &manager, dg.src, payload,
-                                            ) {
-                                                if let Some(Some(ref tx)) = tx_channels.first() {
-                                                    push_spsc(
-                                                        tx,
-                                                        ShardMsg::PeerDatagram(
-                                                            payload.to_vec(),
-                                                            dg.src,
-                                                        ),
-                                                    );
-                                                }
-                                                continue;
-                                            }
-
-
-                                            let out =
-                                                manager.on_udp(dg.src, payload, cached_now_ms);
-                                            handle_dispatch_out(
-                                                out,
-                                                tun_fd,
-                                                vnet_len > 0,
-                                                &mut coalescer,
-                                                sock_fd,
-                                                &mut gso,
-                                                &mut udp_scratch,
-                                            );
-                                            if shard_id == 0 {
-                                                for epoch in manager.drain_new_epochs() {
-                                                    for k in 1..num_shards {
-                                                        if let Some(Some(ref tx)) = tx_channels.get(k) {
-                                                            push_spsc(tx, ShardMsg::SessionEpoch(epoch.clone()));
-                                                        }
-                                                    }
-                                                }
-                                            }
-                                        }
-                                    }
-                                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
-                                    Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
-                                    Err(e) => return Err(e),
+                    // 1. Drain the AF_XDP RX rings and the kernel UDP socket
+                    // (which still gets whatever the redirect passes) via on_udp
+                    let received = drain_udp_rx(
+                        xsk_rx_ready,
+                        ready.udp,
+                        MAX_UDP_BATCHES,
+                        |step| match step {
+                            RxStep::Xsk => Ok(xdp_path.as_mut().map_or(0, |p| {
+                                p.recv_into(&mut rx_buffers[..], &mut rx_datagrams[..])
+                            })),
+                            RxStep::Kernel => {
+                                let r =
+                                    batch_sock.recvmmsg_batch(&mut rx_buffers, &mut rx_datagrams);
+                                if let (Ok(n), Some(c)) = (&r, &xdp_counters) {
+                                    c.rx_kernel.fetch_add(*n as u64, Ordering::Relaxed);
                                 }
+                                r
                             }
-                            if vnet_len > 0 {
-                                if let Some(frame) = coalescer.flush() {
-                                    let _ = yip_io::epoll::write_fd(tun_fd, frame);
-                                }
-                            }
-                        } else if let Some(ref mut s) = slab {
-                            let mut descs = [XskDesc::default(); 32];
-                            for _ in 0..MAX_UDP_BATCHES {
-                                let count = xsk_sock.rx_ring_mut().consume_batch(&mut descs);
-                                if count == 0 {
-                                    break;
-                                }
-                                packets_this_iter =
-                                    packets_this_iter.wrapping_add(count as u64);
-                                for desc in &descs[..count] {
-                                    if (desc.len as usize) <= s.chunk_size() {
-                                        let payload =
-                                            s.chunk_slice(desc.addr, desc.len as usize);
-                                        if should_forward_to_shard0(
-                                            shard_id, &manager, cfg.listen, payload,
-                                        ) {
+                            RxStep::Handle(count) => {
+                                for i in 0..count {
+                                    let dg = &rx_datagrams[i];
+                                    let payload = &rx_buffers[i][..dg.len];
+
+                                    count_packets(
+                                        &mut clock,
+                                        1,
+                                        &mut cached_now_ms,
+                                        std::time::Instant::now,
+                                    );
+                                    let out = match manager.on_udp_for_shard(
+                                        shard_id,
+                                        dg.src,
+                                        payload,
+                                        cached_now_ms,
+                                    ) {
+                                        crate::peer_manager::ShardUdpOutcome::ForwardToShard0 => {
                                             if let Some(Some(ref tx)) = tx_channels.first() {
-                                                push_spsc(
+                                                let _ = forward_to_shard0(
                                                     tx,
                                                     ShardMsg::PeerDatagram(
                                                         payload.to_vec(),
-                                                        cfg.listen,
+                                                        dg.src,
                                                     ),
+                                                    manager.is_rendezvous_src(dg.src),
+                                                    &shard0_wake,
                                                 );
                                             }
-                                        } else {
-                                            let out = manager.on_udp(cfg.listen, payload, cached_now_ms);
-                                            handle_dispatch_out(
-                                                out,
-                                                tun_fd,
-                                                vnet_len > 0,
-                                                &mut coalescer,
-                                                sock_fd,
-                                                &mut gso,
-                                                &mut udp_scratch,
-                                            );
-                                            if shard_id == 0 {
-                                                for epoch in manager.drain_new_epochs() {
-                                                    for k in 1..num_shards {
-                                                        if let Some(Some(ref tx)) = tx_channels.get(k) {
-                                                            push_spsc(tx, ShardMsg::SessionEpoch(epoch.clone()));
-                                                        }
-                                                    }
-                                                }
-                                            }
+                                            continue;
                                         }
-                                    }
-                                    if !fill_ring.produce(desc.addr) {
-                                        s.free_chunk(desc.addr);
-                                    }
+                                        crate::peer_manager::ShardUdpOutcome::Local(out) => out,
+                                    };
+                                    handle_dispatch_out(
+                                        out,
+                                        tun_fd,
+                                        has_vnet_hdr(vnet_len),
+                                        &mut coalescer,
+                                        (sock_fd, &mut xdp_path),
+                                        &mut gso,
+                                        &mut udp_scratch,
+                                    );
+                                    share_with_shards(&mut manager, &tx_channels);
                                 }
+                                Ok(0)
                             }
-                            if vnet_len > 0 {
-                                if let Some(frame) = coalescer.flush() {
-                                    let _ = yip_io::epoll::write_fd(tun_fd, frame);
-                                }
+                        },
+                    )?;
+                    if let Some(n) = received {
+                        packets_this_iter = n;
+                        if has_vnet_hdr(vnet_len) {
+                            if let Some(frame) = coalescer.flush() {
+                                let _ = yip_io::epoll::write_fd(tun_fd, frame);
                             }
                         }
                     }
@@ -1262,15 +2352,18 @@ pub fn run_sharded(config: Config, num_shards: usize) -> io::Result<()> {
                     if ready.tun {
                         let dispatch_pkt =
                             |pkt: &[u8],
+                             now_ms: u64,
                              mgr: &mut crate::peer_manager::PeerManager,
                              tx_chans: &[Option<
                                 yip_io::spsc::SpscProducer<OutboundPacket, 8192>,
                             >],
                              egress_buf: &mut Vec<yip_io::poll::EgressDatagram>,
-                             gso_scratch: &mut yip_io::poll::GsoScratch| {
-                                if !mgr.is_tun_target_established(pkt) {
-                                    if shard_id == 0 {
-                                        let egress = mgr.on_tun(pkt, cached_now_ms);
+                             gso_scratch: &mut yip_io::poll::GsoScratch,
+                             xdp: &mut Option<XdpPath>| {
+                                match tun_packet_step(mgr.is_tun_target_established(pkt), shard_id)
+                                {
+                                    TunPacketStep::StartSession => {
+                                        let egress = mgr.on_tun(pkt, now_ms);
                                         egress_buf.clear();
                                         egress_buf.extend_from_slice(egress);
                                         let send_fd = if let Some(first_dg) = egress_buf.first() {
@@ -1285,22 +2378,21 @@ pub fn run_sharded(config: Config, num_shards: usize) -> io::Result<()> {
                                         } else {
                                             sock_fd
                                         };
-                                        let _ = yip_io::poll::flush_tx(send_fd, egress_buf, gso_scratch);
+                                        let _ = send_udp(xdp, send_fd, egress_buf, gso_scratch);
                                         mgr.recycle(&mut gso_scratch.recycle);
-                                        for epoch in mgr.drain_new_epochs() {
-                                            for k in 1..num_shards {
-                                                if let Some(Some(ref tx)) = tx_chans.get(k) {
-                                                    push_spsc(tx, ShardMsg::SessionEpoch(epoch.clone()));
-                                                }
-                                            }
-                                        }
-                                    } else if let Some(Some(ref tx)) = tx_chans.first() {
-                                        push_spsc(tx, ShardMsg::Packet(pkt.to_vec()));
+                                        share_with_shards(mgr, tx_chans);
+                                        return;
                                     }
-                                    return;
+                                    TunPacketStep::PassToShardZero => {
+                                        if let Some(Some(ref tx)) = tx_chans.first() {
+                                            push_spsc(tx, ShardMsg::Packet(pkt.to_vec()));
+                                        }
+                                        return;
+                                    }
+                                    TunPacketStep::Send => {}
                                 }
 
-                                mgr.on_tun_into(pkt, cached_now_ms, egress_buf);
+                                mgr.on_tun_into(pkt, now_ms, egress_buf);
                                 if egress_buf.len() >= yip_io::batch::BATCH_SIZE {
                                     let send_fd = if let Some(first_dg) = egress_buf.first() {
                                         select_egress_socket(
@@ -1314,7 +2406,7 @@ pub fn run_sharded(config: Config, num_shards: usize) -> io::Result<()> {
                                     } else {
                                         sock_fd
                                     };
-                                    let _ = yip_io::poll::flush_tx(send_fd, egress_buf, gso_scratch);
+                                    let _ = send_udp(xdp, send_fd, egress_buf, gso_scratch);
                                     mgr.recycle(&mut gso_scratch.recycle);
                                 }
                             };
@@ -1334,26 +2426,43 @@ pub fn run_sharded(config: Config, num_shards: usize) -> io::Result<()> {
                                             for &(s, l) in &split_offs {
                                                 packets_this_iter =
                                                     packets_this_iter.wrapping_add(1);
+                                                count_packets(
+                                                    &mut clock,
+                                                    1,
+                                                    &mut cached_now_ms,
+                                                    std::time::Instant::now,
+                                                );
+                                                let now_ms = cached_now_ms;
                                                 ack_compressor.push(&split_out[s..s + l], |p| {
                                                     dispatch_pkt(
                                                         p,
+                                                        now_ms,
                                                         &mut manager,
                                                         &tx_channels,
                                                         &mut egress_batch,
                                                         &mut gso,
+                                                        &mut xdp_path,
                                                     );
                                                 });
                                             }
                                         } else {
-                                            packets_this_iter =
-                                                packets_this_iter.wrapping_add(1);
+                                            packets_this_iter = packets_this_iter.wrapping_add(1);
+                                            count_packets(
+                                                &mut clock,
+                                                1,
+                                                &mut cached_now_ms,
+                                                std::time::Instant::now,
+                                            );
+                                            let now_ms = cached_now_ms;
                                             ack_compressor.push(&tun_buf[vnet_len..n], |p| {
                                                 dispatch_pkt(
                                                     p,
+                                                    now_ms,
                                                     &mut manager,
                                                     &tx_channels,
                                                     &mut egress_batch,
                                                     &mut gso,
+                                                    &mut xdp_path,
                                                 );
                                             });
                                         }
@@ -1368,13 +2477,16 @@ pub fn run_sharded(config: Config, num_shards: usize) -> io::Result<()> {
                             }
                         }
 
+                        let now_ms = cached_now_ms;
                         ack_compressor.flush(|p| {
                             dispatch_pkt(
                                 p,
+                                now_ms,
                                 &mut manager,
                                 &tx_channels,
                                 &mut egress_batch,
                                 &mut gso,
+                                &mut xdp_path,
                             );
                         });
                         manager.finish_tun(cached_now_ms, &mut egress_batch);
@@ -1391,7 +2503,7 @@ pub fn run_sharded(config: Config, num_shards: usize) -> io::Result<()> {
                             } else {
                                 sock_fd
                             };
-                            let _ = yip_io::poll::flush_tx(send_fd, &mut egress_batch, &mut gso);
+                            let _ = send_udp(&mut xdp_path, send_fd, &mut egress_batch, &mut gso);
                             manager.recycle(&mut gso.recycle);
                         }
                     }
@@ -1407,76 +2519,94 @@ pub fn run_sharded(config: Config, num_shards: usize) -> io::Result<()> {
                             }
                             drained_total = drained_total.saturating_add(count);
                             packets_this_iter = packets_this_iter.wrapping_add(count as u64);
+                            count_packets(
+                                &mut clock,
+                                u32::try_from(count).unwrap_or(u32::MAX),
+                                &mut cached_now_ms,
+                                std::time::Instant::now,
+                            );
                             for msg in &spsc_batch {
                                 match msg {
                                     ShardMsg::Packet(pkt) => {
-                                        if !manager.is_tun_target_established(pkt) {
-                                            if shard_id == 0 {
+                                        match tun_packet_step(
+                                            manager.is_tun_target_established(pkt),
+                                            shard_id,
+                                        ) {
+                                            TunPacketStep::StartSession => {
                                                 let egress = manager.on_tun(pkt, cached_now_ms);
                                                 egress_batch.clear();
                                                 egress_batch.extend_from_slice(egress);
-                                                let send_fd = if let Some(first_dg) = egress_batch.first() {
-                                                    select_egress_socket(
-                                                        &sock,
-                                                        &egress_pool,
-                                                        pkt,
-                                                        is_tap,
-                                                        first_dg,
-                                                    )
-                                                    .as_raw_fd()
-                                                } else {
-                                                    sock_fd
-                                                };
-                                                let _ = yip_io::poll::flush_tx(send_fd, &mut egress_batch, &mut gso);
+                                                let send_fd =
+                                                    if let Some(first_dg) = egress_batch.first() {
+                                                        select_egress_socket(
+                                                            &sock,
+                                                            &egress_pool,
+                                                            pkt,
+                                                            is_tap,
+                                                            first_dg,
+                                                        )
+                                                        .as_raw_fd()
+                                                    } else {
+                                                        sock_fd
+                                                    };
+                                                let _ = send_udp(
+                                                    &mut xdp_path,
+                                                    send_fd,
+                                                    &mut egress_batch,
+                                                    &mut gso,
+                                                );
                                                 manager.recycle(&mut gso.recycle);
-                                                for epoch in manager.drain_new_epochs() {
-                                                    for k in 1..num_shards {
-                                                        if let Some(Some(ref tx)) = tx_channels.get(k) {
-                                                            push_spsc(tx, ShardMsg::SessionEpoch(epoch.clone()));
-                                                        }
-                                                    }
+                                                share_with_shards(&mut manager, &tx_channels);
+                                            }
+                                            // Only shard 0 starts sessions, and only it is sent such packets.
+                                            TunPacketStep::PassToShardZero => {}
+                                            TunPacketStep::Send => {
+                                                manager.on_tun_into(
+                                                    pkt,
+                                                    cached_now_ms,
+                                                    &mut egress_batch,
+                                                );
+                                                if egress_batch_full(egress_batch.len()) {
+                                                    let send_fd = if let Some(first_dg) =
+                                                        egress_batch.first()
+                                                    {
+                                                        select_egress_socket(
+                                                            &sock,
+                                                            &egress_pool,
+                                                            pkt,
+                                                            is_tap,
+                                                            first_dg,
+                                                        )
+                                                        .as_raw_fd()
+                                                    } else {
+                                                        sock_fd
+                                                    };
+                                                    let _ = send_udp(
+                                                        &mut xdp_path,
+                                                        send_fd,
+                                                        &mut egress_batch,
+                                                        &mut gso,
+                                                    );
+                                                    manager.recycle(&mut gso.recycle);
                                                 }
                                             }
-                                        } else {
-                                            manager.on_tun_into(pkt, cached_now_ms, &mut egress_batch);
-                                            if egress_batch.len() >= yip_io::batch::BATCH_SIZE {
-                                                let send_fd = if let Some(first_dg) = egress_batch.first() {
-                                                    select_egress_socket(
-                                                        &sock,
-                                                        &egress_pool,
-                                                        pkt,
-                                                        is_tap,
-                                                        first_dg,
-                                                    )
-                                                    .as_raw_fd()
-                                                } else {
-                                                    sock_fd
-                                                };
-                                                let _ = yip_io::poll::flush_tx(send_fd, &mut egress_batch, &mut gso);
-                                                manager.recycle(&mut gso.recycle);
-                                            }
                                         }
-                                        if shard_id == 0 {
-                                            for epoch in manager.drain_new_epochs() {
-                                                for k in 1..num_shards {
-                                                    if let Some(Some(ref tx)) = tx_channels.get(k) {
-                                                        push_spsc(tx, ShardMsg::SessionEpoch(epoch.clone()));
-                                                    }
-                                                }
-                                            }
-                                        }
+                                        share_with_shards(&mut manager, &tx_channels);
                                     }
-                                    ShardMsg::SessionEpoch(epoch) => {
-                                        manager.install_shard_epoch(epoch, cached_now_ms);
+                                    ShardMsg::SessionEpoch(_) => {
+                                        apply_peer_msg(&mut manager, msg, cached_now_ms);
                                     }
-                                    ShardMsg::PeerRoamed { peer_pk, addr } => {
-                                        manager.follow_roam(peer_pk, *addr);
-                                    }
-                                    ShardMsg::EpochConfirmed { peer_pk, conn_tag } => {
-                                        manager.confirm_shard_epoch(peer_pk, *conn_tag, cached_now_ms);
+                                    ShardMsg::PeerRoamed { .. }
+                                    | ShardMsg::EpochConfirmed { .. }
+                                    | ShardMsg::SessionDropped(_) => {
+                                        apply_peer_msg(&mut manager, msg, cached_now_ms);
                                     }
                                     ShardMsg::ForceRekey { peer_pk, conn_tag } => {
-                                        manager.force_shard_rekey(peer_pk, *conn_tag, cached_now_ms);
+                                        manager.force_shard_rekey(
+                                            peer_pk,
+                                            *conn_tag,
+                                            cached_now_ms,
+                                        );
                                     }
                                     ShardMsg::PeerDatagram(bytes, src)
                                     | ShardMsg::HandshakeForward(bytes, src) => {
@@ -1486,19 +2616,11 @@ pub fn run_sharded(config: Config, num_shards: usize) -> io::Result<()> {
                                             tun_fd,
                                             vnet_len > 0,
                                             &mut coalescer,
-                                            sock_fd,
+                                            (sock_fd, &mut xdp_path),
                                             &mut gso,
                                             &mut udp_scratch,
                                         );
-                                        if shard_id == 0 {
-                                            for epoch in manager.drain_new_epochs() {
-                                                for k in 1..num_shards {
-                                                    if let Some(Some(ref tx)) = tx_channels.get(k) {
-                                                        push_spsc(tx, ShardMsg::SessionEpoch(epoch.clone()));
-                                                    }
-                                                }
-                                            }
-                                        }
+                                        share_with_shards(&mut manager, &tx_channels);
                                     }
                                     ShardMsg::SharedControl(msg) => {
                                         let out = manager.on_shared_control(msg, cached_now_ms);
@@ -1507,39 +2629,26 @@ pub fn run_sharded(config: Config, num_shards: usize) -> io::Result<()> {
                                             tun_fd,
                                             vnet_len > 0,
                                             &mut coalescer,
-                                            sock_fd,
+                                            (sock_fd, &mut xdp_path),
                                             &mut gso,
                                             &mut udp_scratch,
                                         );
-                                        if shard_id == 0 {
-                                            for epoch in manager.drain_new_epochs() {
-                                                for k in 1..num_shards {
-                                                    if let Some(Some(ref tx)) = tx_channels.get(k) {
-                                                        push_spsc(tx, ShardMsg::SessionEpoch(epoch.clone()));
-                                                    }
-                                                }
-                                            }
-                                        }
+                                        share_with_shards(&mut manager, &tx_channels);
                                     }
-                                    ShardMsg::PeerRemoval(pk) | ShardMsg::RemovePeer(pk) => {
-                                        let _ = manager.remove_peer(pk);
+                                    ShardMsg::PeerRemoval(_)
+                                    | ShardMsg::RemovePeer(_)
+                                    | ShardMsg::ConfigReload(_)
+                                    | ShardMsg::ReloadConfig(_)
+                                    | ShardMsg::CtrlRoutesV4 { .. }
+                                    | ShardMsg::CtrlYieldV4(_)
+                                    | ShardMsg::NetmapDelta(_)
+                                    | ShardMsg::CtrlPeerReleased { .. } => {
+                                        apply_peer_msg(&mut manager, msg, cached_now_ms);
                                     }
-                                    ShardMsg::SessionDropped(pk) => {
-                                        manager.drop_shard_session(pk, cached_now_ms);
-                                    }
-                                    ShardMsg::ConfigReload(path) | ShardMsg::ReloadConfig(path) => {
-                                        if let Err(e) = manager.reload_config(path.as_deref()) {
-                                            eprintln!("worker shard reload_config error: {}", e);
-                                        }
-                                    }
-                                    ShardMsg::NetmapDelta(delta) => {
-                                        manager.apply_vetted_netmap_delta(delta);
-                                    }
-                                    ShardMsg::RelayVia { peer_pk, addr } => {
-                                        manager.set_relay_via(*peer_pk, *addr);
-                                    }
-                                    ShardMsg::RelayAddrs(addrs) => {
-                                        manager.set_rdv_server_addrs(addrs.clone());
+                                    ShardMsg::RelayVia { .. }
+                                    | ShardMsg::RelayAddrs(_)
+                                    | ShardMsg::CertRoutesV4 { .. } => {
+                                        apply_peer_msg(&mut manager, msg, cached_now_ms);
                                     }
                                 }
                             }
@@ -1558,7 +2667,7 @@ pub fn run_sharded(config: Config, num_shards: usize) -> io::Result<()> {
                             } else {
                                 sock_fd
                             };
-                            let _ = yip_io::poll::flush_tx(send_fd, &mut egress_batch, &mut gso);
+                            let _ = send_udp(&mut xdp_path, send_fd, &mut egress_batch, &mut gso);
                             manager.recycle(&mut gso.recycle);
                         }
                         if vnet_len > 0 {
@@ -1584,15 +2693,44 @@ pub fn run_sharded(config: Config, num_shards: usize) -> io::Result<()> {
                         || coalesced_timer.should_check_time(packets_this_iter)
                     {
                         let now = std::time::Instant::now();
-                        cached_now_ms =
-                            u64::try_from(now.duration_since(start).as_millis()).unwrap_or(u64::MAX);
+                        cached_now_ms = u64::try_from(now.duration_since(start).as_millis())
+                            .unwrap_or(u64::MAX);
 
                         if coalesced_timer.should_tick(now, packets_this_iter) {
+                            if let Some(p) = xdp_path.as_mut() {
+                                for ev in p.drain_events() {
+                                    eprintln!("{}", next_hop_note(&xdp_ifname, &ev));
+                                }
+                                for note in p.drain_tx_notes() {
+                                    eprintln!("{}", tx_ring_note(&xdp_ifname, &note));
+                                }
+                                if xdp_stats_due(now.duration_since(xdp_last_stats)) {
+                                    xdp_last_stats = now;
+                                    p.publish_kernel_stats();
+                                    if let (0, Some(summary), Some(c)) =
+                                        (shard_id, &xdp_summary, &xdp_counters)
+                                    {
+                                        publish_xdp_state(&mut manager.xdp_state, summary, c);
+                                        if xdp_debug_due(
+                                            xdp_debug,
+                                            now.duration_since(xdp_last_debug),
+                                        ) {
+                                            xdp_last_debug = now;
+                                            eprintln!("{}", xdp_counters_note(c));
+                                        }
+                                    }
+                                }
+                            }
                             if let Some(egress) = manager.tick(cached_now_ms) {
                                 if !egress.is_empty() {
                                     egress_batch.clear();
                                     egress_batch.extend_from_slice(egress);
-                                    let _ = yip_io::poll::flush_tx(sock_fd, &mut egress_batch, &mut gso);
+                                    let _ = send_udp(
+                                        &mut xdp_path,
+                                        sock_fd,
+                                        &mut egress_batch,
+                                        &mut gso,
+                                    );
                                     manager.recycle(&mut gso.recycle);
                                 }
                             }
@@ -1605,30 +2743,7 @@ pub fn run_sharded(config: Config, num_shards: usize) -> io::Result<()> {
                                     let _ = yip_io::epoll::write_fd(tun_fd, frame);
                                 }
                             }
-                            if shard_id == 0 {
-                                for epoch in manager.drain_new_epochs() {
-                                    for k in 1..num_shards {
-                                        if let Some(Some(ref tx)) = tx_channels.get(k) {
-                                            push_spsc(tx, ShardMsg::SessionEpoch(epoch.clone()));
-                                        }
-                                    }
-                                }
-                                for pk in manager.drain_peer_removals() {
-                                    for k in 1..num_shards {
-                                        if let Some(Some(ref tx)) = tx_channels.get(k) {
-                                            push_spsc(tx, ShardMsg::PeerRemoval(pk));
-                                        }
-                                    }
-                                }
-                                for path in manager.drain_config_reloads() {
-                                    for k in 1..num_shards {
-                                        if let Some(Some(ref tx)) = tx_channels.get(k) {
-                                            push_spsc(tx, ShardMsg::ConfigReload(path.clone()));
-                                        }
-                                    }
-                                }
-                                share_with_shards(&mut manager, &tx_channels);
-                            }
+                            share_with_shards(&mut manager, &tx_channels);
                         }
                     }
 
@@ -1640,6 +2755,12 @@ pub fn run_sharded(config: Config, num_shards: usize) -> io::Result<()> {
         handles.push(handle);
     }
 
+    // Detach first, and not after the shards: shard 0 puts the host's DNS
+    // back as it stops, which can take longer than the process has.
+    if xdp_attached.is_some() {
+        wait_for_shards(&handles, yip_io::signal::stop_requested);
+        drop(xdp_attached);
+    }
     for handle in handles {
         match handle.join() {
             Ok(res) => res?,
@@ -1656,6 +2777,326 @@ mod tests {
     use std::net::SocketAddr;
     use std::str::FromStr;
 
+    /// The peer a session message is about, and whether it is an epoch or
+    /// a confirmation: teardowns, removals and other messages are about no
+    /// peer's session here.
+    #[test]
+    fn session_messages_name_their_peer() {
+        let p = [7u8; 32];
+        let confirm = ShardMsg::EpochConfirmed {
+            peer_pk: p,
+            conn_tag: 3,
+        };
+        let roam = ShardMsg::PeerRoamed {
+            peer_pk: p,
+            addr: "198.51.100.3:443".parse().unwrap(),
+        };
+        assert_eq!(session_peer(&confirm), Some(p));
+        assert_eq!(session_peer(&roam), Some(p));
+        assert_eq!(session_peer(&ShardMsg::SessionDropped(p)), None);
+        assert_eq!(session_peer(&ShardMsg::PeerRemoval(p)), None);
+        assert_eq!(epoch_or_confirm(&confirm), Some((p, false)));
+        assert_eq!(epoch_or_confirm(&roam), None);
+        assert_eq!(epoch_or_confirm(&ShardMsg::SessionDropped(p)), None);
+        let epoch = ShardMsg::SessionEpoch(SessionEpochMsg {
+            peer_pk: p,
+            send_key: [1; 32],
+            recv_key: [1; 32],
+            auth_key: [1; 16],
+            hp_key: [1; 16],
+            endpoint: None,
+            confirmed: true,
+            replay: yip_crypto::SharedReplay::for_peer_shards(2),
+            relay: false,
+            cert_routes_v4: Vec::new(),
+            cert_routes_v4_withheld: false,
+        });
+        assert_eq!(session_peer(&epoch), Some(p));
+        assert_eq!(epoch_or_confirm(&epoch), Some((p, true)));
+    }
+
+    /// Whether `wake`'s fd is readable now (a wake is pending).
+    fn woken(wake: &yip_io::epoll::EventWake) -> bool {
+        let ep = yip_io::epoll::Epoll::create().unwrap();
+        ep.add(wake.fd(), 1).unwrap();
+        let mut ready = Vec::new();
+        ep.wait_tokens(0, &mut ready).unwrap();
+        !ready.is_empty()
+    }
+
+    /// A worker's forward wakes shard 0, unless it came from a relay or
+    /// was not queued (#558).
+    #[test]
+    fn a_forward_to_shard0_wakes_it_unless_relayed() {
+        let src: SocketAddr = "192.0.2.1:9".parse().unwrap();
+        let msg = || ShardMsg::PeerDatagram(vec![1, 2, 3], src);
+        let (tx, rx) = yip_io::spsc::spsc_channel::<OutboundPacket, 2>();
+        let wake = yip_io::epoll::EventWake::new().unwrap();
+        assert!(forward_to_shard0(&tx, msg(), true, &wake));
+        assert!(!woken(&wake), "relayed: no wake");
+        assert!(forward_to_shard0(&tx, msg(), false, &wake));
+        assert!(woken(&wake), "direct: wakes shard 0");
+        wake.drain();
+        // The ring (capacity 2) is full now: not queued, no wake.
+        assert!(!forward_to_shard0(&tx, msg(), false, &wake));
+        assert!(!woken(&wake), "not queued: no wake");
+        drop(rx);
+    }
+
+    /// Only shard 0, and only when its wake fd was reported, consumes it.
+    #[test]
+    fn only_shard0_consumes_a_reported_wake() {
+        let wake = yip_io::epoll::EventWake::new().unwrap();
+        wake.wake();
+        take_shard0_wake(1, true, &wake);
+        assert!(woken(&wake), "a worker shard leaves it");
+        take_shard0_wake(0, false, &wake);
+        assert!(woken(&wake), "not reported: left for the next wait");
+        take_shard0_wake(0, true, &wake);
+        assert!(!woken(&wake), "consumed");
+        wake.wake();
+        assert!(woken(&wake), "the next wake writes again");
+    }
+
+    #[test]
+    fn xdp_startup_note_names_what_was_bound_or_why_not() {
+        // #531: a working data path names the interface, queues, bind and
+        // attach modes, and which shard reads which queue.
+        let summary = XdpSummary {
+            ifname: "ens5".to_string(),
+            configured_mode: crate::control::XdpMode::Native,
+            bound_mode: XskBindMode::Copy,
+            zero_copy_queues: vec![],
+            attached_mode: "native",
+            tx_budget: 2048,
+            queues: 2,
+            shard_queues: vec![vec![0], vec![1], vec![]],
+            chunk_size: 4096,
+            chunks_per_queue: 4096,
+            multi_buffer: true,
+            need_wakeup: true,
+            frags_program: true,
+            frags_refused: None,
+            native_refused: None,
+            zero_copy_refused: None,
+        };
+        let up = xdp_startup_note(Some("ens5"), Some("native"), Some(Ok(&summary)));
+        assert_eq!(
+            up,
+            "yipd: driver=xdp (xdp_mode=native): AF_XDP data path on ens5: 2 RX queues, \
+             4096-byte chunks, sockets bound in copy mode (multi-buffer, need-wakeup), XDP \
+             program attached in native mode (frags-aware), 2048 frames per TX kick; queues \
+             by shard: shard 0: 0; shard 1: 1; shard 2: none (kernel socket only)"
+        );
+        // A kernel without multi-buffer or need-wakeup, and a program
+        // loaded without frags: the line says so.
+        let old = XdpSummary {
+            multi_buffer: false,
+            need_wakeup: false,
+            frags_program: false,
+            frags_refused: None,
+            queues: 1,
+            chunk_size: 2048,
+            configured_mode: crate::control::XdpMode::Generic,
+            attached_mode: "generic",
+            ..summary.clone()
+        };
+        let up = xdp_startup_note(Some("ens5"), Some("generic"), Some(Ok(&old)));
+        assert!(
+            up.contains(
+                "1 RX queue, 2048-byte chunks, sockets bound in copy mode (single-buffer), \
+                 XDP program attached in generic mode (single-buffer program),"
+            ),
+            "{up}"
+        );
+        // A refused frags-aware program is named.
+        let no_frags = XdpSummary {
+            frags_program: false,
+            frags_refused: Some("Invalid argument (os error 22)".to_string()),
+            ..summary.clone()
+        };
+        let up = xdp_startup_note(Some("ens5"), Some("native"), Some(Ok(&no_frags)));
+        assert!(
+            up.contains(
+                "(single-buffer program; frags-aware refused: Invalid argument (os error 22))"
+            ),
+            "{up}"
+        );
+        // Auto mode that fell back to generic says why native was refused.
+        let fell_back = XdpSummary {
+            configured_mode: crate::control::XdpMode::Auto,
+            attached_mode: "generic",
+            frags_program: false,
+            native_refused: Some("Numerical result out of range (os error 34)".to_string()),
+            ..summary.clone()
+        };
+        let up = xdp_startup_note(Some("ens5"), None, Some(Ok(&fell_back)));
+        assert!(
+            up.contains(
+                "XDP program attached in generic mode (single-buffer program; native refused: \
+                 Numerical result out of range (os error 34)), 2048 frames"
+            ),
+            "{up}"
+        );
+        // A mixed bind says so and names the zero-copy queues, not the
+        // last queue's mode.
+        let mixed = XdpSummary {
+            zero_copy_queues: vec![1],
+            ..summary.clone()
+        };
+        let up = xdp_startup_note(Some("ens5"), Some("native"), Some(Ok(&mixed)));
+        assert!(
+            up.contains(
+                "sockets bound in mixed mode (zero-copy on queues 1, copy on the rest, \
+                 multi-buffer"
+            ),
+            "{up}"
+        );
+        let all_zc = XdpSummary {
+            bound_mode: XskBindMode::ZeroCopy,
+            zero_copy_queues: vec![0, 1],
+            ..summary.clone()
+        };
+        let up = xdp_startup_note(Some("ens5"), Some("native"), Some(Ok(&all_zc)));
+        assert!(
+            up.contains("sockets bound in zero-copy mode (multi-buffer"),
+            "{up}"
+        );
+        // A zero-copy bind that stayed busy: said once, not "zero-copy
+        // bind refused: zero-copy bind busy".
+        let busy = XdpSummary {
+            zero_copy_refused: Some(
+                "busy (Device or resource busy (os error 16)), so bound in copy mode".to_string(),
+            ),
+            ..summary.clone()
+        };
+        let up = xdp_startup_note(Some("ens5"), Some("native"), Some(Ok(&busy)));
+        assert!(
+            up.contains(
+                "(zero-copy bind refused: busy (Device or resource busy (os error 16)), so \
+                 bound in copy mode)"
+            ),
+            "{up}"
+        );
+        assert_eq!(up.matches("zero-copy").count(), 1, "{up}");
+        // A refused zero-copy bind is named.
+        let refused = XdpSummary {
+            zero_copy_refused: Some("Invalid argument (os error 22)".to_string()),
+            ..summary.clone()
+        };
+        let up = xdp_startup_note(Some("ens5"), Some("native"), Some(Ok(&refused)));
+        assert!(
+            up.contains(
+                "2048 frames per TX kick (zero-copy bind refused: Invalid argument (os error \
+                 22)); queues by shard:"
+            ),
+            "{up}"
+        );
+
+        // #529: when it cannot come up, the line says why and that the tunnel
+        // runs on the kernel UDP socket.
+        let err = io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "queue 0: socket(AF_XDP): denied",
+        );
+        let failed = xdp_startup_note(Some("ens5"), None, Some(Err(&err)));
+        assert!(
+            failed.starts_with("yipd: warning: driver=xdp (xdp_mode=auto): "),
+            "{failed}"
+        );
+        assert!(
+            failed.contains("AF_XDP setup on ens5 failed: queue 0: socket(AF_XDP): denied"),
+            "{failed}"
+        );
+
+        let no_if = xdp_startup_note(None, Some("native"), None);
+        assert!(no_if.contains("no xdp_ifname set"), "{no_if}");
+
+        let ifname_only =
+            xdp_settings_ignored_note(false, Some("a0"), Some("eth1"), None).expect("a note");
+        assert!(
+            ifname_only.starts_with("yipd: warning: xdp_ifname=a0 ignored: "),
+            "{ifname_only}"
+        );
+        let env_only =
+            xdp_settings_ignored_note(false, None, Some("eth1"), Some("generic")).expect("a note");
+        assert!(
+            env_only.starts_with("yipd: warning: YIP_XDP_IFNAME=eth1, xdp_mode=generic ignored: "),
+            "{env_only}"
+        );
+        // Nothing set, or AF_XDP switched on (the startup note covers it):
+        // no ignored-settings line.
+        assert_eq!(xdp_settings_ignored_note(false, None, None, None), None);
+        assert_eq!(
+            xdp_settings_ignored_note(true, Some("a0"), None, Some("native")),
+            None
+        );
+
+        for note in [&failed, &no_if, &ifname_only, &env_only] {
+            assert!(note.contains("no XDP program is attached"), "{note}");
+            assert!(
+                note.ends_with("tunnel traffic uses the kernel UDP socket"),
+                "{note}"
+            );
+        }
+    }
+
+    #[test]
+    fn tx_ring_notes_name_the_queue_the_cause_and_the_stranded_datagrams() {
+        let kick = TxRingNote::Stalled {
+            queue: 3,
+            cause: TxStallCause::KickError("Network is down (os error 100)".to_string()),
+            stranded: 7,
+        };
+        assert_eq!(
+            tx_ring_note("ens5", &kick),
+            "yipd: driver=xdp: TX ring of queue 3 on ens5 stalled (the TX kick failed: \
+             Network is down (os error 100)); 7 datagrams left with the kernel; sending on \
+             the kernel UDP socket until it drains (noted at most once a minute)"
+        );
+        let wedged = TxRingNote::Stalled {
+            queue: 0,
+            cause: TxStallCause::NoProgress,
+            stranded: 0,
+        };
+        assert!(tx_ring_note("ens5", &wedged).contains(
+            "queue 0 on ens5 stalled (the kernel completed nothing for 2 s, nor after a \
+             nudge); 0 datagrams"
+        ));
+        assert!(tx_ring_note(
+            "ens5",
+            &TxRingNote::ChunksLost {
+                queue: 1,
+                chunks: 2048
+            }
+        )
+        .contains("never completed any of queue 1's 2048 TX chunks on ens5"));
+        assert_eq!(
+            tx_ring_note("ens5", &TxRingNote::Draining { queue: 3 }),
+            "yipd: driver=xdp: TX ring of queue 3 on ens5 completes frames again; back on AF_XDP"
+        );
+    }
+
+    #[test]
+    fn next_hop_notes_name_the_mac_and_the_way() {
+        let resolved = NextHopEvent::Resolved {
+            dst: "198.51.100.2".parse().unwrap(),
+            via: Some("10.51.1.1".parse().unwrap()),
+            mac: [0x02, 0, 0, 0, 0, 0x0a],
+            src: "10.51.1.2".parse().unwrap(),
+        };
+        assert_eq!(
+            next_hop_note("a0", &resolved),
+            "yipd: driver=xdp: frames to 198.51.100.2 go to 02:00:00:00:00:0a (via 10.51.1.1) \
+             on a0, from 10.51.1.2"
+        );
+        let pending = NextHopEvent::Unresolved {
+            dst: "198.51.100.2".parse().unwrap(),
+            reason: "no neighbour entry for next hop 10.51.1.1 yet".to_string(),
+        };
+        assert!(next_hop_note("a0", &pending).ends_with("using the kernel UDP socket for it"));
+    }
+
     fn pseudo_key(seed: u64) -> [u8; 32] {
         let mut key = [0u8; 32];
         let mut state = seed;
@@ -1664,6 +3105,17 @@ mod tests {
             key[i * 8..(i + 1) * 8].copy_from_slice(&state.to_le_bytes());
         }
         key
+    }
+
+    /// A worker handles as many datagrams per turn as the poll driver:
+    /// `MAX_UDP_BATCHES_PER_WAKE * MAX_DATAGRAM_BATCH`, in batches of 64.
+    #[test]
+    fn a_worker_receives_as_many_datagrams_per_turn_as_the_poll_driver() {
+        use yip_io::{
+            batch::BATCH_SIZE_64, poll::MAX_UDP_BATCHES_PER_WAKE as B, MAX_DATAGRAM_BATCH as D,
+        };
+        assert_ne!(B * D, B + D);
+        assert_eq!(MAX_UDP_BATCHES * BATCH_SIZE_64, B * D);
     }
 
     #[test]
@@ -1853,6 +3305,82 @@ mod tests {
             .unwrap_or(false)
     }
 
+    /// Serializes the tests that set the process-wide shutdown flag.
+    static SHUTDOWN_FLAG: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    #[test]
+    fn a_shutdown_request_stops_the_shards_until_it_is_reset() {
+        let _flag = SHUTDOWN_FLAG
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        reset_shutdown();
+        assert!(!yip_io::signal::stop_requested(), "no signal in this test");
+        assert!(!stopping());
+        request_shutdown();
+        assert!(stopping(), "a shutdown request alone stops them");
+        reset_shutdown();
+        assert!(!stopping());
+    }
+
+    #[test]
+    fn only_shard_zero_runs_the_control_socket_and_takes_wakes() {
+        assert!(is_shard_zero(0));
+        assert!(!is_shard_zero(1));
+        assert!(!is_shard_zero(7));
+    }
+
+    /// `wait_for_shards` on its own thread; `None` if it has not returned
+    /// within `limit`.
+    fn waited(
+        handles: Vec<std::thread::JoinHandle<()>>,
+        signalled: &'static std::sync::atomic::AtomicBool,
+        limit: std::time::Duration,
+    ) -> Option<std::time::Duration> {
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let start = std::time::Instant::now();
+            wait_for_shards(&handles, || signalled.load(Ordering::Relaxed));
+            let _ = tx.send(start.elapsed());
+        });
+        rx.recv_timeout(limit).ok()
+    }
+
+    #[test]
+    fn the_shards_are_waited_for_until_they_finish_or_a_signal_comes() {
+        use std::sync::atomic::AtomicBool;
+        use std::time::Duration;
+        static NEVER: AtomicBool = AtomicBool::new(false);
+        static SIGNAL: AtomicBool = AtomicBool::new(false);
+        let limit = Duration::from_secs(10);
+
+        // Finished shards: no wait.
+        let done = std::thread::spawn(|| {});
+        while !done.is_finished() {
+            std::thread::yield_now();
+        }
+        assert!(waited(vec![done], &NEVER, limit).is_some());
+
+        // A shard still stopping is waited for: timed from before it
+        // starts, so a late start of the waiting thread cannot hide it.
+        let start = std::time::Instant::now();
+        let slow = std::thread::spawn(|| std::thread::sleep(Duration::from_millis(300)));
+        waited(vec![slow], &NEVER, limit).expect("returns once the shard is done");
+        let took = start.elapsed();
+        assert!(
+            took >= Duration::from_millis(300),
+            "returned after {took:?}"
+        );
+
+        // A shard that never stops is left behind once a signal comes.
+        let (release, hold) = std::sync::mpsc::channel::<()>();
+        let stuck = std::thread::spawn(move || {
+            let _ = hold.recv();
+        });
+        SIGNAL.store(true, Ordering::Relaxed);
+        assert!(waited(vec![stuck], &SIGNAL, limit).is_some());
+        drop(release);
+    }
+
     #[test]
     fn test_run_sharded_smoke_launch() {
         if !have_root() {
@@ -1860,6 +3388,9 @@ mod tests {
             return;
         }
 
+        let _flag = SHUTDOWN_FLAG
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         reset_shutdown();
 
         let text = "device=yiptest_sh%d\nlisten=127.0.0.1:0\n\
@@ -2009,6 +3540,66 @@ mod tests {
         assert!(!timer.should_tick(t_traffic_next, 1));
     }
 
+    /// A burst of `packets` handled while a fake clock advances 1 ms every
+    /// `per_ms` packets; returns each packet's stamp and the clock reads made.
+    fn stamp_burst(packets: u32, per_ms: u32) -> (Vec<u64>, Vec<u64>, u32) {
+        let start = std::time::Instant::now();
+        let mut clock = yip_io::poll::BurstClock::new(start, 0);
+        let mut now_ms = clock.read(start);
+        let (mut stamps, mut truth, mut reads) = (Vec::new(), Vec::new(), 0);
+        for i in 0..packets {
+            let at = start + std::time::Duration::from_millis(u64::from(i / per_ms));
+            count_packets(&mut clock, 1, &mut now_ms, || {
+                reads += 1;
+                at
+            });
+            stamps.push(now_ms);
+            truth.push(u64::from(i / per_ms));
+        }
+        (stamps, truth, reads)
+    }
+
+    /// Inbox batches count as their packets: a full one reads the clock, a
+    /// small one waits for the next to make up the count.
+    #[test]
+    fn count_packets_moves_the_time_on_per_batch() {
+        let start = std::time::Instant::now();
+        let later = |ms| start + std::time::Duration::from_millis(ms);
+        let mut clock = yip_io::poll::BurstClock::new(start, 1_000);
+        let mut now_ms = clock.read(start);
+        count_packets(&mut clock, 128, &mut now_ms, || later(7));
+        assert_eq!(now_ms, 1_007);
+        count_packets(&mut clock, 32, &mut now_ms, || later(9));
+        assert_eq!(now_ms, 1_007, "32 packets do not read the clock");
+        count_packets(&mut clock, 32, &mut now_ms, || later(12));
+        assert_eq!(now_ms, 1_012, "64 do");
+    }
+
+    #[test]
+    fn burst_clock_keeps_round_trip_samples_true() {
+        // A sender's 300 ms burst inside one wakeup on a 62 ms path. Each
+        // packet's feedback arrives 62 ms after it truly left; the sample is
+        // taken against its stamp.
+        let (stamps, truth, _) = stamp_burst(6_000, 20);
+        let mut rtt = yip_transport::RttEstimator::new();
+        let mut fed = 0;
+        for (counter, (&stamp, &sent)) in (1u64..).zip(stamps.iter().zip(&truth)) {
+            rtt.on_send(counter, stamp);
+            // Feedback for every 100th packet.
+            if counter % 100 == 0 {
+                rtt.on_feedback(counter, sent + 62);
+                fed += 1;
+            }
+        }
+        assert!(fed > 50);
+        let srtt = rtt.srtt_ms().unwrap();
+        assert!(
+            (62..=66).contains(&srtt),
+            "srtt {srtt} ms on a 62 ms path; a clock frozen for the burst reads up to 362"
+        );
+        assert!(rtt.has_headroom(), "no queueing seen");
+    }
+
     #[test]
     fn test_coalesced_timer_should_check_time() {
         let mut timer =
@@ -2046,6 +3637,7 @@ mod tests {
             fate: 0,
             dst,
             bytes: vec![crate::handshake::PacketType::Data as u8, 0],
+            df_clear: false,
         }
     }
 
@@ -2433,11 +4025,13 @@ mod tests {
             "EncryptedControl on worker shard must be forwarded to Shard 0 as PeerDatagram"
         );
 
-        // 2. HandshakeInit, HandshakeResp, HandshakeFrag, and Gossip on worker shard must also be forwarded to Shard 0
+        // 2. HandshakeInit, HandshakeResp, HandshakeFrag, the cookie types and Gossip on worker shard must also be forwarded to Shard 0
         for pt in [
             crate::handshake::PacketType::HandshakeInit,
             crate::handshake::PacketType::HandshakeResp,
             crate::handshake::PacketType::HandshakeFrag,
+            crate::handshake::PacketType::HandshakeCookie,
+            crate::handshake::PacketType::HandshakeInitCookie,
             crate::handshake::PacketType::Gossip,
         ] {
             let dg = vec![pt as u8, 10, 20, 30];
@@ -2512,8 +4106,12 @@ mod tests {
             replay: replay.clone(),
             relay: false,
             cert_routes_v4: Vec::new(),
+            cert_routes_v4_withheld: false,
         };
         assert_eq!(base, base.clone());
+        let mut diff_withheld = base.clone();
+        diff_withheld.cert_routes_v4_withheld = true;
+        assert_ne!(base, diff_withheld);
         let mut diff_relay = base.clone();
         diff_relay.relay = true;
         assert_ne!(base, diff_relay);
@@ -2530,6 +4128,34 @@ mod tests {
     /// `cfg`'s relay addresses (`ip:port` entries only: no DNS).
     fn resolved(cfg: &crate::config::Config) -> crate::tunnel::RelayAddrs {
         crate::tunnel::resolve_relays(cfg).expect("ip:port relays")
+    }
+
+    /// A worker starts with a name table of its own, which counts only the
+    /// collisions it can see: it leaves shard 0's figure in the shared
+    /// registry alone.
+    #[test]
+    fn a_starting_worker_leaves_the_collision_count_to_shard_0() {
+        let cfg = crate::config::Config::parse(
+            "local_private=0101010101010101010101010101010101010101010101010101010101010101\n\
+             local_public=0202020202020202020202020202020202020202020202020202020202020202\n\
+             peer_public=0303030303030303030303030303030303030303030303030303030303030303\n\
+             peer_endpoint=127.0.0.1:51820\n\
+             listen=127.0.0.1:51821\ndevice=yip0\n",
+        )
+        .expect("valid config");
+        let registry = std::sync::Arc::new(crate::metrics::MetricsRegistry::new());
+        registry.set_naming_collisions(9);
+        for (shard, want) in [(1, 9), (0, 0)] {
+            let _ = create_shard_manager(
+                &cfg,
+                &cfg.peers,
+                (shard, 2),
+                &resolved(&cfg),
+                std::sync::Arc::clone(&registry),
+            )
+            .expect("starts");
+            assert_eq!(registry.naming_collisions(), want, "after shard {shard}");
+        }
     }
 
     #[test]
@@ -2568,6 +4194,41 @@ mod tests {
         assert_eq!(status[1].id, "relay-b.test:51824");
     }
 
+    /// The sharded start-up wiring (#567): shard 0 reloads on `SIGHUP` and
+    /// reports a changed `rendezvous` against what it started with; the
+    /// worker shards follow shard 0's reload and do not take the signal.
+    #[test]
+    fn create_peer_manager_wires_reload_on_shard0_only() {
+        let text =
+            "local_private=0101010101010101010101010101010101010101010101010101010101010101\n\
+             local_public=0202020202020202020202020202020202020202020202020202020202020202\n\
+             peer_public=0303030303030303030303030303030303030303030303030303030303030303\n\
+             peer_endpoint=127.0.0.1:51820\n\
+             listen=127.0.0.1:51821\ndevice=yip0\nshards=2\n\
+             rendezvous=127.0.0.1:51822\n";
+        let cfg = crate::config::Config::parse(text).expect("valid config");
+        let mut m0 = create_peer_manager(&cfg, &cfg.peers, 0, &resolved(&cfg)).expect("shard 0");
+        let mut m1 = create_peer_manager(&cfg, &cfg.peers, 1, &resolved(&cfg)).expect("shard 1");
+        assert!(m0.reloads_on_signal(), "shard 0 takes SIGHUP");
+        assert!(!m1.reloads_on_signal(), "a worker does not");
+
+        let dir = std::env::temp_dir().join(format!("yipd-shard-reload-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let conf = dir.join("yipd.conf");
+        std::fs::write(&conf, text).unwrap();
+        let same = m0.reload_config(Some(conf.to_str().unwrap()));
+        std::fs::write(&conf, text.replace("51822", "51829")).unwrap();
+        let moved = m0.reload_config(Some(conf.to_str().unwrap()));
+        // A worker follows the same file and leaves the report to shard 0.
+        // The shard thread sets its id after create_peer_manager.
+        m1.set_shard_id(1);
+        let followed = m1.reload_config(Some(conf.to_str().unwrap()));
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(same.unwrap().restart_required.is_empty());
+        assert!(moved.unwrap().restart_required.contains(&"rendezvous"));
+        assert!(followed.unwrap().restart_required.is_empty());
+    }
+
     #[test]
     fn create_peer_manager_wires_the_secondary_relay() {
         let cfg = crate::config::Config::parse(
@@ -2602,16 +4263,6 @@ mod tests {
 
     #[test]
     fn sharding_helpers_and_create_peer_manager_boundaries() {
-        assert!(!should_assign_mesh_ipv4(None, &[]));
-        assert!(should_assign_mesh_ipv4(
-            Some((std::net::Ipv4Addr::new(10, 0, 0, 1), 24)),
-            &[]
-        ));
-        assert!(should_assign_mesh_ipv4(
-            None,
-            &[(std::net::Ipv4Addr::new(10, 1, 0, 0), 16)]
-        ));
-
         let mut cfg = crate::config::Config::parse(
             "local_private=0101010101010101010101010101010101010101010101010101010101010101\n\
              local_public=0202020202020202020202020202020202020202020202020202020202020202\n\
@@ -2713,6 +4364,7 @@ mod tests {
             .to_bytes();
         let root_addr: std::net::SocketAddr = "127.0.0.1:51899".parse().unwrap();
         let mut roots = yip_membership::RootSet {
+            pq_keys: Default::default(),
             roots: vec![(ca_pub, root_addr)],
             version: 1,
             ca_sig: [0u8; 64],
@@ -2772,5 +4424,749 @@ mod tests {
                 "only shard 0 renews (shard {shard_id})"
             );
         }
+    }
+
+    /// `advertise=` pins the endpoints a mesh member publishes, so peers'
+    /// reports of its address never replace them (#527). The single-shard
+    /// path ([`crate::tunnel::build_membership`]) and every sharded manager
+    /// must agree, as for `kem=` (#431).
+    #[test]
+    fn advertise_fixes_the_published_endpoints_on_both_setup_paths() {
+        use ed25519_dalek::{Signer, SigningKey};
+        let ca = SigningKey::from_bytes(&[0x11u8; 32]);
+        let ca_pub = ca.verifying_key().to_bytes();
+        let sign_priv = [0x22u8; 32];
+        let net_id = [0x42u8; 16];
+        let now_secs = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        let mesh_cfg = |extra: &str| {
+            let mut cfg = crate::config::Config::parse(&format!(
+                "local_private=0101010101010101010101010101010101010101010101010101010101010101\n\
+                 local_public=0202020202020202020202020202020202020202020202020202020202020202\n\
+                 peer_public=0303030303030303030303030303030303030303030303030303030303030303\n\
+                 peer_endpoint=127.0.0.1:51820\n\
+                 listen=127.0.0.1:51821\ndevice=yip0\n{extra}"
+            ))
+            .expect("valid config");
+            let mut cert = yip_membership::Cert {
+                version: 1,
+                member_pubkey: cfg.local_public,
+                member_sign_pubkey: SigningKey::from_bytes(&sign_priv)
+                    .verifying_key()
+                    .to_bytes(),
+                network_id: net_id,
+                not_before: now_secs - 60,
+                not_after: now_secs + 3600,
+                tags: vec![],
+                ca_sig: [0u8; 64],
+            };
+            cert.ca_sig = ca
+                .sign(&yip_membership::cert::cert_signing_body(&cert))
+                .to_bytes();
+            let mut roots = yip_membership::RootSet {
+                pq_keys: Default::default(),
+                roots: vec![(ca_pub, "127.0.0.1:51899".parse().unwrap())],
+                version: 1,
+                ca_sig: [0u8; 64],
+            };
+            roots.ca_sig = ca
+                .sign(&yip_membership::cert::rootset_signing_body(&roots))
+                .to_bytes();
+            cfg.ca_public = vec![ca_pub];
+            cfg.member_sign_private = Some(sign_priv);
+            cfg.network_id = Some(net_id);
+            cfg.cert = Some(cert);
+            cfg.roots = Some(roots);
+            cfg
+        };
+        // A private advertised address: published only because it is fixed.
+        for (extra, fixed) in [("advertise=10.0.0.5:443\n", true), ("", false)] {
+            let cfg = mesh_cfg(extra);
+            let single = crate::tunnel::build_membership(&cfg)
+                .expect("build_membership")
+                .expect("mesh membership");
+            assert_eq!(
+                single.publishes_endpoints(),
+                fixed,
+                "single shard, {extra:?}"
+            );
+            let shard0 =
+                create_peer_manager(&cfg, &cfg.peers, 0, &resolved(&cfg)).expect("shard 0");
+            assert_eq!(
+                shard0
+                    .membership()
+                    .expect("shard 0 membership")
+                    .publishes_endpoints(),
+                fixed,
+                "sharded, {extra:?}"
+            );
+        }
+        // No trusted CA: no membership, whatever else is configured.
+        let mut cfg = mesh_cfg("");
+        cfg.ca_public.clear();
+        assert!(crate::tunnel::build_membership(&cfg)
+            .expect("build_membership")
+            .is_none());
+    }
+
+    /// A loopback receiver with a read timeout, and a sender socket.
+    fn udp_pair() -> (std::net::UdpSocket, std::net::UdpSocket) {
+        let rx = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        rx.set_read_timeout(Some(std::time::Duration::from_secs(5)))
+            .unwrap();
+        let tx = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        (rx, tx)
+    }
+
+    fn dg_to(dst: SocketAddr, bytes: &[u8]) -> yip_io::poll::EgressDatagram {
+        yip_io::poll::EgressDatagram {
+            fate: 0,
+            dst,
+            bytes: bytes.to_vec(),
+            df_clear: false,
+        }
+    }
+
+    /// Nothing waits on `sock` (it reads nonblocking).
+    fn assert_nothing_waiting_udp(sock: &std::net::UdpSocket) {
+        sock.set_nonblocking(true).unwrap();
+        let mut buf = [0u8; 64];
+        let err = sock.recv(&mut buf).expect_err("nothing was sent");
+        assert_eq!(err.kind(), io::ErrorKind::WouldBlock);
+        sock.set_nonblocking(false).unwrap();
+    }
+
+    fn recv_udp(sock: &std::net::UdpSocket) -> Vec<u8> {
+        let mut buf = [0u8; 256];
+        let n = sock.recv(&mut buf).expect("a datagram arrives");
+        buf[..n].to_vec()
+    }
+
+    #[test]
+    fn send_udp_sends_on_the_kernel_socket_without_af_xdp() {
+        let (rx, tx) = udp_pair();
+        let dst = rx.local_addr().unwrap();
+        let mut gso = yip_io::poll::GsoScratch::new();
+        let mut batch = vec![dg_to(dst, b"hello")];
+        send_udp(&mut None, tx.as_raw_fd(), &mut batch, &mut gso).expect("sent");
+        assert_eq!(recv_udp(&rx), b"hello");
+
+        // A send error surfaces.
+        let mut batch = vec![dg_to(dst, b"lost")];
+        assert!(send_udp(&mut None, -1, &mut batch, &mut gso).is_err());
+        assert_nothing_waiting_udp(&rx);
+    }
+
+    #[test]
+    fn send_udp_if_any_sends_only_a_non_empty_batch() {
+        let (rx, tx) = udp_pair();
+        let dst = rx.local_addr().unwrap();
+        let mut gso = yip_io::poll::GsoScratch::new();
+        let mut empty = Vec::new();
+        // An empty batch is not sent, not even to a bad fd.
+        send_udp_if_any(&mut None, -1, &mut empty, &mut gso).expect("nothing to send");
+        let mut batch = vec![dg_to(dst, b"jitter")];
+        send_udp_if_any(&mut None, tx.as_raw_fd(), &mut batch, &mut gso).expect("sent");
+        assert_eq!(recv_udp(&rx), b"jitter");
+        let mut batch = vec![dg_to(dst, b"lost")];
+        assert!(send_udp_if_any(&mut None, -1, &mut batch, &mut gso).is_err());
+    }
+
+    /// Each kind of dispatch result goes to the TUN fd, the UDP socket, or
+    /// both, in order.
+    #[test]
+    fn handle_dispatch_out_routes_to_tun_and_udp() {
+        use std::os::unix::net::UnixDatagram;
+        let (tun_app, tun_dev) = UnixDatagram::pair().unwrap();
+        tun_app
+            .set_read_timeout(Some(std::time::Duration::from_secs(5)))
+            .unwrap();
+        let (rx, tx) = udp_pair();
+        let dst = rx.local_addr().unwrap();
+        let mut coalescer = yip_io::tun_offload::Coalescer::new(false);
+        let mut gso = yip_io::poll::GsoScratch::new();
+        let mut scratch = Vec::new();
+        let mut xdp: Option<XdpPath> = None;
+        let tun_fd = tun_dev.as_raw_fd();
+        let udp_fd = tx.as_raw_fd();
+        let mut run = |out: yip_io::poll::DispatchOut<'_>| {
+            handle_dispatch_out(
+                out,
+                tun_fd,
+                false,
+                &mut coalescer,
+                (udp_fd, &mut xdp),
+                &mut gso,
+                &mut scratch,
+            );
+        };
+        let recv_tun = || {
+            let mut buf = [0u8; 256];
+            let n = tun_app.recv(&mut buf).expect("a TUN write arrives");
+            buf[..n].to_vec()
+        };
+        let assert_no_tun = || {
+            tun_app.set_nonblocking(true).unwrap();
+            let mut buf = [0u8; 64];
+            let err = tun_app.recv(&mut buf).expect_err("nothing was written");
+            assert_eq!(err.kind(), io::ErrorKind::WouldBlock);
+            tun_app.set_nonblocking(false).unwrap();
+        };
+
+        run(yip_io::poll::DispatchOut::None);
+        assert_no_tun();
+        assert_nothing_waiting_udp(&rx);
+
+        run(yip_io::poll::DispatchOut::Tun(b"inner-1"));
+        assert_eq!(recv_tun(), b"inner-1");
+        assert_nothing_waiting_udp(&rx);
+
+        let dgs = [dg_to(dst, b"arq-1")];
+        run(yip_io::poll::DispatchOut::Udp(&dgs));
+        assert_eq!(recv_udp(&rx), b"arq-1");
+        assert_no_tun();
+
+        run(yip_io::poll::DispatchOut::Udp(&[]));
+        assert_nothing_waiting_udp(&rx);
+
+        let dgs = [dg_to(dst, b"arq-2")];
+        run(yip_io::poll::DispatchOut::Both(b"inner-2", &dgs));
+        assert_eq!(recv_tun(), b"inner-2");
+        assert_eq!(recv_udp(&rx), b"arq-2");
+
+        let batch = vec![b"inner-3".to_vec(), b"inner-4".to_vec()];
+        run(yip_io::poll::DispatchOut::TunBatch(&batch));
+        assert_eq!(recv_tun(), b"inner-3");
+        assert_eq!(recv_tun(), b"inner-4");
+        assert_nothing_waiting_udp(&rx);
+
+        let batch = vec![b"inner-5".to_vec()];
+        let dgs = [dg_to(dst, b"arq-3")];
+        run(yip_io::poll::DispatchOut::TunBatchThenUdp(&batch, &dgs));
+        assert_eq!(recv_tun(), b"inner-5");
+        assert_eq!(recv_udp(&rx), b"arq-3");
+        assert_no_tun();
+    }
+
+    #[test]
+    fn small_run_sharded_decisions() {
+        use std::time::Duration;
+        assert!(is_tap_device(crate::mode::TunnelMode::L2Tap));
+        assert!(!is_tap_device(crate::mode::TunnelMode::L3Tun));
+
+        assert!(!has_vnet_hdr(0));
+        assert!(has_vnet_hdr(1));
+        assert!(has_vnet_hdr(12));
+
+        assert!(starts_sessions(0));
+        assert!(!starts_sessions(1));
+        assert!(!starts_sessions(3));
+        assert_eq!(tun_packet_step(true, 0), TunPacketStep::Send);
+        assert_eq!(tun_packet_step(true, 2), TunPacketStep::Send);
+        assert_eq!(tun_packet_step(false, 0), TunPacketStep::StartSession);
+        assert_eq!(tun_packet_step(false, 2), TunPacketStep::PassToShardZero);
+
+        let full = yip_io::batch::BATCH_SIZE;
+        assert_eq!(full, 32);
+        assert!(!egress_batch_full(0));
+        assert!(!egress_batch_full(full - 1));
+        assert!(egress_batch_full(full));
+        assert!(egress_batch_full(full + 1));
+
+        assert!(!xdp_stats_due(Duration::ZERO));
+        assert!(!xdp_stats_due(Duration::from_millis(999)));
+        assert!(xdp_stats_due(Duration::from_secs(1)));
+        assert!(xdp_stats_due(Duration::from_millis(1001)));
+
+        assert!(!xdp_debug_due(true, Duration::from_millis(9_999)));
+        assert!(xdp_debug_due(true, Duration::from_secs(10)));
+        assert!(xdp_debug_due(true, Duration::from_secs(11)));
+        assert!(!xdp_debug_due(false, Duration::from_secs(10)));
+        assert!(!xdp_debug_due(false, Duration::from_secs(11)));
+        assert!(!xdp_debug_due(false, Duration::ZERO));
+
+        assert!(!reactor_spins(false, false));
+        assert!(reactor_spins(true, false));
+        assert!(reactor_spins(false, true));
+        assert!(reactor_spins(true, true));
+
+        // The rings are looked at only when epoll did not report them.
+        let mut asked = 0;
+        assert!(xsk_rx_pending(true, || {
+            asked += 1;
+            false
+        }));
+        assert_eq!(asked, 0);
+        assert!(xsk_rx_pending(false, || {
+            asked += 1;
+            true
+        }));
+        assert!(!xsk_rx_pending(false, || {
+            asked += 1;
+            false
+        }));
+        assert_eq!(asked, 2);
+    }
+
+    /// The AF_XDP sockets leave the epoll set when the loop starts spinning
+    /// and come back when it goes back to sleeping; nothing changes without
+    /// sockets or when they are already where they should be.
+    #[test]
+    fn xsk_sockets_follow_the_spin_state() {
+        let fds: [RawFd; 2] = [7, 8];
+        // (spin, armed) -> change
+        assert_eq!(xsk_arm_change(true, true, &fds), Some(false));
+        assert_eq!(xsk_arm_change(false, false, &fds), Some(true));
+        assert_eq!(xsk_arm_change(true, false, &fds), None);
+        assert_eq!(xsk_arm_change(false, true, &fds), None);
+        for spin in [false, true] {
+            for armed in [false, true] {
+                assert_eq!(xsk_arm_change(spin, armed, &[]), None, "{spin} {armed}");
+            }
+        }
+    }
+
+    /// Scripted receive side for [`drain_udp_rx`]: per-source batch sizes
+    /// (or errors), and every step taken.
+    struct FakeRx {
+        xsk: Vec<usize>,
+        kernel: Vec<io::Result<usize>>,
+        steps: Vec<RxStep>,
+        handle_err: bool,
+    }
+
+    impl FakeRx {
+        fn new(xsk: &[usize], kernel: Vec<io::Result<usize>>) -> Self {
+            Self {
+                xsk: xsk.iter().rev().copied().collect(),
+                kernel: kernel.into_iter().rev().collect(),
+                steps: Vec::new(),
+                handle_err: false,
+            }
+        }
+
+        fn run(&mut self, xsk_ready: bool, udp_ready: bool, max: usize) -> io::Result<Option<u64>> {
+            drain_udp_rx(xsk_ready, udp_ready, max, |step| {
+                self.steps.push(step);
+                match step {
+                    RxStep::Xsk => Ok(self.xsk.pop().expect("an AF_XDP batch was scripted")),
+                    RxStep::Kernel => self.kernel.pop().expect("a kernel batch was scripted"),
+                    RxStep::Handle(_) if self.handle_err => Err(io::Error::other("handle")),
+                    RxStep::Handle(_) => Ok(0),
+                }
+            })
+        }
+    }
+
+    #[test]
+    fn first_time_is_true_once() {
+        let mut warned = false;
+        assert!(first_time(&mut warned));
+        assert!(warned);
+        assert!(!first_time(&mut warned));
+        assert!(!first_time(&mut warned));
+    }
+
+    #[test]
+    fn rearm_xsk_tries_every_fd_and_keeps_the_first_error() {
+        let mut seen = Vec::new();
+        let err = rearm_xsk(true, &[3, 4, 5], |arm, fd| {
+            seen.push((arm, fd));
+            if fd == 3 {
+                Ok(())
+            } else {
+                Err(io::Error::from_raw_os_error(fd))
+            }
+        });
+        assert_eq!(seen, [(true, 3), (true, 4), (true, 5)]);
+        assert_eq!(err.and_then(|e| e.raw_os_error()), Some(4));
+        let mut seen = Vec::new();
+        assert!(rearm_xsk(false, &[7], |arm, fd| {
+            seen.push((arm, fd));
+            Ok(())
+        })
+        .is_none());
+        assert_eq!(seen, [(false, 7)]);
+        assert!(rearm_xsk(true, &[], |_, _| Err(io::Error::other("x"))).is_none());
+    }
+
+    #[test]
+    fn drain_udp_rx_reads_nothing_when_nothing_is_ready() {
+        let mut rx = FakeRx::new(&[], vec![]);
+        assert_eq!(rx.run(false, false, 8).unwrap(), None);
+        assert!(rx.steps.is_empty());
+    }
+
+    #[test]
+    fn drain_udp_rx_takes_a_batch_from_each_source_every_round() {
+        use RxStep::{Handle, Kernel, Xsk};
+        // Both ready: a ring batch, then a kernel batch, each round, until
+        // both are empty.
+        let mut rx = FakeRx::new(&[3, 2, 0], vec![Ok(4), Ok(0)]);
+        assert_eq!(rx.run(true, true, 8).unwrap(), Some(9));
+        assert_eq!(
+            rx.steps,
+            [
+                Xsk,
+                Handle(3),
+                Kernel,
+                Handle(4),
+                Xsk,
+                Handle(2),
+                Kernel,
+                Xsk
+            ]
+        );
+
+        // Only the rings: an empty ring ends it without touching the socket.
+        let mut rx = FakeRx::new(&[5, 0], vec![]);
+        assert_eq!(rx.run(true, false, 8).unwrap(), Some(5));
+        assert_eq!(rx.steps, [Xsk, Handle(5), Xsk]);
+
+        // Only the kernel socket: the rings are not asked.
+        let mut rx = FakeRx::new(&[], vec![Ok(1), Ok(2), Ok(0)]);
+        assert_eq!(rx.run(false, true, 8).unwrap(), Some(3));
+        assert_eq!(rx.steps, [Kernel, Handle(1), Kernel, Handle(2), Kernel]);
+
+        // Once the rings come up empty they are not asked again this wake.
+        let mut rx = FakeRx::new(&[0], vec![Ok(2), Ok(1), Ok(0)]);
+        assert_eq!(rx.run(true, true, 8).unwrap(), Some(3));
+        assert_eq!(
+            rx.steps,
+            [Xsk, Kernel, Handle(2), Kernel, Handle(1), Kernel]
+        );
+
+        // Busy rings do not starve the kernel socket: it gets a batch every
+        // round while it has any.
+        let mut rx = FakeRx::new(&[1, 1], vec![Ok(5), Ok(6)]);
+        assert_eq!(rx.run(true, true, 2).unwrap(), Some(13));
+        assert_eq!(
+            rx.steps,
+            [
+                Xsk,
+                Handle(1),
+                Kernel,
+                Handle(5),
+                Xsk,
+                Handle(1),
+                Kernel,
+                Handle(6)
+            ]
+        );
+
+        // At most `max_batches` batches.
+        let mut rx = FakeRx::new(&[], vec![Ok(7), Ok(7), Ok(7)]);
+        assert_eq!(rx.run(false, true, 2).unwrap(), Some(14));
+        assert_eq!(rx.steps, [Kernel, Handle(7), Kernel, Handle(7)]);
+    }
+
+    #[test]
+    fn drain_udp_rx_handles_kernel_socket_errors() {
+        use RxStep::{Handle, Kernel, Xsk};
+        // WouldBlock closes the socket for this wake.
+        let would_block = || Err(io::Error::from(io::ErrorKind::WouldBlock));
+        let mut rx = FakeRx::new(&[], vec![would_block()]);
+        assert_eq!(rx.run(false, true, 8).unwrap(), Some(0));
+        assert_eq!(rx.steps, [Kernel]);
+        // With the rings empty too, the wake is done.
+        let mut rx = FakeRx::new(&[0], vec![would_block()]);
+        assert_eq!(rx.run(true, true, 8).unwrap(), Some(0));
+        assert_eq!(rx.steps, [Xsk, Kernel]);
+
+        // Interrupted retries, using up a batch.
+        let interrupted = || Err(io::Error::from(io::ErrorKind::Interrupted));
+        let mut rx = FakeRx::new(&[], vec![interrupted(), Ok(3), Ok(0)]);
+        assert_eq!(rx.run(false, true, 8).unwrap(), Some(3));
+        assert_eq!(rx.steps, [Kernel, Kernel, Handle(3), Kernel]);
+        let mut rx = FakeRx::new(&[], vec![interrupted(), interrupted(), Ok(3)]);
+        assert_eq!(rx.run(false, true, 2).unwrap(), Some(0));
+        assert_eq!(rx.steps, [Kernel, Kernel]);
+
+        // Anything else is the worker's error.
+        let mut rx = FakeRx::new(&[], vec![Ok(1), Err(io::Error::other("boom"))]);
+        let err = rx.run(false, true, 8).unwrap_err();
+        assert_eq!(err.to_string(), "boom");
+        assert_eq!(rx.steps, [Kernel, Handle(1), Kernel]);
+
+        // So is an error handling a batch.
+        let mut rx = FakeRx::new(&[2], vec![]);
+        rx.handle_err = true;
+        assert_eq!(rx.run(true, false, 8).unwrap_err().to_string(), "handle");
+        assert_eq!(rx.steps, [Xsk, Handle(2)]);
+    }
+
+    fn summary(bound_mode: XskBindMode) -> XdpSummary {
+        XdpSummary {
+            ifname: "eth7".to_string(),
+            configured_mode: crate::control::XdpMode::Native,
+            zero_copy_queues: if bound_mode == XskBindMode::ZeroCopy {
+                vec![0, 1, 2]
+            } else {
+                vec![]
+            },
+            bound_mode,
+            attached_mode: "native",
+            tx_budget: 32,
+            queues: 3,
+            shard_queues: vec![vec![0, 2], vec![1]],
+            chunk_size: 4096,
+            chunks_per_queue: 4096,
+            multi_buffer: true,
+            need_wakeup: false,
+            frags_program: true,
+            frags_refused: None,
+            native_refused: None,
+            zero_copy_refused: None,
+        }
+    }
+
+    /// Counters with a distinct value everywhere; kernel statistics on two
+    /// shards, so the totals are sums.
+    fn counters() -> XdpCounters {
+        let c = XdpCounters::new(2);
+        let set = |a: &AtomicU64, v: u64| a.store(v, Ordering::Relaxed);
+        set(&c.rx_packets, 101);
+        set(&c.rx_bytes, 102);
+        set(&c.tx_packets, 103);
+        set(&c.tx_bytes, 104);
+        set(&c.rx_kernel, 105);
+        set(&c.tx_kernel, 106);
+        set(&c.rx_malformed, 107);
+        set(&c.rx_not_local, 108);
+        set(&c.tx_ring_full, 109);
+        set(&c.tx_build_errors, 110);
+        set(&c.tx_errors, 111);
+        set(&c.rx_multi_buffer, 112);
+        set(&c.tx_multi_buffer, 113);
+        set(&c.rx_martian, 114);
+        set(&c.rx_bad_checksum, 115);
+        set(&c.tx_stalled, 116);
+        // rx_dropped, rx_invalid, tx_invalid, rx_ring_full, fill_empty, tx_ring_empty
+        for (i, v) in [3u64, 20, 30, 11, 50, 60].into_iter().enumerate() {
+            set(&c.kernel[0][i], v);
+            set(&c.kernel[1][i], v * 100);
+        }
+        c
+    }
+
+    #[test]
+    fn publish_xdp_state_copies_the_summary_and_counters() {
+        let c = counters();
+        let mut state = crate::control::XdpState::default();
+        publish_xdp_state(&mut state, &summary(XskBindMode::Copy), &c);
+        let mut want = crate::control::XdpState {
+            interface: Some("eth7".to_string()),
+            configured_mode: crate::control::XdpMode::Native,
+            bound_mode: "copy".to_string(),
+            attached_mode: "native".to_string(),
+            zero_copy_supported: false,
+            queues_count: 3,
+            umem_slabs: 3,
+            umem_chunk_size: 4096,
+            umem_total_chunks: 12_288,
+            fill_ring_drops: 5_050,
+            // rx_ring_full 1_111 + rx_dropped 303
+            rx_ring_drops: 1_414,
+            tx_ring_drops: 3_030,
+            completion_ring_drops: 0,
+            rx_packets: 101,
+            tx_packets: 103,
+            rx_bytes: 102,
+            tx_bytes: 104,
+            path: yip_proto::control::XdpPathCounters {
+                rx_invalid_descs: 2_020,
+                tx_ring_empty_descs: 6_060,
+                rx_malformed: 107,
+                rx_not_local: 108,
+                tx_kernel_fallbacks: 106,
+                tx_ring_full: 109,
+                tx_build_errors: 110,
+                tx_errors: 111,
+                rx_multi_buffer: 112,
+                tx_multi_buffer: 113,
+                rx_martian: 114,
+                rx_bad_checksum: 115,
+                tx_stalled: 116,
+            },
+            ..crate::control::XdpState::default()
+        };
+        assert_eq!(state, want);
+
+        publish_xdp_state(&mut state, &summary(XskBindMode::ZeroCopy), &c);
+        want.bound_mode = "zero-copy".to_string();
+        want.zero_copy_supported = true;
+        assert_eq!(state, want);
+
+        // Mixed: reported as such, and not as zero-copy.
+        let mixed = XdpSummary {
+            zero_copy_queues: vec![2],
+            ..summary(XskBindMode::Copy)
+        };
+        publish_xdp_state(&mut state, &mixed, &c);
+        want.bound_mode = "mixed".to_string();
+        want.zero_copy_supported = false;
+        want.zero_copy_refused = Some("zero-copy on queues 2 only".to_string());
+        assert_eq!(state, want);
+        // With the rest's reason.
+        let mixed = XdpSummary {
+            zero_copy_queues: vec![0, 2],
+            zero_copy_refused: Some("busy".to_string()),
+            ..summary(XskBindMode::Copy)
+        };
+        publish_xdp_state(&mut state, &mixed, &c);
+        want.zero_copy_refused = Some("zero-copy on queues 0,2 only; the rest: busy".to_string());
+        assert_eq!(state, want);
+        // Copy on every queue: the refusal itself; zero-copy: none.
+        let copy = XdpSummary {
+            zero_copy_refused: Some("busy (x), so bound in copy mode".to_string()),
+            ..summary(XskBindMode::Copy)
+        };
+        publish_xdp_state(&mut state, &copy, &c);
+        want.bound_mode = "copy".to_string();
+        want.zero_copy_refused = Some("busy (x), so bound in copy mode".to_string());
+        assert_eq!(state, want);
+        let zc = XdpSummary {
+            zero_copy_refused: Some("stale".to_string()),
+            ..summary(XskBindMode::ZeroCopy)
+        };
+        publish_xdp_state(&mut state, &zc, &c);
+        want.bound_mode = "zero-copy".to_string();
+        want.zero_copy_supported = true;
+        want.zero_copy_refused = None;
+        assert_eq!(state, want);
+    }
+
+    #[test]
+    fn xdp_counters_note_lists_every_counter() {
+        assert_eq!(
+            xdp_counters_note(&counters()),
+            "yipd: driver=xdp: AF_XDP rx 101 tx 103 datagrams (multi-buffer rx 112 tx 113); \
+             kernel socket rx 105 tx 106 \
+             (of which tx ring full 109, frame build failed 110, ring stalled 116); rx \
+             malformed 107 not local 108 martian 114 bad checksum 115; send errors 111; kernel: rx dropped 303 rx_ring_full 1111 fill_empty 5050 \
+             invalid rx 2020 tx 3030 (TX chunks lost) tx_ring_empty 6060"
+        );
+    }
+
+    fn xdp_config(extra: &str) -> Config {
+        Config::parse(&format!(
+            "device=yip0\nlisten=127.0.0.1:0\n\
+             local_private=00000000000000000000000000000000000000000000000000000000000000ff\n\
+             local_public=00000000000000000000000000000000000000000000000000000000000000aa\n\
+             peer_public=00000000000000000000000000000000000000000000000000000000000000bb\n\
+             peer_endpoint=127.0.0.1:51820\n{extra}"
+        ))
+        .unwrap()
+    }
+
+    fn opened() -> XdpOpened {
+        XdpOpened {
+            bound_mode: XskBindMode::Copy,
+            zero_copy_queues: vec![],
+            attached_mode: "native",
+            tx_budget: 32,
+            queues: 3,
+            shard_queues: vec![vec![0, 2], vec![1]],
+            multi_buffer: true,
+            need_wakeup: false,
+            frags_program: true,
+            frags_refused: None,
+            native_refused: None,
+            zero_copy_refused: None,
+        }
+    }
+
+    #[test]
+    fn the_bind_mode_follows_xdp_mode_unless_copy_is_forced() {
+        assert_eq!(xdp_bind_mode(Some("native"), None), (Some("native"), None));
+        assert_eq!(xdp_bind_mode(None, Some(" ")), (None, None));
+        assert_eq!(
+            xdp_bind_mode(Some("native"), Some("copy")),
+            (Some("generic"), None)
+        );
+        assert_eq!(xdp_bind_mode(None, Some(" COPY ")), (Some("generic"), None));
+        assert_eq!(
+            xdp_bind_mode(Some("auto"), Some("zc")),
+            (
+                Some("auto"),
+                Some("yipd: warning: YIP_XDP_BIND=zc ignored (only copy is known)".to_string())
+            )
+        );
+    }
+
+    #[test]
+    fn the_chunk_size_comes_from_the_environment_when_valid() {
+        let d = XskQueueConfig::default();
+        assert_eq!(xdp_queue_config(None), (d, None));
+        assert_eq!(xdp_queue_config(Some("")), (d, None));
+        for n in [2048usize, 4096] {
+            let (c, w) = xdp_queue_config(Some(&format!(" {n} ")));
+            assert_eq!(w, None);
+            assert_eq!(c.chunk_size, n);
+            assert_eq!(c.ring_size, d.ring_size);
+        }
+        for bad in ["1024", "8192", "4095", "big"] {
+            let (c, w) = xdp_queue_config(Some(bad));
+            assert_eq!(c, d, "{bad}");
+            assert_eq!(
+                w.as_deref(),
+                Some(
+                    format!(
+                        "yipd: warning: YIP_XDP_CHUNK_SIZE={bad} ignored (2048 or 4096); \
+                         using 4096"
+                    )
+                    .as_str()
+                )
+            );
+        }
+    }
+
+    #[test]
+    fn setup_xdp_opens_the_configured_interface_and_sums_it_up() {
+        assert_eq!(chunks_per_queue(&XskQueueConfig::default()), 4096);
+        assert_eq!(
+            chunks_per_queue(&XskQueueConfig {
+                ring_size: 512,
+                chunk_size: 2048
+            }),
+            1024
+        );
+
+        let config = xdp_config("xdp=true\nxdp_ifname=eth7\nxdp_mode=native\n");
+        let mut seen = None;
+        let (dp, s) = setup_xdp(&config, |ifname, mode, flags, cfg| {
+            seen = Some((ifname.to_string(), mode.map(str::to_string), flags, cfg));
+            Ok(("the data path", opened()))
+        })
+        .expect("the data path opened");
+        assert_eq!(dp, "the data path");
+        assert_eq!(s, summary(XskBindMode::Copy));
+        assert_eq!(
+            seen,
+            Some((
+                "eth7".to_string(),
+                Some("native".to_string()),
+                4,
+                XskQueueConfig::default()
+            ))
+        );
+
+        // No mode: auto (flags 0).
+        let config = xdp_config("xdp=true\nxdp_ifname=eth7\n");
+        let (_, s) = setup_xdp(&config, |_, mode, flags, _| {
+            assert_eq!((mode, flags), (None, 0));
+            Ok(((), opened()))
+        })
+        .expect("the data path opened");
+        assert_eq!(s.configured_mode, crate::control::XdpMode::Auto);
+
+        // A failure to open leaves the kernel socket.
+        let config = xdp_config("xdp=true\nxdp_ifname=eth7\nxdp_mode=native\n");
+        let r = setup_xdp::<()>(&config, |_, _, _, _| {
+            Err(io::Error::other("no such device"))
+        });
+        assert!(r.is_none());
     }
 }

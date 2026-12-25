@@ -748,6 +748,9 @@ pub(crate) fn run_relay_tls(
     let start = Instant::now();
 
     loop {
+        if manager.should_stop() {
+            return Ok(());
+        }
         let ready = poller.wait(TICK_MS)?;
         let now_ms = u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX);
 
@@ -883,6 +886,7 @@ mod tests {
         cert.ca_sig = ca.sign(&cert_signing_body(&cert)).to_bytes();
 
         let root_set = yip_membership::RootSet {
+            pq_keys: Default::default(),
             roots: vec![],
             version: 0,
             ca_sig: [0u8; 64],

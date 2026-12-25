@@ -1,6 +1,7 @@
 [workspace]
 resolver = "2"
 members = ["crates/*", "bin/*"]
+exclude = ["fuzz"]
 
 [workspace.package]
 version = "0.2.1"
@@ -26,6 +27,7 @@ yip-obf = { version = "0.2.1", path = "crates/yip-obf" }
 yip-utls = { version = "0.2.1", path = "crates/yip-utls" }
 yip-verify = { path = "crates/yip-verify" }
 yip-proto = { version = "0.2.1", path = "crates/yip-proto" }
+yip-dns = { version = "0.2.1", path = "crates/yip-dns" }
 yip-ca = { version = "0.2.1", path = "bin/yip-ca" }
 
 blake3 = { version = "1.8", default-features = false, features = ["zeroize"] }
@@ -41,7 +43,8 @@ as_ptr_cast_mut = "warn"
 as_underscore = "warn"
 borrow_as_ptr = "warn"
 implicit_clone = "warn"
-undocumented_unsafe_blocks = "warn"
+multiple_unsafe_ops_per_block = "deny"
+undocumented_unsafe_blocks = "deny"
 unicode_not_nfc = "warn"
 unused_async = "deny"
 wildcard_dependencies = "deny"
@@ -57,3 +60,4 @@ single_use_lifetimes = "warn"
 unexpected_cfgs = { level = "warn", check-cfg = ['cfg(loom)', 'cfg(kani)'] }
 unused_lifetimes = "warn"
 unused_macro_rules = "warn"
+unsafe_op_in_unsafe_fn = "deny"

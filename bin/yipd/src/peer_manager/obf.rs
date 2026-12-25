@@ -59,6 +59,44 @@ impl PeerManager {
         self.deobf_ingress_at(src, dg, 0)
     }
 
+    /// Refresh the 1-second roaming-trial budget window and read the obfuscated
+    /// envelope of `dg` once (#481). Both [`deobf_ingress_at`] and worker-shard
+    /// dispatch ([`on_udp_for_shard`]) go through this so forwarding and
+    /// receiving share one reading and cannot disagree.
+    pub(super) fn read_envelope_budgeted(
+        &mut self,
+        src: SocketAddr,
+        dg: &[u8],
+        now_ms: u64,
+    ) -> Reading {
+        if now_ms.saturating_sub(self.roam_window_start_ms) >= 1_000 {
+            self.roam_window_start_ms = now_ms;
+            self.roam_keys_tried = 0;
+        }
+        let mut budget = ROAM_TRIAL_KEYS_PER_SEC.saturating_sub(self.roam_keys_tried);
+        let reading = self.read_envelope(src, dg, &mut budget);
+        self.roam_keys_tried = ROAM_TRIAL_KEYS_PER_SEC - budget;
+        reading
+    }
+
+    /// Finish unmasking `dg` using a [`Reading`] already produced by
+    /// [`read_envelope_budgeted`](Self::read_envelope_budgeted) (#481).
+    pub(super) fn finish_deobf_reading(&mut self, reading: Reading, dg: &[u8]) -> Option<Vec<u8>> {
+        let (key, ptype) = match reading {
+            Reading::Session { idx, key, ptype } => {
+                self.note_session_recv(idx, ptype);
+                (key, ptype)
+            }
+            Reading::Network { key, ptype } => (key, ptype),
+            Reading::NoMatch | Reading::OverBudget => return None,
+        };
+        if ptype == yip_obf::JUNK_TYPE {
+            return None; // idle-cover decoy: inert, dropped
+        }
+        let (ptype, body) = yip_obf::deobfuscate(&key, dg)?;
+        Some(reassemble(ptype, &body))
+    }
+
     /// [`deobf_ingress`](Self::deobf_ingress) at `now_ms`: unmask `dg` with
     /// the key [`read_envelope`](Self::read_envelope) picks. Junk is dropped.
     ///
@@ -73,30 +111,8 @@ impl PeerManager {
         dg: &[u8],
         now_ms: u64,
     ) -> Option<Vec<u8>> {
-        if now_ms.saturating_sub(self.roam_window_start_ms) >= 1_000 {
-            self.roam_window_start_ms = now_ms;
-            self.roam_keys_tried = 0;
-        }
-        let mut budget = ROAM_TRIAL_KEYS_PER_SEC.saturating_sub(self.roam_keys_tried);
-        let reading = self.read_envelope(src, dg, &mut budget);
-        self.roam_keys_tried = ROAM_TRIAL_KEYS_PER_SEC - budget;
-        let (key, ptype) = match reading {
-            Reading::Session { idx, key, ptype } => {
-                self.note_session_recv(idx, ptype);
-                (key, ptype)
-            }
-            Reading::Network { key, ptype } => (key, ptype),
-            Reading::NoMatch => return None,
-            Reading::OverBudget => {
-                self.metrics.record_drop(1);
-                return None;
-            }
-        };
-        if ptype == yip_obf::JUNK_TYPE {
-            return None; // idle-cover decoy: inert, dropped
-        }
-        let (ptype, body) = yip_obf::deobfuscate(&key, dg)?;
-        Some(reassemble(ptype, &body))
+        let reading = self.read_envelope_budgeted(src, dg, now_ms);
+        self.finish_deobf_reading(reading, dg)
     }
 
     /// Which key wrapped `dg`, and the type it reads. The receive path
@@ -136,6 +152,11 @@ impl PeerManager {
         dg: &[u8],
         roam_budget: &mut u32,
     ) -> Reading {
+        // Short/empty datagrams can never carry a valid obfuscation envelope;
+        // return early so they cannot burn the roaming trial budget (#481).
+        if dg.len() < yip_obf::MIN_ENVELOPE {
+            return Reading::NoMatch;
+        }
         // (a) established peer whose endpoint matches src.
         let known = self.established_at(src);
         if let Some(reading) =
@@ -374,6 +395,15 @@ impl PeerManager {
                 } else {
                     random_pad(obf_pad_max(ptype, d.bytes.len()))
                 };
+                // #566: a cookie reply must stay no larger than the Init it
+                // answers, so its padding is drawn within that bound (never
+                // drawn wide and then clamped, which would pile replies up
+                // at the cap).
+                let pad = if ptype == PacketType::HandshakeCookie as u8 {
+                    self.cookie_reply_pad(raw_wire, defense_active)
+                } else {
+                    pad
+                };
                 if yip_obf::obfuscate_into(&key, ptype, &d.bytes[1..], pad, &mut self.obf_scratch) {
                     std::mem::swap(&mut d.bytes, &mut self.obf_scratch);
                     if ptype == yip_obf::JUNK_TYPE {
@@ -391,6 +421,38 @@ impl PeerManager {
                 }
             }
         });
+    }
+
+    /// #566: the padding of an obfuscated cookie reply whose unpadded wire
+    /// length is `raw_wire`. Uniform up to [`COOKIE_REPLY_MAX_WIRE`] (or the
+    /// Init's length, if smaller). With traffic-defense buckets, a bucket
+    /// drawn uniformly from those that fit under that bound, else from
+    /// those no larger than the Init, so the reply stays on a bucket. Only
+    /// when no bucket fits under the Init's length is it padded off-bucket.
+    /// The Init's length is its plaintext length (`cookie_reply_cap`),
+    /// which its own obfuscation only adds to.
+    pub(super) fn cookie_reply_pad(&mut self, raw_wire: usize, defense_active: bool) -> usize {
+        let limit = self.cookie_reply_cap.max(raw_wire);
+        let soft = COOKIE_REPLY_MAX_WIRE.min(limit).max(raw_wire);
+        if defense_active {
+            let fits = |hi: usize, buckets: &[usize]| -> Vec<usize> {
+                buckets
+                    .iter()
+                    .copied()
+                    .filter(|&b| b >= raw_wire && b <= hi)
+                    .collect()
+            };
+            let mut choices = fits(soft, &self.traffic_defense.buckets);
+            if choices.is_empty() {
+                choices = fits(limit, &self.traffic_defense.buckets);
+            }
+            if !choices.is_empty() {
+                let last = u64::try_from(choices.len() - 1).unwrap_or(0);
+                let i = usize::try_from(self.junk_rng.gen_range(0, last)).unwrap_or(0);
+                return choices[i] - raw_wire;
+            }
+        }
+        random_pad(soft - raw_wire)
     }
 
     /// Obfuscate egress datagrams and apply micro-jitter scheduling to outbound data datagrams.
@@ -468,6 +530,7 @@ impl PeerManager {
             fate: 0,
             dst,
             bytes: pkt,
+            df_clear: false,
         }];
         self.obf_egress(&mut dgs);
         dgs.pop().map(|d| d.bytes).unwrap_or_default()
@@ -569,8 +632,11 @@ mod tests {
             PacketType::HandshakeInit,
             PacketType::HandshakeResp,
             PacketType::HandshakeFrag,
+            PacketType::HandshakeCookie,
+            PacketType::HandshakeInitCookie,
         ] {
             assert!(!is_session_type(t as u8), "type {}", t as u8);
+            assert!(is_handshake_type(t as u8), "type {}", t as u8);
         }
         assert!(!is_session_type(yip_obf::JUNK_TYPE));
     }
@@ -820,6 +886,7 @@ mod tests {
                     fate: 0,
                     dst,
                     bytes,
+                    df_clear: false,
                 })
                 .collect();
         assert!(dgs.len() > 1, "the handshake must actually be fragmented");
@@ -1140,6 +1207,9 @@ mod tests {
         let pubkey = pm.peers[0].pubkey;
         next || !pm.route_table_v4.cert_routes_for(&pubkey).is_empty()
             || !pm.drain_new_epochs().is_empty()
+            || pm
+                .drain_shard_msgs()
+                .any(|m| matches!(m, crate::sharding::ShardMsg::SessionEpoch(_)))
     }
 
     /// Any type the old worker check kept on the worker, at a nonce where the
@@ -1504,7 +1574,7 @@ mod tests {
         );
         let dp0 = fake_established_dataplane(300, ep0);
         let dp1 = fake_established_dataplane(301, ep1);
-        let (codec1, recv_cipher1, recv_phase1, _) = dp1.inbound_worker_keys();
+        let (codec1, recv_cipher1, recv_phase1) = dp1.inbound_worker_keys();
         let epochs0 = crate::epoch::EpochSet::new(Box::new(dp0), 0);
         let epochs1 = crate::epoch::EpochSet::new(Box::new(dp1), 0);
         let epoch1 = epochs1.epoch();
@@ -1528,10 +1598,6 @@ mod tests {
             codec: codec1,
             recv_cipher: recv_cipher1,
             recv_phase: recv_phase1,
-            bulk_symbol_size: 1200,
-            default_symbol_size: 1200,
-            realtime_symbol_size: 1200,
-            ack_symbol_size: 1200,
             result: InboundResult::Opened {
                 peer_idx: 1,
                 peer_pk: pk1,
@@ -1560,5 +1626,125 @@ mod tests {
             matches!(disp2, yip_io::poll::DispatchOut::None),
             "removed peer must drop preopened item cleanly"
         );
+    }
+
+    #[test]
+    fn on_udp_for_shard_forwards_control_and_delivers_data_in_one_read() {
+        let (mut pm_a, mut pm_b, ep_a, _ep_b, _kp_a, _kp_b) =
+            established_pm_pair_with_obf(0, [0x42u8; 32]);
+
+        // 1. Obfuscated handshake init on worker shard 1 -> ForwardToShard0.
+        let net_key = pm_b.obf_key.expect("obf_key");
+        let init_obf =
+            yip_obf::obfuscate(&net_key, PacketType::HandshakeInit as u8, &[0x42; 32], 64)
+                .expect("obfuscate init");
+        assert!(matches!(
+            pm_b.on_udp_for_shard(1, ep_a, &init_obf, 100),
+            ShardUdpOutcome::ForwardToShard0
+        ));
+
+        // 2. Real obfuscated encrypted data packet on worker shard 1 -> Local(Tun(...)) in one read.
+        let mut inner = vec![0u8; 48];
+        inner[0] = 0x60;
+        let dgs = pm_a.on_tun(&inner, 100);
+        assert!(!dgs.is_empty(), "sender must emit obfuscated data datagram");
+        let mut delivered = false;
+        for dg in dgs {
+            match pm_b.on_udp_for_shard(1, ep_a, &dg.bytes, 100) {
+                ShardUdpOutcome::Local(DispatchOut::Tun(pkt)) => {
+                    assert_eq!(pkt, inner);
+                    delivered = true;
+                }
+                ShardUdpOutcome::Local(DispatchOut::TunBatch(batch)) => {
+                    assert!(batch.iter().any(|p| p == &inner));
+                    delivered = true;
+                }
+                ShardUdpOutcome::Local(DispatchOut::Both(tun, _)) => {
+                    assert_eq!(tun, inner);
+                    delivered = true;
+                }
+                ShardUdpOutcome::ForwardToShard0 => {
+                    panic!("obfuscated data packet must be handled locally on worker shard");
+                }
+                ShardUdpOutcome::Local(_) => {}
+            }
+        }
+        assert!(
+            delivered,
+            "worker shard must deliver obfuscated data locally"
+        );
+
+        // 3. Shard 0 always handles locally (never returns ForwardToShard0).
+        assert!(matches!(
+            pm_b.on_udp_for_shard(0, ep_a, &init_obf, 101),
+            ShardUdpOutcome::Local(_)
+        ));
+
+        // 4. Short datagrams (< MIN_ENVELOPE) short-circuit without burning roam_budget (#481).
+        let stranger: SocketAddr = "198.51.100.99:40000".parse().unwrap();
+        let mut budget = 64u32;
+        assert!(matches!(
+            pm_b.read_envelope(stranger, &[0u8; 5], &mut budget),
+            Reading::NoMatch
+        ));
+        assert_eq!(
+            budget, 64,
+            "sub-envelope datagram must not debit roam_budget"
+        );
+
+        // 5. Exact MIN_ENVELOPE (11-byte) valid envelope is still accepted (kills `<` -> `<=`).
+        let min_junk = yip_obf::obfuscate(&net_key, yip_obf::JUNK_TYPE, &[], 0)
+            .expect("obfuscate min envelope");
+        assert_eq!(min_junk.len(), yip_obf::MIN_ENVELOPE);
+        assert!(matches!(
+            pm_b.read_envelope(stranger, &min_junk, &mut budget),
+            Reading::Network {
+                ptype: yip_obf::JUNK_TYPE,
+                ..
+            }
+        ));
+
+        // 6. Session-key EncryptedControl on worker shard -> ForwardToShard0.
+        let sess_key = pm_b
+            .obf_key_for_egress(ep_a, PacketType::EncryptedControl as u8)
+            .expect("session obf_key");
+        let ctrl_obf = yip_obf::obfuscate(
+            &sess_key,
+            PacketType::EncryptedControl as u8,
+            &[0x11; 24],
+            32,
+        )
+        .expect("obfuscate encrypted control");
+        assert!(matches!(
+            pm_b.on_udp_for_shard(1, ep_a, &ctrl_obf, 102),
+            ShardUdpOutcome::ForwardToShard0
+        ));
+
+        // 7. Rendezvous server traffic on worker shard -> ForwardToShard0.
+        let rdv_addr: SocketAddr = "203.0.113.50:4444".parse().unwrap();
+        pm_b.rdv_server_addrs.push(rdv_addr);
+        assert!(matches!(
+            pm_b.on_udp_for_shard(1, rdv_addr, &[0x01, 0x02, 0x03], 103),
+            ShardUdpOutcome::ForwardToShard0
+        ));
+
+        // 8. Unmatched/short datagram on worker shard -> Local(DispatchOut::None).
+        assert!(matches!(
+            pm_b.on_udp_for_shard(1, stranger, &[0u8; 5], 104),
+            ShardUdpOutcome::Local(DispatchOut::None)
+        ));
+
+        // 9. Plaintext (obf_key = None) control -> ForwardToShard0; data -> Local.
+        pm_b.obf_key = None;
+        let plain_init = [PacketType::HandshakeInit as u8; 16];
+        assert!(matches!(
+            pm_b.on_udp_for_shard(1, ep_a, &plain_init, 105),
+            ShardUdpOutcome::ForwardToShard0
+        ));
+        let plain_data = [PacketType::Data as u8; 16];
+        assert!(matches!(
+            pm_b.on_udp_for_shard(1, ep_a, &plain_data, 106),
+            ShardUdpOutcome::Local(_)
+        ));
     }
 }

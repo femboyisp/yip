@@ -80,6 +80,7 @@ fn timings() -> MoveTimings {
 /// A version-`version` root set listing `ca`, signed by `signer`.
 fn root_set(ca: &SigningKey, signer: &SigningKey, version: u64) -> RootSet {
     let mut rs = RootSet {
+        pq_keys: Default::default(),
         roots: vec![(ca.verifying_key().to_bytes(), sa("192.0.2.1:4000"))],
         version,
         ca_sig: [0u8; 64],
@@ -679,6 +680,7 @@ impl World {
                             fate: 0,
                             dst: to,
                             bytes,
+                            df_clear: false,
                         },
                     ));
                 }

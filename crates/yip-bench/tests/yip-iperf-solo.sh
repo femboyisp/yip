@@ -46,7 +46,6 @@ pq_public_key=${PQ_PUB_B}
 listen=${VA_IP}:${PORT_A}
 peer_endpoint=${VB_IP}:${PORT_B}
 device=${TUN_DEV}
-initiate=false
 EOF
 cat > "$TMP/b.conf" <<EOF
 local_private=${PRIV_B}
@@ -56,7 +55,6 @@ pq_public_key=${PQ_PUB_A}
 listen=${VB_IP}:${PORT_B}
 peer_endpoint=${VA_IP}:${PORT_A}
 device=${TUN_DEV}
-initiate=true
 EOF
 
 echo "[netns]"

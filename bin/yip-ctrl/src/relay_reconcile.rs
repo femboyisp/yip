@@ -1153,6 +1153,7 @@ mod tests {
     fn rootset_hex(signer: &SigningKey) -> String {
         let addr = "192.0.2.1:4000".parse().unwrap();
         let mut rs = RootSet {
+            pq_keys: Default::default(),
             roots: vec![(signer.verifying_key().to_bytes(), addr)],
             version: 1,
             ca_sig: [0u8; 64],
@@ -1853,6 +1854,7 @@ mod tests {
         let k = key(1);
         let addr = "192.0.2.1:4000".parse().unwrap();
         let mut rs = RootSet {
+            pq_keys: Default::default(),
             roots: vec![(k.verifying_key().to_bytes(), addr)],
             version: 2,
             ca_sig: [0u8; 64],

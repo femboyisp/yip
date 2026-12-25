@@ -15,8 +15,12 @@ on:
 permissions:
   contents: read
 
+# A newer push to a PR cancels the older run. Every other run gets its own
+# group: per commit for pushes and schedules, per run for manual dispatches.
+# With cancel-in-progress off, a run sharing a group would still cancel a
+# *pending* one, so a merge or a nightly run could drop another commit's run.
 concurrency:
-  group: ci-${{ github.ref }}
+  group: ci-${{ github.event_name }}-${{ github.ref }}-${{ github.event_name == 'pull_request' && 'pr' || github.event_name == 'workflow_dispatch' && github.run_id || github.sha }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
@@ -64,6 +68,33 @@ jobs:
             exit 1
           fi
 
+  # A docs-only pull request still has its yipd configs checked against the
+  # parser (#567): build-test, which runs this test otherwise, is skipped.
+  docs-config-keys:
+    needs: changes
+    if: needs.changes.outputs.code != 'true'
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Cache Cargo registry and build artifacts
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry/index/
+            ~/.cargo/registry/cache/
+            ~/.cargo/git/db/
+            target/
+          key: ${{ runner.os }}-ci-docs-config-keys-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-ci-docs-config-keys-
+      - name: Install build prerequisites (BoringSSL needs cmake + libclang)
+        run: |
+          sudo rm -f /etc/apt/sources.list.d/microsoft-prod.* && sudo apt-get update
+          sudo apt-get install -y --no-install-recommends cmake clang libclang-dev pkg-config
+      - name: Every yipd config in the docs parses
+        run: scripts/require-tests.sh -- cargo test -p yipd --test config_files_test
+
   build-test:
     needs: changes
     if: needs.changes.outputs.code == 'true'
@@ -95,8 +126,16 @@ jobs:
           python3 crates/yip-bench/tests/test_graphs.py
           python3 crates/yip-bench/generate-graphs.py --check
           python3 crates/yip-bench/generate-wire-format.py --check
+      - name: Benchmark charts and WAN tables come from measured data only
+        run: |
+          python3 crates/yip-bench/tests/test_graphs.py
+          bash crates/yip-bench/wan/tests/test-collect.sh
+          bash crates/yip-bench/wan/tests/test-check-measured.sh
+          python3 crates/yip-bench/wan/check_measured.py
       - name: Benchmark script warm-up and failure handling (fake commands, no root)
         run: bash crates/yip-bench/tests/test-warmup.sh
+      - name: Benchmark netem helpers (fake ip and tc; real netem runs in netem-real)
+        run: bash crates/yip-bench/tests/test-netem-lib.sh
       - name: Clippy
         run: cargo clippy --workspace --all-targets -- -D warnings
       - name: Build
@@ -108,17 +147,93 @@ jobs:
         # forces them to skip; it is unset in the privileged jobs and locally.
         env:
           YIP_SKIP_PRIVILEGED_TESTS: "1"
-        run: cargo test --workspace
+        run: scripts/require-tests.sh -- cargo test --workspace
+      # The shipped binaries are release builds, and the optimizer is what can
+      # turn a constant-time comparison back into an early exit: run the
+      # constant-time tests in release too.
+      - name: Constant-time tests (release)
+        run: scripts/require-tests.sh --each -- cargo test --release -p yip-crypto --test constant_time_tests
+      # zero_alloc_hotpath has no libtest harness (no filters, no "running N
+      # tests" line), so scripts/require-tests.sh does not apply to it.
       - name: DHAT zero-allocation hotpath gate
         run: cargo test -p yip-bench --test zero_alloc_hotpath
+      # scripts/require-tests.sh fails a step whose test filters match nothing
+      # (libtest would print "running 0 tests" and pass).
       - name: Loom weak-memory SPSC verification
-        run: RUSTFLAGS="--cfg loom" cargo test --package yip-io --test loom_spsc
+        run: RUSTFLAGS="--cfg loom" scripts/require-tests.sh --each -- cargo test --package yip-io --test loom_spsc
+      # Miri runs a chosen subset; timings are from a local run for #490.
+      # yip-crypto: only the pure-Rust parts. ring (the session AEAD, keypair and
+      # handshake RNG) is C/asm, so Miri stops at its first foreign call
+      # (`OPENSSL_cpuid_setup`); every session/handshake/wycheproof-AEAD test that
+      # opens or seals a frame is skipped. ML-KEM and X25519 work passes but takes
+      # 1-2 min per test, so pqnoise, fips203, wycheproof_x25519, the PQ zeroize
+      # test and one ~9 min sized-replay case are skipped too. constant_time is a
+      # wall-clock timing test (no unsafe) whose timings mean nothing under Miri.
+      # yip-transport: pmtu/plpmtu (the `pmtu::` filter matches both),
+      # counter_map, feedback, reorder and classify (seconds each), gf256 (~2 min)
+      # and the FEC `seen_mask` bitset tests. Left to the normal test job: rs:: and
+      # lossdetect:: (over 15 min each), flow/rtt/retxbuf (~3 min each), control
+      # (~2 min) and the rest of fec:: (~12 min). Miri reports no SIMD target
+      # features, so the SIMD RS kernels never run here, only their scalar
+      # fallbacks.
       - name: Miri strict-provenance memory check
+        shell: bash
         run: |
+          set -euo pipefail
           rustup toolchain install nightly --component miri
-          cargo +nightly miri test --package yip-wire --package yip-verify
+          # miri <min> <cargo test args...>: run under Miri and fail if fewer than
+          # <min> tests passed, so a renamed or moved test cannot silently drop
+          # out of this check. Raise a minimum when adding tests to a command.
+          miri() {
+            local min=$1
+            shift
+            local log
+            log=$(mktemp)
+            cargo +nightly miri test "$@" 2>&1 | tee "$log"
+            local ran
+            ran=$(sed -nE 's/^test result: ok\. ([0-9]+) passed.*/\1/p' "$log" | awk '{ s += $1 } END { print s + 0 }')
+            if [ "$ran" -lt "$min" ]; then
+              echo "::error::Miri ran $ran tests, expected at least $min: cargo miri test $*"
+              return 1
+            fi
+          }
+          miri 53 --package yip-wire --package yip-verify
+          miri 10 --package yip-crypto --test symmetric_tests --test zeroize_tests -- --skip test_zeroize_pq_decaps_key_on_drop
+          miri 1 --package yip-crypto --test adaptive_replay_test -- test_adaptive_replay_profile_sizing_and_promotion
+          miri 26 --package yip-crypto --lib -- replay_window promote_to_high_throughput split_wire_counter session::growing_tests session::layout_tests session::sized_tests --skip a_session_knows_who_shares_its_replay --skip a_session_reports_its_replay_size --skip a_wrong_size_drops_but_never_accepts_a_replay --skip sized_to_the_peer_accepts_each_counter_once --skip forged_frame_does_not_advance_replay_window
+          miri 15 --package yip-io --test ack_coalesce_test --test spsc_test -- --skip concurrent_producer_consumer_stress
+          miri 2 --package yip-io --test umem_test -- --exact test_fill_and_completion_rings test_ring_wraparound_batch_operations
+          miri 24 --package yip-transport --lib pmtu::
+          miri 5 --package yip-transport --lib counter_map::
+          miri 30 --package yip-transport --lib -- gf256:: feedback:: reorder:: classify:: fec::tests::test_is_seen_and_mark_seen_bounds fec::tests::duplicate_index_is_deduped_not_double_counted
+          miri 70 --package yip-io --lib af_xdp::
+          miri 1 --package yip-io --lib gso::tests::udp_segment_cmsg
         env:
           MIRIFLAGS: "-Zmiri-strict-provenance -Zmiri-symbolic-alignment-check -Zmiri-disable-isolation"
+
+  # The real-netem half of test-netem-lib.sh: every run-chaos-compare.sh
+  # profile on a real wire, and the GSO batch check's positive control. Needs
+  # root and network namespaces, which build-test's container lacks;
+  # NETEM_REAL=1 fails it rather than skipping when netem can't run.
+  netem-real:
+    needs: changes
+    if: needs.changes.outputs.code == 'true'
+    name: Benchmark netem profiles keep their stated rates (real netem, root)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install iproute2, ethtool, python3
+        run: |
+          sudo rm -f /etc/apt/sources.list.d/microsoft-prod.* && sudo apt-get update
+          sudo apt-get install -y --no-install-recommends iproute2 ethtool python3 kmod
+          sudo modprobe -a sch_netem sch_tbf bridge veth || true
+      # The receiver's backlog must hold a 50,000 packets/s blast: a frame it
+      # has no room for drops outside netem, which voids the cell.
+      - name: Raise netdev_max_backlog
+        run: sudo sysctl -w net.core.netdev_max_backlog=10000
+      - name: test-netem-lib.sh as root, real netem required
+        run: sudo env NETEM_REAL=1 bash crates/yip-bench/tests/test-netem-lib.sh
 
   wan-harness:
     needs: changes
@@ -149,8 +264,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
-      # taiki-e/install-action is not mirrored on this Forgejo instance; install
-      # the tool directly instead of via the composite action.
+      # Installed with cargo rather than a prebuilt-binary action.
       - name: Cache cargo-shear binary
         uses: actions/cache@v4
         with:
@@ -168,8 +282,8 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
-      # EmbarkStudios/cargo-deny-action is not mirrored on this Forgejo instance;
-      # install and run cargo-deny directly (same default `cargo deny check`).
+      # Installed and run with cargo rather than cargo-deny-action (same
+      # default `cargo deny check`).
       - name: Cache cargo-deny binary
         uses: actions/cache@v4
         with:

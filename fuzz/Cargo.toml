@@ -1,0 +1,122 @@
+[package]
+name = "yip-fuzz"
+version = "0.0.0"
+publish = false
+edition = "2021"
+license = "AGPL-3.0-or-later"
+
+[package.metadata]
+cargo-fuzz = true
+
+[workspace]
+
+[dependencies]
+libfuzzer-sys = "0.4"
+serde_json = "1"
+yip-dns = { path = "../crates/yip-dns" }
+yip-membership = { path = "../crates/yip-membership" }
+yip-obf = { path = "../crates/yip-obf" }
+yip-proto = { path = "../crates/yip-proto" }
+yip-rendezvous = { path = "../crates/yip-rendezvous" }
+yip-transport = { path = "../crates/yip-transport" }
+yip-utls = { path = "../crates/yip-utls" }
+yip-wire = { path = "../crates/yip-wire" }
+yipd = { path = "../bin/yipd" }
+
+[[bin]]
+name = "fuzz_wire_decode"
+path = "fuzz_targets/fuzz_wire_decode.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_obf_decode"
+path = "fuzz_targets/fuzz_obf_decode.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_membership_decode"
+path = "fuzz_targets/fuzz_membership_decode.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_proto_decode"
+path = "fuzz_targets/fuzz_proto_decode.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_fec_reassemble"
+path = "fuzz_targets/fuzz_fec_reassemble.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_rendezvous_decode"
+path = "fuzz_targets/fuzz_rendezvous_decode.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_reality_client_hello"
+path = "fuzz_targets/fuzz_reality_client_hello.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_utls_server_hello"
+path = "fuzz_targets/fuzz_utls_server_hello.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_handshake_reassembly"
+path = "fuzz_targets/fuzz_handshake_reassembly.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_handshake_payload"
+path = "fuzz_targets/fuzz_handshake_payload.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_transport_control"
+path = "fuzz_targets/fuzz_transport_control.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_yip_sig_header"
+path = "fuzz_targets/fuzz_yip_sig_header.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_dns_query"
+path = "fuzz_targets/fuzz_dns_query.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_cookie_decode"
+path = "fuzz_targets/fuzz_cookie_decode.rs"
+test = false
+doc = false
+bench = false

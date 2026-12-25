@@ -31,21 +31,31 @@ name: wan-benchmark
           - ab
         default: 'both'
 
-permissions:
-  contents: write
-  pull-requests: write
+# Job-level grants only: the benchmark job (which holds the AWS/SSH secrets and
+# runs the repository's scripts) can read and nothing more; only the small
+# results job below can push a branch and open a PR.
+permissions: {}
 
 jobs:
   wan-benchmark:
     runs-on: ubuntu-22.04
-    environment: benchmark-approval
+    # The wan-aws environment gates when this job runs: a required reviewer
+    # approves each run, and only main may deploy to it. It holds no secrets;
+    # the job reads the repository-level AWS secrets. results-pr holds no
+    # secrets and uses no environment.
+    environment: wan-aws
+    permissions:
+      contents: read
+    outputs:
+      skip: ${{ steps.check-secrets.outputs.skip }}
+      # true only for a run whose benchmark, reduction and measured-data
+      # check all succeeded: results-pr proposes nothing else.
+      publish: ${{ steps.measured.outcome == 'success' && 'true' || 'false' }}
     steps:
       - name: checkout repository
         uses: actions/checkout@v4
         with:
-          fetch-depth: 0
-          ref: ${{ github.event.pull_request.head.ref || github.ref }}
-          repository: ${{ github.event.pull_request.head.repo.full_name || github.repository }}
+          persist-credentials: false
 
       - name: check secrets availability
         id: check-secrets
@@ -62,21 +72,37 @@ jobs:
           REGION_A="${INPUT_REGION_A:-us-east-1}"
           REGION_B="${INPUT_REGION_B:-us-west-2}"
 
-          echo "mode=$MODE" >> "$GITHUB_OUTPUT"
-          echo "region_a=$REGION_A" >> "$GITHUB_OUTPUT"
-          echo "region_b=$REGION_B" >> "$GITHUB_OUTPUT"
+          # Free-text inputs reach GITHUB_OUTPUT and the AWS scripts: accept
+          # only region-shaped values (bash =~ matches the whole string, so a
+          # value with a newline cannot smuggle in extra output lines).
+          region_re='^[a-z]{2}(-[a-z]+)+-[0-9]$'
+          for region in "$REGION_A" "$REGION_B"; do
+            if ! [[ "$region" =~ $region_re ]]; then
+              echo "::error::invalid AWS region input (expected e.g. us-east-1)"
+              exit 1
+            fi
+          done
 
+          {
+            echo "mode=$MODE"
+            echo "region_a=$REGION_A"
+            echo "region_b=$REGION_B"
+          } >> "$GITHUB_OUTPUT"
+
+          # A dispatch whose credentials are missing fails rather than passing
+          # green without benchmarking. skip=true still keeps the always()
+          # steps below (artifact upload, teardown) from running.
           if [ "$MODE" = "aws" ]; then
             if [ -z "$AWS_ACCESS_KEY_ID" ] || [ -z "$AWS_SECRET_ACCESS_KEY" ]; then
-              echo "::notice::AWS credentials (AWS_ACCESS_KEY_ID / AWS_SECRET_ACCESS_KEY) not set; skipping WAN benchmark."
+              echo "::error::AWS_ACCESS_KEY_ID / AWS_SECRET_ACCESS_KEY repository secrets are not set."
               echo "skip=true" >> "$GITHUB_OUTPUT"
-              exit 0
+              exit 1
             fi
           elif [ "$MODE" = "static" ]; then
             if [ -z "$WAN_HOST_A" ] || [ -z "$WAN_SSH_KEY" ]; then
-              echo "::notice::Static WAN credentials (WAN_HOST_A / WAN_SSH_KEY) not set; skipping WAN benchmark."
+              echo "::error::Static mode needs WAN_HOST_A and WAN_SSH_KEY secrets, which are not set."
               echo "skip=true" >> "$GITHUB_OUTPUT"
-              exit 0
+              exit 1
             fi
           else
             echo "::error::Unknown mode: $MODE"
@@ -90,7 +116,7 @@ jobs:
 
       - name: configure aws credentials
         if: steps.check-secrets.outputs.skip != 'true' && steps.check-secrets.outputs.mode == 'aws'
-        uses: aws-actions/configure-aws-credentials@v4
+        uses: aws-actions/configure-aws-credentials@7474bc4690e29a8392af63c5b98e7449536d5c3a # v4.3.1
         with:
           aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
           aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
@@ -99,10 +125,13 @@ jobs:
       - name: spin up ephemeral aws instances
         if: steps.check-secrets.outputs.skip != 'true' && steps.check-secrets.outputs.mode == 'aws'
         timeout-minutes: 20
+        env:
+          REGION_A: ${{ steps.check-secrets.outputs.region_a }}
+          REGION_B: ${{ steps.check-secrets.outputs.region_b }}
         run: |
           bash crates/yip-bench/wan/aws-up.sh \
-            --region-a "${{ steps.check-secrets.outputs.region_a }}" \
-            --region-b "${{ steps.check-secrets.outputs.region_b }}" \
+            --region-a "$REGION_A" \
+            --region-b "$REGION_B" \
             --ssh-user root
 
       - name: configure static wan hosts
@@ -140,7 +169,7 @@ jobs:
         timeout-minutes: 45
         run: bash crates/yip-bench/wan/provision.sh
 
-      # Step time limits: 20 + 45 + 260 + 15 (AWS teardown) + 10 = 350
+      # Step time limits: 20 + 45 + 260 + 15 (AWS teardown) + 10 + 5 = 355
       # minutes at most, inside the job's 6 h limit. The benchmark step takes
       # about 210 min without retries.
       - name: run benchmark matrix
@@ -157,10 +186,13 @@ jobs:
       # hosts.
       - name: teardown aws instances
         if: always() && steps.check-secrets.outputs.skip != 'true' && steps.check-secrets.outputs.mode == 'aws'
-        # Fails, keeping the session file, unless every instance of the run
-        # (session ids and the run's tag) is confirmed terminated; it sends
-        # every terminate request first and retries by itself. They also end
-        # by themselves at the latest after aws-up.sh's --max-lifetime-min.
+        # No `|| true`: aws-down.sh fails, keeping the session file, unless
+        # every instance of the run (session ids and the run's tag) is
+        # confirmed terminated; it sends every terminate request first and
+        # retries by itself. The session file goes with the runner, so a red
+        # job is the only sign left that an instance needs removing by hand.
+        # The instances also end by themselves after aws-up.sh's
+        # --max-lifetime-min.
         timeout-minutes: 15
         run: bash crates/yip-bench/wan/aws-down.sh
 
@@ -170,9 +202,12 @@ jobs:
         timeout-minutes: 15
         run: bash crates/yip-bench/wan/teardown.sh
 
-      # Also after a benchmark step that hit its limit or was cancelled, so a
-      # paid run is never lost: then the tables are marked incomplete, are
-      # uploaded with the raw files below, and are not committed.
+      # collect.sh prints only what the run's wan.csv, facts.txt and
+      # summary.csv hold: a tunnel the run did not measure gets no row, and
+      # setup facts the run did not record print as "not recorded". It also
+      # runs after a benchmark step that hit its limit or was cancelled, so a
+      # paid run is never lost: then the tables are marked incomplete and
+      # uploaded with the raw files below, and no results PR is opened.
       - name: reduce results
         id: collect
         if: always() && steps.check-secrets.outputs.skip != 'true' && steps.bench.outcome != 'skipped' && steps.bench.outcome != ''
@@ -183,48 +218,124 @@ jobs:
           if [ "$BENCH_OUTCOME" = success ]; then
             bash crates/yip-bench/wan/collect.sh
           else
-            echo "::warning::benchmark step $BENCH_OUTCOME: tables marked incomplete, uploaded, not committed"
+            echo "::warning::benchmark step $BENCH_OUTCOME: tables marked incomplete, uploaded, no results PR"
             INCOMPLETE=1 ALLOW_PARTIAL=1 bash crates/yip-bench/wan/collect.sh || true
           fi
 
-      # A good run is committed even if a teardown above failed.
-      - name: commit results to repository
+      # Refuse to propose results that name a tunnel no committed run
+      # measured, by CSV ID or label, in the snippet, README or RESULTS.md.
+      # Fails, instead of passing, when no tunnel row is found at all.
+      - name: check results come from measured data
+        id: measured
         if: always() && steps.check-secrets.outputs.skip != 'true' && steps.bench.outcome == 'success' && steps.collect.outcome == 'success'
-        env:
-          GH_TOKEN: ${{ github.token }}
+        timeout-minutes: 5
         run: |
-          git config user.name "github-actions[bot]"
-          git config user.email "github-actions[bot]@users.noreply.github.com"
-          python3 crates/yip-bench/generate-graphs.py
-          git add crates/yip-bench/RESULTS.md crates/yip-bench/wan/results/ assets/bench-*.svg README.md
-          if ! git diff --staged --quiet; then
-            git commit -m "bench(wan): record automated WAN benchmark results [skip ci]"
-            echo "Pushing benchmark results to main..."
-            if ! git push origin main 2>/dev/null; then
-              echo "::warning::Direct push to main was blocked by branch protection rules. Creating results PR instead."
-              BRANCH="automated/wan-bench-$(date +%Y%m%d-%H%M%S)"
-              git checkout -b "$BRANCH"
-              git push origin "$BRANCH"
-              gh pr create \
-                --title "bench(wan): record automated WAN benchmark results" \
-                --body "Automated real-world WAN benchmark run results across multi-region testing." \
-                --base main \
-                --head "$BRANCH" || true
-            fi
-          fi
+          python3 crates/yip-bench/tests/test_graphs.py
+          python3 crates/yip-bench/wan/check_measured.py
 
       - name: upload wan benchmark artifacts
         if: always() && steps.check-secrets.outputs.skip != 'true'
         uses: actions/upload-artifact@v4
         with:
           name: wan-benchmark-results
+          # Only the files results-pr uses, plus each run's raw counters and
+          # facts that the tables cite: never the whole results tree, which
+          # also holds the run's tunnel configs and AWS session file.
+          # README.md is not shipped; results-pr splices the snippet itself.
           path: |
             crates/yip-bench/RESULTS.md
-            README.md
-            crates/yip-bench/wan/results/
-            !crates/yip-bench/wan/results/.aws-session.json
-            !crates/yip-bench/wan/results/.*.log
-            !crates/yip-bench/wan/results/.yipconf/
-            !crates/yip-bench/wan/results/.wgconf/
+            crates/yip-bench/wan/results/history.csv
+            crates/yip-bench/wan/results/summary.csv
+            crates/yip-bench/wan/results/readme-snippet.md
+            crates/yip-bench/wan/results/*/wan.csv
+            crates/yip-bench/wan/results/*/facts.txt
+            crates/yip-bench/wan/results/*/netem-raw.tsv
+            crates/yip-bench/wan/results/*/netem-calibration.tsv
           retention-days: 30
           if-no-files-found: ignore
+
+  # Results always land through a pull request: never push to main.
+  # The wan-aws environment's branch policy refuses a dispatch of any branch
+  # but main, so the benchmark job only runs main's code; the ref check below
+  # keeps this job main-only as well.
+  #
+  # This job runs nothing the benchmark job could have changed: it checks out
+  # main itself and copies in only the expected result files from the artifact.
+  #
+  # A PR opened with GITHUB_TOKEN does not trigger other workflows, so the
+  # results PR gets no CI until someone pushes to its branch or closes and
+  # reopens it (no GitHub App token is configured for this repository).
+  #
+  # A complete run is proposed even if a teardown failed afterwards (always());
+  # an incomplete or unchecked one never is (publish).
+  results-pr:
+    needs: wan-benchmark
+    if: always() && github.ref == 'refs/heads/main' && needs.wan-benchmark.outputs.skip != 'true' && needs.wan-benchmark.outputs.publish == 'true'
+    runs-on: ubuntu-22.04
+    permissions:
+      contents: write
+      pull-requests: write
+    steps:
+      - name: checkout repository
+        uses: actions/checkout@v4
+
+      - name: download wan benchmark artifacts
+        uses: actions/download-artifact@v4
+        with:
+          name: wan-benchmark-results
+          path: ${{ runner.temp }}/wan-results
+
+      - name: open results pull request
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RESULTS_DIR: ${{ runner.temp }}/wan-results
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          set -euo pipefail
+          # upload-artifact roots the files at their common ancestor,
+          # crates/yip-bench/. Copy in only the expected regular files:
+          # RESULTS.md, history.csv, summary.csv, readme-snippet.md and each
+          # <run>/ wan.csv, facts.txt, netem-raw.tsv and netem-calibration.tsv,
+          # never a symlink or anything else the artifact might hold.
+          copy_file() {  # src dst
+            if [ -f "$1" ] && [ ! -L "$1" ]; then
+              mkdir -p "$(dirname "$2")"
+              cp "$1" "$2"
+            fi
+          }
+          copy_file "$RESULTS_DIR/RESULTS.md" crates/yip-bench/RESULTS.md
+          copy_file "$RESULTS_DIR/wan/results/history.csv" crates/yip-bench/wan/results/history.csv
+          copy_file "$RESULTS_DIR/wan/results/summary.csv" crates/yip-bench/wan/results/summary.csv
+          copy_file "$RESULTS_DIR/wan/results/readme-snippet.md" crates/yip-bench/wan/results/readme-snippet.md
+          for csv in "$RESULTS_DIR"/wan/results/*/wan.csv; do
+            [ -e "$csv" ] || continue
+            run="$(basename "$(dirname "$csv")")"
+            # Run directories are UTC timestamps (e.g. 20261125T180451Z).
+            if [[ "$run" =~ ^[0-9]{8}T[0-9]{6}Z$ ]]; then
+              for f in wan.csv facts.txt netem-raw.tsv netem-calibration.tsv; do
+                copy_file "$(dirname "$csv")/$f" "crates/yip-bench/wan/results/$run/$f"
+              done
+            fi
+          done
+          # README.md comes from main's checkout; splice the new snippet in.
+          bash crates/yip-bench/wan/sync-readme.sh crates/yip-bench/wan/results/readme-snippet.md README.md
+          # The charts read summary.csv; refuse to propose any table row that
+          # names a tunnel no committed run measured (#561).
+          python3 crates/yip-bench/wan/check_measured.py
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+          python3 crates/yip-bench/generate-graphs.py
+          git add crates/yip-bench/RESULTS.md crates/yip-bench/wan/results/ assets/bench-*.svg README.md
+          if git diff --staged --quiet; then
+            echo "No result changes to propose."
+            exit 0
+          fi
+          BRANCH="automated/wan-bench-$(date -u +%Y%m%d-%H%M%S)"
+          git checkout -b "$BRANCH"
+          git commit -m "bench(wan): record automated WAN benchmark results"
+          git push origin "$BRANCH"
+          gh pr create \
+            --title "bench(wan): record automated WAN benchmark results" \
+            --body "Automated WAN benchmark results from ${RUN_URL}. Review before merging. A PR opened with the workflow token does not start other workflows: push to the branch or close and reopen to run CI." \
+            --base main \
+            --head "$BRANCH"

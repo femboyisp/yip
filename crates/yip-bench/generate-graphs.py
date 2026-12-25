@@ -2,37 +2,36 @@
 """
 generate-graphs.py
 
-Deterministic SVG benchmark charts for yip, drawn only from measured data:
+Deterministic vector SVG benchmark charts for yip, drawn only from measured data:
+  1. assets/bench-throughput-loss.svg  TCP goodput vs injected loss (WAN runs)
+  2. assets/bench-fec-recovery.svg     effective loss vs injected loss (WAN runs)
+  3. assets/bench-clean-matrix.svg     clean-path TCP throughput, every tunnel
+                                       of the latest run (wan/results/history.csv)
 
-  assets/bench-clean-matrix.svg       clean-path TCP throughput, every tunnel measured
-  assets/bench-throughput-loss.svg    TCP goodput vs injected loss       (WAN run)
-  assets/bench-fec-recovery.svg       effective loss vs injected loss    (WAN run)
-  assets/bench-latency-jitter.svg     p99 RTT vs injected loss           (WAN run)
-  assets/bench-multicore-scaling.svg  throughput vs worker shards        (scale run)
+The loss charts read crates/yip-bench/wan/results/summary.csv (wan/reduce_runs.py
+over every committed results/<run>/wan.csv) and plot the median of every run
+with its min-max range. A run with the receiver-side loss sweep (#530: netem on
+the receiver's ingress, checked at every step) is drawn from its own rows in
+history.csv instead: summary.csv keeps only numbers, so it can't show a step
+that was voided or failed, and the method is not comparable with the older
+runs. Only tunnels that were measured are drawn; nothing is filled in.
 
-Sources:
-  crates/yip-bench/wan/results/history.csv   written by wan/collect.sh
-  crates/yip-bench/results/scale.csv         written by wan/run-scale-bench.sh
-
-A tunnel appears in a chart only if the source has a row for it. No value is
-filled in, interpolated or copied from elsewhere: a missing measurement is left
-out, and a chart with no data says so. Every chart footer names the run (date,
-hosts, yip commit) its numbers come from.
-
-Standard library only. Output is byte-for-byte deterministic for a given input.
+Styled to match the yipmesh.tech (yip-www) production OLED dark theme.
+Standard library only. Strict determinism (fixed-precision floats, sorted keys, no timestamps).
 """
 
 import argparse
 import csv
 import math
 from pathlib import Path
+import subprocess
 import sys
 import xml.etree.ElementTree as ET
 
 FONT_SANS = "'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif"
 FONT_MONO = "'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace"
 
-# yip-www OLED palette
+# yip-www OLED Black & Surface Palette
 COLOR_BG = "#000000"
 COLOR_SURFACE = "#060606"
 COLOR_SURFACE_ELEVATED = "#0a0a0a"
@@ -43,8 +42,31 @@ COLOR_GRID_SUBTLE = "#0a0a0a"
 COLOR_TEXT_MAIN = "#ededed"
 COLOR_TEXT_MUTED = "#a3a3a3"
 COLOR_TEXT_DIM = "#737373"
-COLOR_YIP = "#ff6600"
-COLOR_YIP_HOVER = "#ff7b1a"
+
+# yip Brand Accent Palette
+COLOR_YIP = "#ff6600"          # Neon Fox Orange
+COLOR_YIP_HOVER = "#ff7b1a"    # Bright Amber
+COLOR_SUCCESS = "#00ff88"      # Optimal Green (Mesh Online)
+COLOR_DANGER = "#ef4444"       # Danger Red
+
+# Per-contender colours (a tunnel is drawn only when it was measured)
+COLOR_WIREGUARD = "#38bdf8"    # Sky Blue (In-Tree Kernel wg0)
+COLOR_TAILSCALE = "#6366f1"    # Indigo (Userspace Go + WireGuard)
+COLOR_NETBIRD = "#ec4899"      # Hot Pink (Userspace Go + WireGuard)
+COLOR_AMNEZIAWG = "#14b8a6"    # Teal (Kernel / Userspace AWG)
+COLOR_WIREGUARD_GO = "#06b6d4" # Cyan (Userspace Go wg-go0)
+COLOR_NEBULA = "#a855f7"       # Purple (Userspace Go Noise-IK)
+COLOR_ZEROTIER = "#eab308"     # Amber Gold (Userspace C++)
+COLOR_N2N = "#84cc16"          # Lime Green (Userspace C)
+COLOR_OPENZITI = "#10b981"     # Emerald (Userspace C/Go Controller+Router+ziti-edge-tunnel)
+COLOR_OPENVPN = "#ef4444"      # Crimson Red (Userspace OpenSSL tun0)
+COLOR_BASELINE = "#737373"     # Slate Gray (Unencapsulated Baseline IP)
+
+DEFAULT_WAN_SUMMARY = Path(__file__).resolve().parent / "wan" / "results" / "summary.csv"
+BENCH_DIR = Path(__file__).resolve().parent
+sys.path.insert(0, str(BENCH_DIR / "wan"))
+from reduce_runs import receiver_side as _rows_receiver_side  # noqa: E402
+DEFAULT_WAN_HISTORY = BENCH_DIR / "wan" / "results" / "history.csv"
 
 # One fixed style per tunnel name, so a tunnel looks the same in every chart.
 # (label, color, dasharray, stroke width)
@@ -74,20 +96,6 @@ TUNNEL_ORDER = [
     "wireguard-go", "amneziawg", "netbird", "tailscale", "wireguard",
     "yip-xdp", "yip-uring", "yip-quic", "yip-obf", "yip-sharded", "yip",
 ]
-
-IO_STYLE = {
-    "recvmmsg": ("yip epoll + recvmmsg/GSO", "#38bdf8", "", 2.4),
-    "io_uring": ("yip io_uring", "#00ff88", "5,3", 2.4),
-    "af_xdp":   ("yip AF_XDP", COLOR_YIP, "", 3.2),
-    "pipeline": ("yip threaded pipeline (x = workers)", "#f472b6", "5,3", 2.4),
-    # All-core references, measured once (shards=0) and drawn flat.
-    "wireguard": ("WireGuard (kernel, all cores)", "#38bdf8", "2,4", 1.6),
-    "baseline":  ("No tunnel (all cores)", "#737373", "4,4", 1.5),
-}
-
-BENCH_DIR = Path(__file__).resolve().parent
-DEFAULT_WAN_HISTORY = BENCH_DIR / "wan" / "results" / "history.csv"
-DEFAULT_SCALE = BENCH_DIR / "results" / "scale.csv"
 
 
 class SvgCanvas:
@@ -232,8 +240,180 @@ class SvgCanvas:
         return "\n".join(lines)
 
 
+def load_wan_summary(summary_path: Path, host_pair: str | None = None):
+    """
+    Reads crates/yip-bench/wan/results/summary.csv (written by
+    wan/reduce_runs.py from every committed results/<run>/wan.csv) and returns
+    the median, min and max of each tunnel's loss-sweep metrics for one host
+    pair: the given one, or the one with the most recent run.
 
-# ── data ────────────────────────────────────────────────────────────────────
+    Only tunnels that were measured appear. Nothing is filled in.
+    """
+    if not summary_path.exists():
+        raise FileNotFoundError(f"WAN summary not found: {summary_path}")
+
+    with summary_path.open("r", encoding="utf-8") as f:
+        rows = list(csv.DictReader(f))
+    if not rows:
+        raise ValueError("summary.csv is empty")
+
+    if host_pair is None:
+        host_pair = max(rows, key=lambda r: (r["last_ts"], r["host_pair"]))["host_pair"]
+    rows = [r for r in rows if r["host_pair"] == host_pair]
+
+    series = {"loss_goodput": {}, "loss_effective": {}}
+    n_runs = 0
+    base_rtt = None
+    for r in rows:
+        n_runs = max(n_runs, int(r["n"]))
+        if r["tunnel"] == "baseline" and r["profile"] == "latency" and r["param"] == "idle":
+            base_rtt = float(r["median"])
+        param = r["param"]
+        if r["profile"] in series and param.startswith("injected=") and param.endswith("pct"):
+            try:
+                pct = int(param[len("injected="):-len("pct")])
+            except ValueError:
+                continue
+            series[r["profile"]].setdefault(r["tunnel"], {})[pct] = (
+                float(r["median"]), float(r["min"]), float(r["max"]))
+
+    return {
+        "host_pair": host_pair,
+        "n_runs": n_runs,
+        "base_rtt": base_rtt,
+        "goodput": series["loss_goodput"],
+        "effective": series["loss_effective"],
+    }
+
+
+# Draw order (lowest first, yip on top), colour, dash pattern, width, legend label.
+WAN_CURVES = [
+    ("baseline", COLOR_BASELINE, "4,4", 1.5, "Baseline (No Tunnel)"),
+    ("openvpn", COLOR_OPENVPN, "2,2", 1.8, "OpenVPN"),
+    ("n2n", COLOR_N2N, "3,3", 1.6, "n2n (v3)"),
+    ("zerotier", COLOR_ZEROTIER, "4,3", 1.6, "ZeroTier"),
+    ("nebula", COLOR_NEBULA, "5,3", 1.6, "Nebula"),
+    ("openziti", COLOR_OPENZITI, "6,2", 1.6, "OpenZiti"),
+    ("wireguard-go", COLOR_WIREGUARD_GO, "3,2", 1.6, "WireGuard-Go"),
+    ("amneziawg", COLOR_AMNEZIAWG, "4,2", 1.6, "AmneziaWG"),
+    ("netbird", COLOR_NETBIRD, "5,2", 1.6, "NetBird"),
+    ("tailscale", COLOR_TAILSCALE, "6,3", 1.6, "Tailscale"),
+    ("wireguard", COLOR_WIREGUARD, "", 2.2, "WireGuard (In-Tree)"),
+    ("yip", COLOR_YIP, "", 3.5, "yip (RS-FEC)"),
+]
+
+
+def _wan_chart(data: dict, profile_key: str, title: str, y_title: str,
+               log_scale: bool, footer: str) -> str:
+    """
+    One loss-sweep chart: the median of every run at each injected loss step,
+    with a vertical bar from the lowest to the highest run. Only measured
+    tunnels are drawn or listed in the legend.
+    """
+    canvas = SvgCanvas(width=920, height=520)
+    plot_left, plot_right = 75.0, 880.0
+    plot_top, plot_bottom = 126.0, 430.0
+    plot_width = plot_right - plot_left
+    plot_height = plot_bottom - plot_top
+
+    series = data.get(profile_key, {})
+    curves = [c for c in WAN_CURVES if c[0] in series]
+    loss_levels = sorted({pct for s in series.values() for pct in s}) or [0]
+    n_pts = len(loss_levels)
+    step = plot_width / (n_pts - 1) if n_pts > 1 else 0.0
+    x_coords = [plot_left + i * step for i in range(n_pts)]
+
+    rtt = data.get("base_rtt")
+    rtt_txt = f", base RTT {rtt:.1f} ms (median)" if rtt is not None else ""
+    canvas.text(32.0, 32.0, title, fill=COLOR_TEXT_MAIN, font_size=16, font_weight="bold")
+    canvas.text(32.0, 50.0, f"{data.get('host_pair', 'host pair not recorded')}{rtt_txt}",
+                fill=COLOR_TEXT_MUTED, font_size=10.5, font_family=FONT_MONO)
+    canvas.badge(right=plot_right, y=24.0,
+                 text=f"median of {data.get('n_runs', 0)} runs, bars show min-max",
+                 bg_fill=COLOR_SURFACE_ELEVATED, border_color=COLOR_BORDER,
+                 text_color=COLOR_TEXT_MUTED, font_size=11, font_weight="bold", height=24.0)
+
+    # Legend, yip first, up to six per row.
+    legend = list(reversed(curves))
+    for row, items in enumerate((legend[:6], legend[6:])):
+        cur_x = plot_left
+        y = 74.0 + row * 22.0
+        for _key, color, dash, width, label in items:
+            canvas.line(cur_x, y, cur_x + 16.0, y, stroke=color,
+                        stroke_width=width, stroke_dasharray=dash)
+            canvas.circle(cur_x + 8.0, y, 3.2, fill=color)
+            canvas.text(cur_x + 22.0, y + 4.0, label, fill=COLOR_TEXT_MAIN,
+                        font_size=10, font_weight="600")
+            cur_x += len(label) * 6.5 + 44.0
+
+    all_vals = [v for s in series.values() for trip in s.values() for v in trip]
+    if log_scale:
+        lo = 0.1
+        hi = max([1.0] + all_vals) * 1.2
+        decades = range(math.floor(math.log10(lo)), math.ceil(math.log10(hi)) + 1)
+        y_ticks = [m * 10 ** d for d in decades for m in (1, 2, 5) if lo <= m * 10 ** d <= hi]
+
+        def val_to_y(val: float) -> float:
+            v = max(val, lo)
+            norm = (math.log10(v) - math.log10(lo)) / (math.log10(hi) - math.log10(lo))
+            return plot_bottom - norm * plot_height
+
+        def tick_label(t: float) -> str:
+            return f"{t:g}"
+    else:
+        top = max([4.0] + all_vals)
+        hi = math.ceil(top / 4.0) * 4.0
+        y_ticks = [hi * i / 4.0 for i in range(5)]
+
+        def val_to_y(val: float) -> float:
+            return plot_bottom - (val / hi) * plot_height
+
+        def tick_label(t: float) -> str:
+            return f"{t:g}%"
+
+    for tick in y_ticks:
+        y = val_to_y(tick)
+        canvas.line(plot_left, y, plot_right, y, stroke=COLOR_GRID, stroke_width=1.0)
+        canvas.text(plot_left - 8.0, y + 4.0, tick_label(tick), fill=COLOR_TEXT_MUTED,
+                    font_size=10, font_family=FONT_MONO, text_anchor="end")
+
+    for i, pct in enumerate(loss_levels):
+        x = x_coords[i]
+        canvas.line(x, plot_top, x, plot_bottom, stroke=COLOR_GRID, stroke_width=1.0)
+        canvas.text(x, plot_bottom + 18.0, f"{pct}%", fill=COLOR_TEXT_MUTED,
+                    font_size=11, font_family=FONT_MONO, text_anchor="middle")
+
+    canvas.text(plot_left + plot_width / 2.0, plot_bottom + 36.0,
+                "Injected Network Loss (netem on outer egress)", fill=COLOR_TEXT_MAIN,
+                font_size=11, font_weight="600", text_anchor="middle")
+    canvas.text(24.0, plot_top + plot_height / 2.0, y_title, fill=COLOR_TEXT_MAIN,
+                font_size=11, font_weight="600", text_anchor="middle",
+                extra_attrs=f'transform="rotate(-90 24.00 {plot_top + plot_height / 2.0:.2f})"')
+
+    for key, color, dash, width, _label in curves:
+        pts_data = series[key]
+        is_primary = key == "yip"
+        pts = []
+        for i, pct in enumerate(loss_levels):
+            if pct not in pts_data:
+                continue
+            med, vmin, vmax = pts_data[pct]
+            x = x_coords[i]
+            canvas.line(x, val_to_y(vmin), x, val_to_y(vmax), stroke=color,
+                        stroke_width=6.0 if is_primary else 3.0)
+            pts.append((x, val_to_y(med)))
+        if len(pts) >= 2:
+            canvas.polyline(pts, stroke=color, stroke_width=width, stroke_dasharray=dash)
+        for px, py in pts:
+            canvas.circle(px, py, 4.5 if is_primary else 3.0, fill=color,
+                          stroke=COLOR_BG, stroke_width=1.5)
+
+    canvas.note_footer(plot_left, plot_bottom + 52.0, footer)
+    return canvas.render()
+
+
+
+# ── the latest run, from history.csv (receiver-side loss sweep) ─────────────
 
 def _num(v):
     """A measured number, or None for an empty / NA / unparsable cell."""
@@ -295,45 +475,14 @@ def wan_value(run, tunnel: str, profile: str, param: str):
     return None
 
 
-def load_scale_run(path: Path):
-    """The latest multi-core run in scale.csv (same rule as load_wan_run).
-    Returns {"series": {io: {shards: gbit_s}}, ...} or None."""
-    if not path.exists():
-        return None
-    with path.open("r", encoding="utf-8", newline="") as f:
-        rows = list(csv.DictReader(f))
-    if not rows:
-        return None
-    key = (rows[-1]["commit"], rows[-1]["host_pair"], rows[-1]["instance_type"])
-    run = []
-    for r in reversed(rows):
-        if (r["commit"], r["host_pair"], r["instance_type"]) != key:
-            break
-        run.append(r)
-    series = {}
-    for r in run:
-        if r["metric"] != "gbit_s":
-            continue
-        v = _num(r["value"])
-        if v is not None:
-            series.setdefault(r["io"], {})[int(r["shards"])] = v
-    if not series:
-        return None
-    return {
-        "series": series,
-        "commit": key[0],
-        "hosts": key[1],
-        "instance": key[2],
-        "streams": sorted({r["streams"] for r in run}),
-        "date": min(r["ts"] for r in run)[:10],
-    }
-
-
 def provenance(run, source: str) -> str:
     return f"Measured {run['date']} \u00b7 {run['hosts']} \u00b7 yip {run['commit']} \u00b7 {source}"
 
 
 # ── layout helpers ──────────────────────────────────────────────────────────
+
+
+# ── layout helpers for the per-run charts ───────────────────────────────────
 
 WIDTH = 920
 PLOT_LEFT = 80.0
@@ -500,7 +649,7 @@ def line_chart(title, subtitle, series, styles, order, xs, x_label, y_label,
     return canvas.render()
 
 
-# ── charts ──────────────────────────────────────────────────────────────────
+# ── per-run charts ──────────────────────────────────────────────────────────
 
 WAN_SOURCE = "crates/yip-bench/wan/results/history.csv"
 WAN_HOW = "Run crates/yip-bench/wan (aws-up.sh, provision.sh, run-wan-bench.sh, collect.sh)"
@@ -613,7 +762,7 @@ def _loss_levels(series, gaps=None):
     return sorted({x for s in series.values() for x in s} | {x for g in (gaps or {}).values() for x in g})
 
 
-def generate_throughput_loss_chart(run) -> str:
+def run_throughput_loss_chart(run) -> str:
     title = "WAN TCP Goodput vs Injected Packet Loss"
     series, both = wan_loss_pick(run, "loss_goodput")
     gaps = wan_loss_gaps(run, "loss_goodput", both)
@@ -626,7 +775,7 @@ def generate_throughput_loss_chart(run) -> str:
         provenance(run, WAN_SOURCE), log=True, gaps=gaps)
 
 
-def generate_fec_recovery_chart(run) -> str:
+def run_fec_recovery_chart(run) -> str:
     title = "Effective Loss Seen Inside the Tunnel"
     series, both = wan_loss_pick(run, "loss_effective")
     gaps = wan_loss_gaps(run, "loss_effective", both)
@@ -640,89 +789,129 @@ def generate_fec_recovery_chart(run) -> str:
         provenance(run, WAN_SOURCE), y_unit="%", gaps=gaps)
 
 
-def generate_bench_latency_jitter(run) -> str:
-    title = "p99 Round-Trip Time Under Packet Loss"
-    series, both = wan_loss_pick(run, "loss_rtt_p99")
-    gaps = wan_loss_gaps(run, "loss_rtt_p99", both)
-    if not series:
-        return placeholder_chart(title, "The latest WAN run has no per-loss RTT percentiles.", WAN_HOW)
-    return line_chart(
-        title, _wan_subtitle(run, "ping p99 through the tunnel, lost probes excluded"
-                             + (" (both directions, receive offloads off)" if both else "")),
-        series, TUNNEL_STYLE, TUNNEL_ORDER, _loss_levels(series, gaps),
-        "Injected packet loss on the outer path", "p99 RTT (ms)",
-        provenance(run, WAN_SOURCE), y_unit=" ms", gaps=gaps)
+def generate_throughput_loss_chart(data: dict | None = None) -> str:
+    """
+    Generates assets/bench-throughput-loss.svg: TCP goodput (log scale) per
+    injected loss step, median and range over every committed WAN run.
+    """
+    if data is None:
+        data = load_wan_summary(DEFAULT_WAN_SUMMARY)
+    return _wan_chart(
+        data, "goodput", "WAN TCP Goodput vs. Packet Loss",
+        "TCP Goodput (Mbit/s, log scale)", log_scale=True,
+        footer="One iperf3 TCP stream. Runs span several commits. Source: wan/results/summary.csv.")
 
 
-def generate_multicore_scaling_chart(scale) -> str:
-    title = "yip Throughput vs Worker Shards"
-    if scale is None:
-        return placeholder_chart(title, "No multi-core scaling run in the repository yet.",
-                                 "Run crates/yip-bench/wan/run-scale-bench.sh")
-    xs = sorted({x for s in scale["series"].values() for x in s if x > 0})
-    series = {}
-    for io, pts in scale["series"].items():
-        if 0 in pts and len(pts) == 1:  # all-core reference: flat across the sweep
-            series[io] = {x: pts[0] for x in xs}
-        else:
-            series[io] = {x: v for x, v in pts.items() if x > 0}
-    streams = "/".join(scale["streams"])
-    return line_chart(
-        title, f"{scale['hosts']} ({scale['instance']}) \u00b7 iperf3 {streams} streams through one tunnel",
-        series, IO_STYLE, ["baseline", "wireguard", "pipeline", "recvmmsg", "io_uring", "af_xdp"], xs,
-        "Worker shards (one core each)", "Throughput (Gbit/s)",
-        f"Measured {scale['date']} \u00b7 {scale['hosts']} \u00b7 yip {scale['commit']} \u00b7 crates/yip-bench/results/scale.csv",
-        x_fmt=lambda x: str(x))
+def generate_fec_recovery_chart(data: dict | None = None) -> str:
+    """
+    Generates assets/bench-fec-recovery.svg: effective (ping) loss per
+    injected loss step, median and range over every committed WAN run.
+    """
+    if data is None:
+        data = load_wan_summary(DEFAULT_WAN_SUMMARY)
+    return _wan_chart(
+        data, "effective", "FEC Recovery: Effective Loss vs. Injected Loss",
+        "Effective Ping Packet Loss %", log_scale=False,
+        footer="Ping loss through each tunnel. Runs span several commits. Source: wan/results/summary.csv.")
 
 
-# ── main ────────────────────────────────────────────────────────────────────
+def receiver_side(run) -> bool:
+    """True for a run made with the receiver-side loss sweep (#530); the same
+    rule reduce_runs.py uses to keep it apart in summary.csv."""
+    return run is not None and _rows_receiver_side(run["rows"])
+
 
 def build_targets(repo_root: Path):
+    """{svg path: content}. The loss charts come from the latest run when it is
+    a receiver-side run, else from summary.csv (median of every run)."""
     bench = repo_root / "crates" / "yip-bench"
+    assets_dir = repo_root / "assets"
     run = load_wan_run(bench / "wan" / "results" / "history.csv")
-    scale = load_scale_run(bench / "results" / "scale.csv")
-    assets = repo_root / "assets"
-    return {
-        assets / "bench-clean-matrix.svg": generate_clean_matrix_chart(run),
-        assets / "bench-throughput-loss.svg": generate_throughput_loss_chart(run),
-        assets / "bench-fec-recovery.svg": generate_fec_recovery_chart(run),
-        assets / "bench-latency-jitter.svg": generate_bench_latency_jitter(run),
-        assets / "bench-multicore-scaling.svg": generate_multicore_scaling_chart(scale),
-    }
+    targets = {assets_dir / "bench-clean-matrix.svg": generate_clean_matrix_chart(run)}
+    if receiver_side(run):
+        targets[assets_dir / "bench-throughput-loss.svg"] = run_throughput_loss_chart(run)
+        targets[assets_dir / "bench-fec-recovery.svg"] = run_fec_recovery_chart(run)
+        return targets
+    wan_summary_path = bench / "wan" / "results" / "summary.csv"
+    if not wan_summary_path.exists():
+        print(f"Error: WAN summary CSV missing: {wan_summary_path}", file=sys.stderr)
+        sys.exit(1)
+    wan_data = load_wan_summary(wan_summary_path)
+    targets[assets_dir / "bench-throughput-loss.svg"] = generate_throughput_loss_chart(wan_data)
+    targets[assets_dir / "bench-fec-recovery.svg"] = generate_fec_recovery_chart(wan_data)
+    return targets
 
 
 def main():
-    parser = argparse.ArgumentParser(description="Deterministic SVG benchmark charts from measured data.")
+    parser = argparse.ArgumentParser(description="Deterministic SVG benchmark graph generator.")
     parser.add_argument("--check", action="store_true",
-                        help="Fail if any committed chart differs from what the data produces.")
+                        help="Check if SVG assets are up-to-date and valid XML without writing to disk.")
     parser.add_argument("--repo-root", type=Path, default=None,
-                        help="Repository root (defaults to auto-detection).")
+                        help="Path to repository root (defaults to auto-detection).")
     args = parser.parse_args()
-    repo_root = args.repo_root.resolve() if args.repo_root else BENCH_DIR.parent.parent
 
+    if args.repo_root:
+        repo_root = args.repo_root.resolve()
+    else:
+        repo_root = Path(__file__).resolve().parent.parent.parent
+
+    assets_dir = repo_root / "assets"
     targets = build_targets(repo_root)
+
+    # Validate generated XML syntax
     for path, content in targets.items():
         try:
             ET.fromstring(content)
         except ET.ParseError as e:
-            print(f"Error: generated {path.name} is not valid XML: {e}", file=sys.stderr)
+            print(f"Error: Generated SVG for {path.name} is not valid XML: {e}", file=sys.stderr)
             sys.exit(1)
 
     if args.check:
-        drift = False
-        for path, expected in targets.items():
-            if not path.exists() or path.read_text(encoding="utf-8") != expected:
-                print(f"Check failed: {path} is missing or differs from the data", file=sys.stderr)
-                drift = True
-        if drift:
-            sys.exit(1)
-        print("OK: all benchmark charts match the measured data.")
-        return
+        drift_detected = False
+        for path, expected_content in targets.items():
+            if not path.exists():
+                print(f"Check failed: {path} does not exist on disk", file=sys.stderr)
+                drift_detected = True
+                continue
 
+            try:
+                disk_content = path.read_text(encoding="utf-8")
+                ET.fromstring(disk_content)
+            except Exception as e:
+                print(f"Check failed: {path} is not valid XML on disk: {e}", file=sys.stderr)
+                drift_detected = True
+                continue
+
+            if disk_content != expected_content:
+                print(f"Check failed: {path} differs from generated output (drift detected)", file=sys.stderr)
+                drift_detected = True
+
+        if drift_detected:
+            sys.exit(1)
+        else:
+            print("OK: All benchmark SVG assets are up-to-date and valid XML.")
+            sys.exit(0)
+
+    # Generation mode
+    assets_dir.mkdir(parents=True, exist_ok=True)
     for path, content in targets.items():
-        path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(content, encoding="utf-8")
         print(f"Generated {path}")
+
+        # Rasterize PNG, for the charts that ship one (bench-clean-matrix
+        # has none).
+        png_path = path.with_suffix(".png")
+        if not png_path.exists():
+            continue
+        for cmd in ["magick", "convert"]:
+            try:
+                subprocess.run([cmd, "-density", "192", str(path), str(png_path)],
+                               check=True, capture_output=True)
+                if png_path.exists() and png_path.stat().st_size > 0:
+                    print(f"Rasterized: {png_path} ({png_path.stat().st_size / 1024:.1f} KB)")
+                    break
+            except (subprocess.CalledProcessError, FileNotFoundError):
+                continue
 
 
 if __name__ == "__main__":

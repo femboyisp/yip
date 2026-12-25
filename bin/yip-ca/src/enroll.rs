@@ -92,18 +92,49 @@ pub async fn enroll_node_for_ca(
         resolve_effective_max_ttl(raw_max_ttl, signed_policy.as_ref(), ca_pubkeys, now)?;
 
     // 2. Build CertTbs
+    let mut not_before = now.saturating_sub(60);
+    let mut tags = request.tags;
+    if let EnrollAuth::Renewal(existing) = &auth {
+        // Never start before the lease the renewal carries over: mesh
+        // peers ignore a lease after the cert's start (a renewal right
+        // after a token enrolment that started at the token's issue time).
+        not_before = not_before.max(existing.v4_leased_at().unwrap_or(0));
+    }
+    if let EnrollAuth::Token(token) = &auth {
+        // The CA signs no cert that starts before its token was issued.
+        not_before = not_before.max(token.issued_at_unix);
+        // When the node was first let in, which ranks it for a contested
+        // device name: also the token's issue time. A renewal keeps it.
+        tags.retain(|(t, _)| *t != yip_membership::TAG_FIRST_ISSUED);
+        tags.push((
+            yip_membership::TAG_FIRST_ISSUED,
+            token.issued_at_unix.to_be_bytes().to_vec(),
+        ));
+        // A first certificate that grants a mesh IPv4 records when the
+        // administrator leased it: the token's issue time, so enrolling
+        // again with the same token cannot outrank a later lease. A renewal
+        // keeps the tags it has, lease time included.
+        if tags
+            .iter()
+            .any(|(t, _)| *t == yip_membership::TAG_NODE_IPV4)
+        {
+            tags.retain(|(t, _)| *t != yip_membership::TAG_V4_LEASED_AT);
+            tags.push((
+                yip_membership::TAG_V4_LEASED_AT,
+                token.issued_at_unix.to_be_bytes().to_vec(),
+            ));
+        }
+    }
     let csr_tbs = CertTbs {
         version: CERT_VERSION,
         member_pubkey: request.member_pubkey,
         member_sign_pubkey: client_signing_key.verifying_key().to_bytes(),
         network_id: request.network_id,
-        not_before: now.saturating_sub(60),
+        not_before,
         // No longer than the CA signs: a cert issued under a larger limit
         // still renews, for the shorter lifetime.
-        not_after: now
-            .saturating_sub(60)
-            .saturating_add(request.ttl_secs.min(max_ttl_secs)),
-        tags: request.tags,
+        not_after: not_before.saturating_add(request.ttl_secs.min(max_ttl_secs)),
+        tags,
     };
 
     // 3. Compute Proof-of-Possession signature

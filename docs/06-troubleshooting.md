@@ -4,10 +4,10 @@ This guide is the authoritative operational runbook, diagnostic workflow referen
 
 For deployment and initial configuration, refer to:
 - [01-getting-started.md](01-getting-started.md): System requirements, installation, and init service setups.
-- [02-configuration.md](02-configuration.md): Comprehensive configuration reference (`yip.toml`).
+- [02-configuration.md](02-configuration.md): Comprehensive configuration reference (`yipd.conf`).
 - [03-architecture.md](03-architecture.md): Datapath pipeline, kernel bypass, and crypto engine.
 - [04-security-and-threat-model.md](04-security-and-threat-model.md): Threat model, zero-trust admission, and censorship resistance.
-- [05-benchmarking-and-performance.md](05-benchmarking-and-performance.md): Hardware tuning, microbenchmarks, and line-rate scaling.
+- [05-benchmarking-and-performance.md](05-benchmarking-and-performance.md): Hardware tuning, microbenchmarks, and scaling.
 
 ---
 
@@ -55,7 +55,7 @@ flowchart TD
 
     Check3 -- "Yes" --> Check4{"Check 4: Is underlay path direct or stuck behind symmetric NAT?"}
 
-    Check4 -- "Stuck / High Jitter" --> C4_Diag["Test rendezvous reachability & STUN mapping"]
+    Check4 -- "Stuck / High Jitter" --> C4_Diag["Test rendezvous reachability & reported endpoints"]
     C4_Diag --> Fix4["Remedy: Enable blind relay fallback, check rendezvous UDP reachability"]
 
     Check4 -- "Direct / Relay OK" --> Check5{"Check 5: ICMP ping passes, but bulk TCP transfers stall?"}
@@ -95,7 +95,7 @@ flowchart TD
    Check whether the state is `Established` or stuck in `Handshaking`/`Idle`. Check the `CERT` column to confirm whether zero-trust admission rejected the peer. If unestablished, proceed to [Symptom 2](#symptom-2-peer-session-fails-to-establish--noise-handshake-timeout--100-loss).
 
 4. **Check 4: NAT Traversal & Endpoint Resolution**
-   Inspect the active endpoint and transport mechanism reported by `yipctl peers --json`. If peers behind carrier-grade NAT (CGNAT) or symmetric NAT cannot discover each other via STUN hole-punching, proceed to [Symptom 3](#symptom-3-nat-traversal-stalls--endpoint-stuck-behind-symmetric-nat).
+   Inspect the active endpoint and transport mechanism reported by `yipctl peers --json`. If peers behind carrier-grade NAT (CGNAT) or symmetric NAT cannot reach each other via rendezvous-coordinated hole punching, proceed to [Symptom 3](#symptom-3-nat-traversal-stalls--endpoint-stuck-behind-symmetric-nat).
 
 5. **Check 5: Datapath & MTU Health**
    Test basic round-trip latency and small packet transmission:
@@ -131,9 +131,9 @@ flowchart TD
 
 #### Root Causes
 1. **Missing or Misconfigured `/dev/net/tun` Device Node:** The character device `/dev/net/tun` (major 10, minor 200) does not exist in containerized environments or lacks read/write permissions for the daemon user.
-2. **Missing Linux Capabilities:** Running unprivileged without `CAP_NET_ADMIN` (required for TUN/TAP device creation and routing table manipulation) and `CAP_NET_RAW` (required for raw packet captures). For AF_XDP and BPF offloads, `CAP_BPF`, `CAP_NET_ADMIN`, and `CAP_IPC_LOCK` are mandatory.
+2. **Missing Linux Capabilities:** Running unprivileged without `CAP_NET_ADMIN` (required for TUN/TAP device creation and routing table manipulation) and `CAP_NET_RAW` (required for raw packet captures). BPF offloads need `CAP_BPF`, `CAP_NET_ADMIN`, and `CAP_IPC_LOCK` (as does the opt-in AF_XDP data path, `driver=xdp`, #537).
 3. **Restrictive systemd Security Sandboxing:** A systemd service file configured with `ProtectDevices=yes` or `ProtectDevices=strict` isolates `/dev/` and prevents the process from opening `/dev/net/tun`.
-4. **`RLIMIT_MEMLOCK` Exhaustion:** The kernel enforces a ceiling on locked memory (`mlock`). AF_XDP zero-copy ring buffers and UMEM memory pools require pinned physical pages that fail when `LimitMEMLOCK` is default (often 64 KiB).
+4. **`RLIMIT_MEMLOCK` Exhaustion:** The kernel enforces a ceiling on locked memory (`mlock`). io_uring buffers and AF_XDP UMEM pools (`driver=xdp`) require pinned physical pages that fail when `LimitMEMLOCK` is default (often 64 KiB).
 
 #### Step-by-Step Remediation
 
@@ -158,7 +158,7 @@ sudo chmod 0666 /dev/net/tun
 ```
 
 ##### Step 1.2: Grant Explicit Linux Ambient Capabilities
-If running `yipd` as a non-root dedicated service user (e.g., `yip`), assign capabilities directly to the binary using file capabilities:
+If running `yipd` as a non-root dedicated service user (e.g., `yip`), assign capabilities directly to the binary using file capabilities (then run `yipctl` with `--server-user yip`, see [Control Socket Telemetry](#control-socket-telemetry-yipctl)):
 ```bash
 sudo setcap 'cap_net_admin,cap_net_raw,cap_ipc_lock,cap_bpf+ep' /usr/local/bin/yipd
 ```
@@ -200,7 +200,7 @@ sudo systemctl restart yipd
 If launching `yipd` manually from a test shell with AF_XDP or io_uring:
 ```bash
 ulimit -l unlimited
-yipd /etc/yip/node.toml
+yipd /etc/yip/yipd.conf
 ```
 
 ---
@@ -216,7 +216,7 @@ yipd /etc/yip/node.toml
 - Overlay ping fails completely:
   ```text
   $ yipctl ping fd00:yip:a3f8::1
-  ✗ ping fd00:yip:a3f8::1 timed out (no response)
+  ✗ Error: no session with peer 'fd00:yip:a3f8::1' yet (handshake in progress): not probed
   ```
 - Daemon journal (`journalctl -u yipd`) displays:
   ```text
@@ -228,9 +228,9 @@ yipd /etc/yip/node.toml
 
 #### Root Causes
 1. **Public Key / Node Address Mismatch:** Host A's configuration specifies a `public_key` that does not correspond to Host B's active private key.
-2. **Clock Skew Exceeding Replay Window (> 60 Seconds):** The Noise-IK handshake encapsulates a TAI64N high-resolution timestamp. If either host has system clock drift exceeding the anti-replay window, the responder refuses the initial handshake message (`stale/replayed Init refused`).
+2. **Initiator Clock Behind:** The Noise-IK Init carries the initiator's TAI64N timestamp. The responder refuses an Init whose timestamp is not newer than the last one it accepted from that peer, or (for the first) not newer than its own boot time minus 5 s (`stale/replayed Init refused`). There is no fixed skew window: an initiator whose clock is behind the responder's boot time, or went back, is refused until it catches up. Since #566 a node without `obf_psk` answers such an Init with a cookie, and the initiator's retry gets in (`Init outside the timestamp window admitted by cookie`), costing one round trip per handshake while the clock stays behind. With `obf_psk` this is off by default (`YIP_HANDSHAKE_COOKIE_ON_STALE=on` turns it on), so fix the clock. Relayed handshakes never get the cookie.
 3. **Firewall Blocking Underlay UDP Port:** The underlay transit port (default `443/udp`) is dropped by cloud security groups (AWS VPC Security Groups, GCP Firewall Rules), `iptables`, or `nftables`. Note that `yipd` natively selects port 443 to blend with HTTPS traffic and evade blocks on standard VPN ports.
-4. **Zero-Trust CA Admission Failure:** If `[ca]` is enforced, a peer presenting an expired or untrusted Ed25519 node certificate is rejected immediately (`peer_manager: responder cert rejected`).
+4. **Zero-Trust CA Admission Failure:** If mesh certificates (`ca_public`) are configured, a peer presenting an expired or untrusted Ed25519 node certificate is rejected immediately (`peer_manager: responder cert rejected`).
 
 #### Step-by-Step Remediation
 
@@ -240,8 +240,8 @@ Check the public key on Host B:
 # Extract public key from Host B's config or yipctl
 yipctl status
 ```
-Verify that Host B's hex public key matches the entry in Host A's `/etc/yip/node.toml`:
-```toml
+Verify that Host B's hex public key matches the entry in Host A's `/etc/yip/yipd.conf`:
+```ini
 [[peer]]
 public_key = "<HOST_B_HEX_PUBLIC_KEY>"
 endpoint = "198.51.100.10:443"
@@ -270,7 +270,7 @@ journalctl -u systemd-timesyncd -e --no-pager
 ```
 
 > [!IMPORTANT]
-> The Noise handshake replay guard will unconditionally reject handshake packets if host clocks deviate by more than 60 seconds or if a timestamp is earlier than the node's boot floor timestamp (`boot_floor_ts`).
+> The handshake replay guard refuses an Init whose timestamp is not newer than the last one accepted from that peer, or is earlier than the responder's boot floor (`boot_floor_ts`, boot time minus 5 s). A responder without `obf_psk` (or with `YIP_HANDSHAKE_COOKIE_ON_STALE=on`) lets such an initiator in after one extra round trip with a cookie (#566); otherwise the Init is dropped silently and the clock must be fixed.
 
 ##### Step 2.3: Verify Underlay Transit Reachability with Packet Captures
 On the listening host (Host B), inspect incoming UDP traffic on the listening port:
@@ -314,22 +314,13 @@ yip-ca sign-cert \
 ### Symptom 3: NAT Traversal Stalls / Endpoint Stuck Behind Symmetric NAT
 
 #### Observed Indicators
-- Endpoint displays dynamic address with rapid port hopping or fails to transition from STUN discovery to peer-to-peer data flow.
-- `yipctl peers` shows:
-  ```text
-  PEER         ENDPOINT                 RTT    STATE         TRANSPORT
-  7f2a1b...4c  192.0.2.1:49152 (STUN)   -      Handshaking   raw-obf
-  ```
-- Stderr log prints:
-  ```text
-  rendezvous: failed to discover public endpoint: STUN request timed out
-  relay_client: resolving relay rendezvous.example.com:443 failed: Name or service not known
-  ```
+- Endpoint displays dynamic address with rapid port hopping, or the peer never moves from `Handshaking` to an established direct path.
+- `yipctl peers` shows the peer stuck in `Handshaking` with no RTT.
 
 #### Root Causes
 1. **Symmetric NAT / Address-and-Port-Dependent Mapping:** Both endpoints sit behind symmetric CGNAT gateways that allocate a new external port for every distinct destination IP/port combination. Direct UDP hole-punching mathematically fails under symmetric-to-symmetric topologies.
 2. **Unreachable Rendezvous Server:** The configured rendezvous coordinator is unreachable due to DNS failure, port filtering, or server downtime.
-3. **UDP Binding Timeout:** The NAT gateway drops UDP translation state after 30 seconds of inactivity because keepalive packets are disabled or set too infrequently.
+3. **UDP Binding Timeout:** The NAT gateway drops UDP translation state faster than yipd's idle keepalive (about every 25 s) refreshes it.
 
 #### Step-by-Step Remediation
 
@@ -360,35 +351,27 @@ getent hosts rdv.example.com
 nc -u -z -v -w 3 rdv.example.com 443
 ```
 
-##### Step 3.3: Configure Persistent Keepalives
-If sitting behind aggressive NAT state firewalls, enable persistent keepalive intervals in `node.toml`:
-```toml
-[network]
-persistent_keepalive = 25  # Sends periodic keepalive every 25 seconds
-```
+##### Step 3.3: Keepalives
+yipd sends an idle keepalive on every session about every 25 s (`IDLE_KEEPALIVE_MS`, `bin/yipd/src/dataplane.rs`); there is no config key to change it. If a NAT drops UDP state faster than that, use a rendezvous server so the relay path is available (Step 3.4).
 
 ##### Step 3.4: Enable Blind Relay Fallback
-When direct UDP hole-punching fails due to symmetric NAT on both sides, configure blind relay transport fallback. `yip` automatically proxies encrypted ciphertext through the rendezvous node without revealing keys or payload:
+When direct UDP hole-punching fails (for example with symmetric NAT on both sides), the relay fallback needs a rendezvous server. With `rendezvous=` set, `yipd` tries a direct handshake for 3 s, then hole punching for 5 s, and then relays encrypted ciphertext through the rendezvous node without revealing keys or payload. There is no separate switch for the fallback:
 
 > [!TIP]
 > **Clever Fox Tip: Nimble Tunneling Around Symmetric NATs**
 > Symmetric NATs try to trap you by randomizing outbound ports for every new destination. When direct hole-punching cannot find an open path, yip doesn't give up: it burrows through via blind relaying. The relay forwards your packets without ever possessing your session keys, keeping the data completely private while punching through otherwise impassable carrier networks.
 
-```toml
-[rendezvous]
-server = "rdv.example.com:443"
-relay_fallback = true
-
-[transport]
-kind = "relay"
-relay_address = "rdv.example.com:443"
+```ini
+rendezvous=198.51.100.5:51821
+obf_psk=<same 64-hex PSK as the rendezvous server>
 ```
 Restart `yipd` to establish the relay tunnel:
 ```bash
 sudo systemctl restart yipd
 yipctl peers
 ```
-The transport column will now indicate `relay (blind)`.
+The TRANSPORT column will now show `Relay` for that peer.
+See [Scenario B](02-configuration.md#scenario-b-dynamic-nat-traversal-hole-punching--blind-relay) for a full two-node example.
 
 ---
 
@@ -445,16 +428,15 @@ ping -6 -M do -s 1232 fd00:yip:peer::1
 Notice the largest payload size $S$ that completes with 0% loss. The maximum safe overlay MTU is $S + 48$ for IPv6 (40 B IPv6 + 8 B ICMPv6) or $S + 28$ for IPv4 (20 B IPv4 + 8 B ICMPv4).
 
 ##### Step 4.2: Configure Exact Overlay MTU in yip Configuration
-Open `/etc/yip/node.toml` and set the exact MTU for your underlay:
+Open `/etc/yip/yipd.conf` and set the exact MTU for your underlay (comments go on their own lines):
 
-```toml
-[interface]
-name = "yip0"
+```ini
+device=yip0
 # Standard Ethernet (1500 B): 1400 (default, 1500 - 100 B IPv6) or 1420 (IPv4-only)
 # PPPoE (1492 B):             1392 (IPv6) or 1412 (IPv4)
 # Cloud VPC (GCP 1460 B):     1360 (IPv6) or 1380 (IPv4)
 # Cellular / mobile underlay: 1280
-mtu = 1392
+mtu=1392
 ```
 Or apply dynamically to the running interface:
 ```bash
@@ -499,16 +481,11 @@ Examine `FEC PARITY` and `RECOVERED` counters. If `RECOVERED` is incrementing ra
 #### Observed Indicators
 - Connection to remote node works for several seconds or minutes, then suddenly drops completely with zero inbound packets.
 - TCP connections reset with `Connection reset by peer` immediately after the initial TLS ClientHello handshake.
-- Active probing detected in daemon logs:
-  ```text
-  relay_tls: listener received non-REALITY probe from 203.0.113.88: fallback triggered
-  relay_client(reality): REALITY handshake to gateway.icloud.com timed out
-  ```
 - DPI engines (e.g., nDPI, Suricata, Zeek) classify wire traffic as `Unknown / Suspicious Protocol` or detect protocol entropy anomalies.
 
 #### Root Causes
 1. **Fixed UDP Port Blocking or Protocol Inspection:** While `yipd` natively binds port `443` to blend with HTTPS/QUIC traffic and evade standard VPN port blocks (like `51820`), restrictive censors or deep packet inspection middleboxes may drop raw UDP on port 443 unless it conforms to standard QUIC handshakes, or filter non-standard UDP protocols entirely.
-2. **Decoy Domain SNI Mismatch or Target Blocked:** When using TLS / REALITY mimicry (`[transport] kind = "tls"`), the configured `reality_sni` domain is blocked, does not support TLS 1.3, or negotiates an unexpected ALPN.
+2. **Decoy Domain SNI Mismatch or Target Blocked:** When using TLS / REALITY mimicry (`transport=tls`, or `rendezvous=reality://...`), the configured SNI domain (`tls_sni=`, or `sni=` in the `reality://` URL) is blocked, does not support TLS 1.3, or negotiates an unexpected ALPN.
 3. **Active Prober Detection:** Censors replay captured handshakes or probe open ports with random payloads. Without REALITY authorization, unauthorized probes reveal the daemon.
 4. **Traffic Analysis & Flow Shaping Heuristics:** Advanced DPI middleboxes detect packet size distributions, burst entropy, and inter-arrival timing patterns consistent with encrypted tunnels.
 
@@ -527,56 +504,40 @@ Ensure that:
 If the decoy domain is unreachable or throttled in the client's geographic region, pick an alternate high-reputation domain (e.g., `swdist.apple.com`, `dl.google.com`, `cdnjs.cloudflare.com`).
 
 ##### Step 5.2: Switch Transport Mode to REALITY TLS Mimicry with uTLS Fingerprinting
-Update `/etc/yip/node.toml` to disguise tunnel traffic as standard browser HTTPS using BoringSSL and uTLS ClientHello mimicry:
+REALITY runs through a `yip-rendezvous` relay started with `--listen-tcp`, `--reality-dest`, `--reality-server-name`, `--reality-private-key` and `--reality-short-id` (see [Scenario C](02-configuration.md#scenario-c-censorship-circumvention-transport-reality--utls--daita)). On the client, set in `/etc/yip/yipd.conf` (one `key=value` per line; inline comments are not supported):
 
-```toml
-[transport]
-kind = "tls"
-listen = "0.0.0.0:443"
-
-[obfuscation]
-traffic_defense = "balanced"  # Enables DAITA packet padding
-
-[transport.reality]
-enabled = true
-decoy_sni = "gateway.icloud.com"
-dest = "gateway.icloud.com:443"
-short_ids = ["0123456789abcdef"]
-public_key = "<REALITY_SERVER_PUBKEY>"
-utls_fingerprint = "chrome_120"  # Matches modern Chromium JA3/JA4 fingerprints and GREASE extensions
+```ini
+rendezvous=reality://relay.example.org:443?pbk=<relay-public-key-hex64>&sid=0123456789abcdef&sni=gateway.icloud.com&verify=on
+obf_psk=<same 64-hex PSK as the relay>
+traffic_defense=balanced
 ```
-When an unauthenticated scanner or DPI prober connects to port `443`, `yipd` transparently proxies the TLS stream directly to `gateway.icloud.com:443`. The scanner sees a valid, authentic Apple TLS 1.3 certificate chain and terminates cleanly without detecting the hidden tunnel.
+When an unauthenticated scanner or DPI prober connects to the relay's TCP port, the relay splices the connection to the real `--reality-dest` server, so the scanner sees that server's TLS 1.3 certificate chain.
 
-If a censor's active heuristic filter blacklists outdated ClientHello extension suites, update `utls_fingerprint = "chrome_120"` or rotate to a browser profile that generates matching JA3/JA4 fingerprints with RFC 8701 GREASE values.
+There is no browser-profile setting: the crafted `ClientHello` always uses the built-in Chrome 150 profile (JA4 matches a Chrome 150 capture; the extension order is shuffled per connection, so JA3 varies).
 
 ##### Step 5.3: Enable Dynamic Adaptive Traffic Shaping (DAITA)
 To prevent statistical machine learning classification (e.g., Random Forest or CNN models classifying traffic by packet size and timing):
 
-```toml
-[obfuscation]
-# Options: "disabled", "balanced" (DAITA), "aggressive" (constant bitrate)
-traffic_defense = "balanced"
-pad_to_lengths = [128, 512, 1024, 1400]
-chaff_prob = 0.05  # 5% dummy traffic injection
+```ini
+# traffic_defense: off, balanced (alias low) or paranoid (alias max); requires obf_psk
+obf_psk=<64-hex PSK>
+traffic_defense=balanced
+defense_buckets=128,512,1024,1400
+defense_cover_interval_ms=500
 ```
 
 ##### Step 5.4: Validate Against the Local Multi-Engine DPI Oracle
-Before deploying into production in hostile network environments, test your traffic capture against the repository's automated DPI test oracle:
+Before deploying into production in hostile network environments, run the repository's automated DPI test oracle against your `yipd` build. It needs root (it builds netns tunnels and captures them itself), or use `--pcap-dir <dir>` to check captures you already have:
 ```bash
-./bin/yipd/tests/run-multi-dpi-oracle.sh /usr/local/bin/yipd ndpiReader /tmp/dpi-results
+sudo ./bin/yipd/tests/run-multi-dpi-oracle.sh /usr/local/bin/yipd ndpiReader /tmp/dpi-results
 ```
-Verify that all four inspection engines (nDPI, tshark, Suricata, Zeek) classify the traffic as ordinary TLS 1.3 (`TLS / HTTPS`) with zero signature alerts:
-```text
-[PASS] nDPI: classified as TLS.iCloud / TLS.Web
-[PASS] tshark: valid TLS 1.3 record framing observed
-[PASS] suricata: zero anomaly alerts triggered
-```
+It writes `/tmp/dpi-results/verdict-summary.md`, one row per mode (raw/obf, quic, tls, relay) with a `PASS`, `FAIL` or `SKIP` verdict from each engine (nDPI, tshark, Suricata, Zeek). Expect raw/obf to be `Unknown` to nDPI, quic to be QUIC, and tls and relay to be TLS. A pass means these four engines, with their stock rules, do not flag those short captures; see [the oracle section of 04-security-and-threat-model.md](04-security-and-threat-model.md#6-continuous-4-engine-dpi-test-oracle-verification) for the risks it accepts.
 
 ---
 
 ## 3. CLI Diagnostic Command Cheat Sheet
 
-The `yipctl` command-line utility communicates directly with the running `yipd` instance via its local UNIX domain socket (`/run/yipd/yip.sock` or fallback `/tmp/yipd.sock`).
+The `yipctl` command-line utility communicates directly with the running `yipd` instance via its local UNIX domain socket (`/run/yipd/yip.sock`, or the path given with `-c`). The packaged service files open it (`--control-default /run/yipd/yip.sock`; if it cannot be opened, yipd logs an error and runs without it); a yipd run by hand opens it only when its config sets `control_socket=` or it is given `--control <path>`. `yipctl` checks which user runs the server (`SO_PEERCRED`) and uses the socket only when that is root or the calling user. When yipd runs as its own user (for example `yip`, as in [Step 1.2](#step-12-grant-explicit-linux-ambient-capabilities)), name that user: `yipctl status --server-user yip` (a name or a uid). There is no config or environment default for it, and the socket file's owner does not count.
 
 ### Control Socket Telemetry (`yipctl`)
 
@@ -588,7 +549,8 @@ The `yipctl` command-line utility communicates directly with the running `yipd` 
 | `yipctl peers --json` | Outputs full array of peer objects with byte and packet counters. |
 | `yipctl top` | Launches an interactive, curses-style real-time dashboard updating every 500 ms with bandwidth and FEC recovery graphs. |
 | `yipctl top -i 200` | Real-time ANSI telemetry updating at a custom refresh interval (e.g., 200 ms). |
-| `yipctl ping <PEER>` | Dispatches an internal end-to-end latency probe through the active transport pipeline to an overlay IPv6 address. |
+| `yipctl ping <PEER>` | Sends echo probes (1 to 20, one every 200 ms) over the peer's encrypted session and prints each reply's round trip, or a timeout. A peer without a session is not probed. Exit status 0 if any reply came back, 1 otherwise. Peers older than 0.3.0 do not answer. |
+| `yipctl trace <PEER>` | Sends one echo probe and reports the hop to the peer (direct, or through its relay) with the measured round trip. Exit status 0 if the peer answered, 1 otherwise. |
 | `yipctl peer add <KEY> <ENDPOINT> <TRANSPORT>` | Dynamically admits a peer into the active routing table without restarting `yipd`. |
 | `yipctl peer rm <KEY>` | Evicts a peer from the runtime table and immediately tears down active session epochs. |
 | `yipctl peer set-transport <KEY> <TRANSPORT>` | Dynamically hot-swaps transport protocol (`raw-obf`, `quic`, `tls`, `relay`). |
@@ -629,19 +591,37 @@ e4b1029c...890123                      203.0.113.50:443       32ms     Establish
 
 ### Network & Driver Inspection (`ethtool` / `bpftool` / `ss`)
 
-#### AF_XDP & Driver Queue Telemetry
-When running high-performance AF_XDP zero-copy mode (`[driver] kind = "af_xdp"`), verify kernel queue counters and BPF attachment:
+#### AF_XDP (`driver=xdp`)
+`driver=xdp` (or `xdp=true`, `--xdp`) is opt-in (#537); in copy mode it is slower than the kernel socket. At startup `yipd` prints one line. When the data path is up:
+
+```text
+yipd: driver=xdp (xdp_mode=<mode>): AF_XDP data path on <if>: <n> RX queues, <2048|4096>-byte chunks, sockets bound in <copy|zero-copy> mode (<multi-buffer|single-buffer>[, need-wakeup]), XDP program attached in <generic|native> mode (<frags-aware|single-buffer program[; frags-aware refused: <error>]>[; native refused: <error>]), <n> frames per TX kick[ (zero-copy bind refused: <error>)]; queues by shard: ...
+```
+
+`single-buffer` means the kernel or driver refused `XDP_USE_SG` (before Linux 6.6, or a zero-copy driver without multi-buffer): frames longer than a chunk then go through the kernel socket. If native mode fails to attach with `Numerical result out of range` on a jumbo-MTU link, the kernel refused the frags-aware program (before Linux 5.18) and the driver will not take a single-buffer program at that MTU; lower the MTU or use `xdp_mode=generic`.
+
+Each resolved next hop gets a line `yipd: driver=xdp: frames to <peer> go to <mac> ...`. If setup fails, the line is `yipd: warning: driver=xdp (xdp_mode=<mode>): AF_XDP setup on <if> failed: <step>: <OS error>; no XDP program is attached and tunnel traffic uses the kernel UDP socket`. `xdp_ifname=` (or `YIP_XDP_IFNAME`) and `xdp_mode=` without `driver=xdp` are ignored, whatever the shard count or transport, with one line such as `yipd: warning: xdp_ifname=<if>, xdp_mode=<mode> ignored: ...`.
+
+Check what the rings carry and what fell back to the kernel socket:
 
 ```bash
-# Verify XDP BPF program attached to physical NIC
-ip link show dev eth0
+yipctl xdp status          # ring RX/TX, kernel ring counters, kernel-socket fallbacks, rejected frames
+YIP_XDP_DEBUG=1 yipd ...   # also prints AF_XDP vs kernel-socket counts every 10 s
+```
 
-# Inspect per-queue packet counters and dropped buffers
-ethtool -S eth0 | grep -E "rx_packets|tx_packets|xdp"
+`tcpdump` on the underlay interface does not show tunnel datagrams the AF_XDP path sends or receives; count them with `yipctl xdp status` instead.
 
-# Dump attached BPF maps and UMEM registration state
-sudo bpftool map list
-sudo bpftool net list
+While `yipd` runs, `ip -d link show dev <if>` shows its XDP program (`xdpgeneric` or `xdp`, `prog/xdp`). After `yipd` stops (including on SIGTERM or SIGINT) it must be gone:
+
+```bash
+# Shows no "xdp", "xdpgeneric" or "prog/xdp" line once yipd has stopped
+ip -d link show dev eth0
+```
+
+A program left behind comes from a `yipd` killed without detaching it (`SIGKILL`, an OOM kill), on a kernel where the program was attached over netlink rather than through a BPF link (an older `yipd`, before #529, also left one behind like this). It takes tunnel datagrams for the listen port that nothing reads. Remove it:
+
+```bash
+sudo ip link set dev eth0 xdp off   # or: xdpgeneric off
 ```
 
 #### Socket & Port Binding Verification
@@ -677,8 +657,9 @@ The table below maps exact log output patterns emitted by `yipd` and its subsyst
 | :--- | :--- | :--- | :--- |
 | `failed to open TUN device /dev/net/tun: Permission denied` | `yip-device` | Missing `CAP_NET_ADMIN` or incorrect permissions on `/dev/net/tun`. | Run `sudo chmod 0666 /dev/net/tun` or set `setcap 'cap_net_admin+ep' yipd`. |
 | `Failed to allocate UMEM / io_uring ring: Cannot allocate memory` | `yip-io` | `RLIMIT_MEMLOCK` limit too low for zero-copy memory pinning. | Set `LimitMEMLOCK=infinity` in systemd service or run `ulimit -l unlimited`. |
-| `peer_manager: stale/replayed Init refused (freshness gate)` | `peer_manager` | Peer's handshake timestamp is earlier than or equal to the last accepted timestamp (clock skew or replay attack). | Sync clocks using `chronyc -a makestep` or restart `systemd-timesyncd`. |
-| `peer_manager: stale/replayed Init refused (boot floor gate)` | `peer_manager` | Peer's timestamp is older than local node boot timestamp. | Verify remote host system clock is not set to epoch zero or running behind. |
+| `peer_manager: stale/replayed Init refused (freshness gate)` | `peer_manager` | Peer's handshake timestamp is earlier than or equal to the last accepted timestamp (clock skew or replay attack). | Sync clocks using `chronyc -a makestep` or restart `systemd-timesyncd`. Without `obf_psk` (or with `YIP_HANDSHAKE_COOKIE_ON_STALE=on`) the Init is answered with a cookie and the retry gets in (#566). |
+| `peer_manager: stale/replayed Init refused (boot floor gate)` | `peer_manager` | Peer's timestamp is older than local node boot timestamp. | Verify remote host system clock is not set to epoch zero or running behind. Without `obf_psk` (or with `YIP_HANDSHAKE_COOKIE_ON_STALE=on`) the Init is answered with a cookie and the retry gets in (#566). |
+| `peer_manager: dropped N Init(s) without this node's mac1; ...` | `peer_manager` | Inits that do not end in the `mac1` keyed from this node's public key (#566): a peer on a version from before it, or one configured with another public key for this node. Logged at most once a minute with the count; also counted in `yip_handshake_init_bad_mac1_total`. | Upgrade the peer, and check the public key it has for this node. A steady trickle from unknown sources is scanning and needs nothing. |
 | `peer_manager: responder cert rejected` | `peer_manager` | Remote node certificate failed Ed25519 root CA signature verification or has expired. | Reissue peer certificate with `yip-ca` or verify root public key configuration. |
 | `peer_manager: failed to start handshake: Connection timed out` | `peer_manager` | UDP packets dropped by intermediate firewall or endpoint IP unreachable. | Check security groups; test reachability with `nc -u -z -v <ip> <port>`. |
 | `relay_client: resolving relay <host>:<port> failed` | `relay_client` | DNS lookup failed for configured rendezvous server. | Verify `/etc/resolv.conf`, test with `dig +short <host>`, or use explicit IP. |
@@ -693,7 +674,7 @@ The table below maps exact log output patterns emitted by `yipd` and its subsyst
 | `yipd: refusing the controller's relay list: <why>; keeping the current relays` | `yipd` | The controller sent a relay list the node will not use (empty, more than two entries, TLS/REALITY, unresolvable or non-unicast address). | The node keeps its last good list; fix the relay `uri` in `yip-ctrl`. |
 | `warning: failed to set mtu <mtu> on <dev>` | `tunnel` | Configured MTU exceeds physical parent interface MTU or disallowed by kernel. | Ensure MTU is $\ge 576$ and $\le$ physical link MTU; run `ip link set dev <dev> mtu <mtu>`. |
 | `dataplane ingress: deframe error` | `dataplane` | Corrupted packet, underlay MTU truncation, or mismatched SipHash authentication key. | Check MTU sizing; confirm `[auth]` secret keys match between nodes. |
-| `dataplane ingress: open error` | `dataplane` | ChaCha20-Poly1305 AEAD decryption failure; packet tampered with or desynchronized key epoch. | Trigger handshake rekey via `yipctl ping <peer>`. |
+| `dataplane ingress: open error` | `dataplane` | ChaCha20-Poly1305 AEAD decryption failure; packet tampered with or desynchronized key epoch. | Check the session with `yipctl peers`; the daemon rekeys on its own (`yipctl ping` does not start a handshake or rekey). |
 
 ---
 

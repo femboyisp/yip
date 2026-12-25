@@ -1,6 +1,9 @@
 #!/usr/bin/env bash
 # netem latency-and-loss harness for the yip tunnel.
 # Usage: run-yip-netem.sh <path-to-yipd-binary>
+#   LOSS_RATES="0 1 5"  loss steps (%)
+#   TCP_SECS=10         also run a TCP sweep (see section 9): DELAY_MS (62),
+#                       BURST_LEN (0 = random drops, N = Gilbert-Elliott runs)
 #
 # Sets up two network namespaces (yipA, yipB) joined by a veth pair,
 # starts a yipd daemon in each, brings up the yip0 TUN tunnel, then
@@ -55,6 +58,9 @@ cleanup() {
     sleep 0.2
     [ -n "$PID_A" ] && kill -9 "$PID_A" 2>/dev/null || true
     [ -n "$PID_B" ] && kill -9 "$PID_B" 2>/dev/null || true
+    for ns in "$NS_A" "$NS_B"; do
+        ip netns pids "$ns" 2>/dev/null | xargs -r kill 2>/dev/null || true
+    done
     ip netns del "$NS_A" 2>/dev/null || true
     ip netns del "$NS_B" 2>/dev/null || true
     rm -rf "$TMPDIR_TEST"
@@ -86,7 +92,7 @@ pq_public_key=${PQ_PUB_B}
 listen=${VETH_A_IP}:${PORT_A}
 peer_endpoint=${VETH_B_IP}:${PORT_B}
 device=${TUN_DEV}
-initiate=false
+control_socket=${TMPDIR_TEST}/a.sock
 EOF
 
 cat > "$CFG_B" <<EOF
@@ -98,7 +104,7 @@ pq_public_key=${PQ_PUB_A}
 listen=${VETH_B_IP}:${PORT_B}
 peer_endpoint=${VETH_A_IP}:${PORT_A}
 device=${TUN_DEV}
-initiate=true
+control_socket=${TMPDIR_TEST}/b.sock
 EOF
 
 # ── 3. create namespaces and veth pair ────────────────────────────────────────
@@ -187,7 +193,7 @@ echo "[check] baseline connectivity (no netem)"
 warm_tunnel "yip" "$NS_B" "$TUN_A_IP" "$LOG_A" "$LOG_B" || exit 1
 
 # ── 8. netem loss sweep ───────────────────────────────────────────────────────
-LOSS_RATES="0 1 3 5 10"
+LOSS_RATES="${LOSS_RATES:-0 1 3 5 10}"
 
 echo ""
 echo "=========================================================="
@@ -231,5 +237,66 @@ for LOSS in $LOSS_RATES; do
 done
 
 echo "=========================================================="
+
+# ── 9. optional TCP sweep (TCP_SECS > 0) ─────────────────────────────────────
+# Mirrors the AWS WAN harness on one host: DELAY_MS of round trip split over
+# the two veth ends, loss on A's egress only, one CUBIC stream A -> B through
+# the tunnel. BURST_LEN > 0 swaps independent drops for Gilbert-Elliott runs
+# of that mean length at the same average rate. Per step it reports goodput,
+# wire bytes per delivered byte (nftables at A's OUTPUT, before netem drops)
+# and what yipd's FEC controller did (`yipctl fec`): repair symbols per
+# source symbol, raw loss and whether proactive copies were on.
+TCP_SECS="${TCP_SECS:-0}"
+if [ "$TCP_SECS" -gt 0 ]; then
+    DELAY_MS="${DELAY_MS:-62}"
+    BURST_LEN="${BURST_LEN:-0}"
+    half="$(awk -v d="$DELAY_MS" 'BEGIN{printf "%.1f", d/2}')"
+    ln -sf "$YIPD" "$TMPDIR_TEST/yipctl"
+    fec_json() { ip netns exec "$NS_A" "$TMPDIR_TEST/yipctl" fec --json --control "$TMPDIR_TEST/a.sock" 2>/dev/null || true; }
+    for tool in nft iperf3 python3; do
+        command -v "$tool" >/dev/null || { echo "TCP sweep needs $tool" >&2; exit 1; }
+    done
+    ip netns exec "$NS_A" nft add table inet ybwire
+    ip netns exec "$NS_A" nft add chain inet ybwire out '{ type filter hook output priority 0; }'
+    ip netns exec "$NS_A" nft add rule inet ybwire out ip daddr "$VETH_B_IP" counter
+    wire_bytes() { ip netns exec "$NS_A" nft list chain inet ybwire out | awk '/counter/{for(i=1;i<NF;i++) if($i=="bytes") print $(i+1)}'; }
+    ip netns exec "$NS_B" iperf3 -s -D -p 5201 >/dev/null 2>&1
+    sleep 0.5
+    echo ""
+    echo "  TCP sweep: ${DELAY_MS} ms RTT, ${TCP_SECS} s per step, loss on A->B only, $( [ "$BURST_LEN" -gt 0 ] && echo "bursts of ${BURST_LEN}" || echo "random drops")"
+    printf "%-8s %12s %10s %14s %10s %10s\n" loss mbit_s wire_cost repair/source raw_loss% proactive
+    for LOSS in $LOSS_RATES; do
+        if [ "$LOSS" = "0" ]; then spec=""
+        elif [ "$BURST_LEN" -gt 0 ]; then
+            spec="loss $(awk -v L="$LOSS" -v n="$BURST_LEN" 'BEGIN{l=L/100; r=1/n; printf "gemodel %.4f%% %.4f%%", 100*l*r/(1-l), 100*r}')"
+        else spec="loss ${LOSS}%"; fi
+        # shellcheck disable=SC2086
+        ip netns exec "$NS_A" tc qdisc replace dev "$VETH_A" root netem delay "${half}ms" $spec limit 100000
+        ip netns exec "$NS_B" tc qdisc replace dev "$VETH_B" root netem delay "${half}ms" limit 100000
+        f0="$(fec_json)"; w0="$(wire_bytes)"
+        j="$(ip netns exec "$NS_A" timeout $((TCP_SECS + 30)) iperf3 -c "$TUN_B_IP" -p 5201 -t "$TCP_SECS" -J 2>/dev/null || true)"
+        w1="$(wire_bytes)"; f1="$(fec_json)"
+        python3 - "$LOSS" "$j" "$w0" "$w1" "$f0" "$f1" <<'PY'
+import json, sys
+loss, j, w0, w1, f0, f1 = sys.argv[1:]
+try:
+    rx = json.loads(j)["end"]["sum_received"]
+    mbit, rxb = rx["bits_per_second"] / 1e6, rx["bytes"]
+except Exception:
+    mbit, rxb = 0.0, 0
+cost = f"{(int(w1) - int(w0)) / rxb:.3f}" if rxb and w0 and w1 else "NA"
+def ad(t):
+    try: return json.loads(t).get("adaptive") or {}
+    except Exception: return {}
+a0, a1 = ad(f0), ad(f1)
+src = a1.get("source_symbols_tx", 0) - a0.get("source_symbols_tx", 0)
+rep = a1.get("repair_symbols_tx", 0) - a0.get("repair_symbols_tx", 0)
+ratio = f"{rep / src:.3f}" if src > 0 else "NA"
+print(f"{loss + '%':<8} {mbit:12.1f} {cost:>10} {ratio:>14} {a1.get('bulk_raw_loss_pct', float('nan')):10.2f} {str(a1.get('bulk_proactive', 'NA')):>10}")
+PY
+    done
+    ip netns exec "$NS_A" tc qdisc del dev "$VETH_A" root 2>/dev/null || true
+    ip netns exec "$NS_B" tc qdisc del dev "$VETH_B" root 2>/dev/null || true
+fi
 echo ""
 echo "[done] sweep complete"

@@ -41,7 +41,7 @@ out=$(cd "$out" && pwd)
 # Release tarball: binaries, example config, docs and the contrib/ units.
 name="yip-v${version}-${target}"
 mkdir "$work/$name"
-for bin in yipd yip-ca yip-rendezvous; do
+for bin in yipd yip-ca yip-rendezvous yip-ctrl; do
     install -m 0755 "$bindir/$bin" "$work/$name/$bin"
 done
 cp "$root/example.config" "$root/LICENSE" "$root/README.md" "$work/$name/"
@@ -50,10 +50,11 @@ tar -czf "$out/$name.tar.gz" -C "$work" "$name"
 
 # Package staging: the same binaries, with units rewritten to /usr/bin.
 stage="$work/stage"
-mkdir -p "$stage/systemd" "$stage/openrc" "$stage/default" "$stage/sysusers"
-cp "$root/contrib/default/yip-rendezvous" "$stage/default/"
-cp "$root/contrib/sysusers/yip.conf" "$stage/sysusers/"
-cp "$work/$name"/yipd "$work/$name"/yip-ca "$work/$name"/yip-rendezvous "$stage/"
+mkdir -p "$stage/systemd" "$stage/openrc" "$stage/default" "$stage/sysusers" "$stage/tmpfiles"
+cp "$root/contrib/default/yip-rendezvous" "$root/contrib/default/yip-ctrl" "$stage/default/"
+cp "$root/contrib/sysusers/yip.conf" "$root/contrib/sysusers/yip-ctrl.conf" "$stage/sysusers/"
+cp "$root/contrib/tmpfiles/yip-ctrl.conf" "$stage/tmpfiles/"
+cp "$work/$name"/yipd "$work/$name"/yip-ca "$work/$name"/yip-rendezvous "$work/$name"/yip-ctrl "$stage/"
 cp "$root/example.config" "$root/LICENSE" "$root/README.md" "$stage/"
 for unit in "$root"/contrib/systemd/*.service; do
     sed 's#/usr/local/bin/#/usr/bin/#g' "$unit" >"$stage/systemd/$(basename "$unit")"
@@ -62,7 +63,7 @@ for script in "$root"/contrib/openrc/*; do
     sed 's#/usr/local/bin/#/usr/bin/#g' "$script" >"$stage/openrc/$(basename "$script")"
 done
 
-cp "$root/packaging/scripts/postinstall.sh" "$stage/"
+cp "$root/packaging/scripts/postinstall.sh" "$root/packaging/scripts/preremove.sh" "$stage/"
 for packager in deb rpm apk; do
     (cd "$stage" && YIP_VERSION="$version" YIP_ARCH="$arch" \
         "$nfpm" package --config "$root/packaging/nfpm.yaml" --packager "$packager" --target "$out/")

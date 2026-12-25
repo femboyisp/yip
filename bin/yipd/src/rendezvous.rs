@@ -77,6 +77,10 @@ impl ConfiguredServerRendezvous {
             fate: 0,
             dst: self.server,
             bytes,
+            // A signed registration can be larger than a 1500-byte link
+            // takes, and yip cannot cut it: leave it to IP fragmentation, as
+            // for every message to the server but relayed data (#538).
+            df_clear: !matches!(msg, Message::RelaySend { .. }),
         }
     }
 }
@@ -142,6 +146,7 @@ impl TlsRelayRendezvous {
             fate: 0,
             dst: self.relay_addr,
             bytes,
+            df_clear: false,
         }
     }
 }
@@ -236,6 +241,7 @@ mod tests {
             cert,
             endpoints: vec!["192.0.2.1:8080".parse().unwrap()],
             seq: 1,
+            tags: Vec::new(),
             sig: [0u8; 64],
         };
         let body = record_signing_body(&record);
@@ -273,6 +279,17 @@ mod tests {
             yip_rendezvous::decode(&dg.bytes),
             Some(Message::Lookup { node: peer })
         );
+    }
+
+    /// Messages to the server go with DF clear, so a signed registration
+    /// larger than the link still leaves (#538); relayed data does not.
+    #[test]
+    fn only_relayed_data_keeps_df_set() {
+        let mut r = ConfiguredServerRendezvous::new(server());
+        let me = node_id(&[1u8; 32]);
+        assert!(r.register(me, None).expect("register").df_clear);
+        assert!(r.lookup(node_id(&[2u8; 32])).df_clear);
+        assert!(!r.relay(me, node_id(&[2u8; 32]), &[1]).df_clear);
     }
 
     #[test]

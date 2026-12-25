@@ -20,7 +20,7 @@ hasnt() { ! grep -qE -- "$2" <<<"$1" || fail "$3: '$2' found in: $1"; }
 # A copy of the suite in a throwaway repo layout, with the example env, so
 # nothing here touches the real results/, README or RESULTS.md.
 T="$TMP/repo"; mkdir -p "$T/crates/yip-bench/wan/results"
-command cp "$WAN"/*.sh "$WAN/wan.env.example" "$T/crates/yip-bench/wan/"
+command cp "$WAN"/*.sh "$WAN"/*.py "$WAN/wan.env.example" "$T/crates/yip-bench/wan/"
 command cp "$WAN/../generate-graphs.py" "$T/crates/yip-bench/"
 S="$T/crates/yip-bench/wan"
 export ALLOW_EXAMPLE_ENV=1 HOST_A_LABEL="host A" HOST_B_LABEL="host B"
@@ -243,12 +243,18 @@ has "$results" "(2/3 runs)" "run count in a cell"
 hasnt "$results" "not measured \|" "no 'not measured' cell for a void or failed step"
 has "$results" "192 (3 skbs), retried (try 1: 128 (2 skbs))" "drops outside netem and the retry in RESULTS.md"
 has "$results" "yip A-B try 1: 0.005%" "path loss in RESULTS.md"
+# summary.csv keeps a receiver-side run apart from the older egress-loss runs.
+grep -q '^host A->host B (loss on the receiver),yip,tcp_throughput,streams=1,' "$S/results/summary.csv" || fail "summary.csv pooled the receiver-side run: $(head -3 "$S/results/summary.csv")"
+has "$results" "### Every run on this host pair and loss method" "every-run table in RESULTS.md"
+has "$(cat "$S/results/readme-snippet.md")" "TCP @1% random loss (both directions)" "the README snippet file"
 # A run whose benchmark step was cut off: marked incomplete, history untouched.
 hist_before="$(cat "$S/results/history.csv")"
+sum_before="$(cat "$S/results/summary.csv")"
 INCOMPLETE=1 ALLOW_PARTIAL=1 bash "$S/collect.sh" "$S/results/20261224T000001Z" >"$TMP/c4.log" 2>&1 || fail "collect.sh failed on an incomplete run"
 has "$(cat "$T/crates/yip-bench/RESULTS.md")" "INCOMPLETE RUN" "incomplete RESULTS.md"
 has "$(cat "$T/README.md")" "INCOMPLETE RUN: not published." "incomplete README"
 [ "$(cat "$S/results/history.csv")" = "$hist_before" ] || fail "an incomplete run was appended to history.csv"
+[ "$(cat "$S/results/summary.csv")" = "$sum_before" ] || fail "an incomplete run changed summary.csv"
 # A run that made both sweeps but lacks one is incomplete.
 mkrun 20261224T000002Z ab,both sloss
 bash "$S/collect.sh" "$S/results/20261224T000002Z" >"$TMP/c2.log" 2>&1 && fail "collect.sh published a run without its A->B sweep"
@@ -293,7 +299,8 @@ hasnt "$wf" 'aws-down\.sh *\|\| *true' "wan-benchmark.yml swallows a failed aws-
 hasnt "$wf" 'teardown\.sh *\|\| *true' "wan-benchmark.yml swallows a failed teardown"
 # AWS mode: aws-down.sh first (a cancelled job has only minutes), the overlay
 # teardown only on static hosts; step time limits leave room before 6 h; a
-# good run is committed even if a teardown failed; no session in the artifact.
+# good run gets its results PR even if a teardown failed, an incomplete or
+# unchecked one never; the artifact lists its files, so no session or config.
 python3 - "$REPO/.github/workflows/wan-benchmark.yml" <<'PY' || fail "wan-benchmark.yml: AWS teardown order or limits"
 import re, sys
 steps = re.split(r"\n      - name: ", open(sys.argv[1]).read())
@@ -309,11 +316,18 @@ assert "mode == 'static'" in over, "the overlay teardown must be skipped in AWS 
 total = sum(int(m) for s in steps for m in re.findall(r"timeout-minutes: (\d+)", s.split("\n      - name: ")[0]) if not s.startswith(("teardown", "commit", "upload")))
 bench, _ = step("run benchmark matrix")
 assert "timeout-minutes:" in bench, "the benchmark step needs its own time limit"
-assert total + int(re.search(r"timeout-minutes: (\d+)", down).group(1)) <= 350, f"steps up to the AWS teardown may take {total} min"
-commit, _ = step("commit results to repository")
-assert "always()" in commit and "steps.collect.outcome == 'success'" in commit, commit
+assert total + int(re.search(r"timeout-minutes: (\d+)", down).group(1)) <= 355, f"the job's steps may take {total} min, plus the AWS teardown"
+measured, _ = step("check results come from measured data")
+assert "always()" in measured and "steps.bench.outcome == 'success'" in measured and "steps.collect.outcome == 'success'" in measured, measured
+wf = open(sys.argv[1]).read()
+assert "publish: ${{ steps.measured.outcome == 'success' && 'true' || 'false' }}" in wf, "publish output"
+pr = wf[wf.index("\n  results-pr:"):]
+assert re.search(r"\n    if: always\(\) && .*needs\.wan-benchmark\.outputs\.publish == 'true'", pr), "results-pr must need publish, and survive a failed teardown"
+assert "git push origin main" not in wf, "results only arrive as a pull request"
 up, _ = step("upload wan benchmark artifacts")
-assert "!crates/yip-bench/wan/results/.aws-session.json" in up, up
+paths = [l.strip() for l in up.split("path: |", 1)[1].split("retention-days")[0].splitlines() if l.strip()]
+assert paths and all(not l.endswith("/") and ".aws-session" not in l for l in paths), paths
+assert "crates/yip-bench/wan/results/*/netem-raw.tsv" in paths and "crates/yip-bench/wan/results/*/facts.txt" in paths, paths
 bench_env = bench
 assert "LOSS_DIRS: ${{ inputs.loss_dirs || 'both' }}" in bench_env, bench_env
 assert "- ab both" not in "".join(steps), "both sweeps do not fit in one job"
@@ -321,7 +335,6 @@ assert "cargo build" not in "".join(steps), "the runner builds no yipd (provisio
 coll, i_coll = step("reduce results")
 assert "always()" in coll and "INCOMPLETE=1 ALLOW_PARTIAL=1" in coll, "a cut-off run must still be reduced, marked incomplete"
 assert i_down < i_coll, "the AWS teardown must not wait for collect"
-assert "steps.bench.outcome == 'success'" in commit, "an incomplete run must not be committed"
 assert "timeout-minutes: 260" in bench, bench
 PY
 ci="$(cat "$REPO/.github/workflows/ci.yml")"

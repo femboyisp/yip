@@ -14,7 +14,7 @@ cargo test -p yip-bench --test netem_bench -- --nocapture --test-threads=1
 # or the standalone script:
 sudo bash crates/yip-bench/tests/run-compare.sh
 
-# High-precision 1000-ping sweep (tightens loss variance from ±1–3% to ±0.1%):
+# High-precision 1000-ping sweep (0.1 % loss resolution instead of 1 %):
 sudo PING_COUNT=1000 PING_INTERVAL=0.005 bash crates/yip-bench/tests/run-compare.sh
 ```
 
@@ -26,16 +26,16 @@ Environment: Linux 6.18 · AMD Ryzen 5 7640U · `cargo bench -p yip-bench`
 
 | Benchmark | Median ns/op | Notes |
 |---|---|---|
-| `aead_seal_1300` | ~634 ns | ChaCha20-Poly1305 seal (`ring` backend), 1300-byte payload |
-| `aead_open_1300` | ~1 284 ns | **seal + open** (counter must advance to avoid replay rejection); open alone ≈ 0.65 µs |
-| `wire_frame_1300` | ~512 ns | Header serialise + SipHash auth tag + keyed header-protection XOR |
-| `wire_deframe_1300` | ~553 ns | Inverse of frame |
-| `transport_encode_1300` | ~320 ns | Reed–Solomon FEC encode over GF(256), Default class R=1 (P+Q XOR scheme — the common steady-state path); ARQ-eligible/Bulk classes and R=2 use the general Cauchy scheme instead, ~1.3 µs |
+| `aead_seal_1300` | ~634 ns | ChaCha20-Poly1305 seal (`ring` backend), 1300-byte payload (RESULTS.md, "Fast AEAD") |
+| `aead_open_1300` | ~1 284 ns | **seal + open** (counter must advance to avoid replay rejection); open alone ≈ 0.65 µs (RESULTS.md, "Fast AEAD") |
+| `wire_frame_1300` | not recorded | Header serialise + SipHash auth tag + keyed header-protection XOR. No raw output committed (#561) |
+| `wire_deframe_1300` | not recorded | Inverse of frame. No raw output committed (#561) |
+| `transport_encode_1300` | ~320 ns | Reed–Solomon FEC encode over GF(256), Default class R=1 (P+Q XOR scheme — the common steady-state path) (RESULTS.md, "P+Q fast-path FEC"). ARQ-eligible/Bulk classes use the general Cauchy scheme instead, ~1.3 µs at K=2, R=1 (RESULTS.md, "Throughput 4a"); non-ARQ R=2 uses the P+Q scheme (`fec_encode_r2_pq`, ~1.88 µs at K=3, RESULTS.md) |
 
 > [!NOTE]
 > These figures are current as of the P+Q fast-path and `ring`-AEAD passes.
-> `transport_encode_1300` in particular has moved twice: the original RaptorQ
-> encoder measured **~24 028 ns**; the #50 swap to a hand-rolled systematic
+> `transport_encode_1300` in particular has moved twice: RESULTS.md records the
+> original RaptorQ encoder at ~26 µs; the #50 swap to a hand-rolled systematic
 > Reed–Solomon codec over GF(256) (general Cauchy scheme) brought it to
 > **~1.3 µs**; the #51 P+Q fast path (a pure-XOR "RAID-5" row for the common
 > R=1 case) brought the default-class path further down to **~320 ns**. See
@@ -60,15 +60,15 @@ The headline result:
 > latency premium over WireGuard — while WireGuard, which has no FEC, passes the
 > loss straight through.**
 
-At 10 % injected loss, yip showed ~1 % effective loss (FEC recovered ~90 % of
-dropped packets); WireGuard showed ~17 %.  The latency cost is negligible: yip's
+At 10 % injected loss, yip showed ~1 % effective loss; WireGuard showed ~17 %
+(RESULTS.md, "netem loss sweep").  The latency cost is negligible: yip's
 RTT tracks WireGuard's to within ~0.2 ms (both dominated by the 10 ms netem
 delay), so the FEC encode/decode pipeline is effectively free on the wire.
 
 > **Build note (important):** these figures require a **release** `yipd`.  yipd's
-> FEC data path is ~75× slower compiled without optimizations (the GF(256)
-> matrix math dominates), which throttles throughput to a few Mbit/s and adds
-> ~2 ms of per-packet latency — entirely a build-mode artifact, not FEC cost.  The
+> FEC data path is far slower compiled without optimizations (the GF(256)
+> matrix math dominates), which throttles throughput and adds per-packet
+> latency — a build-mode artifact, not FEC cost.  The
 > harness and CI now build `--release`, so the comparison against in-kernel
 > WireGuard is apples-to-apples.
 
@@ -85,7 +85,7 @@ value.
 
 The table below comes from the most recent run of `tests/run-compare.sh` with a
 **release** `yipd`.  The harness overwrites `RESULTS.md` each time it runs; the
-figures here are from the committed baseline run (2026-06-30, kernel 6.18,
+figures here are from the committed baseline run (2026-06-30, kernel 6.12 per `RESULTS.md`,
 AMD Ryzen 5 7640U):
 
 | injected % | yip effective loss | WG effective loss | yip RTT (ms) | WG RTT (ms) |
@@ -97,12 +97,13 @@ AMD Ryzen 5 7640U):
 | 10 % | 1 % | 17 % | 10.54 | 10.34 |
 
 Measurement: `ping -c 100 -i 0.05 -W 1`; netem: `loss X% delay 5ms` applied
-symmetrically to both veth ends.  100 pings per data point — stochastic, so
-run-to-run variance of ±1–3 % at low loss rates is expected.
+symmetrically to both veth ends.  100 pings per data point — stochastic, and
+each cell can only move in 1 % steps, so expect run-to-run scatter at low loss
+rates.
 
 For high-precision evaluation, running with `PING_COUNT=1000` (which automatically
-defaults `PING_INTERVAL=0.005` / 5 ms) tightens sample variance down to ±0.1% and
-preserves fractional loss percentages (e.g. 0.2%, 1.5%):
+defaults `PING_INTERVAL=0.005` / 5 ms) gives 0.1 % resolution, reduces sampling
+noise, and preserves fractional loss percentages (e.g. 0.2%, 1.5%):
 
 ```sh
 sudo PING_COUNT=1000 PING_INTERVAL=0.005 bash crates/yip-bench/tests/run-compare.sh
@@ -121,44 +122,28 @@ a timeout or failure records 0 MB/s rather than failing the harness.  `scp` laye
 its own SSH AEAD on top of *both* tunnels equally, so the SSH crypto cost cancels
 out of the comparison — what differs is how each tunnel carries TCP under loss.
 
-The thesis: yip's RS FEC masks loss from TCP (so throughput holds), while
-WireGuard's TCP sees real retransmits + congestion backoff (so it collapses).
+The hypothesis under test: yip's RS FEC masks loss from TCP, while WireGuard's
+TCP sees real retransmits + congestion backoff.
 
-### Measured table (release `yipd`)
+### Results
 
-The harness builds `yipd --release` (see the build note above):
+No raw output from this run is committed, so its figures were removed (#561). Re-run `sudo bash crates/yip-bench/tests/run-scp-compare.sh` to measure.
 
-| loss% | yip_MBps | wg_MBps |
-|-------|----------|---------|
-| 0     | 13.83    | 35.17   |
-| 5     | 2.44     | 0.37    |
-| 10    | 1.02     | 0.16    |
+(Setup used by the harness: 20 MB payload; netem `loss X% delay 5ms` symmetric
+on both veth ends; sshd on port 2222; release `yipd`.  Single-stream scp over a
+10 ms RTT path varies a lot from run to run.)
 
-(kernel 6.18, AMD Ryzen 5 7640U; 20 MB payload; netem `loss X% delay 5ms`
-symmetric on both veth ends; sshd on port 2222.  Single-stream scp over a 10 ms
-RTT path — high run-to-run variance, so read the **crossover**, not the cells.)
+### What the comparison isolates
 
-### Honest interpretation
-
-The two tunnels trade places as loss rises — this crossover *is* the result:
-
-1. **On a clean link, yip is slower.** At 0 % loss WireGuard moves ~35 MB/s vs
-   yip's ~14 MB/s.  WireGuard is in-kernel and has no FEC; yip is single-threaded
+1. **Clean link.** WireGuard is in-kernel and has no FEC; yip is single-threaded
    userspace, seals + FEC-encodes every packet, and runs a smaller inner MTU
-   (1184, see below).  This is the price of the FEC pipeline on a link that does
-   not need it.  (Raw single-stream throughput on a *zero-delay* link is higher
-   still — iperf3 over the tunnel reaches ~270 Mbit/s; the 10 ms netem delay here
-   caps a single TCP stream well below that.)
+   (1184, see below).  The 0 % row shows what the FEC pipeline costs on a link
+   that does not need it.
 
-2. **Under loss, yip dominates.** yip degrades gracefully (13.8 → 2.4 → 1.0 MB/s)
-   because FEC repair symbols hide the drops from TCP, so TCP rarely backs off.
-   WireGuard collapses (35 → 0.37 → 0.16 MB/s) — classic TCP-over-lossy-link
-   congestion backoff.  By 5 % loss yip is already ~6× WireGuard, and ~6× again at
-   10 %.  yip *resists* loss; WireGuard *succumbs* to it.
-
-That crossover is the whole thesis: yip spends a little clean-link throughput to
-buy large loss resilience — the right trade for the lossy/contended links yip
-targets, and irrelevant on a clean fast path where both are fast enough.
+2. **Under loss.** yip's FEC repair symbols are meant to hide drops from TCP so
+   it backs off less; WireGuard passes every drop to TCP, which triggers
+   congestion backoff.  The 5 % and 10 % rows show how much of that difference
+   reaches scp throughput.
 
 A secondary inefficiency was also fixed while investigating: the harness now sets
 the `yip0` TUN **MTU to 1184**.  yip seals each inner packet (+16-byte AEAD tag)
@@ -186,28 +171,21 @@ the receiver) across three transports under the same netem loss:
 A pure-UDP blaster is required because iperf3 needs a TCP control channel even in
 `-u` mode, so it cannot traverse a UDP-only forwarder like UDPspeeder.
 
-### Measured table (release `yipd`)
+### Results
 
-N = 20000 packets at 4000 pps; netem `loss X% delay 5ms` symmetric on both veth
-ends (kernel 6.18, AMD Ryzen 5 7640U):
+The harness sends N = 20000 packets at 4000 pps; netem `loss X% delay 5ms`
+symmetric on both veth ends.
 
-| loss% | bare_recv% | udpspeeder_recv% | yip_recv% |
-|-------|------------|------------------|-----------|
-| 0     | 100.0      | 100.0            | 100.0     |
-| 5     | 95.2       | 100.0            | 99.8      |
-| 10    | 90.0       | 100.0            | 99.0      |
+No raw output from this run is committed, so its figures were removed (#561). Re-run `sudo bash crates/yip-bench/tests/run-fec-compare.sh` to measure.
 
-### Honest interpretation
+### Reading the output
 
-The bare-link column is the control: it delivers ~`100 − loss`% exactly, proving
-the netem impairment is real. Both FEC transports then recover almost all of it.
-UDPspeeder's fixed-block `f20:10` Reed-Solomon recovered **100%** at both 5% and
-10% loss here; yip's RS FEC recovered **99.8%** and **99.0%** — within a hair of
-perfect. The takeaway is that yip is in the same league as the purpose-built
-FEC forwarder on raw loss recovery, while *also* being a full encrypted L2/L3 VPN
-(UDPspeeder is only a loss-hiding UDP relay with no tunneling or crypto of its
-own). Read the **gap from the bare column**, not the last decimal between the two
-FEC columns — both effectively erase the loss.
+The bare-link column is the control: it should deliver about `100 − loss`%,
+which shows the netem impairment is real. The two FEC columns then show how much
+of that loss each transport recovers. Read each FEC column's **gap from the bare
+column**, not the last decimal between the two FEC columns. The two are not the
+same kind of tool: yip is a full encrypted L2/L3 VPN, while UDPspeeder is a
+loss-hiding UDP relay with no tunneling or crypto of its own.
 
 ---
 
@@ -225,63 +203,27 @@ Mbit/s). The contenders:
 - **n2n** — v3 supernode + 2 edges, TAP overlay. One TAP data plane serves both
   L2 and L3, so it is measured **once** (not split into two fabricated columns).
 
-### Measured tables (release `yipd`)
+### Results
 
-netem `loss X% delay 5ms` symmetric (kernel 6.18, AMD Ryzen 5 7640U):
+The harness applies netem `loss X% delay 5ms` symmetrically.
 
-**loss = 0%**
+No raw output from this run is committed, so its figures were removed (#561). Re-run `sudo bash crates/yip-bench/tests/run-iperf-compare.sh` to measure.
 
-| contender | eff_loss% | rtt_ms | tcp_Mbit/s |
-|-----------|-----------|--------|------------|
-| yip       | 0         | 10.61  | 157        |
-| wireguard | 0         | 10.36  | 1000       |
-| openvpn   | 0         | 10.30  | 107        |
-| n2n       | 0         | 10.29  | 199        |
+### What the matrix compares
 
-**loss = 5%**
+1. **Clean link.** WireGuard runs in-kernel with no FEC; the userspace tunnels
+   pay context switches, and yip also seals + FEC-encodes every packet
+   single-threaded. On a link that does not need FEC, FEC is pure cost; the 0 %
+   rows show how large that cost is. Single-stream TCP over a 10 ms RTT path is
+   noisy, so compare trends rather than single cells.
 
-| contender | eff_loss% | rtt_ms | tcp_Mbit/s |
-|-----------|-----------|--------|------------|
-| yip       | 2         | 10.56  | 21.9       |
-| wireguard | 4         | 10.47  | 3.27       |
-| openvpn   | 6         | 10.27  | 3.27       |
-| n2n       | 22        | 10.28  | 3.27       |
+2. **Under loss.** None of WireGuard, OpenVPN or n2n has FEC, so every drop
+   reaches TCP. yip's RS repair symbols are meant to reconstruct drops before
+   TCP sees them. The ping columns (effective loss, RTT) and the iperf3 column
+   show whether that holds and what it costs in latency.
 
-**loss = 10%**
-
-| contender | eff_loss% | rtt_ms | tcp_Mbit/s |
-|-----------|-----------|--------|------------|
-| yip       | 2         | 10.60  | 8.90       |
-| wireguard | 6         | 10.47  | 1.05       |
-| openvpn   | 32        | 10.30  | 1.18       |
-| n2n       | 16        | 10.29  | 1.44       |
-
-(Single-stream TCP over a 10 ms RTT path is stochastic — read the trend, not the
-cell. The under-loss collapse of every no-FEC tunnel to ~1 Mbit/s is the point.)
-
-### Honest interpretation
-
-Two stories, the same one yip is built to tell:
-
-1. **On a clean link, the kernel wins on raw speed.** At 0% loss WireGuard moves
-   ~1 Gbit/s — it is in-kernel with no FEC. The userspace tunnels cluster well
-   below that, single-stream-over-10 ms-RTT-limited (yip 157, n2n 199, OpenVPN
-   107 Mbit/s — single-stream numbers are noisy; on a zero-delay link OpenVPN's
-   DCO+GCM channel reaches >1 Gbit/s). yip pays for sealing + FEC-encoding every
-   packet single-threaded. On a link that does not need FEC, FEC is pure cost.
-
-2. **Under loss, yip pulls ahead of everyone — including WireGuard.** At 5% loss
-   yip holds 21.9 Mbit/s while every no-FEC tunnel collapses to ~3.3 Mbit/s
-   (yip ~7×). At 10% the gap widens: yip 8.9 Mbit/s vs WireGuard 1.05, n2n 1.44,
-   OpenVPN 1.18. The ping column tells the same story — yip's effective loss stays
-   at ~2% while the no-FEC tunnels swing to 6–32% because RS repair symbols
-   reconstruct the drops before TCP ever sees them. yip *resists* loss; the
-   FEC-less tunnels *succumb* to it. RTT is within ~0.3 ms across all four (the
-   10 ms netem delay dominates), so FEC adds no meaningful latency.
-
-This is yip's thesis as a matrix: trade a little clean-link throughput for large
-loss resilience — the right call on the lossy/contended links yip targets, and
-cheap on a clean fast path where every tunnel is fast enough.
+For committed multi-run figures over a real WAN path, see "Real-world WAN
+benchmarks" below.
 
 ---
 
@@ -307,20 +249,20 @@ The benchmark harness evaluates and compares yip against contemporary VPN, mesh,
 #### 1. WireGuard (In-tree Linux Kernel)
 - **Architecture:** Implemented directly in the Linux kernel network stack (`drivers/net/wireguard/`). Operates on Layer 3 (TUN-style cryptokey routing table) within kernel softirq context, bypassing userspace context switches and memory copies.
 - **Protocol & Crypto:** Fixed 1-RTT Noise IKpsk2 handshake with Curve25519, ChaCha20-Poly1305 AEAD, and BLAKE2s cookie authentication.
-- **Strengths:** Maximum possible clean-link throughput (~1 Gbit/s line rate) and lowest baseline serialization latency (~0.3 ms).
-- **Behavior Under Loss:** WireGuard provides **zero forward error correction or packet retransmission**. Any packet dropped by the underlay causes immediate packet loss to upper-layer protocols. When carrying TCP, this triggers standard TCP congestion backoff, causing TCP goodput to collapse from ~1000 Mbit/s down to ~1.05 Mbit/s at 10% loss.
-- **Mapping to yip:** yip adopts WireGuard's simplicity and modern cryptographic primitives (ChaCha20-Poly1305 AEAD, Curve25519) while solving WireGuard's fundamental vulnerability to lossy links. By adding proactive Reed–Solomon erasure coding and reactive ARQ in a tight userspace loop, yip sacrifices only a small fraction of clean-link performance to deliver >16× higher throughput under real-world packet loss.
+- **Strengths:** In-kernel data path with no userspace context switches or copies, and no FEC overhead on a clean link.
+- **Behavior Under Loss:** WireGuard provides **zero forward error correction or packet retransmission**. Any packet dropped by the underlay causes immediate packet loss to upper-layer protocols. When carrying TCP, this triggers standard TCP congestion backoff.
+- **Mapping to yip:** yip adopts WireGuard's simplicity and modern cryptographic primitives (ChaCha20-Poly1305 AEAD, Curve25519) and targets WireGuard's vulnerability to lossy links. It adds proactive Reed–Solomon erasure coding and reactive ARQ in a tight userspace loop, trading clean-link performance for loss resilience; see the WAN table below for committed measurements.
 
 #### 2. OpenVPN (UDP, TLS + AES-256-GCM)
 - **Architecture:** Traditional userspace daemon handling TUN (L3) encapsulation. Employs a dual-channel design: a reliable TLS control channel for key negotiation and authentication, combined with an unreliable UDP data channel for encrypted payload transit.
 - **Configuration in Benchmark:** Configured in modern peer-fingerprint mode using self-signed EC certificates (prime256v1) and an `AES-256-GCM` AEAD data channel. This avoids PKI / certificate authority dependencies while evaluating OpenVPN's modern, performant crypto path rather than legacy static-key Blowfish or AES-CBC.
-- **Behavior Under Loss:** No error recovery on the UDP data channel. Under 10% netem loss, OpenVPN's effective ping loss spiked to 32%, and TCP goodput collapsed to ~1.18 Mbit/s.
+- **Behavior Under Loss:** No error recovery on the UDP data channel, so netem drops reach the inner traffic directly.
 - **Mapping to yip:** yip eliminates OpenVPN's complex TLS handshake and framing overhead in favor of lightweight pre-shared / Noise-style framing with SipHash header authentication, while providing proactive FEC that OpenVPN entirely lacks.
 
 #### 3. n2n (P2P Mesh Overlay: Edge + Supernode)
 - **Architecture:** A decentralized peer-to-peer Layer 2/3 virtual network architecture. Nodes run an `edge` daemon that creates a TAP network interface. A centralized or community-hosted `supernode` handles peer registration, NAT hole punching (STUN-like address reflection), and packet relay fallback when direct peer-to-peer UDP connectivity cannot be negotiated.
 - **Data Plane:** A single TAP virtual Ethernet device carries both L2 frames and L3 IP packets across peers.
-- **Behavior Under Loss:** n2n contains no forward error correction or packet recovery logic. Under netem loss, dropped UDP encapsulation packets translate directly into dropped Ethernet/IP frames. At 10% injected loss, n2n measured 16% effective loss and ~1.44 Mbit/s TCP throughput.
+- **Behavior Under Loss:** n2n contains no forward error correction or packet recovery logic. Under netem loss, dropped UDP encapsulation packets translate directly into dropped Ethernet/IP frames.
 - **Mapping to yip:** While n2n demonstrates P2P mesh discovery via supernodes, its transport layer remains unassisted UDP. yip provides transport-level FEC and repair signaling that can protect both direct and relayed mesh links from link degradation.
 
 #### 4. ZeroTier (Planetary Virtual SDN)
@@ -392,29 +334,77 @@ sudo PING_COUNT=1000 UDP_RATE=100M bash crates/yip-bench/tests/run-iperf-compare
 
 `tests/run-chaos-compare.sh` (#278) goes past the plain loss + 5 ms delay of the
 other sweeps. Each named profile shapes both directions of a contender's underlay
-veth pair with `tc netem`, plus a `tbf` child qdisc for the rate-limited ones, in
-the spirit of [Comcast](https://github.com/tylertreat/comcast):
+with `tc netem`, plus a `tbf` child qdisc for the rate-limited ones, in the
+spirit of [Comcast](https://github.com/tylertreat/comcast).
 
-| profile | netem (one-way) | tbf |
-|---|---|---|
-| `baseline` | `delay 5ms` | - |
-| `jitter-normal` | `delay 10ms 3ms distribution normal` | - |
-| `jitter-pareto` | `delay 10ms 5ms distribution pareto` | - |
-| `reorder` | `delay 10ms reorder 25% 50% gap 5` | - |
-| `duplicate` | `delay 5ms duplicate 2%` | - |
-| `corrupt` | `delay 5ms corrupt 0.3%` | - |
-| `rate-50mbit` | `delay 5ms` | `rate 50mbit burst 32kbit latency 50ms` |
-| `lte` | `delay 30ms 10ms distribution normal loss 0.5%` | `rate 40mbit burst 64kbit latency 60ms` |
-| `starlink` | `delay 20ms 6ms distribution normal loss 1% 25%` | `rate 100mbit burst 128kbit latency 50ms` |
-| `wifi-lossy` | `delay 4ms 3ms distribution normal loss 3% 25% duplicate 0.5% corrupt 0.1%` | `rate 20mbit burst 32kbit latency 40ms` |
-| `metro-congested` | `delay 15ms 8ms distribution pareto loss 0.5% reorder 2% 25%` | `rate 10mbit burst 16kbit latency 150ms` |
+netem does not sit on the endpoints' own veths. A UDP GSO skb (yipd sends
+batches of up to 32 datagrams) passes a qdisc whole and is only split after
+it, so netem there drops whole batches and counts each as one drop: with yipd,
+`loss 1%` on the sender's veth showed as 0.043% in netem's counters, offloads off,
+while 1.040% of the datagrams were lost, in bursts of a whole batch (one run, raw
+output in [`results/598-netem/`](results/598-netem/)). Each pair is
+therefore linked through a wire namespace (`netem_wire_link` in
+`tests/netem-lib.sh`): endpoint veth, bridge, endpoint veth, with offloads off
+at the ends and GRO off on the bridge's ports. netem and tbf sit on the
+bridge's egress ports, where every packet is single. Chaos numbers from before
+this change (#598) are not comparable with later ones. The run starts with the
+bare underlay over a direct link and over the wire, so the hop's cost is in
+every summary.
 
-The presets are representative shapes, not measurements of real links. Notes:
+| profile | netem (one-way) | tbf | loss | reordered |
+|---|---|---|---|---|
+| `baseline` | `delay 5ms` | - | 0 | 0 |
+| `jitter-normal` | `delay 10ms 3ms distribution normal` | - | 0 | 85% |
+| `jitter-pareto` | `delay 10ms 5ms distribution pareto` | - | 0 | 95% |
+| `reorder` | `delay 10ms reorder 25% gap 5` | - | 0 | 12.5% |
+| `duplicate` | `delay 5ms duplicate 2%` | - | 0 | 0 |
+| `corrupt` | `delay 5ms corrupt 0.3%` | - | 0 | 0 |
+| `rate-50mbit` | `delay 5ms` | `rate 50mbit burst 32kbit latency 50ms` | 0 | 0 |
+| `lte` | `delay 30ms 10ms distribution normal loss 0.5%` | `rate 40mbit burst 64kbit latency 60ms` | 0.5% | 95% |
+| `starlink` | `delay 20ms 6ms distribution normal loss gemodel 0.7576% 75% 100% 0%` | `rate 100mbit burst 128kbit latency 50ms` | 1% | 91% |
+| `wifi-lossy` | `delay 4ms 3ms distribution normal loss gemodel 2.3196% 75% 100% 0% duplicate 0.5% corrupt 0.1%` | `rate 20mbit burst 32kbit latency 40ms` | 3% | 85% |
+| `metro-congested` | `delay 15ms 8ms distribution pareto loss 0.5% reorder 2%` | `rate 10mbit burst 16kbit latency 150ms` | 0.5% | 97% |
 
-- Jitter without a rate also reorders packets, so the jitter profiles stress
-  reordering too. `reorder 25% 50% gap 5` delays the first four packets of each
-  cycle and then sends each packet early with probability 25%; without `gap`,
-  iproute2 implies `gap 1`, so `reorder 2% 25%` sends 2% of all packets early.
+The presets are representative shapes, not measurements of real links. The loss
+and reordered columns are what netem did on a wire on Linux 6.18, with each
+profile's full spec and tbf (`tests/netem-check.sh --profiles`: qdisc counters
+over 300,000 packets; a sequenced probe of 20,000 packets at 4,000 packets/s,
+where a packet counts as reordered if it arrived before one with a lower
+sequence number). The raw output of that run, with commit, kernel and command,
+is in [`results/598-netem/`](results/598-netem/). Every run measures loss and reorder again, per profile and
+direction, and checks that no GSO batches reached netem (mean bytes per skb at
+most one frame, and netem saw no more packets than entered the wire), that
+nothing dropped on the path outside netem, that the offloads are still off and
+that the cell had enough packets to tell its stated loss from none. A profile
+that fails any check is INVALID: its numbers are left out of every table and
+line, the table says why, and `STRICT=1` makes the run exit 1 (a driver that
+voids and reruns a round with `netem_round_void` passes if the rerun is clean;
+the voids are still counted and printed). Only loss and a stated reorder rate
+are checked against the spec; what `duplicate`, `corrupt` and jitter do is not.
+The iperf, scp and compare sweeps (`run-iperf-compare.sh`, `run-scp-compare.sh`,
+`run-compare.sh`) do not use the wire yet (`NETEM_WIRE=0`): their netem still
+sees yipd's GSO batches whole. Notes:
+
+- **Every profile with jitter reorders most packets**, not only `reorder` and
+  `metro-congested`: each packet gets its own delay, so later packets overtake
+  earlier ones. `lte`, `starlink` and `wifi-lossy` are not in-order links, and
+  `metro-congested`'s `reorder 2%` is lost in its pareto jitter. How much jitter
+  reorders depends on the packet rate (the share above is at 4,000 packets/s).
+  `duplicate` reorders a little too: now and then a duplicate overtakes.
+- `reorder 25% gap 5` delays the first four packets of each cycle and then
+  sends each packet early with probability 25%; an early packet starts the next
+  cycle, so 1 packet in 4 + 1/0.25 = 8 (12.5%) is early. Without `gap`, iproute2
+  implies `gap 1`, so `reorder 2%` sends 2% of all packets early.
+- No profile uses netem's correlation argument (`loss 1% 25%`, `reorder 25%
+  50%`). The kernel averages each random draw with the previous one, so the
+  stated rate is not kept: measured on a wire, `loss 1% 25%` dropped nothing
+  of 299,929 packets and `loss 3% 25%` 0.034%, `reorder 25% 50% gap 5`
+  reordered 5.73% and `reorder 2% 25%` 0.02%
+  ([raw output](results/598-netem/netem-check-old-correlated-specs.md)). `starlink` and `wifi-lossy` use Gilbert-Elliott loss
+  instead: `loss gemodel p r 100% 0%` loses every packet in the bad state and
+  leaves it with probability r, so bursts average 1/r packets and p / (p + r)
+  of packets are lost. r = 75% is the 1.33-packet mean burst that 25%
+  correlation stands for, and p = loss * r / (1 - loss).
 - tbf shapes wire bytes, so each tunnel's own overhead (headers, and FEC parity
   and retransmits for yip) counts against the rate. Bursts of 16-32 kbit
   (2-4 KB) are only one to three MTU-sized packets.
@@ -467,8 +457,8 @@ Full historical data and conditions are recorded in [`RESULTS.md`](RESULTS.md) a
 
 ### Benchmark environment & conditions
 
-- **Endpoints:** Two 1-vCPU / 1 GB VPS instances across cloud regions (e.g. `VPS-A (Las Vegas)` ↔ `VPS-B (Utah)` or multi-region AWS EC2 `t4g.small` instances across `us-east-1` ↔ `us-west-2`).
-- **Baseline path:** ~23.25 ms RTT across public internet links.
+- **Endpoints:** Two AWS EC2 `t3.small` instances, `us-east-1` ↔ `us-west-2` (24 committed runs, 2026-10-18 to 2026-11-25). One earlier run (2026-07-15) used two VPS hosts, `VPS-A (Las Vegas)` ↔ `VPS-B (Utah)`, and is not included below.
+- **Baseline path:** ~55 ms RTT (median idle RTT 55.266 ms).
 - **Tuning:** Uniform `net.core.rmem_max=net.core.wmem_max=16 MiB` applied across all tunnels.
 - **Tunnels tested:**
   - **baseline**: Bare unencapsulated IP path.
@@ -476,42 +466,31 @@ Full historical data and conditions are recorded in [`RESULTS.md`](RESULTS.md) a
   - **WireGuard**: In-kernel `wireguard` module, MTU 1380.
   - **OpenVPN**: Static-key peer mode, AES-256-GCM AEAD data channel, MTU 1380.
 
-### Clean-path throughput & latency
+### Clean-path throughput, latency and loss resilience
 
-Single-vCPU cloud instances represent realistic constrained edge environments. On a single core, `yipd` shares CPU with the userspace workload and crypto/FEC stack, whereas kernel WireGuard runs in softirq context:
+Median, with min–max in brackets, of the 24 EC2 runs, from [`wan/results/summary.csv`](wan/results/summary.csv) (`wan/reduce_runs.py`). The runs span many commits, so the ranges mix code versions with cloud variance. Loss is injected with `tc netem` on the A→B outer path.
 
-| tunnel | TCP 1-stream | TCP 4-stream | UDP goodput | UDP loss | idle RTT | RTT under load | CPU (Host A) |
-|---|--:|--:|--:|--:|--:|--:|--:|
-| baseline (no tunnel) | 411.0 Mbit/s | 1016.1 Mbit/s | 200.0 Mbit/s | 0.00% | 60.647 ms | 60.645 ms | 3.5% |
-| yip | 163.2 Mbit/s | 175.2 Mbit/s | 200.0 Mbit/s | 0.00% | 61.503 ms | 61.538 ms | 20.4% |
-| WireGuard | 422.0 Mbit/s | 823.6 Mbit/s | 200.0 Mbit/s | 0.01% | 54.989 ms | 55.206 ms | 18.8% |
-| OpenVPN | 20.6 Mbit/s | 28.8 Mbit/s | 200.0 Mbit/s | 0.16% | 60.574 ms | 60.750 ms | 3.4% |
-
-### Loss resilience on WAN links
-
-Under network impairment (simulated with `tc netem` on the WAN egress), yip's proactive systematic Reed–Solomon FEC protects TCP streams from congestion collapse:
-
-**Effective Ping Loss (lower is better):**
-
-| injected loss | baseline (no tunnel) | yip | WireGuard | OpenVPN |
-|---|--:|--:|--:|--:|
-| 0% | 0% | 0% | 0% | 0% |
-| 1% | 1% | 0% | 1% | 1% |
-| 3% | 5% | 0% | 2% | 3% |
-| 5% | 4% | 0% | 4% | 5% |
-| 10% | 11% | 0% | 14% | 10% |
-
-**TCP Goodput Under Loss (Mbit/s):**
-
-| injected loss | baseline (no tunnel) | yip | WireGuard | OpenVPN |
-|---|--:|--:|--:|--:|
-| 0% | 370.4 | 149.7 | 407.7 | 23.7 |
-| 1% | 3.7 | 245.7 | 1.9 | 2.4 |
-| 3% | 2.1 | 221.3 | 1.6 | 1.2 |
-| 5% | 1.5 | 67.0 | 0.8 | 0.7 |
-| 10% | 0.8 | 14.0 | 0.6 | 0.7 |
-
-At 10% packet loss, WireGuard and OpenVPN collapse to ~0.6 Mbit/s due to TCP window backoff, while yip sustains **14.0 Mbit/s** (~23× WireGuard) with effective end-to-end loss held to 0%. Across 1% to 10% loss, yip delivers **23× to 138× higher throughput** than WireGuard.
+| Metric | Baseline IP | WireGuard (kernel) | OpenVPN | `yip` |
+|:---|:---:|:---:|:---:|:---:|
+| **Clean channel (no injected loss)** | | | | |
+| TCP 1-stream goodput (Mbit/s) | 362.3 (216.3–428.3) | 401.15 (311.9–453.1) | 25.4 (16.6–42.7) | 214.9 (92.3–312.9) |
+| TCP 4-stream goodput (Mbit/s) | 927.25 (529.6–1457.8) | 847.15 (455.7–1640.9) | 29.75 (21.3–61.9) | 256.35 (55–426) |
+| UDP loss at 200 Mbit/s offered (%) | 0 (0–1.89) | 0.01 (0–10.72) | 0.145 (0–29.84) | 0 (0–6) |
+| Idle RTT (ms) | 55.266 (54.365–63.553) | 56.543 (54.813–68.051) | 55.351 (54.745–64.512) | 57.596 (54.872–62.955) |
+| Loaded RTT (ms) | 55.242 (54.36–63.576) | 56.807 (54.931–68.325) | 55.589 (54.661–66.531) | 61.314 (55.39–88.011) |
+| Sender CPU under TCP load (%) | 3.6 (1.3–8.5) | 11.8 (10.1–36.5) | 4.5 (3–24.8) | 14.85 (3.6–27.7) |
+| **1% injected loss** | | | | |
+| Effective ping loss (%) | 1 (0–3) | 1 (0–4) | 1 (0–5) | 0 (0–0) |
+| TCP goodput (Mbit/s) | 3.75 (2.7–36.4) | 2.25 (1.6–3.5) | 2.65 (1.9–3.8) | 128.05 (11.3–349.3) |
+| **3% injected loss** | | | | |
+| Effective ping loss (%) | 3.5 (0–8) | 2.5 (0–7) | 3 (0–8) | 0 (0–10) |
+| TCP goodput (Mbit/s) | 1.8 (1.6–3.7) | 1.2 (0.9–1.6) | 1.2 (0.8–1.9) | 124.2 (11.6–372.3) |
+| **5% injected loss** | | | | |
+| Effective ping loss (%) | 5 (1–9) | 5 (2–11) | 5 (1–9) | 0 (0–2) |
+| TCP goodput (Mbit/s) | 1.3 (0.8–1.6) | 0.8 (0.7–1.2) | 0.85 (0.7–1.3) | 68.65 (12.4–348.1) |
+| **10% injected loss** | | | | |
+| Effective ping loss (%) | 11 (3–17) | 11 (5–14) | 10 (3–21) | 1 (0–4) |
+| TCP goodput (Mbit/s) | 0.7 (0.4–1) | 0.5 (0.4–0.6) | 0.5 (0.4–0.7) | 41.8 (5.2–200.1) |
 
 ### Reproducing WAN benchmarks
 
@@ -532,7 +511,7 @@ cp wan.env.example wan.env   # edit HOST_A, HOST_B, SSH_KEY, SSH_USER
 
 ```sh
 cd crates/yip-bench/wan
-# Provisions t4g.small Debian 13 instances across two AWS regions (default: us-east-1 and us-west-2)
+# Provisions t3.small Debian 13 instances across two AWS regions (default: us-east-1 and us-west-2)
 ./aws-up.sh --region-a us-east-1 --region-b us-west-2
 ./provision.sh
 ./run-wan-bench.sh
@@ -551,16 +530,16 @@ The `.github/workflows/wan-benchmark.yml` workflow automatically runs the WAN be
 
 - **Run-to-run variance:** each data point is by default 100 pings at 50 ms
   inter-packet interval (~5 s of traffic).  The effective-loss figures at low injected
-  rates can vary by ±1–3 % between runs.  Running high-precision sweeps with
-  `PING_COUNT=1000` (auto-defaulting `PING_INTERVAL=0.005`) tightens this variance
-  down to ±0.1 % and records fractional loss percentages.
+  rates move in 1 % steps and scatter between runs.  Running high-precision sweeps with
+  `PING_COUNT=1000` (auto-defaulting `PING_INTERVAL=0.005`) gives 0.1 % resolution,
+  reduces sampling noise and records fractional loss percentages.
 - **Build mode:** all end-to-end (netns) figures require a **release** `yipd`; the
-  harness and CI build `--release`.  A debug binary is ~75× slower on the FEC
+  harness and CI build `--release`.  A debug binary is far slower on the FEC
   path and produces meaningless throughput/latency numbers (see the build note
   above).  The Criterion hot-path micro-benchmarks are always release.
-- **iperf3 throughput:** a committed iperf3 TCP sweep (`run-iperf-compare.sh`,
-  see the throughput matrix above) is now wired into the harness across yip,
-  WireGuard, OpenVPN, and n2n.
+- **iperf3 throughput:** an iperf3 TCP sweep (`run-iperf-compare.sh`,
+  see the throughput matrix above) is wired into the harness across yip,
+  WireGuard, OpenVPN, and n2n; no output from it is committed.
 - **Additional contenders:** OpenVPN (L3, TLS+AES-256-GCM) and n2n (L2/L3 TAP
   overlay) are committed comparison contenders alongside yip and WireGuard in the
   iperf matrix; UDPspeeder (RS-FEC) is the committed contender in the UDP loss
@@ -584,12 +563,12 @@ Environment: Linux 6.18 · AMD Ryzen 5 7640U · release build
 
 | Metric | Value | Notes |
 |--------|-------|-------|
-| symbols/packet | 2.00 | Systematic Reed–Solomon output (1200-byte symbols per 1200-byte sealed packet) |
-| encode | ~0.2–0.3 µs/packet | Systematic Reed–Solomon over GF(256) P+Q fast path (Default/Realtime; ~1.3 µs on Cauchy general scheme). The legacy RaptorQ encoder measured ~24.2 µs — an ~18–80× speedup (#50, #51) |
-| decode (approx) | ~0.4–0.8 µs/packet | Per-symbol decode cost; recovers with first successful symbol |
-| decoded ok | 5000/5000 | 100% recovery on clean path (as expected) |
+| symbols/packet | 2.00 | Systematic Reed–Solomon output (1200-byte symbols per 1200-byte sealed packet) (RESULTS.md, "Throughput 4a") |
+| encode | not recorded for the current codec | RESULTS.md records 0.8–1.4 µs/packet from this example for the 4a Cauchy codec, before the P+Q fast path; no `pipeline_profile` output since P+Q is committed (#561) |
+| decode (approx) | not recorded | No raw output committed (#561) |
+| decoded ok | 5000/5000 | 100% recovery on clean path (as expected) (RESULTS.md, "Throughput 4a") |
 
-The headline: **Reed–Solomon over GF(256) eliminated FEC encode as a bottleneck**, dropping it from the legacy RaptorQ ~24.2 µs/packet to ~0.2–0.3 µs (P+Q fast path) and ~1.3 µs (general Cauchy). Decode is negligible (~0.4–0.8 µs). The example uses a 1184-byte inner MTU (the bench standard) sealed to 1200 bytes with 16-byte AEAD tag.
+The headline: **Reed–Solomon over GF(256) removed FEC encode as the single-core bottleneck.** In the criterion benchmark (RESULTS.md) `transport_encode_1300` went from ~26 µs (RaptorQ) to ~1.3 µs (general Cauchy, #50) and ~320 ns (P+Q fast path, #51). The example uses a 1184-byte inner MTU (the bench standard) sealed to 1200 bytes with 16-byte AEAD tag.
 
 Note the **symbols/packet = 2.00**: a single-symbol (1200-byte) object is sent as 1 source + 1 repair, because
 the repair-ratio controller floors at `max(1)`. Every packet therefore carries ≥100 % redundancy *and* runs the
@@ -610,9 +589,9 @@ A measurement-driven pass on the data-plane hot path. What landed, and the hones
 - **FEC-encode bypass when `repair == 0`** (`yip-transport`) — skips the encoder solve,
   emitting source symbols byte-identically to the encoder. Implemented and tested.
 
-**Measured (release, kernel 6.18, Ryzen 5 7640U):** clean-link single-stream TCP ≈ 220–285 Mbit/s — **no
-regression** vs the pre-pass baseline (single-stream-over-RTT is noisy; the larger socket buffers likely help the
-windowed case). UDP 100 Mbit still delivers at 0 % loss.
+**Throughput:** No raw output from this run is committed, so its figures were removed (#561). RESULTS.md
+("Batched UDP I/O") records that the iperf harness wedged during this pass and no clean before/after throughput
+figure was captured.
 
 **The honest finding — the headline win is gated.** The FEC-encode bypass is **dormant**: the controller's
 `repair_count` floors at `max(1)`, so it never requests zero repair, so the bypass never fires and every packet
@@ -635,38 +614,31 @@ per-class controller, and an ARQ-eligible (`Bulk`) flow on a clean link decays
 its repair ratio to **zero** — firing the bypass (skipping encoder invocation entirely) and
 halving the per-packet datagram count (1 source symbol, no repair).
 
-Measured (release, kernel 6.18, Ryzen 5 7640U; clean-link single-stream TCP over
-the netns tunnel):
+Before this milestone the bulk repair ratio sat at its 0.05 floor (≥1 repair
+symbol, so the encoder always ran); with the loop active a clean bulk flow should
+converge to a ratio of zero and fire the bypass. yipd's diagnostic log reports the
+bulk controller's repair ratio, which is how convergence is checked. The expected
+effect on clean-link throughput comes from removing the FEC encode and sending
+one datagram per packet instead of two.
 
-| build | bulk repair ratio | clean-link TCP |
-|-------|-------------------|----------------|
-| throughput pass (bypass dormant) | 0.05 floor (≥1 repair, encode always runs) | ~273–285 Mbit/s |
-| feedback loop (Phase A) | **0.0000** (converged; bypass fires) | **~457 Mbit/s** |
+Clean-link TCP, before vs after: No raw output from this run is committed, so its figures were removed (#561).
 
-The bulk controller's repair ratio was confirmed at `0.0000` throughout a 40 s
-run via yipd's diagnostic log — direct proof the loop converged, not merely
-inferred from the throughput rise. The ~60 % jump is consistent with removing the
-FEC encode and sending one datagram per packet instead of two. Under loss the
-controller snaps repair back up immediately (Phase B's ARQ then backstops the residual).
+Under loss the controller raises repair again (Phase B's ARQ then backstops the residual).
 
 ### Phase B — reactive ARQ + loss-recovery under the feedback loop
 
-With the feedback loop active, loss recovery is unchanged — the controller
-re-arms FEC the instant loss is reported. Measured UDP delivery under `tc netem`
-(`run-fec-compare.sh`), feedback loop live:
+With the feedback loop active, the controller re-arms FEC as soon as loss is
+reported. UDP delivery under `tc netem` with the loop live, from
+`run-fec-compare.sh`:
 
-| loss% | bare_recv% | yip_recv% |
-|-------|------------|-----------|
-| 0     | 100.0      | 100.0     |
-| 5     | 94.7       | 99.7      |
-| 10    | 89.9       | 99.0      |
+No raw output from this run is committed, so its figures were removed (#561). Re-run `sudo bash crates/yip-bench/tests/run-fec-compare.sh` to measure.
 
 Reactive ARQ retransmits `Bulk` objects the receiver NACKs, using fresh RS
 repair symbols that carry the original object id (so the receiver tops up its
 existing decoder). The retransmit codec is unit-proven (`repair_object` completes
 an object delivered only one symbol short), the daemon wiring was reviewed for
 object-id preservation and lock discipline, and the tunnel stays alive under 10 %
-netem loss (netns ping 10/10). A dedicated end-to-end harness that forces
+netem loss (netns ping 10/10, `run-netns-tunnel-loss` in RESULTS.md). A dedicated end-to-end harness that forces
 FEC-insufficiency and asserts ARQ-specific `Bulk` recovery (establishing the
 tunnel *before* applying loss, with a retransmit buffer sized to the flow rate)
 is a tracked follow-up.
@@ -680,48 +652,42 @@ loop: all packet logic lives in a mutex-free `DataPlane`, driven by an `epoll`
 `PollDriver` (io_uring driver is Phase B). `bin/yipd/src/tunnel.rs` went from
 ~637 to ~93 lines; no threads, no locks, no `.join()`.
 
-Measured (release, kernel 6.18, Ryzen 5 7640U, netns tunnel, no netem):
+Tunnel RTT and clean-link single-stream TCP, two-thread `Arc<Mutex>` vs
+single-thread `PollDriver`: No raw output from this run is committed, so its figures were removed (#561).
 
-| metric | two-thread `Arc<Mutex>` | single-thread `PollDriver` |
-|--------|-------------------------|----------------------------|
-| tunnel RTT (added over veth) | ~0.51 ms | **~0.36 ms** |
-| clean-link single-stream TCP | ~457 Mbit/s | ~419 Mbit/s (within single-stream variance) |
-
-Removing per-packet lock/handoff overhead **lowered latency** (the north-star
-metric) with throughput holding inside single-stream noise. The small single-core
-ceiling is the accepted trade — multi-queue throughput sharding is the deferred
-scaling lever. All three netns tests (ping, ping-under-loss, arq-integrity) pass
+The change removes per-packet lock and thread-handoff overhead, which targets
+latency (the north-star metric). A single-threaded loop has a single-core
+throughput ceiling; that is the accepted trade, and multi-queue throughput
+sharding is the deferred scaling lever. All three netns tests (ping, ping-under-loss, arq-integrity) pass
 unchanged on the single-threaded daemon (same wire format).
 
 ---
 
 ## io_uring driver A/B — RTT (default `PollDriver` vs opt-in io_uring)
 
-> **The io_uring driver was demoted from the default when its *blocking* wait
-> regressed RTT, then re-tuned: with adaptive busy-poll it now *beats* the epoll
-> `PollDriver`.** It remains opt-in pending clean-hardware numbers to justify
-> re-defaulting (see "What's needed to re-default" below).
+> **The io_uring driver is opt-in; the epoll `PollDriver` is the default.** Its
+> blocking wait adds wakeup latency to every event, and adaptive busy-poll was
+> added to remove it. Re-defaulting needs committed clean-hardware numbers (see
+> "What's needed to re-default" below).
 
 - **RTT command:** `crates/yip-bench/tests/run-driver-ab-rtt.sh` (ping
   `-c 100 -i 0.02` across the tunnel, `target/release/yipd`) — measures all three
   modes: `poll`, `uring` (blocking), `uring-busypoll` (`YIP_URING_BUSYPOLL=1`).
 
-| mode | env | tunnel RTT avg (ms) — **lower is better** |
-|------|-----|-------------------------------------------|
-| poll (default) | — | ~0.37 |
-| uring (blocking) | `YIP_USE_URING=1` | ~0.41 |
-| **uring + adaptive busy-poll** | `YIP_USE_URING=1 YIP_URING_BUSYPOLL=1` | **~0.30** |
+| mode | env |
+|------|-----|
+| poll (default) | — |
+| uring (blocking) | `YIP_USE_URING=1` |
+| uring + adaptive busy-poll | `YIP_USE_URING=1 YIP_URING_BUSYPOLL=1` |
 
-Measured 2026-07-02 (kernel 6.18, AMD Ryzen 5 7640U, release `yipd`) under
-`chrt -f 50` (SCHED_FIFO) — see the measurement note below.
+No raw output from this run is committed, so its figures were removed (#561). Re-run `sudo chrt -f 50 bash crates/yip-bench/tests/run-driver-ab-rtt.sh ./target/release/yipd` to measure.
 
-**What the regression was, and the fix.** The single-flow ping-pong has nothing
+**The latency source, and the fix.** The single-flow ping-pong has nothing
 to batch, so io_uring's blocking `submit_and_wait` pays the **thread wakeup /
-scheduling latency** on every event — that, not allocation or batching, was the
-whole ~0.1 ms regression. Two changes closed it:
+scheduling latency** on every event. Two changes target it:
 
 - **Alloc-free hot path** (recv scratch reuse, send-buffer pool, reused CQE vec) —
-  matches poll.rs; RTT-neutral but removes malloc churn / cuts throughput-path CPU.
+  matches poll.rs; removes malloc churn from the hot path.
 - **Adaptive busy-poll** (`YIP_URING_BUSYPOLL=1`): spin the completion queue to
   catch the imminent reply completion instead of blocking. Adaptive = spin only
   while an exchange is active; an idle tunnel backs off to a blocking wait and
@@ -744,7 +710,7 @@ SCHED_FIFO priority and a clean, consistent read. On a genuinely quiet box the
 3. **Active-traffic CPU** of busy-poll (it spins ~1 core per busy tunnel) — make
    the tradeoff explicit before it is default.
 4. **Throughput uring ≥ poll** (iperf3 + scp-under-loss) — re-defaulting must not
-   regress bulk. (Earlier: iperf3 clean-link was a wash, ~305–356 Mbit/s both.)
+   regress bulk. (No uring-vs-poll throughput output is committed.)
 5. A **spin-budget sweep** for the minimum `CQ_SPIN_BUDGET` that still wins
    (`2_000_000` is over-provisioned for the loaded box; the knee is lower on quiet
    hardware, which cuts the active-CPU cost).
@@ -790,8 +756,7 @@ sudo bash crates/yip-bench/tests/run-driver-matrix.sh
 
 ### Multi-Threading Fairness & Go M:N vs YIP Sharding
 
-- **Go M:N Runtime Defaults:** Go runtimes (`wireguard-go`, `tailscale`, `netbird`, `amneziawg`) automatically distribute worker goroutines across all host CPU cores (`GOMAXPROCS = NumCPU()`). However, this leads to extreme memory footprints under load: WireGuard-Go allocates 1,740 MB to 2,787 MB of RAM (840 to 1,346 MB/Gbps).
-- **YIP Single-Core Efficiency:** On a single core (`YIP_SHARDS=1`), YIP achieves 1,162.7 Mbit/s TCP and 4,757.8 Mbit/s UDP with only 12.4 to 14.1 MB of RAM (2.6 to 3.0 MB/Gbps) — over **250x more memory efficient** than Go implementations.
+- **Go M:N Runtime Defaults:** Go runtimes (`wireguard-go`, `tailscale`, `netbird`, `amneziawg`) automatically distribute worker goroutines across all host CPU cores (`GOMAXPROCS = NumCPU()`).
 - **YIP Multi-Core Scaling:** Configuring `YIP_SHARDS=4` enables Linux `IFF_MULTI_QUEUE` TUN queues, core pinning (`sched_setaffinity`), lock-free SPSC channels, and monotonic stride nonces to scale across multiple cores without lock contention.
 
 ### Testing YIP's Engine Subsystems
@@ -800,4 +765,4 @@ Each specialized engine in YIP can be verified and benchmarked independently:
 - **I/O & GSO Offload:** `run-iperf-compare.sh` measures TCP and UDP throughput with virtio-net GSO superpacket batching.
 - **Reed-Solomon FEC Transport:** `crates/yip-bench/tests/run-fec-compare.sh` measures delivered packet loss under netem loss sweeps against bare veth and UDPspeeder.
 - **Traffic Defense & Wire Mimicry:** `crates/yip-bench/tests/run-quic-vs-raw.sh` quantifies the performance delta between raw UDP and QUIC/TLS wire obfuscation.
-- **Event Loop Latency:** `crates/yip-bench/tests/run-driver-ab-rtt.sh` measures sub-millisecond tunnel RTT across epoll and io_uring drivers.
+- **Event Loop Latency:** `crates/yip-bench/tests/run-driver-ab-rtt.sh` measures tunnel RTT across epoll and io_uring drivers.

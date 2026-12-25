@@ -8,3 +8,4 @@ id_ed25519_wan*
 results/.facts
 results/.contenders-*
 results/.tcp-fail.log
+results/.af-xdp-ec2/
