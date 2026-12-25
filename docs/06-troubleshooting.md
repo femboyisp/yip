@@ -579,7 +579,7 @@ Placeholders in angle brackets; lines for unset features are left out (`format_c
 With a membership directory the CA line reads `Enforced (CA-signed membership certificates)`.
 
 #### Columns of `yipctl peers`
-`PEER` (mesh IPv6, with the peer's name and its source, or the alias, in parentheses), `ENDPOINT` (`none` when unknown), `RTT` (`<n> ms`, or `--`), `STATE` (`established`, `handshaking` or `idle`), `TRANSPORT` (`Direct UDP`, `QUIC` or `TLS` for a direct session, `Relay` for a relayed one, `None` without a session; a label set with `peer set-transport` follows as ` (set: <label>)`), `CERT` (`static key`, `CA valid` or `CA invalid`), `TX / RX`, `FEC PARITY` (percent) and `FEC RECOVERED` (`<n> pkts`). A peer with routed prefixes gets an extra `allowed_ips:` line.
+`PEER` (mesh IPv6, with the peer's name and its source, or the alias, in parentheses), `ENDPOINT` (`none` when unknown), `RTT` (`<n> ms`, or `--`), `STATE` (`established`, `handshaking` or `idle`), `TRANSPORT` (`Direct UDP`, `QUIC` or `TLS` for a direct session, `Relay` for a relayed one, `None` without a session), `CERT` (`static key`, `CA valid` or `CA invalid`), `TX / RX`, `FEC PARITY` (percent) and `FEC RECOVERED` (`<n> pkts`). A peer with routed prefixes gets an extra `allowed_ips:` line.
 
 ---
 

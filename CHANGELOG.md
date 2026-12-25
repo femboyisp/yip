@@ -447,7 +447,7 @@ All notable changes to this project are documented here, following
     - `fec status`, `daita status` and `split status` sum the counters of every shard, as `peers` does since #514.
     - DAITA on a sharded node is only partly active, and `daita set` and `daita status` now say so. Per-peer DAITA engines and cover traffic run on shard 0 only, which carries about 1 in N of each peer's packets. Bucket padding and jitter apply on every shard.
   - **`topology` (#559)** shows each node's real KEM (`ML-KEM-512/768/1024`), not `ML-KEM-768` for all.
-  - **`xdp set` (#560)** is refused. It rewrote the attach mode and invented offload queues while nothing reattached the program (#564). Set `xdp_mode=` and restart. `xdp status` shows `Free Chunks: unknown` and `prog id: unknown`, because neither is measured; it used to show `0 (0.0% available)`. `umem_free_chunks` is now `null` in JSON.
+  - **`xdp set` (#560)** stopped rewriting the attach mode and inventing offload queues when no runtime switch is active (#564, above, added runtime `xdp set` on sharded `driver=xdp` daemons and real `prog_id`/`umem_free_chunks` reporting). Where unmeasured, `xdp status` shows `Free Chunks: unknown` (`null` in JSON) and `prog id: unknown` instead of `0 (0.0% available)`.
   - **FEC presets (#560).**
     - `fec set -p hostile -r 30` became `custom` silently. A preset with a percentage is now applied as asked when the percentage is the preset's own, and refused otherwise (use `-p custom`). `adaptive` takes no percentage. The `fec_preset`/`fec_redundancy` config keys follow the same rule.
     - `fec set -r 12` on the default `adaptive` preset changed nothing. A percentage given alone now means `custom` at that percentage, which pins it. `fec status` and `yipctl config` show `adaptive` (no fixed ratio) instead of its nominal 12%. A `fec set` with no options is refused.
@@ -709,7 +709,7 @@ All notable changes to this project are documented here, following
 
 ### Upgrading: `yipctl`, FEC and config (#559, #560)
 - **Refused or removed `yipctl` commands:**
-  - `xdp set`: set `xdp_mode=` and restart.
+  - `xdp set` when `driver=xdp` is not in use (or `offload`): set `driver=xdp` / `xdp_mode=` and restart.
   - `peer set-transport` and `peer add --transport`: set `transport=` and restart.
   - `fec set --k/--m`: use `--redundancy`.
   - `split set --domains/--apps` with entries: use CIDRs.

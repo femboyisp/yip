@@ -4028,13 +4028,15 @@ pub fn xdp_status(query: &mut Query<'_>, json: bool, out: &mut dyn Write) -> Res
                 )?;
                 writeln!(out, "  {:<24} {}", "Configured Mode:", mode)?;
                 writeln!(out, "  {:<24} {}", "Bound Mode:", bound_mode)?;
+                let attached = inactive_reason.is_none();
                 // `unknown` when the attached program's id was not found (#560).
                 let prog_str = match prog_id {
                     Some(id) => format!(" (prog id: {id})"),
-                    None if attached_mode != "none" => " (prog id: unknown)".to_string(),
+                    None if attached && attached_mode != "none" => {
+                        " (prog id: unknown)".to_string()
+                    }
                     None => String::new(),
                 };
-                let attached = inactive_reason.is_none();
                 let why = inactive_reason
                     .map(|r| format!(" (not attached: {r})"))
                     .unwrap_or_default();

@@ -1182,7 +1182,7 @@ Each command needs one of three roles; a higher role includes the lower ones.
 |------|----------|-----------------|
 | `read` | status, peers, routes, topology, metrics, FEC/DAITA/split-tunnel/XDP status, config, telemetry | the `yip` group |
 | `operate` | FEC, DAITA and split-tunnel settings, `ping`, `trace`, crypto counters | the `yip-operators` group |
-| `admin` | add/remove peers, tickets, certificate renewal, rekey, `reload` (`peer set-transport` and `xdp set` are refused for everyone) | nobody |
+| `admin` | add/remove peers, tickets, certificate renewal, rekey, `reload`, `xdp set` (`peer set-transport` is refused for everyone) | nobody |
 
 Root and the user `yipd` runs as hold every role. Change who holds one in the
 config (each replaces that role's default; empty or `none` grants it to nobody):
