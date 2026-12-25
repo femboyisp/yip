@@ -2,20 +2,26 @@
 name: benchmarks
 on:
   pull_request:
-    paths-ignore:
-      - 'crates/yip-bench/RESULTS.md'
-      - 'crates/yip-bench/wan/results/**'
-      - 'assets/**'
-      - '**.md'
-      - 'docs/**'
+    # Docs only. CONTRIBUTING.md counts as code: a test reads it.
+    paths:
+      - '**'
+      - '!crates/yip-bench/RESULTS.md'
+      - '!crates/yip-bench/wan/results/**'
+      - '!assets/**'
+      - '!**.md'
+      - '!docs/**'
+      - 'CONTRIBUTING.md'
   push:
     branches: [main]
-    paths-ignore:
-      - 'crates/yip-bench/RESULTS.md'
-      - 'crates/yip-bench/wan/results/**'
-      - 'assets/**'
-      - '**.md'
-      - 'docs/**'
+    # Docs only. CONTRIBUTING.md counts as code: a test reads it.
+    paths:
+      - '**'
+      - '!crates/yip-bench/RESULTS.md'
+      - '!crates/yip-bench/wan/results/**'
+      - '!assets/**'
+      - '!**.md'
+      - '!docs/**'
+      - 'CONTRIBUTING.md'
   workflow_dispatch:
 
 permissions:

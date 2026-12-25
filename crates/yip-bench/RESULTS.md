@@ -799,7 +799,7 @@ cd crates/yip-bench/wan
 cp wan.env.example wan.env   # edit HOST_A/HOST_B/SSH_KEY
 ./provision.sh              # install tooling, ship yipd, bring up the tunnels
 ./run-wan-bench.sh          # run the matrix -> results/<ts>/wan.csv
-./collect.sh                # regenerate this section, summary.csv and the README table
+./collect.sh "$(cat results/.current-run)"   # this run: regenerate this section, summary.csv and the README table
 ./teardown.sh               # remove tunnels + netem
 ```
 <!-- WAN-BENCHMARK-END -->

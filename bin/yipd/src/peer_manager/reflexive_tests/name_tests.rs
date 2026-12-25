@@ -367,6 +367,7 @@ fn a_reload_with_publish_hostname_off_withdraws_the_name() {
         }
     };
     let (_, dgs) = a.pm.rename_local("alices-laptop", 1).unwrap();
+    let dgs = dgs.into_iter().map(|(_, d)| d).collect();
     deliver(&mut a, &mut m, dgs);
     assert_eq!(entry(&m.pm, &own).name, "alices-laptop");
 
@@ -589,6 +590,7 @@ fn a_rename_fits_a_quic_datagram() {
     assert!(dial(&mut a, &mut m, "203.0.113.41:443", 0));
     a.pm.set_max_egress_len(LIMIT);
     let (_, out) = a.pm.rename_local("front-desk", 20).unwrap();
+    let out: Vec<EgressDatagram> = out.into_iter().map(|(_, d)| d).collect();
     assert!(!out.is_empty());
     for d in &out {
         assert!(d.bytes.len() <= LIMIT, "{} bytes", d.bytes.len());
@@ -900,7 +902,7 @@ fn dns_answers_an_operators_alias_whoever_else_claims_the_name() {
         // The member renames itself at runtime, by its own signed gossip.
         let (_, dgs) = m.pm.rename_local("nas", 20).unwrap();
         assert!(!dgs.is_empty());
-        for d in dgs {
+        for (_, d) in dgs {
             let _ = a.pm.on_udp(m.ep, &d.bytes, 21);
         }
         if !alias_first {

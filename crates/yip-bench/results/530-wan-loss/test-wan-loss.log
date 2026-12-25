@@ -1,0 +1,20 @@
+kernel 6.18.66_1; tree 2a8931159e90e7cd497b38b277e8c6f79c249c20 with uncommitted changes to these files; loss-lib.sh sha256 3bba248f0fefba02; test sha256 bed2bb9c2571bae1
+==> 1. old placement: netem on the sender's egress
+    netem counted 0.107% lost; 1.060% of 300000 datagrams did not arrive
+==> 2. new placement: netem on the receiver's ifb
+    loss 0.971% of 300001, 300000 in, 1242 bytes/packet, 0 dropped outside netem, 0 by the sender, offloads generic-receive-offload=off rx-gro-list=off rx-udp-gro-forwarding=off rx-gro-hw=off large-receive-offload=off, checked loss,min-packets,batches,not-seen-by-netem,rx-drops,offloads,tx-drops -> -
+    probe: lost_pct=0.980 bursts=195 mean_burst=1.01 received=19804 -> ok
+==> 3. gemodel bursts: 1% in bursts of 4
+    probe: lost_pct=0.932 bursts=94 mean_burst=3.97 received=39627 -> ok
+    loss 1.065% of 300000 -> -
+==> 4. GRO really on: joined frames are seen on the counts
+    netem sent 1823769 packets, the ifb passed 76230 skbs, the filter redirected 1823769
+    -> batches
+==> 5. voids, each on its own
+==> 6. probe traffic during a step
+    filler: 3170 packets through netem, loss 0.915% -> -
+==> 7. teardown restores and confirms
+==> 8. AF_XDP contenders are refused
+==> 9. yipd's own traffic
+    yipd: loss 1.003% of 713640, 1493 bytes/packet -> -
+test-wan-loss: ok

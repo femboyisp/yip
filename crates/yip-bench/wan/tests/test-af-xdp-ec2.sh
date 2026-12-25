@@ -200,6 +200,38 @@ fails "down fails while an instance is left" "$DOWN_SETUP; aws() { echo 1; }; do
 fails "down fails when the count cannot be read" "$DOWN_SETUP; aws() { return 255; }; down"
 fails "down's second call keeps the first one's failure" "$DOWN_SETUP; aws() { echo 1; }; down; aws() { echo 0; }; down"
 
+# ── a live pair: a second up or all touches nothing ─────────────────────────
+echo "[live pair]"
+LIVE="$TMP/livewan"
+mkdir -p "$LIVE"
+printf '#!/bin/sh\necho "aws-up $*" >>"%s/calls"; exit 1\n' "$TMP" >"$LIVE/aws-up.sh"
+printf '#!/bin/sh\necho "aws-down $*" >>"%s/calls"; exit 0\n' "$TMP" >"$LIVE/aws-down.sh"
+LIVE_SETUP="WAN='$LIVE'; SESSION_FILE='$TMP/live-session.json'; touch \"\$SESSION_FILE\"; rm -f '$TMP/calls'"
+fails "up stops when a session file exists" "$LIVE_SETUP; aws() { echo \"aws \$*\" >>'$TMP/calls'; echo 0; }; up"
+passes "... and calls neither aws-up.sh, aws-down.sh nor aws" "[ ! -e '$TMP/calls' ]"
+passes "... and keeps the session file" "[ -f '$TMP/live-session.json' ]"
+fails "all stops when a session file exists" \
+    "$LIVE_SETUP; for f in preflight up prep driver bins bench profile table down; do eval \"\$f() { echo \$f >>'$TMP/calls'; }\"; done; (all)"
+passes "... before any phase or down" "[ ! -e '$TMP/calls' ]"
+passes "up with no session file calls aws-up.sh with the lifetime, and down on its failure" \
+    "WAN='$LIVE'; SESSION_FILE='$TMP/none.json'; rm -f '$TMP/calls'; aws() { echo 0; }; WAN_MAX_LIFETIME_MIN=90; LIFETIME_MIN=90; (up) || true
+     grep -q 'aws-up .*--max-lifetime-min 90' '$TMP/calls'"
+
+# ── the power-off timer is set again after driver's reboot ──────────────────
+echo "[power-off after reboot]"
+passes "rearm_poweroff sets the timer for what is left and reads it back" \
+    "echo \$((\$(date +%s) + 30 * 60)) >\"\$DEADLINE_FILE\"; on() { echo \"\$2\" >>'$TMP/on'; [[ \"\$2\" == *is-active* ]] && echo active; return 0; }; rm -f '$TMP/on'
+     rearm_poweroff hostA && grep -q 'systemd-run --unit=yb-max-lifetime --on-active=30min systemctl poweroff' '$TMP/on' && grep -q 'is-active yb-max-lifetime.timer' '$TMP/on'"
+fails "rearm_poweroff stops when the timer is not active" \
+    "echo \$((\$(date +%s) + 30 * 60)) >\"\$DEADLINE_FILE\"; on() { [[ \"\$2\" == *is-active* ]] && echo inactive; return 0; }; rearm_poweroff hostA"
+fails "rearm_poweroff stops when the host refuses" \
+    "echo \$((\$(date +%s) + 30 * 60)) >\"\$DEADLINE_FILE\"; on() { return 1; }; rearm_poweroff hostA"
+passes "a passed deadline still powers off, in 1 min" \
+    "echo 1 >\"\$DEADLINE_FILE\"; on() { echo \"\$2\" >>'$TMP/on'; [[ \"\$2\" == *is-active* ]] && echo active; return 0; }; rm -f '$TMP/on'
+     rearm_poweroff hostA && grep -q 'on-active=1min' '$TMP/on'"
+passes "driver re-arms the timer on both hosts after the reboot" \
+    "grep -A3 'die \"\$h runs ENA' '$SCRIPT' | grep -q 'rearm_poweroff \"\$h\"'"
+
 # ── run as a command ────────────────────────────────────────────────────────
 echo "[command line]"
 if WORK="$TMP/work" bash "$SCRIPT" >/dev/null 2>&1; then

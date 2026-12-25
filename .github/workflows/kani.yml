@@ -1,0 +1,151 @@
+---
+# Kani bounded model checking for the yip-transport GF(256) proofs in
+# crates/yip-transport/src/rs_simd_kani.rs (#569): `gf256::mul` against a
+# shift-and-xor multiply, every byte the SIMD kernels load from the compile-time
+# nibble and GFNI tables, scalar models of GF2P8AFFINEQB and the nibble shuffle,
+# and the scalar fallback row. Kani cannot run the x86 intrinsics, so the SIMD
+# kernels themselves are covered by the SIMD-vs-scalar tests, not here. The
+# module doc lists exactly what each proof covers.
+#
+# The workflow runs on every pull request so the `kani` check always reports.
+# The job itself only runs when the SIMD module, its proofs, the field code they
+# depend on or this workflow change, and a skipped job counts as passed.
+name: Kani
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'crates/yip-transport/src/rs_simd.rs'
+      - 'crates/yip-transport/src/rs_simd_kani.rs'
+      - 'crates/yip-transport/src/gf256.rs'
+      - 'crates/yip-transport/src/lib.rs'
+      - 'crates/yip-transport/Cargo.toml'
+      - 'Cargo.toml'
+      - 'Cargo.lock'
+      - '.github/workflows/kani.yml'
+  pull_request:
+  schedule:
+    - cron: '0 5 * * 1'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: kani-${{ github.event_name }}-${{ github.ref }}-${{ github.event_name == 'pull_request' && 'pr' || github.event_name == 'workflow_dispatch' && github.run_id || github.sha }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  KANI_VERSION: 0.68.0
+
+jobs:
+  changes:
+    runs-on: ubuntu-24.04
+    outputs:
+      simd: ${{ steps.diff.outputs.simd }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      # Run unless this is a pull request whose diff is known and touches none
+      # of the files below. A failed diff runs the job.
+      - id: diff
+        run: |
+          simd=true
+          if [ "${{ github.event_name }}" = pull_request ] &&
+             files="$(git diff --name-only --no-renames "origin/${{ github.base_ref }}...HEAD")" &&
+             ! grep -qE '^(crates/yip-transport/src/(rs_simd|rs_simd_kani|gf256|lib)\.rs|crates/yip-transport/Cargo\.toml|Cargo\.toml|Cargo\.lock|\.github/workflows/kani\.yml)$' <<<"$files"; then
+            simd=false
+          fi
+          echo "simd=$simd" | tee -a "$GITHUB_OUTPUT"
+
+  kani:
+    needs: changes
+    if: ${{ !cancelled() && (needs.changes.result != 'success' || needs.changes.outputs.simd != 'false') }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+
+      # `cargo kani setup` unpacks the Kani bundle into ~/.kani and installs the
+      # nightly toolchain it pins through rustup, so all three are cached.
+      - name: Cache Kani binaries, bundle and toolchain
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/bin/kani
+            ~/.cargo/bin/cargo-kani
+            ~/.kani
+            ~/.rustup/toolchains/nightly-*
+          key: ${{ runner.os }}-kani-${{ env.KANI_VERSION }}-v1
+
+      - name: Install Kani
+        run: |
+          if ! command -v cargo-kani >/dev/null 2>&1 ||
+             [ "$(cargo kani --version | awk '{ print $2 }')" != "$KANI_VERSION" ]; then
+            cargo install --locked kani-verifier --version "$KANI_VERSION"
+          fi
+          # A cache hit restores the bundle and its toolchain together.
+          if [ ! -e ~/.kani/kani-"$KANI_VERSION"/toolchain/bin/rustc ]; then
+            cargo kani setup
+          fi
+
+      # One harness at a time, each with its own time and memory limit, so a slow
+      # or runaway proof is named instead of stalling the job. The list comes from
+      # the source, so a new harness runs without editing this file. A proof
+      # passes only if Kani reports SUCCESSFUL and, for `verify_*` harnesses,
+      # every `kani::cover!` is satisfied (so it cannot pass vacuously); each
+      # `broken_*` harness is `#[kani::should_panic]` and must fail as expected.
+      #
+      # Kani injects `#[macro_use] extern crate` for its std macro overrides,
+      # which the workspace's `macro_use_extern_crate = "deny"` would reject.
+      # RUSTFLAGS come after the [lints] flags, so this allows it for the Kani
+      # build only; the normal build keeps the deny.
+      - name: Verify rs_simd_kani harnesses
+        shell: bash
+        env:
+          RUSTFLAGS: -A macro_use_extern_crate
+        run: |
+          src=crates/yip-transport/src/rs_simd_kani.rs
+          mapfile -t harnesses < <(grep -A4 '#\[kani::proof\]' "$src" | grep -oP 'pub fn \K\w+')
+          # Every `#[kani::proof]` must have been picked up by name, and there
+          # must be at least as many as this PR added.
+          declared=$(grep -c '#\[kani::proof\]' "$src")
+          min=12
+          if [ "${#harnesses[@]}" -ne "$declared" ] || [ "$declared" -lt "$min" ]; then
+            echo "::error::$src declares $declared #[kani::proof] harnesses, found ${#harnesses[@]} by name, expected at least $min"
+            exit 1
+          fi
+          ulimit -v 12582912
+          failed=0
+          for h in "${harnesses[@]}"; do
+            log=$(mktemp)
+            start=$(date +%s)
+            rc=0
+            timeout 900 cargo kani -p yip-transport --exact \
+              --harness "rs_simd_kani::kani_proofs::$h" >"$log" 2>&1 || rc=$?
+            secs=$(( $(date +%s) - start ))
+            ok=true
+            if [ "$rc" -ne 0 ] || ! grep -q '^VERIFICATION:- SUCCESSFUL' "$log"; then
+              ok=false
+            fi
+            case "$h" in
+              broken_*)
+                # Must fail on its own assertion, not on an unwinding bound or an
+                # unsupported construct.
+                grep -q 'encountered one or more panics as expected' "$log" || ok=false
+                grep -q '^Failed Checks: assertion failed' "$log" || ok=false
+                if grep -E '^Failed Checks:' "$log" | grep -vq 'assertion failed'; then ok=false; fi ;;
+              *)
+                covers=$(sed -nE 's/^ \*\* ([0-9]+) of ([0-9]+) cover properties satisfied.*/\1 \2/p' "$log")
+                if [ -z "$covers" ] || [ "${covers% *}" != "${covers#* }" ]; then ok=false; fi ;;
+            esac
+            echo "$h: rc=$rc ${secs}s ok=$ok"
+            if [ "$ok" != true ]; then
+              cat "$log"
+              echo "::error::Kani harness $h failed (rc=$rc after ${secs}s)"
+              failed=1
+            fi
+          done
+          exit "$failed"

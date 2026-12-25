@@ -218,7 +218,7 @@ yipd /etc/yip/yipd.conf
 
 #### Root Causes
 1. **Public Key / Node Address Mismatch:** Host A's configuration specifies a `public_key` that does not correspond to Host B's active private key.
-2. **Initiator Clock Behind:** The Noise-IK Init carries the initiator's TAI64N timestamp. The responder refuses an Init whose timestamp is not newer than the last one it accepted from that peer, or (for the first) not newer than its own boot time minus 5 s (`stale/replayed Init refused`). There is no fixed skew window: an initiator whose clock is behind the responder's boot time, or went back, is refused until it catches up. Since #566 a node without `obf_psk` answers such an Init with a cookie, and the initiator's retry gets in (`Init outside the timestamp window admitted by cookie`), costing one round trip per handshake while the clock stays behind. With `obf_psk` this is off by default (`YIP_HANDSHAKE_COOKIE_ON_STALE=on` turns it on), so fix the clock. Relayed handshakes never get the cookie.
+2. **Initiator Clock Behind:** The Noise-IK Init carries the initiator's TAI64N timestamp. The responder refuses an Init whose timestamp is not newer than the last one it accepted from that peer, or (for the first) not newer than its own boot time minus 5 s (`stale/replayed Init refused`). There is no fixed skew window: an initiator whose clock is behind the responder's boot time, or went back, is refused until it catches up. Since #566 a node without `obf_psk` answers such an Init with a cookie, and the initiator's retry gets in (`Init outside the timestamp window admitted by cookie`), costing one round trip per handshake while the clock stays behind. With `obf_psk` this is off by default (`YIP_HANDSHAKE_COOKIE_ON_STALE=on` turns it on), so fix the clock. Relayed handshakes never get the cookie. A different case is a peer that started after an Init toward it was built (boot time minus 5 s is later than the Init's timestamp): the initiator of a first handshake (not a rekey) rebuilds an unanswered Init with a new timestamp at about 4, 12, 28 and 60 s into its attempt, so such a peer gets in at the next rebuild; one that started more than 5 s after the last rebuild waits for the next attempt (#568).
 3. **Firewall Blocking Underlay UDP Port:** The underlay transit port (default `443/udp`) is dropped by cloud security groups (AWS VPC Security Groups, GCP Firewall Rules), `iptables`, or `nftables`. Note that `yipd` natively selects port 443 to blend with HTTPS traffic and evade blocks on standard VPN ports.
 4. **Zero-Trust CA Admission Failure:** If mesh certificates (`ca_public`) are configured, a peer presenting an expired or untrusted Ed25519 node certificate is rejected immediately (`peer_manager: responder cert rejected`).
 
@@ -313,6 +313,12 @@ yip-ca sign-cert \
 3. **UDP Binding Timeout:** The NAT gateway drops UDP translation state faster than yipd's idle keepalive (about every 25 s) refreshes it.
 
 #### Step-by-Step Remediation
+
+##### Step 3.0: Check the NAT Classification
+```bash
+yipctl nat
+```
+It shows the NAT type this node found against its UDP relay (mapping and filtering) and every probe behind it. Two `symmetric` peers go to the relay at once; `yipctl peers --json` reports that peer's `path` as `relay`.
 
 ##### Step 3.1: Inspect JSON Control Telemetry
 Query detailed peer status via JSON:
@@ -584,7 +590,7 @@ With a membership directory the CA line reads `Enforced (CA-signed membership ce
 ### Network & Driver Inspection (`ip` / `ss`)
 
 #### AF_XDP (`driver=xdp`)
-`driver=xdp` (or `xdp=true`, `--xdp`) is opt-in (#537); in copy mode it is slower than the kernel socket. At startup `yipd` prints one line. When the data path is up:
+`driver=xdp` (or `xdp=true`, `--xdp`) is opt-in (#537); in copy mode it is expected to be slower than the kernel socket. At startup `yipd` prints one line. When the data path is up:
 
 ```text
 yipd: driver=xdp (xdp_mode=<mode>): AF_XDP data path on <if>: <n> RX queues, <2048|4096>-byte chunks, sockets bound in <copy|zero-copy> mode (<multi-buffer|single-buffer>[, need-wakeup]), XDP program attached in <generic|native> mode (<frags-aware|single-buffer program[; frags-aware refused: <error>]>[; native refused: <error>]), <n> frames per TX kick[ (zero-copy bind refused: <error>)]; queues by shard: ...

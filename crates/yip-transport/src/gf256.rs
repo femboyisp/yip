@@ -2,8 +2,6 @@
 //! reusable field core for yip's Reed–Solomon FEC (and the future RLC codec).
 #![forbid(unsafe_code)]
 
-use std::sync::OnceLock;
-
 /// Reducing polynomial x^8 + x^4 + x^3 + x^2 + 1, low 8 bits (0x11D & 0xFF).
 const POLY: u8 = 0x1d;
 
@@ -14,34 +12,34 @@ struct Tables {
     log: [u8; 256],
 }
 
-fn tables() -> &'static Tables {
-    static T: OnceLock<Tables> = OnceLock::new();
-    T.get_or_init(|| {
-        let mut exp = [0u8; 512];
-        let mut log = [0u8; 256];
-        let mut x: u8 = 1;
-        // `i` indexes `exp` sequentially while doubling as the stored value in
-        // `log[x]`, and `x` is a running state carried across iterations — not
-        // a simple element-wise map, so a range loop is clearer than an iterator.
-        #[expect(
-            clippy::needless_range_loop,
-            reason = "sequential state machine over two arrays, not an element-wise map"
-        )]
-        for i in 0..255usize {
-            exp[i] = x;
-            log[usize::from(x)] = u8::try_from(i).expect("i < 255");
-            // x *= 2  (i.e. multiply by the primitive element)
-            let hi = x & 0x80;
-            x <<= 1;
-            if hi != 0 {
-                x ^= POLY;
-            }
+/// The log/antilog tables, computed by the compiler (#569). Being a constant, they
+/// cost nothing at run time and give `mul` no lazy-initialisation check, and the
+/// Kani proofs in `rs_simd_kani.rs` see their values instead of a 512-step loop.
+static TABLES: Tables = build_tables();
+
+// `as` below: a `const fn` cannot call `From`/`TryFrom`, and every cast is lossless
+// (`u8` -> `usize`) or bounded (`i < 255` -> `u8`).
+const fn build_tables() -> Tables {
+    let mut exp = [0u8; 512];
+    let mut log = [0u8; 256];
+    let mut x: u8 = 1;
+    let mut i = 0usize;
+    while i < 255 {
+        exp[i] = x;
+        log[x as usize] = i as u8;
+        // x *= 2  (i.e. multiply by the primitive element)
+        let hi = x & 0x80;
+        x <<= 1;
+        if hi != 0 {
+            x ^= POLY;
         }
-        for i in 255..512usize {
-            exp[i] = exp[i - 255];
-        }
-        Tables { exp, log }
-    })
+        i += 1;
+    }
+    while i < 512 {
+        exp[i] = exp[i - 255];
+        i += 1;
+    }
+    Tables { exp, log }
 }
 
 /// Field addition (and subtraction) — XOR.
@@ -50,14 +48,16 @@ pub fn add(a: u8, b: u8) -> u8 {
     a ^ b
 }
 
-/// Field multiplication.
+/// Field multiplication. `const` so the SIMD tables in `rs_simd` can be built at
+/// compile time from it.
 #[inline]
-pub fn mul(a: u8, b: u8) -> u8 {
+pub const fn mul(a: u8, b: u8) -> u8 {
     if a == 0 || b == 0 {
         return 0;
     }
-    let t = tables();
-    let idx = usize::from(t.log[usize::from(a)]) + usize::from(t.log[usize::from(b)]);
+    let t = &TABLES;
+    // `as`: lossless `u8` -> `usize`; `usize::from` is not callable in a `const fn`.
+    let idx = t.log[a as usize] as usize + t.log[b as usize] as usize;
     t.exp[idx] // idx <= 254+254 = 508 < 512
 }
 
@@ -65,7 +65,7 @@ pub fn mul(a: u8, b: u8) -> u8 {
 #[inline]
 pub fn inv(a: u8) -> u8 {
     assert!(a != 0, "gf256::inv(0) is undefined");
-    let t = tables();
+    let t = &TABLES;
     // 2^(255 - log a)
     t.exp[255 - usize::from(t.log[usize::from(a)])]
 }

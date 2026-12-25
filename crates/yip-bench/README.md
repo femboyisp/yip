@@ -502,7 +502,7 @@ cd crates/yip-bench/wan
 cp wan.env.example wan.env   # edit HOST_A, HOST_B, SSH_KEY, SSH_USER
 ./provision.sh              # install dependencies, build/push yipd, configure wg & ovpn
 ./run-wan-bench.sh          # execute clean-path & loss-matrix benchmarks -> results/<ts>/wan.csv
-./collect.sh                # reduce results into RESULTS.md, history.csv, readme-snippet.md
+./collect.sh results/<ts>   # reduce the run run-wan-bench.sh named into RESULTS.md, history.csv, readme-snippet.md
 ./teardown.sh               # tear down tunnels, stop daemons, flush netem qdiscs
 ```
 
@@ -514,7 +514,7 @@ cd crates/yip-bench/wan
 ./aws-up.sh --region-a us-east-1 --region-b us-west-2
 ./provision.sh
 ./run-wan-bench.sh
-./collect.sh
+./collect.sh "$(cat results/.current-run)"
 ./teardown.sh
 ./aws-down.sh               # terminates instances, security groups, and key pairs
 ```

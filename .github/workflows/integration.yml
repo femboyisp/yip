@@ -4,12 +4,15 @@ on:
   pull_request:
   push:
     branches: [main]
-    paths-ignore:
-      - 'crates/yip-bench/RESULTS.md'
-      - 'crates/yip-bench/wan/results/**'
-      - 'assets/**'
-      - '**.md'
-      - 'docs/**'
+    # Docs only. CONTRIBUTING.md counts as code: a test reads it.
+    paths:
+      - '**'
+      - '!crates/yip-bench/RESULTS.md'
+      - '!crates/yip-bench/wan/results/**'
+      - '!assets/**'
+      - '!**.md'
+      - '!docs/**'
+      - 'CONTRIBUTING.md'
   workflow_dispatch:
 
 permissions:
@@ -45,16 +48,17 @@ jobs:
         run: |
           code=true
           if [ "${{ github.event_name }}" = pull_request ] &&
-             files="$(git diff --name-only "origin/${{ github.base_ref }}...HEAD")" &&
+             files="$(git diff --name-only --no-renames "origin/${{ github.base_ref }}...HEAD")" &&
              [ -n "$files" ] &&
-             ! grep -qvE '^(crates/yip-bench/RESULTS\.md|crates/yip-bench/wan/results/|assets/|docs/)|\.md$' <<<"$files"; then
+             ! grep -qvE '^(crates/yip-bench/RESULTS\.md|crates/yip-bench/wan/results/|assets/|docs/)|\.md$' <<<"$files" &&
+             ! grep -qxF CONTRIBUTING.md <<<"$files"; then
             code=false
           fi
           echo "code=$code" | tee -a "$GITHUB_OUTPUT"
 
   build-integration-bins:
     needs: changes
-    if: needs.changes.outputs.code == 'true'
+    if: ${{ !cancelled() && (needs.changes.result != 'success' || needs.changes.outputs.code != 'false') }}
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
@@ -140,9 +144,15 @@ jobs:
 
   bench-smoke:
     needs: changes
-    if: needs.changes.outputs.code == 'true'
+    if: ${{ !cancelled() && (needs.changes.result != 'success' || needs.changes.outputs.code != 'false') }}
     runs-on: ubuntu-24.04
     steps:
+      # A required check: it must not pass when the `changes` job did not.
+      - name: The changes job succeeded
+        if: needs.changes.result != 'success'
+        run: |
+          echo "::error::the changes job ended with '${{ needs.changes.result }}'; run the workflow again"
+          exit 1
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - uses: actions/cache@v4
@@ -167,13 +177,19 @@ jobs:
 
   netem-comparison:
     needs: [changes, build-integration-bins]
-    if: needs.changes.outputs.code == 'true'
+    if: ${{ !cancelled() && (needs.changes.result != 'success' || needs.changes.outputs.code != 'false') }}
     runs-on: ubuntu-24.04
     # About 35 minutes with four contenders. The full field of twelve with a
     # 10 MB scp copy adds roughly 30-40 more. 120 leaves headroom without letting a wedged
     # contender hold a runner for the 6-hour default.
     timeout-minutes: 120
     steps:
+      # A required check: it must not pass when the `changes` job did not.
+      - name: The changes job succeeded
+        if: needs.changes.result != 'success'
+        run: |
+          echo "::error::the changes job ended with '${{ needs.changes.result }}'; run the workflow again"
+          exit 1
       - uses: actions/checkout@v4
       # setup-contenders.sh --all builds wireguard-go, amneziawg-go and the
       # fallbacks for Tailscale/Headscale, NetBird and nebula with `go install`.
@@ -300,9 +316,15 @@ jobs:
 
   device-tests:
     needs: [changes, build-integration-bins]
-    if: needs.changes.outputs.code == 'true'
+    if: ${{ !cancelled() && (needs.changes.result != 'success' || needs.changes.outputs.code != 'false') }}
     runs-on: ubuntu-24.04
     steps:
+      # A required check: it must not pass when the `changes` job did not.
+      - name: The changes job succeeded
+        if: needs.changes.result != 'success'
+        run: |
+          echo "::error::the changes job ended with '${{ needs.changes.result }}'; run the workflow again"
+          exit 1
       - uses: actions/checkout@v4
       - name: Download shared integration binaries
         uses: actions/download-artifact@v4
@@ -327,7 +349,7 @@ jobs:
 
   netns-tunnel-poll:
     needs: [changes, build-integration-bins]
-    if: needs.changes.outputs.code == 'true'
+    if: ${{ !cancelled() && (needs.changes.result != 'success' || needs.changes.outputs.code != 'false') }}
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
@@ -384,7 +406,7 @@ jobs:
 
   netns-tunnel-uring:
     needs: [changes, build-integration-bins]
-    if: needs.changes.outputs.code == 'true'
+    if: ${{ !cancelled() && (needs.changes.result != 'success' || needs.changes.outputs.code != 'false') }}
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
@@ -418,7 +440,7 @@ jobs:
 
   netns-money-scripts:
     needs: [changes, build-integration-bins]
-    if: needs.changes.outputs.code == 'true'
+    if: ${{ !cancelled() && (needs.changes.result != 'success' || needs.changes.outputs.code != 'false') }}
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
@@ -582,6 +604,22 @@ jobs:
           bash crates/yip-bench/wan/tests/test-aws-harness-args.sh
           bash crates/yip-bench/wan/tests/test-af-xdp-ec2.sh
 
+      - name: Run the driver=xdp runtime mode switch test (#564)
+        if: ${{ !cancelled() && steps.tools.outcome == 'success' }}
+        # run-netns-xdp-switch.sh: `yipctl xdp set` switches A generic ->
+        # native -> generic while iperf3 runs through the tunnel; the session
+        # survives, status matches `ip link`, free UMEM chunks move under
+        # load, offload is refused, and native on a veth that refuses it
+        # rolls back to generic. Prints the pause a switch causes. Then a0
+        # (and its carrier) go down for 5 s under pings, generic and native:
+        # A must stay under 20% of a core and carry traffic again after.
+        run: |
+          sudo bash bin/yipd/tests/run-netns-xdp-switch.sh "$(pwd)/target/release/yipd" | tee /tmp/xdp-switch.log
+          if grep -q "^SKIP run-netns-xdp-switch" /tmp/xdp-switch.log; then
+            echo "::error::driver=xdp switch test skipped: expected root, ip, ping, iperf3, python3 and timeout in this job"
+            exit 1
+          fi
+
       - name: Run the rekey.91 relay-forced money test under sudo (poll driver)
         if: ${{ !cancelled() && steps.tools.outcome == 'success' }}
         # run-netns-rekey-relay.sh: the run-netns-relay.sh RELAY-FORCED
@@ -707,6 +745,21 @@ jobs:
             exit 1
           fi
 
+      - name: Run the roaming behind NAT money test under sudo (#576)
+        if: ${{ !cancelled() && steps.tools.outcome == 'success' }}
+        # run-netns-roaming-nat.sh: peer A's NAT mapping changes mid-session,
+        # address and port or the port alone, with 1 and 4 shards and with
+        # A's data leaving from the egress pool, also with obf_psk and with A
+        # only receiving. B must move A to its new public address and port,
+        # and each ping lose at most 5 %.
+        run: |
+          sudo bash bin/yipd/tests/run-netns-roaming-nat.sh \
+            "$(pwd)/target/release/yipd" | tee /tmp/roaming-nat.log
+          if ! grep -q "^\[PASS\] run-netns-roaming-nat$" /tmp/roaming-nat.log; then
+            echo "::error::roaming behind NAT money test failed or was skipped"
+            exit 1
+          fi
+
       - name: Run the roaming.m2 NAT-rebind money test under sudo (poll driver)
         if: ${{ !cancelled() && steps.tools.outcome == 'success' }}
         # run-netns-roaming.sh: proves M2 authenticated endpoint roaming
@@ -798,6 +851,29 @@ jobs:
           fi
           if grep -q "\[FAIL\]" /tmp/mtu-blackhole-uring.log; then
             echo "::error::MTU black-hole money test (uring) failed"
+            exit 1
+          fi
+
+      - name: Run the NAT classification and port prediction money test under sudo (poll driver)
+        if: ${{ !cancelled() && steps.tools.outcome == 'success' }}
+        # run-netns-nat-types.sh (#568): two members behind nftables NAT
+        # routers (full cone, address-restricted, port-restricted, sequential
+        # and random symmetric) and a relay with a second port and address.
+        # Asserts each NAT's classification in `yipctl nat --json`, a direct
+        # path between a predictable symmetric NAT and a port-restricted cone
+        # (relay-forwarded=0, every one of NAT_RUNS runs, the count printed),
+        # the relay without prediction, and "relay" (never DERP) in
+        # `yipctl peers` for an unpredictable symmetric NAT.
+        run: |
+          sudo env NAT_RUNS=3 bash bin/yipd/tests/run-netns-nat-types.sh \
+            "$(pwd)/target/release/yipd" "$(pwd)/target/debug/yip-rendezvous" \
+            "$(pwd)/target/debug/yip-ca" | tee /tmp/nat-types.log
+          if grep -q "^SKIP run-netns-nat-types" /tmp/nat-types.log; then
+            echo "::error::NAT types money test skipped — nftables is installed above"
+            exit 1
+          fi
+          if grep -q "\[FAIL\]" /tmp/nat-types.log || ! grep -q "\[PASS\] all NAT runs" /tmp/nat-types.log; then
+            echo "::error::NAT types money test failed"
             exit 1
           fi
 
@@ -893,9 +969,15 @@ jobs:
   # Required status check aggregator for main branch protection.
   netns-tunnel-test:
     needs: [changes, netns-tunnel-poll, netns-tunnel-uring, netns-money-scripts]
-    if: "!cancelled() && always() && needs.changes.outputs.code == 'true'"
+    if: ${{ !cancelled() && (needs.changes.result != 'success' || needs.changes.outputs.code != 'false') }}
     runs-on: ubuntu-24.04
     steps:
+      # A required check: it must not pass when the `changes` job did not.
+      - name: The changes job succeeded
+        if: needs.changes.result != 'success'
+        run: |
+          echo "::error::the changes job ended with '${{ needs.changes.result }}'; run the workflow again"
+          exit 1
       - name: Verify all netns tunnel shards passed
         run: |
           echo "netns-tunnel-poll:   ${{ needs.netns-tunnel-poll.result }}"
@@ -910,7 +992,7 @@ jobs:
 
   dpi-undetectability:
     needs: [changes, build-integration-bins]
-    if: needs.changes.outputs.code == 'true'
+    if: ${{ !cancelled() && (needs.changes.result != 'success' || needs.changes.outputs.code != 'false') }}
     # The anti-DPI undetectability merge gate (3a Task 7): fails the build if
     # a wire/obfuscation change reintroduces a DPI-recognizable fingerprint.
     # Uses nDPI/nDPId's `ndpiReader` as the adversary, per CLAUDE.md's stated
@@ -918,6 +1000,12 @@ jobs:
     # wired into CI to verify undetectability").
     runs-on: ubuntu-24.04
     steps:
+      # A required check: it must not pass when the `changes` job did not.
+      - name: The changes job succeeded
+        if: needs.changes.result != 'success'
+        run: |
+          echo "::error::the changes job ended with '${{ needs.changes.result }}'; run the workflow again"
+          exit 1
       - uses: actions/checkout@v4
       - name: Download shared integration binaries
         uses: actions/download-artifact@v4

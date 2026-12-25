@@ -122,11 +122,12 @@ The `yip` codebase is organized into modular Rust crates with strict interface b
 | [`crates/yip-mesh`](../crates/yip-mesh) | Primary unified SDK facade crate exposing modular feature flags (`crypto`, `wire`, `transport`, `membership`, `device`, `io`, etc.). | `#![forbid(unsafe_code)]` |
 | [`crates/yip-crypto`](../crates/yip-crypto) | Native zero-alloc PQNoise-IKpsk2 state machine, ML-KEM-768/1024/512 post-quantum KDF, BLAKE3 ratchets, ChaCha20-Poly1305 AEAD, sliding replay window. | `#![forbid(unsafe_code)]` |
 | [`crates/yip-wire`](../crates/yip-wire) | Frame serialization, SipHash-1-3 coverage authentication, keyed header obfuscation. | `#![forbid(unsafe_code)]` |
-| [`crates/yip-transport`](../crates/yip-transport) | Flow classification, GF(256) Cauchy Reed-Solomon FEC, RLNC codec (library only; `yipd` does not use it), thin ARQ, PLPMTU discovery. | `#![deny(unsafe_code)]`, with `unsafe` allowed in `rs.rs` and `rs_simd.rs` (SIMD GF(256) kernels) |
+| [`crates/yip-transport`](../crates/yip-transport) | Flow classification, GF(256) Cauchy Reed-Solomon FEC, RLNC codec (library only; `yipd` does not use it), thin ARQ, PLPMTU discovery. | `#![deny(unsafe_code)]`; `unsafe` only in `rs_simd` (SIMD GF(256) kernels and their dispatch) |
 | [`crates/yip-membership`](../crates/yip-membership) | Cryptographic identity certificates, RootSets, epidemic anti-entropy gossip, and TAI64N replay freshness. | `#![forbid(unsafe_code)]` |
 | [`crates/yip-device`](../crates/yip-device) | Multi-queue Linux TUN/TAP device provisioning, ioctl allocation, MTU negotiation. | Encapsulated |
 | [`crates/yip-io`](../crates/yip-io) | Vectorized `recvmmsg`/`sendmmsg`, GSO batching, `io_uring` driver, opt-in AF_XDP driver, lock-free SPSC rings. | Contains `unsafe` (syscalls, rings); not externally audited |
-| [`crates/yip-rendezvous`](../crates/yip-rendezvous) | Rendezvous and relay control protocol: node-id derivation, wire `Message` codec, server state machine. No NAT-type classification or port prediction. | `#![forbid(unsafe_code)]` |
+| [`crates/yip-rendezvous`](../crates/yip-rendezvous) | Rendezvous and relay control protocol: node-id derivation, wire `Message` codec, server state machine, NAT classification probes (`Reflect`/`Reflected`) and signed NAT observations (`NatObs`). | `#![forbid(unsafe_code)]` |
+| [`crates/yip-dns`](../crates/yip-dns) | Zero-I/O DNS wire codec and split-DNS query router. | `#![forbid(unsafe_code)]` |
 | [`crates/yip-obf`](../crates/yip-obf) | Steganographic framing, SipHash-CTR masking, DAITA length quantization, and stochastic cover bursts. | `#![forbid(unsafe_code)]` |
 | [`crates/yip-utls`](../crates/yip-utls) | TLS 1.3 Chrome ClientHello mimicry, ML-KEM-768 hybrid KEX, and REALITY active-probe camouflage. | `#![forbid(unsafe_code)]` |
 | [`bin/yipd`](../bin/yipd) | Core routing daemon, CLI management, configuration parsing, multi-core worker thread sharding. | Application |
@@ -134,7 +135,7 @@ The `yip` codebase is organized into modular Rust crates with strict interface b
 | [`bin/yip-ctrl`](../bin/yip-ctrl) | Self-hosted coordination service: single-writer SQLite WAL store, in-memory presence, dual-stack IPAM, and resumable per-node NDJSON delta sync. | `#![forbid(unsafe_code)]` |
 | [`bin/yip-rendezvous`](../bin/yip-rendezvous) | Blind relay rendezvous daemon, authenticated relay Trojan front, and REALITY TCP splicing proxy. | Application |
 
-> **Kani proofs are not run in CI.** [`crates/yip-transport/src/rs_simd_kani.rs`](../crates/yip-transport/src/rs_simd_kani.rs) holds Kani harnesses (`#[cfg(kani)]`) checking that scalar models of the GFNI matrices and nibble tables (`eval_gfni_affine`, `eval_nibble_lookup`) match scalar `gf256::mul`; they do not check the SIMD intrinsics themselves. No CI job runs them; run them locally with the Kani verifier installed: `cargo kani -p yip-transport`. The exhaustive unit tests in the same file do run under `cargo test`.
+> **Kani proofs.** [`crates/yip-transport/src/rs_simd_kani.rs`](../crates/yip-transport/src/rs_simd_kani.rs) holds Kani harnesses (`#[cfg(kani)]`) checking `gf256::mul` against a shift-and-xor multiply, every byte the SIMD kernels load from the compile-time nibble and GFNI tables, scalar models of the GFNI and nibble-shuffle instructions, and the scalar fallback row; they do not check the SIMD intrinsics themselves, which Kani cannot run. [`.github/workflows/kani.yml`](../.github/workflows/kani.yml) runs them on pull requests that touch those files, on matching pushes to `main`, and weekly. The exhaustive unit tests in the same file run under `cargo test`.
 
 ---
 
@@ -257,7 +258,8 @@ Epoch N+1:                                      [========= TX + RX ==========>
 ### Topology Orchestration & Blind Relay Signaling
 
 When peers cannot achieve direct point-to-point UDP connectivity due to asymmetric or carrier-grade NATs (CGNAT), the control plane handles path migration automatically:
-- **Reflexive Address Learning**: In the handshake response a peer reports the source address it saw (#527); a node publishes that address once two distinct authenticated peers agree on it ([`bin/yipd/src/reflexive.rs`](../bin/yipd/src/reflexive.rs)). There is no STUN client, NAT-type classification or port prediction.
+- **NAT classification & port prediction**: yipd probes its primary UDP relay (and the relay's second port and address, `--nat-alt-port`/`--nat-alt-ip`) to classify its NAT's RFC 4787 mapping and filtering (`yipctl nat`). A node whose NAT has an endpoint-dependent mapping sends the public addresses its new mappings got (at most 8) to its relays as a separate signed message (`NatObs`), not as part of its registration record; the relay passes it, with the member's certificate, to the members that look that node up and to the node they look up. When the mappings move by the same small step (at most 64 ports), a cone peer that filters by port opens its own NAT toward up to 16 predicted ports, at most 20 datagrams a second. A node that another member looked up opens its NAT toward it with one junk datagram and answers its handshake rather than starting its own for up to 1.5 s (once per peer in 10 s; the punch window starts after the wait), so its first connection starts up to 1.5 s later when that handshake never comes. A node that gave up on a peer for the relay before the peer came online tries a direct path again when the peer looks it up (once per peer in 10 s), and a relayed session stays up until a direct session the peer started works (the peer sends on it directly); a session already on the relay is not retried. Two symmetric NATs go to the relay at once. See [NAT classification](02-configuration.md#nat-classification-and-port-prediction).
+- **Reflexive Address Learning**: In the handshake response a peer reports the source address it saw (#527); a node publishes that address once two distinct authenticated peers agree on it ([`bin/yipd/src/reflexive.rs`](../bin/yipd/src/reflexive.rs)).
 - **Blind Relaying**: If direct hole punching fails, traffic falls back to an authenticated, end-to-end encrypted relay server ([`crates/yip-rendezvous`](../crates/yip-rendezvous)). Relays forward opaque encrypted datagrams without possessing decryption keys.
 - **Dynamic Roaming**: When a mobile peer switches network paths (e.g., Wi-Fi to cellular), the data plane validates the peer's authenticating tag and automatically updates the remote endpoint mapping without renegotiating the Noise session.
 
@@ -513,7 +515,7 @@ yipd --crypto-workers 4 /etc/yip/yipd.conf
 
 > [!IMPORTANT]
 > **Universal Compatibility First: You Do NOT Need AF_XDP**
-> `yip` does not require `AF_XDP`, eBPF or special NICs. The `AF_XDP` data path is opt-in (`driver=xdp`, #537); in copy mode it is slower than the kernel socket. The **Tier 1 Default Driver** uses standard Linux sockets (`epoll` + GSO/GRO + `recvmmsg`/`sendmmsg`). Measured tunnel throughput is below WireGuard's: in the WAN run, median of 24 runs, yip 214.9 Mbit/s against WireGuard 401.15 Mbit/s (single TCP stream, `crates/yip-bench/wan/results/summary.csv`); the netns head-to-head (`run-netns-wireguard-comp.sh`) is pending: re-run with committed output.
+> `yip` does not require `AF_XDP`, eBPF or special NICs. The `AF_XDP` data path is opt-in (`driver=xdp`, #537); in copy mode it is expected to be slower than the kernel socket. The **Tier 1 Default Driver** uses standard Linux sockets (`epoll` + GSO/GRO + `recvmmsg`/`sendmmsg`). Measured tunnel throughput is below WireGuard's: in the WAN run, median of 24 runs, yip 214.9 Mbit/s against WireGuard 401.15 Mbit/s (single TCP stream, `crates/yip-bench/wan/results/summary.csv`); the netns head-to-head (`run-netns-wireguard-comp.sh`) is pending: re-run with committed output.
 
 `yip` supports three interchangeable datapath driver backends within [`crates/yip-io`](../crates/yip-io). The protocol logic remains identical across all backends.
 
@@ -561,7 +563,7 @@ The `io_uring` engine ([`crates/yip-io/src/uring.rs`](../crates/yip-io/src/uring
 ### Engine 3: AF_XDP (XSK) Zero-Copy Engine
 
 > [!WARNING]
-> **Opt-in (`driver=xdp`, #537).** In copy mode it is slower than the kernel socket. The `yipd` data path ([`crates/yip-io/src/af_xdp/path.rs`](../crates/yip-io/src/af_xdp/path.rs)) gives each socket a pre-faulted, unlocked UMEM of 4,096 chunks of 4 KiB (16 MiB) and copies each received datagram out of its chunk. The `UmemSlab`, lazy-paging and `mlock` options described below are library primitives used by the `af_xdp_scale` microbenchmark, not by `yipd`.
+> **Opt-in (`driver=xdp`, #537).** In copy mode it is expected to be slower than the kernel socket. The `yipd` data path ([`crates/yip-io/src/af_xdp/path.rs`](../crates/yip-io/src/af_xdp/path.rs)) gives each socket a pre-faulted, unlocked UMEM of 4,096 chunks of 4 KiB (16 MiB) and copies each received datagram out of its chunk. The `UmemSlab`, lazy-paging and `mlock` options described below are library primitives used by the `af_xdp_scale` microbenchmark, not by `yipd`.
 
 The AF_XDP engine ([`crates/yip-io/src/af_xdp.rs`](../crates/yip-io/src/af_xdp.rs)) bypasses the entire Linux network stack (including `sk_buff` allocation, netfilter, connection tracking, and routing lookup), steering raw Ethernet frames directly into userspace shared memory.
 

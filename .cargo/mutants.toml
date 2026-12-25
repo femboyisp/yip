@@ -50,26 +50,6 @@
 #    either way. Whether the call happens (mutant) or is skipped (original),
 #    the appended repair-symbol count is 0 in both cases: identical output.
 #
-# 6. `replace < with <= in split_source` (yip-transport/src/fec.rs ~line 59)
-#    `if start < ciphertext.len() { shard[..end-start].copy_from_slice(...) }`.
-#    The one extra case let through by `<=` is `start == ciphertext.len()`
-#    exactly, where `end = (start + sym).min(len) = len = start`, so
-#    `end - start == 0` and the copy is `shard[..0].copy_from_slice(&[])` --
-#    a zero-length copy, a documented no-op. Identical output either way.
-#
-# 7. `replace < with > in FecReassembler::push` (yip-transport/src/fec.rs
-#    ~line 249) -- `if state.shards.len() < state.k { return None; }`. This
-#    branch (len > k) is unreachable in every reachable execution: `push`
-#    accepts at most one new distinct symbol_index per call, decode is
-#    attempted as soon as `shards.len()` first reaches `state.k`, and RS-v1's
-#    Cauchy/P+Q generator rows are MDS (proven in `rs.rs`'s
-#    `exhaustive_k_of_k_plus_r_decodes_both_schemes` and
-#    `pq_recovers_every_two_erasures`): ANY `k` distinct row indices (source
-#    unit vectors and/or repair rows, keyed by the HashMap so duplicates never
-#    accumulate) form an invertible submatrix. So decode always succeeds the
-#    instant `shards.len()` reaches `k`, `state.done` is set, and the
-#    done-check at the top of `push` blocks any further growth -- `len` can
-#    never exceed `k`, so `> k` and `< k` (both false) are indistinguishable.
 # 8. `replace > with >= in LossDetector::on_seen` (yip-transport/src/lossdetect.rs
 #    ~line 160) -- `if counter > self.high_counter { let gap_start =
 #    self.high_counter + 1; for c in gap_start..counter { ... } high_counter =
@@ -137,13 +117,18 @@
 #     causes `EncapsulationKey::new` to reject the invalid key and return the identical
 #     `CryptoError::Handshake`, making all mutations within the manual ByteDecode_12 loop
 #     equivalent mutants.
-# 15. `replace < with (<=|==) in FecReassembler::push` (yip-transport/src/fec.rs ~line 584)
-#     `if shard_data.len() < state.shard_len { shard_data.resize(state.shard_len, 0); }`.
-#     Incoming shard wire lengths are strictly bounded by `== state.shard_len` via the
-#     preceding `expected_wire_len` guard. When `shard_data.len() == state.shard_len`,
-#     resizing to `state.shard_len` is an exact no-op on a `Vec` whose length already equals
-#     the target length. Therefore `<`, `<=`, and `==` all produce byte-for-byte identical
-#     shard states.
+# 15. `replace < with (<=|==|>) in FecReassembler::push_inner`, only the repair-shard
+#     length checks (yip-transport/src/fec.rs lines 1282 and 1287):
+#     `if shard_buf.len() < state.shard_len { shard_buf.resize(..) }` and
+#     `if copy_len < state.shard_len { shard_buf[copy_len..].fill(0) }`.
+#     Every buffer in `repair_pool` is resized to the object's `shard_len` by
+#     `acquire_buffers` (recycled ones are cleared, then resized there), so the first
+#     check is never true and a resize to the same length is a no-op. A repair symbol
+#     (index >= K) passed the `expected_wire_len` guard, which for it is
+#     `object_size.min(sym) == shard_len`, so `copy_len == shard_len` and the fill is of
+#     an empty range or not done. Each mutant leaves the shard bytes the same.
+#     The other `<` checks in `push_inner` (line 1293, `total_count < state.k`, among
+#     them) are mutated and caught.
 # 16. `replace < with > in reconstruct_missing_sources` (yip-transport/src/rs.rs ~line 298)
 #     `if rows.len() < k { return None; }`.
 #     `rows.len()` is capped at `k` by line 289 (`if rows.len() == k { break; }`), so
@@ -181,8 +166,12 @@
 #     When `last_source_len == sym`, reading directly from `&ciphertext[(k - 1) * sym..]`
 #     vs reading from `&arena.last_source_pad[..sym]` (into which `&ciphertext[(k - 1) * sym..]`
 #     was copied) produces mathematically identical byte slices.
-# 25. `replace .* in FecReassembler::push`
-#     Pruning and pool-return conditions on internal non-empty state payloads.
+# 25. `replace || with && in FecReassembler::push_inner` (yip-transport/src/fec.rs line 1179)
+#     `if k == 0 || k >= 255 { return None; }`. Every way `k` is reached is already in
+#     1..=254: `geometry_from_symbol` returns `Known` only for `k < 255`, `resolve_pending`
+#     returns `None` for `k >= 255`, an object in flight keeps the `k` one of those gave,
+#     and `k = object_size.div_ceil(sym)` with `object_size > 0` is at least 1. The guard
+#     is a second line of defence that no input reaches.
 # 26. `replace < with <= in ObjectTable::insert` (crates/yip-transport/src/fec.rs ~line 630)
 #     `if entry.generation < min_gen { min_gen = entry.generation; oldest_candidate = Some((b_idx, way)); }`.
 #     Because `self.next_generation` is strictly monotonic and incremented on every insertion,
@@ -212,15 +201,6 @@
 #     Both result in `slot` holding the identical `Some(curr)` value, producing zero observable
 #     change under all executions.
 #
-# 31. `replace (&& with || | == with !=) in PeerManager::deobf_ingress` (bin/yipd/src/peer_manager/obf.rs ~line 48)
-#     `let peer_idx = self.peers.iter().position(|p| p.endpoint == Some(src) && matches!(p.state, PeerState::Established(_)));`
-#     Step (a) is an O(1) single-peer trial matching `src` to `endpoint`. If step (a) yields None or fails
-#     deobfuscation, execution immediately falls through to step (a') roaming fallback: `for idx in 0..self.peers.len()`,
-#     which executes the byte-for-byte identical deobfuscation and candidate-key trial logic on all established peers.
-#     Any mutation to step (a)'s predicate (mutating `&&` to `||` or `==` to `!=`) causes step (a) to either select a
-#     non-matching peer (which fails deobfuscation and falls through to step (a')) or yield None (which immediately
-#     falls through to step (a')). In both cases, step (a') iterates through all peers and produces identical return
-#     values, packet deliveries, and DAITA state transitions. Step (a) is purely a performance fast-path.
 # 32. Vectorized I/O header heap allocator optimization:
 #     `MmsgBatchArena::new_boxed()` allocates on the heap via `alloc_zeroed` to prevent placing 13.5 KB on the stack.
 #     Replacing with `Box::new(Default::default())` creates the struct on stack before boxing, producing an identical
@@ -236,10 +216,10 @@
 #     In `ipv6_tcp_checksum`, `sum += tcp_len_u32 >> 16`. For all standard IPv6 packets, `tcp_len <= 65535`,
 #     so `tcp_len_u32 >> 16 == 0`. `sum + 0 == sum - 0`.
 # 36. parse_ipv6_tcp length boundary fast-fail equivalence:
-#     In `if pkt.len() < 40 || (pkt[0] >> 4) != 6`, mutating `<` to `<=` or `==` rejects a 40-byte packet at line 193.
-#     In the unmutated code, a 40-byte packet passes line 193 but line 201 (`total_len < 60 || pkt.len() < total_len`)
+#     In `if pkt.len() < 40 || (pkt[0] >> 4) != 6`, mutating `<` to `<=` or `==` rejects a 40-byte packet at line 197.
+#     In the unmutated code, a 40-byte packet passes line 197 but line 205 (`total_len < 60 || pkt.len() < total_len`)
 #     unconditionally rejects it because any IPv6 TCP packet requires 40 bytes IPv6 header + at least 20 bytes TCP header
-#     = 60 bytes minimum. For all packet lengths != 40, `len == 40` evaluates false and line 201 evaluates identically.
+#     = 60 bytes minimum. For all packet lengths != 40, `len == 40` evaluates false and line 205 evaluates identically.
 # 37. Coalescer::start_singleton explicit default field assignment:
 #     In `start_singleton`, `VnetHdr { gso_type: GSO_NONE, ..VnetHdr::default() }` explicitly specifies `GSO_NONE`
 #     for documentation and readability. Since `GSO_NONE == 0` and `VirtioNetHdr::default().gso_type == 0`,
@@ -282,7 +262,7 @@ exclude_re = [
     "crates/yip-transport/src/pmtu\\.rs:.*replace < with (<=|==) in clamp_tcp_mss",
     "crates/yip-transport/src/pmtu\\.rs:.*replace >= with == in clamp_tcp_mss",
     "replace \\| with \\^ in Coalescer::push",
-    "crates/yip-io/src/tun_offload\\.rs:193:.*in parse_ipv6_tcp",
+    "crates/yip-io/src/tun_offload\\.rs:197:.*in parse_ipv6_tcp",
     "crates/yip-io/src/tun_offload\\.rs:.*delete field gso_type from struct VnetHdr expression in Coalescer::start_singleton",
     "replace MmsgBatchArena::new_boxed -> Box<Self> with Box::new\\(Default::default\\(\\)\\)",
     "replace < with <= in send_run_plain",
@@ -294,10 +274,6 @@ exclude_re = [
     "replace < with <= in keystream",
     "replace \\| with \\^ in parse_ip",
     "replace > with >= in FecEncoder::build",
-    "replace < with <= in split_source",
-    "replace < with > in FecReassembler::push",
-    "replace < with <= in FecReassembler::push",
-    "replace < with == in FecReassembler::push",
     "replace < with > in reconstruct_missing_sources",
     "replace << with >> in reconstruct_missing_sources",
     "replace > with >= in LossDetector::on_seen",
@@ -317,17 +293,16 @@ exclude_re = [
     "crates/yip-transport/src/fec\\.rs.*in FecScratchArena::ensure_capacity",
     "crates/yip-transport/src/fec\\.rs.*in FecReassembler::acquire_buffers",
     "crates/yip-transport/src/fec\\.rs.*in FecReassembler::recycle_state",
+    "crates/yip-transport/src/fec\\.rs:1179:.*replace \\|\\| with && in FecReassembler::push_inner",
+    "crates/yip-transport/src/fec\\.rs:(1282|1287):.*replace < with (<=|==|>) in FecReassembler::push_inner",
     "replace FecReassembler::recycle_state with ()",
     "replace FecReassembler::acquire_buffers -> ReassemblyBuffers with Default::default()",
     "replace < with <= in FecEncoder::build_with_arena",
-    "crates/yip-transport/src/fec\\.rs:90.*in FecReassembler::push",
-    "crates/yip-transport/src/fec\\.rs:94.*in FecReassembler::push",
     "replace < with <= in ObjectTable::insert",
     "replace <impl rand_core::RngCore for XorShift64>::next_u64 -> u64 with (0|1)",
     "replace < with <= in DaitaEngine::dispatch_events",
     "replace \\|\\| with && in DaitaEngine::with_limits",
     "replace > with >= in DaitaEngine::dispatch_events",
-    "bin/yipd/src/peer_manager/obf\\.rs:48:.*in PeerManager::deobf_ingress",
     "crates/yip-wire/src/fragment\\.rs:.*replace < with <= in HandshakeReassembler::add_fragment",
     # A plain counter never has bit 63 set, so `| PHASE_BIT` and `^ PHASE_BIT`
     # give the same wire counter.
@@ -370,9 +345,9 @@ exclude_re = [
     "bin/yipd/src/peer_manager/mod\\.rs:.*replace (== with !=|\\|\\| with &&) in PeerManager::is_shard0_control_datagram",
     "bin/yipd/src/peer_manager/mod\\.rs:.*replace match guard p\\.pubkey == peer_pk with false in <impl Dispatch for PeerManager>::on_udp_batch_item",
     "crates/yip-io/src/pipeline/run\\.rs:.*replace == with != in TunOut::try_put",
-    # 51. Best-effort `Command::new("ip")` kernel address/route helpers in tunnel.rs:
-    #     unobservable in unprivileged unit tests (covered by privileged netns tests).
-    "bin/yipd/src/tunnel\\.rs:.*(in |replace )(assign_mesh_address_from_config|assign_mesh_address|assign_mesh_ipv4|install_peer_routes|install_peer_routes_if_shard0)",
+    # 51. The best-effort `Command::new("ip")` address helper in tunnel.rs:
+    #     unobservable in unprivileged unit tests (covered by the netns tests).
+    "bin/yipd/src/tunnel\\.rs:.*(in |replace )assign_mesh_addresses",
     # 52. yip-ctrl client (#370):
     #     - `<impl Write for CtrlConn>::flush -> Ok(())`: equivalent. A plain
     #       TcpStream's flush is a no-op, and rustls' StreamOwned::write already
@@ -514,6 +489,24 @@ exclude_re = [
     #     alias differs from the configured one it has none, and the lookup
     #     of the new alias can only find another peer. `false` is caught.
     "bin/yipd/src/peer_manager/mod\\.rs:.*replace match guard other != idx with true in PeerManager::apply_reload",
+    # 66. Top-level daemon TUN event loop (`tunnel::run`) and CLI binary entrypoint (`main::run`):
+    #     require a live TUN device / OS process lifecycle (covered by netns & integration tests).
+    "bin/yipd/src/tunnel\\.rs:.*replace run -> io::Result<\\(\\)> with Ok\\(\\(\\)\\)",
+    "bin/yipd/src/main\\.rs:.*replace run -> std::io::Result<\\(\\)> with Ok\\(\\(\\)\\)",
+    # 67. Runtime XDP mode switch (#564): calls only a real kernel answers,
+    #     covered by bin/yipd/tests/run-netns-xdp-switch.sh (CI: the
+    #     Integration workflow's netns-money-scripts job):
+    #     - bpf_prog_id (BPF_OBJ_GET_INFO_BY_FD) and XdpRedirectFilter::prog_id:
+    #       check_mode compares the status prog id with `ip -j link` and
+    #       bpftool after every switch and requires a new id per switch.
+    #       Their id-0 filter is known_prog_id, unit-tested.
+    #     - XdpCoordinator::handle_term installs the SIGTERM/SIGINT handler.
+    #       Equivalent on every path yipd takes: tunnel::run installs it
+    #       before run_sharded, and yip_io::signal::install changes nothing
+    #       the second time (its signal test checks that). Only a caller
+    #       that enters run_sharded directly would miss it.
+    "crates/yip-io/src/bpf\\.rs:.*replace (bpf_prog_id -> io::Result<u32>|XdpRedirectFilter::prog_id -> Option<u32>) with ",
+    "bin/yipd/src/sharding\\.rs:.*replace XdpCoordinator::handle_term with \\(\\)",
 ]
 
 skip_calls = ["reserve"]

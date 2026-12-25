@@ -766,3 +766,49 @@ fn yipctl_refuses_a_socket_another_user_serves() {
         r => panic!("--server-user 65534 talks to nobody's socket: {r:?}"),
     }
 }
+
+/// `xdp set` on a daemon whose shards can reattach the XDP program (#564)
+/// goes to the switch, which answers once it is done; an unknown mode is
+/// refused without reaching it. Without a switch the change is refused.
+#[test]
+fn xdp_set_is_answered_by_the_switch() {
+    let (mut pm, path) = daemon("xdp-switch");
+    let mut c = Client::connect(&path);
+    let r = c.ask(&mut pm, &json!({"cmd": "set_xdp_mode", "mode": "native"}));
+    assert_eq!(r["ok"], false, "{r}");
+    assert!(
+        r["error"]
+            .as_str()
+            .is_some_and(|e| e.contains("driver=xdp is not in use")),
+        "{r}"
+    );
+
+    let (tx, rx) = std::sync::mpsc::channel::<yipd::xdp_switch::SwitchRequest>();
+    pm.set_xdp_switch(Some(tx));
+    let switch = std::thread::spawn(move || {
+        let req = rx.recv().expect("the request reaches the switch");
+        let mode = req.mode;
+        req.reply
+            .send(yipd::control::ControlResponse::Ack {
+                ok: true,
+                message: format!("reattached in {mode} mode"),
+            })
+            .expect("the connection waits");
+        // Nothing else arrives: the bad mode below is refused first.
+        rx.recv_timeout(std::time::Duration::from_millis(500))
+            .err()
+            .map(|_| mode)
+    });
+    let r = c.ask(&mut pm, &json!({"cmd": "set_xdp_mode", "mode": "drv"}));
+    assert_eq!(r["ok"], true, "{r}");
+    assert_eq!(r["message"], "reattached in native mode");
+    let r = c.ask(&mut pm, &json!({"cmd": "set_xdp_mode", "mode": "bogus"}));
+    assert_eq!(r["ok"], false, "{r}");
+    assert!(
+        r["error"]
+            .as_str()
+            .is_some_and(|e| e.contains("invalid xdp mode")),
+        "{r}"
+    );
+    assert_eq!(switch.join().unwrap(), Some(yipd::control::XdpMode::Native));
+}

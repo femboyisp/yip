@@ -26,6 +26,78 @@ pub struct RelayStatus {
     pub last_answer_ms_ago: Option<u64>,
 }
 
+/// What this node found out about the NAT in front of its UDP socket (#568),
+/// by probing its rendezvous server: `yipctl nat`, and `nat` in
+/// [`ControlResponse::Status`]. Additive like the rest of the protocol: a
+/// client must accept values it does not know in the string fields.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct NatStatus {
+    /// `not_started`, `probing` (first run), `done`, `no_answer` (the server
+    /// did not answer the base probe; retried with back-off) or
+    /// `unavailable` (no UDP rendezvous server).
+    pub state: String,
+    /// `none` (no NAT: the public address is the socket's own),
+    /// `full_cone`, `address_restricted`, `port_restricted`, `cone`
+    /// (endpoint-independent mapping, filtering not told apart),
+    /// `symmetric` or `unknown`.
+    pub nat_type: String,
+    /// RFC 4787 mapping: `endpoint_independent`, `address_dependent`,
+    /// `address_and_port_dependent`, `endpoint_dependent` (one of the two,
+    /// not told apart) or `unknown`.
+    pub mapping: String,
+    /// RFC 4787 filtering: `endpoint_independent`, `address_dependent`,
+    /// `address_and_port_dependent`, `not_port_dependent` (one of the first
+    /// two, not told apart) or `unknown`.
+    pub filtering: String,
+    /// The rendezvous server probed.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub server: Option<std::net::SocketAddr>,
+    /// This node's public address as the server's main address saw it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub mapped: Option<std::net::SocketAddr>,
+    /// Symmetric NAT: the port step between the last two new mappings.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub port_delta: Option<i32>,
+    /// Symmetric NAT: three new mappings took one step, so peers may predict
+    /// the next ports.
+    pub predictable: bool,
+    /// An open filter (`full_cone`, `address_restricted`, or `cone` with
+    /// not-port-dependent filtering) not yet confirmed: flows toward the
+    /// server's other addresses may still have been open. The node acts on
+    /// it as unknown until a later run confirms it.
+    pub provisional: bool,
+    /// `nat_port_prediction`: this node opens its NAT toward a peer's
+    /// predicted ports.
+    pub prediction_enabled: bool,
+    /// Why parts of the result are unknown, for people.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    /// Every probe of the last run: the evidence.
+    pub probes: Vec<NatProbeResult>,
+    /// How long ago the result was found.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub age_ms: Option<u64>,
+}
+
+/// One NAT probe and its answer (#568).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NatProbeResult {
+    /// `base`, `change_ip`, `change_port`, `control`, `map_other_port`,
+    /// `map_other_ip` or `map_other_both`.
+    pub test: String,
+    /// Where the probe went.
+    pub to: std::net::SocketAddr,
+    /// Where its answer had to come from.
+    pub reply_from: std::net::SocketAddr,
+    /// Times it was sent.
+    pub sent: u32,
+    pub answered: bool,
+    /// The public address the answer reported.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mapped: Option<std::net::SocketAddr>,
+}
+
 /// The newest control protocol version this build speaks.
 ///
 /// Version 0 is the unversioned protocol: a connection that never sends
@@ -123,6 +195,7 @@ pub const COMMAND_NAMES: &[&str] = &[
     "create_ticket",
     "reload",
     "get_config",
+    "get_nat_status",
     "rename",
     "dns_status",
     "dns_lookup",
@@ -267,6 +340,9 @@ pub enum ControlCmd {
     },
     #[serde(rename = "get_config")]
     GetConfig,
+    /// The NAT classification (#568): [`ControlResponse::NatStatus`].
+    #[serde(rename = "get_nat_status")]
+    GetNatStatus,
     /// Rename this node's local device name (admin tier, #383).
     #[serde(rename = "rename")]
     Rename { name: String },
@@ -324,6 +400,7 @@ impl ControlCmd {
             | Self::GetSplitTunnelStatus
             | Self::GetMetrics { .. }
             | Self::GetXdpStatus
+            | Self::GetNatStatus
             | Self::GetConfig
             | Self::DnsStatus
             | Self::DnsLookup { .. }
@@ -501,6 +578,9 @@ pub enum ControlResponse {
         /// `control_require_signed_map`. Absent otherwise.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         netmap_key: Option<String>,
+        /// The NAT classification (#568), with a UDP rendezvous server.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        nat: Option<Box<NatStatus>>,
         /// Routes this node wants that are not in the kernel, and why: a full
         /// tunnel (#573), or a prefix the host already has a route for.
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -646,12 +726,22 @@ pub enum ControlResponse {
         attached_mode: String,
         zero_copy_supported: bool,
         prog_id: Option<u32>,
+        /// Why no XDP program is attached (`attached_mode` `none`): AF_XDP
+        /// setup failed at startup, or a runtime mode change left nothing
+        /// attached, or one is in progress (#564). `None` while attached,
+        /// and from older daemons.
+        #[serde(default)]
+        inactive_reason: Option<String>,
         queues_count: usize,
         hardware_offload_queues: Vec<u32>,
         umem_slabs: usize,
         umem_chunk_size: usize,
         umem_total_chunks: usize,
-        umem_free_chunks: usize,
+        /// Free UMEM chunks, or `None` (JSON `null`) when the daemon does
+        /// not measure them (#560), or not yet (#564: until every shard's
+        /// sockets have reported, within a second of opening).
+        #[serde(default)]
+        umem_free_chunks: Option<usize>,
         fill_ring_drops: u64,
         rx_ring_drops: u64,
         tx_ring_drops: u64,
@@ -683,6 +773,11 @@ pub enum ControlResponse {
     Config {
         ok: bool,
         config: DaemonConfig,
+    },
+    /// [`ControlCmd::GetNatStatus`].
+    NatStatus {
+        ok: bool,
+        nat: NatStatus,
     },
     Reload {
         ok: bool,
@@ -1451,6 +1546,72 @@ mod tests {
         assert_eq!(r(1, 3).negotiate(r(3, 2)), None, "an empty client range");
     }
 
+    fn sample_nat() -> NatStatus {
+        NatStatus {
+            state: "done".into(),
+            nat_type: "symmetric".into(),
+            mapping: "address_and_port_dependent".into(),
+            filtering: "address_and_port_dependent".into(),
+            server: Some("198.51.100.1:51821".parse().unwrap()),
+            mapped: Some("203.0.113.5:20000".parse().unwrap()),
+            port_delta: Some(1),
+            predictable: true,
+            provisional: false,
+            prediction_enabled: true,
+            reason: None,
+            probes: vec![NatProbeResult {
+                test: "base".into(),
+                to: "198.51.100.1:51821".parse().unwrap(),
+                reply_from: "198.51.100.1:51821".parse().unwrap(),
+                sent: 1,
+                answered: true,
+                mapped: Some("203.0.113.5:20000".parse().unwrap()),
+            }],
+            age_ms: Some(1_200),
+        }
+    }
+
+    /// The JSON shape `yipctl nat --json` prints and yip-client reads
+    /// (#568): pinned so a rename is a deliberate, visible change.
+    #[test]
+    fn nat_status_json_shape() {
+        let v = serde_json::to_value(ControlResponse::NatStatus {
+            ok: true,
+            nat: sample_nat(),
+        })
+        .unwrap();
+        let want = serde_json::json!({
+            "ok": true,
+            "nat": {
+                "state": "done",
+                "nat_type": "symmetric",
+                "mapping": "address_and_port_dependent",
+                "filtering": "address_and_port_dependent",
+                "server": "198.51.100.1:51821",
+                "mapped": "203.0.113.5:20000",
+                "port_delta": 1,
+                "predictable": true,
+                "provisional": false,
+                "prediction_enabled": true,
+                "probes": [{
+                    "test": "base",
+                    "to": "198.51.100.1:51821",
+                    "reply_from": "198.51.100.1:51821",
+                    "sent": 1,
+                    "answered": true,
+                    "mapped": "203.0.113.5:20000"
+                }],
+                "age_ms": 1200
+            }
+        });
+        assert_eq!(v, want);
+        // An older daemon's status (no `nat`) still decodes, and a client
+        // given only a state gets defaults for the rest.
+        let n: NatStatus = serde_json::from_str(r#"{"state":"probing"}"#).unwrap();
+        assert_eq!(n.state, "probing");
+        assert!(n.probes.is_empty());
+    }
+
     /// Responses are untagged: each must decode back as itself, an error
     /// without a code (an older daemon) as `failed`, and an unknown code
     /// (a newer one) as `failed` too.
@@ -1479,6 +1640,10 @@ mod tests {
                     snapshot: crate::metrics::TelemetrySnapshot::default(),
                     peers: Some(Vec::new()),
                 },
+            },
+            ControlResponse::NatStatus {
+                ok: true,
+                nat: sample_nat(),
             },
         ] {
             let json = serde_json::to_string(&resp).unwrap();
@@ -1510,6 +1675,7 @@ mod tests {
         assert!(!ControlCmd::GetSplitTunnelStatus.is_privileged());
         assert!(!ControlCmd::GetMetrics { peer: None }.is_privileged());
         assert!(!ControlCmd::GetXdpStatus.is_privileged());
+        assert!(!ControlCmd::GetNatStatus.is_privileged());
         assert!(!ControlCmd::GetConfig.is_privileged());
         assert!(!ControlCmd::DnsStatus.is_privileged());
         assert!(!ControlCmd::DnsLookup {
@@ -1573,7 +1739,7 @@ mod tests {
             }
         }
         assert!(serde_json::from_str::<ControlCmd>(r#"{"cmd":"no_such"}"#).is_err());
-        assert_eq!(COMMAND_NAMES.len(), 32);
+        assert_eq!(COMMAND_NAMES.len(), 33);
         for cmd in [
             ControlCmd::Status,
             ControlCmd::ListPeers,
@@ -1586,6 +1752,7 @@ mod tests {
             ControlCmd::GetSplitTunnelStatus,
             ControlCmd::GetXdpStatus,
             ControlCmd::GetConfig,
+            ControlCmd::GetNatStatus,
             ControlCmd::DnsStatus,
             ControlCmd::MdnsStatus,
             ControlCmd::Unsubscribe,
@@ -1607,6 +1774,7 @@ mod tests {
             r#"{"cmd":"hello","min_version":1,"max_version":1}"#,
             r#"{"cmd":"status"}"#,
             r#"{"cmd":"get_config"}"#,
+            r#"{"cmd":"get_nat_status"}"#,
             r#"{"cmd":"dns_status"}"#,
             r#"{"cmd":"dns_lookup","name":"laptop"}"#,
             r#"{"cmd":"mdns_status"}"#,
