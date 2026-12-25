@@ -371,6 +371,7 @@ The WAN runs so far measured yip, WireGuard (kernel) and OpenVPN against a no-tu
 > - **Hosts:** two AWS EC2 `t3.small` instances, `us-east-1` and `us-west-2`, ~55 ms base RTT. Runs span 2026-10-18 to 2026-11-25 and several commits.
 > - **Overlay MTU:** 1380 bytes for every tunnel; underlay MTU 1500.
 > - **Loss injection:** `tc netem` loss on host A's outer egress, filtered to the tunnel's UDP port.
+> - **From the next run on:** the harness drops single packets on each receiver's ingress (an ifb, receive offloads off), in both directions, and checks the injected loss at every step; a step that fails the check is shown as void. Those runs are summarised apart from the runs above, which are not comparable with them. Method: [05. Benchmarks & Performance](docs/05-benchmarking-and-performance.md).
 > - **TCP:** the hosts' default congestion control, one `iperf3` stream.
 > - **Variance:** large. yip's single-stream goodput with no loss ranged from 92.3 to 312.9 Mbit/s across the runs.
 

@@ -123,6 +123,7 @@ jobs:
         run: cargo fmt --all -- --check
       - name: Verify benchmark graphs and wire-format diagram are up-to-date
         run: |
+          python3 crates/yip-bench/tests/test_graphs.py
           python3 crates/yip-bench/generate-graphs.py --check
           python3 crates/yip-bench/generate-wire-format.py --check
       - name: Benchmark charts and WAN tables come from measured data only
@@ -233,6 +234,28 @@ jobs:
         run: sudo sysctl -w net.core.netdev_max_backlog=10000
       - name: test-netem-lib.sh as root, real netem required
         run: sudo env NETEM_REAL=1 bash crates/yip-bench/tests/test-netem-lib.sh
+
+  wan-harness:
+    needs: changes
+    if: needs.changes.outputs.code == 'true'
+    name: WAN harness (mocked AWS teardown, loss injection on real netem/ifb, root)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install iproute2, ethtool, iperf3, python3
+        run: |
+          sudo rm -f /etc/apt/sources.list.d/microsoft-prod.* && sudo apt-get update
+          sudo apt-get install -y --no-install-recommends iproute2 ethtool iperf3 python3 kmod
+          # ifb ships in linux-modules-extra on some runner kernels; the job fails if a module won't load.
+          sudo apt-get install -y --no-install-recommends "linux-modules-extra-$(uname -r)" || true
+          sudo modprobe -a sch_netem ifb veth
+      - name: test-aws-harness-args.sh (aws-up/aws-down against a mocked AWS CLI)
+        run: bash crates/yip-bench/wan/tests/test-aws-harness-args.sh
+      - name: test-wan-harness.sh (address scrubbing, git-ignored logs, OpenVPN DCO, results tables)
+        run: bash crates/yip-bench/wan/tests/test-wan-harness.sh
+      - name: test-wan-loss.sh as root, real netem and ifb required
+        run: sudo env WAN_LOSS_REAL=1 bash crates/yip-bench/wan/tests/test-wan-loss.sh
 
   shear:
     needs: changes
