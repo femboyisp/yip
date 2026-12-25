@@ -114,6 +114,16 @@ const CQ_SPIN_BUDGET: u32 = 2_000_000;
 /// `EXT_ARG` feature (kernel 5.11+); on older kernels the wait is unbounded.
 const TICK_TIMEOUT_NS: u32 = 10_000_000;
 
+/// The timed wait: [`TICK_TIMEOUT_NS`], or less if the `Dispatch` has
+/// something due sooner (a FEC copy, #522), as `run_poll` clamps its
+/// `epoll_wait`.
+fn wait_ns(due_ms: Option<u64>) -> u32 {
+    due_ms.map_or(TICK_TIMEOUT_NS, |ms| {
+        u32::try_from(ms.saturating_mul(1_000_000))
+            .map_or(TICK_TIMEOUT_NS, |ns| ns.min(TICK_TIMEOUT_NS))
+    })
+}
+
 #[derive(Clone, Copy)]
 struct GsoMeta {
     /// Sent again after a refusal that may not have been about GSO.
@@ -1018,12 +1028,12 @@ impl UringDriver {
     /// Returns `true` if the wait timed out with no completion (caller should
     /// stop draining and let `tick` fire), `false` if a completion likely
     /// arrived. Falls back to an unbounded wait on kernels without `EXT_ARG`.
-    fn wait_for_completions(&self) -> io::Result<bool> {
+    fn wait_for_completions(&self, timeout_ns: u32) -> io::Result<bool> {
         if !self.ext_arg {
             self.submit_and_wait_1()?;
             return Ok(false);
         }
-        let ts = types::Timespec::new().nsec(TICK_TIMEOUT_NS);
+        let ts = types::Timespec::new().nsec(timeout_ns);
         let args = types::SubmitArgs::new().timespec(&ts);
         loop {
             match self.ring.submitter().submit_with_args(1, &args) {
@@ -1146,6 +1156,7 @@ impl UringDriver {
         } else {
             0
         };
+        let wait_ns = wait_ns(d.next_timeout_ms(self.now_ms()));
         let mut spins = 0_u32;
         loop {
             for cqe in &mut self.ring.completion() {
@@ -1162,7 +1173,7 @@ impl UringDriver {
                 // block until a completion arrives or the tick timeout elapses.
                 // On timeout, go cold (stop spinning next time) and fall through
                 // so `tick` fires on cadence even with no traffic.
-                if self.wait_for_completions()? {
+                if self.wait_for_completions(wait_ns)? {
                     self.active = false;
                     break;
                 }
@@ -1559,6 +1570,19 @@ mod tests {
     use std::time::Duration;
 
     static URING_SERIAL: Mutex<()> = Mutex::new(());
+
+    /// #547 review: the timed wait is the tick, or less when something is
+    /// due sooner (a FEC copy), never more.
+    #[test]
+    fn wait_ns_is_the_tick_or_the_next_deadline() {
+        assert_eq!(wait_ns(None), TICK_TIMEOUT_NS);
+        assert_eq!(wait_ns(Some(0)), 0);
+        assert_eq!(wait_ns(Some(2)), 2_000_000);
+        assert_eq!(wait_ns(Some(9)), 9_000_000);
+        assert_eq!(wait_ns(Some(10)), TICK_TIMEOUT_NS);
+        assert_eq!(wait_ns(Some(11)), TICK_TIMEOUT_NS);
+        assert_eq!(wait_ns(Some(u64::MAX)), TICK_TIMEOUT_NS);
+    }
 
     struct EchoDispatch;
 

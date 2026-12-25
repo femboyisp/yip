@@ -9097,6 +9097,65 @@ fn owed_copies_leave_at_the_end_of_a_burst_or_on_the_tick() {
     assert_eq!(out.len(), 2);
 }
 
+/// #547 review: in a pipeline batch the worker frames the batch's packets
+/// after planning, so copies the planning made due must go out behind those
+/// packets, not ahead of them: for batches of 20 and 64 packets, the batch's
+/// originals leave first, in order, and every copy leaves at least the copy
+/// line's depth behind its original.
+#[test]
+fn pipeline_copies_leave_behind_their_originals() {
+    use yip_io::pipeline::{Batch, Direction, StageWork};
+    let depth = usize::try_from(crate::copy_line::MIN_DEPTH).unwrap();
+    use yip_io::poll::Dispatch;
+
+    for n in [20usize, 64] {
+        let (mut pm, _tag, ep) = pm_with_established_peer([1u8; 32], [2u8; 32], u64::MAX);
+        let PeerSessionState::Established(ref mut epochs) = pm.peers[0].state else {
+            panic!("established");
+        };
+        // Every one-symbol object owes one copy.
+        epochs
+            .current_mut()
+            .transport_mut()
+            .set_fec_repair_ratio(1.0);
+        let pkt = dummy_tun_pkt();
+        let mut batch = Batch::new();
+        for _ in 0..n {
+            batch.push(&pkt, ep);
+        }
+        Dispatch::prepare_outbound_batch(&mut pm, &mut batch, 200);
+        let planned: Vec<u16> = batch
+            .work_state
+            .as_ref()
+            .unwrap()
+            .downcast_ref::<crate::pipeline_work::PipelineBatchWork>()
+            .unwrap()
+            .outbound
+            .iter()
+            .map(|item| item.object_id)
+            .collect();
+        assert_eq!(planned.len(), n);
+        crate::pipeline_work::PipelineStageWork.process(Direction::Outbound, &mut batch);
+        let fates: Vec<u16> = batch.egress.iter().map(|d| d.fate).collect();
+        assert!(fates.len() > n, "{n}: copies came due within the batch");
+        assert_eq!(
+            fates[..n],
+            planned[..],
+            "{n}: the originals leave first, in order"
+        );
+        for (at, fate) in fates.iter().enumerate().skip(n) {
+            let original = planned
+                .iter()
+                .position(|f| f == fate)
+                .expect("a copy of this batch");
+            assert!(
+                at >= original + depth,
+                "{n}: copy of packet {original} left at {at}, less than {depth} behind"
+            );
+        }
+    }
+}
+
 #[test]
 fn worker_shard_traffic_reaches_the_shared_per_peer_stats() {
     // #514: a worker shard carries part of a peer's traffic. Its tick must
@@ -9139,8 +9198,8 @@ fn worker_shard_traffic_reaches_the_shared_per_peer_stats() {
     assert_eq!((stats[0].tx_bytes, stats[0].rx_bytes), (9_500, 1_000));
 }
 
-/// #522 review: the QUIC and TLS loops wake for a copy that falls due before
-/// their tick.
+/// #522 review: the QUIC, TLS and relay-TLS loops wake for a copy that falls
+/// due before their tick.
 #[test]
 fn quic_and_tls_loops_wake_for_owed_copies() {
     use crate::tls::TlsDispatch;
@@ -9152,6 +9211,7 @@ fn quic_and_tls_loops_wake_for_owed_copies() {
         "nothing owed"
     );
     assert_eq!(TlsDispatch::next_wait_ms(&pm, 0), None);
+    assert_eq!(crate::relay_client::relay_tls_wait_ms(&pm, 0), 10);
     let PeerSessionState::Established(ref mut epochs) = pm.peers[0].state else {
         panic!("established");
     };
@@ -9171,6 +9231,16 @@ fn quic_and_tls_loops_wake_for_owed_copies() {
     assert_eq!(
         TlsDispatch::next_wait_ms(&pm, 1),
         Some(crate::copy_line::COPY_GAP_MS)
+    );
+    // The relay-TLS loop too (#547 review).
+    assert_eq!(
+        crate::relay_client::relay_tls_wait_ms(&pm, 1),
+        i32::try_from(crate::copy_line::COPY_GAP_MS).unwrap()
+    );
+    assert_eq!(
+        crate::relay_client::relay_tls_wait_ms(&pm, 1_000),
+        0,
+        "overdue"
     );
 }
 

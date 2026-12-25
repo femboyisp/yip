@@ -68,6 +68,9 @@ pub struct PipelineBatchWork {
     /// or `u8::MAX` if that slot has no inbound work item.
     pub inbound_by_slot: [u8; BATCH_PACKETS],
     pub outbound: Vec<OutboundWorkItem>,
+    /// Copies that came due while `outbound` was planned (#522): the worker
+    /// sends them behind the batch's own packets, which it frames only now.
+    pub copies: Vec<EgressDatagram>,
     pub seal_scratch: Vec<u8>,
     pub wire_payload_scratch: Vec<u8>,
 }
@@ -78,6 +81,7 @@ impl PipelineBatchWork {
             inbound: Vec::with_capacity(BATCH_PACKETS),
             inbound_by_slot: [u8::MAX; BATCH_PACKETS],
             outbound: Vec::with_capacity(BATCH_PACKETS),
+            copies: Vec::new(),
             seal_scratch: Vec::with_capacity(2048),
             wire_payload_scratch: Vec::with_capacity(2048),
         }
@@ -190,6 +194,7 @@ fn process_outbound(batch: &mut Batch, work: &mut PipelineBatchWork) {
     let start = batch.egress.len();
     process_outbound_framed(batch, work);
     wire_glue::defer_repeats(&mut batch.egress, start);
+    batch.egress.append(&mut work.copies);
 }
 
 fn process_outbound_framed(batch: &mut Batch, work: &mut PipelineBatchWork) {

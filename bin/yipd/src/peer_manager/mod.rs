@@ -6293,6 +6293,7 @@ impl Dispatch for PeerManager {
         if let Some(work) = state.downcast_mut::<PipelineBatchWork>() {
             work.inbound.clear();
             work.outbound.clear();
+            work.copies.clear();
             for i in 0..count {
                 let inner = &batch.bufs[i][..batch.lens[i]];
                 if self.mode == TunnelMode::L3Tun
@@ -6352,8 +6353,13 @@ impl Dispatch for PeerManager {
                 self.on_tun_into(&batch.bufs[i][..batch.lens[i]], now_ms, &mut batch.egress);
             }
         }
+        // Copies due now go behind this batch's packets, which the worker
+        // frames after this returns; with no packets planned, they go now.
+        match state.downcast_mut::<PipelineBatchWork>() {
+            Some(work) if !work.outbound.is_empty() => self.finish_tun(now_ms, &mut work.copies),
+            _ => self.finish_tun(now_ms, &mut batch.egress),
+        }
         batch.work_state = Some(state);
-        self.finish_tun(now_ms, &mut batch.egress);
     }
 }
 
