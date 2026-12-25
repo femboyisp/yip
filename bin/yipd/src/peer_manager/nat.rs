@@ -856,10 +856,6 @@ impl PeerManager {
         })
     }
 
-    /// Pick the traversal toward peer `idx` from what it published (#568):
-    /// both ends symmetric, the relay now; the peer symmetric and
-    /// predictable and ours a cone that filters by port, open our NAT toward
-    /// its next ports.
     /// Whether no direct path to peer `idx` can work: both behind
     /// symmetric NATs and the peer reachable no other way (see
     /// `nat_unreachable`). Needs the peer's observations.
@@ -906,6 +902,10 @@ impl PeerManager {
         !reachable
     }
 
+    /// Pick the traversal toward peer `idx` from what it published (#568):
+    /// both ends symmetric, the relay now; the peer symmetric and
+    /// predictable and ours a cone that filters by port, open our NAT toward
+    /// its next ports.
     fn nat_evaluate(&mut self, idx: usize, now_ms: u64) {
         let pk = self.peers[idx].pubkey;
         let Some(pn) = self.nat.peers.get(&pk).cloned() else {
@@ -2390,7 +2390,7 @@ mod tests {
     /// A node on a relayed session does not move to the direct path for a
     /// copy of the Init that built the session, sent to it directly.
     #[test]
-    fn a_replayed_init_does_not_move_a_relayed_session() {
+    fn a_repeated_init_does_not_move_a_relayed_session() {
         let ca = test_ca();
         let (mut pm_s, mut pm_l, small, _large) = mesh_pair(&ca, &ca);
         let (now, s_relayed_init) = s_on_the_relay(&mut pm_s);
@@ -2463,7 +2463,7 @@ mod tests {
     /// relayed session; a fresh one with a valid certificate is, as a new
     /// epoch next to the relayed one, which stays.
     #[test]
-    fn only_a_fresh_init_with_a_valid_certificate_is_answered_on_a_relayed_session() {
+    fn a_relayed_session_answers_a_new_init() {
         let ca = test_ca();
         let other_ca = ed25519_dalek::SigningKey::from_bytes(&[99; 32]);
         let (mut pm_s, mut pm_l, small, large) = mesh_pair(&ca, &ca);
@@ -3169,7 +3169,6 @@ mod tests {
         let mut resp_ids: Vec<Vec<u8>> = Vec::new();
         let mut first_resp: Vec<Vec<u8>> = Vec::new();
         let mut held: Vec<Vec<u8>> = Vec::new();
-        let mut s_inits_seen = 0usize;
         let mut whole_seq = 0u32;
         let mut settle_until = None;
         let mut rx_at_settle = (0, 0);
@@ -3238,7 +3237,6 @@ mod tests {
                 let is_init = relayed_hs(&q, &mut whole_seq)
                     .is_some_and(|(k, _)| k == PacketType::HandshakeInit as u8);
                 if is_init {
-                    s_inits_seen += 1;
                     let at = t + o.s_repeat_delay_ms;
                     if o.s_repeat_first {
                         firsts.push((at, q));
@@ -3268,7 +3266,6 @@ mod tests {
                 break;
             }
         }
-        let _ = s_inits_seen;
         eprintln!(
             "race: S->L after {s_to_l:?} ms, L->S after {l_to_s:?} ms (L's Init {} ms late)",
             o.l_init_delay_ms
