@@ -45,7 +45,7 @@ jobs:
         run: |
           code=true
           if [ "${{ github.event_name }}" = pull_request ] &&
-             files="$(git diff --name-only "origin/${{ github.base_ref }}...HEAD")" &&
+             files="$(git diff --name-only --no-renames "origin/${{ github.base_ref }}...HEAD")" &&
              [ -n "$files" ] &&
              ! grep -qvE '^(crates/yip-bench/RESULTS\.md|crates/yip-bench/wan/results/|assets/|docs/)|\.md$' <<<"$files"; then
             code=false
@@ -54,7 +54,7 @@ jobs:
 
   build-integration-bins:
     needs: changes
-    if: needs.changes.outputs.code == 'true'
+    if: ${{ !cancelled() && (needs.changes.result != 'success' || needs.changes.outputs.code != 'false') }}
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
@@ -140,9 +140,15 @@ jobs:
 
   bench-smoke:
     needs: changes
-    if: needs.changes.outputs.code == 'true'
+    if: ${{ !cancelled() && (needs.changes.result != 'success' || needs.changes.outputs.code != 'false') }}
     runs-on: ubuntu-24.04
     steps:
+      # A required check: it must not pass when the `changes` job did not.
+      - name: The changes job succeeded
+        if: needs.changes.result != 'success'
+        run: |
+          echo "::error::the changes job ended with '${{ needs.changes.result }}'; run the workflow again"
+          exit 1
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - uses: actions/cache@v4
@@ -167,13 +173,19 @@ jobs:
 
   netem-comparison:
     needs: [changes, build-integration-bins]
-    if: needs.changes.outputs.code == 'true'
+    if: ${{ !cancelled() && (needs.changes.result != 'success' || needs.changes.outputs.code != 'false') }}
     runs-on: ubuntu-24.04
     # About 35 minutes with four contenders. The full field of twelve with a
     # 10 MB scp copy adds roughly 30-40 more. 120 leaves headroom without letting a wedged
     # contender hold a runner for the 6-hour default.
     timeout-minutes: 120
     steps:
+      # A required check: it must not pass when the `changes` job did not.
+      - name: The changes job succeeded
+        if: needs.changes.result != 'success'
+        run: |
+          echo "::error::the changes job ended with '${{ needs.changes.result }}'; run the workflow again"
+          exit 1
       - uses: actions/checkout@v4
       # setup-contenders.sh --all builds wireguard-go, amneziawg-go and the
       # fallbacks for Tailscale/Headscale, NetBird and nebula with `go install`.
@@ -300,9 +312,15 @@ jobs:
 
   device-tests:
     needs: [changes, build-integration-bins]
-    if: needs.changes.outputs.code == 'true'
+    if: ${{ !cancelled() && (needs.changes.result != 'success' || needs.changes.outputs.code != 'false') }}
     runs-on: ubuntu-24.04
     steps:
+      # A required check: it must not pass when the `changes` job did not.
+      - name: The changes job succeeded
+        if: needs.changes.result != 'success'
+        run: |
+          echo "::error::the changes job ended with '${{ needs.changes.result }}'; run the workflow again"
+          exit 1
       - uses: actions/checkout@v4
       - name: Download shared integration binaries
         uses: actions/download-artifact@v4
@@ -327,7 +345,7 @@ jobs:
 
   netns-tunnel-poll:
     needs: [changes, build-integration-bins]
-    if: needs.changes.outputs.code == 'true'
+    if: ${{ !cancelled() && (needs.changes.result != 'success' || needs.changes.outputs.code != 'false') }}
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
@@ -384,7 +402,7 @@ jobs:
 
   netns-tunnel-uring:
     needs: [changes, build-integration-bins]
-    if: needs.changes.outputs.code == 'true'
+    if: ${{ !cancelled() && (needs.changes.result != 'success' || needs.changes.outputs.code != 'false') }}
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
@@ -418,7 +436,7 @@ jobs:
 
   netns-money-scripts:
     needs: [changes, build-integration-bins]
-    if: needs.changes.outputs.code == 'true'
+    if: ${{ !cancelled() && (needs.changes.result != 'success' || needs.changes.outputs.code != 'false') }}
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
@@ -908,9 +926,15 @@ jobs:
   # Required status check aggregator for main branch protection.
   netns-tunnel-test:
     needs: [changes, netns-tunnel-poll, netns-tunnel-uring, netns-money-scripts]
-    if: "!cancelled() && always() && needs.changes.outputs.code == 'true'"
+    if: ${{ !cancelled() && (needs.changes.result != 'success' || needs.changes.outputs.code != 'false') }}
     runs-on: ubuntu-24.04
     steps:
+      # A required check: it must not pass when the `changes` job did not.
+      - name: The changes job succeeded
+        if: needs.changes.result != 'success'
+        run: |
+          echo "::error::the changes job ended with '${{ needs.changes.result }}'; run the workflow again"
+          exit 1
       - name: Verify all netns tunnel shards passed
         run: |
           echo "netns-tunnel-poll:   ${{ needs.netns-tunnel-poll.result }}"
@@ -925,7 +949,7 @@ jobs:
 
   dpi-undetectability:
     needs: [changes, build-integration-bins]
-    if: needs.changes.outputs.code == 'true'
+    if: ${{ !cancelled() && (needs.changes.result != 'success' || needs.changes.outputs.code != 'false') }}
     # The anti-DPI undetectability merge gate (3a Task 7): fails the build if
     # a wire/obfuscation change reintroduces a DPI-recognizable fingerprint.
     # Uses nDPI/nDPId's `ndpiReader` as the adversary, per CLAUDE.md's stated
@@ -933,6 +957,12 @@ jobs:
     # wired into CI to verify undetectability").
     runs-on: ubuntu-24.04
     steps:
+      # A required check: it must not pass when the `changes` job did not.
+      - name: The changes job succeeded
+        if: needs.changes.result != 'success'
+        run: |
+          echo "::error::the changes job ended with '${{ needs.changes.result }}'; run the workflow again"
+          exit 1
       - uses: actions/checkout@v4
       - name: Download shared integration binaries
         uses: actions/download-artifact@v4

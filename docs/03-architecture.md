@@ -122,11 +122,12 @@ The `yip` codebase is organized into modular Rust crates with strict interface b
 | [`crates/yip-mesh`](../crates/yip-mesh) | Primary unified SDK facade crate exposing modular feature flags (`crypto`, `wire`, `transport`, `membership`, `device`, `io`, etc.). | `#![forbid(unsafe_code)]` |
 | [`crates/yip-crypto`](../crates/yip-crypto) | Native zero-alloc PQNoise-IKpsk2 state machine, ML-KEM-768/1024/512 post-quantum KDF, BLAKE3 ratchets, ChaCha20-Poly1305 AEAD, sliding replay window. | `#![forbid(unsafe_code)]` |
 | [`crates/yip-wire`](../crates/yip-wire) | Frame serialization, SipHash-1-3 coverage authentication, keyed header obfuscation. | `#![forbid(unsafe_code)]` |
-| [`crates/yip-transport`](../crates/yip-transport) | Flow classification, GF(256) Cauchy Reed-Solomon FEC, RLNC codec (library only; `yipd` does not use it), thin ARQ, PLPMTU discovery. | `#![deny(unsafe_code)]`, with `unsafe` allowed in `rs.rs` and `rs_simd.rs` (SIMD GF(256) kernels) |
+| [`crates/yip-transport`](../crates/yip-transport) | Flow classification, GF(256) Cauchy Reed-Solomon FEC, RLNC codec (library only; `yipd` does not use it), thin ARQ, PLPMTU discovery. | `#![deny(unsafe_code)]`; `unsafe` only in `rs_simd` (SIMD GF(256) kernels and their dispatch) |
 | [`crates/yip-membership`](../crates/yip-membership) | Cryptographic identity certificates, RootSets, epidemic anti-entropy gossip, and TAI64N replay freshness. | `#![forbid(unsafe_code)]` |
 | [`crates/yip-device`](../crates/yip-device) | Multi-queue Linux TUN/TAP device provisioning, ioctl allocation, MTU negotiation. | Encapsulated |
 | [`crates/yip-io`](../crates/yip-io) | Vectorized `recvmmsg`/`sendmmsg`, GSO batching, `io_uring` driver, opt-in AF_XDP driver, lock-free SPSC rings. | Contains `unsafe` (syscalls, rings); not externally audited |
 | [`crates/yip-rendezvous`](../crates/yip-rendezvous) | Rendezvous and relay control protocol: node-id derivation, wire `Message` codec, server state machine. No NAT-type classification or port prediction. | `#![forbid(unsafe_code)]` |
+| [`crates/yip-dns`](../crates/yip-dns) | Zero-I/O DNS wire codec and split-DNS query router. | `#![forbid(unsafe_code)]` |
 | [`crates/yip-obf`](../crates/yip-obf) | Steganographic framing, SipHash-CTR masking, DAITA length quantization, and stochastic cover bursts. | `#![forbid(unsafe_code)]` |
 | [`crates/yip-utls`](../crates/yip-utls) | TLS 1.3 Chrome ClientHello mimicry, ML-KEM-768 hybrid KEX, and REALITY active-probe camouflage. | `#![forbid(unsafe_code)]` |
 | [`bin/yipd`](../bin/yipd) | Core routing daemon, CLI management, configuration parsing, multi-core worker thread sharding. | Application |
@@ -134,7 +135,7 @@ The `yip` codebase is organized into modular Rust crates with strict interface b
 | [`bin/yip-ctrl`](../bin/yip-ctrl) | Self-hosted coordination service: single-writer SQLite WAL store, in-memory presence, dual-stack IPAM, and resumable per-node NDJSON delta sync. | `#![forbid(unsafe_code)]` |
 | [`bin/yip-rendezvous`](../bin/yip-rendezvous) | Blind relay rendezvous daemon, authenticated relay Trojan front, and REALITY TCP splicing proxy. | Application |
 
-> **Kani proofs are not run in CI.** [`crates/yip-transport/src/rs_simd_kani.rs`](../crates/yip-transport/src/rs_simd_kani.rs) holds Kani harnesses (`#[cfg(kani)]`) checking that scalar models of the GFNI matrices and nibble tables (`eval_gfni_affine`, `eval_nibble_lookup`) match scalar `gf256::mul`; they do not check the SIMD intrinsics themselves. No CI job runs them; run them locally with the Kani verifier installed: `cargo kani -p yip-transport`. The exhaustive unit tests in the same file do run under `cargo test`.
+> **Kani proofs.** [`crates/yip-transport/src/rs_simd_kani.rs`](../crates/yip-transport/src/rs_simd_kani.rs) holds Kani harnesses (`#[cfg(kani)]`) checking `gf256::mul` against a shift-and-xor multiply, every byte the SIMD kernels load from the compile-time nibble and GFNI tables, scalar models of the GFNI and nibble-shuffle instructions, and the scalar fallback row; they do not check the SIMD intrinsics themselves, which Kani cannot run. [`.github/workflows/kani.yml`](../.github/workflows/kani.yml) runs them on pull requests that touch those files, on matching pushes to `main`, and weekly. The exhaustive unit tests in the same file run under `cargo test`.
 
 ---
 
