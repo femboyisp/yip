@@ -61,7 +61,7 @@
 #      predictable; the ping goes through the relay; `yipctl peers` says
 #      "relay".
 #  5b. As 5 with two shards on both nodes and a rekey every 8 s: 40 s of
-#      pings both ways over the relay lose nothing past the first replies.
+#      pings both ways over the relay get at least 70 of 80 replies each.
 #   6. A and B both symmetric_seq, traffic from A only: they go to the
 #      relay at once.
 #   7. A port_restricted, B symmetric_seq_after, A started 2 s before B and
@@ -689,8 +689,8 @@ got_ab="$(grep -oE '[0-9]+ received' "$TMPDIR_TEST/pingAB.log" | cut -d' ' -f1)"
 got_ba="$(grep -oE '[0-9]+ received' "$TMPDIR_TEST/pingBA.log" | cut -d' ' -f1)"
 path_a="$(peer_path "$NS_A" A)"
 echo "[check] path A: $path_a, replies A->B ${got_ab:-0}/80, B->A ${got_ba:-0}/80"
-# The first replies wait for the tunnel; after that nothing may be lost
-# across the rekeys.
+# The first replies wait for the tunnel: at least 70 of 80 replies each
+# way, across the rekeys.
 if [ "$path_a" != relay ] || [ "${got_ab:-0}" -lt 70 ] || [ "${got_ba:-0}" -lt 70 ]; then
     echo "[FAIL] two shards over the relay lost traffic across rekeys"
     dump_logs

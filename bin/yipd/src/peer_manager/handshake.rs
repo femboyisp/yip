@@ -106,6 +106,9 @@ impl PeerManager {
         } else {
             // Direct/Punch probe: route this peer's traffic (and the
             // `[HandshakeResp]` match in `handle_handshake_resp`) to `target`.
+            // Not relayed (#568): a relayed packet seen while Idle must not
+            // send this handshake's retries over the relay.
+            self.peers[idx].relay = false;
             self.set_endpoint(idx, Some(target));
         }
         let retry_ms = if self.obf_key.is_some() {
@@ -211,6 +214,8 @@ impl PeerManager {
     /// the next packet to the peer would wait forever.
     pub(super) fn drop_session(&mut self, idx: usize, now_ms: u64) {
         self.wake_peer(idx);
+        let pk = self.peers[idx].pubkey;
+        self.nat_forget_reopen_glare(&pk);
         // Re-announce the peer's relay to worker shards once it is back (#386),
         // and recompute the carrying mask without it (#455).
         self.peers[idx].relay_track.via = None;
@@ -609,6 +614,10 @@ impl PeerManager {
                 epoch_set.apply_fec_config(&self.fec_config);
                 self.peers[idx].state = PeerSessionState::Established(epoch_set);
                 self.record_new_epoch(idx);
+                // #568: a direct session is up: a dropped relayed
+                // handshake is done with.
+                let pk = self.peers[idx].pubkey;
+                self.nat_forget_retired(&pk);
                 self.metrics.record_handshake_success();
                 self.peer_stats_dirty = true;
 
@@ -730,6 +739,10 @@ impl PeerManager {
                 epoch_set.apply_fec_config(&self.fec_config);
                 self.peers[idx].state = PeerSessionState::Established(epoch_set);
                 self.record_new_epoch(idx);
+                // #568: a direct session is up: a dropped relayed
+                // handshake is done with.
+                let pk = self.peers[idx].pubkey;
+                self.nat_forget_retired(&pk);
                 self.metrics.record_handshake_success();
                 self.peer_stats_dirty = true;
 

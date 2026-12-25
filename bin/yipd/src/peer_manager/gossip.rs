@@ -124,6 +124,10 @@ impl PeerManager {
         // whatever the inner type, so an idle peer's found bit stays fresh.
         if relayed {
             self.note_relayed_ok(peer_idx, now_ms);
+            // #568: the relayed session works both ways: a dropped
+            // handshake is done with.
+            let pk = self.peers[peer_idx].pubkey;
+            self.nat_forget_retired(&pk);
         }
 
         if inner_type == crate::control_codec::INNER_TYPE_MDNS {

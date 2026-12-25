@@ -4861,6 +4861,7 @@ impl PeerManager {
     /// Dynamically remove an existing peer by public key, tearing down any session
     /// and cleaning up internal index mappings without invalidating remaining peer indices.
     pub fn remove_peer(&mut self, pubkey: &[u8; 32]) -> Result<(), &'static str> {
+        self.nat_forget_reopen_glare(pubkey);
         self.dial_candidates.remove(pubkey);
         self.dir_endpoints.remove(pubkey);
         let was_operator = self.operator_peers.remove(pubkey);
@@ -6824,6 +6825,10 @@ impl PeerManager {
                 PeerSessionState::Handshaking(mut handshaking)
                     if now_ms.saturating_sub(handshaking.last_sent_ms) >= handshaking.retry_ms =>
                 {
+                    // A handshake goes the way it started (#568): `relay`
+                    // can be set by a relayed packet while a direct one is
+                    // in flight, and must not move its retries.
+                    let relay = handshaking.via_relay;
                     if now_ms.saturating_sub(handshaking.started_ms) >= HANDSHAKE_TOTAL_MS {
                         // Whole attempt window elapsed without completing: the
                         // peer is unreachable. Give up and free the ephemeral;
