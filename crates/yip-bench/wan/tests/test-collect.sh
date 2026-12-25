@@ -21,7 +21,9 @@ EOF
 printf '# R\n<!-- WAN-BENCHMARK-START -->\nold\n<!-- WAN-BENCHMARK-END -->\n' > "$TMP/RESULTS.md"
 printf '# X\n<!-- BENCHMARK-TABLE-START -->\nold\n<!-- BENCHMARK-TABLE-END -->\n' > "$TMP/README.md"
 
-SKIP_REMOTE=1 SKIP_GRAPHS=1 HOST_A_LABEL="Test A" HOST_B_LABEL="Test B" \
+# Two tunnels without a 0% step: not a complete run, so ALLOW_PARTIAL=1 (the
+# completeness check has its own tests in test-wan-harness.sh).
+ALLOW_PARTIAL=1 SKIP_REMOTE=1 SKIP_GRAPHS=1 HOST_A_LABEL="Test A" HOST_B_LABEL="Test B" \
 OUT="$TMP/RESULTS.md" README="$TMP/README.md" SNIPPET="$TMP/snippet.md" \
 HISTORY="$TMP/history.csv" SUMMARY="$TMP/summary.csv" \
     bash "$SUITE_DIR/collect.sh" "$RUN/wan.csv" >/dev/null 2>&1

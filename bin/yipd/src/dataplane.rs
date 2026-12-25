@@ -325,6 +325,10 @@ pub(crate) const IDLE_KEEPALIVE_MS: u64 = 25_000;
 /// inside the NAT timeouts above.
 const MIN_IDLE_KEEPALIVE_MS: u64 = 20_000;
 
+/// From this long after the last traffic on, feedback draws the gap to the
+/// first keepalive: before [`FEEDBACK_LINGER_MS`] ends, but not all the time.
+const EARLY_KEEPALIVE_ROLL_MS: u64 = 1_000;
+
 /// A value drawn uniformly from `lo..=hi` (`lo <= hi`) with the OS RNG.
 fn random_in(lo: u64, hi: u64) -> u64 {
     let mut b = [0u8; 8];
@@ -549,6 +553,17 @@ pub enum Outcome<'a> {
 
 // ── DataPlane ─────────────────────────────────────────────────────────────────
 
+/// Encoded length of a path challenge: an `MtuProbe` with no padding, which
+/// its acknowledgement echoes.
+const PATH_CHALLENGE_LEN: u16 = 6;
+
+/// An authenticated control packet, for the peer manager to weigh its source.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct ControlHeard {
+    /// The [`DataPlane::path_challenge`] it acknowledges.
+    pub(crate) path_ack: Option<u16>,
+}
+
 /// Mutex-free, I/O-free data-plane state machine.
 ///
 /// Owns the AEAD [`yip_crypto::Session`], the FEC [`Transport`], the
@@ -582,6 +597,11 @@ pub struct DataPlane {
     /// arriving in Task 5 is what actually routes by address; until then,
     /// one peer must behave exactly as it did when the socket was connected.
     peer_addr: SocketAddr,
+    /// Set by an authenticated control packet, until taken.
+    control_heard: Option<ControlHeard>,
+    /// Set by data that authenticated and that the replay window lets by,
+    /// until taken.
+    data_heard: bool,
     sent_log: SentLog,
     retx: RetxBuffer,
     detector: LossDetector,
@@ -607,6 +627,9 @@ pub struct DataPlane {
     /// after each idle keepalive into `MIN_IDLE_KEEPALIVE_MS..=IDLE_KEEPALIVE_MS`
     /// when `obf_on`.
     keepalive_interval_ms: u64,
+    /// Where in its range the next of the first keepalives after traffic
+    /// falls: see [`Self::keepalive_gap`].
+    early_keepalive_permille: u64,
     /// Count of ARQ retransmits emitted (for observability / periodic log).
     arq_retx_count: u64,
     /// This shard, and how many there are.
@@ -1064,8 +1087,11 @@ impl DataPlane {
             },
             feedback_interval_ms: FEEDBACK_INTERVAL_MS,
             keepalive_interval_ms: IDLE_KEEPALIVE_MS,
+            early_keepalive_permille: 1_000,
             arq_retx_count: 0,
             shard: (0, 1),
+            control_heard: None,
+            data_heard: false,
             peer_shards: None,
             replay_sized_for: None,
             shards_sent_ms: None,
@@ -1137,12 +1163,59 @@ impl DataPlane {
         self.conn_tag
     }
 
-    /// Redirect this data plane's egress to a new peer address — WireGuard-style
-    /// roaming, after the peer's authenticated source moved (M2). Every
-    /// subsequently-built egress datagram (data, ARQ retransmit, tick feedback)
-    /// is stamped with `addr`. Callers gate this on a cryptographically
-    /// authenticated, non-replayed inbound packet, so it cannot be steered by a
-    /// spoofed source.
+    /// Where this data plane sends.
+    pub fn peer_addr(&self) -> SocketAddr {
+        self.peer_addr
+    }
+
+    /// Whether `dg` can be this epoch's. Settles it for data at the cost of a
+    /// hash; a control packet names nothing, so only opening it tells. This
+    /// only picks a session to try: it authenticates and changes nothing.
+    pub(crate) fn may_open(&self, dg: &[u8]) -> bool {
+        match dg.split_first() {
+            Some((&t, wire))
+                if t == PacketType::Data as u8 || t == PacketType::SteeredData as u8 =>
+            {
+                self.codec.names_conn_tag(wire, self.conn_tag)
+            }
+            _ => true,
+        }
+    }
+
+    /// The control packet the last [`Self::on_udp_datagram`] or
+    /// [`Self::on_shared_control`] took, if it was one and authenticated. Those
+    /// mostly return [`Outcome::None`] for it, as for a packet that failed.
+    pub(crate) fn take_control_heard(&mut self) -> Option<ControlHeard> {
+        self.control_heard.take()
+    }
+
+    /// Whether the last inbound call took data that authenticated, even if it
+    /// completed no packet. That is no proof of where the peer is.
+    pub(crate) fn take_data_heard(&mut self) -> bool {
+        std::mem::take(&mut self.data_heard)
+    }
+
+    /// A sealed challenge `id` for the peer to acknowledge, addressed to `dst`
+    /// rather than to where this data plane sends.
+    pub(crate) fn path_challenge(
+        &mut self,
+        id: u16,
+        dst: SocketAddr,
+        now_ms: u64,
+    ) -> Option<yip_io::poll::EgressDatagram> {
+        let probe = ControlFrame::MtuProbe {
+            probe_id: id,
+            target_symbol_size: PATH_CHALLENGE_LEN,
+            padding: Vec::new(),
+        };
+        let mut dg = self.emit_control(&probe, now_ms)?.first()?.clone();
+        dg.dst = dst;
+        Some(dg)
+    }
+
+    /// Redirect this data plane's egress to a new peer address, after the peer
+    /// answered a challenge there. Every subsequently-built egress datagram
+    /// (data, ARQ retransmit, tick feedback) is stamped with `addr`.
     pub fn set_peer_addr(&mut self, addr: SocketAddr) {
         if self.peer_addr != addr {
             let is_initial = self.peer_addr.port() == 0 && self.peer_addr.ip().is_unspecified();
@@ -1708,7 +1781,48 @@ impl DataPlane {
 
     /// Whether an idle session's keepalive is due.
     fn keepalive_due(&self, now_ms: u64) -> bool {
-        now_ms.saturating_sub(self.last_feedback_ms) >= self.keepalive_interval_ms
+        now_ms.saturating_sub(self.last_feedback_ms) >= self.keepalive_gap()
+    }
+
+    /// The time from the last feedback or keepalive to the next keepalive.
+    ///
+    /// The keepalive interval, but at first no longer than the session had
+    /// been idle when that one was sent. A peer whose traffic stopped because
+    /// its own network was away for a while (#576) is then heard from its new
+    /// address after about as long again, not only 25 s later. Each of these
+    /// first gaps is a random half to whole of that time, so that they form
+    /// no pattern to recognise.
+    fn keepalive_gap(&self) -> u64 {
+        let idle = self
+            .last_feedback_ms
+            .saturating_sub(self.last_traffic_ms)
+            .max(FEEDBACK_LINGER_MS);
+        if self.last_traffic_ms == 0 || idle >= IDLE_KEEPALIVE_MS {
+            return self.keepalive_interval_ms;
+        }
+        (idle.saturating_mul(self.early_keepalive_permille) / 1_000).min(self.keepalive_interval_ms)
+    }
+
+    /// Draw the next early gap. Not while traffic flows: only what the last
+    /// feedback before the session goes idle, and those after it, draw counts.
+    fn roll_early_keepalive(&mut self, now_ms: u64) {
+        let idle = now_ms.saturating_sub(self.last_traffic_ms);
+        if (EARLY_KEEPALIVE_ROLL_MS..IDLE_KEEPALIVE_MS).contains(&idle) {
+            self.early_keepalive_permille = random_in(500, 1_000);
+        }
+    }
+
+    /// Set the next early gap, in thousandths of the idle time so far, for
+    /// runs that have to keep one schedule: `u64::MAX` makes it a whole
+    /// interval. Feedback draws again.
+    #[cfg(test)]
+    pub(crate) fn pin_early_keepalive(&mut self, permille: u64) {
+        self.early_keepalive_permille = permille;
+    }
+
+    /// When an idle session's next keepalive is due.
+    pub(crate) fn keepalive_at(&self) -> u64 {
+        self.last_feedback_ms.saturating_add(self.keepalive_gap())
     }
 
     fn capabilities_resend_due(&self, now_ms: u64) -> bool {
@@ -2109,6 +2223,7 @@ impl DataPlane {
         if !self.session.try_commit_replay(counter) {
             return Outcome::None;
         }
+        self.data_heard = true;
         self.record_open(&Opened::Current);
         self.detector.on_seen(counter, now_ms);
         self.detector.on_delivered(counter);
@@ -2230,6 +2345,8 @@ impl DataPlane {
     /// for eligible NACKed counters → `Send`.
     pub fn on_udp_datagram(&mut self, dg: &[u8], now_ms: u64) -> Outcome<'_> {
         self.last_open = None;
+        self.control_heard = None;
+        self.data_heard = false;
         self.refresh_egress_df_clear();
         if dg.is_empty() {
             return Outcome::None;
@@ -2269,6 +2386,7 @@ impl DataPlane {
                 if !self.session.check_replay(counter) {
                     return Outcome::None;
                 }
+                self.data_heard = true;
                 let allow_next = self.allow_next(now_ms);
                 let fallback = self.fallback_step(now_ms, phase);
 
@@ -2437,6 +2555,7 @@ impl DataPlane {
             Some(ControlFrame::MtuProbe { .. })
         ) {
             self.detector.on_control(counter, now_ms);
+            self.control_heard = Some(ControlHeard { path_ack: None });
             return Outcome::None;
         }
         self.on_opened_control(counter, now_ms)
@@ -2446,6 +2565,7 @@ impl DataPlane {
     fn on_opened_control(&mut self, counter: u64, now_ms: u64) -> Outcome<'_> {
         // The detector saw this control counter; it is immediately resolved.
         self.detector.on_control(counter, now_ms);
+        self.control_heard = Some(ControlHeard { path_ack: None });
 
         // Decode the ControlFrame.
         let frame = match ControlFrame::decode(&self.control_scratch) {
@@ -2459,6 +2579,18 @@ impl DataPlane {
         };
 
         match frame {
+            // Far below any MTU probe's size, so it can only answer a
+            // `path_challenge`.
+            ControlFrame::MtuProbeAck {
+                probe_id,
+                accepted_symbol_size: PATH_CHALLENGE_LEN,
+            } => {
+                self.control_heard = Some(ControlHeard {
+                    path_ack: Some(probe_id),
+                });
+                Outcome::None
+            }
+
             ControlFrame::Feedback(report) => {
                 // Reports reach every shard, but a counter only means
                 // something to the shard whose sequence it belongs to.
@@ -2980,6 +3112,7 @@ impl DataPlane {
                 // interval away. The peer takes either as a sign of life the
                 // same way: an authenticated control packet.
                 self.last_feedback_ms = now_ms;
+                self.roll_early_keepalive(now_ms);
             }
             if self.capabilities_resend_due(now_ms) {
                 self.caps_sends += 1;
@@ -3021,7 +3154,7 @@ impl DataPlane {
 
         // ── periodic feedback emission ─────────────────────────────────────────
         let since_feedback = now_ms.saturating_sub(self.last_feedback_ms);
-        let quiet = !self.is_active(now_ms) && since_feedback < self.keepalive_interval_ms;
+        let quiet = !self.is_active(now_ms) && since_feedback < self.keepalive_gap();
         if since_feedback < self.feedback_interval_ms || quiet {
             // Check if PLPMTUD has an in-band probe to emit between feedback ticks
             let (probing, probe) = if self.symbol_pinned {
@@ -3629,6 +3762,7 @@ impl DataPlane {
     /// Construct and seal a `ControlFrame::Feedback` packet into `tick_scratch`.
     fn emit_feedback_into_scratch(&mut self, now_ms: u64) -> bool {
         self.last_feedback_ms = now_ms;
+        self.roll_early_keepalive(now_ms);
         // Re-roll the interval for the NEXT emission (3a's stored-jittered-interval
         // pattern, e.g. `retry_ms`): ±25% when obf is on, held exactly at the
         // constant when off — this only reshuffles WHEN the report is emitted,
@@ -4695,45 +4829,78 @@ mod tests {
         let interval = b.feedback_interval_ms;
         assert!(!small(b.tick(200 + interval - 1)));
         assert!(small(b.tick(200 + interval)), "feedback on the interval");
-        let last_feedback = 200 + interval;
-        // Long after the last data, nothing until the keepalive is due.
-        let quiet = 100 + FEEDBACK_LINGER_MS + 1;
-        assert!(!b.is_active(quiet));
-        let mut sent = 0;
-        let mut t = quiet;
-        while t < last_feedback + IDLE_KEEPALIVE_MS - 50 {
-            // MTU probes (padded to the probed size) may still go out;
-            // periodic feedback (small control packets) must not.
-            sent += b.tick(t).map_or(0, |out| {
-                out.iter().filter(|d| d.bytes.len() < 1_000).count()
-            });
-            t += 10;
+        // After that only keepalives.
+        let gaps = keepalive_gaps(&mut b, 100, 200 + interval);
+        assert!(gaps.len() > 8, "{gaps:?}");
+        assert!(gaps[8..].iter().all(|g| (25_000..25_020).contains(g)));
+    }
+
+    /// Tick `b`, idle since its last data at `data_ms`, up to 300 s; the gaps
+    /// between its keepalives, from its last feedback at `last` on. Checks
+    /// that each is half to whole the time it had been idle, or the interval.
+    fn keepalive_gaps(b: &mut DataPlane, data_ms: u64, mut last: u64) -> Vec<u64> {
+        let mut gaps = Vec::new();
+        for t in (data_ms + FEEDBACK_LINGER_MS..300_000).step_by(10) {
+            // MTU probes, padded to the probed size, may still go out.
+            let sent = b.tick(t);
+            if sent.is_none_or(|o| o.iter().all(|d| d.bytes.len() >= 1_000)) {
+                continue;
+            }
+            let idle = (last - data_ms).max(FEEDBACK_LINGER_MS);
+            let least = match idle < IDLE_KEEPALIVE_MS {
+                true => idle / 2,
+                false => MIN_IDLE_KEEPALIVE_MS,
+            };
+            let gap = t - last;
+            let most = idle.min(IDLE_KEEPALIVE_MS) + 20;
+            assert!((least..most).contains(&gap), "{gap} after {idle} idle");
+            gaps.push(gap);
+            last = t;
         }
-        assert_eq!(
-            sent, 0,
-            "an idle session sends no feedback between keepalives"
-        );
-        let keepalive_at = last_feedback + IDLE_KEEPALIVE_MS;
-        assert!(
-            b.tick(keepalive_at)
-                .is_some_and(|out| out.iter().any(|d| d.bytes.len() < 1_000)),
-            "keepalive after IDLE_KEEPALIVE_MS"
-        );
-        assert!(
-            b.tick(keepalive_at + 10)
-                .is_none_or(|out| out.iter().all(|d| d.bytes.len() >= 1_000)),
-            "then no feedback again"
-        );
-        // The next keepalive is due exactly IDLE_KEEPALIVE_MS later.
-        let next = keepalive_at + IDLE_KEEPALIVE_MS;
-        assert!(b
-            .tick(next - 1)
-            .is_none_or(|out| out.iter().all(|d| d.bytes.len() >= 1_000)));
-        assert!(
-            b.tick(next)
-                .is_some_and(|out| out.iter().any(|d| d.bytes.len() < 1_000)),
-            "keepalive exactly IDLE_KEEPALIVE_MS after the last one"
-        );
+        gaps
+    }
+
+    /// Data is told by its header, steered or not; control may be anyone's.
+    #[test]
+    fn a_session_knows_its_data_by_the_header() {
+        let (mut a, b) = dataplane_pair(TunnelMode::L3Tun, false);
+        let (_, other) = dataplane_pair(TunnelMode::L3Tun, false);
+        let mut dg = a.on_tun_packet(&[0x45u8; 200], 100)[0].bytes.clone();
+        for t in [PacketType::Data, PacketType::SteeredData] {
+            dg[0] = t as u8;
+            assert!(b.may_open(&dg) && !other.may_open(&dg));
+        }
+        dg[0] = PacketType::Control as u8;
+        assert!(other.may_open(&dg));
+        assert!(!b.may_open(&[PacketType::Data as u8]));
+    }
+
+    /// The first keepalives after traffic stops come at times of their own in
+    /// every session, whether or not there is obfuscation.
+    #[test]
+    fn the_first_keepalives_after_traffic_have_no_fixed_times() {
+        for obf in [false, true] {
+            let mut seen = [(); 3].map(|()| std::collections::HashSet::new());
+            for _ in 0..12 {
+                let (_a, mut b) = dataplane_pair(TunnelMode::L3Tun, obf);
+                b.settle_capabilities();
+                let _ = b.on_tun_packet(&[0x45u8; 200], 100);
+                let mut last = 100;
+                for t in (110..100 + FEEDBACK_LINGER_MS).step_by(10) {
+                    let sent = b.tick(t);
+                    if sent.is_some_and(|o| o.iter().any(|d| d.bytes.len() < 1_000)) {
+                        last = t;
+                    }
+                }
+                let gaps = keepalive_gaps(&mut b, 100, last);
+                for (seen, gap) in seen.iter_mut().zip(gaps) {
+                    seen.insert(gap);
+                }
+            }
+            for (n, seen) in seen.iter().enumerate() {
+                assert!(seen.len() >= 6, "keepalive {n}, obf {obf}: {seen:?}");
+            }
+        }
     }
 
     /// #390/#393: the empty frame a rekey sends to confirm its new epoch is

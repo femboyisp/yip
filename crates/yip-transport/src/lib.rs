@@ -3,6 +3,9 @@
 //! milestone fixes the public surface and the flow taxonomy.
 #![deny(unsafe_code)]
 
+// The only module that may use `unsafe` (#569): the SIMD GF(256) kernels and
+// their runtime-feature dispatch. It overrides the deny above with an inner
+// `#![allow(unsafe_code)]`; tests/unsafe_confinement_test.rs keeps it the only one.
 pub mod rs_simd;
 pub use rs_simd::{
     avx2_supported, avx512bw_supported, gfni_supported, neon_supported, ssse3_supported,

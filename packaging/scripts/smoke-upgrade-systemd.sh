@@ -5,7 +5,8 @@
 # container), as root: installs the previous release's .deb, starts yipd
 # through its unit, upgrades to <new.deb> and checks that yipd was left
 # running (the same main PID, still the old, now deleted, binary) and that the
-# upgrade said so. Then removes the package, which must stop yipd. Changes
+# upgrade said so, then restarts it into the new version and checks its
+# control socket. Then removes the package, which must stop yipd. Changes
 # the host: run it on a throwaway machine only.
 set -euo pipefail
 
@@ -41,6 +42,25 @@ grep -qF '(deleted)' <<<"$(readlink "/proc/$pid/exe")" || { echo "FAIL: yipd is 
 grep -qF "still running the version it was started with: yipd(pid $pid)" /tmp/upgrade.log || { echo "FAIL: no restart notice"; exit 1; }
 grep -qF 'When convenient: systemctl restart <service>' /tmp/upgrade.log || { echo "FAIL: no restart command"; exit 1; }
 echo "PASS upgrade left yipd (pid $pid) running and said so"
+
+# Restarted into the new version under the real unit (its sandbox and
+# capabilities, CAP_CHOWN included), yipd opens the control socket:
+# 0660 root:yip, and yipctl works as root and as a member of yip.
+systemctl restart yipd.service
+sock=/run/yipd/yip.sock
+for _ in $(seq 1 20); do
+    [ -S "$sock" ] && break
+    sleep 1
+done
+[ -S "$sock" ] || { echo "FAIL: no control socket after the restart"; journalctl -u yipd --no-pager | tail -20; exit 1; }
+perm=$(stat -c '%a %U:%G' "$sock")
+[ "$perm" = "660 root:yip" ] || { echo "FAIL: control socket is $perm, expected 660 root:yip"; exit 1; }
+yipctl status >/dev/null || { echo "FAIL: yipctl status as root"; exit 1; }
+useradd -M -s /bin/sh -G yip yipsmoke
+trap 'userdel yipsmoke 2>/dev/null || true; cleanup' EXIT
+runuser -u yipsmoke -- yipctl status >/dev/null || { echo "FAIL: yipctl status as a member of yip"; exit 1; }
+pid=$(systemctl show -p MainPID --value yipd.service)
+echo "PASS the restarted yipd (pid $pid) serves yipctl on its control socket"
 
 dpkg -r yip
 sleep 1

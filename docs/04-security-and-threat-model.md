@@ -17,8 +17,8 @@ For automated benchmarks, performance analysis, and tuning, see [testing-and-ben
 - [2. Post-Quantum Hybrid Handshake Architecture](#2-post-quantum-hybrid-handshake-architecture)
   - [Protocol Composition: Noise-IKpsk2 + ML-KEM-768](#protocol-composition-noise-ikpsk2--ml-kem-768)
   - [Cryptographic Primitives & Key Sizes](#cryptographic-primitives--key-sizes)
-  - [Deadlock-Free Single-RTT Key Derivation](#deadlock-free-single-rtt-key-derivation)
-  - [Sub-1,200B Datagram Wire Budget (`OBF_MTU_BUDGET`)](#sub-1200b-datagram-wire-budget-obf_mtu_budget)
+  - [Native Post-Quantum Handshake Key Derivation](#native-post-quantum-handshake-key-derivation)
+  - [Handshake Sizes and Fragmentation](#handshake-sizes-and-fragmentation)
   - [FIPS 203 §7.2 Modulus Verification & IND-CCA2 Security](#fips-203-72-modulus-verification--ind-cca2-security)
   - [Harvest-Now-Decrypt-Later (HNDL) Resistance](#harvest-now-decrypt-later-hndl-resistance)
 - [3. Authenticated Encryption & Anti-Replay Subsystem](#3-authenticated-encryption--anti-replay-subsystem)
@@ -28,7 +28,7 @@ For automated benchmarks, performance analysis, and tuning, see [testing-and-ben
   - [Check-Before-Commit Invariant (Anti-DoS)](#check-before-commit-invariant-anti-dos)
 - [4. 120-Second Epoch Ratchet & Memory Hygiene](#4-120-second-epoch-ratchet--memory-hygiene)
   - [Continuous Forward Secrecy & Cadence](#continuous-forward-secrecy--cadence)
-  - [20-Second Dual-Receive Grace Overlap](#20-second-dual-receive-grace-overlap)
+  - [15-Second Dual-Receive Grace Overlap](#15-second-dual-receive-grace-overlap)
   - [Idempotent Rekey Handshake Resumption](#idempotent-rekey-handshake-resumption)
   - [Zeroization & Secure Memory Erasure](#zeroization--secure-memory-erasure)
 - [5. Active Censorship-Resistance Architecture](#5-active-censorship-resistance-architecture)
@@ -63,7 +63,7 @@ The table below summarizes the core cryptographic primitives employed across `yi
 | **PQ Hybrid Handshake** | Noise-IKpsk2 + ML-KEM-768 (Default) | [Noise Protocol Framework](https://noiseprotocol.org/), [NIST FIPS 203](https://doi.org/10.6028/NIST.FIPS.203) | X25519: 32 B, ML-KEM-768: 1184 B / 1088 B | 1-RTT mutual authentication, PFS, HNDL quantum resistance |
 | **Symmetric AEAD** | ChaCha20-Poly1305 | [RFC 8439](https://www.rfc-editor.org/rfc/rfc8439) | Key: 32 B, Nonce: 12 B, Tag: 16 B | Data-plane confidentiality, integrity, and authenticity |
 | **Anti-Replay Window** | Sliding Bitmap Ring | Ring Buffer (131,072 bits) | HighThroughput: 16 KB, Standard: 1 KB | Zero false positives, monotonic upper bound tracking |
-| **Session Ratchet** | Epoch Rekeying (120s) | In-band ephemeral rekey | 20s dual-receive grace window | Bounded key lifetime, forward secrecy against late compromise |
+| **Session Ratchet** | Epoch Rekeying (96–120 s) | In-band ephemeral rekey | 15 s dual-receive grace window | Bounded key lifetime, forward secrecy against late compromise |
 | **Header Protection** | SipHash-CTR Keystream | [SipHash](https://131002.net/siphash/) CTR mode | Key: 16 B, Header Mask: 15 B | Wire signature elimination, uniform randomness |
 | **Pre-Filter MAC** | SipHash-1-3 Tag | SipHash-1-3 streaming MAC | Key: 16 B, Tag: 8 B (64-bit) | Cheap MAC check (16.7 ns at 63 B, Zen4, isolated bench) drops unauthorized probes before AEAD |
 | **Obfuscation Envelope** | `yip-obf` Masking | SipHash-2-4 CTR + BLAKE3 | Nonce: 8 B, Key: 16 B | Anti-DPI entropy normalization, packet-length hiding |
@@ -90,36 +90,31 @@ The architecture enforces five fundamental security invariants across all implem
 The control plane implements a post-quantum hybrid cryptographic handshake implemented in [`crates/yip-crypto/src/lib.rs`](../crates/yip-crypto/src/lib.rs). It integrates the bespoke post-quantum extended **PQNoise-IKpsk2** protocol (`PQNoise_IKpsk2_25519_MLKEM768_ChaChaPoly_BLAKE3`, also supporting `MLKEM1024` and `MLKEM512`) with NIST FIPS 203 **ML-KEM** and native BLAKE3 keyed XOF ratchets:
 
 - **IK (Initiator knows Responder static key beforehand)**: The initiator possesses the responder's static public key prior to initiating the handshake (configured via certificate or rendezvous record). The initiator encrypts its own static identity key in the first flight, preserving initiator identity confidentiality against passive eavesdroppers.
-- **psk2 (Pre-Shared Key slot 2)**: Noise provides designated points in its token sequences where external entropy can be injected into the running symmetric chaining key ($ck$) and handshake hash ($h$). `yip` utilizes PSK slot 2 to inject the 32-byte post-quantum shared secret ($ss_{pq}$) derived from ML-KEM.
+- **ML-KEM in Message 1 (`skem`)**: the initiator encapsulates against the responder's static ML-KEM encapsulation key (`pq_public_key`) and mixes the 32-byte shared secret ($ss_{pq}$) into the chaining key with `MixKey` before encrypting the Message 1 payload. **psk2**: Message 2 ends with a `psk` token (`mix_key_and_hash(psk)`) ([`crates/yip-crypto/src/handshake.rs`](../crates/yip-crypto/src/handshake.rs)).
 
 ```
 Initiator (Node A)                                        Responder (Node B)
-Static Key: s_A, Public: s_A.pub                          Static Key: s_B, Public: s_B.pub
+Static Key: s_A, Public: s_A.pub                          Static Key: s_B, ML-KEM (ek_B, dk_B)
 ------------------------------------------------------------------------------------------
 Generate ephemeral e_A (X25519)
-Generate PQ keypair: (ek_A, dk_A)
 Noise Tokens: e, es, s, ss
-Payload: ek_A (800 B) || Cert_A (144 B)
-                       Message 1: HandshakeInit (1,028 B)
+Encapsulate against ek_B (pq_public_key):
+  (ct, ss_pq) = pq_encaps(ek_B), ek_B checked c_i < 3329
+MixKey(ss_pq) -> k_3
+Payload under k_3: form byte || TAI64N ts (12 B) || cert (if any)
+       Message 1: HandshakeInit (1 + 1,184 + 13 + 16 B mac1 = 1,214 B, + cert)
                        ---------------------------------->
                                                           Noise Tokens: e, es, s, ss
-                                                          Extract ek_A from decrypted payload
-                                                          Verify FIPS 203 §7.2 modulus: c_i < 3329
-                                                          Encapsulate: (ct, ss_pq) = pq_encaps(ek_A)
-                                                          Inject PQ Secret: set_psk(2, ss_pq)
+                                                          Decapsulate: ss_pq = pq_decaps(dk_B, ct)
+                                                          MixKey(ss_pq) -> k_3, open payload
                                                           Generate ephemeral e_B (X25519)
                                                           Noise Tokens: e, ee, se, psk
-                                                          Frame: ct (768 B) || Noise Msg 2 (176 B)
-                       Message 2: HandshakeResp (948 B)
+                                                          Payload: cert || seen address (if any)
+       Message 2: HandshakeResp (1 + 48 B, + payload)
                        <----------------------------------
-Extract ct (768 B) at bytes [4..772]
-Decapsulate: ss_pq = pq_decaps(dk_A, ct)
-Explicitly zeroize and drop dk_A
-Inject PQ Secret: set_psk(2, ss_pq)
 Noise Tokens: e, ee, se, psk
-Decrypt Noise Msg 2 payload: Cert_B
+Decrypt Message 2 payload
 Split(): (CipherState_Tx, CipherState_Rx)                 Split(): (CipherState_Rx, CipherState_Tx)
-Both peers derive identical session transport keys (k_send, k_recv)
 ```
 
 ### Cryptographic Primitives & Key Sizes
@@ -133,8 +128,8 @@ Both peers derive identical session transport keys (k_send, k_recv)
 |   - Private Key Size:            32 bytes                                     |
 +-------------------------------------------------------------------------------+
 | Post-Quantum KEM:                NIST FIPS 203 ML-KEM-768 (Default)           |
-|   - Encapsulation Key (ek_A):    1,184 bytes (ML-KEM-768)                     |
-|   - Decapsulation Key (dk_A):    2,400 bytes (held in Zeroizing memory)       |
+|   - Encapsulation Key (ek_B):    1,184 bytes (ML-KEM-768)                     |
+|   - Decapsulation Key (dk_B):    2,400 bytes (held in Zeroizing memory)       |
 |   - Ciphertext (ct):             1,088 bytes                                  |
 |   - Shared Secret (ss_pq):       32 bytes                                     |
 |   - Supported Variants:          ML-KEM-1024 (Cat 5), ML-KEM-512 (Cat 1)      |
@@ -156,11 +151,11 @@ Standard integrations of post-quantum KEMs into Noise often introduce a protocol
 5. Upon receiving Flight 1, the Responder parses $e_i$, computes $DH(e_i, rs)$, decrypts $s_i$, computes $DH(s_i, rs)$, decapsulates $ss_{\text{KEM}} = \text{pq\_decapsulate}(dk, ct)$ directly on the stack, ratchets $ck$, and verifies the Flight 1 payload MAC.
 6. In Flight 2, the Responder generates fresh ephemeral $e_r$, computes $DH(e_r, e_i)$ and $DH(e_r, s_i)$, ratchets the pre-shared key via BLAKE3 XOF (`MixKeyAndHash`), encrypts the response payload, and calls `Split()` to derive transport keys.
 
-### Sub-1,200B Datagram Wire Budget (`OBF_MTU_BUDGET`)
+### Handshake Sizes and Fragmentation
 
-To prevent Path MTU (PMTU) blackholing and avoid IP fragmentation across restrictive internet paths (such as cellular networks, nested tunnels, PPPoE, and international transit links), both handshake flights strictly adhere to `OBF_MTU_BUDGET = 1200` bytes:
+A handshake flight larger than 1,400 bytes (or the transport's own limit) is split into `HandshakeFrag` packets (`handshake_frag_len_for` in [`bin/yipd/src/peer_manager/mod.rs`](../bin/yipd/src/peer_manager/mod.rs)). With `obf_psk`, handshakes are padded up to `OBF_MTU_BUDGET = 1420` bytes where they fit. Sizes below are from `yip-crypto`'s `FLIGHT_1_BASE_LEN` / `FLIGHT_2_BASE_LEN` plus yipd's 1-byte packet type, and for Message 1 the payload's form byte and timestamp and the trailing `mac1` (handshake v2, #566); a membership certificate adds its own length, which varies.
 
-#### Message 1 (Initiator $\to$ Responder): 1,185 Bytes Base for ML-KEM-768 (~1,349 Bytes with Certificate)
+#### Message 1 (Initiator $\to$ Responder): 1,214 Bytes for ML-KEM-768, plus the Certificate
 
 ```
  0                   1                   2                   3
@@ -178,15 +173,20 @@ To prevent Path MTU (PMTU) blackholing and avoid IP fragmentation across restric
 |                   (768 B for ML-KEM-512)                      |
 |                                                               |
 +-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+
-|       Encrypted Payload (Admission Cert) + Poly1305 (16+ B)   |
+|  Encrypted Payload: Form (1 B) + TAI64N (12 B) + Cert (if any)|
+|                       + Poly1305 Tag (16 B)                   |
 +-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+
-Base Framing:
-- mlkem768 (Default): 1 + 32 + 48 + 1,088 + 16 = 1,185 Bytes (<= 1,200 B OBF_MTU_BUDGET)
-- mlkem1024: 1 + 32 + 48 + 1,568 + 16 = 1,665 Bytes
-- mlkem512: 1 + 32 + 48 + 768 + 16 = 865 Bytes (<= 1,200 B OBF_MTU_BUDGET)
+|            mac1 (16 B, keyed from the responder's key)        |
++-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+
+Without a cert:
+- mlkem768 (Default): 1 + 32 + 48 + 1,088 + 13 + 16 + 16 = 1,214 Bytes
+- mlkem1024: 1 + 32 + 48 + 1,568 + 13 + 16 + 16 = 1,694 Bytes (fragmented)
+- mlkem512: 1 + 32 + 48 + 768 + 13 + 16 + 16 = 894 Bytes
+A retry with a cookie (HandshakeInitCookie, #566) adds the 24-byte cookie
+twice: in the clear after the type byte, and inside the payload.
 ```
 
-#### Message 2 (Responder $\to$ Initiator): 48 Bytes Base (~212 Bytes with Certificate)
+#### Message 2 (Responder $\to$ Initiator): 49 Bytes, plus Certificate and Seen Address When Membership Is On
 
 ```
  0                   1                   2                   3
@@ -198,13 +198,13 @@ Base Framing:
 +-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+
 |       Encrypted Payload (Responder Cert) + Poly1305 (16+ B)   |
 +-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+
-Base Framing: 1 + 32 + 16 = 49 Bytes (<= 1,200 B OBF_MTU_BUDGET)
+Message 2 base: 1 + 32 + 16 = 49 Bytes (OBF_MTU_BUDGET is 1,420 B)
 ```
 
 ### FIPS 203 §7.2 Modulus Verification & IND-CCA2 Security
 
-Every received ML-KEM encapsulation key ($ek_A$) undergoes strict cryptographic input validation in [`crates/yip-crypto/src/lib.rs`](../crates/yip-crypto/src/lib.rs#L85-L96) according to NIST FIPS 203 Section 7.2 (`ByteDecode_12`):
-- The first 768 bytes of $ek_A$ encode 512 polynomial coefficients, each represented by a 12-bit integer packed across 3 bytes per 2 coefficients:
+The responder's ML-KEM encapsulation key ($ek_B$, from `pq_public_key`) is checked before the initiator encapsulates against it, in [`crates/yip-crypto/src/lib.rs`](../crates/yip-crypto/src/lib.rs#L417-L440) according to NIST FIPS 203 Section 7.2 (`ByteDecode_12`):
+- The first $384k$ bytes of $ek_B$ (1,152 for ML-KEM-768) encode $256k$ polynomial coefficients, each represented by a 12-bit integer packed across 3 bytes per 2 coefficients:
   $$d_0 = \text{chunk}[0] \mid ((\text{chunk}[1] \& 0\text{x0F}) \ll 8)$$
   $$d_1 = (\text{chunk}[1] \gg 4) \mid (\text{chunk}[2] \ll 4)$$
 - The modulus check verifies that **every** 12-bit coefficient strictly satisfies `d_i < 3329` (the prime modulus `q = 3329`).
@@ -216,7 +216,7 @@ Every received ML-KEM encapsulation key ($ek_A$) undergoes strict cryptographic 
 State-level intelligence agencies and adversaries routinely record petabytes of encrypted transit traffic on transatlantic cables and IXPs under the "Harvest-Now, Decrypt-Later" (HNDL) doctrine. When a Cryptographically Relevant Quantum Computer (CRQC) running Shor's algorithm becomes operational, recorded classical sessions using standard Diffie-Hellman (Curve25519 or NIST P-256) or RSA will be decrypted retrospectively.
 
 `yip` neutralizes HNDL attacks through its dual-entropy hybrid design:
-- The session key derivation binds both the classical Diffie-Hellman shared secret ($ss_{dh} = \text{X25519}(e_A, e_B)$) and the quantum-resistant lattice shared secret ($ss_{pq} = \text{ML-KEM}(ek_A, ct)$) into the native PQNoise BLAKE3 keyed XOF ratchet.
+- The session key derivation binds both the classical Diffie-Hellman shared secret ($ss_{dh} = \text{X25519}(e_A, e_B)$) and the quantum-resistant lattice shared secret ($ss_{pq} = \text{ML-KEM}(ek_B, ct)$) into the native PQNoise BLAKE3 keyed XOF ratchet.
 - Even if a quantum adversary retrospectively solves the discrete logarithm problem on Curve25519, the session keys remain protected by the Module Learning With Errors (M-LWE) lattice problem of ML-KEM.
 - Conversely, if a future mathematical advance identifies unexpected structure in ML-KEM lattices, the 128-bit classical security margin of Curve25519 remains fully intact.
 
@@ -309,25 +309,25 @@ The ratchet gives forward secrecy only. A hash chain can be run forward, so an a
 - The header-protection, coverage-auth and obfuscation keys are not ratcheted. They reveal packet types and lengths, not payloads.
 - Keys are erased in place where yip holds them, including ring's copy inside each cipher. Copies the compiler or allocator left elsewhere are out of reach.
 
-### 20-Second Dual-Receive Grace Overlap
+### 15-Second Dual-Receive Grace Overlap
 
-In naive rekey implementations, switching keys simultaneously between two endpoints causes severe race conditions: in-flight packets sealed under the old key arrive after the receiver has installed the new key, resulting in decryption failures, packet loss, and TCP congestion collapse.
+If both ends switched keys at the same instant, packets sealed under the old key that are still in flight would fail to open at a receiver that has already moved to the new one.
 
-`yip` eliminates rekey drops via a **20-Second Dual-Receive Grace Overlap** ($t = 110\text{s} \dots 130\text{s}$):
+`yip` keeps the old epoch open for receiving for **15 s** after a switch (`PREVIOUS_EPOCH_GRACE_MS = 15_000` in [`bin/yipd/src/epoch.rs`](../bin/yipd/src/epoch.rs)):
 
 ```
-Time:        0s                       110s      120s      130s                 240s
-             |-------------------------|---------|---------|--------------------|
-Epoch N:     [====== Active (TX + RX) ======][= RX Grace =][Zeroized]
-                                       ^ Rekey Triggered
-Epoch N+1:                             [==== Active (TX + RX) =================>]
-                                       ^ Egress Switches to N+1
+             epoch N carries data ... rekey handshake completes (age 96-120 s)
+             |                                  |
+Epoch N:     [========= TX + RX ================][ RX only, 15 s ][retired]
+Epoch N+1:                                      [========= TX + RX ==========>
 ```
 
-1. **$t = 110\text{s}$ (Rekey Triggered)**: The initiator triggers a rekey handshake 10 seconds before nominal epoch expiration. Fresh session keys for Epoch $N+1$ are established.
-2. **Immediate Egress Switch**: Egress traffic immediately switches to sealing under Epoch $N+1$ keys.
-3. **Concurrent Dual-Receive Ingress**: For the next 20 seconds ($t = 110\text{s} \dots 130\text{s}$), the ingress data plane maintains both Epoch $N$ and Epoch $N+1$ decoders in memory. Inbound datagrams sealed under Epoch $N$ (due to network transit delay or reordering) are authenticated and decrypted by Epoch $N$'s decoder, while datagrams sealed under Epoch $N+1$ are handled by Epoch $N+1$'s decoder.
-4. **$t = 130\text{s}$ (Retirement & Zeroization)**: The grace deadline expires. Epoch $N$ is retired, and all associated key material is scrubbed from RAM.
+1. **Rekey**: once an epoch that has carried data is 96–120 s old (`REKEY_INTERVAL_MS = 120_000`, shortened per session by `rekey_interval_for`), a rekey handshake runs in the background while traffic keeps flowing.
+2. **Switch**: the initiator switches outbound to epoch $N+1$ when the handshake completes (`promote_from_rekey`); the responder switches when it first sees traffic under $N+1$ (`promote_next`).
+3. **Grace**: for the next 15 s the old epoch stays as receive-only `previous`, so datagrams sealed under $N$ that arrive late or reordered still open.
+4. **Retirement**: after the 15 s the old epoch is dropped and its keys are zeroized.
+
+The in-epoch key steps described above use the same 15 s window (`PHASE_GRACE_MS` in [`bin/yipd/src/dataplane.rs`](../bin/yipd/src/dataplane.rs)).
 
 ### Idempotent Rekey Handshake Resumption
 
@@ -399,7 +399,7 @@ Benchmark results from [`crates/yip-bench/mac-candidates-58.md`](../crates/yip-b
 For deployments subjected to aggressive UDP entropy analysis, the transport envelope in [`crates/yip-obf/src/lib.rs`](../crates/yip-obf/src/lib.rs) wraps data frames with dynamic padding and randomized keystreams:
 - **Per-Datagram Nonce**: Every obfuscated packet begins with an 8-byte cryptographic random nonce drawn from the OS CSPRNG.
 - **SipHash-2-4 Masking**: The packet type and 16-bit body length fields are encrypted via SipHash-CTR keyed with `derive_key(psk)`.
-- **Randomized Padding**: Trailing random bytes pad the datagram up to `OBF_MTU_BUDGET = 1200`, neutralizing packet length clustering and flow size fingerprinting.
+- **Randomized Padding**: Trailing random bytes pad the datagram up to `OBF_MTU_BUDGET = 1420` (handshakes; data packets get modest padding as room permits), which makes packet lengths less regular.
 - **Junk Datagram Injection**: Support for injecting decoy `JUNK_TYPE` frames during idle periods, frustrating passive statistical timing and packet interval classifiers.
 
 ### Authentic uTLS Browser Fingerprinting (`yip-utls`)
@@ -637,14 +637,14 @@ The table below provides a quick reference to all cryptographic algorithms, key 
 | Functional Block | Algorithm / Standard | Key / Token Size | Source Code Reference | Primary Security Objective |
 | :--- | :--- | :--- | :--- | :--- |
 | **PQ KEM** | NIST FIPS 203 ML-KEM-768 (Default) | `ek`: 1,184 B, `dk`: 2,400 B, `ct`: 1,088 B, `ss`: 32 B | [`crates/yip-crypto/src/lib.rs`](../crates/yip-crypto/src/lib.rs#L46-L118) | Quantum-safe key encapsulation (also ML-KEM-1024 & ML-KEM-512) |
-| **Modulus Check** | FIPS 203 §7.2 ByteDecode_12 | Modulus $q = 3329$ | [`crates/yip-crypto/src/lib.rs`](../crates/yip-crypto/src/lib.rs#L85-L96) | Input validation, attack prevention |
-| **Classical DH** | X25519 (RFC 7748) | 32 B Public, 32 B Private | [`crates/yip-crypto/src/lib.rs`](../crates/yip-crypto/src/lib.rs#L25-L44) | Classical 128-bit Diffie-Hellman |
+| **Modulus Check** | FIPS 203 §7.2 ByteDecode_12 | Modulus $q = 3329$ | [`crates/yip-crypto/src/lib.rs`](../crates/yip-crypto/src/lib.rs#L417-L440) | Input validation, attack prevention |
+| **Classical DH** | X25519 (RFC 7748) | 32 B Public, 32 B Private | [`crates/yip-crypto/src/lib.rs`](../crates/yip-crypto/src/lib.rs#L42-L49) | Classical 128-bit Diffie-Hellman |
 | **Noise Pattern** | `PQNoise_IKpsk2_25519_MLKEM768_ChaChaPoly_BLAKE3` | Transcript: 32 B | [`crates/yip-crypto/src/handshake.rs`](../crates/yip-crypto/src/handshake.rs) | 1-RTT mutual authentication & KDF (also ML-KEM-1024 & ML-KEM-512) |
-| **Data AEAD** | ChaCha20-Poly1305 (RFC 8439) | Key: 32 B, Nonce: 12 B, Tag: 16 B | [`crates/yip-crypto/src/lib.rs`](../crates/yip-crypto/src/lib.rs#L550-L649) | Inner payload confidentiality & integrity |
-| **Replay Window** | Monotonic Circular Bit Ring | 131,072 bits (16 KB) / 8,192 bits (1 KB) | [`crates/yip-crypto/src/lib.rs`](../crates/yip-crypto/src/lib.rs#L120-L297) | Anti-replay with zero false positives |
-| **Wire Codec** | SipHash-CTR Keystream | Key: 16 B, Header: 15 B | [`crates/yip-wire/src/lib.rs`](../crates/yip-wire/src/lib.rs#L61-L90) | Keyed header protection, zero magic bytes |
-| **Wire Tag** | SipHash-1-3 MAC | Key: 16 B, Tag: 8 B (64 bits) | [`crates/yip-wire/src/lib.rs`](../crates/yip-wire/src/lib.rs#L51-L60) | Unauthorized probe pre-filter (16.7 ns MAC at 63 B, isolated bench) |
-| **Epoch Ratchet** | Rekey Schedule (120s / 20s Grace) | Overlap: 20,000 ms | [`bin/yipd/src/epoch.rs`](../bin/yipd/src/epoch.rs#L14-L20) | Continuous forward secrecy, zero drop |
+| **Data AEAD** | ChaCha20-Poly1305 (RFC 8439) | Key: 32 B, Nonce: 12 B, Tag: 16 B | [`crates/yip-crypto/src/session.rs`](../crates/yip-crypto/src/session.rs#L314-L424) | Inner payload confidentiality & integrity |
+| **Replay Window** | Monotonic Circular Bit Ring | 131,072 bits (16 KB) / 8,192 bits (1 KB) | [`crates/yip-crypto/src/session.rs`](../crates/yip-crypto/src/session.rs#L113-L304) | Anti-replay with zero false positives |
+| **Wire Codec** | SipHash-CTR Keystream | Key: 16 B, Header: 15 B | [`crates/yip-wire/src/lib.rs`](../crates/yip-wire/src/lib.rs#L126-L142) | Keyed header protection, zero magic bytes |
+| **Wire Tag** | SipHash-1-3 MAC | Key: 16 B, Tag: 8 B (64 bits) | [`crates/yip-wire/src/lib.rs`](../crates/yip-wire/src/lib.rs#L114-L119) | Unauthorized probe pre-filter (16.7 ns MAC at 63 B, isolated bench) |
+| **Epoch Ratchet** | Rekey Schedule (96–120 s / 15 s Grace) | Overlap: 15,000 ms (`PREVIOUS_EPOCH_GRACE_MS`) | [`bin/yipd/src/epoch.rs`](../bin/yipd/src/epoch.rs#L14-L20) | Continuous forward secrecy, 15 s receive grace |
 | **Obfuscation** | `yip-obf` Envelope Masking | Nonce: 8 B, Key: 16 B | [`crates/yip-obf/src/lib.rs`](../crates/yip-obf/src/lib.rs#L85-L150) | DPI entropy & length randomization |
 | **Browser Mimicry** | Chrome 150 TLS Profile | JA4 match (JA3 varies per connection) | [`crates/yip-utls/src/hello.rs`](../crates/yip-utls/src/hello.rs) | Censorship bypass via browser mimicry |
 | **REALITY Front** | TLS 1.3 Certificate Borrowing | Auth Seal: 32 B in `legacy_session_id` | [`bin/yip-rendezvous/src/reality.rs`](../bin/yip-rendezvous/src/reality.rs) | Active probe redirection via TCP splicing |
@@ -661,7 +661,7 @@ OpenZiti, Netmaker, and `yip` all target zero-trust overlay networking, but they
 | Dimension | OpenZiti (`ziti` + `ziti-edge-tunnel`) | Netmaker (`netmaker` + `netclient`) | `yip` (`yipd` + `yip-ca`) |
 | :--- | :--- | :--- | :--- |
 | **Control & Trust Root** | Centralized Controller + X.509 PKI (classical ECDSA/RSA) issuing edge identities and policy ACLs | Centralized REST API + external MQTT broker (`mosquitto`) distributing WireGuard keys and ACLs | Offline root CA or decentralized **RFC 9591 FROST *t*-of-*n* Threshold CA** (ROAST Byzantine-resilient quorum) |
-| **Data-Plane Topology** | Controller + Edge Router fabric (traffic traverses edge router(s) for dial/bind mediation) | Direct P2P WireGuard mesh (kernel `wg` managed by `netclient`) with optional relay/egress gateway | **Direct P2P mesh** with rendezvous-coordinated UDP hole punching (no STUN or NAT-type detection) + optional blind encrypted relay fallback |
+| **Data-Plane Topology** | Controller + Edge Router fabric (traffic traverses edge router(s) for dial/bind mediation) | Direct P2P WireGuard mesh (kernel `wg` managed by `netclient`) with optional relay/egress gateway | **Direct P2P mesh** with rendezvous-coordinated UDP hole punching (no STUN; NAT classification against the relay and port prediction for predictable symmetric NATs) + optional blind encrypted relay fallback |
 | **Key Exchange & PQ** | Classical TLS/mTLS (X.509 certificates; no built-in ML-KEM hybrid) | Classical X25519 Noise_IK (standard WireGuard; no built-in ML-KEM hybrid) | **Hybrid Post-Quantum Noise** (`PQNoise_IKpsk2_25519_MLKEM768_ChaChaPoly_BLAKE3`) |
 | **Addressing & Anti-Spoofing** | Service-level DNS/IP interception (`intercept.v1` / `host.v1`) via `ziti-edge-tunnel` | Control-plane assigned IPv4/IPv6 with WireGuard `AllowedIPs` cryptokey routing | Cryptographic `fd00::/8` IPv6 (`BLAKE3-120`) + signed-cert/static IPv4 routing with strict ingress RPF |
 | **Loss Resilience** | TCP/TLS transport over underlay: vulnerable to TCP-over-TCP head-of-line blocking under packet loss | Unmitigated UDP/WireGuard: inner TCP collapses under 1–10% underlay loss | UDP datagram plane with **in-flight Cauchy RS-FEC** (`GF(256)`); see [05-benchmarking-and-performance.md](05-benchmarking-and-performance.md) for measured goodput under loss |

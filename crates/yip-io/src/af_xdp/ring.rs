@@ -349,6 +349,17 @@ impl<T: Copy> ConsRing<T> {
         n as usize
     }
 
+    /// The entry `back` places before the newest one the other side has
+    /// published (re-reading the producer index), without consuming it;
+    /// `None` when fewer than `back + 1` entries are waiting.
+    pub(crate) fn newest(&mut self, back: u32) -> Option<T> {
+        self.cached_prod = self.p.producer().load(Ordering::Acquire);
+        (back < cons_avail(self.cached_prod, self.cached_cons)).then(|| {
+            self.p
+                .read(self.cached_prod.wrapping_sub(1).wrapping_sub(back))
+        })
+    }
+
     /// Whether entries are waiting, re-reading the producer index.
     pub(crate) fn has_entries(&mut self) -> bool {
         if cons_avail(self.cached_prod, self.cached_cons) == 0 {

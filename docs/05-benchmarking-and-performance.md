@@ -23,6 +23,7 @@ For cryptographic threat modeling and anti-DPI verification, see [04-security-an
   - [10-Contender Comparative Benchmark Matrix (Clean vs. 5% Loss)](#10-contender-comparative-benchmark-matrix-clean-vs-5-loss)
 - [3. Hardware Testbed Methodologies & Architectures](#3-hardware-testbed-methodologies--architectures)
   - [Testbed 1: Multi-Region Cloud WAN (AWS Inter-Region)](#testbed-1-multi-region-cloud-wan-aws-inter-region)
+    - [The harness from #530 on (the next runs)](#the-harness-from-530-on-the-next-runs)
   - [Testbed 2: Multi-Core UMEM Microbenchmark (`af_xdp_scale`)](#testbed-2-multi-core-umem-microbenchmark-af_xdp_scale)
   - [Testbed 3: 10G Network Namespace Parity (Local Netns A/B)](#testbed-3-10g-network-namespace-parity-local-netns-ab)
 - [4. Vector Galois Field Arithmetic & Microbenchmarks](#4-vector-galois-field-arithmetic--microbenchmarks)
@@ -46,7 +47,7 @@ For cryptographic threat modeling and anti-DPI verification, see [04-security-an
 
 > [!IMPORTANT]
 > **Dispel the Myth: yip is NOT an AF_XDP-Only Dataplane**
-> `yip` does not require `AF_XDP`, eBPF or special NICs. The `AF_XDP` data path is opt-in (`driver=xdp`, #537); in copy mode it is slower than the kernel socket. The **Tier 1 Default Driver** uses standard Linux sockets (`epoll` + GSO/GRO + `recvmmsg`/`sendmmsg`). On a clean path yip is slower than kernel WireGuard: single-stream TCP median 214.9 against 401.15 Mbit/s over 24 EC2 WAN runs, and 1.05 against 2.71 Gbps in the netns head-to-head (Testbed 3).
+> `yip` does not require `AF_XDP`, eBPF or special NICs. The `AF_XDP` data path is opt-in (`driver=xdp`, #537); in copy mode it is expected to be slower than the kernel socket. The **Tier 1 Default Driver** uses standard Linux sockets (`epoll` + GSO/GRO + `recvmmsg`/`sendmmsg`). On a clean path yip is slower than kernel WireGuard: single-stream TCP median 214.9 against 401.15 Mbit/s over 24 EC2 WAN runs, and 1.05 against 2.71 Gbps in the netns head-to-head (Testbed 3).
 
 Evaluating a transport-layer overlay tunnel like `yip` requires a fundamentally different mental model than evaluating traditional point-to-point tunnels (such as kernel WireGuard or OpenVPN). Traditional tunnels treat the underlying IP transit network as a reliable, lossless pipe, delegating error recovery entirely to upper-layer protocols (primarily TCP). When transit links degrade, this delegation causes catastrophic performance collapse.
 
@@ -114,7 +115,7 @@ On a clean channel (no injected loss) between AWS `t3.small` instances (`us-east
 This difference is the intentional, mathematically necessary trade-off for userspace cryptographic encapsulation and proactive Reed-Solomon parity generation:
 1. **Userspace Context Switches:** TUN/socket buffer transfers across the kernel boundary (`read`/`write` or `recvmmsg`/`sendmmsg`).
 2. **Proactive Parity Overhead:** Allocating bandwidth to systematic FEC symbols.
-3. **Double Cryptographic Protection:** Noise-IK transport encryption alongside ChaCha20-Poly1305 header protection and SipHash-1-3 filtering.
+3. **Double Cryptographic Protection:** ChaCha20-Poly1305 payload encryption, a SipHash-1-3 header mask and a SipHash-1-3 tag that filters forged packets.
 
 **Under injected loss the order reverses** (TCP goodput, median of 24 runs, range in brackets):
 - At **1% loss**: WireGuard **2.25 Mbit/s** (1.6–3.5), `yip` **128.05 Mbit/s** (11.3–349.3).
@@ -194,13 +195,13 @@ Median, with min–max in brackets, of the 24 committed EC2 runs (AWS `t3.small`
 
 ### Universal Kernel Compatibility: Demystifying Driver Tiers
 
-`yip` does not require `AF_XDP`. `AF_XDP` is an opt-in Tier 3 data path (`driver=xdp`, #537); in copy mode it is slower than the kernel socket:
+`yip` does not require `AF_XDP`. `AF_XDP` is an opt-in Tier 3 data path (`driver=xdp`, #537); in copy mode it is expected to be slower than the kernel socket:
 
 | Driver Tier | Implementation | Kernel / Hardware Requirements | Measured Throughput | Privileges Required |
 | :--- | :--- | :--- | :---: | :--- |
 | **Tier 1 (Default)** | **Vectorized `epoll` + GSO/GRO** | Any Linux kernel 5.x+, commodity VPS | See the WAN table and Testbed 3 | `CAP_NET_ADMIN` (TUN) |
 | **Tier 2** | **`io_uring` Rings** (single-shot `recvmsg`, single-shard) | Linux kernel 6.x+, standard systems | Not measured | `CAP_NET_ADMIN` (TUN) |
-| **Tier 3 (Opt-in, #537)** | **`AF_XDP`** | `driver=xdp`, Linux 5.4+; copy mode slower than the kernel socket; zero-copy needs a driver with it (on EC2, Amazon's out-of-tree ENA driver) | Pending re-measurement (0.3.0 EC2 run) | Requires root / CAP_NET_ADMIN & eBPF |
+| **Tier 3 (Opt-in, #537)** | **`AF_XDP`** | `driver=xdp`, Linux 5.4+; copy mode expected to be slower than the kernel socket; zero-copy needs a driver with it (on EC2, Amazon's out-of-tree ENA driver) | Pending re-measurement (0.3.0 EC2 run) | Requires root / CAP_NET_ADMIN & eBPF |
 
 ---
 
@@ -225,8 +226,8 @@ To ensure rigorous, reproducible results free from benchmark gaming, `yip` is ev
 |                                      TESTBED TOPOLOGIES EVALUATED                                  |
 |                                                                                                    |
 |  [Testbed 1: Cloud WAN]                                                                            |
-|  AWS us-east-1 (Debian 13)  ==== Public Internet (~55 ms RTT) ===> AWS us-west-2 (Debian 13)       |
-|  - 1 vCPU, 2GB RAM, Netem Loss Sweep (0% -> 10%)                                                   |
+|  AWS us-east-1 (t3.small)   ==== Public Internet (~55 ms RTT) ===> AWS us-west-2 (t3.small)        |
+|  - Loss sweep (0% -> 10%)                                                                          |
 |                                                                                                    |
 |  [Testbed 2: Multi-Core UMEM Microbenchmark (af_xdp_scale)]                                        |
 |  Userspace only: no NIC, no AF_XDP socket (not the `driver=xdp` data path, #531)                    |
@@ -242,10 +243,10 @@ To ensure rigorous, reproducible results free from benchmark gaming, `yip` is ev
 
 The Cloud WAN testbed measures real-world performance over commodity cloud infrastructure subject to transit routing jitter, multi-tenant hypervisor scheduling, and strict vCPU limits.
 
-- **Host Instances & CPU Architecture:** Two AWS `t3.small` virtual machines powered by **Intel(R) Xeon(R) Platinum 8259CL (Cascade Lake) @ 2.50 GHz** (Turbo boost up to 3.10 GHz, 1 physical core / 2 vCPUs pinned, 2 GB DDR4 RAM, Nitro hypervisor, burstable CPU credit allocation).
-- **Regions & Base Transit:** Origin in AWS `us-east-1` (North Virginia), destination in AWS `us-west-2` (Oregon). Measured baseline round-trip time: **~55 ms RTT** (median idle 55.266 ms over 24 runs) across ~2,500 miles of public transcontinental fiber transit.
-- **NIC & Underlay Network Hardware:** AWS Elastic Network Adapter (ENA) operating with single Gbit burst baseline (up to 5 Gbps burst capacity), physical underlay MTU 1500 bytes.
-- **Operating System & Kernel:** Debian GNU/Linux 13 (Trixie), Linux kernel `6.12.63+deb13-cloud-amd64`.
+- **Host Instances:** Two AWS `t3.small` instances (burstable, 2 vCPUs per AWS's instance spec). The CPU model was not recorded.
+- **Regions & Base Transit:** Origin in AWS `us-east-1` (North Virginia), destination in AWS `us-west-2` (Oregon). Measured baseline round-trip time: **~55 ms RTT** (median idle 55.266 ms over 24 runs).
+- **NIC & Underlay Network Hardware:** AWS Elastic Network Adapter (ENA; `t3.small` is rated "up to 5 Gigabit" by AWS). The path MTU was not recorded; the tunnels ran at MTU 1380 (set by `wan/provision.sh` at the time).
+- **Operating System & Kernel:** Not recorded for the committed runs; `wan/aws-up.sh` then selected a Debian 12 AMI. The harness now records each host's kernel (`wan/run-wan-bench.sh`), and `wan/aws-up.sh` selects Ubuntu 24.04 unless `--ami-a`/`--ami-b` is given.
 - **System Tuning:** Socket buffer ceilings adjusted equally across all tunnels:
   ```sh
   sysctl -w net.core.rmem_max=16777216
@@ -264,7 +265,7 @@ The Cloud WAN testbed measures real-world performance over commodity cloud infra
   - `wireguard`: Linux in-tree kernel module (`wg0`), MTU 1380, default cryptographic parameters.
   - `openvpn`: Static-key tunnel, AES-256-GCM cipher, UDP transport, MTU 1380.
 - **Traffic Generation:** `iperf3` version 3.12 (TCP single-stream, TCP 4-stream, UDP 200M saturation) and sub-millisecond interval ICMP `ping` (`-c 100 -i 0.05`).
-- **Loss Injection Methodology:**
+- **Loss Injection Methodology** (the 24 committed runs; the harness has since changed, see [below](#the-harness-from-530-on-the-next-runs)):
   - Injected on Host A egress interface targeting destination IP Host B UDP port via Linux Traffic Control (`tc`) with 4-band `prio` qdisc:
     ```sh
     tc qdisc add dev eth0 root handle 1: prio bands 4 priomap 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0
@@ -277,6 +278,125 @@ The Cloud WAN testbed measures real-world performance over commodity cloud infra
 #### Run-to-Run Spread
 
 Single runs are not representative: across the 24 EC2 runs, yip's single-stream clean TCP ranged 92.3–312.9 Mbit/s and its 5%-loss goodput 12.4–348.1 Mbit/s. The runs span many commits as well as cloud variance. Read the medians and ranges in the table above, not one run.
+
+#### The harness from #530 on (the next runs)
+
+The 24 committed runs above were made with loss on host A's egress, where a GSO/TSO send passes
+netem whole and is dropped whole. The harness now drops single packets on the receiver and checks
+every step, so its runs are not comparable with those: `summary.csv` keeps them apart (their host
+pair is marked `(loss on the receiver)`), and the charts draw such a run from its own rows.
+
+`aws-up.sh` starts two hosts (default `c7i.2xlarge`, Ubuntu 24.04) in `us-east-1` and `us-west-2`;
+the security groups admit SSH from the runner and all traffic between the two hosts, nothing else.
+`provision.sh` builds `yipd` from the commit under test on host A, installs every contender with
+`setup-contenders.sh`, and applies the same tuning to both hosts:
+
+```sh
+net.core.rmem_max = net.core.wmem_max = 67108864
+net.ipv4.tcp_rmem = 4096 131072 67108864     # Linux's 6 MiB default caps one stream near
+net.ipv4.tcp_wmem = 4096 65536 67108864      # 800 Mbit/s at ~60 ms RTT, whatever the tunnel
+net.core.netdev_max_backlog = 10000
+net.core.default_qdisc = fq
+```
+
+`run-wan-bench.sh` then brings up **one tunnel at a time**, measures it, and stops it before the next,
+so no idle daemon competes for CPU. Coordinators (headscale, NetBird management, the ZeroTier
+controller, the Nebula lighthouse, the OpenZiti controller, the Netmaker server) run on host A. For
+each tunnel:
+
+- `iperf3` TCP, 1 and 4 streams, CUBIC;
+- `iperf3` UDP, 4 streams with no rate cap and 1200-byte datagrams (delivered rate, jitter, loss);
+- RTT idle and under a TCP load;
+- CPU on both hosts during a 4-stream run: all-core average **and the busiest core**, which shows
+  when a single-threaded tunnel is CPU-bound;
+- a **random-loss** sweep (0, 1, 3, 5, 10 %): `tc netem loss N%` drops each packet independently
+  on the **receiver's ingress** (`crates/yip-bench/wan/loss-lib.sh`): packets from the other host
+  are redirected to an ifb and netem sits on it, so it sees single frames after the NIC, never a
+  GSO/TSO batch, and SSH from host A is not touched. Receive offloads (GRO, GRO list, UDP GRO
+  forwarding, hardware GRO, LRO) are turned off on the receiver for the whole sweep, 0% step
+  included (so the tables' loss columns are all with GRO off, unlike the clean numbers), read
+  back, and restored afterwards; the run stops if the clean-up can't be confirmed (ifb, ingress
+  filter and offloads), and `teardown.sh` fails the same way. `LOSS_DIRS` picks the sweeps: `both`
+  (both directions, so ACKs are lost too; the default, and the headline in the README and the
+  charts; the benchmark step takes about 210 min on one host pair without retries, within the
+  workflow's 260-minute limit) or `ab` (A→B only, as in runs before #598, but now on single
+  packets); both sweeps together do not fit in one job;
+- a **burst-loss** sweep (1, 3, 5 % on average): netem's Gilbert-Elliott model (`loss gemodel`)
+  drops packets in runs averaging 4 packets, the way Wi-Fi, cellular and congested queues lose
+  them; a sequenced UDP probe measures the mean burst length actually produced;
+- every step is checked, in each direction: netem's measured loss within 20% (never below four
+  standard deviations) of the stated rate; no joined frames reaching netem (netem's `Sent` counts
+  a joined frame's segments, the ifb's own `tx_packets` one per skb, so the two must match); every
+  packet the filter redirected seen by netem; no drops outside netem on the receiver (NIC
+  `rx_dropped`/`rx_missed`/`rx_fifo`, on ENA the `*_allowance_exceeded` counters) or the sender
+  (root qdisc, `tx_dropped`, ENA allowances) beyond a limit fixed beforehand, for the receiver's and the sender's drops together: 10 %
+  of the stated loss, at least 0.01 % of the packets; a sender's qdisc or NIC drop counts as 64
+  packets, since it counts one per skb and a GSO send holds up to 64 (the raw skb count is
+  published too) (such drops depend on the contender, so they are always
+  published, `<sweep>_outside_drops`, and only void above that; a tenth of the stated loss moves
+  what a tunnel sees by half the tolerance netem's own rate gets); every offload explicitly `off` (unreadable counts as
+  not off); a driver counter that can't be read (no `ethtool -i`) voids too; and enough packets
+  to tell the stated rate from none. Probe traffic outside the tunnel (5 s) follows the TCP runs in each
+  step, before the counters are read, so a slow tunnel still gives netem enough packets; sent
+  after them, it shares no burst with the tunnel's packets and is not in the wire cost. A step
+  that fails is run once more, the same for every contender; if it fails again it is void (`void: <reason>` in
+  the tables, its numbers withheld; `netem-raw.tsv` has the counters and the checks made); a step
+  no TCP run survived reads `failed`, and the tables show how many of the runs completed. Before
+  any tunnel, a probe through each step's netem is checked against its rate and burst length
+  (`netem-calibration.tsv`, one retry); a step that still fails it is void for every tunnel, and
+  if the loss set-up itself fails the run stops (`provision.sh` and `run-wan-bench.sh` first
+  check that both hosts have ifb, netem and an ingress qdisc). Before each sweep a 20,000-packet
+  probe at 0% measures the path's own loss, published as `<sweep>_path_loss`; above 0.05 % it is
+  tried once more, and a path that still loses more voids that sweep. The charts break a line at
+  a void or failed step and mark it. Contenders that take frames before tc (AF_XDP, DPDK) are not
+  loss-tested. OpenVPN runs in user space (`--disable-dco` where it knows the option, the device
+  read back as `tun`; a DCO device fails its start). `aws-down.sh` finds the run's instances by
+  the session's ids and by the run's tag, asks AWS to terminate all of them in both regions
+  before waiting for any, retries by itself, and exits non-zero, keeping the
+  session file, until all are confirmed terminated (an unreadable session fails too); the
+  workflow runs it before anything else after the benchmark, and gives the benchmark its own time
+  limit so it fits. A benchmark step that hits its limit or is cancelled still has its results
+  reduced, marked incomplete and uploaded with the raw files, and no
+  results pull request is opened. The instances power off, and so terminate, by themselves after
+  `--max-lifetime-min` (400) minutes. A manual dispatch with `trial` set is a trial run: it may
+  set `max_lifetime_min` (10 to 400) and `only` (contender names from `contenders.sh`), opens no
+  results pull request, and uploads its files as `wan-benchmark-trial` with a `TRIAL.txt`
+  marker (written as soon as the inputs are checked); a trial cut off early has its tables marked
+  incomplete. Without `trial` both stay at their defaults. `trial-inputs.sh` checks the inputs,
+  which reach it only through the environment. Mode `aws-poweroff` (a trial, lifetime at most
+  60 min) tests the timed power-off itself: it starts the pair, provisions and measures nothing,
+  and `aws-poweroff-check.sh` reads the instances' state, sending no terminate request, until both
+  have terminated by themselves or the lifetime plus 10 minutes has passed; it fails unless both
+  are `terminated` with `Client.InstanceInitiatedShutdown`, and writes `poweroff-trial.tsv` (host,
+  state, reason, minutes; no ids or addresses). `aws-down.sh` runs after it in every case. By hand:
+  `bash aws-up.sh --max-lifetime-min 10 && bash aws-poweroff-check.sh --teardown`, where
+  `--teardown` runs `aws-down.sh` when the check ends for any reason, Ctrl-C or a mistyped option included. In a GitHub job every host address, the runner's address
+  and each generated password or token is masked before its first use, ssh's messages and AWS
+  errors reach the log without addresses, account id or user name, and the session file is kept
+  out of the artifact;
+- at every loss step: loss and RTT p50/p99 seen by ping inside the tunnel, single-stream TCP
+  goodput, and the **wire cost**: bytes A sent toward B (an nftables counter at OUTPUT, before
+  netem drops anything) per byte iperf3 delivered. It shows what FEC parity, retransmissions and
+  encapsulation cost in bandwidth.
+
+`yip` runs twice: with its defaults for one peer (`shards = 1`, threaded pipeline) and with
+`shards = 4` (the sharded multi-core data plane), both at the 1380-byte overlay MTU the other
+point-to-point tunnels use. The facts file of each run records every tunnel's version, MTU and
+path (direct or relayed). A tunnel that ended up relayed never sees the injected loss, so its loss
+rows are left out rather than shown as loss-immune. OpenZiti carries no ICMP, so its ping rows are
+empty.
+
+##### What the loss numbers do and do not show
+
+- **Random loss is FEC's best case.** Independent drops leave most blocks with one or two missing
+  packets, which a few parity packets rebuild. Bursts take out several packets of one block at
+  once and can exceed its parity, so FEC recovers less. Read the random-loss figures as an upper
+  bound and the burst-loss figures as closer to real links; both are reported.
+- **Repair data costs bandwidth.** yip sends parity alongside data and raises the parity ratio as
+  loss rises. Goodput counts only delivered bytes; the wire-cost rows show how many bytes went on
+  the wire for each one, so a gain in goodput can be weighed against the extra traffic.
+- **Netem loss is stationary**: a fixed rate for the whole step, in both directions (or A→B only
+  with `LOSS_DIRS=ab`). Real loss varies over time.
 
 #### TCP Congestion Control Dynamics: CUBIC vs. BBR and the Mathis Formula
 
@@ -333,8 +453,8 @@ Unlike loss-based CUBIC, BBR (Bottleneck Bandwidth and Round-trip propagation ti
 
 The Local Network Namespace Parity testbed removes cross-cloud internet transit variance, allowing direct, deterministic side-by-side comparison between the Linux in-kernel WireGuard module and `yipd`.
 
-- **Host Platform & CPU Architecture:** AMD Ryzen 5 7640U w/ Radeon 760M Graphics (6 physical cores / 12 threads @ 4.30 GHz base / up to 4.90 GHz boost, 16 MB L3 cache, AVX-512 & AVX2 support), Linux 6.12 x86_64 multi-core system.
-- **Namespace Topology:** Two network namespaces (`wg_ns_a` ↔ `wg_ns_b`) interconnected via a high-speed virtual Ethernet (`veth`) pair (`10.44.0.1/24` ↔ `10.44.0.2/24`), no `txqueuelen` or MTU set by the harness.
+- **Host Platform:** AMD Ryzen 5 7640U dev box (AVX-512 and AVX2). The kernel version was not recorded.
+- **Namespace Topology:** Two network namespaces (`wg_ns_a` ↔ `wg_ns_b`) interconnected via a high-speed virtual Ethernet (`veth`) pair (`10.44.0.1/24` ↔ `10.44.0.2/24`), at the time no `txqueuelen` or MTU set by the harness.
 - **TCP Congestion Control:** Linux default CUBIC (`net.ipv4.tcp_congestion_control = cubic`), queuing discipline `fq_codel`.
 - **Interface Bindings & MTU Sizing:**
   - Kernel WireGuard: `wg0` (`10.88.0.1/24` ↔ `10.88.0.2/24`), default MTU.
@@ -530,8 +650,9 @@ $EDITOR wan.env   # Specify HOST_A, HOST_B, SSH_KEY, and user
 # Execute the complete automated benchmark matrix
 ./run-wan-bench.sh
 
-# Collect results, append to history.csv, and update RESULTS.md
-./collect.sh
+# Collect this run's results (the folder run-wan-bench.sh named), append to
+# history.csv, and update RESULTS.md
+./collect.sh "$(cat results/.current-run)"
 
 # Teardown tunnels and clean up network namespaces
 ./teardown.sh
@@ -578,7 +699,7 @@ driver = epoll
 
 ### AF_XDP Driver & UMEM Memory Alignment
 
-`driver=xdp` (or `xdp=true`, `--xdp`) is opt-in (#537); in copy mode it is slower than the kernel socket. Each RX queue of `xdp_ifname` gets an AF_XDP socket with a 16 MiB UMEM (4096 chunks of 4 KiB), so match the queue count (`ethtool -L`) to `shards`. See [02-configuration.md](02-configuration.md#af_xdp-data-path-driverxdp) for what it bypasses and [06-troubleshooting.md](06-troubleshooting.md) for checking it.
+`driver=xdp` (or `xdp=true`, `--xdp`) is opt-in (#537); in copy mode it is expected to be slower than the kernel socket. Each RX queue of `xdp_ifname` gets an AF_XDP socket with a 16 MiB UMEM (4096 chunks of 4 KiB), so match the queue count (`ethtool -L`) to `shards`. See [02-configuration.md](02-configuration.md#af_xdp-data-path-driverxdp) for what it bypasses and [06-troubleshooting.md](06-troubleshooting.md) for checking it.
 
 ### CPU Core Pinning, NUMA Node Binding & IRQ Affinity
 

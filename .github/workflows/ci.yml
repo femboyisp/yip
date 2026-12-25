@@ -3,12 +3,15 @@ name: CI
 on:
   push:
     branches: [main]
-    paths-ignore:
-      - 'crates/yip-bench/RESULTS.md'
-      - 'crates/yip-bench/wan/results/**'
-      - 'assets/**'
-      - '**.md'
-      - 'docs/**'
+    # Docs only. CONTRIBUTING.md counts as code: a test reads it.
+    paths:
+      - '**'
+      - '!crates/yip-bench/RESULTS.md'
+      - '!crates/yip-bench/wan/results/**'
+      - '!assets/**'
+      - '!**.md'
+      - '!docs/**'
+      - 'CONTRIBUTING.md'
   pull_request:
   workflow_dispatch:
 
@@ -43,9 +46,10 @@ jobs:
         run: |
           code=true
           if [ "${{ github.event_name }}" = pull_request ] &&
-             files="$(git diff --name-only "origin/${{ github.base_ref }}...HEAD")" &&
+             files="$(git diff --name-only --no-renames "origin/${{ github.base_ref }}...HEAD")" &&
              [ -n "$files" ] &&
-             ! grep -qvE '^(crates/yip-bench/RESULTS\.md|crates/yip-bench/wan/results/|assets/|docs/)|\.md$' <<<"$files"; then
+             ! grep -qvE '^(crates/yip-bench/RESULTS\.md|crates/yip-bench/wan/results/|assets/|docs/)|\.md$' <<<"$files" &&
+             ! grep -qxF CONTRIBUTING.md <<<"$files"; then
             code=false
           fi
           echo "code=$code" | tee -a "$GITHUB_OUTPUT"
@@ -53,7 +57,7 @@ jobs:
   changelog:
     needs: changes
     name: Enforce CHANGELOG update
-    if: needs.changes.outputs.code == 'true' && (github.event_name == 'pull_request')
+    if: ${{ !cancelled() && (needs.changes.result != 'success' || needs.changes.outputs.code != 'false') && github.event_name == 'pull_request' }}
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
@@ -69,10 +73,12 @@ jobs:
           fi
 
   # A docs-only pull request still has its yipd configs checked against the
-  # parser (#567): build-test, which runs this test otherwise, is skipped.
+  # parser (#567), and its benchmark figures against the measured data:
+  # build-test, which runs these otherwise, is skipped. It runs too when the
+  # `changes` job failed, as the other gated jobs do.
   docs-config-keys:
     needs: changes
-    if: needs.changes.outputs.code != 'true'
+    if: ${{ !cancelled() && (needs.changes.result != 'success' || needs.changes.outputs.code != 'true') }}
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
@@ -94,12 +100,25 @@ jobs:
           sudo apt-get install -y --no-install-recommends cmake clang libclang-dev pkg-config
       - name: Every yipd config in the docs parses
         run: scripts/require-tests.sh -- cargo test -p yipd --test config_files_test
+      - name: Benchmark graphs and the wire-format diagram match the data (README, RESULTS.md, assets)
+        run: |
+          python3 crates/yip-bench/generate-graphs.py --check
+          python3 crates/yip-bench/generate-wire-format.py --check
+          python3 crates/yip-bench/tests/test_graphs.py
+          bash crates/yip-bench/wan/tests/test-check-measured.sh
+          python3 crates/yip-bench/wan/check_measured.py
 
   build-test:
     needs: changes
-    if: needs.changes.outputs.code == 'true'
+    if: ${{ !cancelled() && (needs.changes.result != 'success' || needs.changes.outputs.code != 'false') }}
     runs-on: ubuntu-24.04
     steps:
+      # A required check: it must not pass when the `changes` job did not.
+      - name: The changes job succeeded
+        if: needs.changes.result != 'success'
+        run: |
+          echo "::error::the changes job ended with '${{ needs.changes.result }}'; run the workflow again"
+          exit 1
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
         with:
@@ -123,8 +142,12 @@ jobs:
         run: cargo fmt --all -- --check
       - name: Verify benchmark graphs and wire-format diagram are up-to-date
         run: |
+          python3 crates/yip-bench/tests/test_graphs.py
           python3 crates/yip-bench/generate-graphs.py --check
           python3 crates/yip-bench/generate-wire-format.py --check
+          python3 -m unittest discover -s crates/yip-bench/tests -p 'test_wire_format.py'
+      - name: Markdown links and anchors resolve
+        run: python3 scripts/check-md-links.py
       - name: Benchmark charts and WAN tables come from measured data only
         run: |
           python3 crates/yip-bench/tests/test_graphs.py
@@ -139,6 +162,16 @@ jobs:
         run: cargo clippy --workspace --all-targets -- -D warnings
       - name: Build
         run: cargo build --workspace
+      # The SIMD kernel tests skip a kernel the CPU lacks; show which ones ran.
+      - name: CPU features for the SIMD kernel tests
+        run: |
+          for f in ssse3 avx2 avx512f avx512bw gfni; do
+            if grep -m1 '^flags' /proc/cpuinfo | grep -qw "$f"; then
+              echo "$f: yes"
+            else
+              echo "$f: no (its kernel tests skip)"
+            fi
+          done
       - name: Test
         # This job runs as root in a container without netns/`ip` tooling, so the
         # root-gated netns/netem integration tests must skip here (they have
@@ -196,7 +229,7 @@ jobs:
               return 1
             fi
           }
-          miri 53 --package yip-wire --package yip-verify
+          miri 55 --package yip-wire --package yip-verify
           miri 10 --package yip-crypto --test symmetric_tests --test zeroize_tests -- --skip test_zeroize_pq_decaps_key_on_drop
           miri 1 --package yip-crypto --test adaptive_replay_test -- test_adaptive_replay_profile_sizing_and_promotion
           miri 26 --package yip-crypto --lib -- replay_window promote_to_high_throughput split_wire_counter session::growing_tests session::layout_tests session::sized_tests --skip a_session_knows_who_shares_its_replay --skip a_session_reports_its_replay_size --skip a_wrong_size_drops_but_never_accepts_a_replay --skip sized_to_the_peer_accepts_each_counter_once --skip forged_frame_does_not_advance_replay_window
@@ -216,7 +249,7 @@ jobs:
   # NETEM_REAL=1 fails it rather than skipping when netem can't run.
   netem-real:
     needs: changes
-    if: needs.changes.outputs.code == 'true'
+    if: ${{ !cancelled() && (needs.changes.result != 'success' || needs.changes.outputs.code != 'false') }}
     name: Benchmark netem profiles keep their stated rates (real netem, root)
     runs-on: ubuntu-24.04
     timeout-minutes: 20
@@ -234,11 +267,80 @@ jobs:
       - name: test-netem-lib.sh as root, real netem required
         run: sudo env NETEM_REAL=1 bash crates/yip-bench/tests/test-netem-lib.sh
 
+  # The only CI run of the NEON GF(256) kernel: release.yml cross-builds aarch64
+  # but runs nothing on it. GitHub's standard arm64 runners are free for public
+  # repositories.
+  test-aarch64:
+    needs: changes
+    if: ${{ !cancelled() && (needs.changes.result != 'success' || needs.changes.outputs.code != 'false') }}
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Cache Cargo registry and build artifacts
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry/index/
+            ~/.cargo/registry/cache/
+            ~/.cargo/git/db/
+            target/
+          key: ${{ runner.os }}-arm64-transport-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-arm64-transport-
+      - name: CPU features for the SIMD kernel tests
+        run: |
+          uname -m
+          grep -m1 '^Features' /proc/cpuinfo
+          grep -m1 '^Features' /proc/cpuinfo | grep -qw asimd || {
+            echo "::error::no asimd (NEON) on this runner; the NEON kernel test would fail"
+            exit 1
+          }
+      - name: yip-transport tests (NEON kernel included)
+        run: scripts/require-tests.sh -- cargo test -p yip-transport
+      # One call per test: `--each` counts passing tests per test binary, so a
+      # single call with two filters would pass if only one of them matched.
+      - name: The NEON kernel tests ran
+        run: |
+          for t in rs_simd::tests::test_mul_add_neon_matches_scalar \
+                   rs_simd::tests::test_every_kernel_at_unaligned_offsets_matches_scalar; do
+            scripts/require-tests.sh --each -- cargo test -p yip-transport --lib -- --exact "$t"
+          done
+
+  wan-harness:
+    needs: changes
+    if: ${{ !cancelled() && (needs.changes.result != 'success' || needs.changes.outputs.code != 'false') }}
+    name: WAN harness (mocked AWS teardown, loss injection on real netem/ifb, root)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install iproute2, ethtool, iperf3, python3
+        run: |
+          sudo rm -f /etc/apt/sources.list.d/microsoft-prod.* && sudo apt-get update
+          sudo apt-get install -y --no-install-recommends iproute2 ethtool iperf3 python3 kmod
+          # ifb ships in linux-modules-extra on some runner kernels; the job fails if a module won't load.
+          sudo apt-get install -y --no-install-recommends "linux-modules-extra-$(uname -r)" || true
+          sudo modprobe -a sch_netem ifb veth
+      - name: test-aws-harness-args.sh (aws-up/aws-down against a mocked AWS CLI)
+        run: bash crates/yip-bench/wan/tests/test-aws-harness-args.sh
+      - name: test-wan-harness.sh (address scrubbing, git-ignored logs, OpenVPN DCO, results tables)
+        run: bash crates/yip-bench/wan/tests/test-wan-harness.sh
+      - name: test-wan-loss.sh as root, real netem and ifb required
+        run: sudo env WAN_LOSS_REAL=1 bash crates/yip-bench/wan/tests/test-wan-loss.sh
+
   shear:
     needs: changes
-    if: needs.changes.outputs.code == 'true'
+    if: ${{ !cancelled() && (needs.changes.result != 'success' || needs.changes.outputs.code != 'false') }}
     runs-on: ubuntu-24.04
     steps:
+      # A required check: it must not pass when the `changes` job did not.
+      - name: The changes job succeeded
+        if: needs.changes.result != 'success'
+        run: |
+          echo "::error::the changes job ended with '${{ needs.changes.result }}'; run the workflow again"
+          exit 1
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       # Installed with cargo rather than a prebuilt-binary action.
@@ -254,9 +356,15 @@ jobs:
 
   deny:
     needs: changes
-    if: needs.changes.outputs.code == 'true'
+    if: ${{ !cancelled() && (needs.changes.result != 'success' || needs.changes.outputs.code != 'false') }}
     runs-on: ubuntu-24.04
     steps:
+      # A required check: it must not pass when the `changes` job did not.
+      - name: The changes job succeeded
+        if: needs.changes.result != 'success'
+        run: |
+          echo "::error::the changes job ended with '${{ needs.changes.result }}'; run the workflow again"
+          exit 1
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       # Installed and run with cargo rather than cargo-deny-action (same

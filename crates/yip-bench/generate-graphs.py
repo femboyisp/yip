@@ -5,10 +5,16 @@ generate-graphs.py
 Deterministic vector SVG benchmark charts for yip, drawn only from measured data:
   1. assets/bench-throughput-loss.svg  TCP goodput vs injected loss (WAN runs)
   2. assets/bench-fec-recovery.svg     effective loss vs injected loss (WAN runs)
+  3. assets/bench-clean-matrix.svg     clean-path TCP throughput, every tunnel
+                                       of the latest run (wan/results/<run>/wan.csv)
 
-Both read crates/yip-bench/wan/results/summary.csv (wan/reduce_runs.py over every
-committed results/<run>/wan.csv) and plot the median of every run with its
-min-max range. Only tunnels that were measured are drawn; nothing is filled in.
+The loss charts read crates/yip-bench/wan/results/summary.csv (wan/reduce_runs.py
+over every committed results/<run>/wan.csv) and plot the median of every run
+with its min-max range. A run with the receiver-side loss sweep (#530: netem on
+the receiver's ingress, checked at every step) is drawn from its own rows in
+its results/<run>/wan.csv instead: summary.csv keeps only numbers, so it can't show a step
+that was voided or failed, and the method is not comparable with the older
+runs. Only tunnels that were measured are drawn; nothing is filled in.
 
 Styled to match the yipmesh.tech (yip-www) production OLED dark theme.
 Standard library only. Strict determinism (fixed-precision floats, sorted keys, no timestamps).
@@ -17,6 +23,7 @@ Standard library only. Strict determinism (fixed-precision floats, sorted keys, 
 import argparse
 import csv
 import math
+import re
 from pathlib import Path
 import subprocess
 import sys
@@ -57,6 +64,39 @@ COLOR_OPENVPN = "#ef4444"      # Crimson Red (Userspace OpenSSL tun0)
 COLOR_BASELINE = "#737373"     # Slate Gray (Unencapsulated Baseline IP)
 
 DEFAULT_WAN_SUMMARY = Path(__file__).resolve().parent / "wan" / "results" / "summary.csv"
+BENCH_DIR = Path(__file__).resolve().parent
+sys.path.insert(0, str(BENCH_DIR / "wan"))
+from reduce_runs import receiver_side as _rows_receiver_side  # noqa: E402
+DEFAULT_WAN_RESULTS = BENCH_DIR / "wan" / "results"
+
+# One fixed style per tunnel name, so a tunnel looks the same in every chart.
+# (label, color, dasharray, stroke width)
+TUNNEL_STYLE = {
+    "yip":          ("yip", COLOR_YIP, "", 3.5),
+    "yip-sharded":  ("yip (4 shards)", "#ffb070", "6,2", 3.0),
+    "yip-obf":      ("yip (obfuscated)", "#ff8c42", "2,2", 2.4),
+    "yip-quic":     ("yip (QUIC transport)", "#ffa366", "8,3", 2.4),
+    "yip-uring":    ("yip (io_uring)", "#e65c00", "4,2", 2.4),
+    "yip-xdp":      ("yip (AF_XDP, generic)", "#cc5200", "1,2", 2.4),
+    "wireguard":    ("WireGuard (kernel)", "#38bdf8", "", 2.2),
+    "wireguard-go": ("wireguard-go", "#06b6d4", "3,2", 1.8),
+    "amneziawg":    ("AmneziaWG", "#14b8a6", "4,2", 1.8),
+    "tailscale":    ("Tailscale", "#6366f1", "6,3", 1.8),
+    "netbird":      ("NetBird", "#ec4899", "5,2", 1.8),
+    "nebula":       ("Nebula", "#a855f7", "5,3", 1.8),
+    "zerotier":     ("ZeroTier", "#eab308", "4,3", 1.8),
+    "n2n":          ("n2n", "#84cc16", "3,3", 1.8),
+    "openziti":     ("OpenZiti", "#10b981", "6,2", 1.8),
+    "netmaker":     ("Netmaker", "#f472b6", "2,3", 1.8),
+    "openvpn":      ("OpenVPN", "#ef4444", "2,2", 1.8),
+    "baseline":     ("No tunnel (baseline)", "#737373", "4,4", 1.5),
+}
+# Drawing order: background series first, yip last (on top).
+TUNNEL_ORDER = [
+    "baseline", "openvpn", "netmaker", "n2n", "zerotier", "nebula", "openziti",
+    "wireguard-go", "amneziawg", "netbird", "tailscale", "wireguard",
+    "yip-xdp", "yip-uring", "yip-quic", "yip-obf", "yip-sharded", "yip",
+]
 
 
 class SvgCanvas:
@@ -373,6 +413,394 @@ def _wan_chart(data: dict, profile_key: str, title: str, y_title: str,
     return canvas.render()
 
 
+
+# ── the latest run, from its own results/<run>/wan.csv ───────────────────────
+
+def _num(v):
+    """A measured number, or None for an empty / NA / unparsable cell."""
+    try:
+        f = float(v)
+    except (TypeError, ValueError):
+        return None
+    return f if math.isfinite(f) else None
+
+
+RUN_DIR_RE = re.compile(r"^[0-9]{8}T[0-9]{6}Z$")
+
+
+def latest_run_csv(results_dir: Path):
+    """The newest run's wan.csv: run folders are named by UTC timestamp, so
+    the last by name. Each folder is one run, so two runs on the same commit
+    and hosts are never read as one. A wan.csv with no rows (a run that
+    stopped before measuring) is skipped. None if there is no run."""
+    if not results_dir.is_dir():
+        return None
+    runs = sorted((d for d in results_dir.iterdir()
+                   if RUN_DIR_RE.match(d.name) and (d / "wan.csv").is_file()), reverse=True)
+    for d in runs:
+        with (d / "wan.csv").open("r", encoding="utf-8", newline="") as f:
+            if next(csv.DictReader(f), None) is not None:
+                return d / "wan.csv"
+    return None
+
+
+def load_wan_run(path):
+    """Every row of one run's wan.csv. Returns None if there is no data."""
+    if path is None or not path.exists():
+        return None
+    with path.open("r", encoding="utf-8", newline="") as f:
+        rows = list(csv.DictReader(f))
+    if not rows:
+        return None
+    return {
+        "rows": rows,
+        "commit": rows[-1]["commit"],
+        "hosts": rows[-1]["host_pair"],
+        "date": min(r["ts"] for r in rows)[:10],
+        "source": f"crates/yip-bench/wan/results/{path.parent.name}/wan.csv",
+    }
+
+
+def wan_loss_series(run, profile: str):
+    """{tunnel: {loss_pct: value}} for one loss-sweep profile."""
+    out = {}
+    if run is None:
+        return out
+    for r in run["rows"]:
+        if r["profile"] != profile or not r["param"].startswith("injected="):
+            continue
+        try:
+            pct = int(r["param"][len("injected="):].removesuffix("pct"))
+        except ValueError:
+            continue
+        v = _num(r["value"])
+        if v is not None:
+            out.setdefault(r["tunnel"], {})[pct] = v
+    return out
+
+
+def wan_value(run, tunnel: str, profile: str, param: str):
+    if run is None:
+        return None
+    for r in run["rows"]:
+        if r["tunnel"] == tunnel and r["profile"] == profile and r["param"] == param:
+            return _num(r["value"])
+    return None
+
+
+def provenance(run, source: str) -> str:
+    return f"Measured {run['date']} \u00b7 {run['hosts']} \u00b7 yip {run['commit']} \u00b7 {source}"
+
+
+# ── layout helpers ──────────────────────────────────────────────────────────
+
+
+# ── layout helpers for the per-run charts ───────────────────────────────────
+
+WIDTH = 920
+PLOT_LEFT = 80.0
+PLOT_RIGHT = 890.0
+
+
+def _fmt(v: float) -> str:
+    if v >= 100:
+        return f"{v:.0f}"
+    if v >= 10:
+        return f"{v:.1f}".rstrip("0").rstrip(".")
+    return f"{v:.2f}".rstrip("0").rstrip(".")
+
+
+def nice_linear_ticks(vmax: float, n: int = 6):
+    if vmax <= 0:
+        vmax = 1.0
+    raw = vmax / n
+    mag = 10 ** math.floor(math.log10(raw))
+    step = next(m * mag for m in (1, 2, 2.5, 5, 10) if m * mag >= raw)
+    top = math.ceil(vmax / step) * step
+    count = int(round(top / step))
+    return [round(i * step, 6) for i in range(count + 1)]
+
+
+def log_ticks(vmin: float, vmax: float):
+    lo = math.floor(math.log10(vmin))
+    hi = math.ceil(math.log10(vmax))
+    if hi == lo:
+        hi += 1
+    ticks = []
+    for e in range(lo, hi + 1):
+        for m in (1, 2, 5):
+            t = m * 10 ** e
+            if 10 ** lo <= t <= 10 ** hi:
+                ticks.append(round(t, 6))
+    return ticks, 10 ** lo, 10 ** hi
+
+
+def draw_header(canvas, title: str, subtitle: str):
+    canvas.text(32.0, 34.0, title, fill=COLOR_TEXT_MAIN, font_size=16, font_weight="bold")
+    canvas.text(32.0, 53.0, subtitle, fill=COLOR_TEXT_MUTED, font_size=10.5, font_family=FONT_MONO)
+
+
+def draw_legend(canvas, items, top: float) -> float:
+    """items: [(label, color, dash, width)]. Wraps to the plot width.
+    Returns the y below the legend."""
+    x, y = PLOT_LEFT, top
+    for label, color, dash, width in items:
+        w = len(label) * 6.4 + 40.0
+        if x + w > PLOT_RIGHT and x > PLOT_LEFT:
+            x, y = PLOT_LEFT, y + 20.0
+        canvas.line(x, y, x + 18.0, y, stroke=color, stroke_width=width, stroke_dasharray=dash)
+        canvas.circle(x + 9.0, y, 3.2, fill=color)
+        canvas.text(x + 24.0, y + 4.0, label, fill=COLOR_TEXT_MAIN, font_size=10, font_weight="600")
+        x += w
+    return y + 22.0
+
+
+def draw_footer(canvas, y: float, text: str):
+    canvas.text(PLOT_LEFT, y, text, fill=COLOR_TEXT_DIM, font_size=10, font_family=FONT_MONO)
+
+
+def placeholder_chart(title: str, message: str, how: str) -> str:
+    canvas = SvgCanvas(width=WIDTH, height=220)
+    draw_header(canvas, title, "No measured data in the repository yet")
+    canvas.rect(PLOT_LEFT, 80.0, PLOT_RIGHT - PLOT_LEFT, 100.0, rx=6.0,
+                fill=COLOR_SURFACE, stroke=COLOR_BORDER)
+    canvas.text(WIDTH / 2.0, 122.0, message, fill=COLOR_TEXT_MUTED, font_size=12,
+                text_anchor="middle")
+    canvas.text(WIDTH / 2.0, 148.0, how, fill=COLOR_TEXT_DIM, font_size=10.5,
+                font_family=FONT_MONO, text_anchor="middle")
+    return canvas.render()
+
+
+def line_chart(title, subtitle, series, styles, order, xs, x_label, y_label,
+               footer, log=False, x_fmt=lambda x: f"{x}%", y_unit="", gaps=None):
+    """series: {name: {x: y}}. Only names present in series are drawn.
+    gaps: {name: {x: "void" | "failed"}}, steps that have no value on purpose.
+    A line never runs across an x without a value: it breaks there, and a
+    gap is marked with an "x" (and its word) on the x axis in the line's
+    colour."""
+    gaps = gaps or {}
+    names = [n for n in order if n in series and series[n]]
+    names += sorted(n for n in series if n not in order and series[n])
+    legend_items = [styles.get(n, (n, COLOR_TEXT_MUTED, "", 1.6)) for n in reversed(names)]
+    # A tunnel with no value at all, because every step was void or failed, is
+    # listed as having no valid steps, not left out.
+    void_only = [n for n in order if n in gaps and gaps[n] and n not in names]
+    void_only += sorted(n for n in gaps if gaps[n] and n not in order and n not in names)
+    for n in void_only:
+        label, color, dash, width = styles.get(n, (n, COLOR_TEXT_MUTED, "", 1.6))
+        legend_items.append((f"{label} (no valid steps)", color, dash, width))
+
+    canvas = SvgCanvas(width=WIDTH, height=0)
+    draw_header(canvas, title, subtitle)
+    plot_top = draw_legend(canvas, legend_items, 80.0) + 8.0
+    plot_bottom = plot_top + 300.0
+    canvas.height = int(plot_bottom + 80.0)
+
+    values = [v for n in names for v in series[n].values()]
+    if log:
+        positive = [v for v in values if v > 0] or [1.0]
+        ticks, y_min, y_max = log_ticks(min(positive), max(positive))
+
+        def to_y(v):
+            v = max(v, y_min)
+            norm = (math.log10(v) - math.log10(y_min)) / (math.log10(y_max) - math.log10(y_min))
+            return plot_bottom - norm * (plot_bottom - plot_top)
+    else:
+        ticks = nice_linear_ticks(max(values) * 1.05 if values else 1.0)
+        y_max = ticks[-1]
+
+        def to_y(v):
+            return plot_bottom - (v / y_max) * (plot_bottom - plot_top)
+
+    for t in ticks:
+        y = to_y(t)
+        canvas.line(PLOT_LEFT, y, PLOT_RIGHT, y, stroke=COLOR_GRID, stroke_width=1.0)
+        canvas.text(PLOT_LEFT - 8.0, y + 4.0, f"{_fmt(t)}{y_unit}", fill=COLOR_TEXT_MUTED,
+                    font_size=10, font_family=FONT_MONO, text_anchor="end")
+
+    n = len(xs)
+    step = (PLOT_RIGHT - PLOT_LEFT) / (n - 1) if n > 1 else 0.0
+    x_pos = {x: PLOT_LEFT + i * step for i, x in enumerate(xs)}
+    for x in xs:
+        canvas.line(x_pos[x], plot_top, x_pos[x], plot_bottom, stroke=COLOR_GRID, stroke_width=1.0)
+        canvas.text(x_pos[x], plot_bottom + 18.0, x_fmt(x), fill=COLOR_TEXT_MUTED,
+                    font_size=11, font_family=FONT_MONO, text_anchor="middle")
+
+    canvas.text((PLOT_LEFT + PLOT_RIGHT) / 2.0, plot_bottom + 38.0, x_label,
+                fill=COLOR_TEXT_MAIN, font_size=11, font_weight="600", text_anchor="middle")
+    mid = (plot_top + plot_bottom) / 2.0
+    canvas.text(24.0, mid, y_label, fill=COLOR_TEXT_MAIN, font_size=11, font_weight="600",
+                text_anchor="middle", extra_attrs=f'transform="rotate(-90 24.00 {mid:.2f})"')
+
+    for name in names:
+        label, color, dash, width = styles.get(name, (name, COLOR_TEXT_MUTED, "", 1.6))
+        pts = [(x_pos[x], to_y(series[name][x])) for x in xs if x in series[name]]
+        run = []
+        for x in xs + [None]:
+            if x is not None and x in series[name]:
+                run.append((x_pos[x], to_y(series[name][x])))
+                continue
+            if len(run) >= 2:
+                canvas.polyline(run, stroke=color, stroke_width=width, stroke_dasharray=dash)
+            run = []
+        for x, why in sorted((x, w) for x, w in gaps.get(name, {}).items() if x in x_pos):
+            gy = plot_bottom - 6.0 - 11.0 * (names.index(name) % 4)
+            canvas.text(x_pos[x], gy, f"\u00d7 {why}", fill=color, font_size=9,
+                        font_family=FONT_MONO, text_anchor="middle")
+        primary = name in ("yip", "yip-sharded") or (name not in TUNNEL_STYLE and name == "af_xdp")
+        for px, py in pts:
+            canvas.circle(px, py, 4.5 if primary else 3.0, fill=color,
+                          stroke=COLOR_BG, stroke_width=1.5)
+        if name == "yip":
+            for x in xs:
+                if x in series[name]:
+                    canvas.text(x_pos[x], to_y(series[name][x]) - 10.0, _fmt(series[name][x]),
+                                fill=COLOR_YIP_HOVER, font_size=10, font_weight="bold",
+                                text_anchor="middle")
+
+    draw_footer(canvas, plot_bottom + 62.0, footer)
+    return canvas.render()
+
+
+# ── per-run charts ──────────────────────────────────────────────────────────
+
+WAN_HOW = "Run crates/yip-bench/wan (aws-up.sh, provision.sh, run-wan-bench.sh, collect.sh)"
+
+
+def _wan_subtitle(run, what: str) -> str:
+    rtt = wan_value(run, "baseline", "latency", "idle")
+    rtt_s = f", {rtt:.1f} ms idle RTT" if rtt is not None else ""
+    return f"{run['hosts']}{rtt_s} \u00b7 {what}"
+
+
+def generate_clean_matrix_chart(run) -> str:
+    title = "Clean-Path TCP Throughput, Every Tunnel Measured"
+    one = {}
+    four = {}
+    if run is not None:
+        for r in run["rows"]:
+            if r["profile"] != "tcp_throughput":
+                continue
+            v = _num(r["value"])
+            if v is None:
+                continue
+            if r["param"] == "streams=1":
+                one[r["tunnel"]] = v
+            elif r["param"] == "streams=4":
+                four[r["tunnel"]] = v
+    tunnels = sorted(set(one) | set(four), key=lambda t: (-one.get(t, four.get(t, 0.0)), t))
+    if not tunnels:
+        return placeholder_chart(title, "No clean-path TCP rows in the latest WAN run.", WAN_HOW)
+
+    row_h = 34.0
+    plot_top = 104.0
+    plot_bottom = plot_top + row_h * len(tunnels)
+    canvas = SvgCanvas(width=WIDTH, height=int(plot_bottom + 70.0))
+    draw_header(canvas, title, _wan_subtitle(run, "iperf3, 0% injected loss"))
+    draw_legend(canvas, [("1 stream", COLOR_TEXT_MAIN, "", 6.0),
+                         ("4 streams", COLOR_TEXT_DIM, "", 6.0)], 80.0)
+
+    bar_left = PLOT_LEFT + 100.0
+    bar_right = PLOT_RIGHT - 60.0
+    vmax = max(list(one.values()) + list(four.values()))
+    ticks = nice_linear_ticks(vmax)
+    scale = (bar_right - bar_left) / ticks[-1]
+    for t in ticks:
+        x = bar_left + t * scale
+        canvas.line(x, plot_top - 4.0, x, plot_bottom, stroke=COLOR_GRID, stroke_width=1.0)
+        canvas.text(x, plot_bottom + 16.0, _fmt(t), fill=COLOR_TEXT_MUTED, font_size=10,
+                    font_family=FONT_MONO, text_anchor="middle")
+    canvas.text((bar_left + bar_right) / 2.0, plot_bottom + 34.0, "Mbit/s",
+                fill=COLOR_TEXT_MAIN, font_size=11, font_weight="600", text_anchor="middle")
+
+    for i, t in enumerate(tunnels):
+        label, color, _, _ = TUNNEL_STYLE.get(t, (t, COLOR_TEXT_MUTED, "", 1.6))
+        y = plot_top + i * row_h
+        canvas.text(bar_left - 10.0, y + 18.0, label, fill=COLOR_TEXT_MAIN, font_size=11,
+                    font_weight="bold" if t == "yip" else "600", text_anchor="end")
+        if t in one:
+            w = one[t] * scale
+            canvas.rect(bar_left, y + 4.0, w, 12.0, rx=2.0, fill=color)
+            canvas.text(bar_left + w + 6.0, y + 14.0, _fmt(one[t]), fill=COLOR_TEXT_MUTED,
+                        font_size=10, font_family=FONT_MONO)
+        if t in four:
+            w = four[t] * scale
+            canvas.rect(bar_left, y + 18.0, w, 10.0, rx=2.0, fill=color, opacity=0.45)
+            canvas.text(bar_left + w + 6.0, y + 27.0, _fmt(four[t]), fill=COLOR_TEXT_DIM,
+                        font_size=9, font_family=FONT_MONO)
+    draw_footer(canvas, plot_bottom + 56.0, provenance(run, run["source"]))
+    return canvas.render()
+
+
+def wan_loss_pick(run, base: str):
+    """The headline loss series: both directions (the "s" sweep: sloss_*)
+    when the run has it, else A->B only (loss_*). Returns (series, both)."""
+    both = wan_loss_series(run, "s" + base)
+    if both:
+        return both, True
+    return wan_loss_series(run, base), False
+
+
+def wan_loss_gaps(run, base: str, both: bool):
+    """{tunnel: {loss_pct: "void" | "failed"}} for the sweep wan_loss_pick
+    chose: steps voided by a check, and (for TCP figures) steps no TCP run
+    survived."""
+    prefix = ("s" if both else "") + base.split("_", 1)[0]
+    kinds = {"void": "void"}
+    if base.endswith(("goodput", "wire_cost")):
+        kinds["failed"] = "failed"
+    out = {}
+    if run is None:
+        return out
+    for r in run["rows"]:
+        k = r["profile"][len(prefix) + 1:] if r["profile"].startswith(prefix + "_") else None
+        if k not in kinds or not r["param"].startswith("injected="):
+            continue
+        try:
+            pct = int(r["param"][len("injected="):].removesuffix("pct"))
+        except ValueError:
+            continue
+        out.setdefault(r["tunnel"], {})[pct] = kinds[k]
+    return out
+
+
+def _loss_where(both: bool, what: str) -> str:
+    if both:
+        return what + ", netem loss on each receiver's ingress, both directions, receive offloads off"
+    return what + ", netem loss on the outer A\u2192B path"
+
+
+def _loss_levels(series, gaps=None):
+    return sorted({x for s in series.values() for x in s} | {x for g in (gaps or {}).values() for x in g})
+
+
+def run_throughput_loss_chart(run) -> str:
+    title = "WAN TCP Goodput vs Injected Packet Loss"
+    series, both = wan_loss_pick(run, "loss_goodput")
+    gaps = wan_loss_gaps(run, "loss_goodput", both)
+    if not series:
+        return placeholder_chart(title, "No loss-sweep goodput rows in the latest WAN run.", WAN_HOW)
+    return line_chart(
+        title, _wan_subtitle(run, _loss_where(both, "iperf3 1 stream")),
+        series, TUNNEL_STYLE, TUNNEL_ORDER, _loss_levels(series, gaps),
+        "Injected packet loss on the outer path", "TCP goodput (Mbit/s, log scale)",
+        provenance(run, run["source"]), log=True, gaps=gaps)
+
+
+def run_fec_recovery_chart(run) -> str:
+    title = "Effective Loss Seen Inside the Tunnel"
+    series, both = wan_loss_pick(run, "loss_effective")
+    gaps = wan_loss_gaps(run, "loss_effective", both)
+    if not series:
+        return placeholder_chart(title, "No effective-loss rows in the latest WAN run.", WAN_HOW)
+    return line_chart(
+        title, _wan_subtitle(run, "ping loss through the tunnel vs loss injected outside it"
+                             + (" (both directions, receive offloads off)" if both else "")),
+        series, TUNNEL_STYLE, TUNNEL_ORDER, _loss_levels(series, gaps),
+        "Injected packet loss on the outer path", "Packet loss inside the tunnel (%)",
+        provenance(run, run["source"]), y_unit="%", gaps=gaps)
+
+
 def generate_throughput_loss_chart(data: dict | None = None) -> str:
     """
     Generates assets/bench-throughput-loss.svg: TCP goodput (log scale) per
@@ -399,6 +827,33 @@ def generate_fec_recovery_chart(data: dict | None = None) -> str:
         footer="Ping loss through each tunnel. Runs span several commits. Source: wan/results/summary.csv.")
 
 
+def receiver_side(run) -> bool:
+    """True for a run made with the receiver-side loss sweep (#530); the same
+    rule reduce_runs.py uses to keep it apart in summary.csv."""
+    return run is not None and _rows_receiver_side(run["rows"])
+
+
+def build_targets(repo_root: Path):
+    """{svg path: content}. The loss charts come from the latest run when it is
+    a receiver-side run, else from summary.csv (median of every run)."""
+    bench = repo_root / "crates" / "yip-bench"
+    assets_dir = repo_root / "assets"
+    run = load_wan_run(latest_run_csv(bench / "wan" / "results"))
+    targets = {assets_dir / "bench-clean-matrix.svg": generate_clean_matrix_chart(run)}
+    if receiver_side(run):
+        targets[assets_dir / "bench-throughput-loss.svg"] = run_throughput_loss_chart(run)
+        targets[assets_dir / "bench-fec-recovery.svg"] = run_fec_recovery_chart(run)
+        return targets
+    wan_summary_path = bench / "wan" / "results" / "summary.csv"
+    if not wan_summary_path.exists():
+        print(f"Error: WAN summary CSV missing: {wan_summary_path}", file=sys.stderr)
+        sys.exit(1)
+    wan_data = load_wan_summary(wan_summary_path)
+    targets[assets_dir / "bench-throughput-loss.svg"] = generate_throughput_loss_chart(wan_data)
+    targets[assets_dir / "bench-fec-recovery.svg"] = generate_fec_recovery_chart(wan_data)
+    return targets
+
+
 def main():
     parser = argparse.ArgumentParser(description="Deterministic SVG benchmark graph generator.")
     parser.add_argument("--check", action="store_true",
@@ -412,19 +867,8 @@ def main():
     else:
         repo_root = Path(__file__).resolve().parent.parent.parent
 
-    wan_summary_path = repo_root / "crates" / "yip-bench" / "wan" / "results" / "summary.csv"
     assets_dir = repo_root / "assets"
-
-    if not wan_summary_path.exists():
-        print(f"Error: WAN summary CSV missing: {wan_summary_path}", file=sys.stderr)
-        sys.exit(1)
-
-    wan_data = load_wan_summary(wan_summary_path)
-
-    targets = {
-        assets_dir / "bench-throughput-loss.svg": generate_throughput_loss_chart(wan_data),
-        assets_dir / "bench-fec-recovery.svg": generate_fec_recovery_chart(wan_data),
-    }
+    targets = build_targets(repo_root)
 
     # Validate generated XML syntax
     for path, content in targets.items():
@@ -466,8 +910,11 @@ def main():
         path.write_text(content, encoding="utf-8")
         print(f"Generated {path}")
 
-        # Rasterize PNG
+        # Rasterize PNG, for the charts that ship one (bench-clean-matrix
+        # has none).
         png_path = path.with_suffix(".png")
+        if not png_path.exists():
+            continue
         for cmd in ["magick", "convert"]:
             try:
                 subprocess.run([cmd, "-density", "192", str(path), str(png_path)],

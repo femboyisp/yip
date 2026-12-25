@@ -101,6 +101,9 @@ in
     (mkIf cfg.enable {
       boot.kernelModules = [ "tun" ];
 
+      # yipctl (and yipd, yip-ca) on PATH for the control socket.
+      environment.systemPackages = [ cfg.package ];
+
       # Members of `yip` may use yipd's control socket without root.
       users.groups.yip = { };
       users.groups.yip-operators = { };

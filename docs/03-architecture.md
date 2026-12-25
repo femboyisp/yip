@@ -34,7 +34,7 @@ For automated benchmarks, performance analysis, and tuning, see [testing-and-ben
   - [Symmetric Flow Hashing & Strict FIFO Ordering](#symmetric-flow-hashing--strict-fifo-ordering)
   - [NUMA Awareness & CPU Core Pinning](#numa-awareness--cpu-core-pinning)
   - [Parallel Cryptographic Worker Pool Subsystem](#parallel-cryptographic-worker-pool-subsystem)
-- [5. Kernel-Bypass Data Plane Driver Engines](#5-kernel-bypass-data-plane-driver-engines)
+- [5. Universal Data Plane Driver Engines: Standard Sockets, io_uring, and AF_XDP](#5-universal-data-plane-driver-engines-standard-sockets-io_uring-and-af_xdp)
   - [Driver Engine Capabilities & Performance Matrix](#driver-engine-capabilities--performance-matrix)
   - [Engine 1: Standard Vectorized Socket Engine (`sendmmsg` / `recvmmsg` + GSO)](#engine-1-standard-vectorized-socket-engine-sendmmsg--recvmmsg--gso)
   - [Engine 2: `io_uring` Asynchronous Engine](#engine-2-io_uring-asynchronous-engine)
@@ -122,11 +122,12 @@ The `yip` codebase is organized into modular Rust crates with strict interface b
 | [`crates/yip-mesh`](../crates/yip-mesh) | Primary unified SDK facade crate exposing modular feature flags (`crypto`, `wire`, `transport`, `membership`, `device`, `io`, etc.). | `#![forbid(unsafe_code)]` |
 | [`crates/yip-crypto`](../crates/yip-crypto) | Native zero-alloc PQNoise-IKpsk2 state machine, ML-KEM-768/1024/512 post-quantum KDF, BLAKE3 ratchets, ChaCha20-Poly1305 AEAD, sliding replay window. | `#![forbid(unsafe_code)]` |
 | [`crates/yip-wire`](../crates/yip-wire) | Frame serialization, SipHash-1-3 coverage authentication, keyed header obfuscation. | `#![forbid(unsafe_code)]` |
-| [`crates/yip-transport`](../crates/yip-transport) | Flow classification, GF(256) Cauchy Reed-Solomon FEC, RLNC codec (library only; `yipd` does not use it), thin ARQ, PLPMTU discovery. | `#![deny(unsafe_code)]`, with `unsafe` allowed in `rs.rs` and `rs_simd.rs` (SIMD GF(256) kernels) |
+| [`crates/yip-transport`](../crates/yip-transport) | Flow classification, GF(256) Cauchy Reed-Solomon FEC, RLNC codec (library only; `yipd` does not use it), thin ARQ, PLPMTU discovery. | `#![deny(unsafe_code)]`; `unsafe` only in `rs_simd` (SIMD GF(256) kernels and their dispatch) |
 | [`crates/yip-membership`](../crates/yip-membership) | Cryptographic identity certificates, RootSets, epidemic anti-entropy gossip, and TAI64N replay freshness. | `#![forbid(unsafe_code)]` |
 | [`crates/yip-device`](../crates/yip-device) | Multi-queue Linux TUN/TAP device provisioning, ioctl allocation, MTU negotiation. | Encapsulated |
 | [`crates/yip-io`](../crates/yip-io) | Vectorized `recvmmsg`/`sendmmsg`, GSO batching, `io_uring` driver, opt-in AF_XDP driver, lock-free SPSC rings. | Contains `unsafe` (syscalls, rings); not externally audited |
-| [`crates/yip-rendezvous`](../crates/yip-rendezvous) | Rendezvous and relay control protocol: node-id derivation, wire `Message` codec, server state machine. No NAT-type classification or port prediction. | `#![forbid(unsafe_code)]` |
+| [`crates/yip-rendezvous`](../crates/yip-rendezvous) | Rendezvous and relay control protocol: node-id derivation, wire `Message` codec, server state machine, NAT classification probes (`Reflect`/`Reflected`) and signed NAT observations (`NatObs`). | `#![forbid(unsafe_code)]` |
+| [`crates/yip-dns`](../crates/yip-dns) | Zero-I/O DNS wire codec and split-DNS query router. | `#![forbid(unsafe_code)]` |
 | [`crates/yip-obf`](../crates/yip-obf) | Steganographic framing, SipHash-CTR masking, DAITA length quantization, and stochastic cover bursts. | `#![forbid(unsafe_code)]` |
 | [`crates/yip-utls`](../crates/yip-utls) | TLS 1.3 Chrome ClientHello mimicry, ML-KEM-768 hybrid KEX, and REALITY active-probe camouflage. | `#![forbid(unsafe_code)]` |
 | [`bin/yipd`](../bin/yipd) | Core routing daemon, CLI management, configuration parsing, multi-core worker thread sharding. | Application |
@@ -134,7 +135,7 @@ The `yip` codebase is organized into modular Rust crates with strict interface b
 | [`bin/yip-ctrl`](../bin/yip-ctrl) | Self-hosted coordination service: single-writer SQLite WAL store, in-memory presence, dual-stack IPAM, and resumable per-node NDJSON delta sync. | `#![forbid(unsafe_code)]` |
 | [`bin/yip-rendezvous`](../bin/yip-rendezvous) | Blind relay rendezvous daemon, authenticated relay Trojan front, and REALITY TCP splicing proxy. | Application |
 
-> **Kani proofs are not run in CI.** [`crates/yip-transport/src/rs_simd_kani.rs`](../crates/yip-transport/src/rs_simd_kani.rs) holds Kani harnesses (`#[cfg(kani)]`) checking that scalar models of the GFNI matrices and nibble tables (`eval_gfni_affine`, `eval_nibble_lookup`) match scalar `gf256::mul`; they do not check the SIMD intrinsics themselves. No CI job runs them; run them locally with the Kani verifier installed: `cargo kani -p yip-transport`. The exhaustive unit tests in the same file do run under `cargo test`.
+> **Kani proofs.** [`crates/yip-transport/src/rs_simd_kani.rs`](../crates/yip-transport/src/rs_simd_kani.rs) holds Kani harnesses (`#[cfg(kani)]`) checking `gf256::mul` against a shift-and-xor multiply, every byte the SIMD kernels load from the compile-time nibble and GFNI tables, scalar models of the GFNI and nibble-shuffle instructions, and the scalar fallback row; they do not check the SIMD intrinsics themselves, which Kani cannot run. [`.github/workflows/kani.yml`](../.github/workflows/kani.yml) runs them on pull requests that touch those files, on matching pushes to `main`, and weekly. The exhaustive unit tests in the same file run under `cargo test`.
 
 ---
 
@@ -161,7 +162,7 @@ Encapsulate against Responder static ML-KEM ek_B:
   (ct, ss_pq) = pq_encaps(ek_B)
 Noise Step: e, es, s, ss, skem
 Ratchet: MixKey(ss_pq) -> k_3
-                      Message 1: Init (Flight 1: 1,185+ B)
+                      Message 1: Init (1,214+ B, ends in mac1)
                       ---------------------------->
                                                        Parse e_A, decrypt s_A
                                                        Decapsulate: ss_pq = pq_decaps(dk_B, ct)
@@ -181,14 +182,14 @@ Split: (CipherState_Tx, CipherState_Rx)
 
 To achieve post-quantum confidentiality without requiring multi-round key exchange or out-of-band pre-handshakes, the Initiator encapsulates against the Responder's known static ML-KEM encapsulation key (`ek_B`) directly in Message 1 (`skem` token). The resulting ML-KEM ciphertext `ct` is transmitted inside Message 1 immediately following the encrypted static key:
 - **Zero Round-Trip Penalty**: Full classical and post-quantum forward secrecy established in a single RTT ($1.0 \times \text{RTT}$).
-- **FIPS 203 §7.2 Compliance**: Every received ML-KEM encapsulation key and ciphertext undergoes strict modulus range verification ($c_i < 3329$) and IND-CCA2 implicit rejection on tampering.
+- **FIPS 203 §7.2 Compliance**: The responder's encapsulation key is modulus-checked ($c_i < 3329$) before encapsulation; a tampered ciphertext gets ML-KEM's implicit rejection (IND-CCA2).
 - **Configurable Parameter Sets**: Defaults to `mlkem768` (NIST Category 3, 128-bit quantum security margin), with full support for `mlkem1024` (NIST Category 5) and `mlkem512` (NIST Category 1).
 
 ### Handshake Wire Message Breakdown
 
-Handshake packets are designed to fit strictly within the MTU budget (`OBF_MTU_BUDGET = 1,200` bytes) for `mlkem768` and `mlkem512` to prevent IP fragmentation on paths with restricted MTUs:
+A flight over 1,400 bytes (or the transport's limit) is split into `HandshakeFrag` packets; with `obf_psk`, handshakes are padded up to `OBF_MTU_BUDGET = 1420` bytes where they fit. A membership certificate adds its own, varying length:
 
-#### Message 1 (Initiator $\to$ Responder): 1,185 Bytes Base for ML-KEM-768 (~1,349 Bytes with Certificate)
+#### Message 1 (Initiator $\to$ Responder): 1,214 Bytes for ML-KEM-768, plus the Certificate
 
 ```text
  0                   1                   2                   3
@@ -206,16 +207,21 @@ Handshake packets are designed to fit strictly within the MTU budget (`OBF_MTU_B
 |                   (768 B for ML-KEM-512)                      |
 |                                                               |
 +-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+
-|       Encrypted Payload (Admission Cert) + Poly1305 (16+ B)   |
+|  Encrypted Payload: Form (1 B) + TAI64N (12 B) + Cert (if any)|
+|                       + Poly1305 Tag (16 B)                   |
++-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+
+|            mac1 (16 B, keyed from the responder's key)        |
 +-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+
 ```
 
-*Base Framing*:
-- `mlkem768` (Default): 1 + 32 + 48 + 1,088 + 16 = 1,185 Bytes
-- `mlkem1024`: 1 + 32 + 48 + 1,568 + 16 = 1,665 Bytes
-- `mlkem512`: 1 + 32 + 48 + 768 + 16 = 865 Bytes
+*Without a certificate* (handshake v2, #566):
+- `mlkem768` (Default): 1 + 32 + 48 + 1,088 + 13 + 16 + 16 = 1,214 Bytes
+- `mlkem1024`: 1 + 32 + 48 + 1,568 + 13 + 16 + 16 = 1,694 Bytes
+- `mlkem512`: 1 + 32 + 48 + 768 + 13 + 16 + 16 = 894 Bytes
 
-#### Message 2 (Responder $\to$ Initiator): 49 Bytes Base (~213 Bytes with Certificate)
+A retry with a cookie (`HandshakeInitCookie`) carries the 24-byte cookie twice, in the clear after the type byte and inside the payload: 48 bytes more.
+
+#### Message 2 (Responder $\to$ Initiator): 49 Bytes, plus Certificate and Seen Address When Membership Is On
 
 ```text
  0                   1                   2                   3
@@ -235,28 +241,27 @@ Handshake packets are designed to fit strictly within the MTU budget (`OBF_MTU_B
 
 To guarantee forward secrecy and protect against key compromise over long-lived sessions, every data and control key a session uses, idle or not, is replaced within about 120 s of its last use (15 s grace for reordered packets), when both peers run this version. With an older peer, including the Android `yip_core` engine, keys last until the next full handshake, up to about 10 minutes while idle. This is forward secrecy only; the threat model lists what it does not cover. A full post-quantum handshake also runs within 120 s of data, or every 10 minutes while idle, which is what recovers a session after a key compromise (see [the threat model](04-security-and-threat-model.md#continuous-forward-secrecy--cadence)).
 
-Traditional VPN architectures suffer from packet drops or head-of-line stalls during rekeying due to synchronization delays. `yip` solves this with a **20-Second Dual-Receive Grace Overlap**:
+If both ends switched keys at the same instant, packets still in flight under the old key would fail to open. `yip` keeps the old epoch open for receiving for **15 s** after a switch (`PREVIOUS_EPOCH_GRACE_MS` in [`bin/yipd/src/epoch.rs`](../bin/yipd/src/epoch.rs)):
 
 ```
-Time (s)     0s                       110s      120s      130s                 240s
-             |-------------------------|---------|---------|--------------------|
-Epoch N:     [====== Active (TX + RX) ======][= RX Grace =][Zeroize]
-                                       ^ Rekey Initiated
-Epoch N+1:                             [==== Active (TX + RX) =================>]
-                                       ^ Egress Switches to N+1
+             epoch N carries data ... rekey handshake completes (age 96-120 s)
+             |                                  |
+Epoch N:     [========= TX + RX ================][ RX only, 15 s ][retired]
+Epoch N+1:                                      [========= TX + RX ==========>
 ```
 
-1. **$t = 0\text{s}$**: Epoch $N$ is established; traffic transmits and receives under Epoch $N$ keys.
-2. **$t = 110\text{s}$**: The rekey timer triggers a background Noise handshake. Epoch $N+1$ keys are derived. Egress traffic immediately switches to Epoch $N+1$.
-3. **$t = 110\text{s} \dots 130\text{s}$ (Overlap Window)**: The ingress data plane concurrently accepts and authenticates datagrams stamped with Epoch $N$ or Epoch $N+1$. Late-arriving, reordered, or buffered packets from Epoch $N$ are processed without decryption failure.
-4. **$t = 130\text{s}$**: Epoch $N$ key material is explicitly zeroized from RAM via [`zeroize::ZeroizeOnDrop`](https://docs.rs/zeroize).
+1. Once an epoch that has carried data is 96–120 s old (`REKEY_INTERVAL_MS = 120_000`, shortened per session by `rekey_interval_for`), a background Noise handshake derives epoch $N+1$.
+2. The initiator switches outbound to $N+1$ when the handshake completes; the responder when the first datagram under $N+1$ opens.
+3. For the next 15 s, epoch $N$ stays receive-only, so late or reordered datagrams under it still open.
+4. Then epoch $N$ is dropped and its keys are zeroized ([`zeroize::ZeroizeOnDrop`](https://docs.rs/zeroize)).
 
 ### Topology Orchestration & Blind Relay Signaling
 
 When peers cannot achieve direct point-to-point UDP connectivity due to asymmetric or carrier-grade NATs (CGNAT), the control plane handles path migration automatically:
-- **Reflexive Address Learning**: In the handshake response a peer reports the source address it saw (#527); a node publishes that address once two distinct authenticated peers agree on it ([`bin/yipd/src/reflexive.rs`](../bin/yipd/src/reflexive.rs)). There is no STUN client, NAT-type classification or port prediction.
+- **NAT classification & port prediction**: yipd probes its primary UDP relay (and the relay's second port and address, `--nat-alt-port`/`--nat-alt-ip`) to classify its NAT's RFC 4787 mapping and filtering (`yipctl nat`). A node whose NAT has an endpoint-dependent mapping sends the public addresses its new mappings got (at most 8) to its relays as a separate signed message (`NatObs`), not as part of its registration record; the relay passes it, with the member's certificate, to the members that look that node up and to the node they look up. When the mappings move by the same small step (at most 64 ports), a cone peer that filters by port opens its own NAT toward up to 16 predicted ports, at most 20 datagrams a second. A node that another member looked up opens its NAT toward it with one junk datagram and answers its handshake rather than starting its own for up to 1.5 s (once per peer in 10 s; the punch window starts after the wait), so its first connection starts up to 1.5 s later when that handshake never comes. A node that gave up on a peer for the relay before the peer came online tries a direct path again when the peer looks it up (once per peer in 10 s), and a relayed session stays up until a direct session the peer started works (the peer sends on it directly); a session already on the relay is not retried. Two symmetric NATs go to the relay at once. See [NAT classification](02-configuration.md#nat-classification-and-port-prediction).
+- **Reflexive Address Learning**: In the handshake response a peer reports the source address it saw (#527); a node publishes that address once two distinct authenticated peers agree on it ([`bin/yipd/src/reflexive.rs`](../bin/yipd/src/reflexive.rs)).
 - **Blind Relaying**: If direct hole punching fails, traffic falls back to an authenticated, end-to-end encrypted relay server ([`crates/yip-rendezvous`](../crates/yip-rendezvous)). Relays forward opaque encrypted datagrams without possessing decryption keys.
-- **Dynamic Roaming**: When a mobile peer switches network paths (e.g., Wi-Fi to cellular), the data plane validates the peer's authenticating tag and automatically updates the remote endpoint mapping without renegotiating the Noise session.
+- **Dynamic Roaming**: When a mobile peer switches network paths (e.g., Wi-Fi to cellular), an authenticated packet from the new address (IP and port) only makes it a candidate: yipd sends a sealed challenge there and moves the peer's traffic once the answer comes back from that same address, without renegotiating the Noise session (#576, [`bin/yipd/src/peer_manager/roam.rs`](../bin/yipd/src/peer_manager/roam.rs)).
 
 ### Relay Assignment, Moves & Roots Trust (`yip-ctrl`)
 
@@ -510,7 +515,7 @@ yipd --crypto-workers 4 /etc/yip/yipd.conf
 
 > [!IMPORTANT]
 > **Universal Compatibility First: You Do NOT Need AF_XDP**
-> `yip` does not require `AF_XDP`, eBPF or special NICs. The `AF_XDP` data path is opt-in (`driver=xdp`, #537); in copy mode it is slower than the kernel socket. The **Tier 1 Default Driver** uses standard Linux sockets (`epoll` + GSO/GRO + `recvmmsg`/`sendmmsg`). Measured tunnel throughput is below WireGuard's: in the WAN run, median of 24 runs, yip 214.9 Mbit/s against WireGuard 401.15 Mbit/s (single TCP stream, `crates/yip-bench/wan/results/summary.csv`); the netns head-to-head (`run-netns-wireguard-comp.sh`) is pending: re-run with committed output.
+> `yip` does not require `AF_XDP`, eBPF or special NICs. The `AF_XDP` data path is opt-in (`driver=xdp`, #537); in copy mode it is expected to be slower than the kernel socket. The **Tier 1 Default Driver** uses standard Linux sockets (`epoll` + GSO/GRO + `recvmmsg`/`sendmmsg`). Measured tunnel throughput is below WireGuard's: in the WAN run, median of 24 runs, yip 214.9 Mbit/s against WireGuard 401.15 Mbit/s (single TCP stream, `crates/yip-bench/wan/results/summary.csv`); the netns head-to-head (`run-netns-wireguard-comp.sh`) is pending: re-run with committed output.
 
 `yip` supports three interchangeable datapath driver backends within [`crates/yip-io`](../crates/yip-io). The protocol logic remains identical across all backends.
 
@@ -558,7 +563,7 @@ The `io_uring` engine ([`crates/yip-io/src/uring.rs`](../crates/yip-io/src/uring
 ### Engine 3: AF_XDP (XSK) Zero-Copy Engine
 
 > [!WARNING]
-> **Opt-in (`driver=xdp`, #537).** In copy mode it is slower than the kernel socket. The `yipd` data path ([`crates/yip-io/src/af_xdp/path.rs`](../crates/yip-io/src/af_xdp/path.rs)) gives each socket a pre-faulted, unlocked UMEM of 4,096 chunks of 4 KiB (16 MiB) and copies each received datagram out of its chunk. The `UmemSlab`, lazy-paging and `mlock` options described below are library primitives used by the `af_xdp_scale` microbenchmark, not by `yipd`.
+> **Opt-in (`driver=xdp`, #537).** In copy mode it is expected to be slower than the kernel socket. The `yipd` data path ([`crates/yip-io/src/af_xdp/path.rs`](../crates/yip-io/src/af_xdp/path.rs)) gives each socket a pre-faulted, unlocked UMEM of 4,096 chunks of 4 KiB (16 MiB) and copies each received datagram out of its chunk. The `UmemSlab`, lazy-paging and `mlock` options described below are library primitives used by the `af_xdp_scale` microbenchmark, not by `yipd`.
 
 The AF_XDP engine ([`crates/yip-io/src/af_xdp.rs`](../crates/yip-io/src/af_xdp.rs)) bypasses the entire Linux network stack (including `sk_buff` allocation, netfilter, connection tracking, and routing lookup), steering raw Ethernet frames directly into userspace shared memory.
 
@@ -848,7 +853,7 @@ To defeat packet replay attacks across high-speed connections, `crates/yip-crypt
 ### Blind Packet Injection & DoS Defense
 
 1. **State-Free Discard**: Forged UDP packets injected by third parties fail the 8-byte SipHash-1-3 tag check and are dropped in under 17 ns without allocating heap memory or modifying daemon state.
-2. **Amplification Prevention**: Handshake responses are strictly bounded in size (Message 2 is ~212 bytes with certificate, significantly smaller than Message 1's ~1,028 bytes). Senders cannot use `yipd` nodes as reflection amplification vectors.
+2. **Amplification Prevention**: Message 2 is 49 bytes plus the responder's certificate and the address it saw; Message 1 is 1,214 bytes plus the initiator's certificate (ML-KEM-768), and only an Init that ends in a valid `mac1` gets a reply. Senders cannot use `yipd` nodes as reflection amplification vectors.
 3. **Stateless Responder Cookie** (#566): a responder answers an Init with a 41-byte `HandshakeCookie` (type 10) instead of a handshake, and keeps no state about it, in two cases:
    - **Load.** More than `YIP_HANDSHAKE_COOKIE_THRESHOLD` Inits (default 128) arrive in the current or previous second. Every direct Init without a valid cookie then gets a cookie before any X25519 or ML-KEM work is done.
    - **Timestamp-window miss** (`YIP_HANDSHAKE_COOKIE_ON_STALE`; on by default without `obf_psk`, off with it). The Init's TAI64N label is not newer than the boot floor, or than the last label accepted from that peer, for example an RTC-less router or a clock that stepped back. This is known only once msg1 is decrypted, so only an admitted initiator is answered. Off, such an Init is dropped silently as before: under `obf_psk` a cookie for a replayed captured Init would confirm to an active prober that this is a yip node.
