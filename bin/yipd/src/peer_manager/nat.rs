@@ -699,6 +699,21 @@ impl PeerManager {
         true
     }
 
+    /// A relayed handshake to peer `idx` ran out of its window unanswered
+    /// (#568). The relay may be down or unreachable while the peer can be
+    /// reached directly: its next attempt starts with the direct and punch
+    /// stages again (about 8 s) before the relay. Not for a peer known only
+    /// through the relay (no address to try), a relay-only path, or two
+    /// nodes behind symmetric NATs that go to the relay at once anyway.
+    pub(super) fn retry_direct_after_relay(&mut self, idx: usize, now_ms: u64) {
+        if self.nat_relay_at_once(idx) {
+            return;
+        }
+        if self.peers[idx].path.retry_direct(now_ms) {
+            self.peers[idx].relay = false;
+        }
+    }
+
     /// Peer `pk` is gone or lost its session: no post-reopen window for it.
     pub(super) fn nat_forget_reopen_glare(&mut self, pk: &[u8; 32]) {
         self.nat.reopen_glare.remove(pk);
@@ -4146,6 +4161,254 @@ mod tests {
         assert_eq!(relayed_init_in_flight(&pm), Some(init), "kept");
         assert!(pm.nat.retired.is_empty());
         assert_eq!(pm.peers[0].path.stage(), PathStage::Relaying);
+    }
+
+    /// Two nodes without membership that know each other's address, each
+    /// with a relay configured; `a` starts first, `b` comes online at
+    /// `b_start_ms`. The relay forwards relayed packets when `relay_works`,
+    /// else drops everything (down, unreachable or a wrong obf key). Returns
+    /// when both have one session, with the time, or `None` by `until_ms`;
+    /// and how many datagrams `a` sent before `b` started.
+    struct LatePair {
+        connected_at: Option<u64>,
+        a_relay: bool,
+        b_relay: bool,
+        a_sent_before_b: usize,
+        a_direct_inits_before_b: Vec<u64>,
+    }
+
+    fn late_pair(a_smaller: bool, relay_works: bool, b_start_ms: u64, until_ms: u64) -> LatePair {
+        let x = generate_keypair();
+        let y = generate_keypair();
+        let (small, large) = if x.public < y.public { (x, y) } else { (y, x) };
+        let (ka, kb) = if a_smaller {
+            (small, large)
+        } else {
+            (large, small)
+        };
+        let a_addr: SocketAddr = "198.51.100.11:443".parse().unwrap();
+        let b_addr: SocketAddr = "198.51.100.12:443".parse().unwrap();
+        let at = |kp: &yip_crypto::Keypair, ep: SocketAddr| PeerConfig {
+            endpoint: Some(ep),
+            ..peer(kp)
+        };
+        let (mut pa, _) = pm_with_mock_rdv(&ka, &[at(&kb, b_addr)]);
+        let (mut pb, _) = pm_with_mock_rdv(&kb, &[at(&ka, a_addr)]);
+        let (na, nb) = (node_id(&ka.public), node_id(&kb.public));
+        // (to b?, from, bytes)
+        let mut queue: VecDeque<(bool, SocketAddr, Vec<u8>)> = VecDeque::new();
+        let mut out = LatePair {
+            connected_at: None,
+            a_relay: false,
+            b_relay: false,
+            a_sent_before_b: 0,
+            a_direct_inits_before_b: Vec::new(),
+        };
+        let route =
+            |from_a: bool, d: &EgressDatagram, q: &mut VecDeque<(bool, SocketAddr, Vec<u8>)>| {
+                let (own, other, other_node) = if from_a {
+                    (a_addr, b_addr, nb)
+                } else {
+                    (b_addr, a_addr, na)
+                };
+                if d.dst == other {
+                    q.push_back((from_a, own, d.bytes.clone()));
+                } else if d.dst == mock_server() && relay_works {
+                    if let Some(Message::RelaySend { dst, payload, .. }) = decode(&d.bytes) {
+                        if dst == other_node {
+                            let src = if from_a { na } else { nb };
+                            q.push_back((
+                                from_a,
+                                mock_server(),
+                                rdv_bytes(&Message::RelayDeliver { src, payload }),
+                            ));
+                        }
+                    }
+                }
+            };
+        let mut t = 0;
+        // b starts at `b_start_ms`: its path windows count from then.
+        pb.peers[0].path.reset(b_start_ms);
+        while t < until_ms {
+            let b_up = t >= b_start_ms;
+            let sent_a = pa.tick(t).map(<[_]>::to_vec).unwrap_or_default();
+            if !b_up {
+                out.a_sent_before_b += sent_a.len();
+                for d in &sent_a {
+                    if is_init_to(d, b_addr) {
+                        out.a_direct_inits_before_b.push(t);
+                    }
+                }
+            }
+            for d in &sent_a {
+                route(true, d, &mut queue);
+            }
+            if b_up {
+                for d in pb.tick(t).map(<[_]>::to_vec).unwrap_or_default() {
+                    route(false, &d, &mut queue);
+                }
+            }
+            while let Some((to_b, from, bytes)) = queue.pop_front() {
+                if to_b && !b_up {
+                    continue; // b is offline
+                }
+                let (pm, from_a) = if to_b {
+                    (&mut pb, false)
+                } else {
+                    (&mut pa, true)
+                };
+                let (_, _, udp) = own_dispatch(pm.on_udp(from, &bytes, t));
+                for d in &udp {
+                    route(from_a, d, &mut queue);
+                }
+            }
+            if b_up
+                && established_tag(&pa, 0).is_some()
+                && established_tag(&pa, 0) == established_tag(&pb, 0)
+            {
+                out.connected_at = Some(t);
+                out.a_relay = pa.peers[0].relay;
+                out.b_relay = pb.peers[0].relay;
+                return out;
+            }
+            t += 50;
+        }
+        out
+    }
+
+    /// The relay is down (or drops everything) and both nodes know each
+    /// other's address. The smaller key, up first, had moved on to the
+    /// relay and its peer's direct Inits arrive during its relayed
+    /// handshake (which it keeps, #603). Once that runs out unanswered, its
+    /// next attempt starts with the direct path again and the pair
+    /// connects directly, about one attempt after the peer came online.
+    /// With the larger key first, the peer's direct Init is answered at
+    /// once.
+    #[test]
+    fn a_relay_that_never_forwards_does_not_keep_a_reachable_pair_apart() {
+        let r = late_pair(true, false, 15_000, 300_000);
+        let at = r.connected_at.expect("the pair connects without the relay");
+        assert!(
+            at <= 15_000 + super::super::HANDSHAKE_TOTAL_MS + 10_000,
+            "connected at {at}"
+        );
+        assert!(!r.a_relay && !r.b_relay, "directly");
+        let r = late_pair(false, false, 15_000, 300_000);
+        let at = r.connected_at.expect("larger key first");
+        assert!(at <= 15_000 + 2_000, "connected at {at}");
+        assert!(!r.a_relay && !r.b_relay, "directly");
+    }
+
+    /// The relay works and the peer is offline for longer than one relayed
+    /// attempt: after it runs out, the next attempt tries the peer's
+    /// address again, then goes back to the relay; the peer that comes
+    /// online later still gets a session. An offline peer costs about as
+    /// many datagrams as before: one 90 s relayed attempt per ~98 s, plus
+    /// a few direct Inits and a lookup.
+    #[test]
+    fn after_an_unanswered_relayed_attempt_the_address_is_tried_again() {
+        let r = late_pair(true, true, 200_000, 400_000);
+        // About one relayed Init a second plus registrations and lookups;
+        // the direct retries add 8 Inits per ~98 s round.
+        let per_s = r.a_sent_before_b as f64 / 200.0;
+        eprintln!(
+            "offline peer, relay up: {} datagrams in 200 s ({per_s:.2}/s), direct Inits at {:?}",
+            r.a_sent_before_b, r.a_direct_inits_before_b
+        );
+        assert!(
+            r.connected_at.is_some(),
+            "the peer gets a session when it comes online"
+        );
+        let after_first = r
+            .a_direct_inits_before_b
+            .iter()
+            .filter(|&&t| t > super::super::HANDSHAKE_TOTAL_MS)
+            .count();
+        assert!(
+            after_first > 0,
+            "the address is tried again: {:?}",
+            r.a_direct_inits_before_b
+        );
+        assert!(per_s < 1.5, "{per_s:.2} datagrams/s for one offline peer");
+    }
+
+    /// Both behind symmetric NATs (which go to the relay at once), with an
+    /// address for the peer: a relayed attempt that runs out does not send
+    /// the next one through the direct and punch stages first.
+    #[test]
+    fn two_symmetric_nats_go_back_to_the_relay_after_an_unanswered_attempt() {
+        let ca = test_ca();
+        let local = generate_keypair();
+        let peer_kp = generate_keypair();
+        let membership = membership_trusting_ca_via_roots(&ca, local.public);
+        let (mut pm, _) = pm_with_mock_rdv_and_membership(&local, &[peer(&peer_kp)], membership);
+        let now = classify(&mut pm, &symmetric, true);
+        let (lan, seen, obs) = symmetric_peer();
+        let _ = pm.on_udp(
+            mock_server(),
+            &peer_info(&ca, &peer_kp, seen, vec![lan]),
+            now,
+        );
+        let o = peer_obs_msg(&ca, &peer_kp, &obs, 7);
+        let _ = pm.on_udp(mock_server(), &obs_bytes(seen, o), now + 1);
+        pm.peers[0].path.on_direct_addr(lan);
+        let mut t = now + 2;
+        let first = loop {
+            let _ = pm.tick(t);
+            if let PeerSessionState::Handshaking(h) = &pm.peers[0].state {
+                if h.via_relay {
+                    break h.started_ms;
+                }
+            }
+            t += 100;
+            assert!(t < now + 60_000, "never went to the relay");
+        };
+        // The relay keeps passing the peer's observations on its lookups
+        // (one per registration refresh).
+        let mut seq = 8;
+        while t <= first + super::super::HANDSHAKE_TOTAL_MS + 2_000 {
+            if t % 20_000 < 100 {
+                let o = peer_obs_msg(&ca, &peer_kp, &obs, seq);
+                let _ = pm.on_udp(mock_server(), &obs_bytes(seen, o), t);
+                seq += 1;
+            }
+            let _ = pm.tick(t);
+            t += 100;
+        }
+        assert_eq!(pm.peers[0].path.stage(), PathStage::Relaying);
+        assert!(
+            matches!(&pm.peers[0].state, PeerSessionState::Handshaking(h) if h.via_relay && h.started_ms > first),
+            "the next attempt goes over the relay"
+        );
+    }
+
+    /// A peer known only through the relay (no address to try) goes back
+    /// to the relay after an unanswered relayed attempt, without a punch
+    /// stage first.
+    #[test]
+    fn a_peer_without_an_address_stays_on_the_relay_after_an_unanswered_attempt() {
+        let local = generate_keypair();
+        let peer_kp = generate_keypair();
+        let (mut pm, _) = pm_with_mock_rdv(&local, &[peer(&peer_kp)]);
+        let mut t = 0;
+        let first = loop {
+            let _ = pm.tick(t);
+            if let PeerSessionState::Handshaking(h) = &pm.peers[0].state {
+                if h.via_relay {
+                    break h.started_ms;
+                }
+            }
+            t += 100;
+            assert!(t < 60_000, "never went to the relay");
+        };
+        while t <= first + super::super::HANDSHAKE_TOTAL_MS + 1_000 {
+            let _ = pm.tick(t);
+            t += 100;
+        }
+        assert_eq!(pm.peers[0].path.stage(), PathStage::Relaying);
+        assert!(
+            matches!(&pm.peers[0].state, PeerSessionState::Handshaking(h) if h.via_relay && h.started_ms > first)
+        );
     }
 
     /// A full worker queue: the relay's probe addresses are owed, not

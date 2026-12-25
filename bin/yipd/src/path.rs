@@ -230,6 +230,23 @@ impl PathState {
         true
     }
 
+    /// Start again from the direct stage after a relayed attempt ran out
+    /// unanswered (#568): a relay that is down or unreachable must not keep
+    /// a peer with a known address on the relay for good. Only from the
+    /// relay stage, with a direct address, and never for a relay-only path
+    /// (UDP blocked, see [`Self::relay_only`]). Returns whether it reset.
+    pub fn retry_direct(&mut self, now_ms: u64) -> bool {
+        if self.relay_only
+            || self.committed
+            || self.stage != PathStage::Relaying
+            || self.direct.is_none()
+        {
+            return false;
+        }
+        self.reset(now_ms);
+        true
+    }
+
     pub fn committed(&mut self, _kind: PathKind) {
         self.committed = true;
     }

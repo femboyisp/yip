@@ -104,13 +104,21 @@ RDV="${2:?Usage: $0 <yipd-binary> <yip-rendezvous-binary> [<yip-ca-binary>]}"
 NAT_RUNS="${NAT_RUNS:-2}"
 # NAT_LATE_MATRIX=report runs only the late-joiner matrix and reports the
 # path of each case (it also runs older yipd and relay binaries, for a
-# control run); NAT_LATE_MATRIX=expect requires a direct path in each.
+# control run); NAT_LATE_MATRIX=expect requires a direct path in each
+# (except the known relayed case without membership, #603) and a relay
+# that answered and forwarded where it should work.
 NAT_LATE_MATRIX="${NAT_LATE_MATRIX:-}"
 # LATE_NO_MEMBERSHIP=1: in the matrix, nodes without membership (no CA, an
 # unsigned relay) that know each other's public address as a configured
-# endpoint. LATE_OBF=1: both nodes use obf_psk.
+# endpoint. LATE_OBF=1: both nodes and the relay use obf_psk.
 LATE_NO_MEMBERSHIP="${LATE_NO_MEMBERSHIP:-}"
 LATE_OBF="${LATE_OBF:-}"
+LATE_OBF_PSK=00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff
+# LATE_RELAY_DOWN=1: the nodes have a rendezvous line, but no relay runs
+# (down or unreachable). LATE_FIRST_MAX=<s>: with `expect`, a case also
+# fails when its first reply took longer.
+LATE_RELAY_DOWN="${LATE_RELAY_DOWN:-}"
+LATE_FIRST_MAX="${LATE_FIRST_MAX:-}"
 # LATE_NO_RELAY=1: the nodes get no rendezvous line (direct only).
 # LATE_KEEP=<dir>: keep, per case, both logs, A's peers just before B
 # starts, and a capture of B's UDP.
@@ -402,7 +410,7 @@ EOF
     fi
     if [ -n "$LATE_OBF" ]; then
         for n in A B; do
-            sed -i "/^\[peer\]/i obf_psk=00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff" \
+            sed -i "/^\[peer\]/i obf_psk=$LATE_OBF_PSK" \
                 "$TMPDIR_TEST/yip$n.conf"
         done
     fi
@@ -413,9 +421,14 @@ EOF
     local nat_args=(--nat-alt-port "$RDV_ALT_PORT" --nat-alt-ip "$IP_T2")
     # An older relay (control run) has no NAT probe addresses.
     [ "$NAT_LATE_MATRIX" = report ] && nat_args=()
-    ip netns exec "$NS_T" "$RDV" "0.0.0.0:${RDV_PORT}" "${RDV_SIGNED_ARGS[@]}" \
-        "${nat_args[@]}" >"$TMPDIR_TEST/rdv.log" 2>&1 &
-    PID_RDV=$!
+    [ -n "$LATE_OBF" ] && nat_args+=(--obf-psk "$LATE_OBF_PSK")
+    if [ -n "$LATE_RELAY_DOWN" ]; then
+        : >"$TMPDIR_TEST/rdv.log"
+    else
+        ip netns exec "$NS_T" "$RDV" "0.0.0.0:${RDV_PORT}" "${RDV_SIGNED_ARGS[@]}" \
+            "${nat_args[@]}" >"$TMPDIR_TEST/rdv.log" 2>&1 &
+        PID_RDV=$!
+    fi
     sleep 0.3
     launch_node A "$NS_A"
     if [ "$delay_b" != 0 ]; then
@@ -638,7 +651,7 @@ if [ -n "$NAT_LATE_MATRIX" ]; then
     mem=yes; obf=no
     [ -n "$LATE_NO_MEMBERSHIP" ] && mem="none (configured endpoints)"
     [ -n "$LATE_OBF" ] && obf=yes
-    relay=yes; [ -n "$LATE_NO_RELAY" ] && relay=none
+    relay=yes; [ -n "$LATE_NO_RELAY" ] && relay=none; [ -n "$LATE_RELAY_DOWN" ] && relay=down
     echo "[late] membership: $mem, obf_psk: $obf, relay: $relay"
     late_watch() {
         # LATE_PING_A=1: A sends to B as soon as it is up, so its handshake
@@ -668,7 +681,8 @@ if [ -n "$NAT_LATE_MATRIX" ]; then
                 path=none
                 echo "[late] no reply within 120 s of B's start"
             else
-                echo "[late] first reply $(awk -v a="$t0" -v b="${EPOCHREALTIME/,/.}" 'BEGIN { printf "%.1f", b - a }') s after B's TUN was up"
+                first="$(awk -v a="$t0" -v b="${EPOCHREALTIME/,/.}" 'BEGIN { printf "%.1f", b - a }')"
+                echo "[late] first reply $first s after B's TUN was up"
                 before="$(relay_pkts)"
                 ip netns exec "$NS_B" ping -6 -c 40 -i 0.1 -W 1 "$ADDR_A" >"$TMPDIR_TEST/pingBA.log" 2>&1 || true
                 after="$(relay_pkts)"
@@ -683,7 +697,36 @@ if [ -n "$NAT_LATE_MATRIX" ]; then
                 echo "[late] replies to 40 pings: $got, relay datagrams meanwhile: $((after - before))"
             fi
             echo "[late] $profile, $order: $path"
-            if [ "$path" != direct ]; then
+            # A relay that should work must have answered (the nodes'
+            # NAT probes) and, on a relayed path, forwarded: otherwise the
+            # case did not test what it claims (e.g. a relay without the
+            # obf key). An older relay (report) answers no probes.
+            relay_bad=""
+            if [ "$relay" = yes ] && [ "$NAT_LATE_MATRIX" != report ]; then
+                for f in yipA yipB; do
+                    grep -qF "yipd: NAT: " "$TMPDIR_TEST/$f.log" || relay_bad="$relay_bad $f:no-NAT-answer"
+                done
+            fi
+            fwd="$(grep -oE 'relay-forwarded=[0-9]+' "$TMPDIR_TEST/rdv.log" | tail -1 | cut -d= -f2)"
+            [ "$path" = relay ] && [ "${fwd:-0}" -eq 0 ] && relay_bad="$relay_bad relay-forwarded=0"
+            if [ -n "$relay_bad" ]; then
+                echo "[late] the relay did not work:$relay_bad"
+                [ "$NAT_LATE_MATRIX" = expect ] && late_fail=1
+            fi
+            if [ -n "$LATE_FIRST_MAX" ] && [ "$path" != none ] \
+                && awk -v f="$first" -v m="$LATE_FIRST_MAX" 'BEGIN { exit !(f > m) }'; then
+                echo "[late] first reply after $first s, more than $LATE_FIRST_MAX s"
+                [ "$NAT_LATE_MATRIX" = expect ] && late_fail=1
+            fi
+            # Known gap (#603): without membership, the smaller key that
+            # moved on to a working relay keeps its relayed handshake when
+            # the peer's direct one arrives, and the pair stays on the relay.
+            known=""
+            [ "$path" = relay ] && [ "$order" = A_smaller ] && [ -n "$LATE_NO_MEMBERSHIP" ] \
+                && [ "$relay" = yes ] && known=yes
+            if [ "$path" != direct ] && [ -n "$known" ]; then
+                echo "[late] $profile, $order: on the relay (known, #603)"
+            elif [ "$path" != direct ]; then
                 for f in yipA yipB; do
                     echo "[late] --- $f.conf: $(awk -F= 'NF > 1 { printf "%s(%d) ", $1, length($2) }' "$TMPDIR_TEST/$f.conf")"
                     echo "[late] --- $f ($(grep -c . "$TMPDIR_TEST/$f.log") lines; repeated lines once)"

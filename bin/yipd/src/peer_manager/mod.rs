@@ -6993,6 +6993,9 @@ impl PeerManager {
                         // peer is unreachable. Give up and free the ephemeral;
                         // the next TUN packet starts a fresh attempt.
                         self.peers[i].pending_tun.clear();
+                        if relay {
+                            self.retry_direct_after_relay(i, now_ms);
+                        }
                         PeerSessionState::Idle
                     } else if relay && !self.take_server_budget(i, now_ms, true) {
                         // Relayed retry deferred by the server budget; due
@@ -7000,7 +7003,7 @@ impl PeerManager {
                         PeerSessionState::Handshaking(handshaking)
                     } else {
                         // Retransmit the current Init (always the same
-                        // ephemeral, refreshed above at growing ages) so the
+                        // ephemeral, refreshed below at growing ages) so the
                         // responder's cached reply stays valid — see
                         // HANDSHAKE_TOTAL_MS. Relay-reached peers re-wrap the
                         // retransmit through the server; direct/punched peers
