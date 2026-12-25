@@ -287,7 +287,13 @@ assert "<polyline" not in svg, "a line was drawn across the void"
 assert "\u00d7 void" in svg and "\u00d7 failed" in svg, "gaps not marked"
 svg = gg.line_chart("t", "s", series, gg.TUNNEL_STYLE, gg.TUNNEL_ORDER, [0, 1, 5], "x", "y", "f",
                     gaps={**g, "wireguard": {0: "void", 1: "void", 5: "void"}})
-assert "(all steps void)" in svg, "a tunnel with every step void left the chart"
+assert "wireguard (kernel) (no valid steps)" in svg.lower(), "a tunnel with every step void left the chart"
+# Every step failed (no TCP run survived), or some void and the rest failed:
+# not "all steps void", which would misstate why.
+svg = gg.line_chart("t", "s", series, gg.TUNNEL_STYLE, gg.TUNNEL_ORDER, [0, 1, 5], "x", "y", "f",
+                    gaps={**g, "openvpn": {0: "failed", 1: "failed", 5: "failed"}, "nebula": {0: "void", 1: "failed", 5: "failed"}})
+assert "OpenVPN (no valid steps)" in svg and "Nebula (no valid steps)" in svg, "an all-failed tunnel is not listed as having no valid steps"
+assert "all steps void" not in svg, "an all-failed tunnel is called all void"
 series2 = {"yip": {0: 800.0, 1: 790.0, 5: 700.0}}
 assert gg.line_chart("t", "s", series2, gg.TUNNEL_STYLE, gg.TUNNEL_ORDER, [0, 1, 5], "x", "y", "f").count("<polyline") == 1
 PY

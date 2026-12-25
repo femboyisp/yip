@@ -569,13 +569,13 @@ def line_chart(title, subtitle, series, styles, order, xs, x_label, y_label,
     names = [n for n in order if n in series and series[n]]
     names += sorted(n for n in series if n not in order and series[n])
     legend_items = [styles.get(n, (n, COLOR_TEXT_MUTED, "", 1.6)) for n in reversed(names)]
-    # A tunnel with no value at all because every step was void or failed is
-    # listed, not left out.
+    # A tunnel with no value at all, because every step was void or failed, is
+    # listed as having no valid steps, not left out.
     void_only = [n for n in order if n in gaps and gaps[n] and n not in names]
     void_only += sorted(n for n in gaps if gaps[n] and n not in order and n not in names)
     for n in void_only:
         label, color, dash, width = styles.get(n, (n, COLOR_TEXT_MUTED, "", 1.6))
-        legend_items.append((f"{label} (all steps void)", color, dash, width))
+        legend_items.append((f"{label} (no valid steps)", color, dash, width))
 
     canvas = SvgCanvas(width=WIDTH, height=0)
     draw_header(canvas, title, subtitle)
