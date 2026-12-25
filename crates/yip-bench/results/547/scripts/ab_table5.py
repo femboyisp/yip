@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""ab_table5.py <ab449 dir> [base label] [margin %]: window 1's #449 capped A/B and burst legs.
+"""ab_table5.py <dir> [base label] [margin %]  (in results/547: capped/r01-06, capped/r07-30 or burst): window 1's #449 capped A/B and burst legs.
 
 Per profile/streams (chaos JSON <lab>-r<r>.json, kept rounds only) and per burst
 step (burst.rows/r<r>.tsv): each build against the base, with the pass rule
@@ -42,12 +42,14 @@ for f in sorted(glob.glob(os.path.join(d, "*-r*.json"))):
     for c in j.get("netem_checks", []):
         if c["direction"] == "A-B" and c.get("loss_measured_pct") is not None:
             loss.setdefault(c["profile"], {}).setdefault(lab, []).append(c["loss_measured_pct"])
-for f in sorted(glob.glob(os.path.join(d, "burst.rows", "r*.tsv"))):
+# burst rows: <d>/burst.rows/ (window layout) or <d> itself when it is results/547/burst
+burst_dir = os.path.join(d, "burst.rows") if os.path.isdir(os.path.join(d, "burst.rows")) else (d if os.path.basename(d.rstrip("/")) == "burst" else os.path.join(d, "burst.rows"))
+for f in sorted(glob.glob(os.path.join(burst_dir, "r*.tsv"))):
     for l in open(f):
         x = l.rstrip("\n").split("\t")
         g.setdefault((f"burst {x[1]}", "P1"), {}).setdefault(x[0], []).append(float(x[2]))
 labs = sorted({l for v in g.values() for l in v}, key=lambda l: (l != base, l))
-print(f"Kept chaos rounds: {sorted(kept)}; burst rounds: {len(glob.glob(os.path.join(d, 'burst.rows', 'r*.tsv')))}\n")
+print(f"Kept chaos rounds: {sorted(kept)}; burst rounds: {len(glob.glob(os.path.join(burst_dir, 'r*.tsv')))}\n")
 print("| profile | streams | build | n | median | runs | vs base: diff % [95% CI], p | verdict | netem A-B loss % |")
 print("|---|---|---|---|---|---|---|---|---|")
 for k in sorted(g):

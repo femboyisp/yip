@@ -340,8 +340,8 @@ impl Transport {
     /// objects itself, spaced from the object (#522).
     ///
     /// A copy sent right behind its packet shares its fate under burst loss:
-    /// with Gilbert-Elliott runs of 4, one copy left 3.5-4% of packets lost
-    /// against 0.25% under the same rate of random loss. Off by default; the
+    /// with Gilbert-Elliott runs of 4 the next packet is lost too three times
+    /// in four, against p² under random loss. Off by default; the
     /// planners then return the copies with the object, as before.
     pub fn set_defer_copies(&mut self, defer: bool) {
         self.defer_copies = defer;

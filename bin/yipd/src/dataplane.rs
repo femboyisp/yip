@@ -283,7 +283,7 @@ const RETX_BUFFER_TTL_MS: u64 = 2000;
 
 // A retransmission is the whole object plus this many repair symbols, so it
 // survives losses of its own: alone, a lost retransmission holds the inner
-// TCP's data for another round trip (#522: 1-10% random loss ran 10-35% slower).
+// TCP's data for another round trip (#522).
 // A repeat means the last one did not get through. For a one-symbol object the
 // repair symbols are copies, and go on the copy line rather than right behind it.
 const RETX_REPAIR_FIRST: u32 = 1;

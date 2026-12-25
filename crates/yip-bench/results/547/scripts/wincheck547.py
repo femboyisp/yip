@@ -1,10 +1,15 @@
 #!/usr/bin/env python3
-"""wincheck547.py <window dir>: window 1's cells against #599 563a138's rules.
+"""wincheck547.py <window dir | results/547>: window 1's cells against #599 563a138's rules.
 Per cell: drops outside netem == 0, packets >= netem_min_packets(stated) (and our
 5000 on A-B), skb check. For rules a leg did not record, it says so.
 Then voids per build, and measured A-B loss per profile and build (kept rounds)."""
 import json, glob, os, re, sys, collections, statistics as st
-D = sys.argv[1].rstrip('/'); A = D + '/ab449'
+D = sys.argv[1].rstrip('/')
+# Window layout (<D>/ab449/, burst in ab449/burst.rows) or results/547 (capped/r01-06, burst/).
+if os.path.isdir(D + '/ab449'):
+    A, BURST, VOIDS = D + '/ab449', D + '/ab449/burst.rows', [D + '/ab449/voids', D + '/ab449/burst.voids']
+else:
+    A, BURST, VOIDS = D + '/capped/r01-06', D + '/burst', [D + '/capped/r01-06/voids.txt']
 def minpk(s):
     if s in (None, '', '-'): return 0
     p = float(s) / 100
@@ -32,7 +37,7 @@ for p in sorted({k[0] for k in loss}):
     print(f"  {p:16s} " + "  ".join(f"{b} {st.mean(v):.3f} ({min(v):.2f}-{max(v):.2f}) n={len(v)}" for (pp, b), v in sorted(loss.items()) if pp == p))
 print("\n## Burst legs (sweepw on e23e3c3): drops, wire-entered vs offered, offloads, packets were checked at run time (STRICT exit 3); counts kept: netem loss/packets/bytes per skb/tbf drops, not the entered count")
 rows = []
-for f in sorted(glob.glob(A + '/burst.rows/r*.tsv')):
+for f in sorted(glob.glob(BURST + '/r*.tsv')):
     for l in open(f):
         x = l.rstrip('\n').split('\t'); rows.append((os.path.basename(f), x))
 bl = collections.defaultdict(list)
@@ -43,7 +48,6 @@ for f, x in rows:
     if flag: print(f"  {f} {x[0]} {x[1]}{flag}")
 for k, v in sorted(bl.items()): print(f"  {k[0]} {k[1]:6s} loss% {st.mean(v):.3f} ({min(v):.2f}-{max(v):.2f}) n={len(v)}")
 print("\n## Voids")
-for f in ('voids', 'burst.voids'):
-    p = A + '/' + f
+for p in VOIDS:
     if os.path.exists(p): print(open(p).read().rstrip() or '  none')
 print("Round voids are whole rounds (all builds together); a reason naming one arm is listed with it.")

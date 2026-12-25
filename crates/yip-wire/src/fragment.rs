@@ -158,15 +158,15 @@ pub fn chunk_handshake_datagram(
     frags
 }
 
-/// Largest message reassembled for each target packet type. Real flights are
-/// at most about 3 KB (a `HandshakeInit` with a post-quantum membership cert
-/// is ~2.7 KB, a `HandshakeResp` ~1.2 KB, one gossip record ~1.5 KB), so a
-/// session never needs the 64 KiB a `u16` length allows: 256 sessions cost
-/// at most 2 MiB, not 16.
+/// Largest message reassembled for each target packet type. An Init is at
+/// most about 4 KB (its certificate payload is capped at 2 KiB, plus msg1
+/// with an ML-KEM key; a cookie Init adds the cookie), a `HandshakeResp` and
+/// one gossip record under 2 KB, so a session never needs the 64 KiB a `u16`
+/// length allows: 256 sessions cost at most 2 MiB, not 16.
 pub fn max_reassembled_len(target_packet_type: u8) -> usize {
     match target_packet_type {
-        // HandshakeInit, HandshakeResp, EncryptedControl.
-        0 | 1 | 6 => 8 * 1024,
+        // HandshakeInit, HandshakeResp, EncryptedControl, HandshakeInitCookie.
+        0 | 1 | 6 | crate::cookie::PACKET_TYPE_HANDSHAKE_INIT_COOKIE => 8 * 1024,
         _ => 2 * 1024,
     }
 }
@@ -850,7 +850,7 @@ mod tests {
             offset: 0,
             payload: vec![0u8; 16],
         };
-        for t in [0u8, 1, 6] {
+        for t in [0u8, 1, 6, crate::cookie::PACKET_TYPE_HANDSHAKE_INIT_COOKIE] {
             assert!(r.add_fragment_from(None, &frag(t, 8 * 1024)).is_ok(), "{t}");
             assert!(
                 r.add_fragment_from(None, &frag(t, 8 * 1024 + 1)).is_err(),
@@ -860,5 +860,21 @@ mod tests {
         assert!(r.add_fragment_from(None, &frag(9, 2 * 1024)).is_ok());
         assert!(r.add_fragment_from(None, &frag(9, 2 * 1024 + 1)).is_err());
         assert_eq!(max_reassembled_len(2), 2 * 1024);
+    }
+
+    /// The largest Inits there are (a 2 KiB certificate payload, an ML-KEM-1024
+    /// key and a cookie: about 4 KB) reassemble whole, cut at 1400 bytes.
+    #[test]
+    fn the_largest_inits_reassemble() {
+        for t in [0u8, crate::cookie::PACKET_TYPE_HANDSHAKE_INIT_COOKIE] {
+            let mut init = vec![t];
+            init.extend((0..4_200u32).map(|i| i as u8));
+            let mut r = HandshakeReassembler::new();
+            let mut whole = None;
+            for frag in chunk_handshake_datagram(&init, 1400, 9) {
+                whole = r.process_datagram(&frag).expect("valid fragment").or(whole);
+            }
+            assert_eq!(whole.as_deref(), Some(&init[..]), "type {t}");
+        }
     }
 }
