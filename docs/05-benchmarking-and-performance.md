@@ -361,8 +361,16 @@ each tunnel:
   `--max-lifetime-min` (400) minutes. A manual dispatch with `trial` set is a trial run: it may
   set `max_lifetime_min` (10 to 400) and `only` (contender names from `contenders.sh`), opens no
   results pull request, and uploads its files as `wan-benchmark-trial` with a `TRIAL.txt`
-  marker; without `trial` both stay at their defaults. `trial-inputs.sh` checks the three inputs,
-  which reach it only through the environment. In a GitHub job every host address, the runner's address
+  marker (written as soon as the inputs are checked); a trial cut off early has its tables marked
+  incomplete. Without `trial` both stay at their defaults. `trial-inputs.sh` checks the inputs,
+  which reach it only through the environment. Mode `aws-poweroff` (a trial, lifetime at most
+  60 min) tests the timed power-off itself: it starts the pair, provisions and measures nothing,
+  and `aws-poweroff-check.sh` reads the instances' state, sending no terminate request, until both
+  have terminated by themselves or the lifetime plus 5 minutes has passed; it fails unless both
+  are `terminated` with `Client.InstanceInitiatedShutdown`, and writes `poweroff-trial.tsv` (host,
+  state, reason, minutes; no ids or addresses). `aws-down.sh` runs after it in every case. By hand:
+  `bash aws-up.sh --max-lifetime-min 10 && bash aws-poweroff-check.sh --teardown`, where
+  `--teardown` runs `aws-down.sh` when the check ends for any reason, Ctrl-C included. In a GitHub job every host address, the runner's address
   and each generated password or token is masked before its first use, ssh's messages and AWS
   errors reach the log without addresses, account id or user name, and the session file is kept
   out of the artifact;

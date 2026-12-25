@@ -5,12 +5,13 @@ name: wan-benchmark
   workflow_dispatch:
     inputs:
       mode:
-        description: 'Benchmark mode (aws or static)'
+        description: 'Benchmark mode: aws, static, or aws-poweroff (power-off trial: no provisioning or benchmark; needs trial and max_lifetime_min of at most 60)'
         required: true
         type: choice
         options:
           - aws
           - static
+          - aws-poweroff
         default: 'aws'
       region_a:
         description: 'AWS region A (used when mode is aws)'
@@ -103,10 +104,16 @@ jobs:
             fi
           done
 
-          # trial, max_lifetime_min and only: read from the environment and
-          # checked by trial-inputs.sh (range, known contender names, trial
-          # only); it fails on anything else.
+          # trial, max_lifetime_min, only and the mode: read from the
+          # environment and checked by trial-inputs.sh (range, known contender
+          # names, trial only); it fails on anything else.
           TRIAL_OUT="$(bash crates/yip-bench/wan/trial-inputs.sh)"
+          # A trial's marker goes into results/ at once, so its artifact holds
+          # it even when a later step fails.
+          if grep -qx 'trial=true' <<<"$TRIAL_OUT"; then
+            mkdir -p crates/yip-bench/wan/results
+            echo "trial run: not for publishing; no results pull request" > crates/yip-bench/wan/results/TRIAL.txt
+          fi
 
           {
             echo "mode=$MODE"
@@ -118,7 +125,7 @@ jobs:
           # A dispatch whose credentials are missing fails rather than passing
           # green without benchmarking. skip=true still keeps the always()
           # steps below (artifact upload, teardown) from running.
-          if [ "$MODE" = "aws" ]; then
+          if [ "$MODE" = "aws" ] || [ "$MODE" = "aws-poweroff" ]; then
             if [ -z "$AWS_ACCESS_KEY_ID" ] || [ -z "$AWS_SECRET_ACCESS_KEY" ]; then
               echo "::error::AWS_ACCESS_KEY_ID / AWS_SECRET_ACCESS_KEY repository secrets are not set."
               echo "skip=true" >> "$GITHUB_OUTPUT"
@@ -141,7 +148,7 @@ jobs:
       # the hosts' own glibc, and copies it to B.
 
       - name: configure aws credentials
-        if: steps.check-secrets.outputs.skip != 'true' && steps.check-secrets.outputs.mode == 'aws'
+        if: steps.check-secrets.outputs.skip != 'true' && (steps.check-secrets.outputs.mode == 'aws' || steps.check-secrets.outputs.mode == 'aws-poweroff')
         uses: aws-actions/configure-aws-credentials@7474bc4690e29a8392af63c5b98e7449536d5c3a # v4.3.1
         with:
           aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
@@ -149,7 +156,7 @@ jobs:
           aws-region: ${{ steps.check-secrets.outputs.region_a || 'us-east-1' }}
 
       - name: spin up ephemeral aws instances
-        if: steps.check-secrets.outputs.skip != 'true' && steps.check-secrets.outputs.mode == 'aws'
+        if: steps.check-secrets.outputs.skip != 'true' && (steps.check-secrets.outputs.mode == 'aws' || steps.check-secrets.outputs.mode == 'aws-poweroff')
         timeout-minutes: 20
         env:
           REGION_A: ${{ steps.check-secrets.outputs.region_a }}
@@ -192,8 +199,20 @@ jobs:
           EOF
           chmod 600 crates/yip-bench/wan/wan.env
 
+      # The power-off trial: nothing is provisioned or measured. The script
+      # reads the instances' state until both have terminated by their own
+      # timed power-off, or the lifetime plus 5 minutes has passed, and sends
+      # no terminate request; it fails unless both terminated by themselves.
+      # The AWS teardown below runs after it in every case. Step limits in
+      # this mode: 20 + 70 + 15 = 105 minutes.
+      - name: watch the timed power-off
+        id: poweroff
+        if: steps.check-secrets.outputs.skip != 'true' && steps.check-secrets.outputs.mode == 'aws-poweroff'
+        timeout-minutes: 70
+        run: bash crates/yip-bench/wan/aws-poweroff-check.sh --grace-min 5 --out crates/yip-bench/wan/results/poweroff-trial.tsv
+
       - name: provision hosts and overlays
-        if: steps.check-secrets.outputs.skip != 'true'
+        if: steps.check-secrets.outputs.skip != 'true' && steps.check-secrets.outputs.mode != 'aws-poweroff'
         timeout-minutes: 45
         run: bash crates/yip-bench/wan/provision.sh
 
@@ -202,7 +221,7 @@ jobs:
       # about 210 min without retries.
       - name: run benchmark matrix
         id: bench
-        if: steps.check-secrets.outputs.skip != 'true'
+        if: steps.check-secrets.outputs.skip != 'true' && steps.check-secrets.outputs.mode != 'aws-poweroff'
         timeout-minutes: 260
         env:
           LOSS_DIRS: ${{ inputs.loss_dirs || 'both' }}
@@ -215,7 +234,7 @@ jobs:
       # (many ssh calls) is skipped in AWS mode. Nothing after this needs the
       # hosts.
       - name: teardown aws instances
-        if: always() && steps.check-secrets.outputs.skip != 'true' && steps.check-secrets.outputs.mode == 'aws'
+        if: always() && steps.check-secrets.outputs.skip != 'true' && (steps.check-secrets.outputs.mode == 'aws' || steps.check-secrets.outputs.mode == 'aws-poweroff')
         # No `|| true`: aws-down.sh fails, keeping the session file, unless
         # every instance of the run (session ids and the run's tag) is
         # confirmed terminated; it sends every terminate request first and
@@ -250,11 +269,12 @@ jobs:
           # committed run, which a benchmark that stopped early would leave.
           RUN="$(cat crates/yip-bench/wan/results/.current-run 2>/dev/null || true)"
           if [ "$TRIAL" = true ]; then
-            # A trial may run a subset: its tables are for reading only, and
-            # the marker file goes into the artifact.
-            echo "trial run: not for publishing; no results pull request" > crates/yip-bench/wan/results/TRIAL.txt
+            # A trial may run a subset: its tables are for reading only
+            # (TRIAL.txt was written when the inputs were checked). One that
+            # was cut off is marked incomplete like any other run.
             if [ -n "$RUN" ]; then
-              ALLOW_PARTIAL=1 bash crates/yip-bench/wan/collect.sh "$RUN" || echo "::warning::trial: collect.sh failed"
+              inc=0; [ "$BENCH_OUTCOME" = success ] || inc=1
+              INCOMPLETE=$inc ALLOW_PARTIAL=1 bash crates/yip-bench/wan/collect.sh "$RUN" || echo "::warning::trial: collect.sh failed"
             fi
           elif [ "$BENCH_OUTCOME" = success ]; then
             bash crates/yip-bench/wan/collect.sh "$RUN"
@@ -293,6 +313,7 @@ jobs:
             crates/yip-bench/wan/results/summary.csv
             crates/yip-bench/wan/results/readme-snippet.md
             crates/yip-bench/wan/results/TRIAL.txt
+            crates/yip-bench/wan/results/poweroff-trial.tsv
             crates/yip-bench/wan/results/*/wan.csv
             crates/yip-bench/wan/results/*/facts.txt
             crates/yip-bench/wan/results/*/netem-raw.tsv

@@ -349,7 +349,7 @@ over, i_over = step("teardown overlays")
 assert i_down < i_over, "aws-down.sh must run before the overlay teardown"
 assert "mode == 'aws'" in down and "always()" in down, down
 assert "mode == 'static'" in over, "the overlay teardown must be skipped in AWS mode"
-total = sum(int(m) for s in steps for m in re.findall(r"timeout-minutes: (\d+)", s.split("\n      - name: ")[0]) if not s.startswith(("teardown", "commit", "upload")))
+total = sum(int(m) for s in steps for m in re.findall(r"timeout-minutes: (\d+)", s.split("\n      - name: ")[0]) if not s.startswith(("teardown", "commit", "upload", "watch the timed power-off")))
 bench, _ = step("run benchmark matrix")
 assert "timeout-minutes:" in bench, "the benchmark step needs its own time limit"
 assert total + int(re.search(r"timeout-minutes: (\d+)", down).group(1)) <= 355, f"the job's steps may take {total} min, plus the AWS teardown"
@@ -377,6 +377,21 @@ body = pr[pr.index("pr-body.md"):]
 for item in ("number of runs", "t3.small", "Comparison With Other Tunnels", "which contenders were measured", "host A's outer egress"):
     assert item in body, f"the results PR body must list the README text to update: {item}"
 assert "--body-file" in pr, "results PR body"
+# The power-off trial: its own step, before the AWS teardown (which runs
+# always()), no provisioning or benchmark, a limit that covers 60 + 5 min.
+chk, _ = step("check secrets availability")
+po, i_po = step("watch the timed power-off")
+assert "mode == 'aws-poweroff'" in po and "aws-poweroff-check.sh" in po and "--teardown" not in po, po
+po_limit = int(re.search(r"timeout-minutes: (\d+)", po).group(1))
+assert po_limit >= 65, po_limit
+up_t = int(re.search(r"timeout-minutes: (\d+)", step("spin up ephemeral aws instances")[0]).group(1))
+assert up_t + po_limit + int(re.search(r"timeout-minutes: (\d+)", down).group(1)) <= 355
+assert i_po < i_down and "mode == 'aws-poweroff'" in down and "always()" in down, "the teardown must follow the power-off watch in every case"
+prov, _ = step("provision hosts and overlays")
+assert "mode != 'aws-poweroff'" in prov and "mode != 'aws-poweroff'" in bench, "no provisioning or benchmark in the power-off trial"
+assert "terminate" not in po.split("run:", 1)[1].replace("terminated", ""), "the watch step sends no terminate request"
+assert "crates/yip-bench/wan/results/poweroff-trial.tsv" in paths, paths
+assert "> crates/yip-bench/wan/results/TRIAL.txt" not in coll and "> crates/yip-bench/wan/results/TRIAL.txt" in chk and 'INCOMPLETE=$inc' in coll, "a cut-off trial is marked incomplete; TRIAL.txt is written with the inputs"
 # Trial inputs: through env into trial-inputs.sh, never pasted into a shell
 # line; passed on from its checked outputs; a trial opens no results PR and
 # its artifact has its own name and marker.
@@ -395,7 +410,7 @@ assert "MAX_LIFETIME_MIN: ${{ steps.check-secrets.outputs.max_lifetime_min }}" i
 assert "ONLY: ${{ steps.check-secrets.outputs.only }}" in bench, bench
 assert "needs.wan-benchmark.outputs.trial != 'true'" in pr.split("\n    runs-on:")[0], "results-pr must skip a trial"
 assert "name: ${{ steps.check-secrets.outputs.trial == 'true' && 'wan-benchmark-trial' || 'wan-benchmark-results' }}" in up, up
-assert "crates/yip-bench/wan/results/TRIAL.txt" in paths and "TRIAL.txt" in coll, "a trial's artifact carries its marker"
+assert "crates/yip-bench/wan/results/TRIAL.txt" in paths and "TRIAL.txt" in chk, "a trial's artifact carries its marker"
 assert "name: wan-benchmark-results" in pr, "results-pr takes only the non-trial artifact"
 PY
 # The workflow's own "check secrets availability" script, run with test
@@ -414,13 +429,23 @@ for l in lines[i:]:
 assert out, "empty run block"
 print("\n".join(out))
 PY
-cs() { ( cd "$REPO" && env -i PATH="$PATH" GITHUB_OUTPUT="$TMP/gh-out" AWS_ACCESS_KEY_ID=test AWS_SECRET_ACCESS_KEY=test INPUT_MODE=aws "$@" bash -e "$TMP/check-secrets.sh" ) >/dev/null 2>&1; }
+# Run in the throwaway copy: the step writes results/TRIAL.txt for a trial.
+cs() { rm -f "$T/crates/yip-bench/wan/results/TRIAL.txt"; ( cd "$T" && env -i PATH="$PATH" GITHUB_OUTPUT="$TMP/gh-out" AWS_ACCESS_KEY_ID=test AWS_SECRET_ACCESS_KEY=test INPUT_MODE=aws "$@" bash -e "$TMP/check-secrets.sh" ) >/dev/null 2>&1; }
 : >"$TMP/gh-out"; cs INPUT_TRIAL=true INPUT_MAX_LIFETIME_MIN=10 INPUT_ONLY="wireguard openvpn yip" || fail "check secrets: a valid trial failed"
 grep -qx 'trial=true' "$TMP/gh-out" && grep -qx 'max_lifetime_min=10' "$TMP/gh-out" && grep -qx 'only=wireguard openvpn yip' "$TMP/gh-out" && grep -qx 'skip=false' "$TMP/gh-out" || fail "check secrets outputs: $(cat "$TMP/gh-out")"
+[ -f "$T/crates/yip-bench/wan/results/TRIAL.txt" ] || fail "check secrets: a trial's TRIAL.txt is not written when the inputs are checked"
+: >"$TMP/gh-out"; cs INPUT_MODE=aws-poweroff INPUT_TRIAL=true INPUT_MAX_LIFETIME_MIN=10 || fail "check secrets: a power-off trial failed"
+grep -qx 'mode=aws-poweroff' "$TMP/gh-out" && grep -qx 'skip=false' "$TMP/gh-out" || fail "check secrets outputs (power-off): $(cat "$TMP/gh-out")"
+cs INPUT_MODE=aws-poweroff INPUT_MAX_LIFETIME_MIN=10 && fail "check secrets: a power-off run without trial passed"
+cs INPUT_MODE=aws-poweroff INPUT_TRIAL=true INPUT_MAX_LIFETIME_MIN=61 && fail "check secrets: a power-off trial over 60 min passed"
+cs INPUT_MODE=aws-poweroff INPUT_TRIAL=true INPUT_MAX_LIFETIME_MIN=10 INPUT_ONLY=yip && fail "check secrets: a power-off trial with contenders passed"
 : >"$TMP/gh-out"; cs INPUT_TRIAL=false || fail "check secrets: a normal run failed"
 grep -qx 'trial=false' "$TMP/gh-out" && grep -qx 'max_lifetime_min=400' "$TMP/gh-out" && grep -qx 'only=' "$TMP/gh-out" || fail "check secrets outputs (normal): $(cat "$TMP/gh-out")"
 : >"$TMP/gh-out"; cs INPUT_TRIAL=true INPUT_ONLY="yip nosuch" && fail "check secrets: an unknown contender passed"
 grep -q '^only=' "$TMP/gh-out" && fail "check secrets wrote outputs for a bad input"
+[ -f "$T/crates/yip-bench/wan/results/TRIAL.txt" ] && fail "check secrets wrote TRIAL.txt for a bad input"
+: >"$TMP/gh-out"; cs INPUT_TRIAL=false || fail "check secrets: a normal run failed (2)"
+[ -f "$T/crates/yip-bench/wan/results/TRIAL.txt" ] && fail "check secrets wrote TRIAL.txt for a normal run"
 : >"$TMP/gh-out"; cs INPUT_MAX_LIFETIME_MIN=10 && fail "check secrets: a short lifetime passed without trial"
 # trial-inputs.sh: the values it accepts and what it refuses.
 ti() { env -i PATH="$PATH" "$@" bash "$WAN/trial-inputs.sh" 2>&1; }
@@ -438,7 +463,11 @@ for bad in "INPUT_TRIAL=yes" \
            "INPUT_TRIAL=true INPUT_ONLY=yip;id" \
            "INPUT_TRIAL=true INPUT_ONLY=yip\$(id)" \
            "INPUT_MAX_LIFETIME_MIN=10" \
-           "INPUT_ONLY=yip"; do
+           "INPUT_ONLY=yip" \
+           "INPUT_MODE=bogus" \
+           "INPUT_MODE=aws-poweroff INPUT_MAX_LIFETIME_MIN=10" \
+           "INPUT_MODE=aws-poweroff INPUT_TRIAL=true INPUT_MAX_LIFETIME_MIN=400" \
+           "INPUT_MODE=aws-poweroff INPUT_TRIAL=true INPUT_MAX_LIFETIME_MIN=10 INPUT_ONLY=yip"; do
     read -r -a kv <<<"$bad"
     out="$(ti "${kv[@]}")" && fail "trial-inputs accepted: $bad"
     has "$out" "::error::" "trial-inputs error for: $bad"

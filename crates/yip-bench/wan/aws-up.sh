@@ -158,6 +158,9 @@ while [[ $# -gt 0 ]]; do
 done
 
 # ── validation ──────────────────────────────────────────────────────────────
+# WAN_MAX_LIFETIME_MIN too: it goes into the instances' user data and the session.
+[[ "$MAX_LIFETIME_MIN" =~ ^[0-9]+$ && "$MAX_LIFETIME_MIN" -gt 0 ]] || die "the max lifetime must be a number of minutes"
+MAX_LIFETIME_MIN=$((10#$MAX_LIFETIME_MIN))
 if [[ "$DRY_RUN" != "1" ]]; then
     type -P aws >/dev/null 2>&1 || die "AWS CLI (aws) is required but not installed in PATH."
 fi
@@ -194,6 +197,7 @@ write_session() {
   "key_file": "$KEY_FILE",
   "ssh_user": "$SSH_USER",
   "instance_type": "$INSTANCE_TYPE",
+  "max_lifetime_min": $MAX_LIFETIME_MIN,
   "placement_group": "${PG_NAME:-}",
   "region_a": {
     "region": "$REGION_A",

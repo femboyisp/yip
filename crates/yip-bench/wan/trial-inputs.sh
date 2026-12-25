@@ -7,6 +7,10 @@
 #                           (default 400)
 #   INPUT_ONLY              contenders to run, space-separated, each from
 #                           contenders.sh's TUNNELS (default: all)
+#   INPUT_MODE              aws, static or aws-poweroff (default aws).
+#                           aws-poweroff is the power-off trial: no
+#                           provisioning, no benchmark; it needs trial=true,
+#                           a lifetime of at most 60 min and no `only`.
 # A trial opens no results pull request, and its artifact is marked as one.
 # A shorter lifetime or a subset is accepted only for a trial: a full run
 # with either would be cut short or incomplete. Anything else fails, naming
@@ -50,6 +54,17 @@ for name in $only_in; do
     for o in "${only[@]+"${only[@]}"}"; do [ "$o" = "$name" ] && dup=1; done
     [ "$dup" = 1 ] || only+=("$name")
 done
+
+mode="${INPUT_MODE:-aws}"
+case "$mode" in
+    aws|static) ;;
+    aws-poweroff)
+        [ "$trial" = true ] || die "mode aws-poweroff is a trial (trial=true)"
+        [ "$life" -le 60 ] || die "mode aws-poweroff needs max_lifetime_min of at most 60"
+        [ "${#only[@]}" -eq 0 ] || die "mode aws-poweroff runs no contenders (only must be empty)"
+        ;;
+    *) die "mode must be aws, static or aws-poweroff" ;;
+esac
 
 if [ "$trial" != true ]; then
     [ "$life" -eq 400 ] || die "max_lifetime_min other than 400 is for a trial only (trial=true)"

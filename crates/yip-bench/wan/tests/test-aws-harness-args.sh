@@ -206,6 +206,9 @@ case "$*" in
         if [[ -n "${MOCK_TAG_FAIL:-}" ]]; then echo "An error occurred (UnauthorizedOperation): User: arn:aws:iam::123456789012:user/alice is not authorized" >&2; exit 254; fi
         echo "${MOCK_TAGGED:-}"
         ;;
+    *"ec2 describe-instances"*"StateReason.Code"*)
+        printf '%s\t%s\n' "${MOCK_PO_STATE:-terminated}" "${MOCK_PO_REASON:-Client.InstanceInitiatedShutdown}"
+        ;;
     *"ec2 describe-instances"*"State.Name"*)
         echo "${MOCK_STATE:-terminated}"
         ;;
@@ -461,6 +464,65 @@ assert_failure "aws-up.sh refuses to start over an existing session" \
                  --env-file "$TMP_DIR/live_wan.env" --key-file "$TMP_DIR/live_key"
 assert_success "The live session file is untouched" grep -q '"run_id": "live"' "$LIVE_SESSION"
 assert_failure "No AWS call was made against the live session" test -s "$LIVE_LOG"
+
+# ── power-off trial: aws-poweroff-check.sh ─────────────────────────────────
+printf '\n\033[1;34m[TEST]\033[0m aws-poweroff-check.sh sends no terminate request, then tears down...\n'
+PO_SCRIPT="$WAN_DIR/aws-poweroff-check.sh"
+fresh_session po_lt
+assert_success "aws-up.sh records the max lifetime in the session" \
+    grep -q '"max_lifetime_min": 400,' "$TMP_DIR/po_lt.json"
+assert_failure "aws-up.sh refuses a lifetime from the environment that is not a number" \
+    env PATH="$MOCK_BIN_DIR:$PATH" MOCK_LOG_FILE="$TMP_DIR/po_bad.log" WAN_MAX_LIFETIME_MIN='5,"x":1' \
+    "$UP_SCRIPT" --skip-ssh-wait --session-file "$TMP_DIR/po_bad.json" --env-file "$TMP_DIR/po_bad.env" --key-file "$TMP_DIR/po_bad.key"
+env PATH="$MOCK_BIN_DIR:$PATH" MOCK_LOG_FILE="$TMP_DIR/po_lt.log" "$DOWN_SCRIPT" --session "$TMP_DIR/po_lt.json" >/dev/null 2>&1 || true
+
+# po_case <name> <expect pass|fail> [MOCK_PO_STATE=..] [MOCK_PO_REASON=..]
+po_case() {
+    local name="$1" want="$2"; shift 2
+    fresh_session "$name"
+    local rc=0
+    env PATH="$MOCK_BIN_DIR:$PATH" MOCK_LOG_FILE="$TMP_DIR/$name.log" POWEROFF_POLL_S=0 "$@" \
+        "$PO_SCRIPT" --session-file "$TMP_DIR/$name.json" --lifetime-min 0 --grace-min 0 \
+        --out "$TMP_DIR/$name.tsv" --teardown >"$TMP_DIR/$name.out" 2>&1 || rc=$?
+    if [[ "$want" == pass ]]; then
+        assert_success "power-off $name: passes" test "$rc" = 0
+    else
+        assert_failure "power-off $name: fails" test "$rc" = 0
+    fi
+    local first_term last_watch
+    first_term=$(grep -n "ec2 terminate-instances" "$TMP_DIR/$name.log" | head -1 | cut -d: -f1)
+    last_watch=$(grep -n "StateReason.Code" "$TMP_DIR/$name.log" | tail -1 | cut -d: -f1)
+    assert_success "power-off $name: the state was read" test -n "$last_watch"
+    assert_success "power-off $name: no terminate request before the check ended" \
+        test -n "$first_term" -a "${first_term:-0}" -gt "${last_watch:-0}"
+    assert_success "power-off $name: teardown ran afterwards (session removed)" test ! -f "$TMP_DIR/$name.json"
+    assert_success "power-off $name: result recorded" grep -q $'^A\t' "$TMP_DIR/$name.tsv"
+    # The check's own lines (up to the teardown, whose aws-down.sh log is its
+    # own) and the TSV: no instance id or address.
+    sed '/teardown: aws-down.sh/q' "$TMP_DIR/$name.out" >"$TMP_DIR/$name.check.out"
+    assert_success "power-off $name: the check's output was captured" grep -q 'host A:' "$TMP_DIR/$name.check.out"
+    assert_failure "power-off $name: no instance id or address in the output" \
+        grep -qE 'i-0123456789mockinst|203\.0\.113\.88|198\.51\.100\.77' "$TMP_DIR/$name.check.out" "$TMP_DIR/$name.tsv"
+}
+po_case po_term pass
+po_case po_stopped fail MOCK_PO_STATE=stopped MOCK_PO_REASON=Client.InstanceInitiatedShutdown
+po_case po_running fail MOCK_PO_STATE=running MOCK_PO_REASON=None
+po_case po_user fail MOCK_PO_STATE=terminated MOCK_PO_REASON=Client.UserInitiatedShutdown
+assert_success "power-off: the terminated host's minutes are recorded" grep -qE $'^A\tterminated\tClient.InstanceInitiatedShutdown\t[0-9]+\t0\t0$' "$TMP_DIR/po_term.tsv"
+assert_success "power-off: a stopped host is named" grep -q 'host A: stopped' "$TMP_DIR/po_stopped.out"
+# Without --teardown nothing is torn down (the workflow's own teardown step does it).
+fresh_session po_keep
+env PATH="$MOCK_BIN_DIR:$PATH" MOCK_LOG_FILE="$TMP_DIR/po_keep.log" POWEROFF_POLL_S=0 \
+    "$PO_SCRIPT" --session-file "$TMP_DIR/po_keep.json" --lifetime-min 0 --grace-min 0 >/dev/null 2>&1 || true
+assert_success "power-off without --teardown: session kept" test -f "$TMP_DIR/po_keep.json"
+assert_failure "power-off without --teardown: no terminate request" grep -q "ec2 terminate-instances" "$TMP_DIR/po_keep.log"
+env PATH="$MOCK_BIN_DIR:$PATH" MOCK_LOG_FILE="$TMP_DIR/po_keep.log" "$DOWN_SCRIPT" --session "$TMP_DIR/po_keep.json" >/dev/null 2>&1 || true
+# An unreadable session still gets the teardown attempt.
+printf '{not json' >"$TMP_DIR/po_broken.json"
+env PATH="$MOCK_BIN_DIR:$PATH" MOCK_LOG_FILE="$TMP_DIR/po_broken.log" POWEROFF_POLL_S=0 \
+    "$PO_SCRIPT" --session-file "$TMP_DIR/po_broken.json" --teardown >"$TMP_DIR/po_broken.out" 2>&1 && po_rc=0 || po_rc=$?
+assert_failure "power-off with a broken session: fails" test "$po_rc" = 0
+assert_success "power-off with a broken session: teardown still attempted" grep -q 'teardown: aws-down.sh' "$TMP_DIR/po_broken.out"
 
 # ── Summary ─────────────────────────────────────────────────────────────────
 printf '\n\033[1;35m════════════════════════════════════════════════════\033[0m\n'
