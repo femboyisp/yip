@@ -154,6 +154,7 @@ impl PeerManager {
             hs,
             started_ms: now_ms,
             last_sent_ms: now_ms,
+            version_ms: now_ms,
             retry_ms,
             retries: 0,
             init_pkt,
@@ -530,6 +531,9 @@ impl PeerManager {
         };
         init_pkt.clone_from(&pkt);
         *last_sent_ms = now_ms;
+        if let PeerSessionState::Handshaking(h) = &mut self.peers[idx].state {
+            h.version_ms = now_ms;
+        }
         let frag_len = handshake_frag_len_for(self.max_egress_len);
         self.egress.clear();
         for p in handshake_packets(&pkt, frag_len, &mut self.junk_rng) {

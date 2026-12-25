@@ -125,6 +125,17 @@ pub use cert_renewal::RENEWAL_TIMEOUT;
 /// How long an in-flight initiator handshake waits before resending
 /// `[HandshakeInit]`.
 const HANDSHAKE_RETRY_MS: u64 = 1_000;
+
+/// How far before its own start a node takes Init timestamps (the boot
+/// floor, #34): Inits made up to this long before it started pass.
+const BOOT_FLOOR_MARGIN_MS: u64 = 5_000;
+
+/// The age at which an unanswered Init is first rebuilt with a new
+/// timestamp (#568), then doubling: rebuilt at 4, 12, 28 and 60 s. A
+/// responder that started more than `BOOT_FLOOR_MARGIN_MS` after an Init
+/// was made refuses it; at this age the Init is still within the margin of
+/// a responder that started one retransmit ago, so its next one passes.
+const INIT_REFRESH_FIRST_GAP_MS: u64 = BOOT_FLOOR_MARGIN_MS - HANDSHAKE_RETRY_MS;
 /// An established peer with no data, rekey or previous epoch in flight is
 /// ticked at most this often, instead of on every event-loop pass. Its timers
 /// (keepalive, rekey schedule, MTU probes) run on second-scale deadlines.
@@ -214,6 +225,10 @@ struct HandshakingState {
     started_ms: u64,
     /// When `[HandshakeInit]` was last (re)sent.
     last_sent_ms: u64,
+    /// When the current `init_pkt` was built (start, cookie rebuild or
+    /// refresh): its age decides the next refresh (#568). `started_ms`
+    /// keeps the attempt's start.
+    version_ms: u64,
     /// The retransmit spacing to apply the NEXT time `last_sent_ms` is
     /// checked against `now_ms` (see the retransmit arm in `tick_dispatch`).
     /// Set to `HANDSHAKE_RETRY_MS` exactly when obfuscation is off (obf-off
@@ -1294,7 +1309,7 @@ impl PeerManager {
             last_cert_sweep_ms: 0,
             boot_floor_ts: crate::handshake::tai64n_sub_duration(
                 crate::handshake::now_tai64n(),
-                std::time::Duration::from_secs(5),
+                std::time::Duration::from_millis(BOOT_FLOOR_MARGIN_MS),
             ),
             cookie_jar: yip_crypto::cookie::CookieJar::new(),
             handshake_load: HandshakeLoad::default(),
@@ -7005,6 +7020,30 @@ impl PeerManager {
                         } else {
                             HANDSHAKE_RETRY_MS
                         };
+                        // #568: an Init unanswered for long enough gets a
+                        // new timestamp (a responder that started after it
+                        // was made refuses the old one). Only here, on the
+                        // retransmit timer: nothing received triggers it.
+                        let n = handshaking.hs.init_refreshes();
+                        if n < crate::handshake::MAX_INIT_REFRESHES
+                            && now_ms.saturating_sub(handshaking.version_ms)
+                                >= INIT_REFRESH_FIRST_GAP_MS << n
+                        {
+                            let cert = self
+                                .membership
+                                .as_ref()
+                                .map(Membership::own_cert_bytes)
+                                .unwrap_or_default();
+                            match handshaking.hs.refresh_init(&cert) {
+                                Ok(pkt) => {
+                                    handshaking.init_pkt = pkt;
+                                    handshaking.version_ms = now_ms;
+                                }
+                                Err(e) => {
+                                    eprintln!("peer_manager: Init not refreshed: {e}");
+                                }
+                            }
+                        }
                         let pkts =
                             handshake_packets(&handshaking.init_pkt, frag_len, &mut self.junk_rng);
                         for pkt in pkts {

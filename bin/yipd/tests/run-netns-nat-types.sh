@@ -106,6 +106,16 @@ NAT_RUNS="${NAT_RUNS:-2}"
 # path of each case (it also runs older yipd and relay binaries, for a
 # control run); NAT_LATE_MATRIX=expect requires a direct path in each.
 NAT_LATE_MATRIX="${NAT_LATE_MATRIX:-}"
+# LATE_NO_MEMBERSHIP=1: in the matrix, nodes without membership (no CA, an
+# unsigned relay) that know each other's public address as a configured
+# endpoint. LATE_OBF=1: both nodes use obf_psk.
+LATE_NO_MEMBERSHIP="${LATE_NO_MEMBERSHIP:-}"
+LATE_OBF="${LATE_OBF:-}"
+# LATE_NO_RELAY=1: the nodes get no rendezvous line (direct only).
+# LATE_KEEP=<dir>: keep, per case, both logs, A's peers just before B
+# starts, and a capture of B's UDP.
+LATE_NO_RELAY="${LATE_NO_RELAY:-}"
+LATE_KEEP="${LATE_KEEP:-}"
 
 for tool in nft; do
     if ! command -v "$tool" >/dev/null 2>&1; then
@@ -188,6 +198,10 @@ ADDR_A="$("$YIPD" --addr "$PUB_A")"
 ADDR_B="$("$YIPD" --addr "$PUB_B")"
 NODE_CFG_A="$(emit_signed_node_cfg "$PUB_A" "$PQ_A" "$KEEP_DIR/certA.hex")"
 NODE_CFG_B="$(emit_signed_node_cfg "$PUB_B" "$PQ_B" "$KEEP_DIR/certB.hex")"
+if [ -n "$LATE_NO_MEMBERSHIP" ]; then
+    NODE_CFG_A="shards=1"; NODE_CFG_B="shards=1"
+    RDV_SIGNED_ARGS=(--allow-unsigned)
+fi
 
 # `<ns> <host veth> <ns veth> <addr>...`: a leg on the internet bridge.
 internet_leg() {
@@ -382,6 +396,19 @@ EOF
     }
     write_cfg A "$PRIV_A" "$PUB_A" "$NODE_CFG_A" "$PUB_B" "$PQ_B" "$extra_a"
     write_cfg B "$PRIV_B" "$PUB_B" "$NODE_CFG_B" "$PUB_A" "$PQ_A" "$EXTRA_B"
+    if [ -n "$LATE_NO_MEMBERSHIP" ]; then
+        echo "endpoint=${IP_RB}:${PORT}" >>"$TMPDIR_TEST/yipA.conf"
+        echo "endpoint=${IP_RA}:${PORT}" >>"$TMPDIR_TEST/yipB.conf"
+    fi
+    if [ -n "$LATE_OBF" ]; then
+        for n in A B; do
+            sed -i "/^\[peer\]/i obf_psk=00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff" \
+                "$TMPDIR_TEST/yip$n.conf"
+        done
+    fi
+    if [ -n "$LATE_NO_RELAY" ]; then
+        sed -i "/^rendezvous=/d" "$TMPDIR_TEST/yipA.conf" "$TMPDIR_TEST/yipB.conf"
+    fi
 
     local nat_args=(--nat-alt-port "$RDV_ALT_PORT" --nat-alt-ip "$IP_T2")
     # An older relay (control run) has no NAT probe addresses.
@@ -608,12 +635,35 @@ relay_pkts() {
 if [ -n "$NAT_LATE_MATRIX" ]; then
     # Which binaries ran, so a report can be matched to its build.
     echo "[late] yipd sha256 $(sha256sum "$YIPD" | cut -d' ' -f1), yip-rendezvous sha256 $(sha256sum "$RDV" | cut -d' ' -f1)"
+    mem=yes; obf=no
+    [ -n "$LATE_NO_MEMBERSHIP" ] && mem="none (configured endpoints)"
+    [ -n "$LATE_OBF" ] && obf=yes
+    relay=yes; [ -n "$LATE_NO_RELAY" ] && relay=none
+    echo "[late] membership: $mem, obf_psk: $obf, relay: $relay"
+    late_watch() {
+        # LATE_PING_A=1: A sends to B as soon as it is up, so its handshake
+        # is under way when B starts.
+        if [ -n "${LATE_PING_A:-}" ]; then
+            ip netns exec "$NS_A" ping -6 -c 1 -W 1 "$ADDR_B" >/dev/null 2>&1 &
+        fi
+        (
+            sleep 14.5
+            ip netns exec "$NS_B" timeout 300 tcpdump -U -n -i any -w "$LATE_KEEP/$case_id-B.pcap" udp \
+                >/dev/null 2>&1 &
+            echo $! >"$LATE_KEEP/$case_id.tcpdump"
+            echo "$(date +%s.%N) A path just before B starts: $(peer_path "$NS_A" A)" >"$LATE_KEEP/$case_id.atB"
+            ctl "$NS_A" A peers --json >>"$LATE_KEEP/$case_id.atB" 2>&1
+        ) &
+    }
     late_fail=0
     for profile in ${LATE_PROFILES:-none full_cone address_restricted port_restricted}; do
         for order in A_smaller A_larger; do
             [ "$order" = A_larger ] && swap_keys
+            case_id="$profile-$order"
+            if [ -n "$LATE_KEEP" ]; then mkdir -p "$LATE_KEEP"; BEFORE_B=late_watch; fi
             setup_run "$profile" "$profile" "" 15
             t0="${EPOCHREALTIME/,/.}"
+            [ -n "$LATE_KEEP" ] && echo "$t0 B's TUN up" >>"$LATE_KEEP/$case_id.atB"
             if ! ip netns exec "$NS_B" ping -6 -c 1 -w 120 "$ADDR_A" >/dev/null 2>&1; then
                 path=none
                 echo "[late] no reply within 120 s of B's start"
@@ -640,6 +690,11 @@ if [ -n "$NAT_LATE_MATRIX" ]; then
                     awk '{ $1 = ""; if (!seen[$0]++) print }' "$TMPDIR_TEST/$f.log" | head -n 40 | sed 's/^/[late]  /'
                 done
                 [ "$NAT_LATE_MATRIX" = expect ] && late_fail=1
+            fi
+            if [ -n "$LATE_KEEP" ]; then
+                cp "$TMPDIR_TEST/yipA.log" "$LATE_KEEP/$case_id-A.log"
+                cp "$TMPDIR_TEST/yipB.log" "$LATE_KEEP/$case_id-B.log"
+                kill "$(cat "$LATE_KEEP/$case_id.tcpdump")" 2>/dev/null || true
             fi
             teardown
             [ "$order" = A_larger ] && swap_keys

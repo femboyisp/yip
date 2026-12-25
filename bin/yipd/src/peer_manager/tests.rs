@@ -282,11 +282,13 @@ fn duplicate_init_after_established_does_not_tear_down_session() {
 #[test]
 fn initiator_retransmits_same_init_within_total_window_then_gives_up() {
     // Regression for the loss-induced wedge: the initiator must keep
-    // retransmitting the SAME init (holding one ephemeral) well past the
-    // old 5-retry cap, so a responder's cached reply stays valid and
-    // ordinary handshake-packet loss is overcome by retransmission — never
-    // resetting to a fresh ephemeral mid-attempt. Only after the whole
-    // HANDSHAKE_TOTAL_MS window does it give up.
+    // retransmitting the init (holding one ephemeral) well past the old
+    // 5-retry cap, so a responder's cached reply stays valid and ordinary
+    // handshake-packet loss is overcome by retransmission — never resetting
+    // to a fresh ephemeral mid-attempt. The Init is rebuilt with a new
+    // timestamp at 4 and 12 s (#568) with the same ephemeral; between
+    // rebuilds each retransmit repeats it byte for byte. Only after the
+    // whole HANDSHAKE_TOTAL_MS window does it give up.
     let kp_local = generate_keypair();
     let peer = PeerConfig {
         public_key: [7u8; 32],
@@ -316,16 +318,31 @@ fn initiator_retransmits_same_init_within_total_window_then_gives_up() {
     ));
 
     // Drive tick ~20 retry intervals — 4x the old MAX_RETRIES=5 cap. Each
-    // interval must retransmit the identical init and keep it Handshaking.
+    // interval must retransmit the current init and keep it Handshaking.
+    let eph = crate::handshake::init_ephemeral(&init_bytes).expect("ephemeral");
+    let mut current = init_bytes.clone();
     let mut t = 0u64;
     for _ in 0..20 {
         t += HANDSHAKE_RETRY_MS;
         let out = pm.tick(t).map(<[_]>::to_vec).unwrap_or_default();
         assert_eq!(out.len(), 1, "a retransmit is emitted every retry interval");
         assert_eq!(
-            out[0].bytes, init_bytes,
-            "retransmit reuses the same init (same ephemeral)"
+            crate::handshake::init_ephemeral(&out[0].bytes),
+            Some(eph),
+            "every retransmit keeps the attempt's ephemeral"
         );
+        if t == 4_000 || t == 12_000 {
+            assert_ne!(
+                out[0].bytes, current,
+                "rebuilt with a new timestamp at {t} ms"
+            );
+            current = out[0].bytes.clone();
+        } else {
+            assert_eq!(
+                out[0].bytes, current,
+                "retransmit at {t} ms repeats the init"
+            );
+        }
         assert!(
             matches!(pm.peers[0].state, PeerSessionState::Handshaking(_)),
             "peer keeps handshaking within the total window (past the old 5-retry cap)"

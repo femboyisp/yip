@@ -531,6 +531,13 @@ pub fn init_mac1_ok(key: &yip_crypto::cookie::Mac1Key, pkt: &[u8]) -> bool {
 /// cookie); the third allows for one that expired on the way.
 pub const MAX_COOKIE_REBUILDS: usize = 3;
 
+/// Most times one handshake attempt rebuilds its Init with a new timestamp
+/// because it went unanswered (#568), counted apart from cookie rebuilds.
+/// A responder that started after an Init was made refuses its timestamp
+/// (the boot floor); the rebuilt Init passes. Four, at the ages the caller
+/// picks (4, 12, 28 and 60 s), cover the 90 s attempt.
+pub const MAX_INIT_REFRESHES: usize = 4;
+
 /// Field tag in a msg2 payload: the source address the responder saw the
 /// initiator's `HandshakeInit` come from (#527).
 pub const RESP_FIELD_OBSERVED_ADDR: u8 = 1;
@@ -610,8 +617,14 @@ pub struct HandshakeState {
     /// The handshakes this one was rebuilt from for a cookie (#566), oldest
     /// first. A `HandshakeResp` to an earlier Init can still arrive (the
     /// responder answered it before it asked for a cookie), so each is
-    /// tried after `handshake` fails.
+    /// tried after `handshake` fails. Refreshed Inits (#568) are kept the
+    /// same way.
     priors: Vec<Handshake>,
+    /// How many of `priors` are timed refreshes, not cookie rebuilds.
+    refreshes: usize,
+    /// The last cookie a responder sent for this attempt: a refreshed Init
+    /// carries it too, inside and outside, as the cookie rebuild did.
+    cookie: Option<yip_crypto::cookie::Cookie>,
 }
 
 /// Return type of [`HandshakeState::start_responder`]: `(established session,
@@ -660,6 +673,8 @@ impl HandshakeState {
                 handshake,
                 peer_pub: *peer_pub,
                 priors: Vec::new(),
+                refreshes: 0,
+                cookie: None,
             },
             init_pkt,
         ))
@@ -675,7 +690,7 @@ impl HandshakeState {
         cookie: &yip_crypto::cookie::Cookie,
         cert: &[u8],
     ) -> io::Result<Vec<u8>> {
-        if self.priors.len() >= MAX_COOKIE_REBUILDS {
+        if self.cookie_rebuilds() >= MAX_COOKIE_REBUILDS {
             return Err(io::Error::other(
                 "too many cookie rebuilds for one handshake",
             ));
@@ -687,14 +702,56 @@ impl HandshakeState {
             .map_err(crypto_err)?;
         let prior = std::mem::replace(&mut self.handshake, next);
         self.priors.push(prior);
+        self.cookie = Some(*cookie);
         let mut pkt = yip_wire::cookie::encode_init_with_cookie(cookie, &msg1);
+        seal_init(&mut pkt, &self.peer_pub);
+        Ok(pkt)
+    }
+
+    /// Rebuild an unanswered Init with a new timestamp (#568): same
+    /// ephemeral key and prologue, new KEM randomness, the cookie last
+    /// received (if any) inside and outside, `cert` as before. The current
+    /// handshake is kept as a prior, so an answer to any earlier Init still
+    /// completes. Returns the new datagram to send (and resend) in place of
+    /// the old one. Fails after [`MAX_INIT_REFRESHES`] refreshes.
+    pub fn refresh_init(&mut self, cert: &[u8]) -> io::Result<Vec<u8>> {
+        if self.refreshes >= MAX_INIT_REFRESHES {
+            return Err(io::Error::other(
+                "too many Init refreshes for one handshake",
+            ));
+        }
+        let payload = match &self.cookie {
+            Some(c) => frame_init_payload_with_cookie(c, cert),
+            None => frame_init_payload(cert),
+        };
+        let (next, msg1) = self
+            .handshake
+            .rebuild_initiation(&payload)
+            .map_err(crypto_err)?;
+        let prior = std::mem::replace(&mut self.handshake, next);
+        self.priors.push(prior);
+        self.refreshes += 1;
+        let mut pkt = match &self.cookie {
+            Some(c) => yip_wire::cookie::encode_init_with_cookie(c, &msg1),
+            None => {
+                let mut p = Vec::with_capacity(1 + msg1.len() + yip_wire::cookie::MAC1_LEN);
+                p.push(PacketType::HandshakeInit as u8);
+                p.extend_from_slice(&msg1);
+                p
+            }
+        };
         seal_init(&mut pkt, &self.peer_pub);
         Ok(pkt)
     }
 
     /// How many times this handshake has been rebuilt for a cookie.
     pub fn cookie_rebuilds(&self) -> usize {
-        self.priors.len()
+        self.priors.len() - self.refreshes
+    }
+
+    /// How many times this handshake's Init was refreshed (#568).
+    pub fn init_refreshes(&self) -> usize {
+        self.refreshes
     }
 
     /// Start the initiator role with an explicit post-quantum KEM algorithm.
@@ -960,6 +1017,75 @@ mod tests {
         }
         assert!(ha.rebuild_with_cookie(&cookie, &[]).is_err());
         assert_eq!(ha.cookie_rebuilds(), MAX_COOKIE_REBUILDS);
+    }
+
+    /// #568: a refreshed Init keeps the ephemeral key, draws new KEM
+    /// randomness and a new timestamp (so both the KEM ciphertext and the
+    /// sealed payload differ), keeps every earlier version answerable, is
+    /// counted apart from cookie rebuilds, and carries a received cookie.
+    #[test]
+    fn refresh_init_redraws_the_kem_and_keeps_every_earlier_init() {
+        let a = generate_keypair();
+        let b = generate_keypair();
+        let ct_len = yip_crypto::PqKemAlgorithm::MlKem768.ciphertext_len();
+        // `[type] ‖ eph(32) ‖ s(48) ‖ KEM ct ‖ sealed payload ‖ mac1`.
+        let ct = |p: &[u8]| p[81..81 + ct_len].to_vec();
+        let sealed = |p: &[u8]| p[81 + ct_len..p.len() - yip_wire::cookie::MAC1_LEN].to_vec();
+
+        let (mut ha, v1) =
+            HandshakeState::start_initiator(&a.private, &b.public, &frame_init_payload(b"c"))
+                .unwrap();
+        let (b1, resp1, _, _) = HandshakeState::start_responder(&b.private, &v1, &[]).unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(2));
+        let v2 = ha.refresh_init(b"c").unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(2));
+        let v3 = ha.refresh_init(b"c").unwrap();
+        for (x, y) in [(&v1, &v2), (&v2, &v3)] {
+            assert_eq!(x[0], PacketType::HandshakeInit as u8);
+            assert_eq!(y[0], PacketType::HandshakeInit as u8);
+            assert_eq!(x.len(), y.len(), "same size");
+            assert_eq!(x[1..33], y[1..33], "same ephemeral key");
+            assert_ne!(ct(x), ct(y), "new KEM randomness");
+            assert_ne!(sealed(x), sealed(y), "new sealed payload");
+        }
+        let mac1 = yip_crypto::cookie::Mac1Key::new(&b.public);
+        assert!(init_mac1_ok(&mac1, &v3));
+        let (_, _, _, p3) = HandshakeState::start_responder(&b.private, &v3, &[]).unwrap();
+        let (ts3, cert3) = parse_init_payload(&p3).unwrap();
+        let (_, _, _, p1) = HandshakeState::start_responder(&b.private, &v1, &[]).unwrap();
+        let (ts1, _) = parse_init_payload(&p1).unwrap();
+        assert!(ts3 > ts1, "a newer timestamp");
+        assert_eq!(cert3, b"c");
+        assert_eq!((ha.init_refreshes(), ha.cookie_rebuilds()), (2, 0));
+
+        // A cookie still has its full allowance, and the next refresh
+        // carries it inside and outside.
+        let cookie = [0xC5u8; yip_crypto::cookie::COOKIE_LEN];
+        for _ in 0..MAX_COOKIE_REBUILDS {
+            ha.rebuild_with_cookie(&cookie, b"c").unwrap();
+        }
+        assert!(ha.rebuild_with_cookie(&cookie, b"c").is_err());
+        let v4 = ha.refresh_init(b"c").unwrap();
+        assert_eq!(v4[0], PacketType::HandshakeInitCookie as u8);
+        let body = yip_wire::cookie::split_mac1(&v4).unwrap();
+        let (outer, msg1) = yip_wire::cookie::decode_init_with_cookie(body).unwrap();
+        assert_eq!(outer, cookie);
+        let mut plain = vec![PacketType::HandshakeInit as u8];
+        plain.extend_from_slice(msg1);
+        seal_init(&mut plain, &b.public);
+        let (_, _, _, p4) = HandshakeState::start_responder(&b.private, &plain, &[]).unwrap();
+        let (_, inner, _) = parse_init_payload_with_cookie(&p4).unwrap();
+        assert_eq!(inner, cookie);
+        ha.refresh_init(b"c").unwrap();
+        assert!(ha.refresh_init(b"c").is_err(), "refreshes are capped");
+        assert_eq!(
+            (ha.init_refreshes(), ha.cookie_rebuilds()),
+            (MAX_INIT_REFRESHES, MAX_COOKIE_REBUILDS)
+        );
+
+        // An answer to the first Init, after all of that, still completes.
+        let (a1, _) = ha.read_response(&resp1).unwrap();
+        assert_eq!(a1.auth_key, b1.auth_key);
     }
 
     #[test]
