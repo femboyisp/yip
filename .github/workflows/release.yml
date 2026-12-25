@@ -691,6 +691,10 @@ jobs:
           docker buildx build --load --platform linux/amd64 --target "$IMAGE_NAME" -t "smoke-$IMAGE_NAME" oci
           setsid -w docker run --rm --entrypoint "/usr/local/bin/$IMAGE_NAME" "smoke-$IMAGE_NAME" "$SMOKE_ARG" </dev/null
 
+      - name: Check the yipd image's control socket
+        if: matrix.image == 'yipd'
+        run: bash packaging/oci/smoke-yipd-control.sh smoke-yipd example.config
+
       - name: Run the documented yip-ctrl container commands
         if: matrix.image == 'yip-ctrl'
         run: bash packaging/oci/smoke-docs-yip-ctrl.sh smoke-yip-ctrl

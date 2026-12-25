@@ -35,7 +35,9 @@ image=$(sh "$(dirname "$0")/../scripts/pinned-image.sh" "$image")
 setsid -w docker run --rm -v "$pkgs:/pkgs:ro" -v "$old:/old:ro" \
 	--device /dev/net/tun --cap-add NET_ADMIN --cap-add BPF --cap-add IPC_LOCK \
 	--ulimit memlock=-1:-1 "$image" sh -euc '
+	# As /etc/init.d/boot does on a device: /run is a link to /var/run.
 	mkdir -p /var/lock /var/run
+	[ -e /run ] || ln -s /var/run /run
 	if command -v opkg >/dev/null; then
 		opkg update >/dev/null
 		opkg install /pkgs/openwrt-yip_*.ipk /pkgs/openwrt-yip-rendezvous_*.ipk
@@ -51,6 +53,8 @@ setsid -w docker run --rm -v "$pkgs:/pkgs:ro" -v "$old:/old:ro" \
 	for b in yipd yip-ca yip-rendezvous; do
 		test -x /usr/bin/$b || { echo "FAIL: /usr/bin/$b missing"; exit 1; }
 	done
+	test "$(readlink /usr/bin/yipctl)" = yipd || { echo "FAIL: /usr/bin/yipctl is not a link to yipd"; exit 1; }
+	grep -q "procd_append_param command --control-default" /etc/init.d/yipd || { echo "FAIL: the init script opens no control socket"; exit 1; }
 	/usr/bin/yipd --version
 	/usr/bin/yip-rendezvous --version
 	test -f /etc/yip/example.config || { echo "FAIL: example config missing"; exit 1; }
@@ -79,6 +83,31 @@ setsid -w docker run --rm -v "$pkgs:/pkgs:ro" -v "$old:/old:ro" \
 	kill -0 "$rv" 2>/dev/null || { echo "FAIL: yip-rendezvous exited"; cat /tmp/rv.log; exit 1; }
 	kill "$rv"
 	wait "$rv" 2>/dev/null || true
+
+	# yipd with the control socket the init script passes by default:
+	# yipctl must answer root right after install. OpenWrt has no yip group,
+	# so the socket is root-only (0600).
+	cp /etc/yip/example.config /etc/yip/yipd.conf
+	mkdir -p /var/run/yipd
+	/usr/bin/yipd /etc/yip/yipd.conf --control-default /var/run/yipd/yip.sock >/tmp/yipd.log 2>&1 &
+	yp=$!
+	i=0
+	until [ -S /var/run/yipd/yip.sock ]; do
+		i=$((i + 1))
+		[ "$i" -lt 20 ] || { echo "FAIL: no control socket"; cat /tmp/yipd.log; exit 1; }
+		sleep 1
+	done
+	mode=$(ls -l /var/run/yipd/yip.sock | cut -c1-10)
+	[ "$mode" = srw------- ] || { echo "FAIL: control socket mode $mode, expected srw-------"; exit 1; }
+	yipctl status >/tmp/yipctl.log 2>&1 || { echo "FAIL: yipctl status as root"; cat /tmp/yipctl.log /tmp/yipd.log; exit 1; }
+	# An upgrade while yipd runs skips start too: procd would restart an
+	# instance whose command changed.
+	out=$(PKG_UPGRADE=1 /etc/init.d/yipd start 2>&1) || { echo "FAIL: yipd start on upgrade failed: $out"; exit 1; }
+	echo "$out" | grep -q "leaving the running service alone" || { echo "FAIL: yipd start on upgrade did not skip: $out"; exit 1; }
+	kill "$yp"
+	wait "$yp" 2>/dev/null || true
+	rm -f /etc/yip/yipd.conf
+	echo "PASS openwrt $ext: yipctl answers root on the default control socket"
 
 	remove
 	test ! -e /usr/bin/yipd || { echo "FAIL: yipd left after removal"; exit 1; }

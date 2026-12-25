@@ -68,6 +68,8 @@ define Package/yip/install
 	$(INSTALL_DIR) $(1)/usr/bin $(1)/etc/init.d $(1)/etc/config $(1)/etc/yip
 	$(INSTALL_BIN) $(YIP_BIN_DIR)/yipd $(1)/usr/bin/yipd
 	$(INSTALL_BIN) $(YIP_BIN_DIR)/yip-ca $(1)/usr/bin/yip-ca
+	# yipd runs as the control client when called as yipctl.
+	$(LN) yipd $(1)/usr/bin/yipctl
 	$(INSTALL_BIN) ./files/yipd.init $(1)/etc/init.d/yipd
 	$(INSTALL_CONF) ./files/yip.config $(1)/etc/config/yip
 	$(INSTALL_DATA) $(YIP_BIN_DIR)/example.config $(1)/etc/yip/example.config

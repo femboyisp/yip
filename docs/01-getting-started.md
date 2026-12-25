@@ -384,11 +384,31 @@ yip-mesh = { version = "0.1", default-features = false, features = ["crypto", "t
 
 ### Control Utility Symlink (`yipctl`)
 
-The `yipd` binary contains built-in daemon management and telemetry client commands. When invoked as `yipctl`, it automatically switches into client control mode. Create a symlink to enable `yipctl`:
+The `yipd` binary contains built-in daemon management and telemetry client commands. When invoked as `yipctl`, it automatically switches into client control mode. The packages (deb, rpm, Alpine, Arch, Void, OpenWrt), the NixOS module, the container images and `install.sh` all install `yipctl` as a link to `yipd`. For a binary you copied by hand, create the link yourself:
 
 ```sh
 sudo ln -sf /usr/local/bin/yipd /usr/local/bin/yipctl
 ```
+
+The packaged services open yipd's control socket by default, at `/run/yipd/yip.sock` (`--control-default`; a `control_socket=` in the config wins). It is `0660 root:yip`: root controls yipd, members of the `yip` group read its status, and everyone else is refused:
+
+```sh
+sudo yipctl status
+sudo usermod -aG yip "$USER"   # then log in again
+yipctl status
+yipctl peers
+```
+
+Where it applies:
+
+| | how to turn it off |
+| :--- | :--- |
+| systemd (deb, rpm, Arch) | `systemctl edit yipd`, and replace `ExecStart` without `--control-default` |
+| OpenRC (Alpine) | `YIPD_CONTROL=` in `/etc/conf.d/yipd` |
+| runit (Void) | set `YIPD_CONTROL=` at the top of `/etc/sv/yipd/run` (an upgrade replaces that file) |
+| NixOS | `services.yip.controlSocket = null;` |
+| OpenWrt | `uci set yip.main.control_socket=''`; root only there, since OpenWrt has no `yip` group |
+| container images | root only inside the container: `docker exec <container> yipctl status`; a `CMD` of your own replaces the default, so add `--control-default /run/yipd/yip.sock` to it |
 
 You can now use `yipctl status`, `yipctl peers`, and `yipctl top` directly from your shell.
 

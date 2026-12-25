@@ -16,7 +16,9 @@
 #   yip-ctrl        with an admin token; runs as yip-ctrl and listens
 #   yip-rendezvous  with --allow-unsigned on 127.0.0.1:4433
 #   yipd            with the example config, when /dev/net/tun exists; it
-#                   must bring up yip0
+#                   must bring up yip0 and open its control socket, which
+#                   yipctl uses as root and as a member of yip, and which
+#                   refuses anyone else
 #
 # Then stops them and removes what it wrote, unless YIP_KEEP_RUNNING=1: then
 # they are left running for the caller to check that removing the package
@@ -155,12 +157,74 @@ if pid=$(pid_of yip-ctrl); then
         fail=1
     fi
 fi
+# Runs a command as a user, with the user's supplementary groups.
+as_user() {
+    u=$1
+    shift
+    if chroot --help 2>&1 | grep -q -- --userspec; then
+        chroot --userspec="$u:$u" / "$@"
+    else
+        su -s /bin/sh -c "$*" "$u"
+    fi
+}
+
+# A system user, in the given extra group if any.
+add_user() {
+    if command -v useradd >/dev/null 2>&1; then
+        useradd -M -U -s /bin/sh ${2:+-G "$2"} "$1"
+    else
+        adduser -D -H -s /bin/sh "$1"
+        [ -z "${2:-}" ] || addgroup "$1" "$2"
+    fi
+}
+
+# yipd's control socket is on by default: yipctl answers root and members of
+# yip right after install, and refuses anyone else.
+check_control() {
+    sock=/run/yipd/yip.sock
+    i=0
+    until [ -S "$sock" ]; do
+        i=$((i + 1))
+        if [ "$i" -ge 20 ]; then
+            echo "yipd opened no control socket at $sock" >&2
+            logs yipd >&2
+            return 1
+        fi
+        sleep 1
+    done
+    perm=$(stat -c '%a %U:%G' "$sock")
+    if [ "$perm" != "660 root:yip" ]; then
+        echo "control socket is $perm, expected 660 root:yip" >&2
+        return 1
+    fi
+    yipctl=$(command -v yipctl) || { echo "yipctl is not on PATH" >&2; return 1; }
+    if ! "$yipctl" status >/tmp/yipctl-root.log 2>&1; then
+        echo "yipctl status failed as root:" >&2
+        cat /tmp/yipctl-root.log >&2
+        return 1
+    fi
+    add_user yipmember yip
+    add_user yipother
+    if ! as_user yipmember "$yipctl" status >/tmp/yipctl-member.log 2>&1; then
+        echo "yipctl status failed for a member of yip:" >&2
+        cat /tmp/yipctl-member.log >&2
+        return 1
+    fi
+    if as_user yipother "$yipctl" status >/tmp/yipctl-other.log 2>&1; then
+        echo "yipctl status worked for a user outside yip:" >&2
+        cat /tmp/yipctl-other.log >&2
+        return 1
+    fi
+    echo "control socket ($init): yipctl answers root and yip, refuses others"
+}
+
 case " $services " in
 *" yipd "*)
     if [ ! -e /sys/class/net/yip0 ]; then
         echo "yipd did not bring up yip0" >&2
         fail=1
     fi
+    check_control || fail=1
     ;;
 esac
 
@@ -171,6 +235,11 @@ for s in $services; do
     stop "$s" || true
 done
 rm -f /etc/yip-ctrl/admin-token /etc/yip/yipd.conf
+for u in yipmember yipother; do
+    if getent passwd "$u" >/dev/null 2>&1; then
+        userdel "$u" 2>/dev/null || deluser "$u" 2>/dev/null || true
+    fi
+done
 rm -f /var/lib/yip-ctrl/ctrl.db*
 cp /tmp/yip-rendezvous.orig "$defaults/yip-rendezvous"
 exit "$fail"

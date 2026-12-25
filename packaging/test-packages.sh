@@ -103,6 +103,8 @@ test -d /etc/yip
 test -f /usr/share/yip/example.config
 grep -q "^yip:" /etc/group
 grep -q "^yip-operators:" /etc/group
+test "$(readlink "$(command -v yipctl)")" = yipd
+yipctl --version | grep -q "^yipd "
 '
 systemd_checks='
 for u in yipd yip-rendezvous yip-ctrl; do
@@ -252,7 +254,7 @@ $none_left
     arch)
         # Build yip-bin from the rendered PKGBUILD with the local tarball, as
         # an unprivileged user (makepkg refuses root), then install it.
-        check arch in_container archlinux:latest "
+        check arch in_svc_container archlinux:latest "
 pacman -Sy --noconfirm --needed base-devel >/dev/null
 useradd -m builder
 mkdir /build
@@ -269,6 +271,7 @@ su builder -c 'cd /build && makepkg --nodeps --noconfirm' >/dev/null
 pacman -U --noconfirm /build/yip-bin-${arch_ver}-1-x86_64.pkg.tar.zst >/dev/null
 $checks
 $systemd_checks
+sh /packaging/scripts/check-services-start.sh systemd
 pacman -R --noconfirm yip-bin >/dev/null
 test ! -e /usr/bin/yipd
 "
