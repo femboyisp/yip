@@ -237,6 +237,7 @@ has "$readme" "TCP @1% random loss (both directions)" "headline is both directio
 has "$readme" "void: B-A:sender-drops" "headline void cell"
 has "$readme" "| failed |" "headline failed cell"
 has "$readme" "receive offloads (GRO, LRO) off" "headline says GRO was off"
+has "$readme" "median of 3 repeats within one run" "the headline's repeats are within one run, not runs"
 has "$results" "injected (receive offloads off)" "loss tables say GRO was off"
 has "$results" "the 0% row included" "the 0% row is with GRO off"
 has "$results" "(2/3 runs)" "run count in a cell"
@@ -259,6 +260,22 @@ has "$(cat "$T/README.md")" "INCOMPLETE RUN: not published." "incomplete README"
 mkrun 20261224T000002Z ab,both sloss
 bash "$S/collect.sh" "$S/results/20261224T000002Z" >"$TMP/c2.log" 2>&1 && fail "collect.sh published a run without its A->B sweep"
 grep -q 'loss sweep (0% step)' "$TMP/c2.log" || fail "collect.sh: $(tail -3 "$TMP/c2.log")"
+# Without the run named, collect.sh stops, and touches no run (not even the
+# newest one, which it used to take and relabel).
+mkdir -p "$S/results/20991231T000000Z"
+printf 'ts,host_pair,commit,tunnel,profile,param,metric,value,conditions\n2026-12-24T00:00:00Z,192.0.2.1->192.0.2.2,abc1234,yip,tcp_throughput,streams=1,mbit_s,900,x\n' >"$S/results/20991231T000000Z/wan.csv"
+before="$(cat "$S/results/20991231T000000Z/wan.csv")"
+bash "$S/collect.sh" >"$TMP/c5.log" 2>&1 && fail "collect.sh ran without the run's folder"
+grep -q 'usage: collect.sh results/<ts>' "$TMP/c5.log" || fail "collect.sh without a run: $(tail -3 "$TMP/c5.log")"
+[ "$(cat "$S/results/20991231T000000Z/wan.csv")" = "$before" ] || fail "collect.sh without a run rewrote the newest run's wan.csv"
+rm -rf -- "$S/results/20991231T000000Z"
+grep -q '^rm -f "$SUITE_DIR/results/.current-run"$' "$WAN/run-wan-bench.sh" || fail "run-wan-bench.sh must drop a stale .current-run first"
+python3 - "$WAN/run-wan-bench.sh" <<'PY' || fail "run-wan-bench.sh: .current-run order"
+import sys
+s = open(sys.argv[1]).read()
+i, j, k = s.index('rm -f "$SUITE_DIR/results/.current-run"'), s.index('mkdir -p "$RESULTS_DIR"'), s.index('echo "$RESULTS_DIR" >"$SUITE_DIR/results/.current-run"')
+assert i < j < k and s.index("WAN_BENCH_LIB_ONLY") < i, (i, j, k)
+PY
 # Without a both-ways sweep the headline says A->B.
 mkrun 20261224T000003Z ab loss
 bash "$S/collect.sh" "$S/results/20261224T000003Z" >"$TMP/c3.log" 2>&1 || fail "collect.sh refused an ab run: $(tail -3 "$TMP/c3.log")"
@@ -342,6 +359,11 @@ coll, i_coll = step("reduce results")
 assert "always()" in coll and "INCOMPLETE=1 ALLOW_PARTIAL=1" in coll, "a cut-off run must still be reduced, marked incomplete"
 assert i_down < i_coll, "the AWS teardown must not wait for collect"
 assert "timeout-minutes: 260" in bench, bench
+assert 'RUN="$(cat crates/yip-bench/wan/results/.current-run' in coll and 'collect.sh "$RUN"' in coll and re.search(r"collect\.sh *$", coll, re.M) is None, "collect.sh must get this run's folder"
+body = pr[pr.index("pr-body.md"):]
+for item in ("number of runs", "t3.small", "Comparison With Other Tunnels", "which contenders were measured", "host A's outer egress"):
+    assert item in body, f"the results PR body must list the README text to update: {item}"
+assert "--body-file" in pr, "results PR body"
 PY
 ci="$(cat "$REPO/.github/workflows/ci.yml")"
 has "$ci" "WAN_LOSS_REAL=1 bash crates/yip-bench/wan/tests/test-wan-loss.sh" "ci.yml runs test-wan-loss.sh"

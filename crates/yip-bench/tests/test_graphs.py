@@ -4,7 +4,7 @@ Unit tests for deterministic graph generators in crates/yip-bench.
 
 The charts must draw only measured data: every tunnel and value in a chart
 comes from wan/results/summary.csv (or, for a receiver-side run, from that
-run's rows in history.csv), and nothing is filled in for a tunnel that was
+run's own results/<run>/wan.csv), and nothing is filled in for a tunnel that was
 not measured.
 """
 
@@ -95,7 +95,7 @@ class TestGraphGenerators(unittest.TestCase):
             self.assertEqual(data["goodput"]["yip"][0], (7.0, 6.0, 8.0))
 
 
-# ── the latest receiver-side run, from history.csv (#530) ────────────────────
+# ── the latest run, from its own results/<run>/wan.csv (#530) ───────────────
 
 WAN_HEADER = ["ts", "host_pair", "commit", "tunnel", "profile", "param", "metric", "value", "conditions"]
 
@@ -124,7 +124,7 @@ class TestLatestRunCharts(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         self.root = Path(self.tmp.name)
-        self.history = self.root / "crates/yip-bench/wan/results/history.csv"
+        self.results = self.root / "crates/yip-bench/wan/results"
         self.summary = self.root / "crates/yip-bench/wan/results/summary.csv"
         self.summary.parent.mkdir(parents=True)
         write_summary(self.summary, [row("old", "tailscale", "loss_goodput", "injected=0pct", 1, 1, 1)])
@@ -135,13 +135,16 @@ class TestLatestRunCharts(unittest.TestCase):
     def targets(self):
         return {p.name: s for p, s in generate_graphs_module.build_targets(self.root).items()}
 
+    def write_run(self, name, rows):
+        write_csv(self.results / name / "wan.csv", WAN_HEADER, rows)
+
     def test_no_run_gives_a_placeholder_clean_matrix(self):
         svg = self.targets()["bench-clean-matrix.svg"]
         ET.fromstring(svg)
         self.assertIn("No measured data in the repository yet", svg)
 
     def test_receiver_side_run_is_drawn_from_its_own_rows(self):
-        write_csv(self.history, WAN_HEADER, wan_rows("abc1234", "A->B", ["yip", "wireguard"]))
+        self.write_run("20261201T000000Z", wan_rows("abc1234", "A->B", ["yip", "wireguard"]))
         svgs = self.targets()
         for name in ("bench-throughput-loss.svg", "bench-fec-recovery.svg", "bench-clean-matrix.svg"):
             svg = svgs[name]
@@ -155,35 +158,53 @@ class TestLatestRunCharts(unittest.TestCase):
     def test_older_run_uses_the_summary(self):
         # A run without the receiver-side sweep: the loss charts stay on
         # summary.csv (here: only Tailscale), the clean matrix shows the run.
-        write_csv(self.history, WAN_HEADER, [r for r in wan_rows("abc1234", "A->B", ["yip"], prefix="loss")
+        self.write_run("20261201T000000Z", [r for r in wan_rows("abc1234", "A->B", ["yip"], prefix="loss")
                                              if not r[4].endswith("_outside_drops")])
         svgs = self.targets()
         self.assertIn("Tailscale", svgs["bench-throughput-loss.svg"])
         self.assertIn(">yip<", svgs["bench-clean-matrix.svg"])
 
     def test_latest_run_only(self):
-        rows = wan_rows("old0000", "A->B", ["yip", "tailscale"], "2026-11-01T00:00:00Z")
-        rows += wan_rows("new1111", "A->B", ["yip"], "2026-12-01T00:00:00Z")
-        write_csv(self.history, WAN_HEADER, rows)
+        self.write_run("20261101T000000Z", wan_rows("old0000", "A->B", ["yip", "tailscale"], "2026-11-01T00:00:00Z"))
+        self.write_run("20261201T000000Z", wan_rows("new1111", "A->B", ["yip"], "2026-12-01T00:00:00Z"))
         svg = self.targets()["bench-throughput-loss.svg"]
         self.assertIn("yip new1111", svg)
+        self.assertNotIn("Tailscale", svg)
+
+    def test_two_runs_on_one_commit_and_hosts_are_not_mixed(self):
+        # The older run voided OpenVPN's 1% step; the newer one measured it.
+        old = wan_rows("abc1234", "A->B", ["yip", "openvpn"], "2026-12-01T00:00:00Z")
+        old = [r for r in old if not (r[3] == "openvpn" and r[4] == "sloss_goodput" and r[5] == "injected=1pct")]
+        old.append(["2026-12-01T00:00:00Z", "A->B", "abc1234", "openvpn", "sloss_void", "injected=1pct", "reason", "B-A:loss", "netem"])
+        self.write_run("20261201T000000Z", old)
+        self.write_run("20261202T000000Z", wan_rows("abc1234", "A->B", ["yip", "openvpn"], "2026-12-02T00:00:00Z"))
+        svg = self.targets()["bench-throughput-loss.svg"]
+        self.assertNotIn("\u00d7 void", svg)
+        self.assertIn("Measured 2026-12-02", svg)
+        self.assertIn("results/20261202T000000Z/wan.csv", svg)
+
+    def test_other_folders_are_not_runs(self):
+        self.write_run("20261201T000000Z", wan_rows("abc1234", "A->B", ["yip"]))
+        write_csv(self.results / "zz-not-a-run" / "wan.csv", WAN_HEADER, wan_rows("fff0000", "A->B", ["tailscale"]))
+        svg = self.targets()["bench-throughput-loss.svg"]
+        self.assertIn("yip abc1234", svg)
         self.assertNotIn("Tailscale", svg)
 
     def test_na_values_are_skipped(self):
         rows = wan_rows("abc1234", "A->B", ["yip"])
         rows.append(["2026-12-01T00:00:00Z", "A->B", "abc1234", "openvpn", "sloss_goodput",
                      "injected=10pct", "mbit_s", "NA", "netem"])
-        write_csv(self.history, WAN_HEADER, rows)
+        self.write_run("20261201T000000Z", rows)
         self.assertNotIn("OpenVPN", self.targets()["bench-throughput-loss.svg"])
 
     def test_footer_names_the_run(self):
-        write_csv(self.history, WAN_HEADER, wan_rows("abc1234", "EC2 x->EC2 y", ["yip"]))
+        self.write_run("20261201T000000Z", wan_rows("abc1234", "EC2 x->EC2 y", ["yip"]))
         svg = self.targets()["bench-throughput-loss.svg"]
         self.assertIn("Measured 2026-12-01", svg)
         self.assertIn("yip abc1234", svg)
 
     def test_deterministic(self):
-        write_csv(self.history, WAN_HEADER, wan_rows("abc1234", "A->B", ["yip", "wireguard"]))
+        self.write_run("20261201T000000Z", wan_rows("abc1234", "A->B", ["yip", "wireguard"]))
         self.assertEqual(self.targets(), self.targets())
 
 

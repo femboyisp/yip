@@ -452,8 +452,13 @@ calibrate() {
 if [[ "${WAN_BENCH_LIB_ONLY:-0}" == 1 ]]; then return 0 2>/dev/null || exit 0; fi
 
 # ── run ─────────────────────────────────────────────────────────────────────
+# results/.current-run names this run's folder, for collect.sh: gone first,
+# so a run that stops before its folder exists leaves no stale name behind.
+rm -f "$SUITE_DIR/results/.current-run"
 TS="$(date -u +%Y%m%dT%H%M%SZ)"
 RESULTS_DIR="$SUITE_DIR/results/$TS"; mkdir -p "$RESULTS_DIR"
+echo "$RESULTS_DIR" >"$SUITE_DIR/results/.current-run"
+log "this run's results: results/$TS (collect.sh results/$TS)"
 CSV_FILE="$RESULTS_DIR/wan.csv"; echo "$CSV_HEADER" > "$CSV_FILE"
 FACTS_FILE="$RESULTS_DIR/facts.txt"
 [[ -f "$SUITE_DIR/results/.facts" ]] && cp "$SUITE_DIR/results/.facts" "$FACTS_FILE"

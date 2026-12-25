@@ -14,8 +14,10 @@
 # A step voided by a check of the injected loss prints as "void: <why>", one
 # that no TCP run survived as "failed". Nothing is filled in.
 #
-# Usage: ./collect.sh [results/<ts>/wan.csv | results/<ts>]
-#   Without an argument, the newest results/<UTC timestamp>/wan.csv by name.
+# Usage: ./collect.sh results/<ts> | results/<ts>/wan.csv
+#   The run to reduce, named explicitly (run-wan-bench.sh prints it and writes
+#   it to results/.current-run). Without one it stops: picking the newest
+#   folder could take an older, committed run when this one never started.
 # Environment:
 #   HOST_A_LABEL / HOST_B_LABEL  how the hosts are named in output (default
 #                                "Host A" / "Host B"; IPs are never printed)
@@ -36,17 +38,10 @@ ALLOW_EXAMPLE_ENV=1
 # shellcheck source=lib.sh
 . "$SUITE_DIR/lib.sh"
 
-latest_csv() {
-    # Run directories are named by UTC timestamp (YYYYmmddTHHMMSSZ), so the
-    # newest is the last by name. Modification times mean nothing in a fresh
-    # checkout, and other directories under results/ are not runs.
-    find "$SUITE_DIR/results" -mindepth 2 -maxdepth 2 -name wan.csv -print 2>/dev/null \
-        | grep -E '/results/[0-9]{8}T[0-9]{6}Z/wan\.csv$' | sort | tail -1
-}
-
-CSV="${1:-$(latest_csv)}"
+[[ -n "${1:-}" ]] || die "usage: collect.sh results/<ts> (the run to reduce; run-wan-bench.sh names it)"
+CSV="$1"
 [[ -d "$CSV" ]] && CSV="${CSV%/}/wan.csv"
-[[ -n "$CSV" && -f "$CSV" ]] || die "no results CSV found (run run-wan-bench.sh first)"
+[[ -f "$CSV" ]] || die "no $CSV (run run-wan-bench.sh first)"
 RUN_DIR="$(cd "$(dirname "$CSV")" && pwd)"
 OUT="${OUT:-$REPO_ROOT/crates/yip-bench/RESULTS.md}"
 README="${README:-$REPO_ROOT/README.md}"
@@ -215,7 +210,7 @@ def g(t, prof, param, unit=""):
     return "—" if v in (None, "", "NA") else f"{v}{unit}"
 
 def gr(t, prof, param, unit=""):
-    """Median with the min-max range of the repeated runs, when recorded."""
+    """Median with the min-max range of the repeats within this run, when recorded."""
     m = g(t, prof, param, unit)
     lo, hi = V.get((t, prof + "_min", param)), V.get((t, prof + "_max", param))
     if m == "—" or lo in (None, "", "NA") or hi in (None, "", "NA") or lo == hi:
@@ -350,7 +345,7 @@ for lp, bp, where in (("sloss", "sburst", "in both directions (the data, and the
         L.append(f"netem drops each packet independently (`loss N%`) {where}. This is "
                  "the easiest loss for FEC to repair; see the burst-loss tables below. The 0% step has the loss "
                  "set-up in place (receive offloads off, the ifb) with nothing dropped: its cost against the clean path.")
-        loss_table("TCP goodput, 1 stream (Mbit/s; median of the repeated runs, range in brackets):", lp, "goodput", "", rnd_p, rnd_show)
+        loss_table("TCP goodput, 1 stream (Mbit/s; median of the repeats within this run, range in brackets):", lp, "goodput", "", rnd_p, rnd_show)
         loss_table("Bytes sent on the wire per byte delivered (FEC parity, retransmissions, headers):",
                    lp, "wire_cost", "", rnd_p, rnd_show)
         loss_table("Loss seen inside the tunnel (ping):", lp, "effective", "%", rnd_p, rnd_show)
@@ -397,7 +392,7 @@ if s_tuns:
     for t in s_tuns:
         L.append(f"| {label.get(t, t)} | {mr(t, 'tcp_throughput', 'streams=1')} | "
                  + " | ".join(mr(t, f"{HL}_goodput", f"injected={s}pct") for s in s_steps) + " |")
-L.append("\nReproduce: `crates/yip-bench/wan/aws-up.sh && ./provision.sh && ./run-wan-bench.sh && ./collect.sh && ./aws-down.sh`.")
+L.append("\nReproduce: `crates/yip-bench/wan/aws-up.sh && ./provision.sh && ./run-wan-bench.sh && ./collect.sh \"$(cat results/.current-run)\" && ./aws-down.sh`.")
 body = "\n".join(L)
 
 out = os.environ["OUT"]
@@ -425,7 +420,7 @@ for t in measured:
         label.get(t, t), tcp_clean(t, "streams=1"), tcp_clean(t, "streams=4"),
         cell(t, HL, "goodput", "injected=1pct"), cell(t, HL, "goodput", "injected=5pct"),
         cell(t, HB, "goodput", b5) if b5 else "—", cell(t, HL, "wire_cost", "injected=5pct")))
-R.append(f"\nMbit/s unless marked; each TCP figure is the median of {facts.get('run', {}).get('repeats', '1')} runs (ranges in RESULTS.md). — = not measured; \"void\" = the step failed a check of the injected loss; \"failed\" = no TCP run completed. "
+R.append(f"\nMbit/s unless marked; each TCP figure is the median of {facts.get('run', {}).get('repeats', '1')} repeats within one run (ranges in RESULTS.md). — = not measured; \"void\" = the step failed a check of the injected loss; \"failed\" = no TCP run completed. "
          + ("Loss is injected in both directions on each receiver's ingress, with receive offloads (GRO, LRO) off. " if HL == "sloss" else "Loss is injected from A to B only. ") +
          "*Random loss* drops packets independently, "
          "the easiest case for FEC; *burst loss* drops them in runs (Gilbert-Elliott, "

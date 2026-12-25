@@ -6,13 +6,13 @@ Deterministic vector SVG benchmark charts for yip, drawn only from measured data
   1. assets/bench-throughput-loss.svg  TCP goodput vs injected loss (WAN runs)
   2. assets/bench-fec-recovery.svg     effective loss vs injected loss (WAN runs)
   3. assets/bench-clean-matrix.svg     clean-path TCP throughput, every tunnel
-                                       of the latest run (wan/results/history.csv)
+                                       of the latest run (wan/results/<run>/wan.csv)
 
 The loss charts read crates/yip-bench/wan/results/summary.csv (wan/reduce_runs.py
 over every committed results/<run>/wan.csv) and plot the median of every run
 with its min-max range. A run with the receiver-side loss sweep (#530: netem on
 the receiver's ingress, checked at every step) is drawn from its own rows in
-history.csv instead: summary.csv keeps only numbers, so it can't show a step
+its results/<run>/wan.csv instead: summary.csv keeps only numbers, so it can't show a step
 that was voided or failed, and the method is not comparable with the older
 runs. Only tunnels that were measured are drawn; nothing is filled in.
 
@@ -23,6 +23,7 @@ Standard library only. Strict determinism (fixed-precision floats, sorted keys, 
 import argparse
 import csv
 import math
+import re
 from pathlib import Path
 import subprocess
 import sys
@@ -66,7 +67,7 @@ DEFAULT_WAN_SUMMARY = Path(__file__).resolve().parent / "wan" / "results" / "sum
 BENCH_DIR = Path(__file__).resolve().parent
 sys.path.insert(0, str(BENCH_DIR / "wan"))
 from reduce_runs import receiver_side as _rows_receiver_side  # noqa: E402
-DEFAULT_WAN_HISTORY = BENCH_DIR / "wan" / "results" / "history.csv"
+DEFAULT_WAN_RESULTS = BENCH_DIR / "wan" / "results"
 
 # One fixed style per tunnel name, so a tunnel looks the same in every chart.
 # (label, color, dasharray, stroke width)
@@ -413,7 +414,7 @@ def _wan_chart(data: dict, profile_key: str, title: str, y_title: str,
 
 
 
-# ── the latest run, from history.csv (receiver-side loss sweep) ─────────────
+# ── the latest run, from its own results/<run>/wan.csv ───────────────────────
 
 def _num(v):
     """A measured number, or None for an empty / NA / unparsable cell."""
@@ -424,27 +425,34 @@ def _num(v):
     return f if math.isfinite(f) else None
 
 
-def load_wan_run(path: Path):
-    """The latest WAN run in history.csv: the trailing block of rows that share
-    the last row's commit and host pair. Returns None if there is no data."""
-    if not path.exists():
+RUN_DIR_RE = re.compile(r"^[0-9]{8}T[0-9]{6}Z$")
+
+
+def latest_run_csv(results_dir: Path):
+    """The newest run's wan.csv: run folders are named by UTC timestamp, so
+    the last by name. Each folder is one run, so two runs on the same commit
+    and hosts are never read as one. None if there is no run."""
+    if not results_dir.is_dir():
+        return None
+    runs = sorted(d for d in results_dir.iterdir()
+                  if RUN_DIR_RE.match(d.name) and (d / "wan.csv").is_file())
+    return runs[-1] / "wan.csv" if runs else None
+
+
+def load_wan_run(path):
+    """Every row of one run's wan.csv. Returns None if there is no data."""
+    if path is None or not path.exists():
         return None
     with path.open("r", encoding="utf-8", newline="") as f:
         rows = list(csv.DictReader(f))
     if not rows:
         return None
-    key = (rows[-1]["commit"], rows[-1]["host_pair"])
-    run = []
-    for r in reversed(rows):
-        if (r["commit"], r["host_pair"]) != key:
-            break
-        run.append(r)
-    run.reverse()
     return {
-        "rows": run,
-        "commit": key[0],
-        "hosts": key[1],
-        "date": min(r["ts"] for r in run)[:10],
+        "rows": rows,
+        "commit": rows[-1]["commit"],
+        "hosts": rows[-1]["host_pair"],
+        "date": min(r["ts"] for r in rows)[:10],
+        "source": f"crates/yip-bench/wan/results/{path.parent.name}/wan.csv",
     }
 
 
@@ -651,7 +659,6 @@ def line_chart(title, subtitle, series, styles, order, xs, x_label, y_label,
 
 # ── per-run charts ──────────────────────────────────────────────────────────
 
-WAN_SOURCE = "crates/yip-bench/wan/results/history.csv"
 WAN_HOW = "Run crates/yip-bench/wan (aws-up.sh, provision.sh, run-wan-bench.sh, collect.sh)"
 
 
@@ -716,7 +723,7 @@ def generate_clean_matrix_chart(run) -> str:
             canvas.rect(bar_left, y + 18.0, w, 10.0, rx=2.0, fill=color, opacity=0.45)
             canvas.text(bar_left + w + 6.0, y + 27.0, _fmt(four[t]), fill=COLOR_TEXT_DIM,
                         font_size=9, font_family=FONT_MONO)
-    draw_footer(canvas, plot_bottom + 56.0, provenance(run, WAN_SOURCE))
+    draw_footer(canvas, plot_bottom + 56.0, provenance(run, run["source"]))
     return canvas.render()
 
 
@@ -772,7 +779,7 @@ def run_throughput_loss_chart(run) -> str:
         title, _wan_subtitle(run, _loss_where(both, "iperf3 1 stream")),
         series, TUNNEL_STYLE, TUNNEL_ORDER, _loss_levels(series, gaps),
         "Injected packet loss on the outer path", "TCP goodput (Mbit/s, log scale)",
-        provenance(run, WAN_SOURCE), log=True, gaps=gaps)
+        provenance(run, run["source"]), log=True, gaps=gaps)
 
 
 def run_fec_recovery_chart(run) -> str:
@@ -786,7 +793,7 @@ def run_fec_recovery_chart(run) -> str:
                              + (" (both directions, receive offloads off)" if both else "")),
         series, TUNNEL_STYLE, TUNNEL_ORDER, _loss_levels(series, gaps),
         "Injected packet loss on the outer path", "Packet loss inside the tunnel (%)",
-        provenance(run, WAN_SOURCE), y_unit="%", gaps=gaps)
+        provenance(run, run["source"]), y_unit="%", gaps=gaps)
 
 
 def generate_throughput_loss_chart(data: dict | None = None) -> str:
@@ -826,7 +833,7 @@ def build_targets(repo_root: Path):
     a receiver-side run, else from summary.csv (median of every run)."""
     bench = repo_root / "crates" / "yip-bench"
     assets_dir = repo_root / "assets"
-    run = load_wan_run(bench / "wan" / "results" / "history.csv")
+    run = load_wan_run(latest_run_csv(bench / "wan" / "results"))
     targets = {assets_dir / "bench-clean-matrix.svg": generate_clean_matrix_chart(run)}
     if receiver_side(run):
         targets[assets_dir / "bench-throughput-loss.svg"] = run_throughput_loss_chart(run)

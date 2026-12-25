@@ -638,8 +638,9 @@ $EDITOR wan.env   # Specify HOST_A, HOST_B, SSH_KEY, and user
 # Execute the complete automated benchmark matrix
 ./run-wan-bench.sh
 
-# Collect results, append to history.csv, and update RESULTS.md
-./collect.sh
+# Collect this run's results (the folder run-wan-bench.sh named), append to
+# history.csv, and update RESULTS.md
+./collect.sh "$(cat results/.current-run)"
 
 # Teardown tunnels and clean up network namespaces
 ./teardown.sh

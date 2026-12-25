@@ -215,11 +215,16 @@ jobs:
         env:
           BENCH_OUTCOME: ${{ steps.bench.outcome }}
         run: |
+          # This run's folder, as run-wan-bench.sh wrote it; never the newest
+          # committed run, which a benchmark that stopped early would leave.
+          RUN="$(cat crates/yip-bench/wan/results/.current-run 2>/dev/null || true)"
           if [ "$BENCH_OUTCOME" = success ]; then
-            bash crates/yip-bench/wan/collect.sh
+            bash crates/yip-bench/wan/collect.sh "$RUN"
+          elif [ -z "$RUN" ]; then
+            echo "::warning::benchmark step $BENCH_OUTCOME before it made its results folder: nothing to reduce"
           else
             echo "::warning::benchmark step $BENCH_OUTCOME: tables marked incomplete, uploaded, no results PR"
-            INCOMPLETE=1 ALLOW_PARTIAL=1 bash crates/yip-bench/wan/collect.sh || true
+            INCOMPLETE=1 ALLOW_PARTIAL=1 bash crates/yip-bench/wan/collect.sh "$RUN" || true
           fi
 
       # Refuse to propose results that name a tunnel no committed run
@@ -334,8 +339,20 @@ jobs:
           git checkout -b "$BRANCH"
           git commit -m "bench(wan): record automated WAN benchmark results"
           git push origin "$BRANCH"
+          # The README prose around the table is written by hand: list what
+          # the reviewer must bring in line with the new table before merging.
+          cat > "$RUNNER_TEMP/pr-body.md" <<EOF
+          Automated WAN benchmark results from ${RUN_URL}. Review before merging. A PR opened with the workflow token does not start other workflows: push to the branch or close and reopen to run CI.
+
+          Before merging, bring the hand-written README text around the table in line with this run (check each, it may describe older runs):
+          - the paragraph above the charts: the number of runs, the instance type (\`t3.small\`), the base RTT;
+          - the four bullets under the charts (figures quoted from the earlier median of 24 runs);
+          - "Comparison With Other Tunnels": which contenders were measured;
+          - the methodology notes under the table: hosts, run dates, and loss injection (\`tc netem\` on host A's outer egress, for runs before #530);
+          - the chart alt texts ("median and range of the WAN runs").
+          EOF
           gh pr create \
             --title "bench(wan): record automated WAN benchmark results" \
-            --body "Automated WAN benchmark results from ${RUN_URL}. Review before merging. A PR opened with the workflow token does not start other workflows: push to the branch or close and reopen to run CI." \
+            --body-file "$RUNNER_TEMP/pr-body.md" \
             --base main \
             --head "$BRANCH"
