@@ -20,9 +20,20 @@
 #   PLAIN_N=2        plain TCP without yip per kind and RTT, the reference
 #   MIN_PKTS=5000    fewest packets netem must see A -> B for a cell to count
 #   RERUNS=2         reruns of a voided round, then the round stays void
-#   LOAD_MAX=4       a cell whose 1-min load reaches this is void
+#   LOAD_MAX=4       a cell whose load (see FLOAD) reaches this is void
+#   FLOAD=<fload.py> count foreign load in cores instead of the load average
+#   PROCWATCH=<procwatch.py> a run is void if a cargo, rustc or
+#                    run-chaos-compare outside this script ran during it
+#                    (another session building or benchmarking unlocked)
+#   ROUND_HOOK=<cmd> run before each round's load check (e.g. to let a
+#                    waiting build go first)
 #   EXPECT_RETX_COUNTER="<labels>"  builds whose `yipctl fec status` must
 #                    report retransmit_symbols_tx (proves #547's code ran)
+#   NO_FEC_CHECK="<labels>"  older builds (a release) whose fec status lacks
+#                    the counters: their runs aren't voided for it
+#   RAW_DIR          keep each run's iperf3 JSON, yipctl fec status and
+#                    metrics before/after, and pings here
+#   DEADLINE         epoch seconds: start no round after DEADLINE - ROUND_SECS
 #   NETEM_LIB        netem-lib.sh from #599 (default: next to this script)
 #
 # A round runs every build once, in an order rotated per round; if any arm is
@@ -87,8 +98,15 @@ trap 'exit 130' INT TERM
 sysctl -qw net.core.netdev_max_backlog=10000 || { echo "[error] cannot set net.core.netdev_max_backlog (root?)" >&2; exit 2; }
 echo "$(date -Is) start; netdev_max_backlog $OLD_BACKLOG -> 10000; netem-lib $(md5sum "$NETEM_LIB" | cut -d' ' -f1)" >> "$OUT/run.log"
 
-load1() { cut -d' ' -f1 /proc/loadavg; }
-waitload() { while ! awk -v l="$(load1)" -v m="$LOAD_MAX" 'BEGIN{exit !(l < m)}'; do sleep 15; done; }
+# Load: the 1-min load average, or with FLOAD=<fload.py> the foreign load in
+# cores (the machine's busy time less this script's own process tree, so the
+# tunnel and iperf3 under test don't count against it).
+ROOT_PID=$$
+load1() { if [ -n "${FLOAD:-}" ]; then python3 "$FLOAD" once "$ROOT_PID" 5; else cut -d' ' -f1 /proc/loadavg; fi; }
+waitload() {
+    [ -n "${ROUND_HOOK:-}" ] && $ROUND_HOOK
+    while ! awk -v l="$(load1)" -v m="$LOAD_MAX" 'BEGIN{exit !(l < m)}'; do [ -n "${FLOAD:-}" ] || sleep 15; done
+}
 
 # offloads_read_back <ns> <dev>: 0 if GSO, TSO, UDP segmentation and GRO all
 # still read back off (netem_offloads_off set them at the start of the cell).
@@ -181,11 +199,24 @@ cell() {
     sleep 0.5
 
     local fa0 fb0 n0 fa1 fb1 n1 pc0 pc1 j
+    metrics() { [ -n "${RAW_DIR:-}" ] && [ "$bin" != plain ] && ip netns exec "$1" "$T/yipctl" metrics --control "$T/$2.sock" > "$3" 2>&1; }
+    metrics "$NS_A" a "$T/ma0"; metrics "$NS_B" b "$T/mb0"
     fa0="$(fec "$NS_A" a)"; fb0="$(fec "$NS_B" b)"; n0="$(wire_counters)"
     netem_cell_begin A-B "$NS_A" "$VA"; netem_cell_begin B-A "$NS_B" "$VB"
     pc0="$(netem_path_counts "$NS_A" "$VA")"
     ip netns exec "$NS_A" ping -n -i 0.2 "$B_IP" > "$T/ping" 2>&1 & local pid_p=$!
-    : > "$T/load"; ( while :; do load1 >> "$T/load"; sleep 5; done ) & local pid_l=$!
+    : > "$T/load"
+    if [ -n "${FLOAD:-}" ]; then python3 "$FLOAD" watch "$ROOT_PID" 5 "$T/load" & else ( while :; do load1 >> "$T/load"; sleep 5; done ) & fi
+    local pid_l=$!
+    : > "$T/procs"; local pid_w=""
+    [ -n "${PROCWATCH:-}" ] && { python3 "$PROCWATCH" "$ROOT_PID" 1 "$T/procs" & pid_w=$!; }
+    # a snapshot at 10 s, to tell slow start's overshoot from the steady state
+    rm -f "$T"/nftmid "$T"/famid "$T"/qmid "$T"/q0
+    printf '%s' "${NETEM_CB_Q[A-B]}" > "$T/q0"
+    ( sleep 10; wire_counters > "$T/nftmid"; fec "$NS_A" a > "$T/famid"
+      qdisc_counts ip netns exec "$wns" tc -s qdisc show dev "$wdev" > "$T/qmid" ) & local pid_m=$!
+    # observation only (prereg-547-deep200.md): sender's fec status once a second, same for every build
+    : > "$T/fecseries"; ( while :; do printf '%s %s\n' "$(date +%s.%N)" "$(fec "$NS_A" a | tr -d '\n')" >> "$T/fecseries"; sleep 1; done ) & local pid_f=$!
     j="$(ip netns exec "$NS_A" timeout $((TCP_SECS + 40)) iperf3 -c "$dst" -p 5201 -t "$TCP_SECS" -C cubic -J 2>/dev/null)" || reasons+=("iperf3 failed")
     kill "$pid_p" 2>/dev/null; wait "$pid_p" 2>/dev/null
     # Let the queues drain so netem has passed or dropped all it took in.
@@ -198,7 +229,10 @@ cell() {
     local ba_loss="$NETEM_CELL_LOSS" ba_pk="$NETEM_CELL_PACKETS" ba_skb="$NETEM_CELL_SKB" ba_dr="$NETEM_CELL_DROPS" \
         ba_qd="$NETEM_CELL_QUEUE_DROPS" ba_lc="$NETEM_CELL_LOSS_CHECK" ba_sc="$NETEM_CELL_SKB_CHECK" ba_v="$NETEM_CELL_VALID"
     n1="$(wire_counters)"; fa1="$(fec "$NS_A" a)"; fb1="$(fec "$NS_B" b)"
-    kill "$pid_l" 2>/dev/null; wait "$pid_l" 2>/dev/null
+    metrics "$NS_A" a "$T/ma1"; metrics "$NS_B" b "$T/mb1"
+    kill "$pid_l" 2>/dev/null; wait "$pid_l" 2>/dev/null; wait "$pid_m" 2>/dev/null
+    kill $pid_w "$pid_f" 2>/dev/null; wait $pid_w "$pid_f" 2>/dev/null
+    qdisc_counts ip netns exec "$wns" tc -s qdisc show dev "$wdev" > "$T/q1"
     local d
     for d in "$NS_A $VA" "$NS_B $VB" "$W wa" "$W wb"; do
         # shellcheck disable=SC2086
@@ -220,10 +254,18 @@ cell() {
     [ "${ab_pk:-0}" -ge "$MIN_PKTS" ] 2>/dev/null || reasons+=("A-B: $ab_pk packets at netem, fewer than $MIN_PKTS")
     local mx; mx="$(sort -g "$T/load" | tail -1)"; [ -n "$mx" ] || mx="$(load1)"
     awk -v m="$mx" -v x="$LOAD_MAX" 'BEGIN{exit !(m < x)}' || reasons+=("load reached $mx")
+    [ -s "$T/procs" ] && reasons+=("foreign process during the run: $(head -1 "$T/procs" | cut -c1-120) ($(wc -l < "$T/procs") seen)")
 
     printf '%s\n' "${reasons[@]+"${reasons[@]}"}" > "$T/reasons"
     printf '%s' "$j" > "$T/iperf.json"; printf '%s' "$n0" > "$T/nft0"; printf '%s' "$n1" > "$T/nft1"
     printf '%s' "$fa0" > "$T/fa0"; printf '%s' "$fa1" > "$T/fa1"; printf '%s' "$fb0" > "$T/fb0"; printf '%s' "$fb1" > "$T/fb1"
+    if [ -n "${RAW_DIR:-}" ]; then
+        local rd="$RAW_DIR/$kind-$rtt-r$round-$lab-$(date +%s)"; mkdir -p "$rd"
+        command cp "$T/fecseries" "$rd/fecseries" 2>/dev/null
+        cp "$T"/nftmid "$T"/famid "$T"/q0 "$T"/qmid "$T"/q1 "$rd"/ 2>/dev/null
+        cp "$T"/iperf.json "$T"/fa0 "$T"/fa1 "$T"/fb0 "$T"/fb1 "$T"/ping "$T"/nft0 "$T"/nft1 "$rd"/ 2>/dev/null
+        cp "$T"/ma0 "$T"/ma1 "$T"/mb0 "$T"/mb1 "$rd"/ 2>/dev/null; rm -f "$T"/ma0 "$T"/ma1 "$T"/mb0 "$T"/mb1
+    fi
     python3 - "$row" <<PY || { echo "{\"kind\":\"$kind\",\"rtt_ms\":$rtt,\"label\":\"$lab\",\"round\":$round,\"valid\":false,\"void_reasons\":[\"row not written\"]}" >> "$row"; }
 import json, re, statistics as st, sys
 def js(s):
@@ -287,7 +329,7 @@ else:
 if not row["plain"]:
     a0, a1, b0, b1 = (js(f(x)) for x in ("fa0", "fa1", "fb0", "fb1"))
     if not all(isinstance(x, dict) and isinstance(x.get("adaptive"), dict) for x in (a0, a1)):
-        reasons.append("yipctl fec status unreadable")
+        if "$lab" not in "${NO_FEC_CHECK:-}".split(): reasons.append("yipctl fec status unreadable")
     else:
         A0, A1 = a0["adaptive"], a1["adaptive"]
         dl = lambda k: (A1[k] - A0[k]) if k in A1 and k in A0 else None
@@ -295,7 +337,7 @@ if not row["plain"]:
                    retransmit_symbols=dl("retransmit_symbols_tx"), has_retransmit_counter="retransmit_symbols_tx" in A1)
         if expect and not row["has_retransmit_counter"]:
             reasons.append("expected retransmit_symbols_tx: this is not the build it claims")
-        if not row["source_symbols"]:
+        if not row["source_symbols"] and "$lab" not in "${NO_FEC_CHECK:-}".split():
             reasons.append("no source symbols counted: the FEC path did not run")
         dp = row.get("ab_data_pkts")
         if dp is not None and row["source_symbols"] is not None and row["repair_symbols"] is not None:
@@ -303,6 +345,34 @@ if not row["plain"]:
             row["retransmit_remainder"] = dp - row["source_symbols"] - row["repair_symbols"]
     if isinstance(b0, dict) and isinstance(b1, dict):
         row["recovered_symbols_rx_b"] = (b1.get("recovered_symbols_rx") or 0) - (b0.get("recovered_symbols_rx") or 0)
+# the first 10 s against the rest: wire bytes, tbf drops, yipd's symbols, goodput
+def rd(name):
+    try: return f(name)
+    except OSError: return ""
+cm = counters(rd("nftmid")); q = [rd(x).split() for x in ("q0", "qmid", "q1")]
+try:
+    iv = [s for i in j["intervals"] for s in i["streams"]]
+    gp = {"first10": sum(s["bytes"] for s in iv if s["start"] < 9.99), "after10": sum(s["bytes"] for s in iv if s["start"] >= 9.99)}
+except Exception:
+    gp = None
+if cm and c0 and c1 and gp and all(len(x) >= 3 for x in q):
+    tot = "tcp" if row["plain"] else "yip"
+    for ph, a, b, qa, qb in (("first10", c0, cm, q[0], q[1]), ("after10", cm, c1, q[1], q[2])):
+        w = b[("wa", tot)][1] - a[("wa", tot)][1]
+        row[f"{ph}_goodput_mbps"] = gp[ph] * 8 / 1e6 / (10 if ph == "first10" else max(1, $TCP_SECS - 10))
+        row[f"{ph}_wire_per_goodput_ab"] = w / gp[ph] if gp[ph] else None
+        row[f"{ph}_tbf_drops"] = int(qb[2]) - int(qa[2])
+        row[f"{ph}_netem_drops"] = (int(qb[1]) - int(qb[2])) - (int(qa[1]) - int(qa[2]))
+    am = js(rd("famid"))
+    if not row["plain"] and isinstance(am, dict) and isinstance(am.get("adaptive"), dict) and all(isinstance(x, dict) and isinstance(x.get("adaptive"), dict) for x in (a0, a1)):
+        for k in ("source_symbols_tx", "repair_symbols_tx", "retransmit_symbols_tx"):
+            if k in am["adaptive"] and k in a0["adaptive"] and k in a1["adaptive"]:
+                row[f"first10_{k}"] = am["adaptive"][k] - a0["adaptive"][k]
+                row[f"after10_{k}"] = a1["adaptive"][k] - am["adaptive"][k]
+        dm = cm[("wa", "data")][0] - c0[("wa", "data")][0]; dl = c1[("wa", "data")][0] - cm[("wa", "data")][0]
+        for ph, dp in (("first10", dm), ("after10", dl)):
+            s_, r_ = row.get(f"{ph}_source_symbols_tx"), row.get(f"{ph}_repair_symbols_tx")
+            if s_ is not None and r_ is not None: row[f"{ph}_retransmit_remainder"] = dp - s_ - r_
 # netem, both directions
 def n(v):
     try: return float(v) if "." in v else int(v)
@@ -354,6 +424,9 @@ n=${#LABS[@]}
 for kind in $KINDS; do for rtt in $RTTS; do
     N="$(rounds_for "$kind")"
     for r in $(seq "$N"); do
+        if [ -n "${DEADLINE:-}" ] && [ $(( $(date +%s) + ${ROUND_SECS:-200} )) -gt "$DEADLINE" ]; then
+            echo "$(date +%T) deadline: stopping before $kind $rtt r$r" >> "$OUT/run.log"; break 3
+        fi
         # the plain-TCP reference, its own marker and rerun cap
         if [ "$r" -le "$PLAIN_N" ] && [ ! -e "$OUT/plain/$kind-$rtt-r$r.jsonl" ] && [ ! -e "$OUT/plain/$kind-$rtt-r$r.void" ]; then
             for try in $(seq 0 "$RERUNS"); do
