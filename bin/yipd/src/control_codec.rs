@@ -11,9 +11,29 @@ use zeroize::Zeroize;
 /// Inner payload type for gossip anti-entropy records.
 pub const INNER_TYPE_GOSSIP: u8 = 0x01;
 
+/// Inner payload type for an echo probe (`yipctl ping`, #558): the peer
+/// answers with [`INNER_TYPE_ECHO_REPLY`] carrying the same payload. Peers
+/// older than 0.3.0 drop it, which shows as loss.
+pub const INNER_TYPE_ECHO_REQUEST: u8 = 0x02;
+
+/// Inner payload type for the answer to an [`INNER_TYPE_ECHO_REQUEST`].
+pub const INNER_TYPE_ECHO_REPLY: u8 = 0x03;
+
+/// Length of an echo request or reply payload: an 8-byte probe-run id, a
+/// 2-byte sequence number (both big-endian) and an 8-byte random value
+/// drawn for each probe, so no reply can be sent before its request is
+/// read. Any other length is dropped.
+pub const ECHO_PAYLOAD_LEN: usize = 18;
+
+/// Inner payload type for opt-in mDNS / DNS-SD mesh reflection frames (#383).
+pub const INNER_TYPE_MDNS: u8 = 0x04;
+
 /// Inner payload type for bit error rate test negotiation (#557,
 /// [`crate::bert::msg::BertMsg`]). A peer that predates it drops the frame.
-pub const INNER_TYPE_BERT: u8 = 0x02;
+pub const INNER_TYPE_BERT: u8 = 0x05;
+
+// Next free inner type: 0x06. Every inner type above must stay distinct
+// (`inner_types_are_distinct`); a peer drops any type it does not know.
 
 /// Minimum valid length for an encrypted control frame:
 /// 1 (packet type) + 8 (nonce) + 16 (Poly1305 tag) + 3 (inner type + payload length header).
@@ -343,6 +363,22 @@ impl ControlCodec {
 
 #[cfg(test)]
 mod tests {
+    /// Echo (#558) and mDNS (#383) both took 0x02 once: no two inner types
+    /// may share a value.
+    #[test]
+    fn inner_types_are_distinct() {
+        let all = [
+            super::INNER_TYPE_GOSSIP,
+            super::INNER_TYPE_ECHO_REQUEST,
+            super::INNER_TYPE_ECHO_REPLY,
+            super::INNER_TYPE_MDNS,
+            super::INNER_TYPE_BERT,
+        ];
+        let set: std::collections::BTreeSet<u8> = all.iter().copied().collect();
+        assert_eq!(set.len(), all.len(), "{all:?}");
+        assert!(!all.contains(&0x06), "0x06 is next free");
+    }
+
     use super::*;
 
     #[test]

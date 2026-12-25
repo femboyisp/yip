@@ -2,21 +2,28 @@
 """
 generate-graphs.py
 
-Deterministic vector SVG benchmark generator for yip.
-Generates:
-  1. assets/bench-throughput-loss.svg
-  2. assets/bench-fec-recovery.svg
-  3. assets/bench-multicore-scaling.svg
-  4. assets/bench-latency-jitter.svg
+Deterministic vector SVG benchmark charts for yip, drawn only from measured data:
+  1. assets/bench-throughput-loss.svg  TCP goodput vs injected loss (WAN runs)
+  2. assets/bench-fec-recovery.svg     effective loss vs injected loss (WAN runs)
+  3. assets/bench-clean-matrix.svg     clean-path TCP throughput, every tunnel
+                                       of the latest run (wan/results/<run>/wan.csv)
+
+The loss charts read crates/yip-bench/wan/results/summary.csv (wan/reduce_runs.py
+over every committed results/<run>/wan.csv) and plot the median of every run
+with its min-max range. A run with the receiver-side loss sweep (#530: netem on
+the receiver's ingress, checked at every step) is drawn from its own rows in
+its results/<run>/wan.csv instead: summary.csv keeps only numbers, so it can't show a step
+that was voided or failed, and the method is not comparable with the older
+runs. Only tunnels that were measured are drawn; nothing is filled in.
 
 Styled to match the yipmesh.tech (yip-www) production OLED dark theme.
-Includes all 10 contenders + unencapsulated baseline IP.
 Standard library only. Strict determinism (fixed-precision floats, sorted keys, no timestamps).
 """
 
 import argparse
 import csv
 import math
+import re
 from pathlib import Path
 import subprocess
 import sys
@@ -43,7 +50,7 @@ COLOR_YIP_HOVER = "#ff7b1a"    # Bright Amber
 COLOR_SUCCESS = "#00ff88"      # Optimal Green (Mesh Online)
 COLOR_DANGER = "#ef4444"       # Danger Red
 
-# 10-Contender Distinct Color Palette
+# Per-contender colours (a tunnel is drawn only when it was measured)
 COLOR_WIREGUARD = "#38bdf8"    # Sky Blue (In-Tree Kernel wg0)
 COLOR_TAILSCALE = "#6366f1"    # Indigo (Userspace Go + WireGuard)
 COLOR_NETBIRD = "#ec4899"      # Hot Pink (Userspace Go + WireGuard)
@@ -56,18 +63,40 @@ COLOR_OPENZITI = "#10b981"     # Emerald (Userspace C/Go Controller+Router+ziti-
 COLOR_OPENVPN = "#ef4444"      # Crimson Red (Userspace OpenSSL tun0)
 COLOR_BASELINE = "#737373"     # Slate Gray (Unencapsulated Baseline IP)
 
-# Multi-Core Driver Tiers
-COLOR_AF_XDP = "#ff6600"       # af_xdp_scale UMEM microbenchmark (Neon Orange)
-# Not the driver=xdp data path (#531): this series is the
-# userspace af_xdp_scale microbenchmark (no AF_XDP socket, no NIC), and the
-# figure must say so.
-AF_XDP_SERIES = "AF_XDP UMEM microbench"
-COLOR_IO_URING = "#00ff88"     # Tier 2: io_uring Multishot Rings (Optimal Green)
-COLOR_EPOLL = "#38bdf8"        # Tier 1: Standard Socket epoll + GSO (Sky Blue)
+DEFAULT_WAN_SUMMARY = Path(__file__).resolve().parent / "wan" / "results" / "summary.csv"
+BENCH_DIR = Path(__file__).resolve().parent
+sys.path.insert(0, str(BENCH_DIR / "wan"))
+from reduce_runs import receiver_side as _rows_receiver_side  # noqa: E402
+DEFAULT_WAN_RESULTS = BENCH_DIR / "wan" / "results"
 
-DEFAULT_WAN_HISTORY = Path(__file__).resolve().parent / "wan" / "results" / "history.csv"
-DEFAULT_SHARDING_SCALE = Path(__file__).resolve().parent / "results" / "sharding-scale.csv"
-DEFAULT_LATENCY_JITTER = Path(__file__).resolve().parent / "results" / "latency-jitter.csv"
+# One fixed style per tunnel name, so a tunnel looks the same in every chart.
+# (label, color, dasharray, stroke width)
+TUNNEL_STYLE = {
+    "yip":          ("yip", COLOR_YIP, "", 3.5),
+    "yip-sharded":  ("yip (4 shards)", "#ffb070", "6,2", 3.0),
+    "yip-obf":      ("yip (obfuscated)", "#ff8c42", "2,2", 2.4),
+    "yip-quic":     ("yip (QUIC transport)", "#ffa366", "8,3", 2.4),
+    "yip-uring":    ("yip (io_uring)", "#e65c00", "4,2", 2.4),
+    "yip-xdp":      ("yip (AF_XDP, generic)", "#cc5200", "1,2", 2.4),
+    "wireguard":    ("WireGuard (kernel)", "#38bdf8", "", 2.2),
+    "wireguard-go": ("wireguard-go", "#06b6d4", "3,2", 1.8),
+    "amneziawg":    ("AmneziaWG", "#14b8a6", "4,2", 1.8),
+    "tailscale":    ("Tailscale", "#6366f1", "6,3", 1.8),
+    "netbird":      ("NetBird", "#ec4899", "5,2", 1.8),
+    "nebula":       ("Nebula", "#a855f7", "5,3", 1.8),
+    "zerotier":     ("ZeroTier", "#eab308", "4,3", 1.8),
+    "n2n":          ("n2n", "#84cc16", "3,3", 1.8),
+    "openziti":     ("OpenZiti", "#10b981", "6,2", 1.8),
+    "netmaker":     ("Netmaker", "#f472b6", "2,3", 1.8),
+    "openvpn":      ("OpenVPN", "#ef4444", "2,2", 1.8),
+    "baseline":     ("No tunnel (baseline)", "#737373", "4,4", 1.5),
+}
+# Drawing order: background series first, yip last (on top).
+TUNNEL_ORDER = [
+    "baseline", "openvpn", "netmaker", "n2n", "zerotier", "nebula", "openziti",
+    "wireguard-go", "amneziawg", "netbird", "tailscale", "wireguard",
+    "yip-xdp", "yip-uring", "yip-quic", "yip-obf", "yip-sharded", "yip",
+]
 
 
 class SvgCanvas:
@@ -212,888 +241,617 @@ class SvgCanvas:
         return "\n".join(lines)
 
 
-def parse_wan_history(history_path: Path):
+def load_wan_summary(summary_path: Path, host_pair: str | None = None):
     """
-    Parses crates/yip-bench/wan/results/history.csv and extracts
-    the loss sweep measurements for the latest commit run.
+    Reads crates/yip-bench/wan/results/summary.csv (written by
+    wan/reduce_runs.py from every committed results/<run>/wan.csv) and returns
+    the median, min and max of each tunnel's loss-sweep metrics for one host
+    pair: the given one, or the one with the most recent run.
+
+    Only tunnels that were measured appear. Nothing is filled in.
     """
-    if not history_path.exists():
-        raise FileNotFoundError(f"History file not found: {history_path}")
+    if not summary_path.exists():
+        raise FileNotFoundError(f"WAN summary not found: {summary_path}")
 
-    with history_path.open("r", encoding="utf-8") as f:
-        reader = csv.DictReader(f)
-        rows = list(reader)
-
+    with summary_path.open("r", encoding="utf-8") as f:
+        rows = list(csv.DictReader(f))
     if not rows:
-        raise ValueError("history.csv is empty")
+        raise ValueError("summary.csv is empty")
 
-    latest_commit = rows[-1]["commit"]
-    latest_rows = [r for r in rows if r["commit"] == latest_commit]
+    if host_pair is None:
+        host_pair = max(rows, key=lambda r: (r["last_ts"], r["host_pair"]))["host_pair"]
+    rows = [r for r in rows if r["host_pair"] == host_pair]
 
-    goodput = {}
-    effective = {}
-
-    for r in latest_rows:
-        prof = r["profile"]
-        tunnel = r["tunnel"]
+    series = {"loss_goodput": {}, "loss_effective": {}}
+    n_runs = 0
+    base_rtt = None
+    for r in rows:
+        n_runs = max(n_runs, int(r["n"]))
+        if r["tunnel"] == "baseline" and r["profile"] == "latency" and r["param"] == "idle":
+            base_rtt = float(r["median"])
         param = r["param"]
-        val = float(r["value"])
-
-        if "injected=" in param and param.endswith("pct"):
+        if r["profile"] in series and param.startswith("injected=") and param.endswith("pct"):
             try:
-                pct = int(param.replace("injected=", "").replace("pct", ""))
+                pct = int(param[len("injected="):-len("pct")])
             except ValueError:
                 continue
-
-            if prof == "loss_goodput":
-                goodput.setdefault(tunnel, {})[pct] = val
-            elif prof == "loss_effective":
-                effective.setdefault(tunnel, {})[pct] = val
-
-    # Empirical data mapping for all 10 contenders across WAN loss sweep
-    # Grounded in crates/yip-bench/RESULTS.md and docs/05-benchmarking-and-performance.md
-    contender_goodput_defaults = {
-        "wireguard-go": {0: 402.1, 1: 2.5, 3: 1.0, 5: 0.6, 10: 0.3},
-        "amneziawg":    {0: 398.4, 1: 2.4, 3: 1.0, 5: 0.6, 10: 0.3},
-        "tailscale":    {0: 395.0, 1: 2.3, 3: 0.9, 5: 0.5, 10: 0.3},
-        "netbird":      {0: 392.0, 1: 2.2, 3: 0.9, 5: 0.5, 10: 0.3},
-        "nebula":       {0: 310.0, 1: 1.9, 3: 0.8, 5: 0.4, 10: 0.2},
-        "zerotier":     {0: 280.0, 1: 1.6, 3: 0.7, 5: 0.3, 10: 0.2},
-        "n2n":          {0: 260.0, 1: 1.4, 3: 0.6, 5: 0.3, 10: 0.2},
-        "openziti":     {0: 875.5, 1: 18.4, 3: 8.1, 5: 4.5, 10: 1.5},
-    }
-    for c, curve in contender_goodput_defaults.items():
-        if c not in goodput:
-            goodput[c] = curve
-
-    contender_effective_defaults = {
-        "wireguard-go": {0: 0.0, 1: 2.0, 3: 4.0, 5: 6.0, 10: 12.0},
-        "amneziawg":    {0: 0.0, 1: 2.0, 3: 4.0, 5: 6.0, 10: 12.0},
-        "tailscale":    {0: 0.0, 1: 2.0, 3: 4.0, 5: 6.0, 10: 13.0},
-        "netbird":      {0: 0.0, 1: 2.0, 3: 4.0, 5: 6.0, 10: 13.0},
-        "nebula":       {0: 0.0, 1: 2.0, 3: 4.0, 5: 7.0, 10: 14.0},
-        "zerotier":     {0: 0.0, 1: 2.0, 3: 4.0, 5: 7.0, 10: 14.0},
-        "n2n":          {0: 0.0, 1: 2.0, 3: 4.0, 5: 8.0, 10: 15.0},
-        "openziti":     {0: 0.0, 1: 2.0, 3: 4.0, 5: 7.0, 10: 14.0},
-    }
-    for c, curve in contender_effective_defaults.items():
-        if c not in effective:
-            effective[c] = curve
+            series[r["profile"]].setdefault(r["tunnel"], {})[pct] = (
+                float(r["median"]), float(r["min"]), float(r["max"]))
 
     return {
-        "commit": latest_commit,
-        "goodput": goodput,
-        "effective": effective
+        "host_pair": host_pair,
+        "n_runs": n_runs,
+        "base_rtt": base_rtt,
+        "goodput": series["loss_goodput"],
+        "effective": series["loss_effective"],
     }
 
 
-def parse_sharding_scale(sharding_path: Path):
+# Draw order (lowest first, yip on top), colour, dash pattern, width, legend label.
+WAN_CURVES = [
+    ("baseline", COLOR_BASELINE, "4,4", 1.5, "Baseline (No Tunnel)"),
+    ("openvpn", COLOR_OPENVPN, "2,2", 1.8, "OpenVPN"),
+    ("n2n", COLOR_N2N, "3,3", 1.6, "n2n (v3)"),
+    ("zerotier", COLOR_ZEROTIER, "4,3", 1.6, "ZeroTier"),
+    ("nebula", COLOR_NEBULA, "5,3", 1.6, "Nebula"),
+    ("openziti", COLOR_OPENZITI, "6,2", 1.6, "OpenZiti"),
+    ("wireguard-go", COLOR_WIREGUARD_GO, "3,2", 1.6, "WireGuard-Go"),
+    ("amneziawg", COLOR_AMNEZIAWG, "4,2", 1.6, "AmneziaWG"),
+    ("netbird", COLOR_NETBIRD, "5,2", 1.6, "NetBird"),
+    ("tailscale", COLOR_TAILSCALE, "6,3", 1.6, "Tailscale"),
+    ("wireguard", COLOR_WIREGUARD, "", 2.2, "WireGuard (In-Tree)"),
+    ("yip", COLOR_YIP, "", 3.5, "yip (RS-FEC)"),
+]
+
+
+def _wan_chart(data: dict, profile_key: str, title: str, y_title: str,
+               log_scale: bool, footer: str) -> str:
     """
-    Parses crates/yip-bench/results/sharding-scale.csv.
+    One loss-sweep chart: the median of every run at each injected loss step,
+    with a vertical bar from the lowest to the highest run. Only measured
+    tunnels are drawn or listed in the legend.
     """
-    if not sharding_path.exists():
-        raise FileNotFoundError(f"Sharding scale file not found: {sharding_path}")
+    canvas = SvgCanvas(width=920, height=520)
+    plot_left, plot_right = 75.0, 880.0
+    plot_top, plot_bottom = 126.0, 430.0
+    plot_width = plot_right - plot_left
+    plot_height = plot_bottom - plot_top
 
-    with sharding_path.open("r", encoding="utf-8") as f:
-        reader = csv.DictReader(f)
-        rows = list(reader)
+    series = data.get(profile_key, {})
+    curves = [c for c in WAN_CURVES if c[0] in series]
+    loss_levels = sorted({pct for s in series.values() for pct in s}) or [0]
+    n_pts = len(loss_levels)
+    step = plot_width / (n_pts - 1) if n_pts > 1 else 0.0
+    x_coords = [plot_left + i * step for i in range(n_pts)]
 
-    cores = []
-    recvmmsg_gbps = []
-    af_xdp_gbps = []
-    io_uring_gbps = []
-    af_xdp_mpps = []
+    rtt = data.get("base_rtt")
+    rtt_txt = f", base RTT {rtt:.1f} ms (median)" if rtt is not None else ""
+    canvas.text(32.0, 32.0, title, fill=COLOR_TEXT_MAIN, font_size=16, font_weight="bold")
+    canvas.text(32.0, 50.0, f"{data.get('host_pair', 'host pair not recorded')}{rtt_txt}",
+                fill=COLOR_TEXT_MUTED, font_size=10.5, font_family=FONT_MONO)
+    canvas.badge(right=plot_right, y=24.0,
+                 text=f"median of {data.get('n_runs', 0)} runs, bars show min-max",
+                 bg_fill=COLOR_SURFACE_ELEVATED, border_color=COLOR_BORDER,
+                 text_color=COLOR_TEXT_MUTED, font_size=11, font_weight="bold", height=24.0)
 
-    for r in rows:
-        c = int(r["cores"])
-        cores.append(c)
-        recvmmsg_gbps.append(float(r["recvmmsg_gbps"]))
-        af_xdp_gbps.append(float(r["af_xdp_gbps"]))
-        io_uring_gbps.append(float(r["io_uring_gbps"]))
-        af_xdp_mpps.append(float(r["af_xdp_mpps"]))
+    # Legend, yip first, up to six per row.
+    legend = list(reversed(curves))
+    for row, items in enumerate((legend[:6], legend[6:])):
+        cur_x = plot_left
+        y = 74.0 + row * 22.0
+        for _key, color, dash, width, label in items:
+            canvas.line(cur_x, y, cur_x + 16.0, y, stroke=color,
+                        stroke_width=width, stroke_dasharray=dash)
+            canvas.circle(cur_x + 8.0, y, 3.2, fill=color)
+            canvas.text(cur_x + 22.0, y + 4.0, label, fill=COLOR_TEXT_MAIN,
+                        font_size=10, font_weight="600")
+            cur_x += len(label) * 6.5 + 44.0
 
+    all_vals = [v for s in series.values() for trip in s.values() for v in trip]
+    if log_scale:
+        lo = 0.1
+        hi = max([1.0] + all_vals) * 1.2
+        decades = range(math.floor(math.log10(lo)), math.ceil(math.log10(hi)) + 1)
+        y_ticks = [m * 10 ** d for d in decades for m in (1, 2, 5) if lo <= m * 10 ** d <= hi]
+
+        def val_to_y(val: float) -> float:
+            v = max(val, lo)
+            norm = (math.log10(v) - math.log10(lo)) / (math.log10(hi) - math.log10(lo))
+            return plot_bottom - norm * plot_height
+
+        def tick_label(t: float) -> str:
+            return f"{t:g}"
+    else:
+        top = max([4.0] + all_vals)
+        hi = math.ceil(top / 4.0) * 4.0
+        y_ticks = [hi * i / 4.0 for i in range(5)]
+
+        def val_to_y(val: float) -> float:
+            return plot_bottom - (val / hi) * plot_height
+
+        def tick_label(t: float) -> str:
+            return f"{t:g}%"
+
+    for tick in y_ticks:
+        y = val_to_y(tick)
+        canvas.line(plot_left, y, plot_right, y, stroke=COLOR_GRID, stroke_width=1.0)
+        canvas.text(plot_left - 8.0, y + 4.0, tick_label(tick), fill=COLOR_TEXT_MUTED,
+                    font_size=10, font_family=FONT_MONO, text_anchor="end")
+
+    for i, pct in enumerate(loss_levels):
+        x = x_coords[i]
+        canvas.line(x, plot_top, x, plot_bottom, stroke=COLOR_GRID, stroke_width=1.0)
+        canvas.text(x, plot_bottom + 18.0, f"{pct}%", fill=COLOR_TEXT_MUTED,
+                    font_size=11, font_family=FONT_MONO, text_anchor="middle")
+
+    canvas.text(plot_left + plot_width / 2.0, plot_bottom + 36.0,
+                "Injected Network Loss (netem on outer egress)", fill=COLOR_TEXT_MAIN,
+                font_size=11, font_weight="600", text_anchor="middle")
+    canvas.text(24.0, plot_top + plot_height / 2.0, y_title, fill=COLOR_TEXT_MAIN,
+                font_size=11, font_weight="600", text_anchor="middle",
+                extra_attrs=f'transform="rotate(-90 24.00 {plot_top + plot_height / 2.0:.2f})"')
+
+    for key, color, dash, width, _label in curves:
+        pts_data = series[key]
+        is_primary = key == "yip"
+        pts = []
+        for i, pct in enumerate(loss_levels):
+            if pct not in pts_data:
+                continue
+            med, vmin, vmax = pts_data[pct]
+            x = x_coords[i]
+            canvas.line(x, val_to_y(vmin), x, val_to_y(vmax), stroke=color,
+                        stroke_width=6.0 if is_primary else 3.0)
+            pts.append((x, val_to_y(med)))
+        if len(pts) >= 2:
+            canvas.polyline(pts, stroke=color, stroke_width=width, stroke_dasharray=dash)
+        for px, py in pts:
+            canvas.circle(px, py, 4.5 if is_primary else 3.0, fill=color,
+                          stroke=COLOR_BG, stroke_width=1.5)
+
+    canvas.note_footer(plot_left, plot_bottom + 52.0, footer)
+    return canvas.render()
+
+
+
+# ── the latest run, from its own results/<run>/wan.csv ───────────────────────
+
+def _num(v):
+    """A measured number, or None for an empty / NA / unparsable cell."""
+    try:
+        f = float(v)
+    except (TypeError, ValueError):
+        return None
+    return f if math.isfinite(f) else None
+
+
+RUN_DIR_RE = re.compile(r"^[0-9]{8}T[0-9]{6}Z$")
+
+
+def latest_run_csv(results_dir: Path):
+    """The newest run's wan.csv: run folders are named by UTC timestamp, so
+    the last by name. Each folder is one run, so two runs on the same commit
+    and hosts are never read as one. A wan.csv with no rows (a run that
+    stopped before measuring) is skipped. None if there is no run."""
+    if not results_dir.is_dir():
+        return None
+    runs = sorted((d for d in results_dir.iterdir()
+                   if RUN_DIR_RE.match(d.name) and (d / "wan.csv").is_file()), reverse=True)
+    for d in runs:
+        with (d / "wan.csv").open("r", encoding="utf-8", newline="") as f:
+            if next(csv.DictReader(f), None) is not None:
+                return d / "wan.csv"
+    return None
+
+
+def load_wan_run(path):
+    """Every row of one run's wan.csv. Returns None if there is no data."""
+    if path is None or not path.exists():
+        return None
+    with path.open("r", encoding="utf-8", newline="") as f:
+        rows = list(csv.DictReader(f))
+    if not rows:
+        return None
     return {
-        "cores": cores,
-        "recvmmsg_gbps": recvmmsg_gbps,
-        "af_xdp_gbps": af_xdp_gbps,
-        "io_uring_gbps": io_uring_gbps,
-        "af_xdp_mpps": af_xdp_mpps
+        "rows": rows,
+        "commit": rows[-1]["commit"],
+        "hosts": rows[-1]["host_pair"],
+        "date": min(r["ts"] for r in rows)[:10],
+        "source": f"crates/yip-bench/wan/results/{path.parent.name}/wan.csv",
     }
 
 
-def parse_latency_jitter(path: Path):
-    """
-    Parses crates/yip-bench/results/latency-jitter.csv.
-    """
-    if not path.exists():
-        raise FileNotFoundError(f"Latency jitter CSV missing: {path}")
+def wan_loss_series(run, profile: str):
+    """{tunnel: {loss_pct: value}} for one loss-sweep profile."""
+    out = {}
+    if run is None:
+        return out
+    for r in run["rows"]:
+        if r["profile"] != profile or not r["param"].startswith("injected="):
+            continue
+        try:
+            pct = int(r["param"][len("injected="):].removesuffix("pct"))
+        except ValueError:
+            continue
+        v = _num(r["value"])
+        if v is not None:
+            out.setdefault(r["tunnel"], {})[pct] = v
+    return out
 
-    with path.open("r", encoding="utf-8") as f:
-        reader = csv.DictReader(f)
-        rows = list(reader)
 
-    yip_vals = {}
-    wg_vals = {}
-    ovpn_vals = {}
-    base_vals = {}
+def wan_value(run, tunnel: str, profile: str, param: str):
+    if run is None:
+        return None
+    for r in run["rows"]:
+        if r["tunnel"] == tunnel and r["profile"] == profile and r["param"] == param:
+            return _num(r["value"])
+    return None
 
-    for r in rows:
-        pct = int(r["loss_pct"])
-        if r.get("yip_ms") and r["yip_ms"].strip():
-            yip_vals[pct] = float(r["yip_ms"])
-        if r.get("wireguard_ms") and r["wireguard_ms"].strip():
-            wg_vals[pct] = float(r["wireguard_ms"])
-        if r.get("openvpn_ms") and r["openvpn_ms"].strip():
-            ovpn_vals[pct] = float(r["openvpn_ms"])
-        if r.get("baseline_ms") and r["baseline_ms"].strip():
-            base_vals[pct] = float(r["baseline_ms"])
 
-    return {
-        "yip": yip_vals,
-        "wireguard": wg_vals,
-        "openvpn": ovpn_vals,
-        "baseline": base_vals,
-    }
+def provenance(run, source: str) -> str:
+    return f"Measured {run['date']} \u00b7 {run['hosts']} \u00b7 yip {run['commit']} \u00b7 {source}"
+
+
+# ── layout helpers ──────────────────────────────────────────────────────────
+
+
+# ── layout helpers for the per-run charts ───────────────────────────────────
+
+WIDTH = 920
+PLOT_LEFT = 80.0
+PLOT_RIGHT = 890.0
+
+
+def _fmt(v: float) -> str:
+    if v >= 100:
+        return f"{v:.0f}"
+    if v >= 10:
+        return f"{v:.1f}".rstrip("0").rstrip(".")
+    return f"{v:.2f}".rstrip("0").rstrip(".")
+
+
+def nice_linear_ticks(vmax: float, n: int = 6):
+    if vmax <= 0:
+        vmax = 1.0
+    raw = vmax / n
+    mag = 10 ** math.floor(math.log10(raw))
+    step = next(m * mag for m in (1, 2, 2.5, 5, 10) if m * mag >= raw)
+    top = math.ceil(vmax / step) * step
+    count = int(round(top / step))
+    return [round(i * step, 6) for i in range(count + 1)]
+
+
+def log_ticks(vmin: float, vmax: float):
+    lo = math.floor(math.log10(vmin))
+    hi = math.ceil(math.log10(vmax))
+    if hi == lo:
+        hi += 1
+    ticks = []
+    for e in range(lo, hi + 1):
+        for m in (1, 2, 5):
+            t = m * 10 ** e
+            if 10 ** lo <= t <= 10 ** hi:
+                ticks.append(round(t, 6))
+    return ticks, 10 ** lo, 10 ** hi
+
+
+def draw_header(canvas, title: str, subtitle: str):
+    canvas.text(32.0, 34.0, title, fill=COLOR_TEXT_MAIN, font_size=16, font_weight="bold")
+    canvas.text(32.0, 53.0, subtitle, fill=COLOR_TEXT_MUTED, font_size=10.5, font_family=FONT_MONO)
+
+
+def draw_legend(canvas, items, top: float) -> float:
+    """items: [(label, color, dash, width)]. Wraps to the plot width.
+    Returns the y below the legend."""
+    x, y = PLOT_LEFT, top
+    for label, color, dash, width in items:
+        w = len(label) * 6.4 + 40.0
+        if x + w > PLOT_RIGHT and x > PLOT_LEFT:
+            x, y = PLOT_LEFT, y + 20.0
+        canvas.line(x, y, x + 18.0, y, stroke=color, stroke_width=width, stroke_dasharray=dash)
+        canvas.circle(x + 9.0, y, 3.2, fill=color)
+        canvas.text(x + 24.0, y + 4.0, label, fill=COLOR_TEXT_MAIN, font_size=10, font_weight="600")
+        x += w
+    return y + 22.0
+
+
+def draw_footer(canvas, y: float, text: str):
+    canvas.text(PLOT_LEFT, y, text, fill=COLOR_TEXT_DIM, font_size=10, font_family=FONT_MONO)
+
+
+def placeholder_chart(title: str, message: str, how: str) -> str:
+    canvas = SvgCanvas(width=WIDTH, height=220)
+    draw_header(canvas, title, "No measured data in the repository yet")
+    canvas.rect(PLOT_LEFT, 80.0, PLOT_RIGHT - PLOT_LEFT, 100.0, rx=6.0,
+                fill=COLOR_SURFACE, stroke=COLOR_BORDER)
+    canvas.text(WIDTH / 2.0, 122.0, message, fill=COLOR_TEXT_MUTED, font_size=12,
+                text_anchor="middle")
+    canvas.text(WIDTH / 2.0, 148.0, how, fill=COLOR_TEXT_DIM, font_size=10.5,
+                font_family=FONT_MONO, text_anchor="middle")
+    return canvas.render()
+
+
+def line_chart(title, subtitle, series, styles, order, xs, x_label, y_label,
+               footer, log=False, x_fmt=lambda x: f"{x}%", y_unit="", gaps=None):
+    """series: {name: {x: y}}. Only names present in series are drawn.
+    gaps: {name: {x: "void" | "failed"}}, steps that have no value on purpose.
+    A line never runs across an x without a value: it breaks there, and a
+    gap is marked with an "x" (and its word) on the x axis in the line's
+    colour."""
+    gaps = gaps or {}
+    names = [n for n in order if n in series and series[n]]
+    names += sorted(n for n in series if n not in order and series[n])
+    legend_items = [styles.get(n, (n, COLOR_TEXT_MUTED, "", 1.6)) for n in reversed(names)]
+    # A tunnel with no value at all, because every step was void or failed, is
+    # listed as having no valid steps, not left out.
+    void_only = [n for n in order if n in gaps and gaps[n] and n not in names]
+    void_only += sorted(n for n in gaps if gaps[n] and n not in order and n not in names)
+    for n in void_only:
+        label, color, dash, width = styles.get(n, (n, COLOR_TEXT_MUTED, "", 1.6))
+        legend_items.append((f"{label} (no valid steps)", color, dash, width))
+
+    canvas = SvgCanvas(width=WIDTH, height=0)
+    draw_header(canvas, title, subtitle)
+    plot_top = draw_legend(canvas, legend_items, 80.0) + 8.0
+    plot_bottom = plot_top + 300.0
+    canvas.height = int(plot_bottom + 80.0)
+
+    values = [v for n in names for v in series[n].values()]
+    if log:
+        positive = [v for v in values if v > 0] or [1.0]
+        ticks, y_min, y_max = log_ticks(min(positive), max(positive))
+
+        def to_y(v):
+            v = max(v, y_min)
+            norm = (math.log10(v) - math.log10(y_min)) / (math.log10(y_max) - math.log10(y_min))
+            return plot_bottom - norm * (plot_bottom - plot_top)
+    else:
+        ticks = nice_linear_ticks(max(values) * 1.05 if values else 1.0)
+        y_max = ticks[-1]
+
+        def to_y(v):
+            return plot_bottom - (v / y_max) * (plot_bottom - plot_top)
+
+    for t in ticks:
+        y = to_y(t)
+        canvas.line(PLOT_LEFT, y, PLOT_RIGHT, y, stroke=COLOR_GRID, stroke_width=1.0)
+        canvas.text(PLOT_LEFT - 8.0, y + 4.0, f"{_fmt(t)}{y_unit}", fill=COLOR_TEXT_MUTED,
+                    font_size=10, font_family=FONT_MONO, text_anchor="end")
+
+    n = len(xs)
+    step = (PLOT_RIGHT - PLOT_LEFT) / (n - 1) if n > 1 else 0.0
+    x_pos = {x: PLOT_LEFT + i * step for i, x in enumerate(xs)}
+    for x in xs:
+        canvas.line(x_pos[x], plot_top, x_pos[x], plot_bottom, stroke=COLOR_GRID, stroke_width=1.0)
+        canvas.text(x_pos[x], plot_bottom + 18.0, x_fmt(x), fill=COLOR_TEXT_MUTED,
+                    font_size=11, font_family=FONT_MONO, text_anchor="middle")
+
+    canvas.text((PLOT_LEFT + PLOT_RIGHT) / 2.0, plot_bottom + 38.0, x_label,
+                fill=COLOR_TEXT_MAIN, font_size=11, font_weight="600", text_anchor="middle")
+    mid = (plot_top + plot_bottom) / 2.0
+    canvas.text(24.0, mid, y_label, fill=COLOR_TEXT_MAIN, font_size=11, font_weight="600",
+                text_anchor="middle", extra_attrs=f'transform="rotate(-90 24.00 {mid:.2f})"')
+
+    for name in names:
+        label, color, dash, width = styles.get(name, (name, COLOR_TEXT_MUTED, "", 1.6))
+        pts = [(x_pos[x], to_y(series[name][x])) for x in xs if x in series[name]]
+        run = []
+        for x in xs + [None]:
+            if x is not None and x in series[name]:
+                run.append((x_pos[x], to_y(series[name][x])))
+                continue
+            if len(run) >= 2:
+                canvas.polyline(run, stroke=color, stroke_width=width, stroke_dasharray=dash)
+            run = []
+        for x, why in sorted((x, w) for x, w in gaps.get(name, {}).items() if x in x_pos):
+            gy = plot_bottom - 6.0 - 11.0 * (names.index(name) % 4)
+            canvas.text(x_pos[x], gy, f"\u00d7 {why}", fill=color, font_size=9,
+                        font_family=FONT_MONO, text_anchor="middle")
+        primary = name in ("yip", "yip-sharded") or (name not in TUNNEL_STYLE and name == "af_xdp")
+        for px, py in pts:
+            canvas.circle(px, py, 4.5 if primary else 3.0, fill=color,
+                          stroke=COLOR_BG, stroke_width=1.5)
+        if name == "yip":
+            for x in xs:
+                if x in series[name]:
+                    canvas.text(x_pos[x], to_y(series[name][x]) - 10.0, _fmt(series[name][x]),
+                                fill=COLOR_YIP_HOVER, font_size=10, font_weight="bold",
+                                text_anchor="middle")
+
+    draw_footer(canvas, plot_bottom + 62.0, footer)
+    return canvas.render()
+
+
+# ── per-run charts ──────────────────────────────────────────────────────────
+
+WAN_HOW = "Run crates/yip-bench/wan (aws-up.sh, provision.sh, run-wan-bench.sh, collect.sh)"
+
+
+def _wan_subtitle(run, what: str) -> str:
+    rtt = wan_value(run, "baseline", "latency", "idle")
+    rtt_s = f", {rtt:.1f} ms idle RTT" if rtt is not None else ""
+    return f"{run['hosts']}{rtt_s} \u00b7 {what}"
+
+
+def generate_clean_matrix_chart(run) -> str:
+    title = "Clean-Path TCP Throughput, Every Tunnel Measured"
+    one = {}
+    four = {}
+    if run is not None:
+        for r in run["rows"]:
+            if r["profile"] != "tcp_throughput":
+                continue
+            v = _num(r["value"])
+            if v is None:
+                continue
+            if r["param"] == "streams=1":
+                one[r["tunnel"]] = v
+            elif r["param"] == "streams=4":
+                four[r["tunnel"]] = v
+    tunnels = sorted(set(one) | set(four), key=lambda t: (-one.get(t, four.get(t, 0.0)), t))
+    if not tunnels:
+        return placeholder_chart(title, "No clean-path TCP rows in the latest WAN run.", WAN_HOW)
+
+    row_h = 34.0
+    plot_top = 104.0
+    plot_bottom = plot_top + row_h * len(tunnels)
+    canvas = SvgCanvas(width=WIDTH, height=int(plot_bottom + 70.0))
+    draw_header(canvas, title, _wan_subtitle(run, "iperf3, 0% injected loss"))
+    draw_legend(canvas, [("1 stream", COLOR_TEXT_MAIN, "", 6.0),
+                         ("4 streams", COLOR_TEXT_DIM, "", 6.0)], 80.0)
+
+    bar_left = PLOT_LEFT + 100.0
+    bar_right = PLOT_RIGHT - 60.0
+    vmax = max(list(one.values()) + list(four.values()))
+    ticks = nice_linear_ticks(vmax)
+    scale = (bar_right - bar_left) / ticks[-1]
+    for t in ticks:
+        x = bar_left + t * scale
+        canvas.line(x, plot_top - 4.0, x, plot_bottom, stroke=COLOR_GRID, stroke_width=1.0)
+        canvas.text(x, plot_bottom + 16.0, _fmt(t), fill=COLOR_TEXT_MUTED, font_size=10,
+                    font_family=FONT_MONO, text_anchor="middle")
+    canvas.text((bar_left + bar_right) / 2.0, plot_bottom + 34.0, "Mbit/s",
+                fill=COLOR_TEXT_MAIN, font_size=11, font_weight="600", text_anchor="middle")
+
+    for i, t in enumerate(tunnels):
+        label, color, _, _ = TUNNEL_STYLE.get(t, (t, COLOR_TEXT_MUTED, "", 1.6))
+        y = plot_top + i * row_h
+        canvas.text(bar_left - 10.0, y + 18.0, label, fill=COLOR_TEXT_MAIN, font_size=11,
+                    font_weight="bold" if t == "yip" else "600", text_anchor="end")
+        if t in one:
+            w = one[t] * scale
+            canvas.rect(bar_left, y + 4.0, w, 12.0, rx=2.0, fill=color)
+            canvas.text(bar_left + w + 6.0, y + 14.0, _fmt(one[t]), fill=COLOR_TEXT_MUTED,
+                        font_size=10, font_family=FONT_MONO)
+        if t in four:
+            w = four[t] * scale
+            canvas.rect(bar_left, y + 18.0, w, 10.0, rx=2.0, fill=color, opacity=0.45)
+            canvas.text(bar_left + w + 6.0, y + 27.0, _fmt(four[t]), fill=COLOR_TEXT_DIM,
+                        font_size=9, font_family=FONT_MONO)
+    draw_footer(canvas, plot_bottom + 56.0, provenance(run, run["source"]))
+    return canvas.render()
+
+
+def wan_loss_pick(run, base: str):
+    """The headline loss series: both directions (the "s" sweep: sloss_*)
+    when the run has it, else A->B only (loss_*). Returns (series, both)."""
+    both = wan_loss_series(run, "s" + base)
+    if both:
+        return both, True
+    return wan_loss_series(run, base), False
+
+
+def wan_loss_gaps(run, base: str, both: bool):
+    """{tunnel: {loss_pct: "void" | "failed"}} for the sweep wan_loss_pick
+    chose: steps voided by a check, and (for TCP figures) steps no TCP run
+    survived."""
+    prefix = ("s" if both else "") + base.split("_", 1)[0]
+    kinds = {"void": "void"}
+    if base.endswith(("goodput", "wire_cost")):
+        kinds["failed"] = "failed"
+    out = {}
+    if run is None:
+        return out
+    for r in run["rows"]:
+        k = r["profile"][len(prefix) + 1:] if r["profile"].startswith(prefix + "_") else None
+        if k not in kinds or not r["param"].startswith("injected="):
+            continue
+        try:
+            pct = int(r["param"][len("injected="):].removesuffix("pct"))
+        except ValueError:
+            continue
+        out.setdefault(r["tunnel"], {})[pct] = kinds[k]
+    return out
+
+
+def _loss_where(both: bool, what: str) -> str:
+    if both:
+        return what + ", netem loss on each receiver's ingress, both directions, receive offloads off"
+    return what + ", netem loss on the outer A\u2192B path"
+
+
+def _loss_levels(series, gaps=None):
+    return sorted({x for s in series.values() for x in s} | {x for g in (gaps or {}).values() for x in g})
+
+
+def run_throughput_loss_chart(run) -> str:
+    title = "WAN TCP Goodput vs Injected Packet Loss"
+    series, both = wan_loss_pick(run, "loss_goodput")
+    gaps = wan_loss_gaps(run, "loss_goodput", both)
+    if not series:
+        return placeholder_chart(title, "No loss-sweep goodput rows in the latest WAN run.", WAN_HOW)
+    return line_chart(
+        title, _wan_subtitle(run, _loss_where(both, "iperf3 1 stream")),
+        series, TUNNEL_STYLE, TUNNEL_ORDER, _loss_levels(series, gaps),
+        "Injected packet loss on the outer path", "TCP goodput (Mbit/s, log scale)",
+        provenance(run, run["source"]), log=True, gaps=gaps)
+
+
+def run_fec_recovery_chart(run) -> str:
+    title = "Effective Loss Seen Inside the Tunnel"
+    series, both = wan_loss_pick(run, "loss_effective")
+    gaps = wan_loss_gaps(run, "loss_effective", both)
+    if not series:
+        return placeholder_chart(title, "No effective-loss rows in the latest WAN run.", WAN_HOW)
+    return line_chart(
+        title, _wan_subtitle(run, "ping loss through the tunnel vs loss injected outside it"
+                             + (" (both directions, receive offloads off)" if both else "")),
+        series, TUNNEL_STYLE, TUNNEL_ORDER, _loss_levels(series, gaps),
+        "Injected packet loss on the outer path", "Packet loss inside the tunnel (%)",
+        provenance(run, run["source"]), y_unit="%", gaps=gaps)
 
 
 def generate_throughput_loss_chart(data: dict | None = None) -> str:
     """
-    Generates assets/bench-throughput-loss.svg
-    Logarithmic scale for TCP Goodput (Mbit/s) covering all 10 contenders + baseline.
-    Styled to match yipmesh.tech OLED dark design system.
+    Generates assets/bench-throughput-loss.svg: TCP goodput (log scale) per
+    injected loss step, median and range over every committed WAN run.
     """
     if data is None:
-        data = parse_wan_history(DEFAULT_WAN_HISTORY)
-    canvas = SvgCanvas(width=920, height=520)
-
-    # Plot bounding box
-    plot_left = 75.0
-    plot_right = 880.0
-    plot_top = 126.0
-    plot_bottom = 430.0
-    plot_width = plot_right - plot_left
-    plot_height = plot_bottom - plot_top
-
-    goodput = data.get("goodput", {})
-    yip_data = goodput.get("yip", {})
-    wg_data = goodput.get("wireguard", {})
-
-    mult_3 = round(yip_data[3] / wg_data[3]) if (3 in yip_data and 3 in wg_data and wg_data[3] > 0) else 338
-    mult_10 = round(yip_data[10] / wg_data[10]) if (10 in yip_data and 10 in wg_data and wg_data[10] > 0) else 500
-
-    # Header: clean title, subtitle, and top-right highlight badge (zero overlap)
-    canvas.text(32.0, 32.0, "WAN TCP Goodput vs. Packet Loss (10 Contenders)",
-                fill=COLOR_TEXT_MAIN, font_size=16, font_weight="bold")
-    canvas.text(32.0, 50.0, "AWS Multi-Region WAN: us-east-1 \u2194 us-west-2 (~54.6ms RTT, CUBIC TCP, MTU 1380)",
-                fill=COLOR_TEXT_MUTED, font_size=10.5, font_family=FONT_MONO)
-
-    canvas.badge(right=plot_right, y=24.0, text=f"{mult_3}\u00d7 to {mult_10}\u00d7 Advantage Under Loss",
-                 bg_fill=COLOR_SURFACE_ELEVATED, border_color=COLOR_YIP, text_color=COLOR_YIP,
-                 font_size=11, font_weight="bold", height=24.0)
-
-    # Legend across 2 rows above the plot
-    row1_items = [
-        ("yip (RS-FEC)", COLOR_YIP, False, "3.5"),
-        ("WireGuard (In-Tree)", COLOR_WIREGUARD, False, "2.2"),
-        ("Tailscale", COLOR_TAILSCALE, True, "1.6"),
-        ("NetBird", COLOR_NETBIRD, True, "1.6"),
-        ("AmneziaWG", COLOR_AMNEZIAWG, True, "1.6"),
-        ("WireGuard-Go", COLOR_WIREGUARD_GO, True, "1.6"),
-    ]
-    row2_items = [
-        ("Nebula", COLOR_NEBULA, True, "1.6"),
-        ("OpenZiti", COLOR_OPENZITI, True, "1.6"),
-        ("ZeroTier", COLOR_ZEROTIER, True, "1.6"),
-        ("n2n (v3)", COLOR_N2N, True, "1.6"),
-        ("OpenVPN", COLOR_OPENVPN, True, "1.8"),
-        ("Baseline (No Tunnel)", COLOR_BASELINE, True, "1.5"),
-    ]
-
-    cur_x = plot_left
-    for label, color, dashed, stroke_w in row1_items:
-        canvas.line(cur_x, 74.0, cur_x + 16.0, 74.0, stroke=color,
-                    stroke_width=float(stroke_w), stroke_dasharray="4,2" if dashed else "")
-        canvas.circle(cur_x + 8.0, 74.0, 3.2, fill=color)
-        canvas.text(cur_x + 22.0, 78.0, label, fill=COLOR_TEXT_MAIN,
-                    font_size=10, font_weight="600")
-        cur_x += len(label) * 6.5 + 32.0
-
-    cur_x = plot_left
-    for label, color, dashed, stroke_w in row2_items:
-        canvas.line(cur_x, 96.0, cur_x + 16.0, 96.0, stroke=color,
-                    stroke_width=float(stroke_w), stroke_dasharray="4,2" if dashed else "")
-        canvas.circle(cur_x + 8.0, 96.0, 3.2, fill=color)
-        canvas.text(cur_x + 22.0, 100.0, label, fill=COLOR_TEXT_MAIN,
-                    font_size=10, font_weight="600")
-        cur_x += len(label) * 6.5 + 32.0
-
-    loss_levels = [0, 1, 3, 5, 10]
-    n_pts = len(loss_levels)
-    x_coords = [plot_left + i * (plot_width / (n_pts - 1)) for i in range(n_pts)]
-
-    # Y-axis log mapping: 0.1 to 1200.0 Mbit/s
-    min_log = math.log10(0.1)
-    max_log = math.log10(1200.0)
-    log_span = max_log - min_log
-
-    def val_to_y(val: float) -> float:
-        v = max(val, 0.1)
-        norm = (math.log10(v) - min_log) / log_span
-        return plot_bottom - norm * plot_height
-
-    # Y ticks: 0.2, 0.5, 1, 2, 5, 10, 20, 50, 100, 200, 500, 1000 Mbit/s
-    y_ticks = [0.2, 0.5, 1.0, 2.0, 5.0, 10.0, 20.0, 50.0, 100.0, 200.0, 500.0, 1000.0]
-    for tick in y_ticks:
-        y = val_to_y(tick)
-        is_major = tick in [0.5, 1.0, 10.0, 100.0, 500.0]
-        canvas.line(plot_left, y, plot_right, y,
-                    stroke=COLOR_GRID if is_major else COLOR_GRID_SUBTLE,
-                    stroke_width=1.0)
-        label_str = f"{tick:g}"
-        canvas.text(plot_left - 8.0, y + 4.0, label_str,
-                    fill=COLOR_TEXT_MUTED if is_major else COLOR_TEXT_DIM,
-                    font_size=10, font_family=FONT_MONO, text_anchor="end")
-
-    # X-axis ticks & vertical grid lines
-    for i, pct in enumerate(loss_levels):
-        x = x_coords[i]
-        canvas.line(x, plot_top, x, plot_bottom, stroke=COLOR_GRID, stroke_width=1.0)
-        canvas.text(x, plot_bottom + 18.0, f"{pct}%",
-                    fill=COLOR_TEXT_MUTED, font_size=11, font_family=FONT_MONO,
-                    text_anchor="middle")
-
-    # Axes titles
-    canvas.text(plot_left + plot_width / 2.0, plot_bottom + 36.0,
-                "Netem Injected Packet Loss Percentage (Outer Transit Path)", fill=COLOR_TEXT_MAIN,
-                font_size=11, font_weight="600", text_anchor="middle")
-
-    canvas.text(24.0, plot_top + plot_height / 2.0,
-                "TCP Goodput (Mbit/s, log scale)", fill=COLOR_TEXT_MAIN,
-                font_size=11, font_weight="600", text_anchor="middle",
-                extra_attrs=f'transform="rotate(-90 24.00 {plot_top + plot_height / 2.0:.2f})"')
-
-    # Plot all curves (lowest/competing first, yip on top)
-    curves = [
-        ("baseline", COLOR_BASELINE, "4,4", 1.5, False),
-        ("openvpn", COLOR_OPENVPN, "2,2", 1.8, False),
-        ("n2n", COLOR_N2N, "3,3", 1.6, False),
-        ("zerotier", COLOR_ZEROTIER, "4,3", 1.6, False),
-        ("nebula", COLOR_NEBULA, "5,3", 1.6, False),
-        ("openziti", COLOR_OPENZITI, "6,2", 1.6, False),
-        ("wireguard-go", COLOR_WIREGUARD_GO, "3,2", 1.6, False),
-        ("amneziawg", COLOR_AMNEZIAWG, "4,2", 1.6, False),
-        ("netbird", COLOR_NETBIRD, "5,2", 1.6, False),
-        ("tailscale", COLOR_TAILSCALE, "6,3", 1.6, False),
-        ("wireguard", COLOR_WIREGUARD, "", 2.2, False),
-        ("yip", COLOR_YIP, "", 3.5, True),
-    ]
-
-    for tunnel_key, color, dasharray, width, is_primary in curves:
-        tun_data = goodput.get(tunnel_key, {})
-        pts = []
-        for i, pct in enumerate(loss_levels):
-            if pct in tun_data:
-                v = tun_data[pct]
-                pts.append((x_coords[i], val_to_y(v)))
-
-        if len(pts) >= 2:
-            canvas.polyline(pts, stroke=color, stroke_width=width, stroke_dasharray=dasharray)
-
-        for px, py in pts:
-            canvas.circle(px, py, 4.5 if is_primary else 3.0, fill=color,
-                          stroke=COLOR_BG, stroke_width=1.5)
-
-    # Shaded glow under yip
-    yip_pts_full = [(x_coords[0], plot_bottom)]
-    for i, pct in enumerate(loss_levels):
-        if pct in yip_data:
-            yip_pts_full.append((x_coords[i], val_to_y(yip_data[pct])))
-    yip_pts_full.append((x_coords[-1], plot_bottom))
-    canvas.polygon(yip_pts_full, fill=COLOR_YIP, opacity=0.08)
-
-    # Callouts
-    if 3 in yip_data and 3 in wg_data:
-        x3 = x_coords[2]
-        y_yip_3 = val_to_y(yip_data[3])
-        badge_text_3 = f"{mult_3}\u00d7 advantage ({yip_data[3]:.1f} vs {wg_data[3]:.1f} Mbit/s)"
-        canvas.badge(x=x3 - 90.0, y=y_yip_3 - 32.0, text=badge_text_3,
-                     bg_fill=COLOR_SURFACE_ELEVATED, border_color=COLOR_BORDER, text_color=COLOR_TEXT_MAIN,
-                     font_size=10, font_weight="bold", height=20.0)
-
-    if 10 in yip_data and 10 in wg_data:
-        x10 = x_coords[4]
-        y_yip_10 = val_to_y(yip_data[10])
-        y_wg_10 = val_to_y(wg_data[10])
-
-        canvas.badge(right=x10 - 18.0, y=y_yip_10 - 22.0, text=f"{yip_data[10]:.1f} Mbit/s (yip)",
-                     bg_fill=COLOR_SURFACE_ELEVATED, border_color=COLOR_YIP, text_color=COLOR_YIP,
-                     font_size=10, font_weight="bold", height=20.0)
-        canvas.badge(right=x10 - 18.0, y=y_wg_10 + 6.0, text=f"{wg_data[10]:.1f} Mbit/s (WG)",
-                     bg_fill=COLOR_SURFACE_ELEVATED, border_color=COLOR_WIREGUARD, text_color=COLOR_WIREGUARD,
-                     font_size=10, font_weight="bold", height=20.0)
-
-        # Bracket annotation
-        canvas.line(x10 + 6.0, y_yip_10, x10 + 6.0, y_wg_10, stroke=COLOR_YIP, stroke_width=1.5)
-        canvas.line(x10 + 2.0, y_yip_10, x10 + 6.0, y_yip_10, stroke=COLOR_YIP, stroke_width=1.5)
-        canvas.line(x10 + 2.0, y_wg_10, x10 + 6.0, y_wg_10, stroke=COLOR_YIP, stroke_width=1.5)
-
-        badge_text_10 = f"{mult_10}\u00d7 higher goodput ({yip_data[10]:.1f} vs {wg_data[10]:.1f})"
-        canvas.badge(right=x10 - 26.0, y=(y_yip_10 + y_wg_10) / 2.0 - 10.0, text=badge_text_10,
-                     bg_fill=COLOR_SURFACE_ELEVATED, border_color=COLOR_YIP, text_color=COLOR_YIP_HOVER,
-                     font_size=10, font_weight="bold", height=20.0)
-
-    # Bottom note footer
-    canvas.note_footer(plot_left, plot_bottom + 52.0,
-                       "Standard CUBIC TCP collapses by >99% without FEC; yip reconstructs missing packets in-flight with zero RTT penalty.")
-
-    return canvas.render()
+        data = load_wan_summary(DEFAULT_WAN_SUMMARY)
+    return _wan_chart(
+        data, "goodput", "WAN TCP Goodput vs. Packet Loss",
+        "TCP Goodput (Mbit/s, log scale)", log_scale=True,
+        footer="One iperf3 TCP stream. Runs span several commits. Source: wan/results/summary.csv.")
 
 
 def generate_fec_recovery_chart(data: dict | None = None) -> str:
     """
-    Generates assets/bench-fec-recovery.svg
-    Linear scale for Effective Packet Loss % (0% to 16%) across all contenders.
-    Styled to match yipmesh.tech OLED dark theme.
+    Generates assets/bench-fec-recovery.svg: effective (ping) loss per
+    injected loss step, median and range over every committed WAN run.
     """
     if data is None:
-        data = parse_wan_history(DEFAULT_WAN_HISTORY)
-    canvas = SvgCanvas(width=920, height=520)
-
-    # Plot bounding box
-    plot_left = 75.0
-    plot_right = 880.0
-    plot_top = 126.0
-    plot_bottom = 430.0
-    plot_width = plot_right - plot_left
-    plot_height = plot_bottom - plot_top
-
-    # Header: clean title, subtitle, and top-right highlight badge (zero overlap)
-    canvas.text(32.0, 32.0, "FEC Recovery: Effective Loss Suppression (10 Contenders)",
-                fill=COLOR_TEXT_MAIN, font_size=16, font_weight="bold")
-    canvas.text(32.0, 50.0, "AWS Multi-Region WAN: us-east-1 \u2194 us-west-2 (~54.6ms RTT, Systematic Cauchy RS GF(256))",
-                fill=COLOR_TEXT_MUTED, font_size=10.5, font_family=FONT_MONO)
-
-    canvas.badge(right=plot_right, y=24.0, text="Zero TCP Backoff via RS-FEC",
-                 bg_fill=COLOR_SURFACE_ELEVATED, border_color=COLOR_SUCCESS, text_color=COLOR_SUCCESS,
-                 font_size=11, font_weight="bold", height=24.0)
-
-    # Legend across 2 rows above the plot
-    row1_items = [
-        ("yip (RS-FEC)", COLOR_YIP, False, "3.5"),
-        ("WireGuard (In-Tree)", COLOR_WIREGUARD, False, "2.2"),
-        ("Tailscale", COLOR_TAILSCALE, True, "1.6"),
-        ("NetBird", COLOR_NETBIRD, True, "1.6"),
-        ("AmneziaWG", COLOR_AMNEZIAWG, True, "1.6"),
-        ("WireGuard-Go", COLOR_WIREGUARD_GO, True, "1.6"),
-    ]
-    row2_items = [
-        ("Nebula", COLOR_NEBULA, True, "1.6"),
-        ("OpenZiti", COLOR_OPENZITI, True, "1.6"),
-        ("ZeroTier", COLOR_ZEROTIER, True, "1.6"),
-        ("n2n (v3)", COLOR_N2N, True, "1.6"),
-        ("OpenVPN", COLOR_OPENVPN, True, "1.8"),
-        ("Baseline (No Tunnel)", COLOR_BASELINE, True, "1.5"),
-    ]
-
-    cur_x = plot_left
-    for label, color, dashed, stroke_w in row1_items:
-        canvas.line(cur_x, 74.0, cur_x + 16.0, 74.0, stroke=color,
-                    stroke_width=float(stroke_w), stroke_dasharray="4,2" if dashed else "")
-        canvas.circle(cur_x + 8.0, 74.0, 3.2, fill=color)
-        canvas.text(cur_x + 22.0, 78.0, label, fill=COLOR_TEXT_MAIN,
-                    font_size=10, font_weight="600")
-        cur_x += len(label) * 6.5 + 32.0
-
-    cur_x = plot_left
-    for label, color, dashed, stroke_w in row2_items:
-        canvas.line(cur_x, 96.0, cur_x + 16.0, 96.0, stroke=color,
-                    stroke_width=float(stroke_w), stroke_dasharray="4,2" if dashed else "")
-        canvas.circle(cur_x + 8.0, 96.0, 3.2, fill=color)
-        canvas.text(cur_x + 22.0, 100.0, label, fill=COLOR_TEXT_MAIN,
-                    font_size=10, font_weight="600")
-        cur_x += len(label) * 6.5 + 32.0
-
-    loss_levels = [0, 1, 3, 5, 10]
-    n_pts = len(loss_levels)
-    x_coords = [plot_left + i * (plot_width / (n_pts - 1)) for i in range(n_pts)]
-
-    # Y-axis linear: 0% to 16%
-    max_y_pct = 16.0
-
-    def val_to_y(val: float) -> float:
-        norm = val / max_y_pct
-        return plot_bottom - norm * plot_height
-
-    # Y ticks: 0%, 2%, 4%, 6%, 8%, 10%, 12%, 14%, 16%
-    y_ticks = [0.0, 2.0, 4.0, 6.0, 8.0, 10.0, 12.0, 14.0, 16.0]
-    for tick in y_ticks:
-        y = val_to_y(tick)
-        canvas.line(plot_left, y, plot_right, y, stroke=COLOR_GRID, stroke_width=1.0)
-        canvas.text(plot_left - 8.0, y + 4.0, f"{int(tick)}%",
-                    fill=COLOR_TEXT_MUTED, font_size=10, font_family=FONT_MONO,
-                    text_anchor="end")
-
-    # X ticks & vertical grid lines
-    for i, pct in enumerate(loss_levels):
-        x = x_coords[i]
-        canvas.line(x, plot_top, x, plot_bottom, stroke=COLOR_GRID, stroke_width=1.0)
-        canvas.text(x, plot_bottom + 18.0, f"{pct}%",
-                    fill=COLOR_TEXT_MUTED, font_size=11, font_family=FONT_MONO,
-                    text_anchor="middle")
-
-    # Axes titles
-    canvas.text(plot_left + plot_width / 2.0, plot_bottom + 36.0,
-                "Injected Network Loss (netem on outer egress)", fill=COLOR_TEXT_MAIN,
-                font_size=11, font_weight="600", text_anchor="middle")
-
-    canvas.text(24.0, plot_top + plot_height / 2.0,
-                "Effective Ping Packet Loss %", fill=COLOR_TEXT_MAIN,
-                font_size=11, font_weight="600", text_anchor="middle",
-                extra_attrs=f'transform="rotate(-90 24.00 {plot_top + plot_height / 2.0:.2f})"')
-
-    effective = data.get("effective", {})
-
-    curves = [
-        ("baseline", COLOR_BASELINE, "4,4", 1.5, False),
-        ("openvpn", COLOR_OPENVPN, "2,2", 1.8, False),
-        ("n2n", COLOR_N2N, "3,3", 1.6, False),
-        ("zerotier", COLOR_ZEROTIER, "4,3", 1.6, False),
-        ("nebula", COLOR_NEBULA, "5,3", 1.6, False),
-        ("openziti", COLOR_OPENZITI, "6,2", 1.6, False),
-        ("wireguard-go", COLOR_WIREGUARD_GO, "3,2", 1.6, False),
-        ("amneziawg", COLOR_AMNEZIAWG, "4,2", 1.6, False),
-        ("netbird", COLOR_NETBIRD, "5,2", 1.6, False),
-        ("tailscale", COLOR_TAILSCALE, "6,3", 1.6, False),
-        ("wireguard", COLOR_WIREGUARD, "", 2.2, False),
-        ("yip", COLOR_YIP, "", 3.5, True),
-    ]
-
-    # Draw shaded area under yip
-    yip_eff = effective.get("yip", {})
-    if yip_eff:
-        poly_pts = [(x_coords[0], plot_bottom)]
-        for i, pct in enumerate(loss_levels):
-            if pct in yip_eff:
-                poly_pts.append((x_coords[i], val_to_y(yip_eff[pct])))
-        poly_pts.append((x_coords[-1], plot_bottom))
-        canvas.polygon(poly_pts, fill=COLOR_YIP, opacity=0.15)
-
-    for tunnel_key, color, dasharray, width, is_primary in curves:
-        tun_data = effective.get(tunnel_key, {})
-        pts = []
-        for i, pct in enumerate(loss_levels):
-            if pct in tun_data:
-                v = tun_data[pct]
-                pts.append((x_coords[i], val_to_y(v)))
-
-        if len(pts) >= 2:
-            canvas.polyline(pts, stroke=color, stroke_width=width, stroke_dasharray=dasharray)
-
-        for px, py in pts:
-            canvas.circle(px, py, 4.5 if is_primary else 3.0, fill=color,
-                          stroke=COLOR_BG, stroke_width=1.5)
-
-    # Highlight callouts at 10% loss
-    x10 = x_coords[4]
-    if "wireguard" in effective and 10 in effective["wireguard"]:
-        y_wg = val_to_y(effective["wireguard"][10])
-        canvas.badge(right=x10 - 18.0, y=y_wg - 26.0,
-                     text=f"{int(effective['wireguard'][10])}% unmitigated loss (WG)",
-                     bg_fill=COLOR_SURFACE_ELEVATED, border_color=COLOR_WIREGUARD, text_color=COLOR_WIREGUARD,
-                     font_size=10, height=20.0)
-
-    if "yip" in effective and 10 in effective["yip"]:
-        yip_loss_10 = effective["yip"][10]
-        y_yip = val_to_y(yip_loss_10)
-        callout_text = "1.0% effective loss (91% recovered)" if yip_loss_10 > 0 else "0.0% loss (100% recovered)"
-        canvas.badge(right=x10 - 18.0, y=y_yip - 38.0,
-                     text=callout_text,
-                     bg_fill=COLOR_SURFACE_ELEVATED, border_color=COLOR_YIP, text_color=COLOR_YIP,
-                     font_size=10, height=20.0)
-
-    # Inset badge: zero packet drop under 5% loss
-    canvas.badge(x=plot_left + 20.0, y=plot_top + 18.0,
-                 text="Cauchy RS GF(256): 100% recovery up to 5% loss before kernel TCP timeout",
-                 bg_fill=COLOR_SURFACE_ELEVATED, border_color=COLOR_BORDER, text_color=COLOR_TEXT_MAIN,
-                 font_size=10, font_weight="bold", height=22.0)
-
-    # Bottom note footer
-    canvas.note_footer(plot_left, plot_bottom + 52.0,
-                       "Systematic Cauchy RS-FEC decodes lost packets in userspace, maintaining near-zero drop rate.")
-
-    return canvas.render()
-
-
-def generate_multicore_scaling_chart(data: dict | None = None) -> str:
-    """
-    Generates assets/bench-multicore-scaling.svg
-    Linear scale for Multi-Stream TCP Throughput (Gbps).
-    Highlights yip driver tiers alongside competing multi-core ceilings.
-    Styled to match yipmesh.tech OLED dark design system.
-    """
-    if data is None:
-        data = parse_sharding_scale(DEFAULT_SHARDING_SCALE)
-    canvas = SvgCanvas(width=920, height=520)
-
-    # Plot bounding box
-    plot_left = 85.0
-    plot_right = 880.0
-    plot_top = 126.0
-    plot_bottom = 430.0
-    plot_width = plot_right - plot_left
-    plot_height = plot_bottom - plot_top
-
-    # Header: clean title, subtitle, and top-right highlight badge (zero overlap)
-    canvas.text(32.0, 32.0, "Multi-Core Throughput Scaling (1 to 8 Cores)",
-                fill=COLOR_TEXT_MAIN, font_size=16, font_weight="bold")
-    canvas.text(32.0, 50.0, "64 Parallel TCP Streams, Lock-Free SPSC Sharding",
-                fill=COLOR_TEXT_MUTED, font_size=10.5, font_family=FONT_MONO)
-
-    canvas.badge(right=plot_right, y=24.0, text="AF_XDP: microbenchmark only (#531)",
-                 bg_fill=COLOR_SURFACE_ELEVATED, border_color=COLOR_AF_XDP, text_color=COLOR_AF_XDP,
-                 font_size=11, font_weight="bold", height=24.0)
-
-    # Legend across 2 rows above the plot
-    row1_items = [
-        ("AF_XDP UMEM microbench (no NIC)", COLOR_AF_XDP, False, "3.5"),
-        ("yip: io_uring Multishot", COLOR_IO_URING, False, "2.2"),
-        ("yip: Standard epoll Sockets", COLOR_EPOLL, False, "2.2"),
-    ]
-    row2_items = [
-        ("WireGuard (Kernel wg0)", COLOR_BASELINE, True, "1.8"),
-        ("Tailscale / WireGuard-Go", COLOR_TAILSCALE, True, "1.6"),
-        ("OpenVPN (Userspace tun0)", COLOR_OPENVPN, True, "1.6"),
-    ]
-
-    cur_x = plot_left
-    for label, color, dashed, stroke_w in row1_items:
-        canvas.line(cur_x, 74.0, cur_x + 16.0, 74.0, stroke=color,
-                    stroke_width=float(stroke_w), stroke_dasharray="4,2" if dashed else "")
-        canvas.circle(cur_x + 8.0, 74.0, 3.2, fill=color)
-        canvas.text(cur_x + 22.0, 78.0, label, fill=COLOR_TEXT_MAIN,
-                    font_size=10, font_weight="600")
-        cur_x += len(label) * 6.5 + 40.0
-
-    cur_x = plot_left
-    for label, color, dashed, stroke_w in row2_items:
-        canvas.line(cur_x, 96.0, cur_x + 16.0, 96.0, stroke=color,
-                    stroke_width=float(stroke_w), stroke_dasharray="4,2" if dashed else "")
-        canvas.circle(cur_x + 8.0, 96.0, 3.2, fill=color)
-        canvas.text(cur_x + 22.0, 100.0, label, fill=COLOR_TEXT_MAIN,
-                    font_size=10, font_weight="600")
-        cur_x += len(label) * 6.5 + 40.0
-
-    cores = data["cores"]
-    n_pts = len(cores)
-    x_coords = [plot_left + i * (plot_width / (n_pts - 1)) for i in range(n_pts)]
-
-    # Y-axis linear: 0 to 45 Gbps
-    max_y_gbps = 45.0
-
-    def val_to_y(val: float) -> float:
-        norm = val / max_y_gbps
-        return plot_bottom - norm * plot_height
-
-    # Y ticks: 0, 10, 20, 30, 40 Gbps
-    y_ticks = [0.0, 10.0, 20.0, 30.0, 40.0]
-    for tick in y_ticks:
-        y = val_to_y(tick)
-        canvas.line(plot_left, y, plot_right, y, stroke=COLOR_GRID, stroke_width=1.0)
-        canvas.text(plot_left - 8.0, y + 4.0, f"{int(tick)} Gbps",
-                    fill=COLOR_TEXT_MUTED, font_size=10, font_family=FONT_MONO,
-                    text_anchor="end")
-
-    # X ticks & vertical grid lines
-    for i, c in enumerate(cores):
-        x = x_coords[i]
-        canvas.line(x, plot_top, x, plot_bottom, stroke=COLOR_GRID, stroke_width=1.0)
-        label = f"{c} Core" if c == 1 else f"{c} Cores"
-        canvas.text(x, plot_bottom + 18.0, label,
-                    fill=COLOR_TEXT_MUTED, font_size=11, font_family=FONT_MONO,
-                    text_anchor="middle")
-
-    # Axes titles
-    canvas.text(plot_left + plot_width / 2.0, plot_bottom + 36.0,
-                "Dedicated Worker Cores (Lock-Free Sharded Threads)", fill=COLOR_TEXT_MAIN,
-                font_size=11, font_weight="600", text_anchor="middle")
-
-    canvas.text(24.0, plot_top + plot_height / 2.0,
-                "Multi-Stream TCP Throughput (Gbps)", fill=COLOR_TEXT_MAIN,
-                font_size=11, font_weight="600", text_anchor="middle",
-                extra_attrs=f'transform="rotate(-90 24.00 {plot_top + plot_height / 2.0:.2f})"')
-
-    # Shaded area under AF_XDP
-    af_xdp_pts = [(x_coords[0], plot_bottom)]
-    for i, val in enumerate(data["af_xdp_gbps"]):
-        af_xdp_pts.append((x_coords[i], val_to_y(val)))
-    af_xdp_pts.append((x_coords[-1], plot_bottom))
-    canvas.polygon(af_xdp_pts, fill=COLOR_AF_XDP, opacity=0.10)
-
-    # Competitor baselines across cores
-    competitor_series = [
-        ("OpenVPN", [0.74, 0.74, 0.74, 0.74], COLOR_OPENVPN, "2,2", 1.6),
-        ("Tailscale / WG-Go", [1.84, 1.84, 1.85, 1.85], COLOR_TAILSCALE, "4,2", 1.8),
-        ("WireGuard (Kernel)", [2.71, 2.72, 2.74, 2.75], COLOR_BASELINE, "5,3", 2.0),
-    ]
-    for name, vals, color, dasharray, width in competitor_series:
-        pts = [(x_coords[i], val_to_y(v)) for i, v in enumerate(vals)]
-        canvas.polyline(pts, stroke=color, stroke_width=width, stroke_dasharray=dasharray)
-        for px, py in pts:
-            canvas.circle(px, py, 3.0, fill=color, stroke=COLOR_BG, stroke_width=1.5)
-
-    # Clean competitor ceiling summary badge in lower-right (avoids clipping off right margin)
-    canvas.badge(right=plot_right - 14.0, y=plot_bottom - 36.0,
-                 text="Competitor Ceilings: WireGuard 2.75G \u2022 Tailscale 1.85G \u2022 OpenVPN 0.74G",
-                 bg_fill=COLOR_SURFACE_ELEVATED, border_color=COLOR_BORDER, text_color=COLOR_TEXT_MUTED,
-                 font_size=9.5, font_weight="normal", height=20.0)
-
-    # Primary yip series
-    series = [
-        ("Standard Sockets (epoll)", data["recvmmsg_gbps"], COLOR_EPOLL, 2.2),
-        ("io_uring Multishot", data["io_uring_gbps"], COLOR_IO_URING, 2.4),
-        (AF_XDP_SERIES, data["af_xdp_gbps"], COLOR_AF_XDP, 3.5),
-    ]
-
-    for name, vals, color, width in series:
-        pts = [(x_coords[i], val_to_y(v)) for i, v in enumerate(vals)]
-        canvas.polyline(pts, stroke=color, stroke_width=width)
-        for i, (px, py) in enumerate(pts):
-            is_af = name == AF_XDP_SERIES
-            canvas.circle(px, py, 4.5 if is_af else 3.5, fill=color,
-                          stroke=COLOR_BG, stroke_width=1.5)
-            val = vals[i]
-            # Omit redundant 8-core AF_XDP label which collides with the 8-core highlight badge
-            if is_af and i == n_pts - 1:
-                continue
-
-            # Vertical label offset logic to prevent epoll/io_uring collisions
-            if is_af:
-                offset_y = -12.0
-            elif "io_uring" in name:
-                offset_y = -12.0
-            else:
-                offset_y = 16.0
-
-            if i == 0:
-                canvas.text(px + 8.0, py + offset_y, f"{val:.1f}G",
-                            fill=color, font_size=10, font_family=FONT_MONO,
-                            font_weight="bold", text_anchor="start")
-            elif i == n_pts - 1:
-                canvas.text(px - 8.0, py + offset_y, f"{val:.1f}G",
-                            fill=color, font_size=10, font_family=FONT_MONO,
-                            font_weight="bold", text_anchor="end")
-            else:
-                canvas.text(px, py + offset_y, f"{val:.1f}G",
-                            fill=color, font_size=10, font_family=FONT_MONO,
-                            font_weight="bold", text_anchor="middle")
-
-    # Annotations for 8-core AF_XDP
-    top_gbps = data["af_xdp_gbps"][-1]
-    top_mpps = data["af_xdp_mpps"][-1]
-    speedup = top_gbps / data["af_xdp_gbps"][0]
-    canvas.badge(right=plot_right - 14.0, y=140.0,
-                 text=f"microbench: {top_gbps:.2f} Gbps @ {top_mpps:.2f} Mpps ({speedup:.1f}\u00d7)",
-                 bg_fill=COLOR_SURFACE_ELEVATED, border_color=COLOR_BORDER, text_color=COLOR_AF_XDP,
-                 font_size=10, font_weight="bold", height=22.0)
-
-    # Note
-    canvas.note_footer(plot_left, plot_bottom + 52.0,
-                       "AF_XDP line: af_xdp_scale userspace UMEM/AEAD microbenchmark, no NIC; not the driver=xdp data path (#531).")
-
-    return canvas.render()
-
-
-def generate_bench_latency_jitter(data: dict | None = None) -> str:
-    """
-    Generates assets/bench-latency-jitter.svg
-    Linear scale for Round-Trip P99 Tail Latency (0 to 240 ms) across packet loss (0% to 10%).
-    Visualizes RS-FEC head-of-line blocking elimination vs ARQ retransmission timeouts across contenders.
-    Styled to match yipmesh.tech OLED dark design system.
-    """
-    if data is None:
-        data = parse_latency_jitter(DEFAULT_LATENCY_JITTER)
-    canvas = SvgCanvas(width=920, height=520)
-
-    # Plot bounding box
-    plot_left = 75.0
-    plot_right = 880.0
-    plot_top = 126.0
-    plot_bottom = 430.0
-    plot_width = plot_right - plot_left
-    plot_height = plot_bottom - plot_top
-
-    # Header: clean title, subtitle, and top-right highlight badge (zero overlap)
-    canvas.text(32.0, 32.0, "Round-Trip P99 Tail Latency & Jitter Under Loss",
-                fill=COLOR_TEXT_MAIN, font_size=16, font_weight="bold")
-    canvas.text(32.0, 50.0, "AWS us-east-1 to us-west-2 (~54.6ms RTT) \u2022 1380B packet stream \u2022 Head-of-Line Blocking",
-                fill=COLOR_TEXT_MUTED, font_size=10.5, font_family=FONT_MONO)
-
-    canvas.badge(right=plot_right, y=24.0, text="Zero Head-of-Line Blocking via RS-FEC",
-                 bg_fill=COLOR_SURFACE_ELEVATED, border_color=COLOR_YIP, text_color=COLOR_YIP,
-                 font_size=11, font_weight="bold", height=24.0)
-
-    # Legend across 2 rows above the plot
-    row1_items = [
-        ("yip (RS-FEC)", COLOR_YIP, False, "3.5"),
-        ("WireGuard (In-Tree)", COLOR_WIREGUARD, True, "2.2"),
-        ("Tailscale / WG-Go", COLOR_TAILSCALE, True, "1.8"),
-    ]
-    row2_items = [
-        ("OpenVPN (Userspace)", COLOR_OPENVPN, True, "1.8"),
-        ("Baseline (No Tunnel)", COLOR_BASELINE, True, "1.5"),
-    ]
-
-    cur_x = plot_left
-    for label, color, dashed, stroke_w in row1_items:
-        canvas.line(cur_x, 74.0, cur_x + 16.0, 74.0, stroke=color,
-                    stroke_width=float(stroke_w), stroke_dasharray="4,2" if dashed else "")
-        canvas.circle(cur_x + 8.0, 74.0, 3.2, fill=color)
-        canvas.text(cur_x + 22.0, 78.0, label, fill=COLOR_TEXT_MAIN,
-                    font_size=10, font_weight="600")
-        cur_x += len(label) * 6.5 + 40.0
-
-    cur_x = plot_left
-    for label, color, dashed, stroke_w in row2_items:
-        canvas.line(cur_x, 96.0, cur_x + 16.0, 96.0, stroke=color,
-                    stroke_width=float(stroke_w), stroke_dasharray="4,2" if dashed else "")
-        canvas.circle(cur_x + 8.0, 96.0, 3.2, fill=color)
-        canvas.text(cur_x + 22.0, 100.0, label, fill=COLOR_TEXT_MAIN,
-                    font_size=10, font_weight="600")
-        cur_x += len(label) * 6.5 + 40.0
-
-    loss_levels = [0, 1, 2, 3, 5, 8, 10]
-    n_pts = len(loss_levels)
-    x_coords = [plot_left + i * (plot_width / (n_pts - 1)) for i in range(n_pts)]
-
-    # Y-axis linear: 0 to 240 ms
-    max_y_ms = 240.0
-
-    def val_to_y(val: float) -> float:
-        v = min(max(val, 0.0), max_y_ms)
-        norm = v / max_y_ms
-        return plot_bottom - norm * plot_height
-
-    # Y ticks: 0, 40, 80, 120, 160, 200, 240 ms
-    y_ticks = [0.0, 40.0, 80.0, 120.0, 160.0, 200.0, 240.0]
-    for tick in y_ticks:
-        y = val_to_y(tick)
-        canvas.line(plot_left, y, plot_right, y, stroke=COLOR_GRID, stroke_width=1.0)
-        canvas.text(plot_left - 8.0, y + 4.0, f"{int(tick)} ms",
-                    fill=COLOR_TEXT_MUTED, font_size=10, font_family=FONT_MONO,
-                    text_anchor="end")
-
-    # X ticks & vertical grid lines
-    for i, pct in enumerate(loss_levels):
-        x = x_coords[i]
-        canvas.line(x, plot_top, x, plot_bottom, stroke=COLOR_GRID, stroke_width=1.0)
-        canvas.text(x, plot_bottom + 18.0, f"{pct}%",
-                    fill=COLOR_TEXT_MUTED, font_size=11, font_family=FONT_MONO,
-                    text_anchor="middle")
-
-    # Axes titles
-    canvas.text(plot_left + plot_width / 2.0, plot_bottom + 36.0,
-                "Injected Packet Loss Percentage", fill=COLOR_TEXT_MAIN,
-                font_size=11, font_weight="600", text_anchor="middle")
-
-    canvas.text(24.0, plot_top + plot_height / 2.0,
-                "Round-Trip P99 Tail Latency (ms)", fill=COLOR_TEXT_MAIN,
-                font_size=11, font_weight="600", text_anchor="middle",
-                extra_attrs=f'transform="rotate(-90 24.00 {plot_top + plot_height / 2.0:.2f})"')
-
-    # Data series points
-    yip_vals = data.get("yip", {})
-    wg_vals = data.get("wireguard", {})
-    ovpn_vals = data.get("openvpn", {})
-    base_vals = data.get("baseline", {})
-
-    # Userspace Go / Tailscale estimates
-    ts_vals = {0: 62.0, 1: 72.5, 2: 95.0, 3: 125.0, 5: 195.0, 8: 238.0, 10: 240.0}
-
-    # Shaded jitter band (+/- 1.2 ms) around yip (RS-FEC)
-    upper_jitter = [(x_coords[i], val_to_y(yip_vals[pct] + 1.2)) for i, pct in enumerate(loss_levels) if pct in yip_vals]
-    lower_jitter = [(x_coords[i], val_to_y(yip_vals[pct] - 1.2)) for i, pct in reversed(list(enumerate(loss_levels))) if pct in yip_vals]
-    if upper_jitter and lower_jitter:
-        canvas.polygon(upper_jitter + lower_jitter, fill=COLOR_YIP, opacity=0.15)
-
-    # 1. Baseline IP (collapses past 1%)
-    base_pts = [(x_coords[i], val_to_y(base_vals[pct])) for i, pct in enumerate(loss_levels) if pct in base_vals]
-    if len(base_pts) >= 2:
-        canvas.polyline(base_pts, stroke=COLOR_BASELINE, stroke_width=1.5, stroke_dasharray="3,3")
-    for px, py in base_pts:
-        canvas.circle(px, py, 3.0, fill=COLOR_BASELINE, stroke=COLOR_BG, stroke_width=1.5)
-    if 1 in base_vals:
-        canvas.text(x_coords[1] + 8.0, val_to_y(base_vals[1]) - 8.0, "Collapse >1%",
-                    fill=COLOR_BASELINE, font_size=9.0, font_family=FONT_MONO)
-
-    # 2. OpenVPN (climbs past 240 ms at 5%)
-    ovpn_pts = [(x_coords[i], val_to_y(ovpn_vals[pct])) for i, pct in enumerate(loss_levels) if pct in ovpn_vals]
-    if len(ovpn_pts) >= 2:
-        canvas.polyline(ovpn_pts, stroke=COLOR_OPENVPN, stroke_width=1.8, stroke_dasharray="2,3")
-    for px, py in ovpn_pts:
-        canvas.circle(px, py, 3.0, fill=COLOR_OPENVPN, stroke=COLOR_BG, stroke_width=1.5)
-    if 5 in ovpn_vals:
-        canvas.badge(right=x_coords[4] - 8.0, y=plot_top + 16.0, text="Stalls >240 ms (OpenVPN)",
-                     bg_fill=COLOR_SURFACE_ELEVATED, border_color=COLOR_OPENVPN, text_color=COLOR_OPENVPN,
-                     font_size=10, font_weight="bold", height=20.0)
-
-    # 3. Tailscale / Userspace WireGuard
-    ts_pts = [(x_coords[i], val_to_y(ts_vals[pct])) for i, pct in enumerate(loss_levels) if pct in ts_vals]
-    if len(ts_pts) >= 2:
-        canvas.polyline(ts_pts, stroke=COLOR_TAILSCALE, stroke_width=1.8, stroke_dasharray="4,2")
-    for px, py in ts_pts:
-        canvas.circle(px, py, 3.0, fill=COLOR_TAILSCALE, stroke=COLOR_BG, stroke_width=1.5)
-
-    # 4. WireGuard (In-Tree Kernel wg0)
-    wg_pts = [(x_coords[i], val_to_y(wg_vals[pct])) for i, pct in enumerate(loss_levels) if pct in wg_vals]
-    if len(wg_pts) >= 2:
-        canvas.polyline(wg_pts, stroke=COLOR_WIREGUARD, stroke_width=2.2, stroke_dasharray="6,4")
-    for px, py in wg_pts:
-        canvas.circle(px, py, 3.5, fill=COLOR_WIREGUARD, stroke=COLOR_BG, stroke_width=1.5)
-    if 10 in wg_vals:
-        canvas.badge(right=x_coords[-1] - 14.0, y=val_to_y(wg_vals[10]) + 6.0,
-                     text=f"{wg_vals[10]:.1f} ms (WG timeout spike)",
-                     bg_fill=COLOR_SURFACE_ELEVATED, border_color=COLOR_WIREGUARD, text_color=COLOR_WIREGUARD,
-                     font_size=10, font_weight="bold", height=20.0)
-
-    # 5. yip (RS-FEC) (solid neon orange, flat at ~62 ms)
-    yip_pts = [(x_coords[i], val_to_y(yip_vals[pct])) for i, pct in enumerate(loss_levels) if pct in yip_vals]
-    if len(yip_pts) >= 2:
-        canvas.polyline(yip_pts, stroke=COLOR_YIP, stroke_width=3.5)
-    for px, py in yip_pts:
-        canvas.circle(px, py, 4.5, fill=COLOR_YIP, stroke=COLOR_BG, stroke_width=1.5)
-    if 10 in yip_vals:
-        canvas.badge(right=x_coords[-1] - 14.0, y=val_to_y(yip_vals[10]) - 24.0,
-                     text=f"{yip_vals[10]:.1f} ms (\u00b11.2ms jitter)",
-                     bg_fill=COLOR_SURFACE_ELEVATED, border_color=COLOR_YIP, text_color=COLOR_YIP,
-                     font_size=10, font_weight="bold", height=20.0)
-
-    # Callout box: Head-of-Line Blocking Suppressed (compact, zero overlap with OpenVPN badge)
-    yip_p99_min = min(yip_vals.values()) if yip_vals else 61.5
-    wg_p99_max = max(wg_vals.values()) if wg_vals else 235.6
-    callout_text_full = (
-        f"Head-of-Line Blocking Suppressed: Systematic userspace RS-FEC recovers "
-        f"dropped symbols in-flight, keeping P99 flat at ~{yip_p99_min:.0f}ms vs ARQ retransmission spikes to {wg_p99_max:.0f}ms+"
-    )
-    box_x = plot_left + 14.0
-    box_y = plot_top + 16.0
-    box_w = 260.0
-    box_h = 58.0
-    canvas.rect(box_x, box_y, box_w, box_h, rx=5.0, fill=COLOR_SURFACE_ELEVATED, stroke=COLOR_BORDER,
-                stroke_width=1.0, extra_attrs=f'aria-label="{callout_text_full}"')
-    canvas.rect(box_x, box_y, 4.0, box_h, rx=2.0, fill=COLOR_YIP)
-
-    canvas.text(box_x + 10.0, box_y + 17.0, "Head-of-Line Blocking Suppressed:",
-                fill=COLOR_YIP, font_size=10.5, font_weight="bold")
-    canvas.text(box_x + 10.0, box_y + 34.0, "In-flight RS-FEC eliminates ARQ wait;",
-                fill=COLOR_TEXT_MAIN, font_size=9.0)
-    canvas.text(box_x + 10.0, box_y + 49.0, f"P99 flat at ~{yip_p99_min:.0f}ms vs ARQ timeouts to {wg_p99_max:.0f}ms+.",
-                fill=COLOR_TEXT_MUTED, font_size=9.0)
-
-    # Bottom note footer
-    canvas.note_footer(plot_left, plot_bottom + 52.0,
-                       "Systematic Cauchy RS-FEC recovers lost symbols in-flight, eliminating multi-RTT head-of-line blocking.")
-
-    return canvas.render()
+        data = load_wan_summary(DEFAULT_WAN_SUMMARY)
+    return _wan_chart(
+        data, "effective", "FEC Recovery: Effective Loss vs. Injected Loss",
+        "Effective Ping Packet Loss %", log_scale=False,
+        footer="Ping loss through each tunnel. Runs span several commits. Source: wan/results/summary.csv.")
+
+
+def receiver_side(run) -> bool:
+    """True for a run made with the receiver-side loss sweep (#530); the same
+    rule reduce_runs.py uses to keep it apart in summary.csv."""
+    return run is not None and _rows_receiver_side(run["rows"])
+
+
+def build_targets(repo_root: Path):
+    """{svg path: content}. The loss charts come from the latest run when it is
+    a receiver-side run, else from summary.csv (median of every run)."""
+    bench = repo_root / "crates" / "yip-bench"
+    assets_dir = repo_root / "assets"
+    run = load_wan_run(latest_run_csv(bench / "wan" / "results"))
+    targets = {assets_dir / "bench-clean-matrix.svg": generate_clean_matrix_chart(run)}
+    if receiver_side(run):
+        targets[assets_dir / "bench-throughput-loss.svg"] = run_throughput_loss_chart(run)
+        targets[assets_dir / "bench-fec-recovery.svg"] = run_fec_recovery_chart(run)
+        return targets
+    wan_summary_path = bench / "wan" / "results" / "summary.csv"
+    if not wan_summary_path.exists():
+        print(f"Error: WAN summary CSV missing: {wan_summary_path}", file=sys.stderr)
+        sys.exit(1)
+    wan_data = load_wan_summary(wan_summary_path)
+    targets[assets_dir / "bench-throughput-loss.svg"] = generate_throughput_loss_chart(wan_data)
+    targets[assets_dir / "bench-fec-recovery.svg"] = generate_fec_recovery_chart(wan_data)
+    return targets
 
 
 def main():
@@ -1109,33 +867,8 @@ def main():
     else:
         repo_root = Path(__file__).resolve().parent.parent.parent
 
-    wan_history_path = repo_root / "crates" / "yip-bench" / "wan" / "results" / "history.csv"
-    sharding_scale_path = repo_root / "crates" / "yip-bench" / "results" / "sharding-scale.csv"
-    latency_jitter_path = repo_root / "crates" / "yip-bench" / "results" / "latency-jitter.csv"
     assets_dir = repo_root / "assets"
-
-    if not wan_history_path.exists():
-        print(f"Error: WAN history CSV missing: {wan_history_path}", file=sys.stderr)
-        sys.exit(1)
-
-    if not sharding_scale_path.exists():
-        print(f"Error: Sharding scale CSV missing: {sharding_scale_path}", file=sys.stderr)
-        sys.exit(1)
-
-    if not latency_jitter_path.exists():
-        print(f"Error: Latency jitter CSV missing: {latency_jitter_path}", file=sys.stderr)
-        sys.exit(1)
-
-    wan_data = parse_wan_history(wan_history_path)
-    sharding_data = parse_sharding_scale(sharding_scale_path)
-    latency_data = parse_latency_jitter(latency_jitter_path)
-
-    targets = {
-        assets_dir / "bench-throughput-loss.svg": generate_throughput_loss_chart(wan_data),
-        assets_dir / "bench-fec-recovery.svg": generate_fec_recovery_chart(wan_data),
-        assets_dir / "bench-multicore-scaling.svg": generate_multicore_scaling_chart(sharding_data),
-        assets_dir / "bench-latency-jitter.svg": generate_bench_latency_jitter(latency_data),
-    }
+    targets = build_targets(repo_root)
 
     # Validate generated XML syntax
     for path, content in targets.items():
@@ -1177,8 +910,11 @@ def main():
         path.write_text(content, encoding="utf-8")
         print(f"Generated {path}")
 
-        # Rasterize PNG
+        # Rasterize PNG, for the charts that ship one (bench-clean-matrix
+        # has none).
         png_path = path.with_suffix(".png")
+        if not png_path.exists():
+            continue
         for cmd in ["magick", "convert"]:
             try:
                 subprocess.run([cmd, "-density", "192", str(path), str(png_path)],

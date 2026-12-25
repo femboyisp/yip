@@ -76,9 +76,14 @@ jobs:
       - name: Build shared integration binaries once
         run: |
           mkdir -p target/ci-bins
+          # The mDNS reflector is not ready: only this binary accepts mdns=on.
+          # First, so that target/release/yipd is the normal build again after it.
+          cargo build --release -p yipd --features unstable-mdns
+          cp target/release/yipd target/ci-bins/yipd-mdns
           cargo build --release -p yipd
+          scripts/check-no-mdns.sh target/release/yipd
           cargo build --release -p yipd --example rekey_epoch_witness
-          cargo build -p yip-rendezvous-bin -p yip-ca
+          cargo build -p yip-rendezvous-bin -p yip-ca -p yip-ctrl
 
           TUNNEL_BIN=$(cargo test -p yipd --test tunnel_netns --no-run --message-format=json \
             | jq -r 'select(.executable != null) | .executable' \
@@ -103,6 +108,16 @@ jobs:
             | tail -n1)
           test -n "$DEV_BIN" || { echo "::error::could not locate yip-device test binary"; exit 1; }
           cp "$DEV_BIN" target/ci-bins/yip_device_test
+
+          # The root-only AF_XDP tests (#545): rings over veth, and the
+          # redirect programs through the kernel's verifier.
+          for t in xsk_ring_test bpf_test; do
+            T_BIN=$(cargo test -p yip-io --test "$t" --no-run --message-format=json \
+              | jq -r 'select(.executable != null) | .executable' \
+              | grep "$t" | tail -n1)
+            test -n "$T_BIN" || { echo "::error::could not locate $t test binary"; exit 1; }
+            cp "$T_BIN" "target/ci-bins/$t"
+          done
       - name: Upload shared integration binaries
         uses: actions/upload-artifact@v4
         with:
@@ -113,10 +128,14 @@ jobs:
             target/debug/yipd
             target/debug/yip-rendezvous
             target/debug/yip-ca
+            target/ci-bins/yipd-mdns
+            target/debug/yip-ctrl
             target/ci-bins/tunnel_netns
             target/ci-bins/control_protocol_test
             target/ci-bins/netem_bench
             target/ci-bins/yip_device_test
+            target/ci-bins/xsk_ring_test
+            target/ci-bins/bpf_test
           retention-days: 1
 
   bench-smoke:
@@ -326,7 +345,7 @@ jobs:
         run: |
           BIN="$(pwd)/target/ci-bins/tunnel_netns"
           echo "running netns tunnel tests (poll) under sudo: $BIN"
-          for t in ping_across_yipd_tunnel ping_across_yipd_tunnel_under_loss arq_recovers_bulk_loss l2_tap_ping_or_arp_across_tunnel triangle_full_mesh_ping triangle_mesh_ipv4_ping relay_path_ping hole_punch_ping discovery_dynamic_ping admission_rejects_uncertified discovery_survives_root_outage obfuscated_ping obfuscated_ping_with_cover obf_psk_mismatch_no_connection relay_path_ping_obfuscated hole_punch_ping_obfuscated discovery_dynamic_ping_obfuscated nat_address_learning_ping flowshape_not_obviously_constant; do
+          for t in ping_across_yipd_tunnel ping_across_yipd_tunnel_under_loss arq_recovers_bulk_loss l2_tap_ping_or_arp_across_tunnel triangle_full_mesh_ping triangle_mesh_ipv4_ping relay_path_ping hole_punch_ping discovery_dynamic_ping admission_rejects_uncertified discovery_survives_root_outage obfuscated_ping obfuscated_ping_with_cover obf_psk_mismatch_no_connection relay_path_ping_obfuscated hole_punch_ping_obfuscated discovery_dynamic_ping_obfuscated nat_address_learning_ping flowshape_not_obviously_constant sighup_reloads_a_running_yipd sighup_reloads_a_sharded_yipd; do
             LOG="/tmp/netns-poll-$t.log"
             echo "running $t with default driver (PollDriver)"
             sudo -E "$BIN" "$t" --exact --nocapture --test-threads=1 2>&1 | tee "$LOG"
@@ -357,6 +376,11 @@ jobs:
       - name: Run the control-socket access test as root (#369)
         run: |
           sudo "$(pwd)/target/ci-bins/control_protocol_test" --ignored --exact an_outsider_gets_eacces_and_then_forbidden
+      # Fails if the filter matches nothing, so the root-only test cannot be
+      # skipped by a rename (#567).
+      - name: Run the yipctl socket-owner test as root (#567)
+        run: |
+          scripts/require-tests.sh --each -- sudo "$(pwd)/target/ci-bins/control_protocol_test" --ignored --exact yipctl_refuses_a_socket_another_user_serves
 
   netns-tunnel-uring:
     needs: [changes, build-integration-bins]
@@ -378,7 +402,7 @@ jobs:
         run: |
           BIN="$(pwd)/target/ci-bins/tunnel_netns"
           echo "running netns tunnel tests (uring) under sudo: $BIN"
-          for t in ping_across_yipd_tunnel ping_across_yipd_tunnel_under_loss arq_recovers_bulk_loss l2_tap_ping_or_arp_across_tunnel triangle_full_mesh_ping triangle_mesh_ipv4_ping relay_path_ping hole_punch_ping discovery_dynamic_ping admission_rejects_uncertified discovery_survives_root_outage obfuscated_ping obfuscated_ping_with_cover obf_psk_mismatch_no_connection relay_path_ping_obfuscated hole_punch_ping_obfuscated discovery_dynamic_ping_obfuscated nat_address_learning_ping flowshape_not_obviously_constant; do
+          for t in ping_across_yipd_tunnel ping_across_yipd_tunnel_under_loss arq_recovers_bulk_loss l2_tap_ping_or_arp_across_tunnel triangle_full_mesh_ping triangle_mesh_ipv4_ping relay_path_ping hole_punch_ping discovery_dynamic_ping admission_rejects_uncertified discovery_survives_root_outage obfuscated_ping obfuscated_ping_with_cover obf_psk_mismatch_no_connection relay_path_ping_obfuscated hole_punch_ping_obfuscated discovery_dynamic_ping_obfuscated nat_address_learning_ping flowshape_not_obviously_constant sighup_reloads_a_running_yipd sighup_reloads_a_sharded_yipd; do
             LOG="/tmp/netns-uring-$t.log"
             echo "running $t with UringDriver (opt-in: YIP_USE_URING=1)"
             sudo -E env YIP_USE_URING=1 "$BIN" "$t" --exact --nocapture --test-threads=1 2>&1 | tee "$LOG"
@@ -403,13 +427,15 @@ jobs:
         with:
           name: integration-bins
           path: target
-      - run: chmod +x target/release/yipd target/release/examples/rekey_epoch_witness target/debug/yip-rendezvous target/debug/yip-ca
+      - run: chmod +x target/release/yipd target/ci-bins/yipd-mdns target/release/examples/rekey_epoch_witness target/debug/yip-rendezvous target/debug/yip-ca target/debug/yip-ctrl
       - name: Install netns tooling and tshark
+        id: tools
         run: |
           sudo rm -f /etc/apt/sources.list.d/microsoft-prod.* && sudo apt-get update
-          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y iproute2 iputils-ping iperf3 tcpdump iptables tshark socat nftables ethtool python3
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y iproute2 iputils-ping iperf3 tcpdump iptables tshark socat nftables ethtool python3 curl jq
 
       - name: Run the 9a rekey money test under sudo (poll driver)
+        if: ${{ !cancelled() && steps.tools.outcome == 'success' }}
         # run-netns-rekey.sh: two yipd peers held to YIP_REKEY_INTERVAL_MS=2000
         # (~10 rotations over a ~20s ping stream) must show (1) loss-free
         # continuity across every rotation and (2) >=3 distinct completed
@@ -430,6 +456,7 @@ jobs:
           fi
 
       - name: Run the 9a rekey money test under sudo (uring driver)
+        if: ${{ !cancelled() && steps.tools.outcome == 'success' }}
         run: |
           sudo -E env YIP_USE_URING=1 bash bin/yipd/tests/run-netns-rekey.sh "$(pwd)/target/release/yipd" | tee /tmp/rekey-uring.log
           if grep -q "^SKIP run-netns-rekey" /tmp/rekey-uring.log; then
@@ -457,7 +484,72 @@ jobs:
             exit 1
           fi
 
+      - name: Install dig and unpack openresolv
+        # run-netns-dns-os-adapters.sh takes openresolv from an unpacked
+        # package: installing it would change the runner's own resolver.
+        # Ubuntu 24.04 has no openresolv, so Debian's is fetched from
+        # snapshot.debian.org (which keeps every version) and checked against
+        # the sha256 in Debian's Packages index. Unpacked, never installed.
+        id: dnssetup
+        if: ${{ !cancelled() && steps.tools.outcome == 'success' }}
+        run: |
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y dnsutils
+          mkdir -p /tmp/openresolv/root
+          deb=openresolv_3.13.2-3_all.deb
+          curl -fsSL --retry 5 --retry-all-errors --retry-delay 5 -o "/tmp/openresolv/$deb" \
+            "https://snapshot.debian.org/archive/debian/20240719T204327Z/pool/main/o/openresolv/$deb"
+          echo "f43a6e19f4674332971d1ab5ad570366ae3a5b67ef717cfad270722053c17cc3  /tmp/openresolv/$deb" | sha256sum -c -
+          dpkg -x "/tmp/openresolv/$deb" /tmp/openresolv/root
+          for d in sbin lib; do
+            if [ -d "/tmp/openresolv/root/$d" ]; then
+              cp -a "/tmp/openresolv/root/$d" /tmp/openresolv/root/usr/
+            fi
+          done
+
+      - name: Run the DNS stub test under sudo
+        # run-netns-dns-stub-rfc.sh: two nodes; every record type, EDNS and
+        # error case with dig.
+        if: ${{ !cancelled() && steps.tools.outcome == 'success' && steps.dnssetup.outcome == 'success' }}
+        run: |
+          sudo bash bin/yipd/tests/run-netns-dns-stub-rfc.sh \
+            "$(pwd)/target/release/yipd" "$(pwd)/target/debug/yip-ca" | tee /tmp/dns-stub.log
+          grep -q '^\[PASS\] run-netns-dns-stub-rfc completed successfully$' /tmp/dns-stub.log || {
+            echo "::error::DNS stub test skipped or failed: expected root, dig and python3 in this job"
+            exit 1
+          }
+
+      - name: Run the mDNS reflector test under sudo
+        # run-netns-mdns-reflector.sh: services and names across two LANs,
+        # and the goodbye on a stop.
+        if: ${{ !cancelled() && steps.tools.outcome == 'success' && steps.dnssetup.outcome == 'success' }}
+        run: |
+          sudo bash bin/yipd/tests/run-netns-mdns-reflector.sh \
+            "$(pwd)/target/ci-bins/yipd-mdns" "$(pwd)/target/debug/yip-ca" | tee /tmp/mdns.log
+          grep -q '^\[PASS\] run-netns-mdns-reflector completed successfully$' /tmp/mdns.log || {
+            echo "::error::mDNS reflector test skipped or failed: expected root, dig and python3 in this job"
+            exit 1
+          }
+
+      - name: Run the host DNS test under sudo
+        # run-netns-dns-os-adapters.sh: what yipd changes in resolv.conf,
+        # openresolv and systemd-resolved is undone by a stop, a crash and a
+        # reboot. It works on private copies of /etc, /run and /var/lib.
+        if: ${{ !cancelled() && steps.tools.outcome == 'success' && steps.dnssetup.outcome == 'success' }}
+        run: |
+          before=$(ls -l /etc/resolv.conf; md5sum /etc/resolv.conf)
+          sudo env OPENRESOLV_ROOT=/tmp/openresolv/root \
+            bash bin/yipd/tests/run-netns-dns-os-adapters.sh "$(pwd)/target/release/yipd" | tee /tmp/dns-os.log
+          grep -q '^\[PASS\] run-netns-dns-os-adapters completed successfully$' /tmp/dns-os.log || {
+            echo "::error::host DNS test skipped or failed: expected root, overlayfs and openresolv in this job"
+            exit 1
+          }
+          if [ "$before" != "$(ls -l /etc/resolv.conf; md5sum /etc/resolv.conf)" ]; then
+            echo "::error::the host DNS test changed the runner's own resolv.conf"
+            exit 1
+          fi
+
       - name: Run the relay money test with a two-address server, near and far (#394)
+        if: ${{ !cancelled() && steps.tools.outcome == 'success' }}
         # run-netns-relay.sh: A and B reach each other only through R's blind
         # relay; R holds an address on each subnet and binds 0.0.0.0.
         # RDV_TARGET=far has each peer target R's address on the OTHER subnet
@@ -471,6 +563,7 @@ jobs:
           done
 
       - name: Run the driver=xdp routed, NATed tunnel test (#529)
+        if: ${{ !cancelled() && steps.tools.outcome == 'success' }}
         # run-netns-xdp-routed.sh: A and B sit on separate subnets behind a
         # router doing 1:1 NAT (as EC2 does) and run driver=xdp,
         # xdp_mode=generic. A ping must cross the tunnel at shards=1 and 2,
@@ -482,7 +575,31 @@ jobs:
             exit 1
           fi
 
+      - name: Run the AF_XDP ring and verifier tests under sudo (#545)
+        if: ${{ !cancelled() && steps.tools.outcome == 'success' }}
+        # xsk_ring_test: frames through real AF_XDP rings over veth, single
+        # and multi-buffer (jumbo, chained descriptors both ways).
+        # bpf_test's verifier test: every redirect program variant loads.
+        # Both are #[ignore]d for runs without root.
+        run: |
+          chmod +x target/ci-bins/xsk_ring_test target/ci-bins/bpf_test
+          sudo "$(pwd)/target/ci-bins/xsk_ring_test" --ignored --nocapture --test-threads=1 2>&1 | tee /tmp/xsk-ring.log
+          sudo "$(pwd)/target/ci-bins/bpf_test" --ignored --exact filtered_programs_pass_the_verifier --nocapture 2>&1 | tee /tmp/bpf-verifier.log
+          if grep -q "skipping: needs root" /tmp/xsk-ring.log /tmp/bpf-verifier.log; then
+            echo "::error::AF_XDP root tests skipped: expected root in this job"
+            exit 1
+          fi
+          grep -q "test result: ok. 2 passed" /tmp/xsk-ring.log || { echo "::error::xsk_ring_test did not pass both tests"; exit 1; }
+          grep -q "test result: ok. 1 passed" /tmp/bpf-verifier.log || { echo "::error::the verifier test did not pass"; exit 1; }
+
+      - name: Run the WAN harness script tests (mocked AWS, stubbed hosts)
+        if: ${{ !cancelled() && steps.tools.outcome == 'success' }}
+        run: |
+          bash crates/yip-bench/wan/tests/test-aws-harness-args.sh
+          bash crates/yip-bench/wan/tests/test-af-xdp-ec2.sh
+
       - name: Run the rekey.91 relay-forced money test under sudo (poll driver)
+        if: ${{ !cancelled() && steps.tools.outcome == 'success' }}
         # run-netns-rekey-relay.sh: the run-netns-relay.sh RELAY-FORCED
         # topology (A/B mutually unreachable except via R's blind relay)
         # held to the same YIP_REKEY_INTERVAL_MS=2000 cadence as the 9a
@@ -508,6 +625,7 @@ jobs:
           fi
 
       - name: Run the rekey.91 relay-forced money test under sudo (uring driver)
+        if: ${{ !cancelled() && steps.tools.outcome == 'success' }}
         run: |
           sudo -E env YIP_USE_URING=1 bash bin/yipd/tests/run-netns-rekey-relay.sh \
             "$(pwd)/target/release/yipd" \
@@ -522,6 +640,7 @@ jobs:
           fi
 
       - name: Run the hardening.36 path-switch convergence money test under sudo (poll driver)
+        if: ${{ !cancelled() && steps.tools.outcome == 'success' }}
         # run-netns-pathswitch-rehandshake.sh: proves the #36 INVERSION
         # (anti-replay.34 Task 4) -- a Punch->Relay path re-target now
         # legitimately draws a FRESH Noise ephemeral instead of preserving
@@ -567,6 +686,7 @@ jobs:
           fi
 
       - name: Run the anti-replay.34 endpoint-hijack/restart money test under sudo (poll driver)
+        if: ${{ !cancelled() && steps.tools.outcome == 'success' }}
         # run-netns-replay-hijack.sh: proves the #34 freshness gate end-to-end
         # -- a captured-and-replayed HandshakeInit from an off-path attacker
         # (a fourth netns, S) cannot redirect B's learned endpoint for A
@@ -589,6 +709,7 @@ jobs:
           fi
 
       - name: Run the anti-replay.34 endpoint-hijack/restart money test under sudo (uring driver)
+        if: ${{ !cancelled() && steps.tools.outcome == 'success' }}
         run: |
           sudo -E env YIP_USE_URING=1 bash bin/yipd/tests/run-netns-replay-hijack.sh \
             "$(pwd)/target/release/yipd" \
@@ -603,6 +724,7 @@ jobs:
           fi
 
       - name: Run the roaming.m2 NAT-rebind money test under sudo (poll driver)
+        if: ${{ !cancelled() && steps.tools.outcome == 'success' }}
         # run-netns-roaming.sh: proves M2 authenticated endpoint roaming
         # end-to-end. A direct, obfuscation-on peer A changes its on-wire
         # source address mid-session (a NAT rebind: A binds 0.0.0.0 and the
@@ -627,6 +749,7 @@ jobs:
           fi
 
       - name: Run the roaming.m2 NAT-rebind money test under sudo (uring driver)
+        if: ${{ !cancelled() && steps.tools.outcome == 'success' }}
         run: |
           sudo -E env YIP_USE_URING=1 bash bin/yipd/tests/run-netns-roaming.sh \
             "$(pwd)/target/release/yipd" \
@@ -640,7 +763,27 @@ jobs:
             exit 1
           fi
 
+      - name: Run the withheld full tunnel test under sudo (#573)
+        if: ${{ !cancelled() && steps.tools.outcome == 'success' }}
+        # run-netns-full-tunnel.sh: allowed_ips of 0.0.0.0/0, of paired /1s
+        # and of "everything but one host", at start, by a reload and from
+        # yip-ctrl, leave the host's routes alone, keep the tunnel up and show
+        # in status. Private subnets listed beside them go through the tunnel,
+        # and so does a prefix that DHCP or an RA has a route for.
+        run: |
+          sudo bash bin/yipd/tests/run-netns-full-tunnel.sh \
+            "$(pwd)/target/release/yipd" "$(pwd)/target/debug/yip-ctrl" | tee /tmp/full-tunnel.log
+          if grep -q "^SKIP run-netns-full-tunnel" /tmp/full-tunnel.log; then
+            echo "::error::full tunnel test skipped: expected root + its tools in this job"
+            exit 1
+          fi
+          if ! grep -q "^\[PASS\] run-netns-full-tunnel" /tmp/full-tunnel.log; then
+            echo "::error::full tunnel test failed"
+            exit 1
+          fi
+
       - name: Run the MTU black-hole money test under sudo (poll driver)
+        if: ${{ !cancelled() && steps.tools.outcome == 'success' }}
         # run-netns-mtu-blackhole.sh (#536, #538): A-R-B. (1) R starts
         # dropping A's packets over 1400 bytes mid-upload, with no ICMP: A
         # must confirm it with probes and fall back within 3 s, the upload
@@ -661,6 +804,7 @@ jobs:
           fi
 
       - name: Run the MTU black-hole money test under sudo (uring driver)
+        if: ${{ !cancelled() && steps.tools.outcome == 'success' }}
         run: |
           sudo -E env YIP_USE_URING=1 bash bin/yipd/tests/run-netns-mtu-blackhole.sh \
             "$(pwd)/target/release/yipd" | tee /tmp/mtu-blackhole-uring.log
@@ -673,7 +817,25 @@ jobs:
             exit 1
           fi
 
+      - name: Run the send-error test under sudo (poll, pipeline, 2 shards, uring)
+        if: ${{ !cancelled() && steps.tools.outcome == 'success' }}
+        # run-netns-send-errors.sh: a node loses its route, then its address,
+        # with traffic running. It must keep running, and the tunnel must work
+        # again once the network is back.
+        run: |
+          sudo bash bin/yipd/tests/run-netns-send-errors.sh \
+            "$(pwd)/target/release/yipd" | tee /tmp/send-errors.log
+          if grep -q "^SKIP run-netns-send-errors" /tmp/send-errors.log; then
+            echo "::error::send-error test skipped — expected root + its tools in this job"
+            exit 1
+          fi
+          if ! grep -q "^\[PASS\] run-netns-send-errors" /tmp/send-errors.log; then
+            echo "::error::send-error test failed"
+            exit 1
+          fi
+
       - name: Run the hardening.41 cert-revocation money test under sudo (poll driver)
+        if: ${{ !cancelled() && steps.tools.outcome == 'success' }}
         # run-netns-cert-revocation.sh: proves the #41 fix -- a revoked
         # (cert-expired) mesh member loses its session within a bounded
         # window of expiry (not just at process restart) and cannot
@@ -706,6 +868,7 @@ jobs:
           fi
 
       - name: Run the rdv.37 registration-hijack money test under sudo (poll driver)
+        if: ${{ !cancelled() && steps.tools.outcome == 'success' }}
         # run-netns-registration-hijack.sh: proves the #37 fix -- a ROOTED
         # (mesh-mode, --roots/--network-id) standalone yip-rendezvous server
         # refuses a forged, unsigned `Register` claiming an established
@@ -795,18 +958,20 @@ jobs:
           # The runner's AppArmor profile stops `wg` reading keys outside /etc/wireguard.
           sudo apparmor_parser -R /etc/apparmor.d/wg || true
 
-      - name: Install DPI evaluation toolchains (tshark, Suricata, Zeek)
+      - name: Install DPI evaluation toolchains (tshark, Suricata, Zeek, Snort 3)
         run: |
           DEBIAN_FRONTEND=noninteractive sudo apt-get install -y tshark
           sudo apt-get install -y suricata
-          # Zeek runs from its official, digest-pinned image. The OBS apt repo
-          # it used to come from let its signing key expire (2026-12-02).
+          # Zeek and Snort 3 run from their official, digest-pinned images.
           sudo install -D -m 0755 bin/yipd/tests/zeek-in-docker.sh /opt/zeek/bin/zeek
           /opt/zeek/bin/zeek --version
           echo "/opt/zeek/bin" >> $GITHUB_PATH
+          sudo install -D -m 0755 bin/yipd/tests/snort3-in-docker.sh /opt/snort3/bin/snort
+          /opt/snort3/bin/snort -V
+          echo "/opt/snort3/bin" >> $GITHUB_PATH
 
       - name: Run multi-engine DPI parser unit tests
-        run: bash bin/yipd/tests/test-multi-dpi-oracle-parsers.sh
+        run: ORACLE_SUDO_TEST=1 bash bin/yipd/tests/test-multi-dpi-oracle-parsers.sh
 
       # Pinned nDPI checkout: this SHA is the exact commit vendored locally at
       # refrences/nDPI (git-ignored/local per CLAUDE.md, so CI can't just use
@@ -1070,10 +1235,10 @@ jobs:
 
       - name: Run multi-engine DPI verification harness under sudo
         run: |
-          sudo -E env PATH="$PATH:/opt/zeek/bin" bash bin/yipd/tests/run-multi-dpi-oracle.sh \
+          sudo -E env PATH="$PATH:/opt/zeek/bin:/opt/snort3/bin" bash bin/yipd/tests/run-multi-dpi-oracle.sh \
             "$(pwd)/target/release/yipd" \
             /tmp/nDPI/example/ndpiReader \
-            /tmp/multi-dpi-artifacts | tee /tmp/multi-dpi-oracle.log
+            "$RUNNER_TEMP/multi-dpi-artifacts" | tee /tmp/multi-dpi-oracle.log
           if grep -q "SKIP run-multi-dpi-oracle" /tmp/multi-dpi-oracle.log; then
             echo "::error::multi-engine DPI oracle skipped — expected root + toolchains in CI"
             exit 1
@@ -1082,11 +1247,15 @@ jobs:
             echo "::error::DPI verification regression detected across one or more engines"
             exit 1
           fi
+          # The results are handed over as the runner user, never written by root.
+          test -O "$RUNNER_TEMP/multi-dpi-artifacts" && test -O "$RUNNER_TEMP/multi-dpi-artifacts/verdict-summary.md" \
+            && test -r "$RUNNER_TEMP/multi-dpi-artifacts/pcaps/raw-obf.pcap" \
+            || { echo "::error::DPI oracle results missing or not the runner's"; ls -laR "$RUNNER_TEMP/multi-dpi-artifacts" || true; exit 1; }
 
       - name: Upload multi-engine DPI forensic logs & PCAPs
         if: always()
         uses: actions/upload-artifact@v4
         with:
           name: multi-engine-dpi-report
-          path: /tmp/multi-dpi-artifacts/
+          path: ${{ runner.temp }}/multi-dpi-artifacts/
           retention-days: 14

@@ -514,6 +514,39 @@ impl InitiatorHandshake {
         Ok(total_len)
     }
 
+    /// A new handshake whose Flight 1 reuses this one's ephemeral key with a
+    /// new `payload`, written into `out`; returns it with the length written.
+    ///
+    /// For a retry the responder asked for with a cookie (#566): the cookie
+    /// is bound to the ephemeral key, so it must stay, while the payload now
+    /// carries the cookie. The new handshake starts from a fresh transcript
+    /// with fresh ML-KEM randomness, so the payload is sealed under a new
+    /// `k_3`: the parts before it (`e`, the encrypted `s`) come out the same
+    /// as the first time, under the same key and with the same plaintext.
+    /// `self` is left as it was, so a reply to the first Flight 1 can still
+    /// complete it.
+    pub fn rebuild_message_1(
+        &self,
+        payload: &[u8],
+        prologue: &[u8],
+        out: &mut [u8],
+    ) -> Result<(Self, usize), CryptoError> {
+        if self.state != InitiatorState::ReadyToRead2 {
+            return Err(CryptoError::Handshake);
+        }
+        let eph = self.ephemeral_private.ok_or(CryptoError::Handshake)?;
+        let mut next = Self::new_with_algo(
+            self.algorithm,
+            &self.static_private,
+            &self.remote_static,
+            self.remote_pq_ek(),
+            &self.psk,
+            prologue,
+        )?;
+        let n = next.write_message_1_with_ephemeral(payload, out, eph, None)?;
+        Ok((next, n))
+    }
+
     /// Consume Flight 2 handshake message from Responder, writing the decrypted payload into `payload_out`.
     ///
     /// Returns the number of decrypted payload bytes.

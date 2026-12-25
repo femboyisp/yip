@@ -126,6 +126,10 @@ pub const COMMAND_NAMES: &[&str] = &[
     "bert_start",
     "bert_status",
     "bert_stop",
+    "rename",
+    "dns_status",
+    "dns_lookup",
+    "mdns_status",
 ];
 
 /// Inbound control commands received over the UNIX socket.
@@ -299,6 +303,18 @@ pub enum ControlCmd {
         #[serde(default)]
         id: Option<String>,
     },
+    /// Rename this node's local device name (admin tier, #383).
+    #[serde(rename = "rename")]
+    Rename { name: String },
+    /// Inspect runtime DNS stub resolver & split-DNS status (read tier, #383, #375).
+    #[serde(rename = "dns_status")]
+    DnsStatus,
+    /// Query the daemon's `NameTable` directly for a device name (read tier, #383).
+    #[serde(rename = "dns_lookup")]
+    DnsLookup { name: String },
+    /// Inspect runtime opt-in mDNS / DNS-SD mesh reflector status (read tier, #383).
+    #[serde(rename = "mdns_status")]
+    MdnsStatus,
 }
 
 /// `bert_start`'s rate when none is given, kbit/s.
@@ -352,7 +368,10 @@ impl ControlCmd {
             | Self::GetMetrics { .. }
             | Self::GetXdpStatus
             | Self::GetConfig
-            | Self::BertStatus { .. } => ControlTier::Read,
+            | Self::BertStatus { .. }
+            | Self::DnsStatus
+            | Self::DnsLookup { .. }
+            | Self::MdnsStatus => ControlTier::Read,
             Self::SetFecConfig { .. }
             | Self::SetDaitaConfig { .. }
             | Self::SetSplitTunnelConfig { .. }
@@ -368,7 +387,8 @@ impl ControlCmd {
             | Self::CreateTicket { .. }
             | Self::Reload { .. }
             | Self::BertStart { .. }
-            | Self::BertStop { .. } => ControlTier::Admin,
+            | Self::BertStop { .. }
+            | Self::Rename { .. } => ControlTier::Admin,
         }
     }
 
@@ -430,8 +450,25 @@ pub struct XdpPathCounters {
     pub tx_ring_full: u64,
     /// Of `tx_kernel_fallbacks`: the frame could not be built.
     pub tx_build_errors: u64,
-    /// Failed send calls (TX kick or kernel socket).
+    /// Of `tx_kernel_fallbacks`: the TX ring was stalled, after a hard kick
+    /// error (link down) or after the kernel held a frame 2 s without
+    /// completing it (and a kick to nudge it did not help).
+    pub tx_stalled: u64,
+    /// Failed send calls (TX kick or kernel socket), plus staged frames the
+    /// TX ring had no room for (dropped; never expected), plus the datagrams
+    /// the kernel held when the TX ring was stalled for making no progress
+    /// (once per stall).
     pub tx_errors: u64,
+    /// Frames received over more than one descriptor (multi-buffer, #542).
+    pub rx_multi_buffer: u64,
+    /// Frames sent over more than one descriptor (multi-buffer, #542).
+    pub tx_multi_buffer: u64,
+    /// Redirected datagrams from a martian source (loopback, multicast,
+    /// broadcast, unspecified, reserved) or this host's own address
+    /// (dropped).
+    pub rx_martian: u64,
+    /// Redirected datagrams with a wrong UDP checksum (dropped).
+    pub rx_bad_checksum: u64,
 }
 
 /// The adaptive FEC controller's state, summed over established peers (#522).
@@ -448,6 +485,23 @@ pub struct FecAdaptiveStatus {
     pub bulk_raw_loss_pct: f32,
     /// Whether any peer's Bulk class is sending copies of every packet up front.
     pub bulk_proactive: bool,
+}
+
+/// A route left out of the kernel (see [`ControlResponse::Status`]).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RouteNotInstalled {
+    /// The prefix, e.g. `0.0.0.0/0`.
+    pub route: String,
+    pub reason: String,
+}
+
+/// `items` for a message: the first `shown`, and how many more.
+pub fn short_list(items: &[String], shown: usize) -> String {
+    let head = items[..items.len().min(shown)].join(", ");
+    match items.len().saturating_sub(shown) {
+        0 => head,
+        more => format!("{head} and {more} more"),
+    }
 }
 
 /// Outbound control command responses returned to clients.
@@ -500,6 +554,23 @@ pub enum ControlResponse {
         /// `control_require_signed_map`. Absent otherwise.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         netmap_key: Option<String>,
+        /// Routes this node wants that are not in the kernel, and why: a full
+        /// tunnel (#573), or a prefix the host already has a route for.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        routes_not_installed: Vec<RouteNotInstalled>,
+        /// What to know about routes on the tunnel device that yipd did not
+        /// install, e.g. a default route an older version left (#573).
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        route_warnings: Vec<String>,
+        /// Resolved local device name (#383).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        device_name: Option<String>,
+        /// Configured mesh network name (#383).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        network_name: Option<String>,
+        /// Configured DNS suffix (#383).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        dns_suffix: Option<String>,
     },
     ListPeers {
         ok: bool,
@@ -582,9 +653,15 @@ pub enum ControlResponse {
     TracePath {
         ok: bool,
         target: String,
+        /// Whether the peer answered a probe over its session.
         reachable: bool,
         hops: Vec<HopTrace>,
-        total_rtt_ms: f64,
+        /// `None` when the peer did not answer.
+        #[serde(default)]
+        total_rtt_ms: Option<f64>,
+        /// Why the peer is unreachable, when it is.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        hint: Option<String>,
     },
     PingPeer {
         ok: bool,
@@ -592,12 +669,23 @@ pub enum ControlResponse {
         endpoint: Option<String>,
         sent: u32,
         received: u32,
-        packet_loss_pct: f64,
+        /// Lost probes in percent of those sent; `None` when none was sent.
+        packet_loss_pct: Option<f64>,
         min_rtt_ms: Option<f64>,
         avg_rtt_ms: Option<f64>,
         max_rtt_ms: Option<f64>,
         stddev_rtt_ms: Option<f64>,
+        /// The round trips of the probes answered, in ms, in order.
         samples: Vec<f64>,
+        /// One entry per probe sent, in order: its round trip in ms, or
+        /// `null` when no reply came within `timeout_ms`. Absent from
+        /// daemons older than 0.3.0.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        replies: Vec<Option<f64>>,
+        /// Why the numbers look as they do, when that needs saying (no
+        /// reply at all, the session closed).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        hint: Option<String>,
     },
     CryptoStatus {
         ok: bool,
@@ -628,6 +716,10 @@ pub enum ControlResponse {
         /// AF_XDP data path counters (#531); absent from older daemons.
         #[serde(default)]
         path: XdpPathCounters,
+        /// Why zero-copy is not in use when it was tried (refused, busy,
+        /// or only some queues bound zero-copy); absent from older daemons.
+        #[serde(default)]
+        zero_copy_refused: Option<String>,
     },
     Metrics {
         ok: bool,
@@ -649,6 +741,46 @@ pub enum ControlResponse {
         ok: bool,
         message: String,
         reloaded: bool,
+    },
+    /// Runtime DNS stub resolver and split-DNS status (#383, #375).
+    DnsStatus {
+        ok: bool,
+        enabled: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        listen_addr: Option<String>,
+        os_backend: String,
+        mesh_domain: String,
+        #[serde(default)]
+        fallback_upstreams: Vec<String>,
+        #[serde(default)]
+        split_rules: Vec<SplitDnsRuleInfo>,
+    },
+    /// Direct `NameTable` lookup response (#383).
+    DnsLookup {
+        ok: bool,
+        query: String,
+        found: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        canonical_name: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        fqdn: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        ipv6: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        ipv4: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        source: Option<String>,
+    },
+    /// Runtime mDNS / DNS-SD mesh reflector status (#383).
+    MdnsStatus {
+        ok: bool,
+        enabled: bool,
+        #[serde(default)]
+        services: Vec<String>,
+        #[serde(default)]
+        interfaces: Vec<String>,
+        #[serde(default)]
+        reflected_services: Vec<MdnsServiceInfo>,
     },
     Ack {
         ok: bool,
@@ -694,6 +826,24 @@ impl ControlResponse {
             supported: Some(ours),
         }
     }
+}
+
+/// One split-DNS forwarding rule reported in [`ControlResponse::DnsStatus`] (#383, #375).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SplitDnsRuleInfo {
+    pub domain: String,
+    pub upstreams: Vec<String>,
+    pub origin: String,
+}
+
+/// One reflected remote mDNS / DNS-SD service reported in [`ControlResponse::MdnsStatus`] (#383).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MdnsServiceInfo {
+    pub service_type: String,
+    pub instance: String,
+    pub host: String,
+    pub port: u16,
+    pub peer_node_id: String,
 }
 
 /// Static daemon configuration inspectable via control socket.
@@ -961,10 +1111,22 @@ pub struct RouteEntry {
     pub prefix: String,
     pub next_hop: String,
     pub peer_name: String,
+    /// A session over the peer's own endpoint.
     pub direct: bool,
+    /// A session through a relay. Neither this nor `direct`: no session,
+    /// so no path (#558).
+    #[serde(default)]
+    pub relayed: bool,
     pub mtu: u16,
-    pub margin: u16,
-    pub metric: u32,
+    /// Bytes the tunnel adds to each packet on this path (outer IP, UDP and
+    /// yip framing); `None` when it is not fixed (relayed, obfuscated or
+    /// QUIC paths) or there is no path yet.
+    #[serde(default)]
+    pub margin: Option<u16>,
+    /// Route preference from the peer's measured RTT; `None` until an RTT
+    /// has been measured.
+    #[serde(default)]
+    pub metric: Option<u32>,
 }
 
 /// A node in the projected mesh topology graph.
@@ -975,7 +1137,10 @@ pub struct TopologyNode {
     pub ip: String,
     pub is_self: bool,
     pub is_relay: bool,
-    pub rtt_ms: f64,
+    /// The measured RTT; `None` for this node and for a peer not yet
+    /// measured.
+    #[serde(default)]
+    pub rtt_ms: Option<f64>,
     pub kem_algo: String,
     pub rx_bytes: u64,
     pub tx_bytes: u64,
@@ -996,9 +1161,17 @@ pub struct TopologyLink {
     pub source: String,
     pub target: String,
     pub direct: bool,
-    pub rtt_ms: f64,
-    pub metric: u32,
-    pub latency_category: LatencyCategory,
+    /// Through a relay; neither this nor `direct`: no path yet (#558).
+    #[serde(default)]
+    pub relayed: bool,
+    /// The measured RTT, `None` until measured; `metric` and
+    /// `latency_category` are `None` with it.
+    #[serde(default)]
+    pub rtt_ms: Option<f64>,
+    #[serde(default)]
+    pub metric: Option<u32>,
+    #[serde(default)]
+    pub latency_category: Option<LatencyCategory>,
 }
 
 /// Complete network mesh topology projection.
@@ -1008,8 +1181,12 @@ pub struct MeshTopologyGraph {
     pub links: Vec<TopologyLink>,
     pub total_peers: usize,
     pub direct_peers: usize,
+    /// Peers reached through a relay; a peer with no path yet is neither
+    /// direct nor relayed.
     pub relay_peers: usize,
-    pub avg_rtt_ms: f64,
+    /// Mean RTT of the peers measured; `None` when none has been.
+    #[serde(default)]
+    pub avg_rtt_ms: Option<f64>,
 }
 
 /// Supported split-tunnel policy routing modes.
@@ -1066,7 +1243,9 @@ pub struct HopTrace {
     pub hop_index: u32,
     pub node_id: String,
     pub endpoint: Option<String>,
-    pub rtt_ms: f64,
+    /// The round trip measured to this hop; `None` when it did not answer.
+    #[serde(default)]
+    pub rtt_ms: Option<f64>,
     pub is_direct: bool,
     pub transport: String,
 }
@@ -1443,6 +1622,12 @@ mod tests {
         assert!(!ControlCmd::GetMetrics { peer: None }.is_privileged());
         assert!(!ControlCmd::GetXdpStatus.is_privileged());
         assert!(!ControlCmd::GetConfig.is_privileged());
+        assert!(!ControlCmd::DnsStatus.is_privileged());
+        assert!(!ControlCmd::DnsLookup {
+            name: "laptop".into()
+        }
+        .is_privileged());
+        assert!(!ControlCmd::MdnsStatus.is_privileged());
 
         assert!(ControlCmd::AddPeer {
             public_key: "abc".into(),
@@ -1499,7 +1684,7 @@ mod tests {
             }
         }
         assert!(serde_json::from_str::<ControlCmd>(r#"{"cmd":"no_such"}"#).is_err());
-        assert_eq!(COMMAND_NAMES.len(), 31);
+        assert_eq!(COMMAND_NAMES.len(), 35);
         for cmd in [
             ControlCmd::Status,
             ControlCmd::ListPeers,
@@ -1512,6 +1697,8 @@ mod tests {
             ControlCmd::GetSplitTunnelStatus,
             ControlCmd::GetXdpStatus,
             ControlCmd::GetConfig,
+            ControlCmd::DnsStatus,
+            ControlCmd::MdnsStatus,
             ControlCmd::Unsubscribe,
         ] {
             let v = serde_json::to_value(&cmd).unwrap();
@@ -1532,6 +1719,9 @@ mod tests {
             r#"{"cmd":"status"}"#,
             r#"{"cmd":"get_config"}"#,
             r#"{"cmd":"bert_status"}"#,
+            r#"{"cmd":"dns_status"}"#,
+            r#"{"cmd":"dns_lookup","name":"laptop"}"#,
+            r#"{"cmd":"mdns_status"}"#,
         ] {
             assert_eq!(tier(json), ControlTier::Read, "{json}");
         }
@@ -1556,6 +1746,7 @@ mod tests {
             r#"{"cmd":"reload"}"#,
             r#"{"cmd":"bert_start","peer":"x"}"#,
             r#"{"cmd":"bert_stop"}"#,
+            r#"{"cmd":"rename","name":"laptop"}"#,
         ] {
             assert_eq!(tier(json), ControlTier::Admin, "{json}");
         }
@@ -1565,5 +1756,102 @@ mod tests {
             .map(ControlTier::name)
             .into();
         assert_eq!(names, ["read", "operate", "admin"]);
+    }
+
+    #[test]
+    fn dns_control_cmd_and_response_round_trip() {
+        let cmd_status = ControlCmd::DnsStatus;
+        let json = serde_json::to_string(&cmd_status).unwrap();
+        assert_eq!(json, r#"{"cmd":"dns_status"}"#);
+        assert_eq!(
+            serde_json::from_str::<ControlCmd>(&json).unwrap(),
+            cmd_status
+        );
+
+        let cmd_lookup = ControlCmd::DnsLookup {
+            name: "alpha.yip.internal".into(),
+        };
+        let json = serde_json::to_string(&cmd_lookup).unwrap();
+        assert_eq!(
+            serde_json::from_str::<ControlCmd>(&json).unwrap(),
+            cmd_lookup
+        );
+
+        let resp_status = ControlResponse::DnsStatus {
+            ok: true,
+            enabled: true,
+            listen_addr: Some("[fd12::1]:53".into()),
+            os_backend: "systemd-resolved".into(),
+            mesh_domain: "yip.internal".into(),
+            fallback_upstreams: vec!["1.1.1.1:53".into()],
+            split_rules: vec![SplitDnsRuleInfo {
+                domain: "corp.example".into(),
+                upstreams: vec!["10.0.0.53:53".into()],
+                origin: "ctrl".into(),
+            }],
+        };
+        let json = serde_json::to_string(&resp_status).unwrap();
+        assert_eq!(
+            serde_json::from_str::<ControlResponse>(&json).unwrap(),
+            resp_status
+        );
+
+        let resp_lookup = ControlResponse::DnsLookup {
+            ok: true,
+            query: "alpha".into(),
+            found: true,
+            canonical_name: Some("alpha".into()),
+            fqdn: Some("alpha.yip.internal".into()),
+            ipv6: Some("fd12::1".into()),
+            ipv4: Some("10.99.0.1".into()),
+            source: Some("ca_pinned".into()),
+        };
+        let json = serde_json::to_string(&resp_lookup).unwrap();
+        assert_eq!(
+            serde_json::from_str::<ControlResponse>(&json).unwrap(),
+            resp_lookup
+        );
+    }
+
+    #[test]
+    fn mdns_control_cmd_and_response_round_trip() {
+        let cmd = ControlCmd::MdnsStatus;
+        assert_eq!(cmd.tier(), ControlTier::Read);
+        assert!(!cmd.is_privileged());
+        let json = serde_json::to_string(&cmd).unwrap();
+        assert_eq!(json, r#"{"cmd":"mdns_status"}"#);
+        assert_eq!(serde_json::from_str::<ControlCmd>(&json).unwrap(), cmd);
+
+        let resp_disabled = ControlResponse::MdnsStatus {
+            ok: true,
+            enabled: false,
+            services: Vec::new(),
+            interfaces: Vec::new(),
+            reflected_services: Vec::new(),
+        };
+        let json_disabled = serde_json::to_string(&resp_disabled).unwrap();
+        assert_eq!(
+            serde_json::from_str::<ControlResponse>(&json_disabled).unwrap(),
+            resp_disabled
+        );
+
+        let resp_enabled = ControlResponse::MdnsStatus {
+            ok: true,
+            enabled: true,
+            services: vec!["_ssh._tcp".into()],
+            interfaces: vec!["eth0".into()],
+            reflected_services: vec![MdnsServiceInfo {
+                service_type: "_ssh._tcp".into(),
+                instance: "host-b._ssh._tcp.local".into(),
+                host: "desktop-2.local".into(),
+                port: 22,
+                peer_node_id: "bb".repeat(16),
+            }],
+        };
+        let json_enabled = serde_json::to_string(&resp_enabled).unwrap();
+        assert_eq!(
+            serde_json::from_str::<ControlResponse>(&json_enabled).unwrap(),
+            resp_enabled
+        );
     }
 }

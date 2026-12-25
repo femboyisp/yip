@@ -9,6 +9,7 @@ use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4, UdpSocket};
 use std::os::fd::{AsRawFd, RawFd};
 
 use crate::gso::UdpSegmentCmsg;
+use crate::send_error::RecvErrors;
 use crate::MAX_WIRE_DATAGRAM;
 
 /// Maximum number of datagrams transferred in a single default batched syscall.
@@ -54,6 +55,7 @@ pub struct BatchUdpSocket {
     fd: RawFd,
     gso_enabled: bool,
     gso_segment_size: Option<u16>,
+    recv_errors: RecvErrors,
 }
 
 impl BatchUdpSocket {
@@ -69,6 +71,7 @@ impl BatchUdpSocket {
             fd,
             gso_enabled,
             gso_segment_size: None,
+            recv_errors: RecvErrors::new(),
         }
     }
 
@@ -82,6 +85,7 @@ impl BatchUdpSocket {
             fd,
             gso_enabled: false,
             gso_segment_size: None,
+            recv_errors: RecvErrors::new(),
         }
     }
 
@@ -196,8 +200,8 @@ impl BatchUdpSocket {
     ///
     /// # Errors
     ///
-    /// Returns an [`io::Error`] if the underlying `recvmmsg` syscall fails with any error
-    /// other than `EAGAIN` or `EWOULDBLOCK`.
+    /// Returns an [`io::Error`] if the underlying `recvmmsg` syscall fails with an error
+    /// that does not leave the socket usable ([`RecvErrors::soft`]).
     pub fn recvmmsg_batch<const N: usize>(
         &mut self,
         buffers: &mut [[u8; MAX_WIRE_DATAGRAM]; N],
@@ -253,12 +257,14 @@ impl BatchUdpSocket {
                 if raw == libc::EINTR {
                     continue;
                 }
-                if raw == libc::EWOULDBLOCK || raw == libc::EAGAIN {
+                // Nothing queued, or an error that leaves the socket usable.
+                if self.recv_errors.soft(&err) {
                     return Ok(0);
                 }
                 return Err(err);
             }
 
+            self.recv_errors.received();
             let received = usize::try_from(ret).expect("recvmmsg return fits usize");
             assert!(received <= N, "recvmmsg returned count exceeding N");
 

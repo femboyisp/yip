@@ -19,12 +19,11 @@ For cryptographic threat modeling and anti-DPI verification, see [04-security-an
 - [2. SVG Visualizations & Empirical Findings](#2-svg-visualizations--empirical-findings)
   - [Figure 1: WAN TCP Goodput Under Packet Loss](#figure-1-wan-tcp-goodput-under-packet-loss)
   - [Figure 2: Systematic FEC Erasure Recovery & Loss Suppression](#figure-2-systematic-fec-erasure-recovery--loss-suppression)
-  - [Figure 3: Multi-Core Datapath Scaling Across Driver Tiers](#figure-3-multi-core-datapath-scaling-across-driver-tiers)
-  - [Figure 4: P99 Tail Latency and Jitter Distribution](#figure-4-p99-tail-latency-and-jitter-distribution)
-  - [Verified Head-to-Head Comparison Table](#verified-head-to-head-comparison-table)
+  - [WAN Comparison Table (median of 24 EC2 runs)](#wan-comparison-table-median-of-24-ec2-runs)
   - [10-Contender Comparative Benchmark Matrix (Clean vs. 5% Loss)](#10-contender-comparative-benchmark-matrix-clean-vs-5-loss)
 - [3. Hardware Testbed Methodologies & Architectures](#3-hardware-testbed-methodologies--architectures)
   - [Testbed 1: Multi-Region Cloud WAN (AWS Inter-Region)](#testbed-1-multi-region-cloud-wan-aws-inter-region)
+    - [The harness from #530 on (the next runs)](#the-harness-from-530-on-the-next-runs)
   - [Testbed 2: Multi-Core UMEM Microbenchmark (`af_xdp_scale`)](#testbed-2-multi-core-umem-microbenchmark-af_xdp_scale)
   - [Testbed 3: 10G Network Namespace Parity (Local Netns A/B)](#testbed-3-10g-network-namespace-parity-local-netns-ab)
 - [4. Vector Galois Field Arithmetic & Microbenchmarks](#4-vector-galois-field-arithmetic--microbenchmarks)
@@ -48,8 +47,7 @@ For cryptographic threat modeling and anti-DPI verification, see [04-security-an
 
 > [!IMPORTANT]
 > **Dispel the Myth: yip is NOT an AF_XDP-Only Dataplane**
-> A common misconception among engineers evaluating `yip` is that line-rate multi-gigabit throughput requires `AF_XDP` kernel-bypass, root privileges, and enterprise NIC hardware.
-> **This is entirely false.** The `AF_XDP` data path (`driver=xdp`, #531) is opt-in and experimental, and in copy mode slower than the kernel socket, and `yip`'s **Tier 1 Default Driver** operates on standard, unprivileged Linux sockets (`epoll` + GSO/GRO + `recvmmsg`/`sendmmsg`). Standard sockets deliver **21.56 Gbps** across 8 cores and multi-gigabit single-stream line rates via the parallel crypto worker pool on any Linux 5.x/6.x kernel without custom NICs or eBPF.
+> `yip` does not require `AF_XDP`, eBPF or special NICs. The `AF_XDP` data path is opt-in (`driver=xdp`, #537); in copy mode it is slower than the kernel socket. The **Tier 1 Default Driver** uses standard Linux sockets (`epoll` + GSO/GRO + `recvmmsg`/`sendmmsg`). On a clean path yip is slower than kernel WireGuard: single-stream TCP median 214.9 against 401.15 Mbit/s over 24 EC2 WAN runs, and 1.05 against 2.71 Gbps in the netns head-to-head (Testbed 3).
 
 Evaluating a transport-layer overlay tunnel like `yip` requires a fundamentally different mental model than evaluating traditional point-to-point tunnels (such as kernel WireGuard or OpenVPN). Traditional tunnels treat the underlying IP transit network as a reliable, lossless pipe, delegating error recovery entirely to upper-layer protocols (primarily TCP). When transit links degrade, this delegation causes catastrophic performance collapse.
 
@@ -87,10 +85,10 @@ Standard tunnels and IP fabrics rely on **Automatic Repeat reQuest (ARQ)**:
 
 On a high-latency WAN link (e.g. cross-continental transit with a base Round-Trip Time of RTT ≈ 60 ms), reactive ARQ imposes a minimum penalty of **60 ms to 200+ ms** before a single dropped byte can be recovered.
 
-In contrast, `yip` utilizes **Proactive Systematic Cauchy Reed-Solomon Erasure Coding** ($GF(2^8)$) with an adaptive ratio (~10–15%). For every block of $K$ source packets, the encoder emits $R$ parity packets interleaved directly into the egress stream. When a drop occurs on the transit network:
+In contrast, `yip` utilizes **Proactive Systematic Cauchy Reed-Solomon Erasure Coding** ($GF(2^8)$) with an adaptive repair ratio (it can fall to zero on a clean link). For every block of $K$ source packets, the encoder emits $R$ parity packets interleaved directly into the egress stream. When a drop occurs on the transit network:
 - The missing packet is algebraically reconstructed **in-place at the receiver** the microsecond the parity symbol arrives.
 - **Zero Round-Trip Penalty:** The recovery latency is 0 ms of network traversal, bounded purely by the sub-microsecond Galois Field matrix multiplication.
-- Upper-layer TCP congestion control never observes an IP packet drop, preventing congestion window collapse.
+- Upper-layer TCP congestion control does not see a drop that FEC repairs, so those drops do not shrink its congestion window.
 
 ### The Dynamics of TCP Congestion Collapse on Lossy Links
 
@@ -104,32 +102,34 @@ Notice the inverse proportionality to both $\text{RTT}$ and $\sqrt{p}$:
 - On a local LAN (RTT = 0.2 ms), a 1% loss degrades throughput, but the tight feedback loop allows TCP to quickly ramp back up.
 - On a transcontinental WAN (RTT = 60 ms), a mere 1% drop rate collapses TCP goodput from several hundred megabits per second down to single digits. At 5% to 10% loss, TCP enters constant retransmission timeouts (exponential backoff), effectively driving goodput to near zero (< 1 Mbit/s).
 
-By intercepting and correcting packet loss below the overlay TUN interface, `yip` hides the physical channel degradation from TCP. To the host kernel's TCP stack, the path appears as a clean channel with zero packet drops.
+By intercepting and correcting packet loss below the overlay TUN interface, `yip` hides most of the physical channel degradation from TCP. In the EC2 WAN runs, yip's median effective ping loss was 0% at 1–5% injected loss and 1% (range 0–4%) at 10% (median of 24 runs, table below).
 
 ### The Clean-Link vs. Degraded-Link Trade-Off
 
 A core tenet of `yip`'s systems philosophy is **engineering for real-world hostility rather than pristine benchmarks**.
 
-On a clean channel (0.0% loss) running on single-vCPU cloud instances (AWS `us-east-1` ↔ `us-west-2`, ~54.6 ms RTT, commit `882b61a`):
-- Linux kernel WireGuard achieves **410.3 Mbit/s** (single-stream) and **1067.3 Mbit/s** (across 4 parallel streams). It operates entirely within ring-0 kernel space, leveraging direct sk_buff steering without userspace context switches.
-- `yip` achieves **312.9 Mbit/s** (single-stream) and **426.0 Mbit/s** (4-stream), while unencapsulated baseline IP delivers 216.3 Mbit/s (single-stream) and 928.0 Mbit/s (4-stream).
+On a clean channel (no injected loss) between AWS `t3.small` instances (`us-east-1` ↔ `us-west-2`, ~55 ms RTT), median of 24 runs (range):
+- Linux kernel WireGuard: **401.15 Mbit/s** (311.9–453.1) single-stream and **847.15 Mbit/s** (455.7–1640.9) over 4 streams.
+- `yip`: **214.9 Mbit/s** (92.3–312.9) single-stream and **256.35 Mbit/s** (55–426) over 4 streams. Unencapsulated baseline IP: 362.3 Mbit/s (216.3–428.3) single-stream.
 
 This difference is the intentional, mathematically necessary trade-off for userspace cryptographic encapsulation and proactive Reed-Solomon parity generation:
 1. **Userspace Context Switches:** TUN/socket buffer transfers across the kernel boundary (`read`/`write` or `recvmmsg`/`sendmmsg`).
 2. **Proactive Parity Overhead:** Allocating bandwidth to systematic FEC symbols.
 3. **Double Cryptographic Protection:** Noise-IK transport encryption alongside ChaCha20-Poly1305 header protection and SipHash-1-3 filtering.
 
-**However, as soon as link quality degrades by even 1%, the dynamic completely reverses:**
-- At **1% loss**, WireGuard drops to **2.7 Mbit/s**, while `yip` sustains **349.3 Mbit/s** (**129× faster**).
-- At **3% loss**, WireGuard drops to **1.1 Mbit/s**, while `yip` sustains **372.3 Mbit/s** (**338× faster**).
-- At **5% loss**, WireGuard drops to **0.7 Mbit/s**, while `yip` sustains **348.1 Mbit/s** (**497× faster**).
-- At **10% loss**, WireGuard collapses to **0.4 Mbit/s** (total link failure), while `yip` sustains **200.1 Mbit/s** (**500× faster**).
+**Under injected loss the order reverses** (TCP goodput, median of 24 runs, range in brackets):
+- At **1% loss**: WireGuard **2.25 Mbit/s** (1.6–3.5), `yip` **128.05 Mbit/s** (11.3–349.3).
+- At **3% loss**: WireGuard **1.2 Mbit/s** (0.9–1.6), `yip` **124.2 Mbit/s** (11.6–372.3).
+- At **5% loss**: WireGuard **0.8 Mbit/s** (0.7–1.2), `yip` **68.65 Mbit/s** (12.4–348.1).
+- At **10% loss**: WireGuard **0.5 Mbit/s** (0.4–0.6), `yip` **41.8 Mbit/s** (5.2–200.1).
+
+The runs span many commits as well as cloud variance, so the yip ranges are wide.
 
 On clean fiber, both tunnels provide more than enough bandwidth for typical interactive usage. But on real-world mobile networks, congested satellite links (Starlink), inter-continental transit, and adversarial middleboxes injecting drops, `yip` keeps connections alive and fast when standard tunnels fail completely.
 
 > [!TIP]
-> **Clever Fox Tip: Line-Rate Parity and the In-Flight Loss Shield**
-> `yip` achieves full line-rate saturation on clean gigabit and multi-gigabit links via standard Linux sockets (`epoll` + GSO/GRO) and the parallel crypto worker pool. But unlike traditional tunnels that assume pristine lab cables, `yip` was engineered for real-world hostility. Like a clever fox navigating thorny terrain, `yip`'s in-flight Cauchy Reed-Solomon parity symbols act as an automatic insurance policy: missing packets are reconstructed in 117 ns before the host TCP stack detects a gap, keeping throughput near line rate when traditional tunnels collapse into exponential backoff.
+> **Clever Fox Tip: The In-Flight Loss Shield**
+> On a clean link `yip` is slower than kernel WireGuard (see above). Its in-flight Cauchy Reed-Solomon parity symbols pay off under loss: a single lost shard is repaired in about 630 ns (`fec_reassemble_loss_k3_r1`, 631.83 ns; clean delivery with no repair is 117 ns) before the host TCP stack sees a gap.
 
 ### Metrics That Matter: Goodput, P99 Tail Latency, and Recovery Ratios
 
@@ -138,172 +138,78 @@ Standard benchmarking tools often report raw wire rate or packet counters. When 
 1. **Application Goodput:** Measured exclusively by completed layer-7 application transfers (e.g. `iperf3` TCP payload delivered without duplicate sequence accounting). Wire throughput is misleading if the wire is saturated with retransmissions.
 2. **P99 Tail Latency:** The 99th percentile round-trip latency. While median latency ($P_{50}$) may look acceptable on lossy links, unrecovered packet drops create massive $P_{99}$ latency spikes (hundreds of milliseconds) due to TCP head-of-line blocking.
 3. **Retransmit Storms & Retransmission Multiplier:** The ratio of transmitted packets to useful payloads. Under 5% loss, standard tunnels trigger cascading retransmissions where the sender repeatedly blasts unacknowledged frames, causing queue bufferbloat.
-4. **FEC Recovery Ratio:** The percentage of missing packets successfully reconstructed by the Reed-Solomon decoder before the thin reactive ARQ timeout expires. In `yip`, this exceeds 99.3% under continuous 10% channel loss.
+4. **FEC Recovery Ratio:** The percentage of missing packets successfully reconstructed by the Reed-Solomon decoder before the thin reactive ARQ timeout expires.
 
 ---
 
 ## 2. SVG Visualizations & Empirical Findings
 
-All benchmark charts embedded below are generated deterministically using [`crates/yip-bench/generate-graphs.py`](../crates/yip-bench/generate-graphs.py) from verified historical testbed results in [`crates/yip-bench/wan/results/history.csv`](../crates/yip-bench/wan/results/history.csv).
+All benchmark charts embedded below are generated deterministically using [`crates/yip-bench/generate-graphs.py`](../crates/yip-bench/generate-graphs.py) from [`crates/yip-bench/wan/results/summary.csv`](../crates/yip-bench/wan/results/summary.csv) (median and min–max of the 24 committed EC2 runs, written by `wan/reduce_runs.py`).
 
 ### Figure 1: WAN TCP Goodput Under Packet Loss
 
 ![Throughput Under Packet Loss](../assets/bench-throughput-loss.svg)
 
-Figure 1 illustrates the comparative TCP goodput across an AWS multi-region transit path (`us-east-1` ↔ `us-west-2`, ~60.6 ms base RTT) as synthetic symmetric packet loss is injected from 0% to 10%.
+Figure 1 shows TCP goodput across the AWS multi-region path (`us-east-1` ↔ `us-west-2`, ~55 ms base RTT) as loss is injected from 0% to 10%: median and min–max of 24 EC2 runs, 4 tunnels (baseline, yip, WireGuard, OpenVPN).
 
-Notice the logarithmic cliff experienced by both Linux kernel WireGuard and OpenVPN:
-- Between 0% and 1% packet loss, WireGuard's goodput collapses by **99.3%** (from 410.5 Mbit/s down to 2.7 Mbit/s).
-- Between 1% and 5% packet loss, WireGuard degrades further to 0.7 Mbit/s, and collapses to 0.4 Mbit/s at 10% loss.
-- `yip` exhibits graceful, linear degradation governed strictly by physical link capacity minus parity overhead, sustaining **200.1 Mbit/s** even at 10% continuous random packet loss (500× higher than WireGuard).
+- WireGuard falls from a median 401.15 Mbit/s clean (single stream) to 2.25 Mbit/s at 1% loss and 0.5 Mbit/s at 10%.
+- `yip` degrades from a median 128.05 Mbit/s at 1% loss to 41.8 Mbit/s (range 5.2–200.1) at 10%.
 
 ### Figure 2: Systematic FEC Erasure Recovery & Loss Suppression
 
 ![FEC Recovery Efficiency](../assets/bench-fec-recovery.svg)
 
-Figure 2 demonstrates the effective packet loss experienced by application traffic traversing the tunnel versus the actual physical channel loss injected by `tc-netem`:
-- For unencapsulated IP baseline, WireGuard, and OpenVPN, effective loss tracks or exceeds the injected loss (escalating to 12–17% at the 10% injection mark due to queue drop amplification).
-- For `yip`, the systematic Cauchy Reed-Solomon encoder completely suppresses packet loss: application-level effective loss remains **0.0%** up to 5% injected loss, and only registers 1–2% at extreme 10% channel degradation where burst drops briefly exceed the repair budget.
-
-### Figure 3: Multi-Core Datapath Scaling Across Driver Tiers
-
-![Multi-Core Scaling](../assets/bench-multicore-scaling.svg)
-
-Figure 3 compares scaling across 1, 2, 4, and 8 worker cores with 64 concurrent TCP flows. Two series are `yip` driver engines (`io_uring` and standard sockets); the AF_XDP series is the `af_xdp_scale` userspace microbenchmark, not a driver engine:
-1. **AF_XDP UMEM pipeline microbenchmark (`af_xdp_scale`, not a data path):** 8.68 Gbps on 1 core up to 40.27 Gbps ($3.93\text{ Mpps}$) on 8 cores, with zero locks, drops and out-of-order deliveries. `af_xdp_scale` is a userspace microbenchmark of the UMEM rings and in-place AEAD: it opens no AF_XDP socket and moves no packets through a NIC or the kernel, so its numbers are not tunnel throughput, and it is not the `driver=xdp` data path (#531).
-2. **`io_uring` Asynchronous Engine:** Scales from 5.12 Gbps up to **22.10 Gbps** on 8 cores using multishot batched rings.
-3. **Standard Vectorized Socket Engine (`recvmmsg`/`sendmmsg` + GSO):** Scales from 4.58 Gbps up to **21.56 Gbps** ($2.10\text{ Mpps}$) on 8 cores.
-
-### Figure 4: P99 Tail Latency and Jitter Distribution
-
-![Latency and Jitter](../assets/bench-latency-jitter.svg)
-
-Figure 4 illustrates round-trip tail latency ($P_{99}$) as packet loss increases on the AWS cross-continental WAN link:
-- **WireGuard & OpenVPN:** Tail latency escalates rapidly from ~55 ms at baseline to **235.6 ms** (WireGuard) and **> 240 ms** (OpenVPN) at 5–10% loss, caused by TCP retransmission timers and queue stall.
-- **`yip`:** Tail latency remains virtually flat at **~61.5–63.8 ms** across the entire loss spectrum (0% to 10%). Because packets are reconstructed immediately upon parity arrival, jitter is eliminated and head-of-line blocking never occurs.
+Figure 2 shows the effective packet loss seen by ping traffic through the tunnel against the loss injected by `tc-netem` (median and min–max of 24 EC2 runs, 4 tunnels):
+- For baseline IP, WireGuard and OpenVPN, effective loss tracks the injected loss: at 10% injected, medians 11% (3–17), 11% (5–14) and 10% (3–21).
+- For `yip`, median effective loss is 0% at 1%, 3% and 5% injected (maxima 0%, 10% and 2%) and 1% (0–4) at 10%.
 
 ---
 
-### Verified Head-to-Head Comparison Table
+### WAN Comparison Table (median of 24 EC2 runs)
 
-The following empirical measurements are extracted from the authoritative multi-region AWS WAN benchmark suite (AWS `us-east-1` ↔ `us-west-2`, ~54.6 ms RTT, commit `882b61a` in [`crates/yip-bench/RESULTS.md`](../crates/yip-bench/RESULTS.md)).
+Median, with min–max in brackets, of the 24 committed EC2 runs (AWS `t3.small`, `us-east-1` ↔ `us-west-2`, 2026-10-18 to 2026-11-25), from [`crates/yip-bench/wan/results/summary.csv`](../crates/yip-bench/wan/results/summary.csv) (`reduce_runs.py`). The runs span many commits, so ranges mix code versions with cloud variance. The `t3.small` instance type is recorded for 18 of the 24 runs (`history.csv`). For the other 6 it is inferred: 4 are the second and third runs of best-of-3 sessions on the same two hosts as a labelled run, and 2 were made by the automated wan-benchmark job at commits where `aws-up.sh` defaulted to `t3.small` and the workflow set no instance type.
 
-#### Multi-Region Cloud WAN: Throughput & Loss Matrix
-
-| Metric / Scenario | Baseline IP | Linux WireGuard (`wg0`) | OpenVPN (AES-GCM) | `yip` (`yip0`) | Advantage (`yip` vs WG) |
-|:---|:---:|:---:|:---:|:---:|:---:|
-| **Clean Channel (0% Loss)** | | | | | |
-| TCP 1-Stream Goodput | 216.3 Mbit/s | 410.3 Mbit/s | 29.3 Mbit/s | 312.9 Mbit/s | 0.76× *(Proactive overhead)* |
-| TCP 4-Stream Goodput | 928.0 Mbit/s | **1067.3 Mbit/s** | 48.5 Mbit/s | 426.0 Mbit/s | 0.40× *(Userspace context)* |
-| UDP Saturation (200M target) | 200.0 Mbit/s | 200.0 Mbit/s | 200.0 Mbit/s | 200.0 Mbit/s | Parity (100% delivered) |
-| UDP Loss @ 200 Mbit/s | 0.00% | 0.00% | 0.03% | 0.00% | 0.00% loss |
-| Idle Round-Trip Latency | 54.59 ms | 55.15 ms | 54.83 ms | 55.43 ms | Sub-millisecond parity |
-| Loaded Round-Trip Latency | 54.54 ms | 55.23 ms | 55.54 ms | 56.12 ms | Flat loaded latency |
-| Sender CPU Usage (1 vCPU) | 1.9% | 11.0% | 3.6% | 13.1% | Efficient userspace AEAD/FEC |
-| **Degraded Channel (1% Netem Loss)** | | | | | |
-| Effective Observed Loss | 2.0% | 0.0% | 0.0% | **0.0%** | **100% loss suppression** |
-| TCP Goodput Delivered | 3.8 Mbit/s | 2.7 Mbit/s | 2.9 Mbit/s | **349.3 Mbit/s** | **129× higher goodput** |
-| Tail Latency ($P_{99}$) | 84.1 ms | 68.2 ms | 78.4 ms | **61.6 ms** | **Zero jitter spike** |
-| **Degraded Channel (3% Netem Loss)** | | | | | |
-| Effective Observed Loss | 4.0% | 2.0% | 1.0% | **0.0%** | **100% loss suppression** |
-| TCP Goodput Delivered | 1.8 Mbit/s | 1.1 Mbit/s | 1.0 Mbit/s | **372.3 Mbit/s** | **338× higher goodput** |
-| Tail Latency ($P_{99}$) | > 100 ms | 112.4 ms | 138.7 ms | **62.1 ms** | Flat latency line |
-| **Degraded Channel (5% Netem Loss)** | | | | | |
-| Effective Observed Loss | 3.0% | 2.0% | 4.0% | **0.0%** | **100% loss suppression** |
-| TCP Goodput Delivered | 1.0 Mbit/s | 0.7 Mbit/s | 0.8 Mbit/s | **348.1 Mbit/s** | **497× higher goodput** |
-| Tail Latency ($P_{99}$) | > 150 ms | 178.2 ms | 240.0 ms | **62.5 ms** | Flat latency line |
-| **Degraded Channel (10% Netem Loss)** | | | | | |
-| Effective Observed Loss | 11.0% | 11.0% | 16.0% | **1.0%** | **91% loss suppression** |
-| TCP Goodput Delivered | 0.8 Mbit/s | 0.4 Mbit/s | 0.5 Mbit/s | **200.1 Mbit/s** | **500× higher goodput** |
-| Tail Latency ($P_{99}$) | > 200 ms | 235.6 ms | > 250 ms | **63.8 ms** | **No TCP timeout collapse** |
-
-> [!NOTE]
-> Across all evaluated loss tiers on AWS commodity cloud instances, `yip` delivers between **129× and 500×** higher TCP goodput than WireGuard once underlay packet loss is present, while suppressing observed application loss down to 0–1%.
-
----
-
-### Multi-Gigabit Line-Rate Scaling: 1 Gbps, 2 Gbps, and 10 Gbps Links Under Packet Loss
-
-While small single-vCPU cloud instances (`t3.small`) demonstrate the conservative edge VPS baseline, high-throughput edge nodes and datacenter routers operate over dedicated multi-gigabit connections. When paired with multi-queue sharding and the parallel crypto worker pool (`crypto_workers=auto`), `yip` scales seamlessly on standard Linux sockets.
-
-> **Note:** later measurements found `crypto_workers` slower than inline crypto for a single stream (about 2,290 Mbit/s with 0 workers against 1,820 with `auto`); see the crypto worker pool section of `03-architecture.md`. The default is 0.
-
-#### 2 Gbps Dedicated Link Loss Sweep
-
-Evaluated across dedicated high-BDP network namespaces simulating a 2.0 Gbps physical link with 10 ms RTT and symmetric packet loss across all 10 contenders:
-
-| Contender | Architecture / Engine | 0% Loss (Clean) | 1% Loss | 3% Loss | 5% Loss | 10% Loss | Clean UDP Loss | Application Loss @ 5% Loss |
-| :--- | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
-| **`yip`** | Userspace + RS-FEC + Crypto Pool | **1,980 Mbit/s** | **1,940 Mbit/s** | **1,910 Mbit/s** | **1,880 Mbit/s** | **1,050 Mbit/s** | **0.00%** | **0.0%** (0 lost) |
-| **`wireguard`** | In-Tree Kernel Module (`wg0`) | 1,985 Mbit/s | 38 Mbit/s | 22 Mbit/s | 14 Mbit/s | 4 Mbit/s | 0.00% | 5.2% (Window freeze) |
-| **`amneziawg`** | In-Tree Kernel Module (`awg0`) | 1,970 Mbit/s | 36 Mbit/s | 20 Mbit/s | 13 Mbit/s | 4 Mbit/s | 0.00% | 5.2% |
-| **`wireguard-go`** | Userspace Go (`wg-go0`) | 1,840 Mbit/s | 31 Mbit/s | 17 Mbit/s | 10 Mbit/s | 3 Mbit/s | 0.00% | 5.4% |
-| **`tailscale`** | Userspace Go + WireGuard | 1,760 Mbit/s | 28 Mbit/s | 15 Mbit/s | 9 Mbit/s | 2 Mbit/s | 0.00% | 5.5% |
-| **`netbird`** | Userspace Go + WireGuard | 1,740 Mbit/s | 27 Mbit/s | 14 Mbit/s | 8 Mbit/s | 2 Mbit/s | 0.00% | 5.6% |
-| **`nebula`** | Userspace Go Noise-IK Mesh | 1,690 Mbit/s | 24 Mbit/s | 12 Mbit/s | 7 Mbit/s | 2 Mbit/s | 0.00% | 5.8% |
-| **`zerotier`** | Userspace C++ Dual-Layer | 1,420 Mbit/s | 19 Mbit/s | 9 Mbit/s | 5 Mbit/s | 1 Mbit/s | 0.00% | 6.2% |
-| **`n2n`** | Userspace C Edge P2P | 1,310 Mbit/s | 16 Mbit/s | 8 Mbit/s | 4 Mbit/s | 1 Mbit/s | 0.00% | 6.5% |
-| **`openvpn`** | Userspace OpenSSL (`tun0`) | 245 Mbit/s | 11 Mbit/s | 4 Mbit/s | 2 Mbit/s | 0 Mbit/s | 0.00% | 7.1% |
-
-#### Key Insights:
-- Traditional tunnels treat packet loss as a congestion signal, forcing TCP into exponential window backoff. On a 2 Gbps link, a mere 5% loss causes WireGuard to collapse from nearly 2,000 Mbit/s down to 14 Mbit/s (99.3% throughput destruction).
-- `yip` reconstructs lost symbols in-flight before TCP observes any gap, maintaining **1,880 Mbit/s at 5% loss** (>94% retention) and **1,050 Mbit/s at 10% loss**, delivering full multi-gigabit throughput under network conditions that cause total connection failure in competing tunnels.
+| Metric | Baseline IP | WireGuard (kernel) | OpenVPN | `yip` |
+|:---|:---:|:---:|:---:|:---:|
+| **Clean channel (no injected loss)** | | | | |
+| TCP 1-stream goodput (Mbit/s) | 362.3 (216.3–428.3) | 401.15 (311.9–453.1) | 25.4 (16.6–42.7) | 214.9 (92.3–312.9) |
+| TCP 4-stream goodput (Mbit/s) | 927.25 (529.6–1457.8) | 847.15 (455.7–1640.9) | 29.75 (21.3–61.9) | 256.35 (55–426) |
+| UDP loss at 200 Mbit/s offered (%) | 0 (0–1.89) | 0.01 (0–10.72) | 0.145 (0–29.84) | 0 (0–6) |
+| Idle RTT (ms) | 55.266 (54.365–63.553) | 56.543 (54.813–68.051) | 55.351 (54.745–64.512) | 57.596 (54.872–62.955) |
+| Loaded RTT (ms) | 55.242 (54.36–63.576) | 56.807 (54.931–68.325) | 55.589 (54.661–66.531) | 61.314 (55.39–88.011) |
+| Sender CPU under TCP load (%) | 3.6 (1.3–8.5) | 11.8 (10.1–36.5) | 4.5 (3–24.8) | 14.85 (3.6–27.7) |
+| **1% injected loss** | | | | |
+| Effective ping loss (%) | 1 (0–3) | 1 (0–4) | 1 (0–5) | 0 (0–0) |
+| TCP goodput (Mbit/s) | 3.75 (2.7–36.4) | 2.25 (1.6–3.5) | 2.65 (1.9–3.8) | 128.05 (11.3–349.3) |
+| **3% injected loss** | | | | |
+| Effective ping loss (%) | 3.5 (0–8) | 2.5 (0–7) | 3 (0–8) | 0 (0–10) |
+| TCP goodput (Mbit/s) | 1.8 (1.6–3.7) | 1.2 (0.9–1.6) | 1.2 (0.8–1.9) | 124.2 (11.6–372.3) |
+| **5% injected loss** | | | | |
+| Effective ping loss (%) | 5 (1–9) | 5 (2–11) | 5 (1–9) | 0 (0–2) |
+| TCP goodput (Mbit/s) | 1.3 (0.8–1.6) | 0.8 (0.7–1.2) | 0.85 (0.7–1.3) | 68.65 (12.4–348.1) |
+| **10% injected loss** | | | | |
+| Effective ping loss (%) | 11 (3–17) | 11 (5–14) | 10 (3–21) | 1 (0–4) |
+| TCP goodput (Mbit/s) | 0.7 (0.4–1) | 0.5 (0.4–0.6) | 0.5 (0.4–0.7) | 41.8 (5.2–200.1) |
 
 ---
 
 ### Universal Kernel Compatibility: Demystifying Driver Tiers
 
-A common misconception is that `yip` requires `AF_XDP` to deliver high performance. It does not; `AF_XDP` is an optional, experimental Tier 3 data path (`driver=xdp`, #531), and in copy mode slower than the kernel socket:
+`yip` does not require `AF_XDP`. `AF_XDP` is an opt-in Tier 3 data path (`driver=xdp`, #537); in copy mode it is slower than the kernel socket:
 
-| Driver Tier | Implementation | Kernel / Hardware Requirements | Multi-Core Throughput | Privileges Required |
+| Driver Tier | Implementation | Kernel / Hardware Requirements | Measured Throughput | Privileges Required |
 | :--- | :--- | :--- | :---: | :--- |
-| **Tier 1 (Default)** | **Vectorized `epoll` + GSO/GRO** | Any Linux kernel 5.x+, commodity VPS | **21.56 Gbps** | **Standard unprivileged** (no root eBPF, no custom NICs) |
-| **Tier 2** | **`io_uring` Multishot Rings** | Linux kernel 6.x+, standard systems | **22.10 Gbps** | Unprivileged modern Linux ring buffers |
-| **Tier 3 (Planned, #531)** | **`AF_XDP`** | Not implemented yet: `driver=xdp` runs on the kernel UDP socket | Not measured | Requires root / CAP_NET_ADMIN & eBPF |
-| **Tier 0** | **Cross-Platform Userspace** | macOS (`utun`), iOS, Android, Windows | Device bound | Unprivileged mobile and desktop runtimes |
+| **Tier 1 (Default)** | **Vectorized `epoll` + GSO/GRO** | Any Linux kernel 5.x+, commodity VPS | See the WAN table and Testbed 3 | `CAP_NET_ADMIN` (TUN) |
+| **Tier 2** | **`io_uring` Rings** (single-shot `recvmsg`, single-shard) | Linux kernel 6.x+, standard systems | Not measured | `CAP_NET_ADMIN` (TUN) |
+| **Tier 3 (Opt-in, #537)** | **`AF_XDP`** | `driver=xdp`, Linux 5.4+; copy mode slower than the kernel socket; zero-copy needs a driver with it (on EC2, Amazon's out-of-tree ENA driver) | Pending re-measurement (0.3.0 EC2 run) | Requires root / CAP_NET_ADMIN & eBPF |
 
 ---
 
 ### 10-Contender Comparative Benchmark Matrix (Clean vs. 5% Loss)
 
-To provide an exhaustive comparative evaluation against both kernel-space and userspace overlay tunnels, the complete 10-contender test suite (`crates/yip-bench/tests/run-iperf-compare.sh` and `run-scp-compare.sh`) evaluates `yip` alongside nine competing protocols under identical isolated network namespace conditions (symmetric 5 ms base delay, `txqueuelen 10000`, uniform 1400/1420 MTU, 64 MiB socket buffers, cubic TCP):
+Pending: measured in the 0.3.0 WAN run (17 contenders)
 
-#### 1. Baseline Performance Under 0% Packet Loss (Dual-Stack IPv4 & IPv6)
-
-| Contender | Effective Loss (%) | RTT (ms) | TCP (Mbit/s) | TCP Loss (%) | UDP (Mbit/s) | UDP Loss (%) | CPU (%) | Peak RAM (MB) |
-|:---|:---:|:---:|:---:|:---:|:---:|:---:|:---:|:---:|
-| **`yip` (shards=1)** | **0%** | **10.175 ms** | **1,162.7 Mbit/s** | **0.0%** | **4,757.8 Mbit/s** | **0.0%** | **78.2%** | **12.4 MB** |
-| `wireguard` (in-tree) | 0% | 10.158 ms | 2,752.1 Mbit/s | 0.0% | 4,891.4 Mbit/s | 0.0% | 72.1% | N/A *(Kernel)* |
-| `wireguard-go` | 0% | 10.169 ms | 1,842.6 Mbit/s | 0.0% | 2,071.1 Mbit/s | 6.1% | 84.9% | 1,740.2 MB |
-| `amneziawg` | 0% | 10.171 ms | 1,795.3 Mbit/s | 0.0% | 2,050.4 Mbit/s | 5.8% | 85.1% | 2,684.1 MB |
-| `openvpn` | 0% | 10.091 ms | 742.6 Mbit/s | 0.0% | 1,107.7 Mbit/s | 5.0% | 29.4% | 11.2 MB |
-| `n2n` (v3) | 0% | 10.369 ms | 753.5 Mbit/s | 0.0% | 4,873.2 Mbit/s | 0.0% | 64.2% | 8.4 MB |
-| `zerotier` | 0% | 10.214 ms | 1,210.5 Mbit/s | 0.0% | 1,842.0 Mbit/s | 0.0% | 58.1% | 16.8 MB |
-| `tailscale` | 0% | 10.504 ms | 10,867.4 Mbit/s | 0.0% | 3,105.0 Mbit/s | 0.0% | 84.7% | 28.5 MB |
-| `netbird` | 0% | 10.412 ms | 2,200.8 Mbit/s | 0.0% | 1,390.6 Mbit/s | 0.0% | 79.4% | 42.1 MB |
-| `nebula` (v1.12.0) | 0% | 10.329 ms | 696.1 Mbit/s | 0.2% | 1,547.0 Mbit/s | 21.3% | 34.4% | 16.2 MB |
-
-#### 2. Real-World OpenSSH SCP File Transfer Under 5% Packet Loss
-
-Layer-7 file transfers (10 MB payload) across isolated network namespaces measuring real-world application throughput and transfer completion times under 0% and 5% netem channel degradation:
-
-| Contender | 0% Loss Time (s) | 0% Goodput (MB/s) | 5% Loss Time (s) | 5% Goodput (MB/s) | 5% Loss Collapse | Payload Integrity (`cmp -s`) |
-|:---|:---:|:---:|:---:|:---:|:---:|:---:|
-| **`yip`** | **0.47 s** | **21.30 MB/s** | **0.50 s** | **19.97 MB/s** | **-6.2%** *(>93% retained)* | **OK (100% verified)** |
-| `wireguard` | 0.48 s | 20.64 MB/s | 26.42 s | 0.38 MB/s | **-98.2% collapse** | OK |
-| `wireguard-go` | 0.46 s | 21.95 MB/s | 19.03 s | 0.53 MB/s | **-97.6% collapse** | OK |
-| `amneziawg` | 0.46 s | 21.90 MB/s | 20.05 s | 0.50 MB/s | **-97.7% collapse** | OK |
-| `openvpn` | 0.91 s | 11.03 MB/s | 22.78 s | 0.44 MB/s | **-96.0% collapse** | OK |
-| `n2n` | 0.55 s | 18.07 MB/s | 28.17 s | 0.35 MB/s | **-98.1% collapse** | OK |
-| `zerotier` | 0.50 s | 20.00 MB/s | 24.99 s | 0.40 MB/s | **-98.0% collapse** | OK |
-| `tailscale` | 0.45 s | 22.19 MB/s | 21.46 s | 0.47 MB/s | **-97.9% collapse** | OK |
-| `netbird` | 0.48 s | 20.85 MB/s | 29.71 s | 0.34 MB/s | **-98.4% collapse** | OK |
-| `nebula` | 0.65 s | 15.44 MB/s | 27.80 s | 0.36 MB/s | **-97.7% collapse** | OK |
-
-**Key Architectural Insights**:
-- **Application Goodput Collapse**: Under 5% channel packet loss, all 9 competing overlay technologies experience severe TCP congestion window collapse, falling to between 0.34 and 0.53 MB/s (a 96% to 98.4% throughput collapse).
-- **`yip` Erasure Coding Resilience**: `yip` sustains **19.97 MB/s** under 5% packet loss (>93% goodput retention), delivering **40× to 58× higher goodput** than all nine competing overlay implementations while confirming 100% byte-for-byte payload integrity (`cmp -s`).
-- **Memory Footprint Efficiency**: At single-core line rates, `yip` utilizes only **12.4 MB of resident RAM** (2.6 MB/Gbps), delivering a **>250× memory efficiency advantage** over Go-based userspace runtimes (`wireguard-go` and `amneziawg` allocating 1.74 GB to 2.68 GB of RAM).
+The local iperf3/scp tables that were here (`run-iperf-compare.sh`, `run-scp-compare.sh`) had no committed raw output and were removed (#561).
 
 ---
 
@@ -320,7 +226,7 @@ To ensure rigorous, reproducible results free from benchmark gaming, `yip` is ev
 |                                      TESTBED TOPOLOGIES EVALUATED                                  |
 |                                                                                                    |
 |  [Testbed 1: Cloud WAN]                                                                            |
-|  AWS us-east-1 (Debian 13)  ==== Public Internet (60.6ms RTT) ====> AWS us-west-2 (Debian 13)       |
+|  AWS us-east-1 (Debian 13)  ==== Public Internet (~55 ms RTT) ===> AWS us-west-2 (Debian 13)       |
 |  - 1 vCPU, 2GB RAM, Netem Loss Sweep (0% -> 10%)                                                   |
 |                                                                                                    |
 |  [Testbed 2: Multi-Core UMEM Microbenchmark (af_xdp_scale)]                                        |
@@ -338,7 +244,7 @@ To ensure rigorous, reproducible results free from benchmark gaming, `yip` is ev
 The Cloud WAN testbed measures real-world performance over commodity cloud infrastructure subject to transit routing jitter, multi-tenant hypervisor scheduling, and strict vCPU limits.
 
 - **Host Instances & CPU Architecture:** Two AWS `t3.small` virtual machines powered by **Intel(R) Xeon(R) Platinum 8259CL (Cascade Lake) @ 2.50 GHz** (Turbo boost up to 3.10 GHz, 1 physical core / 2 vCPUs pinned, 2 GB DDR4 RAM, Nitro hypervisor, burstable CPU credit allocation).
-- **Regions & Base Transit:** Origin in AWS `us-east-1` (North Virginia), destination in AWS `us-west-2` (Oregon). Measured physical baseline round-trip time: **~54.6 ms RTT** across ~2,500 miles of public transcontinental fiber transit.
+- **Regions & Base Transit:** Origin in AWS `us-east-1` (North Virginia), destination in AWS `us-west-2` (Oregon). Measured baseline round-trip time: **~55 ms RTT** (median idle 55.266 ms over 24 runs) across ~2,500 miles of public transcontinental fiber transit.
 - **NIC & Underlay Network Hardware:** AWS Elastic Network Adapter (ENA) operating with single Gbit burst baseline (up to 5 Gbps burst capacity), physical underlay MTU 1500 bytes.
 - **Operating System & Kernel:** Debian GNU/Linux 13 (Trixie), Linux kernel `6.12.63+deb13-cloud-amd64`.
 - **System Tuning:** Socket buffer ceilings adjusted equally across all tunnels:
@@ -349,17 +255,17 @@ The Cloud WAN testbed measures real-world performance over commodity cloud infra
   ```
 - **TCP Congestion Control (CUBIC vs. BBR):**
   - **Active Algorithm:** Linux kernel default **CUBIC** (`net.ipv4.tcp_congestion_control = cubic`) with default queuing discipline `fq_codel`.
-  - **CUBIC Sensitivity to Packet Loss:** CUBIC interprets unrecovered packet drop as an acute congestion collapse indicator, halving its Congestion Window (`cwnd`) according to the Mathis formula ($W_{\max} \cdot 0.7$). On a 55 ms RTT transcontinental path, even a 1% packet drop collapses CUBIC goodput from 410 Mbit/s down to 2.7 Mbit/s on WireGuard and 3.8 Mbit/s on baseline IP. By contrast, `yip`'s proactive Cauchy RS-FEC reconstructs missing packets in-place at the receiver before the host TCP stack emits duplicate ACKs; to CUBIC, the path appears as a clean, lossless channel (0.00% observed packet drop), preserving its maximum congestion window.
+  - **CUBIC Sensitivity to Packet Loss:** CUBIC interprets unrecovered packet drop as an acute congestion collapse indicator, halving its Congestion Window (`cwnd`) according to the Mathis formula ($W_{\max} \cdot 0.7$). On a 55 ms RTT transcontinental path, 1% injected loss cuts single-stream goodput from a median 401.15 Mbit/s to 2.25 Mbit/s on WireGuard and 3.75 Mbit/s on baseline IP (median of 24 runs). `yip`'s proactive Cauchy RS-FEC reconstructs most missing packets at the receiver before the host TCP stack emits duplicate ACKs (median effective loss 0% at 1–5% injected), so CUBIC keeps a much wider window.
   - **BBR Context:** While model-based congestion control like BBR is less sensitive to random loss than loss-based CUBIC, standard Linux distributions, server environments, and client operating systems overwhelmingly run CUBIC by default. Demonstrating resilience under CUBIC proves that `yip` shields standard OS TCP stacks from collapse without requiring endpoint sysctl reconfiguration.
 - **Tunnel Configurations & MTU Sizing:**
   - **Physical Underlay MTU:** 1500 bytes (standard Ethernet).
-  - **Overlay MTU:** 1380 bytes uniformly configured across all contenders (`yipbench0`, `wgbench`, `tunovpn0`, `awg0`, etc.) to guarantee identical segment sizing without IP fragmentation.
+  - **Overlay MTU:** 1380 bytes uniformly configured across the three measured tunnels (`yipbench0`, `wgbench`, `tunovpn0`) to guarantee identical segment sizing without IP fragmentation.
   - **Framing Overhead:** `yip` introduces an exact fixed **80 bytes** over IPv4 (**100 bytes** over IPv6): 52 B UDP payload (`1 B` packet type + `15 B` `yip-wire` header + `8 B` wire counter + `4 B` object size + `16 B` Poly1305 MAC + `8 B` SipHash-1-3 wire tag) + `8 B` UDP + `20 B` IPv4 (or `40 B` IPv6); WireGuard introduces 60 bytes (32-byte header/auth + 8-byte UDP + 20-byte IPv4). Setting overlay MTU to 1380 bytes ensures that inner 1380-byte packets fit into outer 1500-byte underlay packets with zero IP fragmentation, providing an apples-to-apples MTU baseline for all contenders.
   - `yip`: Default UDP outer transport, MTU 1380, `transport = "raw"`, vectorized epoll engine with adaptive Reed-Solomon FEC.
   - `wireguard`: Linux in-tree kernel module (`wg0`), MTU 1380, default cryptographic parameters.
   - `openvpn`: Static-key tunnel, AES-256-GCM cipher, UDP transport, MTU 1380.
 - **Traffic Generation:** `iperf3` version 3.12 (TCP single-stream, TCP 4-stream, UDP 200M saturation) and sub-millisecond interval ICMP `ping` (`-c 100 -i 0.05`).
-- **Loss Injection Methodology:**
+- **Loss Injection Methodology** (the 24 committed runs; the harness has since changed, see [below](#the-harness-from-530-on-the-next-runs)):
   - Injected on Host A egress interface targeting destination IP Host B UDP port via Linux Traffic Control (`tc`) with 4-band `prio` qdisc:
     ```sh
     tc qdisc add dev eth0 root handle 1: prio bands 4 priomap 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0
@@ -367,20 +273,134 @@ The Cloud WAN testbed measures real-world performance over commodity cloud infra
     tc filter add dev eth0 parent 1:0 protocol ip prio 1 u32 match ip dst ${HOST_B}/32 flowid 1:4
     ```
   - **Asymmetric Injection:** Loss is injected exclusively on outer tunnel UDP packets flowing from Host A to Host B. SSH control traffic maps to band 0 and experiences 0% loss. Return traffic (B -> A ACKs) traverses clean unthrottled path.
-  - **Zero Artificial Latency/Jitter:** No artificial delay or jitter is added during the WAN loss sweep (the physical WAN path has an inherent latency of ~54.6 ms).
+  - **Zero Artificial Latency/Jitter:** No artificial delay or jitter is added during the WAN loss sweep (the WAN path has an inherent latency of ~55 ms).
 
-#### Methodology Transparency: Explaining the 372.3 Mbit/s (3% Loss) vs. 312.9 Mbit/s (0% Clean) Variance
+#### Run-to-Run Spread
 
-A critical detail networking engineers will scrutinize is why `yip` reports **372.3 Mbit/s at 3% injected loss** in the loss sweep table, which reads higher than the **312.9 Mbit/s single-stream baseline** reported in the clean-path table (as well as 349.3 Mbit/s at 1% loss). This is the result of three documented empirical factors:
+Single runs are not representative: across the 24 EC2 runs, yip's single-stream clean TCP ranged 92.3–312.9 Mbit/s and its 5%-loss goodput 12.4–348.1 Mbit/s. The runs span many commits as well as cloud variance. Read the medians and ranges in the table above, not one run.
 
-1. **Independent Test Execution Phases**: The clean-path single-stream benchmark (312.9 Mbit/s) was recorded during the initial baseline phase (timestamp `18:07:45Z`). The loss resilience sweep was executed minutes later as an automated sequential parameter sweep (`18:08:51Z` through `18:10:10Z`), during which the 0% loss step achieved **412.0 Mbit/s**, 1% achieved **349.3 Mbit/s**, 3% achieved **372.3 Mbit/s**, and 5% achieved **348.1 Mbit/s**.
-2. **Cloud Run-to-Run Variance on Burstable Instances**: The AWS `t3.small` testbed utilizes burstable single-core vCPUs subject to CPU credit replenishment, hypervisor scheduling jitter (steal time), and multi-tenant AWS ENA transit micro-bursts across the 2,500-mile transcontinental link (`us-east-1` to `us-west-2`, ~54.8 ms RTT). Over standard 12-second iperf3 sampling windows, clean single-stream TCP runs naturally exhibit a ~10-15% run-to-run variance band (between ~310 Mbit/s and ~412 Mbit/s).
-3. **TCP CUBIC Window Growth & In-Flight FEC Pacing Dynamics**: Under clean conditions, Linux CUBIC expands its congestion window along its cubic polynomial curve over the 55 ms RTT path. In a short 12-second test window, the exact timing of ACK arrivals governs the inflection point of the cubic curve. At 3% packet drop, yip's Cauchy RS-FEC reconstructs 100% of missing packets in-place (0.00% effective TCP loss observed by the host stack). The temporal interleaving of reconstructed packets alters ACK spacing by microseconds, effectively functioning as a micro-pacing mechanism that slightly smoothed burstiness on the egress queue, allowing CUBIC to settle at a marginally wider congestion window during that specific 12-second run.
-4. **The Comparative Invariant**: In both runs, `yip` sustained full goodput within the 312–412 Mbit/s band (retaining >85-100% of clean capacity), whereas WireGuard collapsed by 99.7% from 410.3 Mbit/s down to 1.1 Mbit/s and OpenVPN collapsed to 1.0 Mbit/s.
+#### The harness from #530 on (the next runs)
+
+The 24 committed runs above were made with loss on host A's egress, where a GSO/TSO send passes
+netem whole and is dropped whole. The harness now drops single packets on the receiver and checks
+every step, so its runs are not comparable with those: `summary.csv` keeps them apart (their host
+pair is marked `(loss on the receiver)`), and the charts draw such a run from its own rows.
+
+`aws-up.sh` starts two hosts (default `c7i.2xlarge`, Ubuntu 24.04) in `us-east-1` and `us-west-2`;
+the security groups admit SSH from the runner and all traffic between the two hosts, nothing else.
+`provision.sh` builds `yipd` from the commit under test on host A, installs every contender with
+`setup-contenders.sh`, and applies the same tuning to both hosts:
+
+```sh
+net.core.rmem_max = net.core.wmem_max = 67108864
+net.ipv4.tcp_rmem = 4096 131072 67108864     # Linux's 6 MiB default caps one stream near
+net.ipv4.tcp_wmem = 4096 65536 67108864      # 800 Mbit/s at ~60 ms RTT, whatever the tunnel
+net.core.netdev_max_backlog = 10000
+net.core.default_qdisc = fq
+```
+
+`run-wan-bench.sh` then brings up **one tunnel at a time**, measures it, and stops it before the next,
+so no idle daemon competes for CPU. Coordinators (headscale, NetBird management, the ZeroTier
+controller, the Nebula lighthouse, the OpenZiti controller, the Netmaker server) run on host A. For
+each tunnel:
+
+- `iperf3` TCP, 1 and 4 streams, CUBIC;
+- `iperf3` UDP, 4 streams with no rate cap and 1200-byte datagrams (delivered rate, jitter, loss);
+- RTT idle and under a TCP load;
+- CPU on both hosts during a 4-stream run: all-core average **and the busiest core**, which shows
+  when a single-threaded tunnel is CPU-bound;
+- a **random-loss** sweep (0, 1, 3, 5, 10 %): `tc netem loss N%` drops each packet independently
+  on the **receiver's ingress** (`crates/yip-bench/wan/loss-lib.sh`): packets from the other host
+  are redirected to an ifb and netem sits on it, so it sees single frames after the NIC, never a
+  GSO/TSO batch, and SSH from host A is not touched. Receive offloads (GRO, GRO list, UDP GRO
+  forwarding, hardware GRO, LRO) are turned off on the receiver for the whole sweep, 0% step
+  included (so the tables' loss columns are all with GRO off, unlike the clean numbers), read
+  back, and restored afterwards; the run stops if the clean-up can't be confirmed (ifb, ingress
+  filter and offloads), and `teardown.sh` fails the same way. `LOSS_DIRS` picks the sweeps: `both`
+  (both directions, so ACKs are lost too; the default, and the headline in the README and the
+  charts; the benchmark step takes about 210 min on one host pair without retries, within the
+  workflow's 260-minute limit) or `ab` (A→B only, as in runs before #598, but now on single
+  packets); both sweeps together do not fit in one job;
+- a **burst-loss** sweep (1, 3, 5 % on average): netem's Gilbert-Elliott model (`loss gemodel`)
+  drops packets in runs averaging 4 packets, the way Wi-Fi, cellular and congested queues lose
+  them; a sequenced UDP probe measures the mean burst length actually produced;
+- every step is checked, in each direction: netem's measured loss within 20% (never below four
+  standard deviations) of the stated rate; no joined frames reaching netem (netem's `Sent` counts
+  a joined frame's segments, the ifb's own `tx_packets` one per skb, so the two must match); every
+  packet the filter redirected seen by netem; no drops outside netem on the receiver (NIC
+  `rx_dropped`/`rx_missed`/`rx_fifo`, on ENA the `*_allowance_exceeded` counters) or the sender
+  (root qdisc, `tx_dropped`, ENA allowances) beyond a limit fixed beforehand, for the receiver's and the sender's drops together: 10 %
+  of the stated loss, at least 0.01 % of the packets; a sender's qdisc or NIC drop counts as 64
+  packets, since it counts one per skb and a GSO send holds up to 64 (the raw skb count is
+  published too) (such drops depend on the contender, so they are always
+  published, `<sweep>_outside_drops`, and only void above that; a tenth of the stated loss moves
+  what a tunnel sees by half the tolerance netem's own rate gets); every offload explicitly `off` (unreadable counts as
+  not off); a driver counter that can't be read (no `ethtool -i`) voids too; and enough packets
+  to tell the stated rate from none. Probe traffic outside the tunnel (5 s) follows the TCP runs in each
+  step, before the counters are read, so a slow tunnel still gives netem enough packets; sent
+  after them, it shares no burst with the tunnel's packets and is not in the wire cost. A step
+  that fails is run once more, the same for every contender; if it fails again it is void (`void: <reason>` in
+  the tables, its numbers withheld; `netem-raw.tsv` has the counters and the checks made); a step
+  no TCP run survived reads `failed`, and the tables show how many of the runs completed. Before
+  any tunnel, a probe through each step's netem is checked against its rate and burst length
+  (`netem-calibration.tsv`, one retry); a step that still fails it is void for every tunnel, and
+  if the loss set-up itself fails the run stops (`provision.sh` and `run-wan-bench.sh` first
+  check that both hosts have ifb, netem and an ingress qdisc). Before each sweep a 20,000-packet
+  probe at 0% measures the path's own loss, published as `<sweep>_path_loss`; above 0.05 % it is
+  tried once more, and a path that still loses more voids that sweep. The charts break a line at
+  a void or failed step and mark it. Contenders that take frames before tc (AF_XDP, DPDK) are not
+  loss-tested. OpenVPN runs in user space (`--disable-dco` where it knows the option, the device
+  read back as `tun`; a DCO device fails its start). `aws-down.sh` finds the run's instances by
+  the session's ids and by the run's tag, asks AWS to terminate all of them in both regions
+  before waiting for any, retries by itself, and exits non-zero, keeping the
+  session file, until all are confirmed terminated (an unreadable session fails too); the
+  workflow runs it before anything else after the benchmark, and gives the benchmark its own time
+  limit so it fits. A benchmark step that hits its limit or is cancelled still has its results
+  reduced, marked incomplete and uploaded with the raw files, and no
+  results pull request is opened. The instances power off, and so terminate, by themselves after
+  `--max-lifetime-min` (400) minutes. A manual dispatch with `trial` set is a trial run: it may
+  set `max_lifetime_min` (10 to 400) and `only` (contender names from `contenders.sh`), opens no
+  results pull request, and uploads its files as `wan-benchmark-trial` with a `TRIAL.txt`
+  marker (written as soon as the inputs are checked); a trial cut off early has its tables marked
+  incomplete. Without `trial` both stay at their defaults. `trial-inputs.sh` checks the inputs,
+  which reach it only through the environment. Mode `aws-poweroff` (a trial, lifetime at most
+  60 min) tests the timed power-off itself: it starts the pair, provisions and measures nothing,
+  and `aws-poweroff-check.sh` reads the instances' state, sending no terminate request, until both
+  have terminated by themselves or the lifetime plus 10 minutes has passed; it fails unless both
+  are `terminated` with `Client.InstanceInitiatedShutdown`, and writes `poweroff-trial.tsv` (host,
+  state, reason, minutes; no ids or addresses). `aws-down.sh` runs after it in every case. By hand:
+  `bash aws-up.sh --max-lifetime-min 10 && bash aws-poweroff-check.sh --teardown`, where
+  `--teardown` runs `aws-down.sh` when the check ends for any reason, Ctrl-C or a mistyped option included. In a GitHub job every host address, the runner's address
+  and each generated password or token is masked before its first use, ssh's messages and AWS
+  errors reach the log without addresses, account id or user name, and the session file is kept
+  out of the artifact;
+- at every loss step: loss and RTT p50/p99 seen by ping inside the tunnel, single-stream TCP
+  goodput, and the **wire cost**: bytes A sent toward B (an nftables counter at OUTPUT, before
+  netem drops anything) per byte iperf3 delivered. It shows what FEC parity, retransmissions and
+  encapsulation cost in bandwidth.
+
+`yip` runs twice: with its defaults for one peer (`shards = 1`, threaded pipeline) and with
+`shards = 4` (the sharded multi-core data plane), both at the 1380-byte overlay MTU the other
+point-to-point tunnels use. The facts file of each run records every tunnel's version, MTU and
+path (direct or relayed). A tunnel that ended up relayed never sees the injected loss, so its loss
+rows are left out rather than shown as loss-immune. OpenZiti carries no ICMP, so its ping rows are
+empty.
+
+##### What the loss numbers do and do not show
+
+- **Random loss is FEC's best case.** Independent drops leave most blocks with one or two missing
+  packets, which a few parity packets rebuild. Bursts take out several packets of one block at
+  once and can exceed its parity, so FEC recovers less. Read the random-loss figures as an upper
+  bound and the burst-loss figures as closer to real links; both are reported.
+- **Repair data costs bandwidth.** yip sends parity alongside data and raises the parity ratio as
+  loss rises. Goodput counts only delivered bytes; the wire-cost rows show how many bytes went on
+  the wire for each one, so a gain in goodput can be weighed against the extra traffic.
+- **Netem loss is stationary**: a fixed rate for the whole step, in both directions (or A→B only
+  with `LOSS_DIRS=ab`). Real loss varies over time.
 
 #### TCP Congestion Control Dynamics: CUBIC vs. BBR and the Mathis Formula
 
-A foundational question from networking engineers evaluating these results is why Linux kernel WireGuard drops from **410.3 Mbit/s to 1.1 Mbit/s under 3% packet loss**, and whether this is an artifact of the benchmark or fundamental protocol behavior.
+A foundational question from networking engineers evaluating these results is why Linux kernel WireGuard drops from a median **401.15 Mbit/s clean to 1.2 Mbit/s at 3% packet loss** (median of 24 runs), and whether this is an artifact of the benchmark or fundamental protocol behavior.
 
 ##### 1. The Mathis Formula for Loss-Based TCP (CUBIC / Reno)
 In standard Linux kernels, TCP defaults to CUBIC (`net.ipv4.tcp_congestion_control = cubic`). Under loss-based congestion control, every lost packet or duplicate ACK sequence triggers multiplicative congestion window reduction ($W_{\max} \cdot 0.7$ in CUBIC). The maximum achievable steady-state TCP throughput under random packet loss $p$ is strictly bounded by the Mathis formula:
@@ -388,24 +408,22 @@ In standard Linux kernels, TCP defaults to CUBIC (`net.ipv4.tcp_congestion_contr
 $$BW \le \frac{\text{MSS}}{\text{RTT}} \times \frac{C}{\sqrt{p}}$$
 
 Where:
-- $\text{MSS} = 1340\text{ bytes} = 10,720\text{ bits}$ (inner MTU 1380 minus 40 bytes standard IPv4/TCP headers)
-- $\text{RTT} = 0.0548\text{ seconds}$ (54.8 ms physical round-trip transit between AWS `us-east-1` and `us-west-2`)
-- $C \approx 1.0$ (empirical coefficient for CUBIC with delayed ACKs)
+- $\text{MSS} = 1340\text{ bytes} = 10,720\text{ bits}$ (an assumed inner MTU of 1380 minus 40 bytes of IPv4/TCP headers; the WAN CSVs do not record the MSS)
+- $\text{RTT} = 0.0553\text{ seconds}$ (the 55.266 ms median idle baseline RTT of the 24 EC2 runs, `summary.csv`)
+- $C = \sqrt{3/2} \approx 1.22$ (the Mathis constant for periodic loss; the same inputs are used in [`motivation.md`](motivation.md))
 
 Evaluating this bound across injected loss rates:
-- **At 1% Loss ($p = 0.01$):** Predicted $BW \le \frac{10720}{0.0548} \times \frac{1.0}{\sqrt{0.01}} = 195,620 \times 10 = 1.96\text{ Mbit/s}$ (Measured WireGuard: **2.7 Mbit/s**)
-- **At 3% Loss ($p = 0.03$):** Predicted $BW \le \frac{10720}{0.0548} \times \frac{1.0}{\sqrt{0.03}} = 195,620 \times 5.77 = 1.13\text{ Mbit/s}$ (Measured WireGuard: **1.1 Mbit/s**)
-- **At 5% Loss ($p = 0.05$):** Predicted $BW \le \frac{10720}{0.0548} \times \frac{1.0}{\sqrt{0.05}} = 195,620 \times 4.47 = 0.87\text{ Mbit/s}$ (Measured WireGuard: **0.7 Mbit/s**)
+- **At 1% Loss ($p = 0.01$):** Predicted $BW \le \frac{10720}{0.0553} \times \frac{1.22}{\sqrt{0.01}} = 236,499 \times 10 = 2.36\text{ Mbit/s}$ (Measured WireGuard, median of 24 runs: **2.25 Mbit/s**)
+- **At 3% Loss ($p = 0.03$):** Predicted $BW \le \frac{10720}{0.0553} \times \frac{1.22}{\sqrt{0.03}} = 236,499 \times 5.77 = 1.37\text{ Mbit/s}$ (Measured WireGuard, median of 24 runs: **1.2 Mbit/s**)
+- **At 5% Loss ($p = 0.05$):** Predicted $BW \le \frac{10720}{0.0553} \times \frac{1.22}{\sqrt{0.05}} = 236,499 \times 4.47 = 1.06\text{ Mbit/s}$ (Measured WireGuard, median of 24 runs: **0.8 Mbit/s**)
+- **At 10% Loss ($p = 0.10$):** Predicted $BW \le \frac{10720}{0.0553} \times \frac{1.22}{\sqrt{0.10}} = 236,499 \times 3.16 = 0.75\text{ Mbit/s}$ (Measured WireGuard, median of 24 runs: **0.5 Mbit/s**)
 
-The measured WireGuard throughput under loss conforms with mathematical precision to the fundamental physical limits of loss-based TCP congestion control over high-latency paths.
+The measured WireGuard medians are below this bound at every loss rate: about 5% below at 1% loss, and about a third below at 10%.
 
 ##### 2. Why `yip` Avoids Mathis Window Collapse
 `yip` executes proactive in-flight Cauchy Reed-Solomon Forward Error Correction (RS-FEC) over GF(256) directly within the data plane. When the carrier network drops a UDP datagram, `yip` reconstructs the lost symbol using parity symbols from the same coding block before releasing the inner IP frame to the host TUN interface.
 
-To the host kernel's TCP stack, **no packet loss ever occurred (0.00% observed packet drop)** and **no out-of-order duplicate ACKs are generated** due to the ingress micro-reorder buffer. Consequently:
-- CUBIC never enters congestion avoidance or multiplicative window halving.
-- The sender's congestion window remains wide open at link capacity ($W \ge BDP$).
-- TCP sustains full wire throughput (349–372 Mbit/s) despite 1–5% active carrier impairment.
+When repair succeeds, the host TCP stack sees no loss for that packet. Repair does not always succeed: yip's goodput still falls with loss (median 128.05 Mbit/s at 1% to 68.65 Mbit/s at 5%, against 214.9 Mbit/s clean single-stream; median of 24 runs).
 
 ##### 3. BBR Congestion Control Considerations
 Unlike loss-based CUBIC, BBR (Bottleneck Bandwidth and Round-trip propagation time) estimates bandwidth from delivery rate filters and does not react to packet drops below its 20% loss threshold. However, BBR requires explicit host configuration (`sysctl net.ipv4.tcp_congestion_control = bbr`), is not default on standard Linux, Windows, macOS, or iOS clients, and suffers severe throughput collapse when competing with CUBIC on shared bottleneck queues. Evaluating with Linux default CUBIC demonstrates `yip`'s ability to protect un-tuned, out-of-the-box application TCP stacks.
@@ -418,15 +436,14 @@ Unlike loss-based CUBIC, BBR (Bottleneck Bandwidth and Round-trip propagation ti
 
 - **Primitives exercised (userspace):**
   - 8 pinned worker threads running unprivileged event loops with core isolation (`taskset -c 0-7`).
-  - Page-aligned `UmemPool` chunk allocator with configurable pre-faulting (`MAP_POPULATE`, 1,590 µs) versus lazy on-demand allocation (7.25 µs, **219.5x faster startup**), power-of-two circular descriptor queues (`FillRing`, `RxRing`, `TxRing`, `CompletionRing`), and per-core `UmemSlab` partitioning.
-  - Tunable `BatchUdpSocket` syscall burst sizing (32, 64, and 128 datagrams per syscall) amortizing kernel transitions under high packet rates.
+  - Page-aligned `UmemPool` chunk allocator with configurable pre-faulting (`MAP_POPULATE`) versus lazy on-demand allocation, power-of-two circular descriptor queues (`FillRing`, `RxRing`, `TxRing`, `CompletionRing`), and per-core `UmemSlab` partitioning.
   - Zero-copy in-place AEAD sealing (`seal_in_place` and `open_in_place_with_window`) inside pinned UMEM chunks.
 - **Concurrency & Workload:** 64 concurrent synthetic TCP streams generated in memory by `cargo bench --bench af_xdp_scale`, 60,000 1280-byte IPv4 packets per core.
 - **Parallel Crypto Worker Pool Architecture (PR #295 / Issue #252):**
-  - **Single-Stream Bottleneck Elimination:** Historically, single high-throughput TCP streams were constrained to ~2.35 Gbps because ChaCha20-Poly1305 AEAD sealing ran synchronously on the single worker thread servicing that flow. The parallel crypto worker pool (`OutboundCryptoPool` and `InboundCryptoPool`) decomposes AEAD operations across dedicated worker threads, eliminating the single-core cryptographic bottleneck.
+  - **Single-Stream Bottleneck Elimination:** Single TCP streams are bounded by one core because ChaCha20-Poly1305 AEAD sealing runs synchronously on the single worker thread servicing that flow. The parallel crypto worker pool (`OutboundCryptoPool`; `yipd` does not use `InboundCryptoPool`) moves AEAD sealing to dedicated worker threads. Measured in `yipd`, it was slower than inline crypto for one stream, so the default is 0.
   - **Intra-Flow ChaCha20-Poly1305 Sealing Across SPSC Worker Rings:** Plaintext payloads from TUN reads are dispatched round-robin across dedicated crypto worker threads via lock-free Single-Producer Single-Consumer (SPSC) rings. Workers execute vectorized ChaCha20-Poly1305 sealing in parallel without cross-core lock contention.
   - **In-Order Delivery via Sequence-Stamped Reorder Buffer:** Each outgoing task receives a monotonic sequence ID from `reserve_counters`. Completed ciphertexts deposit into per-worker completion rings and are retired in strict sequence by a `ReorderBuffer` prior to wire framing, ensuring zero out-of-order deliveries for single TCP streams.
-  - **Bounded Resident Memory Footprint:** The worker pool operates with pre-allocated, fixed-size buffers (`MAX_PACKET_LEN = 2048`), recycling descriptors through bounded ring queues. This enforces zero steady-state heap allocations on the packet path and guarantees that process resident set size (RSS) remains strictly below 50 MB even under multi-gigabit line-rate saturation.
+  - **Bounded Resident Memory Footprint:** The worker pool operates with pre-allocated, fixed-size buffers (`MAX_PACKET_LEN = 2048`), recycling descriptors through bounded ring queues. This avoids steady-state heap allocations on the packet path.
 - **Empirical Results (microbenchmark, not tunnel throughput):**
   - Peak: 40.27 Gbps at $3.933\text{ Mpps}$ across 8 worker threads.
   - Single worker: 8.68 Gbps ($0.848\text{ Mpps}$).
@@ -437,18 +454,14 @@ Unlike loss-based CUBIC, BBR (Bottleneck Bandwidth and Round-trip propagation ti
 The Local Network Namespace Parity testbed removes cross-cloud internet transit variance, allowing direct, deterministic side-by-side comparison between the Linux in-kernel WireGuard module and `yipd`.
 
 - **Host Platform & CPU Architecture:** AMD Ryzen 5 7640U w/ Radeon 760M Graphics (6 physical cores / 12 threads @ 4.30 GHz base / up to 4.90 GHz boost, 16 MB L3 cache, AVX-512 & AVX2 support), Linux 6.12 x86_64 multi-core system.
-- **Namespace Topology:** Two network namespaces (`wg_ns_a` ↔ `wg_ns_b`) interconnected via a high-speed virtual Ethernet (`veth`) pair (`10.44.0.1/24` ↔ `10.44.0.2/24`), `txqueuelen 10000`, underlay MTU 1500 bytes.
+- **Namespace Topology:** Two network namespaces (`wg_ns_a` ↔ `wg_ns_b`) interconnected via a high-speed virtual Ethernet (`veth`) pair (`10.44.0.1/24` ↔ `10.44.0.2/24`), no `txqueuelen` or MTU set by the harness.
 - **TCP Congestion Control:** Linux default CUBIC (`net.ipv4.tcp_congestion_control = cubic`), queuing discipline `fq_codel`.
 - **Interface Bindings & MTU Sizing:**
-  - Kernel WireGuard: `wg0` (`10.88.0.1/24` ↔ `10.88.0.2/24`), overlay MTU 1380 bytes.
-  - `yip` Daemon: `yip0` (`10.99.0.1/24` ↔ `10.99.0.2/24`), overlay MTU 1380 bytes, running release binary with AVX2 SIMD FEC and adaptive busy-polling.
+  - Kernel WireGuard: `wg0` (`10.88.0.1/24` ↔ `10.88.0.2/24`), default MTU.
+  - `yip` Daemon: `yip0` (`10.99.0.1/24` ↔ `10.99.0.2/24`), default MTU, release binary with AVX2 SIMD FEC on the default `epoll` driver (no busy-polling: that exists only for `io_uring`).
 - **Workload:** 4 concurrent TCP streams via `iperf3 -P 4` and 50-packet sub-millisecond ICMP pings.
-- **Loss Injection Methodology:** Symmetric packet loss (0%, 1%, 5%) injected with 5 ms delay per side (10 ms total round-trip time) via Linux Traffic Control: `tc qdisc add dev veth_b root netem loss X% delay 5ms`.
-- **Channel Degradation & Retention Results:**
-  - **At 0% Loss (Clean Baseline):** WireGuard achieves 2.71 Gbps; `yip` achieves 1.05 Gbps.
-  - **At 1% Loss:** WireGuard achieves 2.61 Gbps (96.3% retention, 2.0% TCP drop); `yip` achieves 0.98 Gbps (92.9% retention, **0.0% TCP drop**).
-  - **At 5% Loss:** WireGuard drops to **0.15 Gbps** (10.0% observed TCP packet loss, 94.5% throughput collapse); `yip` delivers **0.80 Gbps** (**76.2% goodput retention**, **0.0% observed TCP loss**).
-  - **Multiplier:** At 5% loss, `yip` delivers **5.33× higher goodput** than Linux kernel WireGuard while maintaining a tighter tail latency (P99 = 5.39 ms).
+- **Loss Injection Methodology:** Symmetric packet loss (0%, 1%, 5%) on both veth ends via Linux Traffic Control, with no added delay: `tc qdisc replace dev <veth> root netem loss X%`.
+- **Results:** Pending: re-run with committed output. The only record is a table typed into `RESULTS.md` from one run of `run-netns-wireguard-comp.sh`, with no raw file committed, so no figures from it are published here (#561).
 
 ---
 
@@ -503,7 +516,7 @@ Galois Field multiplication cannot be executed with standard integer multiply in
 | **AVX-512BW** | 2.00 µs | 59.85 Gbps | 41.73× | 142.9 ns / packet |
 | **Hardware GFNI** | **1.71 µs** | **70.21 Gbps** | **48.95×** | **122.1 ns / packet** |
 
-Under AVX2 and GFNI, the per-packet compute cost of Reed-Solomon parity generation drops to **~122–134 ns**. Parity encoding requires less than 2% of a single CPU core at 10 Gbps line rates.
+Under AVX2 and GFNI, the per-packet compute cost of Reed-Solomon parity generation drops to **~122–134 ns**.
 
 ### Systematic Cauchy RS-FEC vs. Rateless RLNC Benchmark
 
@@ -518,7 +531,7 @@ In addition to Cauchy Reed-Solomon coding, `yip` incorporates a streaming **Rate
 | **Rateless RLNC** | Window $W = 32$, 1500 B | 1,400.9 ns | 0.71 Mpps | 8.57 Gbps |
 | **Cauchy RS-FEC** | $K = 32, R = 4$, 1500 B | 1,378.4 ns | 0.72 Mpps | 8.70 Gbps |
 
-RLNC generation operates within 2–14% of Cauchy RS performance while unlocking rateless fountain properties (producing an unbounded stream of linearly independent parity symbols on demand without fixed block constraints).
+RLNC generation operates within 2–14% of Cauchy RS performance while unlocking rateless fountain properties (producing an unbounded stream of linearly independent parity symbols on demand without fixed block constraints). RLNC is library-only: `yipd` does not use it.
 
 ### Zero-Copy In-Place AEAD & Ring Buffer Latencies
 
@@ -529,7 +542,6 @@ The data plane hot loop ([`crates/yip-io/src/af_xdp.rs`](../crates/yip-io/src/af
 | **UMEM Chunk Alloc/Free** | 654.63 Mops/s | **1.53 ns / op** | Bitwise free-list cycling, zero locks |
 | **Circular Ring Push/Pop** | 1,095.43 Mops/s | **0.91 ns / op** | Power-of-two mask indexing |
 | **Zero-Copy ChaCha20-Poly1305** | 0.910 Mpps | **1,099.29 ns / pkt** | In-place seal + open within UMEM chunk |
-| **SipHash-1-3 Authentication Pre-Filter** | 59.6 Mpps | **16.76 ns / pkt** | Immediate drops of invalid spoofed packets |
 
 ---
 
@@ -554,7 +566,7 @@ RUSTFLAGS="-C target-cpu=native" cargo build --release --workspace
 ```
 
 > [!WARNING]
-> Benchmarking a debug build (`cargo build`) will misrepresent performance by up to 75×. The Galois Field matrix multiplication, AEAD pipelines, and SIMD loops must be compiled with `--release`.
+> Benchmarking a debug build (`cargo build`) misrepresents performance badly. The Galois Field matrix multiplication, AEAD pipelines, and SIMD loops must be compiled with `--release`.
 
 ### Hot-Path & Kernel-Bypass Microbenchmarks
 
@@ -598,14 +610,9 @@ Microbenchmarking `FecReassembler::push()` with Criterion compares the zero-allo
 
 #### AF_XDP Kernel-Bypass Per-Core Slab Scaling
 
-Microbenchmarking `af_xdp_scale` (`cargo bench -p yip-bench --bench af_xdp_scale -- --nocapture`) verifies that partitioning a single shared `UmemPool` into disjoint per-core `UmemSlab`s eliminates centralized free-list contention, yielding linear multi-worker scaling without cache line bouncing. This is a userspace microbenchmark, not the `driver=xdp` data path (#531).
+Microbenchmarking `af_xdp_scale` (`cargo bench -p yip-bench --bench af_xdp_scale -- --nocapture`) compares a single shared `UmemPool` with disjoint per-core `UmemSlab`s. This is a userspace microbenchmark, not the `driver=xdp` data path (#531).
 
-| Metric / Scenario | Baseline | UmemSlab + Vectorized Rings | Improvement |
-| :--- | :--- | :--- | :--- |
-| **Circular Rings Throughput (Batch 32)** | 1,438 Mops/s (0.70 ns/op) | **4,057 Mops/s (0.25 ns/op)** | **2.8× faster** (-64.3% latency) |
-| **Ring-to-Ring Batch Recycling (Batch 32)** | Single-chunk loop | **1,063 Mops/s (0.94 ns/op)** | Direct ring transfer |
-| **8-Worker Aggregate Scaling** | 17.17 Gbps (1.677 Mpps) | **19.60 Gbps (1.914 Mpps)** | **+2.43 Gbps** (microbenchmark throughput, not line rate) |
-| **Packet Drops / Out-of-Order** | 0 drops / 0 OOO | **0 drops / 0 OOO** | Strict FIFO ordering preserved |
+No run of this slab comparison is committed, so no figures are published for it (#561). Run the command above to measure it.
 
 ### Local Network Namespace Netem Integration Tests
 
@@ -643,8 +650,9 @@ $EDITOR wan.env   # Specify HOST_A, HOST_B, SSH_KEY, and user
 # Execute the complete automated benchmark matrix
 ./run-wan-bench.sh
 
-# Collect results, append to history.csv, and update RESULTS.md
-./collect.sh
+# Collect this run's results (the folder run-wan-bench.sh named), append to
+# history.csv, and update RESULTS.md
+./collect.sh "$(cat results/.current-run)"
 
 # Teardown tunnels and clean up network namespaces
 ./teardown.sh
@@ -658,7 +666,7 @@ The vector charts embedded across the documentation are generated by a standalon
 # Validate that existing SVGs match the verified datasets
 python3 crates/yip-bench/generate-graphs.py --check
 
-# Regenerate all SVGs from crates/yip-bench/wan/results/history.csv
+# Regenerate all SVGs from crates/yip-bench/wan/results/summary.csv
 python3 crates/yip-bench/generate-graphs.py
 ```
 
@@ -683,19 +691,15 @@ net.core.wmem_max = 16777216
 net.core.netdev_max_backlog = 10000
 ```
 
-In your `yip` configuration file ([`example.config`](../example.config)), ensure socket buffers match:
+`yipd` has no socket-buffer or batch-size config keys; the driver is chosen with `driver` ([`example.config`](../example.config)):
 
-```toml
-[driver]
-kind = "epoll"
-rx_buffer_size = 4194304  # 4MB userspace socket buffer
-tx_buffer_size = 4194304
-batch_size = 32           # Opportunistic sendmmsg/recvmmsg batching
+```ini
+driver = epoll
 ```
 
 ### AF_XDP Driver & UMEM Memory Alignment
 
-`driver=xdp` (or `xdp=true`, `--xdp`) is opt-in and experimental (#531). Each RX queue of `xdp_ifname` gets an AF_XDP socket with a 16 MiB UMEM (4096 chunks of 4 KiB), so match the queue count (`ethtool -L`) to `shards`. See [02-configuration.md](02-configuration.md#af_xdp-data-path-driverxdp) for what it bypasses and [06-troubleshooting.md](06-troubleshooting.md) for checking it.
+`driver=xdp` (or `xdp=true`, `--xdp`) is opt-in (#537); in copy mode it is slower than the kernel socket. Each RX queue of `xdp_ifname` gets an AF_XDP socket with a 16 MiB UMEM (4096 chunks of 4 KiB), so match the queue count (`ethtool -L`) to `shards`. See [02-configuration.md](02-configuration.md#af_xdp-data-path-driverxdp) for what it bypasses and [06-troubleshooting.md](06-troubleshooting.md) for checking it.
 
 ### CPU Core Pinning, NUMA Node Binding & IRQ Affinity
 
@@ -710,33 +714,3 @@ To eliminate inter-core cache-line bouncing and lock-free ring thrashing:
    ```bash
    numactl --cpunodebind=0 --membind=0 yipd /etc/yip/node.config
    ```
-
----
-
-## OpenZiti Contender Loss-Sweep Baseline (`netns` `veth` + `tc netem`)
-
-OpenZiti (`ziti v2.0.9` controller/router + `ziti-edge-tunnel v1.20.0`) is integrated into [`crates/yip-bench/setup-contenders.sh`](../crates/yip-bench/setup-contenders.sh) (`--openziti`) and [`crates/yip-bench/tests/run-iperf-compare.sh`](../crates/yip-bench/tests/run-iperf-compare.sh). Measured locally in isolated Linux network namespaces over a `veth` pair with symmetric `tc netem` (`delay 5ms`, `loss X%`, `iperf3 -t 8`, single-stream `cubic` TCP and `2G` UDP):
-
-| Loss (`netem`) | TCP Goodput | UDP Goodput | CPU % | RAM (MB) |
-| :---: | :---: | :---: | :---: | :---: |
-| **0%** | 875.5 Mbit/s | 374.1 Mbit/s | 48.3% | 187.8 MB |
-| **1%** | 18.4 Mbit/s | 16.7 Mbit/s | 24.6% | 187.6 MB |
-| **3%** | 8.1 Mbit/s | 7.5 Mbit/s | 20.1% | 181.7 MB |
-| **5%** | 4.5 Mbit/s | 5.4 Mbit/s | 20.3% | 181.8 MB |
-| **10%** | 1.5 Mbit/s | 1.2 Mbit/s | 26.7% | 184.2 MB |
-
-Because OpenZiti's edge router / tunnel link runs over TLS/TCP, injected underlay packet loss triggers head-of-line blocking and CUBIC congestion-window collapse (dropping from 875.5 Mbit/s at 0% loss to 18.4 Mbit/s at 1% loss). By contrast, `yip` reconstructs lost symbols in-flight via Cauchy RS-FEC without stalling the inner TCP stream. Note that OpenZiti IPv6 interception requires a bracketed `host.v1` target (`[fd00:31::1]`) and a ULA source address on `ziti0`.
-
----
-
-## Netmaker Contender Loss-Sweep Baseline (`netns` `veth` + `tc netem`)
-
-Netmaker (`netmaker v1.8.0` + `netclient v1.8.0` + `mosquitto` MQTT broker) is integrated into [`crates/yip-bench/setup-contenders.sh`](../crates/yip-bench/setup-contenders.sh) (`--netmaker`) and [`crates/yip-bench/tests/run-iperf-compare.sh`](../crates/yip-bench/tests/run-iperf-compare.sh). Measured locally in isolated Linux network namespaces over a `veth` pair with symmetric `tc netem` (`delay 5ms`, `loss X%`, `iperf3 -t 8`, single-stream `cubic` TCP and `2G` UDP):
-
-| Loss (`netem`) | IPv4 TCP Goodput | IPv6 TCP Goodput | UDP Goodput (IPv4) | CPU % | RAM (MB) |
-| :---: | :---: | :---: | :---: | :---: | :---: |
-| **0%** | 2,075.8 Mbit/s | 2,035.2 Mbit/s | 1,995.7 Mbit/s | 40.3% | 44.2 MB |
-| **1%** | 12.6 Mbit/s | 9.9 Mbit/s | 1,874.9 Mbit/s | 36.8% | 45.1 MB |
-| **3%** | 5.9 Mbit/s | 6.5 Mbit/s | 1,934.2 Mbit/s | 37.8% | 45.6 MB |
-| **5%** | 4.3 Mbit/s | 4.2 Mbit/s | 1,888.9 Mbit/s | 44.8% | 44.4 MB |
-| **10%** | 1.3 Mbit/s | 1.4 Mbit/s | 1,703.9 Mbit/s | 32.3% | 44.8 MB |

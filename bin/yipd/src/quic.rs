@@ -611,6 +611,7 @@ impl QuicEndpoint {
         let splittable = matches!(
             bytes.first(),
             Some(&t) if t == PacketType::HandshakeInit as u8
+                || t == PacketType::HandshakeInitCookie as u8
                 || t == PacketType::HandshakeResp as u8
                 || t == PacketType::EncryptedControl as u8
         );
@@ -809,6 +810,9 @@ pub fn run_quic(
     let mut tun_batch = Vec::new();
 
     loop {
+        if manager.should_stop() {
+            return Ok(());
+        }
         let now = Instant::now();
         let mut out: Vec<OutPacket> = Vec::new();
 
@@ -878,8 +882,15 @@ pub fn run_quic(
 
         // 8. Put everything on the wire.
         for p in &out {
-            let _ = sock.send_to(&p.bytes, p.dst);
+            send_packet(&sock, p);
         }
+    }
+}
+
+/// Send one packet; one that cannot be sent is dropped and counted.
+fn send_packet(sock: &UdpSocket, p: &OutPacket) {
+    if let Err(e) = sock.send_to(&p.bytes, p.dst) {
+        yip_io::send_error::note_dropped(&e, 1);
     }
 }
 
@@ -908,15 +919,30 @@ fn recv_all_udp(
     now: Instant,
     out: &mut Vec<OutPacket>,
 ) -> io::Result<()> {
+    drain_udp_with(
+        |buf| sock.recv_from(buf),
+        |from, bytes| qe.handle_datagram(now, from, bytes, out),
+    )
+}
+
+/// [`recv_all_udp`]'s loop: `recv` until it would block, handing each
+/// datagram to `handle`.
+fn drain_udp_with(
+    mut recv: impl FnMut(&mut [u8]) -> io::Result<(usize, SocketAddr)>,
+    mut handle: impl FnMut(SocketAddr, BytesMut),
+) -> io::Result<()> {
     let mut buf = [0u8; MAX_WIRE_DATAGRAM];
+    let mut errors = yip_io::send_error::RecvErrors::new();
     // Bounded, like `drain_tun`, so that neither source starves the other.
     for _ in 0..yip_io::poll::MAX_UDP_BATCHES_PER_WAKE * yip_io::MAX_DATAGRAM_BATCH {
-        match sock.recv_from(&mut buf) {
+        match recv(&mut buf) {
             Ok((n, from)) => {
-                qe.handle_datagram(now, from, BytesMut::from(&buf[..n]), out);
+                errors.received();
+                handle(from, BytesMut::from(&buf[..n]));
             }
             Err(e) if e.kind() == io::ErrorKind::WouldBlock => return Ok(()),
-            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            // Interrupted, or another error that leaves the socket usable.
+            Err(e) if errors.soft(&e) => continue,
             Err(e) => return Err(e),
         }
     }
@@ -958,6 +984,78 @@ fn drain_tun(
 mod tests {
     use super::*;
     use std::time::Duration;
+
+    /// An empty socket ends the drain at the first receive: it does not
+    /// spin to the bound on would-block.
+    #[test]
+    fn drain_udp_stops_at_the_first_would_block() {
+        let mut calls = 0;
+        let mut handled = 0;
+        let r = drain_udp_with(
+            |_| {
+                calls += 1;
+                Err(io::Error::from_raw_os_error(libc::EAGAIN))
+            },
+            |_, _| handled += 1,
+        );
+        assert!(r.is_ok());
+        assert_eq!((calls, handled), (1, 0));
+    }
+
+    /// A socket that never runs dry is read at most
+    /// `MAX_UDP_BATCHES_PER_WAKE * MAX_DATAGRAM_BATCH` times per wake, so the
+    /// TUN side still gets its turn.
+    #[test]
+    fn drain_udp_stops_after_its_bound() {
+        use yip_io::{poll::MAX_UDP_BATCHES_PER_WAKE as B, MAX_DATAGRAM_BATCH as D};
+        // Else a bound of `B + D` would pass too.
+        assert_ne!(B * D, B + D);
+        let from: SocketAddr = "192.0.2.1:443".parse().unwrap();
+        let mut calls = 0;
+        let mut handled = 0;
+        let r = drain_udp_with(
+            |_| {
+                calls += 1;
+                Ok((1, from))
+            },
+            |_, _| handled += 1,
+        );
+        assert!(r.is_ok());
+        assert_eq!((calls, handled), (B * D, B * D));
+    }
+
+    /// An interrupted receive is retried, each datagram handed on, and an
+    /// error that leaves the socket unusable ends the drain with it.
+    #[test]
+    fn drain_udp_retries_soft_errors_and_returns_hard_ones() {
+        let from: SocketAddr = "192.0.2.1:443".parse().unwrap();
+        let mut script = vec![
+            Err(io::Error::from_raw_os_error(libc::EINTR)),
+            Ok(3),
+            Err(io::Error::from_raw_os_error(libc::EAGAIN)),
+        ]
+        .into_iter();
+        let mut calls = 0;
+        let mut got = Vec::new();
+        let r = drain_udp_with(
+            |buf| {
+                calls += 1;
+                let n = script.next().unwrap()?;
+                buf[..n].copy_from_slice(b"abc");
+                Ok((n, from))
+            },
+            |src, b| got.push((src, b.to_vec())),
+        );
+        assert!(r.is_ok());
+        assert_eq!(calls, 3);
+        assert_eq!(got, vec![(from, b"abc".to_vec())]);
+
+        let r = drain_udp_with(
+            |_| Err(io::Error::from_raw_os_error(libc::EBADF)),
+            |_, _| panic!("nothing to hand on"),
+        );
+        assert_eq!(r.unwrap_err().raw_os_error(), Some(libc::EBADF));
+    }
 
     /// An in-process client+server pair driven synchronously (no real sockets,
     /// no netns): packets are shuttled by destination address, `now` advances
@@ -1417,6 +1515,8 @@ mod tests {
 
             for (ptype, len) in [
                 (PacketType::HandshakeInit, 1336usize),
+                // #566: an Init rebuilt with a cookie is 24 bytes longer.
+                (PacketType::HandshakeInitCookie, 1360),
                 (PacketType::HandshakeResp, 1196),
                 // A gossip frame holding one record with a post-quantum cert.
                 (PacketType::EncryptedControl, 1520),
@@ -1467,6 +1567,15 @@ mod tests {
             let first = ids(&mut pair);
             assert!(first.len() > 1 && first.iter().all(|&id| id == first[0]));
             assert_eq!(ids(&mut pair), first, "a retransmit reuses the id");
+
+            // #566: a cookie reply is small and goes whole.
+            let mut cookie = vec![0x22u8; yip_wire::cookie::COOKIE_REPLY_LEN];
+            cookie[0] = PacketType::HandshakeCookie as u8;
+            pair.recvd.clear();
+            pair.send_client_yip(&cookie)
+                .expect("a cookie reply goes whole");
+            pair.run(30);
+            assert!(pair.recvd.iter().any(|(_, b)| *b == cookie));
 
             // Anything else still goes whole, or not at all: data, and a
             // `HandshakeFrag` (already split by `PeerManager`, never re-split).
@@ -1604,6 +1713,37 @@ mod tests {
         adopt_first_mds(&mut pm, &mut symbol_set, &[1162]);
         assert_eq!(pm.data_symbol(), (quic_symbol_size(1000), true));
         assert_eq!(pm.control_bucket(), 1000);
+    }
+
+    /// An earlier send's error does not end the receive, an unusable socket
+    /// does, and a packet that cannot be sent is counted.
+    #[test]
+    fn udp_errors_of_the_quic_loop() {
+        let sock = UdpSocket::bind("127.0.0.1:0").unwrap();
+        sock.set_nonblocking(true).unwrap();
+        let mut qe = QuicEndpoint::with_endpoint_config(EndpointConfig::default());
+        let mut out = Vec::new();
+        let before = yip_io::send_error::dropped_total();
+        send_packet(
+            &sock,
+            &OutPacket {
+                dst: "255.255.255.255:9".parse().unwrap(),
+                bytes: b"x".to_vec(),
+            },
+        );
+        assert!(yip_io::send_error::dropped_total() > before);
+
+        // An address no other test binds.
+        let closed = UdpSocket::bind("127.0.0.97:0").unwrap();
+        sock.connect(closed.local_addr().unwrap()).unwrap();
+        drop(closed);
+        sock.send(b"x").unwrap();
+        recv_all_udp(&sock, &mut qe, Instant::now(), &mut out).expect("goes on");
+
+        let null = std::fs::File::open("/dev/null").unwrap();
+        let null = UdpSocket::from(std::os::fd::OwnedFd::from(null));
+        let e = recv_all_udp(&null, &mut qe, Instant::now(), &mut out).unwrap_err();
+        assert_eq!(e.raw_os_error(), Some(libc::ENOTSOCK));
     }
 
     /// `run_quic` returns the error when it cannot watch its fds, rather

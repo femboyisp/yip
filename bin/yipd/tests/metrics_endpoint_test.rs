@@ -666,11 +666,15 @@ fn test_metrics_registry_cached_peer_stats_fallback_in_http_scraper() {
         rx_packets: 24,
         fec_recovered: 5,
         transport: "Direct UDP".to_string(),
-        rtt_ms: Some(15),
+        rtt_ms: Some(15.0),
         fec_ratio_pct: 3,
         cert_status: "CA valid".to_string(),
         alias: None,
+        controller_name: None,
         allowed_ips: Vec::new(),
+        name: None,
+        name_source: None,
+        name_collision: false,
     };
     registry.update_peer_stats(vec![peer]);
 

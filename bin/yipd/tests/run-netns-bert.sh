@@ -92,7 +92,6 @@ pq_public_key=$(key "$GEN_B" pq_public)
 listen=${VETH_A_IP}:${PORT}
 peer_endpoint=${VETH_B_IP}:${PORT}
 device=${TUN_DEV}
-initiate=false
 control_socket=${CTL_A}
 bert_allow=true
 bert_max_rate_kbps=${RATE_KBPS}
@@ -106,7 +105,6 @@ pq_public_key=$(key "$GEN_A" pq_public)
 listen=${VETH_B_IP}:${PORT}
 peer_endpoint=${VETH_A_IP}:${PORT}
 device=${TUN_DEV}
-initiate=true
 control_socket=${CTL_B}
 EOF
 

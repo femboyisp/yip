@@ -161,6 +161,7 @@ impl PeerManager {
                 init_pkt: init_pkt.clone(),
                 started_ms: now_ms,
                 last_sent_ms: now_ms,
+                sent_us: (self.ping_clock)(),
                 retry_ms,
                 target,
             });
@@ -244,7 +245,7 @@ impl PeerManager {
     /// Trigger immediate on-demand session rekeying for a peer without traffic interruption (#185).
     pub fn trigger_rekey(&mut self, target: &str, now_ms: u64) -> Result<String, String> {
         let idx = self
-            .find_peer_index_by_id(target)
+            .peer_index_for_command(target)?
             .ok_or_else(|| format!("peer '{target}' not found in mesh routing table"))?;
 
         let relay = self.peers[idx].relay;
@@ -341,6 +342,7 @@ impl PeerManager {
                     init_pkt: init_pkt.clone(),
                     started_ms: now_ms,
                     last_sent_ms: now_ms,
+                    sent_us: (self.ping_clock)(),
                     retry_ms,
                     target: target_ep,
                 });
@@ -402,7 +404,9 @@ impl PeerManager {
     /// 3. `!self.accept_fresh_init(idx, &init_ts)` (#34): `init_ts` is not
     ///    strictly newer than the greatest label we have accepted from this
     ///    peer in a session-building Init — a stale/replayed Init, or a
-    ///    backwards-clock peer. SILENT DROP (`DispatchOut::None`): unlike the
+    ///    backwards-clock peer. Direct: answered with a cookie (#566), which
+    ///    lets a backwards-clock peer through on its retry; relayed: SILENT
+    ///    DROP (`DispatchOut::None`). Unlike the
     ///    retired age gate, this does NOT fall back to resending
     ///    `cached_resp` — a stale-ts Init is either an attacker replay or a
     ///    clock regression, and either way it gets no reply. Case 1 above
@@ -433,6 +437,8 @@ impl PeerManager {
         resp_pkt: Vec<u8>,
         init_ts: [u8; 12],
         init_eph: [u8; 32],
+        cookie_issued: Option<u64>,
+        init_len: usize,
         now_ms: u64,
     ) -> DispatchOut<'_> {
         self.rekey_init_core(
@@ -441,6 +447,8 @@ impl PeerManager {
             resp_pkt,
             init_eph,
             init_ts,
+            cookie_issued,
+            init_len,
             src,
             false,
             now_ms,
@@ -468,6 +476,8 @@ impl PeerManager {
         resp_pkt: Vec<u8>,
         init_eph: [u8; 32],
         init_ts: [u8; 12],
+        cookie_issued: Option<u64>,
+        init_len: usize,
         direct_src: SocketAddr,
         via_relay: bool,
         now_ms: u64,
@@ -479,6 +489,7 @@ impl PeerManager {
         };
 
         if self.peers[idx].cached_resp_init_eph == Some(init_eph) {
+            self.note_repeated_init(idx, init_ts, cookie_issued, now_ms);
             return match self.peers[idx].cached_resp.clone() {
                 Some(resp) => {
                     self.egress.clear();
@@ -507,6 +518,7 @@ impl PeerManager {
         };
 
         if let Some(cached) = epochs.answer_init_again(&init_eph, now_ms) {
+            self.note_repeated_init(idx, init_ts, cookie_issued, now_ms);
             self.egress.clear();
             self.push_rekey_egress(
                 idx,
@@ -531,8 +543,18 @@ impl PeerManager {
         // `handle_rekey_init`'s doc comment (case 3) for why this is a
         // silent drop rather than the retired age gate's cached-resp
         // fallback.
-        if !self.accept_fresh_init(idx, &init_ts) {
-            return DispatchOut::None;
+        //
+        // #566: on the direct path the miss may be answered with a cookie
+        // instead (`cookie_on_stale`), which a valid one echoed inside msg1 then stands in for
+        // (see `init_ts_gate`): a peer whose clock went back can rekey. A
+        // relayed Init's source is the relay, which a cookie cannot vouch
+        // for, so it stays a silent drop.
+        let verdict = self.init_ts_gate(idx, &init_ts, cookie_issued);
+        if verdict == super::handshake::InitTs::Miss {
+            if via_relay {
+                return DispatchOut::None;
+            }
+            return self.answer_stale_init(direct_src, &init_eph, init_len, now_ms);
         }
 
         // NOTE: `session_obf_key` (the outer anti-DPI wrap key, keyed off
@@ -567,7 +589,7 @@ impl PeerManager {
         }
         // #34: record the accepted label so a replay of this same round (or
         // anything older) can never be re-accepted.
-        self.peers[idx].last_accepted_init_ts = Some(init_ts);
+        self.record_accepted_init(idx, init_ts, verdict, now_ms);
 
         self.egress.clear();
         self.push_rekey_egress(
@@ -674,6 +696,8 @@ impl PeerManager {
             rk.target
         };
 
+        // Read before `read_response` consumes the handshake.
+        let first_init = rk.hs.cookie_rebuilds() == 0;
         let (established, responder_payload) = match rk.hs.read_response(dg) {
             Ok(t) => t,
             Err(e) => {
@@ -698,7 +722,11 @@ impl PeerManager {
         if !via_relay {
             self.learn_reflexive(idx, observed, now_ms);
         }
-        self.peers[idx].rtt_ms = Some(now_ms.saturating_sub(rk.last_sent_ms) as u32);
+        // Only a rekey Init sent once, and not rebuilt for a cookie, times
+        // a round trip (#558); otherwise the RTT measured before stays.
+        if first_init && rk.last_sent_ms == rk.started_ms {
+            self.record_rtt(idx, Some((self.ping_clock)().saturating_sub(rk.sent_us)));
+        }
 
         let conn_tag = conn_tag_from_keys(&established.auth_key, &established.hp_key);
         let mut dp = Box::new(DataPlane::new(
@@ -1007,6 +1035,7 @@ mod tests {
                 init_pkt: init_pkt.clone(),
                 started_ms: 100,
                 last_sent_ms: 100,
+                sent_us: 0,
                 retry_ms: 1000,
                 target: ep_b,
             });
@@ -1135,6 +1164,7 @@ mod tests {
                 init_pkt: init_pkt.clone(),
                 started_ms: 100,
                 last_sent_ms: 100,
+                sent_us: 0,
                 retry_ms: 1000,
                 target: ep_b,
             });
@@ -1264,6 +1294,7 @@ mod tests {
                 init_pkt: init_pkt.clone(),
                 started_ms: 100,
                 last_sent_ms: 100,
+                sent_us: 0,
                 retry_ms: 1000,
                 target: ep_b,
             });
@@ -1394,10 +1425,12 @@ mod tests {
             &init_payload_with_ts(t_stale, &[]),
         )
         .unwrap();
-        match pm_b.on_udp(ep_a, &init_pkt_stale, 100_000) {
-            DispatchOut::None => {}
-            _ => panic!("a stale-ts rekey Init must be dropped"),
-        }
+        let out = pm_b.on_udp(ep_a, &init_pkt_stale, 100_000);
+        assert_cookie_reply_only(
+            &out,
+            ep_a,
+            "a stale-ts rekey Init gets at most a cookie (#566)",
+        );
         assert_eq!(
             pm_b.peers[0].last_accepted_init_ts,
             Some(t_fresh),
@@ -1503,6 +1536,7 @@ mod tests {
                 init_pkt: init_pkt.clone(),
                 started_ms: 100,
                 last_sent_ms: 100,
+                sent_us: 0,
                 retry_ms: 1000,
                 target: ep_b,
             });

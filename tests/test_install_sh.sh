@@ -209,6 +209,9 @@ b|-rf|p%s%n|b\\x|e${ESC}[31m"
         fail "install.sh accepted a state dir with root-owned entries"
     fi
     getent passwd yip-ctrl >/dev/null 2>&1 || { echo "$OUTPUT_ROOT"; fail "the yip-ctrl user was not created"; }
+    for g in yip yip-operators; do
+        getent group "$g" >/dev/null 2>&1 || { echo "$OUTPUT_ROOT"; fail "the $g group was not created"; }
+    done
     check_refusal install.sh "$OUTPUT_ROOT"
     printf '%s\n' "$OUTPUT_ROOT" | grep -F "The binaries are in /usr/local/bin" >/dev/null \
         || { echo "$OUTPUT_ROOT"; fail "install.sh did not say what it had installed"; }

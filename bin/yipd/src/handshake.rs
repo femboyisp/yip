@@ -47,7 +47,22 @@ pub enum PacketType {
     /// hand each packet to the shard its counter belongs to. Never used with
     /// obfuscation, whose own types start at 7.
     SteeredData = 9,
+    /// A responder's stateless cookie reply to an Init (#566): sent instead
+    /// of a `HandshakeResp` under load or on a timestamp miss. See
+    /// [`yip_wire::cookie`].
+    HandshakeCookie = 10,
+    /// An Init that echoes a cookie: the cookie in the clear, then msg1,
+    /// whose payload carries it again (#566).
+    HandshakeInitCookie = 11,
 }
+
+const _: () =
+    assert!(PacketType::HandshakeCookie as u8 == yip_wire::cookie::PACKET_TYPE_HANDSHAKE_COOKIE);
+const _: () = assert!(
+    PacketType::HandshakeInitCookie as u8 == yip_wire::cookie::PACKET_TYPE_HANDSHAKE_INIT_COOKIE
+);
+const _: () = assert!(yip_wire::cookie::COOKIE_LEN == yip_crypto::cookie::COOKIE_LEN);
+const _: () = assert!(yip_wire::cookie::COOKIE_REPLY_TAG_LEN == yip_crypto::cookie::COOKIE_TAG_LEN);
 
 // ── established session ───────────────────────────────────────────────────────
 
@@ -171,9 +186,10 @@ pub fn run_initiator_with_kem(
 
     // Build the outgoing init message once; we may send it multiple times.
     let msg1 = handshake.write_message(&[]).map_err(crypto_err)?;
-    let mut init_pkt = Vec::with_capacity(1 + msg1.len());
+    let mut init_pkt = Vec::with_capacity(1 + msg1.len() + yip_wire::cookie::MAC1_LEN);
     init_pkt.push(PacketType::HandshakeInit as u8);
     init_pkt.extend_from_slice(&msg1);
+    seal_init(&mut init_pkt, peer_pub);
 
     sock.set_read_timeout(Some(RETRY_TIMEOUT))?;
 
@@ -418,8 +434,24 @@ pub fn tai64n_sub_duration(
 /// the responder prior to decapsulation.
 pub const MAX_INIT_CERT_LEN: usize = 2048;
 
-/// Build the msg1 Noise payload: the anti-replay TAI64N label followed by the
-/// (optional) membership cert. Empty `cert` (2a/2b) yields a 12-byte payload.
+/// Length of the form byte that leads every msg1 payload (#566).
+pub const INIT_FORM_LEN: usize = 1;
+
+/// Form byte of a plain Init's msg1 payload: `form ‖ ts ‖ cert`.
+pub const INIT_FORM_PLAIN: u8 = 0;
+
+/// Form byte of the msg1 payload of an Init that echoes a cookie:
+/// `form ‖ ts ‖ cookie ‖ cert`.
+pub const INIT_FORM_COOKIE: u8 = 1;
+
+/// Build the msg1 Noise payload: the form byte ([`INIT_FORM_PLAIN`]), the
+/// anti-replay TAI64N label, then the (optional) membership cert. Empty
+/// `cert` (2a/2b) yields a 13-byte payload.
+///
+/// The outer packet type is not authenticated (anyone holding the
+/// responder's public key can recompute `mac1`), so the encrypted payload
+/// says which form it has, and a responder drops an Init whose payload
+/// form does not match its outer type (#566).
 pub fn frame_init_payload(cert: &[u8]) -> Vec<u8> {
     assert!(
         cert.len() <= MAX_INIT_CERT_LEN,
@@ -427,18 +459,77 @@ pub fn frame_init_payload(cert: &[u8]) -> Vec<u8> {
         cert.len(),
         MAX_INIT_CERT_LEN
     );
-    let mut out = Vec::with_capacity(TAI64N_LEN + cert.len());
+    let mut out = Vec::with_capacity(INIT_FORM_LEN + TAI64N_LEN + cert.len());
+    out.push(INIT_FORM_PLAIN);
     out.extend_from_slice(&now_tai64n());
     out.extend_from_slice(cert);
     out
 }
 
-/// Split a received msg1 payload into `(ts_label, cert_remainder)`.
-/// `None` (fail-closed) if it is shorter than the 12-byte label.
+/// Split a plain Init's msg1 payload into `(ts_label, cert_remainder)`.
+/// `None` (fail-closed) if it does not start with [`INIT_FORM_PLAIN`] or
+/// is too short to hold the label.
 pub fn parse_init_payload(payload: &[u8]) -> Option<([u8; TAI64N_LEN], &[u8])> {
-    let ts: [u8; TAI64N_LEN] = payload.get(..TAI64N_LEN)?.try_into().ok()?;
-    Some((ts, &payload[TAI64N_LEN..]))
+    let (&form, rest) = payload.split_first()?;
+    if form != INIT_FORM_PLAIN {
+        return None;
+    }
+    let ts: [u8; TAI64N_LEN] = rest.get(..TAI64N_LEN)?.try_into().ok()?;
+    Some((ts, &rest[TAI64N_LEN..]))
 }
+
+/// The msg1 payload of an Init that echoes a cookie (#566): the form byte
+/// ([`INIT_FORM_COOKIE`]), the TAI64N label, the cookie, then the
+/// (optional) membership cert. The cookie rides inside the encrypted
+/// payload too, sealed under keys only the holder of the initiator's
+/// static key can make, so echoing it proves more than owning the source
+/// address.
+pub fn frame_init_payload_with_cookie(cookie: &yip_crypto::cookie::Cookie, cert: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(INIT_FORM_LEN + TAI64N_LEN + cookie.len() + cert.len());
+    out.push(INIT_FORM_COOKIE);
+    out.extend_from_slice(&now_tai64n());
+    out.extend_from_slice(cookie);
+    out.extend_from_slice(cert);
+    out
+}
+
+/// Split the msg1 payload of an Init that echoes a cookie into
+/// `(ts_label, cookie, cert_remainder)`. `None` if it does not start with
+/// [`INIT_FORM_COOKIE`] or is too short.
+pub fn parse_init_payload_with_cookie(
+    payload: &[u8],
+) -> Option<([u8; TAI64N_LEN], yip_crypto::cookie::Cookie, &[u8])> {
+    let (&form, rest) = payload.split_first()?;
+    if form != INIT_FORM_COOKIE {
+        return None;
+    }
+    let ts: [u8; TAI64N_LEN] = rest.get(..TAI64N_LEN)?.try_into().ok()?;
+    let rest = &rest[TAI64N_LEN..];
+    let cookie: yip_crypto::cookie::Cookie = rest
+        .get(..yip_crypto::cookie::COOKIE_LEN)?
+        .try_into()
+        .ok()?;
+    Some((ts, cookie, &rest[yip_crypto::cookie::COOKIE_LEN..]))
+}
+
+/// End an Init (`[HandshakeInit] ‖ msg1` or `[HandshakeInitCookie] ‖
+/// cookie ‖ msg1`) with its `mac1` for the responder `responder_pub` (#566).
+pub fn seal_init(pkt: &mut Vec<u8>, responder_pub: &[u8; 32]) {
+    let tag = yip_crypto::cookie::Mac1Key::new(responder_pub).tag(pkt);
+    pkt.extend_from_slice(&tag);
+}
+
+/// Whether an Init ends in a `mac1` for the responder whose key is `key`.
+/// A responder checks this first and answers nothing that fails it, so
+/// only those who know its public key get any reply (#566).
+pub fn init_mac1_ok(key: &yip_crypto::cookie::Mac1Key, pkt: &[u8]) -> bool {
+    key.check(pkt)
+}
+
+/// Most times one handshake attempt rebuilds its Init for a cookie (#566).
+/// Two cover the worst real case (a load cookie, then a timestamp-miss
+/// cookie); the third allows for one that expired on the way.
+pub const MAX_COOKIE_REBUILDS: usize = 3;
 
 /// Field tag in a msg2 payload: the source address the responder saw the
 /// initiator's `HandshakeInit` come from (#527).
@@ -514,6 +605,13 @@ pub fn parse_resp_payload(payload: &[u8]) -> (&[u8], Option<SocketAddr>) {
 /// reply); the responder completes in a single step.
 pub struct HandshakeState {
     handshake: Handshake,
+    /// The responder's static key, which keys each Init's `mac1` (#566).
+    peer_pub: [u8; 32],
+    /// The handshakes this one was rebuilt from for a cookie (#566), oldest
+    /// first. A `HandshakeResp` to an earlier Init can still arrive (the
+    /// responder answered it before it asked for a cookie), so each is
+    /// tried after `handshake` fails.
+    priors: Vec<Handshake>,
 }
 
 /// Return type of [`HandshakeState::start_responder`]: `(established session,
@@ -552,11 +650,51 @@ impl HandshakeState {
                 .map_err(crypto_err)?;
 
         let msg1 = handshake.write_message(payload).map_err(crypto_err)?;
-        let mut init_pkt = Vec::with_capacity(1 + msg1.len());
+        let mut init_pkt = Vec::with_capacity(1 + msg1.len() + yip_wire::cookie::MAC1_LEN);
         init_pkt.push(PacketType::HandshakeInit as u8);
         init_pkt.extend_from_slice(&msg1);
+        seal_init(&mut init_pkt, peer_pub);
 
-        Ok((Self { handshake }, init_pkt))
+        Ok((
+            Self {
+                handshake,
+                peer_pub: *peer_pub,
+                priors: Vec::new(),
+            },
+            init_pkt,
+        ))
+    }
+
+    /// Answer a responder's cookie (#566): rebuild the Init with the same
+    /// ephemeral key and `cookie` in its payload (before `cert`), keep the
+    /// current handshake as a prior, and return the new
+    /// `[HandshakeInitCookie] ‖ cookie ‖ msg1 ‖ mac1` to send (and resend) in
+    /// place of the old Init. Fails after [`MAX_COOKIE_REBUILDS`] rebuilds.
+    pub fn rebuild_with_cookie(
+        &mut self,
+        cookie: &yip_crypto::cookie::Cookie,
+        cert: &[u8],
+    ) -> io::Result<Vec<u8>> {
+        if self.priors.len() >= MAX_COOKIE_REBUILDS {
+            return Err(io::Error::other(
+                "too many cookie rebuilds for one handshake",
+            ));
+        }
+        let payload = frame_init_payload_with_cookie(cookie, cert);
+        let (next, msg1) = self
+            .handshake
+            .rebuild_initiation(&payload)
+            .map_err(crypto_err)?;
+        let prior = std::mem::replace(&mut self.handshake, next);
+        self.priors.push(prior);
+        let mut pkt = yip_wire::cookie::encode_init_with_cookie(cookie, &msg1);
+        seal_init(&mut pkt, &self.peer_pub);
+        Ok(pkt)
+    }
+
+    /// How many times this handshake has been rebuilt for a cookie.
+    pub fn cookie_rebuilds(&self) -> usize {
+        self.priors.len()
     }
 
     /// Start the initiator role with an explicit post-quantum KEM algorithm.
@@ -570,7 +708,8 @@ impl HandshakeState {
     }
 
     /// Run the responder role to completion in a single step: read
-    /// `[HandshakeInit] ++ msg1` from `init_pkt`, automatically inferring the KEM parameter
+    /// `[HandshakeInit] ++ msg1 ++ mac1` from `init_pkt` (the `mac1` is
+    /// taken off, not checked: see [`init_mac1_ok`]), automatically inferring the KEM parameter
     /// set from the Flight 1 length, and return the `[HandshakeResp] ++ msg2` reply bytes,
     /// the completed [`Established`] session, the initiator's recovered static public key,
     /// and the app payload the initiator carried in msg1.
@@ -582,12 +721,14 @@ impl HandshakeState {
         if init_pkt.is_empty() || init_pkt[0] != PacketType::HandshakeInit as u8 {
             return Err(io::Error::other("expected HandshakeInit packet"));
         }
-        let msg_len = init_pkt.len() - 1;
+        let msg_len = init_pkt
+            .len()
+            .saturating_sub(1 + yip_wire::cookie::MAC1_LEN);
         // Flight 1 base lengths (without application payload or MAC):
         // - ML-KEM-512:  1 (type) + 32 (e) + 48 (s) +  768 (ct) + 16 (tag) = 865 B  (msg_len = 864)
         // - ML-KEM-768:  1 (type) + 32 (e) + 48 (s) + 1088 (ct) + 16 (tag) = 1185 B (msg_len = 1184)
         // - ML-KEM-1024: 1 (type) + 32 (e) + 48 (s) + 1568 (ct) + 16 (tag) = 1665 B (msg_len = 1664)
-        // With MAX_INIT_CERT_LEN = 280 B and TAI64N_LEN = 12 B, max payload is 292 B, strictly less
+        // With MAX_INIT_CERT_LEN = 280 B, TAI64N_LEN = 12 B and the 1 B form byte, max payload is 293 B, strictly less
         // than the 320 B delta between ML-KEM-512 and ML-KEM-768, and the 480 B delta between
         // ML-KEM-768 and ML-KEM-1024.
         let kem = if msg_len >= 1664 {
@@ -603,6 +744,9 @@ impl HandshakeState {
     }
 
     /// Run the responder role with an explicit post-quantum KEM algorithm.
+    /// `init_pkt` ends in its `mac1`, which is taken off here but NOT
+    /// checked: a caller on the network checks it first ([`init_mac1_ok`]),
+    /// before it spends anything on the Init.
     pub fn start_responder_with_kem(
         local_priv: &[u8; 32],
         init_pkt: &[u8],
@@ -614,7 +758,10 @@ impl HandshakeState {
         if init_pkt.is_empty() || init_pkt[0] != PacketType::HandshakeInit as u8 {
             return Err(io::Error::other("expected HandshakeInit packet"));
         }
-        let initiator_payload = handshake.read_message(&init_pkt[1..]).map_err(crypto_err)?;
+        let body = yip_wire::cookie::split_mac1(init_pkt)
+            .filter(|b| !b.is_empty())
+            .ok_or_else(|| io::Error::other("HandshakeInit too short for its mac1"))?;
+        let initiator_payload = handshake.read_message(&body[1..]).map_err(crypto_err)?;
 
         let msg2 = handshake.write_message(resp_payload).map_err(crypto_err)?;
         let mut resp_pkt = Vec::with_capacity(1 + msg2.len());
@@ -652,19 +799,37 @@ impl HandshakeState {
     /// Resume the initiator role: read `[HandshakeResp] ++ msg2` and
     /// finalize into an [`Established`] session, together with the app
     /// payload the responder carried in msg2 (the 2c cert seam).
-    pub fn read_response(mut self, resp_pkt: &[u8]) -> io::Result<(Established, Vec<u8>)> {
+    pub fn read_response(self, resp_pkt: &[u8]) -> io::Result<(Established, Vec<u8>)> {
         if resp_pkt.is_empty() || resp_pkt[0] != PacketType::HandshakeResp as u8 {
             return Err(io::Error::other("expected HandshakeResp packet"));
         }
-        let responder_payload = self
-            .handshake
-            .read_message(&resp_pkt[1..])
-            .map_err(crypto_err)?;
+        // The latest Init first, then the ones it was rebuilt from (#566).
+        let Self {
+            handshake,
+            mut priors,
+            ..
+        } = self;
+        let mut candidates = vec![handshake];
+        candidates.extend(priors.drain(..).rev());
+        let mut last_err = CryptoError::Handshake;
+        let mut done = None;
+        for mut hs in candidates {
+            match hs.read_message(&resp_pkt[1..]) {
+                Ok(payload) => {
+                    done = Some((hs, payload));
+                    break;
+                }
+                Err(e) => last_err = e,
+            }
+        }
+        let Some((handshake, responder_payload)) = done else {
+            return Err(crypto_err(last_err));
+        };
 
         // Capture channel binding and raw split keys BEFORE consuming the handshake.
-        let cb = self.handshake.channel_binding();
-        let (raw_send_key, raw_recv_key) = self.handshake.raw_split_keys();
-        let session = self.handshake.into_session().map_err(crypto_err)?;
+        let cb = handshake.channel_binding();
+        let (raw_send_key, raw_recv_key) = handshake.raw_split_keys();
+        let session = handshake.into_session().map_err(crypto_err)?;
         let (auth_key, hp_key) = derive_wire_keys(&cb);
         let (init_key, resp_key) = derive_control_keys(&auth_key);
 
@@ -735,6 +900,66 @@ mod tests {
         // The responder recovers the initiator's static public key — this is
         // what `PeerManager` admission-checks against configured peers.
         assert_eq!(initiator_static, a.public);
+    }
+
+    /// #566: a rebuilt Init keeps the ephemeral key, carries the cookie in
+    /// the clear and inside msg1, and a reply to either the rebuilt or the
+    /// original Init completes the handshake.
+    #[test]
+    fn rebuild_with_cookie_keeps_the_ephemeral_and_accepts_either_reply() {
+        let a = generate_keypair();
+        let b = generate_keypair();
+        let cookie = [0xC0u8; yip_crypto::cookie::COOKIE_LEN];
+
+        let (mut ha, init_pkt) =
+            HandshakeState::start_initiator(&a.private, &b.public, &frame_init_payload(&[]))
+                .unwrap();
+        let rebuilt = ha.rebuild_with_cookie(&cookie, b"cert").unwrap();
+        assert_eq!(rebuilt[0], PacketType::HandshakeInitCookie as u8);
+        // Both Inits end in a mac1 for the responder, and only for it.
+        let mac1 = yip_crypto::cookie::Mac1Key::new(&b.public);
+        assert!(init_mac1_ok(&mac1, &init_pkt));
+        assert!(init_mac1_ok(&mac1, &rebuilt));
+        assert!(!init_mac1_ok(
+            &yip_crypto::cookie::Mac1Key::new(&a.public),
+            &rebuilt
+        ));
+        let body = yip_wire::cookie::split_mac1(&rebuilt).unwrap();
+        let (outer, msg1) = yip_wire::cookie::decode_init_with_cookie(body).unwrap();
+        assert_eq!(outer, cookie);
+        assert_eq!(msg1[..32], init_pkt[1..33], "same ephemeral key");
+
+        // The responder reads the cookie back out of msg1's payload.
+        let mut plain = vec![PacketType::HandshakeInit as u8];
+        plain.extend_from_slice(msg1);
+        seal_init(&mut plain, &b.public);
+        let (b_est, resp, _, payload) =
+            HandshakeState::start_responder(&b.private, &plain, &[]).unwrap();
+        let (_, inner, cert) = parse_init_payload_with_cookie(&payload).unwrap();
+        assert_eq!(inner, cookie);
+        assert_eq!(cert, b"cert");
+        let (a_est, _) = ha.read_response(&resp).unwrap();
+        assert_eq!(a_est.auth_key, b_est.auth_key);
+
+        // A reply to the ORIGINAL Init, arriving after the rebuild.
+        let (mut ha, init_pkt) =
+            HandshakeState::start_initiator(&a.private, &b.public, &frame_init_payload(&[]))
+                .unwrap();
+        let (b_est, resp, _, _) =
+            HandshakeState::start_responder(&b.private, &init_pkt, &[]).unwrap();
+        ha.rebuild_with_cookie(&cookie, &[]).unwrap();
+        let (a_est, _) = ha.read_response(&resp).unwrap();
+        assert_eq!(a_est.auth_key, b_est.auth_key);
+
+        // Rebuilds are capped per attempt.
+        let (mut ha, _) =
+            HandshakeState::start_initiator(&a.private, &b.public, &frame_init_payload(&[]))
+                .unwrap();
+        for _ in 0..MAX_COOKIE_REBUILDS {
+            ha.rebuild_with_cookie(&cookie, &[]).unwrap();
+        }
+        assert!(ha.rebuild_with_cookie(&cookie, &[]).is_err());
+        assert_eq!(ha.cookie_rebuilds(), MAX_COOKIE_REBUILDS);
     }
 
     #[test]
@@ -857,14 +1082,14 @@ mod tests {
         // frame/parse roundtrip: ts prefix split from the cert remainder.
         let cert = b"a-cert-blob";
         let framed = frame_init_payload(cert);
-        assert_eq!(framed.len(), TAI64N_LEN + cert.len());
+        assert_eq!(framed.len(), INIT_FORM_LEN + TAI64N_LEN + cert.len());
         let (ts, rest) = parse_init_payload(&framed).expect("parses");
         assert_eq!(rest, cert);
-        assert_eq!(&framed[..TAI64N_LEN], &ts);
+        assert_eq!(&framed[INIT_FORM_LEN..INIT_FORM_LEN + TAI64N_LEN], &ts);
 
-        // empty cert (2a/2b): payload is exactly the 12-byte ts.
+        // empty cert (2a/2b): payload is the form byte and the 12-byte ts.
         let framed_empty = frame_init_payload(&[]);
-        assert_eq!(framed_empty.len(), TAI64N_LEN);
+        assert_eq!(framed_empty.len(), INIT_FORM_LEN + TAI64N_LEN);
         let (_ts, rest) = parse_init_payload(&framed_empty).expect("parses");
         assert!(rest.is_empty());
 
@@ -1011,8 +1236,28 @@ mod tests {
 
     #[test]
     fn parse_init_payload_rejects_short_payload() {
-        assert!(parse_init_payload(&[0u8; TAI64N_LEN - 1]).is_none());
+        assert!(parse_init_payload(&[0u8; INIT_FORM_LEN + TAI64N_LEN - 1]).is_none());
         assert!(parse_init_payload(&[]).is_none());
+    }
+
+    /// #566: each form's payload parses only as that form, so an Init whose
+    /// outer type was changed in flight cannot be read as the other form.
+    #[test]
+    fn an_init_payload_parses_only_as_the_form_it_says_it_has() {
+        let cookie = [7u8; yip_crypto::cookie::COOKIE_LEN];
+        let plain = frame_init_payload(b"cert");
+        let with_cookie = frame_init_payload_with_cookie(&cookie, b"cert");
+        assert_eq!(plain[0], INIT_FORM_PLAIN);
+        assert_eq!(with_cookie[0], INIT_FORM_COOKIE);
+        assert!(parse_init_payload(&plain).is_some());
+        assert!(parse_init_payload_with_cookie(&plain).is_none());
+        assert!(parse_init_payload_with_cookie(&with_cookie).is_some());
+        assert!(parse_init_payload(&with_cookie).is_none());
+        // Any other form byte parses as neither.
+        let mut other = plain.clone();
+        other[0] = 2;
+        assert!(parse_init_payload(&other).is_none());
+        assert!(parse_init_payload_with_cookie(&other).is_none());
     }
 
     #[test]
@@ -1028,6 +1273,30 @@ mod tests {
         // Clamping at UNIX epoch base
         let zero_dur = std::time::Duration::from_secs(0);
         assert_eq!(tai64n_sub_duration(base, zero_dur), base);
+    }
+
+    /// The responder tells the KEM from the Init's length, up to the
+    /// shortest Init of the next set: an ML-KEM-512 Init one byte shorter
+    /// than an ML-KEM-768 Init with no payload still completes.
+    #[test]
+    fn an_init_is_read_with_its_kem_up_to_the_next_sets_length() {
+        let a = generate_keypair();
+        let b = generate_keypair();
+        let payload = vec![7u8; 1184 - 864 - 1];
+        let (ha, init_pkt) = HandshakeState::start_initiator_with_kem(
+            &a.private,
+            &b.public,
+            &payload,
+            yip_crypto::PqKemAlgorithm::MlKem512,
+        )
+        .unwrap();
+        assert_eq!(init_pkt.len(), 1 + 1183 + yip_wire::cookie::MAC1_LEN);
+        let (b_est, resp_pkt, initiator_static, initiator_payload) =
+            HandshakeState::start_responder(&b.private, &init_pkt, &[]).unwrap();
+        let (a_est, _) = ha.read_response(&resp_pkt).unwrap();
+        assert_eq!(a_est.auth_key, b_est.auth_key);
+        assert_eq!(initiator_static, a.public);
+        assert_eq!(initiator_payload, payload);
     }
 
     #[test]

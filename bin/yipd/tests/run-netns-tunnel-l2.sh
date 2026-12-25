@@ -67,7 +67,6 @@ listen=${VETH_A_IP}:${PORT_A}
 peer_endpoint=${VETH_B_IP}:${PORT_B}
 device=${TAP_DEV}
 device_kind=tap
-initiate=false
 EOF
 
 cat >"$CFG_B" <<EOF
@@ -80,7 +79,6 @@ listen=${VETH_B_IP}:${PORT_B}
 peer_endpoint=${VETH_A_IP}:${PORT_A}
 device=${TAP_DEV}
 device_kind=tap
-initiate=true
 EOF
 
 echo "[setup] creating network namespaces"

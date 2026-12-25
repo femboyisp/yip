@@ -493,6 +493,31 @@ case "$DETECTED_INIT" in
     openrc) [ "$OPENRC_DIR" = /etc/init.d ] && CTRL_USER_SKIPPED=0 ;;
     runit) [ "$RUNIT_DIR" = /etc/sv ] && CTRL_USER_SKIPPED=0 ;;
 esac
+# The yip and yip-operators groups, as contrib/sysusers/yip.conf: the
+# service files open yipd's control socket for group yip to read status
+# (yip-operators members, also in yip, operate). Without the group the
+# socket is root-only.
+create_control_groups() {
+    grp_path="/usr/sbin:/sbin:/usr/bin:/bin:${PATH}"
+    for g in yip yip-operators; do
+        getent group "$g" >/dev/null 2>&1 && continue
+        if groupadd_bin=$(PATH="$grp_path" command -v groupadd 2>/dev/null); then
+            $SUDO "$groupadd_bin" -r "$g" || return 1
+        elif addgroup_bin=$(PATH="$grp_path" command -v addgroup 2>/dev/null); then
+            $SUDO "$addgroup_bin" -S "$g" || return 1
+        else
+            return 1
+        fi
+        echo "Created the $g group (yipd control socket access)."
+    done
+}
+case " $INSTALL_BINS " in
+    *" yipd "*)
+        if [ "$CTRL_USER_SKIPPED" -eq 0 ] && { [ "$(id -u)" -eq 0 ] || [ -n "$SUDO" ]; }; then
+            create_control_groups || echo "Warning: could not create the yip groups; yipd's control socket stays root-only." >&2
+        fi
+        ;;
+esac
 case " $INSTALL_BINS " in
     *" yip-ctrl "*)
         if [ "$CTRL_USER_SKIPPED" -eq 0 ] && { [ "$(id -u)" -eq 0 ] || [ -n "$SUDO" ]; }; then

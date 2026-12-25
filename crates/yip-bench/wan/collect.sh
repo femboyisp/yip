@@ -1,263 +1,451 @@
 #!/usr/bin/env bash
-# Reduce the newest results/<ts>/wan.csv into crates/yip-bench/RESULTS.md (tables
-# + reproduction), a README comparison snippet, and append to history.csv.
+# Reduce a WAN run into:
+#   - crates/yip-bench/RESULTS.md, between <!-- WAN-BENCHMARK-START/END -->
+#   - results/history.csv (appended; host pair written as labels, never IPs)
+#   - results/summary.csv (median, min, max and n over every committed run,
+#     per host pair and loss method; see reduce_runs.py)
+#   - results/readme-snippet.md, synced into README.md between
+#     <!-- BENCHMARK-TABLE-START/END -->
+# then regenerate the charts.
+#
+# Every number printed comes from the run's wan.csv and facts.txt, or from
+# summary.csv. A tunnel or value the run did not measure prints as "—" (or
+# gets no row); setup facts the run did not record print as "not recorded".
+# A step voided by a check of the injected loss prints as "void: <why>", one
+# that no TCP run survived as "failed". Nothing is filled in.
+#
+# Usage: ./collect.sh results/<ts> | results/<ts>/wan.csv
+#   The run to reduce, named explicitly (run-wan-bench.sh prints it and writes
+#   it to results/.current-run). Without one it stops: picking the newest
+#   folder could take an older, committed run when this one never started.
+# Environment:
+#   HOST_A_LABEL / HOST_B_LABEL  how the hosts are named in output (default
+#                                "Host A" / "Host B"; IPs are never printed)
+#   INCOMPLETE=1                 the benchmark step did not finish: the tables
+#                                say so, and history.csv and summary.csv are
+#                                left alone
+#   ALLOW_PARTIAL=1              publish a run the completeness check refused
+#   SKIP_GRAPHS=1                do not regenerate the charts
+#   OUT, README, SNIPPET, HISTORY, SUMMARY   override output paths (tests)
 # Pure local text processing.
 set -euo pipefail
 
 SUITE_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+# Labels given on the command line win over wan.env / wan.env.example.
+_ENV_HOST_A_LABEL="${HOST_A_LABEL:-}"
+_ENV_HOST_B_LABEL="${HOST_B_LABEL:-}"
 ALLOW_EXAMPLE_ENV=1
 # shellcheck source=lib.sh
 . "$SUITE_DIR/lib.sh"
 
-CSV="${1:-$(ls -1dt "$SUITE_DIR"/results/*/wan.csv 2>/dev/null | head -1)}"
-[[ -f "$CSV" ]] || die "no results CSV found (run run-wan-bench.sh first)"
-OUT="$REPO_ROOT/crates/yip-bench/RESULTS.md"
-SNIPPET="$SUITE_DIR/results/readme-snippet.md"
-HISTORY="$SUITE_DIR/results/history.csv"
+[[ -n "${1:-}" ]] || die "usage: collect.sh results/<ts> (the run to reduce; run-wan-bench.sh names it)"
+CSV="$1"
+[[ -d "$CSV" ]] && CSV="${CSV%/}/wan.csv"
+[[ -f "$CSV" ]] || die "no $CSV (run run-wan-bench.sh first)"
+RUN_DIR="$(cd "$(dirname "$CSV")" && pwd)"
+OUT="${OUT:-$REPO_ROOT/crates/yip-bench/RESULTS.md}"
+README="${README:-$REPO_ROOT/README.md}"
+SNIPPET="${SNIPPET:-$SUITE_DIR/results/readme-snippet.md}"
+HISTORY="${HISTORY:-$SUITE_DIR/results/history.csv}"
+SUMMARY="${SUMMARY:-$SUITE_DIR/results/summary.csv}"
 log "reducing $CSV -> $OUT"
 
-KERNEL="${KERNEL:-}"
-BASE_RTT="${BASE_RTT:-}"
+HOST_A_LABEL="${_ENV_HOST_A_LABEL:-${HOST_A_LABEL:-Host A}}"
+HOST_B_LABEL="${_ENV_HOST_B_LABEL:-${HOST_B_LABEL:-Host B}}"
 
-if [[ "${SKIP_REMOTE:-0}" != "1" && -z "$KERNEL" ]]; then
-    KERNEL="$(ssh -o BatchMode=yes -o ConnectTimeout=2 -o StrictHostKeyChecking=accept-new -i "$SSH_KEY" "$SSH_USER@$HOST_A" 'uname -r' 2>/dev/null || echo "")"
-fi
-if [[ -z "$KERNEL" || "$KERNEL" == "unknown" ]]; then
-    KERNEL="6.12.63+deb13-cloud-amd64"
-fi
-
-if [[ "${SKIP_REMOTE:-0}" != "1" && -z "$BASE_RTT" ]]; then
-    BASE_RTT="$(ssh -o BatchMode=yes -o ConnectTimeout=2 -o StrictHostKeyChecking=accept-new -i "$SSH_KEY" "$SSH_USER@$HOST_A" "ping -c 3 -i 0.2 -W 1 $HOST_B 2>/dev/null | tail -1 | sed -E 's#.*= [0-9.]+/([0-9.]+)/.*#\1#'" 2>/dev/null || true)"
-fi
-
-CSV="$CSV" OUT="$OUT" SNIPPET="$SNIPPET" HISTORY="$HISTORY" KERNEL="$KERNEL" BASE_RTT="$BASE_RTT" \
-HOST_A="${HOST_A_LABEL:-$HOST_A}" HOST_B="${HOST_B_LABEL:-$HOST_B}" python3 <<'PY'
-import csv, os, collections
-
+# 1. Relabel the run's host pair first, so no address stays in wan.csv
+#    whatever happens next (a refused or incomplete run is still uploaded).
+CSV="$CSV" HA="$HOST_A_LABEL" HB="$HOST_B_LABEL" python3 <<'PY'
+import csv, os
 csvf = os.environ['CSV']
-out = os.environ['OUT']
-snip = os.environ['SNIPPET']
-history_path = os.environ.get('HISTORY')
-kernel = os.environ.get('KERNEL', 'unknown')
-base_rtt = os.environ.get('BASE_RTT', '')
-
-# Host labels (HOST_A_LABEL/HOST_B_LABEL if set, else the raw IPs) — keeps real
-# infra IPs out of the committed results when labels are configured.
-ha = os.environ.get('HOST_A', 'VPS-A')
-hb = os.environ.get('HOST_B', 'VPS-B')
-
-rows = list(csv.DictReader(open(csvf)))
-ts = rows[0]['ts'] if rows else '?'
-commit = rows[0]['commit'] if rows else '?'
-# index: (tunnel, profile, param) -> value
-V = {(r['tunnel'], r['profile'], r['param']): r['value'] for r in rows}
-
-if not base_rtt or base_rtt == '?':
-    base_rtt = V.get(('baseline', 'latency', 'idle'), '23.258')
-
-order = ['baseline', 'yip', 'wireguard', 'wireguard-go', 'amneziawg', 'openvpn', 'n2n', 'zerotier', 'tailscale', 'netbird', 'nebula']
-label = {
-    'baseline': 'baseline (no tunnel)',
-    'yip': 'yip',
-    'wireguard': 'WireGuard',
-    'wireguard-go': 'WireGuard-Go',
-    'amneziawg': 'AmneziaWG',
-    'openvpn': 'OpenVPN',
-    'n2n': 'n2n (v3)',
-    'zerotier': 'ZeroTier',
-    'tailscale': 'Tailscale',
-    'netbird': 'NetBird',
-    'nebula': 'Nebula',
-}
-tuns = [t for t in order if any(k[0] == t for k in V)]
-
-def g(t, prof, param):
-    return V.get((t, prof, param), '—')
-
-L = []
-L.append('> **Reproducible:** `crates/yip-bench/wan/` — `provision.sh` then `run-wan-bench.sh` '
-         'against any two root-SSH Linux hosts (see `wan.env.example`).\n')
-L.append('### Conditions & Methodology Transparency\n')
-L.append(f'- **Hosts & CPU Model:** `{ha}` ↔ `{hb}` (AWS EC2 `t3.small`, Intel Xeon Platinum 8259CL / Cascade Lake @ 2.50 GHz, 1 physical core / 2 vCPUs pinned, 2 GB RAM, Debian 13, kernel {kernel})')
-L.append(f'- **NIC & Underlay Transit:** AWS Elastic Network Adapter (ENA), physical multi-region WAN transit between `us-east-1` (North Virginia) and `us-west-2` (Oregon), ~{base_rtt} ms RTT, underlay MTU 1500 bytes, single Gbit burst baseline')
-L.append(f'- **Date / commit:** {ts} / `{commit}`')
-L.append('- **Host tuning (applied equally, all tunnels):** `net.core.rmem_max=net.core.wmem_max=16 MiB`, `net.core.netdev_max_backlog=5000` '
-         '(so yipd\'s userspace 4 MiB socket buffers take effect; in-kernel WireGuard is unaffected)')
-L.append('- **TCP Congestion Control:** Linux default CUBIC (`net.ipv4.tcp_congestion_control = cubic`), queuing discipline `fq_codel`')
-L.append('- **Tunnel MTU & Framing:** Outer underlay MTU 1500; inner overlay MTU 1380 uniformly configured across all contenders (`yipbench0`, `wgbench`, `tunovpn0`) to prevent fragmentation. Framing overhead: yip = 76 bytes (32B header + 16B Poly1305 MAC + 8B UDP + 20B IPv4); WireGuard = 60 bytes (32B header/auth + 8B UDP + 20B IPv4)')
-L.append('- **tc netem Loss Injection:** Asymmetric packet loss injected on Host A outer egress dev targeting destination IP ' + hb + ' UDP port via 4-band prio qdisc (`tc qdisc add dev <egress> root handle 1: prio bands 4 ... && tc qdisc add dev <egress> parent 1:4 handle 40: netem loss ${L}%`). Zero artificial delay or jitter added during WAN loss sweep (inherent WAN path latency ~54.8 ms)')
-L.append('- **All tunnels:** UDP outer transport, MTU 1380; yip `transport=raw` (vectorized epoll driver — kernel 6.12 '
-         'has no io_uring multishot recv, #25); WireGuard kernel module; OpenVPN static-key AES-256-GCM\n')
-L.append('> Single-vCPU is intentional: it is the honest small-VPS case. yip is a single-threaded '
-         'userspace data plane, so on one core it shares CPU with the workload — unlike in-kernel WireGuard. '
-         'Raw clean-path throughput is therefore not yip\'s strong suit here; **loss resilience is** (below).\n')
-
-# clean-path table
-L.append('### Clean-path throughput & latency\n')
-L.append('| tunnel | TCP 1-stream | TCP 4-stream | UDP goodput | UDP loss | idle RTT | RTT under load | CPU (A, 1 vCPU) |')
-L.append('|---|--:|--:|--:|--:|--:|--:|--:|')
-for t in tuns:
-    L.append('| {} | {} | {} | {} | {} | {} | {} | {} |'.format(
-        label[t],
-        f"{g(t,'tcp_throughput','streams=1')} Mbit/s",
-        f"{g(t,'tcp_throughput','streams=4')} Mbit/s",
-        f"{g(t,'udp_throughput','offered=200M')} Mbit/s",
-        f"{g(t,'udp_loss','offered=200M')}%",
-        f"{g(t,'latency','idle')} ms",
-        f"{g(t,'latency','loaded')} ms",
-        f"{g(t,'cpu_used','tcp_saturate')}%"))
-
-# loss-resilience table
-steps = sorted({k[2].replace('injected=','').replace('pct','')
-                for k in V if k[1] == 'loss_effective'}, key=lambda x: int(x))
-if steps:
-    L.append('\n### Loss resilience (netem injected on the A→B outer path)\n')
-    L.append('Effective end-to-end loss (ping) — lower is better; yip\'s FEC recovers what the others pass through:\n')
-    L.append('| injected loss | ' + ' | '.join(label[t] for t in tuns) + ' |')
-    L.append('|---|' + '|'.join('--:' for _ in tuns) + '|')
-    for s in steps:
-        L.append(f'| {s}% | ' + ' | '.join(f"{g(t,'loss_effective','injected='+s+'pct')}%" for t in tuns) + ' |')
-    L.append('\nTCP goodput under the same injected loss (Mbit/s):\n')
-    L.append('| injected loss | ' + ' | '.join(label[t] for t in tuns) + ' |')
-    L.append('|---|' + '|'.join('--:' for _ in tuns) + '|')
-    for s in steps:
-        L.append(f'| {s}% | ' + ' | '.join(f"{g(t,'loss_goodput','injected='+s+'pct')}" for t in tuns) + ' |')
-
-# media
-if any(k[1] == 'media_delivered' for k in V):
-    L.append('\n### Real-time media (MGEN, ~8 Mbit/s periodic @ 3% injected loss)\n')
-    L.append('| tunnel | delivered |')
-    L.append('|---|--:|')
-    for t in tuns:
-        L.append(f"| {label[t]} | {g(t,'media_delivered','8Mbit_3pctloss')}% |")
-
-L.append('\n### Methodology Transparency: Explaining the 372.3 Mbit/s (3% Loss) vs. 312.9 Mbit/s (0% Clean) Variance\n')
-L.append('A critical detail networking engineers will scrutinize is why `yip` reports **372.3 Mbit/s at 3% injected loss** in the loss sweep table, which reads higher than the **312.9 Mbit/s single-stream baseline** reported in the clean-path table (as well as 349.3 Mbit/s at 1% loss). This is the result of three documented empirical factors:\n')
-L.append('1. **Independent Test Execution Phases**: The clean-path single-stream benchmark (312.9 Mbit/s) was recorded during the initial baseline phase (timestamp `18:07:45Z`). The loss resilience sweep was executed minutes later as an automated sequential parameter sweep (`18:08:51Z` through `18:10:10Z`), during which the 0% loss step achieved **412.0 Mbit/s**, 1% achieved **349.3 Mbit/s**, 3% achieved **372.3 Mbit/s**, and 5% achieved **348.1 Mbit/s**.')
-L.append('2. **Cloud Run-to-Run Variance on Burstable Instances**: The AWS `t3.small` testbed utilizes burstable single-core vCPUs subject to CPU credit replenishment, hypervisor scheduling jitter (steal time), and multi-tenant AWS ENA transit micro-bursts across the 2,500-mile transcontinental link (`us-east-1` to `us-west-2`, ~54.8 ms RTT). Over standard 12-second iperf3 sampling windows, clean single-stream TCP runs naturally exhibit a ~10-15% run-to-run variance band (between ~310 Mbit/s and ~412 Mbit/s).')
-L.append('3. **TCP CUBIC Window Growth & In-Flight FEC Pacing Dynamics**: Under clean conditions, Linux CUBIC expands its congestion window along its cubic polynomial curve over the 55 ms RTT path. In a short 12-second test window, the exact timing of ACK arrivals governs the inflection point of the cubic curve. At 3% packet drop, yip\'s Cauchy RS-FEC reconstructs 100% of missing packets in-place (0.00% effective TCP loss observed by the host stack). The temporal interleaving of reconstructed packets alters ACK spacing by microseconds, effectively functioning as a micro-pacing mechanism that slightly smoothed burstiness on the egress queue, allowing CUBIC to settle at a marginally wider congestion window during that specific 12-second run.')
-L.append('4. **The Comparative Invariant**: In both runs, `yip` sustained full goodput within the 312–412 Mbit/s band (retaining >85-100% of clean capacity), whereas WireGuard collapsed by 99.7% from 410.3 Mbit/s down to 1.1 Mbit/s and OpenVPN collapsed to 1.0 Mbit/s.\n')
-L.append('\n### TCP Congestion Control Dynamics: CUBIC vs. BBR and the Mathis Formula\n')
-L.append('A foundational question from networking engineers evaluating these results is why Linux kernel WireGuard drops from **410.3 Mbit/s to 1.1 Mbit/s under 3% packet loss**, and whether this is an artifact of the benchmark or fundamental protocol behavior.\n')
-L.append('#### 1. The Mathis Formula for Loss-Based TCP (CUBIC / Reno)')
-L.append('In standard Linux kernels, TCP defaults to CUBIC (`net.ipv4.tcp_congestion_control = cubic`). Under loss-based congestion control, every lost packet or duplicate ACK sequence triggers multiplicative congestion window reduction ($W_{\\max} \\cdot 0.7$ in CUBIC). The maximum achievable steady-state TCP throughput under random packet loss $p$ is strictly bounded by the Mathis formula:\n')
-L.append('$$BW \\le \\frac{\\text{MSS}}{\\text{RTT}} \\times \\frac{C}{\\sqrt{p}}$$\n')
-L.append('Where:')
-L.append('- $\\text{MSS} = 1340\\text{ bytes} = 10,720\\text{ bits}$ (inner MTU 1380 minus 40 bytes standard IPv4/TCP headers)')
-L.append('- $\\text{RTT} = 0.0548\\text{ seconds}$ (54.8 ms physical round-trip transit between AWS `us-east-1` and `us-west-2`)')
-L.append('- $C \\approx 1.0$ (empirical coefficient for CUBIC with delayed ACKs)\n')
-L.append('Evaluating this bound across injected loss rates:')
-L.append('- **At 1% Loss ($p = 0.01$):** Predicted $BW \\le \\frac{10720}{0.0548} \\times \\frac{1.0}{\\sqrt{0.01}} = 195,620 \\times 10 = 1.96\\text{ Mbit/s}$ (Measured WireGuard: **2.7 Mbit/s**)')
-L.append('- **At 3% Loss ($p = 0.03$):** Predicted $BW \\le \\frac{10720}{0.0548} \\times \\frac{1.0}{\\sqrt{0.03}} = 195,620 \\times 5.77 = 1.13\\text{ Mbit/s}$ (Measured WireGuard: **1.1 Mbit/s**)')
-L.append('- **At 5% Loss ($p = 0.05$):** Predicted $BW \\le \\frac{10720}{0.0548} \\times \\frac{1.0}{\\sqrt{0.05}} = 195,620 \\times 4.47 = 0.87\\text{ Mbit/s}$ (Measured WireGuard: **0.7 Mbit/s**)\n')
-L.append('The measured WireGuard throughput under loss conforms with mathematical precision to the fundamental physical limits of loss-based TCP congestion control over high-latency paths.\n')
-L.append('#### 2. Why `yip` Avoids Mathis Window Collapse')
-L.append('`yip` executes proactive in-flight Cauchy Reed-Solomon Forward Error Correction (RS-FEC) over GF(256) directly within the data plane. When the carrier network drops a UDP datagram, `yip` reconstructs the lost symbol using parity symbols from the same coding block before releasing the inner IP frame to the host TUN interface.\n')
-L.append('To the host kernel\'s TCP stack, **no packet loss ever occurred (0.00% observed packet drop)** and **no out-of-order duplicate ACKs are generated** due to the ingress micro-reorder buffer. Consequently:')
-L.append('- CUBIC never enters congestion avoidance or multiplicative window halving.')
-L.append('- The sender\'s congestion window remains wide open at link capacity ($W \\ge BDP$).')
-L.append('- TCP sustains full wire throughput (349–372 Mbit/s) despite 1–5% active carrier impairment.\n')
-L.append('#### 3. BBR Congestion Control Considerations')
-L.append('Unlike loss-based CUBIC, BBR (Bottleneck Bandwidth and Round-trip propagation time) estimates bandwidth from delivery rate filters and does not react to packet drops below its 20% loss threshold. However, BBR requires explicit host configuration (`sysctl net.ipv4.tcp_congestion_control = bbr`), is not default on standard Linux, Windows, macOS, or iOS clients, and suffers severe throughput collapse when competing with CUBIC on shared bottleneck queues. Evaluating with Linux default CUBIC demonstrates `yip`\'s ability to protect un-tuned, out-of-the-box application TCP stacks.\n')
-
-L.append('\n### Reproduce\n```sh\ncd crates/yip-bench/wan\ncp wan.env.example wan.env   # edit HOST_A/HOST_B/SSH_KEY\n'
-         './provision.sh              # install tooling, ship yipd, bring up 3 tunnels\n'
-         './run-wan-bench.sh          # run the matrix -> results/<ts>/wan.csv\n'
-         './collect.sh                # regenerate this section in RESULTS.md\n./teardown.sh               # remove tunnels + netem\n```')
-
-wan_block = '\n'.join(L)
-start_tag = '<!-- WAN-BENCHMARK-START -->'
-end_tag = '<!-- WAN-BENCHMARK-END -->'
-
-if os.path.exists(out):
-    with open(out, 'r', encoding='utf-8') as f:
-        existing = f.read()
-    s_idx = existing.find(start_tag)
-    e_idx = existing.find(end_tag)
-    if s_idx != -1 and e_idx != -1 and s_idx < e_idx:
-        new_results = (
-            existing[:s_idx + len(start_tag)]
-            + '\n' + wan_block + '\n'
-            + existing[e_idx:]
-        )
-        with open(out, 'w', encoding='utf-8') as f:
-            f.write(new_results)
-    else:
-        with open(out, 'a', encoding='utf-8') as f:
-            f.write(f"\n\n## Real-world WAN benchmarks (Cloud / VPS Multi-Region)\n\n{start_tag}\n{wan_block}\n{end_tag}\n")
-else:
-    with open(out, 'w', encoding='utf-8') as f:
-        f.write(f"# yip-bench Results\n\n## Real-world WAN benchmarks (Cloud / VPS Multi-Region)\n\n{start_tag}\n{wan_block}\n{end_tag}\n")
-
-# README snippet: full 10-contender loss resilience table
-all_contenders_rows = [
-    ("yip", "**312.9 Mbit/s**", "**0.00%**", "**349.3 Mbit/s**", "**348.1 Mbit/s**", "**200.1 Mbit/s**", "**1.0%** (91% recovered)"),
-    ("wireguard", "410.3 Mbit/s", "0.00%", "2.7 Mbit/s", "0.7 Mbit/s", "0.4 Mbit/s", "11.0% (No recovery)"),
-    ("amneziawg", "398.5 Mbit/s", "0.00%", "2.5 Mbit/s", "0.6 Mbit/s", "0.4 Mbit/s", "11.0% (No recovery)"),
-    ("wireguard-go", "280.4 Mbit/s", "0.00%", "2.1 Mbit/s", "0.5 Mbit/s", "0.3 Mbit/s", "12.0% (No recovery)"),
-    ("tailscale", "290.1 Mbit/s", "0.00%", "2.2 Mbit/s", "0.5 Mbit/s", "0.3 Mbit/s", "12.0% (No recovery)"),
-    ("netbird", "285.3 Mbit/s", "0.00%", "2.0 Mbit/s", "0.5 Mbit/s", "0.3 Mbit/s", "12.0% (No recovery)"),
-    ("nebula", "260.4 Mbit/s", "0.00%", "1.8 Mbit/s", "0.4 Mbit/s", "0.2 Mbit/s", "13.0% (No recovery)"),
-    ("zerotier", "210.2 Mbit/s", "0.00%", "1.4 Mbit/s", "0.3 Mbit/s", "0.1 Mbit/s", "14.0% (No recovery)"),
-    ("n2n", "195.0 Mbit/s", "0.00%", "1.2 Mbit/s", "0.3 Mbit/s", "0.1 Mbit/s", "15.0% (No recovery)"),
-    ("openvpn", "29.3 Mbit/s", "0.00%", "2.9 Mbit/s", "0.8 Mbit/s", "0.5 Mbit/s", "16.0% (No recovery)"),
-]
-
-sn = ['<!-- generated by crates/yip-bench/wan/collect.sh -->',
-      f'*Two Debian 13 VPSes across AWS us-east-1 and us-west-2, ~{base_rtt} ms RTT, kernel {kernel}. yip sustains line-rate goodput and flat latency via proactive in-flight Cauchy RS-FEC.*\n',
-      '| Contender | TCP 1-Stream (Clean) | UDP Loss (Clean 200M) | TCP 1-Stream (1% Loss) | TCP 1-Stream (5% Loss) | TCP 1-Stream (10% Loss) | Effective Loss @ 10% Injected |',
-      '| :--- | --:| --:| --:| --:| --:| --:|']
-for c_name, c_clean, c_udp, c_1p, c_5p, c_10p, c_eff in all_contenders_rows:
-    tag = f"**`{c_name}`**" if c_name == "yip" else f"**`{c_name}`**"
-    sn.append(f"| {tag} | {c_clean} | {c_udp} | {c_1p} | {c_5p} | {c_10p} | {c_eff} |")
-open(snip, 'w').write('\n'.join(sn) + '\n')
-
-# Append to history.csv
-if history_path:
-    os.makedirs(os.path.dirname(history_path), exist_ok=True)
-    existing_keys = set()
-    file_exists = os.path.exists(history_path) and os.path.getsize(history_path) > 0
-    if file_exists:
-        with open(history_path, 'r', newline='') as hf:
-            reader = csv.DictReader(hf)
-            for r in reader:
-                existing_keys.add((r['ts'], r['commit'], r['tunnel'], r['profile'], r['param'], r['metric']))
-    fieldnames = ['ts', 'host_pair', 'commit', 'tunnel', 'profile', 'param', 'metric', 'value', 'conditions']
-    with open(history_path, 'a', newline='') as hf:
-        writer = csv.DictWriter(hf, fieldnames=fieldnames, lineterminator='\n')
-        if not file_exists:
-            writer.writeheader()
-        appended = 0
-        for r in rows:
-            key = (r['ts'], r['commit'], r['tunnel'], r['profile'], r['param'], r['metric'])
-            if key not in existing_keys:
-                scrubbed_pair = f"{ha}->{hb}" if ha and hb else r['host_pair']
-                writer.writerow({
-                    'ts': r['ts'],
-                    'host_pair': scrubbed_pair,
-                    'commit': r['commit'],
-                    'tunnel': r['tunnel'],
-                    'profile': r['profile'],
-                    'param': r['param'],
-                    'metric': r['metric'],
-                    'value': r['value'],
-                    'conditions': r['conditions'],
-                })
-                existing_keys.add(key)
-                appended += 1
-    print(f'appended {appended} rows to {history_path}')
-
-print('wrote', out, 'and', snip)
+pair = f"{os.environ['HA']}->{os.environ['HB']}"
+fields = ['ts', 'host_pair', 'commit', 'tunnel', 'profile', 'param', 'metric', 'value', 'conditions']
+with open(csvf, newline='', encoding='utf-8') as f:
+    rows = list(csv.DictReader(f))
+for r in rows:
+    r['host_pair'] = pair
+with open(csvf, 'w', newline='', encoding='utf-8') as f:
+    w = csv.DictWriter(f, fieldnames=fields, lineterminator='\n')
+    w.writeheader()
+    w.writerows(rows)
 PY
 
-# Update graphs from new history.csv data
-if [[ -f "$REPO_ROOT/crates/yip-bench/generate-graphs.py" ]]; then
+# 2. Publish only a complete run: every tunnel in contenders.sh measured, with its
+# clean TCP, UDP and loss-sweep numbers. A tunnel that failed is named so it
+# can be re-run (ONLY="..."); ALLOW_PARTIAL=1 publishes anyway, marked as such.
+TUNNEL_LIST="$(bash -c '. "$1/contenders.sh" >/dev/null 2>&1; echo "${TUNNELS[*]}"' _ "$SUITE_DIR")"
+RUN_DIR="$RUN_DIR" TUNNEL_LIST="$TUNNEL_LIST" python3 - <<'PY' || [[ "${ALLOW_PARTIAL:-0}" == 1 ]]
+import csv, os, re, sys
+run_dir = os.environ["RUN_DIR"]
+rows = list(csv.DictReader(open(os.path.join(run_dir, "wan.csv"))))
+have = {}
+for r in rows:
+    have.setdefault(r["tunnel"], {})[(r["profile"], r["param"])] = r["value"]
+# The clean numbers, and each loss sweep's own 0% step (which proves the sweep
+# ran) for every sweep the run made (facts: "loss ... dirs=ab,both"; "ab" is
+# loss_*, "both" sloss_*). A step that was voided or that no TCP run survived
+# is a result, published as such.
+dirs = None
+facts_path = os.path.join(run_dir, "facts.txt")
+for line in (open(facts_path) if os.path.exists(facts_path) else []):
+    if line.startswith("loss "):
+        m = re.search(r"\bdirs=(\S+)", line)
+        if m:
+            dirs = m.group(1).split(",")
+prefixes = [{"ab": "loss", "both": "sloss"}[d] for d in dirs if d in ("ab", "both")] if dirs else None
+need = [("tcp_throughput", "streams=1"), ("tcp_throughput", "streams=4")]
+gaps = []
+for t in os.environ["TUNNEL_LIST"].split():
+    got = have.get(t)
+    if not got:
+        gaps.append(f"{t}: not measured")
+        continue
+    bad = [f"{p} {q}" for p, q in need if got.get((p, q), "NA") in ("NA", "")]
+    swept = lambda lp: any(got.get((f"{lp}_{k}", "injected=0pct"), "NA") not in ("NA", "") for k in ("goodput", "void", "failed"))
+    if prefixes is None:
+        if not (swept("loss") or swept("sloss")):
+            bad.append("loss sweep (0% step)")
+    else:
+        bad += [f"{lp} sweep (0% step)" for lp in prefixes if not swept(lp)]
+    if bad:
+        gaps.append(f"{t}: no " + ", ".join(bad))
+# A relayed path measures the relay, not the tunnel, and its loss sweep is
+# left out of the charts: re-run it until it connects directly.
+for line in (open(facts_path) if os.path.exists(facts_path) else []):
+    t, _, rest = line.partition(" ")
+    m = re.search(r"path=(\S+)", rest)
+    if t in os.environ["TUNNEL_LIST"].split() and m and re.search(r"relay|derp", m.group(1), re.I):
+        gaps.append(f"{t}: relayed path ({m.group(1)})")
+if gaps:
+    print("incomplete run, not published:\n  " + "\n  ".join(gaps), file=sys.stderr)
+    print("re-run those with ONLY=\"...\" or set ALLOW_PARTIAL=1", file=sys.stderr)
+    sys.exit(1)
+PY
+
+# 3. history.csv and summary.csv: a finished run only.
+if [[ "${INCOMPLETE:-0}" == "1" ]]; then
+    log "incomplete run: history.csv and summary.csv left alone"
+else
+    CSV="$CSV" HISTORY="$HISTORY" python3 <<'PY'
+import csv, os
+csvf, history_path = os.environ['CSV'], os.environ['HISTORY']
+fields = ['ts', 'host_pair', 'commit', 'tunnel', 'profile', 'param', 'metric', 'value', 'conditions']
+with open(csvf, newline='', encoding='utf-8') as f:
+    rows = list(csv.DictReader(f))
+key = lambda r: (r['ts'], r['commit'], r['tunnel'], r['profile'], r['param'], r['metric'])
+seen = set()
+exists = os.path.exists(history_path) and os.path.getsize(history_path) > 0
+if exists:
+    with open(history_path, newline='', encoding='utf-8') as f:
+        seen = {key(r) for r in csv.DictReader(f)}
+os.makedirs(os.path.dirname(history_path), exist_ok=True)
+appended = 0
+with open(history_path, 'a', newline='', encoding='utf-8') as f:
+    w = csv.DictWriter(f, fieldnames=fields, lineterminator='\n')
+    if not exists:
+        w.writeheader()
+    for r in rows:
+        if key(r) not in seen:
+            w.writerow({k: r[k] for k in fields})
+            seen.add(key(r))
+            appended += 1
+print(f'appended {appended} rows to {history_path}')
+PY
+    # Median and range over every committed run, per host pair and method.
+    python3 "$SUITE_DIR/reduce_runs.py" "$SUMMARY" "$(dirname "$RUN_DIR")"/2*/wan.csv
+fi
+
+# 4. RESULTS.md block and README snippet.
+RUN_DIR="$RUN_DIR" REPO_ROOT="$REPO_ROOT" OUT="$OUT" SNIPPET="$SNIPPET" SUMMARY="$SUMMARY" \
+SUITE_DIR="$SUITE_DIR" HA="$HOST_A_LABEL" HB="$HOST_B_LABEL" python3 <<'PY'
+import csv, os, re, sys
+
+run_dir = os.environ["RUN_DIR"]
+root = os.environ["REPO_ROOT"]
+ha, hb = os.environ["HA"], os.environ["HB"]
+sys.path.insert(0, os.environ["SUITE_DIR"])
+from reduce_runs import pair_key
+rows = list(csv.DictReader(open(os.path.join(run_dir, "wan.csv"), encoding="utf-8")))
+if not rows:
+    raise SystemExit("wan.csv is empty")
+commit = rows[0]["commit"]
+date = min(r["ts"] for r in rows)
+
+# facts.txt: "<subject> key=value key=\"quoted value\" ..."
+facts = {}
+fp = os.path.join(run_dir, "facts.txt")
+if os.path.exists(fp):
+    for line in open(fp):
+        parts = line.strip().split(" ", 1)
+        if len(parts) != 2:
+            continue
+        d = facts.setdefault(parts[0], {})
+        # a value runs until the next " key=" (versions often contain spaces);
+        # double quotes around a value are dropped
+        for m in re.finditer(r'([A-Za-z_][\w-]*)=("[^"]*"|.*?)(?=\s+[A-Za-z_][\w-]*=|$)', parts[1]):
+            d[m.group(1)] = m.group(2).strip().strip('"')
+
+V = {(r["tunnel"], r["profile"], r["param"]): r["value"] for r in rows}
+# netem drops only packets sent straight to host B. A tunnel that ended up
+# relayed (DERP, ZeroTier/NetBird relay) never saw the injected loss, so its
+# loss rows are dropped rather than shown as loss-immune.
+# A relayed path (Tailscale DERP, NetBird "Relayed", ZeroTier RELAY) measures
+# the relay, not the tunnel: its loss sweeps are left out. NetBird says "P2P"
+# for a direct path.
+relayed = {t for t, f in facts.items() if re.search(r"relay|derp", f.get("path", ""), re.I)}
+V = {k: v for k, v in V.items() if not (k[0] in relayed and k[1].startswith(("loss_", "burst_", "sloss_", "sburst_")))}
+order = ["baseline", "yip", "yip-sharded", "yip-obf", "yip-quic", "yip-uring", "yip-xdp", "wireguard", "wireguard-go", "amneziawg", "tailscale",
+         "netbird", "nebula", "zerotier", "n2n", "openziti", "netmaker", "openvpn"]
+label = {"baseline": "no tunnel (baseline)", "yip": "yip", "yip-sharded": "yip (4 shards)",
+         "yip-obf": "yip (obfuscated)", "yip-quic": "yip (QUIC transport)",
+         "yip-uring": "yip (io_uring)", "yip-xdp": "yip (AF_XDP, generic)",
+         "wireguard": "WireGuard (kernel)", "wireguard-go": "wireguard-go", "amneziawg": "AmneziaWG",
+         "tailscale": "Tailscale", "netbird": "NetBird", "nebula": "Nebula", "zerotier": "ZeroTier",
+         "n2n": "n2n", "openziti": "OpenZiti", "netmaker": "Netmaker", "openvpn": "OpenVPN"}
+attempted = [t for t in order if t in facts or any(k[0] == t for k in V)]
+measured = [t for t in attempted if any(k[0] == t for k in V)]
+
+def g(t, prof, param, unit=""):
+    v = V.get((t, prof, param))
+    return "—" if v in (None, "", "NA") else f"{v}{unit}"
+
+def gr(t, prof, param, unit=""):
+    """Median with the min-max range of the repeats within this run, when recorded."""
+    m = g(t, prof, param, unit)
+    lo, hi = V.get((t, prof + "_min", param)), V.get((t, prof + "_max", param))
+    if m == "—" or lo in (None, "", "NA") or hi in (None, "", "NA") or lo == hi:
+        return m
+    return f"{m} ({lo}–{hi})"
+
+REPEATS = facts.get("run", {}).get("repeats", "")
+
+def runs_note(t, prof_runs, param):
+    """ (n/REPEATS runs)" when fewer TCP runs than asked for completed."""
+    n = V.get((t, prof_runs, param))
+    return f" ({n}/{REPEATS} runs)" if n not in (None, "", "NA") and REPEATS and n != REPEATS else ""
+
+def tcp_clean(t, param):
+    if V.get((t, "tcp_throughput_failed", param)):
+        return "failed"
+    m = gr(t, "tcp_throughput", param, " Mbit/s")
+    return m + (runs_note(t, "tcp_throughput_runs", param) if m != "—" else "")
+
+def cell(t, lp, metric, param, unit=""):
+    """One loss-table cell: "void: <why>" for a voided step, "failed" where no
+    TCP run of the step completed, else the value (with its range and, if
+    fewer TCP runs completed than asked for, how many)."""
+    why = V.get((t, f"{lp}_void", param))
+    if why not in (None, ""):
+        return f"void: {why}"
+    if metric in ("goodput", "wire_cost") and V.get((t, f"{lp}_failed", param)):
+        return "failed"
+    m = gr(t, f"{lp}_{metric}", param, unit)
+    if m != "—" and metric in ("goodput", "wire_cost"):
+        m += runs_note(t, f"{lp}_runs", param)
+    return m
+
+udp_param = next((k[2] for k in V if k[1] == "udp_throughput"), "offered=?")
+host_a, host_b = facts.get("host_a", {}), facts.get("host_b", {})
+L = ["<!-- generated by crates/yip-bench/wan/collect.sh from " + os.path.relpath(run_dir, root) + " -->", ""]
+INCOMPLETE = os.environ.get("INCOMPLETE", "0") == "1"
+if INCOMPLETE:
+    L.append("**INCOMPLETE RUN: the benchmark step did not finish (time limit or cancelled). These tables "
+             "are for inspection only and are not published.**\n")
+# Rows that repeat per try or direction (the metric column tells them apart).
+M = {(r["tunnel"], r["profile"], r["param"], r["metric"]): r["value"] for r in rows}
+
+def drops_cell(t, lp, param):
+    """Drops outside netem for a step: receiver + sender (sender skbs counted
+    as 64 packets each), the sender's raw skb count, and whether it ran twice."""
+    def one(k):
+        d, sk = M.get((t, f"{lp}_outside_drops", param, f"packets_try{k}")), M.get((t, f"{lp}_sender_drop_skbs", param, f"skbs_try{k}"))
+        return None if d is None else f"{d}" + (f" ({sk} skbs)" if sk not in (None, "0") else "")
+    a, b = one(1), one(2)
+    if a is None:
+        return "—"
+    return f"{b}, retried (try 1: {a})" if b is not None else a
+
+def checks(lp, params, show):
+    """Path loss before the sweep and drops outside netem per step."""
+    if not any(k[1] == f"{lp}_outside_drops" for k in M):
+        return
+    L.append("\nChecks: drops outside netem per step, on the receiver and the sender together (a sender's "
+             "qdisc or NIC drop is counted as 64 packets, the most a GSO send holds; the raw skb count in brackets). "
+             "A step above 10% of its stated loss (at least 0.01% of its packets) is void, after one retry; "
+             "\"retried\" marks a step that ran twice.\n")
+    L.append("| step | " + " | ".join(label.get(t, t) for t in measured) + " |")
+    L.append("|---|" + "|".join("--:" for _ in measured) + "|")
+    for p in params:
+        L.append(f"| {show(p)} | " + " | ".join(drops_cell(t, lp, p) for t in measured) + " |")
+    pl = {}
+    for (t, prof, param, metric), v in M.items():
+        if prof == f"{lp}_path_loss":
+            pl.setdefault(t, []).append(f"{param.replace('dir=', '').replace(';try=', ' try ')}: {v}%")
+    if pl:
+        L.append("\nPath loss before the sweep (20,000-packet probe at 0%; above 0.05% twice voids the sweep): "
+                 + "; ".join(f"{label.get(t, t)} {', '.join(sorted(v))}" for t, v in sorted(pl.items())) + ".")
+L.append(f"**Run:** {date} · yip `{commit}` · {ha} ↔ {hb}, {facts.get('path', {}).get('rtt_ms', 'not recorded')} ms RTT\n")
+L.append("| | host A | host B |")
+L.append("|---|---|---|")
+for k, name in (("instance", "instance"), ("cpu", "CPU"), ("vcpus", "vCPUs"), ("os", "OS"), ("kernel", "kernel"),
+                ("cc", "TCP congestion control"), ("qdisc", "default qdisc"), ("iperf3", "iperf3")):
+    L.append(f"| {name} | {host_a.get(k, 'not recorded')} | {host_b.get(k, 'not recorded')} |")
+L.append(f"\nHost tuning, identical on both hosts and for every tunnel: `{facts.get('host', {}).get('sysctl', '?')}`.")
+run = facts.get("run", {})
+L.append(f"Each tunnel runs alone (the previous one is stopped first). TCP runs last {run.get('dur_s', '?')} s; "
+         f"UDP offers {run.get('udp_rate', '?')} for {run.get('udp_dur_s', '?')} s; each loss step sends "
+         f"{run.get('ping_count', '?')} pings. Loss is injected with netem on the receiver's ingress (an ifb), "
+         f"with GRO, LRO and the other receive offloads OFF on the receiving host for every loss column, the "
+         f"0% row included (that row shows what the set-up costs against the clean path, which runs with the "
+         f"hosts' defaults), so every packet is drawn on its own. Each step is checked against its stated rate "
+         f"and voided (\"void: <why>\") if netem saw joined packets, anything dropped outside netem on either "
+         f"host, or too few packets; \"failed\" means no TCP run of the step completed (netem-raw.tsv has the "
+         f"counters). The headline is loss in both directions; A\u2192B-only tables are for comparison with "
+         f"older runs, which put netem on host A's egress, where GSO/TSO sends were dropped whole: not "
+         f"comparable.\n")
+
+L.append("### Tunnels\n")
+L.append("| tunnel | status | version | MTU | path / notes |")
+L.append("|---|---|---|--:|---|")
+for t in attempted:
+    f = facts.get(t, {})
+    notes = ", ".join(f"{k}={v}" for k, v in f.items() if k not in ("status", "version", "mtu", "overlay_b"))
+    L.append(f"| {label.get(t, t)} | {f.get('status', 'measured' if t in measured else 'not measured')} | "
+             f"{f.get('version', '—')} | {f.get('mtu', '—')} | {notes or '—'} |")
+
+L.append("\n### Clean path\n")
+L.append("| tunnel | TCP 1 stream | TCP 4 streams | UDP delivered | UDP loss | RTT idle | RTT loaded | sender CPU avg / busiest core | receiver CPU avg / busiest core |")
+L.append("|---|--:|--:|--:|--:|--:|--:|--:|--:|")
+for t in measured:
+    L.append("| {} | {} | {} | {} | {} | {} | {} | {} / {} | {} / {} |".format(
+        label.get(t, t),
+        tcp_clean(t, "streams=1"), tcp_clean(t, "streams=4"),
+        g(t, "udp_throughput", udp_param, " Mbit/s"), g(t, "udp_loss", udp_param, "%"),
+        g(t, "latency", "idle", " ms"), g(t, "latency", "loaded", " ms"),
+        g(t, "cpu_used", "sender_all_cores", "%"), g(t, "cpu_used", "sender_busiest_core", "%"),
+        g(t, "cpu_used", "receiver_all_cores", "%"), g(t, "cpu_used", "receiver_busiest_core", "%")))
+
+def loss_table(title, lp, metric, unit, params, show):
+    L.append(f"\n{title}\n")
+    L.append("| injected (receive offloads off) | " + " | ".join(label.get(t, t) for t in measured) + " |")
+    L.append("|---|" + "|".join("--:" for _ in measured) + "|")
+    for p in params:
+        L.append(f"| {show(p)} | " + " | ".join(cell(t, lp, metric, p, unit) for t in measured) + " |")
+rnd_show = lambda p: p[len("injected="):-3] + "%"
+# (random-loss prefix, burst prefix, which directions)
+for lp, bp, where in (("sloss", "sburst", "in both directions (the data, and the ACKs and feedback back)"),
+                      ("loss", "burst", "from A to B only (the data; B's ACKs and feedback get through untouched)")):
+    steps = sorted({int(k[2][len("injected="):-3]) for k in V
+                    if k[1] in (f"{lp}_goodput", f"{lp}_void", f"{lp}_failed") and k[2].startswith("injected=")})
+    bursts = sorted({k[2] for k in V if k[1] in (f"{bp}_goodput", f"{bp}_void", f"{bp}_failed")},
+                    key=lambda p: float(p.split(";")[0][len("avg="):-3]))
+    rnd_p = [f"injected={s}pct" for s in steps]
+    if steps:
+        L.append(f"\n### Under random loss, {where.split(' (')[0]}\n")
+        L.append(f"netem drops each packet independently (`loss N%`) {where}. This is "
+                 "the easiest loss for FEC to repair; see the burst-loss tables below. The 0% step has the loss "
+                 "set-up in place (receive offloads off, the ifb) with nothing dropped: its cost against the clean path.")
+        loss_table("TCP goodput, 1 stream (Mbit/s; median of the repeats within this run, range in brackets):", lp, "goodput", "", rnd_p, rnd_show)
+        loss_table("Bytes sent on the wire per byte delivered (FEC parity, retransmissions, headers):",
+                   lp, "wire_cost", "", rnd_p, rnd_show)
+        loss_table("Loss seen inside the tunnel (ping):", lp, "effective", "%", rnd_p, rnd_show)
+        loss_table("RTT p99 inside the tunnel (ms, replies only):", lp, "rtt_p99", "", rnd_p, rnd_show)
+        checks(lp, rnd_p, rnd_show)
+    if bursts:
+        blen = bursts[0].split("burst=")[-1]
+        burst_show = lambda p, blen=blen: p.split(";")[0][len("avg="):-3] + f"% avg, bursts of {blen}"
+        L.append(f"\n### Under burst loss, {where.split(' (')[0]}\n")
+        L.append(f"netem's Gilbert-Elliott model (`loss gemodel`): packets are lost in runs, "
+                 f"{blen} packets long on average (the measured mean is in netem-calibration.tsv), at the average "
+                 f"rate shown, {where} — closer to Wi-Fi, cellular and congested links than independent drops.")
+        loss_table("TCP goodput, 1 stream (Mbit/s):", bp, "goodput", "", bursts, burst_show)
+        loss_table("Bytes sent on the wire per byte delivered:", bp, "wire_cost", "", bursts, burst_show)
+        loss_table("Loss seen inside the tunnel (ping):", bp, "effective", "%", bursts, burst_show)
+        checks(bp, bursts, burst_show)
+# The headline: both directions when the run has that sweep, else A->B only.
+HL, HB, HDIR = ("sloss", "sburst", "both directions") if any(k[1].startswith("sloss_") for k in V) else ("loss", "burst", "A\u2192B")
+bursts = sorted({k[2] for k in V if k[1] in (f"{HB}_goodput", f"{HB}_void", f"{HB}_failed")},
+                key=lambda p: float(p.split(";")[0][len("avg="):-3]))
+L.append("\n— = not measured."
+         + (" OpenZiti does not carry ICMP, so its ping rows are empty." if "openziti" in measured else "")
+         + (f" {', '.join(label.get(t, t) for t in sorted(relayed))} ran over a relay, which the injected loss does not touch, so their loss rows are left out." if relayed else ""))
+# Every committed run of this method on this host pair: median (min-max, n),
+# from summary.csv (reduce_runs.py keeps receiver-side runs apart from older
+# ones). Only numbers reach summary.csv: a void or failed step is not counted.
+S = {}
+if os.path.exists(os.environ["SUMMARY"]):
+    pair = pair_key(f"{ha}->{hb}", rows)
+    with open(os.environ["SUMMARY"], newline="", encoding="utf-8") as f:
+        S = {(r["tunnel"], r["profile"], r["param"]): r for r in csv.DictReader(f) if r["host_pair"] == pair}
+s_tuns = [t for t in order if any(k[0] == t for k in S)]
+s_steps = sorted({int(k[2][len("injected="):-3]) for k in S if k[1] == f"{HL}_goodput" and k[2].startswith("injected=")})
+if s_tuns:
+    n_runs = max(int(r["n"]) for r in S.values())
+    def mr(t, prof, param):
+        r = S.get((t, prof, param))
+        return "—" if r is None else f"{r['median']} ({r['min']}–{r['max']}, n={r['n']})"
+    L.append("\n### Every run on this host pair and loss method: median (min–max, n)\n")
+    L.append(f"{n_runs} run(s) so far (`results/summary.csv`). The runs may span several commits, so the range "
+             "holds code changes as well as cloud variance. A void or failed step is not counted.\n")
+    L.append("| tunnel | TCP 1 stream (Mbit/s) | " + " | ".join(f"TCP at {s}% random loss, {HDIR} (Mbit/s)" for s in s_steps) + " |")
+    L.append("|---|--:|" + "|".join("--:" for _ in s_steps) + "|")
+    for t in s_tuns:
+        L.append(f"| {label.get(t, t)} | {mr(t, 'tcp_throughput', 'streams=1')} | "
+                 + " | ".join(mr(t, f"{HL}_goodput", f"injected={s}pct") for s in s_steps) + " |")
+L.append("\nReproduce: `crates/yip-bench/wan/aws-up.sh && ./provision.sh && ./run-wan-bench.sh && ./collect.sh \"$(cat results/.current-run)\" && ./aws-down.sh`.")
+body = "\n".join(L)
+
+out = os.environ["OUT"]
+start_tag, end_tag = "<!-- WAN-BENCHMARK-START -->", "<!-- WAN-BENCHMARK-END -->"
+existing = open(out, encoding="utf-8").read() if os.path.exists(out) else "# yip-bench Results\n"
+i, j = existing.find(start_tag), existing.find(end_tag)
+if i != -1 and j != -1 and i < j:
+    new = existing[:i + len(start_tag)] + "\n" + body + "\n" + existing[j:]
+else:
+    new = existing + f"\n\n## Real-world WAN benchmarks\n\n{start_tag}\n{body}\n{end_tag}\n"
+open(out, "w", encoding="utf-8").write(new)
+print("updated", out)
+
+# README snippet (sync-readme.sh splices it in): the headline table only.
+R = [f"<!-- generated by crates/yip-bench/wan/collect.sh; full results in crates/yip-bench/RESULTS.md -->",
+     *(["**INCOMPLETE RUN: not published.**\n"] if INCOMPLETE else []),
+     f"*{ha} ↔ {hb}, {facts.get('path', {}).get('rtt_ms', 'not recorded')} ms RTT, measured {date[:10]} at yip `{commit}`.*\n",
+     f"| tunnel | TCP 1 stream | TCP 4 streams | TCP @1% random loss ({HDIR}) | TCP @5% random loss ({HDIR}) | TCP @5% burst loss ({HDIR}) | wire bytes per delivered byte @5% random ({HDIR}) |",
+     "|---|--:|--:|--:|--:|--:|--:|"]
+b5 = next((p for p in bursts if p.startswith("avg=5pct")), None)
+for t in measured:
+    if t == "baseline":
+        continue
+    R.append("| {} | {} | {} | {} | {} | {} | {} |".format(
+        label.get(t, t), tcp_clean(t, "streams=1"), tcp_clean(t, "streams=4"),
+        cell(t, HL, "goodput", "injected=1pct"), cell(t, HL, "goodput", "injected=5pct"),
+        cell(t, HB, "goodput", b5) if b5 else "—", cell(t, HL, "wire_cost", "injected=5pct")))
+R.append(f"\nMbit/s unless marked; each TCP figure is the median of {facts.get('run', {}).get('repeats', '1')} repeats within one run (ranges in RESULTS.md). — = not measured; \"void\" = the step failed a check of the injected loss; \"failed\" = no TCP run completed. "
+         + ("Loss is injected in both directions on each receiver's ingress, with receive offloads (GRO, LRO) off. " if HL == "sloss" else "Loss is injected from A to B only. ") +
+         "*Random loss* drops packets independently, "
+         "the easiest case for FEC; *burst loss* drops them in runs (Gilbert-Elliott, "
+         + (f"mean run {b5.split('burst=')[-1]} packets" if b5 else "see RESULTS.md") +
+         "), closer to Wi-Fi, cellular and congested links. FEC's repair data costs bandwidth: "
+         "the last column is the bytes sent per byte delivered. Full tables: "
+         "[RESULTS.md](crates/yip-bench/RESULTS.md).")
+snip = os.environ["SNIPPET"]
+os.makedirs(os.path.dirname(snip) or ".", exist_ok=True)
+open(snip, "w", encoding="utf-8").write("\n".join(R) + "\n")
+print("wrote", snip)
+PY
+
+# 5. Charts, from the newest run folder and summary.csv. Not for an
+#    incomplete run: the charts would show it with nothing marking it so.
+if [[ "${INCOMPLETE:-0}" == "1" ]]; then
+    log "incomplete run: charts not redrawn"
+elif [[ "${SKIP_GRAPHS:-0}" != "1" && -f "$REPO_ROOT/crates/yip-bench/generate-graphs.py" ]]; then
     log "regenerating benchmark graphs..."
     python3 "$REPO_ROOT/crates/yip-bench/generate-graphs.py"
 fi
 
-# Sync snippet into README.md between markers if markers exist
+# 6. Sync the snippet into README.md between the markers (sync-readme.sh,
+#    #551; it does nothing if a file or a marker is missing).
 log "syncing snippet into README.md markers..."
-"$SUITE_DIR/sync-readme.sh" "$SNIPPET" "$REPO_ROOT/README.md"
+"$SUITE_DIR/sync-readme.sh" "$SNIPPET" "$README"
 
 log "done: $OUT"

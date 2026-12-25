@@ -29,6 +29,7 @@ yip-transport = { workspace = true }
 yip-device = { workspace = true }
 yip-rendezvous = { workspace = true }
 yip-membership = { workspace = true }
+yip-dns = { workspace = true }
 yip-obf = { workspace = true }
 blake3 = { workspace = true }
 getrandom = "0.4"
@@ -49,6 +50,11 @@ ed25519-dalek = { version = "3" }
 rustc-hash = "2"
 zeroize = { version = "1.8", features = ["serde"] }
 ring = "0.17"
+
+[features]
+# Accept mdns=on. The reflector is not ready yet: for its own tests only, and
+# never for a release, package or image, which refuse the setting.
+unstable-mdns = []
 
 [dev-dependencies]
 siphasher = "1.0.3"

@@ -1,0 +1,9 @@
+generic-segmentation-offload: off
+generic-receive-offload: off
+tx-udp-segmentation: off
+[  4]   0.00-4.00   sec   798 MBytes  1.67 Gbits/sec    1            sender
+[  4]   0.00-4.01   sec   798 MBytes  1.67 Gbits/sec                  receiver
+direct mean bytes/skb=1306 ( Sent 965283576 bytes 739328 pkt (dropped 316, overlimits 0 requeues 0) )
+direct mean bytes/skb=1306 ( Sent 975431270 bytes 747106 pkt (dropped 0, overlimits 0 requeues 0) )
+direct sender veth tx mean bytes/skb=1306 over 739331 skbs
+direct: netem counted 316 drops of 739649 (0.043%); the sender offered 747107 datagrams, the receiver got 739334: 1.040% lost
