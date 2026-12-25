@@ -2919,7 +2919,7 @@ const YIPCTL_HELP: &str = "Usage: yipctl <COMMAND> [OPTIONS]\n\
     \x20 config    Inspect active running daemon configuration\n\
     \x20 reload    Reload daemon configuration dynamically from file\n\
     \x20 crypto    Inspect active crypto session states or trigger rekeying\n\
-    \x20 xdp       Inspect eBPF XDP telemetry or configure hardware offload mode\n\
+    \x20 xdp       Inspect eBPF XDP telemetry or change the attach mode\n\
     \x20 metrics   Display runtime metrics and telemetry\n\
     \x20 nat       Display this node's NAT type and the probes behind it\n\
     \x20 routes    Display live mesh overlay routing table\n\
@@ -2981,7 +2981,7 @@ const HELP: &[(&str, &str)] = &[
          \x20 config    Inspect active running daemon configuration\n\
          \x20 reload    Reload daemon configuration dynamically from file\n\
          \x20 crypto    Inspect active crypto session states or trigger rekeying\n\
-         \x20 xdp       Inspect eBPF XDP telemetry or configure hardware offload mode\n\
+         \x20 xdp       Inspect eBPF XDP telemetry or change the attach mode\n\
          \x20 metrics   Display runtime metrics and telemetry\n\
          \x20 nat       Display this node's NAT type and the probes behind it\n\
          \x20 routes    Display live mesh overlay routing table\n\
@@ -3191,15 +3191,15 @@ const HELP: &[(&str, &str)] = &[
          \x20 -h, --help              Print help\n"),
     ("xdp", "Usage: yipctl xdp <status|set> [OPTIONS]\n\
          \n\
-         Inspect eBPF XDP zero-copy telemetry or tune hardware offload driver modes.\n\
+         Inspect eBPF XDP zero-copy telemetry or change the attach mode.\n\
          \n\
          Commands:\n\
          \x20 status                       Query XDP driver mode, ring drops, and telemetry\n\
-         \x20 set [--mode <M>] [M]         Set XDP attachment mode (auto, generic, native, offload)\n\
+         \x20 set [--mode <M>] [M]         Set XDP attachment mode (auto, generic, native; offload is refused)\n\
          \n\
          Options:\n\
          \x20 -c, --control <SOCKET>  Path to yipd UNIX control socket\n\
-         \x20 -m, --mode <MODE>       XDP attachment mode (auto, generic, native, offload)\n\
+         \x20 -m, --mode <MODE>       XDP attachment mode (auto, generic, native; offload is refused)\n\
          \x20     --json              Output raw JSON\n\
          \x20 -h, --help              Print help\n"),
 ];

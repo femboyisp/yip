@@ -306,6 +306,13 @@ impl XdpState {
     /// the state left untouched.
     pub fn set_mode(&self, mode_str: &str) -> Result<String, String> {
         let mode: XdpMode = mode_str.parse()?;
+        if matches!(mode, XdpMode::Offload) {
+            // `xdp_mode=offload` is refused at startup too: no restart advice.
+            return Err(
+                "xdp mode offload is not supported by any driver; use native, generic or auto"
+                    .to_string(),
+            );
+        }
         Err(format!(
             "xdp mode cannot be changed at runtime here: driver=xdp is not in use; set \
              driver=xdp and xdp_mode={mode} in the config and restart yipd"
@@ -7433,8 +7440,13 @@ mod tests {
                 "yip0",
                 Instant::now(),
             );
+            // Offload never works, so no restart is advised for it.
+            let want = match mode {
+                "offload" => "not supported by any driver",
+                _ => "cannot be changed at runtime",
+            };
             assert!(
-                err_text(&resp).is_some_and(|e| e.contains("cannot be changed at runtime")),
+                err_text(&resp).is_some_and(|e| e.contains(want)),
                 "{mode}: {resp:?}"
             );
             assert_eq!(pm.xdp_state, before, "{mode}");
@@ -8190,7 +8202,11 @@ mod tests {
             match resp {
                 ControlResponse::Err { ok, error, .. } => {
                     assert!(!ok);
-                    assert!(error.contains("driver=xdp is not in use"), "{error}");
+                    let want = match m {
+                        "offload" => "not supported by any driver",
+                        _ => "driver=xdp is not in use",
+                    };
+                    assert!(error.contains(want), "{error}");
                 }
                 other => panic!("expected Err, got: {other:?}"),
             }
@@ -8269,6 +8285,19 @@ mod tests {
             on.contains("supported (hardware zero-copy enabled)"),
             "{on}"
         );
+
+        // The program id: `unknown` only for a program that is attached.
+        let off = line(
+            status("skb", Some("a mode change is running")),
+            "Attached BPF Mode:",
+        );
+        assert!(!off.contains("prog id"), "{off}");
+        assert!(
+            off.contains("not attached: a mode change is running"),
+            "{off}"
+        );
+        let on = line(status("skb", None), "Attached BPF Mode:");
+        assert!(on.contains("(prog id: unknown)"), "{on}");
 
         // Free chunks: a share of the UMEM when its size is known, the bare
         // count when it is 0 (no division by it), `unknown` when not

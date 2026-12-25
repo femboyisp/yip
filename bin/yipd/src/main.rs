@@ -558,7 +558,7 @@ fn write_cli_usage(subcmd: &str, out: &mut dyn std::io::Write) -> std::io::Resul
             writeln!(out)?;
             writeln!(
                 out,
-                "Inspect eBPF XDP zero-copy telemetry or tune hardware offload driver modes."
+                "Inspect eBPF XDP zero-copy telemetry or change the attach mode."
             )?;
             writeln!(out)?;
             writeln!(out, "Commands:")?;
@@ -566,7 +566,7 @@ fn write_cli_usage(subcmd: &str, out: &mut dyn std::io::Write) -> std::io::Resul
                 out,
                 "  status                       Query XDP driver mode, ring drops, and telemetry"
             )?;
-            writeln!(out, "  set [--mode <M>] [M]         Set XDP attachment mode (auto, generic, native, offload)")?;
+            writeln!(out, "  set [--mode <M>] [M]         Set XDP attachment mode (auto, generic, native; offload is refused)")?;
             writeln!(out)?;
             writeln!(out, "Options:")?;
             writeln!(
@@ -575,7 +575,7 @@ fn write_cli_usage(subcmd: &str, out: &mut dyn std::io::Write) -> std::io::Resul
             )?;
             writeln!(
                 out,
-                "  -m, --mode <MODE>       XDP attachment mode (auto, generic, native, offload)"
+                "  -m, --mode <MODE>       XDP attachment mode (auto, generic, native; offload is refused)"
             )?;
             writeln!(out, "      --json              Output raw JSON")?;
             writeln!(out, "  -h, --help              Print help")?;
@@ -702,7 +702,7 @@ fn write_cli_usage(subcmd: &str, out: &mut dyn std::io::Write) -> std::io::Resul
             )?;
             writeln!(
                 out,
-                "  xdp       Inspect eBPF XDP telemetry or configure hardware offload mode"
+                "  xdp       Inspect eBPF XDP telemetry or change the attach mode"
             )?;
             writeln!(out, "  metrics   Display runtime metrics and telemetry")?;
             writeln!(

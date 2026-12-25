@@ -558,7 +558,7 @@ The `yipctl` command-line utility communicates directly with the running `yipd` 
 | `yipctl split set ...` | Changes the split-tunnel CIDR rules on every shard. Traffic they keep out of the tunnel is **dropped** (counted as `Blocked`), not routed outside it. In include mode a known peer's mesh address (its IPv6, or its IPv4 in the mesh subnet) is never blocked; exclude mode refuses CIDRs that overlap the mesh's own ranges. Domain and app rules are refused, and so is an enabled include list with no CIDRs, and `split set` on a TAP (`mode=l2`) node. |
 | `yipctl reload` | Re-reads the config file. Keys a running node cannot apply (`obf_psk`, `transport`, `mtu`, `shards`, ...) keep their running values and are listed under restart required; a traffic defence the running daemon cannot run is listed under skipped, with the reason. With `--json` the exit status is non-zero when the reload failed. |
 | `yipctl rename <label>` | Renames this node's device label in memory, until restart (set `device_name=` to keep it). The answer says whom it reached: the connected peers it was announced to, or this node only without a membership directory. Refused for a name the CA pinned. `status` marks the DNS zone `(not served: DNS is off)`, or `(not served: DNS is on but not listening, see the log)` when its bind failed. |
-| `yipctl xdp set <MODE>` | Reattaches the AF_XDP program on a sharded `driver=xdp` daemon; refused when `driver=xdp` is not in use. `xdp status` shows values it does not measure yet as `unknown`. |
+| `yipctl xdp set <MODE>` | Reattaches the AF_XDP program on a `driver=xdp` daemon (any `shards=`); `offload` is refused, and so is every mode when `driver=xdp` is not in use. `xdp status` shows values it does not measure yet as `unknown`. |
 | `yipctl addr <HEX_PUBKEY>` | Offline: prints the mesh IPv6 address derived from a node's public key (`fd` followed by 15 bytes of a BLAKE3 hash of the key, in `fd00::/8`). `--addr` also works. |
 | `yipctl genkey` | Offline: prints a new X25519 key pair and its ML-KEM-768 public key as `private=`, `public=` and `pq_public=` lines. `--genkey` also works. |
 
@@ -579,7 +579,7 @@ Placeholders in angle brackets; lines for unset features are left out (`format_c
 With a membership directory the CA line reads `Enforced (CA-signed membership certificates)`.
 
 #### Columns of `yipctl peers`
-`PEER` (mesh IPv6, with the peer's name and its source, or the alias, in parentheses), `ENDPOINT` (`none` when unknown), `RTT` (`<n> ms`, or `--`), `STATE` (`established`, `handshaking` or `idle`), `TRANSPORT` (`Direct UDP`, `QUIC` or `TLS` for a direct session, `Relay` for a relayed one, `None` without a session), `CERT` (`static key`, `CA valid` or `CA invalid`), `TX / RX`, `FEC PARITY` (percent) and `FEC RECOVERED` (`<n> pkts`). A peer with routed prefixes gets an extra `allowed_ips:` line.
+`PEER` (mesh IPv6, with the peer's name and its source, or the alias, in parentheses), `ENDPOINT` (`none` when unknown), `RTT` (`<n> ms`, or `--`), `STATE` (`established`, `handshaking` or `idle`), `TRANSPORT` (`Direct UDP`, `QUIC` or `TLS` for a direct session, `Relay` for a relayed one, `None` without a session), `CERT` (`static key`, `CA valid` or `CA invalid`), `TX / RX`, `FEC PARITY` (the current parity share for bulk traffic, in percent; `0%` on a clean link with `adaptive`, with `off`, or without a session) and `FEC RECOVERED` (`<n> pkts`). A peer with routed prefixes gets an extra `allowed_ips:` line.
 
 ---
 
