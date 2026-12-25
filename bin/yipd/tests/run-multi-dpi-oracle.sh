@@ -1410,7 +1410,6 @@ eval_snort() {
             return 0
         elif [ -n "$snort_bin" ] && [ -f "$pcap" ]; then
             mkdir -p "$snort_dir"
-            chmod 777 "$snort_dir" 2>/dev/null || true
             local abs_pcap abs_dir
             abs_pcap="$(readlink -f "$pcap" 2>/dev/null || realpath "$pcap" 2>/dev/null || echo "$pcap")"
             abs_dir="$(readlink -f "$snort_dir" 2>/dev/null || realpath "$snort_dir" 2>/dev/null || echo "$snort_dir")"
