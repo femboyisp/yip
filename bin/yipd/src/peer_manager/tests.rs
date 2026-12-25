@@ -4377,6 +4377,154 @@ impl ShardedPair {
 /// #559: with shards, `daita set`, `fec set` and `split set` changed only
 /// shard 0, and their status counted only shard 0's share of the traffic.
 /// Now shard 0 hands each setting to the workers, and the status sums them.
+/// A TCP SYN from 10.0.0.2 to 10.0.0.1: a handshake segment, which gets
+/// extra repair symbols unless FEC is off.
+fn tcp_syn_v4() -> Vec<u8> {
+    let mut p = vec![0u8; 40];
+    p[0] = 0x45;
+    p[2..4].copy_from_slice(&40u16.to_be_bytes());
+    p[8] = 64;
+    p[9] = 6;
+    p[12..16].copy_from_slice(&[10, 0, 0, 2]);
+    p[16..20].copy_from_slice(&[10, 0, 0, 1]);
+    p[32] = 0x50;
+    p[33] = 0x02;
+    p
+}
+
+/// Datagrams a TCP SYN takes on `pm`'s session with peer 0: 1 with FEC off.
+fn syn_datagrams(pm: &mut PeerManager) -> usize {
+    let PeerSessionState::Established(epochs) = &mut pm.peers[0].state else {
+        panic!("established");
+    };
+    epochs
+        .current_mut()
+        .on_tun_packet(&tcp_syn_v4(), 5_000)
+        .len()
+}
+
+fn fec_off_config() -> crate::control::FecConfig {
+    crate::control::FecPreset::Off.default_config()
+}
+
+/// #560 (from #547's review): a session set up through a relay took the
+/// node's FEC setting from nowhere, so `fec_preset=off` (and any preset or
+/// floor) did not reach it. Both relayed handshake directions, then
+/// `fec set` on a running relayed session.
+#[test]
+fn fec_off_reaches_relayed_sessions() {
+    let syn_with = |off: bool, initiator: bool| -> usize {
+        let local = generate_keypair();
+        let peer_kp = generate_keypair();
+        let peer = PeerConfig {
+            public_key: peer_kp.public,
+            endpoint: None,
+            alias: None,
+            kem: None,
+            pq_public_key: None,
+        };
+        let (mut pm, _sent) = pm_with_mock_rdv(&local, &[peer]);
+        if off {
+            pm.set_fec_config(fec_off_config());
+        }
+        let server = mock_server();
+        if initiator {
+            let _ = pm
+                .begin_handshake(0, server, true, 1_000)
+                .expect("emits an Init");
+            let PeerSessionState::Handshaking(h) = &pm.peers[0].state else {
+                panic!("handshaking");
+            };
+            let init_pkt = h.init_pkt.clone();
+            let (_, resp, _, _) = crate::handshake::HandshakeState::start_responder(
+                &peer_kp.private,
+                &init_pkt,
+                &crate::handshake::frame_resp_payload(&[], None),
+            )
+            .unwrap();
+            let _ = pm.on_udp(server, &relay_deliver(&peer_kp, resp), 1_010);
+        } else {
+            let (_hs, init) = crate::handshake::HandshakeState::start_initiator(
+                &peer_kp.private,
+                &local.public,
+                &crate::handshake::frame_init_payload(&[]),
+            )
+            .unwrap();
+            let _ = pm.on_udp(server, &relay_deliver(&peer_kp, init), 1_000);
+        }
+        assert!(pm.peers[0].relay, "relayed (initiator: {initiator})");
+        let PeerSessionState::Established(epochs) = &pm.peers[0].state else {
+            panic!("relayed session up (initiator: {initiator})");
+        };
+        assert_eq!(epochs.current().fec_off(), off, "initiator: {initiator}");
+        syn_datagrams(&mut pm)
+    };
+    for initiator in [false, true] {
+        assert_eq!(syn_with(true, initiator), 1, "no repair symbol");
+        assert!(syn_with(false, initiator) > 1, "a SYN gets repairs");
+    }
+}
+
+/// #560: `fec set` on a running relayed session, and a worker shard's
+/// copy of a relayed session (`install_epoch` with `relay`).
+#[test]
+fn fec_off_set_at_run_time_reaches_relayed_and_worker_sessions() {
+    let mut pm = test_peer_manager();
+    let peer_pk = pm.peers[0].pubkey;
+    pm.install_epoch(&peer_pk, established_for_test(3), None, 1_000, true, true);
+    assert!(pm.peers[0].relay);
+    assert!(syn_datagrams(&mut pm) > 1);
+    pm.set_fec_config(fec_off_config());
+    assert_eq!(
+        syn_datagrams(&mut pm),
+        1,
+        "fec set reaches the relayed session"
+    );
+    // A worker that already runs off gets a relayed session from shard 0.
+    let mut worker = test_peer_manager();
+    worker.apply_fec_config(fec_off_config());
+    let pk = worker.peers[0].pubkey;
+    worker.install_epoch(&pk, established_for_test(4), None, 1_000, true, true);
+    assert_eq!(
+        syn_datagrams(&mut worker),
+        1,
+        "the worker's relayed copy is off"
+    );
+}
+
+/// An `Established` for tests that install a session directly.
+fn established_for_test(seed: u8) -> Established {
+    let resp_kp = generate_keypair();
+    let init_kp = generate_keypair();
+    let mut res = Handshake::responder(&resp_kp.private).unwrap();
+    let resp_ek = res.local_pq_ek().unwrap();
+    let mut ini = Handshake::initiator_with_remote_pq_ek(
+        &init_kp.private,
+        &resp_kp.public,
+        resp_ek.as_bytes(),
+    )
+    .unwrap();
+    let m1 = ini.write_message(&[]).unwrap();
+    let _ = res.read_message(&m1).unwrap();
+    let m2 = res.write_message(&[]).unwrap();
+    let _ = ini.read_message(&m2).unwrap();
+    let mut cb = ini.channel_binding();
+    cb[0] ^= seed;
+    let (auth_key, hp_key) = derive_wire_keys(&cb);
+    let (send_k, recv_k) = ini.raw_split_keys();
+    let (init_ctrl, resp_ctrl) = crate::control_codec::derive_control_keys(&auth_key);
+    Established {
+        session: ini.into_session().unwrap(),
+        auth_key,
+        hp_key,
+        raw_send_key: send_k,
+        raw_recv_key: recv_k,
+        ctrl_codec: crate::control_codec::ControlCodec::new(init_ctrl, resp_ctrl),
+        ctrl_send_nonce: 0,
+        ctrl_replay: yip_crypto::ReplayWindow::new(),
+    }
+}
+
 #[test]
 fn control_settings_reach_every_shard_and_status_sums_them() {
     use crate::control::{dispatch_cmd, ControlCmd, ControlResponse};
@@ -9463,7 +9611,14 @@ fn a_new_session_on_a_carrying_relay_is_announced_on_the_next_tick() {
 #[test]
 fn fec_adaptive_status_reads_established_peers() {
     let empty = test_peer_manager().fec_adaptive_status();
-    assert_eq!(empty, yip_proto::control::FecAdaptiveStatus::default());
+    // This daemon reports resends (#560): none yet.
+    assert_eq!(
+        empty,
+        yip_proto::control::FecAdaptiveStatus {
+            retransmits_tx: Some(0),
+            ..Default::default()
+        }
+    );
 
     let (mut pm_a, ..) = established_pm_pair(u64::MAX);
     let s = pm_a.fec_adaptive_status();

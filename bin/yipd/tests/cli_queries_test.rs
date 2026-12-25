@@ -2844,7 +2844,7 @@ const HELP: &[(&str, &str)] = &[
          Options:\n\
          \x20 -c, --control <SOCKET>    Path to yipd UNIX control socket\n\
          \x20 -p, --preset <PRESET>     Preset (off, low, adaptive, hostile, custom)\n\
-         \x20                           off: no parity or copies, at any loss\n\
+         \x20                           off: no parity and no copies; lost packets are still resent\n\
          \x20 -r, --redundancy <PCT>    Redundancy percentage (0..100)\n\
          \x20     --json                Output raw JSON\n\
          \x20 -h, --help                Print help\n"),

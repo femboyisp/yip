@@ -3155,7 +3155,9 @@ pub fn fec_status(query: &mut Query<'_>, json: bool, out: &mut dyn Write) -> Res
                     "adaptive" if redundancy_pct == 12 => {
                         "adaptive (follows measured loss)".to_string()
                     }
-                    "off" => "off (no parity)".to_string(),
+                    "off" => {
+                        "off (no parity and no copies; lost packets are still resent)".to_string()
+                    }
                     _ => format!("{redundancy_pct}%"),
                 };
                 writeln!(out, "  Redundancy Ratio:    \x1b[1;32m{ratio}\x1b[0m")?;
@@ -3173,6 +3175,15 @@ pub fn fec_status(query: &mut Query<'_>, json: bool, out: &mut dyn Write) -> Res
                         out,
                         "  Repair Overhead:     {overhead} ({} repair / {} source symbols)",
                         a.repair_symbols_tx, a.source_symbols_tx
+                    )?;
+                    // #560: resends are wire traffic too, outside the
+                    // repair overhead above.
+                    let resent = a
+                        .retransmits_tx
+                        .map_or_else(|| "unknown".to_string(), |n| n.to_string());
+                    writeln!(
+                        out,
+                        "  ARQ Resends:         {resent} lost packets resent (not in the repair overhead)"
                     )?;
                     writeln!(out, "  Raw Loss (bulk):     {:.2}%", a.bulk_raw_loss_pct)?;
                     writeln!(
@@ -6741,6 +6752,7 @@ mod tests {
                     adaptive: Some(yip_proto::control::FecAdaptiveStatus {
                         source_symbols_tx: source,
                         repair_symbols_tx: repair,
+                        retransmits_tx: proactive.then_some(5),
                         bulk_raw_loss_pct: 1.5,
                         bulk_proactive: proactive,
                     }),
@@ -6757,7 +6769,13 @@ mod tests {
         );
         assert!(text.contains("Raw Loss (bulk):     1.50%"), "{text}");
         assert!(text.contains("Proactive Copies:    on"), "{text}");
+        assert!(
+            text.contains("ARQ Resends:         5 lost packets resent"),
+            "{text}"
+        );
         let text = render(0, 0, false);
+        // An older daemon does not report resends.
+        assert!(text.contains("ARQ Resends:         unknown"), "{text}");
         assert!(
             text.contains("Repair Overhead:     — (0 repair / 0 source symbols)"),
             "{text}"

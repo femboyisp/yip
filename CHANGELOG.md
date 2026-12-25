@@ -617,6 +617,12 @@ All notable changes to this project are documented here, following
 - **Flaky Flow-Shape Check (`bin/yipd/tests`, CI, #348).**
   - `flowshape_not_obviously_constant` failed about 1 run in 70: with 8 sessions, the handshake spans (both sides' junk counts, each 3-12) often landed within 6 of each other by chance. It now runs 16 sessions, which brings that to about 1 in 16,000; a fixed junk count still fails it (spans 10-11, spread 1). The check takes about 25 s longer.
 
+- **FEC off, relayed sessions and resends (#560, review).**
+  - A session set up through a relay never took the node's FEC setting: `fec_preset`, `fec_redundancy` and `off` applied only to direct sessions (and to relayed ones after a `yipctl fec set`). Both relayed handshake directions now apply it; rekeys keep it.
+  - Under `fec_preset=off` a packet the peer reports lost is resent alone; before, each resend carried one or two repair symbols.
+  - `fec status` shows ARQ resends (`retransmits_tx` in JSON), which the repair overhead never counted.
+  - `yip_traffic_dropped_packets_total` is described as what it counts: besides unroutable, filtered and unopenable packets, FEC symbols the receiver did not need, about one per repair received with FEC on. It is not a count of packets lost on the way out.
+
 ### Upgrading: `yipctl`, FEC and config (#559, #560)
 - **Refused or removed `yipctl` commands:**
   - `xdp set`: set `xdp_mode=` and restart.
@@ -634,7 +640,7 @@ All notable changes to this project are documented here, following
   - `fec_preset=low|hostile` with a different `fec_redundancy`, and `fec_preset=adaptive` with any (use `fec_preset=custom`);
   - `defense_buckets` above 1420;
   - `defense_buckets` with `traffic_defense=off` (without a preset they now turn on bucket padding only, #567).
-- **FEC:** `fec_redundancy=N` alone now pins N% (`custom`); before, on the default preset it did nothing. `fec_preset=off` now sends no parity or copies, at any loss.
+- **FEC:** `fec_redundancy=N` alone now pins N% (`custom`); before, on the default preset it did nothing. `fec_preset=off` now sends no parity and no copies; lost packets are still resent (ARQ).
 - **Monitoring:**
   - Rename `yip_split_tunnel_bypassed_*_total` to `yip_split_tunnel_blocked_*_total`.
   - Expect `yip_fec_recovery_rate_ratio` to be absent until FEC has had a loss.

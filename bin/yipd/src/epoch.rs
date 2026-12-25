@@ -1018,6 +1018,24 @@ mod tests {
         rekey_interval_for(crate::dataplane::RATCHET_MS, set.current().conn_tag())
     }
 
+    /// #560: FEC off survives a rekey, both ways a new epoch becomes
+    /// current (a relayed session's rekeys go through the same switch).
+    #[test]
+    fn fec_off_is_kept_across_a_rekey() {
+        let off = yip_proto::control::FecPreset::Off.default_config();
+        let (_, us) = epoch_pair();
+        let mut set = EpochSet::new(us, 0);
+        set.apply_fec_config(&off);
+        let (_, us_new) = epoch_pair();
+        set.promote_from_rekey(us_new, 5_000);
+        assert!(set.current().fec_off(), "initiator's switch");
+        let (_, us_next) = epoch_pair();
+        let tag = us_next.conn_tag();
+        set.install_next(us_next, [0; 32], Vec::new(), 6_000);
+        assert!(set.confirm_next(tag, 7_000));
+        assert!(set.current().fec_off(), "responder's switch");
+    }
+
     #[test]
     fn every_way_an_epoch_becomes_current_starts_its_clock() {
         let (_, set, interval) = ratcheting_set(1_000);

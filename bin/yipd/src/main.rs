@@ -373,7 +373,7 @@ fn write_cli_usage(subcmd: &str, out: &mut dyn std::io::Write) -> std::io::Resul
             )?;
             writeln!(
                 out,
-                "                            off: no parity or copies, at any loss"
+                "                            off: no parity and no copies; lost packets are still resent"
             )?;
             writeln!(
                 out,

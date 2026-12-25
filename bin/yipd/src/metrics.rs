@@ -33,6 +33,10 @@ impl ShardStatus {
         let (a, b) = (&mut self.fec_adaptive, &o.fec_adaptive);
         a.source_symbols_tx = a.source_symbols_tx.saturating_add(b.source_symbols_tx);
         a.repair_symbols_tx = a.repair_symbols_tx.saturating_add(b.repair_symbols_tx);
+        a.retransmits_tx = match (a.retransmits_tx, b.retransmits_tx) {
+            (Some(x), Some(y)) => Some(x.saturating_add(y)),
+            (x, y) => x.or(y),
+        };
         a.bulk_raw_loss_pct = a.bulk_raw_loss_pct.max(b.bulk_raw_loss_pct);
         a.bulk_proactive |= b.bulk_proactive;
         let (a, b) = (&mut self.daita, &o.daita);
@@ -909,7 +913,7 @@ impl MetricsRegistry {
         out.push_str("# TYPE yip_traffic_rx_packets_total counter\n");
         let _ = writeln!(out, "yip_traffic_rx_packets_total {rx_packets}");
 
-        out.push_str("# HELP yip_traffic_dropped_packets_total Packets dropped due to route errors or queue overflow\n");
+        out.push_str("# HELP yip_traffic_dropped_packets_total Packets and datagrams that delivered nothing: unroutable or filtered packets, datagrams that did not open, and FEC symbols the receiver did not need (a repair or copy after its packet was already delivered)\n");
         out.push_str("# TYPE yip_traffic_dropped_packets_total counter\n");
         let _ = writeln!(out, "yip_traffic_dropped_packets_total {dropped_packets}");
 

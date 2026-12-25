@@ -437,8 +437,15 @@ pub struct XdpPathCounters {
 pub struct FecAdaptiveStatus {
     /// Source symbols sent (one per packet for full-size packets).
     pub source_symbols_tx: u64,
-    /// Repair symbols sent alongside them: FEC's extra wire traffic.
+    /// Repair symbols planned alongside them (parity and up-front copies).
+    /// ARQ resends are not in it: see `retransmits_tx`.
     pub repair_symbols_tx: u64,
+    /// Packets resent after the peer reported them lost (ARQ), each with
+    /// one or two repair symbols of its own (none under `fec_preset=off`);
+    /// none of it is in `source_symbols_tx` or `repair_symbols_tx`. `None`
+    /// from a daemon that does not report it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retransmits_tx: Option<u64>,
     /// The highest raw (pre-FEC) loss estimate of any peer's Bulk class, in %.
     pub bulk_raw_loss_pct: f32,
     /// Whether any peer's Bulk class is sending copies of every packet up front.

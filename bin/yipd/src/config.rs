@@ -1629,7 +1629,7 @@ fn unsupported_key_reason(section: &str, key: &str) -> Option<&'static str> {
              DSCP EF (46); remove this line"
         }
         "enabled" if section == "fec" => {
-            "FEC is switched off with fec_preset=off (no parity or copies, at any loss), \
+            "FEC is switched off with fec_preset=off (no parity and no copies; lost packets are still resent), \
              not with this setting; remove this line"
         }
         "scheme" if section == "fec" => {

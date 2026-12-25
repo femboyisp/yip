@@ -264,6 +264,7 @@ fn test_all_existing_control_response_variants_round_trip() {
             adaptive: Some(yip_proto::control::FecAdaptiveStatus {
                 source_symbols_tx: 400,
                 repair_symbols_tx: 100,
+                retransmits_tx: Some(3),
                 bulk_raw_loss_pct: 1.5,
                 bulk_proactive: true,
             }),

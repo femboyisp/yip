@@ -5263,12 +5263,20 @@ impl PeerManager {
 
     /// [`Self::fec_adaptive_status`] for this shard's sessions only.
     fn local_fec_adaptive_status(&self) -> yip_proto::control::FecAdaptiveStatus {
-        let mut out = yip_proto::control::FecAdaptiveStatus::default();
+        let mut out = yip_proto::control::FecAdaptiveStatus {
+            retransmits_tx: Some(0),
+            ..Default::default()
+        };
         for peer in &self.peers {
             if let PeerSessionState::Established(ref epochs) = peer.state {
                 let s = epochs.fec_adaptive_status();
                 out.source_symbols_tx = out.source_symbols_tx.saturating_add(s.source_symbols_tx);
                 out.repair_symbols_tx = out.repair_symbols_tx.saturating_add(s.repair_symbols_tx);
+                out.retransmits_tx = Some(
+                    out.retransmits_tx
+                        .unwrap_or(0)
+                        .saturating_add(s.retransmits_tx.unwrap_or(0)),
+                );
                 out.bulk_raw_loss_pct = out.bulk_raw_loss_pct.max(s.bulk_raw_loss_pct);
                 out.bulk_proactive |= s.bulk_proactive;
             }
