@@ -707,7 +707,7 @@ if [ -n "$NAT_LATE_MATRIX" ]; then
                     grep -qF "yipd: NAT: " "$TMPDIR_TEST/$f.log" || relay_bad="$relay_bad $f:no-NAT-answer"
                 done
             fi
-            fwd="$(grep -oE 'relay-forwarded=[0-9]+' "$TMPDIR_TEST/rdv.log" | tail -1 | cut -d= -f2)"
+            fwd="$(grep -oE 'relay-forwarded=[0-9]+' "$TMPDIR_TEST/rdv.log" | tail -1 | cut -d= -f2 || true)"
             [ "$path" = relay ] && [ "${fwd:-0}" -eq 0 ] && relay_bad="$relay_bad relay-forwarded=0"
             if [ -n "$relay_bad" ]; then
                 echo "[late] the relay did not work:$relay_bad"
