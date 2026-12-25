@@ -45,6 +45,16 @@ src() { WAN_BENCH_LIB_ONLY=1 . "$S/run-wan-bench.sh"; set +e; }
     hasnt "$log" '198\.51\.100\.20' "tcp-fail log"
 )
 git -C "$REPO" check-ignore -q crates/yip-bench/wan/results/.tcp-fail.log || fail ".tcp-fail.log is not git-ignored"
+# No paths from one machine (a Nix store build, a home directory) in the
+# harness, its tests, the chart script or the workflows: they exist nowhere else.
+local_paths="$(cd "$REPO" && grep -rnE '/ni[x]/store/|/hom[e]/[A-Za-z0-9_.-]+/|/User[s]/[A-Za-z0-9_.-]+/' \
+    crates/yip-bench/wan crates/yip-bench/generate-graphs.py crates/yip-bench/tests/test_graphs.py \
+    .github/workflows/wan-benchmark.yml .github/workflows/ci.yml \
+    --include='*.sh' --include='*.py' --include='*.yml' 2>/dev/null || true)"
+[ -z "$local_paths" ] || fail "local paths in the harness: $local_paths"
+# test-wan-loss.sh block 9 without YIPD: skipped, and the last line says so.
+grep -q 'Y="${YIPD:-}"' "$WAN/tests/test-wan-loss.sh" || fail "test-wan-loss.sh: YIPD has a default"
+grep -q 'test-wan-loss: ok ($SKIPPED)' "$WAN/tests/test-wan-loss.sh" || fail "test-wan-loss.sh: a skip is not in the last line"
 ok
 
 echo "==> 2. loss sweep: path probe, voids, failed steps, run counts, stop"
@@ -250,11 +260,14 @@ has "$results" "### Every run on this host pair and loss method" "every-run tabl
 has "$(cat "$S/results/readme-snippet.md")" "TCP @1% random loss (both directions)" "the README snippet file"
 # A run whose benchmark step was cut off: marked incomplete, history untouched.
 hist_before="$(cat "$S/results/history.csv")"
+charts_before="$(cat "$T"/assets/bench-*.svg | sha256sum)"
 sum_before="$(cat "$S/results/summary.csv")"
 INCOMPLETE=1 ALLOW_PARTIAL=1 bash "$S/collect.sh" "$S/results/20261224T000001Z" >"$TMP/c4.log" 2>&1 || fail "collect.sh failed on an incomplete run"
 has "$(cat "$T/crates/yip-bench/RESULTS.md")" "INCOMPLETE RUN" "incomplete RESULTS.md"
 has "$(cat "$T/README.md")" "INCOMPLETE RUN: not published." "incomplete README"
 [ "$(cat "$S/results/history.csv")" = "$hist_before" ] || fail "an incomplete run was appended to history.csv"
+[ "$(cat "$T"/assets/bench-*.svg | sha256sum)" = "$charts_before" ] || fail "an incomplete run redrew the charts"
+grep -q 'incomplete run: charts not redrawn' "$TMP/c4.log" || fail "collect.sh: $(tail -3 "$TMP/c4.log")"
 [ "$(cat "$S/results/summary.csv")" = "$sum_before" ] || fail "an incomplete run changed summary.csv"
 # A run that made both sweeps but lacks one is incomplete.
 mkrun 20261224T000002Z ab,both sloss
@@ -343,7 +356,7 @@ assert total + int(re.search(r"timeout-minutes: (\d+)", down).group(1)) <= 355, 
 measured, _ = step("check results come from measured data")
 assert "always()" in measured and "steps.bench.outcome == 'success'" in measured and "steps.collect.outcome == 'success'" in measured, measured
 wf = open(sys.argv[1]).read()
-assert "publish: ${{ steps.measured.outcome == 'success' && 'true' || 'false' }}" in wf, "publish output"
+assert "publish: ${{ steps.measured.outcome == 'success' && steps.check-secrets.outputs.trial != 'true' && 'true' || 'false' }}" in wf, "publish output: never for a trial"
 pr = wf[wf.index("\n  results-pr:"):]
 assert re.search(r"\n    if: always\(\) && .*needs\.wan-benchmark\.outputs\.publish == 'true'", pr), "results-pr must need publish, and survive a failed teardown"
 assert "git push origin main" not in wf, "results only arrive as a pull request"
@@ -364,7 +377,77 @@ body = pr[pr.index("pr-body.md"):]
 for item in ("number of runs", "t3.small", "Comparison With Other Tunnels", "which contenders were measured", "host A's outer egress"):
     assert item in body, f"the results PR body must list the README text to update: {item}"
 assert "--body-file" in pr, "results PR body"
+# Trial inputs: through env into trial-inputs.sh, never pasted into a shell
+# line; passed on from its checked outputs; a trial opens no results PR and
+# its artifact has its own name and marker.
+chk, _ = step("check secrets availability")
+for i in ("trial", "max_lifetime_min", "only"):
+    assert f"INPUT_{i.upper()}: ${{{{ inputs.{i} }}}}" in chk, i
+for s in steps:
+    if "run:" not in s:
+        continue
+    body = s.split("run:", 1)[1]
+    for i in ("trial", "max_lifetime_min", "only"):
+        assert f"inputs.{i}" not in body, f"inputs.{i} pasted into a run script"
+assert "bash crates/yip-bench/wan/trial-inputs.sh" in chk, chk
+up_aws, _ = step("spin up ephemeral aws instances")
+assert "MAX_LIFETIME_MIN: ${{ steps.check-secrets.outputs.max_lifetime_min }}" in up_aws and '--max-lifetime-min "$MAX_LIFETIME_MIN"' in up_aws, up_aws
+assert "ONLY: ${{ steps.check-secrets.outputs.only }}" in bench, bench
+assert "needs.wan-benchmark.outputs.trial != 'true'" in pr.split("\n    runs-on:")[0], "results-pr must skip a trial"
+assert "name: ${{ steps.check-secrets.outputs.trial == 'true' && 'wan-benchmark-trial' || 'wan-benchmark-results' }}" in up, up
+assert "crates/yip-bench/wan/results/TRIAL.txt" in paths and "TRIAL.txt" in coll, "a trial's artifact carries its marker"
+assert "name: wan-benchmark-results" in pr, "results-pr takes only the non-trial artifact"
 PY
+# The workflow's own "check secrets availability" script, run with test
+# inputs: a trial's values reach $GITHUB_OUTPUT, a bad one fails the step.
+python3 - "$REPO/.github/workflows/wan-benchmark.yml" >"$TMP/check-secrets.sh" <<'PY' || fail "check secrets step not found"
+import sys
+# Plain text, no YAML module: the "run: |" block of the step, de-indented.
+lines = open(sys.argv[1]).read().split("\n")
+i = lines.index("      - name: check secrets availability")
+i = next(j for j in range(i, len(lines)) if lines[j] == "        run: |") + 1
+out = []
+for l in lines[i:]:
+    if l.strip() and not l.startswith(" " * 10):
+        break
+    out.append(l[10:])
+assert out, "empty run block"
+print("\n".join(out))
+PY
+cs() { ( cd "$REPO" && env -i PATH="$PATH" GITHUB_OUTPUT="$TMP/gh-out" AWS_ACCESS_KEY_ID=test AWS_SECRET_ACCESS_KEY=test INPUT_MODE=aws "$@" bash -e "$TMP/check-secrets.sh" ) >/dev/null 2>&1; }
+: >"$TMP/gh-out"; cs INPUT_TRIAL=true INPUT_MAX_LIFETIME_MIN=10 INPUT_ONLY="wireguard openvpn yip" || fail "check secrets: a valid trial failed"
+grep -qx 'trial=true' "$TMP/gh-out" && grep -qx 'max_lifetime_min=10' "$TMP/gh-out" && grep -qx 'only=wireguard openvpn yip' "$TMP/gh-out" && grep -qx 'skip=false' "$TMP/gh-out" || fail "check secrets outputs: $(cat "$TMP/gh-out")"
+: >"$TMP/gh-out"; cs INPUT_TRIAL=false || fail "check secrets: a normal run failed"
+grep -qx 'trial=false' "$TMP/gh-out" && grep -qx 'max_lifetime_min=400' "$TMP/gh-out" && grep -qx 'only=' "$TMP/gh-out" || fail "check secrets outputs (normal): $(cat "$TMP/gh-out")"
+: >"$TMP/gh-out"; cs INPUT_TRIAL=true INPUT_ONLY="yip nosuch" && fail "check secrets: an unknown contender passed"
+grep -q '^only=' "$TMP/gh-out" && fail "check secrets wrote outputs for a bad input"
+: >"$TMP/gh-out"; cs INPUT_MAX_LIFETIME_MIN=10 && fail "check secrets: a short lifetime passed without trial"
+# trial-inputs.sh: the values it accepts and what it refuses.
+ti() { env -i PATH="$PATH" "$@" bash "$WAN/trial-inputs.sh" 2>&1; }
+out="$(ti)" || fail "trial-inputs: defaults refused: $out"
+[ "$out" = "$(printf 'trial=false\nmax_lifetime_min=400\nonly=')" ] || fail "trial-inputs defaults: $out"
+out="$(ti INPUT_TRIAL=true INPUT_MAX_LIFETIME_MIN=10 INPUT_ONLY="wireguard openvpn yip wireguard")" || fail "trial-inputs: trial refused: $out"
+[ "$out" = "$(printf 'trial=true\nmax_lifetime_min=10\nonly=wireguard openvpn yip')" ] || fail "trial-inputs trial: $out"
+out="$(ti INPUT_TRIAL=true INPUT_MAX_LIFETIME_MIN=010)" || fail "trial-inputs: 010 refused"
+has "$out" "max_lifetime_min=10" "trial-inputs: leading zero is decimal"
+for bad in "INPUT_TRIAL=yes" \
+           "INPUT_TRIAL=true INPUT_MAX_LIFETIME_MIN=9" \
+           "INPUT_TRIAL=true INPUT_MAX_LIFETIME_MIN=401" \
+           "INPUT_TRIAL=true INPUT_MAX_LIFETIME_MIN=1e2" \
+           "INPUT_TRIAL=true INPUT_ONLY=nosuch" \
+           "INPUT_TRIAL=true INPUT_ONLY=yip;id" \
+           "INPUT_TRIAL=true INPUT_ONLY=yip\$(id)" \
+           "INPUT_MAX_LIFETIME_MIN=10" \
+           "INPUT_ONLY=yip"; do
+    read -r -a kv <<<"$bad"
+    out="$(ti "${kv[@]}")" && fail "trial-inputs accepted: $bad"
+    has "$out" "::error::" "trial-inputs error for: $bad"
+    hasnt "$out" 'nosuch|;id|\$\(id\)' "trial-inputs echoes the bad value"
+done
+out="$(ti INPUT_TRIAL=true INPUT_MAX_LIFETIME_MIN="$(printf '10\nonly=x')")" && fail "trial-inputs accepted a newline"
+out="$(ti INPUT_TRIAL=true INPUT_ONLY="$(printf 'yip\nfoo=bar')")" && fail "trial-inputs accepted a newline in only"
+out="$(ti INPUT_TRIAL=true INPUT_ONLY="yip  wireguard")" && fail "trial-inputs accepted a double space"
+out="$(ti INPUT_TRIAL=true INPUT_ONLY=" yip")" && fail "trial-inputs accepted a leading space"
 ci="$(cat "$REPO/.github/workflows/ci.yml")"
 has "$ci" "WAN_LOSS_REAL=1 bash crates/yip-bench/wan/tests/test-wan-loss.sh" "ci.yml runs test-wan-loss.sh"
 has "$ci" "bash crates/yip-bench/wan/tests/test-wan-harness.sh" "ci.yml runs test-wan-harness.sh"

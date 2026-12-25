@@ -20,8 +20,8 @@
 #   7. Teardown: restores the offloads (gro on before, on after), removes
 #      filter and ifb, and fails when it can't confirm that.
 #   8. AF_XDP contenders are refused.
-#   9. With yipd (YIPD, default the 0.2.1 build if present): its own traffic
-#      through a tunnel, 1% stated.
+#   9. With yipd (YIPD=<path to yipd>): its own traffic through a tunnel,
+#      1% stated. Without YIPD the block is skipped, and the last line says so.
 # As root it uses ordinary namespaces; otherwise it re-runs itself in
 # `unshare -Urnm`. WAN_LOSS_REAL=1 makes a missing netem/ifb a failure.
 set -euo pipefail
@@ -263,8 +263,15 @@ wl_loss_capable yip "driver=xdp" && fail "driver=xdp accepted"
 wl_loss_capable yip "mtu=1380" || fail "plain yip refused"
 
 echo "==> 9. yipd's own traffic"
-Y="${YIPD:-/nix/store/d4vd5c1i3w6c279ahnl1pw17y1jjxm7y-yip-0.2.1/bin/yipd}"
-if [ -x "$Y" ] && command -v iperf3 >/dev/null; then
+SKIPPED=""
+Y="${YIPD:-}"
+if [ -z "$Y" ]; then
+    SKIPPED="block 9 skipped: no yipd given (set YIPD)"
+elif [ ! -x "$Y" ]; then
+    fail "YIPD=$Y is not an executable file"
+elif ! command -v iperf3 >/dev/null; then
+    SKIPPED="block 9 skipped: no iperf3"
+else
     wl_setup B "$IPA" || fail "wl_setup (yipd)"
     field() { grep "^$2=" <<<"$1" | cut -d= -f2; }
     KA="$("$Y" --genkey)"; KB="$("$Y" --genkey)"
@@ -280,7 +287,10 @@ if [ -x "$Y" ] && command -v iperf3 >/dev/null; then
     echo "    yipd: loss ${WL_LOSS}% of $WL_PACKETS, $WL_SKB bytes/packet -> $WL_WHY"
     [ "$WL_VALID" = true ] || fail "yipd cell: $WL_WHY"
     wl_teardown B || fail "teardown (yipd)"
-else
-    echo "    SKIP: no yipd at $Y or no iperf3"
 fi
-echo "test-wan-loss: ok"
+if [ -n "$SKIPPED" ]; then
+    echo "    SKIP: $SKIPPED"
+    echo "test-wan-loss: ok ($SKIPPED)"
+else
+    echo "test-wan-loss: ok"
+fi

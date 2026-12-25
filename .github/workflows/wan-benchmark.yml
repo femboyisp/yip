@@ -30,6 +30,21 @@ name: wan-benchmark
           - both
           - ab
         default: 'both'
+      trial:
+        description: 'Trial run: no results pull request, artifact named wan-benchmark-trial. Needed for max_lifetime_min other than 400 or for only.'
+        required: false
+        type: boolean
+        default: false
+      max_lifetime_min:
+        description: 'Minutes until the AWS instances power off and terminate, 10-400 (other than 400 only with trial)'
+        required: false
+        type: string
+        default: '400'
+      only:
+        description: 'Trial only: contenders to run, space-separated names from contenders.sh (empty: all)'
+        required: false
+        type: string
+        default: ''
 
 # Job-level grants only: the benchmark job (which holds the AWS/SSH secrets and
 # runs the repository's scripts) can read and nothing more; only the small
@@ -50,7 +65,9 @@ jobs:
       skip: ${{ steps.check-secrets.outputs.skip }}
       # true only for a run whose benchmark, reduction and measured-data
       # check all succeeded: results-pr proposes nothing else.
-      publish: ${{ steps.measured.outcome == 'success' && 'true' || 'false' }}
+      # A trial is never published.
+      publish: ${{ steps.measured.outcome == 'success' && steps.check-secrets.outputs.trial != 'true' && 'true' || 'false' }}
+      trial: ${{ steps.check-secrets.outputs.trial }}
     steps:
       - name: checkout repository
         uses: actions/checkout@v4
@@ -67,6 +84,9 @@ jobs:
           INPUT_MODE: ${{ inputs.mode }}
           INPUT_REGION_A: ${{ inputs.region_a }}
           INPUT_REGION_B: ${{ inputs.region_b }}
+          INPUT_TRIAL: ${{ inputs.trial }}
+          INPUT_MAX_LIFETIME_MIN: ${{ inputs.max_lifetime_min }}
+          INPUT_ONLY: ${{ inputs.only }}
         run: |
           MODE="${INPUT_MODE:-aws}"
           REGION_A="${INPUT_REGION_A:-us-east-1}"
@@ -83,10 +103,16 @@ jobs:
             fi
           done
 
+          # trial, max_lifetime_min and only: read from the environment and
+          # checked by trial-inputs.sh (range, known contender names, trial
+          # only); it fails on anything else.
+          TRIAL_OUT="$(bash crates/yip-bench/wan/trial-inputs.sh)"
+
           {
             echo "mode=$MODE"
             echo "region_a=$REGION_A"
             echo "region_b=$REGION_B"
+            echo "$TRIAL_OUT"
           } >> "$GITHUB_OUTPUT"
 
           # A dispatch whose credentials are missing fails rather than passing
@@ -128,10 +154,12 @@ jobs:
         env:
           REGION_A: ${{ steps.check-secrets.outputs.region_a }}
           REGION_B: ${{ steps.check-secrets.outputs.region_b }}
+          MAX_LIFETIME_MIN: ${{ steps.check-secrets.outputs.max_lifetime_min }}
         run: |
           bash crates/yip-bench/wan/aws-up.sh \
             --region-a "$REGION_A" \
             --region-b "$REGION_B" \
+            --max-lifetime-min "$MAX_LIFETIME_MIN" \
             --ssh-user root
 
       - name: configure static wan hosts
@@ -178,6 +206,8 @@ jobs:
         timeout-minutes: 260
         env:
           LOSS_DIRS: ${{ inputs.loss_dirs || 'both' }}
+          # Empty: every contender. Checked by trial-inputs.sh.
+          ONLY: ${{ steps.check-secrets.outputs.only }}
         run: bash crates/yip-bench/wan/run-wan-bench.sh
 
       # AWS first: a cancelled job gets only a few minutes for these steps,
@@ -214,11 +244,19 @@ jobs:
         timeout-minutes: 10
         env:
           BENCH_OUTCOME: ${{ steps.bench.outcome }}
+          TRIAL: ${{ steps.check-secrets.outputs.trial }}
         run: |
           # This run's folder, as run-wan-bench.sh wrote it; never the newest
           # committed run, which a benchmark that stopped early would leave.
           RUN="$(cat crates/yip-bench/wan/results/.current-run 2>/dev/null || true)"
-          if [ "$BENCH_OUTCOME" = success ]; then
+          if [ "$TRIAL" = true ]; then
+            # A trial may run a subset: its tables are for reading only, and
+            # the marker file goes into the artifact.
+            echo "trial run: not for publishing; no results pull request" > crates/yip-bench/wan/results/TRIAL.txt
+            if [ -n "$RUN" ]; then
+              ALLOW_PARTIAL=1 bash crates/yip-bench/wan/collect.sh "$RUN" || echo "::warning::trial: collect.sh failed"
+            fi
+          elif [ "$BENCH_OUTCOME" = success ]; then
             bash crates/yip-bench/wan/collect.sh "$RUN"
           elif [ -z "$RUN" ]; then
             echo "::warning::benchmark step $BENCH_OUTCOME before it made its results folder: nothing to reduce"
@@ -242,7 +280,9 @@ jobs:
         if: always() && steps.check-secrets.outputs.skip != 'true'
         uses: actions/upload-artifact@v4
         with:
-          name: wan-benchmark-results
+          # A trial's artifact has its own name, so results-pr (which takes
+          # wan-benchmark-results) can never pick it up, and holds TRIAL.txt.
+          name: ${{ steps.check-secrets.outputs.trial == 'true' && 'wan-benchmark-trial' || 'wan-benchmark-results' }}
           # Only the files results-pr uses, plus each run's raw counters and
           # facts that the tables cite: never the whole results tree, which
           # also holds the run's tunnel configs and AWS session file.
@@ -252,6 +292,7 @@ jobs:
             crates/yip-bench/wan/results/history.csv
             crates/yip-bench/wan/results/summary.csv
             crates/yip-bench/wan/results/readme-snippet.md
+            crates/yip-bench/wan/results/TRIAL.txt
             crates/yip-bench/wan/results/*/wan.csv
             crates/yip-bench/wan/results/*/facts.txt
             crates/yip-bench/wan/results/*/netem-raw.tsv
@@ -275,7 +316,7 @@ jobs:
   # an incomplete or unchecked one never is (publish).
   results-pr:
     needs: wan-benchmark
-    if: always() && github.ref == 'refs/heads/main' && needs.wan-benchmark.outputs.skip != 'true' && needs.wan-benchmark.outputs.publish == 'true'
+    if: always() && github.ref == 'refs/heads/main' && needs.wan-benchmark.outputs.skip != 'true' && needs.wan-benchmark.outputs.publish == 'true' && needs.wan-benchmark.outputs.trial != 'true'
     runs-on: ubuntu-22.04
     permissions:
       contents: write

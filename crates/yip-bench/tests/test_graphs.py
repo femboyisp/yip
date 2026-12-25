@@ -183,6 +183,13 @@ class TestLatestRunCharts(unittest.TestCase):
         self.assertIn("Measured 2026-12-02", svg)
         self.assertIn("results/20261202T000000Z/wan.csv", svg)
 
+    def test_a_run_with_no_rows_is_skipped(self):
+        self.write_run("20261201T000000Z", wan_rows("abc1234", "A->B", ["yip"]))
+        self.write_run("20261202T000000Z", [])
+        svgs = self.targets()
+        self.assertIn("yip abc1234", svgs["bench-throughput-loss.svg"])
+        self.assertNotIn("No measured data", svgs["bench-clean-matrix.svg"])
+
     def test_other_folders_are_not_runs(self):
         self.write_run("20261201T000000Z", wan_rows("abc1234", "A->B", ["yip"]))
         write_csv(self.results / "zz-not-a-run" / "wan.csv", WAN_HEADER, wan_rows("fff0000", "A->B", ["tailscale"]))

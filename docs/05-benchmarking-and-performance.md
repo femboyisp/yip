@@ -358,7 +358,11 @@ each tunnel:
   limit so it fits. A benchmark step that hits its limit or is cancelled still has its results
   reduced, marked incomplete and uploaded with the raw files, and no
   results pull request is opened. The instances power off, and so terminate, by themselves after
-  `--max-lifetime-min` (400) minutes. In a GitHub job every host address, the runner's address
+  `--max-lifetime-min` (400) minutes. A manual dispatch with `trial` set is a trial run: it may
+  set `max_lifetime_min` (10 to 400) and `only` (contender names from `contenders.sh`), opens no
+  results pull request, and uploads its files as `wan-benchmark-trial` with a `TRIAL.txt`
+  marker; without `trial` both stay at their defaults. `trial-inputs.sh` checks the three inputs,
+  which reach it only through the environment. In a GitHub job every host address, the runner's address
   and each generated password or token is masked before its first use, ssh's messages and AWS
   errors reach the log without addresses, account id or user name, and the session file is kept
   out of the artifact;

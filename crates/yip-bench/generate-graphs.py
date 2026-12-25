@@ -431,12 +431,17 @@ RUN_DIR_RE = re.compile(r"^[0-9]{8}T[0-9]{6}Z$")
 def latest_run_csv(results_dir: Path):
     """The newest run's wan.csv: run folders are named by UTC timestamp, so
     the last by name. Each folder is one run, so two runs on the same commit
-    and hosts are never read as one. None if there is no run."""
+    and hosts are never read as one. A wan.csv with no rows (a run that
+    stopped before measuring) is skipped. None if there is no run."""
     if not results_dir.is_dir():
         return None
-    runs = sorted(d for d in results_dir.iterdir()
-                  if RUN_DIR_RE.match(d.name) and (d / "wan.csv").is_file())
-    return runs[-1] / "wan.csv" if runs else None
+    runs = sorted((d for d in results_dir.iterdir()
+                   if RUN_DIR_RE.match(d.name) and (d / "wan.csv").is_file()), reverse=True)
+    for d in runs:
+        with (d / "wan.csv").open("r", encoding="utf-8", newline="") as f:
+            if next(csv.DictReader(f), None) is not None:
+                return d / "wan.csv"
+    return None
 
 
 def load_wan_run(path):

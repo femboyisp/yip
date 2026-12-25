@@ -434,8 +434,11 @@ open(snip, "w", encoding="utf-8").write("\n".join(R) + "\n")
 print("wrote", snip)
 PY
 
-# 5. Charts, from history.csv and summary.csv.
-if [[ "${SKIP_GRAPHS:-0}" != "1" && -f "$REPO_ROOT/crates/yip-bench/generate-graphs.py" ]]; then
+# 5. Charts, from the newest run folder and summary.csv. Not for an
+#    incomplete run: the charts would show it with nothing marking it so.
+if [[ "${INCOMPLETE:-0}" == "1" ]]; then
+    log "incomplete run: charts not redrawn"
+elif [[ "${SKIP_GRAPHS:-0}" != "1" && -f "$REPO_ROOT/crates/yip-bench/generate-graphs.py" ]]; then
     log "regenerating benchmark graphs..."
     python3 "$REPO_ROOT/crates/yip-bench/generate-graphs.py"
 fi
