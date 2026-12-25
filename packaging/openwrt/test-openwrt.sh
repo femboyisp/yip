@@ -26,6 +26,12 @@ else
 	trap 'rmdir "$old"' EXIT
 fi
 image=$(sh "$(dirname "$0")/../scripts/pinned-image.sh" "$image")
+# The version the packages were built for, as their file names spell it
+# (the tag's version), and as opkg and apk spell it once installed
+# (0.3.0-rc1 is 0.3.0~rc1 and 0.3.0_rc1).
+version=$(ls "$pkgs"/openwrt-yip_* | head -n 1 | sed 's#.*/openwrt-yip_##; s#-r[0-9][0-9]*_.*##')
+ver_ipk=$(sh "$(dirname "$0")/../scripts/pkg-version.sh" openwrt-ipk "$version")
+ver_apk=$(sh "$(dirname "$0")/../scripts/pkg-version.sh" openwrt-apk "$version")
 
 # procd cannot run in the container, so the init scripts are checked and
 # yip-rendezvous (and for the upgrade, yipd) is started in the foreground
@@ -33,6 +39,7 @@ image=$(sh "$(dirname "$0")/../scripts/pinned-image.sh" "$image")
 # stdin closed and its own session: nothing in the container can reach the
 # terminal.
 setsid -w docker run --rm -v "$pkgs:/pkgs:ro" -v "$old:/old:ro" \
+	-e VER_IPK="$ver_ipk" -e VER_APK="$ver_apk" \
 	--device /dev/net/tun --cap-add NET_ADMIN --cap-add BPF --cap-add IPC_LOCK \
 	--ulimit memlock=-1:-1 "$image" sh -euc '
 	# As /etc/init.d/boot does on a device: /run is a link to /var/run.
@@ -45,18 +52,20 @@ setsid -w docker run --rm -v "$pkgs:/pkgs:ro" -v "$old:/old:ro" \
 		opkg update >/dev/null
 		opkg install /pkgs/openwrt-yip_*.ipk /pkgs/openwrt-yip-rendezvous_*.ipk
 		remove() { opkg remove yip-rendezvous yip; }
-		owner() { opkg search "$1"; }
+		owner() { opkg search "$1" | grep "^yip "; }
 		installed() { opkg list-installed yip; }
 		ext=ipk
+		newver=$VER_IPK
 	else
 		apk update >/dev/null
 		apk add --allow-untrusted /pkgs/openwrt-yip_*.apk /pkgs/openwrt-yip-rendezvous_*.apk
 		remove() { apk del yip-rendezvous yip; }
-		owner() { apk info --who-owns "$1"; }
+		owner() { apk info --who-owns "$1" | grep "owned by yip-"; }
 		installed() { apk list --installed yip; }
 		ext=apk
+		newver=$VER_APK
 	fi
-	owner /usr/bin/yipctl | grep -q "yip" || { echo "FAIL: /usr/bin/yipctl is not the package file after a plain install over a hand-made link"; owner /usr/bin/yipctl; exit 1; }
+	owner /usr/bin/yipctl >/dev/null || { echo "FAIL: /usr/bin/yipctl is not the package file after a plain install over a hand-made link"; owner /usr/bin/yipctl; exit 1; }
 	echo "PASS openwrt $ext: a plain install takes over a hand-made /usr/bin/yipctl"
 
 	for b in yipd yip-ca yip-rendezvous; do
@@ -189,7 +198,6 @@ setsid -w docker run --rm -v "$pkgs:/pkgs:ro" -v "$old:/old:ro" \
 		upgrade() { apk add --allow-untrusted /pkgs/openwrt-yip_*.apk /pkgs/openwrt-yip-rendezvous_*.apk; }
 	fi
 	real_ubus=$(command -v ubus)
-	newver=$(ls /pkgs/openwrt-yip_*."$ext" | sed "s#.*/openwrt-yip_##; s#-r[0-9][0-9]*_.*##")
 	for handmade in link file elsewhere; do
 		install_old
 		test ! -e /usr/bin/yipctl || { echo "FAIL: the previous package has a yipctl"; exit 1; }
@@ -214,7 +222,7 @@ setsid -w docker run --rm -v "$pkgs:/pkgs:ro" -v "$old:/old:ro" \
 		cat /tmp/upgrade.log
 		[ "$rc" = 0 ] || { echo "FAIL: the upgrade over a hand-made yipctl ($handmade) exited $rc"; exit 1; }
 		installed | grep -qF "$newver" || { echo "FAIL: version $newver is not installed ($handmade)"; installed; exit 1; }
-		owner /usr/bin/yipctl | grep -q "yip" || { echo "FAIL: /usr/bin/yipctl is not the package file ($handmade)"; owner /usr/bin/yipctl; exit 1; }
+		owner /usr/bin/yipctl >/dev/null || { echo "FAIL: /usr/bin/yipctl is not the package file ($handmade)"; owner /usr/bin/yipctl; exit 1; }
 		test "$(readlink /usr/bin/yipctl)" = yipd || { echo "FAIL: /usr/bin/yipctl is not a link to yipd ($handmade)"; exit 1; }
 		grep -q "yipd: package upgrade: leaving the running service alone" /tmp/upgrade.log || { echo "FAIL: the upgrade did not skip start"; exit 1; }
 		kill -0 "$pid" 2>/dev/null || { echo "FAIL: the upgrade stopped the running yipd ($handmade)"; exit 1; }
