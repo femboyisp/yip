@@ -82,10 +82,6 @@ struct Reg {
     /// (#394). Set only by an accepted registration, never by other
     /// datagrams, so a spoofed source cannot redirect it.
     local: Option<IpAddr>,
-    /// The member's latest signed NAT observations (#568), from this
-    /// registration's address under its cert. Dropped when the
-    /// registration moves to another address or changes cert.
-    nat_obs: Option<Box<NatObservations>>,
 }
 
 /// Registrations are keyed by the network a verified `RegisterSigned` proved
@@ -180,6 +176,9 @@ pub struct RendezvousServer {
     counts: HashMap<Option<[u8; 16]>, usize>,
     /// The other port and IP address `Reflect` may be answered from (#568).
     nat_caps: NatCaps,
+    /// Latest signed NAT observations per live registration (#568), stored
+    /// out-of-line so registrations without NAT observations pay zero bytes.
+    nat_obs: HashMap<RegKey, Box<NatObservations>>,
 }
 
 /// The addresses besides its main one that a server answers NAT
@@ -211,6 +210,7 @@ impl RendezvousServer {
             limits: Limits::default(),
             counts: HashMap::new(),
             nat_caps: NatCaps::default(),
+            nat_obs: HashMap::new(),
         }
     }
 
@@ -323,6 +323,7 @@ impl RendezvousServer {
         self.counts.remove(&Some(*network_id));
         let before = self.regs.len();
         self.regs.retain(|key, _| key.0 != Some(*network_id));
+        self.nat_obs.retain(|key, _| key.0 != Some(*network_id));
         let regs = &self.regs;
         self.addr_index
             .retain(|addr, key| regs.get(key).is_some_and(|r| r.addr == *addr));
@@ -463,6 +464,7 @@ impl RendezvousServer {
             keep
         });
         let regs = &self.regs;
+        self.nat_obs.retain(|key, _| regs.contains_key(key));
         self.addr_index
             .retain(|addr, key| regs.get(key).is_some_and(|r| r.addr == *addr));
         // Rate windows are cheap; drop stale ones opportunistically.
@@ -474,6 +476,7 @@ impl RendezvousServer {
         // after a restart): a table at under a quarter of its capacity is
         // shrunk to twice its size. Small tables are left alone.
         shrink_if_sparse(&mut self.regs);
+        shrink_if_sparse(&mut self.nat_obs);
         shrink_if_sparse(&mut self.addr_index);
         shrink_if_sparse(&mut self.rates);
         shrink_if_sparse(&mut self.tls_seen);
@@ -554,11 +557,13 @@ impl RendezvousServer {
             }
         }
         // NAT observations hold for the address they were made from only.
-        let kept_obs = self
+        if !self
             .regs
             .get(&key)
-            .filter(|r| r.addr == src && r.expiry_ms > now_ms)
-            .and_then(|r| r.nat_obs.clone());
+            .is_some_and(|r| r.addr == src && r.expiry_ms > now_ms)
+        {
+            self.nat_obs.remove(&key);
+        }
         self.addr_index.insert(src, key);
         self.regs.insert(
             key,
@@ -575,7 +580,6 @@ impl RendezvousServer {
                 record: None,
                 roots_gen: 0,
                 local: None,
-                nat_obs: kept_obs,
             },
         );
         true
@@ -719,7 +723,7 @@ impl RendezvousServer {
         let Some(key) = self.addr_index.get(&src).copied() else {
             return;
         };
-        let Some(reg) = self.regs.get_mut(&key) else {
+        let Some(reg) = self.regs.get(&key) else {
             return;
         };
         let ok = key.0.is_some()
@@ -727,10 +731,10 @@ impl RendezvousServer {
             && reg.expiry_ms > now_ms
             && key.1 == obs.node()
             && reg.record.as_deref().is_some_and(|r| r.cert == obs.cert)
-            && reg.nat_obs.as_ref().is_none_or(|old| obs.seq > old.seq)
+            && self.nat_obs.get(&key).is_none_or(|old| obs.seq > old.seq)
             && obs.sig_ok();
         if ok {
-            reg.nat_obs = Some(Box::new(obs));
+            self.nat_obs.insert(key, Box::new(obs));
         }
     }
 
@@ -764,8 +768,8 @@ impl RendezvousServer {
             let looker_obs = self
                 .addr_index
                 .get(&src)
-                .and_then(|k| self.regs.get(k))
-                .and_then(|r| r.nat_obs.clone());
+                .and_then(|k| self.nat_obs.get(k))
+                .cloned();
             if let Some(obs) = looker_obs {
                 out.push((
                     target_addr,
@@ -833,10 +837,14 @@ impl RendezvousServer {
                     return Vec::new();
                 }
                 if self.register_if_fresh_inner(key, record.seq, src, now_ms, true) {
+                    if self
+                        .nat_obs
+                        .get(&key)
+                        .is_some_and(|o| o.cert != record.cert)
+                    {
+                        self.nat_obs.remove(&key);
+                    }
                     if let Some(reg) = self.regs.get_mut(&key) {
-                        if reg.nat_obs.as_ref().is_some_and(|o| o.cert != record.cert) {
-                            reg.nat_obs = None;
-                        }
                         reg.record = Some(Box::new(record));
                         reg.roots_gen = roots_gen;
                         reg.local = local;
@@ -848,7 +856,8 @@ impl RendezvousServer {
             // `obf_key`. Arriving over UDP, it must be silently dropped.
             Message::RegisterAuth { .. } => Vec::new(),
             Message::Lookup { node } => {
-                match self.resolve(self.scope_of(src, now_ms), node, now_ms) {
+                let scope = self.scope_of(src, now_ms);
+                match self.resolve(scope, node, now_ms) {
                     Some(reg) => {
                         let peer_addr = reg.addr;
                         let mut out = vec![(
@@ -867,7 +876,10 @@ impl RendezvousServer {
                         // format older clients expect. Since #568 the
                         // requester's `NatObs` (below) names it, with its
                         // certificate and where this server sees it.
-                        let target_obs = reg.nat_obs.clone();
+                        let target_obs = match scope {
+                            Scope::Signed(net) => self.nat_obs.get(&(Some(net), node)).cloned(),
+                            _ => None,
+                        };
                         if peer_addr != src {
                             out.push((
                                 peer_addr,

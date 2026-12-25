@@ -971,7 +971,7 @@ pub fn driver_name(ifname: &str) -> io::Result<String> {
     // SAFETY: `fd` is the socket just opened; `ifr` names the interface and
     // points `ifru_data` at `info`, a live `ethtool_drvinfo` the kernel
     // fills in. Both outlive the call.
-    let rc = cvt(unsafe { libc::ioctl(fd, libc::SIOCETHTOOL, &raw mut ifr) });
+    let rc = cvt(unsafe { libc::ioctl(fd, libc::SIOCETHTOOL as crate::IoctlReq, &raw mut ifr) });
     // SAFETY: `fd` was opened above and is closed once.
     unsafe {
         libc::close(fd);
