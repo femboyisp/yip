@@ -35,6 +35,10 @@ contents:
   - src: ./yip-ctrl
     dst: /usr/bin/yip-ctrl
     file_info: { mode: 0755 }
+  # yipd runs as the control client when called as yipctl.
+  - src: yipd
+    dst: /usr/bin/yipctl
+    type: symlink
 
   - dst: /etc/yip
     type: dir

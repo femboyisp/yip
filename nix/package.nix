@@ -66,6 +66,8 @@ rustPlatform.buildRustPackage {
   doCheck = false;
 
   postInstall = ''
+    # yipd runs as the control client when called as yipctl.
+    ln -s yipd $out/bin/yipctl
     install -Dm644 example.config $out/share/yip/example.config
     for unit in contrib/systemd/*.service; do
       sed "s#/usr/local/bin/#$out/bin/#g" "$unit" > "''${unit##*/}"

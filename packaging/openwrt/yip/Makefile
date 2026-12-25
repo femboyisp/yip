@@ -68,6 +68,8 @@ define Package/yip/install
 	$(INSTALL_DIR) $(1)/usr/bin $(1)/etc/init.d $(1)/etc/config $(1)/etc/yip
 	$(INSTALL_BIN) $(YIP_BIN_DIR)/yipd $(1)/usr/bin/yipd
 	$(INSTALL_BIN) $(YIP_BIN_DIR)/yip-ca $(1)/usr/bin/yip-ca
+	# yipd runs as the control client when called as yipctl.
+	$(LN) yipd $(1)/usr/bin/yipctl
 	$(INSTALL_BIN) ./files/yipd.init $(1)/etc/init.d/yipd
 	$(INSTALL_CONF) ./files/yip.config $(1)/etc/config/yip
 	$(INSTALL_DATA) $(YIP_BIN_DIR)/example.config $(1)/etc/yip/example.config
@@ -81,9 +83,10 @@ define Package/yip-rendezvous/install
 endef
 
 # On upgrade opkg (24.10) runs the installed init script's stop, then start;
-# apk (25.12) only start. The init scripts skip that stop (files/*.init), and start
-# leaves the unchanged procd instance alone, so nothing restarts yipd (that
-# drops its tunnels). Say what still runs the old binary. Removal stops the
+# apk (25.12) only start. The init scripts skip that stop (files/*.init), and
+# yipd's skips start too while procd runs the service, since procd restarts
+# an instance whose command changed; so nothing restarts yipd (that drops its
+# tunnels). Say what still runs the old binary. Removal stops the
 # services (default_prerm). On 24.10 an upgrade from v0.2.1 runs v0.2.1's
 # init script, which has no such skip: that one upgrade restarts them.
 define Package/yip/postinst

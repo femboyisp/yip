@@ -258,7 +258,7 @@ uci set yip.main.enabled=1 && uci commit yip
 service yipd enable && service yipd start
 ```
 
-Upgrading the package leaves a running `yipd` alone and says so: on OpenWrt 24.10, opkg calls the installed init script's `stop` and then `start` on upgrade, and yip's init scripts skip that `stop`; on 25.12, apk calls only `start`. Either way procd keeps the unchanged instance. Restart it with `service yipd restart` when convenient. **On OpenWrt 24.10 the upgrade from v0.2.1 is the exception:** opkg runs v0.2.1's own init script, which has no such skip, so that one upgrade stops and restarts `yipd` and `yip-rendezvous` (if enabled). The restarted node then cannot connect to nodes still on 0.2.x until they are upgraded too, so upgrade the whole mesh together ([Upgrading from 0.2.x](../CHANGELOG.md#upgrading-from-02x)). Removing the package stops it. `/etc/yip/` and `/etc/config/yip` are kept across sysupgrade. To route through the mesh, add the TUN device (`device=`, `yip0` by default) to a firewall zone, for example a `yip` zone forwarding to and from `lan`, and allow the `listen=` UDP port in from `wan`.
+Upgrading the package leaves a running `yipd` alone and says so: on OpenWrt 24.10, opkg calls the installed init script's `stop` and then `start` on upgrade, and yip's init scripts skip that `stop`; on 25.12, apk calls only `start`. yipd's init script also skips that `start` while procd runs the service, since procd restarts an instance whose command changed; if the service is not running, `start` runs as usual. Restart it with `service yipd restart` when convenient. **On OpenWrt 24.10 the upgrade from v0.2.1 is the exception:** opkg runs v0.2.1's own init script, which has no such skip, so that one upgrade stops and restarts `yipd` and `yip-rendezvous` (if enabled). The restarted node then cannot connect to nodes still on 0.2.x until they are upgraded too, so upgrade the whole mesh together ([Upgrading from 0.2.x](../CHANGELOG.md#upgrading-from-02x)). Removing the package stops it. `/etc/yip/` and `/etc/config/yip` are kept across sysupgrade. To route through the mesh, add the TUN device (`device=`, `yip0` by default) to a firewall zone, for example a `yip` zone forwarding to and from `lan`, and allow the `listen=` UDP port in from `wan`.
 
 ### Option A: Automated POSIX Installer
 
@@ -384,11 +384,31 @@ yip-mesh = { version = "0.1", default-features = false, features = ["crypto", "t
 
 ### Control Utility Symlink (`yipctl`)
 
-The `yipd` binary contains built-in daemon management and telemetry client commands. When invoked as `yipctl`, it automatically switches into client control mode. Create a symlink to enable `yipctl`:
+The `yipd` binary contains built-in daemon management and telemetry client commands. When invoked as `yipctl`, it automatically switches into client control mode. The packages (deb, rpm, Alpine, Arch, Void, OpenWrt), the NixOS module, the container images and `install.sh` all install `yipctl` as a link to `yipd`. If you made `/usr/bin/yipctl` by hand: on Arch, pacman refuses to install over it ("exists in filesystem") and changes nothing, so remove it first. dpkg, rpm, apk (Alpine and OpenWrt 25.12) and opkg (OpenWrt 24.10) take it over, also when upgrading from v0.2.1, and so does xbps on a new install (Void had no v0.2.1 package); `packaging/test-packages.sh` and `packaging/openwrt/test-openwrt.sh` check each. For a binary you copied by hand, create the link yourself:
 
 ```sh
 sudo ln -sf /usr/local/bin/yipd /usr/local/bin/yipctl
 ```
+
+The packaged services open yipd's control socket by default, at `/run/yipd/yip.sock` (`--control-default`; a `control_socket=` in the config wins). It is `0660 root:yip`: root controls yipd, members of the `yip` group read its status, and everyone else is refused:
+
+```sh
+sudo yipctl status
+sudo usermod -aG yip "$USER"   # then log in again
+yipctl status
+yipctl peers
+```
+
+Where it applies:
+
+| | how to turn it off |
+| :--- | :--- |
+| systemd (deb, rpm, Arch) | `systemctl edit yipd`, then an empty `ExecStart=` line followed by `ExecStart=/usr/bin/yipd /etc/yip/yipd.conf` |
+| OpenRC (Alpine) | `YIPD_CONTROL=` in `/etc/conf.d/yipd` |
+| runit (Void) | set `YIPD_CONTROL=` at the top of `/etc/sv/yipd/run` (an upgrade replaces that file) |
+| NixOS | `services.yip.controlSocket = null;` |
+| OpenWrt | `uci set yip.main.control_socket=none && uci commit yip`; root only there, since OpenWrt has no `yip` group |
+| container images | root only inside the container: `docker exec <container> yipctl status`. To turn it off, give a `CMD` of your own without `--control-default` (for example `docker run … ghcr.io/femboyisp/yipd /etc/yip/yipd.conf`); a `CMD` of your own that should keep the socket must add `--control-default /run/yipd/yip.sock` |
 
 You can now use `yipctl status`, `yipctl peers`, and `yipctl top` directly from your shell.
 
