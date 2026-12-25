@@ -846,7 +846,14 @@ impl PeerManager {
             {
                 return DispatchOut::None;
             }
-            if fresh {
+            // A rebuilt Init of a round already taken (same ephemeral, newer
+            // timestamp) gets that round's answer again: `next` stays the
+            // session of the first version, and so does the path's tag.
+            let repeat = matches!(
+                &self.peers[idx].state,
+                PeerSessionState::Established(e) if e.next_cached_resp_for(&init_eph).is_some()
+            );
+            if fresh && !repeat {
                 if let Some(cert) = Cert::decode(initiator_cert) {
                     self.peers[idx].admitted_cert_not_after = Some(cert.not_after);
                     self.install_cert_routes(remote_static, &cert);
@@ -956,7 +963,10 @@ impl PeerManager {
                 // the IP address the relay sees the peer at or one it
                 // signed; only with a cert the Idle arm would admit; and
                 // only for an Init newer than the last one that moved the
-                // punch, so a captured Init cannot move it again.
+                // punch, so a captured Init cannot move it again. A peer
+                // that rebuilds its Init (#568) can move it once per version
+                // (at most 8 per attempt), still bounded by the punch stage,
+                // the retry's age, the address check and the cert.
                 let retarget = !h.via_relay
                     && h.target != src
                     && now_ms.saturating_sub(h.started_ms) >= HANDSHAKE_RETRY_MS

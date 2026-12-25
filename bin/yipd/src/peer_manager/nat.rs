@@ -2362,6 +2362,113 @@ mod tests {
         );
     }
 
+    /// A relayed handshake whose Init is older than L's start: L refuses it
+    /// (and every resend of it) until S rebuilds it with a new timestamp;
+    /// the rebuilt Init, sent over the relay, is answered and both end on
+    /// one relayed session.
+    #[test]
+    fn a_relayed_init_older_than_the_peers_start_is_rebuilt_and_gets_in() {
+        let ca = test_ca();
+        let (mut pm_s, mut pm_l, small, large) = mesh_pair(&ca, &ca);
+        let (now, v1) = s_on_the_relay(&mut pm_s);
+        std::thread::sleep(std::time::Duration::from_millis(2));
+        // L starts now.
+        pm_l.boot_floor_ts = crate::handshake::now_tai64n();
+        std::thread::sleep(std::time::Duration::from_millis(2));
+        let out = udp_of(&pm_l.on_udp(mock_server(), &relay_deliver(&small, v1.clone()), now));
+        assert!(
+            relayed(&out, PacketType::HandshakeResp).is_empty(),
+            "too old"
+        );
+        let mut answered = None;
+        for t in (now + 100..now + 8_000).step_by(100) {
+            let out = pm_s.tick(t).map(<[_]>::to_vec).unwrap_or_default();
+            for init in relayed(&out, PacketType::HandshakeInit) {
+                let back =
+                    udp_of(&pm_l.on_udp(mock_server(), &relay_deliver(&small, init.clone()), t));
+                let resp = relayed(&back, PacketType::HandshakeResp);
+                if init == v1 {
+                    assert!(resp.is_empty(), "a resend of the old Init is refused");
+                } else if let Some(r) = resp.first() {
+                    answered = Some((t, r.clone()));
+                }
+            }
+            if answered.is_some() {
+                break;
+            }
+        }
+        let (t, resp) = answered.expect("the rebuilt relayed Init is answered");
+        assert!(t >= now + 3_000, "rebuilt at {t}, after a few resends");
+        let _ = pm_s.on_udp(mock_server(), &relay_deliver(&large, resp), t + 1);
+        assert!(established_tag(&pm_s, 0).is_some());
+        assert_eq!(established_tag(&pm_s, 0), established_tag(&pm_l, 0));
+        assert!(pm_s.peers[0].relay && pm_l.peers[0].relay);
+    }
+
+    /// As above, but L's answer to S's direct Init is lost and S rebuilds
+    /// that Init (same ephemeral, new timestamp) before trying again: L
+    /// answers the rebuilt one with the same answer, and S's first direct
+    /// frame still moves L to the direct path.
+    #[test]
+    fn a_rebuilt_direct_init_to_a_relayed_session_still_moves_it() {
+        let ca = test_ca();
+        let (mut pm_s, mut pm_l, small, large) = mesh_pair(&ca, &ca);
+        let s_addr: SocketAddr = "198.51.100.60:51820".parse().unwrap();
+        let l_seen: SocketAddr = "198.51.100.50:30000".parse().unwrap();
+        let (now, s_relayed_init) = s_on_the_relay(&mut pm_s);
+        let out = udp_of(&pm_l.on_udp(mock_server(), &relay_deliver(&small, s_relayed_init), now));
+        let l_resp = relayed(&out, PacketType::HandshakeResp);
+        let o = peer_obs_msg(&ca, &large, &[], 3);
+        let _ = pm_s.on_udp(mock_server(), &obs_bytes(l_seen, o), now + 1);
+        let _ = pm_s.on_udp(
+            mock_server(),
+            &relay_deliver(&large, l_resp[0].clone()),
+            now + 2,
+        );
+        let _ = pm_s.on_udp(
+            mock_server(),
+            &peer_info(&ca, &large, l_seen, vec![l_seen]),
+            now + 3,
+        );
+        let mut s_init = None;
+        for t in (now + 4..now + 3_000).step_by(50) {
+            if let Some(i) = tick_init_to(&mut pm_s, t, l_seen) {
+                s_init = Some((t, i));
+                break;
+            }
+        }
+        let (t, v1) = s_init.expect("S starts its own handshake after the wait");
+        // L answers v1 on the direct path; the answer is lost.
+        assert_eq!(resp_bytes(&pm_l.on_udp(s_addr, &v1, t + 1)).len(), 1);
+        assert!(pm_l.peers[0].relay);
+        // S rebuilds its Init.
+        let eph = crate::handshake::init_ephemeral(&v1);
+        let mut v2 = None;
+        for u in (t + 50..t + 10_000).step_by(50) {
+            if let Some(i) = tick_init_to(&mut pm_s, u, l_seen) {
+                if i != v1 {
+                    v2 = Some((u, i));
+                    break;
+                }
+            }
+        }
+        let (u, v2) = v2.expect("S rebuilds its unanswered Init");
+        assert_eq!(crate::handshake::init_ephemeral(&v2), eph, "same ephemeral");
+        let resp = resp_bytes(&pm_l.on_udp(s_addr, &v2, u + 1));
+        assert_eq!(resp.len(), 1, "L answers the rebuilt Init");
+        assert!(pm_l.peers[0].relay, "L stays on the relay for now");
+        let frames = udp_of(&pm_s.on_udp(l_seen, &resp[0], u + 2));
+        assert!(!frames.is_empty(), "S sends a frame when it is done");
+        let s_tag = established_tag(&pm_s, 0).expect("S established");
+        for f in &frames {
+            let _ = pm_l.on_udp(s_addr, &f.bytes, u + 3);
+        }
+        assert_eq!(established_tag(&pm_l, 0), Some(s_tag));
+        assert!(!pm_s.peers[0].relay, "S is on the direct path");
+        assert!(!pm_l.peers[0].relay, "L moved to the direct path");
+        assert_eq!(pm_l.peers[0].endpoint, Some(s_addr));
+    }
+
     /// The relayed handshake completes before L's observations reach S:
     /// the session runs over the relay, and the observations do not
     /// interrupt it (a direct retry during a relayed session is not done).

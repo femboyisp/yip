@@ -534,8 +534,10 @@ pub const MAX_COOKIE_REBUILDS: usize = 3;
 /// Most times one handshake attempt rebuilds its Init with a new timestamp
 /// because it went unanswered (#568), counted apart from cookie rebuilds.
 /// A responder that started after an Init was made refuses its timestamp
-/// (the boot floor); the rebuilt Init passes. Four, at the ages the caller
-/// picks (4, 12, 28 and 60 s), cover the 90 s attempt.
+/// (the boot floor); the rebuilt Init passes. The caller rebuilds at
+/// doubling ages (about 4, 12, 28 and 60 s into the attempt); a responder
+/// that starts more than 5 s after the last one waits for the next
+/// attempt. First handshakes only: rekey Inits are not rebuilt.
 pub const MAX_INIT_REFRESHES: usize = 4;
 
 /// Field tag in a msg2 payload: the source address the responder saw the
@@ -614,11 +616,11 @@ pub struct HandshakeState {
     handshake: Handshake,
     /// The responder's static key, which keys each Init's `mac1` (#566).
     peer_pub: [u8; 32],
-    /// The handshakes this one was rebuilt from for a cookie (#566), oldest
-    /// first. A `HandshakeResp` to an earlier Init can still arrive (the
-    /// responder answered it before it asked for a cookie), so each is
-    /// tried after `handshake` fails. Refreshed Inits (#568) are kept the
-    /// same way.
+    /// The handshakes this one was rebuilt from, for a cookie (#566) or by
+    /// a timed refresh (#568), oldest first. A `HandshakeResp` to an
+    /// earlier Init can still arrive (the responder answered it before it
+    /// asked for a cookie, or its answer to an older version was late), so
+    /// each is tried after `handshake` fails.
     priors: Vec<Handshake>,
     /// How many of `priors` are timed refreshes, not cookie rebuilds.
     refreshes: usize,
@@ -860,7 +862,8 @@ impl HandshakeState {
         if resp_pkt.is_empty() || resp_pkt[0] != PacketType::HandshakeResp as u8 {
             return Err(io::Error::other("expected HandshakeResp packet"));
         }
-        // The latest Init first, then the ones it was rebuilt from (#566).
+        // The latest Init first, then the ones it was rebuilt from (#566,
+        // #568).
         let Self {
             handshake,
             mut priors,

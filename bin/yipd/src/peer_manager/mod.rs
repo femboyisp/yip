@@ -220,8 +220,9 @@ const MAX_MDNS_EVICTED_PEERS: usize = 512;
 struct HandshakingState {
     hs: HandshakeState,
     /// When this handshake attempt first started. The attempt is abandoned
-    /// once `now - started_ms >= HANDSHAKE_TOTAL_MS`; until then the same
-    /// `init_pkt` is retransmitted every `HANDSHAKE_RETRY_MS`.
+    /// once `now - started_ms >= HANDSHAKE_TOTAL_MS`; until then `init_pkt`
+    /// is retransmitted every `HANDSHAKE_RETRY_MS` (rebuilt with a new
+    /// timestamp at growing ages, #568, always with the same ephemeral).
     started_ms: u64,
     /// When `[HandshakeInit]` was last (re)sent.
     last_sent_ms: u64,
@@ -238,10 +239,11 @@ struct HandshakingState {
     retry_ms: u64,
     /// How many times `[HandshakeInit]` has been resent (for logging/metrics).
     retries: u32,
-    /// The framed `[HandshakeInit]` datagram, resent verbatim on retry.
-    /// `HandshakeState` cannot regenerate this: Noise's ephemeral key is
-    /// drawn once, in `start_initiator`'s `write_message`, and the peer must
-    /// see that exact message again (not a fresh one) on retry.
+    /// The framed `[HandshakeInit]` datagram, resent on retry. Noise's
+    /// ephemeral key is drawn once, in `start_initiator`, and every version
+    /// of this Init carries it: a cookie rebuild (#566) or a timed refresh
+    /// (#568) replaces this datagram with one of the same ephemeral and a
+    /// new timestamp; between those it is resent byte for byte.
     init_pkt: Vec<u8>,
     /// The address this `Init` is being probed toward (the path SM's chosen
     /// candidate: the configured endpoint for a Direct probe, a reflexive
@@ -6997,7 +6999,8 @@ impl PeerManager {
                         // again on the next pass.
                         PeerSessionState::Handshaking(handshaking)
                     } else {
-                        // Retransmit the SAME init (same ephemeral) so the
+                        // Retransmit the current Init (always the same
+                        // ephemeral, refreshed above at growing ages) so the
                         // responder's cached reply stays valid — see
                         // HANDSHAKE_TOTAL_MS. Relay-reached peers re-wrap the
                         // retransmit through the server; direct/punched peers
