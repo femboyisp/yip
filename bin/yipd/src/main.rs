@@ -2807,6 +2807,12 @@ mod tests {
             let e = r.result.unwrap_err();
             assert_eq!(e.kind(), std::io::ErrorKind::InvalidInput, "{bad:?}");
         }
+        // `--stop` is only accepted by `bert` (kills `subcmd == "bert"` -> `true`).
+        let r = cli_at("status", &["--stop"], Some(DAEMON_ERR));
+        assert_eq!(
+            r.result.unwrap_err().kind(),
+            std::io::ErrorKind::InvalidInput
+        );
     }
 
     #[test]

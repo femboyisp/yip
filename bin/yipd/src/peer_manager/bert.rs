@@ -160,14 +160,24 @@ mod tests {
         };
         pm.set_bert_policy(pol);
         assert_eq!(pm.bert_policy(), pol);
-        pm.set_bert_bind("127.0.0.1:0".parse().unwrap());
+        let bind_ep: SocketAddr = "127.0.0.1:41235".parse().unwrap();
+        pm.set_bert_bind(bind_ep);
+        assert_eq!(pm.bert.bind_addr(), Some(bind_ep));
 
         // Shard guards on bert_start and bert_stop (num_shards > 1 && shard_id != 0)
         pm.num_shards = 2;
         pm.set_shard_id(1);
-        assert!(pm.bert_start(&peer_hex, test_params()).is_err());
-        assert!(pm.bert_stop(None).is_err());
+        assert!(pm
+            .bert_start(&peer_hex, test_params())
+            .unwrap_err()
+            .contains("shard 0"));
+        assert!(pm.bert_stop(None).unwrap_err().contains("shard 0"));
         pm.set_shard_id(0);
+        // On (num_shards=2, shard_id=0), shard guard allows through (errors on "no bit error rate test", not "shard 0")
+        assert!(pm
+            .bert_stop(None)
+            .unwrap_err()
+            .contains("no bit error rate"));
         pm.num_shards = 1;
 
         // Relayed peer -> bert_direct_endpoint is None, bert_start refused
@@ -186,8 +196,9 @@ mod tests {
         assert!(pm.bert_start(&peer_hex, test_params()).is_err());
         pm.peers[0].state = saved;
 
-        // Start a test, verify bert_status, tick_bert emits sealed control frame,
-        // on_bert_frame handles Refuse, and bert_stop works on shard 0.
+        // Start a test on multi-shard shard 0 (kills num_shards > 1 && shard_id != 0 mutants)
+        pm.num_shards = 2;
+        pm.set_shard_id(0);
         let st = pm.bert_start(&peer_hex, test_params()).expect("start ok");
         assert!(pm.bert_status(Some(&st.id)).is_some());
         pm.tick_egress.clear();
@@ -195,21 +206,50 @@ mod tests {
         assert!(!pm.tick_egress.is_empty(), "tick_bert must emit Request");
         assert_eq!(pm.tick_egress[0].dst, ep);
 
-        // Reject Accept with rate_kbps == 0 (no panic!)
-        let mut zero_params = test_params();
-        zero_params.rate_kbps = 0;
+        // Reject Accept with duration_ms == 0 (kills duration_ms > 0 -> >=)
+        let mut zero_dur = test_params();
+        zero_dur.duration_ms = 0;
         let bad_accept = BertMsg::Accept {
             id: u64::from_str_radix(&st.id, 16).unwrap(),
             port: 40000,
-            params: zero_params,
+            params: zero_dur,
         }
         .encode();
         pm.on_bert_frame(0, &bad_accept, 250);
         let after = pm.bert_status(Some(&st.id)).unwrap();
         assert_eq!(after.phase, yip_proto::bert::BertPhase::Failed);
 
-        // Start a second test and stop it via bert_stop
+        // Start a second test; moving peer to relay fails it via tick_bert's endpoint_of
+        // (kills tick_bert endpoint_of ==/||/! mutants).
         let st2 = pm.bert_start(&peer_hex, test_params()).expect("start2 ok");
-        assert!(pm.bert_stop(Some(&st2.id)).is_ok());
+        pm.peers[0].relay = true;
+        pm.tick_bert(300);
+        assert_eq!(
+            pm.bert_status(Some(&st2.id)).unwrap().phase,
+            yip_proto::bert::BertPhase::Failed
+        );
+        pm.peers[0].relay = false;
+
+        // Start a third test and stop it via bert_stop on (num_shards=2, shard_id=0)
+        let st3 = pm.bert_start(&peer_hex, test_params()).expect("start3 ok");
+        assert!(pm.bert_stop(Some(&st3.id)).is_ok());
+
+        // Inbound INNER_TYPE_BERT frame through process_encrypted_control reaches on_bert_frame
+        // (kills delete match arm INNER_TYPE_BERT in gossip.rs).
+        let req_payload = BertMsg::Request {
+            id: 0xfeed_beef,
+            params: test_params(),
+        }
+        .encode();
+        let framed = {
+            let est = pm.peers[0].state.as_established_mut().unwrap();
+            est.ctrl_codec()
+                .seal(1, crate::control_codec::INNER_TYPE_BERT, &req_payload, 0)
+        };
+        let _ = pm.process_encrypted_control(0, &framed, 400, false);
+        assert!(
+            !pm.bert.take_outbox().is_empty(),
+            "INNER_TYPE_BERT must dispatch to bert manager"
+        );
     }
 }

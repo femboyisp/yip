@@ -478,16 +478,23 @@ mod tests {
     #[test]
     fn wilson_hilferty_bounds_and_tally_accessors() {
         // x > EXACT_MAX exercises the Wilson-Hilferty approximation (lines 46-47, 61).
+        // Exact values at x = 250: up = 277.615..., lo = 224.574...
+        // Tight tolerance (< 0.05) catches flipping -1/(9n) to +1/(9n) (+/-0.222) and (x+1) to (x-1)/(x*1).
         let up = poisson_upper_95(250);
         let lo = poisson_lower_95(250);
-        assert!((275.0..279.0).contains(&up), "up={up}");
-        assert!((223.0..226.5).contains(&lo), "lo={lo}");
+        assert!((up - 277.615).abs() < 0.05, "up={up}");
+        assert!((lo - 224.574).abs() < 0.05, "lo={lo}");
 
         let mut t = Tally::new(params(800, 1000, 1000));
+        assert!(t.accepts(t.max_packets - 1));
+        assert!(!t.accepts(t.max_packets));
+        assert!(!t.seen(0));
         assert_eq!(t.packets_heard(), 0);
         t.packet(0, 8000, errs(0));
+        assert!(t.seen(0));
         assert_eq!(t.packets_heard(), 1);
         t.packet(1, 8000, errs(0));
+        assert!(t.seen(1));
         assert_eq!(t.packets_heard(), 2);
         // Duplicate seq 1 must be detected as already seen (kills Tally::seen -> false).
         t.packet(1, 8000, errs(1));

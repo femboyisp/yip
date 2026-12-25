@@ -142,6 +142,19 @@ if ! ip netns exec "$NS_B" ip link show "$TUN_DEV" >/dev/null 2>&1; then
     echo "[FAIL] no session after 30s"; dump_logs; exit 1
 fi
 
+# Bring up overlay addresses and trigger the lazy Noise-IK handshake.
+ADDR_A="$("$YIPD" --addr "$PUB_A")"
+ADDR_B="$("$YIPD" --addr "$PUB_B")"
+ip netns exec "$NS_A" ip -6 addr add "${ADDR_A}/128" dev "$TUN_DEV"
+ip netns exec "$NS_A" ip link set "$TUN_DEV" up
+ip netns exec "$NS_A" ip -6 route add fd00::/8 dev "$TUN_DEV"
+ip netns exec "$NS_B" ip -6 addr add "${ADDR_B}/128" dev "$TUN_DEV"
+ip netns exec "$NS_B" ip link set "$TUN_DEV" up
+ip netns exec "$NS_B" ip -6 route add fd00::/8 dev "$TUN_DEV"
+if ! ip netns exec "$NS_B" ping -6 -c 5 -i 0.5 -W 2 "$ADDR_A" >/dev/null 2>&1; then
+    echo "[FAIL] tunnel did not establish on initial ping"; dump_logs; exit 1
+fi
+
 # bert <ns> <ctl> <peer> <out.json> [args...]: run a test, JSON to <out>.
 # Retries while the session is still coming up.
 bert() {

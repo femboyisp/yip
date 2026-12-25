@@ -407,12 +407,23 @@ exclude_re = [
     #       upper-bracket arithmetic in `poisson_{upper,lower}_95` converge to
     #       the identical root after 200 iterations; `Tally::report` loop
     #       mutations spin to 240 s timeout.
-    "crates/yip-io/src/gso\\.rs:.*in udp_gso_allowed",
+    "crates/yip-io/src/bert_socket\\.rs:.*replace imp::open",
+    "crates/yip-io/src/gso\\.rs:.*udp_gso_allowed",
     "bin/yipd/src/bert/prbs\\.rs:.*in (Matrix::apply|PacketPattern::state_at)",
     "bin/yipd/src/bert/prbs\\.rs:.*replace \\| with \\^ in (Lfsr::step|PacketPattern::fill)",
     "bin/yipd/src/bert/stats\\.rs:.*replace > with >= in solve_decreasing",
     "bin/yipd/src/bert/stats\\.rs:(43|57):.*in poisson_(upper|lower)_95",
-    "bin/yipd/src/bert/stats\\.rs:(229|232|237):.*in Tally::report",
+    #     - `Tally::report`: while-loop mutations spin to 240 s timeout;
+    #       `bad * 10 >= blocks * 3 && bad > 0` is equivalent with `>=` since `blocks >= 1`.
+    "bin/yipd/src/bert/stats\\.rs:.*in Tally::report",
+    #     - `Tally::packet`: `seq == h` is impossible after `!self.received.insert(seq)` returns on duplicates.
+    "bin/yipd/src/bert/stats\\.rs:.*replace < with <= in Tally::packet",
+    #     - `Bert::on_answer`: `params.rate_kbps > 0` vs `>=` is equivalent because `packets_per_sec >= 1.0` already rejects 0.
+    "bin/yipd/src/bert/mod\\.rs:.*replace > with >= in Bert::on_answer",
+    #     - `bert/run.rs`: `pace` `now > next` vs `>=` is equivalent (`now - next == 0` is never `> interval * MAX_CATCH_UP`);
+    #       `account` `tally.accepts(seq) && !tally.seen(seq)` is a fast-path short-circuit re-checked inside `tally.packet`.
+    "bin/yipd/src/bert/run\\.rs:.*replace > with >= in pace",
+    "bin/yipd/src/bert/run\\.rs:.*replace && with \\|\\| in account",
     #     - `main.rs` `run_client_subcommand` `subcmd == "bert"`: installs a
     #       process SIGINT handler in the real CLI binary entrypoint.
     #     - `bert/run.rs` `sender` and `receiver`: real-time wall-clock pacing /

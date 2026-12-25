@@ -730,6 +730,19 @@ fn bert_policy_clamp_history_status_and_progress_boundaries() {
     let mut p = params(1000, 1000);
     p.payload_len = packet::MIN_PAYLOAD_LEN;
     assert_eq!(pol.clamp(p).unwrap().payload_len, packet::MIN_PAYLOAD_LEN);
+    // Exact pps == 1.0 boundary (1 kbit/s, 125 B = 1000 bits -> 1.0 pkt/s) is accepted (< -> <=).
+    let mut p = params(1, 1000);
+    p.payload_len = 125;
+    assert!(pol.clamp(p).is_ok());
+    // Packet-count cap arithmetic (MAX_TEST_PACKETS / pps * 1000): 200_000 kbps / 100 B = 250_000 pps -> 80_000 ms.
+    let big_pol = BertPolicy {
+        allow: true,
+        max_rate_kbps: RATE_CEILING_KBPS,
+        max_duration_secs: DURATION_CEILING_SECS,
+    };
+    let mut p = params(RATE_CEILING_KBPS, 120_000);
+    p.payload_len = 100;
+    assert_eq!(big_pol.clamp(p).unwrap().duration_ms, 80_000);
 
     // Bert::status(Some(id)) finds exact id and returns None for unknown id
     let mut b = Bert::default();

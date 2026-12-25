@@ -750,6 +750,13 @@ mod tests {
         after_inc.insert("eth0".to_string(), (12, 6));
         let deltas = nic_deltas(&before, &after_inc);
         assert_eq!(deltas.len(), 1);
+        // Frame-error-only delta (rx_crc_errors == 0, rx_frame_errors > 0) kills `>` -> `<` on frame check.
+        let mut after_frame = HashMap::new();
+        after_frame.insert("eth0".to_string(), (10, 6));
+        let fdeltas = nic_deltas(&before, &after_frame);
+        assert_eq!(fdeltas.len(), 1);
+        assert_eq!(fdeltas[0].rx_crc_errors, 0);
+        assert_eq!(fdeltas[0].rx_frame_errors, 1);
         assert_eq!((deltas[0].rx_crc_errors, deltas[0].rx_frame_errors), (2, 1));
     }
 }

@@ -338,6 +338,11 @@ impl Bert {
         self.bind = Some(listen);
     }
 
+    #[cfg(test)]
+    pub(crate) fn bind_addr(&self) -> Option<SocketAddr> {
+        self.bind
+    }
+
     /// Stop test `id` (or the one running) on this node: as sender, or as
     /// receiver. The peer is told.
     pub fn stop(&mut self, id: Option<&str>, now_ms: u64) -> Result<String, String> {

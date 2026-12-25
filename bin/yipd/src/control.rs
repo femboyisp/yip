@@ -8155,7 +8155,22 @@ mod tests {
         );
         assert!(res.is_err());
         assert_eq!(pauses, 1_000 / 500 + 120);
-        assert!(!String::from_utf8_lossy(&out).contains("BERT test"));
+        assert!(
+            !String::from_utf8_lossy(&out).contains("kbit/s for"),
+            "json=true must not print banner"
+        );
+
+        // bert_stop prints and returns daemon ControlResponse::Err (line 3060)
+        let mut stop_out = Vec::new();
+        let mut stop_err = Vec::new();
+        let stop_res = bert_stop(
+            &mut |_| Ok(ControlResponse::err("none running")),
+            None,
+            &mut stop_out,
+            &mut stop_err,
+        );
+        assert!(stop_res.unwrap_err().to_string().contains("none running"));
+        assert!(String::from_utf8_lossy(&stop_err).contains("Error: none running"));
     }
 
     /// Each probe gets its own line, in order, lost ones included, and the
