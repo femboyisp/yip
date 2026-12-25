@@ -942,15 +942,17 @@ jobs:
           # The runner's AppArmor profile stops `wg` reading keys outside /etc/wireguard.
           sudo apparmor_parser -R /etc/apparmor.d/wg || true
 
-      - name: Install DPI evaluation toolchains (tshark, Suricata, Zeek)
+      - name: Install DPI evaluation toolchains (tshark, Suricata, Zeek, Snort 3)
         run: |
           DEBIAN_FRONTEND=noninteractive sudo apt-get install -y tshark
           sudo apt-get install -y suricata
-          # Zeek runs from its official, digest-pinned image. The OBS apt repo
-          # it used to come from let its signing key expire (2026-12-02).
+          # Zeek and Snort 3 run from their official, digest-pinned images.
           sudo install -D -m 0755 bin/yipd/tests/zeek-in-docker.sh /opt/zeek/bin/zeek
           /opt/zeek/bin/zeek --version
           echo "/opt/zeek/bin" >> $GITHUB_PATH
+          sudo install -D -m 0755 bin/yipd/tests/snort3-in-docker.sh /opt/snort3/bin/snort
+          /opt/snort3/bin/snort -V
+          echo "/opt/snort3/bin" >> $GITHUB_PATH
 
       - name: Run multi-engine DPI parser unit tests
         run: ORACLE_SUDO_TEST=1 bash bin/yipd/tests/test-multi-dpi-oracle-parsers.sh
@@ -1217,7 +1219,7 @@ jobs:
 
       - name: Run multi-engine DPI verification harness under sudo
         run: |
-          sudo -E env PATH="$PATH:/opt/zeek/bin" bash bin/yipd/tests/run-multi-dpi-oracle.sh \
+          sudo -E env PATH="$PATH:/opt/zeek/bin:/opt/snort3/bin" bash bin/yipd/tests/run-multi-dpi-oracle.sh \
             "$(pwd)/target/release/yipd" \
             /tmp/nDPI/example/ndpiReader \
             "$RUNNER_TEMP/multi-dpi-artifacts" | tee /tmp/multi-dpi-oracle.log
