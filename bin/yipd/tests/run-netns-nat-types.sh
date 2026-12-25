@@ -707,7 +707,14 @@ if [ -n "$NAT_LATE_MATRIX" ]; then
                     grep -qF "yipd: NAT: " "$TMPDIR_TEST/$f.log" || relay_bad="$relay_bad $f:no-NAT-answer"
                 done
             fi
-            fwd="$(grep -oE 'relay-forwarded=[0-9]+' "$TMPDIR_TEST/rdv.log" | tail -1 | cut -d= -f2 || true)"
+            # The relay prints its count every few seconds: on a relayed
+            # path, wait up to 12 s for a count that includes the pings.
+            fwd=0
+            for _ in $(seq 1 48); do
+                fwd="$(grep -oE 'relay-forwarded=[0-9]+' "$TMPDIR_TEST/rdv.log" | tail -1 | cut -d= -f2 || true)"
+                { [ "$path" != relay ] || [ "${fwd:-0}" -gt 0 ]; } && break
+                sleep 0.25
+            done
             [ "$path" = relay ] && [ "${fwd:-0}" -eq 0 ] && relay_bad="$relay_bad relay-forwarded=0"
             if [ -n "$relay_bad" ]; then
                 echo "[late] the relay did not work:$relay_bad"
@@ -730,7 +737,7 @@ if [ -n "$NAT_LATE_MATRIX" ]; then
                 for f in yipA yipB; do
                     echo "[late] --- $f.conf: $(awk -F= 'NF > 1 { printf "%s(%d) ", $1, length($2) }' "$TMPDIR_TEST/$f.conf")"
                     echo "[late] --- $f ($(grep -c . "$TMPDIR_TEST/$f.log") lines; repeated lines once)"
-                    awk '{ $1 = ""; if (!seen[$0]++) print }' "$TMPDIR_TEST/$f.log" | head -n 40 | sed 's/^/[late]  /'
+                    awk '{ $1 = ""; if (!seen[$0]++) print }' "$TMPDIR_TEST/$f.log" | head -n 40 | sed 's/^/[late]  /' || true
                 done
                 [ "$NAT_LATE_MATRIX" = expect ] && late_fail=1
             fi
