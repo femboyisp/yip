@@ -221,19 +221,33 @@ each tunnel:
   are redirected to an ifb and netem sits on it, so it sees single frames after the NIC, never a
   GSO/TSO batch, and SSH from host A is not touched. Receive offloads (GRO, GRO list, UDP GRO
   forwarding, hardware GRO, LRO) are turned off on the receiver for the whole sweep, 0% step
-  included, read back, and restored afterwards. `LOSS_DIRS` picks the sweeps: `ab` (A→B only, as
-  in runs before #598, but now on single packets) and `both` (both directions, so ACKs are lost
-  too; the fairer headline);
+  included (so the tables' loss columns are all with GRO off, unlike the clean numbers), read
+  back, and restored afterwards; the run stops if the clean-up can't be confirmed (ifb, ingress
+  filter and offloads), and `teardown.sh` fails the same way. `LOSS_DIRS` picks the sweeps: `ab`
+  (A→B only, as in runs before #598, but now on single packets) and `both` (both directions, so
+  ACKs are lost too; the headline in the README and the charts);
 - a **burst-loss** sweep (1, 3, 5 % on average): netem's Gilbert-Elliott model (`loss gemodel`)
   drops packets in runs averaging 4 packets, the way Wi-Fi, cellular and congested queues lose
   them; a sequenced UDP probe measures the mean burst length actually produced;
-- every step is checked: loss measured from the netem and mirred counters within 20% (never below
-  four standard deviations) of the stated rate, no batches reaching netem, no drops outside netem
-  (NIC `rx_dropped`/`rx_missed`/`rx_fifo`, and on ENA the `*_allowance_exceeded` counters), the
-  offloads still off, and enough packets to tell the stated rate from none. A step that fails is
-  void: its numbers are withheld and `netem-raw.tsv` says why. Before each sweep a probe at 0%
-  measures the path's own loss; a path that loses packets voids that sweep. Contenders that take
-  frames before tc (AF_XDP, DPDK) are not loss-tested;
+- every step is checked, in each direction: netem's measured loss within 20% (never below four
+  standard deviations) of the stated rate; no joined frames reaching netem (netem's `Sent` counts
+  a joined frame's segments, the ifb's own `tx_packets` one per skb, so the two must match); every
+  packet the filter redirected seen by netem; no drops outside netem on the receiver (NIC
+  `rx_dropped`/`rx_missed`/`rx_fifo`, on ENA the `*_allowance_exceeded` counters) or the sender
+  (root qdisc, `tx_dropped`, ENA allowances); every offload explicitly `off` (unreadable counts as
+  not off); a driver counter that can't be read (no `ethtool -i`) voids too; and enough packets
+  to tell the stated rate from none. Probe traffic outside the tunnel runs alongside each step, so
+  a slow tunnel still gives netem enough packets. A step that fails is void (`void: <reason>` in
+  the tables, its numbers withheld; `netem-raw.tsv` has the counters and the checks made); a step
+  no TCP run survived reads `failed`, and the tables show how many of the runs completed. Before
+  any tunnel, a probe through each step's netem is checked against its rate and burst length
+  (`netem-calibration.tsv`); a step that fails it is void for every tunnel. Before each sweep a
+  probe at 0% measures the path's own loss, once more if it lost packets; a path that still loses
+  packets voids that sweep. Contenders that take frames before tc (AF_XDP, DPDK) are not
+  loss-tested. OpenVPN runs in user space (`--disable-dco` where it knows the option, the device
+  read back as `tun`; a DCO device fails its start). `aws-down.sh` exits non-zero and keeps the
+  session file until both instances are confirmed terminated, and the instances power off, and so
+  terminate, by themselves after `--max-lifetime-min` (400) minutes;
 - at every loss step: loss and RTT p50/p99 seen by ping inside the tunnel, single-stream TCP
   goodput, and the **wire cost**: bytes A sent toward B (an nftables counter at OUTPUT, before
   netem drops anything) per byte iperf3 delivered. It shows what FEC parity, retransmissions and

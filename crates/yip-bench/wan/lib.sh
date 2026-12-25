@@ -43,6 +43,16 @@ log()  { printf '\033[1;36m[%s]\033[0m %s\n' "$(date +%H:%M:%S)" "$*" >&2; }
 warn() { printf '\033[1;33m[%s] WARN:\033[0m %s\n' "$(date +%H:%M:%S)" "$*" >&2; }
 die()  { printf '\033[1;31m[%s] FATAL:\033[0m %s\n' "$(date +%H:%M:%S)" "$*" >&2; exit 1; }
 
+# scrub_addrs <text>: <text> with every IPv4 and IPv6 address, and the two
+# hosts' names as configured, replaced by "<addr>". For anything written to
+# disk under results/ (the workflow commits that folder).
+scrub_addrs() {
+    local t="$*" h
+    for h in "${HOST_A:-}" "${HOST_B:-}"; do [ -n "$h" ] && t="${t//"$h"/<addr>}"; done
+    sed -E -e 's/([0-9]{1,3}\.){3}[0-9]{1,3}/<addr>/g' \
+           -e 's/\[?([0-9A-Fa-f]{0,4}:){2,7}[0-9A-Fa-f]{0,4}(%[A-Za-z0-9_.-]+)?\]?/<addr>/g' <<<"$t"
+}
+
 # ── CSV output ──────────────────────────────────────────────────────────────
 # csv_row <tunnel> <profile> <param> <metric> <value> <conditions>
 CSV_HEADER="ts,host_pair,commit,tunnel,profile,param,metric,value,conditions"

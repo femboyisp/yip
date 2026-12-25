@@ -7,3 +7,4 @@ id_ed25519_wan*
 *.priv
 results/.facts
 results/.contenders-*
+results/.tcp-fail.log

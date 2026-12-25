@@ -191,15 +191,24 @@ case "$*" in
         echo '{"Return": true}'
         ;;
     *"ec2 run-instances"*)
+        prev=""
+        for a in "$@"; do
+            [[ "$prev" == --user-data ]] && cp "${a#file://}" "${MOCK_LOG_FILE}.user-data"
+            prev="$a"
+        done
         echo "i-0123456789mockinst"
         ;;
     *"ec2 wait instance-running"*)
         exit 0
         ;;
+    *"ec2 describe-instances"*"State.Name"*)
+        echo "${MOCK_STATE:-terminated}"
+        ;;
     *"ec2 describe-instances"*)
         echo "203.0.113.88"
         ;;
     *"ec2 terminate-instances"*)
+        if [[ -n "${MOCK_TERMINATE_FAIL:-}" ]]; then echo "$MOCK_TERMINATE_FAIL" >&2; exit 254; fi
         echo '{"TerminatingInstances": []}'
         ;;
     *"ec2 wait instance-terminated"*)
@@ -240,6 +249,10 @@ assert_success "Recorded ec2 authorize-security-group-ingress call" grep -q "ec2
 assert_success "Recorded ec2 authorize-security-group-ingress allowing all traffic from the peer" grep -E "authorize-security-group-ingress.*IpProtocol=-1" "$MOCK_LOG"
 assert_success "Recorded ec2 run-instances call" grep -q "ec2 run-instances" "$MOCK_LOG"
 assert_success "Recorded ec2 wait instance-running call" grep -q "ec2 wait instance-running" "$MOCK_LOG"
+assert_success "Both instances terminate when they shut themselves down" \
+    test "$(grep -c 'run-instances.*--instance-initiated-shutdown-behavior terminate' "$MOCK_LOG")" = 2
+assert_success "The user data sets a timed power-off at boot (400 min by default)" \
+    grep -q 'systemd-run --unit=yb-max-lifetime --on-active=400min systemctl poweroff' "$MOCK_LOG.user-data"
 
 assert_success "aws-down.sh executes against mocked AWS CLI" \
     env PATH="$MOCK_BIN_DIR:$PATH" MOCK_LOG_FILE="$MOCK_LOG" \
@@ -251,6 +264,40 @@ assert_success "Recorded ec2 delete-security-group call" grep -q "ec2 delete-sec
 assert_success "Recorded ec2 delete-key-pair call" grep -q "ec2 delete-key-pair" "$MOCK_LOG"
 assert_success "Mock session file removed by aws-down.sh" test ! -f "$MOCK_SESSION"
 assert_success "Mock key file removed by aws-down.sh" test ! -f "$MOCK_KEY"
+
+# ── 8b. aws-down.sh only reports success once termination is confirmed ─────
+test_start "aws-down.sh keeps the session and fails until termination is confirmed"
+# fresh_session <name>: a live-looking session (from the mock) to tear down.
+fresh_session() {
+    rm -f "$TMP_DIR/$1".*
+    env PATH="$MOCK_BIN_DIR:$PATH" MOCK_LOG_FILE="$TMP_DIR/$1.log" \
+        "$UP_SCRIPT" --skip-ssh-wait --session-file "$TMP_DIR/$1.json" \
+                     --env-file "$TMP_DIR/$1.env" --key-file "$TMP_DIR/$1.key" >/dev/null 2>&1
+}
+fresh_session tfail
+assert_failure "aws-down.sh exits non-zero when terminate-instances fails" \
+    env PATH="$MOCK_BIN_DIR:$PATH" MOCK_LOG_FILE="$TMP_DIR/tfail.log" MOCK_STATE=running \
+        MOCK_TERMINATE_FAIL="UnauthorizedOperation" "$DOWN_SCRIPT" --session "$TMP_DIR/tfail.json"
+assert_success "... and keeps the session file" test -f "$TMP_DIR/tfail.json"
+assert_success "... and keeps the key" test -f "$TMP_DIR/tfail.key"
+assert_failure "... and deletes neither security group nor key pair" grep -q "delete-security-group\|delete-key-pair" "$TMP_DIR/tfail.log"
+assert_failure "aws-down.sh exits non-zero while an instance is still shutting down" \
+    env PATH="$MOCK_BIN_DIR:$PATH" MOCK_LOG_FILE="$TMP_DIR/tfail.log" MOCK_STATE=shutting-down \
+        "$DOWN_SCRIPT" --session "$TMP_DIR/tfail.json"
+assert_success "... and keeps the session file" test -f "$TMP_DIR/tfail.json"
+assert_success "A rerun once they are terminated succeeds" \
+    env PATH="$MOCK_BIN_DIR:$PATH" MOCK_LOG_FILE="$TMP_DIR/tfail.log" "$DOWN_SCRIPT" --session "$TMP_DIR/tfail.json"
+assert_success "... and removes the session file" test ! -f "$TMP_DIR/tfail.json"
+fresh_session tgone
+assert_success "An instance that no longer exists counts as terminated" \
+    env PATH="$MOCK_BIN_DIR:$PATH" MOCK_LOG_FILE="$TMP_DIR/tgone.log" MOCK_STATE=never-read \
+        MOCK_TERMINATE_FAIL="An error occurred (InvalidInstanceID.NotFound)" "$DOWN_SCRIPT" --session "$TMP_DIR/tgone.json"
+assert_success "--max-lifetime-min reaches the user data" \
+    env PATH="$MOCK_BIN_DIR:$PATH" MOCK_LOG_FILE="$TMP_DIR/tlife.log" \
+        "$UP_SCRIPT" --skip-ssh-wait --max-lifetime-min 90 --session-file "$TMP_DIR/tlife.json" \
+                     --env-file "$TMP_DIR/tlife.env" --key-file "$TMP_DIR/tlife.key"
+assert_success "... as a 90 min power-off" grep -q 'on-active=90min' "$TMP_DIR/tlife.log.user-data"
+assert_failure "--max-lifetime-min rejects a non-number" "$UP_SCRIPT" --dry-run --max-lifetime-min soon
 
 # ── 9. Intermediate provisioning failure triggers automatic teardown ────────
 test_start "Intermediate provisioning failure triggers automatic teardown"

@@ -1,0 +1,19 @@
+==> 1. old placement: netem on the sender's egress
+    netem counted 0.098% lost; 0.967% of 300000 datagrams did not arrive
+==> 2. new placement: netem on the receiver's ifb
+    loss 0.986% of 300001, 300000 in, 1242 bytes/packet, 0 dropped outside netem, 0 by the sender, offloads generic-receive-offload=off rx-gro-list=off rx-udp-gro-forwarding=off rx-gro-hw=off large-receive-offload=off, checked loss,min-packets,batches,not-seen-by-netem,rx-drops,offloads,tx-drops -> -
+    probe: lost_pct=1.015 bursts=201 mean_burst=1.01 received=19797 -> ok
+==> 3. gemodel bursts: 1% in bursts of 4
+    probe: lost_pct=1.080 bursts=102 mean_burst=4.24 received=39568 -> ok
+    loss 1.036% of 300000 -> -
+==> 4. GRO really on: joined frames are seen on the counts
+    netem sent 2373547 packets, the ifb passed 102950 skbs, the filter redirected 2373547
+    -> batches
+==> 5. voids, each on its own
+==> 6. probe traffic during a step
+    filler: 3170 packets through netem, loss 1.073% -> -
+==> 7. teardown restores and confirms
+==> 8. AF_XDP contenders are refused
+==> 9. yipd's own traffic
+    yipd: loss 0.995% of 781282, 1493 bytes/packet -> -
+test-wan-loss: ok

@@ -5,13 +5,22 @@
 # only after its qdisc. Senders use UDP GSO (10 segments per send).
 #
 #   1. Old placement (netem on the sender's egress): netem counts about a
-#      tenth of the datagrams it really drops (whole batches).
+#      tenth of the datagrams it really drops (whole GSO sends).
 #   2. New placement (netem on the receiver's ifb): every frame drawn on its
-#      own; 1% stated, about 1% measured, the batch check passes.
-#   3. gemodel: the probe measures the mean burst length.
-#   4. A receive offload switched back on, or a drop outside netem, voids.
-#   5. AF_XDP contenders are refused.
-#   6. With yipd (YIPD, default the 0.2.1 build if present): its own traffic
+#      own; 1% stated, about 1% measured, every check passes.
+#   3. gemodel: the probe measures the mean burst length; wl_probe_check.
+#   4. GRO really on (TCP through the receiver, which joins its frames):
+#      netem counts the joined frames' segments, the ifb one per skb, and the
+#      step is void ("batches") on the counts alone.
+#   5. Voids, each on its own: offloads not explicitly off (on, unreadable,
+#      missing), drops outside netem, packets netem never saw, unreadable or
+#      missing driver counters (ethtool -i gone), sender drops, too few
+#      packets; and wl_setup refuses offloads it can't read.
+#   6. Probe traffic during a step (wl_fill_start) reaches netem.
+#   7. Teardown: restores the offloads (gro on before, on after), removes
+#      filter and ifb, and fails when it can't confirm that.
+#   8. AF_XDP contenders are refused.
+#   9. With yipd (YIPD, default the 0.2.1 build if present): its own traffic
 #      through a tunnel, 1% stated.
 # As root it uses ordinary namespaces; otherwise it re-runs itself in
 # `unshare -Urnm`. WAN_LOSS_REAL=1 makes a missing netem/ifb a failure.
@@ -28,6 +37,7 @@ fail() { echo "FAIL: $*" >&2; exit 1; }
 NSA="wla$$" NSB="wlb$$" IPA=10.66.0.1 IPB=10.66.0.2
 TMP="$(mktemp -d)"
 WL_PROBE_OUT="$TMP/probe.out"
+WL_STATE="$TMP/wl-state"
 cleanup() {
     ip netns pids "$NSA" 2>/dev/null | xargs -r kill 2>/dev/null || true
     ip netns pids "$NSB" 2>/dev/null | xargs -r kill 2>/dev/null || true
@@ -49,6 +59,14 @@ if ! { ip netns add "$NSA" && ip netns add "$NSB" \
 fi
 A "ip addr add $IPA/24 dev va && ip link set va up && ip link set lo up && ethtool -K va gso off tso off tx-udp-segmentation off >/dev/null"
 B "ip addr add $IPB/24 dev vb && ip link set vb up && ip link set lo up"
+# Teardown must put back what was there: start with gro ON on the receiver.
+B "ethtool -K vb gro on >/dev/null"
+[ "$(wl_offloads B vb | grep -o 'generic-receive-offload=[a-zA-Z]*')" = generic-receive-offload=on ] || fail "can't switch gro on on veth here"
+
+OFF="generic-receive-offload=off|rx-gro-list=off|rx-udp-gro-forwarding=off|rx-gro-hw=off|large-receive-offload=off"
+# fake <sent> <drop> <in> <ifb pkts> <ifb bytes> <rx drops> <ena> [<offloads>]: a wl_read line
+fake() { echo "$1 $2 0 $3 $(($3 * 1200)) $4 $5 $6 0 0 $7|${8:-$OFF}"; }
+Z="$(fake 0 0 0 0 0 0 NA-not-ena)"
 
 # blast <packets> <pps>: UDP GSO sends of 10 x 1200-byte segments from A to B.
 blast() {
@@ -73,9 +91,26 @@ for i in range(n):
 '"
     wait "$rx" || true
 }
+# tcp_blast <seconds>: one TCP stream from A to B (the receiver's GRO joins it).
+tcp_blast() {
+    B "timeout $(($1 + 5)) python3 -c '
+import socket
+s = socket.create_server((\"$IPB\", 7799)); c, _ = s.accept()
+while c.recv(1 << 20): pass
+'" &
+    local rx=$!; sleep 0.3
+    A "timeout $(($1 + 3)) python3 -c '
+import socket, time
+c = socket.create_connection((\"$IPB\", 7799)); b = b\"x\" * 65536; t = time.monotonic() + $1
+while time.monotonic() < t: c.sendall(b)
+c.close()
+'" || true
+    wait "$rx" || true
+}
 
 echo "==> 1. old placement: netem on the sender's egress"
-wl_setup B "$IPA"            # the ifb at 0% only counts what arrives
+wl_setup B "$IPA" || fail "wl_setup"
+grep -q 'generic-receive-offload=on' "$WL_STATE.vb" || fail "wl_setup did not record gro=on as the default: $(cat "$WL_STATE.vb" 2>/dev/null)"
 A "tc qdisc add dev va root netem limit 100000 loss 1%"
 r0="$(wl_read B)"; q0="$(A "tc -s qdisc show dev va" | awk '/Sent/ { match($0, /dropped [0-9]+/); print $4, substr($0, RSTART + 8, RLENGTH - 8) }')"
 blast 300000 50000; sleep 1
@@ -86,56 +121,122 @@ counted="$(awk -v s=$((s1 - s0)) -v d=$((d1 - d0)) 'BEGIN { printf "%.3f", 100 *
 arrived=$(( $(cut -d' ' -f4 <<<"${r1%%|*}") - $(cut -d' ' -f4 <<<"${r0%%|*}") ))
 real="$(awk -v a="$arrived" 'BEGIN { printf "%.3f", 100 * (300000 - a) / 300000 }')"
 echo "    netem counted ${counted}% lost; ${real}% of 300000 datagrams did not arrive"
-awk -v c="$counted" -v r="$real" 'BEGIN { exit !(r > 0.6 && c < r / 3) }' || fail "old placement: expected batch drops (counted $counted, real $real)"
+awk -v c="$counted" -v r="$real" 'BEGIN { exit !(r > 0.6 && c < r / 3) }' || fail "old placement: expected whole GSO sends dropped (counted $counted, real $real)"
 
 echo "==> 2. new placement: netem on the receiver's ifb"
 wl_shape B 1%
-r0="$(wl_read B)"; blast 300000 50000; sleep 1; r1="$(wl_read B)"
-wl_check "$r0" "$r1" 1 "1%"
-echo "    loss ${WL_LOSS}% of $WL_PACKETS, $WL_IN in, $WL_SKB bytes/packet, $WL_DROPS dropped outside netem, offloads $WL_OFFLOADS -> $WL_WHY"
+r0="$(wl_read B)"; t0="$(wl_read_tx A "$IPB")"; blast 300000 50000; sleep 1; r1="$(wl_read B)"; t1="$(wl_read_tx A "$IPB")"
+wl_check "$r0" "$r1" 1 "1%" "$t0" "$t1"
+echo "    loss ${WL_LOSS}% of $WL_PACKETS, $WL_IN in, $WL_SKB bytes/packet, $WL_DROPS dropped outside netem, $WL_TXDROPS by the sender, offloads $WL_OFFLOADS, checked $WL_CHECKED -> $WL_WHY"
 [ "$WL_VALID" = true ] || fail "new placement: $WL_WHY"
 awk -v l="$WL_LOSS" 'BEGIN { exit !(l >= 0.95 && l <= 1.05) }' || fail "new placement: loss $WL_LOSS"
-p="$(wl_probe A B "$IPB" 20000 4000)"; echo "    probe: $p"
+[[ ",$WL_CHECKED," == *",tx-drops,"* && ",$WL_CHECKED," == *",not-seen-by-netem,"* ]] || fail "checked list: $WL_CHECKED"
+p="$(wl_probe A B "$IPB" 20000 4000)"; echo "    probe: $p -> $(wl_probe_check "$p" 1 "1%" -)"
+[ "$(wl_probe_check "$p" 1 "1%" -)" = ok ] || fail "probe at 1%: $p"
 
 echo "==> 3. gemodel bursts: 1% in bursts of 4"
 wl_shape B "gemodel 0.2525% 25% 100% 0%"
-p="$(wl_probe A B "$IPB" 40000 4000)"; echo "    probe: $p"
+p="$(wl_probe A B "$IPB" 40000 4000)"; c="$(wl_probe_check "$p" 1 "gemodel 0.2525% 25% 100% 0%" 4)"; echo "    probe: $p -> $c"
+[ "$c" = ok ] || fail "gemodel calibration: $c"
 mb="$(grep -oP 'mean_burst=\K[0-9.]+' <<<"$p")"
 awk -v m="$mb" 'BEGIN { exit !(m >= 3.4 && m <= 4.6) }' || fail "gemodel mean burst $mb, expected about 4"
 r0="$(wl_read B)"; blast 300000 50000; sleep 1; r1="$(wl_read B)"
 wl_check "$r0" "$r1" 1 "gemodel 0.2525% 25% 100% 0%"
 echo "    loss ${WL_LOSS}% of $WL_PACKETS -> $WL_WHY"
 [ "$WL_VALID" = true ] || fail "gemodel cell: $WL_WHY"
+[ "$(wl_probe_check "lost_pct=1.000 bursts=200 mean_burst=1.00 received=39600" 1 "gemodel 0.2525% 25% 100% 0%" 4)" = INVALID:burst-length ] || fail "a mean burst of 1 not caught"
+[ "$(wl_probe_check "lost_pct=3.000 bursts=600 mean_burst=1.00 received=19400" 1 "1%" -)" = INVALID:loss ] || fail "3% for 1% not caught"
+[ "$(wl_probe_check "lost_pct=0.010 bursts=2 mean_burst=1.00 received=19998" 0 "0%" -)" = INVALID:loss ] || fail "path loss at 0% not caught"
+[ "$(wl_probe_check "" 1 "1%" -)" = INVALID:no-probe-result ] || fail "missing probe result not caught"
 
-echo "==> 4. voids: an offload back on, a drop outside netem"
+echo "==> 4. GRO really on: joined frames are seen on the counts"
 wl_shape B 0%
-r0="$(wl_read B)"; B "ethtool -K vb gro on >/dev/null 2>&1" || true
-blast 20000 20000; sleep 0.5; r1="$(wl_read B)"
-if grep -q 'generic-receive-offload=on' <<<"$r1"; then
-    wl_check "$r0" "$r1" 0 "0%"; [[ " $WL_WHY " == *" offloads "* ]] || fail "gro on not voided: $WL_WHY"
-    echo "    gro on -> $WL_WHY"
-else
-    echo "    (this kernel keeps gro off on veth; offload void checked with a fake line)"
-    wl_check "0 0 0 100 100000 0 0 0 NA-not-ena|generic-receive-offload=off" "100 0 0 200 200000 0 0 0 NA-not-ena|generic-receive-offload=on" 0 "0%"
-    [[ " $WL_WHY " == *" offloads "* ]] || fail "offload on not voided: $WL_WHY"
-fi
-B "ethtool -K vb gro off >/dev/null 2>&1" || true
-wl_check "0 0 0 100 100000 0 0 0 7|generic-receive-offload=off" "100 0 0 200 200000 3 0 0 9|generic-receive-offload=off" 0 "0%"
-[[ " $WL_WHY " == *" drops-outside-netem "* ]] && [ "$WL_DROPS" = 5 ] || fail "drops outside netem: $WL_DROPS $WL_WHY"
-wl_check "0 0 0 100 100000 0 0 0 NA|x=off" "100 0 0 200 200000 0 0 0 NA|x=off" 0 "0%"
-[[ " $WL_WHY " == *" counters "* ]] || fail "unreadable ENA counter on an ENA NIC not voided: $WL_WHY"
-wl_check "0 0 0 100 1500000 0 0 0 NA-not-ena|x=off" "1000 0 0 200 1600000 0 0 0 NA-not-ena|x=off" 0 "0%"
-[[ " $WL_WHY " == *" batches "* ]] || fail "netem seeing 10 packets per frame in not voided: $WL_WHY"
-[ "$(wl_min_packets 1)" = 1585 ] || fail "wl_min_packets 1: $(wl_min_packets 1)"
+B "ethtool -K vb gro on >/dev/null"
+r0="$(wl_read B)"; tcp_blast 2; sleep 0.5; r1="$(wl_read B)"
+B "ethtool -K vb gro off >/dev/null"
+read -r -a x0 <<<"${r0%%|*}"; read -r -a x1 <<<"${r1%%|*}"
+segs=$((x1[0] - x0[0])); skbs=$((x1[5] - x0[5])); mir=$((x1[3] - x0[3]))
+echo "    netem sent $segs packets, the ifb passed $skbs skbs, the filter redirected $mir"
+[ "$skbs" -gt 0 ] && [ "$segs" -gt $((2 * skbs)) ] || fail "GRO joined nothing here (netem $segs, ifb $skbs); the test needs it"
+# The old check (netem against the mirred counter) can't see it: both count segments.
+[ "$segs" -le $((mir + mir / 200 + 64)) ] || fail "mirred no longer counts segments? ($mir vs $segs)"
+# Judged on the counts alone (offloads line forced off): batches.
+wl_check "${r0%%|*}|$OFF" "${r1%%|*}|$OFF" 0 "0%"
+echo "    -> $WL_WHY"
+[[ " $WL_WHY " == *" batches "* ]] || fail "joined frames not voided: $WL_WHY"
+wl_check "$r0" "$r1" 0 "0%"
+[[ " $WL_WHY " == *" offloads "* ]] || fail "gro on at the end not voided: $WL_WHY"
 
-echo "==> 5. AF_XDP contenders are refused"
+echo "==> 5. voids, each on its own"
+ok() { local d="$1"; shift; wl_check "$@"; [ "$WL_VALID" = true ] || fail "$d: expected valid, got $WL_WHY"; }
+void() { local want="$1"; shift; wl_check "$@"; [[ " $WL_WHY " == *" $want "* ]] || fail "expected '$want', got '$WL_WHY' for: $*"; }
+ok "a clean step" "$Z" "$(fake 20000 0 20000 20000 24000000 0 NA-not-ena)" 0 "0%" "0 0 NA-not-ena" "0 0 NA-not-ena"
+void offloads "$Z" "$(fake 2000 0 2000 2000 2400000 0 NA-not-ena "generic-receive-offload=on|rx-gro-list=off|rx-udp-gro-forwarding=off|rx-gro-hw=off|large-receive-offload=off")" 0 "0%"
+void offloads "$Z" "$(fake 2000 0 2000 2000 2400000 0 NA-not-ena "generic-receive-offload=NA|rx-gro-list=off|rx-udp-gro-forwarding=off|rx-gro-hw=off|large-receive-offload=off")" 0 "0%"
+void offloads "$Z" "$(fake 2000 0 2000 2000 2400000 0 NA-not-ena "generic-receive-offload=off|rx-gro-list=off")" 0 "0%"
+[ "$(printf 'generic-receive-offload: off\nrx-gro-list: off\n' | { F() { cat; }; wl_offloads F x; })" = \
+  "generic-receive-offload=off rx-gro-list=off rx-udp-gro-forwarding=NA rx-gro-hw=NA large-receive-offload=NA" ] || fail "missing features must read NA"
+void drops-outside-netem "$(fake 0 0 0 0 0 0 7)" "$(fake 2000 0 2000 2000 2400000 3 9)" 0 "0%"
+void not-seen-by-netem "$Z" "$(fake 1000 0 5000 1000 1200000 0 NA-not-ena)" 0 "0%"
+void batches "$Z" "$(fake 10000 0 10000 1000 1200000 0 NA-not-ena)" 0 "0%"
+void counters "$(fake 0 0 0 0 0 0 NA)" "$(fake 2000 0 2000 2000 2400000 0 NA)" 0 "0%"
+void counters "$Z" "2000 0 0 2000 NA 2000 2400000 0 0 0 NA-not-ena|$OFF" 0 "0%"
+void sender-drops "$Z" "$(fake 2000 0 2000 2000 2400000 0 NA-not-ena)" 0 "0%" "0 0 NA-not-ena" "4 0 NA-not-ena"
+void sender-drops "$Z" "$(fake 2000 0 2000 2000 2400000 0 NA-not-ena)" 0 "0%" "0 0 10" "0 0 12"
+void counters "$Z" "$(fake 2000 0 2000 2000 2400000 0 NA-not-ena)" 0 "0%" "0 0 NA" "0 0 NA"
+void counters "$Z" "$(fake 2000 0 2000 2000 2400000 0 NA-not-ena)" 0 "0%" "NA 0 NA-not-ena" "NA 0 NA-not-ena"
+void loss "$Z" "$(fake 1000 10 1010 1000 1200000 0 NA-not-ena)" 1 "1%"      # 1010 < 1585 packets
+[ "$(wl_min_packets 1)" = 1585 ] || fail "wl_min_packets 1: $(wl_min_packets 1)"
+# A host where ethtool -i fails: the driver counter reads NA, which voids.
+Bnoeth()  { B "ethtool() { if [ \"\$1\" = -i ]; then return 1; fi; command ethtool \"\$@\"; }; $*"; }
+Bnoethq() { Bnoeth "$@" || true; }
+# shellcheck disable=SC2034  # read by wl_read (loss-lib.sh)
+WL_NIC["Bnoeth"]=vb
+[ "$(wl_read Bnoeth | cut -d'|' -f1 | awk '{ print $11 }')" = NA ] || fail "no ethtool -i must read NA: $(wl_read Bnoeth)"
+[ "$(wl_read B | cut -d'|' -f1 | awk '{ print $11 }')" = NA-not-ena ] || fail "veth must read NA-not-ena: $(wl_read B)"
+# wl_setup refuses a NIC whose offloads it can't read (nothing to restore to).
+Bnok()  { B "ethtool() { if [ \"\$1\" = -k ]; then return 1; fi; command ethtool \"\$@\"; }; $*"; }
+Bnokq() { Bnok "$@" || true; }
+WL_STATE="$TMP/wl-state-nok" wl_setup Bnok "$IPA" 2>/dev/null && fail "wl_setup accepted unreadable offloads"
+[ ! -e "$TMP/wl-state-nok.vb" ] || fail "wl_setup recorded unreadable offloads"
+read -r -a tx <<<"$(wl_read_tx A "$IPB")"
+[[ "${tx[0]}" =~ ^[0-9]+$ && "${tx[1]}" =~ ^[0-9]+$ && "${tx[2]}" = NA-not-ena ]] || fail "wl_read_tx: ${tx[*]}"
+
+echo "==> 6. probe traffic during a step"
+wl_shape B 1%
+r0="$(wl_read B)"; wl_fill_start A B "$IPB" "$(wl_fill_packets 1 "1%")" 2; wl_fill_wait A 10 || fail "filler did not finish"; sleep 0.5; r1="$(wl_read B)"
+wl_check "$r0" "$r1" 1 "1%"
+echo "    filler: $WL_PACKETS packets through netem, loss $WL_LOSS% -> $WL_WHY"
+[ "$WL_PACKETS" -ge 3170 ] || fail "filler: $WL_PACKETS packets, want at least 3170"
+[ "$(wl_fill_packets 0 "0%")" = 2000 ] && [ "$(wl_fill_packets 1 "1%")" = 3170 ] || fail "wl_fill_packets"
+
+echo "==> 7. teardown restores and confirms"
+wl_teardown B || fail "teardown failed on a clean host"
+B "tc qdisc show dev vb" | grep -q 'ingress ffff:' && fail "teardown left the ingress qdisc"
+B "ip link show $WL_IFB" >/dev/null 2>&1 && fail "teardown left the ifb"
+[ "$(wl_offloads B vb | grep -o 'generic-receive-offload=[a-z]*')" = generic-receive-offload=on ] || fail "teardown did not put gro back on"
+[ ! -e "$WL_STATE.vb" ] || fail "teardown left the offload record"
+# A teardown that can't remove the ifb must fail.
+Bstuck()  { B "ip() { if [ \"\$1 \$2\" = 'link del' ]; then return 0; fi; command ip \"\$@\"; }; $*"; }
+Bstuckq() { Bstuck "$@" || true; }
+wl_setup Bstuck "$IPA" || fail "wl_setup (stuck)"
+wl_teardown Bstuck 2>/dev/null && fail "teardown reported clean with the ifb still there"
+wl_teardown B || fail "teardown after the stuck one (from the host's record)"
+[ "$(wl_offloads B vb | grep -o 'generic-receive-offload=[a-z]*')" = generic-receive-offload=on ] || fail "record-based teardown did not restore gro"
+# An unreachable host is not "clean".
+Bdown()  { return 255; }
+Bdownq() { Bdown "$@" || true; }
+wl_teardown Bdown 2>/dev/null && fail "teardown reported an unreachable host clean"
+
+echo "==> 8. AF_XDP contenders are refused"
 wl_loss_capable yip-xdp && fail "yip-xdp accepted"
 wl_loss_capable yip "driver=xdp" && fail "driver=xdp accepted"
 wl_loss_capable yip "mtu=1380" || fail "plain yip refused"
 
-echo "==> 6. yipd's own traffic"
+echo "==> 9. yipd's own traffic"
 Y="${YIPD:-/nix/store/d4vd5c1i3w6c279ahnl1pw17y1jjxm7y-yip-0.2.1/bin/yipd}"
 if [ -x "$Y" ] && command -v iperf3 >/dev/null; then
+    wl_setup B "$IPA" || fail "wl_setup (yipd)"
     field() { grep "^$2=" <<<"$1" | cut -d= -f2; }
     KA="$("$Y" --genkey)"; KB="$("$Y" --genkey)"
     cfg() { printf 'local_private=%s\nlocal_public=%s\npeer_public=%s\npq_public_key=%s\nlisten=%s:443\npeer_endpoint=%s:443\ndevice=yip0\ninitiate=%s\n' \
@@ -149,10 +250,8 @@ if [ -x "$Y" ] && command -v iperf3 >/dev/null; then
     wl_check "$r0" "$r1" 1 "1%"
     echo "    yipd: loss ${WL_LOSS}% of $WL_PACKETS, $WL_SKB bytes/packet -> $WL_WHY"
     [ "$WL_VALID" = true ] || fail "yipd cell: $WL_WHY"
+    wl_teardown B || fail "teardown (yipd)"
 else
     echo "    SKIP: no yipd at $Y or no iperf3"
 fi
-
-wl_teardown B
-B "tc qdisc show dev vb" | grep -q ingress && fail "teardown left the ingress qdisc"
 echo "test-wan-loss: ok"

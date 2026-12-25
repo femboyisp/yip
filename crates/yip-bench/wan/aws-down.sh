@@ -1,6 +1,10 @@
 #!/usr/bin/env bash
 # Tear down ephemeral EC2 instances, security groups, and keypairs created
-# by aws-up.sh. Safe, idempotent, and failsafe: exit 0 if resources do not exist.
+# by aws-up.sh. Idempotent: exit 0 if there is no session or the resources are
+# already gone. Exits 1, keeping the session file (and the key) so it can be
+# run again, unless every instance is confirmed terminated: a pair left
+# running costs money and keeps a root SSH key live. (aws-up.sh also makes the
+# instances end by themselves after a while, should this never run.)
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -126,26 +130,37 @@ if [[ "$DRY_RUN" == "1" ]]; then
     exit 0
 fi
 
-# ── terminate instances ─────────────────────────────────────────────────────
-if [[ -n "$INST_A" && -n "$REGION_A" ]]; then
-    log "terminating instance $INST_A in $REGION_A..."
-    aws ec2 terminate-instances --region "$REGION_A" --instance-ids "$INST_A" >/dev/null 2>&1 || true
-fi
+# ── terminate instances, and confirm it ──────────────────────────────────
+# terminate_confirmed <region> <instance>: 0 once the instance is terminated
+# (or no longer exists), 1 if that can't be confirmed.
+terminate_confirmed() {
+    local region="$1" inst="$2" out err=0 state
+    [[ -n "$region" && -n "$inst" ]] || return 0
+    log "terminating instance $inst in $region..."
+    out=$(aws ec2 terminate-instances --region "$region" --instance-ids "$inst" 2>&1) || err=$?
+    if (( err != 0 )); then
+        if grep -q "InvalidInstanceID.NotFound" <<<"$out"; then
+            log "instance $inst no longer exists"; return 0
+        fi
+        warn "terminate-instances failed for $inst in $region: $out"
+    fi
+    log "waiting for instance $inst to terminate..."
+    aws ec2 wait instance-terminated --region "$region" --instance-ids "$inst" >/dev/null 2>&1 || true
+    state=$(aws ec2 describe-instances --region "$region" --instance-ids "$inst" \
+        --query 'Reservations[0].Instances[0].State.Name' --output text 2>&1) || {
+        grep -q "InvalidInstanceID.NotFound" <<<"$state" && return 0
+        warn "could not read the state of $inst in $region: $state"; return 1; }
+    [[ "$state" == terminated ]] && return 0
+    warn "instance $inst in $region is '$state', not terminated"
+    return 1
+}
 
-if [[ -n "$INST_B" && -n "$REGION_B" ]]; then
-    log "terminating instance $INST_B in $REGION_B..."
-    aws ec2 terminate-instances --region "$REGION_B" --instance-ids "$INST_B" >/dev/null 2>&1 || true
-fi
-
-# ── wait for instances to be terminated ─────────────────────────────────────
-if [[ -n "$INST_A" && -n "$REGION_A" ]]; then
-    log "waiting for instance $INST_A to terminate..."
-    aws ec2 wait instance-terminated --region "$REGION_A" --instance-ids "$INST_A" >/dev/null 2>&1 || true
-fi
-
-if [[ -n "$INST_B" && -n "$REGION_B" ]]; then
-    log "waiting for instance $INST_B to terminate..."
-    aws ec2 wait instance-terminated --region "$REGION_B" --instance-ids "$INST_B" >/dev/null 2>&1 || true
+FAILED=0
+terminate_confirmed "$REGION_A" "$INST_A" || FAILED=1
+terminate_confirmed "$REGION_B" "$INST_B" || FAILED=1
+if (( FAILED )); then
+    warn "termination NOT confirmed; keeping $SESSION_FILE and the key for another try (rerun aws-down.sh)"
+    exit 1
 fi
 
 # ── delete security groups (with retry for ENI release) ─────────────────────

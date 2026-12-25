@@ -145,11 +145,16 @@ jobs:
 
       - name: teardown overlays
         if: always() && steps.check-secrets.outputs.skip != 'true'
-        run: bash crates/yip-bench/wan/teardown.sh || true
+        # Fails unless both hosts are confirmed clean; the AWS teardown below
+        # runs regardless (always()).
+        run: bash crates/yip-bench/wan/teardown.sh
 
       - name: teardown aws instances
         if: always() && steps.check-secrets.outputs.skip != 'true'
-        run: bash crates/yip-bench/wan/aws-down.sh || true
+        # Fails, keeping the session file, unless both instances are
+        # confirmed terminated. They also end by themselves at the latest
+        # after aws-up.sh's --max-lifetime-min.
+        run: bash crates/yip-bench/wan/aws-down.sh
 
       - name: commit results to repository
         if: steps.check-secrets.outputs.skip != 'true'

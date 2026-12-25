@@ -549,17 +549,32 @@ def generate_clean_matrix_chart(run) -> str:
     return canvas.render()
 
 
+def wan_loss_pick(run, base: str):
+    """The headline loss series: both directions (the "s" sweep: sloss_*)
+    when the run has it, else A->B only (loss_*). Returns (series, both)."""
+    both = wan_loss_series(run, "s" + base)
+    if both:
+        return both, True
+    return wan_loss_series(run, base), False
+
+
+def _loss_where(both: bool, what: str) -> str:
+    if both:
+        return what + ", netem loss on each receiver's ingress, both directions, receive offloads off"
+    return what + ", netem loss on the outer A\u2192B path"
+
+
 def _loss_levels(series):
     return sorted({x for s in series.values() for x in s})
 
 
 def generate_throughput_loss_chart(run) -> str:
     title = "WAN TCP Goodput vs Injected Packet Loss"
-    series = wan_loss_series(run, "loss_goodput")
+    series, both = wan_loss_pick(run, "loss_goodput")
     if not series:
         return placeholder_chart(title, "No loss-sweep goodput rows in the latest WAN run.", WAN_HOW)
     return line_chart(
-        title, _wan_subtitle(run, "iperf3 1 stream, netem loss on the outer A\u2192B path"),
+        title, _wan_subtitle(run, _loss_where(both, "iperf3 1 stream")),
         series, TUNNEL_STYLE, TUNNEL_ORDER, _loss_levels(series),
         "Injected packet loss on the outer path", "TCP goodput (Mbit/s, log scale)",
         provenance(run, WAN_SOURCE), log=True)
@@ -567,11 +582,12 @@ def generate_throughput_loss_chart(run) -> str:
 
 def generate_fec_recovery_chart(run) -> str:
     title = "Effective Loss Seen Inside the Tunnel"
-    series = wan_loss_series(run, "loss_effective")
+    series, both = wan_loss_pick(run, "loss_effective")
     if not series:
         return placeholder_chart(title, "No effective-loss rows in the latest WAN run.", WAN_HOW)
     return line_chart(
-        title, _wan_subtitle(run, "ping loss through the tunnel vs loss injected outside it"),
+        title, _wan_subtitle(run, "ping loss through the tunnel vs loss injected outside it"
+                             + (" (both directions, receive offloads off)" if both else "")),
         series, TUNNEL_STYLE, TUNNEL_ORDER, _loss_levels(series),
         "Injected packet loss on the outer path", "Packet loss inside the tunnel (%)",
         provenance(run, WAN_SOURCE), y_unit="%")
@@ -579,11 +595,12 @@ def generate_fec_recovery_chart(run) -> str:
 
 def generate_bench_latency_jitter(run) -> str:
     title = "p99 Round-Trip Time Under Packet Loss"
-    series = wan_loss_series(run, "loss_rtt_p99")
+    series, both = wan_loss_pick(run, "loss_rtt_p99")
     if not series:
         return placeholder_chart(title, "The latest WAN run has no per-loss RTT percentiles.", WAN_HOW)
     return line_chart(
-        title, _wan_subtitle(run, "ping p99 through the tunnel, lost probes excluded"),
+        title, _wan_subtitle(run, "ping p99 through the tunnel, lost probes excluded"
+                             + (" (both directions, receive offloads off)" if both else "")),
         series, TUNNEL_STYLE, TUNNEL_ORDER, _loss_levels(series),
         "Injected packet loss on the outer path", "p99 RTT (ms)",
         provenance(run, WAN_SOURCE), y_unit=" ms")

@@ -34,6 +34,10 @@ OWN_SESSION=0  # 1 once this run has written SESSION_FILE
 ENV_FILE="${ENV_FILE:-$SCRIPT_DIR/wan.env}"
 DRY_RUN=0
 SKIP_SSH_WAIT=0
+# The instances end by themselves after this many minutes (a timed shutdown
+# set at boot, with shutdown behaviour "terminate"), so an aborted job that
+# never reaches aws-down.sh can't leave them running. Longer than one job.
+MAX_LIFETIME_MIN="${WAN_MAX_LIFETIME_MIN:-400}"
 
 show_help() {
     cat <<EOF
@@ -53,6 +57,8 @@ Options:
   --env-file <path>         Path to write output env (default: wan.env)
   --dry-run                 Simulate deployment without creating cloud resources
   --skip-ssh-wait           Skip waiting for SSH connectivity
+  --max-lifetime-min <n>    Instances shut down, and so terminate, after n minutes
+                            (default: \${WAN_MAX_LIFETIME_MIN:-400})
   -h, --help                Show this help message and exit
 
 Environment Variables:
@@ -119,6 +125,11 @@ while [[ $# -gt 0 ]]; do
         --skip-ssh-wait)
             SKIP_SSH_WAIT=1
             shift
+            ;;
+        --max-lifetime-min)
+            [[ "${2:-}" =~ ^[0-9]+$ && "${2:-0}" -gt 0 ]] || die "--max-lifetime-min requires a number of minutes"
+            MAX_LIFETIME_MIN="$2"
+            shift 2
             ;;
         -h|--help)
             show_help
@@ -345,6 +356,7 @@ ssh_pwauth: false
 ssh_authorized_keys:
   - ${pubkey_content}
 runcmd:
+  - [ sh, -c, "systemd-run --unit=yb-max-lifetime --on-active=${MAX_LIFETIME_MIN}min systemctl poweroff || shutdown -P +${MAX_LIFETIME_MIN}" ]
   - mkdir -p /root/.ssh
   - echo "${pubkey_content}" >> /root/.ssh/authorized_keys
   - chmod 700 /root/.ssh
@@ -390,6 +402,7 @@ EOF
         --key-name "$KEY_NAME" \
         --security-group-ids "$SG_A" "${PLACEMENT_A[@]}" \
         --block-device-mappings "DeviceName=/dev/sda1,Ebs={VolumeSize=40,VolumeType=gp3,DeleteOnTermination=true}" \
+        --instance-initiated-shutdown-behavior terminate \
         --user-data "file://$USER_DATA_FILE" \
         --tag-specifications "ResourceType=instance,Tags=[{Key=Name,Value=$TAG},{Key=Project,Value=yip-wan-bench},{Key=Role,Value=host-a}]" \
         --query 'Instances[0].InstanceId' --output text)
@@ -414,6 +427,7 @@ EOF
         --key-name "$KEY_NAME" \
         --security-group-ids "$SG_B" "${PLACEMENT_B[@]}" \
         --block-device-mappings "DeviceName=/dev/sda1,Ebs={VolumeSize=40,VolumeType=gp3,DeleteOnTermination=true}" \
+        --instance-initiated-shutdown-behavior terminate \
         --user-data "file://$USER_DATA_FILE" \
         --tag-specifications "ResourceType=instance,Tags=[{Key=Name,Value=$TAG},{Key=Project,Value=yip-wan-bench},{Key=Role,Value=host-b}]" \
         --query 'Instances[0].InstanceId' --output text)

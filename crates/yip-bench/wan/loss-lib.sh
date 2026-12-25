@@ -4,20 +4,23 @@
 # Why not the sender's egress, as before: a UDP GSO skb (yipd, wireguard-go,
 # Tailscale, QUIC stacks) or a TSO/GSO TCP skb (the no-tunnel baseline, any TCP
 # outer transport) passes the sender's qdisc whole and is cut into packets only
-# after it, so netem there drops whole batches of up to 32-64 packets and
-# counts each as one drop. On the receiver every frame arrives on its own: the
+# after it, so netem there drops a whole GSO send of up to 32-64 packets and
+# counts it as one drop. On the receiver every frame arrives on its own: the
 # wire (or the sender's NIC) has segmented it. With GRO, LRO and their
 # relatives off on the receiving NIC nothing joins them again before tc
 # ingress, where a u32 filter on the peer's address redirects them into an
 # ifb device whose root qdisc is netem. Every packet is then drawn on its own.
 #
-# Use: source after lib.sh (or with A/B/Aq/Bq defined). A direction is
-# "<sender host fn> <receiver host fn> <sender IP as the receiver sees it>".
+# Use: source after lib.sh (or with A/B/Aq/Bq defined). A host fn runs a
+# command there; "<fn>q" is its variant that never fails.
 #   wl_setup <rx fn> <tx ip>            ifb + offloads off on <rx fn>'s NIC towards <tx ip>
 #   wl_shape <rx fn> <netem loss spec>  e.g. "1%", "gemodel 0.8% 25%"; "0%" keeps the setup, no loss
-#   wl_read <rx fn>                     one line of counters (see wl_read)
-#   wl_check <before> <after> <stated %> <spec>   sets WL_* (see wl_check)
-#   wl_teardown <rx fn>                 removes it all and restores the offloads
+#   wl_read <rx fn>                     the receiver's counters, one line (see wl_read)
+#   wl_read_tx <tx fn> <rx ip>          the sender's drop counters, one line (see wl_read_tx)
+#   wl_check <before> <after> <stated %> <spec> [<tx before> <tx after>]   sets WL_* (see wl_check)
+#   wl_teardown <rx fn>                 removes it all, restores the offloads, and checks that it did
+#   wl_fill_start / wl_fill_wait        probe traffic during a step (see there)
+#   wl_probe ...                        sequenced probe: loss and mean burst length
 #
 # Contenders that take frames in the driver (AF_XDP, DPDK) see nothing of tc
 # ingress: wl_loss_capable refuses them, so they only run clean (#599 review).
@@ -28,10 +31,14 @@ WL_IFB="${WL_IFB:-yb-ifb}"
 # (at 25 Gbit/s, 1 ms of 1500-byte frames is about 2,100 packets).
 WL_NETEM_LIMIT="${WL_NETEM_LIMIT:-100000}"
 WL_TOL_PCT="${WL_TOL_PCT:-20}"
+# Where a host keeps its NIC's receive features as they were before wl_setup
+# (one file per device), so a later run or teardown.sh can restore them after
+# an abort: "<feature>=<on|off> ...".
+WL_STATE="${WL_STATE:-/run/yipbench-wl}"
 # Receive-side features that join frames before tc ingress.
 WL_RX_FEATURES=(gro rx-gro-list rx-udp-gro-forwarding rx-gro-hw lro)
 WL_RX_KNAMES=(generic-receive-offload rx-gro-list rx-udp-gro-forwarding rx-gro-hw large-receive-offload)
-declare -A WL_NIC WL_SAVED
+declare -gA WL_NIC WL_SAVED WL_TXNIC
 
 # wl_nic <host fn> <peer ip>: the interface <host> reaches <peer> through.
 wl_nic() {
@@ -48,33 +55,52 @@ wl_loss_capable() {
     ! grep -qE '^(driver=(xdp|dpdk)|xdp_ifname=)' <<<"${2:-}"
 }
 
-# wl_offloads <host fn> <dev>: "<feature>=<on|off|absent>" for WL_RX_KNAMES.
+# wl_offloads <host fn> <dev>: "<feature>=<value>" for WL_RX_KNAMES, the value
+# as ethtool -k prints it (on / off), or NA where it can't be read. Only an
+# explicit "off" counts as off anywhere in this file.
 wl_offloads() {
-    "$1" "ethtool -k $2" | awk -v want="${WL_RX_KNAMES[*]}" '
-        BEGIN { n = split(want, w, " "); for (i = 1; i <= n; i++) s[w[i]] = "absent" }
-        { k = $1; sub(/:$/, "", k); if (k in s) s[k] = $2 }
+    { "$1" "ethtool -k $2" 2>/dev/null || true; } | awk -v want="${WL_RX_KNAMES[*]}" '
+        BEGIN { n = split(want, w, " "); for (i = 1; i <= n; i++) s[w[i]] = "NA" }
+        { k = $1; sub(/:$/, "", k); if ((k in s) && ($2 == "on" || $2 == "off")) s[k] = $2 }
         END { for (i = 1; i <= n; i++) printf "%s%s=%s", (i > 1 ? " " : ""), w[i], s[w[i]] }'
 }
 
+# wl_offloads_off <offloads line>: true only if every feature reads "off".
+wl_offloads_off() {
+    local kv n=0
+    for kv in $1; do [ "${kv#*=}" = off ] || return 1; n=$((n + 1)); done
+    [ "$n" = "${#WL_RX_KNAMES[@]}" ]
+}
+
 # wl_setup <rx host fn> <tx ip>: on the receiver, every WL_RX_FEATURES off
-# (the old values kept for wl_teardown, then read back: any still on fails),
-# an ifb, and an ingress u32 filter sending everything from <tx ip> through
-# it. netem goes on with wl_shape.
+# (the old values kept for wl_teardown, here and in WL_STATE on the host, then
+# read back: anything not explicitly off fails), an ifb, and an ingress u32
+# filter sending everything from <tx ip> through it. netem goes on with
+# wl_shape. A feature whose old value can't be read fails too: it could not
+# be put back.
 wl_setup() {
-    local h="$1" src="$2" dev i args="" st
+    local h="$1" src="$2" dev i args="" st saved
     dev="$(wl_nic "$h" "$src")"; [ -n "$dev" ] || { echo "wl_setup: no route to $src" >&2; return 1; }
     WL_NIC["$h"]="$dev"
-    [ -n "${WL_SAVED[$h]:-}" ] || WL_SAVED["$h"]="$(wl_offloads "$h" "$dev")"
+    # An earlier run that was cut off left the true defaults on the host.
+    saved="$("${h}q" "cat $WL_STATE.$dev 2>/dev/null")"
+    [ -n "$saved" ] || saved="$(wl_offloads "$h" "$dev")"
+    if grep -qE '=NA( |$)' <<<"$saved" || ! grep -qE '=(on|off)' <<<"$saved"; then
+        echo "wl_setup: can't read the receive offloads of $dev ($saved); refusing" >&2
+        unset "WL_NIC[$h]"; return 1
+    fi
+    WL_SAVED["$h"]="$saved"
+    "$h" "[ -e $WL_STATE.$dev ] || printf '%s\n' '$saved' > $WL_STATE.$dev" || { echo "wl_setup: can't record the offloads on the host" >&2; return 1; }
     for i in "${!WL_RX_FEATURES[@]}"; do args+=" ${WL_RX_FEATURES[$i]} off"; done
-    "$h" "ethtool -K $dev$args >/dev/null 2>&1; true"
+    "${h}q" "ethtool -K $dev$args >/dev/null 2>&1; true"
     st="$(wl_offloads "$h" "$dev")"
-    if grep -qE '=on' <<<"$st"; then
-        echo "wl_setup: receive offloads stay on ($st); netem would see joined frames" >&2
+    if ! wl_offloads_off "$st"; then
+        echo "wl_setup: receive offloads not all off ($st); netem would see joined frames" >&2
         return 1
     fi
     "$h" "modprobe ifb numifbs=0 2>/dev/null; ip link del $WL_IFB 2>/dev/null; \
           ip link add $WL_IFB type ifb && ip link set $WL_IFB up && \
-          tc qdisc del dev $dev ingress 2>/dev/null; tc qdisc add dev $dev handle ffff: ingress && \
+          { tc qdisc del dev $dev ingress 2>/dev/null; true; } && tc qdisc add dev $dev handle ffff: ingress && \
           tc filter add dev $dev parent ffff: protocol ip prio 1 u32 match ip src $src/32 \
              action mirred egress redirect dev $WL_IFB && \
           tc qdisc add dev $WL_IFB root handle 1: netem limit $WL_NETEM_LIMIT loss 0%"
@@ -86,48 +112,88 @@ wl_shape() {
     "$1" "tc qdisc change dev $WL_IFB root handle 1: netem limit $WL_NETEM_LIMIT loss $spec"
 }
 
-# wl_teardown <rx host fn>: filter, ifb and netem gone, offloads as before.
+# wl_teardown <rx host fn>: filter, ifb and netem gone, offloads as they were
+# before wl_setup; then reads all of it back. Returns 1 (and says what is left)
+# unless the host is confirmed clean: the next tunnel's clean numbers would be
+# measured with the loss set-up in place. Without a wl_setup in this process
+# (teardown.sh, after an abort) it takes the device and old values from
+# WL_STATE on the host.
 wl_teardown() {
-    local h="$1" dev="${WL_NIC[$1]:-}" kv k v args="" i
-    [ -n "$dev" ] || return 0
-    for kv in ${WL_SAVED[$h]:-}; do
+    local h="$1" dev="${WL_NIC[$1]:-}" saved="${WL_SAVED[$1]:-}" kv k v i args="" st bad=""
+    if [ -z "$dev" ]; then
+        read -r dev saved <<<"$("${h}q" "for f in $WL_STATE.*; do [ -e \"\$f\" ] || continue; d=\${f##*.}; \
+            [ -e /sys/class/net/\$d ] && { echo \$d \$(cat \"\$f\"); break; }; done")"
+    fi
+    for kv in $saved; do
         k="${kv%%=*}"; v="${kv#*=}"
         for i in "${!WL_RX_KNAMES[@]}"; do
-            [ "${WL_RX_KNAMES[$i]}" = "$k" ] && [ "$v" = on ] && args+=" ${WL_RX_FEATURES[$i]} on"
+            [ "${WL_RX_KNAMES[$i]}" = "$k" ] && [[ "$v" == on || "$v" == off ]] && args+=" ${WL_RX_FEATURES[$i]} $v"
         done
     done
-    "${h}q" "tc qdisc del dev $dev ingress 2>/dev/null; ip link del $WL_IFB 2>/dev/null; \
-             ${args:+ethtool -K $dev$args >/dev/null 2>&1;} true" >/dev/null 2>&1 || true
+    "${h}q" "ip link del $WL_IFB 2>/dev/null; ${dev:+tc qdisc del dev $dev ingress 2>/dev/null;} \
+             ${args:+ethtool -K $dev$args >/dev/null 2>&1;} true" >/dev/null 2>&1
+    st="$("${h}q" "if ip link show $WL_IFB >/dev/null 2>&1; then echo ifb=present; else echo ifb=absent; fi; \
+         ${dev:+if tc qdisc show dev $dev | grep -q 'qdisc ingress ffff:'; then echo ingress=present; else echo ingress=absent; fi;} echo checked")"
+    grep -q '^checked$' <<<"$st" || bad+=" unreachable"
+    grep -q '^ifb=present' <<<"$st" && bad+=" ifb"
+    grep -q '^ingress=present' <<<"$st" && bad+=" ingress"
+    if [ -n "$dev" ] && [ -n "$saved" ] && [ "$(wl_offloads "$h" "$dev")" != "$saved" ]; then
+        bad+=" offloads($(wl_offloads "$h" "$dev"), want $saved)"
+    fi
+    if [ -n "$bad" ]; then
+        echo "wl_teardown: $h${dev:+ ($dev)} not clean:$bad" >&2
+        return 1
+    fi
+    [ -z "$dev" ] || "${h}q" "rm -f $WL_STATE.$dev"
     unset "WL_NIC[$h]" "WL_SAVED[$h]"
 }
 
-# wl_read <rx host fn>: one line, every counter the check needs, read in one
-# remote call:
-#   sent drop backlog   netem on the ifb (packets; sent counts each frame)
-#   in_pkts in_bytes    what the ingress filter redirected into the ifb (the
-#                       mirred action's counters: before netem, one per skb,
-#                       so a frame GRO joined counts once; the ifb's own
-#                       counters are taken after netem)
-#   rx_dropped rx_missed rx_fifo   the receiving NIC's drops
-#   ena                 sum of the ENA *_allowance_exceeded counters on the
-#                       receiving NIC (AWS shaping drops), NA if not ENA
-#   offloads            the receive features, read back now
-# A counter that can't be read is NA, which voids the step.
+# wl_read <rx host fn>: one line, every receiver counter the check needs, read
+# in one remote call (indices as wl_check uses them):
+#   0 sent 1 drop 2 backlog   netem on the ifb. sent and backlog count a
+#                             joined frame's segments (gso_segs), drop counts
+#                             the skb once
+#   3 in_pkts 4 in_bytes      what the ingress filter redirected into the ifb
+#                             (the mirred action's counters, segments too)
+#   5 ifb_pkts 6 ifb_bytes    what left netem through the ifb (its tx
+#                             counters): one per skb, so a joined frame counts
+#                             once here and as its segments in netem's sent
+#   7 rx_dropped 8 rx_missed 9 rx_fifo   the receiving NIC's drops
+#   10 ena                    sum of the ENA *_allowance_exceeded counters on
+#                             the receiving NIC (AWS shaping drops), NA-not-ena
+#                             if the driver is another, NA if ethtool can't say
+# then "|" and the receive features, read back now. A counter that can't be
+# read is NA, which voids the step.
+WL_READ_REMOTE='st() { v=$(cat /sys/class/net/$1/statistics/$2 2>/dev/null) && echo $v || echo NA; }
+  ena() { drv=$(ethtool -i $1 2>/dev/null | sed -n "s/^driver: //p")
+    if [ -z "$drv" ]; then echo NA
+    elif [ "$drv" = ena ]; then ethtool -S $1 2>/dev/null | awk "/allowance_exceeded:/ { s += \$2; n++ } END { print (n ? s : \"NA\") }"
+    else echo NA-not-ena; fi; }'
 wl_read() {
     local h="$1" dev="${WL_NIC[$1]:-}" c o
-    c="$("$h" "dev=$dev; ifb=$WL_IFB
-      st() { v=\$(cat /sys/class/net/\$1/statistics/\$2 2>/dev/null) && echo \$v || echo NA; }
+    c="$("${h}q" "dev=$dev; ifb=$WL_IFB; $WL_READ_REMOTE
       q=\$(tc -s qdisc show dev \$ifb | awk '/^qdisc netem/ {r = 1} r && /Sent/ { s = \$4; match(\$0, /dropped [0-9]+/); d = substr(\$0, RSTART + 8, RLENGTH - 8) }
             r && /backlog/ { b = \$3; sub(/p/, \"\", b); print s, d, b; exit }')
       [ -n \"\$q\" ] || q='NA NA NA'
-      if ethtool -i \$dev 2>/dev/null | grep -q '^driver: ena'; then
-        e=\$(ethtool -S \$dev 2>/dev/null | awk '/allowance_exceeded:/ { s += \$2; n++ } END { print (n ? s : \"NA\") }')
-      else e=NA-not-ena; fi
       m=\$(tc -s filter show dev \$dev parent ffff: | awk '/mirred/ {r = 1} r && /Sent/ { print \$4, \$2; exit }')
       [ -n \"\$m\" ] || m='NA NA'
-      echo \$q \$m \$(st \$dev rx_dropped) \$(st \$dev rx_missed_errors) \$(st \$dev rx_fifo_errors) \$e")"
+      echo \$q \$m \$(st \$ifb tx_packets) \$(st \$ifb tx_bytes) \$(st \$dev rx_dropped) \$(st \$dev rx_missed_errors) \$(st \$dev rx_fifo_errors) \$(ena \$dev)")"
+    [ -n "$c" ] || c="NA NA NA NA NA NA NA NA NA NA NA"
     o="$(wl_offloads "$h" "$dev")"
     printf '%s|%s\n' "$c" "${o// /|}"
+}
+
+# wl_read_tx <tx host fn> <rx ip>: the sender's own drops on the way out, one
+# line: "<root qdisc drops> <NIC tx_dropped> <ENA allowance sum>" (NA for any
+# it can't read, NA-not-ena as in wl_read). A sender that drops before the
+# wire (a full qdisc, AWS shaping on its NIC) loses packets netem never saw.
+wl_read_tx() {
+    local h="$1" dev="${WL_TXNIC[$1]:-}" c
+    if [ -z "$dev" ]; then dev="$(wl_nic "$h" "$2")"; WL_TXNIC["$h"]="$dev"; fi
+    c="$("${h}q" "dev=$dev; $WL_READ_REMOTE
+      q=\$(tc -s qdisc show dev \$dev | awk '/^qdisc/ { r = (\$0 ~ / root/) } r && /Sent/ { match(\$0, /dropped [0-9]+/); print substr(\$0, RSTART + 8, RLENGTH - 8); exit }')
+      echo \${q:-NA} \$(st \$dev tx_dropped) \$(ena \$dev)")"
+    echo "${c:-NA NA NA}"
 }
 
 # wl_min_packets / wl_sd_factor / wl_check_rate: the same rules as
@@ -149,49 +215,108 @@ wl_check_rate() { # <stated %> <measured %> <packets> <factor>
     local min; min="$(wl_min_packets "$1" "$4")"
     awk -v s="$1" -v m="$2" -v n="$3" -v f="$4" -v rel="$WL_TOL_PCT" -v min="$min" 'BEGIN {
         if (m == "NA" || n + 0 < min + 0) { print "INVALID"; exit }
+        if (s + 0 == 0) { print (m + 0 == 0 ? "ok" : "INVALID"); exit }
         p = s / 100; tol = s * rel / 100; sd4 = 400 * f * sqrt(p * (1 - p) / n); if (sd4 > tol) tol = sd4
         d = m - s; if (d < 0) d = -d; print (d <= tol ? "ok" : "INVALID") }'
 }
 
-# wl_check <before> <after> <stated loss %> <netem spec>: what netem did
-# between two wl_read lines. Sets
+# wl_check <before> <after> <stated loss %> <netem spec> [<tx before> <tx after>]:
+# what netem did between two wl_read lines (and, given the sender's wl_read_tx
+# lines, what the sender dropped). Sets
 #   WL_LOSS WL_PACKETS  netem's measured loss % and the packets it took in
-#   WL_IN WL_SKB        packets that entered the ifb, mean bytes per packet
+#   WL_IN               packets the filter redirected into the ifb
+#   WL_SKB              mean bytes per packet leaving netem
 #   WL_DROPS            receiver NIC drops plus ENA allowance drops (outside netem)
+#   WL_TXDROPS          the sender's qdisc, NIC and ENA allowance drops
 #   WL_OFFLOADS         the receive features at the end
+#   WL_CHECKED          the checks that were made, comma-separated
 #   WL_WHY              what failed, space-separated, "-" if nothing
 #   WL_VALID            true / false
-# Batches: the mean must be at most one frame (MTU + 14; the ifb counts
-# without the Ethernet header, so this is loose), and netem may not see more
-# packets than entered the ifb (it counts a joined frame's segments).
+# Joined frames ("batches"): netem counts a joined frame's segments, the ifb
+# one packet per skb, so netem may not send more than left the ifb (beyond a
+# few in flight between the two), and the mean leaving it must be at most one
+# frame (MTU + 14). Packets the filter redirected that netem did not take in
+# ("not-seen-by-netem") were lost on the way to it.
 wl_check() {
-    local -a b a
+    local -a b a tb ta
     read -r -a b <<<"${1%%|*}"; read -r -a a <<<"${2%%|*}"
-    local stated="$3" spec="$4" i bad="" mtu="${WL_MTU:-1500}"
+    local stated="$3" spec="$4" i bad="" mtu="${WL_MTU:-1500}" checked="loss,min-packets,batches,not-seen-by-netem,rx-drops,offloads"
     WL_OFFLOADS="${2#*|}"; WL_OFFLOADS="${WL_OFFLOADS//|/ }"
-    WL_LOSS=NA WL_PACKETS=0 WL_IN=NA WL_SKB=NA WL_DROPS=NA
-    for i in 0 1 3 4 5 6 7; do [[ "${a[$i]}" =~ ^[0-9]+$ && "${b[$i]}" =~ ^[0-9]+$ ]] || bad+=" counters"; done
+    WL_LOSS=NA WL_PACKETS=0 WL_IN=NA WL_SKB=NA WL_DROPS=NA WL_TXDROPS=NA
+    for i in 0 1 2 3 4 5 6 7 8 9; do [[ "${a[$i]:-}" =~ ^[0-9]+$ && "${b[$i]:-}" =~ ^[0-9]+$ ]] || { bad+=" counters"; break; }; done
     if [ -z "$bad" ]; then
-        local sent=$((a[0] - b[0])) drop=$((a[1] - b[1]))
+        local sent=$((a[0] - b[0])) drop=$((a[1] - b[1])) ifb=$((a[5] - b[5])) backlog=$((a[2] - b[2]))
         WL_PACKETS=$((sent + drop)); WL_IN=$((a[3] - b[3]))
         [ "$WL_PACKETS" -gt 0 ] && WL_LOSS="$(awk -v d="$drop" -v o="$WL_PACKETS" 'BEGIN { printf "%.3f", 100 * d / o }')"
-        [ "$WL_IN" -gt 0 ] && WL_SKB=$(((a[4] - b[4]) / WL_IN))
-        WL_DROPS=$((a[5] - b[5] + a[6] - b[6] + a[7] - b[7]))
-        if [[ "${a[8]}" =~ ^[0-9]+$ && "${b[8]}" =~ ^[0-9]+$ ]]; then
-            WL_DROPS=$((WL_DROPS + a[8] - b[8]))
-        elif [ "${a[8]}" != NA-not-ena ]; then
+        [ "$ifb" -gt 0 ] && WL_SKB=$(((a[6] - b[6]) / ifb))
+        WL_DROPS=$((a[7] - b[7] + a[8] - b[8] + a[9] - b[9]))
+        if [[ "${a[10]:-}" =~ ^[0-9]+$ && "${b[10]:-}" =~ ^[0-9]+$ ]]; then
+            WL_DROPS=$((WL_DROPS + a[10] - b[10])); checked+=",ena-rx"
+        elif [ "${a[10]:-}" != NA-not-ena ] || [ "${b[10]:-}" != NA-not-ena ]; then
             bad+=" counters"
         fi
         [ "$WL_DROPS" = 0 ] || bad+=" drops-outside-netem"
-        if [ "$WL_SKB" = NA ] || [ "$WL_SKB" -gt $((mtu + 14)) ] \
-            || [ "$WL_PACKETS" -gt $((WL_IN + WL_IN / 200 + 64 + a[2])) ]; then
+        if [ "$WL_SKB" = NA ] || [ "$WL_SKB" -gt $((mtu + 14)) ] || [ "$sent" -gt $((ifb + ifb / 1000 + 64)) ]; then
             bad+=" batches"
         fi
+        [ "$WL_IN" -gt $((WL_PACKETS + backlog + WL_IN / 1000 + 64)) ] && bad+=" not-seen-by-netem"
         [ "$(wl_check_rate "$stated" "$WL_LOSS" "$WL_PACKETS" "$(wl_sd_factor "$spec")")" = ok ] || bad+=" loss"
     fi
-    grep -q '=on' <<<"$WL_OFFLOADS" && bad+=" offloads"
-    WL_WHY="${bad# }"; [ -n "$WL_WHY" ] || WL_WHY=-
+    if [ $# -ge 6 ]; then
+        checked+=",tx-drops"
+        read -r -a tb <<<"$5"; read -r -a ta <<<"$6"
+        if [[ "${ta[0]:-}" =~ ^[0-9]+$ && "${tb[0]:-}" =~ ^[0-9]+$ && "${ta[1]:-}" =~ ^[0-9]+$ && "${tb[1]:-}" =~ ^[0-9]+$ ]]; then
+            WL_TXDROPS=$((ta[0] - tb[0] + ta[1] - tb[1]))
+            if [[ "${ta[2]:-}" =~ ^[0-9]+$ && "${tb[2]:-}" =~ ^[0-9]+$ ]]; then
+                WL_TXDROPS=$((WL_TXDROPS + ta[2] - tb[2])); checked+=",ena-tx"
+            elif [ "${ta[2]:-}" != NA-not-ena ] || [ "${tb[2]:-}" != NA-not-ena ]; then
+                bad+=" counters"
+            fi
+            [ "$WL_TXDROPS" = 0 ] || bad+=" sender-drops"
+        else
+            bad+=" counters"
+        fi
+    fi
+    wl_offloads_off "$WL_OFFLOADS" || bad+=" offloads"
+    WL_CHECKED="$checked"
+    WL_WHY="$(tr ' ' '\n' <<<"$bad" | awk 'NF && !s[$0]++' | paste -sd' ')"; [ -n "$WL_WHY" ] || WL_WHY=-
     if [ "$WL_WHY" = - ]; then WL_VALID=true; else WL_VALID=false; fi
+}
+
+# wl_fill_start <tx host fn> <rx host fn> <rx ip> <packets> <seconds>: probe
+# traffic for a step, outside any tunnel, so that netem draws enough packets
+# for its rate to be judged even when a tunnel is slow (or carries nothing,
+# when every TCP run of the step failed). The same for every contender.
+# Returns at once; wl_fill_wait blocks until the sender is done.
+WL_FILL_PORT="${WL_FILL_PORT:-5398}"
+wl_fill_start() {
+    local tx="$1" rx="$2" ip="$3" n="$4" secs="$5"
+    "${rx}q" "(timeout $((secs + 10)) python3 -c '
+import socket
+s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM); s.bind((\"\", $WL_FILL_PORT)); s.settimeout(3.0)
+try:
+    while True: s.recv(64)
+except socket.timeout: pass
+' >/dev/null 2>&1 &)"
+    "${tx}q" "rm -f /tmp/yb-fill.done; (python3 -c '
+import socket, time
+n, secs = $n, $secs
+s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM); t0 = time.monotonic()
+for i in range(n):
+    s.sendto(i.to_bytes(4, \"big\") + b\"f\" * 60, (\"$ip\", $WL_FILL_PORT))
+    if i % 20 == 0:
+        ahead = t0 + i * secs / n - time.monotonic()
+        if ahead > 0: time.sleep(ahead)
+' >/dev/null 2>&1; touch /tmp/yb-fill.done) >/dev/null 2>&1 &"
+}
+wl_fill_wait() { # <tx host fn> <seconds at most>
+    "${1}q" "for i in \$(seq 1 $((2 * $2))); do [ -e /tmp/yb-fill.done ] && exit 0; sleep 0.5; done; exit 1" >/dev/null
+}
+# wl_fill_packets <stated %> <spec>: how many: twice the minimum the step
+# needs, and never under 2,000.
+wl_fill_packets() {
+    local m; m="$(wl_min_packets "$1" "$(wl_sd_factor "$2")")"
+    echo $(( 2 * m > 2000 ? 2 * m : 2000 ))
 }
 
 # wl_probe <tx host fn> <rx host fn> <rx ip> <packets> <pps>: a sequenced UDP
@@ -232,4 +357,28 @@ for i in range(n):
 ' $ip $WL_PROBE_PORT $n $pps"
     out="$("$rx" "for i in \$(seq 1 40); do grep -q lost_pct $WL_PROBE_OUT 2>/dev/null && break; sleep 0.25; done; cat $WL_PROBE_OUT")"
     echo "$out"
+}
+
+# wl_probe_check <probe line> <stated %> <spec> <burst len or "-">: "ok" or
+# "INVALID:<what>" for a calibration probe: the loss it saw against the stated
+# rate (wl_check_rate; a stated 0% must lose nothing), and for a burst spec
+# the mean burst length within four standard deviations of the stated one
+# (a run length is geometric: sd = sqrt(1 - r) / r with r = 1 / length, over
+# the number of bursts seen).
+wl_probe_check() {
+    local p="$1" stated="$2" spec="$3" blen="$4" lost n bursts mb why=""
+    lost="$(grep -oE 'lost_pct=[0-9.]+' <<<"$p" | cut -d= -f2)"
+    n="$(grep -oE 'received=[0-9]+' <<<"$p" | cut -d= -f2)"
+    bursts="$(grep -oE 'bursts=[0-9]+' <<<"$p" | cut -d= -f2)"
+    mb="$(grep -oE 'mean_burst=[0-9.]+' <<<"$p" | cut -d= -f2)"
+    if [ -z "$lost" ] || [ -z "$n" ]; then echo "INVALID:no-probe-result"; return; fi
+    n="$(awk -v r="$n" -v l="$lost" 'BEGIN { printf "%d", (l < 100) ? r / (1 - l / 100) : 0 }')"
+    [ "$(wl_check_rate "$stated" "$lost" "$n" "$(wl_sd_factor "$spec")")" = ok ] || why+="loss,"
+    if [ "$blen" != - ]; then
+        awk -v m="${mb:-NA}" -v b="${bursts:-0}" -v len="$blen" 'BEGIN {
+            if (m == "NA" || b + 0 < 1) exit 1
+            r = 1 / len; sd = sqrt(1 - r) / r / sqrt(b); d = m - len; if (d < 0) d = -d
+            exit !(d <= 4 * sd) }' || why+="burst-length,"
+    fi
+    if [ -z "$why" ]; then echo ok; else echo "INVALID:${why%,}"; fi
 }

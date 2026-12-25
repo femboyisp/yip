@@ -228,8 +228,8 @@ up_amneziawg() {
 down_amneziawg() { stop_units amneziawg; Aq "ip link del yb-awg 2>/dev/null"; Bq "ip link del yb-awg 2>/dev/null"; }
 
 # ── OpenVPN (static key, UDP, AES-256-GCM) ──────────────────────────────────
-_ovpn() { # host-fn local remote remote-host tls-role peer-fingerprint
-    run_unit "$1" "yb-openvpn-${1,,}" openvpn --dev yb-ovpn --dev-type tun --proto udp \
+_ovpn() { # host-fn local remote remote-host tls-role peer-fingerprint [dco flag]
+    run_unit "$1" "yb-openvpn-${1,,}" openvpn ${7:-} --dev yb-ovpn --dev-type tun --proto udp \
         --lport "$OVPN_PORT" --rport "$OVPN_PORT" --remote "$4" --ifconfig "$2" "$3" \
         "--$5" --dh none --cert "$ETC/openvpn/cert.pem" --key "$ETC/openvpn/key.pem" \
         --peer-fingerprint "$6" --data-ciphers AES-256-GCM --tun-mtu "$OVERLAY_MTU" \
@@ -244,14 +244,34 @@ _ovpn_cert() { # host-fn → prints the certificate's SHA-256 fingerprint
             -keyout key.pem -out cert.pem -days 30 -subj /CN=yb-${1,,} 2>/dev/null; } && \
         chmod 600 key.pem && openssl x509 -in cert.pem -noout -fingerprint -sha256 | cut -d= -f2"
 }
+# OpenVPN 2.6 moves the data channel into the kernel (DCO) when the ovpn-dco
+# module is there, which changes what is measured. The matrix runs it in user
+# space, as the runs before: --disable-dco where this OpenVPN knows the option
+# (older ones have no DCO), and the device read back: a DCO device fails the
+# start rather than being measured as something else.
+# ovpn_dco_flag <host-fn>: "--disable-dco" if that host's OpenVPN takes it.
+ovpn_dco_flag() { "${1}q" "openvpn --help 2>&1" | grep -q -- '--disable-dco' && echo --disable-dco; true; }
+# ovpn_dco_state <host-fn>: on if yb-ovpn is a kernel (DCO) device, off if a
+# tun device, NA if it can't tell.
+ovpn_dco_state() {
+    "${1}q" "ip -d link show yb-ovpn 2>/dev/null" | awk 'NR > 1 && /(^|[[:space:]])tun type tun/ { t = 1 }
+        NR > 1 && /(^|[[:space:]])ovpn(-dco)?([[:space:]]|$)/ { d = 1 }
+        END { print d ? "on" : (t ? "off" : "NA") }'
+}
 up_openvpn() {
-    local fp_a fp_b
+    local fp_a fp_b fa fb sa sb
     fp_a=$(_ovpn_cert A) && fp_b=$(_ovpn_cert B) || return 1
-    _ovpn A "$OVPN_A" "$OVPN_B" "$HOST_B" tls-server "$fp_b"
-    _ovpn B "$OVPN_B" "$OVPN_A" "$HOST_A" tls-client "$fp_a"
+    fa="$(ovpn_dco_flag A)"; fb="$(ovpn_dco_flag B)"
+    _ovpn A "$OVPN_A" "$OVPN_B" "$HOST_B" tls-server "$fp_b" "$fa"
+    _ovpn B "$OVPN_B" "$OVPN_A" "$HOST_A" tls-client "$fp_a" "$fb"
     OVL_A=$OVPN_A OVL_B=$OVPN_B
     reach "$OVL_B" || return 1
-    fact openvpn "version=$(Aq 'openvpn --version | head -1 | cut -d" " -f1-2') mtu=$(mtu_of A yb-ovpn) cipher=AES-256-GCM mode=p2p-tls-peer-fingerprint"
+    sa="$(ovpn_dco_state A)"; sb="$(ovpn_dco_state B)"
+    if [[ "$sa" != off || "$sb" != off ]]; then
+        warn "openvpn: data channel offload (DCO) is not off (A=$sa B=$sb); not measuring it as user-space OpenVPN"
+        return 1
+    fi
+    fact openvpn "version=$(Aq 'openvpn --version | head -1 | cut -d" " -f1-2') mtu=$(mtu_of A yb-ovpn) cipher=AES-256-GCM mode=p2p-tls-peer-fingerprint dco=off-userspace($( [[ -n "$fa" ]] && echo disable-dco || echo no-dco-in-this-version)),read-back-tun"
 }
 down_openvpn() { stop_units openvpn; }
 

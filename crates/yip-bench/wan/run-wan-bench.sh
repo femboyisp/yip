@@ -21,7 +21,12 @@
 #      lossy link does: the fair headline. CSV profiles: loss_/burst_ for "ab",
 #      sloss_/sburst_ for "both".
 #      PROBE_N (20000), PROBE_PPS (4000): the sequenced probe that measures
-#      netem's loss and mean burst length per step, and the path's own loss.
+#      netem's loss and mean burst length per step (checked against the
+#      spec: netem-calibration.tsv), and, per contender and sweep, the path's
+#      own loss (one retry; a path that still loses packets voids the sweep).
+#      FILL_S (20): every loss step also carries probe traffic outside the
+#      tunnel for FILL_S seconds (wl_fill_start), so netem draws enough
+#      packets to judge its rate even for a slow tunnel.
 #
 # Loss goes on the receiver's ingress (loss-lib.sh): an ifb behind a u32
 # filter on the peer's address, with GRO, LRO and their relatives off on the
@@ -30,9 +35,12 @@
 # the NIC's defaults). Each step is checked: netem's measured loss against the
 # stated rate, no joined packets, nothing dropped outside netem (NIC drops,
 # ENA allowance counters, the probe's path loss at 0%), receive offloads still
-# off, enough packets. A failing step is voided: its numbers are not written,
-# and netem-raw.tsv says why. Contenders that take frames in the driver
-# (AF_XDP) bypass tc ingress and run clean only.
+# off, enough packets, and on the sender: no qdisc, NIC or ENA allowance
+# drops. A failing step is voided: its numbers are not written, and
+# netem-raw.tsv says why (and which checks were made). Contenders that take
+# frames in the driver (AF_XDP) bypass tc ingress and run clean only. If the
+# loss set-up can't be removed and confirmed gone, the run stops: the next
+# tunnel's clean numbers would be measured with it in place.
 SUITE_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # shellcheck source=lib.sh
 . "$SUITE_DIR/lib.sh"
@@ -58,26 +66,8 @@ IPERF_PORT=5201
 read -r -a RUN_TUNNELS <<<"${ONLY:-${TUNNELS[*]}}"
 
 LOSS_DIRS="${LOSS_DIRS:-ab both}"
-PROBE_N="${PROBE_N:-20000}" PROBE_PPS="${PROBE_PPS:-4000}"
+PROBE_N="${PROBE_N:-20000}" PROBE_PPS="${PROBE_PPS:-4000}" FILL_S="${FILL_S:-20}"
 for m in $LOSS_DIRS; do [[ "$m" == ab || "$m" == both ]] || die "LOSS_DIRS: unknown mode $m (ab, both)"; done
-
-TS="$(date -u +%Y%m%dT%H%M%SZ)"
-RESULTS_DIR="$SUITE_DIR/results/$TS"; mkdir -p "$RESULTS_DIR"
-CSV_FILE="$RESULTS_DIR/wan.csv"; echo "$CSV_HEADER" > "$CSV_FILE"
-FACTS_FILE="$RESULTS_DIR/facts.txt"
-[[ -f "$SUITE_DIR/results/.facts" ]] && cp "$SUITE_DIR/results/.facts" "$FACTS_FILE"
-fact run "dur_s=$DUR udp_dur_s=$UDP_DUR udp_rate=${UDP_RATE/#0/unlimited} udp_streams=$UDP_STREAMS ping_count=$PING_COUNT ping_interval_s=$PING_INTERVAL repeats=$REPEATS loss_steps=${LOSS_STEPS[*]// /,} burst_steps=${BURST_STEPS[*]// /,} burst_len=$BURST_LEN"
-RAW_FILE="$RESULTS_DIR/netem-raw.tsv"
-printf 'tunnel\tmode\tstep\tdirection\tstated_pct\tspec\tbefore\tafter\tloss_pct\tpackets\tin\tbytes_per_packet\tdrops_outside_netem\toffloads\tinvalid_why\n' >"$RAW_FILE"
-CAL_FILE="$RESULTS_DIR/netem-calibration.tsv"
-printf 'mode\tdirection\tstep\tspec\tprobe\n' >"$CAL_FILE"
-# What was measured, with no addresses or keys.
-for h in A B; do
-    nic="$(wl_nic "$h" "$([[ $h == A ]] && echo "$EP_B" || echo "$EP_A")")"
-    fact "loss_$h" "kernel=$("$h" 'uname -r') nic_driver=$("$h" "ethtool -i $nic" | sed -n 's/^driver: //p') rx_offload_defaults=$(wl_offloads "$h" "$nic" | tr ' ' ',') instance=$("${h}q" 'T=$(curl -s -m 2 -X PUT http://169.254.169.254/latest/api/token -H "X-aws-ec2-metadata-token-ttl-seconds: 60"); curl -s -m 2 -H "X-aws-ec2-metadata-token: $T" http://169.254.169.254/latest/meta-data/instance-type')"
-done
-fact loss "placement=receiver-ingress-ifb dirs=${LOSS_DIRS// /,} netem_limit=$WL_NETEM_LIMIT probe=${PROBE_N}x${PROBE_PPS}pps harness_sha=$(cd "$REPO_ROOT" && git rev-parse HEAD 2>/dev/null || echo unknown)"
-log "results -> $RESULTS_DIR (loss on the receiver's ingress, sweeps: $LOSS_DIRS)"
 
 iperf_up()   { B "systemctl stop yipbench-iperf 2>/dev/null; systemctl reset-failed yipbench-iperf 2>/dev/null; \
                   systemd-run --unit=yipbench-iperf --collect iperf3 -s -p $IPERF_PORT >/dev/null"; sleep 1; }
@@ -85,8 +75,15 @@ iperf_down() { Bq "systemctl stop yipbench-iperf 2>/dev/null"; }
 
 # loss_dirs <mode>: the receivers, as "<host fn>:<sender endpoint>" pairs.
 loss_dirs() { if [[ "$1" == both ]]; then echo "B:$EP_A A:$EP_B"; else echo "B:$EP_A"; fi; }
+# dir_tx <rx host fn>: "<tx host fn> <rx endpoint>" for that direction.
+dir_tx() { if [[ "$1" == B ]]; then echo "A $EP_B"; else echo "B $EP_A"; fi; }
+dir_name() { if [[ "$1" == B ]]; then echo A-B; else echo B-A; fi; }
 loss_setup()    { local d; for d in $(loss_dirs "$1"); do wl_setup "${d%%:*}" "${d#*:}" || return 1; done; }
-loss_teardown() { wl_teardown B; wl_teardown A; }
+# Both hosts, whatever the mode; fails unless both are confirmed clean.
+loss_teardown() { local rc=0; wl_teardown B || rc=1; wl_teardown A || rc=1; return $rc; }
+loss_teardown_or_stop() {
+    loss_teardown || die "the loss set-up (ingress filter, ifb or receive offloads) could not be removed and confirmed gone; stopping: the next tunnel's clean numbers would be wrong"
+}
 loss_shape()    { local d; for d in $(loss_dirs "$1"); do wl_shape "${d%%:*}" "$2" || return 1; done; }
 # netem gemodel for an average loss of $1 % in bursts of $BURST_LEN packets:
 # r = 1/BURST_LEN (bad -> good), p = L*r/(1-L) (good -> bad), all lost in bad.
@@ -100,8 +97,7 @@ wire_up() { A "nft delete table inet ybwire 2>/dev/null; nft add table inet ybwi
     nft add rule inet ybwire out ip daddr $HOST_B counter"; }
 wire_bytes() { Aq "nft list chain inet ybwire out" | awk '/counter/{for(i=1;i<NF;i++) if($i=="bytes") print $(i+1)}'; }
 wire_down() { Aq "nft delete table inet ybwire 2>/dev/null"; }
-cleanup() { loss_teardown; wire_down; iperf_down; for t in "${RUN_TUNNELS[@]}"; do down_tunnel "$t"; done; }
-trap cleanup EXIT
+cleanup() { loss_teardown || warn "loss set-up not confirmed gone at exit; run teardown.sh"; wire_down; iperf_down; for t in "${RUN_TUNNELS[@]}"; do down_tunnel "$t"; done; }
 
 jget() {
     python3 -c '
@@ -118,10 +114,14 @@ rnd() { awk -v v="$1" -v s="$2" -v dv="${3:-1}" 'BEGIN{printf "%.*f", s, v/dv}';
 has_icmp() { [[ "$1" != openziti ]]; }
 
 # ── measurements ────────────────────────────────────────────────────────────
-# tcp_runs <dst> <streams>: REPEATS iperf3 runs, one "mbit_s wire_cost" line
-# each (wire_cost NA without the nftables counter); failed runs are skipped.
+# tcp_runs <tunnel> <dst> <streams>: REPEATS iperf3 runs, one "mbit_s
+# wire_cost" line each (wire_cost NA without the nftables counter); failed
+# runs are skipped. Why one failed goes to results/.tcp-fail.log (git-ignored,
+# never published), with the tunnel's name and no addresses (tcp_fail_note).
+TCP_FAIL_LOG="$SUITE_DIR/results/.tcp-fail.log"
+tcp_fail_note() { echo "$(date -u +%FT%TZ) $(scrub_addrs "$*")" >> "$TCP_FAIL_LOG"; }
 tcp_runs() {
-    local i j w0 w1 rx mbps
+    local i j w0 w1 rx mbps t="$1"; shift
     for i in $(seq 1 "$REPEATS"); do
         w0="$(wire_bytes)"
         j="$(A "timeout $((DUR + 30)) iperf3 -c $1 -p $IPERF_PORT -t $DUR -P $2 -J 2>/dev/null")"
@@ -129,16 +129,14 @@ tcp_runs() {
         mbps="$(jget end.sum_received.bits_per_second <<<"$j" 2>/dev/null || echo 0)"
         rx="$(jget end.sum_received.bytes <<<"$j" 2>/dev/null || echo 0)"
         if [[ "${rx%.*}" -le 0 ]]; then
-            # Why it failed stays local (iperf3 errors can name hosts).
-            echo "$(date -u +%FT%TZ) $1 P$2: $(jget error <<<"$j" 2>/dev/null || echo "no iperf3 output")" \
-                >> "$SUITE_DIR/results/.tcp-fail.log"
+            tcp_fail_note "$t P$2: $(jget error <<<"$j" 2>/dev/null || echo "no iperf3 output")"
             # A client cut off mid-test can leave the one-shot iperf3 server
             # wedged or gone; the next run gets a fresh one.
             iperf_up
             # Give a tunnel that dropped its connections (a proxying tunnel
             # re-dialling its router) up to 60 s to carry a new one.
             A "for i in \$(seq 1 30); do timeout 2 bash -c '</dev/tcp/$1/$IPERF_PORT' 2>/dev/null && exit 0; sleep 2; done; exit 1" \
-                || echo "$(date -u +%FT%TZ) $1: no TCP connection for 60 s after the failure" >> "$SUITE_DIR/results/.tcp-fail.log"
+                || tcp_fail_note "$t: no TCP connection for 60 s after the failure"
             continue
         fi
         if [[ -n "$w0" && -n "$w1" ]]; then
@@ -159,8 +157,9 @@ median_of() {
 
 tcp_tput() { # <tunnel> <dst> <streams>
     local runs med lo hi
-    runs="$(tcp_runs "$2" "$3")"
-    [[ -n "$runs" ]] || { warn "$1 tcp P$3: no data"; return; }
+    runs="$(tcp_runs "$1" "$2" "$3")"
+    csv_row "$1" tcp_throughput_runs "streams=$3" "of_$REPEATS" "$(grep -c . <<<"$runs")" clean
+    [[ -n "$runs" ]] || { warn "$1 tcp P$3: no data"; csv_row "$1" tcp_throughput_failed "streams=$3" reason "no TCP run completed" clean; return; }
     read -r med lo hi <<<"$(median_of 1 <<<"$runs")"
     csv_row "$1" tcp_throughput     "streams=$3" mbit_s "$(rnd "$med" 1 1e6)" clean
     csv_row "$1" tcp_throughput_min "streams=$3" mbit_s "$(rnd "$lo" 1 1e6)" clean
@@ -264,30 +263,44 @@ cpu_profile() { # <tunnel> <dst>
     log "  $1 CPU (TCP x4): sender ${a_all:-NA}% avg / ${a_peak:-NA}% busiest core; receiver ${b_all:-NA}% / ${b_peak:-NA}%"
 }
 
-# One loss step: in-tunnel loss and RTT (ping), TCP goodput, wire cost. The
-# counters of each direction are read before and after; a step that fails a
-# check in any direction is voided (no numbers written; netem-raw.tsv has the
-# counters and the reason).
+# One loss step: in-tunnel loss and RTT (ping), TCP goodput, wire cost, with
+# probe traffic outside the tunnel alongside (wl_fill_start). The counters of
+# each direction, receiver and sender, are read once before and once after; a
+# step that fails a check in any direction is voided (no numbers written;
+# netem-raw.tsv has the counters, the checks made and the reason).
 loss_step() { # <tunnel> <dst> <profile prefix> <param> <stated %> <netem spec> <mode>
-    local eff p50 p99 runs good lo hi cost d h valid=true why=""
-    local -A before
-    loss_shape "$7" "$6" || { warn "$1 $3 $4: netem would not take '$6'"; return; }
-    for d in $(loss_dirs "$7"); do before[$d]="$(wl_read "${d%%:*}")"; done
+    local eff p50 p99 runs good lo hi cost d h tx rxip dir valid=true why="" n
+    local -A before after txb txa
+    loss_shape "$7" "$6" || { warn "$1 $3 $4: netem would not take '$6'"; csv_row "$1" "${3}_void" "$4" reason "netem-spec" "netem_$4"; return; }
+    n="$(wl_fill_packets "$5" "$6")"
+    for d in $(loss_dirs "$7"); do
+        h="${d%%:*}"; read -r tx rxip <<<"$(dir_tx "$h")"
+        before[$h]="$(wl_read "$h")"; txb[$h]="$(wl_read_tx "$tx" "$rxip")"
+    done
+    for d in $(loss_dirs "$7"); do
+        h="${d%%:*}"; read -r tx rxip <<<"$(dir_tx "$h")"
+        wl_fill_start "$tx" "$h" "$rxip" "$n" "$FILL_S"
+    done
     if has_icmp "$1"; then
         read -r eff p50 p99 <<<"$(ping_stats "$PING_COUNT" "$PING_INTERVAL" "$2")"
     fi
-    runs="$(tcp_runs "$2" 1)"
+    runs="$(tcp_runs "$1" "$2" 1)"
+    for d in $(loss_dirs "$7"); do
+        h="${d%%:*}"; read -r tx rxip <<<"$(dir_tx "$h")"
+        wl_fill_wait "$tx" "$((FILL_S + 30))" || warn "$1 $3 $4: probe traffic did not finish"
+    done
     sleep 1
     for d in $(loss_dirs "$7"); do
-        h="${d%%:*}"
-        wl_check "${before[$d]}" "$(wl_read "$h")" "$5" "$6"
-        local dir; [[ "$h" == B ]] && dir=A-B || dir=B-A
-        if [[ "${PATH_LOSS[$7]:-0}" != 0 ]]; then
-            WL_VALID=false; if [[ "$WL_WHY" == - ]]; then WL_WHY=path-loss; else WL_WHY+=" path-loss"; fi
+        h="${d%%:*}"; read -r tx rxip <<<"$(dir_tx "$h")"; dir="$(dir_name "$h")"
+        after[$h]="$(wl_read "$h")"; txa[$h]="$(wl_read_tx "$tx" "$rxip")"
+        wl_check "${before[$h]}" "${after[$h]}" "$5" "$6" "${txb[$h]}" "${txa[$h]}"
+        if [[ -n "${CAL_BAD[$7|$6]:-}" ]]; then
+            WL_VALID=false; if [[ "$WL_WHY" == - ]]; then WL_WHY=calibration; else WL_WHY+=" calibration"; fi
         fi
-        printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$1" "$7" "$4" "$dir" "$5" "$6" \
-            "${before[$d]%%|*}" "$(wl_read "$h" | cut -d'|' -f1)" "$WL_LOSS" "$WL_PACKETS" "$WL_IN" "$WL_SKB" "$WL_DROPS" "$WL_OFFLOADS" "$WL_WHY" >>"$RAW_FILE"
-        log "  $1 $3 $4 $dir: netem ${WL_LOSS}% of $WL_PACKETS, $WL_SKB B/packet, $WL_DROPS dropped outside netem -> ${WL_WHY}"
+        printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$1" "$7" "$4" "$dir" "$5" "$6" \
+            "${before[$h]%%|*}" "${after[$h]%%|*}" "${txb[$h]}" "${txa[$h]}" "$WL_LOSS" "$WL_PACKETS" "$WL_IN" "$WL_SKB" \
+            "$WL_DROPS" "$WL_TXDROPS" "$WL_OFFLOADS" "$WL_CHECKED" "$WL_WHY" >>"$RAW_FILE"
+        log "  $1 $3 $4 $dir: netem ${WL_LOSS}% of $WL_PACKETS, $WL_SKB B/packet, $WL_DROPS dropped outside netem, $WL_TXDROPS by the sender -> ${WL_WHY}"
         [[ "$WL_VALID" == true ]] || { valid=false; why+=" $dir:${WL_WHY// /,}"; }
     done
     if [[ "$valid" != true ]]; then
@@ -295,15 +308,20 @@ loss_step() { # <tunnel> <dst> <profile prefix> <param> <stated %> <netem spec> 
         csv_row "$1" "${3}_void" "$4" reason "${why# }" "netem_$4"
         return
     fi
+    csv_row "$1" "${3}_runs" "$4" "of_$REPEATS" "$(grep -c . <<<"$runs")" "netem_$4"
+    if [[ -z "$runs" ]]; then
+        warn "  $1 $3 $4: no TCP run completed"
+        csv_row "$1" "${3}_failed" "$4" reason "no TCP run completed" "netem_$4"
+    fi
     if has_icmp "$1"; then
         csv_row "$1" "${3}_effective" "$4" pct "${eff:-NA}" "netem_$4"
         csv_row "$1" "${3}_rtt_p50"   "$4" ms  "${p50:-NA}" "netem_$4"
         csv_row "$1" "${3}_rtt_p99"   "$4" ms  "${p99:-NA}" "netem_$4"
     fi
+    [[ -n "$runs" ]] || return
     read -r good lo hi <<<"$(median_of 1 <<<"$runs")"
     read -r cost _ _ <<<"$(median_of 2 <<<"$runs")"
-    if [[ "$good" == "NA" ]]; then lo=NA; hi=NA; cost=NA; else
-        good="$(rnd "$good" 2 1e6)"; lo="$(rnd "$lo" 2 1e6)"; hi="$(rnd "$hi" 2 1e6)"; fi
+    good="$(rnd "$good" 2 1e6)"; lo="$(rnd "$lo" 2 1e6)"; hi="$(rnd "$hi" 2 1e6)"
     csv_row "$1" "${3}_goodput_min" "$4" mbit_s "$lo" "netem_$4"
     csv_row "$1" "${3}_goodput_max" "$4" mbit_s "$hi" "netem_$4"
     csv_row "$1" "${3}_goodput"   "$4" mbit_s "$good" "netem_$4"
@@ -311,44 +329,109 @@ loss_step() { # <tunnel> <dst> <profile prefix> <param> <stated %> <netem spec> 
     log "  $1 $3 $4: in-tunnel loss ${eff:-NA}%, RTT p99 ${p99:-NA} ms, TCP median ${good} Mbit/s (${lo}-${hi}), ${cost} wire B per delivered B"
 }
 
+# path_probe <mode> <tunnel>: the path's own loss at 0% netem (set up), each
+# direction, one retry. 0 if it lost nothing, else 1 (and says so).
+path_probe() {
+    local d h tx rxip p try ok
+    for d in $(loss_dirs "$1"); do
+        h="${d%%:*}"; read -r tx rxip <<<"$(dir_tx "$h")"
+        ok=0
+        for try in 1 2; do
+            p="$(wl_probe "$tx" "$h" "$rxip" "$PROBE_N" "$PROBE_PPS")"
+            printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$2" "$1" "$(dir_name "$h")" "path-try$try" "0%" "$p" "$(wl_probe_check "$p" 0 "0%" -)" >>"$CAL_FILE"
+            if [[ "$(wl_probe_check "$p" 0 "0%" -)" == ok ]]; then ok=1; break; fi
+            warn "  $2 $1 $(dir_name "$h"): the path itself lost packets ($p)$([[ $try == 1 ]] && echo '; once more')"
+        done
+        [[ "$ok" == 1 ]] || return 1
+    done
+}
+
+# loss_void_all <tunnel> <random prefix> <burst prefix> <reason>: a void row
+# for every step of a sweep that did not run.
+loss_void_all() {
+    local L
+    for L in "${LOSS_STEPS[@]}"; do csv_row "$1" "${2}_void" "injected=${L}pct" reason "$4" "netem_injected=${L}pct"; done
+    for L in "${BURST_STEPS[@]}"; do csv_row "$1" "${3}_void" "avg=${L}pct;burst=$BURST_LEN" reason "$4" "netem_avg=${L}pct;burst=$BURST_LEN"; done
+}
+
 loss_sweep() { # <tunnel> <dst>
     local L mode lp bp
     for mode in $LOSS_DIRS; do
         if [[ "$mode" == ab ]]; then lp=loss bp=burst; else lp=sloss bp=sburst; fi
-        loss_setup "$mode" || { warn "$1: loss set-up failed ($mode); sweep not run"; loss_teardown; continue; }
+        if ! loss_setup "$mode"; then
+            warn "$1: loss set-up failed ($mode); sweep not run"
+            loss_void_all "$1" "$lp" "$bp" "setup-failed"; loss_teardown_or_stop; continue
+        fi
+        if ! path_probe "$mode" "$1"; then
+            warn "$1: the path loses packets on its own ($mode, after one retry); sweep not run"
+            loss_void_all "$1" "$lp" "$bp" "path-loss"; loss_teardown_or_stop; continue
+        fi
         for L in "${LOSS_STEPS[@]}"; do loss_step "$1" "$2" "$lp" "injected=${L}pct" "$L" "${L}%" "$mode"; done
         for L in "${BURST_STEPS[@]}"; do
             loss_step "$1" "$2" "$bp" "avg=${L}pct;burst=$BURST_LEN" "$L" "$(burst_spec "$L")" "$mode"
         done
-        loss_teardown
+        loss_teardown_or_stop
     done
 }
 
 # calibrate <mode>: before any tunnel, the probe through each step's netem in
-# each direction: measured loss and mean burst length per step, and at 0% the
-# path's own loss, which voids every step of that mode if it isn't 0.
-declare -A PATH_LOSS
+# each direction: measured loss and mean burst length per step, each checked
+# against the spec (wl_probe_check). A step whose calibration fails is voided
+# for every tunnel ("calibration").
+declare -gA CAL_BAD
 calibrate() {
-    local mode="$1" d h tx rxip spec L p
-    loss_setup "$mode" || { warn "calibration: loss set-up failed ($mode)"; PATH_LOSS[$mode]=setup; loss_teardown; return; }
-    PATH_LOSS[$mode]=0
-    for spec in "0%" $(printf '%s%% ' "${LOSS_STEPS[@]}") $(for L in "${BURST_STEPS[@]}"; do printf '%s ' "$(burst_spec "$L" | tr ' ' '_')"; done); do
+    local mode="$1" d h tx rxip spec L p c stated blen
+    if ! loss_setup "$mode"; then
+        warn "calibration: loss set-up failed ($mode)"; loss_teardown_or_stop
+        for L in "${LOSS_STEPS[@]}"; do CAL_BAD["$mode|${L}%"]=1; done
+        for L in "${BURST_STEPS[@]}"; do CAL_BAD["$mode|$(burst_spec "$L")"]=1; done
+        return
+    fi
+    for spec in $(printf '%s%% ' "${LOSS_STEPS[@]}") $(for L in "${BURST_STEPS[@]}"; do printf '%s ' "$(burst_spec "$L" | tr ' ' '_')"; done); do
         spec="${spec//_/ }"
+        if [[ "$spec" == gemodel* ]]; then
+            blen="$BURST_LEN"; stated="$(for L in "${BURST_STEPS[@]}"; do [[ "$(burst_spec "$L")" == "$spec" ]] && echo "$L"; done)"
+        else
+            blen=-; stated="${spec%\%}"
+        fi
         loss_shape "$mode" "$spec"
         for d in $(loss_dirs "$mode"); do
-            h="${d%%:*}"; if [[ "$h" == B ]]; then tx=A rxip="$EP_B"; else tx=B rxip="$EP_A"; fi
+            h="${d%%:*}"; read -r tx rxip <<<"$(dir_tx "$h")"
             p="$(wl_probe "$tx" "$h" "$rxip" "$PROBE_N" "$PROBE_PPS")"
-            printf '%s\t%s\t%s\t%s\t%s\n' "$mode" "$([[ $h == B ]] && echo A-B || echo B-A)" "$spec" "$spec" "$p" >>"$CAL_FILE"
-            log "  calibration $mode $([[ $h == B ]] && echo A-B || echo B-A) '$spec': $p"
-            if [[ "$spec" == "0%" ]] && ! grep -q 'lost_pct=0.000 ' <<<"$p"; then
-                PATH_LOSS[$mode]=1; warn "calibration: the path itself lost packets ($p); $mode loss steps will be voided"
+            c="$(wl_probe_check "$p" "$stated" "$spec" "$blen")"
+            printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\n' calibration "$mode" "$(dir_name "$h")" "$spec" "$spec" "$p" "$c" >>"$CAL_FILE"
+            log "  calibration $mode $(dir_name "$h") '$spec': $p -> $c"
+            if [[ "$c" != ok ]]; then
+                CAL_BAD["$mode|$spec"]=1; warn "calibration: '$spec' ($mode) is off its spec ($c); that step is voided for every tunnel"
             fi
         done
     done
-    loss_teardown
+    loss_teardown_or_stop
 }
 
+# Tests source this file for its functions only (tests/test-wan-harness.sh).
+if [[ "${WAN_BENCH_LIB_ONLY:-0}" == 1 ]]; then return 0 2>/dev/null || exit 0; fi
+
 # ── run ─────────────────────────────────────────────────────────────────────
+TS="$(date -u +%Y%m%dT%H%M%SZ)"
+RESULTS_DIR="$SUITE_DIR/results/$TS"; mkdir -p "$RESULTS_DIR"
+CSV_FILE="$RESULTS_DIR/wan.csv"; echo "$CSV_HEADER" > "$CSV_FILE"
+FACTS_FILE="$RESULTS_DIR/facts.txt"
+[[ -f "$SUITE_DIR/results/.facts" ]] && cp "$SUITE_DIR/results/.facts" "$FACTS_FILE"
+fact run "dur_s=$DUR udp_dur_s=$UDP_DUR udp_rate=${UDP_RATE/#0/unlimited} udp_streams=$UDP_STREAMS ping_count=$PING_COUNT ping_interval_s=$PING_INTERVAL repeats=$REPEATS loss_steps=${LOSS_STEPS[*]// /,} burst_steps=${BURST_STEPS[*]// /,} burst_len=$BURST_LEN"
+RAW_FILE="$RESULTS_DIR/netem-raw.tsv"
+printf 'tunnel\tmode\tstep\tdirection\tstated_pct\tspec\tbefore\tafter\ttx_before\ttx_after\tloss_pct\tpackets\tin\tbytes_per_packet\tdrops_outside_netem\tsender_drops\toffloads\tchecked\tinvalid_why\n' >"$RAW_FILE"
+CAL_FILE="$RESULTS_DIR/netem-calibration.tsv"
+printf 'scope\tmode\tdirection\tstep\tspec\tprobe\tcheck\n' >"$CAL_FILE"
+# What was measured, with no addresses or keys.
+for h in A B; do
+    nic="$(wl_nic "$h" "$([[ $h == A ]] && echo "$EP_B" || echo "$EP_A")")"
+    fact "loss_$h" "kernel=$("$h" 'uname -r') nic_driver=$("$h" "ethtool -i $nic" | sed -n 's/^driver: //p') rx_offload_defaults=$(wl_offloads "$h" "$nic" | tr ' ' ',') instance=$("${h}q" 'T=$(curl -s -m 2 -X PUT http://169.254.169.254/latest/api/token -H "X-aws-ec2-metadata-token-ttl-seconds: 60"); curl -s -m 2 -H "X-aws-ec2-metadata-token: $T" http://169.254.169.254/latest/meta-data/instance-type')"
+done
+fact loss "placement=receiver-ingress-ifb rx_offloads=off-for-every-loss-step dirs=${LOSS_DIRS// /,} netem_limit=$WL_NETEM_LIMIT probe=${PROBE_N}x${PROBE_PPS}pps fill_s=$FILL_S harness_sha=$(cd "$REPO_ROOT" && git rev-parse HEAD 2>/dev/null || echo unknown)"
+log "results -> $RESULTS_DIR (loss on the receiver's ingress, sweeps: $LOSS_DIRS)"
+
+trap cleanup EXIT
 set +e
 iperf_up
 wire_up || warn "nftables wire counter unavailable; wire_cost will be NA"
