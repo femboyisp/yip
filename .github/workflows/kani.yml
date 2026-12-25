@@ -83,8 +83,8 @@ jobs:
       - name: Install Kani
         run: |
           if ! command -v cargo-kani >/dev/null 2>&1 ||
-             [ "$(cargo kani --version | awk '{ print $2 }')" != "$KANI_VERSION" ]; then
-            cargo install --locked kani-verifier --version "$KANI_VERSION"
+             [ "$(cargo-kani --version 2>/dev/null | awk '{ print $2 }')" != "$KANI_VERSION" ]; then
+            cargo install --force --locked kani-verifier --version "$KANI_VERSION"
           fi
           # A cache hit restores the bundle and its toolchain together.
           if [ ! -e ~/.kani/kani-"$KANI_VERSION"/toolchain/bin/rustc ]; then
