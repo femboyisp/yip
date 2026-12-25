@@ -1430,6 +1430,7 @@ wizard = {
     },
 }
 binder = {
+    { when = { service = 'ssl' }, use = { type = 'ssl' } },
     { when = { proto = 'tcp', ports = '443 8443' }, use = { type = 'ssl' } },
     { use = { type = 'wizard' } },
 }
@@ -1476,7 +1477,7 @@ LUA
             echo "PASS (0 alerts)"
             ;;
         quic)
-            if [ -f "$log_file" ] && grep -qiE 'quic' "$log_file" 2>/dev/null; then
+            if [ -f "$log_file" ] && grep -qiE '^\s*quic\b' "$log_file" 2>/dev/null; then
                 echo "PASS (0 alerts, quic)"
             else
                 echo "PASS (0 alerts, clean udp)"
