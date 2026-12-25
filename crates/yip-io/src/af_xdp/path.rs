@@ -2984,6 +2984,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(miri, ignore = "sockets, memfd and mmap of an fd")]
     fn service_kicks_a_ring_the_kernel_has_not_emptied() {
         let mut r = rig(1, cfg(8, 2048));
         let n = sa("127.0.0.1:9");

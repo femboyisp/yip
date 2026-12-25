@@ -95,6 +95,13 @@ fn note_pipeline_unsupported(config: &Config, reason: &str, fallback: &str) {
     }
 }
 
+/// Whether the TUN device is opened with `IFF_VNET_HDR` (kernel GSO/GRO):
+/// only for the poll driver, as the uring driver and the QUIC pump have no
+/// `virtio_net_hdr` framing.
+fn wants_vnet_hdr(use_uring: bool, transport: crate::config::TransportMode) -> bool {
+    !use_uring && transport != crate::config::TransportMode::Quic
+}
+
 fn should_use_sharded(config: &Config, is_relay_tls_or_reality: bool) -> bool {
     config.transport == crate::config::TransportMode::RawUdp
         && !is_relay_tls_or_reality
@@ -416,7 +423,7 @@ pub fn run(mut config: Config) -> io::Result<()> {
         .unwrap_or(false);
     let use_uring = (driver_is_uring || std::env::var_os("YIP_USE_URING").is_some())
         && yip_io::uring::uring_available();
-    let want_vnet_hdr = !use_uring && config.transport != crate::config::TransportMode::Quic;
+    let want_vnet_hdr = wants_vnet_hdr(use_uring, config.transport);
     tun = TunTap::create(&config.device, device_kind, want_vnet_hdr).map_err(io::Error::other)?;
 
     let mtu = config.mtu.unwrap_or(DEFAULT_TUN_MTU);
@@ -1005,6 +1012,16 @@ pub(crate) fn assign_mesh_addresses(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn only_the_poll_driver_without_quic_asks_for_a_vnet_header() {
+        use crate::config::TransportMode::{Quic, RawUdp, Tls};
+        assert!(super::wants_vnet_hdr(false, RawUdp));
+        assert!(super::wants_vnet_hdr(false, Tls));
+        assert!(!super::wants_vnet_hdr(false, Quic));
+        assert!(!super::wants_vnet_hdr(true, RawUdp));
+        assert!(!super::wants_vnet_hdr(true, Quic));
+    }
+
     /// A `device_name=` this node may not use stops the start, whatever
     /// the mode: it does not run under another name instead.
     #[test]

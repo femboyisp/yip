@@ -1738,3 +1738,105 @@ fn only_a_repeat_that_moves_the_limit_or_carries_a_cookie_spends_cookies() {
     p.pm_r.note_repeated_init(0, newer_ts(ts), None, 12_000);
     assert_eq!(p.pm_r.peers[0].last_cookie_issued_ms, Some(9_000));
 }
+
+/// An Init with the same time as the boot floor is not fresh; one after it
+/// is.
+#[test]
+fn an_init_with_the_boot_floors_time_is_not_fresh() {
+    use super::handshake::InitTs;
+    let mut pm = pair(false).pm_r;
+    let floor = crate::handshake::now_tai64n();
+    pm.boot_floor_ts = floor;
+    assert_eq!(pm.peers[0].last_accepted_init_ts, None);
+    assert_eq!(pm.init_ts_gate(0, &older_ts(floor), None), InitTs::Miss);
+    assert_eq!(pm.init_ts_gate(0, &floor, None), InitTs::Miss);
+    assert_eq!(pm.init_ts_gate(0, &newer_ts(floor), None), InitTs::Fresh);
+}
+
+/// A stale Init gets in by cookie only with a cookie issued after the one
+/// the peer was last let in with: not one issued in the same millisecond.
+#[test]
+fn a_cookie_issued_with_the_same_time_as_the_last_one_does_not_let_a_stale_init_in() {
+    use super::handshake::InitTs;
+    let mut pm = pair(false).pm_r;
+    let floor = crate::handshake::now_tai64n();
+    pm.boot_floor_ts = floor;
+    pm.peers[0].last_cookie_issued_ms = Some(5_000);
+    assert_eq!(pm.init_ts_gate(0, &floor, Some(4_999)), InitTs::Miss);
+    assert_eq!(pm.init_ts_gate(0, &floor, Some(5_000)), InitTs::Miss);
+    assert_eq!(
+        pm.init_ts_gate(0, &floor, Some(5_001)),
+        InitTs::ByCookie(5_001)
+    );
+}
+
+/// A cookie reply that arrives once the session is up, with no rekey in
+/// flight, is ignored and leaves the session alone.
+#[test]
+fn a_cookie_reply_after_the_session_is_up_is_ignored() {
+    let mut p = pair(false);
+    let init = first_init(&mut p);
+    p.pm_r.set_handshake_cookie_threshold(0);
+    let late = udp(p.pm_r.on_udp(p.ep_i, &init, 0)).pop().unwrap().bytes;
+    assert_eq!(late[0], PacketType::HandshakeCookie as u8);
+    p.pm_r
+        .set_handshake_cookie_threshold(DEFAULT_COOKIE_THRESHOLD);
+    let resp = resp_bytes(&p.pm_r.on_udp(p.ep_i, &init, 1));
+    assert_eq!(resp.len(), 1);
+    let _ = p.pm_i.on_udp(p.ep_r, &resp[0], 2);
+    let tag = established_tag(&p.pm_i, 0);
+    assert!(tag.is_some());
+    assert!(udp(p.pm_i.on_udp(p.ep_r, &late, 3)).is_empty());
+    assert_eq!(established_tag(&p.pm_i, 0), tag);
+}
+
+/// `init` with its last byte taken off, sealed again with a valid `mac1`.
+fn one_byte_shorter(init: &[u8], responder_pub: &[u8; 32]) -> Vec<u8> {
+    let body = yip_wire::cookie::split_mac1(init).unwrap();
+    let mut pkt = body[..body.len() - 1].to_vec();
+    crate::handshake::seal_init(&mut pkt, responder_pub);
+    pkt
+}
+
+/// An Init with our `mac1` one byte shorter than a whole Flight 1 of this
+/// node's KEM (plain, and with a cookie) is dropped without a reply and
+/// counted as a handshake failure; the log line comes at most once a
+/// minute, with the count. A whole one is answered.
+#[test]
+fn an_init_one_byte_short_of_a_whole_flight_1_is_dropped_and_counted() {
+    let mut p = pair(false);
+    p.pm_r.set_handshake_cookie_threshold(0);
+    let r_pub = p.kp_r.public;
+    let failures = |pm: &PeerManager| pm.metrics().snapshot(&[]).crypto.handshake_failures;
+    let init = first_init(&mut p);
+
+    let before = failures(&p.pm_r);
+    assert!(udp(p.pm_r.on_udp(p.ep_i, &one_byte_shorter(&init, &r_pub), 0)).is_empty());
+    assert_eq!(p.pm_r.short_inits, (0, Some(0)), "dropped as short, logged");
+    assert_eq!(failures(&p.pm_r), before + 1);
+    let reply = udp(p.pm_r.on_udp(p.ep_i, &init, 1));
+    assert_eq!(reply.len(), 1, "a whole one gets its cookie");
+    assert_eq!(p.pm_r.short_inits, (0, Some(0)));
+
+    let retry = udp(p.pm_i.on_udp(p.ep_r, &reply[0].bytes, 2))
+        .pop()
+        .unwrap()
+        .bytes;
+    assert_eq!(retry[0], PacketType::HandshakeInitCookie as u8);
+    let short_retry = one_byte_shorter(&retry, &r_pub);
+    assert!(udp(p.pm_r.on_udp(p.ep_i, &short_retry, 3)).is_empty());
+    assert_eq!(p.pm_r.short_inits, (1, Some(0)), "counted, not logged");
+    assert!(udp(p.pm_r.on_udp(p.ep_i, &short_retry, 59_999)).is_empty());
+    assert_eq!(p.pm_r.short_inits, (2, Some(0)), "not yet a minute");
+    assert!(udp(p.pm_r.on_udp(p.ep_i, &short_retry, 60_000)).is_empty());
+    assert_eq!(
+        p.pm_r.short_inits,
+        (0, Some(60_000)),
+        "logged after a minute"
+    );
+    assert_eq!(
+        resp_bytes(&p.pm_r.on_udp(p.ep_i, &retry, 60_001)).len(),
+        1,
+        "a whole one with its cookie is answered"
+    );
+}

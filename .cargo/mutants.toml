@@ -500,6 +500,12 @@ exclude_re = [
     #       `the_mapping_is_whole_pages_and_holds_every_slot` fails on it.
     "bin/yip-ca/src/locked_mem\\.rs:117:.*replace \\| with \\^",
     "bin/yip-ca/src/locked_mem\\.rs:.*replace > with (<|==|>=) in page_size",
+    # 64. bin/yipd/src/peer_manager/cookie_limit.rs, RateTable::allow,
+    #     equivalent: the slot tag is a keyed hash `| 1`, so that it is
+    #     never the 0 of an empty slot. `^ 1` maps the hashes one to one as
+    #     well, and gives 0 for one value in 2^64 only, which no test (or
+    #     peer) can produce: a table keyed with a random key per start.
+    "bin/yipd/src/peer_manager/cookie_limit\\.rs:.*replace \\| with \\^ in RateTable::allow",
 ]
 
 skip_calls = ["reserve"]

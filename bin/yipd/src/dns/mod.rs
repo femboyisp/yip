@@ -1438,6 +1438,34 @@ mod tests {
         }
     }
 
+    /// Runs the test `f` and fails it if it has not finished within 30 s: a
+    /// watcher that never stops hangs a reload or yipd's exit, and would
+    /// hang the test too.
+    fn within(test: &str, f: impl FnOnce() + Send + 'static) {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let run = std::thread::spawn(move || {
+            f();
+            let _ = tx.send(());
+        });
+        match rx.recv_timeout(Duration::from_secs(30)) {
+            Ok(()) => {}
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => panic!("{test}: timed out"),
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                std::panic::resume_unwind(run.join().expect_err("it panicked"))
+            }
+        }
+    }
+
+    /// How often the host was asked `command` while `window` passed, and
+    /// the most watcher polls (one per 20 ms at best) that fit in it.
+    fn asked_while(host: &Arc<FakeHost>, command: &str, window: Duration) -> (usize, u128) {
+        host.with(|h| h.commands.clear());
+        let start = Instant::now();
+        std::thread::sleep(window);
+        let asked = host.with(|h| h.commands.iter().filter(|c| *c == command).count());
+        (asked, start.elapsed().as_millis() / 20 + 1)
+    }
+
     fn corp_rule() -> SplitDnsTable {
         SplitDnsTable::build(
             &[SplitDnsRule {
@@ -1451,132 +1479,226 @@ mod tests {
 
     #[test]
     fn resolved_is_told_the_port_follows_changes_and_is_reverted() {
-        let host = FakeHost::new(|h| {
-            h.programs.insert("resolvectl");
-        });
-        let handle = start_on(&host, DnsMode::Auto);
-        assert_eq!(handle.os_backend(), "systemd-resolved");
-        let bound = handle.actual_listen_addr().unwrap().to_string();
-        assert_eq!(host.with(|h| h.resolved["yip0"][0][1].clone()), bound);
+        within(
+            "resolved_is_told_the_port_follows_changes_and_is_reverted",
+            || {
+                let host = FakeHost::new(|h| {
+                    h.programs.insert("resolvectl");
+                });
+                let handle = start_on(&host, DnsMode::Auto);
+                assert_eq!(handle.os_backend(), "systemd-resolved");
+                let bound = handle.actual_listen_addr().unwrap().to_string();
+                assert_eq!(host.with(|h| h.resolved["yip0"][0][1].clone()), bound);
 
-        // Only a change of the domains reaches the host.
-        let update = |domain: &str, split: SplitDnsTable| {
-            host.with(|h| h.commands.clear());
-            handle.update_peer_state(test_name_table(), domain.into(), None, split, Vec::new());
-            handle.flush_os_reconcile();
-            host.with(|h| h.commands.join("\n"))
-        };
-        assert!(update("yip.internal", corp_rule()).contains(" yip.internal ~corp.example"));
-        assert!(update("b.internal", corp_rule()).contains(" b.internal ~corp.example"));
-        assert_eq!(update("b.internal", corp_rule()), "");
-        host.with(|h| h.commands.clear());
-        let mut snap = (*handle.snapshot()).clone();
-        snap.mesh_domain = "c.internal".to_owned();
-        handle.update_snapshot(snap);
-        handle.flush_os_reconcile();
-        assert!(host.with(|h| h.commands.join("\n").contains(" c.internal ")));
+                // Only a change of the domains reaches the host.
+                let update = |domain: &str, split: SplitDnsTable| {
+                    host.with(|h| h.commands.clear());
+                    handle.update_peer_state(
+                        test_name_table(),
+                        domain.into(),
+                        None,
+                        split,
+                        Vec::new(),
+                    );
+                    handle.flush_os_reconcile();
+                    host.with(|h| h.commands.join("\n"))
+                };
+                assert!(update("yip.internal", corp_rule()).contains(" yip.internal ~corp.example"));
+                assert!(update("b.internal", corp_rule()).contains(" b.internal ~corp.example"));
+                assert_eq!(update("b.internal", corp_rule()), "");
+                host.with(|h| h.commands.clear());
+                let mut snap = (*handle.snapshot()).clone();
+                snap.mesh_domain = "c.internal".to_owned();
+                handle.update_snapshot(snap);
+                handle.flush_os_reconcile();
+                assert!(host.with(|h| h.commands.join("\n").contains(" c.internal ")));
 
-        handle.shutdown();
-        assert_eq!(handle.os_backend(), "none");
-        assert!(host.with(|h| h.resolved.is_empty()));
-        // A request that comes late changes nothing any more.
-        handle.reconcile_os_dns(DnsMode::Auto);
-        assert!(host.with(|h| h.resolved.is_empty()));
+                handle.shutdown();
+                assert_eq!(handle.os_backend(), "none");
+                assert!(host.with(|h| h.resolved.is_empty()));
+                // A request that comes late changes nothing any more.
+                handle.reconcile_os_dns(DnsMode::Auto);
+                assert!(host.with(|h| h.resolved.is_empty()));
+            },
+        );
     }
 
     #[test]
     fn a_stub_that_is_not_bound_or_not_on_port_53_gets_no_resolv_conf() {
-        let host = FakeHost::new(|h| h.set_resolv_conf("nameserver 9.9.9.9\n"));
-        let handle = start_on(&host, DnsMode::ResolvConf);
-        assert_eq!(handle.os_backend(), "none");
-        *handle.ctx.actual_listen_addr.write().unwrap() = None;
-        handle.reconcile_os_dns(DnsMode::ResolvConf);
-        handle.flush_os_reconcile();
-        assert_eq!(handle.os_backend(), "none");
-        assert_eq!(
-            host.with(|h| h.resolv_conf().to_owned()),
-            "nameserver 9.9.9.9\n"
+        within(
+            "a_stub_that_is_not_bound_or_not_on_port_53_gets_no_resolv_conf",
+            || {
+                let host = FakeHost::new(|h| h.set_resolv_conf("nameserver 9.9.9.9\n"));
+                let handle = start_on(&host, DnsMode::ResolvConf);
+                assert_eq!(handle.os_backend(), "none");
+                *handle.ctx.actual_listen_addr.write().unwrap() = None;
+                handle.reconcile_os_dns(DnsMode::ResolvConf);
+                handle.flush_os_reconcile();
+                assert_eq!(handle.os_backend(), "none");
+                assert_eq!(
+                    host.with(|h| h.resolv_conf().to_owned()),
+                    "nameserver 9.9.9.9\n"
+                );
+            },
         );
     }
 
     #[test]
-    fn upstreams_follow_the_host_and_none_puts_it_back() {
-        let lease = "nameserver 9.9.9.9\n";
-        let host = FakeHost::new(|h| h.set_resolv_conf(lease));
-        let handle = start_on(&host, DnsMode::None);
-        assert!(host.with(|h| h.commands.is_empty() && h.dirs.is_empty()));
-        let upstream = || handle.snapshot().fallback_upstreams.first().copied();
-        let addr = |s: &str| s.parse::<SocketAddr>().ok();
-
-        // resolv.conf: overwritten by a DHCP client.
-        on_port_53(&handle, DnsMode::ResolvConf);
-        assert_eq!(handle.os_backend(), "resolv-conf");
-        assert_eq!(upstream(), addr("9.9.9.9:53"));
-        let lease = "nameserver 8.8.4.4\n";
-        host.with(|h| h.set_resolv_conf(lease));
-        wait_for("the new lease", || upstream() == addr("8.8.4.4:53"));
-        assert!(host.with(|h| h.resolv_conf().starts_with(os::MANAGED_HEADER)));
-
-        // A reload to dns_mode=none, with the stub still running.
-        handle.reconcile_os_dns(DnsMode::None);
-        handle.flush_os_reconcile();
-        assert_eq!(host.with(|h| h.resolv_conf().to_owned()), lease);
-        assert_eq!(upstream(), None);
-        assert!(handle.ctx.watcher_thread.lock().unwrap().is_none());
-        handle.update_peer_state(
-            test_name_table(),
-            "b.internal".to_owned(),
-            None,
-            corp_rule(),
-            Vec::new(),
+    fn a_stub_not_listening_over_udp_leaves_systemd_resolved_alone() {
+        within(
+            "a_stub_not_listening_over_udp_leaves_systemd_resolved_alone",
+            || {
+                let host = FakeHost::new(|h| {
+                    h.programs.insert("resolvectl");
+                });
+                let handle = start_on(&host, DnsMode::None);
+                *handle.ctx.actual_listen_addr.write().unwrap() = None;
+                handle.reconcile_os_dns(DnsMode::Auto);
+                handle.flush_os_reconcile();
+                assert_eq!(handle.os_backend(), "none");
+                assert!(host.with(|h| h.resolved.is_empty()));
+                handle.shutdown();
+            },
         );
-        handle.flush_os_reconcile();
-        assert_eq!(host.with(|h| h.resolv_conf().to_owned()), lease);
+    }
 
-        // openresolv: another interface.
-        host.with(|h| {
-            h.programs.insert("resolvconf");
-            h.entries.push(("eth0".into(), lease.into(), false));
+    /// openresolv is asked for the other interfaces' servers every tenth
+    /// poll, not at every one: each ask runs a program.
+    #[test]
+    fn the_watcher_asks_openresolv_every_tenth_poll() {
+        within("the_watcher_asks_openresolv_every_tenth_poll", || {
+            let host = FakeHost::new(|h| {
+                h.programs.insert("resolvconf");
+                h.entries
+                    .push(("eth0".into(), "nameserver 192.0.2.8\n".into(), false));
+            });
+            let handle = start_on(&host, DnsMode::None);
+            on_port_53(&handle, DnsMode::Resolvconf);
+            assert_eq!(handle.os_backend(), "resolvconf");
+            let (asked, polls) = asked_while(&host, "resolvconf -l", Duration::from_secs(1));
+            assert!(
+                asked >= 1 && asked as u128 <= polls / 10 + 1,
+                "asked {asked} times in at most {polls} polls"
+            );
+            drop(handle);
         });
-        on_port_53(&handle, DnsMode::Resolvconf);
-        assert_eq!(handle.os_backend(), "resolvconf");
-        host.with(|h| h.entries[0].1 = "nameserver 192.0.2.8\n".into());
-        wait_for("openresolv", || upstream() == addr("192.0.2.8:53"));
+    }
 
-        // A VPN takes the host's DNS over, and gives it back.
-        host.with(|h| {
-            h.entries
-                .push(("wg0".into(), "nameserver 10.0.0.1\n".into(), true));
+    /// A host DNS that could not be set up is tried again every thirtieth
+    /// poll, not at every one.
+    #[test]
+    fn an_unsettled_host_is_retried_every_thirtieth_poll() {
+        within("an_unsettled_host_is_retried_every_thirtieth_poll", || {
+            let host = FakeHost::new(|h| {
+                h.programs.insert("resolvectl");
+                h.failing.insert("resolvectl status");
+            });
+            let handle = start_on(&host, DnsMode::Auto);
+            assert_eq!(handle.os_backend(), "none");
+            wait_for("a retry", || {
+                host.with(|h| {
+                    h.commands
+                        .iter()
+                        .filter(|c| *c == "resolvectl status")
+                        .count()
+                        > 1
+                })
+            });
+            let (tried, polls) =
+                asked_while(&host, "resolvectl status", Duration::from_millis(1500));
+            assert!(
+                tried as u128 <= polls / 30 + 1,
+                "tried {tried} times in at most {polls} polls"
+            );
+            handle.shutdown();
         });
-        wait_for("the withdrawal", || handle.os_backend() == "none");
-        assert_eq!(upstream(), None);
-        host.with(|h| h.entries.retain(|e| e.0 != "wg0"));
-        wait_for("the return", || handle.os_backend() == "resolvconf");
-        assert_eq!(upstream(), addr("192.0.2.8:53"));
+    }
 
-        // Dropped without a shutdown().
-        drop(handle);
-        host.with(|h| {
-            assert_eq!(h.entries.len(), 1);
-            assert!(h.state_files().is_empty());
+    #[test]
+    fn upstreams_follow_the_host_and_none_puts_it_back() {
+        within("upstreams_follow_the_host_and_none_puts_it_back", || {
+            let lease = "nameserver 9.9.9.9\n";
+            let host = FakeHost::new(|h| h.set_resolv_conf(lease));
+            let handle = start_on(&host, DnsMode::None);
+            assert!(host.with(|h| h.commands.is_empty() && h.dirs.is_empty()));
+            let upstream = || handle.snapshot().fallback_upstreams.first().copied();
+            let addr = |s: &str| s.parse::<SocketAddr>().ok();
+
+            // resolv.conf: overwritten by a DHCP client.
+            on_port_53(&handle, DnsMode::ResolvConf);
+            assert_eq!(handle.os_backend(), "resolv-conf");
+            assert_eq!(upstream(), addr("9.9.9.9:53"));
+            let lease = "nameserver 8.8.4.4\n";
+            host.with(|h| h.set_resolv_conf(lease));
+            wait_for("the new lease", || upstream() == addr("8.8.4.4:53"));
+            assert!(host.with(|h| h.resolv_conf().starts_with(os::MANAGED_HEADER)));
+
+            // A reload to dns_mode=none, with the stub still running.
+            handle.reconcile_os_dns(DnsMode::None);
+            handle.flush_os_reconcile();
+            assert_eq!(host.with(|h| h.resolv_conf().to_owned()), lease);
+            assert_eq!(upstream(), None);
+            assert!(handle.ctx.watcher_thread.lock().unwrap().is_none());
+            handle.update_peer_state(
+                test_name_table(),
+                "b.internal".to_owned(),
+                None,
+                corp_rule(),
+                Vec::new(),
+            );
+            handle.flush_os_reconcile();
+            assert_eq!(host.with(|h| h.resolv_conf().to_owned()), lease);
+
+            // openresolv: another interface.
+            host.with(|h| {
+                h.programs.insert("resolvconf");
+                h.entries.push(("eth0".into(), lease.into(), false));
+            });
+            on_port_53(&handle, DnsMode::Resolvconf);
+            assert_eq!(handle.os_backend(), "resolvconf");
+            host.with(|h| h.entries[0].1 = "nameserver 192.0.2.8\n".into());
+            wait_for("openresolv", || upstream() == addr("192.0.2.8:53"));
+
+            // A VPN takes the host's DNS over, and gives it back.
+            host.with(|h| {
+                h.entries
+                    .push(("wg0".into(), "nameserver 10.0.0.1\n".into(), true));
+            });
+            wait_for("the withdrawal", || handle.os_backend() == "none");
+            assert_eq!(upstream(), None);
+            host.with(|h| h.entries.retain(|e| e.0 != "wg0"));
+            wait_for("the return", || handle.os_backend() == "resolvconf");
+            assert_eq!(upstream(), addr("192.0.2.8:53"));
+
+            // Dropped without a shutdown().
+            drop(handle);
+            host.with(|h| {
+                assert_eq!(h.entries.len(), 1);
+                assert!(h.state_files().is_empty());
+            });
         });
     }
 
     #[test]
     fn a_host_that_can_not_be_put_back_keeps_a_working_stub() {
-        let host = FakeHost::new(|h| h.set_resolv_conf("nameserver 9.9.9.9\n"));
-        let handle = start_on(&host, DnsMode::None);
-        on_port_53(&handle, DnsMode::ResolvConf);
-        host.with(|h| h.read_only = [std::path::PathBuf::from("/etc")].into());
-        handle.reconcile_os_dns(DnsMode::None);
-        handle.flush_os_reconcile();
-        assert_eq!(handle.os_backend(), "resolv-conf");
-        assert_eq!(handle.snapshot().fallback_upstreams.len(), 1);
-        host.with(|h| h.read_only.clear());
-        handle.shutdown();
-        assert_eq!(
-            host.with(|h| h.resolv_conf().to_owned()),
-            "nameserver 9.9.9.9\n"
+        within(
+            "a_host_that_can_not_be_put_back_keeps_a_working_stub",
+            || {
+                let host = FakeHost::new(|h| h.set_resolv_conf("nameserver 9.9.9.9\n"));
+                let handle = start_on(&host, DnsMode::None);
+                on_port_53(&handle, DnsMode::ResolvConf);
+                host.with(|h| h.read_only = [std::path::PathBuf::from("/etc")].into());
+                handle.reconcile_os_dns(DnsMode::None);
+                handle.flush_os_reconcile();
+                assert_eq!(handle.os_backend(), "resolv-conf");
+                assert_eq!(handle.snapshot().fallback_upstreams.len(), 1);
+                host.with(|h| h.read_only.clear());
+                handle.shutdown();
+                assert_eq!(
+                    host.with(|h| h.resolv_conf().to_owned()),
+                    "nameserver 9.9.9.9\n"
+                );
+            },
         );
     }
 

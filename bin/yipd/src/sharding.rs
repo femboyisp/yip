@@ -479,6 +479,21 @@ fn starts_sessions(shard_id: usize) -> bool {
     shard_id == 0
 }
 
+/// Whether this shard runs the control socket, the DNS stub and mDNS, and
+/// sleeps on the wake the other shards send it: only shard 0 does.
+fn is_shard_zero(shard_id: usize) -> bool {
+    shard_id == 0
+}
+
+/// Waits until every shard has finished, or until `signalled` says a stop
+/// signal came: then the process has only seconds left, and the caller
+/// goes on without the shards.
+fn wait_for_shards<T>(handles: &[std::thread::JoinHandle<T>], signalled: impl Fn() -> bool) {
+    while !signalled() && !handles.iter().all(std::thread::JoinHandle::is_finished) {
+        std::thread::sleep(XDP_STOP_POLL);
+    }
+}
+
 /// What a shard does with a packet read from TUN.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum TunPacketStep {
@@ -2078,7 +2093,7 @@ pub fn run_sharded(config: Config, num_shards: usize) -> io::Result<()> {
                 manager.set_bound_listen_addr(cfg.listen);
                 manager
                     .start_route_sync(&cfg.device, crate::tunnel::should_install_mesh_prefix(&cfg));
-                if shard_id == 0 {
+                if is_shard_zero(shard_id) {
                     let control_handle = crate::control::ControlHandle::open_configured(&cfg)?;
                     manager.set_control(
                         control_handle,
@@ -2101,7 +2116,7 @@ pub fn run_sharded(config: Config, num_shards: usize) -> io::Result<()> {
                 for &fd in &xsk_fds {
                     poller.add(fd, fd as u64)?;
                 }
-                if shard_id == 0 {
+                if is_shard_zero(shard_id) {
                     poller.add(shard0_wake.fd(), shard0_wake.fd() as u64)?;
                 }
                 // Whether the AF_XDP sockets are in the epoll set. While the
@@ -2743,9 +2758,7 @@ pub fn run_sharded(config: Config, num_shards: usize) -> io::Result<()> {
     // Detach first, and not after the shards: shard 0 puts the host's DNS
     // back as it stops, which can take longer than the process has.
     if xdp_attached.is_some() {
-        while !yip_io::signal::stop_requested() && !handles.iter().all(|h| h.is_finished()) {
-            std::thread::sleep(XDP_STOP_POLL);
-        }
+        wait_for_shards(&handles, yip_io::signal::stop_requested);
         drop(xdp_attached);
     }
     for handle in handles {
@@ -3292,6 +3305,79 @@ mod tests {
             .unwrap_or(false)
     }
 
+    /// Serializes the tests that set the process-wide shutdown flag.
+    static SHUTDOWN_FLAG: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    #[test]
+    fn a_shutdown_request_stops_the_shards_until_it_is_reset() {
+        let _flag = SHUTDOWN_FLAG
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        reset_shutdown();
+        assert!(!yip_io::signal::stop_requested(), "no signal in this test");
+        assert!(!stopping());
+        request_shutdown();
+        assert!(stopping(), "a shutdown request alone stops them");
+        reset_shutdown();
+        assert!(!stopping());
+    }
+
+    #[test]
+    fn only_shard_zero_runs_the_control_socket_and_takes_wakes() {
+        assert!(is_shard_zero(0));
+        assert!(!is_shard_zero(1));
+        assert!(!is_shard_zero(7));
+    }
+
+    /// `wait_for_shards` on its own thread; `None` if it has not returned
+    /// within `limit`.
+    fn waited(
+        handles: Vec<std::thread::JoinHandle<()>>,
+        signalled: &'static std::sync::atomic::AtomicBool,
+        limit: std::time::Duration,
+    ) -> Option<std::time::Duration> {
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let start = std::time::Instant::now();
+            wait_for_shards(&handles, || signalled.load(Ordering::Relaxed));
+            let _ = tx.send(start.elapsed());
+        });
+        rx.recv_timeout(limit).ok()
+    }
+
+    #[test]
+    fn the_shards_are_waited_for_until_they_finish_or_a_signal_comes() {
+        use std::sync::atomic::AtomicBool;
+        use std::time::Duration;
+        static NEVER: AtomicBool = AtomicBool::new(false);
+        static SIGNAL: AtomicBool = AtomicBool::new(false);
+        let limit = Duration::from_secs(10);
+
+        // Finished shards: no wait.
+        let done = std::thread::spawn(|| {});
+        while !done.is_finished() {
+            std::thread::yield_now();
+        }
+        assert!(waited(vec![done], &NEVER, limit).is_some());
+
+        // A shard still stopping is waited for.
+        let slow = std::thread::spawn(|| std::thread::sleep(Duration::from_millis(300)));
+        let took = waited(vec![slow], &NEVER, limit).expect("returns once the shard is done");
+        assert!(
+            took >= Duration::from_millis(250),
+            "returned after {took:?}"
+        );
+
+        // A shard that never stops is left behind once a signal comes.
+        let (release, hold) = std::sync::mpsc::channel::<()>();
+        let stuck = std::thread::spawn(move || {
+            let _ = hold.recv();
+        });
+        SIGNAL.store(true, Ordering::Relaxed);
+        assert!(waited(vec![stuck], &SIGNAL, limit).is_some());
+        drop(release);
+    }
+
     #[test]
     fn test_run_sharded_smoke_launch() {
         if !have_root() {
@@ -3299,6 +3385,9 @@ mod tests {
             return;
         }
 
+        let _flag = SHUTDOWN_FLAG
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         reset_shutdown();
 
         let text = "device=yiptest_sh%d\nlisten=127.0.0.1:0\n\

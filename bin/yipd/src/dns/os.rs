@@ -651,6 +651,11 @@ struct Openresolv {
     conflict: Option<String>,
 }
 
+/// Whether `until` is still ahead at `now`.
+fn is_ahead(until: Instant, now: Instant) -> bool {
+    now < until
+}
+
 fn is_ebusy_error(err: &io::Error) -> bool {
     err.raw_os_error() == Some(libc::EBUSY)
 }
@@ -910,7 +915,7 @@ impl OsDnsManager {
     }
 
     fn backing_off(&self) -> bool {
-        self.retry_at.is_some_and(|at| Instant::now() < at)
+        self.retry_at.is_some_and(|at| is_ahead(at, Instant::now()))
     }
 
     /// The command that puts the original `/etc/resolv.conf` back.
@@ -1679,10 +1684,9 @@ impl OsDnsManager {
             .ops
             .read_to_string(&self.resolvconf_conf_path)
             .unwrap_or_default();
-        let known = self
-            .rejected
-            .as_ref()
-            .is_some_and(|r| r.conf == conf && r.snippet == snippet && Instant::now() < r.until);
+        let known = self.rejected.as_ref().is_some_and(|r| {
+            r.conf == conf && r.snippet == snippet && is_ahead(r.until, Instant::now())
+        });
         if known {
             // Trying again would only rewrite resolv.conf twice more.
             return Err(not_first);
@@ -1891,6 +1895,14 @@ pub(crate) mod fake {
         pub failing: BTreeSet<&'static str>,
         /// Paths that can't be written.
         pub read_only: BTreeSet<PathBuf>,
+        /// Files and directories that can't be read, and why.
+        pub unreadable: BTreeMap<PathBuf, io::ErrorKind>,
+        /// No room for a new file: only writing in place works.
+        pub disk_full: bool,
+        /// How long each command of a program takes, if not no time.
+        pub takes: BTreeMap<&'static str, Duration>,
+        /// The link goes away while `resolvectl revert` runs, which fails.
+        pub link_goes_during_revert: bool,
         pub dirs: BTreeSet<PathBuf>,
         /// Changes left before the process dies: from then on nothing works.
         pub dies_after: Option<usize>,
@@ -1916,6 +1928,13 @@ pub(crate) mod fake {
                 return Err(io::Error::from_raw_os_error(libc::EROFS));
             }
             Ok(())
+        }
+
+        fn readable(&self, path: &Path) -> io::Result<()> {
+            match self.unreadable.get(path) {
+                Some(kind) => Err((*kind).into()),
+                None => Ok(()),
+            }
         }
 
         pub fn resolv_conf(&self) -> &str {
@@ -1960,6 +1979,13 @@ pub(crate) mod fake {
         pub fn add_link(&mut self, name: &str, index: u32) {
             let path = Path::new("/sys/class/net").join(name).join("ifindex");
             self.files.insert(path, format!("{index}\n"));
+        }
+
+        /// The interface is deleted, and its DNS settings with it.
+        pub fn remove_link(&mut self, name: &str) {
+            let path = Path::new("/sys/class/net").join(name);
+            self.files.retain(|p, _| !p.starts_with(&path));
+            self.resolved.remove(name);
         }
 
         /// The machine is switched off and on: `/run` and the links are gone.
@@ -2020,7 +2046,7 @@ pub(crate) mod fake {
             program: &str,
             args: &[&str],
             stdin: Option<&str>,
-            _limit: Duration,
+            limit: Duration,
         ) -> io::Result<CmdOutput> {
             self.with(|h| {
                 let line = format!("{program} {}", args.join(" "));
@@ -2031,9 +2057,16 @@ pub(crate) mod fake {
                 if h.failing.iter().any(|f| line.starts_with(f)) {
                     return exit(1, String::new(), "refused");
                 }
+                if h.takes.get(program).is_some_and(|t| *t > limit) {
+                    return Err(io::ErrorKind::TimedOut.into());
+                }
                 let hangs = h.hanging.iter().any(|f| line.starts_with(f));
                 match (program, args) {
                     ("resolvectl", ["status"]) => exit(0, String::new(), ""),
+                    ("resolvectl", ["revert", dev]) if h.link_goes_during_revert => {
+                        h.remove_link(dev);
+                        exit(1, String::new(), "no such device")
+                    }
                     ("resolvectl", ["revert", dev]) => {
                         h.change()?;
                         h.resolved.remove(*dev);
@@ -2098,6 +2131,7 @@ pub(crate) mod fake {
 
         fn list_dir(&self, path: &Path) -> io::Result<Vec<String>> {
             self.with(|h| {
+                h.readable(path)?;
                 let entries = h.entries.iter().enumerate();
                 let list: Vec<String> = match path.strip_prefix(OPENRESOLV_STATE_DIR) {
                     Ok(p) if p == Path::new("") && !h.entries.is_empty() => {
@@ -2125,9 +2159,12 @@ pub(crate) mod fake {
         fn read_to_string(&self, path: &Path) -> io::Result<String> {
             self.with(|h| {
                 let path = h.links.get(path).map_or(path, PathBuf::as_path);
-                h.files.get(path).cloned()
+                h.readable(path)?;
+                h.files
+                    .get(path)
+                    .cloned()
+                    .ok_or_else(|| io::ErrorKind::NotFound.into())
             })
-            .ok_or_else(|| io::ErrorKind::NotFound.into())
         }
 
         fn create_dir_0700(&self, path: &Path) -> io::Result<()> {
@@ -2141,6 +2178,7 @@ pub(crate) mod fake {
 
         fn try_lock(&self, path: &Path) -> io::Result<HeldLock> {
             self.with(|h| {
+                h.writable(path)?;
                 if !h.locks.lock().unwrap().insert(path.to_owned()) {
                     return Err(io::ErrorKind::WouldBlock.into());
                 }
@@ -2166,6 +2204,9 @@ pub(crate) mod fake {
             self.with(|h| {
                 if h.bind_mounted && target == Path::new(DEFAULT_RESOLV_CONF_PATH) {
                     return Err(io::Error::from_raw_os_error(libc::EBUSY));
+                }
+                if h.disk_full {
+                    return Err(io::Error::from_raw_os_error(libc::ENOSPC));
                 }
                 h.writable(target)?;
                 h.change()?;
@@ -3449,6 +3490,340 @@ mod tests {
         assert!(format!("{mgr:?}").contains("OsDnsManager"));
     }
 
+    #[test]
+    fn a_scope_is_the_name_of_one_interface() {
+        // Every one of these would lead to a file that has an index in it.
+        for scope in ["", ".", "..", "eth0/sub", "/eth0", ".eth0"] {
+            let host = FakeHost::new(|h| h.add_link(scope, 3));
+            let read = ResolvConfText::parse(
+                host.as_ref(),
+                &format!("nameserver fe80::1%{scope}\nnameserver fe80::2%yip0\n"),
+            );
+            assert_eq!(read.nameservers, servers(&["[fe80::2%7]:53"]), "{scope:?}");
+        }
+    }
+
+    #[test]
+    fn a_pause_ends_at_its_end() {
+        let end = Instant::now() + Duration::from_secs(1);
+        let ns = Duration::from_nanos(1);
+        assert!(is_ahead(end, end - ns));
+        assert!(!is_ahead(end, end));
+        assert!(!is_ahead(end, end + ns));
+    }
+
+    #[test]
+    fn a_warning_is_said_once_and_the_list_of_them_is_bounded() {
+        let host = FakeHost::new(|_| ());
+        let mut mgr = manager(&host);
+        for i in 1..=MAX_SAID {
+            mgr.notice(format!("warning {i}"));
+            assert_eq!(mgr.said.len(), i, "none is forgotten yet");
+            if i < MAX_SAID {
+                mgr.notice("warning 1".to_owned());
+                assert_eq!(mgr.said.len(), i, "a repeated one is known");
+            }
+        }
+        mgr.notice("one too many".to_owned());
+        assert_eq!(mgr.said.len(), 1);
+    }
+
+    #[test]
+    fn a_success_ends_the_pause_and_forgets_the_warnings() {
+        let host = openresolv_host(|h| {
+            h.failing.insert("resolvconf -m");
+        });
+        let mut mgr = manager(&host);
+        assert!(!mgr.reconcile(DnsMode::Resolvconf, cfg()).active);
+        mgr.retry_at = None;
+        assert!(!mgr.retry().active);
+        assert_eq!(mgr.backoff, MIN_BACKOFF * 2);
+        assert!(mgr.last_notice.is_some());
+
+        host.with(|h| h.failing.clear());
+        mgr.retry_at = None;
+        assert!(mgr.retry().active);
+        assert_eq!(mgr.last_notice, None);
+        assert!(mgr.said.is_empty(), "the next failure is said again");
+
+        // The next failure starts from the short pause.
+        host.with(|h| {
+            h.entries.retain(|e| e.0 != "yip0.yip");
+            h.failing.insert("resolvconf -m");
+        });
+        assert_eq!(mgr.refresh(), None);
+        assert!(mgr.backing_off());
+        assert_eq!(mgr.backoff, MIN_BACKOFF);
+    }
+
+    #[test]
+    fn a_record_that_cannot_be_read_stops_every_change() {
+        use io::ErrorKind::{Other, PermissionDenied};
+        // Without the right to read it this process is not the one that could
+        // repair the host, so that alone is no reason to warn at the start.
+        for (kind, warned) in [(Other, true), (PermissionDenied, false)] {
+            let host = FakeHost::new(|h| h.set_resolv_conf(HOST_CONF));
+            let mut mgr = manager(&host);
+            let record = mgr.state_file_path();
+            host.with(|h| h.unreadable.insert(record.clone(), kind));
+            mgr.recover();
+            assert_eq!(mgr.last_notice.is_some(), warned, "{kind:?}");
+            assert!(!mgr.reconcile(DnsMode::ResolvConf, cfg()).active);
+            let why = mgr.last_notice.unwrap();
+            assert!(why.contains("could not read"), "{why}");
+            assert_eq!(host.with(|h| h.resolv_conf().to_owned()), HOST_CONF);
+        }
+    }
+
+    #[test]
+    fn a_restore_needs_to_know_what_resolv_conf_says() {
+        use io::ErrorKind::{InvalidData, NotFound, Other, PermissionDenied};
+        for (name, mode, set_up) in backends() {
+            if mode == DnsMode::SystemdResolved {
+                continue; // It doesn't look at the file.
+            }
+            let resolv = PathBuf::from(DEFAULT_RESOLV_CONF_PATH);
+            let stopped_with = |kind| {
+                let host = FakeHost::new(set_up);
+                let before = dns_of(&host);
+                let mut mgr = manager(&host);
+                assert!(mgr.reconcile(mode, cfg()).active, "{name}");
+                host.with(|h| h.unreadable.insert(resolv.clone(), kind));
+                let restored = mgr.shutdown();
+                (host, before, mgr, restored)
+            };
+            // It may still name the stub: the record is kept, and the next
+            // start finishes the job.
+            for kind in [PermissionDenied, Other] {
+                let (host, before, mgr, restored) = stopped_with(kind);
+                assert!(!restored, "{name} {kind:?}");
+                let why = mgr.last_notice.clone().unwrap();
+                assert!(why.contains("could not read /etc/resolv.conf"), "{why}");
+                assert!(host.with(|h| h.files.contains_key(&mgr.state_file_path())));
+                std::mem::forget(mgr);
+                host.with(|h| {
+                    h.process_ended();
+                    h.unreadable.clear();
+                });
+                manager(&host).recover();
+                assert_eq!(dns_of(&host), before, "{name} {kind:?}");
+                assert!(host.with(|h| h.state_files().is_empty()));
+            }
+            // It is gone, or not text: not what yipd wrote, so nothing is
+            // left to undo.
+            for kind in [NotFound, InvalidData] {
+                let (host, _, mgr, restored) = stopped_with(kind);
+                assert!(restored, "{name} {kind:?}");
+                assert_eq!(mgr.last_notice, None, "{name} {kind:?}");
+                assert!(host.with(|h| h.state_files().is_empty()));
+            }
+        }
+    }
+
+    #[test]
+    fn a_lock_that_fails_is_not_taken_for_another_yipd() {
+        let host = FakeHost::new(|h| h.set_resolv_conf(HOST_CONF));
+        let mut mgr = manager(&host);
+        assert!(mgr.reconcile(DnsMode::ResolvConf, cfg()).active);
+        std::mem::forget(mgr);
+        host.with(|h| {
+            h.process_ended();
+            h.read_only = [PathBuf::from("/var")].into();
+        });
+        // Nobody else restores the host, so it must be said.
+        let mut next = manager(&host);
+        next.recover();
+        let why = next.last_notice.unwrap();
+        assert!(why.contains("could not lock"), "{why}");
+        host.with(|h| h.read_only.clear());
+        manager(&host).recover();
+        assert_eq!(host.with(|h| h.resolv_conf().to_owned()), HOST_CONF);
+    }
+
+    #[test]
+    fn openresolv_gets_the_time_to_wait_for_its_own_lock() {
+        // It waits 10 s for that.
+        let host = openresolv_host(|h| {
+            h.takes.insert("resolvconf", Duration::from_secs(11));
+        });
+        let before = dns_of(&host);
+        let mut mgr = manager(&host);
+        assert!(mgr.reconcile(DnsMode::Resolvconf, cfg()).active);
+        assert!(mgr.shutdown());
+        assert_eq!(dns_of(&host), before);
+
+        // resolvectl waits for nothing, and must not hold up yipd's start.
+        let host = FakeHost::new(|h| {
+            h.programs = ["resolvectl"].into();
+            h.takes.insert("resolvectl", Duration::from_secs(4));
+        });
+        let res = manager(&host).reconcile(DnsMode::SystemdResolved, cfg());
+        assert!(!res.active);
+    }
+
+    #[test]
+    fn a_record_that_cannot_be_removed_is_reported() {
+        for (name, mode, set_up) in backends() {
+            let host = FakeHost::new(set_up);
+            let before = dns_of(&host);
+            let mut mgr = manager(&host);
+            assert!(mgr.reconcile(mode, cfg()).active, "{name}");
+            host.with(|h| h.read_only = [PathBuf::from("/var")].into());
+            assert!(!mgr.shutdown(), "{name}");
+            let why = mgr.last_notice.clone().unwrap();
+            assert!(why.contains("could not remove"), "{why}");
+            assert_eq!(dns_of(&host), before, "{name}: restored all the same");
+            std::mem::forget(mgr);
+            host.with(|h| {
+                h.process_ended();
+                h.read_only.clear();
+            });
+            manager(&host).recover();
+            assert_eq!(dns_of(&host), before, "{name}");
+            assert!(host.with(|h| h.state_files().is_empty()), "{name}");
+        }
+    }
+
+    #[test]
+    fn the_settings_of_an_interface_that_is_gone_need_no_revert() {
+        for during_revert in [false, true] {
+            let host = FakeHost::new(|h| {
+                h.programs = ["resolvectl"].into();
+            });
+            let mut mgr = manager(&host);
+            assert!(mgr.reconcile(DnsMode::SystemdResolved, cfg()).active);
+            host.with(|h| {
+                h.commands.clear();
+                if during_revert {
+                    h.link_goes_during_revert = true;
+                } else {
+                    h.remove_link("yip0");
+                }
+            });
+            assert!(mgr.shutdown(), "{during_revert}");
+            assert_eq!(mgr.last_notice, None);
+            host.with(|h| {
+                assert_eq!(h.commands.len(), usize::from(during_revert));
+                assert!(h.state_files().is_empty());
+            });
+        }
+    }
+
+    #[test]
+    fn a_copy_that_cannot_be_read_is_not_overwritten() {
+        let host = FakeHost::new(|h| h.set_resolv_conf(HOST_CONF));
+        let mut mgr = manager(&host);
+        assert!(mgr.reconcile(DnsMode::ResolvConf, cfg()).active);
+        let kept = PathBuf::from("/etc/resolv.conf.yipd-edited");
+        let edited = host.with(|h| {
+            let edited = h.resolv_conf().to_owned() + "options rotate\n";
+            h.set_resolv_conf(&edited);
+            h.files.insert(kept.clone(), "older\n".to_owned());
+            h.unreadable
+                .insert(kept.clone(), io::ErrorKind::PermissionDenied);
+            edited
+        });
+        assert!(mgr.shutdown());
+        host.with(|h| {
+            assert_eq!(h.files[&kept], "older\n");
+            let numbered = Path::new("/etc/resolv.conf.yipd-edited.1");
+            assert_eq!(h.files[numbered], edited);
+            assert_eq!(h.resolv_conf(), HOST_CONF);
+        });
+    }
+
+    #[test]
+    fn each_split_domain_is_set_once_and_never_the_root() {
+        let host = FakeHost::new(|h| {
+            h.programs = ["resolvectl"].into();
+        });
+        let mut cfg = cfg();
+        // `~` alone would send every name to the stub.
+        cfg.split_domains = ["corp.example", "~CORP.example.", "~", " . ", "Yip.internal"]
+            .map(str::to_owned)
+            .to_vec();
+        assert!(
+            manager(&host)
+                .reconcile(DnsMode::SystemdResolved, cfg)
+                .active
+        );
+        assert_eq!(
+            host.with(|h| h.commands[1].clone()),
+            "resolvectl domain yip0 yip.internal ~corp.example"
+        );
+    }
+
+    #[test]
+    fn openresolv_marks_that_cannot_be_read_keep_yipd_away() {
+        // A VPN's entry may be among them.
+        for marks in ["exclusive", "private"] {
+            let host = openresolv_host(|h| {
+                let path = Path::new(OPENRESOLV_STATE_DIR).join(marks);
+                h.unreadable.insert(path, io::ErrorKind::PermissionDenied);
+                h.entries
+                    .push(("wg0".into(), "nameserver 10.0.0.1\n".into(), true));
+            });
+            if marks == "private" {
+                host.with(|h| h.entries[1].2 = false);
+            }
+            let before = dns_of(&host);
+            let mut mgr = manager(&host);
+            assert!(!mgr.reconcile(DnsMode::Resolvconf, cfg()).active);
+            let why = mgr.last_notice.unwrap();
+            assert!(
+                why.contains(&format!("could not read /run/resolvconf/{marks}")),
+                "{why}"
+            );
+            assert_eq!(dns_of(&host), before);
+        }
+    }
+
+    #[test]
+    fn a_new_mesh_domain_replaces_the_old_one_in_the_search_list() {
+        let host = openresolv_host(|_| ());
+        let mut mgr = manager(&host);
+        assert!(mgr.reconcile(DnsMode::Resolvconf, cfg()).active);
+        assert!(host.with(|h| h.resolv_conf().contains("search yip.internal\n")));
+        // yipd's own entry, still registered, is not the host's setting.
+        let mut other = cfg();
+        other.mesh_domain = "other.internal".to_owned();
+        assert!(mgr.reconcile(DnsMode::Resolvconf, other).active);
+        let text = host.with(|h| h.resolv_conf().to_owned());
+        assert!(text.contains("search other.internal\n"), "{text}");
+    }
+
+    #[test]
+    fn a_full_disk_never_costs_the_host_its_resolv_conf() {
+        // Writing in place empties the file first; that is only for one that
+        // can't be replaced.
+        let host = FakeHost::new(|h| {
+            h.set_resolv_conf(HOST_CONF);
+            h.disk_full = true;
+        });
+        let mut mgr = manager(&host);
+        assert!(!mgr.reconcile(DnsMode::ResolvConf, cfg()).active);
+        let why = mgr.last_notice.unwrap();
+        assert!(why.contains("could not write /etc/resolv.conf"), "{why}");
+        host.with(|h| {
+            assert_eq!(h.resolv_conf(), HOST_CONF);
+            assert_eq!(h.writes, 0);
+        });
+    }
+
+    #[test]
+    fn a_settled_resolv_conf_is_not_written_again() {
+        let host = FakeHost::new(|h| h.set_resolv_conf(HOST_CONF));
+        let mut mgr = manager(&host);
+        assert!(mgr.reconcile(DnsMode::ResolvConf, cfg()).active);
+        assert_eq!(host.with(|h| h.writes), 1);
+        assert_eq!(mgr.refresh(), None);
+        assert_eq!(host.with(|h| h.writes), 1);
+        // Until somebody else writes it.
+        host.with(|h| h.set_resolv_conf(HOST_CONF));
+        assert_eq!(mgr.refresh(), None, "the same upstreams");
+        assert_eq!(host.with(|h| h.writes), 2);
+    }
+
     /// The real operations, in a directory of their own.
     #[cfg(unix)]
     #[test]
@@ -3544,6 +3919,17 @@ mod tests {
             .unwrap();
         assert_eq!((out.success, out.stdout.as_str()), (true, "done\n"));
         assert!(start.elapsed() < Duration::from_secs(3));
+
+        // What it writes a moment later is still read.
+        let out = ops
+            .run_command(
+                "sh",
+                &["-c", "(sleep 0.1; echo late) & echo done"],
+                None,
+                LIMIT,
+            )
+            .unwrap();
+        assert_eq!(out.stdout, "done\nlate\n");
 
         // Neither input that isn't read nor a command that never ends holds
         // the caller.

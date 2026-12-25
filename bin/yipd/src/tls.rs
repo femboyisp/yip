@@ -727,9 +727,7 @@ pub(crate) trait TlsDispatch {
     fn drain_tun(&mut self, out: &mut Vec<Vec<u8>>);
     fn is_peer_established(&self, pubkey: &[u8; 32]) -> bool;
     /// Like [`Dispatch::should_stop`].
-    fn should_stop(&self) -> bool {
-        yip_io::signal::stop_requested()
-    }
+    fn should_stop(&self) -> bool;
 }
 
 impl TlsDispatch for PeerManager {
@@ -1307,8 +1305,13 @@ mod tests {
         }
     }
 
-    /// Read one complete framed datagram from a *blocking* stream.
+    /// Read one complete framed datagram from a *blocking* stream; fails
+    /// after 10 s without one, rather than hanging the test.
     fn blocking_read_one(stream: &mut SslStream<TcpStream>, reader: &mut FrameReader) -> Vec<u8> {
+        stream
+            .get_ref()
+            .set_read_timeout(Some(Duration::from_secs(10)))
+            .expect("set_read_timeout");
         let mut buf = [0u8; 4096];
         loop {
             if let Some(dg) = reader.next().expect("well-formed frame") {
@@ -2042,6 +2045,10 @@ mod tests {
 
             fn is_peer_established(&self, _pubkey: &[u8; 32]) -> bool {
                 true
+            }
+
+            fn should_stop(&self) -> bool {
+                false
             }
         }
 

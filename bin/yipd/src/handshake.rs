@@ -1275,6 +1275,30 @@ mod tests {
         assert_eq!(tai64n_sub_duration(base, zero_dur), base);
     }
 
+    /// The responder tells the KEM from the Init's length, up to the
+    /// shortest Init of the next set: an ML-KEM-512 Init one byte shorter
+    /// than an ML-KEM-768 Init with no payload still completes.
+    #[test]
+    fn an_init_is_read_with_its_kem_up_to_the_next_sets_length() {
+        let a = generate_keypair();
+        let b = generate_keypair();
+        let payload = vec![7u8; 1184 - 864 - 1];
+        let (ha, init_pkt) = HandshakeState::start_initiator_with_kem(
+            &a.private,
+            &b.public,
+            &payload,
+            yip_crypto::PqKemAlgorithm::MlKem512,
+        )
+        .unwrap();
+        assert_eq!(init_pkt.len(), 1 + 1183 + yip_wire::cookie::MAC1_LEN);
+        let (b_est, resp_pkt, initiator_static, initiator_payload) =
+            HandshakeState::start_responder(&b.private, &init_pkt, &[]).unwrap();
+        let (a_est, _) = ha.read_response(&resp_pkt).unwrap();
+        assert_eq!(a_est.auth_key, b_est.auth_key);
+        assert_eq!(initiator_static, a.public);
+        assert_eq!(initiator_payload, payload);
+    }
+
     #[test]
     fn test_step_handshake_all_kem_variants() {
         for kem in [

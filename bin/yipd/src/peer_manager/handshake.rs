@@ -26,12 +26,10 @@ pub(super) fn in_flight_ephemeral(init_pkt: &[u8]) -> Option<[u8; 32]> {
         Some(&t) if t == PacketType::HandshakeInit as u8 => {
             crate::handshake::init_ephemeral(init_pkt)
         }
-        Some(&t) if t == PacketType::HandshakeInitCookie as u8 => {
-            yip_wire::cookie::split_mac1(init_pkt)
-                .and_then(yip_wire::cookie::decode_init_with_cookie)
-                .and_then(|(_, msg1)| yip_wire::cookie::msg1_ephemeral(msg1))
-        }
-        _ => None,
+        // Otherwise the cookie form, or nothing: the decoder checks the type.
+        _ => yip_wire::cookie::split_mac1(init_pkt)
+            .and_then(yip_wire::cookie::decode_init_with_cookie)
+            .and_then(|(_, msg1)| yip_wire::cookie::msg1_ephemeral(msg1)),
     }
 }
 

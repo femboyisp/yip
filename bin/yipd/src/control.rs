@@ -6379,19 +6379,9 @@ mod tests {
             let mut pm = crate::peer_manager::testutil::test_peer_manager();
             let start = Instant::now();
             while running_clone.load(Ordering::Relaxed) {
-                if let Ok(req) = handle.try_recv() {
-                    // As the event loop does: pings and traces answer from
-                    // their probes, the rest from dispatch_cmd.
-                    match req.cmd {
-                        ControlCmd::PingPeer { .. } | ControlCmd::TracePath { .. } => {
-                            pm.handle_control_request(req)
-                        }
-                        cmd => {
-                            let resp = dispatch_cmd(&mut pm, cmd, "yip0", start);
-                            let _ = req.responder.send(resp);
-                        }
-                    }
-                }
+                // What the event loop calls: pings and traces answer from
+                // their probes, the rest at once.
+                handle.drain_and_dispatch(&mut pm, "yip0", start);
                 std::thread::sleep(std::time::Duration::from_millis(5));
             }
         });
@@ -7811,6 +7801,34 @@ mod tests {
         let out = String::from_utf8(out).unwrap();
         assert!(out.contains("not probed"), "{out}");
         assert!(out.ends_with("note: no session with peer 'pal'\n"), "{out}");
+    }
+
+    /// With `--json`, a daemon error is printed as JSON and the command
+    /// fails with the daemon's message, not a second "unexpected response".
+    #[test]
+    fn json_ping_and_trace_fail_with_the_daemons_error() {
+        let mut refuse = |_cmd: ControlCmd| -> Result<ControlResponse, String> {
+            Ok(ControlResponse::err("peer 'pal' is not known"))
+        };
+        let mut out = Vec::new();
+        let failed =
+            ping(&mut refuse, "pal", 1, 1000, true, &mut out, &mut Vec::new()).unwrap_err();
+        assert!(
+            matches!(&failed, CliError::Failed(e) if e == "peer 'pal' is not known"),
+            "ping: {failed:?}"
+        );
+        assert!(String::from_utf8(out)
+            .unwrap()
+            .contains("peer 'pal' is not known"));
+        let mut out = Vec::new();
+        let failed = trace(&mut refuse, "pal", true, &mut out, &mut Vec::new()).unwrap_err();
+        assert!(
+            matches!(&failed, CliError::Failed(e) if e == "peer 'pal' is not known"),
+            "trace: {failed:?}"
+        );
+        assert!(String::from_utf8(out)
+            .unwrap()
+            .contains("peer 'pal' is not known"));
     }
 
     #[test]

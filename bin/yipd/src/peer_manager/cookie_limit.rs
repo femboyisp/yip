@@ -343,4 +343,21 @@ mod tests {
         assert!(!l.handle(0), "the global allowance is spent");
         assert!(l.handle(OVER_BUDGET_GLOBAL_REFILL_MS));
     }
+
+    /// The global allowance earns one Init per interval: not before, and a
+    /// refused try in between does not put the next one off.
+    #[test]
+    fn the_global_allowance_earns_one_per_interval_however_often_it_is_asked() {
+        let mut l = OverBudgetLimit::new();
+        for _ in 0..OVER_BUDGET_GLOBAL_BURST {
+            assert!(l.handle(0));
+        }
+        let t = OVER_BUDGET_GLOBAL_REFILL_MS;
+        assert!(!l.handle(1));
+        assert!(!l.handle(t / 2), "refused, half an interval in");
+        assert!(!l.handle(t - 1));
+        assert!(l.handle(t), "one interval after the last one earned");
+        assert!(!l.handle(t));
+        assert_eq!(l.global_left(), 0);
+    }
 }

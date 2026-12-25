@@ -10,7 +10,10 @@
 //! 2. hub-side CPU per cold handshake (Noise IK + ML-KEM);
 //! 3. per-packet ingress cost on the hub with N peers, against the same hub
 //!    with only a handful of peers, so a per-packet scan over all peers
-//!    shows up as a ratio;
+//!    shows up as a ratio. Each is measured five times, small and big in
+//!    turn in this one process, and the gate takes the ratio of the
+//!    medians: one measurement each swung both ways by more than the
+//!    budget, on main too;
 //! 4. `tick` cost with N established peers.
 //!
 //! Only the last `--live` spokes are kept after their handshake (the rest
@@ -140,6 +143,20 @@ fn endpoint(i: usize) -> SocketAddr {
 }
 
 const HUB_EP: ([u8; 4], u16) = ([192, 0, 2, 1], 443);
+
+/// Ingress measurements per mesh; the gate takes the ratio of the medians.
+const INGRESS_ROUNDS: usize = 5;
+
+/// The median of `xs` (the mean of the middle two for an even count).
+fn median(xs: &[f64]) -> f64 {
+    let mut v = xs.to_vec();
+    v.sort_by(f64::total_cmp);
+    match v.len() {
+        0 => 0.0,
+        n if n % 2 == 1 => v[n / 2],
+        n => (v[n / 2 - 1] + v[n / 2]) / 2.0,
+    }
+}
 
 /// Datagrams to the hub one spoke's handshake may take: the Init, and the
 /// Init that carries the hub's cookie. More means the exchange loops.
@@ -384,13 +401,6 @@ fn main() {
     );
 
     let mut small = build_mesh(args.live, args.live, args.obf);
-    let (small_ns, small_got) = ingress_ns(&mut small, args.packets, 1_000);
-    let small_tick = tick_us(&mut small, 200, 10_000);
-    println!(
-        "  baseline ({} peers): ingress {small_ns:.0} ns/datagram ({small_got} delivered), tick {small_tick:.1} us",
-        args.live
-    );
-
     let mut big = build_mesh(args.peers, args.live, args.obf);
     let n = args.peers.max(1) as f64;
     println!(
@@ -407,11 +417,49 @@ fn main() {
         "  hub handshakes: {:?} for {} = {hs_per_sec:.0}/s on one core; {} went through a cookie",
         big.handshake_time, args.peers, big.cookie_handshakes
     );
-    let (big_ns, big_got) = ingress_ns(&mut big, args.packets, 1_000);
+    // Ingress, five rounds of small then big (big then small every other
+    // round), each round later on the clock, all before the ticks below.
+    let mut small_runs = Vec::with_capacity(INGRESS_ROUNDS);
+    let mut big_runs = Vec::with_capacity(INGRESS_ROUNDS);
+    let (mut small_got, mut big_got) = (0, 0);
+    for r in 0..INGRESS_ROUNDS {
+        // `ingress_ns` moves the clock 1 ms per 64 packets; rounds follow on.
+        let start = 1_000 + r as u64 * (args.packets as u64 / 64 + 10);
+        let measure = |mesh: &mut Mesh, runs: &mut Vec<f64>, got: &mut usize| {
+            let (ns, g) = ingress_ns(mesh, args.packets, start);
+            runs.push(ns);
+            *got += g;
+        };
+        if r % 2 == 0 {
+            measure(&mut small, &mut small_runs, &mut small_got);
+            measure(&mut big, &mut big_runs, &mut big_got);
+        } else {
+            measure(&mut big, &mut big_runs, &mut big_got);
+            measure(&mut small, &mut small_runs, &mut small_got);
+        }
+    }
+    let rounds: Vec<String> = small_runs
+        .iter()
+        .zip(&big_runs)
+        .map(|(s, b)| format!("{s:.0}/{b:.0}"))
+        .collect();
+    println!(
+        "  ingress ns/datagram, {} vs {} peers, {INGRESS_ROUNDS} rounds: {}",
+        args.live,
+        args.peers,
+        rounds.join(", ")
+    );
+    let small_ns = median(&small_runs);
+    let big_ns = median(&big_runs);
+    let small_tick = tick_us(&mut small, 200, 10_000);
+    println!(
+        "  baseline ({} peers): ingress median {small_ns:.0} ns/datagram ({small_got} delivered), tick {small_tick:.1} us",
+        args.live
+    );
     let big_tick = tick_us(&mut big, 200, 10_000);
     let ratio = big_ns / small_ns.max(1.0);
     println!(
-        "  {} peers: ingress {big_ns:.0} ns/datagram ({big_got} delivered, {ratio:.2}x baseline), tick {big_tick:.1} us ({:.1}x baseline)",
+        "  {} peers: ingress median {big_ns:.0} ns/datagram ({big_got} delivered, {ratio:.2}x baseline), tick {big_tick:.1} us ({:.1}x baseline)",
         args.peers,
         big_tick / small_tick.max(1e-9)
     );
@@ -474,7 +522,7 @@ fn main() {
     check(
         ratio <= args.max_ratio,
         format!(
-            "ingress with {} peers is {ratio:.2}x the {}-peer baseline (<= {})",
+            "ingress with {} peers is {ratio:.2}x the {}-peer baseline, medians of {INGRESS_ROUNDS} (<= {})",
             args.peers, args.live, args.max_ratio
         ),
     );

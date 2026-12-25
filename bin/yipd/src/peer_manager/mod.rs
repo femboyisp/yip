@@ -5426,8 +5426,9 @@ impl PeerManager {
                 .is_some_and(|c| c.resolves_differently(&new_config.control_roles))
         {
             eprintln!(
-                "reload_config: a user or group in control_read, control_operate or control_admin \
-                 changed since the start; the socket keeps the start's (restart required)"
+                "reload_config: a user or group in control_read, control_operate or control_admin, \
+                 or the default groups yip and yip-operators, changed since the start; the \
+                 socket keeps the start's (restart required)"
             );
             restart_required.push("control_roles");
         }
