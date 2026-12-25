@@ -517,6 +517,21 @@ env PATH="$MOCK_BIN_DIR:$PATH" MOCK_LOG_FILE="$TMP_DIR/po_keep.log" POWEROFF_POL
 assert_success "power-off without --teardown: session kept" test -f "$TMP_DIR/po_keep.json"
 assert_failure "power-off without --teardown: no terminate request" grep -q "ec2 terminate-instances" "$TMP_DIR/po_keep.log"
 env PATH="$MOCK_BIN_DIR:$PATH" MOCK_LOG_FILE="$TMP_DIR/po_keep.log" "$DOWN_SCRIPT" --session "$TMP_DIR/po_keep.json" >/dev/null 2>&1 || true
+# A mistyped option stops the check, but --teardown still tears down the
+# session it names, wherever --teardown stands.
+fresh_session po_typo
+env PATH="$MOCK_BIN_DIR:$PATH" MOCK_LOG_FILE="$TMP_DIR/po_typo.log" POWEROFF_POLL_S=0 \
+    "$PO_SCRIPT" --teardown --grace 5 --session-file "$TMP_DIR/po_typo.json" >"$TMP_DIR/po_typo.out" 2>&1 && po_rc=0 || po_rc=$?
+assert_failure "power-off with a mistyped option: fails" test "$po_rc" = 0
+assert_success "power-off with a mistyped option: names it" grep -q 'unknown option: --grace' "$TMP_DIR/po_typo.out"
+assert_success "power-off with a mistyped option: teardown ran (session removed)" test ! -f "$TMP_DIR/po_typo.json"
+assert_success "power-off with a mistyped option: terminate request sent by the teardown" grep -q "ec2 terminate-instances" "$TMP_DIR/po_typo.log"
+assert_failure "power-off with a mistyped option: no state read" grep -q "StateReason.Code" "$TMP_DIR/po_typo.log"
+fresh_session po_help
+env PATH="$MOCK_BIN_DIR:$PATH" MOCK_LOG_FILE="$TMP_DIR/po_help.log" \
+    "$PO_SCRIPT" --help --teardown --session-file "$TMP_DIR/po_help.json" >/dev/null 2>&1
+assert_success "power-off --help --teardown: nothing torn down" test -f "$TMP_DIR/po_help.json"
+env PATH="$MOCK_BIN_DIR:$PATH" MOCK_LOG_FILE="$TMP_DIR/po_help.log" "$DOWN_SCRIPT" --session "$TMP_DIR/po_help.json" >/dev/null 2>&1 || true
 # An unreadable session still gets the teardown attempt.
 printf '{not json' >"$TMP_DIR/po_broken.json"
 env PATH="$MOCK_BIN_DIR:$PATH" MOCK_LOG_FILE="$TMP_DIR/po_broken.log" POWEROFF_POLL_S=0 \

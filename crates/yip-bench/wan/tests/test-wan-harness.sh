@@ -383,7 +383,7 @@ chk, _ = step("check secrets availability")
 po, i_po = step("watch the timed power-off")
 assert "mode == 'aws-poweroff'" in po and "aws-poweroff-check.sh" in po and "--teardown" not in po, po
 po_limit = int(re.search(r"timeout-minutes: (\d+)", po).group(1))
-assert po_limit >= 65, po_limit
+assert po_limit >= 75 and "--grace-min 10" in po, (po_limit, po)
 up_t = int(re.search(r"timeout-minutes: (\d+)", step("spin up ephemeral aws instances")[0]).group(1))
 assert up_t + po_limit + int(re.search(r"timeout-minutes: (\d+)", down).group(1)) <= 355
 assert i_po < i_down and "mode == 'aws-poweroff'" in down and "always()" in down, "the teardown must follow the power-off watch in every case"

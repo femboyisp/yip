@@ -201,15 +201,15 @@ jobs:
 
       # The power-off trial: nothing is provisioned or measured. The script
       # reads the instances' state until both have terminated by their own
-      # timed power-off, or the lifetime plus 5 minutes has passed, and sends
+      # timed power-off, or the lifetime plus 10 minutes has passed, and sends
       # no terminate request; it fails unless both terminated by themselves.
       # The AWS teardown below runs after it in every case. Step limits in
-      # this mode: 20 + 70 + 15 = 105 minutes.
+      # this mode: 20 + 80 + 15 = 115 minutes.
       - name: watch the timed power-off
         id: poweroff
         if: steps.check-secrets.outputs.skip != 'true' && steps.check-secrets.outputs.mode == 'aws-poweroff'
-        timeout-minutes: 70
-        run: bash crates/yip-bench/wan/aws-poweroff-check.sh --grace-min 5 --out crates/yip-bench/wan/results/poweroff-trial.tsv
+        timeout-minutes: 80
+        run: bash crates/yip-bench/wan/aws-poweroff-check.sh --grace-min 10 --out crates/yip-bench/wan/results/poweroff-trial.tsv
 
       - name: provision hosts and overlays
         if: steps.check-secrets.outputs.skip != 'true' && steps.check-secrets.outputs.mode != 'aws-poweroff'

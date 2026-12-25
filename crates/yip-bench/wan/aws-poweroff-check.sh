@@ -22,7 +22,7 @@ die()  { printf '[%s] FATAL: %s\n' "$(date +%H:%M:%S)" "$*" >&2; exit 1; }
 
 SESSION_FILE="${SESSION_FILE:-$SCRIPT_DIR/results/.aws-session.json}"
 LIFETIME_MIN=""
-GRACE_MIN=5
+GRACE_MIN=10
 POLL_S="${POWEROFF_POLL_S:-60}"
 OUT=""
 TEARDOWN=0
@@ -38,12 +38,39 @@ themselves, sending no terminate request, and fails unless both do.
 Options:
   --session-file <path>   Session from aws-up.sh (default: results/.aws-session.json)
   --lifetime-min <n>      The lifetime aws-up.sh was given (default: the session's)
-  --grace-min <n>         Minutes to allow after the lifetime (default: 5)
+  --grace-min <n>         Minutes to allow after the lifetime (default: 10)
   --out <file>            Write the result as TSV (host, state, reason, minutes)
   --teardown              Run aws-down.sh afterwards, whatever the result
   -h, --help              Show this help
 EOF
 }
+
+# --teardown (and the session it tears down) is looked for before anything
+# else is parsed, so a mistyped option, which stops the script, still gets
+# the teardown. --help alone tears nothing down.
+prev="" help=0
+for a in "$@"; do
+    case "$a" in
+        --teardown) TEARDOWN=1 ;;
+        -h|--help)  help=1 ;;
+    esac
+    [[ "$prev" == --session-file || "$prev" == --session ]] && SESSION_FILE="$a"
+    prev="$a"
+done
+(( help )) && TEARDOWN=0
+if (( TEARDOWN )); then
+    teardown() {
+        local rc=$? drc=0
+        trap - EXIT INT TERM
+        log "teardown: aws-down.sh"
+        bash "$SCRIPT_DIR/aws-down.sh" --session-file "$SESSION_FILE" || drc=$?
+        (( drc == 0 )) || log "teardown FAILED ($drc): check both regions by hand"
+        (( rc != 0 )) && exit "$rc"
+        exit "$drc"
+    }
+    trap teardown EXIT
+    trap 'exit 130' INT TERM
+fi
 
 while [[ $# -gt 0 ]]; do
     case "$1" in
@@ -58,20 +85,6 @@ while [[ $# -gt 0 ]]; do
 done
 [[ "$POLL_S" =~ ^[0-9]+$ ]] || die "POWEROFF_POLL_S must be whole seconds"
 
-# The teardown is armed before anything can fail, so it runs in every case.
-if (( TEARDOWN )); then
-    teardown() {
-        local rc=$? drc=0
-        trap - EXIT INT TERM
-        log "teardown: aws-down.sh"
-        bash "$SCRIPT_DIR/aws-down.sh" --session-file "$SESSION_FILE" || drc=$?
-        (( drc == 0 )) || log "teardown FAILED ($drc): check both regions by hand"
-        (( rc != 0 )) && exit "$rc"
-        exit "$drc"
-    }
-    trap teardown EXIT
-    trap 'exit 130' INT TERM
-fi
 
 [[ -f "$SESSION_FILE" ]] || die "no session file at $SESSION_FILE"
 META="$(python3 - "$SESSION_FILE" <<'PY'
@@ -93,8 +106,11 @@ for i in 0 1; do
 done
 LIFETIME_MIN="${LIFETIME_MIN:-$SESSION_LIFE}"
 [[ "$LIFETIME_MIN" =~ ^[0-9]+$ ]] || die "no lifetime: pass --lifetime-min"
-# created_at is written after the instances are running, and the timer
-# starts at boot, before it: the deadline errs late, never early.
+# The deadline counts from created_at, written once the instances are
+# running. The timer is set by cloud-init late in boot and may start after
+# that, a systemd timer may fire up to a minute late, and shutdown takes time
+# too: the grace (10 min by default) covers that. A deadline too early can
+# only give a false failure (and a repeat trial), never a false pass.
 DEADLINE=$(( CREATED + (LIFETIME_MIN + GRACE_MIN) * 60 ))
 log "watching the power-off: lifetime ${LIFETIME_MIN} min + ${GRACE_MIN} min grace; no terminate request is sent"
 
