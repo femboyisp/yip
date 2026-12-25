@@ -746,6 +746,7 @@ jobs:
           fi
 
       - name: Run the roaming behind NAT money test under sudo (#576)
+        if: ${{ !cancelled() && steps.tools.outcome == 'success' }}
         # run-netns-roaming-nat.sh: peer A's NAT mapping changes mid-session,
         # address and port or the port alone, with 1 and 4 shards and with
         # A's data leaving from the egress pool, also with obf_psk and with A
@@ -854,6 +855,7 @@ jobs:
           fi
 
       - name: Run the NAT classification and port prediction money test under sudo (poll driver)
+        if: ${{ !cancelled() && steps.tools.outcome == 'success' }}
         # run-netns-nat-types.sh (#568): two members behind nftables NAT
         # routers (full cone, address-restricted, port-restricted, sequential
         # and random symmetric) and a relay with a second port and address.

@@ -6885,6 +6885,24 @@ fn reload_reports_every_key_it_cannot_apply() {
         assert_eq!(h.pm.mtu, mtu, "{extra}: mtu is reported, not half applied");
     }
 
+    // `dns_listen` is not reported when no stub runs (turning DNS on is
+    // the restart), nor by a worker shard.
+    let mut h = ReloadHarness::new("no-stub", "");
+    let report = h.reload("dns=on\ndns_listen=127.0.0.1:5354\n").unwrap();
+    assert!(report.restart_required.contains(&"dns"), "{report:?}");
+    assert!(
+        !report.restart_required.contains(&"dns_listen"),
+        "{report:?}"
+    );
+    let mut h = ReloadHarness::new("worker-stub", "");
+    h.pm.configured_dns_enabled = true;
+    h.pm.shard_id = 1;
+    let report = h.reload("dns=on\ndns_listen=127.0.0.1:5354\n").unwrap();
+    assert!(
+        !report.restart_required.contains(&"dns_listen"),
+        "{report:?}"
+    );
+
     // The security keys come first.
     let mut h = ReloadHarness::new("order", "");
     let report = h
@@ -10413,6 +10431,38 @@ fn peers_at_one_address_each_get_their_own_keys() {
         assert!(!reply.is_empty());
         assert!(net.unmasked_by(i, &reply).iter().all(|&m| m), "peer {i}");
     }
+
+    // Echo requests (`yipctl ping`) and the replies to them: each under the
+    // keys of the peer it is for.
+    net.hub.cover_traffic_ms = None;
+    let hex = |pk: &[u8; 32]| pk.iter().map(|b| format!("{b:02x}")).collect::<String>();
+    let hub_ep: SocketAddr = "10.0.0.9:2000".parse().unwrap();
+    for i in 0..2 {
+        let now = 61_000 + 1_000 * i as u64;
+        let _ = tick_to(&mut net.hub, nat, now);
+        let (tx, _rx) = std::sync::mpsc::channel();
+        let target = hex(&net.hub.peers[i].pubkey);
+        net.hub.start_ping(&target, 1, 1_000, tx);
+        let request = tick_to(&mut net.hub, nat, now + 1);
+        assert!(!request.is_empty(), "a request to peer {i}");
+        assert!(
+            net.unmasked_by(i, &request).iter().all(|&m| m),
+            "the request to peer {i}"
+        );
+
+        let _ = tick_to(&mut net.spokes[i], hub_ep, now + 2);
+        let (tx, _rx) = std::sync::mpsc::channel();
+        let target = hex(&net.spokes[i].peers[0].pubkey);
+        net.spokes[i].start_ping(&target, 1, 1_000, tx);
+        let asked = tick_to(&mut net.spokes[i], hub_ep, now + 3);
+        assert!(!asked.is_empty(), "a request from peer {i}");
+        let reply = deliver(&mut net.hub, nat, &asked, now + 3);
+        assert!(!reply.is_empty(), "a reply to peer {i}");
+        assert!(
+            net.unmasked_by(i, &reply).iter().all(|&m| m),
+            "the reply to peer {i}"
+        );
+    }
 }
 
 /// The same for what is queued between ticks (rename gossip and mDNS), on
@@ -12333,6 +12383,64 @@ fn a_blank_peer_alias_is_no_alias() {
         assert_eq!(pm.add_peer_with_transport(cfg, None), Ok(()));
         let i = pm.index_of_pubkey(&[b; 32]).unwrap();
         assert_eq!(pm.peers[i].alias, None);
+    }
+}
+
+/// A direct raw-UDP peer has a fixed tunnel overhead, by address family;
+/// obfuscation, a cap on what is sent, or a carrier takes it away.
+#[test]
+fn only_a_plain_direct_path_has_a_wire_margin() {
+    let (mut pm, _b, _ep_a, _ep_b, _ka, _kb) = established_pm_pair(u64::MAX / 4);
+    assert_eq!(PeerManager::path_of(&pm.peers[0]), PeerPath::Direct);
+    pm.peers[0].endpoint = Some("198.51.100.7:443".parse().unwrap());
+    let v4 = u16::try_from(crate::tunnel::IPV4_WIRE_OVERHEAD).unwrap();
+    assert_eq!(pm.wire_margin(&pm.peers[0]), Some(v4));
+    pm.peers[0].endpoint = Some("[2001:db8::7]:443".parse().unwrap());
+    let v6 = u16::try_from(crate::tunnel::IPV6_WIRE_OVERHEAD).unwrap();
+    assert_eq!(pm.wire_margin(&pm.peers[0]), Some(v6));
+
+    pm.obf_key = Some([7; 16]);
+    assert_eq!(pm.wire_margin(&pm.peers[0]), None, "obfuscated");
+    pm.obf_key = None;
+    pm.max_egress_len = Some(1200);
+    assert_eq!(pm.wire_margin(&pm.peers[0]), None, "capped");
+    pm.max_egress_len = None;
+    pm.carrier = Some("quic");
+    assert_eq!(pm.wire_margin(&pm.peers[0]), None, "a carrier");
+}
+
+/// When the configured roles now resolve to other users than the socket
+/// took at the start (a name moved to another uid, say), shard 0 reports
+/// `control_roles` as needing a restart; a worker shard does not.
+#[test]
+fn reload_flags_control_roles_that_resolve_differently_on_shard_zero() {
+    use crate::config::{ControlPrincipal, ControlRolesSpec};
+    let access = crate::control::SocketAccess {
+        group: Some("no such group yip".into()),
+        mode: None,
+    };
+    let configured = ControlRolesSpec {
+        read: Some(vec![ControlPrincipal::Uid(4242)]),
+        ..ControlRolesSpec::default()
+    };
+    let at_start = ControlRolesSpec {
+        read: Some(vec![ControlPrincipal::Uid(4243)]),
+        ..ControlRolesSpec::default()
+    };
+    for shard in [0usize, 1] {
+        let mut h = ReloadHarness::new(&format!("roles-{shard}"), "control_read=uid:4242\n");
+        let sock = h.dir.join("yip.sock");
+        let control = crate::control::ControlHandle::bind_with_roles(&sock, &access, &configured)
+            .unwrap()
+            .resolved_at_start_as(&at_start);
+        h.pm.set_control(Some(control), "yip0".into(), std::time::Instant::now());
+        h.pm.shard_id = shard;
+        let report = h.reload("").unwrap();
+        assert_eq!(
+            report.restart_required.contains(&"control_roles"),
+            shard == 0,
+            "shard {shard}: {report:?}"
+        );
     }
 }
 

@@ -521,6 +521,14 @@ impl ControlHandle {
         ControlRoles::resolve(spec, &self.access) != *self.roles
     }
 
+    /// Tests: the socket as if, at the start, its roles had resolved as
+    /// `spec` does now (a name since moved to another uid, say).
+    #[cfg(test)]
+    pub(crate) fn resolved_at_start_as(mut self, spec: &ControlRolesSpec) -> Self {
+        self.roles = std::sync::Arc::new(ControlRoles::resolve(spec, &self.access));
+        self
+    }
+
     /// Try to receive the next pending control request without blocking.
     pub fn try_recv(&self) -> Result<ControlRequest, TryRecvError> {
         self.rx.try_recv()

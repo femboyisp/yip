@@ -768,6 +768,8 @@ impl PeerManager {
         };
         r.resends += 1;
         r.next_resend_ms = now_ms.saturating_add(super::HANDSHAKE_RETRY_MS);
+        // Sent again: its answer no longer times a round trip (#558).
+        r.hs.last_sent_ms = now_ms;
         let init = r.hs.init_pkt.clone();
         let frag_len = super::handshake_frag_len_for(self.max_egress_len);
         super::handshake_packets(&init, frag_len, &mut self.junk_rng)
@@ -3371,6 +3373,17 @@ mod tests {
         }
     }
 
+    std::thread_local! {
+        /// [`race`]'s clock on the microsecond ping clock: its `t`.
+        static RACE_US: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    }
+
+    /// The ping clock of the nodes in [`race`], so that a round trip it
+    /// records is in the race's own time.
+    fn race_clock() -> u64 {
+        RACE_US.with(std::cell::Cell::get)
+    }
+
     /// Knobs of [`race`].
     #[derive(Clone, Copy, Default)]
     struct RaceOpts {
@@ -3413,6 +3426,8 @@ mod tests {
     fn race(o: RaceOpts) -> RaceOut {
         let ca = test_ca();
         let (mut pm_s, mut pm_l, small, large) = mesh_pair(&ca, &ca);
+        pm_s.ping_clock = race_clock;
+        pm_l.ping_clock = race_clock;
         let (n1, s_init) = s_on_the_relay(&mut pm_s);
         let (n2, l_init) = s_on_the_relay(&mut pm_l);
         let now = n1.max(n2);
@@ -3450,6 +3465,7 @@ mod tests {
         let mut t = now;
         for step in 0..4_000u64 {
             t = now + 1 + step * 10;
+            RACE_US.with(|c| c.set(t * 1000));
             if step * 10 >= o.l_init_delay_ms {
                 to_s.extend(late_l_init.take());
             }
@@ -3593,11 +3609,18 @@ mod tests {
     /// (waiting to dial) and answers it, sending its dropped Init again
     /// with that answer; L sends its answer to that one again, and S
     /// takes that session instead of its own.
+    /// The session S takes comes from an Init it sent again, so no round
+    /// trip is timed from it (#558): not the seconds since it first went.
     #[test]
     fn a_reopen_race_with_a_slow_relay_ends_in_one_session() {
-        let (s_to_l, l_to_s) = reopen_race(super::REOPEN_GLARE_MS + 1_000);
-        assert!(s_to_l.is_some_and(|ms| ms <= 12_000), "{s_to_l:?}");
-        assert!(l_to_s.is_some_and(|ms| ms <= 12_000), "{l_to_s:?}");
+        let r = race(RaceOpts {
+            l_init_delay_ms: super::REOPEN_GLARE_MS + 1_000,
+            ..RaceOpts::default()
+        });
+        assert!(r.s_to_l.is_some_and(|ms| ms <= 12_000), "{:?}", r.s_to_l);
+        assert!(r.l_to_s.is_some_and(|ms| ms <= 12_000), "{:?}", r.l_to_s);
+        let rtt = r.pm_s.peers[0].rtt_us;
+        assert!(rtt.is_none_or(|us| us < 1_000_000), "{rtt:?} us");
     }
 
     /// The window holds back only what the peer sent before it could have

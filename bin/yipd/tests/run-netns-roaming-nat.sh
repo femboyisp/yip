@@ -74,7 +74,7 @@ field() { grep "^$2=" <<<"$1" | cut -d= -f2; }
 PSK="$(printf '5a%.0s' $(seq 32))"
 KEY_A="$("$YIPD" --genkey)"; KEY_B="$("$YIPD" --genkey)"
 
-write_conf() { # file own-key peer-key listen peer-endpoint (unused) shards obf(0|1)
+write_conf() { # file own-key peer-key listen peer-endpoint shards obf(0|1)
     cat >"$1" <<EOF
 local_private=$(field "$2" private)
 local_public=$(field "$2" public)
@@ -83,9 +83,9 @@ pq_public_key=$(field "$3" pq_public)
 listen=$4
 peer_endpoint=$5
 device=yip0
-shards=$7
+shards=$6
 EOF
-    [ "$8" -eq 0 ] || echo "obf_psk=$PSK" >>"$1"
+    [ "$7" -eq 0 ] || echo "obf_psk=$PSK" >>"$1"
 }
 
 topology() { # new-public-address
@@ -123,8 +123,8 @@ run_case() { # name new-public-address shards pool(0|1) obf(0|1) receive-only(0|
     CASE="$1 shards=$3 pool=$4 obf_psk=$5 receive_only=$6"
     echo "[case] $CASE"
     topology "$2"
-    write_conf "$TMP/a.conf" "$KEY_A" "$KEY_B" "0.0.0.0:$PORT" "$B_IP:$PORT" true "$3" "$5"
-    write_conf "$TMP/b.conf" "$KEY_B" "$KEY_A" "$B_IP:$PORT" "$PUB1:20001" false "$3" "$5"
+    write_conf "$TMP/a.conf" "$KEY_A" "$KEY_B" "0.0.0.0:$PORT" "$B_IP:$PORT" "$3" "$5"
+    write_conf "$TMP/b.conf" "$KEY_B" "$KEY_A" "$B_IP:$PORT" "$PUB1:20001" "$3" "$5"
     local env_a=()
     [ "$4" -eq 0 ] || env_a+=(YIP_EGRESS_POOL=1)
     ip netns exec "$B" "$YIPD" "$TMP/b.conf" >"$TMP/b.log" 2>&1 & PID_B=$!

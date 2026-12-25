@@ -2,7 +2,8 @@
 //!
 //! A reload (`SIGHUP`, or `yipctl reload`) re-reads the file and applies
 //! what can change while running: peers, allowed IPs, FEC, DAITA, `kem`,
-//! `learn_address`, the mesh names and the DNS stub's rules. Everything else is bound at start. [`not_applied`]
+//! `learn_address`, `nat_port_prediction`, the mesh names and the DNS
+//! stub's rules. Everything else is bound at start. [`not_applied`]
 //! names each such key the new file changes, so the reload reports it as
 //! `restart required` instead of taking it in silence. It destructures
 //! [`Config`] and [`PeerConfig`] without `..`: a new field does not

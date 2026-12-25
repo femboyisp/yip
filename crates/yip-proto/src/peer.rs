@@ -83,7 +83,10 @@ pub struct PeerStats {
     /// How traffic reaches the peer (#568): `direct` (a configured or
     /// published endpoint), `punched` (a hole punched through NAT), `relay`
     /// (through the rendezvous server's relay) or `pending` (no session).
-    /// Absent from daemons before #568.
+    /// `direct` and `punched` follow how far this node's own dialling had
+    /// got when the session came up, so for a peer that dialled in either
+    /// can be shown: a punched path and a peer that reached this node on
+    /// its own look the same. Absent from daemons before #568.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub path: Option<String>,
     /// Resolved DNS device name from `NameTable` (#383).
