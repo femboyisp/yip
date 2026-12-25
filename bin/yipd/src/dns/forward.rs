@@ -10,8 +10,8 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpStream, UdpSocket};
 use tokio::sync::Semaphore;
 use yip_dns::wire::{
-    encode_response, truncate_udp_response_if_needed, DnsQuery, DnsResponse, EdeCode, Rcode,
-    MAX_DNS_TCP_MSG,
+    answers_question, encode_response, truncate_udp_response_if_needed, DnsQuery, DnsResponse,
+    EdeCode, Rcode,
 };
 
 use crate::metrics::{DnsUpstreamErrorReason, MetricsRegistry};
@@ -26,6 +26,10 @@ pub const NEGATIVE_CACHE_MAX_ENTRIES: usize = 512;
 pub const NEGATIVE_CACHE_TTL: Duration = Duration::from_secs(5);
 
 const DNS_HEADER_LEN: usize = 12;
+/// The largest message the two-byte length prefix of DNS over TCP allows.
+const MAX_UPSTREAM_MSG: usize = u16::MAX as usize;
+/// Datagrams that are not the reply, after which an upstream is given up.
+const MAX_STRAY_REPLIES: usize = 16;
 const RCODE_SERVFAIL: u8 = 2;
 
 /// Failure modes returned by [`DnsForwarder::forward_query`].
@@ -343,32 +347,35 @@ async fn exchange_udp(
     sock.connect(upstream)
         .await
         .map_err(|_| UpstreamExchangeError::Io)?;
-    sock.send(outbound)
-        .await
-        .map_err(|_| UpstreamExchangeError::Io)?;
-
     let deadline = tokio::time::Instant::now() + timeout;
-    let mut buf = vec![0u8; MAX_DNS_TCP_MSG];
-    for _ in 0..4 {
-        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
-        if remaining.is_zero() {
-            return Err(UpstreamExchangeError::Timeout);
-        }
-        let n = tokio::time::timeout(remaining, sock.recv(&mut buf))
+    let mut buf = vec![0u8; MAX_UPSTREAM_MSG];
+    let mut strays = 0;
+    // A lost packet costs half the time, not the upstream.
+    for wait_until in [deadline - timeout / 2, deadline] {
+        sock.send(outbound)
             .await
-            .map_err(|_| UpstreamExchangeError::Timeout)?
             .map_err(|_| UpstreamExchangeError::Io)?;
-        if n < DNS_HEADER_LEN {
-            continue;
-        }
-        let reply_txid = u16::from_be_bytes([buf[0], buf[1]]);
-        let is_response = (buf[2] & 0x80) != 0;
-        if is_response && reply_txid == expected_txid {
-            buf.truncate(n);
-            return Ok(buf);
+        while let Ok(received) = tokio::time::timeout_at(wait_until, sock.recv(&mut buf)).await {
+            let n = received.map_err(|_| UpstreamExchangeError::Io)?;
+            if is_reply(&buf[..n], outbound, expected_txid) {
+                buf.truncate(n);
+                return Ok(buf);
+            }
+            strays += 1;
+            if strays >= MAX_STRAY_REPLIES {
+                return Err(UpstreamExchangeError::Io);
+            }
         }
     }
-    Err(UpstreamExchangeError::Io)
+    Err(UpstreamExchangeError::Timeout)
+}
+
+/// Whether `msg` is a response with the right ID to the question in `query`.
+fn is_reply(msg: &[u8], query: &[u8], expected_txid: u16) -> bool {
+    msg.len() >= DNS_HEADER_LEN
+        && msg[0..2] == expected_txid.to_be_bytes()
+        && msg[2] & 0x80 != 0
+        && answers_question(query, msg)
 }
 
 async fn exchange_tcp(
@@ -406,7 +413,7 @@ async fn exchange_tcp(
         .map_err(|_| UpstreamExchangeError::Io)?;
 
     let msg_len = u16::from_be_bytes(len_buf) as usize;
-    if !(DNS_HEADER_LEN..=MAX_DNS_TCP_MSG).contains(&msg_len) {
+    if msg_len < DNS_HEADER_LEN {
         return Err(UpstreamExchangeError::Io);
     }
 
@@ -417,9 +424,7 @@ async fn exchange_tcp(
         .map_err(|_| UpstreamExchangeError::Timeout)?
         .map_err(|_| UpstreamExchangeError::Io)?;
 
-    let reply_txid = u16::from_be_bytes([body[0], body[1]]);
-    let is_response = (body[2] & 0x80) != 0;
-    if is_response && reply_txid == expected_txid {
+    if is_reply(&body, outbound, expected_txid) {
         Ok(body)
     } else {
         Err(UpstreamExchangeError::Io)
@@ -628,5 +633,150 @@ mod tests {
             .unwrap_err();
         assert_eq!(err, UpstreamExchangeError::Io);
         tcp_task.await.unwrap();
+    }
+
+    /// A stub upstream that answers each datagram as `reply` says.
+    async fn udp_upstream(
+        mut reply: impl FnMut(usize, &[u8]) -> Vec<Vec<u8>> + Send + 'static,
+    ) -> (SocketAddr, tokio::task::JoinHandle<()>) {
+        let sock = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let addr = sock.local_addr().unwrap();
+        let task = tokio::spawn(async move {
+            let mut buf = [0u8; 4096];
+            let mut i = 0;
+            loop {
+                let (n, src) = sock.recv_from(&mut buf).await.unwrap();
+                for r in reply(i, &buf[..n]) {
+                    sock.send_to(&r, src).await.unwrap();
+                }
+                i += 1;
+            }
+        });
+        (addr, task)
+    }
+
+    fn answered(query: &[u8]) -> Vec<u8> {
+        let mut r = query.to_vec();
+        r[2] |= 0x80;
+        r
+    }
+
+    #[tokio::test]
+    async fn a_lost_packet_is_sent_again() {
+        let fwd = DnsForwarder::with_config(1, Duration::from_millis(600), Duration::from_secs(5));
+        let raw = sample_query_bytes(1);
+        let q = parse_query(&raw).unwrap();
+        let (addr, task) = udp_upstream(|i, query| match i {
+            0 => Vec::new(),
+            _ => vec![answered(query)],
+        })
+        .await;
+        let reply = fwd.forward_query(&raw, &q, &[addr], false).await.unwrap();
+        assert_eq!(reply, answered(&raw));
+        task.abort();
+    }
+
+    #[tokio::test]
+    async fn a_reply_to_another_question_is_not_taken() {
+        let fwd = DnsForwarder::with_config(1, Duration::from_millis(600), Duration::from_secs(5));
+        let raw = sample_query_bytes(1);
+        let q = parse_query(&raw).unwrap();
+        let (addr, task) = udp_upstream(|_, query| {
+            let mut other = answered(query);
+            other[13] ^= 1; // another name
+            let mut upper = answered(query);
+            upper[13..17].make_ascii_uppercase(); // the same one
+            vec![other, upper]
+        })
+        .await;
+        let reply = fwd.forward_query(&raw, &q, &[addr], false).await.unwrap();
+        assert_eq!(&reply[12..17], b"\x04TEST");
+        task.abort();
+
+        // Nothing but strays: given up before the time is.
+        let fwd = DnsForwarder::with_config(1, Duration::from_secs(20), Duration::from_secs(5));
+        let (addr, task) = udp_upstream(|_, query| vec![query.to_vec(); MAX_STRAY_REPLIES]).await;
+        let started = Instant::now();
+        assert_eq!(
+            fwd.forward_query(&raw, &q, &[addr], false).await,
+            Err(ForwardError::UpstreamFailed)
+        );
+        assert!(started.elapsed() < Duration::from_secs(8));
+        task.abort();
+    }
+
+    #[tokio::test]
+    async fn tcp_answers_up_to_the_limit_of_the_protocol_are_passed_on() {
+        for len in [MAX_UPSTREAM_MSG, 4097, DNS_HEADER_LEN - 1] {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let raw = sample_query_bytes(7);
+            let mut body = answered(&raw);
+            body.resize(len, 0);
+            let server = tokio::spawn(async move {
+                let (mut s, _) = listener.accept().await.unwrap();
+                let mut query = vec![0u8; 2 + sample_query_bytes(7).len()];
+                s.read_exact(&mut query).await.unwrap();
+                s.write_all(&(body.len() as u16).to_be_bytes())
+                    .await
+                    .unwrap();
+                s.write_all(&body).await.unwrap();
+            });
+            let got = exchange_tcp(&raw, 7, addr, Duration::from_secs(5)).await;
+            if len < DNS_HEADER_LEN {
+                assert_eq!(got, Err(UpstreamExchangeError::Io));
+            } else {
+                assert_eq!(got.unwrap().len(), len);
+            }
+            server.await.unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn a_slow_upstream_is_asked_once() {
+        let sock = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let addr = sock.local_addr().unwrap();
+        let raw = sample_query_bytes(7);
+        let server = tokio::spawn(async move {
+            let mut buf = [0u8; 512];
+            let (n, src) = sock.recv_from(&mut buf).await.unwrap();
+            let mut again = [0u8; 512];
+            let second = tokio::time::timeout(Duration::from_millis(100), sock.recv(&mut again));
+            let asked_twice = second.await.is_ok();
+            sock.send_to(&answered(&buf[..n]), src).await.unwrap();
+            asked_twice
+        });
+        // The second packet is due after half of this.
+        let got = exchange_udp(&raw, 7, addr, Duration::from_secs(10)).await;
+        assert_eq!(got.unwrap(), answered(&raw));
+        assert!(!server.await.unwrap());
+    }
+
+    #[tokio::test]
+    async fn the_shortest_tcp_answer_is_a_header() {
+        for len in [DNS_HEADER_LEN - 1, DNS_HEADER_LEN, DNS_HEADER_LEN + 1] {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let raw = sample_query_bytes(7);
+            // A refusal without the question.
+            let mut body = vec![0, 7, 0x81, 0x85];
+            body.resize(len, 0);
+            let sent = body.clone();
+            let server = tokio::spawn(async move {
+                let (mut s, _) = listener.accept().await.unwrap();
+                let mut query = vec![0u8; 2 + sample_query_bytes(7).len()];
+                s.read_exact(&mut query).await.unwrap();
+                let mut out = (sent.len() as u16).to_be_bytes().to_vec();
+                out.extend_from_slice(&sent);
+                s.write_all(&out).await.unwrap();
+            });
+            let got = exchange_tcp(&raw, 7, addr, Duration::from_secs(5)).await;
+            if len < DNS_HEADER_LEN {
+                assert_eq!(got, Err(UpstreamExchangeError::Io), "{len}");
+            } else {
+                assert_eq!(got, Ok(body), "{len}");
+            }
+            server.await.unwrap();
+        }
     }
 }

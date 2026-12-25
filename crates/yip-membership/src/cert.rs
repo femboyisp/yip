@@ -217,6 +217,15 @@ impl Cert {
         Some(u64::from_be_bytes(bytes))
     }
 
+    /// This cert's rank for a contested device name: the smaller wins. The
+    /// first issue time, which an online renewal keeps and an offline
+    /// re-issue keeps only with `yip-ca sign-cert --first-issued`;
+    /// `u64::MAX` for a cert without one, since its `not_before` moves with
+    /// every renewal and would hand its name to another node.
+    pub fn name_seniority(&self) -> u64 {
+        self.first_issued().unwrap_or(u64::MAX)
+    }
+
     /// Set (or replace) `TAG_FIRST_ISSUED` with the 8-byte big-endian Unix timestamp.
     pub fn set_first_issued(&mut self, ts: u64) {
         self.tags.retain(|(tag, _)| *tag != TAG_FIRST_ISSUED);
@@ -1142,6 +1151,7 @@ mod tests {
         let mut cert = make_cert(&ca_key, member, net, 100, 500);
         assert_eq!(cert.device_name(), None);
         assert_eq!(cert.first_issued(), None);
+        assert_eq!(cert.name_seniority(), u64::MAX);
 
         cert.set_device_name("Web-01").unwrap();
         cert.set_first_issued(1_700_000_123);
@@ -1160,6 +1170,7 @@ mod tests {
         assert_eq!(decoded, cert);
         assert_eq!(decoded.device_name(), Some("core-gw"));
         assert_eq!(decoded.first_issued(), Some(1_700_000_456));
+        assert_eq!(decoded.name_seniority(), 1_700_000_456);
         assert!(verify_cert(&decoded, &[ca_pub], &net, &member, 200, 0).is_ok());
 
         // Unknown tag IDs remain forward-compatible.

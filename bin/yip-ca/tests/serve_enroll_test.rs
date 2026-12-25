@@ -125,6 +125,8 @@ async fn a_token_enrols_a_node_and_its_cert_renews() {
     // The address's lease time is added at enrolment: the token's issue time.
     assert_eq!(cert.tags[..2], tags[..]);
     assert_eq!(cert.v4_leased_at(), Some(issued));
+    // So is its first issue time, which ranks it for a contested name.
+    assert_eq!(cert.first_issued(), Some(issued));
     let now = now_unix();
     verify_cert(&cert, &[ca.root_pk], &NET, &node_id, now, 10).unwrap();
 
@@ -142,6 +144,7 @@ async fn a_token_enrols_a_node_and_its_cert_renews() {
         Some(issued),
         "and the original lease time"
     );
+    assert_eq!(renewed.name_seniority(), issued, "and its seniority");
     assert_eq!(
         renewed.not_after - renewed.not_before,
         cert.not_after - cert.not_before,
@@ -250,10 +253,13 @@ async fn a_token_without_an_address_gets_no_lease_time() {
         ttl_secs: 3_600,
     };
     let token = token_for(&ca, node_id, &node_sign, None);
+    let issued = token.issued_at_unix;
     let cert = enroll_node(ca.addr, &node_sign, request, EnrollAuth::Token(token))
         .await
         .expect("a token enrolment without an address must succeed");
-    assert_eq!(cert.tags, tags);
+    assert_eq!(cert.tags[..1], tags[..]);
+    assert_eq!(cert.tags.len(), 2, "its own tag and the first issue time");
+    assert_eq!(cert.first_issued(), Some(issued));
     assert_eq!(cert.v4_leased_at(), None);
 }
 
@@ -516,4 +522,52 @@ async fn challenge_carries_cached_signed_policy_and_defeats_ttl_mitm() {
         3_600,
         "client must request its full 3600 s TTL when signed_policy is stripped"
     );
+}
+
+/// #566: a signer told to stop (SIGTERM/SIGINT in `run_signer`) returns
+/// instead of being killed, so its nonce vault is dropped and wiped.
+#[tokio::test]
+async fn signer_returns_when_told_to_stop_so_its_vault_is_wiped() {
+    let (pubkey_package, key_packages) = dealer_generate(2, 3).unwrap();
+    let kp = key_packages.values().next().cloned().unwrap();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (stop_tx, stop_rx) = tokio::sync::oneshot::channel::<()>();
+    let signer = tokio::spawn(yip_ca::serve::run_signer_until(
+        addr,
+        kp,
+        pubkey_package,
+        SignerPolicy::default(),
+        async {
+            let _ = stop_rx.await;
+        },
+    ));
+    // The coordinator side: take the signer's commitments, then stay quiet.
+    let (mut conn, _) = listener.accept().await.unwrap();
+    let _: CaWireMessage = read_framed(&mut conn).await.unwrap();
+    stop_tx.send(()).unwrap();
+    let done = tokio::time::timeout(Duration::from_secs(5), signer)
+        .await
+        .expect("the signer must stop when told to, with the connection still open");
+    done.unwrap().unwrap();
+    drop(conn);
+
+    // A stop before the coordinator ever reads anything (connect and the
+    // first publish race it too).
+    let (pubkey_package, key_packages) = dealer_generate(2, 3).unwrap();
+    let kp = key_packages.values().next().cloned().unwrap();
+    let silent = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let done = tokio::time::timeout(
+        Duration::from_secs(5),
+        yip_ca::serve::run_signer_until(
+            silent.local_addr().unwrap(),
+            kp,
+            pubkey_package,
+            SignerPolicy::default(),
+            std::future::ready(()),
+        ),
+    )
+    .await
+    .expect("a stop before the first publish returns at once");
+    done.unwrap();
 }

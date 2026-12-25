@@ -572,6 +572,8 @@ pub struct CliControl {
     pub allow_exit: bool,
     /// `control_accept_routes=` (comma-separated CIDRs).
     pub accept_routes: Option<String>,
+    /// `control_accept_split_dns=` (comma-separated domains).
+    pub accept_split_dns: Option<String>,
     /// Configure host OS DNS automatically (`--accept-dns` -> `dns_mode=auto`).
     pub accept_dns: bool,
 }
@@ -594,6 +596,7 @@ impl std::fmt::Debug for CliControl {
             .field("endpoint", &self.endpoint)
             .field("allow_exit", &self.allow_exit)
             .field("accept_routes", &self.accept_routes)
+            .field("accept_split_dns", &self.accept_split_dns)
             .field("accept_dns", &self.accept_dns)
             .finish()
     }
@@ -631,6 +634,7 @@ pub fn parse_cli_control(
             "--control-insecure" => cli.insecure = true,
             "--allow-exit" => cli.allow_exit = true,
             "--accept-routes" => cli.accept_routes = Some(value()?),
+            "--accept-split-dns" => cli.accept_split_dns = Some(value()?),
             "--accept-dns" => cli.accept_dns = true,
             other => {
                 return Err(io::Error::new(
@@ -727,10 +731,13 @@ pub fn cli_config(cli: &CliControl, enroll: EnrollFn<'_>) -> io::Result<Config> 
     if let Some(r) = &cli.accept_routes {
         lines.push(("control_accept_routes", r));
     }
-    if cli.accept_dns {
-        lines.push(("dns_mode", "auto"));
+    if let Some(d) = &cli.accept_split_dns {
+        lines.push(("control_accept_split_dns", d));
     }
     let mut config = Config::parse(&config_text(&lines))?;
+    if cli.accept_dns {
+        config.set_accept_dns()?;
+    }
     config.control_state = Some(state);
     prepare(&mut config, cli.name.clone(), true, enroll)?;
     Ok(config)
@@ -1769,8 +1776,17 @@ mod tests {
         assert!(cli.allow_unsigned_map);
         assert!(cli.require_signed_map);
 
-        let d =
-            parse_cli_control("u".into(), &mut args(&["--accept-routes", "10.9.0.0/16"])).unwrap();
+        let d = parse_cli_control(
+            "u".into(),
+            &mut args(&[
+                "--accept-routes",
+                "10.9.0.0/16",
+                "--accept-split-dns",
+                "corp.example",
+            ]),
+        )
+        .unwrap();
+        assert_eq!(d.accept_split_dns.as_deref(), Some("corp.example"));
         assert_eq!(d.url, "u");
         assert_eq!(d.accept_routes.as_deref(), Some("10.9.0.0/16"));
         assert_eq!(

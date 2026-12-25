@@ -103,6 +103,13 @@ pub async fn enroll_node_for_ca(
     if let EnrollAuth::Token(token) = &auth {
         // The CA signs no cert that starts before its token was issued.
         not_before = not_before.max(token.issued_at_unix);
+        // When the node was first let in, which ranks it for a contested
+        // device name: also the token's issue time. A renewal keeps it.
+        tags.retain(|(t, _)| *t != yip_membership::TAG_FIRST_ISSUED);
+        tags.push((
+            yip_membership::TAG_FIRST_ISSUED,
+            token.issued_at_unix.to_be_bytes().to_vec(),
+        ));
         // A first certificate that grants a mesh IPv4 records when the
         // administrator leased it: the token's issue time, so enrolling
         // again with the same token cannot outrank a later lease. A renewal

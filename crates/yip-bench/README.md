@@ -334,29 +334,77 @@ sudo PING_COUNT=1000 UDP_RATE=100M bash crates/yip-bench/tests/run-iperf-compare
 
 `tests/run-chaos-compare.sh` (#278) goes past the plain loss + 5 ms delay of the
 other sweeps. Each named profile shapes both directions of a contender's underlay
-veth pair with `tc netem`, plus a `tbf` child qdisc for the rate-limited ones, in
-the spirit of [Comcast](https://github.com/tylertreat/comcast):
+with `tc netem`, plus a `tbf` child qdisc for the rate-limited ones, in the
+spirit of [Comcast](https://github.com/tylertreat/comcast).
 
-| profile | netem (one-way) | tbf |
-|---|---|---|
-| `baseline` | `delay 5ms` | - |
-| `jitter-normal` | `delay 10ms 3ms distribution normal` | - |
-| `jitter-pareto` | `delay 10ms 5ms distribution pareto` | - |
-| `reorder` | `delay 10ms reorder 25% 50% gap 5` | - |
-| `duplicate` | `delay 5ms duplicate 2%` | - |
-| `corrupt` | `delay 5ms corrupt 0.3%` | - |
-| `rate-50mbit` | `delay 5ms` | `rate 50mbit burst 32kbit latency 50ms` |
-| `lte` | `delay 30ms 10ms distribution normal loss 0.5%` | `rate 40mbit burst 64kbit latency 60ms` |
-| `starlink` | `delay 20ms 6ms distribution normal loss 1% 25%` | `rate 100mbit burst 128kbit latency 50ms` |
-| `wifi-lossy` | `delay 4ms 3ms distribution normal loss 3% 25% duplicate 0.5% corrupt 0.1%` | `rate 20mbit burst 32kbit latency 40ms` |
-| `metro-congested` | `delay 15ms 8ms distribution pareto loss 0.5% reorder 2% 25%` | `rate 10mbit burst 16kbit latency 150ms` |
+netem does not sit on the endpoints' own veths. A UDP GSO skb (yipd sends
+batches of up to 32 datagrams) passes a qdisc whole and is only split after
+it, so netem there drops whole batches and counts each as one drop: with yipd,
+`loss 1%` on the sender's veth showed as 0.043% in netem's counters, offloads off,
+while 1.040% of the datagrams were lost, in bursts of a whole batch (one run, raw
+output in [`results/598-netem/`](results/598-netem/)). Each pair is
+therefore linked through a wire namespace (`netem_wire_link` in
+`tests/netem-lib.sh`): endpoint veth, bridge, endpoint veth, with offloads off
+at the ends and GRO off on the bridge's ports. netem and tbf sit on the
+bridge's egress ports, where every packet is single. Chaos numbers from before
+this change (#598) are not comparable with later ones. The run starts with the
+bare underlay over a direct link and over the wire, so the hop's cost is in
+every summary.
 
-The presets are representative shapes, not measurements of real links. Notes:
+| profile | netem (one-way) | tbf | loss | reordered |
+|---|---|---|---|---|
+| `baseline` | `delay 5ms` | - | 0 | 0 |
+| `jitter-normal` | `delay 10ms 3ms distribution normal` | - | 0 | 85% |
+| `jitter-pareto` | `delay 10ms 5ms distribution pareto` | - | 0 | 95% |
+| `reorder` | `delay 10ms reorder 25% gap 5` | - | 0 | 12.5% |
+| `duplicate` | `delay 5ms duplicate 2%` | - | 0 | 0 |
+| `corrupt` | `delay 5ms corrupt 0.3%` | - | 0 | 0 |
+| `rate-50mbit` | `delay 5ms` | `rate 50mbit burst 32kbit latency 50ms` | 0 | 0 |
+| `lte` | `delay 30ms 10ms distribution normal loss 0.5%` | `rate 40mbit burst 64kbit latency 60ms` | 0.5% | 95% |
+| `starlink` | `delay 20ms 6ms distribution normal loss gemodel 0.7576% 75% 100% 0%` | `rate 100mbit burst 128kbit latency 50ms` | 1% | 91% |
+| `wifi-lossy` | `delay 4ms 3ms distribution normal loss gemodel 2.3196% 75% 100% 0% duplicate 0.5% corrupt 0.1%` | `rate 20mbit burst 32kbit latency 40ms` | 3% | 85% |
+| `metro-congested` | `delay 15ms 8ms distribution pareto loss 0.5% reorder 2%` | `rate 10mbit burst 16kbit latency 150ms` | 0.5% | 97% |
 
-- Jitter without a rate also reorders packets, so the jitter profiles stress
-  reordering too. `reorder 25% 50% gap 5` delays the first four packets of each
-  cycle and then sends each packet early with probability 25%; without `gap`,
-  iproute2 implies `gap 1`, so `reorder 2% 25%` sends 2% of all packets early.
+The presets are representative shapes, not measurements of real links. The loss
+and reordered columns are what netem did on a wire on Linux 6.18, with each
+profile's full spec and tbf (`tests/netem-check.sh --profiles`: qdisc counters
+over 300,000 packets; a sequenced probe of 20,000 packets at 4,000 packets/s,
+where a packet counts as reordered if it arrived before one with a lower
+sequence number). The raw output of that run, with commit, kernel and command,
+is in [`results/598-netem/`](results/598-netem/). Every run measures loss and reorder again, per profile and
+direction, and checks that no GSO batches reached netem (mean bytes per skb at
+most one frame, and netem saw no more packets than entered the wire), that
+nothing dropped on the path outside netem, that the offloads are still off and
+that the cell had enough packets to tell its stated loss from none. A profile
+that fails any check is INVALID: its numbers are left out of every table and
+line, the table says why, and `STRICT=1` makes the run exit 1 (a driver that
+voids and reruns a round with `netem_round_void` passes if the rerun is clean;
+the voids are still counted and printed). Only loss and a stated reorder rate
+are checked against the spec; what `duplicate`, `corrupt` and jitter do is not.
+The iperf, scp and compare sweeps (`run-iperf-compare.sh`, `run-scp-compare.sh`,
+`run-compare.sh`) do not use the wire yet (`NETEM_WIRE=0`): their netem still
+sees yipd's GSO batches whole. Notes:
+
+- **Every profile with jitter reorders most packets**, not only `reorder` and
+  `metro-congested`: each packet gets its own delay, so later packets overtake
+  earlier ones. `lte`, `starlink` and `wifi-lossy` are not in-order links, and
+  `metro-congested`'s `reorder 2%` is lost in its pareto jitter. How much jitter
+  reorders depends on the packet rate (the share above is at 4,000 packets/s).
+  `duplicate` reorders a little too: now and then a duplicate overtakes.
+- `reorder 25% gap 5` delays the first four packets of each cycle and then
+  sends each packet early with probability 25%; an early packet starts the next
+  cycle, so 1 packet in 4 + 1/0.25 = 8 (12.5%) is early. Without `gap`, iproute2
+  implies `gap 1`, so `reorder 2%` sends 2% of all packets early.
+- No profile uses netem's correlation argument (`loss 1% 25%`, `reorder 25%
+  50%`). The kernel averages each random draw with the previous one, so the
+  stated rate is not kept: measured on a wire, `loss 1% 25%` dropped nothing
+  of 299,929 packets and `loss 3% 25%` 0.034%, `reorder 25% 50% gap 5`
+  reordered 5.73% and `reorder 2% 25%` 0.02%
+  ([raw output](results/598-netem/netem-check-old-correlated-specs.md)). `starlink` and `wifi-lossy` use Gilbert-Elliott loss
+  instead: `loss gemodel p r 100% 0%` loses every packet in the bad state and
+  leaves it with probability r, so bursts average 1/r packets and p / (p + r)
+  of packets are lost. r = 75% is the 1.33-packet mean burst that 25%
+  correlation stands for, and p = loss * r / (1 - loss).
 - tbf shapes wire bytes, so each tunnel's own overhead (headers, and FEC parity
   and retransmits for yip) counts against the rate. Bursts of 16-32 kbit
   (2-4 KB) are only one to three MTU-sized packets.

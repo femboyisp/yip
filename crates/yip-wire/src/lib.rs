@@ -3,6 +3,7 @@
 //! milestone establishes the public surface later crates depend on.
 #![forbid(unsafe_code)]
 
+pub mod cookie;
 pub mod fragment;
 pub use fragment::{
     chunk_handshake_datagram, HandshakeFragment, HandshakeReassembler, FRAGMENT_HEADER_LEN,

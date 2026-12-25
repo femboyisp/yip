@@ -38,7 +38,7 @@ Unlike the offline single-key CA model where an operator holds the master privat
 - **Standard Ed25519 Certificates**: FROST signatures aggregate linearly into standard 64-byte Ed25519 signatures. Mesh nodes, root sets, and verifiers validate threshold-issued certificates identically to single-signer certificates with zero wire-format changes.
 - **Single-Round (1-RTT) Online Enrollment**: Signers pre-generate nonce commitment pools (`frost_ed25519::round1::preprocess`) and register them with the coordinator, eliminating Round 1 commitment exchange at enrollment time.
 - **Asynchronous Fault Tolerance (ROAST)**: Certificate issuance succeeds as long as any *t* of *n* signers respond, even if *n* - *t* signers are offline, high-latency, or malicious.
-- **Single-Use Nonce Vault**: Ephemeral nonces are held only in memory (not `mlock`ed), removed on single-use consumption (`take_once`), and bound to 128-bit CSPRNG boot epochs, so a signer refuses nonces from before a restart. A restored VM snapshot restores the vault too, so this is not snapshot-rollback protection.
+- **Single-Use Nonce Vault**: Ephemeral nonces are held in locked memory (`mlock`, left out of core dumps, zeroed when spent and when the signer stops), removed on single-use consumption (`take_once`), and bound to 128-bit CSPRNG boot epochs, so a signer refuses nonces from before a restart. A restored VM snapshot restores the vault too, so this is not snapshot-rollback protection.
 - **Automated Lifecycle**: Nodes running `yipd` automatically monitor certificate lifetime and renew in the background at ≥ 70% of TTL.
 
 ---
@@ -53,7 +53,7 @@ yip-ca dealer-gen --threshold 2 --signers 3 --out-dir /etc/yip/ca-shares
 ```
 
 This creates:
-- `pubkey_package.json`: Contains the group verifying key (`threshold_ca_public`) and individual signer verification keys. Distribute this to the coordinator and all signers.
+- `pubkey_package.json`: Contains the group verifying key (`threshold_ca_public`; put it in member configs as `ca_public=`, since yipd has no `threshold_ca_public` key) and individual signer verification keys. Distribute this to the coordinator and all signers.
 - `signer_1.json`, `signer_2.json`, `signer_3.json`: Private `KeyPackage` shares. **Distribute exactly one file to each respective signer host and keep them secret (`chmod 0600`)**.
 
 Take note of the printed group public key, for example:
@@ -262,13 +262,23 @@ The order of upgrades does not matter then.
 
 **If they could not**, upgrade in this order:
 
-1. **Upgrade every `yipd` node.** A 0.3.0 node still renews against the 0.2.x
-   CA, presenting its current certificate.
+1. **Upgrade every `yipd` node, and restart them all together:** a 0.3.0
+   node cannot connect to one still on 0.2.x. A 0.3.0 node still renews
+   against the 0.2.x CA, presenting its current certificate.
 2. **Upgrade the coordinator and every signer together**, all to 0.3.0, with
    the same `--admin-pubkey` and `--max-ttl`. A 0.2.x signer and a 0.3.0
    coordinator (or the reverse) do not mix.
 3. **Check the old certificates' lifetimes.** A renewal asks for the old
    certificate's lifetime, capped at the CA's `--max-ttl` (default 30 days).
+
+Certificates from 0.2.1 or earlier do not say when they were first issued,
+and renewing one does not add it. For a device name that several members
+want, their holders rank last until you re-issue their certificates: a
+certificate enrolled with a bootstrap token, or signed with
+`yip-ca sign-cert`, carries the time. It is the token's issue time, or for
+`sign-cert` today, so the member is still behind everyone issued earlier;
+`sign-cert --first-issued` with the old certificate's `not_before` keeps its
+place (docs/02-configuration.md, "Device names").
 
 Two things wait until step 2 is done:
 

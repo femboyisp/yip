@@ -111,7 +111,6 @@ pq_public_key=${PQ_PUB_B}
 listen=${VETH_A_IP}:${PORT}
 peer_endpoint=${VETH_B_IP}:${PORT}
 device=${TUN_DEV}
-initiate=false
 obf_psk=${OBF_PSK}
 EOF
 
@@ -124,7 +123,6 @@ pq_public_key=${PQ_PUB_A}
 listen=${VETH_B_IP}:${PORT}
 peer_endpoint=${VETH_A_IP}:${PORT}
 device=${TUN_DEV}
-initiate=true
 obf_psk=${OBF_PSK}
 EOF
 

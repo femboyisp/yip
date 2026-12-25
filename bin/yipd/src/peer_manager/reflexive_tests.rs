@@ -8,6 +8,8 @@ use yip_crypto::{generate_keypair, Keypair};
 use yip_membership::record::{record_signing_body, sign as record_sign};
 use yip_membership::RootSet;
 
+mod name_tests;
+
 /// What member A looks like from outside its NAT.
 const A_NAT: &str = "198.51.100.10:443";
 
@@ -430,6 +432,7 @@ fn rekey(
         init_pkt: init_pkt.clone(),
         started_ms: now_ms,
         last_sent_ms: now_ms,
+        sent_us: 0,
         retry_ms: 1_000,
         target: b.ep,
     });
@@ -740,7 +743,7 @@ fn learn_address_is_configurable_and_on_by_default() {
     let cfg = crate::config::Config::parse(&format!("{base}learn_address=false\n")).unwrap();
     assert!(!cfg.learn_address);
     let mut pm = test_peer_manager();
-    crate::tunnel::configure_manager(&mut pm, &cfg, true);
+    crate::tunnel::configure_manager(&mut pm, &cfg, true).unwrap();
     assert!(!pm.learn_address);
 }
 
@@ -1037,8 +1040,8 @@ fn a_revoked_or_removed_peers_report_stops_counting_at_once() {
     assert_eq!(own_endpoints(&a).0, vec![], "unpublished at once");
 }
 
-/// A member whose rekey Init carries an invalid cert is revoked: its
-/// report goes at once.
+/// A member whose rekey Init carries a cert that no longer verifies
+/// (expired) is revoked: its report goes at once.
 #[test]
 fn a_member_revoked_on_rekey_takes_its_report_at_once() {
     let (mut a, mut r1, _) = mesh();
@@ -1053,7 +1056,7 @@ fn a_member_revoked_on_rekey_takes_its_report_at_once() {
     assert!(dial(&mut a, &mut b, A_NAT, 0));
     assert!(a.pm.reflexive.has_report(&b.kp.public));
     let i = a.pm.index_of_pubkey(&b.kp.public).unwrap();
-    let init = rekey_init_with_payload(&a.pm, i, b"not-a-valid-cert");
+    let init = rekey_init_with_payload(&a.pm, i, &expired_cert_bytes(&a.pm, i));
     let _ = a.pm.on_udp(b.ep, &init, 200_000);
     assert!(matches!(a.pm.peers[i].state, PeerSessionState::Idle));
     assert!(!a.pm.reflexive.has_report(&b.kp.public));
@@ -1462,10 +1465,11 @@ fn a_worker_shard_routes_a_mesh_ipv4_only_while_shard_0_does() {
 }
 
 /// Shard 0 withdraws `m`'s address while the worker's queue is full: the
-/// `CertRoutesV4` is dropped, and sent again once the queue drains, though
-/// shard 0's directory does not change again.
+/// withdrawal is owed, in order, and reaches the worker once its queue
+/// drains, though shard 0's directory does not change again; a newer set
+/// for the same peer replaces it rather than following it.
 #[test]
-fn a_cert_routes_update_lost_on_a_full_worker_queue_is_sent_again() {
+fn a_cert_routes_withdrawal_on_a_full_worker_queue_is_owed() {
     use crate::sharding::{share_with_shards, ShardMsg};
     let (mut a, m, mut worker) = shard0_and_worker(100);
     let (tx, rx) = yip_io::spsc::spsc_channel::<ShardMsg, 4>();
@@ -1484,53 +1488,49 @@ fn a_cert_routes_update_lost_on_a_full_worker_queue_is_sent_again() {
     a.pm.reconcile_v4_owners();
     assert_eq!(a.pm.route_table_v4.lookup(CLAIMED_V4), None);
     share_with_shards(&mut a.pm, &tx);
-    // Tried again at the next tick, into the still-full queue: lost again,
-    // and kept once, not piled up.
-    let _ = a.pm.tick(50);
+    // Something else owed in between, which the newer set must not take.
+    a.pm.shard_msgs.push(ShardMsg::EpochConfirmed {
+        peer_pk: m.kp.public,
+        conn_tag: 9,
+    });
+    // A second set for the same peer while the first is owed.
+    a.pm.shard_msgs.push(ShardMsg::CertRoutesV4 {
+        peer_pk: m.kp.public,
+        routes: Vec::new(),
+        withheld: true,
+    });
     share_with_shards(&mut a.pm, &tx);
     while let Some(msg) = rx.pop() {
-        assert!(
-            matches!(msg, ShardMsg::SessionDropped(_)),
-            "dropped: {msg:?}"
-        );
+        assert!(matches!(msg, ShardMsg::SessionDropped(_)), "{msg:?}");
     }
     assert_eq!(
         worker.route_table_v4.lookup(CLAIMED_V4),
         Some(m.kp.public),
-        "the worker never heard"
-    );
-    // Not on every loop pass: only a tick sends it again. The tick's
-    // registration refresh also re-sent the relay list; that one is owed,
-    // not lost, and is all that follows now.
-    share_with_shards(&mut a.pm, &tx);
-    let got: Vec<_> = std::iter::from_fn(|| rx.pop()).collect();
-    assert!(
-        matches!(&got[..], [ShardMsg::RelayAddrs(addrs)] if *addrs == a.pm.rdv_server_addrs),
-        "{got:?}"
+        "the worker has not heard yet"
     );
 
-    // Later ticks change nothing at shard 0, yet the worker catches up.
-    let _ = a.pm.tick(100);
     share_with_shards(&mut a.pm, &tx);
-    let mut sent = 0;
-    while let Some(msg) = rx.pop() {
-        if let ShardMsg::CertRoutesV4 {
-            peer_pk,
-            routes,
-            withheld,
-        } = msg
-        {
-            sent += 1;
-            worker.set_shard_cert_routes(peer_pk, routes, withheld);
-        }
+    let got: Vec<_> = std::iter::from_fn(|| rx.pop()).collect();
+    let sets = got
+        .iter()
+        .filter(|m| matches!(m, ShardMsg::CertRoutesV4 { .. }))
+        .count();
+    assert_eq!(sets, 1, "{got:?}");
+    let confirm = got
+        .iter()
+        .position(|m| matches!(m, ShardMsg::EpochConfirmed { conn_tag: 9, .. }))
+        .expect("the confirmation is still owed");
+    let set = got
+        .iter()
+        .position(|m| matches!(m, ShardMsg::CertRoutesV4 { .. }))
+        .unwrap();
+    assert!(confirm < set, "the newer set goes last: {got:?}");
+    for msg in &got {
+        crate::sharding::apply_peer_msg(&mut worker, msg, 0);
     }
-    assert_eq!(sent, 1);
     assert_eq!(worker.route_table_v4.lookup(CLAIMED_V4), None);
     share_with_shards(&mut a.pm, &tx);
-    assert!(
-        !std::iter::from_fn(|| rx.pop()).any(|m| matches!(m, ShardMsg::CertRoutesV4 { .. })),
-        "once delivered, not sent again"
-    );
+    assert!(rx.pop().is_none(), "once delivered, not sent again");
 }
 
 /// An IPv4 packet from `a` to `dst`.
@@ -1849,21 +1849,20 @@ fn a_peer_the_controller_took_over_keeps_its_session_when_dropped() {
 
 /// Make `pk` a peer the controller took over from discovery by hand (root
 /// sets are fixed per run, so a root can only be one this way): pointed at
-/// `ep`, renamed `from-ctrl`, with a route.
+/// `ep`, called `from-ctrl`, with a route.
 fn adopt_by_hand(pm: &mut PeerManager, pk: [u8; 32], ep: SocketAddr) {
     let i = pm.index_of_pubkey(&pk).unwrap();
     pm.ctrl_peers.insert(pk);
     pm.ctrl_adopted.insert(
         pk,
         CtrlAdoption {
-            alias: pm.peers[i].alias.clone(),
             pq_public_key: pm.peers[i].pq_public_key.clone(),
             ..CtrlAdoption::default()
         },
     );
     pm.point_at_configured_endpoint(i, ep);
     pm.peers[i].configured_endpoint = true;
-    pm.set_ctrl_alias_pq(i, Some(&"from-ctrl".to_string()), None);
+    pm.set_ctrl_name_pq(i, Some(&"from-ctrl".to_string()), None);
     pm.ctrl_routes_v4
         .insert(pk, vec![("192.168.77.0".parse().unwrap(), 24)]);
 }
@@ -1872,7 +1871,7 @@ fn adopt_by_hand(pm: &mut PeerManager, pk: [u8; 32], ep: SocketAddr) {
 /// name it; root sets are fixed per run today, so the state is set up by
 /// hand) is released at the next controller delta, on every shard: its
 /// controller routes go, its session stays, it goes back to the root set's
-/// endpoint and its own alias, and dropping it later from the controller
+/// endpoint and keeps the operator's alias, and dropping it later from the controller
 /// leaves it be.
 #[test]
 fn a_controller_peer_that_is_a_root_is_released() {
@@ -2018,10 +2017,25 @@ fn ctrl_view(pm: &PeerManager, pk: &[u8; 32]) -> Option<CtrlView> {
 }
 
 fn cmd(a: &mut Node, c: yip_proto::control::ControlCmd) -> String {
-    format!(
-        "{:?}",
-        crate::control::dispatch_cmd(&mut a.pm, c, "yip0", std::time::Instant::now())
-    )
+    use yip_proto::control::ControlCmd;
+    // Ping and trace are answered by the event loop's probes (#558): a
+    // refusal comes at once.
+    let (tx, rx) = std::sync::mpsc::channel();
+    match c {
+        ControlCmd::PingPeer {
+            peer_node_id,
+            count,
+            timeout_ms,
+        } => a.pm.start_ping(&peer_node_id, count, timeout_ms, tx),
+        ControlCmd::TracePath { peer_node_id } => a.pm.start_trace(&peer_node_id, tx),
+        c => {
+            return format!(
+                "{:?}",
+                crate::control::dispatch_cmd(&mut a.pm, c, "yip0", std::time::Instant::now())
+            )
+        }
+    }
+    format!("{:?}", rx.try_recv().expect("refused at once"))
 }
 
 /// The operator removes a peer the controller added and adds it again: it
@@ -2154,11 +2168,12 @@ fn removing_a_controller_peer_drops_its_routes() {
         .contains(&Route::v6(node_addr(&pk), 128)));
 }
 
-/// A peer the controller took over gets back the alias and PQ key it had
-/// when the controller drops it, on shard 0 and the worker alike; one the
-/// operator renamed meanwhile keeps the new name.
+/// A peer the controller took over keeps the operator's alias throughout,
+/// and gets back the PQ key it had when the controller drops it, on shard 0
+/// and the worker alike; one the operator renamed meanwhile keeps the new
+/// name.
 #[test]
-fn a_peer_handed_back_gets_its_alias_and_pq_key_back() {
+fn a_peer_handed_back_keeps_its_alias_and_gets_its_pq_key_back() {
     let mut a = node(
         56,
         "203.0.113.56:443",
@@ -2194,7 +2209,7 @@ fn a_peer_handed_back_gets_its_alias_and_pq_key_back() {
     let taken = Some((
         true,
         Some(ctrl_ep),
-        Some("from-ctrl".to_string()),
+        Some("mine".to_string()),
         Some(cert_pq),
         false,
     ));
@@ -2396,7 +2411,7 @@ fn a_certificate_that_drops_its_pq_key_clears_it() {
         let i = pm.index_of_pubkey(&pk).unwrap();
         pm.ctrl_peers.insert(pk);
         pm.peers[i].pq_public_key = Some(vec![5; 32]);
-        pm.set_ctrl_alias_pq(i, None, None);
+        pm.set_ctrl_name_pq(i, None, None);
         assert_eq!(pm.peers[i].pq_public_key, None);
     }
     // Without CA keys, no key listed changes nothing.
@@ -2412,7 +2427,7 @@ fn a_certificate_that_drops_its_pq_key_clears_it() {
     plain.admit_member(pk, vec![x.ep], 0);
     let i = plain.index_of_pubkey(&pk).unwrap();
     plain.peers[i].pq_public_key = Some(vec![5; 32]);
-    plain.set_ctrl_alias_pq(i, None, None);
+    plain.set_ctrl_name_pq(i, None, None);
     assert_eq!(plain.peers[i].pq_public_key, Some(vec![5; 32]));
 }
 
@@ -2709,7 +2724,20 @@ fn one_full_worker_holds_back_only_itself() {
         vec!["203.0.113.73:443".parse().unwrap()],
         &[],
     );
+    let y = node(
+        74,
+        "203.0.113.74:443",
+        vec!["203.0.113.74:443".parse().unwrap()],
+        &[],
+    );
     let pk = x.kp.public;
+    // The peers each forwarded delta lists, in the order a worker got them.
+    let listed = |msg: &ShardMsg, seq: &mut Vec<String>| {
+        if let ShardMsg::NetmapDelta(d) = msg {
+            seq.extend(d.delta.upsert_peers.iter().map(|p| p.public_key.clone()));
+        }
+    };
+    let (mut seq1, mut seq2) = (Vec::new(), Vec::new());
     let (mut w1, _, _) = ctrl_worker(&mut a, &[]);
     let (mut w2, _, _) = ctrl_worker(&mut a, &[]);
     a.pm.set_num_shards(3);
@@ -2723,15 +2751,21 @@ fn one_full_worker_holds_back_only_itself() {
         .is_ok()
     {}
     ctrl_send(&mut a, ctrl_delta(false, vec![ctrl_listing(&x)], vec![]));
+    // Its own name and endpoint: shard 0 refuses a taken alias.
+    let mut listing_y = ctrl_listing(&y);
+    listing_y.name = Some("from-ctrl-y".into());
+    listing_y.endpoint = Some("192.0.2.11:443".into());
+    ctrl_send(&mut a, ctrl_delta(false, vec![listing_y], vec![]));
     let mut deltas2 = 0;
     for _ in 0..3 {
         share_with_shards(&mut a.pm, &tx);
         while let Some(msg) = rx2.pop() {
             deltas2 += usize::from(matches!(msg, ShardMsg::NetmapDelta(_)));
+            listed(&msg, &mut seq2);
             crate::sharding::apply_peer_msg(&mut w2, &msg, 0);
         }
     }
-    assert_eq!(deltas2, 1, "the healthy worker gets it once");
+    assert_eq!(deltas2, 2, "the healthy worker gets each once");
     assert!(w2.is_ctrl_peer(&pk));
     assert!(!w1.is_ctrl_peer(&pk));
 
@@ -2741,18 +2775,26 @@ fn one_full_worker_holds_back_only_itself() {
         share_with_shards(&mut a.pm, &tx);
         while let Some(msg) = rx1.pop() {
             deltas1 += usize::from(matches!(msg, ShardMsg::NetmapDelta(_)));
+            listed(&msg, &mut seq1);
             crate::sharding::apply_peer_msg(&mut w1, &msg, 0);
         }
     }
-    assert_eq!(deltas1, 1);
+    assert_eq!(deltas1, 2);
     assert!(w1.is_ctrl_peer(&pk));
+    let order = vec![
+        crate::config::hex_encode(&x.kp.public),
+        crate::config::hex_encode(&y.kp.public),
+    ];
+    assert_eq!(seq2, order);
+    assert_eq!(seq1, order, "the full worker gets them in the same order");
     assert!(rx2.pop().is_none(), "nothing again for the healthy worker");
 }
 
-/// A controller peer shard 0's own `add_peer` refuses (its alias is taken)
-/// is not forwarded: the workers never hold it.
+/// The controller's name for a peer is not an alias: one the operator
+/// already gave another peer does not keep the peer out, on any shard, and
+/// the operator's peer keeps the name.
 #[test]
-fn a_peer_shard_0_failed_to_add_is_not_forwarded() {
+fn a_controller_name_equal_to_an_alias_does_not_keep_the_peer_out() {
     let mut a = node(
         74,
         "203.0.113.74:443",
@@ -2772,9 +2814,18 @@ fn a_peer_shard_0_failed_to_add_is_not_forwarded() {
     a.pm.peers[i].alias = Some("from-ctrl".into());
     ctrl_send(&mut a, ctrl_delta(false, vec![ctrl_listing(&x)], vec![]));
     deliver(&mut a, &mut worker, &tx, &rx);
-    assert!(a.pm.index_of_pubkey(&x.kp.public).is_none());
-    assert!(worker.index_of_pubkey(&x.kp.public).is_none());
-    assert!(!worker.is_ctrl_peer(&x.kp.public));
+    assert!(a.pm.is_ctrl_peer(&x.kp.public));
+    assert!(worker.is_ctrl_peer(&x.kp.public));
+    let table = a.pm.name_table();
+    let name = |pk: &[u8; 32]| table.by_node(&yip_membership::node_id(pk)).unwrap();
+    assert_eq!(name(&y).name, "from-ctrl");
+    assert_eq!(name(&x.kp.public).name, "from-ctrl-2");
+    assert!(name(&x.kp.public).name_collision);
+    assert_eq!(
+        a.pm.find_peer_by_alias("from-ctrl"),
+        a.pm.index_of_pubkey(&y),
+        "the operator's name decides"
+    );
 }
 
 /// A `CtrlPeerReleased` that meets a full worker queue is not lost, and
@@ -2932,13 +2983,15 @@ fn a_flood_during_a_hold_keeps_only_peer_table_messages() {
     );
 }
 
-/// At the cap, the owed messages are compacted: epochs, confirmations and
-/// roams of a peer a later teardown or removal ends go, only a peer's
-/// newest few epochs and confirmations stay, and removals, teardowns and
-/// reloads are never dropped.
+/// From `COMPACT_FROM` owed messages on, they are compacted: epochs,
+/// confirmations and roams of a peer a later teardown or removal ends go
+/// (a dropped epoch's cert routes stay unless the peer is removed), only a
+/// peer's newest few epochs and confirmations stay, and removals,
+/// teardowns and reloads are never dropped. The hold still starts at the
+/// cap.
 #[test]
 fn the_backlog_cap_compacts_and_never_drops_removals() {
-    use crate::sharding::{owe, ShardMsg, MAX_WORKER_BACKLOG};
+    use crate::sharding::{owe, ShardMsg, COMPACT_FROM, MAX_WORKER_BACKLOG};
     let p = [1u8; 32];
     let q = [2u8; 32];
     let epoch = |pk: [u8; 32], n: u8| {
@@ -2961,7 +3014,7 @@ fn the_backlog_cap_compacts_and_never_drops_removals() {
         addr: "198.51.100.3:443".parse().unwrap(),
     };
 
-    // Below the cap nothing is compacted.
+    // Below `COMPACT_FROM` nothing is compacted.
     let mut owed = std::collections::VecDeque::new();
     let small = vec![
         epoch(p, 1),
@@ -2986,7 +3039,7 @@ fn the_backlog_cap_compacts_and_never_drops_removals() {
     owe(&mut owed, epoch(q, 2));
     owe(&mut owed, roam(q));
     owe(&mut owed, epoch(r, 4));
-    for n in 0..(MAX_WORKER_BACKLOG as u64 - 10) {
+    for n in 0..(COMPACT_FROM as u64 - 10) {
         owe(
             &mut owed,
             ShardMsg::EpochConfirmed {
@@ -3009,6 +3062,12 @@ fn the_backlog_cap_compacts_and_never_drops_removals() {
     assert_eq!(
         owed.iter().cloned().collect::<Vec<_>>(),
         vec![
+            // p's epoch went, its (empty) cert routes did not.
+            ShardMsg::CertRoutesV4 {
+                peer_pk: p,
+                routes: Vec::new(),
+                withheld: false,
+            },
             ShardMsg::SessionDropped(p),
             ShardMsg::RemovePeer(q),
             q_later,
@@ -3016,9 +3075,10 @@ fn the_backlog_cap_compacts_and_never_drops_removals() {
         ]
     );
 
-    // A peer's newest three epochs stay, older ones go.
+    // A peer's newest three epochs stay, older ones go, long before the
+    // cap.
     let mut owed = std::collections::VecDeque::new();
-    for n in 0..MAX_WORKER_BACKLOG {
+    for n in 0..COMPACT_FROM {
         owe(&mut owed, epoch(p, (n % 250) as u8));
     }
     let kept: Vec<u8> = owed
@@ -3028,15 +3088,16 @@ fn the_backlog_cap_compacts_and_never_drops_removals() {
             other => panic!("{other:?}"),
         })
         .collect();
-    let last: Vec<u8> = (MAX_WORKER_BACKLOG - 3..MAX_WORKER_BACKLOG)
+    let last: Vec<u8> = (COMPACT_FROM - 3..COMPACT_FROM)
         .map(|n| (n % 250) as u8)
         .collect();
     assert_eq!(kept, last);
 
-    // One peer rekeying without end holds only its newest few: it cannot
-    // fill a worker's backlog on its own.
+    // One peer rekeying without end never holds more than
+    // `COMPACT_FROM`: it cannot fill a worker's backlog on its own.
     let mut owed = std::collections::VecDeque::new();
     let mut held = false;
+    let mut most = 0;
     for n in 0..MAX_WORKER_BACKLOG as u64 {
         held |= owe(
             &mut owed,
@@ -3045,24 +3106,80 @@ fn the_backlog_cap_compacts_and_never_drops_removals() {
                 conn_tag: n,
             },
         );
+        most = most.max(owed.len());
     }
     assert!(!held);
+    assert!(most <= COMPACT_FROM, "{most}");
     assert_eq!(
-        owed.iter().cloned().collect::<Vec<_>>(),
-        (MAX_WORKER_BACKLOG as u64 - 3..MAX_WORKER_BACKLOG as u64)
-            .map(|n| ShardMsg::EpochConfirmed {
-                peer_pk: p,
-                conn_tag: n
-            })
-            .collect::<Vec<_>>()
+        owed.back(),
+        Some(&ShardMsg::EpochConfirmed {
+            peer_pk: p,
+            conn_tag: MAX_WORKER_BACKLOG as u64 - 1
+        })
     );
 
-    // Nothing to compact: all kept, past the cap.
+    // Nothing to compact: all kept, past the cap, and the hold starts at
+    // the cap, not before.
     let mut owed = std::collections::VecDeque::new();
     for n in 0..=MAX_WORKER_BACKLOG {
-        owe(&mut owed, ShardMsg::PeerRemoval([(n % 251) as u8; 32]));
+        let held = owe(&mut owed, ShardMsg::PeerRemoval([(n % 251) as u8; 32]));
+        assert_eq!(held, n + 1 == MAX_WORKER_BACKLOG, "at {}", n + 1);
     }
     assert_eq!(owed.len(), MAX_WORKER_BACKLOG + 1);
+}
+
+/// An epoch dropped at compaction leaves its cert routes owed, unless a
+/// later set for the peer is owed too: then only that one goes.
+#[test]
+fn a_dropped_epoch_leaves_its_cert_routes_unless_replaced() {
+    use crate::sharding::{owe, ShardMsg, COMPACT_FROM};
+    let p = [1u8; 32];
+    let routes = vec![(CLAIMED_V4, 32)];
+    let epoch = ShardMsg::SessionEpoch(crate::sharding::SessionEpochMsg {
+        peer_pk: p,
+        send_key: [1; 32],
+        recv_key: [1; 32],
+        auth_key: [1; 16],
+        hp_key: [1; 16],
+        endpoint: None,
+        confirmed: true,
+        replay: yip_crypto::SharedReplay::for_peer_shards(2),
+        relay: false,
+        cert_routes_v4: routes.clone(),
+        cert_routes_v4_withheld: true,
+    });
+    let fill = |owed: &mut std::collections::VecDeque<ShardMsg>| {
+        while owed.len() < COMPACT_FROM - 1 {
+            owe(owed, ShardMsg::PeerRemoval([9; 32]));
+        }
+        owe(owed, ShardMsg::SessionDropped(p));
+    };
+    let mut owed = std::collections::VecDeque::new();
+    owe(&mut owed, epoch.clone());
+    fill(&mut owed);
+    assert_eq!(
+        owed.front(),
+        Some(&ShardMsg::CertRoutesV4 {
+            peer_pk: p,
+            routes: routes.clone(),
+            withheld: true,
+        })
+    );
+
+    let newer = ShardMsg::CertRoutesV4 {
+        peer_pk: p,
+        routes: Vec::new(),
+        withheld: false,
+    };
+    let mut owed = std::collections::VecDeque::new();
+    owe(&mut owed, epoch);
+    owe(&mut owed, newer.clone());
+    fill(&mut owed);
+    let sets: Vec<_> = owed
+        .iter()
+        .filter(|m| matches!(m, ShardMsg::CertRoutesV4 { .. }))
+        .collect();
+    assert_eq!(sets, vec![&newer]);
 }
 
 /// Workers apply the config shard 0 read, whatever their device name: a
@@ -3262,7 +3379,8 @@ fn shard_0_sets_the_holds_and_each_worker_obeys_its_own() {
 }
 
 /// Epoch confirmations and relay lists meet a full worker queue and still
-/// arrive, in order: the relay list before any relay choice naming it.
+/// arrive. (A relay choice comes after the list naming it:
+/// `a_relay_via_lost_on_a_full_worker_queue_is_announced_again`.)
 #[test]
 fn confirmations_and_relay_lists_reach_a_full_worker_in_order() {
     use crate::sharding::{share_with_shards, ShardMsg};
@@ -3272,10 +3390,6 @@ fn confirmations_and_relay_lists_reach_a_full_worker_in_order() {
     fill(&tx);
     let relay: SocketAddr = "198.51.100.9:3478".parse().unwrap();
     a.pm.shard_msgs.push(ShardMsg::RelayAddrs(vec![relay]));
-    a.pm.shard_msgs.push(ShardMsg::RelayVia {
-        peer_pk: m.kp.public,
-        addr: relay,
-    });
     a.pm.shard_msgs.push(ShardMsg::EpochConfirmed {
         peer_pk: m.kp.public,
         conn_tag: 7,
@@ -3288,14 +3402,11 @@ fn confirmations_and_relay_lists_reach_a_full_worker_in_order() {
         got.extend(drain_into(&mut worker, &rx));
     }
     let at = |f: &dyn Fn(&ShardMsg) -> bool| got.iter().position(f);
-    let addrs = at(&|m| matches!(m, ShardMsg::RelayAddrs(_))).expect("relay list delivered");
+    at(&|m| matches!(m, ShardMsg::RelayAddrs(_))).expect("relay list delivered");
     assert!(
         at(&|m| matches!(m, ShardMsg::EpochConfirmed { conn_tag: 7, .. })).is_some(),
         "{got:?}"
     );
-    if let Some(via) = at(&|m| matches!(m, ShardMsg::RelayVia { .. })) {
-        assert!(addrs < via, "{got:?}");
-    }
     assert!(worker.rdv_server_addrs.contains(&relay));
 }
 
@@ -3538,4 +3649,605 @@ fn a_sole_member_without_ipv4_claims_still_gets_all_ipv4() {
     assert_eq!(a.pm.peers.len(), 1);
     assert_eq!(a.pm.route_tun_index(&ipv4_pkt_to(other)), Some(0));
     assert!(a.pm.verify_ingress_ipv4(0, &ipv4_pkt(other, other)));
+}
+
+/// At the cap a peer's older teardowns go when a later teardown or
+/// removal of it is owed: the backlog stays bounded.
+#[test]
+fn the_backlog_cap_keeps_a_peers_last_teardown() {
+    use crate::sharding::{owe, ShardMsg, COMPACT_FROM};
+    let p = [1u8; 32];
+    let q = [2u8; 32];
+    let mut owed = std::collections::VecDeque::new();
+    for _ in 0..(COMPACT_FROM - 3) {
+        owe(&mut owed, ShardMsg::SessionDropped(p));
+    }
+    owe(&mut owed, ShardMsg::SessionDropped(q));
+    owe(&mut owed, ShardMsg::PeerRemoval(q));
+    owe(&mut owed, ShardMsg::SessionDropped(p));
+    assert_eq!(
+        owed.iter().cloned().collect::<Vec<_>>(),
+        vec![ShardMsg::PeerRemoval(q), ShardMsg::SessionDropped(p)]
+    );
+}
+
+/// A controller prefix shorter than a mesh IPv4's lease does not take the
+/// address from its owner: the owner's `/32` wins, while the rest of the
+/// prefix goes to the listed peer.
+#[test]
+fn a_shorter_controller_prefix_does_not_capture_a_lease() {
+    let (mut a, mut m) = claimed_v4_pair(100);
+    assert!(dial(&mut a, &mut m, "203.0.113.41:443", 0));
+    assert!(routes_claimed_v4(&a, &m), "m owns it");
+    let x = node(
+        44,
+        "203.0.113.44:443",
+        vec!["203.0.113.44:443".parse().unwrap()],
+        &[],
+    );
+    a.pm.ctrl_peers.insert(x.kp.public);
+    a.pm.ctrl_routes_v4.insert(
+        x.kp.public,
+        vec![
+            ("10.99.0.0".parse().unwrap(), 24),
+            ("10.98.0.0".parse().unwrap(), 24),
+        ],
+    );
+    // Another peer's cert route as long as the controller's: the
+    // controller's still wins there.
+    a.pm.install_owned_v4_routes([47; 32], vec![("10.98.0.0".parse().unwrap(), 24)]);
+    a.pm.refresh_allowed_ips();
+    assert!(routes_claimed_v4(&a, &m), "the lease stays with m");
+    assert_eq!(
+        a.pm.route_table_v4.lookup("10.99.0.77".parse().unwrap()),
+        Some(x.kp.public)
+    );
+    assert_eq!(
+        a.pm.route_table_v4.lookup("10.98.0.1".parse().unwrap()),
+        Some(x.kp.public)
+    );
+}
+
+fn v4_record_until(
+    pk: [u8; 32],
+    seed: u8,
+    v4: Ipv4Addr,
+    not_before: u64,
+    not_after: u64,
+) -> yip_membership::Record {
+    let ca = test_ca();
+    let sign = SigningKey::from_bytes(&[seed; 32]);
+    let mut cert = mk_cert(&ca, pk, sign.verifying_key().to_bytes());
+    cert.not_before = not_before;
+    cert.not_after = not_after;
+    cert.set_node_ipv4(v4, 24);
+    cert.ca_sig = ca
+        .sign(&yip_membership::cert::cert_signing_body(&cert))
+        .to_bytes();
+    let mut r = yip_membership::Record {
+        node_id: yip_membership::node_id(&pk),
+        cert,
+        endpoints: vec![],
+        seq: 1,
+        sig: [0u8; 64],
+        tags: Vec::new(),
+    };
+    let body = record_signing_body(&r);
+    r.sig = record_sign(&body, &sign.to_bytes());
+    r
+}
+
+/// A peer the ownership check withheld an address from, with no record of
+/// its own in the directory, gets the address back once the owner's
+/// record goes: it is no longer held as withheld.
+#[test]
+fn a_withheld_peer_without_a_record_gets_its_address_back() {
+    let mut a = node(
+        45,
+        "203.0.113.45:443",
+        vec!["203.0.113.45:443".parse().unwrap()],
+        &[],
+    );
+    let mut m = node_with_cert(
+        46,
+        "203.0.113.46:443",
+        vec!["203.0.113.46:443".parse().unwrap()],
+        &[],
+        false,
+        |_, cert| {
+            cert.not_before = 150;
+            cert.set_node_ipv4(CLAIMED_V4, 24);
+        },
+    );
+    let now = now_secs();
+    let dir = a.pm.membership.as_mut().unwrap();
+    assert!(dir.ingest_record(
+        v4_record_until(RIVAL_PK, 43, CLAIMED_V4, 200, now + 600),
+        now
+    ));
+    a.pm.admit_member(m.kp.public, vec![m.ep], 0);
+    assert!(dial(&mut a, &mut m, "203.0.113.45:443", 0));
+    assert!(a
+        .pm
+        .membership
+        .as_ref()
+        .unwrap()
+        .record_for(&m.kp.public)
+        .is_none());
+    assert!(!routes_claimed_v4(&a, &m), "the rival owns it");
+    assert!(a.pm.route_table_v4.cert_withheld(&m.kp.public));
+
+    a.pm.membership.as_mut().unwrap().sweep(now + 400 * 86_400);
+    a.pm.reconcile_v4_owners();
+    assert!(routes_claimed_v4(&a, &m), "free again: m's");
+    assert!(!a.pm.route_table_v4.cert_withheld(&m.kp.public));
+}
+
+/// `m`, with a session and no record of its own, offered two mesh IPv4s:
+/// [`CLAIMED_V4`], held by a rival until `now + 600`, and [`OTHER_V4`],
+/// held by another until long after.
+const OTHER_V4: Ipv4Addr = Ipv4Addr::new(10, 99, 0, 10);
+
+fn withheld_twice() -> (Node, Node, u64) {
+    let mut a = node(
+        45,
+        "203.0.113.45:443",
+        vec!["203.0.113.45:443".parse().unwrap()],
+        &[],
+    );
+    let mut m = node_with_cert(
+        46,
+        "203.0.113.46:443",
+        vec!["203.0.113.46:443".parse().unwrap()],
+        &[],
+        false,
+        |_, cert| {
+            cert.not_before = 150;
+            cert.set_node_ipv4(CLAIMED_V4, 24);
+        },
+    );
+    let now = now_secs();
+    let dir = a.pm.membership.as_mut().unwrap();
+    assert!(dir.ingest_record(
+        v4_record_until(RIVAL_PK, 43, CLAIMED_V4, 200, now + 600),
+        now
+    ));
+    assert!(dir.ingest_record(
+        v4_record_until([48; 32], 49, OTHER_V4, 200, now + 800 * 86_400),
+        now
+    ));
+    a.pm.admit_member(m.kp.public, vec![m.ep], 0);
+    assert!(dial(&mut a, &mut m, "203.0.113.45:443", 0));
+    a.pm.install_owned_v4_routes(m.kp.public, vec![(CLAIMED_V4, 32), (OTHER_V4, 32)]);
+    assert!(a.pm.route_table_v4.cert_routes_for(&m.kp.public).is_empty());
+    assert!(a.pm.route_table_v4.cert_withheld(&m.kp.public));
+    (a, m, now)
+}
+
+/// The rival's cert in [`withheld_twice`] has expired: [`CLAIMED_V4`] is
+/// free.
+fn free_claimed(a: &mut Node, now: u64) {
+    a.pm.membership.as_mut().unwrap().sweep(now + 400 * 86_400);
+}
+
+/// A withheld peer gets back whichever of its addresses is free, and
+/// stays withheld while another is not.
+#[test]
+fn a_withheld_peer_gets_back_the_addresses_that_are_free() {
+    let (mut a, m, now) = withheld_twice();
+    free_claimed(&mut a, now);
+    a.pm.reconcile_v4_owners();
+    assert_eq!(
+        a.pm.route_table_v4.cert_routes_for(&m.kp.public),
+        vec![(CLAIMED_V4, 32)]
+    );
+    assert!(a.pm.route_table_v4.cert_withheld(&m.kp.public));
+    assert_ne!(a.pm.route_table_v4.lookup(OTHER_V4), Some(m.kp.public));
+}
+
+/// Without a session, or with an expired certificate, a withheld peer
+/// gets nothing back, though its address is free.
+#[test]
+fn a_withheld_peer_without_a_session_or_valid_cert_gets_nothing_back() {
+    let (mut a, m, now) = withheld_twice();
+    // Offering only the address that frees up.
+    a.pm.install_owned_v4_routes(m.kp.public, vec![(CLAIMED_V4, 32)]);
+    let i = a.pm.index_of_pubkey(&m.kp.public).unwrap();
+    a.pm.peers[i].admitted_cert_not_after = Some(1);
+    free_claimed(&mut a, now);
+    a.pm.reconcile_v4_owners();
+    assert!(a.pm.route_table_v4.cert_routes_for(&m.kp.public).is_empty());
+    assert!(a.pm.route_table_v4.cert_withheld(&m.kp.public));
+
+    // Never a peer: offered routes alone give it nothing.
+    let (mut a, _, now) = withheld_twice();
+    let stranger = [77u8; 32];
+    a.pm.install_owned_v4_routes(stranger, vec![(CLAIMED_V4, 32)]);
+    assert!(a.pm.route_table_v4.cert_withheld(&stranger));
+    free_claimed(&mut a, now);
+    a.pm.reconcile_v4_owners();
+    assert!(a.pm.route_table_v4.cert_routes_for(&stranger).is_empty());
+}
+
+/// Shard 0 `a` and a worker; member `c` owns [`CLAIMED_V4`] in `a`'s
+/// directory but has no session, and another member owns
+/// [`LEAVING_V4`] until `now + 600`; controller peer `b` is listed with
+/// `10.99.0.0/24`, which covers both.
+fn owner_under_ctrl_prefix() -> (Node, Node, Node, PeerManager) {
+    let (mut a, c) = claimed_v4_dir(100);
+    let now = now_secs();
+    assert!(a.pm.membership.as_mut().unwrap().ingest_record(
+        v4_record_until([50; 32], 51, LEAVING_V4, 200, now + 600),
+        now
+    ));
+    let (mut worker, tx, rx) = ctrl_worker(&mut a, &[]);
+    // As on a mesh node's worker (it holds no directory itself).
+    worker.set_has_membership(true);
+    let b = node_with_cert(
+        47,
+        "203.0.113.47:443",
+        vec!["203.0.113.47:443".parse().unwrap()],
+        &[],
+        false,
+        |_, cert| {
+            cert.set_advertised_routes_v4(&[("10.99.0.0".parse().unwrap(), 24)]);
+        },
+    );
+    let mut listing = ctrl_listing(&b);
+    listing.routes_v4 = vec!["10.99.0.0/24".into()];
+    ctrl_send(&mut a, ctrl_delta(false, vec![listing], vec![]));
+    deliver(&mut a, &mut worker, &tx, &rx);
+    assert!(a.pm.is_ctrl_peer(&b.kp.public));
+    let elsewhere: Ipv4Addr = "10.99.0.77".parse().unwrap();
+    assert_eq!(a.pm.route_table_v4.lookup(elsewhere), Some(b.kp.public));
+    assert_eq!(worker.route_table_v4.lookup(elsewhere), Some(b.kp.public));
+    (a, b, c, worker)
+}
+
+/// A flow to a member's mesh IPv4 under another peer's controller prefix,
+/// while the member has no session and only a worker sees the flow: the
+/// worker does not send it to the controller's peer but hands it on (the
+/// shard loop passes a packet whose target has no session to shard 0),
+/// and shard 0 dials the member, not the controller's peer. Nothing was
+/// admitted before the traffic.
+#[test]
+fn a_worker_flow_to_an_owner_under_a_controller_prefix_makes_shard_0_dial_it() {
+    let (mut a, b, c, worker) = owner_under_ctrl_prefix();
+    assert!(
+        a.pm.index_of_pubkey(&c.kp.public).is_none(),
+        "not admitted yet"
+    );
+    assert_eq!(worker.route_table_v4.lookup(CLAIMED_V4), None);
+    assert_eq!(a.pm.route_table_v4.lookup(CLAIMED_V4), None);
+    let pkt = ipv4_pkt_to(CLAIMED_V4);
+    assert!(worker.route_tun_index(&pkt).is_none());
+    assert!(!worker.is_tun_target_established(&pkt));
+
+    let _ = a.pm.on_tun(&pkt, 10);
+    let ci = a.pm.index_of_pubkey(&c.kp.public).expect("c admitted");
+    assert!(
+        !a.pm.peers[ci].pending_tun.is_empty(),
+        "the packet waits for c"
+    );
+    let bi = a.pm.index_of_pubkey(&b.kp.public).unwrap();
+    assert!(a.pm.peers[bi].pending_tun.is_empty(), "nothing for b");
+    assert!(!matches!(
+        a.pm.peers[bi].state,
+        PeerSessionState::Handshaking(_)
+    ));
+    assert_eq!(a.pm.route_table_v4.lookup(CLAIMED_V4), Some(c.kp.public));
+}
+
+/// A member's address under [`owner_under_ctrl_prefix`]'s controller
+/// prefix whose certificate expires.
+const LEAVING_V4: Ipv4Addr = Ipv4Addr::new(10, 99, 0, 11);
+
+/// Once the owner's certificate expires and its record leaves the
+/// directory, the address is the controller route's again, on shard 0 and
+/// the worker.
+#[test]
+fn an_owner_that_leaves_the_directory_gives_the_address_back_to_the_controller_route() {
+    let (mut a, b, _c, mut worker) = owner_under_ctrl_prefix();
+    assert_eq!(a.pm.route_table_v4.lookup(LEAVING_V4), None);
+    assert_eq!(worker.route_table_v4.lookup(LEAVING_V4), None);
+    let (tx, rx) = yip_io::spsc::spsc_channel::<crate::sharding::ShardMsg, 64>();
+    let tx = [None, Some(tx)];
+    a.pm.membership
+        .as_mut()
+        .unwrap()
+        .sweep(now_secs() + 400 * 86_400);
+    a.pm.reconcile_v4_owners();
+    deliver(&mut a, &mut worker, &tx, &rx);
+    assert_eq!(a.pm.route_table_v4.lookup(LEAVING_V4), Some(b.kp.public));
+    assert_eq!(worker.route_table_v4.lookup(LEAVING_V4), Some(b.kp.public));
+    // c still owns its address.
+    assert_eq!(worker.route_table_v4.lookup(CLAIMED_V4), None);
+}
+
+/// `a` with member `c` (admitted, no session) owning [`CLAIMED_V4`] (or
+/// contesting it, with `rival_not_before == 150`), and controller peer
+/// `b` listed with `ctrl` and holding `cert` as its cert routes.
+fn ctrl_peer_with_routes(
+    rival_not_before: u64,
+    ctrl: (Ipv4Addr, u8),
+    cert: Vec<(Ipv4Addr, u8)>,
+) -> (Node, Node, [u8; 32]) {
+    let (mut a, c) = claimed_v4_pair(rival_not_before);
+    let b = [47u8; 32];
+    a.pm.admit_member(b, vec!["203.0.113.47:443".parse().unwrap()], 0);
+    a.pm.ctrl_peers.insert(b);
+    a.pm.ctrl_routes_v4.insert(b, vec![ctrl]);
+    a.pm.install_owned_v4_routes(b, cert);
+    a.pm.refresh_allowed_ips();
+    (a, c, b)
+}
+
+/// An IPv4 packet from `src` to `dst`.
+fn ipv4_pkt_from(src: Ipv4Addr, dst: Ipv4Addr) -> Vec<u8> {
+    let mut p = ipv4_pkt_to(dst);
+    p[12..16].copy_from_slice(&src.octets());
+    p
+}
+
+/// A controller default route for `b`, whose certificate also grants it
+/// `10.99.0.0/16`: `c`'s address under it goes to nobody while `c` has no
+/// session (so `b` may not send from it either), and to `c` once it has
+/// one. A config reload keeps it so.
+#[test]
+fn a_controller_peers_longer_cert_route_does_not_take_an_owners_address() {
+    let (mut a, mut c, b) = ctrl_peer_with_routes(
+        100,
+        ("0.0.0.0".parse().unwrap(), 0),
+        vec![("10.99.0.0".parse().unwrap(), 16)],
+    );
+    let elsewhere: Ipv4Addr = "10.99.3.3".parse().unwrap();
+    assert_eq!(a.pm.route_table_v4.lookup(elsewhere), Some(b));
+    assert_eq!(a.pm.route_table_v4.lookup(CLAIMED_V4), None);
+    let bi = a.pm.index_of_pubkey(&b).unwrap();
+    let spoofed = ipv4_pkt_from(CLAIMED_V4, "10.99.0.1".parse().unwrap());
+    assert!(!a.pm.verify_ingress_ipv4(bi, &spoofed));
+
+    let p = generate_keypair().public;
+    let conf = write_conf_on(&a, &p, true, "yield-reload", "yip0", None);
+    a.pm.reload_config(Some(conf.to_str().unwrap())).unwrap();
+    assert!(a
+        .pm
+        .route_table_v4
+        .ctrl_yield()
+        .contains(&(CLAIMED_V4, Some(c.kp.public))));
+    assert_eq!(a.pm.route_table_v4.lookup(CLAIMED_V4), None);
+    let _ = std::fs::remove_dir_all(conf.parent().unwrap());
+
+    assert!(dial(&mut a, &mut c, "203.0.113.41:443", 0));
+    assert_eq!(a.pm.route_table_v4.lookup(CLAIMED_V4), Some(c.kp.public));
+    let bi = a.pm.index_of_pubkey(&b).unwrap();
+    let ci = a.pm.index_of_pubkey(&c.kp.public).unwrap();
+    assert!(!a.pm.verify_ingress_ipv4(bi, &spoofed));
+    assert!(a.pm.verify_ingress_ipv4(ci, &spoofed));
+}
+
+/// Under a controller default route, a member with a session and an
+/// operator alias keeps its mesh IPv4 in the name table: `db` has an
+/// address record and the reverse lookup finds it, as the packets go there.
+#[test]
+fn an_aliased_owner_under_a_controller_default_route_keeps_its_ipv4_name() {
+    let (mut a, mut c, _b) = ctrl_peer_with_routes(100, ("0.0.0.0".parse().unwrap(), 0), vec![]);
+    assert!(dial(&mut a, &mut c, "203.0.113.41:443", 0));
+    assert_eq!(a.pm.route_table_v4.lookup(CLAIMED_V4), Some(c.kp.public));
+    let ci = a.pm.index_of_pubkey(&c.kp.public).unwrap();
+    a.pm.peers[ci].alias = Some("db".into());
+    a.pm.rebuild_name_table();
+    let names = a.pm.name_table();
+    let db = names.by_name("db").expect("db is named");
+    assert_eq!(db.ipv4, Some(CLAIMED_V4));
+    assert_eq!(names.by_ipv4(&CLAIMED_V4), Some("db"));
+}
+
+/// A single shard keeps its owner set to itself: nothing is queued for
+/// workers it does not have.
+#[test]
+fn a_single_shard_queues_no_owner_set_for_workers() {
+    let (a, _c, _b) = ctrl_peer_with_routes(100, ("10.99.0.0".parse().unwrap(), 24), vec![]);
+    assert_eq!(a.pm.num_shards, 1);
+    assert!(
+        !a.pm.route_table_v4.ctrl_yield().is_empty(),
+        "an owner set was made"
+    );
+    assert!(!a
+        .pm
+        .shard_msgs
+        .iter()
+        .any(|m| matches!(m, crate::sharding::ShardMsg::CtrlYieldV4(_))));
+}
+
+/// A contested mesh IPv4 (two certificates tie) under a controller route
+/// goes to nobody, not to the controller's peer.
+#[test]
+fn a_contested_address_under_a_controller_route_goes_nowhere() {
+    let (a, _c, b) = ctrl_peer_with_routes(150, ("10.99.0.0".parse().unwrap(), 24), vec![]);
+    assert_eq!(
+        a.pm.membership.as_ref().unwrap().v4_claim(&CLAIMED_V4),
+        crate::membership::V4Claim::Contested
+    );
+    assert_eq!(a.pm.route_table_v4.lookup(CLAIMED_V4), None);
+    assert_eq!(
+        a.pm.route_table_v4.lookup("10.99.0.77".parse().unwrap()),
+        Some(b)
+    );
+}
+
+/// Removing an operator peer whose route covered an owner's address under
+/// a controller prefix leaves that address the owner's, not the
+/// controller's peer's, on shard 0 and the worker.
+#[test]
+fn removing_an_operator_route_over_an_owners_address_keeps_it_the_owners() {
+    let (mut a, _b, c, mut worker) = owner_under_ctrl_prefix();
+    let (tx, rx) = yip_io::spsc::spsc_channel::<crate::sharding::ShardMsg, 64>();
+    let tx = [None, Some(tx)];
+    let p = generate_keypair().public;
+    let conf = write_conf_on(&a, &p, true, "yield-rm", "yip0", Some("10.99.0.0/25"));
+    a.pm.reload_config(Some(conf.to_str().unwrap())).unwrap();
+    deliver(&mut a, &mut worker, &tx, &rx);
+    assert_eq!(
+        a.pm.route_table_v4.lookup(CLAIMED_V4),
+        Some(p),
+        "the operator's"
+    );
+    a.pm.remove_peer(&p).unwrap();
+    deliver(&mut a, &mut worker, &tx, &rx);
+    assert_eq!(a.pm.route_table_v4.lookup(CLAIMED_V4), None);
+    assert_eq!(worker.route_table_v4.lookup(CLAIMED_V4), None);
+    let _ = c;
+    let _ = std::fs::remove_dir_all(conf.parent().unwrap());
+}
+
+/// Owners sets meeting a full worker queue: only the newest is owed.
+#[test]
+fn only_the_newest_owner_set_is_owed_to_a_full_worker() {
+    use crate::sharding::{share_with_shards, ShardMsg};
+    let (mut a, _m, mut worker) = shard0_and_worker(100);
+    let (tx, rx) = yip_io::spsc::spsc_channel::<ShardMsg, 4>();
+    let tx = [None, Some(tx)];
+    fill(&tx);
+    let older = std::sync::Arc::new(vec![(CLAIMED_V4, Some([5u8; 32]))]);
+    let newer = std::sync::Arc::new(vec![(CLAIMED_V4, Some([6u8; 32]))]);
+    a.pm.shard_msgs.push(ShardMsg::CtrlYieldV4(older));
+    share_with_shards(&mut a.pm, &tx);
+    a.pm.shard_msgs
+        .push(ShardMsg::CtrlYieldV4(std::sync::Arc::clone(&newer)));
+    share_with_shards(&mut a.pm, &tx);
+    while rx.pop().is_some() {}
+    let mut got = Vec::new();
+    for _ in 0..4 {
+        share_with_shards(&mut a.pm, &tx);
+        got.extend(drain_into(&mut worker, &rx));
+    }
+    let sets: Vec<_> = got
+        .iter()
+        .filter(|m| matches!(m, ShardMsg::CtrlYieldV4(_)))
+        .collect();
+    assert_eq!(
+        sets,
+        vec![&ShardMsg::CtrlYieldV4(std::sync::Arc::clone(&newer))]
+    );
+    assert_eq!(worker.route_table_v4.ctrl_yield(), &newer);
+}
+
+/// An owner that gets its own `/32` back while another of its addresses
+/// stays withheld keeps its withheld mark.
+#[test]
+fn an_owner_with_a_second_withheld_address_stays_marked() {
+    let (mut a, mut m) = claimed_v4_pair(100);
+    assert!(dial(&mut a, &mut m, "203.0.113.41:443", 0));
+    let now = now_secs();
+    let dir = a.pm.membership.as_mut().unwrap();
+    assert!(dir.ingest_record(
+        v4_record_until([48; 32], 49, OTHER_V4, 200, now + 800 * 86_400),
+        now
+    ));
+    a.pm.install_owned_v4_routes(m.kp.public, vec![(CLAIMED_V4, 32), (OTHER_V4, 32)]);
+    assert!(a.pm.route_table_v4.cert_withheld(&m.kp.public));
+    // Any owner change runs the reconcile again.
+    let dir = a.pm.membership.as_mut().unwrap();
+    assert!(dir.ingest_record(
+        v4_record_until([52; 32], 53, "10.99.0.12".parse().unwrap(), 200, now + 600),
+        now
+    ));
+    a.pm.reconcile_v4_owners();
+    assert_eq!(
+        a.pm.route_table_v4.cert_routes_for(&m.kp.public),
+        vec![(CLAIMED_V4, 32)]
+    );
+    assert!(a.pm.route_table_v4.cert_withheld(&m.kp.public));
+}
+
+/// The controller route's own peer `b` owns an address under its `/24`:
+/// a third member's longer cert route (`/28`) does not take it, even while
+/// `b` has no session.
+#[test]
+fn a_third_members_longer_cert_route_does_not_take_the_controller_peers_address() {
+    let (mut a, _c, b) = ctrl_peer_with_routes(100, ("10.99.0.0".parse().unwrap(), 24), vec![]);
+    let b_v4: Ipv4Addr = "10.99.0.20".parse().unwrap();
+    let d = [55u8; 32];
+    a.pm.admit_member(d, vec!["203.0.113.55:443".parse().unwrap()], 0);
+    a.pm.install_owned_v4_routes(d, vec![("10.99.0.16".parse().unwrap(), 28)]);
+    let dir = a.pm.membership.as_mut().unwrap();
+    assert!(dir.ingest_record(v4_record(b, 48, b_v4, 200), now_secs()));
+    a.pm.reconcile_v4_owners();
+    assert!(a.pm.route_table_v4.ctrl_yield().contains(&(b_v4, Some(b))));
+    assert_eq!(a.pm.route_table_v4.lookup(b_v4), Some(b));
+    // Elsewhere in its /28, `d`'s longer route still wins.
+    assert_eq!(
+        a.pm.route_table_v4.lookup("10.99.0.21".parse().unwrap()),
+        Some(d)
+    );
+}
+
+/// Gossip received through a relay checks address owners again at once:
+/// a holder superseded by a newer certificate loses its `/32`.
+#[test]
+fn relayed_gossip_rechecks_address_owners() {
+    let (mut a, mut m) = claimed_v4_pair(100);
+    assert!(dial(&mut a, &mut m, "203.0.113.41:443", 0));
+    assert_eq!(a.pm.route_table_v4.lookup(CLAIMED_V4), Some(m.kp.public));
+    let mut dg = vec![PacketType::Gossip as u8];
+    yip_membership::gossip::GossipMsg::Records(vec![v4_record([61; 32], 62, CLAIMED_V4, 200)])
+        .encode(&mut dg);
+    let mi = a.pm.index_of_pubkey(&m.kp.public).unwrap();
+    let _ = a.pm.relayed_gossip(mi, &dg, 0);
+    assert_eq!(
+        a.pm.membership.as_ref().unwrap().v4_claim(&CLAIMED_V4),
+        crate::membership::V4Claim::Owner([61; 32])
+    );
+    assert_ne!(a.pm.route_table_v4.lookup(CLAIMED_V4), Some(m.kp.public));
+}
+
+/// Owner sets owed to a full worker, around a route message: a newer
+/// non-empty set takes the older one's place (ahead of the route message),
+/// a set with none older owed queues behind it, and an empty set always
+/// goes last.
+#[test]
+fn owed_owner_sets_keep_their_place_against_route_messages() {
+    use crate::sharding::{share_with_shards, ShardMsg};
+    let (mut a, _m, mut worker) = shard0_and_worker(100);
+    let (tx, rx) = yip_io::spsc::spsc_channel::<ShardMsg, 4>();
+    let tx = [None, Some(tx)];
+    let set = |b: u8| ShardMsg::CtrlYieldV4(std::sync::Arc::new(vec![(CLAIMED_V4, Some([b; 32]))]));
+    let routes = ShardMsg::CtrlRoutesV4 {
+        peer_pk: [47; 32],
+        routes: vec![("10.99.0.0".parse().unwrap(), 24)],
+    };
+    let mut run = |msgs: Vec<ShardMsg>| {
+        // Drain whatever earlier steps queued, then fill the queue.
+        for _ in 0..4 {
+            share_with_shards(&mut a.pm, &tx);
+            drain_into(&mut worker, &rx);
+        }
+        fill(&tx);
+        for m in msgs {
+            a.pm.shard_msgs.push(m);
+            share_with_shards(&mut a.pm, &tx);
+        }
+        while rx.pop().is_some() {}
+        let mut got = Vec::new();
+        for _ in 0..4 {
+            share_with_shards(&mut a.pm, &tx);
+            got.extend(drain_into(&mut worker, &rx));
+        }
+        got.retain(|m| matches!(m, ShardMsg::CtrlYieldV4(_) | ShardMsg::CtrlRoutesV4 { .. }));
+        got
+    };
+    assert_eq!(
+        run(vec![set(5), routes.clone(), set(6)]),
+        vec![set(6), routes.clone()]
+    );
+    assert_eq!(
+        run(vec![routes.clone(), set(7)]),
+        vec![routes.clone(), set(7)]
+    );
+    let empty = ShardMsg::CtrlYieldV4(std::sync::Arc::new(Vec::new()));
+    assert_eq!(
+        run(vec![set(8), routes.clone(), empty.clone()]),
+        vec![routes, empty]
+    );
 }

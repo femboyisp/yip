@@ -20,7 +20,9 @@
 
 use ed25519_dalek::{Signature, VerifyingKey};
 use serde::{Deserialize, Serialize};
-use yip_membership::cert::{verify_cert, Cert, TAG_NODE_IPV4, TAG_PQ_ENCAPS_KEY, TAG_V4_LEASED_AT};
+use yip_membership::cert::{
+    verify_cert, Cert, TAG_FIRST_ISSUED, TAG_NODE_IPV4, TAG_PQ_ENCAPS_KEY, TAG_V4_LEASED_AT,
+};
 
 use crate::rpc::{
     serde_bytes_64, verify_enrollment_pop, CertTbs, EnrollmentCredential, SignedPolicy,
@@ -358,12 +360,16 @@ fn check_token(
 /// one) with its lease time, which must be the token's `issued_at_unix`:
 /// mesh peers give a contested address to the latest lease, a renewal keeps
 /// the tag, and enrolling again with the same token leases at the same time,
-/// so only a newer token can move an address. Anything else, advertised
-/// routes included, needs an offline `yip-ca sign-cert`.
+/// so only a newer token can move an address. It must carry its first issue
+/// time ([`TAG_FIRST_ISSUED`]), also the token's: mesh peers give a contested
+/// device name to the oldest, and the administrator signed that time, where
+/// a client could shift `not_before` within the allowed clock skew. Anything
+/// else, advertised routes included, needs an offline `yip-ca sign-cert`.
 fn check_token_tags(token: &BootstrapToken, tags: &[(u8, Vec<u8>)]) -> Result<(), String> {
     let mut seen_pq = false;
     let mut seen_ipv4 = false;
     let mut seen_lease = false;
+    let mut seen_first_issued = false;
     for (tag, value) in tags {
         match *tag {
             TAG_PQ_ENCAPS_KEY if !seen_pq => {
@@ -395,7 +401,13 @@ fn check_token_tags(token: &BootstrapToken, tags: &[(u8, Vec<u8>)]) -> Result<()
                     return Err("IPv4 lease time is not the bootstrap token's issue time".into());
                 }
             }
-            TAG_PQ_ENCAPS_KEY | TAG_NODE_IPV4 | TAG_V4_LEASED_AT => {
+            TAG_FIRST_ISSUED if !seen_first_issued => {
+                seen_first_issued = true;
+                if *value != token.issued_at_unix.to_be_bytes() {
+                    return Err("first issue time is not the bootstrap token's issue time".into());
+                }
+            }
+            TAG_PQ_ENCAPS_KEY | TAG_NODE_IPV4 | TAG_V4_LEASED_AT | TAG_FIRST_ISSUED => {
                 return Err(format!("certificate tag {tag} appears twice"));
             }
             other => {
@@ -410,6 +422,9 @@ fn check_token_tags(token: &BootstrapToken, tags: &[(u8, Vec<u8>)]) -> Result<()
     }
     if token.node_ipv4.is_some() && !seen_lease {
         return Err("certificate is missing the IPv4 address's lease time".into());
+    }
+    if !seen_first_issued {
+        return Err("certificate is missing its first issue time (upgrade the client)".into());
     }
     Ok(())
 }
@@ -467,9 +482,7 @@ mod tests {
     use super::*;
     use crate::rpc::ENROLL_POP_CONTEXT;
     use ed25519_dalek::{Signer, SigningKey};
-    use yip_membership::cert::{
-        cert_signing_body, TAG_ADVERTISED_ROUTES_V4, TAG_DEVICE_NAME, TAG_FIRST_ISSUED,
-    };
+    use yip_membership::cert::{cert_signing_body, TAG_ADVERTISED_ROUTES_V4, TAG_DEVICE_NAME};
 
     const NOW: u64 = 1_800_000_000;
     /// When the fixture's tokens were issued: the lease time of their address.
@@ -528,6 +541,12 @@ mod tests {
                 not_after: NOW - 60 + 3_600,
                 tags,
             }
+        }
+
+        /// [`Self::tbs`] with the first issue time the fixture's tokens want.
+        fn token_tbs(&self, mut tags: Vec<(u8, Vec<u8>)>) -> CertTbs {
+            tags.push(first_issued_tag(ISSUED));
+            self.tbs(tags)
         }
 
         /// A cert for this node signed by `ca`, valid around NOW.
@@ -597,6 +616,10 @@ mod tests {
         (TAG_V4_LEASED_AT, at.to_be_bytes().to_vec())
     }
 
+    fn first_issued_tag(at: u64) -> (u8, Vec<u8>) {
+        (TAG_FIRST_ISSUED, at.to_be_bytes().to_vec())
+    }
+
     fn refused(r: Result<(), String>, why: &str) {
         let err = r.expect_err("request must be refused");
         assert!(err.contains(why), "refused for {err:?}, expected {why:?}");
@@ -621,7 +644,7 @@ mod tests {
     fn a_token_enrols_the_node_it_names() {
         let f = fixture();
         let token = f.token(Some(([10, 0, 0, 5], 24)));
-        let tbs = f.tbs(vec![
+        let tbs = f.token_tbs(vec![
             (TAG_PQ_ENCAPS_KEY, vec![0xaa; 1184]),
             ipv4_tag([10, 0, 0, 5], 24),
             lease_tag(ISSUED),
@@ -636,11 +659,11 @@ mod tests {
     }
 
     #[test]
-    fn a_token_without_an_address_enrols_with_no_tags_or_a_pq_key() {
+    fn a_token_without_an_address_enrols_with_or_without_a_pq_key() {
         let f = fixture();
         let cred = EnrollmentCredential::BootstrapToken(f.token(None));
-        check(&f, &f.policy(), &f.tbs(vec![]), &cred).unwrap();
-        let tbs = f.tbs(vec![(TAG_PQ_ENCAPS_KEY, vec![1; 800])]);
+        check(&f, &f.policy(), &f.token_tbs(vec![]), &cred).unwrap();
+        let tbs = f.token_tbs(vec![(TAG_PQ_ENCAPS_KEY, vec![1; 800])]);
         check(&f, &f.policy(), &tbs, &cred).unwrap();
     }
 
@@ -701,7 +724,7 @@ mod tests {
         token.not_after_unix = NOW + 1;
         token.sign(&f.admin);
         let cred = EnrollmentCredential::BootstrapToken(token);
-        check(&f, &f.policy(), &f.tbs(vec![]), &cred).unwrap();
+        check(&f, &f.policy(), &f.token_tbs(vec![]), &cred).unwrap();
     }
 
     #[test]
@@ -762,7 +785,7 @@ mod tests {
         check(
             &f,
             &f.policy(),
-            &f.tbs(vec![ip.clone(), lease_tag(ISSUED)]),
+            &f.token_tbs(vec![ip.clone(), lease_tag(ISSUED)]),
             &with,
         )
         .unwrap();
@@ -797,6 +820,36 @@ mod tests {
         refused(check(&f, &f.policy(), &twice, &with), "twice");
     }
 
+    /// The first issue time ranks nodes for a contested device name: the
+    /// token's issue time, exactly once, so a client cannot claim to be
+    /// older than the administrator said, nor leave it out.
+    #[test]
+    fn a_tokens_cert_says_when_it_was_first_issued() {
+        let f = fixture();
+        let cred = EnrollmentCredential::BootstrapToken(f.token(None));
+        let nb = f.tbs(vec![]).not_before;
+        for wrong in [0, ISSUED - 1, ISSUED + 1, nb, u64::MAX] {
+            refused(
+                check(
+                    &f,
+                    &f.policy(),
+                    &f.tbs(vec![first_issued_tag(wrong)]),
+                    &cred,
+                ),
+                "first issue time is not",
+            );
+        }
+        let short = f.tbs(vec![(TAG_FIRST_ISSUED, vec![0; 4])]);
+        refused(check(&f, &f.policy(), &short, &cred), "first issue time");
+        refused(
+            check(&f, &f.policy(), &f.tbs(vec![]), &cred),
+            "missing its first issue time",
+        );
+        let twice = f.token_tbs(vec![first_issued_tag(ISSUED)]);
+        refused(check(&f, &f.policy(), &twice, &cred), "twice");
+        check(&f, &f.policy(), &f.token_tbs(vec![]), &cred).unwrap();
+    }
+
     /// A token issued after the cert starts would lease its address past the
     /// cert's start (which peers ignore), or from the future, ahead of every
     /// token issued until then.
@@ -815,7 +868,7 @@ mod tests {
         token.issued_at_unix = nb;
         token.sign(&f.admin);
         let cred = EnrollmentCredential::BootstrapToken(token);
-        check(&f, &f.policy(), &f.tbs(vec![]), &cred).unwrap();
+        check(&f, &f.policy(), &f.tbs(vec![first_issued_tag(nb)]), &cred).unwrap();
     }
 
     /// The admin's clock runs ahead: the client starts the cert at the
@@ -850,8 +903,7 @@ mod tests {
         let cred = EnrollmentCredential::BootstrapToken(f.token(None));
         let err = check(&f, &f.policy(), &tbs, &cred).unwrap_err();
         assert!(err.contains("start now") && !err.contains("ahead"), "{err}");
-        let err = check(&f, &f.policy(), &f.tbs(vec![]), &cred);
-        err.unwrap();
+        check(&f, &f.policy(), &f.token_tbs(vec![]), &cred).unwrap();
     }
 
     #[test]
@@ -1152,7 +1204,7 @@ mod tests {
         let f = fixture();
         let cred = EnrollmentCredential::BootstrapToken(f.token(None));
         let with = |nb: u64, na: u64| {
-            let mut t = f.tbs(vec![]);
+            let mut t = f.token_tbs(vec![]);
             t.not_before = nb;
             t.not_after = na;
             t
@@ -1231,7 +1283,7 @@ mod tests {
 
         // not_before: inside the margin for both, past it only for a signer.
         let cred = EnrollmentCredential::BootstrapToken(f.token(None));
-        let mut tbs = f.tbs(vec![]);
+        let mut tbs = f.token_tbs(vec![]);
         tbs.not_before = NOW - edge;
         tbs.not_after = NOW + 10;
         check(&f, &strict, &tbs, &cred).unwrap();
@@ -1244,12 +1296,12 @@ mod tests {
         token.not_after_unix = NOW + COORDINATOR_MARGIN_SECS;
         token.sign(&f.admin);
         let cred = EnrollmentCredential::BootstrapToken(token.clone());
-        refused(check(&f, &strict, &f.tbs(vec![]), &cred), "expired");
-        check(&f, &f.policy(), &f.tbs(vec![]), &cred).unwrap();
+        refused(check(&f, &strict, &f.token_tbs(vec![]), &cred), "expired");
+        check(&f, &f.policy(), &f.token_tbs(vec![]), &cred).unwrap();
         token.not_after_unix += 1;
         token.sign(&f.admin);
         let cred = EnrollmentCredential::BootstrapToken(token);
-        check(&f, &strict, &f.tbs(vec![]), &cred).unwrap();
+        check(&f, &strict, &f.token_tbs(vec![]), &cred).unwrap();
 
         // A cert that a signer still renews, but that expires within the margin.
         let tbs = f.tbs(vec![]);
@@ -1305,7 +1357,7 @@ mod tests {
             check(
                 &f,
                 &f.policy(),
-                &f.tbs(vec![(TAG_PQ_ENCAPS_KEY, vec![7; len])]),
+                &f.token_tbs(vec![(TAG_PQ_ENCAPS_KEY, vec![7; len])]),
                 &cred,
             )
             .unwrap();

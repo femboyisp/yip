@@ -88,7 +88,7 @@ sudo setcap 'cap_net_admin,cap_net_raw,cap_bpf,cap_ipc_lock+ep' /usr/local/bin/y
 | :--- | :--- | :--- |
 | **Linux 5.15+** | Vectorized Sockets | Baseline datapath. Uses `recvmmsg(2)` and `sendmmsg(2)` with `UDP_SEGMENT` Generic Segmentation Offload (GSO). |
 | **Linux 6.1+** *(Recommended)* | `io_uring` | Asynchronous completion rings for socket I/O. |
-| *Opt-in (#537)* | `AF_XDP` (copy mode and zero-copy) | `driver=xdp` carries tunnel datagrams through AF_XDP rings. In copy mode it is slower than the kernel socket; see [AF_XDP data path](02-configuration.md#af_xdp-data-path-driverxdp). |
+| *Opt-in (#537)* (Linux 5.4+; multi-buffer 6.6+) | `AF_XDP` (copy mode and zero-copy) | `driver=xdp` carries tunnel datagrams through AF_XDP rings. In copy mode it is slower than the kernel socket; zero-copy needs a driver that has it (for EC2, Amazon's out-of-tree ENA driver); see [AF_XDP data path](02-configuration.md#af_xdp-data-path-driverxdp). |
 
 ---
 
@@ -183,7 +183,7 @@ sudo cp /usr/share/yip/example.config /etc/yip/yipd.conf   # and edit it
 sudo systemctl enable --now yipd                            # Alpine: rc-update add yipd && rc-service yipd start
 ```
 
-Upgrading a package (from v0.2.1 on) never restarts `yipd`, since that drops its tunnels, nor `yip-rendezvous` or `yip-ctrl`: they keep running the old binaries. The upgrade says which are still running and how to restart them, for example `yip: still running the version it was started with: yipd(pid 812).` followed by `When convenient: systemctl restart <service>`. Restart each when it suits you. Removing the package stops the services first (systemd, OpenRC, runit; on Void it also removes the `/var/service` links).
+Upgrading a package (from v0.2.1 on) never restarts `yipd`, since that drops its tunnels, nor `yip-rendezvous` or `yip-ctrl`: they keep running the old binaries. The upgrade says which are still running and how to restart them, for example `yip: still running the version it was started with: yipd(pid 812).` followed by `When convenient: systemctl restart <service>`. Restart each when it suits you, except when going from 0.2.x to 0.3.0: then restart all nodes together, since a restarted node cannot connect to one still on 0.2.x. Read [Upgrading from 0.2.x](../CHANGELOG.md#upgrading-from-02x) first. Removing the package stops the services first (systemd, OpenRC, runit; on Void it also removes the `/var/service` links).
 
 ### Nix and NixOS
 
@@ -258,7 +258,7 @@ uci set yip.main.enabled=1 && uci commit yip
 service yipd enable && service yipd start
 ```
 
-Upgrading the package leaves a running `yipd` alone and says so: on OpenWrt 24.10, opkg calls the installed init script's `stop` and then `start` on upgrade, and yip's init scripts skip that `stop`; on 25.12, apk calls only `start`. Either way procd keeps the unchanged instance. Restart it with `service yipd restart` when convenient. **On OpenWrt 24.10 the upgrade from v0.2.1 is the exception:** opkg runs v0.2.1's own init script, which has no such skip, so that one upgrade stops and restarts `yipd` and `yip-rendezvous` (if enabled), dropping the tunnels briefly. Removing the package stops it. `/etc/yip/` and `/etc/config/yip` are kept across sysupgrade. To route through the mesh, add the TUN device (`device=`, `yip0` by default) to a firewall zone, for example a `yip` zone forwarding to and from `lan`, and allow the `listen=` UDP port in from `wan`.
+Upgrading the package leaves a running `yipd` alone and says so: on OpenWrt 24.10, opkg calls the installed init script's `stop` and then `start` on upgrade, and yip's init scripts skip that `stop`; on 25.12, apk calls only `start`. Either way procd keeps the unchanged instance. Restart it with `service yipd restart` when convenient. **On OpenWrt 24.10 the upgrade from v0.2.1 is the exception:** opkg runs v0.2.1's own init script, which has no such skip, so that one upgrade stops and restarts `yipd` and `yip-rendezvous` (if enabled). The restarted node then cannot connect to nodes still on 0.2.x until they are upgraded too, so upgrade the whole mesh together ([Upgrading from 0.2.x](../CHANGELOG.md#upgrading-from-02x)). Removing the package stops it. `/etc/yip/` and `/etc/config/yip` are kept across sysupgrade. To route through the mesh, add the TUN device (`device=`, `yip0` by default) to a firewall zone, for example a `yip` zone forwarding to and from `lan`, and allow the `listen=` UDP port in from `wan`.
 
 ### Option A: Automated POSIX Installer
 
@@ -411,7 +411,8 @@ Documentation=https://github.com/femboyisp/yip
 
 [Service]
 Type=simple
-ExecStart=/usr/local/bin/yipd /etc/yip/yipd.conf
+ExecStart=/usr/local/bin/yipd /etc/yip/yipd.conf --control-default /run/yipd/yip.sock
+ExecReload=/bin/kill -HUP $MAINPID
 Restart=always
 RestartSec=3s
 
@@ -457,15 +458,29 @@ For Alpine Linux and Gentoo systems using OpenRC ([contrib/openrc/yipd](../contr
 
 ```sh
 #!/sbin/openrc-run
+# OpenRC service script for yipd
+
 name="yipd"
 description="yip high-performance obfuscated mesh VPN daemon"
 
 command="/usr/local/bin/yipd"
-command_args="${YIPD_CONF:-/etc/yip/yipd.conf}"
+yipd_conf="${YIPD_CONF:-/etc/yip/yipd.conf}"
+# The control socket is on: root and yipd's own user control yipd, and
+# members of the yip group read its status. control_socket= in the config
+# wins; if the socket cannot be opened, yipd logs it and runs without one.
+# YIPD_CONTROL= (in /etc/conf.d/yipd) turns it off. Another instance
+# (yipd.NAME) defaults to its own /run/yipd/yipd.NAME.sock.
+if [ "${RC_SVCNAME}" = "yipd" ]; then
+	yipd_control="${YIPD_CONTROL-/run/yipd/yip.sock}"
+else
+	yipd_control="${YIPD_CONTROL-/run/yipd/${RC_SVCNAME}.sock}"
+fi
+command_args="${yipd_conf}${yipd_control:+ --control-default ${yipd_control}}"
 supervisor="supervise-daemon"
 capabilities="^cap_net_admin,^cap_net_raw,^cap_bpf,^cap_ipc_lock"
 
 rc_ulimit="-l unlimited"
+extra_started_commands="reload"
 
 depend() {
 	need net
@@ -474,11 +489,19 @@ depend() {
 }
 
 start_pre() {
-	checkpath -d -m 0755 /run/yipd
-	if [ ! -f "${command_args}" ]; then
-		eerror "Config file ${command_args} not found!"
+	checkpath -d -m 0755 -o "${command_user:-root}" /run/yipd
+	if [ ! -f "${yipd_conf}" ]; then
+		eerror "Config file ${yipd_conf} not found!"
 		return 1
 	fi
+}
+
+# `rc-service yipd reload`: SIGHUP re-reads the config (see docs/02); a
+# refused file is logged and the running config is kept.
+reload() {
+	ebegin "Reloading ${RC_SVCNAME}"
+	supervise-daemon "${RC_SVCNAME}" --signal HUP
+	eend $?
 }
 ```
 
@@ -504,6 +527,16 @@ chmod 0755 /run/yipd
 
 CONF="${YIPD_CONF:-/etc/yip/yipd.conf}"
 
+# `sv hup yipd` sends SIGHUP, which re-reads the config (see docs/02).
+# The control socket is on: root and yipd's own user control yipd, and
+# members of the yip group read its status. control_socket= in the config
+# wins; if the socket cannot be opened (another instance holds it), yipd
+# logs it and runs without one. YIPD_CONTROL= turns it off; give each
+# instance its own YIPD_CONTROL path.
+CONTROL="${YIPD_CONTROL-/run/yipd/yip.sock}"
+if [ -n "$CONTROL" ]; then
+    exec /usr/local/bin/yipd "$CONF" --control-default "$CONTROL"
+fi
 exec /usr/local/bin/yipd "$CONF"
 ```
 
@@ -608,7 +641,7 @@ device=yip0
 device_kind=tun
 
 # Local control socket
-control_socket=/run/yipd/yipd.sock
+control_socket=/run/yipd/yip.sock
 
 # Remote peer: Host B
 [peer]
@@ -644,7 +677,7 @@ device=yip0
 device_kind=tun
 
 # Local control socket
-control_socket=/run/yipd/yipd.sock
+control_socket=/run/yipd/yip.sock
 
 # Remote peer: Host A
 [peer]
@@ -959,9 +992,9 @@ issues one with the same keys, address and routes (for at most the CA's
 never grants advertised routes: a certificate with routes comes from
 `yip-ca sign-cert` and is renewed the same way, offline.
 
-Upgrading an online CA from 0.2.x: upgrade the nodes first, then the
-coordinator and all signers together, and re-key if untrusted hosts could
-reach the coordinator. The steps are in
+Upgrading an online CA from 0.2.x: upgrade and restart all the nodes
+together first, then the coordinator and all signers together, and re-key
+if untrusted hosts could reach the coordinator. The steps are in
 [`examples/threshold-ca/README.md`](../examples/threshold-ca/README.md#7-upgrading-an-online-ca-from-02x).
 
 ---

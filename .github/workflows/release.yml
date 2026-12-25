@@ -189,6 +189,9 @@ jobs:
           cargo build --release --target ${{ matrix.target }} \
             -p yipd -p yip-ca -p yip-rendezvous-bin -p yip-ctrl
 
+      - name: Check that yipd refuses mdns=on
+        run: scripts/check-no-mdns.sh "target/${{ matrix.target }}/release/yipd"
+
       - name: Verify static linkage
         run: |
           TARGET_DIR="target/${{ matrix.target }}/release"
@@ -517,6 +520,15 @@ jobs:
           mkdir unit-bin
           tar -xzf dist/yip-v*-x86_64-unknown-linux-musl.tar.gz -C unit-bin --strip-components=1
           sudo bash packaging/scripts/smoke-ctrl-unit.sh unit-bin/yip-ctrl
+
+      # The runner (ubuntu-24.04) also has the real systemd-resolved, which no
+      # other test has. unit-bin is unpacked by the step above.
+      - name: Test the yipd unit with systemd-resolved
+        if: matrix.distro == 'debian'
+        run: |
+          set -o pipefail
+          sudo bash packaging/scripts/smoke-yipd-resolved.sh unit-bin/yipd | tee resolved.log
+          grep -q '^OK: ' resolved.log
 
       # Under the runner's real systemd: an upgrade from the previous .deb
       # leaves the running yipd alone and says so; removal stops it.

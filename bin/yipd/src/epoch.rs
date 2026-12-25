@@ -28,6 +28,10 @@ pub struct RekeyInFlight {
     pub init_pkt: Vec<u8>,
     pub started_ms: u64,
     pub last_sent_ms: u64,
+    /// When the Init first went out on the microsecond ping clock
+    /// (`PeerManager::ping_clock`): the rekey's round trip, if it is never
+    /// resent, is timed from it (#558).
+    pub sent_us: u64,
     pub retry_ms: u64,
     pub target: SocketAddr,
 }
@@ -947,6 +951,7 @@ mod tests {
             init_pkt,
             started_ms: 0,
             last_sent_ms: 0,
+            sent_us: 0,
             retry_ms: 0,
             target,
         }

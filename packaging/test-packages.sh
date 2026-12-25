@@ -113,6 +113,8 @@ grep -q "^EnvironmentFile=-/etc/default/yip-ctrl" /usr/lib/systemd/system/yip-ct
 grep -q "^User=yip-ctrl" /usr/lib/systemd/system/yip-ctrl.service
 grep -q "^Group=yip-ctrl" /usr/lib/systemd/system/yip-ctrl.service
 test -f /etc/default/yip-ctrl
+grep -q "^ExecReload=/bin/kill -HUP " /usr/lib/systemd/system/yipd.service
+grep -q "^ExecStart=/usr/bin/yipd /etc/yip/yipd.conf --control-default /run/yipd/yip.sock$" /usr/lib/systemd/system/yipd.service
 sh /packaging/scripts/check-rendezvous-settings.sh /etc/default/yip-rendezvous
 '
 # Debian-family install: the .deb, or apt from the signed repository.
@@ -239,6 +241,7 @@ for s in yipd yip-rendezvous yip-ctrl; do
 done
 sh /packaging/scripts/check-rendezvous-settings.sh /etc/conf.d/yip-rendezvous
 test -f /etc/conf.d/yip-ctrl
+grep -q 'YIPD_CONTROL-/run/yipd/yip.sock' /etc/init.d/yipd
 grep -q '^command_user=\"yip-ctrl:yip-ctrl\"' /etc/init.d/yip-ctrl
 YIP_KEEP_RUNNING=1 sh /packaging/scripts/check-services-start.sh openrc
 apk del yip

@@ -174,7 +174,6 @@ pq_public_key=${PQ_PUB_B}
 listen=${VYA_IP}:${YPORT_A}
 peer_endpoint=${VYB_IP}:${YPORT_B}
 device=${TUN_DEV}
-initiate=false
 EOF
 cat > "$CFG_B" <<EOF
 local_private=${PRIV_B}
@@ -184,7 +183,6 @@ pq_public_key=${PQ_PUB_A}
 listen=${VYB_IP}:${YPORT_B}
 peer_endpoint=${VYA_IP}:${YPORT_A}
 device=${TUN_DEV}
-initiate=true
 EOF
 
 echo "[yip] creating namespaces and veth pair"

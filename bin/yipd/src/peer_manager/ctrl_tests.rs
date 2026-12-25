@@ -783,6 +783,7 @@ fn shard_0_forwards_what_it_vetted_and_workers_do_not() {
 
     for (shard, forwards) in [(0, true), (1, false)] {
         let mut pm = plain_pm();
+        pm.set_num_shards(2);
         pm.set_shard_id(shard);
         pm.set_ctrl_sync(Some(offline_client(Some(sealed_file(&cache_path)))));
         assert_eq!(pm.poll_ctrl_sync(), 1);
@@ -1505,6 +1506,60 @@ fn a_configured_host_relay_keeps_its_state_when_the_controller_names_its_address
     assert!(!registered_at(&tick_out(&mut pm, 2_000)).contains(&mock_server()));
 }
 
+/// A delta listing more peers than a worker drains in one loop pass (512)
+/// reaches the worker as one message, with every peer's checked routes in
+/// it: after one pass the worker routes all of them, and its route table
+/// was rebuilt once for the delta, not once per peer.
+#[test]
+fn a_large_delta_reaches_a_worker_whole_and_rebuilds_once() {
+    use crate::sharding::ShardMsg;
+    let mut shard0 = plain_pm();
+    shard0.set_local_ipv4(Some(v4("10.55.0.1/16")));
+    shard0.set_num_shards(2);
+    let mut worker = plain_pm();
+    worker.set_local_ipv4(Some(v4("10.55.0.1/16")));
+    worker.set_shard_id(1);
+    worker.set_num_shards(2);
+    let peers: Vec<([u8; 32], Ipv4Addr)> = (0..600u32)
+        .map(|i| {
+            let ip = Ipv4Addr::new(10, 55, 1 + (i / 250) as u8, 1 + (i % 250) as u8);
+            (generate_keypair().public, ip)
+        })
+        .collect();
+    let listing = peers
+        .iter()
+        .map(|(pk, ip)| ctrl_peer(*pk, Some(&format!("{ip}/16")), &[]))
+        .collect();
+    shard0.apply_netmap_delta(&delta(true, listing, vec![]));
+    let (tx, rx) = yip_io::spsc::spsc_channel::<ShardMsg, 8192>();
+    crate::sharding::share_with_shards(&mut shard0, &[None, Some(tx)]);
+    let before = worker.route_rebuilds;
+    let mut batch = Vec::new();
+    let n = rx.drain_batch(&mut batch, 512);
+    assert_eq!(n, 1, "one message for the whole delta");
+    for msg in &batch {
+        crate::sharding::apply_peer_msg(&mut worker, msg, 0);
+    }
+    for (pk, ip) in &peers {
+        assert_eq!(worker.route_table_v4.lookup(*ip), Some(*pk));
+    }
+    assert_eq!(worker.route_rebuilds - before, 1);
+}
+
+/// Deltas are forwarded only to worker shards that exist.
+#[test]
+fn delta_forwarding_follows_the_shard_count() {
+    let mut pm = plain_pm();
+    let b = generate_keypair().public;
+    pm.apply_netmap_delta(&delta(
+        true,
+        vec![ctrl_peer(b, Some("10.55.0.2/24"), &[])],
+        vec![],
+    ));
+    assert!(pm.is_ctrl_peer(&b));
+    assert_eq!(pm.drain_shard_msgs().count(), 0);
+}
+
 /// A peer gets its own `/128` for any one of four reasons (static, the
 /// controller's, the operator's, or no `fd00::/8` route), and not without one.
 #[test]
@@ -1692,4 +1747,36 @@ fn apply_vetted_netmap_delta_stores_ctrl_split_dns_and_respects_local_network_na
     assert_eq!(vetted_ka.dns, None);
     pm.apply_vetted_netmap_delta(&vetted_ka);
     assert_eq!(pm.ctrl_split_dns().len(), 1);
+}
+
+#[test]
+fn the_controller_chooses_nameservers_only_for_accepted_domains() {
+    use yip_proto::ctrl::{CtrlDnsConfig, CtrlSplitDnsRule};
+
+    let mut pm = plain_pm();
+    let mut d = delta(true, vec![], vec![]);
+    let rule = |domain: &str| CtrlSplitDnsRule {
+        domain: domain.into(),
+        upstreams: vec!["10.0.0.53:53".into()],
+    };
+    d.dns = Some(CtrlDnsConfig {
+        mesh_name: None,
+        split_dns: vec![
+            rule("bank.example"),
+            rule("corp.example"),
+            rule("db.corp.example"),
+            rule("notcorp.example"),
+        ],
+    });
+    let vetted = pm.vet_netmap_delta(&d);
+    pm.apply_vetted_netmap_delta(&vetted);
+    let accepted = |pm: &mut PeerManager| -> Vec<String> {
+        let rules = pm.accepted_ctrl_split_dns();
+        rules.into_iter().map(|r| r.domain).collect()
+    };
+    assert!(accepted(&mut pm).is_empty(), "none by default");
+    assert_eq!(pm.refused_split_dns.len(), 4);
+    pm.set_ctrl_accept_split_dns(vec!["corp.example".into()]);
+    assert_eq!(accepted(&mut pm), ["corp.example", "db.corp.example"]);
+    assert_eq!(pm.refused_split_dns, ["bank.example", "notcorp.example"]);
 }

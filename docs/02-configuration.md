@@ -29,6 +29,7 @@ A baseline commented configuration file is maintained at [`example.config`](../e
   - [Rendezvous, Relays & Mesh Discovery (`[rendezvous]`)](#rendezvous-relays--mesh-discovery-rendezvous)
   - [Relay Sharding with `yip-ctrl` (two relays per network)](#relay-sharding-with-yip-ctrl-two-relays-per-network)
   - [Peer Declarations (`[peer]`)](#peer-declarations-peer)
+  - [DNS: Mesh Names and the Host's Resolver](#dns-mesh-names-and-the-hosts-resolver)
 - [4. Configuration Validation & Hot-Reloading](#4-configuration-validation--hot-reloading)
   - [Configuration Validation & Safety Checks](#configuration-validation--safety-checks)
   - [Mutual Exclusivity & Conflict Matrix](#mutual-exclusivity--conflict-matrix)
@@ -51,11 +52,11 @@ A baseline commented configuration file is maintained at [`example.config`](../e
    - **32 hex characters (16 bytes)**: Mesh `network_id`.
    - **16 hex characters (8 bytes)**: REALITY `short_id` tokens.
 4. **Peer blocks**: Multiple remote peers are defined using repeatable `[peer]` block headers, followed by peer-scoped `public_key` and optional `endpoint` directives.
-5. **Forward compatibility**: Unrecognized configuration keys are silently ignored, permitting older or newer daemon releases to share configuration files without failing.
+5. **Unknown keys are errors**: a key yipd does not read stops the load (at start, and on `SIGHUP`, which then keeps the running config) with the key's name and line number, for example `line 12: unknown config key 'log_levle'`. The value is never printed. Keys that older versions of this page listed but yipd has no feature for (`log_level`, `flow_class`, the removed `initiate`, and `enabled`, `scheme`, `initial_repair_ratio`, `max_repair_ratio`, `target_loss_fraction` and `arq_timeout_ms` under `[fec]`) are refused with the reason. `mdns_services`, `mdns_interfaces` and `mdns_rate_limit` are refused too unless `mdns=on`, which this version does not support yet.
 
 ### Key-Value Directive Mapping
 
-`yip` is migrating toward a fully structured TOML schema. Today, `bin/yipd/src/config.rs` parses the unified key-value format while logically segmenting parameters into functional domains:
+`bin/yipd/src/config.rs` parses flat `key=value` lines. The groups below are a way to read the reference; there is no TOML form and no alternative key names beyond the aliases listed in the tables. A `[section]` header other than `[peer]` / `[[peer]]` only matters for the refused `[fec]` keys (`enabled`, `scheme`); keys keep their flat names in any section:
 
 ```
 [node]          -> local_private, local_public, kem, listen, control_socket
@@ -67,7 +68,7 @@ A baseline commented configuration file is maintained at [`example.config`](../e
 [peer]          -> public_key, endpoint (repeatable blocks)
 ```
 
-These groups are only a way to read the reference below. The parser reads flat `key=value` lines: a `[section]` header other than `[peer]` / `[[peer]]` is skipped, and keys keep their flat names inside it (`fec_redundancy=10`, not `redundancy=10` under `[fec]`). The parameter dictionary below lists the exact key names accepted by [`bin/yipd/src/config.rs`](../bin/yipd/src/config.rs).
+These groups are only a way to read the reference below. The parser reads flat `key=value` lines: a `[section]` header other than `[peer]` / `[[peer]]` is skipped, and keys keep their flat names inside it (`fec_redundancy=10`, not `redundancy=10` under `[fec]`). An unknown key is refused, in any section. The parameter dictionary below lists the exact key names accepted by [`bin/yipd/src/config.rs`](../bin/yipd/src/config.rs).
 
 ### File Security and Linux Capabilities
 
@@ -82,7 +83,7 @@ sudo chmod 0600 /etc/yip/yipd.conf
 - `CAP_NET_ADMIN`: Allocate and configure TUN/TAP devices and interface IP addresses.
 - `CAP_NET_RAW`: Construct and bind low-level sockets.
 - `CAP_NET_BIND_SERVICE`: Bind privileged low-number ports (e.g. `443/UDP` or `443/TCP`).
-- `CAP_IPC_LOCK`: Lock memory pages for io_uring buffers (`ulimit -l unlimited`). The opt-in AF_XDP data path (`driver=xdp`, #537) needs it for UMEM rings.
+- `CAP_IPC_LOCK`: Lock memory pages for io_uring buffers (`ulimit -l unlimited`). The opt-in AF_XDP data path (`driver=xdp`, #537) needs it for its UMEM (16 MiB per RX queue at the default chunk size).
 
 ---
 
@@ -547,7 +548,7 @@ Parameters governing node identity, cryptographic keys, network listening, and a
 | `local_public` | String (Hex) | *None* (Required) | 64 hex characters (32 bytes) | Public half of the node's X25519 keypair. Determines the node's self-certifying IPv6 address (`yipd --addr`). |
 | `kem` | String | `mlkem768` | `mlkem768`, `mlkem1024`, `mlkem512` | Post-quantum KEM algorithm selection (NIST FIPS 203). Combined with X25519 and ChaCha20-Poly1305 in hybrid PQNoise-IKpsk2. |
 | `listen` | String | `0.0.0.0:443` | `IP:port` or `IP` | Local socket bind address. If port is omitted or absent, defaults to port 443 with fallback to 8443 if unprivileged. |
-| `control_socket` | String (Path) | `/run/yipd/yip.sock` | Absolute filesystem path | Path to UNIX domain control socket for `yipctl` command-and-control and live telemetry. |
+| `control_socket` | String (Path) | *None*: no control socket | Absolute filesystem path | Path of the UNIX domain control socket for `yipctl` (status, telemetry, `yipctl reload`). yipd itself has no default: run by hand, it opens a control socket only when this key or `yipd <conf> --control <path>` is given. The packaged service files pass `--control-default /run/yipd/yip.sock`, so a packaged yipd has one unless this key names another: the systemd unit (deb, rpm, Arch, `install.sh`), the OpenRC script (apk; `YIPD_CONTROL=` in `/etc/conf.d/yipd` turns it off, and instance `yipd.NAME` defaults to `/run/yipd/yipd.NAME.sock`), runit (`YIPD_CONTROL=`) and the NixOS module (`services.yip.controlSocket`, `null` for none). A `--control-default` socket that cannot be opened is logged and yipd runs without it; one named by this key or `--control` stops yipd if it cannot be opened. `--control` overrides this key, and yipd logs it when they differ. yipd does not take over a socket another process is serving. `yipctl` talks to `/run/yipd/yip.sock`, or the `-c <path>` it is given, and only when root, the calling user, or the user named with `yipctl --server-user <name|uid>` serves it (checked with `SO_PEERCRED`); give `--server-user` when yipd runs as its own user. `systemctl reload yipd` (SIGHUP) works without a control socket. The socket belongs to group `yip` (mode 0660): root and yipd's own user control yipd, `yip` members read its status, and a `yip-operators` member must also be in `yip` to connect. |
 
 #### Port Plausibility & Fallback Rules
 `yipd` avoids identifiable default VPN ports (such as `51820` for WireGuard, `1194` for OpenVPN, and `500`/`4500` for IPsec). When `listen` is omitted or provided as an IP without a port (e.g. `listen=0.0.0.0`), port **443** is auto-selected. If binding 443 fails with `EACCES` / `PermissionDenied` (e.g. unprivileged execution without `CAP_NET_BIND_SERVICE`), `yipd` falls back to port **8443** and logs a warning.
@@ -562,6 +563,10 @@ Parameters governing the virtual Linux network adapter and kernel packet datapat
 | :--- | :--- | :--- | :--- | :--- |
 | `device` | String | *None* (Required) | String (e.g. `yip0`, `tun1`) | Virtual network adapter name registered with the Linux network stack. |
 | `device_kind` | String | `tun` | `tun`, `tap` | Selects datapath encapsulation mode: `tun` creates an L3 (IP) tunnel; `tap` creates an L2 (Ethernet frame) tunnel for bridging. |
+| `device_name` | String | The name pinned in the certificate, else the OS hostname | DNS label | This node's name in the mesh. Described under [Node-Level IPv4 Mesh Directives](#node-level-ipv4-mesh-directives-node--top-level). |
+| `network_name` | String | `yip` | DNS label | The network's label in mesh DNS names (`<device>.<network_name>.<dns_suffix>`). |
+| `dns_suffix` | String | `internal` | DNS label, not `local` | The last part of mesh DNS names. Described under [Node-Level IPv4 Mesh Directives](#node-level-ipv4-mesh-directives-node--top-level). |
+| `overlay_ip` | String (CIDR) | *None* | IPv4 CIDR (e.g. `10.42.0.1/24`; a bare address is `/32`) | The tunnel interface's IPv4 address: the same setting as `ipv4=`. Setting both to different addresses is refused. The IPv6 overlay address is derived from `local_public` (`yipd --addr`) and cannot be set, so an IPv6 value is refused. A change needs a restart. |
 | `mtu` | Integer | `1400` | `576` to `65535` | Maximum Transmission Unit. Fixed raw-UDP wire overhead is guaranteed at **100 B (IPv6)** / **80 B (IPv4)** (`52 B` UDP payload; `+10 B` minimum with `obf_psk`), so the default `1400` fits 1500 B Ethernet over IPv6 with zero fragmentation. Use `1392` (IPv6) / `1412` (IPv4) on 1492 B PPPoE links, or up to `9000` on jumbo-frame LANs. |
 | `shards`<br/>*(Alias: `threads`)* | Integer / String | `auto` | `1` to `N`, or `auto` | Number of worker execution threads. `auto` selects `1` for single-peer configs (allowing `pipeline = auto`) and `min(CPUs, 8)` for multi-peer or `cert` mesh configs. Values > 1 allocate `IFF_MULTI_QUEUE` descriptors, pin workers to discrete cores, and force `crypto_workers = 0`. |
 | `shard_cpu_offset` | Integer | `0` | `0` to `N` | First CPU core for worker shards: shard `k` is pinned to core `(offset + k) % cores`. Give two daemons on one machine different offsets so their shards do not share cores. |
@@ -578,20 +583,47 @@ Parameters governing the virtual Linux network adapter and kernel packet datapat
 
 - **Queues.** It opens one AF_XDP socket per live RX queue of `xdp_ifname` (`ethtool -l`). Queue `q` is read by shard `q % shards`. A shard with no queue uses the kernel socket only. Give the interface at least as many queues as `shards`.
 - **Steering.** The NIC's RSS hash picks the queue, and so the shard, from the outer addresses and ports, so all of one peer's datagrams land on one shard. On the kernel socket, yipd spreads a peer's data packets over the shards by their counter; on the AF_XDP path it does not, so one peer's traffic is handled by one shard.
-- **Memory.** Each socket gets its own UMEM of 4096 chunks of 4 KiB: 16 MiB per RX queue, faulted in at startup (512 MiB on a 32-queue NIC). Lower the interface's queue count (`ethtool -L`) if that is too much.
+- **Memory.** Each socket gets its own UMEM of 4096 chunks of 4 KiB: 16 MiB per RX queue, faulted in at startup (512 MiB on a 32-queue NIC). Lower the interface's queue count (`ethtool -L`) if that is too much, or set `YIP_XDP_CHUNK_SIZE=2048` in yipd's environment to halve it (8 MiB per queue; drivers that take only 4 KiB buffers, such as ENA in zero-copy, refuse it).
+- **Multi-buffer (jumbo MTU).** In native mode the XDP program is loaded multi-buffer-aware (`BPF_F_XDP_HAS_FRAGS`, Linux 5.18+; older kernels get the single-buffer program), so native XDP attaches at jumbo MTUs on drivers with multi-buffer XDP: veth (which refuses a single-buffer program, with `ERANGE`, above [a page less its XDP headroom and `skb_shared_info`](https://github.com/torvalds/linux/blob/ec8fa15f156edcd80643ae3ea2b1ffac847b71ec/drivers/net/veth.c#L1622)) and Amazon's out-of-tree ENA driver from 2.14 ([its single-buffer limit](https://github.com/amzn/amzn-drivers/blob/ena_linux_2.19.0/kernel/linux/ena/ena_xdp.h#L24)). Generic mode gets the single-buffer program: it attaches at any MTU, and a frags-aware program there makes the kernel copy each frame into page-pool pages, which is expected to cost more; not measured (the earlier veth run's raw data was not kept, and `af-xdp-ec2.sh` does not cover generic mode with the frags-aware program). **At a jumbo MTU native attach now succeeds, but in copy mode, which is expected to be slower than the kernel socket:** on EC2 at MTU 9001 (seen in the #545 run, whose raw files were lost), `xdp_mode=native` used to fail to attach and fall back to the kernel socket; it now runs AF_XDP copy mode, expected to be slower than that kernel-socket fallback (copy mode builds an skb per frame on TX, where the kernel socket sends GSO batches); the raw data from the run that showed it was not kept; to be re-measured on EC2 (the v0.3.0 re-run, against the same sharded loop on the kernel socket). `xdp_mode=auto` changes too: where native attach used to fail and auto fell back to generic copy mode (`EINVAL` on ENA) or to the kernel socket (`ERANGE` on veth), it now attaches natively in copy mode; if native is still refused, generic mode attaches and the startup line says why native was refused. Zero-copy on ENA needs a smaller MTU: the largest MTU at which ENA takes a zero-copy bind depends on the driver ([amzn-drivers checks the pool's chunk and frame sizes](https://github.com/amzn/amzn-drivers/blob/ena_linux_2.19.0/kernel/linux/ena/ena_xdp.c#L439)); in the #545 run (whose raw files were lost) it refused at MTU 9001 with `EINVAL`, and `XDP_USE_SG` with `EOPNOTSUPP`. yipd assumes no limit: when the bind is refused it binds copy mode and the startup line says `zero-copy bind refused: <error>`. No recommendation is made between this mode and `driver=epoll` at a jumbo MTU until the re-run. The mainline ENA driver caps the MTU for native XDP at [`ENA_XDP_MAX_MTU`](https://github.com/torvalds/linux/blob/ea5c460023aad8d97e206e57ca4ce9d1b733c430/drivers/net/ethernet/amazon/ena/ena_xdp.h#L17) (a page less the Ethernet headers, XDP headroom and `skb_shared_info`) whatever the program. The sockets bind with `XDP_USE_SG` (Linux 6.6+) when the kernel and driver take it, else without, and the startup line says which. A yip datagram is at most 2048 bytes, so at the default 4 KiB chunks every frame fits one chunk; with 2 KiB chunks a frame longer than one is received over chained descriptors and sent over two, and without `XDP_USE_SG` such frames go through the kernel socket instead.
 - **Receive.** An XDP program redirects a UDP datagram into the queue's socket only if it is for the listen port, its destination address is one the listening socket takes (the listen address, or any address of the host for a wildcard listen, kept current as addresses change; an IPv4-only listener takes no IPv6), and its destination MAC is the interface's. Everything else goes to the kernel as usual (`XDP_PASS`): transit traffic on a router, datagrams to other local addresses when yipd is bound to one, other MACs, VLAN-tagged frames, fragments, frames too large for a UMEM chunk, and datagrams on a queue with no socket. yipd checks the destination address again, and verifies the IPv4 header checksum.
 - **Send.** yipd builds the Ethernet, IP and UDP headers itself. The destination MAC is the route's next hop (the gateway when the peer is off-link), taken from the kernel's neighbour table. The source address is the listen address, or the route's preferred source. A daemon bound to one address looks its routes up from that address, so `ip rule from ...` policy routing applies (yipd sets no socket mark). Until the next hop resolves, and for peers routed out of another interface, datagrams go out on the kernel socket, which also makes the kernel resolve the neighbour. A background thread does the route and neighbour lookups and follows link, address, route and neighbour changes, so the shards never wait on netlink.
 - **Path MTU.** IPv4 datagrams are sent with DF set, and only when they fit the path MTU: the route's MTU (one set on the route, or a path MTU the kernel learned from ICMP "fragmentation needed", re-read every second), else the interface's MTU (re-read when the link changes). Larger datagrams go out on the kernel socket, which fragments them.
-- **Logs.** At startup yipd prints one line: the interface, the RX queue count, the bind mode (copy or zero-copy), the attach mode, and which shard reads which queue. Each resolved next hop gets its own line: `yipd: driver=xdp: frames to <peer> go to <mac> (via <gateway>) on <if>, from <src>`. If setup fails, it prints `yipd: warning: driver=xdp ...` with the reason, attaches no XDP program, and carries the tunnel on the kernel UDP socket.
-- **Counters.** `yipctl xdp status` shows datagrams carried by the rings (`rx_packets`, `tx_packets`; TX counts frames the kernel completed), the kernel's ring counters, datagrams sent on the kernel socket instead (with how many found the TX ring full or could not be built; these are not drops), rejected received frames, and failed sends. With `YIP_XDP_DEBUG=1`, every 10 s yipd also prints these counts.
+- **Logs.** At startup yipd prints one line: the interface, the RX queue count, the chunk size, the bind mode (copy or zero-copy) with whether the sockets are multi-buffer and use need-wakeup, the attach mode with whether the program is frags-aware, and which shard reads which queue. Each resolved next hop gets its own line: `yipd: driver=xdp: frames to <peer> go to <mac> (via <gateway>) on <if>, from <src>`. If setup fails, it prints `yipd: warning: driver=xdp ...` with the reason, attaches no XDP program, and carries the tunnel on the kernel UDP socket.
+- **Counters.** `yipctl xdp status` shows datagrams carried by the rings (`rx_packets`, `tx_packets`; TX counts frames the kernel completed), the kernel's ring counters, datagrams sent on the kernel socket instead (with how many found the TX ring full, could not be built, or found the ring stalled; these are not drops), rejected received frames, failed sends (with the datagrams left on a ring that stalled for making no progress, counted once), frames that took more than one descriptor (multi-buffer, each way), and received datagrams dropped for a martian source or a bad UDP checksum. With `YIP_XDP_DEBUG=1`, every 10 s yipd also prints these counts.
+- **Zero-copy not in use.** `yipctl xdp status` gives the reason: the bind was refused, the queue stayed busy (`EBUSY`) and bound in copy mode, or the bind is mixed (it names the zero-copy queues). A busy queue is retried for about a second at startup; once zero-copy stayed busy on one queue, later queues try it once. All queues' binds share a 10 s limit at startup, which counts the time the binds take as well as the retries: on a NIC that resets at every zero-copy bind, many queues can use it up without being busy, and past it each queue gets one zero-copy and one copy try, with no retries.
+- **TX stalls.** A TX ring stalls for 500 ms after a hard send error (the link down, the device gone), or when the kernel has held a frame 2 s without completing it and one kick to nudge it brought nothing within 200 ms (a driver that stopped completing, including one that took the descriptors off the ring). While stalled, new datagrams go on the kernel socket. When the stall runs out the ring is probed: a ring the kernel emptied gets its held frames written off, and one new frame goes on it as the probe while the rest go on the kernel socket until that frame completes (so a driver that never completes loses one datagram per stall). If every TX chunk of a queue gets written off, yipd says so (again for a new episode, at most once a minute), and that queue sends on the kernel socket until one comes back. yipd logs a stall (queue, cause, datagrams left with the kernel), at most once a minute per queue, and again when the ring completes frames after it.
 - **Stopping.** The XDP program is detached when yipd exits normally, including on SIGTERM or SIGINT (a second signal kills yipd at once). A program attached over netlink (kernels or drivers without BPF links) is detached only if it is still yipd's own (Linux 5.7+); yipd never replaces a program someone else attached.
 
-**Bypasses netfilter, qdiscs and other host features.** Datagrams sent through AF_XDP leave without passing netfilter (`nftables`/`iptables` OUTPUT and POSTROUTING) or the interface's qdisc (`tc` shaping, `netem`). Datagrams the XDP program redirects skip netfilter INPUT and reverse-path filtering (`rp_filter`) as well. Firewall rules, NAT, counters and traffic shaping on the underlay interface do not apply to tunnel traffic. Also:
+**Bypasses netfilter, qdiscs and other host features.** Datagrams sent through AF_XDP leave without passing netfilter (`nftables`/`iptables` OUTPUT and POSTROUTING) or the interface's qdisc (`tc` shaping, `netem`). Datagrams the XDP program redirects skip netfilter INPUT and PREROUTING, conntrack and reverse-path filtering (`rp_filter`). Firewall rules, NAT, counters and traffic shaping on the underlay interface do not apply to tunnel traffic: **an INPUT rule that drops or rate-limits traffic to the listen port has no effect under `driver=xdp`**, and neither does `rp_filter`. Filter upstream of the host, or use another driver, if you rely on them.
+
+What yipd enforces itself on received datagrams, in place of the kernel's IP and UDP layers:
+- Only UDP to the listen port, to an address the listener takes, sent to the interface's MAC, is redirected; IPv4 fragments and IPv6 with extension headers go to the kernel.
+- The IPv4 header checksum and the UDP checksum are verified (over IPv6 a zero UDP checksum is refused; over IPv4 zero means none). A checksum field holding only the pseudo-header sum is accepted: that is what a `CHECKSUM_PARTIAL` sender on a veth or virtio link leaves, and copy mode does not pass on the flag the kernel trusts it by. Failures are dropped and counted (`rx_bad_checksum`).
+- Martian sources are dropped, a stricter set than the kernel's own martian filter: unspecified, loopback, multicast, IPv4 `0.0.0.0/8`, `240.0.0.0/4` and the limited broadcast, IPv6 `::/96` and `::ffff:0:0/96` (IPv4-compatible and -mapped), a link-local source sent to a non-link-local address, and any of this host's own addresses (the ones the listener takes). The XDP program handles the cheap cases itself: IPv4 `0/8`, `127/8` and this host's own IPv4 addresses go to the kernel, which drops and counts them (`in_martian_src` in `/proc/net/stat/rt_cache`); IPv4 `224.0.0.0` and up, IPv6 multicast, `::/80` and this host's own IPv6 addresses are dropped in the program (the kernel would accept some of those, such as class E and an own IPv6 address). The shard checks all of them again and counts what it drops (`rx_martian`). A subnet's directed broadcast address is not recognised as a source.
+- Every tunnel payload is then authenticated by its AEAD, as on any driver.
+
+Also:
 - `tcpdump` on the interface sees neither the datagrams sent through AF_XDP nor the ones the XDP program redirects (XDP runs before the capture taps, and AF_XDP sends skip them).
 - `YIP_EGRESS_POOL` source ports are not used for datagrams sent through AF_XDP: they leave from the listen port.
 - TOS/traffic class is 0, as on the kernel socket, which yipd does not mark either; the inner packet's ECN bits are not copied to the outer header on either path.
 
-**Performance: `driver=xdp` is opt-in and still slower than the kernel socket.** In copy mode (generic XDP, and native XDP on drivers without zero-copy, which includes veth and the mainline ENA driver), every datagram is copied into UMEM on send and on receive, each sent frame is a separate kernel buffer (no UDP GSO), and generic XDP wakes the socket per received frame. On veth the kernel socket's GSO buffer also crosses the veth pair as one packet, which widens the gap there. Throughput against the kernel socket, on EC2 and on veth: pending re-measurement (0.3.0 EC2 run). AF_XDP zero-copy on ENA needs Amazon's out-of-tree driver (amzn-drivers 2.13 or later); it was not measured. Measure on your own NIC before using it.
+**Performance: `driver=xdp` is opt-in; in copy mode it is slower than the kernel socket.** Figures are pending: raw files from the v0.3.0 re-run. They were measured on EC2 on 2026-12-21 with yipd from the #545 branch, but the raw files were lost, so none are quoted here until the v0.3.0 re-run commits them. `crates/yip-bench/wan/af-xdp-ec2.sh` reproduces that run: a c7i.4xlarge pair, us-east-1 to us-west-2, kernel 7.0, one RX queue and one shard, iperf3 through the tunnel, medians of 3 interleaved rounds, TCP buffers raised to 64 MiB (the default 4 MiB `tcp_wmem` caps one stream below the tunnel's rate over that path).
+
+| | TCP x1 | TCP x4 | UDP, delivered |
+|---|---|---|---|
+| `driver=epoll` (the default), host defaults (8 queues, MTU 9001) | pending | pending | pending |
+| kernel socket, same sharded loop, host defaults (8 queues, MTU 9001) | pending | pending | pending |
+| kernel socket, same loop, 1 queue, MTU 1500 | pending | pending | pending |
+| AF_XDP copy (generic attach) | pending | pending | pending |
+| AF_XDP zero-copy (native, Amazon's ENA driver 2.19) | pending | pending | pending |
+
+- **Copy mode** (generic XDP, and native XDP on drivers without zero-copy: veth, the mainline ENA driver) is slower than the kernel socket (by how much: pending re-measurement (0.3.0 EC2 run)): every datagram is copied into UMEM, the kernel builds an skb per sent frame (no UDP GSO; a multi-buffer descriptor chain is one frame, so it cannot batch datagrams either), and generic XDP wakes the socket per received frame. On veth the kernel socket's GSO buffer also crosses the pair as one packet, which widens the gap there (not measured: `af-xdp-ec2.sh` runs on EC2 NICs, not veth).
+- **Zero-copy** removes the per-frame skb. It needs a driver with AF_XDP zero-copy: on EC2, Amazon's out-of-tree ENA driver (amzn-drivers 2.13 or later, built with DKMS; the mainline driver has none). How it compares with the kernel socket and with `driver=epoll`, the default, is pending: raw files from the v0.3.0 re-run. On ENA the largest MTU at which ENA takes a zero-copy bind depends on the driver ([amzn-drivers checks the pool's chunk and frame sizes](https://github.com/amzn/amzn-drivers/blob/ena_linux_2.19.0/kernel/linux/ena/ena_xdp.c#L439)); in the #545 run (whose raw files were lost) it refused at MTU 9001 with `EINVAL`, and `XDP_USE_SG` with `EOPNOTSUPP`. yipd assumes no limit: when the bind is refused it binds copy mode and the startup line says `zero-copy bind refused: <error>`. Binding or releasing a zero-copy socket on ENA restarts the interface (`ena_down`/`ena_up`), so starting or stopping yipd briefly drops all traffic on that NIC, SSH included.
+- The receive checks yipd does in place of the kernel's (UDP checksum, martian sources) cost some UDP throughput when the receiving shard is CPU-bound (pending: raw files from the v0.3.0 re-run).
+- Need-wakeup stays on, as a zero-copy driver that runs out of fill entries waits to be woken; yipd has no setting to turn it off. (On and off against each other: pending: raw files from the v0.3.0 re-run.)
+- `YIP_XDP_BIND=copy` forces a copy bind under native attach, to compare the two modes on one NIC.
+
+Measure on your own NIC before using it.
 
 ---
 
@@ -603,6 +635,7 @@ Parameters governing the external wire encapsulation and mimicry costume.
 | :--- | :--- | :--- | :--- | :--- |
 | `transport` | String | `raw` | `raw`, `udp`, `quic`, `tls` | Wire encapsulation mode: `raw` runs directly over UDP; `quic` mimics QUIC / HTTP-3 (RFC 9221); `tls` runs TLS 1.3 over TCP/443. |
 | `tls_sni` | String | `www.apple.com` | Fully Qualified Domain Name | Server Name Indication presented in the outer TLS `ClientHello` when `transport=tls`. |
+| `daita_padding` | Boolean | `false` | `true`, `false` | `true` pads every obfuscated datagram up to the next `defense_buckets` size (the `balanced` buckets unless set), without the cover traffic, jitter or DAITA machine of a `traffic_defense` preset (`yipctl daita` shows it as preset `balanced` with no cover interval and 0 ms jitter). Needs `obf_psk` and raw UDP, like `traffic_defense`. A preset pads already; `false` with a preset or `defense_buckets`, or `true` with `traffic_defense=off`, is refused. `defense_buckets` without a preset now pads the same way. Reloadable. |
 
 > [!WARNING]
 > `transport=quic` and `transport=tls` provide their own transport-layer obfuscation and are **mutually exclusive** with `obf_psk` and `traffic_defense`.
@@ -618,11 +651,11 @@ Parameters governing userspace Galois Field $GF(2^8)$ Cauchy Reed-Solomon erasur
 > yip doesn't just blast redundant packets blindly. Its Cauchy Reed-Solomon engine continuously gauges link turbulence: on clean links it sends no parity at all for bulk traffic, and when packets start disappearing into the void it repairs them by retransmission, adding parity up front where a repair would take too long.
 
 > [!NOTE]
-> The Cauchy Reed-Solomon FEC engine (`crates/yip-transport/src/fec.rs`) is built into the `yip` transport layer and adds repair symbols adaptively from measured link loss. There is no `[fec]` table and no setting to turn the adaptive controller off: the keys below are flat `key=value` lines, and what they change is a parity **floor**. A `[fec]` header is skipped and keys such as `enabled`, `scheme` or `max_repair_ratio` under it are ignored without a warning.
+> The Cauchy Reed-Solomon FEC engine (`crates/yip-transport/src/fec.rs`) is built into the `yip` transport layer and adds repair symbols adaptively from measured link loss. There is no `[fec]` table and no setting to turn the adaptive controller off: the keys below are flat `key=value` lines, and what they change is a parity **floor**. The codec, the repair ratios, the loss target and the retransmission timing are not configurable: `enabled`, `scheme`, `initial_repair_ratio`, `max_repair_ratio`, `target_loss_fraction` and `arq_timeout_ms` are refused with the reason, which names the setting that comes closest, if any.
 
 | Configuration Directive | Type | Default Value | Valid Range / Format | Operational Impact |
 | :--- | :--- | :--- | :--- | :--- |
-| `fec`<br/>*(Alias: `fec_preset`)* | String | `adaptive` | `off`, `low`, `adaptive`, `hostile`, `custom` | Picks a preset. `adaptive` sets no floor: parity follows measured loss, down to zero on a clean link. `off` pins a 0% floor, `low` 5%, `hostile` 30%, `custom` 15%. Above the floor the adaptive controller still raises parity under loss, so `off` does not switch FEC off. |
+| `fec`<br/>*(Alias: `fec_preset`)* | String | `adaptive` | `off`, `low`, `adaptive`, `hostile`, `custom` | Picks a preset. `adaptive` sets no floor: parity follows measured loss, down to zero on a clean link. `off` pins a 0% floor and drops the realtime and ACK classes' own floors too; `low` pins 5%, `hostile` 30%, `custom` 15%. Above the floor the adaptive controller still raises parity once it measures loss, so `off` does not switch FEC off. |
 | `fec_redundancy`<br/>*(Alias: `fec_redundancy_pct`)* | Integer | *(from preset)* | `0` to `100` (%) | Parity floor in percent, always sent regardless of measured loss. Values above 100 are refused. Setting it turns `off`, `low` and `hostile` into `custom`; with `adaptive` (or no preset) it pins that floor too, except that exactly `12`, the preset's nominal value, leaves `adaptive` with no floor. |
 | `fec_data_shards`<br/>*(Alias: `fec_k`)* | Integer | `10` | `1` or more | Data shards (K) recorded in the FEC configuration and shown by `yipctl fec`. `0` is refused. It does not change how the data plane encodes. |
 | `fec_parity_shards`<br/>*(Alias: `fec_m`)* | Integer | *(from preset)* | `0` or more | Parity shards (M) recorded in the FEC configuration and shown by `yipctl fec`. It does not change how the data plane encodes. |
@@ -643,6 +676,8 @@ Parameters governing wire masking, DAITA packet-size bucketing, and decoy cover 
 | `defense_cover_interval_ms` | Integer | *Preset default* | Integer > 0 (Milliseconds) | Cadence between stochastic cover traffic bursts emitted during idle periods. |
 | `defense_cover_burst_max` | Integer | *Preset default* | `1` to `8` | Maximum number of dummy decoy datagrams (`ptype == JUNK_TYPE`) transmitted in a single cover burst. |
 | `defense_jitter_max_ms` | Integer | *Preset default* | `0` to `10` (Milliseconds) | Maximum bounded random egress delay injected into the packet scheduling queue to disrupt inter-arrival timing signatures. |
+| `reality_sni` | String | *None* | Domain Name | Borrowed SNI host presented in the REALITY `ClientHello`: the `sni=` of a `rendezvous=reality://` URL, which may then leave it out. Set in both places, they must match. Needs a `reality://` rendezvous. A change needs a restart. |
+| `reality_public_key`<br/>*(Param: `pbk`)* | String (Hex) | *None* | 64 hex characters (32 bytes) | Public X25519 key of the REALITY relay: the `pbk=` of a `rendezvous=reality://` URL, which may then leave it out. Set in both places, they must match. `sid=` stays in the URL. Needs a `reality://` rendezvous. A change needs a restart. |
 
 #### DAITA Preset Reference Table
 
@@ -654,6 +689,17 @@ Parameters governing wire masking, DAITA packet-size bucketing, and decoy cover 
 
 ---
 
+#### Handshake cookies (environment)
+
+A responder can answer an Init with a 41-byte cookie instead of a handshake, and the initiator retries with it: one extra round trip, and no state kept for the first Init (#566). Two environment variables of `yipd` set when:
+
+| Variable | Default | Effect |
+| :--- | :--- | :--- |
+| `YIP_HANDSHAKE_COOKIE_THRESHOLD` | `128` | Inits per second (in the current or the previous second) above which every Init without a valid cookie gets a cookie and nothing else, before any X25519 or ML-KEM work. `0`: always. |
+| `YIP_HANDSHAKE_COOKIE_ON_STALE` | `on` without `obf_psk`, `off` with it | Whether an authenticated Init whose timestamp is outside the window (an RTC-less router whose clock is behind, a clock that stepped back) gets a cookie, which lets its retry in once, instead of being dropped. `on`/`1`/`true` or `off`/`0`/`false`. With `obf_psk` the default is off: an on-path observer who replays a captured Init would otherwise get a reply that tells it this is a yip node. Replaying one captured Init faster does not get it there either: past 8 sightings of one ephemeral key (then one more each 250 ms) an Init without a valid cookie is not counted toward `YIP_HANDSHAKE_COOKIE_THRESHOLD`; below the threshold it is handled like any Init within a small allowance (16 a second, and from one address and port 2 at once, then 1 a second), so a stale replay still draws nothing under `obf_psk`. An observer holding many different captured Inits, or real load from elsewhere, can still put the node past the threshold, and replays are then answered with cookies (once over the sighting budget, 2 at once per address and port, then 1 a second). |
+
+Every Init ends in a `mac1` keyed from the responder's public key, and nothing, not even a cookie, is sent to an Init without it, so only a sender that knows the node's key gets any reply. One source address and port may send at most 4 Inits with a valid cookie at once, then one more each 250 ms. That bounds an honest-looking sender, not one that cycles many source ports. Inits dropped for a missing or wrong `mac1` (a peer on an older version, or one holding another public key for this node) are counted in `yip_handshake_init_bad_mac1_total` and logged at most once a minute with their count.
+
 ### Rendezvous, Relays & Mesh Discovery (`[rendezvous]`)
 
 Parameters governing NAT traversal, blind relays, and decentralized cryptographic membership mesh operation.
@@ -661,7 +707,7 @@ Parameters governing NAT traversal, blind relays, and decentralized cryptographi
 | Configuration Directive | Type | Default Value | Valid Range / Format | Operational Impact |
 | :--- | :--- | :--- | :--- | :--- |
 | `rendezvous` | String | *None* (Optional) | `IP:port`, `tls://...`, `reality://...` | Coordinator address. Supports plain UDP (`IP:port`), TLS relay (`tls://host:port`), and REALITY relay dial (`reality://...`). |
-| `rendezvous_secondary` | String | *None* (Optional) | UDP `IP:port` or `host:port` (never `tls://` / `reality://`) | A second relay for the same network. The node registers with, and looks peers up at, both relays, and fails over between them. Needs `rendezvous=`, both must be UDP, and it must name a different endpoint, or the config is refused. A restart applies a change (SIGHUP keeps the running relays). See [Relay Sharding](#relay-sharding-with-yip-ctrl-two-relays-per-network). |
+| `rendezvous_secondary` | String | *None* (Optional) | UDP `IP:port` or `host:port` (never `tls://` / `reality://`) | A second relay for the same network. The node registers with, and looks peers up at, both relays, and fails over between them. Needs `rendezvous=`, both must be UDP, and it must name a different endpoint, or the config is refused. A restart applies a change (a reload keeps the running relays). See [Relay Sharding](#relay-sharding-with-yip-ctrl-two-relays-per-network). |
 | `ca_public` | String (Hex) | *None* (Repeatable) | 64 hex characters (32 bytes) | Trusted root CA Ed25519 public key(s). Used to verify membership certificates and the network root set. For a threshold CA, set to group verifying key from `dealer-gen`. |
 | `cert` | String (Path) | *None* | Filesystem path | Path to file containing this node's CA-signed membership certificate blob. |
 | `roots` | String (Path) | *None* | Filesystem path | Path to file containing the CA-signed root set. Verified against `ca_public` at boot. |
@@ -853,6 +899,10 @@ Parameters defined within repeatable `[peer]` blocks to establish connections to
 | `advertise_routes` | String / List (CIDR) | *Empty* | Comma-separated or TOML array of IPv4 CIDRs | Subnets advertised by this node in its signed mesh certificate (`TAG_ADVERTISED_ROUTES_V4`). |
 | `advertise` | String / List (`ip:port`) | *Empty* | Up to 8 comma-separated or repeated `ip:port` endpoints (no wildcard IP, no port 0) | Endpoints this mesh member publishes to every other member. When empty, a wildcard `listen` publishes the host's **public** interface addresses only: private ones (RFC 1918, `100.64.0.0/10`, IPv6 `fc00::/7`), and addresses inside routed subnets, are never published by default, so a member's LAN, container and VPN layout stays private. A node behind NAT or on a cloud VM (private interface address only) starts out publishing nothing; it then learns its public address from its peers and publishes that (see [Members behind NAT](#members-behind-nat-without-a-rendezvous-server)). Set `advertise=` to publish a LAN address (two members on one LAN) or a public address the host does not see on its interfaces (an elastic IP); with `advertise=` set, nothing learned is published. |
 | `learn_address` | Boolean | `true` | `true` / `false` | Learn this member's public address from what its peers report in their handshake responses, and publish it once they agree (see [Members behind NAT](#members-behind-nat-without-a-rendezvous-server)). `false`: count no report, dial no root to collect one. A reload (SIGHUP) applies a change. |
+| `device_name` | String | The name pinned in the certificate, else the OS hostname (`node-<hex>` with `publish_hostname=false`) | DNS label: 1-63 of `a-z`, `0-9`, `-` (reserved names such as `localhost` are refused) | This node's name in the mesh (see [Device names](#device-names)). Refused if the certificate pins another name, or if it is another node's `node-<hex>` name. A reload applies a change. |
+| `publish_hostname` | Boolean | `true` | `true` / `false` | Without `device_name` or a name in the certificate, use the OS hostname as this node's name, which every mesh member sees. `false`: publish only `node-<hex>`, made from the node id. A reload applies `false`, also over a name set with `yipctl rename`, but not within 10 s of a rename (it is logged; reload again). `true` again takes a restart. |
+| `network_name` | String | `yip` | DNS label | The mesh's name, the middle part of `<device>.<network_name>.<dns_suffix>`. |
+| `dns_suffix` | String | `internal` | One DNS label: 1-63 of `a-z`, `0-9`, `-` (folded to lowercase, no leading or trailing `-`), not `local` | The last part of that name. `lan`, `vpn`, `corp`, `mail` and `private` are accepted with a warning: they can collide with external DNS. |
 | `control_url` | String (URL) | *None* (Optional) | `https://host[:port][/prefix]` (`http://` only to loopback or with `control_insecure`) | `yip-ctrl` coordination server URL (or pass `--control <url>` on the CLI). Enables resumable per-node delta sync without static `[peer]` entries. |
 | `control_ticket` | String | *None* (Optional) | `yip-tkt-...` | Enrolment ticket issued by `yip-ctrl ticket create` (or pass `--ticket <ticket>` on the CLI). Used once: the enrolment is saved in `control_state`. |
 | `control_state` | String (Path) | `<config>.ctrl` (CLI: `/etc/yip/<device>.ctrl`) | Writable path | Saved enrolment (identity JSON, 0600), with `<state>.cert` (renewed certificate) and `<state>.netmap` (last known map, used to start while the controller is down; sealed to the node's static key, mesh and node id, so a tampered, copied or pre-#371 unsealed map is ignored and logged; it holds the controller's signed frames, which are verified again under the pinned key when it is loaded, so a map saved before #464 is ignored too). |
@@ -864,6 +914,34 @@ Parameters defined within repeatable `[peer]` blocks to establish connections to
 | `control_endpoint` | String (`ip:port`) | *None* (observed) | Socket address | The UDP endpoint peers should dial (`--endpoint`). Unset, the controller uses the address the node connects from with its `listen` port; connections try the `listen` address's family first, and yipd warns once if it reached the controller over the other family, since peers would then get an address it does not listen on. |
 | `control_allow_exit` | Boolean | `false` | `true` / `false` | Accept any route from the controller, `0.0.0.0/0` / `::/0` included (`--allow-exit`); still never one over the node's own address. **It does not make a full tunnel in this version:** a default route is accepted but [not installed](#full-tunnels-are-not-supported-yet). |
 | `control_accept_routes` | String / List (CIDR) | *Empty* | IPv4 and/or IPv6 CIDRs | In a mesh without a CA, controller routes must fall inside this node's mesh pool (its leased `ip/prefix`) or be a ULA `/128`; list further prefixes here (`--accept-routes`). A default route split into halves, or a prefix over the host's LAN, is refused without it. In a CA mesh the certificate decides. The pool comes from the controller's lease, which must lie inside 10/8, 172.16/12, 192.168/16 or 100.64/10 (an explicit `ipv4=` takes precedence). |
+
+#### Device names
+
+Every node has a name in the mesh, shown by `yipctl peers` and `yipctl status`: a DNS label, by default the OS hostname. If two nodes want the same name, each node decides who gets it, in this order:
+
+1. The local operator's alias for the peer (`[peer] alias=`, `yipctl peer add --alias`). Nothing the mesh or a controller sends takes it.
+2. A name in the peer's certificate (`yip-ca sign-cert --device-name`), from the mesh, then one the controller passed on.
+3. The name the node gives itself: `device_name=`, `yipctl rename`, or its hostname. Any member can claim any name here.
+4. The controller's label for the peer.
+5. `node-<hex>`, the first 8 hex digits of the node id. A member cannot claim the one of another node; if two ids share those digits, both are flagged as below.
+
+Within one step, the node whose certificate was first issued earliest wins, then the lowest node id. Certificates record that time: `yip-ca sign-cert` writes the time it signs or the one given with `--first-issued`, an online enrolment the time the administrator issued its bootstrap token. An online renewal keeps it. A certificate signed again with `yip-ca sign-cert` counts as newly issued unless you copy the old one's time (`first_issued=` in `yip-ca show-cert`) into `--first-issued`, and so does an enrolment with a new token. A certificate without the time ranks last: those issued by 0.2.1 or earlier have none, and a renewal does not add it. If their holders' own names matter, re-issue them with `--first-issued` set to the old certificate's `not_before`, or an earlier issue time you have on record. The others get `-2`, `-3` and so on, and `yipctl peers --json` reports `name_collision: true` for everyone involved. For access decisions use the peer's key, or an unsuffixed name whose `name_source` is `local_alias` or `ca_pinned`; never one that is `gossip_hint` or `controller_name`.
+
+**What names guarantee.** For code and scripts that use the names:
+
+- The operator's aliases and the controller's names are local to one node: another node can know the same peer by another name.
+- `name_source` says how far to trust a name; `name_collision` does not. Any member can set the flag on an alias or a pinned name by claiming the same name, which takes nothing from the holder, and it is not set for a free name that a member simply claimed.
+- A suffixed name (`web-2`) is not stable: it can pass to another node when a member joins, leaves or renames itself.
+- Only the operator's aliases and names pinned in certificates can be relied on. An operator's alias always wins, whatever a certificate, a member or the controller calls another node. (Two aliases that come out as the same DNS label are the operator's to tell apart: one gets a suffix.)
+- An alias is not always the DNS name as written. It is lowercased, cut at the first dot, and other characters become `-`: `My NAS` gives `my-nas`, `web.corp` gives `web`. Reserved words such as `test`, `local` or `internal`, aliases that start with `_` or `xn--`, and ones without ASCII letters or digits give none. yipd then logs a warning once and the peer goes by its next name; `yipctl` commands still accept the alias.
+- DNS answers may be cached for up to 60 seconds, so an old one can outlive a change by that long.
+- A name a node gives itself is a convenience: any member can take it while it is free, and a member with an older certificate can take it from a node already using it. Nodes do not keep the current holder, because each would then decide by what it heard first and they would disagree about the name. Pin the name or set an alias if it must stay.
+- A name's IPv4 can be missing (no address, or two members contest it), and for a member that is not a peer yet it can be routed to another peer by `allowed_ips`.
+- Above 256 names the table can be about a second behind.
+- With several shards, only shard 0's table is complete: the workers' have no names from gossip or from the mesh's certificates. `yipctl` asks shard 0.
+- `alias` in `yipctl peers --json` is only ever the operator's; the controller's name for the peer is `controller_name`. Commands that take a peer (`peer rm`, `peer set-transport`, `ping`, `trace`, `crypto rekey`) accept the controller's name only if no other peer has it from the controller and the table gives that peer exactly that name. A full public key always means that key. `ping`, `trace` and `crypto` also take a key prefix, address, endpoint or peer number, before the controller's name; if that is also the listed name of another node, they answer that it is ambiguous and name both. An alias of the operator's is never ambiguous.
+
+**Who sees the name.** The name a node gives itself travels only in gossip, inside encrypted sessions with mesh members. The record a node registers with a rendezvous server does not carry it, so neither the relay's operator nor anyone who looks the node up there learns the hostname. A name pinned in the certificate is part of the certificate, which registrations do contain: do not pin a name the relay must not see. Set `publish_hostname=false` to keep the hostname from mesh members too. A peer known only through the rendezvous server is `node-<hex>` until its gossip arrives.
 
 #### Full tunnels are not supported yet
 
@@ -901,9 +979,51 @@ Parameters defined within repeatable `[peer]` blocks to establish connections to
 > 1. **Static `[peer]` `allowed_ips`** (highest precedence, longest-prefix match, automatically installed as kernel routes on `device`), and
 > 2. **Signed Certificate Claims** (IPv4 `TAG_NODE_IPV4` `/32` host route + `TAG_ADVERTISED_ROUTES_V4`, with deterministic lowest-`public_key` tie-breaking on overlaps).
 >
+> Controller routes (`yip-ctrl`) count as static routes, with one exception for IPv4: the longest static match for a destination wins, and only when that match is a controller route does a longer certificate route take precedence over it, so a controller prefix cannot take a mesh IPv4 from the member that owns it. An operator prefix that is the longest static match always wins. For example, with an operator `allowed_ips` of `10.99.0.0/16` for peer A, a controller route `10.99.0.0/24` for peer B, and member C's certificate `/32` for `10.99.0.9`: traffic to `10.99.0.9` goes to C (the controller `/24` is the longest static match, and C's `/32` is longer), traffic to `10.99.0.20` goes to B, and traffic to `10.99.1.5` goes to A. Without B's controller `/24`, traffic to `10.99.0.9` goes to A: the operator's `/16` is then the longest static match.
+>
+> A mesh IPv4 under a controller prefix (where a controller route is the longest static match) that the directory gives to another member goes only to that member's own route, not to the controller route's peer, even if that peer's certificate grants a longer prefix covering it, and even while the owner has no session with this node: the first packet to it makes this node admit and dial the owner (on any shard: a worker hands the packet to shard 0), and packets wait for that session or are dropped. The controller route's peer may not send from that address either. An address two certificates tie for (contested, no owner) goes to nobody. Only members that traffic is sent to are admitted this way. A worker shard applies a change to these owners shortly after shard 0 (when its queue delivers it), so for that moment a worker can still use the earlier routing. When the owner's certificate expires, its record leaves the directory and the address follows the controller route again.
+>
 > Whenever IPv4 or IPv6 routes are configured, `yipd` enforces strict **ingress Reverse Path Forwarding (RPF)** on decrypted inner source addresses (always allowing each peer's own cryptographic `/128`), dropping packets whose source IP does not belong to the authenticated sender peer. `yipctl status` displays `Mesh IPv4` when configured, and `yipctl peers` displays each peer's active IPv4 and IPv6 `allowed_ips`.
 
 ---
+
+### DNS: Mesh Names and the Host's Resolver
+
+`yipd` can answer DNS queries for the names of the mesh (`alpha.<network>.internal`) and forward all others. Both parts are off by default: the *stub*, a DNS server on the node, and pointing the *host* at it.
+
+| Configuration Directive | Type | Default Value | Valid Range / Format | Operational Impact |
+| :--- | :--- | :--- | :--- | :--- |
+| `dns` | Boolean | `on` with a `dns_mode` other than `none`, else `off` | `on` / `off` | Run the stub. `dns=on` alone changes nothing on the host. `dns=off` together with a `dns_mode` or `--accept-dns` is refused. |
+| `dns_mode` | String | `none` | `none`, `auto`, `systemd-resolved`, `resolvconf`, `resolv-conf` | What to point at the stub (table below). `--accept-dns` is the same as `dns_mode=auto`, unless the config names a mode, and also holds after a reload. |
+| `dns_listen` | String (`ip:port`) | Port 53 of the node's mesh IPv6 address | Socket address | Where the stub answers. Only `systemd-resolved` can be told another port than 53. |
+| `dns_allow_cidrs` | List (CIDR) | *Empty* | IPv4 and/or IPv6 CIDRs | Who else may ask the stub, such as containers. The host itself always may; other mesh nodes and the LAN may not. |
+| `split_dns` | String (Repeatable) | *Empty* | `<domain>:<ip>[:port][,...]` | Send queries for this domain, and the names under it, to these servers. |
+| `dns_suffix` | String | `internal` | DNS label, not `local` | The last part of mesh names. Described under [Node-Level IPv4 Mesh Directives](#node-level-ipv4-mesh-directives-node--top-level). |
+| `control_accept_split_dns` | List | *Empty* | Domains, separated by commas | The domains for which, and for the names under which, the controller may choose the nameservers (`--accept-split-dns`). Its rules for all others are ignored and logged. A `split_dns` rule wins over the controller's for the same domain and for names under it. See [who is trusted with what](04-security-and-threat-model.md#dns-who-is-trusted-with-what). |
+
+| `dns_mode` | What `yipd` changes | Under the shipped systemd unit |
+| :--- | :--- | :--- |
+| `systemd-resolved` | The DNS settings of its own interface, with `resolvectl`. Only mesh names and split-DNS domains go to the stub. The mesh domain is also a search domain, so short names such as `laptop` work, and while `yipd` runs `/etc/resolv.conf` lists it in its `search` line. | Works. The unit has no `CAP_NET_BIND_SERVICE`, so the stub uses port 5354 there unless `dns_listen` is set. |
+| `resolvconf` | Registers with `openresolv` as the only server; the servers of the other interfaces become the stub's upstreams, and are read again every 10 s. Needs port 53. | Does not work: `/etc` is read-only and port 53 can't be bound. |
+| `resolv-conf` | Replaces `/etc/resolv.conf`, keeping `search` and `options`; its nameservers become the stub's upstreams. If another program writes the file, its new servers are adopted. Needs port 53. | Does not work, as above. |
+| `auto` | `systemd-resolved` if it is running, else `openresolv`, else nothing. Never replaces `/etc/resolv.conf`. | As for the backend. |
+
+The unit is not loosened for the last two: a daemon that may write all of `/etc` is a poor trade for hosts that don't need it. On a host without `systemd-resolved` or `openresolv`, run the stub alone and point your resolver at it for the mesh domain. Under the shipped unit that takes `dns=on` and `dns_listen=` with a port from 1024 up, such as `dns_listen=127.0.0.1:5354`, because port 53 can't be bound there either. The OpenRC and runit services run as root without a sandbox, and all modes work there. On OpenWrt `/etc/resolv.conf` is a symlink, which `resolv-conf` refuses; use `dns=on` and a `server=/<domain>/<address>` rule in dnsmasq.
+
+**What it refuses.** `yipd` leaves the host alone, and says why in its log, if `/etc/resolv.conf` is a symlink (another program writes the target), if there is no nameserver that the stub could forward to, if the stub isn't bound over UDP or, except for `systemd-resolved`, isn't on port 53, and if another `yipd` already manages this host's DNS. With `openresolv` also: if another entry is exclusive (`wg-quick` registers a VPN's that way), because only that VPN's servers are meant to be used, and if `resolvconf.conf` or an entry names a resolver on this host (`127.0.0.1` for a local dnsmasq), which could ask the stub in turn, or if `resolvconf.conf` sets `name_servers=`, which come before the stub (`name_servers_append=` is fine). A VPN that comes up later makes `yipd` withdraw within 10 s. What was refused is checked again every 30 s. An attempt that changed something and then failed is repeated after a minute, and then at growing intervals of up to 5 minutes. If `openresolv` did not put the stub first, that waits for an hour, or until `resolvconf.conf` changes. `yipctl reload` or a `SIGHUP` tries at once. The servers of private entries are not used as upstreams; name their domains in `split_dns`.
+
+**How it is undone.** Before the first change `yipd` stores the original and a record of the change in `/var/lib/yip/dns`. A normal stop (`SIGTERM` or `SIGINT`) puts everything back. After a crash or power loss the next start of `yipd` does, before it reads its configuration, so also with DNS turned off. If a restore fails, the record stays and the next start tries again. A `resolv.conf` that someone has repaired or edited since is left as it is. If an edited one still names the stub as its only server, the original goes back and the edited file is kept as `/etc/resolv.conf.yipd-edited` (with a number if there is one already); if it names the stub beside others, the log gives the command that puts the original back. On OpenWrt `/var` doesn't outlast a reboot, and neither does `resolv.conf`.
+
+If names don't resolve on a host where `yipd` crashed and won't start again:
+
+```sh
+head -n 1 /etc/resolv.conf                 # "# managed by yipd": still the stub's
+sudo cp /var/lib/yip/dns/resolv.conf.orig /etc/resolv.conf
+sudo resolvconf -f -d yip0.yip && sudo resolvconf -u    # openresolv; yip0: your device
+sudo resolvectl revert yip0                             # systemd-resolved
+```
+
+`yipctl dns status` shows the active backend and the upstreams, and `yipctl dns lookup <name>` what a mesh name resolves to.
 
 ## 4. Configuration Validation & Hot-Reloading
 
@@ -944,25 +1064,34 @@ flowchart TD
 
 ### Dynamic Reloading via SIGHUP
 
-`yipd` supports dynamic reconfiguration without terminating active sessions. Sending a `SIGHUP` signal instructs the daemon to reload `/etc/yip/yipd.conf`:
+`yipd` re-reads its config file without dropping sessions on `SIGHUP`, or on `yipctl reload` (which needs a control socket: the packaged service files open one, a yipd run by hand only with `control_socket=`, `--control` or `--control-default`):
 
 ```sh
-sudo kill -HUP $(pgrep yipd)
+sudo systemctl reload yipd      # systemd (ExecReload sends SIGHUP)
+sudo rc-service yipd reload     # OpenRC
+sudo sv hup yipd                # runit
+sudo kill -HUP "$(pidof yipd)"  # anything else
 ```
 
-**Hot-Reloadable Parameters:**
-- Dynamic additions, removals, and endpoint modifications in `[peer]` blocks.
-- DAITA parameters (`defense_buckets`, `defense_cover_interval_ms`, `defense_jitter_max_ms`).
+A `yipd` started from a terminal therefore keeps running when the terminal is closed; stop it with `SIGTERM` (`sudo pkill yipd`).
 
-**Immutable Parameters (Require Daemon Restart):**
-- Primary TUN device name (`device`) and encapsulation mode (`device_kind`).
-- Worker shard count (`shards`).
-- Local listening socket (`listen`).
-- The second relay (`rendezvous_secondary`): a SIGHUP that changes it logs `restart required` and keeps the running relays.
+The reload runs on the daemon's next tick (within about 10 ms), and several signals in a row are one reload. Its result goes to the log (stderr, so the journal under systemd): `yipd: SIGHUP: configuration reloaded from …`, or `configuration partly reloaded from …; NOT applied (restart required): …` naming each changed key it could not apply, or `yipd: SIGHUP: reload failed, the running configuration is kept: …` with the error. A file with an unknown or refused key fails the reload, and nothing in it is applied. Daemon flags given on the command line (`--mtu`, `--shards`, …) still override the file after a reload. With shards, shard 0 logs the report; each worker shard logs `yipd: shard N: followed the reload from …`.
+
+**Applied by a reload:**
+- `[peer]` blocks: added, removed, and a changed `endpoint`, `alias` or per-peer `kem`.
+- `allowed_ips` / `allowed_ips_v4` / `allowed_ips_v6`.
+- A set `fec_preset` / `fec_redundancy`, the default `kem`, and `learn_address`.
+- `device_name` (a changed name; a removed one keeps the running name until a restart), `network_name` and `dns_suffix`.
+- `dns_mode`, `split_dns`, `dns_allow_cidrs` and `control_accept_split_dns`, while the DNS stub is running. Starting or stopping the stub, and `dns_listen`, need a restart.
+- DAITA: `traffic_defense`, `daita_padding`, `defense_buckets`, `defense_cover_interval_ms`, `defense_cover_burst_max`, `defense_jitter_max_ms`, `cover_traffic_ms`.
+
+**Refused by a reload** (the reload fails; restart to change them): `local_private`, `local_public`, `device`, the `listen` port, `control_read` / `control_operate` / `control_admin`, and in a mesh the `cert=` path and `threshold_ca_server`.
+
+**Reported as `restart required`** (the reload applies the rest and keeps the running value): `control_allow_exit`, `control_accept_routes`, `allow_plaintext_gossip`, `ca_public`, `roots`, `network_id`, the certificate's contents (an inline `cert=` replaced, new contents in its file, or a `cert=` added to a node without membership; a renewal yipd saved is not a change), a peer's `pq_public_key` or a removed per-peer `kem`, `member_sign_private`, `control_public`, `control_require_signed_map`, `control_allow_unsigned_map`, `control_insecure`, `control_ca`, `obf_psk`, `transport`, `tls_sni`, `shards` and `crypto_workers` as set (auto is not reported when the peer count changes what it picks), `shard_cpu_offset`, `pipeline`, `pipeline_workers`, `driver`, `xdp`, `xdp_ifname`, `xdp_mode`, `metrics_listen`, `control_socket`, `mtu`, a removed `fec_preset`, `rendezvous` (with `reality_sni` / `reality_public_key`), `rendezvous_secondary`, `ipv4` / `overlay_ip`, the `listen` address, `advertise`, `advertise_routes`, `device_kind`, a removed `device_name`, `publish_hostname` switched on, `dns` (starting or stopping the DNS stub) and `dns_listen`, `threshold_ca_server`, `control_url`, `control_endpoint` and `control_state`.
 
 ### Runtime Socket Management (`yipctl`)
 
-For headless systems and orchestrators, `yipd` exposes an IPC server over its UNIX domain control socket (`control_socket=/run/yipd/yip.sock`). The companion CLI `yipctl` communicates with the running daemon:
+For headless systems and orchestrators, `yipd` can serve an IPC server over a UNIX domain control socket. It does so only when the config sets one (for example `control_socket=/run/yipd/yip.sock`) or yipd runs as `yipd <conf> --control <path>` or `--control-default <path>`. yipd itself has no default; the packaged systemd, OpenRC, runit and NixOS services pass `--control-default /run/yipd/yip.sock` (OpenWrt's does not). The companion CLI `yipctl` communicates with the running daemon:
 
 ```sh
 # Query daemon status and uptime
@@ -1034,7 +1163,7 @@ group the socket is owner-only (`0600`) whatever the mode. Giving the socket to 
 fails, yipd says so and the socket is for root and its own user only.
 
 The packages create both groups. Add a user with `usermod -aG yip <user>`
-(and `usermod -aG yip-operators <user>` to operate); they must log in again.
+(and also `usermod -aG yip-operators <user>` to operate: an operator needs both groups, because only `yip` may open the socket); they must log in again.
 On platforms other than Linux the credentials cannot be read and every
 connection is refused.
 
@@ -1127,6 +1256,7 @@ yip-ca sign-cert \
   (--days <N> | --secs <N>) \
   [--node-ipv4 <ip/cidr> | --ipv4-pool <net/cidr> [--pool-state <file>]] \
   [--leased-at <unix-secs>] \
+  [--device-name <label>] [--first-issued <unix-secs>] \
   [--ca-private <64-byte-hex>]
 
 # A cert with an IPv4 address records when the address was leased: the
@@ -1137,8 +1267,17 @@ yip-ca sign-cert \
 # cert's not_before: a renewed cert starts later than its lease, and passing
 # its start would make the re-issue outrank whoever holds the address now.
 
-# Print a certificate's fields, the lease time included (`v4_leased_at=`;
-# `none` for a cert from before lease times, which ranks below any lease)
+# Between members that want one device name, the cert first issued earliest
+# wins. A new cert counts as first issued at its start; when re-issuing one,
+# copy the old cert's first issue time into --first-issued, or the member can
+# lose its name to another. If show-cert says `first_issued=none`, use the old
+# cert's not_before instead. 0 and times after the new cert's start are
+# refused, and sign-cert prints the date it took on stderr, or without the
+# flag that the cert counts as newly issued.
+
+# Print a certificate's fields, the lease time (`v4_leased_at=`; `none` for a
+# cert from before lease times, which ranks below any lease) and the first
+# issue time (`first_issued=`; `none` ranks below any) included
 yip-ca show-cert --cert <path-to-cert>
 
 # Sign bootstrap network root set
@@ -1172,7 +1311,8 @@ yip-ca serve \
   --key <path-to-signer_N.json> \
   --pubkey <path-to-pubkey_package.json> \
   [--admin-pubkey <32-byte-hex>] \
-  [--max-ttl <secs>]
+  [--max-ttl <secs>] \
+  [--allow-unlocked-memory true]
 
 # Issue a bootstrap token for one node's first certificate (admin key from stdin
 # or --admin-private)
@@ -1202,6 +1342,21 @@ address and the node's own post-quantum key. A renewal presents a still-valid
 certificate from this CA and keeps its tags. `--max-ttl` (default 30 days)
 caps every certificate's lifetime. Advertised routes are only issued offline,
 with `yip-ca sign-cert`.
+
+A signer keeps its unspent FROST nonces in memory of their own, locked into
+RAM (`mlock`), left out of core dumps (`MADV_DONTDUMP` on Linux,
+`MADV_NOCORE` on FreeBSD and DragonFly, `MAP_CONCEAL` on OpenBSD) and zeroed
+as each nonce is spent and when the signer stops on SIGTERM, SIGINT or a
+closed coordinator connection. SIGKILL or a crash skips that last wipe; the
+pages were never swapped or dumped, and the kernel frees them. It needs about
+16 KiB of locked memory. If it cannot lock it, the signer refuses to start
+and names `RLIMIT_MEMLOCK`: raise it (`LimitMEMLOCK=` in a systemd unit,
+`ulimit -l` in a shell) or grant `CAP_IPC_LOCK`. `--allow-unlocked-memory
+true` starts it anyway, with a warning that names the call that failed and
+the OS error, and says its nonces may be swapped out or dumped. On a platform
+with no way to keep pages out of a core dump (macOS, NetBSD) the flag is
+required. This is not protection against a restored VM snapshot, which
+restores the nonces with it.
 
 ---
 

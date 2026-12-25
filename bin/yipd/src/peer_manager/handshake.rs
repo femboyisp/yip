@@ -1,6 +1,38 @@
 //! Cold-start Noise-IK handshake: initiator begin, responder Init/Resp handling, freshness gate, session drop.
 use super::*;
 
+/// The cookie an Init echoed (#566), and its issue time if it is valid for
+/// the Init's source address and ephemeral key.
+#[derive(Clone, Copy)]
+pub(super) struct EchoedCookie {
+    cookie: yip_crypto::cookie::Cookie,
+    issued_ms: Option<u64>,
+}
+
+/// What the timestamp gate made of a session-building Init (#34, #566).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum InitTs {
+    /// Its label is newer than any accepted before.
+    Fresh,
+    /// Its label is not, but it echoed a valid cookie issued at this time.
+    ByCookie(u64),
+    /// Refused.
+    Miss,
+}
+
+/// The ephemeral key of the Init in flight, plain or with a cookie.
+pub(super) fn in_flight_ephemeral(init_pkt: &[u8]) -> Option<[u8; 32]> {
+    match init_pkt.first() {
+        Some(&t) if t == PacketType::HandshakeInit as u8 => {
+            crate::handshake::init_ephemeral(init_pkt)
+        }
+        // Otherwise the cookie form, or nothing: the decoder checks the type.
+        _ => yip_wire::cookie::split_mac1(init_pkt)
+            .and_then(yip_wire::cookie::decode_init_with_cookie)
+            .and_then(|(_, msg1)| yip_wire::cookie::msg1_ephemeral(msg1)),
+    }
+}
+
 impl PeerManager {
     /// Start a fresh initiator handshake toward `target` for peer `idx`,
     /// returning the framed egress datagram(s) to send (relay-wrapped when
@@ -117,6 +149,7 @@ impl PeerManager {
             hs,
             started_ms: now_ms,
             last_sent_ms: now_ms,
+            sent_us: (self.ping_clock)(),
             retry_ms,
             retries: 0,
             init_pkt,
@@ -144,6 +177,14 @@ impl PeerManager {
             return Some(dgs);
         }
         Some(dgs_init)
+    }
+
+    /// Whether, with membership on, `payload` does not decode as a
+    /// certificate at all (#566). Such an Init is dropped rather than
+    /// ending a session: a cert that decodes and fails verification is
+    /// evidence of revocation, bytes that are not a cert are not.
+    pub(super) fn cert_undecodable(&self, payload: &[u8]) -> bool {
+        self.membership.is_some() && Cert::decode(payload).is_none()
     }
 
     /// Whether a handshake `payload` carries a cert that admits the peer whose
@@ -200,6 +241,304 @@ impl PeerManager {
         }
     }
 
+    /// Whether `ts` passes the #34 freshness gate for peer `idx`, without
+    /// logging (see [`Self::accept_fresh_init`]).
+    fn ts_is_fresh(&self, idx: usize, ts: &[u8; 12]) -> bool {
+        match self.peers[idx].last_accepted_init_ts {
+            None => *ts > self.boot_floor_ts,
+            Some(last) => *ts > last,
+        }
+    }
+
+    /// The timestamp gate for a session-building Init from peer `idx`
+    /// (#34, #566). `cookie` is the issue time of a cookie the Init echoed,
+    /// valid for its source and ephemeral key both outside and inside msg1:
+    /// it stands in for a fresh `ts` if it was issued after the last cookie
+    /// this peer was let in with. A miss is logged as before.
+    pub(super) fn init_ts_gate(&self, idx: usize, ts: &[u8; 12], cookie: Option<u64>) -> InitTs {
+        if self.ts_is_fresh(idx, ts) {
+            return InitTs::Fresh;
+        }
+        if let Some(issued) = cookie {
+            if self.peers[idx]
+                .last_cookie_issued_ms
+                .is_none_or(|last| issued > last)
+            {
+                eprintln!("peer_manager: Init outside the timestamp window admitted by cookie");
+                return InitTs::ByCookie(issued);
+            }
+        }
+        let _ = self.accept_fresh_init(idx, ts);
+        InitTs::Miss
+    }
+
+    /// Record an Init from peer `idx` that `verdict` let through at
+    /// `now_ms`. A cookie never lowers the freshness watermark: the label
+    /// kept is the greatest of the boot floor, the last one and `ts`, so
+    /// Inits captured before stay refused.
+    ///
+    /// Every accepted Init, fresh or not, also spends every cookie issued
+    /// up to now: `last_cookie_issued_ms` moves to at least `now_ms`. An
+    /// Init accepted as fresh may still have carried a valid cookie (one
+    /// asked for under load); left unspent, a replay of it from the same
+    /// address within the cookie's lifetime would pass as `ByCookie`.
+    pub(super) fn record_accepted_init(
+        &mut self,
+        idx: usize,
+        ts: [u8; 12],
+        verdict: InitTs,
+        now_ms: u64,
+    ) {
+        let issued = match verdict {
+            InitTs::Fresh => {
+                self.peers[idx].last_accepted_init_ts = Some(ts);
+                None
+            }
+            InitTs::ByCookie(issued) => {
+                let last = self.peers[idx]
+                    .last_accepted_init_ts
+                    .unwrap_or(self.boot_floor_ts);
+                let floor = last.max(self.boot_floor_ts).max(ts);
+                self.peers[idx].last_accepted_init_ts = Some(floor);
+                Some(issued)
+            }
+            InitTs::Miss => return,
+        };
+        let spent = self.peers[idx]
+            .last_cookie_issued_ms
+            .unwrap_or(0)
+            .max(now_ms)
+            .max(issued.unwrap_or(0));
+        self.peers[idx].last_cookie_issued_ms = Some(spent);
+    }
+
+    /// A repeated Init (one whose ephemeral was already answered) from peer
+    /// `idx`, answered again from the cache, also moves the freshness
+    /// limit: the watermark becomes the later of its current value and
+    /// `ts`. An Init rebuilt for a cookie keeps its ephemeral but carries a
+    /// newer `ts`, so this keeps that Init from being accepted later. When
+    /// it moves the watermark, or carried a valid cookie, every cookie
+    /// issued up to now (and the one it carried) is spent as well; an
+    /// unchanged repeat spends nothing.
+    pub(super) fn note_repeated_init(
+        &mut self,
+        idx: usize,
+        ts: [u8; 12],
+        cookie_issued: Option<u64>,
+        now_ms: u64,
+    ) {
+        let floor = self.boot_floor_ts;
+        let peer = &mut self.peers[idx];
+        let last = peer.last_accepted_init_ts.unwrap_or(floor);
+        let newer = ts > last;
+        peer.last_accepted_init_ts = Some(last.max(ts));
+        if newer || cookie_issued.is_some() {
+            peer.last_cookie_issued_ms = Some(
+                peer.last_cookie_issued_ms
+                    .unwrap_or(0)
+                    .max(now_ms)
+                    .max(cookie_issued.unwrap_or(0)),
+            );
+        }
+    }
+
+    /// An authenticated Init from `src` missed the timestamp window: a
+    /// cookie if [`Self::cookie_on_stale`], else nothing.
+    pub(super) fn answer_stale_init(
+        &mut self,
+        src: SocketAddr,
+        init_eph: &[u8; 32],
+        init_len: usize,
+        now_ms: u64,
+    ) -> DispatchOut<'_> {
+        if self.cookie_on_stale() {
+            self.send_cookie(src, init_eph, init_len, now_ms)
+        } else {
+            DispatchOut::None
+        }
+    }
+
+    /// #566: an Init with our `mac1` (so from someone who knows our key)
+    /// but too short to be a whole Flight 1 of our KEM: most likely a peer
+    /// configured with a smaller KEM. Dropped, but said so, at most once a
+    /// minute with a count, so a misconfiguration does not fail silently.
+    fn note_short_init(&mut self, len: usize, min_len: usize, now_ms: u64) {
+        self.metrics.record_handshake_failure();
+        self.short_inits.0 += 1;
+        if self
+            .short_inits
+            .1
+            .is_none_or(|last| now_ms.saturating_sub(last) >= 60_000)
+        {
+            eprintln!(
+                "peer_manager: dropped {} Init(s) shorter than a whole Flight 1 of this \
+                 node's KEM (last {len} bytes, need {min_len}); is a peer set to a \
+                 smaller `kem`?",
+                self.short_inits.0
+            );
+            self.short_inits = (0, Some(now_ms));
+        }
+    }
+
+    /// Count an Init dropped for a missing or wrong `mac1` (#566) in
+    /// `yip_handshake_init_bad_mac1_total`, and say so at most once a
+    /// minute with the count since the last line: an older peer, or one
+    /// with another public key for this node, looks like this from here.
+    pub(super) fn note_bad_mac1(&mut self, now_ms: u64) {
+        self.metrics.record_bad_mac1();
+        self.bad_mac1_inits.0 += 1;
+        if self
+            .bad_mac1_inits
+            .1
+            .is_none_or(|last| now_ms.saturating_sub(last) >= 60_000)
+        {
+            eprintln!(
+                "peer_manager: dropped {} Init(s) without this node's mac1; a peer \
+                 running an older version, or holding another public key for this \
+                 node, sends these",
+                self.bad_mac1_inits.0
+            );
+            self.bad_mac1_inits = (0, Some(now_ms));
+        }
+    }
+
+    /// Answer an Init of `init_len` bytes from `src` with ephemeral key
+    /// `init_eph` with a cookie (#566) and nothing else: no handshake, no
+    /// state. The reply is 41 bytes; obfuscated, its padding never takes it
+    /// past `init_len` (see `obf_egress`).
+    pub(super) fn send_cookie(
+        &mut self,
+        src: SocketAddr,
+        init_eph: &[u8; 32],
+        init_len: usize,
+        now_ms: u64,
+    ) -> DispatchOut<'_> {
+        self.cookie_reply_cap = init_len;
+        let cookie = self.cookie_jar.issue(now_ms, src, init_eph);
+        let tag = yip_crypto::cookie::reply_tag(&self.local_pub, init_eph, &cookie);
+        let reply = yip_wire::cookie::CookieReply { cookie, tag }.encode();
+        self.egress.clear();
+        self.egress.push(EgressDatagram {
+            fate: 0,
+            dst: src,
+            bytes: reply.to_vec(),
+            df_clear: true,
+        });
+        DispatchOut::Udp(&self.egress)
+    }
+
+    /// An Init that echoes a cookie (#566): `[HandshakeInitCookie] ‖ cookie
+    /// ‖ msg1`. The cookie is checked here, before any DH or KEM work, for
+    /// the source address and the ephemeral key at the head of msg1; then
+    /// msg1 is handled as an Init whose payload carries the cookie again.
+    /// A cookie that does not check out grants nothing: the Init is handled
+    /// as one without (and so may be answered with a fresh cookie).
+    pub(super) fn handle_handshake_init_cookie(
+        &mut self,
+        src: SocketAddr,
+        dg: &[u8],
+        now_ms: u64,
+    ) -> DispatchOut<'_> {
+        if !crate::handshake::init_mac1_ok(&self.mac1_key, dg) {
+            self.note_bad_mac1(now_ms);
+            return DispatchOut::None;
+        }
+        let Some((body, mac1)) = yip_wire::cookie::split_mac1(dg).map(|b| (b, &dg[b.len()..]))
+        else {
+            return DispatchOut::None;
+        };
+        let Some((cookie, msg1)) = yip_wire::cookie::decode_init_with_cookie(body) else {
+            return DispatchOut::None;
+        };
+        let Some(eph) = yip_wire::cookie::msg1_ephemeral(msg1) else {
+            return DispatchOut::None;
+        };
+        let issued_ms = self.cookie_jar.verify(now_ms, src, &eph, &cookie);
+        // A valid cookie buys a full handshake past the load gate, so each
+        // source address and port gets only a few of those at a time.
+        if issued_ms.is_some() && !self.cookie_sources.allow(src, now_ms) {
+            return DispatchOut::None;
+        }
+        // `[HandshakeInit] ‖ msg1 ‖ mac1`. The `mac1` (checked above, over
+        // the whole cookie-bearing Init) is only there to be taken off.
+        let mut plain = Vec::with_capacity(1 + msg1.len() + mac1.len());
+        plain.push(PacketType::HandshakeInit as u8);
+        plain.extend_from_slice(msg1);
+        plain.extend_from_slice(mac1);
+        self.handshake_init_core(
+            src,
+            &plain,
+            Some(EchoedCookie { cookie, issued_ms }),
+            now_ms,
+        )
+    }
+
+    /// The initiator side of #566: a cookie reply from `src`. It counts only
+    /// for a direct handshake attempt or rekey in flight toward `src`, and
+    /// only if its tag matches the Init in flight (so nobody who has not
+    /// seen that Init can make us rebuild). The Init is rebuilt with the
+    /// cookie, replaces the one retransmits resend, and goes out at once.
+    pub(super) fn handle_handshake_cookie(
+        &mut self,
+        src: SocketAddr,
+        dg: &[u8],
+        now_ms: u64,
+    ) -> DispatchOut<'_> {
+        let Some(reply) = yip_wire::cookie::CookieReply::decode(dg) else {
+            return DispatchOut::None;
+        };
+        let cert = self
+            .membership
+            .as_ref()
+            .map(Membership::own_cert_bytes)
+            .unwrap_or_default();
+        let target = self.peers.iter().position(|p| match &p.state {
+            PeerSessionState::Handshaking(h) => !h.via_relay && h.target == src,
+            PeerSessionState::Established(e) => {
+                !p.relay && e.rekey.as_ref().is_some_and(|rk| rk.target == src)
+            }
+            PeerSessionState::Idle => false,
+        });
+        let Some(idx) = target else {
+            return DispatchOut::None;
+        };
+        let pubkey = self.peers[idx].pubkey;
+        let (hs, init_pkt, last_sent_ms) = match &mut self.peers[idx].state {
+            PeerSessionState::Handshaking(h) => (&mut h.hs, &mut h.init_pkt, &mut h.last_sent_ms),
+            PeerSessionState::Established(e) => {
+                let rk = e.rekey.as_mut().expect("matched a rekey in flight above");
+                (&mut rk.hs, &mut rk.init_pkt, &mut rk.last_sent_ms)
+            }
+            PeerSessionState::Idle => unreachable!("matched a handshake in flight above"),
+        };
+        let Some(eph) = in_flight_ephemeral(init_pkt) else {
+            return DispatchOut::None;
+        };
+        if !yip_crypto::cookie::reply_tag_ok(&pubkey, &eph, &reply.cookie, &reply.tag) {
+            return DispatchOut::None;
+        }
+        let pkt = match hs.rebuild_with_cookie(&reply.cookie, &cert) {
+            Ok(pkt) => pkt,
+            Err(e) => {
+                eprintln!("peer_manager: not answering a handshake cookie: {e}");
+                return DispatchOut::None;
+            }
+        };
+        init_pkt.clone_from(&pkt);
+        *last_sent_ms = now_ms;
+        let frag_len = handshake_frag_len_for(self.max_egress_len);
+        self.egress.clear();
+        for p in handshake_packets(&pkt, frag_len, &mut self.junk_rng) {
+            self.egress.push(EgressDatagram {
+                fate: 0,
+                dst: src,
+                bytes: p,
+                df_clear: true,
+            });
+        }
+        DispatchOut::Udp(&self.egress)
+    }
+
     /// Tear down a peer's live session: remove every `conn_tag` it holds
     /// (current + any in-flight `next` + grace `previous`) from `by_tag`, and
     /// revert the peer to `Idle`. Idempotent for a non-Established peer.
@@ -233,6 +572,8 @@ impl PeerManager {
         }
         self.peers[idx].state = PeerSessionState::Idle;
         self.peers[idx].path.reset(now_ms);
+        // The RTT was the dropped session's (#558).
+        self.peers[idx].rtt_us = None;
         // Its report of our address stops counting a grace period later
         // (#527), unless the session comes back first.
         let pubkey = self.peers[idx].pubkey;
@@ -276,6 +617,87 @@ impl PeerManager {
         dg: &[u8],
         now_ms: u64,
     ) -> DispatchOut<'_> {
+        // #566: nothing is answered, not even with a cookie, unless the Init
+        // ends in our `mac1`, which takes knowing our public key.
+        if !crate::handshake::init_mac1_ok(&self.mac1_key, dg) {
+            self.note_bad_mac1(now_ms);
+            return DispatchOut::None;
+        }
+        self.handshake_init_core(src, dg, None, now_ms)
+    }
+
+    /// A direct `[HandshakeInit] ‖ msg1 ‖ mac1` from `src`, its `mac1`
+    /// already checked, with the cookie it echoed if it came as a
+    /// `HandshakeInitCookie` (#566).
+    fn handshake_init_core(
+        &mut self,
+        src: SocketAddr,
+        dg: &[u8],
+        echoed: Option<EchoedCookie>,
+        now_ms: u64,
+    ) -> DispatchOut<'_> {
+        // #566: nothing shorter than a whole Flight 1 with its timestamp is
+        // answered, so no reply is ever larger than what asked for it.
+        let echoed_len = if echoed.is_some() {
+            yip_crypto::cookie::COOKIE_LEN
+        } else {
+            0
+        };
+        let min_len = 1
+            + self.default_kem.flight_1_base_len()
+            + crate::handshake::INIT_FORM_LEN
+            + crate::handshake::TAI64N_LEN
+            + echoed_len
+            + yip_wire::cookie::MAC1_LEN;
+        let Some(init_eph) = crate::handshake::init_ephemeral(dg) else {
+            return DispatchOut::None;
+        };
+        if dg.len() < min_len {
+            self.note_short_init(dg.len(), min_len, now_ms);
+            return DispatchOut::None;
+        }
+        // #566: an Init echoing a cookie valid for its source is judged by
+        // that cookie: past the load gate, limited per source by
+        // `cookie_sources` (already spent above), and never by the
+        // ephemeral table below, which anyone who saw the Init can fill.
+        let cookie_ok = echoed.is_some_and(|c| c.issued_ms.is_some());
+        // #566: without one, an ephemeral seen more often than a real
+        // initiator sends it is over budget, and is not counted toward the
+        // load threshold, so replaying one capture cannot push the node
+        // over it. The ephemeral is not authenticated, though: a replayer
+        // can spend the budget of the real initiator, whose retransmits
+        // must still get through. So an over-budget Init is
+        // - dropped once its source address and port has sent a few (a
+        //   replayer on another address leaves the initiator's alone);
+        // - under load, answered with a cookie (stateless, no larger than
+        //   the Init), which the initiator echoes from its own address and
+        //   which then gets it past this table and the load gate;
+        // - not under load, handled like any Init within a small global
+        //   allowance: no reply is new here, as a stale replay still meets
+        //   the timestamp gate and a real retransmit gets its handshake;
+        // - past that allowance, answered as a stale Init would be (a
+        //   cookie without `obf_psk`, nothing with it, so a replayed
+        //   capture under `obf_psk` still draws nothing while the node is
+        //   not under load).
+        if !cookie_ok && !self.init_repeats.allow(&init_eph, now_ms) {
+            if !self.over_budget.source(src, now_ms) {
+                return DispatchOut::None;
+            }
+            if self.handshake_load.loaded(now_ms, self.cookie_threshold) {
+                return self.send_cookie(src, &init_eph, dg.len(), now_ms);
+            }
+            if !self.over_budget.handle(now_ms) {
+                return self.answer_stale_init(src, &init_eph, dg.len(), now_ms);
+            }
+        } else {
+            // #566 load gate, before any DH or KEM work: past the
+            // threshold, an Init without a valid cookie gets one and
+            // nothing else. Counting it is the only state it touches.
+            let loaded = self.handshake_load.note(now_ms, self.cookie_threshold);
+            if loaded && !cookie_ok {
+                return self.send_cookie(src, &init_eph, dg.len(), now_ms);
+            }
+        }
         // Present our cert in msg2 (2c); empty when membership is None. With
         // it, tell the initiator the address its Init came from (#527): this
         // Init arrived directly, so `src` is its public (NAT) address.
@@ -325,13 +747,34 @@ impl PeerManager {
             }
         };
 
-        // #34: the msg1 payload is [ts || cert]. Split the anti-replay label
-        // off; the cert remainder is what admission checks. Too short to hold
-        // the label ⇒ malformed ⇒ fail closed.
-        let Some((init_ts, initiator_cert)) =
-            crate::handshake::parse_init_payload(&initiator_payload)
-        else {
-            return DispatchOut::None;
+        // #34: the msg1 payload is [form || ts || cert]. Split the
+        // anti-replay label off; the cert remainder is what admission checks.
+        // Too short to hold the label ⇒ malformed ⇒ fail closed. #566: the
+        // form byte must match the outer type, which is not authenticated
+        // (a mismatch is dropped here, before anything reads the cert). An
+        // Init that echoed a cookie carries [form || ts || cookie || cert],
+        // and the cookie inside must be the one outside. Only then may a valid cookie stand in for a
+        // stale ts: a replayer cannot seal it into msg1 without the
+        // initiator's static key.
+        let (init_ts, initiator_cert, cookie_issued) = match echoed {
+            None => {
+                let Some((ts, cert)) = crate::handshake::parse_init_payload(&initiator_payload)
+                else {
+                    return DispatchOut::None;
+                };
+                (ts, cert, None)
+            }
+            Some(outer) => {
+                let Some((ts, inner, cert)) =
+                    crate::handshake::parse_init_payload_with_cookie(&initiator_payload)
+                else {
+                    return DispatchOut::None;
+                };
+                if !yip_crypto::cookie::cookies_equal(&inner, &outer.cookie) {
+                    return DispatchOut::None;
+                }
+                (ts, cert, outer.issued_ms)
+            }
         };
 
         // Admission: a configured/root/already-admitted peer (static-key match)
@@ -351,6 +794,13 @@ impl PeerManager {
                 if !cert_admits {
                     // Not a configured peer and no valid cert: drop, no peer.
                     return DispatchOut::None;
+                }
+                // #566: the timestamp gate before the member gets an entry,
+                // so a miss creates none. Its first Init is judged against
+                // the boot floor, as `accept_fresh_init` would.
+                if init_ts <= self.boot_floor_ts && cookie_issued.is_none() {
+                    eprintln!("peer_manager: stale/replayed Init refused (boot floor gate)");
+                    return self.answer_stale_init(src, &init_eph, dg.len(), now_ms);
                 }
                 // Admit the cert-verified member (endpoint learned from `src`
                 // in the establish arm below). Cert carries no endpoints.
@@ -396,7 +846,11 @@ impl PeerManager {
                 // #41: a mid-session rekey Init must carry a currently-valid cert
                 // (mesh mode). A revoked/expired member presenting a stale cert
                 // loses its session within a rekey interval instead of at process
-                // restart.
+                // restart. A payload that holds no certificate at all proves
+                // nothing about revocation: drop it.
+                if !self.is_root(remote_static) && self.cert_undecodable(initiator_cert) {
+                    return DispatchOut::None;
+                }
                 if !self.is_root(remote_static)
                     && !self.responder_cert_ok(initiator_cert, remote_static)
                 {
@@ -407,10 +861,17 @@ impl PeerManager {
                     self.peers[idx].admitted_cert_not_after = Some(cert.not_after);
                     self.install_cert_routes(remote_static, &cert);
                 }
-                let init_eph = crate::handshake::init_ephemeral(dg).expect(
-                    "start_responder already parsed dg's msg1; its leading 32 bytes are `e`",
-                );
-                self.handle_rekey_init(idx, src, established, resp_pkt, init_ts, init_eph, now_ms)
+                self.handle_rekey_init(
+                    idx,
+                    src,
+                    established,
+                    resp_pkt,
+                    init_ts,
+                    init_eph,
+                    cookie_issued,
+                    dg.len(),
+                    now_ms,
+                )
             }
             PeerSessionState::Established(_) => DispatchOut::None,
             // Glare: both sides initiated simultaneously (e.g. the TUN's IPv6
@@ -446,8 +907,13 @@ impl PeerManager {
                 // give-up) still remembers the greatest label it ever
                 // accepted, so a replayed OLD Init cannot resurrect it and
                 // hijack `endpoint` toward a spoofed source.
-                if !self.accept_fresh_init(idx, &init_ts) {
-                    return DispatchOut::None;
+                // #566: a miss may be answered with a cookie
+                // (`cookie_on_stale`): the initiator is authenticated, and
+                // only its clock is off (or this is a replay, whose sender
+                // cannot use the cookie).
+                let verdict = self.init_ts_gate(idx, &init_ts, cookie_issued);
+                if verdict == InitTs::Miss {
+                    return self.answer_stale_init(src, &init_eph, dg.len(), now_ms);
                 }
                 let conn_tag = conn_tag_from_keys(&established.auth_key, &established.hp_key);
                 let sess_obf = self.session_obf_key_for(&established.hp_key);
@@ -472,7 +938,7 @@ impl PeerManager {
 
                 self.peers[idx].session_obf_key = sess_obf;
                 self.set_endpoint(idx, Some(src)); // learn the observed endpoint
-                self.peers[idx].last_accepted_init_ts = Some(init_ts);
+                self.record_accepted_init(idx, init_ts, verdict, now_ms);
                 let decoded_init_cert = Cert::decode(initiator_cert);
                 self.peers[idx].admitted_cert_not_after =
                     decoded_init_cert.as_ref().map(|c| c.not_after);
@@ -553,6 +1019,8 @@ impl PeerManager {
             unreachable!("index was matched against PeerSessionState::Handshaking above");
         };
 
+        // Read before `read_response` consumes the handshake.
+        let first_init = handshaking.hs.cookie_rebuilds() == 0;
         match handshaking.hs.read_response(dg) {
             Ok((established, responder_payload)) => {
                 let (responder_payload, observed) =
@@ -611,8 +1079,12 @@ impl PeerManager {
                 // stale `relay` flag from a raced escalation (see the mirror in
                 // `handle_handshake_init`).
                 self.peers[idx].relay = false;
-                self.peers[idx].rtt_ms =
-                    Some(now_ms.saturating_sub(handshaking.last_sent_ms) as u32);
+                // A resent Init's reply may answer an earlier copy: the
+                // round trip is known only if the Init went out once (#558),
+                // and was not rebuilt for a cookie, however fast that came.
+                let rtt = (first_init && handshaking.last_sent_ms == handshaking.started_ms)
+                    .then(|| (self.ping_clock)().saturating_sub(handshaking.sent_us));
+                self.record_rtt(idx, rtt);
 
                 self.egress.clear();
                 let pending = std::mem::take(&mut self.peers[idx].pending_tun);
@@ -839,10 +1311,12 @@ mod tests {
         )
         .unwrap();
         let spoofed: SocketAddr = "203.0.113.77:7".parse().unwrap();
-        match pm_r.on_udp(spoofed, &init_pkt_2, 200) {
-            DispatchOut::None => {}
-            _ => panic!("a stale-ts cold-start Init must be silently dropped"),
-        }
+        let out = pm_r.on_udp(spoofed, &init_pkt_2, 200);
+        assert_cookie_reply_only(
+            &out,
+            spoofed,
+            "a stale-ts cold-start Init gets at most a cookie (#566)",
+        );
         assert!(
             matches!(pm_r.peers[0].state, PeerSessionState::Idle),
             "a rejected cold-start Init must not admit a session"
@@ -1237,12 +1711,13 @@ mod tests {
         }
     }
 
-    /// A rekey Init whose payload is NOT a currently-valid cert (mesh mode)
-    /// must drop the session (revert to `Idle`, purge `by_tag`, no reply)
-    /// instead of completing the rekey — else a revoked/expired member keeps
-    /// its live session until process restart (#41).
+    /// A rekey Init whose payload does not decode as a certificate at all
+    /// (mesh mode) is dropped, and the live session stays: bytes that are
+    /// not a cert say nothing about revocation (#566).
+    /// A cert that decodes and fails verification still drops the session
+    /// (`rekey_init_with_expired_cert_drops_session` below, #41).
     #[test]
-    fn rekey_init_with_invalid_cert_drops_session() {
+    fn rekey_init_whose_payload_is_not_a_cert_is_dropped_and_the_session_stays() {
         // Mesh Established peer; `rekey_init_with_payload` crafts each rekey
         // Init with a real, later `now_tai64n()` ts, so #34's freshness gate
         // admits it regardless of `interval_ms`.
@@ -1250,7 +1725,6 @@ mod tests {
             pm_mesh_established_peer([5u8; 32], [6u8; 32], /*age past interval/2*/ 100_000);
         assert_eq!(established_tag(&pm, 0), Some(tag));
 
-        // A rekey Init from that peer carrying an INVALID cert payload (membership on).
         let init = rekey_init_with_payload(&pm, 0, /*payload=*/ b"not-a-valid-cert");
         let out = match pm.on_udp(peer_src(&pm, 0), &init, 200_000) {
             DispatchOut::Udp(e) | DispatchOut::Both(_, e) => Some(e),
@@ -1258,10 +1732,30 @@ mod tests {
         }
         .map(<[EgressDatagram]>::to_vec);
 
-        // Session dropped: Idle, by_tag entry gone, no resp emitted.
+        assert_eq!(established_tag(&pm, 0), Some(tag), "the session stays");
+        assert!(out.is_none_or(|o| o.is_empty()), "no resp");
+    }
+
+    /// A rekey Init whose cert decodes but no longer verifies (expired, mesh
+    /// mode) drops the session (revert to `Idle`, purge `by_tag`, no reply)
+    /// instead of completing the rekey — else a revoked/expired member keeps
+    /// its live session until process restart (#41).
+    #[test]
+    fn rekey_init_with_expired_cert_drops_session() {
+        let (mut pm, tag) =
+            pm_mesh_established_peer([5u8; 32], [6u8; 32], /*age past interval/2*/ 100_000);
+        assert_eq!(established_tag(&pm, 0), Some(tag));
+
+        let init = rekey_init_with_payload(&pm, 0, &expired_cert_bytes(&pm, 0));
+        let out = match pm.on_udp(peer_src(&pm, 0), &init, 200_000) {
+            DispatchOut::Udp(e) | DispatchOut::Both(_, e) => Some(e),
+            _ => None,
+        }
+        .map(<[EgressDatagram]>::to_vec);
+
         assert!(
             matches!(pm.peers[0].state, PeerSessionState::Idle),
-            "invalid-cert rekey drops the session"
+            "expired-cert rekey drops the session"
         );
         assert!(
             !pm.by_tag.values().any(|&i| i == 0),
@@ -1273,7 +1767,7 @@ mod tests {
         );
     }
 
-    /// Control for the test above: a VALID cert on the rekey Init still
+    /// Control for `rekey_init_with_expired_cert_drops_session`: a VALID cert on the rekey Init still
     /// rekeys normally — the #41a guard must be a no-op on the legitimate
     /// path.
     #[test]

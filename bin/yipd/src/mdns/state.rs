@@ -10,8 +10,8 @@ use yip_rendezvous::NodeId;
 
 /// `EncryptedControl` inner sub-tag for opt-in mDNS / DNS-SD reflection frames (#383).
 ///
-/// Verified against all existing `control_codec::INNER_TYPE_*` constants
-/// (`INNER_TYPE_GOSSIP = 0x01`); `0x02` is the next unused sub-tag.
+/// `0x04`: gossip is `0x01` and the echo probe `0x02`/`0x03` (#558); see
+/// `control_codec::tests::inner_types_are_distinct`.
 pub const CTRL_SUBTAG_MDNS: u8 = crate::control_codec::INNER_TYPE_MDNS;
 
 /// Interest Table TTL for a remote peer's service query (10 seconds).
@@ -382,7 +382,7 @@ mod tests {
 
     #[test]
     fn mdns_ctrl_encode_decode_roundtrip_and_rejections() {
-        assert_eq!(CTRL_SUBTAG_MDNS, 0x02);
+        assert_eq!(CTRL_SUBTAG_MDNS, 0x04);
         assert_ne!(CTRL_SUBTAG_MDNS, crate::control_codec::INNER_TYPE_GOSSIP);
 
         let dns_wire = vec![0xAB; 64];
