@@ -50,13 +50,6 @@
 #    either way. Whether the call happens (mutant) or is skipped (original),
 #    the appended repair-symbol count is 0 in both cases: identical output.
 #
-# 6. `replace < with <= in split_source` (yip-transport/src/fec.rs ~line 59)
-#    `if start < ciphertext.len() { shard[..end-start].copy_from_slice(...) }`.
-#    The one extra case let through by `<=` is `start == ciphertext.len()`
-#    exactly, where `end = (start + sym).min(len) = len = start`, so
-#    `end - start == 0` and the copy is `shard[..0].copy_from_slice(&[])` --
-#    a zero-length copy, a documented no-op. Identical output either way.
-#
 # 7. `replace < with > in FecReassembler::push` (yip-transport/src/fec.rs
 #    ~line 249) -- `if state.shards.len() < state.k { return None; }`. This
 #    branch (len > k) is unreachable in every reachable execution: `push`
@@ -212,15 +205,6 @@
 #     Both result in `slot` holding the identical `Some(curr)` value, producing zero observable
 #     change under all executions.
 #
-# 31. `replace (&& with || | == with !=) in PeerManager::deobf_ingress` (bin/yipd/src/peer_manager/obf.rs ~line 48)
-#     `let peer_idx = self.peers.iter().position(|p| p.endpoint == Some(src) && matches!(p.state, PeerState::Established(_)));`
-#     Step (a) is an O(1) single-peer trial matching `src` to `endpoint`. If step (a) yields None or fails
-#     deobfuscation, execution immediately falls through to step (a') roaming fallback: `for idx in 0..self.peers.len()`,
-#     which executes the byte-for-byte identical deobfuscation and candidate-key trial logic on all established peers.
-#     Any mutation to step (a)'s predicate (mutating `&&` to `||` or `==` to `!=`) causes step (a) to either select a
-#     non-matching peer (which fails deobfuscation and falls through to step (a')) or yield None (which immediately
-#     falls through to step (a')). In both cases, step (a') iterates through all peers and produces identical return
-#     values, packet deliveries, and DAITA state transitions. Step (a) is purely a performance fast-path.
 # 32. Vectorized I/O header heap allocator optimization:
 #     `MmsgBatchArena::new_boxed()` allocates on the heap via `alloc_zeroed` to prevent placing 13.5 KB on the stack.
 #     Replacing with `Box::new(Default::default())` creates the struct on stack before boxing, producing an identical
@@ -236,10 +220,10 @@
 #     In `ipv6_tcp_checksum`, `sum += tcp_len_u32 >> 16`. For all standard IPv6 packets, `tcp_len <= 65535`,
 #     so `tcp_len_u32 >> 16 == 0`. `sum + 0 == sum - 0`.
 # 36. parse_ipv6_tcp length boundary fast-fail equivalence:
-#     In `if pkt.len() < 40 || (pkt[0] >> 4) != 6`, mutating `<` to `<=` or `==` rejects a 40-byte packet at line 193.
-#     In the unmutated code, a 40-byte packet passes line 193 but line 201 (`total_len < 60 || pkt.len() < total_len`)
+#     In `if pkt.len() < 40 || (pkt[0] >> 4) != 6`, mutating `<` to `<=` or `==` rejects a 40-byte packet at line 197.
+#     In the unmutated code, a 40-byte packet passes line 197 but line 205 (`total_len < 60 || pkt.len() < total_len`)
 #     unconditionally rejects it because any IPv6 TCP packet requires 40 bytes IPv6 header + at least 20 bytes TCP header
-#     = 60 bytes minimum. For all packet lengths != 40, `len == 40` evaluates false and line 201 evaluates identically.
+#     = 60 bytes minimum. For all packet lengths != 40, `len == 40` evaluates false and line 205 evaluates identically.
 # 37. Coalescer::start_singleton explicit default field assignment:
 #     In `start_singleton`, `VnetHdr { gso_type: GSO_NONE, ..VnetHdr::default() }` explicitly specifies `GSO_NONE`
 #     for documentation and readability. Since `GSO_NONE == 0` and `VirtioNetHdr::default().gso_type == 0`,
@@ -282,7 +266,7 @@ exclude_re = [
     "crates/yip-transport/src/pmtu\\.rs:.*replace < with (<=|==) in clamp_tcp_mss",
     "crates/yip-transport/src/pmtu\\.rs:.*replace >= with == in clamp_tcp_mss",
     "replace \\| with \\^ in Coalescer::push",
-    "crates/yip-io/src/tun_offload\\.rs:193:.*in parse_ipv6_tcp",
+    "crates/yip-io/src/tun_offload\\.rs:197:.*in parse_ipv6_tcp",
     "crates/yip-io/src/tun_offload\\.rs:.*delete field gso_type from struct VnetHdr expression in Coalescer::start_singleton",
     "replace MmsgBatchArena::new_boxed -> Box<Self> with Box::new\\(Default::default\\(\\)\\)",
     "replace < with <= in send_run_plain",
@@ -294,7 +278,6 @@ exclude_re = [
     "replace < with <= in keystream",
     "replace \\| with \\^ in parse_ip",
     "replace > with >= in FecEncoder::build",
-    "replace < with <= in split_source",
     "replace < with > in FecReassembler::push",
     "replace < with <= in FecReassembler::push",
     "replace < with == in FecReassembler::push",
@@ -327,7 +310,6 @@ exclude_re = [
     "replace < with <= in DaitaEngine::dispatch_events",
     "replace \\|\\| with && in DaitaEngine::with_limits",
     "replace > with >= in DaitaEngine::dispatch_events",
-    "bin/yipd/src/peer_manager/obf\\.rs:48:.*in PeerManager::deobf_ingress",
     "crates/yip-wire/src/fragment\\.rs:.*replace < with <= in HandshakeReassembler::add_fragment",
     # A plain counter never has bit 63 set, so `| PHASE_BIT` and `^ PHASE_BIT`
     # give the same wire counter.
@@ -370,9 +352,6 @@ exclude_re = [
     "bin/yipd/src/peer_manager/mod\\.rs:.*replace (== with !=|\\|\\| with &&) in PeerManager::is_shard0_control_datagram",
     "bin/yipd/src/peer_manager/mod\\.rs:.*replace match guard p\\.pubkey == peer_pk with false in <impl Dispatch for PeerManager>::on_udp_batch_item",
     "crates/yip-io/src/pipeline/run\\.rs:.*replace == with != in TunOut::try_put",
-    # 51. Best-effort `Command::new("ip")` kernel address/route helpers in tunnel.rs:
-    #     unobservable in unprivileged unit tests (covered by privileged netns tests).
-    "bin/yipd/src/tunnel\\.rs:.*(in |replace )(assign_mesh_address_from_config|assign_mesh_address|assign_mesh_ipv4|install_peer_routes|install_peer_routes_if_shard0)",
     # 52. yip-ctrl client (#370):
     #     - `<impl Write for CtrlConn>::flush -> Ok(())`: equivalent. A plain
     #       TcpStream's flush is a no-op, and rustls' StreamOwned::write already

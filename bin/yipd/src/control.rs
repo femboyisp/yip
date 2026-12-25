@@ -4877,6 +4877,69 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// A user named in one list and given by uid in the other is the same
+    /// entry, whichever of the two the socket was bound with.
+    #[test]
+    fn a_reload_matches_a_user_name_to_its_uid() {
+        use super::{ControlHandle, SocketAccess};
+        use crate::config::{ControlPrincipal as P, ControlRolesSpec};
+        let dir = scratch("roles-user-uid");
+        let access = SocketAccess {
+            group: Some("no such group yip".into()),
+            mode: None,
+        };
+        let by_name = ControlRolesSpec {
+            admin: Some(vec![P::User("root".into())]),
+            ..ControlRolesSpec::default()
+        };
+        let by_uid = ControlRolesSpec {
+            admin: Some(vec![P::Uid(0)]),
+            ..ControlRolesSpec::default()
+        };
+        let h = ControlHandle::bind_with_roles(dir.join("ctl"), &access, &by_name).unwrap();
+        assert!(!h.changes_roles(&by_uid), "running by name, new by uid");
+        drop(h);
+        let h = ControlHandle::bind_with_roles(dir.join("ctl2"), &access, &by_uid).unwrap();
+        assert!(!h.changes_roles(&by_name), "running by uid, new by name");
+        drop(h);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Fewer entries or more entries in a role is a change, in each of the
+    /// three roles.
+    #[test]
+    fn a_reload_with_a_subset_or_a_superset_of_a_role_is_a_change() {
+        use super::{ControlHandle, SocketAccess};
+        use crate::config::{ControlPrincipal as P, ControlRolesSpec};
+        let dir = scratch("roles-subset");
+        let access = SocketAccess {
+            group: Some("no such group yip".into()),
+            mode: None,
+        };
+        let with = |role: usize, list: &[u32]| {
+            let list = Some(list.iter().map(|&u| P::Uid(u)).collect());
+            let mut spec = ControlRolesSpec::default();
+            match role {
+                0 => spec.read = list,
+                1 => spec.operate = list,
+                _ => spec.admin = list,
+            }
+            spec
+        };
+        for (role, name) in ["read", "operate", "admin"].into_iter().enumerate() {
+            let running = with(role, &[4242, 4244]);
+            let h = ControlHandle::bind_with_roles(dir.join(name), &access, &running).unwrap();
+            assert!(!h.changes_roles(&running), "{name}: the same list");
+            assert!(h.changes_roles(&with(role, &[4242])), "{name}: a subset");
+            assert!(
+                h.changes_roles(&with(role, &[4242, 4244, 4245])),
+                "{name}: a superset"
+            );
+            drop(h);
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// A configured name that does not exist is reported; a missing default
     /// group is not.
     #[test]

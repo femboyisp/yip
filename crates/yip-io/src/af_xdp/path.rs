@@ -321,7 +321,7 @@ impl TxAge {
 pub enum TxStallCause {
     /// A hard error from the TX kick (the link down, the device gone).
     KickError(String),
-    /// The kernel held a chunk past [`TX_NO_PROGRESS`] and a nudge.
+    /// The kernel held a chunk past `TX_NO_PROGRESS` and a nudge.
     NoProgress,
 }
 
@@ -1592,7 +1592,7 @@ impl XdpPath {
 
     /// This shard's TX rings that stalled (new datagrams go on the kernel
     /// socket) or completed frames again since the last call, at most one
-    /// stall note per queue a minute ([`TX_NOTE_EVERY`]).
+    /// stall note per queue a minute (`TX_NOTE_EVERY`).
     pub fn drain_tx_notes(&mut self) -> Vec<TxRingNote> {
         self.queues
             .iter_mut()
@@ -1607,7 +1607,7 @@ impl XdpPath {
 
     /// Whether frames sit on a TX ring the kernel is taking: the shard loop
     /// should not sleep, and should call [`Self::service`]. A ring that has
-    /// made no progress for [`TX_SPIN`] (the link went down, the driver
+    /// made no progress for `TX_SPIN` (the link went down, the driver
     /// stopped) does not count: the loop sleeps between kicks instead of
     /// using a whole core, and [`Self::service`] still kicks it on wakeup.
     pub fn tx_pending(&mut self) -> bool {
@@ -3365,10 +3365,6 @@ mod tests {
         assert_eq!(ld(&r.c().tx_bytes), 30);
     }
 
-    /// No completion to tell the refused frame by (none published yet, or
-    /// a written-off chunk): the drop is counted all the same, and the next
-    /// completion stands in for it. Zero copy: `EBUSY` only wakes the
-    /// driver and drops nothing.
     /// The list of dropped frames holds at most `tx_pool` (the most chunks
     /// that can be in flight): a drop past that is counted unmatched, and
     /// the next completion stands in for it.
@@ -3396,6 +3392,10 @@ mod tests {
         assert_eq!(q.tx_drop_unmatched, 0);
     }
 
+    /// No completion to tell the refused frame by (none published yet, or
+    /// a written-off chunk): the drop is counted all the same, and the next
+    /// completion stands in for it. Zero copy: `EBUSY` only wakes the
+    /// driver and drops nothing.
     #[test]
     #[cfg_attr(miri, ignore = "sockets, memfd and mmap of an fd")]
     fn a_drop_without_its_completion_leaves_out_the_next_one() {

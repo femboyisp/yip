@@ -93,8 +93,8 @@ fn only_the_crates_contributing_names_lack_forbid_unsafe_code() {
     let exempt = contributing_exemptions(&root);
     assert_eq!(
         exempt.len(),
-        4,
-        "expected four exempt crates in CONTRIBUTING.md, found {exempt:?}"
+        5,
+        "expected five exempt crates in CONTRIBUTING.md, found {exempt:?}"
     );
     assert_eq!(
         missing, exempt,
