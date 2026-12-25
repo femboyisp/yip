@@ -9,6 +9,8 @@ Generates 1280x640 social preview card for yip:
 Zero external pip dependencies for SVG; rasterizes via ImageMagick or PIL.
 """
 
+import csv
+import math
 from pathlib import Path
 import subprocess
 import sys
@@ -16,6 +18,27 @@ import xml.etree.ElementTree as ET
 
 FONT_SANS = "ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif"
 FONT_MONO = "ui-monospace, SFMono-Regular, Menlo, monospace"
+
+
+SUMMARY = Path(__file__).resolve().parent / "wan" / "results" / "summary.csv"
+LOSS_STEPS = [0, 1, 3, 5, 10]
+
+
+def wan_medians():
+    """Median TCP goodput per loss step for yip and WireGuard, and the run
+    count, from wan/results/summary.csv (the host pair with the latest run)."""
+    with SUMMARY.open(encoding="utf-8") as f:
+        rows = list(csv.DictReader(f))
+    pair = max(rows, key=lambda r: (r["last_ts"], r["host_pair"]))["host_pair"]
+    med = {}
+    n = 0
+    for r in rows:
+        if r["host_pair"] != pair or r["profile"] != "loss_goodput":
+            continue
+        pct = int(r["param"][len("injected="):-len("pct")])
+        med.setdefault(r["tunnel"], {})[pct] = float(r["median"])
+        n = max(n, int(r["n"]))
+    return med, n
 
 
 def build_social_card_svg() -> str:
@@ -61,13 +84,13 @@ def build_social_card_svg() -> str:
     lines.append(f'    <text x="136" y="32" font-family="{FONT_SANS}" font-size="38" font-weight="800" fill="#f0f6fc">yip mesh vpn</text>')
 
     # Tagline
-    lines.append(f'    <text x="0" y="85" font-family="{FONT_SANS}" font-size="21" font-weight="500" fill="#c9d1d9">Loss-Immune Peer-to-Peer Mesh VPN in Rust</text>')
+    lines.append(f'    <text x="0" y="85" font-family="{FONT_SANS}" font-size="21" font-weight="500" fill="#c9d1d9">Loss-Resilient Peer-to-Peer Mesh VPN in Rust</text>')
     lines.append(f'    <text x="0" y="118" font-family="{FONT_MONO}" font-size="14.5" fill="#8b949e">Systematic Cauchy RS-FEC (GF(256)) • Multi-Core Sharding • Anti-DPI REALITY</text>')
     lines.append('  </g>')
 
     # Feature Badges (with inline vector icons instead of emojis)
     badges = [
-        ("shield", "0% TCP Backoff Under Loss", "#1f1610", "#fb923c", "#f97316"),
+        ("shield", "In-Flight RS-FEC Loss Recovery", "#1f1610", "#fb923c", "#f97316"),
         ("bolt", "Multi-Core Sharded Data Plane", "#064e3b", "#34d399", "#10b981"),
         ("lock", "Noise-IK &amp; REALITY Anti-DPI", "#1e1b4b", "#818cf8", "#6366f1"),
         ("rust", "100% Rust • AGPL-3.0", "#161b22", "#e6edf3", "#30363d"),
@@ -101,19 +124,26 @@ def build_social_card_svg() -> str:
     lines.append(f'    <rect width="{gw}" height="{gh}" rx="12" fill="#0d1117" stroke="#30363d" stroke-width="1.2" />')
 
     # Graph title
-    lines.append(f'    <text x="24" y="32" font-family="{FONT_SANS}" font-size="14" font-weight="700" fill="#f0f6fc">Throughput Under Network Packet Loss (AWS us-east-1 ↔ us-west-2, 60ms RTT)</text>')
-    lines.append(f'    <text x="{gw - 24}" y="32" font-family="{FONT_MONO}" font-size="12" font-weight="700" fill="#fb923c" text-anchor="end">23× to 138× Higher Goodput at 3%–10% Loss</text>')
+    lines.append(f'    <text x="24" y="32" font-family="{FONT_SANS}" font-size="14" font-weight="700" fill="#f0f6fc">TCP Goodput Under Packet Loss (AWS us-east-1 ↔ us-west-2, log scale)</text>')
 
-    # Simple stylised curves - ending at x=900 so labels at x=925 fit inside 1120 card
-    # x: 0% (x=80), 1% (x=280), 3% (x=490), 5% (x=700), 10% (x=900)
-    yip_pts = [(80, 65), (280, 75), (490, 85), (700, 105), (900, 140)]
-    wg_pts = [(80, 55), (280, 120), (490, 180), (700, 186), (900, 190)]
+    # Curves from the committed WAN runs: median per loss step, log scale
+    # (0.1 to 1000 Mbit/s mapped onto y=190..60), ending at x=900 so labels
+    # at x=918 fit inside the 1120 card.
+    med, n_runs = wan_medians()
+    lines.append(f'    <text x="{gw - 24}" y="32" font-family="{FONT_MONO}" font-size="12" font-weight="700" fill="#fb923c" text-anchor="end">median of {n_runs} runs</text>')
+    xs = dict(zip(LOSS_STEPS, [80, 280, 490, 700, 900]))
+
+    def y_of(v: float) -> float:
+        return 190.0 - (math.log10(max(v, 0.1)) + 1.0) / 4.0 * 130.0
+
+    yip_pts = [(xs[p], round(y_of(med["yip"][p]), 2)) for p in LOSS_STEPS]
+    wg_pts = [(xs[p], round(y_of(med["wireguard"][p]), 2)) for p in LOSS_STEPS]
 
     # Grid line
     lines.append('    <line x1="80" y1="190" x2="900" y2="190" stroke="#21262d" stroke-width="1" />')
-    lines.append(f'    <text x="60" y="194" font-family="{FONT_MONO}" font-size="10" fill="#6e7681" text-anchor="end">0</text>')
+    lines.append(f'    <text x="60" y="194" font-family="{FONT_MONO}" font-size="10" fill="#6e7681" text-anchor="end">0.1M</text>')
     lines.append('    <line x1="80" y1="60" x2="900" y2="60" stroke="#21262d" stroke-width="1" stroke-dasharray="3,3" />')
-    lines.append(f'    <text x="60" y="65" font-family="{FONT_MONO}" font-size="10" fill="#6e7681" text-anchor="end">400M</text>')
+    lines.append(f'    <text x="60" y="65" font-family="{FONT_MONO}" font-size="10" fill="#6e7681" text-anchor="end">1000M</text>')
 
     # Shaded area under yip
     shade_pts = [(80, 190)] + yip_pts + [(900, 190)]
@@ -129,8 +159,8 @@ def build_social_card_svg() -> str:
     lines.append(f'    <polyline points="{yip_str}" fill="none" stroke="#f97316" stroke-width="3.5" stroke-linecap="round" stroke-linejoin="round" />')
 
     # Labels at end of curves (comfortably inside card)
-    lines.append(f'    <text x="918" y="144" font-family="{FONT_MONO}" font-size="11.5" font-weight="700" fill="#f97316">yip (14.0 Mbit/s)</text>')
-    lines.append(f'    <text x="918" y="194" font-family="{FONT_MONO}" font-size="11" font-weight="600" fill="#38bdf8">WireGuard (0.6 Mbit/s)</text>')
+    lines.append(f'    <text x="918" y="{yip_pts[-1][1] + 4}" font-family="{FONT_MONO}" font-size="11.5" font-weight="700" fill="#f97316">yip ({med["yip"][10]:g} Mbit/s)</text>')
+    lines.append(f'    <text x="918" y="{wg_pts[-1][1] + 4}" font-family="{FONT_MONO}" font-size="11" font-weight="600" fill="#38bdf8">WireGuard ({med["wireguard"][10]:g} Mbit/s)</text>')
 
     # X-axis markers
     for x_pos, loss_lbl in [(80, "0% Loss"), (280, "1%"), (490, "3%"), (700, "5%"), (900, "10% Loss")]:

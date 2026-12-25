@@ -518,7 +518,7 @@ impl Ordered {
         let quit = move || stop.stopped() || threads.any_finished();
         let mut next_tick = start + TICK;
         loop {
-            if quit() {
+            if quit() || d.should_stop() {
                 return Ok(());
             }
             let now = || ms(Instant::now());
@@ -748,6 +748,7 @@ mod tests {
     use super::*;
     use crate::pipeline::{Batch, Direction, PassThrough};
     use crate::poll::{run_poll, DispatchOut, EgressDatagram};
+    use crate::send_error::make_sends_fail;
     use std::net::{SocketAddr, UdpSocket};
     use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -905,7 +906,7 @@ mod tests {
         /// When each tick ran.
         ticks: Arc<Mutex<Vec<Instant>>>,
         /// `run_poll` only returns on an error: once set, `tick` emits a
-        /// datagram an IPv4 socket cannot send, which ends it.
+        /// datagram, which ends it on a socket [`make_sends_fail`] replaced.
         quit: Arc<AtomicBool>,
     }
 
@@ -953,7 +954,7 @@ mod tests {
             if self.quit.load(Ordering::SeqCst) {
                 out.push(EgressDatagram {
                     fate: 0,
-                    dst: "[::1]:9".parse().unwrap(),
+                    dst: self.peer,
                     bytes: vec![0],
                     df_clear: false,
                 });
@@ -980,6 +981,8 @@ mod tests {
         handle: JoinHandle<io::Result<()>>,
         stop: Stop,
         quit: Arc<AtomicBool>,
+        /// The UDP socket, for [`run_poll`], which has no `stop`.
+        poll_udp_fd: Option<RawFd>,
     }
 
     impl Running {
@@ -997,6 +1000,9 @@ mod tests {
         /// Stop the engine and join it.
         fn finish(self) -> io::Result<()> {
             self.stop.stop();
+            if let Some(fd) = self.poll_udp_fd {
+                make_sends_fail(fd);
+            }
             self.quit.store(true, Ordering::SeqCst);
             assert!(
                 self.finished_within(Duration::from_secs(5)),
@@ -1016,6 +1022,7 @@ mod tests {
         let tun_fd = rig.tun_dev.as_raw_fd();
         let stop = Stop::new();
         let s = stop.clone();
+        let poll_udp_fd = matches!(engine, Engine::Poll).then_some(udp_fd);
         let handle = std::thread::spawn(move || match engine {
             Engine::Poll => run_poll(udp_fd, tun_fd, false, false, &mut d),
             Engine::Pipeline { workers, work } => run_pipeline(
@@ -1029,7 +1036,12 @@ mod tests {
                 s,
             ),
         });
-        Running { handle, stop, quit }
+        Running {
+            handle,
+            stop,
+            quit,
+            poll_udp_fd,
+        }
     }
 
     /// Variable-length numbered payload. The tag keeps the first byte away
@@ -1149,7 +1161,7 @@ mod tests {
             if self.quit.load(Ordering::SeqCst) {
                 out.push(EgressDatagram {
                     fate: 0,
-                    dst: "[::1]:9".parse().unwrap(),
+                    dst: self.peer,
                     bytes: vec![0],
                     df_clear: false,
                 });
@@ -1963,14 +1975,15 @@ mod tests {
         let echo = Echo::new(rig.peer.local_addr().unwrap());
         let quit = echo.quit.clone();
         let run = start(pass_through(3), &rig, echo, Arc::default());
-        // The next tick emits an IPv6 datagram; the UDP writer's send fails.
+        // The UDP writer's next send fails (or the reader's next receive).
+        make_sends_fail(rig.yip.as_raw_fd());
         quit.store(true, Ordering::SeqCst);
         assert!(
             run.finished_within(Duration::from_secs(2)),
             "run_pipeline kept running after a stage thread failed"
         );
         let e = run.handle.join().expect("engine panicked").unwrap_err();
-        assert_eq!(e.raw_os_error(), Some(libc::EAFNOSUPPORT), "{e}");
+        assert_eq!(e.raw_os_error(), Some(libc::ENOTSOCK), "{e}");
         assert!(run.stop.stopped());
     }
 

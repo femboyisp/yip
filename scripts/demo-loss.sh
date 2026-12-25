@@ -6,7 +6,7 @@
 # and 50ms latency link via tc-netem, then benchmarks:
 #   1. Baseline unencapsulated TCP (chokes under loss)
 #   2. WireGuard tunnel (if kernel module is available)
-#   3. yip tunnel (retains line-rate throughput via Reed-Solomon FEC + fast ARQ)
+#   3. yip tunnel (keeps TCP throughput under loss via Reed-Solomon FEC + fast ARQ)
 #
 # Usage:
 #   sudo ./scripts/demo-loss.sh

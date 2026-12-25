@@ -6,6 +6,7 @@
 //! in-place payload AEAD and 120s epoch rekeying using BLAKE3 in keyed mode.
 #![forbid(unsafe_code)]
 
+pub mod cookie;
 pub mod handshake;
 pub mod session;
 pub mod symmetric;
@@ -595,6 +596,13 @@ pub enum CryptoError {
     InvalidKey,
 }
 
+/// The Noise prologue every [`Handshake`] mixes in: the version of yip's
+/// handshake wire. Both sides must agree on it, so a node speaking another
+/// version fails the handshake instead of half-working. Version 1 (an empty
+/// prologue) had no cookie messages; version 2 adds the stateless responder
+/// cookie (#566).
+pub const HANDSHAKE_PROLOGUE: &[u8] = b"yip handshake v2";
+
 /// Unified handshake interface driving native post-quantum hybrid key exchange.
 pub struct Handshake {
     role: HandshakeRole,
@@ -636,7 +644,7 @@ impl Handshake {
             peer_public,
             remote_pq_ek,
             &[0u8; 32],
-            &[],
+            HANDSHAKE_PROLOGUE,
         )?;
         Ok(Handshake {
             role: HandshakeRole::Initiator(Box::new(inner)),
@@ -701,8 +709,13 @@ impl Handshake {
         let (ek, dk) = derive_pq_keypair(local_private, algo);
         let dk_bytes = Zeroizing::new(dk.to_bytes());
 
-        let inner =
-            ResponderHandshake::new_with_algo(algo, local_private, ek.as_bytes(), &[0u8; 32], &[])?;
+        let inner = ResponderHandshake::new_with_algo(
+            algo,
+            local_private,
+            ek.as_bytes(),
+            &[0u8; 32],
+            HANDSHAKE_PROLOGUE,
+        )?;
         Ok(Handshake {
             role: HandshakeRole::Responder(Box::new((inner, dk_bytes))),
         })
@@ -744,6 +757,25 @@ impl Handshake {
                 Ok(out)
             }
         }
+    }
+
+    /// For an initiator that has written its Flight 1: a new initiator whose
+    /// Flight 1 keeps the same ephemeral key and carries `payload`, with
+    /// that Flight 1 (see [`InitiatorHandshake::rebuild_message_1`]). `self`
+    /// is untouched and can still read a reply to the first one.
+    pub fn rebuild_initiation(&self, payload: &[u8]) -> Result<(Handshake, Vec<u8>), CryptoError> {
+        let HandshakeRole::Initiator(ini) = &self.role else {
+            return Err(CryptoError::Handshake);
+        };
+        let mut out = vec![0u8; ini.algorithm().flight_1_base_len() + payload.len()];
+        let (next, n) = ini.rebuild_message_1(payload, HANDSHAKE_PROLOGUE, &mut out)?;
+        out.truncate(n);
+        Ok((
+            Handshake {
+                role: HandshakeRole::Initiator(Box::new(next)),
+            },
+            out,
+        ))
     }
 
     /// Whether the handshake has completed and a session can be derived.
@@ -1103,6 +1135,50 @@ mod tests {
             out, b"one",
             "legit frame still opens after forged injection"
         );
+    }
+
+    /// #566: a rebuilt Flight 1 keeps the ephemeral key (the cookie is bound
+    /// to it), re-seals the payload under a new key (fresh KEM randomness),
+    /// and completes; the original handshake can still complete with a
+    /// reply to the original Flight 1.
+    #[test]
+    fn rebuilt_initiation_keeps_the_ephemeral_and_both_complete() {
+        let resp_kp = generate_keypair();
+        let init_kp = generate_keypair();
+        let (mut ini, _) = test_handshake_pair_with_keys(&init_kp, &resp_kp);
+        let m1 = ini.write_message(b"first").unwrap();
+        let (mut ini2, m1b) = ini.rebuild_initiation(b"second, with a cookie").unwrap();
+        assert_eq!(m1[..32], m1b[..32], "same ephemeral key");
+        assert_eq!(
+            m1[32..80],
+            m1b[32..80],
+            "same s token: same key, AD, plaintext"
+        );
+        assert_ne!(m1[80..], m1b[80..], "fresh KEM ciphertext and payload key");
+
+        // The rebuilt one completes.
+        let mut res = Handshake::responder(&resp_kp.private).unwrap();
+        assert_eq!(res.read_message(&m1b).unwrap(), b"second, with a cookie");
+        let m2 = res.write_message(&[]).unwrap();
+        ini2.read_message(&m2).unwrap();
+        assert_eq!(ini2.channel_binding(), res.channel_binding());
+        // A reply to the rebuilt Flight 1 does not complete the original.
+        assert!(ini.rebuild_initiation(b"x").is_ok());
+        let (mut ini_again, _) = test_handshake_pair_with_keys(&init_kp, &resp_kp);
+        let _ = ini_again.write_message(b"first").unwrap();
+        assert!(ini_again.read_message(&m2).is_err());
+
+        // The original completes with a reply to the original Flight 1.
+        let mut res1 = Handshake::responder(&resp_kp.private).unwrap();
+        assert_eq!(res1.read_message(&m1).unwrap(), b"first");
+        let m2a = res1.write_message(&[]).unwrap();
+        ini.read_message(&m2a).unwrap();
+        assert_eq!(ini.channel_binding(), res1.channel_binding());
+
+        // Only an initiator that has written Flight 1 can rebuild it.
+        let (fresh, res2) = test_handshake_pair_with_keys(&init_kp, &resp_kp);
+        assert!(fresh.rebuild_initiation(b"x").is_err());
+        assert!(res2.rebuild_initiation(b"x").is_err());
     }
 
     #[test]

@@ -22,6 +22,15 @@ set -euo pipefail
 
 # shellcheck source=./warmup-lib.sh
 source "$(dirname "${BASH_SOURCE[0]}")/warmup-lib.sh"
+# netem_wire_link, netem_where (the wire between a pair, see netem-lib.sh).
+if ! declare -F netem_wire_link >/dev/null; then
+    # shellcheck source=./netem-lib.sh
+    source "$(dirname "${BASH_SOURCE[0]}")/netem-lib.sh"
+fi
+# NETEM_WIRE=1: make_pair links each pair through a wire namespace, so netem
+# shapes single packets instead of whole GSO batches (netem-lib.sh). Off by
+# default; run-chaos-compare.sh turns it on.
+NETEM_WIRE="${NETEM_WIRE:-0}"
 
 TMPDIR_TEST="${TMPDIR_TEST:-$(mktemp -d /dev/shm/yip-bench.XXXXXX 2>/dev/null || mktemp -d /tmp/yip-bench.XXXXXX)}"
 mkdir -p "$TMPDIR_TEST"
@@ -205,9 +214,16 @@ make_pair() {
             net.ipv4.tcp_wmem="4096 65536 67108864" \
             net.ipv4.tcp_reordering=20 2>/dev/null || true
     done
-    ip link add "$vR" type veth peer name "$vS" 2>/dev/null || true
-    ip link set "$vR" netns "$nsR" 2>/dev/null || true
-    ip link set "$vS" netns "$nsS" 2>/dev/null || true
+    if [ "$NETEM_WIRE" = 1 ]; then
+        if ! netem_wire_link "$nsR" "$vR" "$nsS" "$vS"; then
+            echo "[error] could not link $nsR and $nsS through a wire namespace" >&2
+            return 1
+        fi
+    else
+        ip link add "$vR" type veth peer name "$vS" 2>/dev/null || true
+        ip link set "$vR" netns "$nsR" 2>/dev/null || true
+        ip link set "$vS" netns "$nsS" 2>/dev/null || true
+    fi
     ip netns exec "$nsR" ip addr add "$ipR/24" dev "$vR" 2>/dev/null || true
     ip netns exec "$nsR" ip link set dev "$vR" txqueuelen 10000 2>/dev/null || true
     ip netns exec "$nsR" ip link set "$vR" up
@@ -223,6 +239,10 @@ NETEM_LIMIT="${NETEM_LIMIT:-50000}"
 
 apply_netem() {
     local nsR="$1" nsS="$2" vR="$3" vS="$4" loss="$5"
+    # Where netem goes for traffic leaving each veth: the veth itself, or its
+    # wire's far port with NETEM_WIRE=1.
+    read -r nsR vR <<<"$(netem_where "$nsR" "$vR")"
+    read -r nsS vS <<<"$(netem_where "$nsS" "$vS")"
     if [ "$loss" -eq 0 ]; then
         if [ "$NETEM_DELAY" = "0" ] || [ "$NETEM_DELAY" = "0ms" ]; then
             ip netns exec "$nsR" tc qdisc del dev "$vR" root 2>/dev/null || true
@@ -258,6 +278,8 @@ clean_netns() {
         if [ -n "$ns" ]; then
             ip netns pids "$ns" 2>/dev/null | xargs -r kill -9 2>/dev/null || true
             ip netns del "$ns" 2>/dev/null || true
+            # The wire namespace, if the pair had one.
+            ip netns del "$(netem_wire_ns "$ns")" 2>/dev/null || true
         fi
     done
 }
@@ -471,7 +493,6 @@ pq_public_key=${PQ_PUB_B}
 listen=${VYA_IP}:${YPORT_A}
 peer_endpoint=${VYB_IP}:${YPORT_B}
 device=${YIP_TUN_DEV}
-initiate=false
 shards=${YIP_SHARDS}
 EOF
 
@@ -483,7 +504,6 @@ pq_public_key=${PQ_PUB_A}
 listen=${VYB_IP}:${YPORT_B}
 peer_endpoint=${VYA_IP}:${YPORT_A}
 device=${YIP_TUN_DEV}
-initiate=true
 shards=${YIP_SHARDS}
 EOF
 
@@ -492,7 +512,7 @@ EOF
         echo "control_socket=${YIP_CTL_B}" >> "$CFG_B"
     fi
 
-    make_pair "$NS_YA" "$NS_YB" "$VYA" "$VYB" "$VYA_IP" "$VYB_IP"
+    make_pair "$NS_YA" "$NS_YB" "$VYA" "$VYB" "$VYA_IP" "$VYB_IP" || return 1
 
     LOG_A="$TMPDIR_TEST/yipA.log"
     LOG_B="$TMPDIR_TEST/yipB.log"
@@ -560,7 +580,7 @@ start_wg() {
         return 1
     fi
     echo "[wg] setting up WireGuard tunnel"
-    make_pair "$NS_WA" "$NS_WB" "$VWA" "$VWB" "$VWA_IP" "$VWB_IP"
+    make_pair "$NS_WA" "$NS_WB" "$VWA" "$VWB" "$VWA_IP" "$VWB_IP" || return 1
 
     local PRIV_A PUB_A PRIV_B PUB_B
     PRIV_A="$(wg genkey)"; PUB_A="$(echo "$PRIV_A" | wg pubkey)"
@@ -641,7 +661,7 @@ start_wireguard_go() {
     fi
 
     echo "[wggo] creating namespaces and veth pair"
-    make_pair "$NS_GGA" "$NS_GGB" "$VGGA" "$VGGB" "$VGGA_IP" "$VGGB_IP"
+    make_pair "$NS_GGA" "$NS_GGB" "$VGGA" "$VGGB" "$VGGA_IP" "$VGGB_IP" || return 1
 
     echo "[wggo] launching wireguard-go daemons"
     ip netns exec "$NS_GGA" "$wggo_bin" -f wggo0 >"$TMPDIR_TEST/wggo-a.log" 2>&1 &
@@ -759,7 +779,7 @@ start_ovpn() {
     FB="$(openssl x509 -in "$TMPDIR_TEST/ovpn-b.crt" -noout -fingerprint -sha256 | cut -d= -f2)"
 
     echo "[ovpn] creating namespaces and veth pair"
-    make_pair "$NS_OA" "$NS_OB" "$VOA" "$VOB" "$VOA_IP" "$VOB_IP"
+    make_pair "$NS_OA" "$NS_OB" "$VOA" "$VOB" "$VOA_IP" "$VOB_IP" || return 1
 
     echo "[ovpn] launching openvpn server & client"
     ip netns exec "$NS_OA" openvpn \
@@ -824,7 +844,7 @@ start_n2n() {
         return 1
     fi
     echo "[n2n] creating namespaces and veth pair"
-    make_pair "$NS_NA" "$NS_NB" "$VNA" "$VNB" "$VNA_IP" "$VNB_IP"
+    make_pair "$NS_NA" "$NS_NB" "$VNA" "$VNB" "$VNA_IP" "$VNB_IP" || return 1
 
     echo "[n2n] launching supernode on Node A"
     ip netns exec "$NS_NA" supernode -f -M -p "$N2N_PORT" >"$TMPDIR_TEST/n2n_sn.log" 2>&1 &
@@ -900,7 +920,7 @@ start_awg() {
         return 1
     fi
     echo "[awg] creating namespaces and veth pair"
-    make_pair "$NS_AA" "$NS_AB" "$VAA" "$VAB" "$VAA_IP" "$VAB_IP"
+    make_pair "$NS_AA" "$NS_AB" "$VAA" "$VAB" "$VAA_IP" "$VAB_IP" || return 1
     if [ "$use_go" = true ]; then
         mkdir -p /etc/amneziawg-run
         mkdir -p "/etc/netns/$NS_AA/amneziawg-run" "/etc/netns/$NS_AB/amneziawg-run"
@@ -1025,9 +1045,24 @@ start_zerotier() {
         return 1
     fi
     echo "[zerotier] creating namespaces and veth pair"
-    make_pair "$NS_ZA" "$NS_ZB" "$VZA" "$VZB" "$VZA_IP" "$VZB_IP"
-    local zt_dir_a="$TMPDIR_TEST/zt_a"; local zt_dir_b="$TMPDIR_TEST/zt_b"
-    mkdir -p "$zt_dir_a" "$zt_dir_b"
+    make_pair "$NS_ZA" "$NS_ZB" "$VZA" "$VZB" "$VZA_IP" "$VZB_IP" || return 1
+    # zerotier-one, started as root, chowns its home to the zerotier-one user
+    # and drops to it if that user exists. TMPDIR_TEST may be a 0700 folder of
+    # root's (private_dir), so the homes get their own: 0711, which that user
+    # can pass through but nobody else can list or write. Its name starts with
+    # TMPDIR_TEST, so is_test_pid still finds the daemons by their command line.
+    ZT_ROOT="${TMPDIR_TEST}-zt"
+    if ! mkdir -m 0711 "$ZT_ROOT"; then
+        echo "[zerotier] SKIP: could not create $ZT_ROOT"
+        ZT_AVAILABLE=false
+        return 1
+    fi
+    local zt_dir_a="$ZT_ROOT/zt_a"; local zt_dir_b="$ZT_ROOT/zt_b"
+    # The homes themselves are 0700 (zerotier-one chowns them to its user
+    # before it drops to it), and their identity and moon files are written
+    # under umask 077.
+    mkdir -m 0700 "$zt_dir_a" "$zt_dir_b" || { ZT_AVAILABLE=false; return 1; }
+    local zt_umask; zt_umask="$(umask)"; umask 077
 
     if command -v zerotier-idtool >/dev/null 2>&1; then
         zerotier-idtool generate "$zt_dir_a/identity.secret" "$zt_dir_a/identity.public" >/dev/null 2>&1 || true
@@ -1054,6 +1089,7 @@ with open('$zt_dir_a/moon.json', 'w') as f:
         fi
     fi
 
+    umask "$zt_umask"
     ip netns exec "$NS_ZA" zerotier-one "$zt_dir_a" >"$TMPDIR_TEST/zt-a.log" 2>&1 &
     PID_ZT_A=$!
     ip netns exec "$NS_ZB" zerotier-one "$zt_dir_b" >"$TMPDIR_TEST/zt-b.log" 2>&1 &
@@ -1148,7 +1184,7 @@ stop_zerotier() {
     reap_pids "$PID_ZT_A" "$PID_ZT_B"
     PID_ZT_A=""; PID_ZT_B=""
     clean_netns "$NS_ZA" "$NS_ZB"
-    rm -rf "$TMPDIR_TEST/zt_a" "$TMPDIR_TEST/zt_b" 2>/dev/null || true
+    rm -rf "${TMPDIR_TEST}-zt" 2>/dev/null || true
 }
 
 # ── 8. Tailscale ──────────────────────────────────────────────────────────────
@@ -1159,7 +1195,7 @@ start_tailscale() {
         return 1
     fi
     echo "[tailscale] creating namespaces and veth pair"
-    make_pair "$NS_TA" "$NS_TB" "$VTA" "$VTB" "$VTA_IP" "$VTB_IP"
+    make_pair "$NS_TA" "$NS_TB" "$VTA" "$VTB" "$VTA_IP" "$VTB_IP" || return 1
     local hs_dir="$TMPDIR_TEST/headscale"
     mkdir -p "$hs_dir"
     cat > "$hs_dir/derp.yaml" <<EOF
@@ -1294,7 +1330,7 @@ start_netbird() {
     local setup_key="${NETBIRD_SETUP_KEY:-}"
 
     echo "[netbird] creating namespaces and veth pair"
-    make_pair "$NS_BA" "$NS_BB" "$VBA" "$VBB" "$VBA_IP" "$VBB_IP"
+    make_pair "$NS_BA" "$NS_BB" "$VBA" "$VBB" "$VBA_IP" "$VBB_IP" || return 1
 
     if [ -z "$mgmt_url" ] || [ -z "$setup_key" ]; then
         if ! command -v netbird-mgmt >/dev/null 2>&1 || ! command -v netbird-signal >/dev/null 2>&1; then
@@ -1504,7 +1540,7 @@ start_nebula() {
         return 1
     fi
     echo "[nebula] setting up Nebula overlay tunnel"
-    make_pair "$NS_EA" "$NS_EB" "$VEA" "$VEB" "$VEA_IP" "$VEB_IP"
+    make_pair "$NS_EA" "$NS_EB" "$VEA" "$VEB" "$VEA_IP" "$VEB_IP" || return 1
 
     local neb_dir="$TMPDIR_TEST/nebula"
     mkdir -p "$neb_dir"
@@ -1638,7 +1674,7 @@ start_openziti() {
         return 1
     fi
     echo "[openziti] setting up OpenZiti controller/router + ziti-edge-tunnel"
-    make_pair "$NS_ZIA" "$NS_ZIB" "$VZIA" "$VZIB" "$VZIA_IP" "$VZIB_IP"
+    make_pair "$NS_ZIA" "$NS_ZIB" "$VZIA" "$VZIB" "$VZIA_IP" "$VZIB_IP" || return 1
     ip netns exec "$NS_ZIA" ip addr add "${TUN_ZIA_IP}/32" dev lo 2>/dev/null || true
     ip netns exec "$NS_ZIA" ip -6 addr add "${TUN_ZIA_IP6}/128" dev lo 2>/dev/null || true
 
@@ -1764,7 +1800,7 @@ start_netmaker() {
     fi
 
     echo "[netmaker] setting up Netmaker mesh"
-    make_pair "$NS_NMA" "$NS_NMB" "$VNMA" "$VNMB" "$VNMA_IP" "$VNMB_IP"
+    make_pair "$NS_NMA" "$NS_NMB" "$VNMA" "$VNMB" "$VNMA_IP" "$VNMB_IP" || return 1
     ip netns exec "$NS_NMA" ip route add default via "$VNMB_IP" dev "$VNMA" 2>/dev/null || true
     ip netns exec "$NS_NMB" ip route add default via "$VNMA_IP" dev "$VNMB" 2>/dev/null || true
 

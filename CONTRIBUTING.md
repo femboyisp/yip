@@ -47,8 +47,9 @@ guidelines](https://github.com/mullvad/mullvadvpn-app/blob/main/CODING_GUIDELINE
 - The workspace lint set with `-D warnings`. No bare `#[allow]` — use `#[expect(reason = "…")]`.
 - No `as` casts for numeric conversion — use `From`/`TryFrom`. (The one exception is the
   enum-discriminant idiom `PacketType::X as u8` for wire serialization.)
-- `#![forbid(unsafe_code)]` on every crate except `yip-io` (the packet-I/O layer). Any `unsafe`
-  there carries a `// SAFETY:` comment.
+- `#![forbid(unsafe_code)]` on every crate except `yip-io` (the packet-I/O layer), `yip-device`
+  (TUN ioctls), `yip-verify` (test harness) and `yip-transport` (`deny`, with `unsafe` allowed in the
+  SIMD GF(256) kernels `rs.rs` and `rs_simd.rs`). Any `unsafe` carries a `// SAFETY:` comment.
 - Pinned dependency versions; `cargo-deny` and `cargo-shear` run in CI.
 - Prefer small, focused files and functions. When a file grows unwieldy, splitting it is fair
   game.

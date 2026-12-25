@@ -196,6 +196,9 @@ jobs:
     name: high-rtt-netem (${{ matrix.rtt }} ms, ${{ matrix.cc }})
     needs: [build-yipd]
     runs-on: ubuntu-24.04
+    # Two setups x 4 losses x 3 runs of at most DURATION + 30 s each, plus
+    # 8 tunnel starts: at most about 25 minutes.
+    timeout-minutes: 60
     strategy:
       fail-fast: false
       matrix:
@@ -211,6 +214,9 @@ jobs:
         run: |
           sudo modprobe tcp_bbr 2>/dev/null || echo "[note] tcp_bbr module unavailable"
           sudo sysctl -w net.core.rmem_max=67108864 net.core.wmem_max=67108864
+          # A frame the receiver's backlog has no room for drops outside
+          # netem, which voids a wire run.
+          sudo sysctl -w net.core.netdev_max_backlog=10000
       - name: Download prebuilt yipd release binary
         uses: actions/download-artifact@v4
         with:

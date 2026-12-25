@@ -1039,10 +1039,18 @@ async fn recv_udp(
     sock: &tokio::net::UdpSocket,
     buf: &mut [u8],
 ) -> std::io::Result<(usize, SocketAddr, Option<IpAddr>)> {
-    sock.async_io(tokio::io::Interest::READABLE, || {
-        yip_io::pktinfo::recv(sock, buf)
-    })
-    .await
+    let mut errors = yip_io::send_error::RecvErrors::new();
+    loop {
+        let r = sock
+            .async_io(tokio::io::Interest::READABLE, || {
+                yip_io::pktinfo::recv(sock, buf)
+            })
+            .await;
+        // An error that leaves the socket usable: receive again.
+        if !r.as_ref().is_err_and(|e| errors.soft(e)) {
+            return r;
+        }
+    }
 }
 
 /// Not Linux: no local address.
@@ -1163,6 +1171,30 @@ async fn run_udp(
                 eprintln!("relay-forwarded={}", s.forwarded_count());
             }
         }
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod recv_udp_tests {
+    /// An earlier send's error does not end the receive.
+    #[tokio::test]
+    async fn recv_udp_goes_on_after_a_reported_send_error() {
+        let sock = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        // An address no other test binds.
+        let other = std::net::UdpSocket::bind("127.0.0.96:0").unwrap();
+        let to = other.local_addr().unwrap();
+        drop(other);
+        sock.connect(to).await.unwrap();
+        sock.send(b"x").await.unwrap();
+        let other = std::net::UdpSocket::bind(to).unwrap();
+        other.send_to(b"hi", sock.local_addr().unwrap()).unwrap();
+        let mut buf = [0u8; 64];
+        let wait = std::time::Duration::from_secs(5);
+        let (n, src, _) = tokio::time::timeout(wait, super::recv_udp(&sock, &mut buf))
+            .await
+            .expect("a datagram is waiting")
+            .expect("goes on");
+        assert_eq!((&buf[..n], src), (&b"hi"[..], to));
     }
 }
 

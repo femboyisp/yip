@@ -61,6 +61,7 @@ fn test_enrollment_credential_roundtrip() {
         node_id: [0x66; 32],
         node_sign_pubkey: [0x67; 32],
         node_ipv4: Some(([10, 0, 0, 2], 24)),
+        issued_at_unix: 1_700_000_000,
         not_after_unix: 1_700_086_400,
         admin_signature: [0x77; 64],
     });

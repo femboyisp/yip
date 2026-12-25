@@ -1,22 +1,40 @@
 #!/usr/bin/env bash
 # Install, check and remove the OpenWrt packages in an OpenWrt rootfs container.
 #
-#   test-openwrt.sh <rootfs-image> <pkg-dir>
+#   test-openwrt.sh <rootfs-image> <pkg-dir> [<previous-dir>]
 #
 #   rootfs-image  e.g. openwrt/rootfs:x86-64-24.10.5 (opkg) or
 #                 openwrt/rootfs:x86-64-25.12.0 (apk)
 #   pkg-dir       holds openwrt-yip_*.ipk/.apk and openwrt-yip-rendezvous_*
+#   previous-dir  the previous release's x86_64 OpenWrt packages
+#                 (packaging/scripts/fetch-upgrade-from.sh): then also install
+#                 those, start their yipd and upgrade to <pkg-dir>'s, which
+#                 must leave it running and say so
 #
 # kmod-tun comes from the release's package feed, so this needs network.
 set -euo pipefail
 
-if [ $# -ne 2 ]; then
-	echo "usage: $0 <rootfs-image> <pkg-dir>" >&2
+if [ $# -ne 2 ] && [ $# -ne 3 ]; then
+	echo "usage: $0 <rootfs-image> <pkg-dir> [<previous-dir>]" >&2
 	exit 2
 fi
 image=$1 pkgs=$(realpath "$2")
+if [ $# -eq 3 ]; then
+	old=$(realpath "$3")
+else
+	old=$(mktemp -d)
+	trap 'rmdir "$old"' EXIT
+fi
+image=$(sh "$(dirname "$0")/../scripts/pinned-image.sh" "$image")
 
-docker run --rm -v "$pkgs:/pkgs:ro" "$image" sh -euc '
+# procd cannot run in the container, so the init scripts are checked and
+# yip-rendezvous (and for the upgrade, yipd) is started in the foreground
+# instead. yipd gets its TUN device and capabilities, nothing more. No TTY,
+# stdin closed and its own session: nothing in the container can reach the
+# terminal.
+setsid -w docker run --rm -v "$pkgs:/pkgs:ro" -v "$old:/old:ro" \
+	--device /dev/net/tun --cap-add NET_ADMIN --cap-add BPF --cap-add IPC_LOCK \
+	--ulimit memlock=-1:-1 "$image" sh -euc '
 	mkdir -p /var/lock /var/run
 	if command -v opkg >/dev/null; then
 		opkg update >/dev/null
@@ -40,6 +58,12 @@ docker run --rm -v "$pkgs:/pkgs:ro" "$image" sh -euc '
 	test "$(uci get yip.main.config)" = /etc/yip/yipd.conf
 	test "$(uci get yip-rendezvous.main.enabled)" = 0
 	test "$(uci get yip-rendezvous.main.listen_udp)" = 0.0.0.0:443
+	# OpenWrt upgrades run the installed init script stop with
+	# PKG_UPGRADE=1: it must leave the service running.
+	for s in yipd yip-rendezvous; do
+		out=$(PKG_UPGRADE=1 /etc/init.d/$s stop 2>&1) || { echo "FAIL: $s stop on upgrade failed: $out"; exit 1; }
+		echo "$out" | grep -q "leaving the running service alone" || { echo "FAIL: $s stop on upgrade did not skip: $out"; exit 1; }
+	done
 	for s in yipd yip-rendezvous; do
 		sh -n /etc/init.d/$s
 		/etc/init.d/$s enable
@@ -48,7 +72,38 @@ docker run --rm -v "$pkgs:/pkgs:ro" "$image" sh -euc '
 	done
 	ls /lib/modules/*/tun.ko >/dev/null 2>&1 || { echo "FAIL: kmod-tun not installed"; exit 1; }
 
+	# Foreground start, with the arguments the init script would pass.
+	/usr/bin/yip-rendezvous --listen-udp 127.0.0.1:4433 --allow-unsigned >/tmp/rv.log 2>&1 &
+	rv=$!
+	sleep 3
+	kill -0 "$rv" 2>/dev/null || { echo "FAIL: yip-rendezvous exited"; cat /tmp/rv.log; exit 1; }
+	kill "$rv"
+	wait "$rv" 2>/dev/null || true
+
 	remove
 	test ! -e /usr/bin/yipd || { echo "FAIL: yipd left after removal"; exit 1; }
 	echo "PASS openwrt $ext"
+
+	# The upgrade from the previous release, if given.
+	ls /old/openwrt-yip_*."$ext" >/dev/null 2>&1 || exit 0
+	if [ "$ext" = ipk ]; then
+		opkg install /old/openwrt-yip_*.ipk /old/openwrt-yip-rendezvous_*.ipk >/dev/null
+		upgrade() { opkg install /pkgs/openwrt-yip_*.ipk /pkgs/openwrt-yip-rendezvous_*.ipk; }
+	else
+		apk add --allow-untrusted /old/openwrt-yip_*.apk /old/openwrt-yip-rendezvous_*.apk >/dev/null
+		upgrade() { apk add --allow-untrusted /pkgs/openwrt-yip_*.apk /pkgs/openwrt-yip-rendezvous_*.apk; }
+	fi
+	cp /etc/yip/example.config /etc/yip/yipd.conf
+	/usr/bin/yipd /etc/yip/yipd.conf >/tmp/old-yipd.log 2>&1 &
+	pid=$!
+	sleep 3
+	kill -0 "$pid" 2>/dev/null || { echo "FAIL: the previous yipd did not start"; cat /tmp/old-yipd.log; exit 1; }
+	upgrade >/tmp/upgrade.log 2>&1 || { cat /tmp/upgrade.log; exit 1; }
+	cat /tmp/upgrade.log
+	kill -0 "$pid" 2>/dev/null || { echo "FAIL: the upgrade stopped the running yipd"; exit 1; }
+	readlink "/proc/$pid/exe" | grep -q "(deleted)" || { echo "FAIL: yipd was restarted, or not upgraded"; exit 1; }
+	grep -qF "still running the version it was started with: yipd(pid $pid)" /tmp/upgrade.log || { echo "FAIL: no restart notice"; exit 1; }
+	kill "$pid"
+	remove
+	echo "PASS openwrt $ext upgrade from the previous release"
 '

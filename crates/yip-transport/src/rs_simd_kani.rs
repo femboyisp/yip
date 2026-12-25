@@ -8,8 +8,10 @@
 //!    tables, and XOR the partial products (`lo ^ hi`).
 //!
 //! This module provides:
-//! - Kani symbolic proof harnesses (`#[cfg(kani)]`) proving that for all symbolic `coeff` and `src`,
-//!   both SIMD implementations match scalar `gf256::mul(coeff, src)` byte-for-byte.
+//! - Kani symbolic proof harnesses (`#[cfg(kani)]`) checking that, for all symbolic `coeff` and
+//!   `src`, scalar models of the GFNI matrix and nibble-table lookups (`eval_gfni_affine`,
+//!   `eval_nibble_lookup`) match scalar `gf256::mul(coeff, src)`. They do not check the SIMD
+//!   intrinsics themselves, and no CI job runs them; run locally with `cargo kani -p yip-transport`.
 //! - Exhaustive unit tests (`#[cfg(test)]`) verifying all 256 * 256 = 65,536 combinations on
 //!   every standard `cargo test` run without requiring the external Kani verifier.
 

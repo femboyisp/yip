@@ -90,7 +90,6 @@ pq_public_key=${PQ_PUB_B}
 listen=${VETH_A_IP}:${PORT_A}
 peer_endpoint=${VETH_B_IP}:${PORT_B}
 device=${TUN_DEV}
-initiate=false
 EOF
 cat > "$CFG_B" <<EOF
 local_private=${PRIV_B}
@@ -100,7 +99,6 @@ pq_public_key=${PQ_PUB_A}
 listen=${VETH_B_IP}:${PORT_B}
 peer_endpoint=${VETH_A_IP}:${PORT_A}
 device=${TUN_DEV}
-initiate=true
 EOF
 
 # ── netns + veth ─────────────────────────────────────────────────────────────

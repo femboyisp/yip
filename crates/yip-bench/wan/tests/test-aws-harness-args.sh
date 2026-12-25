@@ -196,10 +196,17 @@ case "$*" in
     *"ec2 wait instance-running"*)
         exit 0
         ;;
+    *"ec2 describe-instances"*"State.Name"*)
+        echo "${MOCK_STATE:-terminated}"
+        ;;
     *"ec2 describe-instances"*)
         echo "203.0.113.88"
         ;;
     *"ec2 terminate-instances"*)
+        case "${MOCK_TERMINATE:-ok}" in
+            fail) echo "An error occurred (UnauthorizedOperation)" >&2; exit 254 ;;
+            gone) echo "An error occurred (InvalidInstanceID.NotFound)" >&2; exit 254 ;;
+        esac
         echo '{"TerminatingInstances": []}'
         ;;
     *"ec2 wait instance-terminated"*)
@@ -251,6 +258,30 @@ assert_success "Recorded ec2 delete-security-group call" grep -q "ec2 delete-sec
 assert_success "Recorded ec2 delete-key-pair call" grep -q "ec2 delete-key-pair" "$MOCK_LOG"
 assert_success "Mock session file removed by aws-down.sh" test ! -f "$MOCK_SESSION"
 assert_success "Mock key file removed by aws-down.sh" test ! -f "$MOCK_KEY"
+
+# ── 8b. Teardown that leaves an instance behind fails and keeps the session ──
+test_start "aws-down.sh fails and keeps the session when an instance survives"
+up_session() {
+    env PATH="$MOCK_BIN_DIR:$PATH" MOCK_LOG_FILE="$MOCK_LOG" \
+        "$UP_SCRIPT" --skip-ssh-wait --session-file "$MOCK_SESSION" \
+        --env-file "$MOCK_ENV" --key-file "$MOCK_KEY" >/dev/null 2>&1
+}
+down_with() {
+    env PATH="$MOCK_BIN_DIR:$PATH" MOCK_LOG_FILE="$MOCK_LOG" "$@" \
+        "$DOWN_SCRIPT" --session "$MOCK_SESSION"
+}
+assert_success "provision for the failed-terminate case" up_session
+assert_failure "aws-down.sh exits non-zero when terminate-instances fails" \
+    down_with MOCK_TERMINATE=fail
+assert_success "session file kept after a failed terminate" test -f "$MOCK_SESSION"
+assert_success "SSH key kept after a failed terminate" test -f "$MOCK_KEY"
+assert_failure "aws-down.sh exits non-zero while an instance is still running" \
+    down_with MOCK_STATE=running
+assert_success "session file kept while an instance is still running" test -f "$MOCK_SESSION"
+assert_success "a re-run once the instances are gone succeeds" \
+    down_with MOCK_TERMINATE=gone MOCK_STATE=
+assert_success "session file removed once the instances are gone" test ! -f "$MOCK_SESSION"
+assert_success "SSH key removed once the instances are gone" test ! -f "$MOCK_KEY"
 
 # ── 9. Intermediate provisioning failure triggers automatic teardown ────────
 test_start "Intermediate provisioning failure triggers automatic teardown"

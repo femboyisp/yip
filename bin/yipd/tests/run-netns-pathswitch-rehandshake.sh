@@ -56,8 +56,8 @@
 # reopening the downgrade #34 Task 4 closes).
 #
 # ── why the capture is restricted to A's own outbound traffic ──
-# Neither peer has a static `endpoint=`/`initiate=` field (config.rs's
-# `initiate` key is a documented no-op), so on a cold start BOTH A and B
+# Neither peer has a static `endpoint=` (there is no `initiate=` key), so
+# on a cold start BOTH A and B
 # independently attempt to become the initiator ("startup-glare").
 # `handle_handshake_init`'s tie-break (`self.local_pub <
 # self.peers[idx].pubkey`) makes the SMALLER public key the persistent

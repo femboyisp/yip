@@ -9,8 +9,8 @@
 #
 # Unlike run-netns-tunnel.sh, this is a TWO-layer bring-up: a real QUIC
 # handshake (connection role decided by static-key order — see
-# quic.rs::connection_role, NOT the legacy `initiate=` key, which is parsed
-# but ignored) must complete before the inner yip Noise-IK handshake even
+# quic.rs::connection_role; the old `initiate=` key is gone and now refused)
+# must complete before the inner yip Noise-IK handshake even
 # starts, since the inner handshake rides QUIC DATAGRAM frames. That's two
 # sequential handshakes before any tunnel traffic can flow, so the ping step
 # below is deliberately as generous as the discovery money test
@@ -77,7 +77,6 @@ pq_public_key=${PQ_PUB_B}
 listen=${VETH_A_IP}:${PORT_A}
 peer_endpoint=${VETH_B_IP}:${PORT_B}
 device=${TUN_DEV}
-initiate=false
 transport=quic
 EOF
 
@@ -90,7 +89,6 @@ pq_public_key=${PQ_PUB_A}
 listen=${VETH_B_IP}:${PORT_B}
 peer_endpoint=${VETH_A_IP}:${PORT_A}
 device=${TUN_DEV}
-initiate=true
 transport=quic
 EOF
 

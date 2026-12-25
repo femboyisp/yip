@@ -10,7 +10,10 @@
 //! 2. hub-side CPU per cold handshake (Noise IK + ML-KEM);
 //! 3. per-packet ingress cost on the hub with N peers, against the same hub
 //!    with only a handful of peers, so a per-packet scan over all peers
-//!    shows up as a ratio;
+//!    shows up as a ratio. Each is measured five times, small and big in
+//!    turn in this one process, and the gate takes the ratio of the
+//!    medians: one measurement each swung both ways by more than the
+//!    budget, on main too;
 //! 4. `tick` cost with N established peers.
 //!
 //! Only the last `--live` spokes are kept after their handshake (the rest
@@ -141,6 +144,30 @@ fn endpoint(i: usize) -> SocketAddr {
 
 const HUB_EP: ([u8; 4], u16) = ([192, 0, 2, 1], 443);
 
+/// Ingress measurements per mesh; the gate takes the ratio of the medians.
+const INGRESS_ROUNDS: usize = 5;
+
+/// The median of `xs` (the mean of the middle two for an even count).
+fn median(xs: &[f64]) -> f64 {
+    let mut v = xs.to_vec();
+    v.sort_by(f64::total_cmp);
+    match v.len() {
+        0 => 0.0,
+        n if n % 2 == 1 => v[n / 2],
+        n => (v[n / 2 - 1] + v[n / 2]) / 2.0,
+    }
+}
+
+/// Datagrams to the hub one spoke's handshake may take: the Init, and the
+/// Init that carries the hub's cookie. More means the exchange loops.
+const MAX_ROUNDS: usize = 4;
+
+fn is_established(pm: &PeerManager) -> bool {
+    pm.list_peers()
+        .iter()
+        .any(|p| p.state.eq_ignore_ascii_case("established"))
+}
+
 fn pq_public(private: &[u8; 32]) -> Vec<u8> {
     let (ek, _) = yip_crypto::derive_pq_keypair(private, yip_crypto::PqKemAlgorithm::MlKem768);
     ek.as_bytes().to_vec()
@@ -165,6 +192,13 @@ struct Mesh {
     live: Vec<Spoke>,
     handshake_time: Duration,
     established: usize,
+    /// Handshakes that took a second round trip: the hub answered the
+    /// first Init with a cookie (its load gate, #566).
+    cookie_handshakes: usize,
+    /// What each spoke would send next once established (its queued data
+    /// packet), held back: the budgets are for sessions that are up and
+    /// idle. Delivered afterwards for the figures without a gate.
+    queued: Vec<(SocketAddr, Vec<Vec<u8>>)>,
     rss_configured: u64,
     rss_established: u64,
     idle_datagrams_per_sec: f64,
@@ -214,6 +248,8 @@ fn build_mesh(n: usize, live: usize, obf: bool) -> Mesh {
     let mut live_spokes = Vec::with_capacity(live);
     let mut handshake_time = Duration::ZERO;
     let mut established = 0;
+    let mut cookie_handshakes = 0;
+    let mut queued = Vec::with_capacity(n);
     for (i, kp) in spokes.iter().enumerate() {
         let mut pm = PeerManager::new(
             kp.private,
@@ -229,26 +265,48 @@ fn build_mesh(n: usize, live: usize, obf: bool) -> Mesh {
         }
         let ep = endpoint(i);
         let packet = inner_packet(yip_proto::addr::node_addr(&kp.public), hub_addr);
-        let init: Vec<Vec<u8>> = pm
+        let mut to_hub: Vec<Vec<u8>> = pm
             .on_tun(&packet, 0)
             .iter()
             .map(|d| d.bytes.clone())
             .collect();
-        let mut resp = Vec::new();
-        let t = Instant::now();
-        for dg in &init {
-            resp.extend(udp_out(&hub.on_udp(ep, dg, 0)));
+        // Both ways until the spoke is established: every Init arrives at
+        // t=0, so past the hub's cookie threshold (#566) its first answer
+        // is a cookie and the spoke's retry carries it. The hub's work is
+        // timed in every round. What the spoke sends once established (the
+        // packet it queued) is held back.
+        let mut done_in = None;
+        let mut rounds = 0;
+        while !to_hub.is_empty() {
+            rounds += 1;
+            if rounds > MAX_ROUNDS {
+                eprintln!(
+                    "mesh_scale: spoke {i} still exchanging packets with the hub after {MAX_ROUNDS} rounds"
+                );
+                std::process::exit(1);
+            }
+            let mut to_spoke = Vec::new();
+            let t = Instant::now();
+            for dg in &to_hub {
+                to_spoke.extend(udp_out(&hub.on_udp(ep, dg, 0)));
+            }
+            handshake_time += t.elapsed();
+            to_hub.clear();
+            for dg in &to_spoke {
+                to_hub.extend(udp_out(&pm.on_udp(SocketAddr::from(HUB_EP), dg, 0)));
+            }
+            if is_established(&pm) {
+                done_in = Some(rounds);
+                queued.push((ep, std::mem::take(&mut to_hub)));
+            }
         }
-        handshake_time += t.elapsed();
-        for dg in &resp {
-            let _ = pm.on_udp(SocketAddr::from(HUB_EP), dg, 0);
-        }
-        if pm
-            .list_peers()
-            .iter()
-            .any(|p| p.state.eq_ignore_ascii_case("established"))
-        {
-            established += 1;
+        match done_in {
+            Some(1) => established += 1,
+            Some(_) => {
+                established += 1;
+                cookie_handshakes += 1;
+            }
+            None => {}
         }
         if i + live >= n {
             live_spokes.push(Spoke { pm, ep, packet });
@@ -260,6 +318,8 @@ fn build_mesh(n: usize, live: usize, obf: bool) -> Mesh {
         live: live_spokes,
         handshake_time,
         established,
+        cookie_handshakes,
+        queued,
         rss_configured,
         rss_established,
         idle_datagrams_per_sec: 0.0,
@@ -341,13 +401,6 @@ fn main() {
     );
 
     let mut small = build_mesh(args.live, args.live, args.obf);
-    let (small_ns, small_got) = ingress_ns(&mut small, args.packets, 1_000);
-    let small_tick = tick_us(&mut small, 200, 10_000);
-    println!(
-        "  baseline ({} peers): ingress {small_ns:.0} ns/datagram ({small_got} delivered), tick {small_tick:.1} us",
-        args.live
-    );
-
     let mut big = build_mesh(args.peers, args.live, args.obf);
     let n = args.peers.max(1) as f64;
     println!(
@@ -361,14 +414,52 @@ fn main() {
     );
     let hs_per_sec = n / big.handshake_time.as_secs_f64().max(1e-9);
     println!(
-        "  hub handshakes: {:?} for {} = {hs_per_sec:.0}/s on one core",
-        big.handshake_time, args.peers
+        "  hub handshakes: {:?} for {} = {hs_per_sec:.0}/s on one core; {} went through a cookie",
+        big.handshake_time, args.peers, big.cookie_handshakes
     );
-    let (big_ns, big_got) = ingress_ns(&mut big, args.packets, 1_000);
+    // Ingress, five rounds of small then big (big then small every other
+    // round), each round later on the clock, all before the ticks below.
+    let mut small_runs = Vec::with_capacity(INGRESS_ROUNDS);
+    let mut big_runs = Vec::with_capacity(INGRESS_ROUNDS);
+    let (mut small_got, mut big_got) = (0, 0);
+    for r in 0..INGRESS_ROUNDS {
+        // `ingress_ns` moves the clock 1 ms per 64 packets; rounds follow on.
+        let start = 1_000 + r as u64 * (args.packets as u64 / 64 + 10);
+        let measure = |mesh: &mut Mesh, runs: &mut Vec<f64>, got: &mut usize| {
+            let (ns, g) = ingress_ns(mesh, args.packets, start);
+            runs.push(ns);
+            *got += g;
+        };
+        if r % 2 == 0 {
+            measure(&mut small, &mut small_runs, &mut small_got);
+            measure(&mut big, &mut big_runs, &mut big_got);
+        } else {
+            measure(&mut big, &mut big_runs, &mut big_got);
+            measure(&mut small, &mut small_runs, &mut small_got);
+        }
+    }
+    let rounds: Vec<String> = small_runs
+        .iter()
+        .zip(&big_runs)
+        .map(|(s, b)| format!("{s:.0}/{b:.0}"))
+        .collect();
+    println!(
+        "  ingress ns/datagram, {} vs {} peers, {INGRESS_ROUNDS} rounds: {}",
+        args.live,
+        args.peers,
+        rounds.join(", ")
+    );
+    let small_ns = median(&small_runs);
+    let big_ns = median(&big_runs);
+    let small_tick = tick_us(&mut small, 200, 10_000);
+    println!(
+        "  baseline ({} peers): ingress median {small_ns:.0} ns/datagram ({small_got} delivered), tick {small_tick:.1} us",
+        args.live
+    );
     let big_tick = tick_us(&mut big, 200, 10_000);
     let ratio = big_ns / small_ns.max(1.0);
     println!(
-        "  {} peers: ingress {big_ns:.0} ns/datagram ({big_got} delivered, {ratio:.2}x baseline), tick {big_tick:.1} us ({:.1}x baseline)",
+        "  {} peers: ingress median {big_ns:.0} ns/datagram ({big_got} delivered, {ratio:.2}x baseline), tick {big_tick:.1} us ({:.1}x baseline)",
         args.peers,
         big_tick / small_tick.max(1e-9)
     );
@@ -431,9 +522,30 @@ fn main() {
     check(
         ratio <= args.max_ratio,
         format!(
-            "ingress with {} peers is {ratio:.2}x the {}-peer baseline (<= {})",
+            "ingress with {} peers is {ratio:.2}x the {}-peer baseline, medians of {INGRESS_ROUNDS} (<= {})",
             args.peers, args.live, args.max_ratio
         ),
+    );
+
+    // Information, no gate: the same hub after every spoke's queued data
+    // packet has arrived.
+    let rss_before = rss();
+    let mut delivered = 0usize;
+    for (ep, dgs) in std::mem::take(&mut big.queued) {
+        for dg in &dgs {
+            if !matches!(big.hub.on_udp(ep, dg, 80_000), DispatchOut::None) {
+                delivered += 1;
+            }
+        }
+    }
+    let data_kib = rss().saturating_sub(rss_before) as f64 / n / 1024.0;
+    let data_tick = tick_us(&mut big, 200, 90_000);
+    let data_idle = (big.idle_datagrams_per_sec - small.idle_datagrams_per_sec).max(0.0) / n;
+    println!(
+        "  info (no gate), after one data packet from every spoke ({delivered} datagrams): \
+         +{data_kib:.0} KiB RSS per peer ({:.0} in all), tick {:.1} ns per peer, idle egress {data_idle:.2}/s per peer",
+        kib_per_peer + data_kib,
+        data_tick * 1_000.0 / n
     );
     if args.gate && !failures.is_empty() {
         eprintln!("mesh_scale: {} budget(s) failed", failures.len());

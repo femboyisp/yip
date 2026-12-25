@@ -194,11 +194,17 @@ fn test_batch_size_64_burst() {
     let mut out = [const { yip_io::batch::ReceivedDatagram::empty() }; BATCH_SIZE_64];
 
     let mut total_recvd = 0;
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
     while total_recvd < BATCH_SIZE_64 {
         let recvd = b2
             .recvmmsg_batch(&mut buffers, &mut out)
             .expect("recvmmsg 64");
         if recvd == 0 {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "received {total_recvd} of {} datagrams in 5 s",
+                BATCH_SIZE_64
+            );
             std::thread::sleep(std::time::Duration::from_millis(10));
             continue;
         }
@@ -247,11 +253,17 @@ fn test_batch_size_128_burst() {
     let mut out = [const { yip_io::batch::ReceivedDatagram::empty() }; BATCH_SIZE_128];
 
     let mut total_recvd = 0;
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
     while total_recvd < BATCH_SIZE_128 {
         let recvd = b2
             .recvmmsg_batch(&mut buffers, &mut out)
             .expect("recvmmsg 128");
         if recvd == 0 {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "received {total_recvd} of {} datagrams in 5 s",
+                BATCH_SIZE_128
+            );
             std::thread::sleep(std::time::Duration::from_millis(10));
             continue;
         }

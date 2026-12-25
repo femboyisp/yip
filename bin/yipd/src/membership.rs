@@ -24,7 +24,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Instant;
 
 use yip_membership::names::{
-    fallback_device_name, validate_label, NameClaim, NameError, NameSource,
+    fallback_device_name, validate_own_label, NameClaim, NameError, NameSource,
 };
 use yip_membership::record;
 use yip_membership::{node_addr, node_id, Cert, GossipMsg, NodeId, Record, RootSet};
@@ -365,9 +365,10 @@ pub struct Membership {
     /// Bumped whenever `by_v4` or `v4_contested` changes, so the peer
     /// manager re-checks the routes it installed for mesh IPv4s.
     v4_generation: u64,
-    /// The latest wall clock (Unix seconds) this directory was given
-    /// ([`Membership::sweep`]): a cert past `not_after` (and the skew) by
-    /// then owns no mesh IPv4.
+    /// The wall clock (Unix seconds) at the last [`Membership::sweep`]: a
+    /// cert past `not_after` (and the skew) by then owns no mesh IPv4. The
+    /// latest reading, not the largest: after a clock step forward is
+    /// corrected, certs it made look expired own their addresses again.
     clock_secs: u64,
     ca_pubkeys: Vec<[u8; 32]>,
     network_id: [u8; 16],
@@ -401,6 +402,16 @@ pub struct Membership {
     /// (#37 Task 4) can mint fresh, freshly-`seq`'d registration `Record`s
     /// on demand without re-deriving/re-plumbing the key from the caller.
     sign_priv: [u8; 32],
+    /// Each member's last signed device-name hint. Kept apart from the
+    /// records: a relay registration is a validly signed record too, newer
+    /// than the gossiped one and without a name, and any member can fetch it
+    /// from the rendezvous server and gossip it. That must not take the
+    /// member's name away (and free it for somebody else). To withdraw its
+    /// name a member signs its `node-<hex>` one instead.
+    name_hints: HashMap<NodeId, String>,
+    /// Bumped whenever [`Self::name_claims`] may have changed other than by
+    /// `v4_generation`.
+    names_generation: u64,
     /// Local device name: CA-pinned name from `own_cert` when present, or the
     /// self-asserted gossip hint embedded in `REC_TAG_DEVICE_NAME` when unpinned.
     own_device_name: Option<String>,
@@ -544,7 +555,7 @@ impl Membership {
         } else {
             own_device_name
                 .as_deref()
-                .and_then(|n| validate_label(n).ok())
+                .and_then(|n| validate_own_label(n, &own_node_id).ok())
         };
         let own_record = build_signed_record_with_name(
             own_cert,
@@ -556,7 +567,6 @@ impl Membership {
         let signer = Arc::new(Mutex::new(SignerView {
             cert: own_cert_stored.clone(),
             endpoints: own_endpoints_stored.clone(),
-            device_name: resolved_name.clone(),
         }));
 
         let mut m = Membership {
@@ -576,6 +586,8 @@ impl Membership {
             own_endpoints: own_endpoints_stored,
             endpoints_fixed: false,
             sign_priv: own_sign_priv,
+            name_hints: HashMap::new(),
+            names_generation: 0,
             own_device_name: resolved_name,
             last_rename_ms: None,
             peer_seq_buckets: HashMap::new(),
@@ -662,7 +674,6 @@ impl Membership {
         *self.signer.lock().unwrap_or_else(PoisonError::into_inner) = SignerView {
             cert: self.own_cert.clone(),
             endpoints: self.own_endpoints.clone(),
-            device_name: self.own_device_name.clone(),
         };
         rec
     }
@@ -746,7 +757,8 @@ impl Membership {
         if let Some(pinned) = self.own_cert.device_name() {
             return Err(RenameError::CaPinned(pinned.to_owned()));
         }
-        let validated = validate_label(new_name).map_err(RenameError::InvalidName)?;
+        let validated =
+            validate_own_label(new_name, &self.own_node_id).map_err(RenameError::InvalidName)?;
         if let Some(last) = self.last_rename_ms {
             let elapsed = now_ms.saturating_sub(last);
             if elapsed < RENAME_COOLDOWN_MS {
@@ -770,35 +782,50 @@ impl Membership {
                 let (base_name, is_ca_pinned, source) = match rec.effective_device_name() {
                     Some((name, true)) => (name.to_owned(), true, NameSource::CaPinned),
                     Some((name, false)) => (name.to_owned(), false, NameSource::GossipHint),
-                    None => (
-                        fallback_device_name(&rec.node_id),
-                        false,
-                        NameSource::Fallback,
-                    ),
+                    None => match self.name_hints.get(&rec.node_id) {
+                        Some(hint) => (hint.clone(), false, NameSource::GossipHint),
+                        None => (
+                            fallback_device_name(&rec.node_id),
+                            false,
+                            NameSource::Fallback,
+                        ),
+                    },
                 };
                 NameClaim {
                     node_id: rec.node_id,
                     base_name,
                     is_ca_pinned,
-                    first_issued_at: rec.cert.first_issued().unwrap_or(rec.cert.not_before),
+                    first_issued_at: rec.cert.name_seniority(),
                     source,
                     ipv6: node_addr(&rec.cert.member_pubkey),
-                    ipv4: rec.cert.node_ipv4().map(|(ip, _)| ip),
+                    // Only an address this member owns now: a lease lost
+                    // to a newer cert, or contested, names nobody.
+                    ipv4: rec
+                        .cert
+                        .node_ipv4()
+                        .map(|(ip, _)| ip)
+                        .filter(|ip| self.v4_claim(ip) == V4Claim::Owner(rec.cert.member_pubkey)),
                 }
             })
             .collect()
     }
 
+    /// Changes whenever [`Self::name_claims`] may have.
+    pub fn name_generation(&self) -> (u64, u64) {
+        (self.names_generation, self.v4_generation)
+    }
+
     /// Mint a fresh, self-signed registration `Record` at `seq` (the
-    /// rendezvous freshness counter). Reuses the gossip record machinery —
-    /// same cert, same endpoints, monotonic `seq` — so the registration and
-    /// the gossip directory entry are the same signed object (#37).
+    /// rendezvous freshness counter), with the gossip record's cert and
+    /// endpoints (#37) but without the device name: the relay operator, and
+    /// anyone who asks the server for this node id, can read it, and the
+    /// name defaults to the machine's hostname. A name the CA put into the
+    /// cert is still there.
     pub fn sign_registration(&self, seq: u64) -> Record {
-        build_signed_record_with_name(
+        build_signed_record(
             self.own_cert.clone(),
             self.own_endpoints.clone(),
             seq,
-            self.own_device_name.as_deref(),
             &self.sign_priv,
         )
     }
@@ -833,12 +860,12 @@ pub struct RegistrationSigner {
     sign_priv: [u8; 32],
 }
 
-/// The cert, endpoints, and device name a [`RegistrationSigner`] signs.
+/// The cert and endpoints a [`RegistrationSigner`] signs (never the device
+/// name, see [`Membership::sign_registration`]).
 #[derive(Clone, Debug)]
 struct SignerView {
     cert: Cert,
     endpoints: Vec<SocketAddr>,
-    device_name: Option<String>,
 }
 
 impl RegistrationSigner {
@@ -848,13 +875,7 @@ impl RegistrationSigner {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .clone();
-        build_signed_record_with_name(
-            view.cert,
-            view.endpoints,
-            seq,
-            view.device_name.as_deref(),
-            &self.sign_priv,
-        )
+        build_signed_record(view.cert, view.endpoints, seq, &self.sign_priv)
     }
 }
 
@@ -900,18 +921,35 @@ impl Membership {
         ))
     }
 
-    /// Who owns mesh IPv4 `addr` in the directory (see `by_v4`). An owner
-    /// whose cert has expired by the latest wall clock seen (it is evicted
-    /// at the next [`sweep`](Self::sweep)) owns nothing: no owner.
+    /// Who owns mesh IPv4 `addr` in the directory (see `by_v4`). A cert
+    /// expired at the last [`sweep`](Self::sweep) owns nothing: the sweep
+    /// recomputes the address of every cert that expired since the one
+    /// before, our own (never evicted) included.
     pub fn v4_claim(&self, addr: &std::net::Ipv4Addr) -> V4Claim {
         if self.v4_contested.contains(addr) {
             return V4Claim::Contested;
         }
         match self.by_v4.get(addr).and_then(|nid| self.directory.get(nid)) {
-            Some(rec) if self.expired(&rec.cert) => V4Claim::Contested,
             Some(rec) => V4Claim::Owner(rec.cert.member_pubkey),
             None => V4Claim::Unclaimed,
         }
+    }
+
+    /// Every mesh IPv4 in the directory, with the member it belongs to
+    /// (`None`: contested, two certificates tie and nobody owns it).
+    pub fn v4_owners(&self) -> Vec<(std::net::Ipv4Addr, Option<[u8; 32]>)> {
+        let mut out: Vec<(std::net::Ipv4Addr, Option<[u8; 32]>)> = self
+            .by_v4
+            .iter()
+            .filter(|(addr, _)| !self.v4_contested.contains(*addr))
+            .filter_map(|(addr, nid)| {
+                self.directory
+                    .get(nid)
+                    .map(|rec| (*addr, Some(rec.cert.member_pubkey)))
+            })
+            .collect();
+        out.extend(self.v4_contested.iter().map(|addr| (*addr, None)));
+        out
     }
 
     /// Whether `cert` is past its `not_after` (and the clock skew) at the
@@ -924,11 +962,28 @@ impl Membership {
     /// seconds), and recompute the mesh IPv4s they held. Runs on every
     /// ingested record and periodically from the gossip tick: in a
     /// converged mesh no records arrive, only digests, so an expired
-    /// owner would otherwise keep its address. Returns whether anything
-    /// was evicted.
+    /// owner would otherwise keep its address. Our own record is never
+    /// evicted, so the address of any cert that expires (or, the clock
+    /// stepped back, stops being expired) between the last sweep and `now`
+    /// is recomputed too. Returns whether anything was evicted.
     pub fn sweep(&mut self, now: u64) -> bool {
-        self.clock_secs = self.clock_secs.max(now);
-        self.sweep_expired(now)
+        let skew = clock_skew_secs();
+        let (was, is) = (self.clock_secs, now);
+        let flipped: Vec<std::net::Ipv4Addr> = self
+            .directory
+            .values()
+            .filter(|rec| {
+                let end = rec.cert.not_after.saturating_add(skew);
+                (end < was) != (end < is)
+            })
+            .filter_map(|rec| rec.cert.node_ipv4().map(|(a, _)| a))
+            .collect();
+        self.clock_secs = now;
+        let evicted = self.sweep_expired(now);
+        for v4 in flipped {
+            self.recompute_v4(v4);
+        }
+        evicted
     }
 
     /// Whether a route to `addr` may point at `pubkey`: it owns the address,
@@ -1194,6 +1249,20 @@ impl Membership {
             .and_then(|old| old.cert.node_ipv4())
             .map(|(a, _)| a);
         let new_v4 = rec.cert.node_ipv4().map(|(a, _)| a);
+        let same_cert = self
+            .directory
+            .get(&rec.node_id)
+            .is_some_and(|old| old.cert == rec.cert);
+        let new_hint = rec
+            .device_name()
+            .filter(|n| self.name_hints.get(&rec.node_id).map(String::as_str) != Some(*n))
+            .map(str::to_owned);
+        if !same_cert || new_hint.is_some() {
+            self.names_generation = self.names_generation.wrapping_add(1);
+        }
+        if let Some(hint) = new_hint {
+            self.name_hints.insert(rec.node_id, hint);
+        }
         self.directory.insert(rec.node_id, rec);
         if let Some(v4) = old_v4 {
             self.recompute_v4(v4);
@@ -1285,6 +1354,8 @@ impl Membership {
                 self.recompute_v4(v4);
             }
             self.peer_seq_buckets.remove(nid);
+            self.name_hints.remove(nid);
+            self.names_generation = self.names_generation.wrapping_add(1);
             true
         } else {
             false
@@ -1906,6 +1977,29 @@ mod tests {
         )
     }
 
+    /// A name carries a mesh IPv4 only while its member owns it: once a
+    /// newer lease takes the address, the old holder's name has none and
+    /// the new holder's name has it.
+    #[test]
+    fn a_name_claim_carries_only_an_owned_ipv4() {
+        let ca = ca_key(1);
+        let net = [7u8; 16];
+        let v4 = std::net::Ipv4Addr::new(10, 99, 0, 7);
+        let (mut m, _) = fresh_membership(&ca, net, 10);
+        let claim_v4 = |m: &Membership, member: u8| {
+            m.name_claims()
+                .into_iter()
+                .find(|c| c.node_id == node_id(&[member; 32]))
+                .expect("claim")
+                .ipv4
+        };
+        assert!(m.ingest_record(leased_v4_record(&ca, net, v4, 30, 100, Some(100), 1), 500));
+        assert_eq!(claim_v4(&m, 30), Some(v4), "sole holder");
+        assert!(m.ingest_record(leased_v4_record(&ca, net, v4, 31, 200, Some(200), 1), 500));
+        assert_eq!(claim_v4(&m, 30), None, "lease taken by a newer cert");
+        assert_eq!(claim_v4(&m, 31), Some(v4));
+    }
+
     /// The address moved from O (leased at 100) to N (leased at 200). O
     /// renews: the CA re-issues its cert with a later `not_before` and the
     /// same tags, lease time included. Gossiped, the renewal does not take
@@ -2035,7 +2129,7 @@ mod tests {
     /// `not_after` and the skew) it owns no mesh IPv4 in our directory, and
     /// a valid claimant arriving later owns it instead.
     #[test]
-    fn an_expired_cert_owns_no_ipv4_even_unswept() {
+    fn an_expired_own_cert_owns_no_ipv4() {
         let ca = ca_key(1);
         let net = [7u8; 16];
         let v4 = std::net::Ipv4Addr::new(10, 99, 0, 9);
@@ -2068,11 +2162,100 @@ mod tests {
         );
         m.sweep(edge + 1);
         assert!(m.record_for(&[10u8; 32]).is_some(), "ours is kept");
-        assert_eq!(m.v4_claim(&v4), V4Claim::Contested, "but owns nothing");
+        assert_eq!(m.v4_claim(&v4), V4Claim::Unclaimed, "but owns nothing");
+        // The clock steps back to the last valid second: ours again.
+        m.sweep(edge);
+        assert_eq!(m.v4_claim(&v4), V4Claim::Owner([10u8; 32]));
+        m.sweep(edge + 1);
+        assert_eq!(m.v4_claim(&v4), V4Claim::Unclaimed);
         // An older lease, still valid, now wins over the expired newer one.
         let other = leased_v4_record(&ca, net, v4, 30, 100, None, 1);
         assert!(m.ingest_record(other, edge + 1));
         assert_eq!(m.v4_claim(&v4), V4Claim::Owner([30u8; 32]));
+    }
+
+    /// Our own cert expires while a valid peer, with an older lease, also
+    /// claims our address: the sweep that crosses the expiry hands it to the
+    /// peer, though no record arrives and ours is not evicted.
+    #[test]
+    fn our_own_expiry_hands_our_ipv4_to_a_valid_claimant() {
+        let ca = ca_key(1);
+        let net = [7u8; 16];
+        let v4 = std::net::Ipv4Addr::new(10, 99, 0, 9);
+        let sk = SigningKey::from_bytes(&[11u8; 32]);
+        let mut own = make_cert(
+            &ca,
+            [10u8; 32],
+            sk.verifying_key().to_bytes(),
+            net,
+            200,
+            1_000,
+        );
+        own.set_node_ipv4(v4, 24);
+        own.set_v4_leased_at(200);
+        own.ca_sig = ca.sign(&cert_signing_body(&own)).to_bytes();
+        let mut m = Membership::new(
+            vec![ca.verifying_key().to_bytes()],
+            net,
+            own,
+            sk.to_bytes(),
+            empty_roots(),
+            vec![],
+        );
+        assert!(m.ingest_record(leased_v4_record(&ca, net, v4, 30, 100, Some(100), 1), 500));
+        assert_eq!(
+            m.v4_claim(&v4),
+            V4Claim::Owner([10u8; 32]),
+            "the newer lease"
+        );
+        let generation = m.v4_generation();
+        m.sweep(1_000 + clock_skew_secs() + 1);
+        assert!(m.record_for(&[10u8; 32]).is_some(), "ours is kept");
+        assert_eq!(m.v4_claim(&v4), V4Claim::Owner([30u8; 32]));
+        assert_ne!(m.v4_generation(), generation, "routes are re-checked");
+    }
+
+    /// The clock jumps far ahead, then is corrected. The bogus time evicted
+    /// a peer's record and made ours look expired; once corrected, ours owns
+    /// its address again and the peer's record, gossiped back, owns its own.
+    #[test]
+    fn a_clock_step_forward_then_back_leaves_no_cert_expired() {
+        let ca = ca_key(1);
+        let net = [7u8; 16];
+        let ours = std::net::Ipv4Addr::new(10, 99, 0, 9);
+        let theirs = std::net::Ipv4Addr::new(10, 99, 0, 10);
+        let sk = SigningKey::from_bytes(&[11u8; 32]);
+        let mut own = make_cert(
+            &ca,
+            [10u8; 32],
+            sk.verifying_key().to_bytes(),
+            net,
+            0,
+            1_000_000,
+        );
+        own.set_node_ipv4(ours, 24);
+        own.ca_sig = ca.sign(&cert_signing_body(&own)).to_bytes();
+        let mut m = Membership::new(
+            vec![ca.verifying_key().to_bytes()],
+            net,
+            own,
+            sk.to_bytes(),
+            empty_roots(),
+            vec![],
+        );
+        let peer = v4_record(&ca, net, theirs, 30, 100, 1);
+        assert!(m.ingest_record(peer.clone(), 500));
+        assert_eq!(m.v4_claim(&ours), V4Claim::Owner([10u8; 32]));
+        assert_eq!(m.v4_claim(&theirs), V4Claim::Owner([30u8; 32]));
+
+        m.sweep(5_000_000);
+        assert_eq!(m.v4_claim(&ours), V4Claim::Unclaimed, "looks expired");
+        assert_eq!(m.v4_claim(&theirs), V4Claim::Unclaimed, "evicted");
+
+        m.sweep(600);
+        assert_eq!(m.v4_claim(&ours), V4Claim::Owner([10u8; 32]));
+        let _ = m.on_gossip(GossipMsg::Records(vec![peer]), 600);
+        assert_eq!(m.v4_claim(&theirs), V4Claim::Owner([30u8; 32]));
     }
 
     #[test]
@@ -3100,6 +3283,99 @@ mod tests {
         );
     }
 
+    /// What goes to a rendezvous server never names the device, from either
+    /// signer, before or after a rename; the gossiped record does.
+    #[test]
+    fn no_registration_carries_the_device_name() {
+        let ca = ca_key(1);
+        let net = [7u8; 16];
+        let pk = [10u8; 32];
+        let sk = SigningKey::from_bytes(&[11u8; 32]);
+        let cert = make_cert(&ca, pk, sk.verifying_key().to_bytes(), net, 100, 1_000_000);
+        let mut m = Membership::with_device_name(
+            vec![ca.verifying_key().to_bytes()],
+            net,
+            cert,
+            sk.to_bytes(),
+            empty_roots(),
+            vec!["10.0.0.1:51820".parse().unwrap()],
+            Some("alices-laptop".to_owned()),
+        );
+        let signer = m.registration_signer();
+        let holds = |rec: &Record, name: &str| {
+            let mut bytes = Vec::new();
+            rec.encode(&mut bytes);
+            bytes.windows(name.len()).any(|w| w == name.as_bytes())
+        };
+        for name in ["alices-laptop", "bobs-desktop"] {
+            if m.own_device_name() != Some(name) {
+                m.rename(name, 1_000).unwrap();
+            }
+            assert!(holds(m.record_for(&pk).unwrap(), name), "gossiped");
+            for rec in [m.sign_registration(9), signer.sign(9)] {
+                assert!(rec.tags.is_empty());
+                assert!(!holds(&rec, name), "{name} sent to the server");
+                assert!(m.verify_record(&rec, 500));
+            }
+        }
+    }
+
+    /// A member's registration is a validly signed record, newer than its
+    /// gossiped one, that anyone can fetch from the server: gossiped by
+    /// somebody else, it does not take the member's name away.
+    #[test]
+    fn a_replayed_registration_does_not_take_the_name_away() {
+        let ca = ca_key(1);
+        let net = [7u8; 16];
+        let (mut m, _) = fresh_membership(&ca, net, 10);
+        let pk = [30u8; 32];
+        let sk = SigningKey::from_bytes(&[31u8; 32]);
+        let cert = make_cert(&ca, pk, sk.verifying_key().to_bytes(), net, 450, 1_000_000);
+        let rec = |seq, name| {
+            build_signed_record_with_name(cert.clone(), vec![], seq, name, &sk.to_bytes())
+        };
+        let name = |m: &Membership| {
+            let claims = m.name_claims();
+            let c = claims.iter().find(|c| c.node_id == node_id(&pk)).unwrap();
+            (c.base_name.clone(), c.source)
+        };
+        assert!(m.ingest_record(rec(1, Some("db")), 600));
+        assert_eq!(name(&m), ("db".to_owned(), NameSource::GossipHint));
+
+        let before = m.name_generation();
+        assert!(m.ingest_record(rec(1_000, None), 600), "taken as newer");
+        assert_eq!(name(&m), ("db".to_owned(), NameSource::GossipHint));
+        assert_eq!(m.name_generation(), before, "no name changed");
+        // An older named record does not come back either.
+        let _ = m.ingest_record(rec(5, Some("old")), 600);
+        assert_eq!(name(&m).0, "db");
+
+        // The member itself renames, or withdraws the name.
+        assert!(m.ingest_record(rec(1_001, Some("db-new")), 600));
+        assert_eq!(name(&m).0, "db-new");
+        assert_ne!(m.name_generation(), before);
+        let fallback = fallback_device_name(&node_id(&pk));
+        assert!(m.ingest_record(rec(1_002, Some(&fallback)), 600));
+        assert_eq!(name(&m).0, fallback);
+
+        // An evicted member's name goes with it.
+        let before = m.name_generation();
+        assert!(m.sweep(2_000_000));
+        assert!(m.name_hints.is_empty());
+        assert_ne!(m.name_generation(), before);
+    }
+
+    #[test]
+    fn another_nodes_fallback_name_is_not_ours_to_take() {
+        let (mut m, own_nid) = fresh_membership(&ca_key(1), [7u8; 16], 10);
+        assert_eq!(
+            m.rename("node-00000000", 1_000),
+            Err(RenameError::InvalidName(NameError::ForeignNodeName))
+        );
+        let own = fallback_device_name(&own_nid);
+        assert_eq!(m.rename(&own, 1_000).unwrap().0, own);
+    }
+
     #[test]
     fn name_claims_covers_ca_pinned_gossip_hint_and_fallback_with_first_issued() {
         let ca = ca_key(1);
@@ -3126,7 +3402,7 @@ mod tests {
         let rec_a = build_signed_record(cert_a, vec![], 1, &sk_a.to_bytes());
         assert!(m.ingest_record(rec_a, 600));
 
-        // Peer B: unpinned, self-asserted GossipHint, no TAG_FIRST_ISSUED (uses not_before).
+        // Peer B: unpinned, self-asserted GossipHint, no TAG_FIRST_ISSUED (ranks last).
         let pk_b = [30u8; 32];
         let sk_b = SigningKey::from_bytes(&[31u8; 32]);
         let cert_b = make_cert(
@@ -3148,7 +3424,7 @@ mod tests {
         assert_eq!(own_claim.base_name, fallback_device_name(&own_nid));
         assert_eq!(own_claim.source, NameSource::Fallback);
         assert!(!own_claim.is_ca_pinned);
-        assert_eq!(own_claim.first_issued_at, 0);
+        assert_eq!(own_claim.first_issued_at, u64::MAX);
 
         let claim_a = claims.iter().find(|c| c.node_id == node_id(&pk_a)).unwrap();
         assert_eq!(claim_a.base_name, "pinned-a");
@@ -3162,7 +3438,7 @@ mod tests {
         assert_eq!(claim_b.base_name, "hint-b");
         assert_eq!(claim_b.source, NameSource::GossipHint);
         assert!(!claim_b.is_ca_pinned);
-        assert_eq!(claim_b.first_issued_at, 450);
+        assert_eq!(claim_b.first_issued_at, u64::MAX);
         assert_eq!(claim_b.ipv6, node_addr(&pk_b));
         assert_eq!(claim_b.ipv4, None);
     }

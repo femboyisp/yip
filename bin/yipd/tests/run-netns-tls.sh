@@ -9,8 +9,8 @@
 #
 # Like the QUIC test (run-netns-quic.sh) this is a TWO-layer bring-up, but over
 # TCP: a real TLS 1.3 handshake (client/server role decided by static-key order
-# — see tls.rs::connection_role, smaller key = TCP client, NOT the legacy
-# `initiate=` key, which is parsed but ignored) must complete before the inner
+# — see tls.rs::connection_role, smaller key = TCP client; the old
+# `initiate=` key is gone and now refused) must complete before the inner
 # yip Noise-IK handshake even starts, since the inner handshake rides the TLS
 # byte-stream (length-prefix framed). The TLS client reconnects with backoff if
 # the server isn't listening yet, so the ping step below is deliberately as
@@ -80,7 +80,6 @@ pq_public_key=${PQ_PUB_B}
 listen=${VETH_A_IP}:${PORT_A}
 peer_endpoint=${VETH_B_IP}:${PORT_B}
 device=${TUN_DEV}
-initiate=false
 transport=tls
 tls_sni=www.apple.com
 EOF
@@ -94,7 +93,6 @@ pq_public_key=${PQ_PUB_A}
 listen=${VETH_B_IP}:${PORT_B}
 peer_endpoint=${VETH_A_IP}:${PORT_A}
 device=${TUN_DEV}
-initiate=true
 transport=tls
 tls_sni=www.apple.com
 EOF

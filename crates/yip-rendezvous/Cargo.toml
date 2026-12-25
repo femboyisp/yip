@@ -10,7 +10,7 @@ documentation.workspace = true
 keywords.workspace = true
 categories.workspace = true
 rust-version.workspace = true
-description = "Blind rendezvous protocol, STUN NAT traversal classification, and relay signaling for yip"
+description = "Blind rendezvous protocol, hole-punch coordination, and relay signaling for yip"
 
 [dependencies]
 blake3 = { workspace = true }

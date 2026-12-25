@@ -15,8 +15,8 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{watch, Notify, Semaphore};
 use yip_proto::ctrl::{
     ctrl_request_signing_bytes, parse_yip_sig_header, CreateMeshRequest, CreateTicketRequest,
-    CtrlEnrollRequest, CtrlHeartbeat, CtrlUploadCertRequest, NetmapDelta, NetmapFrame,
-    UpdateRoutesRequest, UpdateVisibilityRequest, CTRL_AUTH_SKEW_SECS,
+    CtrlDnsConfig, CtrlEnrollRequest, CtrlHeartbeat, CtrlUploadCertRequest, NetmapDelta,
+    NetmapFrame, UpdateRoutesRequest, UpdateVisibilityRequest, CTRL_AUTH_SKEW_SECS,
 };
 
 use crate::netmap_sign::{NetmapSigner, StreamSigner};
@@ -596,6 +596,7 @@ fn keepalive_delta(rev: u64) -> NetmapDelta {
         remove_peers: Vec::new(),
         keepalive: true,
         relays: None,
+        dns: None,
     }
 }
 
@@ -959,6 +960,45 @@ async fn handle_connection(
                 .await
             {
                 Ok(rev) => write_json(&mut stream, 200, &format!(r#"{{"revision":{rev}}}"#)).await,
+                Err(e) => {
+                    let (st, m) = map_store_error(e);
+                    write_error(&mut stream, st, &m).await
+                }
+            }
+        }
+
+        ("PUT", ["v1", "admin", "meshes", mesh_id, "dns"]) => {
+            if let Err((st, m)) = check_admin_auth(&req.headers, &state.admin_token) {
+                return write_error(&mut stream, st, &m).await;
+            }
+            let dns: CtrlDnsConfig = match serde_json::from_slice(&req.body) {
+                Ok(v) => v,
+                Err(e) => {
+                    return write_error(&mut stream, 400, &format!("invalid json: {e}")).await
+                }
+            };
+            match state
+                .store
+                .update_mesh_dns((*mesh_id).to_string(), dns)
+                .await
+            {
+                Ok(rev) => write_json(&mut stream, 200, &format!(r#"{{"revision":{rev}}}"#)).await,
+                Err(e) => {
+                    let (st, m) = map_store_error(e);
+                    write_error(&mut stream, st, &m).await
+                }
+            }
+        }
+
+        ("GET", ["v1", "admin", "meshes", mesh_id, "dns"]) => {
+            if let Err((st, m)) = check_admin_auth(&req.headers, &state.admin_token) {
+                return write_error(&mut stream, st, &m).await;
+            }
+            match state.store.get_mesh_dns((*mesh_id).to_string()).await {
+                Ok(dns) => {
+                    let body = serde_json::to_string(&dns).unwrap_or_else(|_| "null".into());
+                    write_json(&mut stream, 200, &body).await
+                }
                 Err(e) => {
                     let (st, m) = map_store_error(e);
                     write_error(&mut stream, st, &m).await

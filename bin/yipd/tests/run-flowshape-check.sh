@@ -13,9 +13,9 @@
 # traffic settles into its steady periodic cadence.
 #
 # IMPORTANT — there is no single "initiator": the `initiate=` config key was
-# dropped in 2a (bin/yipd/src/config.rs silently ignores it; see git history
-# for the drop). Both peers bootstrap-initiate a handshake independently at
-# startup and glare-resolve by static-key comparison (peer_manager.rs, the
+# dropped in 2a (bin/yipd/src/config.rs now refuses it, #567). Both peers
+# bootstrap-initiate a handshake independently at startup and glare-resolve
+# by static-key comparison (peer_manager.rs, the
 # `Glare:` comment). With obf_psk set, EACH side's `begin_handshake` prepends
 # its own burst of `Jc ∈ [JUNK_BURST_MIN, JUNK_BURST_MAX] = [3, 12]` plaintext
 # junk datagrams ahead of its `[HandshakeInit]` (peer_manager.rs), so within
@@ -190,9 +190,7 @@ ADDR_B="$("$YIPD" --addr "$PUB_B")"
 CFG_A="$TMPDIR_TEST/yipA.conf"
 CFG_B="$TMPDIR_TEST/yipB.conf"
 
-# `initiate=` is a dead key (silently ignored by config.rs, kept in the
-# fixture only for readability/consistency with the other run-netns-*.sh
-# scripts) — both peers actually bootstrap-initiate; see the header comment.
+# Both peers bootstrap-initiate; see the header comment.
 cat > "$CFG_A" <<EOF
 # yipA (obf_psk on, neutral port)
 local_private=${PRIV_A}
@@ -202,7 +200,6 @@ pq_public_key=${PQ_PUB_B}
 listen=${VETH_A_IP}:${PORT}
 peer_endpoint=${VETH_B_IP}:${PORT}
 device=${TUN_DEV}
-initiate=false
 obf_psk=${OBF_PSK}
 EOF
 
@@ -215,7 +212,6 @@ pq_public_key=${PQ_PUB_A}
 listen=${VETH_B_IP}:${PORT}
 peer_endpoint=${VETH_A_IP}:${PORT}
 device=${TUN_DEV}
-initiate=true
 obf_psk=${OBF_PSK}
 EOF
 

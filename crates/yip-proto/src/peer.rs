@@ -52,11 +52,16 @@ impl FromStr for PeerState {
 }
 
 /// Summary telemetry and status for an individual peer.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct PeerStats {
     pub public_key: [u8; 32],
+    /// The local operator's alias for the peer (`[peer] alias=`,
+    /// `yipctl peer add --alias`), never a name anybody else chose.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub alias: Option<String>,
+    /// The controller's name for the peer: a label to show, not to trust.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub controller_name: Option<String>,
     pub endpoint: Option<SocketAddr>,
     pub node_addr: Ipv6Addr,
     pub state: String,
@@ -67,7 +72,9 @@ pub struct PeerStats {
     pub rx_packets: u64,
     pub fec_recovered: u64,
     pub transport: String,
-    pub rtt_ms: Option<u32>,
+    /// The last round trip measured to the peer on its current path, in
+    /// milliseconds (sub-millisecond precision); `None` until measured.
+    pub rtt_ms: Option<f64>,
     pub fec_ratio_pct: u8,
     #[serde(default = "default_cert_status")]
     pub cert_status: String,

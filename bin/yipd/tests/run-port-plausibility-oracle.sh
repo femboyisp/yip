@@ -158,7 +158,6 @@ pq_public_key=${PQ_PUB_B}
 listen=${VETH_A1_IP}:${PORT_443}
 peer_endpoint=${VETH_B1_IP}:${PORT_443}
 device=${TUN_DEV}
-initiate=false
 transport=tls
 tls_sni=${SNI}
 EOF
@@ -172,7 +171,6 @@ pq_public_key=${PQ_PUB_A}
 listen=${VETH_B1_IP}:${PORT_443}
 peer_endpoint=${VETH_A1_IP}:${PORT_443}
 device=${TUN_DEV}
-initiate=true
 transport=tls
 tls_sni=${SNI}
 EOF
