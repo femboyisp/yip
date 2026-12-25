@@ -415,4 +415,42 @@ mod tests {
         // At 5999, elapsed from 0 would be 5999 >= PUNCH_MS (5000), causing premature escalation.
         // This test would fail on the assertion at 5999 expecting Punching.
     }
+
+    #[test]
+    fn path_state_guards_on_extend_defer_skip_and_retry() {
+        // extend_punch: committed in Punching -> false (kills `||` -> `&&`)
+        let mut p = PathState::new(false, true, 0);
+        p.on_peer_candidate(a("198.51.100.7:41000"), 100);
+        assert_eq!(p.stage(), PathStage::Punching);
+        p.committed(PathKind::Punched);
+        assert!(!p.extend_punch(200));
+
+        // defer_window: committed in Direct -> no-op; uncommitted in Relaying -> no-op
+        let mut p = PathState::new(true, true, 0);
+        p.on_direct_addr(a("10.0.0.2:51820"));
+        p.committed(PathKind::Direct);
+        p.defer_window(9_000);
+        assert_eq!(p.stage_started_ms, 0);
+        let mut p = PathState::new(true, true, 0);
+        p.on_direct_addr(a("10.0.0.2:51820"));
+        p.skip_to_relay(10);
+        p.defer_window(9_000);
+        assert_eq!(p.stage_started_ms, 10);
+
+        // skip_to_relay: committed in Direct with rendezvous -> false
+        let mut p = PathState::new(true, true, 0);
+        p.on_direct_addr(a("10.0.0.2:51820"));
+        p.committed(PathKind::Direct);
+        assert!(!p.skip_to_relay(10));
+
+        // retry_direct: relay_only -> false; committed in Relaying -> false
+        let mut p = PathState::new(true, true, 0);
+        p.on_direct_addr(a("10.0.0.2:51820"));
+        p.skip_to_relay(10);
+        p.relay_only = true;
+        assert!(!p.retry_direct(20));
+        p.relay_only = false;
+        p.committed(PathKind::Relayed);
+        assert!(!p.retry_direct(20));
+    }
 }

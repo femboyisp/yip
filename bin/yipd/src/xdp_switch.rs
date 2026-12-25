@@ -1448,4 +1448,11 @@ mod tests {
         s0.send(7).unwrap();
         assert_eq!(rx.recv().unwrap(), 7);
     }
+
+    #[test]
+    fn worst_case_switch_matches_budget_formula() {
+        let expected = RELEASE_WAIT * 2 + (OPEN_BUDGET + Duration::from_millis(20) * 2) * 2;
+        assert_eq!(worst_case_switch(), expected);
+        assert!(worst_case_switch() > RELEASE_WAIT * 2);
+    }
 }

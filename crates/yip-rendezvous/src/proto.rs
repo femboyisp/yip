@@ -1078,5 +1078,50 @@ mod tests {
         let mut buf = vec![99u8];
         buf.extend_from_slice(&[0u8; 40]);
         assert_eq!(decode(&buf), None);
+
+        // A valid NatObs body under an unknown tag must still be rejected.
+        let max_addrs: Vec<SocketAddr> = (0..MAX_NAT_OBS)
+            .map(|i| SocketAddr::from(([198, 51, 100, 1], 20_000 + i as u16)))
+            .collect();
+        let (obs, _) = sample_nat_obs(&max_addrs);
+        assert!(obs.sig_ok(), "exactly MAX_NAT_OBS addrs must verify");
+        let mut encoded = Vec::new();
+        encode(
+            &Message::NatObs {
+                seen: None,
+                obs: Box::new(obs),
+            },
+            &mut encoded,
+        );
+        assert!(decode(&encoded).is_some(), "exactly MAX_NAT_OBS decodes");
+        let mut bad_tag = encoded;
+        bad_tag[0] = 99;
+        assert_eq!(decode(&bad_tag), None, "unknown tag with NatObs body");
+
+        // MAX_NAT_OBS + 1 addrs must be rejected by both sig_ok and decode.
+        let (mut over_obs, priv_) = sample_nat_obs(&max_addrs);
+        over_obs
+            .addrs
+            .push(SocketAddr::from(([198, 51, 100, 1], 21_000)));
+        over_obs.sig = yip_membership::record::sign(
+            &NatObservations::signing_body(&over_obs.cert, over_obs.seq, &over_obs.addrs),
+            &priv_,
+        );
+        assert!(!over_obs.sig_ok(), "over MAX_NAT_OBS must fail sig_ok");
+        // Wire payload declaring n = MAX_NAT_OBS + 1 must not decode.
+        let mut over_buf = Vec::new();
+        let mut cert_bytes = Vec::new();
+        over_obs.cert.encode(&mut cert_bytes);
+        over_buf.push(Tag::NatObs as u8);
+        over_buf.push(0); // seen = None
+        over_buf.extend_from_slice(&(cert_bytes.len() as u16).to_be_bytes());
+        over_buf.extend_from_slice(&cert_bytes);
+        over_buf.extend_from_slice(&over_obs.seq.to_be_bytes());
+        over_buf.push((MAX_NAT_OBS + 1) as u8);
+        for a in &over_obs.addrs {
+            put_addr(&mut over_buf, a);
+        }
+        over_buf.extend_from_slice(&over_obs.sig);
+        assert_eq!(decode(&over_buf), None, "over MAX_NAT_OBS must not decode");
     }
 }

@@ -8596,4 +8596,52 @@ mod tests {
         let mut err_out = Vec::new();
         assert!(mdns_status(&mut q_err, false, &mut err_out).is_err());
     }
+
+    #[test]
+    fn get_status_omits_unavailable_nat_and_includes_available_nat() {
+        let mut pm = crate::peer_manager::testutil::test_peer_manager();
+        let start = Instant::now();
+        match dispatch_cmd(&mut pm, ControlCmd::Status, "yip0", start) {
+            ControlResponse::Status { nat, .. } => {
+                assert!(nat.is_none(), "no relay -> unavailable -> nat must be None");
+            }
+            other => panic!("expected Status, got {other:?}"),
+        }
+        let kp = yip_crypto::generate_keypair();
+        let mut pm_with_relay = PeerManager::new(
+            kp.private,
+            kp.public,
+            &[],
+            crate::mode::TunnelMode::L3Tun,
+            Some(Box::new(
+                crate::rendezvous::ConfiguredServerRendezvous::new(
+                    "198.51.100.1:51821".parse().unwrap(),
+                ),
+            )),
+            None,
+            false,
+        );
+        <PeerManager as yip_io::poll::Dispatch>::tick(&mut pm_with_relay, 1_000, &mut Vec::new());
+        match dispatch_cmd(&mut pm_with_relay, ControlCmd::Status, "yip0", start) {
+            ControlResponse::Status { nat, .. } => {
+                assert!(
+                    nat.is_some(),
+                    "with relay configured, nat status must be Some"
+                );
+            }
+            other => panic!("expected Status, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn nat_status_returns_daemon_error_message() {
+        let mut out = Vec::new();
+        let err = nat_status(
+            &mut |_| Ok(ControlResponse::err("nat subsystem unavailable")),
+            false,
+            &mut out,
+        )
+        .unwrap_err();
+        assert_eq!(err.to_string(), "nat subsystem unavailable");
+    }
 }

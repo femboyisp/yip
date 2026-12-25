@@ -946,7 +946,7 @@ impl PeerManager {
     }
 
     /// Whether `dg` is data whose header names a session of peer `idx`'s.
-    fn is_data_of(&self, idx: usize, dg: &[u8]) -> bool {
+    pub(super) fn is_data_of(&self, idx: usize, dg: &[u8]) -> bool {
         match &self.peers[idx].state {
             PeerSessionState::Established(epochs) if dg[0] != PacketType::Control as u8 => {
                 epochs.may_open(dg)

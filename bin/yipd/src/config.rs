@@ -6590,4 +6590,11 @@ local_public=0000000000000000000000000000000000000000000000000000000000000002
             "{err}"
         );
     }
+
+    #[test]
+    fn nat_port_prediction_parses_on_and_off() {
+        assert!(parse_min_config("").nat_port_prediction);
+        assert!(!parse_min_config("nat_port_prediction = off\n").nat_port_prediction);
+        assert!(parse_min_config("nat_port_prediction = on\n").nat_port_prediction);
+    }
 }

@@ -507,6 +507,57 @@ exclude_re = [
     #       that enters run_sharded directly would miss it.
     "crates/yip-io/src/bpf\\.rs:.*replace (bpf_prog_id -> io::Result<u32>|XdpRedirectFilter::prog_id -> Option<u32>) with ",
     "bin/yipd/src/sharding\\.rs:.*replace XdpCoordinator::handle_term with \\(\\)",
+    # 68. yip-io send_error & uring poll_once:
+    #     - `note_dropped` `!=` -> `==` only gates a rate-limited `eprintln!`
+    #       diagnostic line to stderr; `count_dropped` runs unconditionally above it.
+    #     - `UringDriver::poll_once -> Ok(())` causes event-loop tests to spin
+    #       until the 240 s mutant timeout (already caught by timeout).
+    "crates/yip-io/src/send_error\\.rs:.*replace != with == in note_dropped",
+    "crates/yip-io/src/uring\\.rs:.*replace UringDriver::poll_once -> io::Result<\\(\\)> with Ok\\(\\(\\)\\)",
+    # 69. yip-io DropReason::Buffer remainder arithmetic: `count_dropped` updates
+    #     a process-global atomic counter shared across parallel unit tests, so
+    #     tests can only assert a lower bound (`after >= before + expected`).
+    #     Mutations that inflate the remainder (`-` -> `+`, `-=` -> `+=` or `/=`)
+    #     only affect that diagnostic counter and cannot be caught without
+    #     serializing all yip-io tests.
+    "crates/yip-io/src/poll\\.rs:.*replace - with \\+ in send_run_plain",
+    "crates/yip-io/src/uring\\.rs:.*replace -= with (\\+=|/=) in UringDriver::queue_udp_sends",
+    "crates/yip-io/src/uring\\.rs:.*replace -= with \\+= in UringDriver::queue_udp_batch_tagged",
+    # 70. Batch 3 equivalent / live-daemon-loop exclusions:
+    #     - `PeerManager::tick_dispatch`: `n < MAX_INIT_REFRESHES` -> `<=` is
+    #       equivalent because `refresh_init` enforces `self.refreshes >= MAX_INIT_REFRESHES`
+    #       and returns an error without mutating state.
+    #     - `sharding::run_sharded`, `tunnel::run`, and `XdpCoordinator::install`:
+    #       live TUN / AF_XDP daemon loops covered by netns integration tests
+    #       (see #66 and #67 above; `install -> 0` spins to the 240 s timeout).
+    "bin/yipd/src/peer_manager/mod\\.rs:.*replace < with <= in PeerManager::tick_dispatch",
+    "bin/yipd/src/sharding\\.rs:.*in run_sharded",
+    "bin/yipd/src/sharding\\.rs:.*replace <impl crate::xdp_switch::SwitchOps for XdpCoordinator>::install -> usize with 0",
+    "bin/yipd/src/tunnel\\.rs:.*in run",
+    # 71. Batch 3 mutants (5) timeouts & equivalent/env-dependent exclusions:
+    #     - `xdp_switch.rs` `sockets_per_shard` / `serve`: already caught by
+    #       the 240 s mutant timeout (channel/thread deadlock).
+    #     - `handshake_init_core` `self.local_pub < self.peers[idx].pubkey` -> `<=`:
+    #       equivalent because a node can never add itself as a peer.
+    #     - `tick_nat` `is_local` closure (lines 347-350): inspects host
+    #       `interface_ips()` for unspecified bind addresses; covered by netns
+    #       NAT tests (`run-netns-nat-types.sh`).
+    "bin/yipd/src/xdp_switch\\.rs:.*replace sockets_per_shard -> Vec<Option<P>> with ",
+    "bin/yipd/src/xdp_switch\\.rs:.*replace \\|\\| with && in serve",
+    "bin/yipd/src/peer_manager/handshake\\.rs:.*replace < with <= in PeerManager::handshake_init_core",
+    "bin/yipd/src/peer_manager/nat\\.rs:(347|348|349|350):.*in PeerManager::tick_nat",
+    # 72. Batch 3 mutants (6) equivalent / log-only exclusions:
+    #     - `nat_reopen` `self.local_pub < pk` -> `<=`: equivalent because a
+    #       node can never be its own peer.
+    #     - `nat_evaluate` line 946 `&& !self.nat.both_symmetric_logged`: only
+    #       gates a one-time diagnostic `eprintln!`.
+    "bin/yipd/src/peer_manager/nat\\.rs:.*replace < with <= in PeerManager::nat_reopen",
+    "bin/yipd/src/peer_manager/nat\\.rs:946:.*in PeerManager::nat_evaluate",
+    # 73. Batch 3 mutants (7) timeouts:
+    #     - `RoamState::fresh_id` (`delete !`) and `challenge_id` (`-> 0|1`)
+    #       cause the unique-ID draw loop to spin until the 240 s timeout.
+    "bin/yipd/src/peer_manager/roam\\.rs:.*delete ! in RoamState::fresh_id",
+    "bin/yipd/src/peer_manager/roam\\.rs:.*replace challenge_id -> u16 with (0|1)",
 ]
 
 skip_calls = ["reserve"]

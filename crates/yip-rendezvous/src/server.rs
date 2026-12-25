@@ -3426,4 +3426,114 @@ mod tests {
         s.handle(src, Message::RegisterSigned { record: renewed }, 3, 0);
         assert!(lookup(&mut s, 4).is_empty());
     }
+
+    #[test]
+    fn nat_obs_expiry_seq_caps_and_remove_network_boundaries() {
+        let (mut s, rec, src, asker) = cache_relay();
+        // nat_caps getter round-trips
+        let caps = NatCaps {
+            alt_port: Some(51822),
+            alt_ip: Some("198.51.100.2".parse().unwrap()),
+        };
+        s.set_nat_caps(caps);
+        assert_eq!(s.nat_caps(), caps);
+
+        // Store seq=2, then duplicate seq=2 must not overwrite it.
+        let a1 = addr("198.51.100.1:20002");
+        let a2 = addr("198.51.100.1:20099");
+        s.handle(
+            src,
+            Message::NatObs {
+                seen: None,
+                obs: Box::new(obs_of_11(2, &[a1])),
+            },
+            1,
+            0,
+        );
+        s.handle(
+            src,
+            Message::NatObs {
+                seen: None,
+                obs: Box::new(obs_of_11(2, &[a2])),
+            },
+            2,
+            0,
+        );
+        let out = s.handle(asker, Message::Lookup { node: rec.node_id }, 3, 0);
+        let got = nat_obs_sent(&out);
+        assert_eq!(got.len(), 1);
+        assert_eq!(got[0].2, vec![a1], "equal seq must not overwrite");
+
+        // Exact expiry boundary (now_ms == expiry_ms = REG_TTL_MS):
+        // store_nat_obs rejects, and same-addr re-register drops prior nat_obs.
+        let expiry = REG_TTL_MS;
+        s.handle(
+            src,
+            Message::NatObs {
+                seen: None,
+                obs: Box::new(obs_of_11(3, &[a2])),
+            },
+            expiry,
+            0,
+        );
+        let reg_key = (Some(NET_A), rec.node_id);
+        assert_eq!(
+            s.nat_obs.get(&reg_key).map(|o| o.seq),
+            Some(2),
+            "store_nat_obs at exact expiry must be rejected"
+        );
+        let ca = SigningKey::from_bytes(&[1; 32]);
+        let sign11 = SigningKey::from_bytes(&[11; 32]);
+        let rec2 = build_signed_record(rec.cert.clone(), vec![], 5, &sign11.to_bytes());
+        s.handle(src, Message::RegisterSigned { record: rec2 }, expiry, 0);
+        assert!(
+            !s.nat_obs.contains_key(&reg_key),
+            "re-registering at exact expiry must drop prior nat_obs"
+        );
+
+        // remove_network drops only the removed network's nat_obs (keeps NET_B).
+        s.handle(
+            src,
+            Message::NatObs {
+                seen: None,
+                obs: Box::new(obs_of_11(4, &[a1])),
+            },
+            expiry + 1,
+            0,
+        );
+        let ca_b = SigningKey::from_bytes(&[2; 32]);
+        let sign_b = SigningKey::from_bytes(&[22; 32]);
+        let cert_b = mk_cert(&ca_b, [22; 32], sign_b.verifying_key().to_bytes(), NET_B);
+        let rec_b = build_signed_record(cert_b.clone(), vec![], 1, &sign_b.to_bytes());
+        let src_b = addr("192.0.2.99:5000");
+        s.set_network_roots(NET_B, vec![ca_b.verifying_key().to_bytes()]);
+        s.handle(
+            src_b,
+            Message::RegisterSigned {
+                record: rec_b.clone(),
+            },
+            expiry + 1,
+            0,
+        );
+        let obs_b = NatObservations::sign(cert_b, 1, &[a2], &sign_b.to_bytes());
+        s.handle(
+            src_b,
+            Message::NatObs {
+                seen: None,
+                obs: Box::new(obs_b),
+            },
+            expiry + 2,
+            0,
+        );
+        let key_b = (Some(NET_B), rec_b.node_id);
+        assert!(s.nat_obs.contains_key(&reg_key));
+        assert!(s.nat_obs.contains_key(&key_b));
+        s.remove_network(&NET_A);
+        assert!(!s.nat_obs.contains_key(&reg_key));
+        assert!(s.nat_obs.contains_key(&key_b));
+        // sweep evicts expired nat_obs too
+        s.sweep(expiry + 1 + REG_TTL_MS);
+        assert!(s.nat_obs.is_empty());
+        let _ = ca;
+    }
 }

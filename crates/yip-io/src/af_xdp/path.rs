@@ -5766,4 +5766,32 @@ mod tests {
         c.kernel[1][0].store(1, Ordering::Relaxed);
         assert_eq!(c.kernel_totals().rx_dropped, 8);
     }
+
+    #[test]
+    fn xdp_counters_program_state_roundtrips_and_open_rejects_short_counters() {
+        let c = XdpCounters::new(1);
+        assert_eq!(c.program_state(), PROGRAM_UNKNOWN);
+        c.set_program_state(PROGRAM_ATTACHED);
+        assert_eq!(c.program_state(), PROGRAM_ATTACHED);
+        c.set_program_state(PROGRAM_GONE);
+        assert_eq!(c.program_state(), PROGRAM_GONE);
+        c.set_program_state(PROGRAM_UNKNOWN);
+        assert_eq!(c.program_state(), PROGRAM_UNKNOWN);
+
+        let err = open_xdp_data_path_counting(
+            "lo",
+            2,
+            None,
+            0,
+            "127.0.0.1:0".parse().unwrap(),
+            false,
+            cfg(8, 2048),
+            Arc::new(XdpCounters::new(1)),
+            &super::super::BusyRetry::STARTUP,
+            &|| false,
+        )
+        .err()
+        .expect("counters for 1 shard must be rejected when opening 2 shards");
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+    }
 }

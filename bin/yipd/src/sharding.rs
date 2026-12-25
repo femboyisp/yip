@@ -6251,4 +6251,25 @@ mod tests {
             "{e}"
         );
     }
+
+    #[test]
+    fn egress_pool_size_reads_env() {
+        let orig_pool = std::env::var_os("YIP_EGRESS_POOL");
+        let orig_size = std::env::var_os("YIP_EGRESS_POOL_SIZE");
+        std::env::remove_var("YIP_EGRESS_POOL");
+        std::env::remove_var("YIP_EGRESS_POOL_SIZE");
+        assert_eq!(egress_pool_size(), None);
+        std::env::set_var("YIP_EGRESS_POOL", "1");
+        assert_eq!(egress_pool_size(), Some(4));
+        std::env::set_var("YIP_EGRESS_POOL_SIZE", "7");
+        assert_eq!(egress_pool_size(), Some(7));
+        match orig_pool {
+            Some(v) => std::env::set_var("YIP_EGRESS_POOL", v),
+            None => std::env::remove_var("YIP_EGRESS_POOL"),
+        }
+        match orig_size {
+            Some(v) => std::env::set_var("YIP_EGRESS_POOL_SIZE", v),
+            None => std::env::remove_var("YIP_EGRESS_POOL_SIZE"),
+        }
+    }
 }

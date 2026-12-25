@@ -12490,3 +12490,321 @@ fn an_xdp_set_goes_to_the_switch_or_back_to_the_dispatch() {
     assert!(switch_rx.try_recv().is_err(), "a bad mode is not forwarded");
     drop(answers);
 }
+
+#[test]
+fn follow_next_path_guards_tag_relay_and_on_relay() {
+    let direct_ep: SocketAddr = "198.51.100.42:4000".parse().unwrap();
+    // 1. Mismatched conn_tag: must stay on relay.
+    let (mut pm, _local, _peer, tag) = established_relay_pm(100);
+    pm.peers[0].next_path = Some(super::NextPath {
+        conn_tag: tag ^ 1,
+        relay: false,
+        addr: direct_ep,
+    });
+    pm.follow_next_path(0, true, 200);
+    assert!(pm.peers[0].relay, "wrong conn_tag must not move off relay");
+
+    // 2. next_path.relay == true: must stay on relay.
+    let (mut pm, _local, _peer, tag) = established_relay_pm(100);
+    pm.peers[0].next_path = Some(super::NextPath {
+        conn_tag: tag,
+        relay: true,
+        addr: direct_ep,
+    });
+    pm.follow_next_path(0, true, 200);
+    assert!(pm.peers[0].relay, "relay next_path must not move off relay");
+
+    // 3. Peer not currently on relay: must not alter endpoint or relay state.
+    let (mut pm, _local, _peer, tag) = established_relay_pm(100);
+    let orig_ep: SocketAddr = "198.51.100.1:4000".parse().unwrap();
+    pm.peers[0].relay = false;
+    pm.set_endpoint(0, Some(orig_ep));
+    pm.peers[0].next_path = Some(super::NextPath {
+        conn_tag: tag,
+        relay: false,
+        addr: direct_ep,
+    });
+    pm.follow_next_path(0, true, 200);
+    assert_eq!(pm.peers[0].endpoint, Some(orig_ep));
+}
+
+#[test]
+fn install_epoch_defers_only_unconfirmed_direct_for_established_relayed_peer() {
+    let direct_ep: SocketAddr = "198.51.100.55:4433".parse().unwrap();
+    let make_est = || {
+        let a = generate_keypair();
+        let b = generate_keypair();
+        let mut ini = yip_crypto::Handshake::initiator(&a.private, &b.public).unwrap();
+        let mut rsp = yip_crypto::Handshake::responder(&b.private).unwrap();
+        let msg1 = ini.write_message(&[]).unwrap();
+        rsp.read_message(&msg1).unwrap();
+        let msg2 = rsp.write_message(&[]).unwrap();
+        ini.read_message(&msg2).unwrap();
+        let cb = ini.channel_binding();
+        let (auth_key, hp_key) = crate::wire_glue::derive_wire_keys(&cb);
+        let (raw_send_key, raw_recv_key) = ini.raw_split_keys();
+        let (init_ctrl, resp_ctrl) = crate::control_codec::derive_control_keys(&auth_key);
+        crate::handshake::Established {
+            session: ini.into_session().unwrap(),
+            auth_key,
+            hp_key,
+            raw_send_key,
+            raw_recv_key,
+            ctrl_codec: crate::control_codec::ControlCodec::new(init_ctrl, resp_ctrl),
+            ctrl_send_nonce: 0,
+            ctrl_replay: yip_crypto::ReplayWindow::new(),
+        }
+    };
+
+    // confirmed == true -> must NOT defer (updates endpoint immediately).
+    let (mut pm, _local, peer_kp, _tag) = established_relay_pm(100);
+    pm.install_epoch(
+        &peer_kp.public,
+        make_est(),
+        Some(direct_ep),
+        200,
+        true,
+        false,
+    );
+    assert!(pm.peers[0].next_path.is_none());
+    assert_eq!(pm.peers[0].endpoint, Some(direct_ep));
+
+    // relay == true -> must NOT defer.
+    let (mut pm, _local, peer_kp, _tag) = established_relay_pm(100);
+    pm.install_epoch(
+        &peer_kp.public,
+        make_est(),
+        Some(direct_ep),
+        200,
+        false,
+        true,
+    );
+    assert!(pm.peers[0].next_path.is_none());
+
+    // self.peers[idx].relay == false -> must NOT defer.
+    let (mut pm, _local, peer_kp, _tag) = established_relay_pm(100);
+    pm.peers[0].relay = false;
+    pm.install_epoch(
+        &peer_kp.public,
+        make_est(),
+        Some(direct_ep),
+        200,
+        false,
+        false,
+    );
+    assert!(pm.peers[0].next_path.is_none());
+    assert_eq!(pm.peers[0].endpoint, Some(direct_ep));
+
+    // state != Established -> must NOT defer.
+    let (mut pm, _local, peer_kp, _tag) = established_relay_pm(100);
+    pm.peers[0].state = PeerSessionState::Idle;
+    pm.install_epoch(
+        &peer_kp.public,
+        make_est(),
+        Some(direct_ep),
+        200,
+        false,
+        false,
+    );
+    assert!(pm.peers[0].next_path.is_none());
+    assert_eq!(pm.peers[0].endpoint, Some(direct_ep));
+}
+
+#[test]
+fn remove_peer_shifts_and_clears_tick_owners() {
+    let mut pm = test_peer_manager();
+    let kp0 = generate_keypair();
+    let kp1 = generate_keypair();
+    let kp2 = generate_keypair();
+    for kp in [&kp0, &kp1, &kp2] {
+        pm.add_peer(PeerConfig {
+            public_key: kp.public,
+            endpoint: None,
+            alias: None,
+            kem: None,
+            pq_public_key: None,
+        })
+        .unwrap();
+    }
+    let i0 = pm.index_of_pubkey(&kp0.public).unwrap();
+    let i1 = pm.index_of_pubkey(&kp1.public).unwrap();
+    let i2 = pm.index_of_pubkey(&kp2.public).unwrap();
+    pm.tick_owners = vec![Some(i0), Some(i1), Some(i2), None];
+    pm.remove_peer(&kp1.public).unwrap();
+    assert_eq!(pm.tick_owners, vec![Some(i0), None, Some(i2 - 1), None]);
+}
+
+#[test]
+fn on_udp_routes_primary_rdv_and_nat_probe_sources_cleanly() {
+    let psk = [0x42u8; 32];
+    let key = yip_obf::derive_key(&psk);
+
+    // 1. Kills `&&` -> `||`: when `src` is in BOTH `nat_probe_addrs` and
+    //    `rdv_server_addrs`, `(true && false)` must take the `else if` rdv
+    //    branch (not the NAT-probe-only `if` branch, which would fall through
+    //    to peer dispatch and increment `dropped_packets`).
+    let (mut pm, _local, _peer_kp, _tag) = established_relay_pm(100);
+    pm.set_obf_psk(Some(psk));
+    let rdv = pm.server_addr();
+    pm.set_nat_probe_addrs(vec![rdv]);
+    let drops_before = pm.metrics.snapshot(&[]).traffic.dropped_packets;
+    let mut nf = Vec::new();
+    yip_rendezvous::encode(
+        &yip_rendezvous::Message::NotFound { node: [9; 16] },
+        &mut nf,
+    );
+    let wire = yip_obf::obfuscate(&key, yip_obf::RDV_TYPE, &nf, 0).unwrap();
+    let _ = pm.on_udp(rdv, &wire, 200);
+    assert_eq!(
+        pm.metrics.snapshot(&[]).traffic.dropped_packets,
+        drops_before,
+        "NotFound from primary rdv must hit on_rdv even if rdv is in nat_probe_addrs"
+    );
+
+    // 2. Kills `delete !`: an obfuscated Reflected from an alternate probe
+    //    address (in `nat_probe_addrs`, NOT in `rdv_server_addrs`) must be
+    //    handed to `on_nat_datagram` rather than dropped as unknown peer traffic.
+    let (mut pm, _local, _peer_kp, _tag) = established_relay_pm(100);
+    pm.set_obf_psk(Some(psk));
+    let alt_port: SocketAddr = "198.51.100.61:51821".parse().unwrap();
+    pm.set_nat_probe_addrs(vec![alt_port]);
+    pm.nat.prober.set_server(Some(alt_port), 100);
+    let mut probe_msgs = Vec::new();
+    pm.nat
+        .prober
+        .poll(100, &|_| false, &|_| false, &mut probe_msgs);
+    let probe_txid = probe_msgs
+        .into_iter()
+        .find_map(|(dst, msg)| {
+            (dst == alt_port).then_some(match msg {
+                yip_rendezvous::Message::Reflect { txid, .. } => Some(txid),
+                _ => None,
+            })?
+        })
+        .expect("prober emitted Reflect to alt_port");
+    let drops_before = pm.metrics.snapshot(&[]).traffic.dropped_packets;
+    let mut refl = Vec::new();
+    yip_rendezvous::encode(
+        &yip_rendezvous::Message::Reflected {
+            txid: probe_txid,
+            applied: 0,
+            observed: "203.0.113.1:12345".parse().unwrap(),
+            other_port: None,
+            other_ip: None,
+        },
+        &mut refl,
+    );
+    let wire2 = yip_obf::obfuscate(&key, yip_obf::RDV_TYPE, &refl, 0).unwrap();
+    let _ = pm.on_udp(alt_port, &wire2, 201);
+    assert_eq!(
+        pm.metrics.snapshot(&[]).traffic.dropped_packets,
+        drops_before,
+        "Reflected from alt_port must be consumed by on_nat_datagram, not dropped"
+    );
+}
+
+#[test]
+fn record_next_epoch_install_shard_epoch_and_is_data_of_guards() {
+    let direct_ep: SocketAddr = "198.51.100.88:51820".parse().unwrap();
+    let conf_ep: SocketAddr = "198.51.100.89:51820".parse().unwrap();
+
+    // Helper: install a next epoch on an established peer
+    let make_next = |pm: &mut PeerManager, peer_pk: &[u8; 32], ep: SocketAddr| {
+        let a = generate_keypair();
+        let b = generate_keypair();
+        let mut ini = yip_crypto::Handshake::initiator(&a.private, &b.public).unwrap();
+        let mut rsp = yip_crypto::Handshake::responder(&b.private).unwrap();
+        let m1 = ini.write_message(&[]).unwrap();
+        rsp.read_message(&m1).unwrap();
+        let m2 = rsp.write_message(&[]).unwrap();
+        ini.read_message(&m2).unwrap();
+        let cb = ini.channel_binding();
+        let (auth_key, hp_key) = crate::wire_glue::derive_wire_keys(&cb);
+        let (raw_send_key, raw_recv_key) = ini.raw_split_keys();
+        let (init_ctrl, resp_ctrl) = crate::control_codec::derive_control_keys(&auth_key);
+        let tag = conn_tag_from_keys(&auth_key, &hp_key);
+        let est = crate::handshake::Established {
+            session: ini.into_session().unwrap(),
+            auth_key,
+            hp_key,
+            raw_send_key,
+            raw_recv_key,
+            ctrl_codec: crate::control_codec::ControlCodec::new(init_ctrl, resp_ctrl),
+            ctrl_send_nonce: 0,
+            ctrl_replay: yip_crypto::ReplayWindow::new(),
+        };
+        pm.install_epoch(peer_pk, est, Some(ep), 200, false, false);
+        tag
+    };
+
+    // 1. record_next_epoch with mismatched next_path.conn_tag -> falls back to peer.relay (true)
+    let (mut pm, _local, peer_kp, _old_tag) = established_relay_pm(100);
+    pm.num_shards = 2;
+    let next_tag = make_next(&mut pm, &peer_kp.public, direct_ep);
+    pm.peers[0].next_path = Some(super::NextPath {
+        conn_tag: next_tag ^ 1,
+        relay: false,
+        addr: direct_ep,
+    });
+    pm.shard_msgs.clear();
+    pm.record_next_epoch(0);
+    let msg1 = pm
+        .shard_msgs
+        .iter()
+        .find_map(|m| match m {
+            crate::sharding::ShardMsg::SessionEpoch(e) => Some(e),
+            _ => None,
+        })
+        .expect("SessionEpoch emitted");
+    assert!(
+        msg1.relay,
+        "mismatched next_path tag must keep peer.relay=true"
+    );
+
+    // 2. record_next_epoch with matching tag and np.relay == true on non-relayed peer -> relay == true
+    pm.peers[0].relay = false;
+    pm.peers[0].next_path = Some(super::NextPath {
+        conn_tag: next_tag,
+        relay: true,
+        addr: direct_ep,
+    });
+    pm.shard_msgs.clear();
+    pm.record_next_epoch(0);
+    let msg2 = pm
+        .shard_msgs
+        .iter()
+        .find_map(|m| match m {
+            crate::sharding::ShardMsg::SessionEpoch(e) => Some(e),
+            _ => None,
+        })
+        .expect("SessionEpoch emitted");
+    assert!(
+        msg2.relay,
+        "np.relay=true must emit relay=true even when peer.relay=false"
+    );
+
+    // 3. install_shard_epoch preserves confirmed_endpoint when endpoint matches (kills `==` -> `!=`)
+    let mut worker = test_peer_manager();
+    worker.num_shards = 2;
+    worker.set_shard_id(1);
+    let mut epoch_msg = msg2.clone();
+    epoch_msg.endpoint = Some(direct_ep);
+    epoch_msg.confirmed_endpoint = Some(conf_ep);
+    epoch_msg.confirmed = true;
+    epoch_msg.relay = false;
+    worker.install_shard_epoch(&epoch_msg, 300);
+    let widx = worker.index_of_pubkey(&peer_kp.public).unwrap();
+    assert_eq!(worker.peers[widx].confirmed_endpoint, Some(conf_ep));
+
+    // 4. is_data_of returns false on Control and true on matching Data header
+    let (pm_d, _l, _p, tag_d) = established_relay_pm(100);
+    let mut ctrl_dg = vec![PacketType::Control as u8; 40];
+    ctrl_dg[1..9].copy_from_slice(&tag_d.to_le_bytes());
+    assert!(!pm_d.is_data_of(0, &ctrl_dg));
+    // Data packet sealed by the peer's own DataPlane passes may_open -> is_data_of == true
+    let mut data_dg = vec![PacketType::Data as u8; 40];
+    data_dg[1..9].copy_from_slice(&tag_d.to_le_bytes());
+    if let PeerSessionState::Established(ref epochs) = pm_d.peers[0].state {
+        assert_eq!(pm_d.is_data_of(0, &data_dg), epochs.may_open(&data_dg));
+    }
+}
