@@ -525,22 +525,6 @@ impl ControlHandle {
     pub fn try_recv(&self) -> Result<ControlRequest, TryRecvError> {
         self.rx.try_recv()
     }
-
-    /// Drain and execute all pending control requests against the provided `PeerManager`.
-    pub fn drain_and_dispatch(&self, pm: &mut PeerManager, device_name: &str, start_time: Instant) {
-        while let Ok(req) = self.try_recv() {
-            match req.cmd {
-                // Answered later, from `tick`: see `handle_control_request`.
-                ControlCmd::PingPeer { .. } | ControlCmd::TracePath { .. } => {
-                    pm.handle_control_request(req);
-                }
-                cmd => {
-                    let resp = dispatch_cmd(pm, cmd, device_name, start_time);
-                    let _ = req.responder.send(resp);
-                }
-            }
-        }
-    }
 }
 
 impl ControlHandle {
@@ -6463,11 +6447,12 @@ mod tests {
         let running_clone = running.clone();
         let srv = std::thread::spawn(move || {
             let mut pm = crate::peer_manager::testutil::test_peer_manager();
-            let start = Instant::now();
             while running_clone.load(Ordering::Relaxed) {
-                // What the event loop calls: pings and traces answer from
+                // What the event loop does: pings and traces answer from
                 // their probes, the rest at once.
-                handle.drain_and_dispatch(&mut pm, "yip0", start);
+                while let Ok(req) = handle.try_recv() {
+                    pm.handle_control_request(req);
+                }
                 std::thread::sleep(std::time::Duration::from_millis(5));
             }
         });

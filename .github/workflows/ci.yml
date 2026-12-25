@@ -3,12 +3,15 @@ name: CI
 on:
   push:
     branches: [main]
-    paths-ignore:
-      - 'crates/yip-bench/RESULTS.md'
-      - 'crates/yip-bench/wan/results/**'
-      - 'assets/**'
-      - '**.md'
-      - 'docs/**'
+    # Docs only. CONTRIBUTING.md counts as code: a test reads it.
+    paths:
+      - '**'
+      - '!crates/yip-bench/RESULTS.md'
+      - '!crates/yip-bench/wan/results/**'
+      - '!assets/**'
+      - '!**.md'
+      - '!docs/**'
+      - 'CONTRIBUTING.md'
   pull_request:
   workflow_dispatch:
 
@@ -45,7 +48,8 @@ jobs:
           if [ "${{ github.event_name }}" = pull_request ] &&
              files="$(git diff --name-only --no-renames "origin/${{ github.base_ref }}...HEAD")" &&
              [ -n "$files" ] &&
-             ! grep -qvE '^(crates/yip-bench/RESULTS\.md|crates/yip-bench/wan/results/|assets/|docs/)|\.md$' <<<"$files"; then
+             ! grep -qvE '^(crates/yip-bench/RESULTS\.md|crates/yip-bench/wan/results/|assets/|docs/)|\.md$' <<<"$files" &&
+             ! grep -qxF CONTRIBUTING.md <<<"$files"; then
             code=false
           fi
           echo "code=$code" | tee -a "$GITHUB_OUTPUT"
@@ -69,10 +73,12 @@ jobs:
           fi
 
   # A docs-only pull request still has its yipd configs checked against the
-  # parser (#567): build-test, which runs this test otherwise, is skipped.
+  # parser (#567), and its benchmark figures against the measured data:
+  # build-test, which runs these otherwise, is skipped. It runs too when the
+  # `changes` job failed, as the other gated jobs do.
   docs-config-keys:
     needs: changes
-    if: needs.changes.outputs.code != 'true'
+    if: ${{ !cancelled() && (needs.changes.result != 'success' || needs.changes.outputs.code != 'true') }}
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
@@ -94,6 +100,13 @@ jobs:
           sudo apt-get install -y --no-install-recommends cmake clang libclang-dev pkg-config
       - name: Every yipd config in the docs parses
         run: scripts/require-tests.sh -- cargo test -p yipd --test config_files_test
+      - name: Benchmark graphs and the wire-format diagram match the data (README, RESULTS.md, assets)
+        run: |
+          python3 crates/yip-bench/generate-graphs.py --check
+          python3 crates/yip-bench/generate-wire-format.py --check
+          python3 crates/yip-bench/tests/test_graphs.py
+          bash crates/yip-bench/wan/tests/test-check-measured.sh
+          python3 crates/yip-bench/wan/check_measured.py
 
   build-test:
     needs: changes

@@ -2073,6 +2073,10 @@ impl XdpCoordinator {
             return;
         }
         self.term_handled = true;
+        // `tunnel::run` installed the handlers already; this covers a caller
+        // that enters `run_sharded` directly. A second install changes
+        // nothing, so a signal that came during start-up still has its
+        // second signal end the process at once.
         if let Err(e) = yip_io::signal::install() {
             eprintln!(
                 "yipd: warning: driver=xdp: cannot handle SIGTERM/SIGINT ({e}); \
@@ -2452,11 +2456,12 @@ pub fn run_sharded(config: Config, num_shards: usize) -> io::Result<()> {
     let mut xdp_summary: Option<XdpSummary> = None;
     // Why AF_XDP is not in use when its setup failed at startup (#564).
     let mut xdp_inactive: Option<String> = None;
-    // The program and netlink thread are held by the coordinator until
-    // every shard has stopped: dropping them detaches the program and stops
-    // the thread. A SIGTERM or SIGINT stops the shards (and so reaches these
-    // drops) instead of killing the process with the program still attached.
-    // `yipctl xdp set` reaches the coordinator through shard 0 (#564).
+    // The coordinator holds the program and the netlink thread: dropping it
+    // detaches the program and stops the thread. It serves `yipctl xdp set`,
+    // which reaches it through shard 0 (#564), until the shards stop, and is
+    // dropped before they are joined: once every shard has finished, or at
+    // once after a SIGTERM or SIGINT, so a signal detaches the program
+    // instead of the process ending with it attached.
     let mut xdp_coord = None;
     let mut xdp_cmd_rxs: Vec<Option<std::sync::mpsc::Receiver<ShardXdpCmd>>> =
         (0..num_shards).map(|_| None).collect();
@@ -5780,6 +5785,10 @@ mod tests {
 
     #[test]
     fn the_coordinator_counts_shards_that_did_not_close_their_sockets() {
+        // Reads the process-wide stop flag (`stopping()`).
+        let _flag = SHUTDOWN_FLAG
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         use crate::xdp_switch::SwitchOps;
         let (mut coord, rxs) = coordinator(2);
         let threads: Vec<_> = rxs.into_iter().map(acks).collect();
@@ -5835,6 +5844,10 @@ mod tests {
 
     #[test]
     fn installing_nothing_tells_every_shard_and_waits_for_each() {
+        // Reads the process-wide stop flag (`stopping()`).
+        let _flag = SHUTDOWN_FLAG
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         use crate::xdp_switch::SwitchOps;
         let (mut coord, rxs) = coordinator(2);
         coord.ifname = Some("a0".to_string());
@@ -5874,7 +5887,12 @@ mod tests {
 
     #[test]
     fn detaching_with_nothing_attached_succeeds_and_forgets_the_program_state() {
+        // Reads the process-wide stop flag (`stopping()`).
+        let _flag = SHUTDOWN_FLAG
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         use crate::xdp_switch::SwitchOps;
+        reset_shutdown();
         let (mut coord, _rxs) = coordinator(1);
         coord
             .counters
@@ -5885,6 +5903,23 @@ mod tests {
             yip_io::af_xdp::PROGRAM_UNKNOWN
         );
         assert!(!coord.stopping());
+    }
+
+    /// A switch stops with the shards: the coordinator sees a shutdown
+    /// request.
+    #[test]
+    fn the_coordinator_stops_on_a_shutdown_request() {
+        let _flag = SHUTDOWN_FLAG
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        use crate::xdp_switch::SwitchOps;
+        reset_shutdown();
+        let (coord, _rxs) = coordinator(1);
+        assert!(!coord.stopping());
+        request_shutdown();
+        let stopped = coord.stopping();
+        reset_shutdown();
+        assert!(stopped, "a shutdown request stops a switch");
     }
 
     #[test]

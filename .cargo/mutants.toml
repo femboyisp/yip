@@ -50,19 +50,6 @@
 #    either way. Whether the call happens (mutant) or is skipped (original),
 #    the appended repair-symbol count is 0 in both cases: identical output.
 #
-# 7. `replace < with > in FecReassembler::push` (yip-transport/src/fec.rs
-#    ~line 249) -- `if state.shards.len() < state.k { return None; }`. This
-#    branch (len > k) is unreachable in every reachable execution: `push`
-#    accepts at most one new distinct symbol_index per call, decode is
-#    attempted as soon as `shards.len()` first reaches `state.k`, and RS-v1's
-#    Cauchy/P+Q generator rows are MDS (proven in `rs.rs`'s
-#    `exhaustive_k_of_k_plus_r_decodes_both_schemes` and
-#    `pq_recovers_every_two_erasures`): ANY `k` distinct row indices (source
-#    unit vectors and/or repair rows, keyed by the HashMap so duplicates never
-#    accumulate) form an invertible submatrix. So decode always succeeds the
-#    instant `shards.len()` reaches `k`, `state.done` is set, and the
-#    done-check at the top of `push` blocks any further growth -- `len` can
-#    never exceed `k`, so `> k` and `< k` (both false) are indistinguishable.
 # 8. `replace > with >= in LossDetector::on_seen` (yip-transport/src/lossdetect.rs
 #    ~line 160) -- `if counter > self.high_counter { let gap_start =
 #    self.high_counter + 1; for c in gap_start..counter { ... } high_counter =
@@ -303,8 +290,6 @@ exclude_re = [
     "replace FecReassembler::recycle_state with ()",
     "replace FecReassembler::acquire_buffers -> ReassemblyBuffers with Default::default()",
     "replace < with <= in FecEncoder::build_with_arena",
-    "crates/yip-transport/src/fec\\.rs:90.*in FecReassembler::push",
-    "crates/yip-transport/src/fec\\.rs:94.*in FecReassembler::push",
     "replace < with <= in ObjectTable::insert",
     "replace <impl rand_core::RngCore for XorShift64>::next_u64 -> u64 with (0|1)",
     "replace < with <= in DaitaEngine::dispatch_events",
@@ -352,6 +337,9 @@ exclude_re = [
     "bin/yipd/src/peer_manager/mod\\.rs:.*replace (== with !=|\\|\\| with &&) in PeerManager::is_shard0_control_datagram",
     "bin/yipd/src/peer_manager/mod\\.rs:.*replace match guard p\\.pubkey == peer_pk with false in <impl Dispatch for PeerManager>::on_udp_batch_item",
     "crates/yip-io/src/pipeline/run\\.rs:.*replace == with != in TunOut::try_put",
+    # 51. The best-effort `Command::new("ip")` address helper in tunnel.rs:
+    #     unobservable in unprivileged unit tests (covered by the netns tests).
+    "bin/yipd/src/tunnel\\.rs:.*(in |replace )assign_mesh_addresses",
     # 52. yip-ctrl client (#370):
     #     - `<impl Write for CtrlConn>::flush -> Ok(())`: equivalent. A plain
     #       TcpStream's flush is a no-op, and rustls' StreamOwned::write already
@@ -504,16 +492,13 @@ exclude_re = [
     #       check_mode compares the status prog id with `ip -j link` and
     #       bpftool after every switch and requires a new id per switch.
     #       Their id-0 filter is known_prog_id, unit-tested.
-    #     - XdpCoordinator::handle_term installs the SIGTERM/SIGINT handler:
-    #       the script requires yipd-a to exit on SIGTERM with a status
-    #       below 128 (killed by the signal it exits 143).
-    #     - <impl SwitchOps for XdpCoordinator>::stopping -> false: it reads
-    #       SHUTDOWN, a process-wide flag no unit test can set without
-    #       stopping the others; release() reports a stop on its own, and the
-    #       SIGTERM-during-a-switch case covers it.
+    #     - XdpCoordinator::handle_term installs the SIGTERM/SIGINT handler.
+    #       Equivalent on every path yipd takes: tunnel::run installs it
+    #       before run_sharded, and yip_io::signal::install changes nothing
+    #       the second time (its signal test checks that). Only a caller
+    #       that enters run_sharded directly would miss it.
     "crates/yip-io/src/bpf\\.rs:.*replace (bpf_prog_id -> io::Result<u32>|XdpRedirectFilter::prog_id -> Option<u32>) with ",
     "bin/yipd/src/sharding\\.rs:.*replace XdpCoordinator::handle_term with \\(\\)",
-    "bin/yipd/src/sharding\\.rs:.*replace <impl .*SwitchOps for XdpCoordinator>::stopping -> bool with false",
 ]
 
 skip_calls = ["reserve"]

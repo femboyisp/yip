@@ -33,7 +33,8 @@ jobs:
           if [ "${{ github.event_name }}" = pull_request ] &&
              files="$(git diff --name-only --no-renames "origin/${{ github.base_ref }}...HEAD")" &&
              [ -n "$files" ] &&
-             ! grep -qvE '^(crates/yip-bench/RESULTS\.md|crates/yip-bench/wan/results/|assets/|docs/)|\.md$' <<<"$files"; then
+             ! grep -qvE '^(crates/yip-bench/RESULTS\.md|crates/yip-bench/wan/results/|assets/|docs/)|\.md$' <<<"$files" &&
+             ! grep -qxF CONTRIBUTING.md <<<"$files"; then
             code=false
           fi
           echo "code=$code" | tee -a "$GITHUB_OUTPUT"

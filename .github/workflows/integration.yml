@@ -4,12 +4,15 @@ on:
   pull_request:
   push:
     branches: [main]
-    paths-ignore:
-      - 'crates/yip-bench/RESULTS.md'
-      - 'crates/yip-bench/wan/results/**'
-      - 'assets/**'
-      - '**.md'
-      - 'docs/**'
+    # Docs only. CONTRIBUTING.md counts as code: a test reads it.
+    paths:
+      - '**'
+      - '!crates/yip-bench/RESULTS.md'
+      - '!crates/yip-bench/wan/results/**'
+      - '!assets/**'
+      - '!**.md'
+      - '!docs/**'
+      - 'CONTRIBUTING.md'
   workflow_dispatch:
 
 permissions:
@@ -47,7 +50,8 @@ jobs:
           if [ "${{ github.event_name }}" = pull_request ] &&
              files="$(git diff --name-only --no-renames "origin/${{ github.base_ref }}...HEAD")" &&
              [ -n "$files" ] &&
-             ! grep -qvE '^(crates/yip-bench/RESULTS\.md|crates/yip-bench/wan/results/|assets/|docs/)|\.md$' <<<"$files"; then
+             ! grep -qvE '^(crates/yip-bench/RESULTS\.md|crates/yip-bench/wan/results/|assets/|docs/)|\.md$' <<<"$files" &&
+             ! grep -qxF CONTRIBUTING.md <<<"$files"; then
             code=false
           fi
           echo "code=$code" | tee -a "$GITHUB_OUTPUT"
@@ -601,6 +605,7 @@ jobs:
           bash crates/yip-bench/wan/tests/test-af-xdp-ec2.sh
 
       - name: Run the driver=xdp runtime mode switch test (#564)
+        if: ${{ !cancelled() && steps.tools.outcome == 'success' }}
         # run-netns-xdp-switch.sh: `yipctl xdp set` switches A generic ->
         # native -> generic while iperf3 runs through the tunnel; the session
         # survives, status matches `ip link`, free UMEM chunks move under
