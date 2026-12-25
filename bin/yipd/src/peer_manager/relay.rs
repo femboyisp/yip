@@ -395,8 +395,12 @@ impl PeerManager {
         };
         // Mark this peer as relay-reached before producing any egress — but only
         // while it is not Established (anti-hijack: never re-route a live
-        // session onto the relay from an unauthenticated server message).
-        if !matches!(self.peers[idx].state, PeerSessionState::Established(_)) {
+        // session onto the relay from an unauthenticated server message), and
+        // not during a direct handshake (#568): its retries and punching stay
+        // direct. A session completed over the relay sets the flag itself.
+        if !matches!(&self.peers[idx].state, PeerSessionState::Established(_))
+            && !matches!(&self.peers[idx].state, PeerSessionState::Handshaking(h) if !h.via_relay)
+        {
             self.peers[idx].relay = true;
         }
 
@@ -573,34 +577,6 @@ impl PeerManager {
             PeerSessionState::Handshaking(_) if self.local_pub < self.peers[idx].pubkey => {
                 DispatchOut::None
             }
-            // #568: the peer answered our relayed handshake that a reopen
-            // dropped, and now its own relayed Init arrives: it holds the
-            // session of that answer, so we take that one instead of
-            // answering (which would leave the two on different sessions).
-            PeerSessionState::Idle if self.nat_has_retired_answer(idx, now_ms) => {
-                let Some((retired, answer)) = self.nat_take_retired_answer(idx, now_ms) else {
-                    return DispatchOut::None;
-                };
-                let HandshakingState {
-                    hs, last_sent_ms, ..
-                } = *retired;
-                match hs.read_response(&answer) {
-                    Ok((established, responder_payload)) => {
-                        eprintln!(
-                            "yipd: NAT: the peer took the relayed handshake given up for a \
-                             direct try: using that session"
-                        );
-                        self.finish_relayed_initiator(
-                            idx,
-                            last_sent_ms,
-                            established,
-                            responder_payload,
-                            now_ms,
-                        )
-                    }
-                    Err(_) => DispatchOut::None,
-                }
-            }
             // #568: our relayed handshake was dropped for a direct attempt
             // a moment ago; the peer may have answered it already.
             PeerSessionState::Idle if self.nat_reopen_glare(idx, now_ms) => DispatchOut::None,
@@ -670,6 +646,12 @@ impl PeerManager {
                 if let Some(d) = self.relay_wrap(idx, resp_pkt) {
                     self.egress.push(d);
                 }
+                // #568: a reopen dropped our relayed handshake toward this
+                // peer, which may have answered it and hold that session:
+                // send its Init again (a repeated Init gets the cached
+                // answer, and that answer then replaces this session).
+                let resend = self.nat_retired_resend(idx, now_ms);
+                self.egress.extend(resend);
                 let pending = std::mem::take(&mut self.peers[idx].pending_tun);
                 let mut owned: Vec<Vec<u8>> = Vec::new();
                 for inner in &pending {
@@ -699,42 +681,50 @@ impl PeerManager {
     /// Relay-path counterpart of [`handle_handshake_resp`]: complete a relayed
     /// `[HandshakeResp]` from peer `idx` and commit `PathKind::Relayed`.
     fn relayed_handshake_resp(&mut self, idx: usize, dg: &[u8], now_ms: u64) -> DispatchOut<'_> {
-        // #568: the answer to a relayed handshake a reopen dropped: the
-        // peer holds that session. If this node meanwhile answered the
-        // peer's own relayed Init (a relayed session of its own), that one
-        // goes and the peer's wins. With no session yet, the answer is kept
-        // (this node's direct attempt goes on; the peer moves to it when it
-        // works): it is used if the peer's relayed Init comes before.
-        let relayed_up = self.peers[idx].relay
-            && matches!(self.peers[idx].state, PeerSessionState::Established(_));
-        if relayed_up {
+        // #568: a relayed handshake a reopen dropped is tried first: a peer
+        // that answered it holds that session, which then replaces a
+        // relayed session this node answered meanwhile, or the relayed
+        // handshake in flight. Its certificate is checked before anything
+        // is dropped. With no session (a direct attempt going on, or
+        // waiting to dial) the reply is left alone, and the dropped
+        // handshake stays: the peer sends its answer again when this node
+        // repeats that Init. A direct session already up is left alone.
+        let relayed_now = match &self.peers[idx].state {
+            PeerSessionState::Established(_) => self.peers[idx].relay,
+            PeerSessionState::Handshaking(h) => h.via_relay,
+            PeerSessionState::Idle => false,
+        };
+        if self.nat_has_retired(idx, now_ms) {
+            if !relayed_now {
+                return DispatchOut::None;
+            }
             if let Some(retired) = self.nat_take_retired(idx, now_ms) {
                 let HandshakingState {
                     hs, last_sent_ms, ..
                 } = *retired;
                 if let Ok((established, responder_payload)) = hs.read_response(dg) {
+                    if !self.relayed_responder_cert_ok(idx, &responder_payload) {
+                        eprintln!("peer_manager: relayed responder cert rejected");
+                        return DispatchOut::None;
+                    }
                     eprintln!(
-                        "yipd: NAT: the peer took the relayed handshake given up for a direct \
-                         try: using that session"
+                        "yipd: NAT: the peer answered an earlier relayed handshake: using \
+                         that session"
                     );
-                    self.drop_session(idx, now_ms);
+                    if matches!(self.peers[idx].state, PeerSessionState::Established(_)) {
+                        self.drop_session(idx, now_ms);
+                    }
                     self.peers[idx].state = PeerSessionState::Idle;
                     return self.finish_relayed_initiator(
                         idx,
                         last_sent_ms,
                         established,
                         responder_payload,
+                        true,
                         now_ms,
                     );
                 }
             }
-        } else if matches!(
-            &self.peers[idx].state,
-            PeerSessionState::Idle | PeerSessionState::Handshaking(_)
-        ) && !matches!(&self.peers[idx].state, PeerSessionState::Handshaking(h) if h.via_relay)
-            && self.nat_keep_retired_answer(idx, dg, now_ms)
-        {
-            return DispatchOut::None;
         }
         // Established with a rekey in flight (#91 Task 2): this is the
         // relay-path completion of a mid-session rekey — route through the
@@ -765,6 +755,7 @@ impl PeerManager {
                 last_sent_ms,
                 established,
                 responder_payload,
+                false,
                 now_ms,
             ),
             Err(e) => {
@@ -775,26 +766,39 @@ impl PeerManager {
         }
     }
 
+    /// Whether the cert in a relayed `[HandshakeResp]`'s payload admits peer
+    /// `idx` (roots are exempt).
+    fn relayed_responder_cert_ok(&self, idx: usize, responder_payload: &[u8]) -> bool {
+        let (cert, _) = crate::handshake::parse_resp_payload(responder_payload);
+        self.is_root(self.peers[idx].pubkey) || self.responder_cert_ok(cert, self.peers[idx].pubkey)
+    }
+
     /// The rest of a relayed `[HandshakeResp]` that completed our handshake
     /// (sent `last_sent_ms`): admit the responder's cert, install the
     /// session as relayed, and send what waited for it.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "the handshake results plus whether to confirm; all distinct"
+    )]
     fn finish_relayed_initiator(
         &mut self,
         idx: usize,
         last_sent_ms: u64,
         established: crate::handshake::Established,
         responder_payload: Vec<u8>,
+        confirm: bool,
         now_ms: u64,
     ) -> DispatchOut<'_> {
-        // An address reported over the relay is ignored (#527): the
-        // responder saw the relay, not us.
-        let (responder_payload, _) = crate::handshake::parse_resp_payload(&responder_payload);
-        if !self.is_root(self.peers[idx].pubkey)
-            && !self.responder_cert_ok(responder_payload, self.peers[idx].pubkey)
-        {
+        if !self.relayed_responder_cert_ok(idx, &responder_payload) {
             eprintln!("peer_manager: relayed responder cert rejected");
             return DispatchOut::None;
         }
+        // An address reported over the relay is ignored (#527): the
+        // responder saw the relay, not us.
+        let (responder_payload, _) = crate::handshake::parse_resp_payload(&responder_payload);
+        // This node completed a handshake: a dropped one is done with.
+        let pk = self.peers[idx].pubkey;
+        self.nat_forget_retired(&pk);
         let conn_tag = conn_tag_from_keys(&established.auth_key, &established.hp_key);
         let sess_obf = self.session_obf_key_for(&established.hp_key);
         let placeholder = self.server_addr();
@@ -839,6 +843,16 @@ impl PeerManager {
             let out = dp.on_tun_packet(inner, now_ms);
             self.metrics.record_fec_tx(out.len() as u64);
             owned.extend(out.iter().map(|d| d.bytes.clone()));
+        }
+        if confirm && owned.is_empty() {
+            // #568: an answer to an earlier attempt may come from a peer
+            // that holds it as its next session (it answered that Init as
+            // a rekey): a frame on it confirms the switch there.
+            owned.extend(
+                dp.on_tun_packet(&[], now_ms)
+                    .iter()
+                    .map(|d| d.bytes.clone()),
+            );
         }
         self.peers[idx].state =
             PeerSessionState::Established(Box::new(crate::epoch::EpochSet::new(dp, now_ms)));
@@ -958,6 +972,10 @@ impl PeerManager {
         };
         if authentic {
             self.note_relayed_ok(idx, now_ms);
+            // #568: the relayed session works both ways: a dropped
+            // handshake is done with.
+            let pk = self.peers[idx].pubkey;
+            self.nat_forget_retired(&pk);
         }
         if desync {
             self.rekey_desynced(idx);

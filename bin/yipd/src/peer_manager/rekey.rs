@@ -761,6 +761,9 @@ impl PeerManager {
         self.by_tag.remove(&old_tag);
         self.by_tag.insert(conn_tag, idx);
         self.record_new_epoch(idx);
+        // #568: this node completed a handshake: a dropped one is done with.
+        let pk = self.peers[idx].pubkey;
+        self.nat_forget_retired(&pk);
         self.note_rekey();
         self.metrics.set_current_epoch(new_epoch);
 

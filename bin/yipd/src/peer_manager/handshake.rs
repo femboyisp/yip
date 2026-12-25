@@ -106,6 +106,9 @@ impl PeerManager {
         } else {
             // Direct/Punch probe: route this peer's traffic (and the
             // `[HandshakeResp]` match in `handle_handshake_resp`) to `target`.
+            // Not relayed (#568): a relayed packet seen while Idle must not
+            // send this handshake's retries over the relay.
+            self.peers[idx].relay = false;
             self.set_endpoint(idx, Some(target));
         }
         let retry_ms = if self.obf_key.is_some() {
@@ -504,9 +507,6 @@ impl PeerManager {
                     self.peers[idx].last_retarget_ts = Some(init_ts);
                     self.peers[idx].path.on_peer_candidate(src, now_ms);
                     self.peers[idx].state = PeerSessionState::Idle;
-                    // A direct handshake: its retries must not go over the
-                    // relay (an inbound relayed packet may have set this).
-                    self.peers[idx].relay = false;
                     if let Some(dgs) = self.begin_handshake(idx, src, false, now_ms) {
                         self.peers[idx].retarget_to = Some((src, now_ms));
                         self.egress.clear();
@@ -613,6 +613,10 @@ impl PeerManager {
                 epoch_set.apply_fec_config(&self.fec_config);
                 self.peers[idx].state = PeerSessionState::Established(epoch_set);
                 self.record_new_epoch(idx);
+                // #568: a direct session is up: a dropped relayed
+                // handshake is done with.
+                let pk = self.peers[idx].pubkey;
+                self.nat_forget_retired(&pk);
                 self.metrics.record_handshake_success();
                 self.peer_stats_dirty = true;
 
@@ -733,6 +737,10 @@ impl PeerManager {
                 epoch_set.apply_fec_config(&self.fec_config);
                 self.peers[idx].state = PeerSessionState::Established(epoch_set);
                 self.record_new_epoch(idx);
+                // #568: a direct session is up: a dropped relayed
+                // handshake is done with.
+                let pk = self.peers[idx].pubkey;
+                self.nat_forget_retired(&pk);
                 self.metrics.record_handshake_success();
                 self.peer_stats_dirty = true;
 

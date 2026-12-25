@@ -6683,6 +6683,10 @@ impl PeerManager {
                 PeerSessionState::Handshaking(mut handshaking)
                     if now_ms.saturating_sub(handshaking.last_sent_ms) >= handshaking.retry_ms =>
                 {
+                    // A handshake goes the way it started (#568): `relay`
+                    // can be set by a relayed packet while a direct one is
+                    // in flight, and must not move its retries.
+                    let relay = handshaking.via_relay;
                     if now_ms.saturating_sub(handshaking.started_ms) >= HANDSHAKE_TOTAL_MS {
                         // Whole attempt window elapsed without completing: the
                         // peer is unreachable. Give up and free the ephemeral;
