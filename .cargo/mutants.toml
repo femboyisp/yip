@@ -501,11 +501,19 @@ exclude_re = [
     "bin/yip-ca/src/locked_mem\\.rs:117:.*replace \\| with \\^",
     "bin/yip-ca/src/locked_mem\\.rs:.*replace > with (<|==|>=) in page_size",
     # 64. bin/yipd/src/peer_manager/cookie_limit.rs, RateTable::allow,
-    #     equivalent: the slot tag is a keyed hash `| 1`, so that it is
-    #     never the 0 of an empty slot. `^ 1` maps the hashes one to one as
-    #     well, and gives 0 for one value in 2^64 only, which no test (or
-    #     peer) can produce: a table keyed with a random key per start.
+    #     equivalent in practice: the slot tag is a keyed hash `| 1`, so
+    #     that it is never the 0 of an empty slot. `| 1` puts two hashes on
+    #     one tag and `^ 1` swaps them in pairs instead; either way two ids
+    #     share a tag only one time in 2^63, and `^ 1` gives 0 for one hash
+    #     in 2^64, which no test (or peer) can produce: the table is keyed
+    #     with a random key per start.
     "bin/yipd/src/peer_manager/cookie_limit\\.rs:.*replace \\| with \\^ in RateTable::allow",
+    # 65. bin/yipd/src/peer_manager/mod.rs, apply_reload, the guard
+    #     `other != idx` to `true`: equivalent. Before this loop the reload
+    #     takes every alias that changes off its peer, so when the peer's
+    #     alias differs from the configured one it has none, and the lookup
+    #     of the new alias can only find another peer. `false` is caught.
+    "bin/yipd/src/peer_manager/mod\\.rs:.*replace match guard other != idx with true in PeerManager::apply_reload",
 ]
 
 skip_calls = ["reserve"]

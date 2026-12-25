@@ -4043,6 +4043,23 @@ fn an_aliased_owner_under_a_controller_default_route_keeps_its_ipv4_name() {
     assert_eq!(names.by_ipv4(&CLAIMED_V4), Some("db"));
 }
 
+/// A single shard keeps its owner set to itself: nothing is queued for
+/// workers it does not have.
+#[test]
+fn a_single_shard_queues_no_owner_set_for_workers() {
+    let (a, _c, _b) = ctrl_peer_with_routes(100, ("10.99.0.0".parse().unwrap(), 24), vec![]);
+    assert_eq!(a.pm.num_shards, 1);
+    assert!(
+        !a.pm.route_table_v4.ctrl_yield().is_empty(),
+        "an owner set was made"
+    );
+    assert!(!a
+        .pm
+        .shard_msgs
+        .iter()
+        .any(|m| matches!(m, crate::sharding::ShardMsg::CtrlYieldV4(_))));
+}
+
 /// A contested mesh IPv4 (two certificates tie) under a controller route
 /// goes to nobody, not to the controller's peer.
 #[test]

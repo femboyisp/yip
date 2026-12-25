@@ -1449,6 +1449,33 @@ device=yip0
         handle.shutdown();
     }
 
+    /// The relay data-plane loop keeps running until it is asked to stop.
+    #[test]
+    fn the_relay_loop_runs_until_it_is_asked_to_stop() {
+        static STOP: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let (tun, _app) = UnixDatagram::pair().unwrap();
+            let (sock, _relay_end) = UnixDatagram::pair().unwrap();
+            let mut m =
+                PeerManager::new([1; 32], [2; 32], &[], TunnelMode::L3Tun, None, None, false);
+            m.set_stop_flag(&STOP);
+            let relay = "127.0.0.1:9".parse().unwrap();
+            let res = crate::relay_client::run_relay_tls(tun.as_raw_fd(), &mut m, relay, sock);
+            let _ = tx.send(res.map_err(|e| e.to_string()));
+        });
+        assert!(
+            rx.recv_timeout(std::time::Duration::from_millis(300))
+                .is_err(),
+            "it keeps running"
+        );
+        STOP.store(true, std::sync::atomic::Ordering::Relaxed);
+        assert_eq!(
+            rx.recv_timeout(std::time::Duration::from_secs(10)),
+            Ok(Ok(()))
+        );
+    }
+
     #[test]
     fn the_transports_own_loops_return_when_asked_to_stop() {
         static STOP: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);

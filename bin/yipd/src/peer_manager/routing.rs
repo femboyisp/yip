@@ -475,6 +475,17 @@ impl RouteTableV6 {
     }
 }
 
+/// Puts `pk`'s entry into `updates` in place of the one it had, if any.
+fn replace_update<R>(
+    updates: &mut Vec<([u8; 32], R, bool)>,
+    pk: [u8; 32],
+    routes: R,
+    withheld: bool,
+) {
+    updates.retain(|(u, ..)| *u != pk);
+    updates.push((pk, routes, withheld));
+}
+
 impl PeerManager {
     /// `routes` without any `/32` to a mesh IPv4 that the membership
     /// directory gives to another member (or to nobody, when two certs
@@ -614,8 +625,7 @@ impl PeerManager {
             let offered = routes.len();
             routes.retain(|(ip, len)| *len != 32 || m.may_route_v4(ip, &pk));
             let withheld = routes.len() < offered;
-            updates.retain(|(u, ..)| *u != pk);
-            updates.push((pk, routes, withheld));
+            replace_update(&mut updates, pk, routes, withheld);
         }
         for peer in &self.peers {
             if !matches!(peer.state, PeerSessionState::Established(_)) {
@@ -1313,6 +1323,16 @@ impl PeerManager {
 mod tests {
     use super::*;
     use crate::peer_manager::testutil::*;
+
+    /// A peer's new entry takes the place of its old one, and leaves the
+    /// other peers' alone.
+    #[test]
+    fn a_peers_update_replaces_only_its_own() {
+        let (a, b) = ([1u8; 32], [2u8; 32]);
+        let mut updates = vec![(a, "a's", true), (b, "b's", true)];
+        replace_update(&mut updates, b, "b's new", false);
+        assert_eq!(updates, vec![(a, "a's", true), (b, "b's new", false)]);
+    }
 
     /// The names' IPv4 follow the routing decision (#596: through the
     /// index, which shares `lookup`'s), so whatever changes it bumps

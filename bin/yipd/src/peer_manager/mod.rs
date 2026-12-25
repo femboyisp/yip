@@ -1189,6 +1189,19 @@ impl HandshakeLoad {
     }
 }
 
+/// The line logged when the controller's split-DNS rules for the domains
+/// `refused` are ignored; none when it is told about no domain.
+fn refused_split_dns_notice(refused: &[String]) -> Option<String> {
+    if refused.is_empty() {
+        return None;
+    }
+    Some(format!(
+        "yipd: ignoring the controller's split-DNS rules for {}: list the domains in \
+         control_accept_split_dns to let it choose their nameservers",
+        refused.join(", ")
+    ))
+}
+
 /// MTU budget (bytes) used to size obfuscation padding: handshakes are padded
 /// generously up to this ceiling (their true size is small and highly
 /// distinctive otherwise); data/control/gossip get modest padding, room
@@ -3698,12 +3711,8 @@ impl PeerManager {
             });
         let refused: Vec<String> = refused.into_iter().map(|r| r.domain).collect();
         if refused != self.refused_split_dns {
-            if !refused.is_empty() {
-                eprintln!(
-                    "yipd: ignoring the controller's split-DNS rules for {}: list the domains in \
-                     control_accept_split_dns to let it choose their nameservers",
-                    refused.join(", ")
-                );
+            if let Some(line) = refused_split_dns_notice(&refused) {
+                eprintln!("{line}");
             }
             self.refused_split_dns = refused;
         }
@@ -5427,8 +5436,8 @@ impl PeerManager {
         {
             eprintln!(
                 "reload_config: a user or group in control_read, control_operate or control_admin, \
-                 or the default groups yip and yip-operators, changed since the start; the \
-                 socket keeps the start's (restart required)"
+                 or a default group (the control group, yip-operators), changed since the \
+                 start; the socket keeps the start's (restart required)"
             );
             restart_required.push("control_roles");
         }

@@ -671,6 +671,15 @@ fn handshake_load_counts_the_current_and_previous_second() {
     assert!(l.note(9_001, 0), "0 means always");
 }
 
+/// A second with exactly the threshold of Inits does not load the next.
+#[test]
+fn a_previous_second_at_the_threshold_is_no_load() {
+    let mut l = HandshakeLoad::default();
+    assert!(!l.note(0, 2));
+    assert!(!l.note(10, 2));
+    assert!(!l.note(1_000, 2), "the second before had 2, not more");
+}
+
 // ── #566 security review follow-ups ────────────────────────────────────
 
 /// An Init accepted as fresh can still carry a valid cookie (one asked for
@@ -1839,4 +1848,76 @@ fn an_init_one_byte_short_of_a_whole_flight_1_is_dropped_and_counted() {
         1,
         "a whole one with its cookie is answered"
     );
+}
+
+/// Handshake packets that come over the relay in fragments are handled by
+/// their type once put together: a cookie-bearing Init is answered, and a
+/// response completes the rekey it answers.
+#[test]
+fn handshakes_put_together_from_relayed_fragments_are_handled_by_type() {
+    let mut rng = yip_obf::XorShift64::from_seed(7);
+    let local = generate_keypair();
+    let peer_kp = generate_keypair();
+    let cfg_peer = PeerConfig {
+        public_key: peer_kp.public,
+        endpoint: None,
+        alias: None,
+        kem: None,
+        pq_public_key: None,
+    };
+    let (mut pm, _sent) = pm_with_mock_rdv(&local, &[cfg_peer]);
+    let (mut hs, _plain) = HandshakeState::start_initiator(
+        &peer_kp.private,
+        &local.public,
+        &crate::handshake::frame_init_payload(&[]),
+    )
+    .unwrap();
+    let rebuilt = hs
+        .rebuild_with_cookie(&[0xAB; yip_crypto::cookie::COOKIE_LEN], &[])
+        .unwrap();
+    let frags = super::handshake_packets(&rebuilt, 400, &mut rng);
+    assert!(frags.len() > 1);
+    let mut answered = false;
+    for f in frags {
+        answered |=
+            has_relayed_handshake_resp(&pm.on_udp(mock_server(), &relay_deliver(&peer_kp, f), 0));
+    }
+    assert!(answered, "the cookie-bearing Init is answered");
+
+    let (mut pm, local, peer_kp, old_tag) = established_relay_pm(100);
+    let (hs, init_pkt) = HandshakeState::start_initiator(
+        &local.private,
+        &peer_kp.public,
+        &crate::handshake::frame_init_payload(&[]),
+    )
+    .unwrap();
+    {
+        let PeerSessionState::Established(epochs) = &mut pm.peers[0].state else {
+            panic!("established");
+        };
+        epochs.rekey = Some(crate::epoch::RekeyInFlight {
+            hs,
+            init_pkt: init_pkt.clone(),
+            started_ms: 100,
+            last_sent_ms: 100,
+            sent_us: 0,
+            retry_ms: 1000,
+            target: mock_server(),
+        });
+    }
+    let (_est, resp_pkt, _, _) =
+        HandshakeState::start_responder(&peer_kp.private, &init_pkt, &[]).unwrap();
+    // As small as fragments go: whatever its length, the Resp arrives as
+    // fragments and is put together.
+    let frags = super::handshake_packets(&resp_pkt, 1, &mut rng);
+    assert!(frags.iter().all(|f| f[0] != resp_pkt[0]), "fragments");
+    for f in frags {
+        let _ = pm.on_udp(mock_server(), &relay_deliver(&peer_kp, f), 100);
+    }
+    assert_ne!(
+        established_tag(&pm, 0),
+        Some(old_tag),
+        "the rekey completed"
+    );
+    assert!(established_tag(&pm, 0).is_some());
 }

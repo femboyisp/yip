@@ -420,24 +420,22 @@ impl PeerManager {
                 Err(why) => run.stopped = Some(why),
             }
         }
-        let mut i = 0;
-        while i < self.pings.len() {
-            if self.pings[i].done(now) {
-                let run = self.pings.swap_remove(i);
-                // Not one reply: the RTT measured before no longer holds,
-                // if every probe went out on the path the peer is on now.
-                if !run.sent_at.is_empty() && run.rtt_us.iter().all(Option::is_none) {
-                    if let Some(idx) = self.index_of_pubkey(&run.peer_pk) {
-                        let path = self.rtt_path_key(idx);
-                        if run.paths.iter().all(|p| *p == path) {
-                            self.record_rtt(idx, None);
-                        }
+        let (finished, running): (Vec<_>, Vec<_>) = std::mem::take(&mut self.pings)
+            .into_iter()
+            .partition(|run| run.done(now));
+        self.pings = running;
+        for run in finished {
+            // Not one reply: the RTT measured before no longer holds,
+            // if every probe went out on the path the peer is on now.
+            if !run.sent_at.is_empty() && run.rtt_us.iter().all(Option::is_none) {
+                if let Some(idx) = self.index_of_pubkey(&run.peer_pk) {
+                    let path = self.rtt_path_key(idx);
+                    if run.paths.iter().all(|p| *p == path) {
+                        self.record_rtt(idx, None);
                     }
                 }
-                let _ = run.responder.send(run.response());
-            } else {
-                i += 1;
             }
+            let _ = run.responder.send(run.response());
         }
     }
 
@@ -614,6 +612,27 @@ mod tests {
 
     fn result(rx: &Receiver<ControlResponse>) -> ControlResponse {
         rx.try_recv().expect("the ping must have answered")
+    }
+
+    /// Probes go out one interval apart, not before.
+    #[test]
+    fn probes_go_out_one_interval_apart() {
+        let (mut a, _b, _, ep_b, target) = pair();
+        let (tx, _rx) = channel();
+        a.start_ping(&target, 3, 1000, tx);
+        assert_eq!(probes(&mut a, ep_b).len(), 1);
+        advance_ms(PING_INTERVAL_MS - 1);
+        assert!(probes(&mut a, ep_b).is_empty(), "not before the interval");
+        advance_ms(1);
+        assert_eq!(probes(&mut a, ep_b).len(), 1, "one interval on");
+    }
+
+    /// Each probe and each ping gets its own random number.
+    #[test]
+    fn probes_carry_fresh_random_numbers() {
+        let draws: std::collections::BTreeSet<u64> =
+            (0..4).map(|_| random_u64().expect("the OS RNG")).collect();
+        assert_eq!(draws.len(), 4);
     }
 
     #[test]

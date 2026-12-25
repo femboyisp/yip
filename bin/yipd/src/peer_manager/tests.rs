@@ -10808,6 +10808,9 @@ fn reload_reports_each_start_only_key_alone() {
             "advertise_routes",
         ),
         (|c| c.device_kind = TunnelMode::L2Tap, "device_kind"),
+        (|c| c.mdns_enabled = !c.mdns_enabled, "mdns"),
+        (|c| c.mdns_services = vec!["_ssh._tcp".into()], "mdns"),
+        (|c| c.mdns_interfaces = vec!["eth9".into()], "mdns"),
         (|c| c.mdns_rate_limit += 1, "mdns"),
         (
             |c| c.threshold_ca_server = Some("127.0.0.1:4443".parse().unwrap()),
@@ -10865,4 +10868,62 @@ fn reload_reports_each_start_only_key_alone() {
     let mut flag = base.clone();
     flag.accept_dns = true;
     assert!(super::reload::not_applied(&base, &flag).is_empty());
+}
+
+/// The stop check the event loops call follows the stop flag.
+#[test]
+fn the_event_loops_stop_check_follows_the_stop_flag() {
+    static STOP: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    let mut pm = test_peer_manager();
+    pm.set_stop_flag(&STOP);
+    assert!(!Dispatch::should_stop(&pm));
+    STOP.store(true, std::sync::atomic::Ordering::Relaxed);
+    assert!(Dispatch::should_stop(&pm));
+}
+
+/// A manager reports the shard it was given.
+#[test]
+fn a_manager_reports_its_shard() {
+    let mut pm = test_peer_manager();
+    pm.set_shard_id(3);
+    assert_eq!(pm.shard_id(), 3);
+}
+
+/// A blank alias is no alias: two peers added with one both go in,
+/// without a name.
+#[test]
+fn a_blank_peer_alias_is_no_alias() {
+    let mut pm = test_peer_manager();
+    for b in [0x71u8, 0x72] {
+        let cfg = PeerConfig {
+            public_key: [b; 32],
+            endpoint: None,
+            alias: Some("   ".into()),
+            kem: None,
+            pq_public_key: None,
+        };
+        assert_eq!(pm.add_peer_with_transport(cfg, None), Ok(()));
+        let i = pm.index_of_pubkey(&[b; 32]).unwrap();
+        assert_eq!(pm.peers[i].alias, None);
+    }
+}
+
+/// A peer reached through the relay has no fixed tunnel overhead, even
+/// with an address known for it.
+#[test]
+fn a_relayed_peer_has_no_wire_margin() {
+    let (mut pm, _local, _peer, _tag) = established_relay_pm(100);
+    pm.peers[0].endpoint = Some("198.51.100.7:443".parse().unwrap());
+    assert_eq!(PeerManager::path_of(&pm.peers[0]), PeerPath::Relayed);
+    assert_eq!(pm.wire_margin(&pm.peers[0]), None);
+}
+
+/// The controller's ignored split-DNS rules are logged with their domains,
+/// and nothing is logged when none are ignored.
+#[test]
+fn ignored_controller_split_dns_rules_are_named() {
+    assert_eq!(refused_split_dns_notice(&[]), None);
+    let line = refused_split_dns_notice(&["corp.example".into(), "lab.local".into()]).unwrap();
+    assert!(line.contains("corp.example, lab.local"), "{line}");
+    assert!(line.contains("control_accept_split_dns"), "{line}");
 }

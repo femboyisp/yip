@@ -1159,3 +1159,97 @@ fn a_refused_alias_leaves_the_old_one_unless_it_moved() {
     assert_eq!(reload("nas", "box"), ["", "box", "nas"]);
     let _ = std::fs::remove_file(&path);
 }
+
+/// A target that is a peer's key prefix and also that same peer's own name
+/// is that peer, not ambiguous.
+#[test]
+fn a_target_that_is_the_peers_own_name_is_that_peer() {
+    let peer = [0xAB; 32];
+    let mut a = one(162);
+    a.pm.admit_member(peer, vec!["198.51.100.7:443".parse().unwrap()], 0);
+    let i = a.pm.index_of_pubkey(&peer).unwrap();
+    let rec = resigned(v4_record_seq(peer, 94, CLAIMED_V4, 100, 1), 94, |r| {
+        r.set_device_name("abab").unwrap();
+    });
+    assert!(a.pm.membership.as_mut().unwrap().ingest_record(rec, 1_000));
+    a.pm.refresh_names();
+    assert_eq!(
+        a.pm.name_table().by_name("abab").map(|e| e.node_id),
+        Some(a.pm.peers[i].node),
+        "the peer's own name"
+    );
+    assert_eq!(a.pm.peer_index_for_command("abab"), Ok(Some(i)));
+}
+
+/// A controller certificate's name counts while the directory has no newer
+/// certificate for the member: one issued at the same time is not newer.
+#[test]
+fn a_controller_certs_name_stays_against_a_directory_cert_of_the_same_age() {
+    let mut a = one(173);
+    let m = node_with_cert(
+        174,
+        "203.0.113.174:443",
+        vec!["203.0.113.174:443".parse().unwrap()],
+        &[],
+        false,
+        |_, c| c.set_device_name("gateway").unwrap(),
+    );
+    let pk = m.kp.public;
+    a.pm.admit_member(pk, vec![m.ep], 0);
+    ctrl_send(&mut a, ctrl_delta(false, vec![ctrl_listing(&m)], vec![]));
+    let rec = v4_record_seq(pk, 174, CLAIMED_V4, 100, 1);
+    let issued = rec.cert.not_before;
+    assert!(a.pm.membership.as_mut().unwrap().ingest_record(rec, 1_000));
+    a.pm.ctrl_cert_names.get_mut(&pk).unwrap().not_before = issued;
+    a.pm.rebuild_name_table();
+    assert_eq!(entry(&a.pm, &pk).source, NameSource::ControllerCert);
+    a.pm.ctrl_cert_names.get_mut(&pk).unwrap().not_before = issued - 1;
+    a.pm.rebuild_name_table();
+    assert_ne!(
+        entry(&a.pm, &pk).source,
+        NameSource::ControllerCert,
+        "an older one is replaced"
+    );
+}
+
+/// A rename counts once in the shared statistics: on shard 0, and not
+/// again on a worker.
+#[test]
+fn a_rename_is_counted_by_shard_0_only() {
+    let registry = std::sync::Arc::new(crate::metrics::MetricsRegistry::new());
+    let mut shard0 = test_peer_manager();
+    shard0.set_num_shards(2);
+    shard0.set_metrics(registry.clone());
+    shard0.rename_local("front-desk", 60_000).unwrap();
+    assert_eq!(registry.name_renames(), 1);
+    let mut worker = test_peer_manager();
+    worker.set_shard_id(1);
+    worker.set_num_shards(2);
+    worker.set_metrics(registry.clone());
+    worker.rename_local("front-desk", 60_000).unwrap();
+    assert_eq!(registry.name_renames(), 1);
+}
+
+/// A reload that changes only the case of a peer's alias applies it: the
+/// alias is that peer's own, not another's.
+#[test]
+fn a_reload_that_changes_an_aliases_case_applies_it() {
+    const X: [u8; 32] = [0x79; 32];
+    let mut a = one(175);
+    let path = write_conf(&a, &X, false, "alias-case");
+    let base = std::fs::read_to_string(&path).unwrap();
+    let reload = |a: &mut Node, alias: &str| {
+        let peer = format!(
+            "[peer]\npublic_key={}\nendpoint=198.51.100.71:443\nalias={alias}\n",
+            peer_id(&X)
+        );
+        std::fs::write(&path, format!("{base}{peer}")).unwrap();
+        a.pm.reload_config(Some(path.to_str().unwrap()))
+            .expect("reloads");
+    };
+    reload(&mut a, "Laptop");
+    let i = a.pm.index_of_pubkey(&X).unwrap();
+    assert_eq!(a.pm.peers[i].alias.as_deref(), Some("Laptop"));
+    reload(&mut a, "laptop");
+    assert_eq!(a.pm.peers[i].alias.as_deref(), Some("laptop"));
+}

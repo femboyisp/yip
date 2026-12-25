@@ -1543,6 +1543,30 @@ mod tests {
         );
     }
 
+    /// A PeerManager that goes away puts the host's DNS back, even while
+    /// another part of yipd still holds the stub's handle.
+    #[test]
+    fn a_dropped_peer_manager_puts_the_hosts_dns_back() {
+        within("a_dropped_peer_manager_puts_the_hosts_dns_back", || {
+            let host = FakeHost::new(|h| {
+                h.programs.insert("resolvectl");
+            });
+            let handle = Arc::new(start_on(&host, DnsMode::Auto));
+            assert_eq!(handle.os_backend(), "systemd-resolved");
+            let mut pm = crate::peer_manager::testutil::test_peer_manager();
+            pm.set_dns(
+                Arc::clone(&handle),
+                Vec::new(),
+                DnsMode::Auto,
+                Vec::new(),
+                None,
+            );
+            drop(pm);
+            assert_eq!(handle.os_backend(), "none");
+            assert!(host.with(|h| h.resolved.is_empty()));
+        });
+    }
+
     #[test]
     fn a_stub_not_listening_over_udp_leaves_systemd_resolved_alone() {
         within(

@@ -3360,11 +3360,14 @@ mod tests {
         }
         assert!(waited(vec![done], &NEVER, limit).is_some());
 
-        // A shard still stopping is waited for.
+        // A shard still stopping is waited for: timed from before it
+        // starts, so a late start of the waiting thread cannot hide it.
+        let start = std::time::Instant::now();
         let slow = std::thread::spawn(|| std::thread::sleep(Duration::from_millis(300)));
-        let took = waited(vec![slow], &NEVER, limit).expect("returns once the shard is done");
+        waited(vec![slow], &NEVER, limit).expect("returns once the shard is done");
+        let took = start.elapsed();
         assert!(
-            took >= Duration::from_millis(250),
+            took >= Duration::from_millis(300),
             "returned after {took:?}"
         );
 
