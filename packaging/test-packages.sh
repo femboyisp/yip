@@ -173,6 +173,10 @@ getent passwd yip-ctrl >/dev/null
 kill "$pid"
 rm -f /etc/yip/yipd.conf
 '
+# A /usr/bin/yipctl made by hand before the upgrade (a regular file); after
+# it, yipctl must be the package's link to yipd.
+handmade_yipctl='echo "made by hand" >/usr/bin/yipctl'
+yipctl_taken_over='test "$(readlink /usr/bin/yipctl)" = yipd || { echo "FAIL: the upgrade left the hand-made /usr/bin/yipctl"; exit 1; }'
 # After removing a package whose services were left running.
 none_left='
 sleep 2
@@ -279,9 +283,12 @@ test ! -e /usr/bin/yipd
         need_old "$distro" || { fail=1; continue; }
         check "$distro (from $(ls "$old"/yip_*_amd64.deb | sed 's#.*/##'))" in_svc_container debian:stable-slim "
 dpkg -i /old/yip_*_amd64.deb >/dev/null
+$handmade_yipctl
 $old_start
 dpkg -i /dist/yip_*_amd64.deb >/tmp/upgrade.log 2>&1
 $upgrade_checks
+$yipctl_taken_over
+dpkg -S /usr/bin/yipctl | grep -q '^yip:'
 $checks
 "
         ;;
@@ -289,9 +296,12 @@ $checks
         need_old "$distro" || { fail=1; continue; }
         check "$distro (from $(ls "$old"/yip-*.x86_64.rpm | sed 's#.*/##'))" in_svc_container fedora:latest "
 rpm -i --nosignature /old/yip-*.x86_64.rpm
+$handmade_yipctl
 $old_start
 rpm -U --nosignature /dist/yip-*.x86_64.rpm >/tmp/upgrade.log 2>&1
 $upgrade_checks
+$yipctl_taken_over
+rpm -qf /usr/bin/yipctl | grep -q '^yip-'
 $checks
 "
         ;;
@@ -299,9 +309,12 @@ $checks
         need_old "$distro" || { fail=1; continue; }
         check "$distro (from $(ls "$old"/yip_*_x86_64.apk | sed 's#.*/##'))" in_svc_container alpine:latest "
 apk add --no-cache --allow-untrusted /old/yip_*_x86_64.apk >/dev/null
+$handmade_yipctl
 $old_start
 apk add --no-cache --allow-untrusted /dist/yip_*_x86_64.apk >/tmp/upgrade.log 2>&1
 $upgrade_checks
+$yipctl_taken_over
+apk info --who-owns /usr/bin/yipctl | grep -q 'owned by yip-'
 $checks
 "
         ;;
@@ -326,6 +339,16 @@ su builder -c 'cd /old-build && makepkg --nodeps --noconfirm' >/dev/null
 su builder -c 'cd /build && makepkg --nodeps --noconfirm' >/dev/null
 pacman -U --noconfirm /old-build/yip-bin-*-x86_64.pkg.tar.zst >/dev/null
 $old_start
+# pacman refuses to install over a hand-made /usr/bin/yipctl and changes
+# nothing (the docs say to remove it first).
+$handmade_yipctl
+if pacman -U --noconfirm /build/yip-bin-${arch_ver}-1-x86_64.pkg.tar.zst >/tmp/refused.log 2>&1; then
+    echo 'FAIL: pacman installed over a hand-made /usr/bin/yipctl'; exit 1
+fi
+grep -q 'exists in filesystem' /tmp/refused.log
+pacman -Q yip-bin | grep -qv ' ${arch_ver}-'
+kill -0 \"\$(cat /tmp/old-yipd.pid)\" || { echo 'FAIL: the refused upgrade stopped yipd'; exit 1; }
+rm /usr/bin/yipctl
 pacman -U --noconfirm /build/yip-bin-${arch_ver}-1-x86_64.pkg.tar.zst >/tmp/upgrade.log 2>&1
 $upgrade_checks
 $checks
@@ -345,7 +368,10 @@ command -v runsvdir >/dev/null || xbps-install -y runit >/dev/null
 # A yip-ctrl group already there (left by an earlier install, say): the
 # user joins it.
 groupadd -r yip-ctrl
+$handmade_yipctl
 xbps-install -y --repository /void yip
+$yipctl_taken_over
+xbps-query -o /usr/bin/yipctl | grep -q '^yip-'
 test \"\$(id -gn yip-ctrl)\" = yip-ctrl
 $checks
 for s in yipd yip-rendezvous yip-ctrl; do

@@ -384,7 +384,7 @@ yip-mesh = { version = "0.1", default-features = false, features = ["crypto", "t
 
 ### Control Utility Symlink (`yipctl`)
 
-The `yipd` binary contains built-in daemon management and telemetry client commands. When invoked as `yipctl`, it automatically switches into client control mode. The packages (deb, rpm, Alpine, Arch, Void, OpenWrt), the NixOS module, the container images and `install.sh` all install `yipctl` as a link to `yipd`. On Arch, pacman refuses to install over a `/usr/bin/yipctl` you made by hand ("exists in filesystem") and changes nothing: remove it first. The other package managers replace it. For a binary you copied by hand, create the link yourself:
+The `yipd` binary contains built-in daemon management and telemetry client commands. When invoked as `yipctl`, it automatically switches into client control mode. The packages (deb, rpm, Alpine, Arch, Void, OpenWrt), the NixOS module, the container images and `install.sh` all install `yipctl` as a link to `yipd`. If you made `/usr/bin/yipctl` by hand: on Arch, pacman refuses to install over it ("exists in filesystem") and changes nothing, so remove it first. dpkg, rpm, apk (Alpine and OpenWrt 25.12), opkg (OpenWrt 24.10) and xbps take it over, upgrades from v0.2.1 included (`packaging/test-packages.sh` and `packaging/openwrt/test-openwrt.sh` check each). For a binary you copied by hand, create the link yourself:
 
 ```sh
 sudo ln -sf /usr/local/bin/yipd /usr/local/bin/yipctl
