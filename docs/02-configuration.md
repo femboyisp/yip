@@ -571,6 +571,10 @@ Parameters governing the virtual Linux network adapter and kernel packet datapat
 | `pipeline` | String | `auto` | `off`, `on`, `auto` | Runs the raw-UDP data plane as a threaded pipeline: reader and writer threads for the UDP socket and the TUN device, and `pipeline_workers` worker threads offloading per-packet AEAD seal/open, FEC, and framing. `auto` enables the pipeline on raw-UDP, epoll, single-shard daemons without `obf_psk`, `cover_traffic_ms`, `traffic_defense`, `rendezvous`, `cert` mesh, `transport=quic`/`tls`, or `shards > 1`, and otherwise runs the usual loop. A CA-mesh node run with `--control` / `control_url=` but no `rendezvous=` also takes the usual loop, because the controller may assign it relays at any time (a mesh without `ca_public` never gets relays, so it keeps the pipeline). |
 | `pipeline_workers` | Integer | `auto` | `1` to `64`, or `auto` | Worker threads for `pipeline = on` / `auto`; `auto` is the CPU count minus 4, clamped to 1-4. Ignored unless the pipeline runs. |
 
+**Egress pool (`YIP_EGRESS_POOL=1`, environment).** With several shards, each shard sends tunnel data from its own extra UDP sockets (4, or `YIP_EGRESS_POOL_SIZE`) instead of the listen port. Handshakes and control packets still leave from the listen port, and nothing is received on the extra ports.
+
+- **Ignored with `obf_psk`,** and yipd says so at startup. Data on ports of its own would show an observer which datagrams are data and which are control packets or cover traffic.
+- A strict NAT or firewall in front of the peer may drop datagrams from ports the peer never sent to.
 
 #### AF_XDP data path (`driver=xdp`)
 

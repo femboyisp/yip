@@ -2949,6 +2949,7 @@ fn the_backlog_cap_compacts_and_never_drops_removals() {
             auth_key: [n; 16],
             hp_key: [n; 16],
             endpoint: None,
+            confirmed_endpoint: None,
             confirmed: true,
             replay: yip_crypto::SharedReplay::for_peer_shards(2),
             relay: false,

@@ -674,8 +674,13 @@ impl RendezvousServer {
         if change & crate::proto::CHANGE_PORT != 0 && caps.alt_port.is_some() && !on_alt_port {
             applied |= crate::proto::CHANGE_PORT;
         }
+        // Compared canonical: on a dual-stack `[::]` listener an IPv4
+        // request arrives at the IPv4-mapped form of the address.
+        let local = local.map(|l| l.to_canonical());
         if change & crate::proto::CHANGE_IP != 0
-            && caps.alt_ip.is_some_and(|ip| local != Some(ip))
+            && caps
+                .alt_ip
+                .is_some_and(|ip| local != Some(ip.to_canonical()))
             && local.is_some()
         {
             applied |= crate::proto::CHANGE_IP;
@@ -1007,6 +1012,24 @@ mod tests {
             assert_eq!(
                 applied(&answer(&mut s, "198.51.100.1", false, both)),
                 CHANGE_PORT
+            );
+        }
+
+        /// On a dual-stack `[::]` listener an IPv4 request arrives at the
+        /// IPv4-mapped form of the address it went to: at the other IP that
+        /// is still the other IP, so no IP change is claimed.
+        #[test]
+        fn an_ipv4_request_on_a_dual_stack_listener_is_matched_to_its_address() {
+            let mut s = RendezvousServer::new_unsigned(0);
+            s.set_nat_caps(caps());
+            let both = CHANGE_IP | CHANGE_PORT;
+            assert_eq!(
+                applied(&answer(&mut s, "::ffff:198.51.100.2", false, both)),
+                CHANGE_PORT
+            );
+            assert_eq!(
+                applied(&answer(&mut s, "::ffff:198.51.100.1", false, both)),
+                both
             );
         }
 

@@ -47,13 +47,8 @@ pub fn make_test_peer_manager() -> PeerManager {
     test_peer_manager()
 }
 
-/// Build a real `DataPlane` (via an in-process Noise handshake) with a
-/// specific `conn_tag`, standing in for "a peer that has already
-/// completed its handshake" — the "test seam" for demux tests: rather
-/// than a special production API, the test module (being a child of
-/// `peer_manager`) can just construct a `DataPlane` directly and splice
-/// it into a `PeerManager`'s private `peers`/`by_tag` fields.
-pub(super) fn fake_established_dataplane(conn_tag: u64, peer_addr: SocketAddr) -> DataPlane {
+/// What a handshake leaves its initiator with, the responder gone.
+pub(super) fn fake_established() -> Established {
     let resp_kp = generate_keypair();
     let init_kp = generate_keypair();
     let mut res = Handshake::responder(&resp_kp.private).unwrap();
@@ -72,7 +67,7 @@ pub(super) fn fake_established_dataplane(conn_tag: u64, peer_addr: SocketAddr) -
     let (auth_key, hp_key) = derive_wire_keys(&cb);
     let (ini_send_k, ini_recv_k) = ini.raw_split_keys();
     let (init_ctrl, resp_ctrl) = crate::control_codec::derive_control_keys(&auth_key);
-    let established = Established {
+    Established {
         session: ini.into_session().unwrap(),
         auth_key,
         hp_key,
@@ -81,7 +76,17 @@ pub(super) fn fake_established_dataplane(conn_tag: u64, peer_addr: SocketAddr) -
         ctrl_codec: crate::control_codec::ControlCodec::new(init_ctrl, resp_ctrl),
         ctrl_send_nonce: 0,
         ctrl_replay: yip_crypto::ReplayWindow::new(),
-    };
+    }
+}
+
+/// Build a real `DataPlane` (via an in-process Noise handshake) with a
+/// specific `conn_tag`, standing in for "a peer that has already
+/// completed its handshake" — the "test seam" for demux tests: rather
+/// than a special production API, the test module (being a child of
+/// `peer_manager`) can just construct a `DataPlane` directly and splice
+/// it into a `PeerManager`'s private `peers`/`by_tag` fields.
+pub(super) fn fake_established_dataplane(conn_tag: u64, peer_addr: SocketAddr) -> DataPlane {
+    let established = fake_established();
     let mut dp = DataPlane::new(
         established,
         conn_tag,
@@ -1249,4 +1254,52 @@ pub(super) fn assert_cookie_reply_only(out: &DispatchOut<'_>, src: SocketAddr, w
         );
         assert_eq!(d.dst, src, "{why}");
     }
+}
+
+/// Everything `pm` sends its peer 0 a little after passing it a packet: a
+/// control packet at least.
+pub(super) fn control_from(pm: &mut PeerManager, now_ms: u64) -> Vec<Vec<u8>> {
+    pm.on_tun(&dummy_tun_pkt(), now_ms);
+    let sent = pm.tick(now_ms + 50).expect("feedback from an active peer");
+    sent.iter().map(|d| d.bytes.clone()).collect()
+}
+
+/// What `pm` sends to `dst` on its tick at `now_ms`.
+pub(super) fn tick_to(pm: &mut PeerManager, dst: SocketAddr, now_ms: u64) -> Vec<Vec<u8>> {
+    let sent = pm.tick(now_ms).unwrap_or_default().iter();
+    sent.filter(|d| d.dst == dst)
+        .map(|d| d.bytes.clone())
+        .collect()
+}
+
+/// Hand `dgs` from `src` to `pm`; what it sends in reply.
+pub(super) fn deliver(
+    pm: &mut PeerManager,
+    src: SocketAddr,
+    dgs: &[Vec<u8>],
+    now_ms: u64,
+) -> Vec<Vec<u8>> {
+    let mut replies = Vec::new();
+    for dg in dgs {
+        let (_, _, udp) = own_dispatch(pm.on_udp(src, dg, now_ms));
+        replies.extend(udp.into_iter().map(|d| d.bytes));
+    }
+    replies
+}
+
+/// `mover` now sends to `other` (at `other_addr`) from `new`: carry its
+/// control packets, `other`'s challenge and the answer. Takes 100 ms.
+pub(super) fn roam(
+    mover: &mut PeerManager,
+    other: &mut PeerManager,
+    other_addr: SocketAddr,
+    new: SocketAddr,
+    now_ms: u64,
+) {
+    let control = control_from(mover, now_ms);
+    deliver(other, new, &control, now_ms + 60);
+    let challenge = tick_to(other, new, now_ms + 70);
+    assert!(!challenge.is_empty(), "the new address is challenged");
+    let answer = deliver(mover, other_addr, &challenge, now_ms + 80);
+    deliver(other, new, &answer, now_ms + 90);
 }

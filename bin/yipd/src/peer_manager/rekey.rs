@@ -24,6 +24,7 @@ impl PeerManager {
     /// inner `fate` rides inside the `RelaySend` payload; the outer
     /// `RelaySend`'s own fate is `relay_wrap`'s, moot for the inner one).
     fn push_rekey_egress(&mut self, idx: usize, dg: EgressDatagram, via_relay: bool) {
+        self.egress_peer = Some(idx);
         if via_relay {
             if let Some(mut d) = self.relay_wrap(idx, dg.bytes) {
                 d.df_clear = dg.df_clear;
@@ -559,11 +560,18 @@ impl PeerManager {
         // `hp_key`) is intentionally left untouched here — see the doc
         // comment on `handle_rekey_resp`.
         let conn_tag = conn_tag_from_keys(&established.auth_key, &established.hp_key);
+        // The reply goes where the Init came from, but the session does not: a
+        // copy of the Init may have arrived first, from elsewhere. The peer has
+        // to answer there first (see `roam`).
+        let session_addr = match self.peers[idx].endpoint {
+            Some(ep) if !via_relay && !self.peers[idx].relay => ep,
+            _ => peer_addr,
+        };
         let mut dp = Box::new(DataPlane::new(
             established,
             conn_tag,
             self.mode,
-            peer_addr,
+            session_addr,
             self.obf_key.is_some(),
             self.data_symbol_size,
         ));
@@ -588,6 +596,9 @@ impl PeerManager {
         // #34: record the accepted label so a replay of this same round (or
         // anything older) can never be re-accepted.
         self.record_accepted_init(idx, init_ts, verdict, now_ms);
+        if !via_relay {
+            self.heard_from(idx, direct_src, None, now_ms);
+        }
 
         self.egress.clear();
         self.push_rekey_egress(
@@ -781,6 +792,9 @@ impl PeerManager {
         self.by_tag.remove(&old_tag);
         self.by_tag.insert(conn_tag, idx);
         self.record_new_epoch(idx);
+        // #568: this node completed a handshake: a dropped one is done with.
+        let pk = self.peers[idx].pubkey;
+        self.nat_forget_retired(&pk);
         self.note_rekey();
         self.metrics.set_current_epoch(new_epoch);
 
@@ -899,6 +913,34 @@ mod tests {
             Some(tag),
             "current epoch must be untouched by scheduling a relay rekey"
         );
+    }
+
+    /// The epoch a rekey Init begins sends to the address the peer is known
+    /// at, not to where the Init came from. A relayed peer has none.
+    #[test]
+    fn a_rekey_init_does_not_say_where_the_next_epoch_sends() {
+        let src: SocketAddr = "198.51.100.7:40001".parse().unwrap();
+        for (relayed_peer, via_relay) in [(false, false), (true, false), (false, true)] {
+            let (mut pm, _, home) = pm_with_established_peer([1u8; 32], [2u8; 32], u64::MAX);
+            let relay = MockRdv {
+                server: mock_server(),
+                sent: SentLog::default(),
+            };
+            pm.add_relay("r".into(), Box::new(relay));
+            pm.peers[0].relay = relayed_peer;
+            let ts = crate::handshake::now_tai64n();
+            let init = fake_established();
+            let _ = pm.rekey_init_core(0, init, vec![1], [9; 32], ts, None, 0, src, via_relay, 5);
+            let PeerSessionState::Established(epochs) = &mut pm.peers[0].state else {
+                panic!("not established");
+            };
+            let want = match (relayed_peer, via_relay) {
+                (false, false) => home,
+                (_, true) => mock_server(),
+                (true, false) => src,
+            };
+            assert_eq!(epochs.next_mut().unwrap().peer_addr(), want);
+        }
     }
 
     #[test]

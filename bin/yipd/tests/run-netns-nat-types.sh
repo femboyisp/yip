@@ -47,7 +47,8 @@
 #
 # Runs (each on fresh namespaces):
 #   1. A full_cone, B address_restricted: both classified (provisionally:
-#      the first run cannot rule out open flows); ping.
+#      the first run cannot rule out open flows); ping; neither side on the
+#      relay.
 #   2. A port_restricted, B symmetric_seq and then symmetric_seq_after,
 #      NAT_RUNS times each: both classified; ping; the tunnel is direct (B's
 #      ports predicted, relay-forwarded=0) and A moved its punch; the
@@ -71,7 +72,9 @@
 #  7b. As 7, but B joins 15 s after A, when A has long given up on it for
 #      the relay (after the 5 s punch window: the same state as after a
 #      minute). B's lookup brings A its observations; A tries a direct path
-#      again and the tunnel is direct.
+#      again and the tunnel is direct (if A's relayed handshake crossed
+#      B's lookup, B moves from that relayed session to the direct one, and
+#      the relay carries at most 10 of its datagrams).
 #  7c. The same with two port-restricted NATs: A, waiting, answers B's
 #      handshake (logged), and the tunnel is direct.
 #   8. A and B on one LAN behind one port-restricted NAT (no hairpin), each
@@ -85,6 +88,11 @@
 #      up, waits for B's handshake, which never arrives, and then starts its
 #      own; the time between the two is printed (the wait is 1.5 s) and the
 #      ping goes through the relay.
+#
+# Every ping run of 30 needs at least MIN_REPLIES (10) replies, and
+# MIN_LAST_REPLIES (3) to its last 5 pings, so that a tunnel that stops
+# working fails. Run 9, which drops B's packets on purpose, needs only the 10
+# (of 60); 5b and the late-joiner matrix have their own minimums.
 #
 # In runs 2 and 3 the direct path comes from A moving its punch to B's
 # handshake or, when B looked A up while A was idle, from A answering it.
@@ -399,7 +407,9 @@ EOF
 launch_node() {
     local n="$1" ns="$2" log="$TMPDIR_TEST/yip$1.log" fifo="$TMPDIR_TEST/yip$1.fifo"
     mkfifo "$fifo"
-    (while IFS= read -r l; do printf '%s %s\n' "$(date +%s.%N)" "$l"; done \
+    # $EPOCHREALTIME, not `date`: no process per line, so a busy log does
+    # not fall behind and shift the times runs 6 and 9 measure.
+    (while IFS= read -r l; do printf '%s %s\n' "${EPOCHREALTIME/,/.}" "$l"; done \
         <"$fifo" >"$log") &
     ip netns exec "$ns" env "${NODE_ENV[@]}" "$YIPD" "$TMPDIR_TEST/yip$n.conf" >"$fifo" 2>&1 &
     if [ "$n" = A ]; then PID_A=$!; else PID_B=$!; fi
@@ -482,27 +492,74 @@ expect_nat() {
     ctl "$ns" "$n" nat | sed 's/^/    /'
 }
 
-# Ping B from A and B from A at once; 0 when both get replies.
+# The replies a ping run must get out of 30 (one every 0.5 s): the first
+# wait for the tunnel (up to about 8 s through the relay), the rest must
+# arrive. One reply is not a working tunnel.
+MIN_REPLIES=10
+MIN_LAST_REPLIES=3
+
+# `<log>`: the replies a ping log counts.
+replies() {
+    local n
+    n="$(grep -oE '[0-9]+ received' "$1" | cut -d' ' -f1)"
+    echo "${n:-0}"
+}
+
+# `<log> <min>`: whether a ping log has at least `min` replies; says so
+# when not.
+enough_replies() {
+    local got
+    got="$(replies "$1")"
+    [ "$got" -ge "$2" ] && return 0
+    echo "[check] $(basename "$1" .log): $got replies, at least $2 needed"
+    return 1
+}
+
+# `<log> <sent>`: how many of the last 5 of `sent` pings got a reply.
+last_replies() {
+    awk -v first="$(($2 - 4))" '
+        / bytes from / && match($0, /icmp_seq=[0-9]+/) {
+            n = substr($0, RSTART + 9, RLENGTH - 9) + 0
+            if (n >= first && !(n in seen)) { seen[n]; got++ }
+        }
+        END { print got + 0 }' "$1"
+}
+
+# `<log>`: whether a run of 30 pings has at least MIN_REPLIES replies and the
+# tunnel still worked at its end; says so when not.
+ping_run_ok() {
+    enough_replies "$1" "$MIN_REPLIES" || return 1
+    local got
+    got="$(last_replies "$1" 30)"
+    [ "$got" -ge "$MIN_LAST_REPLIES" ] && return 0
+    echo "[check] $(basename "$1" .log): $got replies to the last 5 pings, at least $MIN_LAST_REPLIES needed"
+    return 1
+}
+
+# Ping B from A and A from B at once; 0 when both runs are `ping_run_ok`.
 ping_both() {
-    set +e
     ip netns exec "$NS_A" ping -6 -c 30 -i 0.5 -W 1 "$ADDR_B" >"$TMPDIR_TEST/pingAB.log" 2>&1 &
     local p1=$!
     ip netns exec "$NS_B" ping -6 -c 30 -i 0.5 -W 1 "$ADDR_A" >"$TMPDIR_TEST/pingBA.log" 2>&1 &
     local p2=$!
-    wait "$p1"; local s1=$?
-    wait "$p2"; local s2=$?
-    set -e
-    [ "$s1" -eq 0 ] && [ "$s2" -eq 0 ]
+    wait "$p1" || true
+    wait "$p2" || true
+    local ok=0
+    ping_run_ok "$TMPDIR_TEST/pingAB.log" || ok=1
+    ping_run_ok "$TMPDIR_TEST/pingBA.log" || ok=1
+    return "$ok"
 }
 
-# Ping B from A only; 0 when it gets replies.
+# Ping B from A only; 0 when the run is `ping_run_ok`.
 ping_from_a() {
-    ip netns exec "$NS_A" ping -6 -c 30 -i 0.5 -W 1 "$ADDR_B" >"$TMPDIR_TEST/pingAB.log" 2>&1
+    ip netns exec "$NS_A" ping -6 -c 30 -i 0.5 -W 1 "$ADDR_B" >"$TMPDIR_TEST/pingAB.log" 2>&1 || true
+    ping_run_ok "$TMPDIR_TEST/pingAB.log"
 }
 
-# Ping A from B only; 0 when it gets replies.
+# Ping A from B only; 0 when the run is `ping_run_ok`.
 ping_from_b() {
-    ip netns exec "$NS_B" ping -6 -c 30 -i 0.5 -W 1 "$ADDR_A" >"$TMPDIR_TEST/pingBA.log" 2>&1
+    ip netns exec "$NS_B" ping -6 -c 30 -i 0.5 -W 1 "$ADDR_A" >"$TMPDIR_TEST/pingBA.log" 2>&1 || true
+    ping_run_ok "$TMPDIR_TEST/pingBA.log"
 }
 
 # `<log> <text>`: whether a node's log has a line.
@@ -510,8 +567,21 @@ logged() {
     grep -qF "$2" "$TMPDIR_TEST/$1.log"
 }
 
-# The relay's count of datagrams it forwarded (it logs it on exit).
+# The relay's count of datagrams it forwarded. It logs the count every 5 s
+# (its sweep), not on exit: wait for one more count line than there is now,
+# so the count covers everything up to this call, then stop the relay. Fails
+# when no new line comes within 12 s: the last count would be an old one.
 relay_forwarded() {
+    local n0 i new=no
+    n0="$(grep -c 'relay-forwarded=' "$TMPDIR_TEST/rdv.log" || true)"
+    for i in $(seq 1 120); do
+        [ "$(grep -c 'relay-forwarded=' "$TMPDIR_TEST/rdv.log" || true)" -gt "${n0:-0}" ] && new=yes && break
+        sleep 0.1
+    done
+    if [ "$new" != yes ]; then
+        echo "[FAIL] the relay logged no new count within 12 s" >&2
+        return 1
+    fi
     kill "$PID_RDV" 2>/dev/null || true
     wait "$PID_RDV" 2>/dev/null || true
     PID_RDV=""
@@ -531,9 +601,10 @@ relay_pkts() {
 # ── late-joiner matrix ──────────────────────────────────────────────────────
 # B joins 15 s after A, when A has long given up on it for the relay, for
 # each NAT profile on both sides and both key orders. After a first ping
-# (the tunnel is up), 40 pings from B: the path is "relay" when the relay
-# received at least 40 more datagrams meanwhile (keepalives and
-# registrations are far fewer), "direct" otherwise.
+# (the tunnel is up), 40 pings from B, of which at least 36 must be
+# answered ("lossy" otherwise): the path is "relay" when the relay received
+# at least 40 more datagrams meanwhile (keepalives and registrations are far
+# fewer), "direct" otherwise.
 if [ -n "$NAT_LATE_MATRIX" ]; then
     # Which binaries ran, so a report can be matched to its build.
     echo "[late] yipd sha256 $(sha256sum "$YIPD" | cut -d' ' -f1), yip-rendezvous sha256 $(sha256sum "$RDV" | cut -d' ' -f1)"
@@ -542,17 +613,24 @@ if [ -n "$NAT_LATE_MATRIX" ]; then
         for order in A_smaller A_larger; do
             [ "$order" = A_larger ] && swap_keys
             setup_run "$profile" "$profile" "" 15
-            t0="$(date +%s.%N)"
+            t0="${EPOCHREALTIME/,/.}"
             if ! ip netns exec "$NS_B" ping -6 -c 1 -w 120 "$ADDR_A" >/dev/null 2>&1; then
                 path=none
                 echo "[late] no reply within 120 s of B's start"
             else
-                echo "[late] first reply $(awk -v a="$t0" -v b="$(date +%s.%N)" 'BEGIN { printf "%.1f", b - a }') s after B's TUN was up"
+                echo "[late] first reply $(awk -v a="$t0" -v b="${EPOCHREALTIME/,/.}" 'BEGIN { printf "%.1f", b - a }') s after B's TUN was up"
                 before="$(relay_pkts)"
                 ip netns exec "$NS_B" ping -6 -c 40 -i 0.1 -W 1 "$ADDR_A" >"$TMPDIR_TEST/pingBA.log" 2>&1 || true
                 after="$(relay_pkts)"
-                if [ $((after - before)) -ge 40 ]; then path=relay; else path=direct; fi
-                echo "[late] relay datagrams during 40 pings: $((after - before))"
+                got="$(replies "$TMPDIR_TEST/pingBA.log")"
+                if [ "$got" -lt 36 ]; then
+                    path=lossy
+                elif [ $((after - before)) -ge 40 ]; then
+                    path=relay
+                else
+                    path=direct
+                fi
+                echo "[late] replies to 40 pings: $got, relay datagrams meanwhile: $((after - before))"
             fi
             echo "[late] $profile, $order: $path"
             if [ "$path" != direct ]; then
@@ -578,7 +656,15 @@ setup_run full_cone address_restricted ""
 expect_nat "$NS_A" A full_cone
 expect_nat "$NS_B" B address_restricted
 ping_both || { echo "[FAIL] ping"; dump_logs; exit 1; }
-echo "[PASS] A and B reach each other"
+path_a="$(peer_path "$NS_A" A)"
+path_b="$(peer_path "$NS_B" B)"
+echo "[check] path A: $path_a, path B: $path_b"
+if [ "$path_a" = relay ] || [ "$path_b" = relay ]; then
+    echo "[FAIL] two cones went through the relay"
+    dump_logs
+    exit 1
+fi
+echo "[PASS] A and B reach each other directly"
 teardown
 
 # ── run 2: port-restricted cone and a predictable symmetric NAT ─────────────
@@ -597,7 +683,7 @@ for profile in symmetric_seq symmetric_seq_after; do
         fi
         path_a="$(peer_path "$NS_A" A)"
         path_b="$(peer_path "$NS_B" B)"
-        fwd="$(relay_forwarded)"
+        fwd="$(relay_forwarded)" || { dump_logs; exit 1; }
         moved=no
         logged yipA "punching there" && moved=yes
         looked=no
@@ -627,7 +713,7 @@ expect_nat "$NS_A" A port_restricted
 expect_nat "$NS_B" B symmetric true
 ping_from_a || { echo "[FAIL] ping from A"; dump_logs; exit 1; }
 path_a="$(peer_path "$NS_A" A)"
-fwd="$(relay_forwarded)"
+fwd="$(relay_forwarded)" || { dump_logs; exit 1; }
 echo "[check] path A: $path_a, relay-forwarded=${fwd:-0}"
 if [ "${fwd:-0}" -ne 0 ] || [ "$path_a" = relay ]; then
     echo "[FAIL] one-sided traffic did not get a direct path"
@@ -643,7 +729,7 @@ setup_run port_restricted symmetric_seq "nat_port_prediction=false"
 expect_nat "$NS_B" B symmetric true
 ping_both || { echo "[FAIL] ping through the relay"; dump_logs; exit 1; }
 path_a="$(peer_path "$NS_A" A)"
-fwd="$(relay_forwarded)"
+fwd="$(relay_forwarded)" || { dump_logs; exit 1; }
 echo "[check] path A: $path_a, relay-forwarded=${fwd:-0}"
 if [ "$path_a" != relay ] || [ "${fwd:-0}" -eq 0 ]; then
     echo "[FAIL] without prediction the tunnel must need the relay"
@@ -741,7 +827,7 @@ expect_nat "$NS_A" A port_restricted
 expect_nat "$NS_B" B symmetric true
 ping_from_b || { echo "[FAIL] ping from B"; dump_logs; exit 1; }
 path_b="$(peer_path "$NS_B" B)"
-fwd="$(relay_forwarded)"
+fwd="$(relay_forwarded)" || { dump_logs; exit 1; }
 looked=no; answered=no; moved=no
 logged yipA "a member looked this node up" && looked=yes
 logged yipA "answered the handshake of the member that looked this node up" && answered=yes
@@ -779,15 +865,18 @@ for variant in "7b symmetric_seq_after 15" "7b symmetric_seq_after 15.4" \
     setup_run port_restricted "$pb" "" "$delay"
     ping_from_b || { echo "[FAIL] ping from B"; dump_logs; exit 1; }
     path_b="$(peer_path "$NS_B" B)"
-    fwd="$(relay_forwarded)"
-    again=no; answered=no
+    fwd="$(relay_forwarded)" || { dump_logs; exit 1; }
+    again=no; answered=no; crossed=no
     # A tried a direct path again, or (A's relayed handshake crossed B's
-    # lookup) B moved from the relayed session to the direct one.
+    # lookup) B moved from the relayed session to the direct one: then the
+    # relay carried that session's first packets, a few.
     logged yipA "trying a direct path again" && again=yes
-    logged yipB "answered on the direct path: moved to it" && again=yes
+    logged yipB "answered on the direct path: moved to it" && again=yes && crossed=yes
+    fwd_max=0
+    [ "$crossed" = yes ] && fwd_max=10
     logged yipA "answered the handshake of the member that looked this node up" && answered=yes
-    echo "[check] path B: $path_b, relay-forwarded=${fwd:-0}, A tried direct again: $again, A answered while waiting: $answered"
-    if [ "$again" != yes ] || [ "${fwd:-0}" -ne 0 ] || [ "$path_b" = relay ]; then
+    echo "[check] path B: $path_b, relay-forwarded=${fwd:-0} (at most $fwd_max), A tried direct again: $again, A answered while waiting: $answered"
+    if [ "$again" != yes ] || [ "${fwd:-0}" -gt "$fwd_max" ] || [ "$path_b" = relay ]; then
         echo "[FAIL] a peer that came online later did not get a direct path"
         dump_logs
         exit 1
@@ -810,7 +899,7 @@ LAN=1; EXTRA_B="advertise=$IP_B_LAN:$PORT"
 setup_run port_restricted port_restricted "advertise=$IP_A:$PORT" 2
 ping_from_b || { echo "[FAIL] ping from B"; dump_logs; exit 1; }
 path_b="$(peer_path "$NS_B" B)"
-fwd="$(relay_forwarded)"
+fwd="$(relay_forwarded)" || { dump_logs; exit 1; }
 looked=no
 logged yipA "a member looked this node up" && looked=yes
 answered=no
@@ -832,7 +921,7 @@ ping_a_bg() {
 echo "[run 9] A and B port_restricted, A started first with traffic, B's packets to A dropped"
 DROP_B_AT_RA=1; BEFORE_B=ping_a_bg; PING_A_PID=""
 setup_run port_restricted port_restricted "" 2
-set +e; wait "$PING_A_PID"; ping_ok=$?; set -e
+wait "$PING_A_PID" || true
 t_looked="$(logged_at yipA "a member looked this node up")"
 t_own="$(logged_at yipA "starting ours")"
 if [ -z "$t_looked" ] || [ -z "$t_own" ]; then
@@ -847,7 +936,7 @@ if ! awk -v w="$wait_s" 'BEGIN { exit !(w >= 1.4 && w <= 2.5) }'; then
     dump_logs
     exit 1
 fi
-if [ "$ping_ok" -ne 0 ]; then
+if ! enough_replies "$TMPDIR_TEST/pingAB.log" "$MIN_REPLIES"; then
     echo "[FAIL] ping from A through the relay"
     dump_logs
     exit 1
