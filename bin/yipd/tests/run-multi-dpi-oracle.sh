@@ -1445,7 +1445,7 @@ LUA
         fi
     fi
 
-    if [ ! -f "$log_file" ] && [ ! -f "$alert_file" ]; then
+    if [ ! -s "$log_file" ] && [ ! -s "$alert_file" ]; then
         echo "FAIL (snort3 output not generated)"
         return 0
     fi

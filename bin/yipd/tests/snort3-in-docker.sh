@@ -14,7 +14,27 @@ set -eu
 IMAGE="${SNORT3_IMAGE:-ciscotalos/snort3:latest@sha256:f15f714fd61ade114b1039687dd43352cae26cd6401b89f2b03404e0d21e322f}"
 
 mounts="-v $PWD:$PWD"
+
+# First pass: mount any `-l <dir>` log directory read-write before mounting
+# other paths read-only (since `-c <dir>/snort.lua` often shares `<dir>`).
 prev=""
+for arg in "$@"; do
+    if [ "$prev" = "-l" ]; then
+        case "$arg" in
+            /*)
+                if [ -d "$arg" ]; then
+                    case " $mounts " in
+                        *" -v $arg:"*) ;;
+                        *) mounts="$mounts -v $arg:$arg" ;;
+                    esac
+                fi
+                ;;
+        esac
+    fi
+    prev="$arg"
+done
+
+# Second pass: mount parent directories of other absolute paths read-only.
 for arg in "$@"; do
     case "$arg" in
         /*)
@@ -25,20 +45,20 @@ for arg in "$@"; do
             fi
             case " $mounts " in
                 *" -v $dir:"*) ;; # already mounted (docker rejects duplicates)
-                *)
-                    if [ -d "$dir" ]; then
-                        if [ "$prev" = "-l" ] || [ -d "$arg" ]; then
-                            mounts="$mounts -v $dir:$dir"
-                        else
-                            mounts="$mounts -v $dir:$dir:ro"
-                        fi
-                    fi
-                    ;;
+                *) [ -d "$dir" ] && mounts="$mounts -v $dir:$dir:ro" ;;
             esac
             ;;
     esac
-    prev="$arg"
 done
 
+# Override the image's interactive shell entrypoint and resolve `snort` on PATH
+# (or common install prefixes inside ciscotalos/snort3).
 # shellcheck disable=SC2086 # $mounts is a list of flags, split on purpose.
-exec docker run --rm --network none $mounts -w "$PWD" "$IMAGE" snort "$@"
+exec docker run --rm --network none --entrypoint /bin/sh $mounts -w "$PWD" "$IMAGE" -c '
+    for p in /usr/local/bin/snort /usr/bin/snort /home/snorty/snort3/bin/snort; do
+        if [ -x "$p" ]; then
+            exec "$p" "$@"
+        fi
+    done
+    exec snort "$@"
+' -- "$@"
