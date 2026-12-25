@@ -322,6 +322,8 @@ pub struct MetricsRegistry {
     split_blocked_packets: AtomicU64,
     tun_link_scoped_dropped: AtomicU64,
     split_blocked_bytes: AtomicU64,
+    /// Inits dropped for a missing or wrong `mac1` (#566).
+    handshake_bad_mac1: AtomicU64,
     split_overlay_packets: AtomicU64,
     split_overlay_bytes: AtomicU64,
     // Membership certificate (#422)
@@ -391,6 +393,7 @@ impl MetricsRegistry {
             split_blocked_packets: AtomicU64::new(0),
             tun_link_scoped_dropped: AtomicU64::new(0),
             split_blocked_bytes: AtomicU64::new(0),
+            handshake_bad_mac1: AtomicU64::new(0),
             split_overlay_packets: AtomicU64::new(0),
             split_overlay_bytes: AtomicU64::new(0),
         }
@@ -672,6 +675,16 @@ impl MetricsRegistry {
         self.tun_link_scoped_dropped.load(Ordering::Relaxed)
     }
 
+    /// Record an Init dropped for a missing or wrong `mac1` (#566).
+    pub fn record_bad_mac1(&self) {
+        self.handshake_bad_mac1.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Inits dropped for a missing or wrong `mac1` (#566).
+    pub fn bad_mac1_dropped(&self) -> u64 {
+        self.handshake_bad_mac1.load(Ordering::Relaxed)
+    }
+
     /// Record packets and bytes the split-tunnel rules dropped (blocked).
     pub fn record_split_tunnel_block(&self, bytes: u64, packets: u64) {
         self.split_blocked_bytes.fetch_add(bytes, Ordering::Relaxed);
@@ -932,29 +945,36 @@ impl MetricsRegistry {
                 );
             }
 
+            // Only measured peers get a sample: an absent series, not a
+            // made-up 0, until a round trip has been timed (#558).
             out.push_str(
-                "# HELP yip_peer_rtt_milliseconds Smoothed RTT in milliseconds per peer\n",
+                "# HELP yip_peer_rtt_milliseconds Last round trip measured per peer on its \
+current path (handshake or yipctl ping), in milliseconds\n",
             );
             out.push_str("# TYPE yip_peer_rtt_milliseconds gauge\n");
             for p in peer_stats {
-                let rtt = p.rtt_ms.unwrap_or(0);
-                let _ = writeln!(
-                    out,
-                    "yip_peer_rtt_milliseconds{{peer=\"{}\",transport=\"{}\"}} {}",
-                    p.node_addr, p.transport, rtt
-                );
+                if let Some(rtt) = p.rtt_ms {
+                    let _ = writeln!(
+                        out,
+                        "yip_peer_rtt_milliseconds{{peer=\"{}\",transport=\"{}\"}} {}",
+                        p.node_addr, p.transport, rtt
+                    );
+                }
             }
 
+            // The FEC encoder's repair ratio, not a loss measurement: it was
+            // exported as `yip_peer_loss_ratio` before #558.
             out.push_str(
-                "# HELP yip_peer_loss_ratio Moving packet loss ratio (0.0 to 1.0) per peer\n",
+                "# HELP yip_peer_fec_repair_ratio Repair symbols sent per data symbol (0.0 to 1.0), \
+as the FEC encoder is set per peer\n",
             );
-            out.push_str("# TYPE yip_peer_loss_ratio gauge\n");
+            out.push_str("# TYPE yip_peer_fec_repair_ratio gauge\n");
             for p in peer_stats {
-                let loss = p.fec_ratio_pct as f64 / 100.0;
+                let ratio = p.fec_ratio_pct as f64 / 100.0;
                 let _ = writeln!(
                     out,
-                    "yip_peer_loss_ratio{{peer=\"{}\",transport=\"{}\"}} {:.4}",
-                    p.node_addr, p.transport, loss
+                    "yip_peer_fec_repair_ratio{{peer=\"{}\",transport=\"{}\"}} {:.4}",
+                    p.node_addr, p.transport, ratio
                 );
             }
         }
@@ -1070,6 +1090,14 @@ impl MetricsRegistry {
             self.tun_link_scoped_dropped.load(Ordering::Relaxed)
         );
 
+        out.push_str("# HELP yip_handshake_init_bad_mac1_total Inits dropped for a missing or wrong mac1 (an older peer, or one holding another public key for this node)\n");
+        out.push_str("# TYPE yip_handshake_init_bad_mac1_total counter\n");
+        let _ = writeln!(
+            out,
+            "yip_handshake_init_bad_mac1_total {}",
+            self.handshake_bad_mac1.load(Ordering::Relaxed)
+        );
+
         // Split tunnel metrics
         out.push_str("# HELP yip_split_tunnel_blocked_packets_total Packets the split-tunnel rules kept out of the tunnel, dropped (not routed elsewhere)\n");
         out.push_str("# TYPE yip_split_tunnel_blocked_packets_total counter\n");
@@ -1099,9 +1127,9 @@ impl MetricsRegistry {
 
         // Device naming metrics (#383)
         let naming_collisions = self.naming_collisions.load(Ordering::Relaxed);
-        out.push_str("# HELP yip_naming_collisions_total Current count of mesh devices experiencing a base-name collision\n");
-        out.push_str("# TYPE yip_naming_collisions_total gauge\n");
-        let _ = writeln!(out, "yip_naming_collisions_total {naming_collisions}");
+        out.push_str("# HELP yip_naming_collisions Current count of mesh devices experiencing a base-name collision\n");
+        out.push_str("# TYPE yip_naming_collisions gauge\n");
+        let _ = writeln!(out, "yip_naming_collisions {naming_collisions}");
 
         let name_renames = self.name_renames.load(Ordering::Relaxed);
         out.push_str("# HELP yip_name_renames_total Total successful local device renames\n");
@@ -1486,6 +1514,7 @@ mod tests {
         crate::peer_manager::PeerStats {
             public_key: [key; 32],
             alias: None,
+            controller_name: None,
             endpoint: None,
             node_addr: std::net::Ipv6Addr::UNSPECIFIED,
             state: state.to_string(),
@@ -1496,7 +1525,7 @@ mod tests {
             rx_packets: rx / 100,
             fec_recovered: fec,
             transport: "Direct UDP".to_string(),
-            rtt_ms: rtt,
+            rtt_ms: rtt.map(f64::from),
             fec_ratio_pct: 5,
             cert_status: "CA Valid".to_string(),
             name: None,
@@ -1524,7 +1553,11 @@ mod tests {
         let p1 = merged.iter().find(|p| p.public_key == [1; 32]).unwrap();
         assert_eq!((p1.tx_bytes, p1.rx_bytes, p1.fec_recovered), (3000, 510, 7));
         assert_eq!((p1.tx_packets, p1.rx_packets), (30, 5));
-        assert_eq!(p1.rtt_ms, Some(70), "descriptive fields come from shard 0");
+        assert_eq!(
+            p1.rtt_ms,
+            Some(70.0),
+            "descriptive fields come from shard 0"
+        );
         assert_eq!(p1.last_activity_ms, 9, "latest activity across shards");
         let p2 = merged.iter().find(|p| p.public_key == [2; 32]).unwrap();
         assert_eq!(p2.tx_bytes, 100, "a peer only one shard knows is kept");
@@ -1555,7 +1588,7 @@ mod tests {
             got[0].state, "established",
             "shard 0's fresh state, not its stale report"
         );
-        assert_eq!(got[0].rtt_ms, Some(40));
+        assert_eq!(got[0].rtt_ms, Some(40.0));
     }
 
     #[test]
@@ -1762,10 +1795,11 @@ mod tests {
             rx_packets: 5,
             fec_recovered: 2,
             transport: "Direct UDP".into(),
-            rtt_ms: Some(15),
+            rtt_ms: Some(15.0),
             fec_ratio_pct: 5,
             cert_status: "CA valid".into(),
             alias: None,
+            controller_name: None,
             allowed_ips: Vec::new(),
             name: None,
             name_source: None,
@@ -1787,8 +1821,29 @@ mod tests {
             .contains("yip_peer_rx_bytes_total{peer=\"fd00::1\",transport=\"Direct UDP\"} 4096"));
         assert!(rendered
             .contains("yip_peer_rtt_milliseconds{peer=\"fd00::1\",transport=\"Direct UDP\"} 15"));
-        assert!(rendered
-            .contains("yip_peer_loss_ratio{peer=\"fd00::1\",transport=\"Direct UDP\"} 0.0500"));
+        assert!(rendered.contains(
+            "yip_peer_fec_repair_ratio{peer=\"fd00::1\",transport=\"Direct UDP\"} 0.0500"
+        ));
+        assert!(!rendered.contains("yip_peer_loss_ratio"));
+        assert!(!rendered.contains("Smoothed"));
+    }
+
+    /// A peer whose RTT was never measured has no RTT sample, not a 0 (#558).
+    #[test]
+    fn unmeasured_rtt_has_no_sample() {
+        let registry = MetricsRegistry::new();
+        let peer = stats(1, "established", 0, 10, 0, None, 5);
+        let rendered = registry.render_prometheus(std::slice::from_ref(&peer));
+        assert!(rendered.contains("# TYPE yip_peer_rtt_milliseconds gauge"));
+        assert!(
+            !rendered.contains("yip_peer_rtt_milliseconds{"),
+            "no made-up sample: {rendered}"
+        );
+        let measured = stats(1, "established", 0, 10, 0, Some(3), 5);
+        let rendered = registry.render_prometheus(std::slice::from_ref(&measured));
+        assert!(
+            rendered.contains("yip_peer_rtt_milliseconds{peer=\"::\",transport=\"Direct UDP\"} 3")
+        );
     }
 
     #[test]
@@ -1946,10 +2001,11 @@ mod tests {
             rx_packets: 2,
             fec_recovered: 1,
             transport: "Direct UDP".into(),
-            rtt_ms: Some(25),
+            rtt_ms: Some(25.0),
             fec_ratio_pct: 10,
             cert_status: "CA valid".into(),
             alias: None,
+            controller_name: None,
             allowed_ips: Vec::new(),
             name: None,
             name_source: None,
@@ -1981,7 +2037,7 @@ mod tests {
     fn test_naming_metrics_prometheus_rendering() {
         let registry = MetricsRegistry::new();
         let initial = registry.render_prometheus(&[]);
-        assert!(initial.contains("yip_naming_collisions_total 0"));
+        assert!(initial.contains("yip_naming_collisions 0"));
         assert!(initial.contains("yip_name_renames_total 0"));
 
         registry.set_naming_collisions(3);
@@ -1992,10 +2048,25 @@ mod tests {
         assert_eq!(registry.name_renames(), 2);
 
         let updated = registry.render_prometheus(&[]);
-        assert!(updated.contains("# TYPE yip_naming_collisions_total gauge\n"));
-        assert!(updated.contains("yip_naming_collisions_total 3\n"));
+        assert!(updated.contains("# TYPE yip_naming_collisions gauge\n"));
+        assert!(updated.contains("yip_naming_collisions 3\n"));
         assert!(updated.contains("# TYPE yip_name_renames_total counter\n"));
         assert!(updated.contains("yip_name_renames_total 2\n"));
+    }
+
+    #[test]
+    fn bad_mac1_drops_have_a_counter_of_their_own() {
+        let registry = MetricsRegistry::new();
+        assert!(registry
+            .render_prometheus(&[])
+            .contains("yip_handshake_init_bad_mac1_total 0\n"));
+        registry.record_bad_mac1();
+        registry.record_bad_mac1();
+        assert_eq!(registry.bad_mac1_dropped(), 2);
+        let rendered = registry.render_prometheus(&[]);
+        assert!(rendered.contains("# TYPE yip_handshake_init_bad_mac1_total counter\n"));
+        assert!(rendered.contains("yip_handshake_init_bad_mac1_total 2\n"));
+        assert!(rendered.contains("yip_crypto_handshake_failures_total 0"));
     }
 
     #[test]

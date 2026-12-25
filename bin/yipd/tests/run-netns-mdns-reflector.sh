@@ -12,6 +12,9 @@
 #   - Avahi #203 spoofed non-link-local source silent drop.
 #   - RFC 6762 `TTL = 0` goodbye emission on peer disconnect.
 #
+# The reflector is not ready yet, and a normal build refuses mdns=on: build with
+# `cargo build --release -p yipd --features unstable-mdns`.
+#
 # Usage: run-netns-mdns-reflector.sh <path-to-yipd-binary> <path-to-yip-ca-binary>
 set -euo pipefail
 
@@ -359,7 +362,8 @@ def open_mcast_sock(iface_ip: str, timeout: float = 3.0) -> socket.socket:
     s.setsockopt(socket.IPPROTO_IP, socket.IP_MULTICAST_IF, socket.inet_aton(iface_ip))
     s.setsockopt(socket.IPPROTO_IP, socket.IP_MULTICAST_LOOP, 1)
     s.setsockopt(socket.IPPROTO_IP, socket.IP_MULTICAST_TTL, 255)
-    s.setsockopt(socket.IPPROTO_IP, socket.IP_RECVTTL, 1)
+    # socket.IP_RECVTTL is in Python 3.14 and later; 12 is its Linux value.
+    s.setsockopt(socket.IPPROTO_IP, getattr(socket, "IP_RECVTTL", 12), 1)
     s.settimeout(timeout)
     return s
 PYEOF

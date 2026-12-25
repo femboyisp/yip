@@ -230,6 +230,8 @@ pub struct XdpState {
     pub tx_bytes: u64,
     /// AF_XDP data path counters (#531).
     pub path: yip_proto::control::XdpPathCounters,
+    /// Why zero-copy is not in use, when it was tried (#545).
+    pub zero_copy_refused: Option<String>,
 }
 
 impl Default for XdpState {
@@ -256,6 +258,7 @@ impl Default for XdpState {
             rx_bytes: 0,
             tx_bytes: 0,
             path: Default::default(),
+            zero_copy_refused: None,
         }
     }
 }
@@ -289,6 +292,7 @@ impl XdpState {
             rx_bytes: self.rx_bytes,
             tx_bytes: self.tx_bytes,
             path: self.path.clone(),
+            zero_copy_refused: self.zero_copy_refused.clone(),
         }
     }
 
@@ -315,6 +319,10 @@ impl XdpState {
 pub struct ControlRequest {
     pub cmd: ControlCmd,
     pub responder: Sender<ControlResponse>,
+    /// Gone (no strong count) once the client that asked has disconnected:
+    /// a ping or trace still in progress is then dropped, freeing its slot
+    /// (#558).
+    pub client: std::sync::Weak<()>,
 }
 
 /// Who may use the control socket, beyond root and the daemon's own user.
@@ -357,9 +365,11 @@ pub struct ControlHandle {
     _worker: JoinHandle<()>,
     socket_path: PathBuf,
     metrics: MetricsSlot,
-    /// The roles the socket was bound with, resolved, and how to resolve
-    /// a new spec the same way.
+    /// The roles the socket was bound with, resolved.
     roles: std::sync::Arc<ControlRoles>,
+    /// And as configured: what a reload compares.
+    spec: ControlRolesSpec,
+    /// How to resolve a spec the same way.
     access: SocketAccess,
 }
 
@@ -448,6 +458,29 @@ impl ControlHandle {
         Self::bind_with_roles(path, &SocketAccess::from_env(), roles)
     }
 
+    /// The config's control socket, if it names one. One from
+    /// `--control-default` (the packaged service files) that cannot be
+    /// opened is logged and left out, so turning the socket on never stops
+    /// the tunnel; one the operator named (`control_socket=`, `--control`)
+    /// is an error.
+    pub fn open_configured(config: &crate::config::Config) -> std::io::Result<Option<Self>> {
+        let Some(path) = &config.control_socket else {
+            return Ok(None);
+        };
+        match Self::bind_configured(path, &config.control_roles) {
+            Ok(handle) => Ok(Some(handle)),
+            Err(e) if config.control_socket_optional => {
+                eprintln!(
+                    "yipd: error: cannot open the control socket at {}: {e}; running without \
+                     it (yipctl cannot reach this yipd; SIGHUP still reloads)",
+                    path.display()
+                );
+                Ok(None)
+            }
+            Err(e) => Err(e),
+        }
+    }
+
     /// [`bind_with`](Self::bind_with) and the roles that say who may run
     /// what, see [`ControlRoles`].
     pub fn bind_with_roles(
@@ -456,6 +489,7 @@ impl ControlHandle {
         roles: &ControlRolesSpec,
     ) -> std::io::Result<Self> {
         use std::os::unix::fs::PermissionsExt;
+        let spec = roles.clone();
         let path = path.as_ref().to_path_buf();
         if let Some(parent) = path.parent() {
             let _ = std::fs::create_dir_all(parent);
@@ -521,14 +555,52 @@ impl ControlHandle {
             socket_path,
             metrics,
             roles,
+            spec: spec.clone(),
             access: access.clone(),
         })
     }
 
-    /// Whether `spec` would give anyone a different role than the socket
-    /// was bound with; `reload` cannot change them. Compared once resolved,
-    /// so reordering the entries or naming a group by its gid is no change.
+    /// Whether `spec` configures other roles than the socket was bound
+    /// with; `reload` cannot change them. The entries as configured are
+    /// compared, both looked up now: so reordering or repeating them, or
+    /// naming a group by its gid, is no change, and neither is a user or
+    /// group that appeared or went while yipd runs (the `yip` group, made
+    /// after it started), which resolving only the new spec made one.
     pub fn changes_roles(&self, spec: &ControlRolesSpec) -> bool {
+        fn now(list: &Option<Vec<ControlPrincipal>>) -> Option<Vec<ControlPrincipal>> {
+            list.as_ref().map(|l| {
+                l.iter()
+                    .map(|p| match p {
+                        ControlPrincipal::User(n) => {
+                            lookup_user_uid(n).map_or_else(|| p.clone(), ControlPrincipal::Uid)
+                        }
+                        ControlPrincipal::Group(n) => {
+                            lookup_group_gid(n).map_or_else(|| p.clone(), ControlPrincipal::Gid)
+                        }
+                        _ => p.clone(),
+                    })
+                    .collect()
+            })
+        }
+        let same = |a: &Option<Vec<ControlPrincipal>>, b: &Option<Vec<ControlPrincipal>>| match (
+            now(a),
+            now(b),
+        ) {
+            (None, None) => true,
+            (Some(a), Some(b)) => {
+                a.iter().all(|p| b.contains(p)) && b.iter().all(|p| a.contains(p))
+            }
+            _ => false,
+        };
+        !(same(&self.spec.read, &spec.read)
+            && same(&self.spec.operate, &spec.operate)
+            && same(&self.spec.admin, &spec.admin))
+    }
+
+    /// Whether `spec`, looked up now, names other users or groups than the
+    /// socket was bound with: a group created, or given another gid, since
+    /// the start. The socket keeps the start's until a restart.
+    pub fn resolves_differently(&self, spec: &ControlRolesSpec) -> bool {
         ControlRoles::resolve(spec, &self.access) != *self.roles
     }
 
@@ -540,8 +612,16 @@ impl ControlHandle {
     /// Drain and execute all pending control requests against the provided `PeerManager`.
     pub fn drain_and_dispatch(&self, pm: &mut PeerManager, device_name: &str, start_time: Instant) {
         while let Ok(req) = self.try_recv() {
-            let resp = dispatch_cmd(pm, req.cmd, device_name, start_time);
-            let _ = req.responder.send(resp);
+            match req.cmd {
+                // Answered later, from `tick`: see `handle_control_request`.
+                ControlCmd::PingPeer { .. } | ControlCmd::TracePath { .. } => {
+                    pm.handle_control_request(req);
+                }
+                cmd => {
+                    let resp = dispatch_cmd(pm, cmd, device_name, start_time);
+                    let _ = req.responder.send(resp);
+                }
+            }
         }
     }
 }
@@ -577,10 +657,34 @@ impl Drop for ControlHandle {
 /// chmodded and renamed into place; the rename is atomic.
 fn bind_private(path: &Path) -> std::io::Result<UnixListener> {
     use std::os::unix::fs::FileTypeExt;
-    // Only a stale socket may be replaced: never a file, a symlink (even a
-    // dangling one) or a directory somebody put there.
+    // Only a stale socket may be replaced: never a live one (another yipd
+    // serves it), a file, a symlink (even a dangling one) or a directory
+    // somebody put there.
     match std::fs::symlink_metadata(path) {
-        Ok(meta) if meta.file_type().is_socket() => std::fs::remove_file(path)?,
+        Ok(meta) if meta.file_type().is_socket() => match UnixStream::connect(path) {
+            Ok(_) => {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::AddrInUse,
+                    format!(
+                        "control socket {} is served by another process (another yipd?); \
+                         not taking it over",
+                        path.display()
+                    ),
+                ));
+            }
+            // Only a refused connection says nobody listens; any other
+            // error (EACCES) leaves that open.
+            Err(e) if e.raw_os_error() == Some(libc::ECONNREFUSED) => std::fs::remove_file(path)?,
+            Err(e) => {
+                return Err(std::io::Error::new(
+                    e.kind(),
+                    format!(
+                        "control socket {} may be in use ({e}); not replacing it",
+                        path.display()
+                    ),
+                ));
+            }
+        },
         Ok(_) => {
             return Err(std::io::Error::other(format!(
                 "control socket path {} exists and is not a socket; not replacing it",
@@ -1030,7 +1134,7 @@ fn handle_client(
                     "a request is UTF-8 JSON",
                 )),
                 Ok(text) if text.trim().is_empty() => None,
-                Ok(text) => match session.answer(text.trim(), &req_tx) {
+                Ok(text) => match session.answer(text.trim(), &req_tx, &writer) {
                     Ok(resp) => Some(resp),
                     Err((code, msg)) => {
                         let _ = send_response(&mut writer, &ControlResponse::err_with(code, msg));
@@ -1087,6 +1191,7 @@ impl Session {
         &mut self,
         line: &str,
         req_tx: &Sender<ControlRequest>,
+        client: &UnixStream,
     ) -> Result<ControlResponse, Refusal> {
         let refused = |(code, msg): Refusal| ControlResponse::err_with(code, msg);
         let cmd = match parse_command(line) {
@@ -1136,7 +1241,7 @@ impl Session {
                     if let Some(note) = note {
                         eprintln!("yipd: control: {note}");
                     }
-                    run_on_event_loop(req_tx, cmd)?
+                    run_on_event_loop(req_tx, cmd, client)?
                 }
             },
         })
@@ -1309,25 +1414,42 @@ fn check_fields(cmd: &ControlCmd, version: u32) -> Result<Option<&'static str>, 
 }
 
 /// Hand `cmd` to the event loop and wait for its response. `Err` is a
-/// response after which the connection should close.
+/// response after which the connection should close. If `client` hangs up
+/// meanwhile (a ping cancelled with Ctrl-C), stop waiting: the event loop
+/// then drops the request (#558).
 fn run_on_event_loop(
     req_tx: &Sender<ControlRequest>,
     cmd: ControlCmd,
+    client: &UnixStream,
 ) -> Result<ControlResponse, Refusal> {
+    use std::os::fd::AsRawFd;
     let (resp_tx, resp_rx) = channel();
+    let alive = std::sync::Arc::new(());
     let req = ControlRequest {
         cmd,
         responder: resp_tx,
+        client: std::sync::Arc::downgrade(&alive),
     };
     if req_tx.send(req).is_err() {
         return Err((ErrorCode::ShuttingDown, "server shutting down".into()));
     }
-    resp_rx.recv().map_err(|_| {
-        (
-            ErrorCode::ShuttingDown,
-            "request dropped by event loop".into(),
-        )
-    })
+    loop {
+        match resp_rx.recv_timeout(std::time::Duration::from_millis(100)) {
+            Ok(resp) => return Ok(resp),
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                if yip_io::epoll::peer_hung_up(client.as_raw_fd()) {
+                    drop(alive);
+                    return Err((ErrorCode::ShuttingDown, "client went away".into()));
+                }
+            }
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                return Err((
+                    ErrorCode::ShuttingDown,
+                    "request dropped by event loop".into(),
+                ))
+            }
+        }
+    }
 }
 
 fn send_response(writer: &mut UnixStream, resp: &ControlResponse) -> std::io::Result<()> {
@@ -1634,6 +1756,12 @@ pub fn dispatch_cmd(
                     let asked = base.is_enabled();
                     (base, asked)
                 }
+                // Buckets with no preset on a node without a defence: padding
+                // only, as in the config file (#567).
+                Ok(None) if !pm.traffic_defense.is_enabled() && over.buckets.is_some() => (
+                    crate::config::padding_only_defense(pm.traffic_defense.cover_interval_ms),
+                    true,
+                ),
                 Ok(None) => (pm.traffic_defense.clone(), pm.traffic_defense.is_enabled()),
                 Err(e) => return ControlResponse::err(e),
             };
@@ -1719,36 +1847,11 @@ pub fn dispatch_cmd(
                 Err(e) => ControlResponse::err(e),
             }
         }
-        ControlCmd::TracePath { peer_node_id } => {
-            let (reachable, hops, total_rtt) = pm.trace_path(&peer_node_id);
-            ControlResponse::TracePath {
-                ok: true,
-                target: peer_node_id,
-                reachable,
-                hops,
-                total_rtt_ms: total_rtt,
-            }
-        }
-        ControlCmd::PingPeer {
-            peer_node_id,
-            count,
-            timeout_ms,
-        } => match pm.ping_peer(&peer_node_id, count, timeout_ms) {
-            Ok(res) => ControlResponse::PingPeer {
-                ok: true,
-                target: res.target,
-                endpoint: res.endpoint,
-                sent: res.sent,
-                received: res.received,
-                packet_loss_pct: res.packet_loss_pct,
-                min_rtt_ms: res.min_rtt_ms,
-                avg_rtt_ms: res.avg_rtt_ms,
-                max_rtt_ms: res.max_rtt_ms,
-                stddev_rtt_ms: res.stddev_rtt_ms,
-                samples: res.samples,
-            },
-            Err(e) => ControlResponse::err(e),
-        },
+        // Answered later, from `tick`: see `PeerManager::start_ping`.
+        ControlCmd::PingPeer { .. } | ControlCmd::TracePath { .. } => ControlResponse::err_with(
+            ErrorCode::InvalidRequest,
+            "answered by the event loop's probes, not dispatch_cmd",
+        ),
         ControlCmd::GetMetrics { peer } => {
             let mut stats = pm.metrics().merged_peer_stats(0, pm.peer_stats());
             if let Some(target) = peer {
@@ -1991,35 +2094,137 @@ pub fn dispatch_cmd(
 }
 
 pub const DEFAULT_CONTROL_SOCKET: &str = "/run/yipd/yip.sock";
-pub const FALLBACK_CONTROL_SOCKET: &str = "/tmp/yipd.sock";
 
-/// Resolve the control socket path from an optional override, falling back to
-/// `/run/yipd/yip.sock` if present, or `/tmp/yipd.sock`.
+/// The control socket `yipctl` talks to: `-c <path>`, or
+/// `/run/yipd/yip.sock`. There is no `/tmp` fallback (#567); a daemon on
+/// another path is reached with `-c`.
 pub fn resolve_control_socket(override_path: Option<&Path>) -> PathBuf {
-    if let Some(p) = override_path {
-        return p.to_path_buf();
+    override_path.map_or_else(|| PathBuf::from(DEFAULT_CONTROL_SOCKET), Path::to_path_buf)
+}
+
+/// Whether `yipctl`, running as `caller_uid`, talks to a control socket
+/// whose server runs as `server_uid`: root, the caller, or the user named
+/// with `yipctl --server-user` (#567).
+pub fn server_is_trusted(server_uid: u32, caller_uid: u32, server_user: Option<u32>) -> bool {
+    server_uid == 0 || server_uid == caller_uid || server_user == Some(server_uid)
+}
+
+/// The uid `yipctl --server-user <name|uid>` names: a number is taken as
+/// a uid, anything else is looked up in the user database.
+pub fn resolve_server_user(arg: &str) -> Result<u32, String> {
+    if let Ok(uid) = arg.parse::<u32>() {
+        return Ok(uid);
     }
-    let run_path = Path::new(DEFAULT_CONTROL_SOCKET);
-    if run_path.exists() {
-        return run_path.to_path_buf();
+    lookup_user_uid(arg).ok_or_else(|| format!("--server-user: no such user '{arg}'"))
+}
+
+/// Refuse a control socket served by anyone but root, the caller, or the
+/// `--server-user` given (#567). The kernel's `SO_PEERCRED` says who
+/// listens; the socket file's owner and mode are not consulted.
+fn check_server(
+    socket_path: &Path,
+    stream: &UnixStream,
+    me: u32,
+    server_user: Option<u32>,
+) -> Result<(), String> {
+    #[cfg(target_os = "linux")]
+    {
+        let cred = yip_io::get_unix_peer_cred(stream).map_err(|e| {
+            format!(
+                "cannot tell who serves the control socket at {} ({e}); not using it",
+                socket_path.display()
+            )
+        })?;
+        if !server_is_trusted(cred.uid, me, server_user) {
+            return Err(format!(
+                "refusing the control socket at {path}: it is served by uid {uid}, which is not \
+                 root, you (uid {me}) or the --server-user given. If uid {uid} runs yipd, add \
+                 `--server-user {uid}` to the command, for example: \
+                 yipctl --server-user {uid} -c {path} status",
+                path = socket_path.display(),
+                uid = cred.uid
+            ));
+        }
+        Ok(())
     }
-    let tmp_path = Path::new(FALLBACK_CONTROL_SOCKET);
-    if tmp_path.exists() {
-        return tmp_path.to_path_buf();
+    // Without peer credentials there is no telling who serves the socket,
+    // so yipctl does not use it (#549 adds them for other platforms).
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = (stream, me, server_user);
+        Err(format!(
+            "refusing the control socket at {}: yipctl cannot check which user serves it on \
+             this platform",
+            socket_path.display()
+        ))
     }
-    run_path.to_path_buf()
+}
+
+/// How long a client waits for the answer to `cmd`: 3 s, or for a ping
+/// or trace as long as its probes can take, plus that.
+pub fn client_wait(cmd: &ControlCmd) -> std::time::Duration {
+    let base = std::time::Duration::from_secs(3);
+    match cmd {
+        ControlCmd::PingPeer {
+            count, timeout_ms, ..
+        } => {
+            base + std::time::Duration::from_millis(crate::peer_manager::ping::ping_budget_ms(
+                *count,
+                *timeout_ms,
+            ))
+        }
+        ControlCmd::TracePath { .. } => {
+            base + std::time::Duration::from_millis(crate::peer_manager::ping::TRACE_TIMEOUT_MS)
+        }
+        _ => base,
+    }
 }
 
 /// Connect to a running yipd daemon over UNIX domain socket and send a control command.
 pub fn client_query(socket_path: &Path, cmd: ControlCmd) -> Result<ControlResponse, String> {
-    let stream = UnixStream::connect(socket_path).map_err(|e| {
-        format!(
-            "failed to connect to yipd control socket at {}: {e}",
-            socket_path.display()
-        )
-    })?;
+    client_query_as(socket_path, None, cmd)
+}
+
+/// [`client_query`], also trusting a server that runs as `server_user`
+/// (`yipctl --server-user`).
+pub fn client_query_as(
+    socket_path: &Path,
+    server_user: Option<u32>,
+    cmd: ControlCmd,
+) -> Result<ControlResponse, String> {
+    query_as_uid(socket_path, yip_io::get_current_uid(), server_user, cmd)
+}
+
+/// Why yipctl could not reach the socket at `path`, and what to do.
+fn connect_error(path: &Path, e: &std::io::Error) -> String {
+    if e.kind() == std::io::ErrorKind::PermissionDenied {
+        return format!(
+            "no permission to use the yipd control socket at {}: {e} (members of the \
+             `{DEFAULT_CONTROL_GROUP}` group may use it: usermod -aG {DEFAULT_CONTROL_GROUP} <user>, \
+             then log in again; or run yipctl as root)",
+            path.display()
+        );
+    }
+    format!(
+        "failed to connect to yipd control socket at {}: {e} (yipd opens a control \
+         socket only when its config sets control_socket=, or it runs as `yipd <conf> \
+         --control <path>` or with --control-default <path>, which the packaged systemd, \
+         OpenRC, runit and NixOS services pass; give yipctl that path with -c)",
+        path.display()
+    )
+}
+
+/// [`client_query_as`] for a caller running as `me`.
+fn query_as_uid(
+    socket_path: &Path,
+    me: u32,
+    server_user: Option<u32>,
+    cmd: ControlCmd,
+) -> Result<ControlResponse, String> {
+    let stream = UnixStream::connect(socket_path).map_err(|e| connect_error(socket_path, &e))?;
+    check_server(socket_path, &stream, me, server_user)?;
     stream
-        .set_read_timeout(Some(std::time::Duration::from_secs(3)))
+        .set_read_timeout(Some(client_wait(&cmd)))
         .map_err(|e| e.to_string())?;
     stream
         .set_write_timeout(Some(std::time::Duration::from_secs(3)))
@@ -2265,6 +2470,9 @@ pub fn format_cli_status(resp: &ControlResponse) -> Result<String, &str> {
 pub enum CliError {
     Msg(String),
     Write(std::io::Error),
+    /// The command printed its result, which is a failure (a ping with no
+    /// reply, an unreachable trace): exit non-zero without another message.
+    Failed(String),
 }
 
 impl From<String> for CliError {
@@ -2282,7 +2490,7 @@ impl From<&str> for CliError {
 impl std::fmt::Display for CliError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            CliError::Msg(m) => f.write_str(m),
+            CliError::Msg(m) | CliError::Failed(m) => f.write_str(m),
             CliError::Write(e) => write!(f, "cannot write output: {e}"),
         }
     }
@@ -2309,10 +2517,24 @@ impl std::fmt::Display for WriteFailed {
 
 impl std::error::Error for WriteFailed {}
 
+/// A result already printed that is a failure, as the `io::Error` payload
+/// made from [`CliError::Failed`].
+#[derive(Debug)]
+struct ResultFailed(String);
+
+impl std::fmt::Display for ResultFailed {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for ResultFailed {}
+
 impl From<CliError> for std::io::Error {
     fn from(e: CliError) -> Self {
         match e {
             CliError::Msg(m) => std::io::Error::other(m),
+            CliError::Failed(m) => std::io::Error::other(ResultFailed(m)),
             // The kind survives: a closed pipe is still `BrokenPipe`.
             CliError::Write(w) => {
                 let kind = w.kind();
@@ -2320,6 +2542,12 @@ impl From<CliError> for std::io::Error {
             }
         }
     }
+}
+
+/// Whether `e` is a printed result that is a failure, see
+/// [`CliError::Failed`]: exit non-zero, print nothing more.
+pub fn is_result_failure(e: &std::io::Error) -> bool {
+    e.get_ref().is_some_and(|r| r.is::<ResultFailed>())
 }
 
 /// Whether `e` is a failed write to the terminal, see [`CliError::Write`].
@@ -2381,9 +2609,10 @@ pub fn show_peers(query: &mut Query<'_>, json: bool, out: &mut dyn Write) -> Res
             if peers.is_empty() {
                 return wr(writeln!(out, "No peers currently configured."));
             }
+            let tw = transport_width(&peers);
             wr(writeln!(
                 out,
-                "\x1b[1;4m{:<39} {:<22} {:<8} {:<13} {:<16} {:<10} {:<24} {:<10} {:<12}\x1b[0m",
+                "\x1b[1;4m{:<39} {:<22} {:<8} {:<13} {:<tw$} {:<10} {:<24} {:<10} {:<12}\x1b[0m",
                 "PEER",
                 "ENDPOINT",
                 "RTT",
@@ -2399,10 +2628,7 @@ pub fn show_peers(query: &mut Query<'_>, json: bool, out: &mut dyn Write) -> Res
                     .endpoint
                     .map(|a| a.to_string())
                     .unwrap_or_else(|| "none".into());
-                let rtt_str = p
-                    .rtt_ms
-                    .map(|ms| format!("{ms} ms"))
-                    .unwrap_or_else(|| "--".into());
+                let rtt_str = fmt_rtt(p.rtt_ms);
                 let traffic = format!(
                     "{} / {}",
                     format_bytes(p.tx_bytes),
@@ -2431,7 +2657,7 @@ pub fn show_peers(query: &mut Query<'_>, json: bool, out: &mut dyn Write) -> Res
                 };
                 wr(writeln!(
                     out,
-                    "{:<39} {:<22} {:<8} {:<22} {:<16} {:<19} {:<24} {:<10} {:<12}",
+                    "{:<39} {:<22} {:<8} {:<22} {:<tw$} {:<19} {:<24} {:<10} {:<12}",
                     peer_str,
                     ep_str,
                     rtt_str,
@@ -2493,7 +2719,15 @@ pub fn ping(
         timeout_ms,
     })?;
     if json {
-        return print_json(&resp, out);
+        print_json(&resp, out)?;
+        return match resp {
+            ControlResponse::PingPeer { received: 0, .. } => {
+                Err(CliError::Failed("no reply".into()))
+            }
+            ControlResponse::PingPeer { .. } => Ok(()),
+            ControlResponse::Err { error, .. } => Err(CliError::Failed(error)),
+            _ => Err("unexpected response format from daemon".into()),
+        };
     }
     match resp {
         ControlResponse::PingPeer {
@@ -2507,16 +2741,34 @@ pub fn ping(
             max_rtt_ms,
             stddev_rtt_ms,
             samples,
+            replies,
+            hint,
             ..
         } => {
             let mut print = || -> std::io::Result<()> {
                 let ep_str = endpoint.as_deref().unwrap_or("overlay-mesh");
+                // No byte counts: an echo probe is an encrypted control
+                // frame whose size depends on padding (#558).
                 writeln!(
                     out,
-                    "\x1b[1mPING\x1b[0m \x1b[36m{}\x1b[0m ({}): 56 data bytes",
+                    "\x1b[1mPING\x1b[0m \x1b[36m{}\x1b[0m ({}): echo probes over the session",
                     target, ep_str
                 )?;
-                if samples.is_empty() {
+                if !replies.is_empty() {
+                    // One line per probe, in order (#558).
+                    for (seq, reply) in replies.iter().enumerate() {
+                        match reply {
+                            Some(rtt) => writeln!(
+                                out,
+                                "reply from {}: seq={} time={:.3} ms",
+                                target,
+                                seq + 1,
+                                rtt
+                            )?,
+                            None => writeln!(out, "Request timeout for seq {}", seq + 1)?,
+                        }
+                    }
+                } else if samples.is_empty() {
                     for seq in 1..=sent {
                         writeln!(out, "Request timeout for seq {}", seq)?;
                     }
@@ -2524,7 +2776,7 @@ pub fn ping(
                     for (seq, sample) in samples.iter().enumerate() {
                         writeln!(
                             out,
-                            "64 bytes from {}: seq={} time={:.2} ms",
+                            "reply from {}: seq={} time={:.3} ms",
                             target,
                             seq + 1,
                             sample
@@ -2533,17 +2785,18 @@ pub fn ping(
                 }
                 writeln!(out)?;
                 writeln!(out, "--- {} ping statistics ---", target)?;
-                let loss_color = if packet_loss_pct == 0.0 {
-                    "\x1b[32m"
-                } else if packet_loss_pct < 20.0 {
-                    "\x1b[33m"
-                } else {
-                    "\x1b[31m"
+                let loss_color = match packet_loss_pct {
+                    Some(0.0) => "\x1b[32m",
+                    Some(l) if l < 20.0 => "\x1b[33m",
+                    _ => "\x1b[31m",
                 };
                 writeln!(
                     out,
-                    "{} packets transmitted, {} received, {}{:.1}% packet loss\x1b[0m",
-                    sent, received, loss_color, packet_loss_pct
+                    "{} probes transmitted, {} received, {}{} packet loss\x1b[0m",
+                    sent,
+                    received,
+                    loss_color,
+                    packet_loss_pct.map_or_else(|| "--".to_string(), |l| format!("{l:.1}%"))
                 )?;
                 if let (Some(min), Some(avg), Some(max), Some(stddev)) =
                     (min_rtt_ms, avg_rtt_ms, max_rtt_ms, stddev_rtt_ms)
@@ -2554,19 +2807,44 @@ pub fn ping(
                         min, avg, max, stddev
                     )?;
                 }
+                if let Some(hint) = &hint {
+                    writeln!(out, "note: {hint}")?;
+                }
                 Ok(())
             };
-            wr(print())
+            wr(print())?;
+            if received == 0 {
+                return Err(CliError::Failed("no reply".into()));
+            }
+            Ok(())
         }
         ControlResponse::Err { error, .. } => {
             wr(writeln!(err, "\x1b[1;31m✗\x1b[0m Error: {error}"))?;
-            Err(error.into())
+            Err(CliError::Failed(error))
         }
         _ => Err("unexpected response format from daemon".into()),
     }
 }
 
-/// Trace the multi-hop path and segment latencies across the mesh (#187).
+/// A peer's RTT for the `peers` table: whole milliseconds from 10 ms,
+/// one decimal below (so a LAN peer's 0.4 ms is not "0 ms"), `--` when
+/// not measured (#558).
+fn fmt_rtt(ms: Option<f64>) -> String {
+    match ms {
+        Some(v) if v >= 10.0 => format!("{v:.0} ms"),
+        Some(v) => format!("{v:.1} ms"),
+        None => "--".to_string(),
+    }
+}
+
+/// `ms` with `decimals` places and `unit`, or `--` when not measured.
+fn fmt_ms(ms: Option<f64>, decimals: usize, unit: &str) -> String {
+    ms.map_or_else(|| "--".to_string(), |v| format!("{v:.decimals$}{unit}"))
+}
+
+/// Trace the path to a peer (#187): one echo probe over its session,
+/// reported as the hop to it, direct or through its relay, with the
+/// round trip it measured (#558).
 pub fn run_cli_trace(socket_path: &Path, target: &str, json: bool) -> Result<(), CliError> {
     trace(
         &mut |cmd| client_query(socket_path, cmd),
@@ -2590,7 +2868,15 @@ pub fn trace(
         peer_node_id: target.to_string(),
     })?;
     if json {
-        return print_json(&resp, out);
+        print_json(&resp, out)?;
+        return match resp {
+            ControlResponse::TracePath {
+                reachable: true, ..
+            } => Ok(()),
+            ControlResponse::TracePath { .. } => Err(CliError::Failed("unreachable".into())),
+            ControlResponse::Err { error, .. } => Err(CliError::Failed(error)),
+            _ => Err("unexpected response format from daemon".into()),
+        };
     }
     match resp {
         ControlResponse::TracePath {
@@ -2598,6 +2884,7 @@ pub fn trace(
             reachable,
             hops,
             total_rtt_ms,
+            hint,
             ..
         } => {
             let mut print = || -> std::io::Result<()> {
@@ -2608,7 +2895,16 @@ pub fn trace(
                     hops.len().max(1)
                 )?;
                 if !reachable {
-                    return writeln!(out, "  \x1b[1;31m* * * Destination unreachable (session not established or peer offline)\x1b[0m");
+                    if hops.is_empty() {
+                        // Nothing was probed: no session (#558).
+                        writeln!(out, "  \x1b[1;31m* * * not probed\x1b[0m")?;
+                    } else {
+                        writeln!(out, "  \x1b[1;31m* * * no reply\x1b[0m")?;
+                    }
+                    if let Some(hint) = &hint {
+                        writeln!(out, "note: {hint}")?;
+                    }
+                    return Ok(());
                 }
                 for hop in &hops {
                     let ep_display = hop.endpoint.as_deref().unwrap_or("overlay-internal");
@@ -2619,26 +2915,30 @@ pub fn trace(
                     };
                     writeln!(
                         out,
-                        " {:>2}  {:<16} ({})  {:.2} ms  {} via \x1b[1;34m{}\x1b[0m",
+                        " {:>2}  {:<16} ({})  {}  {} via \x1b[1;34m{}\x1b[0m",
                         hop.hop_index,
                         hop.node_id,
                         ep_display,
-                        hop.rtt_ms,
+                        fmt_ms(hop.rtt_ms, 2, " ms"),
                         direct_badge,
                         hop.transport
                     )?;
                 }
                 writeln!(
                     out,
-                    "Trace complete: {:.2} ms total circuit latency",
-                    total_rtt_ms
+                    "Trace complete: {} total circuit latency",
+                    fmt_ms(total_rtt_ms, 2, " ms")
                 )
             };
-            wr(print())
+            wr(print())?;
+            if !reachable {
+                return Err(CliError::Failed("unreachable".into()));
+            }
+            Ok(())
         }
         ControlResponse::Err { error, .. } => {
             wr(writeln!(err, "\x1b[1;31m✗\x1b[0m Error: {error}"))?;
-            Err(error.into())
+            Err(CliError::Failed(error))
         }
         _ => Err("unexpected response format from daemon".into()),
     }
@@ -3128,13 +3428,21 @@ pub fn show_routes(query: &mut Query<'_>, json: bool, out: &mut dyn Write) -> Re
                 for r in &routes {
                     let kind_str = if r.direct {
                         "\x1b[1;32mDirect\x1b[0m"
-                    } else {
+                    } else if r.relayed {
                         "\x1b[1;33mRelayed\x1b[0m"
+                    } else {
+                        "\x1b[90mno path\x1b[0m"
                     };
                     writeln!(
                         out,
                         "  {:<36} {:<24} {:<18} {:<8} {:<6} {:<8} {:<6}",
-                        r.prefix, r.next_hop, r.peer_name, kind_str, r.mtu, r.margin, r.metric
+                        r.prefix,
+                        r.next_hop,
+                        r.peer_name,
+                        kind_str,
+                        r.mtu,
+                        r.margin.map_or_else(|| "--".to_string(), |m| m.to_string()),
+                        r.metric.map_or_else(|| "--".to_string(), |m| m.to_string())
                     )?;
                 }
                 Ok(())
@@ -3173,8 +3481,11 @@ pub fn show_topology(
             let mut print = || -> std::io::Result<()> {
                 writeln!(
                     out,
-                    "\x1b[1;38;5;208m●\x1b[0m \x1b[1mMesh Topology Graph\x1b[0m ({} peers: {} direct, {} relayed, avg {:.1}ms RTT)",
-                    topology.total_peers, topology.direct_peers, topology.relay_peers, topology.avg_rtt_ms
+                    "\x1b[1;38;5;208m●\x1b[0m \x1b[1mMesh Topology Graph\x1b[0m ({} peers: {} direct, {} relayed, avg {} RTT)",
+                    topology.total_peers,
+                    topology.direct_peers,
+                    topology.relay_peers,
+                    fmt_ms(topology.avg_rtt_ms, 1, "ms")
                 )?;
                 writeln!(out, "\n  \x1b[1mNodes:\x1b[0m")?;
                 for n in &topology.nodes {
@@ -3188,7 +3499,7 @@ pub fn show_topology(
                     let rtt_str = if n.is_self {
                         "local".to_string()
                     } else {
-                        format!("{:.1}ms", n.rtt_ms)
+                        fmt_ms(n.rtt_ms, 1, "ms")
                     };
                     writeln!(
                         out,
@@ -3199,16 +3510,28 @@ pub fn show_topology(
                 if !topology.links.is_empty() {
                     writeln!(out, "\n  \x1b[1mLinks:\x1b[0m")?;
                     for l in &topology.links {
-                        let direct_str = if l.direct { "Direct P2P" } else { "Relayed" };
+                        let direct_str = if l.direct {
+                            "Direct P2P"
+                        } else if l.relayed {
+                            "Relayed"
+                        } else {
+                            "no path"
+                        };
                         let cat_color = match l.latency_category {
-                            LatencyCategory::Optimal => "\x1b[1;32mOptimal\x1b[0m",
-                            LatencyCategory::Normal => "\x1b[1;36mNormal\x1b[0m",
-                            LatencyCategory::Elevated => "\x1b[1;31mElevated\x1b[0m",
+                            Some(LatencyCategory::Optimal) => "\x1b[1;32mOptimal\x1b[0m",
+                            Some(LatencyCategory::Normal) => "\x1b[1;36mNormal\x1b[0m",
+                            Some(LatencyCategory::Elevated) => "\x1b[1;31mElevated\x1b[0m",
+                            None => "--",
                         };
                         writeln!(
                             out,
-                            "    {} -> {} ({}, {:.1}ms, metric {}, category: {})",
-                            l.source, l.target, direct_str, l.rtt_ms, l.metric, cat_color
+                            "    {} -> {} ({}, {}, metric {}, category: {})",
+                            l.source,
+                            l.target,
+                            direct_str,
+                            fmt_ms(l.rtt_ms, 1, "ms"),
+                            l.metric.map_or_else(|| "--".to_string(), |m| m.to_string()),
+                            cat_color
                         )?;
                     }
                 }
@@ -3566,6 +3889,7 @@ pub fn xdp_status(query: &mut Query<'_>, json: bool, out: &mut dyn Write) -> Res
             rx_bytes,
             tx_bytes,
             path,
+            zero_copy_refused,
         } => {
             if !ok {
                 return Err("daemon reported error querying XDP status".into());
@@ -3583,7 +3907,7 @@ pub fn xdp_status(query: &mut Query<'_>, json: bool, out: &mut dyn Write) -> Res
                 )?;
                 writeln!(out, "  {:<24} {}", "Configured Mode:", mode)?;
                 writeln!(out, "  {:<24} {}", "Bound Mode:", bound_mode)?;
-                // yipd does not look up the attached program's id (#560).
+                // `unknown` when the attached program's id was not found (#560).
                 let prog_str = match prog_id {
                     Some(id) => format!(" (prog id: {id})"),
                     None if attached_mode != "none" => " (prog id: unknown)".to_string(),
@@ -3594,10 +3918,14 @@ pub fn xdp_status(query: &mut Query<'_>, json: bool, out: &mut dyn Write) -> Res
                     "  {:<24} {}{}",
                     "Attached BPF Mode:", attached_mode, prog_str
                 )?;
-                let zc_str = if zero_copy_supported {
-                    "\x1b[32msupported (hardware zero-copy enabled)\x1b[0m"
-                } else {
-                    "\x1b[33munsupported (using skb copy or fallback)\x1b[0m"
+                let zc_str = match (zero_copy_supported, zero_copy_refused) {
+                    (true, _) => {
+                        "\x1b[32msupported (hardware zero-copy enabled)\x1b[0m".to_string()
+                    }
+                    (false, Some(why)) => format!("\x1b[33mnot in use: {why}\x1b[0m"),
+                    (false, None) => {
+                        "\x1b[33mnot in use (copy mode or fallback)\x1b[0m".to_string()
+                    }
                 };
                 writeln!(out, "  {:<24} {}", "Zero-Copy:", zc_str)?;
                 let hw_queues_str = if hardware_offload_queues.is_empty() {
@@ -3652,18 +3980,29 @@ pub fn xdp_status(query: &mut Query<'_>, json: bool, out: &mut dyn Write) -> Res
                 writeln!(out, "  {:<24} {} pkts ({} B)", "TX:", tx_packets, tx_bytes)?;
                 writeln!(
                     out,
-                    "  {:<24} {} malformed, {} not for this host (dropped)",
-                    "RX Rejected:", path.rx_malformed, path.rx_not_local
+                    "  {:<24} {} malformed, {} not for this host, {} martian source, {} bad \
+                     UDP checksum (dropped)",
+                    "RX Rejected:",
+                    path.rx_malformed,
+                    path.rx_not_local,
+                    path.rx_martian,
+                    path.rx_bad_checksum
                 )?;
                 writeln!(
                     out,
-                    "  {:<24} {} (ring full {}, frame build failed {})",
+                    "  {:<24} {} (ring full {}, frame build failed {}, ring stalled {})",
                     "TX via Kernel Socket:",
                     path.tx_kernel_fallbacks,
                     path.tx_ring_full,
-                    path.tx_build_errors
+                    path.tx_build_errors,
+                    path.tx_stalled
                 )?;
-                writeln!(out, "  {:<24} {}", "TX Send Errors:", path.tx_errors)
+                writeln!(out, "  {:<24} {}", "TX Send Errors:", path.tx_errors)?;
+                writeln!(
+                    out,
+                    "  {:<24} rx {} tx {}",
+                    "Multi-buffer Frames:", path.rx_multi_buffer, path.tx_multi_buffer
+                )
             };
             wr(print())
         }
@@ -3696,6 +4035,17 @@ pub fn xdp_set(
         return print_json_or_err(resp, out);
     }
     print_change(resp, out)
+}
+
+/// The TRANSPORT column's width: 16, or the longest transport shown, so a
+/// long one does not shift the rest of its row.
+fn transport_width(peers: &[PeerStats]) -> usize {
+    peers
+        .iter()
+        .map(|p| p.transport.chars().count())
+        .max()
+        .unwrap_or(0)
+        .max(16)
 }
 
 /// A peer's certificate state, green only when a CA certificate checks out.
@@ -3778,10 +4128,11 @@ pub fn render_top_dashboard(
         format_bytes(total_rx)
     );
     let _ = writeln!(&mut out, "{}", "─".repeat(162));
+    let tw = transport_width(peers);
 
     let _ = writeln!(
         &mut out,
-        "\x1b[1;4m{:<39} {:<22} {:<8} {:<13} {:<16} {:<10} {:<24} {:<10} {:<12}\x1b[0m",
+        "\x1b[1;4m{:<39} {:<22} {:<8} {:<13} {:<tw$} {:<10} {:<24} {:<10} {:<12}\x1b[0m",
         "PEER",
         "ENDPOINT",
         "RTT",
@@ -3797,10 +4148,7 @@ pub fn render_top_dashboard(
             .endpoint
             .map(|a| a.to_string())
             .unwrap_or_else(|| "none".into());
-        let rtt_str = p
-            .rtt_ms
-            .map(|ms| format!("{ms} ms"))
-            .unwrap_or_else(|| "--".into());
+        let rtt_str = fmt_rtt(p.rtt_ms);
         let traffic = format!(
             "{} / {}",
             format_bytes(p.tx_bytes),
@@ -3816,7 +4164,7 @@ pub fn render_top_dashboard(
         let cert_colored = cert_colored(&p.cert_status);
         let _ = writeln!(
             &mut out,
-            "{:<39} {:<22} {:<8} {:<22} {:<16} {:<19} {:<24} {:<10} {:<12}",
+            "{:<39} {:<22} {:<8} {:<22} {:<tw$} {:<19} {:<24} {:<10} {:<12}",
             p.node_addr.to_string(),
             ep_str,
             rtt_str,
@@ -4195,6 +4543,13 @@ pub fn mdns_status(query: &mut Query<'_>, json: bool, out: &mut dyn Write) -> st
                 "  Enabled:            {}",
                 if enabled { "yes" } else { "no" }
             )?;
+            if !enabled {
+                writeln!(
+                    out,
+                    "  The mDNS reflector is not ready yet; it can't be switched on in this version."
+                )?;
+                return Ok(());
+            }
             if services.is_empty() {
                 writeln!(out, "  Services:           (none)")?;
             } else {
@@ -4564,6 +4919,58 @@ mod tests {
         );
     }
 
+    /// A reload compares the role entries as configured: the defaults stay
+    /// the defaults even if their group appears later, the order does not
+    /// count, and a different entry is a change even if it names nobody.
+    #[test]
+    fn a_reload_compares_the_configured_role_entries() {
+        use super::{ControlHandle, SocketAccess};
+        use crate::config::{ControlPrincipal as P, ControlRolesSpec};
+        let dir = scratch("roles-reload");
+        let access = SocketAccess {
+            group: Some("no such group yip".into()),
+            mode: None,
+        };
+        let spec = ControlRolesSpec {
+            read: Some(vec![P::Uid(4242), P::Gid(4243)]),
+            ..ControlRolesSpec::default()
+        };
+        let h = ControlHandle::bind_with_roles(dir.join("ctl"), &access, &spec).unwrap();
+        assert!(!h.changes_roles(&spec));
+        let reordered = ControlRolesSpec {
+            read: Some(vec![P::Gid(4243), P::Uid(4242)]),
+            ..ControlRolesSpec::default()
+        };
+        assert!(!h.changes_roles(&reordered));
+        let root_by_name = ControlRolesSpec {
+            read: Some(vec![P::Uid(4242), P::Gid(4243)]),
+            admin: Some(vec![P::Group("root".into())]),
+            ..ControlRolesSpec::default()
+        };
+        let root_by_gid = ControlRolesSpec {
+            admin: Some(vec![P::Gid(0), P::Gid(0)]),
+            ..root_by_name.clone()
+        };
+        let mut h2 =
+            ControlHandle::bind_with_roles(dir.join("ctl2"), &access, &root_by_name).unwrap();
+        assert!(!h2.changes_roles(&root_by_gid));
+        assert!(!h2.resolves_differently(&root_by_gid));
+        // As if `root` had not existed at the start: the same entries, but
+        // the socket's ids are not what they resolve to now.
+        h2.roles = std::sync::Arc::new(super::ControlRoles::default());
+        assert!(!h2.changes_roles(&root_by_name));
+        assert!(h2.resolves_differently(&root_by_name));
+        drop(h2);
+        let nobody_more = ControlRolesSpec {
+            admin: Some(vec![P::User("no such user yip".into())]),
+            ..spec.clone()
+        };
+        assert!(h.changes_roles(&nobody_more));
+        assert!(h.changes_roles(&ControlRolesSpec::default()));
+        drop(h);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// A configured name that does not exist is reported; a missing default
     /// group is not.
     #[test]
@@ -4724,12 +5131,50 @@ mod tests {
     }
 
     #[test]
+    fn a_socket_without_permission_names_the_group() {
+        let p = std::path::Path::new("/run/yipd/yip.sock");
+        let denied = super::connect_error(p, &std::io::ErrorKind::PermissionDenied.into());
+        assert!(denied.contains("usermod -aG yip <user>"), "{denied}");
+        let missing = super::connect_error(p, &std::io::ErrorKind::NotFound.into());
+        assert!(!missing.contains("usermod"), "{missing}");
+        assert!(missing.contains("-c"), "{missing}");
+    }
+
+    /// Whether the effective user is root, who connects to any socket.
+    fn running_as_root() -> bool {
+        std::fs::read_to_string("/proc/self/status")
+            .ok()
+            .and_then(|s| {
+                let uid = s.lines().find(|l| l.starts_with("Uid:"))?;
+                Some(uid.split_whitespace().nth(2) == Some("0"))
+            })
+            .unwrap_or(false)
+    }
+
+    #[test]
     fn bind_private_replaces_a_stale_socket_only() {
         let dir = scratch("bp-stale");
         let sock = dir.join("ctl");
         drop(bind_private(&sock).unwrap());
         // The first listener is gone but its socket file stays: stale.
-        assert!(bind_private(&sock).is_ok(), "stale socket replaced");
+        let live = bind_private(&sock).expect("stale socket replaced");
+        // A socket something still listens on is not taken over.
+        let err = bind_private(&sock).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::AddrInUse);
+        assert!(
+            err.to_string().contains("served by another process"),
+            "{err}"
+        );
+        // One this user may not connect to is not known to be stale.
+        if !running_as_root() {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&sock, std::fs::Permissions::from_mode(0o000)).unwrap();
+            let err = bind_private(&sock).unwrap_err();
+            assert_eq!(err.kind(), std::io::ErrorKind::PermissionDenied, "{err}");
+            assert!(err.to_string().contains("not replacing it"), "{err}");
+            assert!(std::fs::symlink_metadata(&sock).is_ok());
+        }
+        drop(live);
 
         let file = dir.join("file");
         std::fs::write(&file, b"keep").unwrap();
@@ -4750,6 +5195,51 @@ mod tests {
         std::fs::create_dir(&sub).unwrap();
         assert!(bind_private(&sub).is_err(), "directory refused");
         assert!(no_temp_dirs(&dir));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A control socket from `--control-default` that cannot be opened is
+    /// left out and yipd runs on; one the operator named stops it (#567).
+    #[test]
+    fn only_a_default_control_socket_may_fail_to_open() {
+        let dir = scratch("open-default");
+        let blocker = dir.join("file");
+        std::fs::write(&blocker, b"x").unwrap();
+        let mut config = crate::config::Config::parse(
+            "device=yip0\nlisten=127.0.0.1:443\n\
+             local_private=00000000000000000000000000000000000000000000000000000000000000ff\n\
+             local_public=00000000000000000000000000000000000000000000000000000000000000aa\n\
+             [peer]\npublic_key=00000000000000000000000000000000000000000000000000000000000000bb\n",
+        )
+        .unwrap();
+        assert!(ControlHandle::open_configured(&config).unwrap().is_none());
+        crate::config::CliOverrides {
+            control_default: Some(blocker.join("yip.sock")),
+            ..Default::default()
+        }
+        .apply_to(&mut config);
+        assert!(config.control_socket_optional);
+        assert!(ControlHandle::open_configured(&config).unwrap().is_none());
+        config.control_socket_optional = false;
+        assert!(ControlHandle::open_configured(&config).is_err());
+        // The config's own control_socket= wins over the default.
+        let mut named = crate::config::Config::parse(
+            "control_socket=/run/me/ctl.sock\ndevice=yip0\nlisten=127.0.0.1:443\n\
+             local_private=00000000000000000000000000000000000000000000000000000000000000ff\n\
+             local_public=00000000000000000000000000000000000000000000000000000000000000aa\n\
+             [peer]\npublic_key=00000000000000000000000000000000000000000000000000000000000000bb\n",
+        )
+        .unwrap();
+        crate::config::CliOverrides {
+            control_default: Some("/run/yipd/yip.sock".into()),
+            ..Default::default()
+        }
+        .apply_to(&mut named);
+        assert_eq!(
+            named.control_socket.as_deref(),
+            Some(Path::new("/run/me/ctl.sock"))
+        );
+        assert!(!named.control_socket_optional);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -4968,6 +5458,98 @@ mod tests {
             ControlResponse::Err { error, .. } => Some(error),
             _ => None,
         }
+    }
+
+    /// A transport longer than 16 characters widens the TRANSPORT column
+    /// for every row, so the columns after it stay aligned.
+    #[test]
+    fn a_long_transport_widens_its_column() {
+        let peer = |n: u8, transport: &str| PeerStats {
+            public_key: [n; 32],
+            node_addr: format!("fd00::{n}").parse().unwrap(),
+            endpoint: None,
+            alias: None,
+            controller_name: None,
+            name: None,
+            name_source: None,
+            name_collision: false,
+            state: "idle".into(),
+            rtt_ms: None,
+            tx_bytes: 0,
+            rx_bytes: 0,
+            tx_packets: 0,
+            rx_packets: 0,
+            transport: transport.into(),
+            cert_status: "valid".into(),
+            fec_ratio_pct: 0,
+            fec_recovered: 0,
+            last_activity_ms: 0,
+            allowed_ips: Vec::new(),
+        };
+        let long = "a transport longer than 16";
+        let peers = vec![peer(1, long), peer(2, "None")];
+        assert_eq!(transport_width(&peers), long.len());
+        assert_eq!(transport_width(&peers[1..]), 16);
+        assert_eq!(transport_width(&[]), 16);
+        let resp = ControlResponse::ListPeers {
+            ok: true,
+            peers: peers.clone(),
+        };
+        let mut query = |_: ControlCmd| Ok(resp.clone());
+        let mut buf = Vec::new();
+        show_peers(&mut query, false, &mut buf).unwrap();
+        let out = String::from_utf8(buf).unwrap();
+        let rows: Vec<&str> = out.lines().filter(|l| l.starts_with("fd00::")).collect();
+        assert_eq!(rows.len(), 2, "{out}");
+        // The CERT column starts at the same place in both rows.
+        assert_eq!(rows[0].find("valid"), rows[1].find("valid"), "{out}");
+        assert!(rows[0].contains(&format!("{long} ")), "{out}");
+    }
+
+    /// RTTs under 10 ms keep a decimal, longer ones do not; none is `--`.
+    #[test]
+    fn fmt_rtt_keeps_a_decimal_under_10_ms() {
+        assert_eq!(fmt_rtt(Some(0.42)), "0.4 ms");
+        assert_eq!(fmt_rtt(Some(9.94)), "9.9 ms");
+        assert_eq!(fmt_rtt(Some(10.0)), "10 ms");
+        assert_eq!(fmt_rtt(Some(42.6)), "43 ms");
+        assert_eq!(fmt_rtt(None), "--");
+    }
+
+    /// A client that closes its control connection mid-ping stops the
+    /// wait, and the request's client token goes with it, so the event
+    /// loop drops the ping (#558).
+    #[test]
+    fn a_client_closing_mid_ping_stops_the_wait() {
+        let (client, server) = UnixStream::pair().unwrap();
+        let (req_tx, req_rx) = channel::<ControlRequest>();
+        let (done_tx, done_rx) = channel();
+        let waiter = thread::spawn(move || {
+            let cmd = ControlCmd::PingPeer {
+                peer_node_id: "peer".into(),
+                count: 5,
+                timeout_ms: 1000,
+            };
+            let _ = done_tx.send(run_on_event_loop(&req_tx, cmd, &server));
+        });
+        // The event loop holds the request (and its responder) unanswered.
+        let req = req_rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("the request reaches the event loop");
+        assert!(req.client.upgrade().is_some(), "client still there");
+        assert!(done_rx
+            .recv_timeout(std::time::Duration::from_millis(300))
+            .is_err());
+        drop(client);
+        let got = done_rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("the wait stops once the client has gone");
+        assert!(
+            matches!(&got, Err((_, msg)) if msg == "client went away"),
+            "{got:?}"
+        );
+        assert!(req.client.upgrade().is_none(), "client token dropped");
+        waiter.join().unwrap();
     }
 
     fn setup_test_peer_manager() -> (PeerManager, Instant) {
@@ -5589,8 +6171,116 @@ mod tests {
     fn test_resolve_control_socket() {
         let custom = Path::new("/tmp/custom_yipd.sock");
         assert_eq!(resolve_control_socket(Some(custom)), custom);
-        let default = resolve_control_socket(None);
-        assert!(default.to_str().unwrap().contains("yip.sock"));
+        // No `/tmp` fallback, even when a socket is there (#567).
+        assert_eq!(
+            resolve_control_socket(None),
+            Path::new(DEFAULT_CONTROL_SOCKET)
+        );
+    }
+
+    /// `yipctl` talks to a socket its own user serves (#567). Another
+    /// user's is refused: `control_protocol_test`, run as root in CI.
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn client_query_talks_to_its_own_users_socket() {
+        let dir = std::env::temp_dir().join(format!("yipd-peercheck-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let sock = dir.join("ctl.sock");
+        let listener = std::os::unix::net::UnixListener::bind(&sock).unwrap();
+        // Our own socket: answered.
+        let serve = std::thread::spawn(move || {
+            let (s, _) = listener.accept().unwrap();
+            let mut w = s.try_clone().unwrap();
+            let mut line = String::new();
+            BufReader::new(s).read_line(&mut line).unwrap();
+            w.write_all(b"{\"ok\":true}\n").unwrap();
+        });
+        let mine = client_query(&sock, ControlCmd::Status);
+        serve.join().unwrap();
+        assert!(
+            !mine.as_ref().is_err_and(|e| e.contains("refusing")),
+            "{mine:?}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn only_root_the_caller_or_the_server_user_may_serve_yipctl() {
+        assert!(server_is_trusted(0, 1000, None));
+        assert!(server_is_trusted(1000, 1000, None));
+        assert!(server_is_trusted(0, 0, None));
+        assert!(!server_is_trusted(1001, 1000, None));
+        assert!(!server_is_trusted(65534, 0, None));
+        // `--server-user` adds exactly that user.
+        assert!(server_is_trusted(998, 0, Some(998)));
+        assert!(server_is_trusted(998, 1000, Some(998)));
+        assert!(!server_is_trusted(999, 1000, Some(998)));
+        assert!(server_is_trusted(0, 1000, Some(998)));
+    }
+
+    /// The check reads who serves the socket from the kernel and refuses
+    /// anyone but root, the caller and `--server-user` (#567). A socket
+    /// pair is served by this test's own uid; calling as another uid makes
+    /// that a stranger.
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn check_server_refuses_a_server_that_is_not_trusted() {
+        let me = yip_io::get_current_uid();
+        if me == 0 {
+            // Root serves it, and root is always trusted.
+            return;
+        }
+        let (stream, _peer) = UnixStream::pair().unwrap();
+        let path = Path::new("/run/yipd/yip.sock");
+        let err = check_server(path, &stream, me + 1, None).unwrap_err();
+        assert!(
+            err.contains(&format!("served by uid {me}"))
+                && err.ends_with(&format!(
+                    "yipctl --server-user {me} -c /run/yipd/yip.sock status"
+                )),
+            "{err}"
+        );
+        assert!(check_server(path, &stream, me + 1, Some(me + 2)).is_err());
+        assert_eq!(check_server(path, &stream, me + 1, Some(me)), Ok(()));
+        assert_eq!(check_server(path, &stream, me, None), Ok(()));
+    }
+
+    /// A query checks who serves the socket before it sends anything: as
+    /// another uid, this test's own listener is a stranger (#567).
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn a_query_checks_the_server_before_sending() {
+        let me = yip_io::get_current_uid();
+        if me == 0 {
+            return;
+        }
+        let dir = std::env::temp_dir().join(format!("yipd-querycheck-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let sock = dir.join("ctl.sock");
+        let listener = std::os::unix::net::UnixListener::bind(&sock).unwrap();
+        let serve = std::thread::spawn(move || {
+            let (s, _) = listener.accept().unwrap();
+            let mut line = String::new();
+            let _ = BufReader::new(s).read_line(&mut line);
+            line
+        });
+        let refused = query_as_uid(&sock, me + 1, None, ControlCmd::Status);
+        let received = serve.join().unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        let err = refused.unwrap_err();
+        assert!(err.contains("refusing the control socket"), "{err}");
+        assert_eq!(received, "", "nothing was sent to the stranger");
+    }
+
+    #[test]
+    fn server_user_takes_a_uid_or_a_known_name() {
+        assert_eq!(resolve_server_user("998"), Ok(998));
+        assert_eq!(resolve_server_user("root"), Ok(0));
+        let err = resolve_server_user("no-such-user-567").unwrap_err();
+        assert!(err.contains("--server-user"), "{err}");
+        assert!(err.contains("no such user 'no-such-user-567'"), "{err}");
     }
 
     #[test]
@@ -5723,10 +6413,11 @@ mod tests {
             rx_packets: 50_000,
             fec_recovered: 150,
             transport: "Direct UDP".into(),
-            rtt_ms: Some(28),
+            rtt_ms: Some(28.0),
             fec_ratio_pct: 3,
             cert_status: "CA valid".into(),
             alias: None,
+            controller_name: None,
             name: None,
             name_source: None,
             name_collision: false,
@@ -5749,6 +6440,7 @@ mod tests {
             fec_ratio_pct: 0,
             cert_status: "CA valid".into(),
             alias: None,
+            controller_name: None,
             name: None,
             name_source: None,
             name_collision: false,
@@ -5818,6 +6510,7 @@ mod tests {
             fec_ratio_pct: 0,
             cert_status: "CA valid".into(),
             alias: None,
+            controller_name: None,
             name: None,
             name_source: None,
             name_collision: false,
@@ -5872,10 +6565,9 @@ mod tests {
             pm.set_obf_psk(Some([0x22; 32]));
             let start = Instant::now();
             while running_clone.load(Ordering::Relaxed) {
-                if let Ok(req) = handle.try_recv() {
-                    let resp = dispatch_cmd(&mut pm, req.cmd, "yip0", start);
-                    let _ = req.responder.send(resp);
-                }
+                // What the event loop calls: pings and traces answer from
+                // their probes, the rest at once.
+                handle.drain_and_dispatch(&mut pm, "yip0", start);
                 std::thread::sleep(std::time::Duration::from_millis(5));
             }
         });
@@ -5893,12 +6585,14 @@ mod tests {
         assert!(run_cli_status(path, true).is_ok());
         assert!(run_cli_peers(path, false).is_ok());
         assert!(run_cli_peers(path, true).is_ok());
-        assert!(run_cli_ping(path, "10.0.0.1", 1, 1000, false).is_ok());
-        assert!(run_cli_ping(path, "10.0.0.1", 1, 1000, true).is_ok());
+        // 10.0.0.1 has an endpoint but no session: an error, not numbers.
+        assert!(run_cli_ping(path, "10.0.0.1", 1, 1000, false).is_err());
+        // No session, so nothing probed: every form exits non-zero (#558).
+        assert!(run_cli_ping(path, "10.0.0.1", 1, 1000, true).is_err());
         assert!(run_cli_ping(path, "nonexistent", 1, 1000, false).is_err());
-        assert!(run_cli_trace(path, "10.0.0.1", false).is_ok());
-        assert!(run_cli_trace(path, "10.0.0.1", true).is_ok());
-        assert!(run_cli_trace(path, "nonexistent", false).is_ok());
+        assert!(run_cli_trace(path, "10.0.0.1", false).is_err());
+        assert!(run_cli_trace(path, "10.0.0.1", true).is_err());
+        assert!(run_cli_trace(path, "nonexistent", false).is_err());
         assert!(run_cli_peer_add(
             path,
             &"04".repeat(32),
@@ -6324,9 +7018,9 @@ mod tests {
             ControlResponse::Ack { ok: true, .. }
         ));
         pm.set_obf_psk(Some([0x11; 32]));
-        // Buckets alone under `off` would pad nothing.
+        // Buckets with `-p off` would pad nothing.
         let off_buckets = ControlCmd::SetDaitaConfig {
-            preset: None,
+            preset: Some("off".into()),
             buckets: Some(vec![512]),
             cover_interval_ms: None,
             cover_burst_max: None,
@@ -6334,6 +7028,23 @@ mod tests {
         };
         assert!(err_text(&dispatch_cmd(&mut pm, off_buckets, "yip0", start))
             .is_some_and(|e| e.contains("off preset")));
+        // Buckets alone, with no defence running, pad only (#567), as in
+        // the config file.
+        let pad = ControlCmd::SetDaitaConfig {
+            preset: None,
+            buckets: Some(vec![512, 1024]),
+            cover_interval_ms: None,
+            cover_burst_max: None,
+            jitter_max_ms: None,
+        };
+        assert!(matches!(
+            dispatch_cmd(&mut pm, pad, "yip0", start),
+            ControlResponse::Ack { ok: true, .. }
+        ));
+        assert_eq!(pm.traffic_defense.buckets, [512, 1024]);
+        assert_eq!(pm.traffic_defense.cover_interval_ms, None);
+        assert_eq!(pm.traffic_defense.daita_profile, yip_obf::DaitaProfile::Off);
+        pm.set_traffic_defense(crate::config::TrafficDefenseConfig::default());
         // The config file's bucket range.
         let tiny = ControlCmd::SetDaitaConfig {
             preset: Some("balanced".into()),
@@ -6541,8 +7252,10 @@ mod tests {
                 assert!(ok);
                 assert_eq!(routes.len(), 1);
                 assert_eq!(routes[0].mtu, 1420);
-                assert_eq!(routes[0].margin, 80);
-                assert!(routes[0].direct);
+                // An endpoint but no session: no path yet (#558).
+                assert_eq!(routes[0].margin, None);
+                assert_eq!(routes[0].metric, None, "no RTT measured yet");
+                assert!(!routes[0].direct && !routes[0].relayed);
             }
             other => panic!("unexpected response: {:?}", other),
         }
@@ -6553,14 +7266,18 @@ mod tests {
             ControlResponse::Topology { ok, topology } => {
                 assert!(ok);
                 assert_eq!(topology.total_peers, 1);
-                assert_eq!(topology.direct_peers, 1);
+                // No session: neither direct nor relayed (#558).
+                assert_eq!(topology.direct_peers, 0);
                 assert_eq!(topology.relay_peers, 0);
                 assert_eq!(topology.nodes.len(), 2);
                 assert!(topology.nodes[0].is_self);
                 assert_eq!(topology.nodes[0].kem_algo, "ML-KEM-768");
                 assert_eq!(topology.links.len(), 1);
                 assert_eq!(topology.links[0].source, "node-self");
-                assert!(topology.links[0].direct);
+                assert!(!topology.links[0].direct && !topology.links[0].relayed);
+                assert_eq!(topology.links[0].rtt_ms, None);
+                assert_eq!(topology.links[0].latency_category, None);
+                assert_eq!(topology.avg_rtt_ms, None);
             }
             other => panic!("unexpected response: {:?}", other),
         }
@@ -6797,24 +7514,29 @@ mod tests {
             _ => panic!("unexpected command variant"),
         }
 
-        // 2. Dispatch TracePath to peer manager
-        let trace_resp = dispatch_cmd(&mut pm, trace_cmd, "yip0", start);
-        match trace_resp {
+        // 2. A trace probes the peer, from the event loop; a peer with an
+        // endpoint but no session is unreachable, with no hops (#558).
+        assert!(matches!(
+            dispatch_cmd(&mut pm, trace_cmd, "yip0", start),
+            ControlResponse::Err { ok: false, .. }
+        ));
+        let (tx, rx) = channel();
+        pm.start_trace("0101010101010101", tx);
+        match rx.try_recv().unwrap() {
             ControlResponse::TracePath {
                 ok,
                 target,
                 reachable,
                 hops,
                 total_rtt_ms,
+                hint,
             } => {
                 assert!(ok);
                 assert_eq!(target, "0101010101010101");
-                assert!(reachable);
-                assert_eq!(hops.len(), 1);
-                assert_eq!(hops[0].hop_index, 1);
-                assert!(hops[0].is_direct);
-                assert!(hops[0].endpoint.is_some());
-                assert!(total_rtt_ms > 0.0);
+                assert!(!reachable);
+                assert!(hops.is_empty());
+                assert_eq!(total_rtt_ms, None);
+                assert!(hint.unwrap().contains("no session"));
             }
             other => panic!("expected TracePath response, got: {other:?}"),
         }
@@ -6836,53 +7558,32 @@ mod tests {
             _ => panic!("unexpected command variant"),
         }
 
-        // 4. Dispatch PingPeer to peer manager
-        let ping_resp = dispatch_cmd(&mut pm, ping_cmd, "yip0", start);
-        match ping_resp {
-            ControlResponse::PingPeer {
-                ok,
-                target,
-                endpoint,
-                sent,
-                received,
-                packet_loss_pct,
-                min_rtt_ms,
-                avg_rtt_ms,
-                max_rtt_ms,
-                stddev_rtt_ms,
-                samples,
-            } => {
-                assert!(ok);
-                assert_eq!(target, "10.0.0.1");
-                assert_eq!(endpoint, Some("10.0.0.1:1000".to_string()));
-                assert_eq!(sent, 3);
-                assert_eq!(received, 3);
-                assert_eq!(packet_loss_pct, 0.0);
-                assert_eq!(samples.len(), 3);
-                assert!(min_rtt_ms.is_some());
-                assert!(avg_rtt_ms.is_some());
-                assert!(max_rtt_ms.is_some());
-                assert!(stddev_rtt_ms.is_some());
-                assert!(max_rtt_ms.unwrap() >= min_rtt_ms.unwrap());
-            }
-            other => panic!("expected PingPeer response, got: {other:?}"),
-        }
-
-        // 5. Query non-existent peer
-        let bad_ping = ControlCmd::PingPeer {
-            peer_node_id: "nonexistent".into(),
-            count: 2,
-            timeout_ms: 1000,
-        };
+        // 4. A ping is the event loop's (it answers later, from `tick`),
+        // not dispatch_cmd's.
         assert!(matches!(
-            dispatch_cmd(&mut pm, bad_ping, "yip0", start),
+            dispatch_cmd(&mut pm, ping_cmd, "yip0", start),
             ControlResponse::Err { ok: false, .. }
         ));
 
-        let bad_trace = ControlCmd::TracePath {
-            peer_node_id: "nonexistent".into(),
-        };
-        match dispatch_cmd(&mut pm, bad_trace, "yip0", start) {
+        // 5. No session with the peer: an error, never numbers (#558).
+        let (tx, rx) = channel();
+        pm.start_ping("10.0.0.1", 3, 1500, tx);
+        match rx.try_recv().unwrap() {
+            ControlResponse::Err { error, .. } => assert!(error.contains("no session"), "{error}"),
+            other => panic!("expected no session, got: {other:?}"),
+        }
+
+        // 6. Unknown peer.
+        let (tx, rx) = channel();
+        pm.start_ping("nonexistent", 2, 1000, tx);
+        assert!(matches!(
+            rx.try_recv().unwrap(),
+            ControlResponse::Err { ok: false, .. }
+        ));
+
+        let (tx, rx) = channel();
+        pm.start_trace("nonexistent", tx);
+        match rx.try_recv().unwrap() {
             ControlResponse::TracePath {
                 reachable, hops, ..
             } => {
@@ -7215,9 +7916,11 @@ mod tests {
                 rx_bytes,
                 tx_bytes,
                 path,
+                zero_copy_refused,
             } => {
                 assert!(ok);
                 assert_eq!(path, Default::default());
+                assert_eq!(zero_copy_refused, None);
                 assert_eq!(interface, None);
                 assert_eq!(mode, "auto");
                 assert_eq!(bound_mode, "fallback-recvmmsg");
@@ -7326,6 +8029,7 @@ mod tests {
                             rx_bytes: 15000,
                             tx_bytes: 30000,
                             path: Default::default(),
+                            zero_copy_refused: None,
                         },
                         ControlCmd::SetXdpMode { mode } => ControlResponse::Ack {
                             ok: true,
@@ -7482,6 +8186,169 @@ mod tests {
             resp_line.contains("exceeds maximum size limit"),
             "oversized line must be rejected: {resp_line}"
         );
+    }
+
+    /// Each probe gets its own line, in order, lost ones included, and the
+    /// daemon's hint follows the statistics (#558).
+    #[test]
+    fn ping_prints_every_probe_and_the_hint() {
+        let mut query = |_cmd: ControlCmd| -> Result<ControlResponse, String> {
+            Ok(ControlResponse::PingPeer {
+                ok: true,
+                target: "x".into(),
+                endpoint: None,
+                sent: 3,
+                received: 2,
+                packet_loss_pct: Some(100.0 / 3.0),
+                min_rtt_ms: Some(1.5),
+                avg_rtt_ms: Some(2.0),
+                max_rtt_ms: Some(2.5),
+                stddev_rtt_ms: Some(0.5),
+                samples: vec![1.5, 2.5],
+                replies: vec![Some(1.5), None, Some(2.5)],
+                hint: Some("the session closed after 3 of 4 probes".into()),
+            })
+        };
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+        ping(&mut query, "x", 4, 1000, false, &mut out, &mut err).unwrap();
+        let out = String::from_utf8(out).unwrap();
+        assert!(
+            out.contains(
+                "reply from x: seq=1 time=1.500 ms\n\
+                 Request timeout for seq 2\n\
+                 reply from x: seq=3 time=2.500 ms\n"
+            ),
+            "{out}"
+        );
+        assert!(
+            out.ends_with("note: the session closed after 3 of 4 probes\n"),
+            "{out}"
+        );
+    }
+
+    /// The client waits for a ping as long as its probes can take.
+    #[test]
+    fn client_waits_out_a_ping() {
+        let ping = |count, timeout_ms| ControlCmd::PingPeer {
+            peer_node_id: "x".into(),
+            count,
+            timeout_ms,
+        };
+        assert_eq!(client_wait(&ControlCmd::Status), Duration::from_secs(3));
+        let trace = ControlCmd::TracePath {
+            peer_node_id: "x".into(),
+        };
+        assert_eq!(client_wait(&trace), Duration::from_millis(3000 + 2000));
+        assert_eq!(
+            client_wait(&ping(4, 2000)),
+            Duration::from_millis(3000 + 3 * 200 + 2000)
+        );
+        assert_eq!(
+            client_wait(&ping(u32::MAX, u64::MAX)),
+            Duration::from_millis(3000 + 19 * 200 + 10_000)
+        );
+    }
+
+    /// Unmeasured RTTs, metrics and margins print as `--`, never a number
+    /// (#558).
+    #[test]
+    fn unmeasured_values_print_as_dashes() {
+        let mut routes = |_cmd: ControlCmd| -> Result<ControlResponse, String> {
+            Ok(ControlResponse::Routes {
+                ok: true,
+                routes: vec![RouteEntry {
+                    prefix: "fd00::2/128".into(),
+                    next_hop: "--".into(),
+                    peer_name: "pal".into(),
+                    direct: false,
+                    relayed: false,
+                    mtu: 1420,
+                    margin: None,
+                    metric: None,
+                }],
+            })
+        };
+        let mut out = Vec::new();
+        show_routes(&mut routes, false, &mut out).unwrap();
+        let out = String::from_utf8(out).unwrap();
+        assert!(out.contains("1420   --       --"), "{out}");
+
+        let mut topo = |_cmd: ControlCmd| -> Result<ControlResponse, String> {
+            Ok(ControlResponse::Topology {
+                ok: true,
+                topology: MeshTopologyGraph {
+                    nodes: vec![TopologyNode {
+                        id: "node-pal".into(),
+                        label: "pal".into(),
+                        ip: "fd00::2".into(),
+                        ..TopologyNode::default()
+                    }],
+                    links: vec![TopologyLink {
+                        source: "node-self".into(),
+                        target: "node-pal".into(),
+                        ..TopologyLink::default()
+                    }],
+                    total_peers: 1,
+                    ..MeshTopologyGraph::default()
+                },
+            })
+        };
+        let mut out = Vec::new();
+        show_topology(&mut topo, false, &mut out).unwrap();
+        let out = String::from_utf8(out).unwrap();
+        assert!(out.contains("avg -- RTT"), "{out}");
+        assert!(out.contains("fd00::2"), "{out}");
+        assert!(
+            out.contains("node-self -> node-pal (no path, --, metric --, category: --)"),
+            "{out}"
+        );
+        assert!(!out.contains("ms"), "{out}");
+
+        let mut tr = |_cmd: ControlCmd| -> Result<ControlResponse, String> {
+            Ok(ControlResponse::TracePath {
+                ok: true,
+                target: "pal".into(),
+                reachable: false,
+                hops: vec![],
+                total_rtt_ms: None,
+                hint: Some("no session with peer 'pal'".into()),
+            })
+        };
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+        // Not reachable: printed, then a failing exit status.
+        let failed = trace(&mut tr, "pal", false, &mut out, &mut err).unwrap_err();
+        assert!(matches!(failed, CliError::Failed(_)));
+        let out = String::from_utf8(out).unwrap();
+        assert!(out.contains("not probed"), "{out}");
+        assert!(out.ends_with("note: no session with peer 'pal'\n"), "{out}");
+    }
+
+    /// With `--json`, a daemon error is printed as JSON and the command
+    /// fails with the daemon's message, not a second "unexpected response".
+    #[test]
+    fn json_ping_and_trace_fail_with_the_daemons_error() {
+        let mut refuse = |_cmd: ControlCmd| -> Result<ControlResponse, String> {
+            Ok(ControlResponse::err("peer 'pal' is not known"))
+        };
+        let mut out = Vec::new();
+        let failed =
+            ping(&mut refuse, "pal", 1, 1000, true, &mut out, &mut Vec::new()).unwrap_err();
+        assert!(
+            matches!(&failed, CliError::Failed(e) if e == "peer 'pal' is not known"),
+            "ping: {failed:?}"
+        );
+        assert!(String::from_utf8(out)
+            .unwrap()
+            .contains("peer 'pal' is not known"));
+        let mut out = Vec::new();
+        let failed = trace(&mut refuse, "pal", true, &mut out, &mut Vec::new()).unwrap_err();
+        assert!(
+            matches!(&failed, CliError::Failed(e) if e == "peer 'pal' is not known"),
+            "trace: {failed:?}"
+        );
+        assert!(String::from_utf8(out)
+            .unwrap()
+            .contains("peer 'pal' is not known"));
     }
 
     #[test]
@@ -7817,11 +8684,12 @@ mod tests {
                     node_addr: "fd00::2".parse().unwrap(),
                     endpoint: Some("198.51.100.2:51820".parse().unwrap()),
                     alias: None,
+                    controller_name: None,
                     name: Some("gateway-2".into()),
                     name_source: Some("gossip_hint".into()),
                     name_collision: true,
                     state: "established".into(),
-                    rtt_ms: Some(12),
+                    rtt_ms: Some(12.0),
                     tx_bytes: 100,
                     rx_bytes: 200,
                     tx_packets: 1,
@@ -7838,6 +8706,7 @@ mod tests {
                     node_addr: "fd00::3".parse().unwrap(),
                     endpoint: None,
                     alias: None,
+                    controller_name: None,
                     name: Some("db".into()),
                     name_source: Some("ca_pinned".into()),
                     name_collision: false,
@@ -7859,6 +8728,7 @@ mod tests {
                     node_addr: "fd00::4".parse().unwrap(),
                     endpoint: None,
                     alias: Some("fallback-alias".into()),
+                    controller_name: None,
                     name: Some(String::new()),
                     name_source: None,
                     name_collision: false,
@@ -8003,6 +8873,23 @@ mod tests {
         assert!(String::from_utf8(json_out)
             .unwrap()
             .contains("\"_ssh._tcp\""));
+
+        let mut q_off = |_: super::ControlCmd| {
+            Ok(super::ControlResponse::MdnsStatus {
+                ok: true,
+                enabled: false,
+                services: Vec::new(),
+                interfaces: Vec::new(),
+                reflected_services: Vec::new(),
+            })
+        };
+        let mut off = Vec::new();
+        mdns_status(&mut q_off, false, &mut off).unwrap();
+        let off = String::from_utf8(off).unwrap();
+        assert!(
+            off.contains("no\n") && off.contains("not ready yet"),
+            "{off}"
+        );
 
         let mut q_err = |_: super::ControlCmd| {
             Ok(super::ControlResponse::MdnsStatus {

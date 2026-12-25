@@ -78,7 +78,7 @@ pub struct PeersTelemetry {
 }
 
 /// Per-peer telemetry details.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
 pub struct PeerTelemetryItem {
     pub public_key: String,
     pub node_addr: String,
@@ -90,7 +90,7 @@ pub struct PeerTelemetryItem {
     pub tx_packets: u64,
     pub rx_packets: u64,
     pub fec_recovered: u64,
-    pub rtt_ms: Option<u32>,
+    pub rtt_ms: Option<f64>,
     pub fec_ratio_pct: u8,
     pub cert_status: String,
 }

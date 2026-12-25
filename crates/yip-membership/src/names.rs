@@ -3,10 +3,10 @@
 //! Pure (no I/O) device naming foundation for yip mesh nodes: validates and
 //! normalizes RFC-style DNS labels, sanitizes arbitrary hostnames into safe
 //! labels, formats deterministic fallback names from [`NodeId`], and builds a
-//! permutation-invariant [`NameTable`] with CA-pinned tie-breaking and
-//! suffix-based collision resolution.
+//! permutation-invariant [`NameTable`] that gives a contested name to the most
+//! trusted claim ([`NameSource`]) and suffixes the others.
 
-use std::collections::{btree_map::Entry, BTreeMap, HashSet};
+use std::collections::{btree_map::Entry, BTreeMap, HashMap, HashSet};
 use std::fmt;
 use std::net::{Ipv4Addr, Ipv6Addr};
 
@@ -25,6 +25,12 @@ const RESERVED_LABELS: &[&str] = &[
     "invalid",
     "test",
     "example",
+    "localdomain",
+    "broadcasthost",
+    "ip6-localhost",
+    "ip6-loopback",
+    "arpa",
+    "onion",
 ];
 
 /// Reason a candidate DNS label was rejected by [`validate_label`].
@@ -40,6 +46,9 @@ pub enum NameError {
     LeadingOrTrailingHyphen,
     /// The label matched a reserved/hazardous DNS name or prefix (`xn--`, `_`).
     ReservedLabel,
+    /// The label has the form of another node's `node-<hex>` fallback name
+    /// ([`is_foreign_node_name`]).
+    ForeignNodeName,
 }
 
 impl fmt::Display for NameError {
@@ -57,6 +66,10 @@ impl fmt::Display for NameError {
                 write!(f, "DNS label must not start or end with '-'")
             }
             NameError::ReservedLabel => write!(f, "DNS label is reserved or hazardous"),
+            NameError::ForeignNodeName => write!(
+                f,
+                "names of the form node-<8 hex digits> are reserved for the node with that id"
+            ),
         }
     }
 }
@@ -72,7 +85,8 @@ fn is_reserved_label(label: &str) -> bool {
 /// Rejects empty labels, labels longer than 63 bytes, characters outside
 /// ASCII `[a-zA-Z0-9-]`, leading or trailing `'-'`, and reserved/hazardous
 /// labels (`localhost`, `wpad`, `isatap`, `local`, `internal`, `invalid`,
-/// `test`, `example`, `xn--*`, `_*`). Returns the ASCII-lowercased label.
+/// `test`, `example`, `localdomain`, `broadcasthost`, `ip6-localhost`,
+/// `ip6-loopback`, `arpa`, `onion`, `xn--*`, `_*`). Returns the ASCII-lowercased label.
 pub fn validate_label(raw: &str) -> Result<String, NameError> {
     if raw.is_empty() {
         return Err(NameError::Empty);
@@ -151,7 +165,39 @@ pub fn fallback_device_name(node_id: &NodeId) -> String {
     )
 }
 
-/// Provenance of a [`NameClaim`], ordered from highest to lowest per-node precedence.
+/// Whether `label` has the form of a fallback name (`node-<8 hex>`, or that
+/// with a collision suffix, `node-<8 hex>-<n>`) other than `node_id`'s own.
+/// A node may not call itself that: it would pass for the node with that id.
+pub fn is_foreign_node_name(label: &str, node_id: &NodeId) -> bool {
+    let label = label.to_ascii_lowercase();
+    if label == fallback_device_name(node_id) {
+        return false;
+    }
+    let Some(rest) = label.strip_prefix("node-") else {
+        return false;
+    };
+    let (hex, suffix) = match rest.split_once('-') {
+        Some((hex, n)) => (hex, Some(n)),
+        None => (rest, None),
+    };
+    hex.len() == 8
+        && hex.bytes().all(|b| b.is_ascii_hexdigit())
+        && suffix.is_none_or(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+}
+
+/// [`validate_label`] for a name `node_id` gives itself: also refuses another
+/// node's fallback name.
+pub fn validate_own_label(raw: &str, node_id: &NodeId) -> Result<String, NameError> {
+    let label = validate_label(raw)?;
+    if is_foreign_node_name(&label, node_id) {
+        return Err(NameError::ForeignNodeName);
+    }
+    Ok(label)
+}
+
+/// Where a [`NameClaim`] comes from, ordered from most to least trusted. The
+/// order decides both which of one node's claims counts and which of several
+/// nodes gets a contested name.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum NameSource {
     /// Local user-configured alias override.
@@ -188,6 +234,9 @@ pub struct NameClaim {
     pub node_id: NodeId,
     pub base_name: String,
     pub is_ca_pinned: bool,
+    /// When the node's certificate was first issued
+    /// ([`Cert::name_seniority`](crate::Cert::name_seniority)); `u64::MAX`,
+    /// the lowest rank, when unknown.
     pub first_issued_at: u64,
     pub source: NameSource,
     pub ipv6: Ipv6Addr,
@@ -200,6 +249,8 @@ pub struct ResolvedName {
     pub name: String,
     pub node_id: NodeId,
     pub source: NameSource,
+    /// Another node claimed this name too, or this node did not get the name
+    /// it claimed: the name may mean another node once claims change.
     pub name_collision: bool,
     pub ipv6: Ipv6Addr,
     pub ipv4: Option<Ipv4Addr>,
@@ -225,27 +276,62 @@ fn dedup_key(claim: &NameClaim) -> (NameSource, bool, u64, &str, Ipv6Addr, Optio
     )
 }
 
-fn resolve_unique_name(base_name: &str, used: &HashSet<String>) -> String {
-    if !used.contains(base_name) {
-        return base_name.to_string();
+/// Turns a claim to another node's `node-<hex>` name into the claimant's own
+/// fallback name, and a claim to its own into the [`NameSource::Fallback`] it
+/// is (eight hex digits of a node id can be ground out, so the name is no
+/// more trusted for having been asked for). The operator's own alias and a
+/// CA-signed name are left alone.
+fn settle_node_name(claim: &mut NameClaim) {
+    if !matches!(
+        claim.source,
+        NameSource::GossipHint | NameSource::ControllerName
+    ) {
+        return;
     }
+    let own = fallback_device_name(&claim.node_id);
+    if claim.base_name == own || is_foreign_node_name(&claim.base_name, &claim.node_id) {
+        claim.base_name = own;
+        claim.source = NameSource::Fallback;
+        claim.is_ca_pinned = false;
+    }
+}
 
-    for n in 2usize..=(used.len().saturating_add(2)) {
-        let suffix = format!("-{n}");
-        let max_prefix_len = MAX_LABEL_LEN.saturating_sub(suffix.len());
-        let raw_prefix = &base_name[..base_name.len().min(max_prefix_len)];
-        let prefix = raw_prefix.trim_end_matches('-');
-        let candidate = if prefix.is_empty() {
-            format!("n{suffix}")
-        } else {
-            format!("{prefix}{suffix}")
-        };
-        if !used.contains(&candidate) {
+/// Hands out names in the order it is asked.
+#[derive(Default)]
+struct NameAllocator {
+    used: HashSet<String>,
+    /// Names the operator's aliases claim as written: no suffix takes one.
+    aliases: HashSet<String>,
+    /// Assigned names some other node wanted.
+    contested: HashSet<String>,
+    /// Per base name, the suffixes not yet tried: many nodes sharing one
+    /// name (`debian`) do not each count up from 2.
+    suffixes: HashMap<String, std::ops::RangeFrom<usize>>,
+}
+
+impl NameAllocator {
+    fn assign(&mut self, base_name: &str) -> String {
+        if self.used.insert(base_name.to_owned()) {
+            return base_name.to_owned();
+        }
+        self.contested.insert(base_name.to_owned());
+        let suffixes = self.suffixes.entry(base_name.to_owned()).or_insert(2..);
+        // Ends: every candidate differs, and only the names in the two sets
+        // are skipped.
+        for n in suffixes.by_ref() {
+            let suffix = format!("-{n}");
+            let max_prefix_len = MAX_LABEL_LEN.saturating_sub(suffix.len());
+            let raw_prefix = &base_name[..base_name.len().min(max_prefix_len)];
+            let candidate = format!("{}{suffix}", raw_prefix.trim_end_matches('-'));
+            if self.aliases.contains(&candidate) || self.used.contains(&candidate) {
+                self.contested.insert(candidate);
+                continue;
+            }
+            self.used.insert(candidate.clone());
             return candidate;
         }
+        unreachable!("the suffixes do not run out")
     }
-
-    unreachable!("infinite range of suffixes cannot be exhausted")
 }
 
 impl NameTable {
@@ -253,8 +339,14 @@ impl NameTable {
     ///
     /// Invalid `base_name` claims are discarded, claims are deduplicated per `node_id`
     /// using the [`NameSource`] precedence ladder (and tie-broken independently of
-    /// input order), and colliding `base_name`s are deterministically disambiguated in
-    /// `(!is_ca_pinned, first_issued_at, node_id)` order.
+    /// input order), and names are handed out in `(source, first_issued_at, node_id)`
+    /// order: a less trusted claim never gets a name, suffixed ones included, that a
+    /// more trusted one would have. Within one source the older certificate wins. Every
+    /// entry whose name another node wanted, or that did not get the name it claimed, has
+    /// `name_collision` set.
+    ///
+    /// A self-asserted or controller-supplied name of the form `node-<8 hex>` that is
+    /// not the claimant's own is replaced by the claimant's own fallback name.
     pub fn build(claims: impl IntoIterator<Item = NameClaim>) -> Self {
         let mut deduped: BTreeMap<NodeId, NameClaim> = BTreeMap::new();
 
@@ -263,6 +355,7 @@ impl NameTable {
                 continue;
             };
             claim.base_name = normalized_base;
+            settle_node_name(&mut claim);
 
             match deduped.entry(claim.node_id) {
                 Entry::Vacant(slot) => {
@@ -276,34 +369,25 @@ impl NameTable {
             }
         }
 
-        let mut base_counts: BTreeMap<String, usize> = BTreeMap::new();
-        for claim in deduped.values() {
-            *base_counts.entry(claim.base_name.clone()).or_insert(0) += 1;
-        }
-
         let mut sorted: Vec<NameClaim> = deduped.into_values().collect();
-        sorted.sort_by(|a, b| {
-            (!a.is_ca_pinned, a.first_issued_at, a.node_id).cmp(&(
-                !b.is_ca_pinned,
-                b.first_issued_at,
-                b.node_id,
-            ))
-        });
+        sorted.sort_by_key(|c| (c.source, c.first_issued_at, c.node_id));
 
-        let mut used: HashSet<String> = HashSet::with_capacity(sorted.len());
+        let mut names = NameAllocator {
+            aliases: sorted
+                .iter()
+                .take_while(|c| c.source == NameSource::LocalAlias)
+                .map(|c| c.base_name.clone())
+                .collect(),
+            ..NameAllocator::default()
+        };
         let mut by_name: BTreeMap<String, ResolvedName> = BTreeMap::new();
         let mut by_node: BTreeMap<NodeId, String> = BTreeMap::new();
         let mut by_ipv6: BTreeMap<Ipv6Addr, String> = BTreeMap::new();
         let mut by_ipv4: BTreeMap<Ipv4Addr, String> = BTreeMap::new();
 
         for claim in sorted {
-            let assigned = resolve_unique_name(&claim.base_name, &used);
-            used.insert(assigned.clone());
-
-            let name_collision = base_counts
-                .get(&claim.base_name)
-                .is_some_and(|&count| count > 1)
-                || assigned != claim.base_name;
+            let assigned = names.assign(&claim.base_name);
+            let name_collision = assigned != claim.base_name;
 
             let resolved = ResolvedName {
                 name: assigned.clone(),
@@ -322,6 +406,11 @@ impl NameTable {
                 by_ipv4.entry(ip4).or_insert_with(|| assigned.clone());
             }
             by_name.insert(assigned, resolved);
+        }
+        for name in &names.contested {
+            if let Some(entry) = by_name.get_mut(name) {
+                entry.name_collision = true;
+            }
         }
 
         Self {
@@ -350,6 +439,16 @@ impl NameTable {
     /// Look up a resolved device name by overlay IPv4 address.
     pub fn by_ipv4(&self, ip: &Ipv4Addr) -> Option<&str> {
         self.by_ipv4.get(ip).map(String::as_str)
+    }
+
+    /// Number of nodes in the table.
+    pub fn len(&self) -> usize {
+        self.by_node.len()
+    }
+
+    /// Whether the table has no nodes.
+    pub fn is_empty(&self) -> bool {
+        self.by_node.is_empty()
     }
 
     /// Return the number of resolved entries that experienced a base-name collision.
@@ -447,6 +546,12 @@ mod tests {
             "invalid",
             "test",
             "example",
+            "localdomain",
+            "broadcasthost",
+            "ip6-localhost",
+            "ip6-loopback",
+            "arpa",
+            "onion",
             "xn--abc",
             "XN--BCHER-KVA",
             "_ssh",
@@ -473,6 +578,7 @@ mod tests {
             NameError::InvalidChar,
             NameError::LeadingOrTrailingHyphen,
             NameError::ReservedLabel,
+            NameError::ForeignNodeName,
         ] {
             assert!(!err.to_string().is_empty());
         }
@@ -570,12 +676,15 @@ mod tests {
         let pre_existing = make_claim(4, "laptop-2", true, 5, NameSource::CaPinned);
         let table_avoid = NameTable::build([c2, pre_existing, c1]);
         assert_eq!(table_avoid.by_node(&node(4)).unwrap().name, "laptop-2");
-        assert!(!table_avoid.by_node(&node(4)).unwrap().name_collision);
+        assert!(
+            table_avoid.by_node(&node(4)).unwrap().name_collision,
+            "node 2 would be laptop-2 without node 4: the name is contested"
+        );
         assert_eq!(table_avoid.by_node(&node(1)).unwrap().name, "laptop");
         assert!(table_avoid.by_node(&node(1)).unwrap().name_collision);
         assert_eq!(table_avoid.by_node(&node(2)).unwrap().name, "laptop-3");
         assert!(table_avoid.by_node(&node(2)).unwrap().name_collision);
-        assert_eq!(table_avoid.collision_count(), 2);
+        assert_eq!(table_avoid.collision_count(), 3);
     }
 
     #[test]
@@ -807,5 +916,243 @@ mod tests {
         let e3 = table.by_node(&node(3)).unwrap();
         assert_eq!(e3.name, "alpha-2-2");
         assert!(e3.name_collision);
+    }
+
+    fn named(table: &NameTable, tag: u8) -> (&str, bool) {
+        let e = table.by_node(&node(tag)).unwrap();
+        (&e.name, e.name_collision)
+    }
+
+    /// Every order of `claims` gives the same table; returns it.
+    fn build_any_order(claims: &[NameClaim]) -> NameTable {
+        fn permute(rest: &mut Vec<NameClaim>, k: usize, out: &mut Vec<NameTable>) {
+            if k == rest.len() {
+                out.push(NameTable::build(rest.clone()));
+                return;
+            }
+            for i in k..rest.len() {
+                rest.swap(k, i);
+                permute(rest, k + 1, out);
+                rest.swap(k, i);
+            }
+        }
+        let mut tables = Vec::new();
+        permute(&mut claims.to_vec(), 0, &mut tables);
+        let first = tables.remove(0);
+        assert!(tables.iter().all(|t| *t == first), "input order matters");
+        first
+    }
+
+    #[test]
+    fn a_gossip_hint_never_takes_a_local_aliass_name() {
+        // The alias knows no issue time; the gossip claimant's is the oldest.
+        let alias = make_claim(9, "web", false, u64::MAX, NameSource::LocalAlias);
+        let squatter = make_claim(1, "web", false, 0, NameSource::GossipHint);
+        let table = build_any_order(&[alias, squatter]);
+        assert_eq!(named(&table, 9), ("web", true));
+        assert_eq!(named(&table, 1), ("web-2", true));
+    }
+
+    #[test]
+    fn a_contested_name_goes_to_the_most_trusted_source() {
+        let ladder = [
+            NameSource::LocalAlias,
+            NameSource::CaPinned,
+            NameSource::ControllerCert,
+            NameSource::GossipHint,
+            NameSource::ControllerName,
+        ];
+        for pair in ladder.windows(2) {
+            // The less trusted claim has the older certificate, the lower
+            // node id, and says it is pinned.
+            let high = make_claim(9, "web", false, u64::MAX, pair[0]);
+            let low = make_claim(1, "web", true, 0, pair[1]);
+            let table = build_any_order(&[high, low]);
+            assert_eq!(named(&table, 9).0, "web", "{pair:?}");
+            assert_eq!(named(&table, 1).0, "web-2", "{pair:?}");
+        }
+    }
+
+    #[test]
+    fn a_gossip_hint_cannot_take_a_trusted_nodes_suffixed_name() {
+        // Two aliases sanitized to one label: the second is web-2.
+        let claims = [
+            make_claim(8, "web", false, u64::MAX, NameSource::LocalAlias),
+            make_claim(9, "web", false, u64::MAX, NameSource::LocalAlias),
+            make_claim(1, "web-2", false, 0, NameSource::GossipHint),
+        ];
+        let table = build_any_order(&claims);
+        assert_eq!(named(&table, 8), ("web", true));
+        assert_eq!(named(&table, 9), ("web-2", true));
+        assert_eq!(named(&table, 1), ("web-2-2", true));
+    }
+
+    #[test]
+    fn a_suffixed_name_never_displaces_an_alias() {
+        // Node 2 would be web-2, but the operator calls node 9 that.
+        let claims = [
+            make_claim(1, "web", false, u64::MAX, NameSource::LocalAlias),
+            make_claim(2, "web", false, u64::MAX, NameSource::LocalAlias),
+            make_claim(9, "web-2", false, u64::MAX, NameSource::LocalAlias),
+        ];
+        let table = build_any_order(&claims);
+        assert_eq!(named(&table, 1), ("web", true));
+        assert_eq!(named(&table, 2), ("web-3", true));
+        assert_eq!(named(&table, 9), ("web-2", true));
+    }
+
+    #[test]
+    fn a_hint_that_moves_a_suffixed_name_is_flagged() {
+        let old = make_claim(5, "web", false, 10, NameSource::GossipHint);
+        let new = make_claim(6, "web", false, 30, NameSource::GossipHint);
+        let before = build_any_order(&[old.clone(), new.clone()]);
+        assert_eq!(named(&before, 6), ("web-2", true));
+        // An older member takes web-2, which meant node 6 until now: both
+        // entries say so.
+        let hint = make_claim(7, "web-2", false, 20, NameSource::GossipHint);
+        let after = build_any_order(&[old, new, hint]);
+        assert_eq!(named(&after, 7), ("web-2", true));
+        assert_eq!(named(&after, 6), ("web-3", true));
+    }
+
+    #[test]
+    fn another_nodes_fallback_name_is_refused() {
+        let victim = fallback_device_name(&node(0xaa));
+        assert_eq!(victim, "node-aaaaaaaa");
+        for source in [NameSource::GossipHint, NameSource::ControllerName] {
+            for forged in ["node-aaaaaaaa", "NODE-AAAAAAAA", "node-aaaaaaaa-2"] {
+                let claims = [
+                    make_claim(1, forged, false, 0, source),
+                    make_claim(0xaa, &victim, false, u64::MAX, NameSource::Fallback),
+                ];
+                let table = build_any_order(&claims);
+                assert_eq!(named(&table, 0xaa), ("node-aaaaaaaa", false));
+                assert_eq!(named(&table, 1), ("node-01010101", false), "{forged}");
+                let e = table.by_node(&node(1)).unwrap();
+                assert_eq!(e.source, NameSource::Fallback);
+            }
+        }
+        // The operator may call a peer anything.
+        let alias = make_claim(1, "node-aaaaaaaa", false, 0, NameSource::LocalAlias);
+        assert_eq!(named(&NameTable::build([alias]), 1).0, "node-aaaaaaaa");
+    }
+
+    #[test]
+    fn asking_for_ones_own_fallback_name_gives_no_precedence() {
+        // Node ids sharing their first four bytes can be ground out.
+        let mut twin = node(0xaa);
+        twin[15] = 0;
+        let hint = NameClaim {
+            node_id: twin,
+            ..make_claim(1, "node-aaaaaaaa", false, 50, NameSource::GossipHint)
+        };
+        let victim = make_claim(0xaa, "node-aaaaaaaa", false, 10, NameSource::Fallback);
+        let table = build_any_order(&[hint, victim]);
+        assert_eq!(named(&table, 0xaa), ("node-aaaaaaaa", true));
+        let e = table.by_node(&twin).unwrap();
+        assert_eq!(
+            (e.name.as_str(), e.source),
+            ("node-aaaaaaaa-2", NameSource::Fallback)
+        );
+    }
+
+    #[test]
+    fn is_foreign_node_name_matches_only_the_fallback_form() {
+        let me = node(0xaa);
+        for foreign in [
+            "node-12345678",
+            "node-12345678-2",
+            "Node-ABCDEF01",
+            "node-aaaaaaaa-2",
+        ] {
+            assert!(is_foreign_node_name(foreign, &me), "{foreign}");
+            assert_eq!(
+                validate_own_label(foreign, &me),
+                Err(NameError::ForeignNodeName)
+            );
+        }
+        for fine in [
+            "node-aaaaaaaa",
+            "node-1234567",
+            "node-123456789",
+            "node-1234567g",
+            "node-12345678-x",
+            "node-12345678-2-3",
+            "node-1",
+            "web",
+        ] {
+            assert!(!is_foreign_node_name(fine, &me), "{fine}");
+            assert_eq!(validate_own_label(fine, &me).as_deref(), Ok(fine));
+        }
+        assert_eq!(
+            validate_own_label("wpad", &me),
+            Err(NameError::ReservedLabel)
+        );
+    }
+
+    /// The suffix search gets past every name in use or reserved: names
+    /// other nodes hold as written, and aliases that two nodes share.
+    #[test]
+    fn a_suffix_is_found_past_names_held_and_reserved() {
+        let hint = |tag, name, at| make_claim(tag, name, false, at, NameSource::GossipHint);
+        let table = build_any_order(&[
+            hint(1, "web", 1),
+            hint(2, "web-2", 2),
+            hint(3, "web-3", 3),
+            hint(4, "web-4", 4),
+            hint(5, "web", 5),
+            hint(6, "web", 6),
+        ]);
+        assert_eq!(named(&table, 5), ("web-5", true));
+        assert_eq!(named(&table, 6), ("web-6", true));
+
+        let alias = |tag, name| make_claim(tag, name, false, u64::MAX, NameSource::LocalAlias);
+        let table = build_any_order(&[
+            alias(1, "web"),
+            alias(2, "web-2"),
+            alias(3, "web-3"),
+            alias(4, "web-4"),
+            hint(5, "web", 5),
+        ]);
+        assert_eq!(named(&table, 5), ("web-5", true));
+
+        // The second "web" is handed out before "web-2" to "web-4" are.
+        let table = build_any_order(&[
+            alias(1, "web"),
+            alias(2, "web"),
+            alias(3, "web-2"),
+            alias(4, "web-3"),
+            alias(5, "web-4"),
+        ]);
+        assert_eq!(named(&table, 2), ("web-5", true));
+        assert_eq!(named(&table, 5), ("web-4", true));
+    }
+
+    #[test]
+    fn a_table_built_from_no_claims_is_empty() {
+        let table = NameTable::build(std::iter::empty());
+        assert_eq!(table.len(), 0);
+        assert!(table.is_empty());
+    }
+
+    #[test]
+    fn many_nodes_sharing_a_name_get_consecutive_suffixes() {
+        let claims = (0..5_000u32).map(|i| {
+            let mut id = [0u8; 16];
+            id[..4].copy_from_slice(&i.to_be_bytes());
+            NameClaim {
+                node_id: id,
+                ipv6: Ipv6Addr::from(u128::from(i)),
+                ipv4: None,
+                ..make_claim(1, "debian", false, 7, NameSource::GossipHint)
+            }
+        });
+        let table = NameTable::build(claims);
+        assert_eq!(table.len(), 5_000);
+        assert!(!table.is_empty());
+        let last = 4_999u32.to_be_bytes();
+        let e = table.by_name("debian-5000").unwrap();
+        assert_eq!(e.node_id[..4], last);
+        assert_eq!(table.collision_count(), 5_000);
     }
 }

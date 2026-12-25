@@ -195,6 +195,7 @@ fn peer(n: u8, state: &str) -> yipd::peer_manager::PeerStats {
     yipd::peer_manager::PeerStats {
         public_key: [n; 32],
         alias: None,
+        controller_name: None,
         endpoint: Some(format!("192.0.2.{n}:51820").parse().unwrap()),
         node_addr: format!("fd00::{n}").parse().unwrap(),
         state: state.into(),
@@ -205,7 +206,7 @@ fn peer(n: u8, state: &str) -> yipd::peer_manager::PeerStats {
         rx_packets: 20,
         fec_recovered: n as u64,
         transport: "udp".into(),
-        rtt_ms: Some(12),
+        rtt_ms: Some(12.0),
         fec_ratio_pct: 25,
         cert_status: "CA valid".into(),
         allowed_ips: vec![],
@@ -285,12 +286,14 @@ fn full(cmd: &str) -> Option<ControlResponse> {
             endpoint: Some("192.0.2.2:51820".into()),
             sent: 3,
             received: 2,
-            packet_loss_pct: 33.3,
+            packet_loss_pct: Some(33.3),
             min_rtt_ms: Some(1.25),
             avg_rtt_ms: Some(2.5),
             max_rtt_ms: Some(3.75),
             stddev_rtt_ms: Some(0.5),
             samples: vec![1.25, 3.75],
+            replies: vec![],
+            hint: None,
         },
         "trace_path" => ControlResponse::TracePath {
             ok: true,
@@ -301,7 +304,7 @@ fn full(cmd: &str) -> Option<ControlResponse> {
                     hop_index: 1,
                     node_id: "relay-a".into(),
                     endpoint: Some("192.0.2.9:51820".into()),
-                    rtt_ms: 4.5,
+                    rtt_ms: Some(4.5),
                     is_direct: false,
                     transport: "tls".into(),
                 },
@@ -309,12 +312,13 @@ fn full(cmd: &str) -> Option<ControlResponse> {
                     hop_index: 2,
                     node_id: "fd00::3".into(),
                     endpoint: None,
-                    rtt_ms: 9.25,
+                    rtt_ms: Some(9.25),
                     is_direct: true,
                     transport: "udp".into(),
                 },
             ],
-            total_rtt_ms: 13.75,
+            total_rtt_ms: Some(13.75),
+            hint: None,
         },
         "create_ticket" => ControlResponse::Ticket {
             ok: true,
@@ -344,18 +348,20 @@ fn full(cmd: &str) -> Option<ControlResponse> {
                     next_hop: "fd00::2".into(),
                     peer_name: "pal".into(),
                     direct: true,
+                    relayed: false,
                     mtu: 1400,
-                    margin: 80,
-                    metric: 1,
+                    margin: Some(80),
+                    metric: Some(1),
                 },
                 RouteEntry {
                     prefix: "10.9.0.0/16".into(),
                     next_hop: "fd00::3".into(),
                     peer_name: "far".into(),
                     direct: false,
+                    relayed: true,
                     mtu: 1280,
-                    margin: 120,
-                    metric: 5,
+                    margin: Some(120),
+                    metric: Some(5),
                 },
             ],
         },
@@ -369,7 +375,7 @@ fn full(cmd: &str) -> Option<ControlResponse> {
                         ip: "fd00::1".into(),
                         is_self: true,
                         is_relay: true,
-                        rtt_ms: 0.0,
+                        rtt_ms: Some(0.0),
                         kem_algo: "mlkem768".into(),
                         rx_bytes: 0,
                         tx_bytes: 0,
@@ -380,7 +386,7 @@ fn full(cmd: &str) -> Option<ControlResponse> {
                         ip: "fd00::2".into(),
                         is_self: false,
                         is_relay: true,
-                        rtt_ms: 4.25,
+                        rtt_ms: Some(4.25),
                         kem_algo: "mlkem1024".into(),
                         rx_bytes: 1,
                         tx_bytes: 2,
@@ -391,7 +397,7 @@ fn full(cmd: &str) -> Option<ControlResponse> {
                         ip: "fd00::3".into(),
                         is_self: false,
                         is_relay: false,
-                        rtt_ms: 30.5,
+                        rtt_ms: Some(30.5),
                         kem_algo: "none".into(),
                         rx_bytes: 1,
                         tx_bytes: 2,
@@ -402,31 +408,34 @@ fn full(cmd: &str) -> Option<ControlResponse> {
                         source: "a".into(),
                         target: "b".into(),
                         direct: true,
-                        rtt_ms: 4.25,
-                        metric: 1,
-                        latency_category: LatencyCategory::Optimal,
+                        relayed: false,
+                        rtt_ms: Some(4.25),
+                        metric: Some(1),
+                        latency_category: Some(LatencyCategory::Optimal),
                     },
                     TopologyLink {
                         source: "b".into(),
                         target: "c".into(),
                         direct: false,
-                        rtt_ms: 26.25,
-                        metric: 3,
-                        latency_category: LatencyCategory::Normal,
+                        relayed: true,
+                        rtt_ms: Some(26.25),
+                        metric: Some(3),
+                        latency_category: Some(LatencyCategory::Normal),
                     },
                     TopologyLink {
                         source: "a".into(),
                         target: "c".into(),
                         direct: false,
-                        rtt_ms: 300.0,
-                        metric: 9,
-                        latency_category: LatencyCategory::Elevated,
+                        relayed: true,
+                        rtt_ms: Some(300.0),
+                        metric: Some(9),
+                        latency_category: Some(LatencyCategory::Elevated),
                     },
                 ],
                 total_peers: 2,
                 direct_peers: 1,
                 relay_peers: 1,
-                avg_rtt_ms: 17.375,
+                avg_rtt_ms: Some(17.375),
             },
         },
         "get_split_tunnel" => ControlResponse::SplitTunnelStatus {
@@ -509,6 +518,7 @@ fn full(cmd: &str) -> Option<ControlResponse> {
             rx_bytes: 7,
             tx_bytes: 8,
             path: Default::default(),
+            zero_copy_refused: None,
         },
         "get_config" => ControlResponse::Config {
             ok: true,
@@ -597,19 +607,22 @@ fn bare(cmd: &str) -> Option<ControlResponse> {
             endpoint: None,
             sent: 2,
             received: 0,
-            packet_loss_pct: 100.0,
+            packet_loss_pct: Some(100.0),
             min_rtt_ms: None,
             avg_rtt_ms: None,
             max_rtt_ms: None,
             stddev_rtt_ms: None,
             samples: vec![],
+            replies: vec![],
+            hint: None,
         },
         "trace_path" => ControlResponse::TracePath {
             ok: true,
             target: "fd00::3".into(),
             reachable: false,
             hops: vec![],
-            total_rtt_ms: 0.0,
+            total_rtt_ms: None,
+            hint: None,
         },
         "create_ticket" => {
             let mut t = ticket();
@@ -700,6 +713,9 @@ fn bare(cmd: &str) -> Option<ControlResponse> {
             rx_bytes: 0,
             tx_bytes: 0,
             path: Default::default(),
+            zero_copy_refused: Some(
+                "busy (Device or resource busy (os error 16)), so bound in copy mode".into(),
+            ),
         },
         "get_config" => ControlResponse::Config {
             ok: true,
@@ -949,12 +965,12 @@ fn ping() {
                 r#"{"cmd":"ping_peer","count":3,"peer_node_id":"fd00::2","timeout_ms":500}"#,
             ],
             success: true,
-            stdout: "\x1b[1mPING\x1b[0m \x1b[36mfd00::2\x1b[0m (192.0.2.2:51820): 56 data bytes\n\
-             64 bytes from fd00::2: seq=1 time=1.25 ms\n\
-             64 bytes from fd00::2: seq=2 time=3.75 ms\n\
+            stdout: "\x1b[1mPING\x1b[0m \x1b[36mfd00::2\x1b[0m (192.0.2.2:51820): echo probes over the session\n\
+             reply from fd00::2: seq=1 time=1.250 ms\n\
+             reply from fd00::2: seq=2 time=3.750 ms\n\
              \n\
              --- fd00::2 ping statistics ---\n\
-             3 packets transmitted, 2 received, \x1b[31m33.3% packet loss\x1b[0m\n\
+             3 probes transmitted, 2 received, \x1b[31m33.3% packet loss\x1b[0m\n\
              rtt min/avg/max/stddev = 1.25/2.50/3.75/0.50 ms\n",
             stderr: "",
         },
@@ -967,13 +983,14 @@ fn ping() {
             requests: &[
                 r#"{"cmd":"ping_peer","count":2,"peer_node_id":"fd00::2","timeout_ms":100}"#,
             ],
-            success: true,
-            stdout: "\x1b[1mPING\x1b[0m \x1b[36mfd00::2\x1b[0m (overlay-mesh): 56 data bytes\n\
+            // No reply: a failing exit status, and nothing more on stderr.
+            success: false,
+            stdout: "\x1b[1mPING\x1b[0m \x1b[36mfd00::2\x1b[0m (overlay-mesh): echo probes over the session\n\
              Request timeout for seq 1\n\
              Request timeout for seq 2\n\
              \n\
              --- fd00::2 ping statistics ---\n\
-             2 packets transmitted, 0 received, \x1b[31m100.0% packet loss\x1b[0m\n",
+             2 probes transmitted, 0 received, \x1b[31m100.0% packet loss\x1b[0m\n",
             stderr: "",
         },
     );
@@ -984,12 +1001,12 @@ fn ping() {
         Want {
             requests: &[r#"{"cmd":"ping_peer","count":4,"peer_node_id":"","timeout_ms":2000}"#],
             success: true,
-            stdout: "\x1b[1mPING\x1b[0m \x1b[36mfd00::2\x1b[0m (192.0.2.2:51820): 56 data bytes\n\
-         64 bytes from fd00::2: seq=1 time=1.25 ms\n\
-         64 bytes from fd00::2: seq=2 time=3.75 ms\n\
+            stdout: "\x1b[1mPING\x1b[0m \x1b[36mfd00::2\x1b[0m (192.0.2.2:51820): echo probes over the session\n\
+         reply from fd00::2: seq=1 time=1.250 ms\n\
+         reply from fd00::2: seq=2 time=3.750 ms\n\
          \n\
          --- fd00::2 ping statistics ---\n\
-         3 packets transmitted, 2 received, \x1b[31m33.3% packet loss\x1b[0m\n\
+         3 probes transmitted, 2 received, \x1b[31m33.3% packet loss\x1b[0m\n\
          rtt min/avg/max/stddev = 1.25/2.50/3.75/0.50 ms\n",
             stderr: "",
         },
@@ -1017,8 +1034,7 @@ fn ping() {
             ],
             success: false,
             stdout: "",
-            stderr: "\x1b[1;31m✗\x1b[0m Error: no such peer\n\
-         Error: Custom { kind: Other, error: \"no such peer\" }\n",
+            stderr: "\x1b[1;31m✗\x1b[0m Error: no such peer\n",
         },
     );
     check(
@@ -1045,22 +1061,25 @@ fn ping() {
                 endpoint: None,
                 sent: 1,
                 received: 1,
-                packet_loss_pct: 0.0,
+                packet_loss_pct: Some(0.0),
                 min_rtt_ms: Some(1.0),
                 avg_rtt_ms: None,
                 max_rtt_ms: Some(1.0),
                 stddev_rtt_ms: Some(0.0),
                 samples: vec![1.0],
+                replies: vec![],
+                hint: None,
             })
         },
         Want {
             requests: &[r#"{"cmd":"ping_peer","count":4,"peer_node_id":"x","timeout_ms":2000}"#],
             success: true,
-            stdout: "\x1b[1mPING\x1b[0m \x1b[36mx\x1b[0m (overlay-mesh): 56 data bytes\n\
-         64 bytes from x: seq=1 time=1.00 ms\n\
+            stdout:
+                "\x1b[1mPING\x1b[0m \x1b[36mx\x1b[0m (overlay-mesh): echo probes over the session\n\
+         reply from x: seq=1 time=1.000 ms\n\
          \n\
          --- x ping statistics ---\n\
-         1 packets transmitted, 1 received, \x1b[32m0.0% packet loss\x1b[0m\n",
+         1 probes transmitted, 1 received, \x1b[32m0.0% packet loss\x1b[0m\n",
             stderr: "",
         },
     );
@@ -1074,25 +1093,28 @@ fn ping() {
                 endpoint: None,
                 sent: 5,
                 received: 4,
-                packet_loss_pct: 20.0,
+                packet_loss_pct: Some(20.0),
                 min_rtt_ms: None,
                 avg_rtt_ms: None,
                 max_rtt_ms: None,
                 stddev_rtt_ms: None,
                 samples: vec![1.0, 2.0, 3.0, 4.0],
+                replies: vec![],
+                hint: None,
             })
         },
         Want {
             requests: &[r#"{"cmd":"ping_peer","count":4,"peer_node_id":"x","timeout_ms":2000}"#],
             success: true,
-            stdout: "\x1b[1mPING\x1b[0m \x1b[36mx\x1b[0m (overlay-mesh): 56 data bytes\n\
-         64 bytes from x: seq=1 time=1.00 ms\n\
-         64 bytes from x: seq=2 time=2.00 ms\n\
-         64 bytes from x: seq=3 time=3.00 ms\n\
-         64 bytes from x: seq=4 time=4.00 ms\n\
+            stdout:
+                "\x1b[1mPING\x1b[0m \x1b[36mx\x1b[0m (overlay-mesh): echo probes over the session\n\
+         reply from x: seq=1 time=1.000 ms\n\
+         reply from x: seq=2 time=2.000 ms\n\
+         reply from x: seq=3 time=3.000 ms\n\
+         reply from x: seq=4 time=4.000 ms\n\
          \n\
          --- x ping statistics ---\n\
-         5 packets transmitted, 4 received, \x1b[31m20.0% packet loss\x1b[0m\n",
+         5 probes transmitted, 4 received, \x1b[31m20.0% packet loss\x1b[0m\n",
             stderr: "",
         },
     );
@@ -1106,22 +1128,25 @@ fn ping() {
                 endpoint: None,
                 sent: 5,
                 received: 4,
-                packet_loss_pct: 19.9,
+                packet_loss_pct: Some(19.9),
                 min_rtt_ms: None,
                 avg_rtt_ms: None,
                 max_rtt_ms: None,
                 stddev_rtt_ms: None,
                 samples: vec![1.0],
+                replies: vec![],
+                hint: None,
             })
         },
         Want {
             requests: &[r#"{"cmd":"ping_peer","count":4,"peer_node_id":"x","timeout_ms":2000}"#],
             success: true,
-            stdout: "\x1b[1mPING\x1b[0m \x1b[36mx\x1b[0m (overlay-mesh): 56 data bytes\n\
-         64 bytes from x: seq=1 time=1.00 ms\n\
+            stdout:
+                "\x1b[1mPING\x1b[0m \x1b[36mx\x1b[0m (overlay-mesh): echo probes over the session\n\
+         reply from x: seq=1 time=1.000 ms\n\
          \n\
          --- x ping statistics ---\n\
-         5 packets transmitted, 4 received, \x1b[33m19.9% packet loss\x1b[0m\n",
+         5 probes transmitted, 4 received, \x1b[33m19.9% packet loss\x1b[0m\n",
             stderr: "",
         },
     );
@@ -1138,13 +1163,18 @@ fn trace() {
          Trace complete: 13.75 ms total circuit latency\n",
         stderr: "",
     });
-    check("trace-unreachable", &["traceroute", "fd00::3"], bare, Want {
-        requests: &[r#"{"cmd":"trace_path","peer_node_id":"fd00::3"}"#],
-        success: true,
-        stdout: "traceroute to fd00::3 (1 hops max):\n\
-         \x20 \x1b[1;31m* * * Destination unreachable (session not established or peer offline)\x1b[0m\n",
-        stderr: "",
-    });
+    check(
+        "trace-unreachable",
+        &["traceroute", "fd00::3"],
+        bare,
+        Want {
+            requests: &[r#"{"cmd":"trace_path","peer_node_id":"fd00::3"}"#],
+            success: false,
+            stdout: "traceroute to fd00::3 (1 hops max):\n\
+         \x20 \x1b[1;31m* * * not probed\x1b[0m\n",
+            stderr: "",
+        },
+    );
     check(
         "trace-json",
         &["trace", "fd00::3", "--json"],
@@ -1164,8 +1194,7 @@ fn trace() {
             requests: &[r#"{"cmd":"trace_path","peer_node_id":"fd00::3"}"#],
             success: false,
             stdout: "",
-            stderr: "\x1b[1;31m✗\x1b[0m Error: no such peer\n\
-         Error: Custom { kind: Other, error: \"no such peer\" }\n",
+            stderr: "\x1b[1;31m✗\x1b[0m Error: no such peer\n",
         },
     );
     check(
@@ -1565,7 +1594,7 @@ fn routes_and_topology() {
     check("topology-bare", &["topology"], bare, Want {
         requests: &[r#"{"cmd":"get_topology"}"#],
         success: true,
-        stdout: "\x1b[1;38;5;208m●\x1b[0m \x1b[1mMesh Topology Graph\x1b[0m (0 peers: 0 direct, 0 relayed, avg 0.0ms RTT)\n\
+        stdout: "\x1b[1;38;5;208m●\x1b[0m \x1b[1mMesh Topology Graph\x1b[0m (0 peers: 0 direct, 0 relayed, avg -- RTT)\n\
          \n\
          \x20 \x1b[1mNodes:\x1b[0m\n\
          \x20   \x1b[1;32m[SELF]\x1b[0m me                   fd00::1                                           local\n",
@@ -1946,9 +1975,10 @@ fn xdp() {
          \x1b[1mTraffic Counters:\x1b[0m\n\
          \x20 RX:                      5 pkts (7 B)\n\
          \x20 TX:                      6 pkts (8 B)\n\
-         \x20 RX Rejected:             0 malformed, 0 not for this host (dropped)\n\
-         \x20 TX via Kernel Socket:    0 (ring full 0, frame build failed 0)\n\
-         \x20 TX Send Errors:          0\n",
+         \x20 RX Rejected:             0 malformed, 0 not for this host, 0 martian source, 0 bad UDP checksum (dropped)\n\
+         \x20 TX via Kernel Socket:    0 (ring full 0, frame build failed 0, ring stalled 0)\n\
+         \x20 TX Send Errors:          0\n\
+         \x20 Multi-buffer Frames:     rx 0 tx 0\n",
             stderr: "",
         },
     );
@@ -1964,7 +1994,7 @@ fn xdp() {
          \x20 Configured Mode:         auto\n\
          \x20 Bound Mode:              generic\n\
          \x20 Attached BPF Mode:       skb (prog id: unknown)\n\
-         \x20 Zero-Copy:               \x1b[33munsupported (using skb copy or fallback)\x1b[0m\n\
+         \x20 Zero-Copy:               \x1b[33mnot in use: busy (Device or resource busy (os error 16)), so bound in copy mode\x1b[0m\n\
          \x20 Queues:                  1 (offloaded queues: none)\n\
          \n\
          \x1b[1mUMEM Shared Memory Pool:\x1b[0m\n\
@@ -1984,9 +2014,10 @@ fn xdp() {
          \x1b[1mTraffic Counters:\x1b[0m\n\
          \x20 RX:                      0 pkts (0 B)\n\
          \x20 TX:                      0 pkts (0 B)\n\
-         \x20 RX Rejected:             0 malformed, 0 not for this host (dropped)\n\
-         \x20 TX via Kernel Socket:    0 (ring full 0, frame build failed 0)\n\
-         \x20 TX Send Errors:          0\n",
+         \x20 RX Rejected:             0 malformed, 0 not for this host, 0 martian source, 0 bad UDP checksum (dropped)\n\
+         \x20 TX via Kernel Socket:    0 (ring full 0, frame build failed 0, ring stalled 0)\n\
+         \x20 TX Send Errors:          0\n\
+         \x20 Multi-buffer Frames:     rx 0 tx 0\n",
             stderr: "",
         },
     );
@@ -2514,6 +2545,22 @@ fn yipctl_help() {
     assert!(String::from_utf8(out.stdout)
         .unwrap()
         .contains("yipd\x1b[0m v9.9.9"));
+    // The options every command takes may come first, as the refusal and
+    // the CHANGELOG show them.
+    let d = FakeDaemon::start("yipctl-lead", full);
+    let out = Command::new(env!("CARGO_BIN_EXE_yipd"))
+        .arg0("yipctl")
+        .args(["--server-user", "root", "-c"])
+        .arg(&d.path)
+        .arg("status")
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(d.requests(), [serde_json::json!({"cmd": "status"})]);
 }
 
 /// Reads `top`'s stdout until `frames` frames have started and one more
@@ -2665,7 +2712,7 @@ const YIPCTL_HELP: &str = "Usage: yipctl <COMMAND> [OPTIONS]\n\
     \x20 peers     List connected peers and statistics\n\
     \x20 rename    Rename this node's local device DNS label\n\
     \x20 dns       Inspect DNS stub resolver status or query the NameTable\n\
-    \x20 mdns      Inspect mDNS / DNS-SD reflector status and reflected services\n\
+    \x20 mdns      Inspect the mDNS / DNS-SD reflector (not ready yet)\n\
     \x20 config    Inspect active running daemon configuration\n\
     \x20 reload    Reload daemon configuration dynamically from file\n\
     \x20 crypto    Inspect active crypto session states or trigger rekeying\n\
@@ -2676,7 +2723,7 @@ const YIPCTL_HELP: &str = "Usage: yipctl <COMMAND> [OPTIONS]\n\
     \x20 split     Inspect or configure split-tunnel rules\n\
     \x20 top       Real-time ANSI telemetry dashboard\n\
     \x20 ping      Probe round-trip latency to a peer\n\
-    \x20 trace     Trace multi-hop path and segment latencies across mesh\n\
+    \x20 trace     Show the hop to a peer and its measured round trip\n\
     \x20 peer      Dynamically add or remove peers\n\
     \x20 ticket    Generate or inspect network onboarding tickets and QR codes\n\
     \x20 fec       Query or configure dynamic Reed-Solomon FEC\n\
@@ -2684,8 +2731,10 @@ const YIPCTL_HELP: &str = "Usage: yipctl <COMMAND> [OPTIONS]\n\
     \x20 cert      Display certificate status or trigger manual renewal\n\
     \n\
     Options:\n\
-    \x20 -V, --version  Print version\n\
-    \x20 -h, --help     Print help\n";
+    \x20 -c, --control <SOCKET>    yipd's control socket (default /run/yipd/yip.sock)\n\
+    \x20     --server-user <USER>  Also trust a socket this user serves (yipd's own user)\n\
+    \x20 -V, --version             Print version\n\
+    \x20 -h, --help                Print help\n";
 
 const TOP_FRAMES: &str = "\x1b[?25l\x1b[2J\x1b[H\x1b[1;36myipctl top\x1b[0m — \x1b[1myipd\x1b[0m v9.9.9 (Uptime: 1h 2m 5s)\n\
     Device: \x1b[1myip0\x1b[0m  Node: \x1b[36mfd00::1\x1b[0m  Peers: \x1b[1;32m3\x1b[0m  Total Healed: \x1b[1;32m6 pkts\x1b[0m\n\
@@ -2710,7 +2759,7 @@ const TOP_FRAMES: &str = "\x1b[?25l\x1b[2J\x1b[H\x1b[1;36myipctl top\x1b[0m — 
     ──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────\n\
     1/3 peers established  |  Reed-Solomon FEC: \x1b[1;32m6 packets repaired\x1b[0m\n";
 
-const TOP_NONE: &str = "\x1b[?25l\x1b[2J\x1b[H\x1b[1;31mError connecting to yipd control socket:\x1b[0m failed to connect to yipd control socket at /nonexistent/yipd-cli-q.sock: No such file or directory (os error 2)\n\
+const TOP_NONE: &str = "\x1b[?25l\x1b[2J\x1b[H\x1b[1;31mError connecting to yipd control socket:\x1b[0m failed to connect to yipd control socket at /nonexistent/yipd-cli-q.sock: No such file or directory (os error 2) (yipd opens a control socket only when its config sets control_socket=, or it runs as `yipd <conf> --control <path>` or with --control-default <path>, which the packaged systemd, OpenRC, runit and NixOS services pass; give yipctl that path with -c)\n\
     Retrying in 50ms... (press Ctrl+C to exit)\n";
 
 const TOP_ODD: &str = "\x1b[?25l\x1b[2J\x1b[HWaiting for daemon telemetry...\n";
@@ -2724,7 +2773,7 @@ const HELP: &[(&str, &str)] = &[
          \x20 peers     List connected peers and statistics\n\
          \x20 rename    Rename this node's local device DNS label\n\
          \x20 dns       Inspect DNS stub resolver status or query the NameTable\n\
-         \x20 mdns      Inspect mDNS / DNS-SD reflector status and reflected services\n\
+         \x20 mdns      Inspect the mDNS / DNS-SD reflector (not ready yet)\n\
          \x20 config    Inspect active running daemon configuration\n\
          \x20 reload    Reload daemon configuration dynamically from file\n\
          \x20 crypto    Inspect active crypto session states or trigger rekeying\n\
@@ -2735,7 +2784,7 @@ const HELP: &[(&str, &str)] = &[
          \x20 split     Inspect or configure split-tunnel rules\n\
          \x20 top       Real-time ANSI telemetry dashboard\n\
          \x20 ping      Probe round-trip latency to a peer\n\
-         \x20 trace     Trace multi-hop path and segment latencies across mesh\n\
+         \x20 trace     Show the hop to a peer and its measured round trip\n\
          \x20 peer      Dynamically add or remove peers\n\
          \x20 ticket    Generate or inspect network onboarding tickets and QR codes\n\
          \x20 fec       Query or configure dynamic Reed-Solomon FEC\n\
@@ -2743,8 +2792,10 @@ const HELP: &[(&str, &str)] = &[
          \x20 cert      Display certificate status or trigger manual renewal\n\
          \n\
          Options:\n\
-         \x20 -V, --version  Print version\n\
-         \x20 -h, --help     Print help\n"),
+         \x20 -c, --control <SOCKET>    yipd's control socket (default /run/yipd/yip.sock)\n\
+         \x20     --server-user <USER>  Also trust a socket this user serves (yipd's own user)\n\
+         \x20 -V, --version             Print version\n\
+         \x20 -h, --help                Print help\n"),
     ("config", "Usage: yipctl config [get] [OPTIONS]\n\
          \n\
          Inspect active running daemon configuration.\n\
@@ -2793,6 +2844,7 @@ const HELP: &[(&str, &str)] = &[
          Options:\n\
          \x20 -c, --control <SOCKET>    Path to yipd UNIX control socket\n\
          \x20 -p, --preset <PRESET>     Preset (off, low, adaptive, hostile, custom)\n\
+         \x20                           off: no parity or copies, at any loss\n\
          \x20 -r, --redundancy <PCT>    Redundancy percentage (0..100)\n\
          \x20     --json                Output raw JSON\n\
          \x20 -h, --help                Print help\n"),
@@ -2826,12 +2878,14 @@ const HELP: &[(&str, &str)] = &[
          \x20 -h, --help              Print help\n"),
     ("ping", "Usage: yipctl ping <PEER> [OPTIONS]\n\
          \n\
-         Send latency probes to a mesh peer through the active transport.\n\
+         Send echo probes to a mesh peer over its encrypted session and time the replies.\n\
+         Probes go one every 200 ms; a peer without a session is not probed.\n\
+         Exit status: 0 if at least one reply came back; 1 if none did, or on any error.\n\
          \n\
          Options:\n\
          \x20 -c, --control <SOCKET>  Path to yipd UNIX control socket\n\
-         \x20 -n, --count <COUNT>     Number of probes to transmit [default: 4]\n\
-         \x20 -W, --timeout <MILLIS>  Probe response timeout in milliseconds [default: 2000]\n\
+         \x20 -n, --count <COUNT>     Number of probes to transmit, 1 to 20 [default: 4]\n\
+         \x20 -W, --timeout <MILLIS>  Probe response timeout in milliseconds, up to 10000 [default: 2000]\n\
          \x20     --json              Output raw JSON\n\
          \x20 -h, --help              Print help\n"),
     ("reload", "Usage: yipctl reload [CONFIG_FILE] [OPTIONS]\n\
@@ -2912,7 +2966,9 @@ const HELP: &[(&str, &str)] = &[
          \x20 -h, --help              Print help\n"),
     ("trace", "Usage: yipctl trace <PEER> [OPTIONS]\n\
          \n\
-         Trace the multi-hop path and segment latencies across the mesh.\n\
+         Send one echo probe to a mesh peer and report the hop to it (direct or\n\
+         through its relay) with the measured round trip. No session: not probed.\n\
+         Exit status: 0 if the peer answered; 1 if it did not, or on any error.\n\
          \n\
          Options:\n\
          \x20 -c, --control <SOCKET>  Path to yipd UNIX control socket\n\
@@ -2920,7 +2976,9 @@ const HELP: &[(&str, &str)] = &[
          \x20 -h, --help              Print help\n"),
     ("traceroute", "Usage: yipctl trace <PEER> [OPTIONS]\n\
          \n\
-         Trace the multi-hop path and segment latencies across the mesh.\n\
+         Send one echo probe to a mesh peer and report the hop to it (direct or\n\
+         through its relay) with the measured round trip. No session: not probed.\n\
+         Exit status: 0 if the peer answered; 1 if it did not, or on any error.\n\
          \n\
          Options:\n\
          \x20 -c, --control <SOCKET>  Path to yipd UNIX control socket\n\

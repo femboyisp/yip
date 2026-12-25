@@ -10,7 +10,7 @@ pub mod os;
 pub mod server;
 
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{mpsc, Arc, Condvar, Mutex, RwLock};
 use std::thread::JoinHandle;
 use std::time::Duration;
@@ -134,9 +134,11 @@ pub fn is_source_allowed(
 pub fn warn_exit_node_without_os_dns(has_exit_route: bool, dns_mode: DnsMode) {
     if has_exit_route && dns_mode == DnsMode::None {
         eprintln!(
-            "yipd: warning: an exit-node default route (0.0.0.0/0 or ::/0) is active while \
-             dns_mode=none; host DNS queries may leak or fail to reach local resolvers. \
-             Pass --accept-dns or set dns_mode=auto to configure host OS DNS."
+            "yipd: warning: an exit-node default route (0.0.0.0/0 or ::/0) is active, and the \
+             host keeps its own nameservers: queries to one on the local network do not go \
+             through the exit node. dns_mode= does not change that (it adds the mesh names and \
+             split-DNS domains only); configure a nameserver that is reached through the exit \
+             node if the queries must not stay local."
         );
     }
 }
@@ -202,7 +204,7 @@ struct OsReconcileContext {
     loop_prevented: Arc<AtomicU64>,
     metrics: Option<Arc<MetricsRegistry>>,
     dev: String,
-    os_manager: Arc<Mutex<os::OsDnsManager>>,
+    os_manager: Mutex<os::OsDnsManager>,
     watcher_stop: Mutex<Option<mpsc::Sender<()>>>,
     watcher_thread: Mutex<Option<JoinHandle<()>>>,
 }
@@ -238,7 +240,28 @@ impl OsReconcileContext {
         }
     }
 
-    fn ensure_resolv_watcher_running(&self) {
+    fn lock_manager(&self) -> std::sync::MutexGuard<'_, os::OsDnsManager> {
+        // Also after a panic: the host's settings must still be restored.
+        self.os_manager.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    /// Watches for changes of the host's own DNS settings: an overwritten
+    /// `/etc/resolv.conf`, or other entries in `openresolv`. Also tries again
+    /// what failed.
+    fn ensure_watcher_running(self: &Arc<Self>) {
+        #[cfg(not(test))]
+        const POLL_INTERVAL: Duration = Duration::from_secs(1);
+        #[cfg(test)]
+        const POLL_INTERVAL: Duration = Duration::from_millis(20);
+        #[cfg(not(test))]
+        const DEBOUNCE_DELAY: Duration = Duration::from_millis(500);
+        #[cfg(test)]
+        const DEBOUNCE_DELAY: Duration = Duration::from_millis(10);
+        /// Asking openresolv runs a program, so not at every poll.
+        const RESOLVCONF_POLLS: u32 = 10;
+        /// Between two tries of something that failed.
+        const RETRY_POLLS: u32 = 30;
+
         let Ok(mut thread_guard) = self.watcher_thread.lock() else {
             return;
         };
@@ -250,65 +273,52 @@ impl OsReconcileContext {
             *stop_guard = Some(stop_tx);
         }
 
-        let os_manager = Arc::clone(&self.os_manager);
-        let snapshot = Arc::clone(&self.snapshot);
-        let loop_prevented = Arc::clone(&self.loop_prevented);
-        let metrics = self.metrics.clone();
-
-        let handle = std::thread::Builder::new()
+        let ctx = Arc::clone(self);
+        let stopped = move |wait| {
+            !matches!(
+                stop_rx.recv_timeout(wait),
+                Err(mpsc::RecvTimeoutError::Timeout)
+            )
+        };
+        *thread_guard = std::thread::Builder::new()
             .name("yipd-dns-watch".to_owned())
             .spawn(move || {
-                #[cfg(not(test))]
-                const POLL_INTERVAL: Duration = Duration::from_secs(1);
-                #[cfg(test)]
-                const POLL_INTERVAL: Duration = Duration::from_millis(20);
-                #[cfg(not(test))]
-                const DEBOUNCE_DELAY: Duration = Duration::from_millis(500);
-                #[cfg(test)]
-                const DEBOUNCE_DELAY: Duration = Duration::from_millis(10);
-
-                loop {
-                    match stop_rx.recv_timeout(POLL_INTERVAL) {
-                        Ok(()) | Err(mpsc::RecvTimeoutError::Disconnected) => break,
-                        Err(mpsc::RecvTimeoutError::Timeout) => {}
-                    }
-
-                    let needs_recovery = os_manager
-                        .lock()
-                        .map(|mgr| mgr.needs_external_overwrite_recovery())
-                        .unwrap_or(false);
-                    if !needs_recovery {
+                let mut polls = 0u32;
+                while !stopped(POLL_INTERVAL) {
+                    polls = polls.wrapping_add(1);
+                    let (overwritten, ask, retry) = {
+                        let mgr = ctx.lock_manager();
+                        (
+                            mgr.needs_external_overwrite_recovery(),
+                            mgr.active_backend() == os::OsDnsBackend::Resolvconf
+                                && polls.is_multiple_of(RESOLVCONF_POLLS),
+                            !mgr.settled() && polls.is_multiple_of(RETRY_POLLS),
+                        )
+                    };
+                    if !overwritten && !ask && !retry {
                         continue;
                     }
-
-                    // 500ms debounce so multi-step DHCP writes settle before re-applying.
-                    match stop_rx.recv_timeout(DEBOUNCE_DELAY) {
-                        Ok(()) | Err(mpsc::RecvTimeoutError::Disconnected) => break,
-                        Err(mpsc::RecvTimeoutError::Timeout) => {}
+                    // Let a DHCP client that writes in several steps finish.
+                    if overwritten && stopped(DEBOUNCE_DELAY) {
+                        break;
                     }
-
-                    let refreshed = os_manager
-                        .lock()
-                        .ok()
-                        .and_then(|mut mgr| mgr.check_and_handle_external_overwrite());
-
-                    if let Some(new_upstreams) = refreshed {
-                        if let Ok(mut guard) = snapshot.write() {
-                            let mut updated = (**guard).clone();
-                            updated.fallback_upstreams = new_upstreams;
-                            let sanitized =
-                                sanitize_snapshot(updated, &loop_prevented, metrics.as_deref());
-                            *guard = Arc::new(sanitized);
-                        }
+                    let mut mgr = ctx.lock_manager();
+                    let before = mgr.current();
+                    if retry {
+                        mgr.retry();
+                    } else {
+                        mgr.refresh();
+                    }
+                    let now = mgr.current();
+                    if now != before {
+                        ctx.publish(now);
                     }
                 }
             })
             .ok();
-
-        *thread_guard = handle;
     }
 
-    fn stop_resolv_watcher(&self) {
+    fn stop_watcher(&self) {
         if let Ok(mut stop_guard) = self.watcher_stop.lock() {
             if let Some(tx) = stop_guard.take() {
                 let _ = tx.send(());
@@ -321,48 +331,45 @@ impl OsReconcileContext {
         }
     }
 
-    fn reconcile_sync(&self, dns_mode: DnsMode) {
-        if dns_mode == DnsMode::None {
-            self.stop_resolv_watcher();
-            if let Ok(mut mgr) = self.os_manager.lock() {
-                mgr.restore();
-            }
-            self.set_os_backend(os::OsDnsBackend::None.as_str());
-            self.replace_fallback_upstreams(Vec::new());
-            return;
-        }
-
-        let Some(bound) = self.actual_listen_addr() else {
+    fn reconcile_sync(self: &Arc<Self>, dns_mode: DnsMode) {
+        let bound = self.actual_listen_addr();
+        let mode = if bound.is_none() && dns_mode != DnsMode::None {
             eprintln!(
-                "yipd: warning: DNS stub server did not bind; skipping host OS DNS configuration \
-                 (dns_mode={})",
+                "yipd: warning: the DNS stub is not listening over UDP; the host's DNS settings \
+                 are left alone (dns_mode={})",
                 dns_mode.as_str()
             );
-            self.set_os_backend(os::OsDnsBackend::None.as_str());
-            self.replace_fallback_upstreams(Vec::new());
-            return;
+            DnsMode::None
+        } else {
+            dns_mode
         };
-
         let snap = self.snapshot();
-        let os_cfg = build_os_dns_config(&self.dev, &snap, bound);
-
-        let result = match self.os_manager.lock() {
-            Ok(mut mgr) => mgr.reconcile(dns_mode, os_cfg),
-            Err(poisoned) => poisoned.into_inner().reconcile(dns_mode, os_cfg),
+        let os_cfg = build_os_dns_config(&self.dev, &snap, bound.unwrap_or(snap.listen_addr));
+        let watch = {
+            let mut mgr = self.lock_manager();
+            let result = mgr.reconcile(mode, os_cfg);
+            let backend = result.backend;
+            self.publish(result);
+            !mgr.settled()
+                || matches!(
+                    backend,
+                    os::OsDnsBackend::ResolvConf | os::OsDnsBackend::Resolvconf
+                )
         };
+        if watch {
+            self.ensure_watcher_running();
+        } else {
+            self.stop_watcher();
+        }
+    }
 
+    /// Tells the stub and `yipctl`. Called with the manager locked, so that
+    /// the last change is also the last one told.
+    fn publish(&self, result: os::OsDnsApplyResult) {
         self.set_os_backend(result.backend.as_str());
-        if result.active {
-            self.replace_fallback_upstreams(result.fallback_upstreams);
-        } else {
-            self.replace_fallback_upstreams(Vec::new());
-        }
-
-        if result.active && result.backend == os::OsDnsBackend::ResolvConf {
-            self.ensure_resolv_watcher_running();
-        } else {
-            self.stop_resolv_watcher();
-        }
+        // Still the upstreams in use if the host could not be put back: it
+        // depends on the stub then.
+        self.replace_fallback_upstreams(result.fallback_upstreams);
     }
 }
 
@@ -376,6 +383,8 @@ pub struct DnsHandle {
     reconcile_thread: Mutex<Option<JoinHandle<()>>>,
     shutdown_tx: Mutex<Option<oneshot::Sender<()>>>,
     thread: Mutex<Option<JoinHandle<()>>>,
+    /// Stops a running reconcile at its next command.
+    stop: Arc<AtomicBool>,
 }
 
 impl std::fmt::Debug for DnsHandle {
@@ -405,7 +414,7 @@ fn build_os_dns_config(dev: &str, snap: &DnsSnapshot, bound_addr: SocketAddr) ->
         .collect();
     os::OsDnsConfig {
         dev: dev.to_owned(),
-        listen_ip: effective_os_listen_ip(bound_addr.ip()),
+        listen: SocketAddr::new(effective_os_listen_ip(bound_addr.ip()), bound_addr.port()),
         mesh_domain: snap.mesh_domain.clone(),
         split_domains,
         own_overlay_ipv6: snap.own_overlay_ipv6,
@@ -539,6 +548,8 @@ impl DnsHandle {
             let _ = ready_rx.recv();
         }
 
+        let os_manager = os::OsDnsManager::with_ops(ops);
+        let stop = os_manager.stop_flag();
         let ctx = Arc::new(OsReconcileContext {
             snapshot,
             os_backend,
@@ -546,7 +557,7 @@ impl DnsHandle {
             loop_prevented,
             metrics,
             dev: dev.into(),
-            os_manager: Arc::new(Mutex::new(os::OsDnsManager::with_ops(ops))),
+            os_manager: Mutex::new(os_manager),
             watcher_stop: Mutex::new(None),
             watcher_thread: Mutex::new(None),
         });
@@ -607,6 +618,7 @@ impl DnsHandle {
             reconcile_thread: Mutex::new(reconcile_thread),
             shutdown_tx: Mutex::new(Some(shutdown_tx)),
             thread: Mutex::new(thread),
+            stop,
         };
 
         if dns_mode != DnsMode::None {
@@ -765,6 +777,11 @@ impl DnsHandle {
         }
     }
 
+    #[cfg(test)]
+    pub(crate) fn has_service_catalog(&self) -> bool {
+        self.service_catalog.read().unwrap().is_some()
+    }
+
     /// Clone the current immutable [`DnsSnapshot`].
     #[must_use]
     pub fn snapshot(&self) -> Arc<DnsSnapshot> {
@@ -830,7 +847,11 @@ impl DnsHandle {
     }
 
     /// Gracefully restore host OS DNS and stop the background DNS server thread.
+    ///
+    /// Must run while the TUN device still exists. Bounded: it waits for one
+    /// running resolver command and the ones that undo the changes.
     pub fn shutdown(&self) {
+        self.stop.store(true, Ordering::Relaxed);
         {
             let (lock, cv) = &*self.reconcile_state;
             let mut guard = match lock.lock() {
@@ -846,11 +867,13 @@ impl DnsHandle {
                 let _ = join.join();
             }
         }
-        self.ctx.stop_resolv_watcher();
-        if let Ok(mut mgr) = self.ctx.os_manager.lock() {
-            mgr.restore();
-        }
-        self.set_os_backend(os::OsDnsBackend::None.as_str());
+        self.ctx.stop_watcher();
+        let backend = {
+            let mut mgr = self.ctx.lock_manager();
+            mgr.shutdown();
+            mgr.active_backend()
+        };
+        self.set_os_backend(backend.as_str());
         if let Ok(mut tx) = self.shutdown_tx.lock() {
             if let Some(sender) = tx.take() {
                 let _ = sender.send(());
@@ -872,6 +895,7 @@ impl Drop for DnsHandle {
 
 #[cfg(test)]
 mod tests {
+    use super::os::fake::FakeHost;
     use super::*;
     use std::time::{Duration, Instant};
 
@@ -1376,84 +1400,8 @@ mod tests {
         handle.shutdown();
     }
 
-    #[test]
-    fn dns_handle_os_dns_apply_reconcile_and_restore_lifecycle() {
-        use std::collections::HashMap;
-        use std::io;
-        use std::path::{Path, PathBuf};
-        use std::time::SystemTime;
-
-        struct FakeOps {
-            cmds: Mutex<Vec<(String, Vec<String>)>>,
-            files: Mutex<HashMap<PathBuf, String>>,
-        }
-
-        impl os::OsDnsOps for FakeOps {
-            fn command_exists(&self, program: &str) -> bool {
-                program == "resolvectl"
-            }
-            fn run_command(
-                &self,
-                program: &str,
-                args: &[&str],
-                _stdin: Option<&str>,
-            ) -> io::Result<os::CmdOutput> {
-                self.cmds.lock().unwrap().push((
-                    program.to_owned(),
-                    args.iter().map(|s| (*s).to_owned()).collect(),
-                ));
-                Ok(os::CmdOutput {
-                    success: true,
-                    status_code: Some(0),
-                    stdout: String::new(),
-                    stderr: String::new(),
-                })
-            }
-            fn read_link(&self, _path: &Path) -> io::Result<PathBuf> {
-                Ok(PathBuf::from("/run/systemd/resolve/stub-resolv.conf"))
-            }
-            fn read_to_string(&self, path: &Path) -> io::Result<String> {
-                self.files
-                    .lock()
-                    .unwrap()
-                    .get(path)
-                    .cloned()
-                    .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "not found"))
-            }
-            fn file_mtime(&self, _path: &Path) -> io::Result<SystemTime> {
-                Ok(SystemTime::UNIX_EPOCH)
-            }
-            fn create_dir_0700(&self, _path: &Path) -> io::Result<()> {
-                Ok(())
-            }
-            fn write_file_0600(&self, path: &Path, content: &str) -> io::Result<()> {
-                self.files
-                    .lock()
-                    .unwrap()
-                    .insert(path.to_path_buf(), content.to_owned());
-                Ok(())
-            }
-            fn write_atomic_with_fsync(&self, path: &Path, content: &str) -> io::Result<()> {
-                self.write_file_0600(path, content)
-            }
-            fn write_in_place_truncate(&self, path: &Path, content: &str) -> io::Result<()> {
-                self.write_file_0600(path, content)
-            }
-            fn remove_file(&self, path: &Path) -> io::Result<()> {
-                self.files.lock().unwrap().remove(path);
-                Ok(())
-            }
-            fn path_exists(&self, path: &Path) -> bool {
-                self.files.lock().unwrap().contains_key(path)
-            }
-        }
-
-        let ops = Arc::new(FakeOps {
-            cmds: Mutex::new(Vec::new()),
-            files: Mutex::new(HashMap::new()),
-        });
-
-        let snap = DnsSnapshot {
+    fn os_snapshot() -> DnsSnapshot {
+        DnsSnapshot {
             names: test_name_table(),
             mesh_domain: "yip.internal".to_owned(),
             mesh_ipv4_cidr: None,
@@ -1462,48 +1410,319 @@ mod tests {
             own_overlay_ipv6: sample_overlay_v6(),
             allow_cidrs: Vec::new(),
             listen_addr: "127.0.0.1:0".parse().unwrap(),
-        };
+        }
+    }
 
-        let handle = DnsHandle::start_with_ops(
-            snap.clone(),
-            DnsMode::Auto,
+    fn start_on(host: &Arc<FakeHost>, mode: DnsMode) -> DnsHandle {
+        DnsHandle::start_with_ops(
+            os_snapshot(),
+            mode,
             "yip0",
             forward::DnsForwarder::new(),
-            Arc::clone(&ops) as Arc<dyn os::OsDnsOps>,
-        );
-        assert_eq!(handle.os_backend(), "systemd-resolved");
+            Arc::clone(host) as Arc<dyn os::OsDnsOps>,
+        )
+    }
 
-        // Updating split-DNS domains triggers reconcile.
-        let mut updated = snap;
-        updated.split = SplitDnsTable::build(
+    /// As if the stub had port 53, which a test can't bind.
+    fn on_port_53(handle: &DnsHandle, mode: DnsMode) {
+        *handle.ctx.actual_listen_addr.write().unwrap() = Some("127.0.0.1:53".parse().unwrap());
+        handle.reconcile_os_dns(mode);
+        handle.flush_os_reconcile();
+    }
+
+    fn wait_for(what: &str, mut done: impl FnMut() -> bool) {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !done() {
+            assert!(Instant::now() < deadline, "timed out: {what}");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    /// Runs the test `f` and fails it if it has not finished within 30 s: a
+    /// watcher that never stops hangs a reload or yipd's exit, and would
+    /// hang the test too.
+    fn within(test: &str, f: impl FnOnce() + Send + 'static) {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let run = std::thread::spawn(move || {
+            f();
+            let _ = tx.send(());
+        });
+        match rx.recv_timeout(Duration::from_secs(30)) {
+            Ok(()) => {}
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => panic!("{test}: timed out"),
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                std::panic::resume_unwind(run.join().expect_err("it panicked"))
+            }
+        }
+    }
+
+    /// How often the host was asked `command` while `window` passed, and
+    /// the most watcher polls (one per 20 ms at best) that fit in it.
+    fn asked_while(host: &Arc<FakeHost>, command: &str, window: Duration) -> (usize, u128) {
+        host.with(|h| h.commands.clear());
+        let start = Instant::now();
+        std::thread::sleep(window);
+        let asked = host.with(|h| h.commands.iter().filter(|c| *c == command).count());
+        (asked, start.elapsed().as_millis() / 20 + 1)
+    }
+
+    fn corp_rule() -> SplitDnsTable {
+        SplitDnsTable::build(
             &[SplitDnsRule {
                 domain: "corp.example".to_owned(),
                 upstreams: vec!["1.1.1.1:53".parse().unwrap()],
                 origin: RuleOrigin::Local,
             }],
             &[],
-        );
-        handle.update_snapshot(updated);
-        handle.flush_os_reconcile();
+        )
+    }
 
-        let cmds = ops.cmds.lock().unwrap().clone();
-        assert!(
-            cmds.iter().any(|(prog, args)| {
-                prog == "resolvectl" && args.iter().any(|a| a == "~corp.example")
-            }),
-            "expected reconciled resolvectl domain with ~corp.example, got {cmds:?}"
-        );
+    #[test]
+    fn resolved_is_told_the_port_follows_changes_and_is_reverted() {
+        within(
+            "resolved_is_told_the_port_follows_changes_and_is_reverted",
+            || {
+                let host = FakeHost::new(|h| {
+                    h.programs.insert("resolvectl");
+                });
+                let handle = start_on(&host, DnsMode::Auto);
+                assert_eq!(handle.os_backend(), "systemd-resolved");
+                let bound = handle.actual_listen_addr().unwrap().to_string();
+                assert_eq!(host.with(|h| h.resolved["yip0"][0][1].clone()), bound);
 
-        // Shutdown reverts systemd-resolved link and resets backend to "none".
-        handle.shutdown();
-        assert_eq!(handle.os_backend(), "none");
-        let last = ops.cmds.lock().unwrap().last().cloned().unwrap();
-        assert_eq!(
-            last,
-            (
-                "resolvectl".to_owned(),
-                vec!["revert".to_owned(), "yip0".to_owned()]
-            )
+                // Only a change of the domains reaches the host.
+                let update = |domain: &str, split: SplitDnsTable| {
+                    host.with(|h| h.commands.clear());
+                    handle.update_peer_state(
+                        test_name_table(),
+                        domain.into(),
+                        None,
+                        split,
+                        Vec::new(),
+                    );
+                    handle.flush_os_reconcile();
+                    host.with(|h| h.commands.join("\n"))
+                };
+                assert!(update("yip.internal", corp_rule()).contains(" yip.internal ~corp.example"));
+                assert!(update("b.internal", corp_rule()).contains(" b.internal ~corp.example"));
+                assert_eq!(update("b.internal", corp_rule()), "");
+                host.with(|h| h.commands.clear());
+                let mut snap = (*handle.snapshot()).clone();
+                snap.mesh_domain = "c.internal".to_owned();
+                handle.update_snapshot(snap);
+                handle.flush_os_reconcile();
+                assert!(host.with(|h| h.commands.join("\n").contains(" c.internal ")));
+
+                handle.shutdown();
+                assert_eq!(handle.os_backend(), "none");
+                assert!(host.with(|h| h.resolved.is_empty()));
+                // A request that comes late changes nothing any more.
+                handle.reconcile_os_dns(DnsMode::Auto);
+                assert!(host.with(|h| h.resolved.is_empty()));
+            },
+        );
+    }
+
+    #[test]
+    fn a_stub_that_is_not_bound_or_not_on_port_53_gets_no_resolv_conf() {
+        within(
+            "a_stub_that_is_not_bound_or_not_on_port_53_gets_no_resolv_conf",
+            || {
+                let host = FakeHost::new(|h| h.set_resolv_conf("nameserver 9.9.9.9\n"));
+                let handle = start_on(&host, DnsMode::ResolvConf);
+                assert_eq!(handle.os_backend(), "none");
+                *handle.ctx.actual_listen_addr.write().unwrap() = None;
+                handle.reconcile_os_dns(DnsMode::ResolvConf);
+                handle.flush_os_reconcile();
+                assert_eq!(handle.os_backend(), "none");
+                assert_eq!(
+                    host.with(|h| h.resolv_conf().to_owned()),
+                    "nameserver 9.9.9.9\n"
+                );
+            },
+        );
+    }
+
+    /// A PeerManager that goes away puts the host's DNS back, even while
+    /// another part of yipd still holds the stub's handle.
+    #[test]
+    fn a_dropped_peer_manager_puts_the_hosts_dns_back() {
+        within("a_dropped_peer_manager_puts_the_hosts_dns_back", || {
+            let host = FakeHost::new(|h| {
+                h.programs.insert("resolvectl");
+            });
+            let handle = Arc::new(start_on(&host, DnsMode::Auto));
+            assert_eq!(handle.os_backend(), "systemd-resolved");
+            let mut pm = crate::peer_manager::testutil::test_peer_manager();
+            pm.set_dns(
+                Arc::clone(&handle),
+                Vec::new(),
+                DnsMode::Auto,
+                Vec::new(),
+                None,
+            );
+            drop(pm);
+            assert_eq!(handle.os_backend(), "none");
+            assert!(host.with(|h| h.resolved.is_empty()));
+        });
+    }
+
+    #[test]
+    fn a_stub_not_listening_over_udp_leaves_systemd_resolved_alone() {
+        within(
+            "a_stub_not_listening_over_udp_leaves_systemd_resolved_alone",
+            || {
+                let host = FakeHost::new(|h| {
+                    h.programs.insert("resolvectl");
+                });
+                let handle = start_on(&host, DnsMode::None);
+                *handle.ctx.actual_listen_addr.write().unwrap() = None;
+                handle.reconcile_os_dns(DnsMode::Auto);
+                handle.flush_os_reconcile();
+                assert_eq!(handle.os_backend(), "none");
+                assert!(host.with(|h| h.resolved.is_empty()));
+                handle.shutdown();
+            },
+        );
+    }
+
+    /// openresolv is asked for the other interfaces' servers every tenth
+    /// poll, not at every one: each ask runs a program.
+    #[test]
+    fn the_watcher_asks_openresolv_every_tenth_poll() {
+        within("the_watcher_asks_openresolv_every_tenth_poll", || {
+            let host = FakeHost::new(|h| {
+                h.programs.insert("resolvconf");
+                h.entries
+                    .push(("eth0".into(), "nameserver 192.0.2.8\n".into(), false));
+            });
+            let handle = start_on(&host, DnsMode::None);
+            on_port_53(&handle, DnsMode::Resolvconf);
+            assert_eq!(handle.os_backend(), "resolvconf");
+            let (asked, polls) = asked_while(&host, "resolvconf -l", Duration::from_secs(1));
+            assert!(
+                asked >= 1 && asked as u128 <= polls / 10 + 1,
+                "asked {asked} times in at most {polls} polls"
+            );
+            drop(handle);
+        });
+    }
+
+    /// A host DNS that could not be set up is tried again every thirtieth
+    /// poll, not at every one.
+    #[test]
+    fn an_unsettled_host_is_retried_every_thirtieth_poll() {
+        within("an_unsettled_host_is_retried_every_thirtieth_poll", || {
+            let host = FakeHost::new(|h| {
+                h.programs.insert("resolvectl");
+                h.failing.insert("resolvectl status");
+            });
+            let handle = start_on(&host, DnsMode::Auto);
+            assert_eq!(handle.os_backend(), "none");
+            wait_for("a retry", || {
+                host.with(|h| {
+                    h.commands
+                        .iter()
+                        .filter(|c| *c == "resolvectl status")
+                        .count()
+                        > 1
+                })
+            });
+            let (tried, polls) =
+                asked_while(&host, "resolvectl status", Duration::from_millis(1500));
+            assert!(
+                tried as u128 <= polls / 30 + 1,
+                "tried {tried} times in at most {polls} polls"
+            );
+            handle.shutdown();
+        });
+    }
+
+    #[test]
+    fn upstreams_follow_the_host_and_none_puts_it_back() {
+        within("upstreams_follow_the_host_and_none_puts_it_back", || {
+            let lease = "nameserver 9.9.9.9\n";
+            let host = FakeHost::new(|h| h.set_resolv_conf(lease));
+            let handle = start_on(&host, DnsMode::None);
+            assert!(host.with(|h| h.commands.is_empty() && h.dirs.is_empty()));
+            let upstream = || handle.snapshot().fallback_upstreams.first().copied();
+            let addr = |s: &str| s.parse::<SocketAddr>().ok();
+
+            // resolv.conf: overwritten by a DHCP client.
+            on_port_53(&handle, DnsMode::ResolvConf);
+            assert_eq!(handle.os_backend(), "resolv-conf");
+            assert_eq!(upstream(), addr("9.9.9.9:53"));
+            let lease = "nameserver 8.8.4.4\n";
+            host.with(|h| h.set_resolv_conf(lease));
+            wait_for("the new lease", || upstream() == addr("8.8.4.4:53"));
+            assert!(host.with(|h| h.resolv_conf().starts_with(os::MANAGED_HEADER)));
+
+            // A reload to dns_mode=none, with the stub still running.
+            handle.reconcile_os_dns(DnsMode::None);
+            handle.flush_os_reconcile();
+            assert_eq!(host.with(|h| h.resolv_conf().to_owned()), lease);
+            assert_eq!(upstream(), None);
+            assert!(handle.ctx.watcher_thread.lock().unwrap().is_none());
+            handle.update_peer_state(
+                test_name_table(),
+                "b.internal".to_owned(),
+                None,
+                corp_rule(),
+                Vec::new(),
+            );
+            handle.flush_os_reconcile();
+            assert_eq!(host.with(|h| h.resolv_conf().to_owned()), lease);
+
+            // openresolv: another interface.
+            host.with(|h| {
+                h.programs.insert("resolvconf");
+                h.entries.push(("eth0".into(), lease.into(), false));
+            });
+            on_port_53(&handle, DnsMode::Resolvconf);
+            assert_eq!(handle.os_backend(), "resolvconf");
+            host.with(|h| h.entries[0].1 = "nameserver 192.0.2.8\n".into());
+            wait_for("openresolv", || upstream() == addr("192.0.2.8:53"));
+
+            // A VPN takes the host's DNS over, and gives it back.
+            host.with(|h| {
+                h.entries
+                    .push(("wg0".into(), "nameserver 10.0.0.1\n".into(), true));
+            });
+            wait_for("the withdrawal", || handle.os_backend() == "none");
+            assert_eq!(upstream(), None);
+            host.with(|h| h.entries.retain(|e| e.0 != "wg0"));
+            wait_for("the return", || handle.os_backend() == "resolvconf");
+            assert_eq!(upstream(), addr("192.0.2.8:53"));
+
+            // Dropped without a shutdown().
+            drop(handle);
+            host.with(|h| {
+                assert_eq!(h.entries.len(), 1);
+                assert!(h.state_files().is_empty());
+            });
+        });
+    }
+
+    #[test]
+    fn a_host_that_can_not_be_put_back_keeps_a_working_stub() {
+        within(
+            "a_host_that_can_not_be_put_back_keeps_a_working_stub",
+            || {
+                let host = FakeHost::new(|h| h.set_resolv_conf("nameserver 9.9.9.9\n"));
+                let handle = start_on(&host, DnsMode::None);
+                on_port_53(&handle, DnsMode::ResolvConf);
+                host.with(|h| h.read_only = [std::path::PathBuf::from("/etc")].into());
+                handle.reconcile_os_dns(DnsMode::None);
+                handle.flush_os_reconcile();
+                assert_eq!(handle.os_backend(), "resolv-conf");
+                assert_eq!(handle.snapshot().fallback_upstreams.len(), 1);
+                host.with(|h| h.read_only.clear());
+                handle.shutdown();
+                assert_eq!(
+                    host.with(|h| h.resolv_conf().to_owned()),
+                    "nameserver 9.9.9.9\n"
+                );
+            },
         );
     }
 
@@ -1667,244 +1886,5 @@ mod tests {
         let clean_handle = DnsHandle::start(clean_snap, DnsMode::None, "yip0");
         assert_eq!(clean_handle.loop_prevented_count(), 0);
         clean_handle.shutdown();
-    }
-
-    #[test]
-    fn os_reconcile_update_peer_state_watcher_and_drop_restore() {
-        use std::collections::HashMap;
-        use std::io;
-        use std::path::{Path, PathBuf};
-        use std::time::SystemTime;
-
-        struct WatcherOps {
-            cmds: Mutex<Vec<(String, Vec<String>)>>,
-            files: Mutex<HashMap<PathBuf, String>>,
-            allow_resolved: Mutex<bool>,
-        }
-
-        impl os::OsDnsOps for WatcherOps {
-            fn command_exists(&self, program: &str) -> bool {
-                program == "resolvectl" && *self.allow_resolved.lock().unwrap()
-            }
-            fn run_command(
-                &self,
-                program: &str,
-                args: &[&str],
-                _stdin: Option<&str>,
-            ) -> io::Result<os::CmdOutput> {
-                self.cmds.lock().unwrap().push((
-                    program.to_owned(),
-                    args.iter().map(|s| (*s).to_owned()).collect(),
-                ));
-                Ok(os::CmdOutput {
-                    success: true,
-                    status_code: Some(0),
-                    stdout: String::new(),
-                    stderr: String::new(),
-                })
-            }
-            fn read_link(&self, path: &Path) -> io::Result<PathBuf> {
-                if *self.allow_resolved.lock().unwrap() && path == Path::new("/etc/resolv.conf") {
-                    Ok(PathBuf::from("/run/systemd/resolve/stub-resolv.conf"))
-                } else {
-                    Err(io::Error::new(io::ErrorKind::NotFound, "not a link"))
-                }
-            }
-            fn read_to_string(&self, path: &Path) -> io::Result<String> {
-                self.files
-                    .lock()
-                    .unwrap()
-                    .get(path)
-                    .cloned()
-                    .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "not found"))
-            }
-            fn file_mtime(&self, path: &Path) -> io::Result<SystemTime> {
-                if self.files.lock().unwrap().contains_key(path) {
-                    Ok(SystemTime::UNIX_EPOCH)
-                } else {
-                    Err(io::Error::new(io::ErrorKind::NotFound, "not found"))
-                }
-            }
-            fn create_dir_0700(&self, _path: &Path) -> io::Result<()> {
-                Ok(())
-            }
-            fn write_file_0600(&self, path: &Path, content: &str) -> io::Result<()> {
-                self.files
-                    .lock()
-                    .unwrap()
-                    .insert(path.to_path_buf(), content.to_owned());
-                Ok(())
-            }
-            fn write_atomic_with_fsync(&self, path: &Path, content: &str) -> io::Result<()> {
-                self.write_file_0600(path, content)
-            }
-            fn write_in_place_truncate(&self, path: &Path, content: &str) -> io::Result<()> {
-                self.write_file_0600(path, content)
-            }
-            fn remove_file(&self, path: &Path) -> io::Result<()> {
-                self.files.lock().unwrap().remove(path);
-                Ok(())
-            }
-            fn path_exists(&self, path: &Path) -> bool {
-                self.files.lock().unwrap().contains_key(path)
-            }
-        }
-
-        // 1. ResolvConf mode populates fallback_upstreams, starts watcher, recovers external overwrite,
-        //    and stops watcher when switched to SystemdResolved or None.
-        let ops = Arc::new(WatcherOps {
-            cmds: Mutex::new(Vec::new()),
-            files: Mutex::new(HashMap::from([(
-                PathBuf::from("/etc/resolv.conf"),
-                "nameserver 9.9.9.9\n".to_owned(),
-            )])),
-            allow_resolved: Mutex::new(false),
-        });
-        let snap = DnsSnapshot {
-            names: test_name_table(),
-            mesh_domain: "yip.internal".to_owned(),
-            mesh_ipv4_cidr: None,
-            split: SplitDnsTable::default(),
-            fallback_upstreams: Vec::new(),
-            own_overlay_ipv6: sample_overlay_v6(),
-            allow_cidrs: Vec::new(),
-            listen_addr: "127.0.0.1:0".parse().unwrap(),
-        };
-        let handle = DnsHandle::start_with_ops(
-            snap.clone(),
-            DnsMode::ResolvConf,
-            "yip0",
-            forward::DnsForwarder::new(),
-            Arc::clone(&ops) as Arc<dyn os::OsDnsOps>,
-        );
-        assert_eq!(handle.os_backend(), "resolv-conf");
-        assert_eq!(
-            handle.snapshot().fallback_upstreams,
-            vec!["9.9.9.9:53".parse::<SocketAddr>().unwrap()]
-        );
-        assert!(handle.ctx.watcher_thread.lock().unwrap().is_some());
-
-        // Simulate external overwrite of /etc/resolv.conf; watcher must recover and refresh upstreams.
-        ops.files.lock().unwrap().insert(
-            PathBuf::from("/etc/resolv.conf"),
-            "nameserver 8.8.4.4\n".to_owned(),
-        );
-        let deadline = Instant::now() + Duration::from_secs(2);
-        while Instant::now() < deadline {
-            if handle.snapshot().fallback_upstreams
-                == vec!["8.8.4.4:53".parse::<SocketAddr>().unwrap()]
-            {
-                break;
-            }
-            std::thread::sleep(Duration::from_millis(10));
-        }
-        assert_eq!(
-            handle.snapshot().fallback_upstreams,
-            vec!["8.8.4.4:53".parse::<SocketAddr>().unwrap()]
-        );
-
-        // Switching to SystemdResolved stops the resolv.conf watcher.
-        *ops.allow_resolved.lock().unwrap() = true;
-        handle.reconcile_os_dns(DnsMode::SystemdResolved);
-        handle.flush_os_reconcile();
-        assert_eq!(handle.os_backend(), "systemd-resolved");
-        assert!(handle.ctx.watcher_thread.lock().unwrap().is_none());
-
-        // `update_peer_state` with ONLY mesh_domain changed triggers reconcile.
-        ops.cmds.lock().unwrap().clear();
-        handle.update_peer_state(
-            test_name_table(),
-            "mesh2.internal".to_owned(),
-            None,
-            SplitDnsTable::default(),
-            Vec::new(),
-        );
-        handle.flush_os_reconcile();
-        assert!(ops
-            .cmds
-            .lock()
-            .unwrap()
-            .iter()
-            .any(|(p, a)| p == "resolvectl" && a.iter().any(|x| x == "mesh2.internal")));
-
-        // `update_peer_state` with ONLY split domains changed triggers reconcile.
-        ops.cmds.lock().unwrap().clear();
-        let split_only = SplitDnsTable::build(
-            &[SplitDnsRule {
-                domain: "onlysplit.example".to_owned(),
-                upstreams: vec!["1.1.1.1:53".parse().unwrap()],
-                origin: RuleOrigin::Local,
-            }],
-            &[],
-        );
-        handle.update_peer_state(
-            test_name_table(),
-            "mesh2.internal".to_owned(),
-            None,
-            split_only.clone(),
-            Vec::new(),
-        );
-        handle.flush_os_reconcile();
-        assert!(ops
-            .cmds
-            .lock()
-            .unwrap()
-            .iter()
-            .any(|(p, a)| p == "resolvectl" && a.iter().any(|x| x == "~onlysplit.example")));
-
-        // `update_peer_state` with NEITHER mesh_domain nor split changed does NOT reconcile.
-        ops.cmds.lock().unwrap().clear();
-        handle.update_peer_state(
-            Arc::new(NameTable::default()),
-            "mesh2.internal".to_owned(),
-            None,
-            split_only,
-            Vec::new(),
-        );
-        handle.flush_os_reconcile();
-        assert!(ops.cmds.lock().unwrap().is_empty());
-
-        // `update_snapshot` with ONLY mesh_domain changed triggers reconcile.
-        ops.cmds.lock().unwrap().clear();
-        let mut snap2 = (*handle.snapshot()).clone();
-        snap2.mesh_domain = "mesh3.internal".to_owned();
-        handle.update_snapshot(snap2);
-        handle.flush_os_reconcile();
-        assert!(ops
-            .cmds
-            .lock()
-            .unwrap()
-            .iter()
-            .any(|(p, a)| p == "resolvectl" && a.iter().any(|x| x == "mesh3.internal")));
-
-        // Dropping `DnsHandle` without explicit `shutdown()` still restores OS DNS.
-        ops.cmds.lock().unwrap().clear();
-        drop(handle);
-        assert!(ops
-            .cmds
-            .lock()
-            .unwrap()
-            .iter()
-            .any(|(p, a)| p == "resolvectl" && a == &["revert", "yip0"]));
-
-        // `update_peer_state` while `dns_mode == DnsMode::None` must NOT invoke OS reconcile.
-        ops.cmds.lock().unwrap().clear();
-        let none_handle = DnsHandle::start_with_ops(
-            snap,
-            DnsMode::None,
-            "yip0",
-            forward::DnsForwarder::new(),
-            Arc::clone(&ops) as Arc<dyn os::OsDnsOps>,
-        );
-        none_handle.update_peer_state(
-            test_name_table(),
-            "changed.internal".to_owned(),
-            None,
-            SplitDnsTable::default(),
-            Vec::new(),
-        );
-        none_handle.flush_os_reconcile();
-        assert!(ops.cmds.lock().unwrap().is_empty());
-        none_handle.shutdown();
     }
 }

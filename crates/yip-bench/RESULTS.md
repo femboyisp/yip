@@ -816,7 +816,7 @@ cp wan.env.example wan.env   # edit HOST_A/HOST_B/SSH_KEY
 | :--- | :--- | :--- | :---: | :--- |
 | **Tier 1 (Default)** | **Vectorized `epoll` + GSO/GRO** | Any Linux kernel 5.x+, commodity VPS | See the netns parity and WAN tables | `CAP_NET_ADMIN` (TUN) |
 | **Tier 2** | **`io_uring` Rings** (single-shot `recvmsg`, single-shard) | Linux kernel 6.x+, standard systems | Not measured | `CAP_NET_ADMIN` (TUN) |
-| **Tier 3 (Opt-in, #537)** | **`AF_XDP`** | `driver=xdp`; copy mode slower than the kernel socket | Pending re-measurement (0.3.0 EC2 run) | Requires root / CAP_NET_ADMIN & eBPF |
+| **Tier 3 (Opt-in, #537)** | **`AF_XDP`** | `driver=xdp`, Linux 5.4+; copy mode slower than the kernel socket; zero-copy needs a driver with it (on EC2, Amazon's out-of-tree ENA driver) | Pending re-measurement (0.3.0 EC2 run) | Requires root / CAP_NET_ADMIN & eBPF |
 
 ---
 

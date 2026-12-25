@@ -104,16 +104,17 @@ const ERRNO_SLOTS: usize = 136;
 static DROPPED: AtomicU64 = AtomicU64::new(0);
 static LOG: LogLimiter = LogLimiter::new();
 
-/// One log line per errno per [`LOG_INTERVAL_MS`], carrying the count since
-/// the last line.
-struct LogLimiter {
+/// One log line per errno per ten seconds, carrying the count since the last
+/// line.
+pub struct LogLimiter {
     /// When each errno may be logged again, in ms.
     next_ms: [AtomicU64; ERRNO_SLOTS],
     unlogged: [AtomicU64; ERRNO_SLOTS],
 }
 
 impl LogLimiter {
-    const fn new() -> Self {
+    #[expect(clippy::new_without_default, reason = "made for statics")]
+    pub const fn new() -> Self {
         Self {
             next_ms: [const { AtomicU64::new(0) }; ERRNO_SLOTS],
             unlogged: [const { AtomicU64::new(0) }; ERRNO_SLOTS],
@@ -143,15 +144,31 @@ impl LogLimiter {
             .ok()?;
         Some(self.unlogged[slot].swap(0, Ordering::Relaxed))
     }
+
+    /// Log that `what` failed with `e`, if a line is due; whether it was.
+    #[cold]
+    pub fn log(&self, what: &str, e: &io::Error) -> bool {
+        let count = self.note(e.raw_os_error().unwrap_or(0), 1, log_clock_ms());
+        if let Some(count) = count {
+            eprintln!(
+                "yipd: warning: {what} failed {count} time(s): {e} (logged at most every 10 s)"
+            );
+        }
+        count.is_some()
+    }
+}
+
+/// Milliseconds since the first failure that was logged.
+fn log_clock_ms() -> u64 {
+    static START: OnceLock<Instant> = OnceLock::new();
+    u64::try_from(START.get_or_init(Instant::now).elapsed().as_millis()).unwrap_or(u64::MAX)
 }
 
 /// Count `n` datagrams dropped because sending failed with `e`, and log them:
 /// at most one line per errno every ten seconds, without addresses.
 #[cold]
 pub fn note_dropped(e: &io::Error, n: usize) {
-    static START: OnceLock<Instant> = OnceLock::new();
-    let now_ms =
-        u64::try_from(START.get_or_init(Instant::now).elapsed().as_millis()).unwrap_or(u64::MAX);
+    let now_ms = log_clock_ms();
     let n = u64::try_from(n).unwrap_or(u64::MAX);
     DROPPED.fetch_add(n, Ordering::Relaxed);
     if let Some(count) = LOG.note(e.raw_os_error().unwrap_or(0), n, now_ms) {
@@ -405,6 +422,22 @@ mod tests {
             Some(994 * 2 + 1)
         );
         assert_eq!(l.note(libc::ENETUNREACH, 1, 6 + LOG_INTERVAL_MS), None);
+    }
+
+    #[test]
+    fn a_failure_is_logged_once_per_interval() {
+        let l = LogLimiter::new();
+        let e = io::Error::from_raw_os_error(libc::EMFILE);
+        assert!(l.log("test", &e));
+        assert!(!l.log("test", &e));
+    }
+
+    #[test]
+    fn the_log_clock_counts_milliseconds() {
+        let before = log_clock_ms();
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        let after = log_clock_ms();
+        assert!(after >= before + 20, "{before} then {after}");
     }
 
     #[test]

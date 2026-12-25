@@ -406,12 +406,12 @@ exclude_re = [
     "crates/yip-dns/src/wire\\.rs:.*replace \\| with \\^ in parse_name",
     "crates/yip-dns/src/split\\.rs:.*replace > with >= in is_subdomain_or_equal",
     # 56. Unified DNS OS/syscall adapters and diagnostic-only warnings (#383, #375):
-    #     - `RealOsDnsOps` methods are thin OS filesystem/subprocess wrappers covered by
-    #       privileged Linux netns tests (`run-netns-dns-os-adapters.sh`).
-    #     - `warn_exit_node_without_os_dns` and `OsDnsManager::warn_permission_once` are
-    #       diagnostic-only `eprintln!` helpers (same as #46).
+    #     - `recover_at_start` works on the host's own /etc and /var/lib, which unit tests
+    #       must not touch. `run-netns-dns-os-adapters.sh`, which CI runs, fails without it.
+    #     - `warn_exit_node_without_os_dns` is a diagnostic-only `eprintln!` helper (same
+    #       as #46).
     #     - `random_txid` OS-RNG fallback path (same as #52 `os_rng`).
-    "bin/yipd/src/dns/os\\.rs:.*(in |replace )(<impl OsDnsOps for RealOsDnsOps>::|RealOsDnsOps::|OsDnsManager::warn_permission_once)",
+    "bin/yipd/src/dns/os\\.rs:.*replace recover_at_start with \\(\\)",
     "bin/yipd/src/dns/mod\\.rs:.*(in |replace )warn_exit_node_without_os_dns",
     "bin/yipd/src/dns/forward\\.rs:.*replace (\\^|>>) with .* in random_txid",
     # 57. `sanitize_snapshot` fast-path guards (`stripped_fb > 0`, `stripped_split > 0`):
@@ -448,7 +448,7 @@ exclude_re = [
     #       (0 ms elapsed adds 0 millitokens and leaves last_ms unchanged).
     #     - mdns/socket.rs: OS UDP multicast port-5353 bind/join/send wrappers and diagnostic
     #       eprintln! helper (`log_bind_error`), verified by privileged Linux netns tests
-    #       (`run-netns-mdns-reflector.sh`).
+    #       (`run-netns-mdns-reflector.sh`, which CI runs).
     #     - mdns/mod.rs:
     #       - `oversized > 0` in handle_mesh_message/handle_peer_evicted/shutdown_goodbyes:
     #         catalog records are already bounded <= 1232 B so oversized == 0, and
@@ -469,10 +469,51 @@ exclude_re = [
     "bin/yipd/src/mdns/mod\\.rs:.*replace handle_worker_msg -> bool with false",
     "bin/yipd/src/mdns/mod\\.rs:.*(in |replace )(<impl Drop for MdnsHandle>::drop|run_worker_loop|drain_lan_socket|emit_lan_outbound|MdnsHandle::try_recv_mesh_outbound)",
     "bin/yipd/src/peer_manager/mod\\.rs:.*replace PeerManager::sync_mdns_identity with \\(\\)",
-    # 60. Top-level daemon TUN event loop (`tunnel::run`) and CLI binary entrypoint (`main::run`):
-    #     require a live TUN device / OS process lifecycle (covered by netns & integration tests).
-    "bin/yipd/src/tunnel\\.rs:.*replace run -> io::Result<\\(\\)> with Ok\\(\\(\\)\\)",
-    "bin/yipd/src/main\\.rs:.*replace run -> std::io::Result<\\(\\)> with Ok\\(\\(\\)\\)",
+    # 60. yip-io epoll helpers (#558), equivalent:
+    #     - `EFD_NONBLOCK | EFD_CLOEXEC` and `POLLHUP | POLLERR` to `^`: each
+    #       pair is two distinct single-bit flags, so OR and XOR are equal.
+    #     - `r > 0` to `>=` in peer_hung_up: on `r == 0` (or -1) poll left
+    #       `revents` at the 0 it was set to, so the mask test is false
+    #       either way.
+    "crates/yip-io/src/epoll\\.rs:.*replace \\| with \\^ in (EventWake::new|peer_hung_up)",
+    "crates/yip-io/src/epoll\\.rs:.*replace > with >= in peer_hung_up",
+    # 61. Not equivalent, but no practical test reaches it: `fd < 0` in
+    #     EventWake::new is the eventfd(2) failure check (fd or process
+    #     limit reached); a test cannot make eventfd fail without exhausting
+    #     the process's fds.
+    "crates/yip-io/src/epoll\\.rs:.*replace < with (==|<=) in EventWake::new",
+    # 62. bin/yip-ca/src/locked_mem.rs, never compiled on the Linux runner
+    #     (cfg for another OS), so no test here can see a change: the
+    #     FreeBSD/DragonFly `exclude_from_dumps` (lines 84-85), the one for
+    #     platforms with no dump exclusion (105), and OpenBSD's MAP_FLAGS
+    #     (115). By line, because the Linux ones have the same names and are
+    #     tested.
+    "bin/yip-ca/src/locked_mem\\.rs:(84|85|105):.*exclude_from_dumps",
+    "bin/yip-ca/src/locked_mem\\.rs:115:.*replace \\| with (&|\\^)",
+    # 63. bin/yip-ca/src/locked_mem.rs, equivalent:
+    #     - `MAP_PRIVATE | MAP_ANON` to `^` (117): two distinct single-bit
+    #       flags, so OR and XOR are equal.
+    #     - `p > 0` in page_size: to `>=` differs only if
+    #       sysconf(_SC_PAGESIZE) returned 0, which it never does. To `<` or
+    #       `==` falls back to 4096, which is the page size on the x86_64
+    #       runner; with larger pages,
+    #       `the_mapping_is_whole_pages_and_holds_every_slot` fails on it.
+    "bin/yip-ca/src/locked_mem\\.rs:117:.*replace \\| with \\^",
+    "bin/yip-ca/src/locked_mem\\.rs:.*replace > with (<|==|>=) in page_size",
+    # 64. bin/yipd/src/peer_manager/cookie_limit.rs, RateTable::allow,
+    #     equivalent in practice: the slot tag is a keyed hash `| 1`, so
+    #     that it is never the 0 of an empty slot. `| 1` puts two hashes on
+    #     one tag and `^ 1` swaps them in pairs instead; either way two ids
+    #     share a tag only one time in 2^63, and `^ 1` gives 0 for one hash
+    #     in 2^64, which no test (or peer) can produce: the table is keyed
+    #     with a random key per start.
+    "bin/yipd/src/peer_manager/cookie_limit\\.rs:.*replace \\| with \\^ in RateTable::allow",
+    # 65. bin/yipd/src/peer_manager/mod.rs, apply_reload, the guard
+    #     `other != idx` to `true`: equivalent. Before this loop the reload
+    #     takes every alias that changes off its peer, so when the peer's
+    #     alias differs from the configured one it has none, and the lookup
+    #     of the new alias can only find another peer. `false` is caught.
+    "bin/yipd/src/peer_manager/mod\\.rs:.*replace match guard other != idx with true in PeerManager::apply_reload",
 ]
 
 skip_calls = ["reserve"]

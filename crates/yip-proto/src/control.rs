@@ -408,8 +408,25 @@ pub struct XdpPathCounters {
     pub tx_ring_full: u64,
     /// Of `tx_kernel_fallbacks`: the frame could not be built.
     pub tx_build_errors: u64,
-    /// Failed send calls (TX kick or kernel socket).
+    /// Of `tx_kernel_fallbacks`: the TX ring was stalled, after a hard kick
+    /// error (link down) or after the kernel held a frame 2 s without
+    /// completing it (and a kick to nudge it did not help).
+    pub tx_stalled: u64,
+    /// Failed send calls (TX kick or kernel socket), plus staged frames the
+    /// TX ring had no room for (dropped; never expected), plus the datagrams
+    /// the kernel held when the TX ring was stalled for making no progress
+    /// (once per stall).
     pub tx_errors: u64,
+    /// Frames received over more than one descriptor (multi-buffer, #542).
+    pub rx_multi_buffer: u64,
+    /// Frames sent over more than one descriptor (multi-buffer, #542).
+    pub tx_multi_buffer: u64,
+    /// Redirected datagrams from a martian source (loopback, multicast,
+    /// broadcast, unspecified, reserved) or this host's own address
+    /// (dropped).
+    pub rx_martian: u64,
+    /// Redirected datagrams with a wrong UDP checksum (dropped).
+    pub rx_bad_checksum: u64,
 }
 
 /// The adaptive FEC controller's state, summed over established peers (#522).
@@ -604,9 +621,15 @@ pub enum ControlResponse {
     TracePath {
         ok: bool,
         target: String,
+        /// Whether the peer answered a probe over its session.
         reachable: bool,
         hops: Vec<HopTrace>,
-        total_rtt_ms: f64,
+        /// `None` when the peer did not answer.
+        #[serde(default)]
+        total_rtt_ms: Option<f64>,
+        /// Why the peer is unreachable, when it is.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        hint: Option<String>,
     },
     PingPeer {
         ok: bool,
@@ -614,12 +637,23 @@ pub enum ControlResponse {
         endpoint: Option<String>,
         sent: u32,
         received: u32,
-        packet_loss_pct: f64,
+        /// Lost probes in percent of those sent; `None` when none was sent.
+        packet_loss_pct: Option<f64>,
         min_rtt_ms: Option<f64>,
         avg_rtt_ms: Option<f64>,
         max_rtt_ms: Option<f64>,
         stddev_rtt_ms: Option<f64>,
+        /// The round trips of the probes answered, in ms, in order.
         samples: Vec<f64>,
+        /// One entry per probe sent, in order: its round trip in ms, or
+        /// `null` when no reply came within `timeout_ms`. Absent from
+        /// daemons older than 0.3.0.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        replies: Vec<Option<f64>>,
+        /// Why the numbers look as they do, when that needs saying (no
+        /// reply at all, the session closed).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        hint: Option<String>,
     },
     CryptoStatus {
         ok: bool,
@@ -653,6 +687,10 @@ pub enum ControlResponse {
         /// AF_XDP data path counters (#531); absent from older daemons.
         #[serde(default)]
         path: XdpPathCounters,
+        /// Why zero-copy is not in use when it was tried (refused, busy,
+        /// or only some queues bound zero-copy); absent from older daemons.
+        #[serde(default)]
+        zero_copy_refused: Option<String>,
     },
     Metrics {
         ok: bool,
@@ -1100,10 +1138,22 @@ pub struct RouteEntry {
     pub prefix: String,
     pub next_hop: String,
     pub peer_name: String,
+    /// A session over the peer's own endpoint.
     pub direct: bool,
+    /// A session through a relay. Neither this nor `direct`: no session,
+    /// so no path (#558).
+    #[serde(default)]
+    pub relayed: bool,
     pub mtu: u16,
-    pub margin: u16,
-    pub metric: u32,
+    /// Bytes the tunnel adds to each packet on this path (outer IP, UDP and
+    /// yip framing); `None` when it is not fixed (relayed, obfuscated or
+    /// QUIC paths) or there is no path yet.
+    #[serde(default)]
+    pub margin: Option<u16>,
+    /// Route preference from the peer's measured RTT; `None` until an RTT
+    /// has been measured.
+    #[serde(default)]
+    pub metric: Option<u32>,
 }
 
 /// A node in the projected mesh topology graph.
@@ -1114,7 +1164,10 @@ pub struct TopologyNode {
     pub ip: String,
     pub is_self: bool,
     pub is_relay: bool,
-    pub rtt_ms: f64,
+    /// The measured RTT; `None` for this node and for a peer not yet
+    /// measured.
+    #[serde(default)]
+    pub rtt_ms: Option<f64>,
     pub kem_algo: String,
     pub rx_bytes: u64,
     pub tx_bytes: u64,
@@ -1135,9 +1188,17 @@ pub struct TopologyLink {
     pub source: String,
     pub target: String,
     pub direct: bool,
-    pub rtt_ms: f64,
-    pub metric: u32,
-    pub latency_category: LatencyCategory,
+    /// Through a relay; neither this nor `direct`: no path yet (#558).
+    #[serde(default)]
+    pub relayed: bool,
+    /// The measured RTT, `None` until measured; `metric` and
+    /// `latency_category` are `None` with it.
+    #[serde(default)]
+    pub rtt_ms: Option<f64>,
+    #[serde(default)]
+    pub metric: Option<u32>,
+    #[serde(default)]
+    pub latency_category: Option<LatencyCategory>,
 }
 
 /// Complete network mesh topology projection.
@@ -1147,8 +1208,12 @@ pub struct MeshTopologyGraph {
     pub links: Vec<TopologyLink>,
     pub total_peers: usize,
     pub direct_peers: usize,
+    /// Peers reached through a relay; a peer with no path yet is neither
+    /// direct nor relayed.
     pub relay_peers: usize,
-    pub avg_rtt_ms: f64,
+    /// Mean RTT of the peers measured; `None` when none has been.
+    #[serde(default)]
+    pub avg_rtt_ms: Option<f64>,
 }
 
 /// Supported split-tunnel policy routing modes.
@@ -1205,7 +1270,9 @@ pub struct HopTrace {
     pub hop_index: u32,
     pub node_id: String,
     pub endpoint: Option<String>,
-    pub rtt_ms: f64,
+    /// The round trip measured to this hop; `None` when it did not answer.
+    #[serde(default)]
+    pub rtt_ms: Option<f64>,
     pub is_direct: bool,
     pub transport: String,
 }

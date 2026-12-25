@@ -7793,6 +7793,32 @@ mod tests {
         assert!(!yip_io::local_mtu::is_df_clear(peer));
     }
 
+    /// A roam releases the old address's DF-clear hold, not the new one's:
+    /// `set_peer_addr` drops the hold before it changes the address.
+    #[test]
+    fn a_roam_releases_the_old_addresss_df_clear_hold() {
+        let (mut a, _b) = pair_for_black_hole();
+        let old: SocketAddr = "198.51.100.81:4242".parse().unwrap();
+        let new: SocketAddr = "198.51.100.82:4242".parse().unwrap();
+        a.set_peer_addr(old);
+        a.set_df_clear(true);
+        assert!(yip_io::local_mtu::is_df_clear(old));
+        a.set_peer_addr(new);
+        assert!(!a.df_clear, "a new path starts with DF set");
+        assert!(!yip_io::local_mtu::is_df_clear(old), "the old hold is gone");
+        assert!(
+            !yip_io::local_mtu::is_df_clear(new),
+            "and none was taken for the new path"
+        );
+        // Held again on the new path, it is the new address that is held,
+        // and dropping the session releases that one.
+        a.set_df_clear(true);
+        assert!(yip_io::local_mtu::is_df_clear(new));
+        assert!(!yip_io::local_mtu::is_df_clear(old));
+        drop(a);
+        assert!(!yip_io::local_mtu::is_df_clear(new));
+    }
+
     static MTU_READS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
     fn counted_mtu_1500(_: SocketAddr) -> std::io::Result<u32> {
         MTU_READS.fetch_add(1, Ordering::Relaxed);

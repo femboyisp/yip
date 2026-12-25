@@ -7,8 +7,8 @@ fn test_ephemeral_nonce_vault_single_use() {
     let (_pubkey_package, key_packages) = dealer_generate(2, 3).unwrap();
     let kp = key_packages.values().next().unwrap();
 
-    let mut vault = EphemeralNonceVault::new();
-    let batch = vault.preprocess_batch(kp.signing_share(), 5);
+    let mut vault = EphemeralNonceVault::new(true).unwrap();
+    let batch = vault.preprocess_batch(kp.signing_share(), 5).unwrap();
     assert_eq!(batch.len(), 5);
 
     let (slot_0, _comm_0) = &batch[0];
@@ -30,12 +30,12 @@ fn test_ephemeral_nonce_vault_epoch_rejection() {
     let (_pubkey_package, key_packages) = dealer_generate(2, 3).unwrap();
     let kp = key_packages.values().next().unwrap();
 
-    let mut vault1 = EphemeralNonceVault::new();
-    let batch = vault1.preprocess_batch(kp.signing_share(), 2);
+    let mut vault1 = EphemeralNonceVault::new(true).unwrap();
+    let batch = vault1.preprocess_batch(kp.signing_share(), 2).unwrap();
     let (slot, _) = batch[0];
 
     // Simulate reboot: new vault instance with different boot_epoch_id
-    let mut vault2 = EphemeralNonceVault::new();
+    let mut vault2 = EphemeralNonceVault::new(true).unwrap();
     assert_ne!(vault1.boot_epoch_id(), vault2.boot_epoch_id());
 
     // Presenting slot from vault1's epoch to vault2 must be rejected
@@ -60,7 +60,11 @@ fn sign_request(
 
     let (slot, commitments) = {
         let mut vault = signer.vault.lock().unwrap();
-        vault.preprocess_batch(kp.signing_share(), 1).pop().unwrap()
+        vault
+            .preprocess_batch(kp.signing_share(), 1)
+            .unwrap()
+            .pop()
+            .unwrap()
     };
     let mut rng = rand::rngs::OsRng;
     let (_nonces2, commitments2) = frost_ed25519::round1::commit(kp2.signing_share(), &mut rng);
@@ -109,7 +113,7 @@ fn a_signer_signs_a_request_with_a_valid_token() {
         admin_provisioning_pubkey: Some(admin.verifying_key()),
         ..SignerPolicy::default()
     };
-    let signer = SignerState::new(kp.clone(), pubkey_package, policy);
+    let signer = SignerState::new(kp.clone(), pubkey_package, policy).unwrap();
     let node_sign = ed25519_dalek::SigningKey::from_bytes(&[0x31; 32]);
 
     let mut token = yip_ca::policy::BootstrapToken {
@@ -123,11 +127,16 @@ fn a_signer_signs_a_request_with_a_valid_token() {
         admin_signature: [0; 64],
     };
     token.sign(&admin);
+    let mut tbs = tbs_for(&node_sign);
+    tbs.tags = vec![(
+        yip_membership::TAG_FIRST_ISSUED,
+        token.issued_at_unix.to_be_bytes().to_vec(),
+    )];
     let req = sign_request(
         &signer,
         &kp,
         &kp2,
-        tbs_for(&node_sign),
+        tbs,
         EnrollmentCredential::BootstrapToken(token),
         &node_sign,
     );
@@ -153,7 +162,7 @@ fn a_signer_refuses_a_placeholder_credential() {
     let mut kp_iter = key_packages.values();
     let kp = kp_iter.next().unwrap().clone();
     let kp2 = kp_iter.next().unwrap().clone();
-    let signer = SignerState::new(kp.clone(), pubkey_package, SignerPolicy::default());
+    let signer = SignerState::new(kp.clone(), pubkey_package, SignerPolicy::default()).unwrap();
     let node_sign = ed25519_dalek::SigningKey::from_bytes(&[0x31; 32]);
 
     let req = sign_request(
@@ -209,7 +218,7 @@ fn a_signer_refuses_a_forged_token_and_an_oversized_request() {
         admin_provisioning_pubkey: Some(admin.verifying_key()),
         ..SignerPolicy::default()
     };
-    let signer = SignerState::new(kp.clone(), pubkey_package, policy);
+    let signer = SignerState::new(kp.clone(), pubkey_package, policy).unwrap();
     let node_sign = ed25519_dalek::SigningKey::from_bytes(&[0x31; 32]);
 
     let mut token = yip_ca::policy::BootstrapToken {
@@ -247,4 +256,26 @@ fn a_signer_refuses_a_forged_token_and_an_oversized_request() {
         }
         _ => panic!("an oversized request must be refused"),
     }
+}
+
+#[test]
+fn vault_refuses_more_nonces_than_it_has_slots() {
+    use yip_ca::signer_daemon::{VaultError, VAULT_CAPACITY};
+    let (_pubkey_package, key_packages) = dealer_generate(2, 3).unwrap();
+    let kp = key_packages.values().next().unwrap();
+    let mut vault = EphemeralNonceVault::new(true).unwrap();
+    let batch = vault
+        .preprocess_batch(kp.signing_share(), VAULT_CAPACITY)
+        .unwrap();
+    assert!(matches!(
+        vault.preprocess_batch(kp.signing_share(), 1),
+        Err(VaultError::Full)
+    ));
+    // Spending one frees its slot for the replacement.
+    assert!(vault.take_once(&batch[0].0).is_some());
+    assert_eq!(
+        vault.preprocess_batch(kp.signing_share(), 1).unwrap().len(),
+        1
+    );
+    assert_eq!(vault.len(), VAULT_CAPACITY);
 }

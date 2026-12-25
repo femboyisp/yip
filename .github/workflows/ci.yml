@@ -68,6 +68,33 @@ jobs:
             exit 1
           fi
 
+  # A docs-only pull request still has its yipd configs checked against the
+  # parser (#567): build-test, which runs this test otherwise, is skipped.
+  docs-config-keys:
+    needs: changes
+    if: needs.changes.outputs.code != 'true'
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Cache Cargo registry and build artifacts
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry/index/
+            ~/.cargo/registry/cache/
+            ~/.cargo/git/db/
+            target/
+          key: ${{ runner.os }}-ci-docs-config-keys-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-ci-docs-config-keys-
+      - name: Install build prerequisites (BoringSSL needs cmake + libclang)
+        run: |
+          sudo rm -f /etc/apt/sources.list.d/microsoft-prod.* && sudo apt-get update
+          sudo apt-get install -y --no-install-recommends cmake clang libclang-dev pkg-config
+      - name: Every yipd config in the docs parses
+        run: scripts/require-tests.sh -- cargo test -p yipd --test config_files_test
+
   build-test:
     needs: changes
     if: needs.changes.outputs.code == 'true'
@@ -106,6 +133,8 @@ jobs:
           python3 crates/yip-bench/wan/check_measured.py
       - name: Benchmark script warm-up and failure handling (fake commands, no root)
         run: bash crates/yip-bench/tests/test-warmup.sh
+      - name: Benchmark netem helpers (fake ip and tc; real netem runs in netem-real)
+        run: bash crates/yip-bench/tests/test-netem-lib.sh
       - name: Clippy
         run: cargo clippy --workspace --all-targets -- -D warnings
       - name: Build
@@ -180,6 +209,30 @@ jobs:
           miri 1 --package yip-io --lib gso::tests::udp_segment_cmsg
         env:
           MIRIFLAGS: "-Zmiri-strict-provenance -Zmiri-symbolic-alignment-check -Zmiri-disable-isolation"
+
+  # The real-netem half of test-netem-lib.sh: every run-chaos-compare.sh
+  # profile on a real wire, and the GSO batch check's positive control. Needs
+  # root and network namespaces, which build-test's container lacks;
+  # NETEM_REAL=1 fails it rather than skipping when netem can't run.
+  netem-real:
+    needs: changes
+    if: needs.changes.outputs.code == 'true'
+    name: Benchmark netem profiles keep their stated rates (real netem, root)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install iproute2, ethtool, python3
+        run: |
+          sudo rm -f /etc/apt/sources.list.d/microsoft-prod.* && sudo apt-get update
+          sudo apt-get install -y --no-install-recommends iproute2 ethtool python3 kmod
+          sudo modprobe -a sch_netem sch_tbf bridge veth || true
+      # The receiver's backlog must hold a 50,000 packets/s blast: a frame it
+      # has no room for drops outside netem, which voids the cell.
+      - name: Raise netdev_max_backlog
+        run: sudo sysctl -w net.core.netdev_max_backlog=10000
+      - name: test-netem-lib.sh as root, real netem required
+        run: sudo env NETEM_REAL=1 bash crates/yip-bench/tests/test-netem-lib.sh
 
   shear:
     needs: changes

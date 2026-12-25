@@ -291,7 +291,8 @@ if ! grep -q "OPT PSEUDOSECTION" <<<"$edns_out" || ! grep -q "EDNS: version: 0" 
     exit 1
 fi
 
-badvers_out="$(dig_b +notcp +edns=1 A alpha.yip.internal)"
+# Without +noednsnegotiation dig asks again with version 0 and shows that answer.
+badvers_out="$(dig_b +notcp +edns=1 +noednsnegotiation A alpha.yip.internal)"
 if ! grep -q "status: BADVERS" <<<"$badvers_out"; then
     echo "[FAIL] expected BADVERS on EDNS version 1:"
     echo "$badvers_out"

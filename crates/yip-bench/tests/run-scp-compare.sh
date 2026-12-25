@@ -54,8 +54,11 @@ OUTPUT_JSON="${OUTPUT_JSON:-}"
 SSH_PORT="${SSH_PORT:-2222}"
 
 # ── tmpdir ────────────────────────────────────────────────────────────────────
-TMPDIR_TEST="$(mktemp -d /dev/shm/yip-scp-compare.XXXXXX 2>/dev/null || mktemp -d /tmp/yip-scp-compare.XXXXXX)"
-chmod 777 "$TMPDIR_TEST"
+# Keys, configs and logs of a script that runs as root: a 0700 folder, never a
+# world-writable one (see private_dir in netem-lib.sh).
+# shellcheck source=./netem-lib.sh
+source "$SCRIPT_DIR/netem-lib.sh"
+TMPDIR_TEST="$(private_dir /dev/shm 2>/dev/null || private_dir /tmp)"
 
 # Source unified contender definitions, topology, and lifecycles
 # shellcheck source=./contenders-lib.sh
@@ -144,7 +147,9 @@ for CONTENDER in $CONTENDERS; do
 
             # Timeout scaled: 60s base + 3s per MB
             TIMEOUT_SEC=$(( 60 + SIZE_MB * 3 ))
-            REMOTE_DEST="/tmp/payload-${CONTENDER_CANONICAL}-${SIZE_MB}.copy"
+            # In the private folder: a fixed name in /tmp would let another user
+            # plant a symlink there for root's scp to write through.
+            REMOTE_DEST="$TMPDIR_TEST/payload-${CONTENDER_CANONICAL}-${SIZE_MB}.copy"
             ip netns exec "$SRV_NS" rm -f "$REMOTE_DEST"
 
             echo "[$CONTENDER_CANONICAL] transferring ${SIZE_MB}MB via scp (timeout: ${TIMEOUT_SEC}s)..."
