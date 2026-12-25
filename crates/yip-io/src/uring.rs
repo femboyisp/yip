@@ -1639,6 +1639,24 @@ mod tests {
         }
     }
 
+    /// The way out of the ring runs the poll loop on the same sockets, to
+    /// the stop: no ring is needed to see it.
+    #[test]
+    #[cfg_attr(miri, ignore = "poll on sockets and pipes")]
+    fn the_fall_back_runs_the_poll_loop_to_the_stop() {
+        let udp = UdpSocket::bind("127.0.0.1:0").expect("bind");
+        let (tun_rd, tun_wr) = make_pipe().expect("tun placeholder pipe");
+        let before = POLL_FALLBACKS.with(std::cell::Cell::get);
+        let mut d = StopAfterTicks(0);
+        fall_back_to_poll(udp.as_raw_fd(), tun_rd, &mut d).expect("poll loop");
+        assert_eq!(d.0, 3, "the poll loop ticked to the stop");
+        assert_eq!(POLL_FALLBACKS.with(std::cell::Cell::get), before + 1);
+        // SAFETY: `tun_rd` came from `pipe2`, is open, and is closed once.
+        unsafe { libc::close(tun_rd) };
+        // SAFETY: `tun_wr` likewise.
+        unsafe { libc::close(tun_wr) };
+    }
+
     /// A ring that can wait with a timeout is kept: `run_uring` runs its own
     /// loop to the stop, not the poll loop.
     #[test]
