@@ -1426,7 +1426,7 @@ ssl = { }
 http_inspect = { }
 wizard = {
     hexes = {
-        { service = 'ssl', proto = 'tcp', to_server = { '|16 03|' } },
+        { service = 'ssl', proto = 'tcp', to_server = { '|16 03|' }, to_client = { '|16 03|' } },
     },
 }
 binder = {
@@ -1439,7 +1439,9 @@ alert_json = {
     fields = 'timestamp proto src_addr src_port dst_addr dst_port gid sid rev msg service',
 }
 LUA
-            "$snort_bin" -c "$cfg_file" -r "$abs_pcap" -l "$abs_dir" -k none > "$log_file" 2>&1 || true
+            # Use --snaplen 65535 so veth TSO/GSO TCP segments (>1514 B) are not
+            # truncated and discarded by the pcap DAQ before stream reassembly.
+            "$snort_bin" -c "$cfg_file" -r "$abs_pcap" -l "$abs_dir" -k none --snaplen 65535 > "$log_file" 2>&1 || true
         else
             echo "SKIP (snort3 missing)"
             return 0
