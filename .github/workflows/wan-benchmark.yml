@@ -5,12 +5,13 @@ name: wan-benchmark
   workflow_dispatch:
     inputs:
       mode:
-        description: 'Benchmark mode (aws or static)'
+        description: 'Benchmark mode: aws, static, or aws-poweroff (power-off trial: no provisioning or benchmark; needs trial and max_lifetime_min of at most 60)'
         required: true
         type: choice
         options:
           - aws
           - static
+          - aws-poweroff
         default: 'aws'
       region_a:
         description: 'AWS region A (used when mode is aws)'
@@ -22,6 +23,29 @@ name: wan-benchmark
         required: false
         type: string
         default: 'us-west-2'
+      loss_dirs:
+        description: 'Loss sweep: both (the headline; benchmark step about 210 min) or ab (A->B only, as before #598). Both sweeps do not fit in one job.'
+        required: false
+        type: choice
+        options:
+          - both
+          - ab
+        default: 'both'
+      trial:
+        description: 'Trial run: no results pull request, artifact named wan-benchmark-trial. Needed for max_lifetime_min other than 400 or for only.'
+        required: false
+        type: boolean
+        default: false
+      max_lifetime_min:
+        description: 'Minutes until the AWS instances power off and terminate, 10-400 (other than 400 only with trial)'
+        required: false
+        type: string
+        default: '400'
+      only:
+        description: 'Trial only: contenders to run, space-separated names from contenders.sh (empty: all)'
+        required: false
+        type: string
+        default: ''
 
 # Job-level grants only: the benchmark job (which holds the AWS/SSH secrets and
 # runs the repository's scripts) can read and nothing more; only the small
@@ -40,6 +64,11 @@ jobs:
       contents: read
     outputs:
       skip: ${{ steps.check-secrets.outputs.skip }}
+      # true only for a run whose benchmark, reduction and measured-data
+      # check all succeeded: results-pr proposes nothing else.
+      # A trial is never published.
+      publish: ${{ steps.measured.outcome == 'success' && steps.check-secrets.outputs.trial != 'true' && 'true' || 'false' }}
+      trial: ${{ steps.check-secrets.outputs.trial }}
     steps:
       - name: checkout repository
         uses: actions/checkout@v4
@@ -56,6 +85,9 @@ jobs:
           INPUT_MODE: ${{ inputs.mode }}
           INPUT_REGION_A: ${{ inputs.region_a }}
           INPUT_REGION_B: ${{ inputs.region_b }}
+          INPUT_TRIAL: ${{ inputs.trial }}
+          INPUT_MAX_LIFETIME_MIN: ${{ inputs.max_lifetime_min }}
+          INPUT_ONLY: ${{ inputs.only }}
         run: |
           MODE="${INPUT_MODE:-aws}"
           REGION_A="${INPUT_REGION_A:-us-east-1}"
@@ -72,16 +104,28 @@ jobs:
             fi
           done
 
+          # trial, max_lifetime_min, only and the mode: read from the
+          # environment and checked by trial-inputs.sh (range, known contender
+          # names, trial only); it fails on anything else.
+          TRIAL_OUT="$(bash crates/yip-bench/wan/trial-inputs.sh)"
+          # A trial's marker goes into results/ at once, so its artifact holds
+          # it even when a later step fails.
+          if grep -qx 'trial=true' <<<"$TRIAL_OUT"; then
+            mkdir -p crates/yip-bench/wan/results
+            echo "trial run: not for publishing; no results pull request" > crates/yip-bench/wan/results/TRIAL.txt
+          fi
+
           {
             echo "mode=$MODE"
             echo "region_a=$REGION_A"
             echo "region_b=$REGION_B"
+            echo "$TRIAL_OUT"
           } >> "$GITHUB_OUTPUT"
 
           # A dispatch whose credentials are missing fails rather than passing
           # green without benchmarking. skip=true still keeps the always()
           # steps below (artifact upload, teardown) from running.
-          if [ "$MODE" = "aws" ]; then
+          if [ "$MODE" = "aws" ] || [ "$MODE" = "aws-poweroff" ]; then
             if [ -z "$AWS_ACCESS_KEY_ID" ] || [ -z "$AWS_SECRET_ACCESS_KEY" ]; then
               echo "::error::AWS_ACCESS_KEY_ID / AWS_SECRET_ACCESS_KEY repository secrets are not set."
               echo "skip=true" >> "$GITHUB_OUTPUT"
@@ -100,20 +144,11 @@ jobs:
 
           echo "skip=false" >> "$GITHUB_OUTPUT"
 
-      - name: install rust toolchain
-        if: steps.check-secrets.outputs.skip != 'true'
-        # Pinned: this job holds the AWS and SSH secrets. With a SHA the
-        # toolchain must be named explicitly.
-        uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
-        with:
-          toolchain: stable
-
-      - name: build release yipd
-        if: steps.check-secrets.outputs.skip != 'true'
-        run: cargo build --release -p yipd
+      # No yipd build on the runner: provision.sh builds it on host A, against
+      # the hosts' own glibc, and copies it to B.
 
       - name: configure aws credentials
-        if: steps.check-secrets.outputs.skip != 'true' && steps.check-secrets.outputs.mode == 'aws'
+        if: steps.check-secrets.outputs.skip != 'true' && (steps.check-secrets.outputs.mode == 'aws' || steps.check-secrets.outputs.mode == 'aws-poweroff')
         uses: aws-actions/configure-aws-credentials@7474bc4690e29a8392af63c5b98e7449536d5c3a # v4.3.1
         with:
           aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
@@ -121,14 +156,17 @@ jobs:
           aws-region: ${{ steps.check-secrets.outputs.region_a || 'us-east-1' }}
 
       - name: spin up ephemeral aws instances
-        if: steps.check-secrets.outputs.skip != 'true' && steps.check-secrets.outputs.mode == 'aws'
+        if: steps.check-secrets.outputs.skip != 'true' && (steps.check-secrets.outputs.mode == 'aws' || steps.check-secrets.outputs.mode == 'aws-poweroff')
+        timeout-minutes: 20
         env:
           REGION_A: ${{ steps.check-secrets.outputs.region_a }}
           REGION_B: ${{ steps.check-secrets.outputs.region_b }}
+          MAX_LIFETIME_MIN: ${{ steps.check-secrets.outputs.max_lifetime_min }}
         run: |
           bash crates/yip-bench/wan/aws-up.sh \
             --region-a "$REGION_A" \
             --region-b "$REGION_B" \
+            --max-lifetime-min "$MAX_LIFETIME_MIN" \
             --ssh-user root
 
       - name: configure static wan hosts
@@ -161,64 +199,125 @@ jobs:
           EOF
           chmod 600 crates/yip-bench/wan/wan.env
 
+      # The power-off trial: nothing is provisioned or measured. The script
+      # reads the instances' state until both have terminated by their own
+      # timed power-off, or the lifetime plus 10 minutes has passed, and sends
+      # no terminate request; it fails unless both terminated by themselves.
+      # The AWS teardown below runs after it in every case. Step limits in
+      # this mode: 20 + 80 + 15 = 115 minutes.
+      - name: watch the timed power-off
+        id: poweroff
+        if: steps.check-secrets.outputs.skip != 'true' && steps.check-secrets.outputs.mode == 'aws-poweroff'
+        timeout-minutes: 80
+        run: bash crates/yip-bench/wan/aws-poweroff-check.sh --grace-min 10 --out crates/yip-bench/wan/results/poweroff-trial.tsv
+
       - name: provision hosts and overlays
-        if: steps.check-secrets.outputs.skip != 'true'
+        if: steps.check-secrets.outputs.skip != 'true' && steps.check-secrets.outputs.mode != 'aws-poweroff'
+        timeout-minutes: 45
         run: bash crates/yip-bench/wan/provision.sh
 
+      # Step time limits: 20 + 45 + 260 + 15 (AWS teardown) + 10 + 5 = 355
+      # minutes at most, inside the job's 6 h limit. The benchmark step takes
+      # about 210 min without retries.
       - name: run benchmark matrix
-        if: steps.check-secrets.outputs.skip != 'true'
+        id: bench
+        if: steps.check-secrets.outputs.skip != 'true' && steps.check-secrets.outputs.mode != 'aws-poweroff'
+        timeout-minutes: 260
+        env:
+          LOSS_DIRS: ${{ inputs.loss_dirs || 'both' }}
+          # Empty: every contender. Checked by trial-inputs.sh.
+          ONLY: ${{ steps.check-secrets.outputs.only }}
         run: bash crates/yip-bench/wan/run-wan-bench.sh
 
-      # collect.sh prints only what the run's wan.csv and summary.csv hold:
-      # a tunnel the run did not measure gets no row, and setup facts not
-      # given here print as "not recorded".
+      # AWS first: a cancelled job gets only a few minutes for these steps,
+      # and the instances are thrown away anyway, so the overlay teardown
+      # (many ssh calls) is skipped in AWS mode. Nothing after this needs the
+      # hosts.
+      - name: teardown aws instances
+        if: always() && steps.check-secrets.outputs.skip != 'true' && (steps.check-secrets.outputs.mode == 'aws' || steps.check-secrets.outputs.mode == 'aws-poweroff')
+        # No `|| true`: aws-down.sh fails, keeping the session file, unless
+        # every instance of the run (session ids and the run's tag) is
+        # confirmed terminated; it sends every terminate request first and
+        # retries by itself. The session file goes with the runner, so a red
+        # job is the only sign left that an instance needs removing by hand.
+        # The instances also end by themselves after aws-up.sh's
+        # --max-lifetime-min.
+        timeout-minutes: 15
+        run: bash crates/yip-bench/wan/aws-down.sh
+
+      - name: teardown overlays
+        if: always() && steps.check-secrets.outputs.skip != 'true' && steps.check-secrets.outputs.mode == 'static'
+        # Fails unless both hosts are confirmed clean.
+        timeout-minutes: 15
+        run: bash crates/yip-bench/wan/teardown.sh
+
+      # collect.sh prints only what the run's wan.csv, facts.txt and
+      # summary.csv hold: a tunnel the run did not measure gets no row, and
+      # setup facts the run did not record print as "not recorded". It also
+      # runs after a benchmark step that hit its limit or was cancelled, so a
+      # paid run is never lost: then the tables are marked incomplete and
+      # uploaded with the raw files below, and no results PR is opened.
       - name: reduce results
-        if: steps.check-secrets.outputs.skip != 'true'
+        id: collect
+        if: always() && steps.check-secrets.outputs.skip != 'true' && steps.bench.outcome != 'skipped' && steps.bench.outcome != ''
+        timeout-minutes: 10
         env:
-          MODE: ${{ steps.check-secrets.outputs.mode }}
-          REGION_A: ${{ steps.check-secrets.outputs.region_a }}
-          REGION_B: ${{ steps.check-secrets.outputs.region_b }}
+          BENCH_OUTCOME: ${{ steps.bench.outcome }}
+          TRIAL: ${{ steps.check-secrets.outputs.trial }}
         run: |
-          if [ "$MODE" = "aws" ]; then
-            export SETUP="AWS EC2 ${AWS_INSTANCE_TYPE:-t3.small} in $REGION_A and $REGION_B"
+          # This run's folder, as run-wan-bench.sh wrote it; never the newest
+          # committed run, which a benchmark that stopped early would leave.
+          RUN="$(cat crates/yip-bench/wan/results/.current-run 2>/dev/null || true)"
+          if [ "$TRIAL" = true ]; then
+            # A trial may run a subset: its tables are for reading only
+            # (TRIAL.txt was written when the inputs were checked). One that
+            # was cut off is marked incomplete like any other run.
+            if [ -n "$RUN" ]; then
+              inc=0; [ "$BENCH_OUTCOME" = success ] || inc=1
+              INCOMPLETE=$inc ALLOW_PARTIAL=1 bash crates/yip-bench/wan/collect.sh "$RUN" || echo "::warning::trial: collect.sh failed"
+            fi
+          elif [ "$BENCH_OUTCOME" = success ]; then
+            bash crates/yip-bench/wan/collect.sh "$RUN"
+          elif [ -z "$RUN" ]; then
+            echo "::warning::benchmark step $BENCH_OUTCOME before it made its results folder: nothing to reduce"
+          else
+            echo "::warning::benchmark step $BENCH_OUTCOME: tables marked incomplete, uploaded, no results PR"
+            INCOMPLETE=1 ALLOW_PARTIAL=1 bash crates/yip-bench/wan/collect.sh "$RUN" || true
           fi
-          bash crates/yip-bench/wan/collect.sh
 
       # Refuse to propose results that name a tunnel no committed run
       # measured, by CSV ID or label, in the snippet, README or RESULTS.md.
       # Fails, instead of passing, when no tunnel row is found at all.
       - name: check results come from measured data
-        if: steps.check-secrets.outputs.skip != 'true'
+        id: measured
+        if: always() && steps.check-secrets.outputs.skip != 'true' && steps.bench.outcome == 'success' && steps.collect.outcome == 'success'
+        timeout-minutes: 5
         run: |
           python3 crates/yip-bench/tests/test_graphs.py
           python3 crates/yip-bench/wan/check_measured.py
-
-      - name: teardown overlays
-        if: always() && steps.check-secrets.outputs.skip != 'true'
-        run: bash crates/yip-bench/wan/teardown.sh || true
-
-      - name: teardown aws instances
-        if: always() && steps.check-secrets.outputs.skip != 'true'
-        # No `|| true`: aws-down.sh exits non-zero when an instance may still
-        # be running (a terminate failed, or it is not terminated after the
-        # wait). The session file goes with the runner, so a red job is the
-        # only sign left that an instance needs removing by hand.
-        run: bash crates/yip-bench/wan/aws-down.sh
 
       - name: upload wan benchmark artifacts
         if: always() && steps.check-secrets.outputs.skip != 'true'
         uses: actions/upload-artifact@v4
         with:
-          name: wan-benchmark-results
-          # Only the files results-pr uses: never the whole results tree,
-          # which also holds the run's tunnel configs and AWS session file.
+          # A trial's artifact has its own name, so results-pr (which takes
+          # wan-benchmark-results) can never pick it up, and holds TRIAL.txt.
+          name: ${{ steps.check-secrets.outputs.trial == 'true' && 'wan-benchmark-trial' || 'wan-benchmark-results' }}
+          # Only the files results-pr uses, plus each run's raw counters and
+          # facts that the tables cite: never the whole results tree, which
+          # also holds the run's tunnel configs and AWS session file.
           # README.md is not shipped; results-pr splices the snippet itself.
           path: |
             crates/yip-bench/RESULTS.md
             crates/yip-bench/wan/results/history.csv
             crates/yip-bench/wan/results/summary.csv
             crates/yip-bench/wan/results/readme-snippet.md
+            crates/yip-bench/wan/results/TRIAL.txt
+            crates/yip-bench/wan/results/poweroff-trial.tsv
             crates/yip-bench/wan/results/*/wan.csv
+            crates/yip-bench/wan/results/*/facts.txt
+            crates/yip-bench/wan/results/*/netem-raw.tsv
+            crates/yip-bench/wan/results/*/netem-calibration.tsv
           retention-days: 30
           if-no-files-found: ignore
 
@@ -233,9 +332,12 @@ jobs:
   # A PR opened with GITHUB_TOKEN does not trigger other workflows, so the
   # results PR gets no CI until someone pushes to its branch or closes and
   # reopens it (no GitHub App token is configured for this repository).
+  #
+  # A complete run is proposed even if a teardown failed afterwards (always());
+  # an incomplete or unchecked one never is (publish).
   results-pr:
     needs: wan-benchmark
-    if: github.ref == 'refs/heads/main' && needs.wan-benchmark.outputs.skip != 'true'
+    if: always() && github.ref == 'refs/heads/main' && needs.wan-benchmark.outputs.skip != 'true' && needs.wan-benchmark.outputs.publish == 'true' && needs.wan-benchmark.outputs.trial != 'true'
     runs-on: ubuntu-22.04
     permissions:
       contents: write
@@ -259,7 +361,8 @@ jobs:
           set -euo pipefail
           # upload-artifact roots the files at their common ancestor,
           # crates/yip-bench/. Copy in only the expected regular files:
-          # RESULTS.md, history.csv, summary.csv, readme-snippet.md and <run>/wan.csv,
+          # RESULTS.md, history.csv, summary.csv, readme-snippet.md and each
+          # <run>/ wan.csv, facts.txt, netem-raw.tsv and netem-calibration.tsv,
           # never a symlink or anything else the artifact might hold.
           copy_file() {  # src dst
             if [ -f "$1" ] && [ ! -L "$1" ]; then
@@ -276,7 +379,9 @@ jobs:
             run="$(basename "$(dirname "$csv")")"
             # Run directories are UTC timestamps (e.g. 20261125T180451Z).
             if [[ "$run" =~ ^[0-9]{8}T[0-9]{6}Z$ ]]; then
-              copy_file "$csv" "crates/yip-bench/wan/results/$run/wan.csv"
+              for f in wan.csv facts.txt netem-raw.tsv netem-calibration.tsv; do
+                copy_file "$(dirname "$csv")/$f" "crates/yip-bench/wan/results/$run/$f"
+              done
             fi
           done
           # README.md comes from main's checkout; splice the new snippet in.
@@ -296,8 +401,20 @@ jobs:
           git checkout -b "$BRANCH"
           git commit -m "bench(wan): record automated WAN benchmark results"
           git push origin "$BRANCH"
+          # The README prose around the table is written by hand: list what
+          # the reviewer must bring in line with the new table before merging.
+          cat > "$RUNNER_TEMP/pr-body.md" <<EOF
+          Automated WAN benchmark results from ${RUN_URL}. Review before merging. A PR opened with the workflow token does not start other workflows: push to the branch or close and reopen to run CI.
+
+          Before merging, bring the hand-written README text around the table in line with this run (check each, it may describe older runs):
+          - the paragraph above the charts: the number of runs, the instance type (\`t3.small\`), the base RTT;
+          - the four bullets under the charts (figures quoted from the earlier median of 24 runs);
+          - "Comparison With Other Tunnels": which contenders were measured;
+          - the methodology notes under the table: hosts, run dates, and loss injection (\`tc netem\` on host A's outer egress, for runs before #530);
+          - the chart alt texts ("median and range of the WAN runs").
+          EOF
           gh pr create \
             --title "bench(wan): record automated WAN benchmark results" \
-            --body "Automated WAN benchmark results from ${RUN_URL}. Review before merging. A PR opened with the workflow token does not start other workflows: push to the branch or close and reopen to run CI." \
+            --body-file "$RUNNER_TEMP/pr-body.md" \
             --base main \
             --head "$BRANCH"
