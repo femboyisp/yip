@@ -529,7 +529,7 @@ Before deploying into production in hostile network environments, run the reposi
 ```bash
 sudo ./bin/yipd/tests/run-multi-dpi-oracle.sh /usr/local/bin/yipd ndpiReader /tmp/dpi-results
 ```
-It writes `/tmp/dpi-results/verdict-summary.md`, one row per mode (raw/obf, quic, tls, relay) with a `PASS`, `FAIL` or `SKIP` verdict from each engine (nDPI, tshark, Suricata, Zeek). Expect raw/obf to be `Unknown` to nDPI, quic to be QUIC, and tls and relay to be TLS. A pass means these four engines, with their stock rules, do not flag those short captures; see [the oracle section of 04-security-and-threat-model.md](04-security-and-threat-model.md#6-continuous-4-engine-dpi-test-oracle-verification) for the risks it accepts.
+It writes `/tmp/dpi-results/verdict-summary.md`, one row per mode (raw/obf, quic, tls, relay) with a `PASS`, `FAIL` or `SKIP` verdict from each engine (nDPI, tshark, Suricata, Zeek, Snort 3). Expect raw/obf to be `Unknown` to nDPI, quic to be QUIC, and tls and relay to be TLS. A pass means these five engines, with their stock rules, do not flag those short captures; see [the oracle section of 04-security-and-threat-model.md](04-security-and-threat-model.md#6-continuous-5-engine-dpi-test-oracle-verification) for the risks it accepts.
 
 ---
 

@@ -472,9 +472,9 @@ If your goal is auditing the cryptographic foundations, session ratchets, threat
    - Examine [04-security-and-threat-model.md#5-active-censorship-resistance-architecture](04-security-and-threat-model.md#5-active-censorship-resistance-architecture).
    - Inspect the zero-fixed-signature wire format: a SipHash-1-3 keystream header mask and a SipHash-1-3 tag that rejects forged frames before AEAD decryption (16.7 ns for the tag at 63 B on the dev box, [`crates/yip-bench/mac-candidates-58.md`](../crates/yip-bench/mac-candidates-58.md)).
    - Explore authentic browser fingerprinting via `yip-utls` and TLS certificate borrowing via Xray-REALITY.
-5. **Continuous 4-Engine DPI Test Oracle:**
-   - Inspect [04-security-and-threat-model.md#6-continuous-4-engine-dpi-test-oracle-verification](04-security-and-threat-model.md#6-continuous-4-engine-dpi-test-oracle-verification).
-   - Review the CI check that runs yip's traffic through nDPI, tshark, Suricata and Zeek with stock rules.
+5. **Continuous 5-Engine DPI Test Oracle:**
+   - Inspect [04-security-and-threat-model.md#6-continuous-5-engine-dpi-test-oracle-verification](04-security-and-threat-model.md#6-continuous-5-engine-dpi-test-oracle-verification).
+   - Review the CI check that runs yip's traffic through nDPI, tshark, Suricata, Zeek, and Snort 3 with stock rules.
 6. **Formal Threat Model and Security Boundaries:**
    - Review [04-security-and-threat-model.md#7-formal-threat-model--security-boundaries](04-security-and-threat-model.md#7-formal-threat-model--security-boundaries) for the complete STRIDE analysis, adversary capability tiers, and explicit in-scope and out-of-scope boundaries.
 
@@ -489,6 +489,6 @@ For complete details on configuring, running, and developing `yip`, consult our 
 | **[01. Getting Started & Quickstart](01-getting-started.md)** | Step-by-step installation, init service deployment (systemd, OpenRC, runit), and first tunnel creation | Operators & New Users |
 | **[02. Configuration Reference](02-configuration.md)** | Complete parameter reference dictionary, starter topologies, dynamic reload, and `yipctl` command guide | Operators & Administrators |
 | **[03. Systems Architecture & Internals](03-architecture.md)** | Dual-path data plane, SPSC ring buffers, kernel-bypass engines (AF_XDP / io_uring), and Cauchy RS-FEC | Developers & Systems Engineers |
-| **[04. Security Specification & Threat Model](04-security-and-threat-model.md)** | Post-quantum hybrid handshake, STRIDE threat model, zero-signature wire framing, and 4-engine DPI test oracle | Cryptographers & Security Reviewers |
+| **[04. Security Specification & Threat Model](04-security-and-threat-model.md)** | Post-quantum hybrid handshake, STRIDE threat model, zero-signature wire framing, and 5-engine DPI test oracle | Cryptographers & Security Reviewers |
 | **[05. Benchmarking & Performance Guide](05-benchmarking-and-performance.md)** | Real-world WAN testbed data, Galois Field SIMD microbenchmarks, Mathis equation models, and reproduction scripts | Researchers & Performance Engineers |
 | **[06. Troubleshooting Runbook](06-troubleshooting.md)** | Structured diagnostic trees, failure symptom remediation, MTU discovery fixes, and kernel log signatures | Operators & Site Reliability Engineers |

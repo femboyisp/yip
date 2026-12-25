@@ -37,7 +37,7 @@ For automated benchmarks, performance analysis, and tuning, see [testing-and-ben
   - [Obfuscation Envelope (`yip-obf`)](#obfuscation-envelope-yip-obf)
   - [Authentic uTLS Browser Fingerprinting (`yip-utls`)](#authentic-utls-browser-fingerprinting-yip-utls)
   - [Xray-REALITY TLS 1.3 Certificate Borrowing & Splicing](#xray-reality-tls-13-certificate-borrowing--splicing)
-- [6. Continuous 4-Engine DPI Test Oracle Verification](#6-continuous-4-engine-dpi-test-oracle-verification)
+- [6. Continuous 5-Engine DPI Test Oracle Verification](#6-continuous-5-engine-dpi-test-oracle-verification)
   - [DPI Inspection Landscape & Engine Matrix](#dpi-inspection-landscape--engine-matrix)
   - [Evaluation Pipeline & Test Modes](#evaluation-pipeline--test-modes)
   - [Pass/Fail Invariants & Statistical Thresholds](#passfail-invariants--statistical-thresholds)
@@ -445,13 +445,13 @@ flowchart TD
 
 ---
 
-## 6. Continuous 4-Engine DPI Test Oracle Verification
+## 6. Continuous 5-Engine DPI Test Oracle Verification
 
-To catch regressions that would make yip traffic easy to classify, `yip` includes an automated multi-engine test oracle ([`bin/yipd/tests/run-multi-dpi-oracle.sh`](../bin/yipd/tests/run-multi-dpi-oracle.sh)). It runs four open-source engines with their stock rules on short netns captures. Passing it means these engines, as configured in CI, do not flag the captures; it is not a test against commercial or nation-state DPI equipment.
+To catch regressions that would make yip traffic easy to classify, `yip` includes an automated multi-engine test oracle ([`bin/yipd/tests/run-multi-dpi-oracle.sh`](../bin/yipd/tests/run-multi-dpi-oracle.sh)). It runs five open-source engines with their stock rules on short netns captures. Passing it means these engines, as configured in CI, do not flag the captures; it is not a test against commercial or nation-state DPI equipment.
 
 ### DPI Inspection Landscape & Engine Matrix
 
-The oracle checks each capture with four DPI engines. CI uses a pinned nDPI commit, Ubuntu's `suricata` and `tshark` packages with their default configuration (no extra rule set such as ET Open is fetched), and Zeek's stock `local` policy:
+The oracle checks each capture with five DPI engines. CI uses a pinned nDPI commit, Ubuntu's `suricata` and `tshark` packages with their default configuration (no extra rule set such as ET Open is fetched), Zeek's stock `local` policy, and Cisco Talos's digest-pinned `snort3` container with its built-in `wizard`/`ssl` inspectors:
 
 ```
 +-------------------------------------------------------------------------------+
@@ -480,6 +480,12 @@ The oracle checks each capture with four DPI engines. CI uses a pinned nDPI comm
 |                                  hierarchy analysis, heuristic decoders.      |
 |   - Threat Detections:           Dissection of WireGuard/IPsec/OpenVPN,       |
 |                                  malformed packet alerts.                     |
++-------------------------------------------------------------------------------+
+| 5. Snort 3 (Cisco Talos)         Next-Generation Intrusion Prevention System  |
+|   - Inspection Methods:          Stream reassembly, wizard protocol binding,  |
+|                                  built-in SSL/TLS inspector, JSON alerts.     |
+|   - Threat Detections:           VPN/tunnel alerts, unexpected protocol       |
+|                                  classification, inspector anomalies.         |
 +-------------------------------------------------------------------------------+
 ```
 
@@ -515,6 +521,7 @@ flowchart TD
     PCAP --> RunTshark["Run Wireshark (tshark)"]
     PCAP --> RunSuricata["Run Suricata IDS"]
     PCAP --> RunZeek["Run Zeek Network Monitor"]
+    PCAP --> RunSnort["Run Snort 3 IPS"]
 
     RunNDPI --> ChkNDPI{"nDPI Rules:<br/>1. Expected protocol (Unknown / QUIC / TLS)<br/>2. No WireGuard, OpenVPN, Tor or proxy match<br/>3. No 'Obfuscated Traffic' / 'Susp Entropy' risk (quic, tls only)"}
     ChkNDPI -- "Violation Detected" --> Fail["FAIL CI BUILD"]
@@ -532,14 +539,18 @@ flowchart TD
     ChkZeek -- "Anomaly Detected" --> Fail
     ChkZeek -- "Pass" --> Pass4["Zeek PASS"]
 
-    Pass1 & Pass2 & Pass3 & Pass4 --> Success["CI VERIFICATION SUITE PASSED"]
+    RunSnort --> ChkSnort{"Snort 3 (wizard + ssl):<br/>Zero alerts; SSL identified on tls/relay"}
+    ChkSnort -- "Alert or Mismatch" --> Fail
+    ChkSnort -- "Pass" --> Pass5["Snort 3 PASS"]
+
+    Pass1 & Pass2 & Pass3 & Pass4 & Pass5 --> Success["CI VERIFICATION SUITE PASSED"]
 ```
 
-- **What fails CI**: a VPN classification or dissector, any Suricata alert, a Zeek notice naming a tunnel, VPN or anomaly, or the wrong protocol for the mode.
+- **What fails CI**: a VPN classification or dissector, any Suricata or Snort 3 alert, a Zeek notice naming a tunnel, VPN or anomaly, or the wrong protocol for the mode.
 - **Risks CI accepts** (as the script shows):
   - raw-obf: nDPI's `Susp Entropy` risk is not gated (the nDPI-only oracle, `run-ndpi-oracle.sh`, reports it as expected, since any encrypted payload has high entropy). The flow only has to be `Unknown`.
   - relay: neither the `Obfuscated Traffic` nor the `Susp Entropy` risk is gated; only TLS classification and no VPN match are checked.
-  - quic: Suricata and Zeek pass whether they see QUIC or plain UDP.
+  - quic: Suricata, Zeek, and Snort 3 pass whether they see QUIC or plain UDP.
   - Zeek's `weird.log` is not read, and for tls a missing `ssl.log` is not an error.
   - No engine compares the JA3/JA4 fingerprint or the server certificate with a real browser session or the real `dest`.
   - Captures are short netns runs (a ping across the tunnel), not long or bulk flows, so flow-level statistical classifiers are not exercised.
@@ -602,7 +613,7 @@ Against the adversaries detailed above, `yip` formally provides the following gu
 4. **Key Compromise Impersonation (KCI) Protection**: Noise-IKpsk2 guarantees that an adversary who compromises initiator Node A's static private key **cannot** forge incoming handshakes pretending to be uncompromised Node B communicating with Node A.
 5. **Initiator Identity Concealment against ADV-1**: Initiator static public keys and CA certificates are encrypted under the ephemeral Diffie-Hellman key before transmission in Message 1; a passive observer cannot learn the identity of the node establishing the tunnel.
 6. **Active Probing Resistance against ADV-4**: Probes sent to a `yip` endpoint by someone who does not know the node's public key are silently dropped (UDP mode): every Init must end in a `mac1` keyed from that key before anything, even a handshake cookie, is sent back (#566). In REALITY TLS mode they are spliced to authentic decoy web servers. What the cookie path still answers: an on-path observer who captured a genuine Init and replays it gets a cookie reply while the responder is past its handshake load threshold, at most 8 times at once and then once per 250 ms for each captured Init, and past that 2 at once, then 1 a second, from each address and port (a replayed Init past its 8 sightings is not counted toward the threshold, so one capture cannot push the node past it; many different captures, or real load, can), and, on a node without `obf_psk` (or with `YIP_HANDSHAKE_COOKIE_ON_STALE=on`), also when the replay is refused as stale. The reply is never larger than the Init. With `obf_psk` and below the load threshold, the cookie path sends nothing for a replayed Init.
-7. **DPI Signature Invariance against ADV-4**: Elimination of static magic bytes, SipHash-CTR header protection, `obf_psk` masking, and a Chrome 150 `ClientHello` (JA4 match) for the REALITY dial remove the fixed signatures DPI rules match on. The multi-engine oracle checks this against four open-source engines with stock rules; it does not show that no classifier can identify `yip` flows (see [section 6](#6-continuous-4-engine-dpi-test-oracle-verification) for what is checked).
+7. **DPI Signature Invariance against ADV-4**: Elimination of static magic bytes, SipHash-CTR header protection, `obf_psk` masking, and a Chrome 150 `ClientHello` (JA4 match) for the REALITY dial remove the fixed signatures DPI rules match on. The multi-engine oracle checks this against five open-source engines with stock rules; it does not show that no classifier can identify `yip` flows (see [section 6](#6-continuous-5-engine-dpi-test-oracle-verification) for what is checked).
 
 ### DNS: Who Is Trusted with What
 

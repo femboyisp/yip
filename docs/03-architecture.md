@@ -710,7 +710,7 @@ $$\text{Tag} = \text{SipHash-1-3}(K_{\text{auth}}, \text{Header}_{\text{plain}} 
 ### Zero Magic Bytes & Uniform Entropy Guarantees
 
 With `obf_psk` set, `yip` frames carry no fixed bytes, so their content looks like random data (no chi-square or entropy figure is measured or published; nDPI's Suspicious Entropy risk does fire on raw obfuscated traffic):
-- **Oracle Verification**: With `obf_psk` set, checked against stock nDPI, Zeek, Suricata, and Wireshark (tshark) rule sets by `bin/yipd/tests/run-multi-dpi-oracle.sh`. For the raw transport the nDPI check requires an Unknown flow with no VPN match and no obfuscated-traffic risk; it does not fail on the suspicious-entropy risk.
+- **Oracle Verification**: With `obf_psk` set, checked against stock nDPI, Wireshark (tshark), Suricata, Zeek, and Snort 3 rule sets by `bin/yipd/tests/run-multi-dpi-oracle.sh`. For the raw transport the nDPI check requires an Unknown flow with no VPN match and no obfuscated-traffic risk; it does not fail on the suspicious-entropy risk.
 
 > [!TIP]
 > **Clever Fox Tip: Blending Into the Shadows**

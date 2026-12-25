@@ -410,6 +410,11 @@ impl NatProber {
         self.result.as_ref()
     }
 
+    #[cfg(test)]
+    pub fn set_result_for_test(&mut self, r: NatResult) {
+        self.result = Some(r);
+    }
+
     /// Whether [`poll`](Self::poll) has anything to do: a run or recheck
     /// in progress, or one due to start.
     pub fn wants_poll(&self, now_ms: u64) -> bool {
@@ -2034,5 +2039,125 @@ mod tests {
         p_filt.phase = Phase::Filter;
         p_filt.next_phase(999, &no, &no);
         assert_eq!(p_filt.phase, Phase::Mapping);
+    }
+
+    #[test]
+    fn classify_covers_remaining_branches_and_predictability_guards() {
+        let s: SocketAddr = "198.51.100.1:4444".parse().unwrap();
+        let alt_ip: IpAddr = "198.51.100.2".parse().unwrap();
+        let ip: IpAddr = "203.0.113.5".parse().unwrap();
+        let ip2: IpAddr = "203.0.113.6".parse().unwrap();
+        let no = |_: SocketAddr| false;
+        let mk = |test: Test, mapped: Option<SocketAddr>| Probe {
+            test,
+            dst: s,
+            reply_from: s,
+            change: 0,
+            txid: [1; 8],
+            sent: 1,
+            next_ms: 0,
+            mapped,
+        };
+
+        // Line 770: only MapOtherBoth differs -> Mapping::Dependent
+        let mut p = NatProber::new();
+        p.set_server(Some(s), 0);
+        p.other_port = Some(4445);
+        p.other_ip = Some(alt_ip);
+        p.probes = vec![
+            mk(Test::Base, Some(SocketAddr::new(ip, 40_000))),
+            mk(Test::MapOtherBoth, Some(SocketAddr::new(ip, 40_001))),
+        ];
+        assert_eq!(p.classify(100, &no).0.mapping, Mapping::Dependent);
+
+        // Line 776: only MapOtherBoth matches -> Mapping::EndpointIndependent
+        p.probes[1].mapped = Some(SocketAddr::new(ip, 40_000));
+        assert_eq!(p.classify(100, &no).0.mapping, Mapping::EndpointIndependent);
+
+        // Line 781: other_port=Some, other_ip=None -> "no other IP address"
+        let mut p_no_ip = NatProber::new();
+        p_no_ip.set_server(Some(s), 0);
+        p_no_ip.other_port = Some(4445);
+        p_no_ip.other_ip = None;
+        p_no_ip.probes = vec![mk(Test::Base, Some(SocketAddr::new(ip, 40_000)))];
+        let r = p_no_ip.classify(100, &no).0;
+        assert_eq!(r.mapping, Mapping::Unknown);
+        assert!(r
+            .reason
+            .as_deref()
+            .unwrap_or("")
+            .contains("no other IP address"));
+
+        // Line 800: incomplete && mapping != Unknown -> "checked again soon";
+        // incomplete && mapping == Unknown -> does NOT say "checked again soon"
+        let mut p_inc = NatProber::new();
+        p_inc.set_server(Some(s), 0);
+        p_inc.other_port = Some(4445);
+        p_inc.other_ip = Some(alt_ip);
+        p_inc.probes = vec![
+            mk(Test::Base, Some(SocketAddr::new(ip, 40_000))),
+            mk(Test::MapOtherPort, Some(SocketAddr::new(ip, 40_001))),
+            mk(Test::MapOtherIp, None),
+        ];
+        let (r_known, inc1) = p_inc.classify(100, &no);
+        assert!(inc1);
+        assert!(r_known
+            .reason
+            .as_deref()
+            .unwrap_or("")
+            .contains("checked again soon"));
+        p_inc.probes[1].mapped = None;
+        let (r_unk, inc2) = p_inc.classify(100, &no);
+        assert!(inc2);
+        assert_eq!(r_unk.mapping, Mapping::Unknown);
+        assert!(!r_unk
+            .reason
+            .as_deref()
+            .unwrap_or("")
+            .contains("checked again soon"));
+
+        // Line 811: control unanswered + ChangePort unanswered + MapOtherPort answered -> Unknown filtering
+        let mut p_flt = NatProber::new();
+        p_flt.set_server(Some(s), 0);
+        p_flt.probes = vec![
+            mk(Test::Base, Some(SocketAddr::new(ip, 40_000))),
+            mk(Test::Control, None),
+            mk(Test::ChangePort, None),
+            mk(Test::MapOtherPort, Some(SocketAddr::new(ip, 40_000))),
+        ];
+        assert_eq!(p_flt.classify(100, &no).0.filtering, Filtering::Unknown);
+
+        // Line 860: EndpointIndependent with 2+ fresh samples -> port_delta is None
+        let mut p_ei = NatProber::new();
+        p_ei.set_server(Some(s), 0);
+        p_ei.probes = vec![
+            mk(Test::Base, Some(SocketAddr::new(ip, 40_000))),
+            mk(Test::MapOtherPort, Some(SocketAddr::new(ip, 40_000))),
+            mk(Test::MapOtherIp, Some(SocketAddr::new(ip, 40_000))),
+        ];
+        assert_eq!(p_ei.classify(100, &no).0.port_delta, None);
+
+        // Lines 870, 871, 876: 3 fresh samples failing one_ip / equal steps / d != 0 / d.abs() <= MAX_PREDICT_DELTA
+        for (ports, ips, label) in [
+            ([40_001, 40_002, 40_003], [ip, ip2, ip], "mixed ip"),
+            ([40_001, 40_002, 40_005], [ip, ip, ip], "uneven steps"),
+            ([40_001, 40_001, 40_001], [ip, ip, ip], "zero delta"),
+            (
+                [40_001, 40_101, 40_201],
+                [ip, ip, ip],
+                "delta > MAX_PREDICT_DELTA",
+            ),
+        ] {
+            let mut p_sym = NatProber::new();
+            p_sym.set_server(Some(s), 0);
+            p_sym.probes = vec![
+                mk(Test::Base, Some(SocketAddr::new(ip, 40_000))),
+                mk(Test::MapOtherPort, Some(SocketAddr::new(ips[0], ports[0]))),
+                mk(Test::MapOtherIp, Some(SocketAddr::new(ips[1], ports[1]))),
+                mk(Test::MapOtherBoth, Some(SocketAddr::new(ips[2], ports[2]))),
+            ];
+            let res = p_sym.classify(100, &no).0;
+            assert!(!res.predictable, "{label} must not be predictable");
+        }
     }
 }

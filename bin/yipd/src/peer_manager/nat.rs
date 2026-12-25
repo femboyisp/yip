@@ -4783,4 +4783,73 @@ mod tests {
         pm_u.peers[0].configured_endpoint = false;
         assert!(pm_u.nat_unreachable(0, &pn_empty, ep));
     }
+
+    #[test]
+    fn nat_classified_and_evaluate_and_spray_boundaries() {
+        let ep: SocketAddr = "198.51.100.50:51820".parse().unwrap();
+        let ip = ep.ip();
+
+        // Line 441: on_nat_classified with membership=None & Dependent -> does not publish
+        let (mut pm, _local, _peer_kp, _tag) = established_relay_pm(100);
+        pm.membership = None;
+        pm.nat.prober.set_result_for_test(crate::nat::NatResult {
+            nat_type: crate::nat::NatType::Symmetric,
+            mapping: crate::nat::Mapping::AddressAndPortDependent,
+            filtering: crate::nat::Filtering::AddressAndPortDependent,
+            mapped: Some(ep),
+            observations: vec![
+                SocketAddr::new(ip, 50_001),
+                SocketAddr::new(ip, 50_002),
+                SocketAddr::new(ip, 50_003),
+            ],
+            port_delta: Some(1),
+            predictable: true,
+            provisional: false,
+            reason: None,
+            at_ms: 0,
+        });
+        pm.on_nat_classified(1_000);
+        assert!(pm.nat.published.is_empty());
+
+        // Lines 935, 976, 996: nat_evaluate skips Established peers, re-sprays at exact PUNCH_MS,
+        // and retains sprayed entries < 2 * PUNCH_MS while pruning at == 2 * PUNCH_MS.
+        let (mut pm_e, _l, pk_e, _t) = established_relay_pm(100);
+        pm_e.peers[0].path.reset(0);
+        pm_e.peers[0].path.on_peer_candidate(ep, 100);
+        pm_e.nat.peers.insert(
+            pk_e.public,
+            super::PeerNat {
+                seen: Some(SocketAddr::new(ip, 50_000)),
+                signed: None,
+                obs: vec![
+                    SocketAddr::new(ip, 50_001),
+                    SocketAddr::new(ip, 50_002),
+                    SocketAddr::new(ip, 50_003),
+                ],
+                at_ms: 100,
+            },
+        );
+        // Established peer -> nat_evaluate returns early (line 935)
+        pm_e.nat_evaluate(0, 200);
+        assert!(pm_e.nat.spray.is_empty());
+
+        // Idle + Punching, sprayed at t=100; at exact t=100+PUNCH_MS re-sprays (line 976)
+        let punch_ms = crate::path::PUNCH_MS;
+        pm_e.peers[0].state = PeerSessionState::Idle;
+        pm_e.peers[0].path.reset(0);
+        pm_e.peers[0].path.on_peer_candidate(ep, 100 + punch_ms);
+        pm_e.nat.sprayed.insert(pk_e.public, 100);
+        let stale_pk = [0x55u8; 32];
+        let keep_pk = [0x66u8; 32];
+        let now = 100 + 2 * punch_ms;
+        pm_e.peers[0].path.reset(now);
+        pm_e.peers[0].path.on_peer_candidate(ep, now);
+        // stale_pk aged exactly 2 * PUNCH_MS -> pruned; keep_pk aged PUNCH_MS + 100 -> kept (kills `*` -> `+` and `<` -> `<=`)
+        pm_e.nat.sprayed.insert(stale_pk, now - 2 * punch_ms);
+        pm_e.nat.sprayed.insert(keep_pk, now - (punch_ms + 100));
+        pm_e.nat_evaluate(0, now);
+        assert!(!pm_e.nat.spray.is_empty());
+        assert!(!pm_e.nat.sprayed.contains_key(&stale_pk));
+        assert!(pm_e.nat.sprayed.contains_key(&keep_pk));
+    }
 }

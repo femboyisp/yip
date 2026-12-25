@@ -553,11 +553,15 @@ exclude_re = [
     #       gates a one-time diagnostic `eprintln!`.
     "bin/yipd/src/peer_manager/nat\\.rs:.*replace < with <= in PeerManager::nat_reopen",
     "bin/yipd/src/peer_manager/nat\\.rs:946:.*in PeerManager::nat_evaluate",
-    # 73. Batch 3 mutants (7) timeouts:
+    # 73. Batch 3 mutants (7) timeouts & equivalent exclusions:
     #     - `RoamState::fresh_id` (`delete !`) and `challenge_id` (`-> 0|1`)
     #       cause the unique-ID draw loop to spin until the 240 s timeout.
+    #     - `handle_data_or_control` line 1252 `tried == Some(idx) || !Established`
+    #       -> `&&`: equivalent because line 1261 immediately skips non-Established
+    #       peers, and retrying an already-failed `tried` peer fails `may_open` again.
     "bin/yipd/src/peer_manager/roam\\.rs:.*delete ! in RoamState::fresh_id",
     "bin/yipd/src/peer_manager/roam\\.rs:.*replace challenge_id -> u16 with (0|1)",
+    "bin/yipd/src/peer_manager/routing\\.rs:1252:.*replace \\|\\| with && in PeerManager::handle_data_or_control",
 ]
 
 skip_calls = ["reserve"]

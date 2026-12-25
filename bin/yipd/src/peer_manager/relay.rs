@@ -2829,6 +2829,44 @@ mod tests {
         let _ = pm.tick(100);
         assert_eq!(pm.peers[0].relay_track.relookup_ms, None);
     }
+
+    #[test]
+    fn finish_relayed_initiator_counts_pending_tun_tx_bytes_and_packets() {
+        let (mut pm, _local, _peer_kp, _tag) = established_relay_pm(100);
+        pm.num_shards = 2;
+        pm.crypto_workers = 1;
+        pm.peers[0].state = PeerSessionState::Idle;
+        pm.peers[0].tx_bytes = 0;
+        pm.peers[0].tx_packets = 0;
+        pm.peers[0].pending_tun = vec![vec![0x60u8; 40]];
+
+        let a = generate_keypair();
+        let b = generate_keypair();
+        let mut ini = yip_crypto::Handshake::initiator(&a.private, &b.public).unwrap();
+        let mut rsp = yip_crypto::Handshake::responder(&b.private).unwrap();
+        let m1 = ini.write_message(&[]).unwrap();
+        rsp.read_message(&m1).unwrap();
+        let m2 = rsp.write_message(&[]).unwrap();
+        ini.read_message(&m2).unwrap();
+        let cb = ini.channel_binding();
+        let (auth_key, hp_key) = crate::wire_glue::derive_wire_keys(&cb);
+        let (raw_send_key, raw_recv_key) = ini.raw_split_keys();
+        let (init_ctrl, resp_ctrl) = crate::control_codec::derive_control_keys(&auth_key);
+        let est = crate::handshake::Established {
+            session: ini.into_session().unwrap(),
+            auth_key,
+            hp_key,
+            raw_send_key,
+            raw_recv_key,
+            ctrl_codec: crate::control_codec::ControlCodec::new(init_ctrl, resp_ctrl),
+            ctrl_send_nonce: 0,
+            ctrl_replay: yip_crypto::ReplayWindow::new(),
+        };
+
+        let _ = pm.finish_relayed_initiator(0, None, est, Vec::new(), false, 1_000);
+        assert_eq!(pm.peers[0].tx_bytes, 40);
+        assert_eq!(pm.peers[0].tx_packets, 1);
+    }
 }
 
 #[cfg(test)]
