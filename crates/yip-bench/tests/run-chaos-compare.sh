@@ -216,7 +216,7 @@ declare -A PROFILE_TBF=(
 # none). netem-check.sh measures these, so the test checks the specs this
 # script runs, not copies of them.
 if [ "${1:-}" = "--list-profiles" ]; then
-    for p in $ALL_PROFILES; do
+    for p in $DEFAULT_PROFILES; do
         printf '%s\t%s\t%s\t%s\t%s\n' "$p" "${PROFILE_LOSS[$p]}" "${PROFILE_REORDER[$p]}" \
             "${PROFILE_NETEM[$p]}" "${PROFILE_TBF[$p]:--}"
     done
