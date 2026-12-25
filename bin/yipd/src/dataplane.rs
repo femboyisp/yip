@@ -1855,7 +1855,14 @@ impl DataPlane {
 
     /// Build every copy due at `now_ms` into `copy_out`.
     fn release_copies(&mut self, now_ms: u64) {
+        let mut df_read = false;
         while let Some(copy) = self.copy_line.pop_due(now_ms) {
+            // A copy goes with DF as its packet would now (#538): read once
+            // per release, and only when a copy is due.
+            if !df_read {
+                self.refresh_egress_df_clear();
+                df_read = true;
+            }
             self.emit_copy(copy, now_ms);
         }
     }
@@ -1889,7 +1896,7 @@ impl DataPlane {
             fate: oid,
             dst: self.peer_addr,
             bytes: pkt,
-            df_clear: false,
+            df_clear: self.egress_df_clear,
         });
     }
 
@@ -8058,6 +8065,39 @@ mod tests {
             .prepare_outbound_item(&[0x45u8; 100], 0, 40_001)
             .expect("item");
         assert!(!item.df_clear);
+    }
+
+    /// #547 with main's DF-clear hold: a copy leaves with DF as its packet
+    /// would when the copy goes, not when it was owed, whether this session
+    /// or another holds the peer.
+    #[test]
+    fn a_copy_goes_with_df_as_its_packet_would() {
+        let (mut a, mut b) = pair_for_black_hole();
+        report_large_lost(&mut a, &mut b, 64, 1416, 100);
+        let _ = run_df_clear_rounds(&mut a, &mut b, 100, 12);
+        assert!(a.df_clear);
+        // A retransmission at `at` + 100 owes one copy.
+        let owe = |c: &mut DataPlane, d: &mut DataPlane, at: u64| {
+            stock_retx(c, 1, at);
+            c.rtt.on_send(1, at);
+            assert_eq!(feed_report(c, d, 1, vec![0], at + 100), 1, "retransmitted");
+        };
+        let take = |c: &mut DataPlane, at: u64| {
+            let mut out = Vec::new();
+            c.take_copies(at + 100 + ONE_COPY, &mut out);
+            assert_eq!(out.len(), 1, "its copy");
+            out[0].df_clear
+        };
+        let (mut c, mut d) = dataplane_pair(TunnelMode::L3Tun, false);
+        c.peer_addr = a.peer_addr;
+        owe(&mut c, &mut d, 1_000);
+        assert!(take(&mut c, 1_000), "held by another session");
+        // Owed while held, sent after the hold ended: DF set again.
+        let (mut e, mut f) = dataplane_pair(TunnelMode::L3Tun, false);
+        e.peer_addr = a.peer_addr;
+        owe(&mut e, &mut f, 50_000);
+        a.df_clear_recovered();
+        assert!(!take(&mut e, 50_000), "released before the copy went");
     }
 
     /// A recovery is counted when the peer leaves the held set: while
