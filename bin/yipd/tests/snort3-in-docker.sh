@@ -22,10 +22,12 @@ for arg in "$@"; do
     if [ "$prev" = "-l" ]; then
         case "$arg" in
             /*)
-                if [ -d "$arg" ]; then
+                dir="${arg%/}"
+                [ -z "$dir" ] && dir="/"
+                if [ -d "$dir" ]; then
                     case " $mounts " in
-                        *" -v $arg:"*) ;;
-                        *) mounts="$mounts -v $arg:$arg" ;;
+                        *" -v $dir:"*) ;;
+                        *) mounts="$mounts -v $dir:$dir" ;;
                     esac
                 fi
                 ;;
@@ -38,10 +40,12 @@ done
 for arg in "$@"; do
     case "$arg" in
         /*)
-            if [ -d "$arg" ]; then
-                dir="$arg"
+            clean="${arg%/}"
+            [ -z "$clean" ] && clean="/"
+            if [ -d "$clean" ]; then
+                dir="$clean"
             else
-                dir=$(dirname -- "$arg")
+                dir=$(dirname -- "$clean")
             fi
             case " $mounts " in
                 *" -v $dir:"*) ;; # already mounted (docker rejects duplicates)

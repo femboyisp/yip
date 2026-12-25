@@ -378,11 +378,44 @@ assert_eq "eval_snort tls PASS" "PASS (0 alerts, ssl)" "$res"
 
 mkdir -p "$TMP_TEST_DIR/snort_tls_fail_no_ssl"
 cat > "$TMP_TEST_DIR/snort_tls_fail_no_ssl/snort.log" <<'EOF'
+daq
+                  packets: 12
 tcp
+                  packets: 12
                   sessions: 1
 EOF
 res="$(eval_snort "tls" "dummy.pcap" "$TMP_TEST_DIR/snort_tls_fail_no_ssl")"
-assert_match "eval_snort tls FAIL when ssl missing" "^FAIL.*ssl" "$res"
+assert_match "eval_snort tls FAIL when ssl missing (even with generic packets)" "^FAIL.*ssl" "$res"
+
+mkdir -p "$TMP_TEST_DIR/snort_obf_fail_proto"
+cat > "$TMP_TEST_DIR/snort_obf_fail_proto/snort.log" <<'EOF'
+ssl
+             client_hello: 1
+EOF
+res="$(eval_snort "raw-obf" "dummy.pcap" "$TMP_TEST_DIR/snort_obf_fail_proto")"
+assert_match "eval_snort raw-obf FAIL on unexpected protocol" "^FAIL.*unexpected protocol" "$res"
+
+mkdir -p "$TMP_TEST_DIR/snort_generic_alert"
+cat > "$TMP_TEST_DIR/snort_generic_alert/snort.log" <<'EOF'
+udp
+EOF
+cat > "$TMP_TEST_DIR/snort_generic_alert/alert_json.txt" <<'EOF'
+{"gid":1,"sid":1000002,"msg":"Suspicious malformed packet"}
+EOF
+res="$(eval_snort "quic" "dummy.pcap" "$TMP_TEST_DIR/snort_generic_alert")"
+assert_match "eval_snort FAIL on generic alert" "^FAIL.*Snort3 alert" "$res"
+
+mkdir -p "$TMP_TEST_DIR/snort_empty"
+: > "$TMP_TEST_DIR/snort_empty/snort.log"
+res="$(eval_snort "raw-obf" "dummy.pcap" "$TMP_TEST_DIR/snort_empty")"
+assert_match "eval_snort FAIL on empty output" "^FAIL.*output not generated" "$res"
+
+mkdir -p "$TMP_TEST_DIR/snort_error"
+cat > "$TMP_TEST_DIR/snort_error/snort.log" <<'EOF'
+ERROR: /tmp/snort.lua:3: syntax error near 'wizard'
+EOF
+res="$(eval_snort "raw-obf" "dummy.pcap" "$TMP_TEST_DIR/snort_error")"
+assert_match "eval_snort FAIL on ERROR line" "^FAIL.*fatal" "$res"
 
 mkdir -p "$TMP_TEST_DIR/snort_relay_pass"
 cat > "$TMP_TEST_DIR/snort_relay_pass/snort.log" <<'EOF'

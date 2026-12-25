@@ -1441,7 +1441,14 @@ alert_json = {
 LUA
             # Use --snaplen 65535 so veth TSO/GSO TCP segments (>1514 B) are not
             # truncated and discarded by the pcap DAQ before stream reassembly.
-            "$snort_bin" -c "$cfg_file" -r "$abs_pcap" -l "$abs_dir" -k none --snaplen 65535 > "$log_file" 2>&1 || true
+            # Run from $abs_dir so containerized wrappers do not mount the repo
+            # checkout read-write.
+            local snort_rc=0
+            (cd "$abs_dir" && "$snort_bin" -c "$cfg_file" -r "$abs_pcap" -l "$abs_dir" -k none --snaplen 65535) > "$log_file" 2>&1 || snort_rc=$?
+            if [ "$snort_rc" -ne 0 ]; then
+                echo "FAIL (snort3 exited $snort_rc)"
+                return 0
+            fi
         else
             echo "SKIP (snort3 missing)"
             return 0
@@ -1453,7 +1460,7 @@ LUA
         return 0
     fi
 
-    if [ -f "$log_file" ] && grep -qiE '^FATAL:|Fatal Error|caught fatal signal' "$log_file" 2>/dev/null; then
+    if [ -f "$log_file" ] && grep -qiE '^(FATAL|ERROR):|Fatal Error|caught fatal signal' "$log_file" 2>/dev/null; then
         echo "FAIL (snort3 fatal error)"
         return 0
     fi
@@ -1487,7 +1494,7 @@ LUA
             ;;
         tls|relay)
             # SSL/TLS inspector must have seen at least one ClientHello / SSL packet
-            if [ -f "$log_file" ] && grep -qiE '^\s*(client_hello|ssl_packets|packets):\s*[1-9]|^ssl$' "$log_file" 2>/dev/null; then
+            if [ -f "$log_file" ] && grep -qiE '^\s*(client_hello|ssl_packets):\s*[1-9]|^ssl$' "$log_file" 2>/dev/null; then
                 echo "PASS (0 alerts, ssl)"
             else
                 echo "FAIL (ssl not identified by Snort3)"
