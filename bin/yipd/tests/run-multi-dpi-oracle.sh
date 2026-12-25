@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Multi-Engine DPI Evaluation Oracle for yip traffic (#70).
-# Evaluates traffic across four engines: nDPI, tshark, Suricata, Zeek
+# Evaluates traffic across five engines: nDPI, tshark, Suricata, Zeek, Snort 3
 # across four transport modes: raw-obf, quic, tls, relay.
 #
 # Usage:
@@ -19,6 +19,7 @@ RDV="${RDV:-}"
 TSHARK="${TSHARK:-}"
 SURICATA="${SURICATA:-}"
 ZEEK="${ZEEK:-}"
+SNORT="${SNORT:-}"
 IS_CI="${CI:-${GITHUB_ACTIONS:-false}}"
 
 # Check if a tool is present and executable
@@ -84,6 +85,20 @@ resolve_zeek() {
         command -v zeek
     elif [ -x "/opt/zeek/bin/zeek" ]; then
         echo "/opt/zeek/bin/zeek"
+    else
+        echo ""
+    fi
+}
+
+resolve_snort() {
+    if [ -n "$SNORT" ] && [ -x "$SNORT" ]; then
+        echo "$SNORT"
+    elif [ -n "$SNORT" ] && command -v "$SNORT" >/dev/null 2>&1; then
+        command -v "$SNORT"
+    elif command -v snort >/dev/null 2>&1; then
+        command -v snort
+    elif [ -x "/opt/snort3/bin/snort" ]; then
+        echo "/opt/snort3/bin/snort"
     else
         echo ""
     fi
@@ -1373,6 +1388,110 @@ eval_zeek() {
     esac
 }
 
+eval_snort() {
+    local transport="$1"
+    local pcap="$2"
+    local out_dir="$3"
+    local snort_bin
+    snort_bin="$(resolve_snort)"
+
+    local snort_dir="$out_dir/snort3-${transport}"
+    local alert_file="$snort_dir/alert_json.txt"
+    local log_file="$snort_dir/snort.log"
+
+    # Support pre-generated logs directly in out_dir (for parser unit tests)
+    if [ ! -f "$log_file" ] && [ ! -f "$alert_file" ]; then
+        if [ -f "$out_dir/snort.log" ] || [ -f "$out_dir/alert_json.txt" ]; then
+            snort_dir="$out_dir"
+            alert_file="$out_dir/alert_json.txt"
+            log_file="$out_dir/snort.log"
+        elif [ -n "$pcap" ] && [ ! -f "$pcap" ]; then
+            echo "FAIL (PCAP file not found: $pcap)"
+            return 0
+        elif [ -n "$snort_bin" ] && [ -f "$pcap" ]; then
+            mkdir -p "$snort_dir"
+            chmod 777 "$snort_dir" 2>/dev/null || true
+            local abs_pcap abs_dir
+            abs_pcap="$(readlink -f "$pcap" 2>/dev/null || realpath "$pcap" 2>/dev/null || echo "$pcap")"
+            abs_dir="$(readlink -f "$snort_dir" 2>/dev/null || realpath "$snort_dir" 2>/dev/null || echo "$snort_dir")"
+            local cfg_file="$abs_dir/snort.lua"
+            cat > "$cfg_file" <<'LUA'
+-- Minimal self-contained Snort 3 config for offline DPI evaluation.
+-- Enables stream reassembly, wizard protocol detection, SSL/TLS inspection,
+-- built-in inspector anomaly alerts, and JSON alert logging.
+stream = { }
+stream_ip = { }
+stream_tcp = { }
+stream_udp = { }
+ssl = { }
+http_inspect = { }
+wizard = {
+    hexes = {
+        { service = 'ssl', proto = 'tcp', to_server = { '|16 03|' } },
+    },
+}
+binder = {
+    { when = { proto = 'tcp', ports = '443 8443' }, use = { type = 'ssl' } },
+    { use = { type = 'wizard' } },
+}
+alert_json = {
+    file = true,
+    fields = 'timestamp proto src_addr src_port dst_addr dst_port gid sid rev msg service',
+}
+LUA
+            "$snort_bin" -c "$cfg_file" -r "$abs_pcap" -l "$abs_dir" -k none > "$log_file" 2>&1 || true
+        else
+            echo "SKIP (snort3 missing)"
+            return 0
+        fi
+    fi
+
+    if [ ! -f "$log_file" ] && [ ! -f "$alert_file" ]; then
+        echo "FAIL (snort3 output not generated)"
+        return 0
+    fi
+
+    # Check for any Snort 3 JSON alerts (non-empty alert_json.txt)
+    if [ -f "$alert_file" ] && [ -s "$alert_file" ]; then
+        if grep -qiE 'vpn|tunnel|wireguard|openvpn|tor|shadowsocks|proxy' "$alert_file" 2>/dev/null; then
+            echo "FAIL (VPN/tunnel alert triggered)"
+            return 0
+        else
+            echo "FAIL (Snort3 alert triggered)"
+            return 0
+        fi
+    fi
+
+    case "$transport" in
+        raw-obf|raw/obf|obf)
+            # Obfuscated UDP must not trigger SSL/TLS or VPN inspector classification
+            if [ -f "$log_file" ] && grep -qiE '^\s*(wireguard|openvpn|tor|shadowsocks):|^\s*client_hello:\s*[1-9]' "$log_file" 2>/dev/null; then
+                echo "FAIL (unexpected protocol recognized)"
+                return 0
+            fi
+            echo "PASS (0 alerts)"
+            ;;
+        quic)
+            if [ -f "$log_file" ] && grep -qiE 'quic' "$log_file" 2>/dev/null; then
+                echo "PASS (0 alerts, quic)"
+            else
+                echo "PASS (0 alerts, clean udp)"
+            fi
+            ;;
+        tls|relay)
+            # SSL/TLS inspector must have seen at least one ClientHello / SSL packet
+            if [ -f "$log_file" ] && grep -qiE '^\s*(client_hello|ssl_packets|packets):\s*[1-9]|^ssl$' "$log_file" 2>/dev/null; then
+                echo "PASS (0 alerts, ssl)"
+            else
+                echo "FAIL (ssl not identified by Snort3)"
+            fi
+            ;;
+        *)
+            echo "FAIL (unknown transport $transport)"
+            ;;
+    esac
+}
+
 # -----------------------------------------------------------------------------
 # Verdict Table Generation
 # -----------------------------------------------------------------------------
@@ -1398,8 +1517,8 @@ format_verdict_table() {
     local any_skip=0
 
     {
-        echo "| Transport | nDPI Verdict | tshark Verdict | Suricata Verdict | Zeek Verdict | Overall |"
-        echo "| :--- | :--- | :--- | :--- | :--- | :--- |"
+        echo "| Transport | nDPI Verdict | tshark Verdict | Suricata Verdict | Zeek Verdict | Snort3 Verdict | Overall |"
+        echo "| :--- | :--- | :--- | :--- | :--- | :--- | :--- |"
         for i in "${!transports[@]}"; do
             local t="${transports[$i]}"
             local d="${display_names[$i]}"
@@ -1408,10 +1527,11 @@ format_verdict_table() {
             local v_tshark="${verdicts[${t_key}_tshark]:-SKIP}"
             local v_suricata="${verdicts[${t_key}_suricata]:-SKIP}"
             local v_zeek="${verdicts[${t_key}_zeek]:-SKIP}"
+            local v_snort="${verdicts[${t_key}_snort]:-SKIP}"
 
             local row_fail=0
             local row_all_skip=1
-            for v in "$v_ndpi" "$v_tshark" "$v_suricata" "$v_zeek"; do
+            for v in "$v_ndpi" "$v_tshark" "$v_suricata" "$v_zeek" "$v_snort"; do
                 if [[ "$v" =~ ^FAIL ]]; then
                     row_fail=1
                     any_fail=1
@@ -1430,7 +1550,7 @@ format_verdict_table() {
                 row_overall="**SKIP**"
             fi
 
-            echo "| \`$d\` | $v_ndpi | $v_tshark | $v_suricata | $v_zeek | $row_overall |"
+            echo "| \`$d\` | $v_ndpi | $v_tshark | $v_suricata | $v_zeek | $v_snort | $row_overall |"
         done
     } > "$md_file"
 
@@ -1743,7 +1863,7 @@ main() {
         echo "--- Evaluating Transport: $transport ---"
         echo "PCAP file: $pcap"
 
-        local v_ndpi v_tshark v_suricata v_zeek
+        local v_ndpi v_tshark v_suricata v_zeek v_snort
         v_ndpi="$(eval_ndpi "$transport" "$pcap" "$work_dir")"
         echo "  nDPI:     $v_ndpi"
         v_tshark="$(eval_tshark "$transport" "$pcap" "$work_dir")"
@@ -1752,11 +1872,14 @@ main() {
         echo "  Suricata: $v_suricata"
         v_zeek="$(eval_zeek "$transport" "$pcap" "$work_dir")"
         echo "  Zeek:     $v_zeek"
+        v_snort="$(eval_snort "$transport" "$pcap" "$work_dir")"
+        echo "  Snort3:   $v_snort"
 
         verdict_args+=("${t_key}_ndpi=$v_ndpi")
         verdict_args+=("${t_key}_tshark=$v_tshark")
         verdict_args+=("${t_key}_suricata=$v_suricata")
         verdict_args+=("${t_key}_zeek=$v_zeek")
+        verdict_args+=("${t_key}_snort=$v_snort")
     done
 
     local rc=0

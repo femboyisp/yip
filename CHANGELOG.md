@@ -147,6 +147,8 @@ All notable changes to this project are documented here, following
   - Fixed a `tokio::select!` cancel-safety bug in `yip-ca serve`'s signer connection loop by splitting read and write halves.
 
 ### Added
+- **Snort 3 Multi-Engine DPI Verification (`bin/yipd/tests`, `.github/workflows/integration.yml`).**
+  - Added Snort 3 (via digest-pinned `ciscotalos/snort3` wrapper `bin/yipd/tests/snort3-in-docker.sh`) as a fifth DPI oracle alongside nDPI, tshark, Suricata, and Zeek in `run-multi-dpi-oracle.sh`, with parser unit tests in `test-multi-dpi-oracle-parsers.sh`.
 - **The Host's DNS Settings Go Back When yipd Stops, or at the Next Start After a Crash; the DNS Stub Is Off by Default (`bin/yipd`, `crates/yip-dns`, `crates/yip-io`).** Fixes to the DNS stub and OS DNS manager below, which no release has yet.
   - Every event loop (poll, io_uring, pipeline, sharded, QUIC, TLS, relay) now stops on `SIGTERM` and `SIGINT` and undoes what `yipd` changed on the host. The process ends within 45 s (`openresolv` may wait 10 s for its lock), usually at once, and always at once on a second signal. The XDP program is detached before the DNS settings are restored. Before, only `driver=xdp` handled them, so a stop left `/etc/resolv.conf` pointing at a stub that was gone. The exit status of a normal stop is now 0.
   - `SIGHUP` reloads the configuration, as the documentation said. Before, it ended the daemon.

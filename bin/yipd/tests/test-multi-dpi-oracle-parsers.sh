@@ -336,6 +336,63 @@ res="$(eval_zeek "relay" "dummy.pcap" "$TMP_TEST_DIR/zeek_relay_pass")"
 assert_eq "eval_zeek relay PASS" "PASS (0 notices, ssl)" "$res"
 
 # -----------------------------------------------------------------------------
+# 5b. Snort 3 Evaluator Parser Tests
+# -----------------------------------------------------------------------------
+echo "[Test Suite 5b] Snort 3 Evaluator Parser"
+
+mkdir -p "$TMP_TEST_DIR/snort_obf_pass"
+cat > "$TMP_TEST_DIR/snort_obf_pass/snort.log" <<'EOF'
+--------------------------------------------------
+udp
+                  packets: 42
+EOF
+res="$(eval_snort "raw-obf" "dummy.pcap" "$TMP_TEST_DIR/snort_obf_pass")"
+assert_eq "eval_snort raw-obf PASS" "PASS (0 alerts)" "$res"
+
+mkdir -p "$TMP_TEST_DIR/snort_obf_fail_vpn"
+cat > "$TMP_TEST_DIR/snort_obf_fail_vpn/snort.log" <<'EOF'
+udp
+EOF
+cat > "$TMP_TEST_DIR/snort_obf_fail_vpn/alert_json.txt" <<'EOF'
+{"gid":1,"sid":1000001,"msg":"WireGuard VPN handshake detected"}
+EOF
+res="$(eval_snort "raw-obf" "dummy.pcap" "$TMP_TEST_DIR/snort_obf_fail_vpn")"
+assert_match "eval_snort raw-obf FAIL on VPN alert" "^FAIL.*VPN/tunnel" "$res"
+
+mkdir -p "$TMP_TEST_DIR/snort_quic_pass"
+cat > "$TMP_TEST_DIR/snort_quic_pass/snort.log" <<'EOF'
+udp
+                  packets: 20
+EOF
+res="$(eval_snort "quic" "dummy.pcap" "$TMP_TEST_DIR/snort_quic_pass")"
+assert_eq "eval_snort quic PASS" "PASS (0 alerts, clean udp)" "$res"
+
+mkdir -p "$TMP_TEST_DIR/snort_tls_pass"
+cat > "$TMP_TEST_DIR/snort_tls_pass/snort.log" <<'EOF'
+ssl
+                  packets: 12
+             client_hello: 1
+EOF
+res="$(eval_snort "tls" "dummy.pcap" "$TMP_TEST_DIR/snort_tls_pass")"
+assert_eq "eval_snort tls PASS" "PASS (0 alerts, ssl)" "$res"
+
+mkdir -p "$TMP_TEST_DIR/snort_tls_fail_no_ssl"
+cat > "$TMP_TEST_DIR/snort_tls_fail_no_ssl/snort.log" <<'EOF'
+tcp
+                  sessions: 1
+EOF
+res="$(eval_snort "tls" "dummy.pcap" "$TMP_TEST_DIR/snort_tls_fail_no_ssl")"
+assert_match "eval_snort tls FAIL when ssl missing" "^FAIL.*ssl" "$res"
+
+mkdir -p "$TMP_TEST_DIR/snort_relay_pass"
+cat > "$TMP_TEST_DIR/snort_relay_pass/snort.log" <<'EOF'
+ssl
+             client_hello: 2
+EOF
+res="$(eval_snort "relay" "dummy.pcap" "$TMP_TEST_DIR/snort_relay_pass")"
+assert_eq "eval_snort relay PASS" "PASS (0 alerts, ssl)" "$res"
+
+# -----------------------------------------------------------------------------
 # 6. Verdict Table & Exit Code Tests
 # -----------------------------------------------------------------------------
 echo "[Test Suite 6] Verdict Table Formatting & Exit Code"
@@ -349,25 +406,29 @@ all_pass_args=(
     "raw_obf_tshark=PASS (Data/UDP)"
     "raw_obf_suricata=PASS (0 alerts)"
     "raw_obf_zeek=PASS (0 notices)"
+    "raw_obf_snort=PASS (0 alerts)"
     "quic_ndpi=PASS (QUIC)"
     "quic_tshark=PASS (quic)"
     "quic_suricata=PASS (0 alerts, quic)"
     "quic_zeek=PASS (0 notices, quic)"
+    "quic_snort=PASS (0 alerts, clean udp)"
     "tls_ndpi=PASS (TLS+SNI)"
     "tls_tshark=PASS (tls+SNI)"
     "tls_suricata=PASS (0 alerts, tls)"
     "tls_zeek=PASS (0 notices, ssl)"
+    "tls_snort=PASS (0 alerts, ssl)"
     "relay_ndpi=PASS (TLS Front)"
     "relay_tshark=PASS (tls+SNI)"
     "relay_suricata=PASS (0 alerts)"
     "relay_zeek=PASS (0 notices, ssl)"
+    "relay_snort=PASS (0 alerts, ssl)"
 )
 
 IS_CI="false"
 format_verdict_table "$TABLE_DIR" "${all_pass_args[@]}" >/dev/null
 rc=$?
 assert_eq "format_verdict_table returns 0 on all PASS" "0" "$rc"
-grep -q "\`raw/obf\` | PASS (Unknown) | PASS (Data/UDP) | PASS (0 alerts) | PASS (0 notices) | \*\*PASS\*\*" "$TABLE_DIR/verdict-summary.md"
+grep -q "\`raw/obf\` | PASS (Unknown) | PASS (Data/UDP) | PASS (0 alerts) | PASS (0 notices) | PASS (0 alerts) | \*\*PASS\*\*" "$TABLE_DIR/verdict-summary.md"
 assert_eq "Markdown table contains valid raw/obf PASS row" "0" "$?"
 
 # 6.2 One FAIL
@@ -378,7 +439,7 @@ format_verdict_table "$TABLE_DIR" "${one_fail_args[@]}" >/dev/null
 rc=$?
 set -e
 assert_eq "format_verdict_table returns 1 on cell FAIL" "1" "$rc"
-grep -q "\`raw/obf\` | FAIL (VPN detected) | PASS (Data/UDP) | PASS (0 alerts) | PASS (0 notices) | \*\*FAIL\*\*" "$TABLE_DIR/verdict-summary.md"
+grep -q "\`raw/obf\` | FAIL (VPN detected) | PASS (Data/UDP) | PASS (0 alerts) | PASS (0 notices) | PASS (0 alerts) | \*\*FAIL\*\*" "$TABLE_DIR/verdict-summary.md"
 assert_eq "Markdown table contains FAIL row" "0" "$?"
 
 # 6.3 Missing tool / SKIP in CI mode
