@@ -244,6 +244,8 @@ mod tests {
             BertTransport::parse("udp0"),
             Some(BertTransport::ZeroChecksum)
         );
+        assert_eq!(BertTransport::ZeroChecksum.name(), "udp0");
+        assert_eq!(BertTransport::UdpLite.name(), "udplite");
         assert_eq!(BertTransport::parse("tcp"), None);
     }
 

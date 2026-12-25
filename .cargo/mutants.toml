@@ -397,6 +397,29 @@ exclude_re = [
     "bin/yipd/src/control\\.rs:.*replace run_cli_top -> Result<\\(\\), CliError> with ",
     # 54. Zeroizing Drop on Config (#484, same as #42/#43/#44: erases freed memory).
     "bin/yipd/src/config\\.rs:.*replace <impl Drop for Config>::drop with \\(\\)",
+    # 55. #557 BERT equivalent / timeout / process-global-env exclusions:
+    #     - `udp_gso_allowed`: OnceLock over `YIP_UDP_GSO` env var; initialized
+    #       to `true` by other parallel yip-io tests.
+    #     - `prbs.rs`: `s &= s - 1` bit-clearing loops spin to 240 s timeout;
+    #       `Lfsr::step` and `PacketPattern::fill` `|` -> `^` act on disjoint
+    #       bit positions (`(v << 1) | bit`).
+    #     - `stats.rs`: `solve_decreasing` `>` -> `>=` and the `hi` bisection
+    #       upper-bracket arithmetic in `poisson_{upper,lower}_95` converge to
+    #       the identical root after 200 iterations; `Tally::report` loop
+    #       mutations spin to 240 s timeout.
+    "crates/yip-io/src/gso\\.rs:.*in udp_gso_allowed",
+    "bin/yipd/src/bert/prbs\\.rs:.*in (Matrix::apply|PacketPattern::state_at)",
+    "bin/yipd/src/bert/prbs\\.rs:.*replace \\| with \\^ in (Lfsr::step|PacketPattern::fill)",
+    "bin/yipd/src/bert/stats\\.rs:.*replace > with >= in solve_decreasing",
+    "bin/yipd/src/bert/stats\\.rs:(43|57):.*in poisson_(upper|lower)_95",
+    "bin/yipd/src/bert/stats\\.rs:(229|232|237):.*in Tally::report",
+    #     - `main.rs` `run_client_subcommand` `subcmd == "bert"`: installs a
+    #       process SIGINT handler in the real CLI binary entrypoint.
+    #     - `bert/run.rs` `sender` and `receiver`: real-time wall-clock pacing /
+    #       drain thread loops exercised by `a_loopback_test_counts_every_packet_clean`
+    #       and `run-netns-bert.sh` (`/` -> `*` in sender spins to 240 s timeout).
+    "bin/yipd/src/main\\.rs:.*replace == with != in run_client_subcommand",
+    "bin/yipd/src/bert/run\\.rs:.*in (sender|receiver)",
 ]
 
 skip_calls = ["reserve"]

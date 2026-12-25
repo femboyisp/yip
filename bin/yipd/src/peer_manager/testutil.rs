@@ -809,6 +809,17 @@ pub(super) fn established_relay_pm(
     (pm, local, peer_kp, OLD_TAG)
 }
 
+pub(crate) fn established_direct_pm(
+    rekey_interval_ms: u64,
+    endpoint: SocketAddr,
+) -> (PeerManager, yip_crypto::Keypair, yip_crypto::Keypair, u64) {
+    let (mut pm, local, peer_kp, tag) = established_relay_pm(rekey_interval_ms);
+    pm.peers[0].relay = false;
+    pm.peers[0].endpoint = Some(endpoint);
+    pm.peers[0].path_kind = Some(PathKind::Direct);
+    (pm, local, peer_kp, tag)
+}
+
 /// Wrap `payload` (raw handshake bytes) as a `RelayDeliver` datagram from
 /// `src_kp`, as the server would forward it — the input side of the
 /// relay tests below, mirroring `anti_hijack_established_peer_ignores_relayed_handshake_init`.

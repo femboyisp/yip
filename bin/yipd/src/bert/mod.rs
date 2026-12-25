@@ -239,6 +239,7 @@ struct Outgoing {
     /// have not raised it.
     received: u64,
     stale_notes: u32,
+    abort_replies: u32,
     error: Option<String>,
     report: Option<BertReport>,
 }
@@ -271,6 +272,8 @@ struct Incoming {
     receiver: Option<Sender<Cmd>>,
     report: Option<BertReport>,
     done_ms: Option<u64>,
+    /// Whether `Cmd::Finish` was already handed to the receiver thread.
+    finish_sent: bool,
     /// Replies sent for this test besides progress notes.
     replies: u32,
 }
@@ -406,6 +409,7 @@ impl Bert {
             last_progress_ms: now_ms,
             received: 0,
             stale_notes: 0,
+            abort_replies: 0,
             error: None,
             report: None,
         };
@@ -490,12 +494,15 @@ impl Bert {
                             let report = Box::new(r);
                             self.send(peer, BertMsg::Report { id, report });
                         }
-                    } else if let Some(rx) = &inc.receiver {
-                        let _ = rx.send(Cmd::Finish {
-                            sent,
-                            elapsed_ms,
-                            send_errors,
-                        });
+                    } else if !inc.finish_sent {
+                        if let Some(rx) = &inc.receiver {
+                            inc.finish_sent = true;
+                            let _ = rx.send(Cmd::Finish {
+                                sent,
+                                elapsed_ms,
+                                send_errors,
+                            });
+                        }
                     }
                 }
             }
@@ -656,6 +663,7 @@ impl Bert {
             receiver: Some(cmd_tx),
             report: None,
             done_ms: None,
+            finish_sent: false,
             replies: 1,
         });
         // A test that is accepted was not refused: let its end be refused
@@ -671,13 +679,18 @@ impl Bert {
                 if t.phase != BertPhase::Negotiating || t.sender.is_some() {
                     return;
                 }
-                // The peer may only lower what was asked.
+                // The peer may only lower what was asked, and must keep a valid
+                // non-zero rate/duration (>= 1 packet/s) so the sender never
+                // divides by zero.
                 let asked = t.params;
                 let ok = params.pattern == asked.pattern
                     && params.transport == asked.transport
                     && params.payload_len == asked.payload_len
+                    && params.rate_kbps > 0
                     && params.rate_kbps <= asked.rate_kbps
+                    && params.duration_ms > 0
                     && params.duration_ms <= asked.duration_ms
+                    && stats::packets_per_sec(&params) >= 1.0
                     && port != 0;
                 if !ok {
                     return self.fail(
@@ -731,8 +744,12 @@ impl Bert {
             BertMsg::Progress { id, received } => {
                 if t.phase == BertPhase::Failed {
                     // Our Abort was lost: the peer still holds its slot.
-                    let (peer, reason) = (t.peer, t.error.clone().unwrap_or_default());
-                    return self.send(peer, BertMsg::Abort { id, reason });
+                    if t.abort_replies < MAX_REPLIES {
+                        t.abort_replies += 1;
+                        let (peer, reason) = (t.peer, t.error.clone().unwrap_or_default());
+                        self.send(peer, BertMsg::Abort { id, reason });
+                    }
+                    return;
                 }
                 if t.phase != BertPhase::Running {
                     return;

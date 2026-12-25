@@ -321,21 +321,24 @@ pub fn receiver(
     let mut last_probe_note: Option<Instant> = None;
     let mut last_progress = t0;
     loop {
-        match cmds.try_recv() {
-            Ok(Cmd::Abort) | Err(TryRecvError::Disconnected) => return,
-            Ok(Cmd::Finish {
-                sent,
-                elapsed_ms,
-                send_errors,
-            }) => {
-                if finish.is_none() {
-                    finish = Some((sent, elapsed_ms, send_errors));
-                    let now = Instant::now();
-                    finish_at = Some(now);
-                    drain_cap = Some(now + DRAIN_MAX);
+        loop {
+            match cmds.try_recv() {
+                Ok(Cmd::Abort) | Err(TryRecvError::Disconnected) => return,
+                Ok(Cmd::Finish {
+                    sent,
+                    elapsed_ms,
+                    send_errors,
+                }) => {
+                    if finish.is_none() {
+                        finish = Some((sent, elapsed_ms, send_errors));
+                        let now = Instant::now();
+                        finish_at = Some(now);
+                        drain_cap = Some(now + DRAIN_MAX);
+                    }
                 }
+                Ok(Cmd::Start) => {}
+                Err(TryRecvError::Empty) => break,
             }
-            Ok(Cmd::Start) | Err(TryRecvError::Empty) => {}
         }
         let now = Instant::now();
         if !probed && now >= probe_by {
@@ -373,9 +376,12 @@ pub fn receiver(
         if canonical(from.ip()) != peer_ip {
             continue;
         }
-        last_heard = Instant::now();
+        let got = packet::classify(&buf[..n], id, len);
+        if !matches!(got, Received::Other) {
+            last_heard = Instant::now();
+        }
         account(
-            packet::classify(&buf[..n], id, len),
+            got,
             &pattern,
             bits_per_packet,
             count_header,
@@ -719,5 +725,31 @@ mod tests {
         assert_eq!(r.packets_errored, 1, "seq 1 only");
         assert_eq!(r.bit_errors, 1);
         assert_eq!(r.bits_tested, 4 * (200 - 48) * 8);
+    }
+
+    #[test]
+    fn nic_snapshot_reads_linux_interfaces_and_deltas_require_increase() {
+        #[cfg(target_os = "linux")]
+        {
+            let snap = nic_snapshot().expect("/sys/class/net readable on Linux");
+            assert!(
+                !snap.contains_key("lo"),
+                "loopback must be skipped: {snap:?}"
+            );
+            assert!(
+                !snap.is_empty() && !snap.contains_key("") && !snap.contains_key("xyzzy"),
+                "expected real non-loopback interfaces in {snap:?}"
+            );
+        }
+        let mut before = HashMap::new();
+        before.insert("eth0".to_string(), (10, 5));
+        let mut after_wrap = HashMap::new();
+        after_wrap.insert("eth0".to_string(), (9, 5));
+        assert!(nic_deltas(&before, &after_wrap).is_empty());
+        let mut after_inc = HashMap::new();
+        after_inc.insert("eth0".to_string(), (12, 6));
+        let deltas = nic_deltas(&before, &after_inc);
+        assert_eq!(deltas.len(), 1);
+        assert_eq!((deltas[0].rx_crc_errors, deltas[0].rx_frame_errors), (2, 1));
     }
 }

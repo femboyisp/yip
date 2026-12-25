@@ -128,3 +128,88 @@ impl PeerManager {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::super::testutil::*;
+    use super::*;
+    use crate::bert::BertPolicy;
+    use yip_proto::bert::{BertPattern, BertTransport};
+
+    fn test_params() -> BertParams {
+        BertParams {
+            pattern: BertPattern::Prbs15,
+            transport: BertTransport::ZeroChecksum,
+            rate_kbps: 1_000,
+            duration_ms: 1_000,
+            payload_len: 1200,
+        }
+    }
+
+    #[test]
+    fn peer_manager_bert_policy_bind_shard_guards_and_direct_endpoint() {
+        let (mut pm, _local, peer_kp, _tag) = established_relay_pm(100);
+        let ep: SocketAddr = "127.0.0.1:41234".parse().unwrap();
+        let peer_hex: String = peer_kp.public.iter().map(|b| format!("{b:02x}")).collect();
+
+        // Policy round-trip
+        let pol = BertPolicy {
+            allow: true,
+            max_rate_kbps: 5_000,
+            max_duration_secs: 10,
+        };
+        pm.set_bert_policy(pol);
+        assert_eq!(pm.bert_policy(), pol);
+        pm.set_bert_bind("127.0.0.1:0".parse().unwrap());
+
+        // Shard guards on bert_start and bert_stop (num_shards > 1 && shard_id != 0)
+        pm.num_shards = 2;
+        pm.set_shard_id(1);
+        assert!(pm.bert_start(&peer_hex, test_params()).is_err());
+        assert!(pm.bert_stop(None).is_err());
+        pm.set_shard_id(0);
+        pm.num_shards = 1;
+
+        // Relayed peer -> bert_direct_endpoint is None, bert_start refused
+        pm.peers[0].relay = true;
+        pm.peers[0].endpoint = Some(ep);
+        assert_eq!(pm.bert_direct_endpoint(0), None);
+        assert!(pm.bert_start(&peer_hex, test_params()).is_err());
+
+        // Direct, established peer -> bert_direct_endpoint is Some(ep)
+        pm.peers[0].relay = false;
+        assert_eq!(pm.bert_direct_endpoint(0), Some(ep));
+
+        // Idle peer -> bert_direct_endpoint is None, bert_start refused
+        let saved = std::mem::replace(&mut pm.peers[0].state, PeerSessionState::Idle);
+        assert_eq!(pm.bert_direct_endpoint(0), None);
+        assert!(pm.bert_start(&peer_hex, test_params()).is_err());
+        pm.peers[0].state = saved;
+
+        // Start a test, verify bert_status, tick_bert emits sealed control frame,
+        // on_bert_frame handles Refuse, and bert_stop works on shard 0.
+        let st = pm.bert_start(&peer_hex, test_params()).expect("start ok");
+        assert!(pm.bert_status(Some(&st.id)).is_some());
+        pm.tick_egress.clear();
+        pm.tick_bert(200);
+        assert!(!pm.tick_egress.is_empty(), "tick_bert must emit Request");
+        assert_eq!(pm.tick_egress[0].dst, ep);
+
+        // Reject Accept with rate_kbps == 0 (no panic!)
+        let mut zero_params = test_params();
+        zero_params.rate_kbps = 0;
+        let bad_accept = BertMsg::Accept {
+            id: u64::from_str_radix(&st.id, 16).unwrap(),
+            port: 40000,
+            params: zero_params,
+        }
+        .encode();
+        pm.on_bert_frame(0, &bad_accept, 250);
+        let after = pm.bert_status(Some(&st.id)).unwrap();
+        assert_eq!(after.phase, yip_proto::bert::BertPhase::Failed);
+
+        // Start a second test and stop it via bert_stop
+        let st2 = pm.bert_start(&peer_hex, test_params()).expect("start2 ok");
+        assert!(pm.bert_stop(Some(&st2.id)).is_ok());
+    }
+}

@@ -141,5 +141,16 @@ mod tests {
         }
         assert_eq!(BertMsg::decode(b"{\"t\":\"nope\",\"id\":1}"), None);
         assert_eq!(BertMsg::decode(&[b' '; MAX_MSG_LEN + 1]), None);
+        assert_eq!(BertMsg::decode(&[b' '; MAX_MSG_LEN + 2]), None);
+        let mut exact = BertMsg::Abort {
+            id: 1,
+            reason: "x".into(),
+        }
+        .encode();
+        exact.resize(MAX_MSG_LEN, b' ');
+        assert!(matches!(
+            BertMsg::decode(&exact),
+            Some(BertMsg::Abort { id: 1, .. })
+        ));
     }
 }

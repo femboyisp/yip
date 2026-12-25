@@ -372,22 +372,26 @@ mod tests {
     #[test]
     fn compare_counts_errors_and_bursts() {
         let pp = PacketPattern::new(BertPattern::Prbs15, 64);
+        assert_eq!(pp.payload_bits(), 64 * 8);
         let mut buf = vec![0u8; 64];
         pp.fill(7, &mut buf);
         let mut scratch = Vec::new();
         assert_eq!(pp.compare(7, &buf, &mut scratch), BitErrors::default());
-        // One bit, then a 3-bit run across a byte edge, then a 9-bit run.
+        // Byte 0 bit 0 followed by zero byte 1 and byte 2 bit 7 (kills line 209 `>` -> `<`),
+        // two runs inside byte 30 (`0xa0`, kills line 218 `>` -> `<`),
+        // a 9-bit run across bytes 20..21, and a trailing run at byte 63 bit 0 (kills line 224).
         buf[0] ^= 0x01;
-        buf[10] ^= 0x01;
-        buf[11] ^= 0xc0;
+        buf[2] ^= 0x80;
         buf[20] ^= 0xff;
         buf[21] ^= 0x80;
+        buf[30] ^= 0xa0;
+        buf[63] ^= 0x01;
         let e = pp.compare(7, &buf, &mut scratch);
         assert_eq!(
             e,
             BitErrors {
-                errors: 1 + 3 + 9,
-                bursts: 3,
+                errors: 1 + 1 + 9 + 2 + 1,
+                bursts: 6,
                 max_burst: 9
             }
         );

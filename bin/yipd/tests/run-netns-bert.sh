@@ -68,6 +68,7 @@ cleanup() {
     [ -n "$PID_B" ] && kill -9 "$PID_B" 2>/dev/null || true
     ip netns del "$NS_A" 2>/dev/null || true
     ip netns del "$NS_B" 2>/dev/null || true
+    ip link del "$VETH_A" 2>/dev/null || true
     rm -rf "$TMPDIR_TEST"
 }
 trap cleanup EXIT

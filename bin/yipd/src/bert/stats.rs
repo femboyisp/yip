@@ -474,4 +474,26 @@ mod tests {
         assert_eq!(r.errored_seconds, 3);
         assert_eq!(r.severely_errored_seconds, 1);
     }
+
+    #[test]
+    fn wilson_hilferty_bounds_and_tally_accessors() {
+        // x > EXACT_MAX exercises the Wilson-Hilferty approximation (lines 46-47, 61).
+        let up = poisson_upper_95(250);
+        let lo = poisson_lower_95(250);
+        assert!((275.0..279.0).contains(&up), "up={up}");
+        assert!((223.0..226.5).contains(&lo), "lo={lo}");
+
+        let mut t = Tally::new(params(800, 1000, 1000));
+        assert_eq!(t.packets_heard(), 0);
+        t.packet(0, 8000, errs(0));
+        assert_eq!(t.packets_heard(), 1);
+        t.packet(1, 8000, errs(0));
+        assert_eq!(t.packets_heard(), 2);
+        // Duplicate seq 1 must be detected as already seen (kills Tally::seen -> false).
+        t.packet(1, 8000, errs(1));
+        assert_eq!(t.packets_received, 2);
+        assert_eq!(t.packets_heard(), 3);
+        let r = t.report(Some(2), vec![]);
+        assert_eq!(r.packets_duplicate, 1);
+    }
 }

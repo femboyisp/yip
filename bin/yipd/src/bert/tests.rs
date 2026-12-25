@@ -614,6 +614,7 @@ fn streaming(b: &mut Bert, now_ms: u64) -> u64 {
         last_progress_ms: now_ms,
         received: 0,
         stale_notes: 0,
+        abort_replies: 0,
         error: None,
         report: None,
     });
@@ -707,4 +708,352 @@ fn peer_text_loses_control_characters_and_length() {
         clean_text(&"x".repeat(500), MAX_PEER_TEXT).len(),
         MAX_PEER_TEXT
     );
+}
+
+#[test]
+fn bert_policy_clamp_history_status_and_progress_boundaries() {
+    // hex_key returns 64 lowercase hex chars
+    assert_eq!(hex_key(&B).len(), 64);
+
+    // BertPolicy::clamp guards: rate_kbps==0, duration_ms==0, payload_len==MIN_PAYLOAD_LEN
+    let pol = BertPolicy {
+        allow: true,
+        max_rate_kbps: 10_000,
+        max_duration_secs: 60,
+    };
+    let mut p = params(1000, 1000);
+    p.rate_kbps = 0;
+    assert!(pol.clamp(p).is_err());
+    let mut p = params(1000, 1000);
+    p.duration_ms = 0;
+    assert!(pol.clamp(p).is_err());
+    let mut p = params(1000, 1000);
+    p.payload_len = packet::MIN_PAYLOAD_LEN;
+    assert_eq!(pol.clamp(p).unwrap().payload_len, packet::MIN_PAYLOAD_LEN);
+
+    // Bert::status(Some(id)) finds exact id and returns None for unknown id
+    let mut b = Bert::default();
+    let id = streaming(&mut b, 100);
+    assert!(b.status(Some(&hex_id(id))).is_some());
+    assert!(b.status(Some("0000000000000000")).is_none());
+
+    // Progress with equal received increments stale_notes; higher resets stale_notes
+    b.on_answer(0, BertMsg::Progress { id, received: 0 }, 200);
+    assert_eq!(b.outgoing[0].stale_notes, 1);
+    b.on_answer(0, BertMsg::Progress { id, received: 5 }, 300);
+    assert_eq!(b.outgoing[0].stale_notes, 0);
+    assert_eq!(b.outgoing[0].received, 5);
+
+    // Failed outgoing caps Abort replies at MAX_REPLIES
+    b.outgoing[0].phase = BertPhase::Failed;
+    b.take_outbox();
+    for _ in 0..(MAX_REPLIES + 5) {
+        b.on_answer(0, BertMsg::Progress { id, received: 5 }, 400);
+    }
+    assert_eq!(b.take_outbox().len(), MAX_REPLIES as usize);
+}
+
+#[test]
+fn bert_mod_stop_history_on_msg_tick_and_events() {
+    // PROBE_TIMEOUT_MS arithmetic guard (mod.rs:65)
+    assert_eq!(
+        PROBE_TIMEOUT_MS,
+        run::PROBE_WINDOW.as_millis() as u64 + 2_000
+    );
+
+    let ep: SocketAddr = "127.0.0.1:51820".parse().unwrap();
+    let other_peer = [0x99u8; 32];
+
+    // Incoming stop & on_msg Finish/Abort/incoming_peer guards (mod.rs:341, 467, 487, 507, 509)
+    let mut b = Bert::default();
+    b.set_policy(
+        BertPolicy {
+            allow: true,
+            max_rate_kbps: 10_000,
+            max_duration_secs: 60,
+        },
+        0,
+    );
+    let inc_id = 0x1234_5678u64;
+    let dummy_report = stats::Tally::new(params(1000, 1000)).report(Some(10), vec![]);
+    b.incoming = Some(Incoming {
+        id: inc_id,
+        peer: B,
+        endpoint: ep,
+        port: 40000,
+        params: params(1000, 1000),
+        receiver: None,
+        report: Some(dummy_report.clone()),
+        done_ms: None,
+        finish_sent: false,
+        replies: 0,
+    });
+
+    // stop(Some(wrong_id)) fails while active
+    assert!(b.stop(Some("deadbeef"), 100).is_err());
+    // Finish from wrong peer or wrong id is ignored
+    b.on_msg(
+        other_peer,
+        Some(ep),
+        BertMsg::Finish {
+            id: inc_id,
+            sent: 10,
+            elapsed_ms: Some(1000),
+            send_errors: Some(0),
+        },
+        100,
+    );
+    b.on_msg(
+        B,
+        Some(ep),
+        BertMsg::Finish {
+            id: inc_id + 1,
+            sent: 10,
+            elapsed_ms: Some(1000),
+            send_errors: Some(0),
+        },
+        100,
+    );
+    assert!(b.take_outbox().is_empty());
+
+    // Abort from wrong peer or wrong id does not abort incoming
+    b.on_msg(
+        other_peer,
+        Some(ep),
+        BertMsg::Abort {
+            id: inc_id,
+            reason: "wrong peer".into(),
+        },
+        100,
+    );
+    b.on_msg(
+        B,
+        Some(ep),
+        BertMsg::Abort {
+            id: inc_id + 1,
+            reason: "wrong id".into(),
+        },
+        100,
+    );
+    assert!(b.incoming.is_some());
+
+    // incoming_peer + Event::Received matching and non-matching ids
+    b.on_event(
+        Event::Received {
+            id: inc_id + 1,
+            received: 7,
+        },
+        100,
+    );
+    assert!(b.take_outbox().is_empty());
+    b.on_event(
+        Event::Received {
+            id: inc_id,
+            received: 7,
+        },
+        100,
+    );
+    let out = b.take_outbox();
+    assert_eq!(out.len(), 1);
+    assert_eq!(out[0].0, B);
+    assert!(matches!(
+        out[0].1,
+        BertMsg::Progress {
+            id,
+            received: 7
+        } if id == inc_id
+    ));
+
+    // Finished incoming cannot be stopped, and expires exactly at REPORT_KEEP_MS (mod.rs:341, 763)
+    b.incoming.as_mut().unwrap().done_ms = Some(1_000);
+    assert!(b.stop(Some(&hex_id(inc_id)), 1_100).is_err());
+    b.tick(1_000 + REPORT_KEEP_MS - 1, |_| Some(ep));
+    assert!(b.incoming.is_some());
+    b.tick(1_000 + REPORT_KEEP_MS, |_| Some(ep));
+    assert!(b.incoming.is_none());
+
+    // Active incoming CAN be stopped by exact id
+    b.incoming = Some(Incoming {
+        id: inc_id,
+        peer: B,
+        endpoint: ep,
+        port: 40000,
+        params: params(1000, 1000),
+        receiver: None,
+        report: None,
+        done_ms: None,
+        finish_sent: false,
+        replies: 0,
+    });
+    assert!(b.stop(Some(&hex_id(inc_id)), 2_000).is_ok());
+    assert!(b.incoming.is_none());
+    b.take_outbox();
+
+    // Cooldown exact boundary: now_ms - last_served == COOLDOWN_MS is NOT refused for cooldown (mod.rs:578)
+    b.last_served.insert(B, 10_000);
+    b.last_refused.clear();
+    // Pass direct=None so we fail on relay check only if cooldown passed (or check refusal text)
+    b.on_msg(
+        B,
+        Some(ep),
+        BertMsg::Request {
+            id: 0x5555,
+            params: params(1000, 1000),
+        },
+        10_000 + COOLDOWN_MS,
+    );
+    let out = b.take_outbox();
+    assert_eq!(out.len(), 1);
+    assert!(
+        !matches!(&out[0].1, BertMsg::Refuse { reason, .. } if reason.contains("too soon")),
+        "exact COOLDOWN_MS boundary must not refuse for cooldown: {:?}",
+        out[0].1
+    );
+    let _ = b.stop(None, 10_000 + COOLDOWN_MS + 1);
+    b.take_outbox();
+
+    // HISTORY eviction boundary (mod.rs:395): 8 keeps 8, 9th evicts oldest to 8
+    if sockets_work() {
+        let mut h = Bert::default();
+        for n in 0..HISTORY {
+            h.start(B, ep, params(1000, 1000), n as u64 * 10).unwrap();
+            let last = h.outgoing.len() - 1;
+            h.outgoing[last].phase = BertPhase::Failed;
+        }
+        assert_eq!(h.outgoing.len(), HISTORY);
+        let first_id = h.outgoing[0].id;
+        h.start(B, ep, params(1000, 1000), 1000).unwrap();
+        assert_eq!(h.outgoing.len(), HISTORY);
+        assert_ne!(h.outgoing[0].id, first_id);
+    }
+
+    // on_answer Accept guard when phase != Negotiating and sender.is_none() (mod.rs:652)
+    let mut b2 = Bert::default();
+    let out_id = streaming(&mut b2, 100);
+    b2.outgoing[0].sender = None;
+    b2.take_outbox();
+    b2.on_answer(
+        0,
+        BertMsg::Accept {
+            id: out_id,
+            port: 0, // invalid port; would fail if guard were broken
+            params: params(1000, 1000),
+        },
+        200,
+    );
+    assert_eq!(b2.outgoing[0].phase, BertPhase::Running);
+
+    // tick Negotiating with sender.is_none() vs sender.is_some() (mod.rs:777, 778)
+    let mut b3 = Bert::default();
+    let id3 = 0x7777u64;
+    b3.outgoing.push(Outgoing {
+        id: id3,
+        peer: B,
+        endpoint: ep,
+        phase: BertPhase::Negotiating,
+        params: params(1000, 1000),
+        since_ms: 1_000,
+        tries: 1,
+        sender: None,
+        nonce_base: 0,
+        sent: 0,
+        end: None,
+        last_progress_ms: 1_000,
+        received: 0,
+        stale_notes: 0,
+        abort_replies: 0,
+        error: None,
+        report: None,
+    });
+    b3.tick(1_000 + REQUEST_EVERY_MS - 1, |_| Some(ep));
+    assert_eq!(b3.outgoing[0].tries, 1);
+    assert!(b3.take_outbox().is_empty());
+    b3.tick(1_000 + REQUEST_EVERY_MS, |_| Some(ep));
+    assert_eq!(b3.outgoing[0].tries, 2);
+    assert_eq!(b3.take_outbox().len(), 1);
+    // At waited = REQUEST_EVERY_MS + 100: 1000*2=2000 > 1100, while 1000+2=1002 and 1000/2=500 <= 1100
+    b3.tick(1_000 + REQUEST_EVERY_MS + 100, |_| Some(ep));
+    assert_eq!(b3.outgoing[0].tries, 2);
+    assert!(b3.take_outbox().is_empty());
+    b3.tick(1_000 + REQUEST_EVERY_MS * 2, |_| Some(ep));
+    assert_eq!(b3.outgoing[0].tries, 3);
+    assert_eq!(b3.take_outbox().len(), 1);
+
+    // When sender.is_some() in Negotiating (probing), do NOT resend Request
+    let (tx, _rx) = channel();
+    b3.outgoing[0].sender = Some(tx);
+    b3.outgoing[0].since_ms = 10_000;
+    b3.outgoing[0].tries = 1;
+    b3.tick(10_000 + REQUEST_EVERY_MS, |_| Some(ep));
+    assert!(b3.take_outbox().is_empty());
+    assert_eq!(b3.outgoing[0].phase, BertPhase::Negotiating);
+
+    // tick Collecting resends & tries arithmetic (mod.rs:809, 810, 813)
+    b3.outgoing[0].sender = None;
+    b3.outgoing[0].phase = BertPhase::Collecting;
+    b3.outgoing[0].since_ms = 20_000;
+    b3.outgoing[0].tries = 1;
+    b3.tick(20_000 + FINISH_EVERY_MS, |_| Some(ep));
+    assert_eq!(b3.outgoing[0].phase, BertPhase::Collecting);
+    assert_eq!(b3.outgoing[0].tries, 2);
+    assert_eq!(b3.take_outbox().len(), 1);
+    b3.tick(20_000 + FINISH_EVERY_MS + 100, |_| Some(ep));
+    assert_eq!(b3.outgoing[0].tries, 2);
+    assert!(b3.take_outbox().is_empty());
+    b3.tick(20_000 + FINISH_EVERY_MS * 2, |_| Some(ep));
+    assert_eq!(b3.outgoing[0].tries, 3);
+    assert_eq!(b3.take_outbox().len(), 1);
+
+    // on_event Sent and Failed id matching (mod.rs:867, 897, 899)
+    b3.incoming = Some(Incoming {
+        id: inc_id,
+        peer: B,
+        endpoint: ep,
+        port: 40000,
+        params: params(1000, 1000),
+        receiver: None,
+        report: None,
+        done_ms: None,
+        finish_sent: false,
+        replies: 0,
+    });
+    b3.on_event(
+        Event::Sent {
+            id: id3 + 1,
+            sent: 99,
+        },
+        30_000,
+    );
+    assert_eq!(b3.outgoing[0].sent, 0);
+    b3.on_event(Event::Sent { id: id3, sent: 42 }, 30_000);
+    assert_eq!(b3.outgoing[0].sent, 42);
+
+    b3.on_event(
+        Event::Failed {
+            id: 0xdead_beef,
+            reason: "nope".into(),
+        },
+        30_000,
+    );
+    assert_eq!(b3.outgoing[0].phase, BertPhase::Collecting);
+    assert!(b3.incoming.is_some());
+
+    b3.on_event(
+        Event::Failed {
+            id: inc_id,
+            reason: "rx err".into(),
+        },
+        30_000,
+    );
+    assert!(b3.incoming.is_none());
+    assert_eq!(b3.outgoing[0].phase, BertPhase::Collecting);
+
+    b3.on_event(
+        Event::Failed {
+            id: id3,
+            reason: "tx err".into(),
+        },
+        30_000,
+    );
+    assert_eq!(b3.outgoing[0].phase, BertPhase::Failed);
 }

@@ -50,7 +50,7 @@ mod imp {
     const UDP_NO_CHECK6_TX: libc::c_int = 101;
     const UDP_NO_CHECK6_RX: libc::c_int = 102;
 
-    fn set_int(
+    pub(super) fn set_int(
         sock: &Socket,
         level: libc::c_int,
         name: libc::c_int,
@@ -149,6 +149,7 @@ mod tests {
     /// Each mode carries a datagram over loopback.
     #[test]
     fn test_sockets_carry_datagrams() {
+        let mut tested_v4_zero = false;
         for (mode, any) in [
             (Checksum::Zero, "127.0.0.1:0"),
             (Checksum::Zero, "[::1]:0"),
@@ -158,6 +159,9 @@ mod tests {
             let Some((a, b)) = pair(mode, any) else {
                 continue;
             };
+            if matches!(mode, Checksum::Zero) && any == "127.0.0.1:0" {
+                tested_v4_zero = true;
+            }
             let msg = [0xa5u8; 100];
             a.send_to(&msg, b.local_addr().unwrap()).unwrap();
             let mut buf = [0u8; 200];
@@ -168,5 +172,18 @@ mod tests {
                 "{mode:?} {any}"
             );
         }
+        assert!(tested_v4_zero, "IPv4 zero-checksum loopback must succeed");
+    }
+
+    #[test]
+    fn test_set_int_rejects_invalid_option_and_accepts_so_no_check() {
+        let s = socket2::Socket::new(
+            socket2::Domain::IPV4,
+            socket2::Type::DGRAM,
+            Some(socket2::Protocol::UDP),
+        )
+        .unwrap();
+        assert!(imp::set_int(&s, libc::SOL_SOCKET, libc::SO_NO_CHECK, 1).is_ok());
+        assert!(imp::set_int(&s, libc::SOL_SOCKET, -1, 1).is_err());
     }
 }

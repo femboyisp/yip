@@ -168,6 +168,19 @@ mod tests {
         // Another test's packet, or the wrong size, is not this test's.
         assert_eq!(classify(&pkt, id ^ 1, 200), Received::Other);
         assert_eq!(classify(&pkt[..199], id, 200), Received::Other);
+        assert_eq!(UDPLITE_COVERAGE, 8 + HEADER_LEN as u16);
+        assert_eq!(
+            classify(&[0u8; HEADER_LEN], id, HEADER_LEN),
+            Received::HeaderErrored
+        );
+        assert_eq!(
+            classify(&[0u8; HEADER_LEN - 1], id, HEADER_LEN - 1),
+            Received::Other
+        );
+        // Valid CRC with wrong magic must still be rejected by read_copy (kills `||` -> `&&`).
+        let mut wrong_magic = [0u8; COPY_LEN];
+        write_copy(&mut wrong_magic, PROBE_MAGIC, id, 1);
+        assert_eq!(read_copy(&wrong_magic, DATA_MAGIC), None);
     }
 
     #[test]

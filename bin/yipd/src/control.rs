@@ -6910,4 +6910,110 @@ mod tests {
             "oversized line must be rejected: {resp_line}"
         );
     }
+
+    #[test]
+    fn bert_control_formatting_dispatch_and_poll_budget() {
+        // dispatch_cmd BertStart converts duration_secs * 1000
+        let (mut pm, _local, peer_kp, _tag) = crate::peer_manager::testutil::established_direct_pm(
+            100,
+            "127.0.0.1:41234".parse().unwrap(),
+        );
+        let peer_hex: String = peer_kp.public.iter().map(|b| format!("{b:02x}")).collect();
+        match dispatch_cmd(
+            &mut pm,
+            ControlCmd::BertStart {
+                peer: peer_hex,
+                pattern: None,
+                transport: None,
+                rate_kbps: Some(1_000),
+                duration_secs: Some(3),
+                payload_len: None,
+            },
+            "yip0",
+            Instant::now(),
+        ) {
+            ControlResponse::Bert { bert, .. } => {
+                assert_eq!(bert.params.duration_ms, 3_000);
+            }
+            other => panic!("expected Bert response, got {other:?}"),
+        }
+
+        // format_ber & format_bert_report guards (lines 2359, 2459)
+        let mut r = yip_proto::bert::BertReport {
+            params: yip_proto::bert::BertParams {
+                pattern: yip_proto::bert::BertPattern::Prbs15,
+                transport: yip_proto::bert::BertTransport::ZeroChecksum,
+                rate_kbps: 1000,
+                duration_ms: 1000,
+                payload_len: 1200,
+            },
+            packets_sent: Some(10),
+            sender_elapsed_ms: Some(1000),
+            packets_send_errors: Some(0),
+            packets_received: 10,
+            packets_lost: 0,
+            packets_errored: 1,
+            packets_header_errored: 0,
+            packets_duplicate: 0,
+            packets_reordered: 0,
+            bits_tested: 96_000,
+            bit_errors: 1,
+            ber: 1.0 / 96_000.0,
+            ber_lower_95: 0.0,
+            ber_upper_95: 1e-4,
+            errors_per_packet: yip_proto::bert::BertErrorHistogram::default(),
+            seconds: 1,
+            errored_seconds: 1,
+            severely_errored_seconds: 0,
+            bursts: 1,
+            max_burst_bits: 1,
+            nic_counters_read: true,
+            nic: Vec::new(),
+        };
+        let txt_single = format_bert_report(&r);
+        assert!(!txt_single.contains("leaves out"), "{txt_single}");
+        assert!(
+            !txt_single.contains("errors come in bursts"),
+            "{txt_single}"
+        );
+        r.packets_header_errored = 2;
+        r.bit_errors = 3;
+        let txt_burst = format_bert_report(&r);
+        assert!(txt_burst.contains("leaves out 2 header-errored packets"));
+        assert!(txt_burst.contains("errors come in bursts"));
+
+        // bert() json mode omits banner (line 2525) and polls == duration_ms / 500 + 120 (line 2536)
+        let running = yip_proto::bert::BertStatus {
+            id: "0000000000000001".into(),
+            peer: "00".repeat(32),
+            phase: yip_proto::bert::BertPhase::Running,
+            params: r.params,
+            packets_sent: 0,
+            error: None,
+            report: None,
+        };
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        let mut pauses = 0u64;
+        let res = bert(
+            &mut |_| {
+                Ok(ControlResponse::Bert {
+                    ok: true,
+                    bert: running.clone(),
+                })
+            },
+            "peer-a",
+            &BertRequest::default(),
+            true,
+            &mut out,
+            &mut err,
+            &mut |_| {
+                pauses += 1;
+                true
+            },
+        );
+        assert!(res.is_err());
+        assert_eq!(pauses, 1_000 / 500 + 120);
+        assert!(!String::from_utf8_lossy(&out).contains("BERT test"));
+    }
 }
