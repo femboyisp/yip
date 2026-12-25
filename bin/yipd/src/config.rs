@@ -1641,8 +1641,9 @@ fn unsupported_key_reason(section: &str, key: &str) -> Option<&'static str> {
              fec_preset=; remove this line"
         }
         "max_repair_ratio" => {
-            "no setting caps adaptive parity (the controller goes up to 50% under heavy loss); \
-             fec_redundancy= sets only the floor; remove this line"
+            "no setting caps adaptive parity except fec_preset=off, which sends none (otherwise \
+             the controller goes up to 50% under heavy loss); fec_redundancy= sets only the \
+             floor; remove this line"
         }
         "target_loss_fraction" => {
             "no setting changes the loss target (the controller aims for under 0.1% loss \

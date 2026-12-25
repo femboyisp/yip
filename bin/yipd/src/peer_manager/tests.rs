@@ -4682,6 +4682,28 @@ fn reload_lists_obf_psk_transport_and_mtu_as_restart_required() {
     assert_eq!(r.restart_required, ["mtu"], "mtu= removed");
 }
 
+/// #559/#560 review: a reload that turns on a traffic defence a node
+/// running without `obf_psk` cannot run names it in `skipped`, with the
+/// reason, keeps the running defence and says "partly reloaded".
+#[test]
+fn a_refused_traffic_defence_is_skipped_with_its_reason() {
+    let (mut pm, _dir, reload) = reloadable("reload-td-skipped");
+    // As a node that runs without obf_psk (the key is read only at start).
+    pm.set_obf_psk(None);
+    let before = pm.traffic_defense.clone();
+    let psk = "obf_psk=5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a\n";
+    let r = reload(&mut pm, &format!("{psk}traffic_defense=balanced\n"));
+    assert!(
+        r.skipped
+            .iter()
+            .any(|s| s.starts_with("traffic_defense") && s.contains("obf_psk")),
+        "{r:?}"
+    );
+    assert!(!r.restart_required.contains(&"traffic_defense"), "{r:?}");
+    assert_eq!(pm.traffic_defense, before, "the running defence is kept");
+    assert!(r.summary().contains("partly reloaded"), "{}", r.summary());
+}
+
 /// #559 review: `split set` read MAC bytes as an IP header on TAP nodes.
 #[test]
 fn split_rules_are_refused_in_l2_mode() {
