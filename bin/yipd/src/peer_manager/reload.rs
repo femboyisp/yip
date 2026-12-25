@@ -97,6 +97,7 @@ pub(super) fn not_applied(running: &Config, new: &Config) -> Vec<&'static str> {
         // Applied by `reload_config`.
         peers,
         learn_address: _,
+        nat_port_prediction: _,
         cover_traffic_ms: _,
         traffic_defense: _,
         kem: _,

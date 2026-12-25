@@ -1018,11 +1018,22 @@ pub enum ShardMsg {
     /// Control packet opened by another shard, for this one to act on as well.
     SharedControl(SharedControlMsg),
     /// Another shard saw the peer use a rekey's new epoch: switch to it.
-    EpochConfirmed { peer_pk: [u8; 32], conn_tag: u64 },
+    EpochConfirmed {
+        peer_pk: [u8; 32],
+        conn_tag: u64,
+        /// The packet that confirmed it came directly, not over the relay.
+        direct: bool,
+    },
     /// Another shard found the step clock of epoch `conn_tag` out of line
     /// with the peer's: shard 0 rekeys.
     ForceRekey { peer_pk: [u8; 32], conn_tag: u64 },
-    /// Another shard saw the peer arrive, authenticated, from a new address.
+    /// A worker got the peer's data from `addr`, which is not where its
+    /// traffic goes: shard 0 may ask whether the peer is there.
+    DataFrom {
+        peer_pk: [u8; 32],
+        addr: std::net::SocketAddr,
+    },
+    /// Shard 0 moved the peer's traffic to `addr`, which it answered from.
     PeerRoamed {
         peer_pk: [u8; 32],
         addr: std::net::SocketAddr,
@@ -1050,6 +1061,9 @@ pub enum ShardMsg {
     /// shards forward datagrams from these addresses to shard 0 and send
     /// relayed egress to them. Sent before any `RelayVia` that names one.
     RelayAddrs(Vec<std::net::SocketAddr>),
+    /// The primary relay's other addresses, which answer NAT probes (#568):
+    /// worker shards forward datagrams from them to shard 0.
+    NatProbeAddrs(Vec<std::net::SocketAddr>),
     /// Shard 0 changed a peer's cert routes after the directory moved a
     /// mesh IPv4's owner: worker shards, which hold no directory, take the
     /// new set as is (a superseded or expired holder's `/32` withdrawn).
@@ -1139,6 +1153,9 @@ pub struct SessionEpochMsg {
     pub auth_key: [u8; 16],
     pub hp_key: [u8; 16],
     pub endpoint: Option<std::net::SocketAddr>,
+    /// The endpoint a handshake or the configuration last set: differs from
+    /// `endpoint` after a roam.
+    pub confirmed_endpoint: Option<std::net::SocketAddr>,
     /// Whether the peer is known to have this epoch. If not, it is only used for
     /// receiving until the peer is seen to use it.
     pub confirmed: bool,
@@ -1163,6 +1180,7 @@ impl PartialEq for SessionEpochMsg {
             && self.auth_key == other.auth_key
             && self.hp_key == other.hp_key
             && self.endpoint == other.endpoint
+            && self.confirmed_endpoint == other.confirmed_endpoint
             && self.confirmed == other.confirmed
             && self.relay == other.relay
             && self.cert_routes_v4 == other.cert_routes_v4
@@ -1547,6 +1565,13 @@ pub(crate) fn share_with_shards<const CAP: usize>(
                         }
                     }
                 }
+                // Only the latest list counts.
+                ShardMsg::NatProbeAddrs(addrs) => {
+                    owed.retain(|o| !matches!(o, ShardMsg::NatProbeAddrs(_)));
+                    if owe(owed, ShardMsg::NatProbeAddrs(addrs)) {
+                        stuck.push(i);
+                    }
+                }
                 // Only the latest address, or set of cert routes, counts:
                 // it replaces any older one still owed, and goes last.
                 m @ (ShardMsg::PeerRoamed { .. } | ShardMsg::CertRoutesV4 { .. }) => {
@@ -1563,6 +1588,8 @@ pub(crate) fn share_with_shards<const CAP: usize>(
                 | ShardMsg::PeerDatagram(..)
                 | ShardMsg::HandshakeForward(..)
                 | ShardMsg::SharedControl(_)
+                // Said again while data keeps coming from there.
+                | ShardMsg::DataFrom { .. }
                 | ShardMsg::ForceRekey { .. } => {
                     SPSC_QUEUE_DROPS.fetch_add(1, Ordering::Relaxed);
                 }
@@ -1754,8 +1781,12 @@ pub(crate) fn apply_peer_msg(
     match msg {
         ShardMsg::SessionEpoch(epoch) => manager.install_shard_epoch(epoch, now_ms),
         ShardMsg::SessionDropped(pk) => manager.drop_shard_session(pk, now_ms),
-        ShardMsg::EpochConfirmed { peer_pk, conn_tag } => {
-            manager.confirm_shard_epoch(peer_pk, *conn_tag, now_ms);
+        ShardMsg::EpochConfirmed {
+            peer_pk,
+            conn_tag,
+            direct,
+        } => {
+            manager.confirm_shard_epoch(peer_pk, *conn_tag, *direct, now_ms);
         }
         ShardMsg::PeerRoamed { peer_pk, addr } => manager.follow_roam(peer_pk, *addr),
         ShardMsg::PeerRemoval(pk) | ShardMsg::RemovePeer(pk) => {
@@ -1784,6 +1815,7 @@ pub(crate) fn apply_peer_msg(
         }
         ShardMsg::RelayVia { peer_pk, addr } => manager.set_relay_via(*peer_pk, *addr),
         ShardMsg::RelayAddrs(addrs) => manager.set_rdv_server_addrs(addrs.clone()),
+        ShardMsg::NatProbeAddrs(addrs) => manager.set_nat_probe_addrs(addrs.clone()),
         ShardMsg::CertRoutesV4 {
             peer_pk,
             routes,
@@ -1794,6 +1826,7 @@ pub(crate) fn apply_peer_msg(
         | ShardMsg::PeerDatagram(..)
         | ShardMsg::HandshakeForward(..)
         | ShardMsg::SharedControl(_)
+        | ShardMsg::DataFrom { .. }
         | ShardMsg::ForceRekey { .. } => {}
     }
 }
@@ -1845,21 +1878,52 @@ fn handle_dispatch_out(
     }
 }
 
-/// The socket to send a batch led by `first` from. Only established data uses
-/// the egress pool: the peer answers a handshake at the address it came from,
-/// and nothing reads the pool's sockets.
+/// The sockets per shard that `YIP_EGRESS_POOL` asks for, if it is set.
+fn egress_pool_size() -> Option<usize> {
+    std::env::var_os("YIP_EGRESS_POOL")?;
+    let size = std::env::var("YIP_EGRESS_POOL_SIZE").ok();
+    Some(size.and_then(|s| s.parse().ok()).unwrap_or(4))
+}
+
+/// One shard's egress pool. With `obf_psk` there is none: only data may leave
+/// from it, so the source port would tell data from control packets and cover
+/// traffic, which `obf_psk` hides.
+fn bind_egress_pool(
+    listen: std::net::SocketAddr,
+    size: Option<usize>,
+    obf_psk: bool,
+) -> Vec<std::net::UdpSocket> {
+    let Some(size) = size.filter(|_| !obf_psk) else {
+        return Vec::new();
+    };
+    let any = if listen.is_ipv6() {
+        std::net::SocketAddr::from(([0u8; 16], 0))
+    } else {
+        std::net::SocketAddr::from(([0u8; 4], 0))
+    };
+    crate::port::bind_udp_egress_pool(any, size).unwrap_or_default()
+}
+
+/// The socket to send `batch` from. Only a batch that is all direct data to
+/// established peers uses the egress pool: a peer answers a handshake at the
+/// address it came from, nothing reads the pool's sockets, and a relay drops
+/// what does not come from the address a node registered from.
 pub(crate) fn select_egress_socket<'a>(
     default_sock: &'a std::net::UdpSocket,
     pool: &'a [std::net::UdpSocket],
     pkt: &[u8],
     is_tap: bool,
-    first: &yip_io::poll::EgressDatagram,
+    batch: &[yip_io::poll::EgressDatagram],
 ) -> &'a std::net::UdpSocket {
-    let is_data = first.bytes.first() == Some(&(crate::handshake::PacketType::Data as u8));
-    if pool.is_empty() || !is_data {
+    let is_data = |dg: &yip_io::poll::EgressDatagram| {
+        dg.bytes.first().is_some_and(|&t| {
+            t == crate::handshake::PacketType::Data as u8
+                || t == crate::handshake::PacketType::SteeredData as u8
+        })
+    };
+    if pool.is_empty() || batch.is_empty() || !batch.iter().all(is_data) {
         return default_sock;
     }
-    let dst = first.dst;
     let ip_pkt = if is_tap {
         if pkt.len() >= 14
             && ((pkt[12] == 0x08 && pkt[13] == 0x00) || (pkt[12] == 0x86 && pkt[13] == 0xdd))
@@ -1877,7 +1941,10 @@ pub(crate) fn select_egress_socket<'a>(
         .unwrap_or(0);
     let chosen = &pool[(flow_hash as usize) % pool.len()];
     if let Ok(chosen_local) = chosen.local_addr() {
-        if dst.is_ipv6() != chosen_local.is_ipv6() {
+        if batch
+            .iter()
+            .any(|dg| dg.dst.is_ipv6() != chosen_local.is_ipv6())
+        {
             return default_sock;
         }
     }
@@ -2351,6 +2418,9 @@ fn start_release<A>(
 /// sets up an N x (N - 1) SPSC ring buffer matrix for lock-free cross-shard routing,
 /// partitions configured peers across shards, and spawns `num_shards` core-pinned threads.
 pub fn run_sharded(config: Config, num_shards: usize) -> io::Result<()> {
+    if egress_pool_size().is_some() && config.obf_psk.is_some() {
+        eprintln!("yipd: warning: YIP_EGRESS_POOL is ignored with obf_psk: separate source ports for data would show which datagrams are data");
+    }
     if num_shards == 0 {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
@@ -2653,22 +2723,8 @@ pub fn run_sharded(config: Config, num_shards: usize) -> io::Result<()> {
                 }
                 let vnet_len = tun_dev.vnet_hdr_len().unwrap_or(0);
                 let is_tap = is_tap_device(cfg.device_kind);
-                let egress_pool: Vec<std::net::UdpSocket> = if std::env::var_os("YIP_EGRESS_POOL")
-                    .is_some()
-                {
-                    let egress_bind = if cfg.listen.is_ipv6() {
-                        std::net::SocketAddr::from(([0u8; 16], 0))
-                    } else {
-                        std::net::SocketAddr::from(([0u8; 4], 0))
-                    };
-                    let pool_size = std::env::var("YIP_EGRESS_POOL_SIZE")
-                        .ok()
-                        .and_then(|s| s.parse::<usize>().ok())
-                        .unwrap_or(4);
-                    crate::port::bind_udp_egress_pool(egress_bind, pool_size).unwrap_or_default()
-                } else {
-                    Vec::new()
-                };
+                let egress_pool =
+                    bind_egress_pool(cfg.listen, egress_pool_size(), cfg.obf_psk.is_some());
                 let mut coalescer = yip_io::tun_offload::Coalescer::new(tun_dev.has_uso());
                 let mut coalesced_timer = CoalescedTimer::new();
                 let (min_spin_us, max_spin_us) = if let Some(fixed) =
@@ -2966,18 +3022,14 @@ pub fn run_sharded(config: Config, num_shards: usize) -> io::Result<()> {
                                         let egress = mgr.on_tun(pkt, now_ms);
                                         egress_buf.clear();
                                         egress_buf.extend_from_slice(egress);
-                                        let send_fd = if let Some(first_dg) = egress_buf.first() {
-                                            select_egress_socket(
-                                                &sock,
-                                                &egress_pool,
-                                                pkt,
-                                                is_tap,
-                                                first_dg,
-                                            )
-                                            .as_raw_fd()
-                                        } else {
-                                            sock_fd
-                                        };
+                                        let send_fd = select_egress_socket(
+                                            &sock,
+                                            &egress_pool,
+                                            pkt,
+                                            is_tap,
+                                            egress_buf,
+                                        )
+                                        .as_raw_fd();
                                         let _ = send_udp(xdp, send_fd, egress_buf, gso_scratch);
                                         mgr.recycle(&mut gso_scratch.recycle);
                                         share_with_shards(mgr, tx_chans);
@@ -2994,18 +3046,14 @@ pub fn run_sharded(config: Config, num_shards: usize) -> io::Result<()> {
 
                                 mgr.on_tun_into(pkt, now_ms, egress_buf);
                                 if egress_buf.len() >= yip_io::batch::BATCH_SIZE {
-                                    let send_fd = if let Some(first_dg) = egress_buf.first() {
-                                        select_egress_socket(
-                                            &sock,
-                                            &egress_pool,
-                                            pkt,
-                                            is_tap,
-                                            first_dg,
-                                        )
-                                        .as_raw_fd()
-                                    } else {
-                                        sock_fd
-                                    };
+                                    let send_fd = select_egress_socket(
+                                        &sock,
+                                        &egress_pool,
+                                        pkt,
+                                        is_tap,
+                                        egress_buf,
+                                    )
+                                    .as_raw_fd();
                                     let _ = send_udp(xdp, send_fd, egress_buf, gso_scratch);
                                     mgr.recycle(&mut gso_scratch.recycle);
                                 }
@@ -3091,18 +3139,14 @@ pub fn run_sharded(config: Config, num_shards: usize) -> io::Result<()> {
                         });
                         manager.finish_tun(cached_now_ms, &mut egress_batch);
                         if !egress_batch.is_empty() {
-                            let send_fd = if let Some(first_dg) = egress_batch.first() {
-                                select_egress_socket(
-                                    &sock,
-                                    &egress_pool,
-                                    &tun_buf[vnet_len..],
-                                    is_tap,
-                                    first_dg,
-                                )
-                                .as_raw_fd()
-                            } else {
-                                sock_fd
-                            };
+                            let send_fd = select_egress_socket(
+                                &sock,
+                                &egress_pool,
+                                &tun_buf[vnet_len..],
+                                is_tap,
+                                &egress_batch,
+                            )
+                            .as_raw_fd();
                             let _ = send_udp(&mut xdp_path, send_fd, &mut egress_batch, &mut gso);
                             manager.recycle(&mut gso.recycle);
                         }
@@ -3136,19 +3180,14 @@ pub fn run_sharded(config: Config, num_shards: usize) -> io::Result<()> {
                                                 let egress = manager.on_tun(pkt, cached_now_ms);
                                                 egress_batch.clear();
                                                 egress_batch.extend_from_slice(egress);
-                                                let send_fd =
-                                                    if let Some(first_dg) = egress_batch.first() {
-                                                        select_egress_socket(
-                                                            &sock,
-                                                            &egress_pool,
-                                                            pkt,
-                                                            is_tap,
-                                                            first_dg,
-                                                        )
-                                                        .as_raw_fd()
-                                                    } else {
-                                                        sock_fd
-                                                    };
+                                                let send_fd = select_egress_socket(
+                                                    &sock,
+                                                    &egress_pool,
+                                                    pkt,
+                                                    is_tap,
+                                                    &egress_batch,
+                                                )
+                                                .as_raw_fd();
                                                 let _ = send_udp(
                                                     &mut xdp_path,
                                                     send_fd,
@@ -3167,20 +3206,14 @@ pub fn run_sharded(config: Config, num_shards: usize) -> io::Result<()> {
                                                     &mut egress_batch,
                                                 );
                                                 if egress_batch_full(egress_batch.len()) {
-                                                    let send_fd = if let Some(first_dg) =
-                                                        egress_batch.first()
-                                                    {
-                                                        select_egress_socket(
-                                                            &sock,
-                                                            &egress_pool,
-                                                            pkt,
-                                                            is_tap,
-                                                            first_dg,
-                                                        )
-                                                        .as_raw_fd()
-                                                    } else {
-                                                        sock_fd
-                                                    };
+                                                    let send_fd = select_egress_socket(
+                                                        &sock,
+                                                        &egress_pool,
+                                                        pkt,
+                                                        is_tap,
+                                                        &egress_batch,
+                                                    )
+                                                    .as_raw_fd();
                                                     let _ = send_udp(
                                                         &mut xdp_path,
                                                         send_fd,
@@ -3195,6 +3228,9 @@ pub fn run_sharded(config: Config, num_shards: usize) -> io::Result<()> {
                                     }
                                     ShardMsg::SessionEpoch(_) => {
                                         apply_peer_msg(&mut manager, msg, cached_now_ms);
+                                    }
+                                    ShardMsg::DataFrom { peer_pk, addr } => {
+                                        manager.data_from(peer_pk, *addr, cached_now_ms);
                                     }
                                     ShardMsg::PeerRoamed { .. }
                                     | ShardMsg::EpochConfirmed { .. }
@@ -3247,6 +3283,7 @@ pub fn run_sharded(config: Config, num_shards: usize) -> io::Result<()> {
                                     }
                                     ShardMsg::RelayVia { .. }
                                     | ShardMsg::RelayAddrs(_)
+                                    | ShardMsg::NatProbeAddrs(_)
                                     | ShardMsg::CertRoutesV4 { .. } => {
                                         apply_peer_msg(&mut manager, msg, cached_now_ms);
                                     }
@@ -3255,18 +3292,14 @@ pub fn run_sharded(config: Config, num_shards: usize) -> io::Result<()> {
                         }
                         manager.finish_tun(cached_now_ms, &mut egress_batch);
                         if !egress_batch.is_empty() {
-                            let send_fd = if let Some(first_dg) = egress_batch.first() {
-                                select_egress_socket(
-                                    &sock,
-                                    &egress_pool,
-                                    &tun_buf[vnet_len..],
-                                    is_tap,
-                                    first_dg,
-                                )
-                                .as_raw_fd()
-                            } else {
-                                sock_fd
-                            };
+                            let send_fd = select_egress_socket(
+                                &sock,
+                                &egress_pool,
+                                &tun_buf[vnet_len..],
+                                is_tap,
+                                &egress_batch,
+                            )
+                            .as_raw_fd();
                             let _ = send_udp(&mut xdp_path, send_fd, &mut egress_batch, &mut gso);
                             manager.recycle(&mut gso.recycle);
                         }
@@ -3403,6 +3436,7 @@ mod tests {
         let confirm = ShardMsg::EpochConfirmed {
             peer_pk: p,
             conn_tag: 3,
+            direct: true,
         };
         let roam = ShardMsg::PeerRoamed {
             peer_pk: p,
@@ -3422,6 +3456,7 @@ mod tests {
             auth_key: [1; 16],
             hp_key: [1; 16],
             endpoint: None,
+            confirmed_endpoint: None,
             confirmed: true,
             replay: yip_crypto::SharedReplay::for_peer_shards(2),
             relay: false,
@@ -4277,19 +4312,83 @@ mod tests {
         ] {
             let mut dg = data(dst);
             dg.bytes[0] = t as u8;
-            let chosen = select_egress_socket(&default, &pool, &[], false, &dg);
+            let chosen = select_egress_socket(&default, &pool, &[], false, &[dg.clone()]);
             assert_eq!(port(chosen), port(&default), "{t:?}");
         }
-        assert_ne!(
-            port(select_egress_socket(
-                &default,
-                &pool,
-                &[],
-                false,
-                &data(dst)
-            )),
-            port(&default)
+        // Both kinds of data: a peer with as many shards gets the steered one.
+        for t in [
+            crate::handshake::PacketType::Data,
+            crate::handshake::PacketType::SteeredData,
+        ] {
+            let mut dg = data(dst);
+            dg.bytes[0] = t as u8;
+            let chosen = select_egress_socket(&default, &pool, &[], false, &[dg.clone()]);
+            assert_ne!(port(chosen), port(&default), "{t:?}");
+        }
+    }
+
+    /// A relay takes a node's packets only from the address it registered
+    /// from, so a batch with one of them leaves from the listen port whole.
+    #[test]
+    fn a_batch_with_anything_for_a_relay_leaves_from_the_listen_port() {
+        let default = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let pool =
+            crate::port::bind_udp_egress_pool(SocketAddr::from(([127, 0, 0, 1], 0)), 2).unwrap();
+        let direct = data("192.0.2.1:51820".parse().unwrap());
+        let mut steered = direct.clone();
+        steered.bytes[0] = crate::handshake::PacketType::SteeredData as u8;
+        let mut relayed = data("192.0.2.2:51821".parse().unwrap());
+        relayed.bytes.clear();
+        yip_rendezvous::encode(
+            &yip_rendezvous::Message::RelaySend {
+                src: [1; 16],
+                dst: [2; 16],
+                payload: direct.bytes.clone(),
+            },
+            &mut relayed.bytes,
         );
+        let from_pool = |batch: &[yip_io::poll::EgressDatagram]| {
+            let chosen = select_egress_socket(&default, &pool, &[], false, batch);
+            chosen.as_raw_fd() != default.as_raw_fd()
+        };
+        assert!(from_pool(&[
+            direct.clone(),
+            steered.clone(),
+            direct.clone()
+        ]));
+        assert!(!from_pool(&[direct.clone(), relayed.clone()]));
+        assert!(!from_pool(&[relayed, direct.clone(), steered]));
+        assert!(!from_pool(&[]));
+        // One address family does for all of it, too.
+        let v6 = data("[2001:db8::1]:51820".parse().unwrap());
+        assert!(!from_pool(&[direct, v6]));
+    }
+
+    /// Obfuscated datagrams all leave from the listen port, whatever their
+    /// first byte happens to be.
+    #[test]
+    fn nothing_obfuscated_leaves_from_the_egress_pool() {
+        let listen = SocketAddr::from(([127, 0, 0, 1], 0));
+        let default = std::net::UdpSocket::bind(listen).unwrap();
+        let pool = bind_egress_pool(listen, Some(2), true);
+        let key = yip_obf::derive_key(&[7; 32]);
+        let mut dg = data("192.0.2.1:51820".parse().unwrap());
+        for _ in 0..8_192 {
+            assert!(yip_obf::obfuscate_into(
+                &key,
+                crate::handshake::PacketType::Data as u8,
+                &[0; 40],
+                0,
+                &mut dg.bytes,
+            ));
+            let chosen = select_egress_socket(&default, &pool, &[], false, &[dg.clone()]);
+            assert_eq!(chosen.as_raw_fd(), default.as_raw_fd());
+        }
+
+        let pool = bind_egress_pool(listen, Some(2), false);
+        assert_eq!(pool.len(), 2);
+        assert!(pool.iter().all(|s| s.local_addr().unwrap().is_ipv4()));
+        assert!(bind_egress_pool(listen, None, false).is_empty());
     }
 
     #[test]
@@ -4302,7 +4401,7 @@ mod tests {
         let v4_dst: SocketAddr = "192.0.2.1:51820".parse().unwrap();
 
         // 1. When pool is IPv4 and peer destination is IPv6 -> safely falls back to default socket
-        let selected = select_egress_socket(&v4_default, &v4_pool, &[], false, &data(v6_dst));
+        let selected = select_egress_socket(&v4_default, &v4_pool, &[], false, &[data(v6_dst)]);
         assert_eq!(
             selected.local_addr().unwrap().port(),
             v4_default.local_addr().unwrap().port(),
@@ -4310,7 +4409,7 @@ mod tests {
         );
 
         // 2. When pool is IPv4 and peer destination is IPv4 -> selects socket from pool
-        let selected = select_egress_socket(&v4_default, &v4_pool, &[], false, &data(v4_dst));
+        let selected = select_egress_socket(&v4_default, &v4_pool, &[], false, &[data(v4_dst)]);
         let selected_port = selected.local_addr().unwrap().port();
         assert!(
             selected_port == v4_pool[0].local_addr().unwrap().port()
@@ -4324,7 +4423,7 @@ mod tests {
                 crate::port::bind_udp_egress_pool(SocketAddr::from(([0u8; 16], 0)), 2)
             {
                 let selected_v6 =
-                    select_egress_socket(&v6_default, &v6_pool, &[], false, &data(v6_dst));
+                    select_egress_socket(&v6_default, &v6_pool, &[], false, &[data(v6_dst)]);
                 assert!(selected_v6.local_addr().unwrap().is_ipv6());
                 let selected_v6_port = selected_v6.local_addr().unwrap().port();
                 assert!(
@@ -4334,7 +4433,7 @@ mod tests {
 
                 // 4. When pool is IPv6 and destination is IPv4 -> safely falls back to default socket
                 let fallback_v4 =
-                    select_egress_socket(&v6_default, &v6_pool, &[], false, &data(v4_dst));
+                    select_egress_socket(&v6_default, &v6_pool, &[], false, &[data(v4_dst)]);
                 assert_eq!(
                     fallback_v4.local_addr().unwrap().port(),
                     v6_default.local_addr().unwrap().port()
@@ -4720,6 +4819,7 @@ mod tests {
             auth_key: [4u8; 16],
             hp_key: [5u8; 16],
             endpoint: Some("127.0.0.1:5000".parse().unwrap()),
+            confirmed_endpoint: Some("127.0.0.1:5000".parse().unwrap()),
             confirmed: true,
             replay: replay.clone(),
             relay: false,
@@ -4727,6 +4827,9 @@ mod tests {
             cert_routes_v4_withheld: false,
         };
         assert_eq!(base, base.clone());
+        let mut diff_confirmed_ep = base.clone();
+        diff_confirmed_ep.confirmed_endpoint = None;
+        assert_ne!(base, diff_confirmed_ep);
         let mut diff_withheld = base.clone();
         diff_withheld.cert_routes_v4_withheld = true;
         assert_ne!(base, diff_withheld);

@@ -254,7 +254,7 @@ impl EpochSet {
     /// `rekey_resp_core`/`rekey_init_core` stamp the promoted epoch's `peer_addr`
     /// from that `target`. Without this the roam would be undone on the next
     /// rekey completion (a fresh black hole until the following rekey), and it
-    /// would not self-heal because `relearn_endpoint` only fires when the
+    /// would not self-heal because a roam is only followed when the
     /// observed `src` differs from the already-updated `endpoint`.
     pub fn set_peer_addr(&mut self, addr: std::net::SocketAddr) {
         self.current.set_peer_addr(addr);
@@ -465,12 +465,12 @@ impl EpochSet {
         EpochInbound::None
     }
 
-    /// After [`Self::inbound_open`] took a datagram from the peer's own
-    /// address: if `current` failed to open it and neither other epoch opened
+    /// After [`Self::inbound_open`] took a datagram that is this peer's (data
+    /// that got past the header's MAC, or a control packet from its address
+    /// that is no other peer's): if `current` failed to open it and neither other epoch opened
     /// it, count it against `current`'s step clock (see
     /// [`Self::take_desync_rekey`]). A packet another epoch opens (the peer's
-    /// old epoch during its grace, or its new one) is no sign of trouble. Not
-    /// for a packet only tried here to find who sent it.
+    /// old epoch during its grace, or its new one) is no sign of trouble.
     pub fn count_failed_open(&mut self, now_ms: u64) {
         let elsewhere = self.next.as_ref().is_some_and(|n| n.dp.last_opened())
             || self.previous.as_ref().is_some_and(|p| p.last_opened());
@@ -548,6 +548,29 @@ impl EpochSet {
         std::iter::once(&mut *self.current)
             .chain(self.next.as_mut().map(|n| &mut *n.dp))
             .chain(self.previous.as_deref_mut())
+    }
+
+    /// The authenticated control packet the last inbound call took, whichever
+    /// epoch it was under (see [`DataPlane::take_control_heard`]).
+    pub(crate) fn take_control_heard(&mut self) -> Option<crate::dataplane::ControlHeard> {
+        self.epochs_mut()
+            .filter_map(DataPlane::take_control_heard)
+            .last()
+    }
+
+    /// Whether the last inbound call took authentic data, under any epoch.
+    pub(crate) fn take_data_heard(&mut self) -> bool {
+        self.epochs_mut()
+            .fold(false, |heard, dp| dp.take_data_heard().max(heard))
+    }
+
+    /// Whether `dg` can be this peer's (see [`DataPlane::may_open`]).
+    pub(crate) fn may_open(&self, dg: &[u8]) -> bool {
+        let next = self.next.as_ref().map(|n| &*n.dp);
+        [Some(&*self.current), next, self.previous.as_deref()]
+            .into_iter()
+            .flatten()
+            .any(|dp| dp.may_open(dg))
     }
 
     /// A control packet just opened here that the other shards need, as

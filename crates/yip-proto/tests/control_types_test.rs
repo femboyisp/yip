@@ -149,6 +149,7 @@ fn test_all_existing_control_cmd_variants_round_trip() {
             peer: "node123".to_string(),
         },
         ControlCmd::GetXdpStatus,
+        ControlCmd::GetNatStatus,
         ControlCmd::SetXdpMode {
             mode: "native".to_string(),
         },
@@ -199,6 +200,7 @@ fn test_all_existing_control_response_variants_round_trip() {
                 last_answer_ms_ago: Some(1_500),
             }],
             netmap_key: Some("ab".repeat(32)),
+            nat: None,
             routes_not_installed: vec![yip_proto::control::RouteNotInstalled {
                 route: "0.0.0.0/0".into(),
                 reason: "why".into(),
@@ -228,6 +230,7 @@ fn test_all_existing_control_response_variants_round_trip() {
                 fec_ratio_pct: 12,
                 cert_status: "CA valid".to_string(),
                 allowed_ips: vec!["10.42.0.3/32".to_string()],
+                path: None,
                 name: Some("peer-3".to_string()),
                 name_source: Some("local_alias".to_string()),
                 name_collision: false,
@@ -686,6 +689,7 @@ fn test_peer_state_and_peer_stats_serde() {
         fec_ratio_pct: 10,
         cert_status: "CA valid".to_string(),
         allowed_ips: Vec::new(),
+        path: None,
         name: None,
         name_source: None,
         name_collision: false,

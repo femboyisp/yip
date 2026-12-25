@@ -1401,6 +1401,7 @@ pub fn dispatch_cmd(
                 mesh_ipv4: pm.local_ipv4().map(|(ip, prefix)| format!("{ip}/{prefix}")),
                 relays: pm.relay_status(),
                 netmap_key: pm.netmap_key_status(),
+                nat: Some(Box::new(pm.nat_status())).filter(|n| n.state != "unavailable"),
                 routes_not_installed: pm.routes_not_installed(),
                 route_warnings: pm.route_warnings(),
                 device_name: pm.resolved_local_device_name(),
@@ -1408,6 +1409,10 @@ pub fn dispatch_cmd(
                 dns_suffix: Some(pm.dns_suffix().to_string()),
             }
         }
+        ControlCmd::GetNatStatus => ControlResponse::NatStatus {
+            ok: true,
+            nat: pm.nat_status(),
+        },
         ControlCmd::ListPeers => {
             // The control socket is served by shard 0 (the only shard when
             // not sharded), which holds only its share of each peer's
@@ -2262,6 +2267,7 @@ pub fn format_cli_status(resp: &ControlResponse) -> Result<String, &str> {
             mesh_ipv4,
             relays,
             netmap_key,
+            nat,
             routes_not_installed,
             route_warnings,
             device_name,
@@ -2329,6 +2335,9 @@ pub fn format_cli_status(resp: &ControlResponse) -> Result<String, &str> {
                 Some(key) => {
                     let _ = writeln!(out, "  Netmap:     \x1b[32mverified\x1b[0m (key {key})");
                 }
+            }
+            if let Some(n) = nat {
+                let _ = writeln!(out, "  NAT:        {}", nat_summary(n));
             }
             for text in not_routed(routes_not_installed) {
                 let _ = writeln!(out, "  Not routed: \x1b[33m{text}\x1b[0m");
@@ -2448,6 +2457,109 @@ fn wr(r: std::io::Result<()>) -> Result<(), CliError> {
 fn print_json(resp: &ControlResponse, out: &mut dyn Write) -> Result<(), CliError> {
     let text = serde_json::to_string_pretty(resp).map_err(|e| e.to_string())?;
     wr(writeln!(out, "{text}"))
+}
+
+/// One line for a NAT classification (#568), as `yipctl status` shows it.
+pub fn nat_summary(n: &yip_proto::control::NatStatus) -> String {
+    match n.state.as_str() {
+        "done" => {
+            let mut s = format!(
+                "{} (mapping {}, filtering {})",
+                n.nat_type, n.mapping, n.filtering
+            );
+            if let Some(m) = n.mapped {
+                s.push_str(&format!(", public {m}"));
+            }
+            if n.provisional {
+                s.push_str(", filtering provisional");
+            }
+            if n.nat_type == "symmetric" {
+                s.push_str(if n.predictable {
+                    ", ports predictable"
+                } else {
+                    ", ports not predictable: peers behind port-restricted NATs use the relay"
+                });
+            }
+            s
+        }
+        "probing" => "probing...".to_string(),
+        "not_started" => "not probed yet".to_string(),
+        other => match &n.reason {
+            Some(r) => format!("{other}: {r}"),
+            None => other.to_string(),
+        },
+    }
+}
+
+/// `yipctl nat`: the classification and every probe behind it (#568).
+pub fn format_nat(n: &yip_proto::control::NatStatus) -> String {
+    use std::fmt::Write;
+    let mut out = String::new();
+    let _ = writeln!(out, "NAT:          {}", nat_summary(n));
+    if let Some(s) = n.server {
+        let _ = writeln!(out, "Probed:       {s}");
+    }
+    if let Some(d) = n.port_delta {
+        let _ = writeln!(out, "Port step:    {d}");
+    }
+    let _ = writeln!(
+        out,
+        "Prediction:   {}",
+        if n.prediction_enabled {
+            "on (opens this NAT toward a symmetric peer's next ports)"
+        } else {
+            "off (nat_port_prediction=false)"
+        }
+    );
+    if let (Some(r), "done") = (&n.reason, n.state.as_str()) {
+        let _ = writeln!(out, "Note:         {r}");
+    }
+    if let Some(age) = n.age_ms {
+        let _ = writeln!(out, "Found:        {} ago", format_duration(age / 1000));
+    }
+    if !n.probes.is_empty() {
+        let _ = writeln!(out, "Probes:");
+        for p in &n.probes {
+            let answer = match (p.answered, p.mapped) {
+                (true, Some(m)) => format!("seen as {m}"),
+                (true, None) => "answered".to_string(),
+                (false, _) => "no answer".to_string(),
+            };
+            let from = if p.reply_from == p.to {
+                String::new()
+            } else {
+                format!(" (answer from {})", p.reply_from)
+            };
+            let _ = writeln!(
+                out,
+                "  {:<15} to {}{from}, sent {}: {answer}",
+                p.test, p.to, p.sent
+            );
+        }
+    }
+    out
+}
+
+/// Query and display the NAT classification (`yipctl nat`).
+pub fn run_cli_nat(socket_path: &Path, json: bool) -> Result<(), CliError> {
+    nat_status(
+        &mut |cmd| client_query(socket_path, cmd),
+        json,
+        &mut std::io::stdout(),
+    )
+}
+
+/// [`run_cli_nat`] with the daemon behind `query`, printing to `out`.
+pub fn nat_status(query: &mut Query<'_>, json: bool, out: &mut dyn Write) -> Result<(), CliError> {
+    let resp = query(ControlCmd::GetNatStatus)?;
+    if json {
+        return print_json_or_err(resp, out);
+    }
+    match resp {
+        ControlResponse::NatStatus { nat, .. } => wr(write!(out, "{}", format_nat(&nat))),
+        ControlResponse::Err { error, .. } => Err(CliError::Msg(error)),
+        _ => Err("unexpected response format from daemon".into()),
+    }
 }
 
 /// Query and display daemon status.
@@ -5431,6 +5543,7 @@ mod tests {
             fec_recovered: 0,
             last_activity_ms: 0,
             allowed_ips: Vec::new(),
+            path: None,
         };
         let long = "Direct UDP (set: tls)";
         let peers = vec![peer(1, long), peer(2, "None")];
@@ -5522,6 +5635,7 @@ mod tests {
             mesh_ipv4: None,
             relays: Vec::new(),
             netmap_key: None,
+            nat: None,
             routes_not_installed: Vec::new(),
             route_warnings: Vec::new(),
             device_name: None,
@@ -5550,6 +5664,7 @@ mod tests {
             mesh_ipv4: None,
             relays: Vec::new(),
             netmap_key: None,
+            nat: None,
             routes_not_installed: Vec::new(),
             route_warnings: Vec::new(),
             device_name: None,
@@ -5590,6 +5705,7 @@ mod tests {
             mesh_ipv4: None,
             relays: Vec::new(),
             netmap_key: None,
+            nat: None,
             routes_not_installed: Vec::new(),
             route_warnings: Vec::new(),
             device_name: None,
@@ -5620,6 +5736,7 @@ mod tests {
                 mesh_ipv4: None,
                 relays: Vec::new(),
                 netmap_key,
+                nat: None,
                 routes_not_installed: Vec::new(),
                 route_warnings: Vec::new(),
                 device_name: None,
@@ -5661,6 +5778,7 @@ mod tests {
                 mesh_ipv4: None,
                 relays: Vec::new(),
                 netmap_key: None,
+                nat: None,
                 routes_not_installed: routes
                     .iter()
                     .map(|(route, reason)| RouteNotInstalled {
@@ -6319,6 +6437,7 @@ mod tests {
             name_source: None,
             name_collision: false,
             allowed_ips: Vec::new(),
+            path: None,
         };
 
         let p2 = PeerStats {
@@ -6342,6 +6461,7 @@ mod tests {
             name_source: None,
             name_collision: false,
             allowed_ips: Vec::new(),
+            path: None,
         };
 
         let peers = vec![p1, p2];
@@ -6412,6 +6532,7 @@ mod tests {
             name_source: None,
             name_collision: false,
             allowed_ips: Vec::new(),
+            path: None,
         };
         let (mut hist, mut tx, mut rx, mut first) = (Vec::new(), 0u64, 0u64, true);
         let out = render_top_dashboard(
@@ -8235,6 +8356,7 @@ mod tests {
             device_name: Some("workstation".into()),
             network_name: Some("corp".into()),
             dns_suffix: Some("internal".into()),
+            nat: None,
             routes_not_installed: Vec::new(),
             route_warnings: Vec::new(),
         };
@@ -8272,6 +8394,7 @@ mod tests {
                     fec_recovered: 0,
                     last_activity_ms: 0,
                     allowed_ips: Vec::new(),
+                    path: None,
                 },
                 PeerStats {
                     public_key: [2u8; 32],
@@ -8294,6 +8417,7 @@ mod tests {
                     fec_recovered: 0,
                     last_activity_ms: 0,
                     allowed_ips: Vec::new(),
+                    path: None,
                 },
                 PeerStats {
                     public_key: [3u8; 32],
@@ -8316,6 +8440,7 @@ mod tests {
                     fec_recovered: 0,
                     last_activity_ms: 0,
                     allowed_ips: Vec::new(),
+                    path: None,
                 },
             ],
         };

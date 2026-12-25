@@ -311,7 +311,7 @@ flowchart TD
 - **DPI Oracle**: CI runs nDPI (pinned commit, stock rules): raw obfuscated traffic (`obf_psk` set) must be Unknown, and `transport=quic` must classify as QUIC. CI also runs `bin/yipd/tests/run-multi-dpi-oracle.sh` (nDPI, Zeek, Suricata, tshark) over the four modes. Accepted risk: raw obfuscated traffic trips nDPI's Suspicious Entropy risk, which CI does not gate.
 
 ### 6. NAT Traversal & Blind Relays
-- **UDP Hole-Punching**: A `yip-rendezvous` server reports each peer's observed address and asks both sides to punch; mesh members also learn their public address from peers (#527). There is no STUN client and no NAT-type classification.
+- **UDP Hole-Punching**: A `yip-rendezvous` server reports each peer's observed address to the other, and both send handshakes there; mesh members also learn their public address from peers (#527). There is no STUN client: yipd classifies its NAT against its relay with the relay's own probes (`yipctl nat`, #568). Port prediction helps only when the other side is behind a cone NAT that filters by port; two symmetric NATs use the relay.
 - **Zero-Knowledge Blind Relays**: Untrusted rendezvous nodes (`yip-rendezvous`) relay encrypted envelopes without possessing decryption keys or inspecting packet contents.
 - **Seamless Roaming**: Cryptographic session binding automatically maintains connection state when roaming between Wi-Fi, Ethernet, and cellular interfaces.
 - **Headless Daemon Control**: Full management and real-time observability over a protected UNIX domain control socket using the `yipctl` command-line utility.

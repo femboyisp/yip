@@ -188,7 +188,7 @@ fn test_daita_receiver_drops_injected_junk_datagram() {
     let (mut pm_a, mut pm_b, ep_a, ep_b) = setup_established_daita_pair(DaitaProfile::Balanced);
 
     let key = pm_a
-        .obf_key_for_egress(ep_b, JUNK_TYPE)
+        .obf_key_for_egress(None, ep_b, JUNK_TYPE)
         .expect("must have established session key");
 
     // Manually forge an obfuscated JUNK_TYPE datagram

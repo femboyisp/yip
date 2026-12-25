@@ -80,6 +80,12 @@ pub struct PeerStats {
     pub cert_status: String,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub allowed_ips: Vec<String>,
+    /// How traffic reaches the peer (#568): `direct` (a configured or
+    /// published endpoint), `punched` (a hole punched through NAT), `relay`
+    /// (through the rendezvous server's relay) or `pending` (no session).
+    /// Absent from daemons before #568.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path: Option<String>,
     /// Resolved DNS device name from `NameTable` (#383).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,

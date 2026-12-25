@@ -23,6 +23,7 @@ pub mod mdns;
 pub mod membership;
 pub mod metrics;
 pub mod mode;
+mod nat;
 mod path;
 pub mod peer_manager;
 pub mod pipeline_work;
