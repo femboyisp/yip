@@ -904,11 +904,146 @@ pub fn rx_queues_in_use(ifname: &str) -> io::Result<Option<u32>> {
     Ok(channels_in_use(&ch))
 }
 
+/// `struct ethtool_drvinfo` (`ETHTOOL_GDRVINFO`).
+#[repr(C)]
+struct EthtoolDrvinfo {
+    cmd: u32,
+    driver: [u8; 32],
+    version: [u8; 32],
+    fw_version: [u8; 32],
+    bus_info: [u8; 32],
+    erom_version: [u8; 32],
+    reserved2: [u8; 12],
+    n_priv_flags: u32,
+    n_stats: u32,
+    testinfo_len: u32,
+    eedump_len: u32,
+    regdump_len: u32,
+}
+
+const ETHTOOL_GDRVINFO: u32 = 0x3;
+
+/// The text before the first NUL of a fixed-size C string field.
+fn c_field(b: &[u8]) -> String {
+    let end = b.iter().position(|&c| c == 0).unwrap_or(b.len());
+    String::from_utf8_lossy(&b[..end]).into_owned()
+}
+
+/// The driver behind `ifname`, as `ethtool -i` names it (`veth`, `ena`,
+/// `mlx5_core`, ...).
+pub fn driver_name(ifname: &str) -> io::Result<String> {
+    let name = ifname.as_bytes();
+    if name.is_empty() || name.len() >= libc::IFNAMSIZ || name.contains(&0) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("bad interface name {ifname:?}"),
+        ));
+    }
+    let mut info = EthtoolDrvinfo {
+        cmd: ETHTOOL_GDRVINFO,
+        driver: [0; 32],
+        version: [0; 32],
+        fw_version: [0; 32],
+        bus_info: [0; 32],
+        erom_version: [0; 32],
+        reserved2: [0; 12],
+        n_priv_flags: 0,
+        n_stats: 0,
+        testinfo_len: 0,
+        eedump_len: 0,
+        regdump_len: 0,
+    };
+    // SAFETY: an all-zero `ifreq` is a valid value (an empty name and a null
+    // union member).
+    let mut ifr: libc::ifreq = unsafe { std::mem::zeroed() };
+    for (dst, &b) in ifr.ifr_name.iter_mut().zip(name) {
+        *dst = b as libc::c_char;
+    }
+    ifr.ifr_ifru.ifru_data = std::ptr::addr_of_mut!(info).cast::<libc::c_char>();
+    // SAFETY: plain socket(2); checked.
+    let fd = cvt(unsafe {
+        libc::socket(
+            libc::AF_INET,
+            union(&[libc::SOCK_DGRAM as u32, libc::SOCK_CLOEXEC as u32]) as i32,
+            0,
+        )
+    })?;
+    // SAFETY: `fd` is the socket just opened; `ifr` names the interface and
+    // points `ifru_data` at `info`, a live `ethtool_drvinfo` the kernel
+    // fills in. Both outlive the call.
+    let rc = cvt(unsafe { libc::ioctl(fd, libc::SIOCETHTOOL, &raw mut ifr) });
+    // SAFETY: `fd` was opened above and is closed once.
+    unsafe {
+        libc::close(fd);
+    }
+    rc.map_err(|e| io::Error::new(e.kind(), format!("ETHTOOL_GDRVINFO on {ifname}: {e}")))?;
+    Ok(c_field(&info.driver))
+}
+
 /// RX queues in use per a filled-in `ethtool_channels`: RX-only plus
 /// combined channels, `None` when the driver reports none.
 fn channels_in_use(ch: &EthtoolChannels) -> Option<u32> {
     let n = ch.rx_count.saturating_add(ch.combined_count);
     (n > 0).then_some(n)
+}
+
+const IFLA_XDP: u16 = 43;
+const IFLA_XDP_PROG_ID: u16 = 4;
+const IFLA_XDP_SKB_PROG_ID: u16 = 6;
+const IFLA_XDP_DRV_PROG_ID: u16 = 7;
+const IFLA_XDP_HW_PROG_ID: u16 = 8;
+/// The flag bits of an attribute type (`NLA_F_NESTED`, `NLA_F_NET_BYTEORDER`).
+const NLA_TYPE_MASK: u16 = 0x3fff;
+
+/// The ids of the XDP programs attached to the link in a reply to
+/// [`build_link_request`] (#564): one per attach mode (several only when
+/// more than one mode is in use), none when no program is attached.
+/// `Ok(None)` while the reply has not come.
+pub fn parse_link_xdp_reply(buf: &[u8], seq: u32) -> io::Result<Option<Vec<u32>>> {
+    for m in messages(buf).filter(|m| m.seq == seq) {
+        if m.ty == libc::NLMSG_ERROR as u16 {
+            nl_error(m.payload)?;
+            continue;
+        }
+        if m.ty != libc::RTM_NEWLINK || m.payload.len() < IFINFOMSG_LEN {
+            continue;
+        }
+        let mut ids = Vec::new();
+        for (ty, data) in attrs(m.payload, IFINFOMSG_LEN) {
+            if ty & NLA_TYPE_MASK != IFLA_XDP {
+                continue;
+            }
+            for (t, d) in attrs(data, 0) {
+                let id_attr = matches!(
+                    t & NLA_TYPE_MASK,
+                    IFLA_XDP_PROG_ID
+                        | IFLA_XDP_SKB_PROG_ID
+                        | IFLA_XDP_DRV_PROG_ID
+                        | IFLA_XDP_HW_PROG_ID
+                );
+                if id_attr && d.len() == 4 {
+                    let id = ne32(d, 0);
+                    if id != 0 && !ids.contains(&id) {
+                        ids.push(id);
+                    }
+                }
+            }
+        }
+        return Ok(Some(ids));
+    }
+    Ok(None)
+}
+
+/// The ids of the XDP programs attached to the interface with index
+/// `idx` (see [`parse_link_xdp_reply`]): by index, so a renamed interface
+/// is still found. An interface that no longer exists is `ENODEV`.
+pub fn xdp_prog_ids(idx: u32) -> io::Result<Vec<u32>> {
+    let mut nl = RtNetlink::open()?;
+    let seq = nl.next_seq();
+    let req = build_link_request(seq, idx);
+    nl.exchange(&req, 8, "no RTM_NEWLINK reply", |b| {
+        parse_link_xdp_reply(b, seq)
+    })
 }
 
 /// [`Lookup::link_get`] for `ifname`, on a one-off socket.
@@ -1547,6 +1682,71 @@ mod tests {
     }
 
     #[test]
+    fn link_xdp_reply_lists_the_attached_programs() {
+        let link = |xdp: &[(u16, u32)]| {
+            let mut p = vec![0u8; IFINFOMSG_LEN];
+            push_attr(&mut p, IFLA_MTU, &1500u32.to_ne_bytes());
+            if !xdp.is_empty() {
+                let mut nest = Vec::new();
+                push_attr(&mut nest, 2, &[1u8]); // IFLA_XDP_ATTACHED
+                for &(t, id) in xdp {
+                    push_attr(&mut nest, t, &id.to_ne_bytes());
+                }
+                // The kernel may set NLA_F_NESTED.
+                push_attr(&mut p, IFLA_XDP | 0x8000, &nest);
+            }
+            nlmsg(libc::RTM_NEWLINK, 5, &p)
+        };
+        assert_eq!(parse_link_xdp_reply(&link(&[]), 5).unwrap(), Some(vec![]));
+        // One program: its id comes as IFLA_XDP_PROG_ID and as the
+        // mode's own attribute; listed once.
+        let one = link(&[(IFLA_XDP_PROG_ID, 135), (IFLA_XDP_SKB_PROG_ID, 135)]);
+        assert_eq!(parse_link_xdp_reply(&one, 5).unwrap(), Some(vec![135]));
+        // Several modes at once (no IFLA_XDP_PROG_ID), and a zero id.
+        let multi = link(&[
+            (IFLA_XDP_DRV_PROG_ID, 7),
+            (IFLA_XDP_HW_PROG_ID, 9),
+            (IFLA_XDP_PROG_ID, 0),
+        ]);
+        assert_eq!(parse_link_xdp_reply(&multi, 5).unwrap(), Some(vec![7, 9]));
+        // A short id attribute is not an id.
+        let mut p = vec![0u8; IFINFOMSG_LEN];
+        let mut nest = Vec::new();
+        push_attr(&mut nest, IFLA_XDP_PROG_ID, &[1, 0]);
+        push_attr(&mut p, IFLA_XDP, &nest);
+        let short = nlmsg(libc::RTM_NEWLINK, 5, &p);
+        assert_eq!(parse_link_xdp_reply(&short, 5).unwrap(), Some(vec![]));
+        // Not ours yet, or another message: no answer.
+        assert_eq!(parse_link_xdp_reply(&link(&[]), 6).unwrap(), None);
+        assert_eq!(
+            parse_link_xdp_reply(&nlmsg(libc::RTM_NEWROUTE, 5, &p), 5).unwrap(),
+            None
+        );
+        assert_eq!(
+            parse_link_xdp_reply(&nlmsg(libc::RTM_NEWLINK, 5, &p[..4]), 5).unwrap(),
+            None
+        );
+        // An ACK first is skipped; a netlink error is the answer.
+        let mut acked = nlmsg(libc::NLMSG_ERROR as u16, 5, &err_payload(0));
+        acked.extend(link(&[(IFLA_XDP_PROG_ID, 3)]));
+        assert_eq!(parse_link_xdp_reply(&acked, 5).unwrap(), Some(vec![3]));
+        let e = parse_link_xdp_reply(
+            &nlmsg(libc::NLMSG_ERROR as u16, 5, &err_payload(-libc::ENODEV)),
+            5,
+        )
+        .unwrap_err();
+        assert_eq!(e.raw_os_error(), Some(libc::ENODEV));
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore = "makes syscalls")]
+    fn xdp_prog_ids_of_a_missing_link_is_an_error() {
+        // No interface has the largest index.
+        let e = xdp_prog_ids(i32::MAX as u32).unwrap_err();
+        assert_eq!(e.raw_os_error(), Some(libc::ENODEV));
+    }
+
+    #[test]
     fn link_reply_edges() {
         let mut p = vec![0u8; IFINFOMSG_LEN];
         push_attr(&mut p, IFLA_ADDRESS, &[2, 0, 0, 0, 0, 0xa]);
@@ -2016,5 +2216,29 @@ mod tests {
         assert_eq!(channels_in_use(&ch(0, 4)), Some(4));
         assert_eq!(channels_in_use(&ch(2, 3)), Some(5));
         assert_eq!(channels_in_use(&ch(u32::MAX, 3)), Some(u32::MAX));
+    }
+
+    #[test]
+    fn c_field_stops_at_the_first_nul() {
+        let mut b = [0u8; 32];
+        b[..4].copy_from_slice(b"veth");
+        assert_eq!(c_field(&b), "veth");
+        assert_eq!(c_field(b"mlx5_core"), "mlx5_core");
+        assert_eq!(c_field(&[0u8; 32]), "");
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore = "makes syscalls")]
+    fn driver_name_rejects_bad_names_and_missing_links() {
+        for bad in ["", "a\0b", "0123456789abcdef"] {
+            let e = driver_name(bad).unwrap_err();
+            assert_eq!(e.kind(), io::ErrorKind::InvalidInput, "{bad:?}");
+        }
+        assert!(driver_name("yip-no-such0").is_err());
+        // `lo` has no ethtool driver info on some kernels; when it answers,
+        // the name is not empty.
+        if let Ok(d) = driver_name("lo") {
+            assert!(!d.is_empty());
+        }
     }
 }

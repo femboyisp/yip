@@ -338,7 +338,7 @@ Because reconstruction completes in sub-microsecond time, the repair overhead is
 
 ### Clean Performance & The Real-World Loss Dynamic
 
-On a clean path `yip` is slower than kernel WireGuard. Single-stream TCP over the EC2 WAN path was 214.9 Mbit/s for yip against 401.15 Mbit/s for WireGuard (median of 24 runs); the local netns head-to-head is pending: re-run with committed output. An AF_XDP data path is opt-in (`driver=xdp`, #537); in copy mode it is slower than the kernel socket.
+On a clean path `yip` is slower than kernel WireGuard. Single-stream TCP over the EC2 WAN path was 214.9 Mbit/s for yip against 401.15 Mbit/s for WireGuard (median of 24 runs); the local netns head-to-head is pending: re-run with committed output. An AF_XDP data path is opt-in (`driver=xdp`, #537); in copy mode it is expected to be slower than the kernel socket.
 
 On cellular data, satellite, crowded Wi-Fi, and cross-continental WAN transit, packet loss is common. Once loss appears, **the order between WireGuard and yip reverses**.
 
@@ -435,7 +435,7 @@ If your goal is contributing to the codebase, extending driver backends, or audi
    - Understand the three driver tiers:
      - Tier 1: Standard POSIX vectorized sockets (`sendmmsg` / `recvmmsg` with GSO/GRO).
      - Tier 2: Linux `io_uring` asynchronous rings (single-shot `recvmsg` receives).
-     - Tier 3 (opt-in, #537): Linux `AF_XDP` (XSK) driver with dedicated UMEM frame rings (`driver=xdp`). In copy mode it is slower than the kernel socket.
+     - Tier 3 (opt-in, #537): Linux `AF_XDP` (XSK) driver with dedicated UMEM frame rings (`driver=xdp`). In copy mode it is expected to be slower than the kernel socket.
 
 ### Pathway 3: For Network Researchers and Academics
 

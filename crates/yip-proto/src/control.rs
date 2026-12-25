@@ -646,12 +646,22 @@ pub enum ControlResponse {
         attached_mode: String,
         zero_copy_supported: bool,
         prog_id: Option<u32>,
+        /// Why no XDP program is attached (`attached_mode` `none`): AF_XDP
+        /// setup failed at startup, or a runtime mode change left nothing
+        /// attached, or one is in progress (#564). `None` while attached,
+        /// and from older daemons.
+        #[serde(default)]
+        inactive_reason: Option<String>,
         queues_count: usize,
         hardware_offload_queues: Vec<u32>,
         umem_slabs: usize,
         umem_chunk_size: usize,
         umem_total_chunks: usize,
-        umem_free_chunks: usize,
+        /// Free UMEM chunks, or `None` (JSON `null`) when the daemon does
+        /// not measure them (#560), or not yet (#564: until every shard's
+        /// sockets have reported, within a second of opening).
+        #[serde(default)]
+        umem_free_chunks: Option<usize>,
         fill_ring_drops: u64,
         rx_ring_drops: u64,
         tx_ring_drops: u64,

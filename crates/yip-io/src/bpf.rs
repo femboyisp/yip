@@ -27,6 +27,7 @@ pub const BPF_MAP_CREATE: libc::c_int = 0;
 pub const BPF_MAP_UPDATE_ELEM: libc::c_int = 2;
 pub const BPF_MAP_DELETE_ELEM: libc::c_int = 3;
 pub const BPF_PROG_LOAD: libc::c_int = 5;
+pub const BPF_OBJ_GET_INFO_BY_FD: libc::c_int = 15;
 pub const BPF_LINK_CREATE: libc::c_int = 28;
 
 // BPF types
@@ -247,6 +248,15 @@ pub struct BpfLinkCreateAttr {
     pub flags: u32,
 }
 
+/// `bpf_attr.info` for `BPF_OBJ_GET_INFO_BY_FD`.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct BpfObjInfoAttr {
+    pub bpf_fd: u32,
+    pub info_len: u32,
+    pub info: u64,
+}
+
 /// Linux `union bpf_attr` representation, 152 bytes.
 #[repr(C)]
 pub union BpfAttr {
@@ -254,7 +264,50 @@ pub union BpfAttr {
     pub map_elem: BpfMapElemAttr,
     pub prog_load: BpfProgLoadAttr,
     pub link_create: BpfLinkCreateAttr,
+    pub obj_info: BpfObjInfoAttr,
     pub pad: [u8; 152],
+}
+
+/// Whether a netlink detach (`XDP_FLAGS_REPLACE` naming our program)
+/// failed because our program is not attached any more: `ENODEV`, the
+/// interface is gone; `EEXIST`, another program (or none) is attached.
+fn detach_found_it_gone(e: &io::Error) -> bool {
+    matches!(e.raw_os_error(), Some(libc::ENODEV | libc::EEXIST))
+}
+
+/// A program id read by [`bpf_prog_id`], if it names a program: the
+/// kernel never hands out id 0.
+fn known_prog_id(read: io::Result<u32>) -> Option<u32> {
+    read.ok().filter(|&id| id != 0)
+}
+
+/// The kernel's id of the BPF program `prog_fd` (`bpf_prog_info.id`, what
+/// `bpftool prog` and `ip link` show), from `BPF_OBJ_GET_INFO_BY_FD`.
+pub fn bpf_prog_id(prog_fd: RawFd) -> io::Result<u32> {
+    let fd = u32::try_from(prog_fd).map_err(|_| io::Error::from_raw_os_error(libc::EBADF))?;
+    // The head of `struct bpf_prog_info`: `type`, then `id`. The kernel
+    // copies at most `info_len` bytes, so asking for these two is enough.
+    let mut info = [0u32; 2];
+    let mut attr = BpfAttr { pad: [0u8; 152] };
+    attr.obj_info = BpfObjInfoAttr {
+        bpf_fd: fd,
+        info_len: std::mem::size_of_val(&info) as u32,
+        info: info.as_mut_ptr() as u64,
+    };
+    // SAFETY: `attr` is a zeroed `bpf_attr` with the `info` member set; it
+    // points at `info`, a live buffer of `info_len` bytes the kernel writes.
+    // The kernel also writes `info_len` back into `attr` (the length it
+    // filled), so it gets a mutable pointer to the live, exclusively
+    // borrowed `attr`.
+    let rc = unsafe {
+        sys_bpf(
+            BPF_OBJ_GET_INFO_BY_FD,
+            std::ptr::addr_of_mut!(attr).cast::<libc::c_void>(),
+            std::mem::size_of::<BpfAttr>(),
+        )
+    };
+    cvt(rc)?;
+    Ok(info[1])
 }
 
 /// Raw syscall wrapper for Linux `bpf(2)`.
@@ -1459,6 +1512,45 @@ impl XdpRedirectFilter {
         self.prog_fd
     }
 
+    /// The kernel's id of the attached program (as `ip link` and
+    /// `bpftool prog` show it, #564), or `None` if it cannot be read.
+    pub fn prog_id(&self) -> Option<u32> {
+        known_prog_id(bpf_prog_id(self.prog_fd))
+    }
+
+    /// Detach the program and close the descriptors now (#564). A
+    /// `BPF_LINK_CREATE` link detaches when its fd closes, which cannot
+    /// fail. A netlink detach that fails leaves the filter as it was,
+    /// still attached and holding its descriptors, so the caller can keep
+    /// using it; one that finds the program gone already (the interface
+    /// was removed, or another program replaced it) counts as done.
+    /// Netlink detach needs `XDP_FLAGS_REPLACE` (Linux 5.7); older kernels
+    /// refuse it with `EINVAL`.
+    pub fn detach(&mut self) -> io::Result<()> {
+        self.detach_with(netlink_detach_xdp)
+    }
+
+    /// [`Self::detach`] with the netlink detach (`netlink_detach_xdp`)
+    /// passed in.
+    fn detach_with(
+        &mut self,
+        detach: impl FnOnce(u32, RawFd, u32) -> io::Result<()>,
+    ) -> io::Result<()> {
+        if let XdpAttachment::Netlink { ifindex, flags } = self.attachment {
+            if self.prog_fd >= 0 {
+                if let Err(e) = detach(ifindex, self.prog_fd, flags) {
+                    if !detach_found_it_gone(&e) {
+                        return Err(e);
+                    }
+                }
+            }
+            self.attachment = XdpAttachment::None;
+        }
+        // Closes a link (detaching it) and the descriptors.
+        let _ = self.release(|_, _, _| Ok(()));
+        Ok(())
+    }
+
     /// Consumes the filter container, returning raw file descriptors `(map_fd, prog_fd)`
     /// without closing them.
     ///
@@ -1670,6 +1762,17 @@ impl XdpRedirectFilter {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_prog_id_is_known_only_when_read_and_not_zero() {
+        assert_eq!(known_prog_id(Ok(135)), Some(135));
+        assert_eq!(known_prog_id(Ok(0)), None);
+        assert_eq!(
+            known_prog_id(Err(io::Error::from_raw_os_error(libc::EBADF))),
+            None
+        );
+    }
+
     use std::cell::RefCell;
 
     /// An ifindex no interface has.
@@ -2357,6 +2460,64 @@ mod tests {
         assert!(peer_closed(link_kept), "link fd closed");
         assert!(peer_closed(map_kept), "map fd closed");
         assert!(peer_closed(prog_kept), "program fd closed");
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore = "socketpair")]
+    fn a_failed_detach_keeps_the_filter_attached() {
+        let attachment = XdpAttachment::Netlink {
+            ifindex: 9,
+            flags: XDP_FLAGS_SKB_MODE,
+        };
+        let (map, map_kept) = sock_pair();
+        let (prog, prog_kept) = sock_pair();
+        let mut f = filter(map, prog, attachment);
+        let e = f
+            .detach_with(|_, _, _| Err(io::Error::from_raw_os_error(libc::EBUSY)))
+            .unwrap_err();
+        assert_eq!(e.raw_os_error(), Some(libc::EBUSY));
+        assert_eq!(f.attachment(), attachment);
+        assert_eq!((f.map_fd(), f.prog_fd()), (map, prog));
+        assert!(!peer_closed(map_kept) && !peer_closed(prog_kept));
+
+        // Pre-5.7 kernels refuse XDP_FLAGS_REPLACE: kept as well.
+        assert!(f
+            .detach_with(|_, _, _| Err(io::Error::from_raw_os_error(libc::EINVAL)))
+            .is_err());
+        assert_eq!(f.attachment(), attachment);
+        // A later detach that works finishes the job (and keeps Drop from
+        // running the real netlink detach on the made-up ifindex).
+        f.detach_with(|_, _, _| Ok(())).unwrap();
+        assert_eq!(f.attachment(), XdpAttachment::None);
+        assert_eq!((f.map_fd(), f.prog_fd()), (-1, -1));
+
+        // Our program is gone already (interface removed, or replaced):
+        // done, and the descriptors are closed.
+        for gone in [libc::ENODEV, libc::EEXIST] {
+            let (map, map_kept) = sock_pair();
+            let (prog, prog_kept) = sock_pair();
+            let mut f = filter(map, prog, attachment);
+            f.detach_with(|i, p, fl| {
+                assert_eq!((i, p, fl), (9, prog, XDP_FLAGS_SKB_MODE));
+                Err(io::Error::from_raw_os_error(gone))
+            })
+            .unwrap();
+            assert_eq!(f.attachment(), XdpAttachment::None, "errno {gone}");
+            assert_eq!((f.map_fd(), f.prog_fd()), (-1, -1));
+            assert!(peer_closed(map_kept) && peer_closed(prog_kept));
+        }
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore = "socketpair")]
+    fn detaching_a_link_closes_it() {
+        let (link, link_kept) = sock_pair();
+        let (map, _mk) = sock_pair();
+        let (prog, _pk) = sock_pair();
+        let mut f = filter(map, prog, XdpAttachment::Link(link));
+        f.detach().unwrap();
+        assert_eq!(f.attachment(), XdpAttachment::None);
+        assert!(peer_closed(link_kept), "link fd closed");
     }
 
     #[test]

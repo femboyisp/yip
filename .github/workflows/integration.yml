@@ -582,6 +582,21 @@ jobs:
           bash crates/yip-bench/wan/tests/test-aws-harness-args.sh
           bash crates/yip-bench/wan/tests/test-af-xdp-ec2.sh
 
+      - name: Run the driver=xdp runtime mode switch test (#564)
+        # run-netns-xdp-switch.sh: `yipctl xdp set` switches A generic ->
+        # native -> generic while iperf3 runs through the tunnel; the session
+        # survives, status matches `ip link`, free UMEM chunks move under
+        # load, offload is refused, and native on a veth that refuses it
+        # rolls back to generic. Prints the pause a switch causes. Then a0
+        # (and its carrier) go down for 5 s under pings, generic and native:
+        # A must stay under 20% of a core and carry traffic again after.
+        run: |
+          sudo bash bin/yipd/tests/run-netns-xdp-switch.sh "$(pwd)/target/release/yipd" | tee /tmp/xdp-switch.log
+          if grep -q "^SKIP run-netns-xdp-switch" /tmp/xdp-switch.log; then
+            echo "::error::driver=xdp switch test skipped: expected root, ip, ping, iperf3, python3 and timeout in this job"
+            exit 1
+          fi
+
       - name: Run the rekey.91 relay-forced money test under sudo (poll driver)
         if: ${{ !cancelled() && steps.tools.outcome == 'success' }}
         # run-netns-rekey-relay.sh: the run-netns-relay.sh RELAY-FORCED

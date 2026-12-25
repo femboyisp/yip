@@ -37,3 +37,4 @@ pub mod ticket;
 mod tls;
 pub mod tunnel;
 pub mod wire_glue;
+pub mod xdp_switch;

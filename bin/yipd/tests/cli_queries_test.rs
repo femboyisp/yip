@@ -500,12 +500,13 @@ fn full(cmd: &str) -> Option<ControlResponse> {
             attached_mode: "drv".into(),
             zero_copy_supported: true,
             prog_id: Some(42),
+            inactive_reason: None,
             queues_count: 4,
             hardware_offload_queues: vec![0, 2],
             umem_slabs: 2,
             umem_chunk_size: 2048,
             umem_total_chunks: 400,
-            umem_free_chunks: 300,
+            umem_free_chunks: Some(300),
             fill_ring_drops: 1,
             rx_ring_drops: 2,
             tx_ring_drops: 3,
@@ -692,12 +693,13 @@ fn bare(cmd: &str) -> Option<ControlResponse> {
             attached_mode: "skb".into(),
             zero_copy_supported: false,
             prog_id: None,
+            inactive_reason: None,
             queues_count: 1,
             hardware_offload_queues: vec![],
             umem_slabs: 0,
             umem_chunk_size: 0,
             umem_total_chunks: 0,
-            umem_free_chunks: 0,
+            umem_free_chunks: None,
             fill_ring_drops: 0,
             rx_ring_drops: 0,
             tx_ring_drops: 0,
@@ -727,6 +729,64 @@ fn bare(cmd: &str) -> Option<ControlResponse> {
     })
 }
 
+/// `bare`, with AF_XDP not in use (#564): nothing attached, for a reason,
+/// and zero-copy claimed supported (the CLI must not show it as in use).
+fn xdp_off(cmd: &str) -> Option<ControlResponse> {
+    match bare(cmd)? {
+        ControlResponse::XdpStatus {
+            ok,
+            interface,
+            mode,
+            bound_mode,
+            zero_copy_supported,
+            queues_count,
+            hardware_offload_queues,
+            umem_slabs,
+            umem_chunk_size,
+            umem_total_chunks,
+            umem_free_chunks,
+            fill_ring_drops,
+            rx_ring_drops,
+            tx_ring_drops,
+            completion_ring_drops,
+            rx_packets,
+            tx_packets,
+            rx_bytes,
+            tx_bytes,
+            path,
+            ..
+        } => Some(ControlResponse::XdpStatus {
+            ok,
+            interface,
+            mode,
+            bound_mode,
+            attached_mode: "none".into(),
+            // As an older daemon could say beside a gone program: the CLI
+            // still says nothing is in use.
+            zero_copy_supported: !zero_copy_supported,
+            prog_id: None,
+            inactive_reason: Some("AF_XDP setup on a0 failed: no such device".into()),
+            queues_count,
+            hardware_offload_queues,
+            umem_slabs,
+            umem_chunk_size,
+            umem_total_chunks,
+            umem_free_chunks,
+            fill_ring_drops,
+            rx_ring_drops,
+            tx_ring_drops,
+            completion_ring_drops,
+            rx_packets,
+            tx_packets,
+            rx_bytes,
+            tx_bytes,
+            path,
+            zero_copy_refused: None,
+        }),
+        other => Some(other),
+    }
+}
+
 #[test]
 fn every_fixture_reads_back_as_itself() {
     // The reply enum is untagged: a fixture that reads back as another
@@ -751,6 +811,7 @@ fn every_fixture_reads_back_as_itself() {
         for (which, r) in [
             ("full", full(cmd)),
             ("bare", bare(cmd)),
+            ("xdp_off", xdp_off(cmd)),
             ("not_ok", not_ok(cmd)),
         ] {
             let r = r.unwrap();
@@ -1974,7 +2035,7 @@ fn xdp() {
          \x20 TX:                      6 pkts (8 B)\n\
          \x20 RX Rejected:             0 malformed, 0 not for this host, 0 martian source, 0 bad UDP checksum (dropped)\n\
          \x20 TX via Kernel Socket:    0 (ring full 0, frame build failed 0, ring stalled 0)\n\
-         \x20 TX Send Errors:          0\n\
+         \x20 TX Send Errors:          0 (dropped datagrams: yip_udp_send_dropped_total in yipctl metrics)\n\
          \x20 Multi-buffer Frames:     rx 0 tx 0\n",
             stderr: "",
         },
@@ -1998,7 +2059,7 @@ fn xdp() {
          \x20 Slabs:                   0\n\
          \x20 Chunk Size:              0 B\n\
          \x20 Total Chunks:            0\n\
-         \x20 Free Chunks:             0 (0.0% available)\n\
+         \x20 Free Chunks:             unknown\n\
          \n\
          \x1b[1mRing Drop Counters:\x1b[0m\n\
          \x20 Fill Ring Drops:         0\n\
@@ -2013,7 +2074,46 @@ fn xdp() {
          \x20 TX:                      0 pkts (0 B)\n\
          \x20 RX Rejected:             0 malformed, 0 not for this host, 0 martian source, 0 bad UDP checksum (dropped)\n\
          \x20 TX via Kernel Socket:    0 (ring full 0, frame build failed 0, ring stalled 0)\n\
-         \x20 TX Send Errors:          0\n\
+         \x20 TX Send Errors:          0 (dropped datagrams: yip_udp_send_dropped_total in yipctl metrics)\n\
+         \x20 Multi-buffer Frames:     rx 0 tx 0\n",
+            stderr: "",
+        },
+    );
+    check(
+        "xdp-status-off",
+        &["xdp", "status"],
+        xdp_off,
+        Want {
+            requests: &[r#"{"cmd":"get_xdp_status"}"#],
+            success: true,
+            stdout: "\x1b[1;36meBPF XDP & Zero-Copy Packet Telemetry\x1b[0m\n\
+         \x20 Interface:               none (unbound)\n\
+         \x20 Configured Mode:         auto\n\
+         \x20 Bound Mode:              generic\n\
+         \x20 Attached BPF Mode:       none (not attached: AF_XDP setup on a0 failed: no such device)\n\
+         \x20 Zero-Copy:               \x1b[33mnot in use (nothing attached)\x1b[0m\n\
+         \x20 Queues:                  1 (offloaded queues: none)\n\
+         \n\
+         \x1b[1mUMEM Shared Memory Pool:\x1b[0m\n\
+         \x20 Slabs:                   0\n\
+         \x20 Chunk Size:              0 B\n\
+         \x20 Total Chunks:            0\n\
+         \x20 Free Chunks:             unknown\n\
+         \n\
+         \x1b[1mRing Drop Counters:\x1b[0m\n\
+         \x20 Fill Ring Drops:         0\n\
+         \x20 RX Ring Drops:           0\n\
+         \x20 TX Ring Drops:           0\n\
+         \x20 Completion Ring Drops:   0\n\
+         \x20 RX Invalid Descs:        0\n\
+         \x20 TX Ring Empty (kicks):   0\n\
+         \n\
+         \x1b[1mTraffic Counters:\x1b[0m\n\
+         \x20 RX:                      0 pkts (0 B)\n\
+         \x20 TX:                      0 pkts (0 B)\n\
+         \x20 RX Rejected:             0 malformed, 0 not for this host, 0 martian source, 0 bad UDP checksum (dropped)\n\
+         \x20 TX via Kernel Socket:    0 (ring full 0, frame build failed 0, ring stalled 0)\n\
+         \x20 TX Send Errors:          0 (dropped datagrams: yip_udp_send_dropped_total in yipctl metrics)\n\
          \x20 Multi-buffer Frames:     rx 0 tx 0\n",
             stderr: "",
         },

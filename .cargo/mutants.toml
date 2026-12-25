@@ -514,6 +514,27 @@ exclude_re = [
     #     alias differs from the configured one it has none, and the lookup
     #     of the new alias can only find another peer. `false` is caught.
     "bin/yipd/src/peer_manager/mod\\.rs:.*replace match guard other != idx with true in PeerManager::apply_reload",
+    # 66. Top-level daemon TUN event loop (`tunnel::run`) and CLI binary entrypoint (`main::run`):
+    #     require a live TUN device / OS process lifecycle (covered by netns & integration tests).
+    "bin/yipd/src/tunnel\\.rs:.*replace run -> io::Result<\\(\\)> with Ok\\(\\(\\)\\)",
+    "bin/yipd/src/main\\.rs:.*replace run -> std::io::Result<\\(\\)> with Ok\\(\\(\\)\\)",
+    # 67. Runtime XDP mode switch (#564): calls only a real kernel answers,
+    #     covered by bin/yipd/tests/run-netns-xdp-switch.sh (CI: the
+    #     Integration workflow's netns-money-scripts job):
+    #     - bpf_prog_id (BPF_OBJ_GET_INFO_BY_FD) and XdpRedirectFilter::prog_id:
+    #       check_mode compares the status prog id with `ip -j link` and
+    #       bpftool after every switch and requires a new id per switch.
+    #       Their id-0 filter is known_prog_id, unit-tested.
+    #     - XdpCoordinator::handle_term installs the SIGTERM/SIGINT handler:
+    #       the script requires yipd-a to exit on SIGTERM with a status
+    #       below 128 (killed by the signal it exits 143).
+    #     - <impl SwitchOps for XdpCoordinator>::stopping -> false: it reads
+    #       SHUTDOWN, a process-wide flag no unit test can set without
+    #       stopping the others; release() reports a stop on its own, and the
+    #       SIGTERM-during-a-switch case covers it.
+    "crates/yip-io/src/bpf\\.rs:.*replace (bpf_prog_id -> io::Result<u32>|XdpRedirectFilter::prog_id -> Option<u32>) with ",
+    "bin/yipd/src/sharding\\.rs:.*replace XdpCoordinator::handle_term with \\(\\)",
+    "bin/yipd/src/sharding\\.rs:.*replace <impl .*SwitchOps for XdpCoordinator>::stopping -> bool with false",
 ]
 
 skip_calls = ["reserve"]

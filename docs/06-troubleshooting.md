@@ -592,7 +592,7 @@ e4b1029c...890123                      203.0.113.50:443       32ms     Establish
 ### Network & Driver Inspection (`ethtool` / `bpftool` / `ss`)
 
 #### AF_XDP (`driver=xdp`)
-`driver=xdp` (or `xdp=true`, `--xdp`) is opt-in (#537); in copy mode it is slower than the kernel socket. At startup `yipd` prints one line. When the data path is up:
+`driver=xdp` (or `xdp=true`, `--xdp`) is opt-in (#537); in copy mode it is expected to be slower than the kernel socket. At startup `yipd` prints one line. When the data path is up:
 
 ```text
 yipd: driver=xdp (xdp_mode=<mode>): AF_XDP data path on <if>: <n> RX queues, <2048|4096>-byte chunks, sockets bound in <copy|zero-copy> mode (<multi-buffer|single-buffer>[, need-wakeup]), XDP program attached in <generic|native> mode (<frags-aware|single-buffer program[; frags-aware refused: <error>]>[; native refused: <error>]), <n> frames per TX kick[ (zero-copy bind refused: <error>)]; queues by shard: ...

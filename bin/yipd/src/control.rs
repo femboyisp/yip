@@ -131,12 +131,16 @@ pub struct XdpState {
     pub attached_mode: String,
     pub zero_copy_supported: bool,
     pub prog_id: Option<u32>,
+    /// Why nothing is attached, when nothing is (#564).
+    pub inactive_reason: Option<String>,
     pub queues_count: usize,
     pub hardware_offload_queues: Vec<u32>,
     pub umem_slabs: usize,
     pub umem_chunk_size: usize,
     pub umem_total_chunks: usize,
-    pub umem_free_chunks: usize,
+    /// `None` ("unknown") while not measured: no AF_XDP data path open, or
+    /// a shard's sockets not reported yet (#564).
+    pub umem_free_chunks: Option<usize>,
     pub fill_ring_drops: u64,
     pub rx_ring_drops: u64,
     pub tx_ring_drops: u64,
@@ -160,12 +164,13 @@ impl Default for XdpState {
             attached_mode: "none".to_string(),
             zero_copy_supported: false,
             prog_id: None,
+            inactive_reason: None,
             queues_count: 1,
             hardware_offload_queues: Vec::new(),
             umem_slabs: 0,
             umem_chunk_size: yip_io::af_xdp::UMEM_CHUNK_SIZE,
             umem_total_chunks: 0,
-            umem_free_chunks: 0,
+            umem_free_chunks: None,
             fill_ring_drops: 0,
             rx_ring_drops: 0,
             tx_ring_drops: 0,
@@ -194,6 +199,7 @@ impl XdpState {
             attached_mode: self.attached_mode.clone(),
             zero_copy_supported: self.zero_copy_supported,
             prog_id: self.prog_id,
+            inactive_reason: self.inactive_reason.clone(),
             queues_count: self.queues_count,
             hardware_offload_queues: self.hardware_offload_queues.clone(),
             umem_slabs: self.umem_slabs,
@@ -213,34 +219,16 @@ impl XdpState {
         }
     }
 
-    pub fn set_mode(&mut self, mode_str: &str) -> Result<String, String> {
+    /// `yipctl xdp set` where no runtime switch is wired up (#560, #564):
+    /// only a sharded `driver=xdp` daemon can reattach its program
+    /// (`PeerManager::set_xdp_switch`), so here the change is refused and
+    /// the state left untouched.
+    pub fn set_mode(&self, mode_str: &str) -> Result<String, String> {
         let mode: XdpMode = mode_str.parse()?;
-        self.configured_mode = mode;
-        match mode {
-            XdpMode::Auto => {
-                if self.attached_mode != "none" {
-                    self.attached_mode = "auto".to_string();
-                }
-            }
-            XdpMode::Generic => {
-                self.attached_mode = "generic".to_string();
-            }
-            XdpMode::Native => {
-                self.attached_mode = "native".to_string();
-            }
-            XdpMode::Offload => {
-                self.attached_mode = "offload".to_string();
-                if self.hardware_offload_queues.is_empty() {
-                    self.hardware_offload_queues = (0..self.queues_count as u32).collect();
-                }
-            }
-        }
-        let msg = format!(
-            "XDP mode updated to '{}' (flags: 0x{:x})",
-            mode,
-            mode.to_flags()
-        );
-        Ok(msg)
+        Err(format!(
+            "xdp mode cannot be changed at runtime here: driver=xdp is not in use; set \
+             driver=xdp and xdp_mode={mode} in the config and restart yipd"
+        ))
     }
 }
 
@@ -2079,7 +2067,9 @@ fn check_server(
 }
 
 /// How long a client waits for the answer to `cmd`: 3 s, or for a ping
-/// or trace as long as its probes can take, plus that.
+/// or trace as long as its probes can take, plus that. Reattaching the XDP
+/// program (#564) drains every shard's rings and binds new sockets: it gets
+/// [`XDP_SET_TIMEOUT`].
 pub fn client_wait(cmd: &ControlCmd) -> std::time::Duration {
     let base = std::time::Duration::from_secs(3);
     match cmd {
@@ -2094,9 +2084,13 @@ pub fn client_wait(cmd: &ControlCmd) -> std::time::Duration {
         ControlCmd::TracePath { .. } => {
             base + std::time::Duration::from_millis(crate::peer_manager::ping::TRACE_TIMEOUT_MS)
         }
+        ControlCmd::SetXdpMode { .. } => XDP_SET_TIMEOUT,
         _ => base,
     }
 }
+
+/// How long `yipctl xdp set` waits for the daemon's answer.
+pub const XDP_SET_TIMEOUT: Duration = Duration::from_secs(15);
 
 /// Connect to a running yipd daemon over UNIX domain socket and send a control command.
 pub fn client_query(socket_path: &Path, cmd: ControlCmd) -> Result<ControlResponse, String> {
@@ -3777,6 +3771,7 @@ pub fn xdp_status(query: &mut Query<'_>, json: bool, out: &mut dyn Write) -> Res
             attached_mode,
             zero_copy_supported,
             prog_id,
+            inactive_reason,
             queues_count,
             hardware_offload_queues,
             umem_slabs,
@@ -3813,12 +3808,19 @@ pub fn xdp_status(query: &mut Query<'_>, json: bool, out: &mut dyn Write) -> Res
                 let prog_str = prog_id
                     .map(|id| format!(" (prog id: {id})"))
                     .unwrap_or_default();
+                let attached = inactive_reason.is_none();
+                let why = inactive_reason
+                    .map(|r| format!(" (not attached: {r})"))
+                    .unwrap_or_default();
                 writeln!(
                     out,
-                    "  {:<24} {}{}",
-                    "Attached BPF Mode:", attached_mode, prog_str
+                    "  {:<24} {}{}{}",
+                    "Attached BPF Mode:", attached_mode, prog_str, why
                 )?;
                 let zc_str = match (zero_copy_supported, zero_copy_refused) {
+                    // Nothing attached (#564): nothing in use, whatever an
+                    // older daemon says beside it.
+                    _ if !attached => "\x1b[33mnot in use (nothing attached)\x1b[0m".to_string(),
                     (true, _) => {
                         "\x1b[32msupported (hardware zero-copy enabled)\x1b[0m".to_string()
                     }
@@ -3843,16 +3845,17 @@ pub fn xdp_status(query: &mut Query<'_>, json: bool, out: &mut dyn Write) -> Res
                 writeln!(out, "  {:<24} {}", "Slabs:", umem_slabs)?;
                 writeln!(out, "  {:<24} {} B", "Chunk Size:", umem_chunk_size)?;
                 writeln!(out, "  {:<24} {}", "Total Chunks:", umem_total_chunks)?;
-                let avail_pct = if umem_total_chunks > 0 {
-                    (umem_free_chunks as f64 / umem_total_chunks as f64) * 100.0
-                } else {
-                    0.0
-                };
-                writeln!(
-                    out,
-                    "  {:<24} {} ({:.1}% available)",
-                    "Free Chunks:", umem_free_chunks, avail_pct
-                )?;
+                match umem_free_chunks {
+                    Some(free) if umem_total_chunks > 0 => writeln!(
+                        out,
+                        "  {:<24} {} ({:.1}% available)",
+                        "Free Chunks:",
+                        free,
+                        (free as f64 / umem_total_chunks as f64) * 100.0
+                    )?,
+                    Some(free) => writeln!(out, "  {:<24} {}", "Free Chunks:", free)?,
+                    None => writeln!(out, "  {:<24} unknown", "Free Chunks:")?,
+                }
                 writeln!(out)?;
                 writeln!(out, "\x1b[1mRing Drop Counters:\x1b[0m")?;
                 writeln!(out, "  {:<24} {}", "Fill Ring Drops:", fill_ring_drops)?;
@@ -3896,7 +3899,13 @@ pub fn xdp_status(query: &mut Query<'_>, json: bool, out: &mut dyn Write) -> Res
                     path.tx_build_errors,
                     path.tx_stalled
                 )?;
-                writeln!(out, "  {:<24} {}", "TX Send Errors:", path.tx_errors)?;
+                // Dropped datagrams (a send the kernel refused, a frame the
+                // device refused) are counted in the metrics, not here.
+                writeln!(
+                    out,
+                    "  {:<24} {} (dropped datagrams: yip_udp_send_dropped_total in yipctl metrics)",
+                    "TX Send Errors:", path.tx_errors
+                )?;
                 writeln!(
                     out,
                     "  {:<24} rx {} tx {}",
@@ -4549,6 +4558,20 @@ pub fn show_config(query: &mut Query<'_>, json: bool, out: &mut dyn Write) -> st
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn xdp_set_waits_longer_than_a_query() {
+        use super::{client_wait, ControlCmd, XDP_SET_TIMEOUT};
+        let set = ControlCmd::SetXdpMode {
+            mode: "native".into(),
+        };
+        assert_eq!(client_wait(&set), XDP_SET_TIMEOUT);
+        assert_eq!(
+            client_wait(&ControlCmd::GetXdpStatus),
+            std::time::Duration::from_secs(3)
+        );
+        assert!(XDP_SET_TIMEOUT > client_wait(&ControlCmd::Status));
+    }
+
     #[test]
     fn a_cli_error_converts_to_its_message() {
         use super::CliError;
@@ -7352,6 +7375,7 @@ mod tests {
                 attached_mode,
                 zero_copy_supported,
                 prog_id,
+                inactive_reason,
                 queues_count,
                 hardware_offload_queues,
                 umem_slabs,
@@ -7378,12 +7402,13 @@ mod tests {
                 assert_eq!(attached_mode, "none");
                 assert!(!zero_copy_supported);
                 assert_eq!(prog_id, None);
+                assert_eq!(inactive_reason, None);
                 assert_eq!(queues_count, 1);
                 assert!(hardware_offload_queues.is_empty());
                 assert_eq!(umem_slabs, 0);
                 assert_eq!(umem_chunk_size, yip_io::af_xdp::UMEM_CHUNK_SIZE);
                 assert_eq!(umem_total_chunks, 0);
-                assert_eq!(umem_free_chunks, 0);
+                assert_eq!(umem_free_chunks, None, "not measured");
                 assert_eq!(fill_ring_drops, 0);
                 assert_eq!(rx_ring_drops, 0);
                 assert_eq!(tx_ring_drops, 0);
@@ -7396,61 +7421,24 @@ mod tests {
             other => panic!("expected XdpStatus, got: {other:?}"),
         }
 
-        // 4. Dispatch SetXdpMode to "native"
-        let set_resp = dispatch_cmd(
-            &mut pm,
-            ControlCmd::SetXdpMode {
-                mode: "native".into(),
-            },
-            "yip0",
-            start_time,
-        );
-        match set_resp {
-            ControlResponse::Ack { ok, message } => {
-                assert!(ok);
-                assert!(message.contains("native"));
+        // 4. SetXdpMode without a runtime switch is refused and changes
+        // nothing (#560, #564).
+        let before = pm.xdp_state.clone();
+        for m in ["native", "offload", "generic"] {
+            let resp = dispatch_cmd(
+                &mut pm,
+                ControlCmd::SetXdpMode { mode: m.into() },
+                "yip0",
+                start_time,
+            );
+            match resp {
+                ControlResponse::Err { ok, error, .. } => {
+                    assert!(!ok);
+                    assert!(error.contains("driver=xdp is not in use"), "{error}");
+                }
+                other => panic!("expected Err, got: {other:?}"),
             }
-            other => panic!("expected Ack, got: {other:?}"),
-        }
-
-        // 5. Query status again and verify configured mode and attached mode
-        let resp_native = dispatch_cmd(&mut pm, ControlCmd::GetXdpStatus, "yip0", start_time);
-        match resp_native {
-            ControlResponse::XdpStatus {
-                mode,
-                attached_mode,
-                ..
-            } => {
-                assert_eq!(mode, "native");
-                assert_eq!(attached_mode, "native");
-            }
-            other => panic!("expected XdpStatus, got: {other:?}"),
-        }
-
-        // 6. Dispatch SetXdpMode to "offload"
-        let set_offload = dispatch_cmd(
-            &mut pm,
-            ControlCmd::SetXdpMode {
-                mode: "offload".into(),
-            },
-            "yip0",
-            start_time,
-        );
-        assert!(matches!(set_offload, ControlResponse::Ack { .. }));
-
-        let resp_offload = dispatch_cmd(&mut pm, ControlCmd::GetXdpStatus, "yip0", start_time);
-        match resp_offload {
-            ControlResponse::XdpStatus {
-                mode,
-                attached_mode,
-                hardware_offload_queues,
-                ..
-            } => {
-                assert_eq!(mode, "offload");
-                assert_eq!(attached_mode, "offload");
-                assert_eq!(hardware_offload_queues, vec![0]);
-            }
-            other => panic!("expected XdpStatus, got: {other:?}"),
+            assert_eq!(pm.xdp_state, before, "{m}");
         }
 
         // 7. Dispatch SetXdpMode with invalid mode
@@ -7469,6 +7457,85 @@ mod tests {
             }
             other => panic!("expected Err, got: {other:?}"),
         }
+    }
+
+    /// The Zero-Copy line of `yipctl xdp status` (#564): with nothing
+    /// attached it says so, whatever the daemon says beside it; attached, it
+    /// shows zero-copy support.
+    #[test]
+    fn xdp_status_zero_copy_line_follows_the_attachment() {
+        let status = |attached: &str, inactive: Option<&str>| ControlResponse::XdpStatus {
+            ok: true,
+            interface: Some("a0".into()),
+            mode: "generic".into(),
+            bound_mode: "copy".into(),
+            attached_mode: attached.into(),
+            zero_copy_supported: true,
+            prog_id: None,
+            inactive_reason: inactive.map(Into::into),
+            queues_count: 1,
+            hardware_offload_queues: vec![],
+            umem_slabs: 1,
+            umem_chunk_size: 2048,
+            umem_total_chunks: 4096,
+            umem_free_chunks: None,
+            fill_ring_drops: 0,
+            rx_ring_drops: 0,
+            tx_ring_drops: 0,
+            completion_ring_drops: 0,
+            rx_packets: 0,
+            tx_packets: 0,
+            rx_bytes: 0,
+            tx_bytes: 0,
+            path: Default::default(),
+            zero_copy_refused: None,
+        };
+        let line = |resp: ControlResponse, label: &str| {
+            let mut q = |cmd: ControlCmd| {
+                assert!(matches!(cmd, ControlCmd::GetXdpStatus));
+                Ok(resp.clone())
+            };
+            let mut out = Vec::new();
+            xdp_status(&mut q, false, &mut out).expect("human xdp_status");
+            let text = String::from_utf8(out).unwrap();
+            text.lines()
+                .find(|l| l.contains(label))
+                .unwrap_or_else(|| panic!("no {label} line in {text}"))
+                .to_string()
+        };
+        let off = line(
+            status("none", Some("a mode change is running")),
+            "Zero-Copy:",
+        );
+        assert!(off.contains("not in use (nothing attached)"), "{off}");
+        let on = line(status("skb", None), "Zero-Copy:");
+        assert!(
+            on.contains("supported (hardware zero-copy enabled)"),
+            "{on}"
+        );
+
+        // Free chunks: a share of the UMEM when its size is known, the bare
+        // count when it is 0 (no division by it), `unknown` when not
+        // reported yet.
+        let with_free = |total: usize, free: Option<usize>| {
+            let mut r = status("skb", None);
+            if let ControlResponse::XdpStatus {
+                umem_total_chunks,
+                umem_free_chunks,
+                ..
+            } = &mut r
+            {
+                *umem_total_chunks = total;
+                *umem_free_chunks = free;
+            }
+            line(r, "Free Chunks:")
+        };
+        let share = with_free(400, Some(300));
+        assert!(share.ends_with("300 (75.0% available)"), "{share}");
+        let bare = with_free(0, Some(5));
+        assert!(bare.ends_with(" 5"), "{bare}");
+        let unknown = with_free(400, None);
+        assert!(unknown.ends_with(" unknown"), "{unknown}");
     }
 
     #[test]
@@ -7494,12 +7561,13 @@ mod tests {
                             attached_mode: "native".into(),
                             zero_copy_supported: true,
                             prog_id: Some(101),
+                            inactive_reason: None,
                             queues_count: 2,
                             hardware_offload_queues: vec![0, 1],
                             umem_slabs: 2,
                             umem_chunk_size: 2048,
                             umem_total_chunks: 4096,
-                            umem_free_chunks: 4000,
+                            umem_free_chunks: Some(4000),
                             fill_ring_drops: 1,
                             rx_ring_drops: 2,
                             tx_ring_drops: 3,
