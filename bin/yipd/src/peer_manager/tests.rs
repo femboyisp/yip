@@ -4374,9 +4374,6 @@ impl ShardedPair {
     }
 }
 
-/// #559: with shards, `daita set`, `fec set` and `split set` changed only
-/// shard 0, and their status counted only shard 0's share of the traffic.
-/// Now shard 0 hands each setting to the workers, and the status sums them.
 /// A TCP SYN from 10.0.0.2 to 10.0.0.1: a handshake segment, which gets
 /// extra repair symbols unless FEC is off.
 fn tcp_syn_v4() -> Vec<u8> {
@@ -4407,18 +4404,23 @@ fn fec_off_config() -> crate::control::FecConfig {
     crate::control::FecPreset::Off.default_config()
 }
 
-/// #560 (from #547's review): a session set up through a relay took the
-/// node's FEC setting from nowhere, so `fec_preset=off` (and any preset or
-/// floor) did not reach it. Both relayed handshake directions, then
-/// `fec set` on a running relayed session.
+/// #560: a session set up through a relay took the node's FEC setting
+/// from nowhere (from #547's review), and on any path the packets queued
+/// during the handshake went out before the setting applied, so under
+/// `fec_preset=off` a queued TCP SYN still got repair symbols (from the
+/// review of #579). Both handshake directions, direct and relayed: the
+/// queued SYN, then one sent on the running session.
 #[test]
-fn fec_off_reaches_relayed_sessions() {
-    let syn_with = |off: bool, initiator: bool| -> usize {
+fn fec_off_reaches_queued_packets_and_relayed_sessions() {
+    // Datagrams the completing handshake sends for the queued SYN, and
+    // then for a SYN on the established session.
+    let syn_with = |off: bool, initiator: bool, relayed: bool| -> (usize, usize) {
         let local = generate_keypair();
         let peer_kp = generate_keypair();
+        let direct: SocketAddr = "198.51.100.7:4000".parse().unwrap();
         let peer = PeerConfig {
             public_key: peer_kp.public,
-            endpoint: None,
+            endpoint: (!relayed).then_some(direct),
             alias: None,
             kem: None,
             pq_public_key: None,
@@ -4427,11 +4429,19 @@ fn fec_off_reaches_relayed_sessions() {
         if off {
             pm.set_fec_config(fec_off_config());
         }
-        let server = mock_server();
-        if initiator {
+        let src = if relayed { mock_server() } else { direct };
+        let wrap = |pkt: Vec<u8>| {
+            if relayed {
+                relay_deliver(&peer_kp, pkt)
+            } else {
+                pkt
+            }
+        };
+        let queued = if initiator {
             let _ = pm
-                .begin_handshake(0, server, true, 1_000)
+                .begin_handshake(0, src, relayed, 1_000)
                 .expect("emits an Init");
+            pm.peers[0].pending_tun.push(tcp_syn_v4());
             let PeerSessionState::Handshaking(h) = &pm.peers[0].state else {
                 panic!("handshaking");
             };
@@ -4442,27 +4452,92 @@ fn fec_off_reaches_relayed_sessions() {
                 &crate::handshake::frame_resp_payload(&[], None),
             )
             .unwrap();
-            let _ = pm.on_udp(server, &relay_deliver(&peer_kp, resp), 1_010);
+            let out = pm.on_udp(src, &wrap(resp), 1_010);
+            udp_count(&out)
         } else {
+            pm.peers[0].pending_tun.push(tcp_syn_v4());
             let (_hs, init) = crate::handshake::HandshakeState::start_initiator(
                 &peer_kp.private,
                 &local.public,
                 &crate::handshake::frame_init_payload(&[]),
             )
             .unwrap();
-            let _ = pm.on_udp(server, &relay_deliver(&peer_kp, init), 1_000);
-        }
-        assert!(pm.peers[0].relay, "relayed (initiator: {initiator})");
-        let PeerSessionState::Established(epochs) = &pm.peers[0].state else {
-            panic!("relayed session up (initiator: {initiator})");
+            let out = pm.on_udp(src, &wrap(init), 1_000);
+            // The first datagram is the handshake reply.
+            udp_count(&out).saturating_sub(1)
         };
-        assert_eq!(epochs.current().fec_off(), off, "initiator: {initiator}");
-        syn_datagrams(&mut pm)
+        let case = format!("initiator: {initiator}, relayed: {relayed}");
+        assert_eq!(pm.peers[0].relay, relayed, "{case}");
+        let PeerSessionState::Established(epochs) = &pm.peers[0].state else {
+            panic!("session up ({case})");
+        };
+        assert_eq!(epochs.current().fec_off(), off, "{case}");
+        assert!(pm.peers[0].pending_tun.is_empty(), "{case}");
+        (queued, syn_datagrams(&mut pm))
     };
-    for initiator in [false, true] {
-        assert_eq!(syn_with(true, initiator), 1, "no repair symbol");
-        assert!(syn_with(false, initiator) > 1, "a SYN gets repairs");
+    for relayed in [false, true] {
+        for initiator in [false, true] {
+            let case = format!("initiator: {initiator}, relayed: {relayed}");
+            let (queued, running) = syn_with(true, initiator, relayed);
+            assert_eq!(queued, 1, "queued SYN, no repair symbol ({case})");
+            assert_eq!(running, 1, "running SYN, no repair symbol ({case})");
+            let (queued, running) = syn_with(false, initiator, relayed);
+            assert!(queued > 1, "a queued SYN gets repairs ({case})");
+            assert!(running > 1, "a SYN gets repairs ({case})");
+        }
     }
+}
+
+/// UDP datagrams in a dispatch result.
+fn udp_count(out: &DispatchOut<'_>) -> usize {
+    match out {
+        DispatchOut::Udp(e) | DispatchOut::Both(_, e) => e.len(),
+        _ => 0,
+    }
+}
+
+/// #560 (review of #579): a rekey primes its new epoch with the packets
+/// queued meanwhile before it takes the old epoch's FEC controllers, so
+/// under `fec_preset=off` a queued SYN got repair symbols there too.
+#[test]
+fn fec_off_reaches_packets_a_rekey_primes() {
+    let primed = |off: bool| -> usize {
+        let (mut pm_a, mut pm_b, ep_a, ep_b, kp_a, kp_b) = established_pm_pair(100);
+        if off {
+            pm_a.set_fec_config(fec_off_config());
+        }
+        pm_a.peers[0].pending_tun.push(tcp_syn_v4());
+        let (hs, init_pkt) = crate::handshake::HandshakeState::start_initiator(
+            &kp_a.private,
+            &kp_b.public,
+            &crate::handshake::frame_init_payload(&[]),
+        )
+        .unwrap();
+        {
+            let PeerSessionState::Established(epochs) = &mut pm_a.peers[0].state else {
+                panic!("established");
+            };
+            epochs.rekey = Some(crate::epoch::RekeyInFlight {
+                hs,
+                init_pkt: init_pkt.clone(),
+                started_ms: 100,
+                last_sent_ms: 100,
+                sent_us: 0,
+                retry_ms: 1000,
+                target: ep_b,
+            });
+        }
+        let resp = resp_bytes(&pm_b.on_udp(ep_a, &init_pkt, 100));
+        assert_eq!(resp.len(), 1, "a rekey Init gets a Resp");
+        let n = udp_count(&pm_a.on_udp(ep_b, &resp[0], 100));
+        let PeerSessionState::Established(epochs) = &pm_a.peers[0].state else {
+            panic!("established");
+        };
+        assert_eq!(epochs.current().fec_off(), off);
+        n
+    };
+    assert_eq!(primed(true), 1, "off: the SYN alone");
+    assert!(primed(false) > 1, "a SYN gets repairs");
 }
 
 /// #560: `fec set` on a running relayed session, and a worker shard's
@@ -4525,6 +4600,9 @@ fn established_for_test(seed: u8) -> Established {
     }
 }
 
+/// #559: with shards, `daita set`, `fec set` and `split set` changed only
+/// shard 0, and their status counted only shard 0's share of the traffic.
+/// Now shard 0 hands each setting to the workers, and the status sums them.
 #[test]
 fn control_settings_reach_every_shard_and_status_sums_them() {
     use crate::control::{dispatch_cmd, ControlCmd, ControlResponse};

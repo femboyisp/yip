@@ -443,7 +443,9 @@ pub struct FecAdaptiveStatus {
     /// Packets resent after the peer reported them lost (ARQ), each with
     /// one or two repair symbols of its own (none under `fec_preset=off`);
     /// none of it is in `source_symbols_tx` or `repair_symbols_tx`. `None`
-    /// from a daemon that does not report it.
+    /// from a daemon that does not report it. Like the other counters it
+    /// covers the current session epoch only and restarts at zero on each
+    /// rekey.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub retransmits_tx: Option<u64>,
     /// The highest raw (pre-FEC) loss estimate of any peer's Bulk class, in %.

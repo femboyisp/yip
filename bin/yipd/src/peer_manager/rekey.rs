@@ -748,6 +748,9 @@ impl PeerManager {
         if self.crypto_workers > 0 {
             dp.set_crypto_workers(self.crypto_workers);
         }
+        // The node's FEC setting before the prime below (#560): the epoch
+        // takes the old one's controllers only once promoted.
+        dp.apply_fec_config(&self.fec_config);
 
         // Prime the new epoch (BEFORE `dp` moves into `promote_from_rekey`
         // below), emitting via the helper. Clone the FULL `EgressDatagram`s

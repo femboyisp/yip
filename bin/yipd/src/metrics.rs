@@ -913,7 +913,7 @@ impl MetricsRegistry {
         out.push_str("# TYPE yip_traffic_rx_packets_total counter\n");
         let _ = writeln!(out, "yip_traffic_rx_packets_total {rx_packets}");
 
-        out.push_str("# HELP yip_traffic_dropped_packets_total Packets and datagrams that delivered nothing: unroutable or filtered packets, datagrams that did not open, and FEC symbols the receiver did not need (a repair or copy after its packet was already delivered)\n");
+        out.push_str("# HELP yip_traffic_dropped_packets_total Packets and datagrams that delivered nothing, among them unroutable or filtered packets, datagrams that did not open, FEC symbols the receiver did not need (a repair or copy after its packet was already delivered), symbols of a packet not yet complete, packets held for reordering, and loss reports that set off no resend\n");
         out.push_str("# TYPE yip_traffic_dropped_packets_total counter\n");
         let _ = writeln!(out, "yip_traffic_dropped_packets_total {dropped_packets}");
 

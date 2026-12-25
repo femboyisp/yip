@@ -21,10 +21,12 @@ pub struct TrafficTelemetry {
     pub rx_bytes: u64,
     pub tx_packets: u64,
     pub rx_packets: u64,
-    /// Packets and datagrams that delivered nothing: unroutable or filtered
-    /// packets, datagrams that did not open, and FEC symbols the receiver
-    /// did not need (a repair or copy after its packet was already
-    /// delivered, about one per repair received with FEC on).
+    /// Packets and datagrams that delivered nothing, among them: unroutable
+    /// or filtered packets, datagrams that did not open, FEC symbols the
+    /// receiver did not need (a repair or copy after its packet was already
+    /// delivered, about one per repair received with FEC on), symbols of a
+    /// packet not yet complete, packets held for reordering, and loss
+    /// reports that set off no resend.
     pub dropped_packets: u64,
 }
 

@@ -5251,6 +5251,48 @@ mod tests {
         );
     }
 
+    /// #560: the handshakes now apply the node's FEC setting to every new
+    /// session (relayed ones had none). With the default preset that must
+    /// change nothing on the wire: the same datagrams, of the same sizes,
+    /// for a SYN, a full-size TCP packet and a small UDP one.
+    #[test]
+    fn the_default_fec_setting_changes_nothing_on_a_new_session() {
+        let mut syn = vec![0u8; 40];
+        syn[0] = 0x45;
+        syn[2..4].copy_from_slice(&40u16.to_be_bytes());
+        syn[9] = 6;
+        syn[32] = 0x50;
+        syn[33] = 0x02;
+        let mut bulk = vec![7u8; 1200];
+        bulk[0] = 0x45;
+        bulk[2..4].copy_from_slice(&1200u16.to_be_bytes());
+        bulk[9] = 6;
+        bulk[32] = 0x50;
+        bulk[33] = 0x10;
+        let mut udp = vec![3u8; 200];
+        udp[0] = 0x45;
+        udp[2..4].copy_from_slice(&200u16.to_be_bytes());
+        udp[9] = 17;
+        let wire = |apply: bool| {
+            let (mut a, _b) = dataplane_pair(TunnelMode::L3Tun, false);
+            if apply {
+                a.apply_fec_config(&yip_proto::control::FecConfig::default());
+            }
+            let sizes: Vec<Vec<usize>> = [&syn, &bulk, &udp, &bulk, &syn]
+                .iter()
+                .enumerate()
+                .map(|(i, p)| {
+                    a.on_tun_packet(p, 10 * i as u64)
+                        .iter()
+                        .map(|d| d.bytes.len())
+                        .collect()
+                })
+                .collect();
+            (sizes, a.fec_adaptive_status())
+        };
+        assert_eq!(wire(true), wire(false));
+    }
+
     /// An ARQ repair is cut at the symbol size the object was sent at, not the
     /// current one: the receiver already holds part of the object.
     #[test]
