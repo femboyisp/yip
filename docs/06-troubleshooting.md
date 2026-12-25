@@ -308,7 +308,7 @@ yip-ca sign-cert \
 - `yipctl peers` shows the peer stuck in `handshaking` with no RTT (`--`).
 
 #### Root Causes
-1. **Symmetric NAT / Address-and-Port-Dependent Mapping:** Both endpoints sit behind symmetric CGNAT gateways that allocate a new external port for every distinct destination IP/port combination. Direct UDP hole-punching mathematically fails under symmetric-to-symmetric topologies.
+1. **Symmetric NAT / Address-and-Port-Dependent Mapping:** Both endpoints sit behind symmetric CGNAT gateways that allocate a new external port for every distinct destination IP/port combination. Two such peers cannot punch a direct path, and go to the relay at once, unless one signed a public endpoint (a forwarded port) or another exception in [NAT classification and port prediction](02-configuration.md#nat-classification-and-port-prediction) applies.
 2. **Unreachable Rendezvous Server:** The configured rendezvous coordinator is unreachable due to DNS failure, port filtering, or server downtime.
 3. **UDP Binding Timeout:** The NAT gateway drops UDP translation state faster than yipd's idle keepalive (about every 25 s) refreshes it.
 
@@ -332,11 +332,12 @@ Inspect the output fields:
   "endpoint": "198.51.100.5:41234",
   "node_addr": "<PEER_MESH_IPV6>",
   "state": "handshaking",
-  "transport": "Direct UDP",
+  "transport": "None",
+  "path": "pending",
   "rtt_ms": null
 }
 ```
-(`public_key` is a byte array; the excerpt leaves out the counters.)
+(`public_key` is a byte array; the excerpt leaves out the counters. `path` is `pending` until a session is up, then `direct`, `punched` or `relay`.)
 
 ##### Step 3.2: Verify Rendezvous Server Reachability
 Check whether the rendezvous server resolves and responds to UDP/TCP probes:
@@ -352,7 +353,7 @@ nc -u -z -v -w 3 rdv.example.com 443
 yipd sends an idle keepalive on every session about every 25 s (`IDLE_KEEPALIVE_MS`, `bin/yipd/src/dataplane.rs`); there is no config key to change it. If a NAT drops UDP state faster than that, use a rendezvous server so the relay path is available (Step 3.4).
 
 ##### Step 3.4: Enable Blind Relay Fallback
-When direct UDP hole-punching fails (for example with symmetric NAT on both sides), the relay fallback needs a rendezvous server. With `rendezvous=` set, `yipd` tries a direct handshake for 3 s, then hole punching for 5 s, and then relays encrypted ciphertext through the rendezvous node without revealing keys or payload. There is no separate switch for the fallback:
+When direct UDP hole-punching fails (for example with symmetric NAT on both sides), the relay fallback needs a rendezvous server. With `rendezvous=` set, `yipd` tries a direct handshake for 3 s, then hole punching for 5 s, and then relays encrypted ciphertext through the rendezvous node without revealing keys or payload. Two peers both behind symmetric NATs go to the relay at once. A relayed handshake that ends unanswered (after 90 s) is followed by an attempt that tries the peer's address first again. There is no separate switch for the fallback:
 
 > [!TIP]
 > **Clever Fox Tip: Nimble Tunneling Around Symmetric NATs**
@@ -540,7 +541,7 @@ The `yipctl` command-line utility communicates directly with the running `yipd` 
 
 | Command | Description |
 | :--- | :--- |
-| `yipctl status` | Daemon version, device, mesh name and DNS zone, mesh IPv6 (and mesh IPv4 if leased), public key, listen port, network ID, CA gating, uptime, configured peer count and relays; with a controller, whether its network map is verified; and warnings (unrouted prefixes, routes, ring drops) when there are any. |
+| `yipctl status` | Daemon version, device, mesh name and DNS zone, mesh IPv6 (and mesh IPv4 if leased), public key, listen port, network ID, CA gating, uptime, configured peer count and relays; with a controller, whether its network map is verified; the NAT type once it has been classified; and warnings (unrouted prefixes, routes, ring drops) when there are any. |
 | `yipctl status --json` | The same status as JSON. |
 | `yipctl peers` | Table of peers: mesh address (and name or alias), endpoint, RTT (`--` when not measured), state, transport, certificate status, TX / RX bytes, FEC parity and FEC-recovered packets. |
 | `yipctl peers --json` | The peer list as JSON, with byte and packet counters. |
@@ -548,9 +549,10 @@ The `yipctl` command-line utility communicates directly with the running `yipd` 
 | `yipctl top -i <ms>` | The same at another refresh interval (`--interval`, milliseconds). |
 | `yipctl ping <PEER>` | Sends echo probes (1 to 20, one every 200 ms) over the peer's encrypted session and prints each reply's round trip, or a timeout. A peer without a session is not probed. Exit status 0 if any reply came back, 1 otherwise. Peers older than 0.3.0 do not answer. |
 | `yipctl trace <PEER>` | Sends one echo probe and reports the hop to the peer (direct, or through its relay) with the measured round trip. Exit status 0 if the peer answered, 1 otherwise. |
-| `yipctl peer add <KEY> <ENDPOINT> <TRANSPORT>` | Dynamically admits a peer into the active routing table without restarting `yipd`. |
+| `yipctl nat` | The NAT type this node found against its UDP relay (mapping and filtering) and every probe behind it. |
+| `yipctl peer add <KEY> [ENDPOINT] [TRANSPORT]` | Adds a peer at runtime, without restarting `yipd`. A transport given here only sets the label `yipctl peers` shows; the transport in use does not change (#565). |
 | `yipctl peer rm <KEY>` | Evicts a peer from the runtime table and immediately tears down active session epochs. |
-| `yipctl peer set-transport <KEY> <TRANSPORT>` | Dynamically hot-swaps transport protocol (`raw-obf`, `quic`, `tls`, `relay`). |
+| `yipctl peer set-transport <KEY> <TRANSPORT>` | Changes only the transport label `yipctl peers` shows; the transport in use stays (#565). To change it, set `transport=` and restart. |
 | `yipctl addr <HEX_PUBKEY>` | Offline: prints the mesh IPv6 address derived from a node's public key (`fd` followed by 15 bytes of a BLAKE3 hash of the key, in `fd00::/8`). `--addr` also works. |
 | `yipctl genkey` | Offline: prints a new X25519 key pair and its ML-KEM-768 public key as `private=`, `public=` and `pq_public=` lines. `--genkey` also works. |
 
@@ -571,7 +573,7 @@ Placeholders in angle brackets; lines for unset features are left out (`format_c
 With a membership directory the CA line reads `Enforced (CA-signed membership certificates)`.
 
 #### Columns of `yipctl peers`
-`PEER` (mesh IPv6, with the peer's name and its source, or the alias, in parentheses), `ENDPOINT` (`none` when unknown), `RTT` (`<n> ms`, or `--`), `STATE` (`established`, `handshaking` or `idle`), `TRANSPORT` (for example `Direct UDP`, `Holepunched UDP`, `Relayed`, `Relay`), `CERT` (`static key`, `CA valid` or `CA invalid`), `TX / RX`, `FEC PARITY` (percent) and `FEC RECOVERED` (`<n> pkts`). A peer with routed prefixes gets an extra `allowed_ips:` line.
+`PEER` (mesh IPv6, with the peer's name and its source, or the alias, in parentheses), `ENDPOINT` (`none` when unknown), `RTT` (`<n> ms`, or `--`), `STATE` (`established`, `handshaking` or `idle`), `TRANSPORT` (`Direct UDP`, `QUIC` or `TLS` for a direct session, `Relay` for a relayed one, `None` without a session; a label set with `peer set-transport` follows as ` (set: <label>)`), `CERT` (`static key`, `CA valid` or `CA invalid`), `TX / RX`, `FEC PARITY` (percent) and `FEC RECOVERED` (`<n> pkts`). A peer with routed prefixes gets an extra `allowed_ips:` line.
 
 ---
 
@@ -668,7 +670,7 @@ The table below maps log lines `yipd` and its subsystems emit (`<...>`, `N`, `M`
 | `warning: yip-ctrl roots pull: controller answered 429; retrying` | `yip-rendezvous` | The relay keeps pulling without acknowledging (no or a stale `tag`), and the controller paces such pulls (1 s doubling to 30 s). | Usually transient after a restore. If it persists, check `<roots-dir>/.ctrl-rev` is writable. |
 | `yip-ctrl: relay R asked for revision N without this controller's tag for it; sending a full snapshot` | `yip-ctrl` | Relay `R` asked from rev `N` without the tag this controller drew for it: the controller was restored from a backup (that rev is from the lost timeline), the rev is too old to be remembered, or the relay sent no tag. Logged once per relay and rev. The relay gets a full snapshot and its next pull acknowledges normally. | None. If it repeats for the same relay with new revs, check that relay's `yip-rendezvous` is the same release as `yip-ctrl`. |
 | `yip-ctrl: relay R asked for revision N, ahead of this controller (restored from a backup?); raised its revision to N and sending a full snapshot` | `yip-ctrl` | Relay `R` applied revision `N` on a timeline this controller lost (it was restored from a backup). | Nothing: the relay applies the full snapshot at once and acknowledges from then on. |
-| `yip-ctrl: refused roots for network <id>: <reason>` | `yip-rendezvous` | The relay refused a network's root set chain (pin conflict, wrong genesis for a self-certifying id, lower version). The network is reported to the controller as failed. | Check the chain uploaded to `yip-ctrl`; for a legacy-id network whose CA legitimately changed, run `yip-rendezvous --roots-dir <dir> --unpin <id>` on that relay. |
+| `warning: yip-ctrl: refused roots for network <id>: <reason>` | `yip-rendezvous` | The relay refused a network's root set chain (pin conflict, wrong genesis for a self-certifying id, lower version). The network is reported to the controller as failed. | Check the chain uploaded to `yip-ctrl`; for a legacy-id network whose CA legitimately changed, run `yip-rendezvous --roots-dir <dir> --unpin <id>` on that relay. |
 | `yipd: refusing the controller's relay list: <why>; keeping the current relays` | `yipd` | The controller sent a relay list the node will not use (empty, more than two entries, TLS/REALITY, unresolvable or non-unicast address). | The node keeps its last good list; fix the relay `uri` in `yip-ctrl`. |
 | `warning: failed to set mtu <mtu> on <dev>` | `tunnel` | Configured MTU exceeds physical parent interface MTU or disallowed by kernel. | Ensure MTU is $\ge 576$ and $\le$ physical link MTU; run `ip link set dev <dev> mtu <mtu>`. |
 

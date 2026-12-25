@@ -461,7 +461,7 @@ Full historical data and conditions are recorded in [`RESULTS.md`](RESULTS.md) a
 - **Tuning:** Uniform `net.core.rmem_max=net.core.wmem_max=16 MiB` applied across all tunnels.
 - **Tunnels tested:**
   - **baseline**: Bare unencapsulated IP path.
-  - **yip**: Userspace `yipd` release build with systematic Reed–Solomon FEC over GF(256), `transport=raw` (epoll driver), TUN MTU 1380 (`wan/provision.sh`, as for WireGuard and OpenVPN).
+  - **yip**: Userspace `yipd` release build with systematic Reed–Solomon FEC over GF(256), `transport=raw` (epoll driver), TUN MTU 1380 (set by `wan/provision.sh` at the time of these runs, as for WireGuard and OpenVPN; the harness now sets `OVERLAY_MTU`, default 1380, in `wan/contenders.sh`).
   - **WireGuard**: In-kernel `wireguard` module, MTU 1380.
   - **OpenVPN**: Static-key peer mode, AES-256-GCM AEAD data channel, MTU 1380.
 
@@ -510,7 +510,7 @@ cp wan.env.example wan.env   # edit HOST_A, HOST_B, SSH_KEY, SSH_USER
 
 ```sh
 cd crates/yip-bench/wan
-# Provisions t3.small Debian 12 instances across two AWS regions (default: us-east-1 and us-west-2)
+# Provisions two instances (default c7i.2xlarge, Ubuntu 24.04) across two AWS regions (default: us-east-1 and us-west-2)
 ./aws-up.sh --region-a us-east-1 --region-b us-west-2
 ./provision.sh
 ./run-wan-bench.sh

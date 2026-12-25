@@ -346,7 +346,7 @@ def build_architecture_svg() -> str:
     lines.append(f'    <rect x="{fp_x + 12:.2f}" y="{ic1_y:.2f}" width="{ic1_w:.2f}" height="{ic1_h:.2f}" rx="6.00" fill="{COLOR_SUB_CARD_BG}" stroke="{COLOR_CARD_BORDER}" stroke-width="1.00" />')
     lines.append(f'    <text x="{fp_x + 22:.2f}" y="{ic1_y + 18:.2f}" font-family="{FONT_SANS}" font-size="12" font-weight="700" fill="{COLOR_TEXT_WHITE}">AF_XDP Rings <tspan fill="{COLOR_FAST_LIGHT}" font-family="{FONT_MONO}" font-size="11">(opt-in, #537)</tspan></text>')
     lines.append(f'    <text x="{fp_x + 22:.2f}" y="{ic1_y + 34:.2f}" font-family="{FONT_SANS}" font-size="10.5" fill="{COLOR_TEXT_MUTED}">• driver=xdp: one AF_XDP socket per RX queue</text>')
-    lines.append(f'    <text x="{fp_x + 22:.2f}" y="{ic1_y + 50:.2f}" font-family="{FONT_SANS}" font-size="10.5" fill="{COLOR_TEXT_MUTED}">• Copy mode is slower than the kernel socket</text>')
+    lines.append(f'    <text x="{fp_x + 22:.2f}" y="{ic1_y + 50:.2f}" font-family="{FONT_SANS}" font-size="10.5" fill="{COLOR_TEXT_MUTED}">• Copy mode: expected slower than the kernel socket</text>')
 
     # Inner Card 2: Vectorized epoll sendmmsg
     ic2_y = ic1_y + ic1_h + 8.00

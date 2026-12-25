@@ -115,7 +115,7 @@ On a clean channel (no injected loss) between AWS `t3.small` instances (`us-east
 This difference is the intentional, mathematically necessary trade-off for userspace cryptographic encapsulation and proactive Reed-Solomon parity generation:
 1. **Userspace Context Switches:** TUN/socket buffer transfers across the kernel boundary (`read`/`write` or `recvmmsg`/`sendmmsg`).
 2. **Proactive Parity Overhead:** Allocating bandwidth to systematic FEC symbols.
-3. **Double Cryptographic Protection:** Noise-IK transport encryption alongside ChaCha20-Poly1305 header protection and SipHash-1-3 filtering.
+3. **Double Cryptographic Protection:** ChaCha20-Poly1305 payload encryption, a SipHash-1-3 header mask and a SipHash-1-3 tag that filters forged packets.
 
 **Under injected loss the order reverses** (TCP goodput, median of 24 runs, range in brackets):
 - At **1% loss**: WireGuard **2.25 Mbit/s** (1.6–3.5), `yip` **128.05 Mbit/s** (11.3–349.3).
@@ -245,8 +245,8 @@ The Cloud WAN testbed measures real-world performance over commodity cloud infra
 
 - **Host Instances:** Two AWS `t3.small` instances (burstable, 2 vCPUs per AWS's instance spec). The CPU model was not recorded.
 - **Regions & Base Transit:** Origin in AWS `us-east-1` (North Virginia), destination in AWS `us-west-2` (Oregon). Measured baseline round-trip time: **~55 ms RTT** (median idle 55.266 ms over 24 runs).
-- **NIC & Underlay Network Hardware:** AWS Elastic Network Adapter (ENA; `t3.small` is rated "up to 5 Gigabit" by AWS). The path MTU was not recorded; the tunnels ran at MTU 1380 (`wan/provision.sh`).
-- **Operating System & Kernel:** Not recorded for the committed runs (`wan/collect.sh` records the kernel from now on). `wan/aws-up.sh` selects a Debian 12 AMI unless `--ami-a`/`--ami-b` is given.
+- **NIC & Underlay Network Hardware:** AWS Elastic Network Adapter (ENA; `t3.small` is rated "up to 5 Gigabit" by AWS). The path MTU was not recorded; the tunnels ran at MTU 1380 (set by `wan/provision.sh` at the time).
+- **Operating System & Kernel:** Not recorded for the committed runs; `wan/aws-up.sh` then selected a Debian 12 AMI. The harness now records each host's kernel (`wan/run-wan-bench.sh`), and `wan/aws-up.sh` selects Ubuntu 24.04 unless `--ami-a`/`--ami-b` is given.
 - **System Tuning:** Socket buffer ceilings adjusted equally across all tunnels:
   ```sh
   sysctl -w net.core.rmem_max=16777216
@@ -454,7 +454,7 @@ Unlike loss-based CUBIC, BBR (Bottleneck Bandwidth and Round-trip propagation ti
 The Local Network Namespace Parity testbed removes cross-cloud internet transit variance, allowing direct, deterministic side-by-side comparison between the Linux in-kernel WireGuard module and `yipd`.
 
 - **Host Platform:** AMD Ryzen 5 7640U dev box (AVX-512 and AVX2). The kernel version was not recorded.
-- **Namespace Topology:** Two network namespaces (`wg_ns_a` ↔ `wg_ns_b`) interconnected via a high-speed virtual Ethernet (`veth`) pair (`10.44.0.1/24` ↔ `10.44.0.2/24`), no `txqueuelen` or MTU set by the harness.
+- **Namespace Topology:** Two network namespaces (`wg_ns_a` ↔ `wg_ns_b`) interconnected via a high-speed virtual Ethernet (`veth`) pair (`10.44.0.1/24` ↔ `10.44.0.2/24`), at the time no `txqueuelen` or MTU set by the harness.
 - **TCP Congestion Control:** Linux default CUBIC (`net.ipv4.tcp_congestion_control = cubic`), queuing discipline `fq_codel`.
 - **Interface Bindings & MTU Sizing:**
   - Kernel WireGuard: `wg0` (`10.88.0.1/24` ↔ `10.88.0.2/24`), default MTU.

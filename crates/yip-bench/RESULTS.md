@@ -533,9 +533,9 @@ Harness: `sudo ./bin/yipd/tests/run-netns-wireguard-comp.sh ./target/release/yip
 
 ### Test Environment & Methodology Transparency
 - **Host:** AMD Ryzen 5 7640U dev box (AVX-512 and AVX2). The kernel version was not recorded.
-- **Topology:** Two isolated Linux network namespaces (`wg_ns_a` $\leftrightarrow$ `wg_ns_b`) interconnected via high-speed virtual Ethernet (`veth`) pair (`10.44.0.1/24` $\leftrightarrow$ `10.44.0.2/24`). The harness sets no `txqueuelen` or MTU.
+- **Topology:** Two isolated Linux network namespaces (`wg_ns_a` $\leftrightarrow$ `wg_ns_b`) interconnected via high-speed virtual Ethernet (`veth`) pair (`10.44.0.1/24` $\leftrightarrow$ `10.44.0.2/24`). The harness set no `txqueuelen` or veth MTU.
 - **Kernel WireGuard:** In-tree kernel WireGuard module (`wg0`), IPs `10.88.0.1/24` $\leftrightarrow$ `10.88.0.2/24`, default MTU.
-- **`yip` Daemon:** Release multi-core `yipd` (`yip0`) with Regime D optimizations (AVX2 SIMD FEC) on the default `epoll` kernel UDP socket driver (busy-polling exists only for `io_uring`, via `YIP_URING_BUSYPOLL`, which the harness does not set) (the harness sets no `driver` key, and the AF_XDP data path did not exist until #537), IPs `10.99.0.1/24` $\leftrightarrow$ `10.99.0.2/24`, default MTU. Framing overhead: yip = 76 bytes, WireGuard = 60 bytes.
+- **`yip` Daemon:** Release multi-core `yipd` (`yip0`) with Regime D optimizations (AVX2 SIMD FEC) on the default `epoll` kernel UDP socket driver (busy-polling exists only for `io_uring`, via `YIP_URING_BUSYPOLL`, which the harness does not set) (the harness sets no `driver` key, and the AF_XDP data path did not exist until #537), IPs `10.99.0.1/24` $\leftrightarrow$ `10.99.0.2/24`, default MTU at the time of this run (`run-netns-wireguard-comp.sh` now sets `yip0` to 1420). Framing overhead: yip = 76 bytes, WireGuard = 60 bytes.
 - **TCP Congestion Control:** Linux default CUBIC (`net.ipv4.tcp_congestion_control = cubic`), default queuing discipline `fq_codel`.
 - **Workload:** 4 concurrent TCP streams via `iperf3` (`-P 4`) and 50-packet sub-millisecond interval ICMP `ping` (`-c 50 -i 0.05`).
 - **Channel Degradation & Loss Injection:** Evaluated under 0% baseline, 1% simulated loss, and 5% simulated loss injected symmetrically via `tc netem` on both veth ends (`tc qdisc replace dev <veth> root netem loss X%`). No delay or jitter is added.
@@ -672,7 +672,7 @@ Harness: `sudo ./bin/yipd/tests/run-netns-wireguard-comp.sh ./target/release/yip
 
 Regime F delivers:
 1. **Rateless RLNC (Random Linear Network Coding):** Streaming fountain coding over $GF(2^8)$ with SIMD-accelerated incremental Gaussian elimination and back-substitution.
-2. **Dual-Stack Outer IPv4/IPv6 eBPF Hardware Steering:** Verifier-checked dual-stack packet filter redirecting matched UDP tunnel flows to core-pinned AF_XDP rings via `bpf_redirect_map`. (`driver=xdp`, opt-in since #537, attaches it; in copy mode the AF_XDP path is slower than the kernel socket.)
+2. **Dual-Stack Outer IPv4/IPv6 eBPF Hardware Steering:** Verifier-checked dual-stack packet filter redirecting matched UDP tunnel flows to core-pinned AF_XDP rings via `bpf_redirect_map`. (`driver=xdp`, opt-in since #537, attaches it; in copy mode the AF_XDP path is expected to be slower than the kernel socket (figures pending).)
 3. **TUN GSO/GRO Super-Packet Offload:** 64 KB super-packet slicing and coalescing using `virtio_net_hdr` (`TUNSETVNETHDRSZ`), reducing kernel context switches by up to 40x.
 4. **Deterministic Cross-Shard ARQ Loss Recovery Routing:** Automatic routing of `Control::LossFeedback` frames to the originating encoder shard (`shard_for_fec_control`) over lock-free SPSC channels.
 
@@ -810,13 +810,13 @@ cp wan.env.example wan.env   # edit HOST_A/HOST_B/SSH_KEY
 
 ## Universal Kernel Compatibility: Demystifying Driver Tiers
 
-`yip` does not require `AF_XDP`. `AF_XDP` is an opt-in Tier 3 data path (`driver=xdp`, #537); in copy mode it is slower than the kernel socket:
+`yip` does not require `AF_XDP`. `AF_XDP` is an opt-in Tier 3 data path (`driver=xdp`, #537); in copy mode it is expected to be slower than the kernel socket (figures pending):
 
 | Driver Tier | Implementation | Kernel / Hardware Requirements | Measured Throughput | Privileges Required |
 | :--- | :--- | :--- | :---: | :--- |
 | **Tier 1 (Default)** | **Vectorized `epoll` + GSO/GRO** | Any Linux kernel 5.x+, commodity VPS | See the netns parity and WAN tables | `CAP_NET_ADMIN` (TUN) |
 | **Tier 2** | **`io_uring` Rings** (single-shot `recvmsg`, single-shard) | Linux kernel 6.x+, standard systems | Not measured | `CAP_NET_ADMIN` (TUN) |
-| **Tier 3 (Opt-in, #537)** | **`AF_XDP`** | `driver=xdp`, Linux 5.4+; copy mode slower than the kernel socket; zero-copy needs a driver with it (on EC2, Amazon's out-of-tree ENA driver) | Pending re-measurement (0.3.0 EC2 run) | Requires root / CAP_NET_ADMIN & eBPF |
+| **Tier 3 (Opt-in, #537)** | **`AF_XDP`** | `driver=xdp`, Linux 5.4+; copy mode expected to be slower than the kernel socket; zero-copy needs a driver with it (on EC2, Amazon's out-of-tree ENA driver) | Pending re-measurement (0.3.0 EC2 run) | Requires root / CAP_NET_ADMIN & eBPF |
 
 ---
 

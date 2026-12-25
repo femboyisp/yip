@@ -101,8 +101,8 @@ Noise Tokens: e, es, s, ss
 Encapsulate against ek_B (pq_public_key):
   (ct, ss_pq) = pq_encaps(ek_B), ek_B checked c_i < 3329
 MixKey(ss_pq) -> k_3
-Payload under k_3: TAI64N ts (12 B) || cert (if any)
-       Message 1: HandshakeInit (1 + 1,184 + 12 B, + cert)
+Payload under k_3: form byte || TAI64N ts (12 B) || cert (if any)
+       Message 1: HandshakeInit (1 + 1,184 + 13 + 16 B mac1 = 1,214 B, + cert)
                        ---------------------------------->
                                                           Noise Tokens: e, es, s, ss
                                                           Decapsulate: ss_pq = pq_decaps(dk_B, ct)
@@ -399,7 +399,7 @@ Benchmark results from [`crates/yip-bench/mac-candidates-58.md`](../crates/yip-b
 For deployments subjected to aggressive UDP entropy analysis, the transport envelope in [`crates/yip-obf/src/lib.rs`](../crates/yip-obf/src/lib.rs) wraps data frames with dynamic padding and randomized keystreams:
 - **Per-Datagram Nonce**: Every obfuscated packet begins with an 8-byte cryptographic random nonce drawn from the OS CSPRNG.
 - **SipHash-2-4 Masking**: The packet type and 16-bit body length fields are encrypted via SipHash-CTR keyed with `derive_key(psk)`.
-- **Randomized Padding**: Trailing random bytes pad the datagram up to `OBF_MTU_BUDGET = 1420` (handshakes; data packets get modest padding as room permits), neutralizing packet length clustering and flow size fingerprinting.
+- **Randomized Padding**: Trailing random bytes pad the datagram up to `OBF_MTU_BUDGET = 1420` (handshakes; data packets get modest padding as room permits), which makes packet lengths less regular.
 - **Junk Datagram Injection**: Support for injecting decoy `JUNK_TYPE` frames during idle periods, frustrating passive statistical timing and packet interval classifiers.
 
 ### Authentic uTLS Browser Fingerprinting (`yip-utls`)
@@ -638,13 +638,13 @@ The table below provides a quick reference to all cryptographic algorithms, key 
 | :--- | :--- | :--- | :--- | :--- |
 | **PQ KEM** | NIST FIPS 203 ML-KEM-768 (Default) | `ek`: 1,184 B, `dk`: 2,400 B, `ct`: 1,088 B, `ss`: 32 B | [`crates/yip-crypto/src/lib.rs`](../crates/yip-crypto/src/lib.rs#L46-L118) | Quantum-safe key encapsulation (also ML-KEM-1024 & ML-KEM-512) |
 | **Modulus Check** | FIPS 203 §7.2 ByteDecode_12 | Modulus $q = 3329$ | [`crates/yip-crypto/src/lib.rs`](../crates/yip-crypto/src/lib.rs#L417-L440) | Input validation, attack prevention |
-| **Classical DH** | X25519 (RFC 7748) | 32 B Public, 32 B Private | [`crates/yip-crypto/src/lib.rs`](../crates/yip-crypto/src/lib.rs#L25-L44) | Classical 128-bit Diffie-Hellman |
+| **Classical DH** | X25519 (RFC 7748) | 32 B Public, 32 B Private | [`crates/yip-crypto/src/lib.rs`](../crates/yip-crypto/src/lib.rs#L42-L49) | Classical 128-bit Diffie-Hellman |
 | **Noise Pattern** | `PQNoise_IKpsk2_25519_MLKEM768_ChaChaPoly_BLAKE3` | Transcript: 32 B | [`crates/yip-crypto/src/handshake.rs`](../crates/yip-crypto/src/handshake.rs) | 1-RTT mutual authentication & KDF (also ML-KEM-1024 & ML-KEM-512) |
-| **Data AEAD** | ChaCha20-Poly1305 (RFC 8439) | Key: 32 B, Nonce: 12 B, Tag: 16 B | [`crates/yip-crypto/src/lib.rs`](../crates/yip-crypto/src/lib.rs#L550-L649) | Inner payload confidentiality & integrity |
-| **Replay Window** | Monotonic Circular Bit Ring | 131,072 bits (16 KB) / 8,192 bits (1 KB) | [`crates/yip-crypto/src/lib.rs`](../crates/yip-crypto/src/lib.rs#L120-L297) | Anti-replay with zero false positives |
-| **Wire Codec** | SipHash-CTR Keystream | Key: 16 B, Header: 15 B | [`crates/yip-wire/src/lib.rs`](../crates/yip-wire/src/lib.rs#L61-L90) | Keyed header protection, zero magic bytes |
-| **Wire Tag** | SipHash-1-3 MAC | Key: 16 B, Tag: 8 B (64 bits) | [`crates/yip-wire/src/lib.rs`](../crates/yip-wire/src/lib.rs#L51-L60) | Unauthorized probe pre-filter (16.7 ns MAC at 63 B, isolated bench) |
-| **Epoch Ratchet** | Rekey Schedule (96–120 s / 15 s Grace) | Overlap: 15,000 ms (`PREVIOUS_EPOCH_GRACE_MS`) | [`bin/yipd/src/epoch.rs`](../bin/yipd/src/epoch.rs#L14-L20) | Continuous forward secrecy, zero drop |
+| **Data AEAD** | ChaCha20-Poly1305 (RFC 8439) | Key: 32 B, Nonce: 12 B, Tag: 16 B | [`crates/yip-crypto/src/session.rs`](../crates/yip-crypto/src/session.rs#L314-L424) | Inner payload confidentiality & integrity |
+| **Replay Window** | Monotonic Circular Bit Ring | 131,072 bits (16 KB) / 8,192 bits (1 KB) | [`crates/yip-crypto/src/session.rs`](../crates/yip-crypto/src/session.rs#L113-L304) | Anti-replay with zero false positives |
+| **Wire Codec** | SipHash-CTR Keystream | Key: 16 B, Header: 15 B | [`crates/yip-wire/src/lib.rs`](../crates/yip-wire/src/lib.rs#L126-L142) | Keyed header protection, zero magic bytes |
+| **Wire Tag** | SipHash-1-3 MAC | Key: 16 B, Tag: 8 B (64 bits) | [`crates/yip-wire/src/lib.rs`](../crates/yip-wire/src/lib.rs#L114-L119) | Unauthorized probe pre-filter (16.7 ns MAC at 63 B, isolated bench) |
+| **Epoch Ratchet** | Rekey Schedule (96–120 s / 15 s Grace) | Overlap: 15,000 ms (`PREVIOUS_EPOCH_GRACE_MS`) | [`bin/yipd/src/epoch.rs`](../bin/yipd/src/epoch.rs#L14-L20) | Continuous forward secrecy, 15 s receive grace |
 | **Obfuscation** | `yip-obf` Envelope Masking | Nonce: 8 B, Key: 16 B | [`crates/yip-obf/src/lib.rs`](../crates/yip-obf/src/lib.rs#L85-L150) | DPI entropy & length randomization |
 | **Browser Mimicry** | Chrome 150 TLS Profile | JA4 match (JA3 varies per connection) | [`crates/yip-utls/src/hello.rs`](../crates/yip-utls/src/hello.rs) | Censorship bypass via browser mimicry |
 | **REALITY Front** | TLS 1.3 Certificate Borrowing | Auth Seal: 32 B in `legacy_session_id` | [`bin/yip-rendezvous/src/reality.rs`](../bin/yip-rendezvous/src/reality.rs) | Active probe redirection via TCP splicing |

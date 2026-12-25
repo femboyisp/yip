@@ -464,13 +464,13 @@ If your goal is auditing the cryptographic foundations, session ratchets, threat
 2. **Post-Quantum Hybrid Key Exchange:**
    - Study [04-security-and-threat-model.md#2-post-quantum-hybrid-handshake-architecture](04-security-and-threat-model.md#2-post-quantum-hybrid-handshake-architecture) and [03-architecture.md#2-out-of-band-cryptographic-control-plane](03-architecture.md#2-out-of-band-cryptographic-control-plane).
    - Review the Noise-IKpsk2 handshake extension incorporating ML-KEM to defend against Harvest-Now-Decrypt-Later (HNDL) quantum attacks.
-   - Note the strict wire budget constraint: keeping total handshake datagrams under 1,200 bytes (`OBF_MTU_BUDGET`) to guarantee zero IP fragmentation over restrictive networks.
+   - Note the sizes: Message 1 is 1,214 bytes plus the certificate; a flight over 1,400 bytes is split into `HandshakeFrag` packets.
 3. **Continuous Forward Secrecy and Rekeying:**
    - Review [04-security-and-threat-model.md#4-120-second-epoch-ratchet--memory-hygiene](04-security-and-threat-model.md#4-120-second-epoch-ratchet--memory-hygiene).
-   - Examine the 120-second epoch rekey ratchet with a 20-second dual-receive grace window to eliminate packet loss during key rotation.
+   - Examine the epoch rekey (at an epoch age of 96–120 s) and the 15 s window in which the old epoch still opens late or reordered packets.
 4. **Active Anti-Censorship and DPI Resistance:**
    - Examine [04-security-and-threat-model.md#5-active-censorship-resistance-architecture](04-security-and-threat-model.md#5-active-censorship-resistance-architecture).
-   - Inspect the zero-fixed-signature wire format: keyed ChaCha20 header masking, uniform entropy encoding, and SipHash-1-3 authenticated pre-filtering that rejects spoofed frames in 16.76 nanoseconds before invoking expensive AEAD decryption.
+   - Inspect the zero-fixed-signature wire format: a SipHash-1-3 keystream header mask and a SipHash-1-3 tag that rejects forged frames before AEAD decryption (16.7 ns for the tag at 63 B on the dev box, [`crates/yip-bench/mac-candidates-58.md`](../crates/yip-bench/mac-candidates-58.md)).
    - Explore authentic browser fingerprinting via `yip-utls` and TLS certificate borrowing via Xray-REALITY.
 5. **Continuous 4-Engine DPI Test Oracle:**
    - Inspect [04-security-and-threat-model.md#6-continuous-4-engine-dpi-test-oracle-verification](04-security-and-threat-model.md#6-continuous-4-engine-dpi-test-oracle-verification).

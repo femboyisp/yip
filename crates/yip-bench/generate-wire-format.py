@@ -313,7 +313,7 @@ def generate_wire_format_svg() -> str:
     # Outcome banner
     ob_y = 344.0
     canvas.rect(40.0, ob_y, 454.0, 24.0, rx=4.0, fill=COLOR_SUB_CARD_BG, stroke=COLOR_CANVAS_BORDER, stroke_width=1.0)
-    canvas.text(267.0, ob_y + 16.0, "CI checks this traffic with nDPI, tshark, Suricata and Zeek", fill=COLOR_PQ_LIGHT, font_size=9.5, font_family=FONT_MONO, font_weight="700", text_anchor="middle")
+    canvas.text(267.0, ob_y + 16.0, "CI: nDPI, tshark, Suricata, Zeek; raw mode with obf_psk", fill=COLOR_PQ_LIGHT, font_size=9.5, font_family=FONT_MONO, font_weight="700", text_anchor="middle")
 
     # =========================================================================
     # PANEL B: POST-QUANTUM HYBRID HANDSHAKE (NOISE-IKPSK2 + ML-KEM-768)

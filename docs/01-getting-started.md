@@ -759,13 +759,16 @@ Query the local daemon status via `yipctl status`:
 ```sh
 sudo yipctl status
 ```
-*Output:*
+*Output* (shape; lines for unset features are left out, see [the `yipctl status` shape](06-troubleshooting.md#shape-of-yipctl-status-output)):
 ```text
-Daemon Status: RUNNING
-Interface:     yip0 (tun)
-Listen:        0.0.0.0:443
-Active Peers:  1
-Worker Shards: 1
+● yipd v<version>
+  Device:     yip0
+  Mesh IPv6:  <mesh IPv6>
+  Public Key: <hex public key>
+  Listen:     :443
+  CA Gating:  Off (no membership directory; peers by static key)
+  Uptime:     <h>h <m>m <s>s
+  Peers:      1 configured
 ```
 
 #### 2. Inspect Connected Peers & FEC Telemetry
@@ -774,17 +777,7 @@ Inspect handshake status, session counters, and Reed-Solomon recovery metrics:
 ```sh
 sudo yipctl peers
 ```
-*Output:*
-```text
-PEER: 9b49ffeb4566b53a...
-  Endpoint:       203.0.113.2:443 (Direct)
-  Handshake:      Completed (authenticated via PQNoise_IKpsk2)
-  Rekey:          In 114s (epoch 1)
-  Tx Packets:     42 (6.2 KiB)
-  Rx Packets:     38 (5.8 KiB)
-  FEC Data/Par:   (8, 2)
-  Recovered Pkts: 0
-```
+It prints one row per peer with the columns `PEER`, `ENDPOINT`, `RTT`, `STATE`, `TRANSPORT`, `CERT`, `TX / RX`, `FEC PARITY` and `FEC RECOVERED` ([what each shows](06-troubleshooting.md#columns-of-yipctl-peers)). Once the tunnel is up, Host B's row reads `established` with a measured RTT.
 
 #### 3. Test Overlay Connectivity
 Ping Host B from Host A over the encrypted tunnel:
@@ -792,18 +785,7 @@ Ping Host B from Host A over the encrypted tunnel:
 ```sh
 ping6 -c 4 fd00:1::2
 ```
-*Output:*
-```text
-PING fd00:1::2(fd00:1::2) 56 data bytes
-64 bytes from fd00:1::2: icmp_seq=1 ttl=64 time=14.2 ms
-64 bytes from fd00:1::2: icmp_seq=2 ttl=64 time=13.9 ms
-64 bytes from fd00:1::2: icmp_seq=3 ttl=64 time=14.1 ms
-64 bytes from fd00:1::2: icmp_seq=4 ttl=64 time=14.0 ms
-
---- fd00:1::2 ping statistics ---
-4 packets transmitted, 4 received, 0% packet loss, time 3004ms
-rtt min/avg/max/mdev = 13.914/14.052/14.218/0.112 ms
-```
+All four echo requests should get a reply (`0% packet loss`).
 
 #### 4. Real-time ANSI Telemetry Dashboard
 Launch the interactive live terminal dashboard to observe throughput and real-time FEC packet recovery:
@@ -1057,16 +1039,11 @@ Start the daemon:
 sudo systemctl restart yipd
 ```
 
-Check the log to confirm certificate and root set verification:
+Check that membership is on:
 ```sh
-journalctl -u yipd -e --no-pager | grep membership
+sudo yipctl status
 ```
-*Expected log:*
-```text
-membership: loaded node certificate for member 9b49ffeb4566b53a...
-membership: loaded root set version 1 with 1 anchor(s)
-membership: gossip session established with seed root
-```
+The `CA Gating` line reads `Enforced (CA-signed membership certificates)`; `yipctl cert status` shows this node's certificate.
 
 Query `yipctl peers` to observe peers joining the network via gossip:
 ```sh
@@ -1088,10 +1065,6 @@ sudo yipd cert renew
 ### `Operation not permitted` / `TUNSETIFF` failure
 - **Cause**: Lack of `CAP_NET_ADMIN` capability or running without sufficient permissions.
 - **Remedy**: Run with `sudo` or grant `cap_net_admin,cap_net_raw+ep` to `/usr/local/bin/yipd`. Ensure `/dev/net/tun` exists and is accessible.
-
-### `Failed to allocate UMEM / io_uring ring: Cannot allocate memory`
-- **Cause**: Locked memory resource limit is too low (`RLIMIT_MEMLOCK`).
-- **Remedy**: Set `LimitMEMLOCK=infinity` in the systemd service or execute `ulimit -l unlimited` prior to starting `yipd`.
 
 ### Handshake Timeout / No Packets Exchanged
 - **Firewall Filtering**: Ensure UDP port `443` (or your configured `listen` port) is open in host firewalls (`ufw allow 443/udp` or `nftables` / `iptables`).
