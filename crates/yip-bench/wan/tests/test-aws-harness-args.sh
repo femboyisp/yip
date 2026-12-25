@@ -268,6 +268,10 @@ assert_success "aws-down.sh executes against mocked AWS CLI" \
 
 assert_success "Recorded ec2 terminate-instances call" grep -q "ec2 terminate-instances" "$MOCK_LOG"
 assert_success "Recorded ec2 wait instance-terminated call" grep -q "ec2 wait instance-terminated" "$MOCK_LOG"
+last_term=$(grep -n "ec2 terminate-instances" "$MOCK_LOG" | tail -1 | cut -d: -f1)
+first_wait=$(grep -n "ec2 wait instance-terminated" "$MOCK_LOG" | head -1 | cut -d: -f1)
+assert_success "Both regions are asked to terminate before either is waited for" test "${last_term:-999}" -lt "${first_wait:-0}"
+assert_success "... one request per region" test "$(grep -c "ec2 terminate-instances" "$MOCK_LOG")" = 2
 assert_success "Recorded ec2 delete-security-group call" grep -q "ec2 delete-security-group" "$MOCK_LOG"
 assert_success "Recorded ec2 delete-key-pair call" grep -q "ec2 delete-key-pair" "$MOCK_LOG"
 assert_success "Mock session file removed by aws-down.sh" test ! -f "$MOCK_SESSION"

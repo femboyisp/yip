@@ -225,8 +225,9 @@ each tunnel:
   back, and restored afterwards; the run stops if the clean-up can't be confirmed (ifb, ingress
   filter and offloads), and `teardown.sh` fails the same way. `LOSS_DIRS` picks the sweeps: `both`
   (both directions, so ACKs are lost too; the default, and the headline in the README and the
-  charts; about 3.5 h for the matrix on one host pair) and, optionally, `ab` (A→B only, as in
-  runs before #598, but now on single packets);
+  charts; the benchmark step takes about 210 min on one host pair without retries, within the
+  workflow's 260-minute limit) or `ab` (A→B only, as in runs before #598, but now on single
+  packets); both sweeps together do not fit in one job;
 - a **burst-loss** sweep (1, 3, 5 % on average): netem's Gilbert-Elliott model (`loss gemodel`)
   drops packets in runs averaging 4 packets, the way Wi-Fi, cellular and congested queues lose
   them; a sequenced UDP probe measures the mean burst length actually produced;
@@ -235,12 +236,14 @@ each tunnel:
   a joined frame's segments, the ifb's own `tx_packets` one per skb, so the two must match); every
   packet the filter redirected seen by netem; no drops outside netem on the receiver (NIC
   `rx_dropped`/`rx_missed`/`rx_fifo`, on ENA the `*_allowance_exceeded` counters) or the sender
-  (root qdisc, `tx_dropped`, ENA allowances) beyond a limit fixed beforehand: 10 % of the stated
-  loss, at least 0.01 % of the packets (such drops depend on the contender, so they are always
+  (root qdisc, `tx_dropped`, ENA allowances) beyond a limit fixed beforehand, for the receiver's and the sender's drops together: 10 %
+  of the stated loss, at least 0.01 % of the packets; a sender's qdisc or NIC drop counts as 64
+  packets, since it counts one per skb and a GSO send holds up to 64 (the raw skb count is
+  published too) (such drops depend on the contender, so they are always
   published, `<sweep>_outside_drops`, and only void above that; a tenth of the stated loss moves
   what a tunnel sees by half the tolerance netem's own rate gets); every offload explicitly `off` (unreadable counts as
   not off); a driver counter that can't be read (no `ethtool -i`) voids too; and enough packets
-  to tell the stated rate from none. Probe traffic outside the tunnel follows the TCP runs in each
+  to tell the stated rate from none. Probe traffic outside the tunnel (5 s) follows the TCP runs in each
   step, before the counters are read, so a slow tunnel still gives netem enough packets; sent
   after them, it shares no burst with the tunnel's packets and is not in the wire cost. A step
   that fails is run once more, the same for every contender; if it fails again it is void (`void: <reason>` in
@@ -255,10 +258,12 @@ each tunnel:
   a void or failed step and mark it. Contenders that take frames before tc (AF_XDP, DPDK) are not
   loss-tested. OpenVPN runs in user space (`--disable-dco` where it knows the option, the device
   read back as `tun`; a DCO device fails its start). `aws-down.sh` finds the run's instances by
-  the session's ids and by the run's tag, retries by itself, and exits non-zero, keeping the
+  the session's ids and by the run's tag, asks AWS to terminate all of them in both regions
+  before waiting for any, retries by itself, and exits non-zero, keeping the
   session file, until all are confirmed terminated (an unreadable session fails too); the
   workflow runs it before anything else after the benchmark, and gives the benchmark its own time
-  limit so it fits. The instances power off, and so terminate, by themselves after
+  limit so it fits. A benchmark step that hits its limit or is cancelled still has its results
+  reduced, marked incomplete and uploaded with the raw files, but not committed. The instances power off, and so terminate, by themselves after
   `--max-lifetime-min` (400) minutes. In a GitHub job every host address, the runner's address
   and each generated password or token is masked before its first use, ssh's messages and AWS
   errors reach the log without addresses, account id or user name, and the session file is kept

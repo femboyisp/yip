@@ -40,6 +40,17 @@ WL_TOL_PCT="${WL_TOL_PCT:-20}"
 # rate, half of the 20 % that netem's own rate may miss by (WL_TOL_PCT); and
 # such drops depend on the contender (how it bursts, how many packets it
 # sends), so a single one must not void a step for one tunnel and not another.
+# The limit holds for the receiver's and the sender's drops TOGETHER.
+#
+# The sender's root qdisc and NIC count one drop per skb, and a GSO skb holds
+# up to 64 of a tunnel's packets (UDP_SEGMENT allows 64 segments), so for the
+# limit each such drop counts as WL_GSO_MAX packets: otherwise a GSO sender
+# (yip, wireguard-go) could lose far more than a single-packet one before
+# its step is voided. Counting the sender's real packet loss instead would
+# need a per-destination packet counter after GSO segmentation on the sender,
+# which no hook gives (nftables and tc both see the GSO skb). The raw skb count
+# is published as it is. ENA allowance counters count packets.
+WL_GSO_MAX="${WL_GSO_MAX:-64}"
 WL_DROP_SHARE_PCT="${WL_DROP_SHARE_PCT:-10}"
 WL_DROP_FLOOR_PCT="${WL_DROP_FLOOR_PCT:-0.01}"
 # A probe at a stated 0 % (the path's own loss, and the 0 % calibration) may
@@ -266,8 +277,10 @@ wl_check_rate() { # <stated %> <measured %> <packets> <factor>
 #   WL_IN               packets the filter redirected into the ifb
 #   WL_SKB              mean bytes per packet leaving netem
 #   WL_DROPS            receiver NIC drops plus ENA allowance drops (outside netem)
-#   WL_TXDROPS          the sender's qdisc, NIC and ENA allowance drops
-#   WL_DROP_LIMIT       the most of either that does not void (wl_drop_limit)
+#   WL_TXSKBS           the sender's qdisc and NIC drops as counted (skbs)
+#   WL_TXDROPS          the sender's drops in packets for the limit: each skb
+#                       as WL_GSO_MAX packets, plus the ENA allowance drops
+#   WL_DROP_LIMIT       the most WL_DROPS + WL_TXDROPS may be (wl_drop_limit)
 #   WL_OFFLOADS         the receive features at the end
 #   WL_CHECKED          the checks that were made, comma-separated
 #   WL_WHY              what failed, space-separated, "-" if nothing
@@ -282,7 +295,7 @@ wl_check() {
     read -r -a b <<<"${1%%|*}"; read -r -a a <<<"${2%%|*}"
     local stated="$3" spec="$4" i bad="" mtu="${WL_MTU:-1500}" checked="loss,min-packets,batches,not-seen-by-netem,rx-drops,offloads"
     WL_OFFLOADS="${2#*|}"; WL_OFFLOADS="${WL_OFFLOADS//|/ }"
-    WL_LOSS=NA WL_PACKETS=0 WL_IN=NA WL_SKB=NA WL_DROPS=NA WL_TXDROPS=NA WL_DROP_LIMIT=NA
+    WL_LOSS=NA WL_PACKETS=0 WL_IN=NA WL_SKB=NA WL_DROPS=NA WL_TXDROPS=NA WL_TXSKBS=NA WL_DROP_LIMIT=NA
     for i in 0 1 2 3 4 5 6 7 8 9; do [[ "${a[$i]:-}" =~ ^[0-9]+$ && "${b[$i]:-}" =~ ^[0-9]+$ ]] || { bad+=" counters"; break; }; done
     if [ -z "$bad" ]; then
         local sent=$((a[0] - b[0])) drop=$((a[1] - b[1])) ifb=$((a[5] - b[5])) backlog=$((a[2] - b[2]))
@@ -296,7 +309,6 @@ wl_check() {
             bad+=" counters"
         fi
         WL_DROP_LIMIT="$(wl_drop_limit "$stated" "$WL_PACKETS")"
-        [ "$WL_DROPS" -le "$WL_DROP_LIMIT" ] || bad+=" drops-outside-netem"
         if [ "$WL_SKB" = NA ] || [ "$WL_SKB" -gt $((mtu + 14)) ] || [ "$sent" -gt $((ifb + ifb / 1000 + 64)) ]; then
             bad+=" batches"
         fi
@@ -307,15 +319,23 @@ wl_check() {
         checked+=",tx-drops"
         read -r -a tb <<<"$5"; read -r -a ta <<<"$6"
         if [[ "${ta[0]:-}" =~ ^[0-9]+$ && "${tb[0]:-}" =~ ^[0-9]+$ && "${ta[1]:-}" =~ ^[0-9]+$ && "${tb[1]:-}" =~ ^[0-9]+$ ]]; then
-            WL_TXDROPS=$((ta[0] - tb[0] + ta[1] - tb[1]))
+            WL_TXSKBS=$((ta[0] - tb[0] + ta[1] - tb[1]))
+            WL_TXDROPS=$((WL_TXSKBS * WL_GSO_MAX))
             if [[ "${ta[2]:-}" =~ ^[0-9]+$ && "${tb[2]:-}" =~ ^[0-9]+$ ]]; then
                 WL_TXDROPS=$((WL_TXDROPS + ta[2] - tb[2])); checked+=",ena-tx"
             elif [ "${ta[2]:-}" != NA-not-ena ] || [ "${tb[2]:-}" != NA-not-ena ]; then
                 bad+=" counters"
             fi
-            [ "$WL_TXDROPS" -le "$(wl_drop_limit "$stated" "$WL_PACKETS")" ] || bad+=" sender-drops"
         else
             bad+=" counters"
+        fi
+    fi
+    # Receiver and sender drops against one limit, together.
+    if [[ "$WL_DROPS" =~ ^[0-9]+$ && "$WL_DROP_LIMIT" =~ ^[0-9]+$ ]]; then
+        local tx_counted=0; [[ "$WL_TXDROPS" =~ ^[0-9]+$ ]] && tx_counted="$WL_TXDROPS"
+        if [ $((WL_DROPS + tx_counted)) -gt "$WL_DROP_LIMIT" ]; then
+            [ "$WL_DROPS" -gt 0 ] && bad+=" drops-outside-netem"
+            [ "$tx_counted" -gt 0 ] && bad+=" sender-drops"
         fi
     fi
     wl_offloads_off "$WL_OFFLOADS" || bad+=" offloads"

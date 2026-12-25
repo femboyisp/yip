@@ -24,9 +24,11 @@
 #      netem's loss and mean burst length per step (checked against the
 #      spec: netem-calibration.tsv), and, per contender and sweep, the path's
 #      own loss (one retry; a path that still loses packets voids the sweep).
-#      FILL_S (20): every loss step also carries probe traffic outside the
-#      tunnel for FILL_S seconds (wl_fill_start), so netem draws enough
-#      packets to judge its rate even for a slow tunnel.
+#      FILL_S (5): every loss step also sends probe traffic outside the
+#      tunnel for FILL_S seconds, after its TCP runs (wl_fill_start), so
+#      netem draws enough packets to judge its rate even for a slow tunnel.
+#      At most about 22,000 packets (the 1 % burst step), so about 4,400
+#      packets/s at 5 s, close to the calibration probe's 4,000.
 #
 # Loss goes on the receiver's ingress (loss-lib.sh): an ifb behind a u32
 # filter on the peer's address, with GRO, LRO and their relatives off on the
@@ -65,11 +67,13 @@ BURST_LEN="${BURST_LEN:-4}"
 IPERF_PORT=5201
 read -r -a RUN_TUNNELS <<<"${ONLY:-${TUNNELS[*]}}"
 
-# The main run sweeps both directions only (the headline; about 3.5 h for the
-# matrix on one host pair). "ab both" adds the A->B-only sweep, comparable in
-# direction with runs before #598.
+# The main run sweeps both directions only (the headline; the matrix takes
+# about 210 min on one host pair without retries, within the workflow's
+# 260-minute step limit). "ab" runs the A->B-only sweep instead, comparable
+# in direction with runs before #598; "ab both" (both sweeps) is too long for
+# one job and is for runs by hand.
 LOSS_DIRS="${LOSS_DIRS:-both}"
-PROBE_N="${PROBE_N:-20000}" PROBE_PPS="${PROBE_PPS:-4000}" FILL_S="${FILL_S:-20}"
+PROBE_N="${PROBE_N:-20000}" PROBE_PPS="${PROBE_PPS:-4000}" FILL_S="${FILL_S:-5}"
 for m in $LOSS_DIRS; do [[ "$m" == ab || "$m" == both ]] || die "LOSS_DIRS: unknown mode $m (ab, both)"; done
 
 iperf_up()   { B "systemctl stop yipbench-iperf 2>/dev/null; systemctl reset-failed yipbench-iperf 2>/dev/null; \
@@ -290,7 +294,7 @@ loss_step() { # <tunnel> <dst> <profile prefix> <param> <stated %> <netem spec> 
 # loss_step_once <loss_step args> <try>: 0 and the numbers written if valid;
 # else 1 with LS_WHY, and LS_RETRY=no when a retry can't change the outcome.
 loss_step_once() {
-    local eff p50 p99 runs good lo hi cost d h tx rxip dir valid=true why="" n drops=0 try="$8"
+    local eff p50 p99 runs good lo hi cost d h tx rxip dir valid=true why="" n drops=0 skbs=0 try="$8"
     local -A before after txb txa
     LS_RETRY=yes
     loss_shape "$7" "$6" || { warn "$1 $3 $4: netem would not take '$6'"; LS_WHY="netem-spec" LS_RETRY=no; return 1; }
@@ -322,13 +326,15 @@ loss_step_once() {
         fi
         [[ "$WL_DROPS" =~ ^[0-9]+$ ]] && drops=$((drops + WL_DROPS))
         [[ "$WL_TXDROPS" =~ ^[0-9]+$ ]] && drops=$((drops + WL_TXDROPS))
-        printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$1" "$7" "$4" "$dir" "$5" "$6" \
+        [[ "$WL_TXSKBS" =~ ^[0-9]+$ ]] && skbs=$((skbs + WL_TXSKBS))
+        printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$1" "$7" "$4" "$dir" "$5" "$6" \
             "${before[$h]%%|*}" "${after[$h]%%|*}" "${txb[$h]}" "${txa[$h]}" "$WL_LOSS" "$WL_PACKETS" "$WL_IN" "$WL_SKB" \
-            "$WL_DROPS" "$WL_TXDROPS" "$WL_DROP_LIMIT" "$WL_OFFLOADS" "$WL_CHECKED" "$WL_WHY" "$try" >>"$RAW_FILE"
-        log "  $1 $3 $4 $dir: netem ${WL_LOSS}% of $WL_PACKETS, $WL_SKB B/packet, $WL_DROPS dropped outside netem and $WL_TXDROPS by the sender (limit $WL_DROP_LIMIT) -> ${WL_WHY}"
+            "$WL_DROPS" "$WL_TXDROPS" "$WL_TXSKBS" "$WL_DROP_LIMIT" "$WL_OFFLOADS" "$WL_CHECKED" "$WL_WHY" "$try" >>"$RAW_FILE"
+        log "  $1 $3 $4 $dir: netem ${WL_LOSS}% of $WL_PACKETS, $WL_SKB B/packet, $WL_DROPS dropped outside netem, sender $WL_TXSKBS skbs ($WL_TXDROPS counted; limit $WL_DROP_LIMIT for both) -> ${WL_WHY}"
         [[ "$WL_VALID" == true ]] || { valid=false; why+=" $dir:${WL_WHY// /,}"; }
     done
     csv_row "$1" "${3}_outside_drops" "$4" "packets_try$try" "$drops" "netem_$4"
+    csv_row "$1" "${3}_sender_drop_skbs" "$4" "skbs_try$try" "$skbs" "netem_$4"
     if [[ "$valid" != true ]]; then
         LS_WHY="${why# }"
         warn "  $1 $3 $4: VOIDED ($LS_WHY) - numbers withheld"
@@ -453,7 +459,7 @@ FACTS_FILE="$RESULTS_DIR/facts.txt"
 [[ -f "$SUITE_DIR/results/.facts" ]] && cp "$SUITE_DIR/results/.facts" "$FACTS_FILE"
 fact run "dur_s=$DUR udp_dur_s=$UDP_DUR udp_rate=${UDP_RATE/#0/unlimited} udp_streams=$UDP_STREAMS ping_count=$PING_COUNT ping_interval_s=$PING_INTERVAL repeats=$REPEATS loss_steps=${LOSS_STEPS[*]// /,} burst_steps=${BURST_STEPS[*]// /,} burst_len=$BURST_LEN"
 RAW_FILE="$RESULTS_DIR/netem-raw.tsv"
-printf 'tunnel\tmode\tstep\tdirection\tstated_pct\tspec\tbefore\tafter\ttx_before\ttx_after\tloss_pct\tpackets\tin\tbytes_per_packet\tdrops_outside_netem\tsender_drops\tdrop_limit\toffloads\tchecked\tinvalid_why\ttry\n' >"$RAW_FILE"
+printf 'tunnel\tmode\tstep\tdirection\tstated_pct\tspec\tbefore\tafter\ttx_before\ttx_after\tloss_pct\tpackets\tin\tbytes_per_packet\tdrops_outside_netem\tsender_drops_counted\tsender_drop_skbs\tdrop_limit\toffloads\tchecked\tinvalid_why\ttry\n' >"$RAW_FILE"
 CAL_FILE="$RESULTS_DIR/netem-calibration.tsv"
 printf 'scope\tmode\tdirection\tstep\tspec\tprobe\tcheck\n' >"$CAL_FILE"
 # What was measured, with no addresses or keys.

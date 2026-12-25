@@ -190,13 +190,21 @@ void counters "$Z" "$(fake 2000 0 2000 2000 2400000 0 NA-not-ena)" 0 "0%" "0 0 N
 void counters "$Z" "$(fake 2000 0 2000 2000 2400000 0 NA-not-ena)" 0 "0%" "NA 0 NA-not-ena" "NA 0 NA-not-ena"
 void loss "$Z" "$(fake 1000 10 1010 1000 1200000 0 NA-not-ena)" 1 "1%"      # 1010 < 1585 packets
 # Drops outside netem: published, and void only above the limit fixed in
-# loss-lib.sh (10% of the stated loss, at least 0.01% of the packets).
+# loss-lib.sh (10% of the stated loss, at least 0.01% of the packets), for
+# the receiver's and the sender's together; a sender skb counts as 64.
 [ "$(wl_drop_limit 1 100000)" = 100 ] && [ "$(wl_drop_limit 0 100000)" = 10 ] && [ "$(wl_drop_limit 0 2000)" = 1 ] || fail "wl_drop_limit"
-ok "sender drops within the limit" "$Z" "$(fake 99000 1000 100000 99000 118800000 0 NA-not-ena)" 1 "1%" "0 0 NA-not-ena" "60 40 NA-not-ena"
-[ "$WL_TXDROPS" = 100 ] && [ "$WL_DROP_LIMIT" = 100 ] || fail "published counts: tx $WL_TXDROPS limit $WL_DROP_LIMIT"
-void sender-drops "$Z" "$(fake 99000 1000 100000 99000 118800000 0 NA-not-ena)" 1 "1%" "0 0 NA-not-ena" "61 40 NA-not-ena"
+P1="$(fake 99000 1000 100000 99000 118800000 0 NA-not-ena)"
+ok "one sender skb (64 packets) within the limit of 100" "$Z" "$P1" 1 "1%" "0 0 NA-not-ena" "1 0 NA-not-ena"
+[ "$WL_TXSKBS" = 1 ] && [ "$WL_TXDROPS" = 64 ] && [ "$WL_DROP_LIMIT" = 100 ] || fail "published counts: skbs $WL_TXSKBS counted $WL_TXDROPS limit $WL_DROP_LIMIT"
+void sender-drops "$Z" "$P1" 1 "1%" "0 0 NA-not-ena" "1 1 NA-not-ena"       # 2 skbs = 128 > 100
+ok "ENA allowance drops count as packets" "$Z" "$P1" 1 "1%" "0 0 5" "0 0 105"
+void sender-drops "$Z" "$P1" 1 "1%" "0 0 5" "0 0 106"
 ok "receiver drops within the limit" "$Z" "$(fake 99000 1000 100000 99000 118800000 100 NA-not-ena)" 1 "1%"
 void drops-outside-netem "$Z" "$(fake 99000 1000 100000 99000 118800000 101 NA-not-ena)" 1 "1%"
+# Together: 36 on the receiver + one sender skb (64) = 100 passes, 37 + 64 voids (both named).
+ok "receiver and sender together at the limit" "$Z" "$(fake 99000 1000 100000 99000 118800000 36 NA-not-ena)" 1 "1%" "0 0 NA-not-ena" "1 0 NA-not-ena"
+void drops-outside-netem "$Z" "$(fake 99000 1000 100000 99000 118800000 37 NA-not-ena)" 1 "1%" "0 0 NA-not-ena" "1 0 NA-not-ena"
+[[ " $WL_WHY " == *" sender-drops "* ]] || fail "summed limit: $WL_WHY"
 [ "$(wl_min_packets 1)" = 1585 ] || fail "wl_min_packets 1: $(wl_min_packets 1)"
 # A host where ethtool -i fails: the driver counter reads NA, which voids.
 Bnoeth()  { B "ethtool() { if [ \"\$1\" = -i ]; then return 1; fi; command ethtool \"\$@\"; }; $*"; }

@@ -157,53 +157,67 @@ tagged() {
     tr -s '[:space:]' '\n' <<<"$out" | grep -E '^i-[0-9a-zA-Z]+$' || true
 }
 
-# terminate_confirmed <region> <instance>: 0 once the instance is terminated
-# (or no longer exists), 1 if that can't be confirmed.
-terminate_confirmed() {
-    local region="$1" inst="$2" out err=0 state
-    log "terminating instance $inst in $region..."
-    out=$(aws ec2 terminate-instances --region "$region" --instance-ids "$inst" 2>&1) || err=$?
-    if (( err != 0 )); then
-        if grep -q "InvalidInstanceID.NotFound" <<<"$out"; then
-            log "instance $inst no longer exists"; return 0
-        fi
-        warn "terminate-instances failed for $inst in $region: $(aws_scrub <<<"$out")"
-    fi
-    log "waiting for instance $inst to terminate..."
-    aws ec2 wait instance-terminated --region "$region" --instance-ids "$inst" >/dev/null 2>&1 || true
-    state=$(aws ec2 describe-instances --region "$region" --instance-ids "$inst" \
+# request_terminate <region> <instance>: asks AWS to terminate it, without
+# waiting. 0 if asked (or it no longer exists).
+request_terminate() {
+    local out err=0
+    log "terminating instance $2 in $1..."
+    out=$(aws ec2 terminate-instances --region "$1" --instance-ids "$2" 2>&1) || err=$?
+    (( err == 0 )) && return 0
+    if grep -q "InvalidInstanceID.NotFound" <<<"$out"; then log "instance $2 no longer exists"; GONE["$1 $2"]=1; return 0; fi
+    warn "terminate-instances failed for $2 in $1: $(aws_scrub <<<"$out")"
+    return 1
+}
+# confirm_terminated <region> <instance>: waits, then 0 only if AWS says it
+# is terminated (or no longer exists).
+confirm_terminated() {
+    local state
+    aws ec2 wait instance-terminated --region "$1" --instance-ids "$2" >/dev/null 2>&1 || true
+    state=$(aws ec2 describe-instances --region "$1" --instance-ids "$2" \
         --query 'Reservations[0].Instances[0].State.Name' --output text 2>&1) || {
         grep -q "InvalidInstanceID.NotFound" <<<"$state" && return 0
-        warn "could not read the state of $inst in $region: $(aws_scrub <<<"$state")"; return 1; }
+        warn "could not read the state of $2 in $1: $(aws_scrub <<<"$state")"; return 1; }
     [[ "$state" == terminated ]] && return 0
-    warn "instance $inst in $region is '$state', not terminated"
+    warn "instance $2 in $1 is '$state', not terminated"
     return 1
 }
 
-# region_down <region> <recorded id>: every instance of the run there gone.
-region_down() {
-    local region="$1" rec ids found rc=0 i
+# region_ids <region> <recorded ids>: "<region> <id>" for every instance of
+# the run there; fails if that can't be known.
+region_ids() {
+    local region="$1" rec found
     rec="$(grep -E '^i-[0-9a-zA-Z]+$' <<<"$2" || true)"
     if found="$(tagged "$region")"; then
-        ids="$(printf '%s\n%s\n' "$rec" "$found" | grep -E '^i-' | sort -u)"
+        { printf '%s\n%s\n' "$rec" "$found" | grep -E '^i-' || true; } | sort -u | sed "s/^/$region /"
     elif [[ -n "$rec" ]]; then
-        ids="$rec"
+        warn "tag lookup failed in $region; going by the recorded id only"
+        sed "s/^/$region /" <<<"$rec"
+        return 1
     else
         warn "no instance id recorded in $region and the tag lookup failed: can't confirm"
         return 1
     fi
-    for i in $ids; do terminate_confirmed "$region" "$i" || rc=1; done
-    return $rc
 }
 
+# All terminate requests go out first, in both regions, and only then is
+# each one waited for: a cancelled job may be stopped at any moment, and
+# host B must not wait for host A.
+declare -A GONE
 for attempt in $(seq 1 "$RETRIES"); do
     FAILED=0
     if [[ "$REGION_B" == "$REGION_A" ]]; then
-        region_down "$REGION_A" "$(printf '%s\n%s' "$INST_A" "$INST_B")" || FAILED=1
+        PAIRS="$(region_ids "$REGION_A" "$(printf '%s\n%s' "$INST_A" "$INST_B")")" || FAILED=1
     else
-        region_down "$REGION_A" "$INST_A" || FAILED=1
-        region_down "$REGION_B" "$INST_B" || FAILED=1
+        PAIRS="$(region_ids "$REGION_A" "$INST_A")" || FAILED=1
+        PAIRS+=$'\n'"$(region_ids "$REGION_B" "$INST_B")" || FAILED=1
     fi
+    PAIRS="$(grep -E ' i-' <<<"$PAIRS" || true)"
+    while read -r r i; do [[ -n "$i" ]] && { request_terminate "$r" "$i" || FAILED=1; }; done <<<"$PAIRS"
+    while read -r r i; do
+        [[ -n "$i" && -z "${GONE[$r $i]:-}" ]] || continue
+        log "waiting for instance $i to terminate..."
+        confirm_terminated "$r" "$i" || FAILED=1
+    done <<<"$PAIRS"
     (( FAILED )) || break
     if (( attempt < RETRIES )); then
         warn "termination not confirmed (attempt $attempt of $RETRIES); again in ${RETRY_SLEEP} s"

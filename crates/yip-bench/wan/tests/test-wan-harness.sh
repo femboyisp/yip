@@ -93,32 +93,33 @@ echo "==> 2. loss sweep: path probe, voids, failed steps, run counts, stop"
     wl_read() { echo read >>"$TMP/order"; echo "R$1"; }; wl_read_tx() { echo "T$1"; }
     wl_fill_start() { echo fill >>"$TMP/order"; }
     tcp_runs() { echo tcp >>"$TMP/order"; printf '10000000 1.1\n'; }
-    wl_check() { WL_LOSS=1.0 WL_PACKETS=5000 WL_IN=5000 WL_SKB=1200 WL_DROPS=0 WL_TXDROPS=0 WL_DROP_LIMIT=1 WL_OFFLOADS=off WL_CHECKED=loss WL_WHY=- WL_VALID=true; }
+    wl_check() { WL_LOSS=1.0 WL_PACKETS=5000 WL_IN=5000 WL_SKB=1200 WL_DROPS=0 WL_TXDROPS=0 WL_DROP_LIMIT=1 WL_TXSKBS=0 WL_OFFLOADS=off WL_CHECKED=loss WL_WHY=- WL_VALID=true; }
     loss_step tun dst loss "injected=1pct" 1 "1%" ab 2>/dev/null
     [ "$(paste -sd' ' "$TMP/order")" = "read tcp fill read" ] || fail "step order: $(paste -sd' ' "$TMP/order")"
     wl_read() { echo "R$1"; }; wl_fill_start() { :; }
     # Sender drops above the limit in the B->A direction of a both-ways step
     # void it; it is run once more (the same for every contender), voided
     # again, and the drops are published for both tries.
-    wl_check() { WL_LOSS=1.0 WL_PACKETS=5000 WL_IN=5000 WL_SKB=1200 WL_DROPS=0 WL_DROP_LIMIT=1 WL_OFFLOADS=off WL_CHECKED="loss,tx-drops"
-        if [ "$5" = TB ]; then WL_TXDROPS=7 WL_WHY=sender-drops WL_VALID=false; else WL_TXDROPS=0 WL_WHY=- WL_VALID=true; fi; }
+    wl_check() { WL_LOSS=1.0 WL_PACKETS=5000 WL_IN=5000 WL_SKB=1200 WL_DROPS=0 WL_DROP_LIMIT=1 WL_TXSKBS=0 WL_OFFLOADS=off WL_CHECKED="loss,tx-drops"
+        if [ "$5" = TB ]; then WL_TXSKBS=2 WL_TXDROPS=128 WL_WHY=sender-drops WL_VALID=false; else WL_TXDROPS=0 WL_WHY=- WL_VALID=true; fi; }
     loss_step tun dst sloss "injected=1pct" 1 "1%" both 2>/dev/null
     [ "$(grep -c ',tun,sloss_void,injected=1pct,reason,B-A:sender-drops,' "$CSV_FILE")" = 1 ] || fail "sender drops not voided once: $(cat "$CSV_FILE")"
     grep -q 'sloss_goodput' "$CSV_FILE" && fail "a voided step published goodput"
-    grep -q ',tun,sloss_outside_drops,injected=1pct,packets_try1,7,' "$CSV_FILE" && grep -q ',tun,sloss_outside_drops,injected=1pct,packets_try2,7,' "$CSV_FILE" \
+    grep -q ',tun,sloss_outside_drops,injected=1pct,packets_try1,128,' "$CSV_FILE" && grep -q ',tun,sloss_outside_drops,injected=1pct,packets_try2,128,' "$CSV_FILE" \
         || fail "drops not published for both tries: $(grep outside "$CSV_FILE")"
+    grep -q ',tun,sloss_sender_drop_skbs,injected=1pct,skbs_try1,2,' "$CSV_FILE" || fail "raw skb count not published: $(grep skbs "$CSV_FILE")"
     [ "$(grep -c $'\tboth\t' "$RAW_FILE")" = 4 ] || fail "one raw row per direction and try: $(cat "$RAW_FILE")"
-    awk -F'\t' '$4 == "B-A" && $9 == "TB" && $16 == 7 && $17 == 1 && $19 == "loss,tx-drops" && $20 == "sender-drops" && $21 == 2 { f = 1 } END { exit !f }' "$RAW_FILE" \
+    awk -F'\t' '$4 == "B-A" && $9 == "TB" && $16 == 128 && $17 == 2 && $18 == 1 && $20 == "loss,tx-drops" && $21 == "sender-drops" && $22 == 2 { f = 1 } END { exit !f }' "$RAW_FILE" \
         || fail "raw row lacks the sender counters, the limit, the checks made or the try: $(cat "$RAW_FILE")"
     # Voided once, valid on the retry: published.
     : >"$TMP/tries"
-    wl_check() { echo x >>"$TMP/tries"; WL_LOSS=1.0 WL_PACKETS=5000 WL_IN=5000 WL_SKB=1200 WL_DROPS=0 WL_DROP_LIMIT=1 WL_OFFLOADS=off WL_CHECKED=loss
-        if [ "$(wc -l <"$TMP/tries")" = 1 ]; then WL_TXDROPS=3 WL_WHY=sender-drops WL_VALID=false; else WL_TXDROPS=0 WL_WHY=- WL_VALID=true; fi; }
+    wl_check() { echo x >>"$TMP/tries"; WL_LOSS=1.0 WL_PACKETS=5000 WL_IN=5000 WL_SKB=1200 WL_DROPS=0 WL_DROP_LIMIT=1 WL_TXSKBS=0 WL_OFFLOADS=off WL_CHECKED=loss
+        if [ "$(wc -l <"$TMP/tries")" = 1 ]; then WL_TXDROPS=64 WL_WHY=sender-drops WL_VALID=false; else WL_TXDROPS=0 WL_WHY=- WL_VALID=true; fi; }
     loss_step tun dst loss "injected=10pct" 10 "10%" ab 2>/dev/null
     grep -q ',tun,loss_goodput,injected=10pct,mbit_s,' "$CSV_FILE" || fail "a step valid on its retry was not published"
     grep -q ',tun,loss_void,injected=10pct,' "$CSV_FILE" && fail "a step valid on its retry was voided"
     # A valid step whose TCP runs all failed: "failed", and 0 of 3 runs.
-    wl_check() { WL_LOSS=1.0 WL_PACKETS=5000 WL_IN=5000 WL_SKB=1200 WL_DROPS=0 WL_TXDROPS=0 WL_DROP_LIMIT=1 WL_OFFLOADS=off WL_CHECKED=loss WL_WHY=- WL_VALID=true; }
+    wl_check() { WL_LOSS=1.0 WL_PACKETS=5000 WL_IN=5000 WL_SKB=1200 WL_DROPS=0 WL_TXDROPS=0 WL_DROP_LIMIT=1 WL_TXSKBS=0 WL_OFFLOADS=off WL_CHECKED=loss WL_WHY=- WL_VALID=true; }
     tcp_runs() { :; }
     loss_step tun dst loss "injected=3pct" 3 "3%" ab 2>/dev/null
     grep -q ',tun,loss_failed,injected=3pct,reason,no TCP run completed,' "$CSV_FILE" || fail "no 'failed' row"
@@ -217,6 +218,12 @@ if "sloss" in prefixes:
     r("yip", "sloss_void", "injected=1pct", "reason", "B-A:sender-drops")
     r("yip", "sloss_failed", "injected=5pct", "reason", "no TCP run completed")
     r("yip", "sloss_runs", "injected=0pct", "of_3", "2")
+    r("yip", "sloss_outside_drops", "injected=0pct", "packets_try1", "0")
+    r("yip", "sloss_outside_drops", "injected=1pct", "packets_try1", "128")
+    r("yip", "sloss_sender_drop_skbs", "injected=1pct", "skbs_try1", "2")
+    r("yip", "sloss_outside_drops", "injected=1pct", "packets_try2", "192")
+    r("yip", "sloss_sender_drop_skbs", "injected=1pct", "skbs_try2", "3")
+    r("yip", "sloss_path_loss", "dir=A-B;try=1", "pct", "0.005")
 open(out, "w").write("\n".join(rows) + "\n")
 PY
 }
@@ -234,6 +241,14 @@ has "$results" "injected (receive offloads off)" "loss tables say GRO was off"
 has "$results" "the 0% row included" "the 0% row is with GRO off"
 has "$results" "(2/3 runs)" "run count in a cell"
 hasnt "$results" "not measured \|" "no 'not measured' cell for a void or failed step"
+has "$results" "192 (3 skbs), retried (try 1: 128 (2 skbs))" "drops outside netem and the retry in RESULTS.md"
+has "$results" "yip A-B try 1: 0.005%" "path loss in RESULTS.md"
+# A run whose benchmark step was cut off: marked incomplete, history untouched.
+hist_before="$(cat "$S/results/history.csv")"
+INCOMPLETE=1 ALLOW_PARTIAL=1 bash "$S/collect.sh" "$S/results/20261224T000001Z" >"$TMP/c4.log" 2>&1 || fail "collect.sh failed on an incomplete run"
+has "$(cat "$T/crates/yip-bench/RESULTS.md")" "INCOMPLETE RUN" "incomplete RESULTS.md"
+has "$(cat "$T/README.md")" "INCOMPLETE RUN: not published." "incomplete README"
+[ "$(cat "$S/results/history.csv")" = "$hist_before" ] || fail "an incomplete run was appended to history.csv"
 # A run that made both sweeps but lacks one is incomplete.
 mkrun 20261224T000002Z ab,both sloss
 bash "$S/collect.sh" "$S/results/20261224T000002Z" >"$TMP/c2.log" 2>&1 && fail "collect.sh published a run without its A->B sweep"
@@ -264,6 +279,9 @@ series, _ = gg.wan_loss_pick({"rows": rows}, "loss_goodput")
 svg = gg.line_chart("t", "s", series, gg.TUNNEL_STYLE, gg.TUNNEL_ORDER, gg._loss_levels(series, g), "x", "y", "f", gaps=g)
 assert "<polyline" not in svg, "a line was drawn across the void"
 assert "\u00d7 void" in svg and "\u00d7 failed" in svg, "gaps not marked"
+svg = gg.line_chart("t", "s", series, gg.TUNNEL_STYLE, gg.TUNNEL_ORDER, [0, 1, 5], "x", "y", "f",
+                    gaps={**g, "wireguard": {0: "void", 1: "void", 5: "void"}})
+assert "(all steps void)" in svg, "a tunnel with every step void left the chart"
 series2 = {"yip": {0: 800.0, 1: 790.0, 5: 700.0}}
 assert gg.line_chart("t", "s", series2, gg.TUNNEL_STYLE, gg.TUNNEL_ORDER, [0, 1, 5], "x", "y", "f").count("<polyline") == 1
 PY
@@ -298,6 +316,13 @@ up, _ = step("upload wan benchmark artifacts")
 assert "!crates/yip-bench/wan/results/.aws-session.json" in up, up
 bench_env = bench
 assert "LOSS_DIRS: ${{ inputs.loss_dirs || 'both' }}" in bench_env, bench_env
+assert "- ab both" not in "".join(steps), "both sweeps do not fit in one job"
+assert "cargo build" not in "".join(steps), "the runner builds no yipd (provision.sh builds on host A)"
+coll, i_coll = step("reduce results")
+assert "always()" in coll and "INCOMPLETE=1 ALLOW_PARTIAL=1" in coll, "a cut-off run must still be reduced, marked incomplete"
+assert i_down < i_coll, "the AWS teardown must not wait for collect"
+assert "steps.bench.outcome == 'success'" in commit, "an incomplete run must not be committed"
+assert "timeout-minutes: 260" in bench, bench
 PY
 ci="$(cat "$REPO/.github/workflows/ci.yml")"
 has "$ci" "WAN_LOSS_REAL=1 bash crates/yip-bench/wan/tests/test-wan-loss.sh" "ci.yml runs test-wan-loss.sh"
