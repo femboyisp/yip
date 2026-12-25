@@ -388,7 +388,7 @@ To help different engineering disciplines navigate our technical documentation, 
 |                             | Formal STRIDE Threat Model                                |
 |                             | Post-Quantum Hybrid KEM (ML-KEM-768/1024/512 + X25519)     |
 |                             | Zero Fixed Wire Signatures (No Magic Bytes)               |
-|                             | 4-Engine DPI Test Oracle (Zeek, Snort3, Suricata, nDPI)   |
+|                             | 4-Engine DPI Test Oracle (nDPI, tshark, Suricata, Zeek)   |
 |                             |                                                           |
 |                             | Guide: 04, 03                                             |
 +-----------------------------+-----------------------------------------------------------+
@@ -474,7 +474,7 @@ If your goal is auditing the cryptographic foundations, session ratchets, threat
    - Explore authentic browser fingerprinting via `yip-utls` and TLS certificate borrowing via Xray-REALITY.
 5. **Continuous 4-Engine DPI Test Oracle:**
    - Inspect [04-security-and-threat-model.md#6-continuous-4-engine-dpi-test-oracle-verification](04-security-and-threat-model.md#6-continuous-4-engine-dpi-test-oracle-verification).
-   - Review automated CI verification against Zeek, Snort3, Suricata, and ntopng/nDPI to ensure zero signature detection or protocol alerts under deep packet inspection.
+   - Review the CI check that runs yip's traffic through nDPI, tshark, Suricata and Zeek with stock rules.
 6. **Formal Threat Model and Security Boundaries:**
    - Review [04-security-and-threat-model.md#7-formal-threat-model--security-boundaries](04-security-and-threat-model.md#7-formal-threat-model--security-boundaries) for the complete STRIDE analysis, adversary capability tiers, and explicit in-scope and out-of-scope boundaries.
 

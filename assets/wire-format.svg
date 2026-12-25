@@ -57,7 +57,7 @@
   <text x="74.00" y="313.00" fill="#8b949e" font-size="9.0" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-weight="normal" text-anchor="start">No magic bytes or cleartext packet type; handshakes need obf_psk for the same.</text>
   <text x="74.00" y="327.00" fill="#6e7681" font-size="8.5" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-weight="normal" text-anchor="start">Constant-time SipHash MAC tag check rejects forged headers before decode (16.7 ns at 63 B).</text>
   <rect x="40.00" y="344.00" width="454.00" height="24.00" fill="#0d1117" rx="4.00" stroke="#30363d" stroke-width="1.00" />
-  <text x="267.00" y="360.00" fill="#34d399" font-size="9.5" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-weight="700" text-anchor="middle">DPI Resistance: Pass (0 signatures detected across 4-Engine Oracle)</text>
+  <text x="267.00" y="360.00" fill="#34d399" font-size="9.5" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-weight="700" text-anchor="middle">CI checks this traffic with nDPI, tshark, Suricata and Zeek</text>
   <rect x="530.00" y="68.00" width="486.00" height="344.00" fill="url(#grad-panel-b)" rx="8.00" stroke="#30363d" stroke-width="1.00" />
   <rect x="546.00" y="84.00" width="82.00" height="20.00" fill="#064e3b" rx="4.00" stroke="#10b981" stroke-width="1.00" />
   <text x="587.00" y="98.00" fill="#34d399" font-size="9.5" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-weight="700" text-anchor="middle">PANEL B</text>
@@ -99,7 +99,7 @@
   <text x="558.00" y="307.00" fill="#34d399" font-size="9.0" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-weight="700" text-anchor="start">• Msg 1 payload: form byte ‖ 12B TAI64N ‖ cert (if any); then mac1.</text>
   <text x="558.00" y="321.00" fill="#6e7681" font-size="8.5" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-weight="normal" text-anchor="start">• Msg 2 payload is empty without membership (yipd frame_resp_payload).</text>
   <rect x="546.00" y="344.00" width="454.00" height="24.00" fill="#064e3b" rx="4.00" stroke="#10b981" stroke-width="1.00" />
-  <text x="773.00" y="360.00" fill="#34d399" font-size="9.5" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-weight="700" text-anchor="middle">PQ Security: Quantum-Safe (FIPS 203 Cat 3 ML-KEM-768 + X25519 Hybrid)</text>
+  <text x="773.00" y="360.00" fill="#34d399" font-size="9.5" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-weight="700" text-anchor="middle">Key exchange: hybrid X25519 + ML-KEM-768 (PQNoise_IKpsk2)</text>
   <rect x="24.00" y="424.00" width="486.00" height="344.00" fill="url(#grad-panel-c)" rx="8.00" stroke="#30363d" stroke-width="1.00" />
   <rect x="40.00" y="440.00" width="82.00" height="20.00" fill="#3b0764" rx="4.00" stroke="#a855f7" stroke-width="1.00" />
   <text x="81.00" y="454.00" fill="#c084fc" font-size="9.5" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-weight="700" text-anchor="middle">PANEL C</text>

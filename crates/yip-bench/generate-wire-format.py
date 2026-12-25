@@ -313,7 +313,7 @@ def generate_wire_format_svg() -> str:
     # Outcome banner
     ob_y = 344.0
     canvas.rect(40.0, ob_y, 454.0, 24.0, rx=4.0, fill=COLOR_SUB_CARD_BG, stroke=COLOR_CANVAS_BORDER, stroke_width=1.0)
-    canvas.text(267.0, ob_y + 16.0, "DPI Resistance: Pass (0 signatures detected across 4-Engine Oracle)", fill=COLOR_PQ_LIGHT, font_size=9.5, font_family=FONT_MONO, font_weight="700", text_anchor="middle")
+    canvas.text(267.0, ob_y + 16.0, "CI checks this traffic with nDPI, tshark, Suricata and Zeek", fill=COLOR_PQ_LIGHT, font_size=9.5, font_family=FONT_MONO, font_weight="700", text_anchor="middle")
 
     # =========================================================================
     # PANEL B: POST-QUANTUM HYBRID HANDSHAKE (NOISE-IKPSK2 + ML-KEM-768)
@@ -375,7 +375,7 @@ def generate_wire_format_svg() -> str:
     # Outcome banner
     ob2_y = 344.0
     canvas.rect(546.0, ob2_y, 454.0, 24.0, rx=4.0, fill=COLOR_PQ_BG, stroke=COLOR_PQ, stroke_width=1.0)
-    canvas.text(773.0, ob2_y + 16.0, "PQ Security: Quantum-Safe (FIPS 203 Cat 3 ML-KEM-768 + X25519 Hybrid)", fill=COLOR_PQ_LIGHT, font_size=9.5, font_family=FONT_MONO, font_weight="700", text_anchor="middle")
+    canvas.text(773.0, ob2_y + 16.0, "Key exchange: hybrid X25519 + ML-KEM-768 (PQNoise_IKpsk2)", fill=COLOR_PQ_LIGHT, font_size=9.5, font_family=FONT_MONO, font_weight="700", text_anchor="middle")
 
     # =========================================================================
     # PANEL C: 120-SECOND EPOCH KEY RATCHET OVERLAP (ZERO-LOSS ROTATION)

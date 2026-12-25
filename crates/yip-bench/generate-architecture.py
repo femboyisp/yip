@@ -391,7 +391,7 @@ def build_architecture_svg() -> str:
     lines.append(f'    <text x="{sp_x + 22:.2f}" y="{sc2_y + 34:.2f}" font-family="{FONT_SANS}" font-size="10.5" fill="{COLOR_TEXT_MUTED}">• Unauthenticated probes are spliced to the real dest</text>')
     lines.append(f'    <text x="{sp_x + 22:.2f}" y="{sc2_y + 50:.2f}" font-family="{FONT_SANS}" font-size="10.5" fill="{COLOR_TEXT_MUTED}">• quic: HTTP/3 datagrams; tls: BoringSSL TLS 1.3</text>')
 
-    # Outcome Banner: 4-Engine DPI Oracle Pass (Vector shield)
+    # Banner: the CI DPI check (vector shield)
     lines.append(f'    <rect x="{sp_x + 12:.2f}" y="{out1_y:.2f}" width="{sc1_w:.2f}" height="{out1_h:.2f}" rx="6.00" fill="{COLOR_STEALTH_BG}" stroke="{COLOR_STEALTH}" stroke-width="1.20" />')
     lines.append(f'    <path d="M {sp_x + 32:.2f},{out1_y + 10:.2f} L {sp_x + 38:.2f},{out1_y + 8:.2f} L {sp_x + 44:.2f},{out1_y + 10:.2f} L {sp_x + 44:.2f},{out1_y + 16:.2f} C {sp_x + 44:.2f},{out1_y + 21:.2f} {sp_x + 38:.2f},{out1_y + 24:.2f} {sp_x + 38:.2f},{out1_y + 24:.2f} C {sp_x + 38:.2f},{out1_y + 24:.2f} {sp_x + 32:.2f},{out1_y + 21:.2f} {sp_x + 32:.2f},{out1_y + 16:.2f} Z" fill="{COLOR_STEALTH_LIGHT}" />')
     lines.append(f'    <text x="{sp_x + bottom_w / 2 + 10:.2f}" y="{out1_y + 20:.2f}" font-family="{FONT_MONO}" font-size="10" font-weight="700" fill="{COLOR_STEALTH_LIGHT}" text-anchor="middle">4-ENGINE DPI ORACLE • CI, stock rules, raw mode with obf_psk</text>')
