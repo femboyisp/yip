@@ -594,7 +594,7 @@ exclude_re = [
     #       matching `DataPlane::new`'s defaults.
     "bin/yipd/src/peer_manager/nat\\.rs:.*replace < with <= in PeerManager::nat_reopen",
     "bin/yipd/src/peer_manager/nat\\.rs:1009:.*in PeerManager::nat_evaluate",
-    "bin/yipd/src/peer_manager/nat\\.rs:852:.*in PeerManager::nat_retired_resends_due",
+    "bin/yipd/src/peer_manager/nat\\.rs:852:.*replace (< with <=|&& with \\|\\|) in PeerManager::nat_retired_resends_due",
     "bin/yipd/src/peer_manager/relay\\.rs:(902|905):.*replace > with >= in PeerManager::finish_relayed_initiator",
     # 73. Batch 3 mutants (7) timeouts & equivalent exclusions:
     #     - `RoamState::fresh_id` (`delete !`) and `challenge_id` (`-> 0|1`)

@@ -40,8 +40,9 @@ jobs:
       fail-fast: false
       matrix:
         # On a pull request the mutants are split round-robin over 16 jobs so
-        # slow crates (yipd) balance evenly across runners.
-        shard: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15]
+        # slow crates (yipd) balance evenly across runners. Nightly/dispatch
+        # runs only need shard 0.
+        shard: ${{ fromJSON(github.event_name == 'pull_request' && '[0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15]' || '[0]') }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -127,8 +128,28 @@ jobs:
       - name: Diff-scoped mutation test on PR
         if: github.event_name == 'pull_request'
         run: |
+          set -euo pipefail
           git fetch origin ${{ github.base_ref }}
           git diff origin/${{ github.base_ref }}...HEAD > pr.diff
+          # Only mutate packages whose source tree is touched by this PR, so
+          # small PRs skip baseline test runs on untouched crates.
+          changed_files="$(git diff --name-only origin/${{ github.base_ref }}...HEAD)"
+          pkg_dirs="$(cargo metadata --no-deps --format-version 1 | jq -r --arg root "$(pwd)/" '.packages[] | "\(.name)\t\(.manifest_path | ltrimstr($root) | sub("/Cargo\\.toml$"; ""))"')"
+          pkg_args=()
+          while IFS=$'\t' read -r pkg dir; do
+            [ -n "$pkg" ] || continue
+            case " $MUTATED_PACKAGES " in
+              *" $pkg "*)
+                if printf '%s\n' "$changed_files" | grep -q "^${dir}/"; then
+                  pkg_args+=(--package "$pkg")
+                fi
+                ;;
+            esac
+          done <<< "$pkg_dirs"
+          if [ "${#pkg_args[@]}" -eq 0 ]; then
+            echo "No mutated package source files changed in pr.diff; skipping."
+            exit 0
+          fi
           # Log disk, memory and the biggest processes, so a runner that dies
           # mid-shard shows what ran out.
           (while sleep 30; do
@@ -139,23 +160,6 @@ jobs:
           # A mutant that allocates without bound fails its test instead of
           # taking the runner down with it, faster than --timeout can.
           ulimit -v 8000000
-          # Only mutate packages whose source tree is touched by this PR, so
-          # small PRs skip baseline test runs on untouched crates.
-          changed_files="$(git diff --name-only origin/${{ github.base_ref }}...HEAD)"
-          pkg_args=()
-          while IFS=$'\t' read -r pkg dir; do
-            case " $MUTATED_PACKAGES " in
-              *" $pkg "*)
-                if printf '%s\n' "$changed_files" | grep -q "^${dir}/"; then
-                  pkg_args+=(--package "$pkg")
-                fi
-                ;;
-            esac
-          done < <(cargo metadata --no-deps --format-version 1 | jq -r --arg root "$(pwd)/" '.packages[] | "\(.name)\t\(.manifest_path | ltrimstr($root) | sub("/Cargo\\.toml$"; ""))"')
-          if [ "${#pkg_args[@]}" -eq 0 ]; then
-            echo "No mutated package source files changed in pr.diff; skipping."
-            exit 0
-          fi
           cargo mutants --caught --unviable \
             --test-tool=nextest \
             "${pkg_args[@]}" \
