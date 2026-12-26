@@ -486,7 +486,8 @@ yip-ca sign-cert \
   --ca-private $(grep '^ca_private=' ca.key | cut -d= -f2) > nodeA.cert
 
 # Assemble and sign the seed root set (listing Seed Node): pubkey, endpoint,
-# and the seed's ML-KEM key (the pq_public= line of its `yipd --genkey`)
+# and the seed's ML-KEM key (the pq_public= line of its `yipd --genkey`;
+# include the matching `local_pq_seed=` in the seed's `yipd.conf`)
 echo "bf923deeaddb66dde39e99987abdfd789c54eb882a570c340cd338071727ceeb 198.51.100.1:443 $SEED_PQ_PUBLIC" > roots.in
 yip-ca sign-roots \
   --roots roots.in \
@@ -499,6 +500,7 @@ yip-ca sign-roots \
 ```ini
 local_private=dd152fc311a115549005da852d101a7d3a14594c728f71ff87aa0872da6c0fa9
 local_public=bf923deeaddb66dde39e99987abdfd789c54eb882a570c340cd338071727ceeb
+local_pq_seed=<128-hex-char local_pq_seed= from Seed Node yipd --genkey>
 kem=mlkem768
 listen=0.0.0.0:443
 device=yip0
@@ -548,6 +550,7 @@ Parameters governing node identity, cryptographic keys, network listening, and a
 | :--- | :--- | :--- | :--- | :--- |
 | `local_private` | String (Hex) | *None* (Required) | 64 hex characters (32 bytes) | Defines this node's long-term X25519 private key. Kept strictly secret. Used to authenticate handshakes via Noise-IK. |
 | `local_public` | String (Hex) | *None* (Required) | 64 hex characters (32 bytes) | Public half of the node's X25519 keypair. Determines the node's self-certifying IPv6 address (`yipd --addr`). |
+| `local_pq_seed` | String (Hex) | *Legacy fallback from `local_private`* | 128 hex characters (64 bytes) | Independent ML-KEM static keypair seed (`local_pq_seed=` from `yipd --genkey`). Kept strictly secret. Required to match `pq_public=` printed by `yipd --genkey` so the node's static ML-KEM key is cryptographically independent of its X25519 key. |
 | `kem` | String | `mlkem768` | `mlkem768`, `mlkem1024`, `mlkem512` | Post-quantum KEM algorithm selection (NIST FIPS 203). Combined with X25519 and ChaCha20-Poly1305 in hybrid PQNoise-IKpsk2. |
 | `listen` | String | `0.0.0.0:443` | `IP:port` or `IP` | Local socket bind address. If port is omitted or absent, defaults to port 443 with fallback to 8443 if unprivileged. |
 | `control_socket` | String (Path) | *None*: no control socket | Absolute filesystem path | Path of the UNIX domain control socket for `yipctl` (status, telemetry, `yipctl reload`). yipd itself has no default: run by hand, it opens a control socket only when this key or `yipd <conf> --control <path>` is given. The packaged service files pass `--control-default /run/yipd/yip.sock`, so a packaged yipd has one unless this key names another: the systemd unit (deb, rpm, Arch, `install.sh`), the OpenRC script (apk; `YIPD_CONTROL=` in `/etc/conf.d/yipd` turns it off, and instance `yipd.NAME` defaults to `/run/yipd/yipd.NAME.sock`), runit (`YIPD_CONTROL=`), the NixOS module (`services.yip.controlSocket`, `null` for none), OpenWrt's procd script (`/var/run/yipd/yip.sock`, root only; `uci set yip.main.control_socket=none` for none) and the container images (root only inside the container). A `--control-default` socket that cannot be opened is logged and yipd runs without it; one named by this key or `--control` stops yipd if it cannot be opened. `--control` overrides this key, and yipd logs it when they differ. yipd does not take over a socket another process is serving. `yipctl` talks to `/run/yipd/yip.sock`, or the `-c <path>` it is given, and only when root, the calling user, or the user named with `yipctl --server-user <name|uid>` serves it (checked with `SO_PEERCRED`); give `--server-user` when yipd runs as its own user. `systemctl reload yipd` (SIGHUP) works without a control socket. The socket belongs to group `yip` (mode 0660): root and yipd's own user control yipd, `yip` members read its status, and a `yip-operators` member must also be in `yip` to connect. |
@@ -1016,7 +1019,7 @@ Parameters defined within repeatable `[peer]` blocks to establish connections to
 | `public_key` | String (Hex) | *None* (Required) | 64 hex characters (32 bytes) | Remote peer's public X25519 key. Authenticates the peer during Noise-IK key exchange. |
 | `endpoint` | String | *None* (Optional) | `IP:port` (IPv4 or `[IPv6]:port`) | Direct UDP endpoint. If omitted, the peer is reached via rendezvous-coordinated hole punching or blind relaying. |
 | `kem` | String | *Inherits node `kem`* | `mlkem768`, `mlkem1024`, `mlkem512` | Optional per-peer post-quantum KEM override. |
-| `pq_public_key` | String (Hex) | *Required for static peers* (optional with CA `cert`) | Hex string (1,184 B / 2,368 hex chars for `mlkem768`, 1,568 B for `1024`, 800 B for `512`) | Static post-quantum public encapsulation key for this peer (`pq_public=` from `yipd --genkey`). Required for static `[peer]` blocks when no CA membership `cert` distributes keys (GHSA-cw9q-4c58-hv9p). |
+| `pq_public_key` | String (Hex) | *Required for static peers* (optional with CA `cert`) | Hex string (1,184 B / 2,368 hex chars for `mlkem768`, 1,568 B for `1024`, 800 B for `512`) | Static post-quantum public encapsulation key for this peer (`pq_public=` from `yipd --genkey` — use `--kem <algo>` for non-default KEMs; the remote node must also set its matching `local_pq_seed=`). Required for static `[peer]` blocks when no CA membership `cert` distributes keys (GHSA-cw9q-4c58-hv9p). |
 | `allowed_ips` | String / List (CIDR) | *None* (Optional) | Comma-separated or TOML array of IPv4 and/or IPv6 CIDRs (`10.42.0.2/32`, `fdcd:edcb:d76f::/64`) | Static per-peer IPv4/IPv6 routes and ingress RPF allowlist (aliases: `allowed_ips_v4`, `allowed_ips_v6`). Takes precedence over cert-advertised routes and installs matching kernel routes on `device`. A route the host already has for the same prefix is left alone and shown by `yipctl status`; one that came from the host's network [usually does not keep yipd's out](#full-tunnels-are-not-supported-yet). Full tunnels are [not supported yet](#full-tunnels-are-not-supported-yet). |
 
 #### Node-Level IPv4 Mesh Directives (`[node]` / Top-Level)

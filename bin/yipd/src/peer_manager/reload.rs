@@ -92,6 +92,7 @@ pub(super) fn not_applied(running: &Config, new: &Config) -> Vec<&'static str> {
         // Refused by `reload_config` when changed.
         local_private: _,
         local_public: _,
+        local_pq_seed,
         device: _,
         control_roles: _,
         cert_path: _,
@@ -193,6 +194,7 @@ pub(super) fn not_applied(running: &Config, new: &Config) -> Vec<&'static str> {
     };
 
     // What the node accepts, and from whom.
+    flag(*local_pq_seed != r.local_pq_seed, "local_pq_seed");
     flag(
         *control_allow_exit != r.control_allow_exit,
         "control_allow_exit",

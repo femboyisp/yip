@@ -57,6 +57,7 @@ conf() { # self peer listen endpoint (unused: initiate= is refused) extra-line
     cat <<EOF
 local_private=$(g "$1" private)
 local_public=$(g "$1" public)
+local_pq_seed=$(g "$1" local_pq_seed)
 peer_public=$(g "$2" public)
 pq_public_key=$(g "$2" pq_public)
 listen=$3:443

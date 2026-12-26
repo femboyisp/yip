@@ -84,6 +84,7 @@ conf() { # own-keys peer-keys own-mesh-address peer-endpoint allowed_ips socket
     cat <<CFG
 local_private=$(g "$1" private)
 local_public=$(g "$1" public)
+local_pq_seed=$(g "$1" local_pq_seed)
 device=yip0
 listen=0.0.0.0:443
 ipv4=$3
@@ -249,8 +250,8 @@ if [ -n "$CTRL" ]; then
             "http://127.0.0.1:8080/v1/admin/meshes/$mesh/nodes$path"
     }
     managed() { # keys controller name
-        printf 'local_private=%s\nlocal_public=%s\ndevice=yip0\nlisten=0.0.0.0:443\n' \
-            "$(g "$1" private)" "$(g "$1" public)"
+        printf 'local_private=%s\nlocal_public=%s\nlocal_pq_seed=%s\ndevice=yip0\nlisten=0.0.0.0:443\n' \
+            "$(g "$1" private)" "$(g "$1" public)" "$(g "$1" local_pq_seed)"
         printf 'control_url=http://%s:8080\ncontrol_insecure=true\ncontrol_ticket=%s\n' "$2" "$ticket"
         printf 'control_state=%s\ncontrol_socket=%s\n' "$TMP/$3.state" "$TMP/$3.sock"
     }

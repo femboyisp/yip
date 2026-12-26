@@ -69,9 +69,9 @@ one_step() { # <io-label> <x> <extra config lines>
     local io="$1" n="$2" extra="$3" ka kb v
     ka="$(A "/usr/local/bin/yipd --genkey")"; kb="$(B "/usr/local/bin/yipd --genkey")"
     _yip_conf "$(_k private "$ka")" "$(_k public "$ka")" "$(_k public "$kb")" "$EP_B" "$(_k pq_public "$kb")" "${extra//__EG__/$EG_A}
-" | A "mkdir -p $ETC/yip && umask 077 && cat > $ETC/yip/yipd.conf"
+" "$(_k local_pq_seed "$ka")" | A "mkdir -p $ETC/yip && umask 077 && cat > $ETC/yip/yipd.conf"
     _yip_conf "$(_k private "$kb")" "$(_k public "$kb")" "$(_k public "$ka")" "$EP_A" "$(_k pq_public "$ka")" "${extra//__EG__/$EG_B}
-" | B "mkdir -p $ETC/yip && umask 077 && cat > $ETC/yip/yipd.conf"
+" "$(_k local_pq_seed "$kb")" | B "mkdir -p $ETC/yip && umask 077 && cat > $ETC/yip/yipd.conf"
     run_unit A yb-yip-a /usr/local/bin/yipd "$ETC/yip/yipd.conf"
     run_unit B yb-yip-b /usr/local/bin/yipd "$ETC/yip/yipd.conf"
     A "for i in \$(seq 1 50); do ip link show yb-yip >/dev/null 2>&1 && break; sleep 0.2; done; ip addr add $YIP_A/24 dev yb-yip; ip link set yb-yip up" || true

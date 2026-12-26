@@ -74,9 +74,11 @@ GENKEY_B="$("$YIPD" --genkey)"
 
 PRIV_A="$(echo "$GENKEY_A" | grep '^private=' | cut -d= -f2)"
 PUB_A="$(echo "$GENKEY_A" | grep '^public=' | cut -d= -f2)"
+PQ_SEED_A="$(echo "$GENKEY_A" | grep '^local_pq_seed=' | cut -d= -f2)"
 PQ_PUB_A="$(echo "$GENKEY_A" | grep '^pq_public=' | cut -d= -f2)"
 PRIV_B="$(echo "$GENKEY_B" | grep '^private=' | cut -d= -f2)"
 PUB_B="$(echo "$GENKEY_B" | grep '^public=' | cut -d= -f2)"
+PQ_SEED_B="$(echo "$GENKEY_B" | grep '^local_pq_seed=' | cut -d= -f2)"
 PQ_PUB_B="$(echo "$GENKEY_B" | grep '^pq_public=' | cut -d= -f2)"
 
 # ── 2. write config files ─────────────────────────────────────────────────────
@@ -87,6 +89,7 @@ cat > "$CFG_A" <<EOF
 # yipA — responder
 local_private=${PRIV_A}
 local_public=${PUB_A}
+local_pq_seed=${PQ_SEED_A}
 peer_public=${PUB_B}
 pq_public_key=${PQ_PUB_B}
 listen=${VETH_A_IP}:${PORT_A}
@@ -99,6 +102,7 @@ cat > "$CFG_B" <<EOF
 # yipB — initiator
 local_private=${PRIV_B}
 local_public=${PUB_B}
+local_pq_seed=${PQ_SEED_B}
 peer_public=${PUB_A}
 pq_public_key=${PQ_PUB_A}
 listen=${VETH_B_IP}:${PORT_B}

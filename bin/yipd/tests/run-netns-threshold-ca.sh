@@ -143,6 +143,7 @@ echo "[4/6] Enrolling node certificate via threshold CA..."
 NODE_GENKEY="$("$YIPD" --genkey)"
 NODE_PRIV="$(echo "$NODE_GENKEY" | grep "^private=" | cut -d= -f2)"
 NODE_PUB="$(echo "$NODE_GENKEY" | grep "^public=" | cut -d= -f2)"
+NODE_PQ_SEED="$(echo "$NODE_GENKEY" | grep "^local_pq_seed=" | cut -d= -f2)"
 
 NODE_SIGN_GENKEY="$("$YIPCA" genkey)"
 NODE_SIGN_PRIV="$(echo "$NODE_SIGN_GENKEY" | grep "^ca_private=" | cut -d= -f2)"
@@ -186,6 +187,7 @@ xxd -p -c 10000 "$TMPDIR/node.cert" > "$TMPDIR/node.cert.hex"
 cat <<EOF > "$TMPDIR/node.conf"
 local_private=$NODE_PRIV
 local_public=$NODE_PUB
+local_pq_seed=$NODE_PQ_SEED
 listen=$IP_NODE:443
 device=yip0
 ca_public=$ROOT_PUB

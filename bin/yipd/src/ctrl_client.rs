@@ -2755,6 +2755,7 @@ mod tests {
             node_id: "n".into(),
             local_public: String::new(),
             local_private: None,
+            local_pq_seed: None,
             sign_private: crate::config::hex_encode(&[3; 32]).into(),
             ipv4: None,
             ca_addr: None,

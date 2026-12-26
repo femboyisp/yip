@@ -834,6 +834,10 @@ impl PeerManager {
         let Some(src4) = ipv4_src(inner) else {
             return true;
         };
+        if src4.is_link_local() || src4.is_multicast() || src4.is_loopback() || src4.is_broadcast()
+        {
+            return false;
+        }
         if self.peers.len() == 1 && !self.route_table_v4.ipv4_in_use() {
             return true;
         }
@@ -852,6 +856,13 @@ impl PeerManager {
         let Some(src6) = ipv6_src(inner) else {
             return true;
         };
+        if src6.is_unicast_link_local()
+            || src6.is_multicast()
+            || src6.is_loopback()
+            || src6.to_ipv4_mapped().is_some()
+        {
+            return false;
+        }
         if src6 == self.peers[idx].addr {
             return true;
         }
@@ -1964,5 +1975,84 @@ mod tests {
             false,
         );
         assert!(tap_pm.verify_ingress_ipv6(0, &from_local));
+    }
+
+    #[test]
+    fn verify_ingress_ipv6_rejects_link_local_source() {
+        let peer_a = PeerConfig {
+            public_key: [1u8; 32],
+            endpoint: None,
+            alias: None,
+            kem: Default::default(),
+            pq_public_key: None,
+        };
+        let mut pm = PeerManager::new(
+            [9u8; 32],
+            [8u8; 32],
+            std::slice::from_ref(&peer_a),
+            TunnelMode::L3Tun,
+            None,
+            None,
+            false,
+        );
+        let fe80_pkt = make_ipv6_packet("fe80::1".parse().unwrap(), "ff02::fb".parse().unwrap());
+        assert!(
+            !pm.verify_ingress_ipv6(0, &fe80_pkt),
+            "L3Tun verify_ingress_ipv6 must reject fe80::/10 link-local sources even without v6 routes"
+        );
+
+        let mut default_v6 = HashMap::new();
+        default_v6.insert(peer_a.public_key, vec![(Ipv6Addr::UNSPECIFIED, 0)]);
+        pm.set_peer_allowed_ips_v6(default_v6);
+        assert!(
+            !pm.verify_ingress_ipv6(0, &fe80_pkt),
+            "L3Tun verify_ingress_ipv6 must reject fe80::/10 link-local sources even with ::/0"
+        );
+
+        for special_v6 in [
+            Ipv6Addr::LOCALHOST,
+            "ff02::1".parse::<Ipv6Addr>().unwrap(),
+            "::ffff:169.254.169.254".parse::<Ipv6Addr>().unwrap(),
+        ] {
+            let pkt = make_ipv6_packet(special_v6, "fd00::1".parse().unwrap());
+            assert!(
+                !pm.verify_ingress_ipv6(0, &pkt),
+                "L3Tun verify_ingress_ipv6 must reject special-use source {special_v6}"
+            );
+        }
+
+        let mut single_pm = PeerManager::new(
+            [9u8; 32],
+            [8u8; 32],
+            std::slice::from_ref(&peer_a),
+            TunnelMode::L3Tun,
+            None,
+            None,
+            false,
+        );
+        for special_v4 in [
+            Ipv4Addr::new(169, 254, 169, 254),
+            Ipv4Addr::new(169, 254, 1, 2),
+            Ipv4Addr::LOCALHOST,
+            Ipv4Addr::BROADCAST,
+            Ipv4Addr::new(224, 0, 0, 251),
+        ] {
+            let pkt = make_ipv4_packet(special_v4, Ipv4Addr::new(10, 0, 0, 1));
+            assert!(
+                !single_pm.verify_ingress_ipv4(0, &pkt),
+                "L3Tun verify_ingress_ipv4 must reject special-use source {special_v4}"
+            );
+        }
+        let mut default_v4 = HashMap::new();
+        default_v4.insert(peer_a.public_key, vec![(Ipv4Addr::UNSPECIFIED, 0)]);
+        single_pm.route_table_v4.set_static_routes(default_v4);
+        let ll_v4 = make_ipv4_packet(
+            Ipv4Addr::new(169, 254, 169, 254),
+            Ipv4Addr::new(10, 0, 0, 1),
+        );
+        assert!(
+            !single_pm.verify_ingress_ipv4(0, &ll_v4),
+            "L3Tun verify_ingress_ipv4 must reject 169.254.0.0/16 even with 0.0.0.0/0"
+        );
     }
 }

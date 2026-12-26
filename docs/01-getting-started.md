@@ -594,10 +594,11 @@ This walkthrough sets up a direct, point-to-point encrypted tunnel between two d
 ```sh
 yipd --genkey
 ```
-*Example Output (with `pq_public` truncated for readability):*
+*Example Output (with `local_pq_seed` and `pq_public` truncated for readability):*
 ```text
 private=e81d76326087b220d3f237ef39aa4d91361ff55b7661005a7657d23d8c117d4a
 public=7df4d68205f03a2cae7e1713444fcda80ff43a29de7e9b0b4b2c159286d9a11a
+local_pq_seed=<128-hex-char-independent-mlkem-seed>
 pq_public=<2368-hex-char-mlkem768-encapsulation-key>
 ```
 
@@ -605,15 +606,16 @@ pq_public=<2368-hex-char-mlkem768-encapsulation-key>
 ```sh
 yipd --genkey
 ```
-*Example Output (with `pq_public` truncated for readability):*
+*Example Output (with `local_pq_seed` and `pq_public` truncated for readability):*
 ```text
 private=50b522bb0b57e7eb133e9b11b5275ea011cf8c3f4e24eb37452d192131b0e01c
 public=9b49ffeb4566b53a0f78cae08920bc9e30a6e0c60f252cfdf4740e74f8c92b21
+local_pq_seed=<128-hex-char-independent-mlkem-seed>
 pq_public=<2368-hex-char-mlkem768-encapsulation-key>
 ```
 
 > [!CAUTION]
-> Never share or commit `private` keys. Store them in files readable only by `root` (mode `0600`).
+> Never share or commit `private` or `local_pq_seed` values. Store them in files readable only by `root` (mode `0600`).
 
 ---
 
@@ -651,6 +653,7 @@ Create the configuration file at `/etc/yip/yipd.conf` on **Host A**:
 # Local identity
 local_private=e81d76326087b220d3f237ef39aa4d91361ff55b7661005a7657d23d8c117d4a
 local_public=7df4d68205f03a2cae7e1713444fcda80ff43a29de7e9b0b4b2c159286d9a11a
+local_pq_seed=<128-hex-char-local_pq_seed-from-Host-A-yipd-genkey>
 
 # Post-quantum KEM parameter set: "mlkem768" (default), "mlkem1024", or "mlkem512"
 kem=mlkem768
@@ -687,6 +690,7 @@ Create the matching configuration file at `/etc/yip/yipd.conf` on **Host B**:
 # Local identity
 local_private=50b522bb0b57e7eb133e9b11b5275ea011cf8c3f4e24eb37452d192131b0e01c
 local_public=9b49ffeb4566b53a0f78cae08920bc9e30a6e0c60f252cfdf4740e74f8c92b21
+local_pq_seed=<128-hex-char-local_pq_seed-from-Host-B-yipd-genkey>
 
 # Post-quantum KEM parameter set: "mlkem768" (default), "mlkem1024", or "mlkem512"
 kem=mlkem768
@@ -883,7 +887,7 @@ Place the generated `/etc/yip/node.cert` on the member node with permissions `06
 
 ### Step 4: Create and Sign the Bootstrap Root Set
 
-Mesh nodes need at least one stable bootstrap peer to join the gossip network. Create a seed file (e.g. `roots.in`) listing, for each seed node, its public key, reachable endpoint, and ML-KEM public key (the `public=` and `pq_public=` lines `yipd --genkey` printed for it):
+Mesh nodes need at least one stable bootstrap peer to join the gossip network. Create a seed file (e.g. `roots.in`) listing, for each seed node, its public key, reachable endpoint, and ML-KEM public key (the `public=` and `pq_public=` lines `yipd --genkey` printed for it; keep the seed's matching `local_pq_seed=` in the seed's `yipd.conf`):
 
 ```text
 # Format: <node_public_key_hex> <ip:port> [<pq_public_hex>]
@@ -1009,6 +1013,7 @@ Create `/etc/yip/yipd.conf` on the member node. Note the complete absence of any
 # /etc/yip/yipd.conf (Mesh Member Node)
 local_private=50b522bb0b57e7eb133e9b11b5275ea011cf8c3f4e24eb37452d192131b0e01c
 local_public=9b49ffeb4566b53a0f78cae08920bc9e30a6e0c60f252cfdf4740e74f8c92b21
+local_pq_seed=<128-hex-char-local_pq_seed-from-node-yipd-genkey>
 listen=0.0.0.0:443
 device=yip0
 device_kind=tun

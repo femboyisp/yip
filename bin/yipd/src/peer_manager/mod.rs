@@ -555,6 +555,9 @@ fn label_of(name: &str) -> Option<String> {
 pub struct PeerManager {
     local_priv: [u8; 32],
     local_pub: [u8; 32],
+    /// Optional independent 64-byte ML-KEM static seed (`local_pq_seed=`).
+    /// When `None`, falls back to legacy `derive_pq_keypair(&local_priv, kem)`.
+    local_pq_seed: Option<zeroize::Zeroizing<[u8; 64]>>,
     mode: TunnelMode,
     /// Small N (2a scope): linear scan for state transitions is fine.
     peers: Vec<Peer>,
@@ -1413,6 +1416,7 @@ impl PeerManager {
         let mut mgr = Self {
             local_priv,
             local_pub,
+            local_pq_seed: None,
             mode,
             peers,
             by_tag: yip_transport::counter_map::CounterMap::default(),
@@ -2084,6 +2088,16 @@ impl PeerManager {
                 eprintln!("yipd: learn_address=false: unpublished the learned public address");
             }
         }
+    }
+
+    /// Set the independent 64-byte ML-KEM static seed (`local_pq_seed=`).
+    pub fn set_local_pq_seed(&mut self, seed: Option<[u8; 64]>) {
+        self.local_pq_seed = seed.map(zeroize::Zeroizing::new);
+    }
+
+    /// Return the configured independent 64-byte ML-KEM static seed, if any.
+    pub fn local_pq_seed(&self) -> Option<&[u8; 64]> {
+        self.local_pq_seed.as_deref()
     }
 
     /// The post-quantum KEM used for peers without their own `kem`.
@@ -5805,6 +5819,9 @@ impl PeerManager {
             return Err(
                 "cannot change local_private key via dynamic reload (restart required)".into(),
             );
+        }
+        if new_config.local_pq_seed.as_ref() != self.local_pq_seed.as_deref() {
+            return Err("cannot change local_pq_seed via dynamic reload (restart required)".into());
         }
         if !self.device_name.is_empty() && new_config.device != self.device_name {
             return Err(

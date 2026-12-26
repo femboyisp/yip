@@ -2,7 +2,8 @@
 //! enrolment files' reads and writes, nor by `cli_config` (#478, #484).
 //!
 //! The allocator scans every freed block for whole 64-character hex private
-//! keys only (not split fragments or raw 32-byte key arrays). Blocks are
+//! keys and the 128-character hex `local_pq_seed` only (not split fragments or
+//! raw key arrays). Blocks are
 //! allocated zeroed so unused bytes start initialized, though writing a padded
 //! Rust type can still leave struct-padding bytes uninitialized — this test is
 //! a pragmatic regression harness, not a formal soundness proof. One test only:
@@ -17,7 +18,9 @@ use yipd::ctrl_state::{
 };
 
 const KEY: usize = 64;
+const PQ_SEED: usize = 128;
 static KEYS: [[AtomicU8; KEY]; 2] = [const { [const { AtomicU8::new(0) }; KEY] }; 2];
+static PQ_KEY: [AtomicU8; PQ_SEED] = [const { AtomicU8::new(0) }; PQ_SEED];
 static ARMED: AtomicUsize = AtomicUsize::new(0);
 static FOUND: AtomicUsize = AtomicUsize::new(0);
 
@@ -42,12 +45,14 @@ unsafe impl GlobalAlloc for Scanning {
             // SAFETY: the block is still allocated, `layout.size()` bytes
             // long, was zeroed when allocated, and is the caller's alone.
             let block = unsafe { std::slice::from_raw_parts(ptr, layout.size()) };
-            let holds = |key: &[AtomicU8; KEY]| {
+            let holds = |key: &[AtomicU8]| {
                 block
-                    .windows(KEY)
+                    .windows(key.len())
                     .any(|w| w.iter().zip(key).all(|(b, k)| *b == k.load(SeqCst)))
             };
-            if KEYS.iter().any(holds) {
+            let found_key = KEYS.iter().any(|key| holds(key));
+            let found_pq = layout.size() >= PQ_SEED && holds(&PQ_KEY);
+            if found_key || found_pq {
                 FOUND.fetch_add(1, SeqCst);
             }
         }
@@ -88,16 +93,23 @@ fn no_freed_memory_holds_a_private_key() {
     cli_config(&cli, &fail).unwrap_err();
     let pend = load_pending(&state).unwrap().unwrap();
     let private = pend.local_private.as_ref().unwrap();
+    let pq_seed = pend.local_pq_seed.as_ref().unwrap();
     for (slot, key) in KEYS.iter().zip([private, &pend.sign_private]) {
         assert_eq!(key.len(), KEY);
         for (s, b) in slot.iter().zip(key.bytes()) {
             s.store(b, SeqCst);
         }
     }
+    assert_eq!(pq_seed.len(), PQ_SEED);
+    for (s, b) in PQ_KEY.iter().zip(pq_seed.bytes()) {
+        s.store(b, SeqCst);
+    }
 
-    // The scan sees a plain copy, so finding none means something.
+    // The scan sees plain copies, so finding none means something.
     let plain = private.to_string();
     assert_eq!(freed_with_a_key(|| drop(plain)), 1);
+    let plain_pq = pq_seed.to_string();
+    assert_eq!(freed_with_a_key(|| drop(plain_pq)), 1);
 
     let n = freed_with_a_key(|| drop(load_pending(&state).unwrap().unwrap()));
     assert_eq!(n, 0, "load_pending");
@@ -111,6 +123,7 @@ fn no_freed_memory_holds_a_private_key() {
         node_id: "n".into(),
         local_public: pend.local_public.clone(),
         local_private: pend.local_private.clone(),
+        local_pq_seed: pend.local_pq_seed.clone(),
         sign_private: pend.sign_private.clone(),
         ipv4: None,
         ca_addr: None,

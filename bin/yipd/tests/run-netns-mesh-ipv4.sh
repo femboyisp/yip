@@ -64,6 +64,7 @@ GENKEY_B="$("$YIPD" --genkey)"
 GENKEY_C="$("$YIPD" --genkey)"
 
 PRIV_A="$(echo "$GENKEY_A" | grep '^private=' | cut -d= -f2)"
+PQ_SEED_A="$(echo "$GENKEY_A" | grep '^local_pq_seed=' | cut -d= -f2)"
 PUB_A="$(echo "$GENKEY_A" | grep '^public=' | cut -d= -f2)"
 SIGNKEY_A="$("$YIP_CA" genkey)"
 SIGN_PUB_A="$(echo "$SIGNKEY_A" | grep '^ca_public=' | cut -d= -f2)"
@@ -71,6 +72,7 @@ SIGN_PRIV_A="$(echo "$SIGNKEY_A" | grep '^ca_private=' | cut -d= -f2)"
 PQ_PUB_A="$(echo "$GENKEY_A" | grep '^pq_public=' | cut -d= -f2)"
 
 PRIV_B="$(echo "$GENKEY_B" | grep '^private=' | cut -d= -f2)"
+PQ_SEED_B="$(echo "$GENKEY_B" | grep '^local_pq_seed=' | cut -d= -f2)"
 PUB_B="$(echo "$GENKEY_B" | grep '^public=' | cut -d= -f2)"
 SIGNKEY_B="$("$YIP_CA" genkey)"
 SIGN_PUB_B="$(echo "$SIGNKEY_B" | grep '^ca_public=' | cut -d= -f2)"
@@ -78,6 +80,7 @@ SIGN_PRIV_B="$(echo "$SIGNKEY_B" | grep '^ca_private=' | cut -d= -f2)"
 PQ_PUB_B="$(echo "$GENKEY_B" | grep '^pq_public=' | cut -d= -f2)"
 
 PRIV_C="$(echo "$GENKEY_C" | grep '^private=' | cut -d= -f2)"
+PQ_SEED_C="$(echo "$GENKEY_C" | grep '^local_pq_seed=' | cut -d= -f2)"
 PUB_C="$(echo "$GENKEY_C" | grep '^public=' | cut -d= -f2)"
 SIGNKEY_C="$("$YIP_CA" genkey)"
 SIGN_PUB_C="$(echo "$SIGNKEY_C" | grep '^ca_public=' | cut -d= -f2)"
@@ -106,6 +109,7 @@ CFG_C="$TMPDIR_TEST/yipC.conf"
 
 cat > "$CFG_A" <<EOF
 local_private=${PRIV_A}
+local_pq_seed=${PQ_SEED_A}
 local_public=${PUB_A}
 listen=${IP_A}:${PORT}
 device=${TUN_DEV}
@@ -127,6 +131,7 @@ EOF
 
 cat > "$CFG_B" <<EOF
 local_private=${PRIV_B}
+local_pq_seed=${PQ_SEED_B}
 local_public=${PUB_B}
 listen=${IP_B}:${PORT}
 device=${TUN_DEV}
@@ -148,6 +153,7 @@ EOF
 
 cat > "$CFG_C" <<EOF
 local_private=${PRIV_C}
+local_pq_seed=${PQ_SEED_C}
 local_public=${PUB_C}
 listen=${IP_C}:${PORT}
 device=${TUN_DEV}

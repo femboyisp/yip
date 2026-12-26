@@ -741,6 +741,42 @@ pub(crate) fn encode_domain_name(name: &str, out: &mut Vec<u8>) {
     out.push(0);
 }
 
+/// Strictly encode a dotted domain name into uncompressed DNS wire labels
+/// terminated by `0x00`.
+///
+/// Rejects empty leading/interior/duplicate-trailing labels (e.g. `.desktop.local`,
+/// `a..local`), labels exceeding `MAX_LABEL_LEN` (63 B), or names exceeding 255 B
+/// on the wire. On failure, `out` is restored to its original length and `false`
+/// is returned.
+pub(crate) fn try_encode_domain_name(name: &str, out: &mut Vec<u8>) -> bool {
+    if name.is_empty() || name == "." {
+        out.push(0);
+        return true;
+    }
+    let trimmed = name.strip_suffix('.').unwrap_or(name);
+    if trimmed.is_empty() {
+        return false;
+    }
+    let start = out.len();
+    let mut wire_len = 0usize;
+    for label in trimmed.split('.') {
+        let bytes = label.as_bytes();
+        if bytes.is_empty() || bytes.len() > MAX_LABEL_LEN || bytes.contains(&0) {
+            out.truncate(start);
+            return false;
+        }
+        wire_len += 1 + bytes.len();
+        if wire_len + 1 > 255 {
+            out.truncate(start);
+            return false;
+        }
+        out.push(bytes.len() as u8);
+        out.extend_from_slice(bytes);
+    }
+    out.push(0);
+    true
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

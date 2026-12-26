@@ -188,7 +188,7 @@ k() { sed -n "s/^$1=//p" <<<"$2"; }
 # conf <private> <public> <ifname> <shards> <peer public> <peer endpoint> <peer pq> <driver> <sock>
 conf() {
     printf '%s\n' \
-        "local_private=$1" "local_public=$2" "listen=0.0.0.0:$PORT" \
+        "local_private=$1" "local_public=$2" "local_pq_seed=${10}" "listen=0.0.0.0:$PORT" \
         "device=$TUN" "device_kind=tun" "mtu=1380" \
         "driver=${8%-kernel}" "xdp_ifname=$3" "xdp_mode=$XDP_MODE" "shards=$4" \
         "control_socket=$9" \
@@ -243,9 +243,9 @@ run_case() {
     ka="$("$YIPD" --genkey)"
     kb="$("$YIPD" --genkey)"
     conf "$(k private "$ka")" "$(k public "$ka")" a0 "$shards" \
-        "$(k public "$kb")" "$EP_B" "$(k pq_public "$kb")" "$driver" "$TMP/a.sock" >"$TMP/a.conf"
+        "$(k public "$kb")" "$EP_B" "$(k pq_public "$kb")" "$driver" "$TMP/a.sock" "$(k local_pq_seed "$ka")" >"$TMP/a.conf"
     conf "$(k private "$kb")" "$(k public "$kb")" b0 "$shards" \
-        "$(k public "$ka")" "$EP_A" "$(k pq_public "$ka")" "$driver" "$TMP/b.sock" >"$TMP/b.conf"
+        "$(k public "$ka")" "$EP_A" "$(k pq_public "$ka")" "$driver" "$TMP/b.sock" "$(k local_pq_seed "$kb")" >"$TMP/b.conf"
     if [ "$driver" = xdp-kernel ]; then
         sed -i 's/^xdp_ifname=.*/xdp_ifname=yipnone0/' "$TMP/a.conf" "$TMP/b.conf"
     fi
@@ -386,7 +386,7 @@ start_r() {
     kr="$("$YIPD" --genkey)"
     kp="$("$YIPD" --genkey)"
     conf "$(k private "$kr")" "$(k public "$kr")" ra 1 \
-        "$(k public "$kp")" 192.0.2.1 "$(k pq_public "$kp")" xdp "$TMP/r.sock" >"$TMP/r.conf"
+        "$(k public "$kp")" 192.0.2.1 "$(k pq_public "$kp")" xdp "$TMP/r.sock" "$(k local_pq_seed "$kr")" >"$TMP/r.conf"
     sed -i "s/^listen=.*/listen=$1:$PORT/" "$TMP/r.conf"
     rm -f "$TMP/r.sock"
     YIP_XDP_DEBUG=1 ip netns exec $NS_R "$YIPD" "$TMP/r.conf" >"$TMP/r.log" 2>&1 &
@@ -451,9 +451,9 @@ run_pmtu_case() {
     ka="$("$YIPD" --genkey)"
     kb="$("$YIPD" --genkey)"
     conf "$(k private "$ka")" "$(k public "$ka")" a0 1 \
-        "$(k public "$kb")" "$EP_B" "$(k pq_public "$kb")" xdp "$TMP/a.sock" >"$TMP/a.conf"
+        "$(k public "$kb")" "$EP_B" "$(k pq_public "$kb")" xdp "$TMP/a.sock" "$(k local_pq_seed "$ka")" >"$TMP/a.conf"
     conf "$(k private "$kb")" "$(k public "$kb")" b0 1 \
-        "$(k public "$ka")" "$EP_A" "$(k pq_public "$ka")" xdp "$TMP/b.sock" >"$TMP/b.conf"
+        "$(k public "$ka")" "$EP_A" "$(k pq_public "$ka")" xdp "$TMP/b.sock" "$(k local_pq_seed "$kb")" >"$TMP/b.conf"
     rm -f "$TMP/a.sock" "$TMP/b.sock"
     YIP_XDP_DEBUG=1 ip netns exec $NS_A "$YIPD" "$TMP/a.conf" >"$TMP/a.log" 2>&1 &
     PID_A=$!
@@ -743,9 +743,9 @@ run_ifname_shards() {
     ka="$("$YIPD" --genkey)"
     kb="$("$YIPD" --genkey)"
     conf "$(k private "$ka")" "$(k public "$ka")" a0 "$sh" \
-        "$(k public "$kb")" "$EP_B" "$(k pq_public "$kb")" epoll "$TMP/a.sock" >"$TMP/a.conf"
+        "$(k public "$kb")" "$EP_B" "$(k pq_public "$kb")" epoll "$TMP/a.sock" "$(k local_pq_seed "$ka")" >"$TMP/a.conf"
     conf "$(k private "$kb")" "$(k public "$kb")" b0 "$sh" \
-        "$(k public "$ka")" "$EP_A" "$(k pq_public "$ka")" epoll "$TMP/b.sock" >"$TMP/b.conf"
+        "$(k public "$ka")" "$EP_A" "$(k pq_public "$ka")" epoll "$TMP/b.sock" "$(k local_pq_seed "$kb")" >"$TMP/b.conf"
     rm -f "$TMP/a.sock" "$TMP/b.sock"
     ip netns exec $NS_A "$YIPD" "$TMP/a.conf" >"$TMP/a.log" 2>&1 &
     PID_A=$!

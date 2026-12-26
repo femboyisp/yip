@@ -84,20 +84,21 @@ CA_PRIV="$(echo "$CA_OUT" | grep '^ca_private=' | cut -d= -f2)"
 CA_PUB="$(echo "$CA_OUT" | grep '^ca_public=' | cut -d= -f2)"
 
 gen_node() {
-    local gk sk priv pub signpriv signpub pq_pub
+    local gk sk priv pub signpriv signpub pq_pub pq_seed
     gk="$("$YIPD" --genkey)"
     sk="$("$YIPCA" genkey)"
     priv="$(echo "$gk" | grep '^private=' | cut -d= -f2)"
     pub="$(echo "$gk" | grep '^public=' | cut -d= -f2)"
     pq_pub="$(echo "$gk" | grep '^pq_public=' | cut -d= -f2)"
+    pq_seed="$(echo "$gk" | grep '^local_pq_seed=' | cut -d= -f2)"
     signpriv="$(echo "$sk" | grep '^ca_private=' | cut -d= -f2)"
     signpub="$(echo "$sk" | grep '^ca_public=' | cut -d= -f2)"
-    echo "$priv $pub $signpriv $signpub $pq_pub"
+    echo "$priv $pub $signpriv $signpub $pq_pub $pq_seed"
 }
 
 echo "[setup] generating per-node keypairs"
-read -r PRIV_A PUB_A SIGNPRIV_A SIGNPUB_A PQ_PUB_A <<<"$(gen_node)"
-read -r PRIV_B PUB_B SIGNPRIV_B SIGNPUB_B PQ_PUB_B <<<"$(gen_node)"
+read -r PRIV_A PUB_A SIGNPRIV_A SIGNPUB_A PQ_PUB_A PQ_SEED_A <<<"$(gen_node)"
+read -r PRIV_B PUB_B SIGNPRIV_B SIGNPUB_B PQ_PUB_B PQ_SEED_B <<<"$(gen_node)"
 
 ADDR_A="$("$YIPD" --addr "$PUB_A")"
 ADDR_B="$("$YIPD" --addr "$PUB_B")"
@@ -131,6 +132,7 @@ SOCK_B="$TMPDIR_TEST/yipB.sock"
 cat > "$CFG_A" <<EOF
 local_private=${PRIV_A}
 local_public=${PUB_A}
+local_pq_seed=${PQ_SEED_A}
 listen=${IP_A}:${PORT}
 device=${TUN_DEV}
 device_kind=tun
@@ -151,6 +153,7 @@ EOF
 cat > "$CFG_B" <<EOF
 local_private=${PRIV_B}
 local_public=${PUB_B}
+local_pq_seed=${PQ_SEED_B}
 listen=${IP_B}:${PORT}
 device=${TUN_DEV}
 device_kind=tun

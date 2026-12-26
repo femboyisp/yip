@@ -742,8 +742,9 @@ impl PeerManager {
                 resp_payload = bare;
             }
         }
-        let started = HandshakeState::start_responder_with_kem(
+        let started = HandshakeState::start_responder_with_kem_and_seed(
             &self.local_priv,
+            self.local_pq_seed.as_deref(),
             dg,
             &resp_payload,
             self.default_kem,
@@ -2688,5 +2689,70 @@ mod tests {
             Some(t2),
             "second retarget with newer timestamp must succeed"
         );
+    }
+
+    #[test]
+    fn peer_manager_with_local_pq_seed_uses_seed_and_rejects_legacy_ek() {
+        let kp_a = yip_crypto::generate_keypair();
+        let kp_b = yip_crypto::generate_keypair();
+        let seed_b = yip_crypto::generate_pq_seed();
+        let kem = yip_crypto::PqKemAlgorithm::MlKem768;
+        let (ek_b_seed, _) = yip_crypto::generate_pq_keypair_from_seed_for_algo(kem, &seed_b);
+        let (ek_b_legacy, _) = yip_crypto::derive_pq_keypair(&kp_b.private, kem);
+        assert_ne!(ek_b_seed.as_bytes(), ek_b_legacy.as_bytes());
+
+        let ep_a: SocketAddr = "198.51.100.10:443".parse().unwrap();
+
+        let peer_a_for_b = PeerConfig::new(kp_a.public, Some(ep_a));
+        let mut pm_b = PeerManager::new(
+            kp_b.private,
+            kp_b.public,
+            &[peer_a_for_b],
+            TunnelMode::L3Tun,
+            None,
+            None,
+            false,
+        );
+        pm_b.set_local_pq_seed(Some(*seed_b));
+
+        // 1. Initiator using legacy X25519-derived ek_b must be rejected by pm_b.
+        let payload = crate::handshake::frame_init_payload(&[]);
+        let (_hs_bad, init_bad) = HandshakeState::start_initiator_with_kem_and_pq_ek(
+            &kp_a.private,
+            &kp_b.public,
+            &payload,
+            kem,
+            Some(ek_b_legacy.as_bytes()),
+        )
+        .unwrap();
+        let out_bad = pm_b.handle_handshake_init(ep_a, &init_bad, 1_000);
+        assert!(
+            matches!(out_bad, DispatchOut::None),
+            "seeded responder must reject legacy X25519-derived ML-KEM init"
+        );
+        assert!(matches!(pm_b.peers[0].state, PeerSessionState::Idle));
+
+        // 2. Initiator using seed-derived ek_b must succeed and establish session.
+        let (hs_ok, init_ok) = HandshakeState::start_initiator_with_kem_and_pq_ek(
+            &kp_a.private,
+            &kp_b.public,
+            &payload,
+            kem,
+            Some(ek_b_seed.as_bytes()),
+        )
+        .unwrap();
+        let resp_bytes = match pm_b.handle_handshake_init(ep_a, &init_ok, 2_000) {
+            DispatchOut::Udp(dgs) => {
+                assert_eq!(dgs.len(), 1);
+                assert_eq!(dgs[0].dst, ep_a);
+                dgs[0].bytes.clone()
+            }
+            _ => panic!("seeded responder must accept seed-derived ML-KEM init"),
+        };
+        assert!(matches!(
+            pm_b.peers[0].state,
+            PeerSessionState::Established(_)
+        ));
+        let (_est_a, _resp_payload) = hs_ok.read_response(&resp_bytes).unwrap();
     }
 }

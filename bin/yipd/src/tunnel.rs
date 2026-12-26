@@ -230,6 +230,14 @@ pub(crate) fn secondary_relay(
 /// returns and what this process changed on the host is undone; with
 /// `driver=xdp` that includes detaching the XDP program.
 pub fn run(mut config: Config) -> io::Result<()> {
+    if config.local_pq_seed.is_none() {
+        eprintln!(
+            "yipd: warning: local_pq_seed is not set; deriving ML-KEM static key from \
+             local_private, as 0.2.x did. Generate an independent seed with \
+             `yipd --genkey`, set local_pq_seed=<128 hex chars> in your config, and \
+             re-enroll or update peer pq_public_key= entries."
+        );
+    }
     // Regime B single-peer multi-core throughput scaling & AF_XDP kernel bypass:
     // When shards > 1 or AF_XDP kernel bypass is enabled on raw UDP (without TLS/REALITY relay-dial),
     // delegate to the sharded event loop which provides symmetric flow pinning (guaranteeing zero TCP
@@ -842,6 +850,7 @@ pub(crate) fn configure_manager(
     manager.set_bert_policy(config.bert);
     manager.set_bert_bind(config.listen);
     manager.set_kem(config.kem);
+    manager.set_local_pq_seed(config.local_pq_seed);
     manager.set_learn_address(config.learn_address);
     manager.set_nat_port_prediction(config.nat_port_prediction);
     // Carries the legacy `cover_traffic_ms` too (folded in at parse): idle

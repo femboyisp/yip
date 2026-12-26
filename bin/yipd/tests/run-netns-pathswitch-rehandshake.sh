@@ -184,8 +184,10 @@ PQ_PUB_A="$(echo "$GENKEY_A" | grep '^pq_public=' | cut -d= -f2)"
 PQ_PUB_B="$(echo "$GENKEY_B" | grep '^pq_public=' | cut -d= -f2)"
     if [[ "$CAND_PUB_A" < "$CAND_PUB_B" ]]; then
         PRIV_A="$(echo "$GENKEY_A" | grep '^private=' | cut -d= -f2)"
+        PQ_SEED_A="$(echo "$GENKEY_A" | grep '^local_pq_seed=' | cut -d= -f2)"
         PUB_A="$CAND_PUB_A"
         PRIV_B="$(echo "$GENKEY_B" | grep '^private=' | cut -d= -f2)"
+        PQ_SEED_B="$(echo "$GENKEY_B" | grep '^local_pq_seed=' | cut -d= -f2)"
         PUB_B="$CAND_PUB_B"
         break
     fi
@@ -206,6 +208,7 @@ CFG_B="$TMPDIR_TEST/yipB.conf"
 cat > "$CFG_A" <<EOF
 # yipPswA
 local_private=${PRIV_A}
+local_pq_seed=${PQ_SEED_A}
 local_public=${PUB_A}
 listen=${IP_A}:${PORT_A}
 device=${TUN_DEV}
@@ -220,6 +223,7 @@ EOF
 cat > "$CFG_B" <<EOF
 # yipPswB
 local_private=${PRIV_B}
+local_pq_seed=${PQ_SEED_B}
 local_public=${PUB_B}
 listen=${IP_B}:${PORT_B}
 device=${TUN_DEV}

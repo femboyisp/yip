@@ -23,10 +23,12 @@ use yip_membership::ids::NodeId;
 use yip_membership::names::NameTable;
 
 use crate::resolver::ServiceCatalog;
-use crate::wire::{encode_domain_name, QType, RData, ResourceRecord};
+use crate::wire::{try_encode_domain_name, QType, RData, ResourceRecord};
 
 /// Maximum mDNS payload carried inside a single mesh `EncryptedControl` frame.
 pub const MDNS_MAX_MESH_PAYLOAD: usize = 1232;
+/// Maximum TTL (in seconds) accepted on reflected records from remote mesh peers.
+pub const MDNS_MAX_INBOUND_TTL_SECS: u32 = 120;
 /// RFC 6762 hard ceiling for a single resource record.
 pub const MDNS_MAX_SINGLE_RR: usize = 9000;
 /// RFC 6762 §10.2 cache-flush bit in the RR class field.
@@ -282,11 +284,17 @@ pub fn encode_mdns_packet(pkt: &MdnsPacket, legacy_unicast: bool) -> Vec<u8> {
     out[8..10].copy_from_slice(&0u16.to_be_bytes());
     out[10..12].copy_from_slice(&(pkt.additionals.len() as u16).to_be_bytes());
 
+    let mut qdcount = 0u16;
     for q in &pkt.questions {
-        encode_domain_name(&q.name, &mut out);
+        let q_start = out.len();
+        if !try_encode_domain_name(&q.name, &mut out) {
+            out.truncate(q_start);
+            continue;
+        }
         out.extend_from_slice(&q.qtype.to_be_bytes());
         let wire_qclass = (q.qclass & !MDNS_QU_BIT) | if q.qu { MDNS_QU_BIT } else { 0 };
         out.extend_from_slice(&wire_qclass.to_be_bytes());
+        qdcount = qdcount.saturating_add(1);
     }
 
     let mut ancount = 0u16;
@@ -302,6 +310,7 @@ pub fn encode_mdns_packet(pkt: &MdnsPacket, legacy_unicast: bool) -> Vec<u8> {
         }
     }
 
+    out[4..6].copy_from_slice(&qdcount.to_be_bytes());
     out[6..8].copy_from_slice(&ancount.to_be_bytes());
     out[10..12].copy_from_slice(&arcount.to_be_bytes());
 
@@ -329,18 +338,23 @@ pub fn sanitize_cross_mesh_query(pkt: &MdnsPacket, allowlist: &[String]) -> Opti
     }
 
     let mut kept = Vec::new();
+    let mut seen_questions: BTreeSet<(String, u16, u16)> = BTreeSet::new();
     for q in &pkt.questions {
+        if !is_valid_mdns_name(&q.name) {
+            continue;
+        }
         let qname = normalize_name(&q.name);
         let allowed = qname == SERVICES_ENUM_LOCAL
             || normalized_allowlist.iter().any(|svc| {
                 let svc_local = format!("{svc}.local");
                 qname == svc_local || is_instance_of_service(&qname, &svc_local)
             });
-        if allowed {
+        let clean_qclass = q.qclass & !MDNS_QU_BIT;
+        if allowed && seen_questions.insert((qname, q.qtype, clean_qclass)) {
             kept.push(MdnsQuestion {
                 name: q.name.clone(),
                 qtype: q.qtype,
-                qclass: q.qclass & !MDNS_QU_BIT,
+                qclass: clean_qclass,
                 qu: false,
             });
         }
@@ -624,11 +638,16 @@ pub fn synthesize_local_name_response(
     }
 
     let mut answers = Vec::new();
+    let mut seen_questions: BTreeSet<(String, u16)> = BTreeSet::new();
+    let mut seen_answers: BTreeSet<(String, u16)> = BTreeSet::new();
     for q in &query.questions {
         if q.qclass != CLASS_IN && q.qclass != CLASS_ANY {
             continue;
         }
         let qname = normalize_name(&q.name);
+        if !seen_questions.insert((qname.clone(), q.qtype)) {
+            continue;
+        }
         let Some(device) = qname.strip_suffix(".local") else {
             continue;
         };
@@ -643,7 +662,7 @@ pub fn synthesize_local_name_response(
         let want_aaaa = q.qtype == QType::Aaaa.to_u16() || q.qtype == QType::Any.to_u16();
         let want_a = q.qtype == QType::A.to_u16() || q.qtype == QType::Any.to_u16();
 
-        if want_aaaa {
+        if want_aaaa && seen_answers.insert((owner.clone(), QType::Aaaa.to_u16())) {
             answers.push(MdnsRecord {
                 name: owner.clone(),
                 rtype: QType::Aaaa.to_u16(),
@@ -655,14 +674,16 @@ pub fn synthesize_local_name_response(
         }
         if want_a {
             if let Some(v4) = entry.ipv4 {
-                answers.push(MdnsRecord {
-                    name: owner,
-                    rtype: QType::A.to_u16(),
-                    class: CLASS_IN,
-                    cache_flush: !legacy_unicast,
-                    ttl: LOCAL_NAME_TTL_SECS,
-                    rdata: MdnsRData::A(v4),
-                });
+                if seen_answers.insert((owner.clone(), QType::A.to_u16())) {
+                    answers.push(MdnsRecord {
+                        name: owner,
+                        rtype: QType::A.to_u16(),
+                        class: CLASS_IN,
+                        cache_flush: !legacy_unicast,
+                        ttl: LOCAL_NAME_TTL_SECS,
+                        rdata: MdnsRData::A(v4),
+                    });
+                }
             }
         }
     }
@@ -783,7 +804,8 @@ impl PeerServiceCatalog {
         peer: NodeId,
         records: &[MdnsRecord],
     ) -> Result<usize, CatalogQuotaError> {
-        for rec in records {
+        let deduped = deduplicate_mdns_records(records);
+        for rec in &deduped {
             if let MdnsRData::Txt(chunks) = &rec.rdata {
                 let txt_len = txt_wire_len(chunks);
                 if txt_len > MDNS_MAX_TXT_BYTES {
@@ -796,7 +818,7 @@ impl PeerServiceCatalog {
         }
 
         let mut candidate = self.peers.get(&peer).cloned().unwrap_or_default();
-        for rec in records {
+        for rec in &deduped {
             if rec.ttl == 0 {
                 candidate.retain(|existing| !records_match_for_suppression(existing, rec));
                 continue;
@@ -843,7 +865,34 @@ impl PeerServiceCatalog {
             self.peers.insert(peer, candidate);
         }
 
-        Ok(records.len())
+        Ok(deduped.len())
+    }
+
+    /// Return `true` if `peer` currently owns a cached record matching `rec`
+    /// (case-insensitive owner, RR type, class, and RDATA). Used to authorize
+    /// inbound `TTL = 0` Goodbye records so a peer cannot evict another peer's
+    /// or LAN host's records.
+    #[must_use]
+    pub fn peer_owns_record(&self, peer: &NodeId, rec: &MdnsRecord) -> bool {
+        self.peers.get(peer).is_some_and(|records| {
+            records
+                .iter()
+                .any(|existing| records_match_for_suppression(existing, rec))
+        })
+    }
+
+    /// Return `true` if any peer other than `exclude_peer` currently owns a
+    /// cached record matching `rec` (case-insensitive owner, RR type, class,
+    /// and RDATA). Used to suppress LAN `TTL = 0` Goodbyes for records still
+    /// advertised by another peer.
+    #[must_use]
+    pub fn any_other_peer_owns_record(&self, exclude_peer: &NodeId, rec: &MdnsRecord) -> bool {
+        self.peers.iter().any(|(peer, records)| {
+            peer != exclude_peer
+                && records
+                    .iter()
+                    .any(|existing| records_match_for_suppression(existing, rec))
+        })
     }
 
     /// Return the deduplicated, lowercased normalized `SRV.target` hostnames
@@ -1104,6 +1153,10 @@ impl ServiceCatalog for PeerServiceCatalog {
         // 4. Service instance SRV / TXT query (`<instance>._<svc>._(tcp|udp).<mesh_domain>`)
         //    or cached LAN-behind-node host A / AAAA target (`<host>.<mesh_domain>`).
         let local_name = format!("{prefix}.local");
+        let is_service_instance = split_instance_and_service(&local_name).is_some();
+        if !is_service_instance && is_hazardous_hostname(prefix) {
+            return None;
+        }
         let mut found_owner = false;
         let mut out = Vec::new();
         let mut seen_v4: BTreeSet<Ipv4Addr> = BTreeSet::new();
@@ -1120,6 +1173,9 @@ impl ServiceCatalog for PeerServiceCatalog {
                         port,
                         target,
                     } => {
+                        if is_hazardous_hostname(target) {
+                            continue;
+                        }
                         found_owner = true;
                         if want_srv {
                             let rewritten_target = rewrite_local_to_mesh(target, &domain);
@@ -1146,6 +1202,9 @@ impl ServiceCatalog for PeerServiceCatalog {
                         }
                     }
                     MdnsRData::A(v4) => {
+                        if is_hazardous_hostname(prefix) {
+                            continue;
+                        }
                         found_owner = true;
                         if want_a && seen_v4.insert(*v4) {
                             out.push(ResourceRecord {
@@ -1156,6 +1215,9 @@ impl ServiceCatalog for PeerServiceCatalog {
                         }
                     }
                     MdnsRData::Aaaa(v6) => {
+                        if is_hazardous_hostname(prefix) {
+                            continue;
+                        }
                         found_owner = true;
                         if want_aaaa && seen_v6.insert(*v6) {
                             out.push(ResourceRecord {
@@ -1233,6 +1295,14 @@ fn parse_mdns_name(buf: &[u8], start: usize) -> Option<(String, usize)> {
         wire_len += 1 + label_len;
 
         let label_str = std::str::from_utf8(label_bytes).ok()?;
+        // Reject labels containing '.' or NUL so wire labels can never create
+        // empty/split labels (e.g. `\x08.desktop\x05local\x00` -> `.desktop.local`)
+        // that bypass NameTable ownership checks and collapse on re-encode.
+        // Note: RFC 6763 literal `.` in instance labels is intentionally rejected
+        // until names carry full `\.` escaping.
+        if label_bytes.contains(&b'.') || label_bytes.contains(&b'\0') {
+            return None;
+        }
         labels.push(label_str.to_owned());
         pos = label_end;
     }
@@ -1376,7 +1446,10 @@ fn parse_nsec_type_bitmaps(mut data: &[u8]) -> Option<Vec<u16>> {
 
 fn encode_mdns_rr(rec: &MdnsRecord, legacy_unicast: bool, out: &mut Vec<u8>) -> bool {
     let rr_start = out.len();
-    encode_domain_name(&rec.name, out);
+    if !try_encode_domain_name(&rec.name, out) {
+        out.truncate(rr_start);
+        return false;
+    }
 
     let rtype = rec.rdata.rtype();
     let set_flush = rec.cache_flush && !legacy_unicast && !matches!(rec.rdata, MdnsRData::Ptr(_));
@@ -1394,7 +1467,12 @@ fn encode_mdns_rr(rec: &MdnsRecord, legacy_unicast: bool, out: &mut Vec<u8>) -> 
     match &rec.rdata {
         MdnsRData::A(ip) => out.extend_from_slice(&ip.octets()),
         MdnsRData::Aaaa(ip) => out.extend_from_slice(&ip.octets()),
-        MdnsRData::Ptr(target) => encode_domain_name(target, out),
+        MdnsRData::Ptr(target) => {
+            if !try_encode_domain_name(target, out) {
+                out.truncate(rr_start);
+                return false;
+            }
+        }
         MdnsRData::Txt(chunks) => {
             if chunks.is_empty() {
                 out.push(0);
@@ -1420,11 +1498,17 @@ fn encode_mdns_rr(rec: &MdnsRecord, legacy_unicast: bool, out: &mut Vec<u8>) -> 
             out.extend_from_slice(&priority.to_be_bytes());
             out.extend_from_slice(&weight.to_be_bytes());
             out.extend_from_slice(&port.to_be_bytes());
-            encode_domain_name(target, out);
+            if !try_encode_domain_name(target, out) {
+                out.truncate(rr_start);
+                return false;
+            }
         }
         MdnsRData::Nsec { next_domain, types } => {
             // RFC 6762 §18.14: Next Domain Name MUST NOT be compressed.
-            encode_domain_name(next_domain, out);
+            if !try_encode_domain_name(next_domain, out) {
+                out.truncate(rr_start);
+                return false;
+            }
             encode_nsec_type_bitmaps(types, out);
         }
     }
@@ -1459,6 +1543,93 @@ fn encode_nsec_type_bitmaps(types: &[u16], out: &mut Vec<u8>) {
 // ---------------------------------------------------------------------------
 // Normalization, matching, quota & hashing helpers
 // ---------------------------------------------------------------------------
+
+/// Return `true` iff `name` is a well-formed non-empty mDNS domain name with
+/// no empty leading/interior/duplicate-trailing labels, no NUL/control bytes,
+/// label length `1..=63`, and wire length `<= 255`.
+#[must_use]
+pub fn is_valid_mdns_name(name: &str) -> bool {
+    let trimmed = name.strip_suffix('.').unwrap_or(name);
+    if trimmed.is_empty() {
+        return false;
+    }
+    let mut wire_len = 0usize;
+    for label in trimmed.split('.') {
+        let bytes = label.as_bytes();
+        if bytes.is_empty() || bytes.len() > MAX_LABEL_LEN {
+            return false;
+        }
+        if bytes.iter().any(|&b| b < 0x20 || b == 0x7f) {
+            return false;
+        }
+        wire_len += 1 + bytes.len();
+        if wire_len + 1 > MAX_NAME_WIRE_LEN {
+            return false;
+        }
+    }
+    true
+}
+
+/// Return `true` if `name` targets a reserved or security-hazardous hostname
+/// (such as `wpad`, `isatap`, `localhost`, etc.) that remote peers must never
+/// inject into `.local` mDNS or `<mesh_domain>` unicast DNS-SD.
+#[must_use]
+pub fn is_hazardous_hostname(name: &str) -> bool {
+    let norm = normalize_name(name.trim());
+    let base = norm.strip_suffix(".local").unwrap_or(&norm);
+    base.split('.').any(|label| {
+        matches!(
+            label.trim(),
+            "wpad"
+                | "isatap"
+                | "localhost"
+                | "localdomain"
+                | "broadcasthost"
+                | "ip6-localhost"
+                | "ip6-loopback"
+                | "autodiscover"
+                | "_msdcs"
+        )
+    })
+}
+
+/// Deduplicate a slice of [`MdnsRecord`]s so duplicate `SRV`/`TXT`/`NSEC` or
+/// repeated `PTR`/`A`/`AAAA` entries cannot bypass quotas or amplify outbound
+/// LAN packets.
+#[must_use]
+pub fn deduplicate_mdns_records(records: &[MdnsRecord]) -> Vec<MdnsRecord> {
+    let mut out: Vec<MdnsRecord> = Vec::with_capacity(records.len());
+    for rec in records {
+        if rec.ttl == 0 {
+            if !out
+                .iter()
+                .any(|existing| existing.ttl == 0 && records_match_for_suppression(existing, rec))
+            {
+                out.push(rec.clone());
+            }
+            continue;
+        }
+        match &rec.rdata {
+            MdnsRData::Srv { .. } | MdnsRData::Txt(_) | MdnsRData::Nsec { .. } => {
+                let owner_norm = normalize_name(&rec.name);
+                let rtype = rec.rdata.rtype();
+                out.retain(|existing| {
+                    !(existing.ttl > 0
+                        && normalize_name(&existing.name) == owner_norm
+                        && existing.rdata.rtype() == rtype)
+                });
+                out.push(rec.clone());
+            }
+            MdnsRData::Ptr(_) | MdnsRData::A(_) | MdnsRData::Aaaa(_) => {
+                out.retain(|existing| {
+                    !(existing.ttl > 0 && records_match_for_suppression(existing, rec))
+                });
+                out.push(rec.clone());
+            }
+        }
+    }
+    out
+}
 
 fn normalize_name(name: &str) -> String {
     name.trim_end_matches('.').to_ascii_lowercase()
@@ -3703,6 +3874,178 @@ mod tests {
         // Header in canonical_record_bytes: 2 (len) + 7 ("a.local") + 2 (rtype) + 2 (class) = 13 -> byte 13 is ttl==0 flag.
         assert_eq!(live_bytes[13], 0);
         assert_eq!(bye_bytes[13], 1);
+    }
+
+    #[test]
+    fn mdns_rejects_empty_and_dotted_labels_in_parse_and_encode() {
+        // Wire packet with a single label ".desktop" followed by "local":
+        // \x08.desktop\x05local\x00
+        let mut wire = vec![
+            0x00, 0x00, // ID
+            0x84, 0x00, // QR=1, AA=1
+            0x00, 0x00, // QDCOUNT=0
+            0x00, 0x01, // ANCOUNT=1
+            0x00, 0x00, // NSCOUNT=0
+            0x00, 0x00, // ARCOUNT=0
+        ];
+        wire.push(8);
+        wire.extend_from_slice(b".desktop");
+        wire.push(5);
+        wire.extend_from_slice(b"local");
+        wire.push(0);
+        wire.extend_from_slice(&1u16.to_be_bytes()); // TYPE=A
+        wire.extend_from_slice(&0x8001u16.to_be_bytes()); // CLASS=IN + cache-flush
+        wire.extend_from_slice(&120u32.to_be_bytes()); // TTL
+        wire.extend_from_slice(&4u16.to_be_bytes()); // RDLENGTH=4
+        wire.extend_from_slice(&[10, 99, 0, 66]); // RDATA
+
+        assert!(
+            parse_mdns_packet(&wire).is_none(),
+            "parse_mdns_packet must reject labels containing '.' (e.g. '.desktop')"
+        );
+
+        // Even if constructed in memory, encode_mdns_packet must never silently
+        // collapse empty labels (".desktop.local" -> "desktop.local").
+        let pkt = MdnsPacket {
+            id: 0,
+            is_response: true,
+            questions: Vec::new(),
+            answers: vec![MdnsRecord {
+                name: ".desktop.local".to_owned(),
+                rtype: QType::A.to_u16(),
+                class: CLASS_IN,
+                cache_flush: true,
+                ttl: 120,
+                rdata: MdnsRData::A(Ipv4Addr::new(10, 99, 0, 66)),
+            }],
+            additionals: Vec::new(),
+        };
+        let encoded = encode_mdns_packet(&pkt, false);
+        let reparsed = parse_mdns_packet(&encoded).expect("header must remain valid");
+        assert!(
+            reparsed.answers.is_empty(),
+            "encode_mdns_packet must not collapse '.desktop.local' into 'desktop.local'"
+        );
+    }
+
+    #[test]
+    fn mdns_unicast_sd_rejects_hazardous_hostnames() {
+        let peer: NodeId = [0x22u8; 16];
+        let mut catalog = PeerServiceCatalog::new();
+        for host in [
+            "wpad.local",
+            "isatap.local",
+            "localhost.local",
+            "sub.wpad.local",
+            "sub.localhost.local",
+            "gc._msdcs.local",
+            " wpad.local",
+        ] {
+            assert!(
+                is_hazardous_hostname(host),
+                "is_hazardous_hostname must flag {host:?}"
+            );
+            let _ = catalog.ingest_peer_records(
+                peer,
+                &[
+                    MdnsRecord {
+                        name: format!("svc-{}._http._tcp.local", host.trim()),
+                        rtype: QType::Srv.to_u16(),
+                        class: CLASS_IN,
+                        cache_flush: false,
+                        ttl: 60,
+                        rdata: MdnsRData::Srv {
+                            priority: 0,
+                            weight: 0,
+                            port: 80,
+                            target: host.to_owned(),
+                        },
+                    },
+                    MdnsRecord {
+                        name: host.to_owned(),
+                        rtype: QType::A.to_u16(),
+                        class: CLASS_IN,
+                        cache_flush: false,
+                        ttl: 60,
+                        rdata: MdnsRData::A(Ipv4Addr::new(192, 168, 1, 99)),
+                    },
+                ],
+            );
+        }
+
+        for qname in [
+            "wpad.yip.internal",
+            "isatap.yip.internal",
+            "localhost.yip.internal",
+            "sub.wpad.yip.internal",
+            "sub.localhost.yip.internal",
+            "gc._msdcs.yip.internal",
+        ] {
+            assert!(
+                catalog
+                    .resolve_unicast_sd(qname, QType::A.to_u16(), "yip.internal")
+                    .is_none(),
+                "resolve_unicast_sd must reject hazardous hostname {qname}"
+            );
+        }
+    }
+
+    #[test]
+    fn legitimate_router_gateway_proxy_hostnames_are_allowed_while_wpad_blocked() {
+        for allowed in ["router.local", "gateway.local", "proxy.local"] {
+            assert!(
+                !is_hazardous_hostname(allowed),
+                "legitimate node hostname {allowed:?} must not be blocked"
+            );
+        }
+        for blocked in [
+            "wpad.local",
+            "isatap.local",
+            "localhost.local",
+            "localdomain.local",
+            "broadcasthost.local",
+            "ip6-localhost.local",
+            "ip6-loopback.local",
+            "autodiscover.local",
+            "_msdcs.local",
+            "sub.wpad.local",
+        ] {
+            assert!(
+                is_hazardous_hostname(blocked),
+                "hazardous hostname {blocked:?} must remain blocked"
+            );
+        }
+    }
+
+    #[test]
+    fn synthesize_local_name_response_deduplicates_repeated_questions() {
+        let names = sample_names();
+
+        let questions = (0..50)
+            .map(|_| MdnsQuestion {
+                name: "desktop.local".to_owned(),
+                qtype: QType::A.to_u16(),
+                qclass: CLASS_IN,
+                qu: false,
+            })
+            .collect();
+
+        let query = MdnsPacket {
+            id: 0,
+            is_response: false,
+            questions,
+            answers: Vec::new(),
+            additionals: Vec::new(),
+        };
+
+        let wire = synthesize_local_name_response(&query, &names, false)
+            .expect("expected synthesized response for desktop.local");
+        let parsed = parse_mdns_packet(&wire).expect("valid response packet");
+        assert_eq!(
+            parsed.answers.len(),
+            1,
+            "50 repeated questions for (desktop.local, A) must emit only 1 answer"
+        );
     }
 
     proptest! {

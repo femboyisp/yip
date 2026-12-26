@@ -185,6 +185,9 @@ setup_signed_rdv
 gen_node() {
     local gk
     gk="$("$YIPD" --genkey)"
+    # The seed behind pq_public=, looked up by public key in write_cfg.
+    echo "$gk" | sed -n 's/^local_pq_seed=//p' \
+        >"$KEEP_DIR/seed.$(echo "$gk" | sed -n 's/^public=//p')"
     echo "$(echo "$gk" | grep '^private=' | cut -d= -f2)" \
          "$(echo "$gk" | grep '^public=' | cut -d= -f2)" \
          "$(echo "$gk" | grep '^pq_public=' | cut -d= -f2)"
@@ -404,6 +407,7 @@ NFT
         cat > "$TMPDIR_TEST/yip$n.conf" <<EOF
 local_private=${priv}
 local_public=${pub}
+local_pq_seed=$(cat "$KEEP_DIR/seed.$pub")
 listen=0.0.0.0:${PORT}
 device=${TUN_DEV}
 device_kind=tun

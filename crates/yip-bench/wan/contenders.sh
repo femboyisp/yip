@@ -100,17 +100,17 @@ down_baseline() { :; }
 
 # ── yip ─────────────────────────────────────────────────────────────────────
 _k() { sed -n "s/^$1=//p" <<<"$2"; }
-_yip_conf() { # priv pub peerpub peer_ip peer_pq extra-lines
-    printf 'local_private=%s\nlocal_public=%s\nlisten=0.0.0.0:%s\ndevice=yb-yip\ndevice_kind=tun\n%s[peer]\npublic_key=%s\nendpoint=%s:%s\npq_public_key=%s\n' \
-        "$1" "$2" "$YIP_PORT" "$6" "$3" "$4" "$YIP_PORT" "$5"
+_yip_conf() { # priv pub peerpub peer_ip peer_pq extra-lines pq_seed
+    printf 'local_private=%s\nlocal_public=%s\n%slisten=0.0.0.0:%s\ndevice=yb-yip\ndevice_kind=tun\n%s[peer]\npublic_key=%s\nendpoint=%s:%s\npq_public_key=%s\n' \
+        "$1" "$2" "${7:+local_pq_seed=$7$'\n'}" "$YIP_PORT" "$6" "$3" "$4" "$YIP_PORT" "$5"
 }
 # _up_yip <tunnel-name> <extra config lines>
 _up_yip() {
     local t="$1" extra="$2" ka kb
     ka="$(A "/usr/local/bin/yipd --genkey")"; kb="$(B "/usr/local/bin/yipd --genkey")"
-    _yip_conf "$(_k private "$ka")" "$(_k public "$ka")" "$(_k public "$kb")" "$EP_B" "$(_k pq_public "$kb")" "$extra" \
+    _yip_conf "$(_k private "$ka")" "$(_k public "$ka")" "$(_k public "$kb")" "$EP_B" "$(_k pq_public "$kb")" "$extra" "$(_k local_pq_seed "$ka")" \
         | A "mkdir -p $ETC/yip && umask 077 && cat > $ETC/yip/yipd.conf"
-    _yip_conf "$(_k private "$kb")" "$(_k public "$kb")" "$(_k public "$ka")" "$EP_A" "$(_k pq_public "$ka")" "$extra" \
+    _yip_conf "$(_k private "$kb")" "$(_k public "$kb")" "$(_k public "$ka")" "$EP_A" "$(_k pq_public "$ka")" "$extra" "$(_k local_pq_seed "$kb")" \
         | B "mkdir -p $ETC/yip && umask 077 && cat > $ETC/yip/yipd.conf"
     run_unit A "yb-$t-a" /usr/local/bin/yipd "$ETC/yip/yipd.conf"
     run_unit B "yb-$t-b" /usr/local/bin/yipd "$ETC/yip/yipd.conf"

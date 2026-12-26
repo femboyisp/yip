@@ -87,6 +87,7 @@ PersistentKeepalive = 25
 ```ini
 local_private = 2f2b5880cc15f29f826e876f5396c6f418e2366b73b415c5441f152b23c0334d
 local_public  = 4cbc48cf095389d829abf3c7d78747ca35c96483375bd73860b2ebba94c99d50
+local_pq_seed = <128-hex-char local_pq_seed= from Host A yipd --genkey>
 kem           = mlkem768
 listen        = 0.0.0.0:443
 device        = yip0
