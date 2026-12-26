@@ -1817,9 +1817,15 @@ mod tests {
             rig.recv_tun(&mut tun_got);
             let quiet = rig.yip_socket_empty() && tun_got.len() == seen.lock().unwrap().len();
             if quiet {
+                // Packets that arrive end the wait early, and more may be on
+                // their way through the pipeline: only a silent wait counts.
+                let before = tun_got.len();
                 poll_in(&[rig.tun_test.as_raw_fd()], 200);
                 rig.recv_tun(&mut tun_got);
-                if rig.yip_socket_empty() && tun_got.len() == seen.lock().unwrap().len() {
+                if tun_got.len() == before
+                    && rig.yip_socket_empty()
+                    && before == seen.lock().unwrap().len()
+                {
                     break;
                 }
             }
