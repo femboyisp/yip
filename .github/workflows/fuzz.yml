@@ -59,6 +59,8 @@ jobs:
         fuzz_cookie_decode
         fuzz_mdns_packet
         fuzz_af_xdp_frame
+        fuzz_tun_offload
+        fuzz_pmtu_classify
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@nightly

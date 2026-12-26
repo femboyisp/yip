@@ -135,3 +135,17 @@ path = "fuzz_targets/fuzz_af_xdp_frame.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "fuzz_tun_offload"
+path = "fuzz_targets/fuzz_tun_offload.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_pmtu_classify"
+path = "fuzz_targets/fuzz_pmtu_classify.rs"
+test = false
+doc = false
+bench = false

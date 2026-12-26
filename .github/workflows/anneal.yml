@@ -14,11 +14,6 @@ on:
       - 'crates/yip-transport/src/pmtu.rs'
       - '.github/workflows/anneal.yml'
   pull_request:
-    paths:
-      - 'verify/anneal/**'
-      - 'crates/yip-transport/src/gf256.rs'
-      - 'crates/yip-transport/src/pmtu.rs'
-      - '.github/workflows/anneal.yml'
   schedule:
     - cron: '0 4 * * 1'
   workflow_dispatch:
@@ -35,7 +30,27 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
+  changes:
+    runs-on: ubuntu-24.04
+    outputs:
+      anneal: ${{ steps.diff.outputs.anneal }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - id: diff
+        run: |
+          anneal=true
+          if [ "${{ github.event_name }}" = pull_request ] &&
+             files="$(git diff --name-only --no-renames "origin/${{ github.base_ref }}...HEAD")" &&
+             ! grep -qE '^(verify/anneal/|crates/yip-transport/src/(gf256|pmtu)\.rs$|\.github/workflows/anneal\.yml$)' <<<"$files"; then
+            anneal=false
+          fi
+          echo "anneal=$anneal" | tee -a "$GITHUB_OUTPUT"
+
   anneal-verify:
+    needs: changes
+    if: ${{ !cancelled() && (needs.changes.result != 'success' || needs.changes.outputs.anneal != 'false') }}
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
