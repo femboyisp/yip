@@ -1102,6 +1102,29 @@ pub enum ShardMsg {
         alias: Option<String>,
         pq_public_key: Option<Vec<u8>>,
     },
+    /// Shard 0's traffic defence (`yipctl daita set`, a reload) for every
+    /// worker shard to apply (#559).
+    TrafficDefense(Box<crate::config::TrafficDefenseConfig>),
+    /// Shard 0's FEC settings (`yipctl fec set`, a reload) (#559).
+    FecConfig(crate::control::FecConfig),
+    /// Shard 0's split-tunnel rules (`yipctl split set`), already checked
+    /// (#559).
+    SplitTunnel(crate::control::SplitTunnelConfig),
+}
+
+/// Apply a settings message from shard 0 on a worker shard (#559),
+/// without queueing it again. Returns whether `msg` was one.
+pub(crate) fn apply_shard_config(
+    manager: &mut crate::peer_manager::PeerManager,
+    msg: &ShardMsg,
+) -> bool {
+    match msg {
+        ShardMsg::TrafficDefense(cfg) => manager.apply_traffic_defense((**cfg).clone()),
+        ShardMsg::FecConfig(cfg) => manager.apply_fec_config(*cfg),
+        ShardMsg::SplitTunnel(cfg) => manager.apply_split_tunnel(cfg.clone()),
+        _ => return false,
+    }
+    true
 }
 
 /// Set by shard 0 while a worker is too far behind on peer-table messages
@@ -1539,7 +1562,12 @@ pub(crate) fn share_with_shards<const CAP: usize>(
                 | ShardMsg::NetmapDelta(_)
                 | ShardMsg::RelayAddrs(_)
                 | ShardMsg::CtrlRoutesV4 { .. }
-                | ShardMsg::CtrlPeerReleased { .. }) => {
+                | ShardMsg::CtrlPeerReleased { .. }
+                // Settings from shard 0 (#559): in order with the reload
+                // that precedes them, never dropped, once per worker.
+                | ShardMsg::TrafficDefense(_)
+                | ShardMsg::FecConfig(_)
+                | ShardMsg::SplitTunnel(_)) => {
                     if owe(owed, m) {
                         stuck.push(i);
                     }
@@ -1812,6 +1840,9 @@ pub(crate) fn apply_peer_msg(
             pq_public_key,
         } => {
             manager.apply_ctrl_peer_released(peer_pk, *endpoint, alias, pq_public_key);
+        }
+        ShardMsg::TrafficDefense(_) | ShardMsg::FecConfig(_) | ShardMsg::SplitTunnel(_) => {
+            apply_shard_config(manager, msg);
         }
         ShardMsg::RelayVia { peer_pk, addr } => manager.set_relay_via(*peer_pk, *addr),
         ShardMsg::RelayAddrs(addrs) => manager.set_rdv_server_addrs(addrs.clone()),
@@ -3278,7 +3309,10 @@ pub fn run_sharded(config: Config, num_shards: usize) -> io::Result<()> {
                                     | ShardMsg::CtrlRoutesV4 { .. }
                                     | ShardMsg::CtrlYieldV4(_)
                                     | ShardMsg::NetmapDelta(_)
-                                    | ShardMsg::CtrlPeerReleased { .. } => {
+                                    | ShardMsg::CtrlPeerReleased { .. }
+                                    | ShardMsg::TrafficDefense(_)
+                                    | ShardMsg::FecConfig(_)
+                                    | ShardMsg::SplitTunnel(_) => {
                                         apply_peer_msg(&mut manager, msg, cached_now_ms);
                                     }
                                     ShardMsg::RelayVia { .. }

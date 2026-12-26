@@ -367,7 +367,9 @@ fn test_live_ephemeral_http_scraper_endpoints() {
     assert!(m_body.contains("# TYPE yip_traffic_tx_packets_total counter"));
     assert!(m_body.contains("# HELP yip_traffic_rx_packets_total Total packets received"));
     assert!(m_body.contains("# TYPE yip_traffic_rx_packets_total counter"));
-    assert!(m_body.contains("# HELP yip_traffic_dropped_packets_total Packets dropped due to route errors or queue overflow"));
+    assert!(m_body.contains(
+        "# HELP yip_traffic_dropped_packets_total Packets and datagrams that delivered nothing"
+    ));
     assert!(m_body.contains("# TYPE yip_traffic_dropped_packets_total counter"));
     assert!(
         m_body.ends_with('\n'),

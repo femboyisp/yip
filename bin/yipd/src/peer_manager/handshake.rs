@@ -1084,6 +1084,9 @@ impl PeerManager {
                     bytes: resp_pkt,
                     df_clear: true,
                 });
+                // The node's FEC setting before the first packet (#560):
+                // queued packets go out under `fec_preset` too.
+                dp.apply_fec_config(&self.fec_config);
                 self.egress_peer = Some(idx);
                 let pending = std::mem::take(&mut self.peers[idx].pending_tun);
                 for inner in &pending {
@@ -1094,8 +1097,7 @@ impl PeerManager {
                     self.metrics.record_fec_tx(out.len() as u64);
                     self.egress.extend(out.iter().cloned());
                 }
-                let mut epoch_set = Box::new(crate::epoch::EpochSet::new(dp, now_ms));
-                epoch_set.apply_fec_config(&self.fec_config);
+                let epoch_set = Box::new(crate::epoch::EpochSet::new(dp, now_ms));
                 self.peers[idx].state = PeerSessionState::Established(epoch_set);
                 self.record_new_epoch(idx);
                 // #568: a direct session is up: a dropped relayed
@@ -1213,6 +1215,9 @@ impl PeerManager {
                 self.record_rtt(idx, rtt);
 
                 self.egress.clear();
+                // The node's FEC setting before the first packet (#560):
+                // queued packets go out under `fec_preset` too.
+                dp.apply_fec_config(&self.fec_config);
                 self.egress_peer = Some(idx);
                 let pending = std::mem::take(&mut self.peers[idx].pending_tun);
                 for inner in &pending {
@@ -1230,8 +1235,7 @@ impl PeerManager {
                     self.egress
                         .extend(dp.on_tun_packet(&[], now_ms).iter().cloned());
                 }
-                let mut epoch_set = Box::new(crate::epoch::EpochSet::new(dp, now_ms));
-                epoch_set.apply_fec_config(&self.fec_config);
+                let epoch_set = Box::new(crate::epoch::EpochSet::new(dp, now_ms));
                 self.peers[idx].state = PeerSessionState::Established(epoch_set);
                 self.record_new_epoch(idx);
                 // #568: a direct session is up: a dropped relayed

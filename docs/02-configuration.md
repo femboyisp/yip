@@ -64,7 +64,7 @@ A baseline commented configuration file is maintained at [`example.config`](../e
 [node]          -> local_private, local_public, kem, listen, control_socket
 [interface]     -> device, device_kind, mtu, shards
 [transport]     -> transport, tls_sni
-[fec]           -> fec, fec_redundancy, fec_data_shards, fec_parity_shards
+[fec]           -> fec, fec_redundancy
 [obfuscation]   -> obf_psk, traffic_defense, defense_buckets, defense_cover_*
 [rendezvous]    -> rendezvous, ca_public, cert, roots, member_sign_private, network_id
 [peer]          -> public_key, endpoint (repeatable blocks)
@@ -574,7 +574,7 @@ Parameters governing the virtual Linux network adapter and kernel packet datapat
 | `shard_cpu_offset` | Integer | `0` | `0` to `N` | First CPU core for worker shards: shard `k` is pinned to core `(offset + k) % cores`. Give two daemons on one machine different offsets so their shards do not share cores. |
 | `driver` | String | `epoll` | `epoll` (alias `poll`), `uring` (alias `io_uring`), `xdp` (alias `af_xdp`) | Datapath socket engine (`--driver`). `uring` also takes `YIP_USE_URING=1` / `YIP_URING_BUSYPOLL=1` from the environment. `xdp` (or `xdp=true`, `--xdp`) is opt-in and experimental: see [AF_XDP data path](#af_xdp-data-path-driverxdp) below. |
 | `xdp_ifname` | String | default-route interface | Interface name | Underlay interface for `driver=xdp`. |
-| `xdp_mode` | String | `auto` | `auto`, `native`, `generic`, `offload` | XDP attach mode for `driver=xdp`. `auto` tries native (driver) mode, then generic (SKB) mode. With `auto`, `native` and `offload` the sockets bind zero-copy where the driver supports it and copy mode otherwise; `generic` binds copy mode. The startup line names both modes. |
+| `xdp_mode` | String | `auto` | `auto`, `native`, `generic`, `offload` | XDP attach mode for `driver=xdp`. `auto` tries native (driver) mode, then generic (SKB) mode. With `auto` and `native` the sockets bind zero-copy where the driver supports it and copy mode otherwise; `generic` binds copy mode. `offload` is refused: no driver offloads yipd's program. The startup line names both modes. |
 | `pipeline` | String | `auto` | `off`, `on`, `auto` | Runs the raw-UDP data plane as a threaded pipeline: reader and writer threads for the UDP socket and the TUN device, and `pipeline_workers` worker threads offloading per-packet AEAD seal/open, FEC, and framing. `auto` enables the pipeline on raw-UDP, epoll, single-shard daemons without `obf_psk`, `cover_traffic_ms`, `traffic_defense`, `rendezvous`, `cert` mesh, `transport=quic`/`tls`, or `shards > 1`, and otherwise runs the usual loop. A CA-mesh node run with `--control` / `control_url=` but no `rendezvous=` also takes the usual loop, because the controller may assign it relays at any time (a mesh without `ca_public` never gets relays, so it keeps the pipeline). |
 | `pipeline_workers` | Integer | `auto` | `1` to `64`, or `auto` | Worker threads for `pipeline = on` / `auto`; `auto` is the CPU count minus 4, clamped to 1-4. Ignored unless the pipeline runs. |
 
@@ -658,14 +658,12 @@ Parameters governing userspace Galois Field $GF(2^8)$ Cauchy Reed-Solomon erasur
 > yip doesn't just blast redundant packets blindly. Its Cauchy Reed-Solomon engine continuously gauges link turbulence: on clean links it sends no parity at all for bulk traffic, and when packets start disappearing into the void it repairs them by retransmission, adding parity up front where a repair would take too long.
 
 > [!NOTE]
-> The Cauchy Reed-Solomon FEC engine (`crates/yip-transport/src/fec.rs`) is built into the `yip` transport layer and adds repair symbols adaptively from measured link loss. There is no `[fec]` table and no setting to turn the adaptive controller off: the keys below are flat `key=value` lines, and what they change is a parity **floor**. The codec, the repair ratios, the loss target and the retransmission timing are not configurable: `enabled`, `scheme`, `initial_repair_ratio`, `max_repair_ratio`, `target_loss_fraction` and `arq_timeout_ms` are refused with the reason, which names the setting that comes closest, if any.
+> The Cauchy Reed-Solomon FEC engine (`crates/yip-transport/src/fec.rs`) is built into the `yip` transport layer and adds repair symbols adaptively from measured link loss. There is no `[fec]` table: the keys below are flat `key=value` lines. They set a parity **floor** under the adaptive controller, and `fec_preset=off` turns FEC off (no parity and no copies; lost packets are still resent). The codec, the repair ratios, the loss target and the retransmission timing are not configurable: `enabled`, `scheme`, `initial_repair_ratio`, `max_repair_ratio`, `target_loss_fraction` and `arq_timeout_ms` are refused with the reason, which names the setting that comes closest, if any.
 
 | Configuration Directive | Type | Default Value | Valid Range / Format | Operational Impact |
 | :--- | :--- | :--- | :--- | :--- |
-| `fec`<br/>*(Alias: `fec_preset`)* | String | `adaptive` | `off`, `low`, `adaptive`, `hostile`, `custom` | Picks a preset. `adaptive` sets no floor: parity follows measured loss, down to zero on a clean link. `off` pins a 0% floor and drops the realtime and ACK classes' own floors too; `low` pins 5%, `hostile` 30%, `custom` 15%. Above the floor the adaptive controller still raises parity once it measures loss, so `off` does not switch FEC off. |
-| `fec_redundancy`<br/>*(Alias: `fec_redundancy_pct`)* | Integer | *(from preset)* | `0` to `100` (%) | Parity floor in percent, always sent regardless of measured loss. Values above 100 are refused. Setting it turns `off`, `low` and `hostile` into `custom`; with `adaptive` (or no preset) it pins that floor too, except that exactly `12`, the preset's nominal value, leaves `adaptive` with no floor. |
-| `fec_data_shards`<br/>*(Alias: `fec_k`)* | Integer | `10` | `1` or more | Data shards (K) recorded in the FEC configuration and shown by `yipctl fec`. `0` is refused. It does not change how the data plane encodes. |
-| `fec_parity_shards`<br/>*(Alias: `fec_m`)* | Integer | *(from preset)* | `0` or more | Parity shards (M) recorded in the FEC configuration and shown by `yipctl fec`. It does not change how the data plane encodes. |
+| `fec_preset`<br/>*(Alias: `fec`)* | String | `adaptive` | `off`, `low`, `adaptive`, `hostile`, `custom` | `adaptive` follows measured loss down to zero parity on a clean link. `low` (5%) and `hostile` (30%) pin that much parity as a floor. `off` sends no parity and no copies; lost packets are still resent (ARQ). |
+| `fec_redundancy`<br/>*(Alias: `fec_redundancy_pct`)* | Integer | *(from preset)* | `0` to `100` (%) | Parity floor, always sent regardless of measured loss. Given alone it means `fec_preset=custom`. With `low` or `hostile` it must equal the preset's own percentage, and `adaptive` takes none (startup error otherwise). Leave unset for fully adaptive behaviour. |
 
 If none of these keys is set, the daemon keeps its built-in per-class defaults. The same settings can be changed at run time through the control socket (`yipctl fec`).
 
@@ -679,7 +677,7 @@ Parameters governing wire masking, DAITA packet-size bucketing, and decoy cover 
 | :--- | :--- | :--- | :--- | :--- |
 | `obf_psk` | String (Hex) | *None* (Optional) | 64 hex characters (32 bytes) | Network-wide shared secret. Transforms wire datagrams into uniform pseudorandom noise with no static headers or magic bytes. |
 | `traffic_defense` | String | `off` | `off`, `balanced`, `paranoid` | DAITA defense preset against statistical packet-size and timing analysis attacks. |
-| `defense_buckets` | String | *Preset default* | Comma-separated integers (`64`..`1500`) | Explicit packet byte size quantization targets (must be strictly ascending). Outbound datagrams are padded up to the nearest bucket. |
+| `defense_buckets` | String | *Preset default* | Comma-separated integers (`64`..`1420`) | Explicit packet byte size quantization targets (must be strictly ascending). Outbound datagrams are padded up to the nearest bucket. Without a `traffic_defense` preset they turn on bucket padding only (no cover traffic, jitter or DAITA machine); with `traffic_defense=off` they are refused. On a sharded node, padding and jitter apply on every shard, but DAITA engines and cover traffic run on shard 0 only (about 1 in N of each peer's packets). |
 | `defense_cover_interval_ms` | Integer | *Preset default* | Integer > 0 (Milliseconds) | Cadence between stochastic cover traffic bursts emitted during idle periods. |
 | `defense_cover_burst_max` | Integer | *Preset default* | `1` to `8` | Maximum number of dummy decoy datagrams (`ptype == JUNK_TYPE`) transmitted in a single cover burst. |
 | `defense_jitter_max_ms` | Integer | *Preset default* | `0` to `10` (Milliseconds) | Maximum bounded random egress delay injected into the packet scheduling queue to disrupt inter-arrival timing signatures. |
@@ -1170,7 +1168,7 @@ sudo yipd /etc/yip/yipd.conf
 `yipd` executes the following fail-fast validations on startup before creating virtual interfaces or allocating worker threads:
 1. **Hex character length tests**: Confirms all keys are exact-length hex (64 chars for 32-byte keys, 32 chars for 16-byte network IDs, 16 chars for 8-byte short IDs).
 2. **MTU boundaries**: Verifies `mtu` falls within `576..=65535`.
-3. **Bucket monotonic ordering**: Ensures `defense_buckets` contains strictly ascending values between 64 and 1500 bytes.
+3. **Bucket monotonic ordering**: Ensures `defense_buckets` contains strictly ascending values between 64 and 1420 bytes.
 4. **Root signature verification**: In mesh mode, verifies that `roots` is cryptographically signed by an anchor present in `ca_public`.
 5. **Port plausibility**: Warns if a listen address uses a fingerprinted VPN port (51820, 1194, 500, etc.). (The 8443 fallback is separate: it happens at bind time, only for an auto-selected port, see above.)
 
@@ -1214,7 +1212,7 @@ The reload runs on the daemon's next tick (within about 10 ms), and several sign
 - A set `fec_preset` / `fec_redundancy`, the default `kem`, `learn_address` and `nat_port_prediction`.
 - `device_name` (a changed name; a removed one keeps the running name until a restart), `network_name` and `dns_suffix`.
 - `dns_mode`, `split_dns`, `dns_allow_cidrs` and `control_accept_split_dns`, while the DNS stub is running. Starting or stopping the stub, and `dns_listen`, need a restart.
-- DAITA: `traffic_defense`, `daita_padding`, `defense_buckets`, `defense_cover_interval_ms`, `defense_cover_burst_max`, `defense_jitter_max_ms`, `cover_traffic_ms`.
+- DAITA: `traffic_defense`, `daita_padding`, `defense_buckets`, `defense_cover_interval_ms`, `defense_cover_burst_max`, `defense_jitter_max_ms`, `cover_traffic_ms`. A defence the running daemon cannot run (an enabled one without `obf_psk` at start, or over `transport=quic|tls`) is not applied: the reload lists it as skipped, with the reason.
 
 **Refused by a reload** (the reload fails; restart to change them): `local_private`, `local_public`, `device`, the `listen` port, `control_read` / `control_operate` / `control_admin`, and in a mesh the `cert=` path and `threshold_ca_server`.
 
@@ -1238,7 +1236,7 @@ yipctl peers
 yipctl nat
 
 # Dynamically add a new peer at runtime
-yipctl peer add <PUBLIC_KEY_HEX> 203.0.113.25:443 raw
+yipctl peer add <PUBLIC_KEY_HEX> 203.0.113.25:443
 
 # Dynamically remove a peer
 yipctl peer rm <PUBLIC_KEY_HEX>
@@ -1264,7 +1262,7 @@ Each command needs one of three roles; a higher role includes the lower ones.
 |------|----------|-----------------|
 | `read` | status, peers, routes, topology, metrics, FEC/DAITA/split-tunnel/XDP status, config, telemetry | the `yip` group |
 | `operate` | FEC, DAITA and split-tunnel settings, `ping`, `trace`, crypto counters | the `yip-operators` group |
-| `admin` | add/remove peers, transports, tickets, certificate renewal, rekey, XDP mode, `reload` | nobody |
+| `admin` | add/remove peers, tickets, certificate renewal, rekey, `reload`, `xdp set` (`peer set-transport` is refused for everyone) | nobody |
 
 Root and the user `yipd` runs as hold every role. Change who holds one in the
 config (each replaces that role's default; empty or `none` grants it to nobody):

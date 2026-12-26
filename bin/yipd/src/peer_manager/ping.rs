@@ -1009,20 +1009,8 @@ mod tests {
             pm.peer_stats().into_iter().map(|s| s.transport).collect()
         };
         assert_eq!(shown(&pm), ["Direct UDP", "Relay", "None"]);
-        // A set-transport label does not hide the real path.
-        for pk in [[31u8; 32], [32; 32], [33; 32]] {
-            pm.set_peer_transport(&pk, "tls".into());
-        }
-        assert_eq!(
-            shown(&pm),
-            [
-                "Direct UDP (set: tls)",
-                "Relay (set: tls)",
-                "None (set: tls)"
-            ]
-        );
         pm.set_carrier(Some("QUIC"));
-        assert_eq!(shown(&pm)[0], "QUIC (set: tls)");
+        assert_eq!(shown(&pm)[0], "QUIC");
     }
 
     #[test]
