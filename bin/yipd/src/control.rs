@@ -3616,22 +3616,26 @@ pub fn fec_status(query: &mut Query<'_>, json: bool, out: &mut dyn Write) -> Res
                 writeln!(out, "  Symbols Transmitted: {total_symbols_tx}")?;
                 if let Some(a) = &adaptive {
                     // Repair and retransmitted symbols: all FEC and ARQ add.
-                    let extra = a.repair_symbols_tx.saturating_add(a.retransmit_symbols_tx);
-                    let overhead = if a.source_symbols_tx > 0 {
-                        format!("{:.1}%", extra as f64 * 100.0 / a.source_symbols_tx as f64)
-                    } else {
-                        "—".to_string()
+                    // Without the second the sum is unknown, not lower.
+                    let extra = a
+                        .retransmit_symbols_tx
+                        .map(|n| a.repair_symbols_tx.saturating_add(n));
+                    let overhead = match extra {
+                        None => "unknown".to_string(),
+                        Some(n) if a.source_symbols_tx > 0 => {
+                            format!("{:.1}%", n as f64 * 100.0 / a.source_symbols_tx as f64)
+                        }
+                        Some(_) => "—".to_string(),
                     };
+                    let retransmitted = a
+                        .retransmit_symbols_tx
+                        .map_or_else(|| "unknown".to_string(), |n| n.to_string());
                     writeln!(
                         out,
-                        "  Repair Overhead:     {overhead} ({} repair + {} retransmitted / {} source symbols)",
-                        a.repair_symbols_tx, a.retransmit_symbols_tx, a.source_symbols_tx
+                        "  Repair Overhead:     {overhead} ({} repair + {retransmitted} retransmitted / {} source symbols)",
+                        a.repair_symbols_tx, a.source_symbols_tx
                     )?;
-                    writeln!(
-                        out,
-                        "  Retransmitted:       {} symbols (ARQ)",
-                        a.retransmit_symbols_tx
-                    )?;
+                    writeln!(out, "  Retransmitted:       {retransmitted} symbols (ARQ)")?;
                     // #560: how many packets those resends were for.
                     let resent = a
                         .retransmits_tx
@@ -7343,31 +7347,32 @@ mod tests {
     /// source symbols, and a dash rather than NaN before any were sent.
     #[test]
     fn fec_status_prints_the_adaptive_repair_overhead() {
-        let render = |source: u64, repair: u64, proactive: bool| -> String {
-            let mut q = |_| {
-                Ok(ControlResponse::FecStatus {
-                    ok: true,
-                    preset: "adaptive".into(),
-                    redundancy_pct: 12,
-                    total_symbols_tx: source + repair,
-                    recovered_symbols_rx: 0,
-                    unrecoverable_burst_drops: 0,
-                    loss_recovery_rate_pct: None,
-                    adaptive: Some(yip_proto::control::FecAdaptiveStatus {
-                        source_symbols_tx: source,
-                        repair_symbols_tx: repair,
-                        retransmits_tx: proactive.then_some(5),
-                        bulk_raw_loss_pct: 1.5,
-                        bulk_proactive: proactive,
-                        retransmit_symbols_tx: 3,
-                    }),
-                })
+        let render =
+            |source: u64, repair: u64, proactive: bool, retransmitted: Option<u64>| -> String {
+                let mut q = |_| {
+                    Ok(ControlResponse::FecStatus {
+                        ok: true,
+                        preset: "adaptive".into(),
+                        redundancy_pct: 12,
+                        total_symbols_tx: source + repair,
+                        recovered_symbols_rx: 0,
+                        unrecoverable_burst_drops: 0,
+                        loss_recovery_rate_pct: None,
+                        adaptive: Some(yip_proto::control::FecAdaptiveStatus {
+                            source_symbols_tx: source,
+                            repair_symbols_tx: repair,
+                            retransmits_tx: proactive.then_some(5),
+                            bulk_raw_loss_pct: 1.5,
+                            bulk_proactive: proactive,
+                            retransmit_symbols_tx: retransmitted,
+                        }),
+                    })
+                };
+                let mut out = Vec::new();
+                fec_status(&mut q, false, &mut out).unwrap();
+                String::from_utf8(out).unwrap()
             };
-            let mut out = Vec::new();
-            fec_status(&mut q, false, &mut out).unwrap();
-            String::from_utf8(out).unwrap()
-        };
-        let text = render(8, 1, true);
+        let text = render(8, 1, true, Some(3));
         assert!(
             text.contains(
                 "Repair Overhead:     50.0% (1 repair + 3 retransmitted / 8 source symbols)"
@@ -7384,7 +7389,7 @@ mod tests {
             text.contains("ARQ Resends:         5 lost packets resent"),
             "{text}"
         );
-        let text = render(0, 0, false);
+        let text = render(0, 0, false, Some(3));
         // An older daemon does not report resends.
         assert!(text.contains("ARQ Resends:         unknown"), "{text}");
         assert!(
@@ -7397,6 +7402,13 @@ mod tests {
         assert!(text.contains("Loss Recovery Rate:  n/a"), "{text}");
         assert!(!text.contains("100.0%"), "{text}");
         assert!(!text.contains("K/M"), "{text}");
+        // A daemon that does not count the symbols: unknown, not 0.
+        let text = render(8, 1, false, None);
+        assert!(
+            text.contains("Repair Overhead:     unknown (1 repair + unknown retransmitted"),
+            "{text}"
+        );
+        assert!(text.contains("Retransmitted:       unknown"), "{text}");
     }
 
     #[test]

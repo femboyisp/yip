@@ -33,13 +33,12 @@ impl ShardStatus {
         let (a, b) = (&mut self.fec_adaptive, &o.fec_adaptive);
         a.source_symbols_tx = a.source_symbols_tx.saturating_add(b.source_symbols_tx);
         a.repair_symbols_tx = a.repair_symbols_tx.saturating_add(b.repair_symbols_tx);
-        a.retransmits_tx = match (a.retransmits_tx, b.retransmits_tx) {
+        let sum = |x: Option<u64>, y: Option<u64>| match (x, y) {
             (Some(x), Some(y)) => Some(x.saturating_add(y)),
             (x, y) => x.or(y),
         };
-        a.retransmit_symbols_tx = a
-            .retransmit_symbols_tx
-            .saturating_add(b.retransmit_symbols_tx);
+        a.retransmits_tx = sum(a.retransmits_tx, b.retransmits_tx);
+        a.retransmit_symbols_tx = sum(a.retransmit_symbols_tx, b.retransmit_symbols_tx);
         a.bulk_raw_loss_pct = a.bulk_raw_loss_pct.max(b.bulk_raw_loss_pct);
         a.bulk_proactive |= b.bulk_proactive;
         let (a, b) = (&mut self.daita, &o.daita);
@@ -2084,7 +2083,7 @@ mod tests {
                 repair_symbols_tx: 5,
                 bulk_raw_loss_pct: 6.0,
                 bulk_proactive: false,
-                retransmit_symbols_tx: 7,
+                retransmit_symbols_tx: Some(7),
                 retransmits_tx: Some(8),
             },
             ..Default::default()
@@ -2098,7 +2097,7 @@ mod tests {
                 repair_symbols_tx: 50,
                 bulk_raw_loss_pct: 3.0,
                 bulk_proactive: true,
-                retransmit_symbols_tx: 70,
+                retransmit_symbols_tx: Some(70),
                 retransmits_tx: Some(80),
             },
             ..Default::default()
@@ -2114,7 +2113,7 @@ mod tests {
                 a.fec_adaptive.repair_symbols_tx,
                 a.fec_adaptive.retransmit_symbols_tx
             ),
-            (44, 55, 77)
+            (44, 55, Some(77))
         );
         assert_eq!(a.fec_adaptive.retransmits_tx, Some(88));
         assert!((a.fec_adaptive.bulk_raw_loss_pct - 6.0).abs() < f32::EPSILON);

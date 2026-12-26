@@ -576,10 +576,10 @@ pub struct FecAdaptiveStatus {
     /// Whether any peer's Bulk class is sending copies of every packet up front.
     pub bulk_proactive: bool,
     /// Symbols sent again in answer to the peer's NACKs (ARQ): with the repair
-    /// symbols, the rest of the wire cost beyond the source. Absent from
-    /// daemons before 0.3.0.
-    #[serde(default)]
-    pub retransmit_symbols_tx: u64,
+    /// symbols, the rest of the wire cost beyond the source. `None` from a
+    /// daemon that does not report it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retransmit_symbols_tx: Option<u64>,
 }
 
 /// A route left out of the kernel (see [`ControlResponse::Status`]).

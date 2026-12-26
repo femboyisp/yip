@@ -9684,6 +9684,7 @@ fn fec_adaptive_status_reads_established_peers() {
         empty,
         yip_proto::control::FecAdaptiveStatus {
             retransmits_tx: Some(0),
+            retransmit_symbols_tx: Some(0),
             ..Default::default()
         }
     );
@@ -9713,7 +9714,7 @@ fn fec_adaptive_status_reads_established_peers() {
         .note_retransmit_symbols(5);
     let own = epochs.fec_adaptive_status();
     assert!(own.source_symbols_tx > 0);
-    assert_eq!(own.retransmit_symbols_tx, 5);
+    assert_eq!(own.retransmit_symbols_tx, Some(5));
     let s = pm_a.fec_adaptive_status();
     assert!(s.bulk_proactive);
     assert_eq!(s, own);
@@ -9785,6 +9786,63 @@ fn owed_copies_leave_at_the_end_of_a_burst_or_on_the_tick() {
     // Nothing owed: the end of a burst adds nothing.
     pm.finish_tun(500, &mut out);
     assert_eq!(out.len(), 2);
+
+    // A relayed peer's copy goes through the relay, as its packet did.
+    let relay: SocketAddr = "192.0.2.9:51820".parse().unwrap();
+    pm.rdv_server_addrs = vec![relay];
+    pm.peers[0].relay = true;
+    let mut out = Vec::new();
+    pm.on_tun_into(&pkt, 600, &mut out);
+    assert_eq!(out.len(), 1);
+    assert_eq!(out[0].dst, relay);
+    assert!(pm.copies_owed());
+    pm.finish_tun(600 + ONE_COPY, &mut out);
+    assert_eq!(out.len(), 2);
+    assert_eq!(out[1].dst, relay);
+    assert_eq!(out[1].bytes[0], out[0].bytes[0], "wrapped alike");
+    assert_eq!(out[1].bytes.len(), out[0].bytes.len());
+}
+
+/// A confirmed rekey on a worker shard keeps the loss its controllers
+/// measured, and `fec off` reaches the old epoch, which still answers NACKs.
+#[test]
+fn a_worker_rekey_keeps_the_measured_loss_and_off_reaches_every_epoch() {
+    let peer_pk = [2u8; 32];
+    let (mut pm, _tag, ep) = pm_with_established_peer([1u8; 32], peer_pk, u64::MAX);
+    let loss = |pm: &PeerManager| pm.fec_adaptive_status().bulk_raw_loss_pct;
+    let fresh = loss(&pm);
+    let PeerSessionState::Established(ref mut epochs) = pm.peers[0].state else {
+        panic!("established");
+    };
+    for _ in 0..20 {
+        epochs.current_mut().transport_mut().observe_unprotected(
+            yip_transport::FlowClass::Bulk,
+            20,
+            100,
+        );
+    }
+    let measured = loss(&pm);
+    assert!(measured > fresh + 1.0, "{measured} over {fresh}");
+    pm.install_epoch(
+        &peer_pk,
+        established_for_test(3),
+        Some(ep),
+        1_000,
+        true,
+        false,
+    );
+    assert!((loss(&pm) - measured).abs() < 1e-3, "{}", loss(&pm));
+
+    let off = yip_proto::control::FecConfig {
+        preset: yip_proto::control::FecPreset::Off,
+        redundancy_pct: 0,
+    };
+    let PeerSessionState::Established(ref mut epochs) = pm.peers[0].state else {
+        panic!("established");
+    };
+    epochs.apply_fec_config(&off);
+    assert!(epochs.current().fec_off());
+    assert!(epochs.previous_mut().expect("in its grace").fec_off());
 }
 
 /// #547 review: in a pipeline batch the worker frames the batch's packets
@@ -10026,7 +10084,7 @@ fn fec_status_sums_every_shards_report() {
                 repair_symbols_tx: 90,
                 bulk_raw_loss_pct: 55.0,
                 bulk_proactive: true,
-                retransmit_symbols_tx: 9,
+                retransmit_symbols_tx: Some(9),
                 retransmits_tx: Some(4),
             },
             ..ShardStatus::default()
@@ -10060,7 +10118,7 @@ fn fec_status_sums_every_shards_report() {
             assert_eq!(a.repair_symbols_tx, own.fec_adaptive.repair_symbols_tx + 90);
             assert_eq!(
                 a.retransmit_symbols_tx,
-                own.fec_adaptive.retransmit_symbols_tx + 9
+                own.fec_adaptive.retransmit_symbols_tx.map(|n| n + 9)
             );
             assert!((a.bulk_raw_loss_pct - 55.0).abs() < 1e-6);
             assert!(a.bulk_proactive);

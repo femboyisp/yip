@@ -212,6 +212,10 @@ impl EpochSet {
         if let Some(ref mut n) = self.next {
             n.dp.apply_fec_config(config);
         }
+        // During its grace the old epoch still answers NACKs.
+        if let Some(ref mut p) = self.previous {
+            p.apply_fec_config(config);
+        }
     }
 
     pub fn total_symbols_tx(&self) -> u64 {

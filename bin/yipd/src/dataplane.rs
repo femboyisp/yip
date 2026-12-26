@@ -1340,7 +1340,7 @@ impl DataPlane {
             retransmits_tx: Some(self.arq_retx_count),
             bulk_raw_loss_pct: (self.transport.bulk_raw_loss() * 100.0) as f32,
             bulk_proactive: self.transport.bulk_proactive(),
-            retransmit_symbols_tx: self.transport.retransmit_symbols(),
+            retransmit_symbols_tx: Some(self.transport.retransmit_symbols()),
         }
     }
 
@@ -5892,16 +5892,19 @@ mod tests {
     /// alone, with no repair symbol; with FEC on it carries one.
     #[test]
     fn a_resend_under_fec_off_carries_no_repair_symbol() {
-        let resent = |off: bool| -> usize {
+        // Datagrams resent, and whether a copy is owed besides.
+        let resent = |off: bool, len: u16| -> (usize, bool) {
             let (mut a, mut b) = dataplane_pair(TunnelMode::L3Tun, false);
             if off {
                 a.transport.set_fec_off();
             }
-            let mut p = vec![7u8; 1200];
+            let mut p = vec![7u8; usize::from(len)];
             p[0] = 0x45;
-            p[2..4].copy_from_slice(&1200u16.to_be_bytes());
+            p[2..4].copy_from_slice(&len.to_be_bytes());
             p[9] = 6; // TCP: Bulk, with ARQ
             let dgs = a.on_tun_packet(&p, 0).to_vec();
+            // Past any copy of the packet itself.
+            a.take_copies(40, &mut Vec::new());
             let c0 = split_wire_counter(data_wire_counter(&dgs[0])).0;
             let report = yip_transport::LossReport {
                 delivered_count: 0,
@@ -5921,9 +5924,12 @@ mod tests {
                 _ => 0,
             };
             assert_eq!(a.fec_adaptive_status().retransmits_tx, Some(1));
-            n
+            (n, a.next_copy_due_ms().is_some())
         };
-        let (off, on) = (resent(true), resent(false));
+        // One symbol once sealed: on, the repair is a copy sent later.
+        assert_eq!(resent(true, 1150), (1, false), "off: no copy owed");
+        assert_eq!(resent(false, 1150), (1, true), "on: a copy owed");
+        let ((off, _), (on, _)) = (resent(true, 1200), resent(false, 1200));
         assert!(off >= 1, "resent");
         assert_eq!(
             on,

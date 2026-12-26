@@ -270,7 +270,7 @@ fn test_all_existing_control_response_variants_round_trip() {
                 retransmits_tx: Some(3),
                 bulk_raw_loss_pct: 1.5,
                 bulk_proactive: true,
-                retransmit_symbols_tx: 7,
+                retransmit_symbols_tx: Some(7),
             }),
         },
         ControlResponse::DaitaStatus {

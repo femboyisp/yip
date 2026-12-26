@@ -5493,7 +5493,8 @@ impl PeerManager {
             self.peers[idx].path.committed(path_kind);
             self.peers[idx].path_kind = Some(path_kind);
         }
-        let fec_config = self.fec_config;
+        // `new_dataplane` applied the FEC setting; a promoted epoch then takes
+        // over the controllers, and the loss they measured, of the old one.
         if let PeerSessionState::Established(ref mut epochs) = self.peers[idx].state {
             if confirmed {
                 epochs.promote_from_rekey(dp, now_ms);
@@ -5502,10 +5503,8 @@ impl PeerManager {
                 // handshake to match or resend.
                 epochs.install_next(dp, [0; 32], Vec::new(), now_ms);
             }
-            epochs.apply_fec_config(&fec_config);
         } else {
-            let mut epoch_set = Box::new(crate::epoch::EpochSet::new(dp, now_ms));
-            epoch_set.apply_fec_config(&fec_config);
+            let epoch_set = Box::new(crate::epoch::EpochSet::new(dp, now_ms));
             self.peers[idx].state = PeerSessionState::Established(epoch_set);
         }
     }
@@ -5550,6 +5549,7 @@ impl PeerManager {
     fn local_fec_adaptive_status(&self) -> yip_proto::control::FecAdaptiveStatus {
         let mut out = yip_proto::control::FecAdaptiveStatus {
             retransmits_tx: Some(0),
+            retransmit_symbols_tx: Some(0),
             ..Default::default()
         };
         for peer in &self.peers {
@@ -5564,9 +5564,11 @@ impl PeerManager {
                 );
                 out.bulk_raw_loss_pct = out.bulk_raw_loss_pct.max(s.bulk_raw_loss_pct);
                 out.bulk_proactive |= s.bulk_proactive;
-                out.retransmit_symbols_tx = out
-                    .retransmit_symbols_tx
-                    .saturating_add(s.retransmit_symbols_tx);
+                out.retransmit_symbols_tx = Some(
+                    out.retransmit_symbols_tx
+                        .unwrap_or(0)
+                        .saturating_add(s.retransmit_symbols_tx.unwrap_or(0)),
+                );
             }
         }
         out
