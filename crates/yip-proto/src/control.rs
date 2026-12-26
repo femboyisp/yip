@@ -123,6 +123,9 @@ pub const COMMAND_NAMES: &[&str] = &[
     "create_ticket",
     "reload",
     "get_config",
+    "bert_start",
+    "bert_status",
+    "bert_stop",
     "rename",
     "dns_status",
     "dns_lookup",
@@ -267,6 +270,39 @@ pub enum ControlCmd {
     },
     #[serde(rename = "get_config")]
     GetConfig,
+    /// Start a bit error rate test towards `peer` (#557): this node sends a
+    /// PRBS test stream, the peer counts errors and reports back. The peer
+    /// must allow it (`bert_allow=true`). Unset fields take the defaults
+    /// ([`BERT_DEFAULT_RATE_KBPS`] and so on). Answered at once with the
+    /// new test's [`ControlResponse::Bert`]; poll [`ControlCmd::BertStatus`].
+    #[serde(rename = "bert_start")]
+    BertStart {
+        /// Public key (hex), mesh address or alias.
+        peer: String,
+        #[serde(default)]
+        pattern: Option<crate::bert::BertPattern>,
+        #[serde(default)]
+        transport: Option<crate::bert::BertTransport>,
+        #[serde(default)]
+        rate_kbps: Option<u32>,
+        #[serde(default)]
+        duration_secs: Option<u32>,
+        #[serde(default)]
+        payload_len: Option<u16>,
+    },
+    /// A test's state and, once done, its report. `id` unset: the latest.
+    #[serde(rename = "bert_status")]
+    BertStatus {
+        #[serde(default)]
+        id: Option<String>,
+    },
+    /// Stop a bit error rate test on this node, as sender or receiver: test
+    /// `id`, or with none the one running.
+    #[serde(rename = "bert_stop")]
+    BertStop {
+        #[serde(default)]
+        id: Option<String>,
+    },
     /// Rename this node's local device name (admin tier, #383).
     #[serde(rename = "rename")]
     Rename { name: String },
@@ -280,6 +316,13 @@ pub enum ControlCmd {
     #[serde(rename = "mdns_status")]
     MdnsStatus,
 }
+
+/// `bert_start`'s rate when none is given, kbit/s.
+pub const BERT_DEFAULT_RATE_KBPS: u32 = 2_000;
+/// `bert_start`'s duration when none is given, seconds.
+pub const BERT_DEFAULT_DURATION_SECS: u32 = 10;
+/// `bert_start`'s UDP payload size when none is given, bytes.
+pub const BERT_DEFAULT_PAYLOAD_LEN: u16 = 1200;
 
 /// How much power a control command needs, lowest first. A peer granted a
 /// tier may run every command at or below it.
@@ -325,6 +368,7 @@ impl ControlCmd {
             | Self::GetMetrics { .. }
             | Self::GetXdpStatus
             | Self::GetConfig
+            | Self::BertStatus { .. }
             | Self::DnsStatus
             | Self::DnsLookup { .. }
             | Self::MdnsStatus => ControlTier::Read,
@@ -342,6 +386,8 @@ impl ControlCmd {
             | Self::SetXdpMode { .. }
             | Self::CreateTicket { .. }
             | Self::Reload { .. }
+            | Self::BertStart { .. }
+            | Self::BertStop { .. }
             | Self::Rename { .. } => ControlTier::Admin,
         }
     }
@@ -466,6 +512,13 @@ pub enum ControlResponse {
     Telemetry {
         ok: bool,
         telemetry: TelemetryFrame,
+    },
+    /// A bit error rate test (#557), from `bert_start` or `bert_status`.
+    /// Before the variants whose fields are all optional, so that the
+    /// untagged decoder picks it by its `bert` field.
+    Bert {
+        ok: bool,
+        bert: crate::bert::BertStatus,
     },
     /// The version a [`ControlCmd::Hello`] settled on.
     Hello {
@@ -1456,7 +1509,65 @@ mod tests {
     /// (a newer one) as `failed` too.
     #[test]
     fn responses_round_trip_and_error_codes_degrade() {
+        let bert_params = crate::bert::BertParams {
+            pattern: crate::bert::BertPattern::Prbs31,
+            transport: crate::bert::BertTransport::ZeroChecksum,
+            rate_kbps: 2000,
+            duration_ms: 10_000,
+            payload_len: 1200,
+        };
         for resp in [
+            ControlResponse::Bert {
+                ok: true,
+                bert: crate::bert::BertStatus {
+                    id: "00112233aabbccdd".into(),
+                    peer: "ab".repeat(32),
+                    phase: crate::bert::BertPhase::Done,
+                    params: bert_params,
+                    packets_sent: 10,
+                    error: None,
+                    report: Some(crate::bert::BertReport {
+                        params: bert_params,
+                        packets_sent: Some(10),
+                        packets_received: 9,
+                        packets_lost: 1,
+                        packets_errored: 1,
+                        packets_header_errored: 0,
+                        packets_duplicate: 0,
+                        packets_reordered: 0,
+                        bits_tested: 84_000,
+                        bit_errors: 2,
+                        ber: 2.0 / 84_000.0,
+                        ber_lower_95: 0.5,
+                        ber_upper_95: 1.5,
+                        errors_per_packet: crate::bert::BertErrorHistogram {
+                            two_to_seven: 1,
+                            ..Default::default()
+                        },
+                        seconds: 1,
+                        errored_seconds: 1,
+                        severely_errored_seconds: 0,
+                        bursts: 1,
+                        max_burst_bits: 2,
+                        nic: vec![],
+                        nic_counters_read: true,
+                        sender_elapsed_ms: Some(1000),
+                        packets_send_errors: Some(0),
+                    }),
+                },
+            },
+            ControlResponse::Bert {
+                ok: true,
+                bert: crate::bert::BertStatus {
+                    id: "1".into(),
+                    peer: "p".into(),
+                    phase: crate::bert::BertPhase::Failed,
+                    params: bert_params,
+                    packets_sent: 0,
+                    error: Some("refused".into()),
+                    report: None,
+                },
+            },
             ControlResponse::Hello {
                 ok: true,
                 protocol_version: 1,
@@ -1573,7 +1684,7 @@ mod tests {
             }
         }
         assert!(serde_json::from_str::<ControlCmd>(r#"{"cmd":"no_such"}"#).is_err());
-        assert_eq!(COMMAND_NAMES.len(), 32);
+        assert_eq!(COMMAND_NAMES.len(), 35);
         for cmd in [
             ControlCmd::Status,
             ControlCmd::ListPeers,
@@ -1607,6 +1718,7 @@ mod tests {
             r#"{"cmd":"hello","min_version":1,"max_version":1}"#,
             r#"{"cmd":"status"}"#,
             r#"{"cmd":"get_config"}"#,
+            r#"{"cmd":"bert_status"}"#,
             r#"{"cmd":"dns_status"}"#,
             r#"{"cmd":"dns_lookup","name":"laptop"}"#,
             r#"{"cmd":"mdns_status"}"#,
@@ -1632,6 +1744,8 @@ mod tests {
             r#"{"cmd":"set_xdp_mode","mode":"off"}"#,
             r#"{"cmd":"create_ticket"}"#,
             r#"{"cmd":"reload"}"#,
+            r#"{"cmd":"bert_start","peer":"x"}"#,
+            r#"{"cmd":"bert_stop"}"#,
             r#"{"cmd":"rename","name":"laptop"}"#,
         ] {
             assert_eq!(tier(json), ControlTier::Admin, "{json}");

@@ -412,6 +412,40 @@ sees yipd's GSO batches whole. Notes:
   the kernel's netem duplication path; that path has changed across kernel
   versions. If tc rejects it, the run fails instead of measuring something else.
 
+Corruption against drops (#557): `PROFILES=per` runs four pairs at the same
+packet error rate, each corruption profile beside a loss profile:
+
+| pair | corruption | drops |
+|---|---|---|
+| 0.01% | `corrupt-0.01`: `delay 5ms corrupt 0.01%` | `loss-0.01`: `delay 5ms loss 0.01%` |
+| 0.1% | `corrupt-0.1`: `delay 5ms corrupt 0.1%` | `loss-0.1`: `delay 5ms loss 0.1%` |
+| 1% | `corrupt-1`: `delay 5ms corrupt 1%` | `loss-1`: `delay 5ms loss 1%` |
+| 1%, correlated | `corrupt-1-corr`: `delay 5ms corrupt 1% 25%` | `loss-1-corr`: `delay 5ms loss 1% 25%` |
+
+`corrupt` flips one bit of a packet, which the receiver's UDP checksum (or,
+failing that, the tunnel's AEAD) turns into the loss of that packet, so the pairs compare what the same packet error rate
+costs yip (goodput, FEC symbols, recoveries, ARQ retransmits) when it comes
+from bit errors and when it comes from drops. netem treats a UDP GSO send as
+one packet (`loss` drops all its datagrams, `corrupt` damages one), so `per`
+starts yipd with `YIP_UDP_GSO=off`, which sends each datagram on its own. netem's
+correlated draw does not keep the marginal rate at 1%, so the correlated pair
+is compared on measured rates only. `PROFILES=all` runs both sets (the
+default set with GSO on unless `YIP_UDP_GSO` says otherwise); the report states
+the GSO setting.
+
+Before the runs on each profile without a tbf, the yip contender checks the
+emulated link with `yipd bert` from B to A (`BERT_CHECK=1`; `BERT_RATE_KBPS`,
+`BERT_DURATION`, `BERT_SIZE`). Under `corrupt p` the expected payload BER is
+p / (8 x frame bytes), since netem flips one bit anywhere in the Ethernet frame.
+The run fails if the measured bit errors are outside a 99.9% interval of that,
+or if a profile without corruption shows any bit errors or header-errored
+packets. The pair table shows that measured packet error rate on yip's rows
+only: the other contenders' links were not measured, so their rows say N/A.
+`YIP_UDP_GSO=off` is yipd's switch; other contenders keep their own
+segmentation. Where fewer than 10 errors are
+expected (`corrupt-0.01` at the default stream), the row says "weak": the
+check cannot tell a right rate from none there.
+
 Per profile and contender the script runs ping, `iperf3 -P 1/4/8` and an scp
 copy (checked byte for byte). For each run it records:
 
@@ -435,6 +469,7 @@ reported, not asserted. The run fails only if:
 - tc rejects a profile;
 - yip's scp copy times out;
 - a copy arrives corrupted.
+- the `yipd bert` check fails or does not see the configured corruption.
 
 ```sh
 # yip vs kernel WireGuard, all profiles (root required):
@@ -447,7 +482,7 @@ sudo PROFILES="lte wifi-lossy" CONTENDERS="yip wireguard nebula" STREAMS="1 8" S
 CI: the `chaos-benchmark` workflow runs it weekly, on pull requests that touch
 the script or its libraries, and on demand (`workflow_dispatch` takes
 `profiles`, `contenders` and `scp_size_mb`), and uploads the `chaos-telemetry`
-artifact. It is not a required check.
+artifact. A second step runs `PROFILES=per` with GSO off. It is not a required check.
 
 ## Real-world WAN benchmarks (Cloud / VPS Multi-Region)
 

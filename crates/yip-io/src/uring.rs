@@ -370,7 +370,7 @@ impl UringDriver {
             active: false,
             pending_gso: Vec::with_capacity(MAX_PENDING_GSO_DATAGRAMS),
             ext_arg,
-            gso_enabled: true,
+            gso_enabled: crate::gso::udp_gso_allowed(),
             recv_errors: RecvErrors::new(),
             started: Instant::now(),
             dropped_sends: 0,

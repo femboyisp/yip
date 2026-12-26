@@ -4,6 +4,19 @@
 //! object (same `fate`) and must never mix destinations.
 use crate::poll::EgressDatagram;
 
+/// Whether UDP GSO may be used: unless `YIP_UDP_GSO=off` (read once).
+///
+/// netem and other qdiscs see a `UDP_SEGMENT` send as one packet: `loss`
+/// drops all of its datagrams at once, while `corrupt` damages one of them.
+/// Turning GSO off makes each datagram its own packet, so a benchmark can
+/// compare loss and corruption at the same datagram error rate (#557).
+pub(crate) fn udp_gso_allowed() -> bool {
+    static ALLOWED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ALLOWED.get_or_init(|| {
+        std::env::var_os("YIP_UDP_GSO").is_none_or(|v| !v.eq_ignore_ascii_case("off"))
+    })
+}
+
 /// Largest UDP payload the kernel accepts in one datagram.
 pub(crate) const MAX_UDP_PAYLOAD: usize = 65_507;
 /// Cap on segments coalesced into one `UDP_SEGMENT` send.

@@ -2720,6 +2720,7 @@ const YIPCTL_HELP: &str = "Usage: yipctl <COMMAND> [OPTIONS]\n\
     \x20 split     Inspect or configure split-tunnel bypass rules\n\
     \x20 top       Real-time ANSI telemetry dashboard\n\
     \x20 ping      Probe round-trip latency to a peer\n\
+    \x20 bert      Bit error rate test of the underlay path to a peer\n\
     \x20 trace     Show the hop to a peer and its measured round trip\n\
     \x20 peer      Dynamically add or remove peers\n\
     \x20 ticket    Generate or inspect network onboarding tickets and QR codes\n\
@@ -2781,6 +2782,7 @@ const HELP: &[(&str, &str)] = &[
          \x20 split     Inspect or configure split-tunnel bypass rules\n\
          \x20 top       Real-time ANSI telemetry dashboard\n\
          \x20 ping      Probe round-trip latency to a peer\n\
+         \x20 bert      Bit error rate test of the underlay path to a peer\n\
          \x20 trace     Show the hop to a peer and its measured round trip\n\
          \x20 peer      Dynamically add or remove peers\n\
          \x20 ticket    Generate or inspect network onboarding tickets and QR codes\n\

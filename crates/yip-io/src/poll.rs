@@ -647,7 +647,7 @@ pub struct GsoScratch {
 impl GsoScratch {
     pub fn new() -> Self {
         Self {
-            enabled: true,
+            enabled: crate::gso::udp_gso_allowed(),
             runs: Vec::with_capacity(MAX_DATAGRAM_BATCH),
             payload: Vec::new(),
             plain_indices: Vec::with_capacity(MAX_DATAGRAM_BATCH),
