@@ -140,7 +140,7 @@ jobs:
             [ -n "$pkg" ] || continue
             case " $MUTATED_PACKAGES " in
               *" $pkg "*)
-                if printf '%s\n' "$changed_files" | grep -q "^${dir}/"; then
+                if grep -q "^${dir}/" <<< "$changed_files"; then
                   pkg_args+=(--package "$pkg")
                 fi
                 ;;
@@ -152,7 +152,7 @@ jobs:
           fi
           # Log disk, memory and the biggest processes, so a runner that dies
           # mid-shard shows what ran out.
-          (while sleep 30; do
+          (set +euo pipefail; while sleep 30; do
             echo "res $(date +%T) disk $(df -h / | awk 'NR==2{print $4}') free" \
               "mem $(free -m | awk 'NR==2{print $7}')M" \
               "top $(ps -eo rss=,comm= --sort=-rss | head -3 | tr -s ' \n' ' ')"
