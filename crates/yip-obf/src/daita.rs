@@ -129,6 +129,10 @@ impl DaitaEngine {
         clippy::mem_forget,
         reason = "enum_map! macro expands to internal mem::forget"
     )]
+    #[expect(
+        clippy::expect_used,
+        reason = "test-only constructor with statically valid machine"
+    )]
     pub fn new_test_padding_on_tunnel_sent(timeout: Duration, now: Instant) -> Self {
         use enum_map::enum_map;
         use maybenot::action::Action;
@@ -192,6 +196,10 @@ impl DaitaEngine {
     #[expect(
         clippy::mem_forget,
         reason = "enum_map! macro expands to internal mem::forget"
+    )]
+    #[expect(
+        clippy::expect_used,
+        reason = "test-only constructor with statically valid machine"
     )]
     pub fn new_test_padding_on_timer(
         timer_delay: Duration,
@@ -278,6 +286,10 @@ impl DaitaEngine {
     #[expect(
         clippy::mem_forget,
         reason = "enum_map! macro expands to internal mem::forget"
+    )]
+    #[expect(
+        clippy::expect_used,
+        reason = "test-only constructor with statically valid machine"
     )]
     pub fn new_test_blocking_engine(duration: Duration, now: Instant) -> Self {
         use enum_map::enum_map;
