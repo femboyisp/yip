@@ -12,7 +12,7 @@ use yip_membership::{Record, RootSet};
 
 pub(super) const TEST_NET: [u8; 16] = [7u8; 16];
 
-pub(super) fn peer_cfg(tag_byte: u8, endpoint: &str) -> PeerConfig {
+pub(crate) fn peer_cfg(tag_byte: u8, endpoint: &str) -> PeerConfig {
     let dummy_priv = [tag_byte; 32];
     let (ek, _) = yip_crypto::derive_pq_keypair(&dummy_priv, yip_crypto::PqKemAlgorithm::MlKem768);
     peer_test_key_registry()
@@ -873,7 +873,7 @@ pub(super) fn relay_deliver(src_kp: &yip_crypto::Keypair, payload: Vec<u8>) -> V
 // `now_secs()`, not the loop's `now_ms`), so `verify_cert` accepts them
 // when the daemon runs today.
 
-pub(super) fn test_ca() -> SigningKey {
+pub(crate) fn test_ca() -> SigningKey {
     SigningKey::from_bytes(&[42u8; 32])
 }
 
@@ -905,7 +905,7 @@ pub(super) fn empty_roots() -> RootSet {
 
 /// A `Membership` for a node whose own data-plane key is `own_pub`, trusting
 /// `ca`, on `TEST_NET`, with no roots.
-pub(super) fn membership_for(ca: &SigningKey, own_pub: [u8; 32]) -> Membership {
+pub(crate) fn membership_for(ca: &SigningKey, own_pub: [u8; 32]) -> Membership {
     let ca_pub = ca.verifying_key().to_bytes();
     let own_sign = SigningKey::from_bytes(&[200u8; 32]);
     let own_cert = mk_cert(ca, own_pub, own_sign.verifying_key().to_bytes());

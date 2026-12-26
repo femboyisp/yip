@@ -556,20 +556,25 @@ fn a_peer_added_by_hand_has_its_route_until_it_is_removed() {
         pq_public_key: None,
     };
     let route = node_addr(&b).to_string() + "/128";
-    for transport in [None, Some("poll")] {
-        run(&mut pm, add(transport));
-        wait_for(&|| ip.has(&route));
-        // As after a reload.
-        pm.sync_kernel_routes();
-        assert!(pm
-            .ctrl_desired_routes()
-            .contains(&Route::v6(node_addr(&b), 128)));
-        let remove = crate::control::ControlCmd::RemovePeer {
-            public_key: hex(&b),
-        };
-        run(&mut pm, remove);
-        wait_for(&|| !ip.has(&route));
+    // A per-peer transport is refused before anything is added (#560): no
+    // peer, so no route.
+    match crate::control::dispatch_cmd(&mut pm, add(Some("poll")), "yip0", start) {
+        crate::control::ControlResponse::Err { .. } => {}
+        other => panic!("expected the transport refused, got {other:?}"),
     }
+    assert!(pm.index_of_pubkey(&b).is_none());
+    run(&mut pm, add(None));
+    wait_for(&|| ip.has(&route));
+    // As after a reload.
+    pm.sync_kernel_routes();
+    assert!(pm
+        .ctrl_desired_routes()
+        .contains(&Route::v6(node_addr(&b), 128)));
+    let remove = crate::control::ControlCmd::RemovePeer {
+        public_key: hex(&b),
+    };
+    run(&mut pm, remove);
+    wait_for(&|| !ip.has(&route));
 }
 
 /// With the mesh prefix routed, configured peers and the controller's keep a

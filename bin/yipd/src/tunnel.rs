@@ -801,6 +801,8 @@ pub(crate) fn configure_manager(
     // Enable anti-DPI obfuscation (3a) when the network `obf_psk` is configured.
     // `None` leaves the manager on the byte-identical 2a/2b/2c plaintext path.
     manager.set_obf_psk(config.obf_psk);
+    // What `yipctl daita set` is checked against (#559).
+    manager.set_transport_mode(config.transport);
     // quinn sizes QUIC datagrams itself: the raw-path MTU checks (#536,
     // #538) do not apply.
     manager.set_blackhole_check(config.transport != crate::config::TransportMode::Quic);
@@ -834,17 +836,16 @@ pub(crate) fn configure_manager(
         config.network_name.clone(),
         config.dns_suffix.clone(),
     );
-    // Opt-in idle cover traffic (3b Task 4): a no-op unless obf is also on
-    // (`PeerManager::tick_dispatch` gates cover emission on both).
     if let Some(allow) = config.allow_plaintext_gossip {
         manager.allow_plaintext_gossip = allow;
     }
     manager.set_bert_policy(config.bert);
     manager.set_bert_bind(config.listen);
-    manager.set_cover_traffic_ms(config.cover_traffic_ms);
     manager.set_kem(config.kem);
     manager.set_learn_address(config.learn_address);
     manager.set_nat_port_prediction(config.nat_port_prediction);
+    // Carries the legacy `cover_traffic_ms` too (folded in at parse): idle
+    // cover traffic, a no-op unless obf is also on (`tick_dispatch`).
     manager.set_traffic_defense(config.traffic_defense.clone());
     manager.set_cert_override(config.cert_override.clone());
     manager.set_accept_dns(config.accept_dns);
@@ -915,9 +916,8 @@ pub(crate) fn configure_manager(
     if owns_membership {
         manager.set_reload_signal(Some(&crate::peer_manager::SIGHUP));
     }
-    if let Some(mtu) = config.mtu {
-        manager.set_mtu(mtu);
-    }
+    // The MTU the device was given, also when the config names none.
+    manager.set_mtu(config.mtu.unwrap_or(DEFAULT_TUN_MTU));
     if let Some(fec) = config.fec {
         manager.set_fec_config(fec);
     }

@@ -483,7 +483,9 @@ fn a_controller_name_another_node_holds_reaches_no_peer() {
                 public_key: target(),
                 transport: "tls".into(),
             },
-            "unknown peer alias",
+            // The name reaches no peer; for a known one the command is
+            // refused anyway (#560).
+            "unknown peer",
         ),
         (
             ControlCmd::PingPeer {

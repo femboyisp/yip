@@ -48,6 +48,9 @@ const PROBE_INTERVAL_HIGH_LOSS: u32 = 1_024;
 pub struct AdaptiveController {
     ratio: f32,
     min_ratio: f32,
+    /// Highest ratio the controller may reach; 0.0 turns FEC off for the
+    /// class, adaptive raises and up-front copies included (#560).
+    max_ratio: f32,
     target_residual: f32,
     ewma_loss: f32,
     prev_loss: f32,
@@ -110,6 +113,7 @@ impl AdaptiveController {
     pub fn new_for(params: FlowParams) -> Self {
         Self {
             ratio: params.initial_repair_ratio,
+            max_ratio: 1.0,
             min_ratio: if params.arq {
                 0.0
             } else {
@@ -146,6 +150,9 @@ impl AdaptiveController {
     /// headroom); copies go out when the raw loss is high enough too.
     #[must_use]
     pub fn is_proactive(&self) -> bool {
+        if self.max_ratio <= f32::EPSILON {
+            return false;
+        }
         let forced = self.too_long_to_repair && self.raw_loss() >= PROACTIVE_DOUBLE_LOSS;
         (self.proactive || forced) && self.raw_loss() >= PROACTIVE_MIN_LOSS
     }
@@ -157,12 +164,25 @@ impl AdaptiveController {
 
     /// Dynamically override the current repair ratio.
     pub fn set_ratio(&mut self, ratio: f32) {
-        self.ratio = ratio.clamp(0.0, 1.0);
+        self.ratio = ratio.clamp(0.0, self.max_ratio);
+    }
+
+    /// Cap the ratio at `max_ratio` (0.0: no parity and no up-front copies,
+    /// whatever the loss). Lowers the current ratio and floor to fit.
+    pub fn set_max_ratio(&mut self, max_ratio: f32) {
+        self.max_ratio = max_ratio.clamp(0.0, 1.0);
+        self.ratio = self.ratio.min(self.max_ratio);
+        self.min_ratio = self.min_ratio.min(self.max_ratio);
+    }
+
+    /// The ratio's cap ([`Self::set_max_ratio`]).
+    pub fn max_ratio(&self) -> f32 {
+        self.max_ratio
     }
 
     /// Dynamically set the minimum ratio floor.
     pub fn set_min_ratio(&mut self, min_ratio: f32) {
-        self.min_ratio = min_ratio.clamp(0.0, 1.0);
+        self.min_ratio = min_ratio.clamp(0.0, self.max_ratio);
     }
 
     /// Set whether an ARQ class should protect each object up front once loss is
@@ -270,7 +290,10 @@ impl AdaptiveController {
                 target = (target + 0.05).min(1.0);
             }
 
-            self.ratio = (self.ratio * 0.95).max(target).max(self.min_ratio);
+            self.ratio = (self.ratio * 0.95)
+                .max(target)
+                .max(self.min_ratio)
+                .min(self.max_ratio);
         }
     }
 
@@ -338,7 +361,7 @@ impl AdaptiveController {
     /// - A non-ARQ class without one (`Default`) protects one-symbol objects once
     ///   loss is seen, up to `MAX_DUPLICATES_PER_SEC`.
     pub fn next_repair_count(&mut self, source_symbols: u32, now_ms: u64) -> u32 {
-        if source_symbols == 0 {
+        if source_symbols == 0 || self.max_ratio <= f32::EPSILON {
             return 0;
         }
         if self.arq {
@@ -407,6 +430,26 @@ mod tests {
             c.ratio() < high,
             "repair ratio decays toward minimum when clean"
         );
+    }
+
+    #[test]
+    fn a_zero_ceiling_sends_no_parity_or_copies_under_any_loss() {
+        // #560: FEC `off` used to be a floor of 0, which loss raised again.
+        for class in [FlowClass::Default, FlowClass::Bulk, FlowClass::Realtime] {
+            let mut c = AdaptiveController::new(class.params());
+            c.set_max_ratio(0.0);
+            c.set_proactive(true);
+            c.set_too_long_to_repair(true);
+            for _ in 0..20 {
+                c.observe_loss(0.30);
+                c.observe_unprotected(30, 100);
+            }
+            assert_eq!(c.ratio(), 0.0, "{class:?}");
+            for now in 0..100 {
+                assert_eq!(c.next_repair_count(1, now), 0, "{class:?}");
+                assert_eq!(c.next_repair_count(8, now), 0, "{class:?}");
+            }
+        }
     }
 
     #[test]

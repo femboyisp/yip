@@ -69,7 +69,22 @@ pub fn defense_preset_name(preset: yip_obf::TrafficDefensePreset) -> &'static st
     }
 }
 
+/// A FEC configuration's parity as `fec set`, `fec status` and `config`
+/// show it: `adaptive` and `off` pin no percentage (#560).
+pub fn fec_redundancy_label(cfg: &FecConfig) -> String {
+    match cfg.preset {
+        FecPreset::Adaptive if cfg.parity_floor_pct().is_none() => "adaptive".into(),
+        FecPreset::Off => "off".into(),
+        _ => format!("{}%", cfg.redundancy_pct),
+    }
+}
+
 /// Internal split-tunnel engine state with pre-parsed CIDR masks.
+///
+/// A packet the rules keep out of the tunnel is dropped and counted as
+/// blocked: yipd installs no route sending it out another interface
+/// (#559). Domain and application rules are not matched, so they are
+/// refused rather than stored.
 #[derive(Debug, Clone, Default)]
 pub struct SplitTunnelState {
     pub enabled: bool,
@@ -101,7 +116,73 @@ impl SplitTunnelState {
         false
     }
 
-    pub fn should_bypass(&self, ip: std::net::IpAddr) -> bool {
+    /// `self` with the given changes, checked as a whole (#559): nothing is
+    /// changed unless the result is valid. Refuses domain and application
+    /// rules (never matched) and an enabled include list with no CIDRs,
+    /// which would drop every packet. Empty lists clear.
+    pub fn with_changes(
+        &self,
+        enabled: Option<bool>,
+        mode: Option<SplitMode>,
+        cidrs: Option<Vec<String>>,
+        domains: Option<Vec<String>>,
+        apps: Option<Vec<String>>,
+    ) -> Result<Self, String> {
+        if enabled.is_none()
+            && mode.is_none()
+            && cidrs.is_none()
+            && domains.is_none()
+            && apps.is_none()
+        {
+            return Err("nothing to change: give --enable/--disable, --mode or --cidrs".into());
+        }
+        let mut next = self.clone();
+        if let Some(en) = enabled {
+            next.enabled = en;
+        }
+        if let Some(m) = mode {
+            next.mode = m;
+        }
+        if let Some(list) = cidrs {
+            next.parsed_cidrs = list
+                .iter()
+                .map(|c| parse_cidr(c))
+                .collect::<Result<_, _>>()?;
+            next.cidrs = list;
+        }
+        if domains.as_ref().is_some_and(|d| !d.is_empty()) {
+            return Err(
+                "split-tunnel domain rules are not supported yet: yipd does not match \
+                 packets by domain; use CIDRs"
+                    .into(),
+            );
+        }
+        if apps.as_ref().is_some_and(|a| !a.is_empty()) {
+            return Err(
+                "split-tunnel application rules are not supported yet: yipd does not \
+                 match packets by application; use CIDRs"
+                    .into(),
+            );
+        }
+        if let Some(d) = domains {
+            next.domains = d;
+        }
+        if let Some(a) = apps {
+            next.apps = a;
+        }
+        if next.enabled && next.mode == SplitMode::Include && next.parsed_cidrs.is_empty() {
+            return Err(
+                "split-tunnel include mode with no CIDRs would drop all traffic: \
+                 give --cidrs, or use exclude mode"
+                    .into(),
+            );
+        }
+        Ok(next)
+    }
+
+    /// Whether the rules keep a packet to `ip` out of the tunnel; such a
+    /// packet is dropped (#559).
+    pub fn should_block(&self, ip: std::net::IpAddr) -> bool {
         if !self.enabled {
             return false;
         }
@@ -111,9 +192,9 @@ impl SplitTunnelState {
         }
     }
 
-    pub fn record_bypassed(&mut self, bytes: u64) {
-        self.telemetry.bypassed_packets += 1;
-        self.telemetry.bypassed_bytes += bytes;
+    pub fn record_blocked(&mut self, bytes: u64) {
+        self.telemetry.blocked_packets += 1;
+        self.telemetry.blocked_bytes += bytes;
     }
 
     pub fn record_routed(&mut self, bytes: u64) {
@@ -225,6 +306,13 @@ impl XdpState {
     /// the state left untouched.
     pub fn set_mode(&self, mode_str: &str) -> Result<String, String> {
         let mode: XdpMode = mode_str.parse()?;
+        if matches!(mode, XdpMode::Offload) {
+            // `xdp_mode=offload` is refused at startup too: no restart advice.
+            return Err(
+                "xdp mode offload is not supported by any driver; use native, generic or auto"
+                    .to_string(),
+            );
+        }
         Err(format!(
             "xdp mode cannot be changed at runtime here: driver=xdp is not in use; set \
              driver=xdp and xdp_mode={mode} in the config and restart yipd"
@@ -1415,6 +1503,12 @@ pub fn dispatch_cmd(
                 device_name: pm.resolved_local_device_name(),
                 network_name: Some(pm.network_name().to_string()),
                 dns_suffix: Some(pm.dns_suffix().to_string()),
+                dns_enabled: Some(pm.dns_handle().is_some()),
+                // A handle exists also when binding the address failed.
+                dns_served: Some(
+                    pm.dns_handle()
+                        .is_some_and(|h| h.actual_listen_addr().is_some()),
+                ),
             }
         }
         ControlCmd::GetNatStatus => ControlResponse::NatStatus {
@@ -1472,11 +1566,8 @@ pub fn dispatch_cmd(
                 kem: None,
                 pq_public_key: parsed_pq_pk,
             };
-            let added = match transport {
-                Some(tr) => pm.add_peer_with_transport(cfg, Some(tr)),
-                None => pm.add_peer(cfg),
-            };
-            match added {
+            // A transport is refused before anything is added (#560).
+            match pm.add_peer_with_transport(cfg, transport) {
                 Ok(()) => {
                     // Operator-owned: the controller never takes it over.
                     pm.mark_operator_peer(pk);
@@ -1513,26 +1604,17 @@ pub fn dispatch_cmd(
                 Err(e) => ControlResponse::err(e),
             }
         }
-        ControlCmd::SetTransport {
-            public_key,
-            transport,
-        } => {
-            let pk = match crate::config::hex_to_32(&public_key) {
-                Ok(k) => k,
-                Err(_) => {
-                    if let Some(idx) = pm.find_peer_by_alias(&public_key) {
-                        pm.peer_pubkey(idx).expect("peer exists")
-                    } else {
-                        return ControlResponse::err(
-                            "invalid public_key hex or unknown peer alias",
-                        );
-                    }
-                }
+        // Only ever changed a status label (#560): refused, after saying
+        // whether the peer exists at all.
+        ControlCmd::SetTransport { public_key, .. } => {
+            let known = match crate::config::hex_to_32(&public_key) {
+                Ok(pk) => pm.peer_stats().iter().any(|p| p.public_key == pk),
+                Err(_) => pm.find_peer_by_alias(&public_key).is_some(),
             };
-            pm.set_peer_transport(&pk, transport);
-            ControlResponse::Ack {
-                ok: true,
-                message: "peer transport updated".into(),
+            if known {
+                ControlResponse::err(crate::peer_manager::PER_PEER_TRANSPORT_UNSUPPORTED)
+            } else {
+                ControlResponse::err(format!("unknown peer: {public_key}"))
             }
         }
         ControlCmd::CertStatus => {
@@ -1586,8 +1668,6 @@ pub fn dispatch_cmd(
                 ok: true,
                 preset: cfg.preset.to_string(),
                 redundancy_pct: cfg.redundancy_pct,
-                data_shards: cfg.data_shards,
-                parity_shards: cfg.parity_shards,
                 total_symbols_tx,
                 recovered_symbols_rx,
                 unrecoverable_burst_drops,
@@ -1601,48 +1681,34 @@ pub fn dispatch_cmd(
             data_shards,
             parity_shards,
         } => {
-            let mut current = pm.fec_config();
-            if let Some(p_str) = preset {
-                match p_str.parse::<FecPreset>() {
-                    Ok(p) => {
-                        current = p.default_config();
-                    }
-                    Err(e) => {
-                        return ControlResponse::err(e);
-                    }
-                }
+            // #560: the codec sizes each block from the object it carries;
+            // a fixed k or m was echoed back but never applied.
+            if data_shards.is_some() || parity_shards.is_some() {
+                return ControlResponse::err(
+                    "FEC data/parity shard counts (k, m) are not configurable: the codec \
+                     sizes each block itself; set the parity share with redundancy_pct",
+                );
             }
-            if let Some(pct) = redundancy_pct {
-                if pct > 100 {
-                    return ControlResponse::err("redundancy percentage must be between 0 and 100");
+            let preset = match preset.map(|p| p.parse::<FecPreset>()).transpose() {
+                Ok(p) => p,
+                Err(e) => return ControlResponse::err(e),
+            };
+            // #560: applied as asked, or refused with the reason.
+            let current = match FecConfig::from_request(preset, redundancy_pct) {
+                Ok(c) => c,
+                Err(e) => {
+                    return ControlResponse::err(format!("FEC configuration not changed: {e}"))
                 }
-                current.redundancy_pct = pct;
-                if current.preset != FecPreset::Custom && current.preset != FecPreset::Adaptive {
-                    current.preset = FecPreset::Custom;
-                }
-            }
-            if let Some(k) = data_shards {
-                if k == 0 {
-                    return ControlResponse::err("data shards (k) must be at least 1");
-                }
-                current.data_shards = k;
-                current.preset = FecPreset::Custom;
-            }
-            if let Some(m) = parity_shards {
-                current.parity_shards = m;
-                current.preset = FecPreset::Custom;
-            }
+            };
 
             pm.set_fec_config(current);
 
             ControlResponse::Ack {
                 ok: true,
                 message: format!(
-                    "FEC configuration updated: preset={}, redundancy={}%, k={}, m={}",
+                    "FEC configuration updated: preset={}, redundancy={}",
                     current.preset,
-                    current.redundancy_pct,
-                    current.data_shards,
-                    current.parity_shards
+                    fec_redundancy_label(&current),
                 ),
             }
         }
@@ -1660,6 +1726,7 @@ pub fn dispatch_cmd(
                 decoy_packets_tx: stats.decoy_packets_tx,
                 decoy_bytes_tx: stats.decoy_bytes_tx,
                 padding_ratio_pct: ratio,
+                shard_note: pm.daita_shard_note(),
             }
         }
         ControlCmd::SetDaitaConfig {
@@ -1669,35 +1736,45 @@ pub fn dispatch_cmd(
             cover_burst_max,
             jitter_max_ms,
         } => {
-            let mut current = pm.traffic_defense.clone();
-            if let Some(p_str) = preset {
-                match p_str.parse::<DaitaPreset>() {
-                    Ok(p) => {
-                        current = p.to_defense_config();
-                    }
-                    Err(e) => {
-                        return ControlResponse::err(e);
-                    }
+            let over = crate::config::DefenseOverrides {
+                // Given in any order on the command line; the config file
+                // must list them ascending.
+                buckets: buckets.map(|mut b| {
+                    b.sort_unstable();
+                    b
+                }),
+                cover_interval_ms,
+                cover_burst_max,
+                jitter_max_ms,
+            };
+            if preset.is_none() && over.is_empty() {
+                return ControlResponse::err(
+                    "DAITA configuration not changed: nothing to change (give a preset or an option)",
+                );
+            }
+            let (base, asked) = match preset.map(|p| p.parse::<DaitaPreset>()).transpose() {
+                Ok(Some(p)) => {
+                    let base = p.to_defense_config();
+                    let asked = base.is_enabled();
+                    (base, asked)
                 }
-            }
-            if let Some(b) = buckets {
-                let mut sorted = b;
-                sorted.sort_unstable();
-                current.buckets = sorted;
-            }
-            if let Some(civ) = cover_interval_ms {
-                current.cover_interval_ms = if civ == 0 { None } else { Some(civ) };
-            }
-            if let Some(bm) = cover_burst_max {
-                if bm == 0 {
-                    return ControlResponse::err("cover_burst_max must be at least 1");
+                // Buckets with no preset on a node without a defence: padding
+                // only, as in the config file (#567).
+                Ok(None) if !pm.traffic_defense.is_enabled() && over.buckets.is_some() => (
+                    crate::config::padding_only_defense(pm.traffic_defense.cover_interval_ms),
+                    true,
+                ),
+                Ok(None) => (pm.traffic_defense.clone(), pm.traffic_defense.is_enabled()),
+                Err(e) => return ControlResponse::err(e),
+            };
+            // #559: the config file's rule, against what this daemon runs:
+            // without obf_psk nothing pads or sends cover traffic.
+            let current = match pm.resolve_traffic_defense(base, asked, over) {
+                Ok(c) => c,
+                Err(e) => {
+                    return ControlResponse::err(format!("DAITA configuration not changed: {e}"))
                 }
-                current.cover_burst_max = bm;
-            }
-            if let Some(j) = jitter_max_ms {
-                current.jitter_max_ms = j;
-            }
-
+            };
             let summary = format!(
                 "preset={}, buckets={:?}, cover_interval={:?}, burst_max={}, jitter={}ms",
                 defense_preset_name(current.preset),
@@ -1710,7 +1787,12 @@ pub fn dispatch_cmd(
 
             ControlResponse::Ack {
                 ok: true,
-                message: format!("DAITA traffic defense configuration updated: {summary}"),
+                message: format!(
+                    "DAITA traffic defense configuration updated: {summary}{}",
+                    pm.daita_shard_note()
+                        .map(|n| format!(" ({n})"))
+                        .unwrap_or_default()
+                ),
             }
         }
         ControlCmd::GetRoutes => {
@@ -1730,8 +1812,8 @@ pub fn dispatch_cmd(
                 cidrs: cfg.cidrs,
                 domains: cfg.domains,
                 apps: cfg.apps,
-                bypassed_packets: telem.bypassed_packets,
-                bypassed_bytes: telem.bypassed_bytes,
+                blocked_packets: telem.blocked_packets,
+                blocked_bytes: telem.blocked_bytes,
                 overlay_packets: telem.overlay_packets,
                 overlay_bytes: telem.overlay_bytes,
             }
@@ -1757,7 +1839,8 @@ pub fn dispatch_cmd(
                 Ok(cfg) => ControlResponse::Ack {
                     ok: true,
                     message: format!(
-                        "split-tunnel configuration updated: enabled={}, mode={}, cidrs={}",
+                        "split-tunnel configuration updated: enabled={}, mode={}, cidrs={} \
+                         (traffic kept out of the tunnel is dropped, not routed elsewhere)",
                         cfg.enabled,
                         cfg.mode,
                         cfg.cidrs.len()
@@ -1817,9 +1900,14 @@ pub fn dispatch_cmd(
             route_mode,
             endpoint,
         } => {
-            let mut net_id = pm.network_id_hex();
+            // A ticket names the network to join: without one there is
+            // nothing to name, so refuse rather than invent `default` (#560).
+            let net_id = pm.network_id_hex();
             if net_id.is_empty() {
-                net_id = "default".to_string();
+                return ControlResponse::err(
+                    "cannot create a ticket: this node has no mesh network id \
+                     (no membership directory: configure network_id= and roots=)",
+                );
             }
             let net_name = name.unwrap_or_else(|| {
                 let pubkey = pm.local_pub_hex();
@@ -1898,10 +1986,21 @@ pub fn dispatch_cmd(
                 .max(start_time.elapsed().as_millis() as u64);
             match pm.rename_local(&name, now_ms) {
                 Ok((validated, dgs)) => {
+                    // Say who was told and for how long (#559): the name is
+                    // held in memory, and only a membership directory
+                    // announces it.
+                    let told = if pm.membership().is_some() {
+                        format!("announced to {} connected peer(s)", dgs.len())
+                    } else {
+                        "this node only (no membership directory to announce it)".to_string()
+                    };
                     pm.enqueue_tick_egress(dgs);
                     ControlResponse::Ack {
                         ok: true,
-                        message: format!("renamed local device to {validated}"),
+                        message: format!(
+                            "renamed local device to {validated}: {told}; until restart \
+                             (set device_name={validated} in the config to keep it)"
+                        ),
                     }
                 }
                 Err(e) => ControlResponse::err(e),
@@ -2000,7 +2099,7 @@ pub fn dispatch_cmd(
                         service_type: s.service_type,
                         instance: s.instance_name,
                         host: s.target.unwrap_or_default(),
-                        port: s.port.unwrap_or(0),
+                        port: s.port,
                         peer_node_id: s.peer.iter().map(|b| format!("{b:02x}")).collect(),
                     })
                     .collect();
@@ -2270,6 +2369,16 @@ pub fn sparkline(values: &[f64]) -> String {
         .collect()
 }
 
+/// What `status` adds after the DNS zone (#559): nothing when the resolver
+/// serves it, or when an older daemon does not say.
+fn dns_zone_note(enabled: Option<bool>, served: Option<bool>) -> &'static str {
+    match (enabled, served) {
+        (_, Some(true)) | (_, None) => "",
+        (Some(true), Some(false)) => " (not served: DNS is on but not listening, see the log)",
+        (_, Some(false)) => " (not served: DNS is off)",
+    }
+}
+
 /// One line per reason, its routes first.
 fn not_routed(routes: &[RouteNotInstalled]) -> Vec<String> {
     let mut by_reason: Vec<(&str, Vec<String>)> = Vec::new();
@@ -2309,6 +2418,8 @@ pub fn format_cli_status(resp: &ControlResponse) -> Result<String, &str> {
             device_name,
             network_name,
             dns_suffix,
+            dns_enabled,
+            dns_served,
         } => {
             if !ok {
                 return Err("daemon reported status error");
@@ -2321,7 +2432,9 @@ pub fn format_cli_status(resp: &ControlResponse) -> Result<String, &str> {
                 let _ = writeln!(out, "  Name:       \x1b[1m{name}\x1b[0m");
             }
             if let (Some(net), Some(suffix)) = (network_name, dns_suffix) {
-                let _ = writeln!(out, "  DNS Zone:   {net}.{suffix}");
+                // Only a running resolver serves the zone (#559).
+                let note = dns_zone_note(*dns_enabled, *dns_served);
+                let _ = writeln!(out, "  DNS Zone:   {net}.{suffix}{note}");
             }
             let _ = writeln!(out, "  Mesh IPv6:  \x1b[36m{node_addr}\x1b[0m");
             if let Some(ip4) = mesh_ipv4 {
@@ -3471,8 +3584,6 @@ pub fn fec_status(query: &mut Query<'_>, json: bool, out: &mut dyn Write) -> Res
             ok,
             preset,
             redundancy_pct,
-            data_shards,
-            parity_shards,
             total_symbols_tx,
             recovered_symbols_rx,
             unrecoverable_burst_drops,
@@ -3488,14 +3599,19 @@ pub fn fec_status(query: &mut Query<'_>, json: bool, out: &mut dyn Write) -> Res
                     "\x1b[1;38;5;208m●\x1b[0m \x1b[1mReed-Solomon FEC Controller\x1b[0m"
                 )?;
                 writeln!(out, "  Preset:              \x1b[1;36m{preset}\x1b[0m")?;
-                writeln!(
-                    out,
-                    "  Redundancy Ratio:    \x1b[1;32m{redundancy_pct}%\x1b[0m"
-                )?;
-                writeln!(
-                    out,
-                    "  Shards (K/M):        \x1b[1m{data_shards}\x1b[0m data / \x1b[1m{parity_shards}\x1b[0m parity"
-                )?;
+                // #560: stock adaptive pins nothing; its nominal 12% is no
+                // ratio. (An older daemon's adaptive with another figure
+                // does pin it, so that one is shown.)
+                let ratio = match preset.as_str() {
+                    "adaptive" if redundancy_pct == 12 => {
+                        "adaptive (follows measured loss)".to_string()
+                    }
+                    "off" => {
+                        "off (no parity and no copies; lost packets are still resent)".to_string()
+                    }
+                    _ => format!("{redundancy_pct}%"),
+                };
+                writeln!(out, "  Redundancy Ratio:    \x1b[1;32m{ratio}\x1b[0m")?;
                 writeln!(out, "  Symbols Transmitted: {total_symbols_tx}")?;
                 if let Some(a) = &adaptive {
                     let overhead = if a.source_symbols_tx > 0 {
@@ -3510,6 +3626,15 @@ pub fn fec_status(query: &mut Query<'_>, json: bool, out: &mut dyn Write) -> Res
                         out,
                         "  Repair Overhead:     {overhead} ({} repair / {} source symbols)",
                         a.repair_symbols_tx, a.source_symbols_tx
+                    )?;
+                    // #560: resends are wire traffic too, outside the
+                    // repair overhead above.
+                    let resent = a
+                        .retransmits_tx
+                        .map_or_else(|| "unknown".to_string(), |n| n.to_string());
+                    writeln!(
+                        out,
+                        "  ARQ Resends:         {resent} lost packets resent (not in the repair overhead)"
                     )?;
                     writeln!(out, "  Raw Loss (bulk):     {:.2}%", a.bulk_raw_loss_pct)?;
                     writeln!(
@@ -3531,10 +3656,13 @@ pub fn fec_status(query: &mut Query<'_>, json: bool, out: &mut dyn Write) -> Res
                         "\x1b[1;32m0\x1b[0m".to_string()
                     }
                 )?;
-                writeln!(
-                    out,
-                    "  Loss Recovery Rate:  \x1b[1;38;5;48m{loss_recovery_rate_pct:.1}%\x1b[0m"
-                )
+                match loss_recovery_rate_pct {
+                    Some(pct) => writeln!(
+                        out,
+                        "  Loss Recovery Rate:  \x1b[1;38;5;48m{pct:.1}%\x1b[0m"
+                    ),
+                    None => writeln!(out, "  Loss Recovery Rate:  n/a (no losses yet)"),
+                }
             };
             print().map_err(CliError::Write)
         }
@@ -3548,15 +3676,11 @@ pub fn run_cli_fec_set(
     socket_path: &Path,
     preset: Option<String>,
     redundancy_pct: Option<u8>,
-    data_shards: Option<usize>,
-    parity_shards: Option<usize>,
 ) -> Result<(), CliError> {
     fec_set(
         &mut |cmd| client_query(socket_path, cmd),
         preset,
         redundancy_pct,
-        data_shards,
-        parity_shards,
         &mut std::io::stdout(),
     )
 }
@@ -3566,15 +3690,13 @@ pub fn fec_set(
     query: &mut Query<'_>,
     preset: Option<String>,
     redundancy_pct: Option<u8>,
-    data_shards: Option<usize>,
-    parity_shards: Option<usize>,
     out: &mut dyn Write,
 ) -> Result<(), CliError> {
     let resp = query(ControlCmd::SetFecConfig {
         preset,
         redundancy_pct,
-        data_shards,
-        parity_shards,
+        data_shards: None,
+        parity_shards: None,
     })?;
     match resp {
         ControlResponse::Ack { message, .. } => {
@@ -3618,6 +3740,7 @@ pub fn daita_status(
             decoy_packets_tx,
             decoy_bytes_tx,
             padding_ratio_pct,
+            shard_note,
         } => {
             if !ok {
                 return Err("daemon reported DAITA status error".into());
@@ -3628,6 +3751,9 @@ pub fn daita_status(
                     "\x1b[1;38;5;208m●\x1b[0m \x1b[1mDAITA Traffic Defense Controller\x1b[0m"
                 )?;
                 writeln!(out, "  Preset:              \x1b[1;36m{preset}\x1b[0m")?;
+                if let Some(note) = &shard_note {
+                    writeln!(out, "  \x1b[33mNote:\x1b[0m                {note}")?;
+                }
                 let buckets_str = if buckets.is_empty() {
                     "none (raw wire size)".to_string()
                 } else {
@@ -3880,7 +4006,7 @@ pub fn show_topology(
     }
 }
 
-/// Query and display split-tunnel route and application bypass status (#184).
+/// Query and display the split-tunnel rules and what they blocked (#184).
 pub fn run_cli_split_status(socket_path: &Path, json: bool) -> Result<(), CliError> {
     split_status(
         &mut |cmd| client_query(socket_path, cmd),
@@ -3908,8 +4034,8 @@ pub fn split_status(
             cidrs,
             domains,
             apps,
-            bypassed_packets,
-            bypassed_bytes,
+            blocked_packets,
+            blocked_bytes,
             overlay_packets,
             overlay_bytes,
         } => {
@@ -3942,24 +4068,23 @@ pub fn split_status(
                     "  Policy Mode:         \x1b[1;36m{}\x1b[0m",
                     mode.to_uppercase()
                 )?;
+                // Exclude mode blocks these; include mode tunnels only these.
+                writeln!(out, "  CIDRs ({}):           {}", cidrs.len(), list(&cidrs))?;
+                // Never matched; refused since #559, shown if a daemon has some.
+                if !domains.is_empty() || !apps.is_empty() {
+                    writeln!(
+                        out,
+                        "  Domains/Apps:        {} / {} (not matched)",
+                        list(&domains),
+                        list(&apps)
+                    )?;
+                }
+                // #559: dropped, not routed out another interface.
                 writeln!(
                     out,
-                    "  Bypass CIDRs ({}):     {}",
-                    cidrs.len(),
-                    list(&cidrs)
-                )?;
-                writeln!(
-                    out,
-                    "  Bypass Domains ({}):   {}",
-                    domains.len(),
-                    list(&domains)
-                )?;
-                writeln!(out, "  Bypass Apps ({}):      {}", apps.len(), list(&apps))?;
-                writeln!(
-                    out,
-                    "  Bypassed Traffic:    {} pkts / {} ({bypassed_bytes} B)",
-                    bypassed_packets,
-                    format_bytes(bypassed_bytes)
+                    "  Blocked (dropped):   {} pkts / {} ({blocked_bytes} B)",
+                    blocked_packets,
+                    format_bytes(blocked_bytes)
                 )?;
                 writeln!(
                     out,
@@ -3975,7 +4100,7 @@ pub fn split_status(
     }
 }
 
-/// Dynamically update split-tunnel route and application bypass configuration (#184).
+/// Change the split-tunnel CIDR rules (#184); domain and app rules are refused (#563).
 pub fn run_cli_split_set(
     socket_path: &Path,
     enabled: Option<bool>,
@@ -4245,10 +4370,15 @@ pub fn xdp_status(query: &mut Query<'_>, json: bool, out: &mut dyn Write) -> Res
                 )?;
                 writeln!(out, "  {:<24} {}", "Configured Mode:", mode)?;
                 writeln!(out, "  {:<24} {}", "Bound Mode:", bound_mode)?;
-                let prog_str = prog_id
-                    .map(|id| format!(" (prog id: {id})"))
-                    .unwrap_or_default();
                 let attached = inactive_reason.is_none();
+                // `unknown` when the attached program's id was not found (#560).
+                let prog_str = match prog_id {
+                    Some(id) => format!(" (prog id: {id})"),
+                    None if attached && attached_mode != "none" => {
+                        " (prog id: unknown)".to_string()
+                    }
+                    None => String::new(),
+                };
                 let why = inactive_reason
                     .map(|r| format!(" (not attached: {r})"))
                     .unwrap_or_default();
@@ -4385,9 +4515,8 @@ pub fn xdp_set(
     print_change(resp, out)
 }
 
-/// The TRANSPORT column's width: 16, or the longest transport shown (a
-/// `set-transport` label follows the path, e.g. `Direct UDP (set: tls)`),
-/// so a long one does not shift the rest of its row.
+/// The TRANSPORT column's width: 16, or the longest transport shown, so a
+/// long one does not shift the rest of its row.
 fn transport_width(peers: &[PeerStats]) -> usize {
     peers
         .iter()
@@ -4689,7 +4818,16 @@ pub fn reload(
     let resp = query(cmd).map_err(std::io::Error::other)?;
     if json {
         let text = serde_json::to_string_pretty(&resp).map_err(std::io::Error::other)?;
-        return writeln!(out, "{text}");
+        writeln!(out, "{text}")?;
+        // The exit status says whether it reloaded, as without --json.
+        return match resp {
+            ControlResponse::Reload { ok: true, .. } => Ok(()),
+            ControlResponse::Reload { message, .. } => Err(std::io::Error::other(message)),
+            ControlResponse::Err { error, .. } => Err(std::io::Error::other(error)),
+            other => Err(std::io::Error::other(format!(
+                "unexpected response: {other:?}"
+            ))),
+        };
     }
     match resp {
         ControlResponse::Reload { ok, message, .. } => {
@@ -4905,10 +5043,17 @@ pub fn mdns_status(query: &mut Query<'_>, json: bool, out: &mut dyn Write) -> st
             } else {
                 writeln!(out, "  Reflected Services ({}):", reflected_services.len())?;
                 for svc in reflected_services {
+                    // Unknown parts say so (#559), not an empty host or port 0.
+                    let host = if svc.host.is_empty() {
+                        "unknown"
+                    } else {
+                        svc.host.as_str()
+                    };
+                    let port = svc.port.map_or("unknown".to_string(), |p| p.to_string());
                     writeln!(
                         out,
-                        "    - {} ({}) -> {}:{} [peer {}]",
-                        svc.instance, svc.service_type, svc.host, svc.port, svc.peer_node_id
+                        "    - {} ({}) -> {host}:{port} [peer {}]",
+                        svc.instance, svc.service_type, svc.peer_node_id
                     )?;
                 }
             }
@@ -4962,8 +5107,9 @@ pub fn show_config(query: &mut Query<'_>, json: bool, out: &mut dyn Write) -> st
             if let Some(ref fec) = config.fec {
                 writeln!(
                     out,
-                    "  FEC:        preset={} redundancy={}% shards={}+{}",
-                    fec.preset, fec.redundancy_pct, fec.data_shards, fec.parity_shards
+                    "  FEC:        preset={} redundancy={}",
+                    fec.preset,
+                    fec_redundancy_label(fec)
                 )?;
             }
             if let Some(ref daita) = config.daita {
@@ -5861,6 +6007,14 @@ mod tests {
 
     use super::*;
 
+    /// The error text of `resp`, if it is an error.
+    fn err_text(resp: &ControlResponse) -> Option<&str> {
+        match resp {
+            ControlResponse::Err { error, .. } => Some(error),
+            _ => None,
+        }
+    }
+
     /// A transport longer than 16 characters widens the TRANSPORT column
     /// for every row, so the columns after it stay aligned.
     #[test]
@@ -5888,7 +6042,7 @@ mod tests {
             allowed_ips: Vec::new(),
             path: None,
         };
-        let long = "Direct UDP (set: tls)";
+        let long = "a transport longer than 16";
         let peers = vec![peer(1, long), peer(2, "None")];
         assert_eq!(transport_width(&peers), long.len());
         assert_eq!(transport_width(&peers[1..]), 16);
@@ -5984,6 +6138,8 @@ mod tests {
             device_name: None,
             network_name: None,
             dns_suffix: None,
+            dns_enabled: None,
+            dns_served: None,
         };
         let text_zero = format_cli_status(&resp_zero).unwrap();
         assert!(!text_zero.contains("Ring Drops"));
@@ -6013,6 +6169,8 @@ mod tests {
             device_name: None,
             network_name: None,
             dns_suffix: None,
+            dns_enabled: None,
+            dns_served: None,
         };
         let text_nonzero = format_cli_status(&resp_nonzero).unwrap();
         assert!(text_nonzero.contains("Ring Drops: \x1b[31m42\x1b[0m\n"));
@@ -6054,6 +6212,8 @@ mod tests {
             device_name: None,
             network_name: None,
             dns_suffix: None,
+            dns_enabled: None,
+            dns_served: None,
         };
         assert_eq!(
             format_cli_status(&resp_not_ok),
@@ -6085,6 +6245,8 @@ mod tests {
                 device_name: None,
                 network_name: None,
                 dns_suffix: None,
+                dns_enabled: None,
+                dns_served: None,
             })
             .unwrap()
         };
@@ -6133,6 +6295,8 @@ mod tests {
                 device_name: None,
                 network_name: None,
                 dns_suffix: None,
+                dns_enabled: None,
+                dns_served: None,
             })
             .unwrap()
         };
@@ -6351,14 +6515,19 @@ mod tests {
         assert_eq!(peers.len(), 2);
         assert_eq!(peers[1].alias.as_deref(), Some("office-relay"));
 
-        // Set transport using alias instead of hex key
+        // Set transport by alias: found, then refused (#560), the
+        // transport shown unchanged.
+        let before = pm.peer_stats()[1].transport.clone();
         let set_tr_cmd = ControlCmd::SetTransport {
             public_key: "office-relay".into(),
             transport: "TLS Over Proxy".into(),
         };
         let resp = dispatch_cmd(&mut pm, set_tr_cmd, "yip0", start);
-        assert!(matches!(resp, ControlResponse::Ack { .. }));
-        assert_eq!(pm.peer_stats()[1].transport, "None (set: TLS Over Proxy)");
+        assert_eq!(
+            err_text(&resp),
+            Some(crate::peer_manager::PER_PEER_TRANSPORT_UNSUPPORTED)
+        );
+        assert_eq!(pm.peer_stats()[1].transport, before);
 
         // Remove peer using alias instead of hex key
         let rm_cmd = ControlCmd::RemovePeer {
@@ -6376,8 +6545,34 @@ mod tests {
     }
 
     #[test]
-    fn control_protocol_create_ticket_rpc_and_serialization() {
+    fn a_ticket_without_a_network_id_is_refused() {
+        // #560: it used to name the network `default`.
         let mut pm = crate::peer_manager::testutil::test_peer_manager();
+        let cmd = ControlCmd::CreateTicket {
+            name: None,
+            route_mode: None,
+            endpoint: None,
+        };
+        let resp = dispatch_cmd(&mut pm, cmd, "yip0", Instant::now());
+        assert!(
+            err_text(&resp).is_some_and(|e| e.contains("no mesh network id")),
+            "{resp:?}"
+        );
+    }
+
+    #[test]
+    fn control_protocol_create_ticket_rpc_and_serialization() {
+        use crate::peer_manager::testutil::{membership_for, test_ca};
+        let kp = yip_crypto::generate_keypair();
+        let mut pm = PeerManager::new(
+            kp.private,
+            kp.public,
+            &[],
+            crate::mode::TunnelMode::L3Tun,
+            None,
+            Some(membership_for(&test_ca(), kp.public)),
+            false,
+        );
         pm.set_listen_port(51820);
         let start = Instant::now();
 
@@ -6396,6 +6591,8 @@ mod tests {
         } = resp
         {
             assert!(ok);
+            assert_eq!(ticket.network_id, pm.network_id_hex());
+            assert_ne!(ticket.network_id, "default");
             assert_eq!(ticket.name, "TestCluster");
             assert_eq!(ticket.route_mode, "ExitNode");
             assert_eq!(ticket.endpoint.as_deref(), Some("203.0.113.88:51820"));
@@ -6727,17 +6924,23 @@ mod tests {
             ControlResponse::Err { .. }
         ));
 
-        // AddPeer with explicit transport
+        // AddPeer with an explicit transport: refused, nothing added (#560)
         let pk3 = "03".repeat(32);
-        let ok_add = ControlCmd::AddPeer {
+        let tr_add = |transport: Option<&str>| ControlCmd::AddPeer {
             public_key: pk3.clone(),
             endpoint: Some("127.0.0.1:51820".into()),
-            transport: Some("Holepunched UDP".into()),
+            transport: transport.map(String::from),
             alias: Some("peer3".into()),
             pq_public_key: None,
         };
+        let peers_before = pm.peer_stats().len();
         assert_eq!(
-            dispatch_cmd(&mut pm, ok_add, "yip0", start),
+            err_text(&dispatch_cmd(&mut pm, tr_add(Some("tls")), "yip0", start)),
+            Some(crate::peer_manager::PER_PEER_TRANSPORT_UNSUPPORTED)
+        );
+        assert_eq!(pm.peer_stats().len(), peers_before, "not added");
+        assert_eq!(
+            dispatch_cmd(&mut pm, tr_add(None), "yip0", start),
             ControlResponse::Ack {
                 ok: true,
                 message: "peer added".into()
@@ -6773,27 +6976,27 @@ mod tests {
             }
         );
 
-        // SetTransport with bad hex
-        let bad_set = ControlCmd::SetTransport {
-            public_key: "invalid".into(),
-            transport: "TLS (REALITY)".into(),
-        };
-        assert!(matches!(
-            dispatch_cmd(&mut pm, bad_set, "yip0", start),
-            ControlResponse::Err { .. }
-        ));
+        // SetTransport for a peer that does not exist: an error naming it,
+        // by alias or by key (#560: it used to be acknowledged)
+        for unknown in ["invalid".to_string(), "0e".repeat(32)] {
+            let bad_set = ControlCmd::SetTransport {
+                public_key: unknown.clone(),
+                transport: "TLS (REALITY)".into(),
+            };
+            assert_eq!(
+                err_text(&dispatch_cmd(&mut pm, bad_set, "yip0", start)),
+                Some(format!("unknown peer: {unknown}").as_str())
+            );
+        }
 
-        // SetTransport valid
+        // SetTransport for a known peer: refused, not acknowledged
         let ok_set = ControlCmd::SetTransport {
             public_key: pk3.clone(),
             transport: "TLS (REALITY)".into(),
         };
         assert_eq!(
-            dispatch_cmd(&mut pm, ok_set, "yip0", start),
-            ControlResponse::Ack {
-                ok: true,
-                message: "peer transport updated".into()
-            }
+            err_text(&dispatch_cmd(&mut pm, ok_set, "yip0", start)),
+            Some(crate::peer_manager::PER_PEER_TRANSPORT_UNSUPPORTED)
         );
 
         // RemovePeer bad hex
@@ -6960,7 +7163,19 @@ mod tests {
         let running = Arc::new(AtomicBool::new(true));
         let running_clone = running.clone();
         let srv = std::thread::spawn(move || {
-            let mut pm = crate::peer_manager::testutil::test_peer_manager();
+            // A mesh member with obf_psk, so tickets and DAITA can be set.
+            use crate::peer_manager::testutil::{membership_for, peer_cfg, test_ca};
+            let kp = yip_crypto::generate_keypair();
+            let mut pm = PeerManager::new(
+                kp.private,
+                kp.public,
+                &[peer_cfg(1, "10.0.0.1:1000")],
+                crate::mode::TunnelMode::L3Tun,
+                None,
+                Some(membership_for(&test_ca(), kp.public)),
+                false,
+            );
+            pm.set_obf_psk(Some([0x22; 32]));
             while running_clone.load(Ordering::Relaxed) {
                 // What the event loop does: pings and traces answer from
                 // their probes, the rest at once.
@@ -6999,6 +7214,14 @@ mod tests {
             Some("TLS"),
             Some("peer4")
         )
+        .is_err());
+        assert!(run_cli_peer_add(
+            path,
+            &"04".repeat(32),
+            Some("1.2.3.4:51820"),
+            None,
+            Some("peer4")
+        )
         .is_ok());
         assert!(run_cli_peer_add(path, "bad_hex", None, None, None).is_err());
         assert!(run_cli_ticket_create(
@@ -7021,7 +7244,7 @@ mod tests {
         assert!(run_cli_ticket_show("not-a-ticket@@@", true, false).is_err());
         let nowhere = Path::new("/tmp/nonexistent_status_12345.sock");
         assert!(run_cli_fec_status(nowhere, false).is_err());
-        assert!(run_cli_fec_set(nowhere, None, None, None, None).is_err());
+        assert!(run_cli_fec_set(nowhere, None, None).is_err());
         assert!(run_cli_peer_add(nowhere, &"04".repeat(32), None, None, None).is_err());
         // Each runner asks the socket it is given.
         assert!(run_cli_peers(nowhere, false).is_err());
@@ -7043,8 +7266,8 @@ mod tests {
         assert!(run_cli_config(nowhere, false).is_err());
         assert!(run_cli_fec_status(path, false).is_ok());
         assert!(run_cli_fec_status(path, true).is_ok());
-        assert!(run_cli_fec_set(path, Some("hostile".into()), Some(30), Some(10), Some(4)).is_ok());
-        assert!(run_cli_fec_set(path, Some("invalid_preset".into()), None, None, None).is_err());
+        assert!(run_cli_fec_set(path, Some("hostile".into()), Some(30)).is_ok());
+        assert!(run_cli_fec_set(path, Some("invalid_preset".into()), None).is_err());
         assert!(run_cli_daita_status(path, false).is_ok());
         assert!(run_cli_daita_status(path, true).is_ok());
         assert!(run_cli_daita_set(
@@ -7072,6 +7295,15 @@ mod tests {
             Some(vec!["10.0.0.0/8".into()]),
             Some(vec!["corp".into()]),
             Some(vec!["curl".into()])
+        )
+        .is_err());
+        assert!(run_cli_split_set(
+            path,
+            Some(true),
+            Some("exclude".into()),
+            Some(vec!["10.0.0.0/8".into()]),
+            None,
+            None
         )
         .is_ok());
         assert!(
@@ -7116,15 +7348,14 @@ mod tests {
                     ok: true,
                     preset: "adaptive".into(),
                     redundancy_pct: 12,
-                    data_shards: 10,
-                    parity_shards: 2,
                     total_symbols_tx: source + repair,
                     recovered_symbols_rx: 0,
                     unrecoverable_burst_drops: 0,
-                    loss_recovery_rate_pct: 100.0,
+                    loss_recovery_rate_pct: None,
                     adaptive: Some(yip_proto::control::FecAdaptiveStatus {
                         source_symbols_tx: source,
                         repair_symbols_tx: repair,
+                        retransmits_tx: proactive.then_some(5),
                         bulk_raw_loss_pct: 1.5,
                         bulk_proactive: proactive,
                     }),
@@ -7141,13 +7372,23 @@ mod tests {
         );
         assert!(text.contains("Raw Loss (bulk):     1.50%"), "{text}");
         assert!(text.contains("Proactive Copies:    on"), "{text}");
+        assert!(
+            text.contains("ARQ Resends:         5 lost packets resent"),
+            "{text}"
+        );
         let text = render(0, 0, false);
+        // An older daemon does not report resends.
+        assert!(text.contains("ARQ Resends:         unknown"), "{text}");
         assert!(
             text.contains("Repair Overhead:     — (0 repair / 0 source symbols)"),
             "{text}"
         );
         assert!(!text.contains("NaN"), "{text}");
         assert!(text.contains("Proactive Copies:    off"), "{text}");
+        // #560: nothing lost, nothing to recover: n/a, not 100%; no K/M.
+        assert!(text.contains("Loss Recovery Rate:  n/a"), "{text}");
+        assert!(!text.contains("100.0%"), "{text}");
+        assert!(!text.contains("K/M"), "{text}");
     }
 
     #[test]
@@ -7164,11 +7405,9 @@ mod tests {
 
         let off_cfg = FecPreset::Off.default_config();
         assert_eq!(off_cfg.redundancy_pct, 0);
-        assert_eq!(off_cfg.parity_shards, 0);
 
         let hostile_cfg = FecPreset::Hostile.default_config();
         assert_eq!(hostile_cfg.redundancy_pct, 30);
-        assert_eq!(hostile_cfg.parity_shards, 4);
 
         let mut pm = crate::peer_manager::testutil::test_peer_manager();
         let start = Instant::now();
@@ -7180,17 +7419,14 @@ mod tests {
                 ok,
                 preset,
                 redundancy_pct,
-                data_shards,
-                parity_shards,
                 loss_recovery_rate_pct,
                 ..
             } => {
                 assert!(ok);
                 assert_eq!(preset, "adaptive");
                 assert_eq!(redundancy_pct, 12);
-                assert_eq!(data_shards, 10);
-                assert_eq!(parity_shards, 2);
-                assert_eq!(loss_recovery_rate_pct, 100.0);
+                // #560: nothing measured yet.
+                assert_eq!(loss_recovery_rate_pct, None);
             }
             other => panic!("unexpected response: {:?}", other),
         }
@@ -7199,14 +7435,53 @@ mod tests {
         let set_cmd = ControlCmd::SetFecConfig {
             preset: Some("hostile".into()),
             redundancy_pct: Some(30),
-            data_shards: Some(12),
-            parity_shards: Some(5),
+            data_shards: None,
+            parity_shards: None,
         };
         let resp = dispatch_cmd(&mut pm, set_cmd, "yip0", start);
         assert!(matches!(resp, ControlResponse::Ack { ok: true, .. }));
-        assert_eq!(pm.fec_config().data_shards, 12);
-        assert_eq!(pm.fec_config().parity_shards, 5);
+        // #560: applied as asked; it used to become custom silently.
+        assert_eq!(pm.fec_config().preset, FecPreset::Hostile);
         assert_eq!(pm.fec_config().redundancy_pct, 30);
+
+        let fec_set = |pm: &mut PeerManager, preset: Option<&str>, pct: Option<u8>| {
+            dispatch_cmd(
+                pm,
+                ControlCmd::SetFecConfig {
+                    preset: preset.map(Into::into),
+                    redundancy_pct: pct,
+                    data_shards: None,
+                    parity_shards: None,
+                },
+                "yip0",
+                start,
+            )
+        };
+        // A fixed preset with another percentage is refused, unchanged.
+        let resp = fec_set(&mut pm, Some("hostile"), Some(25));
+        assert!(
+            err_text(&resp).is_some_and(|e| e.contains("use preset custom for 25%")),
+            "{resp:?}"
+        );
+        assert_eq!(pm.fec_config().preset, FecPreset::Hostile);
+        assert!(err_text(&fec_set(&mut pm, Some("adaptive"), Some(20))).is_some());
+        assert!(
+            err_text(&fec_set(&mut pm, None, None)).is_some(),
+            "empty set"
+        );
+        // A percentage alone pins it: on the default preset it did nothing.
+        pm.set_fec_config(FecPreset::Adaptive.default_config());
+        let resp = fec_set(&mut pm, None, Some(12));
+        assert!(
+            matches!(&resp, ControlResponse::Ack { ok: true, message } if message.contains("preset=custom, redundancy=12%")),
+            "{resp:?}"
+        );
+        assert_eq!(pm.fec_config().parity_floor_pct(), Some(12));
+        let resp = fec_set(&mut pm, Some("adaptive"), None);
+        assert!(
+            matches!(&resp, ControlResponse::Ack { message, .. } if message.contains("redundancy=adaptive")),
+            "{resp:?}"
+        );
 
         // Set FEC config with bad preset
         let bad_preset = ControlCmd::SetFecConfig {
@@ -7244,17 +7519,23 @@ mod tests {
             "100% redundancy is allowed: {resp:?}"
         );
 
-        // Set FEC config with data shards == 0
-        let bad_k = ControlCmd::SetFecConfig {
-            preset: None,
-            redundancy_pct: None,
-            data_shards: Some(0),
-            parity_shards: None,
-        };
-        assert!(matches!(
-            dispatch_cmd(&mut pm, bad_k, "yip0", start),
-            ControlResponse::Err { .. }
-        ));
+        // #560: k or m from an older client is refused, not echoed back
+        // as applied, and leaves the preset alone.
+        let before = pm.fec_config();
+        for (k, m) in [(Some(10), None), (None, Some(4)), (Some(0), None)] {
+            let km = ControlCmd::SetFecConfig {
+                preset: None,
+                redundancy_pct: None,
+                data_shards: k,
+                parity_shards: m,
+            };
+            let resp = dispatch_cmd(&mut pm, km, "yip0", start);
+            assert!(
+                err_text(&resp).is_some_and(|e| e.contains("not configurable")),
+                "{resp:?}"
+            );
+            assert_eq!(pm.fec_config(), before);
+        }
     }
 
     #[test]
@@ -7309,8 +7590,10 @@ mod tests {
                 decoy_packets_tx,
                 decoy_bytes_tx,
                 padding_ratio_pct,
+                shard_note,
             } => {
                 assert!(ok);
+                assert_eq!(shard_note, None);
                 assert_eq!(preset, "off");
                 assert!(buckets.is_empty());
                 assert_eq!(cover_interval_ms, None);
@@ -7325,15 +7608,111 @@ mod tests {
             other => panic!("unexpected response: {:?}", other),
         }
 
-        // Set DAITA config with valid preset
-        let set_cmd = ControlCmd::SetDaitaConfig {
+        let paranoid = || ControlCmd::SetDaitaConfig {
             preset: Some("paranoid".into()),
             buckets: Some(vec![1420, 512]),
             cover_interval_ms: Some(100),
             cover_burst_max: Some(3),
             jitter_max_ms: Some(5),
         };
-        let resp = dispatch_cmd(&mut pm, set_cmd, "yip0", start);
+        // #559: without obf_psk nothing pads or sends cover traffic, so
+        // the config file's check refuses it here too, changing nothing.
+        let resp = dispatch_cmd(&mut pm, paranoid(), "yip0", start);
+        assert!(
+            err_text(&resp).is_some_and(|e| e.contains("requires obf_psk")),
+            "{resp:?}"
+        );
+        assert_eq!(
+            pm.traffic_defense,
+            crate::config::TrafficDefenseConfig::default()
+        );
+        // `off` needs nothing.
+        let off = ControlCmd::SetDaitaConfig {
+            preset: Some("off".into()),
+            buckets: None,
+            cover_interval_ms: None,
+            cover_burst_max: None,
+            jitter_max_ms: None,
+        };
+        assert!(matches!(
+            dispatch_cmd(&mut pm, off, "yip0", start),
+            ControlResponse::Ack { ok: true, .. }
+        ));
+        pm.set_obf_psk(Some([0x11; 32]));
+        // Buckets with `-p off` would pad nothing.
+        let off_buckets = ControlCmd::SetDaitaConfig {
+            preset: Some("off".into()),
+            buckets: Some(vec![512]),
+            cover_interval_ms: None,
+            cover_burst_max: None,
+            jitter_max_ms: None,
+        };
+        assert!(err_text(&dispatch_cmd(&mut pm, off_buckets, "yip0", start))
+            .is_some_and(|e| e.contains("off preset")));
+        // Buckets alone, with no defence running, pad only (#567), as in
+        // the config file.
+        let pad = ControlCmd::SetDaitaConfig {
+            preset: None,
+            buckets: Some(vec![512, 1024]),
+            cover_interval_ms: None,
+            cover_burst_max: None,
+            jitter_max_ms: None,
+        };
+        assert!(matches!(
+            dispatch_cmd(&mut pm, pad, "yip0", start),
+            ControlResponse::Ack { ok: true, .. }
+        ));
+        assert_eq!(pm.traffic_defense.buckets, [512, 1024]);
+        assert_eq!(pm.traffic_defense.cover_interval_ms, None);
+        assert_eq!(pm.traffic_defense.daita_profile, yip_obf::DaitaProfile::Off);
+        pm.set_traffic_defense(crate::config::TrafficDefenseConfig::default());
+        // The config file's bucket range.
+        let tiny = ControlCmd::SetDaitaConfig {
+            preset: Some("balanced".into()),
+            buckets: Some(vec![16]),
+            cover_interval_ms: None,
+            cover_burst_max: None,
+            jitter_max_ms: None,
+        };
+        assert!(err_text(&dispatch_cmd(&mut pm, tiny, "yip0", start))
+            .is_some_and(|e| e.contains("between 64 and 1420")));
+        // No datagram is larger than 1420 bytes: a bigger bucket is unused.
+        let daita = |preset: Option<&str>, buckets: Option<Vec<usize>>, burst, jitter| {
+            ControlCmd::SetDaitaConfig {
+                preset: preset.map(Into::into),
+                buckets,
+                cover_interval_ms: None,
+                cover_burst_max: burst,
+                jitter_max_ms: jitter,
+            }
+        };
+        let resp = dispatch_cmd(
+            &mut pm,
+            daita(Some("balanced"), Some(vec![512, 1500]), None, None),
+            "yip0",
+            start,
+        );
+        assert!(
+            err_text(&resp).is_some_and(|e| e.contains("1500")),
+            "{resp:?}"
+        );
+        // Bursts and jitter are checked as the config file checks them.
+        for (burst, jitter) in [(Some(1000), None), (None, Some(100_000))] {
+            let resp = dispatch_cmd(&mut pm, daita(None, None, burst, jitter), "yip0", start);
+            assert!(err_text(&resp).is_some(), "{burst:?} {jitter:?}: {resp:?}");
+        }
+        let resp = dispatch_cmd(&mut pm, daita(None, None, None, None), "yip0", start);
+        assert!(
+            err_text(&resp).is_some_and(|e| e.contains("nothing to change")),
+            "{resp:?}"
+        );
+        assert_eq!(
+            pm.traffic_defense,
+            crate::config::TrafficDefenseConfig::default()
+        );
+
+        // Set DAITA config with valid preset
+        let resp = dispatch_cmd(&mut pm, paranoid(), "yip0", start);
         assert!(matches!(resp, ControlResponse::Ack { ok: true, .. }));
         assert_eq!(
             pm.traffic_defense.preset,
@@ -7369,6 +7748,122 @@ mod tests {
             dispatch_cmd(&mut pm, bad_burst, "yip0", start),
             ControlResponse::Err { .. }
         ));
+    }
+
+    #[test]
+    fn daita_set_is_refused_on_a_quic_or_tls_daemon() {
+        // #559: as the config file refuses traffic_defense with them.
+        for mode in [
+            crate::config::TransportMode::Quic,
+            crate::config::TransportMode::Tls,
+        ] {
+            let mut pm = crate::peer_manager::testutil::test_peer_manager();
+            pm.set_transport_mode(mode);
+            pm.set_obf_psk(Some([0x11; 32]));
+            let cmd = ControlCmd::SetDaitaConfig {
+                preset: Some("balanced".into()),
+                buckets: None,
+                cover_interval_ms: None,
+                cover_burst_max: None,
+                jitter_max_ms: None,
+            };
+            let resp = dispatch_cmd(&mut pm, cmd, "yip0", Instant::now());
+            assert!(
+                err_text(&resp).is_some_and(|e| e.contains("transport=quic")),
+                "{mode:?}: {resp:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn topology_names_each_peers_own_kem() {
+        // #559: it said ML-KEM-768 for every node and link.
+        let mut pm = crate::peer_manager::testutil::test_peer_manager();
+        pm.set_kem(yip_crypto::PqKemAlgorithm::MlKem1024);
+        let cfg = PeerConfig {
+            public_key: [0x0d; 32],
+            endpoint: Some("192.0.2.13:51820".parse().unwrap()),
+            alias: None,
+            kem: Some(yip_crypto::PqKemAlgorithm::MlKem512),
+            pq_public_key: None,
+        };
+        pm.add_peer(cfg).unwrap();
+        let ControlResponse::Topology { topology, .. } =
+            dispatch_cmd(&mut pm, ControlCmd::GetTopology, "yip0", Instant::now())
+        else {
+            panic!("expected topology");
+        };
+        let kems: Vec<&str> = topology.nodes.iter().map(|n| n.kem_algo.as_str()).collect();
+        // Self, the default-KEM test peer, then the ML-KEM-512 one.
+        assert_eq!(kems, ["ML-KEM-1024", "ML-KEM-1024", "ML-KEM-512"]);
+    }
+
+    #[test]
+    fn config_shows_the_bound_listen_address() {
+        // #560: it printed 0.0.0.0:<port> whatever the bind address.
+        let mut pm = crate::peer_manager::testutil::test_peer_manager();
+        pm.set_bound_listen_addr("192.0.2.7:8443".parse().unwrap());
+        let ControlResponse::Config { config, .. } =
+            dispatch_cmd(&mut pm, ControlCmd::GetConfig, "yip0", Instant::now())
+        else {
+            panic!("expected config");
+        };
+        assert_eq!(config.listen.as_deref(), Some("192.0.2.7:8443"));
+    }
+
+    #[test]
+    fn xdp_set_is_refused_and_changes_nothing() {
+        // #560: it rewrote the attach mode and invented offload queues
+        // while nothing reattached the program.
+        let mut pm = crate::peer_manager::testutil::test_peer_manager();
+        let before = pm.xdp_state.clone();
+        for mode in ["native", "offload", "generic", "auto"] {
+            let resp = dispatch_cmd(
+                &mut pm,
+                ControlCmd::SetXdpMode { mode: mode.into() },
+                "yip0",
+                Instant::now(),
+            );
+            // Offload never works, so no restart is advised for it.
+            let want = match mode {
+                "offload" => "not supported by any driver",
+                _ => "cannot be changed at runtime",
+            };
+            assert!(
+                err_text(&resp).is_some_and(|e| e.contains(want)),
+                "{mode}: {resp:?}"
+            );
+            assert_eq!(pm.xdp_state, before, "{mode}");
+        }
+        let resp = dispatch_cmd(
+            &mut pm,
+            ControlCmd::SetXdpMode {
+                mode: "bogus".into(),
+            },
+            "yip0",
+            Instant::now(),
+        );
+        assert!(matches!(resp, ControlResponse::Err { .. }));
+    }
+
+    #[test]
+    fn xdp_status_shows_unmeasured_values_as_unknown() {
+        // #560: "Free Chunks: 0 (0.0% available)" on a healthy pool.
+        let mut q = |_| {
+            Ok(XdpState {
+                interface: Some("eth0".into()),
+                attached_mode: "native".into(),
+                umem_total_chunks: 4096,
+                ..XdpState::default()
+            }
+            .status())
+        };
+        let mut out = Vec::new();
+        xdp_status(&mut q, false, &mut out).unwrap();
+        let text = String::from_utf8(out).unwrap();
+        assert!(text.contains("Free Chunks:             unknown"), "{text}");
+        assert!(text.contains("native (prog id: unknown)"), "{text}");
+        assert!(!text.contains("0.0% available"), "{text}");
     }
 
     #[test]
@@ -7429,8 +7924,8 @@ mod tests {
                 cidrs,
                 domains,
                 apps,
-                bypassed_packets,
-                bypassed_bytes,
+                blocked_packets,
+                blocked_bytes,
                 overlay_packets,
                 overlay_bytes,
             } => {
@@ -7440,29 +7935,124 @@ mod tests {
                 assert!(cidrs.is_empty());
                 assert!(domains.is_empty());
                 assert!(apps.is_empty());
-                assert_eq!(bypassed_packets, 0);
-                assert_eq!(bypassed_bytes, 0);
+                assert_eq!(blocked_packets, 0);
+                assert_eq!(blocked_bytes, 0);
                 assert_eq!(overlay_packets, 0);
                 assert_eq!(overlay_bytes, 0);
             }
             other => panic!("unexpected response: {:?}", other),
         }
 
-        // Set valid config
-        let set_cmd = ControlCmd::SetSplitTunnelConfig {
-            enabled: Some(true),
-            mode: Some("exclude".into()),
-            cidrs: Some(vec!["10.0.0.0/8".into(), "192.168.1.0/24".into()]),
-            domains: Some(vec!["local".into()]),
-            apps: Some(vec!["curl".into()]),
+        let split = |enabled: Option<bool>,
+                     mode: Option<&str>,
+                     cidrs: Option<&[&str]>,
+                     domains: Option<&[&str]>,
+                     apps: Option<&[&str]>| {
+            let v = |l: &[&str]| l.iter().map(|s| s.to_string()).collect();
+            ControlCmd::SetSplitTunnelConfig {
+                enabled,
+                mode: mode.map(String::from),
+                cidrs: cidrs.map(v),
+                domains: domains.map(v),
+                apps: apps.map(v),
+            }
         };
+
+        // #559: domain and application rules were stored and shown but
+        // never matched. Refused, and nothing else in the request applied.
+        for (domains, apps) in [(Some(&["local"][..]), None), (None, Some(&["curl"][..]))] {
+            let resp = dispatch_cmd(
+                &mut pm,
+                split(
+                    Some(true),
+                    Some("exclude"),
+                    Some(&["10.0.0.0/8"]),
+                    domains,
+                    apps,
+                ),
+                "yip0",
+                start,
+            );
+            assert!(
+                err_text(&resp).is_some_and(|e| e.contains("not supported yet")),
+                "{resp:?}"
+            );
+            assert!(!pm.split_tunnel.enabled, "nothing applied");
+            assert!(pm.split_tunnel.cidrs.is_empty(), "nothing applied");
+        }
+
+        // #559: an enabled include list with no CIDRs drops everything.
+        // Refused whether it comes in one request or in two.
+        let resp = dispatch_cmd(
+            &mut pm,
+            split(Some(true), Some("include"), None, None, None),
+            "yip0",
+            start,
+        );
+        assert!(
+            err_text(&resp).is_some_and(|e| e.contains("would drop all traffic")),
+            "{resp:?}"
+        );
+        assert!(!pm.split_tunnel.enabled);
+        let resp = dispatch_cmd(
+            &mut pm,
+            split(None, Some("include"), None, None, None),
+            "yip0",
+            start,
+        );
+        assert!(
+            matches!(resp, ControlResponse::Ack { ok: true, .. }),
+            "disabled: fine"
+        );
+        let resp = dispatch_cmd(
+            &mut pm,
+            split(Some(true), None, None, None, None),
+            "yip0",
+            start,
+        );
+        assert!(err_text(&resp).is_some_and(|e| e.contains("would drop all traffic")));
+        assert!(!pm.split_tunnel.enabled);
+
+        // Set valid config: the ack says what happens to the traffic.
+        let set_cmd = split(
+            Some(true),
+            Some("exclude"),
+            Some(&["10.0.0.0/8", "192.168.1.0/24"]),
+            Some(&[]),
+            Some(&[]),
+        );
         let resp = dispatch_cmd(&mut pm, set_cmd, "yip0", start);
-        assert!(matches!(resp, ControlResponse::Ack { ok: true, .. }));
+        let ControlResponse::Ack { ok: true, message } = resp else {
+            panic!("{resp:?}");
+        };
+        assert!(
+            message.contains("dropped, not routed elsewhere"),
+            "{message}"
+        );
         assert!(pm.split_tunnel.enabled);
         assert_eq!(pm.split_tunnel.mode, SplitMode::Exclude);
         assert_eq!(pm.split_tunnel.cidrs.len(), 2);
-        assert_eq!(pm.split_tunnel.domains, vec!["local"]);
-        assert_eq!(pm.split_tunnel.apps, vec!["curl"]);
+        assert!(pm.split_tunnel.domains.is_empty());
+        assert!(pm.split_tunnel.apps.is_empty());
+
+        // A blocked packet is a drop (#559), in the node's drop counter too.
+        let mut pkt = vec![0x45, 0x00, 0x00, 0x28];
+        pkt.extend_from_slice(&[0u8; 12]);
+        pkt.extend_from_slice(&[10, 42, 0, 1]);
+        pkt.resize(40, 0);
+        let dropped = pm.metrics().snapshot(&[]).traffic.dropped_packets;
+        assert!(pm.on_tun(&pkt, 100).is_empty());
+        assert_eq!(
+            pm.metrics().snapshot(&[]).traffic.dropped_packets,
+            dropped + 1
+        );
+        let ControlResponse::SplitTunnelStatus {
+            blocked_packets, ..
+        } = dispatch_cmd(&mut pm, ControlCmd::GetSplitTunnelStatus, "yip0", start)
+        else {
+            panic!("expected split status");
+        };
+        assert_eq!(blocked_packets, 1);
 
         // Set bad CIDR
         let bad_cidr = ControlCmd::SetSplitTunnelConfig {
@@ -7970,7 +8560,7 @@ mod tests {
                 assert_eq!(umem_slabs, 0);
                 assert_eq!(umem_chunk_size, yip_io::af_xdp::UMEM_CHUNK_SIZE);
                 assert_eq!(umem_total_chunks, 0);
-                assert_eq!(umem_free_chunks, None, "not measured");
+                assert_eq!(umem_free_chunks, None, "not measured (#560)");
                 assert_eq!(fill_ring_drops, 0);
                 assert_eq!(rx_ring_drops, 0);
                 assert_eq!(tx_ring_drops, 0);
@@ -7996,7 +8586,11 @@ mod tests {
             match resp {
                 ControlResponse::Err { ok, error, .. } => {
                     assert!(!ok);
-                    assert!(error.contains("driver=xdp is not in use"), "{error}");
+                    let want = match m {
+                        "offload" => "not supported by any driver",
+                        _ => "driver=xdp is not in use",
+                    };
+                    assert!(error.contains(want), "{error}");
                 }
                 other => panic!("expected Err, got: {other:?}"),
             }
@@ -8075,6 +8669,19 @@ mod tests {
             on.contains("supported (hardware zero-copy enabled)"),
             "{on}"
         );
+
+        // The program id: `unknown` only for a program that is attached.
+        let off = line(
+            status("skb", Some("a mode change is running")),
+            "Attached BPF Mode:",
+        );
+        assert!(!off.contains("prog id"), "{off}");
+        assert!(
+            off.contains("not attached: a mode change is running"),
+            "{off}"
+        );
+        let on = line(status("skb", None), "Attached BPF Mode:");
+        assert!(on.contains("(prog id: unknown)"), "{on}");
 
         // Free chunks: a share of the UMEM when its size is known, the bare
         // count when it is 0 (no division by it), `unknown` when not
@@ -8645,20 +9252,29 @@ mod tests {
 
         // Dispatch: valid label succeeds and updates Status.device_name.
         let ok_resp = dispatch_cmd(&mut pm, rename_cmd, "yip0", start);
-        assert!(
-            matches!(ok_resp, ControlResponse::Ack { ok: true, .. }),
-            "expected Ack for valid rename, got {ok_resp:?}"
-        );
+        // #559: the ack says the name is this node's only, and until restart.
+        match &ok_resp {
+            ControlResponse::Ack { ok: true, message } => assert!(
+                message.contains("this node only") && message.contains("until restart"),
+                "{message}"
+            ),
+            other => panic!("expected Ack for valid rename, got {other:?}"),
+        }
         match dispatch_cmd(&mut pm, ControlCmd::Status, "yip0", start) {
             ControlResponse::Status {
                 device_name,
                 network_name,
                 dns_suffix,
+                dns_enabled,
+                dns_served,
                 ..
             } => {
                 assert_eq!(device_name.as_deref(), Some("laptop"));
                 assert_eq!(network_name.as_deref(), Some("yip"));
                 assert_eq!(dns_suffix.as_deref(), Some("internal"));
+                // #559: no resolver runs here, and status says so.
+                assert_eq!(dns_served, Some(false));
+                assert_eq!(dns_enabled, Some(false));
             }
             other => panic!("expected Status, got {other:?}"),
         }
@@ -8726,6 +9342,19 @@ mod tests {
             }
             other => panic!("expected Err for CA-pinned rename, got {other:?}"),
         }
+    }
+
+    /// #559: the zone is marked unserved when DNS is off, and differently
+    /// when it is on but not listening (its bind failed).
+    #[test]
+    fn the_dns_zone_says_whether_it_is_served() {
+        assert_eq!(super::dns_zone_note(Some(true), Some(true)), "");
+        assert_eq!(super::dns_zone_note(None, None), "");
+        assert_eq!(
+            super::dns_zone_note(Some(false), Some(false)),
+            " (not served: DNS is off)"
+        );
+        assert!(super::dns_zone_note(Some(true), Some(false)).contains("on but not listening"));
     }
 
     #[test]
@@ -8869,6 +9498,8 @@ mod tests {
             device_name: Some("workstation".into()),
             network_name: Some("corp".into()),
             dns_suffix: Some("internal".into()),
+            dns_enabled: Some(false),
+            dns_served: Some(false),
             nat: None,
             routes_not_installed: Vec::new(),
             route_warnings: Vec::new(),
@@ -8879,7 +9510,8 @@ mod tests {
             "status output missing device_name:\n{rendered_status}"
         );
         assert!(
-            rendered_status.contains("DNS Zone:") && rendered_status.contains("corp.internal"),
+            rendered_status.contains("DNS Zone:")
+                && rendered_status.contains("corp.internal (not served: DNS is off)"),
             "status output missing network_name.dns_suffix:\n{rendered_status}"
         );
 
@@ -9045,13 +9677,22 @@ mod tests {
             enabled: true,
             services: vec!["_ssh._tcp".to_owned()],
             interfaces: vec!["eth0".to_owned()],
-            reflected_services: vec![super::MdnsServiceInfo {
-                instance: "box._ssh._tcp.local".to_owned(),
-                service_type: "_ssh._tcp".to_owned(),
-                host: "box.local".to_owned(),
-                port: 22,
-                peer_node_id: "0102".to_owned(),
-            }],
+            reflected_services: vec![
+                super::MdnsServiceInfo {
+                    instance: "box._ssh._tcp.local".to_owned(),
+                    service_type: "_ssh._tcp".to_owned(),
+                    host: "box.local".to_owned(),
+                    port: Some(22),
+                    peer_node_id: "0102".to_owned(),
+                },
+                super::MdnsServiceInfo {
+                    instance: "pr._ipp._tcp.local".to_owned(),
+                    service_type: "_ipp._tcp".to_owned(),
+                    host: String::new(),
+                    port: None,
+                    peer_node_id: "0304".to_owned(),
+                },
+            ],
         };
         let mut q = |cmd: super::ControlCmd| {
             assert_eq!(cmd, super::ControlCmd::MdnsStatus);
@@ -9065,6 +9706,9 @@ mod tests {
         assert!(text.contains("_ssh._tcp"));
         assert!(text.contains("eth0"));
         assert!(text.contains("box._ssh._tcp.local"));
+        assert!(text.contains("-> box.local:22 "), "{text}");
+        // #559: a port the record did not carry is unknown, not 0.
+        assert!(text.contains("-> unknown:unknown [peer 0304]"), "{text}");
 
         let mut json_out = Vec::new();
         mdns_status(&mut q, true, &mut json_out).expect("json mdns_status");

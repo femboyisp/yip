@@ -280,6 +280,147 @@ impl PeerConfig {
     }
 }
 
+/// The largest useful size bucket: no tunnel datagram is larger.
+pub const MAX_DEFENSE_BUCKET: usize = 1420;
+
+/// Traffic-defence settings given on top of a base: the config file's
+/// `defense_*` keys over its preset, or `yipctl daita set` options over the
+/// running settings.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct DefenseOverrides {
+    pub buckets: Option<Vec<usize>>,
+    /// `Some(0)` turns cover traffic off (`daita set --cover-interval 0`).
+    pub cover_interval_ms: Option<u64>,
+    pub cover_burst_max: Option<u64>,
+    pub jitter_max_ms: Option<u64>,
+}
+
+impl DefenseOverrides {
+    /// Whether nothing is overridden.
+    pub fn is_empty(&self) -> bool {
+        *self == Self::default()
+    }
+}
+
+/// `base` with `over` applied, checked as the config file is (#559): the
+/// one rule for the config file, `reload` and `daita set`. `asked` is
+/// whether the base itself asks for a defence (a preset other than off);
+/// every override does too, except turning cover traffic off. Size buckets
+/// under the `off` preset are refused: nothing pads to them.
+pub fn resolve_traffic_defense(
+    mut base: TrafficDefenseConfig,
+    asked: bool,
+    over: DefenseOverrides,
+    transport: TransportMode,
+    has_obf_psk: bool,
+) -> Result<TrafficDefenseConfig, String> {
+    let enabled = asked
+        || over.buckets.is_some()
+        || over.cover_interval_ms.is_some_and(|c| c != 0)
+        || over.cover_burst_max.is_some()
+        || over.jitter_max_ms.is_some();
+    if let Some(b) = over.buckets {
+        base.buckets = b;
+    }
+    if let Some(c) = over.cover_interval_ms {
+        base.cover_interval_ms = (c != 0).then_some(c);
+    }
+    if let Some(b) = over.cover_burst_max {
+        base.cover_burst_max = b;
+    }
+    if let Some(j) = over.jitter_max_ms {
+        base.jitter_max_ms = j;
+    }
+    if base.preset == yip_obf::TrafficDefensePreset::Off && !base.buckets.is_empty() {
+        return Err(
+            "size buckets pad nothing under the off preset: choose a preset (balanced or \
+             paranoid) as well"
+                .into(),
+        );
+    }
+    validate_traffic_defense(&base, enabled, transport, has_obf_psk)?;
+    Ok(base)
+}
+
+/// [`validate_traffic_defense`]'s refusal without `obf_psk`.
+pub const NEEDS_OBF_PSK: &str = "traffic_defense requires obf_psk";
+/// [`validate_traffic_defense`]'s refusal over QUIC or TLS.
+pub const NOT_WITH_QUIC_TLS: &str =
+    "traffic_defense is mutually exclusive with transport=quic and transport=tls";
+
+/// Bucket padding on its own (#567): `defense_buckets` or `daita_padding`
+/// without a preset, in the config file and in `daita set`. The data path
+/// pads only under a preset, so it runs under `Balanced` with its buckets
+/// and none of its cover traffic, jitter or DAITA machine (`cover_ms`, the
+/// legacy `cover_traffic_ms`, aside).
+pub fn padding_only_defense(cover_ms: Option<u64>) -> TrafficDefenseConfig {
+    let off = yip_obf::TrafficDefensePreset::Off;
+    TrafficDefenseConfig {
+        preset: yip_obf::TrafficDefensePreset::Balanced,
+        buckets: yip_obf::TrafficDefensePreset::Balanced
+            .default_buckets()
+            .to_vec(),
+        cover_interval_ms: cover_ms,
+        cover_burst_max: off.default_cover_burst_max(),
+        jitter_max_ms: off.default_jitter_max_ms(),
+        daita_profile: yip_obf::DaitaProfile::Off,
+    }
+}
+
+/// The traffic-defence checks a config file and `yipctl daita set` share
+/// (#559), so the control socket cannot turn on a defence the config would
+/// refuse. With `enabled`, the defence must have something to run on: the
+/// raw-UDP transport (QUIC and TLS bring their own framing) and `obf_psk`,
+/// without which no bucket padding or cover traffic is sent. The bucket,
+/// jitter, burst and cover-interval ranges hold either way.
+pub fn validate_traffic_defense(
+    cfg: &TrafficDefenseConfig,
+    enabled: bool,
+    transport: TransportMode,
+    has_obf_psk: bool,
+) -> Result<(), String> {
+    if enabled {
+        if transport == TransportMode::Quic || transport == TransportMode::Tls {
+            return Err(NOT_WITH_QUIC_TLS.into());
+        }
+        if !has_obf_psk {
+            return Err(NEEDS_OBF_PSK.into());
+        }
+        if cfg.buckets.is_empty() {
+            return Err("defense_buckets must be non-empty when traffic_defense is enabled".into());
+        }
+        let mut prev = 0usize;
+        for &b in &cfg.buckets {
+            // A datagram is at most 1420 bytes: a larger bucket is never used.
+            if !(64..=MAX_DEFENSE_BUCKET).contains(&b) {
+                return Err(format!(
+                    "defense_buckets values must be between 64 and {MAX_DEFENSE_BUCKET}, got {b}"
+                ));
+            }
+            if b <= prev {
+                return Err(format!(
+                    "defense_buckets must be strictly ascending, got {:?}",
+                    cfg.buckets
+                ));
+            }
+            prev = b;
+        }
+    }
+    if cfg.jitter_max_ms > 10 {
+        return Err("defense_jitter_max_ms cannot exceed 10".into());
+    }
+    if !(1..=8).contains(&cfg.cover_burst_max) {
+        return Err(format!(
+            "defense_cover_burst_max must be between 1 and 8, got {}",
+            cfg.cover_burst_max
+        ));
+    }
+    if let Some(0) = cfg.cover_interval_ms {
+        return Err("defense_cover_interval_ms must be non-zero".into());
+    }
+    Ok(())
+}
+
 /// Configuration for packet length quantization (DAITA) and cover traffic defenses.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TrafficDefenseConfig {
@@ -308,6 +449,19 @@ impl TrafficDefenseConfig {
     pub fn with_daita_profile(mut self, profile: yip_obf::DaitaProfile) -> Self {
         self.daita_profile = profile;
         self
+    }
+
+    /// Whether a defence that needs `obf_psk` is set: a preset, a DAITA
+    /// profile, size buckets, bursts or jitter. Cover traffic alone is not:
+    /// the legacy `cover_traffic_ms` sets it too and runs only with
+    /// `obf_psk` (#559: counting it made every reload of such a node fail).
+    pub fn is_enabled(&self) -> bool {
+        let off = Self::default();
+        self.preset != off.preset
+            || self.daita_profile != off.daita_profile
+            || !self.buckets.is_empty()
+            || self.cover_burst_max != off.cover_burst_max
+            || self.jitter_max_ms != off.jitter_max_ms
     }
 }
 
@@ -1483,9 +1637,8 @@ fn unsupported_key_reason(section: &str, key: &str) -> Option<&'static str> {
              DSCP EF (46); remove this line"
         }
         "enabled" if section == "fec" => {
-            "FEC cannot be switched off and no setting does it: fec_preset=off removes the \
-             fixed parity, but the adaptive controller still adds parity when it measures \
-             loss; remove this line"
+            "FEC is switched off with fec_preset=off (no parity and no copies; lost packets are still resent), \
+             not with this setting; remove this line"
         }
         "scheme" if section == "fec" => {
             "yip has one FEC codec (Reed-Solomon over GF(2^8)) and no setting to choose \
@@ -1496,8 +1649,9 @@ fn unsupported_key_reason(section: &str, key: &str) -> Option<&'static str> {
              fec_preset=; remove this line"
         }
         "max_repair_ratio" => {
-            "no setting caps adaptive parity (the controller goes up to 50% under heavy loss); \
-             fec_redundancy= sets only the floor; remove this line"
+            "no setting caps adaptive parity except fec_preset=off, which sends none (otherwise \
+             the controller goes up to 50% under heavy loss); fec_redundancy= sets only the \
+             floor; remove this line"
         }
         "target_loss_fraction" => {
             "no setting changes the loss target (the controller aims for under 0.1% loss \
@@ -1713,8 +1867,6 @@ impl Config {
         let mut raw_defense_jitter_max_ms: Option<u64> = None;
         let mut raw_fec_preset: Option<yip_proto::control::FecPreset> = None;
         let mut raw_fec_redundancy: Option<u8> = None;
-        let mut raw_fec_k: Option<usize> = None;
-        let mut raw_fec_m: Option<usize> = None;
         let mut transport = TransportMode::default();
         let mut tls_sni: Option<String> = None;
         let mut shards: Option<usize> = None;
@@ -2151,23 +2303,16 @@ impl Config {
                     }
                     raw_fec_redundancy = Some(pct);
                 }
-                "fec_data_shards" | "fec_k" => {
-                    let k = val
-                        .parse::<usize>()
-                        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))?;
-                    if k == 0 {
-                        return Err(io::Error::new(
-                            io::ErrorKind::InvalidData,
-                            "fec_data_shards must be at least 1",
-                        ));
-                    }
-                    raw_fec_k = Some(k);
-                }
-                "fec_parity_shards" | "fec_m" => {
-                    let m = val
-                        .parse::<usize>()
-                        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))?;
-                    raw_fec_m = Some(m);
+                // #560: never applied (the codec sizes each block itself).
+                "fec_data_shards" | "fec_k" | "fec_parity_shards" | "fec_m" => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!(
+                            "{key} was removed: FEC block sizes are not configurable (the \
+                             codec sizes each block itself); remove it and set the parity \
+                             share with fec_redundancy"
+                        ),
+                    ));
                 }
                 "transport" => {
                     transport = match val {
@@ -2800,130 +2945,63 @@ impl Config {
         }
         let padding_only = padding_asked && raw_defense_preset.is_none();
 
-        // Traffic defense (DAITA) preset expansion and granular overrides
-        let defense_enabled = padding_only
-            || raw_defense_preset.is_some_and(|p| p != yip_obf::TrafficDefensePreset::Off)
-            || raw_defense_buckets.is_some()
-            || raw_defense_cover_interval_ms.is_some()
-            || raw_defense_cover_burst_max.is_some()
-            || raw_defense_jitter_max_ms.is_some();
-
+        // Traffic defense (DAITA): padding only (#567), or the preset's
+        // defaults (the legacy `cover_traffic_ms` standing in for its cover
+        // interval), then the `defense_*` keys, checked by the rule
+        // `daita set` uses (#559).
         let preset = raw_defense_preset.unwrap_or(yip_obf::TrafficDefensePreset::Off);
-        let buckets = raw_defense_buckets.unwrap_or_else(|| {
-            if padding_only {
-                yip_obf::TrafficDefensePreset::Balanced
-                    .default_buckets()
-                    .to_vec()
-            } else {
-                preset.default_buckets().to_vec()
+        let base = if padding_only {
+            padding_only_defense(cover_traffic_ms)
+        } else {
+            TrafficDefenseConfig {
+                preset,
+                buckets: preset.default_buckets().to_vec(),
+                cover_interval_ms: cover_traffic_ms.or_else(|| preset.default_cover_interval_ms()),
+                cover_burst_max: preset.default_cover_burst_max(),
+                jitter_max_ms: preset.default_jitter_max_ms(),
+                daita_profile: match preset {
+                    yip_obf::TrafficDefensePreset::Off => yip_obf::DaitaProfile::Off,
+                    yip_obf::TrafficDefensePreset::Balanced => yip_obf::DaitaProfile::Balanced,
+                    yip_obf::TrafficDefensePreset::Paranoid => yip_obf::DaitaProfile::Paranoid,
+                },
             }
-        });
-        let cover_interval_ms = raw_defense_cover_interval_ms
-            .or(cover_traffic_ms)
-            .or_else(|| preset.default_cover_interval_ms());
-        let cover_burst_max =
-            raw_defense_cover_burst_max.unwrap_or_else(|| preset.default_cover_burst_max());
-        let jitter_max_ms =
-            raw_defense_jitter_max_ms.unwrap_or_else(|| preset.default_jitter_max_ms());
-
-        let daita_profile = match preset {
-            yip_obf::TrafficDefensePreset::Off => yip_obf::DaitaProfile::Off,
-            yip_obf::TrafficDefensePreset::Balanced => yip_obf::DaitaProfile::Balanced,
-            yip_obf::TrafficDefensePreset::Paranoid => yip_obf::DaitaProfile::Paranoid,
         };
-
-        let traffic_defense = TrafficDefenseConfig {
-            preset: if padding_only {
-                yip_obf::TrafficDefensePreset::Balanced
-            } else {
-                preset
+        // Name the key in the file that turned the defense on.
+        let enabled_by = if raw_defense_preset.is_some() {
+            at(DEFENSE_PRESET_KEYS)
+        } else if daita_padding == Some(true) {
+            format!("{}=true", at(&["daita_padding"]))
+        } else {
+            at(DEFENSE_TUNING_KEYS)
+        };
+        let traffic_defense = resolve_traffic_defense(
+            base,
+            padding_only || preset != yip_obf::TrafficDefensePreset::Off,
+            DefenseOverrides {
+                buckets: raw_defense_buckets,
+                cover_interval_ms: raw_defense_cover_interval_ms,
+                cover_burst_max: raw_defense_cover_burst_max,
+                jitter_max_ms: raw_defense_jitter_max_ms,
             },
-            buckets,
-            cover_interval_ms,
-            cover_burst_max,
-            jitter_max_ms,
-            daita_profile,
-        };
-
-        if defense_enabled {
-            // Name the key in the file that turned the defense on.
-            let enabled_by = if raw_defense_preset.is_some() {
-                at(DEFENSE_PRESET_KEYS)
-            } else if daita_padding == Some(true) {
-                format!("{}=true", at(&["daita_padding"]))
-            } else {
-                at(DEFENSE_TUNING_KEYS)
-            };
-            if transport == TransportMode::Quic || transport == TransportMode::Tls {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    format!(
-                        "{enabled_by} (traffic defense) is mutually exclusive with {}={}",
-                        at(&["transport"]),
-                        if transport == TransportMode::Quic {
-                            "quic"
-                        } else {
-                            "tls"
-                        }
-                    ),
-                ));
-            }
-            if obf_psk.is_none() {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    format!("{enabled_by} (traffic defense) requires obf_psk"),
-                ));
-            }
-            if traffic_defense.buckets.is_empty() {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "defense_buckets must be non-empty when traffic_defense is enabled",
-                ));
-            }
-            let mut prev = 0usize;
-            for &b in &traffic_defense.buckets {
-                if !(64..=1500).contains(&b) {
-                    return Err(io::Error::new(
-                        io::ErrorKind::InvalidData,
-                        format!("defense_buckets values must be between 64 and 1500, got {b}"),
-                    ));
-                }
-                if b <= prev {
-                    return Err(io::Error::new(
-                        io::ErrorKind::InvalidData,
-                        format!(
-                            "defense_buckets must be strictly ascending, got {:?}",
-                            traffic_defense.buckets
-                        ),
-                    ));
-                }
-                prev = b;
-            }
-        }
-
-        if traffic_defense.jitter_max_ms > 10 {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "defense_jitter_max_ms cannot exceed 10",
-            ));
-        }
-
-        if !(1..=8).contains(&traffic_defense.cover_burst_max) {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                format!(
-                    "defense_cover_burst_max must be between 1 and 8, got {}",
-                    traffic_defense.cover_burst_max
+            transport,
+            obf_psk.is_some(),
+        )
+        .map_err(|e| {
+            let e = match e.as_str() {
+                NEEDS_OBF_PSK => format!("{enabled_by} (traffic defense) requires obf_psk"),
+                NOT_WITH_QUIC_TLS => format!(
+                    "{enabled_by} (traffic defense) is mutually exclusive with {}={}",
+                    at(&["transport"]),
+                    if transport == TransportMode::Quic {
+                        "quic"
+                    } else {
+                        "tls"
+                    }
                 ),
-            ));
-        }
-
-        if let Some(0) = traffic_defense.cover_interval_ms {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "defense_cover_interval_ms must be non-zero",
-            ));
-        }
+                _ => e,
+            };
+            io::Error::new(io::ErrorKind::InvalidData, e)
+        })?;
 
         // `transport=quic`/`transport=tls` each provide their own wire
         // obfuscation, so the obf/cover-traffic knobs (which assume the
@@ -3005,28 +3083,13 @@ impl Config {
             SocketAddr::new(std::net::Ipv4Addr::UNSPECIFIED.into(), DEFAULT_LISTEN_PORT)
         });
 
-        let fec = if raw_fec_preset.is_some()
-            || raw_fec_redundancy.is_some()
-            || raw_fec_k.is_some()
-            || raw_fec_m.is_some()
-        {
-            let base_preset = raw_fec_preset.unwrap_or_default();
-            let mut cfg = base_preset.default_config();
-            if let Some(pct) = raw_fec_redundancy {
-                cfg.redundancy_pct = pct;
-                if cfg.preset != yip_proto::control::FecPreset::Custom
-                    && cfg.preset != yip_proto::control::FecPreset::Adaptive
-                {
-                    cfg.preset = yip_proto::control::FecPreset::Custom;
-                }
-            }
-            if let Some(k) = raw_fec_k {
-                cfg.data_shards = k;
-            }
-            if let Some(m) = raw_fec_m {
-                cfg.parity_shards = m;
-            }
-            Some(cfg)
+        // The same rule as `yipctl fec set` (#560): a fixed preset with
+        // another percentage is refused, a percentage alone is `custom`.
+        let fec = if raw_fec_preset.is_some() || raw_fec_redundancy.is_some() {
+            Some(
+                yip_proto::control::FecConfig::from_request(raw_fec_preset, raw_fec_redundancy)
+                    .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, format!("fec: {e}")))?,
+            )
         } else {
             None
         };
@@ -3726,7 +3789,7 @@ peer_public=0000000000000000000000000000000000000000000000000000000000000003
     #[test]
     fn fec_section_knobs_are_refused_by_name() {
         for (line, needle) in [
-            ("enabled=false", "cannot be switched off"),
+            ("enabled=false", "fec_preset=off"),
             ("scheme=cauchy", "one FEC codec"),
             ("initial_repair_ratio=0.1", "fec_redundancy"),
             ("max_repair_ratio=0.5", "fec_redundancy"),
@@ -3753,7 +3816,8 @@ peer_public=0000000000000000000000000000000000000000000000000000000000000003
 
     #[test]
     fn fec_section_still_takes_the_real_fec_keys() {
-        let c = parse_min_config("[fec]\nfec_preset=hostile\nfec_redundancy=20\n");
+        // hostile with 20% is refused (#560): a preset takes only its own.
+        let c = parse_min_config("[fec]\nfec_preset=custom\nfec_redundancy=20\n");
         let fec = c.fec.expect("fec set");
         assert_eq!(fec.redundancy_pct, 20);
     }
@@ -5646,6 +5710,65 @@ local_public=0000000000000000000000000000000000000000000000000000000000000002
     }
 
     #[test]
+    fn fec_shard_counts_are_refused_not_ignored() {
+        // #560: k and m were parsed and echoed but never applied.
+        for key in ["fec_k", "fec_m", "fec_data_shards", "fec_parity_shards"] {
+            let text = format!(
+                "device=yip0\nlisten=0.0.0.0:443\n\
+                 local_private=0000000000000000000000000000000000000000000000000000000000000001\n\
+                 local_public=0000000000000000000000000000000000000000000000000000000000000002\n\
+                 {key}=4\n"
+            );
+            let err = Config::parse(&text).unwrap_err().to_string();
+            assert!(
+                err.contains(&format!("{key} was removed")) && err.contains("fec_redundancy"),
+                "{key}: {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_shared_traffic_defense_check_is_the_config_files() {
+        // #559: `yipctl daita set` runs these same checks.
+        use super::{validate_traffic_defense as check, TransportMode as T};
+        let on = TrafficDefenseConfig {
+            preset: yip_obf::TrafficDefensePreset::Balanced,
+            buckets: vec![256, 512],
+            cover_interval_ms: Some(500),
+            cover_burst_max: 2,
+            jitter_max_ms: 2,
+            daita_profile: yip_obf::DaitaProfile::Balanced,
+        };
+        assert!(on.is_enabled());
+        assert_eq!(check(&on, true, T::RawUdp, true), Ok(()));
+        assert_eq!(
+            check(&on, true, T::RawUdp, false).unwrap_err(),
+            "traffic_defense requires obf_psk"
+        );
+        for t in [T::Quic, T::Tls] {
+            assert!(check(&on, true, t, true)
+                .unwrap_err()
+                .contains("transport=quic"));
+        }
+        let small = TrafficDefenseConfig {
+            buckets: vec![32],
+            ..on.clone()
+        };
+        assert!(check(&small, true, T::RawUdp, true)
+            .unwrap_err()
+            .contains("between 64 and 1420"));
+        let jittery = TrafficDefenseConfig {
+            jitter_max_ms: 11,
+            ..on.clone()
+        };
+        assert!(check(&jittery, true, T::RawUdp, true).is_err());
+        // Off needs nothing.
+        let off = TrafficDefenseConfig::default();
+        assert!(!off.is_enabled());
+        assert_eq!(check(&off, off.is_enabled(), T::Quic, false), Ok(()));
+    }
+
+    #[test]
     fn rejects_non_ascending_defense_buckets() {
         let text = "device=yip0\nlisten=0.0.0.0:443\n\
                     local_private=0000000000000000000000000000000000000000000000000000000000000001\n\
@@ -5776,6 +5899,53 @@ local_public=0000000000000000000000000000000000000000000000000000000000000002
         // bucket > 1500
         let text_bucket_large = format!("{base}defense_buckets=512,1600\n");
         assert!(Config::parse(&text_bucket_large).is_err());
+        // #559 review: no datagram is larger than 1420 bytes.
+        let text_bucket_1421 = format!("{base}defense_buckets=512,1421\n");
+        assert!(Config::parse(&text_bucket_1421).is_err());
+        assert!(Config::parse(&format!("{base}defense_buckets=512,1420\n")).is_ok());
+        // Buckets without a preset pad only (#567), still within 1420.
+        let none = base.replace("traffic_defense=balanced\n", "");
+        let td = Config::parse(&format!("{none}defense_buckets=512,1420\n"))
+            .unwrap()
+            .traffic_defense
+            .clone();
+        assert_eq!(td.buckets, [512, 1420]);
+        assert_eq!(td.cover_interval_ms, None);
+        assert_eq!(td.daita_profile, yip_obf::DaitaProfile::Off);
+        assert!(Config::parse(&format!("{none}defense_buckets=512,1421\n")).is_err());
+        // Under the off preset they pad nothing, and are refused.
+        let err = Config::parse(&format!(
+            "{none}traffic_defense=off\ndefense_buckets=512,1420\n"
+        ))
+        .unwrap_err();
+        assert!(err.to_string().contains("conflicts"), "{err}");
+    }
+
+    /// #559 review: the legacy `cover_traffic_ms` alone is no defence that
+    /// needs `obf_psk` (every reload of such a node failed), and #560: the
+    /// FEC keys follow `yipctl fec set`'s rule.
+    #[test]
+    fn legacy_cover_traffic_and_fec_keys_parse_by_the_shared_rules() {
+        let base = "device=yip0\nlisten=0.0.0.0:443\n\
+                    local_private=0000000000000000000000000000000000000000000000000000000000000001\n\
+                    local_public=0000000000000000000000000000000000000000000000000000000000000002\n\
+                    peer_endpoint=10.0.0.2:443\npeer_public=00000000000000000000000000000000000000000000000000000000000000bb\n";
+        let cfg = Config::parse(&format!("{base}cover_traffic_ms=250\n")).unwrap();
+        assert_eq!(cfg.traffic_defense.cover_interval_ms, Some(250));
+        assert!(!cfg.traffic_defense.is_enabled());
+        use yip_proto::control::FecPreset;
+        let fec = |extra: &str| Config::parse(&format!("{base}{extra}")).map(|c| c.fec);
+        let cfg = fec("fec_preset=hostile\nfec_redundancy=30\n")
+            .unwrap()
+            .unwrap();
+        assert_eq!(cfg.preset, FecPreset::Hostile);
+        assert!(fec("fec_preset=hostile\nfec_redundancy=25\n").is_err());
+        assert!(fec("fec_preset=adaptive\nfec_redundancy=20\n").is_err());
+        let cfg = fec("fec_redundancy=12\n").unwrap().unwrap();
+        assert_eq!(
+            (cfg.preset, cfg.parity_floor_pct()),
+            (FecPreset::Custom, Some(12))
+        );
     }
 
     #[test]

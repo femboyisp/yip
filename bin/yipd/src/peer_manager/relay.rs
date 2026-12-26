@@ -702,6 +702,9 @@ impl PeerManager {
                 if self.crypto_workers > 0 {
                     dp.set_crypto_workers(self.crypto_workers);
                 }
+                // The node's FEC setting, as a direct session gets it
+                // (#560): `fec_preset=off` is off over a relay too.
+                dp.apply_fec_config(&self.fec_config);
 
                 self.peers[idx].session_obf_key = sess_obf;
                 self.peers[idx].cached_resp = Some(resp_pkt.clone());
@@ -905,6 +908,9 @@ impl PeerManager {
         if self.crypto_workers > 0 {
             dp.set_crypto_workers(self.crypto_workers);
         }
+        // The node's FEC setting, as a direct session gets it
+        // (#560): `fec_preset=off` is off over a relay too.
+        dp.apply_fec_config(&self.fec_config);
         self.by_tag.insert(dp.conn_tag(), idx);
         self.peers[idx].session_obf_key = sess_obf;
         let decoded_resp_cert = Cert::decode(responder_payload);

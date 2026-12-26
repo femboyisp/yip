@@ -266,6 +266,7 @@ const RETX_BUFFER_TTL_MS: u64 = 2000;
 
 // A retransmission is the whole object plus this many repair symbols, so it
 // survives losses of its own. A repeat means the last one did not get through.
+// With FEC off (`fec_preset=off`) it is the object alone.
 const RETX_REPAIR_FIRST: u32 = 1;
 const RETX_REPAIR_REPEAT: u32 = 2;
 
@@ -1253,6 +1254,15 @@ impl DataPlane {
             Some(pct) => self.transport.set_fec_repair_ratio(f32::from(pct) / 100.0),
             None => self.transport.clear_fec_repair_floor(),
         }
+        // `off` is a ceiling of zero (#560), not a floor loss can raise.
+        if config.is_off() {
+            self.transport.set_fec_off();
+        }
+    }
+
+    /// Whether FEC is off on this session ([`Self::apply_fec_config`]).
+    pub fn fec_off(&self) -> bool {
+        self.transport.fec_off()
     }
 
     /// Total count of FEC symbols produced and transmitted.
@@ -1280,6 +1290,7 @@ impl DataPlane {
         yip_proto::control::FecAdaptiveStatus {
             source_symbols_tx: self.transport.source_symbols_planned(),
             repair_symbols_tx: self.transport.repair_symbols_planned(),
+            retransmits_tx: Some(self.arq_retx_count),
             bulk_raw_loss_pct: (self.transport.bulk_raw_loss() * 100.0) as f32,
             bulk_proactive: self.transport.bulk_proactive(),
         }
@@ -2767,7 +2778,10 @@ impl DataPlane {
                         continue;
                     }
 
-                    let extra_repair = if self.retx.was_retransmitted(missing_counter) {
+                    // FEC off (#560): the resend is the object alone.
+                    let extra_repair = if self.transport.fec_off() {
+                        0
+                    } else if self.retx.was_retransmitted(missing_counter) {
                         RETX_REPAIR_REPEAT
                     } else {
                         RETX_REPAIR_FIRST
@@ -5363,6 +5377,92 @@ mod tests {
         new.adopt_path_state(&mut old);
         assert!((new.transport.bulk_repair_ratio() - old_ratio).abs() < 1e-6);
         assert_eq!(new.gap_feedback_interval_ms, 42);
+    }
+
+    /// #560 review: with FEC off, a packet the peer reports lost is resent
+    /// alone, with no repair symbol; with FEC on it carries one.
+    #[test]
+    fn a_resend_under_fec_off_carries_no_repair_symbol() {
+        let resent = |off: bool| -> usize {
+            let (mut a, mut b) = dataplane_pair(TunnelMode::L3Tun, false);
+            if off {
+                a.transport.set_fec_off();
+            }
+            let mut p = vec![7u8; 1200];
+            p[0] = 0x45;
+            p[2..4].copy_from_slice(&1200u16.to_be_bytes());
+            p[9] = 6; // TCP: Bulk, with ARQ
+            let dgs = a.on_tun_packet(&p, 0).to_vec();
+            let c0 = split_wire_counter(data_wire_counter(&dgs[0])).0;
+            let report = yip_transport::LossReport {
+                delivered_count: 0,
+                high_counter: c0 + 1,
+                missing: vec![c0],
+            };
+            let sealed = b
+                .session
+                .seal(&ControlFrame::Feedback(report).encode())
+                .unwrap();
+            let mut fb = vec![PacketType::Control as u8];
+            fb.extend_from_slice(&sealed.counter.to_be_bytes());
+            fb.extend_from_slice(&sealed.ciphertext);
+            a.retx_budget = RETX_BUDGET_MAX;
+            let n = match a.on_udp_datagram(&fb, 51) {
+                Outcome::Send(out) => out.len(),
+                _ => 0,
+            };
+            assert_eq!(a.fec_adaptive_status().retransmits_tx, Some(1));
+            n
+        };
+        let (off, on) = (resent(true), resent(false));
+        assert!(off >= 1, "resent");
+        assert_eq!(
+            on,
+            off + RETX_REPAIR_FIRST as usize,
+            "off: the object alone"
+        );
+    }
+
+    /// #560: the handshakes now apply the node's FEC setting to every new
+    /// session (relayed ones had none). With the default preset that must
+    /// change nothing on the wire: the same datagrams, of the same sizes,
+    /// for a SYN, a full-size TCP packet and a small UDP one.
+    #[test]
+    fn the_default_fec_setting_changes_nothing_on_a_new_session() {
+        let mut syn = vec![0u8; 40];
+        syn[0] = 0x45;
+        syn[2..4].copy_from_slice(&40u16.to_be_bytes());
+        syn[9] = 6;
+        syn[32] = 0x50;
+        syn[33] = 0x02;
+        let mut bulk = vec![7u8; 1200];
+        bulk[0] = 0x45;
+        bulk[2..4].copy_from_slice(&1200u16.to_be_bytes());
+        bulk[9] = 6;
+        bulk[32] = 0x50;
+        bulk[33] = 0x10;
+        let mut udp = vec![3u8; 200];
+        udp[0] = 0x45;
+        udp[2..4].copy_from_slice(&200u16.to_be_bytes());
+        udp[9] = 17;
+        let wire = |apply: bool| {
+            let (mut a, _b) = dataplane_pair(TunnelMode::L3Tun, false);
+            if apply {
+                a.apply_fec_config(&yip_proto::control::FecConfig::default());
+            }
+            let sizes: Vec<Vec<usize>> = [&syn, &bulk, &udp, &bulk, &syn]
+                .iter()
+                .enumerate()
+                .map(|(i, p)| {
+                    a.on_tun_packet(p, 10 * i as u64)
+                        .iter()
+                        .map(|d| d.bytes.len())
+                        .collect()
+                })
+                .collect();
+            (sizes, a.fec_adaptive_status())
+        };
+        assert_eq!(wire(true), wire(false));
     }
 
     /// An ARQ repair is cut at the symbol size the object was sent at, not the

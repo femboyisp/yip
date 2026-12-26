@@ -292,9 +292,14 @@ impl Transport {
     /// Repair symbols for the next object of `class`, raised for a TCP
     /// handshake segment (see [`HANDSHAKE_REPAIRS`]).
     fn next_repairs(&mut self, class: FlowClass, source: u32) -> u32 {
-        let repair = self.controllers[class_index(class)].next_repair_count(source, self.now_ms);
+        let controller = &mut self.controllers[class_index(class)];
+        let repair = controller.next_repair_count(source, self.now_ms);
+        // FEC off (#560) is off for handshakes too: no raise, but both flags
+        // are still cleared so they never carry over to a later object.
+        let off = controller.max_ratio() <= f32::EPSILON;
         let young = std::mem::take(&mut self.young_tcp) && self.link_shows_loss();
-        let repair = if std::mem::take(&mut self.handshake) || young {
+        let raise = std::mem::take(&mut self.handshake) || young;
+        let repair = if raise && !off {
             repair.max(HANDSHAKE_REPAIRS)
         } else {
             repair
@@ -529,9 +534,26 @@ impl Transport {
     /// Dynamically override the repair ratio across all flow class controllers.
     pub fn set_fec_repair_ratio(&mut self, ratio: f32) {
         for c in &mut self.controllers {
+            c.set_max_ratio(1.0);
             c.set_ratio(ratio);
             c.set_min_ratio(ratio);
         }
+    }
+
+    /// Turn FEC off on every class: no parity and no up-front copies, at
+    /// any loss, until [`Self::set_fec_repair_ratio`] or
+    /// [`Self::clear_fec_repair_floor`] (#560).
+    pub fn set_fec_off(&mut self) {
+        for c in &mut self.controllers {
+            c.set_max_ratio(0.0);
+        }
+    }
+
+    /// Whether [`Self::set_fec_off`] is in force.
+    pub fn fec_off(&self) -> bool {
+        self.controllers
+            .iter()
+            .all(|c| c.max_ratio() <= f32::EPSILON)
     }
 
     /// Remove any parity floor set by [`Self::set_fec_repair_ratio`], returning
@@ -670,6 +692,26 @@ mod tests {
                 syms.len()
             );
         }
+    }
+
+    /// #560 review: FEC off is off for TCP handshakes and young TCP too,
+    /// and the flags do not carry over once FEC is back on.
+    #[test]
+    fn fec_off_sends_no_handshake_or_young_tcp_copies_under_loss() {
+        let mut t = Transport::new(vec![], 1200);
+        t.observe_loss(FlowClass::Default, 0.10);
+        t.set_fec_off();
+        for (what, flags, payload) in [("SYN", 0x02, 0), ("young TCP", 0x18, 37)] {
+            let class = t.classify(&tcp_with_flags(flags, payload), false, 0);
+            let n = t.encode_scratch_with_class(&[0u8; 80], class).len();
+            assert_eq!(n, 1, "{what}: no repairs with FEC off");
+        }
+        // Back on: a plain object after the off-time handshake is not raised.
+        t.clear_fec_repair_floor();
+        let n = t
+            .encode_scratch_with_class(&[0u8; 80], FlowClass::Default)
+            .len();
+        assert!(n < 3, "no stale handshake raise: {n}");
     }
 
     #[test]

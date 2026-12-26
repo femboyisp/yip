@@ -260,9 +260,13 @@ pub enum ControlCmd {
         preset: Option<String>,
         #[serde(default)]
         redundancy_pct: Option<u8>,
-        #[serde(default)]
+        /// Removed (#560): the codec sizes each block itself, so a fixed `k`
+        /// was never applied. Kept so that a client still sending it gets
+        /// an error rather than an acknowledgement it was set.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
         data_shards: Option<usize>,
-        #[serde(default)]
+        /// Removed (#560), as `data_shards`: parity is `redundancy_pct`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
         parity_shards: Option<usize>,
     },
     #[serde(rename = "get_daita_status")]
@@ -556,8 +560,17 @@ pub struct XdpPathCounters {
 pub struct FecAdaptiveStatus {
     /// Source symbols sent (one per packet for full-size packets).
     pub source_symbols_tx: u64,
-    /// Repair symbols sent alongside them: FEC's extra wire traffic.
+    /// Repair symbols planned alongside them (parity and up-front copies).
+    /// ARQ resends are not in it: see `retransmits_tx`.
     pub repair_symbols_tx: u64,
+    /// Packets resent after the peer reported them lost (ARQ), each with
+    /// one or two repair symbols of its own (none under `fec_preset=off`);
+    /// none of it is in `source_symbols_tx` or `repair_symbols_tx`. `None`
+    /// from a daemon that does not report it. Like the other counters it
+    /// covers the current session epoch only and restarts at zero on each
+    /// rekey.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retransmits_tx: Option<u64>,
     /// The highest raw (pre-FEC) loss estimate of any peer's Bulk class, in %.
     pub bulk_raw_loss_pct: f32,
     /// Whether any peer's Bulk class is sending copies of every packet up front.
@@ -651,6 +664,14 @@ pub enum ControlResponse {
         /// Configured DNS suffix (#383).
         #[serde(default, skip_serializing_if = "Option::is_none")]
         dns_suffix: Option<String>,
+        /// Whether yipd's DNS resolver is turned on (#559); absent from a
+        /// daemon that does not say.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        dns_enabled: Option<bool>,
+        /// Whether it is listening, so serves that zone: it can be on and
+        /// not listening when binding its address failed (#559).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        dns_served: Option<bool>,
     },
     ListPeers {
         ok: bool,
@@ -686,12 +707,13 @@ pub enum ControlResponse {
         ok: bool,
         preset: String,
         redundancy_pct: u8,
-        data_shards: usize,
-        parity_shards: usize,
         total_symbols_tx: u64,
         recovered_symbols_rx: u64,
         unrecoverable_burst_drops: u64,
-        loss_recovery_rate_pct: f32,
+        /// Recovered over recovered plus lost objects, in percent; `None`
+        /// (JSON `null`) until FEC has had a loss to repair (#560).
+        #[serde(default)]
+        loss_recovery_rate_pct: Option<f32>,
         /// What the adaptive controller is doing now; absent from daemons
         /// before 0.3.0.
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -709,6 +731,10 @@ pub enum ControlResponse {
         decoy_packets_tx: u64,
         decoy_bytes_tx: u64,
         padding_ratio_pct: f32,
+        /// What of the defence does not run on every shard of a sharded
+        /// node (#559); absent when it all does.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        shard_note: Option<String>,
     },
     Routes {
         ok: bool,
@@ -725,8 +751,12 @@ pub enum ControlResponse {
         cidrs: Vec<String>,
         domains: Vec<String>,
         apps: Vec<String>,
-        bypassed_packets: u64,
-        bypassed_bytes: u64,
+        /// Packets the rules kept out of the tunnel, dropped (#559): yipd
+        /// does not route them out another interface.
+        #[serde(alias = "bypassed_packets")]
+        blocked_packets: u64,
+        #[serde(alias = "bypassed_bytes")]
+        blocked_bytes: u64,
         overlay_packets: u64,
         overlay_bytes: u64,
     },
@@ -937,7 +967,10 @@ pub struct MdnsServiceInfo {
     pub service_type: String,
     pub instance: String,
     pub host: String,
-    pub port: u16,
+    /// `None` when the reflected record carried no SRV port (#559): `null`,
+    /// not port 0.
+    #[serde(default)]
+    pub port: Option<u16>,
     pub peer_node_id: String,
 }
 
@@ -1010,32 +1043,22 @@ impl FecPreset {
             Self::Off => FecConfig {
                 preset: *self,
                 redundancy_pct: 0,
-                data_shards: 10,
-                parity_shards: 0,
             },
             Self::Low => FecConfig {
                 preset: *self,
                 redundancy_pct: 5,
-                data_shards: 10,
-                parity_shards: 1,
             },
             Self::Adaptive => FecConfig {
                 preset: *self,
                 redundancy_pct: 12,
-                data_shards: 10,
-                parity_shards: 2,
             },
             Self::Hostile => FecConfig {
                 preset: *self,
                 redundancy_pct: 30,
-                data_shards: 10,
-                parity_shards: 4,
             },
             Self::Custom => FecConfig {
                 preset: *self,
                 redundancy_pct: 15,
-                data_shards: 10,
-                parity_shards: 2,
             },
         }
     }
@@ -1064,13 +1087,17 @@ impl fmt::Display for FecPreset {
     }
 }
 
-/// Dynamic Reed-Solomon FEC runtime configuration.
+/// Dynamic FEC runtime configuration.
+///
+/// Only the parity share is configurable: the codec picks each block's
+/// source count from the object it carries, so the fixed `data_shards` /
+/// `parity_shards` this used to carry were never applied and are gone
+/// (#560). JSON from older daemons that still has them is read, the two
+/// fields ignored.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FecConfig {
     pub preset: FecPreset,
     pub redundancy_pct: u8,
-    pub data_shards: usize,
-    pub parity_shards: usize,
 }
 
 impl FecConfig {
@@ -1083,10 +1110,69 @@ impl FecConfig {
     /// overridden percentage, is an operator asking for that much parity always.
     pub fn parity_floor_pct(&self) -> Option<u8> {
         let nominal = FecPreset::Adaptive.default_config().redundancy_pct;
-        if self.preset == FecPreset::Adaptive && self.redundancy_pct == nominal {
+        if self.preset == FecPreset::Off
+            || (self.preset == FecPreset::Adaptive && self.redundancy_pct == nominal)
+        {
             None
         } else {
             Some(self.redundancy_pct)
+        }
+    }
+
+    /// Whether FEC is off: no parity and no up-front copies at any loss
+    /// (#560: `off` used to be a floor of 0 that the controller raised
+    /// again after loss).
+    pub fn is_off(&self) -> bool {
+        self.preset == FecPreset::Off
+    }
+
+    /// The configuration an operator asked for with a preset and/or a
+    /// parity percentage (`yipctl fec set -p/-r`, `fec_preset=` /
+    /// `fec_redundancy=`) (#560). One rule for both:
+    ///
+    /// - A percentage alone pins that much parity: preset `custom`.
+    /// - `off`, `low` and `hostile` fix their percentage (0, 5, 30): naming
+    ///   one with its own value applies it, with any other value is refused.
+    /// - `adaptive` follows measured loss, so it takes no percentage.
+    /// - `custom` takes any percentage.
+    pub fn from_request(
+        preset: Option<FecPreset>,
+        redundancy_pct: Option<u8>,
+    ) -> Result<FecConfig, String> {
+        if let Some(pct) = redundancy_pct {
+            if pct > 100 {
+                return Err(format!(
+                    "redundancy percentage must be between 0 and 100, got {pct}"
+                ));
+            }
+        }
+        match (preset, redundancy_pct) {
+            (None, None) => Err(
+                "nothing to change: give a preset (off, low, adaptive, hostile, custom) \
+                 and/or a redundancy percentage"
+                    .into(),
+            ),
+            (None, Some(pct)) | (Some(FecPreset::Custom), Some(pct)) => Ok(FecConfig {
+                preset: FecPreset::Custom,
+                redundancy_pct: pct,
+            }),
+            (Some(p), None) => Ok(p.default_config()),
+            (Some(FecPreset::Adaptive), Some(pct)) => Err(format!(
+                "preset adaptive follows measured loss and takes no redundancy \
+                 percentage: use preset custom for a fixed {pct}%"
+            )),
+            (Some(p), Some(pct)) => {
+                let fixed = p.default_config();
+                if fixed.redundancy_pct == pct {
+                    Ok(fixed)
+                } else {
+                    Err(format!(
+                        "preset {} fixes redundancy at {}%: use preset custom for {pct}%",
+                        p.as_str(),
+                        fixed.redundancy_pct
+                    ))
+                }
+            }
         }
     }
 }
@@ -1519,13 +1605,40 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_fec_request_applies_what_was_asked_or_says_why_not() {
+        let req = |p: Option<FecPreset>, r: Option<u8>| FecConfig::from_request(p, r);
+        let cfg = |preset, redundancy_pct| FecConfig {
+            preset,
+            redundancy_pct,
+        };
+        // #560: `-p hostile -r 30` was silently `custom`.
+        assert_eq!(
+            req(Some(FecPreset::Hostile), Some(30)),
+            Ok(cfg(FecPreset::Hostile, 30))
+        );
+        let e = req(Some(FecPreset::Hostile), Some(25)).unwrap_err();
+        assert!(e.contains("fixes redundancy at 30%"), "{e}");
+        // `-r 12` on the default preset pinned nothing.
+        assert_eq!(req(None, Some(12)), Ok(cfg(FecPreset::Custom, 12)));
+        assert_eq!(req(None, Some(12)).unwrap().parity_floor_pct(), Some(12));
+        assert!(req(Some(FecPreset::Adaptive), Some(12)).is_err());
+        assert_eq!(
+            req(Some(FecPreset::Custom), Some(7)),
+            Ok(cfg(FecPreset::Custom, 7))
+        );
+        assert_eq!(req(Some(FecPreset::Off), None), Ok(cfg(FecPreset::Off, 0)));
+        assert!(req(None, None).is_err());
+        assert!(req(None, Some(101)).is_err());
+        // Off is a ceiling, not a floor.
+        assert!(cfg(FecPreset::Off, 0).is_off());
+        assert_eq!(cfg(FecPreset::Off, 0).parity_floor_pct(), None);
+    }
+
+    #[test]
     fn only_stock_adaptive_has_no_parity_floor() {
         assert_eq!(FecConfig::default().parity_floor_pct(), None);
-        for (preset, pct) in [
-            (FecPreset::Off, 0),
-            (FecPreset::Low, 5),
-            (FecPreset::Hostile, 30),
-        ] {
+        assert_eq!(FecPreset::Off.default_config().parity_floor_pct(), None);
+        for (preset, pct) in [(FecPreset::Low, 5), (FecPreset::Hostile, 30)] {
             assert_eq!(preset.default_config().parity_floor_pct(), Some(pct));
         }
         let pinned = FecConfig {
@@ -2012,7 +2125,7 @@ mod tests {
                 service_type: "_ssh._tcp".into(),
                 instance: "host-b._ssh._tcp.local".into(),
                 host: "desktop-2.local".into(),
-                port: 22,
+                port: Some(22),
                 peer_node_id: "bb".repeat(16),
             }],
         };
