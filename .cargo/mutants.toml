@@ -594,6 +594,12 @@ exclude_re = [
     #       matching `DataPlane::new`'s defaults.
     "bin/yipd/src/peer_manager/nat\\.rs:.*replace < with <= in PeerManager::nat_reopen",
     "bin/yipd/src/peer_manager/nat\\.rs:1009:.*in PeerManager::nat_evaluate",
+    #     - `nat_on_peer_obs` line 656 `||` -> `&&`: `Established` and
+    #       `nat_retarget_active` (`Handshaking`) are disjoint, and every
+    #       downstream step (`nat_reopen`, `looked_up`, `nat_evaluate`) already
+    #       re-checks both states before mutating or returning `Some`, so the
+    #       early return is a pure fast-path and `||` -> `&&` is equivalent.
+    "bin/yipd/src/peer_manager/nat\\.rs:656:.*replace \\|\\| with && in PeerManager::nat_on_peer_obs",
     "bin/yipd/src/peer_manager/nat\\.rs:852:.*replace (< with <=|&& with \\|\\|) in PeerManager::nat_retired_resends_due",
     "bin/yipd/src/peer_manager/relay\\.rs:(902|905):.*replace > with >= in PeerManager::finish_relayed_initiator",
     # 73. Batch 3 mutants (7) timeouts & equivalent exclusions:

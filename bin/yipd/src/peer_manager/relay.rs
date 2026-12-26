@@ -2861,7 +2861,7 @@ mod tests {
         pm.peers[0].state = PeerSessionState::Idle;
         pm.peers[0].tx_bytes = 0;
         pm.peers[0].tx_packets = 0;
-        pm.peers[0].pending_tun = vec![vec![0x60u8; 40]];
+        pm.peers[0].pending_tun = vec![vec![0x60u8; 40], vec![0x60u8; 40]];
 
         let a = generate_keypair();
         let b = generate_keypair();
@@ -2886,20 +2886,28 @@ mod tests {
             ctrl_replay: yip_crypto::ReplayWindow::new(),
         };
 
-        let payload = match pm.finish_relayed_initiator(0, None, est, Vec::new(), false, 1_000) {
-            DispatchOut::Udp(dgs) => match yip_rendezvous::decode(&dgs[0].bytes).unwrap() {
-                yip_rendezvous::Message::RelaySend { payload, .. } => payload,
-                other => panic!("expected RelaySend, got {other:?}"),
-            },
-            _ => panic!("expected DispatchOut::Udp for flushed pending_tun"),
-        };
-        assert_eq!(pm.peers[0].tx_bytes, 40);
-        assert_eq!(pm.peers[0].tx_packets, 1);
+        let payloads: Vec<Vec<u8>> =
+            match pm.finish_relayed_initiator(0, None, est, Vec::new(), false, 1_000) {
+                DispatchOut::Udp(dgs) => dgs
+                    .iter()
+                    .map(|d| match yip_rendezvous::decode(&d.bytes).unwrap() {
+                        yip_rendezvous::Message::RelaySend { payload, .. } => payload,
+                        other => panic!("expected RelaySend, got {other:?}"),
+                    })
+                    .collect(),
+                _ => panic!("expected DispatchOut::Udp for flushed pending_tun"),
+            };
+        assert_eq!(pm.peers[0].tx_bytes, 80);
+        assert_eq!(pm.peers[0].tx_packets, 2);
         let codec = yip_wire::Codec::new(auth_key, hp_key);
-        let frame = codec.deframe_borrowed(&payload[1..]).unwrap();
-        assert_eq!(
-            frame.object_id, 1,
-            "finish_relayed_initiator must apply set_shard(shard_id=1, num_shards=2) before flushing pending_tun"
+        let mut obj_ids: Vec<u16> = payloads
+            .iter()
+            .map(|p| codec.deframe_borrowed(&p[1..]).unwrap().object_id)
+            .collect();
+        obj_ids.dedup();
+        assert!(
+            obj_ids.len() >= 2 && obj_ids[1].wrapping_sub(obj_ids[0]) == 2,
+            "finish_relayed_initiator must apply set_shard(shard_id=1, num_shards=2) stride=2 before flushing pending_tun, got {obj_ids:?}"
         );
     }
 }
