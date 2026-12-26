@@ -498,9 +498,10 @@ impl PeerManager {
             .unwrap_or_default();
         let target = self.peers.iter().position(|p| match &p.state {
             PeerSessionState::Handshaking(h) => !h.via_relay && h.target == src,
-            PeerSessionState::Established(e) => {
-                !p.relay && e.rekey.as_ref().is_some_and(|rk| rk.target == src)
-            }
+            PeerSessionState::Established(e) => e
+                .rekey
+                .as_ref()
+                .is_some_and(|rk| !rk.via_relay && rk.target == src),
             PeerSessionState::Idle => false,
         });
         let Some(idx) = target else {
@@ -1121,9 +1122,14 @@ impl PeerManager {
         now_ms: u64,
     ) -> DispatchOut<'_> {
         if let Some(idx) = self.peers.iter().position(|p| {
-            p.endpoint == Some(src)
-                && matches!(&p.state, PeerSessionState::Established(epochs) if epochs.rekey.is_some())
-                && !p.relay
+            matches!(
+                &p.state,
+                PeerSessionState::Established(epochs)
+                    if epochs
+                        .rekey
+                        .as_ref()
+                        .is_some_and(|rk| !rk.via_relay && rk.target == src)
+            )
         }) {
             return self.handle_rekey_resp(idx, dg, now_ms);
         }

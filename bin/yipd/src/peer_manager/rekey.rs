@@ -165,6 +165,7 @@ impl PeerManager {
                 sent_us: (self.ping_clock)(),
                 retry_ms,
                 target,
+                via_relay: relay,
             });
             epochs.force_rekey = false;
             let frag_len = handshake_frag_len_for(self.max_egress_len);
@@ -191,13 +192,14 @@ impl PeerManager {
         // `HANDSHAKE_TOTAL_MS` elapses. `current` is never touched by either
         // path — abandoning just clears `epochs.rekey`, leaving the live
         // session exactly as it was; `needs_rekey` tries again next interval.
-        let (started_ms, last_sent_ms, retry_ms, target) = {
+        let (started_ms, last_sent_ms, retry_ms, target, rk_via_relay) = {
             let rekey = epochs.rekey.as_ref().expect("checked is_some above");
             (
                 rekey.started_ms,
                 rekey.last_sent_ms,
                 rekey.retry_ms,
                 rekey.target,
+                rekey.via_relay,
             )
         };
         if now_ms.saturating_sub(started_ms) >= HANDSHAKE_TOTAL_MS {
@@ -213,13 +215,13 @@ impl PeerManager {
             .expect("checked is_some above")
             .init_pkt
             .clone();
-        // Resend the SAME `init_pkt` verbatim, relay-wrapped when `relay`
+        // Resend the SAME `init_pkt` verbatim, relay-wrapped when `rk_via_relay`
         // (a `relay_wrap` `None` skips this send only — the round stays in
         // flight and retries again next tick), else direct to `target`.
         let frag_len = handshake_frag_len_for(self.max_egress_len);
         let pkts = handshake_packets(&pkt, frag_len, &mut self.junk_rng);
         for p in pkts {
-            if relay {
+            if rk_via_relay {
                 if let Some(d) = self.relay_wrap(idx, p) {
                     self.tick_egress.push(d);
                 }
@@ -241,6 +243,107 @@ impl PeerManager {
             rk.last_sent_ms = now_ms;
             rk.retry_ms = new_retry_ms;
         }
+    }
+
+    /// Start a direct-path upgrade rekey for a relayed `Established` peer
+    /// toward `target` (never touching `current`, so the live relayed session
+    /// continues uninterrupted if the direct probe gets no answer).
+    pub(super) fn start_direct_upgrade_rekey(
+        &mut self,
+        idx: usize,
+        target: SocketAddr,
+        now_ms: u64,
+    ) -> bool {
+        if (self.num_shards > 1 && self.shard_id != 0) || self.relay_only || !self.peers[idx].relay
+        {
+            return false;
+        }
+        let has_rekey = matches!(
+            &self.peers[idx].state,
+            PeerSessionState::Established(epochs) if epochs.rekey.is_some()
+        );
+        if has_rekey || !matches!(self.peers[idx].state, PeerSessionState::Established(_)) {
+            return false;
+        }
+        let pubkey = self.peers[idx].pubkey;
+        let cert = self
+            .membership
+            .as_ref()
+            .map(Membership::own_cert_bytes)
+            .unwrap_or_default();
+        let payload = crate::handshake::frame_init_payload(&cert);
+        let kem = self.peers[idx].kem;
+        let remote_pq_ek = self.peers[idx]
+            .pq_public_key
+            .as_deref()
+            .or_else(|| self.membership.as_ref().and_then(|m| m.pq_key_for(&pubkey)));
+        #[cfg(test)]
+        let test_ek_holder;
+        #[cfg(test)]
+        let remote_pq_ek = if remote_pq_ek.is_none() {
+            if let Some(&(privkey, _)) = testutil::peer_test_key_registry()
+                .lock()
+                .unwrap()
+                .get(&pubkey)
+            {
+                let (ek, _) = yip_crypto::derive_pq_keypair(&privkey, kem);
+                test_ek_holder = Some(ek.as_bytes().to_vec());
+                test_ek_holder.as_deref()
+            } else if let Some(privkey) = yip_crypto::lookup_test_peer_key(&pubkey) {
+                let (ek, _) = yip_crypto::derive_pq_keypair(&privkey, kem);
+                test_ek_holder = Some(ek.as_bytes().to_vec());
+                test_ek_holder.as_deref()
+            } else {
+                let (ek, _dk) = yip_crypto::derive_pq_keypair(&pubkey, kem);
+                yip_crypto::register_test_peer_key(pubkey, pubkey);
+                test_ek_holder = Some(ek.as_bytes().to_vec());
+                test_ek_holder.as_deref()
+            }
+        } else {
+            remote_pq_ek
+        };
+        let (hs, init_pkt) = match HandshakeState::start_initiator_with_kem_and_pq_ek(
+            &self.local_priv,
+            &pubkey,
+            &payload,
+            kem,
+            remote_pq_ek,
+        ) {
+            Ok(t) => t,
+            Err(e) => {
+                eprintln!("peer_manager: failed to start direct upgrade rekey: {e}");
+                return false;
+            }
+        };
+        let retry_ms = if self.obf_key.is_some() {
+            jitter_ms(HANDSHAKE_RETRY_MS)
+        } else {
+            HANDSHAKE_RETRY_MS
+        };
+        let PeerSessionState::Established(epochs) = &mut self.peers[idx].state else {
+            return false;
+        };
+        epochs.rekey = Some(crate::epoch::RekeyInFlight {
+            hs,
+            init_pkt: init_pkt.clone(),
+            started_ms: now_ms,
+            last_sent_ms: now_ms,
+            sent_us: (self.ping_clock)(),
+            retry_ms,
+            target,
+            via_relay: false,
+        });
+        let frag_len = handshake_frag_len_for(self.max_egress_len);
+        let pkts = handshake_packets(&init_pkt, frag_len, &mut self.junk_rng);
+        for p in pkts {
+            self.tick_egress.push(EgressDatagram {
+                fate: 0,
+                dst: target,
+                bytes: p,
+                df_clear: true,
+            });
+        }
+        true
     }
 
     /// Trigger immediate on-demand session rekeying for a peer without traffic interruption (#185).
@@ -346,6 +449,7 @@ impl PeerManager {
                     sent_us: (self.ping_clock)(),
                     retry_ms,
                     target: target_ep,
+                    via_relay: relay,
                 });
                 epochs.epoch()
             }
@@ -799,6 +903,19 @@ impl PeerManager {
         self.peers[idx].session_obf_key = obf_key;
         self.by_tag.remove(&old_tag);
         self.by_tag.insert(conn_tag, idx);
+        if !via_relay && self.peers[idx].relay {
+            self.peers[idx].relay = false;
+            self.set_endpoint(idx, Some(peer_addr));
+            self.peers[idx].path.reset(now_ms);
+            self.peers[idx]
+                .path
+                .committed(crate::path::PathKind::Punched);
+            self.peers[idx].path_kind = Some(crate::path::PathKind::Punched);
+            self.peers[idx].relay_track.via = None;
+            self.rerun_relay_pass();
+            self.peer_stats_dirty = true;
+            eprintln!("yipd: a peer on the relay answered on the direct path: moved to it");
+        }
         self.record_new_epoch(idx);
         // #568: this node completed a handshake: a dropped one is done with.
         let pk = self.peers[idx].pubkey;
@@ -1080,6 +1197,7 @@ mod tests {
                 sent_us: 0,
                 retry_ms: 1000,
                 target: ep_b,
+                via_relay: false,
             });
         }
 
@@ -1209,6 +1327,7 @@ mod tests {
                 sent_us: 0,
                 retry_ms: 1000,
                 target: ep_b,
+                via_relay: false,
             });
         }
 
@@ -1339,6 +1458,7 @@ mod tests {
                 sent_us: 0,
                 retry_ms: 1000,
                 target: ep_b,
+                via_relay: false,
             });
         }
 
@@ -1581,6 +1701,7 @@ mod tests {
                 sent_us: 0,
                 retry_ms: 1000,
                 target: ep_b,
+                via_relay: false,
             });
         }
 

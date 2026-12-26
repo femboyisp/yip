@@ -362,6 +362,7 @@ fn rekey_with_a_clock_that_went_back_completes_by_cookie() {
             retry_ms: 1000,
             target: ep_b,
             sent_us: 0,
+            via_relay: false,
         });
     }
     let reply = udp(pm_b.on_udp(ep_a, &init_pkt, 100));
@@ -429,6 +430,7 @@ fn a_rekey_completed_by_cookie_times_no_round_trip() {
             retry_ms: 1000,
             target: ep_b,
             sent_us: 0,
+            via_relay: false,
         });
     }
     let old_tag = established_tag(&pm_a, 0).unwrap();
@@ -1903,6 +1905,7 @@ fn handshakes_put_together_from_relayed_fragments_are_handled_by_type() {
             sent_us: 0,
             retry_ms: 1000,
             target: mock_server(),
+            via_relay: true,
         });
     }
     let (_est, resp_pkt, _, _) =

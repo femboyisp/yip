@@ -132,6 +132,10 @@ pub(super) struct NatState {
     /// Per peer: the relayed handshake a reopen dropped, until its attempt
     /// would have ended. A peer that answered it holds that session.
     retired: HashMap<[u8; 32], Retired>,
+    /// Relayed `Established` peers awaiting a direct-address lookup answer to
+    /// launch a one-shot direct-upgrade rekey after our NAT classified as
+    /// predictable symmetric.
+    direct_upgrade_pending: std::collections::HashSet<[u8; 32]>,
     /// Logged once: a peer behind a symmetric NAT like ours.
     both_symmetric_logged: bool,
 }
@@ -168,6 +172,7 @@ impl Default for NatState {
             reopen_seq: HashMap::new(),
             reopen_glare: HashMap::new(),
             retired: HashMap::new(),
+            direct_upgrade_pending: std::collections::HashSet::new(),
             both_symmetric_logged: false,
         }
     }
@@ -462,9 +467,33 @@ impl PeerManager {
             return;
         }
         for idx in 0..self.peers.len() {
-            if matches!(self.peers[idx].state, PeerSessionState::Established(_))
-                || self.peers[idx].path.stage() != PathStage::Punching
-            {
+            if matches!(self.peers[idx].state, PeerSessionState::Established(_)) {
+                // A late-joining symmetric node can accept a crossing relayed
+                // Init before its own NAT classification finishes; once we know
+                // our mapping is predictable, re-lookup so the peer receives
+                // our observations and send a non-disruptive direct upgrade
+                // Init so our NAT opens and the peer can punch back.
+                if r.predictable && self.peers[idx].relay && !self.relay_only {
+                    self.peers[idx].last_lookup_ms = None;
+                    if let Some(dgs) = self.maybe_lookup(idx, now_ms) {
+                        self.tick_egress.extend(dgs);
+                    }
+                    let pk = self.peers[idx].pubkey;
+                    if !self.nat_relay_at_once(idx) {
+                        let direct_target = self.nat.peers.get(&pk).and_then(|pn| {
+                            pn.seen
+                                .or_else(|| pn.signed.as_ref().and_then(|v| v.first().copied()))
+                        });
+                        if let Some(target) = direct_target {
+                            self.start_direct_upgrade_rekey(idx, target, now_ms);
+                        } else {
+                            self.nat.direct_upgrade_pending.insert(pk);
+                        }
+                    }
+                }
+                continue;
+            }
+            if self.peers[idx].path.stage() != PathStage::Punching {
                 continue;
             }
             // Only a predictable mapping is worth more of the window.
@@ -475,6 +504,22 @@ impl PeerManager {
             if let Some(dgs) = self.maybe_lookup(idx, now_ms) {
                 self.tick_egress.extend(dgs);
             }
+        }
+    }
+
+    /// Launch a pending one-shot direct-upgrade rekey for relayed peer `idx`
+    /// once its lookup answer supplies a direct address.
+    pub(super) fn maybe_start_pending_direct_upgrade(&mut self, idx: usize, now_ms: u64) {
+        let pk = self.peers[idx].pubkey;
+        if !self.nat.direct_upgrade_pending.remove(&pk) || self.nat_relay_at_once(idx) {
+            return;
+        }
+        let direct_target = self.nat.peers.get(&pk).and_then(|pn| {
+            pn.seen
+                .or_else(|| pn.signed.as_ref().and_then(|v| v.first().copied()))
+        });
+        if let Some(target) = direct_target {
+            self.start_direct_upgrade_rekey(idx, target, now_ms);
         }
     }
 
@@ -5297,5 +5342,110 @@ mod tests {
             }
             _ => panic!("expected Established after relayed resp"),
         }
+    }
+
+    #[test]
+    fn predictable_symmetric_relayed_peer_upgrades_to_direct_on_nat_classified() {
+        let ep: SocketAddr = "198.51.100.80:51820".parse().unwrap();
+        let ip = ep.ip();
+        let ca = test_ca();
+        let (mut pm, local, peer_kp, _tag) = established_relay_pm(100);
+        let own_sign = ed25519_dalek::SigningKey::from_bytes(&[0x61u8; 32]);
+        let own_cert = mk_cert(&ca, local.public, own_sign.verifying_key().to_bytes());
+        pm.membership = Some(Membership::new(
+            vec![ca.verifying_key().to_bytes()],
+            TEST_NET,
+            own_cert,
+            own_sign.to_bytes(),
+            empty_roots(),
+            Vec::new(),
+        ));
+        let (peer_ek, _) =
+            yip_crypto::derive_pq_keypair(&peer_kp.private, yip_crypto::PqKemAlgorithm::MlKem768);
+        pm.peers[0].pq_public_key = Some(peer_ek.as_bytes().to_vec());
+        pm.peers[0].last_lookup_ms = Some(500);
+        pm.nat.prober.set_server(Some(mock_server()), 0);
+        pm.nat.prober.set_result_for_test(crate::nat::NatResult {
+            nat_type: crate::nat::NatType::Symmetric,
+            mapping: crate::nat::Mapping::AddressAndPortDependent,
+            filtering: crate::nat::Filtering::AddressAndPortDependent,
+            mapped: Some(SocketAddr::new(ip, 50_000)),
+            observations: vec![
+                SocketAddr::new(ip, 50_001),
+                SocketAddr::new(ip, 50_002),
+                SocketAddr::new(ip, 50_003),
+            ],
+            port_delta: Some(1),
+            predictable: true,
+            provisional: false,
+            reason: None,
+            at_ms: 0,
+        });
+
+        // 1. Without a known direct address yet, `on_nat_classified` re-looks up
+        //    the relayed peer and queues `direct_upgrade_pending`.
+        pm.tick_egress.clear();
+        pm.on_nat_classified(1_000);
+        assert_eq!(pm.peers[0].last_lookup_ms, Some(1_000));
+        assert!(pm.nat.direct_upgrade_pending.contains(&peer_kp.public));
+
+        // 2. When `PeerCandidate` arrives with the peer's direct address,
+        //    `maybe_start_pending_direct_upgrade` launches a direct-upgrade rekey
+        //    (`via_relay == false`) toward `ep`.
+        pm.tick_egress.clear();
+        let cand = rdv_bytes(&yip_rendezvous::Message::PeerInfo {
+            node: node_id(&peer_kp.public),
+            reflexive: ep,
+            record: None,
+        });
+        let _ = pm.on_rdv(mock_server(), &cand, 1_050);
+        assert!(!pm.nat.direct_upgrade_pending.contains(&peer_kp.public));
+        let init_dgs: Vec<_> = pm
+            .tick_egress
+            .iter()
+            .filter(|d| d.dst == ep)
+            .cloned()
+            .collect();
+        assert!(
+            !init_dgs.is_empty(),
+            "pending direct upgrade must emit Init directly to peer's address"
+        );
+        let init_pkt = match &pm.peers[0].state {
+            PeerSessionState::Established(epochs) => {
+                let rk = epochs
+                    .rekey
+                    .as_ref()
+                    .expect("direct upgrade rekey in flight");
+                assert!(!rk.via_relay);
+                assert_eq!(rk.target, ep);
+                rk.init_pkt.clone()
+            }
+            _ => panic!("expected Established"),
+        };
+
+        // 3. A relayed Resp MUST NOT complete a direct-upgrade rekey.
+        let peer_sign = ed25519_dalek::SigningKey::from_bytes(&[0x62u8; 32]);
+        let peer_cert = mk_cert(&ca, peer_kp.public, peer_sign.verifying_key().to_bytes());
+        let mut peer_cert_bytes = Vec::new();
+        peer_cert.encode(&mut peer_cert_bytes);
+        let (_est_r, resp_pkt, _, _) =
+            HandshakeState::start_responder(&peer_kp.private, &init_pkt, &peer_cert_bytes).unwrap();
+        let relayed_resp = rdv_bytes(&yip_rendezvous::Message::RelayDeliver {
+            src: node_id(&peer_kp.public),
+            payload: resp_pkt.clone(),
+        });
+        let _ = pm.on_rdv(mock_server(), &relayed_resp, 1_100);
+        assert!(
+            pm.peers[0].relay,
+            "relayed Resp must not complete direct upgrade"
+        );
+
+        // 4. The direct Resp from `ep` completes the upgrade and moves the peer
+        //    off the relay to `PathKind::Punched`.
+        let out = pm.handle_handshake_resp(ep, &resp_pkt, 1_150);
+        assert!(!matches!(out, DispatchOut::None));
+        assert!(!pm.peers[0].relay, "direct Resp must move peer off relay");
+        assert_eq!(pm.peers[0].endpoint, Some(ep));
+        assert_eq!(pm.peers[0].path_kind, Some(crate::path::PathKind::Punched));
     }
 }

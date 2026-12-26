@@ -271,10 +271,8 @@ impl PeerManager {
                         let first = *track.answered_by.get_or_insert(slot) == slot;
                         // A handshake moved to where the peer's Init came
                         // from (#568) is not moved back meanwhile.
-                        if first
-                            && !matches!(self.peers[idx].state, PeerSessionState::Established(_))
-                            && !self.nat_retarget_active(idx)
-                        {
+                        let est = matches!(self.peers[idx].state, PeerSessionState::Established(_));
+                        if first && !est && !self.nat_retarget_active(idx) {
                             // Where the relay sees the peer, checked like any
                             // observation (#568): a private address only
                             // from a private relay.
@@ -298,6 +296,20 @@ impl PeerManager {
                                     }
                                 }
                             }
+                        } else if first && est && self.peers[idx].relay {
+                            // Relayed Established peer: record its current NAT
+                            // address without touching the live session, and
+                            // launch a pending direct-upgrade probe if our NAT
+                            // just classified as predictable symmetric.
+                            match (self.membership.as_ref(), record.as_deref()) {
+                                (Some(_), Some(r)) => {
+                                    self.nat_on_peer_record(idx, src, addr, r, now_ms);
+                                }
+                                _ => {
+                                    self.nat_note_seen(idx, src, addr, now_ms);
+                                }
+                            }
+                            self.maybe_start_pending_direct_upgrade(idx, now_ms);
                         }
                     }
                 }
@@ -794,8 +806,11 @@ impl PeerManager {
         // `relayed_handshake_init` for the full black-hole rationale. A
         // direct peer with a relayed Resp falls through to the
         // non-`Handshaking` drop below (fail-closed; `current` untouched).
-        if matches!(&self.peers[idx].state, PeerSessionState::Established(epochs) if epochs.rekey.is_some())
-            && self.peers[idx].relay
+        if matches!(
+            &self.peers[idx].state,
+            PeerSessionState::Established(epochs)
+                if epochs.rekey.as_ref().is_some_and(|rk| rk.via_relay)
+        ) && self.peers[idx].relay
         {
             return self.rekey_resp_core(idx, dg, now_ms, true);
         }
@@ -1681,6 +1696,7 @@ mod tests {
                 sent_us: 0,
                 retry_ms: 1000,
                 target: mock_server(), // unused: the relay path overrides addressing
+                via_relay: true,
             });
         }
 
@@ -1777,6 +1793,7 @@ mod tests {
                 sent_us: 0,
                 retry_ms: 1000,
                 target: mock_server(), // unused: this test never reaches addressing
+                via_relay: true,
             });
         }
 
