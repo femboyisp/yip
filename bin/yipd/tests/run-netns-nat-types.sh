@@ -989,10 +989,12 @@ for variant in "7b symmetric_seq_after 15" "7b symmetric_seq_after 15.4" \
     fwd="$(relay_forwarded)" || { dump_logs; exit 1; }
     again=no; answered=no; crossed=no
     # A tried a direct path again, or (A's relayed handshake crossed B's
-    # lookup) B moved from the relayed session to the direct one: then the
-    # relay carried that session's first packets, a few.
+    # lookup) B moved from the relayed session to the direct one — or B's
+    # boot-floor gate refused A's crossing relayed Init (2 fragments) before
+    # the direct punch took over: then the relay carried a few datagrams.
     logged yipA "trying a direct path again" && again=yes
     logged yipB "answered on the direct path: moved to it" && again=yes && crossed=yes
+    logged yipB "stale/replayed Init refused" && crossed=yes
     fwd_max=0
     [ "$crossed" = yes ] && fwd_max=10
     logged yipA "answered the handshake of the member that looked this node up" && answered=yes
