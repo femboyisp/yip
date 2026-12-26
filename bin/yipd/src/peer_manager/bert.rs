@@ -178,7 +178,18 @@ mod tests {
             .bert_stop(None)
             .unwrap_err()
             .contains("no bit error rate"));
+        // On (num_shards=1, shard_id=1), `num_shards > 1` is false (kills `>` -> `>=` on bert_start/bert_stop).
         pm.num_shards = 1;
+        pm.set_shard_id(1);
+        assert!(pm
+            .bert_stop(None)
+            .unwrap_err()
+            .contains("no bit error rate"));
+        assert!(pm
+            .bert_start("", test_params())
+            .unwrap_err()
+            .contains("name the peer"));
+        pm.set_shard_id(0);
 
         // Relayed peer -> bert_direct_endpoint is None, bert_start refused
         pm.peers[0].relay = true;
@@ -205,6 +216,11 @@ mod tests {
         pm.tick_bert(200);
         assert!(!pm.tick_egress.is_empty(), "tick_bert must emit Request");
         assert_eq!(pm.tick_egress[0].dst, ep);
+        assert_ne!(
+            pm.bert_status(Some(&st.id)).unwrap().phase,
+            yip_proto::bert::BertPhase::Failed,
+            "direct established peer must stay active on tick_bert"
+        );
 
         // Reject Accept with duration_ms == 0 (kills duration_ms > 0 -> >=)
         let mut zero_dur = test_params();
@@ -236,20 +252,24 @@ mod tests {
 
         // Inbound INNER_TYPE_BERT frame through process_encrypted_control reaches on_bert_frame
         // (kills delete match arm INNER_TYPE_BERT in gossip.rs).
+        let (mut pm_a, mut pm_b, _ep_b) = established_pair_for_roaming();
+        pm_a.set_bert_policy(pol);
+        pm_b.set_bert_policy(pol);
+        let _ = pm_a.bert.take_outbox();
+        let _ = pm_b.bert.take_outbox();
         let req_payload = BertMsg::Request {
             id: 0xfeed_beef,
             params: test_params(),
         }
         .encode();
         let framed = {
-            let est = pm.peers[0].state.as_established_mut().unwrap();
-            est.ctrl_codec()
-                .seal(1, crate::control_codec::INNER_TYPE_BERT, &req_payload, 0)
+            let est = pm_a.peers[0].state.as_established_mut().unwrap();
+            seal_control(est, crate::control_codec::INNER_TYPE_BERT, &req_payload, 0).expect("seal")
         };
-        let _ = pm.process_encrypted_control(0, &framed, 400, false);
+        let _ = pm_b.process_encrypted_control(0, &framed, 400, false);
         assert!(
-            !pm.bert.take_outbox().is_empty(),
-            "INNER_TYPE_BERT must dispatch to bert manager"
+            !pm_b.bert.take_outbox().is_empty(),
+            "INNER_TYPE_BERT must dispatch to bert manager and emit Accept"
         );
     }
 }
