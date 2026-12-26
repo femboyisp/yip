@@ -182,6 +182,7 @@ pub(super) fn not_applied(running: &Config, new: &Config) -> Vec<&'static str> {
         control_allow_exit,
         control_accept_v4,
         control_accept_v6,
+        bert: _,
     } = new;
     let r = running;
     let mut out: Vec<&'static str> = Vec::new();

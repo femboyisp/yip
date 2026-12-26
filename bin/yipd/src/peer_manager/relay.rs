@@ -24,7 +24,7 @@ pub(super) struct RelayTrack {
     pub(super) relookup_ms: Option<u64>,
     /// The relay whose answer drove punching in the current lookup round;
     /// later answers from other relays only add to `found`.
-    answered_by: Option<usize>,
+    pub(super) answered_by: Option<usize>,
     /// The relay address this peer's relayed egress goes to. Shard 0: the
     /// last one announced to worker shards (`ShardMsg::RelayVia`); a worker
     /// shard: the last one announced to it (else the first relay address).
@@ -271,10 +271,8 @@ impl PeerManager {
                         let first = *track.answered_by.get_or_insert(slot) == slot;
                         // A handshake moved to where the peer's Init came
                         // from (#568) is not moved back meanwhile.
-                        if first
-                            && !matches!(self.peers[idx].state, PeerSessionState::Established(_))
-                            && !self.nat_retarget_active(idx)
-                        {
+                        let est = matches!(self.peers[idx].state, PeerSessionState::Established(_));
+                        if first && !est && !self.nat_retarget_active(idx) {
                             // Where the relay sees the peer, checked like any
                             // observation (#568): a private address only
                             // from a private relay.
@@ -297,6 +295,25 @@ impl PeerManager {
                                         self.peers[idx].path.on_peer_candidate(addr, now_ms);
                                     }
                                 }
+                            }
+                        } else if first && est && self.peers[idx].relay {
+                            // Relayed Established peer: record its current NAT
+                            // address without touching the live session, and
+                            // launch a pending direct-upgrade probe if our NAT
+                            // just classified as predictable symmetric.
+                            match (self.membership.as_ref(), record.as_deref()) {
+                                (Some(_), Some(r)) => {
+                                    self.nat_on_peer_record(idx, src, addr, r, now_ms);
+                                }
+                                _ => {
+                                    self.nat_note_seen(idx, src, addr, now_ms);
+                                }
+                            }
+                            let dgs = self.maybe_start_pending_direct_upgrade(idx, now_ms);
+                            if !dgs.is_empty() {
+                                self.egress.clear();
+                                self.egress.extend(dgs);
+                                return DispatchOut::Udp(&self.egress);
                             }
                         }
                     }
@@ -797,8 +814,11 @@ impl PeerManager {
         // `relayed_handshake_init` for the full black-hole rationale. A
         // direct peer with a relayed Resp falls through to the
         // non-`Handshaking` drop below (fail-closed; `current` untouched).
-        if matches!(&self.peers[idx].state, PeerSessionState::Established(epochs) if epochs.rekey.is_some())
-            && self.peers[idx].relay
+        if matches!(
+            &self.peers[idx].state,
+            PeerSessionState::Established(epochs)
+                if epochs.rekey.as_ref().is_some_and(|rk| rk.via_relay)
+        ) && self.peers[idx].relay
         {
             return self.rekey_resp_core(idx, dg, now_ms, true);
         }
@@ -1687,6 +1707,7 @@ mod tests {
                 sent_us: 0,
                 retry_ms: 1000,
                 target: mock_server(), // unused: the relay path overrides addressing
+                via_relay: true,
             });
         }
 
@@ -1783,6 +1804,7 @@ mod tests {
                 sent_us: 0,
                 retry_ms: 1000,
                 target: mock_server(), // unused: this test never reaches addressing
+                via_relay: true,
             });
         }
 
@@ -2834,6 +2856,65 @@ mod tests {
         let _ = pm.tick(0);
         let _ = pm.tick(100);
         assert_eq!(pm.peers[0].relay_track.relookup_ms, None);
+    }
+
+    #[test]
+    fn finish_relayed_initiator_counts_pending_tun_tx_bytes_and_packets() {
+        let (mut pm, _local, _peer_kp, _tag) = established_relay_pm(100);
+        pm.num_shards = 2;
+        pm.shard_id = 1;
+        pm.crypto_workers = 1;
+        pm.peers[0].state = PeerSessionState::Idle;
+        pm.peers[0].tx_bytes = 0;
+        pm.peers[0].tx_packets = 0;
+        pm.peers[0].pending_tun = vec![vec![0x60u8; 40], vec![0x60u8; 40]];
+
+        let a = generate_keypair();
+        let b = generate_keypair();
+        let mut ini = yip_crypto::Handshake::initiator(&a.private, &b.public).unwrap();
+        let mut rsp = yip_crypto::Handshake::responder(&b.private).unwrap();
+        let m1 = ini.write_message(&[]).unwrap();
+        rsp.read_message(&m1).unwrap();
+        let m2 = rsp.write_message(&[]).unwrap();
+        ini.read_message(&m2).unwrap();
+        let cb = ini.channel_binding();
+        let (auth_key, hp_key) = crate::wire_glue::derive_wire_keys(&cb);
+        let (raw_send_key, raw_recv_key) = ini.raw_split_keys();
+        let (init_ctrl, resp_ctrl) = crate::control_codec::derive_control_keys(&auth_key);
+        let est = crate::handshake::Established {
+            session: ini.into_session().unwrap(),
+            auth_key,
+            hp_key,
+            raw_send_key,
+            raw_recv_key,
+            ctrl_codec: crate::control_codec::ControlCodec::new(init_ctrl, resp_ctrl),
+            ctrl_send_nonce: 0,
+            ctrl_replay: yip_crypto::ReplayWindow::new(),
+        };
+
+        let payloads: Vec<Vec<u8>> =
+            match pm.finish_relayed_initiator(0, None, est, Vec::new(), false, 1_000) {
+                DispatchOut::Udp(dgs) => dgs
+                    .iter()
+                    .map(|d| match yip_rendezvous::decode(&d.bytes).unwrap() {
+                        yip_rendezvous::Message::RelaySend { payload, .. } => payload,
+                        other => panic!("expected RelaySend, got {other:?}"),
+                    })
+                    .collect(),
+                _ => panic!("expected DispatchOut::Udp for flushed pending_tun"),
+            };
+        assert_eq!(pm.peers[0].tx_bytes, 80);
+        assert_eq!(pm.peers[0].tx_packets, 2);
+        let codec = yip_wire::Codec::new(auth_key, hp_key);
+        let mut obj_ids: Vec<u16> = payloads
+            .iter()
+            .map(|p| codec.deframe_borrowed(&p[1..]).unwrap().object_id)
+            .collect();
+        obj_ids.dedup();
+        assert!(
+            obj_ids.len() >= 2 && obj_ids[1].wrapping_sub(obj_ids[0]) == 2,
+            "finish_relayed_initiator must apply set_shard(shard_id=1, num_shards=2) stride=2 before flushing pending_tun, got {obj_ids:?}"
+        );
     }
 }
 

@@ -1787,4 +1787,61 @@ mod tests {
             ShardUdpOutcome::Local(_)
         ));
     }
+
+    #[test]
+    fn obf_egress_wraps_only_reflect_to_nat_probe_addrs() {
+        let (mut pm, _local, _peer_kp, _tag) = established_relay_pm(100);
+        let psk = [0x33u8; 32];
+        let key = yip_obf::derive_key(&psk);
+        pm.set_obf_psk(Some(psk));
+        let probe_addr: SocketAddr = "198.51.100.61:51821".parse().unwrap();
+        let other_addr: SocketAddr = "198.51.100.62:51821".parse().unwrap();
+        pm.set_nat_probe_addrs(vec![probe_addr]);
+
+        let mut reflect = Vec::new();
+        yip_rendezvous::encode(
+            &yip_rendezvous::Message::Reflect {
+                txid: [5u8; 8],
+                change: 0,
+            },
+            &mut reflect,
+        );
+        let mut not_found = Vec::new();
+        yip_rendezvous::encode(
+            &yip_rendezvous::Message::NotFound { node: [1u8; 16] },
+            &mut not_found,
+        );
+
+        let mut dgs = vec![
+            EgressDatagram {
+                fate: 0,
+                dst: probe_addr,
+                bytes: reflect.clone(),
+                df_clear: true,
+            },
+            EgressDatagram {
+                fate: 0,
+                dst: probe_addr,
+                bytes: not_found.clone(),
+                df_clear: true,
+            },
+            EgressDatagram {
+                fate: 0,
+                dst: other_addr,
+                bytes: reflect.clone(),
+                df_clear: true,
+            },
+        ];
+        pm.obf_egress_by(&mut dgs, |_| None);
+        // 1. Reflect to probe_addr -> wrapped under RDV_TYPE
+        let (ptype, body) = yip_obf::deobfuscate(&key, &dgs[0].bytes).expect("rdv obf");
+        assert_eq!(ptype, yip_obf::RDV_TYPE);
+        assert_eq!(body, reflect);
+        // 2. Non-Reflect to probe_addr -> NOT wrapped as RDV_TYPE
+        let (ptype1, _) = yip_obf::deobfuscate(&key, &dgs[1].bytes).expect("peer obf");
+        assert_ne!(ptype1, yip_obf::RDV_TYPE);
+        // 3. Reflect to non-probe_addr -> NOT wrapped as RDV_TYPE
+        let (ptype2, _) = yip_obf::deobfuscate(&key, &dgs[2].bytes).expect("peer obf");
+        assert_ne!(ptype2, yip_obf::RDV_TYPE);
+    }
 }

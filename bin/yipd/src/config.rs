@@ -640,6 +640,9 @@ pub struct Config {
     pub config_path: Option<std::path::PathBuf>,
     /// Whether unencrypted plaintext gossip is permitted (#207).
     pub allow_plaintext_gossip: Option<bool>,
+    /// Bit error rate test limits (#557): `bert_allow` (default off: peers'
+    /// tests are refused), `bert_max_rate_kbps`, `bert_max_duration_secs`.
+    pub bert: crate::bert::BertPolicy,
     /// Optional local IPv4 overlay address and prefix length (`ipv4 = "10.99.0.1/24"`).
     pub node_ipv4: Option<(std::net::Ipv4Addr, u8)>,
     /// Optional IPv4 CIDRs advertised by this node in its signed certificate.
@@ -1880,6 +1883,7 @@ impl Config {
         let mut xdp_ifname: Option<String> = None;
         let mut xdp_mode: Option<String> = None;
         let mut allow_plaintext_gossip: Option<bool> = None;
+        let mut bert = crate::bert::BertPolicy::default();
         let mut node_ipv4: Option<(std::net::Ipv4Addr, u8)> = None;
         let mut advertise_routes_v4: Vec<(std::net::Ipv4Addr, u8)> = Vec::new();
         let mut cur_allowed_ips: Vec<(std::net::Ipv4Addr, u8)> = Vec::new();
@@ -2518,6 +2522,48 @@ impl Config {
                     };
                     allow_plaintext_gossip = Some(b);
                 }
+                "bert_allow" => {
+                    bert.allow = match val.to_ascii_lowercase().as_str() {
+                        "true" | "1" | "yes" | "on" => true,
+                        "false" | "0" | "no" | "off" => false,
+                        other => {
+                            return Err(io::Error::new(
+                                io::ErrorKind::InvalidData,
+                                format!("invalid boolean value for bert_allow: {other}"),
+                            ));
+                        }
+                    };
+                }
+                "bert_max_rate_kbps" => {
+                    let v = val
+                        .parse::<u32>()
+                        .ok()
+                        .filter(|v| (1..=crate::bert::RATE_CEILING_KBPS).contains(v));
+                    bert.max_rate_kbps = v.ok_or_else(|| {
+                        io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            format!(
+                                "bert_max_rate_kbps must be 1..={}: {val}",
+                                crate::bert::RATE_CEILING_KBPS
+                            ),
+                        )
+                    })?;
+                }
+                "bert_max_duration_secs" => {
+                    let v = val
+                        .parse::<u32>()
+                        .ok()
+                        .filter(|v| (1..=crate::bert::DURATION_CEILING_SECS).contains(v));
+                    bert.max_duration_secs = v.ok_or_else(|| {
+                        io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            format!(
+                                "bert_max_duration_secs must be 1..={}: {val}",
+                                crate::bert::DURATION_CEILING_SECS
+                            ),
+                        )
+                    })?;
+                }
                 "ipv4" => {
                     node_ipv4 = Some(parse_ipv4_cidr(val)?);
                 }
@@ -3120,6 +3166,7 @@ impl Config {
             kem: global_kem.unwrap_or(yip_crypto::PqKemAlgorithm::MlKem768),
             config_path: None,
             allow_plaintext_gossip,
+            bert,
             node_ipv4,
             advertise_routes_v4,
             peer_allowed_ips,
@@ -3261,6 +3308,39 @@ mod tests {
         assert_eq!(c.pipeline_workers, 3);
         assert!(parse_min_config_err("pipeline = sometimes\n").contains("pipeline"));
         assert!(parse_min_config_err("pipeline_workers = 0\n").contains("pipeline_workers"));
+    }
+
+    /// BERT (#557): off unless asked for, limits within their ceilings.
+    #[test]
+    fn bert_keys_default_to_refusing_and_check_their_limits() {
+        let base = BASE_CFG;
+        let c = Config::parse(base).unwrap();
+        assert_eq!(c.bert, crate::bert::BertPolicy::default());
+        assert!(!c.bert.allow);
+        let set =
+            format!("{base}bert_allow=yes\nbert_max_rate_kbps=500\nbert_max_duration_secs=5\n");
+        let c = Config::parse(&set).unwrap();
+        assert_eq!(
+            c.bert,
+            crate::bert::BertPolicy {
+                allow: true,
+                max_rate_kbps: 500,
+                max_duration_secs: 5,
+            }
+        );
+        for bad in [
+            "bert_allow=maybe",
+            "bert_max_rate_kbps=0",
+            "bert_max_rate_kbps=999999999",
+            "bert_max_duration_secs=0",
+            "bert_max_duration_secs=86400",
+        ] {
+            let key = bad.split('=').next().unwrap();
+            assert!(
+                parse_min_config_err(&format!("{bad}\n")).contains(key),
+                "{bad}"
+            );
+        }
     }
 
     #[test]
@@ -6759,5 +6839,12 @@ local_public=0000000000000000000000000000000000000000000000000000000000000002
             err.contains(&format!("line {line}: invalid dns_allow_cidrs")),
             "{err}"
         );
+    }
+
+    #[test]
+    fn nat_port_prediction_parses_on_and_off() {
+        assert!(parse_min_config("").nat_port_prediction);
+        assert!(!parse_min_config("nat_port_prediction = off\n").nat_port_prediction);
+        assert!(parse_min_config("nat_port_prediction = on\n").nat_port_prediction);
     }
 }

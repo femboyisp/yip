@@ -2606,11 +2606,11 @@ pub fn run_sharded(config: Config, num_shards: usize) -> io::Result<()> {
                 v6only,
                 cfg,
                 std::sync::Arc::clone(&coord.counters),
-                &yip_io::af_xdp::BusyRetry {
-                    deadline: Some(
-                        std::time::Instant::now() + yip_io::af_xdp::STARTUP_BIND_DEADLINE,
-                    ),
-                    ..yip_io::af_xdp::BusyRetry::STARTUP
+                &{
+                    let mut retry = yip_io::af_xdp::BusyRetry::STARTUP;
+                    retry.deadline =
+                        Some(std::time::Instant::now() + yip_io::af_xdp::STARTUP_BIND_DEADLINE);
+                    retry
                 },
                 // SIGTERM is handled already (`handle_term` above): a stop
                 // ends the busy retries instead of waiting them out.
@@ -6284,5 +6284,26 @@ mod tests {
                 .starts_with("xdp_mode=offload is not supported by the driver of yip-no-such0 ("),
             "{e}"
         );
+    }
+
+    #[test]
+    fn egress_pool_size_reads_env() {
+        let orig_pool = std::env::var_os("YIP_EGRESS_POOL");
+        let orig_size = std::env::var_os("YIP_EGRESS_POOL_SIZE");
+        std::env::remove_var("YIP_EGRESS_POOL");
+        std::env::remove_var("YIP_EGRESS_POOL_SIZE");
+        assert_eq!(egress_pool_size(), None);
+        std::env::set_var("YIP_EGRESS_POOL", "1");
+        assert_eq!(egress_pool_size(), Some(4));
+        std::env::set_var("YIP_EGRESS_POOL_SIZE", "7");
+        assert_eq!(egress_pool_size(), Some(7));
+        match orig_pool {
+            Some(v) => std::env::set_var("YIP_EGRESS_POOL", v),
+            None => std::env::remove_var("YIP_EGRESS_POOL"),
+        }
+        match orig_size {
+            Some(v) => std::env::set_var("YIP_EGRESS_POOL_SIZE", v),
+            None => std::env::remove_var("YIP_EGRESS_POOL_SIZE"),
+        }
     }
 }

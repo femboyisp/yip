@@ -114,6 +114,7 @@ mod tests {
 
     #[test]
     fn exp_table_is_primitive() {
+        assert_eq!(TABLES.log[1], 0, "log(1) must be 0, not 255");
         // A primitive generator visits all 255 nonzero elements before repeating.
         let mut seen = [false; 256];
         let mut x = 1u8;

@@ -211,11 +211,25 @@ if [ -n "$LATE_NO_MEMBERSHIP" ]; then
     RDV_SIGNED_ARGS=(--allow-unsigned)
 fi
 
+# `<name> <peer name>`: a veth pair with a MAC address of its own on each end.
+# Links made in the root namespace are seen by udev, whose default
+# MACAddressPolicy=persistent gives a link without a set address one derived
+# from its name. Both routers' `wan` (and both LAN nodes' `hlan`) then had
+# the same MAC on one bridge, which sent frames for one to the other. An
+# address set at creation is left alone.
+VETH_N=0
+veth_pair() {
+    VETH_N=$((VETH_N + 1))
+    local hi=$((VETH_N / 256)) lo=$((VETH_N % 256))
+    ip link add "$1" address "$(printf '02:59:50:00:%02x:%02x' "$hi" "$lo")" type veth \
+        peer name "$2" address "$(printf '02:59:50:01:%02x:%02x' "$hi" "$lo")"
+}
+
 # `<ns> <host veth> <ns veth> <addr>...`: a leg on the internet bridge.
 internet_leg() {
     local ns="$1" host="$2" inner="$3"
     shift 3
-    ip link add "$host" type veth peer name "$inner"
+    veth_pair "$host" "$inner"
     ip link set "$inner" netns "$ns"
     ip link set "$host" master "$BR"
     ip link set "$host" up
@@ -228,7 +242,7 @@ internet_leg() {
 # `<router ns> <host ns> <router ip> <host ip> <public ip> <profile> <peer router ip>`
 nat_router() {
     local r="$1" h="$2" rin="$3" hin="$4" pub="$5" profile="$6" peer="$7"
-    ip link add lan type veth peer name hlan
+    veth_pair lan hlan
     ip link set lan netns "$r"
     ip link set hlan netns "$h"
     ip netns exec "$r" ip addr add "$rin/24" dev lan
@@ -307,7 +321,7 @@ lan_router() {
         rest="${pair#*:}"
         hin="${rest%%:*}"
         port="${rest#*:}"
-        ip link add "$port" type veth peer name hlan
+        veth_pair "$port" hlan
         ip link set "$port" netns "$r"
         ip link set hlan netns "$h"
         ip netns exec "$r" ip link set "$port" master lanbr
@@ -482,6 +496,8 @@ tun_up() {
 }
 
 dump_logs() {
+    echo "=== peers A ==="; ctl "$NS_A" A peers --json 2>&1 || true
+    echo "=== peers B ==="; ctl "$NS_B" B peers --json 2>&1 || true
     for f in rdv yipA yipB; do
         echo "=== $f log ==="
         cat "$TMPDIR_TEST/$f.log" || true
@@ -973,10 +989,12 @@ for variant in "7b symmetric_seq_after 15" "7b symmetric_seq_after 15.4" \
     fwd="$(relay_forwarded)" || { dump_logs; exit 1; }
     again=no; answered=no; crossed=no
     # A tried a direct path again, or (A's relayed handshake crossed B's
-    # lookup) B moved from the relayed session to the direct one: then the
-    # relay carried that session's first packets, a few.
+    # lookup) B moved from the relayed session to the direct one — or B's
+    # boot-floor gate refused A's crossing relayed Init (2 fragments) before
+    # the direct punch took over: then the relay carried a few datagrams.
     logged yipA "trying a direct path again" && again=yes
     logged yipB "answered on the direct path: moved to it" && again=yes && crossed=yes
+    logged yipB "stale/replayed Init refused" && crossed=yes
     fwd_max=0
     [ "$crossed" = yes ] && fwd_max=10
     logged yipA "answered the handshake of the member that looked this node up" && answered=yes

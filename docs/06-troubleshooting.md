@@ -472,6 +472,47 @@ yipctl peers
 ```
 Examine the `FEC PARITY` and `FEC RECOVERED` columns. If `FEC RECOVERED` keeps climbing, packets are being lost in transit and rebuilt from parity.
 
+##### Step 4.5: Look for Bit Errors Below the Tunnel (`yipctl bert`)
+A damaged tunnel packet is dropped (by the UDP checksum, or else the AEAD), so
+inside the tunnel bit errors look like any other loss. `yipctl bert` measures
+the path below the tunnel. Set `bert_allow=true` on the peer, then run on this
+node:
+```bash
+yipctl bert <PEER> --duration 30
+```
+The test stream competes with the traffic on the path, user traffic included,
+at the rate you ask for (default 2000 kbit/s): keep the rate low on a busy or
+metered link. Ctrl-C stops the test at both ends; if the client that
+started it is gone, run `yipctl bert --stop` on either node.
+
+It prints (all but the sent count and the sender's figures as counted by
+the peer, which this node cannot verify):
+- the sender's packets, time taken, achieved rate and send errors (sends the
+  socket refused, not counted as path loss);
+- packets received, lost, errored and header-errored (both copies of the test
+  header damaged), duplicated and reordered;
+- the bits tested and bit errors, and the BER with one-sided 95% lower and
+  upper bounds (about `3 / bits` as the upper bound when no error is seen).
+  The BER leaves header-errored packets out. Errors in bursts make the
+  bounds too narrow, and the report says so;
+- errored bits per packet (1, 2-7, 8-63, 64+), errored and severely errored
+  seconds (a second with at least 30% errored or lost packets), and bursts;
+- the peer's interface-wide `rx_crc_errors`/`rx_frame_errors` changes during
+  the test ("not available" where they cannot be read). They count drops of
+  any traffic on that interface, not only the test's.
+
+How to read it:
+- **Errored packets** point at the link itself.
+- **Loss with a BER of 0 is inconclusive.** Ethernet, Wi-Fi and LTE check
+  each frame and drop a damaged one before UDP sees it, so on those links bit
+  errors show up as loss, not as errored packets. The loss may be damage or
+  congestion. A rising NIC CRC counter on the peer points at damage.
+- With `--transport udplite`, the kernel drops a packet whose test header is
+  damaged, so header damage shows as loss there; only the PRBS payload is
+  tested.
+
+The test is one-way: run it from the other node for the reverse direction.
+
 ---
 
 ### Symptom 5: DPI Middlebox RST Injection, Censorship Filtering, or Port Blocking
@@ -529,7 +570,7 @@ Before deploying into production in hostile network environments, run the reposi
 ```bash
 sudo ./bin/yipd/tests/run-multi-dpi-oracle.sh /usr/local/bin/yipd ndpiReader /tmp/dpi-results
 ```
-It writes `/tmp/dpi-results/verdict-summary.md`, one row per mode (raw/obf, quic, tls, relay) with a `PASS`, `FAIL` or `SKIP` verdict from each engine (nDPI, tshark, Suricata, Zeek). Expect raw/obf to be `Unknown` to nDPI, quic to be QUIC, and tls and relay to be TLS. A pass means these four engines, with their stock rules, do not flag those short captures; see [the oracle section of 04-security-and-threat-model.md](04-security-and-threat-model.md#6-continuous-4-engine-dpi-test-oracle-verification) for the risks it accepts.
+It writes `/tmp/dpi-results/verdict-summary.md`, one row per mode (raw/obf, quic, tls, relay) with a `PASS`, `FAIL` or `SKIP` verdict from each engine (nDPI, tshark, Suricata, Zeek, Snort 3). Expect raw/obf to be `Unknown` to nDPI, quic to be QUIC, and tls and relay to be TLS. A pass means these five engines, with their stock rules, do not flag those short captures; see [the oracle section of 04-security-and-threat-model.md](04-security-and-threat-model.md#6-continuous-5-engine-dpi-test-oracle-verification) for the risks it accepts.
 
 ---
 
@@ -548,6 +589,7 @@ The `yipctl` command-line utility communicates directly with the running `yipd` 
 | `yipctl top` | Redraws a dashboard every 500 ms: TX/RX rate bars and totals, then the peer table. |
 | `yipctl top -i <ms>` | The same at another refresh interval (`--interval`, milliseconds). |
 | `yipctl ping <PEER>` | Sends echo probes (1 to 20, one every 200 ms) over the peer's encrypted session and prints each reply's round trip, or a timeout. A peer without a session is not probed. Exit status 0 if any reply came back, 1 otherwise. Peers older than 0.3.0 do not answer. |
+| `yipctl bert <PEER>` | Bit error rate test of the underlay path to a peer (it must set `bert_allow=true`): bit errors, BER with one-sided 95% bounds, lost packets kept apart from errored ones, errors per packet, errored seconds and the peer's interface-wide NIC CRC counters. Ctrl-C, or `yipctl bert --stop [ID]` from any client on either node, stops it at both ends. See Step 4.5. |
 | `yipctl trace <PEER>` | Sends one echo probe and reports the hop to the peer (direct, or through its relay) with the measured round trip. Exit status 0 if the peer answered, 1 otherwise. |
 | `yipctl nat` | The NAT type this node found against its UDP relay (mapping and filtering) and every probe behind it. |
 | `yipctl peer add <KEY> [<ENDPOINT>]` | Admits a peer into the running daemon without a restart. The peer uses the daemon's `transport=`; naming a transport is refused and adds nothing. |

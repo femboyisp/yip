@@ -107,6 +107,7 @@ pub struct ScheduledDatagram {
     pub datagram: EgressDatagram,
 }
 
+mod bert;
 mod cert_renewal;
 mod cookie_limit;
 pub(crate) use cert_renewal::{save_cert, write_private_atomic};
@@ -892,6 +893,8 @@ pub struct PeerManager {
     traffic_hold: Option<crate::sharding::TrafficHold>,
     /// Background UNIX domain control socket handle, if configured.
     control: Option<crate::control::ControlHandle>,
+    /// Bit error rate tests, sent and received (#557; shard 0).
+    bert: crate::bert::Bert,
     /// Device name for control socket reporting.
     device_name: String,
     /// Loop start time for uptime reporting.
@@ -1549,6 +1552,7 @@ impl PeerManager {
             config_path: None,
             mtu: 1420,
             allow_plaintext_gossip: true,
+            bert: crate::bert::Bert::default(),
             ctrl_sync: None,
             ctrl_routes_v4: HashMap::new(),
             ctrl_routes_v6: HashMap::new(),
@@ -5228,6 +5232,7 @@ impl PeerManager {
             return;
         };
         let on_relay = self.peers[idx].relay;
+        let pk = self.peers[idx].pubkey;
         let server = self.server_addr();
         let PeerSessionState::Established(epochs) = &mut self.peers[idx].state else {
             return;
@@ -5236,16 +5241,28 @@ impl PeerManager {
             return;
         }
         if !direct {
+            let saved_direct_target = epochs
+                .rekey
+                .as_ref()
+                .filter(|rk| !rk.via_relay)
+                .map(|rk| rk.target);
             epochs.set_peer_addr(server);
+            if let (Some(rk), Some(t)) = (epochs.rekey.as_mut(), saved_direct_target) {
+                rk.target = t;
+            }
             return;
         }
         epochs.set_peer_addr(np.addr);
+        if epochs.rekey.as_ref().is_some_and(|rk| rk.via_relay) {
+            epochs.rekey = None;
+        }
         self.peers[idx].relay = false;
         self.set_endpoint(idx, Some(np.addr));
         self.peers[idx].path.reset(now_ms);
         self.peers[idx].path.committed(PathKind::Direct);
         self.peers[idx].path_kind = Some(PathKind::Direct);
         self.peers[idx].relay_track.via = None;
+        self.nat_clear_direct_upgrade_pending(&pk);
         self.rerun_relay_pass();
         self.peer_stats_dirty = true;
         eprintln!("yipd: a peer on the relay answered on the direct path: moved to it");
@@ -5916,6 +5933,8 @@ impl PeerManager {
             self.config_path = Some(path.clone());
         }
         self.default_kem = new_config.kem;
+        // A test already running keeps the limits it was accepted under.
+        self.set_bert_policy(new_config.bert);
 
         let mut preserved_peers = 0;
         let mut updated_peers = 0;
@@ -7632,6 +7651,9 @@ impl PeerManager {
         }
 
         self.publish_peer_stats_if_due(now_ms);
+
+        // ── bit error rate tests (#557): their control messages ───────────────
+        self.tick_bert(now_ms);
 
         // ── yip-ctrl live netmap delta sync (#370), off-thread ────────────────
         // Before the relays' turn: the controller's relay list (on a restart,

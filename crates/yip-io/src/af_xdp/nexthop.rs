@@ -2241,4 +2241,17 @@ mod tests {
             assert!(!d.is_empty());
         }
     }
+
+    #[test]
+    fn parse_link_xdp_reply_accepts_exact_ifinfomsg_len_without_attrs() {
+        let mut msg = Vec::new();
+        let total_len = (16 + IFINFOMSG_LEN) as u32;
+        msg.extend_from_slice(&total_len.to_ne_bytes());
+        msg.extend_from_slice(&libc::RTM_NEWLINK.to_ne_bytes());
+        msg.extend_from_slice(&0u16.to_ne_bytes());
+        msg.extend_from_slice(&42u32.to_ne_bytes());
+        msg.extend_from_slice(&0u32.to_ne_bytes());
+        msg.extend_from_slice(&[0u8; IFINFOMSG_LEN]);
+        assert_eq!(parse_link_xdp_reply(&msg, 42).unwrap(), Some(Vec::new()));
+    }
 }

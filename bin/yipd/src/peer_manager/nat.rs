@@ -86,7 +86,7 @@ pub(super) struct PeerNat {
     pub(super) signed: Option<Vec<SocketAddr>>,
     /// Its verified NAT observations.
     pub(super) obs: Vec<SocketAddr>,
-    at_ms: u64,
+    pub(super) at_ms: u64,
 }
 
 /// A hold of our own handshake toward a peer that looked this node up.
@@ -132,6 +132,10 @@ pub(super) struct NatState {
     /// Per peer: the relayed handshake a reopen dropped, until its attempt
     /// would have ended. A peer that answered it holds that session.
     retired: HashMap<[u8; 32], Retired>,
+    /// Relayed `Established` peers awaiting a direct-address lookup answer to
+    /// launch a one-shot direct-upgrade rekey after our NAT classified as
+    /// predictable symmetric.
+    direct_upgrade_pending: std::collections::HashSet<[u8; 32]>,
     /// Logged once: a peer behind a symmetric NAT like ours.
     both_symmetric_logged: bool,
 }
@@ -168,6 +172,7 @@ impl Default for NatState {
             reopen_seq: HashMap::new(),
             reopen_glare: HashMap::new(),
             retired: HashMap::new(),
+            direct_upgrade_pending: std::collections::HashSet::new(),
             both_symmetric_logged: false,
         }
     }
@@ -462,9 +467,30 @@ impl PeerManager {
             return;
         }
         for idx in 0..self.peers.len() {
-            if matches!(self.peers[idx].state, PeerSessionState::Established(_))
-                || self.peers[idx].path.stage() != PathStage::Punching
-            {
+            if matches!(self.peers[idx].state, PeerSessionState::Established(_)) {
+                // A late-joining symmetric node can accept a crossing relayed
+                // Init before its own NAT classification finishes; once we know
+                // our mapping is predictable, re-lookup so the peer receives
+                // our observations and send a non-disruptive direct upgrade
+                // Init so our NAT opens and the peer can punch back.
+                if r.predictable && self.peers[idx].relay && !self.relay_only {
+                    self.peers[idx].last_lookup_ms = None;
+                    if let Some(dgs) = self.maybe_lookup(idx, now_ms) {
+                        self.tick_egress.extend(dgs);
+                    }
+                    let pk = self.peers[idx].pubkey;
+                    if !self.nat_relay_at_once(idx) {
+                        if let Some(target) = self.nat_direct_target(&pk) {
+                            let dgs = self.start_direct_upgrade_rekey(idx, target, now_ms);
+                            self.tick_egress.extend(dgs);
+                        } else {
+                            self.nat.direct_upgrade_pending.insert(pk);
+                        }
+                    }
+                }
+                continue;
+            }
+            if self.peers[idx].path.stage() != PathStage::Punching {
                 continue;
             }
             // Only a predictable mapping is worth more of the window.
@@ -476,6 +502,42 @@ impl PeerManager {
                 self.tick_egress.extend(dgs);
             }
         }
+    }
+
+    /// Best known usable direct address for peer `pk`: its relay-seen address,
+    /// else its first usable signed endpoint (non-unspecified, non-zero port).
+    fn nat_direct_target(&self, pk: &[u8; 32]) -> Option<SocketAddr> {
+        self.nat.peers.get(pk).and_then(|pn| {
+            pn.seen.or_else(|| {
+                pn.signed.as_ref().and_then(|v| {
+                    v.iter()
+                        .copied()
+                        .find(|ep| !ep.ip().is_unspecified() && ep.port() != 0)
+                })
+            })
+        })
+    }
+
+    /// Launch a pending one-shot direct-upgrade rekey for relayed peer `idx`
+    /// once its lookup answer supplies a direct address.
+    pub(super) fn maybe_start_pending_direct_upgrade(
+        &mut self,
+        idx: usize,
+        now_ms: u64,
+    ) -> Vec<EgressDatagram> {
+        let pk = self.peers[idx].pubkey;
+        if !self.nat.direct_upgrade_pending.remove(&pk) || self.nat_relay_at_once(idx) {
+            return Vec::new();
+        }
+        match self.nat_direct_target(&pk) {
+            Some(target) => self.start_direct_upgrade_rekey(idx, target, now_ms),
+            None => Vec::new(),
+        }
+    }
+
+    /// Clear any pending direct-upgrade marker for peer `pk`.
+    pub(super) fn nat_clear_direct_upgrade_pending(&mut self, pk: &[u8; 32]) {
+        self.nat.direct_upgrade_pending.remove(pk);
     }
 
     /// Whether a handshake an Init from a new mapping moved (see
@@ -718,6 +780,7 @@ impl PeerManager {
     pub(super) fn nat_forget_reopen_glare(&mut self, pk: &[u8; 32]) {
         self.nat.reopen_glare.remove(pk);
         self.nat.retired.remove(pk);
+        self.nat.direct_upgrade_pending.remove(pk);
     }
 
     /// The relayed handshake a reopen dropped toward peer `idx`, if its
@@ -4473,6 +4536,1210 @@ mod tests {
             matches!(&got[..], [ShardMsg::RelayAddrs(r), ShardMsg::NatProbeAddrs(p)]
                 if *r == relays && *p == probes),
             "{got:?}"
+        );
+    }
+
+    #[test]
+    fn nat_helpers_and_boundaries() {
+        // Line 52: MAX_SPRAY_QUEUE == 4 * PREDICT_PORTS
+        assert_eq!(super::MAX_SPRAY_QUEUE, 4 * PREDICT_PORTS);
+
+        let local = generate_keypair();
+        let peer_kp = generate_keypair();
+        let peer_cfg = PeerConfig {
+            public_key: peer_kp.public,
+            endpoint: None,
+            alias: None,
+            kem: None,
+            pq_public_key: None,
+        };
+        let (mut pm, _) = pm_with_mock_rdv(&local, &[peer_cfg]);
+        let a: SocketAddr = "198.51.100.10:51820".parse().unwrap();
+        let b: SocketAddr = "198.51.100.11:51820".parse().unwrap();
+
+        // Line 189: set_nat_port_prediction(true) keeps spray, (false) clears it
+        pm.nat.spray.push_back((peer_kp.public, a));
+        pm.set_nat_port_prediction(true);
+        assert_eq!(pm.nat.spray.len(), 1);
+        pm.set_nat_port_prediction(false);
+        assert!(pm.nat.spray.is_empty());
+
+        // Line 201: is_nat_probe_src
+        assert!(!pm.is_nat_probe_src(a));
+        pm.set_nat_probe_addrs(vec![a]);
+        assert!(pm.is_nat_probe_src(a));
+        assert!(!pm.is_nat_probe_src(b));
+
+        // Line 226: nat_status checks !relays.is_empty() && relays.is_up(0)
+        // Drive prober into `no_answer` so `server_up` is visible in `reason`.
+        pm.nat.prober.set_server(Some(mock_server()), 0);
+        let mut out = Vec::new();
+        pm.nat.prober.poll(0, &|_| false, &|_| false, &mut out);
+        pm.nat.prober.poll(60_000, &|_| false, &|_| false, &mut out);
+        let st_up = pm.nat_status();
+        assert_eq!(st_up.state, "no_answer");
+        assert!(
+            st_up
+                .reason
+                .as_deref()
+                .is_some_and(|r| r.contains("answers but not NAT probes")),
+            "{:?}",
+            st_up.reason
+        );
+        let mut pm_no_relay = test_peer_manager();
+        pm_no_relay.nat.prober.set_server(Some(mock_server()), 0);
+        pm_no_relay
+            .nat
+            .prober
+            .poll(0, &|_| false, &|_| false, &mut out);
+        pm_no_relay
+            .nat
+            .prober
+            .poll(60_000, &|_| false, &|_| false, &mut out);
+        assert!(pm_no_relay
+            .nat_status()
+            .reason
+            .as_deref()
+            .is_some_and(|r| r.contains("does not answer")));
+
+        // Line 236: path_label returns "relay" if either p.relay or PathKind::Relayed
+        let (mut pm_r, _, _, _) = established_relay_pm(100);
+        pm_r.peers[0].relay = true;
+        pm_r.peers[0].path_kind = None;
+        assert_eq!(PeerManager::path_label(&pm_r.peers[0]), "relay");
+        pm_r.peers[0].relay = false;
+        pm_r.peers[0].path_kind = Some(crate::path::PathKind::Relayed);
+        assert_eq!(PeerManager::path_label(&pm_r.peers[0]), "relay");
+
+        // Line 412: set_probe_addrs broadcasts only when num_shards > 1 && shard_id == 0
+        pm.num_shards = 1;
+        pm.shard_id = 0;
+        pm.shard_msgs.clear();
+        pm.set_probe_addrs(vec![b]);
+        assert!(pm.shard_msgs.is_empty());
+        pm.num_shards = 2;
+        pm.shard_id = 1;
+        pm.set_probe_addrs(vec![a]);
+        assert!(pm.shard_msgs.is_empty());
+        pm.shard_id = 0;
+        pm.set_probe_addrs(vec![b]);
+        assert_eq!(pm.shard_msgs.len(), 1);
+    }
+
+    #[test]
+    fn tick_nat_ttl_boundaries_budget_and_obs_seq_prune() {
+        let local = generate_keypair();
+        let peer_kp = generate_keypair();
+        let peer_cfg = PeerConfig {
+            public_key: peer_kp.public,
+            endpoint: None,
+            alias: None,
+            kem: None,
+            pq_public_key: None,
+        };
+        let (mut pm, _) = pm_with_mock_rdv(&local, &[peer_cfg]);
+        let ep: SocketAddr = "198.51.100.20:51820".parse().unwrap();
+
+        // Line 303: retired removed at exact now_ms == until
+        let _ = pm.begin_handshake(0, ep, true, 0);
+        let hs = match std::mem::replace(&mut pm.peers[0].state, PeerSessionState::Idle) {
+            PeerSessionState::Handshaking(h) => h,
+            _ => panic!("expected Handshaking"),
+        };
+        pm.nat.retired.insert(
+            peer_kp.public,
+            super::Retired {
+                hs,
+                until: 5_000,
+                resends: 0,
+                next_resend_ms: 10_000,
+            },
+        );
+        // Line 311-312: reopen_glare removed at exact now_ms == until (for Idle peer)
+        pm.nat.reopen_glare.insert(peer_kp.public, 5_000);
+        let other_pk = [0x99u8; 32];
+        pm.nat.reopen_glare.insert(other_pk, 9_000); // unknown peer -> removed immediately
+                                                     // Lines 390, 393, 396: exact TTL boundaries
+        pm.nat.peers.insert(
+            peer_kp.public,
+            super::PeerNat {
+                seen: Some(ep),
+                signed: None,
+                obs: Vec::new(),
+                at_ms: 5_000,
+            },
+        );
+        pm.nat.holds.insert(
+            peer_kp.public,
+            super::Hold {
+                started_ms: 5_000,
+                logged: false,
+            },
+        );
+        pm.nat.reopened.insert(peer_kp.public, 5_000);
+        // Line 397: obs_seq.len() == peers.len() (1 == 1) does NOT prune yet
+        pm.nat.obs_seq.insert([0x77u8; 32], 1);
+
+        // Tick at 5_000: retired & reopen_glare expire; peer/hold/reopened stay
+        pm.tick_nat(5_000);
+        assert!(pm.nat.retired.is_empty());
+        assert!(pm.nat.reopen_glare.is_empty());
+        assert!(pm.nat.peers.contains_key(&peer_kp.public));
+        assert!(pm.nat.holds.contains_key(&peer_kp.public));
+        assert!(pm.nat.reopened.contains_key(&peer_kp.public));
+        assert_eq!(pm.nat.obs_seq.len(), 1);
+
+        // Add a second stale obs_seq so len() > peers.len() (2 > 1) -> prunes both
+        pm.nat.obs_seq.insert([0x88u8; 32], 2);
+        // Line 362: budget boundary `lookups_in_window + 3 <= SERVER_SEND_BUDGET_PER_SEC`
+        pm.lookup_window_start_ms = 5_000 + super::PEER_NAT_TTL_MS;
+        pm.lookups_in_window = super::super::SERVER_SEND_BUDGET_PER_SEC - 3;
+        pm.tick_nat(5_000 + super::PEER_NAT_TTL_MS);
+        assert!(pm.nat.peers.is_empty());
+        assert!(pm.nat.holds.is_empty());
+        assert!(pm.nat.reopened.is_empty());
+        assert!(pm.nat.obs_seq.is_empty());
+    }
+
+    #[test]
+    fn nat_retarget_active_and_on_nat_classified_guards() {
+        let (mut pm, _local, _peer_kp, _tag) = established_relay_pm(100);
+        let ep1: SocketAddr = "198.51.100.30:51820".parse().unwrap();
+        let ep2: SocketAddr = "198.51.100.31:51820".parse().unwrap();
+        pm.peers[0].state = PeerSessionState::Idle;
+        let _ = pm.begin_handshake(0, ep1, false, 1_000);
+        // Line 488: both target AND started_ms must match
+        pm.peers[0].retarget_to = Some((ep1, 1_000));
+        assert!(pm.nat_retarget_active(0));
+        pm.peers[0].retarget_to = Some((ep1, 2_000));
+        assert!(!pm.nat_retarget_active(0));
+        pm.peers[0].retarget_to = Some((ep2, 1_000));
+        assert!(!pm.nat_retarget_active(0));
+    }
+
+    #[test]
+    fn nat_retired_glare_junk_spray_and_reopen_boundaries() {
+        let (mut pm, _local, peer_kp, _tag) = established_relay_pm(100);
+        let ep: SocketAddr = "198.51.100.40:51820".parse().unwrap();
+
+        // junk_to length distribution: kills `%` -> `/` (which caps at 1 + 16 + 7 = 24)
+        let mut saw_gt_24 = false;
+        for _ in 0..200 {
+            if PeerManager::junk_to(ep).unwrap().bytes.len() > 24 {
+                saw_gt_24 = true;
+                break;
+            }
+        }
+        assert!(saw_gt_24, "junk_to should exceed 24 bytes within 200 draws");
+
+        // nat_reopen_glare exact boundary (line 816: `<` vs `<=`)
+        pm.nat.reopen_glare.insert(peer_kp.public, 5_000);
+        assert!(pm.nat_reopen_glare(0, 4_999));
+        assert!(!pm.nat_reopen_glare(0, 5_000));
+
+        // nat_note_own_start marks hold.logged = true (lines 835-836)
+        pm.nat_hold_for_test(0, 1_000);
+        assert!(!pm.nat.holds.get(&peer_kp.public).unwrap().logged);
+        pm.nat_note_own_start(0);
+        assert!(pm.nat.holds.get(&peer_kp.public).unwrap().logged);
+
+        // nat_take_retired / nat_has_retired / nat_retired_resend / nat_retired_resends_due
+        pm.peers[0].state = PeerSessionState::Idle;
+        let _ = pm.begin_handshake(0, ep, true, 0);
+        let hs = match std::mem::replace(&mut pm.peers[0].state, PeerSessionState::Idle) {
+            PeerSessionState::Handshaking(h) => h,
+            _ => panic!("expected Handshaking"),
+        };
+        pm.nat.retired.insert(
+            peer_kp.public,
+            super::Retired {
+                hs,
+                until: 5_000,
+                resends: 0,
+                next_resend_ms: 1_000,
+            },
+        );
+        assert!(pm.nat_has_retired(0, 4_999));
+        assert!(!pm.nat_has_retired(0, 5_000));
+        // Before next_resend_ms -> empty
+        assert!(pm.nat_retired_resend(0, 999).is_empty());
+        // At exact until -> empty
+        assert!(pm.nat_retired_resend(0, 5_000).is_empty());
+        // Valid resends increment resends 0 -> 1 -> ... -> RETIRED_RESENDS (kills `+=` -> `*=`)
+        let mut t = 1_000;
+        for expected in 1..=super::RETIRED_RESENDS {
+            let dgs = pm.nat_retired_resend(0, t);
+            assert!(!dgs.is_empty());
+            assert_eq!(
+                pm.nat.retired.get(&peer_kp.public).unwrap().resends,
+                expected
+            );
+            t += super::super::HANDSHAKE_RETRY_MS;
+        }
+        // At RETIRED_RESENDS -> no more resends (kills `<` -> `<=` and `&&` -> `||`)
+        assert!(pm.nat_retired_resend(0, t).is_empty());
+        // nat_retired_resends_due respects resends < RETIRED_RESENDS and now >= next_resend_ms
+        pm.tick_egress.clear();
+        pm.nat_retired_resends_due(t + super::super::HANDSHAKE_RETRY_MS);
+        assert!(pm.tick_egress.is_empty());
+        // nat_take_retired at exact until -> None
+        assert!(pm.nat_take_retired(0, 5_000).is_none());
+
+        // drain_spray: caps at SPRAY_PER_TICK (kills `<` -> `<=` and `+=` -> `*=`),
+        // and skips Established peers even if stage == Punching (kills `&&` -> `||`)
+        let (mut pm_s, _local, peer_kp_s, _tag) = established_relay_pm(100);
+        pm_s.peers[0].path.reset(0);
+        pm_s.peers[0].path.on_peer_candidate(ep, 100);
+        assert_eq!(pm_s.peers[0].path.stage(), PathStage::Punching);
+        pm_s.nat.next_spray_ms = 0;
+        for p in 0..(super::SPRAY_PER_TICK + 2) {
+            pm_s.nat.spray.push_back((
+                peer_kp_s.public,
+                SocketAddr::new(ep.ip(), ep.port() + p as u16),
+            ));
+        }
+        // Established peer -> skipped, nothing sent
+        pm_s.tick_egress.clear();
+        pm_s.drain_spray(1_000);
+        assert!(pm_s.tick_egress.is_empty());
+
+        // Idle + Punching peer -> sends exactly SPRAY_PER_TICK
+        pm_s.peers[0].state = PeerSessionState::Idle;
+        pm_s.nat.next_spray_ms = 0;
+        for p in 0..(super::SPRAY_PER_TICK + 2) {
+            pm_s.nat.spray.push_back((
+                peer_kp_s.public,
+                SocketAddr::new(ep.ip(), ep.port() + p as u16),
+            ));
+        }
+        pm_s.tick_egress.clear();
+        pm_s.drain_spray(1_000);
+        assert_eq!(pm_s.tick_egress.len(), super::SPRAY_PER_TICK);
+        assert_eq!(pm_s.nat.spray.len(), 2);
+
+        // nat_reopen exact HOLD_GAP_MS boundary and `started_ms + HANDSHAKE_TOTAL_MS` (kills `+` -> `*`)
+        pm_s.peers[0].state = PeerSessionState::Idle;
+        let _ = pm_s.begin_handshake(0, ep, true, 0);
+        pm_s.peers[0].path.skip_to_relay(0);
+        pm_s.nat.reopened.insert(peer_kp_s.public, 1_000);
+        // At exact HOLD_GAP_MS later, reopen succeeds (kills `<` -> `<=` on line 672)
+        assert!(pm_s.nat_reopen(0, 1, 1_000 + HOLD_GAP_MS));
+        let retired = pm_s.nat.retired.get(&peer_kp_s.public).unwrap();
+        assert_eq!(
+            retired.until,
+            super::super::HANDSHAKE_TOTAL_MS,
+            "started_ms=0 + HANDSHAKE_TOTAL_MS must equal HANDSHAKE_TOTAL_MS"
+        );
+
+        // nat_relay_at_once and nat_unreachable guards (lines 887, 892, 918)
+        let (mut pm_u, _local, peer_kp_u, _tag) = established_relay_pm(100);
+        let pn_empty = super::PeerNat {
+            seen: Some(ep),
+            signed: Some(Vec::new()),
+            obs: Vec::new(),
+            at_ms: 0,
+        };
+        pm_u.nat.peers.insert(peer_kp_u.public, pn_empty.clone());
+        assert!(!pm_u.nat_relay_at_once(0));
+        pm_u.peers[0].configured_endpoint = true;
+        assert!(!pm_u.nat_unreachable(0, &pn_empty, ep));
+        pm_u.peers[0].configured_endpoint = false;
+        assert!(pm_u.nat_unreachable(0, &pn_empty, ep));
+    }
+
+    #[test]
+    fn nat_classified_and_evaluate_and_spray_boundaries() {
+        let ep: SocketAddr = "198.51.100.50:51820".parse().unwrap();
+        let ip = ep.ip();
+
+        // Line 441: on_nat_classified with membership=None & Dependent -> does not publish
+        let (mut pm, _local, _peer_kp, _tag) = established_relay_pm(100);
+        pm.membership = None;
+        pm.nat.prober.set_result_for_test(crate::nat::NatResult {
+            nat_type: crate::nat::NatType::Symmetric,
+            mapping: crate::nat::Mapping::AddressAndPortDependent,
+            filtering: crate::nat::Filtering::AddressAndPortDependent,
+            mapped: Some(ep),
+            observations: vec![
+                SocketAddr::new(ip, 50_001),
+                SocketAddr::new(ip, 50_002),
+                SocketAddr::new(ip, 50_003),
+            ],
+            port_delta: Some(1),
+            predictable: true,
+            provisional: false,
+            reason: None,
+            at_ms: 0,
+        });
+        pm.on_nat_classified(1_000);
+        assert!(pm.nat.published.is_empty());
+
+        // Lines 935, 976, 996: nat_evaluate skips Established peers, re-sprays at exact PUNCH_MS,
+        // and retains sprayed entries < 2 * PUNCH_MS while pruning at == 2 * PUNCH_MS.
+        let (mut pm_e, _l, pk_e, _t) = established_relay_pm(100);
+        pm_e.peers[0].path.reset(0);
+        pm_e.peers[0].path.on_peer_candidate(ep, 100);
+        pm_e.nat.peers.insert(
+            pk_e.public,
+            super::PeerNat {
+                seen: Some(SocketAddr::new(ip, 50_000)),
+                signed: None,
+                obs: vec![
+                    SocketAddr::new(ip, 50_001),
+                    SocketAddr::new(ip, 50_002),
+                    SocketAddr::new(ip, 50_003),
+                ],
+                at_ms: 100,
+            },
+        );
+        // Established peer -> nat_evaluate returns early (line 935)
+        pm_e.nat_evaluate(0, 200);
+        assert!(pm_e.nat.spray.is_empty());
+
+        // Idle + Punching, sprayed at t=100; at exact t=100+PUNCH_MS re-sprays (line 976 `<` -> `<=`)
+        let punch_ms = crate::path::PUNCH_MS;
+        pm_e.peers[0].state = PeerSessionState::Idle;
+        pm_e.peers[0].path.reset(0);
+        pm_e.peers[0].path.on_peer_candidate(ep, 100 + punch_ms);
+        pm_e.nat.sprayed.insert(pk_e.public, 100);
+        pm_e.nat.spray.clear();
+        pm_e.nat_evaluate(0, 100 + punch_ms);
+        assert!(
+            !pm_e.nat.spray.is_empty(),
+            "exact PUNCH_MS boundary must re-spray (kills `<` -> `<=` at line 976)"
+        );
+        let stale_pk = [0x55u8; 32];
+        let keep_pk = [0x66u8; 32];
+        let now = 100 + 2 * punch_ms;
+        pm_e.peers[0].path.reset(now);
+        pm_e.peers[0].path.on_peer_candidate(ep, now);
+        // stale_pk aged exactly 2 * PUNCH_MS -> pruned; keep_pk aged PUNCH_MS + 100 -> kept (kills `*` -> `+` and `<` -> `<=`)
+        pm_e.nat.sprayed.insert(stale_pk, now - 2 * punch_ms);
+        pm_e.nat.sprayed.insert(keep_pk, now - (punch_ms + 100));
+        pm_e.nat_evaluate(0, now);
+        assert!(!pm_e.nat.spray.is_empty());
+        assert!(!pm_e.nat.sprayed.contains_key(&stale_pk));
+        assert!(pm_e.nat.sprayed.contains_key(&keep_pk));
+    }
+
+    #[test]
+    fn nat_status_tick_budget_hold_expiry_and_classified_peer_filter() {
+        let ep: SocketAddr = "198.51.100.40:51820".parse().unwrap();
+        let ip = ep.ip();
+
+        // 1. Line 226 (`&&` -> `||` in `nat_status`): relay configured but NOT up
+        //    while prober is in `no_answer` state -> reason must say server does not answer.
+        let local = generate_keypair();
+        let (mut pm, _) = pm_with_mock_rdv(&local, &[]);
+        // Drive self-lookups with no answers so slot 0 is marked down.
+        pm.relays.registered(0, 0);
+        for step in 1..20u64 {
+            let t = step * 30_000;
+            let _ = pm.relays.due_self_lookups(t, 0);
+        }
+        assert!(!pm.relays.is_up(0));
+        pm.nat.prober.set_server(Some(mock_server()), 0);
+        // Drive prober past timeout so it enters `no_answer` with `misses > 0`.
+        let mut sink = Vec::new();
+        for t in (0..=15_000).step_by(250) {
+            pm.nat.prober.poll(t, &|_| false, &|_| false, &mut sink);
+        }
+        let st = pm.nat_status();
+        assert_eq!(st.state, "no_answer");
+        assert_eq!(
+            st.reason.as_deref(),
+            Some("the rendezvous server does not answer")
+        );
+
+        // 2. Line 362 (`+` -> `*` in `tick_nat` budget check): with
+        //    `lookups_in_window == SERVER_SEND_BUDGET_PER_SEC - 3`, `+ 3` still
+        //    fits (`<= budget`), whereas `* 3` overflows and skips probing.
+        let (mut pm_b, _) = pm_with_mock_rdv(&local, &[]);
+        pm_b.lookup_window_start_ms = 500;
+        pm_b.lookups_in_window = super::super::SERVER_SEND_BUDGET_PER_SEC - 3;
+        pm_b.tick_nat(500);
+        assert!(
+            !pm_b.tick_egress.is_empty(),
+            "probe must fire when lookups_in_window + 3 <= SERVER_SEND_BUDGET_PER_SEC"
+        );
+
+        // 3. Lines 393 & 396 (`<` -> `<=` in `tick_nat` holds & reopened expiry):
+        //    at exact `now_ms == started_ms + HOLD_GAP_MS`, both entries are evicted.
+        let pk_h = [0x71u8; 32];
+        pm_b.nat.holds.insert(
+            pk_h,
+            super::Hold {
+                started_ms: 1_000,
+                logged: false,
+            },
+        );
+        pm_b.nat.reopened.insert(pk_h, 1_000);
+        pm_b.tick_nat(1_000 + HOLD_GAP_MS);
+        assert!(!pm_b.nat.holds.contains_key(&pk_h));
+        assert!(!pm_b.nat.reopened.contains_key(&pk_h));
+
+        // 4. Line 466 (`||` -> `&&` and `!=` -> `==` in `on_nat_classified`):
+        //    Established peer and non-Punching Idle peer must be skipped, while
+        //    Punching Idle peer gets a lookup.
+        let p_est = generate_keypair();
+        let p_idle_relay = generate_keypair();
+        let p_punch = generate_keypair();
+        let (mut pm_c, _) = pm_with_mock_rdv(
+            &local,
+            &[
+                PeerConfig::new(p_est.public, None),
+                PeerConfig::new(p_idle_relay.public, None),
+                PeerConfig::new(p_punch.public, None),
+            ],
+        );
+        let ca = test_ca();
+        let own_sign = ed25519_dalek::SigningKey::from_bytes(&[0x44u8; 32]);
+        let own_cert = mk_cert(&ca, local.public, own_sign.verifying_key().to_bytes());
+        pm_c.membership = Some(Membership::new(
+            vec![ca.verifying_key().to_bytes()],
+            TEST_NET,
+            own_cert,
+            own_sign.to_bytes(),
+            empty_roots(),
+            Vec::new(),
+        ));
+        // Peer 0: Established (but stage == Punching) -> must be skipped
+        let dp0 = fake_established_dataplane(9100, ep);
+        pm_c.peers[0].state =
+            PeerSessionState::Established(Box::new(crate::epoch::EpochSet::new(Box::new(dp0), 0)));
+        pm_c.peers[0].path.reset(0);
+        pm_c.peers[0].last_lookup_ms = Some(500);
+        // Peer 1: Idle, stage == Relaying (!= Punching) -> must be skipped
+        pm_c.peers[1].path.reset(0);
+        let _ = pm_c.peers[1].path.advance(10_000);
+        assert_ne!(pm_c.peers[1].path.stage(), PathStage::Punching);
+        pm_c.peers[1].last_lookup_ms = Some(500);
+        // Peer 2: Idle, stage == Punching -> MUST get looked up
+        pm_c.peers[2].path.reset(0);
+        assert_eq!(pm_c.peers[2].path.stage(), PathStage::Punching);
+        pm_c.peers[2].last_lookup_ms = Some(500);
+
+        pm_c.nat.prober.set_server(Some(mock_server()), 0);
+        pm_c.nat.prober.set_result_for_test(crate::nat::NatResult {
+            nat_type: crate::nat::NatType::Symmetric,
+            mapping: crate::nat::Mapping::AddressAndPortDependent,
+            filtering: crate::nat::Filtering::AddressAndPortDependent,
+            mapped: Some(ep),
+            observations: vec![
+                SocketAddr::new(ip, 50_001),
+                SocketAddr::new(ip, 50_002),
+                SocketAddr::new(ip, 50_003),
+            ],
+            port_delta: Some(1),
+            predictable: true,
+            provisional: false,
+            reason: None,
+            at_ms: 0,
+        });
+        pm_c.tick_egress.clear();
+        pm_c.on_nat_classified(1_000);
+        assert_eq!(
+            pm_c.peers[0].last_lookup_ms,
+            Some(500),
+            "Established peer must not be looked up"
+        );
+        assert_eq!(
+            pm_c.peers[1].last_lookup_ms,
+            Some(500),
+            "non-Punching Idle peer must not be looked up"
+        );
+        assert_eq!(
+            pm_c.peers[2].last_lookup_ms,
+            Some(1_000),
+            "Punching Idle peer must be looked up"
+        );
+
+        // 5. peer_manager/mod.rs:4950 (`np.conn_tag == next.conn_tag()` -> `true` in `record_next_epoch`):
+        //    direct peer with a stale/mismatched `next_path` (relay=true, wrong conn_tag)
+        //    must fall through to `_` arm and keep `relay = false`.
+        let (mut pm_rn, _l_rn, _p_rn, _t_rn) = established_relay_pm(100);
+        pm_rn.num_shards = 2;
+        pm_rn.set_shard_id(0);
+        pm_rn.peers[0].relay = false;
+        pm_rn.peers[0].endpoint = Some(ep);
+        let next_dp = fake_established_dataplane(7777, ep);
+        if let PeerSessionState::Established(ref mut epochs) = pm_rn.peers[0].state {
+            epochs.install_next(Box::new(next_dp), [0u8; 32], Vec::new(), 200);
+        }
+        pm_rn.peers[0].next_path = Some(super::super::NextPath {
+            conn_tag: 8888, // mismatched with 7777
+            relay: true,
+            addr: ep,
+        });
+        let _ = pm_rn.drain_shard_msgs().count();
+        pm_rn.record_next_epoch(0);
+        let msgs: Vec<_> = pm_rn.drain_shard_msgs().collect();
+        let epoch_msg = msgs
+            .iter()
+            .find_map(|m| match m {
+                crate::sharding::ShardMsg::SessionEpoch(u) => Some(u),
+                _ => None,
+            })
+            .expect("record_next_epoch must emit SessionEpoch");
+        assert!(
+            !epoch_msg.relay,
+            "mismatched next_path conn_tag must not force relay=true"
+        );
+
+        // 6. peer_manager/routing.rs:950-951 (`is_data_of -> false` and guard `-> false`):
+        //    real data datagram for Established peer returns true; Control datagram returns false.
+        let (mut pm_a, mut pm_b, ep_b) = established_pair_for_roaming();
+        let mut pkt = vec![0u8; 48];
+        pkt[0] = 0x60;
+        pkt[4..6].copy_from_slice(&8u16.to_be_bytes());
+        pkt[6] = 17; // UDP
+        pkt[7] = 64;
+        pkt[8..24].copy_from_slice(&node_addr(&pm_a.local_pub).octets());
+        pkt[24..40].copy_from_slice(&node_addr(&pm_b.local_pub).octets());
+        let data_dg = pm_a.on_tun(&pkt, 100)[0].bytes.clone();
+        assert!(
+            pm_b.is_data_of(0, &data_dg),
+            "is_data_of must return true for a peer's data datagram"
+        );
+        let mut ctrl_dg = data_dg.clone();
+        ctrl_dg[0] = PacketType::Control as u8;
+        assert!(
+            !pm_b.is_data_of(0, &ctrl_dg),
+            "is_data_of must return false for Control datagrams"
+        );
+
+        // 7. peer_manager/routing.rs:1114 (`delete !` on `let direct = !self.rdv_server_addrs.contains(&src)`):
+        //    when `next` epoch is promoted by a direct packet (src != rdv_server_addrs),
+        //    `direct` must be true so `follow_next_path` switches a relayed peer off the relay.
+        pm_b.rdv_server_addrs = vec![mock_server()];
+        pm_b.peers[0].relay = true;
+        let (ini_dp, resp_dp) = {
+            let k1 = generate_keypair();
+            let k2 = generate_keypair();
+            let (ek2, _) =
+                yip_crypto::derive_pq_keypair(&k2.private, yip_crypto::PqKemAlgorithm::MlKem768);
+            let mut p = vec![crate::handshake::INIT_FORM_PLAIN];
+            p.extend_from_slice(&[0xffu8; 12]);
+            let (ini_hs, init_pkt) = HandshakeState::start_initiator_with_kem_and_pq_ek(
+                &k1.private,
+                &k2.public,
+                &p,
+                yip_crypto::PqKemAlgorithm::MlKem768,
+                Some(ek2.as_bytes()),
+            )
+            .unwrap();
+            let (est_r, resp_pkt, _, _) =
+                HandshakeState::start_responder(&k2.private, &init_pkt, &[]).unwrap();
+            let (est_i, _) = ini_hs.read_response(&resp_pkt).unwrap();
+            let cfg = crate::mode::TunnelMode::L3Tun;
+            (
+                crate::dataplane::DataPlane::new(est_i, 9900, cfg, ep_b, false, 1400),
+                crate::dataplane::DataPlane::new(est_r, 9900, cfg, ep_b, false, 1400),
+            )
+        };
+        let next_tag = resp_dp.conn_tag();
+        if let PeerSessionState::Established(ref mut epochs) = pm_b.peers[0].state {
+            epochs.install_next(Box::new(resp_dp), [0u8; 32], Vec::new(), 200);
+        }
+        pm_b.by_tag.insert(next_tag, 0);
+        pm_b.peers[0].next_path = Some(super::super::NextPath {
+            conn_tag: next_tag,
+            relay: false,
+            addr: ep_b,
+        });
+        let mut sender_dp = ini_dp;
+        let mut dgs_next = Vec::new();
+        sender_dp.on_tun(&pkt, 210, &mut dgs_next);
+        let _ = pm_b.handle_data_or_control(ep_b, &dgs_next[0].bytes, 210);
+        assert!(
+            !pm_b.peers[0].relay,
+            "direct data promoting next epoch must switch relayed peer to direct"
+        );
+    }
+
+    #[test]
+    fn shard6_nat_obs_retired_relay_at_once_rekey_and_crypto_workers() {
+        let ep: SocketAddr = "198.51.100.70:51820".parse().unwrap();
+        let ip = ep.ip();
+        let ca = test_ca();
+        let local = generate_keypair();
+        let peer_kp = generate_keypair();
+        let own_sign = ed25519_dalek::SigningKey::from_bytes(&[0x51u8; 32]);
+        let peer_sign = ed25519_dalek::SigningKey::from_bytes(&[0x52u8; 32]);
+        let own_cert = mk_cert(&ca, local.public, own_sign.verifying_key().to_bytes());
+        let peer_cert = mk_cert(&ca, peer_kp.public, peer_sign.verifying_key().to_bytes());
+        let own_mem = Membership::new(
+            vec![ca.verifying_key().to_bytes()],
+            TEST_NET,
+            own_cert,
+            own_sign.to_bytes(),
+            empty_roots(),
+            Vec::new(),
+        );
+        let peer_mem = Membership::new(
+            vec![ca.verifying_key().to_bytes()],
+            TEST_NET,
+            peer_cert,
+            peer_sign.to_bytes(),
+            empty_roots(),
+            Vec::new(),
+        );
+        let (mut pm, _) = pm_with_mock_rdv(&local, &[PeerConfig::new(peer_kp.public, None)]);
+        pm.membership = Some(own_mem);
+        pm.peers[0].path.reset(0);
+        let obs1 = peer_mem.sign_nat_obs(10, &[SocketAddr::new(ip, 50_001)]);
+
+        // 1. nat.rs:577 (`<` -> `<=` on obs_seq): same seq == 10 must be accepted.
+        pm.nat.obs_seq.insert(peer_kp.public, 10);
+        let res_same = pm.nat_on_peer_obs(mock_server(), ep, &obs1, 1_000);
+        assert!(res_same.is_some(), "same obs.seq must be accepted");
+
+        // 2. nat.rs:630 (`<` -> `<=` on held_lately): at exact `started_ms + HOLD_GAP_MS`,
+        //    `held_lately` is false so a new hold is inserted and Some is returned.
+        pm.peers[0].path.reset(1_000);
+        pm.nat.holds.insert(
+            peer_kp.public,
+            super::Hold {
+                started_ms: 1_000,
+                logged: false,
+            },
+        );
+        let res_gap = pm.nat_on_peer_obs(mock_server(), ep, &obs1, 1_000 + HOLD_GAP_MS);
+        assert!(
+            res_gap.is_some(),
+            "exact HOLD_GAP_MS must not be held_lately"
+        );
+        assert_eq!(
+            pm.nat.holds[&peer_kp.public].started_ms,
+            1_000 + HOLD_GAP_MS
+        );
+
+        // 3. nat.rs:608 & 614 (`&&` -> `||` on candidate.is_none() and `||` -> `&&` on !looked_up):
+        //    Idle + candidate.is_some() + stage == Punching -> looked_up is false -> returns None.
+        pm.nat.holds.clear();
+        pm.peers[0].state = PeerSessionState::Idle;
+        pm.peers[0].path.reset(2_000);
+        pm.peers[0].path.on_peer_candidate(ep, 2_000);
+        assert_eq!(pm.peers[0].path.stage(), PathStage::Punching);
+        assert!(pm.peers[0].path.candidate().is_some());
+        assert!(
+            pm.nat_on_peer_obs(mock_server(), ep, &obs1, 2_100)
+                .is_none(),
+            "peer with candidate must not be treated as looked_up"
+        );
+
+        // 4. nat.rs:607 (`&&` -> `||` on Idle): Handshaking + candidate.is_none() + Punching -> None.
+        pm.peers[0].path.reset(3_000);
+        assert!(pm.peers[0].path.candidate().is_none());
+        let _ = pm.begin_handshake(0, ep, false, 3_000);
+        assert!(matches!(
+            pm.peers[0].state,
+            PeerSessionState::Handshaking(_)
+        ));
+        assert!(
+            pm.nat_on_peer_obs(mock_server(), ep, &obs1, 3_100)
+                .is_none(),
+            "Handshaking peer must not be treated as looked_up"
+        );
+
+        // 5. nat.rs:656 (`||` -> `&&` on Established || nat_retarget_active):
+        //    Handshaking (not Established) with retarget_to active -> returns None before reopen/evaluate.
+        //    Use a predictable symmetric observation so bypassing the early return would populate `nat.spray`.
+        pm.peers[0].retarget_to = Some((ep, 3_000));
+        pm.nat.holds.clear();
+        pm.nat.spray.clear();
+        let pred_obs = peer_mem.sign_nat_obs(
+            11,
+            &[
+                SocketAddr::new(ip, 50_001),
+                SocketAddr::new(ip, 50_002),
+                SocketAddr::new(ip, 50_003),
+            ],
+        );
+        assert!(pm.nat_retarget_active(0));
+        assert!(pm
+            .nat_on_peer_obs(mock_server(), ep, &pred_obs, 3_100)
+            .is_none());
+        assert!(
+            pm.nat.spray.is_empty(),
+            "nat_retarget_active must short-circuit before nat_evaluate starts a spray"
+        );
+        pm.peers[0].retarget_to = None;
+
+        // 6. nat.rs:789 (`<` -> `<=` and `&&` -> `||` in nat_retired_resends_due):
+        //    resends == RETIRED_RESENDS with now_ms >= next_resend_ms must NOT resend.
+        let (mut pm_r, lr, pr, _tr) = established_relay_pm(100);
+        let (mut pm_tmp, _) = pm_with_mock_rdv(&lr, &[PeerConfig::new(pr.public, None)]);
+        let _ = pm_tmp.begin_handshake(0, mock_server(), true, 0).unwrap();
+        let ret_hs = match std::mem::replace(&mut pm_tmp.peers[0].state, PeerSessionState::Idle) {
+            PeerSessionState::Handshaking(h) => h,
+            _ => panic!("expected Handshaking"),
+        };
+        pm_r.nat.retired.insert(
+            pr.public,
+            super::Retired {
+                hs: ret_hs,
+                until: 100_000,
+                next_resend_ms: 500,
+                resends: super::RETIRED_RESENDS,
+            },
+        );
+        pm_r.tick_egress.clear();
+        pm_r.nat_retired_resends_due(1_000);
+        assert!(
+            pm_r.tick_egress.is_empty(),
+            "retired entry at RETIRED_RESENDS must not resend"
+        );
+
+        // 7. nat.rs:887 (`&&` -> `||` in nat_relay_at_once):
+        //    !obs.is_empty() && ours_dependent && nat_unreachable == false (signed = None) -> false.
+        pm_r.nat.prober.set_result_for_test(crate::nat::NatResult {
+            nat_type: crate::nat::NatType::Symmetric,
+            mapping: crate::nat::Mapping::AddressAndPortDependent,
+            filtering: crate::nat::Filtering::AddressAndPortDependent,
+            mapped: Some(ep),
+            observations: vec![SocketAddr::new(ip, 50_001)],
+            port_delta: None,
+            predictable: false,
+            provisional: false,
+            reason: None,
+            at_ms: 0,
+        });
+        pm_r.nat.peers.insert(
+            pr.public,
+            super::PeerNat {
+                seen: Some(ep),
+                signed: None, // makes nat_unreachable return false
+                obs: vec![SocketAddr::new(ip, 50_002)],
+                at_ms: 0,
+            },
+        );
+        assert!(
+            !pm_r.nat_relay_at_once(0),
+            "nat_relay_at_once must be false when nat_unreachable is false"
+        );
+
+        // 8. rekey.rs:601 (`delete !` on `if !via_relay` in rekey_init_core):
+        //    direct rekey Init from a new address must call `heard_from` and start a roam challenge.
+        let (mut pm_rk, rk_local, rk_peer, _t) = established_relay_pm(100);
+        let ep_new: SocketAddr = "198.51.100.71:51820".parse().unwrap();
+        pm_rk.peers[0].relay = false;
+        pm_rk.peers[0].endpoint = Some(ep);
+        let (rk_ek, _) =
+            yip_crypto::derive_pq_keypair(&rk_local.private, yip_crypto::PqKemAlgorithm::MlKem768);
+        let mut p_rk = vec![crate::handshake::INIT_FORM_PLAIN];
+        p_rk.extend_from_slice(&[0xffu8, 0, 0, 0, 0, 0, 0, 5, 0, 0, 0, 1]);
+        let (_, rk_init) = HandshakeState::start_initiator_with_kem_and_pq_ek(
+            &rk_peer.private,
+            &rk_local.public,
+            &p_rk,
+            yip_crypto::PqKemAlgorithm::MlKem768,
+            Some(rk_ek.as_bytes()),
+        )
+        .unwrap();
+        let _ = pm_rk.handle_handshake_init(ep_new, &rk_init, 500);
+        assert!(
+            pm_rk.peers[0].roam.pending(),
+            "direct rekey Init from new address must trigger heard_from roam challenge"
+        );
+
+        // 9. relay.rs:902/905 (`>` -> `==` / `<` on `self.num_shards > 1` and `self.crypto_workers > 0`
+        //    in finish_relayed_initiator): completing a relayed handshake with num_shards = 2 and
+        //    crypto_workers = 2 must set both on the new DataPlane.
+        let a = generate_keypair();
+        let b = generate_keypair();
+        let (mut pm_ini, _) = pm_with_mock_rdv(&a, &[PeerConfig::new(b.public, None)]);
+        pm_ini.num_shards = 2;
+        pm_ini.shard_id = 0;
+        pm_ini.set_crypto_workers(2);
+        let (b_ek, _) =
+            yip_crypto::derive_pq_keypair(&b.private, yip_crypto::PqKemAlgorithm::MlKem768);
+        pm_ini.peers[0].pq_public_key = Some(b_ek.as_bytes().to_vec());
+        let dgs = pm_ini.begin_handshake(0, mock_server(), true, 100).unwrap();
+        let init_payload = match yip_rendezvous::decode(&dgs[0].bytes).unwrap() {
+            yip_rendezvous::Message::RelaySend { payload, .. } => payload,
+            other => panic!("expected RelaySend, got {other:?}"),
+        };
+        let (_est_r, resp_pkt, _, _) =
+            HandshakeState::start_responder(&b.private, &init_payload, &[]).unwrap();
+        let relay_resp = rdv_bytes(&yip_rendezvous::Message::RelayDeliver {
+            src: node_id(&b.public),
+            payload: resp_pkt,
+        });
+        let _ = pm_ini.on_rdv(mock_server(), &relay_resp, 200);
+        match &pm_ini.peers[0].state {
+            PeerSessionState::Established(epochs) => {
+                assert_eq!(
+                    epochs.current().shard_info(),
+                    (0, 2),
+                    "finish_relayed_initiator must apply num_shards > 1"
+                );
+                assert_eq!(
+                    epochs.current().crypto_workers,
+                    2,
+                    "finish_relayed_initiator must apply crypto_workers > 0"
+                );
+            }
+            _ => panic!("expected Established after relayed resp"),
+        }
+    }
+
+    #[test]
+    fn predictable_symmetric_relayed_peer_upgrades_to_direct_on_nat_classified() {
+        let ep: SocketAddr = "198.51.100.80:51820".parse().unwrap();
+        let ip = ep.ip();
+        let ca = test_ca();
+        let (mut pm, local, peer_kp, _tag) = established_relay_pm(100);
+        let own_sign = ed25519_dalek::SigningKey::from_bytes(&[0x61u8; 32]);
+        let own_cert = mk_cert(&ca, local.public, own_sign.verifying_key().to_bytes());
+        pm.membership = Some(Membership::new(
+            vec![ca.verifying_key().to_bytes()],
+            TEST_NET,
+            own_cert,
+            own_sign.to_bytes(),
+            empty_roots(),
+            Vec::new(),
+        ));
+        let (peer_ek, _) =
+            yip_crypto::derive_pq_keypair(&peer_kp.private, yip_crypto::PqKemAlgorithm::MlKem768);
+        pm.peers[0].pq_public_key = Some(peer_ek.as_bytes().to_vec());
+        pm.peers[0].last_lookup_ms = Some(500);
+        pm.nat.prober.set_server(Some(mock_server()), 0);
+        pm.nat.prober.set_result_for_test(crate::nat::NatResult {
+            nat_type: crate::nat::NatType::Symmetric,
+            mapping: crate::nat::Mapping::AddressAndPortDependent,
+            filtering: crate::nat::Filtering::AddressAndPortDependent,
+            mapped: Some(SocketAddr::new(ip, 50_000)),
+            observations: vec![
+                SocketAddr::new(ip, 50_001),
+                SocketAddr::new(ip, 50_002),
+                SocketAddr::new(ip, 50_003),
+            ],
+            port_delta: Some(1),
+            predictable: true,
+            provisional: false,
+            reason: None,
+            at_ms: 0,
+        });
+
+        // 1. Without a known direct address yet, `on_nat_classified` re-looks up
+        //    the relayed peer and queues `direct_upgrade_pending`.
+        pm.tick_egress.clear();
+        pm.on_nat_classified(1_000);
+        assert_eq!(pm.peers[0].last_lookup_ms, Some(1_000));
+        assert!(pm.nat.direct_upgrade_pending.contains(&peer_kp.public));
+
+        // 2. When `PeerCandidate` arrives with the peer's direct address,
+        //    `on_rdv` returns `DispatchOut::Udp` directly (NOT stuck in `tick_egress`
+        //    which `tick_dispatch` wipes!).
+        let cand = rdv_bytes(&yip_rendezvous::Message::PeerInfo {
+            node: node_id(&peer_kp.public),
+            reflexive: ep,
+            record: None,
+        });
+        let init_dgs: Vec<EgressDatagram> = match pm.on_rdv(mock_server(), &cand, 1_050) {
+            DispatchOut::Udp(dgs) => dgs.iter().filter(|d| d.dst == ep).cloned().collect(),
+            _ => panic!("expected DispatchOut::Udp from on_rdv"),
+        };
+        assert!(!pm.nat.direct_upgrade_pending.contains(&peer_kp.public));
+        assert!(
+            !init_dgs.is_empty(),
+            "pending direct upgrade must emit Init directly to peer's address from on_rdv"
+        );
+        let init_pkt = match &pm.peers[0].state {
+            PeerSessionState::Established(epochs) => {
+                let rk = epochs
+                    .rekey
+                    .as_ref()
+                    .expect("direct upgrade rekey in flight");
+                assert!(!rk.via_relay);
+                assert_eq!(rk.target, ep);
+                rk.init_pkt.clone()
+            }
+            _ => panic!("expected Established"),
+        };
+
+        // 2b. `follow_next_path(0, false, ..)` must NOT clobber direct-upgrade `rk.target`
+        //     with the relay server address.
+        let cur_tag = match &pm.peers[0].state {
+            PeerSessionState::Established(epochs) => epochs.conn_tag(),
+            _ => unreachable!(),
+        };
+        pm.peers[0].next_path = Some(super::super::NextPath {
+            conn_tag: cur_tag,
+            relay: false,
+            addr: ep,
+        });
+        pm.follow_next_path(0, false, 1_060);
+        if let PeerSessionState::Established(epochs) = &pm.peers[0].state {
+            assert_eq!(
+                epochs.rekey.as_ref().unwrap().target,
+                ep,
+                "follow_next_path(!direct) must preserve direct-upgrade rk.target"
+            );
+        }
+
+        // 3. A relayed Resp MUST NOT complete a direct-upgrade rekey.
+        let peer_sign = ed25519_dalek::SigningKey::from_bytes(&[0x62u8; 32]);
+        let peer_cert = mk_cert(&ca, peer_kp.public, peer_sign.verifying_key().to_bytes());
+        let mut peer_cert_bytes = Vec::new();
+        peer_cert.encode(&mut peer_cert_bytes);
+        let (_est_r, resp_pkt, _, _) =
+            HandshakeState::start_responder(&peer_kp.private, &init_pkt, &peer_cert_bytes).unwrap();
+        let relayed_resp = rdv_bytes(&yip_rendezvous::Message::RelayDeliver {
+            src: node_id(&peer_kp.public),
+            payload: resp_pkt.clone(),
+        });
+        let _ = pm.on_rdv(mock_server(), &relayed_resp, 1_100);
+        assert!(
+            pm.peers[0].relay,
+            "relayed Resp must not complete direct upgrade"
+        );
+
+        // 4. The direct Resp from `ep` completes the upgrade and moves the peer
+        //    off the relay to `PathKind::Punched`.
+        let out = pm.handle_handshake_resp(ep, &resp_pkt, 1_150);
+        assert!(!matches!(out, DispatchOut::None));
+        assert!(!pm.peers[0].relay, "direct Resp must move peer off relay");
+        assert_eq!(pm.peers[0].endpoint, Some(ep));
+        assert_eq!(pm.peers[0].path_kind, Some(crate::path::PathKind::Punched));
+
+        // 5. `nat_direct_target` skips unspecified/port-0 signed endpoints, and
+        //    `nat_forget_reopen_glare` clears `direct_upgrade_pending`.
+        let other_pk = [0x99u8; 32];
+        pm.nat.peers.insert(
+            other_pk,
+            super::PeerNat {
+                seen: None,
+                signed: Some(vec![
+                    "0.0.0.0:51820".parse().unwrap(),
+                    "198.51.100.81:0".parse().unwrap(),
+                    ep,
+                ]),
+                obs: Vec::new(),
+                at_ms: 0,
+            },
+        );
+        assert_eq!(pm.nat_direct_target(&other_pk), Some(ep));
+        pm.nat.direct_upgrade_pending.insert(other_pk);
+        pm.nat_forget_reopen_glare(&other_pk);
+        assert!(!pm.nat.direct_upgrade_pending.contains(&other_pk));
+    }
+
+    #[test]
+    fn direct_upgrade_guards_cookie_and_rdv_branches() {
+        let ep: SocketAddr = "198.51.100.85:51820".parse().unwrap();
+        let ep_signed: SocketAddr = "198.51.100.86:51820".parse().unwrap();
+        let wrong_src: SocketAddr = "198.51.100.89:51820".parse().unwrap();
+        let ip = ep.ip();
+        let ca = test_ca();
+        let (mut pm, local, peer_kp, _tag) = established_relay_pm(100);
+        let own_sign = ed25519_dalek::SigningKey::from_bytes(&[0x71u8; 32]);
+        let own_cert = mk_cert(&ca, local.public, own_sign.verifying_key().to_bytes());
+        pm.membership = Some(Membership::new(
+            vec![ca.verifying_key().to_bytes()],
+            TEST_NET,
+            own_cert,
+            own_sign.to_bytes(),
+            empty_roots(),
+            Vec::new(),
+        ));
+        let (peer_ek, _) =
+            yip_crypto::derive_pq_keypair(&peer_kp.private, yip_crypto::PqKemAlgorithm::MlKem768);
+        pm.peers[0].pq_public_key = Some(peer_ek.as_bytes().to_vec());
+
+        // 1. nat.rs:540 (`nat_clear_direct_upgrade_pending` -> `()`):
+        pm.nat.direct_upgrade_pending.insert(peer_kp.public);
+        pm.nat_clear_direct_upgrade_pending(&peer_kp.public);
+        assert!(
+            !pm.nat.direct_upgrade_pending.contains(&peer_kp.public),
+            "nat_clear_direct_upgrade_pending must remove pending marker"
+        );
+
+        // 2. nat.rs:529 (`||` -> `&&` in maybe_start_pending_direct_upgrade):
+        //    When pending is true AND nat_relay_at_once is true, must return empty.
+        pm.nat.prober.set_result_for_test(crate::nat::NatResult {
+            nat_type: crate::nat::NatType::Symmetric,
+            mapping: crate::nat::Mapping::AddressAndPortDependent,
+            filtering: crate::nat::Filtering::AddressAndPortDependent,
+            mapped: Some("203.0.113.200:51000".parse().unwrap()),
+            observations: vec![SocketAddr::new(ip, 51_001)],
+            port_delta: None,
+            predictable: false,
+            provisional: false,
+            reason: None,
+            at_ms: 0,
+        });
+        pm.nat.peers.insert(
+            peer_kp.public,
+            super::PeerNat {
+                seen: Some(ep),
+                signed: Some(vec!["10.0.0.5:51820".parse().unwrap()]),
+                obs: vec![SocketAddr::new(ip, 51_002), SocketAddr::new(ip, 51_050)],
+                at_ms: 0,
+            },
+        );
+        assert!(pm.nat_relay_at_once(0));
+        pm.nat.direct_upgrade_pending.insert(peer_kp.public);
+        assert!(
+            pm.maybe_start_pending_direct_upgrade(0, 200).is_empty(),
+            "maybe_start_pending_direct_upgrade must bail when nat_relay_at_once is true"
+        );
+        // 2b. nat.rs:656 (`||` -> `&&` on Established || nat_retarget_active):
+        //     `pm` is Established (so `nat_retarget_active(0)` is false) and `nat_relay_at_once(0)` is true.
+        //     Receiving `nat_on_peer_obs` must return None BEFORE `nat_relay_at_once` flips `path` to Relaying.
+        let peer_sign = ed25519_dalek::SigningKey::from_bytes(&[0x72u8; 32]);
+        let peer_cert = mk_cert(&ca, peer_kp.public, peer_sign.verifying_key().to_bytes());
+        let peer_mem = Membership::new(
+            vec![ca.verifying_key().to_bytes()],
+            TEST_NET,
+            peer_cert,
+            peer_sign.to_bytes(),
+            empty_roots(),
+            Vec::new(),
+        );
+        let obs_est = peer_mem.sign_nat_obs(
+            1,
+            &[SocketAddr::new(ip, 51_002), SocketAddr::new(ip, 51_050)],
+        );
+        pm.peers[0].path.reset(150);
+        assert_eq!(pm.peers[0].path.stage(), PathStage::Punching);
+        assert!(pm
+            .nat_on_peer_obs(mock_server(), ep, &obs_est, 205)
+            .is_none());
+        assert_eq!(
+            pm.peers[0].path.stage(),
+            PathStage::Punching,
+            "Established peer must short-circuit nat_on_peer_obs before nat_relay_at_once flips path to Relaying"
+        );
+        // Clear symmetric-unpredictable state for subsequent checks.
+        pm.nat.peers.clear();
+        pm.nat.prober.set_result_for_test(crate::nat::NatResult {
+            nat_type: crate::nat::NatType::Symmetric,
+            mapping: crate::nat::Mapping::AddressAndPortDependent,
+            filtering: crate::nat::Filtering::AddressAndPortDependent,
+            mapped: Some("203.0.113.200:51000".parse().unwrap()),
+            observations: vec![SocketAddr::new(ip, 51_001), SocketAddr::new(ip, 51_002)],
+            port_delta: Some(1),
+            predictable: true,
+            provisional: false,
+            reason: None,
+            at_ms: 0,
+        });
+
+        // 3. relay.rs:299 (`first && est && relay` -> `||` on first or relay) & 305 (`(Some, Some)`):
+        // 3a. `first == false` (answered_by already set to another slot) must NOT fire the branch.
+        pm.peers[0].relay_track.answered_by = Some(99);
+        pm.nat.direct_upgrade_pending.insert(peer_kp.public);
+        let cand_none = rdv_bytes(&yip_rendezvous::Message::PeerInfo {
+            node: node_id(&peer_kp.public),
+            reflexive: ep,
+            record: None,
+        });
+        assert!(matches!(
+            pm.on_rdv(mock_server(), &cand_none, 300),
+            DispatchOut::None
+        ));
+        assert!(
+            pm.nat.direct_upgrade_pending.contains(&peer_kp.public),
+            "second relay answer (first == false) must not trigger direct upgrade"
+        );
+
+        // 3b. `relay == false` (direct Established peer) must NOT fire the branch.
+        pm.peers[0].relay_track.answered_by = None;
+        pm.peers[0].relay = false;
+        assert!(matches!(
+            pm.on_rdv(mock_server(), &cand_none, 310),
+            DispatchOut::None
+        ));
+        assert!(
+            pm.nat.direct_upgrade_pending.contains(&peer_kp.public),
+            "direct Established peer (relay == false) must not enter relayed-Established branch"
+        );
+
+        // 3c. `relay == true` with `record: Some(signed_rec)` must call `nat_on_peer_record`.
+        pm.peers[0].relay = true;
+        pm.peers[0].relay_track.answered_by = None;
+        pm.nat.direct_upgrade_pending.clear();
+        let cand_rec = peer_info(&ca, &peer_kp, ep, vec![ep_signed]);
+        let _ = pm.on_rdv(mock_server(), &cand_rec, 320);
+        assert_eq!(
+            pm.nat
+                .peers
+                .get(&peer_kp.public)
+                .and_then(|p| p.signed.clone()),
+            Some(vec![ep_signed]),
+            "relayed Established PeerInfo with verified record must record signed endpoints"
+        );
+
+        // 4. rekey.rs:258 & 266 (`start_direct_upgrade_rekey` guards):
+        // 4a. Non-zero shard (num_shards = 2, shard_id = 1) -> empty.
+        pm.num_shards = 2;
+        pm.shard_id = 1;
+        assert!(pm.start_direct_upgrade_rekey(0, ep, 400).is_empty());
+
+        // 4b. relay_only = true on shard 0 -> empty.
+        pm.shard_id = 0;
+        pm.relay_only = true;
+        assert!(pm.start_direct_upgrade_rekey(0, ep, 410).is_empty());
+        pm.relay_only = false;
+
+        // 4c. relay = false -> empty.
+        pm.peers[0].relay = false;
+        assert!(pm.start_direct_upgrade_rekey(0, ep, 420).is_empty());
+        pm.peers[0].relay = true;
+
+        // 4d. Happy path with num_shards = 2, shard_id = 0 -> non-empty (kills `&& -> ||` & `!= -> ==`).
+        let dgs = pm.start_direct_upgrade_rekey(0, ep, 430);
+        assert!(
+            !dgs.is_empty(),
+            "shard 0 with num_shards = 2 must start direct upgrade rekey"
+        );
+
+        // 4d2. `num_shards = 1, shard_id = 1` -> non-empty (kills `> -> >=` on `num_shards > 1`).
+        if let PeerSessionState::Established(ref mut epochs) = pm.peers[0].state {
+            epochs.rekey = None;
+        }
+        pm.num_shards = 1;
+        pm.shard_id = 1;
+        let dgs2 = pm.start_direct_upgrade_rekey(0, ep, 435);
+        assert!(
+            !dgs2.is_empty(),
+            "num_shards = 1 must not trigger multi-shard guard even if shard_id != 0"
+        );
+        pm.num_shards = 2;
+        pm.shard_id = 0;
+
+        // 4e. Already has rekey in flight (`has_rekey == true`) -> empty.
+        assert!(
+            pm.start_direct_upgrade_rekey(0, ep, 440).is_empty(),
+            "start_direct_upgrade_rekey must bail when rekey is already in flight"
+        );
+
+        // 5. handshake.rs:504 (`!rk.via_relay && rk.target == src` -> `||`):
+        //    A valid CookieReply from `wrong_src != ep` while `!rk.via_relay` must be ignored.
+        let init_pkt = match &pm.peers[0].state {
+            PeerSessionState::Established(e) => e.rekey.as_ref().unwrap().init_pkt.clone(),
+            _ => unreachable!(),
+        };
+        let eph = super::super::handshake::in_flight_ephemeral(&init_pkt).unwrap();
+        let cookie = [0x42u8; 24];
+        let tag = yip_crypto::cookie::reply_tag(&peer_kp.public, &eph, &cookie);
+        let reply = yip_wire::cookie::CookieReply { cookie, tag };
+        let reply_buf = reply.encode();
+        assert!(
+            matches!(
+                pm.handle_handshake_cookie(wrong_src, &reply_buf, 450),
+                DispatchOut::None
+            ),
+            "CookieReply from wrong_src must be ignored even when !rk.via_relay"
+        );
+
+        // 4f. Idle peer (`!Established`, `has_rekey == false`) -> empty.
+        pm.peers[0].state = PeerSessionState::Idle;
+        assert!(
+            pm.start_direct_upgrade_rekey(0, ep, 460).is_empty(),
+            "start_direct_upgrade_rekey must bail when peer is Idle"
         );
     }
 }

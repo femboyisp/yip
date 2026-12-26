@@ -34,6 +34,9 @@ pub struct RekeyInFlight {
     pub sent_us: u64,
     pub retry_ms: u64,
     pub target: SocketAddr,
+    /// Whether this rekey Init travels over the relay (false for direct rekeys
+    /// and for a relayed peer's direct-path upgrade attempt).
+    pub via_relay: bool,
 }
 
 /// Owned inbound result (the `PeerManager` demux already copies the borrowed
@@ -977,6 +980,7 @@ mod tests {
             sent_us: 0,
             retry_ms: 0,
             target,
+            via_relay: false,
         }
     }
 

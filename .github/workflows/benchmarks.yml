@@ -2,6 +2,7 @@
 name: benchmarks
 on:
   pull_request:
+    types: [opened, synchronize, reopened, labeled]
     # Docs only. CONTRIBUTING.md counts as code: a test reads it.
     paths:
       - '**'
@@ -38,6 +39,7 @@ concurrency:
 jobs:
   build-yipd:
     name: build-yipd (release)
+    if: ${{ github.event_name != 'pull_request' || (contains(github.event.pull_request.labels.*.name, 'run-benchmarks') && (github.event.action != 'labeled' || github.event.label.name == 'run-benchmarks')) }}
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
@@ -67,6 +69,7 @@ jobs:
           retention-days: 1
 
   benchmarks:
+    if: ${{ github.event_name != 'pull_request' || (contains(github.event.pull_request.labels.*.name, 'run-benchmarks') && (github.event.action != 'labeled' || github.event.label.name == 'run-benchmarks')) }}
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4

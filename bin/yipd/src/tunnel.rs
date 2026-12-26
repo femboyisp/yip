@@ -839,6 +839,8 @@ pub(crate) fn configure_manager(
     if let Some(allow) = config.allow_plaintext_gossip {
         manager.allow_plaintext_gossip = allow;
     }
+    manager.set_bert_policy(config.bert);
+    manager.set_bert_bind(config.listen);
     manager.set_kem(config.kem);
     manager.set_learn_address(config.learn_address);
     manager.set_nat_port_prediction(config.nat_port_prediction);

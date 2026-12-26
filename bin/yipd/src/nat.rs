@@ -322,6 +322,9 @@ pub struct NatProber {
     /// Unanswered runs in a row against this server.
     misses: u32,
     finished: bool,
+    /// A late reply arrived in `Phase::Done` for a previously unanswered
+    /// probe: re-run classification on the next `poll`.
+    reclassify: bool,
     txid: Box<dyn FnMut() -> [u8; 8] + Send>,
 }
 
@@ -379,6 +382,7 @@ impl NatProber {
             soon_retries: 0,
             misses: 0,
             finished: false,
+            reclassify: false,
             txid,
         }
     }
@@ -406,11 +410,17 @@ impl NatProber {
         self.result.as_ref()
     }
 
+    #[cfg(test)]
+    pub fn set_result_for_test(&mut self, r: NatResult) {
+        self.result = Some(r);
+    }
+
     /// Whether [`poll`](Self::poll) has anything to do: a run or recheck
     /// in progress, or one due to start.
     pub fn wants_poll(&self, now_ms: u64) -> bool {
         self.server.is_some()
-            && (!matches!(self.phase, Phase::Idle | Phase::Done)
+            && (self.reclassify
+                || !matches!(self.phase, Phase::Idle | Phase::Done)
                 || self.next_run_ms.is_some_and(|t| now_ms >= t))
     }
 
@@ -474,12 +484,14 @@ impl NatProber {
         self.other_port = None;
         self.other_ip = None;
         self.other_refused = false;
+        self.reclassify = false;
         self.probe(Test::Base, s, 0, s);
         self.enter(Phase::Base, now_ms);
     }
 
     fn start_recheck(&mut self, now_ms: u64) {
         let Some(s) = self.server else { return };
+        self.reclassify = false;
         self.probes.retain(|p| p.test != Test::Base);
         self.probe(Test::Base, s, 0, s);
         self.enter(Phase::Recheck, now_ms);
@@ -519,6 +531,11 @@ impl NatProber {
         };
         match self.phase {
             Phase::Idle | Phase::Done => {
+                if self.phase == Phase::Done && self.reclassify {
+                    self.reclassify = false;
+                    self.finish(now_ms, is_local);
+                    return;
+                }
                 if self.next_run_ms.is_some_and(|t| now_ms >= t) {
                     self.next_run_ms = None;
                     let kind = std::mem::replace(&mut self.next_kind, RunKind::Full);
@@ -918,7 +935,11 @@ impl NatProber {
             return false;
         }
         let observed = SocketAddr::new(observed.ip().to_canonical(), observed.port());
+        let was_unanswered = p.mapped.is_none();
         p.mapped = Some(observed);
+        if self.phase == Phase::Done && was_unanswered {
+            self.reclassify = true;
+        }
         if p.test == Test::Base && self.phase == Phase::Base {
             self.other_port =
                 other_port.filter(|port| Some(*port) != self.server.map(|s| s.port()));
@@ -1683,5 +1704,557 @@ mod tests {
         assert!(top.targets(PREDICT_PORTS).is_empty());
         let low = Prediction::from_observations(&obs(&[1_027, 1_026, 1_025]), ip).unwrap();
         assert_eq!(low.targets(PREDICT_PORTS), [SocketAddr::new(ip, 1_024)]);
+    }
+
+    #[test]
+    fn late_mapping_reply_after_phase_timeout_reclassifies() {
+        let s: SocketAddr = "198.51.100.1:51821".parse().unwrap();
+        let alt_ip: IpAddr = "198.51.100.2".parse().unwrap();
+        let alt_port: u16 = 51822;
+        let mapped: SocketAddr = "198.51.100.11:443".parse().unwrap();
+        let mut seq = 0u64;
+        let mut p = NatProber::with_txids(Box::new(move || {
+            seq += 1;
+            seq.to_be_bytes()
+        }));
+        p.set_server(Some(s), 0);
+        let no = |_: SocketAddr| false;
+        let mut out = Vec::new();
+        // Base
+        p.poll(0, &no, &no, &mut out);
+        let base_txid = match out[0].1 {
+            Message::Reflect { txid, .. } => txid,
+            _ => panic!("expected Reflect"),
+        };
+        assert!(p.on_reflected(
+            s,
+            &Message::Reflected {
+                txid: base_txid,
+                applied: 0,
+                observed: mapped,
+                other_port: Some(alt_port),
+                other_ip: Some(alt_ip),
+            }
+        ));
+        // Enter Filter and answer all filter probes
+        out.clear();
+        p.poll(10, &no, &no, &mut out);
+        for (dst, msg) in &out {
+            if let Message::Reflect { txid, change } = *msg {
+                let from = match change {
+                    CHANGE_IP => SocketAddr::new(alt_ip, s.port()),
+                    CHANGE_PORT => SocketAddr::new(s.ip(), alt_port),
+                    _ => *dst,
+                };
+                assert!(p.on_reflected(
+                    from,
+                    &Message::Reflected {
+                        txid,
+                        applied: change,
+                        observed: mapped,
+                        other_port: None,
+                        other_ip: None,
+                    }
+                ));
+            }
+        }
+        // Enter Mapping, save map_other_ip probe, let PHASE_MS expire unanswered
+        out.clear();
+        p.poll(20, &no, &no, &mut out);
+        let map_other_ip_dst = SocketAddr::new(alt_ip, s.port());
+        let map_other_ip_txid = out
+            .iter()
+            .find_map(|(dst, m)| match m {
+                Message::Reflect { txid, .. } if *dst == map_other_ip_dst => Some(*txid),
+                _ => None,
+            })
+            .expect("map_other_ip probe");
+        out.clear();
+        p.poll(20 + PHASE_MS, &no, &no, &mut out);
+        assert_eq!(p.result().unwrap().mapping, Mapping::Unknown);
+        assert!(p.take_finished());
+
+        // Late reply arrives in Phase::Done: prober must reclassify on next poll
+        assert!(p.on_reflected(
+            map_other_ip_dst,
+            &Message::Reflected {
+                txid: map_other_ip_txid,
+                applied: 0,
+                observed: mapped,
+                other_port: None,
+                other_ip: None,
+            }
+        ));
+        assert!(p.wants_poll(20 + PHASE_MS + 50));
+        p.poll(20 + PHASE_MS + 50, &no, &no, &mut out);
+        assert_eq!(p.result().unwrap().mapping, Mapping::EndpointIndependent);
+        assert!(p.take_finished());
+    }
+
+    #[test]
+    fn prediction_and_status_and_classify_boundaries() {
+        let ip: IpAddr = "203.0.113.5".parse().unwrap();
+        // Prediction::from_observations accepts exact MAX_PREDICT_DELTA (kills `>` -> `>=`)
+        let step = u16::try_from(MAX_PREDICT_DELTA).unwrap();
+        let obs = [
+            SocketAddr::new(ip, 10_000),
+            SocketAddr::new(ip, 10_000 + step),
+            SocketAddr::new(ip, 10_000 + 2 * step),
+        ];
+        let pred = Prediction::from_observations(&obs, ip).expect("exact MAX_PREDICT_DELTA ok");
+        assert_eq!(pred.delta, MAX_PREDICT_DELTA);
+
+        // targets_after: seen == first -> no gap ports (kills `>` -> `>=`),
+        // and negative delta with first < seen (kills `*` -> `/`)
+        let targets_no_gap = pred.targets_after(10_000, 3);
+        assert_eq!(targets_no_gap[0].port(), 10_000 + 3 * step);
+        let obs_neg = [
+            SocketAddr::new(ip, 20_000),
+            SocketAddr::new(ip, 19_998),
+            SocketAddr::new(ip, 19_996),
+        ];
+        let pred_neg = Prediction::from_observations(&obs_neg, ip).unwrap();
+        let targets_neg = pred_neg.targets_after(20_006, 4);
+        assert_eq!(targets_neg[0].port(), 20_004);
+        assert_eq!(targets_neg[1].port(), 20_002);
+
+        // NatProber::status defaults when server is None (kills field deletions & `==` -> `!=`)
+        let p = NatProber::new();
+        let st = p.status(0, false, true);
+        assert_eq!(st.state, "unavailable");
+        assert_eq!(st.nat_type, "unknown");
+        assert_eq!(st.mapping, "unknown");
+        assert_eq!(st.filtering, "unknown");
+        assert!(
+            st.reason
+                .as_deref()
+                .is_some_and(|r| r.contains("no UDP rendezvous")),
+            "{:?}",
+            st.reason
+        );
+
+        // finish: soon_retries increments up to SOON_RETRIES then resets to 0
+        let mut p = NatProber::new();
+        let s: SocketAddr = "198.51.100.1:4444".parse().unwrap();
+        p.set_server(Some(s), 0);
+        p.other_port = Some(4445);
+        p.probes.push(Probe {
+            test: Test::Base,
+            dst: s,
+            reply_from: s,
+            change: 0,
+            txid: [1; 8],
+            sent: 1,
+            next_ms: 0,
+            mapped: Some(SocketAddr::new(ip, 40_000)),
+        });
+        p.probes.push(Probe {
+            test: Test::MapOtherPort,
+            dst: SocketAddr::new(s.ip(), 4445),
+            reply_from: SocketAddr::new(s.ip(), 4445),
+            change: 0,
+            txid: [2; 8],
+            sent: 1,
+            next_ms: 0,
+            mapped: None,
+        });
+        let no = |_: SocketAddr| false;
+        for expected in 1..=SOON_RETRIES {
+            p.finish(100 * u64::from(expected), &no);
+            assert_eq!(p.soon_retries, expected);
+            assert_eq!(p.next_kind, RunKind::MappingOnly);
+        }
+        // Next finish hits soon_retries == SOON_RETRIES -> resets to 0
+        p.finish(999, &no);
+        assert_eq!(p.soon_retries, 0);
+
+        // classify: (None, None) filtering produces no reason when mapping is known & complete
+        p.probes[1].mapped = Some(SocketAddr::new(ip, 40_002));
+        let (r, incomplete) = p.classify(1_000, &no);
+        assert!(!incomplete);
+        assert_eq!(r.mapping, Mapping::AddressAndPortDependent);
+        assert_eq!(r.filtering, Filtering::Unknown);
+        assert!(
+            !r.reason.as_deref().unwrap_or("").contains("filtering"),
+            "unexpected filtering reason: {:?}",
+            r.reason
+        );
+        // Also check port_delta with 2 fresh samples (kills `-` -> `/`)
+        p.probes.push(Probe {
+            test: Test::MapOtherIp,
+            dst: SocketAddr::new("198.51.100.2".parse().unwrap(), 4444),
+            reply_from: SocketAddr::new("198.51.100.2".parse().unwrap(), 4444),
+            change: 0,
+            txid: [3; 8],
+            sent: 1,
+            next_ms: 0,
+            mapped: Some(SocketAddr::new(ip, 40_005)),
+        });
+        let (r2, _) = p.classify(1_000, &no);
+        assert_eq!(r2.port_delta, Some(3));
+        assert!(!r2.predictable, "only 2 fresh samples is not predictable");
+
+        // on_reflected in Phase::Done must not overwrite other_port/other_ip on late Base
+        p.phase = Phase::Done;
+        p.other_port = Some(4445);
+        assert!(p.on_reflected(
+            s,
+            &Message::Reflected {
+                txid: [1; 8],
+                applied: 0,
+                observed: SocketAddr::new(ip, 40_000),
+                other_port: Some(9999),
+                other_ip: Some("198.51.100.9".parse().unwrap()),
+            }
+        ));
+        assert_eq!(p.other_port, Some(4445));
+    }
+
+    #[test]
+    fn prober_constants_set_server_wants_poll_poll_and_filter_retries() {
+        // Lines 76, 80, 91
+        assert_eq!(RECHECK_MS, 5 * 60_000);
+        assert_eq!(FILTER_QUIET_MS, 10 * 60_000);
+        assert_eq!(NO_ANSWER_MAX_MS, 10 * 60_000);
+
+        let s: SocketAddr = "198.51.100.1:4444".parse().unwrap();
+        let alt: SocketAddr = "198.51.100.1:4445".parse().unwrap();
+        let ip: IpAddr = "203.0.113.5".parse().unwrap();
+        let no = |_: SocketAddr| false;
+
+        // Lines 395, 396, 402: set_server keeps custom txid, sets since_ms and server()
+        let fixed_txid = [0xABu8; 8];
+        let mut p = NatProber::with_txids(Box::new(move || fixed_txid));
+        p.set_server(Some(s), 123_456);
+        assert_eq!(p.server(), Some(s));
+        assert_eq!(p.since_ms, 123_456);
+        let mut out = Vec::new();
+        p.poll(123_456, &no, &no, &mut out);
+        assert!(matches!(
+            out.as_slice(),
+            [(dst, Message::Reflect { txid, .. })] if *dst == s && *txid == fixed_txid
+        ));
+
+        // Lines 412, 413: wants_poll returns false when server is None or not due
+        let mut p_none = NatProber::new();
+        p_none.next_run_ms = Some(0);
+        assert!(!p_none.wants_poll(10));
+        let mut p_wait = NatProber::new();
+        p_wait.set_server(Some(s), 100);
+        p_wait.phase = Phase::Done;
+        p_wait.next_run_ms = Some(500);
+        assert!(!p_wait.wants_poll(200));
+
+        // Lines 526, 527: Phase::Done + MappingOnly starts MappingOnly run
+        let mut p_map = NatProber::new();
+        p_map.set_server(Some(s), 0);
+        p_map.other_port = Some(4445);
+        p_map.phase = Phase::Done;
+        p_map.result = Some(NatResult {
+            nat_type: NatType::Unknown,
+            mapping: Mapping::Unknown,
+            filtering: Filtering::Unknown,
+            mapped: Some(SocketAddr::new(ip, 40_000)),
+            observations: Vec::new(),
+            port_delta: None,
+            predictable: false,
+            provisional: false,
+            reason: None,
+            at_ms: 0,
+        });
+        p_map.next_kind = RunKind::MappingOnly;
+        p_map.next_run_ms = Some(100);
+        p_map.next_full_ms = 999_999;
+        out.clear();
+        p_map.poll(100, &no, &no, &mut out);
+        assert_eq!(p_map.kind, RunKind::MappingOnly);
+        assert_eq!(p_map.phase, Phase::Base);
+
+        // Lines 556, 562, 564: poll skips answered/exhausted probes, increments sent, sets last_alt_send_ms
+        let mut p_alt = NatProber::new();
+        p_alt.set_server(Some(s), 0);
+        p_alt.phase = Phase::Mapping;
+        p_alt.phase_ms = 0;
+        p_alt.probes.push(Probe {
+            test: Test::MapOtherPort,
+            dst: alt,
+            reply_from: alt,
+            change: 0,
+            txid: [1; 8],
+            sent: 0,
+            next_ms: 0,
+            mapped: None,
+        });
+        p_alt.probes.push(Probe {
+            test: Test::MapOtherIp,
+            dst: s,
+            reply_from: s,
+            change: 0,
+            txid: [2; 8],
+            sent: ATTEMPTS,
+            next_ms: 0,
+            mapped: None,
+        });
+        p_alt.probes.push(Probe {
+            test: Test::MapOtherBoth,
+            dst: s,
+            reply_from: s,
+            change: 0,
+            txid: [3; 8],
+            sent: 1,
+            next_ms: 0,
+            mapped: Some(SocketAddr::new(ip, 40_000)),
+        });
+        out.clear();
+        p_alt.poll(10, &no, &no, &mut out);
+        assert_eq!(out.len(), 1);
+        assert_eq!(p_alt.probes[0].sent, 1);
+        assert_eq!(p_alt.last_alt_send_ms, Some(10));
+        out.clear();
+        p_alt.poll(10 + RETRY_MS, &no, &no, &mut out);
+        assert_eq!(p_alt.probes[0].sent, 2);
+
+        // Lines 645, 649: Phase::Filter unanswered Control retries SOON_RETRIES times, then enters Mapping
+        let mut p_filt = NatProber::new();
+        p_filt.set_server(Some(s), 0);
+        p_filt.other_port = Some(4445);
+        for expected in 1..=SOON_RETRIES {
+            p_filt.phase = Phase::Filter;
+            p_filt.probes.clear();
+            p_filt.probes.push(Probe {
+                test: Test::Control,
+                dst: s,
+                reply_from: s,
+                change: 0,
+                txid: [9; 8],
+                sent: 1,
+                next_ms: 0,
+                mapped: None,
+            });
+            p_filt.next_phase(100 * u64::from(expected), &no, &no);
+            assert_eq!(p_filt.soon_retries, expected);
+            assert_eq!(p_filt.phase, Phase::Idle);
+        }
+        // At soon_retries == SOON_RETRIES, enters Mapping instead of retrying soon
+        p_filt.phase = Phase::Filter;
+        p_filt.next_phase(999, &no, &no);
+        assert_eq!(p_filt.phase, Phase::Mapping);
+    }
+
+    #[test]
+    fn classify_covers_remaining_branches_and_predictability_guards() {
+        let s: SocketAddr = "198.51.100.1:4444".parse().unwrap();
+        let alt_ip: IpAddr = "198.51.100.2".parse().unwrap();
+        let ip: IpAddr = "203.0.113.5".parse().unwrap();
+        let ip2: IpAddr = "203.0.113.6".parse().unwrap();
+        let no = |_: SocketAddr| false;
+        let mk = |test: Test, mapped: Option<SocketAddr>| Probe {
+            test,
+            dst: s,
+            reply_from: s,
+            change: 0,
+            txid: [1; 8],
+            sent: 1,
+            next_ms: 0,
+            mapped,
+        };
+
+        // Line 770: only MapOtherBoth differs -> Mapping::Dependent
+        let mut p = NatProber::new();
+        p.set_server(Some(s), 0);
+        p.other_port = Some(4445);
+        p.other_ip = Some(alt_ip);
+        p.probes = vec![
+            mk(Test::Base, Some(SocketAddr::new(ip, 40_000))),
+            mk(Test::MapOtherBoth, Some(SocketAddr::new(ip, 40_001))),
+        ];
+        assert_eq!(p.classify(100, &no).0.mapping, Mapping::Dependent);
+
+        // Line 776: only MapOtherBoth matches -> Mapping::EndpointIndependent
+        p.probes[1].mapped = Some(SocketAddr::new(ip, 40_000));
+        assert_eq!(p.classify(100, &no).0.mapping, Mapping::EndpointIndependent);
+
+        // Line 781: other_port=Some, other_ip=None -> "no other IP address"
+        let mut p_no_ip = NatProber::new();
+        p_no_ip.set_server(Some(s), 0);
+        p_no_ip.other_port = Some(4445);
+        p_no_ip.other_ip = None;
+        p_no_ip.probes = vec![mk(Test::Base, Some(SocketAddr::new(ip, 40_000)))];
+        let r = p_no_ip.classify(100, &no).0;
+        assert_eq!(r.mapping, Mapping::Unknown);
+        assert!(r
+            .reason
+            .as_deref()
+            .unwrap_or("")
+            .contains("no other IP address"));
+
+        // Line 800: incomplete && mapping != Unknown -> "checked again soon";
+        // incomplete && mapping == Unknown -> does NOT say "checked again soon"
+        let mut p_inc = NatProber::new();
+        p_inc.set_server(Some(s), 0);
+        p_inc.other_port = Some(4445);
+        p_inc.other_ip = Some(alt_ip);
+        p_inc.probes = vec![
+            mk(Test::Base, Some(SocketAddr::new(ip, 40_000))),
+            mk(Test::MapOtherPort, Some(SocketAddr::new(ip, 40_001))),
+            mk(Test::MapOtherIp, None),
+        ];
+        let (r_known, inc1) = p_inc.classify(100, &no);
+        assert!(inc1);
+        assert!(r_known
+            .reason
+            .as_deref()
+            .unwrap_or("")
+            .contains("checked again soon"));
+        p_inc.probes[1].mapped = None;
+        let (r_unk, inc2) = p_inc.classify(100, &no);
+        assert!(inc2);
+        assert_eq!(r_unk.mapping, Mapping::Unknown);
+        assert!(!r_unk
+            .reason
+            .as_deref()
+            .unwrap_or("")
+            .contains("checked again soon"));
+
+        // Line 811: control unanswered + ChangePort unanswered + MapOtherPort answered -> Unknown filtering
+        let mut p_flt = NatProber::new();
+        p_flt.set_server(Some(s), 0);
+        p_flt.probes = vec![
+            mk(Test::Base, Some(SocketAddr::new(ip, 40_000))),
+            mk(Test::Control, None),
+            mk(Test::ChangePort, None),
+            mk(Test::MapOtherPort, Some(SocketAddr::new(ip, 40_000))),
+        ];
+        assert_eq!(p_flt.classify(100, &no).0.filtering, Filtering::Unknown);
+
+        // Line 860: EndpointIndependent with 2+ fresh samples -> port_delta is None
+        let mut p_ei = NatProber::new();
+        p_ei.set_server(Some(s), 0);
+        p_ei.probes = vec![
+            mk(Test::Base, Some(SocketAddr::new(ip, 40_000))),
+            mk(Test::MapOtherPort, Some(SocketAddr::new(ip, 40_000))),
+            mk(Test::MapOtherIp, Some(SocketAddr::new(ip, 40_000))),
+        ];
+        assert_eq!(p_ei.classify(100, &no).0.port_delta, None);
+
+        // Lines 870, 871, 876: 3 fresh samples failing one_ip / equal steps / d != 0 / d.abs() <= MAX_PREDICT_DELTA
+        for (ports, ips, label) in [
+            ([40_001, 40_002, 40_003], [ip, ip2, ip], "mixed ip"),
+            ([40_001, 40_002, 40_005], [ip, ip, ip], "uneven steps"),
+            ([40_001, 40_001, 40_001], [ip, ip, ip], "zero delta"),
+            (
+                [40_001, 40_101, 40_201],
+                [ip, ip, ip],
+                "delta > MAX_PREDICT_DELTA",
+            ),
+        ] {
+            let mut p_sym = NatProber::new();
+            p_sym.set_server(Some(s), 0);
+            p_sym.probes = vec![
+                mk(Test::Base, Some(SocketAddr::new(ip, 40_000))),
+                mk(Test::MapOtherPort, Some(SocketAddr::new(ips[0], ports[0]))),
+                mk(Test::MapOtherIp, Some(SocketAddr::new(ips[1], ports[1]))),
+                mk(Test::MapOtherBoth, Some(SocketAddr::new(ips[2], ports[2]))),
+            ];
+            let res = p_sym.classify(100, &no).0;
+            assert!(!res.predictable, "{label} must not be predictable");
+        }
+
+        // Line 543: Phase::Done with result=None and next_full_ms in the future still starts a full run (|| -> &&).
+        let mut p_done_no_res = NatProber::new();
+        p_done_no_res.set_server(Some(s), 0);
+        p_done_no_res.phase = Phase::Done;
+        p_done_no_res.result = None;
+        p_done_no_res.next_run_ms = Some(1_000);
+        p_done_no_res.next_full_ms = 999_999;
+        let mut out = Vec::new();
+        p_done_no_res.poll(1_000, &no, &no, &mut out);
+        assert_eq!(p_done_no_res.phase, Phase::Base);
+        assert!(!out.is_empty());
+
+        // Line 828 (`&&` -> `||` on `ip_filtered`): ci == Some(false), cp == Some(true),
+        // MapOtherIp answered, but Control NOT answered -> confirmed(MapOtherIp) is false,
+        // so filtering must be NotPortDependent (not AddressDependent).
+        let mut p_ipf = NatProber::new();
+        p_ipf.set_server(Some(s), 0);
+        p_ipf.probes = vec![
+            Probe {
+                test: Test::Base,
+                dst: s,
+                txid: [1; 8],
+                change: 0,
+                sent: 1,
+                next_ms: 0,
+                mapped: Some(a("198.51.100.10:40000")),
+                reply_from: s,
+            },
+            Probe {
+                test: Test::ChangeIp,
+                dst: s,
+                txid: [2; 8],
+                change: 0,
+                sent: 4,
+                next_ms: 0,
+                mapped: None,
+                reply_from: a("203.0.113.2:51821"),
+            },
+            Probe {
+                test: Test::ChangePort,
+                dst: s,
+                txid: [3; 8],
+                change: 0,
+                sent: 1,
+                next_ms: 0,
+                mapped: Some(a("198.51.100.10:40000")),
+                reply_from: a("203.0.113.1:51822"),
+            },
+            Probe {
+                test: Test::MapOtherIp,
+                dst: a("203.0.113.2:51821"),
+                txid: [4; 8],
+                change: 0,
+                sent: 1,
+                next_ms: 0,
+                mapped: Some(a("198.51.100.10:40000")),
+                reply_from: a("203.0.113.2:51821"),
+            },
+            Probe {
+                test: Test::MapOtherPort,
+                dst: a("203.0.113.1:51822"),
+                txid: [5; 8],
+                change: 0,
+                sent: 1,
+                next_ms: 0,
+                mapped: Some(a("198.51.100.10:40000")),
+                reply_from: a("203.0.113.1:51822"),
+            },
+        ];
+        let (res_ipf, _) = p_ipf.classify(1_000, &no);
+        assert_eq!(res_ipf.filtering, Filtering::NotPortDependent);
+        // Line 893 (`&&` -> `||` on `mapping.is_dependent() && !predictable`):
+        // EndpointIndependent mapping must NOT include the "not predicted" reason.
+        assert!(
+            res_ipf
+                .reason
+                .as_deref()
+                .is_none_or(|r| !r.contains("not predicted")),
+            "independent mapping must not emit not-predicted reason: {:?}",
+            res_ipf.reason
+        );
+
+        // Line 1067 (`*` -> `/` in `Prediction::targets_after` while guard):
+        // delta = 2, seen = 50000, first = 50003 -> p = 50002 has (first - p) = 1,
+        // so 1 * 2 > 0 includes 50002 whereas 1 / 2 == 0 drops it.
+        let pred = Prediction::from_observations(
+            &[
+                a("198.51.100.10:50003"),
+                a("198.51.100.10:50005"),
+                a("198.51.100.10:50007"),
+            ],
+            a("198.51.100.10:50000").ip(),
+        )
+        .expect("predictable");
+        let t = pred.targets_after(50_000, 4);
+        assert_eq!(t[0], a("198.51.100.10:50002"));
     }
 }

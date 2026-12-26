@@ -3,6 +3,7 @@
 //! OS-agnostic wire, IPC, ticket, and overlay address protocol definitions for yip.
 
 pub mod addr;
+pub mod bert;
 pub mod control;
 pub mod ctrl;
 pub mod metrics;
@@ -12,6 +13,10 @@ pub mod ticket;
 // Re-exports
 pub use addr::{
     derive_overlay_ipv6, node_addr, verify_addr, MESH_PREFIX_LEN, OVERLAY_ADDR_CONTEXT_V2,
+};
+pub use bert::{
+    BertErrorHistogram, BertNicDelta, BertParams, BertPattern, BertPhase, BertReport, BertStatus,
+    BertTransport,
 };
 pub use control::{
     extract_ip_dst, ip_matches_cidr, parse_cidr, ControlCmd, ControlResponse, ControlTier,
