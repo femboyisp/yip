@@ -2856,6 +2856,7 @@ mod tests {
     fn finish_relayed_initiator_counts_pending_tun_tx_bytes_and_packets() {
         let (mut pm, _local, _peer_kp, _tag) = established_relay_pm(100);
         pm.num_shards = 2;
+        pm.shard_id = 1;
         pm.crypto_workers = 1;
         pm.peers[0].state = PeerSessionState::Idle;
         pm.peers[0].tx_bytes = 0;
@@ -2885,9 +2886,21 @@ mod tests {
             ctrl_replay: yip_crypto::ReplayWindow::new(),
         };
 
-        let _ = pm.finish_relayed_initiator(0, None, est, Vec::new(), false, 1_000);
+        let payload = match pm.finish_relayed_initiator(0, None, est, Vec::new(), false, 1_000) {
+            DispatchOut::Udp(dgs) => match yip_rendezvous::decode(&dgs[0].bytes).unwrap() {
+                yip_rendezvous::Message::RelaySend { payload, .. } => payload,
+                other => panic!("expected RelaySend, got {other:?}"),
+            },
+            _ => panic!("expected DispatchOut::Udp for flushed pending_tun"),
+        };
         assert_eq!(pm.peers[0].tx_bytes, 40);
         assert_eq!(pm.peers[0].tx_packets, 1);
+        let codec = yip_wire::Codec::new(auth_key, hp_key);
+        let frame = codec.deframe_borrowed(&payload[1..]).unwrap();
+        assert_eq!(
+            frame.object_id, 1,
+            "finish_relayed_initiator must apply set_shard(shard_id=1, num_shards=2) before flushing pending_tun"
+        );
     }
 }
 

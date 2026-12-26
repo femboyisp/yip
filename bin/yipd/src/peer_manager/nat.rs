@@ -5585,6 +5585,33 @@ mod tests {
             pm.maybe_start_pending_direct_upgrade(0, 200).is_empty(),
             "maybe_start_pending_direct_upgrade must bail when nat_relay_at_once is true"
         );
+        // 2b. nat.rs:656 (`||` -> `&&` on Established || nat_retarget_active):
+        //     `pm` is Established (so `nat_retarget_active(0)` is false) and `nat_relay_at_once(0)` is true.
+        //     Receiving `nat_on_peer_obs` must return None BEFORE `nat_relay_at_once` flips `path` to Relaying.
+        let peer_sign = ed25519_dalek::SigningKey::from_bytes(&[0x72u8; 32]);
+        let peer_cert = mk_cert(&ca, peer_kp.public, peer_sign.verifying_key().to_bytes());
+        let peer_mem = Membership::new(
+            vec![ca.verifying_key().to_bytes()],
+            TEST_NET,
+            peer_cert,
+            peer_sign.to_bytes(),
+            empty_roots(),
+            Vec::new(),
+        );
+        let obs_est = peer_mem.sign_nat_obs(
+            1,
+            &[SocketAddr::new(ip, 51_002), SocketAddr::new(ip, 51_050)],
+        );
+        pm.peers[0].path.reset(150);
+        assert_eq!(pm.peers[0].path.stage(), PathStage::Punching);
+        assert!(pm
+            .nat_on_peer_obs(mock_server(), ep, &obs_est, 205)
+            .is_none());
+        assert_eq!(
+            pm.peers[0].path.stage(),
+            PathStage::Punching,
+            "Established peer must short-circuit nat_on_peer_obs before nat_relay_at_once flips path to Relaying"
+        );
         // Clear symmetric-unpredictable state for subsequent checks.
         pm.nat.peers.clear();
         pm.nat.prober.set_result_for_test(crate::nat::NatResult {
@@ -5668,6 +5695,20 @@ mod tests {
             !dgs.is_empty(),
             "shard 0 with num_shards = 2 must start direct upgrade rekey"
         );
+
+        // 4d2. `num_shards = 1, shard_id = 1` -> non-empty (kills `> -> >=` on `num_shards > 1`).
+        if let PeerSessionState::Established(ref mut epochs) = pm.peers[0].state {
+            epochs.rekey = None;
+        }
+        pm.num_shards = 1;
+        pm.shard_id = 1;
+        let dgs2 = pm.start_direct_upgrade_rekey(0, ep, 435);
+        assert!(
+            !dgs2.is_empty(),
+            "num_shards = 1 must not trigger multi-shard guard even if shard_id != 0"
+        );
+        pm.num_shards = 2;
+        pm.shard_id = 0;
 
         // 4e. Already has rekey in flight (`has_rekey == true`) -> empty.
         assert!(
