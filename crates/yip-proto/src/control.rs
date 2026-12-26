@@ -2135,4 +2135,14 @@ mod tests {
             resp_enabled
         );
     }
+
+    #[test]
+    fn fec_config_is_off_and_100_pct_boundary() {
+        assert!(!FecConfig::default().is_off());
+        let off = FecConfig::from_request(Some(FecPreset::Off), None).unwrap();
+        assert!(off.is_off());
+        let full = FecConfig::from_request(None, Some(100)).unwrap();
+        assert_eq!(full.redundancy_pct, 100);
+        assert!(FecConfig::from_request(None, Some(101)).is_err());
+    }
 }

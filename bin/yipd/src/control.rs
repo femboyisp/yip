@@ -9794,4 +9794,131 @@ mod tests {
         assert_eq!(err.to_string(), "nat subsystem unavailable");
         assert!(run_cli_nat(Path::new("/nonexistent/yip-nat.sock"), false).is_err());
     }
+
+    #[test]
+    fn control_fec_labels_daita_buckets_and_split_status_mutants() {
+        // 1. fec_redundancy_label: Adaptive with non-12% pinned floor vs Off.
+        assert_eq!(
+            fec_redundancy_label(&FecConfig {
+                preset: FecPreset::Adaptive,
+                redundancy_pct: 25,
+            }),
+            "25%"
+        );
+        assert_eq!(
+            fec_redundancy_label(&FecConfig {
+                preset: FecPreset::Off,
+                redundancy_pct: 0,
+            }),
+            "off"
+        );
+
+        // 2. fec_status formatting for preset == "off".
+        let mut out = Vec::new();
+        fec_status(
+            &mut |_| {
+                Ok(ControlResponse::FecStatus {
+                    ok: true,
+                    preset: "off".into(),
+                    redundancy_pct: 0,
+                    total_symbols_tx: 0,
+                    recovered_symbols_rx: 0,
+                    unrecoverable_burst_drops: 0,
+                    loss_recovery_rate_pct: None,
+                    adaptive: None,
+                })
+            },
+            false,
+            &mut out,
+        )
+        .unwrap();
+        let s = String::from_utf8(out).unwrap();
+        assert!(s.contains("off (no parity and no copies"), "{s}");
+
+        // 3. split_status formatting when domains is empty but apps is non-empty.
+        let mut out = Vec::new();
+        split_status(
+            &mut |_| {
+                Ok(ControlResponse::SplitTunnelStatus {
+                    ok: true,
+                    enabled: true,
+                    mode: "exclude".into(),
+                    cidrs: vec!["10.0.0.0/8".into()],
+                    domains: vec![],
+                    apps: vec!["curl".into()],
+                    blocked_packets: 0,
+                    blocked_bytes: 0,
+                    overlay_packets: 0,
+                    overlay_bytes: 0,
+                })
+            },
+            false,
+            &mut out,
+        )
+        .unwrap();
+        let s = String::from_utf8(out).unwrap();
+        assert!(s.contains("Domains/Apps:"), "{s}");
+
+        // 4. dispatch_cmd SetDaita guard `!pm.traffic_defense.is_enabled() && over.buckets.is_some()`:
+        //    4a. Already enabled (Paranoid) + buckets override must keep Paranoid (not reset to Balanced).
+        let kp = yip_crypto::generate_keypair();
+        let mut pm = crate::peer_manager::PeerManager::new(
+            kp.private,
+            kp.public,
+            &[],
+            crate::mode::TunnelMode::L3Tun,
+            None,
+            None,
+            false,
+        );
+        pm.set_obf_psk(Some([0x42u8; 32]));
+        pm.set_traffic_defense(crate::config::TrafficDefenseConfig {
+            preset: yip_obf::TrafficDefensePreset::Paranoid,
+            buckets: vec![256, 1024],
+            cover_interval_ms: Some(250),
+            cover_burst_max: 2,
+            jitter_max_ms: 4,
+            daita_profile: yip_obf::DaitaProfile::Paranoid,
+        });
+        let resp = dispatch_cmd(
+            &mut pm,
+            ControlCmd::SetDaitaConfig {
+                preset: None,
+                buckets: Some(vec![128, 512]),
+                cover_interval_ms: None,
+                cover_burst_max: None,
+                jitter_max_ms: None,
+            },
+            "yip0",
+            std::time::Instant::now(),
+        );
+        assert!(
+            matches!(resp, ControlResponse::Ack { ok: true, .. }),
+            "{resp:?}"
+        );
+        assert_eq!(
+            pm.traffic_defense.preset,
+            yip_obf::TrafficDefensePreset::Paranoid,
+            "buckets override on an already-enabled defense must keep its preset"
+        );
+
+        //    4b. Disabled + jitter-only override (buckets == None) must NOT switch to Balanced padding_only_defense.
+        pm.set_traffic_defense(crate::config::TrafficDefenseConfig::default());
+        let resp = dispatch_cmd(
+            &mut pm,
+            ControlCmd::SetDaitaConfig {
+                preset: None,
+                buckets: None,
+                cover_interval_ms: None,
+                cover_burst_max: None,
+                jitter_max_ms: Some(3),
+            },
+            "yip0",
+            std::time::Instant::now(),
+        );
+        assert!(
+            matches!(resp, ControlResponse::Err { .. }),
+            "jitter-only on Off defense has empty buckets and must not silently enable Balanced: {resp:?}"
+        );
+    }
 }

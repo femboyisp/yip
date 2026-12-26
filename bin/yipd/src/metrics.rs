@@ -2199,4 +2199,17 @@ mod tests {
         assert!(rendered.contains("# TYPE yip_mdns_goodbyes_sent_total counter\n"));
         assert!(rendered.contains("yip_mdns_goodbyes_sent_total 4\n"));
     }
+
+    #[test]
+    fn shard_status_add_ors_bulk_proactive() {
+        let mut a = ShardStatus::default();
+        let mut b = ShardStatus::default();
+        a.fec_adaptive.bulk_proactive = false;
+        b.fec_adaptive.bulk_proactive = true;
+        a.add(&b);
+        assert!(
+            a.fec_adaptive.bulk_proactive,
+            "ShardStatus::add must OR bulk_proactive across shards"
+        );
+    }
 }

@@ -6847,4 +6847,105 @@ local_public=0000000000000000000000000000000000000000000000000000000000000002
         assert!(!parse_min_config("nat_port_prediction = off\n").nat_port_prediction);
         assert!(parse_min_config("nat_port_prediction = on\n").nat_port_prediction);
     }
+
+    #[test]
+    fn traffic_defense_resolve_validate_and_is_enabled_boundaries() {
+        let balanced = TrafficDefenseConfig {
+            preset: yip_obf::TrafficDefensePreset::Balanced,
+            buckets: vec![128, 512],
+            ..Default::default()
+        };
+        // Each override alone must trigger `enabled = true` (refused without obf_psk).
+        let with_buckets = DefenseOverrides {
+            buckets: Some(vec![128]),
+            ..Default::default()
+        };
+        assert_eq!(
+            resolve_traffic_defense(
+                balanced.clone(),
+                false,
+                with_buckets,
+                TransportMode::RawUdp,
+                false
+            )
+            .unwrap_err(),
+            NEEDS_OBF_PSK
+        );
+        let with_cover = DefenseOverrides {
+            cover_interval_ms: Some(100),
+            ..Default::default()
+        };
+        assert_eq!(
+            resolve_traffic_defense(
+                balanced.clone(),
+                false,
+                with_cover,
+                TransportMode::RawUdp,
+                false
+            )
+            .unwrap_err(),
+            NEEDS_OBF_PSK
+        );
+        let with_burst = DefenseOverrides {
+            cover_burst_max: Some(2),
+            ..Default::default()
+        };
+        assert_eq!(
+            resolve_traffic_defense(
+                balanced.clone(),
+                false,
+                with_burst,
+                TransportMode::RawUdp,
+                false
+            )
+            .unwrap_err(),
+            NEEDS_OBF_PSK
+        );
+        let with_jitter = DefenseOverrides {
+            jitter_max_ms: Some(5),
+            ..Default::default()
+        };
+        assert_eq!(
+            resolve_traffic_defense(balanced, false, with_jitter, TransportMode::RawUdp, false)
+                .unwrap_err(),
+            NEEDS_OBF_PSK
+        );
+
+        // validate_traffic_defense: jitter_max_ms == 10 is allowed, 11 is refused.
+        let mut ok_jitter = TrafficDefenseConfig {
+            jitter_max_ms: 10,
+            ..Default::default()
+        };
+        assert!(validate_traffic_defense(&ok_jitter, false, TransportMode::RawUdp, false).is_ok());
+        ok_jitter.jitter_max_ms = 11;
+        assert!(validate_traffic_defense(&ok_jitter, false, TransportMode::RawUdp, false).is_err());
+
+        // TrafficDefenseConfig::is_enabled: each single field flips it true.
+        assert!(!TrafficDefenseConfig::default().is_enabled());
+        assert!(TrafficDefenseConfig {
+            preset: yip_obf::TrafficDefensePreset::Balanced,
+            ..Default::default()
+        }
+        .is_enabled());
+        assert!(TrafficDefenseConfig {
+            daita_profile: yip_obf::DaitaProfile::Balanced,
+            ..Default::default()
+        }
+        .is_enabled());
+        assert!(TrafficDefenseConfig {
+            buckets: vec![128],
+            ..Default::default()
+        }
+        .is_enabled());
+        assert!(TrafficDefenseConfig {
+            cover_burst_max: 2,
+            ..Default::default()
+        }
+        .is_enabled());
+        assert!(TrafficDefenseConfig {
+            jitter_max_ms: 1,
+            ..Default::default()
+        }
+        .is_enabled());
+    }
 }

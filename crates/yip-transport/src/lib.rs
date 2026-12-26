@@ -1257,4 +1257,17 @@ mod tests {
         }
         assert_eq!(out.as_deref(), Some(ct.as_slice()));
     }
+
+    #[test]
+    fn fec_off_reports_true_only_after_set_fec_off() {
+        let mut t = Transport::new(vec![], 1448);
+        assert!(!t.fec_off(), "default transport must not report fec_off");
+        t.set_fec_off();
+        assert!(t.fec_off(), "set_fec_off must make fec_off return true");
+        t.clear_fec_repair_floor();
+        assert!(
+            !t.fec_off(),
+            "clear_fec_repair_floor must restore fec_off to false"
+        );
+    }
 }

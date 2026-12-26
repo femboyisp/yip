@@ -13512,3 +13512,136 @@ fn record_next_epoch_install_shard_epoch_and_is_data_of_guards() {
         assert_eq!(pm_d.is_data_of(0, &data_dg), epochs.may_open(&data_dg));
     }
 }
+
+#[test]
+fn honest_status_helpers_daita_note_fec_status_and_mesh_ranges() {
+    // 1. recovery_rate_pct (0/0 -> None; 3/1 -> Some(75.0))
+    assert_eq!(recovery_rate_pct(0, 0), None);
+    let pct = recovery_rate_pct(3, 1).expect("non-zero total");
+    assert!((pct - 75.0).abs() < 1e-4, "expected 75.0, got {pct}");
+
+    // 2. mesh_ranges masks IPv4 address using `32 - p` (not `32 / p`)
+    let ranges = mesh_ranges(Some((std::net::Ipv4Addr::new(10, 20, 30, 40), 24)));
+    assert_eq!(
+        ranges[1],
+        (
+            std::net::IpAddr::V4(std::net::Ipv4Addr::new(10, 20, 30, 0)),
+            24
+        )
+    );
+
+    // 3. daita_shard_note guards
+    let a = generate_keypair();
+    let b = generate_keypair();
+    let ep_a: SocketAddr = "198.51.100.10:51820".parse().unwrap();
+    let ep_b: SocketAddr = "198.51.100.20:51820".parse().unwrap();
+    let mut pm_a = PeerManager::new(
+        a.private,
+        a.public,
+        &[PeerConfig::new(b.public, Some(ep_b))],
+        TunnelMode::L3Tun,
+        None,
+        None,
+        false,
+    );
+    let mut pm_b = PeerManager::new(
+        b.private,
+        b.public,
+        &[PeerConfig::new(a.public, Some(ep_a))],
+        TunnelMode::L3Tun,
+        None,
+        None,
+        false,
+    );
+    pm_a.set_listen_port(0);
+    assert_eq!(pm_a.get_active_config().listen, None);
+
+    pm_a.num_shards = 2;
+    pm_a.set_obf_psk(Some([0x11u8; 32]));
+    pm_a.set_traffic_defense(crate::config::TrafficDefenseConfig {
+        daita_profile: yip_obf::DaitaProfile::Balanced,
+        cover_interval_ms: None,
+        ..Default::default()
+    });
+    assert!(pm_a.daita_shard_note().is_some());
+    pm_a.num_shards = 1;
+    assert!(pm_a.daita_shard_note().is_none());
+    pm_a.num_shards = 2;
+    pm_a.set_obf_psk(None);
+    assert!(pm_a.daita_shard_note().is_none());
+    pm_a.set_obf_psk(Some([0x11u8; 32]));
+    pm_a.set_traffic_defense(crate::config::TrafficDefenseConfig::default());
+    assert!(pm_a.daita_shard_note().is_none());
+    pm_a.num_shards = 1;
+    pm_a.set_obf_psk(None);
+
+    // 4. status_counters (daita + fec_symbols_tx / fec_recovered / fec_lost) and fec_status
+    pm_b.daita_stats.padding_bytes_tx = 77;
+    assert_eq!(pm_b.status_counters().daita.padding_bytes_tx, 77);
+
+    // Establish A <-> B with Hostile FEC (produces K>=2 source + R>=1 repair on 2500B packets).
+    pm_a.set_fec_config(yip_proto::control::FecConfig {
+        preset: yip_proto::control::FecPreset::Hostile,
+        redundancy_pct: 30,
+    });
+    pm_b.set_fec_config(yip_proto::control::FecConfig {
+        preset: yip_proto::control::FecPreset::Hostile,
+        redundancy_pct: 30,
+    });
+    let init = pm_a.begin_handshake(0, ep_b, false, 100).unwrap();
+    let mut resp = Vec::new();
+    for d in &init {
+        resp.extend(udp_of(pm_b.on_udp(ep_a, &d.bytes, 100)));
+    }
+    for d in &resp {
+        let _ = pm_a.on_udp(ep_b, &d.bytes, 100);
+    }
+
+    // Build a valid IPv6 packet (~2500B) to trigger multi-symbol FEC.
+    let mut big_pkt = vec![0u8; 2500];
+    big_pkt[0] = 0x60;
+    let payload_len = (big_pkt.len() - 40) as u16;
+    big_pkt[4..6].copy_from_slice(&payload_len.to_be_bytes());
+    big_pkt[6] = 17;
+    big_pkt[7] = 64;
+    big_pkt[8..24].copy_from_slice(&node_addr(&a.public).octets());
+    big_pkt[24..40].copy_from_slice(&node_addr(&b.public).octets());
+
+    // B sends 2 packets so B has fec_symbols_tx >= 2.
+    let mut b_pkt = big_pkt.clone();
+    b_pkt[8..24].copy_from_slice(&node_addr(&b.public).octets());
+    b_pkt[24..40].copy_from_slice(&node_addr(&a.public).octets());
+    let _ = pm_b.on_tun(&b_pkt, 200);
+    let _ = pm_b.on_tun(&b_pkt, 210);
+
+    // A sends 2 packets; drop first datagram of each so B recovers both via FEC (recovered == 2).
+    for t in [300u64, 310] {
+        let dgs = pm_a.on_tun(&big_pkt, t).to_vec();
+        assert!(
+            dgs.len() >= 3,
+            "expected K+R >= 3 symbols, got {}",
+            dgs.len()
+        );
+        for d in &dgs[1..] {
+            let _ = pm_b.on_udp(ep_a, &d.bytes, t);
+        }
+    }
+    // A sends 2 more packets; deliver only 1 symbol of each so B marks both unrecoverable on timeout (lost == 2).
+    for t in [400u64, 410] {
+        let dgs = pm_a.on_tun(&big_pkt, t).to_vec();
+        let _ = pm_b.on_udp(ep_a, &dgs[0].bytes, t);
+    }
+    // Advance clock past FEC eviction timeout and deliver a newer packet so
+    // ObjectTable evicts both incomplete objects as unrecoverable (lost == 2).
+    let dgs_late = pm_a.on_tun(&big_pkt, 10_000).to_vec();
+    for d in &dgs_late {
+        let _ = pm_b.on_udp(ep_a, &d.bytes, 10_000);
+    }
+
+    let (tx, rec, lost, rate) = pm_b.fec_status();
+    assert!(tx >= 2, "expected fec_symbols_tx >= 2, got {tx}");
+    assert_eq!(rec, 2, "expected fec_recovered == 2, got {rec}");
+    assert_eq!(lost, 2, "expected fec_lost == 2, got {lost}");
+    let rate = rate.expect("recovery rate should be Some");
+    assert!((rate - 50.0).abs() < 1e-3, "expected 50.0%, got {rate}");
+}
