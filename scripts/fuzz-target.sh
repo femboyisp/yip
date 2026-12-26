@@ -56,10 +56,10 @@ fi
 
 if [ "$redact" -eq 0 ]; then
     if [ "$mode" = cmin ]; then
-        exec cargo +nightly fuzz cmin "$target" "$corpus" -- -timeout=10
+        exec cargo +nightly fuzz cmin "$target" "$corpus" -- -timeout=10 -rss_limit_mb=2048
     fi
     exec cargo +nightly fuzz run "$target" "$@" -- \
-        -max_total_time="$max_total_time" -timeout=10
+        -max_total_time="$max_total_time" -timeout=10 -rss_limit_mb=2048
 fi
 
 priv=$(mktemp -d "${RUNNER_TEMP:-${TMPDIR:-/tmp}}/fuzz-private.XXXXXX") || exit 1
@@ -104,7 +104,7 @@ crash_files() {
 
 if [ "$mode" = cmin ]; then
     rc=0
-    cargo +nightly fuzz cmin "$target" "$corpus" -- -timeout=10 \
+    cargo +nightly fuzz cmin "$target" "$corpus" -- -timeout=10 -rss_limit_mb=2048 \
         -artifact_prefix="$priv/art/" >"$priv/log" 2>&1 || rc=$?
     why=
     if [ "$rc" -ne 0 ]; then
@@ -131,7 +131,7 @@ seed=${FUZZ_SEED:-$(od -An -N4 -tu4 /dev/urandom | tr -dc 0-9)}
 rc=0
 # The later -artifact_prefix overrides the one cargo-fuzz passes first.
 cargo +nightly fuzz run "$target" "$@" -- \
-    -max_total_time="$max_total_time" -timeout=10 -seed="$seed" \
+    -max_total_time="$max_total_time" -timeout=10 -rss_limit_mb=2048 -seed="$seed" \
     -artifact_prefix="$priv/art/" >"$priv/log" 2>&1 || rc=$?
 
 progress "$priv/log"

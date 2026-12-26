@@ -2579,6 +2579,7 @@ dependencies = [
  "libfuzzer-sys",
  "serde_json",
  "yip-dns",
+ "yip-io",
  "yip-membership",
  "yip-obf",
  "yip-proto",
@@ -2598,6 +2599,7 @@ dependencies = [
  "libc",
  "loom",
  "rustc-hash",
+ "socket2 0.5.10",
 ]
 
 [[package]]

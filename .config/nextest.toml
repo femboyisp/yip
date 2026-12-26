@@ -5,3 +5,22 @@
 [[profile.default.overrides]]
 filter = 'binary(constant_time_tests)'
 threads-required = 'num-test-threads'
+
+[profile.ci]
+fail-fast = false
+slow-timeout = { period = "60s", terminate-after = 2, grace-period = "30s" }
+leak-timeout = "5s"
+
+[profile.ci.junit]
+path = "junit.xml"
+
+[profile.mutants]
+fail-fast = true
+# Kill infinite-loop mutants in ~30 s instead of waiting out the full mutant
+# suite timeout, while still giving constant_time_tests room to finish.
+slow-timeout = { period = "15s", terminate-after = 2, grace-period = "5s" }
+
+[[profile.mutants.overrides]]
+filter = 'binary(constant_time_tests)'
+threads-required = 'num-test-threads'
+slow-timeout = { period = "45s", terminate-after = 2 }

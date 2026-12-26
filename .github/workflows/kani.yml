@@ -68,6 +68,18 @@ jobs:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
 
+      - name: Cache Cargo registry and Kani build artifacts
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry/index/
+            ~/.cargo/registry/cache/
+            ~/.cargo/git/db/
+            target/
+          key: ${{ runner.os }}-kani-cargo-${{ env.KANI_VERSION }}-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-kani-cargo-${{ env.KANI_VERSION }}-
+
       # `cargo kani setup` unpacks the Kani bundle into ~/.kani and installs the
       # nightly toolchain it pins through rustup, so all three are cached.
       - name: Cache Kani binaries, bundle and toolchain

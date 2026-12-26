@@ -57,6 +57,8 @@ jobs:
         fuzz_yip_sig_header
         fuzz_dns_query
         fuzz_cookie_decode
+        fuzz_mdns_packet
+        fuzz_af_xdp_frame
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@nightly

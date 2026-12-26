@@ -20,5 +20,12 @@ exceptions = [
 
 [bans]
 multiple-versions = "warn"
-# path-only (no version) deps within the workspace are intentional
-wildcards = "allow"
+# Path-only workspace dependencies are allowed; registry wildcards ("*") are denied.
+wildcards = "deny"
+allow-wildcard-paths = true
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]
+allow-git = []

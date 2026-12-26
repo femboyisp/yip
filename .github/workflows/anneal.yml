@@ -41,11 +41,6 @@ jobs:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
 
-      - name: Install bubblewrap sandbox for untainted Receipt v3 elaboration
-        run: |
-          sudo rm -f /etc/apt/sources.list.d/microsoft-prod.* && sudo apt-get update
-          sudo apt-get install -y --no-install-recommends bubblewrap
-
       - name: Cache cargo-anneal binary and Lean/MIR toolchain
         uses: actions/cache@v4
         with:
