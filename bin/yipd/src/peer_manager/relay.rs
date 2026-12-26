@@ -24,7 +24,7 @@ pub(super) struct RelayTrack {
     pub(super) relookup_ms: Option<u64>,
     /// The relay whose answer drove punching in the current lookup round;
     /// later answers from other relays only add to `found`.
-    answered_by: Option<usize>,
+    pub(super) answered_by: Option<usize>,
     /// The relay address this peer's relayed egress goes to. Shard 0: the
     /// last one announced to worker shards (`ShardMsg::RelayVia`); a worker
     /// shard: the last one announced to it (else the first relay address).

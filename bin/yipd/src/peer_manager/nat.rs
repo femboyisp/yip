@@ -5242,14 +5242,28 @@ mod tests {
             "Handshaking peer must not be treated as looked_up"
         );
 
-        // 5. nat.rs:594 (`||` -> `&&` on Established || nat_retarget_active):
+        // 5. nat.rs:656 (`||` -> `&&` on Established || nat_retarget_active):
         //    Handshaking (not Established) with retarget_to active -> returns None before reopen/evaluate.
+        //    Use a predictable symmetric observation so bypassing the early return would populate `nat.spray`.
         pm.peers[0].retarget_to = Some((ep, 3_000));
         pm.nat.holds.clear();
+        pm.nat.spray.clear();
+        let pred_obs = peer_mem.sign_nat_obs(
+            11,
+            &[
+                SocketAddr::new(ip, 50_001),
+                SocketAddr::new(ip, 50_002),
+                SocketAddr::new(ip, 50_003),
+            ],
+        );
         assert!(pm.nat_retarget_active(0));
         assert!(pm
-            .nat_on_peer_obs(mock_server(), ep, &obs1, 3_100)
+            .nat_on_peer_obs(mock_server(), ep, &pred_obs, 3_100)
             .is_none());
+        assert!(
+            pm.nat.spray.is_empty(),
+            "nat_retarget_active must short-circuit before nat_evaluate starts a spray"
+        );
         pm.peers[0].retarget_to = None;
 
         // 6. nat.rs:789 (`<` -> `<=` and `&&` -> `||` in nat_retired_resends_due):
@@ -5329,11 +5343,14 @@ mod tests {
             "direct rekey Init from new address must trigger heard_from roam challenge"
         );
 
-        // 9. relay.rs:882 (`>` -> `==` / `<` on `self.crypto_workers > 0` in finish_relayed_initiator):
-        //    completing a relayed handshake with crypto_workers = 2 must set dp.crypto_workers == 2.
+        // 9. relay.rs:902/905 (`>` -> `==` / `<` on `self.num_shards > 1` and `self.crypto_workers > 0`
+        //    in finish_relayed_initiator): completing a relayed handshake with num_shards = 2 and
+        //    crypto_workers = 2 must set both on the new DataPlane.
         let a = generate_keypair();
         let b = generate_keypair();
         let (mut pm_ini, _) = pm_with_mock_rdv(&a, &[PeerConfig::new(b.public, None)]);
+        pm_ini.num_shards = 2;
+        pm_ini.shard_id = 0;
         pm_ini.set_crypto_workers(2);
         let (b_ek, _) =
             yip_crypto::derive_pq_keypair(&b.private, yip_crypto::PqKemAlgorithm::MlKem768);
@@ -5352,6 +5369,11 @@ mod tests {
         let _ = pm_ini.on_rdv(mock_server(), &relay_resp, 200);
         match &pm_ini.peers[0].state {
             PeerSessionState::Established(epochs) => {
+                assert_eq!(
+                    epochs.current().shard_info(),
+                    (0, 2),
+                    "finish_relayed_initiator must apply num_shards > 1"
+                );
                 assert_eq!(
                     epochs.current().crypto_workers,
                     2,
@@ -5502,5 +5524,181 @@ mod tests {
         pm.nat.direct_upgrade_pending.insert(other_pk);
         pm.nat_forget_reopen_glare(&other_pk);
         assert!(!pm.nat.direct_upgrade_pending.contains(&other_pk));
+    }
+
+    #[test]
+    fn direct_upgrade_guards_cookie_and_rdv_branches() {
+        let ep: SocketAddr = "198.51.100.85:51820".parse().unwrap();
+        let ep_signed: SocketAddr = "198.51.100.86:51820".parse().unwrap();
+        let wrong_src: SocketAddr = "198.51.100.89:51820".parse().unwrap();
+        let ip = ep.ip();
+        let ca = test_ca();
+        let (mut pm, local, peer_kp, _tag) = established_relay_pm(100);
+        let own_sign = ed25519_dalek::SigningKey::from_bytes(&[0x71u8; 32]);
+        let own_cert = mk_cert(&ca, local.public, own_sign.verifying_key().to_bytes());
+        pm.membership = Some(Membership::new(
+            vec![ca.verifying_key().to_bytes()],
+            TEST_NET,
+            own_cert,
+            own_sign.to_bytes(),
+            empty_roots(),
+            Vec::new(),
+        ));
+        let (peer_ek, _) =
+            yip_crypto::derive_pq_keypair(&peer_kp.private, yip_crypto::PqKemAlgorithm::MlKem768);
+        pm.peers[0].pq_public_key = Some(peer_ek.as_bytes().to_vec());
+
+        // 1. nat.rs:540 (`nat_clear_direct_upgrade_pending` -> `()`):
+        pm.nat.direct_upgrade_pending.insert(peer_kp.public);
+        pm.nat_clear_direct_upgrade_pending(&peer_kp.public);
+        assert!(
+            !pm.nat.direct_upgrade_pending.contains(&peer_kp.public),
+            "nat_clear_direct_upgrade_pending must remove pending marker"
+        );
+
+        // 2. nat.rs:529 (`||` -> `&&` in maybe_start_pending_direct_upgrade):
+        //    When pending is true AND nat_relay_at_once is true, must return empty.
+        pm.nat.prober.set_result_for_test(crate::nat::NatResult {
+            nat_type: crate::nat::NatType::Symmetric,
+            mapping: crate::nat::Mapping::AddressAndPortDependent,
+            filtering: crate::nat::Filtering::AddressAndPortDependent,
+            mapped: Some("203.0.113.200:51000".parse().unwrap()),
+            observations: vec![SocketAddr::new(ip, 51_001)],
+            port_delta: None,
+            predictable: false,
+            provisional: false,
+            reason: None,
+            at_ms: 0,
+        });
+        pm.nat.peers.insert(
+            peer_kp.public,
+            super::PeerNat {
+                seen: Some(ep),
+                signed: Some(vec!["10.0.0.5:51820".parse().unwrap()]),
+                obs: vec![SocketAddr::new(ip, 51_002), SocketAddr::new(ip, 51_050)],
+                at_ms: 0,
+            },
+        );
+        assert!(pm.nat_relay_at_once(0));
+        pm.nat.direct_upgrade_pending.insert(peer_kp.public);
+        assert!(
+            pm.maybe_start_pending_direct_upgrade(0, 200).is_empty(),
+            "maybe_start_pending_direct_upgrade must bail when nat_relay_at_once is true"
+        );
+        // Clear symmetric-unpredictable state for subsequent checks.
+        pm.nat.peers.clear();
+        pm.nat.prober.set_result_for_test(crate::nat::NatResult {
+            nat_type: crate::nat::NatType::Symmetric,
+            mapping: crate::nat::Mapping::AddressAndPortDependent,
+            filtering: crate::nat::Filtering::AddressAndPortDependent,
+            mapped: Some("203.0.113.200:51000".parse().unwrap()),
+            observations: vec![SocketAddr::new(ip, 51_001), SocketAddr::new(ip, 51_002)],
+            port_delta: Some(1),
+            predictable: true,
+            provisional: false,
+            reason: None,
+            at_ms: 0,
+        });
+
+        // 3. relay.rs:299 (`first && est && relay` -> `||` on first or relay) & 305 (`(Some, Some)`):
+        // 3a. `first == false` (answered_by already set to another slot) must NOT fire the branch.
+        pm.peers[0].relay_track.answered_by = Some(99);
+        pm.nat.direct_upgrade_pending.insert(peer_kp.public);
+        let cand_none = rdv_bytes(&yip_rendezvous::Message::PeerInfo {
+            node: node_id(&peer_kp.public),
+            reflexive: ep,
+            record: None,
+        });
+        assert!(matches!(
+            pm.on_rdv(mock_server(), &cand_none, 300),
+            DispatchOut::None
+        ));
+        assert!(
+            pm.nat.direct_upgrade_pending.contains(&peer_kp.public),
+            "second relay answer (first == false) must not trigger direct upgrade"
+        );
+
+        // 3b. `relay == false` (direct Established peer) must NOT fire the branch.
+        pm.peers[0].relay_track.answered_by = None;
+        pm.peers[0].relay = false;
+        assert!(matches!(
+            pm.on_rdv(mock_server(), &cand_none, 310),
+            DispatchOut::None
+        ));
+        assert!(
+            pm.nat.direct_upgrade_pending.contains(&peer_kp.public),
+            "direct Established peer (relay == false) must not enter relayed-Established branch"
+        );
+
+        // 3c. `relay == true` with `record: Some(signed_rec)` must call `nat_on_peer_record`.
+        pm.peers[0].relay = true;
+        pm.peers[0].relay_track.answered_by = None;
+        pm.nat.direct_upgrade_pending.clear();
+        let cand_rec = peer_info(&ca, &peer_kp, ep, vec![ep_signed]);
+        let _ = pm.on_rdv(mock_server(), &cand_rec, 320);
+        assert_eq!(
+            pm.nat
+                .peers
+                .get(&peer_kp.public)
+                .and_then(|p| p.signed.clone()),
+            Some(vec![ep_signed]),
+            "relayed Established PeerInfo with verified record must record signed endpoints"
+        );
+
+        // 4. rekey.rs:258 & 266 (`start_direct_upgrade_rekey` guards):
+        // 4a. Non-zero shard (num_shards = 2, shard_id = 1) -> empty.
+        pm.num_shards = 2;
+        pm.shard_id = 1;
+        assert!(pm.start_direct_upgrade_rekey(0, ep, 400).is_empty());
+
+        // 4b. relay_only = true on shard 0 -> empty.
+        pm.shard_id = 0;
+        pm.relay_only = true;
+        assert!(pm.start_direct_upgrade_rekey(0, ep, 410).is_empty());
+        pm.relay_only = false;
+
+        // 4c. relay = false -> empty.
+        pm.peers[0].relay = false;
+        assert!(pm.start_direct_upgrade_rekey(0, ep, 420).is_empty());
+        pm.peers[0].relay = true;
+
+        // 4d. Happy path with num_shards = 2, shard_id = 0 -> non-empty (kills `&& -> ||` & `!= -> ==`).
+        let dgs = pm.start_direct_upgrade_rekey(0, ep, 430);
+        assert!(
+            !dgs.is_empty(),
+            "shard 0 with num_shards = 2 must start direct upgrade rekey"
+        );
+
+        // 4e. Already has rekey in flight (`has_rekey == true`) -> empty.
+        assert!(
+            pm.start_direct_upgrade_rekey(0, ep, 440).is_empty(),
+            "start_direct_upgrade_rekey must bail when rekey is already in flight"
+        );
+
+        // 5. handshake.rs:504 (`!rk.via_relay && rk.target == src` -> `||`):
+        //    A valid CookieReply from `wrong_src != ep` while `!rk.via_relay` must be ignored.
+        let init_pkt = match &pm.peers[0].state {
+            PeerSessionState::Established(e) => e.rekey.as_ref().unwrap().init_pkt.clone(),
+            _ => unreachable!(),
+        };
+        let eph = super::super::handshake::in_flight_ephemeral(&init_pkt).unwrap();
+        let cookie = [0x42u8; 24];
+        let tag = yip_crypto::cookie::reply_tag(&peer_kp.public, &eph, &cookie);
+        let reply = yip_wire::cookie::CookieReply { cookie, tag };
+        let reply_buf = reply.encode();
+        assert!(
+            matches!(
+                pm.handle_handshake_cookie(wrong_src, &reply_buf, 450),
+                DispatchOut::None
+            ),
+            "CookieReply from wrong_src must be ignored even when !rk.via_relay"
+        );
+
+        // 4f. Idle peer (`!Established`, `has_rekey == false`) -> empty.
+        pm.peers[0].state = PeerSessionState::Idle;
+        assert!(
+            pm.start_direct_upgrade_rekey(0, ep, 460).is_empty(),
+            "start_direct_upgrade_rekey must bail when peer is Idle"
+        );
     }
 }

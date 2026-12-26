@@ -1301,6 +1301,11 @@ impl DataPlane {
         self.detector.set_stride(num_shards as u64);
     }
 
+    #[cfg(test)]
+    pub(crate) fn shard_info(&self) -> (usize, usize) {
+        self.shard
+    }
+
     /// Keep what `old`, the previous epoch, knew of the peer's shards.
     pub fn inherit_peer_shards(&mut self, old: &Self) {
         self.peer_shards = old.peer_shards;

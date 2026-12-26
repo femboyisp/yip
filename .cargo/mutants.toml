@@ -579,14 +579,23 @@ exclude_re = [
     "bin/yipd/src/xdp_switch\\.rs:.*replace sockets_per_shard -> Vec<Option<P>> with ",
     "bin/yipd/src/xdp_switch\\.rs:.*replace \\|\\| with && in serve",
     "bin/yipd/src/peer_manager/handshake\\.rs:.*replace < with <= in PeerManager::handshake_init_core",
-    "bin/yipd/src/peer_manager/nat\\.rs:(347|348|349|350):.*in PeerManager::tick_nat",
+    "bin/yipd/src/peer_manager/nat\\.rs:(352|353|354|355):.*in PeerManager::tick_nat",
     # 72. Batch 3 mutants (6) equivalent / log-only exclusions:
     #     - `nat_reopen` `self.local_pub < pk` -> `<=`: equivalent because a
     #       node can never be its own peer.
-    #     - `nat_evaluate` line 946 `&& !self.nat.both_symmetric_logged`: only
+    #     - `nat_evaluate` line 1009 `&& !self.nat.both_symmetric_logged`: only
     #       gates a one-time diagnostic `eprintln!`.
+    #     - `nat_retired_resends_due` line 852: `nat_retired_resend` re-checks
+    #       `r.resends < RETIRED_RESENDS && now_ms >= r.next_resend_ms` before
+    #       mutating or emitting anything, so pre-filter `<` -> `<=` and
+    #       `&&` -> `||` are equivalent.
+    #     - `finish_relayed_initiator` lines 902 & 905 `>` -> `>=`: calling
+    #       `dp.set_shard(0, 1)` or `dp.set_crypto_workers(0)` is a no-op
+    #       matching `DataPlane::new`'s defaults.
     "bin/yipd/src/peer_manager/nat\\.rs:.*replace < with <= in PeerManager::nat_reopen",
-    "bin/yipd/src/peer_manager/nat\\.rs:946:.*in PeerManager::nat_evaluate",
+    "bin/yipd/src/peer_manager/nat\\.rs:1009:.*in PeerManager::nat_evaluate",
+    "bin/yipd/src/peer_manager/nat\\.rs:852:.*in PeerManager::nat_retired_resends_due",
+    "bin/yipd/src/peer_manager/relay\\.rs:(902|905):.*replace > with >= in PeerManager::finish_relayed_initiator",
     # 73. Batch 3 mutants (7) timeouts & equivalent exclusions:
     #     - `RoamState::fresh_id` (`delete !`) and `challenge_id` (`-> 0|1`)
     #       cause the unique-ID draw loop to spin until the 240 s timeout.
