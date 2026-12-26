@@ -8643,5 +8643,6 @@ mod tests {
         )
         .unwrap_err();
         assert_eq!(err.to_string(), "nat subsystem unavailable");
+        assert!(run_cli_nat(Path::new("/nonexistent/yip-nat.sock"), false).is_err());
     }
 }

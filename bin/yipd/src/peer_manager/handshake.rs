@@ -2551,4 +2551,132 @@ mod tests {
             "worker shard drop must not re-broadcast"
         );
     }
+
+    #[test]
+    fn handshake_init_core_relay_upgrade_and_retarget_boundaries() {
+        let ep1: SocketAddr = "198.51.100.11:51820".parse().unwrap();
+        let ep2: SocketAddr = "198.51.100.12:51820".parse().unwrap();
+
+        // 1. Line 835 (`>` -> `>=`): relayed Established peer receives a direct
+        //    Init with a NEW ephemeral but `init_ts == last_accepted_init_ts`.
+        //    `fresh` must be false so `next_path` is NOT overwritten.
+        let (mut pm, local_kp, peer_kp, _tag) = established_relay_pm(100);
+        let ts = [0u8, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 5];
+        pm.peers[0].last_accepted_init_ts = Some(ts);
+        let mut payload = vec![crate::handshake::INIT_FORM_PLAIN];
+        payload.extend_from_slice(&ts);
+        let (pq_ek, _) =
+            yip_crypto::derive_pq_keypair(&local_kp.private, yip_crypto::PqKemAlgorithm::MlKem768);
+        let (_hs, init_same_ts) = HandshakeState::start_initiator_with_kem_and_pq_ek(
+            &peer_kp.private,
+            &local_kp.public,
+            &payload,
+            yip_crypto::PqKemAlgorithm::MlKem768,
+            Some(pq_ek.as_bytes()),
+        )
+        .unwrap();
+        let _out = pm.handle_handshake_init(ep1, &init_same_ts, 200);
+        assert!(
+            pm.peers[0].next_path.is_none(),
+            "same-ts Init must not install next_path"
+        );
+
+        // 2. Line 844 (`delete !` on `!self.is_root`): a relayed Established
+        //    ROOT peer with membership enabled sending a fresh direct Init with
+        //    empty (undecodable) cert payload MUST still be admitted.
+        let (mut pm_root, r_local, r_peer, _t) = established_relay_pm(100);
+        let ca = test_ca();
+        let own_sign = SigningKey::from_bytes(&[0x33u8; 32]);
+        let own_cert = mk_cert(&ca, r_local.public, own_sign.verifying_key().to_bytes());
+        let roots = RootSet {
+            pq_keys: Default::default(),
+            roots: vec![(r_peer.public, ep1)],
+            version: 1,
+            ca_sig: [0u8; 64],
+        };
+        pm_root.membership = Some(Membership::new(
+            vec![ca.verifying_key().to_bytes()],
+            TEST_NET,
+            own_cert,
+            own_sign.to_bytes(),
+            roots,
+            Vec::new(),
+        ));
+        pm_root.peers[0].last_accepted_init_ts = Some([0u8, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1]);
+        let mut fresh_payload = vec![crate::handshake::INIT_FORM_PLAIN];
+        fresh_payload.extend_from_slice(&[0u8, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 9]);
+        let (r_pq_ek, _) =
+            yip_crypto::derive_pq_keypair(&r_local.private, yip_crypto::PqKemAlgorithm::MlKem768);
+        let (_hs2, root_init) = HandshakeState::start_initiator_with_kem_and_pq_ek(
+            &r_peer.private,
+            &r_local.public,
+            &fresh_payload,
+            yip_crypto::PqKemAlgorithm::MlKem768,
+            Some(r_pq_ek.as_bytes()),
+        )
+        .unwrap();
+        let out_root = pm_root.handle_handshake_init(ep1, &root_init, 300);
+        assert!(
+            !matches!(out_root, DispatchOut::None),
+            "root peer direct upgrade with empty cert must succeed"
+        );
+        assert!(pm_root.peers[0].next_path.is_some());
+
+        // 3. Line 976 (`>` -> `<` on `last_retarget_ts`): a punching peer
+        //    whose handshake already retargeted at `t1` MUST retarget a second
+        //    time when a newer Init (`t2 > t1`) arrives from a second plausible
+        //    mapping (`ep2`).
+        let mut a = generate_keypair();
+        let mut b = generate_keypair();
+        if a.public > b.public {
+            std::mem::swap(&mut a, &mut b);
+        }
+        let (mut pm2, _) = pm_with_mock_rdv(&a, &[PeerConfig::new(b.public, None)]);
+        pm2.peers[0].path.reset(0);
+        pm2.peers[0].path.on_peer_candidate(ep1, 100);
+        pm2.nat.peers.insert(
+            b.public,
+            super::nat::PeerNat {
+                seen: Some(ep1),
+                signed: Some(vec![ep1, ep2]),
+                obs: Vec::new(),
+                at_ms: 100,
+            },
+        );
+        let _ = pm2.begin_handshake(0, ep1, false, 100).unwrap();
+        let (a_pq_ek, _) =
+            yip_crypto::derive_pq_keypair(&a.private, yip_crypto::PqKemAlgorithm::MlKem768);
+        let t1 = [0xffu8, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 1];
+        let t2 = [0xffu8, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 2];
+        let mut p1 = vec![crate::handshake::INIT_FORM_PLAIN];
+        p1.extend_from_slice(&t1);
+        let mut p2 = vec![crate::handshake::INIT_FORM_PLAIN];
+        p2.extend_from_slice(&t2);
+        let (_, init1) = HandshakeState::start_initiator_with_kem_and_pq_ek(
+            &b.private,
+            &a.public,
+            &p1,
+            yip_crypto::PqKemAlgorithm::MlKem768,
+            Some(a_pq_ek.as_bytes()),
+        )
+        .unwrap();
+        let (_, init2) = HandshakeState::start_initiator_with_kem_and_pq_ek(
+            &b.private,
+            &a.public,
+            &p2,
+            yip_crypto::PqKemAlgorithm::MlKem768,
+            Some(a_pq_ek.as_bytes()),
+        )
+        .unwrap();
+        let now1 = 100 + HANDSHAKE_RETRY_MS;
+        let _ = pm2.handle_handshake_init(ep2, &init1, now1);
+        assert_eq!(pm2.peers[0].last_retarget_ts, Some(t1));
+        let now2 = now1 + HANDSHAKE_RETRY_MS;
+        let _ = pm2.handle_handshake_init(ep1, &init2, now2);
+        assert_eq!(
+            pm2.peers[0].last_retarget_ts,
+            Some(t2),
+            "second retarget with newer timestamp must succeed"
+        );
+    }
 }

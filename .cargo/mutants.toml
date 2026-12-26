@@ -559,9 +559,18 @@ exclude_re = [
     #     - `handle_data_or_control` line 1252 `tried == Some(idx) || !Established`
     #       -> `&&`: equivalent because line 1261 immediately skips non-Established
     #       peers, and retrying an already-failed `tried` peer fails `may_open` again.
+    #     - `PeerManager::remove_peer` line 5532 `Some(i) if i > idx` -> `>=`:
+    #       equivalent because the preceding arm `Some(i) if i == idx => None`
+    #       already matches `i == idx`.
+    #     - `Prediction::targets_after` line 1065 `if (first - seen) * d > 0`:
+    #       `>` -> `>=` and `*` -> `/` are both equivalent because the inner
+    #       `while (first - p) * d > 0` starts at `p = seen + d` and runs 0 times
+    #       whenever `first == seen` or `|first - seen| < |d|`.
     "bin/yipd/src/peer_manager/roam\\.rs:.*delete ! in RoamState::fresh_id",
     "bin/yipd/src/peer_manager/roam\\.rs:.*replace challenge_id -> u16 with (0|1)",
     "bin/yipd/src/peer_manager/routing\\.rs:1252:.*replace \\|\\| with && in PeerManager::handle_data_or_control",
+    "bin/yipd/src/peer_manager/mod\\.rs:.*replace > with >= in PeerManager::remove_peer",
+    "bin/yipd/src/nat\\.rs:1065:.*in Prediction::targets_after",
 ]
 
 skip_calls = ["reserve"]

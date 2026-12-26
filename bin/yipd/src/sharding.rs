@@ -2575,11 +2575,11 @@ pub fn run_sharded(config: Config, num_shards: usize) -> io::Result<()> {
                 v6only,
                 cfg,
                 std::sync::Arc::clone(&coord.counters),
-                &yip_io::af_xdp::BusyRetry {
-                    deadline: Some(
-                        std::time::Instant::now() + yip_io::af_xdp::STARTUP_BIND_DEADLINE,
-                    ),
-                    ..yip_io::af_xdp::BusyRetry::STARTUP
+                &{
+                    let mut retry = yip_io::af_xdp::BusyRetry::STARTUP;
+                    retry.deadline =
+                        Some(std::time::Instant::now() + yip_io::af_xdp::STARTUP_BIND_DEADLINE);
+                    retry
                 },
                 // SIGTERM is handled already (`handle_term` above): a stop
                 // ends the busy retries instead of waiting them out.

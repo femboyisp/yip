@@ -437,10 +437,18 @@ mod tests {
         p.defer_window(9_000);
         assert_eq!(p.stage_started_ms, 10);
 
-        // skip_to_relay: committed in Direct with rendezvous -> false
+        // skip_to_relay: committed in Direct with rendezvous -> false;
+        // uncommitted in Relaying with rendezvous -> false (kills line 225 `||` -> `&&`).
         let mut p = PathState::new(true, true, 0);
         p.on_direct_addr(a("10.0.0.2:51820"));
         p.committed(PathKind::Direct);
+        assert!(!p.skip_to_relay(10));
+        let mut p = PathState::new(true, true, 0);
+        p.on_direct_addr(a("10.0.0.2:51820"));
+        assert!(p.skip_to_relay(10));
+        assert!(!p.skip_to_relay(20));
+        let mut p = PathState::new(true, false, 0);
+        p.on_direct_addr(a("10.0.0.2:51820"));
         assert!(!p.skip_to_relay(10));
 
         // retry_direct: relay_only -> false; committed in Relaying -> false

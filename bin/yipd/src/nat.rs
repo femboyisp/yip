@@ -2159,5 +2159,102 @@ mod tests {
             let res = p_sym.classify(100, &no).0;
             assert!(!res.predictable, "{label} must not be predictable");
         }
+
+        // Line 543: Phase::Done with result=None and next_full_ms in the future still starts a full run (|| -> &&).
+        let mut p_done_no_res = NatProber::new();
+        p_done_no_res.set_server(Some(s), 0);
+        p_done_no_res.phase = Phase::Done;
+        p_done_no_res.result = None;
+        p_done_no_res.next_run_ms = Some(1_000);
+        p_done_no_res.next_full_ms = 999_999;
+        let mut out = Vec::new();
+        p_done_no_res.poll(1_000, &no, &no, &mut out);
+        assert_eq!(p_done_no_res.phase, Phase::Base);
+        assert!(!out.is_empty());
+
+        // Line 828 (`&&` -> `||` on `ip_filtered`): ci == Some(false), cp == Some(true),
+        // MapOtherIp answered, but Control NOT answered -> confirmed(MapOtherIp) is false,
+        // so filtering must be NotPortDependent (not AddressDependent).
+        let mut p_ipf = NatProber::new();
+        p_ipf.set_server(Some(s), 0);
+        p_ipf.probes = vec![
+            Probe {
+                test: Test::Base,
+                dst: s,
+                txid: [1; 8],
+                change: 0,
+                sent: 1,
+                next_ms: 0,
+                mapped: Some(a("198.51.100.10:40000")),
+                reply_from: s,
+            },
+            Probe {
+                test: Test::ChangeIp,
+                dst: s,
+                txid: [2; 8],
+                change: 0,
+                sent: 4,
+                next_ms: 0,
+                mapped: None,
+                reply_from: a("203.0.113.2:51821"),
+            },
+            Probe {
+                test: Test::ChangePort,
+                dst: s,
+                txid: [3; 8],
+                change: 0,
+                sent: 1,
+                next_ms: 0,
+                mapped: Some(a("198.51.100.10:40000")),
+                reply_from: a("203.0.113.1:51822"),
+            },
+            Probe {
+                test: Test::MapOtherIp,
+                dst: a("203.0.113.2:51821"),
+                txid: [4; 8],
+                change: 0,
+                sent: 1,
+                next_ms: 0,
+                mapped: Some(a("198.51.100.10:40000")),
+                reply_from: a("203.0.113.2:51821"),
+            },
+            Probe {
+                test: Test::MapOtherPort,
+                dst: a("203.0.113.1:51822"),
+                txid: [5; 8],
+                change: 0,
+                sent: 1,
+                next_ms: 0,
+                mapped: Some(a("198.51.100.10:40000")),
+                reply_from: a("203.0.113.1:51822"),
+            },
+        ];
+        let (res_ipf, _) = p_ipf.classify(1_000, &no);
+        assert_eq!(res_ipf.filtering, Filtering::NotPortDependent);
+        // Line 893 (`&&` -> `||` on `mapping.is_dependent() && !predictable`):
+        // EndpointIndependent mapping must NOT include the "not predicted" reason.
+        assert!(
+            res_ipf
+                .reason
+                .as_deref()
+                .is_none_or(|r| !r.contains("not predicted")),
+            "independent mapping must not emit not-predicted reason: {:?}",
+            res_ipf.reason
+        );
+
+        // Line 1067 (`*` -> `/` in `Prediction::targets_after` while guard):
+        // delta = 2, seen = 50000, first = 50003 -> p = 50002 has (first - p) = 1,
+        // so 1 * 2 > 0 includes 50002 whereas 1 / 2 == 0 drops it.
+        let pred = Prediction::from_observations(
+            &[
+                a("198.51.100.10:50003"),
+                a("198.51.100.10:50005"),
+                a("198.51.100.10:50007"),
+            ],
+            a("198.51.100.10:50000").ip(),
+        )
+        .expect("predictable");
+        let t = pred.targets_after(50_000, 4);
+        assert_eq!(t[0], a("198.51.100.10:50002"));
     }
 }
