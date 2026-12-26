@@ -1203,7 +1203,7 @@ pub fn hex_to_64(hex: &str) -> io::Result<zeroize::Zeroizing<[u8; 64]>> {
     for (i, chunk) in hex.as_bytes().chunks(2).enumerate() {
         let hi = hex_nibble(chunk[0])?;
         let lo = hex_nibble(chunk[1])?;
-        out[i] = (hi << 4) | lo;
+        out[i] = hi * 16 + lo;
     }
     Ok(out)
 }
@@ -1863,7 +1863,7 @@ impl Config {
         let mut config_cert: Option<String> = None;
         let mut local_private: Option<[u8; 32]> = None;
         let mut local_public: Option<[u8; 32]> = None;
-        let mut local_pq_seed: Option<[u8; 64]> = None;
+        let mut local_pq_seed: Option<zeroize::Zeroizing<[u8; 64]>> = None;
         let mut peers: Vec<PeerConfig> = Vec::new();
         let mut cur_pk: Option<[u8; 32]> = None;
         let mut cur_ep: Option<SocketAddr> = None;
@@ -2030,7 +2030,7 @@ impl Config {
             match key {
                 "local_private" => local_private = Some(hex_to_32(val)?),
                 "local_public" => local_public = Some(hex_to_32(val)?),
-                "local_pq_seed" => local_pq_seed = Some(*hex_to_64(val)?),
+                "local_pq_seed" => local_pq_seed = Some(hex_to_64(val)?),
                 "public_key" => cur_pk = Some(hex_to_32(val)?),
                 "alias" => {
                     let clean = val.trim_matches(|c| c == '"' || c == '\'').trim();
@@ -3160,7 +3160,7 @@ impl Config {
         let config = Config {
             local_private: local_private.ok_or_else(|| missing("local_private"))?,
             local_public: local_public.ok_or_else(|| missing("local_public"))?,
-            local_pq_seed,
+            local_pq_seed: local_pq_seed.as_deref().copied(),
             peers,
             listen,
             listen_port_auto,

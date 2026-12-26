@@ -185,7 +185,7 @@ setup_topology() {
 }
 
 k() { sed -n "s/^$1=//p" <<<"$2"; }
-# conf <private> <public> <ifname> <shards> <peer public> <peer endpoint> <peer pq> <driver> <sock>
+# conf <private> <public> <ifname> <shards> <peer public> <peer endpoint> <peer pq> <driver> <sock> <pq seed>
 conf() {
     printf '%s\n' \
         "local_private=$1" "local_public=$2" "local_pq_seed=${10}" "listen=0.0.0.0:$PORT" \
@@ -516,9 +516,9 @@ run_jumbo_case() {
     ka="$("$YIPD" --genkey)"
     kb="$("$YIPD" --genkey)"
     conf "$(k private "$ka")" "$(k public "$ka")" a0 1 \
-        "$(k public "$kb")" "$EP_B" "$(k pq_public "$kb")" xdp "$TMP/a.sock" >"$TMP/a.conf"
+        "$(k public "$kb")" "$EP_B" "$(k pq_public "$kb")" xdp "$TMP/a.sock" "$(k local_pq_seed "$ka")" >"$TMP/a.conf"
     conf "$(k private "$kb")" "$(k public "$kb")" b0 1 \
-        "$(k public "$ka")" "$EP_A" "$(k pq_public "$ka")" xdp "$TMP/b.sock" >"$TMP/b.conf"
+        "$(k public "$ka")" "$EP_A" "$(k pq_public "$ka")" xdp "$TMP/b.sock" "$(k local_pq_seed "$kb")" >"$TMP/b.conf"
     sed -i 's/^mtu=.*/mtu=1960/' "$TMP/a.conf" "$TMP/b.conf"
     rm -f "$TMP/a.sock" "$TMP/b.sock"
     YIP_XDP_CHUNK_SIZE=2048 YIP_XDP_DEBUG=1 ip netns exec $NS_A "$YIPD" "$TMP/a.conf" >"$TMP/a.log" 2>&1 &
@@ -641,7 +641,7 @@ run_martian_case() {
     ka="$("$YIPD" --genkey)"
     kb="$("$YIPD" --genkey)"
     conf "$(k private "$ka")" "$(k public "$ka")" a0 1 \
-        "$(k public "$kb")" "$EP_B" "$(k pq_public "$kb")" xdp "$TMP/a.sock" >"$TMP/a.conf"
+        "$(k public "$kb")" "$EP_B" "$(k pq_public "$kb")" xdp "$TMP/a.sock" "$(k local_pq_seed "$ka")" >"$TMP/a.conf"
     # Dual-stack, so the program takes IPv6 too.
     ip -n $NS_A addr add fd00:51::1/64 dev a0 nodad
     ip -n $NS_B addr add fd00:51::2/64 dev b0 nodad

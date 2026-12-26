@@ -7441,6 +7441,16 @@ fn reload_refuses_an_unknown_key_and_changes_nothing() {
     assert!(err.contains("log_level is not supported"), "{err}");
 }
 
+/// The ML-KEM seed is fixed at start, like the other identity keys.
+#[test]
+fn reload_refuses_another_ml_kem_seed() {
+    let mut h = ReloadHarness::new("pq-seed", "");
+    let err = h
+        .reload(&format!("local_pq_seed={}\n", "ab".repeat(64)))
+        .unwrap_err();
+    assert!(err.contains("cannot change local_pq_seed"), "{err}");
+}
+
 /// `daita_padding=true` takes effect on reload, like the other DAITA keys.
 #[test]
 fn reload_applies_daita_padding() {
@@ -9108,6 +9118,7 @@ fn reload_with_controller_state(explicit_state: bool) {
             local_public: hex(&local.public),
             local_private: None,
             local_pq_seed: None,
+            pq_public: None,
             sign_private: hex(&sign.to_bytes()).into(),
             ipv4: None,
             ca_addr: Some(ca_addr.into()),

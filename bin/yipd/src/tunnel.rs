@@ -221,6 +221,31 @@ pub(crate) fn secondary_relay(
     ))
 }
 
+/// What in `config` keeps peers from reaching this node, for the log at start.
+fn start_notes(config: &Config) -> Vec<String> {
+    let mut notes = Vec::new();
+    if let Some(cert_key) = config.cert.as_ref().and_then(|c| c.pq_encaps_key()) {
+        if cert_key != config.local_pq_keypair(config.kem).0.as_bytes() {
+            notes.push(
+                "the ML-KEM key in this node's certificate is not the one it runs with \
+                 (local_pq_seed= and kem=): peers cannot start a session with it. Enrol again \
+                 for a certificate with the new key, or restore the earlier local_pq_seed= \
+                 (none, if there was none)"
+                    .into(),
+            );
+        }
+    }
+    if let Some((ip, _)) = config.node_ipv4 {
+        if config.device_kind == TunnelMode::L3Tun && ip.is_link_local() {
+            notes.push(format!(
+                "ipv4={ip} is a link-local address: peers drop packets from it. Use a private \
+                 or 100.64.0.0/10 address"
+            ));
+        }
+    }
+    notes
+}
+
 /// Run the tunnel event loop over `config`'s TUN/TAP device and selected
 /// I/O driver, handshaking lazily in-loop as [`PeerManager`] needs to.
 ///
@@ -234,9 +259,14 @@ pub fn run(mut config: Config) -> io::Result<()> {
         eprintln!(
             "yipd: warning: local_pq_seed is not set; deriving ML-KEM static key from \
              local_private, as 0.2.x did. Generate an independent seed with \
-             `yipd --genkey`, set local_pq_seed=<128 hex chars> in your config, and \
-             re-enroll or update peer pq_public_key= entries."
+             `yipd --genkey --kem {}`, add its local_pq_seed= line to your config (keep \
+             local_private and local_public), and give its pq_public= to the peers \
+             (pq_public_key=) or into a new certificate.",
+            config.kem.as_str()
         );
+    }
+    for note in start_notes(&config) {
+        eprintln!("yipd: warning: {note}");
     }
     // Regime B single-peer multi-core throughput scaling & AF_XDP kernel bypass:
     // When shards > 1 or AF_XDP kernel bypass is enabled on raw UDP (without TLS/REALITY relay-dial),
@@ -850,7 +880,7 @@ pub(crate) fn configure_manager(
     manager.set_bert_policy(config.bert);
     manager.set_bert_bind(config.listen);
     manager.set_kem(config.kem);
-    manager.set_local_pq_seed(config.local_pq_seed);
+    manager.set_local_pq_seed(config.local_pq_seed.as_ref());
     manager.set_learn_address(config.learn_address);
     manager.set_nat_port_prediction(config.nat_port_prediction);
     // Carries the legacy `cover_traffic_ms` too (folded in at parse): idle
@@ -1644,4 +1674,48 @@ peer_endpoint=127.0.0.1:51820
 listen=127.0.0.1:0
 device=yip0
 ";
+
+    /// A certificate with another ML-KEM key than the node's own, and a
+    /// link-local mesh address, are said at start.
+    #[test]
+    fn what_keeps_peers_away_is_said_at_start() {
+        let base = "local_private=0101010101010101010101010101010101010101010101010101010101010101
+local_public=0202020202020202020202020202020202020202020202020202020202020202
+listen=127.0.0.1:51820
+device=yip0
+device_kind=tun
+peer_public=0303030303030303030303030303030303030303030303030303030303030303
+peer_endpoint=127.0.0.1:51821
+";
+        let mut cfg = Config::parse(base).unwrap();
+        assert!(start_notes(&cfg).is_empty());
+
+        let own = cfg.local_pq_keypair(cfg.kem).0.as_bytes().to_vec();
+        cfg.cert = Some(yip_membership::Cert {
+            version: 1,
+            member_pubkey: cfg.local_public,
+            member_sign_pubkey: [0; 32],
+            network_id: [0; 16],
+            not_before: 0,
+            not_after: 1,
+            tags: vec![(yip_membership::TAG_PQ_ENCAPS_KEY, own)],
+            ca_sig: [0; 64],
+        });
+        assert!(start_notes(&cfg).is_empty());
+        cfg.local_pq_seed = Some([7; 64]);
+        let notes = start_notes(&cfg);
+        assert_eq!(notes.len(), 1, "{notes:?}");
+        assert!(notes[0].contains("certificate"), "{notes:?}");
+
+        cfg.cert = None;
+        cfg.node_ipv4 = Some(("169.254.7.7".parse().unwrap(), 16));
+        let notes = start_notes(&cfg);
+        assert_eq!(notes.len(), 1, "{notes:?}");
+        assert!(notes[0].contains("169.254.7.7"), "{notes:?}");
+        cfg.device_kind = TunnelMode::L2Tap;
+        assert!(start_notes(&cfg).is_empty(), "a TAP carries the whole link");
+        cfg.device_kind = TunnelMode::L3Tun;
+        cfg.node_ipv4 = Some(("10.1.2.3".parse().unwrap(), 16));
+        assert!(start_notes(&cfg).is_empty());
+    }
 }

@@ -82,7 +82,7 @@ pub(super) fn holds_an_older_cert(running: &Config, new: &Config) -> bool {
 /// The keys `new` changes that a running node cannot apply, in the order
 /// they matter: what widens what the node accepts first.
 ///
-/// `local_private`, `local_public`, `device`, the listen port, the
+/// `local_private`, `local_public`, `local_pq_seed`, `device`, the listen port, the
 /// `control_*` roles, and (with membership) the `cert=` path and
 /// `threshold_ca_server` are not here: `reload_config` refuses a file
 /// that changes them. The certificate's contents are compared with the
@@ -92,7 +92,7 @@ pub(super) fn not_applied(running: &Config, new: &Config) -> Vec<&'static str> {
         // Refused by `reload_config` when changed.
         local_private: _,
         local_public: _,
-        local_pq_seed,
+        local_pq_seed: _,
         device: _,
         control_roles: _,
         cert_path: _,
@@ -194,7 +194,6 @@ pub(super) fn not_applied(running: &Config, new: &Config) -> Vec<&'static str> {
     };
 
     // What the node accepts, and from whom.
-    flag(*local_pq_seed != r.local_pq_seed, "local_pq_seed");
     flag(
         *control_allow_exit != r.control_allow_exit,
         "control_allow_exit",

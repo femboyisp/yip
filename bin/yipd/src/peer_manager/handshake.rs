@@ -2713,7 +2713,7 @@ mod tests {
             None,
             false,
         );
-        pm_b.set_local_pq_seed(Some(*seed_b));
+        pm_b.set_local_pq_seed(Some(&*seed_b));
 
         // 1. Initiator using legacy X25519-derived ek_b must be rejected by pm_b.
         let payload = crate::handshake::frame_init_payload(&[]);

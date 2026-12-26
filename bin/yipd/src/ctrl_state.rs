@@ -50,6 +50,11 @@ pub struct CtrlIdentity {
     /// Independent 64-byte ML-KEM static seed (128 hex chars), for keys `yipd --control` made.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub local_pq_seed: Option<SecretHex>,
+    /// The ML-KEM key the controller was given (hex) and hands to peers.
+    /// Absent from enrolments made by 0.2.x, whose key came from
+    /// `local_private`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pq_public: Option<String>,
     /// The Ed25519 key requests to the controller are signed with (hex).
     pub sign_private: SecretHex,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -283,6 +288,15 @@ pub fn prepare(
 
     if let Some(id) = load_identity(&path)? {
         check_saved(&id, &url, &local_public, &path)?;
+        if !enrolled_with_this_pq_key(&id, config) {
+            eprintln!(
+                "yipd: warning: the controller has another ML-KEM key for this node than the one \
+                 it runs with (local_pq_seed= and kem=): peers cannot start a session with it. \
+                 To enrol again as the same node with this key, set control_sign_private= to the \
+                 sign_private in {}, move that file away and restart with a new control_ticket=",
+                path.display()
+            );
+        }
         return apply_identity(config, &id, &path);
     }
 
@@ -376,6 +390,7 @@ pub fn prepare(
         local_pq_seed: save_private
             .then(|| config.local_pq_seed.map(|s| hex_encode(&s).into()))
             .flatten(),
+        pq_public: Some(hex_encode(pq_ek.as_bytes())),
         sign_private: hex_encode(&sign_priv).into(),
         ipv4: enrolled.ipv4,
         ca_addr: enrolled.ca_addr,
@@ -455,6 +470,18 @@ fn check_saved(id: &CtrlIdentity, url: &str, local_public: &str, path: &Path) ->
         )));
     }
     Ok(())
+}
+
+/// Whether the ML-KEM key `id` was enrolled with is the one `config` runs with.
+fn enrolled_with_this_pq_key(id: &CtrlIdentity, config: &Config) -> bool {
+    let own = config.local_pq_keypair(config.kem).0;
+    match &id.pq_public {
+        Some(enrolled) => *enrolled == hex_encode(own.as_bytes()),
+        None => {
+            let from_private = yip_crypto::derive_pq_keypair(&config.local_private, config.kem).0;
+            from_private.as_bytes() == own.as_bytes()
+        }
+    }
 }
 
 /// What [`prepare`] does to a config read again (`reload`): applies the
@@ -1339,6 +1366,19 @@ mod tests {
         assert_eq!(id.ctrl_public, Some(hex_encode(&ctrl_pub())));
         assert_eq!(c.control_public, Some(ctrl_pub()));
 
+        // It keeps the ML-KEM key the controller was given, and notices another.
+        assert!(enrolled_with_this_pq_key(&id, &c));
+        let mut other = c.clone();
+        other.local_pq_seed = Some([7; 64]);
+        assert!(!enrolled_with_this_pq_key(&id, &other));
+        // A 0.2.x enrolment had the key made from `local_private`.
+        let mut old = id.clone();
+        old.pq_public = None;
+        let mut from_private = c.clone();
+        from_private.local_pq_seed = None;
+        assert!(enrolled_with_this_pq_key(&old, &from_private));
+        assert!(!enrolled_with_this_pq_key(&old, &other));
+
         // Restart: same config, no enrolment, same identity, no ticket needed.
         let mut c2 = base_config(&dir);
         c2.local_private = c.local_private;
@@ -1467,6 +1507,7 @@ mod tests {
             local_public: String::new(),
             local_private: None,
             local_pq_seed: None,
+            pq_public: None,
             sign_private: hex_encode(&[3; 32]).into(),
             ipv4: None,
             ca_addr: None,
@@ -2101,6 +2142,7 @@ mod tests {
             local_public: hex_encode(&[1; 32]),
             local_private: Some(hex_encode(&[2; 32]).into()),
             local_pq_seed: Some(hex_encode(&[5; 64]).into()),
+            pq_public: None,
             sign_private: hex_encode(&[3; 32]).into(),
             ipv4: Some("100.64.0.2".into()),
             ca_addr: None,
@@ -2164,6 +2206,7 @@ mod tests {
             local_public: hex_encode(&[1; 32]),
             local_private: pend.local_private.clone(),
             local_pq_seed: pend.local_pq_seed.clone(),
+            pq_public: None,
             sign_private: pend.sign_private.clone(),
             ipv4: None,
             ca_addr: None,
@@ -2227,6 +2270,7 @@ mod tests {
             local_public: hex_encode(&[1; 32]),
             local_private: Some(hex_encode(&[2; 32]).into()),
             local_pq_seed: Some(hex_encode(&expected_seed).into()),
+            pq_public: None,
             sign_private: hex_encode(&[3; 32]).into(),
             ipv4: None,
             ca_addr: None,

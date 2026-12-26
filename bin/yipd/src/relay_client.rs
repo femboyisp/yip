@@ -745,6 +745,7 @@ pub(crate) fn run_relay_tls(
 
     let mut sock_read_buf = [0u8; TLS_FRAME_MAX];
     let mut tun_read_buf = [0u8; TLS_FRAME_MAX];
+    let mut tun_batch: Vec<Vec<u8>> = Vec::new();
     let start = Instant::now();
 
     loop {
@@ -788,6 +789,11 @@ pub(crate) fn run_relay_tls(
         // 3. Cadence tick (feedback / keepalive / handshake retry / cover).
         if let Some(egress) = manager.tick(now_ms).map(<[EgressDatagram]>::to_vec) {
             send_egress_to_relay_thread(&sock, &egress)?;
+        }
+        // What the reorder buffer held for longer than it waits for a gap.
+        manager.drain_tun(&mut tun_batch);
+        for inner in tun_batch.drain(..) {
+            write_tun(tun_fd, &inner);
         }
     }
 }

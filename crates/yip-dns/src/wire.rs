@@ -782,6 +782,32 @@ mod tests {
     use super::*;
     use proptest::prelude::*;
 
+    #[test]
+    fn a_name_is_encoded_up_to_its_longest_and_no_further() {
+        // 255 bytes on the wire, the most there may be; then one more.
+        let label = |n: usize| "a".repeat(n);
+        let longest = [label(63), label(63), label(63), label(61)].join(".");
+        let too_long = [label(63), label(63), label(63), label(62)].join(".");
+        // The same with many labels, so that each one's length byte counts.
+        let many = vec!["a"; 127].join(".");
+        let too_many = vec!["a"; 128].join(".");
+        for (name, wire_len) in [(&longest, 255), (&many, 255), (&label(63), 65)] {
+            let mut out = vec![7];
+            assert!(try_encode_domain_name(name, &mut out), "{name}");
+            assert_eq!(out.len(), 1 + wire_len, "{name}");
+        }
+        for root in ["", "."] {
+            let mut out = vec![7];
+            assert!(try_encode_domain_name(root, &mut out));
+            assert_eq!(out, [7, 0], "the root is one empty label");
+        }
+        for name in [&too_long, &too_many, &label(64)] {
+            let mut out = vec![7];
+            assert!(!try_encode_domain_name(name, &mut out), "{name}");
+            assert_eq!(out, [7], "nothing of it is left: {name}");
+        }
+    }
+
     fn build_query(
         id: u16,
         flags: u16,

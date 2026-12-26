@@ -118,6 +118,7 @@ flowchart LR
 # Core node parameters
 local_private=e81d76326087b220d3f237ef39aa4d91361ff55b7661005a7657d23d8c117d4a
 local_public=7df4d68205f03a2cae7e1713444fcda80ff43a29de7e9b0b4b2c159286d9a11a
+local_pq_seed=<128-hex-char local_pq_seed= line of the same yipd --genkey>
 kem=mlkem768
 listen=0.0.0.0:443
 device=yip0
@@ -142,6 +143,7 @@ endpoint=203.0.113.2:443
 # Core node parameters
 local_private=50b522bb0b57e7eb133e9b11b5275ea011cf8c3f4e24eb37452d192131b0e01c
 local_public=9b49ffeb4566b53a0f78cae08920bc9e30a6e0c60f252cfdf4740e74f8c92b21
+local_pq_seed=<128-hex-char local_pq_seed= line of the same yipd --genkey>
 kem=mlkem768
 listen=0.0.0.0:443
 device=yip0
@@ -239,6 +241,7 @@ yip-rendezvous 0.0.0.0:51821 --allow-unsigned \
 ```ini
 local_private=dd152fc311a115549005da852d101a7d3a14594c728f71ff87aa0872da6c0fa9
 local_public=bf923deeaddb66dde39e99987abdfd789c54eb882a570c340cd338071727ceeb
+local_pq_seed=<128-hex-char local_pq_seed= line of the same yipd --genkey>
 kem=mlkem768
 listen=0.0.0.0
 device=yip0
@@ -259,6 +262,7 @@ pq_public_key=<pq_public-hex-from-Node-B-yipd-genkey>
 ```ini
 local_private=b7f496a24be70c3a856e53a21456963c784aaf0d4f21dce9eca620120974eada
 local_public=1f5b6b76d9723a79221777a7450522c32faa7300efd59b0a5efa42665cac0a0a
+local_pq_seed=<128-hex-char local_pq_seed= line of the same yipd --genkey>
 kem=mlkem768
 listen=0.0.0.0
 device=yip0
@@ -320,6 +324,7 @@ yip-rendezvous 0.0.0.0:51821 \
 ```ini
 local_private=d8e1d3269e750a802a3a64c9f07c2691ebbbc830a00d7a2f98aac554708822ab
 local_public=5bc3510da3fb0d32c493aab3a1eac641f81a7f87cc7d3977af594174e4d3c946
+local_pq_seed=<128-hex-char local_pq_seed= line of the same yipd --genkey>
 kem=mlkem768
 listen=0.0.0.0
 device=yip0
@@ -390,6 +395,7 @@ flowchart TD
 # Core Node
 local_private=38e55e4bf5b7d903f5ad6f406ab2d3e0984a95610ecae251783515436c7a8fe8
 local_public=47d25e016147610fa65d93e157291a13481e18d6e326b48fbba2637651a5d2eb
+local_pq_seed=<128-hex-char local_pq_seed= line of the same yipd --genkey>
 kem=mlkem768
 listen=198.51.100.10:443
 device=yip0
@@ -519,6 +525,7 @@ network_id=f11a8e0df8fa6352eeb62192de7ece47
 ```ini
 local_private=2f2b5880cc15f29f826e876f5396c6f418e2366b73b415c5441f152b23c0334d
 local_public=4cbc48cf095389d829abf3c7d78747ca35c96483375bd73860b2ebba94c99d50
+local_pq_seed=<128-hex-char local_pq_seed= line of the same yipd --genkey>
 kem=mlkem768
 listen=0.0.0.0:443
 device=yip0
@@ -1217,7 +1224,7 @@ The reload runs on the daemon's next tick (within about 10 ms), and several sign
 - `dns_mode`, `split_dns`, `dns_allow_cidrs` and `control_accept_split_dns`, while the DNS stub is running. Starting or stopping the stub, and `dns_listen`, need a restart.
 - DAITA: `traffic_defense`, `daita_padding`, `defense_buckets`, `defense_cover_interval_ms`, `defense_cover_burst_max`, `defense_jitter_max_ms`, `cover_traffic_ms`. A defence the running daemon cannot run (an enabled one without `obf_psk` at start, or over `transport=quic|tls`) is not applied: the reload lists it as skipped, with the reason.
 
-**Refused by a reload** (the reload fails; restart to change them): `local_private`, `local_public`, `device`, the `listen` port, `control_read` / `control_operate` / `control_admin`, and in a mesh the `cert=` path and `threshold_ca_server`.
+**Refused by a reload** (the reload fails; restart to change them): `local_private`, `local_public`, `local_pq_seed`, `device`, the `listen` port, `control_read` / `control_operate` / `control_admin`, and in a mesh the `cert=` path and `threshold_ca_server`.
 
 **Reported as `restart required`** (the reload applies the rest and keeps the running value): `control_allow_exit`, `control_accept_routes`, `allow_plaintext_gossip`, `ca_public`, `roots`, `network_id`, the certificate's contents (an inline `cert=` replaced, new contents in its file, or a `cert=` added to a node without membership; a renewal yipd saved is not a change), a peer's `pq_public_key` or a removed per-peer `kem`, `member_sign_private`, `control_public`, `control_require_signed_map`, `control_allow_unsigned_map`, `control_insecure`, `control_ca`, `obf_psk`, `transport`, `tls_sni`, `shards` and `crypto_workers` as set (auto is not reported when the peer count changes what it picks), `shard_cpu_offset`, `pipeline`, `pipeline_workers`, `driver`, `xdp`, `xdp_ifname`, `xdp_mode`, `metrics_listen`, `control_socket`, `mtu`, a removed `fec_preset`, `rendezvous` (with `reality_sni` / `reality_public_key`), `rendezvous_secondary`, `ipv4` / `overlay_ip`, the `listen` address, `advertise`, `advertise_routes`, `device_kind`, a removed `device_name`, `publish_hostname` switched on, `dns` (starting or stopping the DNS stub) and `dns_listen`, `threshold_ca_server`, `control_url`, `control_endpoint` and `control_state`.
 

@@ -1353,6 +1353,64 @@ mod tests {
     use yip_dns::wire::{parse_query, QType};
     use yip_membership::names::{NameClaim, NameSource};
 
+    /// Each kind of address that means something else on the receiver's link is
+    /// left out by itself.
+    #[test]
+    fn a_peer_response_keeps_only_addresses_of_hosts() {
+        let peer: NodeId = [0xBB; 16];
+        let names = NameTable::default();
+        let record = |name: &str, rdata: MdnsRData| MdnsRecord {
+            name: name.into(),
+            rtype: rdata.rtype(),
+            class: 1,
+            cache_flush: false,
+            ttl: 120,
+            rdata,
+        };
+        let kept = |ip: &str| {
+            let address = match ip.parse().unwrap() {
+                IpAddr::V4(v4) => MdnsRData::A(v4),
+                IpAddr::V6(v6) => MdnsRData::Aaaa(v6),
+            };
+            let target = "printer.local".to_owned();
+            let srv = MdnsRData::Srv {
+                priority: 0,
+                weight: 0,
+                port: 80,
+                target,
+            };
+            let pkt = MdnsPacket {
+                id: 0,
+                is_response: true,
+                questions: Vec::new(),
+                answers: vec![
+                    record("p._http._tcp.local", srv),
+                    record("printer.local", address.clone()),
+                ],
+                additionals: Vec::new(),
+            };
+            let out = filter_inbound_peer_response(&pkt, &["_http._tcp".into()], peer, &names, &[]);
+            out.iter().any(|r| r.rdata == address)
+        };
+        for ip in ["192.168.50.7", "2001:db8::7", "fd00::7"] {
+            assert!(kept(ip), "{ip}");
+        }
+        for ip in [
+            "0.0.0.0",
+            "127.0.0.1",
+            "224.0.0.251",
+            "255.255.255.255",
+            "169.254.1.1",
+            "::",
+            "::1",
+            "ff02::fb",
+            "fe80::1",
+            "::ffff:192.168.50.7",
+        ] {
+            assert!(!kept(ip), "{ip}");
+        }
+    }
+
     fn test_ifaces() -> Vec<LocalInterface> {
         vec![LocalInterface {
             name: "eth0".to_owned(),
@@ -1985,6 +2043,52 @@ mod tests {
             gb_actions.lan.is_empty(),
             "spoofed/un-allowlisted Goodbye must not be multicast onto LAN"
         );
+    }
+
+    /// A goodbye for a record the peer never had is dropped; the live records
+    /// beside it are taken.
+    #[test]
+    fn a_goodbye_the_peer_may_not_say_leaves_the_records_beside_it() {
+        let peer: NodeId = [0xBB; 16];
+        let names = test_name_table(
+            peer,
+            "fd12:3456:789a::2".parse().unwrap(),
+            Ipv4Addr::new(10, 99, 0, 2),
+        );
+        let catalog = Arc::new(RwLock::new(PeerServiceCatalog::new()));
+        let mut engine = MdnsReflectorEngine::new(
+            MdnsReflectorConfig {
+                services: vec!["_ssh._tcp".to_owned()],
+                bound_interfaces: test_ifaces(),
+                local_host_ips: Vec::new(),
+                own_overlay_ipv6: "fd12:3456:789a::1".parse().unwrap(),
+                own_overlay_ipv4: None,
+                resolved_node_name: "desktop".to_owned(),
+            },
+            names,
+            Arc::clone(&catalog),
+        );
+        let ptr = |instance: &str, ttl| MdnsRecord {
+            name: "_ssh._tcp.local".to_owned(),
+            rtype: QType::Ptr.to_u16(),
+            class: 1,
+            cache_flush: false,
+            ttl,
+            rdata: MdnsRData::Ptr(format!("{instance}._ssh._tcp.local")),
+        };
+        let (live, goodbye) = (ptr("new", 120), ptr("never", 0));
+        let wire = encode_mdns_packet(
+            &MdnsPacket {
+                id: 0,
+                is_response: true,
+                questions: Vec::new(),
+                answers: vec![live.clone(), goodbye],
+                additionals: Vec::new(),
+            },
+            false,
+        );
+        engine.handle_mesh_message(peer, MdnsCtrlKind::Response, &wire, Instant::now());
+        assert!(catalog.read().unwrap().peer_owns_record(&peer, &live));
     }
 
     #[test]

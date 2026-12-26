@@ -124,6 +124,7 @@ fn no_freed_memory_holds_a_private_key() {
         local_public: pend.local_public.clone(),
         local_private: pend.local_private.clone(),
         local_pq_seed: pend.local_pq_seed.clone(),
+        pq_public: None,
         sign_private: pend.sign_private.clone(),
         ipv4: None,
         ca_addr: None,

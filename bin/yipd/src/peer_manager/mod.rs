@@ -2091,13 +2091,8 @@ impl PeerManager {
     }
 
     /// Set the independent 64-byte ML-KEM static seed (`local_pq_seed=`).
-    pub fn set_local_pq_seed(&mut self, seed: Option<[u8; 64]>) {
-        self.local_pq_seed = seed.map(zeroize::Zeroizing::new);
-    }
-
-    /// Return the configured independent 64-byte ML-KEM static seed, if any.
-    pub fn local_pq_seed(&self) -> Option<&[u8; 64]> {
-        self.local_pq_seed.as_deref()
+    pub fn set_local_pq_seed(&mut self, seed: Option<&[u8; 64]>) {
+        self.local_pq_seed = seed.map(|s| zeroize::Zeroizing::new(*s));
     }
 
     /// The post-quantum KEM used for peers without their own `kem`.
@@ -6493,11 +6488,16 @@ impl PeerManager {
         }
     }
 
-    /// Drain any pending decoded packets across all peers' active epochs into `out`.
+    /// Drain any pending decoded packets across all peers' active epochs into
+    /// `out`, with the same checks as a packet delivered on arrival.
     pub fn drain_tun(&mut self, out: &mut Vec<Vec<u8>>) {
-        for peer in &mut self.peers {
-            if let PeerSessionState::Established(epochs) = &mut peer.state {
-                epochs.drain_tun(out);
+        for idx in 0..self.peers.len() {
+            let mut held = Vec::new();
+            if let PeerSessionState::Established(epochs) = &mut self.peers[idx].state {
+                epochs.drain_tun(&mut held);
+            }
+            if !held.is_empty() {
+                out.extend(self.filter_ingress_batch(idx, held));
             }
         }
     }

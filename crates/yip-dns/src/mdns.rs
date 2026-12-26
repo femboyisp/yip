@@ -1925,6 +1925,94 @@ mod tests {
     use proptest::prelude::*;
     use yip_membership::names::{NameClaim, NameSource};
 
+    fn plain(name: &str, ttl: u32, rdata: MdnsRData) -> MdnsRecord {
+        MdnsRecord {
+            name: name.into(),
+            rtype: rdata.rtype(),
+            class: 1,
+            cache_flush: false,
+            ttl,
+            rdata,
+        }
+    }
+
+    #[test]
+    fn a_name_is_valid_up_to_its_longest_and_no_further() {
+        // 255 bytes on the wire, the most there may be; then one more.
+        let label = |n: usize| "a".repeat(n);
+        let longest = [label(63), label(63), label(63), label(61)].join(".");
+        let too_long = [label(63), label(63), label(63), label(62)].join(".");
+        // The same with many labels, so that each one's length byte counts.
+        let many = vec!["a"; 127].join(".");
+        let too_many = vec!["a"; 128].join(".");
+        for name in [&longest, &many, &label(63)] {
+            assert!(is_valid_mdns_name(name), "{name}");
+        }
+        for name in [&too_long, &too_many, &label(64)] {
+            assert!(!is_valid_mdns_name(name), "{name}");
+        }
+    }
+
+    /// A goodbye is only a repeat of the same goodbye, and stays beside a live
+    /// record.
+    #[test]
+    fn goodbyes_are_kept_apart_from_each_other_and_from_live_records() {
+        let ptr = |n: &str, ttl| plain("_http._tcp.local", ttl, MdnsRData::Ptr(n.into()));
+        let txt = |ttl| {
+            plain(
+                "x._http._tcp.local",
+                ttl,
+                MdnsRData::Txt(vec![b"a".to_vec()]),
+            )
+        };
+        let two = [ptr("x._http._tcp.local", 0), ptr("y._http._tcp.local", 0)];
+        assert_eq!(deduplicate_mdns_records(&two), two);
+        let again = [two[0].clone(), two[0].clone()];
+        assert_eq!(deduplicate_mdns_records(&again), again[..1]);
+        for pair in [
+            [ptr("x._http._tcp.local", 0), ptr("x._http._tcp.local", 120)],
+            [txt(0), txt(120)],
+        ] {
+            assert_eq!(deduplicate_mdns_records(&pair), pair);
+        }
+    }
+
+    #[test]
+    fn another_peer_owns_a_record_only_if_it_has_that_record() {
+        let ptr = |n: &str| plain("_http._tcp.local", 120, MdnsRData::Ptr(n.into()));
+        let (x, y) = (ptr("x._http._tcp.local"), ptr("y._http._tcp.local"));
+        let (a, b): (NodeId, NodeId) = ([1; 16], [2; 16]);
+        let mut catalog = PeerServiceCatalog::new();
+        catalog
+            .ingest_peer_records(a, std::slice::from_ref(&x))
+            .unwrap();
+        catalog
+            .ingest_peer_records(b, std::slice::from_ref(&y))
+            .unwrap();
+        assert!(!catalog.any_other_peer_owns_record(&a, &x));
+        assert!(catalog.any_other_peer_owns_record(&a, &y));
+        assert!(catalog.any_other_peer_owns_record(&b, &x));
+        assert!(!catalog.any_other_peer_owns_record(&b, &y));
+    }
+
+    /// The refused names are those of hosts: a service may be called the same.
+    #[test]
+    fn a_service_instance_may_have_a_refused_hosts_name() {
+        let srv = MdnsRData::Srv {
+            priority: 0,
+            weight: 0,
+            port: 80,
+            target: "box.local".into(),
+        };
+        let mut catalog = PeerServiceCatalog::new();
+        catalog
+            .ingest_peer_records([1; 16], &[plain("wpad._http._tcp.local", 120, srv)])
+            .unwrap();
+        let ask = |name| catalog.resolve_unicast_sd(name, QType::Srv.to_u16(), "yip.internal");
+        assert_eq!(ask("wpad._http._tcp.yip.internal").unwrap().len(), 1);
+        assert!(ask("wpad.yip.internal").is_none());
+    }
+
     fn sample_names() -> NameTable {
         NameTable::build([
             NameClaim {

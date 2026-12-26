@@ -2012,7 +2012,7 @@ mod tests {
         for special_v6 in [
             Ipv6Addr::LOCALHOST,
             "ff02::1".parse::<Ipv6Addr>().unwrap(),
-            "::ffff:169.254.169.254".parse::<Ipv6Addr>().unwrap(),
+            "::ffff:169.254.7.7".parse::<Ipv6Addr>().unwrap(),
         ] {
             let pkt = make_ipv6_packet(special_v6, "fd00::1".parse().unwrap());
             assert!(
@@ -2031,7 +2031,7 @@ mod tests {
             false,
         );
         for special_v4 in [
-            Ipv4Addr::new(169, 254, 169, 254),
+            Ipv4Addr::new(169, 254, 7, 7),
             Ipv4Addr::new(169, 254, 1, 2),
             Ipv4Addr::LOCALHOST,
             Ipv4Addr::BROADCAST,
@@ -2046,13 +2046,42 @@ mod tests {
         let mut default_v4 = HashMap::new();
         default_v4.insert(peer_a.public_key, vec![(Ipv4Addr::UNSPECIFIED, 0)]);
         single_pm.route_table_v4.set_static_routes(default_v4);
-        let ll_v4 = make_ipv4_packet(
-            Ipv4Addr::new(169, 254, 169, 254),
-            Ipv4Addr::new(10, 0, 0, 1),
-        );
+        let ll_v4 = make_ipv4_packet(Ipv4Addr::new(169, 254, 7, 7), Ipv4Addr::new(10, 0, 0, 1));
         assert!(
             !single_pm.verify_ingress_ipv4(0, &ll_v4),
             "L3Tun verify_ingress_ipv4 must reject 169.254.0.0/16 even with 0.0.0.0/0"
         );
+    }
+
+    /// A packet the reorder buffer held for a gap that never closed gets the
+    /// same source check as one delivered on arrival.
+    #[test]
+    fn packets_drained_after_a_gap_get_the_source_check() {
+        let segment = |src: [u8; 4], port: u16, seq: u32| {
+            let mut p = vec![0x45, 0, 0, 60, 0, 0, 0x40, 0, 64, 6, 0, 0];
+            p.extend_from_slice(&src);
+            p.extend_from_slice(&[10, 0, 0, 2]);
+            p.extend_from_slice(&port.to_be_bytes());
+            p.extend_from_slice(&443u16.to_be_bytes());
+            p.extend_from_slice(&seq.to_be_bytes());
+            p.extend_from_slice(&1u32.to_be_bytes());
+            p.extend_from_slice(&[0x50, 0x18, 0xff, 0xff, 0, 0, 0, 0]);
+            p.resize(60, 0);
+            p
+        };
+        let (mut pm, _, _) = pm_with_established_peer([1; 32], [2; 32], u64::MAX);
+        let (good, bad) = ([10, 0, 0, 1], [169, 254, 7, 7]);
+        let PeerSessionState::Established(epochs) = &mut pm.peers[0].state else {
+            panic!("established above");
+        };
+        let first = vec![segment(good, 1000, 100), segment(bad, 2000, 100)];
+        assert_eq!(epochs.current_mut().reorder_inner(first, 1_000).len(), 2);
+        let late = vec![segment(good, 1000, 140), segment(bad, 2000, 140)];
+        assert!(epochs.current_mut().reorder_inner(late, 1_001).is_empty());
+
+        let _ = pm.tick(5_000);
+        let mut out = Vec::new();
+        pm.drain_tun(&mut out);
+        assert_eq!(out, [segment(good, 1000, 140)]);
     }
 }
