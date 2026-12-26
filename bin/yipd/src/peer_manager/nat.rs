@@ -480,12 +480,9 @@ impl PeerManager {
                     }
                     let pk = self.peers[idx].pubkey;
                     if !self.nat_relay_at_once(idx) {
-                        let direct_target = self.nat.peers.get(&pk).and_then(|pn| {
-                            pn.seen
-                                .or_else(|| pn.signed.as_ref().and_then(|v| v.first().copied()))
-                        });
-                        if let Some(target) = direct_target {
-                            self.start_direct_upgrade_rekey(idx, target, now_ms);
+                        if let Some(target) = self.nat_direct_target(&pk) {
+                            let dgs = self.start_direct_upgrade_rekey(idx, target, now_ms);
+                            self.tick_egress.extend(dgs);
                         } else {
                             self.nat.direct_upgrade_pending.insert(pk);
                         }
@@ -507,20 +504,40 @@ impl PeerManager {
         }
     }
 
+    /// Best known usable direct address for peer `pk`: its relay-seen address,
+    /// else its first usable signed endpoint (non-unspecified, non-zero port).
+    fn nat_direct_target(&self, pk: &[u8; 32]) -> Option<SocketAddr> {
+        self.nat.peers.get(pk).and_then(|pn| {
+            pn.seen.or_else(|| {
+                pn.signed.as_ref().and_then(|v| {
+                    v.iter()
+                        .copied()
+                        .find(|ep| !ep.ip().is_unspecified() && ep.port() != 0)
+                })
+            })
+        })
+    }
+
     /// Launch a pending one-shot direct-upgrade rekey for relayed peer `idx`
     /// once its lookup answer supplies a direct address.
-    pub(super) fn maybe_start_pending_direct_upgrade(&mut self, idx: usize, now_ms: u64) {
+    pub(super) fn maybe_start_pending_direct_upgrade(
+        &mut self,
+        idx: usize,
+        now_ms: u64,
+    ) -> Vec<EgressDatagram> {
         let pk = self.peers[idx].pubkey;
         if !self.nat.direct_upgrade_pending.remove(&pk) || self.nat_relay_at_once(idx) {
-            return;
+            return Vec::new();
         }
-        let direct_target = self.nat.peers.get(&pk).and_then(|pn| {
-            pn.seen
-                .or_else(|| pn.signed.as_ref().and_then(|v| v.first().copied()))
-        });
-        if let Some(target) = direct_target {
-            self.start_direct_upgrade_rekey(idx, target, now_ms);
+        match self.nat_direct_target(&pk) {
+            Some(target) => self.start_direct_upgrade_rekey(idx, target, now_ms),
+            None => Vec::new(),
         }
+    }
+
+    /// Clear any pending direct-upgrade marker for peer `pk`.
+    pub(super) fn nat_clear_direct_upgrade_pending(&mut self, pk: &[u8; 32]) {
+        self.nat.direct_upgrade_pending.remove(pk);
     }
 
     /// Whether a handshake an Init from a new mapping moved (see
@@ -763,6 +780,7 @@ impl PeerManager {
     pub(super) fn nat_forget_reopen_glare(&mut self, pk: &[u8; 32]) {
         self.nat.reopen_glare.remove(pk);
         self.nat.retired.remove(pk);
+        self.nat.direct_upgrade_pending.remove(pk);
     }
 
     /// The relayed handshake a reopen dropped toward peer `idx`, if its
@@ -5390,25 +5408,21 @@ mod tests {
         assert!(pm.nat.direct_upgrade_pending.contains(&peer_kp.public));
 
         // 2. When `PeerCandidate` arrives with the peer's direct address,
-        //    `maybe_start_pending_direct_upgrade` launches a direct-upgrade rekey
-        //    (`via_relay == false`) toward `ep`.
-        pm.tick_egress.clear();
+        //    `on_rdv` returns `DispatchOut::Udp` directly (NOT stuck in `tick_egress`
+        //    which `tick_dispatch` wipes!).
         let cand = rdv_bytes(&yip_rendezvous::Message::PeerInfo {
             node: node_id(&peer_kp.public),
             reflexive: ep,
             record: None,
         });
-        let _ = pm.on_rdv(mock_server(), &cand, 1_050);
+        let init_dgs: Vec<EgressDatagram> = match pm.on_rdv(mock_server(), &cand, 1_050) {
+            DispatchOut::Udp(dgs) => dgs.iter().filter(|d| d.dst == ep).cloned().collect(),
+            _ => panic!("expected DispatchOut::Udp from on_rdv"),
+        };
         assert!(!pm.nat.direct_upgrade_pending.contains(&peer_kp.public));
-        let init_dgs: Vec<_> = pm
-            .tick_egress
-            .iter()
-            .filter(|d| d.dst == ep)
-            .cloned()
-            .collect();
         assert!(
             !init_dgs.is_empty(),
-            "pending direct upgrade must emit Init directly to peer's address"
+            "pending direct upgrade must emit Init directly to peer's address from on_rdv"
         );
         let init_pkt = match &pm.peers[0].state {
             PeerSessionState::Established(epochs) => {
@@ -5422,6 +5436,26 @@ mod tests {
             }
             _ => panic!("expected Established"),
         };
+
+        // 2b. `follow_next_path(0, false, ..)` must NOT clobber direct-upgrade `rk.target`
+        //     with the relay server address.
+        let cur_tag = match &pm.peers[0].state {
+            PeerSessionState::Established(epochs) => epochs.conn_tag(),
+            _ => unreachable!(),
+        };
+        pm.peers[0].next_path = Some(super::super::NextPath {
+            conn_tag: cur_tag,
+            relay: false,
+            addr: ep,
+        });
+        pm.follow_next_path(0, false, 1_060);
+        if let PeerSessionState::Established(epochs) = &pm.peers[0].state {
+            assert_eq!(
+                epochs.rekey.as_ref().unwrap().target,
+                ep,
+                "follow_next_path(!direct) must preserve direct-upgrade rk.target"
+            );
+        }
 
         // 3. A relayed Resp MUST NOT complete a direct-upgrade rekey.
         let peer_sign = ed25519_dalek::SigningKey::from_bytes(&[0x62u8; 32]);
@@ -5447,5 +5481,26 @@ mod tests {
         assert!(!pm.peers[0].relay, "direct Resp must move peer off relay");
         assert_eq!(pm.peers[0].endpoint, Some(ep));
         assert_eq!(pm.peers[0].path_kind, Some(crate::path::PathKind::Punched));
+
+        // 5. `nat_direct_target` skips unspecified/port-0 signed endpoints, and
+        //    `nat_forget_reopen_glare` clears `direct_upgrade_pending`.
+        let other_pk = [0x99u8; 32];
+        pm.nat.peers.insert(
+            other_pk,
+            super::PeerNat {
+                seen: None,
+                signed: Some(vec![
+                    "0.0.0.0:51820".parse().unwrap(),
+                    "198.51.100.81:0".parse().unwrap(),
+                    ep,
+                ]),
+                obs: Vec::new(),
+                at_ms: 0,
+            },
+        );
+        assert_eq!(pm.nat_direct_target(&other_pk), Some(ep));
+        pm.nat.direct_upgrade_pending.insert(other_pk);
+        pm.nat_forget_reopen_glare(&other_pk);
+        assert!(!pm.nat.direct_upgrade_pending.contains(&other_pk));
     }
 }

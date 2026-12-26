@@ -5069,6 +5069,7 @@ impl PeerManager {
             return;
         };
         let on_relay = self.peers[idx].relay;
+        let pk = self.peers[idx].pubkey;
         let server = self.server_addr();
         let PeerSessionState::Established(epochs) = &mut self.peers[idx].state else {
             return;
@@ -5077,16 +5078,28 @@ impl PeerManager {
             return;
         }
         if !direct {
+            let saved_direct_target = epochs
+                .rekey
+                .as_ref()
+                .filter(|rk| !rk.via_relay)
+                .map(|rk| rk.target);
             epochs.set_peer_addr(server);
+            if let (Some(rk), Some(t)) = (epochs.rekey.as_mut(), saved_direct_target) {
+                rk.target = t;
+            }
             return;
         }
         epochs.set_peer_addr(np.addr);
+        if epochs.rekey.as_ref().is_some_and(|rk| rk.via_relay) {
+            epochs.rekey = None;
+        }
         self.peers[idx].relay = false;
         self.set_endpoint(idx, Some(np.addr));
         self.peers[idx].path.reset(now_ms);
         self.peers[idx].path.committed(PathKind::Direct);
         self.peers[idx].path_kind = Some(PathKind::Direct);
         self.peers[idx].relay_track.via = None;
+        self.nat_clear_direct_upgrade_pending(&pk);
         self.rerun_relay_pass();
         self.peer_stats_dirty = true;
         eprintln!("yipd: a peer on the relay answered on the direct path: moved to it");

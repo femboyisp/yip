@@ -309,7 +309,12 @@ impl PeerManager {
                                     self.nat_note_seen(idx, src, addr, now_ms);
                                 }
                             }
-                            self.maybe_start_pending_direct_upgrade(idx, now_ms);
+                            let dgs = self.maybe_start_pending_direct_upgrade(idx, now_ms);
+                            if !dgs.is_empty() {
+                                self.egress.clear();
+                                self.egress.extend(dgs);
+                                return DispatchOut::Udp(&self.egress);
+                            }
                         }
                     }
                 }

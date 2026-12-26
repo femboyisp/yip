@@ -603,8 +603,8 @@ exclude_re = [
     "bin/yipd/src/peer_manager/roam\\.rs:.*delete ! in RoamState::fresh_id",
     "bin/yipd/src/peer_manager/roam\\.rs:.*replace challenge_id -> u16 with (0|1)",
     "bin/yipd/src/peer_manager/routing\\.rs:1252:.*replace \\|\\| with && in PeerManager::handle_data_or_control",
-    "bin/yipd/src/peer_manager/mod\\.rs:.*replace > with >= in PeerManager::remove_peer",
-    "bin/yipd/src/nat\\.rs:1065:.*in Prediction::targets_after",
+    "bin/yipd/src/peer_manager/mod\\.rs:5549:.*replace > with >= in PeerManager::remove_peer",
+    "bin/yipd/src/nat\\.rs:1065:.*replace (> with >=|\\* with /) in Prediction::targets_after",
 ]
 
 skip_calls = ["reserve"]

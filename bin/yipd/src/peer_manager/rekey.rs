@@ -247,23 +247,24 @@ impl PeerManager {
 
     /// Start a direct-path upgrade rekey for a relayed `Established` peer
     /// toward `target` (never touching `current`, so the live relayed session
-    /// continues uninterrupted if the direct probe gets no answer).
+    /// continues uninterrupted if the direct probe gets no answer). Returns the
+    /// initial direct `HandshakeInit` datagrams for the caller to emit.
     pub(super) fn start_direct_upgrade_rekey(
         &mut self,
         idx: usize,
         target: SocketAddr,
         now_ms: u64,
-    ) -> bool {
+    ) -> Vec<EgressDatagram> {
         if (self.num_shards > 1 && self.shard_id != 0) || self.relay_only || !self.peers[idx].relay
         {
-            return false;
+            return Vec::new();
         }
         let has_rekey = matches!(
             &self.peers[idx].state,
             PeerSessionState::Established(epochs) if epochs.rekey.is_some()
         );
         if has_rekey || !matches!(self.peers[idx].state, PeerSessionState::Established(_)) {
-            return false;
+            return Vec::new();
         }
         let pubkey = self.peers[idx].pubkey;
         let cert = self
@@ -312,7 +313,7 @@ impl PeerManager {
             Ok(t) => t,
             Err(e) => {
                 eprintln!("peer_manager: failed to start direct upgrade rekey: {e}");
-                return false;
+                return Vec::new();
             }
         };
         let retry_ms = if self.obf_key.is_some() {
@@ -321,7 +322,7 @@ impl PeerManager {
             HANDSHAKE_RETRY_MS
         };
         let PeerSessionState::Established(epochs) = &mut self.peers[idx].state else {
-            return false;
+            return Vec::new();
         };
         epochs.rekey = Some(crate::epoch::RekeyInFlight {
             hs,
@@ -334,16 +335,15 @@ impl PeerManager {
             via_relay: false,
         });
         let frag_len = handshake_frag_len_for(self.max_egress_len);
-        let pkts = handshake_packets(&init_pkt, frag_len, &mut self.junk_rng);
-        for p in pkts {
-            self.tick_egress.push(EgressDatagram {
+        handshake_packets(&init_pkt, frag_len, &mut self.junk_rng)
+            .into_iter()
+            .map(|p| EgressDatagram {
                 fate: 0,
                 dst: target,
                 bytes: p,
                 df_clear: true,
-            });
-        }
-        true
+            })
+            .collect()
     }
 
     /// Trigger immediate on-demand session rekeying for a peer without traffic interruption (#185).
@@ -904,6 +904,7 @@ impl PeerManager {
         self.by_tag.remove(&old_tag);
         self.by_tag.insert(conn_tag, idx);
         if !via_relay && self.peers[idx].relay {
+            let pk = self.peers[idx].pubkey;
             self.peers[idx].relay = false;
             self.set_endpoint(idx, Some(peer_addr));
             self.peers[idx].path.reset(now_ms);
@@ -912,6 +913,7 @@ impl PeerManager {
                 .committed(crate::path::PathKind::Punched);
             self.peers[idx].path_kind = Some(crate::path::PathKind::Punched);
             self.peers[idx].relay_track.via = None;
+            self.nat_clear_direct_upgrade_pending(&pk);
             self.rerun_relay_pass();
             self.peer_stats_dirty = true;
             eprintln!("yipd: a peer on the relay answered on the direct path: moved to it");
