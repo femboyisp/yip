@@ -242,6 +242,10 @@ pub fn netmap_signing_bytes(
     stream_nonce: &str,
     frame: &NetmapFrame,
 ) -> Vec<u8> {
+    #[expect(
+        clippy::expect_used,
+        reason = "documented invariant: netmap frames are bounded below 16 MiB so field lengths fit u32"
+    )]
     fn len32(n: usize) -> [u8; 4] {
         u32::try_from(n)
             .expect("netmap field fits u32")
@@ -532,11 +536,19 @@ pub fn manifest_signing_bytes(m: &RelayManifest) -> Vec<u8> {
     // Widths are validated before signing and before verifying, so these
     // never fire; a truncating cast here would let two manifests share
     // signing bytes.
+    #[expect(
+        clippy::expect_used,
+        reason = "documented invariant: manifest widths are validated before signing/verifying"
+    )]
     fn u16_len(n: usize) -> [u8; 2] {
         u16::try_from(n)
             .expect("manifest field validated to fit u16")
             .to_be_bytes()
     }
+    #[expect(
+        clippy::expect_used,
+        reason = "documented invariant: manifest widths are validated before signing/verifying"
+    )]
     fn u32_len(n: usize) -> [u8; 4] {
         u32::try_from(n)
             .expect("manifest field validated to fit u32")

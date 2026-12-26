@@ -2,6 +2,7 @@
 //! coverage-based authentication. Behavior lands in milestone M2; this
 //! milestone establishes the public surface later crates depend on.
 #![forbid(unsafe_code)]
+#![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 pub mod cookie;
 pub mod fragment;
@@ -100,10 +101,10 @@ fn write_header(frame: &Frame) -> [u8; HEADER_LEN] {
 
 /// Parse the logical header fields back out.
 fn read_header(bytes: &[u8; HEADER_LEN]) -> (u64, u16, [u8; 4], u8) {
-    let conn_tag = u64::from_be_bytes(bytes[0..8].try_into().expect("8 bytes"));
-    let object_id = u16::from_be_bytes(bytes[8..10].try_into().expect("2 bytes"));
-    let payload_id: [u8; 4] = bytes[10..14].try_into().expect("4 bytes");
-    let flags = bytes[14];
+    let [b0, b1, b2, b3, b4, b5, b6, b7, o0, o1, p0, p1, p2, p3, flags] = *bytes;
+    let conn_tag = u64::from_be_bytes([b0, b1, b2, b3, b4, b5, b6, b7]);
+    let object_id = u16::from_be_bytes([o0, o1]);
+    let payload_id = [p0, p1, p2, p3];
     (conn_tag, object_id, payload_id, flags)
 }
 

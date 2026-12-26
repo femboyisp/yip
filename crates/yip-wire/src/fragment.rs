@@ -309,7 +309,9 @@ impl HandshakeReassembler {
         }
 
         if entry.received_count == entry.total_frags {
-            let completed = self.sessions.remove(&key).unwrap();
+            let Some(completed) = self.sessions.remove(&key) else {
+                return Err(WireError::Malformed);
+            };
             let mut out = Vec::with_capacity(1 + completed.buffer.len());
             out.push(completed.target_packet_type);
             out.extend_from_slice(&completed.buffer);
