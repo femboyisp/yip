@@ -91,50 +91,73 @@ impl PeerManager {
         now_ms: u64,
         relayed: bool,
     ) -> DispatchOut<'_> {
-        let (inner_type, payload) = {
-            let (opened, promoted) = {
-                let Some(est) = self.peers[peer_idx].state.as_established_mut() else {
-                    return DispatchOut::None;
-                };
-                let prev_epoch = est.epoch();
-                let opened = est.inbound_open_control(dg, now_ms);
-                let promoted = if est.epoch() != prev_epoch {
-                    Some((est.epoch(), est.current_obf_key()))
-                } else {
-                    None
-                };
-                (opened, promoted)
-            };
-            if let Some((new_epoch, obf)) = promoted {
-                self.peers[peer_idx].session_obf_key = obf;
-                self.note_rekey();
-                self.metrics.set_current_epoch(new_epoch);
+        match self.open_encrypted_control(peer_idx, dg, !relayed, now_ms) {
+            Some((inner_type, payload)) => {
+                self.on_opened_control(peer_idx, inner_type, &payload, dg.len(), now_ms, relayed)
             }
-            match opened {
-                Ok(res) => res,
-                Err(_) => return DispatchOut::None,
-            }
-        };
+            None => DispatchOut::None,
+        }
+    }
+
+    /// Open `dg` under peer `peer_idx`'s control keys: its inner type and
+    /// payload, or `None` if none of its epochs opens it. `direct`: it did not
+    /// come over the relay, which matters if it is the first on a new epoch.
+    fn open_encrypted_control(
+        &mut self,
+        peer_idx: usize,
+        dg: &[u8],
+        direct: bool,
+        now_ms: u64,
+    ) -> Option<(u8, Vec<u8>)> {
+        let est = self.peers[peer_idx].state.as_established_mut()?;
+        let prev_epoch = est.epoch();
+        let opened = est.inbound_open_control(dg, now_ms);
+        let promoted = (est.epoch() != prev_epoch).then(|| (est.epoch(), est.current_obf_key()));
+        if let Some((new_epoch, obf)) = promoted {
+            self.peers[peer_idx].session_obf_key = obf;
+            self.note_rekey();
+            self.metrics.set_current_epoch(new_epoch);
+            self.share_epoch_confirmed(peer_idx, direct);
+            self.follow_next_path(peer_idx, direct, now_ms);
+        }
+        opened.ok()
+    }
+
+    /// Act on a control frame [`open_encrypted_control`](Self::open_encrypted_control)
+    /// opened. `dg_len`: the length of the datagram it came in.
+    fn on_opened_control(
+        &mut self,
+        peer_idx: usize,
+        inner_type: u8,
+        payload: &[u8],
+        dg_len: usize,
+        now_ms: u64,
+        relayed: bool,
+    ) -> DispatchOut<'_> {
         // Authenticated: a relay that delivered it holds the peer (#455),
         // whatever the inner type, so an idle peer's found bit stays fresh.
         if relayed {
             self.note_relayed_ok(peer_idx, now_ms);
+            // #568: the relayed session works both ways: a dropped
+            // handshake is done with.
+            let pk = self.peers[peer_idx].pubkey;
+            self.nat_forget_retired(&pk);
         }
 
         match inner_type {
             crate::control_codec::INNER_TYPE_GOSSIP => {}
             crate::control_codec::INNER_TYPE_ECHO_REQUEST => {
-                return self.on_echo_request(peer_idx, &payload, dg.len(), now_ms);
+                return self.on_echo_request(peer_idx, payload, dg_len, now_ms);
             }
             crate::control_codec::INNER_TYPE_ECHO_REPLY => {
-                self.on_echo_reply(peer_idx, &payload);
+                self.on_echo_reply(peer_idx, payload);
                 return DispatchOut::None;
             }
             crate::control_codec::INNER_TYPE_MDNS => {
                 if !self.mdns_enabled {
                     return DispatchOut::None;
                 }
-                let Some((kind, dns_wire)) = crate::mdns::decode_mdns_ctrl(&payload) else {
+                let Some((kind, dns_wire)) = crate::mdns::decode_mdns_ctrl(payload) else {
                     return DispatchOut::None;
                 };
                 let peer_node = self.peers[peer_idx].node;
@@ -151,13 +174,13 @@ impl PeerManager {
             }
             crate::control_codec::INNER_TYPE_BERT => {
                 // Before the membership check: BERT works in static configs too.
-                self.on_bert_frame(peer_idx, &payload, now_ms);
+                self.on_bert_frame(peer_idx, payload, now_ms);
                 return DispatchOut::None;
             }
             _ => return DispatchOut::None,
         }
 
-        let Some(msg) = GossipMsg::decode(&payload) else {
+        let Some(msg) = GossipMsg::decode(payload) else {
             return DispatchOut::None;
         };
 
@@ -174,6 +197,7 @@ impl PeerManager {
         let relay = self.peers[peer_idx].relay;
         let peer_ep = self.peers[peer_idx].endpoint;
         self.egress.clear();
+        self.egress_peer = Some(peer_idx);
         let target_bucket = self.control_bucket();
         for reply in replies.iter().take(MAX_GOSSIP_REPLIES) {
             let bytes = {
@@ -213,13 +237,18 @@ impl PeerManager {
         &mut self,
         src: SocketAddr,
         dg: &[u8],
-        _now_ms: u64,
+        now_ms: u64,
     ) -> DispatchOut<'_> {
-        let Some(peer_idx) = self.established_at(src) else {
-            return DispatchOut::None;
-        };
-
-        self.process_encrypted_control(peer_idx, dg, _now_ms, false)
+        // Peers that roamed behind one NAT can share `src`: the keys tell.
+        let candidates: Vec<usize> = self.all_established_at(src).collect();
+        for idx in candidates {
+            if let Some((inner_type, payload)) = self.open_encrypted_control(idx, dg, true, now_ms)
+            {
+                self.heard_from(idx, src, None, now_ms);
+                return self.on_opened_control(idx, inner_type, &payload, dg.len(), now_ms, false);
+            }
+        }
+        DispatchOut::None
     }
 
     /// Handle an inbound `[Gossip]` datagram from `src`: decode the
@@ -269,6 +298,7 @@ impl PeerManager {
         // flag.)
         let relay = self.peers[peer_idx].relay;
         self.egress.clear();
+        self.egress_peer = Some(peer_idx);
         let target_bucket = self.control_bucket();
         for reply in replies.iter().take(MAX_GOSSIP_REPLIES) {
             let bytes = {
@@ -364,6 +394,7 @@ impl PeerManager {
                         None => continue,
                     }
                 };
+                let start = self.tick_egress.len();
                 if relay {
                     if let Some(mut d) = self.relay_wrap(peer_idx, bytes) {
                         d.df_clear = true;
@@ -377,6 +408,7 @@ impl PeerManager {
                         df_clear: true,
                     });
                 }
+                self.claim_tick_egress(start, peer_idx);
             }
         }
 
@@ -1441,6 +1473,35 @@ mod tests {
             matches!(out_dropped, DispatchOut::None),
             "plaintext gossip must be dropped when allow_plaintext_gossip is false"
         );
+    }
+
+    /// Sealed gossip is accepted only from an Established peer's address, so
+    /// it must follow the peer when it roams.
+    #[test]
+    fn a_roamed_peers_sealed_gossip_is_answered() {
+        let ca = test_ca();
+        let (mut a, mut b, ep_a, _, _, kp_b) = established_pm_pair(u64::MAX);
+        let mut m = membership_for(&ca, kp_b.public);
+        let other = generate_keypair();
+        let other_ep: SocketAddr = "192.0.2.88:6000".parse().unwrap();
+        assert!(m.ingest_record(
+            mk_record(&ca, 201, other.public, vec![other_ep], 1),
+            now_secs()
+        ));
+        b.membership = Some(m);
+        let pull = GossipMsg::PullRequest(vec![yip_membership::node_id(&other.public)]);
+        let mut sealed = || {
+            let est = a.peers[0].state.as_established_mut().unwrap();
+            seal_gossip_reply(est, &pull, OBF_MTU_BUDGET).unwrap()
+        };
+        assert!(matches!(b.on_udp(ep_a, &sealed(), 1), DispatchOut::Udp(_)));
+
+        let new = SocketAddr::new("198.51.100.7".parse().unwrap(), ep_a.port());
+        b.move_endpoint(0, new);
+        let DispatchOut::Udp(replies) = b.on_udp(new, &sealed(), 2) else {
+            panic!("gossip from the peer's new address was dropped");
+        };
+        assert!(!replies.is_empty() && replies.iter().all(|d| d.dst == new));
     }
 
     #[test]

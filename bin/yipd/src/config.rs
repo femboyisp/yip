@@ -339,6 +339,10 @@ pub struct Config {
     /// Whether a mesh member learns its public address from what its peers
     /// report (`learn_address=`, default `true`, #527).
     pub learn_address: bool,
+    /// Whether this node opens its NAT toward the predicted next ports of a
+    /// mesh peer behind a symmetric NAT (`nat_port_prediction=`, default
+    /// `true`, #568).
+    pub nat_port_prediction: bool,
     /// TUN/TAP device name (e.g. `"yip0"`).
     pub device: String,
     /// Optional human-readable mesh device label (`device_name=<label>`).
@@ -618,6 +622,7 @@ impl std::fmt::Debug for Config {
             .field("listen_port_auto", &self.listen_port_auto)
             .field("advertise", &self.advertise)
             .field("learn_address", &self.learn_address)
+            .field("nat_port_prediction", &self.nat_port_prediction)
             .field("device", &self.device)
             .field("device_kind", &self.device_kind)
             .field("rendezvous", &self.rendezvous)
@@ -1671,6 +1676,7 @@ impl Config {
         let mut listen_port_auto = false;
         let mut advertise: Vec<SocketAddr> = Vec::new();
         let mut learn_address = true;
+        let mut nat_port_prediction = true;
         let mut device: Option<String> = None;
         let mut device_name: Option<String> = None;
         let mut publish_hostname = true;
@@ -1897,6 +1903,9 @@ impl Config {
                     }
                 }
                 "learn_address" => learn_address = parse_bool_key("learn_address", val)?,
+                "nat_port_prediction" => {
+                    nat_port_prediction = parse_bool_key("nat_port_prediction", val)?
+                }
                 "device" => device = Some(val.trim_matches(|c| c == '"' || c == '\'').to_owned()),
                 "device_name" => {
                     let validated = validate_label(val).map_err(|e| {
@@ -3043,6 +3052,7 @@ impl Config {
             listen_port_auto,
             advertise,
             learn_address,
+            nat_port_prediction,
             device: device.ok_or_else(|| missing("device"))?,
             device_name,
             publish_hostname,
@@ -6659,5 +6669,12 @@ local_public=0000000000000000000000000000000000000000000000000000000000000002
             err.contains(&format!("line {line}: invalid dns_allow_cidrs")),
             "{err}"
         );
+    }
+
+    #[test]
+    fn nat_port_prediction_parses_on_and_off() {
+        assert!(parse_min_config("").nat_port_prediction);
+        assert!(!parse_min_config("nat_port_prediction = off\n").nat_port_prediction);
+        assert!(parse_min_config("nat_port_prediction = on\n").nat_port_prediction);
     }
 }

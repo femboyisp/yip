@@ -34,6 +34,8 @@ package() {
     cd "yip-v${_ver}-${target}"
 
     install -Dm755 -t "$pkgdir/usr/bin" yipd yip-ca yip-rendezvous yip-ctrl
+    # yipd runs as the control client when called as yipctl.
+    ln -s yipd "$pkgdir/usr/bin/yipctl"
     local unit
     for unit in contrib/systemd/*.service; do
         sed 's#/usr/local/bin/#/usr/bin/#g' "$unit" |

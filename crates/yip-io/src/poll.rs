@@ -13,6 +13,7 @@ use std::os::fd::RawFd;
 use std::time::Instant;
 
 use crate::gso::UdpSegmentCmsg;
+use crate::send_error::{count_dropped, DropReason};
 use crate::send_error::{
     is_fatal_send, may_be_gso_unsupported, probe_plain, PlainProbe, RecvErrors,
 };
@@ -676,6 +677,7 @@ fn send_run_plain(
     while sent < run.len() {
         let n = send_mmsg(udp_fd, &run[sent..], arena)?;
         if n == 0 {
+            count_dropped(DropReason::Buffer, run.len() - sent);
             break;
         }
         sent += n;
@@ -693,6 +695,7 @@ fn send_run_plain_indexed(
     while !indices.is_empty() {
         let n = send_mmsg_indexed(udp_fd, tx, indices, arena)?;
         if n == 0 {
+            count_dropped(DropReason::Buffer, indices.len());
             break;
         }
         indices = &indices[n..];
@@ -741,6 +744,9 @@ pub fn flush_tx(
                 let dst = tx[run.members[0]].dst;
                 match send_gso_indexed(udp_fd, tx, &run.members, run.segment_size, dst) {
                     Ok(GsoSend::Done) => {}
+                    Ok(GsoSend::Full) => {
+                        count_dropped(DropReason::Buffer, run.members.len());
+                    }
                     Ok(GsoSend::TooBig) => plain_indices.extend_from_slice(&run.members),
                     // The whole run has this one destination.
                     Ok(GsoSend::Refused(e)) => {
@@ -802,6 +808,7 @@ fn retry_refused_gso(
             let rest = &run.members[1..];
             match send_gso_indexed(udp_fd, tx, rest, run.segment_size, dst)? {
                 GsoSend::Done => {}
+                GsoSend::Full => count_dropped(DropReason::Buffer, rest.len()),
                 GsoSend::TooBig => plain.extend_from_slice(rest),
                 GsoSend::Refused(e) => crate::send_error::note_dropped(&e, rest.len()),
                 GsoSend::Unsupported => {
@@ -941,6 +948,7 @@ pub fn send_mmsg(
         // and go on with the rest.
         if raw == libc::EMSGSIZE {
             crate::local_mtu::note_too_big(datagrams[0].dst);
+            count_dropped(DropReason::TooBig, 1);
             return Ok(1);
         }
         return skip_refused(e, datagrams[..count].iter().map(|dg| dg.dst));
@@ -1009,6 +1017,7 @@ pub fn send_mmsg_indexed(
             if let Some(&first) = indices.first() {
                 crate::local_mtu::note_too_big(tx[first].dst);
             }
+            count_dropped(DropReason::TooBig, 1);
             return Ok(1);
         }
         return skip_refused(e, indices[..count].iter().map(|&i| tx[i].dst));
@@ -1020,9 +1029,11 @@ pub fn send_mmsg_indexed(
 /// Result of a `UDP_SEGMENT` send.
 #[derive(Debug)]
 enum GsoSend {
-    /// Accepted, or dropped by a momentarily full send buffer (acceptable
-    /// single-burst loss, as in `send_mmsg`).
+    /// Accepted.
     Done,
+    /// The send buffer is momentarily full: the run is dropped (acceptable
+    /// single-burst loss, as in `send_mmsg`).
+    Full,
     /// Segments exceed the interface MTU: this run is sent plain, where each
     /// datagram too large to go is dropped on its own (or fragmented, on a
     /// socket that allows it).
@@ -1038,7 +1049,7 @@ enum GsoSend {
 impl GsoSend {
     fn from_error(e: io::Error) -> io::Result<Self> {
         match e.raw_os_error().unwrap_or(0) {
-            libc::EWOULDBLOCK | libc::ENOBUFS => Ok(Self::Done),
+            libc::EWOULDBLOCK | libc::ENOBUFS => Ok(Self::Full),
             libc::EMSGSIZE => Ok(Self::TooBig),
             errno if may_be_gso_unsupported(errno) => Ok(Self::Unsupported),
             _ if is_fatal_send(&e) => Err(e),
@@ -2607,7 +2618,9 @@ mod tests {
                 dg(0, vec![3; 1200]),
                 dg(0, vec![4; 1200]),
             ];
+            let before = crate::send_error::dropped(DropReason::TooBig);
             flush_tx(sock.as_raw_fd(), &mut tx, &mut gso).expect("flush_tx");
+            assert!(crate::send_error::dropped(DropReason::TooBig) > before);
             let mut got = Vec::new();
             let mut buf = vec![0u8; 70_000];
             for _ in 0..3 {
@@ -2639,14 +2652,44 @@ mod tests {
             let sock = UdpSocket::bind("127.0.0.1:0").unwrap();
             let mut gso = GsoScratch::new();
             gso.enabled = gso_on;
-            let before = crate::send_error::dropped_total();
+            let before = crate::send_error::dropped(DropReason::Refused);
             let mut tx = crate::send_error::mixed_batch(rx.local_addr().unwrap());
             flush_tx(sock.as_raw_fd(), &mut tx, &mut gso).expect("not fatal");
             assert!(tx.is_empty());
             assert_eq!(first_bytes(&rx), [1, 2, 3, 4, 5, 6], "gso {gso_on}");
             assert_eq!(gso.enabled, gso_on, "an address must not turn GSO off");
-            assert!(crate::send_error::dropped_total() >= before + 9);
+            assert!(crate::send_error::dropped(DropReason::Refused) >= before + 9);
         }
+    }
+
+    /// A full send buffer drops the batch, and every datagram is counted:
+    /// plain, GSO and DF-clear sends.
+    #[test]
+    fn flush_tx_counts_what_a_full_buffer_drops() {
+        let (sock, _peer) = crate::send_error::full_socket();
+        let fd = sock.as_raw_fd();
+        for (gso_on, df_clear) in [(false, false), (true, false), (false, true)] {
+            let mut gso = GsoScratch::new();
+            gso.enabled = gso_on;
+            let mut tx = crate::send_error::mixed_batch("127.0.0.1:9".parse().unwrap());
+            for dg in &mut tx {
+                dg.df_clear = df_clear;
+            }
+            let before = crate::send_error::dropped(DropReason::Buffer);
+            flush_tx(fd, &mut tx, &mut gso).expect("not fatal");
+            assert!(tx.is_empty());
+            let n = crate::send_error::dropped(DropReason::Buffer) - before;
+            assert!(n >= 15, "gso {gso_on}, DF clear {df_clear}: {n}");
+        }
+        // Datagrams that form no run go through the indexed plain send.
+        let mut gso = GsoScratch::new();
+        let mut tx = crate::send_error::mixed_batch("127.0.0.1:9".parse().unwrap());
+        for (len, dg) in (100..).zip(&mut tx) {
+            dg.bytes = vec![0; len];
+        }
+        let before = crate::send_error::dropped(DropReason::Buffer);
+        flush_tx(fd, &mut tx, &mut gso).expect("not fatal");
+        assert!(crate::send_error::dropped(DropReason::Buffer) >= before + 15);
     }
 
     /// A socket that cannot do GSO still turns it off, and the run it was
@@ -2703,7 +2746,7 @@ mod tests {
     fn gso_send_errors() {
         let of = |errno| GsoSend::from_error(io::Error::from_raw_os_error(errno));
         for errno in [libc::EAGAIN, libc::ENOBUFS] {
-            assert!(matches!(of(errno), Ok(GsoSend::Done)), "{errno}");
+            assert!(matches!(of(errno), Ok(GsoSend::Full)), "{errno}");
         }
         assert!(matches!(of(libc::EMSGSIZE), Ok(GsoSend::TooBig)));
         for errno in [libc::EINVAL, libc::EIO, libc::EOPNOTSUPP] {
@@ -2898,6 +2941,9 @@ mod tests {
         assert_eq!(gso.runs.len(), 1, "one GSO run");
         flush_tx(sock.as_raw_fd(), &mut tx, &mut gso).expect("flush_tx");
         assert!(gso.enabled, "GSO stays on after an over-MTU run");
+        // Exact, as this process runs no other test: each once, not again
+        // for the refused run.
+        assert_eq!(crate::send_error::dropped(DropReason::TooBig), 3);
         let mut buf = vec![0u8; 4096];
         assert!(rx.recv_from(&mut buf).is_err(), "nothing over the MTU goes");
         // GSO still carries runs that fit.
@@ -2911,6 +2957,21 @@ mod tests {
         }
         got.sort_unstable();
         assert_eq!(got, [(4, 1400), (5, 1400), (6, 1400)]);
+        // Too large to go whole, but sent with DF clear: not dropped, so not
+        // counted.
+        let mut tx = vec![dg(7, 1600)];
+        tx[0].df_clear = true;
+        flush_tx(sock.as_raw_fd(), &mut tx, &mut gso).expect("flush_tx");
+        assert_eq!(rx.recv_from(&mut buf).expect("fragmented").0, 1600);
+        // The same for a refused run whose datagrams then go one by one, on a
+        // socket that may fragment.
+        let fragmenting = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let mut tx = vec![dg(8, 1600), dg(9, 1600)];
+        flush_tx(fragmenting.as_raw_fd(), &mut tx, &mut gso).expect("flush_tx");
+        for _ in 0..2 {
+            assert_eq!(rx.recv_from(&mut buf).expect("fragmented").0, 1600);
+        }
+        assert_eq!(crate::send_error::dropped(DropReason::TooBig), 3);
     }
 
     #[test]

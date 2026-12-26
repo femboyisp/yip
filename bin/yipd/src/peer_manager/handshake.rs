@@ -138,6 +138,9 @@ impl PeerManager {
         } else {
             // Direct/Punch probe: route this peer's traffic (and the
             // `[HandshakeResp]` match in `handle_handshake_resp`) to `target`.
+            // Not relayed (#568): a relayed packet seen while Idle must not
+            // send this handshake's retries over the relay.
+            self.peers[idx].relay = false;
             self.set_endpoint(idx, Some(target));
         }
         let retry_ms = if self.obf_key.is_some() {
@@ -150,6 +153,7 @@ impl PeerManager {
             started_ms: now_ms,
             last_sent_ms: now_ms,
             sent_us: (self.ping_clock)(),
+            version_ms: now_ms,
             retry_ms,
             retries: 0,
             init_pkt,
@@ -494,9 +498,10 @@ impl PeerManager {
             .unwrap_or_default();
         let target = self.peers.iter().position(|p| match &p.state {
             PeerSessionState::Handshaking(h) => !h.via_relay && h.target == src,
-            PeerSessionState::Established(e) => {
-                !p.relay && e.rekey.as_ref().is_some_and(|rk| rk.target == src)
-            }
+            PeerSessionState::Established(e) => e
+                .rekey
+                .as_ref()
+                .is_some_and(|rk| !rk.via_relay && rk.target == src),
             PeerSessionState::Idle => false,
         });
         let Some(idx) = target else {
@@ -526,6 +531,9 @@ impl PeerManager {
         };
         init_pkt.clone_from(&pkt);
         *last_sent_ms = now_ms;
+        if let PeerSessionState::Handshaking(h) = &mut self.peers[idx].state {
+            h.version_ms = now_ms;
+        }
         let frag_len = handshake_frag_len_for(self.max_egress_len);
         self.egress.clear();
         for p in handshake_packets(&pkt, frag_len, &mut self.junk_rng) {
@@ -550,6 +558,8 @@ impl PeerManager {
     /// the next packet to the peer would wait forever.
     pub(super) fn drop_session(&mut self, idx: usize, now_ms: u64) {
         self.wake_peer(idx);
+        let pk = self.peers[idx].pubkey;
+        self.nat_forget_reopen_glare(&pk);
         // Re-announce the peer's relay to worker shards once it is back (#386),
         // and recompute the carrying mask without it (#455).
         self.peers[idx].relay_track.via = None;
@@ -812,6 +822,67 @@ impl PeerManager {
             }
         };
 
+        // #568: a peer on a relayed session that now reaches this node
+        // directly, with a new handshake (not a retransmit of the one that
+        // built the session), a valid certificate and a timestamp newer
+        // than every Init accepted from it, gets the direct session as the
+        // `next` epoch, as a rekey would. The relayed session keeps the
+        // traffic until the peer sends on the new epoch directly
+        // (`follow_next_path`); a direct handshake that never completes
+        // costs it nothing. As in the #34 relay adoption, an earlier
+        // accepted Init is required as the baseline for "newer". A
+        // retransmit of that handshake gets its answer again.
+        let last = self.peers[idx].last_accepted_init_ts;
+        let fresh = last.is_some_and(|last| init_ts > last);
+        if self.peers[idx].relay
+            && matches!(self.peers[idx].state, PeerSessionState::Established(_))
+            && (fresh || last == Some(init_ts))
+        {
+            let Some(init_eph) = crate::handshake::init_ephemeral(dg) else {
+                return DispatchOut::None;
+            };
+            if self.peers[idx].cached_resp_init_eph == Some(init_eph)
+                || (!self.is_root(remote_static) && self.cert_undecodable(initiator_cert))
+                || !(self.is_root(remote_static)
+                    || self.responder_cert_ok(initiator_cert, remote_static))
+            {
+                return DispatchOut::None;
+            }
+            // A rebuilt Init of a round already taken (same ephemeral, newer
+            // timestamp) gets that round's answer again: `next` stays the
+            // session of the first version, and so does the path's tag.
+            let repeat = matches!(
+                &self.peers[idx].state,
+                PeerSessionState::Established(e) if e.next_cached_resp_for(&init_eph).is_some()
+            );
+            if fresh && !repeat {
+                if let Some(cert) = Cert::decode(initiator_cert) {
+                    self.peers[idx].admitted_cert_not_after = Some(cert.not_after);
+                    self.install_cert_routes(remote_static, &cert);
+                }
+                eprintln!(
+                    "yipd: a peer on the relay reached this node directly: trying the direct path"
+                );
+                self.peers[idx].next_path = Some(super::NextPath {
+                    conn_tag: conn_tag_from_keys(&established.auth_key, &established.hp_key),
+                    relay: false,
+                    addr: src,
+                });
+            }
+            return self.rekey_init_core(
+                idx,
+                established,
+                resp_pkt,
+                init_eph,
+                init_ts,
+                cookie_issued,
+                dg.len(),
+                src,
+                false,
+                now_ms,
+            );
+        }
+
         // `start_responder` above drew a fresh Noise ephemeral, so `established`
         // is a BRAND-NEW session distinct from any we already hold — installing
         // it unconditionally would silently rekey. Branch on our current state
@@ -880,8 +951,48 @@ impl PeerManager {
             // ONE session: the larger public key adopts the responder role
             // (accepts this `Init`); the smaller key is the designated
             // initiator and ignores the competing `Init`, keeping its own
-            // attempt (it completes when the peer's `[HandshakeResp]` arrives).
-            PeerSessionState::Handshaking(_) if self.local_pub < self.peers[idx].pubkey => {
+            // attempt (it completes when the peer's `[HandshakeResp]` arrives),
+            // unless it is punching toward another address (below).
+            PeerSessionState::Handshaking(h) if self.local_pub < self.peers[idx].pubkey => {
+                // The peer's Init came from where ours does not go, while
+                // punching (#568): behind a symmetric NAT, its handshake
+                // reached us from the new mapping our prediction datagrams
+                // opened, and ours, aimed at the mapping the relay saw, is
+                // lost. The Init proved the peer's key from `src`: send ours
+                // there instead (fresh), and the peer answers it.
+                // Only once ours has had a retry's time to be answered where
+                // it went (a peer that answered it completes it); only from
+                // the IP address the relay sees the peer at or one it
+                // signed; only with a cert the Idle arm would admit; and
+                // only for an Init newer than the last one that moved the
+                // punch, so a captured Init cannot move it again. A peer
+                // that rebuilds its Init (#568) can move it once per version
+                // (at most 8 per attempt), still bounded by the punch stage,
+                // the retry's age, the address check and the cert.
+                let retarget = !h.via_relay
+                    && h.target != src
+                    && now_ms.saturating_sub(h.started_ms) >= HANDSHAKE_RETRY_MS
+                    && self.peers[idx].path.stage() == PathStage::Punching
+                    && self.nat_src_plausible(idx, src)
+                    && self.peers[idx].last_retarget_ts.is_none_or(|t| init_ts > t)
+                    && (self.is_root(remote_static)
+                        || self.responder_cert_ok(initiator_cert, remote_static))
+                    && self.accept_fresh_init(idx, &init_ts);
+                if retarget {
+                    eprintln!(
+                        "yipd: NAT: a punching peer's handshake came from a new mapping: \
+                         punching there"
+                    );
+                    self.peers[idx].last_retarget_ts = Some(init_ts);
+                    self.peers[idx].path.on_peer_candidate(src, now_ms);
+                    self.peers[idx].state = PeerSessionState::Idle;
+                    if let Some(dgs) = self.begin_handshake(idx, src, false, now_ms) {
+                        self.peers[idx].retarget_to = Some((src, now_ms));
+                        self.egress.clear();
+                        self.egress.extend(dgs);
+                        return DispatchOut::Udp(&self.egress);
+                    }
+                }
                 DispatchOut::None
             }
             // `Idle` (no competition — whoever initiates first wins, preserving
@@ -914,6 +1025,11 @@ impl PeerManager {
                 let verdict = self.init_ts_gate(idx, &init_ts, cookie_issued);
                 if verdict == InitTs::Miss {
                     return self.answer_stale_init(src, &init_eph, dg.len(), now_ms);
+                }
+                if self.nat_answer_wait(idx, now_ms) {
+                    eprintln!(
+                        "yipd: NAT: answered the handshake of the member that looked this node up"
+                    );
                 }
                 let conn_tag = conn_tag_from_keys(&established.auth_key, &established.hp_key);
                 let sess_obf = self.session_obf_key_for(&established.hp_key);
@@ -968,6 +1084,7 @@ impl PeerManager {
                     bytes: resp_pkt,
                     df_clear: true,
                 });
+                self.egress_peer = Some(idx);
                 let pending = std::mem::take(&mut self.peers[idx].pending_tun);
                 for inner in &pending {
                     self.peers[idx].tx_bytes += inner.len() as u64;
@@ -981,6 +1098,10 @@ impl PeerManager {
                 epoch_set.apply_fec_config(&self.fec_config);
                 self.peers[idx].state = PeerSessionState::Established(epoch_set);
                 self.record_new_epoch(idx);
+                // #568: a direct session is up: a dropped relayed
+                // handshake is done with.
+                let pk = self.peers[idx].pubkey;
+                self.nat_forget_retired(&pk);
                 self.metrics.record_handshake_success();
                 self.peer_stats_dirty = true;
 
@@ -1001,9 +1122,14 @@ impl PeerManager {
         now_ms: u64,
     ) -> DispatchOut<'_> {
         if let Some(idx) = self.peers.iter().position(|p| {
-            p.endpoint == Some(src)
-                && matches!(&p.state, PeerSessionState::Established(epochs) if epochs.rekey.is_some())
-                && !p.relay
+            matches!(
+                &p.state,
+                PeerSessionState::Established(epochs)
+                    if epochs
+                        .rekey
+                        .as_ref()
+                        .is_some_and(|rk| !rk.via_relay && rk.target == src)
+            )
         }) {
             return self.handle_rekey_resp(idx, dg, now_ms);
         }
@@ -1087,6 +1213,7 @@ impl PeerManager {
                 self.record_rtt(idx, rtt);
 
                 self.egress.clear();
+                self.egress_peer = Some(idx);
                 let pending = std::mem::take(&mut self.peers[idx].pending_tun);
                 for inner in &pending {
                     self.peers[idx].tx_bytes += inner.len() as u64;
@@ -1096,10 +1223,21 @@ impl PeerManager {
                     self.metrics.record_fec_tx(out.len() as u64);
                     self.egress.extend(out.iter().cloned());
                 }
+                // #568: one frame on the new session even with nothing
+                // queued, so a responder that kept a relayed session until
+                // this one is used moves to it at once.
+                if pending.is_empty() {
+                    self.egress
+                        .extend(dp.on_tun_packet(&[], now_ms).iter().cloned());
+                }
                 let mut epoch_set = Box::new(crate::epoch::EpochSet::new(dp, now_ms));
                 epoch_set.apply_fec_config(&self.fec_config);
                 self.peers[idx].state = PeerSessionState::Established(epoch_set);
                 self.record_new_epoch(idx);
+                // #568: a direct session is up: a dropped relayed
+                // handshake is done with.
+                let pk = self.peers[idx].pubkey;
+                self.nat_forget_retired(&pk);
                 self.metrics.record_handshake_success();
                 self.peer_stats_dirty = true;
 
@@ -2417,6 +2555,134 @@ mod tests {
         assert!(
             shard1.drain_shard_msgs().next().is_none(),
             "worker shard drop must not re-broadcast"
+        );
+    }
+
+    #[test]
+    fn handshake_init_core_relay_upgrade_and_retarget_boundaries() {
+        let ep1: SocketAddr = "198.51.100.11:51820".parse().unwrap();
+        let ep2: SocketAddr = "198.51.100.12:51820".parse().unwrap();
+
+        // 1. Line 835 (`>` -> `>=`): relayed Established peer receives a direct
+        //    Init with a NEW ephemeral but `init_ts == last_accepted_init_ts`.
+        //    `fresh` must be false so `next_path` is NOT overwritten.
+        let (mut pm, local_kp, peer_kp, _tag) = established_relay_pm(100);
+        let ts = [0u8, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 5];
+        pm.peers[0].last_accepted_init_ts = Some(ts);
+        let mut payload = vec![crate::handshake::INIT_FORM_PLAIN];
+        payload.extend_from_slice(&ts);
+        let (pq_ek, _) =
+            yip_crypto::derive_pq_keypair(&local_kp.private, yip_crypto::PqKemAlgorithm::MlKem768);
+        let (_hs, init_same_ts) = HandshakeState::start_initiator_with_kem_and_pq_ek(
+            &peer_kp.private,
+            &local_kp.public,
+            &payload,
+            yip_crypto::PqKemAlgorithm::MlKem768,
+            Some(pq_ek.as_bytes()),
+        )
+        .unwrap();
+        let _out = pm.handle_handshake_init(ep1, &init_same_ts, 200);
+        assert!(
+            pm.peers[0].next_path.is_none(),
+            "same-ts Init must not install next_path"
+        );
+
+        // 2. Line 844 (`delete !` on `!self.is_root`): a relayed Established
+        //    ROOT peer with membership enabled sending a fresh direct Init with
+        //    empty (undecodable) cert payload MUST still be admitted.
+        let (mut pm_root, r_local, r_peer, _t) = established_relay_pm(100);
+        let ca = test_ca();
+        let own_sign = SigningKey::from_bytes(&[0x33u8; 32]);
+        let own_cert = mk_cert(&ca, r_local.public, own_sign.verifying_key().to_bytes());
+        let roots = RootSet {
+            pq_keys: Default::default(),
+            roots: vec![(r_peer.public, ep1)],
+            version: 1,
+            ca_sig: [0u8; 64],
+        };
+        pm_root.membership = Some(Membership::new(
+            vec![ca.verifying_key().to_bytes()],
+            TEST_NET,
+            own_cert,
+            own_sign.to_bytes(),
+            roots,
+            Vec::new(),
+        ));
+        pm_root.peers[0].last_accepted_init_ts = Some([0u8, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1]);
+        let mut fresh_payload = vec![crate::handshake::INIT_FORM_PLAIN];
+        fresh_payload.extend_from_slice(&[0u8, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 9]);
+        let (r_pq_ek, _) =
+            yip_crypto::derive_pq_keypair(&r_local.private, yip_crypto::PqKemAlgorithm::MlKem768);
+        let (_hs2, root_init) = HandshakeState::start_initiator_with_kem_and_pq_ek(
+            &r_peer.private,
+            &r_local.public,
+            &fresh_payload,
+            yip_crypto::PqKemAlgorithm::MlKem768,
+            Some(r_pq_ek.as_bytes()),
+        )
+        .unwrap();
+        let out_root = pm_root.handle_handshake_init(ep1, &root_init, 300);
+        assert!(
+            !matches!(out_root, DispatchOut::None),
+            "root peer direct upgrade with empty cert must succeed"
+        );
+        assert!(pm_root.peers[0].next_path.is_some());
+
+        // 3. Line 976 (`>` -> `<` on `last_retarget_ts`): a punching peer
+        //    whose handshake already retargeted at `t1` MUST retarget a second
+        //    time when a newer Init (`t2 > t1`) arrives from a second plausible
+        //    mapping (`ep2`).
+        let mut a = generate_keypair();
+        let mut b = generate_keypair();
+        if a.public > b.public {
+            std::mem::swap(&mut a, &mut b);
+        }
+        let (mut pm2, _) = pm_with_mock_rdv(&a, &[PeerConfig::new(b.public, None)]);
+        pm2.peers[0].path.reset(0);
+        pm2.peers[0].path.on_peer_candidate(ep1, 100);
+        pm2.nat.peers.insert(
+            b.public,
+            super::nat::PeerNat {
+                seen: Some(ep1),
+                signed: Some(vec![ep1, ep2]),
+                obs: Vec::new(),
+                at_ms: 100,
+            },
+        );
+        let _ = pm2.begin_handshake(0, ep1, false, 100).unwrap();
+        let (a_pq_ek, _) =
+            yip_crypto::derive_pq_keypair(&a.private, yip_crypto::PqKemAlgorithm::MlKem768);
+        let t1 = [0xffu8, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 1];
+        let t2 = [0xffu8, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 2];
+        let mut p1 = vec![crate::handshake::INIT_FORM_PLAIN];
+        p1.extend_from_slice(&t1);
+        let mut p2 = vec![crate::handshake::INIT_FORM_PLAIN];
+        p2.extend_from_slice(&t2);
+        let (_, init1) = HandshakeState::start_initiator_with_kem_and_pq_ek(
+            &b.private,
+            &a.public,
+            &p1,
+            yip_crypto::PqKemAlgorithm::MlKem768,
+            Some(a_pq_ek.as_bytes()),
+        )
+        .unwrap();
+        let (_, init2) = HandshakeState::start_initiator_with_kem_and_pq_ek(
+            &b.private,
+            &a.public,
+            &p2,
+            yip_crypto::PqKemAlgorithm::MlKem768,
+            Some(a_pq_ek.as_bytes()),
+        )
+        .unwrap();
+        let now1 = 100 + HANDSHAKE_RETRY_MS;
+        let _ = pm2.handle_handshake_init(ep2, &init1, now1);
+        assert_eq!(pm2.peers[0].last_retarget_ts, Some(t1));
+        let now2 = now1 + HANDSHAKE_RETRY_MS;
+        let _ = pm2.handle_handshake_init(ep1, &init2, now2);
+        assert_eq!(
+            pm2.peers[0].last_retarget_ts,
+            Some(t2),
+            "second retarget with newer timestamp must succeed"
         );
     }
 }

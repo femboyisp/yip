@@ -16,10 +16,6 @@
   <a href="bin/yipd/tests/run-multi-dpi-oracle.sh"><img src="https://img.shields.io/badge/dpi%20oracle-4%20engines%2C%20stock%20rules-brightgreen.svg" alt="DPI Oracle: 4 engines, stock rules" /></a>
 </p>
 
-<p align="center">
-  <img src="assets/terminal-telemetry.gif" width="100%" alt="yipctl top: live multi-transport mesh telemetry dashboard" />
-</p>
-
 </div>
 
 ---
@@ -290,7 +286,7 @@ flowchart TD
 ```
 
 ### 3. Kernel-Bypass Performance
-- **AF_XDP (XSK), opt-in and experimental (#531)**: `driver=xdp` carries tunnel datagrams through AF_XDP rings, one socket per RX queue, with an XDP program that takes only datagrams for the listen address and port. In copy mode it is slower than the kernel socket; see [docs/02-configuration.md](docs/02-configuration.md#af_xdp-data-path-driverxdp).
+- **AF_XDP (XSK), opt-in and experimental (#531)**: `driver=xdp` carries tunnel datagrams through AF_XDP rings, one socket per RX queue, with an XDP program that takes only datagrams for the listen address and port. In copy mode it is expected to be slower than the kernel socket; see [docs/02-configuration.md](docs/02-configuration.md#af_xdp-data-path-driverxdp).
 - **Asynchronous `io_uring`**: An `io_uring` driver (single shard; single-shot `recvmsg` receives, not multishot) as an alternative to the default `epoll` loop.
 - **Multi-Queue TUN Sharding & Outbound Crypto Pool**: `IFF_MULTI_QUEUE` worker isolation maps packet flows to dedicated CPU cores. An opt-in outbound crypto pool (`crypto_workers=N`, default 0, forced to 0 with more than one shard) spreads ChaCha20-Poly1305 sealing of one peer's traffic over worker threads in order; received packets are opened inline.
 - **Vectorized Socket I/O**: Batched `recvmmsg` and `sendmmsg` (tunable 32/64/128-packet bursts) with `UDP_SEGMENT` Generic Segmentation Offload (GSO) optimize standard POSIX network paths.
@@ -298,7 +294,7 @@ flowchart TD
 
 ### 4. Post-Quantum Cryptography & Identity
 - **Single-RTT Hybrid Handshake**: Blends native zero-allocation PQNoise_IKpsk2 (Curve25519) with NIST FIPS 203 ML-KEM-768 (Kyber) by default, supporting ML-KEM-1024 and ML-KEM-512.
-- **120-Second Epoch Ratcheting**: With a peer running this version, every data and control key a session uses, idle or not, is replaced within about 120 s of its last use. With an older peer, including the Android `yip_core` engine, keys last until the next full handshake, up to about 10 minutes while idle. Forward secrecy only; the [threat model](docs/04-security-and-threat-model.md#continuous-forward-secrecy--cadence) lists what the ratchet does not cover. The key it replaces is kept 15 s so reordered packets still open. A full post-quantum handshake also runs within 120 s of data, or every 10 minutes while idle, which is what recovers a session after a key compromise. A separate 20-second dual-receive window keeps packets flowing across those handshakes.
+- **120-Second Epoch Ratcheting**: With a peer running this version, every data and control key a session uses, idle or not, is replaced within about 120 s of its last use. With an older peer, including the Android `yip_core` engine, keys last until the next full handshake, up to about 10 minutes while idle. Forward secrecy only; the [threat model](docs/04-security-and-threat-model.md#continuous-forward-secrecy--cadence) lists what the ratchet does not cover. The key it replaces is kept 15 s so reordered packets still open. A full post-quantum handshake also runs within 120 s of data, or every 10 minutes while idle, which is what recovers a session after a key compromise. The old epoch also stays open for receiving for 15 s after such a handshake.
 - **Rigorous Memory Hygiene**: Cryptographic secrets implement explicit `Zeroize` traits to purge private key material from memory buffers immediately upon drop.
 - **Self-Certifying IPv6 Addressing**: Cryptographic BLAKE3 key derivation derives immutable, anti-spoofing overlay addresses in the `fd00::/8` ULA space directly from node public keys.
 
@@ -308,12 +304,12 @@ flowchart TD
 - **`tls` Emulation**: A real BoringSSL TLS 1.3 session with GREASE and a Chrome-like ALPN and group list. In CI, nDPI classifies it as TLS with the configured SNI and no VPN, obfuscation or entropy risk; its JA3/JA4 is printed but not compared with a browser. The REALITY relay dial uses a separate hand-built Chrome 150 ClientHello (`yip-utls`) whose JA4 matches a Chrome capture; its extension order is shuffled per connection, so its JA3 varies.
 - **`relay` (REALITY)**: Advanced certificate borrowing and transparent TCP splicing forward unauthorized probes to authentic upstream target servers.
 - **DAITA Cover Defense**: Discrete packet-length bucketing and randomized decoy traffic defeat statistical packet-size analysis and website fingerprinting.
-- **DPI Oracle**: CI runs nDPI (pinned commit, stock rules): raw obfuscated traffic (`obf_psk` set) must be Unknown, and `transport=quic` must classify as QUIC. CI also runs `bin/yipd/tests/run-multi-dpi-oracle.sh` (nDPI, Zeek, Suricata, tshark) over the four modes. Accepted risk: raw obfuscated traffic trips nDPI's Suspicious Entropy risk, which CI does not gate.
+- **DPI Oracle**: CI runs nDPI (pinned commit, stock rules): raw obfuscated traffic (`obf_psk` set) must be Unknown, and `transport=quic` must classify as QUIC. CI also runs `bin/yipd/tests/run-multi-dpi-oracle.sh` (nDPI, tshark, Suricata, Zeek, and Snort 3) over the four modes. Accepted risk: raw obfuscated traffic trips nDPI's Suspicious Entropy risk, which CI does not gate.
 
 ### 6. NAT Traversal & Blind Relays
-- **UDP Hole-Punching**: A `yip-rendezvous` server reports each peer's observed address and asks both sides to punch; mesh members also learn their public address from peers (#527). There is no STUN client and no NAT-type classification.
+- **UDP Hole-Punching**: A `yip-rendezvous` server reports each peer's observed address to the other, and both send handshakes there; mesh members also learn their public address from peers (#527). There is no STUN client: yipd classifies its NAT against its relay with the relay's own probes (`yipctl nat`, #568). Port prediction helps only when the other side is behind a cone NAT that filters by port; two symmetric NATs use the relay.
 - **Zero-Knowledge Blind Relays**: Untrusted rendezvous nodes (`yip-rendezvous`) relay encrypted envelopes without possessing decryption keys or inspecting packet contents.
-- **Seamless Roaming**: Cryptographic session binding automatically maintains connection state when roaming between Wi-Fi, Ethernet, and cellular interfaces.
+- **Roaming**: The session survives a move between Wi-Fi, Ethernet and cellular. Traffic follows the peer to a new address (IP and port) once a sealed challenge sent there is answered from that address (#576).
 - **Headless Daemon Control**: Full management and real-time observability over a protected UNIX domain control socket using the `yipctl` command-line utility.
 
 ---
@@ -334,7 +330,7 @@ Every figure here comes from raw output committed under [`crates/yip-bench`](cra
 
 ### Data Plane Drivers: You Do Not Need AF_XDP
 
-`yip` does not need `AF_XDP`, root eBPF or special NIC drivers. The default driver uses standard Linux sockets (`epoll` with GSO/GRO). `AF_XDP` is an optional, experimental data path (`driver=xdp`, #537), and in copy mode it is slower than the kernel socket:
+`yip` does not need `AF_XDP`, root eBPF or special NIC drivers. The default driver uses standard Linux sockets (`epoll` with GSO/GRO). `AF_XDP` is an optional, experimental data path (`driver=xdp`, #537), and in copy mode it is expected to be slower than the kernel socket:
 
 | Driver | Technology | Kernel / Platform Support | Privileges Required |
 | :--- | :--- | :--- | :--- |
@@ -369,7 +365,7 @@ The WAN runs so far measured yip, WireGuard (kernel) and OpenVPN against a no-tu
 
 > **Methodology notes:**
 > - **Hosts:** two AWS EC2 `t3.small` instances, `us-east-1` and `us-west-2`, ~55 ms base RTT. Runs span 2026-10-18 to 2026-11-25 and several commits.
-> - **Overlay MTU:** 1380 bytes for every tunnel; underlay MTU 1500.
+> - **Overlay MTU:** 1380 bytes for every tunnel; the underlay MTU was not recorded.
 > - **Loss injection:** `tc netem` loss on host A's outer egress, filtered to the tunnel's UDP port.
 > - **From the next run on:** the harness drops single packets on each receiver's ingress (an ifb, receive offloads off), in both directions, and checks the injected loss at every step; a step that fails the check is shown as void. Those runs are summarised apart from the runs above, which are not comparable with them. Method: [05. Benchmarks & Performance](docs/05-benchmarking-and-performance.md).
 > - **TCP:** the hosts' default congestion control, one `iperf3` stream.

@@ -31,12 +31,18 @@ jobs:
       MUTATED_PACKAGES: >-
         yip-wire yip-transport yip-crypto yip-obf yip-membership
         yip-rendezvous yipd yip-io yip-ctrl yip-ca yip-proto yip-dns
+      # Strip DWARF debuginfo and link with mold so each mutant recompiles and
+      # links ~2x faster without changing any runtime or test behavior.
+      CARGO_PROFILE_TEST_DEBUG: "0"
+      CARGO_PROFILE_DEV_DEBUG: "0"
+      RUSTFLAGS: "-C link-arg=-fuse-ld=mold"
     strategy:
       fail-fast: false
       matrix:
-        # On a pull request the mutants are split over eight jobs so large PRs
-        # finish well within the 6-hour GitHub Actions job timeout.
-        shard: [0, 1, 2, 3, 4, 5, 6, 7]
+        # On a pull request the mutants are split round-robin over 16 jobs so
+        # slow crates (yipd) balance evenly across runners. Nightly/dispatch
+        # runs only need shard 0.
+        shard: ${{ fromJSON(github.event_name == 'pull_request' && '[0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15]' || '[0]') }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -50,10 +56,10 @@ jobs:
             ~/.cargo/registry/cache/
             ~/.cargo/git/db/
             target/
-          key: ${{ runner.os }}-mutants-${{ matrix.shard }}-${{ hashFiles('**/Cargo.lock') }}
+          key: ${{ runner.os }}-mutants-mold-v2-${{ matrix.shard }}-${{ hashFiles('**/Cargo.lock') }}
           restore-keys: |
-            ${{ runner.os }}-mutants-${{ matrix.shard }}-
-            ${{ runner.os }}-mutants-
+            ${{ runner.os }}-mutants-mold-v2-${{ matrix.shard }}-
+            ${{ runner.os }}-mutants-mold-v2-
       - name: Cache cargo-mutants and cargo-nextest binaries
         uses: actions/cache@v4
         with:
@@ -61,10 +67,10 @@ jobs:
             ~/.cargo/bin/cargo-mutants
             ~/.cargo/bin/cargo-nextest
           key: ${{ runner.os }}-cargo-bin-mutants-nextest-v1
-      - name: Install build prerequisites (BoringSSL needs cmake + libclang)
+      - name: Install build prerequisites (BoringSSL needs cmake + libclang; mold for fast linking)
         run: |
           sudo rm -f /etc/apt/sources.list.d/microsoft-prod.* && sudo apt-get update
-          sudo apt-get install -y --no-install-recommends cmake clang libclang-dev pkg-config
+          sudo apt-get install -y --no-install-recommends cmake clang libclang-dev pkg-config mold
       # Some yip-io tests re-run themselves in an unprivileged user and network
       # namespace (`unshare -rn`) to get a 1500-byte `lo` and real EMSGSIZE
       # refusals (#538). Ubuntu 24.04 runners forbid that by default, and a
@@ -122,11 +128,31 @@ jobs:
       - name: Diff-scoped mutation test on PR
         if: github.event_name == 'pull_request'
         run: |
+          set -euo pipefail
           git fetch origin ${{ github.base_ref }}
           git diff origin/${{ github.base_ref }}...HEAD > pr.diff
+          # Only mutate packages whose source tree is touched by this PR, so
+          # small PRs skip baseline test runs on untouched crates.
+          changed_files="$(git diff --name-only origin/${{ github.base_ref }}...HEAD)"
+          pkg_dirs="$(cargo metadata --no-deps --format-version 1 | jq -r --arg root "$(pwd)/" '.packages[] | "\(.name)\t\(.manifest_path | ltrimstr($root) | sub("/Cargo\\.toml$"; ""))"')"
+          pkg_args=()
+          while IFS=$'\t' read -r pkg dir; do
+            [ -n "$pkg" ] || continue
+            case " $MUTATED_PACKAGES " in
+              *" $pkg "*)
+                if grep -q "^${dir}/" <<< "$changed_files"; then
+                  pkg_args+=(--package "$pkg")
+                fi
+                ;;
+            esac
+          done <<< "$pkg_dirs"
+          if [ "${#pkg_args[@]}" -eq 0 ]; then
+            echo "No mutated package source files changed in pr.diff; skipping."
+            exit 0
+          fi
           # Log disk, memory and the biggest processes, so a runner that dies
           # mid-shard shows what ran out.
-          (while sleep 30; do
+          (set +euo pipefail; while sleep 30; do
             echo "res $(date +%T) disk $(df -h / | awk 'NR==2{print $4}') free" \
               "mem $(free -m | awk 'NR==2{print $7}')M" \
               "top $(ps -eo rss=,comm= --sort=-rss | head -3 | tr -s ' \n' ' ')"
@@ -134,15 +160,12 @@ jobs:
           # A mutant that allocates without bound fails its test instead of
           # taking the runner down with it, faster than --timeout can.
           ulimit -v 8000000
-          pkg_args=()
-          for p in $MUTATED_PACKAGES; do
-            pkg_args+=(--package "$p")
-          done
           cargo mutants --caught --unviable \
             --test-tool=nextest \
             "${pkg_args[@]}" \
-            --shard ${{ matrix.shard }}/8 \
-            --in-diff pr.diff --in-place --timeout 240
+            --sharding round-robin \
+            --shard ${{ matrix.shard }}/16 \
+            --in-diff pr.diff --in-place --timeout 120
       # Full nightly run covers the core subset until missed-mutant backlogs for
       # yip-io, yip-ctrl, yip-ca, and yip-proto are measured and cleared (#482).
       - name: Mutation test (logic & control crates)

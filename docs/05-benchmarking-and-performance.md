@@ -47,7 +47,7 @@ For cryptographic threat modeling and anti-DPI verification, see [04-security-an
 
 > [!IMPORTANT]
 > **Dispel the Myth: yip is NOT an AF_XDP-Only Dataplane**
-> `yip` does not require `AF_XDP`, eBPF or special NICs. The `AF_XDP` data path is opt-in (`driver=xdp`, #537); in copy mode it is slower than the kernel socket. The **Tier 1 Default Driver** uses standard Linux sockets (`epoll` + GSO/GRO + `recvmmsg`/`sendmmsg`). On a clean path yip is slower than kernel WireGuard: single-stream TCP median 214.9 against 401.15 Mbit/s over 24 EC2 WAN runs, and 1.05 against 2.71 Gbps in the netns head-to-head (Testbed 3).
+> `yip` does not require `AF_XDP`, eBPF or special NICs. The `AF_XDP` data path is opt-in (`driver=xdp`, #537); in copy mode it is expected to be slower than the kernel socket. The **Tier 1 Default Driver** uses standard Linux sockets (`epoll` + GSO/GRO + `recvmmsg`/`sendmmsg`). On a clean path yip is slower than kernel WireGuard: single-stream TCP median 214.9 against 401.15 Mbit/s over 24 EC2 WAN runs, and 1.05 against 2.71 Gbps in the netns head-to-head (Testbed 3).
 
 Evaluating a transport-layer overlay tunnel like `yip` requires a fundamentally different mental model than evaluating traditional point-to-point tunnels (such as kernel WireGuard or OpenVPN). Traditional tunnels treat the underlying IP transit network as a reliable, lossless pipe, delegating error recovery entirely to upper-layer protocols (primarily TCP). When transit links degrade, this delegation causes catastrophic performance collapse.
 
@@ -115,7 +115,7 @@ On a clean channel (no injected loss) between AWS `t3.small` instances (`us-east
 This difference is the intentional, mathematically necessary trade-off for userspace cryptographic encapsulation and proactive Reed-Solomon parity generation:
 1. **Userspace Context Switches:** TUN/socket buffer transfers across the kernel boundary (`read`/`write` or `recvmmsg`/`sendmmsg`).
 2. **Proactive Parity Overhead:** Allocating bandwidth to systematic FEC symbols.
-3. **Double Cryptographic Protection:** Noise-IK transport encryption alongside ChaCha20-Poly1305 header protection and SipHash-1-3 filtering.
+3. **Double Cryptographic Protection:** ChaCha20-Poly1305 payload encryption, a SipHash-1-3 header mask and a SipHash-1-3 tag that filters forged packets.
 
 **Under injected loss the order reverses** (TCP goodput, median of 24 runs, range in brackets):
 - At **1% loss**: WireGuard **2.25 Mbit/s** (1.6–3.5), `yip` **128.05 Mbit/s** (11.3–349.3).
@@ -195,13 +195,13 @@ Median, with min–max in brackets, of the 24 committed EC2 runs (AWS `t3.small`
 
 ### Universal Kernel Compatibility: Demystifying Driver Tiers
 
-`yip` does not require `AF_XDP`. `AF_XDP` is an opt-in Tier 3 data path (`driver=xdp`, #537); in copy mode it is slower than the kernel socket:
+`yip` does not require `AF_XDP`. `AF_XDP` is an opt-in Tier 3 data path (`driver=xdp`, #537); in copy mode it is expected to be slower than the kernel socket:
 
 | Driver Tier | Implementation | Kernel / Hardware Requirements | Measured Throughput | Privileges Required |
 | :--- | :--- | :--- | :---: | :--- |
 | **Tier 1 (Default)** | **Vectorized `epoll` + GSO/GRO** | Any Linux kernel 5.x+, commodity VPS | See the WAN table and Testbed 3 | `CAP_NET_ADMIN` (TUN) |
 | **Tier 2** | **`io_uring` Rings** (single-shot `recvmsg`, single-shard) | Linux kernel 6.x+, standard systems | Not measured | `CAP_NET_ADMIN` (TUN) |
-| **Tier 3 (Opt-in, #537)** | **`AF_XDP`** | `driver=xdp`, Linux 5.4+; copy mode slower than the kernel socket; zero-copy needs a driver with it (on EC2, Amazon's out-of-tree ENA driver) | Pending re-measurement (0.3.0 EC2 run) | Requires root / CAP_NET_ADMIN & eBPF |
+| **Tier 3 (Opt-in, #537)** | **`AF_XDP`** | `driver=xdp`, Linux 5.4+; copy mode expected to be slower than the kernel socket; zero-copy needs a driver with it (on EC2, Amazon's out-of-tree ENA driver) | Pending re-measurement (0.3.0 EC2 run) | Requires root / CAP_NET_ADMIN & eBPF |
 
 ---
 
@@ -226,8 +226,8 @@ To ensure rigorous, reproducible results free from benchmark gaming, `yip` is ev
 |                                      TESTBED TOPOLOGIES EVALUATED                                  |
 |                                                                                                    |
 |  [Testbed 1: Cloud WAN]                                                                            |
-|  AWS us-east-1 (Debian 13)  ==== Public Internet (~55 ms RTT) ===> AWS us-west-2 (Debian 13)       |
-|  - 1 vCPU, 2GB RAM, Netem Loss Sweep (0% -> 10%)                                                   |
+|  AWS us-east-1 (t3.small)   ==== Public Internet (~55 ms RTT) ===> AWS us-west-2 (t3.small)        |
+|  - Loss sweep (0% -> 10%)                                                                          |
 |                                                                                                    |
 |  [Testbed 2: Multi-Core UMEM Microbenchmark (af_xdp_scale)]                                        |
 |  Userspace only: no NIC, no AF_XDP socket (not the `driver=xdp` data path, #531)                    |
@@ -243,10 +243,10 @@ To ensure rigorous, reproducible results free from benchmark gaming, `yip` is ev
 
 The Cloud WAN testbed measures real-world performance over commodity cloud infrastructure subject to transit routing jitter, multi-tenant hypervisor scheduling, and strict vCPU limits.
 
-- **Host Instances & CPU Architecture:** Two AWS `t3.small` virtual machines powered by **Intel(R) Xeon(R) Platinum 8259CL (Cascade Lake) @ 2.50 GHz** (Turbo boost up to 3.10 GHz, 1 physical core / 2 vCPUs pinned, 2 GB DDR4 RAM, Nitro hypervisor, burstable CPU credit allocation).
-- **Regions & Base Transit:** Origin in AWS `us-east-1` (North Virginia), destination in AWS `us-west-2` (Oregon). Measured baseline round-trip time: **~55 ms RTT** (median idle 55.266 ms over 24 runs) across ~2,500 miles of public transcontinental fiber transit.
-- **NIC & Underlay Network Hardware:** AWS Elastic Network Adapter (ENA) operating with single Gbit burst baseline (up to 5 Gbps burst capacity), physical underlay MTU 1500 bytes.
-- **Operating System & Kernel:** Debian GNU/Linux 13 (Trixie), Linux kernel `6.12.63+deb13-cloud-amd64`.
+- **Host Instances:** Two AWS `t3.small` instances (burstable, 2 vCPUs per AWS's instance spec). The CPU model was not recorded.
+- **Regions & Base Transit:** Origin in AWS `us-east-1` (North Virginia), destination in AWS `us-west-2` (Oregon). Measured baseline round-trip time: **~55 ms RTT** (median idle 55.266 ms over 24 runs).
+- **NIC & Underlay Network Hardware:** AWS Elastic Network Adapter (ENA; `t3.small` is rated "up to 5 Gigabit" by AWS). The path MTU was not recorded; the tunnels ran at MTU 1380 (set by `wan/provision.sh` at the time).
+- **Operating System & Kernel:** Not recorded for the committed runs; `wan/aws-up.sh` then selected a Debian 12 AMI. The harness now records each host's kernel (`wan/run-wan-bench.sh`), and `wan/aws-up.sh` selects Ubuntu 24.04 unless `--ami-a`/`--ami-b` is given.
 - **System Tuning:** Socket buffer ceilings adjusted equally across all tunnels:
   ```sh
   sysctl -w net.core.rmem_max=16777216
@@ -453,8 +453,8 @@ Unlike loss-based CUBIC, BBR (Bottleneck Bandwidth and Round-trip propagation ti
 
 The Local Network Namespace Parity testbed removes cross-cloud internet transit variance, allowing direct, deterministic side-by-side comparison between the Linux in-kernel WireGuard module and `yipd`.
 
-- **Host Platform & CPU Architecture:** AMD Ryzen 5 7640U w/ Radeon 760M Graphics (6 physical cores / 12 threads @ 4.30 GHz base / up to 4.90 GHz boost, 16 MB L3 cache, AVX-512 & AVX2 support), Linux 6.12 x86_64 multi-core system.
-- **Namespace Topology:** Two network namespaces (`wg_ns_a` ↔ `wg_ns_b`) interconnected via a high-speed virtual Ethernet (`veth`) pair (`10.44.0.1/24` ↔ `10.44.0.2/24`), no `txqueuelen` or MTU set by the harness.
+- **Host Platform:** AMD Ryzen 5 7640U dev box (AVX-512 and AVX2). The kernel version was not recorded.
+- **Namespace Topology:** Two network namespaces (`wg_ns_a` ↔ `wg_ns_b`) interconnected via a high-speed virtual Ethernet (`veth`) pair (`10.44.0.1/24` ↔ `10.44.0.2/24`), at the time no `txqueuelen` or MTU set by the harness.
 - **TCP Congestion Control:** Linux default CUBIC (`net.ipv4.tcp_congestion_control = cubic`), queuing discipline `fq_codel`.
 - **Interface Bindings & MTU Sizing:**
   - Kernel WireGuard: `wg0` (`10.88.0.1/24` ↔ `10.88.0.2/24`), default MTU.
@@ -699,7 +699,7 @@ driver = epoll
 
 ### AF_XDP Driver & UMEM Memory Alignment
 
-`driver=xdp` (or `xdp=true`, `--xdp`) is opt-in (#537); in copy mode it is slower than the kernel socket. Each RX queue of `xdp_ifname` gets an AF_XDP socket with a 16 MiB UMEM (4096 chunks of 4 KiB), so match the queue count (`ethtool -L`) to `shards`. See [02-configuration.md](02-configuration.md#af_xdp-data-path-driverxdp) for what it bypasses and [06-troubleshooting.md](06-troubleshooting.md) for checking it.
+`driver=xdp` (or `xdp=true`, `--xdp`) is opt-in (#537); in copy mode it is expected to be slower than the kernel socket. Each RX queue of `xdp_ifname` gets an AF_XDP socket with a 16 MiB UMEM (4096 chunks of 4 KiB), so match the queue count (`ethtool -L`) to `shards`. See [02-configuration.md](02-configuration.md#af_xdp-data-path-driverxdp) for what it bypasses and [06-troubleshooting.md](06-troubleshooting.md) for checking it.
 
 ### CPU Core Pinning, NUMA Node Binding & IRQ Affinity
 

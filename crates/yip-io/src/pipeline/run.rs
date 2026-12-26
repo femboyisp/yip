@@ -1457,12 +1457,10 @@ mod tests {
         assert!(worst <= Duration::from_millis(40), "tick gap {worst:?}");
     }
 
-    /// Takes `delay` over each TUN packet and keeps, per packet, the time it was
-    /// handed and when it really ran (ms since `origin`).
+    /// Takes `delay` over each TUN packet and keeps the time it was handed.
     struct SlowTun {
         delay: Duration,
-        origin: Instant,
-        seen: Arc<Mutex<Vec<(u64, u64)>>>,
+        seen: Arc<Mutex<Vec<u64>>>,
     }
 
     impl Dispatch for SlowTun {
@@ -1477,8 +1475,7 @@ mod tests {
         }
 
         fn on_tun(&mut self, _inner: &[u8], now_ms: u64, _out: &mut Vec<EgressDatagram>) {
-            let real = u64::try_from(self.origin.elapsed().as_millis()).unwrap();
-            self.seen.lock().unwrap().push((now_ms, real));
+            self.seen.lock().unwrap().push(now_ms);
             std::thread::sleep(self.delay);
         }
 
@@ -1486,16 +1483,18 @@ mod tests {
     }
 
     /// TUN batches that queue up behind a slow ordered stage are each handed
-    /// the time they start at, not the time the first of them did: a packet's
-    /// time lags the real one by at most its own batch (64 packets here at
-    /// 1 ms each), where one time for the whole queue lagged 421 ms.
+    /// the time they start at, not the time the first of them did.
+    ///
+    /// Every packet takes at least 1 ms, so a batch starts at least 1 ms after
+    /// the one before it, on any host however loaded: packets handed the same
+    /// time are of one batch, 64 at most. One time for the whole queue is
+    /// shared by several batches.
     #[test]
     fn queued_tun_batches_each_read_the_clock() {
         let rig = Rig::new();
         let seen = Arc::new(Mutex::new(Vec::new()));
         let slow = SlowTun {
             delay: Duration::from_millis(1),
-            origin: Instant::now(),
             seen: seen.clone(),
         };
         let run = start(pass_through(1), &rig, slow, Arc::default());
@@ -1509,15 +1508,12 @@ mod tests {
         }
         run.finish().unwrap();
         let seen = seen.lock().unwrap();
-        // `now_ms` counts from the engine's start; line it up on the first packet.
-        let (t0, r0) = seen[0];
-        let lag = seen
-            .iter()
-            .map(|&(t, r)| (r - r0).saturating_sub(t - t0))
-            .max()
-            .unwrap();
-        // One batch is ~64 ms; 150 leaves room for a loaded runner.
-        assert!(lag <= 150, "a packet's time lagged {lag} ms");
+        assert!(seen.is_sorted(), "time went back: {seen:?}");
+        let most = seen.chunk_by(|a, b| a == b).map(<[u64]>::len).max();
+        assert!(
+            most <= Some(BATCH_PACKETS),
+            "{most:?} packets were handed one time, more than a batch"
+        );
     }
 
     /// Each `tick` schedules something `SOON_MS` ahead and reports it through

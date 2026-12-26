@@ -362,6 +362,7 @@ fn rekey_with_a_clock_that_went_back_completes_by_cookie() {
             retry_ms: 1000,
             target: ep_b,
             sent_us: 0,
+            via_relay: false,
         });
     }
     let reply = udp(pm_b.on_udp(ep_a, &init_pkt, 100));
@@ -429,6 +430,7 @@ fn a_rekey_completed_by_cookie_times_no_round_trip() {
             retry_ms: 1000,
             target: ep_b,
             sent_us: 0,
+            via_relay: false,
         });
     }
     let old_tag = established_tag(&pm_a, 0).unwrap();
@@ -1903,6 +1905,7 @@ fn handshakes_put_together_from_relayed_fragments_are_handled_by_type() {
             sent_us: 0,
             retry_ms: 1000,
             target: mock_server(),
+            via_relay: true,
         });
     }
     let (_est, resp_pkt, _, _) =
@@ -1920,4 +1923,136 @@ fn handshakes_put_together_from_relayed_fragments_are_handled_by_type() {
         "the rekey completed"
     );
     assert!(established_tag(&pm, 0).is_some());
+}
+
+/// #568: tick the initiator; what it sends to the responder (obfuscated
+/// when obf_psk is on, junk included).
+fn tick_out(p: &mut Pair, now_ms: u64) -> Vec<Vec<u8>> {
+    p.pm_i
+        .tick(now_ms)
+        .map(|out| {
+            out.iter()
+                .filter(|d| d.dst == p.ep_r)
+                .map(|d| d.bytes.clone())
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// #568: the Init the initiator has in flight, before any obfuscation.
+fn init_in_flight(p: &PeerManager) -> Vec<u8> {
+    match &p.peers[0].state {
+        PeerSessionState::Handshaking(h) => h.init_pkt.clone(),
+        _ => panic!("a handshake in flight"),
+    }
+}
+
+/// #568: hand `dgs` to the responder; the handshake answers it sends.
+fn deliver(p: &mut Pair, dgs: &[Vec<u8>], now_ms: u64) -> Vec<Vec<u8>> {
+    let mut out = Vec::new();
+    for d in dgs {
+        out.extend(
+            udp(p.pm_r.on_udp(p.ep_i, d, now_ms))
+                .into_iter()
+                .map(|e| e.bytes),
+        );
+    }
+    out
+}
+
+/// #568: a responder that started after the initiator built its Init (with
+/// no cookie to stand in for the old timestamp: obf_psk, or cookies on
+/// stale timestamps off) refuses that Init, every retransmit of it too; the
+/// Init rebuilt at 4 s gets in.
+#[test]
+fn an_init_older_than_the_responders_start_is_refreshed_and_gets_in() {
+    for obf in [false, true] {
+        let mut p = pair(obf);
+        p.pm_r.set_handshake_cookie_on_stale(Some(false));
+        let first = p
+            .pm_i
+            .on_tun(&dummy_tun_pkt(), 0)
+            .iter()
+            .map(|d| d.bytes.clone())
+            .collect::<Vec<_>>();
+        let v1 = init_in_flight(&p.pm_i);
+        std::thread::sleep(std::time::Duration::from_millis(2));
+        // The responder starts now.
+        p.pm_r.boot_floor_ts = crate::handshake::now_tai64n();
+        std::thread::sleep(std::time::Duration::from_millis(2));
+        assert!(deliver(&mut p, &first, 10).is_empty());
+        // Retransmits (jittered with obf_psk) go unanswered until the Init
+        // is rebuilt, at 4 s of age.
+        let mut resp = Vec::new();
+        let mut at = 0;
+        for t in (250..=6_000).step_by(250) {
+            let out = tick_out(&mut p, t);
+            let answered = deliver(&mut p, &out, t);
+            if init_in_flight(&p.pm_i) == v1 {
+                assert!(answered.is_empty(), "the old Init is refused (obf {obf})");
+                continue;
+            }
+            resp = answered;
+            at = t;
+            break;
+        }
+        if obf {
+            assert!((4_000..=5_500).contains(&at), "rebuilt at {at}");
+        } else {
+            assert_eq!(at, 4_000);
+        }
+        assert_eq!(resp.len(), 1, "the refreshed Init is answered (obf {obf})");
+        let _ = p.pm_i.on_udp(p.ep_r, &resp[0], at + 1);
+        assert!(established_tag(&p.pm_i, 0).is_some());
+        assert_eq!(established_tag(&p.pm_i, 0), established_tag(&p.pm_r, 0));
+    }
+}
+
+/// #568: the responder answered the first Init but the answer was lost.
+/// The refreshed Init has the same ephemeral key: the responder sends the
+/// same answer again, builds no second session, and the initiator completes
+/// on it through the earlier version.
+#[test]
+fn a_lost_answer_is_resent_for_the_refreshed_init() {
+    let mut p = pair(false);
+    let v1 = first_init(&mut p);
+    let lost = resp_bytes(&p.pm_r.on_udp(p.ep_i, &v1, 10));
+    assert_eq!(lost.len(), 1);
+    let tag = established_tag(&p.pm_r, 0).expect("the responder has the session");
+    let mut v2 = Vec::new();
+    for t in (1_000..=4_000).step_by(1_000) {
+        v2 = tick_out(&mut p, t);
+    }
+    assert_ne!(init_in_flight(&p.pm_i), v1, "refreshed");
+    assert_eq!(v2, [init_in_flight(&p.pm_i)]);
+    let again = resp_bytes(&p.pm_r.on_udp(p.ep_i, &v2[0], 4_001));
+    assert_eq!(again, lost, "the same answer");
+    assert_eq!(established_tag(&p.pm_r, 0), Some(tag));
+    match &p.pm_r.peers[0].state {
+        PeerSessionState::Established(e) => {
+            assert!(e.next_epoch().is_none(), "no second session");
+        }
+        _ => panic!("the responder keeps its session"),
+    }
+    let _ = p.pm_i.on_udp(p.ep_r, &again[0], 4_002);
+    assert_eq!(established_tag(&p.pm_i, 0), Some(tag));
+}
+
+/// #568: an Init nobody answers is rebuilt at 4, 12, 28 and 60 s, then no
+/// more until the attempt ends; nothing else rebuilds it.
+#[test]
+fn an_unanswered_init_is_refreshed_at_growing_gaps_and_at_most_four_times() {
+    let mut p = pair(false);
+    let _ = first_init(&mut p);
+    let mut last = init_in_flight(&p.pm_i);
+    let mut changed = Vec::new();
+    for t in (500..HANDSHAKE_TOTAL_MS).step_by(500) {
+        let _ = tick_out(&mut p, t);
+        let now = init_in_flight(&p.pm_i);
+        if now != last {
+            changed.push(t);
+            last = now;
+        }
+    }
+    assert_eq!(changed, [4_000, 12_000, 28_000, 60_000]);
 }

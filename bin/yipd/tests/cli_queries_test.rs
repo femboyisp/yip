@@ -16,8 +16,9 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use yipd::control::{
-    ControlResponse, DaemonConfig, HopTrace, LatencyCategory, MeshTopologyGraph, PeerConfigEntry,
-    PeerCryptoStatus, RelayStatus, RouteEntry, TopologyLink, TopologyNode,
+    ControlResponse, DaemonConfig, HopTrace, LatencyCategory, MeshTopologyGraph, NatProbeResult,
+    NatStatus, PeerConfigEntry, PeerCryptoStatus, RelayStatus, RouteEntry, TopologyLink,
+    TopologyNode,
 };
 use yipd::ticket::NetworkTicket;
 
@@ -210,6 +211,7 @@ fn peer(n: u8, state: &str) -> yipd::peer_manager::PeerStats {
         fec_ratio_pct: 25,
         cert_status: "CA valid".into(),
         allowed_ips: vec![],
+        path: None,
         name: None,
         name_source: None,
         name_collision: false,
@@ -234,9 +236,50 @@ fn ticket() -> NetworkTicket {
     t
 }
 
+/// A finished NAT classification with every part present (#568).
+fn nat_full() -> NatStatus {
+    let rdv = "198.51.100.1:51821".parse().unwrap();
+    NatStatus {
+        state: "done".into(),
+        nat_type: "symmetric".into(),
+        mapping: "address_and_port_dependent".into(),
+        filtering: "address_and_port_dependent".into(),
+        server: Some(rdv),
+        mapped: Some("203.0.113.5:20000".parse().unwrap()),
+        port_delta: Some(1),
+        predictable: true,
+        provisional: false,
+        prediction_enabled: true,
+        reason: Some("the server has no other address".into()),
+        probes: vec![
+            NatProbeResult {
+                test: "base".into(),
+                to: rdv,
+                reply_from: rdv,
+                sent: 1,
+                answered: true,
+                mapped: Some("203.0.113.5:20000".parse().unwrap()),
+            },
+            NatProbeResult {
+                test: "change_ip".into(),
+                to: rdv,
+                reply_from: "198.51.100.2:51821".parse().unwrap(),
+                sent: 4,
+                answered: false,
+                mapped: None,
+            },
+        ],
+        age_ms: Some(65_000),
+    }
+}
+
 /// The full reply to each command, with every optional part present.
 fn full(cmd: &str) -> Option<ControlResponse> {
     Some(match cmd {
+        "get_nat_status" => ControlResponse::NatStatus {
+            ok: true,
+            nat: nat_full(),
+        },
         "status" => ControlResponse::Status {
             ok: true,
             version: "9.9.9".into(),
@@ -265,6 +308,7 @@ fn full(cmd: &str) -> Option<ControlResponse> {
                 },
             ],
             netmap_key: Some("ab".repeat(32)),
+            nat: Some(Box::new(nat_full())),
             routes_not_installed: vec![yip_proto::control::RouteNotInstalled {
                 route: "0.0.0.0/0".into(),
                 reason: "why".into(),
@@ -500,12 +544,13 @@ fn full(cmd: &str) -> Option<ControlResponse> {
             attached_mode: "drv".into(),
             zero_copy_supported: true,
             prog_id: Some(42),
+            inactive_reason: None,
             queues_count: 4,
             hardware_offload_queues: vec![0, 2],
             umem_slabs: 2,
             umem_chunk_size: 2048,
             umem_total_chunks: 400,
-            umem_free_chunks: 300,
+            umem_free_chunks: Some(300),
             fill_ring_drops: 1,
             rx_ring_drops: 2,
             tx_ring_drops: 3,
@@ -571,6 +616,16 @@ fn full(cmd: &str) -> Option<ControlResponse> {
 /// The reply to each command with every optional part left out.
 fn bare(cmd: &str) -> Option<ControlResponse> {
     Some(match cmd {
+        "get_nat_status" => ControlResponse::NatStatus {
+            ok: true,
+            nat: NatStatus {
+                state: "no_answer".into(),
+                nat_type: "unknown".into(),
+                mapping: "unknown".into(),
+                filtering: "unknown".into(),
+                ..Default::default()
+            },
+        },
         "status" => ControlResponse::Status {
             ok: true,
             version: "9.9.9".into(),
@@ -586,6 +641,7 @@ fn bare(cmd: &str) -> Option<ControlResponse> {
             mesh_ipv4: None,
             relays: vec![],
             netmap_key: None,
+            nat: None,
             routes_not_installed: Vec::new(),
             route_warnings: Vec::new(),
             device_name: None,
@@ -692,12 +748,13 @@ fn bare(cmd: &str) -> Option<ControlResponse> {
             attached_mode: "skb".into(),
             zero_copy_supported: false,
             prog_id: None,
+            inactive_reason: None,
             queues_count: 1,
             hardware_offload_queues: vec![],
             umem_slabs: 0,
             umem_chunk_size: 0,
             umem_total_chunks: 0,
-            umem_free_chunks: 0,
+            umem_free_chunks: None,
             fill_ring_drops: 0,
             rx_ring_drops: 0,
             tx_ring_drops: 0,
@@ -727,6 +784,64 @@ fn bare(cmd: &str) -> Option<ControlResponse> {
     })
 }
 
+/// `bare`, with AF_XDP not in use (#564): nothing attached, for a reason,
+/// and zero-copy claimed supported (the CLI must not show it as in use).
+fn xdp_off(cmd: &str) -> Option<ControlResponse> {
+    match bare(cmd)? {
+        ControlResponse::XdpStatus {
+            ok,
+            interface,
+            mode,
+            bound_mode,
+            zero_copy_supported,
+            queues_count,
+            hardware_offload_queues,
+            umem_slabs,
+            umem_chunk_size,
+            umem_total_chunks,
+            umem_free_chunks,
+            fill_ring_drops,
+            rx_ring_drops,
+            tx_ring_drops,
+            completion_ring_drops,
+            rx_packets,
+            tx_packets,
+            rx_bytes,
+            tx_bytes,
+            path,
+            ..
+        } => Some(ControlResponse::XdpStatus {
+            ok,
+            interface,
+            mode,
+            bound_mode,
+            attached_mode: "none".into(),
+            // As an older daemon could say beside a gone program: the CLI
+            // still says nothing is in use.
+            zero_copy_supported: !zero_copy_supported,
+            prog_id: None,
+            inactive_reason: Some("AF_XDP setup on a0 failed: no such device".into()),
+            queues_count,
+            hardware_offload_queues,
+            umem_slabs,
+            umem_chunk_size,
+            umem_total_chunks,
+            umem_free_chunks,
+            fill_ring_drops,
+            rx_ring_drops,
+            tx_ring_drops,
+            completion_ring_drops,
+            rx_packets,
+            tx_packets,
+            rx_bytes,
+            tx_bytes,
+            path,
+            zero_copy_refused: None,
+        }),
+        other => Some(other),
+    }
+}
+
 #[test]
 fn every_fixture_reads_back_as_itself() {
     // The reply enum is untagged: a fixture that reads back as another
@@ -744,6 +859,7 @@ fn every_fixture_reads_back_as_itself() {
         "get_metrics",
         "get_crypto_status",
         "get_xdp_status",
+        "get_nat_status",
         "get_config",
         "reload",
         "ack",
@@ -751,6 +867,7 @@ fn every_fixture_reads_back_as_itself() {
         for (which, r) in [
             ("full", full(cmd)),
             ("bare", bare(cmd)),
+            ("xdp_off", xdp_off(cmd)),
             ("not_ok", not_ok(cmd)),
         ] {
             let r = r.unwrap();
@@ -782,6 +899,7 @@ fn status() {
              \x20 Peers:      3 configured\n\
              \x20 Relays:     relay.example:7000 (up), tls://relay2.example:443 (down)\n\
              \x20 Netmap:     \x1b[32mverified\x1b[0m (key abababababababababababababababababababababababababababababababab)\n\
+             \x20 NAT:        symmetric (mapping address_and_port_dependent, filtering address_and_port_dependent), public 203.0.113.5:20000, ports predictable\n\
              \x20 Not routed: \x1b[33m0.0.0.0/0: why\x1b[0m\n\
              \x20 Routes:     \x1b[33mcareful\x1b[0m\n\
              \x20 Ring Drops: \x1b[31m7\x1b[0m\n",
@@ -1939,6 +2057,52 @@ fn metrics() {
 }
 
 #[test]
+fn nat() {
+    check(
+        "nat-full",
+        &["nat"],
+        full,
+        Want {
+            requests: &[r#"{"cmd":"get_nat_status"}"#],
+            success: true,
+            stdout: "NAT:          symmetric (mapping address_and_port_dependent, filtering address_and_port_dependent), public 203.0.113.5:20000, ports predictable\n\
+                     Probed:       198.51.100.1:51821\n\
+                     Port step:    1\n\
+                     Prediction:   on (opens this NAT toward a symmetric peer's next ports)\n\
+                     Note:         the server has no other address\n\
+                     Found:        1m 5s ago\n\
+                     Probes:\n\
+                     \x20 base            to 198.51.100.1:51821, sent 1: seen as 203.0.113.5:20000\n\
+                     \x20 change_ip       to 198.51.100.1:51821 (answer from 198.51.100.2:51821), sent 4: no answer\n",
+            stderr: "",
+        },
+    );
+    check(
+        "nat-bare",
+        &["nat"],
+        bare,
+        Want {
+            requests: &[r#"{"cmd":"get_nat_status"}"#],
+            success: true,
+            stdout: "NAT:          no_answer\n\
+                     Prediction:   off (nat_port_prediction=false)\n",
+            stderr: "",
+        },
+    );
+    check(
+        "nat-json",
+        &["nat", "--json"],
+        full,
+        Want {
+            requests: &[r#"{"cmd":"get_nat_status"}"#],
+            success: true,
+            stdout: &pretty(&full("get_nat_status").unwrap()),
+            stderr: "",
+        },
+    );
+}
+
+#[test]
 fn xdp() {
     check(
         "xdp-status",
@@ -1974,7 +2138,7 @@ fn xdp() {
          \x20 TX:                      6 pkts (8 B)\n\
          \x20 RX Rejected:             0 malformed, 0 not for this host, 0 martian source, 0 bad UDP checksum (dropped)\n\
          \x20 TX via Kernel Socket:    0 (ring full 0, frame build failed 0, ring stalled 0)\n\
-         \x20 TX Send Errors:          0\n\
+         \x20 TX Send Errors:          0 (dropped datagrams: yip_udp_send_dropped_total in yipctl metrics)\n\
          \x20 Multi-buffer Frames:     rx 0 tx 0\n",
             stderr: "",
         },
@@ -1998,7 +2162,7 @@ fn xdp() {
          \x20 Slabs:                   0\n\
          \x20 Chunk Size:              0 B\n\
          \x20 Total Chunks:            0\n\
-         \x20 Free Chunks:             0 (0.0% available)\n\
+         \x20 Free Chunks:             unknown\n\
          \n\
          \x1b[1mRing Drop Counters:\x1b[0m\n\
          \x20 Fill Ring Drops:         0\n\
@@ -2013,7 +2177,46 @@ fn xdp() {
          \x20 TX:                      0 pkts (0 B)\n\
          \x20 RX Rejected:             0 malformed, 0 not for this host, 0 martian source, 0 bad UDP checksum (dropped)\n\
          \x20 TX via Kernel Socket:    0 (ring full 0, frame build failed 0, ring stalled 0)\n\
-         \x20 TX Send Errors:          0\n\
+         \x20 TX Send Errors:          0 (dropped datagrams: yip_udp_send_dropped_total in yipctl metrics)\n\
+         \x20 Multi-buffer Frames:     rx 0 tx 0\n",
+            stderr: "",
+        },
+    );
+    check(
+        "xdp-status-off",
+        &["xdp", "status"],
+        xdp_off,
+        Want {
+            requests: &[r#"{"cmd":"get_xdp_status"}"#],
+            success: true,
+            stdout: "\x1b[1;36meBPF XDP & Zero-Copy Packet Telemetry\x1b[0m\n\
+         \x20 Interface:               none (unbound)\n\
+         \x20 Configured Mode:         auto\n\
+         \x20 Bound Mode:              generic\n\
+         \x20 Attached BPF Mode:       none (not attached: AF_XDP setup on a0 failed: no such device)\n\
+         \x20 Zero-Copy:               \x1b[33mnot in use (nothing attached)\x1b[0m\n\
+         \x20 Queues:                  1 (offloaded queues: none)\n\
+         \n\
+         \x1b[1mUMEM Shared Memory Pool:\x1b[0m\n\
+         \x20 Slabs:                   0\n\
+         \x20 Chunk Size:              0 B\n\
+         \x20 Total Chunks:            0\n\
+         \x20 Free Chunks:             unknown\n\
+         \n\
+         \x1b[1mRing Drop Counters:\x1b[0m\n\
+         \x20 Fill Ring Drops:         0\n\
+         \x20 RX Ring Drops:           0\n\
+         \x20 TX Ring Drops:           0\n\
+         \x20 Completion Ring Drops:   0\n\
+         \x20 RX Invalid Descs:        0\n\
+         \x20 TX Ring Empty (kicks):   0\n\
+         \n\
+         \x1b[1mTraffic Counters:\x1b[0m\n\
+         \x20 RX:                      0 pkts (0 B)\n\
+         \x20 TX:                      0 pkts (0 B)\n\
+         \x20 RX Rejected:             0 malformed, 0 not for this host, 0 martian source, 0 bad UDP checksum (dropped)\n\
+         \x20 TX via Kernel Socket:    0 (ring full 0, frame build failed 0, ring stalled 0)\n\
+         \x20 TX Send Errors:          0 (dropped datagrams: yip_udp_send_dropped_total in yipctl metrics)\n\
          \x20 Multi-buffer Frames:     rx 0 tx 0\n",
             stderr: "",
         },
@@ -2715,6 +2918,7 @@ const YIPCTL_HELP: &str = "Usage: yipctl <COMMAND> [OPTIONS]\n\
     \x20 crypto    Inspect active crypto session states or trigger rekeying\n\
     \x20 xdp       Inspect eBPF XDP telemetry or configure hardware offload mode\n\
     \x20 metrics   Display runtime metrics and telemetry\n\
+    \x20 nat       Display this node's NAT type and the probes behind it\n\
     \x20 routes    Display live mesh overlay routing table\n\
     \x20 topology  Display mesh topology graph projection\n\
     \x20 split     Inspect or configure split-tunnel bypass rules\n\
@@ -2757,7 +2961,7 @@ const TOP_FRAMES: &str = "\x1b[?25l\x1b[2J\x1b[H\x1b[1;36myipctl top\x1b[0m — 
     ──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────\n\
     1/3 peers established  |  Reed-Solomon FEC: \x1b[1;32m6 packets repaired\x1b[0m\n";
 
-const TOP_NONE: &str = "\x1b[?25l\x1b[2J\x1b[H\x1b[1;31mError connecting to yipd control socket:\x1b[0m failed to connect to yipd control socket at /nonexistent/yipd-cli-q.sock: No such file or directory (os error 2) (yipd opens a control socket only when its config sets control_socket=, or it runs as `yipd <conf> --control <path>` or with --control-default <path>, which the packaged systemd, OpenRC, runit and NixOS services pass; give yipctl that path with -c)\n\
+const TOP_NONE: &str = "\x1b[?25l\x1b[2J\x1b[H\x1b[1;31mError connecting to yipd control socket:\x1b[0m failed to connect to yipd control socket at /nonexistent/yipd-cli-q.sock: No such file or directory (os error 2) (yipd opens a control socket only when its config sets control_socket=, or it runs as `yipd <conf> --control <path>` or with --control-default <path>, which the packaged systemd, OpenRC, runit, NixOS and OpenWrt services and the container images pass; give yipctl that path with -c)\n\
     Retrying in 50ms... (press Ctrl+C to exit)\n";
 
 const TOP_ODD: &str = "\x1b[?25l\x1b[2J\x1b[HWaiting for daemon telemetry...\n";
@@ -2777,6 +2981,7 @@ const HELP: &[(&str, &str)] = &[
          \x20 crypto    Inspect active crypto session states or trigger rekeying\n\
          \x20 xdp       Inspect eBPF XDP telemetry or configure hardware offload mode\n\
          \x20 metrics   Display runtime metrics and telemetry\n\
+         \x20 nat       Display this node's NAT type and the probes behind it\n\
          \x20 routes    Display live mesh overlay routing table\n\
          \x20 topology  Display mesh topology graph projection\n\
          \x20 split     Inspect or configure split-tunnel bypass rules\n\

@@ -47,7 +47,7 @@ This document details the socio-legal origins, the mathematical mechanics of TCP
 - [5. The Proactive Solution: Systematic Cauchy Reed-Solomon Erasure Coding](#5-the-proactive-solution-systematic-cauchy-reed-solomon-erasure-coding)
   - [Proactive FEC vs. Reactive ARQ](#proactive-fec-vs-reactive-arq)
   - [Galois Field Arithmetic and Cauchy Matrices](#galois-field-arithmetic-and-cauchy-matrices)
-  - [The Clean-Link vs. Degraded-Link Trade-Off](#the-clean-link-vs-degraded-link-trade-off)
+  - [Clean Performance & The Real-World Loss Dynamic](#clean-performance--the-real-world-loss-dynamic)
   - [Empirical Head-to-Head Performance Benchmark](#empirical-head-to-head-performance-benchmark)
   - [The TCP Preservation Illusion](#the-tcp-preservation-illusion)
 - [6. Tailored Documentation Reading Pathways](#6-tailored-documentation-reading-pathways)
@@ -338,7 +338,7 @@ Because reconstruction completes in sub-microsecond time, the repair overhead is
 
 ### Clean Performance & The Real-World Loss Dynamic
 
-On a clean path `yip` is slower than kernel WireGuard. Single-stream TCP over the EC2 WAN path was 214.9 Mbit/s for yip against 401.15 Mbit/s for WireGuard (median of 24 runs); the local netns head-to-head is pending: re-run with committed output. An AF_XDP data path is opt-in (`driver=xdp`, #537); in copy mode it is slower than the kernel socket.
+On a clean path `yip` is slower than kernel WireGuard. Single-stream TCP over the EC2 WAN path was 214.9 Mbit/s for yip against 401.15 Mbit/s for WireGuard (median of 24 runs); the local netns head-to-head is pending: re-run with committed output. An AF_XDP data path is opt-in (`driver=xdp`, #537); in copy mode it is expected to be slower than the kernel socket.
 
 On cellular data, satellite, crowded Wi-Fi, and cross-continental WAN transit, packet loss is common. Once loss appears, **the order between WireGuard and yip reverses**.
 
@@ -388,7 +388,7 @@ To help different engineering disciplines navigate our technical documentation, 
 |                             | Formal STRIDE Threat Model                                |
 |                             | Post-Quantum Hybrid KEM (ML-KEM-768/1024/512 + X25519)     |
 |                             | Zero Fixed Wire Signatures (No Magic Bytes)               |
-|                             | 4-Engine DPI Test Oracle (Zeek, Snort3, Suricata, nDPI)   |
+|                             | 4-Engine DPI Test Oracle (nDPI, tshark, Suricata, Zeek)   |
 |                             |                                                           |
 |                             | Guide: 04, 03                                             |
 +-----------------------------+-----------------------------------------------------------+
@@ -431,11 +431,11 @@ If your goal is contributing to the codebase, extending driver backends, or audi
    - Understand how Single-Producer Single-Consumer (SPSC) ring buffers pass packets between driver worker threads and cryptographic workers with zero mutex locking.
    - Examine how 64-byte cache-line padding prevents CPU false sharing across high-core-count processors.
 3. **Pluggable Kernel-Bypass Driver Engines:**
-   - Deep-dive into [03-architecture.md#5-kernel-bypass-data-plane-driver-engines](03-architecture.md#5-kernel-bypass-data-plane-driver-engines) and [02-configuration.md#interface--kernel-driver-interface](02-configuration.md#interface--kernel-driver-interface).
+   - Deep-dive into [03-architecture.md#5-universal-data-plane-driver-engines-standard-sockets-io_uring-and-af_xdp](03-architecture.md#5-universal-data-plane-driver-engines-standard-sockets-io_uring-and-af_xdp) and [02-configuration.md#interface--kernel-driver-interface](02-configuration.md#interface--kernel-driver-interface).
    - Understand the three driver tiers:
      - Tier 1: Standard POSIX vectorized sockets (`sendmmsg` / `recvmmsg` with GSO/GRO).
      - Tier 2: Linux `io_uring` asynchronous rings (single-shot `recvmsg` receives).
-     - Tier 3 (opt-in, #537): Linux `AF_XDP` (XSK) driver with dedicated UMEM frame rings (`driver=xdp`). In copy mode it is slower than the kernel socket.
+     - Tier 3 (opt-in, #537): Linux `AF_XDP` (XSK) driver with dedicated UMEM frame rings (`driver=xdp`). In copy mode it is expected to be slower than the kernel socket.
 
 ### Pathway 3: For Network Researchers and Academics
 
@@ -464,17 +464,17 @@ If your goal is auditing the cryptographic foundations, session ratchets, threat
 2. **Post-Quantum Hybrid Key Exchange:**
    - Study [04-security-and-threat-model.md#2-post-quantum-hybrid-handshake-architecture](04-security-and-threat-model.md#2-post-quantum-hybrid-handshake-architecture) and [03-architecture.md#2-out-of-band-cryptographic-control-plane](03-architecture.md#2-out-of-band-cryptographic-control-plane).
    - Review the Noise-IKpsk2 handshake extension incorporating ML-KEM to defend against Harvest-Now-Decrypt-Later (HNDL) quantum attacks.
-   - Note the strict wire budget constraint: keeping total handshake datagrams under 1,200 bytes (`OBF_MTU_BUDGET`) to guarantee zero IP fragmentation over restrictive networks.
+   - Note the sizes: Message 1 is 1,214 bytes plus the certificate; a flight over 1,400 bytes is split into `HandshakeFrag` packets.
 3. **Continuous Forward Secrecy and Rekeying:**
    - Review [04-security-and-threat-model.md#4-120-second-epoch-ratchet--memory-hygiene](04-security-and-threat-model.md#4-120-second-epoch-ratchet--memory-hygiene).
-   - Examine the 120-second epoch rekey ratchet with a 20-second dual-receive grace window to eliminate packet loss during key rotation.
+   - Examine the epoch rekey (at an epoch age of 96–120 s) and the 15 s window in which the old epoch still opens late or reordered packets.
 4. **Active Anti-Censorship and DPI Resistance:**
    - Examine [04-security-and-threat-model.md#5-active-censorship-resistance-architecture](04-security-and-threat-model.md#5-active-censorship-resistance-architecture).
-   - Inspect the zero-fixed-signature wire format: keyed ChaCha20 header masking, uniform entropy encoding, and SipHash-1-3 authenticated pre-filtering that rejects spoofed frames in 16.76 nanoseconds before invoking expensive AEAD decryption.
+   - Inspect the zero-fixed-signature wire format: a SipHash-1-3 keystream header mask and a SipHash-1-3 tag that rejects forged frames before AEAD decryption (16.7 ns for the tag at 63 B on the dev box, [`crates/yip-bench/mac-candidates-58.md`](../crates/yip-bench/mac-candidates-58.md)).
    - Explore authentic browser fingerprinting via `yip-utls` and TLS certificate borrowing via Xray-REALITY.
-5. **Continuous 4-Engine DPI Test Oracle:**
-   - Inspect [04-security-and-threat-model.md#6-continuous-4-engine-dpi-test-oracle-verification](04-security-and-threat-model.md#6-continuous-4-engine-dpi-test-oracle-verification).
-   - Review automated CI verification against Zeek, Snort3, Suricata, and ntopng/nDPI to ensure zero signature detection or protocol alerts under deep packet inspection.
+5. **Continuous 5-Engine DPI Test Oracle:**
+   - Inspect [04-security-and-threat-model.md#6-continuous-5-engine-dpi-test-oracle-verification](04-security-and-threat-model.md#6-continuous-5-engine-dpi-test-oracle-verification).
+   - Review the CI check that runs yip's traffic through nDPI, tshark, Suricata, Zeek, and Snort 3 with stock rules.
 6. **Formal Threat Model and Security Boundaries:**
    - Review [04-security-and-threat-model.md#7-formal-threat-model--security-boundaries](04-security-and-threat-model.md#7-formal-threat-model--security-boundaries) for the complete STRIDE analysis, adversary capability tiers, and explicit in-scope and out-of-scope boundaries.
 
@@ -489,6 +489,6 @@ For complete details on configuring, running, and developing `yip`, consult our 
 | **[01. Getting Started & Quickstart](01-getting-started.md)** | Step-by-step installation, init service deployment (systemd, OpenRC, runit), and first tunnel creation | Operators & New Users |
 | **[02. Configuration Reference](02-configuration.md)** | Complete parameter reference dictionary, starter topologies, dynamic reload, and `yipctl` command guide | Operators & Administrators |
 | **[03. Systems Architecture & Internals](03-architecture.md)** | Dual-path data plane, SPSC ring buffers, kernel-bypass engines (AF_XDP / io_uring), and Cauchy RS-FEC | Developers & Systems Engineers |
-| **[04. Security Specification & Threat Model](04-security-and-threat-model.md)** | Post-quantum hybrid handshake, STRIDE threat model, zero-signature wire framing, and 4-engine DPI test oracle | Cryptographers & Security Reviewers |
+| **[04. Security Specification & Threat Model](04-security-and-threat-model.md)** | Post-quantum hybrid handshake, STRIDE threat model, zero-signature wire framing, and 5-engine DPI test oracle | Cryptographers & Security Reviewers |
 | **[05. Benchmarking & Performance Guide](05-benchmarking-and-performance.md)** | Real-world WAN testbed data, Galois Field SIMD microbenchmarks, Mathis equation models, and reproduction scripts | Researchers & Performance Engineers |
 | **[06. Troubleshooting Runbook](06-troubleshooting.md)** | Structured diagnostic trees, failure symptom remediation, MTU discovery fixes, and kernel log signatures | Operators & Site Reliability Engineers |

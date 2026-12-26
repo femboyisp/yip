@@ -19,7 +19,7 @@ use io_uring::{cqueue, opcode, squeue, types, IoUring};
 
 use crate::gso::UdpSegmentCmsg;
 use crate::poll::{Dispatch, DispatchOut, EgressDatagram};
-use crate::send_error::{self, PlainProbe, RecvErrors};
+use crate::send_error::{self, count_dropped, DropReason, PlainProbe, RecvErrors};
 use crate::{sockaddr_to_std, std_to_sockaddr, MAX_DATAGRAM_BATCH, MAX_WIRE_DATAGRAM};
 
 // io_uring SQ depth (CQ is 2x this = the kernel default). Sized to hold the
@@ -607,6 +607,7 @@ impl UringDriver {
         };
         if self.df_clear_backlog.len() >= cap {
             self.dropped_sends += 1;
+            count_dropped(DropReason::Buffer, 1);
             return;
         }
         if self.df_clear_backlog.is_empty() {
@@ -658,12 +659,26 @@ impl UringDriver {
 
     /// Send one addressed datagram via `sendmsg` (the socket is unconnected —
     /// the addressed seam — so every UDP send needs an explicit destination).
+    /// On an error the datagram is dropped, and counted. One larger than a send
+    /// slot is dropped and counted alone, without an error, as one too large
+    /// for the interface is.
     fn queue_udp_send(&mut self, dg: &EgressDatagram) -> io::Result<()> {
         if dg.df_clear {
             self.queue_df_clear(dg.dst, &dg.bytes, dg.fate);
             return Ok(());
         }
-        let slot_id = self.alloc_in_flight_slot_copy(&dg.bytes, MAX_WIRE_DATAGRAM)?;
+        let slot_id = match self.alloc_in_flight_slot_copy(&dg.bytes, MAX_WIRE_DATAGRAM) {
+            Ok(slot_id) => slot_id,
+            Err(_) if dg.bytes.len() > MAX_WIRE_DATAGRAM => {
+                self.dropped_sends += 1;
+                count_dropped(DropReason::TooBig, 1);
+                return Ok(());
+            }
+            Err(e) => {
+                count_dropped(DropReason::Buffer, 1);
+                return Err(e);
+            }
+        };
         self.send_kind[slot_id] = Some(SendKind::Udp);
         let (payload_ptr, payload_len) = {
             let slot_buf = self.in_flight[slot_id]
@@ -681,7 +696,20 @@ impl UringDriver {
             .user_data(tag);
         if let Err(e) = self.push_entry(entry) {
             self.release_in_flight_slot(slot_id);
+            count_dropped(DropReason::Buffer, 1);
             return Err(e);
+        }
+        Ok(())
+    }
+
+    /// [`Self::queue_udp_send`] each of `datagrams`. On an error the rest are
+    /// dropped too, and all of them counted.
+    fn queue_udp_sends(&mut self, datagrams: &[EgressDatagram]) -> io::Result<()> {
+        let mut left = datagrams.len();
+        for dg in datagrams {
+            left -= 1;
+            self.queue_udp_send(dg)
+                .inspect_err(|_| count_dropped(DropReason::Buffer, left))?;
         }
         Ok(())
     }
@@ -797,7 +825,9 @@ impl UringDriver {
         if allow_gso && self.gso_enabled && !df_clear {
             if let Some(segment_size) = Self::can_coalesce_gso_tagged(datagrams) {
                 let max_chunk = Self::max_gso_datagrams_for_segment(segment_size);
+                let mut left = datagrams.len();
                 for chunk in datagrams.chunks(max_chunk) {
+                    left -= chunk.len();
                     // Every datagram in `datagrams` shares one `dst` (proven by
                     // `can_coalesce_gso_tagged` above), so any chunk's dst is that
                     // same shared destination.
@@ -806,17 +836,13 @@ impl UringDriver {
                         continue;
                     }
                     eprintln!("uring: GSO submit failed, trying per-datagram sends");
-                    for dg in chunk {
-                        self.queue_udp_send(dg)?;
-                    }
+                    self.queue_udp_sends(chunk)
+                        .inspect_err(|_| count_dropped(DropReason::Buffer, left))?;
                 }
                 return Ok(());
             }
         }
-        for dg in datagrams {
-            self.queue_udp_send(dg)?;
-        }
-        Ok(())
+        self.queue_udp_sends(datagrams)
     }
 
     /// Flush all datagrams staged this `poll_once` in fate-safe GSO batches.
@@ -1268,10 +1294,8 @@ impl UringDriver {
                                 // Larger than the interface takes, on a socket
                                 // that does not fragment: dropped, and told to
                                 // the MTU check. A too-large PLPMTUD probe
-                                // fails this way on every re-probe: not worth
-                                // a line each time.
+                                // fails this way on every re-probe.
                                 crate::local_mtu::note_too_big(dst);
-                                continue;
                             }
                             if send_error::is_fatal_send(&err) {
                                 return Err(err);
@@ -2181,7 +2205,7 @@ mod tests {
             };
             // Twice: the second batch needs a driver still in order.
             for _ in 0..2 {
-                let dropped = send_error::dropped_total();
+                let dropped = send_error::dropped(DropReason::Refused);
                 write_pipe_once(tun_wr, b"go");
                 let mut got = Vec::new();
                 let mut buf = [0_u8; 2048];
@@ -2190,13 +2214,13 @@ mod tests {
                     while rx.recv(&mut buf).is_ok() {
                         got.push(buf[0]);
                     }
-                    if got.len() >= 6 && send_error::dropped_total() >= dropped + 9 {
+                    if got.len() >= 6 && send_error::dropped(DropReason::Refused) >= dropped + 9 {
                         break;
                     }
                 }
                 got.sort_unstable();
                 assert_eq!(got, [1, 2, 3, 4, 5, 6]);
-                assert!(send_error::dropped_total() >= dropped + 9);
+                assert!(send_error::dropped(DropReason::Refused) >= dropped + 9);
                 assert_eq!(driver.gso_enabled, gso_on && !socket_refuses);
             }
             send_error::make_sends_fail(sock.as_raw_fd());
@@ -2211,6 +2235,94 @@ mod tests {
             // SAFETY: `tun_wr` is likewise open, owned here, and closed only once.
             unsafe { libc::close(tun_wr) };
         }
+    }
+
+    /// A full send buffer drops a DF-clear datagram, which is counted. Sends on
+    /// the ring wait in the kernel for room instead, and go once there is some;
+    /// those that find no slot meanwhile are dropped (next test).
+    #[test]
+    fn uring_full_buffer_drops_df_clear_and_holds_ring_sends() {
+        let _guard = URING_SERIAL
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let (sock, mut peer) = send_error::full_socket();
+        let dst = "127.0.0.1:9".parse().unwrap();
+        let (tun_rd, tun_wr) = make_pipe().expect("tun placeholder pipe");
+        let Ok(mut driver) = UringDriver::new(sock.as_raw_fd(), tun_rd) else {
+            eprintln!("SKIP uring_full_buffer_drops_df_clear_and_holds_ring_sends: no io_uring");
+            return;
+        };
+        let mut large = send_error::mixed_batch(dst).remove(0);
+        large.df_clear = true;
+        let before = send_error::dropped(DropReason::Buffer);
+        driver.queue_udp_send(&large).unwrap();
+        assert!(send_error::dropped(DropReason::Buffer) > before);
+
+        let mut dispatch = MixedDispatch { dst };
+        write_pipe_once(tun_wr, b"go");
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while driver.udp_in_flight() == 0 {
+            assert!(Instant::now() < deadline, "nothing sent on the ring");
+            driver.poll_once(&mut dispatch).expect("poll_once goes on");
+        }
+        for _ in 0..3 {
+            driver.poll_once(&mut dispatch).expect("poll_once goes on");
+        }
+        assert!(driver.udp_in_flight() > 0, "waiting for room");
+        peer.set_nonblocking(true).unwrap();
+        let mut buf = vec![0_u8; 1 << 16];
+        while driver.udp_in_flight() > 0 {
+            assert!(Instant::now() < deadline, "still waiting");
+            while std::io::Read::read(&mut peer, &mut buf).is_ok_and(|n| n > 0) {}
+            driver.poll_once(&mut dispatch).expect("poll_once goes on");
+        }
+        drop(driver);
+        // SAFETY: these fds came from `pipe2` and are still open here.
+        unsafe { libc::close(tun_rd) };
+        // SAFETY: `tun_wr` is likewise open, owned here, and closed only once.
+        unsafe { libc::close(tun_wr) };
+    }
+
+    /// A batch that finds no free send slot is dropped and counted, whether it
+    /// was to go as GSO runs or one by one.
+    #[test]
+    fn uring_counts_what_finds_no_send_slot() {
+        let _guard = URING_SERIAL
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let sock = UdpSocket::bind("127.0.0.1:0").expect("bind uring socket");
+        let (tun_rd, tun_wr) = make_pipe().expect("tun placeholder pipe");
+        let Ok(mut driver) = UringDriver::new(sock.as_raw_fd(), tun_rd) else {
+            eprintln!("SKIP uring_counts_what_finds_no_send_slot: no io_uring");
+            return;
+        };
+        // One larger than a slot is too big, not short of room, and the rest
+        // of its batch goes on.
+        let before = send_error::dropped(DropReason::TooBig);
+        let dropped = driver.dropped_sends();
+        let mixed = [dg(0, MAX_WIRE_DATAGRAM + 1), dg(1, MAX_WIRE_DATAGRAM)];
+        driver.queue_udp_batch_tagged(&mixed, false).unwrap();
+        assert!(send_error::dropped(DropReason::TooBig) > before);
+        assert_eq!(driver.dropped_sends(), dropped + 1);
+        assert_eq!(driver.udp_in_flight(), 1, "the one that fits is queued");
+
+        let batch: Vec<_> = (0..100).map(|i| dg(i, 100)).collect();
+        while driver.free_slots_for_others() > 0 {
+            driver.queue_udp_send(&batch[0]).unwrap();
+        }
+        // The largest that fits a slot lacks room.
+        assert!(driver.queue_udp_send(&mixed[1]).is_err());
+        for allow_gso in [false, true] {
+            let before = send_error::dropped(DropReason::Buffer);
+            assert!(driver.queue_udp_batch_tagged(&batch, allow_gso).is_err());
+            let n = send_error::dropped(DropReason::Buffer) - before;
+            assert!(n >= 100, "GSO {allow_gso}: {n}");
+        }
+        drop(driver);
+        // SAFETY: these fds came from `pipe2` and are still open here.
+        unsafe { libc::close(tun_rd) };
+        // SAFETY: `tun_wr` is likewise open, owned here, and closed only once.
+        unsafe { libc::close(tun_wr) };
     }
 
     /// A GSO refusal that is over when the run is retried leaves GSO on.
@@ -2399,6 +2511,8 @@ mod tests {
             }
         }
         assert_eq!(got, [(2, 200)], "only the one that fits");
+        // Exact, as this process runs no other test.
+        assert_eq!(send_error::dropped(DropReason::TooBig), 1);
         assert_ne!(crate::local_mtu::too_big_seq_toward(dst), before, "noted");
         // A GSO run of such segments fails as a whole; its datagrams are
         // retried one by one, which notes them too (and sends none).
@@ -2416,6 +2530,19 @@ mod tests {
             "GSO run noted"
         );
         assert!(a.recv(&mut buf).is_err(), "nothing over the MTU goes");
+        for _ in 0..1024 {
+            if send_error::dropped(DropReason::TooBig) >= 4 {
+                break;
+            }
+            driver.poll_once(&mut dispatch).expect("poll_once goes on");
+        }
+        // Each of the three once, not again for the refused run.
+        assert_eq!(send_error::dropped(DropReason::TooBig), 4);
+        let mut large = dispatch.out[0].clone();
+        large.df_clear = true;
+        driver.queue_udp_send(&large).unwrap();
+        assert_eq!(a.recv(&mut buf).expect("sent with DF clear"), 1600);
+        assert_eq!(send_error::dropped(DropReason::TooBig), 4, "not dropped");
         // SAFETY: these fds came from `pipe2` and are still open here.
         unsafe { libc::close(tun_rd) };
         // SAFETY: `tun_wr` is likewise open, owned here, and closed only once.
@@ -2571,6 +2698,7 @@ mod tests {
         // its share, and control the rest.
         driver.queue_udp_send(&dg(5, false)).unwrap();
         let dropped = driver.dropped_sends();
+        let counted = send_error::dropped(DropReason::Buffer);
         for _ in 0..MAX_DF_CLEAR_BACKLOG + 3 {
             driver.queue_udp_send(&dg(6, true)).unwrap();
         }
@@ -2588,6 +2716,7 @@ mod tests {
         }
         assert_eq!(driver.df_clear_waiting(), MAX_DF_CLEAR_BACKLOG);
         assert_eq!(driver.dropped_sends(), dropped + over as u64 + 2);
+        assert!(send_error::dropped(DropReason::Buffer) >= counted + over as u64 + 2);
         // A ring send that never finishes (here: never submitted) holds
         // them only so long.
         let since = driver.df_clear_waiting_since_ms;
