@@ -10,15 +10,11 @@ name: Release
     # release time.
     branches:
       - main
-  # Pull requests that touch the code, packaging or installer build every
-  # target and install-test the packages; only a tag or a dispatch with a
-  # tag publishes.
+  # Pull requests that touch packaging, installer, or release workflow build
+  # every target and install-test the packages; every push to main and every
+  # v* tag still builds all targets (only a tag or tagged dispatch publishes).
   pull_request:
     paths:
-      - 'bin/**'
-      - 'crates/**'
-      - 'Cargo.toml'
-      - 'Cargo.lock'
       - 'packaging/**'
       - 'contrib/**'
       - 'install.sh'
