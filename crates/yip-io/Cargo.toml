@@ -17,6 +17,7 @@ crossbeam-utils = "0.8.22"
 io-uring = "0.7.10"
 libc = "0.2.186"
 rustc-hash = "2"
+socket2 = { version = "0.5", features = ["all"] }
 
 [target.'cfg(loom)'.dependencies]
 loom = "0.7"
@@ -28,6 +29,3 @@ rustdoc-args = ["--cfg", "docsrs"]
 
 [lints]
 workspace = true
-
-[dev-dependencies]
-socket2 = { version = "0.5", features = ["all"] }

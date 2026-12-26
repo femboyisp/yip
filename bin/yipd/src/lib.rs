@@ -3,6 +3,7 @@
 #![allow(unfulfilled_lint_expectations)]
 
 pub mod addr;
+pub mod bert;
 pub mod config;
 pub mod control;
 pub mod control_codec;

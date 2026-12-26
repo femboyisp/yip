@@ -490,6 +490,22 @@ jobs:
             exit 1
           fi
 
+      - name: Run the bit error rate test under netem corruption and loss (#557)
+        # run-netns-bert.sh: yipd bert between two netns nodes. Default deny,
+        # a clean path, `corrupt 5%` (measured BER within a 99.9% interval of
+        # netem's p / (8 * frame bytes), one errored bit per errored packet)
+        # and `loss 5%` (loss, no bit errors).
+        run: |
+          sudo bash bin/yipd/tests/run-netns-bert.sh "$(pwd)/target/release/yipd" | tee /tmp/bert.log
+          if grep -q "^SKIP run-netns-bert" /tmp/bert.log; then
+            echo "::error::BERT netns test skipped — this job runs as root with netns tooling and python3"
+            exit 1
+          fi
+          if ! grep -q "^\[PASS\] run-netns-bert" /tmp/bert.log; then
+            echo "::error::BERT netns test failed"
+            exit 1
+          fi
+
       - name: Install dig and unpack openresolv
         # run-netns-dns-os-adapters.sh takes openresolv from an unpacked
         # package: installing it would change the runner's own resolver.
