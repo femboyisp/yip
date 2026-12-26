@@ -401,7 +401,11 @@ impl PeerManager {
                     let path = self.rtt_path_key(idx);
                     match self.seal_to_peer(idx, INNER_TYPE_ECHO_REQUEST, &payload, None) {
                         Some(d) => {
+                            // For this peer: wrapped under its keys, even
+                            // with another peer at the same address.
+                            let start = self.tick_egress.len();
                             self.tick_egress.push(d);
+                            self.claim_tick_egress(start, idx);
                             Ok(path)
                         }
                         None => Err("no way to send to the peer"),
@@ -515,6 +519,7 @@ impl PeerManager {
             return DispatchOut::None;
         };
         self.egress.clear();
+        self.egress_peer = Some(idx);
         self.egress.push(d);
         DispatchOut::Udp(&self.egress)
     }
@@ -1004,20 +1009,8 @@ mod tests {
             pm.peer_stats().into_iter().map(|s| s.transport).collect()
         };
         assert_eq!(shown(&pm), ["Direct UDP", "Relay", "None"]);
-        // A set-transport label does not hide the real path.
-        for pk in [[31u8; 32], [32; 32], [33; 32]] {
-            pm.set_peer_transport(&pk, "tls".into());
-        }
-        assert_eq!(
-            shown(&pm),
-            [
-                "Direct UDP (set: tls)",
-                "Relay (set: tls)",
-                "None (set: tls)"
-            ]
-        );
         pm.set_carrier(Some("QUIC"));
-        assert_eq!(shown(&pm)[0], "QUIC (set: tls)");
+        assert_eq!(shown(&pm)[0], "QUIC");
     }
 
     #[test]

@@ -3,6 +3,7 @@
 #![allow(unfulfilled_lint_expectations)]
 
 pub mod addr;
+pub mod bert;
 pub mod config;
 pub mod control;
 pub mod control_codec;
@@ -24,6 +25,7 @@ pub mod mdns;
 pub mod membership;
 pub mod metrics;
 pub mod mode;
+mod nat;
 mod path;
 pub mod peer_manager;
 pub mod pipeline_work;
@@ -38,3 +40,4 @@ pub mod ticket;
 mod tls;
 pub mod tunnel;
 pub mod wire_glue;
+pub mod xdp_switch;

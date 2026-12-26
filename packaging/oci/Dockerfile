@@ -17,13 +17,16 @@ RUN apk add --no-cache ca-certificates
 # needs NET_ADMIN and /dev/net/tun at run time, e.g.
 #   docker run --cap-add NET_ADMIN --device /dev/net/tun \
 #     -v /etc/yip:/etc/yip ghcr.io/femboyisp/yipd
+# Its control socket is /run/yipd/yip.sock (root only in the image):
+#   docker exec <container> yipctl status
+# A CMD of your own replaces the --control-default below; add it back.
 FROM base AS yipd
 ARG TARGETARCH
 COPY --chmod=0755 bin/${TARGETARCH}/yipd bin/${TARGETARCH}/yip-ca /usr/local/bin/
-RUN mkdir -p /etc/yip /run/yipd
+RUN mkdir -p /etc/yip /run/yipd && ln -s yipd /usr/local/bin/yipctl
 VOLUME ["/etc/yip", "/run/yipd"]
 ENTRYPOINT ["/usr/local/bin/yipd"]
-CMD ["/etc/yip/yipd.conf"]
+CMD ["/etc/yip/yipd.conf", "--control-default", "/run/yipd/yip.sock"]
 
 # yip-rendezvous: runs as uid/gid 10002, so it listens on a high port in the
 # container (8443) and the host maps 443 to it. Give it the registration

@@ -414,6 +414,20 @@ jobs:
             exit 1
           fi
 
+      - name: Run the roaming behind NAT money test under sudo (#576)
+        # run-netns-roaming-nat.sh: peer A's NAT mapping changes mid-session,
+        # address and port or the port alone, with 1 and 4 shards and with
+        # A's data leaving from the egress pool, also with obf_psk and with A
+        # only receiving. B must move A to its new public address and port,
+        # and each ping lose at most 5 %.
+        run: |
+          sudo bash bin/yipd/tests/run-netns-roaming-nat.sh \
+            "$(pwd)/target/release/yipd" | tee /tmp/roaming-nat.log
+          if ! grep -q "^\[PASS\] run-netns-roaming-nat$" /tmp/roaming-nat.log; then
+            echo "::error::roaming behind NAT money test failed or was skipped"
+            exit 1
+          fi
+
       - name: Run the roaming.m2 NAT-rebind money test under sudo (poll driver)
         # run-netns-roaming.sh: proves M2 authenticated endpoint roaming
         # end-to-end. A direct, obfuscation-on peer A changes its on-wire

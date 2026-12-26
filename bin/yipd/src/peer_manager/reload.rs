@@ -2,7 +2,8 @@
 //!
 //! A reload (`SIGHUP`, or `yipctl reload`) re-reads the file and applies
 //! what can change while running: peers, allowed IPs, FEC, DAITA, `kem`,
-//! `learn_address`, the mesh names and the DNS stub's rules. Everything else is bound at start. [`not_applied`]
+//! `learn_address`, `nat_port_prediction`, the mesh names and the DNS
+//! stub's rules. Everything else is bound at start. [`not_applied`]
 //! names each such key the new file changes, so the reload reports it as
 //! `restart required` instead of taking it in silence. It destructures
 //! [`Config`] and [`PeerConfig`] without `..`: a new field does not
@@ -97,6 +98,7 @@ pub(super) fn not_applied(running: &Config, new: &Config) -> Vec<&'static str> {
         // Applied by `reload_config`.
         peers,
         learn_address: _,
+        nat_port_prediction: _,
         cover_traffic_ms: _,
         traffic_defense: _,
         kem: _,
@@ -180,6 +182,7 @@ pub(super) fn not_applied(running: &Config, new: &Config) -> Vec<&'static str> {
         control_allow_exit,
         control_accept_v4,
         control_accept_v6,
+        bert: _,
     } = new;
     let r = running;
     let mut out: Vec<&'static str> = Vec::new();
@@ -257,7 +260,9 @@ pub(super) fn not_applied(running: &Config, new: &Config) -> Vec<&'static str> {
     flag(*xdp_mode != r.xdp_mode, "xdp_mode");
     flag(*metrics_listen != r.metrics_listen, "metrics_listen");
     flag(*control_socket != r.control_socket, "control_socket");
-    flag(*mtu != r.mtu, "mtu");
+    // Effective values: no `mtu=` is the default the device got (#560).
+    let device_mtu = |m: Option<u32>| m.unwrap_or(crate::tunnel::DEFAULT_TUN_MTU);
+    flag(device_mtu(*mtu) != device_mtu(r.mtu), "mtu");
     // A preset that is set applies; one removed leaves the last.
     flag(fec.is_none() && r.fec.is_some(), "fec_preset");
 

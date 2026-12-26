@@ -22,7 +22,7 @@ sudo PING_COUNT=1000 PING_INTERVAL=0.005 bash crates/yip-bench/tests/run-compare
 
 ## Hot-path micro-benchmark results
 
-Environment: Linux 6.18 · AMD Ryzen 5 7640U · `cargo bench -p yip-bench`
+Environment: AMD Ryzen 5 7640U, kernel not recorded · `cargo bench -p yip-bench`
 
 | Benchmark | Median ns/op | Notes |
 |---|---|---|
@@ -85,8 +85,8 @@ value.
 
 The table below comes from the most recent run of `tests/run-compare.sh` with a
 **release** `yipd`.  The harness overwrites `RESULTS.md` each time it runs; the
-figures here are from the committed baseline run (2026-06-30, kernel 6.12 per `RESULTS.md`,
-AMD Ryzen 5 7640U):
+figures here are from the committed baseline run (2026-06-30, AMD Ryzen 5 7640U dev box;
+the run recorded no kernel version, and `run-compare.sh` sets no MTU):
 
 | injected % | yip effective loss | WG effective loss | yip RTT (ms) | WG RTT (ms) |
 |---|---|---|---|---|
@@ -137,7 +137,7 @@ on both veth ends; sshd on port 2222; release `yipd`.  Single-stream scp over a
 
 1. **Clean link.** WireGuard is in-kernel and has no FEC; yip is single-threaded
    userspace, seals + FEC-encodes every packet, and runs a smaller inner MTU
-   (1184, see below).  The 0 % row shows what the FEC pipeline costs on a link
+   (see below).  The 0 % row shows what the FEC pipeline costs on a link
    that does not need it.
 
 2. **Under loss.** yip's FEC repair symbols are meant to hide drops from TCP so
@@ -145,13 +145,12 @@ on both veth ends; sshd on port 2222; release `yipd`.  Single-stream scp over a
    congestion backoff.  The 5 % and 10 % rows show how much of that difference
    reaches scp throughput.
 
-A secondary inefficiency was also fixed while investigating: the harness now sets
-the `yip0` TUN **MTU to 1184**.  yip seals each inner packet (+16-byte AEAD tag)
-and FEC-encodes it into fixed 1200-byte symbols; a full 1500-byte inner segment
-seals to 1516 bytes and splits into *two* source symbols (plus repair), fanning
-every TCP segment into 2+ UDP datagrams.  Capping the inner MTU so the sealed
-packet fits one symbol (`inner + 16 ≤ 1200 ⇒ inner ≤ 1184`) keeps each segment to
-one source symbol — yip's analogue of WireGuard auto-setting `wg0` to MTU 1420.
+`run-scp-compare.sh` sets no TUN MTU, so `yip0` runs at yipd's default (1400,
+`DEFAULT_TUN_MTU` in `bin/yipd/src/tunnel.rs`) and `wg0` at WireGuard's.  Two
+other harnesses, `run-pipeline-compare.sh` and `yip-iperf-solo.sh`, set `yip0` to
+MTU 1184: when FEC symbols were a fixed 1200 bytes, a sealed packet (+16-byte AEAD
+tag) then fit one symbol (`inner + 16 ≤ 1200`), so each TCP segment stayed one
+source symbol.
 
 ---
 
@@ -196,7 +195,7 @@ sets up each full-IP tunnel in its own netns pair and, at each loss rate, runs
 `ping -c 50 -i 0.1` (effective loss + RTT) and `iperf3 -c <tun> -t 8` (TCP
 Mbit/s). The contenders:
 
-- **yip** — RS-FEC tunnel (release `yipd`), inner MTU 1184
+- **yip** — RS-FEC tunnel (release `yipd`), TUN MTU 1420 (`YIP_MTU`, default in `tests/contenders-lib.sh`)
 - **WireGuard** — in-kernel, no FEC
 - **OpenVPN** — TLS p2p TUN, **AES-256-GCM** (AEAD) via peer-fingerprint mode
   (self-signed EC certs, no PKI) — its real deployed data channel, not legacy CBC
@@ -233,7 +232,7 @@ The benchmark harness evaluates and compares yip against contemporary VPN, mesh,
 
 | Contender | Execution Context | Encapsulation & Protocol | Cryptography | Loss Recovery (FEC) | NAT Traversal / Control Plane |
 |-----------|-------------------|--------------------------|--------------|---------------------|-------------------------------|
-| **yip** | Userspace (`yipd`) | UDP tunnel (TUN, MTU 1184), custom framed wire format | ChaCha20-Poly1305 + SipHash-1-3 | Proactive Reed–Solomon over GF(256) + Reactive ARQ | Rendezvous + gossip discovery + blind relay |
+| **yip** | Userspace (`yipd`) | UDP tunnel (TUN; MTU 1420 in the netns harnesses, `YIP_MTU`), custom framed wire format | ChaCha20-Poly1305 + SipHash-1-3 | Proactive Reed–Solomon over GF(256) + Reactive ARQ | Rendezvous + gossip discovery + blind relay |
 | **WireGuard** | In-kernel module (`wireguard`) | UDP (L3 TUN, MTU 1420), Noise IKpsk2 | ChaCha20-Poly1305, Curve25519, BLAKE2s | None | Static cryptokey routing |
 | **WireGuard-Go** | Userspace (`wireguard-go`) | UDP (L3 TUN, MTU 1420), Noise IKpsk2 | ChaCha20-Poly1305, Curve25519, BLAKE2s | None | Static cryptokey routing |
 | **AmneziaWG** | Userspace / DKMS (`amneziawg-go`, `awg`) | UDP (L3 TUN, MTU 1420), obfuscated WireGuard headers | ChaCha20-Poly1305 (obfuscated) | None | Static cryptokey routing |
@@ -412,6 +411,40 @@ sees yipd's GSO batches whole. Notes:
   the kernel's netem duplication path; that path has changed across kernel
   versions. If tc rejects it, the run fails instead of measuring something else.
 
+Corruption against drops (#557): `PROFILES=per` runs four pairs at the same
+packet error rate, each corruption profile beside a loss profile:
+
+| pair | corruption | drops |
+|---|---|---|
+| 0.01% | `corrupt-0.01`: `delay 5ms corrupt 0.01%` | `loss-0.01`: `delay 5ms loss 0.01%` |
+| 0.1% | `corrupt-0.1`: `delay 5ms corrupt 0.1%` | `loss-0.1`: `delay 5ms loss 0.1%` |
+| 1% | `corrupt-1`: `delay 5ms corrupt 1%` | `loss-1`: `delay 5ms loss 1%` |
+| 1%, correlated | `corrupt-1-corr`: `delay 5ms corrupt 1% 25%` | `loss-1-corr`: `delay 5ms loss 1% 25%` |
+
+`corrupt` flips one bit of a packet, which the receiver's UDP checksum (or,
+failing that, the tunnel's AEAD) turns into the loss of that packet, so the pairs compare what the same packet error rate
+costs yip (goodput, FEC symbols, recoveries, ARQ retransmits) when it comes
+from bit errors and when it comes from drops. netem treats a UDP GSO send as
+one packet (`loss` drops all its datagrams, `corrupt` damages one), so `per`
+starts yipd with `YIP_UDP_GSO=off`, which sends each datagram on its own. netem's
+correlated draw does not keep the marginal rate at 1%, so the correlated pair
+is compared on measured rates only. `PROFILES=all` runs both sets (the
+default set with GSO on unless `YIP_UDP_GSO` says otherwise); the report states
+the GSO setting.
+
+Before the runs on each profile without a tbf, the yip contender checks the
+emulated link with `yipd bert` from B to A (`BERT_CHECK=1`; `BERT_RATE_KBPS`,
+`BERT_DURATION`, `BERT_SIZE`). Under `corrupt p` the expected payload BER is
+p / (8 x frame bytes), since netem flips one bit anywhere in the Ethernet frame.
+The run fails if the measured bit errors are outside a 99.9% interval of that,
+or if a profile without corruption shows any bit errors or header-errored
+packets. The pair table shows that measured packet error rate on yip's rows
+only: the other contenders' links were not measured, so their rows say N/A.
+`YIP_UDP_GSO=off` is yipd's switch; other contenders keep their own
+segmentation. Where fewer than 10 errors are
+expected (`corrupt-0.01` at the default stream), the row says "weak": the
+check cannot tell a right rate from none there.
+
 Per profile and contender the script runs ping, `iperf3 -P 1/4/8` and an scp
 copy (checked byte for byte). For each run it records:
 
@@ -435,6 +468,7 @@ reported, not asserted. The run fails only if:
 - tc rejects a profile;
 - yip's scp copy times out;
 - a copy arrives corrupted.
+- the `yipd bert` check fails or does not see the configured corruption.
 
 ```sh
 # yip vs kernel WireGuard, all profiles (root required):
@@ -447,7 +481,7 @@ sudo PROFILES="lte wifi-lossy" CONTENDERS="yip wireguard nebula" STREAMS="1 8" S
 CI: the `chaos-benchmark` workflow runs it weekly, on pull requests that touch
 the script or its libraries, and on demand (`workflow_dispatch` takes
 `profiles`, `contenders` and `scp_size_mb`), and uploads the `chaos-telemetry`
-artifact. It is not a required check.
+artifact. A second step runs `PROFILES=per` with GSO off. It is not a required check.
 
 ## Real-world WAN benchmarks (Cloud / VPS Multi-Region)
 
@@ -462,7 +496,7 @@ Full historical data and conditions are recorded in [`RESULTS.md`](RESULTS.md) a
 - **Tuning:** Uniform `net.core.rmem_max=net.core.wmem_max=16 MiB` applied across all tunnels.
 - **Tunnels tested:**
   - **baseline**: Bare unencapsulated IP path.
-  - **yip**: Userspace `yipd` release build with systematic Reed–Solomon FEC over GF(256), `transport=raw` (epoll driver), inner MTU 1184 / outer MTU 1380.
+  - **yip**: Userspace `yipd` release build with systematic Reed–Solomon FEC over GF(256), `transport=raw` (epoll driver), TUN MTU 1380 (set by `wan/provision.sh` at the time of these runs, as for WireGuard and OpenVPN; the harness now sets `OVERLAY_MTU`, default 1380, in `wan/contenders.sh`).
   - **WireGuard**: In-kernel `wireguard` module, MTU 1380.
   - **OpenVPN**: Static-key peer mode, AES-256-GCM AEAD data channel, MTU 1380.
 
@@ -503,7 +537,7 @@ cd crates/yip-bench/wan
 cp wan.env.example wan.env   # edit HOST_A, HOST_B, SSH_KEY, SSH_USER
 ./provision.sh              # install dependencies, build/push yipd, configure wg & ovpn
 ./run-wan-bench.sh          # execute clean-path & loss-matrix benchmarks -> results/<ts>/wan.csv
-./collect.sh                # reduce results into RESULTS.md, history.csv, readme-snippet.md
+./collect.sh results/<ts>   # reduce the run run-wan-bench.sh named into RESULTS.md, history.csv, readme-snippet.md
 ./teardown.sh               # tear down tunnels, stop daemons, flush netem qdiscs
 ```
 
@@ -511,11 +545,11 @@ cp wan.env.example wan.env   # edit HOST_A, HOST_B, SSH_KEY, SSH_USER
 
 ```sh
 cd crates/yip-bench/wan
-# Provisions t3.small Debian 13 instances across two AWS regions (default: us-east-1 and us-west-2)
+# Provisions two instances (default c7i.2xlarge, Ubuntu 24.04) across two AWS regions (default: us-east-1 and us-west-2)
 ./aws-up.sh --region-a us-east-1 --region-b us-west-2
 ./provision.sh
 ./run-wan-bench.sh
-./collect.sh
+./collect.sh "$(cat results/.current-run)"
 ./teardown.sh
 ./aws-down.sh               # terminates instances, security groups, and key pairs
 ```
@@ -559,7 +593,7 @@ The `.github/workflows/wan-benchmark.yml` workflow automatically runs the WAN be
 This section establishes where per-packet CPU actually goes through the egress/ingress
 pipeline. The profile spans the FEC encode, FEC decode, and related stages. Run with `cargo run --release -p yip-bench --example pipeline_profile`.
 
-Environment: Linux 6.18 · AMD Ryzen 5 7640U · release build
+Environment: AMD Ryzen 5 7640U, kernel not recorded · release build
 
 | Metric | Value | Notes |
 |--------|-------|-------|

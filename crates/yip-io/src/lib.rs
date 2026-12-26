@@ -6,6 +6,7 @@ pub mod ack_coalesce;
 pub mod addr;
 pub mod af_xdp;
 pub mod batch;
+pub mod bert_socket;
 pub mod bpf;
 pub mod clock;
 pub mod epoll;

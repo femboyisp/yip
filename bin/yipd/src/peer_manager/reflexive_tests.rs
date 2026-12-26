@@ -435,6 +435,7 @@ fn rekey(
         sent_us: 0,
         retry_ms: 1_000,
         target: b.ep,
+        via_relay: false,
     });
     let observed = observed.map(|s| s.parse().unwrap());
     let payload = crate::handshake::frame_resp_payload(cert, observed);
@@ -1492,6 +1493,7 @@ fn a_cert_routes_withdrawal_on_a_full_worker_queue_is_owed() {
     a.pm.shard_msgs.push(ShardMsg::EpochConfirmed {
         peer_pk: m.kp.public,
         conn_tag: 9,
+        direct: true,
     });
     // A second set for the same peer while the first is owed.
     a.pm.shard_msgs.push(ShardMsg::CertRoutesV4 {
@@ -3002,6 +3004,7 @@ fn the_backlog_cap_compacts_and_never_drops_removals() {
             auth_key: [n; 16],
             hp_key: [n; 16],
             endpoint: None,
+            confirmed_endpoint: None,
             confirmed: true,
             replay: yip_crypto::SharedReplay::for_peer_shards(2),
             relay: false,
@@ -3022,6 +3025,7 @@ fn the_backlog_cap_compacts_and_never_drops_removals() {
         ShardMsg::EpochConfirmed {
             peer_pk: p,
             conn_tag: 1,
+            direct: true,
         },
         ShardMsg::SessionDropped(p),
     ];
@@ -3045,6 +3049,7 @@ fn the_backlog_cap_compacts_and_never_drops_removals() {
             ShardMsg::EpochConfirmed {
                 peer_pk: p,
                 conn_tag: n,
+                direct: true,
             },
         );
     }
@@ -3053,6 +3058,7 @@ fn the_backlog_cap_compacts_and_never_drops_removals() {
         ShardMsg::EpochConfirmed {
             peer_pk: q,
             conn_tag: 7,
+            direct: true,
         },
     );
     owe(&mut owed, ShardMsg::SessionDropped(p));
@@ -3104,6 +3110,7 @@ fn the_backlog_cap_compacts_and_never_drops_removals() {
             ShardMsg::EpochConfirmed {
                 peer_pk: p,
                 conn_tag: n,
+                direct: true,
             },
         );
         most = most.max(owed.len());
@@ -3114,7 +3121,8 @@ fn the_backlog_cap_compacts_and_never_drops_removals() {
         owed.back(),
         Some(&ShardMsg::EpochConfirmed {
             peer_pk: p,
-            conn_tag: MAX_WORKER_BACKLOG as u64 - 1
+            conn_tag: MAX_WORKER_BACKLOG as u64 - 1,
+            direct: true,
         })
     );
 
@@ -3142,6 +3150,7 @@ fn a_dropped_epoch_leaves_its_cert_routes_unless_replaced() {
         auth_key: [1; 16],
         hp_key: [1; 16],
         endpoint: None,
+        confirmed_endpoint: None,
         confirmed: true,
         replay: yip_crypto::SharedReplay::for_peer_shards(2),
         relay: false,
@@ -3393,6 +3402,7 @@ fn confirmations_and_relay_lists_reach_a_full_worker_in_order() {
     a.pm.shard_msgs.push(ShardMsg::EpochConfirmed {
         peer_pk: m.kp.public,
         conn_tag: 7,
+        direct: true,
     });
     share_with_shards(&mut a.pm, &tx);
     while rx.pop().is_some() {}
@@ -3421,6 +3431,7 @@ fn a_worker_too_far_behind_passes_no_traffic_until_it_catches_up() {
     let confirm = ShardMsg::EpochConfirmed {
         peer_pk: [9; 32],
         conn_tag: 1,
+        direct: true,
     };
     assert!(!owe(&mut probe, confirm.clone()));
     assert!(!owe(&mut probe, ShardMsg::SessionDropped([9; 32])));

@@ -88,7 +88,7 @@ impl std::error::Error for VaultError {}
 /// Bound to a CSPRNG-generated `boot_epoch_id`, so a nonce slot named under
 /// another run of the signer is refused.
 ///
-/// The secret nonces live in a [`LockedSlab`](crate::locked_mem::LockedSlab):
+/// The secret nonces live in a `LockedSlab` (`crate::locked_mem`):
 /// their own pages, locked into RAM, left out of core dumps, and zeroed as
 /// each nonce is taken and when the vault is dropped. Only slot indices are
 /// kept in ordinary heap memory.

@@ -40,6 +40,17 @@ work=$(mktemp -d)
 trap 'rm -r "$work"' EXIT
 chmod 0777 "$work"
 
+# A registry that refuses or drops a pull now and then: up to five tries,
+# 10, 20, 30 and 40 s apart.
+for try in 1 2 3 4 5; do
+	setsid -w docker pull -q "$image" </dev/null >/dev/null && break
+	if [ "$try" -eq 5 ]; then
+		echo "docker pull $image failed five times" >&2
+		exit 1
+	fi
+	sleep $((try * 10))
+done
+
 # The images default to an infra mirror that is not always reachable. No
 # TTY, stdin closed, own session: nothing in the container can reach the
 # caller's terminal.

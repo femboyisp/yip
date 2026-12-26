@@ -64,6 +64,33 @@
             touch $out
           '';
         package = self.packages.${pkgs.stdenv.hostPlatform.system}.yip;
+        # yipctl is a link to yipd, and the module puts it on PATH.
+        yipctl =
+          let
+            yip = self.packages.${pkgs.stdenv.hostPlatform.system}.yip;
+            system = nixpkgs.lib.nixosSystem {
+              inherit (pkgs.stdenv.hostPlatform) system;
+              modules = [
+                self.nixosModules.default
+                {
+                  services.yip.enable = true;
+                  services.yip.configFile = "/etc/yip/yipd.conf";
+                  boot.loader.grub.enable = false;
+                  fileSystems."/" = {
+                    device = "none";
+                    fsType = "tmpfs";
+                  };
+                  system.stateVersion = "25.11";
+                }
+              ];
+            };
+          in
+          assert builtins.elem yip system.config.environment.systemPackages;
+          pkgs.runCommand "yip-yipctl" { } ''
+            test "$(readlink ${yip}/bin/yipctl)" = yipd
+            ${yip}/bin/yipctl --version | grep -q '^yipd '
+            touch $out
+          '';
         # The module evaluates and renders a yipd unit with the hardening and
         # capabilities of contrib/systemd/yipd.service.
         module =

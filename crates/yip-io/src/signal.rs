@@ -9,6 +9,8 @@ use std::io;
 use std::sync::atomic::{AtomicBool, AtomicPtr, Ordering};
 
 static STOP: AtomicBool = AtomicBool::new(false);
+/// Set by the first [`install`]: a later one changes nothing.
+static INSTALLED: AtomicBool = AtomicBool::new(false);
 static HUP_FLAG: AtomicPtr<AtomicBool> = AtomicPtr::new(std::ptr::null_mut());
 
 /// Seconds from the first stop signal until the kernel ends the process,
@@ -65,10 +67,26 @@ fn set_handler(
 /// second SIGTERM or SIGINT, of either kind, ends the process at once, as does
 /// taking longer than [`STOP_LIMIT_SECS`] after the first.
 ///
+/// Only the first call that succeeds installs the handlers; a later call
+/// returns at once. Installing them again after a first signal had put back
+/// the default action would make the second signal only ask again.
+///
 /// # Errors
 ///
 /// If the kernel refuses a handler.
 pub fn install() -> io::Result<()> {
+    if INSTALLED.swap(true, Ordering::AcqRel) {
+        return Ok(());
+    }
+    let installed = install_handlers();
+    if installed.is_err() {
+        INSTALLED.store(false, Ordering::Release);
+    }
+    installed
+}
+
+/// The handlers [`install`] puts in place.
+fn install_handlers() -> io::Result<()> {
     // SAFETY: SIG_DFL is a valid action. An ignored SIGALRM, which a parent
     // can leave behind, would leave the stop without its limit.
     unsafe { libc::signal(libc::SIGALRM, libc::SIG_DFL) };
@@ -140,6 +158,12 @@ mod tests {
         match what.as_str() {
             "stops" => {}
             "second" => raise(libc::SIGINT),
+            // A later install (the sharded loop's, once XDP is open) must
+            // not undo the first signal's reset to the default action.
+            "installed again" => {
+                install().unwrap();
+                raise(libc::SIGINT);
+            }
             "too slow" => {
                 // SAFETY: as above.
                 unsafe { libc::alarm(1) };
@@ -155,6 +179,7 @@ mod tests {
         for (what, killed_by) in [
             ("stops", None),
             ("second", Some(libc::SIGINT)),
+            ("installed again", Some(libc::SIGINT)),
             ("too slow", Some(libc::SIGALRM)),
         ] {
             let out = std::process::Command::new(std::env::current_exe().unwrap())

@@ -149,6 +149,7 @@ fn test_all_existing_control_cmd_variants_round_trip() {
             peer: "node123".to_string(),
         },
         ControlCmd::GetXdpStatus,
+        ControlCmd::GetNatStatus,
         ControlCmd::SetXdpMode {
             mode: "native".to_string(),
         },
@@ -199,6 +200,7 @@ fn test_all_existing_control_response_variants_round_trip() {
                 last_answer_ms_ago: Some(1_500),
             }],
             netmap_key: Some("ab".repeat(32)),
+            nat: None,
             routes_not_installed: vec![yip_proto::control::RouteNotInstalled {
                 route: "0.0.0.0/0".into(),
                 reason: "why".into(),
@@ -207,6 +209,8 @@ fn test_all_existing_control_response_variants_round_trip() {
             device_name: Some("laptop".to_string()),
             network_name: Some("yip".to_string()),
             dns_suffix: Some("internal".to_string()),
+            dns_enabled: Some(true),
+            dns_served: Some(true),
         },
         ControlResponse::ListPeers {
             ok: true,
@@ -228,6 +232,7 @@ fn test_all_existing_control_response_variants_round_trip() {
                 fec_ratio_pct: 12,
                 cert_status: "CA valid".to_string(),
                 allowed_ips: vec!["10.42.0.3/32".to_string()],
+                path: None,
                 name: Some("peer-3".to_string()),
                 name_source: Some("local_alias".to_string()),
                 name_collision: false,
@@ -255,15 +260,14 @@ fn test_all_existing_control_response_variants_round_trip() {
             ok: true,
             preset: "adaptive".to_string(),
             redundancy_pct: 12,
-            data_shards: 10,
-            parity_shards: 2,
             total_symbols_tx: 500,
             recovered_symbols_rx: 20,
             unrecoverable_burst_drops: 0,
-            loss_recovery_rate_pct: 99.5,
+            loss_recovery_rate_pct: Some(99.5),
             adaptive: Some(yip_proto::control::FecAdaptiveStatus {
                 source_symbols_tx: 400,
                 repair_symbols_tx: 100,
+                retransmits_tx: Some(3),
                 bulk_raw_loss_pct: 1.5,
                 bulk_proactive: true,
                 retransmit_symbols_tx: 7,
@@ -281,6 +285,7 @@ fn test_all_existing_control_response_variants_round_trip() {
             decoy_packets_tx: 5,
             decoy_bytes_tx: 300,
             padding_ratio_pct: 16.6,
+            shard_note: Some("partly active".to_string()),
         },
         ControlResponse::Routes {
             ok: true,
@@ -331,8 +336,8 @@ fn test_all_existing_control_response_variants_round_trip() {
             cidrs: vec!["10.0.0.0/8".to_string()],
             domains: vec!["corp.internal".to_string()],
             apps: vec!["slack".to_string()],
-            bypassed_packets: 50,
-            bypassed_bytes: 5000,
+            blocked_packets: 50,
+            blocked_bytes: 5000,
             overlay_packets: 100,
             overlay_bytes: 15000,
         },
@@ -393,12 +398,13 @@ fn test_all_existing_control_response_variants_round_trip() {
             attached_mode: "generic".to_string(),
             zero_copy_supported: false,
             prog_id: Some(123),
+            inactive_reason: Some("xdp set native left nothing attached".to_string()),
             queues_count: 2,
             hardware_offload_queues: vec![],
             umem_slabs: 1,
             umem_chunk_size: 2048,
             umem_total_chunks: 1024,
-            umem_free_chunks: 512,
+            umem_free_chunks: Some(512),
             fill_ring_drops: 0,
             rx_ring_drops: 0,
             tx_ring_drops: 0,
@@ -686,6 +692,7 @@ fn test_peer_state_and_peer_stats_serde() {
         fec_ratio_pct: 10,
         cert_status: "CA valid".to_string(),
         allowed_ips: Vec::new(),
+        path: None,
         name: None,
         name_source: None,
         name_collision: false,
@@ -862,6 +869,54 @@ fn fec_status_without_adaptive_block_still_parses() {
         ControlResponse::FecStatus { adaptive, .. } => assert_eq!(adaptive, None),
         other => panic!("expected FecStatus, got {other:?}"),
     }
+}
+
+/// #560: with nothing measured the recovery rate is `null`, not 100%, and
+/// the response still parses as FEC status rather than another variant.
+#[test]
+fn fec_status_with_no_measured_recovery_rate_is_null() {
+    let resp = ControlResponse::FecStatus {
+        ok: true,
+        preset: "adaptive".to_string(),
+        redundancy_pct: 12,
+        total_symbols_tx: 0,
+        recovered_symbols_rx: 0,
+        unrecoverable_burst_drops: 0,
+        loss_recovery_rate_pct: None,
+        adaptive: None,
+    };
+    let json = serde_json::to_string(&resp).unwrap();
+    assert!(json.contains(r#""loss_recovery_rate_pct":null"#), "{json}");
+    assert!(!json.contains("data_shards"), "{json}");
+    assert_eq!(
+        serde_json::from_str::<ControlResponse>(&json).unwrap(),
+        resp
+    );
+}
+
+/// #560: an XDP status with unmeasured free chunks says so (`null`).
+#[test]
+fn xdp_status_free_chunks_may_be_unknown() {
+    let json = r#"{"ok":true,"interface":"eth0","mode":"auto","bound_mode":"copy","attached_mode":"generic","zero_copy_supported":false,"prog_id":null,"queues_count":1,"hardware_offload_queues":[],"umem_slabs":1,"umem_chunk_size":4096,"umem_total_chunks":4096,"umem_free_chunks":null,"fill_ring_drops":0,"rx_ring_drops":0,"tx_ring_drops":0,"completion_ring_drops":0,"rx_packets":0,"tx_packets":0,"rx_bytes":0,"tx_bytes":0}"#;
+    match serde_json::from_str::<ControlResponse>(json).unwrap() {
+        ControlResponse::XdpStatus {
+            umem_free_chunks, ..
+        } => assert_eq!(umem_free_chunks, None),
+        other => panic!("parsed as {other:?}"),
+    }
+}
+
+/// #559: split-tunnel counters are named for what happens to the packets
+/// (`blocked_*`, dropped); a pre-0.3.0 daemon's `bypassed_*` still parses.
+#[test]
+fn split_tunnel_counters_read_the_old_bypassed_names() {
+    let old = r#"{"blocked_packets":0,"blocked_bytes":0,"overlay_packets":3,"overlay_bytes":4}"#;
+    let t: yip_proto::metrics::SplitTunnelTelemetry = serde_json::from_str(old).unwrap();
+    assert_eq!(t.overlay_packets, 3);
+    let older =
+        r#"{"bypassed_packets":1,"bypassed_bytes":2,"overlay_packets":3,"overlay_bytes":4}"#;
+    let t: yip_proto::metrics::SplitTunnelTelemetry = serde_json::from_str(older).unwrap();
+    assert_eq!((t.blocked_packets, t.blocked_bytes), (1, 2));
 }
 
 #[test]

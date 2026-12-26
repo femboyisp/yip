@@ -202,7 +202,8 @@ impl DfClearCache {
 ///
 /// # Errors
 ///
-/// A failed `sendto` other than a full buffer, or `Unsupported` off Linux.
+/// A failed `sendto`, or `Unsupported` off Linux. The caller drops the datagram
+/// ([`crate::send_error::note_dropped`]).
 pub fn send_df_clear(fd: std::os::fd::RawFd, bytes: &[u8], dst: SocketAddr) -> io::Result<()> {
     #[cfg(target_os = "linux")]
     {
@@ -237,11 +238,7 @@ pub fn send_df_clear(fd: std::os::fd::RawFd, bytes: &[u8], dst: SocketAddr) -> i
         };
         let err = (rc == -1).then(io::Error::last_os_error);
         set(probe);
-        match err {
-            Some(e) if is_dropped_send(&e) => Ok(()),
-            Some(e) => Err(e),
-            None => Ok(()),
-        }
+        err.map_or(Ok(()), Err)
     }
     #[cfg(not(target_os = "linux"))]
     {
@@ -270,16 +267,6 @@ fn df_option(dst: SocketAddr) -> (libc::c_int, libc::c_int, libc::c_int, libc::c
             libc::IP_PMTUDISC_PROBE,
         ),
     }
-}
-
-/// A failed send dropped like a lost datagram: a full send buffer, or one
-/// still too large for the local interface.
-#[cfg(target_os = "linux")]
-fn is_dropped_send(e: &io::Error) -> bool {
-    matches!(
-        e.raw_os_error(),
-        Some(libc::EAGAIN | libc::ENOBUFS | libc::EMSGSIZE)
-    )
 }
 
 /// The MTU of the local interface that traffic to `dst` leaves by: the
@@ -560,25 +547,6 @@ mod tests {
         );
     }
 
-    /// A full buffer, or a datagram still too large, is dropped like a lost
-    /// one; anything else is an error.
-    #[cfg(target_os = "linux")]
-    #[test]
-    fn dropped_sends_are_the_transient_ones() {
-        for errno in [libc::EAGAIN, libc::ENOBUFS, libc::EMSGSIZE] {
-            assert!(
-                is_dropped_send(&io::Error::from_raw_os_error(errno)),
-                "{errno}"
-            );
-        }
-        for errno in [libc::EBADF, libc::ENETUNREACH, libc::EINVAL] {
-            assert!(
-                !is_dropped_send(&io::Error::from_raw_os_error(errno)),
-                "{errno}"
-            );
-        }
-    }
-
     /// A DF-clear send to an IPv6 destination leaves the socket's IPv6 side
     /// not fragmenting afterwards.
     #[cfg(target_os = "linux")]
@@ -601,9 +569,10 @@ mod tests {
         // A send that fails outright is an error.
         let err = send_df_clear(-1, b"x", rx.local_addr().unwrap()).unwrap_err();
         assert_eq!(err.raw_os_error(), Some(libc::EBADF));
-        // One too large for any datagram (EMSGSIZE) is dropped, not an error.
-        send_df_clear(tx.as_raw_fd(), &vec![0u8; 70_000], rx.local_addr().unwrap())
-            .expect("dropped");
+        // So is one too large for any datagram.
+        let big = vec![0u8; 70_000];
+        let err = send_df_clear(tx.as_raw_fd(), &big, rx.local_addr().unwrap()).unwrap_err();
+        assert_eq!(err.raw_os_error(), Some(libc::EMSGSIZE));
         assert!(crate::is_no_fragment(&tx).unwrap());
     }
 }

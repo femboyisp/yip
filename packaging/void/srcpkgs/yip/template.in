@@ -36,6 +36,8 @@ do_install() {
 	for b in yipd yip-ca yip-rendezvous yip-ctrl; do
 		vbin "$b"
 	done
+	# yipd runs as the control client when called as yipctl.
+	ln -s yipd "$DESTDIR/usr/bin/yipctl"
 	vinstall example.config 644 usr/share/yip
 	vdoc README.md
 	vlicense LICENSE

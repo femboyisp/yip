@@ -270,10 +270,13 @@ How the services start depends on the distro:
 
 - **Alpine:** OpenRC's `rc-service`.
 - **Void:** runit's `runsvdir`.
-- **Debian, Ubuntu, Fedora:** `systemd-analyze verify` on each unit, then the
-  unit's `ExecStart` run in the foreground as the unit would: its
+- **Debian, Ubuntu, Fedora, Arch:** `systemd-analyze verify` on each unit,
+  then the unit's `ExecStart` run in the foreground as the unit would: its
   `EnvironmentFile`, `User`/`Group`, `UMask` and `RuntimeDirectory`.
-- **Arch:** file checks only.
+
+Once `yipd` runs, its control socket must be `0660 root:yip`, and `yipctl
+status` must work as root and as a member of `yip` and be refused for anyone
+else.
 
 On Alpine and Void the services are left running and the package removed:
 removal must stop them all.
@@ -295,12 +298,19 @@ No test container boots an init system or runs privileged. Each runs with
 only `/dev/net/tun`, the `NET_ADMIN`, `BPF` and `IPC_LOCK` capabilities, and
 an unlimited memlock limit.
 
-`openwrt/test-openwrt.sh` installs the OpenWrt packages in the OpenWrt rootfs
-image. procd cannot run there, so it checks the files and the init scripts
-and starts `yip-rendezvous` (and for the upgrade, `yipd`) in the foreground.
-On upgrade, opkg (24.10) runs the installed init script's `stop` (with
-`PKG_UPGRADE=1`) and then `start`; apk (25.12) runs only `start` (both seen
-with a stub init script). yip's init scripts skip that `stop`, which the
-test checks, and procd keeps an unchanged instance (which the container
-cannot show). On 24.10 the upgrade from v0.2.1 runs v0.2.1's init script,
-which has no such skip, so that one upgrade restarts the services.
+`openwrt/test-openwrt.sh` installs the OpenWrt packages in the OpenWrt
+rootfs image. procd cannot run there, so it checks the files and the init
+scripts and starts `yip-rendezvous` (and for the upgrade, `yipd`) in the
+foreground. On upgrade, opkg (24.10) runs the installed init script's `stop`
+(with `PKG_UPGRADE=1`) and then `start`; apk (25.12) runs only `start` (both
+seen with a stub init script). yip's init scripts skip that `stop`, and
+yipd's also skips `start` while procd runs the service (procd restarts an
+instance whose command changed); the test checks both with a stand-in
+`ubus`, and runs `start_service` with procd stubbed to check the command for
+the default control socket, a custom one and `none`. procd keeping an
+unchanged instance cannot be shown in the container. On 24.10 the upgrade
+from v0.2.1 runs v0.2.1's init script, which has no such skip, so that one
+upgrade restarts the services. The install runs over a `/usr/bin/yipctl`
+made by hand (a link), and each upgrade over a link to `yipd`, a regular
+file and a link elsewhere: the package must take it over, and `yipd` keep
+running.

@@ -280,6 +280,8 @@ for bin in $INSTALL_BINS; do
     $SUDO chmod 0755 "$BINDIR/$bin.new"
     $SUDO mv -f "$BINDIR/$bin.new" "$BINDIR/$bin"
 done
+# yipd runs as the control client when called as yipctl.
+$SUDO ln -sf yipd "$BINDIR/yipctl"
 
 # --- 6. Configuration Seeding ---
 echo "Seeding configuration into ${CONFDIR}..."

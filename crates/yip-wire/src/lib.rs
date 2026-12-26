@@ -173,6 +173,20 @@ impl Codec {
         Self { auth_key, hp_key }
     }
 
+    /// Whether `datagram`'s header, unmasked with this codec's key, names
+    /// `conn_tag`: a cheap way to tell whose it is, whatever its length. It
+    /// authenticates nothing.
+    pub fn names_conn_tag(&self, datagram: &[u8], conn_tag: u64) -> bool {
+        if datagram.len() < MIN_FRAME {
+            return false;
+        }
+        let mask = header_mask(&self.hp_key, &datagram[datagram.len() - TAG_LEN..]);
+        let mut named = [0u8; 8];
+        named.copy_from_slice(&datagram[..8]);
+        xor_in_place(&mut named, &mask);
+        u64::from_be_bytes(named) == conn_tag
+    }
+
     /// Authenticate, deprotect, and parse a datagram into a borrowed [`FrameRef`].
     ///
     /// Verifies authentication completely on the stack and borrows the payload slice
@@ -544,6 +558,35 @@ mod tests {
         assert_eq!(object_id, frame.object_id);
         assert_eq!(payload_id, frame.payload_id);
         assert_eq!(flags, frame.flags);
+    }
+
+    #[test]
+    fn a_header_names_its_conn_tag_only_under_its_own_key() {
+        let codec = Codec::new([1; 16], [2; 16]);
+        let frame = Frame {
+            conn_tag: 7,
+            object_id: 1,
+            payload_id: [0; 4],
+            flags: 0,
+            payload: vec![9; 100],
+        };
+        let mut wire = Vec::new();
+        codec.frame_into(&frame, &mut wire);
+        assert!(codec.names_conn_tag(&wire, 7));
+        assert!(!codec.names_conn_tag(&wire, 8));
+        assert!(!Codec::new([1; 16], [3; 16]).names_conn_tag(&wire, 7));
+        assert!(!codec.names_conn_tag(&wire[..MIN_FRAME - 1], 7));
+        wire[0] ^= 1;
+        assert!(!codec.names_conn_tag(&wire, 7));
+
+        let empty = Frame {
+            payload: Vec::new(),
+            ..frame
+        };
+        let mut wire = Vec::new();
+        codec.frame_into(&empty, &mut wire);
+        assert_eq!(wire.len(), MIN_FRAME);
+        assert!(codec.names_conn_tag(&wire, 7));
     }
 
     #[test]

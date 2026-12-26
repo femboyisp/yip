@@ -36,12 +36,14 @@ RUN apk add --no-cache ca-certificates libstdc++
 COPY --from=builder /usr/local/bin/yipd /usr/local/bin/yipd
 COPY --from=builder /usr/local/bin/yip-ca /usr/local/bin/yip-ca
 
-RUN mkdir -p /etc/yip /run/yipd
+# yipd runs as the control client when called as yipctl:
+#   docker exec <container> yipctl status
+RUN mkdir -p /etc/yip /run/yipd && ln -s yipd /usr/local/bin/yipctl
 
 VOLUME ["/etc/yip", "/run/yipd"]
 
 ENTRYPOINT ["/usr/local/bin/yipd"]
-CMD ["/etc/yip/yipd.conf"]
+CMD ["/etc/yip/yipd.conf", "--control-default", "/run/yipd/yip.sock"]
 
 # Stage 3: yip-ctrl (self-hosted coordination service). Build it with
 # --target yip-ctrl; a plain build still yields the yip-rendezvous stage below.

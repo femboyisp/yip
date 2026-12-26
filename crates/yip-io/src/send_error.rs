@@ -100,8 +100,42 @@ const LOG_INTERVAL_MS: u64 = 10_000;
 /// Errnos with a slot of their own; the rest share slot 0.
 const ERRNO_SLOTS: usize = 136;
 
-/// Datagrams dropped by failed sends since the process started.
-static DROPPED: AtomicU64 = AtomicU64::new(0);
+/// Why a datagram was not sent.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DropReason {
+    /// No room in the send buffer (or in the io_uring driver's queue, or on
+    /// an AF_XDP TX ring).
+    Buffer,
+    /// Larger than the interface takes, on a socket that does not fragment, or
+    /// than any datagram yipd sends ([`crate::MAX_WIRE_DATAGRAM`], io_uring).
+    TooBig,
+    /// Anything else: no route, network down, a firewall verdict.
+    Refused,
+}
+
+impl DropReason {
+    pub const ALL: [Self; 3] = [Self::Buffer, Self::TooBig, Self::Refused];
+
+    /// The `reason` label of the metric.
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Buffer => "buffer",
+            Self::TooBig => "too_big",
+            Self::Refused => "refused",
+        }
+    }
+
+    fn of(e: &io::Error) -> Self {
+        match e.raw_os_error() {
+            Some(libc::EAGAIN | libc::ENOBUFS) => Self::Buffer,
+            Some(libc::EMSGSIZE) => Self::TooBig,
+            _ => Self::Refused,
+        }
+    }
+}
+
+/// Datagrams dropped since the process started, by [`DropReason`].
+static DROPPED: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
 static LOG: LogLimiter = LogLimiter::new();
 
 /// One log line per errno per ten seconds, carrying the count since the last
@@ -164,21 +198,34 @@ fn log_clock_ms() -> u64 {
     u64::try_from(START.get_or_init(Instant::now).elapsed().as_millis()).unwrap_or(u64::MAX)
 }
 
-/// Count `n` datagrams dropped because sending failed with `e`, and log them:
-/// at most one line per errno every ten seconds, without addresses.
+/// Count `n` datagrams dropped for `reason`.
+#[cold]
+pub(crate) fn count_dropped(reason: DropReason, n: usize) {
+    let n = u64::try_from(n).unwrap_or(u64::MAX);
+    DROPPED[reason as usize].fetch_add(n, Ordering::Relaxed);
+}
+
+/// Count `n` datagrams dropped because sending failed with `e`. A refusal is
+/// also logged, at most one line per errno every ten seconds and without
+/// addresses. A full buffer and a datagram too large (an MTU probe, say) are
+/// part of normal operation and only counted.
 #[cold]
 pub fn note_dropped(e: &io::Error, n: usize) {
+    let reason = DropReason::of(e);
+    count_dropped(reason, n);
+    if reason != DropReason::Refused {
+        return;
+    }
     let now_ms = log_clock_ms();
     let n = u64::try_from(n).unwrap_or(u64::MAX);
-    DROPPED.fetch_add(n, Ordering::Relaxed);
     if let Some(count) = LOG.note(e.raw_os_error().unwrap_or(0), n, now_ms) {
         eprintln!("udp: {count} datagram(s) not sent and dropped: {e} (logged at most every 10 s)");
     }
 }
 
-/// Datagrams counted by [`note_dropped`] since the process started.
-pub fn dropped_total() -> u64 {
-    DROPPED.load(Ordering::Relaxed)
+/// Datagrams dropped for `reason` since the process started.
+pub fn dropped(reason: DropReason) -> u64 {
+    DROPPED[reason as usize].load(Ordering::Relaxed)
 }
 
 /// Whether a failed `UDP_SEGMENT` send may mean that GSO itself is not
@@ -246,6 +293,28 @@ pub(crate) fn probe_plain(
 /// Destinations the tests use for refused sends.
 #[cfg(test)]
 pub(crate) const REFUSED: [&str; 3] = ["127.0.0.1:0", "[::1]:9", "255.255.255.255:9"];
+
+/// A socket whose send buffer stays full, and its peer, which must be kept: a
+/// TCP connection nobody reads. TCP ignores the address and the `UDP_SEGMENT`
+/// option of a send, so the UDP send paths meet a plain `EAGAIN` on it.
+#[cfg(test)]
+pub(crate) fn full_socket() -> (std::net::TcpStream, std::net::TcpStream) {
+    use std::io::Write;
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let mut sock = std::net::TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+    let (peer, _) = listener.accept().unwrap();
+    sock.set_nonblocking(true).unwrap();
+    // Full three times in a row: the peer's buffer takes some more at first.
+    let mut full = 0;
+    while full < 3 {
+        full += 1;
+        while sock.write(&[0; 4096]).is_ok() {
+            full = 0;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    (sock, peer)
+}
 
 /// Make `sock` send without a UDP checksum (or with one again), which
 /// `UDP_SEGMENT` refuses (`EINVAL`) and a plain send does not: a socket
@@ -405,6 +474,23 @@ mod tests {
     }
 
     #[test]
+    fn drop_reasons() {
+        for (errno, reason, label) in [
+            (libc::EAGAIN, DropReason::Buffer, "buffer"),
+            (libc::ENOBUFS, DropReason::Buffer, "buffer"),
+            (libc::EMSGSIZE, DropReason::TooBig, "too_big"),
+            (libc::ENETUNREACH, DropReason::Refused, "refused"),
+        ] {
+            let e = io::Error::from_raw_os_error(errno);
+            assert_eq!(DropReason::of(&e), reason, "{errno}");
+            assert_eq!(reason.label(), label);
+            let before = dropped(reason);
+            note_dropped(&e, 5);
+            assert!(dropped(reason) >= before + 5, "{errno}");
+        }
+    }
+
+    #[test]
     fn one_log_line_per_errno_per_interval() {
         let l = LogLimiter::new();
         assert_eq!(l.note(libc::ENETUNREACH, 3, 5), Some(3));
@@ -452,13 +538,13 @@ mod tests {
             PlainProbe::TooBig
         );
         for dst in REFUSED {
-            let before = dropped_total();
+            let before = dropped(DropReason::Refused);
             assert_eq!(
                 probe_plain(fd, b"x", dst.parse().unwrap(), 4).unwrap(),
                 PlainProbe::Dropped,
                 "{dst}"
             );
-            assert!(dropped_total() >= before + 4, "{dst}");
+            assert!(dropped(DropReason::Refused) >= before + 4, "{dst}");
         }
         let null = std::fs::File::open("/dev/null").unwrap();
         let e = probe_plain(null.as_raw_fd(), b"x", ok, 4).unwrap_err();

@@ -16,7 +16,7 @@ The `yip-mesh` crate provides modular facade access to all underlying protocol c
 - **`membership`** (default): Cryptographic node identity, self-certifying IPv6 mesh addresses, certificate verification, root sets, and anti-entropy gossip.
 - **`device`**: TUN/TAP virtual network device abstractions across Linux.
 - **`io`**: High-throughput I/O engines supporting Linux `epoll` and `io_uring` with ring buffer pools.
-- **`rendezvous`**: Rendezvous and relay control protocol (node-id derivation, wire codec, server state machine). No STUN, NAT-type classification or port prediction.
+- **`rendezvous`**: Rendezvous and relay control protocol (node-id derivation, wire codec, server state machine, NAT classification probes and signed NAT observations). No STUN client.
 - **`obf`**: Steganographic wire framing, padding transforms, and timing-jitter obfuscation.
 - **`utls`**: TLS 1.3 browser mimicry and REALITY camouflage transport.
 - **`ca`**: RFC 9591 FROST threshold certificate authority signer and coordinator protocols.

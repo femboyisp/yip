@@ -28,9 +28,12 @@ pub const ECHO_PAYLOAD_LEN: usize = 18;
 /// Inner payload type for opt-in mDNS / DNS-SD mesh reflection frames (#383).
 pub const INNER_TYPE_MDNS: u8 = 0x04;
 
-// Next free inner type: 0x05, kept for BERT (#557). Every inner type above
-// must stay distinct (`inner_types_are_distinct`); a peer drops any type it
-// does not know.
+/// Inner payload type for bit error rate test negotiation (#557,
+/// [`crate::bert::msg::BertMsg`]). A peer that predates it drops the frame.
+pub const INNER_TYPE_BERT: u8 = 0x05;
+
+// Next free inner type: 0x06. Every inner type above must stay distinct
+// (`inner_types_are_distinct`); a peer drops any type it does not know.
 
 /// Minimum valid length for an encrypted control frame:
 /// 1 (packet type) + 8 (nonce) + 16 (Poly1305 tag) + 3 (inner type + payload length header).
@@ -369,10 +372,11 @@ mod tests {
             super::INNER_TYPE_ECHO_REQUEST,
             super::INNER_TYPE_ECHO_REPLY,
             super::INNER_TYPE_MDNS,
+            super::INNER_TYPE_BERT,
         ];
         let set: std::collections::BTreeSet<u8> = all.iter().copied().collect();
         assert_eq!(set.len(), all.len(), "{all:?}");
-        assert!(!all.contains(&0x05), "0x05 is kept for BERT (#557)");
+        assert!(!all.contains(&0x06), "0x06 is next free");
     }
 
     use super::*;

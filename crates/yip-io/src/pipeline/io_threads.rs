@@ -550,7 +550,7 @@ fn write_frame(tun_fd: RawFd, mut frame: &[u8], stop: &Stop) -> io::Result<bool>
     }
 }
 
-/// TUN writer: writes each packet through [`write_to_tun_with`] and a
+/// TUN writer: writes each packet through `write_to_tun_with` and a
 /// [`Coalescer`] (UDP segments coalesce when `has_uso`, as in `run_poll`),
 /// retrying on `EAGAIN`, then returns the cleared slot and wakes `back`. It
 /// parks on `wake`, which the producer wakes after each push.

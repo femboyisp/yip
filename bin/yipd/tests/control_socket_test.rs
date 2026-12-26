@@ -24,6 +24,8 @@ fn control_socket_tick_integration() {
         None,
         false,
     );
+    // `daita set` needs obf_psk (#559).
+    pm.set_obf_psk(Some([0x44; 32]));
     let handle = yipd::control::ControlHandle::bind(&socket_path).unwrap();
     pm.set_control(Some(handle), "yip-test0".into(), std::time::Instant::now());
 
@@ -115,9 +117,10 @@ fn control_socket_tick_integration() {
     assert!(line.contains("\"preset\":\"adaptive\""));
     assert!(line.contains("\"redundancy_pct\":12"));
 
-    // 6. Set FEC configuration to hostile preset with custom redundancy
+    // 6. Set a custom redundancy (#560: a fixed preset with another
+    // percentage is refused, see the dispatch tests)
     writer
-        .write_all(b"{\"cmd\":\"set_fec_config\",\"preset\":\"hostile\",\"redundancy_pct\":35}\n")
+        .write_all(b"{\"cmd\":\"set_fec_config\",\"preset\":\"custom\",\"redundancy_pct\":35}\n")
         .unwrap();
     writer.flush().unwrap();
 
@@ -264,7 +267,7 @@ fn control_socket_tick_integration() {
     // 14. Reconfigure split tunnel via set_split_tunnel (#184)
     writer
         .write_all(
-            b"{\"cmd\":\"set_split_tunnel\",\"enabled\":true,\"mode\":\"exclude\",\"cidrs\":[\"10.0.0.0/8\",\"192.168.0.0/16\"],\"domains\":[\"local\",\"corp\"]}\n",
+            b"{\"cmd\":\"set_split_tunnel\",\"enabled\":true,\"mode\":\"exclude\",\"cidrs\":[\"10.0.0.0/8\",\"192.168.0.0/16\"]}\n",
         )
         .unwrap();
     writer.flush().unwrap();
@@ -296,7 +299,8 @@ fn control_socket_tick_integration() {
     assert!(line.contains("\"enabled\":true"));
     assert!(line.contains("\"mode\":\"exclude\""));
     assert!(line.contains("\"cidrs\":[\"10.0.0.0/8\",\"192.168.0.0/16\"]"));
-    assert!(line.contains("\"domains\":[\"local\",\"corp\"]"));
+    // Domain rules are refused (#559), so none were set.
+    assert!(line.contains("\"domains\":[]"));
     assert!(pm.split_tunnel.enabled);
     assert_eq!(pm.split_tunnel.cidrs.len(), 2);
 

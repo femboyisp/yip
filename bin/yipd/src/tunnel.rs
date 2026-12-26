@@ -102,6 +102,12 @@ fn wants_vnet_hdr(use_uring: bool, transport: crate::config::TransportMode) -> b
     !use_uring && transport != crate::config::TransportMode::Quic
 }
 
+/// Whether the io_uring driver runs: asked for (`driver=uring` or
+/// `YIP_USE_URING`) and available on this kernel. Otherwise the poll driver.
+fn uses_uring(asked: bool, available: bool) -> bool {
+    asked && available
+}
+
 fn should_use_sharded(config: &Config, is_relay_tls_or_reality: bool) -> bool {
     config.transport == crate::config::TransportMode::RawUdp
         && !is_relay_tls_or_reality
@@ -421,8 +427,10 @@ pub fn run(mut config: Config) -> io::Result<()> {
         .as_deref()
         .map(|d| d.eq_ignore_ascii_case("uring"))
         .unwrap_or(false);
-    let use_uring = (driver_is_uring || std::env::var_os("YIP_USE_URING").is_some())
-        && yip_io::uring::uring_available();
+    let use_uring = uses_uring(
+        driver_is_uring || std::env::var_os("YIP_USE_URING").is_some(),
+        yip_io::uring::uring_available(),
+    );
     let want_vnet_hdr = wants_vnet_hdr(use_uring, config.transport);
     tun = TunTap::create(&config.device, device_kind, want_vnet_hdr).map_err(io::Error::other)?;
 
@@ -793,6 +801,8 @@ pub(crate) fn configure_manager(
     // Enable anti-DPI obfuscation (3a) when the network `obf_psk` is configured.
     // `None` leaves the manager on the byte-identical 2a/2b/2c plaintext path.
     manager.set_obf_psk(config.obf_psk);
+    // What `yipctl daita set` is checked against (#559).
+    manager.set_transport_mode(config.transport);
     // quinn sizes QUIC datagrams itself: the raw-path MTU checks (#536,
     // #538) do not apply.
     manager.set_blackhole_check(config.transport != crate::config::TransportMode::Quic);
@@ -826,14 +836,16 @@ pub(crate) fn configure_manager(
         config.network_name.clone(),
         config.dns_suffix.clone(),
     );
-    // Opt-in idle cover traffic (3b Task 4): a no-op unless obf is also on
-    // (`PeerManager::tick_dispatch` gates cover emission on both).
     if let Some(allow) = config.allow_plaintext_gossip {
         manager.allow_plaintext_gossip = allow;
     }
-    manager.set_cover_traffic_ms(config.cover_traffic_ms);
+    manager.set_bert_policy(config.bert);
+    manager.set_bert_bind(config.listen);
     manager.set_kem(config.kem);
     manager.set_learn_address(config.learn_address);
+    manager.set_nat_port_prediction(config.nat_port_prediction);
+    // Carries the legacy `cover_traffic_ms` too (folded in at parse): idle
+    // cover traffic, a no-op unless obf is also on (`tick_dispatch`).
     manager.set_traffic_defense(config.traffic_defense.clone());
     manager.set_cert_override(config.cert_override.clone());
     manager.set_accept_dns(config.accept_dns);
@@ -904,9 +916,8 @@ pub(crate) fn configure_manager(
     if owns_membership {
         manager.set_reload_signal(Some(&crate::peer_manager::SIGHUP));
     }
-    if let Some(mtu) = config.mtu {
-        manager.set_mtu(mtu);
-    }
+    // The MTU the device was given, also when the config names none.
+    manager.set_mtu(config.mtu.unwrap_or(DEFAULT_TUN_MTU));
     if let Some(fec) = config.fec {
         manager.set_fec_config(fec);
     }
@@ -1020,6 +1031,17 @@ mod tests {
         assert!(!super::wants_vnet_hdr(false, Quic));
         assert!(!super::wants_vnet_hdr(true, RawUdp));
         assert!(!super::wants_vnet_hdr(true, Quic));
+    }
+
+    /// The uring driver runs only when asked for and available: a kernel
+    /// with io_uring does not move a node that did not ask off the poll
+    /// driver, and one without it keeps a node that asked on poll.
+    #[test]
+    fn the_uring_driver_runs_only_when_asked_for_and_available() {
+        assert!(super::uses_uring(true, true));
+        assert!(!super::uses_uring(false, true));
+        assert!(!super::uses_uring(true, false));
+        assert!(!super::uses_uring(false, false));
     }
 
     /// A `device_name=` this node may not use stops the start, whatever

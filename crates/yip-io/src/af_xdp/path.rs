@@ -36,6 +36,7 @@ use super::ring::{ring_layout_fits, ConsRing, MappedRegion, ProdRing};
 use super::{BindOpts, UmemPool, UmemPoolConfig, XdpStatistics, XskBindMode, XskSocket};
 use crate::batch::ReceivedDatagram;
 use crate::poll::{EgressDatagram, GsoScratch};
+use crate::send_error::{count_dropped, DropReason};
 use crate::MAX_WIRE_DATAGRAM;
 
 /// Bytes the kernel reserves at the front of each RX chunk in copy mode
@@ -151,6 +152,18 @@ pub struct XskQueue {
     /// How long the kernel has held its oldest TX chunk, for the
     /// no-progress stall (a driver that stopped completing).
     tx_age: TxAge,
+    /// When the TX ring last moved: a completion came back, or frames went
+    /// onto a ring with nothing outstanding. The shard loop spins on the ring
+    /// only for [`TX_SPIN`] after that.
+    tx_moved: Option<std::time::Instant>,
+    /// Frames copy mode took off the ring and dropped (`EBUSY` from the
+    /// kick: the device refused them), by first chunk, whose completions
+    /// are still to be reaped: those completions are not counted as sent
+    /// ([`Self::note_kick`]).
+    tx_dropped: Vec<u64>,
+    /// Dropped frames whose completion could not be told apart: as many
+    /// completions after them are counted neither in packets nor in bytes.
+    tx_drop_unmatched: u64,
     /// The stall and recovery notes for the shard loop to print.
     tx_notes: TxNotes,
     /// After a write-off ([`Self::probe_stall`]): one frame at a time goes
@@ -308,7 +321,7 @@ impl TxAge {
 pub enum TxStallCause {
     /// A hard error from the TX kick (the link down, the device gone).
     KickError(String),
-    /// The kernel held a chunk past [`TX_NO_PROGRESS`] and a nudge.
+    /// The kernel held a chunk past `TX_NO_PROGRESS` and a nudge.
     NoProgress,
 }
 
@@ -378,6 +391,14 @@ impl TxNotes {
     }
 }
 
+/// How long the shard loop spins (`wait(0)`) on frames the TX ring holds
+/// while no completion comes back. A ring that drains (copy mode completes
+/// inside the kick, zero copy within microseconds) makes progress well within
+/// this; past it the loop sleeps its normal timeout between kicks instead of
+/// using a whole core until [`TX_NO_PROGRESS`] stalls the ring (a link that
+/// went down without a kick error).
+const TX_SPIN: std::time::Duration = std::time::Duration::from_millis(2);
+
 /// The AF_XDP TX kick: a zero-length, non-blocking `sendto` on `fd`.
 fn kick_sendto(fd: RawFd) -> io::Result<()> {
     // SAFETY: a zero-length sendto with no buffer and no address is the
@@ -406,6 +427,21 @@ fn kick_retryable(e: &io::Error) -> bool {
         e.raw_os_error(),
         Some(libc::EAGAIN | libc::EBUSY | libc::ENOBUFS | libc::EINTR)
     )
+}
+
+/// Whether frames on a TX ring that last moved at `since` are still worth a
+/// spin at `now`: for [`TX_SPIN`] after it moved.
+fn spin_worthy(since: Option<std::time::Instant>, now: std::time::Instant) -> bool {
+    since.is_none_or(|s| now.saturating_duration_since(s) < TX_SPIN)
+}
+
+/// Whether a retryable kick error `e` means the kernel took one frame off
+/// the TX ring and dropped it. Copy mode answers `EBUSY` when the device
+/// refused the frame (`NET_XMIT_DROP`: the link is down or has no carrier);
+/// the frame is completed all the same, not sent. In zero-copy mode the kick
+/// only wakes the driver, and `EBUSY` from it drops nothing.
+fn kick_dropped_frame(e: &io::Error, zero_copy: bool) -> bool {
+    !zero_copy && e.raw_os_error() == Some(libc::EBUSY)
 }
 
 /// Whether a stall ending at `until` still holds at `now`; it ends at `until`.
@@ -449,7 +485,8 @@ struct Done {
     packets: u64,
     bytes: u64,
     /// Staged frames the TX ring had no room for, dropped (their chunks
-    /// back in the pool) and counted under `tx_errors`.
+    /// back in the pool) and counted under `tx_errors`, and in
+    /// `yip_udp_send_dropped_total` as `buffer`.
     /// [`XskQueue::stage_tx`] checks the room, so this stays 0; it is
     /// counted, not asserted, so a release build shows it.
     unsent: u64,
@@ -712,6 +749,9 @@ impl XskQueue {
             zero_copy,
             stalled_until: None,
             tx_age: TxAge::default(),
+            tx_moved: None,
+            tx_dropped: Vec::new(),
+            tx_drop_unmatched: 0,
             tx_notes: TxNotes::default(),
             probing: false,
             tx_lost: vec![false; half * 2],
@@ -755,6 +795,21 @@ impl XskQueue {
     /// Whether the socket was bound with `XDP_USE_NEED_WAKEUP`.
     pub fn need_wakeup(&self) -> bool {
         self.need_wakeup
+    }
+
+    /// UMEM chunks holding no frame (#564): free for sending (`tx_free`),
+    /// waiting to go on the fill ring (`fill_pending`), or on the fill ring
+    /// and not yet taken by the kernel. A chunk the kernel has taken from
+    /// the fill ring (filled, or posted to the NIC in zero-copy mode), one on
+    /// the RX ring, and one being sent (staged, on the TX ring or awaiting
+    /// completion) is not free.
+    ///
+    /// The RX side is capped at the receive pool: a kernel that hands over
+    /// descriptors for chunks still on the fill ring would otherwise have
+    /// those chunks counted twice (pending and on the ring).
+    pub fn free_chunks(&mut self) -> usize {
+        let rx = self.fill_pending.len() + self.fill.outstanding() as usize;
+        self.tx_free.len() + rx.min(self.rx_pool)
     }
 
     /// The longest frame one TX descriptor chain carries: a chunk, or
@@ -834,14 +889,24 @@ impl XskQueue {
                     Some(&TX_CONT) | None => {}
                     Some(&b) => {
                         frames += 1;
-                        done.packets += 1;
-                        done.bytes += u64::from(b);
+                        if let Some(i) = self.tx_dropped.iter().position(|&d| d == a) {
+                            // Completed, but the device dropped it.
+                            self.tx_dropped.swap_remove(i);
+                        } else if self.tx_drop_unmatched > 0 {
+                            // A drop whose frame was not found: this one
+                            // stands in for it (its bytes approximate).
+                            self.tx_drop_unmatched -= 1;
+                        } else {
+                            done.packets += 1;
+                            done.bytes += u64::from(b);
+                        }
                     }
                 }
                 self.tx_free.push(a);
             }
         }
         if descs != 0 {
+            self.tx_moved = Some(std::time::Instant::now());
             self.tx_age.complete(descs, frames);
             self.probing = false;
             self.all_lost_noted = false;
@@ -956,19 +1021,31 @@ impl XskQueue {
             let room = self.tx.free(want as u32) as usize;
             // stage_tx never stages more than the ring has room for; if it
             // ever did, push whole frames only, never part of a chain, and
-            // count the frames left over as dropped (under `tx_errors`).
+            // count the frames left over as dropped (under `tx_errors`, and
+            // in `yip_udp_send_dropped_total`).
             let take = chain::whole_frames(&self.tx_pending, room);
+            let was_idle = self.tx.outstanding() == 0;
             let n = self.tx.push_batch(&self.tx_pending[..take]);
             debug_assert_eq!(n, take);
             let frames = self.tx_pending[..take]
                 .iter()
                 .filter(|d| d.options & XDP_PKT_CONTD == 0)
                 .count();
-            self.tx_age
-                .submit(take as u64, frames as u64, std::time::Instant::now());
+            let now = std::time::Instant::now();
+            self.tx_age.submit(take as u64, frames as u64, now);
+            // New frames on a ring that was stuck already do not make it
+            // worth a spin again; on an idle one they do.
+            if take != 0 && was_idle {
+                self.tx_moved = Some(now);
+            }
+            let mut unsent = 0;
             for d in self.tx_pending.drain(take..) {
-                done.unsent += u64::from(d.options & XDP_PKT_CONTD == 0);
+                unsent += usize::from(d.options & XDP_PKT_CONTD == 0);
                 self.tx_free.push(d.addr);
+            }
+            if unsent != 0 {
+                done.unsent += unsent as u64;
+                count_dropped(DropReason::Buffer, unsent);
             }
             self.tx_pending.clear();
         }
@@ -990,7 +1067,10 @@ impl XskQueue {
                 }
                 match (self.kick)(self.sock.fd()) {
                     Ok(()) => {}
-                    Err(e) if kick_retryable(&e) => self.reap_completions(done),
+                    Err(e) if kick_retryable(&e) => {
+                        self.note_kick(&e);
+                        self.reap_completions(done);
+                    }
                     Err(e) => {
                         // The device is gone or down (ENETDOWN, ENXIO): stop
                         // kicking and staging for a while instead of spinning.
@@ -1035,9 +1115,11 @@ impl XskQueue {
         match self.tx_age.verdict(now) {
             TxProgress::Fine => false,
             TxProgress::Nudge => {
-                // Its result is the next check's business: a hard error
-                // shows up on the next kick.
-                let _ = (self.kick)(self.sock.fd());
+                // A hard error is the next check's business: it shows up on
+                // the next kick. A frame the device dropped is noted now.
+                if let Err(e) = (self.kick)(self.sock.fd()) {
+                    self.note_kick(&e);
+                }
                 self.reap_completions(done);
                 false
             }
@@ -1074,7 +1156,10 @@ impl XskQueue {
                 self.hard_stall(now, &e);
                 Err(e)
             }
-            _ => {
+            r => {
+                if let Err(e) = r {
+                    self.note_kick(&e);
+                }
                 self.reap_completions(done);
                 // The kernel took everything off the ring and still holds
                 // chunks it will not complete: write them off, and let one
@@ -1086,6 +1171,59 @@ impl XskQueue {
                 Ok(())
             }
         }
+    }
+
+    /// A retryable kick error `e`: if it says the kernel dropped a frame
+    /// ([`kick_dropped_frame`]), that datagram is counted and logged as a
+    /// failed send ([`crate::send_error::note_dropped`], as the UDP socket
+    /// paths do), once per refused kick, and one completion is left out of
+    /// both packets and bytes.
+    ///
+    /// Which completion: the kernel's copy-mode send stops at the frame the
+    /// device refused and frees it before the kick returns, which completes
+    /// it, so it is the newest completion ([`Self::newest_completed_frame`]).
+    /// The TX consumer index cannot say which frame it was: the kernel does
+    /// not publish it on that path (5.15 to 6.16 never there; 6.17 and later
+    /// only when the same kick sent an earlier frame). On 6.17 and later the
+    /// newest completion is the refused frame unless another one lands in
+    /// between; before 6.17 the kernel wrote completion addresses when it
+    /// took a frame, so with earlier frames still in flight (a real driver,
+    /// not a link without carrier) the newest published one can be one of
+    /// those, and the bytes left out are that frame's. No frame found: the
+    /// next completion stands in. A frame the kernel sends and drops from
+    /// inside `epoll` (copy mode with need-wakeup) is not seen here at all,
+    /// so these counts are a best view, not exact.
+    fn note_kick(&mut self, e: &io::Error) {
+        if !kick_dropped_frame(e, self.zero_copy) {
+            return;
+        }
+        crate::send_error::note_dropped(e, 1);
+        match self.newest_completed_frame() {
+            Some(a) if self.tx_dropped.len() < self.tx_pool => self.tx_dropped.push(a),
+            _ => {
+                self.tx_drop_unmatched = (self.tx_drop_unmatched + 1).min(self.tx_pool as u64);
+            }
+        }
+    }
+
+    /// The first chunk of the newest frame on the completion ring not yet
+    /// reaped, walking back over its continuation chunks (the kernel writes
+    /// a frame's chunks in order); `None` when there is none, it is a
+    /// written-off chunk, or an earlier drop has claimed it.
+    fn newest_completed_frame(&mut self) -> Option<u64> {
+        for back in 0..self.tx_pool as u32 {
+            let a = self.comp.newest(back)? & self.chunk_mask;
+            let i = self.chunk_index(a);
+            if self.tx_lost.get(i) == Some(&true) {
+                return None;
+            }
+            match self.tx_payload.get(i) {
+                Some(&TX_CONT) => continue,
+                Some(_) if !self.tx_dropped.contains(&a) => return Some(a),
+                _ => return None,
+            }
+        }
+        None
     }
 
     /// Give up on the chunks the kernel holds ([`TxAge::write_off`]), mark
@@ -1145,7 +1283,25 @@ impl XskQueue {
         // A stalled ring is not backlog: the shard must not spin on it.
         !self.stalled() && self.tx.outstanding() != 0
     }
+
+    /// [`Self::tx_outstanding`], and worth spinning on at `now`: the ring
+    /// moved within the last [`TX_SPIN`]. A ring that stopped moving (the
+    /// link went down without a kick error) is still kicked by
+    /// [`XdpPath::service`] each time the loop wakes, just not in a spin.
+    fn tx_spin_worthy(&mut self, now: std::time::Instant) -> bool {
+        self.tx_outstanding() && spin_worthy(self.tx_moved, now)
+    }
 }
+
+/// A shard's free-chunk gauge before its open path has published (#564).
+pub const FREE_UNPUBLISHED: u64 = u64::MAX;
+/// [`XdpCounters::program_state`]: not checked (or the check failed).
+pub const PROGRAM_UNKNOWN: u8 = 0;
+/// [`XdpCounters::program_state`]: the open program is attached.
+pub const PROGRAM_ATTACHED: u8 = 1;
+/// [`XdpCounters::program_state`]: the open program is not attached any
+/// more (detached from outside, or the interface is gone).
+pub const PROGRAM_GONE: u8 = 2;
 
 /// Counters for the AF_XDP path, shared by every shard.
 #[derive(Debug, Default)]
@@ -1178,10 +1334,14 @@ pub struct XdpCounters {
     pub tx_ring_full: AtomicU64,
     /// Of `tx_kernel`: datagrams whose frame could not be built.
     pub tx_build_errors: AtomicU64,
-    /// Failed sends: a hard error kicking the TX ring, or the kernel socket
-    /// refusing a batch (`sendmmsg`/GSO), counted per failed call; and
+    /// Failed sends: a hard error kicking the TX ring, or a kernel-socket
+    /// send (`sendmmsg`/GSO) failing because the socket itself is unusable,
+    /// counted per failed call (a datagram the kernel socket refuses for
+    /// any other reason, such as no route, is dropped and counted only in
+    /// `yip_udp_send_dropped_total`, see [`crate::send_error`]); and
     /// staged frames the TX ring turned out to have no room for, counted per
-    /// frame (dropped; never expected: staging checks the room); and the
+    /// frame (dropped, so in `yip_udp_send_dropped_total` too, as
+    /// `buffer`; never expected: staging checks the room); and the
     /// datagrams left on a TX ring that stopped completing without an error
     /// (stalled after `TX_NO_PROGRESS`), counted once per stall.
     pub tx_errors: AtomicU64,
@@ -1207,6 +1367,15 @@ pub struct XdpCounters {
     pub rx_bad_checksum: AtomicU64,
     /// Kernel `XDP_STATISTICS`, summed per shard (index = shard).
     pub kernel: Vec<[AtomicU64; 6]>,
+    /// What sockets closed since (a mode change, #564) had counted, in
+    /// [`Self::kernel`] order, so the totals never go back.
+    pub kernel_closed: [AtomicU64; 6],
+    /// Free UMEM chunks of each shard's sockets ([`XskQueue::free_chunks`]),
+    /// as last published: a gauge, not a counter.
+    pub free_chunks: Vec<AtomicU64>,
+    /// Whether the open program is still attached (see
+    /// [`Self::program_state`]); checked from outside the data path.
+    pub program: std::sync::atomic::AtomicU8,
 }
 
 impl XdpCounters {
@@ -1214,13 +1383,45 @@ impl XdpCounters {
     pub fn new(shards: usize) -> Self {
         Self {
             kernel: (0..shards).map(|_| Default::default()).collect(),
+            free_chunks: (0..shards).map(|_| AtomicU64::new(0)).collect(),
             ..Default::default()
         }
     }
 
-    /// Kernel drop counters summed over every shard's sockets.
+    /// Whether the open program is still attached, as last checked
+    /// ([`PROGRAM_UNKNOWN`], [`PROGRAM_ATTACHED`] or [`PROGRAM_GONE`]).
+    pub fn program_state(&self) -> u8 {
+        self.program.load(Ordering::Relaxed)
+    }
+
+    /// Record whether the open program is still attached (#564).
+    pub fn set_program_state(&self, state: u8) {
+        self.program.store(state, Ordering::Relaxed);
+    }
+
+    /// Whether these counters have a slot for each of `shards` shards.
+    pub fn covers(&self, shards: usize) -> bool {
+        self.kernel.len() >= shards && self.free_chunks.len() >= shards
+    }
+
+    /// Free UMEM chunks summed over every shard's sockets, as last
+    /// published; `None` until every open path has published once.
+    pub fn free_chunks_total(&self) -> Option<u64> {
+        self.free_chunks
+            .iter()
+            .map(|f| f.load(Ordering::Relaxed))
+            .try_fold(0u64, |sum, v| {
+                (v != FREE_UNPUBLISHED).then(|| sum.saturating_add(v))
+            })
+    }
+
+    /// Kernel drop counters summed over every shard's sockets, open and
+    /// closed.
     pub fn kernel_totals(&self) -> XdpStatistics {
         let mut t = [0u64; 6];
+        for (acc, v) in t.iter_mut().zip(self.kernel_closed.iter()) {
+            *acc += v.load(Ordering::Relaxed);
+        }
         for s in &self.kernel {
             for (acc, v) in t.iter_mut().zip(s.iter()) {
                 *acc += v.load(Ordering::Relaxed);
@@ -1287,6 +1488,8 @@ pub struct XdpPath {
     fallback: Vec<EgressDatagram>,
     rx_descs: Vec<libc::xdp_desc>,
     rr: usize,
+    /// Set by [`Self::drain`]: new sends go on the kernel socket.
+    draining: bool,
 }
 
 /// What a shard takes from the netlink thread.
@@ -1321,7 +1524,11 @@ impl XdpPath {
         counters: Arc<XdpCounters>,
         shard: usize,
     ) -> Self {
+        if let Some(f) = counters.free_chunks.get(shard) {
+            f.store(FREE_UNPUBLISHED, Ordering::Relaxed);
+        }
         Self {
+            draining: false,
             queues,
             listen,
             shared: net.shared,
@@ -1341,6 +1548,19 @@ impl XdpPath {
             rx_descs: vec![ZERO_DESC; 64],
             rr: 0,
         }
+    }
+
+    /// Stop sending on the AF_XDP sockets (#564): the sockets are about to
+    /// close, so new datagrams go on the kernel socket while what is on the
+    /// rings drains.
+    pub fn drain(&mut self) {
+        self.draining = true;
+    }
+
+    /// Whether a frame sent on these sockets has not completed yet (staged,
+    /// on a TX ring, or awaiting its completion): its chunk is still out.
+    pub fn tx_in_flight(&mut self) -> bool {
+        self.queues.iter().any(|q| q.tx_free.len() < q.tx_pool)
     }
 
     /// The sockets' fds, to wait on.
@@ -1372,7 +1592,7 @@ impl XdpPath {
 
     /// This shard's TX rings that stalled (new datagrams go on the kernel
     /// socket) or completed frames again since the last call, at most one
-    /// stall note per queue a minute ([`TX_NOTE_EVERY`]).
+    /// stall note per queue a minute (`TX_NOTE_EVERY`).
     pub fn drain_tx_notes(&mut self) -> Vec<TxRingNote> {
         self.queues
             .iter_mut()
@@ -1385,19 +1605,38 @@ impl XdpPath {
         self.queues.iter_mut().any(|q| q.rx.has_entries())
     }
 
-    /// Whether frames sit on a TX ring the kernel has not taken yet: the
-    /// shard loop should not sleep, and should call [`Self::service`].
+    /// Whether frames sit on a TX ring the kernel is taking: the shard loop
+    /// should not sleep, and should call [`Self::service`]. A ring that has
+    /// made no progress for `TX_SPIN` (the link went down, the driver
+    /// stopped) does not count: the loop sleeps between kicks instead of
+    /// using a whole core, and [`Self::service`] still kicks it on wakeup.
     pub fn tx_pending(&mut self) -> bool {
-        self.queues.iter_mut().any(XskQueue::tx_outstanding)
+        let now = std::time::Instant::now();
+        self.queues.iter_mut().any(|q| q.tx_spin_worthy(now))
     }
 
-    /// Store this shard's kernel `XDP_STATISTICS` in the shared counters.
-    pub fn publish_kernel_stats(&self) {
+    /// Store this shard's kernel `XDP_STATISTICS` and free UMEM chunks in
+    /// the shared counters.
+    pub fn publish_kernel_stats(&mut self) {
         let sum = sum_stats(self.queues.iter().map(XskQueue::statistics));
         if let Some(slot) = self.counters.kernel.get(self.shard) {
             for (a, v) in slot.iter().zip(sum) {
                 a.store(v, Ordering::Relaxed);
             }
+        }
+        self.publish_free_chunks();
+    }
+
+    /// Free UMEM chunks of this shard's sockets ([`XskQueue::free_chunks`]).
+    pub fn free_chunks(&mut self) -> usize {
+        self.queues.iter_mut().map(XskQueue::free_chunks).sum()
+    }
+
+    /// Store [`Self::free_chunks`] in the shared counters.
+    fn publish_free_chunks(&mut self) {
+        let free = self.free_chunks() as u64;
+        if let Some(f) = self.counters.free_chunks.get(self.shard) {
+            f.store(free, Ordering::Relaxed);
         }
     }
 
@@ -1631,7 +1870,7 @@ impl XdpPath {
         if tx.is_empty() {
             return Ok(());
         }
-        if self.queues.is_empty() {
+        if self.queues.is_empty() || self.draining {
             self.counters
                 .tx_kernel
                 .fetch_add(tx.len() as u64, Ordering::Relaxed);
@@ -1770,6 +2009,23 @@ impl XdpPath {
     }
 }
 
+impl Drop for XdpPath {
+    /// The sockets close with the path (a mode change, #564, or shutdown):
+    /// what they last published moves to [`XdpCounters::kernel_closed`], so
+    /// the totals carry on from there with the next path's sockets, and the
+    /// shard has no free chunks until then.
+    fn drop(&mut self) {
+        if let Some(slot) = self.counters.kernel.get(self.shard) {
+            for (closed, v) in self.counters.kernel_closed.iter().zip(slot.iter()) {
+                closed.fetch_add(v.swap(0, Ordering::Relaxed), Ordering::Relaxed);
+            }
+        }
+        if let Some(f) = self.counters.free_chunks.get(self.shard) {
+            f.store(0, Ordering::Relaxed);
+        }
+    }
+}
+
 /// Kernel `XDP_STATISTICS` summed over sockets, in [`XdpCounters::kernel`]
 /// order. A socket whose statistics cannot be read adds nothing.
 fn sum_stats(stats: impl Iterator<Item = io::Result<XdpStatistics>>) -> [u64; 6] {
@@ -1797,6 +2053,8 @@ pub struct XdpDataPath {
     pub filter: crate::bpf::XdpRedirectFilter,
     /// The netlink thread; dropping it stops the thread.
     pub monitor: XdpMonitor,
+    /// The interface's index when it was opened: its name can change.
+    pub ifindex: u32,
     /// Bind mode of the sockets: zero-copy only when every queue bound
     /// zero-copy, else copy ([`Self::zero_copy_queues`] names any that did).
     pub bound_mode: XskBindMode,
@@ -1906,7 +2164,7 @@ fn startup_retry(now: std::time::Instant) -> super::BusyRetry {
 /// resets at every zero-copy bind, many queues can use it up without any
 /// being busy, so a queue still busy after that falls to copy mode (or
 /// fails) sooner.
-const STARTUP_BIND_DEADLINE: std::time::Duration = std::time::Duration::from_secs(10);
+pub const STARTUP_BIND_DEADLINE: std::time::Duration = std::time::Duration::from_secs(10);
 
 /// [`open_xdp_data_path`], retrying a busy queue's bind as `retry` allows
 /// and giving up when `stop()` turns true ([`super::retry_busy`]).
@@ -1925,13 +2183,55 @@ pub fn open_xdp_data_path_with(
     retry: &super::BusyRetry,
     stop: &dyn Fn() -> bool,
 ) -> io::Result<XdpDataPath> {
+    let counters = Arc::new(XdpCounters::new(shards.max(1)));
+    open_xdp_data_path_counting(
+        ifname,
+        shards,
+        mode,
+        attach_flags,
+        listen,
+        v6only,
+        cfg,
+        counters,
+        retry,
+        stop,
+    )
+}
+
+/// [`open_xdp_data_path_with`] counting into `counters` (made for at least
+/// `shards` shards): a data path opened again in another mode (#564)
+/// carries on the counts of the one before.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "open_xdp_data_path_with's settings plus the counters"
+)]
+pub fn open_xdp_data_path_counting(
+    ifname: &str,
+    shards: usize,
+    mode: Option<&str>,
+    attach_flags: u32,
+    listen: SocketAddr,
+    v6only: bool,
+    cfg: XskQueueConfig,
+    counters: Arc<XdpCounters>,
+    retry: &super::BusyRetry,
+    stop: &dyn Fn() -> bool,
+) -> io::Result<XdpDataPath> {
     let shards = shards.max(1);
+    if !counters.covers(shards) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!(
+                "counters for {} shards, not {shards}",
+                counters.kernel.len()
+            ),
+        ));
+    }
     let ifindex = nexthop::if_index(ifname)?;
     // Queues in use, from ethtool; a driver that reports no channels gets one
     // socket on queue 0, and the redirect passes the other queues' packets to
     // the kernel socket.
     let queues = nexthop::rx_queues_in_use(ifname)?.unwrap_or(1);
-    let counters = Arc::new(XdpCounters::new(shards));
     let mut per_shard: Vec<Vec<XskQueue>> = (0..shards).map(|_| Vec::new()).collect();
     let mut queue_fds = Vec::with_capacity(queues as usize);
     // The smallest queue's: one kick sends at most that on every queue.
@@ -1986,6 +2286,7 @@ pub fn open_xdp_data_path_with(
     Ok(XdpDataPath {
         paths,
         filter,
+        ifindex,
         monitor: XdpMonitor {
             _thread: started.monitor,
         },
@@ -2785,6 +3086,9 @@ mod tests {
         // ring is full, so all 8 stay pending.
         assert_eq!(r.k[0].rx.produce(&bogus(8)), 8);
         assert_eq!(r.recv(16).len(), 8);
+        // Pending and still on the fill ring: counted once (#564), so the
+        // free gauge stays within the 8 RX and 8 TX chunks.
+        assert_eq!(r.path.free_chunks(), 16);
         // Every chunk is now ours: nothing is taken.
         assert_eq!(r.k[0].rx.produce(&bogus(3)), 3);
         assert!(r.recv(16).is_empty());
@@ -2974,6 +3278,175 @@ mod tests {
     }
 
     #[test]
+    fn only_copy_mode_ebusy_drops_a_frame() {
+        let e = |n| io::Error::from_raw_os_error(n);
+        assert!(kick_dropped_frame(&e(libc::EBUSY), false));
+        assert!(!kick_dropped_frame(&e(libc::EBUSY), true), "zero copy");
+        for n in [libc::EAGAIN, libc::ENOBUFS, libc::EINTR] {
+            assert!(!kick_dropped_frame(&e(n), false), "errno {n}");
+        }
+    }
+
+    /// A rig with one copy-mode queue holding two frames (20 and 30 bytes)
+    /// on its TX ring, which the fake kernel has not consumed, and their
+    /// chunk addresses.
+    fn two_frames_on_the_ring() -> (Rig, u64, u64) {
+        let mut r = rig(1, cfg(8, 2048));
+        assert!(!r.path.queues[0].zero_copy);
+        let n = sa("127.0.0.1:9");
+        r.set("127.0.0.1", Ok(hop(LOCAL, PEER_MAC)), false);
+        r.send(&[(n, fill(20, 1)), (n, fill(30, 2))], -1).unwrap();
+        let (a1, a2) = (r.k[0].tx.slot_at(0).addr, r.k[0].tx.slot_at(1).addr);
+        (r, a1, a2)
+    }
+
+    fn ebusy() -> io::Error {
+        io::Error::from_raw_os_error(libc::EBUSY)
+    }
+
+    /// A link without carrier, as kernels 5.15 to 6.16 (and 6.17 when
+    /// nothing was sent) handle it: the kernel takes each frame, the device
+    /// refuses it, the kernel completes it and answers `EBUSY`, and the TX
+    /// consumer index is not published. Every refused kick is one failed
+    /// send (`send_error`), and neither frame counts in `tx_packets` or
+    /// `tx_bytes`.
+    #[test]
+    #[cfg_attr(miri, ignore = "sockets, memfd and mmap of an fd")]
+    fn a_frame_the_device_dropped_is_not_counted_as_sent() {
+        let (mut r, a1, a2) = two_frames_on_the_ring();
+        let dropped = crate::send_error::dropped(DropReason::Refused);
+        for a in [a1, a2] {
+            assert_eq!(r.k[0].comp.produce(&[a]), 1);
+            r.path.queues[0].note_kick(&ebusy());
+            assert_eq!(r.path.queues[0].tx_dropped, vec![a]);
+            assert_eq!(r.k[0].tx.len(), 2, "the consumer index never moved");
+            r.path.service();
+            assert!(r.path.queues[0].tx_dropped.is_empty());
+        }
+        assert!(crate::send_error::dropped(DropReason::Refused) >= dropped + 2);
+        assert_eq!(ld(&r.c().tx_packets), 0);
+        assert_eq!(ld(&r.c().tx_bytes), 0);
+        assert_eq!(ld(&r.c().tx_errors), 0);
+        assert!(!r.path.queues[0].stalled(), "retryable: no stall");
+        assert_eq!(r.path.queues[0].tx_drop_unmatched, 0);
+    }
+
+    /// 6.17 and later, the kick sending the first frame and the device
+    /// refusing the second: the refused one completes before the kick
+    /// returns, the sent one later. Exactly the refused one is left out.
+    #[test]
+    #[cfg_attr(miri, ignore = "sockets, memfd and mmap of an fd")]
+    fn the_refused_frame_is_the_newest_completion() {
+        let (mut r, a1, a2) = two_frames_on_the_ring();
+        assert_eq!(r.tx(0).len(), 2, "6.17 publishes after a sent frame");
+        r.k[0].comp.produce(&[a2]);
+        r.path.queues[0].note_kick(&ebusy());
+        assert_eq!(r.path.queues[0].tx_dropped, vec![a2]);
+        r.k[0].comp.produce(&[a1]);
+        r.path.service();
+        assert_eq!(ld(&r.c().tx_packets), 1);
+        assert_eq!(ld(&r.c().tx_bytes), 20, "the frame sent");
+    }
+
+    /// Before 6.17 the kernel wrote a frame's completion address when it
+    /// took the frame, so with the first frame still in flight the refused
+    /// second one publishes the first one's address. One frame is still
+    /// left out of `tx_packets`; the bytes left out are the first one's
+    /// (as documented on `note_kick`).
+    #[test]
+    #[cfg_attr(miri, ignore = "sockets, memfd and mmap of an fd")]
+    fn before_6_17_one_frame_is_left_out_and_its_bytes_may_be_another_s() {
+        let (mut r, a1, a2) = two_frames_on_the_ring();
+        r.k[0].comp.produce(&[a1]);
+        r.path.queues[0].note_kick(&ebusy());
+        r.k[0].comp.produce(&[a2]);
+        r.path.service();
+        assert_eq!(ld(&r.c().tx_packets), 1);
+        assert_eq!(ld(&r.c().tx_bytes), 30);
+    }
+
+    /// The list of dropped frames holds at most `tx_pool` (the most chunks
+    /// that can be in flight): a drop past that is counted unmatched, and
+    /// the next completion stands in for it.
+    #[test]
+    #[cfg_attr(miri, ignore = "sockets, memfd and mmap of an fd")]
+    fn the_dropped_frames_list_is_capped_at_the_tx_pool() {
+        let (mut r, a1, _) = two_frames_on_the_ring();
+        let q = &mut r.path.queues[0];
+        // Full, of addresses that are not on the ring.
+        let pool = q.tx_pool;
+        q.tx_dropped = (0..pool as u64).map(|i| u64::MAX - i).collect();
+        r.k[0].comp.produce(&[a1]);
+        let q = &mut r.path.queues[0];
+        assert_eq!(q.newest_completed_frame(), Some(a1));
+        q.note_kick(&ebusy());
+        assert_eq!(q.tx_dropped.len(), pool, "no room for one more");
+        assert!(!q.tx_dropped.contains(&a1));
+        assert_eq!(q.tx_drop_unmatched, 1);
+        // One short of full: it goes on the list.
+        q.tx_dropped.pop();
+        q.tx_drop_unmatched = 0;
+        q.note_kick(&ebusy());
+        assert_eq!(q.tx_dropped.len(), pool);
+        assert!(q.tx_dropped.contains(&a1));
+        assert_eq!(q.tx_drop_unmatched, 0);
+    }
+
+    /// No completion to tell the refused frame by (none published yet, or
+    /// a written-off chunk): the drop is counted all the same, and the next
+    /// completion stands in for it. Zero copy: `EBUSY` only wakes the
+    /// driver and drops nothing.
+    #[test]
+    #[cfg_attr(miri, ignore = "sockets, memfd and mmap of an fd")]
+    fn a_drop_without_its_completion_leaves_out_the_next_one() {
+        let (mut r, a1, a2) = two_frames_on_the_ring();
+        let dropped = crate::send_error::dropped(DropReason::Refused);
+        r.path.queues[0].note_kick(&ebusy());
+        assert!(crate::send_error::dropped(DropReason::Refused) > dropped);
+        assert!(r.path.queues[0].tx_dropped.is_empty());
+        assert_eq!(r.path.queues[0].tx_drop_unmatched, 1);
+        r.k[0].comp.produce(&[a1]);
+        r.path.service();
+        assert_eq!(ld(&r.c().tx_packets), 0);
+        r.k[0].comp.produce(&[a2]);
+        r.path.service();
+        assert_eq!(ld(&r.c().tx_packets), 1);
+        assert_eq!(ld(&r.c().tx_bytes), 30);
+        // A written-off chunk is not a frame to tell it by.
+        let (mut r, a1, _) = two_frames_on_the_ring();
+        let i = r.path.queues[0].chunk_index(a1);
+        r.path.queues[0].tx_lost[i] = true;
+        r.k[0].comp.produce(&[a1]);
+        assert_eq!(r.path.queues[0].newest_completed_frame(), None);
+        r.path.queues[0].tx_lost[i] = false;
+        // Claimed by an earlier drop already: not again.
+        r.path.queues[0].note_kick(&ebusy());
+        assert_eq!(r.path.queues[0].tx_dropped, vec![a1]);
+        assert_eq!(r.path.queues[0].newest_completed_frame(), None);
+        // Zero copy.
+        let q = &mut r.path.queues[0];
+        q.zero_copy = true;
+        q.note_kick(&ebusy());
+        assert_eq!(q.tx_dropped, vec![a1]);
+        assert_eq!(q.tx_drop_unmatched, 0);
+    }
+
+    /// The newest frame on the completion ring is found by its first chunk,
+    /// over its continuation chunks.
+    #[test]
+    #[cfg_attr(miri, ignore = "sockets, memfd and mmap of an fd")]
+    fn the_newest_completed_frame_is_found_by_its_first_chunk() {
+        let (mut r, a1, a2) = two_frames_on_the_ring();
+        let q = &mut r.path.queues[0];
+        assert_eq!(q.newest_completed_frame(), None, "nothing completed");
+        // Make the second frame's chunk the continuation of the first.
+        let i2 = q.chunk_index(a2);
+        q.tx_payload[i2] = TX_CONT;
+        r.k[0].comp.produce(&[a1, a2]);
+        assert_eq!(r.path.queues[0].newest_completed_frame(), Some(a1));
+    }
+
+    #[test]
     #[cfg_attr(miri, ignore = "sockets, memfd and mmap of an fd")]
     fn service_applies_next_hop_answers_on_an_idle_shard() {
         let mut r = rig(1, cfg(8, 2048));
@@ -3144,6 +3617,34 @@ mod tests {
 
     #[test]
     #[cfg_attr(miri, ignore = "sockets, memfd and mmap of an fd")]
+    fn a_draining_path_sends_on_the_kernel_socket_and_tracks_frames_in_flight() {
+        let mut r = rig(1, cfg(4, 2048));
+        let sink = udp("127.0.0.1:0");
+        let s = sink.local_addr().unwrap();
+        let fb = udp("127.0.0.1:0");
+        r.set("127.0.0.1", Ok(hop(LOCAL, PEER_MAC)), false);
+        assert!(!r.path.tx_in_flight());
+        r.send(&[(s, fill(10, 1))], fb.as_raw_fd()).unwrap();
+        assert!(r.path.tx_in_flight(), "staged or on the ring");
+        let tx = r.tx(0);
+        assert_eq!(tx.len(), 1);
+        assert!(r.path.tx_in_flight(), "taken by the kernel, not completed");
+        r.k[0].comp.produce(&[tx[0].addr]);
+        r.path.service();
+        assert!(!r.path.tx_in_flight(), "completed");
+
+        // Released (#564): new datagrams go on the kernel socket.
+        r.path.drain();
+        r.send(&[(s, fill(11, 2)), (s, fill(12, 3))], fb.as_raw_fd())
+            .unwrap();
+        assert_eq!(got_n(&sink, 2), vec![11, 12]);
+        assert_eq!(ld(&r.c().tx_kernel), 2);
+        assert!(r.tx(0).is_empty(), "nothing new on the AF_XDP ring");
+        assert!(!r.path.tx_in_flight());
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore = "sockets, memfd and mmap of an fd")]
     fn a_full_tx_ring_sends_the_rest_on_the_kernel_socket() {
         let mut r = rig(1, cfg(4, 2048));
         let sink = udp("127.0.0.1:0");
@@ -3263,6 +3764,102 @@ mod tests {
         panic!("kicked a stalled ring")
     }
 
+    thread_local! {
+        /// The fake kernel [`kick_drops_one`] works on, and how many frames
+        /// it has taken off its TX ring so far.
+        static DROPPING: std::cell::Cell<(*const Kernel, u32)> =
+            const { std::cell::Cell::new((std::ptr::null(), 0)) };
+    }
+
+    /// Point [`kick_drops_one`] at `k`, with nothing taken yet.
+    fn drop_on_kick(k: &Kernel) {
+        DROPPING.with(|d| d.set((std::ptr::from_ref(k), 0)));
+    }
+
+    /// A kick as copy mode answers it at a link without carrier, on 5.15 to
+    /// 6.16: the kernel takes the next frame off the TX ring without
+    /// publishing the consumer index, the device refuses it, the kernel
+    /// completes it all the same, and the kick answers `EBUSY`. With no
+    /// frame left it sends nothing and succeeds.
+    fn kick_drops_one(_: RawFd) -> io::Result<()> {
+        let (k, taken) = DROPPING.with(std::cell::Cell::get);
+        assert!(!k.is_null(), "drop_on_kick first");
+        // SAFETY: set by `drop_on_kick` from a kernel of the rig the test
+        // holds for as long as it kicks.
+        let k = unsafe { &*k };
+        if taken >= k.tx.len() {
+            return Ok(());
+        }
+        let d = k.tx.slot_at(taken);
+        assert_eq!(k.comp.produce(&[d.addr]), 1);
+        DROPPING.with(|c| c.set((std::ptr::from_ref(k), taken + 1)));
+        Err(io::Error::from_raw_os_error(libc::EBUSY))
+    }
+
+    /// The kick itself drops the frame (no test calls `note_kick`): through
+    /// the send path's kicks, the probe after a stall and the no-progress
+    /// check's nudge, each
+    /// dropped frame counts as a failed send and not under `tx_packets` or
+    /// `tx_bytes`.
+    #[test]
+    #[cfg_attr(miri, ignore = "sockets, memfd and mmap of an fd")]
+    fn a_kick_that_drops_its_frame_is_a_failed_send() {
+        let n = sa("127.0.0.1:9");
+        // The send path (`submit_tx`).
+        let mut r = rig(1, cfg(8, 2048));
+        r.set("127.0.0.1", Ok(hop(LOCAL, PEER_MAC)), false);
+        drop_on_kick(&r.k[0]);
+        r.path.queues[0].kick = kick_drops_one;
+        let dropped = crate::send_error::dropped(DropReason::Refused);
+        r.send(&[(n, fill(20, 1)), (n, fill(30, 2))], -1).unwrap();
+        r.path.service();
+        // Checked first: the drop count is process-wide, so other tests
+        // running at the same time can raise it.
+        assert_eq!(ld(&r.c().tx_packets), 0);
+        assert_eq!(ld(&r.c().tx_bytes), 0);
+        assert!(crate::send_error::dropped(DropReason::Refused) >= dropped + 2);
+        assert!(r.path.queues[0].tx_dropped.is_empty());
+        assert_eq!(r.path.queues[0].tx_drop_unmatched, 0);
+        // The probe after a stall (`probe_stall`).
+        let mut r = rig(1, cfg(8, 2048));
+        r.set("127.0.0.1", Ok(hop(LOCAL, PEER_MAC)), false);
+        r.send(&[(n, fill(20, 1))], -1).unwrap();
+        drop_on_kick(&r.k[0]);
+        let q = &mut r.path.queues[0];
+        q.kick = kick_drops_one;
+        q.stalled_until = Some(std::time::Instant::now() - std::time::Duration::from_millis(1));
+        let dropped = crate::send_error::dropped(DropReason::Refused);
+        let mut done = Done::default();
+        assert!(q.probe_stall(&mut done).is_ok());
+        assert_eq!((done.packets, done.bytes), (0, 0));
+        assert!(crate::send_error::dropped(DropReason::Refused) > dropped);
+        assert!(q.tx_dropped.is_empty());
+        assert!(!q.stalled(), "a dropped frame is no stall");
+        // The no-progress check's nudge (`no_progress`): a frame held past
+        // TX_NO_PROGRESS gets one kick, which drops it.
+        let mut r = rig(1, cfg(8, 2048));
+        r.set("127.0.0.1", Ok(hop(LOCAL, PEER_MAC)), false);
+        r.send(&[(n, fill(40, 1))], -1).unwrap();
+        r.kicks(0);
+        drop_on_kick(&r.k[0]);
+        let q = &mut r.path.queues[0];
+        q.kick = kick_drops_one;
+        let now = std::time::Instant::now();
+        q.tx_age.batches[0].1 = now - TX_NO_PROGRESS;
+        let dropped = crate::send_error::dropped(DropReason::Refused);
+        let mut done = Done::default();
+        assert!(!q.no_progress(now, &mut done));
+        assert_eq!(
+            (done.packets, done.bytes),
+            (0, 0),
+            "the nudged frame was dropped"
+        );
+        assert!(crate::send_error::dropped(DropReason::Refused) > dropped);
+        assert!(q.tx_dropped.is_empty());
+        assert_eq!(q.tx_drop_unmatched, 0);
+        assert!(!q.stalled());
+    }
+
     #[test]
     #[cfg_attr(miri, ignore = "sockets, memfd and mmap of an fd")]
     fn a_stall_that_runs_out_is_probed_before_anything_is_staged() {
@@ -3332,8 +3929,13 @@ mod tests {
             });
         }
         let mut done = Done::default();
+        let before = crate::send_error::dropped(DropReason::Buffer);
         q.submit_tx(1, &mut done).unwrap();
         assert_eq!(done.unsent, 2, "two frames, three descriptors");
+        assert!(
+            crate::send_error::dropped(DropReason::Buffer) >= before + 2,
+            "dropped datagrams"
+        );
         assert!(q.tx_pending.is_empty());
         assert_eq!(q.tx_free.len(), 4, "their chunks are back in the pool");
         let errors = ld(&r.c().tx_errors);
@@ -3344,8 +3946,10 @@ mod tests {
             len: 64,
             options: 0,
         });
+        let before = crate::send_error::dropped(DropReason::Buffer);
         r.path.service();
         assert_eq!(ld(&r.c().tx_errors), errors + 1, "service counts them too");
+        assert!(crate::send_error::dropped(DropReason::Buffer) > before);
     }
 
     #[test]
@@ -3362,7 +3966,9 @@ mod tests {
         assert_eq!(e.raw_os_error(), Some(libc::ENETDOWN));
         assert!(r.path.queues[0].stalled());
         // Not backlog: the shard loop does not spin on it, and service
-        // does not kick it.
+        // does not kick it. (No last move, here and below: the ring is worth
+        // a spin however long the test took, so only the stall counts.)
+        r.path.queues[0].tx_moved = None;
         assert!(!r.path.tx_pending());
         r.path.service();
         assert_eq!(ld(&r.c().tx_errors), 1);
@@ -3379,6 +3985,7 @@ mod tests {
         r.path.queues[0].stalled_until = Some(std::time::Instant::now());
         r.path.queues[0].kick = kick_sendto;
         assert!(!r.path.queues[0].stalled());
+        r.path.queues[0].tx_moved = None;
         assert!(r.path.tx_pending());
         r.path.service();
         assert_eq!(r.kicks(0), 1);
@@ -3634,7 +4241,7 @@ mod tests {
     #[cfg_attr(miri, ignore = "sockets, memfd and mmap of an fd")]
     fn publishing_kernel_statistics_overwrites_this_shards_slot() {
         // fd -1 reads as all-zero statistics.
-        let r = rig_fds("10.0.0.1:4500", &[LOCAL], cfg(8, 2048), &[Some(-1)], 1);
+        let mut r = rig_fds("10.0.0.1:4500", &[LOCAL], cfg(8, 2048), &[Some(-1)], 1);
         for (s, v) in [(0, 9), (1, 7)] {
             for a in &r.c().kernel[s] {
                 a.store(v, Ordering::Relaxed);
@@ -4419,6 +5026,107 @@ mod tests {
         assert_eq!(n.pending, vec![stall(4)]);
     }
 
+    /// A stop while a busy queue is being bound again ends the retries at
+    /// the next try, not after all of them, and no copy-mode fallback runs.
+    #[test]
+    fn a_stop_during_the_busy_wait_ends_it_at_the_next_try() {
+        let stop = std::cell::Cell::new(false);
+        let retry = super::super::BusyRetry {
+            tries: 25,
+            pause: std::time::Duration::from_millis(1),
+            deadline: None,
+        };
+        let mut calls = 0;
+        let r: io::Result<((), Option<io::Error>)> =
+            open_busy_tolerant(None, &retry, &|| stop.get(), false, |_| {
+                calls += 1;
+                if calls == 2 {
+                    stop.set(true); // SIGTERM arrives during the wait
+                }
+                Err(io::Error::from_raw_os_error(libc::EBUSY))
+            });
+        assert_eq!(r.unwrap_err().kind(), io::ErrorKind::Interrupted);
+        assert_eq!(calls, 2, "no bind after the stop");
+    }
+
+    /// The deadline ends a busy wait that would otherwise run all its tries,
+    /// the copy-mode fallback included (both phases share it).
+    #[test]
+    fn the_deadline_ends_a_busy_wait() {
+        let started = std::time::Instant::now();
+        let retry = super::super::BusyRetry {
+            tries: 1000,
+            pause: std::time::Duration::from_millis(5),
+            deadline: Some(started + std::time::Duration::from_millis(30)),
+        };
+        let mut calls = 0;
+        let r: io::Result<((), Option<io::Error>)> =
+            open_busy_tolerant(None, &retry, &|| false, false, |_| {
+                calls += 1;
+                Err(io::Error::from_raw_os_error(libc::EBUSY))
+            });
+        assert!(super::super::is_busy(&r.unwrap_err()));
+        assert!(calls < 1000);
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(2),
+            "1000 tries 5 ms apart would take 5 s, twice"
+        );
+    }
+
+    #[test]
+    fn a_ring_is_spun_on_only_for_tx_spin_without_progress() {
+        let t = std::time::Instant::now();
+        assert!(spin_worthy(None, t), "never moved: not known to be stuck");
+        assert!(spin_worthy(Some(t), t));
+        assert!(spin_worthy(
+            Some(t),
+            t + TX_SPIN - std::time::Duration::from_micros(1)
+        ));
+        assert!(!spin_worthy(Some(t), t + TX_SPIN));
+        // A clock that went backwards is not a long wait.
+        assert!(spin_worthy(Some(t + TX_SPIN), t));
+        assert!(TX_SPIN < TX_NO_PROGRESS);
+    }
+
+    /// The shard loop sleeps (rather than spinning a core) on a ring that has
+    /// not moved for `TX_SPIN`, yet `service` still kicks it each wakeup, and
+    /// it is not stalled until `TX_NO_PROGRESS`; progress makes it spin again.
+    #[test]
+    #[cfg_attr(miri, ignore = "sockets, memfd and mmap of an fd")]
+    fn a_ring_that_stopped_moving_lets_the_shard_sleep_between_kicks() {
+        let n = udp("127.0.0.1:0").local_addr().unwrap();
+        let mut r = rig(1, cfg(8, 2048));
+        r.set("127.0.0.1", Ok(hop(LOCAL, PEER_MAC)), false);
+        r.send(&[(n, fill(10, 1))], -1).unwrap();
+        assert!(
+            r.path.queues[0].tx_moved.is_some(),
+            "frames on an idle ring"
+        );
+        // Just queued, the fake kernel took nothing yet: spin. (Set the
+        // clock rather than rely on the test running within TX_SPIN.)
+        r.path.queues[0].tx_moved = Some(std::time::Instant::now());
+        assert!(r.path.tx_pending());
+        r.path.queues[0].tx_moved = Some(std::time::Instant::now() - TX_SPIN);
+        assert!(!r.path.tx_pending(), "no progress for TX_SPIN: sleep");
+        // What the loop spun on before #584's TX_SPIN: frames still on a
+        // ring that is not stalled, which held for the 2.2 s until the
+        // no-progress stall (a ring that stops without a kick error).
+        assert!(r.path.queues[0].tx_outstanding(), "the old spin condition");
+        assert!(!r.path.queues[0].stalled());
+        // More frames onto the stuck ring do not restart the spin.
+        r.send(&[(n, fill(11, 2))], -1).unwrap();
+        assert!(!r.path.tx_pending(), "a stuck ring stays stuck");
+        let _ = r.kicks(0); // reading them clears the count
+        r.path.service();
+        assert_eq!(r.kicks(0), 1, "still kicked on wakeup");
+        assert!(!r.path.queues[0].stalled());
+        assert_eq!(ld(&r.c().tx_errors), 0);
+        // Frames that went onto the ring set the clock; so does progress,
+        // and the loop spins again on what is left.
+        r.path.queues[0].tx_moved = Some(std::time::Instant::now());
+        assert!(r.path.tx_pending());
+    }
+
     #[test]
     #[cfg_attr(miri, ignore = "sockets, memfd and mmap of an fd")]
     fn the_no_progress_check_nudges_then_stalls_and_runs_through_the_stall() {
@@ -4976,5 +5684,114 @@ mod tests {
         let per_shard: Vec<Vec<u8>> = vec![vec![1], vec![], vec![2, 3]];
         assert_eq!(shards_with_queues(&per_shard), [true, false, true]);
         assert!(shards_with_queues::<u8>(&[]).is_empty());
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore = "sockets, memfd and mmap of an fd")]
+    fn free_chunks_follow_the_rings_under_load() {
+        // 8-entry rings: 8 RX chunks on the fill ring and 8 TX chunks free.
+        let mut r = rig(1, cfg(8, 2048));
+        assert_eq!(r.c().free_chunks_total(), None, "not published yet");
+        assert_eq!(r.path.free_chunks(), 16);
+        r.path.publish_kernel_stats();
+        assert_eq!(r.c().free_chunks_total(), Some(16));
+
+        // Frames arrive: the kernel took 3 chunks off the fill ring and
+        // filled them; they are not free until the shard has read them.
+        let to = "10.0.0.1:4500";
+        let frames: Vec<_> = (0..3u8)
+            .map(|i| (None, udp_frame("198.51.100.7:1", to, &[i])))
+            .collect();
+        r.rx(0, &frames);
+        assert_eq!(r.path.free_chunks(), 13);
+        // The kernel takes 2 more off the fill ring (still being filled).
+        assert_eq!(r.k[0].fill.consume(2).len(), 2);
+        assert_eq!(r.path.free_chunks(), 11);
+        r.path.publish_kernel_stats();
+        assert_eq!(r.c().free_chunks_total(), Some(11));
+        // Read: the 3 go back on the fill ring.
+        assert_eq!(r.recv(16).len(), 3);
+        assert_eq!(r.path.free_chunks(), 14);
+
+        // Sending: 2 frames take 2 TX chunks until the kernel completes them.
+        let n = sa("127.0.0.1:9");
+        r.set("127.0.0.1", Ok(hop(LOCAL, PEER_MAC)), false);
+        r.send(&[(n, fill(10, 1)), (n, fill(20, 2))], -1).unwrap();
+        assert_eq!(r.path.free_chunks(), 12);
+        let tx = r.tx(0);
+        assert_eq!(tx.len(), 2);
+        assert_eq!(r.path.free_chunks(), 12, "on the wire, not yet completed");
+        r.k[0].comp.produce(&[tx[0].addr, tx[1].addr]);
+        r.path.service();
+        assert_eq!(r.path.free_chunks(), 14);
+        r.path.publish_kernel_stats();
+        assert_eq!(r.c().free_chunks_total(), Some(14));
+    }
+
+    #[test]
+    fn counters_cover_a_shard_count_only_with_both_slots() {
+        let c = XdpCounters::new(2);
+        assert!(c.covers(1));
+        assert!(c.covers(2));
+        assert!(!c.covers(3));
+        let mut more_kernel = XdpCounters::new(2);
+        more_kernel.kernel.push(Default::default());
+        assert!(!more_kernel.covers(3), "a free-chunk slot is missing");
+        let mut more_free = XdpCounters::new(2);
+        more_free.free_chunks.push(AtomicU64::new(0));
+        assert!(!more_free.covers(3), "a kernel slot is missing");
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore = "sockets, memfd and mmap of an fd")]
+    fn a_closed_paths_kernel_counts_carry_over() {
+        let r = rig_fds("10.0.0.1:4500", &[LOCAL], cfg(8, 2048), &[Some(-1)], 1);
+        let c = Arc::clone(r.path.counters());
+        for a in &c.kernel[1] {
+            a.store(5, Ordering::Relaxed);
+        }
+        for a in &c.kernel[0] {
+            a.store(2, Ordering::Relaxed);
+        }
+        c.free_chunks[1].store(16, Ordering::Relaxed);
+        let before = c.kernel_totals();
+        assert_eq!(before.rx_dropped, 7);
+        drop(r);
+        // Shard 1's sockets closed: what they counted stays in the totals,
+        // and their slot is free for the next path's sockets.
+        assert_eq!(c.kernel_totals(), before);
+        assert!(c.kernel[1].iter().all(|a| ld(a) == 0));
+        assert!(c.kernel[0].iter().all(|a| ld(a) == 2));
+        assert_eq!(c.free_chunks_total(), Some(0));
+        c.kernel[1][0].store(1, Ordering::Relaxed);
+        assert_eq!(c.kernel_totals().rx_dropped, 8);
+    }
+
+    #[test]
+    fn xdp_counters_program_state_roundtrips_and_open_rejects_short_counters() {
+        let c = XdpCounters::new(1);
+        assert_eq!(c.program_state(), PROGRAM_UNKNOWN);
+        c.set_program_state(PROGRAM_ATTACHED);
+        assert_eq!(c.program_state(), PROGRAM_ATTACHED);
+        c.set_program_state(PROGRAM_GONE);
+        assert_eq!(c.program_state(), PROGRAM_GONE);
+        c.set_program_state(PROGRAM_UNKNOWN);
+        assert_eq!(c.program_state(), PROGRAM_UNKNOWN);
+
+        let err = open_xdp_data_path_counting(
+            "lo",
+            2,
+            None,
+            0,
+            "127.0.0.1:0".parse().unwrap(),
+            false,
+            cfg(8, 2048),
+            Arc::new(XdpCounters::new(1)),
+            &super::super::BusyRetry::STARTUP,
+            &|| false,
+        )
+        .err()
+        .expect("counters for 1 shard must be rejected when opening 2 shards");
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
     }
 }

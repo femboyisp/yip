@@ -11,46 +11,54 @@ use std::time::{Duration, Instant};
 /// Maximum concurrent HTTP client connections allowed to the scraper server.
 pub const MAX_CONCURRENT_HTTP_CLIENTS: usize = 16;
 
-/// One shard's FEC counters and adaptive state (#522).
+/// One shard's FEC, DAITA and split-tunnel counters, which the status
+/// commands sum over shards (#559): each shard carries part of the traffic.
 #[derive(Debug, Clone, Default, PartialEq)]
-pub struct ShardFecReport {
-    pub total_symbols_tx: u64,
-    pub recovered_symbols_rx: u64,
-    pub unrecoverable_burst_drops: u64,
-    pub adaptive: yip_proto::control::FecAdaptiveStatus,
+pub struct ShardStatus {
+    pub fec_symbols_tx: u64,
+    pub fec_recovered: u64,
+    pub fec_lost: u64,
+    pub fec_adaptive: yip_proto::control::FecAdaptiveStatus,
+    pub daita: crate::peer_manager::DaitaStats,
+    pub split: SplitTunnelTelemetry,
 }
 
-impl ShardFecReport {
-    /// Fold `other` in: counters add up, the raw-loss estimate is the
-    /// highest, proactive copies are on if either has them on.
-    pub fn merge(&mut self, other: &Self) {
-        self.total_symbols_tx = self.total_symbols_tx.saturating_add(other.total_symbols_tx);
-        self.recovered_symbols_rx = self
-            .recovered_symbols_rx
-            .saturating_add(other.recovered_symbols_rx);
-        self.unrecoverable_burst_drops = self
-            .unrecoverable_burst_drops
-            .saturating_add(other.unrecoverable_burst_drops);
-        let (a, b) = (&mut self.adaptive, &other.adaptive);
+impl ShardStatus {
+    /// `self` plus `other`: counters summed, the worst raw loss kept, and
+    /// proactive copies on if any shard has them on.
+    fn add(&mut self, o: &Self) {
+        self.fec_symbols_tx = self.fec_symbols_tx.saturating_add(o.fec_symbols_tx);
+        self.fec_recovered = self.fec_recovered.saturating_add(o.fec_recovered);
+        self.fec_lost = self.fec_lost.saturating_add(o.fec_lost);
+        let (a, b) = (&mut self.fec_adaptive, &o.fec_adaptive);
         a.source_symbols_tx = a.source_symbols_tx.saturating_add(b.source_symbols_tx);
         a.repair_symbols_tx = a.repair_symbols_tx.saturating_add(b.repair_symbols_tx);
+        a.retransmits_tx = match (a.retransmits_tx, b.retransmits_tx) {
+            (Some(x), Some(y)) => Some(x.saturating_add(y)),
+            (x, y) => x.or(y),
+        };
         a.retransmit_symbols_tx = a
             .retransmit_symbols_tx
             .saturating_add(b.retransmit_symbols_tx);
         a.bulk_raw_loss_pct = a.bulk_raw_loss_pct.max(b.bulk_raw_loss_pct);
         a.bulk_proactive |= b.bulk_proactive;
+        let (a, b) = (&mut self.daita, &o.daita);
+        a.authentic_bytes_tx = a.authentic_bytes_tx.saturating_add(b.authentic_bytes_tx);
+        a.padding_bytes_tx = a.padding_bytes_tx.saturating_add(b.padding_bytes_tx);
+        a.decoy_packets_tx = a.decoy_packets_tx.saturating_add(b.decoy_packets_tx);
+        a.decoy_bytes_tx = a.decoy_bytes_tx.saturating_add(b.decoy_bytes_tx);
+        let (a, b) = (&mut self.split, &o.split);
+        a.blocked_packets = a.blocked_packets.saturating_add(b.blocked_packets);
+        a.blocked_bytes = a.blocked_bytes.saturating_add(b.blocked_bytes);
+        a.overlay_packets = a.overlay_packets.saturating_add(b.overlay_packets);
+        a.overlay_bytes = a.overlay_bytes.saturating_add(b.overlay_bytes);
     }
+}
 
-    /// Recovered over recovered plus unrecoverable, in percent (100 when
-    /// nothing was lost).
-    pub fn loss_recovery_rate_pct(&self) -> f32 {
-        let total = self.recovered_symbols_rx + self.unrecoverable_burst_drops;
-        if total > 0 {
-            self.recovered_symbols_rx as f32 / total as f32 * 100.0
-        } else {
-            100.0
-        }
-    }
+/// Recovered over recovered plus lost; `None` with neither (#560).
+fn recovery_ratio(recovered: u64, lost: u64) -> Option<f64> {
+    let total = recovered.saturating_add(lost);
+    (total > 0).then(|| recovered as f64 / total as f64)
 }
 
 /// DNS response code label for `yip_dns_queries_total` (#383, #375).
@@ -298,9 +306,8 @@ pub struct MetricsRegistry {
     /// A shard reported since `cached_peer_stats` was last merged: the next
     /// read merges (#522 review), so a publish only stores its own report.
     peer_stats_stale: std::sync::atomic::AtomicBool,
-    /// Each shard's latest FEC report, indexed by shard id: `yipctl fec` on a
-    /// sharded node sums them (#522).
-    shard_fec: Mutex<Vec<ShardFecReport>>,
+    /// Each shard's latest status counters, indexed by shard id (#559).
+    shard_status: Mutex<Vec<ShardStatus>>,
     // Traffic
     tx_bytes: AtomicU64,
     rx_bytes: AtomicU64,
@@ -322,11 +329,11 @@ pub struct MetricsRegistry {
     rekeys: AtomicU64,
     current_epoch: AtomicU64,
     // Split tunnel
-    split_bypassed_packets: AtomicU64,
+    split_blocked_packets: AtomicU64,
     tun_link_scoped_dropped: AtomicU64,
+    split_blocked_bytes: AtomicU64,
     /// Inits dropped for a missing or wrong `mac1` (#566).
     handshake_bad_mac1: AtomicU64,
-    split_bypassed_bytes: AtomicU64,
     split_overlay_packets: AtomicU64,
     split_overlay_bytes: AtomicU64,
     // Membership certificate (#422)
@@ -363,7 +370,7 @@ impl MetricsRegistry {
             cached_peer_stats: RwLock::new(std::sync::Arc::new(Vec::new())),
             shard_peer_stats: Mutex::new(Vec::new()),
             peer_stats_stale: std::sync::atomic::AtomicBool::new(false),
-            shard_fec: Mutex::new(Vec::new()),
+            shard_status: Mutex::new(Vec::new()),
             tx_bytes: AtomicU64::new(0),
             rx_bytes: AtomicU64::new(0),
             tx_packets: AtomicU64::new(0),
@@ -394,10 +401,10 @@ impl MetricsRegistry {
             mdns_dropped: std::array::from_fn(|_| AtomicU64::new(0)),
             mdns_goodbyes_sent: AtomicU64::new(0),
             current_epoch: AtomicU64::new(1),
-            split_bypassed_packets: AtomicU64::new(0),
+            split_blocked_packets: AtomicU64::new(0),
             tun_link_scoped_dropped: AtomicU64::new(0),
+            split_blocked_bytes: AtomicU64::new(0),
             handshake_bad_mac1: AtomicU64::new(0),
-            split_bypassed_bytes: AtomicU64::new(0),
             split_overlay_packets: AtomicU64::new(0),
             split_overlay_bytes: AtomicU64::new(0),
         }
@@ -429,29 +436,6 @@ impl MetricsRegistry {
         self.peer_stats_stale.store(true, Ordering::Release);
     }
 
-    /// Record shard `shard`'s latest FEC report (#522).
-    pub fn update_shard_fec(&self, shard: usize, report: ShardFecReport) {
-        let mut shards = self.shard_fec.lock().unwrap_or_else(|e| e.into_inner());
-        if shards.len() <= shard {
-            shards.resize_with(shard + 1, ShardFecReport::default);
-        }
-        shards[shard] = report;
-    }
-
-    /// `fresh`, shard `shard`'s FEC report right now, merged with every other
-    /// shard's latest one: counters summed, the raw-loss estimate the
-    /// highest, proactive copies on if any shard has them on.
-    pub fn merged_fec(&self, shard: usize, fresh: ShardFecReport) -> ShardFecReport {
-        let shards = self.shard_fec.lock().unwrap_or_else(|e| e.into_inner());
-        let mut out = fresh;
-        for (i, r) in shards.iter().enumerate() {
-            if i != shard {
-                out.merge(r);
-            }
-        }
-        out
-    }
-
     /// `fresh`, shard `shard`'s statistics right now, merged with every other
     /// shard's latest report (#514). A single-shard node gets `fresh` back.
     pub fn merged_peer_stats(
@@ -473,6 +457,28 @@ impl MetricsRegistry {
         }
         all[shard] = fresh;
         merge_shard_peer_stats(&all)
+    }
+
+    /// Record shard `shard`'s latest status counters (#559).
+    pub fn update_shard_status(&self, shard: usize, status: ShardStatus) {
+        let mut all = self.shard_status.lock().unwrap_or_else(|e| e.into_inner());
+        if all.len() <= shard {
+            all.resize_with(shard + 1, ShardStatus::default);
+        }
+        all[shard] = status;
+    }
+
+    /// `fresh`, shard `shard`'s counters right now, plus every other
+    /// shard's latest report (#559). A single-shard node gets `fresh` back.
+    pub fn merged_shard_status(&self, shard: usize, fresh: ShardStatus) -> ShardStatus {
+        let all = self.shard_status.lock().unwrap_or_else(|e| e.into_inner());
+        let mut out = fresh;
+        for (i, st) in all.iter().enumerate() {
+            if i != shard {
+                out.add(st);
+            }
+        }
+        out
     }
 
     /// Retrieve the cached peer telemetry statistics.
@@ -701,11 +707,10 @@ impl MetricsRegistry {
         self.handshake_bad_mac1.load(Ordering::Relaxed)
     }
 
-    /// Record split-tunnel bypassed direct packets and bytes.
-    pub fn record_split_tunnel_bypass(&self, bytes: u64, packets: u64) {
-        self.split_bypassed_bytes
-            .fetch_add(bytes, Ordering::Relaxed);
-        self.split_bypassed_packets
+    /// Record packets and bytes the split-tunnel rules dropped (blocked).
+    pub fn record_split_tunnel_block(&self, bytes: u64, packets: u64) {
+        self.split_blocked_bytes.fetch_add(bytes, Ordering::Relaxed);
+        self.split_blocked_packets
             .fetch_add(packets, Ordering::Relaxed);
     }
 
@@ -753,12 +758,8 @@ impl MetricsRegistry {
         let fec_tx = self.fec_tx_symbols.load(Ordering::Relaxed);
         let fec_recovered = self.fec_recovered_symbols.load(Ordering::Relaxed);
         let fec_bursts = self.fec_burst_drops.load(Ordering::Relaxed);
-        let fec_total = fec_recovered + fec_bursts;
-        let recovery_rate_ratio = if fec_total > 0 {
-            fec_recovered as f64 / fec_total as f64
-        } else {
-            1.0
-        };
+        // `None` until there has been a loss to repair (#560).
+        let recovery_rate_ratio = recovery_ratio(fec_recovered, fec_bursts);
 
         let daita_pad = self.daita_padding_bytes.load(Ordering::Relaxed);
         let daita_decoy_pkts = self.daita_decoy_packets.load(Ordering::Relaxed);
@@ -775,8 +776,8 @@ impl MetricsRegistry {
         let rekeys = self.rekeys.load(Ordering::Relaxed);
         let current_epoch = self.current_epoch.load(Ordering::Relaxed);
 
-        let bypassed_packets = self.split_bypassed_packets.load(Ordering::Relaxed);
-        let bypassed_bytes = self.split_bypassed_bytes.load(Ordering::Relaxed);
+        let blocked_packets = self.split_blocked_packets.load(Ordering::Relaxed);
+        let blocked_bytes = self.split_blocked_bytes.load(Ordering::Relaxed);
         let overlay_packets = self.split_overlay_packets.load(Ordering::Relaxed);
         let overlay_bytes = self.split_overlay_bytes.load(Ordering::Relaxed);
 
@@ -834,8 +835,8 @@ impl MetricsRegistry {
                 current_epoch,
             },
             split_tunnel: SplitTunnelTelemetry {
-                bypassed_packets,
-                bypassed_bytes,
+                blocked_packets,
+                blocked_bytes,
                 overlay_packets,
                 overlay_bytes,
             },
@@ -868,12 +869,8 @@ impl MetricsRegistry {
         let fec_tx = self.fec_tx_symbols.load(Ordering::Relaxed);
         let fec_recovered = self.fec_recovered_symbols.load(Ordering::Relaxed);
         let fec_bursts = self.fec_burst_drops.load(Ordering::Relaxed);
-        let fec_total = fec_recovered + fec_bursts;
-        let recovery_rate_ratio = if fec_total > 0 {
-            fec_recovered as f64 / fec_total as f64
-        } else {
-            1.0
-        };
+        // `None` until there has been a loss to repair (#560).
+        let recovery_rate_ratio = recovery_ratio(fec_recovered, fec_bursts);
 
         let daita_pad = self.daita_padding_bytes.load(Ordering::Relaxed);
         let daita_decoy_pkts = self.daita_decoy_packets.load(Ordering::Relaxed);
@@ -890,8 +887,8 @@ impl MetricsRegistry {
         let rekeys = self.rekeys.load(Ordering::Relaxed);
         let current_epoch = self.current_epoch.load(Ordering::Relaxed);
 
-        let bypassed_packets = self.split_bypassed_packets.load(Ordering::Relaxed);
-        let bypassed_bytes = self.split_bypassed_bytes.load(Ordering::Relaxed);
+        let blocked_packets = self.split_blocked_packets.load(Ordering::Relaxed);
+        let blocked_bytes = self.split_blocked_bytes.load(Ordering::Relaxed);
         let overlay_packets = self.split_overlay_packets.load(Ordering::Relaxed);
         let overlay_bytes = self.split_overlay_bytes.load(Ordering::Relaxed);
 
@@ -934,7 +931,7 @@ impl MetricsRegistry {
         out.push_str("# TYPE yip_traffic_rx_packets_total counter\n");
         let _ = writeln!(out, "yip_traffic_rx_packets_total {rx_packets}");
 
-        out.push_str("# HELP yip_traffic_dropped_packets_total Packets dropped due to route errors or queue overflow\n");
+        out.push_str("# HELP yip_traffic_dropped_packets_total Packets and datagrams that delivered nothing, among them unroutable or filtered packets, datagrams that did not open, FEC symbols the receiver did not need (a repair or copy after its packet was already delivered), symbols of a packet not yet complete, packets held for reordering, and loss reports that set off no resend\n");
         out.push_str("# TYPE yip_traffic_dropped_packets_total counter\n");
         let _ = writeln!(out, "yip_traffic_dropped_packets_total {dropped_packets}");
 
@@ -943,10 +940,16 @@ impl MetricsRegistry {
         out.push_str("# TYPE yip_spsc_queue_drops_total counter\n");
         let _ = writeln!(out, "yip_spsc_queue_drops_total {spsc_drops}");
 
-        let send_drops = yip_io::send_error::dropped_total();
-        out.push_str("# HELP yip_udp_send_dropped_total Datagrams dropped because the kernel refused them (no route, network down, firewall). Drops from a full send buffer or an oversized datagram are not all counted.\n");
+        out.push_str("# HELP yip_udp_send_dropped_total Datagrams not sent and dropped\n");
         out.push_str("# TYPE yip_udp_send_dropped_total counter\n");
-        let _ = writeln!(out, "yip_udp_send_dropped_total {send_drops}");
+        for reason in yip_io::send_error::DropReason::ALL {
+            let _ = writeln!(
+                out,
+                "yip_udp_send_dropped_total{{reason=\"{}\"}} {}",
+                reason.label(),
+                yip_io::send_error::dropped(reason)
+            );
+        }
 
         // Per-peer metrics
         if !peer_stats.is_empty() {
@@ -1026,9 +1029,14 @@ as the FEC encoder is set per peer\n",
         out.push_str("# TYPE yip_arq_retransmits_total counter\n");
         let _ = writeln!(out, "yip_arq_retransmits_total {arq_retransmits}");
 
-        out.push_str("# HELP yip_fec_recovery_rate_ratio Ratio of recovered to missing symbols\n");
+        out.push_str(
+            "# HELP yip_fec_recovery_rate_ratio Recovered objects over recovered plus lost; absent until a loss\n",
+        );
         out.push_str("# TYPE yip_fec_recovery_rate_ratio gauge\n");
-        let _ = writeln!(out, "yip_fec_recovery_rate_ratio {recovery_rate_ratio:.4}");
+        // No sample at all when nothing was measured (#560), not a 1.0.
+        if let Some(ratio) = recovery_rate_ratio {
+            let _ = writeln!(out, "yip_fec_recovery_rate_ratio {ratio:.4}");
+        }
 
         // DAITA metrics
         out.push_str(
@@ -1119,21 +1127,18 @@ as the FEC encoder is set per peer\n",
         );
 
         // Split tunnel metrics
-        out.push_str("# HELP yip_split_tunnel_bypassed_packets_total Packets routed directly to physical interface\n");
-        out.push_str("# TYPE yip_split_tunnel_bypassed_packets_total counter\n");
+        out.push_str("# HELP yip_split_tunnel_blocked_packets_total Packets the split-tunnel rules kept out of the tunnel, dropped (not routed elsewhere)\n");
+        out.push_str("# TYPE yip_split_tunnel_blocked_packets_total counter\n");
         let _ = writeln!(
             out,
-            "yip_split_tunnel_bypassed_packets_total {bypassed_packets}"
+            "yip_split_tunnel_blocked_packets_total {blocked_packets}"
         );
 
         out.push_str(
-            "# HELP yip_split_tunnel_bypassed_bytes_total Bytes routed outside overlay mesh\n",
+            "# HELP yip_split_tunnel_blocked_bytes_total Bytes the split-tunnel rules dropped\n",
         );
-        out.push_str("# TYPE yip_split_tunnel_bypassed_bytes_total counter\n");
-        let _ = writeln!(
-            out,
-            "yip_split_tunnel_bypassed_bytes_total {bypassed_bytes}"
-        );
+        out.push_str("# TYPE yip_split_tunnel_blocked_bytes_total counter\n");
+        let _ = writeln!(out, "yip_split_tunnel_blocked_bytes_total {blocked_bytes}");
 
         out.push_str("# HELP yip_split_tunnel_overlay_packets_total Packets matched and forwarded across mesh overlay\n");
         out.push_str("# TYPE yip_split_tunnel_overlay_packets_total counter\n");
@@ -1555,6 +1560,7 @@ mod tests {
             name_source: None,
             name_collision: false,
             allowed_ips: Vec::new(),
+            path: None,
         }
     }
 
@@ -1714,16 +1720,24 @@ mod tests {
 
     #[test]
     fn prometheus_exposition_has_dropped_sends() {
-        let before = yip_io::send_error::dropped_total();
-        yip_io::send_error::note_dropped(&std::io::Error::from_raw_os_error(libc::ENETUNREACH), 7);
-        let rendered = MetricsRegistry::new().render_prometheus(&[]);
-        assert!(rendered.contains("# TYPE yip_udp_send_dropped_total counter\n"));
-        let value: u64 = rendered
-            .lines()
-            .find_map(|l| l.strip_prefix("yip_udp_send_dropped_total "))
-            .and_then(|v| v.parse().ok())
-            .expect("yip_udp_send_dropped_total");
-        assert!(value >= before + 7, "{value} after {before}");
+        use yip_io::send_error::{dropped, note_dropped, DropReason};
+        for (errno, reason, label) in [
+            (libc::EAGAIN, DropReason::Buffer, "buffer"),
+            (libc::EMSGSIZE, DropReason::TooBig, "too_big"),
+            (libc::ENETUNREACH, DropReason::Refused, "refused"),
+        ] {
+            let before = dropped(reason);
+            note_dropped(&std::io::Error::from_raw_os_error(errno), 7);
+            let rendered = MetricsRegistry::new().render_prometheus(&[]);
+            assert!(rendered.contains("# TYPE yip_udp_send_dropped_total counter\n"));
+            let series = format!("yip_udp_send_dropped_total{{reason=\"{label}\"}} ");
+            let value: u64 = rendered
+                .lines()
+                .find_map(|l| l.strip_prefix(&series))
+                .and_then(|v| v.parse().ok())
+                .expect(label);
+            assert!(value >= before + 7, "{label}: {value} after {before}");
+        }
     }
 
     #[test]
@@ -1740,7 +1754,7 @@ mod tests {
         assert_eq!(snap.fec.symbols_tx, 64);
         assert_eq!(snap.fec.recovered_symbols, 16);
         assert_eq!(snap.fec.unrecoverable_bursts, 4);
-        assert!((snap.fec.recovery_rate_ratio - 0.8).abs() < 1e-6);
+        assert!((snap.fec.recovery_rate_ratio.unwrap() - 0.8).abs() < 1e-6);
 
         assert_eq!(snap.daita.padding_bytes, 512);
         assert_eq!(snap.daita.decoy_packets, 2);
@@ -1757,24 +1771,46 @@ mod tests {
     }
 
     #[test]
+    fn an_unmeasured_fec_recovery_rate_is_absent_not_one() {
+        // #560: with no loss there is no rate; a gauge of 1.0 claimed 100%.
+        let registry = MetricsRegistry::new();
+        registry.record_fec_tx(64);
+        assert_eq!(registry.snapshot(&[]).fec.recovery_rate_ratio, None);
+        let rendered = registry.render_prometheus(&[]);
+        assert!(
+            !rendered.contains("\nyip_fec_recovery_rate_ratio "),
+            "no sample without a measurement: {rendered}"
+        );
+    }
+
+    #[test]
+    fn split_tunnel_help_says_blocked_packets_are_dropped() {
+        // #559: nothing routes them out the physical interface.
+        let rendered = MetricsRegistry::new().render_prometheus(&[]);
+        assert!(!rendered.contains("physical interface"), "{rendered}");
+        assert!(!rendered.contains("bypassed"), "{rendered}");
+        assert!(rendered.contains("yip_split_tunnel_blocked_packets_total 0"));
+    }
+
+    #[test]
     fn test_split_tunnel_and_crypto_metrics() {
         let registry = MetricsRegistry::new();
-        registry.record_split_tunnel_bypass(1024, 8);
+        registry.record_split_tunnel_block(1024, 8);
         registry.record_split_tunnel_overlay(2048, 16);
         registry.record_handshake_failure();
         registry.set_current_epoch(42);
 
         let snap = registry.snapshot(&[]);
-        assert_eq!(snap.split_tunnel.bypassed_bytes, 1024);
-        assert_eq!(snap.split_tunnel.bypassed_packets, 8);
+        assert_eq!(snap.split_tunnel.blocked_bytes, 1024);
+        assert_eq!(snap.split_tunnel.blocked_packets, 8);
         assert_eq!(snap.split_tunnel.overlay_bytes, 2048);
         assert_eq!(snap.split_tunnel.overlay_packets, 16);
         assert_eq!(snap.crypto.handshake_failures, 1);
         assert_eq!(snap.crypto.current_epoch, 42);
 
         let rendered = registry.render_prometheus(&[]);
-        assert!(rendered.contains("yip_split_tunnel_bypassed_packets_total 8"));
-        assert!(rendered.contains("yip_split_tunnel_bypassed_bytes_total 1024"));
+        assert!(rendered.contains("yip_split_tunnel_blocked_packets_total 8"));
+        assert!(rendered.contains("yip_split_tunnel_blocked_bytes_total 1024"));
         assert!(rendered.contains("yip_split_tunnel_overlay_packets_total 16"));
         assert!(rendered.contains("yip_split_tunnel_overlay_bytes_total 2048"));
         assert!(rendered.contains("yip_crypto_handshake_failures_total 1"));
@@ -1802,6 +1838,7 @@ mod tests {
             alias: None,
             controller_name: None,
             allowed_ips: Vec::new(),
+            path: None,
             name: None,
             name_source: None,
             name_collision: false,
@@ -2008,6 +2045,7 @@ mod tests {
             alias: None,
             controller_name: None,
             allowed_ips: Vec::new(),
+            path: None,
             name: None,
             name_source: None,
             name_collision: false,
@@ -2035,59 +2073,59 @@ mod tests {
     }
 
     #[test]
-    fn shard_fec_reports_merge_and_recovery_rate() {
+    fn shard_status_merge_and_recovery_ratio() {
         use yip_proto::control::FecAdaptiveStatus;
-        let mut a = ShardFecReport {
-            total_symbols_tx: 1,
-            recovered_symbols_rx: 2,
-            unrecoverable_burst_drops: 3,
-            adaptive: FecAdaptiveStatus {
+        let mut a = ShardStatus {
+            fec_symbols_tx: 1,
+            fec_recovered: 2,
+            fec_lost: 3,
+            fec_adaptive: FecAdaptiveStatus {
                 source_symbols_tx: 4,
                 repair_symbols_tx: 5,
                 bulk_raw_loss_pct: 6.0,
                 bulk_proactive: false,
                 retransmit_symbols_tx: 7,
+                retransmits_tx: Some(8),
             },
+            ..Default::default()
         };
-        let b = ShardFecReport {
-            total_symbols_tx: 10,
-            recovered_symbols_rx: 20,
-            unrecoverable_burst_drops: 30,
-            adaptive: FecAdaptiveStatus {
+        let b = ShardStatus {
+            fec_symbols_tx: 10,
+            fec_recovered: 20,
+            fec_lost: 30,
+            fec_adaptive: FecAdaptiveStatus {
                 source_symbols_tx: 40,
                 repair_symbols_tx: 50,
                 bulk_raw_loss_pct: 3.0,
                 bulk_proactive: true,
                 retransmit_symbols_tx: 70,
+                retransmits_tx: Some(80),
             },
+            ..Default::default()
         };
-        a.merge(&b);
+        a.add(&b);
         assert_eq!(
-            (
-                a.total_symbols_tx,
-                a.recovered_symbols_rx,
-                a.unrecoverable_burst_drops
-            ),
+            (a.fec_symbols_tx, a.fec_recovered, a.fec_lost),
             (11, 22, 33)
         );
         assert_eq!(
             (
-                a.adaptive.source_symbols_tx,
-                a.adaptive.repair_symbols_tx,
-                a.adaptive.retransmit_symbols_tx
+                a.fec_adaptive.source_symbols_tx,
+                a.fec_adaptive.repair_symbols_tx,
+                a.fec_adaptive.retransmit_symbols_tx
             ),
             (44, 55, 77)
         );
-        assert!((a.adaptive.bulk_raw_loss_pct - 6.0).abs() < f32::EPSILON);
-        assert!(a.adaptive.bulk_proactive);
-        assert!((a.loss_recovery_rate_pct() - 40.0).abs() < 1e-4);
-        assert!((ShardFecReport::default().loss_recovery_rate_pct() - 100.0).abs() < 1e-6);
+        assert_eq!(a.fec_adaptive.retransmits_tx, Some(88));
+        assert!((a.fec_adaptive.bulk_raw_loss_pct - 6.0).abs() < f32::EPSILON);
+        assert!(a.fec_adaptive.bulk_proactive);
+        assert_eq!(recovery_ratio(a.fec_recovered, a.fec_lost), Some(0.4));
         let reg = MetricsRegistry::new();
-        reg.update_shard_fec(2, b.clone());
-        assert_eq!(reg.merged_fec(0, ShardFecReport::default()), b);
+        reg.update_shard_status(2, b.clone());
+        assert_eq!(reg.merged_shard_status(0, ShardStatus::default()), b);
         assert_eq!(
-            reg.merged_fec(2, ShardFecReport::default()),
-            ShardFecReport::default()
+            reg.merged_shard_status(2, ShardStatus::default()),
+            ShardStatus::default()
         );
     }
 
@@ -2252,5 +2290,18 @@ mod tests {
         assert!(rendered.contains("yip_mdns_dropped_total{reason=\"quota\"} 1\n"));
         assert!(rendered.contains("# TYPE yip_mdns_goodbyes_sent_total counter\n"));
         assert!(rendered.contains("yip_mdns_goodbyes_sent_total 4\n"));
+    }
+
+    #[test]
+    fn shard_status_add_ors_bulk_proactive() {
+        let mut a = ShardStatus::default();
+        let mut b = ShardStatus::default();
+        a.fec_adaptive.bulk_proactive = false;
+        b.fec_adaptive.bulk_proactive = true;
+        a.add(&b);
+        assert!(
+            a.fec_adaptive.bulk_proactive,
+            "ShardStatus::add must OR bulk_proactive across shards"
+        );
     }
 }

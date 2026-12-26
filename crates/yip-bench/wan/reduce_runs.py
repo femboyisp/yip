@@ -24,6 +24,24 @@ import sys
 from pathlib import Path
 
 KEY = ("host_pair", "tunnel", "profile", "param", "metric")
+
+# A run made with the receiver-side loss sweep (#530: netem on the receiver's
+# ingress, checked at every step) is not comparable with the older runs, which
+# dropped whole GSO sends on host A's egress. Its rows are grouped under the
+# host pair with this suffix, so the two methods are never pooled.
+RECEIVER_SIDE = " (loss on the receiver)"
+
+
+def receiver_side(rows) -> bool:
+    """True if the rows are a receiver-side run: they carry the per-step
+    check rows, or the sweep in both directions."""
+    return any(r.get("profile", "").endswith("_outside_drops")
+               or r.get("profile", "").startswith(("sloss_", "sburst_")) for r in rows)
+
+
+def pair_key(host_pair: str, rows) -> str:
+    """The host_pair a run's rows are summarised under."""
+    return host_pair + RECEIVER_SIDE if receiver_side(rows) else host_pair
 FIELDS = list(KEY) + ["n", "median", "min", "max", "first_ts", "last_ts", "commits"]
 
 
@@ -35,22 +53,26 @@ def reduce_runs(csv_paths, output_path):
     groups = {}
     for p in csv_paths:
         with open(p, "r", encoding="utf-8", newline="") as f:
-            for r in csv.DictReader(f):
-                try:
-                    v = float(r["value"])
-                except (KeyError, TypeError, ValueError):
-                    continue
-                key_vals = [r.get(c) for c in KEY]
-                if any(x is None for x in key_vals):
-                    # A short row (missing columns) cannot be grouped; skip it.
-                    continue
-                k = tuple(str(x) for x in key_vals)
-                g = groups.setdefault(k, {"vals": [], "ts": [], "commits": []})
-                g["vals"].append(v)
-                g["ts"].append(r.get("ts", ""))
-                c = r.get("commit", "")
-                if c and c not in g["commits"]:
-                    g["commits"].append(c)
+            rows = list(csv.DictReader(f))
+        suffix = RECEIVER_SIDE if receiver_side(rows) else ""
+        for r in rows:
+            if suffix and r.get("host_pair") is not None:
+                r = {**r, "host_pair": r["host_pair"] + suffix}
+            try:
+                v = float(r["value"])
+            except (KeyError, TypeError, ValueError):
+                continue
+            key_vals = [r.get(c) for c in KEY]
+            if any(x is None for x in key_vals):
+                # A short row (missing columns) cannot be grouped; skip it.
+                continue
+            k = tuple(str(x) for x in key_vals)
+            g = groups.setdefault(k, {"vals": [], "ts": [], "commits": []})
+            g["vals"].append(v)
+            g["ts"].append(r.get("ts", ""))
+            c = r.get("commit", "")
+            if c and c not in g["commits"]:
+                g["commits"].append(c)
 
     if not groups:
         print("no numeric rows to summarise", file=sys.stderr)

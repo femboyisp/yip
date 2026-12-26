@@ -64,6 +64,10 @@ WAN="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 WORK="${WORK:-$WAN/results/.af-xdp-ec2}"
 mkdir -p "$WORK"
 export SESSION_FILE="$WORK/session.json" ENV_FILE="$WORK/wan.env" KEY_FILE="$WORK/key"
+# The instances power off, and so terminate, this many minutes after `up`
+# (aws-up.sh's --max-lifetime-min); `driver` sets it again after its reboot.
+LIFETIME_MIN="${WAN_MAX_LIFETIME_MIN:-400}"
+DEADLINE_FILE="$WORK/poweroff-deadline"
 export AWS_REGION_A="${AWS_REGION_A:-us-east-1}" AWS_REGION_B="${AWS_REGION_B:-us-west-2}"
 TYPE="${TYPE:-c7i.4xlarge}"
 # The #545 run's images (Ubuntu 26.04 server, 2026-12-18); AMI ids are per
@@ -223,11 +227,21 @@ on() {
 # Remote shell snippet: the NIC that carries the default route.
 NIC='$(ip -o route show default | awk "{print \$5; exit}")'
 
+# no_live_pair: stop if a session file says a pair is up. aws-up.sh refuses
+# then, and `up` would take that for its own failure and tear the live pair
+# down; so this runs before anything that can call `down`.
+no_live_pair() {
+    [ ! -f "$SESSION_FILE" ] || die "$SESSION_FILE exists: a pair is up; run '$0 down' first, or use the phases one by one"
+}
+
 up() {
+    no_live_pair
     # Torn down if interrupted or if aws-up.sh fails partway.
     trap 'down; exit 130' INT TERM HUP
+    echo $(($(date +%s) + LIFETIME_MIN * 60)) >"$DEADLINE_FILE"
     bash "$WAN/aws-up.sh" --instance-type "$TYPE" --ssh-user root \
         --ami-a "$AMI_A" --ami-b "$AMI_B" --key-file "$KEY_FILE" \
+        --max-lifetime-min "$LIFETIME_MIN" \
         --session-file "$SESSION_FILE" --env-file "$ENV_FILE" || {
         down
         die "aws-up.sh failed"
@@ -342,7 +356,28 @@ EOF
         # has no zero-copy, and every zero-copy row would measure copy mode.
         v="$(on "$h" 'cat /sys/module/ena/version 2>/dev/null')" || v=""
         [[ "$v" == "$ENA_VER"* ]] || die "$h runs ENA '${v:-none}' after the reboot, not $ENA_VER"
+        rearm_poweroff "$h"
     done
+}
+
+# rearm_poweroff <host>: the timed power-off aws-up.sh set at first boot is
+# gone after a reboot; set it again for what is left of the lifetime counted
+# from `up`, and read it back.
+rearm_poweroff() {
+    local h="$1" deadline left
+    deadline="$(cat "$DEADLINE_FILE" 2>/dev/null)" || deadline=""
+    if [[ ! "$deadline" =~ ^[0-9]+$ ]]; then
+        log "no power-off deadline in $DEADLINE_FILE: $h gets the full ${LIFETIME_MIN} min"
+        deadline=$(($(date +%s) + LIFETIME_MIN * 60))
+    fi
+    left=$(((deadline - $(date +%s) + 59) / 60))
+    ((left >= 1)) || left=1
+    on "$h" "systemctl stop yb-max-lifetime.timer 2>/dev/null; systemctl reset-failed yb-max-lifetime.timer yb-max-lifetime.service 2>/dev/null;
+        systemd-run --unit=yb-max-lifetime --on-active=${left}min systemctl poweroff >/dev/null" ||
+        die "$h: could not set the power-off timer again after the reboot"
+    [ "$(on "$h" 'systemctl is-active yb-max-lifetime.timer' 2>/dev/null)" = active ] ||
+        die "$h: the power-off timer is not active after the reboot"
+    log "$h: powers off in ${left} min"
 }
 
 # Mode table: name -> "binary driver ifname xdp_mode shards mtu queues env"
@@ -627,6 +662,7 @@ EOF
 
 all() {
     IN_ALL=1
+    no_live_pair
     preflight
     trap 'down || exit 1' EXIT
     trap 'down; exit 130' INT TERM HUP
