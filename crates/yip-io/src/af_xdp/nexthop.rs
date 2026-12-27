@@ -29,6 +29,7 @@ const RTA_OIF: u16 = 4;
 const RTA_GATEWAY: u16 = 5;
 const RTA_PREFSRC: u16 = 7;
 const RTA_METRICS: u16 = 8;
+const RTA_MARK: u16 = 16;
 const RTAX_MTU: u16 = 2;
 const IFADDRMSG_LEN: usize = 8;
 const IFA_ADDRESS: u16 = 1;
@@ -186,6 +187,9 @@ pub fn build_route_request(seq: u32, dst: IpAddr, src: Option<IpAddr>) -> Vec<u8
     if let Some(src) = src {
         push_attr(&mut b, RTA_SRC, &ip_bytes(&src));
     }
+    // Looked up as the kernel would route yipd's own datagrams: with an exit
+    // route up, an unmarked lookup answers with the tunnel (#573).
+    push_attr(&mut b, RTA_MARK, &crate::UNDERLAY_MARK.to_ne_bytes());
     finish(b)
 }
 
@@ -1094,7 +1098,11 @@ mod tests {
         assert_eq!(req[16], libc::AF_INET as u8);
         assert_eq!(req[17], 32);
         let a: Vec<_> = attrs(&req[16..], RTMSG_LEN).collect();
-        assert_eq!(a, vec![(RTA_DST, &[198u8, 51, 100, 2][..])]);
+        let mark = crate::UNDERLAY_MARK.to_ne_bytes();
+        assert_eq!(
+            a,
+            vec![(RTA_DST, &[198u8, 51, 100, 2][..]), (RTA_MARK, &mark[..])]
+        );
 
         let req6 = build_route_request(8, "2001:db8::2".parse().unwrap(), None);
         assert_eq!(req6[16], libc::AF_INET6 as u8);
@@ -1116,7 +1124,8 @@ mod tests {
             a,
             vec![
                 (RTA_DST, &[198u8, 51, 100, 2][..]),
-                (RTA_SRC, &[10u8, 0, 0, 5][..])
+                (RTA_SRC, &[10u8, 0, 0, 5][..]),
+                (RTA_MARK, &crate::UNDERLAY_MARK.to_ne_bytes()[..])
             ]
         );
         // A source of the other family is left out, not sent mismatched.
@@ -1126,7 +1135,7 @@ mod tests {
             Some("10.0.0.5".parse().unwrap()),
         );
         assert_eq!(mixed[18], 0);
-        assert_eq!(attrs(&mixed[16..], RTMSG_LEN).count(), 1);
+        assert_eq!(attrs(&mixed[16..], RTMSG_LEN).count(), 2);
     }
 
     #[test]
@@ -1465,7 +1474,7 @@ mod tests {
         assert_eq!(build_addr_dump_request(6), want);
 
         let mut want = Vec::new();
-        want.extend_from_slice(&44u32.to_ne_bytes());
+        want.extend_from_slice(&52u32.to_ne_bytes());
         want.extend_from_slice(&libc::RTM_GETROUTE.to_ne_bytes());
         want.extend_from_slice(&(libc::NLM_F_REQUEST as u16).to_ne_bytes());
         want.extend_from_slice(&9u32.to_ne_bytes());
@@ -1477,6 +1486,9 @@ mod tests {
         want.extend_from_slice(&8u16.to_ne_bytes());
         want.extend_from_slice(&RTA_SRC.to_ne_bytes());
         want.extend_from_slice(&[10, 0, 0, 1]);
+        want.extend_from_slice(&8u16.to_ne_bytes());
+        want.extend_from_slice(&RTA_MARK.to_ne_bytes());
+        want.extend_from_slice(&crate::UNDERLAY_MARK.to_ne_bytes());
         assert_eq!(
             build_route_request(
                 9,

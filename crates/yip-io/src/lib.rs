@@ -13,6 +13,7 @@ pub mod epoll;
 pub(crate) mod gso;
 pub mod ifaddrs;
 pub mod local_mtu;
+mod mark;
 pub mod nonce;
 pub mod pipeline;
 #[cfg(target_os = "linux")]
@@ -52,6 +53,9 @@ pub use ack_coalesce::AckCompressor;
 pub use addr::{sockaddr_to_std, std_to_sockaddr};
 pub use bpf::{BpfFilterStatus, XdpRedirectFilter};
 pub use ifaddrs::{local_interface_addrs, local_interfaces, LocalInterfaceInfo};
+#[cfg(target_os = "linux")]
+pub use mark::mark_of;
+pub use mark::{mark_failure, mark_underlay, UNDERLAY_MARK};
 
 /// Parse the default gateway interface name from the contents of Linux `/proc/net/route`.
 pub fn parse_default_gateway_from_route(content: &str) -> Option<String> {

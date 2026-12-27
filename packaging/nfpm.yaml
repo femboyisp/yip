@@ -139,12 +139,16 @@ contents:
 
 # postinstall.sh never starts or restarts a service; preremove.sh stops them
 # on removal only, not on upgrade.
+# yipd runs `ip` for its routes, and `nft` for an exit route on a host with
+# strict reverse-path filtering.
 overrides:
   deb:
+    recommends: [iproute2, nftables]
     scripts:
       postinstall: ./postinstall.sh
       preremove: ./preremove.sh
   rpm:
+    recommends: [iproute, nftables]
     scripts:
       postinstall: ./postinstall.sh
       preremove: ./preremove.sh

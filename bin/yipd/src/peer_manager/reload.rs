@@ -112,6 +112,8 @@ pub(super) fn not_applied(running: &Config, new: &Config) -> Vec<&'static str> {
         split_dns: _,
         dns_allow_cidrs: _,
         control_accept_split_dns: _,
+        require_exit: _,
+        exit_local: _,
         // The name comes from `device_name`, or with `publish_hostname=false`
         // from the node; without either the running name stays.
         device_name,

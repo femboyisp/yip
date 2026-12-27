@@ -412,7 +412,7 @@ fn write_cli_usage(subcmd: &str, out: &mut dyn std::io::Write) -> std::io::Resul
             )?;
             writeln!(
                 out,
-                "  -m, --route-mode <MODE>   Label in the ticket (MeshOnly, ExitNode, SplitTunnel);\n                            it changes no routes: a full tunnel is not supported yet"
+                "  -m, --route-mode <MODE>   Label in the ticket (MeshOnly, ExitNode, SplitTunnel);\n                            it changes no routes: an exit is allowed_ips = 0.0.0.0/0, ::/0"
             )?;
             writeln!(
                 out,

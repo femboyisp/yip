@@ -698,6 +698,13 @@ pub struct Config {
     /// Domains for which (and for the names under them) the controller may
     /// choose the nameservers (`control_accept_split_dns=`). Empty: none.
     pub control_accept_split_dns: Vec<String>,
+    /// While yipd runs, traffic an exit would carry is blocked when there is
+    /// none, instead of leaving by the host's own routes (`require_exit=`,
+    /// #573). Never from the controller.
+    pub require_exit: bool,
+    /// Prefixes for which the host's own routes stay in force beside an exit,
+    /// whatever their width and wherever they come from (`exit_local=`).
+    pub exit_local: Vec<crate::ctrl_routes::Route>,
     /// The daemon flags that override the file (`yipd <conf> --mtu …`),
     /// kept so a reload applies them again (#567). Empty for a parsed file.
     pub cli_overrides: CliOverrides,
@@ -1958,6 +1965,8 @@ impl Config {
         let mut control_accept_v4 = Vec::new();
         let mut control_accept_v6 = Vec::new();
         let mut control_accept_split_dns = Vec::new();
+        let mut require_exit = false;
+        let mut exit_local = Vec::new();
         // #567: `overlay_ip=` (an alias of `ipv4=`), `daita_padding=`, the
         // REALITY sugar keys, and the `reality://` URL they complete.
         let mut overlay_ip: Option<(std::net::Ipv4Addr, u8)> = None;
@@ -2705,6 +2714,19 @@ impl Config {
                 "control_accept_split_dns" => {
                     control_accept_split_dns.extend(parse_domain_list(val)?);
                 }
+                "require_exit" => require_exit = parse_bool_key("require_exit", val)?,
+                "exit_local" => {
+                    use crate::ctrl_routes::Route;
+                    let (v4, v6) = parse_mixed_cidr_list(val)?;
+                    if v4.iter().any(|r| r.1 == 0) || v6.iter().any(|r| r.1 == 0) {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            "exit_local cannot be everything: leave the exit out instead",
+                        ));
+                    }
+                    exit_local.extend(v4.into_iter().map(|(ip, p)| Route::v4(ip, p)));
+                    exit_local.extend(v6.into_iter().map(|(ip, p)| Route::v6(ip, p)));
+                }
                 "allowed_ips_v6" => {
                     let parsed = parse_ipv6_cidr_list(val)?;
                     if in_peer_block || cur_pk.is_some() {
@@ -3238,6 +3260,8 @@ impl Config {
             control_accept_v4,
             control_accept_v6,
             control_accept_split_dns,
+            require_exit,
+            exit_local,
             cli_overrides: CliOverrides::default(),
             control_socket_optional: false,
         };
@@ -5436,6 +5460,7 @@ local_public=0000000000000000000000000000000000000000000000000000000000000002
             Some(std::path::PathBuf::from("/var/lib/yip/n.ctrl"))
         );
         assert!(c.control_insecure && c.control_allow_exit);
+        assert!(!c.require_exit && c.exit_local.is_empty());
         assert_eq!(c.control_public, Some([1; 32]));
         assert!(c.control_allow_unsigned_map);
         assert!(c.control_require_signed_map);
@@ -5448,6 +5473,18 @@ local_public=0000000000000000000000000000000000000000000000000000000000000002
             ]
         );
         assert_eq!(c.control_accept_v6, vec![("fd12::".parse().unwrap(), 48)]);
+
+        let c = Config::parse(&format!(
+            "{CTRL_BASE}control_url=https://c\nrequire_exit = true\n\
+             exit_local = 203.0.113.9/24, 2001:db8::/56\nexit_local = 198.51.100.0/24\n"
+        ))
+        .unwrap();
+        assert!(c.require_exit);
+        let local: Vec<String> = c.exit_local.iter().map(ToString::to_string).collect();
+        assert_eq!(
+            local,
+            ["203.0.113.0/24", "2001:db8::/56", "198.51.100.0/24"]
+        );
 
         // Empty values set nothing; booleans parse both ways.
         let c = Config::parse(&format!(
@@ -5471,6 +5508,9 @@ local_public=0000000000000000000000000000000000000000000000000000000000000002
             "control_insecure=maybe",
             "control_endpoint=nope",
             "control_accept_routes=x",
+            "require_exit=perhaps",
+            "exit_local=0.0.0.0/0",
+            "exit_local=fd12::/48, ::/0",
             "control_public=abcd",
             "control_require_signed_map=perhaps",
             "control_public=zz01010101010101010101010101010101010101010101010101010101010101",

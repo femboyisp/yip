@@ -128,6 +128,11 @@ pub fn netmap_path(state: &Path) -> PathBuf {
     with_suffix(state, ".netmap")
 }
 
+/// The controller's and the relays' addresses, beside `state` (#573).
+pub fn addrs_path(state: &Path) -> PathBuf {
+    with_suffix(state, ".addrs")
+}
+
 /// Keys of an enrolment in progress, beside `state`.
 pub fn pending_path(state: &Path) -> PathBuf {
     with_suffix(state, ".pending")
@@ -1675,6 +1680,7 @@ mod tests {
         let st = Path::new("/var/lib/yip/n.ctrl");
         assert_eq!(cert_path(st), PathBuf::from("/var/lib/yip/n.ctrl.cert"));
         assert_eq!(netmap_path(st), PathBuf::from("/var/lib/yip/n.ctrl.netmap"));
+        assert_eq!(addrs_path(st), PathBuf::from("/var/lib/yip/n.ctrl.addrs"));
         assert_eq!(
             pending_path(st),
             PathBuf::from("/var/lib/yip/n.ctrl.pending")

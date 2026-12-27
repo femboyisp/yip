@@ -310,6 +310,7 @@ fn run(
             backoff_ms = (backoff_ms * 2).min(MAX_BACKOFF_MS);
             continue;
         }
+        crate::known::confirm(addr.ip());
 
         if let Err(e) = pump(
             &mut stream,
@@ -467,7 +468,14 @@ async fn run_reality(
     let mut backoff_ms = INITIAL_BACKOFF_MS;
 
     loop {
-        let tcp = match tokio::net::TcpStream::connect((host, port)).await {
+        let found = tokio::net::lookup_host((host, port))
+            .await
+            .map(Iterator::collect);
+        let dialled = match crate::known::or_last_known(host, port, found) {
+            Ok(addrs) => crate::port::dial_async(&addrs).await,
+            Err(e) => Err(e),
+        };
+        let tcp = match dialled {
             Ok(t) => t,
             Err(e) => {
                 eprintln!("relay_client(reality): connect to {host}:{port} failed: {e}");
@@ -476,6 +484,7 @@ async fn run_reality(
                 continue;
             }
         };
+        let peer_ip = tcp.peer_addr().ok().map(|a| a.ip());
         // Disable Nagle: the pump issues many small writes; Nagle+delayed-ACK
         // would add ~40ms latency, gratuitous on a latency-sensitive VPN.
         let _ = tcp.set_nodelay(true);
@@ -518,6 +527,10 @@ async fn run_reality(
                 continue;
             }
         };
+        // Handshake done: confirm the verified relay's IP.
+        if let Some(ip) = peer_ip {
+            crate::known::confirm(ip);
+        }
         let since = Instant::now();
 
         if let Err(e) = pump_reality(
@@ -746,14 +759,11 @@ fn drain_socketpair(
 }
 
 /// Resolve `host:port` to one `SocketAddr` (re-resolved on every connect
-/// attempt so a relay IP change is picked up on the next reconnect).
+/// attempt so a relay IP change is picked up on the next reconnect), or to
+/// its last known address when the lookup fails.
 fn resolve(host: &str, port: u16) -> io::Result<SocketAddr> {
-    (host, port).to_socket_addrs()?.next().ok_or_else(|| {
-        io::Error::new(
-            io::ErrorKind::NotFound,
-            "relay host resolved to no addresses",
-        )
-    })
+    let found = (host, port).to_socket_addrs().map(Iterator::collect);
+    crate::known::or_last_known(host, port, found).map(|addrs| addrs[0])
 }
 
 /// Drive one live TLS connection: pipe obf-wrapped envelope bytes between the
