@@ -267,3 +267,33 @@ fn worker_shards_know_the_ipv4_owners_too() {
         "worker shard must still route unowned addresses in 10.100.0.0/24 to Peer A"
     );
 }
+
+/// The IPv4 owners go to the worker shards once there are any.
+#[test]
+fn the_ipv4_owners_wait_for_worker_shards() {
+    let ca = test_ca();
+    let local = generate_keypair();
+    let owner = generate_keypair();
+    let mut pm = PeerManager::new(
+        local.private,
+        local.public,
+        &[],
+        TunnelMode::L3Tun,
+        None,
+        Some(membership_trusting_ca_via_roots(&ca, local.public)),
+        false,
+    );
+    let ip = Ipv4Addr::new(10, 100, 0, 5);
+    let rec = signed_v4_record(&ca, owner.public, 2, Some(ip), &[], 1);
+    let m = pm.membership.as_mut().unwrap();
+    assert!(m.ingest_record(rec, now_secs()));
+    pm.reconcile_v4_owners();
+    let mut sent = |shards: usize| {
+        let _ = pm.drain_shard_msgs().count();
+        pm.set_num_shards(shards);
+        pm.drain_shard_msgs()
+            .filter(|m| matches!(m, crate::sharding::ShardMsg::CtrlYieldV4(_)))
+            .count()
+    };
+    assert_eq!((sent(1), sent(2)), (0, 1));
+}

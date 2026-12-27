@@ -196,3 +196,31 @@ fn rapid_punch_to_is_rate_limited_and_emits_no_junk_burst() {
         "rate-limited PunchTo must not inject a candidate into path"
     );
 }
+
+#[test]
+fn addresses_a_relay_may_name() {
+    let ok = |a: &str| super::relay::is_valid_relay_candidate_addr(a.parse().unwrap());
+    for a in [
+        "198.51.100.1:51820",
+        "10.0.0.1:1",
+        "[2001:db8::1]:51820",
+        "[fd00::1]:51820",
+        // Next to the link-local range, not in it.
+        "[fec0::1]:51820",
+        "[::ffff:198.51.100.1]:51820",
+    ] {
+        assert!(ok(a), "{a}");
+    }
+    for a in [
+        "198.51.100.1:0",
+        "[2001:db8::1]:0",
+        "[::]:51820",
+        "[::1]:51820",
+        "[fe80::1]:51820",
+        "[febf::1]:51820",
+        "[ff02::1]:51820",
+        "[::ffff:127.0.0.1]:51820",
+    ] {
+        assert!(!ok(a), "{a}");
+    }
+}

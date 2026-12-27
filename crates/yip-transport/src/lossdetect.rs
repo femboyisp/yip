@@ -1581,4 +1581,16 @@ mod tests {
         d.on_seen(0, 4); // symbol 1 of object 0, 4 of 5 ms on
         assert_eq!(d.grace_ms(), 5);
     }
+
+    /// Another symbol of an object already seen does not make its stream the
+    /// one heard from last.
+    #[test]
+    fn a_counter_seen_again_does_not_change_the_reported_stream() {
+        let mut d = LossDetector::new(5, 64);
+        d.set_stride(2);
+        d.on_seen(10, 0);
+        d.on_seen(11, 1);
+        d.on_seen(10, 2);
+        assert_eq!(d.streams[d.latest_stream].high_counter, 11);
+    }
 }

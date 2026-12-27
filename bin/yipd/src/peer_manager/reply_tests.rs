@@ -170,3 +170,34 @@ fn replies_that_do_not_open_are_read_at_a_limited_rate() {
         PeerSessionState::Established(_)
     ));
 }
+
+/// Only the first refused reply of a handshake is worth a log line.
+#[test]
+fn only_the_first_refused_reply_is_reported() {
+    let (mut pm, _, _) = dialing(false);
+    let first = |pm: &PeerManager| match &pm.peers[0].state {
+        PeerSessionState::Handshaking(dial) => dial.hs.first_refusal(),
+        _ => panic!("the dial is in flight"),
+    };
+    assert!(!first(&pm));
+    deliver(&mut pm, &made_up(), false, 10);
+    assert!(first(&pm));
+    deliver(&mut pm, &made_up(), false, 5_000);
+    assert!(!first(&pm));
+}
+
+/// A reply is one only with its type: the peer's own under another type is
+/// refused, and still completes the dial under its own.
+#[test]
+fn a_reply_with_another_type_is_refused() {
+    let (mut pm, peer, init) = dialing(false);
+    let reply = answer(&peer, &init);
+    let PeerSessionState::Handshaking(dial) = &mut pm.peers[0].state else {
+        panic!("the dial is in flight");
+    };
+    let mut other = reply.clone();
+    other[0] = PacketType::Data as u8;
+    assert!(dial.hs.read_reply(&other, 10).is_err());
+    assert!(dial.hs.read_reply(&[], 10).is_err());
+    assert!(dial.hs.read_reply(&reply, 10).is_ok());
+}

@@ -1010,7 +1010,7 @@ fn a_two_relay_node_reaches_its_peer_through_the_secondary_when_the_primary_is_b
         }
     }
     // Three self-lookup misses mark the primary down; the first goes out
-    // with the first registration, within a tick of coming online.
+    // once the node relays through it.
     let detect = u64::from(SELF_LOOKUP_MISSES_DOWN) * SELF_LOOKUP_TIMEOUT_MS + ROUND_MS;
     for d in down_at {
         let d = d.unwrap() - t0;
@@ -1019,12 +1019,11 @@ fn a_two_relay_node_reaches_its_peer_through_the_secondary_when_the_primary_is_b
             "primary marked down after {d} ms (bound {detect})"
         );
     }
-    // The secondary answers the lookups at once, so the peer is reached
-    // through it after the punch window (no direct path), before the primary
-    // is even declared down: by the first ping (one round) plus one punch
-    // window plus a round of slack.
+    // Until then the handshake goes to the primary. The first retry after it
+    // is down goes through the secondary.
     let first_pong = w.nodes.iter().map(|n| n.pongs[0]).max().unwrap() - t0;
-    let bound = crate::path::PUNCH_MS + 2 * ROUND_MS;
+    let down = down_at.iter().flatten().max().unwrap() - t0;
+    let bound = down + HANDSHAKE_RETRY_MS + STEP_MS;
     assert!(
         first_pong <= bound,
         "first probe answered after {first_pong} ms (bound {bound})"

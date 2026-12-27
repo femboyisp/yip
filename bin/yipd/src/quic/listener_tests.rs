@@ -163,3 +163,112 @@ fn a_proven_connection_keeps_its_place() {
     assert!(net.up(peer) && net.up(moved));
     assert!(net.server.conns.len() <= QUIC_UNPROVEN_MAX + 2);
 }
+
+/// Who is let in, who has to show its address first, and who gives way.
+#[test]
+fn strangers_and_peers_are_judged_apart() {
+    let ip = |s: &str| s.parse::<IpAddr>().unwrap();
+    let mut server = QuicEndpoint::new();
+    server.set_peer_ips([ip("192.0.2.1")].into_iter());
+    let mut net = Net::new(server);
+    // One from each of several networks: none of them crowds the others.
+    for i in 1..=QUIC_UNPROVEN_PER_IP + 1 {
+        net.join(&format!("10.0.{i}.1:1234"));
+    }
+    net.run(12);
+    for validated in [false, true] {
+        let judged = net.server.admit(ip("10.0.200.1"), validated);
+        assert!(matches!(judged, Admission::Accept));
+    }
+    // Half of the strangers' places taken: the next one shows its address.
+    for i in QUIC_UNPROVEN_PER_IP + 2..=QUIC_UNPROVEN_MAX / 2 {
+        net.join(&format!("10.0.{i}.1:1234"));
+    }
+    net.run(12);
+    assert_eq!(net.server.conns.len(), QUIC_UNPROVEN_MAX / 2);
+    let judge = |net: &Net, from: &str, validated| net.server.admit(ip(from), validated);
+    assert!(matches!(judge(&net, "10.0.200.1", false), Admission::Retry));
+    assert!(matches!(judge(&net, "10.0.200.1", true), Admission::Accept));
+    // None of that is a peer's concern.
+    assert!(matches!(judge(&net, "192.0.2.1", false), Admission::Accept));
+    // All taken: the oldest gives way to a stranger, and none to a peer.
+    for i in QUIC_UNPROVEN_MAX / 2 + 1..=QUIC_UNPROVEN_MAX {
+        net.join(&format!("10.0.{i}.1:1234"));
+    }
+    net.run(24);
+    assert_eq!(net.server.conns.len(), QUIC_UNPROVEN_MAX);
+    let oldest = net.server.conns[0].handle;
+    assert!(matches!(
+        judge(&net, "10.0.200.1", true),
+        Admission::Replace(h) if h == oldest
+    ));
+    assert!(matches!(judge(&net, "192.0.2.1", false), Admission::Accept));
+}
+
+/// An unproven connection has its whole time, and no more.
+#[test]
+fn an_unproven_connection_has_its_whole_time() {
+    let mut net = Net::new(QuicEndpoint::new());
+    let from = net.join("10.0.0.1:1234");
+    net.run(12);
+    net.pass(25);
+    assert!(net.up(from));
+    net.now = net.server.conns[0].created_at + QUIC_UNPROVEN_TIMEOUT;
+    let drive = |net: &mut Net| {
+        let now = net.now;
+        net.server
+            .drive(now, &mut Vec::new(), &mut Vec::new(), &mut Vec::new());
+    };
+    drive(&mut net);
+    assert!(net.up(from));
+    net.now += Duration::from_millis(1);
+    drive(&mut net);
+    assert!(net.server.conns.is_empty());
+    assert_eq!(net.server.endpoint.open_connections(), 0);
+}
+
+/// Strangers' connections do not count toward the limit that turns
+/// newcomers away.
+#[test]
+fn only_other_connections_fill_the_endpoint() {
+    let mut net = Net::new(QuicEndpoint::new());
+    for i in 1..=8 {
+        net.join(&format!("10.0.{i}.1:1234"));
+    }
+    net.run(12);
+    let newcomer = "10.0.200.1".parse().unwrap();
+    let dial = |net: &mut Net, n: usize| {
+        for i in 0..n {
+            let to = format!("198.51.100.7:{}", 1_000 + i).parse().unwrap();
+            net.server.connect(net.now, to).unwrap();
+        }
+    };
+    dial(&mut net, MAX_QUIC_CONNS - 1);
+    assert!(matches!(
+        net.server.admit(newcomer, true),
+        Admission::Accept
+    ));
+    dial(&mut net, 1);
+    assert!(matches!(
+        net.server.admit(newcomer, true),
+        Admission::Refuse
+    ));
+}
+
+/// Strangers in one IPv6 /64 count as one address, and a peer's address by
+/// itself.
+#[test]
+fn a_network_of_strangers_holds_one_share() {
+    let mut server = QuicEndpoint::new();
+    server.set_peer_ips(["2001:db8:0:1::99".parse().unwrap()].into_iter());
+    let mut net = Net::new(server);
+    for i in 1..=QUIC_UNPROVEN_PER_IP {
+        net.join(&format!("[2001:db8:0:1::{i}]:1234"));
+    }
+    net.run(12);
+    assert_eq!(net.server.conns.len(), QUIC_UNPROVEN_PER_IP);
+    let judge = |ip: &str| net.server.admit(ip.parse().unwrap(), true);
+    assert!(matches!(judge("2001:db8:0:1::50"), Admission::Replace(_)));
+    assert!(matches!(judge("2001:db8:0:2::50"), Admission::Accept));
+    assert!(matches!(judge("2001:db8:0:1::99"), Admission::Accept));
+}

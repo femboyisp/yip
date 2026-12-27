@@ -758,9 +758,7 @@ pub(crate) trait TlsDispatch {
     fn should_stop(&self) -> bool;
     /// The peer the last `on_udp` datagram came from, if it proved it: see
     /// [`PeerManager::take_proven_sender`].
-    fn take_proven_sender(&mut self) -> Option<[u8; 32]> {
-        None
-    }
+    fn take_proven_sender(&mut self) -> Option<[u8; 32]>;
     /// Our stream to this peer is up: see [`PeerManager::stream_up`].
     fn stream_up(&mut self, _pubkey: &[u8; 32]) {}
     /// Reach the peer at `addr` from now on.
@@ -768,12 +766,10 @@ pub(crate) trait TlsDispatch {
     /// Identify the sender of a provisional datagram without mutating state.
     fn peek_provisional_sender(
         &mut self,
-        _src: SocketAddr,
-        _dg: &[u8],
-        _now_ms: u64,
-    ) -> Option<[u8; 32]> {
-        None
-    }
+        src: SocketAddr,
+        dg: &[u8],
+        now_ms: u64,
+    ) -> Option<[u8; 32]>;
 }
 
 impl TlsDispatch for PeerManager {
@@ -1047,9 +1043,7 @@ impl Provisionals {
                 peers.len() - 1
             }
         };
-        if !peers[idx].conn.is_disconnected() {
-            teardown_peer(idx, peers, poller, now);
-        }
+        teardown_peer(idx, peers, poller, now);
         if let Err(e) = poller.add(fd, TOKEN_PEER_BASE + idx as u64) {
             eprintln!("tls: failed to register epoll token for server peer: {e}");
             return None;
@@ -2396,6 +2390,19 @@ mod tests {
 
             fn drain_tun(&mut self, _out: &mut Vec<Vec<u8>>) {}
 
+            fn take_proven_sender(&mut self) -> Option<[u8; 32]> {
+                None
+            }
+
+            fn peek_provisional_sender(
+                &mut self,
+                _src: SocketAddr,
+                _dg: &[u8],
+                _now_ms: u64,
+            ) -> Option<[u8; 32]> {
+                None
+            }
+
             fn is_peer_established(&self, _pubkey: &[u8; 32]) -> bool {
                 true
             }
@@ -2606,6 +2613,25 @@ mod tests {
         assert!(
             tick_egress.iter().any(|d| d.bytes == vec![0x77; 64]),
             "TlsDispatch::tick must drain scheduled datagrams"
+        );
+
+        // 5. TlsDispatch::bind_peer_endpoint
+        let elsewhere: SocketAddr = "203.0.113.66:5555".parse().unwrap();
+        <PeerManager as TlsDispatch>::bind_peer_endpoint(&mut pm_a, &kp_b.public, elsewhere);
+        let egress = <PeerManager as TlsDispatch>::on_tun(&mut pm_a, &pkt, 110);
+        assert!(!egress.is_empty());
+        assert!(egress.iter().all(|d| d.dst == elsewhere));
+
+        // 6. TlsDispatch::stream_up
+        let mut now = 1_000;
+        while !<PeerManager as TlsDispatch>::tick(&mut pm_a, now).is_empty() || now < 60_000 {
+            now += 500;
+        }
+        <PeerManager as TlsDispatch>::stream_up(&mut pm_a, &kp_b.public);
+        assert_eq!(
+            <PeerManager as TlsDispatch>::tick(&mut pm_a, now + 1).len(),
+            1,
+            "TlsDispatch::stream_up must have the peer hear from us"
         );
     }
 

@@ -945,4 +945,14 @@ mod scratch_tests {
             assert_eq!(scratch.as_ptr(), at, "moved at {len}");
         }
     }
+
+    #[test]
+    fn a_buffer_that_just_fits_is_kept() {
+        let mut scratch = Vec::with_capacity(100 + AEAD_TAG_LEN);
+        assert_eq!(scratch.capacity(), 100 + AEAD_TAG_LEN);
+        let at = scratch.as_ptr();
+        fill_scratch(&mut scratch, &[7; 100]);
+        assert_eq!(scratch.as_ptr(), at);
+        assert_eq!(scratch, [7; 100]);
+    }
 }

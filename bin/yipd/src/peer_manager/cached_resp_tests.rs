@@ -205,3 +205,39 @@ fn cached_resp_canonicalizes_ipv4_mapped_ipv6_source() {
     assert_eq!(retry_dgs.len(), 1);
     assert_eq!(retry_dgs[0].bytes, resp_pkt);
 }
+
+/// A part of a packet proves nothing about who sent it: the cached answer
+/// stays until something opens, from the peer's address, another or the relay.
+#[test]
+fn a_part_of_a_packet_does_not_confirm_the_session() {
+    let elsewhere: SocketAddr = "203.0.113.66:5555".parse().unwrap();
+    for from in [
+        Some("10.0.0.1:51820".parse().unwrap()),
+        Some(elsewhere),
+        None,
+    ] {
+        let (mut pm_a, mut pm_b, addr_a, addr_b) = make_pair();
+        let (_, resp) = initiate_and_answer(&mut pm_a, &mut pm_b, addr_a, 1_000);
+        let whole = match pm_a.on_udp(addr_b, &resp, 1_050) {
+            DispatchOut::Udp(dgs) => dgs[0].bytes.clone(),
+            _ => panic!("the packet that was waiting"),
+        };
+        let mut big = vec![1u8; 2_000];
+        big[0] = 0x45;
+        big[2..4].copy_from_slice(&2_000u16.to_be_bytes());
+        big[9] = 6;
+        let part = pm_a.on_tun(&big, 1_100).to_vec()[0].bytes.clone();
+        let mut give = |dg: &[u8], now_ms: u64| {
+            let _ = match from {
+                Some(src) => pm_b.on_udp(src, dg, now_ms),
+                None => pm_b.relayed_data(0, dg, now_ms),
+            };
+            pm_b.peers[0].cached_resp.is_some()
+        };
+        // Again later, when loss feedback is due.
+        for now_ms in (1_100..5_000).step_by(500) {
+            assert!(give(&part, now_ms), "from {from:?}, at {now_ms} ms");
+        }
+        assert!(!give(&whole, 5_000), "from {from:?}");
+    }
+}

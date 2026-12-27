@@ -250,16 +250,14 @@ impl PeerManager {
 
     fn allow_punch_to(&mut self, now_ms: u64) -> bool {
         let elapsed_ms = now_ms.saturating_sub(self.punch_to_refill_ms);
-        if elapsed_ms > 0 {
-            let added = u32::try_from(elapsed_ms.saturating_mul(PUNCH_TO_REFILL_PER_SEC) / 1_000)
-                .unwrap_or(u32::MAX);
-            if added > 0 {
-                self.punch_to_tokens = self
-                    .punch_to_tokens
-                    .saturating_add(added)
-                    .min(PUNCH_TO_BURST);
-                self.punch_to_refill_ms = now_ms;
-            }
+        let added = u32::try_from(elapsed_ms.saturating_mul(PUNCH_TO_REFILL_PER_SEC) / 1_000)
+            .unwrap_or(u32::MAX);
+        if added > 0 {
+            self.punch_to_tokens = self
+                .punch_to_tokens
+                .saturating_add(added)
+                .min(PUNCH_TO_BURST);
+            self.punch_to_refill_ms = now_ms;
         }
         if self.punch_to_tokens == 0 {
             return false;
@@ -3027,6 +3025,18 @@ mod tests {
             obj_ids.len() >= 2 && obj_ids[1].wrapping_sub(obj_ids[0]) == 2,
             "finish_relayed_initiator must apply set_shard(shard_id=1, num_shards=2) stride=2 before flushing pending_tun, got {obj_ids:?}"
         );
+    }
+
+    /// One punch token comes back every 125 ms, and never more than a burst.
+    #[test]
+    fn punch_tokens_come_back_one_at_a_time() {
+        let mut pm = test_peer_manager();
+        let mut taken = |now_ms: u64| (0..100).take_while(|_| pm.allow_punch_to(now_ms)).count();
+        assert_eq!(taken(5_000), 16);
+        assert_eq!(taken(5_124), 0);
+        assert_eq!(taken(5_125), 1);
+        assert_eq!(taken(6_125), 8);
+        assert_eq!(taken(60_000), 16);
     }
 }
 

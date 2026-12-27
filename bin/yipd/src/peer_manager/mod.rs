@@ -589,17 +589,14 @@ impl Peer {
 
     pub(super) fn allow_gossip(&mut self, now_ms: u64) -> bool {
         let elapsed_ms = now_ms.saturating_sub(self.gossip_refill_ms);
-        if elapsed_ms > 0 {
-            let added =
-                u32::try_from(elapsed_ms.saturating_mul(GOSSIP_PEER_REFILL_PER_SEC) / 1_000)
-                    .unwrap_or(u32::MAX);
-            if added > 0 {
-                self.gossip_tokens = self
-                    .gossip_tokens
-                    .saturating_add(added)
-                    .min(GOSSIP_PEER_BURST);
-                self.gossip_refill_ms = now_ms;
-            }
+        let added = u32::try_from(elapsed_ms.saturating_mul(GOSSIP_PEER_REFILL_PER_SEC) / 1_000)
+            .unwrap_or(u32::MAX);
+        if added > 0 {
+            self.gossip_tokens = self
+                .gossip_tokens
+                .saturating_add(added)
+                .min(GOSSIP_PEER_BURST);
+            self.gossip_refill_ms = now_ms;
         }
         if self.gossip_tokens == 0 {
             return false;

@@ -382,3 +382,14 @@ fn glare_dial_timeout_to_idle_accepts_retransmitted_peer_init() {
         "A should establish on B's retransmitted Init"
     );
 }
+
+/// Only an Init this node would have taken counts among those that lost.
+#[test]
+fn an_old_init_that_lost_the_tie_is_not_remembered() {
+    let (mut pm, _, _) = established_pair_for_roaming();
+    pm.peers[0].last_accepted_init_ts = Some([5; 12]);
+    pm.note_ignored_init(0, &[4; 12], &[]);
+    assert_eq!(pm.peers[0].glare_init_ts, None);
+    pm.note_ignored_init(0, &[6; 12], &[]);
+    assert_eq!(pm.peers[0].glare_init_ts, Some([6; 12]));
+}

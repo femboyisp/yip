@@ -344,3 +344,64 @@ fn rate_limited_relayed_rekey_init_does_not_flip_relay_flag() {
         "rate-limited relayed rekey Init must not flip peers[0].relay to true"
     );
 }
+
+/// One gossip token comes back every 125 ms, and never more than a burst.
+#[test]
+fn gossip_tokens_come_back_one_at_a_time() {
+    let mut pm = PeerManager::new(
+        [1; 32],
+        [2; 32],
+        &[peer_cfg(3, "10.0.0.2:51820")],
+        TunnelMode::L3Tun,
+        None,
+        None,
+        false,
+    );
+    let peer = &mut pm.peers[0];
+    let mut taken = |now_ms: u64| (0..100).take_while(|_| peer.allow_gossip(now_ms)).count();
+    assert_eq!(taken(5_000), 40);
+    assert_eq!(taken(5_124), 0);
+    assert_eq!(taken(5_125), 1);
+    assert_eq!(taken(6_125), 8);
+    assert_eq!(taken(60_000), 40);
+}
+
+/// However late they are drained, one confirmed and one unconfirmed epoch
+/// wait for each peer, on every shard.
+#[test]
+fn a_newer_epoch_takes_the_place_of_the_older_one() {
+    let epoch = |peer: u8, confirmed: bool, n: u8| {
+        Box::new(crate::sharding::SessionEpochMsg {
+            peer_pk: [peer; 32],
+            send_key: [n; 32],
+            recv_key: [1; 32],
+            auth_key: [1; 16],
+            hp_key: [1; 16],
+            endpoint: None,
+            confirmed_endpoint: None,
+            confirmed,
+            replay: yip_crypto::SharedReplay::for_peer_shards(2),
+            relay: false,
+            cert_routes_v4: Vec::new(),
+            cert_routes_v4_withheld: false,
+        })
+    };
+    for shard in [0, 1] {
+        let mut pm = make_test_peer_manager();
+        pm.set_shard_id(shard);
+        pm.set_num_shards(2);
+        for (peer, confirmed, n) in [(8, true, 1), (8, false, 2), (9, true, 3), (8, true, 4)] {
+            pm.share_epoch(epoch(peer, confirmed, n));
+        }
+        let mut left: Vec<u8> = pm
+            .drain_new_epochs()
+            .iter()
+            .map(|m| m.send_key[0])
+            .collect();
+        left.extend(pm.drain_shard_msgs().filter_map(|m| match m {
+            crate::sharding::ShardMsg::SessionEpoch(m) => Some(m.send_key[0]),
+            _ => None,
+        }));
+        assert_eq!(left, [2, 3, 4], "shard {shard}");
+    }
+}

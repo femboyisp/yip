@@ -1871,4 +1871,29 @@ mod tests {
             "one rekey for the data, none for the idle epoch after it"
         );
     }
+
+    /// A repeated Init is answered where the peer is, or anywhere if it is a
+    /// later version of the one answered.
+    #[test]
+    fn a_repeat_is_trusted_at_the_peers_address_or_if_newer() {
+        let (mut pm, _, _) = established_pair_for_roaming();
+        let elsewhere: SocketAddr = "203.0.113.66:5555".parse().unwrap();
+        let here = pm.peers[0].endpoint.unwrap();
+        pm.peers[0].last_accepted_init_ts = Some([5; 12]);
+        for (src, ts, trusted) in [
+            (here, 4, true),
+            (here, 6, true),
+            (elsewhere, 5, false),
+            (elsewhere, 6, true),
+        ] {
+            assert_eq!(
+                pm.repeat_is_trusted(0, src, &[ts; 12]),
+                trusted,
+                "{src} {ts}"
+            );
+        }
+        // Where the relay sees the peer will do too.
+        pm.nat_note_seen(0, "198.51.100.1:443".parse().unwrap(), elsewhere, 0);
+        assert!(pm.repeat_is_trusted(0, elsewhere, &[5; 12]));
+    }
 }

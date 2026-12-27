@@ -550,7 +550,7 @@ fn split_records(
         len += rec_len;
         batch.push(rec);
     }
-    if !batch.is_empty() && out.len() < max_batches {
+    if !batch.is_empty() {
         out.push(GossipMsg::Records(batch));
     }
     out
@@ -3763,5 +3763,35 @@ mod tests {
         // At t=101_000 (only 1_000ms since full-bucket reset at 100_000), no refill yet.
         let r10 = build_signed_record_with_name(cert, vec![], 10, Some("n10"), &sk.to_bytes());
         assert!(!m.ingest_record_rate_limited(r10, 500, 101_000));
+    }
+
+    /// A member whose certificate has run out is not a verified one.
+    #[test]
+    fn a_node_is_verified_only_while_its_cert_is_valid() {
+        let ca = ca_key(1);
+        let net = [7u8; 16];
+        let (mut m, _) = fresh_membership(&ca, net, 10);
+        let sk = SigningKey::from_bytes(&[22u8; 32]);
+        let cert = make_cert(&ca, [21; 32], sk.verifying_key().to_bytes(), net, 0, 10_000);
+        let rec = build_signed_record_with_name(cert, vec![], 1, None, &sk.to_bytes());
+        let node = rec.node_id;
+        assert!(!m.has_verified_node(&node, 500));
+        assert!(m.ingest_record(rec, 500));
+        assert!(m.has_verified_node(&node, 500));
+        assert!(!m.has_verified_node(&node, 20_000));
+    }
+
+    /// An empty bucket says so until a whole token is back, before the
+    /// record's signature is checked.
+    #[test]
+    fn an_empty_seq_bucket_has_no_token_until_one_is_back() {
+        let (mut m, _) = fresh_membership(&ca_key(1), [7; 16], 10);
+        let node = [9; 16];
+        assert!(m.has_peer_seq_bump_token(node, 1_000));
+        for _ in 0..PEER_SEQ_BURST {
+            assert!(m.allow_peer_seq_bump(node, 1_000));
+        }
+        assert!(!m.has_peer_seq_bump_token(node, 1_000 + PEER_SEQ_REFILL_MS - 1));
+        assert!(m.has_peer_seq_bump_token(node, 1_000 + PEER_SEQ_REFILL_MS));
     }
 }

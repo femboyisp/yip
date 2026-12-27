@@ -6356,4 +6356,48 @@ mod tests {
             None => std::env::remove_var("YIP_EGRESS_POOL_SIZE"),
         }
     }
+
+    /// The cert routes of a dropped epoch stay owed, unless a later epoch of
+    /// the peer brings its own.
+    #[test]
+    fn a_later_epoch_replaces_the_routes_of_a_dropped_one() {
+        let peer_pk = [7; 32];
+        let epoch = |net: u8| {
+            ShardMsg::SessionEpoch(Box::new(SessionEpochMsg {
+                peer_pk,
+                send_key: [1; 32],
+                recv_key: [1; 32],
+                auth_key: [1; 16],
+                hp_key: [1; 16],
+                endpoint: None,
+                confirmed_endpoint: None,
+                confirmed: true,
+                replay: yip_crypto::SharedReplay::for_peer_shards(2),
+                relay: false,
+                cert_routes_v4: vec![(std::net::Ipv4Addr::new(10, net, 0, 0), 16)],
+                cert_routes_v4_withheld: false,
+            }))
+        };
+        for again in [false, true] {
+            let mut owed = std::collections::VecDeque::new();
+            owe(&mut owed, epoch(1));
+            owe(&mut owed, ShardMsg::SessionDropped(peer_pk));
+            if again {
+                owe(&mut owed, epoch(2));
+            }
+            // Compacted once there are enough of them.
+            for _ in 0..COMPACT_FROM.next_power_of_two() {
+                owe(&mut owed, ShardMsg::SessionDropped([9; 32]));
+            }
+            let routes = owed
+                .iter()
+                .filter(|m| matches!(m, ShardMsg::CertRoutesV4 { .. }))
+                .count();
+            let epochs = owed
+                .iter()
+                .filter(|m| matches!(m, ShardMsg::SessionEpoch(_)))
+                .count();
+            assert_eq!((routes, epochs), if again { (0, 1) } else { (1, 0) });
+        }
+    }
 }

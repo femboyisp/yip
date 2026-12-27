@@ -1174,6 +1174,17 @@ mod tests {
         assert_eq!(set.current().ratchet_step(9_000 + interval), 1);
     }
 
+    /// It is answered for as long as a handshake may take, and not after.
+    #[test]
+    fn an_init_is_answered_again_until_its_handshake_is_over() {
+        let (_, mut set, _) = ratcheting_set(0);
+        let eph = [0x42; 32];
+        set.install_next(epoch_pair().1, eph, b"resp".to_vec(), None, 6_000);
+        let end = 6_000 + crate::peer_manager::HANDSHAKE_TOTAL_MS;
+        assert!(set.answer_init_again(&eph, None, false, end).is_some());
+        assert_eq!(set.answer_init_again(&eph, None, false, end + 1), None);
+    }
+
     /// The superseded epoch keeps stepping on its own clock during its grace,
     /// so the peer's old epoch can still reach it across a boundary.
     #[test]
@@ -1956,5 +1967,36 @@ mod tests {
             &mut tun_buf,
         );
         assert!(matches!(res_stale, EpochInboundInto::None));
+    }
+
+    /// A datagram that the next or the previous epoch opened is proof of who
+    /// sent it, and a part of an object is none, whichever epoch it is of.
+    #[test]
+    fn a_datagram_any_epoch_opens_is_proven() {
+        for into in [false, true] {
+            let unproven = |set: &mut EpochSet, dg: &[u8], now_ms: u64| {
+                if into {
+                    set.inbound_open_into(dg, now_ms, &mut Vec::new());
+                } else {
+                    set.inbound_open(dg, now_ms);
+                }
+                set.take_unproven()
+            };
+            let (mut old, us) = epoch_pair();
+            let (mut new, us_next) = epoch_pair();
+            let mut set = EpochSet::new(us, 0);
+            assert!(!unproven(&mut set, &seal(&mut old, 1, 10)[0], 10));
+            set.install_next(us_next, [0; 32], Vec::new(), None, 20);
+            let tag = set.current().conn_tag();
+            assert!(!unproven(&mut set, &seal(&mut new, 1, 30)[0], 30));
+            assert_ne!(set.current().conn_tag(), tag, "the next epoch took over");
+            assert!(!unproven(&mut set, &seal(&mut old, 2, 40)[0], 40));
+            for sender in [&mut old, &mut new] {
+                let parts = sender.on_tun_packet(&tcp_packet(3, &[7; 1_900]), 50);
+                assert!(parts.len() >= 2);
+                let part = parts[0].bytes.clone();
+                assert!(unproven(&mut set, &part, 50));
+            }
+        }
     }
 }

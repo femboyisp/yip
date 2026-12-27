@@ -10101,6 +10101,9 @@ fn data_on_an_unproven_connection_names_its_peer() {
     );
     let junk = vec![PacketType::Data as u8; 80];
     assert_eq!(pm_r.peek_provisional_sender(elsewhere, &junk, 2), None);
+    // Control names nobody, whoever sent it.
+    let control = vec![PacketType::Control as u8; 80];
+    assert_eq!(pm_r.peek_provisional_sender(elsewhere, &control, 2), None);
     assert!(delivers(&pm_r.on_udp(elsewhere, &data, 3)));
 }
 
