@@ -207,7 +207,8 @@ fn cached_resp_canonicalizes_ipv4_mapped_ipv6_source() {
 }
 
 /// A part of a packet proves nothing about who sent it: the cached answer
-/// stays until something opens, from the peer's address, another or the relay.
+/// stays until something opens, from the peer's address, another or the relay,
+/// and a part that came directly is not the peer's activity.
 #[test]
 fn a_part_of_a_packet_does_not_confirm_the_session() {
     let elsewhere: SocketAddr = "203.0.113.66:5555".parse().unwrap();
@@ -232,12 +233,18 @@ fn a_part_of_a_packet_does_not_confirm_the_session() {
                 Some(src) => pm_b.on_udp(src, dg, now_ms),
                 None => pm_b.relayed_data(0, dg, now_ms),
             };
-            pm_b.peers[0].cached_resp.is_some()
+            let peer = &pm_b.peers[0];
+            (peer.cached_resp.is_some(), peer.last_activity_ms)
         };
         // Again later, when loss feedback is due.
         for now_ms in (1_100..5_000).step_by(500) {
-            assert!(give(&part, now_ms), "from {from:?}, at {now_ms} ms");
+            let (kept, active_ms) = give(&part, now_ms);
+            assert!(kept, "from {from:?}, at {now_ms} ms");
+            assert!(
+                from.is_none() || active_ms < 1_100,
+                "from {from:?}, at {now_ms} ms"
+            );
         }
-        assert!(!give(&whole, 5_000), "from {from:?}");
+        assert_eq!(give(&whole, 5_000), (false, 5_000), "from {from:?}");
     }
 }

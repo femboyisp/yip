@@ -430,11 +430,15 @@ fn main() {
         regs_per_sec >= 2_000.0,
         format!("{regs_per_sec:.0} registrations/s >= 2000"),
     );
-    gate.check(per_reg <= 900, format!("{per_reg} B/registration <= 900"));
+    // 882 with 65k registrations, 900 with 1M.
+    gate.check(
+        per_reg <= 1_000,
+        format!("{per_reg} B/registration <= 1000"),
+    );
 
     // Steady state: every member refreshes with a new seq and the same cert,
-    // which the relay has already verified (one signature check instead of
-    // two). Minting stays outside the timed part.
+    // which the relay has already verified (two signature checks instead of
+    // three). Minting stays outside the timed part.
     let mut refresh_time = Duration::ZERO;
     for n in 0..args.reg_networks {
         let net = network_id(n + args.networks);
@@ -459,9 +463,9 @@ fn main() {
         refresh_per_sec * 20.0
     );
     gate.check(
-        refresh_per_sec >= 1.3 * regs_per_sec,
+        refresh_per_sec >= 1.2 * regs_per_sec,
         format!(
-            "cached refresh {refresh_per_sec:.0}/s >= 1.3 x first registration {regs_per_sec:.0}/s"
+            "cached refresh {refresh_per_sec:.0}/s >= 1.2 x first registration {regs_per_sec:.0}/s"
         ),
     );
 

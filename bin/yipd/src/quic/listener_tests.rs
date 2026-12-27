@@ -272,3 +272,32 @@ fn a_network_of_strangers_holds_one_share() {
     assert!(matches!(judge("2001:db8:0:2::50"), Admission::Accept));
     assert!(matches!(judge("2001:db8:0:1::99"), Admission::Accept));
 }
+
+/// Peers behind one address have a share each.
+#[test]
+fn peers_at_one_address_have_a_share_each() {
+    let ip: IpAddr = "10.0.0.1".parse().unwrap();
+    let mut server = QuicEndpoint::new();
+    server.set_peer_ips([ip, ip].into_iter());
+    let mut net = Net::new(server);
+    for (joined, port) in (1..=2 * QUIC_UNPROVEN_PER_IP).zip(1_000..) {
+        assert!(matches!(net.server.admit(ip, true), Admission::Accept));
+        net.join(&format!("10.0.0.1:{port}"));
+        net.run(12);
+        assert_eq!(net.server.conns.len(), joined);
+    }
+    assert!(matches!(net.server.admit(ip, true), Admission::Replace(_)));
+}
+
+/// A handshake nobody answers is given up only after its whole time.
+#[test]
+fn a_quic_handshake_has_its_whole_time() {
+    let mut node = QuicEndpoint::new();
+    let start = Instant::now();
+    node.connect(start, SERVER.parse().unwrap()).unwrap();
+    let end = start + QUIC_HANDSHAKE_TIMEOUT;
+    for (now, held) in [(end, 1), (end + Duration::from_millis(1), 0)] {
+        node.drive(now, &mut Vec::new(), &mut Vec::new(), &mut Vec::new());
+        assert_eq!(node.conns.len(), held);
+    }
+}
