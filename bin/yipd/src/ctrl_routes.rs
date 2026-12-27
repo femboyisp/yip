@@ -3607,12 +3607,19 @@ table inet yip_exit {\n\
         let ip = FakeIp::ready();
         let own = row("10.42.1.0/24", "via 10.42.0.9 dev yip0 proto dhcp");
         ip.0.lock().unwrap().main.push(own);
-        ip.router().apply(&only(&set(&["10.42.0.0/16"])));
+        let mut router = ip.router();
+        router.apply(&only(&set(&["10.42.0.0/16"])));
         let changes = ip.0.lock().unwrap().changes.clone();
         assert!(!changes.is_empty());
         assert!(
             !changes.iter().any(|c| c.contains("10.42.1.0/24")),
             "{changes:?}"
+        );
+        // Nor is it reported as one of theirs.
+        let notes = router.shared.report.lock().unwrap().notes.clone();
+        assert!(
+            !notes.iter().any(|n| n.contains("10.42.1.0/24")),
+            "{notes:?}"
         );
     }
 
