@@ -1441,7 +1441,10 @@ impl DataPlane {
     pub fn adopt_path_state(&mut self, old: &mut Self) {
         self.inherit_peer_shards(old);
         std::mem::swap(&mut self.reorder_buffer, &mut old.reorder_buffer);
-        self.rtt = old.rtt.for_new_counters();
+        // Another address, another path: from a relay to direct, say.
+        if old.peer_addr == self.peer_addr {
+            self.rtt = old.rtt.for_new_counters();
+        }
         self.detector.adopt_reorder_from(&old.detector);
         self.transport.adopt_controllers_from(&old.transport);
         // The loss runs carry over; copies owed under the old keys do not.
@@ -4430,6 +4433,21 @@ mod tests {
         assert!(!s.bulk_proactive);
         a.transport.set_proactive(true);
         assert!(a.fec_adaptive_status().bulk_proactive);
+    }
+
+    /// The round trips of a relay say nothing about the direct path after it.
+    #[test]
+    fn round_trips_carry_over_only_on_the_same_path() {
+        let (mut old, mut same) = dataplane_pair(TunnelMode::L3Tun, false);
+        let (mut other, _) = dataplane_pair(TunnelMode::L3Tun, false);
+        old.rtt.on_send(1, 0);
+        old.rtt.on_feedback(1, 40);
+        same.peer_addr = old.peer_addr;
+        other.peer_addr = "198.51.100.9:9".parse().unwrap();
+        same.adopt_path_state(&mut old);
+        assert_eq!(same.rtt.min_ms(), Some(40));
+        other.adopt_path_state(&mut old);
+        assert_eq!(other.rtt.min_ms(), None);
     }
 
     /// #522: the controller learns from the round trips whether a queue stands,

@@ -68,6 +68,11 @@ const RAW_LOSS_HALF_LIFE_MS: u64 = 1_000;
 /// does, against a minute or more before.
 const RAW_LOSS_MIN_WEIGHT: f64 = 50.0;
 
+/// Under a standing queue the loss has to fall below this before the raw-loss
+/// estimate follows it: well under [`PROACTIVE_DOUBLE_LOSS`], since the few bare
+/// packets it rests on then often show 5% as less than 4%.
+const LOSS_ENDED: f64 = PROACTIVE_DOUBLE_LOSS / 2.0;
+
 /// Tracks and adjusts the proactive repair ratio for one flow class.
 #[derive(Debug, Clone)]
 pub struct AdaptiveController {
@@ -243,8 +248,8 @@ impl AdaptiveController {
 
     /// Set whether the path shows a standing queue. A full queue drops packets
     /// too, and answering those with copies keeps it full (#522). While it
-    /// stands, what is lost can lower the raw-loss estimate but not raise it,
-    /// and heavy loss gets one copy per packet, not two.
+    /// stands, what is lost cannot raise the raw-loss estimate, and lowers it
+    /// only below [`LOSS_ENDED`]; heavy loss gets one copy per packet, not two.
     pub fn set_queue_standing(&mut self, standing: bool) {
         if standing && !self.queue_standing {
             self.queued_loss = (0.0, 0.0);
@@ -373,10 +378,12 @@ impl AdaptiveController {
     pub fn raw_loss(&self) -> f64 {
         let raw = self.raw_loss.0 / self.raw_loss.1;
         if self.queue_standing && self.queued_loss.1 >= RAW_LOSS_MIN_WEIGHT {
-            raw.min(self.queued_loss.0 / self.queued_loss.1)
-        } else {
-            raw
+            let queued = self.queued_loss.0 / self.queued_loss.1;
+            if queued < LOSS_ENDED {
+                return raw.min(queued);
+            }
         }
+        raw
     }
 
     /// Halve the weight of the raw loss history every
@@ -395,11 +402,12 @@ impl AdaptiveController {
         let elapsed_ms = u32::try_from(elapsed.min(64 * RAW_LOSS_HALF_LIFE_MS)).unwrap_or(u32::MAX);
         let factor = 0.5f64.powf(f64::from(elapsed_ms) / RAW_LOSS_HALF_LIFE_MS as f64);
         for seen in [&mut self.raw_loss, &mut self.queued_loss] {
-            if seen.1 > RAW_LOSS_MIN_WEIGHT {
-                let weight = (seen.1 * factor).max(RAW_LOSS_MIN_WEIGHT);
-                seen.0 *= weight / seen.1;
-                seen.1 = weight;
+            if seen.1 == 0.0 {
+                continue;
             }
+            let weight = (seen.1 * factor).max(RAW_LOSS_MIN_WEIGHT.min(seen.1));
+            seen.0 *= weight / seen.1;
+            seen.1 = weight;
         }
     }
 
@@ -869,6 +877,13 @@ mod tests {
         assert_eq!(emitted(&mut c, 1, 20_480), 20_480 - probes(20_480));
         c.observe_unprotected(300, 1_000);
         assert_eq!(c.raw_loss(), lossy, "lossier still: no higher");
+        // A new queue each: 2% may be chance, less is a path that got better.
+        for (lost, seen) in [(20, lossy), (10, 0.01)] {
+            c.set_queue_standing(false);
+            c.set_queue_standing(true);
+            c.observe_unprotected(lost, 1_000);
+            assert!((c.raw_loss() - seen).abs() < 1e-9, "{lost} of 1,000");
+        }
     }
 
     /// Loss that ends while a queue stands is noticed all the same, on at least
@@ -910,6 +925,13 @@ mod tests {
             c.decay_raw_loss(t * RAW_LOSS_HALF_LIFE_MS);
         }
         assert_eq!(c.queued_loss.1, RAW_LOSS_MIN_WEIGHT);
+        // One that rests on less keeps what it has.
+        c.set_queue_standing(false);
+        c.set_queue_standing(true);
+        c.decay_raw_loss(30 * RAW_LOSS_HALF_LIFE_MS);
+        c.observe_unprotected(1, 10);
+        c.decay_raw_loss(31 * RAW_LOSS_HALF_LIFE_MS);
+        assert_eq!(c.queued_loss, (1.0, 10.0));
         assert_eq!(c.raw_loss.1, RAW_LOSS_MIN_WEIGHT);
         assert!(c.raw_loss.0 / c.raw_loss.1 > 0.1, "the rate itself stays");
     }

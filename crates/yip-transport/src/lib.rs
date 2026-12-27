@@ -1029,6 +1029,19 @@ mod tests {
         }
     }
 
+    /// So does the state of the queue: what is lost while one stands is not the
+    /// path's.
+    #[test]
+    fn a_standing_queue_reaches_the_bulk_class() {
+        let mut t = Transport::new(vec![], 1200);
+        let clean = t.bulk_raw_loss();
+        for (standing, raises) in [(true, false), (false, true)] {
+            t.set_queue_standing(standing);
+            t.observe_unprotected(FlowClass::Bulk, 200, 1_000);
+            assert_eq!(t.bulk_raw_loss() > clean, raises);
+        }
+    }
+
     /// The switch reaches the bulk class: once loss is seen, every bulk object
     /// carries copies on a path too long to repair under heavy loss.
     #[test]
