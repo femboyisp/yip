@@ -7570,11 +7570,10 @@ impl PeerManager {
             ));
         }
         for i in due {
-            // Mesh mode (membership configured): mint a fresh signed
-            // registration record at the current `reg_seq` for every relay so
-            // the server can verify authenticity instead of trusting an
-            // unauthenticated `counter` (#37 Task 5). Non-mesh keeps the
-            // legacy `Register`.
+            // Mesh mode (membership configured): request a stateless v0.3.0
+            // registration challenge (`RegChallengeReq`), and answer the
+            // resulting `RegChallenge` with `RegisterSignedV2` + `NatObs` in
+            // `on_rdv`. Non-mesh keeps the legacy unsigned `Register`.
             self.register_with(i, now_ms);
         }
         // TLS/REALITY relay-dial nodes send no `Lookup` (the relay only

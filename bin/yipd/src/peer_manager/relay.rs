@@ -158,7 +158,7 @@ impl PeerManager {
     /// [`LOOKUP_INTERVAL_MS`] and one server-budget unit per round. Returns
     /// `None` if throttled or no relay is configured.
     pub(super) fn maybe_lookup(&mut self, idx: usize, now_ms: u64) -> Option<Vec<EgressDatagram>> {
-        if self.relays.is_empty() {
+        if self.relays.is_empty() || self.relays.first_registration_pending() {
             return None;
         }
         let due = match self.peers[idx].last_lookup_ms {
@@ -404,6 +404,38 @@ impl PeerManager {
                 }
                 None => DispatchOut::None,
             },
+            RdvEvent::RegChallenge {
+                relay_id,
+                transport,
+                nonce,
+            } => {
+                // Only one we asked for, once: an answer costs signatures.
+                if transport != yip_rendezvous::REG_TRANSPORT_UDP
+                    || !self.relays.take_challenge(slot, now_ms)
+                {
+                    return DispatchOut::None;
+                }
+                let seq = self.next_reg_seq();
+                let Some(m) = self.membership.as_ref() else {
+                    return DispatchOut::None;
+                };
+                let (record, reg_sig) = m.sign_registration_v2(seq, &relay_id, transport, &nonce);
+                let obs = m.sign_nat_obs(seq, &self.nat.published);
+                self.egress.clear();
+                if let Some(r) = self.relays.get(slot) {
+                    if let Some(dg) = r.register_v2(record, relay_id, transport, nonce, reg_sig) {
+                        self.egress.push(dg);
+                    }
+                    if let Some(dg) = r.nat_obs(obs) {
+                        self.egress.push(dg);
+                        self.lookups_in_window = self.lookups_in_window.saturating_add(1);
+                    }
+                }
+                if !self.egress.is_empty() {
+                    return DispatchOut::Udp(&self.egress);
+                }
+                DispatchOut::None
+            }
             RdvEvent::Ignored => DispatchOut::None,
         }
     }

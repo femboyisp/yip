@@ -8026,7 +8026,10 @@ fn peer_info(node: NodeId) -> Vec<u8> {
 fn is_register(m: &yip_rendezvous::Message) -> bool {
     matches!(
         m,
-        yip_rendezvous::Message::Register { .. } | yip_rendezvous::Message::RegisterSigned { .. }
+        yip_rendezvous::Message::Register { .. }
+            | yip_rendezvous::Message::RegisterSigned { .. }
+            | yip_rendezvous::Message::RegChallengeReq
+            | yip_rendezvous::Message::RegisterSignedV2 { .. }
     )
 }
 

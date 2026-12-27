@@ -989,6 +989,18 @@ jobs:
             exit 1
           fi
 
+      - name: Run the threshold CA netns test under sudo
+        if: ${{ !cancelled() && steps.tools.outcome == 'success' && matrix.group == 'nat-security' }}
+        # run-netns-threshold-ca.sh: a coordinator and two signers enrol a
+        # node with a token, and the running node renews its certificate at
+        # once. The script exits non-zero on any failure.
+        run: |
+          set -o pipefail
+          sudo bash bin/yipd/tests/run-netns-threshold-ca.sh \
+            "$(pwd)/target/release/yipd" \
+            "$(pwd)/target/debug/yip-ca" | tee /tmp/threshold-ca.log
+          grep -q "^\[SUCCESS\]" /tmp/threshold-ca.log
+
   # Required status check aggregator for main branch protection.
   netns-tunnel-test:
     needs: [changes, netns-tunnel-poll, netns-tunnel-uring, netns-money-scripts]

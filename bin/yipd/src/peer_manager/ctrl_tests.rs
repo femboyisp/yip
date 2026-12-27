@@ -1237,6 +1237,8 @@ fn registered_at(out: &[EgressDatagram]) -> Vec<SocketAddr> {
                 Some(
                     yip_rendezvous::Message::Register { .. }
                         | yip_rendezvous::Message::RegisterSigned { .. }
+                        | yip_rendezvous::Message::RegChallengeReq
+                        | yip_rendezvous::Message::RegisterSignedV2 { .. }
                 )
             )
         })

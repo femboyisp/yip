@@ -85,9 +85,15 @@ pub(crate) const TOKEN_PEER_BASE: u64 = 100;
 
 /// Append `[u16 BE length][dg]` to `out`. Errors if `dg` exceeds `TLS_FRAME_MAX`.
 pub(crate) fn frame_datagram(dg: &[u8], out: &mut Vec<u8>) -> io::Result<()> {
+    frame_up_to(TLS_FRAME_MAX, dg, out)
+}
+
+/// [`frame_datagram`] with another limit: a relay reads larger frames than a
+/// peer does.
+pub(crate) fn frame_up_to(max: usize, dg: &[u8], out: &mut Vec<u8>) -> io::Result<()> {
     let len = u16::try_from(dg.len())
         .ok()
-        .filter(|_| dg.len() <= TLS_FRAME_MAX)
+        .filter(|_| dg.len() <= max)
         .ok_or_else(|| {
             io::Error::new(
                 io::ErrorKind::InvalidInput,
