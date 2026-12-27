@@ -854,6 +854,13 @@ impl EpochSet {
         if self.rekey.is_some() {
             return false;
         }
+        // This side gives way when both rekey at once (`rekey_init_core`):
+        // it does not start again while the peer's new epoch may still be
+        // confirmed (#618).
+        let fresh = |n: &NextEpoch| now_ms.saturating_sub(n.first_created_ms) < GIVE_WAY_MS;
+        if !is_glare_winner && self.next.as_ref().is_some_and(fresh) {
+            return false;
+        }
         // Either side: the one that restarted may have nothing to send.
         if self.force_rekey || self.current.unanswered(now_ms) {
             return true;
@@ -885,6 +892,10 @@ impl EpochSet {
         }
     }
 }
+
+/// How long the side with the larger key leaves an epoch the peer just started
+/// to be confirmed. Not for good: the peer may be gone after its Init.
+const GIVE_WAY_MS: u64 = 5_000;
 
 /// The rekey interval of an epoch that carried no data: 10 minutes, or the
 /// configured interval if longer. Spread like the interval itself.
@@ -1708,6 +1719,18 @@ mod tests {
             assert!(!set.needs_rekey(1_000 + DESYNC_REKEY_GAP_MS - 1, winner, interval));
             assert!(set.needs_rekey(1_000 + DESYNC_REKEY_GAP_MS, winner, interval));
         }
+    }
+
+    /// #618: the side that gives way waits for the peer's new epoch, 5 s long.
+    #[test]
+    fn a_fresh_next_epoch_holds_back_only_the_side_that_gives_way() {
+        let (_, mut set, _) = ratcheting_set(0);
+        set.trigger_rekey();
+        assert!(set.needs_rekey(1_000, false, 1_000_000));
+        set.install_next(epoch_pair().1, [7; 32], Vec::new(), None, 1_000);
+        assert!(set.needs_rekey(1_000, true, 1_000_000));
+        assert!(!set.needs_rekey(1_000 + GIVE_WAY_MS - 1, false, 1_000_000));
+        assert!(set.needs_rekey(1_000 + GIVE_WAY_MS, false, 1_000_000));
     }
 
     /// #618: only data that still goes out, with nothing back for 15 s, asks for
