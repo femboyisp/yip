@@ -76,6 +76,7 @@ All notable changes to this project are documented here, following
 - **A Certificate Can Be Renewed Right After Enrolment (`yip-ca`, `bin/yipd`).** A renewal in the first minute after a token enrolment started before the certificate it replaced, so the node refused it. A renewal now always starts later than the old certificate.
 - **Signed Registrations Answer a Challenge (`yip-rendezvous`, `bin/yipd`).** With `--roots` or `--roots-dir`, a relay answers a registration with a challenge, and the node signs it with the relay id and the transport that the challenge names. A lookup from a source that is not registered gets `NotFound`, and limits are kept per network.
   - A node asks again after 1.5 to 2 s when no challenge comes, and looks itself up only once its registration is out.
+  - A node that starts with traffic already waiting registers before it looks its peers up. The lookup used to go first, find nothing, and be repeated a second later.
   - A relay takes messages up to 4 KiB (was 2 KiB), and a node registers only as many endpoints as fit in the datagrams nodes read. That matters for ML-KEM-1024 certificates, which leave room for a few.
   - **Upgrade note:** upgrade relays with roots together with their nodes. A 0.3.0 node cannot register at an older one, and older nodes cannot register at a 0.3.0 one. Relays without roots still take unsigned registrations with `--allow-unsigned`.
 - **Nightly Fuzzing Crashes Stay Private.** Nightly and manual fuzzing runs test `main`, so a crash there can be an unfixed bug. They no longer publish the input:

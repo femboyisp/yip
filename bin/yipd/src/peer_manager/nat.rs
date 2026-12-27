@@ -1369,6 +1369,8 @@ mod tests {
         let (local, other) = (generate_keypair(), generate_keypair());
         let membership = membership_trusting_ca_via_roots(&ca, local.public);
         let (mut pm, _sent) = pm_with_mock_rdv_and_membership(&local, &[peer(&other)], membership);
+        // Traffic can be waiting before the first tick registers the node.
+        assert!(pm.maybe_lookup(0, 0).is_none());
         let _ = pm.tick(0);
         // Later than the usual pace of lookups would hold one back.
         let now = LOOKUP_INTERVAL_MS;
@@ -1692,6 +1694,7 @@ mod tests {
         let peer_kp = generate_keypair();
         let membership = membership_trusting_ca_via_roots(&ca, local.public);
         let (mut pm, _) = pm_with_mock_rdv_and_membership(&local, &[peer(&peer_kp)], membership);
+        pm.relays.registered(0, 0);
         let seen: SocketAddr = "198.51.100.40:41000".parse().unwrap();
         let o = peer_obs_msg(&ca, &peer_kp, &[], 3);
         let out = udp_of(&pm.on_udp(mock_server(), &obs_bytes(seen, o.clone()), 0));

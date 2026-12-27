@@ -713,6 +713,7 @@ fn rendezvous_only_peer_emits_lookup_on_tun_traffic() {
         pq_public_key: None,
     };
     let (mut pm, sent) = pm_with_mock_rdv(&local, &[peer]);
+    pm.relays.registered(0, 0);
 
     let out = pm.on_tun(&dummy_tun_pkt(), 0).to_vec();
     assert_eq!(out.len(), 1, "one lookup datagram is emitted");
@@ -2125,6 +2126,7 @@ fn obf_on_egress_to_server_is_wrapped_under_rdv_type() {
         pq_public_key: None,
     };
     let (mut pm, _sent) = pm_with_mock_rdv(&local, &[peer]);
+    pm.relays.registered(0, 0);
     let psk = [0x55u8; 32];
     pm.set_obf_psk(Some(psk));
     let obf_key = yip_obf::derive_key(&psk);
@@ -2250,6 +2252,7 @@ fn obf_off_rendezvous_traffic_stays_plaintext() {
         pq_public_key: None,
     };
     let (mut pm, _sent) = pm_with_mock_rdv(&local, &[peer]);
+    pm.relays.registered(0, 0);
     // No set_obf_psk ⇒ obfuscation disabled.
 
     let out = pm.on_tun(&dummy_tun_pkt(), 0).to_vec();
@@ -5364,6 +5367,7 @@ fn dropped_session_reconnects_on_next_tun_packet() {
         pq_public_key: None,
     };
     let (mut pm, _sent) = pm_with_mock_rdv(&local, &[peer]);
+    pm.relays.registered(0, 0);
     // As after a relayed session came up.
     let ep = mock_server();
     pm.peers[0].state = PeerSessionState::Established(Box::new(crate::epoch::EpochSet::new(

@@ -1424,6 +1424,7 @@ fn control_node_without_rendezvous_starts_punching_when_relays_arrive() {
     assert_eq!(pm.peers[ic].path.candidate(), Some(sa("192.0.2.10:443")));
 
     // Traffic for the endpoint-less peer now looks it up at the relay.
+    pm.relays.registered(0, 1_000);
     let dgs = pm.on_tun(&ipv6_pkt_to(node_addr(&b)), 1_000).to_vec();
     assert!(rdv_msgs_to(&dgs, sa("198.51.100.20:7000"))
         .iter()
