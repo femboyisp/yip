@@ -13807,3 +13807,72 @@ fn honest_status_helpers_daita_note_fec_status_and_mesh_ranges() {
     let rate = rate.expect("recovery rate should be Some");
     assert!((rate - 50.0).abs() < 1e-3, "expected 50.0%, got {rate}");
 }
+
+/// #618: B restarts and has nothing to send. A, which still has the old
+/// session, notices that its data goes unanswered and starts a new one.
+#[test]
+fn a_silent_restarted_peer_is_reached_again() {
+    let (mut a, old_b, ep_a, ep_b, kp_a, kp_b) = established_pm_pair(1_000_000);
+    drop(old_b);
+    let cfg_a = PeerConfig {
+        public_key: kp_a.public,
+        endpoint: Some(ep_a),
+        alias: None,
+        kem: None,
+        pq_public_key: None,
+    };
+    let mut b = PeerManager::new(
+        kp_b.private,
+        kp_b.public,
+        &[cfg_a],
+        TunnelMode::L3Tun,
+        None,
+        None,
+        false,
+    );
+    let old = established_tag(&a, 0);
+    let (mut reached, mut inits) = (None, 0);
+    for now in (1_000..40_000).step_by(100) {
+        let mut to_b = a.tick(now).map(<[_]>::to_vec).unwrap_or_default();
+        inits += to_b
+            .iter()
+            .filter(|d| d.bytes[0] == PacketType::HandshakeInit as u8)
+            .count();
+        if now % 500 == 0 {
+            to_b.extend(a.on_tun(&dummy_tun_pkt(), now).to_vec());
+        }
+        for d in to_b {
+            for answer in udp_of(b.on_udp(ep_a, &d.bytes, now)) {
+                a.on_udp(ep_b, &answer.bytes, now);
+            }
+        }
+        for d in b.tick(now).map(<[_]>::to_vec).unwrap_or_default() {
+            a.on_udp(ep_b, &d.bytes, now);
+        }
+        if reached.is_none() && established_tag(&b, 0).is_some() {
+            reached = Some(now);
+        }
+    }
+    let at = reached.expect("a new session");
+    assert!((15_000..18_000).contains(&at), "after {at} ms");
+    assert_ne!(established_tag(&a, 0), old);
+    assert_eq!(established_tag(&a, 0), established_tag(&b, 0));
+    assert!(inits < 10, "one handshake, not one every tick: {inits}");
+}
+
+/// #618: a worker shard's data goes unanswered: it asks shard 0, once.
+#[test]
+fn a_worker_shard_tells_of_unanswered_data_once() {
+    let (mut a, _b, ..) = established_pm_pair(1_000_000);
+    (a.num_shards, a.shard_id) = (2, 1);
+    let mut asked = 0;
+    for now in (1_000..30_000).step_by(100) {
+        a.on_tun(&dummy_tun_pkt(), now);
+        a.tick(now);
+        asked += std::mem::take(&mut a.shard_msgs)
+            .iter()
+            .filter(|m| matches!(m, crate::sharding::ShardMsg::ForceRekey { .. }))
+            .count();
+    }
+    assert_eq!(asked, 1);
+}

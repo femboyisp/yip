@@ -847,12 +847,14 @@ impl EpochSet {
     /// Initiator schedule: rekey when `current` is old enough, none in flight,
     /// and this side is the glare-winner — OR the loser-fallback fires
     /// (`current` aged past 2× the interval and the winner never rekeyed),
-    /// OR a forced rekey was requested (e.g. control nonce saturation).
+    /// OR a forced rekey was requested (e.g. control nonce saturation),
+    /// OR the peer seems to have lost the session (#618).
     pub fn needs_rekey(&self, now_ms: u64, is_glare_winner: bool, interval_ms: u64) -> bool {
         if self.rekey.is_some() {
             return false;
         }
-        if self.force_rekey {
+        // Either side: the one that restarted may have nothing to send.
+        if self.force_rekey || self.current.unanswered(now_ms) {
             return true;
         }
         let age = now_ms.saturating_sub(self.current_created_ms);
@@ -1705,6 +1707,38 @@ mod tests {
             assert!(!set.needs_rekey(1_000 + DESYNC_REKEY_GAP_MS - 1, winner, interval));
             assert!(set.needs_rekey(1_000 + DESYNC_REKEY_GAP_MS, winner, interval));
         }
+    }
+
+    /// #618: only data that still goes out, with nothing back for 15 s, asks for
+    /// a new handshake; whichever side the glare rule favours.
+    #[test]
+    fn unanswered_data_asks_for_a_rekey() {
+        use crate::dataplane::UNANSWERED_REKEY_MS as WAIT;
+        let (mut peer, mut set, _) = ratcheting_set(0);
+        let interval = 1_000_000;
+        let due = |set: &EpochSet, now| {
+            let either = [true, false].map(|winner| set.needs_rekey(now, winner, interval));
+            assert_eq!(either[0], either[1]);
+            either[0]
+        };
+        assert!(!due(&set, WAIT), "nothing was sent");
+        seal(set.current_mut(), 1, 1_000);
+        assert!(!due(&set, 1_000 + WAIT), "one packet, and no more since");
+        seal(set.current_mut(), 2, 1_000 + WAIT / 2);
+        assert!(!due(&set, 999 + WAIT));
+        assert!(due(&set, 1_000 + WAIT));
+        assert!(!due(&set, 1_000 + WAIT / 2 + WAIT), "sending stopped");
+        // Any data of the peer's is an answer, and so is feedback.
+        for dg in seal(&mut peer, 1, 1_000 + WAIT) {
+            set.inbound_open(&dg, 1_000 + WAIT);
+        }
+        assert!(!due(&set, 1_000 + WAIT));
+        seal(set.current_mut(), 3, 20_000);
+        let feedback = peer.tick(20_500).expect("feedback")[0].bytes.clone();
+        set.inbound_open(&feedback, 20_500);
+        seal(set.current_mut(), 4, 34_900);
+        assert!(!due(&set, 20_000 + WAIT));
+        assert!(!due(&set, 34_899 + WAIT));
     }
 
     /// #390: an epoch that carried no data waits for IDLE_REKEY_MS instead of

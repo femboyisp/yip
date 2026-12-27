@@ -316,6 +316,9 @@ const FEEDBACK_INTERVAL_MS: u64 = 30;
 /// sends only a keepalive every [`IDLE_KEEPALIVE_MS`], instead of a feedback
 /// packet every 30 ms for as long as it exists.
 pub(crate) const FEEDBACK_LINGER_MS: u64 = 2_000;
+/// Data unanswered for this long means the peer no longer has the session: see
+/// [`DataPlane::unanswered`].
+pub(crate) const UNANSWERED_REKEY_MS: u64 = 15_000;
 /// Keepalive interval for an idle session: holds NAT and firewall mappings
 /// open (they commonly expire after 30 s or more of silence).
 pub(crate) const IDLE_KEEPALIVE_MS: u64 = 25_000;
@@ -619,6 +622,9 @@ pub struct DataPlane {
     /// When this session last sent or received DATA (not control: counting
     /// control would let two idle peers keep each other's feedback going).
     last_traffic_ms: u64,
+    /// The first and the newest data sent since anything the peer sealed was
+    /// last heard; see [`Self::unanswered`].
+    unanswered: Option<(u64, u64)>,
     last_sweep_ms: u64,
     /// Whether obfuscation is on for this session (`PeerManager::obf_key.is_some()`
     /// at construction). Gates whether the feedback cadence is jittered (3b Task 5).
@@ -1094,6 +1100,7 @@ impl DataPlane {
             last_feedback_ms: 0,
             keepalive_wanted: false,
             last_traffic_ms: 0,
+            unanswered: None,
             last_sweep_ms: 0,
             obf_on,
             obf_key: if obf_on {
@@ -1941,6 +1948,7 @@ impl DataPlane {
         if !inner.is_empty() {
             self.last_traffic_ms = now_ms;
             self.note_data();
+            self.note_sent(now_ms);
         }
         let data_type = self.data_type(now_ms) as u8;
         if self.l2 {
@@ -2061,6 +2069,7 @@ impl DataPlane {
         if !inner.is_empty() {
             self.last_traffic_ms = now_ms;
             self.note_data();
+            self.note_sent(now_ms);
         }
         let data_type = self.data_type(now_ms);
         if self.l2 {
@@ -2255,6 +2264,7 @@ impl DataPlane {
             return Outcome::None;
         }
         self.data_heard = true;
+        self.unanswered = None;
         self.record_open(&Opened::Current);
         self.detector.on_seen(counter, now_ms);
         self.detector.on_delivered(counter);
@@ -2418,6 +2428,7 @@ impl DataPlane {
                     return Outcome::None;
                 }
                 self.data_heard = true;
+                self.unanswered = None;
                 let allow_next = self.allow_next(now_ms);
                 let fallback = self.fallback_step(now_ms, phase);
 
@@ -2587,6 +2598,7 @@ impl DataPlane {
         ) {
             self.detector.on_control(counter, now_ms);
             self.control_heard = Some(ControlHeard { path_ack: None });
+            self.unanswered = None;
             return Outcome::None;
         }
         self.on_opened_control(counter, now_ms)
@@ -2597,6 +2609,7 @@ impl DataPlane {
         // The detector saw this control counter; it is immediately resolved.
         self.detector.on_control(counter, now_ms);
         self.control_heard = Some(ControlHeard { path_ack: None });
+        self.unanswered = None;
 
         // Decode the ControlFrame.
         let frame = match ControlFrame::decode(&self.control_scratch) {
@@ -3235,6 +3248,28 @@ impl DataPlane {
     /// received, on any shard. An epoch that carried none is not rekeyed.
     pub fn carried_data(&self) -> bool {
         self.session.carried_data()
+    }
+
+    /// Data went to the peer.
+    fn note_sent(&mut self, now_ms: u64) {
+        let first = self.unanswered.map_or(now_ms, |(first, _)| first);
+        self.unanswered = Some((first, now_ms));
+    }
+
+    /// Whether the peer seems to have lost this session (it restarted, say):
+    /// data has gone out for [`UNANSWERED_REKEY_MS`] and still does, and nothing
+    /// of the peer's has come back. A peer that has the session answers data
+    /// with feedback within a few round trips.
+    pub(crate) fn unanswered(&self, now_ms: u64) -> bool {
+        self.unanswered.is_some_and(|(first, newest)| {
+            now_ms.saturating_sub(first) >= UNANSWERED_REKEY_MS
+                && now_ms.saturating_sub(newest) < UNANSWERED_REKEY_MS
+        })
+    }
+
+    /// Another handshake was asked for because of it: count afresh.
+    pub(crate) fn unanswered_told(&mut self) {
+        self.unanswered = None;
     }
 
     /// Record that data moved under this epoch's keys (see
