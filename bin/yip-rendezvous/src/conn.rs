@@ -22,16 +22,20 @@ pub enum Classify {
         reply: Vec<u8>,
         network: Option<[u8; 16]>,
     },
+    /// Rooted mode: the client sent `RegChallengeReq`. `reply` is the framed
+    /// obfuscated `RegChallenge` bound to `conn_id`; the server writes `reply`
+    /// and expects `RegisterSignedV2` as the next frame.
+    Challenge { reply: Vec<u8>, conn_id: [u8; 16] },
     /// Anything else — proxy this connection to the decoy backend.
     Decoy,
 }
 
 /// Pure classification of the first frame. De-frames `[u16 len][obf env]`,
 /// deobfuscates with `obf_key` (requiring RDV_TYPE), decodes, and:
-/// - In rooted mesh mode (`server.is_rooted()`): requires a verified
-///   `Message::RegisterSigned` (cert chain and signature verified against roots,
-///   sequence within wall-clock bounds, and fresh on the TLS path). Rejects bare
-///   `Register` as decoy.
+/// - In rooted mesh mode (`server.is_rooted()`): requires `Message::RegChallengeReq`
+///   and returns `Classify::Challenge` carrying a stateless `RegChallenge` bound
+///   to `REG_TRANSPORT_TLS` and a fresh per-connection `conn_id`. Legacy unbound
+///   `Message::RegisterSigned` and bare `Register` are rejected as decoy.
 /// - In rootless mode (`!server.is_rooted()`): requires a verified
 ///   `Message::RegisterAuth` (valid MAC under `obf_key` and fresh on the TLS path).
 ///   Rejects bare `Register` as decoy (#64).
@@ -48,57 +52,45 @@ pub fn classify_first_frame(
     classify_first_frame_at(buf, obf_key, server, now_ms, now_secs)
 }
 
+/// Decode one `[u16 len][obf(RDV_TYPE, msg)]` frame from the front of `buf`.
+fn decode_first_frame(buf: &[u8], obf_key: &[u8; 16]) -> Option<Message> {
+    let len_bytes = buf.get(..2)?;
+    let len = usize::from(u16::from_be_bytes([len_bytes[0], len_bytes[1]]));
+    if len == 0 || len > MAX_FIRST_FRAME {
+        return None;
+    }
+    let env = buf.get(2..2 + len)?;
+    let (ptype, body) = yip_obf::deobfuscate(obf_key, env)?;
+    if ptype != yip_obf::RDV_TYPE {
+        return None;
+    }
+    decode(&body)
+}
+
 /// Pure classification with explicit wall-clock `now_secs` for testing.
 pub fn classify_first_frame_at(
     buf: &[u8],
     obf_key: &[u8; 16],
     server: &mut RendezvousServer,
     now_ms: u64,
-    now_secs: u64,
+    _now_secs: u64,
 ) -> Classify {
-    // Length prefix present and plausible?
-    let Some(len_bytes) = buf.get(..2) else {
-        return Classify::Decoy;
-    };
-    let len = usize::from(u16::from_be_bytes([len_bytes[0], len_bytes[1]]));
-    if len == 0 || len > MAX_FIRST_FRAME {
-        return Classify::Decoy;
-    }
-    let Some(env) = buf.get(2..2 + len) else {
-        return Classify::Decoy;
-    };
-    // Deobfuscate; require the rendezvous packet type.
-    let Some((ptype, body)) = yip_obf::deobfuscate(obf_key, env) else {
-        return Classify::Decoy;
-    };
-    if ptype != yip_obf::RDV_TYPE {
-        return Classify::Decoy;
-    }
-    let Some(msg) = decode(&body) else {
+    let Some(msg) = decode_first_frame(buf, obf_key) else {
         return Classify::Decoy;
     };
     if server.is_rooted() {
-        // Rooted mode: reject bare Register, require verified RegisterSigned.
-        let Message::RegisterSigned { record } = msg else {
+        // Rooted mode: require `RegChallengeReq` first; refuse legacy unbound
+        // `RegisterSigned` and bare `Register`.
+        let Message::RegChallengeReq = msg else {
             return Classify::Decoy;
         };
-        if !server.verify_signed_record(&record, now_secs) {
+        let mut conn_id = [0u8; 16];
+        if getrandom::fill(&mut conn_id).is_err() {
             return Classify::Decoy;
         }
-        if !server.register_if_fresh_tls(record.node_id, record.seq, now_ms) {
-            return Classify::Decoy;
-        }
-        let reply = crate::frame_obf(
-            obf_key,
-            &Message::RegisterSigned {
-                record: record.clone(),
-            },
-        );
-        Classify::Upgrade {
-            node: record.node_id,
-            reply,
-            network: Some(record.cert.network_id),
-        }
+        let challenge = server.issue_tls_challenge(&conn_id, now_ms);
+        let reply = crate::frame_obf(obf_key, &challenge);
+        Classify::Challenge { reply, conn_id }
     } else {
         // Rootless mode: require verified RegisterAuth with valid MAC.
         // Bare Register is intentionally rejected as Decoy (#64).
@@ -117,6 +109,66 @@ pub fn classify_first_frame_at(
             reply,
             network: None,
         }
+    }
+}
+
+/// Pure classification of the second frame in rooted mode (`RegisterSignedV2`),
+/// verified against `conn_id` from the preceding `Classify::Challenge`.
+pub fn classify_register_v2(
+    buf: &[u8],
+    obf_key: &[u8; 16],
+    server: &mut RendezvousServer,
+    conn_id: &[u8; 16],
+    now_ms: u64,
+) -> Classify {
+    let now_secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    classify_register_v2_at(buf, obf_key, server, conn_id, now_ms, now_secs)
+}
+
+/// Pure classification of `RegisterSignedV2` with explicit wall-clock `now_secs`.
+pub fn classify_register_v2_at(
+    buf: &[u8],
+    obf_key: &[u8; 16],
+    server: &mut RendezvousServer,
+    conn_id: &[u8; 16],
+    now_ms: u64,
+    now_secs: u64,
+) -> Classify {
+    if !server.is_rooted() {
+        return Classify::Decoy;
+    }
+    let Some(Message::RegisterSignedV2 {
+        record,
+        relay_id,
+        transport,
+        nonce,
+        reg_sig,
+    }) = decode_first_frame(buf, obf_key)
+    else {
+        return Classify::Decoy;
+    };
+    if !server.verify_tls_register_v2(
+        &record, &relay_id, transport, &nonce, &reg_sig, conn_id, now_ms, now_secs,
+    ) {
+        return Classify::Decoy;
+    }
+    let network_id = record.cert.network_id;
+    if !server.register_if_fresh_tls_in(network_id, record.node_id, record.seq, now_ms) {
+        return Classify::Decoy;
+    }
+    let reply = crate::frame_obf(
+        obf_key,
+        &Message::RegisterSigned {
+            record: (*record).clone(),
+        },
+    );
+    Classify::Upgrade {
+        node: record.node_id,
+        reply,
+        network: Some(network_id),
     }
 }
 
@@ -161,7 +213,7 @@ where
             };
 
             let backend = match decision {
-                Some(Classify::Upgrade { .. }) => None,
+                Some(Classify::Upgrade { .. } | Classify::Challenge { .. }) => None,
                 _ => match backend_conn {
                     Some(res) => res.ok(),
                     None => decoy_fut.await.ok(),
@@ -193,6 +245,39 @@ where
                 Vec::new()
             };
             super::conn_tunnel::run_tunnel(stream, cfg, node, network, prefix).await;
+        }
+        Some(Classify::Challenge { reply, conn_id }) => {
+            // Consume the `RegChallengeReq` frame, send `RegChallenge`, and
+            // await the client's `RegisterSignedV2` proof.
+            let consumed = 2 + usize::from(u16::from_be_bytes([buf[0], buf[1]]));
+            buf.drain(..consumed);
+            if stream.write_all(&reply).await.is_err() {
+                return;
+            }
+            let now_ms2 = u64::try_from(cfg.base.elapsed().as_millis()).unwrap_or(u64::MAX);
+            match read_and_classify_v2(&mut stream, &cfg, &mut buf, &conn_id, now_ms2).await {
+                Some(Classify::Upgrade {
+                    node,
+                    reply,
+                    network,
+                }) => {
+                    if stream.write_all(&reply).await.is_err() {
+                        return;
+                    }
+                    let consumed2 = 2 + usize::from(u16::from_be_bytes([buf[0], buf[1]]));
+                    let prefix = if buf.len() > consumed2 {
+                        buf.split_off(consumed2)
+                    } else {
+                        Vec::new()
+                    };
+                    super::conn_tunnel::run_tunnel(stream, cfg, node, network, prefix).await;
+                }
+                _ => {
+                    if cfg.reality.is_some() {
+                        reality_reject(stream).await;
+                    }
+                }
+            }
         }
         _ => {
             if cfg.reality.is_some() {
@@ -259,6 +344,49 @@ where
             _ = &mut deadline => return None, // idle ⇒ decoy (empty/partial buf)
             r = stream.read(&mut chunk) => match r {
                 Ok(0) => return Some(Classify::Decoy), // peer closed
+                Ok(n) => buf.extend_from_slice(&chunk[..n]),
+                Err(_) => return Some(Classify::Decoy),
+            },
+        }
+    }
+}
+
+/// Read the second frame (`RegisterSignedV2`) within `CLASSIFY_TIMEOUT` and
+/// verify it against `conn_id`.
+async fn read_and_classify_v2<St>(
+    stream: &mut St,
+    cfg: &TlsFrontCfg,
+    buf: &mut Vec<u8>,
+    conn_id: &[u8; 16],
+    now_ms: u64,
+) -> Option<Classify>
+where
+    St: AsyncRead + AsyncWrite + Unpin + Send,
+{
+    let deadline = tokio::time::sleep(CLASSIFY_TIMEOUT);
+    tokio::pin!(deadline);
+    let mut chunk = [0u8; 2048];
+    loop {
+        if buf.len() >= 2 {
+            let len = usize::from(u16::from_be_bytes([buf[0], buf[1]]));
+            if len > 0 && len <= MAX_FIRST_FRAME && buf.len() >= 2 + len {
+                let mut server = cfg.server.lock().await;
+                return Some(classify_register_v2(
+                    buf,
+                    &cfg.obf_key,
+                    &mut server,
+                    conn_id,
+                    now_ms,
+                ));
+            }
+            if len == 0 || len > MAX_FIRST_FRAME {
+                return Some(Classify::Decoy);
+            }
+        }
+        tokio::select! {
+            _ = &mut deadline => return None,
+            r = stream.read(&mut chunk) => match r {
+                Ok(0) => return Some(Classify::Decoy),
                 Ok(n) => buf.extend_from_slice(&chunk[..n]),
                 Err(_) => return Some(Classify::Decoy),
             },
@@ -340,7 +468,9 @@ mod tests {
                     Classify::Decoy
                 ));
             }
-            Classify::Decoy => panic!("fresh Register must upgrade"),
+            Classify::Decoy | Classify::Challenge { .. } => {
+                panic!("fresh Register must upgrade")
+            }
         }
     }
 
@@ -669,18 +799,76 @@ mod tests {
         )
     }
 
+    fn build_tls_v2_frame(
+        obf_key: &[u8; 16],
+        server: &mut RendezvousServer,
+        rec: yip_membership::Record,
+        sign_priv: &[u8; 32],
+        now_ms: u64,
+    ) -> ([u8; 16], Vec<u8>) {
+        let req = frame_obf_message(obf_key, &Message::RegChallengeReq);
+        let Classify::Challenge { reply, conn_id } =
+            classify_first_frame(&req, obf_key, server, now_ms)
+        else {
+            panic!("RegChallengeReq must yield Classify::Challenge in rooted mode");
+        };
+        let len = usize::from(u16::from_be_bytes([reply[0], reply[1]]));
+        let (ptype, body) = yip_obf::deobfuscate(obf_key, &reply[2..2 + len]).unwrap();
+        assert_eq!(ptype, yip_obf::RDV_TYPE);
+        let Some(Message::RegChallenge {
+            relay_id,
+            transport,
+            nonce,
+        }) = decode(&body)
+        else {
+            panic!("expected RegChallenge reply");
+        };
+        assert_eq!(transport, yip_rendezvous::REG_TRANSPORT_TLS);
+        let reg_sig = yip_rendezvous::sign_reg_v2(
+            sign_priv,
+            &relay_id,
+            transport,
+            &nonce,
+            &rec.node_id,
+            rec.seq,
+        );
+        let frame = frame_obf_message(
+            obf_key,
+            &Message::RegisterSignedV2 {
+                record: Box::new(rec),
+                relay_id,
+                transport,
+                nonce,
+                reg_sig,
+            },
+        );
+        (conn_id, frame)
+    }
+
     #[test]
-    fn classify_first_frame_accepts_valid_register_signed_in_rooted_mode() {
+    fn classify_first_frame_refuses_legacy_register_signed_in_rooted_mode() {
         let (ca_pub, net_id, rec, _) = valid_registration();
         let mut server = RendezvousServer::new_with_roots(0, vec![ca_pub], net_id);
         let obf_key = yip_obf::derive_key(&[4u8; 32]);
-        let buf = frame_obf_message(
-            &obf_key,
-            &Message::RegisterSigned {
-                record: rec.clone(),
-            },
+        let buf = frame_obf_message(&obf_key, &Message::RegisterSigned { record: rec });
+        assert!(
+            matches!(
+                classify_first_frame(&buf, &obf_key, &mut server, 0),
+                Classify::Decoy
+            ),
+            "v0.3.0 TLS front must refuse legacy unbound RegisterSigned"
         );
-        let classified = classify_first_frame(&buf, &obf_key, &mut server, 0);
+    }
+
+    #[test]
+    fn classify_first_frame_accepts_valid_register_signed_in_rooted_mode() {
+        const MEMBER_SIGN_PRIV: [u8; 32] = [0x43; 32];
+        let (ca_pub, net_id, rec, _) = valid_registration();
+        let mut server = RendezvousServer::new_with_roots(0, vec![ca_pub], net_id);
+        let obf_key = yip_obf::derive_key(&[4u8; 32]);
+        let (conn_id, buf) =
+            build_tls_v2_frame(&obf_key, &mut server, rec.clone(), &MEMBER_SIGN_PRIV, 0);
+        let classified = classify_register_v2(&buf, &obf_key, &mut server, &conn_id, 0);
         match classified {
             Classify::Upgrade {
                 node,
@@ -694,7 +882,76 @@ mod tests {
                 assert_eq!(ptype, yip_obf::RDV_TYPE);
                 assert_eq!(decode(&body), Some(Message::RegisterSigned { record: rec }));
             }
-            Classify::Decoy => panic!("valid RegisterSigned must upgrade in rooted mode"),
+            _ => panic!("valid RegisterSignedV2 must upgrade in rooted mode"),
+        }
+    }
+
+    /// A tunnel registers once, when it opens, so the relay must remember that
+    /// registration for as long as a copy of it would verify: a member who
+    /// has the record could otherwise take the tunnel over a minute later.
+    #[test]
+    fn a_signed_registration_cannot_be_replayed_while_it_still_verifies() {
+        const MEMBER_SIGN_PRIV: [u8; 32] = [0x43; 32];
+        let (ca_pub, net_id, rec, _) = valid_registration();
+        let mut server = RendezvousServer::new_with_roots(0, vec![ca_pub], net_id);
+        let key = yip_obf::derive_key(&[4u8; 32]);
+        let (seq_secs, node) = (rec.seq / 1000, rec.node_id);
+        // Signed 299 s ahead of the relay's clock, so it verifies longest.
+        let start = seq_secs - 299;
+        let mut at = |secs: u64| {
+            server.sweep(secs * 1000);
+            let (conn_id, frame) = build_tls_v2_frame(
+                &key,
+                &mut server,
+                rec.clone(),
+                &MEMBER_SIGN_PRIV,
+                secs * 1000,
+            );
+            let c = classify_register_v2_at(
+                &frame,
+                &key,
+                &mut server,
+                &conn_id,
+                secs * 1000,
+                start + secs,
+            );
+            matches!(c, Classify::Upgrade { node: n, .. } if n == node)
+        };
+        assert!(at(0), "the member's own registration");
+        for secs in [1, 59, 61, 300, 600, 658, 659, 661, 700] {
+            assert!(!at(secs), "replayed after {secs} s");
+        }
+    }
+
+    /// Another network's CA can certify any public key, so its member can
+    /// present the same node id. That must not use up the real member's
+    /// freshness and lock it out of the relay.
+    #[test]
+    fn another_networks_member_cannot_block_a_registration() {
+        use yip_membership::record::{record_signing_body, sign};
+        const MEMBER_SIGN_PRIV: [u8; 32] = [0x43; 32];
+        let (ca_pub, net_id, rec, _) = valid_registration();
+        const OTHER_NET: [u8; 16] = [8; 16];
+        let mut impostor = rec.clone();
+        impostor.cert.network_id = OTHER_NET;
+        impostor.cert.ca_sig = sign(
+            &yip_membership::cert::cert_signing_body(&impostor.cert),
+            &[0x42; 32],
+        );
+        impostor.seq = rec.seq + 60_000;
+        impostor.sig = sign(&record_signing_body(&impostor), &MEMBER_SIGN_PRIV);
+
+        let roots = [(net_id, vec![ca_pub]), (OTHER_NET, vec![ca_pub])].into();
+        let mut server = RendezvousServer::new_multi_network(0, roots, false);
+        let key = yip_obf::derive_key(&[4u8; 32]);
+        for record in [impostor, rec] {
+            let network = record.cert.network_id;
+            let (conn_id, buf) =
+                build_tls_v2_frame(&key, &mut server, record, &MEMBER_SIGN_PRIV, 0);
+            match classify_register_v2(&buf, &key, &mut server, &conn_id, 0) {
+                Classify::Upgrade { network: got, .. } => assert_eq!(got, Some(network)),
+                _ => panic!("network {network:02x?} was refused"),
+            }
         }
     }
 
@@ -716,6 +973,7 @@ mod tests {
 
     #[test]
     fn classify_first_frame_rejects_forged_signed_record_in_rooted_mode() {
+        const MEMBER_SIGN_PRIV: [u8; 32] = [0x43; 32];
         let (ca_pub, net_id, rec, _) = valid_registration();
         let obf_key = yip_obf::derive_key(&[4u8; 32]);
 
@@ -723,23 +981,20 @@ mod tests {
         let mut forged_sig = rec.clone();
         forged_sig.sig[0] ^= 0xff;
         let mut server = RendezvousServer::new_with_roots(0, vec![ca_pub], net_id);
-        let buf = frame_obf_message(&obf_key, &Message::RegisterSigned { record: forged_sig });
+        let (conn_id, buf) =
+            build_tls_v2_frame(&obf_key, &mut server, forged_sig, &MEMBER_SIGN_PRIV, 0);
         assert!(matches!(
-            classify_first_frame(&buf, &obf_key, &mut server, 0),
+            classify_register_v2(&buf, &obf_key, &mut server, &conn_id, 0),
             Classify::Decoy
         ));
 
         // 2. Untrusted CA
         let other_ca = [99u8; 32];
         let mut server2 = RendezvousServer::new_with_roots(0, vec![other_ca], net_id);
-        let buf2 = frame_obf_message(
-            &obf_key,
-            &Message::RegisterSigned {
-                record: rec.clone(),
-            },
-        );
+        let (conn_id2, buf2) =
+            build_tls_v2_frame(&obf_key, &mut server2, rec.clone(), &MEMBER_SIGN_PRIV, 0);
         assert!(matches!(
-            classify_first_frame(&buf2, &obf_key, &mut server2, 0),
+            classify_register_v2(&buf2, &obf_key, &mut server2, &conn_id2, 0),
             Classify::Decoy
         ));
 
@@ -747,24 +1002,25 @@ mod tests {
         let mut squatting = rec.clone();
         squatting.node_id = [99u8; 16];
         let mut server3 = RendezvousServer::new_with_roots(0, vec![ca_pub], net_id);
-        let buf3 = frame_obf_message(&obf_key, &Message::RegisterSigned { record: squatting });
+        let (conn_id3, buf3) =
+            build_tls_v2_frame(&obf_key, &mut server3, squatting, &MEMBER_SIGN_PRIV, 0);
         assert!(matches!(
-            classify_first_frame(&buf3, &obf_key, &mut server3, 0),
+            classify_register_v2(&buf3, &obf_key, &mut server3, &conn_id3, 0),
             Classify::Decoy
         ));
 
         // 4. Stale sequence number (past expiry window)
         let mut stale = rec.clone();
         stale.seq = 1; // 1 ms since epoch is decades in the past
-        const MEMBER_SIGN_PRIV: [u8; 32] = [0x43; 32];
         stale.sig = yip_membership::record::sign(
             &yip_membership::record::record_signing_body(&stale),
             &MEMBER_SIGN_PRIV,
         );
         let mut server4 = RendezvousServer::new_with_roots(0, vec![ca_pub], net_id);
-        let buf4 = frame_obf_message(&obf_key, &Message::RegisterSigned { record: stale });
+        let (conn_id4, buf4) =
+            build_tls_v2_frame(&obf_key, &mut server4, stale, &MEMBER_SIGN_PRIV, 0);
         assert!(matches!(
-            classify_first_frame(&buf4, &obf_key, &mut server4, 0),
+            classify_register_v2(&buf4, &obf_key, &mut server4, &conn_id4, 0),
             Classify::Decoy
         ));
     }

@@ -160,6 +160,11 @@ struct Slot {
     last_answer_ms: Option<u64>,
     /// When a self-lookup `NotFound` last made the registration due early.
     early_reg_ms: Option<u64>,
+    /// We asked for a registration challenge and have none yet: when to ask
+    /// again.
+    challenge_until_ms: Option<u64>,
+    /// Whether a registration ever went out.
+    registered: bool,
 }
 
 impl Slot {
@@ -175,6 +180,8 @@ impl Slot {
             up: true,
             last_answer_ms: None,
             early_reg_ms: None,
+            challenge_until_ms: None,
+            registered: false,
         }
     }
 
@@ -323,8 +330,27 @@ impl RelaySet {
 
     /// Slots due a registration: never registered, or their refresh timer
     /// elapsed. The caller sends `register` to each, then calls
-    /// [`RelaySet::registered`].
+    /// [`RelaySet::registered`]; or asks for a challenge, then calls
+    /// [`RelaySet::challenge_requested`]. Such a request is due again when no
+    /// challenge came in time, which counts as a miss, until the relay is
+    /// down.
     pub fn due_registrations(&mut self, now_ms: u64) -> Vec<usize> {
+        for s in &mut self.slots {
+            if s.challenge_until_ms.is_none_or(|t| now_ms < t) {
+                continue;
+            }
+            s.challenge_until_ms = None;
+            // A self-lookup in flight counts its own miss.
+            if s.outstanding_until_ms.is_none() {
+                s.misses = s.misses.saturating_add(1);
+                if s.misses >= SELF_LOOKUP_MISSES_DOWN {
+                    s.up = false;
+                }
+            }
+            if s.up {
+                s.next_reg_ms = None;
+            }
+        }
         self.slots
             .iter()
             .enumerate()
@@ -340,7 +366,42 @@ impl RelaySet {
         if let Some(s) = self.slots.get_mut(i) {
             s.next_reg_ms = Some(now_ms.saturating_add(jittered_refresh_ms(draw)));
             s.lookup_due_ms = Some(now_ms);
+            s.registered = true;
         }
+    }
+
+    /// Slot `i` was just asked for a registration challenge. The self-lookup
+    /// waits until the registration goes out ([`RelaySet::take_challenge`]).
+    pub fn challenge_requested(&mut self, i: usize, now_ms: u64) {
+        let (refresh, wait) = ((self.rng)(), (self.rng)());
+        if let Some(s) = self.slots.get_mut(i) {
+            s.next_reg_ms = Some(now_ms.saturating_add(jittered_refresh_ms(refresh)));
+            s.challenge_until_ms = Some(now_ms.saturating_add(lookup_timeout_ms(wait)));
+        }
+    }
+
+    /// Slot `i` sent a challenge at `now_ms`: whether we asked for one and
+    /// have not answered it. If so the caller registers with it now.
+    pub fn take_challenge(&mut self, i: usize, now_ms: u64) -> bool {
+        let Some(s) = self.slots.get_mut(i) else {
+            return false;
+        };
+        if s.challenge_until_ms.take().is_none() {
+            return false;
+        }
+        s.lookup_due_ms = Some(now_ms);
+        s.registered = true;
+        true
+    }
+
+    /// Whether the node's first registration still waits for a challenge at
+    /// every relay: a lookup would find nothing yet.
+    pub fn first_registration_pending(&self) -> bool {
+        !self.slots.is_empty()
+            && self
+                .slots
+                .iter()
+                .all(|s| !s.registered && s.challenge_until_ms.is_some())
     }
 
     /// Slots to send a self-lookup to now, each at most once: one scheduled
@@ -494,6 +555,19 @@ mod tests {
         fn register(&mut self, _node: NodeId, _signed: Option<Record>) -> Option<EgressDatagram> {
             Some(self.dg())
         }
+        fn request_challenge(&mut self) -> Option<EgressDatagram> {
+            Some(self.dg())
+        }
+        fn register_v2(
+            &mut self,
+            _record: Record,
+            _relay_id: [u8; 32],
+            _transport: u8,
+            _nonce: [u8; 16],
+            _reg_sig: [u8; 64],
+        ) -> Option<EgressDatagram> {
+            Some(self.dg())
+        }
         fn lookup(&mut self, _node: NodeId) -> EgressDatagram {
             self.dg()
         }
@@ -542,6 +616,47 @@ mod tests {
         (from..from + 60_000)
             .find(|&t| set.due_registrations(t).contains(&i))
             .expect("a refresh within 60 s")
+    }
+
+    /// Without a challenge the node asks again, and gives the relay up after
+    /// three tries; it looks itself up once its registration is out.
+    #[test]
+    fn a_lost_challenge_is_asked_for_again() {
+        let mut set = RelaySet::with_rng(vec![slot("a", 1000)], Box::new(|| 500));
+        assert_eq!(set.due_registrations(0), vec![0]);
+        set.challenge_requested(0, 0);
+        assert!(set.first_registration_pending());
+        assert!(set.due_self_lookups(0, 0).is_empty(), "not registered yet");
+        assert!(set.due_registrations(1_499).is_empty());
+        assert_eq!(set.due_registrations(2_000), vec![0], "asked again");
+        set.challenge_requested(0, 2_000);
+        assert!(set.take_challenge(0, 2_100));
+        assert!(!set.take_challenge(0, 2_100), "each request once");
+        assert!(!set.first_registration_pending());
+        assert_eq!(set.due_self_lookups(2_100, 0), vec![0]);
+        assert!(set.on_self_answer(0, 2_200));
+
+        let mut set = RelaySet::with_rng(vec![slot("a", 1000)], Box::new(|| 500));
+        for t in [0, 2_000, 4_000] {
+            assert!(set.is_up(0));
+            assert_eq!(set.due_registrations(t), vec![0]);
+            set.challenge_requested(0, t);
+        }
+        assert!(set.due_registrations(6_000).is_empty());
+        assert!(!set.is_up(0));
+        assert!(!set.first_registration_pending(), "lookups go on without");
+        // The normal refresh asks again.
+        assert_eq!(set.due_registrations(4_000 + 24_000), vec![0]);
+    }
+
+    /// A challenge nobody asked for is not answered.
+    #[test]
+    fn an_unsolicited_challenge_is_ignored() {
+        let mut set = RelaySet::with_rng(vec![slot("a", 1000)], Box::new(|| 500));
+        assert!(!set.take_challenge(0, 0));
+        assert!(!set.take_challenge(7, 0));
+        set.registered(0, 0);
+        assert!(!set.take_challenge(0, 10));
     }
 
     #[test]

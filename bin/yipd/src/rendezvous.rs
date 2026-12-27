@@ -42,6 +42,13 @@ pub enum RdvEvent {
         seen: SocketAddr,
         obs: Box<yip_rendezvous::NatObservations>,
     },
+    /// Stateless registration challenge from the relay (v0.3.0): reply with
+    /// `RegisterSignedV2`.
+    RegChallenge {
+        relay_id: [u8; 32],
+        transport: u8,
+        nonce: [u8; 16],
+    },
     /// Not a message we act on.
     Ignored,
 }
@@ -52,14 +59,21 @@ pub enum RdvEvent {
 /// Not yet consumed outside tests — Task 6 wires a `Rendezvous` impl into
 /// `PeerManager`.
 pub trait Rendezvous {
-    /// Emit a registration datagram, or `None` if registration is handled
-    /// elsewhere (the 3c.4 relay thread sends `Register` itself). UDP impls
-    /// return `Some`. `signed` is `Some(record)` when the caller (mesh mode,
-    /// membership configured) has minted a fresh signed registration record
-    /// via `Membership::sign_registration` — emitted as `RegisterSigned`.
-    /// `None` (non-mesh) falls back to the legacy unauthenticated `Register`
-    /// (#37 Task 5).
+    /// Emit an unsigned registration datagram, or `None` if registration is
+    /// handled elsewhere (the 3c.4 relay thread sends registration itself).
     fn register(&mut self, node: NodeId, signed: Option<Record>) -> Option<EgressDatagram>;
+    /// Emit a `RegChallengeReq` datagram to start a v0.3.0 signed registration,
+    /// or `None` for TLS relay-dial (where the relay thread owns registration).
+    fn request_challenge(&mut self) -> Option<EgressDatagram>;
+    /// Emit a v0.3.0 relay- and transport-bound `RegisterSignedV2` datagram.
+    fn register_v2(
+        &mut self,
+        record: Record,
+        relay_id: [u8; 32],
+        transport: u8,
+        nonce: [u8; 16],
+        reg_sig: [u8; 64],
+    ) -> Option<EgressDatagram>;
     fn lookup(&mut self, node: NodeId) -> EgressDatagram;
     fn relay(&mut self, src: NodeId, dst: NodeId, payload: &[u8]) -> EgressDatagram;
     fn parse(&self, dg: &[u8]) -> RdvEvent;
@@ -107,6 +121,25 @@ impl Rendezvous for ConfiguredServerRendezvous {
             None => Some(self.to_server(&Message::Register { node, counter: 0 })),
         }
     }
+    fn request_challenge(&mut self) -> Option<EgressDatagram> {
+        Some(self.to_server(&Message::RegChallengeReq))
+    }
+    fn register_v2(
+        &mut self,
+        record: Record,
+        relay_id: [u8; 32],
+        transport: u8,
+        nonce: [u8; 16],
+        reg_sig: [u8; 64],
+    ) -> Option<EgressDatagram> {
+        Some(self.to_server(&Message::RegisterSignedV2 {
+            record: Box::new(record),
+            relay_id,
+            transport,
+            nonce,
+            reg_sig,
+        }))
+    }
     fn lookup(&mut self, node: NodeId) -> EgressDatagram {
         self.to_server(&Message::Lookup { node })
     }
@@ -145,6 +178,15 @@ impl Rendezvous for ConfiguredServerRendezvous {
                 seen: Some(seen),
                 obs,
             }) => RdvEvent::NatObs { seen, obs },
+            Some(Message::RegChallenge {
+                relay_id,
+                transport,
+                nonce,
+            }) => RdvEvent::RegChallenge {
+                relay_id,
+                transport,
+                nonce,
+            },
             _ => RdvEvent::Ignored,
         }
     }
@@ -179,6 +221,19 @@ impl TlsRelayRendezvous {
 impl Rendezvous for TlsRelayRendezvous {
     fn register(&mut self, _node: NodeId, _signed: Option<Record>) -> Option<EgressDatagram> {
         None // the relay thread owns Register (first-on-connect + keepalive)
+    }
+    fn request_challenge(&mut self) -> Option<EgressDatagram> {
+        None
+    }
+    fn register_v2(
+        &mut self,
+        _record: Record,
+        _relay_id: [u8; 32],
+        _transport: u8,
+        _nonce: [u8; 16],
+        _reg_sig: [u8; 64],
+    ) -> Option<EgressDatagram> {
+        None
     }
     fn lookup(&mut self, _node: NodeId) -> EgressDatagram {
         // Never called on the straight-to-relay path (no hole-punch). Kept a

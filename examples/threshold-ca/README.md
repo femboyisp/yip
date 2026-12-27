@@ -86,6 +86,8 @@ certificates but refuses first enrolments. Give every signer the same
 
 The coordinator will open a TCP socket, wait for signers to connect and register commitment pools, and serve incoming enrollment requests.
 
+Each signer proves that it holds its key share before the coordinator accepts it. That covers the start of the connection only, and the traffic is not encrypted, so carry it over a network you trust.
+
 ---
 
 ## 3. Launching Signer Daemons

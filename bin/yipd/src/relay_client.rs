@@ -110,28 +110,122 @@ pub(crate) fn build_register(obf_key: &[u8; 16], node: NodeId, counter: u64) -> 
     out
 }
 
-/// Build the framed `[u16 len][obf(RDV_TYPE, RegisterSigned{record})]` bytes.
-pub(crate) fn build_register_signed(obf_key: &[u8; 16], record: yip_membership::Record) -> Vec<u8> {
+/// Build the framed `[u16 len][obf(RDV_TYPE, RegChallengeReq)]` bytes to begin
+/// a v0.3.0 signed TLS relay registration.
+pub(crate) fn build_reg_challenge_req(obf_key: &[u8; 16]) -> Vec<u8> {
     let mut plain = Vec::new();
-    encode(&Message::RegisterSigned { record }, &mut plain);
+    encode(&Message::RegChallengeReq, &mut plain);
     let env = yip_obf::obfuscate(obf_key, yip_obf::RDV_TYPE, &plain, 0)
-        .expect("RegisterSigned body is within frame cap");
+        .expect("RegChallengeReq fits u16");
     let mut out = Vec::new();
-    crate::tls::frame_datagram(&env, &mut out).expect("register envelope within frame cap");
+    crate::tls::frame_datagram(&env, &mut out).expect("challenge req envelope within frame cap");
     out
 }
 
-/// Build the appropriate framed registration message depending on whether
-/// a mesh membership registration signer is present.
-pub(crate) fn build_registration_frame(
+/// Build the framed `[u16 len][obf(RDV_TYPE, RegisterSignedV2{...})]` bytes.
+pub(crate) fn build_register_signed_v2(
     obf_key: &[u8; 16],
-    node: NodeId,
-    counter: u64,
+    record: yip_membership::Record,
+    relay_id: [u8; 32],
+    transport: u8,
+    nonce: [u8; 16],
+    reg_sig: [u8; 64],
+) -> io::Result<Vec<u8>> {
+    let mut plain = Vec::new();
+    encode(
+        &Message::RegisterSignedV2 {
+            record: Box::new(record),
+            relay_id,
+            transport,
+            nonce,
+            reg_sig,
+        },
+        &mut plain,
+    );
+    let env = yip_obf::obfuscate(obf_key, yip_obf::RDV_TYPE, &plain, 0)
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "registration too large"))?;
+    let mut out = Vec::new();
+    crate::tls::frame_up_to(yip_rendezvous::MAX_MESSAGE, &env, &mut out)?;
+    Ok(out)
+}
+
+/// Parse one de-framed obfuscated envelope expecting a TLS `RegChallenge`.
+fn parse_tls_reg_challenge(obf_key: &[u8; 16], env: &[u8]) -> Option<([u8; 32], u8, [u8; 16])> {
+    let (pt, body) = yip_obf::deobfuscate(obf_key, env)?;
+    if pt != yip_obf::RDV_TYPE {
+        return None;
+    }
+    match yip_rendezvous::decode(&body) {
+        Some(Message::RegChallenge {
+            relay_id,
+            transport,
+            nonce,
+        }) if transport == yip_rendezvous::REG_TRANSPORT_TLS => Some((relay_id, transport, nonce)),
+        _ => None,
+    }
+}
+
+/// Read one complete `[u16 len][obf]` frame from a blocking `SslStream` within
+/// `timeout`, returning its de-framed envelope bytes.
+fn read_one_tls_frame(
+    stream: &mut SslStream<TcpStream>,
+    poller: &Epoll,
+    timeout: Duration,
+) -> io::Result<Vec<u8>> {
+    let mut reader = FrameReader::default();
+    let mut read_buf = [0u8; TLS_FRAME_MAX];
+    let deadline = Instant::now() + timeout;
+    loop {
+        if let Some(env) = reader.next()? {
+            return Ok(env);
+        }
+        let rem = deadline.saturating_duration_since(Instant::now());
+        if rem.is_zero() {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "timed out waiting for relay RegChallenge",
+            ));
+        }
+        let wait_ms = i32::try_from(rem.as_millis()).unwrap_or(i32::MAX).max(1);
+        let ready = poller.wait(wait_ms)?;
+        if ready.udp {
+            drain_tls_read(stream, &mut reader, &mut read_buf)?;
+        }
+    }
+}
+
+/// Complete the initial registration on a freshly-handshook TLS relay stream:
+/// - Rooted mesh mode (`signer: Some`): `RegChallengeReq` -> `RegChallenge` -> `RegisterSignedV2`.
+/// - Rootless mode (`signer: None`): `RegisterAuth`.
+fn send_initial_tls_registration(
+    stream: &mut SslStream<TcpStream>,
+    poller: &Epoll,
+    obf_key: &[u8; 16],
+    self_node: NodeId,
+    counter: &mut Counter,
     signer: Option<&crate::membership::RegistrationSigner>,
-) -> Vec<u8> {
+) -> io::Result<()> {
     match signer {
-        Some(s) => build_register_signed(obf_key, s.sign(counter)),
-        None => build_register(obf_key, node, counter),
+        Some(s) => {
+            let req = build_reg_challenge_req(obf_key);
+            write_all_tls(stream, poller, &req)?;
+            let env = read_one_tls_frame(stream, poller, crate::tls::HANDSHAKE_TIMEOUT)?;
+            let (relay_id, transport, nonce) =
+                parse_tls_reg_challenge(obf_key, &env).ok_or_else(|| {
+                    io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "relay did not reply with a valid TLS RegChallenge",
+                    )
+                })?;
+            let (record, reg_sig) = s.sign_v2(counter.next(), &relay_id, transport, &nonce);
+            let reg =
+                build_register_signed_v2(obf_key, record, relay_id, transport, nonce, reg_sig)?;
+            write_all_tls(stream, poller, &reg)
+        }
+        None => {
+            let reg = build_register(obf_key, self_node, counter.next());
+            write_all_tls(stream, poller, &reg)
+        }
     }
 }
 
@@ -198,13 +292,19 @@ fn run(
                 continue;
             }
         };
-        backoff_ms = INITIAL_BACKOFF_MS;
+        let since = Instant::now();
 
         // Register FIRST — the relay classifies the connection on the first
-        // frame it reads; a `RelaySend` written before `Register` gets this
+        // frame it reads; a `RelaySend` written before registration gets this
         // connection served the decoy instead of the real relay role.
-        let reg = build_registration_frame(obf_key, self_node, counter.next(), signer.as_ref());
-        if let Err(e) = write_all_tls(&mut stream, &poller, &reg) {
+        if let Err(e) = send_initial_tls_registration(
+            &mut stream,
+            &poller,
+            obf_key,
+            self_node,
+            &mut counter,
+            signer.as_ref(),
+        ) {
             eprintln!("relay_client: failed to send initial Register, reconnecting: {e}");
             std::thread::sleep(Duration::from_millis(backoff_ms));
             backoff_ms = (backoff_ms * 2).min(MAX_BACKOFF_MS);
@@ -222,9 +322,23 @@ fn run(
         ) {
             eprintln!("relay_client: connection error, reconnecting: {e}");
         }
-        // Loop back and reconnect (fresh backoff since the last connection
-        // did complete a handshake + Register).
+        std::thread::sleep(wait_after(since.elapsed(), &mut backoff_ms));
     }
+}
+
+/// A connection that lasted this long counts as one that worked.
+const WORKED: Duration = Duration::from_secs(30);
+
+/// How long to wait before the next dial, after a connection that lasted
+/// `up`. A relay can take the connection and then refuse the registration, or
+/// close at once: that must not become a loop without a pause.
+fn wait_after(up: Duration, backoff_ms: &mut u64) -> Duration {
+    if up >= WORKED {
+        *backoff_ms = INITIAL_BACKOFF_MS;
+    }
+    let wait = Duration::from_millis(*backoff_ms);
+    *backoff_ms = (*backoff_ms * 2).min(MAX_BACKOFF_MS);
+    wait
 }
 
 // ── REALITY.4b: jittered give-up on relay-verification failure ─────────────
@@ -404,8 +518,7 @@ async fn run_reality(
                 continue;
             }
         };
-        // Handshake done → reset backoff for the next disconnect.
-        backoff_ms = INITIAL_BACKOFF_MS;
+        let since = Instant::now();
 
         if let Err(e) = pump_reality(
             stream,
@@ -419,8 +532,7 @@ async fn run_reality(
         {
             eprintln!("relay_client(reality): connection error, reconnecting: {e}");
         }
-        // Loop back and reconnect (fresh backoff since the last connection did
-        // complete a handshake + Register).
+        tokio::time::sleep(wait_after(since.elapsed(), &mut backoff_ms)).await;
     }
 }
 
@@ -441,13 +553,55 @@ where
 {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-    // Register FIRST — the relay classifies the connection on its first frame.
-    let reg = build_registration_frame(obf_key, self_node, counter.next(), signer);
-    stream.write_all(&reg).await?;
-
     let mut reader = crate::tls::FrameReader::default();
     let mut tls_read_buf = [0u8; TLS_FRAME_MAX];
     let mut sock_read_buf = [0u8; TLS_FRAME_MAX];
+
+    // Register FIRST — the relay classifies the connection on its first frame.
+    match signer {
+        Some(s) => {
+            let req = build_reg_challenge_req(obf_key);
+            stream.write_all(&req).await?;
+            let env = tokio::time::timeout(crate::tls::HANDSHAKE_TIMEOUT, async {
+                loop {
+                    if let Some(env) = reader.next()? {
+                        return Ok::<Vec<u8>, io::Error>(env);
+                    }
+                    let n = stream.read(&mut tls_read_buf).await?;
+                    if n == 0 {
+                        return Err(io::Error::new(
+                            io::ErrorKind::UnexpectedEof,
+                            "relay closed before sending RegChallenge",
+                        ));
+                    }
+                    reader.push(&tls_read_buf[..n]);
+                }
+            })
+            .await
+            .map_err(|_| {
+                io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "timed out waiting for relay RegChallenge",
+                )
+            })??;
+            let (relay_id, transport, nonce) =
+                parse_tls_reg_challenge(obf_key, &env).ok_or_else(|| {
+                    io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "relay did not reply with a valid TLS RegChallenge",
+                    )
+                })?;
+            let (record, reg_sig) = s.sign_v2(counter.next(), &relay_id, transport, &nonce);
+            let reg =
+                build_register_signed_v2(obf_key, record, relay_id, transport, nonce, reg_sig)?;
+            stream.write_all(&reg).await?;
+        }
+        None => {
+            let reg = build_register(obf_key, self_node, counter.next());
+            stream.write_all(&reg).await?;
+        }
+    }
+
     let mut keepalive = tokio::time::interval(Duration::from_millis(REG_KEEPALIVE_MS));
     keepalive.tick().await; // consume the immediate first tick
 
@@ -492,8 +646,12 @@ where
                 stream.write_all(&framed).await?;
             }
             _ = keepalive.tick() => {
-                let reg = build_registration_frame(obf_key, self_node, counter.next(), signer);
-                stream.write_all(&reg).await?;
+                let ka = if signer.is_some() {
+                    build_reg_challenge_req(obf_key)
+                } else {
+                    build_register(obf_key, self_node, counter.next())
+                };
+                stream.write_all(&ka).await?;
             }
         }
     }
@@ -654,8 +812,12 @@ fn pump(
         }
 
         if last_reg.elapsed() >= Duration::from_millis(REG_KEEPALIVE_MS) {
-            let reg = build_registration_frame(obf_key, self_node, counter.next(), signer);
-            write_all_tls(stream, poller, &reg)?;
+            let ka = if signer.is_some() {
+                build_reg_challenge_req(obf_key)
+            } else {
+                build_register(obf_key, self_node, counter.next())
+            };
+            write_all_tls(stream, poller, &ka)?;
             last_reg = Instant::now();
         }
     }
@@ -868,7 +1030,7 @@ mod tests {
     }
 
     #[test]
-    fn registration_frame_with_signer_emits_register_signed() {
+    fn registration_frame_with_signer_emits_register_signed_v2() {
         use ed25519_dalek::{Signer, SigningKey};
         use yip_membership::cert::cert_signing_body;
 
@@ -910,25 +1072,67 @@ mod tests {
 
         let key = yip_obf::derive_key(&[9u8; 32]);
         let node = yip_rendezvous::node_id(&member_pk);
+        let relay_id = [0xAA; 32];
+        let nonce = [0xBB; 16];
 
-        // Frame with signer produces RegisterSigned
-        let framed_signed = build_registration_frame(&key, node, 42, Some(&signer));
+        // Challenge request frame decodes to RegChallengeReq
+        let req = build_reg_challenge_req(&key);
+        let mut r = crate::tls::FrameReader::default();
+        r.push(&req);
+        let env = r.next().unwrap().unwrap();
+        let (pt, body) = yip_obf::deobfuscate(&key, &env).unwrap();
+        assert_eq!(pt, yip_obf::RDV_TYPE);
+        assert_eq!(
+            yip_rendezvous::decode(&body),
+            Some(yip_rendezvous::Message::RegChallengeReq)
+        );
+
+        // Signed v2 frame decodes to RegisterSignedV2 with valid proof
+        let (rec, reg_sig) =
+            signer.sign_v2(42, &relay_id, yip_rendezvous::REG_TRANSPORT_TLS, &nonce);
+        let framed_signed = build_register_signed_v2(
+            &key,
+            rec,
+            relay_id,
+            yip_rendezvous::REG_TRANSPORT_TLS,
+            nonce,
+            reg_sig,
+        )
+        .unwrap();
         let mut r = crate::tls::FrameReader::default();
         r.push(&framed_signed);
         let env = r.next().unwrap().unwrap();
         let (pt, body) = yip_obf::deobfuscate(&key, &env).unwrap();
         assert_eq!(pt, yip_obf::RDV_TYPE);
         match yip_rendezvous::decode(&body) {
-            Some(yip_rendezvous::Message::RegisterSigned { record }) => {
+            Some(yip_rendezvous::Message::RegisterSignedV2 {
+                record,
+                relay_id: got_rid,
+                transport,
+                nonce: got_nonce,
+                reg_sig: got_sig,
+            }) => {
                 assert_eq!(record.seq, 42);
                 assert_eq!(record.endpoints, vec!["127.0.0.1:51820".parse().unwrap()]);
                 assert_eq!(record.cert.member_pubkey, member_pk);
+                assert_eq!(got_rid, relay_id);
+                assert_eq!(transport, yip_rendezvous::REG_TRANSPORT_TLS);
+                assert_eq!(got_nonce, nonce);
+                assert!(yip_rendezvous::verify_reg_v2(
+                    &member_sign_pub,
+                    &got_rid,
+                    transport,
+                    &got_nonce,
+                    &record.node_id,
+                    record.seq,
+                    &got_sig,
+                ));
             }
-            other => panic!("expected RegisterSigned, got {other:?}"),
+            other => panic!("expected RegisterSignedV2, got {other:?}"),
         }
 
         // Frame without signer produces RegisterAuth
-        let framed_bare = build_registration_frame(&key, node, 42, None);
+        let framed_bare = build_register(&key, node, 42);
         let mut r = crate::tls::FrameReader::default();
         r.push(&framed_bare);
         let env = r.next().unwrap().unwrap();
@@ -1306,5 +1510,47 @@ mod tests {
         let got = yip_obf::deobfuscate(&obf_key, &buf[..n]);
         assert_eq!(got.map(|(_t, b)| b), Some(b"inbound-proof".to_vec()));
         server.join().expect("server thread");
+    }
+
+    #[test]
+    fn a_relay_that_hangs_up_is_dialed_ever_less_often() {
+        let mut backoff = INITIAL_BACKOFF_MS;
+        let short = Duration::from_millis(5);
+        let waits: Vec<u64> = (0..8)
+            .map(|_| u64::try_from(wait_after(short, &mut backoff).as_millis()).unwrap())
+            .collect();
+        assert_eq!(waits, [100, 200, 400, 800, 1600, 3200, 5000, 5000]);
+        let after = wait_after(WORKED, &mut backoff);
+        assert_eq!(after, Duration::from_millis(INITIAL_BACKOFF_MS));
+        assert_eq!(backoff, 2 * INITIAL_BACKOFF_MS);
+    }
+
+    /// Larger than what peers send each other, and never a panic.
+    #[test]
+    fn a_registration_may_be_as_large_as_a_relay_reads() {
+        for (cert_tag, fits) in [(2100, true), (5000, false)] {
+            let cert = yip_membership::Cert {
+                version: 1,
+                member_pubkey: [10; 32],
+                member_sign_pubkey: [11; 32],
+                network_id: [7; 16],
+                not_before: 0,
+                not_after: 1_000_000,
+                tags: vec![(1, vec![7; cert_tag])],
+                ca_sig: [0; 64],
+            };
+            let record = yip_membership::Record {
+                node_id: [1; 16],
+                cert,
+                endpoints: Vec::new(),
+                seq: 1,
+                tags: Vec::new(),
+                sig: [0; 64],
+            };
+            let transport = yip_rendezvous::REG_TRANSPORT_TLS;
+            let framed =
+                build_register_signed_v2(&[1; 16], record, [1; 32], transport, [2; 16], [3; 64]);
+            assert_eq!(framed.is_ok(), fits, "{cert_tag}");
+        }
     }
 }

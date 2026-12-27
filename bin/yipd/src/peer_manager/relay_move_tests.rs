@@ -1045,13 +1045,34 @@ fn a_two_relay_node_reaches_its_peer_through_the_secondary_when_the_primary_is_b
 
 // ── a compromised controller ───────────────────────────────────────────────
 
-/// A registration record for a member of `net` signed by CA `ca`.
-fn registration(ca: &SigningKey, net: [u8; 16], seed: u8, addr: SocketAddr) -> Message {
+/// A v0.3.0 registration for a member of `net` signed by CA `ca` against `server`.
+fn registration(
+    server: &yip_rendezvous::RendezvousServer,
+    ca: &SigningKey,
+    net: [u8; 16],
+    seed: u8,
+    addr: SocketAddr,
+    now_ms: u64,
+) -> Message {
     let kp = yip_crypto::generate_keypair();
     let sign = SigningKey::from_bytes(&[seed; 32]);
     let m = membership(ca, net, kp.public, &sign, addr);
-    Message::RegisterSigned {
-        record: m.sign_registration(now_unix() * 1_000),
+    let Message::RegChallenge {
+        relay_id,
+        transport,
+        nonce,
+    } = server.issue_udp_challenge(addr.ip(), now_ms)
+    else {
+        unreachable!()
+    };
+    let (record, reg_sig) =
+        m.sign_registration_v2(now_unix() * 1_000, &relay_id, transport, &nonce);
+    Message::RegisterSignedV2 {
+        record: Box::new(record),
+        relay_id,
+        transport,
+        nonce,
+        reg_sig,
     }
 }
 
@@ -1103,7 +1124,7 @@ fn a_compromised_controller_cannot_plant_a_ca_on_a_new_relay() {
     assert!(matches!(b.state.failed().get(&net), Some(Failure::Refused)));
     let wall = now_unix();
     let evil = sa("198.51.100.66:51820");
-    let reg = registration(&attacker, net, 0x66, evil);
+    let reg = registration(&b.server, &attacker, net, 0x66, evil, 1_000);
     let _ = b.server.handle(evil, reg, 1_000, wall);
     assert_eq!(b.server.registrations_in(Some(net)), 0);
 
@@ -1131,12 +1152,12 @@ fn a_compromised_controller_cannot_plant_a_ca_on_a_new_relay() {
     a.state.apply(&mut a.server, &applied, None);
     assert_eq!(a.server.network_roots(&net), Some(genuine.as_slice()));
     assert_eq!(std::fs::read_to_string(a.roots_file(&net)).unwrap(), file);
-    let reg = registration(&attacker, net, 0x67, evil);
+    let reg = registration(&a.server, &attacker, net, 0x67, evil, 1_000);
     let _ = a.server.handle(evil, reg, 1_000, wall);
     assert_eq!(a.server.registrations_in(Some(net)), 0);
     // A genuine member still registers.
     let member = sa("198.51.100.67:51820");
-    let reg = registration(&ca, net, 0x68, member);
+    let reg = registration(&a.server, &ca, net, 0x68, member, 1_000);
     let _ = a.server.handle(member, reg, 1_000, wall);
     assert_eq!(a.server.registrations_in(Some(net)), 1);
 }

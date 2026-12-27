@@ -70,7 +70,7 @@ fn wrap_reply(obf_key: Option<&[u8; 16]>, reply: &Message) -> Vec<u8> {
 /// or any framed message once upgraded onto the relay tunnel) that will ever
 /// be accepted. Shared by `conn`'s classifier and `conn_tunnel::drain_frames`
 /// so the two paths' caps can never desync (M8).
-pub(crate) const TLS_FRAME_CAP: usize = 2048;
+pub(crate) const TLS_FRAME_CAP: usize = yip_rendezvous::MAX_MESSAGE;
 
 /// Frame a rendezvous Message for the TLS byte-stream: `[u16 BE len][obf env]`.
 pub(crate) fn frame_obf(obf_key: &[u8; 16], msg: &Message) -> Vec<u8> {
@@ -1280,8 +1280,8 @@ async fn run_udp(
             .map(|d| d.as_secs())
             .unwrap_or(0)
     };
-    let mut rx = [0u8; 2048];
-    let mut alt_rx = [0u8; 2048];
+    let mut rx = [0u8; yip_rendezvous::MAX_MESSAGE];
+    let mut alt_rx = [0u8; yip_rendezvous::MAX_MESSAGE];
     let sock = Arc::clone(&front.main);
     if let Some(alt) = &front.alt {
         if let Err(e) = enable_local_addrs(alt) {

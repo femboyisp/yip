@@ -438,6 +438,41 @@ pub struct Membership {
     max_records_len: usize,
 }
 
+/// The largest record a node registers. A node reads datagrams of up to
+/// [`yip_io::MAX_WIRE_DATAGRAM`] bytes, and a registration adds up to 127 to
+/// its record (a relay's answer to a lookup adds less).
+const MAX_REGISTRATION: usize = yip_io::MAX_WIRE_DATAGRAM - 128;
+
+/// A record for the relays: [`build_signed_record`], without the last of the
+/// `endpoints` where the certificate leaves too little room for all of them.
+fn build_registration(
+    cert: Cert,
+    mut endpoints: Vec<SocketAddr>,
+    seq: u64,
+    sign_priv: &[u8; 32],
+) -> Record {
+    loop {
+        let rec = build_signed_record(cert.clone(), endpoints.clone(), seq, sign_priv);
+        let mut bytes = Vec::new();
+        rec.encode(&mut bytes);
+        if bytes.len() <= MAX_REGISTRATION {
+            return rec;
+        }
+        if endpoints.pop().is_none() {
+            static SAID: std::sync::Once = std::sync::Once::new();
+            SAID.call_once(|| {
+                eprintln!(
+                    "yipd: warning: this node's certificate may be too large to register at a relay: \
+                     the record has {} bytes without any endpoint, and {MAX_REGISTRATION} always fit. \
+                     Fewer routes or tags in it, or a smaller ML-KEM key, make it smaller",
+                    bytes.len()
+                );
+            });
+            return rec;
+        }
+    }
+}
+
 /// Build and sign a `Record` for `cert`/`endpoints`/`seq` with the member's
 /// record-signing private key. Shared by `Membership::new` (the node's own
 /// record) and (via `super::*`) the test module, which uses it to mint
@@ -822,7 +857,7 @@ impl Membership {
     /// name defaults to the machine's hostname. A name the CA put into the
     /// cert is still there.
     pub fn sign_registration(&self, seq: u64) -> Record {
-        build_signed_record(
+        build_registration(
             self.own_cert.clone(),
             self.own_endpoints.clone(),
             seq,
@@ -835,6 +870,27 @@ impl Membership {
     /// [`yip_rendezvous::NatObservations`]).
     pub fn sign_nat_obs(&self, seq: u64, addrs: &[SocketAddr]) -> yip_rendezvous::NatObservations {
         yip_rendezvous::NatObservations::sign(self.own_cert.clone(), seq, addrs, &self.sign_priv)
+    }
+
+    /// Mint a fresh signed registration `Record` and its v0.3.0 relay- and
+    /// transport-bound Ed25519 proof (`RegisterSignedV2`).
+    pub fn sign_registration_v2(
+        &self,
+        seq: u64,
+        relay_id: &[u8; 32],
+        transport: u8,
+        nonce: &[u8; 16],
+    ) -> (Record, [u8; 64]) {
+        let record = self.sign_registration(seq);
+        let reg_sig = yip_rendezvous::sign_reg_v2(
+            &self.sign_priv,
+            relay_id,
+            transport,
+            nonce,
+            &record.node_id,
+            record.seq,
+        );
+        (record, reg_sig)
     }
 
     /// Return a lightweight, thread-safe handle for signing registration records
@@ -882,7 +938,26 @@ impl RegistrationSigner {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .clone();
-        build_signed_record(view.cert, view.endpoints, seq, &self.sign_priv)
+        build_registration(view.cert, view.endpoints, seq, &self.sign_priv)
+    }
+
+    pub fn sign_v2(
+        &self,
+        seq: u64,
+        relay_id: &[u8; 32],
+        transport: u8,
+        nonce: &[u8; 16],
+    ) -> (Record, [u8; 64]) {
+        let record = self.sign(seq);
+        let reg_sig = yip_rendezvous::sign_reg_v2(
+            &self.sign_priv,
+            relay_id,
+            transport,
+            nonce,
+            &record.node_id,
+            record.seq,
+        );
+        (record, reg_sig)
     }
 }
 
@@ -3323,6 +3398,73 @@ mod tests {
                 assert!(rec.tags.is_empty());
                 assert!(!holds(&rec, name), "{name} sent to the server");
                 assert!(m.verify_record(&rec, 500));
+            }
+        }
+    }
+
+    /// What a node registers, and what a relay answers a lookup of it with,
+    /// fit in the datagrams nodes read. Too many endpoints go, the last first.
+    #[test]
+    fn a_registration_fits_in_a_datagram() {
+        use yip_rendezvous::{encode, Message, REG_TRANSPORT_UDP};
+        let ca = ca_key(1);
+        let sk = SigningKey::from_bytes(&[11u8; 32]);
+        let eps: Vec<SocketAddr> = (1..=8)
+            .map(|i| format!("[2001:db8::{i}]:51820").parse().unwrap())
+            .collect();
+        // ML-KEM-512, -768 and -1024.
+        for (key, kept) in [(800, 8..=8), (1184, 8..=8), (1568, 1..=7)] {
+            let mut cert = make_cert(
+                &ca,
+                [10u8; 32],
+                sk.verifying_key().to_bytes(),
+                [7u8; 16],
+                100,
+                1_000_000,
+            );
+            cert.tags = vec![(yip_membership::cert::TAG_PQ_ENCAPS_KEY, vec![7; key])];
+            cert.ca_sig = ca
+                .sign(&yip_membership::cert::cert_signing_body(&cert))
+                .to_bytes();
+            let m = Membership::new(
+                vec![ca.verifying_key().to_bytes()],
+                [7u8; 16],
+                cert,
+                sk.to_bytes(),
+                empty_roots(),
+                eps.clone(),
+            );
+            let nonce = [3u8; 16];
+            let by_node = m.sign_registration_v2(9, &[1; 32], REG_TRANSPORT_UDP, &nonce);
+            let by_thread = m
+                .registration_signer()
+                .sign_v2(9, &[1; 32], REG_TRANSPORT_UDP, &nonce);
+            for (record, reg_sig) in [by_node, by_thread] {
+                let n = record.endpoints.len();
+                assert!(kept.contains(&n), "{key}: {n}");
+                assert_eq!(record.endpoints, eps[..n], "the first ones");
+                assert!(m.verify_record(&record, 500));
+                let answer = Message::PeerInfo {
+                    node: record.node_id,
+                    reflexive: eps[0],
+                    record: Some(record.clone()),
+                };
+                let register = Message::RegisterSignedV2 {
+                    record: Box::new(record),
+                    relay_id: [1; 32],
+                    transport: REG_TRANSPORT_UDP,
+                    nonce,
+                    reg_sig,
+                };
+                // A relay pads its answers by up to 64 bytes; a node does not
+                // pad a registration this long.
+                for (msg, pad) in [(answer, 64), (register, 0)] {
+                    let mut plain = Vec::new();
+                    encode(&msg, &mut plain);
+                    let sent =
+                        yip_obf::obfuscate(&[1; 16], yip_obf::RDV_TYPE, &plain, pad).unwrap();
+                    assert!(sent.len() <= yip_io::MAX_WIRE_DATAGRAM, "{}", sent.len());
+                }
             }
         }
     }

@@ -7,6 +7,13 @@ use yip_membership::{Cert, Record};
 pub const RENDEZVOUS_NODE_ID_CONTEXT_V2: &str = "yip-v2-rendezvous-node-id";
 pub const RENDEZVOUS_REG_AUTH_KEY_CONTEXT_V2: &str = "yip-v2-reg-auth-key";
 
+/// Transport discriminator for `RegChallenge` / `RegisterSignedV2` over UDP.
+pub const REG_TRANSPORT_UDP: u8 = 1;
+/// Transport discriminator for `RegChallenge` / `RegisterSignedV2` over TLS.
+pub const REG_TRANSPORT_TLS: u8 = 2;
+/// Domain separation prefix for `RegisterSignedV2` Ed25519 proofs.
+pub const REG_V2_SIGNING_CONTEXT: &[u8] = b"YIP-RDV-REG-V2\0";
+
 /// A rendezvous identity: `BLAKE3-KDF(RENDEZVOUS_NODE_ID_CONTEXT_V2, pubkey)[..16]`.
 /// Distinct domain from `yipd`'s `node_addr` so the two derivations never coincide.
 pub type NodeId = [u8; 16];
@@ -70,6 +77,69 @@ pub fn verify_register_auth_mac(
     verify_register_mac(&key, &payload, mac)
 }
 
+/// Canonical 88-byte signing payload for `Message::RegisterSignedV2`:
+/// `b"YIP-RDV-REG-V2\0" || relay_id(32) || [transport] || nonce(16) || node_id(16) || seq.to_be_bytes()(8)`.
+pub fn reg_v2_signing_body(
+    relay_id: &[u8; 32],
+    transport: u8,
+    nonce: &[u8; 16],
+    node_id: &NodeId,
+    seq: u64,
+) -> [u8; 88] {
+    let mut out = [0u8; 88];
+    out[0..15].copy_from_slice(REG_V2_SIGNING_CONTEXT);
+    out[15..47].copy_from_slice(relay_id);
+    out[47] = transport;
+    out[48..64].copy_from_slice(nonce);
+    out[64..80].copy_from_slice(node_id);
+    out[80..88].copy_from_slice(&seq.to_be_bytes());
+    out
+}
+
+/// Sign a `Message::RegisterSignedV2` proof with the member's 32-byte Ed25519
+/// signing key seed.
+pub fn sign_reg_v2(
+    member_sign_priv: &[u8; 32],
+    relay_id: &[u8; 32],
+    transport: u8,
+    nonce: &[u8; 16],
+    node_id: &NodeId,
+    seq: u64,
+) -> [u8; 64] {
+    use ed25519_dalek::{Signer, SigningKey};
+    let sk = SigningKey::from_bytes(member_sign_priv);
+    let body = reg_v2_signing_body(relay_id, transport, nonce, node_id, seq);
+    sk.sign(&body).to_bytes()
+}
+
+/// Verify a `Message::RegisterSignedV2` Ed25519 proof against
+/// `member_sign_pubkey`.
+pub fn verify_reg_v2(
+    member_sign_pubkey: &[u8; 32],
+    relay_id: &[u8; 32],
+    transport: u8,
+    nonce: &[u8; 16],
+    node_id: &NodeId,
+    seq: u64,
+    reg_sig: &[u8; 64],
+) -> bool {
+    use ed25519_dalek::{Signature, Verifier, VerifyingKey};
+    let Ok(vk) = VerifyingKey::from_bytes(member_sign_pubkey) else {
+        return false;
+    };
+    let sig = Signature::from_bytes(reg_sig);
+    let body = reg_v2_signing_body(relay_id, transport, nonce, node_id, seq);
+    vk.verify(&body, &sig).is_ok()
+}
+
+/// The largest message a relay takes, obfuscated. A signed registration with
+/// an ML-KEM-1024 certificate and 8 endpoints is over 2 KiB.
+pub const MAX_MESSAGE: usize = 4096;
+
+/// The body of a `RegChallenge`: relay id, transport and nonce. The request
+/// is padded to it.
+const REG_CHALLENGE_BODY: usize = 32 + 1 + 16;
+
 /// Message-type discriminants (the only permitted `as u8` in this crate).
 #[repr(u8)]
 enum Tag {
@@ -85,6 +155,9 @@ enum Tag {
     Reflect = 9,
     Reflected = 10,
     NatObs = 11,
+    RegChallengeReq = 12,
+    RegChallenge = 13,
+    RegisterSignedV2 = 14,
 }
 
 /// [`Message::Reflect`] flag: answer from the server's other IP address
@@ -253,6 +326,25 @@ pub enum Message {
         seen: Option<SocketAddr>,
         obs: Box<NatObservations>,
     },
+    /// Request a stateless registration challenge before sending
+    /// `RegisterSignedV2`.
+    RegChallengeReq,
+    /// Stateless registration challenge binding `(relay_id, transport,
+    /// source/connection, time_bucket)` in `nonce`.
+    RegChallenge {
+        relay_id: [u8; 32],
+        transport: u8,
+        nonce: [u8; 16],
+    },
+    /// Relay- and transport-bound signed registration (v0.3.0): carries a
+    /// member Ed25519 proof over `(relay_id, transport, nonce, node_id, seq)`.
+    RegisterSignedV2 {
+        record: Box<Record>,
+        relay_id: [u8; 32],
+        transport: u8,
+        nonce: [u8; 16],
+        reg_sig: [u8; 64],
+    },
 }
 
 /// Encode `record` onto `out` as a big-endian `u16` length prefix followed
@@ -410,6 +502,35 @@ pub fn encode(msg: &Message, out: &mut Vec<u8>) {
             }
             out.extend_from_slice(&obs.sig);
         }
+        Message::RegChallengeReq => {
+            out.push(Tag::RegChallengeReq as u8);
+            // As long as the answer, which goes to an unproven address.
+            out.resize(out.len() + REG_CHALLENGE_BODY, 0);
+        }
+        Message::RegChallenge {
+            relay_id,
+            transport,
+            nonce,
+        } => {
+            out.push(Tag::RegChallenge as u8);
+            out.extend_from_slice(relay_id);
+            out.push(*transport);
+            out.extend_from_slice(nonce);
+        }
+        Message::RegisterSignedV2 {
+            record,
+            relay_id,
+            transport,
+            nonce,
+            reg_sig,
+        } => {
+            out.push(Tag::RegisterSignedV2 as u8);
+            out.extend_from_slice(relay_id);
+            out.push(*transport);
+            out.extend_from_slice(nonce);
+            out.extend_from_slice(reg_sig);
+            put_record(out, record);
+        }
     }
 }
 
@@ -556,6 +677,44 @@ pub fn decode(buf: &[u8]) -> Option<Message> {
             })
         }
         t if t == Tag::NatObs as u8 => decode_nat_obs(rest),
+        t if t == Tag::RegChallengeReq as u8 => {
+            if rest.len() != REG_CHALLENGE_BODY {
+                return None;
+            }
+            Some(Message::RegChallengeReq)
+        }
+        t if t == Tag::RegChallenge as u8 => {
+            if rest.len() != REG_CHALLENGE_BODY {
+                return None;
+            }
+            let relay_id: [u8; 32] = rest.get(0..32)?.try_into().ok()?;
+            let transport = *rest.get(32)?;
+            let nonce: [u8; 16] = rest.get(33..49)?.try_into().ok()?;
+            Some(Message::RegChallenge {
+                relay_id,
+                transport,
+                nonce,
+            })
+        }
+        t if t == Tag::RegisterSignedV2 as u8 => {
+            let relay_id: [u8; 32] = rest.get(0..32)?.try_into().ok()?;
+            let transport = *rest.get(32)?;
+            let nonce: [u8; 16] = rest.get(33..49)?.try_into().ok()?;
+            let reg_sig: [u8; 64] = rest.get(49..113)?.try_into().ok()?;
+            let rec_slice = rest.get(113..)?;
+            let rec_len = usize::from(u16::from_be_bytes(rec_slice.get(..2)?.try_into().ok()?));
+            if rec_slice.len() != 2 + rec_len {
+                return None;
+            }
+            let record = Record::decode(rec_slice.get(2..2 + rec_len)?)?;
+            Some(Message::RegisterSignedV2 {
+                record: Box::new(record),
+                relay_id,
+                transport,
+                nonce,
+                reg_sig,
+            })
+        }
         _ => None,
     }
 }
@@ -638,6 +797,19 @@ mod tests {
             node: n,
             counter: 42,
             mac: [0xaa; 16],
+        });
+        roundtrip(Message::RegChallengeReq);
+        roundtrip(Message::RegChallenge {
+            relay_id: [0x11; 32],
+            transport: REG_TRANSPORT_UDP,
+            nonce: [0x22; 16],
+        });
+        roundtrip(Message::RegisterSignedV2 {
+            record: Box::new(sample_record()),
+            relay_id: [0x33; 32],
+            transport: REG_TRANSPORT_TLS,
+            nonce: [0x44; 16],
+            reg_sig: [0x55; 64],
         });
     }
 
