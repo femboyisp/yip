@@ -85,6 +85,22 @@ yip is engineered as a modern, direct successor to WireGuard for Linux and Andro
 
 ---
 
+## See It Run
+
+One TCP stream over a link with 5% packet loss each way and a 100 ms round trip: plain, over WireGuard, over yip. It is one 5-second run each on one machine, recorded as it happened; run it yourself with `sudo ./scripts/demo-loss.sh`. The [benchmarks](#performance--benchmark-highlights) have the repeated runs.
+
+<p align="center">
+  <img src="assets/demo-loss.gif" width="75%" alt="scripts/demo-loss.sh: goodput of plain TCP, WireGuard and yip over a link with 5% loss" />
+</p>
+
+`yipctl top` on a node with three peers, two of them behind lossy links:
+
+<p align="center">
+  <img src="assets/yipctl-top.gif" width="100%" alt="yipctl status and yipctl top: peers, round trips, throughput and packets repaired by FEC" />
+</p>
+
+---
+
 ## 5-Minute Quickstart
 
 Set up an encrypted, forward-error-corrected tunnel with post-quantum hybrid key exchange between two Linux nodes:

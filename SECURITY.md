@@ -18,8 +18,8 @@ rather stay anonymous. There is no bounty program.
 
 | Version | Supported |
 | :--- | :--- |
-| 0.2.x | Yes |
-| < 0.2.0 | No |
+| 0.3.x | Yes |
+| < 0.3.0 | No, please upgrade |
 
 Fixes land on `main` and are tagged for release.
 
