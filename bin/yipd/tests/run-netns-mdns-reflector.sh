@@ -507,7 +507,8 @@ while time.time() < deadline:
             prio, weight, port, tgt = rr["rdata"]
             assert port == 22, f"unexpected SRV port: {rr}"
             assert tgt == "desktop-2.local", f"expected collision-safe SRV.target=desktop-2.local, got {tgt}"
-            assert rr["flush"], f"SRV must set cache-flush bit: {rr}"
+            # A host on this LAN may have a service of the same name.
+            assert not rr["flush"], f"SRV from a peer must not set cache-flush bit: {rr}"
             saw_srv = True
         if rr["name"] == "desktop-2.local" and rr["type"] == 28 and rr["rdata"] == expected_v6:
             assert rr["flush"], f"AAAA must set cache-flush bit: {rr}"

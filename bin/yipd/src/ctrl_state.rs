@@ -51,8 +51,8 @@ pub struct CtrlIdentity {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub local_pq_seed: Option<SecretHex>,
     /// The ML-KEM key the controller was given (hex) and hands to peers.
-    /// Absent from enrolments made by 0.2.x, whose key came from
-    /// `local_private`.
+    /// Absent from enrolments made before this was saved: that key came from
+    /// `local_private`, unless `local_pq_seed` is saved too.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pq_public: Option<String>,
     /// The Ed25519 key requests to the controller are signed with (hex).
@@ -288,14 +288,8 @@ pub fn prepare(
 
     if let Some(id) = load_identity(&path)? {
         check_saved(&id, &url, &local_public, &path)?;
-        if !enrolled_with_this_pq_key(&id, config) {
-            eprintln!(
-                "yipd: warning: the controller has another ML-KEM key for this node than the one \
-                 it runs with (local_pq_seed= and kem=): peers cannot start a session with it. \
-                 To enrol again as the same node with this key, set control_sign_private= to the \
-                 sign_private in {}, move that file away and restart with a new control_ticket=",
-                path.display()
-            );
+        if let Some(note) = other_pq_key_note(&id, config, &path) {
+            eprintln!("yipd: warning: {note}");
         }
         return apply_identity(config, &id, &path);
     }
@@ -470,6 +464,20 @@ fn check_saved(id: &CtrlIdentity, url: &str, local_public: &str, path: &Path) ->
         )));
     }
     Ok(())
+}
+
+/// What to say at start if the controller hands peers another ML-KEM key.
+fn other_pq_key_note(id: &CtrlIdentity, config: &Config, path: &Path) -> Option<String> {
+    (!enrolled_with_this_pq_key(id, config)).then(|| {
+        format!(
+            "the controller has another ML-KEM key for this node than the one it runs with \
+             (local_pq_seed= and kem=): peers cannot start a session with it. To enrol again as \
+             the same node with this key, set member_sign_private= to the sign_private in {0} \
+             and control_public= to its ctrl_public, move {0} away and restart with a new \
+             control_ticket=",
+            path.display()
+        )
+    })
 }
 
 /// Whether the ML-KEM key `id` was enrolled with is the one `config` runs with.
@@ -1371,7 +1379,10 @@ mod tests {
         let mut other = c.clone();
         other.local_pq_seed = Some([7; 64]);
         assert!(!enrolled_with_this_pq_key(&id, &other));
-        // A 0.2.x enrolment had the key made from `local_private`.
+        assert_eq!(other_pq_key_note(&id, &c, &state), None);
+        let note = other_pq_key_note(&id, &other, &state).unwrap();
+        assert!(note.contains("member_sign_private="), "{note}");
+        // An enrolment from before this was saved: the key made from `local_private`.
         let mut old = id.clone();
         old.pq_public = None;
         let mut from_private = c.clone();
@@ -1390,6 +1401,48 @@ mod tests {
         assert_eq!(c2.control_node_id.as_deref(), Some("n1"));
         assert_eq!(c2.node_ipv4, c.node_ipv4);
         assert_eq!(c2.control_public, Some(ctrl_pub()), "the pin is read back");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// The way back the start-up warning names: a config with the saved
+    /// signing key, no saved enrolment, a new ticket.
+    #[test]
+    fn a_node_enrols_again_as_itself_with_a_new_ml_kem_key() {
+        let dir = test_dir("again");
+        let text = |more: &str| {
+            format!(
+                "local_private={}\nlocal_public={}\nlisten=127.0.0.1:0\ndevice=yip0\n\
+                 control_url=http://127.0.0.1:1\ncontrol_ticket=t1\ncontrol_state={}\n{more}",
+                "01".repeat(32),
+                "02".repeat(32),
+                dir.join("state").display()
+            )
+        };
+        let seen = std::cell::RefCell::new(Vec::new());
+        let enroll = |p: &EnrollParams<'_>| {
+            let pq = p.pq_public_key.map(<[u8]>::to_vec);
+            seen.borrow_mut().push((p.sign_key.to_bytes(), pq));
+            Ok((response(None), None))
+        };
+        let mut c = Config::parse(&text("")).unwrap();
+        prepare(&mut c, None, false, &enroll).unwrap();
+        let state = dir.join("state");
+        let id = load_identity(&state).unwrap().unwrap();
+        std::fs::rename(&state, dir.join("away")).unwrap();
+
+        let more = format!(
+            "local_pq_seed={}\nmember_sign_private={}\ncontrol_public={}\n",
+            "ab".repeat(64),
+            id.sign_private.as_str(),
+            id.ctrl_public.unwrap()
+        );
+        let mut c = Config::parse(&text(&more)).unwrap();
+        prepare(&mut c, None, false, &enroll).unwrap();
+        let id = load_identity(&state).unwrap().unwrap();
+        assert!(enrolled_with_this_pq_key(&id, &c));
+        let seen = seen.borrow();
+        assert_eq!(seen[0].0, seen[1].0, "the same signing key");
+        assert_ne!(seen[0].1, seen[1].1, "another ML-KEM key");
         let _ = std::fs::remove_dir_all(dir);
     }
 

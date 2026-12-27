@@ -1951,6 +1951,10 @@ mod tests {
         for name in [&too_long, &too_many, &label(64)] {
             assert!(!is_valid_mdns_name(name), "{name}");
         }
+        assert!(is_valid_mdns_name("my printer._http._tcp.local"));
+        for c in ['\0', '\x1f', '\x7f'] {
+            assert!(!is_valid_mdns_name(&format!("a{c}b.local")), "{c:?}");
+        }
     }
 
     /// A goodbye is only a repeat of the same goodbye, and stays beside a live
@@ -1975,6 +1979,17 @@ mod tests {
         ] {
             assert_eq!(deduplicate_mdns_records(&pair), pair);
         }
+        // Of the same live record twice, one is left: the later.
+        for (first, later) in [
+            (
+                ptr("x._http._tcp.local", 60),
+                ptr("x._http._tcp.local", 120),
+            ),
+            (txt(60), txt(120)),
+        ] {
+            let kept = deduplicate_mdns_records(&[first, later.clone()]);
+            assert_eq!(kept, [later]);
+        }
     }
 
     #[test]
@@ -1989,6 +2004,9 @@ mod tests {
         catalog
             .ingest_peer_records(b, std::slice::from_ref(&y))
             .unwrap();
+        assert!(catalog.peer_owns_record(&a, &x));
+        assert!(!catalog.peer_owns_record(&a, &y));
+        assert!(!catalog.peer_owns_record(&[3; 16], &x));
         assert!(!catalog.any_other_peer_owns_record(&a, &x));
         assert!(catalog.any_other_peer_owns_record(&a, &y));
         assert!(catalog.any_other_peer_owns_record(&b, &x));

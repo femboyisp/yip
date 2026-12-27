@@ -2089,6 +2089,60 @@ mod tests {
         );
         engine.handle_mesh_message(peer, MdnsCtrlKind::Response, &wire, Instant::now());
         assert!(catalog.read().unwrap().peer_owns_record(&peer, &live));
+
+        // One it may say goes out without the cache-flush bit, which the live
+        // record of its own address beside it keeps.
+        let address = |ttl, rdata: MdnsRData| MdnsRecord {
+            name: "desktop-2.local".to_owned(),
+            rtype: rdata.rtype(),
+            class: 1,
+            cache_flush: true,
+            ttl,
+            rdata,
+        };
+        let srv = MdnsRecord {
+            name: "new._ssh._tcp.local".to_owned(),
+            rtype: QType::Srv.to_u16(),
+            class: 1,
+            cache_flush: true,
+            ttl: 120,
+            rdata: MdnsRData::Srv {
+                priority: 0,
+                weight: 0,
+                port: 22,
+                target: "desktop-2.local".to_owned(),
+            },
+        };
+        let v4 = MdnsRData::A(Ipv4Addr::new(10, 99, 0, 2));
+        let v6 = MdnsRData::Aaaa("fd12:3456:789a::2".parse().unwrap());
+        let mut say = |answers: Vec<MdnsRecord>| {
+            let pkt = MdnsPacket {
+                id: 0,
+                is_response: true,
+                questions: Vec::new(),
+                answers,
+                additionals: Vec::new(),
+            };
+            let wire = encode_mdns_packet(&pkt, false);
+            let now = Instant::now();
+            let actions = engine.handle_mesh_message(peer, MdnsCtrlKind::Response, &wire, now);
+            let [MdnsLanOutbound::Multicast(out)] = &actions.lan[..] else {
+                panic!("one multicast packet");
+            };
+            parse_mdns_packet(out).unwrap().answers
+        };
+        say(vec![
+            srv.clone(),
+            address(120, v4.clone()),
+            address(120, v6.clone()),
+        ]);
+        let out = say(vec![srv, address(0, v4.clone()), address(120, v6.clone())]);
+        let sent = |rdata: &MdnsRData| {
+            let r = out.iter().find(|r| r.rdata == *rdata).unwrap();
+            (r.ttl, r.cache_flush)
+        };
+        assert_eq!(sent(&v4), (0, false));
+        assert_eq!(sent(&v6), (120, true));
     }
 
     #[test]
