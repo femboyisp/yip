@@ -823,6 +823,33 @@ mod tests {
         panic!("never detected the failure");
     }
 
+    /// A self-lookup that starts while a challenge is awaited hides that
+    /// wait's miss, but only the one.
+    #[test]
+    fn a_relay_that_never_answers_is_down_within_8s() {
+        for relaying_from in (0..=2_000).step_by(50) {
+            let mut set = slowest(vec![slot("a", 1000), slot("b", 2000)]);
+            let down = (0..20_000).step_by(50).find(|&t| {
+                for i in set.due_registrations(t) {
+                    if i == 0 {
+                        set.challenge_requested(0, t);
+                    } else {
+                        set.registered(i, t);
+                    }
+                }
+                let carrying = u8::from(t >= relaying_from);
+                if set.due_self_lookups(t, carrying).contains(&1) {
+                    set.on_self_answer(1, t);
+                }
+                !set.is_up(0)
+            });
+            assert!(
+                down.is_some_and(|t| t <= 8_000),
+                "relaying from {relaying_from}: down at {down:?}"
+            );
+        }
+    }
+
     #[test]
     fn a_down_relay_is_detected_within_30s_idle_and_11s_carrying() {
         // Sweep where in the cycle the relay dies.
