@@ -63,6 +63,14 @@ fn freed_with_a_key(f: impl FnOnce()) -> usize {
     FOUND.load(SeqCst)
 }
 
+/// Leave copies of a key all over the stack below the caller, as earlier work
+/// with the key may: wiping must not copy them into the block it wipes.
+#[inline(never)]
+fn dirty_stack() {
+    let mut keys = [SEND; 1024];
+    std::hint::black_box(&mut keys);
+}
+
 fn data_plane() -> Box<DataPlane> {
     let auth_key = [3u8; 16];
     let (init, resp) = derive_control_keys(&auth_key);
@@ -111,6 +119,7 @@ fn freed_epochs_are_wiped() {
     assert_eq!(freed_with_a_key(|| drop(plain)), 1);
 
     let dp = data_plane();
+    dirty_stack();
     assert_eq!(freed_with_a_key(|| drop(dp)), 0, "a data plane");
 
     let msg = Box::new(epoch_msg());
