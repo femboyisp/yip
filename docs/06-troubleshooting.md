@@ -188,6 +188,7 @@ LimitMEMLOCK=infinity
 # Runtime directory for the control socket under /run/yipd (/run/yipd/yip.sock)
 RuntimeDirectory=yipd
 RuntimeDirectoryMode=0755
+RuntimeDirectoryPreserve=yes
 ```
 Apply and restart the service:
 ```bash

@@ -822,22 +822,23 @@ jobs:
             exit 1
           fi
 
-      - name: Run the withheld full tunnel test under sudo (#573)
+      - name: Run the exit route test under sudo (#573)
         if: ${{ !cancelled() && steps.tools.outcome == 'success' && matrix.group == 'roam-mtu' }}
-        # run-netns-full-tunnel.sh: allowed_ips of 0.0.0.0/0, of paired /1s
-        # and of "everything but one host", at start, by a reload and from
-        # yip-ctrl, leave the host's routes alone, keep the tunnel up and show
-        # in status. Private subnets listed beside them go through the tunnel,
-        # and so does a prefix that DHCP or an RA has a route for.
+        # run-netns-exit.sh: a full tunnel by policy routing, IPv4 and IPv6,
+        # under rp_filter=1. The router counts what leaves in the clear while
+        # the gateway, the link and the network change, DHCP and RAs ask for
+        # the traffic, yipd is killed, restarted and stopped, the exit ends
+        # under require_exit, and yip-ctrl offers and withdraws one. Also the
+        # operator's routes and ordinary subnets.
         run: |
-          sudo bash bin/yipd/tests/run-netns-full-tunnel.sh \
-            "$(pwd)/target/release/yipd" "$(pwd)/target/debug/yip-ctrl" | tee /tmp/full-tunnel.log
-          if grep -q "^SKIP run-netns-full-tunnel" /tmp/full-tunnel.log; then
-            echo "::error::full tunnel test skipped: expected root + its tools in this job"
+          sudo bash bin/yipd/tests/run-netns-exit.sh \
+            "$(pwd)/target/release/yipd" "$(pwd)/target/debug/yip-ctrl" | tee /tmp/exit.log
+          if grep -q "^SKIP run-netns-exit" /tmp/exit.log; then
+            echo "::error::exit route test skipped: expected root + its tools in this job"
             exit 1
           fi
-          if ! grep -q "^\[PASS\] run-netns-full-tunnel" /tmp/full-tunnel.log; then
-            echo "::error::full tunnel test failed"
+          if ! grep -q "^\[PASS\] run-netns-exit" /tmp/exit.log; then
+            echo "::error::exit route test failed"
             exit 1
           fi
 

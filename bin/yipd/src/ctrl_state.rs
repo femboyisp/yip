@@ -128,6 +128,11 @@ pub fn netmap_path(state: &Path) -> PathBuf {
     with_suffix(state, ".netmap")
 }
 
+/// The controller's and the relays' addresses, beside `state` (#573).
+pub fn addrs_path(state: &Path) -> PathBuf {
+    with_suffix(state, ".addrs")
+}
+
 /// Keys of an enrolment in progress, beside `state`.
 pub fn pending_path(state: &Path) -> PathBuf {
     with_suffix(state, ".pending")

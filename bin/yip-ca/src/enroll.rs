@@ -73,10 +73,21 @@ pub async fn enroll_node_for_ca(
     auth: EnrollAuth,
     ca_pubkeys: &[[u8; 32]],
 ) -> Result<Cert, String> {
-    let mut stream = TcpStream::connect(server_addr)
+    let stream = TcpStream::connect(server_addr)
         .await
         .map_err(|e| format!("connection error: {e}"))?;
+    enroll_node_over(stream, client_signing_key, request, auth, ca_pubkeys).await
+}
 
+/// [`enroll_node_for_ca`] over a connection the caller made: `yipd` marks its
+/// own, so that a renewal does not go into an exit route.
+pub async fn enroll_node_over(
+    mut stream: TcpStream,
+    client_signing_key: &SigningKey,
+    request: CertRequest,
+    auth: EnrollAuth,
+    ca_pubkeys: &[[u8; 32]],
+) -> Result<Cert, String> {
     // 1. Request challenge
     let req = CaWireMessage::ClientReq(ClientRpcRequest::GetChallenge);
     write_framed(&mut stream, &req)

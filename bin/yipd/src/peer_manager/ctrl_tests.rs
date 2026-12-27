@@ -109,14 +109,14 @@ fn a_default_route_or_one_over_this_node_is_not_installed() {
         vec![v4("10.55.0.2/32"), v4("192.168.9.0/24")]
     );
 
-    // With control_allow_exit it is, but no full tunnel goes in the kernel.
+    // With control_allow_exit it is.
     pm.set_ctrl_allow_exit(true);
     pm.apply_netmap_delta(&delta(
         true,
         vec![ctrl_peer(b, Some("10.55.0.2/32"), &["0.0.0.0/0"])],
         vec![],
     ));
-    assert!(!pm
+    assert!(pm
         .ctrl_desired_routes()
         .contains(&Route::v4(Ipv4Addr::UNSPECIFIED, 0)));
     // The exit peer still owns 0.0.0.0/0 for the data plane.
@@ -433,7 +433,7 @@ fn offline_client_with(
 fn the_route_thread_starts_once_on_shard_0_with_a_device() {
     let ip = FakeIp::default();
     let start = |pm: &mut PeerManager, dev: &str| {
-        pm.start_route_sync_on(Box::new(ip.clone()), dev, true);
+        pm.start_route_sync_on(Box::new(ip.clone()), dev, LISTEN, true);
         pm.ctrl_route_sync.is_some()
     };
     let mut pm = plain_pm();
@@ -449,6 +449,11 @@ fn the_route_thread_starts_once_on_shard_0_with_a_device() {
     assert!(start(&mut pm, "yip0"));
     assert!(ip.has("fd00::/8"));
 }
+
+const LISTEN: crate::ctrl_routes::exit::Listen = crate::ctrl_routes::exit::Listen {
+    tcp: false,
+    port: 51820,
+};
 
 fn wait_for(what: &dyn Fn() -> bool) {
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
@@ -475,7 +480,7 @@ fn every_source_of_routes_reaches_the_kernel() {
     pm.set_peer_allowed_ips([([9; 32], vec![v4("172.16.0.0/16")])].into());
     pm.set_peer_allowed_ips_v6([([9; 32], vec![v6("fd12::/48")])].into());
     let ip = FakeIp::default();
-    pm.start_route_sync_on(Box::new(ip.clone()), "yip0", false);
+    pm.start_route_sync_on(Box::new(ip.clone()), "yip0", LISTEN, false);
     for r in ["10.55.0.2/32", "172.16.0.0/16", "fd12::/48"] {
         assert!(ip.has(r), "{r}");
     }
@@ -494,20 +499,21 @@ fn a_full_tunnel_split_across_peers_is_withheld() {
             .map(|a| ([a; 32], vec![(Ipv4Addr::new(a, 0, 0, 0), 8)]))
             .collect()
     };
-    let recount = |pm: &mut PeerManager| {
+    let recount = |pm: &mut PeerManager, n: usize| {
         // A reload ends in the same recount as this.
         pm.apply_netmap_delta(&delta(true, vec![], vec![]));
-        pm.routes_not_installed().len()
+        wait_for(&|| pm.routes_not_installed().len() == n);
     };
     pm.set_peer_allowed_ips(peers(1));
-    pm.start_route_sync_on(Box::new(ip.clone()), "yip0", true);
+    pm.start_route_sync_on(Box::new(ip.clone()), "yip0", LISTEN, true);
     assert!(ip.has("1.0.0.0/8") && pm.routes_not_installed().is_empty());
     pm.set_peer_allowed_ips(peers(3));
     pm.set_peer_allowed_ips_v6([([9; 32], vec![v6("fc00::/7")])].into());
-    assert_eq!(recount(&mut pm), 3, "private IPv6 does not count");
+    // Private IPv6 does not count.
+    recount(&mut pm, 3);
     wait_for(&|| ip.has("fc00::/7") && !ip.has("1.0.0.0/8"));
     pm.set_peer_allowed_ips(peers(1));
-    assert_eq!(recount(&mut pm), 0);
+    recount(&mut pm, 0);
     wait_for(&|| ip.has("1.0.0.0/8"));
 }
 
@@ -519,7 +525,7 @@ fn an_offer_from_the_controller_keeps_no_configured_route_out() {
     pm.set_ctrl_allow_exit(true);
     pm.set_peer_allowed_ips([([9; 32], vec![v4("11.0.0.0/8"), v4("192.0.2.0/24")])].into());
     let ip = FakeIp::default();
-    pm.start_route_sync_on(Box::new(ip.clone()), "yip0", false);
+    pm.start_route_sync_on(Box::new(ip.clone()), "yip0", LISTEN, false);
     let b = generate_keypair().public;
     let offer = ["128.0.0.0/2", "12.0.0.0/8", "198.51.100.0/24"];
     pm.apply_netmap_delta(&delta(
@@ -527,7 +533,7 @@ fn an_offer_from_the_controller_keeps_no_configured_route_out() {
         vec![ctrl_peer(b, Some("10.55.0.2/32"), &offer)],
         vec![],
     ));
-    wait_for(&|| ip.has("10.55.0.2/32"));
+    wait_for(&|| ip.has("10.55.0.2/32") && pm.routes_not_installed().len() == 3);
     assert!(ip.has("11.0.0.0/8") && ip.has("192.0.2.0/24"));
     let out: Vec<String> = pm
         .routes_not_installed()
@@ -542,7 +548,7 @@ fn an_offer_from_the_controller_keeps_no_configured_route_out() {
 fn a_peer_added_by_hand_has_its_route_until_it_is_removed() {
     let mut pm = plain_pm();
     let ip = FakeIp::default();
-    pm.start_route_sync_on(Box::new(ip.clone()), "yip0", false);
+    pm.start_route_sync_on(Box::new(ip.clone()), "yip0", LISTEN, false);
     let b = generate_keypair().public;
     let start = std::time::Instant::now();
     let run = |pm: &mut PeerManager, cmd| {
@@ -582,7 +588,7 @@ fn a_peer_added_by_hand_has_its_route_until_it_is_removed() {
 #[test]
 fn known_peers_have_their_own_route_beside_the_mesh_prefix() {
     let mut pm = plain_pm();
-    pm.start_route_sync_on(Box::new(FakeIp::default()), "yip0", true);
+    pm.start_route_sync_on(Box::new(FakeIp::default()), "yip0", LISTEN, true);
     let [ctrl, found] = [(); 2].map(|()| generate_keypair().public);
     pm.apply_netmap_delta(&delta(
         true,
@@ -608,13 +614,13 @@ fn known_peers_have_their_own_route_beside_the_mesh_prefix() {
 #[test]
 fn the_route_thread_starts_with_the_real_ip_too() {
     let mut pm = plain_pm();
-    pm.start_route_sync("yipd-no-dev", false);
+    pm.start_route_sync("yipd-no-dev", LISTEN, false);
     assert!(pm.ctrl_route_sync.is_some());
     assert!(!pm.routes_not_installed().is_empty());
 }
 
 /// An older version's default route on a persistent device: status must not
-/// say that the traffic leaves by the host's own route.
+/// leave it out.
 #[test]
 fn status_knows_a_default_route_left_on_the_device() {
     let mut pm = plain_pm();
@@ -622,13 +628,11 @@ fn status_knows_a_default_route_left_on_the_device() {
     pm.set_peer_allowed_ips_v6([([9; 32], vec![v6("::/0")])].into());
     let ip = FakeIp::default();
     ip.0.lock().unwrap().main = vec![("default".into(), "dev yip0 scope link".into())];
-    pm.start_route_sync_on(Box::new(ip.clone()), "yip0", false);
+    pm.start_route_sync_on(Box::new(ip.clone()), "yip0", LISTEN, false);
     let warnings = pm.route_warnings();
     assert_eq!(warnings.len(), 1, "{warnings:?}");
     assert!(warnings[0].starts_with("0.0.0.0/0 on yip0, not installed by this yipd"));
-    let out = pm.routes_not_installed();
-    assert_eq!(out[0].reason, crate::ctrl_routes::FULL_TUNNEL_BUT_ROUTED);
-    assert_eq!(out[1].reason, crate::ctrl_routes::FULL_TUNNEL);
+    assert_eq!(pm.routes_not_installed().len(), 2);
 }
 
 /// Vetting drops the half that holds this node's own address. The other one is
@@ -646,7 +650,7 @@ fn the_half_that_vetting_leaves_of_a_full_tunnel_is_withheld() {
         vec![],
     ));
     let ip = FakeIp::default();
-    pm.start_route_sync_on(Box::new(ip.clone()), "yip0", false);
+    pm.start_route_sync_on(Box::new(ip.clone()), "yip0", LISTEN, false);
     let kept = pm.peer_routes_v4(&b);
     assert!(!kept.contains(&v4(halves[0])) && kept.contains(&v4(halves[1])));
     assert!(ip.has("10.55.0.2/32"));
@@ -654,13 +658,58 @@ fn the_half_that_vetting_leaves_of_a_full_tunnel_is_withheld() {
     let out = pm.routes_not_installed();
     assert_eq!(out.len(), 1, "{out:?}");
     assert_eq!(out[0].route, halves[1]);
+    assert!(out[0].reason.contains("cannot be complete"), "{out:?}");
+    // The next map has all of it.
+    pm.apply_netmap_delta(&delta(
+        true,
+        vec![ctrl_peer(b, Some("10.55.0.2/32"), &["0.0.0.0/0"])],
+        vec![],
+    ));
+    assert!(pm.ctrl_cut.is_empty());
 }
 
-/// Static, reloaded or offered by the controller: a full tunnel never reaches
-/// the kernel, whatever `control_allow_exit` says. The mesh stays up, and the
-/// peer may still send from any address, for an operator who adds the routes.
+/// From the config, from the controller, and gone again, on a host where it
+/// can go in.
 #[test]
-fn a_full_tunnel_is_withheld_from_every_source() {
+fn an_exit_goes_in_from_every_source() {
+    let mut pm = plain_pm();
+    pm.set_local_ipv4(Some(v4("10.55.0.1/16")));
+    pm.set_ctrl_allow_exit(true);
+    let ip = FakeIp::ready();
+    pm.set_peer_allowed_ips([([9; 32], vec![v4("0.0.0.0/0")])].into());
+    pm.start_route_sync_on(Box::new(ip.clone()), "yip0", LISTEN, true);
+    assert_eq!(ip.ways(["8.8.8.8", "2001:db8::1"]), ["yip0", "eth0"]);
+    let exits = pm.exits();
+    assert_eq!((&*exits[0].state, &*exits[1].state), ("active", "unused"));
+    assert!(pm.routes_not_installed().is_empty());
+
+    pm.set_peer_allowed_ips(HashMap::new());
+    pm.sync_kernel_routes();
+    wait_for(&|| ip.ways(["8.8.8.8"]) == ["eth0"]);
+    let b = generate_keypair().public;
+    let offer = |routes: &[&str]| {
+        let p = ctrl_peer(b, Some("10.55.0.2/32"), routes);
+        delta(true, vec![p], vec![])
+    };
+    pm.apply_netmap_delta(&offer(&["0.0.0.0/0"]));
+    wait_for(&|| ip.ways(["8.8.8.8", "10.55.0.2"]) == ["yip0", "yip0"]);
+    assert!(pm
+        .overlay_routes()
+        .contains(&Route::v4([10, 55, 0, 2].into(), 32)));
+    pm.set_exit_options(Vec::new(), true);
+    pm.apply_netmap_delta(&offer(&[]));
+    wait_for(&|| {
+        ip.ways(["8.8.8.8", "2001:db8::1", "10.55.0.2"]) == ["blocked", "blocked", "yip0"]
+    });
+    drop(pm);
+    assert_eq!(ip.ways(["8.8.8.8", "2001:db8::1"]), ["eth0", "eth0"]);
+}
+
+/// Static, reloaded or offered by the controller: where an exit cannot be (the
+/// device is down here), none of it reaches the main table. The mesh stays up,
+/// and the peer may still send from any address.
+#[test]
+fn an_exit_that_cannot_be_stays_out_of_the_main_table() {
     let mut pm = plain_pm();
     pm.set_ctrl_allow_exit(true);
     let b = generate_keypair().public;
@@ -668,10 +717,9 @@ fn a_full_tunnel_is_withheld_from_every_source() {
     pm.set_peer_allowed_ips([([9; 32], halves)].into());
     pm.set_peer_allowed_ips_v6([([9; 32], vec![v6("::/0")])].into());
     let ip = FakeIp::default();
-    pm.start_route_sync_on(Box::new(ip.clone()), "yip0", false);
+    pm.start_route_sync_on(Box::new(ip.clone()), "yip0", LISTEN, false);
     let left_out = |pm: &PeerManager| -> Vec<String> {
         let l = pm.routes_not_installed();
-        assert!(l.iter().all(|r| r.reason.contains("not supported yet")));
         l.into_iter().map(|r| r.route).collect()
     };
     assert_eq!(left_out(&pm), ["0.0.0.0/1", "128.0.0.0/1", "::/0"]);
@@ -685,8 +733,7 @@ fn a_full_tunnel_is_withheld_from_every_source() {
         vec![ctrl_peer(b, Some("10.55.0.2/32"), &["0.0.0.0/0"])],
         vec![],
     ));
-    wait_for(&|| ip.has("10.55.0.2/32"));
-    assert_eq!(left_out(&pm), ["0.0.0.0/0", "::/0"]);
+    wait_for(&|| ip.has("10.55.0.2/32") && left_out(&pm) == ["0.0.0.0/0", "::/0"]);
     assert!(pm.peer_routes_v4(&b).contains(&v4("0.0.0.0/0")));
 
     // Half of one, and the peer's own address beside it.

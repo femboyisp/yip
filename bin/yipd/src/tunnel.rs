@@ -148,11 +148,79 @@ pub(crate) struct RelayAddrs {
     pub secondary: Option<std::net::SocketAddr>,
 }
 
-/// [`resolve_relays_with`] over the system resolver (its first address).
+/// The host of a configured relay, a name or an address.
+fn relay_host(r: &crate::config::Rendezvous) -> String {
+    use crate::config::Rendezvous;
+    match r {
+        Rendezvous::Udp(addr) => addr.ip().to_string(),
+        Rendezvous::HostUdp { host, .. }
+        | Rendezvous::Tls { host, .. }
+        | Rendezvous::Reality { host, .. } => host.clone(),
+    }
+}
+
+/// Where the `known` address cache is persisted (#573): beside
+/// `control_state=` when configured, else `/run/yipd/known-<dev>.json` when
+/// `require_exit=true` so static hostname relays survive `SIGKILL`.
+pub(crate) fn known_addrs_path(config: &Config) -> Option<std::path::PathBuf> {
+    if let Some(state) = &config.control_state {
+        return Some(crate::ctrl_state::addrs_path(state));
+    }
+    if config.require_exit {
+        let dev: String = config
+            .device
+            .chars()
+            .map(|c| {
+                if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                    c
+                } else {
+                    '_'
+                }
+            })
+            .collect();
+        return Some(std::path::PathBuf::from(format!(
+            "/run/yipd/known-{dev}.json"
+        )));
+    }
+    None
+}
+
+/// [`resolve_relays_with`] over the system resolver (its first address), or
+/// what an earlier run knew: after a crash the resolver may be out of reach
+/// until the tunnel is up again (#573).
 pub(crate) fn resolve_relays(config: &Config) -> io::Result<RelayAddrs> {
-    resolve_relays_with(config, &|host: &str, port: u16| {
-        Ok((host, port).to_socket_addrs()?.next())
+    if let Some(path) = known_addrs_path(config) {
+        crate::known::open(path);
+    }
+    for r in config.rendezvous.iter().chain(&config.rendezvous_secondary) {
+        crate::known::need(crate::known::Role::Relay, &relay_host(r));
+    }
+    let look_up = || {
+        resolve_relays_with(config, &|host: &str, port: u16| {
+            let found = (host, port).to_socket_addrs().map(Iterator::collect);
+            let addrs = crate::known::or_last_known(host, port, found)?;
+            Ok(addrs.into_iter().next())
+        })
+    };
+    // A yipd that was killed with an exit up, or with `require_exit`, can have
+    // left the host unable to look anything up. Not done before a lookup has
+    // failed: until then, what is left keeps blocking.
+    again_if_cleared(look_up, || {
+        let mut ip = crate::ctrl_routes::IpCommand::default();
+        let done = crate::ctrl_routes::take_out_leftover(&mut ip, &config.device);
+        if let Ok(true) = done {
+            eprintln!("yipd: took out what an earlier yipd left of an exit, to look up the relays");
+        }
+        done.unwrap_or(false)
     })
+}
+
+/// `look_up`, and once more if it failed and `clear` found something in its way.
+fn again_if_cleared<T>(
+    look_up: impl Fn() -> io::Result<T>,
+    clear: impl FnOnce() -> bool,
+) -> io::Result<T> {
+    look_up().or_else(|e| if clear() { look_up() } else { Err(e) })
 }
 
 /// Resolve `config`'s relays, each `host:port` once with `resolve` (`None`:
@@ -394,6 +462,16 @@ pub fn run(mut config: Config) -> io::Result<()> {
     // `listen_addr`, and self-cert addresses advertise the actual bound port.
     // TLS-only and TLS/REALITY relay-dial paths never bind UDP (3d, I1).
     let configured_listen = config.listen;
+    let tls_peers: Vec<([u8; 32], std::net::SocketAddr)> =
+        if config.transport == crate::config::TransportMode::Tls {
+            config
+                .peers
+                .iter()
+                .filter_map(|p| p.endpoint.map(|ep| (p.public_key, ep)))
+                .collect()
+        } else {
+            Vec::new()
+        };
     let mut udp_sock = if needs_dataplane_udp(config.transport, relay_only) {
         let sock = bind_dataplane_udp(&config)?;
         config.listen = sock.local_addr()?;
@@ -401,6 +479,7 @@ pub fn run(mut config: Config) -> io::Result<()> {
     } else {
         None
     };
+    let mut tls_listener = bind_dataplane_tls(&mut config, &tls_peers)?;
     // Build the mesh membership directory (2c) with our bound address.
     let membership = build_membership(&config)?;
     let signer = membership.as_ref().map(|m| m.registration_signer());
@@ -490,7 +569,11 @@ pub fn run(mut config: Config) -> io::Result<()> {
     // their own (plain IPv4) tunnel addresses independently of this and do
     // not depend on it succeeding.
     assign_mesh_addresses(&config.device, local_addr, local_ipv4);
-    manager.start_route_sync(&config.device, should_install_mesh_prefix(&config));
+    manager.start_route_sync(
+        &config.device,
+        exit_listen(&config),
+        should_install_mesh_prefix(&config),
+    );
     start_dns_if_enabled(&mut manager, &config);
     start_mdns_if_enabled(&mut manager, &config);
 
@@ -531,17 +614,13 @@ pub fn run(mut config: Config) -> io::Result<()> {
     // `tun_fd`; it never binds a data-plane UDP socket — with 3d's 443 default
     // that would needlessly fail on a co-located UDP:443 decoy (3d, I1).
     if config.transport == crate::config::TransportMode::Tls {
-        let tls_peers: Vec<([u8; 32], std::net::SocketAddr)> = config
-            .peers
-            .iter()
-            .filter_map(|p| p.endpoint.map(|ep| (p.public_key, ep)))
-            .collect();
         note_pipeline_unsupported(&config, "transport=tls", "the TLS loop");
         return crate::tls::run_tls(
             tun_fd,
             &mut manager,
             config.local_public,
             &tls_peers,
+            tls_listener.take(),
             config.listen,
             config.listen_port_auto,
             &config.tls_sni,
@@ -836,6 +915,7 @@ pub(crate) fn configure_manager(
     config: &Config,
     owns_membership: bool,
 ) -> io::Result<()> {
+    manager.set_exit_options(config.exit_local.clone(), config.require_exit);
     // Enable anti-DPI obfuscation (3a) when the network `obf_psk` is configured.
     // `None` leaves the manager on the byte-identical 2a/2b/2c plaintext path.
     manager.set_obf_psk(config.obf_psk);
@@ -1023,11 +1103,41 @@ pub(crate) fn should_install_mesh_prefix(config: &Config) -> bool {
 /// The prefix length `ip addr add` gets for an IPv4 mesh address. The kernel
 /// routes the whole prefix to the device, which for a very short one would be
 /// a full tunnel by another way (#573): only the address itself then.
-fn mesh_v4_prefix(prefix: u8) -> u8 {
+pub(crate) fn mesh_v4_prefix(prefix: u8) -> u8 {
     if prefix < 8 {
         32
     } else {
         prefix
+    }
+}
+
+/// Pre-bind the TCP listener for `transport=tls` when this node acts as a
+/// server peer so `config.listen` and `exit_listen(&config)` observe the real
+/// bound port before route sync starts.
+pub(crate) fn bind_dataplane_tls(
+    config: &mut Config,
+    tls_peers: &[([u8; 32], std::net::SocketAddr)],
+) -> io::Result<Option<std::net::TcpListener>> {
+    if config.transport != crate::config::TransportMode::Tls || tls_peers.is_empty() {
+        return Ok(None);
+    }
+    let roles = crate::tls::assign_peer_roles(&config.local_public, tls_peers)?;
+    if !roles
+        .iter()
+        .any(|(_, _, role)| *role == crate::tls::Role::Server)
+    {
+        return Ok(None);
+    }
+    let listener = crate::port::bind_tcp(config.listen, config.listen_port_auto)?;
+    config.listen = listener.local_addr()?;
+    Ok(Some(listener))
+}
+
+/// Where peers send to, for what an exit does about reverse-path checks.
+pub(crate) fn exit_listen(config: &Config) -> crate::ctrl_routes::exit::Listen {
+    crate::ctrl_routes::exit::Listen {
+        tcp: config.transport == crate::config::TransportMode::Tls,
+        port: config.listen.port(),
     }
 }
 
@@ -1043,7 +1153,7 @@ pub(crate) fn assign_mesh_addresses(
         if len != prefix {
             eprintln!(
                 "yipd: warning: mesh address {ip}/{prefix} assigned as {ip}/{len}: \
-                 a route for a /{prefix} would be much of a full tunnel, which is not supported yet"
+                 a route for a /{prefix} would take much of the internet into the tunnel"
             );
         }
         ("-4", format!("{ip}/{len}"))
@@ -1137,6 +1247,36 @@ mod tests {
     fn a_very_short_mesh_prefix_is_not_assigned() {
         let got = [0, 1, 7, 8, 16, 32].map(mesh_v4_prefix);
         assert_eq!(got, [32, 32, 32, 8, 16, 32]);
+    }
+
+    /// What is left of an earlier exit goes only if a lookup failed.
+    #[test]
+    fn a_failed_lookup_is_tried_again_once_the_way_is_clear() {
+        use std::cell::Cell;
+        let (lookups, clears) = (Cell::new(0), Cell::new(0));
+        let run = |fails: u32, cleared: bool| {
+            lookups.set(0);
+            clears.set(0);
+            let got = again_if_cleared(
+                || {
+                    lookups.set(lookups.get() + 1);
+                    if lookups.get() > fails {
+                        Ok(())
+                    } else {
+                        Err(io::Error::other("no answer"))
+                    }
+                },
+                || {
+                    clears.set(clears.get() + 1);
+                    cleared
+                },
+            );
+            (got.is_ok(), lookups.get(), clears.get())
+        };
+        assert_eq!(run(0, true), (true, 1, 0));
+        assert_eq!(run(1, true), (true, 2, 1));
+        assert_eq!(run(1, false), (false, 1, 1));
+        assert_eq!(run(9, true), (false, 2, 1));
     }
 
     #[test]
@@ -1550,7 +1690,7 @@ device=yip0
             ("tls", |tun, m| {
                 let peer = ([1; 32], "127.0.0.1:9".parse().unwrap());
                 let listen = "127.0.0.1:0".parse().unwrap();
-                crate::tls::run_tls(tun, m, [2; 32], &[peer], listen, false, "example.com")
+                crate::tls::run_tls(tun, m, [2; 32], &[peer], None, listen, false, "example.com")
             }),
             ("relay", |tun, m| {
                 let (sock, _other) = UnixDatagram::pair()?;
@@ -1674,6 +1814,63 @@ peer_endpoint=127.0.0.1:51820
 listen=127.0.0.1:0
 device=yip0
 ";
+
+    #[test]
+    fn tls_prebound_listener_updates_exit_listen_port() {
+        let raw = "\
+local_private=0101010101010101010101010101010101010101010101010101010101010101
+local_public=ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff
+peer_public=0303030303030303030303030303030303030303030303030303030303030303
+peer_endpoint=127.0.0.1:51820
+listen=127.0.0.1:0
+transport=tls
+device=yip0
+";
+        let mut cfg = Config::parse(raw).expect("valid tls config");
+        let tls_peers: Vec<([u8; 32], std::net::SocketAddr)> = cfg
+            .peers
+            .iter()
+            .filter_map(|p| p.endpoint.map(|ep| (p.public_key, ep)))
+            .collect();
+        let listener = bind_dataplane_tls(&mut cfg, &tls_peers)
+            .expect("bind_dataplane_tls should succeed")
+            .expect("server peer should pre-bind a TCP listener");
+        let bound_port = listener.local_addr().unwrap().port();
+        assert_ne!(bound_port, 0);
+        let listen = exit_listen(&cfg);
+        assert!(listen.tcp);
+        assert_eq!(listen.port, bound_port);
+    }
+
+    #[test]
+    fn known_cache_selected_for_require_exit_without_control_state_and_confirm_persists() {
+        let mut cfg = cfg_with("require_exit=true\n");
+        assert!(cfg.control_state.is_none());
+        let path = known_addrs_path(&cfg)
+            .expect("require_exit=true without control_state must select a fallback known cache");
+        assert!(
+            path.to_string_lossy().contains("yip0"),
+            "fallback path should be scoped to device: {}",
+            path.display()
+        );
+
+        // When require_exit=false and control_state=None, no cache file is needed.
+        cfg.require_exit = false;
+        assert!(known_addrs_path(&cfg).is_none());
+
+        // Verify confirm() persists a resolved relay IP into an opened cache file.
+        let dir = std::env::temp_dir().join(format!("yip-relay-known-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let file = dir.join("nested").join("known-yip0.json");
+        crate::known::open(file.clone());
+        let host = "relay-persist-test.invalid";
+        let addr = std::net::SocketAddr::from(([192, 0, 2, 77], 443));
+        crate::known::or_last_known(host, 443, Ok(vec![addr])).unwrap();
+        crate::known::confirm(addr.ip());
+        let saved = std::fs::read_to_string(&file).expect("known cache file should be written");
+        assert!(saved.contains("192.0.2.77"), "{saved}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     /// A certificate with another ML-KEM key than the node's own, and a
     /// link-local mesh address, are said at start.

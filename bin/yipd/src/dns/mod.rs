@@ -134,7 +134,7 @@ pub fn is_source_allowed(
 pub fn warn_exit_node_without_os_dns(has_exit_route: bool, dns_mode: DnsMode) {
     if has_exit_route && dns_mode == DnsMode::None {
         eprintln!(
-            "yipd: warning: an exit-node default route (0.0.0.0/0 or ::/0) is active, and the \
+            "yipd: warning: a full tunnel through an exit node is active, and the \
              host keeps its own nameservers: queries to one on the local network do not go \
              through the exit node. dns_mode= does not change that (it adds the mesh names and \
              split-DNS domains only); configure a nameserver that is reached through the exit \

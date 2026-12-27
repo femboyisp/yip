@@ -2688,8 +2688,11 @@ pub fn run_sharded(config: Config, num_shards: usize) -> io::Result<()> {
                 // the bound one (#467).
                 manager.set_listen_addr(configured_listen);
                 manager.set_bound_listen_addr(cfg.listen);
-                manager
-                    .start_route_sync(&cfg.device, crate::tunnel::should_install_mesh_prefix(&cfg));
+                manager.start_route_sync(
+                    &cfg.device,
+                    crate::tunnel::exit_listen(&cfg),
+                    crate::tunnel::should_install_mesh_prefix(&cfg),
+                );
                 if is_shard_zero(shard_id) {
                     let control_handle = crate::control::ControlHandle::open_configured(&cfg)?;
                     manager.set_control(

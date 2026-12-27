@@ -7317,8 +7317,15 @@ fn reload_flags_a_changed_secondary_relay_as_restart_required() {
         "{}",
         added.summary()
     );
-    // A full tunnel (#573) is in the reply, after what else it says.
+    // What will come of an exit (#573) is in the reply, after what else it
+    // says.
     // The same peer as a [peer] block, which must come last.
+    let ip = crate::ctrl_routes::tests::FakeIp::default();
+    let listen = crate::ctrl_routes::exit::Listen {
+        tcp: false,
+        port: 443,
+    };
+    h.pm.start_route_sync_on(Box::new(ip), "yip0", listen, false);
     let single_peer_base = h.base.clone();
     h.base = h
         .base
@@ -7337,7 +7344,7 @@ fn reload_flags_a_changed_secondary_relay_as_restart_required() {
     let text = full.summary();
     assert!(text.contains("restart required"), "{text}");
     assert!(
-        text.contains("\nwarning: not routed: 0.0.0.0/0: a full tunnel is not supported yet"),
+        text.contains("\nwarning: an exit route is being installed"),
         "{text}"
     );
     assert!(added.warning.is_none());
@@ -12228,9 +12235,8 @@ fn reload_flags_dns_enabled_changes_as_restart_required() {
     assert!(r1.restart_required.contains(&"dns"), "{r1:?}");
 }
 
-/// #510's exit-node DNS warning meets #589's withheld full tunnels: a default
-/// route counts only once yipd installs it, which shard 0 alone does, so a
-/// worker with `dns_mode=none` never warns about a route it does not route.
+/// #510's exit-node DNS warning: a default route counts only on shard 0, which
+/// installs routes; a worker with `dns_mode=none` never warns.
 #[test]
 fn only_an_installed_default_route_draws_the_exit_dns_warning() {
     use crate::config::DnsMode;
@@ -12254,15 +12260,16 @@ fn only_an_installed_default_route_draws_the_exit_dns_warning() {
             .insert(peer.public, vec![(std::net::Ipv4Addr::UNSPECIFIED, 0)]);
         pm.sync_kernel_routes();
         pm.sync_dns_snapshot();
-        assert!(!pm.exit_dns_warned, "shard {shard}: withheld /0 warned");
-        assert!(pm.ctrl_desired_routes().is_empty(), "shard {shard}");
-
-        // Once installed (shard 0 only), the same route warns once.
         if shard == 0 {
-            pm.ctrl_desired_routes
-                .insert(Route::v4(std::net::Ipv4Addr::UNSPECIFIED, 0));
-            pm.sync_dns_snapshot();
-            assert!(pm.exit_dns_warned);
+            assert!(
+                pm.ctrl_desired_routes()
+                    .contains(&Route::v4(std::net::Ipv4Addr::UNSPECIFIED, 0)),
+                "shard 0 should want the default route"
+            );
+            assert!(pm.exit_dns_warned, "shard 0 should warn on exit route");
+        } else {
+            assert!(!pm.exit_dns_warned, "worker shard {shard} should not warn");
+            assert!(pm.ctrl_desired_routes().is_empty(), "shard {shard}");
         }
     }
 }
@@ -12305,31 +12312,24 @@ fn peer_manager_dns_handle_exit_routes_sync_and_reload_mode() {
     pm.sync_kernel_routes();
     assert!(!pm.has_active_exit_route());
 
-    // A configured default route is withheld (full tunnels are not supported
-    // yet), so it is not active and `dns_mode=none` draws no exit warning.
+    // A default route yipd installs counts: IPv4 (`0.0.0.0/0`) alone ...
     pm.static_allowed_v4
         .insert(peer1.public, vec![(std::net::Ipv4Addr::UNSPECIFIED, 0)]);
-    pm.static_allowed_v6
-        .insert(peer1.public, vec![(Ipv6Addr::UNSPECIFIED, 0)]);
-    pm.sync_kernel_routes();
-    assert_eq!(pm.withheld_routes.len(), 2, "{:?}", pm.withheld_routes);
-    assert!(!pm.has_active_exit_route());
-    pm.sync_dns_snapshot();
-    assert!(!pm.exit_dns_warned);
-    pm.static_allowed_v4.clear();
     pm.static_allowed_v6.clear();
     pm.sync_kernel_routes();
+    assert!(pm.has_active_exit_route());
 
-    // A default route yipd installs counts: IPv4 (`0.0.0.0/0`) alone ...
-    use crate::ctrl_routes::Route;
-    pm.ctrl_desired_routes
-        .insert(Route::v4(std::net::Ipv4Addr::UNSPECIFIED, 0));
+    // ... or as two halves ...
+    let halves = [0u8, 128].map(|a| (std::net::Ipv4Addr::new(a, 0, 0, 0), 1));
+    pm.static_allowed_v4.insert(peer1.public, halves.to_vec());
+    pm.sync_kernel_routes();
     assert!(pm.has_active_exit_route());
 
     // ... and IPv6 (`::/0`) alone.
-    pm.ctrl_desired_routes.clear();
-    pm.ctrl_desired_routes
-        .insert(Route::v6(Ipv6Addr::UNSPECIFIED, 0));
+    pm.static_allowed_v4.clear();
+    pm.static_allowed_v6
+        .insert(peer1.public, vec![(Ipv6Addr::UNSPECIFIED, 0)]);
+    pm.sync_kernel_routes();
     assert!(pm.has_active_exit_route());
 
     // With exit route active and `dns_mode != None`, `sync_dns_snapshot` must NOT warn.

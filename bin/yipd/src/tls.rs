@@ -655,12 +655,7 @@ pub(crate) fn try_connect(
     peer_addr: SocketAddr,
     tls_sni: &str,
 ) -> io::Result<SslStream<TcpStream>> {
-    let domain = if peer_addr.is_ipv6() {
-        socket2::Domain::IPV6
-    } else {
-        socket2::Domain::IPV4
-    };
-    let sock = socket2::Socket::new(domain, socket2::Type::STREAM, None)?;
+    let sock = crate::port::tcp_socket(peer_addr)?;
     sock.set_nonblocking(true)?;
     sock.set_nodelay(true)?;
 
@@ -781,7 +776,7 @@ pub(crate) fn connect_and_handshake(
     tls_sni: &str,
     tun_fd: RawFd,
 ) -> io::Result<(SslStream<TcpStream>, Epoll)> {
-    let tcp = TcpStream::connect(peer_endpoint)?;
+    let tcp = crate::port::dial(peer_endpoint, None)?;
     // Disable Nagle: the pump issues many small ssl_writes (ticks, keepalives,
     // small inner datagrams); Nagle+delayed-ACK would add up to ~40 ms latency
     // per small write, gratuitously so on a latency-sensitive VPN.
@@ -1160,11 +1155,16 @@ pub(crate) fn pump<M: TlsDispatch>(
 // ── public entry point ─────────────────────────────────────────────────────
 
 /// Run the TLS-mimicry data loop until a fatal I/O error.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "threading an optional pre-bound TcpListener avoids double-binding the data-plane port"
+)]
 pub(crate) fn run_tls(
     tun_fd: RawFd,
     manager: &mut PeerManager,
     local_public: [u8; 32],
     peers: &[([u8; 32], SocketAddr)],
+    prebound_listener: Option<TcpListener>,
     listen: SocketAddr,
     listen_port_auto: bool,
     tls_sni: &str,
@@ -1182,7 +1182,10 @@ pub(crate) fn run_tls(
 
     let has_server_peer = roles.iter().any(|(_, _, role)| *role == Role::Server);
     let listener = if has_server_peer {
-        let listener = crate::port::bind_tcp(listen, listen_port_auto)?;
+        let listener = match prebound_listener {
+            Some(l) => l,
+            None => crate::port::bind_tcp(listen, listen_port_auto)?,
+        };
         poller.add(listener.as_raw_fd(), TOKEN_LISTENER)?;
         Some(listener)
     } else {
