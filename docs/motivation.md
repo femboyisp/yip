@@ -388,7 +388,7 @@ To help different engineering disciplines navigate our technical documentation, 
 |                             | Formal STRIDE Threat Model                                |
 |                             | Post-Quantum Hybrid KEM (ML-KEM-768/1024/512 + X25519)     |
 |                             | Zero Fixed Wire Signatures (No Magic Bytes)               |
-|                             | 4-Engine DPI Test Oracle (nDPI, tshark, Suricata, Zeek)   |
+|                             | 5-Engine DPI Oracle (nDPI, tshark, Suricata, Zeek, Snort) |
 |                             |                                                           |
 |                             | Guide: 04, 03                                             |
 +-----------------------------+-----------------------------------------------------------+

@@ -13,7 +13,12 @@
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-AGPL--3.0-blue.svg" alt="License: AGPL-3.0" /></a>
   <a href="https://www.rust-lang.org"><img src="https://img.shields.io/badge/rust-1.89%2B-orange.svg" alt="Rust 1.89+" /></a>
   <a href="docs/01-getting-started.md"><img src="https://img.shields.io/badge/platform-linux-lightgrey.svg" alt="Platform: Linux" /></a>
-  <a href="bin/yipd/tests/run-multi-dpi-oracle.sh"><img src="https://img.shields.io/badge/dpi%20oracle-4%20engines%2C%20stock%20rules-brightgreen.svg" alt="DPI Oracle: 4 engines, stock rules" /></a>
+  <a href="bin/yipd/tests/run-multi-dpi-oracle.sh"><img src="https://img.shields.io/badge/dpi%20oracle-5%20engines%2C%20stock%20rules-brightgreen.svg" alt="DPI Oracle: 5 engines, stock rules" /></a>
+</p>
+
+<p align="center">
+  <a href="assets/yip-tour.mp4"><img src="assets/yip-tour.gif" width="100%" alt="A tour of yip 0.3.0 in 14 chapters: speed under loss, FEC and post-quantum keys, joining, NAT traversal, roaming, exit node, disguised traffic, padding, the split CA, line tests, AF_XDP, the dashboard and the everyday tools" /></a>
+  <br/><sub>The whole tour, from recordings of real runs, sped up. Click for the <a href="assets/yip-tour.mp4">video</a>; the clips at full length are under <a href="#see-it-run">See It Run</a>.</sub>
 </p>
 
 </div>
@@ -76,7 +81,7 @@ yip is engineered as a modern, direct successor to WireGuard for Linux and Andro
 | **Clean-Path Throughput** | 401 Mbit/s TCP, 1 stream (WAN median); netns figure pending: re-run with committed output | 214.9 Mbit/s TCP, 1 stream (WAN median); netns figure pending: re-run with committed output | yip is slower than in-kernel WireGuard on clean paths; it spends the CPU on userspace crypto and FEC |
 | **Lossy Links (1%–10% Loss)** | 2.25 Mbit/s at 1%, 0.8 at 5%, 0.5 at 10% (WAN medians) | 128 Mbit/s at 1%, 68.7 at 5%, 41.8 at 10% (WAN medians; runs ranged widely) | Proactive Cauchy RS-FEC repairs most drops before TCP sees them |
 | **Post-Quantum Cryptography** | Vulnerable (Classical Curve25519) | NIST FIPS 203 ML-KEM-768/1024/512 Hybrid | Immune to store-now-decrypt-later attacks against Curve25519 |
-| **Censorship & DPI Resistance** | None (Trivially fingerprinted & filtered) | 4 Anti-DPI Modes (TLS mimicry, QUIC, Obf, Blind Relays) | Tested against 4 DPI engines with stock rules; no external wrappers needed |
+| **Censorship & DPI Resistance** | None (Trivially fingerprinted & filtered) | 4 Anti-DPI Modes (TLS mimicry, QUIC, Obf, Blind Relays) | Tested against 5 DPI engines with stock rules; no external wrappers needed |
 | **NAT Traversal & Roaming** | Roaming only (Requires open ports) | Hole-punching through a `yip-rendezvous` server, blind relay fallback, authenticated roaming | Reaches peers behind NAT, falling back to a relay when punching fails |
 | **Zero-Trust Mesh & Certificate Renewal** | None (Static keys manually distributed) | Optional decentralized *t*-of-*n* threshold CA with automated renewal | Scales from 2 nodes to enterprise meshes without single point of failure |
 
@@ -87,7 +92,7 @@ yip is engineered as a modern, direct successor to WireGuard for Linux and Andro
 
 ## See It Run
 
-Every clip is a recording of a real run of 0.3.0: the commands do what they show, and each figure is from that one run. Repeated runs are under [benchmarks](#performance--benchmark-highlights). `scripts/record-demos.sh` records them all; the first two need two real servers, the rest run on one Linux machine.
+Every clip is a recording of a real run of 0.3.0: the commands do what they show, and each figure is from that one run. Repeated runs are under [benchmarks](#performance--benchmark-highlights). `scripts/record-demos.sh` records them all and `scripts/make-tour.py` makes the tour above; the first two need two real servers, the rest run on one Linux machine.
 
 **Virginia to Tokyo over the public internet, with 2% loss added:** one TCP stream without yip, then with it. Before that, a bit error rate test of the path.
 
@@ -470,7 +475,16 @@ flowchart TD
 - **`tls` Emulation**: A real BoringSSL TLS 1.3 session with GREASE and a Chrome-like ALPN and group list. In CI, nDPI classifies it as TLS with the configured SNI and no VPN, obfuscation or entropy risk; its JA3/JA4 is printed but not compared with a browser. The REALITY relay dial uses a separate hand-built Chrome 150 ClientHello (`yip-utls`) whose JA4 matches a Chrome capture; its extension order is shuffled per connection, so its JA3 varies.
 - **`relay` (REALITY)**: Advanced certificate borrowing and transparent TCP splicing forward unauthorized probes to authentic upstream target servers.
 - **DAITA Cover Defense**: Discrete packet-length bucketing and randomized decoy traffic defeat statistical packet-size analysis and website fingerprinting.
-- **DPI Oracle**: CI runs nDPI (pinned commit, stock rules): raw obfuscated traffic (`obf_psk` set) must be Unknown, and `transport=quic` must classify as QUIC. CI also runs `bin/yipd/tests/run-multi-dpi-oracle.sh` (nDPI, tshark, Suricata, Zeek, and Snort 3) over the four modes. Accepted risk: raw obfuscated traffic trips nDPI's Suspicious Entropy risk, which CI does not gate.
+- **DPI Oracle**: CI captures real yip traffic in each mode and gives it to five inspection engines with their stock rules (`bin/yipd/tests/run-multi-dpi-oracle.sh`). A failed or skipped engine fails the job. Verdicts of [a run on main](https://github.com/femboyisp/yip/actions/runs/52164422305) (commit `27d8171`):
+
+  | Mode | nDPI | tshark | Suricata | Zeek | Snort 3 |
+  | :--- | :--- | :--- | :--- | :--- | :--- |
+  | `obf_psk` | Unknown | Data/UDP | 0 alerts | 0 notices | 0 alerts |
+  | `transport=quic` | QUIC | quic | 0 alerts | 0 notices, quic | 0 alerts |
+  | `transport=tls` | TLS + SNI | tls + SNI | 0 alerts, tls | 0 notices, ssl | 0 alerts, ssl |
+  | relay over TLS | TLS | tls + SNI | 0 alerts | 0 notices, ssl | 0 alerts, ssl |
+
+  Short captures and open-source engines: this is not a test against commercial or state equipment. Accepted risk: `obf_psk` traffic trips nDPI's Suspicious Entropy risk, which CI does not gate.
 
 ### 6. NAT Traversal & Blind Relays
 - **UDP Hole-Punching**: A `yip-rendezvous` server reports each peer's observed address to the other, and both send handshakes there; mesh members also learn their public address from peers (#527). There is no STUN client: yipd classifies its NAT against its relay with the relay's own probes (`yipctl nat`, #568). Port prediction helps only when the other side is behind a cone NAT that filters by port; two symmetric NATs use the relay.

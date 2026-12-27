@@ -40,7 +40,7 @@ it's merged with tests. Dates are deliberately absent; work is shipped as it is 
 - **Anti-DPI transports & verification panel** — 4 transport modes (`raw/obf`, `quic`, `tls`,
   `relay` Trojan front), REALITY TLS 1.3 browser mimicry with ML-KEM-768 hybrid key exchange,
   authenticated relay discriminator (constant-time BLAKE3-MAC), and an industry-standard
-  4-engine DPI verification panel (nDPI, tshark, Suricata, Zeek) with CI gating.
+  5-engine DPI verification panel (nDPI, tshark, Suricata, Zeek, Snort 3) with CI gating.
 - **Session security & anti-replay** — ~120 s rekey with epoch overlap; per-epoch data-plane
   obfuscation key rotation; handshake anti-replay (TAI64N freshness gating); signed rendezvous
   registration; authenticated endpoint roaming.

@@ -274,9 +274,9 @@ def generate_wire_format_svg() -> str:
     canvas.text(287.0, 170.0, "Counter(8B) ‖ Size(4B) ‖ Ciphertext + Poly1305", fill=COLOR_TEXT_MUTED, font_size=8.0, text_anchor="middle")
 
     canvas.rect(394.0, 130.0, 100.0, 46.0, rx=4.0, fill="#1c1917", stroke=COLOR_OBF, stroke_width=1.0)
-    canvas.text(444.0, 144.0, "Bytes (N-8)..N (8B)", fill=COLOR_OBF_LIGHT, font_size=9.0, font_family=FONT_MONO, font_weight="700", text_anchor="middle")
-    canvas.text(444.0, 158.0, "Trailing Auth Tag", fill=COLOR_TEXT_MAIN, font_size=10.5, font_weight="700", text_anchor="middle")
-    canvas.text(444.0, 170.0, "SipHash-1-3 Coverage MAC", fill=COLOR_TEXT_MUTED, font_size=8.0, text_anchor="middle")
+    canvas.text(444.0, 144.0, "Bytes (N-8)..N (8B)", fill=COLOR_OBF_LIGHT, font_size=7.8, font_family=FONT_MONO, font_weight="700", text_anchor="middle")
+    canvas.text(444.0, 158.0, "Trailing Auth Tag", fill=COLOR_TEXT_MAIN, font_size=9.8, font_weight="700", text_anchor="middle")
+    canvas.text(444.0, 170.0, "SipHash-1-3 Coverage MAC", fill=COLOR_TEXT_MUTED, font_size=7.0, text_anchor="middle")
 
     # Bitfield breakdown sub-card
     canvas.text(40.0, 195.0, "Unmasked Logical Header Layout (15 Bytes / 120 bits):", fill=COLOR_TEXT_MUTED, font_size=9.5, font_family=FONT_MONO)
@@ -287,15 +287,15 @@ def generate_wire_format_svg() -> str:
     canvas.text(128.0, bf_y + 28.0, "Rotating Session Token", fill=COLOR_TEXT_MUTED, font_size=8.0, text_anchor="middle")
 
     canvas.rect(220.0, bf_y, 86.0, 36.0, rx=3.0, fill=COLOR_EPOCH_BG, stroke=COLOR_EPOCH_LIGHT, stroke_width=1.0)
-    canvas.text(263.0, bf_y + 14.0, "object_id (2B / 16b)", fill=COLOR_EPOCH_LIGHT, font_size=9.0, font_family=FONT_MONO, font_weight="700", text_anchor="middle")
+    canvas.text(263.0, bf_y + 14.0, "object_id (2B / 16b)", fill=COLOR_EPOCH_LIGHT, font_size=6.6, font_family=FONT_MONO, font_weight="700", text_anchor="middle")
     canvas.text(263.0, bf_y + 28.0, "FEC Object ID", fill=COLOR_TEXT_MUTED, font_size=8.0, text_anchor="middle")
 
     canvas.rect(310.0, bf_y, 114.0, 36.0, rx=3.0, fill=COLOR_DATA_BG, stroke=COLOR_DATA_LIGHT, stroke_width=1.0)
-    canvas.text(367.0, bf_y + 14.0, "payload_id (4B / 32b)", fill=COLOR_DATA_LIGHT, font_size=9.0, font_family=FONT_MONO, font_weight="700", text_anchor="middle")
+    canvas.text(367.0, bf_y + 14.0, "payload_id (4B / 32b)", fill=COLOR_DATA_LIGHT, font_size=8.4, font_family=FONT_MONO, font_weight="700", text_anchor="middle")
     canvas.text(367.0, bf_y + 28.0, "RS Tag + Symbol Idx", fill=COLOR_TEXT_MUTED, font_size=8.0, text_anchor="middle")
 
     canvas.rect(428.0, bf_y, 66.0, 36.0, rx=3.0, fill=COLOR_CARD_BG, stroke=COLOR_TEXT_DIM, stroke_width=1.0)
-    canvas.text(461.0, bf_y + 14.0, "flags (1B / 8b)", fill=COLOR_TEXT_MUTED, font_size=9.0, font_family=FONT_MONO, font_weight="700", text_anchor="middle")
+    canvas.text(461.0, bf_y + 14.0, "flags (1B / 8b)", fill=COLOR_TEXT_MUTED, font_size=6.8, font_family=FONT_MONO, font_weight="700", text_anchor="middle")
     canvas.text(461.0, bf_y + 28.0, "Flow Class", fill=COLOR_TEXT_DIM, font_size=8.0, text_anchor="middle")
 
     canvas.text(40.0, 251.0, "⊕ Zero heap-alloc SipHash-1-3 CTR mask; datagrams appear random to DPI.", fill=COLOR_OBF_LIGHT, font_size=8.8, font_family=FONT_MONO)
@@ -313,7 +313,7 @@ def generate_wire_format_svg() -> str:
     # Outcome banner
     ob_y = 344.0
     canvas.rect(40.0, ob_y, 454.0, 24.0, rx=4.0, fill=COLOR_SUB_CARD_BG, stroke=COLOR_CANVAS_BORDER, stroke_width=1.0)
-    canvas.text(267.0, ob_y + 16.0, "CI: nDPI, tshark, Suricata, Zeek; raw mode with obf_psk", fill=COLOR_PQ_LIGHT, font_size=9.5, font_family=FONT_MONO, font_weight="700", text_anchor="middle")
+    canvas.text(267.0, ob_y + 16.0, "CI, 5 engines: nDPI, tshark, Suricata, Zeek, Snort 3 (obf_psk set)", fill=COLOR_PQ_LIGHT, font_size=9.5, font_family=FONT_MONO, font_weight="700", text_anchor="middle")
 
     # =========================================================================
     # PANEL B: POST-QUANTUM HYBRID HANDSHAKE (NOISE-IKPSK2 + ML-KEM-768)
