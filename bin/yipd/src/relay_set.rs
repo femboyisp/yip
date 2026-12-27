@@ -394,14 +394,14 @@ impl RelaySet {
         true
     }
 
-    /// Whether the node's first registration still waits for a challenge at
-    /// every relay: a lookup would find nothing yet.
+    /// Whether the node's first registration is still to come at every relay,
+    /// not begun or waiting for a challenge: a lookup would find nothing yet,
+    /// and the next one is a second away.
     pub fn first_registration_pending(&self) -> bool {
         !self.slots.is_empty()
-            && self
-                .slots
-                .iter()
-                .all(|s| !s.registered && s.challenge_until_ms.is_some())
+            && self.slots.iter().all(|s| {
+                !s.registered && (s.next_reg_ms.is_none() || s.challenge_until_ms.is_some())
+            })
     }
 
     /// Slots to send a self-lookup to now, each at most once: one scheduled
@@ -623,6 +623,7 @@ mod tests {
     #[test]
     fn a_lost_challenge_is_asked_for_again() {
         let mut set = RelaySet::with_rng(vec![slot("a", 1000)], Box::new(|| 500));
+        assert!(set.first_registration_pending(), "not begun");
         assert_eq!(set.due_registrations(0), vec![0]);
         set.challenge_requested(0, 0);
         assert!(set.first_registration_pending());

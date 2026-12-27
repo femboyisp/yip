@@ -623,6 +623,30 @@ exclude_re = [
     "bin/yipd/src/peer_manager/routing\\.rs:1252:.*replace \\|\\| with && in PeerManager::handle_data_or_control",
     "bin/yipd/src/peer_manager/mod\\.rs:5549:.*replace > with >= in PeerManager::remove_peer",
     "bin/yipd/src/nat\\.rs:1065:.*replace (> with >=|\\* with /) in Prediction::targets_after",
+    # 74. Exit routes (#573):
+    #     - `gaps` `|` -> `^`: a prefix has zeros below its length, so the bit
+    #       that makes the upper half is never set before.
+    #     - `close` `held(p).does(e)` -> `true`: the wider entry that is not in
+    #       yet is walked by the outer loop itself, and adds the same throws.
+    #     - `take_lock` `is_at` -> `true`: only a lock file replaced between the
+    #       open and the check tells them apart. `is_at` has its own test.
+    #     - `IpCommand::lock` -> `Ok(())`: `/run/yipd` takes root, and a test
+    #       that locks it could turn away a running yipd. `take_lock` has its
+    #       own test, and what a held lock leads to is tested with a fake host.
+    #     - `Router::stop` `left == 0`: chooses between a message and a wait.
+    #     - `CtrlConn::confirm` -> `()`: acts only on a TLS connection to a
+    #       controller, and saves the address in a file that all tests of the
+    #       process share. `known` has tests of its own.
+    #     - `keep` `<` -> `<=`: the same but for one tick of the clock.
+    #     - `keep` `end || ...` -> `&&`: the thread never ends, until the timeout.
+    "bin/yipd/src/ctrl_routes/plan\\.rs:.*replace \\| with \\^ in gaps",
+    "bin/yipd/src/ctrl_routes/steps\\.rs:.*replace match guard held\\(p\\)\\.does\\(e\\) with true in close",
+    "bin/yipd/src/ctrl_routes\\.rs:.*replace match guard is_at\\(&f, path\\) with true in take_lock",
+    "bin/yipd/src/ctrl_routes\\.rs:.*replace <impl Ip for IpCommand>::lock -> Result<\\(\\), NoLock> with Ok\\(\\(\\)\\)",
+    "bin/yipd/src/ctrl_routes\\.rs:.*replace (match guard left == 0 with (true|false)|== with !=) in Router::stop",
+    "bin/yipd/src/ctrl_conn\\.rs:.*replace CtrlConn::confirm with \\(\\)",
+    "bin/yipd/src/ctrl_routes\\.rs:.*replace < with <= in keep",
+    "bin/yipd/src/ctrl_routes\\.rs:1443:.*replace \\|\\| with && in keep",
 ]
 
 skip_calls = ["reserve"]

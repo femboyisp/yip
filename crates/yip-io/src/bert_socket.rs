@@ -107,6 +107,7 @@ mod imp {
         if v6 {
             sock.set_only_v6(true)?;
         }
+        crate::mark_underlay(&sock);
         sock.bind(&bind.into())?;
         Ok(sock.into())
     }

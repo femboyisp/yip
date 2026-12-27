@@ -99,6 +99,7 @@ fn http_request(
 
     let mut reader = BufReader::new(stream);
     let head = read_response_head(&mut reader)?;
+    reader.get_ref().confirm();
     let resp_body = match head.header("content-length") {
         Some(v) => {
             let len = parse_content_length(v)?;
@@ -254,18 +255,24 @@ pub fn enroll_with_controller(
             .enable_all()
             .build()
             .map_err(|e| format!("build tokio runtime for yip-ca enroll: {e}"))?;
-        let cert = rt.block_on(yip_ca::enroll::enroll_node_for_ca(
-            ca_addr,
-            p.sign_key,
-            yip_ca::enroll::CertRequest {
-                member_pubkey: p.public_key,
-                network_id: net_id,
-                tags,
-                ttl_secs: CA_CERT_TTL_SECS,
-            },
-            yip_ca::enroll::EnrollAuth::Token(bs_token),
-            p.pinned_ca,
-        ))?;
+        let cert = rt.block_on(async {
+            let stream = crate::port::dial_async(&[ca_addr])
+                .await
+                .map_err(|e| format!("connection error: {e}"))?;
+            yip_ca::enroll::enroll_node_over(
+                stream,
+                p.sign_key,
+                yip_ca::enroll::CertRequest {
+                    member_pubkey: p.public_key,
+                    network_id: net_id,
+                    tags,
+                    ttl_secs: CA_CERT_TTL_SECS,
+                },
+                yip_ca::enroll::EnrollAuth::Token(bs_token),
+                p.pinned_ca,
+            )
+            .await
+        })?;
 
         let mut cert_bytes = Vec::new();
         cert.encode(&mut cert_bytes);
@@ -431,6 +438,7 @@ impl CtrlSyncClient {
         resolve: Resolver,
     ) -> Result<Self, String> {
         let ep = parse_ctrl_url(control_url, opts)?;
+        crate::known::need(crate::known::Role::Controller, ep.host());
         let trust = NetmapTrust {
             mesh_id: mesh_id.clone(),
             node_id: node_id.clone(),
@@ -533,7 +541,9 @@ pub(crate) type Resolver = Arc<dyn Fn(&str, u16) -> Option<std::net::SocketAddr>
 fn system_resolver() -> Resolver {
     Arc::new(|host: &str, port: u16| {
         use std::net::ToSocketAddrs as _;
-        (host, port).to_socket_addrs().ok()?.next()
+        let found = (host, port).to_socket_addrs().map(Iterator::collect);
+        let addrs = crate::known::or_last_known(host, port, found).ok()?;
+        addrs.into_iter().next()
     })
 }
 
@@ -990,6 +1000,7 @@ fn stream_sync_once(
     {
         return Err("sync response is not chunked".into());
     }
+    reader.get_ref().confirm();
 
     if let Some(warning) = unverified_warning(&sync.trust) {
         eprintln!("{warning}");
