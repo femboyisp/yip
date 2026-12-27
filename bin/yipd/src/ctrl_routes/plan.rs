@@ -1170,6 +1170,7 @@ mod tests {
         h.added = set(&["10.42.0.0/16"]);
         let p = plan(true, &wanted(&["0.0.0.0/0"]), &h);
         assert_eq!(p.report.ignored.len(), 1);
+        assert_eq!(p.report.ignored[0].0, r("10.7.0.0/16"));
         assert_eq!(at(&p, "10.7.0.1"), Some(IN));
     }
 
@@ -1369,5 +1370,171 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// What a verdict says: whether the route keeps its way and may be the
+    /// network's doing, or that it does not and whether that is worth a word.
+    fn said(line: &str, h: &Host) -> Result<bool, bool> {
+        match verdict(&route(line), h, &[]) {
+            Verdict::Throw { learned } => Ok(learned),
+            Verdict::No(why) => Err(why.is_some()),
+        }
+    }
+
+    #[test]
+    fn who_put_a_route_there_decides_whether_it_keeps_its_way() {
+        let leased = host(&[]);
+        let mut fixed = host(&[]);
+        fixed.addrs[0].dynamic = false;
+        for (line, by_lease, by_operator) in [
+            // The LAN of the host's own address.
+            ("192.168.1.0/24 dev eth0 proto kernel", Ok(true), Ok(false)),
+            ("192.168.1.0/24 dev eth0 proto dhcp", Ok(true), Ok(true)),
+            // Without an address of the host's in it.
+            ("192.168.2.0/24 dev eth0 proto kernel", Ok(true), Ok(true)),
+            ("fd12:0:9::/64 dev eth0 proto ra", Ok(true), Ok(true)),
+            ("192.168.2.0/24 dev eth0 proto dhcp", Err(false), Err(false)),
+            // An advertised prefix is named only if it is public.
+            ("fd12:0:1::/48 dev eth0 proto ra", Err(false), Err(false)),
+            ("2606:4700::/48 dev eth0 proto ra", Err(true), Err(true)),
+            // By width.
+            ("16.0.0.0/8 via dev eth0 proto bird", Ok(false), Ok(false)),
+            ("16.0.0.0/7 via dev eth0 proto bird", Err(true), Err(true)),
+            ("fc00::/7 via dev eth0 proto static", Ok(false), Ok(false)),
+        ] {
+            assert_eq!(said(line, &leased), by_lease, "{line}");
+            assert_eq!(said(line, &fixed), by_operator, "{line}");
+        }
+    }
+
+    #[test]
+    fn a_blocked_exit_offers_nothing() {
+        let mut w = wanted(&["0.0.0.0/0"]);
+        w.offered = set(&["0.0.0.0/0"]);
+        w.left_out = vec![(r("10.9.0.0/16"), "a".into())];
+        let plans = [true, false].map(|v4| plan(v4, &w, &host(&[])));
+        // Each is told of its own family.
+        assert_eq!(plans.each_ref().map(|p| p.report.left_out.len()), [1, 0]);
+        let b = blocked(&w, &plans);
+        assert!(b.offered.is_empty() && b.left_out.is_empty() && b.require_exit);
+    }
+
+    #[test]
+    fn gaps_are_found_in_ipv6_too() {
+        let mut out = Vec::new();
+        gaps(r("2000::/3"), &[r("2000::/4"), r("3000::/5")], &mut out);
+        assert_eq!(out, [r("3800::/5")]);
+    }
+
+    /// `10.<a>.<b>.0/24`, `n` of them, 256 in each `10.<a>.0.0/16`.
+    fn pushed(n: usize) -> Vec<String> {
+        let one = |i| format!("10.{}.{}.0/24 via dev eth0 proto dhcp", i / 256, i % 256);
+        (0..n).map(one).collect()
+    }
+
+    #[test]
+    fn covers_in_main_stop_at_their_limit() {
+        for (n, notes) in [(MAX_COVERS, 0), (MAX_COVERS + 1, 1)] {
+            let more = pushed(n);
+            let more: Vec<&str> = more.iter().map(String::as_str).collect();
+            let p = plan(true, &wanted(&["10.0.0.0/8"]), &host(&more));
+            assert_eq!(p.report.notes.len(), notes, "{n}");
+            // Beside the /8 and the peer's address.
+            assert_eq!(p.main.len(), MAX_COVERS + 2, "{n}");
+        }
+    }
+
+    #[test]
+    fn covers_in_the_table_stop_at_their_limit() {
+        for (n, over) in [(MAX_COVERS, 0), (MAX_COVERS + 1, 1)] {
+            let mut more = pushed(n);
+            let lans = n.div_ceil(256);
+            more.extend((0..lans).map(|a| format!("10.{a}.0.0/16 via dev eth0 proto static")));
+            let more: Vec<&str> = more.iter().map(String::as_str).collect();
+            let p = plan(true, &wanted(&["0.0.0.0/0"]), &host(&more));
+            let lan = |x: &&Route| r("10.0.0.0/8").contains(x) && len(x) == 16;
+            let kept = p.table.iter().filter(|(_, e)| **e == HOST);
+            assert_eq!(kept.filter(|(x, _)| lan(x)).count(), lans - over, "{n}");
+            assert_eq!(p.report.ignored.len(), over, "{n}");
+        }
+    }
+
+    #[test]
+    fn at_the_limit_of_routes_the_lan_stays() {
+        let bird = |n: usize| -> Vec<String> {
+            let one = |i| format!("44.{}.{}.0/24 via dev eth0 proto bird", i / 256, i % 256);
+            (0..n).map(one).collect()
+        };
+        let more = bird(MAX_THROWS);
+        let mut more: Vec<&str> = more.iter().map(String::as_str).collect();
+        let p = plan(true, &wanted(&["0.0.0.0/0"]), &host(&more));
+        assert_eq!(p.refused, None);
+        // The LAN of a fixed address counts as the operator's, and one more
+        // is refused by the host.
+        more.push("172.20.0.0/16 blackhole");
+        let mut h = host(&more);
+        h.addrs[0].dynamic = false;
+        let p = plan(true, &wanted(&["0.0.0.0/0"]), &h);
+        assert!(p.refused.is_some());
+        assert_eq!(at(&p, "192.168.1.9"), Some(HOST));
+        assert_eq!(at(&p, "172.20.0.1"), Some(IN), "over the limit");
+    }
+
+    #[test]
+    fn a_dhcp_route_inside_a_lan_goes_with_it_only_on_the_same_link() {
+        let more = [
+            "10.6.0.0/24 dev eth1 proto kernel",
+            "10.6.0.1/32 dev eth1 proto dhcp",
+            // Another device's, and one with a gateway.
+            "10.6.0.9/32 dev eth0 proto dhcp",
+            "10.6.0.128/25 via dev eth1 proto dhcp",
+        ];
+        let p = plan(true, &wanted(&["0.0.0.0/0"]), &host(&more));
+        for (ip, e) in [
+            ("10.6.0.2", HOST),
+            ("10.6.0.1", HOST),
+            ("10.6.0.9", IN),
+            ("10.6.0.200", IN),
+        ] {
+            assert_eq!(at(&p, ip), Some(e), "{ip}");
+        }
+    }
+
+    /// The mesh is in the tunnel anyway: a listed prefix around it alone asks
+    /// for no switch.
+    #[test]
+    fn including_only_the_mesh_switches_nothing() {
+        let mut w = wanted(&[]);
+        w.split = Split::Include(set(&["10.0.0.0/8"]));
+        assert!(!plan(true, &w, &host(&[])).switched);
+    }
+
+    #[test]
+    fn of_two_equal_routes_the_first_decides() {
+        let (a, b) = (
+            "44.0.0.0/8 via dev eth0 proto bird",
+            "44.0.0.0/8 via dev eth1 proto dhcp",
+        );
+        for (more, e) in [([a, b], HOST), ([b, a], IN)] {
+            let p = plan(true, &wanted(&["0.0.0.0/0"]), &host(&more));
+            assert_eq!(at(&p, "44.1.0.1"), Some(e), "{more:?}");
+        }
+    }
+
+    /// The mesh's own prefix is no part of a full tunnel, whatever it is.
+    #[test]
+    fn a_public_mesh_does_not_count_towards_an_exit() {
+        let mut w = wanted(&["20.0.0.0/8", "21.0.0.0/8"]);
+        assert!(plan(true, &w, &host(&[])).switched);
+        w.mesh = vec![r("fd00::/8"), r("20.0.0.0/8")];
+        assert!(!plan(true, &w, &host(&[])).switched);
+    }
+
+    #[test]
+    fn a_host_route_outside_the_exit_is_left_alone() {
+        let more = ["44.1.0.0/16 via dev eth0 proto bird"];
+        let p = plan(true, &wanted(&["128.0.0.0/1"]), &host(&more));
+        assert!(p.switched);
+        assert_eq!(at(&p, "44.1.0.1"), None);
     }
 }

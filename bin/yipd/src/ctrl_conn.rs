@@ -476,7 +476,7 @@ mod tests {
         assert!(!ep.is_tls());
 
         let ep = parse_ctrl_url("http://ctrl.example.com/api/", &plain()).unwrap();
-        assert_eq!((ep.host.as_str(), ep.port), ("ctrl.example.com", 80));
+        assert_eq!((ep.host(), ep.port), ("ctrl.example.com", 80));
         assert_eq!(ep.host_header, "ctrl.example.com");
         assert_eq!(ep.base_path, "/api");
 

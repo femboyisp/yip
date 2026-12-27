@@ -105,6 +105,7 @@ mod tests {
             assert_eq!(e.raw_os_error(), Some(libc::EPERM));
         }
         assert!(set_mark(-1, 1).is_err());
+        assert!(mark_of(&-1).is_err());
     }
 
     #[test]

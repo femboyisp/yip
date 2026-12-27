@@ -1193,6 +1193,55 @@ mod tests {
         assert!(!super::uses_uring(false, false));
     }
 
+    #[test]
+    fn a_relay_is_known_by_its_host_alone() {
+        let obf = format!("obf_psk={}\n", "ab".repeat(32));
+        for (line, host) in [
+            ("198.51.100.1:7000", "198.51.100.1"),
+            ("relay.test:7000", "relay.test"),
+            ("tls://relay.test:443", "relay.test"),
+        ] {
+            let cfg = cfg_with(&format!("rendezvous={line}\n{obf}"));
+            assert_eq!(relay_host(cfg.rendezvous.as_ref().unwrap()), host);
+        }
+    }
+
+    /// Whichever side of a pair it would be with `transport=tls`.
+    #[test]
+    fn only_a_tls_node_binds_a_tcp_port() {
+        let mut cfg = cfg_with("");
+        for peer in [[0; 32], [0xff; 32]] {
+            let peers = [(peer, std::net::SocketAddr::from(([127, 0, 0, 1], 1)))];
+            assert!(super::bind_dataplane_tls(&mut cfg, &peers)
+                .unwrap()
+                .is_none());
+        }
+    }
+
+    #[test]
+    fn known_addresses_are_kept_beside_the_enrolment_or_by_device() {
+        let mut cfg = crate::config::Config::parse(
+            "local_private=0101010101010101010101010101010101010101010101010101010101010101\n\
+             local_public=0202020202020202020202020202020202020202020202020202020202020202\n\
+             peer_public=0303030303030303030303030303030303030303030303030303030303030303\n\
+             peer_endpoint=127.0.0.1:51820\n\
+             listen=127.0.0.1:51821\ndevice=yip0\n",
+        )
+        .expect("valid config");
+        let path = |c: &crate::config::Config| {
+            super::known_addrs_path(c).map(|p| p.to_string_lossy().into_owned())
+        };
+        assert_eq!(path(&cfg), None);
+        cfg.require_exit = true;
+        cfg.device = "a-b_c.d/0".into();
+        assert_eq!(
+            path(&cfg).as_deref(),
+            Some("/run/yipd/known-a-b_c_d_0.json")
+        );
+        cfg.control_state = Some("/var/lib/yip/n.ctrl".into());
+        assert_eq!(path(&cfg).as_deref(), Some("/var/lib/yip/n.ctrl.addrs"));
+    }
+
     /// A `device_name=` this node may not use stops the start, whatever
     /// the mode: it does not run under another name instead.
     #[test]

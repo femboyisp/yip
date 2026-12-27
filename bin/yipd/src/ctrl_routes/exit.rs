@@ -633,3 +633,102 @@ fn out_of_reach(
     (in_mesh && !own && !direct && !a.is_loopback())
         .then_some("is an address inside the mesh: yipd's own packets go outside the tunnel")
 }
+
+#[cfg(test)]
+mod tests {
+    use super::super::plan::HostAddr;
+    use super::*;
+
+    fn r(s: &str) -> Route {
+        Route::parse(s, !s.contains(':')).unwrap()
+    }
+
+    #[test]
+    fn a_guard_is_known_by_its_port_its_protocol_and_the_mark() {
+        let udp = |port| Listen { tcp: false, port };
+        let ours = guard_rules(udp(51820));
+        assert!(guard_matches(&ours, udp(51820)));
+        // As `nft` prints the mark.
+        let printed = ours.replace("0x790069", "0x00790069");
+        assert_ne!(printed, ours);
+        assert!(guard_matches(&printed, udp(51820)));
+        assert!(!guard_matches(&ours, udp(5182)));
+        let tcp = Listen {
+            tcp: true,
+            port: 51820,
+        };
+        assert!(!guard_matches(&ours, tcp));
+        assert!(!guard_matches(
+            &ours.replace("0x790069", "0x790068"),
+            udp(51820)
+        ));
+        assert!(!guard_matches(
+            &ours.replacen(" mark set ", " ", 1),
+            udp(51820)
+        ));
+        assert!(!guard_matches("", udp(51820)));
+    }
+
+    #[test]
+    fn what_yipd_needs_must_not_be_inside_the_mesh() {
+        let wanted = Wanted {
+            mesh: vec![r("10.42.0.0/16")],
+            overlay: [r("fd00::/8")].into(),
+            ..Wanted::default()
+        };
+        let addr = |ip: &str, dynamic| HostAddr {
+            dev: "eth0".into(),
+            ip: ip.parse().unwrap(),
+            net: r(&format!("{ip}/{}", if ip.contains(':') { 128 } else { 32 })),
+            dynamic,
+        };
+        let host = Host {
+            addrs: vec![addr("10.42.0.5", false), addr("192.0.2.5", true)],
+            ..Host::default()
+        };
+        let table = |l: &[(&str, Direct)]| Plan {
+            table: l.iter().map(|(p, d)| (r(p), Entry::Throw(*d))).collect(),
+            ..Plan::default()
+        };
+        let plans = [
+            table(&[
+                ("10.42.9.0/24", Direct::Host),
+                ("10.42.8.0/24", Direct::Refused),
+            ]),
+            table(&[("fd00:9::/32", Direct::Host)]),
+        ];
+        let why = |role, ip: &str| out_of_reach(role, ip.parse().unwrap(), &plans, &host, &wanted);
+        for (ip, controller, relay) in [
+            // Outside the mesh.
+            ("203.0.113.1", true, true),
+            ("192.0.2.5", true, true),
+            // Inside it, and without a way of its own.
+            ("10.42.7.1", false, false),
+            ("10.42.8.1", false, false),
+            ("fd00::1", false, false),
+            ("10.42.9.1", true, true),
+            ("fd00:9::1", true, true),
+            // This host itself.
+            ("10.42.0.5", true, false),
+            ("127.0.0.1", true, false),
+        ] {
+            assert_eq!(why(Role::Controller, ip).is_none(), controller, "{ip}");
+            assert_eq!(why(Role::Relay, ip).is_none(), relay, "relay {ip}");
+        }
+    }
+
+    #[test]
+    fn a_routing_change_or_the_nft_table_alone_counts_as_ours() {
+        let udp = Listen {
+            tcp: false,
+            port: 51820,
+        };
+        let mut sw = Switch::new("yip0".into(), udp);
+        assert!(!sw.has_ours());
+        sw.nft = Left::Ours;
+        assert!(sw.has_ours());
+        sw.nft = Left::Nothing;
+        sw.left[1] = Left::Ours;
+        assert!(sw.has_ours());
+    }
+}

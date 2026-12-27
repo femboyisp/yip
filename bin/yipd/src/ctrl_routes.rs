@@ -45,6 +45,12 @@ pub const REQUIRE_EXIT_LIMIT: &str =
     "require_exit blocks traffic only while yipd runs: while it is stopped or \
      restarting, and at boot before it starts, traffic leaves by this host's own routes";
 
+/// [`REQUIRE_EXIT_LIMIT`], for the one shard that says so when a reload turns
+/// `require_exit` on.
+pub fn require_exit_news(now: bool, before: bool, shard: usize) -> Option<&'static str> {
+    (now && !before && shard == 0).then_some(REQUIRE_EXIT_LIMIT)
+}
+
 /// What a wanted route that is not in means.
 const OUTSIDE: &str = "traffic to it goes outside the tunnel";
 
@@ -2704,13 +2710,19 @@ pub(crate) mod tests {
                 .insert("ipv6/conf/eth0/disable_ipv6".into(), v.into());
         };
         off(&mut ip.0.lock().unwrap(), "1");
+        let lan = row("fe80::/64", "dev eth0 proto kernel");
+        ip.0.lock().unwrap().main.push(lan);
         let mut router = ip.router();
         router.apply(&exit());
-        assert_eq!(ip.ways(["8.8.8.8", "2001:db8::1"]), [DEV, "eth0"]);
+        assert_eq!(
+            ip.ways(["8.8.8.8", "2001:db8::1", "192.168.7.9"]),
+            [DEV, "eth0", "eth0"]
+        );
         assert_eq!(states(&router)[0], "active");
         off(&mut ip.0.lock().unwrap(), "0");
         router.apply(&exit());
         assert_eq!(ip.ways(PLACES), IN_EXIT, "once it is switched on");
+        assert_eq!(ip.ways(["fe80::9"]), ["eth0"], "its LAN is read as well");
     }
 
     #[test]
@@ -2790,6 +2802,9 @@ pub(crate) mod tests {
         ];
         let said = foresee(&no_exit(), &last).unwrap();
         assert_eq!(said, "not routed: 10.42.0.2/32: taken");
+        last.refused.push(("fd00::/8".into(), "in use".into()));
+        let said = foresee(&no_exit(), &last).unwrap();
+        assert_eq!(said.lines().count(), 2, "{said}");
         assert_eq!(foresee(&no_exit(), &Report::default()), None);
     }
 
@@ -3254,5 +3269,365 @@ table inet yip_exit {\n\
             idle_ip.0.lock().unwrap().event.is_none(),
             "watcher should stay off when no routes are managed"
         );
+    }
+
+    #[test]
+    fn only_one_shard_says_what_require_exit_cannot_do_and_once() {
+        let said = |now, before, shard| require_exit_news(now, before, shard).is_some();
+        assert!(said(true, false, 0));
+        for (now, before, shard) in [(false, false, 0), (true, true, 0), (true, false, 1)] {
+            assert!(!said(now, before, shard), "{now} {before} {shard}");
+        }
+    }
+
+    #[test]
+    fn a_change_of_an_exits_state_is_logged_once() {
+        let report = |family: &str, state: &str, reason: &str| Report {
+            exits: vec![ExitStatus {
+                family: family.into(),
+                state: state.into(),
+                reason: Some(reason.into()),
+                ..ExitStatus::default()
+            }],
+            ..Report::default()
+        };
+        let was = report("IPv4", "ended", "a");
+        assert!(was.news(&was, DEV).is_empty());
+        for now in [
+            report("IPv6", "ended", "a"),
+            report("IPv4", "inactive", "a"),
+            report("IPv4", "ended", "b"),
+        ] {
+            assert_eq!(now.news(&was, DEV).len(), 1, "{:?}", now.exits);
+        }
+        assert!(now_unix() > 1_700_000_000);
+    }
+
+    /// An exit that ended names what ended it, until something else is in the
+    /// way of a new one.
+    #[test]
+    fn an_ended_exit_names_the_reason_that_counts() {
+        let rival = json!({"priority": 200, "not": null, "src": "all",
+            "fwmark": "0xca6c", "table": "51820"});
+        let ip = FakeIp::ready();
+        let mut router = ip.router();
+        let reason = |router: &Router| {
+            let e = router.shared.report.lock().unwrap().exits[0].clone();
+            assert_eq!(e.state, "ended");
+            e.reason.unwrap()
+        };
+        router.apply(&exit());
+        ip.0.lock().unwrap().more_rules = vec![rival.clone()];
+        router.apply(&exit());
+        assert!(reason(&router).contains("another full tunnel"));
+        router.apply(&no_exit());
+        assert!(reason(&router).contains("another full tunnel"));
+
+        let ip = FakeIp::ready();
+        let mut router = ip.router();
+        router.apply(&exit());
+        router.apply(&no_exit());
+        assert_eq!(reason(&router), "no peer routes this family");
+        ip.0.lock().unwrap().more_rules = vec![rival];
+        router.apply(&exit());
+        assert!(reason(&router).contains("another full tunnel"));
+    }
+
+    /// A block that goes in for one family only is not one for the other.
+    #[test]
+    fn each_family_says_whether_it_is_blocked() {
+        let rival = json!({"priority": 200, "not": null, "src": "all",
+            "fwmark": "0xca6c", "table": "51820"});
+        let ip = FakeIp::ready();
+        let mut router = ip.router();
+        let want = Wanted {
+            require_exit: true,
+            ..exit()
+        };
+        router.apply(&want);
+        {
+            let mut k = ip.0.lock().unwrap();
+            k.more_rules = vec![rival];
+            k.rules[0] = false;
+            k.broken = Some("rule add pref 30000");
+        }
+        router.apply(&want);
+        assert_eq!(states(&router), ["not-blocked", "blocked"]);
+        let exits = router.shared.report.lock().unwrap().exits.clone();
+        assert_eq!([&*exits[0].family, &*exits[1].family], ["IPv4", "IPv6"]);
+        assert!(exits.iter().all(|e| e.required));
+    }
+
+    #[test]
+    fn the_mesh_works_on_a_host_that_cannot_be_read() {
+        let ip = FakeIp::ready();
+        ip.0.lock().unwrap().broken = Some("addr show");
+        let mut router = ip.router();
+        router.apply(&exit());
+        assert!(ip.has("10.42.0.2/32"));
+        assert_eq!(ip.ways(["8.8.8.8"]), ["eth0"]);
+    }
+
+    #[test]
+    fn routes_of_our_own_are_not_reported_as_somebody_elses() {
+        let ip = FakeIp::ready();
+        let mut router = ip.router();
+        router.apply(&no_exit());
+        assert!(ip.has("10.42.0.2/32"));
+        router.apply(&exit());
+        let notes = router.shared.report.lock().unwrap().notes.clone();
+        assert!(
+            !notes.iter().any(|n| n.contains("not added by yipd")),
+            "{notes:?}"
+        );
+
+        // Somebody else's is, also by the thread's handle.
+        let ip = FakeIp::ready();
+        let theirs = row("10.7.0.0/16", "dev yip0 proto boot");
+        ip.0.lock().unwrap().main.push(theirs);
+        let sync = ip.start(exit(), [REFRESH; 2]);
+        let named = |n: &String| n.contains("10.7.0.0/16") && n.contains("not added by yipd");
+        assert!(sync.notes().iter().any(named), "{:?}", sync.notes());
+    }
+
+    /// Nothing can be inside a single address.
+    #[test]
+    fn the_hosts_routes_are_read_only_for_a_prefix() {
+        for (route, looks) in [("10.42.0.2/32", 0), ("10.42.0.0/16", 1)] {
+            let ip = FakeIp::ready();
+            ip.router().apply(&only(&set(&[route])));
+            assert_eq!(ip.0.lock().unwrap().looks, looks, "{route}");
+        }
+    }
+
+    #[test]
+    fn an_exit_needs_an_address_of_its_family_on_our_device() {
+        for (only, lacks) in [("10.42.0.5", "no IPv6 address"), ("fd00::5", "no IPv4")] {
+            let ip = FakeIp::ready();
+            ip.0.lock()
+                .unwrap()
+                .addrs
+                .as_mut()
+                .unwrap()
+                .retain(|(a, _)| a.to_string() == only);
+            let mut router = ip.router();
+            router.apply(&exit());
+            let why = router.shared.report.lock().unwrap().stopped.clone();
+            assert!(why.as_ref().is_some_and(|w| w.contains(lacks)), "{why:?}");
+        }
+    }
+
+    /// A connected IPv6 socket looks its route up again only when the rules
+    /// change.
+    #[test]
+    fn a_change_of_the_ipv6_table_stirs_its_rules() {
+        let ip = FakeIp::ready();
+        let mut router = ip.router();
+        router.apply(&exit());
+        ip.0.lock().unwrap().tables = Default::default();
+        ip.0.lock().unwrap().changes.clear();
+        router.apply(&exit());
+        let changes = ip.0.lock().unwrap().changes.clone();
+        let rules: Vec<_> = changes.iter().filter(|c| c.contains(" rule ")).collect();
+        assert_eq!(rules.len(), 2, "{rules:?}");
+        assert!(rules[0].starts_with("-6 rule add pref 30001 "), "{rules:?}");
+        assert!(rules[1].starts_with("-6 rule del pref 30001 "), "{rules:?}");
+    }
+
+    /// Not being able to ask about the nftables table is not the same as
+    /// there being none.
+    #[test]
+    fn an_nft_table_that_could_not_be_asked_about_is_asked_about_again() {
+        let mut ip = FakeIp::ready();
+        ip.0.lock().unwrap().nft = Some("table inet yip_exit {}".into());
+        ip.0.lock().unwrap().broken = Some("nft");
+        let mut sw = Switch::new(DEV.into(), LISTEN);
+        assert_eq!(sw.withdraw(&mut ip), Ok(false));
+        ip.0.lock().unwrap().broken = None;
+        assert_eq!(sw.withdraw(&mut ip), Ok(false));
+        assert!(ip.0.lock().unwrap().nft.is_none());
+    }
+
+    #[test]
+    fn the_host_is_read_through_proc() {
+        let mut ip = IpCommand::default();
+        let on = ip.sysctl("ipv4/ip_forward").unwrap().unwrap();
+        assert!(["0", "1"].contains(&on.as_str()), "{on:?}");
+        assert_eq!(ip.sysctl("ipv4/no_such_key"), Ok(None));
+        assert!(ip.sysctl("ipv4/conf").is_err(), "a directory");
+        assert!(ip.set_sysctl("ipv4/no_such_key", "1").is_err());
+        assert!(ip.interfaces("ipv4").unwrap().contains(&"lo".to_string()));
+        assert_eq!(ip.interfaces("no_such_family"), Ok(vec![]));
+        assert!(ip.interfaces("ipv4/ip_forward").is_err(), "a file");
+        yip_io::mark_underlay(&-1);
+        let why = ip.mark_failure().expect("no socket could be marked");
+        assert!(why.contains("os error"), "{why}");
+        crate::known::need(crate::known::Role::Relay, "read-through-proc.invalid");
+        let known = ip.needed();
+        assert!(known.iter().any(|n| n.host == "read-through-proc.invalid"));
+        ip.lock = Some(std::fs::File::open("/dev/null").unwrap());
+        ip.unlock();
+        assert!(ip.lock.is_none());
+    }
+
+    #[test]
+    fn a_watcher_runs_until_its_child_ends() {
+        // Also without `ip` installed.
+        let there = Command::new("ip").arg("-V").output().is_ok();
+        let watcher = IpCommand::default().watch(Box::new(|| {}));
+        assert_eq!(watcher.is_some(), there);
+        let mut watcher = Watcher(Command::new("sleep").arg("60").spawn().unwrap());
+        assert!(watcher.is_running());
+        watcher.0.kill().unwrap();
+        watcher.0.wait().unwrap();
+        assert!(!watcher.is_running());
+
+        let watcher = Watcher(Command::new("sleep").arg("60").spawn().unwrap());
+        let child = std::path::PathBuf::from(format!("/proc/{}", watcher.0.id()));
+        assert!(child.exists());
+        drop(watcher);
+        assert!(!child.exists(), "it ends with its handle");
+    }
+
+    #[test]
+    fn a_note_is_logged_once() {
+        let noted = Report {
+            notes: vec!["a".into()],
+            ..Report::default()
+        };
+        assert_eq!(noted.news(&Report::default(), DEV), ["routes: a"]);
+        assert!(noted.news(&noted, DEV).is_empty());
+        for no in [
+            NoLock::Taken("theirs".into()),
+            NoLock::Failed("theirs".into()),
+        ] {
+            assert_eq!(no.to_string(), "theirs");
+        }
+    }
+
+    #[test]
+    fn an_exit_that_never_was_has_not_ended() {
+        let ip = FakeIp::ready();
+        ip.0.lock().unwrap().marks_fail = true;
+        let mut router = ip.router();
+        for _ in 0..2 {
+            router.apply(&exit());
+            assert_eq!(states(&router), ["inactive", "inactive"]);
+        }
+    }
+
+    /// Without the lock no exit starts, and nothing says that another yipd
+    /// has one.
+    #[test]
+    fn an_exit_does_not_start_without_the_lock() {
+        let ip = FakeIp::ready();
+        ip.0.lock().unwrap().broken = Some("lock");
+        let mut router = ip.router();
+        router.apply(&exit());
+        assert_eq!(ip.ways(["8.8.8.8"]), ["eth0"]);
+        assert_eq!(states(&router), ["inactive", "inactive"]);
+    }
+
+    /// Each of the three things an exit puts in shows by itself that there was
+    /// one.
+    #[test]
+    fn any_part_of_an_exit_is_taken_out() {
+        let stray = json!({"priority": 30001, "not": null, "src": "all",
+            "fwmark": "0x790069", "table": "31081"});
+        for part in ["rule", "stray", "route"] {
+            let mut ip = FakeIp::ready();
+            {
+                let mut k = ip.0.lock().unwrap();
+                match part {
+                    "rule" => k.rules[0] = true,
+                    "stray" => k.more_rules = vec![stray.clone()],
+                    _ => k.tables[0]
+                        .run("route add 0.0.0.0/0 dev yip0 scope global table 31081")
+                        .unwrap(),
+                }
+            }
+            let mut sw = Switch::new(DEV.into(), LISTEN);
+            assert_eq!(sw.withdraw(&mut ip), Ok(true), "{part}");
+        }
+    }
+
+    /// Once nothing is in, a later withdrawal leaves the host alone.
+    #[test]
+    fn what_is_known_to_be_out_is_not_looked_for_again() {
+        let mut ip = FakeIp::ready();
+        let mut sw = Switch::new(DEV.into(), LISTEN);
+        assert_eq!(sw.withdraw(&mut ip), Ok(false));
+        ip.0.lock().unwrap().nft = Some("table inet yip_exit {}".into());
+        assert_eq!(sw.withdraw(&mut ip), Ok(false));
+        assert!(ip.0.lock().unwrap().nft.is_some());
+    }
+
+    /// `ip` calls a table that nothing was ever put in an error.
+    #[test]
+    fn a_table_that_does_not_exist_is_empty() {
+        struct Never(&'static str);
+        impl Ip for Never {
+            fn run(&mut self, _: &[&str]) -> Result<String, String> {
+                Err(self.0.into())
+            }
+            fn feed(&mut self, _: &str, _: &[&str], _: &str) -> Result<String, String> {
+                unreachable!()
+            }
+            fn sysctl(&mut self, _: &str) -> Result<Option<String>, String> {
+                unreachable!()
+            }
+            fn set_sysctl(&mut self, _: &str, _: &str) -> Result<(), String> {
+                unreachable!()
+            }
+            fn interfaces(&mut self, _: &str) -> Result<Vec<String>, String> {
+                unreachable!()
+            }
+            fn mark_failure(&mut self) -> Option<String> {
+                unreachable!()
+            }
+            fn needed(&mut self) -> Vec<Needed> {
+                unreachable!()
+            }
+            fn lock(&mut self) -> Result<(), NoLock> {
+                unreachable!()
+            }
+            fn unlock(&mut self) {}
+            fn watch(&mut self, _: Box<dyn FnMut() + Send>) -> Option<Watcher> {
+                None
+            }
+        }
+        let never = &mut Never("Error: ipv4: FIB table does not exist.");
+        let t = exit::read_table(never, true, DEV).unwrap();
+        assert!(t.held.is_empty());
+        assert!(exit::read_table(&mut Never("Permission denied"), true, DEV).is_err());
+    }
+
+    #[test]
+    fn a_dhcp_route_on_our_own_device_is_not_the_hosts() {
+        let ip = FakeIp::ready();
+        let own = row("10.42.1.0/24", "via 10.42.0.9 dev yip0 proto dhcp");
+        ip.0.lock().unwrap().main.push(own);
+        ip.router().apply(&only(&set(&["10.42.0.0/16"])));
+        let changes = ip.0.lock().unwrap().changes.clone();
+        assert!(!changes.is_empty());
+        assert!(
+            !changes.iter().any(|c| c.contains("10.42.1.0/24")),
+            "{changes:?}"
+        );
+    }
+
+    #[test]
+    fn the_handle_reports_the_split_rules_and_counts_what_is_missing() {
+        let ip = FakeIp::ready();
+        let mut want = exit();
+        want.split = plan::Split::Exclude(set(&["203.0.113.0/24"]));
+        let metrics = Arc::new(crate::metrics::MetricsRegistry::default());
+        let boxed = Box::new(ip.clone());
+        let sync = RouteSync::start(boxed, DEV.into(), LISTEN, want, Arc::clone(&metrics)).unwrap();
+        assert_eq!(
+            sync.split_status(),
+            [(r("203.0.113.0/24"), SplitState::Outside)]
+        );
+        assert!(Arc::ptr_eq(&sync.shared.metrics, &metrics));
     }
 }

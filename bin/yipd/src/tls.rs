@@ -1230,6 +1230,14 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_tls_node_without_peers_does_not_start() {
+        let mut pm = crate::peer_manager::testutil::test_peer_manager();
+        let listen = SocketAddr::from(([127, 0, 0, 1], 0));
+        let e = run_tls(-1, &mut pm, [0; 32], &[], None, listen, false, "").unwrap_err();
+        assert_eq!(e.kind(), io::ErrorKind::InvalidInput);
+    }
+
+    #[test]
     fn frame_roundtrip_single() {
         let dg = b"hello yip";
         let mut wire = Vec::new();

@@ -1680,6 +1680,7 @@ mod tests {
         let st = Path::new("/var/lib/yip/n.ctrl");
         assert_eq!(cert_path(st), PathBuf::from("/var/lib/yip/n.ctrl.cert"));
         assert_eq!(netmap_path(st), PathBuf::from("/var/lib/yip/n.ctrl.netmap"));
+        assert_eq!(addrs_path(st), PathBuf::from("/var/lib/yip/n.ctrl.addrs"));
         assert_eq!(
             pending_path(st),
             PathBuf::from("/var/lib/yip/n.ctrl.pending")

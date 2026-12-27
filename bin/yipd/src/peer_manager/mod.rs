@@ -6244,8 +6244,9 @@ impl PeerManager {
         // here: the interface keeps its MTU, so `reload_config` reports it.
         self.set_peer_allowed_ips(new_config.peer_allowed_ips.clone());
         self.set_peer_allowed_ips_v6(new_config.peer_allowed_ips_v6.clone());
-        if new_config.require_exit && !self.require_exit && self.shard_id == 0 {
-            eprintln!("yipd: {}", crate::ctrl_routes::REQUIRE_EXIT_LIMIT);
+        let (now, before) = (new_config.require_exit, self.require_exit);
+        if let Some(news) = crate::ctrl_routes::require_exit_news(now, before, self.shard_id) {
+            eprintln!("yipd: {news}");
         }
         self.set_exit_options(new_config.exit_local.clone(), new_config.require_exit);
         let sync = self.ctrl_route_sync.as_ref();

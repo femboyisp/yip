@@ -2174,7 +2174,7 @@ fn obf_on_ingress_from_server_is_unwrapped_before_on_rdv() {
         kem: None,
         pq_public_key: None,
     };
-    let (mut pm, _sent) = pm_with_mock_rdv(&local, &[peer]);
+    let (mut pm, _sent) = pm_with_mock_rdv(&local, std::slice::from_ref(&peer));
     let psk = [0x66u8; 32];
     pm.set_obf_psk(Some(psk));
     let obf_key = yip_obf::derive_key(&psk);
@@ -2210,6 +2210,12 @@ fn obf_on_ingress_from_server_is_unwrapped_before_on_rdv() {
     ));
     assert_eq!(pm.peers[0].path.candidate(), None);
 
+    // Under the right key, but no message: it proves nothing.
+    let junk = yip_obf::obfuscate(&obf_key, yip_obf::RDV_TYPE, &[0xff; 3], 0)
+        .expect("small test body fits u16");
+    pm.on_udp(mock_server(), &junk, 0);
+    assert!(pm.confirmed_relays.is_empty());
+
     // Right key, right type: recovers the PeerInfo and sets the candidate.
     let wrapped = yip_obf::obfuscate(&obf_key, yip_obf::RDV_TYPE, &plain, 5)
         .expect("small test body fits u16");
@@ -2218,6 +2224,15 @@ fn obf_on_ingress_from_server_is_unwrapped_before_on_rdv() {
         DispatchOut::None
     ));
     assert_eq!(pm.peers[0].path.candidate(), Some(candidate));
+    assert_eq!(pm.confirmed_relays, [mock_server()]);
+    pm.on_udp(mock_server(), &wrapped, 1);
+    assert_eq!(pm.confirmed_relays, [mock_server()], "once");
+
+    // Without the key anybody could have sent it.
+    let (mut pm, _sent) = pm_with_mock_rdv(&local, &[peer]);
+    pm.on_udp(mock_server(), &plain, 0);
+    assert_eq!(pm.peers[0].path.candidate(), Some(candidate));
+    assert!(pm.confirmed_relays.is_empty());
 }
 
 /// (g) With obfuscation OFF, egress to the server and ingress from the

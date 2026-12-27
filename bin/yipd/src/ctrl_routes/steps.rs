@@ -455,6 +455,7 @@ pub(crate) mod tests {
         assert!(main[0].expires);
         assert_eq!(next_expiry(json), Some(59));
         assert_eq!(next_expiry("[]"), None);
+        assert_eq!(next_expiry(r#"[{"expires":0},{"expires":5}]"#), Some(5));
         assert!(read_main("", true).unwrap().is_empty());
         assert!(read_main("Error", true).is_err());
     }
@@ -764,6 +765,7 @@ pub(crate) mod tests {
         assert_eq!(with("30000", "30001").strays, [30001]);
         assert!(!with("30000", "30001").ours);
         assert!(with(r#""priority":0"#, r#""priority":32000"#).local_is_late);
+        assert!(with(r#""priority":0"#, r#""priority":30000"#).local_is_late);
         let masked = with(
             r#""fwmark":"0x790069""#,
             r#""fwmark":"0x790069","fwmask":"0xffff""#,
@@ -797,5 +799,49 @@ pub(crate) mod tests {
                 "route add unreachable ::/0 metric 4294967295 table 31081",
             ]
         );
+    }
+
+    #[test]
+    fn a_device_is_up_by_its_own_flag() {
+        let json = r#"[{"ifname":"eth0","flags":["UP"]},{"ifname":"yip0","flags":["NOARP"]}]"#;
+        assert!(is_up(json, "eth0"));
+        assert!(!is_up(json, DEV) && !is_up(json, "yip1") && !is_up("", DEV));
+    }
+
+    #[test]
+    fn a_table_matches_only_with_every_entry() {
+        let p = table(&[("0.0.0.0/0", BOTH), ("10.0.0.0/8", HOST)]);
+        let mut k = Kernel::default();
+        assert!(!matches(&p, &k.0));
+        for l in [
+            "route add 0.0.0.0/0 dev yip0 scope global table 31081",
+            "route add throw 10.0.0.0/8 scope link table 31081",
+        ] {
+            k.run(l).unwrap();
+            assert!(!matches(&p, &k.0), "{l}");
+        }
+        k.run("route add unreachable 0.0.0.0/0 metric 4294967295 table 31081")
+            .unwrap();
+        assert!(matches(&p, &k.0));
+        let mut host = Host::default();
+        thrown(&mut host, &k.0);
+        assert_eq!(host.thrown, [r("10.0.0.0/8")].into());
+    }
+
+    /// What is around a missing route and is in keeps it: no throw further out
+    /// has to wait.
+    #[test]
+    fn a_throw_does_not_wait_for_what_something_nearer_carries() {
+        let p = table(&[
+            ("10.0.0.0/8", HOST),
+            ("10.5.0.0/16", IN),
+            ("10.5.1.0/24", IN),
+        ]);
+        let mut k = Kernel::default();
+        k.run("route add 10.5.0.0/16 dev yip0 scope global table 31081")
+            .unwrap();
+        let (lines, waiting) = close(&p, &k.0, DEV);
+        assert_eq!(waiting, []);
+        assert_eq!(lines, ["route add throw 10.0.0.0/8 scope link table 31081"]);
     }
 }
