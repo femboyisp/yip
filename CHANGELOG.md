@@ -468,6 +468,7 @@ All notable changes to this project are documented here, following
 
 ### Fixed
 - **Closing a Session Copies No Old Stack Bytes Into It (`yip-crypto`, `bin/yipd`, #616).** Overwriting a session's keys when it closes could copy bytes left on the stack, which may hold an earlier key, into the memory being wiped. The stack is now cleared first, and the crypto worker pool is dropped where it lies.
+- **Packets From a Relay That Then Closes Are Delivered (`bin/yipd`, #616).** Over a TLS relay, packets that arrived together with the close of the connection were read but not passed on.
 - **`yipctl` No Longer Acknowledges Changes That Do Not Happen, Nor Shows Invented Values (`bin/yipd`, `crates/yip-proto`, #559, #560). Breaking.** Each command either does what it says now, or refuses with an error and changes nothing. Values that are not measured show as `unknown` or `n/a`.
   - **Split tunnel (#559).**
     - Traffic the rules keep out of the tunnel is dropped. Nothing routes it out the physical interface (#562).

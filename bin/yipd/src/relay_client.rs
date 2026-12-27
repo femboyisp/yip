@@ -789,14 +789,12 @@ fn pump(
         // de-framed obf'd RelayDeliver envelope to the data plane as ONE
         // datagram send — best-effort, see `send_socketpair`.
         if ready.udp {
-            drain_tls_read(stream, &mut tls_reader, &mut tls_read_buf)?;
-            loop {
-                match tls_reader.next() {
-                    Ok(Some(dg)) => send_socketpair(sock, &dg)?,
-                    Ok(None) => break,
-                    Err(e) => return Err(e),
-                }
+            // What came before a close is still delivered.
+            let read = drain_tls_read(stream, &mut tls_reader, &mut tls_read_buf);
+            while let Some(dg) = tls_reader.next()? {
+                send_socketpair(sock, &dg)?;
             }
+            read?;
         }
 
         // Socketpair-readable: each `recv` is one already-obf'd `RelaySend`
@@ -1681,6 +1679,44 @@ mod tests {
             }
         }
         panic!("no handshake within {limit:?}");
+    }
+
+    /// A relay that closes right after a datagram: the client reads both at
+    /// once, and still passes the datagram on.
+    #[test]
+    fn a_datagram_right_before_the_relay_closes_is_delivered() {
+        let sni = "relay.example.test";
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let obf_key = yip_obf::derive_key(&[42; 32]);
+        let relay = std::thread::spawn(move || {
+            let mut stream = accept_tls(&listener, sni);
+            let deliver = Message::RelayDeliver {
+                src: [4; 16],
+                payload: b"pong".to_vec(),
+            };
+            let mut wire = Vec::new();
+            frame_datagram(&rdv_envelope(&obf_key, &deliver), &mut wire).unwrap();
+            blocking_write_all_tls(&mut stream, &wire);
+        });
+        let (data_plane, sock) = UnixDatagram::pair().unwrap();
+        sock.set_nonblocking(true).unwrap();
+        let (mut stream, poller) = connect_and_handshake(addr, sni, sock.as_raw_fd()).unwrap();
+        // The connection is closed before the client reads anything.
+        relay.join().unwrap();
+        let mut counter = Counter::seeded_now();
+        let node = yip_rendezvous::node_id(&MEMBER_PK);
+        let end = pump(
+            &mut stream,
+            &poller,
+            &sock,
+            &obf_key,
+            node,
+            &mut counter,
+            None,
+        );
+        assert!(end.is_err(), "the close ends the connection");
+        assert_pong(&data_plane, &obf_key);
     }
 
     #[test]
