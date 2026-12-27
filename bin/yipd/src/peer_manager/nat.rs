@@ -803,15 +803,23 @@ impl PeerManager {
         self.nat.direct_upgrade_pending.remove(pk);
     }
 
-    /// The relayed handshake a reopen dropped toward peer `idx`, if its
-    /// attempt has not run out. Taken: it is tried once.
+    /// The relayed handshake a reopen dropped toward peer `idx`, with the
+    /// payload of `reply`, if its attempt has not run out and `reply` opens.
+    /// Anyone can send one that does not: the handshake then stays.
     pub(super) fn nat_take_retired(
         &mut self,
         idx: usize,
+        reply: &[u8],
         now_ms: u64,
-    ) -> Option<Box<super::HandshakingState>> {
-        let r = self.nat.retired.remove(&self.peers[idx].pubkey)?;
-        (now_ms < r.until).then_some(r.hs)
+    ) -> Option<(Box<super::HandshakingState>, Vec<u8>)> {
+        let pk = self.peers[idx].pubkey;
+        let r = self.nat.retired.get_mut(&pk)?;
+        if now_ms >= r.until {
+            self.nat.retired.remove(&pk);
+            return None;
+        }
+        let payload = r.hs.hs.read_reply(reply, now_ms).ok()?;
+        self.nat.retired.remove(&pk).map(|r| (r.hs, payload))
     }
 
     /// Whether a dropped relayed handshake toward peer `idx` is kept.
@@ -1769,15 +1777,7 @@ mod tests {
         let s_addr: SocketAddr = "198.51.100.60:51820".parse().unwrap();
 
         // L looks S up and starts toward it.
-        let _ = pm_l.on_udp(
-            mock_server(),
-            &rdv_bytes(&Message::PeerInfo {
-                node: node_id(&small.public),
-                reflexive: s_addr,
-                record: None,
-            }),
-            0,
-        );
+        let _ = pm_l.on_udp(mock_server(), &peer_info(&ca, &small, s_addr, vec![]), 0);
         let l_init = tick_init_to(&mut pm_l, 1, s_addr).expect("the looker starts");
         // The relay gives S the looker's observations.
         let o = peer_obs_msg(&ca, &large, &[], 3);
@@ -2135,11 +2135,7 @@ mod tests {
         assert!(tick_init_to(&mut pm_s, 0, l_signed).is_some());
         let _ = pm_l.on_udp(
             mock_server(),
-            &rdv_bytes(&Message::PeerInfo {
-                node: node_id(&small.public),
-                reflexive: s_addr,
-                record: None,
-            }),
+            &peer_info(peer_ca, &small, s_addr, vec![]),
             0,
         );
         let l_init = tick_init_to(&mut pm_l, 0, s_addr).expect("the larger key punches too");
@@ -2318,15 +2314,7 @@ mod tests {
 
         // L comes online (its own clock starts at 0) and looks S up: it
         // starts toward S, and the relay gives S its observations.
-        let _ = pm_l.on_udp(
-            mock_server(),
-            &rdv_bytes(&Message::PeerInfo {
-                node: node_id(&small.public),
-                reflexive: s_addr,
-                record: None,
-            }),
-            0,
-        );
+        let _ = pm_l.on_udp(mock_server(), &peer_info(&ca, &small, s_addr, vec![]), 0);
         let l_init = tick_init_to(&mut pm_l, 1, s_addr).expect("L starts");
         let o = peer_obs_msg(&ca, &large, &[], 3);
         let _ = pm_s.on_udp(mock_server(), &obs_bytes(l_seen, o.clone()), now + 1);
@@ -2883,6 +2871,8 @@ mod tests {
         let mut next = None;
         for round in 0..4u64 {
             ts = newer_ts(ts);
+            // As if the pause between two rekeys had passed.
+            pm_l.peers[0].last_rekey_init_ms = None;
             let init = crafted_init(&small, &large.public, ts, &ca, None);
             let direct = round % 2 == 0;
             let out = if direct {
@@ -3056,7 +3046,7 @@ mod tests {
         let (mut pm_s, mut pm_l, small, large) = mesh_pair(&ca, &ca);
         pm_l.set_num_shards(2);
         let now = relayed_session(&mut pm_s, &mut pm_l, &small, &large);
-        let epochs = |pm_l: &mut PeerManager| -> Vec<crate::sharding::SessionEpochMsg> {
+        let epochs = |pm_l: &mut PeerManager| -> Vec<Box<crate::sharding::SessionEpochMsg>> {
             pm_l.drain_shard_msgs()
                 .filter_map(|m| match m {
                     ShardMsg::SessionEpoch(e) => Some(e),
@@ -4853,7 +4843,7 @@ mod tests {
         pm.nat_retired_resends_due(t + super::super::HANDSHAKE_RETRY_MS);
         assert!(pm.tick_egress.is_empty());
         // nat_take_retired at exact until -> None
-        assert!(pm.nat_take_retired(0, 5_000).is_none());
+        assert!(pm.nat_take_retired(0, &[], 5_000).is_none());
 
         // drain_spray: caps at SPRAY_PER_TICK (kills `<` -> `<=` and `+=` -> `*=`),
         // and skips Established peers even if stage == Punching (kills `&&` -> `||`)
@@ -5135,7 +5125,7 @@ mod tests {
         pm_rn.peers[0].endpoint = Some(ep);
         let next_dp = fake_established_dataplane(7777, ep);
         if let PeerSessionState::Established(ref mut epochs) = pm_rn.peers[0].state {
-            epochs.install_next(Box::new(next_dp), [0u8; 32], Vec::new(), 200);
+            epochs.install_next(Box::new(next_dp), [0u8; 32], Vec::new(), None, 200);
         }
         pm_rn.peers[0].next_path = Some(super::super::NextPath {
             conn_tag: 8888, // mismatched with 7777
@@ -5210,7 +5200,7 @@ mod tests {
         };
         let next_tag = resp_dp.conn_tag();
         if let PeerSessionState::Established(ref mut epochs) = pm_b.peers[0].state {
-            epochs.install_next(Box::new(resp_dp), [0u8; 32], Vec::new(), 200);
+            epochs.install_next(Box::new(resp_dp), [0u8; 32], Vec::new(), None, 200);
         }
         pm_b.by_tag.insert(next_tag, 0);
         pm_b.peers[0].next_path = Some(super::super::NextPath {
@@ -5504,11 +5494,7 @@ mod tests {
         // 2. When `PeerCandidate` arrives with the peer's direct address,
         //    `on_rdv` returns `DispatchOut::Udp` directly (NOT stuck in `tick_egress`
         //    which `tick_dispatch` wipes!).
-        let cand = rdv_bytes(&yip_rendezvous::Message::PeerInfo {
-            node: node_id(&peer_kp.public),
-            reflexive: ep,
-            record: None,
-        });
+        let cand = peer_info(&ca, &peer_kp, ep, vec![]);
         let init_dgs: Vec<EgressDatagram> = match pm.on_rdv(mock_server(), &cand, 1_050) {
             DispatchOut::Udp(dgs) => dgs.iter().filter(|d| d.dst == ep).cloned().collect(),
             _ => panic!("expected DispatchOut::Udp from on_rdv"),

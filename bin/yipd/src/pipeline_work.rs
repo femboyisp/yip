@@ -11,8 +11,33 @@ use yip_io::poll::EgressDatagram;
 use yip_transport::fec::{FecEncoder, FecScratchArena};
 use yip_transport::{FlowClass, FlowParams};
 use yip_wire::Codec;
+use zeroize::Zeroize;
 
 use crate::wire_glue;
+
+/// Length of the AEAD tag a sealed packet ends with.
+const AEAD_TAG_LEN: usize = 16;
+
+/// A copy of `bytes` with room for the AEAD tag already reserved, so
+/// sealing it in place never reallocates (which would free a buffer still
+/// holding plaintext).
+fn copy_with_tag_room(bytes: &[u8]) -> Vec<u8> {
+    let mut v = Vec::with_capacity(bytes.len() + AEAD_TAG_LEN);
+    v.extend_from_slice(bytes);
+    v
+}
+
+/// Put `bytes` in `scratch`, in place of what it held, with room for the
+/// tag. A buffer that is too small is wiped and replaced.
+fn fill_scratch(scratch: &mut Vec<u8>, bytes: &[u8]) {
+    if scratch.capacity() < bytes.len() + AEAD_TAG_LEN {
+        scratch.zeroize();
+        *scratch = copy_with_tag_room(bytes);
+    } else {
+        scratch.clear();
+        scratch.extend_from_slice(bytes);
+    }
+}
 
 /// Result of worker-side inbound processing for one datagram in a [`Batch`].
 #[derive(Debug, Clone, Copy)]
@@ -167,8 +192,7 @@ fn process_inbound(
         // Open into scratch first so that on AEAD failure (e.g. previous-epoch
         // or fallback-step packet), `bufs[item.buf_idx]` still holds the intact
         // wire datagram for `PeerManager::on_udp` fallback.
-        work.seal_scratch.clear();
-        work.seal_scratch.extend_from_slice(parts.data);
+        fill_scratch(&mut work.seal_scratch, parts.data);
         if let Ok(pt_len) =
             item.recv_cipher
                 .open_in_place(wire_counter, &mut work.seal_scratch, ct_len)
@@ -197,7 +221,7 @@ fn process_outbound_framed(batch: &mut Batch, work: &mut PipelineBatchWork) {
         let mut fec_arena = arena_cell.borrow_mut();
         for item in work.outbound.drain(..) {
             let pt_len = item.clamped_syn.as_deref().map_or(item.pt_len, <[u8]>::len);
-            let expected_ct_len = pt_len + 16;
+            let expected_ct_len = pt_len + AEAD_TAG_LEN;
             // Fast path: single-symbol, zero-repair packets bypass FecEncoder
             // and seal directly into the egress datagram buffer at offset 28
             // (`[type:1][masked_header:15][wire_counter:8][ct_len:4][ct][tag:8]`),
@@ -246,8 +270,7 @@ fn process_outbound_framed(batch: &mut Batch, work: &mut PipelineBatchWork) {
                 Some(s) => s,
                 None => &batch.bufs[item.buf_idx][..item.pt_len],
             };
-            work.seal_scratch.clear();
-            work.seal_scratch.extend_from_slice(inner);
+            fill_scratch(&mut work.seal_scratch, inner);
             work.seal_scratch.resize(expected_ct_len, 0);
             let Ok(ct_len) =
                 item.cipher
@@ -864,5 +887,62 @@ mod tests {
         );
         assert_eq!(fates[0], fates[2]);
         assert_eq!(fates[1], fates[3]);
+    }
+}
+
+#[cfg(test)]
+mod scratch_tests {
+    use super::*;
+
+    /// Seal a packet of `len` bytes that takes the FEC path.
+    fn seal(work: &mut PipelineBatchWork, len: usize) {
+        let mut batch = Batch::new();
+        batch.count = 1;
+        work.outbound.push(OutboundWorkItem {
+            buf_idx: 0,
+            pt_len: len,
+            clamped_syn: Some(vec![7; len]),
+            wire_counter: 42,
+            dst: "127.0.0.1:41000".parse().unwrap(),
+            conn_tag: 1,
+            data_type: 2,
+            class: FlowClass::Default,
+            object_id: 7,
+            repair: 1,
+            params: FlowParams {
+                symbol_size: 1200,
+                initial_repair_ratio: 0.0,
+                deadline: std::time::Duration::from_millis(10),
+                arq: false,
+            },
+            codec: Codec::new([1; 16], [2; 16]),
+            cipher: Arc::new(ChaCha20Poly1305Cipher::new([7; 32])),
+            df_clear: false,
+        });
+        process_outbound(&mut batch, work);
+        assert!(!batch.egress.is_empty());
+    }
+
+    /// A packet that fits the scratch buffer only without its tag must not
+    /// make the buffer grow once the packet is in it.
+    #[test]
+    fn the_scratch_buffer_grows_before_the_copy() {
+        let mut work = PipelineBatchWork::new();
+        seal(&mut work, 1000);
+        assert_eq!(work.seal_scratch.capacity(), 2048);
+        seal(&mut work, 2040);
+        assert_eq!(work.seal_scratch.capacity(), 2040 + 16);
+    }
+
+    #[test]
+    fn a_filled_buffer_does_not_move_for_the_tag() {
+        let mut scratch = Vec::with_capacity(2048);
+        for len in [2032, 2033, 2048, 9000, 10] {
+            fill_scratch(&mut scratch, &vec![7; len]);
+            assert_eq!(scratch, vec![7; len]);
+            let at = scratch.as_ptr();
+            scratch.resize(len + AEAD_TAG_LEN, 0);
+            assert_eq!(scratch.as_ptr(), at, "moved at {len}");
+        }
     }
 }

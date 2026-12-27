@@ -588,7 +588,11 @@ pub struct DataPlane {
     /// Anti-replay sliding window for inbound control frames (#207).
     pub ctrl_replay: yip_crypto::ReplayWindow,
     transport: Transport,
-    codec: Codec,
+    /// Frames what this side sends; the peer's `recv_codec`.
+    send_codec: Codec,
+    /// Opens what the peer sends. Its keys are not `send_codec`'s, so a
+    /// datagram of this side's own that comes back does not authenticate.
+    recv_codec: Codec,
     conn_tag: u64,
     l2: bool,
     /// This (single) peer's UDP endpoint, stamped as `dst` on every egress
@@ -610,6 +614,8 @@ pub struct DataPlane {
 
     // Feedback / log timers (mirror what ingress thread holds in tunnel.rs).
     last_feedback_ms: u64,
+    /// See [`Self::keepalive_now`].
+    keepalive_wanted: bool,
     /// When this session last sent or received DATA (not control: counting
     /// control would let two idle peers keep each other's feedback going).
     last_traffic_ms: u64,
@@ -1012,7 +1018,8 @@ impl DataPlane {
     ///
     /// The wire codec keys are derived from the same channel-binding sub-keys
     /// that were derived during the handshake (`established.auth_key` /
-    /// `established.hp_key`), so both peers end up with the same codec.
+    /// `established.hp_key`) and the data keys, so each side's receive codec
+    /// is the other's send codec.
     ///
     /// `peer_addr` is this (single) peer's UDP endpoint; it is stamped as
     /// `dst` on every egress datagram this `DataPlane` produces.
@@ -1022,7 +1029,7 @@ impl DataPlane {
     /// `1200` (byte-identical to the pre-3c.1 hardcode); QUIC mode (3c.1
     /// Tasks 4/5) will pass a different value.
     pub fn new(
-        established: Established,
+        mut established: Established,
         conn_tag: u64,
         mode: TunnelMode,
         peer_addr: SocketAddr,
@@ -1033,6 +1040,8 @@ impl DataPlane {
         let hp_key = established.hp_key;
         let raw_send_key = established.raw_send_key;
         let raw_recv_key = established.raw_recv_key;
+        established.raw_send_key.zeroize();
+        established.raw_recv_key.zeroize();
         let send_cipher = Arc::new(ChaCha20Poly1305Cipher::new(*established.session.send_key()));
         let recv_cipher = Arc::new(ChaCha20Poly1305Cipher::new(*established.session.recv_key()));
         let mut ctrl_codec = established.ctrl_codec;
@@ -1042,7 +1051,12 @@ impl DataPlane {
             established.session.send_key(),
             established.session.recv_key(),
         );
-        let codec = Codec::new(auth_key, hp_key);
+        let codec = |data_key: &[u8; 32]| {
+            let (auth, hp) = wire_glue::derive_direction_keys(&auth_key, &hp_key, data_key);
+            Codec::new(auth, hp)
+        };
+        let send_codec = codec(established.session.send_key());
+        let recv_codec = codec(established.session.recv_key());
         Self {
             counters: Arc::default(),
             session: established.session,
@@ -1063,7 +1077,8 @@ impl DataPlane {
             local_mtu_lookup: yip_io::local_mtu::interface_mtu_toward,
             local_mtu_enabled: true,
             local_mtu_via: None,
-            codec,
+            send_codec,
+            recv_codec,
             conn_tag,
             l2: matches!(mode, TunnelMode::L2Tap),
             peer_addr,
@@ -1077,6 +1092,7 @@ impl DataPlane {
             mac_table: MacTable::new(DEFAULT_MAC_TABLE_CAPACITY, DEFAULT_MAC_TABLE_TTL_MS),
             last_loss_report_high: 0,
             last_feedback_ms: 0,
+            keepalive_wanted: false,
             last_traffic_ms: 0,
             last_sweep_ms: 0,
             obf_on,
@@ -1176,7 +1192,7 @@ impl DataPlane {
             Some((&t, wire))
                 if t == PacketType::Data as u8 || t == PacketType::SteeredData as u8 =>
             {
-                self.codec.names_conn_tag(wire, self.conn_tag)
+                self.recv_codec.names_conn_tag(wire, self.conn_tag)
             }
             _ => true,
         }
@@ -1786,7 +1802,13 @@ impl DataPlane {
 
     /// Whether an idle session's keepalive is due.
     fn keepalive_due(&self, now_ms: u64) -> bool {
-        now_ms.saturating_sub(self.last_feedback_ms) >= self.keepalive_gap()
+        self.keepalive_wanted
+            || now_ms.saturating_sub(self.last_feedback_ms) >= self.keepalive_gap()
+    }
+
+    /// Send a keepalive with the next tick, whenever the last one went.
+    pub(crate) fn keepalive_now(&mut self) {
+        self.keepalive_wanted = true;
     }
 
     /// The time from the last feedback or keepalive to the next keepalive.
@@ -2011,7 +2033,7 @@ impl DataPlane {
             object_id,
             repair,
             params,
-            codec: self.codec,
+            codec: self.send_codec,
             cipher: Arc::clone(&self.send_cipher),
         })
     }
@@ -2019,7 +2041,11 @@ impl DataPlane {
     /// Snapshot of keys and symbol sizes needed by inbound pipeline workers.
     pub fn inbound_worker_keys(&self) -> (Codec, Arc<ChaCha20Poly1305Cipher>, bool) {
         let current_phase = self.session.recv_step() & 1 == 1;
-        (self.codec, Arc::clone(&self.recv_cipher), current_phase)
+        (
+            self.recv_codec,
+            Arc::clone(&self.recv_cipher),
+            current_phase,
+        )
     }
 
     fn seal_and_frame(
@@ -2101,7 +2127,7 @@ impl DataPlane {
             &mut self.retx_buf_pool,
             &mut self.egress_pool,
             &mut self.wire_payload_scratch,
-            &self.codec,
+            &self.send_codec,
             self.conn_tag,
             self.l2,
             self.peer_addr,
@@ -2127,7 +2153,7 @@ impl DataPlane {
         let retx_buf_pool = &mut self.retx_buf_pool;
         let egress_pool = &mut self.egress_pool;
         let wire_payload_scratch = &mut self.wire_payload_scratch;
-        let codec = &self.codec;
+        let codec = &self.send_codec;
         let conn_tag = self.conn_tag;
         let peer_addr = self.peer_addr;
         let df_clear = self.egress_df_clear;
@@ -2364,7 +2390,7 @@ impl DataPlane {
                 let wire = &dg[1..];
 
                 // Deframe (auth + header-deprotect). On failure, drop the packet.
-                let frame = match self.codec.deframe_borrowed(wire) {
+                let frame = match self.recv_codec.deframe_borrowed(wire) {
                     Ok(f) => f,
                     Err(_) => {
                         self.counters
@@ -2847,7 +2873,7 @@ impl DataPlane {
                     for sym in &repair_syms {
                         let frame =
                             wire_glue::symbol_to_frame(self.conn_tag, sym, wire_counter, cls);
-                        let dg_bytes = self.codec.frame(&frame);
+                        let dg_bytes = self.send_codec.frame(&frame);
                         let mut pkt = Vec::with_capacity(1 + dg_bytes.len());
                         pkt.push(self.data_type(now_ms) as u8);
                         pkt.extend_from_slice(&dg_bytes);
@@ -3160,7 +3186,7 @@ impl DataPlane {
         // ── periodic feedback emission ─────────────────────────────────────────
         let since_feedback = now_ms.saturating_sub(self.last_feedback_ms);
         let quiet = !self.is_active(now_ms) && since_feedback < self.keepalive_gap();
-        if since_feedback < self.feedback_interval_ms || quiet {
+        if !self.keepalive_wanted && (since_feedback < self.feedback_interval_ms || quiet) {
             // Check if PLPMTUD has an in-band probe to emit between feedback ticks
             let (probing, probe) = if self.symbol_pinned {
                 (None, None)
@@ -3766,6 +3792,7 @@ impl DataPlane {
 
     /// Construct and seal a `ControlFrame::Feedback` packet into `tick_scratch`.
     fn emit_feedback_into_scratch(&mut self, now_ms: u64) -> bool {
+        self.keepalive_wanted = false;
         self.last_feedback_ms = now_ms;
         self.roll_early_keepalive(now_ms);
         // Re-roll the interval for the NEXT emission (3a's stored-jittered-interval
@@ -3977,6 +4004,11 @@ impl Drop for DataPlane {
             pool.shutdown();
         }
         self.set_df_clear(false);
+        // The session, its ciphers and the control codec wipe their own.
+        self.raw_send_key.zeroize();
+        self.raw_recv_key.zeroize();
+        self.auth_key.zeroize();
+        self.hp_key.zeroize();
     }
 }
 

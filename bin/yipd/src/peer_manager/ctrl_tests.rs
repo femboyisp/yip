@@ -786,9 +786,9 @@ fn shard_0_forwards_what_it_vetted_and_workers_do_not() {
     let file = sealed_file(&cache_path);
     cache.save(&file.path, &file.seal).unwrap();
 
-    for (shard, forwards) in [(0, true), (1, false)] {
+    for (shards, shard, forwards) in [(2, 0, true), (2, 1, false), (1, 0, false)] {
         let mut pm = plain_pm();
-        pm.set_num_shards(2);
+        pm.set_num_shards(shards);
         pm.set_shard_id(shard);
         pm.set_ctrl_sync(Some(offline_client(Some(sealed_file(&cache_path)))));
         assert_eq!(pm.poll_ctrl_sync(), 1);
@@ -797,7 +797,7 @@ fn shard_0_forwards_what_it_vetted_and_workers_do_not() {
             .shard_msgs
             .iter()
             .any(|m| matches!(m, crate::sharding::ShardMsg::NetmapDelta(_)));
-        assert_eq!(sent, forwards, "shard {shard}");
+        assert_eq!(sent, forwards, "shard {shard} of {shards}");
     }
     let _ = std::fs::remove_dir_all(dir);
 }

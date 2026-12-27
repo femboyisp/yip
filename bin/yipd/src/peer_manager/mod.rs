@@ -171,7 +171,7 @@ const PEER_STATS_DIRTY_MS: u64 = 100;
 /// never complete. Retransmitting the *same* `Init` keeps our ephemeral
 /// matching the responder's cached session, so ordinary handshake-packet loss
 /// is overcome by retransmission rather than wedging the peer permanently.
-const HANDSHAKE_TOTAL_MS: u64 = 90_000;
+pub(crate) const HANDSHAKE_TOTAL_MS: u64 = 90_000;
 
 /// How often (ms) we re-emit `register(local_node_id)` to the rendezvous
 /// server so it keeps our reflexive UDP binding fresh (only when a rendezvous
@@ -208,7 +208,17 @@ const MAX_GOSSIP_TARGETS: usize = 4;
 /// datagram. `Membership::on_gossip` bounds the size of each, so this bounds
 /// what one request can cost (at most 64 KB). Records left out are asked for
 /// again after the next digest.
-const MAX_GOSSIP_REPLIES: usize = 32;
+const MAX_GOSSIP_REPLIES: usize = crate::membership::MAX_GOSSIP_REPLIES;
+
+/// Minimum interval (ms) between accepted fresh rekey Inits from an already
+/// `Established` peer. Scaled down proportionally in tests that override
+/// `rekey_interval_ms`.
+const MIN_PEER_REKEY_INTERVAL_MS: u64 = 5_000;
+
+/// Per-peer token bucket for inbound gossip messages (burst 40, refill 8/sec).
+/// The burst holds a whole answer of [`MAX_GOSSIP_REPLIES`] messages.
+const GOSSIP_PEER_BURST: u32 = 40;
+const GOSSIP_PEER_REFILL_PER_SEC: u64 = 8;
 
 /// Cap on the bounded inbound `CTRL_SUBTAG_MDNS` queue held on `PeerManager`
 /// between `on_udp` ingress and the Task 3 mDNS reflector drain.
@@ -417,6 +427,11 @@ struct Peer {
     /// resends `cached_resp` — the cold-start dedup path — rather than being
     /// misclassified as a rekey round or dropped as a replay.
     cached_resp_init_eph: Option<[u8; 32]>,
+    /// When `cached_resp` was recorded; expired after `HANDSHAKE_TOTAL_MS`.
+    cached_resp_at_ms: Option<u64>,
+    /// Source address of the direct Init that produced `cached_resp` (`None`
+    /// for relayed Inits). Direct repeats are only answered to this address.
+    cached_resp_src: Option<SocketAddr>,
     /// #34 anti-replay: the greatest TAI64N label (`handshake::parse_init_payload`'s
     /// `ts`) accepted in a session-building Init from this peer — i.e. one
     /// that either admitted a cold-start (`Idle`/`Handshaking` → `Established`)
@@ -442,6 +457,15 @@ struct Peer {
     /// so a replay of an accepted Init gains nothing from its cookie. Never
     /// reset, like `last_accepted_init_ts`.
     last_cookie_issued_ms: Option<u64>,
+    /// The newest timestamp among this peer's Inits that lost the tie to our
+    /// own attempt: moves into `last_accepted_init_ts` when ours completes,
+    /// and counts for nothing before.
+    glare_init_ts: Option<[u8; 12]>,
+    /// The greatest label of any Init this peer sent that reached us, accepted
+    /// or not. Only an Init newer than all of them may end a session over its
+    /// certificate ([`PeerManager::judge_init`]); it admits nothing and
+    /// refuses nothing. Kept across `drop_session` like the label above.
+    last_seen_init_ts: Option<[u8; 12]>,
     /// The `not_after` expiration timestamp (wall-clock seconds) of the CA-signed
     /// certificate presented by the peer when it was admitted during handshake.
     /// Used by the periodic cert-liveness sweep as a fallback while gossip
@@ -488,6 +512,13 @@ struct Peer {
     /// When we last emitted a `lookup` for this peer (debounces `NeedLookup`);
     /// `None` until the first lookup is sent.
     last_lookup_ms: Option<u64>,
+    /// When we last emitted a proactive handshake in response to `RdvEvent::PunchTo`.
+    last_punch_to_ms: Option<u64>,
+    /// When we last accepted a fresh rekey Init from this peer while `Established`.
+    last_rekey_init_ms: Option<u64>,
+    /// Per-peer gossip rate-limiter token bucket.
+    gossip_tokens: u32,
+    gossip_refill_ms: u64,
     /// Which relays hold this peer and which one its relayed egress uses
     /// (#386); see [`relay::RelayTrack`].
     relay_track: relay::RelayTrack,
@@ -545,6 +576,37 @@ fn configured_alias(peer: &PeerConfig) -> Option<&str> {
 /// The DNS label an alias or a controller's name for a peer gives, if any.
 fn label_of(name: &str) -> Option<String> {
     validate_label(name).ok().or_else(|| sanitize_label(name))
+}
+
+impl Peer {
+    /// The reply is not needed again. The Init it answered is remembered: a
+    /// repeat of it is dropped in silence, not taken for a stale one.
+    pub(super) fn clear_cached_resp(&mut self) {
+        self.cached_resp = None;
+        self.cached_resp_at_ms = None;
+        self.cached_resp_src = None;
+    }
+
+    pub(super) fn allow_gossip(&mut self, now_ms: u64) -> bool {
+        let elapsed_ms = now_ms.saturating_sub(self.gossip_refill_ms);
+        if elapsed_ms > 0 {
+            let added =
+                u32::try_from(elapsed_ms.saturating_mul(GOSSIP_PEER_REFILL_PER_SEC) / 1_000)
+                    .unwrap_or(u32::MAX);
+            if added > 0 {
+                self.gossip_tokens = self
+                    .gossip_tokens
+                    .saturating_add(added)
+                    .min(GOSSIP_PEER_BURST);
+                self.gossip_refill_ms = now_ms;
+            }
+        }
+        if self.gossip_tokens == 0 {
+            return false;
+        }
+        self.gossip_tokens -= 1;
+        true
+    }
 }
 
 /// Multi-peer router/demuxer + lazy in-loop handshake driver.
@@ -661,6 +723,9 @@ pub struct PeerManager {
     ca_keys_configured: bool,
     /// `now_ms` of the latest tick: the clock relay status ages are read on.
     last_tick_ms: u64,
+    /// Global token bucket for `RdvEvent::PunchTo` unsolicited punch probes.
+    punch_to_tokens: u32,
+    punch_to_refill_ms: u64,
     /// The mesh membership directory (2c), or `None` for a pure-2a/2b
     /// deployment. When `None`, every membership branch is skipped and the
     /// manager behaves byte-identically to 2a/2b: no cert is presented or
@@ -844,10 +909,17 @@ pub struct PeerManager {
     num_shards: usize,
     /// The wire transport this daemon was started with (#559).
     transport_mode: crate::config::TransportMode,
+    /// See [`PeerManager::take_proven_sender`].
+    proven_sender: Option<[u8; 32]>,
     /// Number of dedicated parallel crypto worker threads.
     pub crypto_workers: usize,
-    /// Newly established session epochs queued for cross-shard broadcast.
-    new_epochs: Vec<crate::sharding::SessionEpochMsg>,
+    /// Newly established session epochs queued for cross-shard broadcast:
+    /// see [`Self::share_epoch`].
+    #[expect(
+        clippy::vec_box,
+        reason = "a boxed message leaves no copy behind when the queue moves it"
+    )]
+    new_epochs: Vec<Box<crate::sharding::SessionEpochMsg>>,
     /// Messages for every other shard.
     shard_msgs: Vec<crate::sharding::ShardMsg>,
     /// Time the system has spent suspended, as every epoch's key steps count
@@ -1380,10 +1452,14 @@ impl PeerManager {
                 pending_tun: Vec::new(),
                 cached_resp: None,
                 cached_resp_init_eph: None,
+                cached_resp_at_ms: None,
+                cached_resp_src: None,
                 last_accepted_init_ts: None,
                 last_retarget_ts: None,
                 retarget_to: None,
                 last_cookie_issued_ms: None,
+                glare_init_ts: None,
+                last_seen_init_ts: None,
                 admitted_cert_not_after: None,
                 is_static: true,
                 configured_endpoint: p.endpoint.is_some(),
@@ -1394,6 +1470,10 @@ impl PeerManager {
                 confirmed_endpoint: p.endpoint,
                 roam: roam::RoamState::default(),
                 last_lookup_ms: None,
+                last_punch_to_ms: None,
+                last_rekey_init_ms: None,
+                gossip_tokens: GOSSIP_PEER_BURST,
+                gossip_refill_ms: 0,
                 relay_track: relay::RelayTrack::default(),
                 next_path: None,
                 session_obf_key: None,
@@ -1445,6 +1525,8 @@ impl PeerManager {
             relay_list_no_ca_logged: false,
             ca_keys_configured: false,
             last_tick_ms: 0,
+            punch_to_tokens: 16,
+            punch_to_refill_ms: 0,
             has_membership: membership.is_some(),
             dial_candidates: HashMap::new(),
             reflexive: crate::reflexive::ReflexiveTracker::new(),
@@ -1516,6 +1598,7 @@ impl PeerManager {
             shard_id: 0,
             num_shards: 1,
             transport_mode: crate::config::TransportMode::RawUdp,
+            proven_sender: None,
             crypto_workers: 0,
             new_epochs: Vec::new(),
             shard_msgs: Vec::new(),
@@ -1621,6 +1704,7 @@ impl PeerManager {
         for (pubkey, addr) in roots {
             mgr.admit_member(pubkey, vec![addr], 0);
         }
+        mgr.reconcile_v4_owners();
         mgr.rebuild_name_table();
         mgr
     }
@@ -1745,10 +1829,14 @@ impl PeerManager {
             pending_tun: Vec::new(),
             cached_resp: None,
             cached_resp_init_eph: None,
+            cached_resp_at_ms: None,
+            cached_resp_src: None,
             last_accepted_init_ts: None,
             last_retarget_ts: None,
             retarget_to: None,
             last_cookie_issued_ms: None,
+            glare_init_ts: None,
+            last_seen_init_ts: None,
             admitted_cert_not_after: None,
             is_static: false,
             configured_endpoint: false,
@@ -1759,6 +1847,10 @@ impl PeerManager {
             confirmed_endpoint: None,
             roam: roam::RoamState::default(),
             last_lookup_ms: None,
+            last_punch_to_ms: None,
+            last_rekey_init_ms: None,
+            gossip_tokens: GOSSIP_PEER_BURST,
+            gossip_refill_ms: 0,
             relay_track: relay::RelayTrack::default(),
             next_path: None,
             session_obf_key: None,
@@ -5033,6 +5125,12 @@ impl PeerManager {
     /// Set total worker shards count for multi-queue worker scaling.
     pub fn set_num_shards(&mut self, num_shards: usize) {
         self.num_shards = num_shards.max(1);
+        if self.num_shards > 1 && self.shard_id == 0 && !self.route_table_v4.ctrl_yield().is_empty()
+        {
+            self.shard_msgs.push(crate::sharding::ShardMsg::CtrlYieldV4(
+                std::sync::Arc::clone(self.route_table_v4.ctrl_yield()),
+            ));
+        }
     }
 
     /// Set current worker shard id for multi-queue worker scaling.
@@ -5065,7 +5163,8 @@ impl PeerManager {
     }
 
     /// Drain newly established session epochs for cross-shard broadcast.
-    pub fn drain_new_epochs(&mut self) -> Vec<crate::sharding::SessionEpochMsg> {
+    #[expect(clippy::vec_box, reason = "see `new_epochs`")]
+    pub fn drain_new_epochs(&mut self) -> Vec<Box<crate::sharding::SessionEpochMsg>> {
         std::mem::take(&mut self.new_epochs)
     }
 
@@ -5095,15 +5194,27 @@ impl PeerManager {
             .push(crate::sharding::ShardMsg::ConfigReload(reload));
     }
 
-    /// Queue a session epoch for the other shards. On a sharded shard 0 it
-    /// joins the ordered peer-table stream (`shard_msgs`), behind any
-    /// removal or reload queued before it; it goes out at the next send,
-    /// which follows each handshake at once.
-    fn share_epoch(&mut self, msg: crate::sharding::SessionEpochMsg) {
+    /// Queue a session epoch for the other shards, in place of any older one
+    /// for the same peer at the same stage: however late the queue is drained,
+    /// it holds at most one confirmed and one unconfirmed epoch per peer. On a
+    /// sharded shard 0 it joins the ordered peer-table stream (`shard_msgs`),
+    /// behind any removal or reload queued before it; it goes out at the next
+    /// send, which follows each handshake at once. Only called when there are
+    /// other shards, since nothing else drains it.
+    fn share_epoch(&mut self, msg: Box<crate::sharding::SessionEpochMsg>) {
         if self.shard_id == 0 && self.num_shards > 1 {
+            self.shard_msgs.retain(|m| {
+                !matches!(
+                    m,
+                    crate::sharding::ShardMsg::SessionEpoch(old)
+                        if old.peer_pk == msg.peer_pk && old.confirmed == msg.confirmed
+                )
+            });
             self.shard_msgs
                 .push(crate::sharding::ShardMsg::SessionEpoch(msg));
         } else {
+            self.new_epochs
+                .retain(|m| m.peer_pk != msg.peer_pk || m.confirmed != msg.confirmed);
             self.new_epochs.push(msg);
         }
     }
@@ -5111,6 +5222,9 @@ impl PeerManager {
     /// Give the other shards a rekey's new epoch to receive under, before the
     /// peer is known to have switched to it.
     pub(crate) fn record_next_epoch(&mut self, idx: usize) {
+        if self.num_shards <= 1 {
+            return;
+        }
         let peer_pk = self.peers[idx].pubkey;
         let cert_routes_v4 = self.route_table_v4.cert_routes_for(&peer_pk);
         let withheld = self.route_table_v4.cert_withheld(&peer_pk);
@@ -5209,6 +5323,7 @@ impl PeerManager {
             _ => false,
         };
         if promoted {
+            self.peers[idx].clear_cached_resp();
             self.follow_next_path(idx, direct, now_ms);
         }
     }
@@ -5334,19 +5449,19 @@ impl PeerManager {
                 epochs
                     .current_mut()
                     .set_shard(self.shard_id, self.num_shards);
+                let cert_routes_v4 = self.route_table_v4.cert_routes_for(&peer_pk);
+                let withheld = self.route_table_v4.cert_withheld(&peer_pk);
+                let mut msg = epoch_msg(
+                    peer_pk,
+                    epochs.current_mut(),
+                    endpoint,
+                    true,
+                    relay,
+                    (cert_routes_v4, withheld),
+                );
+                msg.confirmed_endpoint = self.peers[idx].confirmed_endpoint;
+                self.share_epoch(msg);
             }
-            let cert_routes_v4 = self.route_table_v4.cert_routes_for(&peer_pk);
-            let withheld = self.route_table_v4.cert_withheld(&peer_pk);
-            let mut msg = epoch_msg(
-                peer_pk,
-                epochs.current_mut(),
-                endpoint,
-                true,
-                relay,
-                (cert_routes_v4, withheld),
-            );
-            msg.confirmed_endpoint = self.peers[idx].confirmed_endpoint;
-            self.share_epoch(msg);
             // A fresh epoch supersedes any pending teardown for the old session.
             self.shard_msgs.retain(
                 |m| !matches!(m, crate::sharding::ShardMsg::SessionDropped(pk) if *pk == peer_pk),
@@ -5362,6 +5477,39 @@ impl PeerManager {
             )
             .ok();
             self.peers[idx].daita_engine = engine;
+        }
+    }
+
+    /// The peer that the last datagram given to [`PeerManager::on_udp`]
+    /// proved to come from, if it did: it opened under a session's
+    /// keys and was not a repeat, or it was a handshake accepted as new. For
+    /// the transports whose connections do not say who the peer is.
+    pub fn take_proven_sender(&mut self) -> Option<[u8; 32]> {
+        self.proven_sender.take()
+    }
+
+    /// Reach the peer `pubkey` at `addr` from now on: the TLS transport,
+    /// where an address only names a peer's stream.
+    pub(crate) fn bind_peer_endpoint(&mut self, pubkey: &[u8; 32], addr: SocketAddr) {
+        let Some(idx) = self.index_of_pubkey(pubkey) else {
+            return;
+        };
+        self.set_endpoint(idx, Some(addr));
+        if let PeerSessionState::Established(epochs) = &mut self.peers[idx].state {
+            epochs.set_peer_addr(addr);
+        }
+    }
+
+    /// A stream to the peer `pubkey` just came up in place of one that broke.
+    /// The other end sends nothing on it until it has heard from us there, so
+    /// say something now, not at the next keepalive.
+    pub(crate) fn stream_up(&mut self, pubkey: &[u8; 32]) {
+        let Some(idx) = self.index_of_pubkey(pubkey) else {
+            return;
+        };
+        if let PeerSessionState::Established(epochs) = &mut self.peers[idx].state {
+            epochs.current_mut().keepalive_now();
+            self.wake_peer(idx);
         }
     }
 
@@ -5488,7 +5636,7 @@ impl PeerManager {
             } else {
                 // Shards other than 0 never answer an Init, so there is no
                 // handshake to match or resend.
-                epochs.install_next(dp, [0; 32], Vec::new(), now_ms);
+                epochs.install_next(dp, [0; 32], Vec::new(), None, now_ms);
             }
             epochs.apply_fec_config(&fec_config);
         } else {
@@ -5628,10 +5776,14 @@ impl PeerManager {
             pending_tun: Vec::new(),
             cached_resp: None,
             cached_resp_init_eph: None,
+            cached_resp_at_ms: None,
+            cached_resp_src: None,
             last_accepted_init_ts: None,
             last_retarget_ts: None,
             retarget_to: None,
             last_cookie_issued_ms: None,
+            glare_init_ts: None,
+            last_seen_init_ts: None,
             admitted_cert_not_after: None,
             is_static: false,
             configured_endpoint: cfg.endpoint.is_some(),
@@ -5642,6 +5794,10 @@ impl PeerManager {
             confirmed_endpoint: None,
             roam: roam::RoamState::default(),
             last_lookup_ms: None,
+            last_punch_to_ms: None,
+            last_rekey_init_ms: None,
+            gossip_tokens: GOSSIP_PEER_BURST,
+            gossip_refill_ms: 0,
             relay_track: relay::RelayTrack::default(),
             next_path: None,
             session_obf_key: None,
@@ -6788,6 +6944,9 @@ impl PeerManager {
     /// source + trial-unmask — run the SAME demux on it, then wrap the
     /// egress it produces.
     pub fn on_udp(&mut self, src: SocketAddr, dg: &[u8], now_ms: u64) -> DispatchOut<'_> {
+        // Not every transport asks after each datagram, and what an earlier
+        // one proved says nothing about this one.
+        self.proven_sender = None;
         if self.traffic_held() {
             self.metrics.record_drop(1);
             return DispatchOut::None;
@@ -8350,13 +8509,13 @@ fn epoch_msg(
     confirmed: bool,
     relay: bool,
     (cert_routes_v4, cert_routes_v4_withheld): (Vec<(Ipv4Addr, u8)>, bool),
-) -> crate::sharding::SessionEpochMsg {
+) -> Box<crate::sharding::SessionEpochMsg> {
     // The raw keys are the epoch's first; they are erased at its first step.
     debug_assert!(
         dp.session().send_step() == 0 && dp.session().recv_step() == 0,
         "an epoch is given to the other shards before it steps"
     );
-    crate::sharding::SessionEpochMsg {
+    Box::new(crate::sharding::SessionEpochMsg {
         peer_pk,
         send_key: *dp.raw_send_key(),
         recv_key: *dp.raw_recv_key(),
@@ -8369,7 +8528,7 @@ fn epoch_msg(
         replay: dp.session_mut().share_replay(),
         cert_routes_v4,
         cert_routes_v4_withheld,
-    }
+    })
 }
 
 /// A uniformly-random padding length in `0..=max`, drawn from the OS RNG.
@@ -8555,3 +8714,27 @@ mod relay_move_tests;
 
 #[cfg(test)]
 mod reflexive_tests;
+
+#[cfg(test)]
+mod init_order_tests;
+
+#[cfg(test)]
+mod relay_flag_tests;
+
+#[cfg(test)]
+mod reply_tests;
+
+#[cfg(test)]
+mod cached_resp_tests;
+
+#[cfg(test)]
+mod crossing_init_tests;
+
+#[cfg(test)]
+mod relay_candidate_tests;
+
+#[cfg(test)]
+mod rate_limit_tests;
+
+#[cfg(test)]
+mod v4_owner_tests;

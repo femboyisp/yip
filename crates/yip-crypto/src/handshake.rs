@@ -549,7 +549,8 @@ impl InitiatorHandshake {
 
     /// Consume Flight 2 handshake message from Responder, writing the decrypted payload into `payload_out`.
     ///
-    /// Returns the number of decrypted payload bytes.
+    /// Returns the number of decrypted payload bytes. A message that does not open leaves the
+    /// handshake as it was, waiting for the responder's own: anyone can send one.
     pub fn read_message_2(
         &mut self,
         msg: &[u8],
@@ -558,62 +559,41 @@ impl InitiatorHandshake {
         if self.state != InitiatorState::ReadyToRead2 {
             return Err(CryptoError::Handshake);
         }
-
-        if msg.len() < FLIGHT_2_BASE_LEN {
-            self.abort();
+        let payload_len = msg
+            .len()
+            .checked_sub(FLIGHT_2_BASE_LEN)
+            .ok_or(CryptoError::Handshake)?;
+        if payload_out.len() < payload_len {
             return Err(CryptoError::Handshake);
         }
-
-        let mut eph_priv = match self.ephemeral_private.take() {
-            Some(p) => p,
-            None => {
-                self.abort();
-                return Err(CryptoError::Handshake);
-            }
-        };
+        let eph_priv = self
+            .ephemeral_private
+            .as_ref()
+            .ok_or(CryptoError::Handshake)?;
+        // Read on a copy (wiped when dropped), kept only once the message opens.
+        let mut symmetric = self.symmetric.clone();
 
         // 1. Parse ephemeral e_r (32 B)
         let mut e_r = [0u8; 32];
         e_r.copy_from_slice(&msg[0..32]);
-        self.symmetric.mix_hash(&e_r);
+        symmetric.mix_hash(&e_r);
 
         // 2. ee: DH(e_i, e_r)
-        let mut dh_ee = match constant_time_dh(&eph_priv, &e_r) {
-            Ok(dh) => dh,
-            Err(e) => {
-                eph_priv.zeroize();
-                self.abort();
-                return Err(e);
-            }
-        };
-        eph_priv.zeroize();
-        let mut k_4 = self.symmetric.mix_key(&dh_ee);
+        let mut dh_ee = constant_time_dh(eph_priv, &e_r)?;
+        let mut k_4 = symmetric.mix_key(&dh_ee);
         dh_ee.zeroize();
         k_4.zeroize();
 
         // 3. se: DH(s_i, e_r)
-        let mut dh_se = match constant_time_dh(&self.static_private, &e_r) {
-            Ok(dh) => dh,
-            Err(e) => {
-                self.abort();
-                return Err(e);
-            }
-        };
-        let mut k_5 = self.symmetric.mix_key(&dh_se);
+        let mut dh_se = constant_time_dh(&self.static_private, &e_r)?;
+        let mut k_5 = symmetric.mix_key(&dh_se);
         dh_se.zeroize();
         k_5.zeroize();
 
         // 4. psk: mix_key_and_hash(&psk)
-        let mut k_6 = self.symmetric.mix_key_and_hash(&self.psk);
+        let mut k_6 = symmetric.mix_key_and_hash(&self.psk);
 
         // 5. payload: Decrypt application payload with k_6 (ad = h)
-        let payload_len = msg.len() - FLIGHT_2_BASE_LEN;
-        if payload_out.len() < payload_len {
-            k_6.zeroize();
-            self.abort();
-            return Err(CryptoError::Handshake);
-        }
-
         let payload_offset = 32;
         let payload_end = payload_offset + payload_len;
         let tag_end = payload_end + 16;
@@ -622,22 +602,20 @@ impl InitiatorHandshake {
         let mut tag = [0u8; 16];
         tag.copy_from_slice(&msg[payload_end..tag_end]);
 
-        if let Err(e) = decrypt_and_verify(
-            &k_6,
-            &self.symmetric.h,
-            &mut payload_out[..payload_len],
-            &tag,
-        ) {
-            k_6.zeroize();
+        let opened = decrypt_and_verify(&k_6, &symmetric.h, &mut payload_out[..payload_len], &tag);
+        k_6.zeroize();
+        if let Err(e) = opened {
             payload_out[..payload_len].zeroize();
-            self.abort();
             return Err(e);
         }
-        k_6.zeroize();
-        self.symmetric.mix_hash(&msg[payload_offset..tag_end]);
+        symmetric.mix_hash(&msg[payload_offset..tag_end]);
 
         // 6. Split transport keys
-        let (k_send, k_recv) = self.symmetric.split();
+        let (k_send, k_recv) = symmetric.split();
+        self.symmetric = symmetric;
+        if let Some(mut eph) = self.ephemeral_private.take() {
+            eph.zeroize();
+        }
         self.transport_keys = Some((k_send, k_recv));
         self.state = InitiatorState::Completed;
         Ok(payload_len)

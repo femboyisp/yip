@@ -374,6 +374,7 @@ Traditional VPN protocols (including WireGuard, OpenVPN, and IPsec) expose fixed
    $$\text{Block}_0 = \text{SipHash13}(hp\_key, \text{tag} \parallel 0_{\text{u32}})$$
    $$\text{Block}_1 = \text{SipHash13}(hp\_key, \text{tag} \parallel 1_{\text{u32}})$$
    $$\text{Mask} = (\text{Block}_0 \parallel \text{Block}_1)[0..15]$$
+   Each direction of a session has its own `hp_key` and its own coverage-auth key, derived from the sender's first data key.
 2. **Entropy Indistinguishability**: To any observer without `hp_key`, the first 15 bytes are indistinguishable from uniform random noise. Every single datagram produces a completely distinct header mask because the 8-byte tag differs on every transmission.
 
 ### SipHash-1-3 Authentication Pre-Filter (Fast Rejection)

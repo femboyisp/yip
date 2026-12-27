@@ -448,7 +448,8 @@ impl LossDetector {
     /// - `counter` itself is inserted into the pending set (idempotent — the
     ///   first-seen timestamp is preserved).
     /// - If `counter > high_counter + 1`, every counter in the gap
-    ///   `(high_counter, counter)` is inserted as implied-pending.
+    ///   `(high_counter, counter)` is inserted as implied-pending, up to the
+    ///   latest `window` of them.
     pub fn on_seen(&mut self, counter: u64, now_ms: u64) {
         let s = self.stream_idx(counter);
         self.streams[s].last_data_ms = Some(now_ms);
@@ -501,9 +502,17 @@ impl LossDetector {
         }
 
         if counter > stream.high_counter {
-            // Mark every counter in the stream's gap as implied-pending.
+            // Mark every counter in the stream's gap as implied-pending, but
+            // no more than the window keeps: `enforce_window` would evict the
+            // rest, all older, right below.
             let stride = self.stride;
-            let mut c = stream.high_counter.saturating_add(stride);
+            let kept = u64::try_from(self.window)
+                .unwrap_or(u64::MAX)
+                .saturating_mul(stride);
+            let mut c = stream
+                .high_counter
+                .saturating_add(stride)
+                .max(counter.saturating_sub(kept));
             while c < counter {
                 if !self.resolved_set.contains_key(&c) && !self.pending.contains_key(&c) {
                     self.pending.insert(c, now_ms);
@@ -675,6 +684,42 @@ impl LossDetector {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A jump keeps what inserting its whole gap and then evicting the
+    /// oldest entries kept: the latest `window` counters, across streams.
+    #[test]
+    fn a_jump_keeps_the_latest_window_of_the_gap() {
+        for (window, stride, jump) in [
+            (8usize, 1u64, 7u64),
+            (8, 1, 8),
+            (8, 1, 9),
+            (8, 1, 1_000),
+            (8, 4, 9),
+            (8, 4, 1_000),
+            (1, 1, 50),
+            (0, 1, 50),
+        ] {
+            let mut d = LossDetector::new(5, window);
+            d.set_stride(stride);
+            let mut all = BTreeSet::new();
+            // Each stream has begun, and all but the last have a gap open.
+            for s in 0..stride {
+                d.on_seen(s, 0);
+                all.insert(s);
+                if s + 1 < stride {
+                    d.on_seen(s + 3 * stride, 0);
+                    all.extend((0..=3).map(|i| s + i * stride));
+                }
+            }
+            let last = stride - 1;
+            d.on_seen(last + jump * stride, 1);
+            all.extend((0..=jump).map(|i| last + i * stride));
+            let want: Vec<u64> = all.iter().rev().take(window).rev().copied().collect();
+            let got: Vec<u64> = d.pending.keys().copied().collect();
+            assert_eq!(got, want, "window {window}, stride {stride}, jump {jump}");
+            assert!(d.implied.iter().all(|c| d.pending.contains_key(c)));
+        }
+    }
 
     #[test]
     fn contiguous_no_loss() {

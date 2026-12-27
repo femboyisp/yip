@@ -1057,11 +1057,13 @@ impl Session {
     pub fn seal(&mut self, plaintext: &[u8]) -> Result<Sealed, CryptoError> {
         self.sealed_any = true;
         let counter = self.send_counter;
-        let mut buf = plaintext.to_vec();
         let total_len = plaintext
             .len()
             .checked_add(16)
             .ok_or(CryptoError::Decrypt)?;
+        // Room for the tag from the start: growing would free a copy.
+        let mut buf = Vec::with_capacity(total_len);
+        buf.extend_from_slice(plaintext);
         buf.resize(total_len, 0);
         self.pair
             .send
@@ -1544,5 +1546,22 @@ mod sized_tests {
         assert!(replay.commit(10));
         assert_eq!(replay.latest(), 10);
         assert_eq!(replay.floor(), 0);
+    }
+}
+
+#[cfg(test)]
+mod seal_buffer_tests {
+    /// The buffer sealed in place has room for the tag from the start: one
+    /// that grew after the copy would leave the plaintext in freed memory.
+    #[test]
+    fn a_sealed_frames_buffer_never_moves() {
+        let (mut a, mut b) = crate::test_session_pair();
+        for len in [0, 30, 1000, 2040] {
+            let sealed = a.seal(&vec![7; len]).unwrap();
+            assert_eq!(sealed.ciphertext.len(), len + 16);
+            assert_eq!(sealed.ciphertext.capacity(), len + 16, "grown at {len}");
+            let opened = b.open(sealed.counter, &sealed.ciphertext).unwrap();
+            assert_eq!(opened, vec![7; len]);
+        }
     }
 }
