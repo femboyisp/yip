@@ -4000,11 +4000,10 @@ fn fraction_f32(numerator: u32, denominator: u32) -> f32 {
 
 impl Drop for DataPlane {
     fn drop(&mut self) {
-        if let Some(pool) = self.outbound_pool.take() {
-            pool.shutdown();
-        }
         self.set_df_clear(false);
-        // The session, its ciphers and the control codec wipe their own.
+        // The session, its ciphers and the control codec wipe their own, and
+        // the worker pool stops its threads. Taking the pool out here would
+        // leave a slot's worth of old stack bytes in its place.
         self.raw_send_key.zeroize();
         self.raw_recv_key.zeroize();
         self.auth_key.zeroize();

@@ -322,6 +322,13 @@ impl std::fmt::Debug for ChaCha20Poly1305Cipher {
     }
 }
 
+/// Overwrite the stack below the caller, further down than making a key
+/// reaches.
+#[inline(never)]
+fn clear_stack() {
+    std::hint::black_box(&mut [0u8; 16 * 1024]);
+}
+
 /// Erase the key when the cipher goes: see [`ChaCha20Poly1305Cipher::erase`].
 /// Clearing or replacing a slot that holds a cipher (`slot = None`,
 /// `slot = new`) drops the old one where it lies, so it is erased in place.
@@ -353,6 +360,15 @@ impl ChaCha20Poly1305Cipher {
     /// before (a cipher moved by value, a key on a stack frame since
     /// returned, an allocation freed and not yet reused) are out of reach.
     pub fn erase(&mut self) {
+        // ring's key type has room for larger keys, and what this one leaves
+        // unused is copied along from the stack: clear that first.
+        clear_stack();
+        self.overwrite();
+    }
+
+    /// Never inlined: its frame must lie where [`clear_stack`]'s was.
+    #[inline(never)]
+    fn overwrite(&mut self) {
         self.key = Self::key_from(&[0; 32]);
         // Keep the compiler from dropping the store as dead before a free.
         std::hint::black_box(&self.key);

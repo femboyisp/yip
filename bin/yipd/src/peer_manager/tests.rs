@@ -4836,7 +4836,7 @@ fn legacy_cover_traffic_reloads_and_daita_off_stops_it() {
 /// as done; they are read at start only.
 #[test]
 fn reload_lists_obf_psk_transport_and_mtu_as_restart_required() {
-    let (mut pm, dir, reload) = reloadable("reload-restart");
+    let (mut pm, dir, reload) = reloadable("reload-start-values");
     let psk = "obf_psk=5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a\n";
     assert!(reload(&mut pm, psk).restart_required.is_empty());
     let other = psk.replace("5a5a", "6b6b");
