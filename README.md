@@ -87,17 +87,164 @@ yip is engineered as a modern, direct successor to WireGuard for Linux and Andro
 
 ## See It Run
 
-One TCP stream over a link with 5% packet loss each way and a 100 ms round trip: plain, over WireGuard, over yip. It is one 5-second run each on one machine, recorded as it happened; run it yourself with `sudo ./scripts/demo-loss.sh`. The [benchmarks](#performance--benchmark-highlights) have the repeated runs.
+Every clip is a recording of a real run of 0.3.0: the commands do what they show, and each figure is from that one run. Repeated runs are under [benchmarks](#performance--benchmark-highlights). `scripts/record-demos.sh` records them all; the first two need two real servers, the rest run on one Linux machine.
+
+**Virginia to Tokyo over the public internet, with 2% loss added:** one TCP stream without yip, then with it. Before that, a bit error rate test of the path.
 
 <p align="center">
-  <img src="assets/demo-loss.gif" width="75%" alt="scripts/demo-loss.sh: goodput of plain TCP, WireGuard and yip over a link with 5% loss" />
+  <img src="assets/demo-wan.gif" width="100%" alt="ping, yipctl bert, iperf3 without and with yip between two servers in Virginia and Tokyo" />
 </p>
 
-`yipctl top` on a node with three peers, two of them behind lossy links:
+### Speed and links
+
+<details>
+<summary><b>AF_XDP on a real network card</b></summary>
+
+The experimental `driver=xdp`, Tokyo to Virginia, in copy mode.
 
 <p align="center">
-  <img src="assets/yipctl-top.gif" width="100%" alt="yipctl status and yipctl top: peers, round trips, throughput and packets repaired by FEC" />
+  <img src="assets/demo-xdp.gif" width="100%" alt="iperf3 and yipctl xdp status with driver=xdp" />
 </p>
+
+</details>
+
+<details>
+<summary><b>Plain TCP, WireGuard and yip on a bad link</b></summary>
+
+5% loss each way, 100 ms round trip. Run it yourself: `sudo ./scripts/demo-loss.sh`.
+
+<p align="center">
+  <img src="assets/demo-loss.gif" width="70%" alt="goodput of plain TCP, WireGuard and yip over a link with 5% loss" />
+</p>
+
+</details>
+
+<details>
+<summary><b>Bit error rate test (BERT)</b></summary>
+
+Tells a link that damages bits from one that drops packets.
+
+<p align="center">
+  <img src="assets/demo-bert.gif" width="100%" alt="yipctl bert on a clean link, one that flips bits and one that drops packets" />
+</p>
+
+</details>
+
+<details>
+<summary><b>Changing networks</b></summary>
+
+A phone goes from Wi-Fi to mobile data in the middle of a ping.
+
+<p align="center">
+  <img src="assets/demo-roam.gif" width="100%" alt="a ping that continues while the phone changes networks" />
+</p>
+
+</details>
+
+### Getting connected
+
+<details>
+<summary><b>Join a mesh with one ticket</b></summary>
+
+`yip-ctrl` hands out a ticket; the laptop gets an address and knows its peers.
+
+<p align="center">
+  <img src="assets/demo-join.gif" width="100%" alt="a laptop joins a mesh with a yip-ctrl ticket" />
+</p>
+
+</details>
+
+<details>
+<summary><b>Through two NATs, no port forwarded</b></summary>
+
+The relay introduces the two; the traffic goes direct.
+
+<p align="center">
+  <img src="assets/demo-nat.gif" width="100%" alt="yipctl nat, trace and peers between two nodes behind NAT routers" />
+</p>
+
+</details>
+
+<details>
+<summary><b>Exit node</b></summary>
+
+All traffic leaves through home. The laptop's own routes stay as they are.
+
+<p align="center">
+  <img src="assets/demo-exit.gif" width="100%" alt="the visible address changes when all traffic goes through another node" />
+</p>
+
+</details>
+
+### Privacy and keys
+
+<details>
+<summary><b>What an inspector sees</b></summary>
+
+The same ping over WireGuard and three yip transports, named by Wireshark. More engines run in CI; none of this proves the traffic cannot be told apart.
+
+<p align="center">
+  <img src="assets/demo-hide.gif" width="70%" alt="Wireshark's name for WireGuard and for yip with obf_psk, quic and tls" />
+</p>
+
+</details>
+
+<details>
+<summary><b>Hiding packet sizes</b></summary>
+
+Padding and decoys (`yipctl daita`): what is left of four sizes of ping.
+
+<p align="center">
+  <img src="assets/demo-pad.gif" width="100%" alt="sizes of packets on the wire without and with padding" />
+</p>
+
+</details>
+
+<details>
+<summary><b>FEC and post-quantum keys</b></summary>
+
+What was repaired on a lossy link, the session's ML-KEM keys, and a change of keys on demand.
+
+<p align="center">
+  <img src="assets/demo-keys.gif" width="100%" alt="yipctl fec status, crypto status and crypto rekey" />
+</p>
+
+</details>
+
+<details>
+<summary><b>A certificate authority split in three</b></summary>
+
+Any two of three signers issue a certificate; here one is down.
+
+<p align="center">
+  <img src="assets/demo-ca.gif" width="100%" alt="yip-ca dealer-gen, and a certificate issued with one of three signers down" />
+</p>
+
+</details>
+
+### Day to day
+
+<details>
+<summary><b>Live dashboard</b></summary>
+
+`yipctl status` and `yipctl top` on a node with three peers, two of them behind lossy links.
+
+<p align="center">
+  <img src="assets/yipctl-top.gif" width="100%" alt="yipctl status and yipctl top" />
+</p>
+
+</details>
+
+<details>
+<summary><b>Map, routes, names, invitations</b></summary>
+
+`yipctl topology`, `routes`, `dns lookup`, `peers`, and a ticket as a QR code.
+
+<p align="center">
+  <img src="assets/demo-tools.gif" width="100%" alt="yipctl topology, routes, dns lookup, peers and ticket create" />
+</p>
+
+</details>
 
 ---
 

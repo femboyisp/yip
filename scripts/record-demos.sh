@@ -1,15 +1,17 @@
 #!/usr/bin/env bash
 # Record the README's terminal GIFs from real runs of a release build:
-#   assets/demo-loss.gif    scripts/demo-loss.sh
-#   assets/yipctl-top.gif   yipctl on a node with three peers and live traffic
+#   assets/demo-loss.gif     scripts/demo-loss.sh
+#   assets/yipctl-top.gif    yipctl on a node with three peers and live traffic
+#   assets/demo-<scene>.gif  the scenes of scripts/demo-scenes.sh
 #
-# Usage: scripts/record-demos.sh [loss] [top]      (both by default)
-# Needs asciinema 3, agg, iperf3, python3, tc with netem, and target/release/yipd
-# (or YIPD=<path>). No root: everything runs in user namespaces of its own.
+# Usage: scripts/record-demos.sh [loss|top|<scene>|wan|xdp]...  (all but the last two by default)
+# Needs asciinema 3, agg, iperf3, python3, curl, nft, tcpdump, tshark, tc with
+# netem, and yipd, yip-ca, yip-ctrl and yip-rendezvous in target/release (or
+# BIN=<dir>). No root: everything runs in user namespaces of its own.
 # The keys are made for the recording and gone after it.
 set -euo pipefail
 cd "$(dirname "$0")/.."
-YIPD="$(readlink -f "${YIPD:-target/release/yipd}")"
+BIN="$(readlink -f "${BIN:-target/release}")"; YIPD="$BIN/yipd"; export BIN
 THEME="${THEME:-120d1d,f5e9f7,2a2038,ff6b81,7ee0a1,ffd479,8ab4ff,ff8ad8,7fdfff,f5e9f7,5b4b73,ff8fa0,a5f0bf,ffe3a3,b0ccff,ffb0e6,a8ecff,ffffff}"
 
 FONT_SIZE="${FONT_SIZE:-15}"
@@ -27,6 +29,10 @@ record() { # name size speed command
     asciinema rec --headless --overwrite --return --window-size "$2" --idle-time-limit 2 -c "$4" "$cast"
     if grep -qF "$(cat /etc/hostname 2>/dev/null || uname -n)" "$cast"; then
         echo "the recording shows this machine's name: not kept" >&2; return 1
+    fi
+    # FORBID: words, one a line, that must not show either (servers' addresses).
+    if [ -n "${FORBID:-}" ] && grep -qF "$FORBID" "$cast"; then
+        echo "the recording shows a word from FORBID: not kept" >&2; return 1
     fi
     agg --theme "$THEME" --font-family "JetBrains Mono,JetBrainsMono Nerd Font Mono" --font-size "$FONT_SIZE" --fps-cap 15 \
         --speed "$3" --last-frame-duration 4 "$cast" "assets/$1.gif"
@@ -85,11 +91,19 @@ scene_top() {
 if [ "${1:-}" = __top ]; then scene_top "$2"; exit; fi
 if [ "${1:-}" = __netns ]; then shift; in_netns "$@"; exit; fi
 self="$(readlink -f "$0")"
-[ $# -gt 0 ] || set -- loss top
+[ $# -gt 0 ] || set -- loss top join nat exit hide roam keys bert ca pad tools
 for what in "$@"; do
     case "$what" in
         loss) record demo-loss 76x25 1 "YIPD_BIN=$YIPD $self __netns bash scripts/demo-loss.sh" ;;
         top) record yipctl-top 164x13 1 "$self __netns bash $self __top $YIPD" ;;
-        *) echo "usage: $0 [loss] [top]" >&2; exit 2 ;;
+        join | nat | exit | hide | roam | keys | bert | ca | pad | tools)
+            case "$what" in
+                tools) size=186x46 ;; join | roam) size=186x38 ;; nat) size=186x30 ;; bert) size=112x40 ;;
+                exit) size=132x24 ;; hide) size=84x18 ;; ca) size=132x23 ;; *) size=122x32 ;;
+            esac
+            record "demo-$what" "$size" 1 "$self __netns bash scripts/demo-scenes.sh $what $BIN" ;;
+        wan) record demo-wan 104x38 1 "scripts/demo-wan.sh wan" ;; # two real servers: see demo-wan.sh
+        xdp) record demo-xdp 118x42 1 "scripts/demo-wan.sh xdp" ;;
+        *) echo "usage: $0 [loss|top|wan|xdp|<scene>]..." >&2; exit 2 ;;
     esac
 done
