@@ -1424,7 +1424,7 @@ mod tests {
         let k_next = dp_next.obf_key().unwrap();
         assert_ne!(k_curr, k_next);
 
-        epochs.install_next(Box::new(dp_next), [1u8; 32], vec![], 0);
+        epochs.install_next(Box::new(dp_next), [1u8; 32], vec![], None, 0);
         pm.peers[0].state = PeerSessionState::Established(Box::new(epochs));
         // pm.peers[0].session_obf_key is deliberately left None or pointing to k_curr
         pm.peers[0].session_obf_key = Some(k_curr);
@@ -1563,7 +1563,7 @@ mod tests {
         let dp_next = fake_established_dataplane_with_obf(102, peer_ep, true);
         let next_obf = dp_next.obf_key().unwrap();
         assert_ne!(curr_obf, next_obf);
-        epochs.install_next(Box::new(dp_next), [1u8; 32], vec![], 100);
+        epochs.install_next(Box::new(dp_next), [1u8; 32], vec![], None, 100);
         pm.peers[0].state = PeerSessionState::Established(Box::new(epochs));
         pm.peers[0].session_obf_key = Some(curr_obf);
 

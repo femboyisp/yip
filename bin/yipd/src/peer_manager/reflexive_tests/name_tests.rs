@@ -250,6 +250,8 @@ fn gossip_that_changes_nothing_builds_no_name_table() {
     let (mut a, mut m) = claimed_v4_pair(100);
     assert!(dial(&mut a, &mut m, "203.0.113.41:443", 0));
     let i = a.pm.index_of_pubkey(&m.kp.public).unwrap();
+    a.pm.reconcile_v4_owners();
+    a.pm.rebuild_name_table();
     let before = a.pm.name_table();
     let known = v4_record(RIVAL_PK, 43, CLAIMED_V4, 100);
     let mut moved = known.clone();

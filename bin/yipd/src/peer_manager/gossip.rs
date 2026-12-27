@@ -134,6 +134,7 @@ impl PeerManager {
         now_ms: u64,
         relayed: bool,
     ) -> DispatchOut<'_> {
+        self.peers[peer_idx].clear_cached_resp();
         // Authenticated: a relay that delivered it holds the peer (#455),
         // whatever the inner type, so an idle peer's found bit stays fresh.
         if relayed {
@@ -180,16 +181,22 @@ impl PeerManager {
             _ => return DispatchOut::None,
         }
 
+        if !self.peers[peer_idx].allow_gossip(now_ms) {
+            return DispatchOut::None;
+        }
+
         let Some(msg) = GossipMsg::decode(payload) else {
             return DispatchOut::None;
         };
 
-        let replies = match self.membership.as_mut() {
-            Some(m) => m.on_gossip(msg, now_secs()),
+        let (replies, changed) = match self.membership.as_mut() {
+            Some(m) => m.on_gossip_at(msg, now_secs(), now_ms),
             None => return DispatchOut::None,
         };
-        self.reconcile_v4_owners();
-        self.refresh_names();
+        if changed {
+            self.reconcile_v4_owners();
+            self.refresh_names();
+        }
         if replies.is_empty() {
             return DispatchOut::None;
         }
@@ -271,24 +278,24 @@ impl PeerManager {
     /// reply at a forged victim address) plus an unbounded per-record-verify
     /// CPU sink for inbound `Records`. Restricting to `Established` peers
     /// bounds both costs to already-admitted members.
-    pub(super) fn on_gossip(
-        &mut self,
-        src: SocketAddr,
-        dg: &[u8],
-        _now_ms: u64,
-    ) -> DispatchOut<'_> {
+    pub(super) fn on_gossip(&mut self, src: SocketAddr, dg: &[u8], now_ms: u64) -> DispatchOut<'_> {
         let Some(peer_idx) = self.established_at(src) else {
             return DispatchOut::None;
         };
+        if !self.peers[peer_idx].allow_gossip(now_ms) {
+            return DispatchOut::None;
+        }
         let Some(msg) = GossipMsg::decode(&dg[1..]) else {
             return DispatchOut::None;
         };
-        let replies = match self.membership.as_mut() {
-            Some(m) => m.on_gossip(msg, now_secs()),
+        let (replies, changed) = match self.membership.as_mut() {
+            Some(m) => m.on_gossip_at(msg, now_secs(), now_ms),
             None => return DispatchOut::None,
         };
-        self.reconcile_v4_owners();
-        self.refresh_names();
+        if changed {
+            self.reconcile_v4_owners();
+            self.refresh_names();
+        }
         if replies.is_empty() {
             return DispatchOut::None;
         }

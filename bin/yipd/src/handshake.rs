@@ -627,7 +627,18 @@ pub struct HandshakeState {
     /// The last cookie a responder sent for this attempt: a refreshed Init
     /// carries it too, inside and outside, as the cookie rebuild did.
     cookie: Option<yip_crypto::cookie::Cookie>,
+    /// Replies that did not open.
+    refused: u32,
+    /// When the current second of refused replies began, and how many it had
+    /// (see [`MAX_REFUSALS_PER_SEC`]).
+    refusals: (u64, u32),
 }
+
+/// Refused replies a handshake reads per second. Each is tried against every
+/// version of the Init, at a DH or two apiece, and anyone can send them. Past
+/// that, replies are dropped unread until the second is over; the responder
+/// answers again when the Init is repeated.
+const MAX_REFUSALS_PER_SEC: u32 = 64;
 
 /// Return type of [`HandshakeState::start_responder`]: `(established session,
 /// framed [HandshakeResp] ++ msg2 bytes, initiator's recovered static public
@@ -677,6 +688,8 @@ impl HandshakeState {
                 priors: Vec::new(),
                 refreshes: 0,
                 cookie: None,
+                refused: 0,
+                refusals: (0, 0),
             },
             init_pkt,
         ))
@@ -881,54 +894,79 @@ impl HandshakeState {
     /// Resume the initiator role: read `[HandshakeResp] ++ msg2` and
     /// finalize into an [`Established`] session, together with the app
     /// payload the responder carried in msg2 (the 2c cert seam).
-    pub fn read_response(self, resp_pkt: &[u8]) -> io::Result<(Established, Vec<u8>)> {
-        if resp_pkt.is_empty() || resp_pkt[0] != PacketType::HandshakeResp as u8 {
-            return Err(io::Error::other("expected HandshakeResp packet"));
+    pub fn read_response(mut self, resp_pkt: &[u8]) -> io::Result<(Established, Vec<u8>)> {
+        let responder_payload = self.read_reply(resp_pkt, 0)?;
+        Ok((self.establish()?, responder_payload))
+    }
+
+    /// Read `[HandshakeResp] ++ msg2` and return the responder's app payload;
+    /// [`Self::establish`] then gives the session. Anyone can send a reply,
+    /// so one that does not open changes nothing: the state still waits for
+    /// the responder's own.
+    pub fn read_reply(&mut self, resp_pkt: &[u8], now_ms: u64) -> io::Result<Vec<u8>> {
+        if now_ms.saturating_sub(self.refusals.0) >= 1_000 {
+            self.refusals = (now_ms, 0);
         }
-        // The latest Init first, then the ones it was rebuilt from (#566,
-        // #568).
-        let Self {
-            handshake,
-            mut priors,
-            ..
-        } = self;
-        let mut candidates = vec![handshake];
-        candidates.extend(priors.drain(..).rev());
-        let mut last_err = CryptoError::Handshake;
-        let mut done = None;
-        for mut hs in candidates {
-            match hs.read_message(&resp_pkt[1..]) {
+        if self.refusals.1 >= MAX_REFUSALS_PER_SEC {
+            return Err(io::Error::other("too many replies that do not open"));
+        }
+        let read = match resp_pkt.split_first() {
+            Some((&t, msg2)) if t == PacketType::HandshakeResp as u8 => {
+                self.read_latest_or_prior(msg2).map_err(crypto_err)
+            }
+            _ => Err(io::Error::other("expected HandshakeResp packet")),
+        };
+        if read.is_err() {
+            self.refused = self.refused.saturating_add(1);
+            self.refusals.1 += 1;
+        }
+        read
+    }
+
+    /// The latest Init first, then the ones it was rebuilt from (#566, #568),
+    /// newest first. The one that `msg2` answers becomes the handshake.
+    fn read_latest_or_prior(&mut self, msg2: &[u8]) -> Result<Vec<u8>, CryptoError> {
+        let mut last = match self.handshake.read_message(msg2) {
+            Ok(payload) => return Ok(payload),
+            Err(e) => e,
+        };
+        for prior in self.priors.iter_mut().rev() {
+            match prior.read_message(msg2) {
                 Ok(payload) => {
-                    done = Some((hs, payload));
-                    break;
+                    std::mem::swap(&mut self.handshake, prior);
+                    return Ok(payload);
                 }
-                Err(e) => last_err = e,
+                Err(e) => last = e,
             }
         }
-        let Some((handshake, responder_payload)) = done else {
-            return Err(crypto_err(last_err));
-        };
+        Err(last)
+    }
 
+    /// Whether exactly one reply has been refused: the one to report, so
+    /// that a stream of them costs one log line for each handshake.
+    pub fn first_refusal(&self) -> bool {
+        self.refused == 1
+    }
+
+    /// The session of a handshake whose reply was read.
+    pub fn establish(self) -> io::Result<Established> {
         // Capture channel binding and raw split keys BEFORE consuming the handshake.
-        let cb = handshake.channel_binding();
-        let (raw_send_key, raw_recv_key) = handshake.raw_split_keys();
-        let session = handshake.into_session().map_err(crypto_err)?;
+        let cb = self.handshake.channel_binding();
+        let (raw_send_key, raw_recv_key) = self.handshake.raw_split_keys();
+        let session = self.handshake.into_session().map_err(crypto_err)?;
         let (auth_key, hp_key) = derive_wire_keys(&cb);
         let (init_key, resp_key) = derive_control_keys(&auth_key);
 
-        Ok((
-            Established {
-                session,
-                auth_key,
-                hp_key,
-                raw_send_key,
-                raw_recv_key,
-                ctrl_codec: ControlCodec::new(init_key, resp_key),
-                ctrl_send_nonce: 0,
-                ctrl_replay: ReplayWindow::new(),
-            },
-            responder_payload,
-        ))
+        Ok(Established {
+            session,
+            auth_key,
+            hp_key,
+            raw_send_key,
+            raw_recv_key,
+            ctrl_codec: ControlCodec::new(init_key, resp_key),
+            ctrl_send_nonce: 0,
+            ctrl_replay: ReplayWindow::new(),
+        })
     }
 }
 

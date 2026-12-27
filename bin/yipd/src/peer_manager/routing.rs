@@ -46,7 +46,7 @@ pub(super) struct RouteTableV4 {
     ctrl_static: std::collections::HashSet<[u8; 32]>,
     /// Every mesh IPv4 the directory gives a member other than this node,
     /// with that member (`None`: contested, two certificates tie). Where
-    /// the longest static match is a controller route, such an address
+    /// the longest match is a controller or a certificate route, such an address
     /// goes only to its owner's own route, or nowhere (contested, or the
     /// owner has no session yet). Kept whether or not a controller route
     /// covers it, so it changes only with the owners, not with routes.
@@ -225,6 +225,7 @@ impl RouteTableV4 {
         self.withheld_cert.remove(pubkey);
         self.withheld_ctrl.remove(pubkey);
         self.offered_cert.remove(pubkey);
+        self.ctrl_static.remove(pubkey);
     }
 
     pub(super) fn lookup(&self, dst: Ipv4Addr) -> Option<[u8; 32]> {
@@ -236,7 +237,14 @@ impl RouteTableV4 {
     fn decide(&self, dst: Ipv4Addr, m: &impl V4Matches) -> Option<[u8; 32]> {
         let dst_u32 = u32::from(dst);
         let Some((static_pk, static_prefix)) = m.longest_static(dst_u32) else {
-            return m.longest_cert(dst_u32).map(|(pk, _)| pk);
+            // A certificate's subnet does not take another member's mesh
+            // IPv4 either: only its owner's own route does.
+            let (pk, _) = m.longest_cert(dst_u32)?;
+            return match self.ctrl_yield_map.get(&dst) {
+                Some(Some(owner)) => m.cert_covers(owner, dst_u32).then_some(*owner),
+                Some(None) => None,
+                None => Some(pk),
+            };
         };
         // The longest static match wins, unless it is the controller's:
         // then another member's mesh IPv4 goes only to that member's own
@@ -569,9 +577,8 @@ impl PeerManager {
     }
 
     /// Shard 0: recompute [`RouteTableV4::ctrl_yield`] (every mesh IPv4
-    /// the directory gives another member, or that is contested) while any
-    /// controller IPv4 route exists, and send the workers the result when
-    /// it changed. No peer is added here: a member is admitted and dialled
+    /// the directory gives another member, or that is contested), and send
+    /// the workers the result when it changed. No peer is added here: a member is admitted and dialled
     /// only once traffic is sent to it (the directory lookup in `on_tun`).
     /// A member whose certificate expires leaves the directory, so its
     /// address follows the controller route again.
@@ -583,14 +590,12 @@ impl PeerManager {
             return;
         };
         let mut owners: Vec<(Ipv4Addr, Option<[u8; 32]>)> = Vec::new();
-        if !self.ctrl_routes_v4.is_empty() {
-            owners.extend(
-                m.v4_owners()
-                    .into_iter()
-                    .filter(|(_, o)| *o != Some(self.local_pub)),
-            );
-            owners.sort_unstable();
-        }
+        owners.extend(
+            m.v4_owners()
+                .into_iter()
+                .filter(|(_, o)| *o != Some(self.local_pub)),
+        );
+        owners.sort_unstable();
         if owners == **self.route_table_v4.ctrl_yield() {
             return;
         }
@@ -701,6 +706,7 @@ impl PeerManager {
             self.route_table_v4.set_cert_routes(pk, routes);
         }
         self.route_table_v4.v4_owner_gen = Some(generation);
+        self.refresh_ctrl_yield();
         self.recheck_ctrl_v4_owners();
     }
 
@@ -1076,6 +1082,7 @@ impl PeerManager {
         open: impl FnOnce(&mut crate::epoch::EpochSet, &mut Vec<u8>) -> crate::epoch::EpochInboundInto,
     ) -> DispatchOut<'_> {
         self.egress_peer = Some(idx);
+        let pubkey = self.peers[idx].pubkey;
         let PeerSessionState::Established(epochs) = &mut self.peers[idx].state else {
             return DispatchOut::None;
         };
@@ -1090,6 +1097,8 @@ impl PeerManager {
         // candidate or `None`).
         let prev_epoch = epochs.epoch();
         let opened = open(epochs, &mut self.tun_scratch);
+        let unproven = epochs.take_unproven();
+        let proven = epochs.current().last_opened();
         let desync = epochs.take_desync_rekey();
         let heard = epochs.take_control_heard();
         let data = epochs.take_data_heard();
@@ -1101,6 +1110,9 @@ impl PeerManager {
         } else {
             None
         };
+        if proven {
+            self.proven_sender = Some(pubkey);
+        }
         // A promotion mid-call restarts the count; saturating skips that one.
         let arq_diff = epochs.arq_retransmit_count().saturating_sub(prev_arq);
         if arq_diff > 0 {
@@ -1119,17 +1131,23 @@ impl PeerManager {
             self.rekey_desynced(idx);
         }
         if let Some((ep, obf)) = promoted_epoch {
+            self.peers[idx].clear_cached_resp();
             self.peers[idx].session_obf_key = obf;
             self.note_rekey();
             self.metrics.set_current_epoch(ep);
             let direct = !self.rdv_server_addrs.contains(&src);
             self.follow_next_path(idx, direct, now_ms);
         }
-        if let Some(heard) = heard {
-            self.heard_from(idx, src, heard.path_ack, now_ms);
-        }
-        if data {
-            self.heard_data(idx, src, now_ms);
+        if !unproven {
+            if heard.is_some() || data {
+                self.peers[idx].clear_cached_resp();
+            }
+            if let Some(heard) = heard {
+                self.heard_from(idx, src, heard.path_ack, now_ms);
+            }
+            if data {
+                self.heard_data(idx, src, now_ms);
+            }
         }
         match opened {
             crate::epoch::EpochInboundInto::None => {
@@ -1267,7 +1285,8 @@ impl PeerManager {
             if let Some(share) = share.filter(|_| n >= known.len()) {
                 self.trials.charge(share, trial::cost(dg));
             }
-            let (hit, heard, data, rec_diff, burst_diff, promoted_epoch) = {
+            let pubkey = self.peers[idx].pubkey;
+            let (hit, unproven, heard, data, rec_diff, burst_diff, promoted_epoch) = {
                 let PeerSessionState::Established(epochs) = &mut self.peers[idx].state else {
                     continue;
                 };
@@ -1278,6 +1297,10 @@ impl PeerManager {
                 let prev_burst = epochs.fec_unrecoverable_count();
                 let prev_epoch = epochs.epoch();
                 let opened = epochs.inbound_open(dg, now_ms);
+                let unproven = epochs.take_unproven();
+                if epochs.current().last_opened() {
+                    self.proven_sender = Some(pubkey);
+                }
                 let promoted_epoch = if epochs.epoch() != prev_epoch {
                     let ep = epochs.epoch();
                     let obf = epochs.current_obf_key();
@@ -1303,6 +1326,7 @@ impl PeerManager {
                 };
                 (
                     h,
+                    unproven,
                     epochs.take_control_heard(),
                     epochs.take_data_heard(),
                     rec_diff,
@@ -1312,6 +1336,7 @@ impl PeerManager {
             };
             self.share_with_shards(idx, src, promoted_epoch.is_some());
             if let Some((ep, obf)) = promoted_epoch {
+                self.peers[idx].clear_cached_resp();
                 self.peers[idx].session_obf_key = obf;
                 self.note_rekey();
                 self.metrics.set_current_epoch(ep);
@@ -1324,17 +1349,22 @@ impl PeerManager {
             if burst_diff > 0 {
                 self.metrics.record_fec_burst_drop(burst_diff);
             }
+            if !unproven && (heard.is_some() || data) {
+                self.peers[idx].clear_cached_resp();
+            }
             if heard.is_some() || data {
                 self.trials.found(src, idx, self.peers.len());
             }
             if dg[0] != PacketType::Control as u8 {
                 self.count_failed_open(idx, now_ms);
             }
-            if data {
+            if !unproven && data {
                 self.heard_data(idx, src, now_ms);
             }
             if let Some(heard) = heard {
-                self.heard_from(idx, src, heard.path_ack, now_ms);
+                if !unproven {
+                    self.heard_from(idx, src, heard.path_ack, now_ms);
+                }
                 if hit.is_none() {
                     // It was this peer's, and asks for nothing.
                     return DispatchOut::None;

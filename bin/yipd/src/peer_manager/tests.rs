@@ -5486,6 +5486,72 @@ fn tick_into(from: &mut PeerManager, to: &mut PeerManager, from_ep: SocketAddr, 
     }
 }
 
+/// `a` rekeys with `b` at `t`, and `b` switches on `a`'s next packet.
+fn rekey_pair(a: &mut PeerManager, b: &mut PeerManager, ep_a: SocketAddr, t: u64) {
+    let ep_b = a.peers[0].endpoint.expect("endpoint");
+    let old = established_tag(a, 0);
+    let peer_hex: String = a.peers[0]
+        .pubkey
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    a.trigger_rekey(&peer_hex, t).expect("rekey");
+    let mut resp = Vec::new();
+    for init in &a.drain_tick_egress() {
+        resp.extend(resp_bytes(&b.on_udp(ep_a, &init.bytes, t)));
+    }
+    let _ = a.on_udp(ep_b, &resp[0], t);
+    assert_ne!(established_tag(a, 0), old, "a switched epochs");
+    let data = a.on_tun(&dummy_tun_pkt(), t)[0].bytes.clone();
+    let _ = b.on_udp(ep_a, &data, t);
+    assert_eq!(established_tag(b, 0), established_tag(a, 0));
+}
+
+/// With one shard there is nobody to share an epoch with: nothing is queued,
+/// for either role, at the first handshake or at any rekey.
+#[test]
+fn one_shard_queues_no_shard_messages() {
+    let (mut a, mut b, ep_a, ep_b, _, _) = established_pm_pair(u64::MAX);
+    for round in 1..=4 {
+        rekey_pair(&mut a, &mut b, ep_a, round * 20_000);
+        rekey_pair(&mut b, &mut a, ep_b, round * 20_000 + 5_000);
+    }
+    for pm in [&a, &b] {
+        let PeerSessionState::Established(epochs) = &pm.peers[0].state else {
+            panic!("established");
+        };
+        assert_eq!(epochs.epoch(), 9, "every rekey completed");
+        assert_eq!(pm.new_epochs.len(), 0);
+        assert_eq!(pm.shard_msgs.len(), 0);
+    }
+}
+
+/// With more shards, a queue nobody drains still holds at most one confirmed
+/// and one unconfirmed epoch per peer, the newest of each.
+#[test]
+fn the_epoch_queue_is_bounded_per_peer() {
+    let (mut a, mut b, ep_a, _, _, _) = established_pm_pair(u64::MAX);
+    a.set_num_shards(2);
+    b.set_num_shards(2);
+    for round in 1..=4 {
+        rekey_pair(&mut a, &mut b, ep_a, round * 20_000);
+    }
+    for (pm, confirmed) in [(&mut a, true), (&mut b, false)] {
+        let current = established_tag(pm, 0).expect("established");
+        let queued: Vec<_> = pm
+            .drain_shard_msgs()
+            .filter_map(|m| match m {
+                crate::sharding::ShardMsg::SessionEpoch(e) => Some(e),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(queued.len(), 1);
+        assert_eq!(queued[0].confirmed, confirmed);
+        let tag = crate::dataplane::conn_tag_from_keys(&queued[0].auth_key, &queued[0].hp_key);
+        assert_eq!(tag, current, "the newest epoch");
+    }
+}
+
 /// Exchange capabilities between a fresh pair, then rekey it (a initiates,
 /// and its first data packet confirms the new epoch to b) at `t`.
 fn exchange_then_rekey(t: u64) -> (PeerManager, PeerManager, SocketAddr, SocketAddr) {
@@ -10026,6 +10092,68 @@ fn a_roam_moves_the_endpoint_index_and_keeps_the_session() {
             106
         )));
     }
+}
+
+/// Who proved to have sent one datagram has nothing to do with the next.
+#[test]
+fn a_proven_sender_is_only_that_of_the_last_datagram() {
+    let (mut pm_i, mut pm_r, old) = established_pair_for_roaming();
+    let peer = pm_r.peers[0].pubkey;
+    let data = pm_i.on_tun(&dummy_tun_pkt(), 1)[0].bytes.clone();
+    assert!(delivers(&pm_r.on_udp(old, &data, 2)));
+    assert_eq!(pm_r.take_proven_sender(), Some(peer));
+
+    let data = pm_i.on_tun(&dummy_tun_pkt(), 3)[0].bytes.clone();
+    assert!(delivers(&pm_r.on_udp(old, &data, 4)));
+    // Nobody asked after that one. Neither junk nor a repeat is the peer's.
+    let elsewhere: SocketAddr = "203.0.113.66:5555".parse().unwrap();
+    for dg in [vec![PacketType::Data as u8; 80], data] {
+        let _ = pm_r.on_udp(elsewhere, &dg, 5);
+        assert_eq!(pm_r.take_proven_sender(), None);
+    }
+}
+
+/// Data on a connection nobody has proven names the peer whose session it is
+/// of, and looking changes nothing.
+#[test]
+fn data_on_an_unproven_connection_names_its_peer() {
+    let (mut pm_i, mut pm_r, _) = established_pair_for_roaming();
+    let peer = pm_r.peers[0].pubkey;
+    let elsewhere: SocketAddr = "203.0.113.66:5555".parse().unwrap();
+    let data = pm_i.on_tun(&dummy_tun_pkt(), 1)[0].bytes.clone();
+    assert_eq!(
+        pm_r.peek_provisional_sender(elsewhere, &data, 2),
+        Some(peer)
+    );
+    let junk = vec![PacketType::Data as u8; 80];
+    assert_eq!(pm_r.peek_provisional_sender(elsewhere, &junk, 2), None);
+    // Control names nobody, whoever sent it.
+    let control = vec![PacketType::Control as u8; 80];
+    assert_eq!(pm_r.peek_provisional_sender(elsewhere, &control, 2), None);
+    assert!(delivers(&pm_r.on_udp(elsewhere, &data, 3)));
+}
+
+/// The other end of a new stream hears from us at once.
+#[test]
+fn a_new_stream_carries_a_keepalive_at_once() {
+    let (mut pm_i, mut pm_r, old) = established_pair_for_roaming();
+    let peer = pm_i.peers[0].pubkey;
+    let mut now = 1;
+    while now < 120_000 {
+        let _ = pm_i.tick(now);
+        now += 500;
+    }
+    // Right after a keepalive the next one is far off.
+    while pm_i.tick(now).is_none_or(<[_]>::is_empty) {
+        now += 10;
+    }
+    assert!(pm_i.tick(now + 10).is_none_or(<[_]>::is_empty));
+    pm_i.stream_up(&peer);
+    let sent = pm_i.tick(now + 20).map(<[_]>::to_vec).unwrap_or_default();
+    assert_eq!(sent.len(), 1, "one keepalive");
+    let _ = pm_r.on_udp(old, &sent[0].bytes, now + 30);
+    assert!(pm_r.take_proven_sender().is_some(), "it proves the stream");
+    assert!(pm_i.tick(now + 40).is_none_or(<[_]>::is_empty), "only one");
 }
 
 /// Data may leave from an egress pool nobody reads: its source is asked, once

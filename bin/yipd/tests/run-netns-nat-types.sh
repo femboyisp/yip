@@ -82,7 +82,8 @@
 #      B's handshake reaches A from its LAN address (A logs that it
 #      answered it), not
 #      the public one the relay sees; A, looked up with the smaller key,
-#      answers it and the tunnel is direct.
+#      answers it and the tunnel is direct. Tried up to 3 times while that
+#      handshake overtakes the relay's notice of the lookup.
 #   9. The cost of the wait: A and B port_restricted, A started first with
 #      its own traffic, everything B sends A directly dropped. A is looked
 #      up, waits for B's handshake, which never arrives, and then starts its
@@ -1021,22 +1022,43 @@ done
 echo "[run 8] A and B on one LAN behind a port-restricted NAT, A started first, ping from B only"
 # Both publish their LAN address (the router does not hairpin): B dials A's,
 # and its handshake comes from B's LAN address, not the public one the relay
-# sees.
-LAN=1; EXTRA_B="advertise=$IP_B_LAN:$PORT"
-setup_run port_restricted port_restricted "advertise=$IP_A:$PORT" 2
-ping_from_b || { echo "[FAIL] ping from B"; dump_logs; exit 1; }
-path_b="$(peer_path "$NS_B" B)"
-fwd="$(relay_forwarded)" || { dump_logs; exit 1; }
-looked=no
-logged yipA "a member looked this node up" && looked=yes
-answered=no
-logged yipA "answered the handshake of the member that looked this node up" && answered=yes
-echo "[check] path B: $path_b, relay-forwarded=${fwd:-0}, A was looked up: $looked, A answered while waiting: $answered"
-if [ "${fwd:-0}" -ne 0 ] || [ "$path_b" = relay ] || [ "$answered" != yes ]; then
-    echo "[FAIL] two nodes on one LAN did not get a direct path through A's answer"
-    dump_logs
-    exit 1
-fi
+# sees. That handshake does not pass the relay or the NAT, so it can overtake
+# the relay's notice to A that B looked it up. A then answers without having
+# waited: the path must be direct all the same, and the run is repeated.
+for try in 1 2 3; do
+    LAN=1; EXTRA_B="advertise=$IP_B_LAN:$PORT"
+    setup_run port_restricted port_restricted "advertise=$IP_A:$PORT" 2
+    ping_from_b || { echo "[FAIL] ping from B"; dump_logs; exit 1; }
+    path_b="$(peer_path "$NS_B" B)"
+    fwd="$(relay_forwarded)" || { dump_logs; exit 1; }
+    looked=no
+    logged yipA "a member looked this node up" && looked=yes
+    answered=no
+    logged yipA "answered the handshake of the member that looked this node up" && answered=yes
+    echo "[check] path B: $path_b, relay-forwarded=${fwd:-0}, A was looked up: $looked, A answered while waiting: $answered"
+    if [ "${fwd:-0}" -ne 0 ] || [ "$path_b" = relay ]; then
+        echo "[FAIL] two nodes on one LAN did not get a direct path"
+        dump_logs
+        exit 1
+    fi
+    [ "$answered" = yes ] && break
+    if [ "$looked" = yes ]; then
+        echo "[FAIL] A did not answer B's handshake while waiting"
+        dump_logs
+        exit 1
+    fi
+    if [ "$try" = 3 ]; then
+        echo "[FAIL] A was not told of the lookup before it was connected, 3 times"
+        dump_logs
+        exit 1
+    fi
+    echo "[retry] A was connected before any notice of the lookup"
+    for f in rdv yipA; do
+        echo "=== $f log ==="
+        grep -v 'failed to start handshake' "$TMPDIR_TEST/$f.log" || true
+    done
+    teardown
+done
 echo "[PASS] on one LAN the node looked up answers and the tunnel is direct"
 teardown
 

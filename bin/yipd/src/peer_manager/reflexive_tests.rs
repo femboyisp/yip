@@ -2997,7 +2997,7 @@ fn the_backlog_cap_compacts_and_never_drops_removals() {
     let p = [1u8; 32];
     let q = [2u8; 32];
     let epoch = |pk: [u8; 32], n: u8| {
-        ShardMsg::SessionEpoch(crate::sharding::SessionEpochMsg {
+        ShardMsg::SessionEpoch(Box::new(crate::sharding::SessionEpochMsg {
             peer_pk: pk,
             send_key: [n; 32],
             recv_key: [n; 32],
@@ -3010,7 +3010,7 @@ fn the_backlog_cap_compacts_and_never_drops_removals() {
             relay: false,
             cert_routes_v4: Vec::new(),
             cert_routes_v4_withheld: false,
-        })
+        }))
     };
     let roam = |pk: [u8; 32]| ShardMsg::PeerRoamed {
         peer_pk: pk,
@@ -3143,7 +3143,7 @@ fn a_dropped_epoch_leaves_its_cert_routes_unless_replaced() {
     use crate::sharding::{owe, ShardMsg, COMPACT_FROM};
     let p = [1u8; 32];
     let routes = vec![(CLAIMED_V4, 32)];
-    let epoch = ShardMsg::SessionEpoch(crate::sharding::SessionEpochMsg {
+    let epoch = ShardMsg::SessionEpoch(Box::new(crate::sharding::SessionEpochMsg {
         peer_pk: p,
         send_key: [1; 32],
         recv_key: [1; 32],
@@ -3156,7 +3156,7 @@ fn a_dropped_epoch_leaves_its_cert_routes_unless_replaced() {
         relay: false,
         cert_routes_v4: routes.clone(),
         cert_routes_v4_withheld: true,
-    });
+    }));
     let fill = |owed: &mut std::collections::VecDeque<ShardMsg>| {
         while owed.len() < COMPACT_FROM - 1 {
             owe(owed, ShardMsg::PeerRemoval([9; 32]));

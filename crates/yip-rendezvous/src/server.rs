@@ -626,7 +626,7 @@ impl RendezvousServer {
     /// signature included, already accepted under the network's current
     /// roots generation. The record signature (which itself covers the
     /// whole cert), validity window, network and node-id binding are always
-    /// checked. Halves the signature checks for steady-state refreshes.
+    /// checked. Saves one of three signature checks for steady-state refreshes.
     fn verify_registration(&self, record: &Record, now_secs: u64, known_cert: bool) -> bool {
         // Pick the roots by the network the CA signed into the cert: a record
         // for network A can only verify under A's CA keys, and `verify` checks
