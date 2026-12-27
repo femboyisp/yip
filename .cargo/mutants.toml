@@ -257,7 +257,7 @@
 exclude_re = [
     # `clear_stack` only matters to what a freed block holds: yipd's
     # `freed_epochs_test` fails without it, and this crate's tests cannot see it.
-    "crates/yip-crypto/src/session\\.rs:.*replace clear_stack with \\(\\)",
+    "crates/yip-crypto/src/session\\.rs:.*clear_stack",
     "replace <impl Drop for ChaCha20Poly1305Cipher>::drop with \\(\\)",
     "replace <impl Drop for ControlCodec>::drop with \\(\\)",
     "crates/yip-io/src/clock\\.rs:.*replace suspended_ms -> u64 with 0",
