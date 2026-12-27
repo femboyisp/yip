@@ -438,6 +438,41 @@ pub struct Membership {
     max_records_len: usize,
 }
 
+/// The largest record a node registers. A node reads datagrams of up to
+/// [`yip_io::MAX_WIRE_DATAGRAM`] bytes, and a registration adds up to 127 to
+/// its record (a relay's answer to a lookup adds less).
+const MAX_REGISTRATION: usize = yip_io::MAX_WIRE_DATAGRAM - 128;
+
+/// A record for the relays: [`build_signed_record`], without the last of the
+/// `endpoints` where the certificate leaves too little room for all of them.
+fn build_registration(
+    cert: Cert,
+    mut endpoints: Vec<SocketAddr>,
+    seq: u64,
+    sign_priv: &[u8; 32],
+) -> Record {
+    loop {
+        let rec = build_signed_record(cert.clone(), endpoints.clone(), seq, sign_priv);
+        let mut bytes = Vec::new();
+        rec.encode(&mut bytes);
+        if bytes.len() <= MAX_REGISTRATION {
+            return rec;
+        }
+        if endpoints.pop().is_none() {
+            static SAID: std::sync::Once = std::sync::Once::new();
+            SAID.call_once(|| {
+                eprintln!(
+                    "yipd: warning: this node's certificate may be too large to register at a relay: \
+                     the record has {} bytes without any endpoint, and {MAX_REGISTRATION} always fit. \
+                     Fewer routes or tags in it, or a smaller ML-KEM key, make it smaller",
+                    bytes.len()
+                );
+            });
+            return rec;
+        }
+    }
+}
+
 /// Build and sign a `Record` for `cert`/`endpoints`/`seq` with the member's
 /// record-signing private key. Shared by `Membership::new` (the node's own
 /// record) and (via `super::*`) the test module, which uses it to mint
@@ -481,9 +516,19 @@ fn build_signed_record_with_name(
     r
 }
 
-/// Group `recs`, in order, into `Records` messages of at most `max_len`
-/// encoded bytes, at least one record each.
-fn split_records(recs: impl Iterator<Item = Record>, max_len: usize) -> Vec<GossipMsg> {
+/// Maximum number of `Records` reply batches emitted for a single `PullRequest`.
+pub(crate) const MAX_GOSSIP_REPLIES: usize = 32;
+
+/// Group `recs`, in order, into at most `max_batches` `Records` messages of
+/// at most `max_len` encoded bytes each, at least one record each.
+fn split_records(
+    recs: impl Iterator<Item = Record>,
+    max_len: usize,
+    max_batches: usize,
+) -> Vec<GossipMsg> {
+    if max_batches == 0 {
+        return Vec::new();
+    }
     // Message tag and count.
     const HEADER: usize = 1 + 2;
     let mut out = Vec::new();
@@ -497,6 +542,9 @@ fn split_records(recs: impl Iterator<Item = Record>, max_len: usize) -> Vec<Goss
         let rec_len = 2 + encoded.len();
         if !batch.is_empty() && len + rec_len > max_len {
             out.push(GossipMsg::Records(std::mem::take(&mut batch)));
+            if out.len() >= max_batches {
+                return out;
+            }
             len = HEADER;
         }
         len += rec_len;
@@ -822,7 +870,7 @@ impl Membership {
     /// name defaults to the machine's hostname. A name the CA put into the
     /// cert is still there.
     pub fn sign_registration(&self, seq: u64) -> Record {
-        build_signed_record(
+        build_registration(
             self.own_cert.clone(),
             self.own_endpoints.clone(),
             seq,
@@ -835,6 +883,27 @@ impl Membership {
     /// [`yip_rendezvous::NatObservations`]).
     pub fn sign_nat_obs(&self, seq: u64, addrs: &[SocketAddr]) -> yip_rendezvous::NatObservations {
         yip_rendezvous::NatObservations::sign(self.own_cert.clone(), seq, addrs, &self.sign_priv)
+    }
+
+    /// Mint a fresh signed registration `Record` and its v0.3.0 relay- and
+    /// transport-bound Ed25519 proof (`RegisterSignedV2`).
+    pub fn sign_registration_v2(
+        &self,
+        seq: u64,
+        relay_id: &[u8; 32],
+        transport: u8,
+        nonce: &[u8; 16],
+    ) -> (Record, [u8; 64]) {
+        let record = self.sign_registration(seq);
+        let reg_sig = yip_rendezvous::sign_reg_v2(
+            &self.sign_priv,
+            relay_id,
+            transport,
+            nonce,
+            &record.node_id,
+            record.seq,
+        );
+        (record, reg_sig)
     }
 
     /// Return a lightweight, thread-safe handle for signing registration records
@@ -882,7 +951,26 @@ impl RegistrationSigner {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .clone();
-        build_signed_record(view.cert, view.endpoints, seq, &self.sign_priv)
+        build_registration(view.cert, view.endpoints, seq, &self.sign_priv)
+    }
+
+    pub fn sign_v2(
+        &self,
+        seq: u64,
+        relay_id: &[u8; 32],
+        transport: u8,
+        nonce: &[u8; 16],
+    ) -> (Record, [u8; 64]) {
+        let record = self.sign(seq);
+        let reg_sig = yip_rendezvous::sign_reg_v2(
+            &self.sign_priv,
+            relay_id,
+            transport,
+            nonce,
+            &record.node_id,
+            record.seq,
+        );
+        (record, reg_sig)
     }
 }
 
@@ -1071,20 +1159,29 @@ impl Membership {
     /// dropped while initial discovery and short bursts succeed.
     pub fn ingest_record_rate_limited(&mut self, rec: Record, now: u64, now_ms: u64) -> bool {
         let mut changed = self.sweep(now);
-
-        if self.verify_record(&rec, now) {
-            let is_remote_bump = rec.node_id != self.own_node_id
-                && self
-                    .directory
-                    .get(&rec.node_id)
-                    .is_some_and(|existing| rec.seq > existing.seq);
-            if is_remote_bump && !self.allow_peer_seq_bump(rec.node_id, now_ms) {
-                return changed;
-            }
-            changed |= self.insert_if_newer(rec);
-        }
-
+        changed |= self.ingest_record_rate_limited_no_sweep(rec, now, now_ms);
         changed
+    }
+
+    fn ingest_record_rate_limited_no_sweep(&mut self, rec: Record, now: u64, now_ms: u64) -> bool {
+        let is_remote_bump = if let Some(existing) = self.directory.get(&rec.node_id) {
+            if rec.seq <= existing.seq {
+                return false;
+            }
+            rec.node_id != self.own_node_id
+        } else {
+            false
+        };
+        if is_remote_bump && !self.has_peer_seq_bump_token(rec.node_id, now_ms) {
+            return false;
+        }
+        if !self.verify_record(&rec, now) {
+            return false;
+        }
+        if is_remote_bump && !self.allow_peer_seq_bump(rec.node_id, now_ms) {
+            return false;
+        }
+        self.insert_if_newer(rec)
     }
 
     /// Anti-entropy step. `now` is WALL-CLOCK seconds (forwarded to
@@ -1100,12 +1197,19 @@ impl Membership {
     ///   ones are dropped, not poisoned); no reply.
     pub fn on_gossip(&mut self, msg: GossipMsg, now: u64) -> Vec<GossipMsg> {
         let now_ms = self.monotonic_ms();
-        self.on_gossip_at(msg, now, now_ms)
+        self.on_gossip_at(msg, now, now_ms).0
     }
 
     /// Deterministic-clock variant of [`on_gossip`](Self::on_gossip) taking an
     /// explicit monotonic `now_ms` for the per-peer `seq`-bump rate limiter.
-    pub fn on_gossip_at(&mut self, msg: GossipMsg, now: u64, now_ms: u64) -> Vec<GossipMsg> {
+    /// Returns `(replies, changed)` where `changed` indicates whether the
+    /// directory was modified.
+    pub fn on_gossip_at(
+        &mut self,
+        msg: GossipMsg,
+        now: u64,
+        now_ms: u64,
+    ) -> (Vec<GossipMsg>, bool) {
         match msg {
             GossipMsg::Digest(entries) => {
                 let want: Vec<NodeId> = entries
@@ -1118,21 +1222,30 @@ impl Membership {
                         (!have_enough).then_some(nid)
                     })
                     .collect();
-                if want.is_empty() {
+                let replies = if want.is_empty() {
                     Vec::new()
                 } else {
                     vec![GossipMsg::PullRequest(want)]
-                }
+                };
+                (replies, false)
             }
             GossipMsg::PullRequest(ids) => {
-                let recs = ids.iter().filter_map(|nid| self.directory.get(nid));
-                split_records(recs.cloned(), self.max_records_len)
+                let mut seen = std::collections::HashSet::with_capacity(ids.len());
+                let recs = ids
+                    .iter()
+                    .filter(|nid| seen.insert(**nid))
+                    .filter_map(|nid| self.directory.get(nid));
+                (
+                    split_records(recs.cloned(), self.max_records_len, MAX_GOSSIP_REPLIES),
+                    false,
+                )
             }
             GossipMsg::Records(recs) => {
+                let mut changed = self.sweep(now);
                 for r in recs {
-                    let _ = self.ingest_record_rate_limited(r, now, now_ms);
+                    changed |= self.ingest_record_rate_limited_no_sweep(r, now, now_ms);
                 }
-                Vec::new()
+                (Vec::new(), changed)
             }
         }
     }
@@ -1213,10 +1326,27 @@ impl Membership {
         self.member_or_admitted_cert_valid(pubkey, None, now)
     }
 
+    /// Whether the local directory holds a currently valid (unexpired,
+    /// verifying) record for `node` at wall-clock `now`.
+    pub fn has_verified_node(&self, node: &NodeId, now: u64) -> bool {
+        self.directory.get(node).is_some_and(|rec| {
+            rec.node_id == *node && self.verify_cert(&rec.cert, &rec.cert.member_pubkey, now)
+        })
+    }
+
     // ── internal helpers ───────────────────────────────────────────────
 
     fn monotonic_ms(&self) -> u64 {
         u64::try_from(self.created_at.elapsed().as_millis()).unwrap_or(u64::MAX)
+    }
+
+    fn has_peer_seq_bump_token(&self, nid: NodeId, now_ms: u64) -> bool {
+        let Some(bucket) = self.peer_seq_buckets.get(&nid) else {
+            return true;
+        };
+        let elapsed = now_ms.saturating_sub(bucket.last_refill_ms);
+        let refill = u32::try_from(elapsed / PEER_SEQ_REFILL_MS).unwrap_or(u32::MAX);
+        bucket.tokens.saturating_add(refill) > 0
     }
 
     /// Check and consume one token from the per-peer `seq`-bump bucket.
@@ -2865,7 +2995,7 @@ mod tests {
         };
         let two = encoded_len(&GossipMsg::Records(recs[..2].to_vec()));
         let batches = |max_len| -> Vec<usize> {
-            split_records(recs.iter().cloned(), max_len)
+            split_records(recs.iter().cloned(), max_len, MAX_GOSSIP_REPLIES)
                 .iter()
                 .map(|msg| {
                     assert!(encoded_len(msg) <= max_len);
@@ -3327,6 +3457,73 @@ mod tests {
         }
     }
 
+    /// What a node registers, and what a relay answers a lookup of it with,
+    /// fit in the datagrams nodes read. Too many endpoints go, the last first.
+    #[test]
+    fn a_registration_fits_in_a_datagram() {
+        use yip_rendezvous::{encode, Message, REG_TRANSPORT_UDP};
+        let ca = ca_key(1);
+        let sk = SigningKey::from_bytes(&[11u8; 32]);
+        let eps: Vec<SocketAddr> = (1..=8)
+            .map(|i| format!("[2001:db8::{i}]:51820").parse().unwrap())
+            .collect();
+        // ML-KEM-512, -768 and -1024.
+        for (key, kept) in [(800, 8..=8), (1184, 8..=8), (1568, 1..=7)] {
+            let mut cert = make_cert(
+                &ca,
+                [10u8; 32],
+                sk.verifying_key().to_bytes(),
+                [7u8; 16],
+                100,
+                1_000_000,
+            );
+            cert.tags = vec![(yip_membership::cert::TAG_PQ_ENCAPS_KEY, vec![7; key])];
+            cert.ca_sig = ca
+                .sign(&yip_membership::cert::cert_signing_body(&cert))
+                .to_bytes();
+            let m = Membership::new(
+                vec![ca.verifying_key().to_bytes()],
+                [7u8; 16],
+                cert,
+                sk.to_bytes(),
+                empty_roots(),
+                eps.clone(),
+            );
+            let nonce = [3u8; 16];
+            let by_node = m.sign_registration_v2(9, &[1; 32], REG_TRANSPORT_UDP, &nonce);
+            let by_thread = m
+                .registration_signer()
+                .sign_v2(9, &[1; 32], REG_TRANSPORT_UDP, &nonce);
+            for (record, reg_sig) in [by_node, by_thread] {
+                let n = record.endpoints.len();
+                assert!(kept.contains(&n), "{key}: {n}");
+                assert_eq!(record.endpoints, eps[..n], "the first ones");
+                assert!(m.verify_record(&record, 500));
+                let answer = Message::PeerInfo {
+                    node: record.node_id,
+                    reflexive: eps[0],
+                    record: Some(record.clone()),
+                };
+                let register = Message::RegisterSignedV2 {
+                    record: Box::new(record),
+                    relay_id: [1; 32],
+                    transport: REG_TRANSPORT_UDP,
+                    nonce,
+                    reg_sig,
+                };
+                // A relay pads its answers by up to 64 bytes; a node does not
+                // pad a registration this long.
+                for (msg, pad) in [(answer, 64), (register, 0)] {
+                    let mut plain = Vec::new();
+                    encode(&msg, &mut plain);
+                    let sent =
+                        yip_obf::obfuscate(&[1; 16], yip_obf::RDV_TYPE, &plain, pad).unwrap();
+                    assert!(sent.len() <= yip_io::MAX_WIRE_DATAGRAM, "{}", sent.len());
+                }
+            }
+        }
+    }
+
     /// A member's registration is a validly signed record, newer than its
     /// gossiped one, that anyone can fetch from the server: gossiped by
     /// somebody else, it does not take the member's name away.
@@ -3566,5 +3763,35 @@ mod tests {
         // At t=101_000 (only 1_000ms since full-bucket reset at 100_000), no refill yet.
         let r10 = build_signed_record_with_name(cert, vec![], 10, Some("n10"), &sk.to_bytes());
         assert!(!m.ingest_record_rate_limited(r10, 500, 101_000));
+    }
+
+    /// A member whose certificate has run out is not a verified one.
+    #[test]
+    fn a_node_is_verified_only_while_its_cert_is_valid() {
+        let ca = ca_key(1);
+        let net = [7u8; 16];
+        let (mut m, _) = fresh_membership(&ca, net, 10);
+        let sk = SigningKey::from_bytes(&[22u8; 32]);
+        let cert = make_cert(&ca, [21; 32], sk.verifying_key().to_bytes(), net, 0, 10_000);
+        let rec = build_signed_record_with_name(cert, vec![], 1, None, &sk.to_bytes());
+        let node = rec.node_id;
+        assert!(!m.has_verified_node(&node, 500));
+        assert!(m.ingest_record(rec, 500));
+        assert!(m.has_verified_node(&node, 500));
+        assert!(!m.has_verified_node(&node, 20_000));
+    }
+
+    /// An empty bucket says so until a whole token is back, before the
+    /// record's signature is checked.
+    #[test]
+    fn an_empty_seq_bucket_has_no_token_until_one_is_back() {
+        let (mut m, _) = fresh_membership(&ca_key(1), [7; 16], 10);
+        let node = [9; 16];
+        assert!(m.has_peer_seq_bump_token(node, 1_000));
+        for _ in 0..PEER_SEQ_BURST {
+            assert!(m.allow_peer_seq_bump(node, 1_000));
+        }
+        assert!(!m.has_peer_seq_bump_token(node, 1_000 + PEER_SEQ_REFILL_MS - 1));
+        assert!(m.has_peer_seq_bump_token(node, 1_000 + PEER_SEQ_REFILL_MS));
     }
 }

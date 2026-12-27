@@ -64,10 +64,12 @@ CA_PUB="$(echo "$CA_OUT" | grep '^ca_public=' | cut -d= -f2)"
 
 GENKEY_X="$("$YIPD" --genkey)"
 PRIV_X="$(echo "$GENKEY_X" | grep '^private=' | cut -d= -f2)"
+PQ_SEED_X="$(echo "$GENKEY_X" | grep '^local_pq_seed=' | cut -d= -f2)"
 PUB_X="$(echo "$GENKEY_X" | grep '^public=' | cut -d= -f2)"
 
 GENKEY_Y="$("$YIPD" --genkey)"
 PRIV_Y="$(echo "$GENKEY_Y" | grep '^private=' | cut -d= -f2)"
+PQ_SEED_Y="$(echo "$GENKEY_Y" | grep '^local_pq_seed=' | cut -d= -f2)"
 PUB_Y="$(echo "$GENKEY_Y" | grep '^public=' | cut -d= -f2)"
 PQ_PUB_Y="$(echo "$GENKEY_Y" | grep '^pq_public=' | cut -d= -f2)"
 SIGNKEY_Y="$("$YIPCA" genkey)"
@@ -96,6 +98,7 @@ echo "$CA_PRIV" | "$YIPCA" sign-roots --roots "$ROOTS_IN" --version 1 > "$ROOTS_
 CFG_X="$TMPDIR_TEST/yipX.conf"
 cat > "$CFG_X" <<EOF
 local_private=${PRIV_X}
+local_pq_seed=${PQ_SEED_X}
 local_public=${PUB_X}
 listen=${IP_X}:${PORT}
 device=${TUN_DEV}
@@ -110,6 +113,7 @@ EOF
 CFG_Y="$TMPDIR_TEST/yipY.conf"
 cat > "$CFG_Y" <<EOF
 local_private=${PRIV_Y}
+local_pq_seed=${PQ_SEED_Y}
 local_public=${PUB_Y}
 listen=${IP_Y}:${PORT}
 device=${TUN_DEV}

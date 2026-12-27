@@ -528,6 +528,25 @@ impl Rendezvous for MockRdv {
             None => Some(self.to_server(yip_rendezvous::Message::Register { node, counter: 0 })),
         }
     }
+    fn request_challenge(&mut self) -> Option<EgressDatagram> {
+        Some(self.to_server(yip_rendezvous::Message::RegChallengeReq))
+    }
+    fn register_v2(
+        &mut self,
+        record: yip_membership::Record,
+        relay_id: [u8; 32],
+        transport: u8,
+        nonce: [u8; 16],
+        reg_sig: [u8; 64],
+    ) -> Option<EgressDatagram> {
+        Some(self.to_server(yip_rendezvous::Message::RegisterSignedV2 {
+            record: Box::new(record),
+            relay_id,
+            transport,
+            nonce,
+            reg_sig,
+        }))
+    }
     fn lookup(&mut self, node: NodeId) -> EgressDatagram {
         self.to_server(yip_rendezvous::Message::Lookup { node })
     }
@@ -568,6 +587,15 @@ impl Rendezvous for MockRdv {
                 seen: Some(seen),
                 obs,
             }) => RdvEvent::NatObs { seen, obs },
+            Some(yip_rendezvous::Message::RegChallenge {
+                relay_id,
+                transport,
+                nonce,
+            }) => RdvEvent::RegChallenge {
+                relay_id,
+                transport,
+                nonce,
+            },
             _ => RdvEvent::Ignored,
         }
     }

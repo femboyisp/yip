@@ -293,9 +293,11 @@ capture_raw_obf() {
     genkey_a="$("$yipd_bin" --genkey)"
     genkey_b="$("$yipd_bin" --genkey)"
     priv_a="$(echo "$genkey_a" | grep '^private=' | cut -d= -f2)"
+    pq_seed_a="$(echo "$genkey_a" | grep '^local_pq_seed=' | cut -d= -f2)"
     pub_a="$(echo "$genkey_a" | grep '^public=' | cut -d= -f2)"
 pq_pub_a="$(echo "$genkey_a" | grep '^pq_public=' | cut -d= -f2)"
     priv_b="$(echo "$genkey_b" | grep '^private=' | cut -d= -f2)"
+    pq_seed_b="$(echo "$genkey_b" | grep '^local_pq_seed=' | cut -d= -f2)"
     pub_b="$(echo "$genkey_b" | grep '^public=' | cut -d= -f2)"
 pq_pub_b="$(echo "$genkey_b" | grep '^pq_public=' | cut -d= -f2)"
 
@@ -304,6 +306,7 @@ pq_pub_b="$(echo "$genkey_b" | grep '^pq_public=' | cut -d= -f2)"
 
     cat > "$cfg_a" <<EOF
 local_private=${priv_a}
+local_pq_seed=${pq_seed_a}
 local_public=${pub_a}
 peer_public=${pub_b}
 pq_public_key=${pq_pub_b}
@@ -316,6 +319,7 @@ EOF
 
     cat > "$cfg_b" <<EOF
 local_private=${priv_b}
+local_pq_seed=${pq_seed_b}
 local_public=${pub_b}
 peer_public=${pub_a}
 pq_public_key=${pq_pub_a}
@@ -453,9 +457,11 @@ capture_quic() {
     genkey_a="$("$yipd_bin" --genkey)"
     genkey_b="$("$yipd_bin" --genkey)"
     priv_a="$(echo "$genkey_a" | grep '^private=' | cut -d= -f2)"
+    pq_seed_a="$(echo "$genkey_a" | grep '^local_pq_seed=' | cut -d= -f2)"
     pub_a="$(echo "$genkey_a" | grep '^public=' | cut -d= -f2)"
 pq_pub_a="$(echo "$genkey_a" | grep '^pq_public=' | cut -d= -f2)"
     priv_b="$(echo "$genkey_b" | grep '^private=' | cut -d= -f2)"
+    pq_seed_b="$(echo "$genkey_b" | grep '^local_pq_seed=' | cut -d= -f2)"
     pub_b="$(echo "$genkey_b" | grep '^public=' | cut -d= -f2)"
 pq_pub_b="$(echo "$genkey_b" | grep '^pq_public=' | cut -d= -f2)"
 
@@ -464,6 +470,7 @@ pq_pub_b="$(echo "$genkey_b" | grep '^pq_public=' | cut -d= -f2)"
 
     cat > "$cfg_a" <<EOF
 local_private=${priv_a}
+local_pq_seed=${pq_seed_a}
 local_public=${pub_a}
 peer_public=${pub_b}
 pq_public_key=${pq_pub_b}
@@ -475,6 +482,7 @@ EOF
 
     cat > "$cfg_b" <<EOF
 local_private=${priv_b}
+local_pq_seed=${pq_seed_b}
 local_public=${pub_b}
 peer_public=${pub_a}
 pq_public_key=${pq_pub_a}
@@ -612,9 +620,11 @@ capture_tls() {
     genkey_a="$("$yipd_bin" --genkey)"
     genkey_b="$("$yipd_bin" --genkey)"
     priv_a="$(echo "$genkey_a" | grep '^private=' | cut -d= -f2)"
+    pq_seed_a="$(echo "$genkey_a" | grep '^local_pq_seed=' | cut -d= -f2)"
     pub_a="$(echo "$genkey_a" | grep '^public=' | cut -d= -f2)"
 pq_pub_a="$(echo "$genkey_a" | grep '^pq_public=' | cut -d= -f2)"
     priv_b="$(echo "$genkey_b" | grep '^private=' | cut -d= -f2)"
+    pq_seed_b="$(echo "$genkey_b" | grep '^local_pq_seed=' | cut -d= -f2)"
     pub_b="$(echo "$genkey_b" | grep '^public=' | cut -d= -f2)"
 pq_pub_b="$(echo "$genkey_b" | grep '^pq_public=' | cut -d= -f2)"
 
@@ -623,6 +633,7 @@ pq_pub_b="$(echo "$genkey_b" | grep '^pq_public=' | cut -d= -f2)"
 
     cat > "$cfg_a" <<EOF
 local_private=${priv_a}
+local_pq_seed=${pq_seed_a}
 local_public=${pub_a}
 peer_public=${pub_b}
 pq_public_key=${pq_pub_b}
@@ -635,6 +646,7 @@ EOF
 
     cat > "$cfg_b" <<EOF
 local_private=${priv_b}
+local_pq_seed=${pq_seed_b}
 local_public=${pub_b}
 peer_public=${pub_a}
 pq_public_key=${pq_pub_a}
@@ -806,9 +818,11 @@ capture_relay() {
     genkey_a="$("$yipd_bin" --genkey)"
     genkey_b="$("$yipd_bin" --genkey)"
     priv_a="$(echo "$genkey_a" | grep '^private=' | cut -d= -f2)"
+    pq_seed_a="$(echo "$genkey_a" | grep '^local_pq_seed=' | cut -d= -f2)"
     pub_a="$(echo "$genkey_a" | grep '^public=' | cut -d= -f2)"
 pq_pub_a="$(echo "$genkey_a" | grep '^pq_public=' | cut -d= -f2)"
     priv_b="$(echo "$genkey_b" | grep '^private=' | cut -d= -f2)"
+    pq_seed_b="$(echo "$genkey_b" | grep '^local_pq_seed=' | cut -d= -f2)"
     pub_b="$(echo "$genkey_b" | grep '^public=' | cut -d= -f2)"
 pq_pub_b="$(echo "$genkey_b" | grep '^pq_public=' | cut -d= -f2)"
     obf_psk="$(openssl rand -hex 32)"
@@ -820,6 +834,7 @@ pq_pub_b="$(echo "$genkey_b" | grep '^pq_public=' | cut -d= -f2)"
 
     cat > "$cfg_a" <<EOF
 local_private=${priv_a}
+local_pq_seed=${pq_seed_a}
 local_public=${pub_a}
 listen=${ip_a}:${port_a}
 device=${tun_dev}
@@ -833,6 +848,7 @@ EOF
 
     cat > "$cfg_b" <<EOF
 local_private=${priv_b}
+local_pq_seed=${pq_seed_b}
 local_public=${pub_b}
 listen=${ip_b}:${port_b}
 device=${tun_dev}

@@ -2056,3 +2056,23 @@ fn an_unanswered_init_is_refreshed_at_growing_gaps_and_at_most_four_times() {
     }
     assert_eq!(changed, [4_000, 12_000, 28_000, 60_000]);
 }
+
+/// Under load an unproven connection names its peer only by an Init that
+/// echoes a cookie, sealed for this node.
+#[test]
+fn under_load_only_an_init_with_a_cookie_names_its_peer() {
+    let mut p = pair(false);
+    p.pm_r.set_handshake_cookie_threshold(0);
+    let init = first_init(&mut p);
+    let reply = udp(p.pm_r.on_udp(p.ep_i, &init, 10));
+    let echo = echo_cookie(&cookie_in(&reply[0].bytes), &init, &p.kp_r.public);
+    assert_eq!(p.pm_r.peek_provisional_sender(p.ep_i, &init, 20), None);
+    assert_eq!(
+        p.pm_r.peek_provisional_sender(p.ep_i, &echo, 20),
+        Some(p.kp_i.public)
+    );
+    let mut torn = echo;
+    *torn.last_mut().unwrap() ^= 1;
+    assert_eq!(p.pm_r.peek_provisional_sender(p.ep_i, &torn, 20), None);
+    assert_no_session_state(&p.pm_r, None);
+}

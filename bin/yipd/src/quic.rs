@@ -45,7 +45,7 @@
 //! through [`PeerManager::on_tun`] the same way; [`PeerManager::tick`] fires on
 //! cadence.
 
-use std::net::{SocketAddr, UdpSocket};
+use std::net::{IpAddr, SocketAddr, UdpSocket};
 use std::os::fd::{AsRawFd, RawFd};
 use std::sync::Arc;
 use std::time::Instant;
@@ -56,7 +56,8 @@ use quinn_proto::congestion;
 use quinn_proto::crypto::rustls::{QuicClientConfig, QuicServerConfig};
 use quinn_proto::{
     ClientConfig, ConnectError, Connection, ConnectionHandle, DatagramEvent, Endpoint,
-    EndpointConfig, Event, RttEstimator, SendDatagramError, ServerConfig, TransportConfig,
+    EndpointConfig, EndpointEvent, Event, RttEstimator, SendDatagramError, ServerConfig,
+    TransportConfig,
 };
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
 use rustls::pki_types::{CertificateDer, PrivatePkcs8KeyDer, ServerName, UnixTime};
@@ -68,6 +69,7 @@ use yip_io::MAX_WIRE_DATAGRAM;
 use yip_transport::plpmtu::PLPMTU_LADDER;
 
 use crate::handshake::PacketType;
+use crate::net_group::net_group;
 use crate::peer_manager::PeerManager;
 
 // ── tunables shared with the Task-1 spike (proven; do NOT re-derive) ──────────
@@ -159,6 +161,20 @@ const MAX_QUIC_CONNS: usize = 256;
 
 /// Timeout for inbound unestablished QUIC handshakes before pruning (#49).
 const QUIC_HANDSHAKE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// How long an accepted connection may go without carrying a datagram that a
+/// peer's keys vouch for: quinn's idle timeout, so a quiet connection of a
+/// peer's is kept no shorter than before, and longer than the keepalive
+/// interval of a session.
+const QUIC_UNPROVEN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// Unproven connections from addresses no peer is configured at, at most.
+/// They do not count against [`MAX_QUIC_CONNS`].
+const QUIC_UNPROVEN_MAX: usize = 64;
+
+/// Unproven connections from one address (or IPv6 /64). A peer's configured
+/// address has as many of its own for each peer there, outside the total.
+const QUIC_UNPROVEN_PER_IP: usize = 4;
 
 /// FEC symbol size for a QUIC connection whose `max_datagram_size` is `mds`:
 /// `min(QUIC_SYMBOL_CAP, mds − QUIC_YIP_OVERHEAD)`. At the fixed
@@ -409,6 +425,18 @@ struct ConnEntry {
     dead: bool,
     /// When the connection was instantiated.
     created_at: Instant,
+    /// We dialed it, so it goes to a peer's configured address.
+    dialed: bool,
+    /// It carried a datagram that a peer's keys vouch for
+    /// ([`QuicEndpoint::prove`]). QUIC itself authenticates nobody.
+    proven: bool,
+}
+
+impl ConnEntry {
+    /// Whether it may be anybody's.
+    fn unproven(&self) -> bool {
+        !self.dialed && !self.proven
+    }
 }
 
 /// A single `quinn-proto` [`Endpoint`] multiplexing every peer connection. The
@@ -417,6 +445,29 @@ struct ConnEntry {
 struct QuicEndpoint {
     endpoint: Endpoint,
     conns: Vec<ConnEntry>,
+    /// The addresses peers are configured at, once for each peer.
+    peer_ips: Vec<IpAddr>,
+}
+
+/// What to do with a new connection.
+#[derive(Debug, PartialEq, Eq)]
+enum Admission {
+    Accept,
+    /// Accept it in place of this older one.
+    Replace(ConnectionHandle),
+    /// Have it prove its address first, which holds no place meanwhile.
+    Retry,
+    Refuse,
+}
+
+/// Tell the endpoint that `entry` is gone, so that it forgets it too.
+fn forget(endpoint: &mut Endpoint, entry: &mut ConnEntry) {
+    while let Some(ev) = entry.conn.poll_endpoint_events() {
+        let _ = endpoint.handle_event(entry.handle, ev);
+    }
+    if !entry.conn.is_drained() {
+        let _ = endpoint.handle_event(entry.handle, EndpointEvent::drained());
+    }
 }
 
 impl QuicEndpoint {
@@ -436,6 +487,69 @@ impl QuicEndpoint {
         Self {
             endpoint,
             conns: Vec::new(),
+            peer_ips: Vec::new(),
+        }
+    }
+
+    /// The addresses peers are configured at, once for each peer.
+    fn set_peer_ips(&mut self, ips: impl Iterator<Item = IpAddr>) {
+        self.peer_ips = ips.map(|ip| ip.to_canonical()).collect();
+    }
+
+    /// The connection from `addr` carried a datagram that a peer's keys
+    /// vouch for: it keeps its place from now on.
+    fn prove(&mut self, addr: SocketAddr) {
+        for c in self.conns.iter_mut().filter(|c| c.peer_addr == addr) {
+            c.proven = true;
+        }
+    }
+
+    /// Judge a new connection from `ip`; `validated` if it is known to
+    /// receive there. A newcomer is never refused because of unproven
+    /// connections: the oldest of them gives way, once the newcomer has
+    /// shown that it is not a forged source address.
+    fn admit(&self, ip: IpAddr, validated: bool) -> Admission {
+        let ip = ip.to_canonical();
+        let peers_at = |ip: IpAddr| {
+            let ip = ip.to_canonical();
+            self.peer_ips.iter().filter(|&&p| p == ip).count()
+        };
+        let known = peers_at(ip);
+        let strangers: Vec<&ConnEntry> = self
+            .conns
+            .iter()
+            .filter(|c| c.unproven() && peers_at(c.peer_addr.ip()) == 0)
+            .collect();
+        if self.conns.len() - strangers.len() >= MAX_QUIC_CONNS {
+            return Admission::Refuse;
+        }
+        let same: Vec<&ConnEntry> = if known > 0 {
+            self.conns
+                .iter()
+                .filter(|c| c.unproven() && c.peer_addr.ip().to_canonical() == ip)
+                .collect()
+        } else {
+            strangers
+                .iter()
+                .copied()
+                .filter(|c| net_group(c.peer_addr.ip()) == net_group(ip))
+                .collect()
+        };
+        // `conns` is in order of arrival.
+        let gives_way = if same.len() >= QUIC_UNPROVEN_PER_IP * known.max(1) {
+            same.first()
+        } else if known == 0 && strangers.len() >= QUIC_UNPROVEN_MAX {
+            strangers.first()
+        } else {
+            None
+        };
+        let crowded = gives_way.is_some()
+            || same.iter().any(|c| !c.up)
+            || (known == 0 && strangers.len() >= QUIC_UNPROVEN_MAX / 2);
+        match gives_way {
+            _ if crowded && !validated => Admission::Retry,
+            Some(c) => Admission::Replace(c.handle),
+            None => Admission::Accept,
         }
     }
 
@@ -451,6 +565,8 @@ impl QuicEndpoint {
             up: false,
             dead: false,
             created_at: now,
+            dialed: true,
+            proven: false,
         });
         Ok(())
     }
@@ -470,16 +586,13 @@ impl QuicEndpoint {
         data: BytesMut,
         out: &mut Vec<OutPacket>,
     ) {
-        let Self {
-            endpoint, conns, ..
-        } = self;
         let mut resp = Vec::new();
-        let Some(event) = endpoint.handle(now, from, None, None, data, &mut resp) else {
+        let Some(event) = self.endpoint.handle(now, from, None, None, data, &mut resp) else {
             return;
         };
         match event {
             DatagramEvent::ConnectionEvent(ch, ev) => {
-                if let Some(entry) = conns.iter_mut().find(|c| c.handle == ch) {
+                if let Some(entry) = self.conns.iter_mut().find(|c| c.handle == ch) {
                     entry.conn.handle_event(ev);
                 }
             }
@@ -490,29 +603,45 @@ impl QuicEndpoint {
                 });
             }
             DatagramEvent::NewConnection(incoming) => {
-                // Prune expired unestablished connections first
-                conns.retain(|c| {
-                    !(now.saturating_duration_since(c.created_at) > QUIC_HANDSHAKE_TIMEOUT && !c.up)
-                });
-                if conns.len() >= MAX_QUIC_CONNS {
-                    // Capacity reached; cleanly refuse to protect against accept-flood state exhaustion
-                    let mut buf = Vec::new();
-                    let t = endpoint.refuse(incoming, &mut buf);
-                    out.push(OutPacket {
-                        dst: t.destination,
-                        bytes: buf[..t.size].to_vec(),
-                    });
-                    return;
+                let answer = |t: quinn_proto::Transmit, buf: &[u8]| OutPacket {
+                    dst: t.destination,
+                    bytes: buf[..t.size].to_vec(),
+                };
+                match self.admit(from.ip(), incoming.remote_address_validated()) {
+                    Admission::Accept => {}
+                    Admission::Replace(old) => {
+                        if let Some(i) = self.conns.iter().position(|c| c.handle == old) {
+                            let mut entry = self.conns.remove(i);
+                            forget(&mut self.endpoint, &mut entry);
+                        }
+                    }
+                    Admission::Retry => {
+                        let mut buf = Vec::new();
+                        // It can only fail for a client that has already
+                        // been through one, and that one is validated.
+                        if let Ok(t) = self.endpoint.retry(incoming, &mut buf) {
+                            out.push(answer(t, &buf));
+                        }
+                        return;
+                    }
+                    Admission::Refuse => {
+                        let mut buf = Vec::new();
+                        let t = self.endpoint.refuse(incoming, &mut buf);
+                        out.push(answer(t, &buf));
+                        return;
+                    }
                 }
                 let mut buf = Vec::new();
-                match endpoint.accept(incoming, now, &mut buf, None) {
-                    Ok((handle, conn)) => conns.push(ConnEntry {
+                match self.endpoint.accept(incoming, now, &mut buf, None) {
+                    Ok((handle, conn)) => self.conns.push(ConnEntry {
                         handle,
                         conn,
                         peer_addr: from,
                         up: false,
                         dead: false,
                         created_at: now,
+                        dialed: false,
+                        proven: false,
                     }),
                     Err(e) => {
                         if let Some(t) = e.response {
@@ -571,14 +700,21 @@ impl QuicEndpoint {
                 }
             }
 
-            if !entry.up && now.saturating_duration_since(entry.created_at) > QUIC_HANDSHAKE_TIMEOUT
+            let age = now.saturating_duration_since(entry.created_at);
+            if (!entry.up && age > QUIC_HANDSHAKE_TIMEOUT)
+                || (entry.unproven() && age > QUIC_UNPROVEN_TIMEOUT)
             {
                 entry.dead = true;
             }
 
             drain_transmits(&mut entry.conn, now, out);
         }
-        conns.retain(|c| !c.dead);
+        conns.retain_mut(|c| {
+            if c.dead {
+                forget(endpoint, c);
+            }
+            !c.dead
+        });
     }
 
     /// Hand one yip egress datagram to the connection for `dst`.
@@ -788,11 +924,9 @@ pub fn run_quic(
     let poller = Epoll::new(sock.as_raw_fd(), tun_fd)?;
 
     let mut qe = QuicEndpoint::new();
+    qe.set_peer_ips(peers.iter().map(|(_, addr)| addr.ip()));
     let start = Instant::now();
-    // The DATAGRAM budget at the fixed MTU, from the start: a handshake Init
-    // built from TUN traffic before any connection is up must already be cut
-    // to it. Refined from the connection's `max_size()` below.
-    manager.set_max_egress_len(QUIC_DATAGRAM_BUDGET);
+    size_for_quic(manager);
 
     // Client-role peers we must dial; server-role peers are reached by accepting.
     let mut client_peers: Vec<ClientPeer> = peers
@@ -804,10 +938,6 @@ pub fn run_quic(
         })
         .collect();
 
-    // Symbol size is set once, when the first connection reaches 1-RTT, before
-    // the inner yip handshake builds any DataPlane (received frames — which
-    // trigger the inner handshake — are processed after this point each loop).
-    let mut symbol_set = false;
     let mut tun_batch = Vec::new();
 
     loop {
@@ -849,27 +979,26 @@ pub fn run_quic(
 
         // 2. Drive connections: events + received DATAGRAM frames + transmits.
         let mut recv: Vec<(SocketAddr, Bytes)> = Vec::new();
-        let mut newly_up: Vec<usize> = Vec::new();
-        qe.drive(now, &mut out, &mut recv, &mut newly_up);
+        qe.drive(now, &mut out, &mut recv, &mut Vec::new());
 
-        // 3. Symbol size: set once, from the first established connection's MDS.
-        adopt_first_mds(manager, &mut symbol_set, &newly_up);
-
-        // 4. Each received DATAGRAM frame is a plain yip datagram → PeerManager.
+        // 3. Each received DATAGRAM frame is a plain yip datagram → PeerManager.
         for (peer_addr, payload) in recv {
             let (tun, egress) = owned_out(manager.on_udp(peer_addr, &payload, now_ms));
+            if manager.take_proven_sender().is_some() {
+                qe.prove(peer_addr);
+            }
             for inner in tun {
                 write_tun(tun_fd, &inner);
             }
             send_egress(&mut qe, &egress, now, &mut out);
         }
 
-        // 5. TUN frames → PeerManager → QUIC egress.
+        // 4. TUN frames → PeerManager → QUIC egress.
         if ready.tun {
             drain_tun(tun_fd, manager, &mut qe, now, now_ms, &mut out);
         }
 
-        // 6. Cadence tick (feedback / keepalive / handshake retry / cover).
+        // 5. Cadence tick (feedback / keepalive / handshake retry / cover).
         let ticked = manager.tick(now_ms).map(|dgs| dgs.to_vec());
         if let Some(egress) = ticked {
             send_egress(&mut qe, &egress, now, &mut out);
@@ -879,10 +1008,10 @@ pub fn run_quic(
             write_tun(tun_fd, &inner);
         }
 
-        // 7. Flush any transmits the sends/handshake progression produced.
+        // 6. Flush any transmits the sends/handshake progression produced.
         qe.flush_transmits(now, &mut out);
 
-        // 8. Put everything on the wire.
+        // 7. Put everything on the wire.
         for p in &out {
             send_packet(&sock, p);
         }
@@ -922,20 +1051,13 @@ fn send_packet(sock: &UdpSocket, p: &OutPacket) {
     }
 }
 
-/// Step 3 of [`run_quic`]: the first connection to reach 1-RTT sets the
-/// session symbol size (pinned) and the egress limit from its DATAGRAM size
-/// `mds`; `symbol_set` records that it happened, and later connections
-/// change nothing.
-fn adopt_first_mds(manager: &mut PeerManager, symbol_set: &mut bool, newly_up: &[usize]) {
-    for &mds in newly_up {
-        if !*symbol_set {
-            manager.pin_data_symbol_size(quic_symbol_size(mds));
-            // Handshake fragments, control-frame padding and gossip
-            // batches must fit one DATAGRAM too (#533).
-            manager.set_max_egress_len(mds);
-            *symbol_set = true;
-        }
-    }
+/// Size what `manager` sends for the QUIC costume: every session's symbols,
+/// pinned, and the longest datagram, both for the fixed MTU and before any
+/// connection is up. Never from a connection's own limit: the peer names that
+/// one, and QUIC does not say who the peer is.
+fn size_for_quic(manager: &mut PeerManager) {
+    manager.pin_data_symbol_size(quic_symbol_size(QUIC_DATAGRAM_BUDGET));
+    manager.set_max_egress_len(QUIC_DATAGRAM_BUDGET);
 }
 
 /// Drain pending datagrams from the UDP socket (non-blocking) into the
@@ -1007,6 +1129,9 @@ fn drain_tun(
 }
 
 // ── tests ──────────────────────────────────────────────────────────────────────
+
+#[cfg(test)]
+mod listener_tests;
 
 #[cfg(test)]
 mod tests {
@@ -1722,25 +1847,13 @@ mod tests {
         assert_eq!(flight_id(b"foobar"), 0xbf9c_f968);
     }
 
-    /// The first connection to come up sets the pinned symbol size and the
-    /// egress limit; later ones change neither.
+    /// The sizes are the fixed MTU's, and set before anyone connects.
     #[test]
-    fn the_first_connection_up_sets_symbol_and_egress_limit() {
+    fn the_node_is_sized_for_the_fixed_mtu() {
         let mut pm = manager();
-        let mut symbol_set = false;
-        adopt_first_mds(&mut pm, &mut symbol_set, &[]);
-        assert!(!symbol_set);
-        assert_eq!(pm.data_symbol(), (1200, false));
-        assert_eq!(pm.control_bucket(), 1420);
-
-        adopt_first_mds(&mut pm, &mut symbol_set, &[1000, 1162]);
-        assert!(symbol_set);
-        assert_eq!(pm.data_symbol(), (quic_symbol_size(1000), true));
-        assert_eq!(pm.control_bucket(), 1000);
-
-        adopt_first_mds(&mut pm, &mut symbol_set, &[1162]);
-        assert_eq!(pm.data_symbol(), (quic_symbol_size(1000), true));
-        assert_eq!(pm.control_bucket(), 1000);
+        size_for_quic(&mut pm);
+        assert_eq!(pm.data_symbol(), (QUIC_SYMBOL_CAP, true));
+        assert_eq!(pm.control_bucket(), QUIC_DATAGRAM_BUDGET);
     }
 
     /// An earlier send's error does not end the receive, an unusable socket

@@ -154,8 +154,10 @@ mod defer_repeats_tests {
     }
 }
 
-/// Derive the wire codec's (auth_key, hp_key) from the session channel binding.
-/// Both peers compute the same binding, so both derive the same keys.
+/// Derive a session's (auth_key, hp_key) from its channel binding. Both peers
+/// compute the same binding, so both derive the same keys. They are what the
+/// session's `conn_tag`, control and obfuscation keys come from; the wire
+/// codec's keys differ per direction ([`derive_direction_keys`]).
 pub fn derive_wire_keys(channel_binding: &[u8; 32]) -> ([u8; 16], [u8; 16]) {
     let mut auth = [0u8; 16];
     let mut hp = [0u8; 16];
@@ -164,6 +166,31 @@ pub fn derive_wire_keys(channel_binding: &[u8; 32]) -> ([u8; 16], [u8; 16]) {
     auth.copy_from_slice(&a[..16]);
     hp.copy_from_slice(&h[..16]);
     (auth, hp)
+}
+
+/// Derive the wire codec's (auth_key, hp_key) for one direction of a session.
+///
+/// `data_key` is that direction's first data key. The handshake gives one to
+/// the initiator to send with and the other to the responder, so it ties the
+/// codec's keys to the sender's role, and every holder of the session (a
+/// worker shard, say) has it. It does not follow from the result.
+pub fn derive_direction_keys(
+    auth_key: &[u8; 16],
+    hp_key: &[u8; 16],
+    data_key: &[u8; 32],
+) -> ([u8; 16], [u8; 16]) {
+    let derive = |context: &str, key: &[u8; 16]| {
+        let mut kdf = blake3::Hasher::new_derive_key(context);
+        kdf.update(key);
+        kdf.update(data_key);
+        let mut out = [0u8; 16];
+        kdf.finalize_xof().fill(&mut out);
+        out
+    };
+    (
+        derive("yip v1 wire auth, one direction", auth_key),
+        derive("yip v1 wire hp, one direction", hp_key),
+    )
 }
 
 /// Encode a flow class into the low bits of the frame flags byte.

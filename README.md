@@ -95,7 +95,7 @@ cargo install yipd yip-ca yip-ctrl
 # Or automated installer: curl -fsSL https://raw.githubusercontent.com/femboyisp/yip/main/install.sh | sh
 # Or pre-compiled binary: cargo binstall yipd yip-ca yip-ctrl
 
-# 2. Generate identity keypair (prints private=, public=, and pq_public=)
+# 2. Generate identity keypair (prints private=, public=, local_pq_seed=, and pq_public=)
 #    and print the self-certifying overlay IPv6 address
 sudo mkdir -p /etc/yip
 yipd --genkey | sudo tee /etc/yip/node.key > /dev/null
@@ -105,8 +105,8 @@ yipd --addr $(grep '^public=' /etc/yip/node.key | cut -d= -f2)
 # 3. Install configuration (/etc/yip/yipd.conf)
 # yip defaults to NIST FIPS 203 ML-KEM-768 hybrid key exchange (kem=mlkem768).
 # Turnkey reference configs are in examples/point-to-point/ (yipd-host-a.conf / yipd-host-b.conf).
-# Replace local_private, local_public, and each [peer]'s public_key, pq_public_key (from the
-# peer's `pq_public=` line), and endpoint with your hosts' values.
+# Replace local_private, local_public, local_pq_seed, and each [peer]'s public_key,
+# pq_public_key (from the peer's `pq_public=` line), and endpoint with your hosts' values.
 sudo cp examples/point-to-point/yipd-host-a.conf /etc/yip/yipd.conf
 sudo chmod 0600 /etc/yip/yipd.conf
 
@@ -134,6 +134,7 @@ Direct UDP tunnel between two publicly addressable nodes with Cauchy RS-FEC and 
 # /etc/yip/yipd.conf (Host A: 198.51.100.1)
 local_private = dd152fc311a115549005da852d101a7d3a14594c728f71ff87aa0872da6c0fa9
 local_public  = bf923deeaddb66dde39e99987abdfd789c54eb882a570c340cd338071727ceeb
+local_pq_seed = <128-hex-char local_pq_seed= from Host A yipd --genkey>
 kem           = mlkem768
 listen        = 0.0.0.0:443
 device        = yip0
@@ -146,7 +147,7 @@ endpoint      = 203.0.113.2:443
 ```
 
 > [!IMPORTANT]
-> Static `[peer]` blocks under the default `kem = mlkem768` require `pq_public_key` (the `pq_public=` hex line printed by `yipd --genkey` on the remote peer). Without `pq_public_key` (or a CA membership `cert`), the post-quantum hybrid handshake cannot encapsulate to the peer and retries in a loop. See [`examples/point-to-point/yipd-host-a.conf`](examples/point-to-point/yipd-host-a.conf) for a complete, ready-to-run pair.
+> Static `[peer]` blocks under the default `kem = mlkem768` require `pq_public_key` (the `pq_public=` hex line printed by `yipd --genkey` on the remote peer), and each node's own config must include its matching `local_pq_seed` (the `local_pq_seed=` hex line printed by `yipd --genkey`). Without `pq_public_key` (or a CA membership `cert`), the post-quantum hybrid handshake cannot encapsulate to the peer and retries in a loop. See [`examples/point-to-point/yipd-host-a.conf`](examples/point-to-point/yipd-host-a.conf) for a complete, ready-to-run pair.
 
 ### Mode 2: NAT Rendezvous (Behind CGNAT)
 Node behind NAT discovering and coordinating through an intermediate rendezvous relay:
@@ -155,6 +156,7 @@ Node behind NAT discovering and coordinating through an intermediate rendezvous 
 # /etc/yip/yipd.conf (Node A behind CGNAT)
 local_private = 2f2b5880cc15f29f826e876f5396c6f418e2366b73b415c5441f152b23c0334d
 local_public  = 4cbc48cf095389d829abf3c7d78747ca35c96483375bd73860b2ebba94c99d50
+local_pq_seed = <128-hex-char local_pq_seed= from Node A yipd --genkey>
 kem           = mlkem768
 listen        = 0.0.0.0:443
 device        = yip0
@@ -173,6 +175,7 @@ Nodes discover and peer with authorized members automatically via signed gossip 
 # /etc/yip/yipd.conf (Mesh Member Node)
 local_private       = 2f2b5880cc15f29f826e876f5396c6f418e2366b73b415c5441f152b23c0334d
 local_public        = 4cbc48cf095389d829abf3c7d78747ca35c96483375bd73860b2ebba94c99d50
+local_pq_seed       = <128-hex-char local_pq_seed= from this node's yipd --genkey>
 kem                 = mlkem768
 listen              = 0.0.0.0:443
 device              = yip0

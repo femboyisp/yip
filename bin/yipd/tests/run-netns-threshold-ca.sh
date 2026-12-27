@@ -53,6 +53,11 @@ PID_SIGN2=""
 PID_NODE=""
 
 cleanup() {
+    if [ "${1:-0}" -ne 0 ]; then
+        for log in coord signer1 signer2 enroll yipd renew; do
+            [ -s "$TMPDIR/$log.log" ] && { echo "--- $log.log"; tail -n 30 "$TMPDIR/$log.log"; }
+        done
+    fi
     echo "[cleanup] stopping daemons and deleting namespaces"
     [ -n "$PID_NODE" ] && kill "$PID_NODE" 2>/dev/null || true
     [ -n "$PID_SIGN2" ] && kill "$PID_SIGN2" 2>/dev/null || true
@@ -70,7 +75,8 @@ cleanup() {
     ip link del "$BR" 2>/dev/null || true
     rm -rf "$TMPDIR"
 }
-trap cleanup EXIT INT TERM
+trap 'cleanup $?' EXIT
+trap 'exit 130' INT TERM
 
 echo "[1/6] Generating 2-of-3 FROST threshold keys with yip-ca dealer-gen..."
 DEALER_OUT="$("$YIPCA" dealer-gen --threshold 2 --signers 3 --out-dir "$TMPDIR/keys")"
@@ -136,13 +142,11 @@ ip netns exec "$NS_SIGN2" "$YIPCA" serve \
     --pubkey "$TMPDIR/keys/pubkey_package.json" > "$TMPDIR/signer2.log" 2>&1 &
 PID_SIGN2=$!
 
-# Allow signers to connect and register commitments
-sleep 1.0
-
 echo "[4/6] Enrolling node certificate via threshold CA..."
 NODE_GENKEY="$("$YIPD" --genkey)"
 NODE_PRIV="$(echo "$NODE_GENKEY" | grep "^private=" | cut -d= -f2)"
 NODE_PUB="$(echo "$NODE_GENKEY" | grep "^public=" | cut -d= -f2)"
+NODE_PQ_SEED="$(echo "$NODE_GENKEY" | grep "^local_pq_seed=" | cut -d= -f2)"
 
 NODE_SIGN_GENKEY="$("$YIPCA" genkey)"
 NODE_SIGN_PRIV="$(echo "$NODE_SIGN_GENKEY" | grep "^ca_private=" | cut -d= -f2)"
@@ -154,21 +158,26 @@ TOKEN="$(echo "$ADMIN_GENKEY" | "$YIPCA" issue-token \
     --node-sign "$NODE_SIGN_PUB" \
     --valid-secs 600 | grep "^token=" | cut -d= -f2)"
 
-ip netns exec "$NS_NODE" "$YIPCA" enroll \
-    --server "$IP_COORD:$CA_PORT" \
-    --member "$NODE_PUB" \
-    --network "$NETWORK_ID" \
-    --client-key "$NODE_SIGN_PRIV" \
-    --token "$TOKEN" \
-    --out "$TMPDIR/node.cert"
+# The CA answers once both signers have connected.
+tries=0
+until=$((SECONDS + 30))
+while [ "$SECONDS" -lt "$until" ]; do
+    tries=$((tries + 1))
+    ip netns exec "$NS_NODE" "$YIPCA" enroll \
+        --server "$IP_COORD:$CA_PORT" \
+        --member "$NODE_PUB" \
+        --network "$NETWORK_ID" \
+        --client-key "$NODE_SIGN_PRIV" \
+        --token "$TOKEN" \
+        --out "$TMPDIR/node.cert" >> "$TMPDIR/enroll.log" 2>&1 && break
+    sleep 0.25
+done
 
 if [ ! -s "$TMPDIR/node.cert" ]; then
     echo "[!] Failed to enroll certificate via threshold CA!"
-    cat "$TMPDIR/coord.log"
-    cat "$TMPDIR/signer1.log"
     exit 1
 fi
-echo "Certificate issued successfully ($(wc -c < "$TMPDIR/node.cert") bytes)."
+echo "Certificate issued successfully at try $tries ($(wc -c < "$TMPDIR/node.cert") bytes)."
 
 echo "[5/6] Starting yipd with threshold-issued certificate..."
 # Dummy signed rootset trusting root_pub
@@ -181,11 +190,12 @@ ROOT_GEN_PUB="$(echo "$ROOT_GENKEY" | grep "^ca_public=" | cut -d= -f2)"
 "$YIPCA" sign-roots --roots "$TMPDIR/roots.txt" --version 1 --ca-private "$ROOT_GEN_PRIV" > "$TMPDIR/roots.signed"
 
 # Hex encode the cert binary for config cert=<path>
-xxd -p -c 10000 "$TMPDIR/node.cert" > "$TMPDIR/node.cert.hex"
+od -An -v -tx1 "$TMPDIR/node.cert" | tr -d ' \n' > "$TMPDIR/node.cert.hex"
 
 cat <<EOF > "$TMPDIR/node.conf"
 local_private=$NODE_PRIV
 local_public=$NODE_PUB
+local_pq_seed=$NODE_PQ_SEED
 listen=$IP_NODE:443
 device=yip0
 ca_public=$ROOT_PUB
@@ -201,7 +211,10 @@ EOF
 ip netns exec "$NS_NODE" "$YIPD" "$TMPDIR/node.conf" > "$TMPDIR/yipd.log" 2>&1 &
 PID_NODE=$!
 
-sleep 1.0
+for _ in $(seq 60); do
+    ip netns exec "$NS_NODE" "$YIPD" cert status -c "$TMPDIR/node.sock" >/dev/null 2>&1 && break
+    sleep 0.25
+done
 
 echo "[6/6] Verifying control socket status and renewal..."
 # Query status
@@ -211,7 +224,8 @@ echo "$STATUS_OUT" | grep -q "Threshold CA:      configured"
 echo "$STATUS_OUT" | grep -q "TTL Remaining:"
 
 # Query renew
-RENEW_OUT="$(ip netns exec "$NS_NODE" "$YIPD" cert renew -c "$TMPDIR/node.sock")"
+ip netns exec "$NS_NODE" "$YIPD" cert renew -c "$TMPDIR/node.sock" > "$TMPDIR/renew.log" 2>&1
+RENEW_OUT="$(cat "$TMPDIR/renew.log")"
 echo "$RENEW_OUT"
 echo "$RENEW_OUT" | grep -q "certificate renewed"
 echo "$RENEW_OUT" | grep -q "New Not After:"

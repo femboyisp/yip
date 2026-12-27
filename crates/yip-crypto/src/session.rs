@@ -322,6 +322,13 @@ impl std::fmt::Debug for ChaCha20Poly1305Cipher {
     }
 }
 
+/// Overwrite the stack below the caller, further down than making a key
+/// reaches.
+#[inline(never)]
+fn clear_stack() {
+    std::hint::black_box(&mut [0u8; 16 * 1024]);
+}
+
 /// Erase the key when the cipher goes: see [`ChaCha20Poly1305Cipher::erase`].
 /// Clearing or replacing a slot that holds a cipher (`slot = None`,
 /// `slot = new`) drops the old one where it lies, so it is erased in place.
@@ -353,6 +360,15 @@ impl ChaCha20Poly1305Cipher {
     /// before (a cipher moved by value, a key on a stack frame since
     /// returned, an allocation freed and not yet reused) are out of reach.
     pub fn erase(&mut self) {
+        // ring's key type has room for larger keys, and what this one leaves
+        // unused is copied along from the stack: clear that first.
+        clear_stack();
+        self.overwrite();
+    }
+
+    /// Never inlined: its frame must lie where [`clear_stack`]'s was.
+    #[inline(never)]
+    fn overwrite(&mut self) {
         self.key = Self::key_from(&[0; 32]);
         // Keep the compiler from dropping the store as dead before a free.
         std::hint::black_box(&self.key);
@@ -1057,11 +1073,13 @@ impl Session {
     pub fn seal(&mut self, plaintext: &[u8]) -> Result<Sealed, CryptoError> {
         self.sealed_any = true;
         let counter = self.send_counter;
-        let mut buf = plaintext.to_vec();
         let total_len = plaintext
             .len()
             .checked_add(16)
             .ok_or(CryptoError::Decrypt)?;
+        // Room for the tag from the start: growing would free a copy.
+        let mut buf = Vec::with_capacity(total_len);
+        buf.extend_from_slice(plaintext);
         buf.resize(total_len, 0);
         self.pair
             .send
@@ -1544,5 +1562,22 @@ mod sized_tests {
         assert!(replay.commit(10));
         assert_eq!(replay.latest(), 10);
         assert_eq!(replay.floor(), 0);
+    }
+}
+
+#[cfg(test)]
+mod seal_buffer_tests {
+    /// The buffer sealed in place has room for the tag from the start: one
+    /// that grew after the copy would leave the plaintext in freed memory.
+    #[test]
+    fn a_sealed_frames_buffer_never_moves() {
+        let (mut a, mut b) = crate::test_session_pair();
+        for len in [0, 30, 1000, 2040] {
+            let sealed = a.seal(&vec![7; len]).unwrap();
+            assert_eq!(sealed.ciphertext.len(), len + 16);
+            assert_eq!(sealed.ciphertext.capacity(), len + 16, "grown at {len}");
+            let opened = b.open(sealed.counter, &sealed.ciphertext).unwrap();
+            assert_eq!(opened, vec![7; len]);
+        }
     }
 }

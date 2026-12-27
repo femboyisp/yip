@@ -46,7 +46,7 @@ pub(super) struct RouteTableV4 {
     ctrl_static: std::collections::HashSet<[u8; 32]>,
     /// Every mesh IPv4 the directory gives a member other than this node,
     /// with that member (`None`: contested, two certificates tie). Where
-    /// the longest static match is a controller route, such an address
+    /// the longest match is a controller or a certificate route, such an address
     /// goes only to its owner's own route, or nowhere (contested, or the
     /// owner has no session yet). Kept whether or not a controller route
     /// covers it, so it changes only with the owners, not with routes.
@@ -225,6 +225,7 @@ impl RouteTableV4 {
         self.withheld_cert.remove(pubkey);
         self.withheld_ctrl.remove(pubkey);
         self.offered_cert.remove(pubkey);
+        self.ctrl_static.remove(pubkey);
     }
 
     pub(super) fn lookup(&self, dst: Ipv4Addr) -> Option<[u8; 32]> {
@@ -236,7 +237,14 @@ impl RouteTableV4 {
     fn decide(&self, dst: Ipv4Addr, m: &impl V4Matches) -> Option<[u8; 32]> {
         let dst_u32 = u32::from(dst);
         let Some((static_pk, static_prefix)) = m.longest_static(dst_u32) else {
-            return m.longest_cert(dst_u32).map(|(pk, _)| pk);
+            // A certificate's subnet does not take another member's mesh
+            // IPv4 either: only its owner's own route does.
+            let (pk, _) = m.longest_cert(dst_u32)?;
+            return match self.ctrl_yield_map.get(&dst) {
+                Some(Some(owner)) => m.cert_covers(owner, dst_u32).then_some(*owner),
+                Some(None) => None,
+                None => Some(pk),
+            };
         };
         // The longest static match wins, unless it is the controller's:
         // then another member's mesh IPv4 goes only to that member's own
@@ -569,9 +577,8 @@ impl PeerManager {
     }
 
     /// Shard 0: recompute [`RouteTableV4::ctrl_yield`] (every mesh IPv4
-    /// the directory gives another member, or that is contested) while any
-    /// controller IPv4 route exists, and send the workers the result when
-    /// it changed. No peer is added here: a member is admitted and dialled
+    /// the directory gives another member, or that is contested), and send
+    /// the workers the result when it changed. No peer is added here: a member is admitted and dialled
     /// only once traffic is sent to it (the directory lookup in `on_tun`).
     /// A member whose certificate expires leaves the directory, so its
     /// address follows the controller route again.
@@ -583,14 +590,12 @@ impl PeerManager {
             return;
         };
         let mut owners: Vec<(Ipv4Addr, Option<[u8; 32]>)> = Vec::new();
-        if !self.ctrl_routes_v4.is_empty() {
-            owners.extend(
-                m.v4_owners()
-                    .into_iter()
-                    .filter(|(_, o)| *o != Some(self.local_pub)),
-            );
-            owners.sort_unstable();
-        }
+        owners.extend(
+            m.v4_owners()
+                .into_iter()
+                .filter(|(_, o)| *o != Some(self.local_pub)),
+        );
+        owners.sort_unstable();
         if owners == **self.route_table_v4.ctrl_yield() {
             return;
         }
@@ -701,6 +706,7 @@ impl PeerManager {
             self.route_table_v4.set_cert_routes(pk, routes);
         }
         self.route_table_v4.v4_owner_gen = Some(generation);
+        self.refresh_ctrl_yield();
         self.recheck_ctrl_v4_owners();
     }
 
@@ -834,6 +840,10 @@ impl PeerManager {
         let Some(src4) = ipv4_src(inner) else {
             return true;
         };
+        if src4.is_link_local() || src4.is_multicast() || src4.is_loopback() || src4.is_broadcast()
+        {
+            return false;
+        }
         if self.peers.len() == 1 && !self.route_table_v4.ipv4_in_use() {
             return true;
         }
@@ -852,6 +862,13 @@ impl PeerManager {
         let Some(src6) = ipv6_src(inner) else {
             return true;
         };
+        if src6.is_unicast_link_local()
+            || src6.is_multicast()
+            || src6.is_loopback()
+            || src6.to_ipv4_mapped().is_some()
+        {
+            return false;
+        }
         if src6 == self.peers[idx].addr {
             return true;
         }
@@ -1065,6 +1082,7 @@ impl PeerManager {
         open: impl FnOnce(&mut crate::epoch::EpochSet, &mut Vec<u8>) -> crate::epoch::EpochInboundInto,
     ) -> DispatchOut<'_> {
         self.egress_peer = Some(idx);
+        let pubkey = self.peers[idx].pubkey;
         let PeerSessionState::Established(epochs) = &mut self.peers[idx].state else {
             return DispatchOut::None;
         };
@@ -1079,6 +1097,8 @@ impl PeerManager {
         // candidate or `None`).
         let prev_epoch = epochs.epoch();
         let opened = open(epochs, &mut self.tun_scratch);
+        let unproven = epochs.take_unproven();
+        let proven = epochs.current().last_opened();
         let desync = epochs.take_desync_rekey();
         let heard = epochs.take_control_heard();
         let data = epochs.take_data_heard();
@@ -1090,6 +1110,9 @@ impl PeerManager {
         } else {
             None
         };
+        if proven {
+            self.proven_sender = Some(pubkey);
+        }
         // A promotion mid-call restarts the count; saturating skips that one.
         let arq_diff = epochs.arq_retransmit_count().saturating_sub(prev_arq);
         if arq_diff > 0 {
@@ -1108,17 +1131,23 @@ impl PeerManager {
             self.rekey_desynced(idx);
         }
         if let Some((ep, obf)) = promoted_epoch {
+            self.peers[idx].clear_cached_resp();
             self.peers[idx].session_obf_key = obf;
             self.note_rekey();
             self.metrics.set_current_epoch(ep);
             let direct = !self.rdv_server_addrs.contains(&src);
             self.follow_next_path(idx, direct, now_ms);
         }
-        if let Some(heard) = heard {
-            self.heard_from(idx, src, heard.path_ack, now_ms);
-        }
-        if data {
-            self.heard_data(idx, src, now_ms);
+        if !unproven {
+            if heard.is_some() || data {
+                self.peers[idx].clear_cached_resp();
+            }
+            if let Some(heard) = heard {
+                self.heard_from(idx, src, heard.path_ack, now_ms);
+            }
+            if data {
+                self.heard_data(idx, src, now_ms);
+            }
         }
         match opened {
             crate::epoch::EpochInboundInto::None => {
@@ -1256,7 +1285,8 @@ impl PeerManager {
             if let Some(share) = share.filter(|_| n >= known.len()) {
                 self.trials.charge(share, trial::cost(dg));
             }
-            let (hit, heard, data, rec_diff, burst_diff, promoted_epoch) = {
+            let pubkey = self.peers[idx].pubkey;
+            let (hit, unproven, heard, data, rec_diff, burst_diff, promoted_epoch) = {
                 let PeerSessionState::Established(epochs) = &mut self.peers[idx].state else {
                     continue;
                 };
@@ -1267,6 +1297,10 @@ impl PeerManager {
                 let prev_burst = epochs.fec_unrecoverable_count();
                 let prev_epoch = epochs.epoch();
                 let opened = epochs.inbound_open(dg, now_ms);
+                let unproven = epochs.take_unproven();
+                if epochs.current().last_opened() {
+                    self.proven_sender = Some(pubkey);
+                }
                 let promoted_epoch = if epochs.epoch() != prev_epoch {
                     let ep = epochs.epoch();
                     let obf = epochs.current_obf_key();
@@ -1292,6 +1326,7 @@ impl PeerManager {
                 };
                 (
                     h,
+                    unproven,
                     epochs.take_control_heard(),
                     epochs.take_data_heard(),
                     rec_diff,
@@ -1301,6 +1336,7 @@ impl PeerManager {
             };
             self.share_with_shards(idx, src, promoted_epoch.is_some());
             if let Some((ep, obf)) = promoted_epoch {
+                self.peers[idx].clear_cached_resp();
                 self.peers[idx].session_obf_key = obf;
                 self.note_rekey();
                 self.metrics.set_current_epoch(ep);
@@ -1313,17 +1349,22 @@ impl PeerManager {
             if burst_diff > 0 {
                 self.metrics.record_fec_burst_drop(burst_diff);
             }
+            if !unproven && (heard.is_some() || data) {
+                self.peers[idx].clear_cached_resp();
+            }
             if heard.is_some() || data {
                 self.trials.found(src, idx, self.peers.len());
             }
             if dg[0] != PacketType::Control as u8 {
                 self.count_failed_open(idx, now_ms);
             }
-            if data {
+            if !unproven && data {
                 self.heard_data(idx, src, now_ms);
             }
             if let Some(heard) = heard {
-                self.heard_from(idx, src, heard.path_ack, now_ms);
+                if !unproven {
+                    self.heard_from(idx, src, heard.path_ack, now_ms);
+                }
                 if hit.is_none() {
                     // It was this peer's, and asks for nothing.
                     return DispatchOut::None;
@@ -1964,5 +2005,113 @@ mod tests {
             false,
         );
         assert!(tap_pm.verify_ingress_ipv6(0, &from_local));
+    }
+
+    #[test]
+    fn verify_ingress_ipv6_rejects_link_local_source() {
+        let peer_a = PeerConfig {
+            public_key: [1u8; 32],
+            endpoint: None,
+            alias: None,
+            kem: Default::default(),
+            pq_public_key: None,
+        };
+        let mut pm = PeerManager::new(
+            [9u8; 32],
+            [8u8; 32],
+            std::slice::from_ref(&peer_a),
+            TunnelMode::L3Tun,
+            None,
+            None,
+            false,
+        );
+        let fe80_pkt = make_ipv6_packet("fe80::1".parse().unwrap(), "ff02::fb".parse().unwrap());
+        assert!(
+            !pm.verify_ingress_ipv6(0, &fe80_pkt),
+            "L3Tun verify_ingress_ipv6 must reject fe80::/10 link-local sources even without v6 routes"
+        );
+
+        let mut default_v6 = HashMap::new();
+        default_v6.insert(peer_a.public_key, vec![(Ipv6Addr::UNSPECIFIED, 0)]);
+        pm.set_peer_allowed_ips_v6(default_v6);
+        assert!(
+            !pm.verify_ingress_ipv6(0, &fe80_pkt),
+            "L3Tun verify_ingress_ipv6 must reject fe80::/10 link-local sources even with ::/0"
+        );
+
+        for special_v6 in [
+            Ipv6Addr::LOCALHOST,
+            "ff02::1".parse::<Ipv6Addr>().unwrap(),
+            "::ffff:169.254.7.7".parse::<Ipv6Addr>().unwrap(),
+        ] {
+            let pkt = make_ipv6_packet(special_v6, "fd00::1".parse().unwrap());
+            assert!(
+                !pm.verify_ingress_ipv6(0, &pkt),
+                "L3Tun verify_ingress_ipv6 must reject special-use source {special_v6}"
+            );
+        }
+
+        let mut single_pm = PeerManager::new(
+            [9u8; 32],
+            [8u8; 32],
+            std::slice::from_ref(&peer_a),
+            TunnelMode::L3Tun,
+            None,
+            None,
+            false,
+        );
+        for special_v4 in [
+            Ipv4Addr::new(169, 254, 7, 7),
+            Ipv4Addr::new(169, 254, 1, 2),
+            Ipv4Addr::LOCALHOST,
+            Ipv4Addr::BROADCAST,
+            Ipv4Addr::new(224, 0, 0, 251),
+        ] {
+            let pkt = make_ipv4_packet(special_v4, Ipv4Addr::new(10, 0, 0, 1));
+            assert!(
+                !single_pm.verify_ingress_ipv4(0, &pkt),
+                "L3Tun verify_ingress_ipv4 must reject special-use source {special_v4}"
+            );
+        }
+        let mut default_v4 = HashMap::new();
+        default_v4.insert(peer_a.public_key, vec![(Ipv4Addr::UNSPECIFIED, 0)]);
+        single_pm.route_table_v4.set_static_routes(default_v4);
+        let ll_v4 = make_ipv4_packet(Ipv4Addr::new(169, 254, 7, 7), Ipv4Addr::new(10, 0, 0, 1));
+        assert!(
+            !single_pm.verify_ingress_ipv4(0, &ll_v4),
+            "L3Tun verify_ingress_ipv4 must reject 169.254.0.0/16 even with 0.0.0.0/0"
+        );
+    }
+
+    /// A packet the reorder buffer held for a gap that never closed gets the
+    /// same source check as one delivered on arrival.
+    #[test]
+    fn packets_drained_after_a_gap_get_the_source_check() {
+        let segment = |src: [u8; 4], port: u16, seq: u32| {
+            let mut p = vec![0x45, 0, 0, 60, 0, 0, 0x40, 0, 64, 6, 0, 0];
+            p.extend_from_slice(&src);
+            p.extend_from_slice(&[10, 0, 0, 2]);
+            p.extend_from_slice(&port.to_be_bytes());
+            p.extend_from_slice(&443u16.to_be_bytes());
+            p.extend_from_slice(&seq.to_be_bytes());
+            p.extend_from_slice(&1u32.to_be_bytes());
+            p.extend_from_slice(&[0x50, 0x18, 0xff, 0xff, 0, 0, 0, 0]);
+            p.resize(60, 0);
+            p
+        };
+        let (mut pm, _, _) = pm_with_established_peer([1; 32], [2; 32], u64::MAX);
+        let (good, bad) = ([10, 0, 0, 1], [169, 254, 7, 7]);
+        let PeerSessionState::Established(epochs) = &mut pm.peers[0].state else {
+            panic!("established above");
+        };
+        let first = vec![segment(good, 1000, 100), segment(bad, 2000, 100)];
+        assert_eq!(epochs.current_mut().reorder_inner(first, 1_000).len(), 2);
+        let late = vec![segment(good, 1000, 140), segment(bad, 2000, 140)];
+        assert!(epochs.current_mut().reorder_inner(late, 1_001).is_empty());
+
+        let _ = pm.tick(5_000);
+        let mut out = Vec::new();
+        pm.drain_tun(&mut out);
+        assert_eq!(out, [segment(good, 1000, 140)]);
     }
 }

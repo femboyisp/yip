@@ -159,9 +159,11 @@ echo "[setup] Configuring yip daemon tunnel ($YIP_DEV)..."
 GENKEY_A="$("$YIPD" --genkey)"
 GENKEY_B="$("$YIPD" --genkey)"
 PRIV_YIP_A="$(echo "$GENKEY_A" | grep '^private=' | cut -d= -f2)"
+PQ_SEED_YIP_A="$(echo "$GENKEY_A" | grep '^local_pq_seed=' | cut -d= -f2)"
 PUB_YIP_A="$(echo "$GENKEY_A" | grep '^public=' | cut -d= -f2)"
 PQ_PUB_YIP_A="$(echo "$GENKEY_A" | grep '^pq_public=' | cut -d= -f2)"
 PRIV_YIP_B="$(echo "$GENKEY_B" | grep '^private=' | cut -d= -f2)"
+PQ_SEED_YIP_B="$(echo "$GENKEY_B" | grep '^local_pq_seed=' | cut -d= -f2)"
 PUB_YIP_B="$(echo "$GENKEY_B" | grep '^public=' | cut -d= -f2)"
 PQ_PUB_YIP_B="$(echo "$GENKEY_B" | grep '^pq_public=' | cut -d= -f2)"
 
@@ -173,6 +175,7 @@ LOG_YIP_B="$TMPDIR_TEST/yip_b.log"
 cat > "$CFG_YIP_A" <<EOF
 # yipA (responder)
 local_private=${PRIV_YIP_A}
+local_pq_seed=${PQ_SEED_YIP_A}
 local_public=${PUB_YIP_A}
 peer_public=${PUB_YIP_B}
 pq_public_key=${PQ_PUB_YIP_B}
@@ -185,6 +188,7 @@ EOF
 cat > "$CFG_YIP_B" <<EOF
 # yipB (initiator)
 local_private=${PRIV_YIP_B}
+local_pq_seed=${PQ_SEED_YIP_B}
 local_public=${PUB_YIP_B}
 peer_public=${PUB_YIP_A}
 pq_public_key=${PQ_PUB_YIP_A}

@@ -78,6 +78,7 @@ write_conf() { # file own-key peer-key listen peer-endpoint shards obf(0|1)
     cat >"$1" <<EOF
 local_private=$(field "$2" private)
 local_public=$(field "$2" public)
+local_pq_seed=$(field "$2" local_pq_seed)
 peer_public=$(field "$3" public)
 pq_public_key=$(field "$3" pq_public)
 listen=$4

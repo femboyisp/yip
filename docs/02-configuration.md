@@ -118,6 +118,7 @@ flowchart LR
 # Core node parameters
 local_private=e81d76326087b220d3f237ef39aa4d91361ff55b7661005a7657d23d8c117d4a
 local_public=7df4d68205f03a2cae7e1713444fcda80ff43a29de7e9b0b4b2c159286d9a11a
+local_pq_seed=<128-hex-char local_pq_seed= line of the same yipd --genkey>
 kem=mlkem768
 listen=0.0.0.0:443
 device=yip0
@@ -142,6 +143,7 @@ endpoint=203.0.113.2:443
 # Core node parameters
 local_private=50b522bb0b57e7eb133e9b11b5275ea011cf8c3f4e24eb37452d192131b0e01c
 local_public=9b49ffeb4566b53a0f78cae08920bc9e30a6e0c60f252cfdf4740e74f8c92b21
+local_pq_seed=<128-hex-char local_pq_seed= line of the same yipd --genkey>
 kem=mlkem768
 listen=0.0.0.0:443
 device=yip0
@@ -239,6 +241,7 @@ yip-rendezvous 0.0.0.0:51821 --allow-unsigned \
 ```ini
 local_private=dd152fc311a115549005da852d101a7d3a14594c728f71ff87aa0872da6c0fa9
 local_public=bf923deeaddb66dde39e99987abdfd789c54eb882a570c340cd338071727ceeb
+local_pq_seed=<128-hex-char local_pq_seed= line of the same yipd --genkey>
 kem=mlkem768
 listen=0.0.0.0
 device=yip0
@@ -259,6 +262,7 @@ pq_public_key=<pq_public-hex-from-Node-B-yipd-genkey>
 ```ini
 local_private=b7f496a24be70c3a856e53a21456963c784aaf0d4f21dce9eca620120974eada
 local_public=1f5b6b76d9723a79221777a7450522c32faa7300efd59b0a5efa42665cac0a0a
+local_pq_seed=<128-hex-char local_pq_seed= line of the same yipd --genkey>
 kem=mlkem768
 listen=0.0.0.0
 device=yip0
@@ -320,6 +324,7 @@ yip-rendezvous 0.0.0.0:51821 \
 ```ini
 local_private=d8e1d3269e750a802a3a64c9f07c2691ebbbc830a00d7a2f98aac554708822ab
 local_public=5bc3510da3fb0d32c493aab3a1eac641f81a7f87cc7d3977af594174e4d3c946
+local_pq_seed=<128-hex-char local_pq_seed= line of the same yipd --genkey>
 kem=mlkem768
 listen=0.0.0.0
 device=yip0
@@ -390,6 +395,7 @@ flowchart TD
 # Core Node
 local_private=38e55e4bf5b7d903f5ad6f406ab2d3e0984a95610ecae251783515436c7a8fe8
 local_public=47d25e016147610fa65d93e157291a13481e18d6e326b48fbba2637651a5d2eb
+local_pq_seed=<128-hex-char local_pq_seed= line of the same yipd --genkey>
 kem=mlkem768
 listen=198.51.100.10:443
 device=yip0
@@ -486,7 +492,8 @@ yip-ca sign-cert \
   --ca-private $(grep '^ca_private=' ca.key | cut -d= -f2) > nodeA.cert
 
 # Assemble and sign the seed root set (listing Seed Node): pubkey, endpoint,
-# and the seed's ML-KEM key (the pq_public= line of its `yipd --genkey`)
+# and the seed's ML-KEM key (the pq_public= line of its `yipd --genkey`;
+# include the matching `local_pq_seed=` in the seed's `yipd.conf`)
 echo "bf923deeaddb66dde39e99987abdfd789c54eb882a570c340cd338071727ceeb 198.51.100.1:443 $SEED_PQ_PUBLIC" > roots.in
 yip-ca sign-roots \
   --roots roots.in \
@@ -499,6 +506,7 @@ yip-ca sign-roots \
 ```ini
 local_private=dd152fc311a115549005da852d101a7d3a14594c728f71ff87aa0872da6c0fa9
 local_public=bf923deeaddb66dde39e99987abdfd789c54eb882a570c340cd338071727ceeb
+local_pq_seed=<128-hex-char local_pq_seed= from Seed Node yipd --genkey>
 kem=mlkem768
 listen=0.0.0.0:443
 device=yip0
@@ -517,6 +525,7 @@ network_id=f11a8e0df8fa6352eeb62192de7ece47
 ```ini
 local_private=2f2b5880cc15f29f826e876f5396c6f418e2366b73b415c5441f152b23c0334d
 local_public=4cbc48cf095389d829abf3c7d78747ca35c96483375bd73860b2ebba94c99d50
+local_pq_seed=<128-hex-char local_pq_seed= line of the same yipd --genkey>
 kem=mlkem768
 listen=0.0.0.0:443
 device=yip0
@@ -548,6 +557,7 @@ Parameters governing node identity, cryptographic keys, network listening, and a
 | :--- | :--- | :--- | :--- | :--- |
 | `local_private` | String (Hex) | *None* (Required) | 64 hex characters (32 bytes) | Defines this node's long-term X25519 private key. Kept strictly secret. Used to authenticate handshakes via Noise-IK. |
 | `local_public` | String (Hex) | *None* (Required) | 64 hex characters (32 bytes) | Public half of the node's X25519 keypair. Determines the node's self-certifying IPv6 address (`yipd --addr`). |
+| `local_pq_seed` | String (Hex) | *Legacy fallback from `local_private`* | 128 hex characters (64 bytes) | Independent ML-KEM static keypair seed (`local_pq_seed=` from `yipd --genkey`). Kept strictly secret. Required to match `pq_public=` printed by `yipd --genkey` so the node's static ML-KEM key is cryptographically independent of its X25519 key. |
 | `kem` | String | `mlkem768` | `mlkem768`, `mlkem1024`, `mlkem512` | Post-quantum KEM algorithm selection (NIST FIPS 203). Combined with X25519 and ChaCha20-Poly1305 in hybrid PQNoise-IKpsk2. |
 | `listen` | String | `0.0.0.0:443` | `IP:port` or `IP` | Local socket bind address. If port is omitted or absent, defaults to port 443 with fallback to 8443 if unprivileged. |
 | `control_socket` | String (Path) | *None*: no control socket | Absolute filesystem path | Path of the UNIX domain control socket for `yipctl` (status, telemetry, `yipctl reload`). yipd itself has no default: run by hand, it opens a control socket only when this key or `yipd <conf> --control <path>` is given. The packaged service files pass `--control-default /run/yipd/yip.sock`, so a packaged yipd has one unless this key names another: the systemd unit (deb, rpm, Arch, `install.sh`), the OpenRC script (apk; `YIPD_CONTROL=` in `/etc/conf.d/yipd` turns it off, and instance `yipd.NAME` defaults to `/run/yipd/yipd.NAME.sock`), runit (`YIPD_CONTROL=`), the NixOS module (`services.yip.controlSocket`, `null` for none), OpenWrt's procd script (`/var/run/yipd/yip.sock`, root only; `uci set yip.main.control_socket=none` for none) and the container images (root only inside the container). A `--control-default` socket that cannot be opened is logged and yipd runs without it; one named by this key or `--control` stops yipd if it cannot be opened. `--control` overrides this key, and yipd logs it when they differ. yipd does not take over a socket another process is serving. `yipctl` talks to `/run/yipd/yip.sock`, or the `-c <path>` it is given, and only when root, the calling user, or the user named with `yipctl --server-user <name|uid>` serves it (checked with `SO_PEERCRED`); give `--server-user` when yipd runs as its own user. `systemctl reload yipd` (SIGHUP) works without a control socket. The socket belongs to group `yip` (mode 0660): root and yipd's own user control yipd, `yip` members read its status, and a `yip-operators` member must also be in `yip` to connect. |
@@ -1016,7 +1026,7 @@ Parameters defined within repeatable `[peer]` blocks to establish connections to
 | `public_key` | String (Hex) | *None* (Required) | 64 hex characters (32 bytes) | Remote peer's public X25519 key. Authenticates the peer during Noise-IK key exchange. |
 | `endpoint` | String | *None* (Optional) | `IP:port` (IPv4 or `[IPv6]:port`) | Direct UDP endpoint. If omitted, the peer is reached via rendezvous-coordinated hole punching or blind relaying. |
 | `kem` | String | *Inherits node `kem`* | `mlkem768`, `mlkem1024`, `mlkem512` | Optional per-peer post-quantum KEM override. |
-| `pq_public_key` | String (Hex) | *Required for static peers* (optional with CA `cert`) | Hex string (1,184 B / 2,368 hex chars for `mlkem768`, 1,568 B for `1024`, 800 B for `512`) | Static post-quantum public encapsulation key for this peer (`pq_public=` from `yipd --genkey`). Required for static `[peer]` blocks when no CA membership `cert` distributes keys (GHSA-cw9q-4c58-hv9p). |
+| `pq_public_key` | String (Hex) | *Required for static peers* (optional with CA `cert`) | Hex string (1,184 B / 2,368 hex chars for `mlkem768`, 1,568 B for `1024`, 800 B for `512`) | Static post-quantum public encapsulation key for this peer (`pq_public=` from `yipd --genkey` — use `--kem <algo>` for non-default KEMs; the remote node must also set its matching `local_pq_seed=`). Required for static `[peer]` blocks when no CA membership `cert` distributes keys (GHSA-cw9q-4c58-hv9p). |
 | `allowed_ips` | String / List (CIDR) | *None* (Optional) | Comma-separated or TOML array of IPv4 and/or IPv6 CIDRs (`10.42.0.2/32`, `fdcd:edcb:d76f::/64`) | Static per-peer IPv4/IPv6 routes and ingress RPF allowlist (aliases: `allowed_ips_v4`, `allowed_ips_v6`). Takes precedence over cert-advertised routes and installs matching kernel routes on `device`. A route the host already has for the same prefix is left alone and shown by `yipctl status`; one that came from the host's network [usually does not keep yipd's out](#full-tunnels-are-not-supported-yet). Full tunnels are [not supported yet](#full-tunnels-are-not-supported-yet). |
 
 #### Node-Level IPv4 Mesh Directives (`[node]` / Top-Level)
@@ -1214,7 +1224,7 @@ The reload runs on the daemon's next tick (within about 10 ms), and several sign
 - `dns_mode`, `split_dns`, `dns_allow_cidrs` and `control_accept_split_dns`, while the DNS stub is running. Starting or stopping the stub, and `dns_listen`, need a restart.
 - DAITA: `traffic_defense`, `daita_padding`, `defense_buckets`, `defense_cover_interval_ms`, `defense_cover_burst_max`, `defense_jitter_max_ms`, `cover_traffic_ms`. A defence the running daemon cannot run (an enabled one without `obf_psk` at start, or over `transport=quic|tls`) is not applied: the reload lists it as skipped, with the reason.
 
-**Refused by a reload** (the reload fails; restart to change them): `local_private`, `local_public`, `device`, the `listen` port, `control_read` / `control_operate` / `control_admin`, and in a mesh the `cert=` path and `threshold_ca_server`.
+**Refused by a reload** (the reload fails; restart to change them): `local_private`, `local_public`, `local_pq_seed`, `device`, the `listen` port, `control_read` / `control_operate` / `control_admin`, and in a mesh the `cert=` path and `threshold_ca_server`.
 
 **Reported as `restart required`** (the reload applies the rest and keeps the running value): `control_allow_exit`, `control_accept_routes`, `allow_plaintext_gossip`, `ca_public`, `roots`, `network_id`, the certificate's contents (an inline `cert=` replaced, new contents in its file, or a `cert=` added to a node without membership; a renewal yipd saved is not a change), a peer's `pq_public_key` or a removed per-peer `kem`, `member_sign_private`, `control_public`, `control_require_signed_map`, `control_allow_unsigned_map`, `control_insecure`, `control_ca`, `obf_psk`, `transport`, `tls_sni`, `shards` and `crypto_workers` as set (auto is not reported when the peer count changes what it picks), `shard_cpu_offset`, `pipeline`, `pipeline_workers`, `driver`, `xdp`, `xdp_ifname`, `xdp_mode`, `metrics_listen`, `control_socket`, `mtu`, a removed `fec_preset`, `rendezvous` (with `reality_sni` / `reality_public_key`), `rendezvous_secondary`, `ipv4` / `overlay_ip`, the `listen` address, `advertise`, `advertise_routes`, `device_kind`, a removed `device_name`, `publish_hostname` switched on, `dns` (starting or stopping the DNS stub) and `dns_listen`, `threshold_ca_server`, `control_url`, `control_endpoint` and `control_state`.
 

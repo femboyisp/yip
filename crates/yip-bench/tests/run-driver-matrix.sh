@@ -345,15 +345,17 @@ start_yip_driver() {
 
     make_pair "$NS_DA" "$NS_DB" "$VDA" "$VDB" "$VDA_IP" "$VDB_IP"
 
-    local genkey_a genkey_b priv_a pub_a priv_b pub_b cfg_a cfg_b
+    local genkey_a genkey_b priv_a pub_a pq_seed_a pq_pub_a priv_b pub_b pq_seed_b pq_pub_b cfg_a cfg_b
     genkey_a="$("$YIPD" --genkey)"
     genkey_b="$("$YIPD" --genkey)"
     priv_a="$(echo "$genkey_a" | grep '^private=' | cut -d= -f2)"
     pub_a="$(echo "$genkey_a" | grep '^public=' | cut -d= -f2)"
-pq_pub_a="$(echo "$genkey_a" | grep '^pq_public=' | cut -d= -f2)"
+    pq_seed_a="$(echo "$genkey_a" | grep '^local_pq_seed=' | cut -d= -f2)"
+    pq_pub_a="$(echo "$genkey_a" | grep '^pq_public=' | cut -d= -f2)"
     priv_b="$(echo "$genkey_b" | grep '^private=' | cut -d= -f2)"
     pub_b="$(echo "$genkey_b" | grep '^public=' | cut -d= -f2)"
-pq_pub_b="$(echo "$genkey_b" | grep '^pq_public=' | cut -d= -f2)"
+    pq_seed_b="$(echo "$genkey_b" | grep '^local_pq_seed=' | cut -d= -f2)"
+    pq_pub_b="$(echo "$genkey_b" | grep '^pq_public=' | cut -d= -f2)"
 
     cfg_a="$TMPDIR_TEST/yipA.conf"
     cfg_b="$TMPDIR_TEST/yipB.conf"
@@ -377,6 +379,7 @@ xdp_mode=generic"
     cat > "$cfg_a" <<EOF
 local_private=${priv_a}
 local_public=${pub_a}
+local_pq_seed=${pq_seed_a}
 peer_public=${pub_b}
 pq_public_key=${pq_pub_b}
 listen=${VDA_IP}:${PORT_A}
@@ -405,6 +408,7 @@ xdp_mode=generic"
     cat > "$cfg_b" <<EOF
 local_private=${priv_b}
 local_public=${pub_b}
+local_pq_seed=${pq_seed_b}
 peer_public=${pub_a}
 pq_public_key=${pq_pub_a}
 listen=${VDB_IP}:${PORT_B}

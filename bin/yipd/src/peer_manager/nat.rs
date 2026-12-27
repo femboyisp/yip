@@ -105,7 +105,7 @@ pub(super) struct NatState {
     /// shards forward datagrams from them to shard 0 when they are answers.
     pub(super) probe_addrs: Vec<SocketAddr>,
     /// Our observations, as sent with every registration.
-    published: Vec<SocketAddr>,
+    pub(super) published: Vec<SocketAddr>,
     /// Prediction datagrams waiting to go, oldest first, with their peer.
     spray: VecDeque<([u8; 32], SocketAddr)>,
     next_spray_ms: u64,
@@ -247,32 +247,49 @@ impl PeerManager {
         }
     }
 
+    /// Send relay slot `i` our signed NAT observations as they are now.
+    fn send_nat_obs(&mut self, i: usize) {
+        let seq = self.next_reg_seq();
+        let Some(m) = self.membership.as_ref() else {
+            return;
+        };
+        let obs = m.sign_nat_obs(seq, &self.nat.published);
+        if let Some(dg) = self.relays.get(i).and_then(|r| r.nat_obs(obs)) {
+            self.tick_egress.push(dg);
+            self.lookups_in_window = self.lookups_in_window.saturating_add(1);
+        }
+    }
+
+    /// The `seq` for the next thing we sign for a relay.
+    pub(super) fn next_reg_seq(&mut self) -> u64 {
+        self.reg_seq = self
+            .reg_seq
+            .max(super::now_wall_clock_ms())
+            .saturating_add(1);
+        self.reg_seq
+    }
+
     /// Register with relay slot `i` now: in mesh mode (membership
-    /// configured) a fresh signed record at the next `reg_seq`, so the relay
-    /// can verify it instead of trusting an unauthenticated counter (#37
-    /// Task 5), followed by our signed NAT observations at the same `seq`
-    /// (#568; an empty list when there are none, which withdraws them).
+    /// configured) request a stateless v0.3.0 registration challenge
+    /// (`RegChallengeReq`); `on_rdv` answers `RegChallenge` with
+    /// `RegisterSignedV2` followed by our signed NAT observations at the same
+    /// `seq` (#568; an empty list when there are none, which withdraws them).
     /// Without membership the legacy `Register`.
     pub(super) fn register_with(&mut self, i: usize, now_ms: u64) {
-        let wall_ms = super::now_wall_clock_ms();
-        self.reg_seq = self.reg_seq.max(wall_ms).saturating_add(1);
-        let seq = self.reg_seq;
-        let signed: Option<Record> = self.membership.as_ref().map(|m| m.sign_registration(seq));
-        let obs = self
-            .membership
-            .as_ref()
-            .map(|m| m.sign_nat_obs(seq, &self.nat.published));
         let node = self.local_node_id;
-        if let Some(r) = self.relays.get(i) {
-            if let Some(dg) = r.register(node, signed) {
-                self.tick_egress.push(dg);
-            }
-            if let Some(dg) = obs.and_then(|o| r.nat_obs(o)) {
-                self.tick_egress.push(dg);
-                self.lookups_in_window = self.lookups_in_window.saturating_add(1);
-            }
+        let dg = if self.membership.is_some() {
+            self.relays.get(i).and_then(|r| r.request_challenge())
+        } else {
+            self.relays.get(i).and_then(|r| r.register(node, None))
+        };
+        // A TLS relay has none to ask for here: its client registers.
+        let asked = self.membership.is_some() && dg.is_some();
+        self.tick_egress.extend(dg);
+        if asked {
+            self.relays.challenge_requested(i, now_ms);
+        } else {
+            self.relays.registered(i, now_ms);
         }
-        self.relays.registered(i, now_ms);
     }
 
     /// A datagram from one of the relay's other addresses: consumed only
@@ -462,6 +479,9 @@ impl PeerManager {
         // the punching peers up, so the relay sends them ours.
         for i in 0..self.relays.len() {
             self.register_with(i, now_ms);
+            // The registration waits for a challenge. The relays that have
+            // one of ours take these now, before the lookups below.
+            self.send_nat_obs(i);
         }
         if self.nat.published.is_empty() {
             return;
@@ -783,15 +803,23 @@ impl PeerManager {
         self.nat.direct_upgrade_pending.remove(pk);
     }
 
-    /// The relayed handshake a reopen dropped toward peer `idx`, if its
-    /// attempt has not run out. Taken: it is tried once.
+    /// The relayed handshake a reopen dropped toward peer `idx`, with the
+    /// payload of `reply`, if its attempt has not run out and `reply` opens.
+    /// Anyone can send one that does not: the handshake then stays.
     pub(super) fn nat_take_retired(
         &mut self,
         idx: usize,
+        reply: &[u8],
         now_ms: u64,
-    ) -> Option<Box<super::HandshakingState>> {
-        let r = self.nat.retired.remove(&self.peers[idx].pubkey)?;
-        (now_ms < r.until).then_some(r.hs)
+    ) -> Option<(Box<super::HandshakingState>, Vec<u8>)> {
+        let pk = self.peers[idx].pubkey;
+        let r = self.nat.retired.get_mut(&pk)?;
+        if now_ms >= r.until {
+            self.nat.retired.remove(&pk);
+            return None;
+        }
+        let payload = r.hs.hs.read_reply(reply, now_ms).ok()?;
+        self.nat.retired.remove(&pk).map(|r| (r.hs, payload))
     }
 
     /// Whether a dropped relayed handshake toward peer `idx` is kept.
@@ -1151,6 +1179,16 @@ mod tests {
             .map(|d| d.bytes.clone())
     }
 
+    /// Answer the node's registration request as the relay at `from` does.
+    fn answer_challenge(pm: &mut PeerManager, from: SocketAddr, now_ms: u64) {
+        let challenge = Message::RegChallenge {
+            relay_id: [7; 32],
+            transport: yip_rendezvous::REG_TRANSPORT_UDP,
+            nonce: [8; 16],
+        };
+        let _ = pm.on_udp(from, &rdv_bytes(&challenge), now_ms);
+    }
+
     /// A NAT in front of the node: the public port for each destination,
     /// and whether it drops answers from where it never sent
     /// (port-restricted filtering).
@@ -1167,7 +1205,11 @@ mod tests {
         /// IP address would.
         fn answer(&mut self, pm: &mut PeerManager, out: &[EgressDatagram], now_ms: u64) {
             for d in out {
-                let Some(Message::Reflect { txid, change }) = decode(&d.bytes) else {
+                let msg = decode(&d.bytes);
+                if matches!(msg, Some(Message::RegChallengeReq)) {
+                    answer_challenge(pm, d.dst, now_ms);
+                }
+                let Some(Message::Reflect { txid, change }) = msg else {
                     continue;
                 };
                 if !self.sent.contains(&d.dst) {
@@ -1297,11 +1339,23 @@ mod tests {
                 _ => None,
             })
             .expect("observations after the classification");
+        // They do not wait for the relay to answer the new registration.
+        let first = sent
+            .iter()
+            .position(|m| matches!(m, Message::NatObs { obs, .. } if obs.addrs == want))
+            .unwrap();
+        assert!(
+            matches!(sent[first - 1], Message::RegChallengeReq),
+            "{:?}",
+            sent[first - 1]
+        );
         assert_eq!(obs.addrs, want);
         assert!(obs.sig_ok());
         assert_eq!(obs.cert.member_pubkey, local.public);
+        let mut registrations = 0;
         for m in sent.iter() {
-            if let Message::RegisterSigned { record } = m {
+            if let Message::RegisterSignedV2 { record, .. } = m {
+                registrations += 1;
                 assert!(
                     record
                         .endpoints
@@ -1312,6 +1366,25 @@ mod tests {
                 );
             }
         }
+        assert!(registrations > 0);
+    }
+
+    /// A lookup before the first registration would find nobody, and tell
+    /// nobody about us.
+    #[test]
+    fn a_lookup_waits_for_the_first_registration() {
+        let ca = test_ca();
+        let (local, other) = (generate_keypair(), generate_keypair());
+        let membership = membership_trusting_ca_via_roots(&ca, local.public);
+        let (mut pm, _sent) = pm_with_mock_rdv_and_membership(&local, &[peer(&other)], membership);
+        let _ = pm.tick(0);
+        // Later than the usual pace of lookups would hold one back.
+        let now = LOOKUP_INTERVAL_MS;
+        assert!(pm.relays.first_registration_pending());
+        assert!(pm.maybe_lookup(0, now).is_none());
+        answer_challenge(&mut pm, mock_server(), now);
+        assert!(!pm.relays.first_registration_pending());
+        assert!(pm.maybe_lookup(0, now + LOOKUP_INTERVAL_MS).is_some());
     }
 
     /// A new primary relay: the old relay's observations are withdrawn and
@@ -1325,8 +1398,13 @@ mod tests {
         let now = classify(&mut pm, &symmetric, true);
         assert!(!pm.nat.probe_addrs.is_empty());
         pm.set_rdv_server_addrs(vec!["198.51.100.250:51821".parse().unwrap()]);
-        let _ = pm.tick(now + 10);
+        let out = pm.tick(now + 10).map(<[_]>::to_vec).unwrap_or_default();
         assert!(pm.nat.probe_addrs.is_empty());
+        let asked = out
+            .iter()
+            .find(|d| matches!(decode(&d.bytes), Some(Message::RegChallengeReq)))
+            .expect("the node registers again");
+        answer_challenge(&mut pm, asked.dst, now + 20);
         let last = sent
             .borrow()
             .iter()
@@ -1699,15 +1777,7 @@ mod tests {
         let s_addr: SocketAddr = "198.51.100.60:51820".parse().unwrap();
 
         // L looks S up and starts toward it.
-        let _ = pm_l.on_udp(
-            mock_server(),
-            &rdv_bytes(&Message::PeerInfo {
-                node: node_id(&small.public),
-                reflexive: s_addr,
-                record: None,
-            }),
-            0,
-        );
+        let _ = pm_l.on_udp(mock_server(), &peer_info(&ca, &small, s_addr, vec![]), 0);
         let l_init = tick_init_to(&mut pm_l, 1, s_addr).expect("the looker starts");
         // The relay gives S the looker's observations.
         let o = peer_obs_msg(&ca, &large, &[], 3);
@@ -2065,11 +2135,7 @@ mod tests {
         assert!(tick_init_to(&mut pm_s, 0, l_signed).is_some());
         let _ = pm_l.on_udp(
             mock_server(),
-            &rdv_bytes(&Message::PeerInfo {
-                node: node_id(&small.public),
-                reflexive: s_addr,
-                record: None,
-            }),
+            &peer_info(peer_ca, &small, s_addr, vec![]),
             0,
         );
         let l_init = tick_init_to(&mut pm_l, 0, s_addr).expect("the larger key punches too");
@@ -2248,15 +2314,7 @@ mod tests {
 
         // L comes online (its own clock starts at 0) and looks S up: it
         // starts toward S, and the relay gives S its observations.
-        let _ = pm_l.on_udp(
-            mock_server(),
-            &rdv_bytes(&Message::PeerInfo {
-                node: node_id(&small.public),
-                reflexive: s_addr,
-                record: None,
-            }),
-            0,
-        );
+        let _ = pm_l.on_udp(mock_server(), &peer_info(&ca, &small, s_addr, vec![]), 0);
         let l_init = tick_init_to(&mut pm_l, 1, s_addr).expect("L starts");
         let o = peer_obs_msg(&ca, &large, &[], 3);
         let _ = pm_s.on_udp(mock_server(), &obs_bytes(l_seen, o.clone()), now + 1);
@@ -2813,6 +2871,8 @@ mod tests {
         let mut next = None;
         for round in 0..4u64 {
             ts = newer_ts(ts);
+            // As if the pause between two rekeys had passed.
+            pm_l.peers[0].last_rekey_init_ms = None;
             let init = crafted_init(&small, &large.public, ts, &ca, None);
             let direct = round % 2 == 0;
             let out = if direct {
@@ -2986,7 +3046,7 @@ mod tests {
         let (mut pm_s, mut pm_l, small, large) = mesh_pair(&ca, &ca);
         pm_l.set_num_shards(2);
         let now = relayed_session(&mut pm_s, &mut pm_l, &small, &large);
-        let epochs = |pm_l: &mut PeerManager| -> Vec<crate::sharding::SessionEpochMsg> {
+        let epochs = |pm_l: &mut PeerManager| -> Vec<Box<crate::sharding::SessionEpochMsg>> {
             pm_l.drain_shard_msgs()
                 .filter_map(|m| match m {
                     ShardMsg::SessionEpoch(e) => Some(e),
@@ -4783,7 +4843,7 @@ mod tests {
         pm.nat_retired_resends_due(t + super::super::HANDSHAKE_RETRY_MS);
         assert!(pm.tick_egress.is_empty());
         // nat_take_retired at exact until -> None
-        assert!(pm.nat_take_retired(0, 5_000).is_none());
+        assert!(pm.nat_take_retired(0, &[], 5_000).is_none());
 
         // drain_spray: caps at SPRAY_PER_TICK (kills `<` -> `<=` and `+=` -> `*=`),
         // and skips Established peers even if stage == Punching (kills `&&` -> `||`)
@@ -5037,6 +5097,7 @@ mod tests {
             at_ms: 0,
         });
         pm_c.tick_egress.clear();
+        pm_c.relays.registered(0, 0);
         pm_c.on_nat_classified(1_000);
         assert_eq!(
             pm_c.peers[0].last_lookup_ms,
@@ -5064,7 +5125,7 @@ mod tests {
         pm_rn.peers[0].endpoint = Some(ep);
         let next_dp = fake_established_dataplane(7777, ep);
         if let PeerSessionState::Established(ref mut epochs) = pm_rn.peers[0].state {
-            epochs.install_next(Box::new(next_dp), [0u8; 32], Vec::new(), 200);
+            epochs.install_next(Box::new(next_dp), [0u8; 32], Vec::new(), None, 200);
         }
         pm_rn.peers[0].next_path = Some(super::super::NextPath {
             conn_tag: 8888, // mismatched with 7777
@@ -5139,7 +5200,7 @@ mod tests {
         };
         let next_tag = resp_dp.conn_tag();
         if let PeerSessionState::Established(ref mut epochs) = pm_b.peers[0].state {
-            epochs.install_next(Box::new(resp_dp), [0u8; 32], Vec::new(), 200);
+            epochs.install_next(Box::new(resp_dp), [0u8; 32], Vec::new(), None, 200);
         }
         pm_b.by_tag.insert(next_tag, 0);
         pm_b.peers[0].next_path = Some(super::super::NextPath {
@@ -5425,6 +5486,7 @@ mod tests {
         // 1. Without a known direct address yet, `on_nat_classified` re-looks up
         //    the relayed peer and queues `direct_upgrade_pending`.
         pm.tick_egress.clear();
+        pm.relays.registered(0, 0);
         pm.on_nat_classified(1_000);
         assert_eq!(pm.peers[0].last_lookup_ms, Some(1_000));
         assert!(pm.nat.direct_upgrade_pending.contains(&peer_kp.public));
@@ -5432,11 +5494,7 @@ mod tests {
         // 2. When `PeerCandidate` arrives with the peer's direct address,
         //    `on_rdv` returns `DispatchOut::Udp` directly (NOT stuck in `tick_egress`
         //    which `tick_dispatch` wipes!).
-        let cand = rdv_bytes(&yip_rendezvous::Message::PeerInfo {
-            node: node_id(&peer_kp.public),
-            reflexive: ep,
-            record: None,
-        });
+        let cand = peer_info(&ca, &peer_kp, ep, vec![]);
         let init_dgs: Vec<EgressDatagram> = match pm.on_rdv(mock_server(), &cand, 1_050) {
             DispatchOut::Udp(dgs) => dgs.iter().filter(|d| d.dst == ep).cloned().collect(),
             _ => panic!("expected DispatchOut::Udp from on_rdv"),

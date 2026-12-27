@@ -473,14 +473,16 @@ verify_isolation() {
 # ── 1. Yip ────────────────────────────────────────────────────────────────────
 start_yip() {
     echo "[yip] setting up yip tunnel"
-    local GENKEY_A GENKEY_B PRIV_A PUB_A PRIV_B PUB_B CFG_A CFG_B
+    local GENKEY_A GENKEY_B PRIV_A PUB_A PQ_SEED_A PQ_PUB_A PRIV_B PUB_B PQ_SEED_B PQ_PUB_B CFG_A CFG_B
     GENKEY_A="$("$YIPD" --genkey)"
     GENKEY_B="$("$YIPD" --genkey)"
     PRIV_A="$(echo "$GENKEY_A" | grep '^private=' | cut -d= -f2)"
     PUB_A="$(echo "$GENKEY_A"  | grep '^public='  | cut -d= -f2)"
+    PQ_SEED_A="$(echo "$GENKEY_A" | grep '^local_pq_seed=' | cut -d= -f2)"
     PQ_PUB_A="$(echo "$GENKEY_A" | grep '^pq_public=' | cut -d= -f2)"
     PRIV_B="$(echo "$GENKEY_B" | grep '^private=' | cut -d= -f2)"
     PUB_B="$(echo "$GENKEY_B"  | grep '^public='  | cut -d= -f2)"
+    PQ_SEED_B="$(echo "$GENKEY_B" | grep '^local_pq_seed=' | cut -d= -f2)"
     PQ_PUB_B="$(echo "$GENKEY_B" | grep '^pq_public=' | cut -d= -f2)"
 
     CFG_A="$TMPDIR_TEST/yipA.conf"
@@ -488,6 +490,7 @@ start_yip() {
     cat > "$CFG_A" <<EOF
 local_private=${PRIV_A}
 local_public=${PUB_A}
+local_pq_seed=${PQ_SEED_A}
 peer_public=${PUB_B}
 pq_public_key=${PQ_PUB_B}
 listen=${VYA_IP}:${YPORT_A}
@@ -499,6 +502,7 @@ EOF
     cat > "$CFG_B" <<EOF
 local_private=${PRIV_B}
 local_public=${PUB_B}
+local_pq_seed=${PQ_SEED_B}
 peer_public=${PUB_A}
 pq_public_key=${PQ_PUB_A}
 listen=${VYB_IP}:${YPORT_B}

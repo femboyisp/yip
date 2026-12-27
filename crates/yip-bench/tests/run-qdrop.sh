@@ -175,13 +175,13 @@ cell() {
     base="$(ip netns exec "$NS_A" ping -n -c 5 -i 0.2 "$B_IP" 2>/dev/null | awk -F'[=/ ]' '/^rtt|^round-trip/{for(i=1;i<=NF;i++) if($i ~ /^[0-9.]+$/){print $i; exit}}')"
     [ -n "$base" ] || reasons+=("no base ping")
     if [ "$bin" != plain ]; then
-        local K1 K2 side K P L E I
+        local K1 K2 side K P L E
         K1="$("$bin" --genkey)"; K2="$("$bin" --genkey)"
         kv() { grep "^$2=" <<<"$1" | cut -d= -f2; }
         for side in a b; do
-            if [ $side = a ]; then K="$K1"; P="$K2"; L=$A_IP; E=$B_IP; I=false; else K="$K2"; P="$K1"; L=$B_IP; E=$A_IP; I=true; fi
-            printf 'local_private=%s\nlocal_public=%s\npeer_public=%s\npq_public_key=%s\nlisten=%s:443\npeer_endpoint=%s:443\ndevice=yip0\ninitiate=%s\ncontrol_socket=%s/%s.sock\n' \
-                "$(kv "$K" private)" "$(kv "$K" public)" "$(kv "$P" public)" "$(kv "$P" pq_public)" "$L" "$E" "$I" "$T" "$side" > "$T/$side.conf"
+            if [ $side = a ]; then K="$K1"; P="$K2"; L=$A_IP; E=$B_IP; else K="$K2"; P="$K1"; L=$B_IP; E=$A_IP; fi
+            printf 'local_private=%s\nlocal_public=%s\nlocal_pq_seed=%s\npeer_public=%s\npq_public_key=%s\nlisten=%s:443\npeer_endpoint=%s:443\ndevice=yip0\ncontrol_socket=%s/%s.sock\n' \
+                "$(kv "$K" private)" "$(kv "$K" public)" "$(kv "$K" local_pq_seed)" "$(kv "$P" public)" "$(kv "$P" pq_public)" "$L" "$E" "$T" "$side" > "$T/$side.conf"
         done
         rm -f "$T"/a.sock "$T"/b.sock
         ip netns exec "$NS_A" "$bin" "$T/a.conf" >"$T/a.log" 2>&1 & pid_a=$!

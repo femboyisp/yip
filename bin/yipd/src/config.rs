@@ -473,6 +473,12 @@ pub struct Config {
     /// Local X25519 public key (32 bytes). Used by `PeerManager` to derive
     /// this node's self-certifying mesh address (`node_addr`).
     pub local_public: [u8; 32],
+    /// Independent 64-byte post-quantum ML-KEM static seed (`local_pq_seed=<128 hex chars>`).
+    ///
+    /// When `Some`, the node's static ML-KEM keypair is derived from this seed instead of from
+    /// `local_private`. When `None` (legacy configs), falls back to deriving ML-KEM from
+    /// `local_private` with a startup warning.
+    pub local_pq_seed: Option<[u8; 64]>,
     /// List of remote peers.
     pub peers: Vec<PeerConfig>,
     /// Local UDP address to bind. Port defaults to
@@ -771,6 +777,10 @@ impl std::fmt::Debug for Config {
         f.debug_struct("Config")
             .field("local_private", &"<redacted>")
             .field("local_public", &self.local_public)
+            .field(
+                "local_pq_seed",
+                &self.local_pq_seed.as_ref().map(|_| "<redacted>"),
+            )
             .field("peers", &self.peers)
             .field("listen", &self.listen)
             .field("listen_port_auto", &self.listen_port_auto)
@@ -816,6 +826,9 @@ impl Drop for Config {
     fn drop(&mut self) {
         use zeroize::Zeroize;
         self.local_private.zeroize();
+        if let Some(ref mut s) = self.local_pq_seed {
+            s.zeroize();
+        }
         if let Some(ref mut k) = self.member_sign_private {
             k.zeroize();
         }
@@ -1172,6 +1185,27 @@ pub fn hex_encode(bytes: &[u8]) -> String {
         let _ = write!(s, "{:02x}", b);
     }
     s
+}
+
+/// Decode a 128-char hex string into 64 bytes (`local_pq_seed=<hex128>`).
+///
+/// The decoded buffer is wrapped in [`zeroize::Zeroizing`] so any early
+/// parse error automatically wipes partial secret bytes on drop and callers
+/// do not hold unwrapped copies on the stack.
+pub fn hex_to_64(hex: &str) -> io::Result<zeroize::Zeroizing<[u8; 64]>> {
+    if hex.len() != 128 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("expected 128 hex chars, got {}", hex.len()),
+        ));
+    }
+    let mut out = zeroize::Zeroizing::new([0u8; 64]);
+    for (i, chunk) in hex.as_bytes().chunks(2).enumerate() {
+        let hi = hex_nibble(chunk[0])?;
+        let lo = hex_nibble(chunk[1])?;
+        out[i] = hi * 16 + lo;
+    }
+    Ok(out)
 }
 
 /// Decode a 64-char hex string into 32 bytes. Shared with `main.rs`'s
@@ -1790,6 +1824,20 @@ fn key_at(key_lines: &HashMap<String, usize>, names: &[&str]) -> String {
 // ── Config::parse ─────────────────────────────────────────────────────────────
 
 impl Config {
+    /// Derive this node's static ML-KEM keypair for `algo`.
+    ///
+    /// Uses the independent `local_pq_seed` when configured; otherwise falls back to the legacy
+    /// [`yip_crypto::derive_pq_keypair`] derivation from `local_private`.
+    pub fn local_pq_keypair(
+        &self,
+        algo: yip_crypto::PqKemAlgorithm,
+    ) -> (yip_crypto::PqEncapsKey, yip_crypto::PqDecapsKey) {
+        match &self.local_pq_seed {
+            Some(seed) => yip_crypto::generate_pq_keypair_from_seed_for_algo(algo, seed),
+            None => yip_crypto::derive_pq_keypair(&self.local_private, algo),
+        }
+    }
+
     /// Parse a `key=value` config text into a [`Config`].
     ///
     /// Lines beginning with `#` and blank lines are ignored.
@@ -1815,6 +1863,7 @@ impl Config {
         let mut config_cert: Option<String> = None;
         let mut local_private: Option<[u8; 32]> = None;
         let mut local_public: Option<[u8; 32]> = None;
+        let mut local_pq_seed: Option<zeroize::Zeroizing<[u8; 64]>> = None;
         let mut peers: Vec<PeerConfig> = Vec::new();
         let mut cur_pk: Option<[u8; 32]> = None;
         let mut cur_ep: Option<SocketAddr> = None;
@@ -1981,6 +2030,7 @@ impl Config {
             match key {
                 "local_private" => local_private = Some(hex_to_32(val)?),
                 "local_public" => local_public = Some(hex_to_32(val)?),
+                "local_pq_seed" => local_pq_seed = Some(hex_to_64(val)?),
                 "public_key" => cur_pk = Some(hex_to_32(val)?),
                 "alias" => {
                     let clean = val.trim_matches(|c| c == '"' || c == '\'').trim();
@@ -3110,6 +3160,7 @@ impl Config {
         let config = Config {
             local_private: local_private.ok_or_else(|| missing("local_private"))?,
             local_public: local_public.ok_or_else(|| missing("local_public"))?,
+            local_pq_seed: local_pq_seed.as_deref().copied(),
             peers,
             listen,
             listen_port_auto,
@@ -6947,5 +6998,51 @@ local_public=0000000000000000000000000000000000000000000000000000000000000002
             ..Default::default()
         }
         .is_enabled());
+    }
+
+    #[test]
+    fn local_pq_seed_parses_redacts_and_derives_independent_keypair() {
+        let seed_hex = "ab".repeat(64);
+        let cfg = parse_min_config(&format!("local_pq_seed={seed_hex}\n"));
+        assert_eq!(cfg.local_pq_seed, Some([0xab; 64]));
+
+        let dbg = format!("{cfg:?}");
+        assert!(dbg.contains("local_pq_seed: Some(\"<redacted>\")"), "{dbg}");
+        assert!(!dbg.contains(&seed_hex), "seed hex leaked into Debug");
+
+        let (ek_seeded, _) = cfg.local_pq_keypair(yip_crypto::PqKemAlgorithm::MlKem768);
+        let (ek_expected, _) = yip_crypto::generate_pq_keypair_from_seed_for_algo(
+            yip_crypto::PqKemAlgorithm::MlKem768,
+            &[0xab; 64],
+        );
+        let (ek_legacy, _) =
+            yip_crypto::derive_pq_keypair(&cfg.local_private, yip_crypto::PqKemAlgorithm::MlKem768);
+        assert_eq!(ek_seeded.as_bytes(), ek_expected.as_bytes());
+        assert_ne!(ek_seeded.as_bytes(), ek_legacy.as_bytes());
+
+        // Legacy config without local_pq_seed falls back to derive_pq_keypair.
+        let legacy = parse_min_config("");
+        assert_eq!(legacy.local_pq_seed, None);
+        assert!(format!("{legacy:?}").contains("local_pq_seed: None"));
+        let (ek_fallback, _) = legacy.local_pq_keypair(yip_crypto::PqKemAlgorithm::MlKem768);
+        assert_eq!(ek_fallback.as_bytes(), ek_legacy.as_bytes());
+
+        // Invalid lengths / non-hex are rejected.
+        assert!(parse_min_config_err("local_pq_seed=deadbeef\n").contains("128 hex chars"));
+        let bad_hex = format!("zz{}", "00".repeat(63));
+        assert!(!parse_min_config_err(&format!("local_pq_seed={bad_hex}\n")).is_empty());
+    }
+
+    #[test]
+    fn hex_to_64_returns_zeroizing_and_rejects_partial_error() {
+        let good = "ab".repeat(64);
+        let decoded: zeroize::Zeroizing<[u8; 64]> = hex_to_64(&good).unwrap();
+        assert_eq!(*decoded, [0xab; 64]);
+
+        // Partially valid 128-char hex string that fails halfway through.
+        let partial_bad = format!("{}zz{}", "ab".repeat(32), "cd".repeat(31));
+        assert_eq!(partial_bad.len(), 128);
+        let err = hex_to_64(&partial_bad).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
     }
 }
