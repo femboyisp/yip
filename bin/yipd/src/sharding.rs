@@ -190,6 +190,8 @@ use std::io;
 use std::os::fd::{AsRawFd, RawFd};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
+use zeroize::Zeroize;
+
 use yip_io::af_xdp::{
     open_xdp_data_path_counting, NextHopEvent, TxRingNote, TxStallCause, XdpCounters, XdpDataPath,
     XdpMonitor, XdpPath, XskBindMode, XskQueueConfig,
@@ -1010,7 +1012,8 @@ pub enum ShardMsg {
     /// Inner TUN/TAP packet to be processed or routed.
     Packet(Vec<u8>),
     /// Session epoch replication message broadcast from Shard 0 to worker shards.
-    SessionEpoch(SessionEpochMsg),
+    /// Boxed, so a queue slot it passed through holds only a stale pointer.
+    SessionEpoch(Box<SessionEpochMsg>),
     /// Peer datagram (handshake, gossip, encrypted control) received on non-0 worker forwarded to Shard 0.
     PeerDatagram(Vec<u8>, std::net::SocketAddr),
     /// Handshake/control datagram received on non-0 worker forwarded to Shard 0.
@@ -1168,7 +1171,8 @@ impl PartialEq for ShardReload {
 impl Eq for ShardReload {}
 
 /// Established session epoch parameters replicated across worker shards.
-#[derive(Debug, Clone)]
+/// Its keys are wiped when it is dropped.
+#[derive(Clone)]
 pub struct SessionEpochMsg {
     pub peer_pk: [u8; 32],
     pub send_key: [u8; 32],
@@ -1193,6 +1197,27 @@ pub struct SessionEpochMsg {
     /// Shard 0's ownership check took a mesh IPv4 from `cert_routes_v4`:
     /// IPv4 routing is in use for this peer even if none are left.
     pub cert_routes_v4_withheld: bool,
+}
+
+impl Drop for SessionEpochMsg {
+    fn drop(&mut self) {
+        self.send_key.zeroize();
+        self.recv_key.zeroize();
+        self.auth_key.zeroize();
+        self.hp_key.zeroize();
+    }
+}
+
+/// Without the keys.
+impl std::fmt::Debug for SessionEpochMsg {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SessionEpochMsg")
+            .field("peer_pk", &self.peer_pk)
+            .field("endpoint", &self.endpoint)
+            .field("confirmed", &self.confirmed)
+            .field("relay", &self.relay)
+            .finish_non_exhaustive()
+    }
 }
 
 impl PartialEq for SessionEpochMsg {
@@ -1772,8 +1797,10 @@ pub(crate) fn owe(owed: &mut std::collections::VecDeque<ShardMsg>, msg: ShardMsg
             *n += 1;
         }
         match &m {
-            ShardMsg::SessionEpoch(SessionEpochMsg { peer_pk, .. })
-            | ShardMsg::CertRoutesV4 { peer_pk, .. } => {
+            ShardMsg::SessionEpoch(e) => {
+                routes_later.insert(e.peer_pk);
+            }
+            ShardMsg::CertRoutesV4 { peer_pk, .. } => {
                 routes_later.insert(*peer_pk);
             }
             _ => {}
@@ -3483,7 +3510,7 @@ mod tests {
         assert_eq!(epoch_or_confirm(&confirm), Some((p, false)));
         assert_eq!(epoch_or_confirm(&roam), None);
         assert_eq!(epoch_or_confirm(&ShardMsg::SessionDropped(p)), None);
-        let epoch = ShardMsg::SessionEpoch(SessionEpochMsg {
+        let epoch = ShardMsg::SessionEpoch(Box::new(SessionEpochMsg {
             peer_pk: p,
             send_key: [1; 32],
             recv_key: [1; 32],
@@ -3496,7 +3523,7 @@ mod tests {
             relay: false,
             cert_routes_v4: Vec::new(),
             cert_routes_v4_withheld: false,
-        });
+        }));
         assert_eq!(session_peer(&epoch), Some(p));
         assert_eq!(epoch_or_confirm(&epoch), Some((p, true)));
     }
@@ -4878,6 +4905,29 @@ mod tests {
             .cert_routes_v4
             .push((std::net::Ipv4Addr::new(10, 42, 0, 2), 32));
         assert_ne!(base, diff_routes);
+    }
+
+    #[test]
+    fn session_epoch_msg_debug_names_the_peer_and_no_keys() {
+        let msg = SessionEpochMsg {
+            peer_pk: [201u8; 32],
+            send_key: [202u8; 32],
+            recv_key: [203u8; 32],
+            auth_key: [204u8; 16],
+            hp_key: [205u8; 16],
+            endpoint: None,
+            confirmed_endpoint: None,
+            confirmed: true,
+            replay: yip_crypto::SharedReplay::for_peer_shards(1),
+            relay: false,
+            cert_routes_v4: Vec::new(),
+            cert_routes_v4_withheld: false,
+        };
+        let shown = format!("{msg:?}");
+        assert!(shown.contains("201"));
+        for key_byte in ["202", "203", "204", "205"] {
+            assert!(!shown.contains(key_byte), "{shown}");
+        }
     }
 
     /// `cfg`'s relay addresses (`ip:port` entries only: no DNS).
@@ -6304,6 +6354,50 @@ mod tests {
         match orig_size {
             Some(v) => std::env::set_var("YIP_EGRESS_POOL_SIZE", v),
             None => std::env::remove_var("YIP_EGRESS_POOL_SIZE"),
+        }
+    }
+
+    /// The cert routes of a dropped epoch stay owed, unless a later epoch of
+    /// the peer brings its own.
+    #[test]
+    fn a_later_epoch_replaces_the_routes_of_a_dropped_one() {
+        let peer_pk = [7; 32];
+        let epoch = |net: u8| {
+            ShardMsg::SessionEpoch(Box::new(SessionEpochMsg {
+                peer_pk,
+                send_key: [1; 32],
+                recv_key: [1; 32],
+                auth_key: [1; 16],
+                hp_key: [1; 16],
+                endpoint: None,
+                confirmed_endpoint: None,
+                confirmed: true,
+                replay: yip_crypto::SharedReplay::for_peer_shards(2),
+                relay: false,
+                cert_routes_v4: vec![(std::net::Ipv4Addr::new(10, net, 0, 0), 16)],
+                cert_routes_v4_withheld: false,
+            }))
+        };
+        for again in [false, true] {
+            let mut owed = std::collections::VecDeque::new();
+            owe(&mut owed, epoch(1));
+            owe(&mut owed, ShardMsg::SessionDropped(peer_pk));
+            if again {
+                owe(&mut owed, epoch(2));
+            }
+            // Compacted once there are enough of them.
+            for _ in 0..COMPACT_FROM.next_power_of_two() {
+                owe(&mut owed, ShardMsg::SessionDropped([9; 32]));
+            }
+            let routes = owed
+                .iter()
+                .filter(|m| matches!(m, ShardMsg::CertRoutesV4 { .. }))
+                .count();
+            let epochs = owed
+                .iter()
+                .filter(|m| matches!(m, ShardMsg::SessionEpoch(_)))
+                .count();
+            assert_eq!((routes, epochs), if again { (0, 1) } else { (1, 0) });
         }
     }
 }

@@ -25,6 +25,7 @@ pub mod membership;
 pub mod metrics;
 pub mod mode;
 mod nat;
+mod net_group;
 mod path;
 pub mod peer_manager;
 pub mod pipeline_work;

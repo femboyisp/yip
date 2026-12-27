@@ -719,3 +719,65 @@ fn test_handshake_roundtrip_all_kem_variants() {
         assert_eq!(pair_i.recv_key(), pair_r.send_key());
     }
 }
+
+/// A reply that does not open changes nothing: the responder's own is still
+/// read after it, and gives both sides the same keys.
+#[test]
+fn a_reply_that_does_not_open_leaves_the_initiator_waiting() {
+    let initiator_static = generate_keypair();
+    let responder_static = generate_keypair();
+    let (ek, dk) = generate_pq_keypair();
+    let psk = [0x55u8; 32];
+    let mut initiator = InitiatorHandshake::new(
+        &initiator_static.private,
+        &responder_static.public,
+        &ek.0,
+        &psk,
+        &[],
+    )
+    .unwrap();
+    let mut responder =
+        ResponderHandshake::new(&responder_static.private, &ek.0, &psk, &[]).unwrap();
+    let mut msg1 = [0u8; 2048];
+    let n1 = initiator.write_message_1(&[], &mut msg1).unwrap();
+    let mut out = [0u8; 256];
+    responder
+        .read_message_1(&msg1[..n1], &dk.to_bytes(), &mut out)
+        .unwrap();
+    let mut msg2 = [0u8; 256];
+    let n2 = responder.write_message_2(b"payload2", &mut msg2).unwrap();
+    let genuine = &msg2[..n2];
+
+    let binding = initiator.channel_binding();
+    let changed = |at: usize| {
+        let mut m = genuine.to_vec();
+        m[at] ^= 0xaa;
+        m
+    };
+    let mut low_order = genuine.to_vec();
+    low_order[..32].fill(0);
+    for bad in [
+        Vec::new(),
+        genuine[..FLIGHT_2_BASE_LEN - 1].to_vec(),
+        genuine[..n2 - 1].to_vec(),
+        low_order,
+        changed(0),
+        changed(32),
+        changed(n2 - 1),
+    ] {
+        assert!(initiator.read_message_2(&bad, &mut out).is_err());
+        assert!(!initiator.is_finished());
+        assert!(initiator.split().is_err());
+        assert_eq!(initiator.channel_binding(), binding);
+    }
+    // Nor does a buffer too small for the payload.
+    assert!(initiator.read_message_2(genuine, &mut []).is_err());
+
+    let n = initiator.read_message_2(genuine, &mut out).unwrap();
+    assert_eq!(&out[..n], b"payload2");
+    assert_eq!(initiator.split().unwrap(), responder.split().unwrap());
+    assert_eq!(initiator.channel_binding(), responder.channel_binding());
+    // One reply completes it: a second read is refused.
+    assert!(initiator.read_message_2(genuine, &mut out).is_err());
+    assert!(initiator.is_finished());
+}

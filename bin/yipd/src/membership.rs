@@ -516,9 +516,19 @@ fn build_signed_record_with_name(
     r
 }
 
-/// Group `recs`, in order, into `Records` messages of at most `max_len`
-/// encoded bytes, at least one record each.
-fn split_records(recs: impl Iterator<Item = Record>, max_len: usize) -> Vec<GossipMsg> {
+/// Maximum number of `Records` reply batches emitted for a single `PullRequest`.
+pub(crate) const MAX_GOSSIP_REPLIES: usize = 32;
+
+/// Group `recs`, in order, into at most `max_batches` `Records` messages of
+/// at most `max_len` encoded bytes each, at least one record each.
+fn split_records(
+    recs: impl Iterator<Item = Record>,
+    max_len: usize,
+    max_batches: usize,
+) -> Vec<GossipMsg> {
+    if max_batches == 0 {
+        return Vec::new();
+    }
     // Message tag and count.
     const HEADER: usize = 1 + 2;
     let mut out = Vec::new();
@@ -532,6 +542,9 @@ fn split_records(recs: impl Iterator<Item = Record>, max_len: usize) -> Vec<Goss
         let rec_len = 2 + encoded.len();
         if !batch.is_empty() && len + rec_len > max_len {
             out.push(GossipMsg::Records(std::mem::take(&mut batch)));
+            if out.len() >= max_batches {
+                return out;
+            }
             len = HEADER;
         }
         len += rec_len;
@@ -1146,20 +1159,29 @@ impl Membership {
     /// dropped while initial discovery and short bursts succeed.
     pub fn ingest_record_rate_limited(&mut self, rec: Record, now: u64, now_ms: u64) -> bool {
         let mut changed = self.sweep(now);
-
-        if self.verify_record(&rec, now) {
-            let is_remote_bump = rec.node_id != self.own_node_id
-                && self
-                    .directory
-                    .get(&rec.node_id)
-                    .is_some_and(|existing| rec.seq > existing.seq);
-            if is_remote_bump && !self.allow_peer_seq_bump(rec.node_id, now_ms) {
-                return changed;
-            }
-            changed |= self.insert_if_newer(rec);
-        }
-
+        changed |= self.ingest_record_rate_limited_no_sweep(rec, now, now_ms);
         changed
+    }
+
+    fn ingest_record_rate_limited_no_sweep(&mut self, rec: Record, now: u64, now_ms: u64) -> bool {
+        let is_remote_bump = if let Some(existing) = self.directory.get(&rec.node_id) {
+            if rec.seq <= existing.seq {
+                return false;
+            }
+            rec.node_id != self.own_node_id
+        } else {
+            false
+        };
+        if is_remote_bump && !self.has_peer_seq_bump_token(rec.node_id, now_ms) {
+            return false;
+        }
+        if !self.verify_record(&rec, now) {
+            return false;
+        }
+        if is_remote_bump && !self.allow_peer_seq_bump(rec.node_id, now_ms) {
+            return false;
+        }
+        self.insert_if_newer(rec)
     }
 
     /// Anti-entropy step. `now` is WALL-CLOCK seconds (forwarded to
@@ -1175,12 +1197,19 @@ impl Membership {
     ///   ones are dropped, not poisoned); no reply.
     pub fn on_gossip(&mut self, msg: GossipMsg, now: u64) -> Vec<GossipMsg> {
         let now_ms = self.monotonic_ms();
-        self.on_gossip_at(msg, now, now_ms)
+        self.on_gossip_at(msg, now, now_ms).0
     }
 
     /// Deterministic-clock variant of [`on_gossip`](Self::on_gossip) taking an
     /// explicit monotonic `now_ms` for the per-peer `seq`-bump rate limiter.
-    pub fn on_gossip_at(&mut self, msg: GossipMsg, now: u64, now_ms: u64) -> Vec<GossipMsg> {
+    /// Returns `(replies, changed)` where `changed` indicates whether the
+    /// directory was modified.
+    pub fn on_gossip_at(
+        &mut self,
+        msg: GossipMsg,
+        now: u64,
+        now_ms: u64,
+    ) -> (Vec<GossipMsg>, bool) {
         match msg {
             GossipMsg::Digest(entries) => {
                 let want: Vec<NodeId> = entries
@@ -1193,21 +1222,30 @@ impl Membership {
                         (!have_enough).then_some(nid)
                     })
                     .collect();
-                if want.is_empty() {
+                let replies = if want.is_empty() {
                     Vec::new()
                 } else {
                     vec![GossipMsg::PullRequest(want)]
-                }
+                };
+                (replies, false)
             }
             GossipMsg::PullRequest(ids) => {
-                let recs = ids.iter().filter_map(|nid| self.directory.get(nid));
-                split_records(recs.cloned(), self.max_records_len)
+                let mut seen = std::collections::HashSet::with_capacity(ids.len());
+                let recs = ids
+                    .iter()
+                    .filter(|nid| seen.insert(**nid))
+                    .filter_map(|nid| self.directory.get(nid));
+                (
+                    split_records(recs.cloned(), self.max_records_len, MAX_GOSSIP_REPLIES),
+                    false,
+                )
             }
             GossipMsg::Records(recs) => {
+                let mut changed = self.sweep(now);
                 for r in recs {
-                    let _ = self.ingest_record_rate_limited(r, now, now_ms);
+                    changed |= self.ingest_record_rate_limited_no_sweep(r, now, now_ms);
                 }
-                Vec::new()
+                (Vec::new(), changed)
             }
         }
     }
@@ -1288,10 +1326,27 @@ impl Membership {
         self.member_or_admitted_cert_valid(pubkey, None, now)
     }
 
+    /// Whether the local directory holds a currently valid (unexpired,
+    /// verifying) record for `node` at wall-clock `now`.
+    pub fn has_verified_node(&self, node: &NodeId, now: u64) -> bool {
+        self.directory.get(node).is_some_and(|rec| {
+            rec.node_id == *node && self.verify_cert(&rec.cert, &rec.cert.member_pubkey, now)
+        })
+    }
+
     // ── internal helpers ───────────────────────────────────────────────
 
     fn monotonic_ms(&self) -> u64 {
         u64::try_from(self.created_at.elapsed().as_millis()).unwrap_or(u64::MAX)
+    }
+
+    fn has_peer_seq_bump_token(&self, nid: NodeId, now_ms: u64) -> bool {
+        let Some(bucket) = self.peer_seq_buckets.get(&nid) else {
+            return true;
+        };
+        let elapsed = now_ms.saturating_sub(bucket.last_refill_ms);
+        let refill = u32::try_from(elapsed / PEER_SEQ_REFILL_MS).unwrap_or(u32::MAX);
+        bucket.tokens.saturating_add(refill) > 0
     }
 
     /// Check and consume one token from the per-peer `seq`-bump bucket.
@@ -2940,7 +2995,7 @@ mod tests {
         };
         let two = encoded_len(&GossipMsg::Records(recs[..2].to_vec()));
         let batches = |max_len| -> Vec<usize> {
-            split_records(recs.iter().cloned(), max_len)
+            split_records(recs.iter().cloned(), max_len, MAX_GOSSIP_REPLIES)
                 .iter()
                 .map(|msg| {
                     assert!(encoded_len(msg) <= max_len);
@@ -3708,5 +3763,35 @@ mod tests {
         // At t=101_000 (only 1_000ms since full-bucket reset at 100_000), no refill yet.
         let r10 = build_signed_record_with_name(cert, vec![], 10, Some("n10"), &sk.to_bytes());
         assert!(!m.ingest_record_rate_limited(r10, 500, 101_000));
+    }
+
+    /// A member whose certificate has run out is not a verified one.
+    #[test]
+    fn a_node_is_verified_only_while_its_cert_is_valid() {
+        let ca = ca_key(1);
+        let net = [7u8; 16];
+        let (mut m, _) = fresh_membership(&ca, net, 10);
+        let sk = SigningKey::from_bytes(&[22u8; 32]);
+        let cert = make_cert(&ca, [21; 32], sk.verifying_key().to_bytes(), net, 0, 10_000);
+        let rec = build_signed_record_with_name(cert, vec![], 1, None, &sk.to_bytes());
+        let node = rec.node_id;
+        assert!(!m.has_verified_node(&node, 500));
+        assert!(m.ingest_record(rec, 500));
+        assert!(m.has_verified_node(&node, 500));
+        assert!(!m.has_verified_node(&node, 20_000));
+    }
+
+    /// An empty bucket says so until a whole token is back, before the
+    /// record's signature is checked.
+    #[test]
+    fn an_empty_seq_bucket_has_no_token_until_one_is_back() {
+        let (mut m, _) = fresh_membership(&ca_key(1), [7; 16], 10);
+        let node = [9; 16];
+        assert!(m.has_peer_seq_bump_token(node, 1_000));
+        for _ in 0..PEER_SEQ_BURST {
+            assert!(m.allow_peer_seq_bump(node, 1_000));
+        }
+        assert!(!m.has_peer_seq_bump_token(node, 1_000 + PEER_SEQ_REFILL_MS - 1));
+        assert!(m.has_peer_seq_bump_token(node, 1_000 + PEER_SEQ_REFILL_MS));
     }
 }
