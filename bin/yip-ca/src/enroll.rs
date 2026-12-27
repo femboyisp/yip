@@ -99,6 +99,10 @@ pub async fn enroll_node_for_ca(
         // peers ignore a lease after the cert's start (a renewal right
         // after a token enrolment that started at the token's issue time).
         not_before = not_before.max(existing.v4_leased_at().unwrap_or(0));
+        // Newer than the certificate it replaces, or the node refuses it: one
+        // from a token starts at the token's issue time, which can be less
+        // than a minute ago.
+        not_before = not_before.max(existing.not_before.saturating_add(1));
     }
     if let EnrollAuth::Token(token) = &auth {
         // The CA signs no cert that starts before its token was issued.
