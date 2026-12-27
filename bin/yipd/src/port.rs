@@ -261,11 +261,12 @@ mod mark_tests {
         {
             marks.push(yip_io::mark_of(s).unwrap());
         }
-        let want = if yip_io::mark_failure().is_some() {
-            0
-        } else {
-            yip_io::UNDERLAY_MARK
-        };
+        // Whether this process may set marks. `mark_failure` cannot say: it is
+        // the whole process's, and other tests make a marking fail.
+        let probe = UdpSocket::bind(lo).unwrap();
+        yip_io::mark_underlay(&probe);
+        let want = yip_io::mark_of(&probe).unwrap();
+        assert!([0, yip_io::UNDERLAY_MARK].contains(&want));
         assert_eq!(marks, vec![want; 11]);
     }
 }

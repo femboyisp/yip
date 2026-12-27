@@ -1478,6 +1478,12 @@ mod tests {
         assert!(p.refused.is_some());
         assert_eq!(at(&p, "192.168.1.9"), Some(HOST));
         assert_eq!(at(&p, "172.20.0.1"), Some(IN), "over the limit");
+        // What is in already stays, too.
+        assert_eq!(at(&p, "44.15.255.1"), Some(IN));
+        h.thrown = [r("44.15.255.0/24")].into();
+        let p = plan(true, &wanted(&["0.0.0.0/0"]), &h);
+        assert_eq!(at(&p, "44.15.255.1"), Some(HOST));
+        assert_eq!(at(&p, "44.15.254.1"), Some(IN));
     }
 
     #[test]
