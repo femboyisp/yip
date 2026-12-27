@@ -23,7 +23,7 @@ use yip_proto::ctrl::{
     CtrlDnsConfig, CtrlEnrollResponse, CtrlPeer, NetmapDelta, NetmapFrame, RelayEndpoint,
 };
 
-use crate::config::{hex_encode, hex_to_32, Config};
+use crate::config::{hex_encode, hex_to_32, hex_to_64, Config};
 use crate::ctrl_client::{CtrlOptions, EnrollParams};
 use crate::ctrl_verify::{follows, NetmapTrust, Refusal};
 
@@ -47,6 +47,14 @@ pub struct CtrlIdentity {
     /// The X25519 private key (hex), only for keys `yipd --control` made.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub local_private: Option<SecretHex>,
+    /// Independent 64-byte ML-KEM static seed (128 hex chars), for keys `yipd --control` made.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub local_pq_seed: Option<SecretHex>,
+    /// The ML-KEM key the controller was given (hex) and hands to peers.
+    /// Absent from enrolments made before this was saved: that key came from
+    /// `local_private`, unless `local_pq_seed` is saved too.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pq_public: Option<String>,
     /// The Ed25519 key requests to the controller are signed with (hex).
     pub sign_private: SecretHex,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -75,6 +83,10 @@ impl std::fmt::Debug for CtrlIdentity {
             .field(
                 "local_private",
                 &self.local_private.as_ref().map(|_| REDACTED),
+            )
+            .field(
+                "local_pq_seed",
+                &self.local_pq_seed.as_ref().map(|_| REDACTED),
             )
             .field("sign_private", &REDACTED)
             .field("ipv4", &self.ipv4)
@@ -131,6 +143,8 @@ pub struct PendingEnrolment {
     pub local_public: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub local_private: Option<SecretHex>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub local_pq_seed: Option<SecretHex>,
     pub sign_private: SecretHex,
 }
 
@@ -142,6 +156,10 @@ impl std::fmt::Debug for PendingEnrolment {
             .field(
                 "local_private",
                 &self.local_private.as_ref().map(|_| REDACTED),
+            )
+            .field(
+                "local_pq_seed",
+                &self.local_pq_seed.as_ref().map(|_| REDACTED),
             )
             .field("sign_private", &REDACTED)
             .finish()
@@ -270,6 +288,9 @@ pub fn prepare(
 
     if let Some(id) = load_identity(&path)? {
         check_saved(&id, &url, &local_public, &path)?;
+        if let Some(note) = other_pq_key_note(&id, config, &path) {
+            eprintln!("yipd: warning: {note}");
+        }
         return apply_identity(config, &id, &path);
     }
 
@@ -306,12 +327,15 @@ pub fn prepare(
         control_url: url.clone(),
         local_public: local_public.clone(),
         local_private: save_private.then(|| hex_encode(&config.local_private).into()),
+        local_pq_seed: save_private
+            .then(|| config.local_pq_seed.map(|s| hex_encode(&s).into()))
+            .flatten(),
         sign_private: hex_encode(&sign_priv).into(),
     };
     ensure_parent(&path)?;
     crate::peer_manager::write_private_atomic(&pending_path(&path), &pending_json(&pend)?)?;
     let sign_key = ed25519_dalek::SigningKey::from_bytes(&sign_priv);
-    let (pq_ek, _) = yip_crypto::derive_pq_keypair(&config.local_private, config.kem);
+    let (pq_ek, _) = config.local_pq_keypair(config.kem);
     let opts = CtrlOptions {
         ca_file: config.control_ca.clone(),
         insecure: config.control_insecure,
@@ -357,6 +381,10 @@ pub fn prepare(
         node_id: enrolled.node_id,
         local_public,
         local_private: save_private.then(|| hex_encode(&config.local_private).into()),
+        local_pq_seed: save_private
+            .then(|| config.local_pq_seed.map(|s| hex_encode(&s).into()))
+            .flatten(),
+        pq_public: Some(hex_encode(pq_ek.as_bytes())),
         sign_private: hex_encode(&sign_priv).into(),
         ipv4: enrolled.ipv4,
         ca_addr: enrolled.ca_addr,
@@ -436,6 +464,32 @@ fn check_saved(id: &CtrlIdentity, url: &str, local_public: &str, path: &Path) ->
         )));
     }
     Ok(())
+}
+
+/// What to say at start if the controller hands peers another ML-KEM key.
+fn other_pq_key_note(id: &CtrlIdentity, config: &Config, path: &Path) -> Option<String> {
+    (!enrolled_with_this_pq_key(id, config)).then(|| {
+        format!(
+            "the controller has another ML-KEM key for this node than the one it runs with \
+             (local_pq_seed= and kem=): peers cannot start a session with it. To enrol again as \
+             the same node with this key, set member_sign_private= to the sign_private in {0} \
+             and control_public= to its ctrl_public, move {0} away and restart with a new \
+             control_ticket=",
+            path.display()
+        )
+    })
+}
+
+/// Whether the ML-KEM key `id` was enrolled with is the one `config` runs with.
+fn enrolled_with_this_pq_key(id: &CtrlIdentity, config: &Config) -> bool {
+    let own = config.local_pq_keypair(config.kem).0;
+    match &id.pq_public {
+        Some(enrolled) => *enrolled == hex_encode(own.as_bytes()),
+        None => {
+            let from_private = yip_crypto::derive_pq_keypair(&config.local_private, config.kem).0;
+            from_private.as_bytes() == own.as_bytes()
+        }
+    }
 }
 
 /// What [`prepare`] does to a config read again (`reload`): applies the
@@ -660,14 +714,14 @@ fn config_text(lines: &[(&str, &str)]) -> zeroize::Zeroizing<String> {
     text
 }
 
-/// Builds the daemon config for `yipd --control`: the saved key and
-/// enrolment if there are any, else a new key and one enrolment.
-pub fn cli_config(cli: &CliControl, enroll: EnrollFn<'_>) -> io::Result<Config> {
-    let state = cli
-        .state
-        .clone()
-        .unwrap_or_else(|| PathBuf::from(format!("/etc/yip/{}.ctrl", cli.device)));
-    let (private, public) = match load_identity(&state)? {
+/// Resolved `(local_private, local_public, local_pq_seed)` for `yipd --control`.
+type CliKeyMaterial = ([u8; 32], [u8; 32], Option<zeroize::Zeroizing<[u8; 64]>>);
+
+/// Loads the saved or pending CLI key material for `state`, or generates a
+/// fresh X25519 keypair + independent ML-KEM seed while keeping the PQ seed
+/// inside `Zeroizing`.
+fn resolve_cli_keys(state: &Path, control_url: &str) -> io::Result<CliKeyMaterial> {
+    match load_identity(state)? {
         Some(id) => {
             let hex = id.local_private.ok_or_else(|| {
                 io::Error::new(
@@ -678,21 +732,41 @@ pub fn cli_config(cli: &CliControl, enroll: EnrollFn<'_>) -> io::Result<Config> 
                     ),
                 )
             })?;
-            (hex_to_32(&hex)?, hex_to_32(&id.local_public)?)
+            let pq_seed = id
+                .local_pq_seed
+                .as_deref()
+                .map(|s| hex_to_64(s))
+                .transpose()?;
+            Ok((hex_to_32(&hex)?, hex_to_32(&id.local_public)?, pq_seed))
         }
-        None => match load_pending(&state)?
-            .filter(|p| p.control_url.trim_end_matches('/') == cli.url.trim_end_matches('/'))
-            .and_then(|p| Some((p.local_private?, p.local_public)))
+        None => match load_pending(state)?
+            .filter(|p| p.control_url.trim_end_matches('/') == control_url.trim_end_matches('/'))
+            .and_then(|p| Some((p.local_private?, p.local_public, p.local_pq_seed)))
         {
             // An earlier attempt failed after it was sent: be that node again.
-            Some((private, public)) => (hex_to_32(&private)?, hex_to_32(&public)?),
+            Some((private, public, pq_seed_hex)) => {
+                let pq_seed = pq_seed_hex.as_deref().map(|s| hex_to_64(s)).transpose()?;
+                Ok((hex_to_32(&private)?, hex_to_32(&public)?, pq_seed))
+            }
             None => {
                 let kp = yip_crypto::generate_keypair();
-                (kp.private, kp.public)
+                let seed = yip_crypto::generate_pq_seed();
+                Ok((kp.private, kp.public, Some(seed)))
             }
         },
-    };
+    }
+}
+
+/// Builds the daemon config for `yipd --control`: the saved key and
+/// enrolment if there are any, else a new key and one enrolment.
+pub fn cli_config(cli: &CliControl, enroll: EnrollFn<'_>) -> io::Result<Config> {
+    let state = cli
+        .state
+        .clone()
+        .unwrap_or_else(|| PathBuf::from(format!("/etc/yip/{}.ctrl", cli.device)));
+    let (private, public, pq_seed) = resolve_cli_keys(&state, &cli.url)?;
     let (private, public): (SecretHex, _) = (hex_encode(&private).into(), hex_encode(&public));
+    let pq_seed_hex: Option<SecretHex> = pq_seed.as_ref().map(|s| hex_encode(s.as_slice()).into());
     let ca_file = cli.ca_file.as_ref().map(|ca| ca.display().to_string());
     let mut lines = vec![
         ("device", cli.device.as_str()),
@@ -701,6 +775,9 @@ pub fn cli_config(cli: &CliControl, enroll: EnrollFn<'_>) -> io::Result<Config> 
         ("local_public", &public),
         ("control_url", &cli.url),
     ];
+    if let Some(s) = pq_seed_hex.as_deref() {
+        lines.push(("local_pq_seed", s));
+    }
     if let Some(t) = &cli.ticket {
         lines.push(("control_ticket", t));
     }
@@ -1297,6 +1374,22 @@ mod tests {
         assert_eq!(id.ctrl_public, Some(hex_encode(&ctrl_pub())));
         assert_eq!(c.control_public, Some(ctrl_pub()));
 
+        // It keeps the ML-KEM key the controller was given, and notices another.
+        assert!(enrolled_with_this_pq_key(&id, &c));
+        let mut other = c.clone();
+        other.local_pq_seed = Some([7; 64]);
+        assert!(!enrolled_with_this_pq_key(&id, &other));
+        assert_eq!(other_pq_key_note(&id, &c, &state), None);
+        let note = other_pq_key_note(&id, &other, &state).unwrap();
+        assert!(note.contains("member_sign_private="), "{note}");
+        // An enrolment from before this was saved: the key made from `local_private`.
+        let mut old = id.clone();
+        old.pq_public = None;
+        let mut from_private = c.clone();
+        from_private.local_pq_seed = None;
+        assert!(enrolled_with_this_pq_key(&old, &from_private));
+        assert!(!enrolled_with_this_pq_key(&old, &other));
+
         // Restart: same config, no enrolment, same identity, no ticket needed.
         let mut c2 = base_config(&dir);
         c2.local_private = c.local_private;
@@ -1308,6 +1401,48 @@ mod tests {
         assert_eq!(c2.control_node_id.as_deref(), Some("n1"));
         assert_eq!(c2.node_ipv4, c.node_ipv4);
         assert_eq!(c2.control_public, Some(ctrl_pub()), "the pin is read back");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// The way back the start-up warning names: a config with the saved
+    /// signing key, no saved enrolment, a new ticket.
+    #[test]
+    fn a_node_enrols_again_as_itself_with_a_new_ml_kem_key() {
+        let dir = test_dir("again");
+        let text = |more: &str| {
+            format!(
+                "local_private={}\nlocal_public={}\nlisten=127.0.0.1:0\ndevice=yip0\n\
+                 control_url=http://127.0.0.1:1\ncontrol_ticket=t1\ncontrol_state={}\n{more}",
+                "01".repeat(32),
+                "02".repeat(32),
+                dir.join("state").display()
+            )
+        };
+        let seen = std::cell::RefCell::new(Vec::new());
+        let enroll = |p: &EnrollParams<'_>| {
+            let pq = p.pq_public_key.map(<[u8]>::to_vec);
+            seen.borrow_mut().push((p.sign_key.to_bytes(), pq));
+            Ok((response(None), None))
+        };
+        let mut c = Config::parse(&text("")).unwrap();
+        prepare(&mut c, None, false, &enroll).unwrap();
+        let state = dir.join("state");
+        let id = load_identity(&state).unwrap().unwrap();
+        std::fs::rename(&state, dir.join("away")).unwrap();
+
+        let more = format!(
+            "local_pq_seed={}\nmember_sign_private={}\ncontrol_public={}\n",
+            "ab".repeat(64),
+            id.sign_private.as_str(),
+            id.ctrl_public.unwrap()
+        );
+        let mut c = Config::parse(&text(&more)).unwrap();
+        prepare(&mut c, None, false, &enroll).unwrap();
+        let id = load_identity(&state).unwrap().unwrap();
+        assert!(enrolled_with_this_pq_key(&id, &c));
+        let seen = seen.borrow();
+        assert_eq!(seen[0].0, seen[1].0, "the same signing key");
+        assert_ne!(seen[0].1, seen[1].1, "another ML-KEM key");
         let _ = std::fs::remove_dir_all(dir);
     }
 
@@ -1424,6 +1559,8 @@ mod tests {
             node_id: "n1".into(),
             local_public: String::new(),
             local_private: None,
+            local_pq_seed: None,
+            pq_public: None,
             sign_private: hex_encode(&[3; 32]).into(),
             ipv4: None,
             ca_addr: None,
@@ -2057,6 +2194,8 @@ mod tests {
             node_id: "n1".into(),
             local_public: hex_encode(&[1; 32]),
             local_private: Some(hex_encode(&[2; 32]).into()),
+            local_pq_seed: Some(hex_encode(&[5; 64]).into()),
+            pq_public: None,
             sign_private: hex_encode(&[3; 32]).into(),
             ipv4: Some("100.64.0.2".into()),
             ca_addr: None,
@@ -2071,12 +2210,14 @@ mod tests {
         // load-then-save (`repin`) frees no plaintext copy (#478).
         wiped_on_drop(&id.sign_private);
         wiped_on_drop(id.local_private.as_ref().unwrap());
+        wiped_on_drop(id.local_pq_seed.as_ref().unwrap());
 
         // The pending enrolment too, written and held.
         let pend = PendingEnrolment {
             control_url: "http://127.0.0.1:1".into(),
             local_public: hex_encode(&[1; 32]),
             local_private: Some(hex_encode(&[2; 32]).into()),
+            local_pq_seed: Some(hex_encode(&[5; 64]).into()),
             sign_private: hex_encode(&[3; 32]).into(),
         };
         let json = pending_json(&pend).unwrap();
@@ -2084,6 +2225,7 @@ mod tests {
         assert_eq!(json.capacity(), json.len());
         wiped_on_drop(&pend.sign_private);
         wiped_on_drop(pend.local_private.as_ref().unwrap());
+        wiped_on_drop(pend.local_pq_seed.as_ref().unwrap());
 
         // What is saved is that JSON, and reads back.
         let dir = test_dir("identity-json");
@@ -2097,11 +2239,16 @@ mod tests {
     /// Debug output names the node and leaves its private keys out (#478).
     #[test]
     fn the_enrolment_debugs_without_its_private_keys() {
-        let (local, sign) = (hex_encode(&[2; 32]), hex_encode(&[3; 32]));
+        let (local, pq_seed, sign) = (
+            hex_encode(&[2; 32]),
+            hex_encode(&[5; 64]),
+            hex_encode(&[3; 32]),
+        );
         let pend = PendingEnrolment {
             control_url: "http://ctrl".into(),
             local_public: hex_encode(&[1; 32]),
             local_private: Some(local.clone().into()),
+            local_pq_seed: Some(pq_seed.clone().into()),
             sign_private: sign.clone().into(),
         };
         let id = CtrlIdentity {
@@ -2111,6 +2258,8 @@ mod tests {
             node_id: "n1".into(),
             local_public: hex_encode(&[1; 32]),
             local_private: pend.local_private.clone(),
+            local_pq_seed: pend.local_pq_seed.clone(),
+            pq_public: None,
             sign_private: pend.sign_private.clone(),
             ipv4: None,
             ca_addr: None,
@@ -2119,15 +2268,73 @@ mod tests {
         };
         for shown in [format!("{pend:?}"), format!("{id:?}")] {
             assert!(!shown.contains(&local), "{shown}");
+            assert!(!shown.contains(&pq_seed), "{shown}");
             assert!(!shown.contains(&sign), "{shown}");
             assert!(shown.contains("http://ctrl"), "{shown}");
             assert!(shown.contains("redacted"), "{shown}");
         }
         let none = PendingEnrolment {
             local_private: None,
+            local_pq_seed: None,
             ..pend
         };
-        assert!(format!("{none:?}").contains("local_private: None"));
+        let shown_none = format!("{none:?}");
+        assert!(shown_none.contains("local_private: None"), "{shown_none}");
+        assert!(shown_none.contains("local_pq_seed: None"), "{shown_none}");
+    }
+
+    /// Legacy `control_state` JSON saved before `local_pq_seed` existed still
+    /// deserializes cleanly with `local_pq_seed: None`.
+    #[test]
+    fn legacy_control_state_without_local_pq_seed_deserializes() {
+        let legacy_json = serde_json::json!({
+            "version": STATE_VERSION,
+            "control_url": "http://127.0.0.1:1",
+            "mesh_id": "m1",
+            "node_id": "n1",
+            "local_public": hex_encode(&[1; 32]),
+            "local_private": hex_encode(&[2; 32]),
+            "sign_private": hex_encode(&[3; 32]),
+        });
+        let dir = test_dir("legacy-ctrl-state");
+        let state = dir.join("yip.conf.ctrl");
+        std::fs::write(&state, serde_json::to_vec(&legacy_json).unwrap()).unwrap();
+
+        let id = load_identity(&state).unwrap().unwrap();
+        assert_eq!(id.local_pq_seed, None);
+        assert_eq!(id.local_public, hex_encode(&[1; 32]));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn resolve_cli_keys_keeps_pq_seed_in_zeroizing() {
+        let dir = test_dir("resolve-cli-keys-zeroizing");
+        let state = dir.join("yip.conf.ctrl");
+        let (_, _, fresh_seed): ([u8; 32], [u8; 32], Option<zeroize::Zeroizing<[u8; 64]>>) =
+            resolve_cli_keys(&state, "https://ctrl.example.com").unwrap();
+        assert!(fresh_seed.is_some());
+
+        let expected_seed = [0x42u8; 64];
+        let id = CtrlIdentity {
+            version: STATE_VERSION,
+            control_url: "https://ctrl.example.com".into(),
+            mesh_id: "m1".into(),
+            node_id: "n1".into(),
+            local_public: hex_encode(&[1; 32]),
+            local_private: Some(hex_encode(&[2; 32]).into()),
+            local_pq_seed: Some(hex_encode(&expected_seed).into()),
+            pq_public: None,
+            sign_private: hex_encode(&[3; 32]).into(),
+            ipv4: None,
+            ca_addr: None,
+            ctrl_public: None,
+            ctrl_rotated_from: None,
+        };
+        std::fs::write(&state, serde_json::to_vec(&id).unwrap()).unwrap();
+        let (_, _, loaded_seed): ([u8; 32], [u8; 32], Option<zeroize::Zeroizing<[u8; 64]>>) =
+            resolve_cli_keys(&state, "https://ctrl.example.com").unwrap();
+        assert_eq!(loaded_seed.as_deref(), Some(&expected_seed));
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     /// The config text, which holds the private key, is built in one

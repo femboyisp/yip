@@ -403,7 +403,8 @@ mode_spec() {
     esac
 }
 
-# conf <mode> <peer pub> <peer ep> <peer pq> <priv> <pub>; xdp_ifname=@NIC@
+# conf <mode> <peer pub> <peer ep> <peer pq> <priv> <pub> <pq seed>;
+# xdp_ifname=@NIC@
 # is filled in on the host.
 conf() {
     local bin driver ifn xmode shards mtu q env
@@ -413,6 +414,7 @@ conf() {
     printf '%s\n' "local_private=$5" "local_public=$6" "listen=0.0.0.0:$PORT" \
         "device=yb-yip" "device_kind=tun" "mtu=1380" "driver=$driver" \
         "control_socket=/run/yb.sock"
+    [ -z "$7" ] || echo "local_pq_seed=$7"
     [ "$ifn" = - ] || echo "xdp_ifname=$ifn"
     [ "$xmode" = - ] || echo "xdp_mode=$xmode"
     [ "$shards" = - ] || echo "shards=$shards"
@@ -486,9 +488,9 @@ start_mode() {
     done
     ka="$(A yipd --genkey)"
     kb="$(B yipd --genkey)"
-    conf "$mode" "$(k public "$kb")" "$HOST_B" "$(k pq_public "$kb")" "$(k private "$ka")" "$(k public "$ka")" |
+    conf "$mode" "$(k public "$kb")" "$HOST_B" "$(k pq_public "$kb")" "$(k private "$ka")" "$(k public "$ka")" "$(k local_pq_seed "$ka")" |
         A "sed \"s/@NIC@/$NIC/\" > /etc/yb.conf"
-    conf "$mode" "$(k public "$ka")" "$HOST_A" "$(k pq_public "$ka")" "$(k private "$kb")" "$(k public "$kb")" |
+    conf "$mode" "$(k public "$ka")" "$HOST_A" "$(k pq_public "$ka")" "$(k private "$kb")" "$(k public "$kb")" "$(k local_pq_seed "$kb")" |
         B "sed \"s/@NIC@/$NIC/\" > /etc/yb.conf"
     for side in A B; do
         local addr=10.77.0.1

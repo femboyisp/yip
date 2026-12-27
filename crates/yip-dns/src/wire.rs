@@ -741,10 +741,72 @@ pub(crate) fn encode_domain_name(name: &str, out: &mut Vec<u8>) {
     out.push(0);
 }
 
+/// Strictly encode a dotted domain name into uncompressed DNS wire labels
+/// terminated by `0x00`.
+///
+/// Rejects empty leading/interior/duplicate-trailing labels (e.g. `.desktop.local`,
+/// `a..local`), labels exceeding `MAX_LABEL_LEN` (63 B), or names exceeding 255 B
+/// on the wire. On failure, `out` is restored to its original length and `false`
+/// is returned.
+pub(crate) fn try_encode_domain_name(name: &str, out: &mut Vec<u8>) -> bool {
+    if name.is_empty() || name == "." {
+        out.push(0);
+        return true;
+    }
+    let trimmed = name.strip_suffix('.').unwrap_or(name);
+    if trimmed.is_empty() {
+        return false;
+    }
+    let start = out.len();
+    let mut wire_len = 0usize;
+    for label in trimmed.split('.') {
+        let bytes = label.as_bytes();
+        if bytes.is_empty() || bytes.len() > MAX_LABEL_LEN || bytes.contains(&0) {
+            out.truncate(start);
+            return false;
+        }
+        wire_len += 1 + bytes.len();
+        if wire_len + 1 > 255 {
+            out.truncate(start);
+            return false;
+        }
+        out.push(bytes.len() as u8);
+        out.extend_from_slice(bytes);
+    }
+    out.push(0);
+    true
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use proptest::prelude::*;
+
+    #[test]
+    fn a_name_is_encoded_up_to_its_longest_and_no_further() {
+        // 255 bytes on the wire, the most there may be; then one more.
+        let label = |n: usize| "a".repeat(n);
+        let longest = [label(63), label(63), label(63), label(61)].join(".");
+        let too_long = [label(63), label(63), label(63), label(62)].join(".");
+        // The same with many labels, so that each one's length byte counts.
+        let many = vec!["a"; 127].join(".");
+        let too_many = vec!["a"; 128].join(".");
+        for (name, wire_len) in [(&longest, 255), (&many, 255), (&label(63), 65)] {
+            let mut out = vec![7];
+            assert!(try_encode_domain_name(name, &mut out), "{name}");
+            assert_eq!(out.len(), 1 + wire_len, "{name}");
+        }
+        for root in ["", "."] {
+            let mut out = vec![7];
+            assert!(try_encode_domain_name(root, &mut out));
+            assert_eq!(out, [7, 0], "the root is one empty label");
+        }
+        for name in [&too_long, &too_many, &label(64)] {
+            let mut out = vec![7];
+            assert!(!try_encode_domain_name(name, &mut out), "{name}");
+            assert_eq!(out, [7], "nothing of it is left: {name}");
+        }
+    }
 
     fn build_query(
         id: u16,

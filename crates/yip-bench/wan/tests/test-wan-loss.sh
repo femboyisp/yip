@@ -277,8 +277,8 @@ else
     wl_setup B "$IPA" || fail "wl_setup (yipd)"
     field() { grep "^$2=" <<<"$1" | cut -d= -f2; }
     KA="$("$Y" --genkey)"; KB="$("$Y" --genkey)"
-    cfg() { printf 'local_private=%s\nlocal_public=%s\npeer_public=%s\npq_public_key=%s\nlisten=%s:443\npeer_endpoint=%s:443\ndevice=yip0\ninitiate=%s\n' \
-        "$(field "$2" private)" "$(field "$2" public)" "$(field "$3" public)" "$(field "$3" pq_public)" "$4" "$5" "$6" >"$TMP/$1"; }
+    cfg() { printf 'local_private=%s\nlocal_public=%s\nlocal_pq_seed=%s\npeer_public=%s\npq_public_key=%s\nlisten=%s:443\npeer_endpoint=%s:443\ndevice=yip0\ninitiate=%s\n' \
+        "$(field "$2" private)" "$(field "$2" public)" "$(field "$2" local_pq_seed)" "$(field "$3" public)" "$(field "$3" pq_public)" "$4" "$5" "$6" >"$TMP/$1"; }
     cfg a.conf "$KA" "$KB" "$IPA" "$IPB" false; cfg b.conf "$KB" "$KA" "$IPB" "$IPA" true
     wl_shape B 1%
     A "$Y $TMP/a.conf >$TMP/a.log 2>&1 &"; B "$Y $TMP/b.conf >$TMP/b.log 2>&1 &"; sleep 1.5

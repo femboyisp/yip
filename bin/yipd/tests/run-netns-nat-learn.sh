@@ -109,12 +109,13 @@ gen_node() {
          "$(echo "$gk" | grep '^public=' | cut -d= -f2)" \
          "$(echo "$sk" | grep '^ca_private=' | cut -d= -f2)" \
          "$(echo "$sk" | grep '^ca_public=' | cut -d= -f2)" \
-         "$(echo "$gk" | grep '^pq_public=' | cut -d= -f2)"
+         "$(echo "$gk" | grep '^pq_public=' | cut -d= -f2)" \
+         "$(echo "$gk" | grep '^local_pq_seed=' | cut -d= -f2)"
 }
-read -r PRIV_C1 PUB_C1 SIGNPRIV_C1 SIGNPUB_C1 PQ_C1 <<<"$(gen_node)"
-read -r PRIV_C2 PUB_C2 SIGNPRIV_C2 SIGNPUB_C2 PQ_C2 <<<"$(gen_node)"
-read -r PRIV_A PUB_A SIGNPRIV_A SIGNPUB_A PQ_A <<<"$(gen_node)"
-read -r PRIV_B PUB_B SIGNPRIV_B SIGNPUB_B PQ_B <<<"$(gen_node)"
+read -r PRIV_C1 PUB_C1 SIGNPRIV_C1 SIGNPUB_C1 PQ_C1 PQ_SEED_C1 <<<"$(gen_node)"
+read -r PRIV_C2 PUB_C2 SIGNPRIV_C2 SIGNPUB_C2 PQ_C2 PQ_SEED_C2 <<<"$(gen_node)"
+read -r PRIV_A PUB_A SIGNPRIV_A SIGNPUB_A PQ_A PQ_SEED_A <<<"$(gen_node)"
+read -r PRIV_B PUB_B SIGNPRIV_B SIGNPUB_B PQ_B PQ_SEED_B <<<"$(gen_node)"
 
 ADDR_A="$("$YIPD" --addr "$PUB_A")"
 ADDR_B="$("$YIPD" --addr "$PUB_B")"
@@ -141,11 +142,12 @@ echo "$CA_PRIV" | "$YIPCA" sign-roots --roots "$ROOTS_IN" --version 1 > "$ROOTS_
 # ── 2. configs: C1/C2 listen on their public address, A/B on a wildcard ─────
 write_cfg() {
     local n="$1" listen="$2"
-    local priv="PRIV_$n" pub="PUB_$n" spriv="SIGNPRIV_$n"
+    local priv="PRIV_$n" pub="PUB_$n" spriv="SIGNPRIV_$n" pqseed="PQ_SEED_$n"
     local file="$TMPDIR_TEST/yip$n.conf"
     cat > "$file" <<EOF
 local_private=${!priv}
 local_public=${!pub}
+local_pq_seed=${!pqseed}
 listen=${listen}
 device=${TUN_DEV}
 device_kind=tun

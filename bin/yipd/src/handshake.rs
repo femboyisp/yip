@@ -806,13 +806,36 @@ impl HandshakeState {
     /// `init_pkt` ends in its `mac1`, which is taken off here but NOT
     /// checked: a caller on the network checks it first ([`init_mac1_ok`]),
     /// before it spends anything on the Init.
+    ///
+    /// Legacy fallback without an independent `local_pq_seed` (derives the ML-KEM keypair from
+    /// `local_priv`). Prefer [`Self::start_responder_with_kem_and_seed`].
     pub fn start_responder_with_kem(
         local_priv: &[u8; 32],
         init_pkt: &[u8],
         resp_payload: &[u8],
         kem: yip_crypto::PqKemAlgorithm,
     ) -> StartResponderResult {
-        let mut handshake = Handshake::responder_with_kem(local_priv, kem).map_err(crypto_err)?;
+        Self::start_responder_with_kem_and_seed(local_priv, None, init_pkt, resp_payload, kem)
+    }
+
+    /// Run the responder role with an explicit post-quantum KEM algorithm and an optional
+    /// independent 64-byte ML-KEM static seed.
+    ///
+    /// When `local_pq_seed` is `Some(seed)`, derives the ML-KEM static keypair solely from `seed`
+    /// via [`Handshake::responder_with_kem_and_seed`]; when `None`, falls back to legacy
+    /// [`Handshake::responder_with_kem`].
+    pub fn start_responder_with_kem_and_seed(
+        local_priv: &[u8; 32],
+        local_pq_seed: Option<&[u8; 64]>,
+        init_pkt: &[u8],
+        resp_payload: &[u8],
+        kem: yip_crypto::PqKemAlgorithm,
+    ) -> StartResponderResult {
+        let mut handshake = match local_pq_seed {
+            Some(seed) => Handshake::responder_with_kem_and_seed(local_priv, seed, kem),
+            None => Handshake::responder_with_kem(local_priv, kem),
+        }
+        .map_err(crypto_err)?;
 
         if init_pkt.is_empty() || init_pkt[0] != PacketType::HandshakeInit as u8 {
             return Err(io::Error::other("expected HandshakeInit packet"));

@@ -5,7 +5,7 @@
 #![forbid(unsafe_code)]
 
 use std::io;
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddrV4, SocketAddrV6, UdpSocket};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV6, UdpSocket};
 
 use socket2::{Domain, Protocol, Socket, Type};
 
@@ -95,32 +95,52 @@ fn select_local_interfaces(
 /// RFC 6762 §11 / Avahi #203 link-local & local-subnet source validator.
 ///
 /// Accepts:
-/// - IPv6 link-local unicast addresses (`fe80::/10`, `is_unicast_link_local()`).
-/// - IPv4 link-local addresses (`169.254.0.0/16`, RFC 3927).
-/// - IPv4 addresses belonging to any bound interface's local IPv4 subnet
+/// - IPv6 link-local unicast addresses (`fe80::/10`, `is_unicast_link_local()`)
+///   ONLY when `SocketAddrV6::scope_id()` is non-zero AND matches one of the
+///   bound LAN interfaces' `index` (preventing remote `fe80::` traffic arriving
+///   on `yip0` or any non-configured interface from being treated as LAN).
+/// - IPv4 addresses (including IPv4 link-local `169.254.0.0/16`, RFC 3927)
+///   belonging to any bound interface's local IPv4 subnet
 ///   (`(src & netmask) == (iface_ip & netmask)` with non-zero netmask).
 /// - IPv4-mapped IPv6 addresses (`::ffff:a.b.c.d`) whose IPv4 address passes
-///   the IPv4 checks above.
+///   the IPv4 subnet check above, AND for `::ffff:169.254.0.0/16` additionally
+///   require a non-zero `scope_id` matching a bound interface.
 ///
 /// Rejects remote/WAN IPv4 and IPv6 sources (e.g. `8.8.8.8`, `2001:db8::1`,
 /// `fd00::1`) to block WAN amplification attacks (Avahi #203).
 #[must_use]
-pub fn is_valid_mdns_source(src: IpAddr, ifaces: &[LocalInterface]) -> bool {
+pub fn is_valid_mdns_source(src: SocketAddr, ifaces: &[LocalInterface]) -> bool {
     match src {
-        IpAddr::V4(v4) => is_valid_mdns_ipv4_source(v4, ifaces),
-        IpAddr::V6(v6) => {
-            if let Some(mapped) = v6.to_ipv4_mapped() {
+        SocketAddr::V4(v4) => is_valid_mdns_ipv4_source(*v4.ip(), ifaces),
+        SocketAddr::V6(v6) => {
+            let ip = *v6.ip();
+            if let Some(mapped) = ip.to_ipv4_mapped() {
+                if mapped.is_link_local() {
+                    let scope = v6.scope_id();
+                    if scope == 0 {
+                        return false;
+                    }
+                    return ifaces.iter().any(|iface| {
+                        iface.index != 0
+                            && iface.index == scope
+                            && is_valid_mdns_ipv4_source(mapped, std::slice::from_ref(iface))
+                    });
+                }
                 return is_valid_mdns_ipv4_source(mapped, ifaces);
             }
-            v6.is_unicast_link_local()
+            if !ip.is_unicast_link_local() {
+                return false;
+            }
+            let scope = v6.scope_id();
+            scope != 0
+                && ifaces
+                    .iter()
+                    .any(|iface| iface.index != 0 && iface.index == scope)
         }
     }
 }
 
 fn is_valid_mdns_ipv4_source(v4: Ipv4Addr, ifaces: &[LocalInterface]) -> bool {
-    if v4.is_link_local() {
-        return true;
-    }
     let src_bits = u32::from(v4);
     ifaces.iter().any(|iface| {
         iface.ipv4.is_some_and(|(iface_ip, mask)| {
@@ -365,53 +385,110 @@ mod tests {
     #[test]
     fn valid_mdns_source_accepts_local_subnets_and_link_local_and_rejects_wan() {
         let ifaces = sample_ifaces();
+        let v4 = |ip: Ipv4Addr| SocketAddr::V4(SocketAddrV4::new(ip, MDNS_PORT));
+        let v6 = |ip: &str, scope: u32| {
+            SocketAddr::V6(SocketAddrV6::new(ip.parse().unwrap(), MDNS_PORT, 0, scope))
+        };
 
         // Allowed: local IPv4 subnets
         assert!(is_valid_mdns_source(
-            IpAddr::V4(Ipv4Addr::new(192, 168, 10, 42)),
+            v4(Ipv4Addr::new(192, 168, 10, 42)),
             &ifaces
         ));
         assert!(is_valid_mdns_source(
-            IpAddr::V4(Ipv4Addr::new(10, 20, 99, 7)),
+            v4(Ipv4Addr::new(10, 20, 99, 7)),
             &ifaces
         ));
 
-        // Allowed: IPv4 link-local (169.254.0.0/16) even without matching iface subnet
-        assert!(is_valid_mdns_source(
-            IpAddr::V4(Ipv4Addr::new(169, 254, 1, 2)),
+        // IPv4 link-local (169.254.0.0/16) requires a bound interface on that subnet
+        assert!(!is_valid_mdns_source(
+            v4(Ipv4Addr::new(169, 254, 1, 2)),
             &[]
+        ));
+        let ll_iface = [LocalInterface {
+            name: "eth1".to_owned(),
+            ipv4: Some((Ipv4Addr::new(169, 254, 5, 1), Ipv4Addr::new(255, 255, 0, 0))),
+            ipv6_link_local: None,
+            index: 4,
+        }];
+        assert!(is_valid_mdns_source(
+            v4(Ipv4Addr::new(169, 254, 1, 2)),
+            &ll_iface
         ));
 
-        // Allowed: IPv6 link-local (fe80::/10)
-        assert!(is_valid_mdns_source("fe80::1".parse().unwrap(), &ifaces));
-        assert!(is_valid_mdns_source(
-            "febf:1234::abcd".parse().unwrap(),
-            &[]
-        ));
+        // Allowed: IPv6 link-local (fe80::/10) ONLY with scope_id matching a bound interface
+        assert!(is_valid_mdns_source(v6("fe80::1", 2), &ifaces));
+        assert!(is_valid_mdns_source(v6("febf:1234::abcd", 3), &ifaces));
+
+        // Rejected: IPv6 link-local with scope_id == 0, unbound interface, or empty ifaces
+        assert!(!is_valid_mdns_source(v6("fe80::1", 0), &ifaces));
+        assert!(!is_valid_mdns_source(v6("fe80::1", 99), &ifaces));
+        assert!(!is_valid_mdns_source(v6("febf:1234::abcd", 2), &[]));
 
         // Allowed: IPv4-mapped IPv6 on local subnet
-        assert!(is_valid_mdns_source(
-            "::ffff:192.168.10.99".parse().unwrap(),
-            &ifaces
-        ));
+        assert!(is_valid_mdns_source(v6("::ffff:192.168.10.99", 0), &ifaces));
 
         // Rejected (Avahi #203 WAN amplification protection):
         assert!(!is_valid_mdns_source(
-            IpAddr::V4(Ipv4Addr::new(8, 8, 8, 8)),
+            v4(Ipv4Addr::new(8, 8, 8, 8)),
             &ifaces
         ));
         assert!(!is_valid_mdns_source(
-            IpAddr::V4(Ipv4Addr::new(192, 168, 11, 5)),
+            v4(Ipv4Addr::new(192, 168, 11, 5)),
             &ifaces
         ));
+        assert!(!is_valid_mdns_source(v6("2001:db8::1", 2), &ifaces));
+        assert!(!is_valid_mdns_source(v6("fd00::1", 2), &ifaces));
+        assert!(!is_valid_mdns_source(v6("::ffff:8.8.8.8", 0), &ifaces));
+    }
+
+    #[test]
+    fn mdns_ipv4_link_local_rejected_without_bound_link_local_interface_and_mapped_unscoped() {
+        let ifaces = sample_ifaces();
+        let v4 = |ip: Ipv4Addr| SocketAddr::V4(SocketAddrV4::new(ip, MDNS_PORT));
+        let v6 = |ip: &str, scope: u32| {
+            SocketAddr::V6(SocketAddrV6::new(ip.parse().unwrap(), MDNS_PORT, 0, scope))
+        };
+
+        // Rejected when no bound interface has a 169.254.0.0/16 address (or ifaces is empty).
         assert!(!is_valid_mdns_source(
-            "2001:db8::1".parse().unwrap(),
+            v4(Ipv4Addr::new(169, 254, 1, 2)),
+            &[]
+        ));
+        assert!(!is_valid_mdns_source(
+            v4(Ipv4Addr::new(169, 254, 1, 2)),
             &ifaces
         ));
-        assert!(!is_valid_mdns_source("fd00::1".parse().unwrap(), &ifaces));
+        assert!(!is_valid_mdns_source(v6("::ffff:169.254.1.2", 0), &ifaces));
+        assert!(!is_valid_mdns_source(v6("::ffff:169.254.1.2", 2), &ifaces));
+
+        // Allowed only when a bound interface actually holds a 169.254.0.0/16 subnet,
+        // and for IPv4-mapped IPv6 link-local only when scope_id also matches a bound interface.
+        let mut ifaces_with_ll = ifaces;
+        ifaces_with_ll.push(LocalInterface {
+            name: "eth1".to_owned(),
+            ipv4: Some((
+                Ipv4Addr::new(169, 254, 10, 5),
+                Ipv4Addr::new(255, 255, 0, 0),
+            )),
+            ipv6_link_local: None,
+            index: 7,
+        });
+        assert!(is_valid_mdns_source(
+            v4(Ipv4Addr::new(169, 254, 1, 2)),
+            &ifaces_with_ll
+        ));
         assert!(!is_valid_mdns_source(
-            "::ffff:8.8.8.8".parse().unwrap(),
-            &ifaces
+            v6("::ffff:169.254.1.2", 0),
+            &ifaces_with_ll
+        ));
+        assert!(!is_valid_mdns_source(
+            v6("::ffff:169.254.1.2", 99),
+            &ifaces_with_ll
+        ));
+        assert!(is_valid_mdns_source(
+            v6("::ffff:169.254.1.2", 7),
+            &ifaces_with_ll
         ));
     }
 

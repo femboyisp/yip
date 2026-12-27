@@ -195,6 +195,7 @@ In `/etc/yip/yipd.conf`, specify `ca_public` and `threshold_ca_server`:
 ```ini
 local_private=50b522bb0b57e7eb133e9b11b5275ea011cf8c3f4e24eb37452d192131b0e01c
 local_public=9b49ffeb4566b53a0f78cae08920bc9e30a6e0c60f252cfdf4740e74f8c92b21
+local_pq_seed=<128-hex-char local_pq_seed= from /etc/yip/node.key>
 listen=0.0.0.0:443
 device=yip0
 

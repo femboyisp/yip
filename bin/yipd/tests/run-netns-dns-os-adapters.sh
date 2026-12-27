@@ -103,6 +103,7 @@ ln -s "$YIPD" "$YIPCTL"
 GK="$("$YIPD" --genkey)"
 PRIV="$(sed -n 's/^private=//p' <<<"$GK")"
 PUB="$(sed -n 's/^public=//p' <<<"$GK")"
+PQ_SEED="$(sed -n 's/^local_pq_seed=//p' <<<"$GK")"
 PEER="$("$YIPD" --genkey | sed -n 's/^public=//p')"
 
 # ── yipd ─────────────────────────────────────────────────────────────────────
@@ -114,7 +115,7 @@ trap '[ -z "$PID" ] || kill -9 "$PID" 2>/dev/null || true' EXIT
 # config <line>...: the node with a peer that is away, plus these lines.
 config() {
     {
-        printf '%s\n' "local_private=$PRIV" "local_public=$PUB" device=yip0 \
+        printf '%s\n' "local_private=$PRIV" "local_public=$PUB" "local_pq_seed=$PQ_SEED" device=yip0 \
             device_kind=tun "control_socket=$SOCK" \
             "peer_public=$PEER" peer_endpoint=127.0.0.1:9
         printf '%s\n' "$@"

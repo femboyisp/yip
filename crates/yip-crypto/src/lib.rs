@@ -351,13 +351,28 @@ pub fn generate_pq_keypair_for_algo(algo: PqKemAlgorithm) -> (PqEncapsKey, PqDec
     }
 }
 
-/// Context string for deriving node's post-quantum static KEM keypair from private identity.
+/// Generate a fresh, independent 64-byte ML-KEM static seed from the OS CSPRNG.
+///
+/// The seed is independent of the X25519 static private key, unlike [`derive_pq_keypair`].
+pub fn generate_pq_seed() -> Zeroizing<[u8; 64]> {
+    let rng = ring::rand::SystemRandom::new();
+    let mut seed = Zeroizing::new([0u8; 64]);
+    ring::rand::SecureRandom::fill(&rng, seed.as_mut()).expect("pq seed generation");
+    seed
+}
+
+/// Context string for legacy derivation of a node's post-quantum static KEM keypair from its
+/// X25519 private key.
 pub const PQ_KEM_STATIC_KEY_CONTEXT_V2: &str = "yip-v2-static-mlkem-seed";
 
-/// Derive a static post-quantum ML-KEM keypair from the node's static private key.
+/// Legacy fallback: derive a static post-quantum ML-KEM keypair from the node's X25519 static
+/// private key.
 ///
-/// Because the private key is secret, the decapsulation key is a genuine post-quantum secret
-/// and cannot be reconstructed by an observer knowing only public identity (GHSA-cw9q-4c58-hv9p).
+/// Retained for backward compatibility with legacy 0.2.x configurations that do not specify an
+/// independent `local_pq_seed`: the ML-KEM seed is derived from the X25519 static private key.
+///
+/// Prefer [`generate_pq_seed`] + [`generate_pq_keypair_from_seed_for_algo`] and
+/// [`Handshake::responder_with_kem_and_seed`].
 pub fn derive_pq_keypair(
     local_private: &[u8; 32],
     algo: PqKemAlgorithm,
@@ -692,10 +707,37 @@ impl Handshake {
         Self::responder_with_kem(local_private, PqKemAlgorithm::MlKem768)
     }
 
-    /// Begin as the responder with an explicit KEM parameter set.
+    /// Begin as the responder with an explicit KEM parameter set and an independent 64-byte
+    /// ML-KEM static seed.
     ///
-    /// Derives the static ML-KEM keypair from the secret `local_private` key, ensuring
-    /// post-quantum confidentiality is bound to private material (GHSA-cw9q-4c58-hv9p).
+    /// Derives the static ML-KEM keypair solely from `pq_seed` rather than from the X25519
+    /// `local_private` key.
+    pub fn responder_with_kem_and_seed(
+        local_private: &[u8; 32],
+        pq_seed: &[u8; 64],
+        algo: PqKemAlgorithm,
+    ) -> Result<Handshake, CryptoError> {
+        let (ek, dk) = generate_pq_keypair_from_seed_for_algo(algo, pq_seed);
+        let dk_bytes = Zeroizing::new(dk.to_bytes());
+
+        let inner = ResponderHandshake::new_with_algo(
+            algo,
+            local_private,
+            ek.as_bytes(),
+            &[0u8; 32],
+            HANDSHAKE_PROLOGUE,
+        )?;
+        Ok(Handshake {
+            role: HandshakeRole::Responder(Box::new((inner, dk_bytes))),
+        })
+    }
+
+    /// Legacy fallback: begin as the responder with an explicit KEM parameter set, deriving the
+    /// static ML-KEM keypair from the X25519 `local_private` key.
+    ///
+    /// Retained for backward compatibility with legacy 0.2.x configurations without an independent
+    /// `local_pq_seed`: the ML-KEM keypair is derived from `local_private`. Prefer
+    /// [`Self::responder_with_kem_and_seed`].
     pub fn responder_with_kem(
         local_private: &[u8; 32],
         algo: PqKemAlgorithm,
@@ -2424,5 +2466,89 @@ mod tests {
             "counter 100 must be rejected after commit_replay"
         );
         assert_eq!(session.replay_latest(), 100);
+    }
+
+    #[test]
+    fn independent_pq_seeds_produce_distinct_encaps_keys() {
+        let kp = generate_keypair();
+        let seed1 = generate_pq_seed();
+        let seed2 = generate_pq_seed();
+        assert_ne!(&*seed1, &[0u8; 64]);
+        assert_ne!(&*seed2, &[0u8; 64]);
+        assert_ne!(&*seed1, &*seed2);
+
+        for algo in [
+            PqKemAlgorithm::MlKem512,
+            PqKemAlgorithm::MlKem768,
+            PqKemAlgorithm::MlKem1024,
+        ] {
+            let hs1 = Handshake::responder_with_kem_and_seed(&kp.private, &seed1, algo).unwrap();
+            let hs2 = Handshake::responder_with_kem_and_seed(&kp.private, &seed2, algo).unwrap();
+            let ek1 = hs1.local_pq_ek().unwrap();
+            let ek2 = hs2.local_pq_ek().unwrap();
+            assert_ne!(
+                ek1.as_bytes(),
+                ek2.as_bytes(),
+                "same X25519 private key with distinct seeds must yield distinct ML-KEM keys ({algo:?})"
+            );
+            let (ek_legacy, _) = derive_pq_keypair(&kp.private, algo);
+            assert_ne!(ek1.as_bytes(), ek_legacy.as_bytes());
+            assert_ne!(ek2.as_bytes(), ek_legacy.as_bytes());
+        }
+    }
+
+    #[test]
+    fn responder_with_kem_and_seed_accepts_seed_ek_and_rejects_legacy_ek() {
+        let init_kp = generate_keypair();
+        let resp_kp = generate_keypair();
+        let pq_seed = generate_pq_seed();
+
+        for algo in [
+            PqKemAlgorithm::MlKem512,
+            PqKemAlgorithm::MlKem768,
+            PqKemAlgorithm::MlKem1024,
+        ] {
+            let (ek_seed, _) = generate_pq_keypair_from_seed_for_algo(algo, &pq_seed);
+            let (ek_legacy, _) = derive_pq_keypair(&resp_kp.private, algo);
+            assert_ne!(ek_seed.as_bytes(), ek_legacy.as_bytes());
+
+            // 1. Handshake with the seed-derived ek succeeds.
+            let mut ini_ok = Handshake::initiator_with_remote_pq_ek(
+                &init_kp.private,
+                &resp_kp.public,
+                ek_seed.as_bytes(),
+            )
+            .unwrap();
+            let mut res_ok =
+                Handshake::responder_with_kem_and_seed(&resp_kp.private, &pq_seed, algo).unwrap();
+
+            let msg1 = ini_ok.write_message(b"ping").unwrap();
+            assert_eq!(res_ok.read_message(&msg1).unwrap(), b"ping");
+            let msg2 = res_ok.write_message(b"pong").unwrap();
+            assert_eq!(ini_ok.read_message(&msg2).unwrap(), b"pong");
+
+            let mut s_ini = ini_ok.into_session().unwrap();
+            let mut s_res = res_ok.into_session().unwrap();
+            let sealed = s_ini.seal(b"seeded-session").unwrap();
+            assert_eq!(
+                s_res.open(sealed.counter, &sealed.ciphertext).unwrap(),
+                b"seeded-session"
+            );
+
+            // 2. Handshake using the legacy X25519-derived ek fails against the seeded responder.
+            let mut ini_legacy = Handshake::initiator_with_remote_pq_ek(
+                &init_kp.private,
+                &resp_kp.public,
+                ek_legacy.as_bytes(),
+            )
+            .unwrap();
+            let mut res_seeded =
+                Handshake::responder_with_kem_and_seed(&resp_kp.private, &pq_seed, algo).unwrap();
+            let msg1_legacy = ini_legacy.write_message(b"ping").unwrap();
+            assert!(
+                res_seeded.read_message(&msg1_legacy).is_err(),
+                "responder_with_kem_and_seed must reject handshake encapsulated to legacy X25519-derived ek ({algo:?})"
+            );
+        }
     }
 }

@@ -87,6 +87,7 @@ PUB_B="$(key "$GEN_B" public)"
 cat > "$TMPDIR_TEST/a.conf" <<EOF
 local_private=$(key "$GEN_A" private)
 local_public=${PUB_A}
+local_pq_seed=$(key "$GEN_A" local_pq_seed)
 peer_public=${PUB_B}
 pq_public_key=$(key "$GEN_B" pq_public)
 listen=${VETH_A_IP}:${PORT}
@@ -100,6 +101,7 @@ EOF
 cat > "$TMPDIR_TEST/b.conf" <<EOF
 local_private=$(key "$GEN_B" private)
 local_public=${PUB_B}
+local_pq_seed=$(key "$GEN_B" local_pq_seed)
 peer_public=${PUB_A}
 pq_public_key=$(key "$GEN_A" pq_public)
 listen=${VETH_B_IP}:${PORT}

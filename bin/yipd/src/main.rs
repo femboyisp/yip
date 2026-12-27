@@ -148,7 +148,7 @@ fn write_daemon_usage(out: &mut dyn std::io::Write) -> std::io::Result<()> {
     writeln!(out, "      --device <NAME>, --listen <ADDR>, --name <NAME>")?;
     writeln!(
         out,
-        "      --genkey            Generate a fresh X25519 keypair"
+        "      --genkey [--kem <ALGO>] Generate fresh X25519 and ML-KEM keys (default: mlkem768)"
     )?;
     writeln!(
         out,
@@ -1989,14 +1989,65 @@ fn cli_io(e: impl Into<control::CliError>) -> std::io::Error {
     e.into().into()
 }
 
-/// `yipd --genkey`, `yipctl genkey`: a new key pair on `out`.
-fn genkey(out: &mut dyn std::io::Write) -> std::io::Result<()> {
+/// Parses optional `--kem <mlkem512|mlkem768|mlkem1024>` for `genkey`.
+fn parse_genkey_kem(
+    args: &mut impl Iterator<Item = String>,
+) -> std::io::Result<yip_crypto::PqKemAlgorithm> {
+    let mut kem = yip_crypto::PqKemAlgorithm::MlKem768;
+    while let Some(arg) = args.next() {
+        let kstr = if arg == "--kem" {
+            args.next().ok_or_else(|| {
+                std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "--kem requires an algorithm argument (mlkem768, mlkem1024, mlkem512)",
+                )
+            })?
+        } else if let Some(val) = arg.strip_prefix("--kem=") {
+            val.to_string()
+        } else {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!("unrecognized option for genkey: {arg}"),
+            ));
+        };
+        kem = kstr.parse().map_err(|_| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!("invalid kem '{kstr}': expected mlkem768, mlkem1024, or mlkem512"),
+            )
+        })?;
+    }
+    Ok(kem)
+}
+
+/// `yipd --genkey`, `yipctl genkey`: a new key pair on `out` for `kem`.
+fn genkey_with_kem(
+    kem: yip_crypto::PqKemAlgorithm,
+    out: &mut dyn std::io::Write,
+) -> std::io::Result<()> {
     let kp = yip_crypto::generate_keypair();
-    let (pq_ek, _) =
-        yip_crypto::derive_pq_keypair(&kp.private, yip_crypto::PqKemAlgorithm::MlKem768);
+    let pq_seed = yip_crypto::generate_pq_seed();
+    let (pq_ek, _) = yip_crypto::generate_pq_keypair_from_seed_for_algo(kem, &pq_seed);
     writeln!(out, "private={}", hex_encode(&kp.private))?;
     writeln!(out, "public={}", hex_encode(&kp.public))?;
+    let pq_seed_hex = zeroize::Zeroizing::new(hex_encode(pq_seed.as_slice()));
+    writeln!(out, "local_pq_seed={}", pq_seed_hex.as_str())?;
     writeln!(out, "pq_public={}", hex_encode(pq_ek.as_bytes()))
+}
+
+/// `yipd --genkey [--kem <ALGO>]`, `yipctl genkey [--kem <ALGO>]`.
+fn genkey_cmd(
+    args: &mut impl Iterator<Item = String>,
+    out: &mut dyn std::io::Write,
+) -> std::io::Result<()> {
+    let kem = parse_genkey_kem(args)?;
+    genkey_with_kem(kem, out)
+}
+
+/// `yipd --genkey` with the default ML-KEM-768 parameter set.
+#[cfg(test)]
+fn genkey(out: &mut dyn std::io::Write) -> std::io::Result<()> {
+    genkey_with_kem(yip_crypto::PqKemAlgorithm::MlKem768, out)
 }
 
 /// The public key `name` (`addr`, `--node-id`, ...) was given, decoded.
@@ -2108,7 +2159,7 @@ fn run() -> std::io::Result<()> {
             Some("dns") => return run_client_subcommand("dns", args),
             Some("mdns") => return run_client_subcommand("mdns", args),
             Some("config") => return run_client_subcommand("config", args),
-            Some("genkey") | Some("--genkey") => return genkey(&mut out),
+            Some("genkey") | Some("--genkey") => return genkey_cmd(&mut args, &mut out),
             Some(name @ ("addr" | "--addr")) => return print_addr(name, args.next(), &mut out),
             Some(name @ ("node-id" | "--node-id")) => {
                 return print_node_id(name, args.next(), &mut out)
@@ -2164,7 +2215,7 @@ fn run() -> std::io::Result<()> {
                 yipd::ctrl_state::cli_config(&cli, &yipd::ctrl_client::enroll_with_controller)?;
             tunnel::run(config)
         }
-        Some("--genkey") => genkey(&mut out),
+        Some("--genkey") => genkey_cmd(&mut args, &mut out),
         Some(name @ "--addr") => print_addr(name, args.next(), &mut out),
         Some(name @ "--node-id") => print_node_id(name, args.next(), &mut out),
         Some(arg) if arg.starts_with('-') => {
@@ -3388,12 +3439,29 @@ mod tests {
         genkey(&mut out).unwrap();
         let text = String::from_utf8(out).unwrap();
         let lines: Vec<_> = text.lines().collect();
-        assert_eq!(lines.len(), 3);
-        for (line, key) in lines.iter().zip(["private=", "public=", "pq_public="]) {
+        assert_eq!(lines.len(), 4);
+        for (line, key) in lines
+            .iter()
+            .zip(["private=", "public=", "local_pq_seed=", "pq_public="])
+        {
             assert!(line.starts_with(key), "{line}");
         }
         assert_eq!(lines[0].len(), "private=".len() + 64);
         assert_eq!(lines[1].len(), "public=".len() + 64);
+        assert_eq!(lines[2].len(), "local_pq_seed=".len() + 128);
+        // Verify pq_public matches local_pq_seed and NOT legacy derive_pq_keypair(private).
+        let priv_bytes = config::hex_to_32(lines[0].strip_prefix("private=").unwrap()).unwrap();
+        let seed_bytes =
+            config::hex_to_64(lines[2].strip_prefix("local_pq_seed=").unwrap()).unwrap();
+        let pq_pub_hex = lines[3].strip_prefix("pq_public=").unwrap();
+        let (ek_from_seed, _) = yip_crypto::generate_pq_keypair_from_seed_for_algo(
+            yip_crypto::PqKemAlgorithm::MlKem768,
+            &seed_bytes,
+        );
+        let (ek_legacy, _) =
+            yip_crypto::derive_pq_keypair(&priv_bytes, yip_crypto::PqKemAlgorithm::MlKem768);
+        assert_eq!(pq_pub_hex, hex_encode(ek_from_seed.as_bytes()));
+        assert_ne!(pq_pub_hex, hex_encode(ek_legacy.as_bytes()));
 
         let hex = "01".repeat(32);
         let pubkey = [1u8; 32];
@@ -3412,6 +3480,59 @@ mod tests {
         let mut out = Vec::new();
         print_version(&mut out).unwrap();
         assert_eq!(String::from_utf8(out).unwrap(), format!("{}\n", banner()));
+    }
+
+    #[test]
+    fn genkey_cmd_supports_kem_selection() {
+        for (argv, algo, expected_hex_len) in [
+            (vec![], yip_crypto::PqKemAlgorithm::MlKem768, 1184 * 2),
+            (
+                vec!["--kem".to_string(), "mlkem512".to_string()],
+                yip_crypto::PqKemAlgorithm::MlKem512,
+                800 * 2,
+            ),
+            (
+                vec!["--kem=mlkem512".to_string()],
+                yip_crypto::PqKemAlgorithm::MlKem512,
+                800 * 2,
+            ),
+            (
+                vec!["--kem".to_string(), "mlkem1024".to_string()],
+                yip_crypto::PqKemAlgorithm::MlKem1024,
+                1568 * 2,
+            ),
+            (
+                vec!["--kem=mlkem1024".to_string()],
+                yip_crypto::PqKemAlgorithm::MlKem1024,
+                1568 * 2,
+            ),
+        ] {
+            let mut out = Vec::new();
+            let mut iter = argv.into_iter();
+            genkey_cmd(&mut iter, &mut out).unwrap();
+            let text = String::from_utf8(out).unwrap();
+            let lines: Vec<_> = text.lines().collect();
+            assert_eq!(lines.len(), 4);
+            let seed_bytes =
+                config::hex_to_64(lines[2].strip_prefix("local_pq_seed=").unwrap()).unwrap();
+            let pq_pub_hex = lines[3].strip_prefix("pq_public=").unwrap();
+            assert_eq!(pq_pub_hex.len(), expected_hex_len);
+            let (ek, _) = yip_crypto::generate_pq_keypair_from_seed_for_algo(algo, &seed_bytes);
+            assert_eq!(pq_pub_hex, hex_encode(ek.as_bytes()));
+        }
+
+        // Invalid KEM or missing value or unknown flag is rejected.
+        for bad_argv in [
+            vec!["--kem".to_string()],
+            vec!["--kem".to_string(), "bogus".to_string()],
+            vec!["--kem=bogus".to_string()],
+            vec!["--unknown".to_string()],
+        ] {
+            let mut out = Vec::new();
+            let mut iter = bad_argv.into_iter();
+            let err = genkey_cmd(&mut iter, &mut out).unwrap_err();
+            assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
+        }
     }
 
     #[test]

@@ -176,9 +176,11 @@ GEN_B="$("$YIPD_BIN" --genkey)"
 
 PRIV_A="$(echo "$GEN_A" | grep '^private=' | cut -d= -f2)"
 PUB_A="$(echo "$GEN_A" | grep '^public=' | cut -d= -f2)"
+PQ_SEED_A="$(echo "$GEN_A" | grep '^local_pq_seed=' | cut -d= -f2)"
 PQ_PUB_A="$(echo "$GEN_A" | grep '^pq_public=' | cut -d= -f2)"
 PRIV_B="$(echo "$GEN_B" | grep '^private=' | cut -d= -f2)"
 PUB_B="$(echo "$GEN_B" | grep '^public=' | cut -d= -f2)"
+PQ_SEED_B="$(echo "$GEN_B" | grep '^local_pq_seed=' | cut -d= -f2)"
 PQ_PUB_B="$(echo "$GEN_B" | grep '^pq_public=' | cut -d= -f2)"
 
 ADDR_A="$("$YIPD_BIN" --addr "$PUB_A")"
@@ -190,6 +192,7 @@ CFG_B="$WORK_DIR/yipB.conf"
 cat > "$CFG_A" <<EOF
 local_private=${PRIV_A}
 local_public=${PUB_A}
+local_pq_seed=${PQ_SEED_A}
 listen=${IP_A}:51821
 device=yip0
 device_kind=tun
@@ -203,6 +206,7 @@ EOF
 cat > "$CFG_B" <<EOF
 local_private=${PRIV_B}
 local_public=${PUB_B}
+local_pq_seed=${PQ_SEED_B}
 listen=${IP_B}:51821
 device=yip0
 device_kind=tun

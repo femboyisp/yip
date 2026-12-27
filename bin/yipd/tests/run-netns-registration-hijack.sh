@@ -189,18 +189,19 @@ gen_node() {
     local gk sk
     gk="$("$YIPD" --genkey)"
     sk="$("$YIPCA" genkey)"
-    local priv pub signpriv signpub pq_pub
+    local priv pub signpriv signpub pq_pub pq_seed
     priv="$(echo "$gk" | grep '^private=' | cut -d= -f2)"
     pub="$(echo "$gk" | grep '^public=' | cut -d= -f2)"
     pq_pub="$(echo "$gk" | grep '^pq_public=' | cut -d= -f2)"
+    pq_seed="$(echo "$gk" | grep '^local_pq_seed=' | cut -d= -f2)"
     signpriv="$(echo "$sk" | grep '^ca_private=' | cut -d= -f2)"
     signpub="$(echo "$sk" | grep '^ca_public=' | cut -d= -f2)"
-    echo "$priv $pub $signpriv $signpub $pq_pub"
+    echo "$priv $pub $signpriv $signpub $pq_pub $pq_seed"
 }
 
 echo "[setup] generating per-node data-plane + record-signing keypairs"
-read -r PRIV_A PUB_A SIGNPRIV_A SIGNPUB_A PQ_PUB_A <<<"$(gen_node)"
-read -r PRIV_B PUB_B SIGNPRIV_B SIGNPUB_B PQ_PUB_B <<<"$(gen_node)"
+read -r PRIV_A PUB_A SIGNPRIV_A SIGNPUB_A PQ_PUB_A PQ_SEED_A <<<"$(gen_node)"
+read -r PRIV_B PUB_B SIGNPRIV_B SIGNPUB_B PQ_PUB_B PQ_SEED_B <<<"$(gen_node)"
 
 ADDR_A="$("$YIPD" --addr "$PUB_A")"
 ADDR_B="$("$YIPD" --addr "$PUB_B")"
@@ -231,10 +232,11 @@ CFG_A="$TMPDIR_TEST/yipA.conf"
 CFG_B="$TMPDIR_TEST/yipB.conf"
 
 write_cfg() {
-    local file="$1" priv="$2" pub="$3" ip="$4" certfile="$5" signpriv="$6" peer_pub="$7" peer_pq_pub="$8"
+    local file="$1" priv="$2" pub="$3" ip="$4" certfile="$5" signpriv="$6" peer_pub="$7" peer_pq_pub="$8" pqseed="$9"
     cat > "$file" <<EOF
 local_private=${priv}
 local_public=${pub}
+local_pq_seed=${pqseed}
 listen=${ip}:${PORT}
 device=${TUN_DEV}
 device_kind=tun
@@ -249,8 +251,8 @@ public_key=${peer_pub}
 pq_public_key=${peer_pq_pub}
 EOF
 }
-write_cfg "$CFG_A" "$PRIV_A" "$PUB_A" "$IP_A" "$CERT_A_FILE" "$SIGNPRIV_A" "$PUB_B" "$PQ_PUB_B"
-write_cfg "$CFG_B" "$PRIV_B" "$PUB_B" "$IP_B" "$CERT_B_FILE" "$SIGNPRIV_B" "$PUB_A" "$PQ_PUB_A"
+write_cfg "$CFG_A" "$PRIV_A" "$PUB_A" "$IP_A" "$CERT_A_FILE" "$SIGNPRIV_A" "$PUB_B" "$PQ_PUB_B" "$PQ_SEED_A"
+write_cfg "$CFG_B" "$PRIV_B" "$PUB_B" "$IP_B" "$CERT_B_FILE" "$SIGNPRIV_B" "$PUB_A" "$PQ_PUB_A" "$PQ_SEED_B"
 
 # ── 3. create namespaces + shared bridge underlay ─────────────────────────────
 echo "[setup] creating network namespaces"

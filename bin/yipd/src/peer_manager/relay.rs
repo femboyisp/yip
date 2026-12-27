@@ -521,8 +521,9 @@ impl PeerManager {
             .map(Membership::own_cert_bytes)
             .unwrap_or_default();
         let (established, resp_pkt, remote_static, initiator_payload) =
-            match HandshakeState::start_responder_with_kem(
+            match HandshakeState::start_responder_with_kem_and_seed(
                 &self.local_priv,
+                self.local_pq_seed.as_deref(),
                 dg,
                 &resp_payload,
                 self.default_kem,
