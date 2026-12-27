@@ -3252,7 +3252,11 @@ impl DataPlane {
 
     /// Data went to the peer.
     fn note_sent(&mut self, now_ms: u64) {
-        let first = self.unanswered.map_or(now_ms, |(first, _)| first);
+        // After a pause as long as the wait itself the count starts afresh.
+        let first = self
+            .unanswered
+            .filter(|&(_, newest)| now_ms.saturating_sub(newest) < UNANSWERED_REKEY_MS)
+            .map_or(now_ms, |(first, _)| first);
         self.unanswered = Some((first, now_ms));
     }
 

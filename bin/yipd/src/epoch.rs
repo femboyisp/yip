@@ -521,7 +521,8 @@ impl EpochSet {
 
     /// Shard 0, for a worker shard's desync request: force a rekey now if the
     /// gap allows, otherwise hold the request until it does (see
-    /// [`Self::poll_desync_rekey`]). The worker asks only once per epoch.
+    /// [`Self::poll_desync_rekey`]). The worker asks once per epoch, or every
+    /// 15 s while its data goes unanswered (#618).
     pub fn request_desync_rekey(&mut self, now_ms: u64) -> bool {
         if self.desync_rekey_allowed(now_ms) {
             self.force_rekey = true;
@@ -1728,6 +1729,11 @@ mod tests {
         assert!(!due(&set, 999 + WAIT));
         assert!(due(&set, 1_000 + WAIT));
         assert!(!due(&set, 1_000 + WAIT / 2 + WAIT), "sending stopped");
+        seal(set.current_mut(), 9, 1_000 + WAIT / 2 + WAIT);
+        assert!(
+            !due(&set, 1_000 + WAIT / 2 + WAIT),
+            "one more after a pause"
+        );
         // Any data of the peer's is an answer, and so is feedback.
         for dg in seal(&mut peer, 1, 1_000 + WAIT) {
             set.inbound_open(&dg, 1_000 + WAIT);

@@ -1028,7 +1028,7 @@ pub enum ShardMsg {
         direct: bool,
     },
     /// Another shard found the step clock of epoch `conn_tag` out of line
-    /// with the peer's: shard 0 rekeys.
+    /// with the peer's, or its data unanswered (#618): shard 0 rekeys.
     ForceRekey { peer_pk: [u8; 32], conn_tag: u64 },
     /// A worker got the peer's data from `addr`, which is not where its
     /// traffic goes: shard 0 may ask whether the peer is there.
