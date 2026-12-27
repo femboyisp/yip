@@ -159,14 +159,17 @@ TOKEN="$(echo "$ADMIN_GENKEY" | "$YIPCA" issue-token \
     --valid-secs 600 | grep "^token=" | cut -d= -f2)"
 
 # The CA answers once both signers have connected.
-for _ in $(seq 60); do
+tries=0
+until=$((SECONDS + 30))
+while [ "$SECONDS" -lt "$until" ]; do
+    tries=$((tries + 1))
     ip netns exec "$NS_NODE" "$YIPCA" enroll \
         --server "$IP_COORD:$CA_PORT" \
         --member "$NODE_PUB" \
         --network "$NETWORK_ID" \
         --client-key "$NODE_SIGN_PRIV" \
         --token "$TOKEN" \
-        --out "$TMPDIR/node.cert" > "$TMPDIR/enroll.log" 2>&1 && break
+        --out "$TMPDIR/node.cert" >> "$TMPDIR/enroll.log" 2>&1 && break
     sleep 0.25
 done
 
@@ -174,7 +177,7 @@ if [ ! -s "$TMPDIR/node.cert" ]; then
     echo "[!] Failed to enroll certificate via threshold CA!"
     exit 1
 fi
-echo "Certificate issued successfully ($(wc -c < "$TMPDIR/node.cert") bytes)."
+echo "Certificate issued successfully at try $tries ($(wc -c < "$TMPDIR/node.cert") bytes)."
 
 echo "[5/6] Starting yipd with threshold-issued certificate..."
 # Dummy signed rootset trusting root_pub

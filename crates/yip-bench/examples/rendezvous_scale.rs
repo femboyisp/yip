@@ -408,7 +408,8 @@ fn main() {
         .map(|n| server.registrations_in(Some(network_id(n + args.networks))))
         .sum();
     // Everything the server keeps per registration once swept: the boxed
-    // signed record, the registration entry and the address index.
+    // signed record, the registration entry, the address index, and the last
+    // `seq` seen, which outlives the registration (88 B, measured).
     let per_reg = rss3.saturating_sub(rss2) / total.max(1) as u64;
     println!(
         "  RegisterSigned: {registered}/{total} in {reg_time:?} = {regs_per_sec:.0}/s on one core ({:.0} nodes at a 20 s refresh)",
@@ -429,7 +430,7 @@ fn main() {
         regs_per_sec >= 2_000.0,
         format!("{regs_per_sec:.0} registrations/s >= 2000"),
     );
-    gate.check(per_reg <= 800, format!("{per_reg} B/registration <= 800"));
+    gate.check(per_reg <= 900, format!("{per_reg} B/registration <= 900"));
 
     // Steady state: every member refreshes with a new seq and the same cert,
     // which the relay has already verified (one signature check instead of
