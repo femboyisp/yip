@@ -1246,6 +1246,18 @@ mod tests {
     }
 
     #[test]
+    fn a_v2_registration_signs_every_field_in_order() {
+        let body = reg_v2_signing_body(&[1; 32], 2, &[3; 16], &[4; 16], 0x0506_0708_090a_0b0c);
+        let mut want = b"YIP-RDV-REG-V2\0".to_vec();
+        want.extend([1; 32]);
+        want.push(2);
+        want.extend([3; 16]);
+        want.extend([4; 16]);
+        want.extend([5, 6, 7, 8, 9, 10, 11, 12]);
+        assert_eq!(body.as_slice(), want);
+    }
+
+    #[test]
     fn decode_unknown_tag_returns_none() {
         let mut buf = vec![99u8];
         buf.extend_from_slice(&[0u8; 40]);
@@ -1269,6 +1281,22 @@ mod tests {
         let mut bad_tag = encoded;
         bad_tag[0] = 99;
         assert_eq!(decode(&bad_tag), None, "unknown tag with NatObs body");
+
+        // So must a valid registration's.
+        let mut encoded = Vec::new();
+        encode(
+            &Message::RegisterSignedV2 {
+                record: Box::new(sample_record()),
+                relay_id: [0x33; 32],
+                transport: REG_TRANSPORT_TLS,
+                nonce: [0x44; 16],
+                reg_sig: [0x55; 64],
+            },
+            &mut encoded,
+        );
+        assert!(decode(&encoded).is_some());
+        encoded[0] = 99;
+        assert_eq!(decode(&encoded), None, "unknown tag with a registration");
 
         // MAX_NAT_OBS + 1 addrs must be rejected by both sig_ok and decode.
         let (mut over_obs, priv_) = sample_nat_obs(&max_addrs);

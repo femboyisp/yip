@@ -918,6 +918,31 @@ mod tests {
     }
 
     #[test]
+    fn a_closed_connection_gives_back_only_its_own_place() {
+        let counts = Arc::new(std::sync::Mutex::new(HashMap::new()));
+        let ip: IpAddr = "192.0.2.1".parse().unwrap();
+        let held = || counts.lock().unwrap().get(&ip_group(ip)).copied();
+        let (first, _) = IpPermit::try_acquire(&counts, ip).unwrap();
+        let (second, _) = IpPermit::try_acquire(&counts, ip).unwrap();
+        assert_eq!(held(), Some(2));
+        drop(first);
+        assert_eq!(held(), Some(1));
+        drop(second);
+        assert_eq!(held(), None);
+    }
+
+    #[tokio::test]
+    async fn a_frame_may_be_exactly_as_long_as_allowed() {
+        assert_eq!(MAX_FRAME_LEN, 10_485_760);
+        for (len, fits) in [(8u8, true), (9, false)] {
+            let mut wire = vec![0, 0, 0, len];
+            wire.extend(vec![7; usize::from(len)]);
+            let got = read_frame_bytes_io(&mut wire.as_slice(), 8).await;
+            assert_eq!(got.is_ok(), fits, "{len}");
+        }
+    }
+
+    #[test]
     fn ipv6_slash64_shares_per_ip_untrusted_cap() {
         // IPv4-mapped IPv6 canonicalizes to the same group as IPv4.
         assert_eq!(

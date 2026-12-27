@@ -4896,4 +4896,247 @@ mod tests {
             "registered member RegisterSignedV2 must succeed despite saturated unregistered rate tables, got {verify_refresh:?}"
         );
     }
+
+    /// A signed registration's `seq` stays known for as long as the record
+    /// could pass the freshness check, wherever the member's clock is.
+    #[test]
+    fn the_seq_memory_covers_the_whole_skew_window() {
+        assert_eq!(TLS_SIGNED_MEMORY_MS, 660_000);
+    }
+
+    #[test]
+    fn an_address_binding_is_its_family_and_canonical_octets() {
+        let binding = |ip: &str| {
+            let (buf, len) = ip_binding(ip.parse().unwrap());
+            buf[..len].to_vec()
+        };
+        assert_eq!(binding("192.0.2.1"), [4, 192, 0, 2, 1]);
+        assert_eq!(binding("::ffff:192.0.2.1"), binding("192.0.2.1"));
+        let mut v6 = vec![6, 0x20, 0x01, 0x0d, 0xb8];
+        v6.extend([0; 11]);
+        v6.push(9);
+        assert_eq!(binding("2001:db8::9"), v6);
+    }
+
+    #[test]
+    fn a_relay_reports_its_own_identity() {
+        let s = RendezvousServer::new(0).with_relay_id([0x33; 32]);
+        assert_eq!(s.relay_id(), [0x33; 32]);
+    }
+
+    /// A challenge is good for its own time bucket and the next, at the
+    /// address, on the transport and at the relay it was made for.
+    #[test]
+    fn a_challenge_nonce_holds_for_two_buckets_and_one_binding() {
+        let s = RendezvousServer::new(0)
+            .with_relay_id([0x33; 32])
+            .with_challenge_secret([0x44; 32]);
+        let (here, there) = ([1u8; 16], [2u8; 16]);
+        let ok = |s: &RendezvousServer, transport, binding: &[u8; 16], nonce: &[u8; 16], now_ms| {
+            s.verify_challenge_nonce(transport, binding, nonce, now_ms)
+        };
+        for made in [0, 1, 7] {
+            let nonce = s.compute_challenge_nonce(REG_TRANSPORT_TLS, &here, made);
+            let at = |bucket: u64| bucket * CHALLENGE_BUCKET_MS;
+            assert!(ok(&s, REG_TRANSPORT_TLS, &here, &nonce, at(made)));
+            assert!(ok(&s, REG_TRANSPORT_TLS, &here, &nonce, at(made + 2) - 1));
+            assert!(!ok(&s, REG_TRANSPORT_TLS, &here, &nonce, at(made + 2)));
+            if made > 0 {
+                assert!(!ok(&s, REG_TRANSPORT_TLS, &here, &nonce, at(made) - 1));
+            }
+            assert!(!ok(&s, REG_TRANSPORT_TLS, &there, &nonce, at(made)));
+            assert!(!ok(&s, REG_TRANSPORT_UDP, &here, &nonce, at(made)));
+            let other_id = RendezvousServer::new(0)
+                .with_relay_id([0x34; 32])
+                .with_challenge_secret([0x44; 32]);
+            assert!(!ok(&other_id, REG_TRANSPORT_TLS, &here, &nonce, at(made)));
+            let other_secret = RendezvousServer::new(0)
+                .with_relay_id([0x33; 32])
+                .with_challenge_secret([0x45; 32]);
+            assert!(!ok(
+                &other_secret,
+                REG_TRANSPORT_TLS,
+                &here,
+                &nonce,
+                at(made)
+            ));
+        }
+    }
+
+    /// A proof that names another relay or the other transport is refused on
+    /// that alone, however right the rest of it is.
+    #[test]
+    fn a_proof_must_name_this_relay_and_this_transport() {
+        let (ca, rec) = member_of(1, NET_A, 11, 1);
+        let mut s = RendezvousServer::new_with_roots(0, vec![ca], NET_A)
+            .with_relay_id([0x33; 32])
+            .with_challenge_secret([0x44; 32]);
+        let src = addr("198.51.100.1:1000");
+        let conn_id = [0x77; 16];
+        let nonce_of = |msg| match msg {
+            Message::RegChallenge { nonce, .. } => nonce,
+            _ => unreachable!(),
+        };
+        let udp_nonce = nonce_of(s.issue_udp_challenge(src.ip(), 1_000));
+        let tls_nonce = nonce_of(s.issue_tls_challenge(&conn_id, 1_000));
+        let sign = |relay_id: &[u8; 32], transport, nonce: &[u8; 16]| {
+            crate::proto::sign_reg_v2(
+                &rec.cert.member_pubkey,
+                relay_id,
+                transport,
+                nonce,
+                &rec.node_id,
+                rec.seq,
+            )
+        };
+        let (own, other) = ([0x33; 32], [0x34; 32]);
+
+        for (relay_id, transport, good) in [
+            (other, REG_TRANSPORT_TLS, false),
+            (own, REG_TRANSPORT_UDP, false),
+            (own, REG_TRANSPORT_TLS, true),
+        ] {
+            let sig = sign(&relay_id, transport, &tls_nonce);
+            assert_eq!(
+                s.verify_tls_register_v2(
+                    &rec, &relay_id, transport, &tls_nonce, &sig, &conn_id, 1_000, 0
+                ),
+                good,
+                "TLS: relay {:#x}, transport {transport}",
+                relay_id[0]
+            );
+        }
+        for (relay_id, transport, good) in [
+            (other, REG_TRANSPORT_UDP, false),
+            (own, REG_TRANSPORT_TLS, false),
+            (own, REG_TRANSPORT_UDP, true),
+        ] {
+            let msg = Message::RegisterSignedV2 {
+                record: Box::new(rec.clone()),
+                relay_id,
+                transport,
+                nonce: udp_nonce,
+                reg_sig: sign(&relay_id, transport, &udp_nonce),
+            };
+            s.handle(src, msg, 1_000, 0);
+            assert_eq!(
+                s.registrations_in(Some(NET_A)),
+                usize::from(good),
+                "UDP: relay {:#x}, transport {transport}",
+                relay_id[0]
+            );
+        }
+    }
+
+    #[test]
+    fn removing_a_network_drops_only_its_own_rate_state() {
+        let (mut s, rec_a, _, rec_b, _) = two_network_relay();
+        let (a, b) = ((Some(NET_A), rec_a.node_id), (Some(NET_B), rec_b.node_id));
+        assert!(s.proven_reg_rates.contains_key(&a) && s.proven_reg_rates.contains_key(&b));
+        assert_eq!(s.remove_network(&NET_A), 1);
+        assert_eq!(s.proven_reg_rates.keys().collect::<Vec<_>>(), [&b]);
+        assert_eq!(s.udp_seen.keys().collect::<Vec<_>>(), [&b]);
+    }
+
+    #[test]
+    fn a_sweep_drops_rate_windows_once_they_are_over() {
+        let mut s = RendezvousServer::new(0);
+        let src = addr("198.51.100.1:1000");
+        let group = ip_group(src.ip());
+        let window = || Rate {
+            window_start_ms: 0,
+            count: 1,
+        };
+        s.proven_reg_rates.insert((None, [1; 16]), window());
+        s.rates.insert(src, window());
+        s.unreg_rates.insert(group, window());
+        s.unreg_reg_rates.insert(group, window());
+        s.refused_reg_rates.insert(Refused::Others(group), window());
+        let sizes = |s: &RendezvousServer| {
+            [
+                s.proven_reg_rates.len(),
+                s.rates.len(),
+                s.unreg_rates.len(),
+                s.unreg_reg_rates.len(),
+                s.refused_reg_rates.len(),
+            ]
+        };
+        s.sweep(RATE_WINDOW_MS - 1);
+        assert_eq!(sizes(&s), [1; 5]);
+        s.sweep(RATE_WINDOW_MS);
+        assert_eq!(sizes(&s), [0; 5]);
+    }
+
+    /// The per-network counts are what the limits go by: they follow the
+    /// entries a sweep drops, and none is left for a network without any.
+    #[test]
+    fn a_sweep_keeps_the_per_network_seq_counts_right() {
+        let mut s = RendezvousServer::new(0);
+        for (node, expiry_ms) in [(1, 100), (2, 200), (3, 200)] {
+            let key = (Some(NET_A), [node; 16]);
+            let seen = || SeenSeq {
+                last_counter: 1,
+                expiry_ms,
+            };
+            s.tls_seen.insert(key, seen());
+            s.udp_seen.insert(key, seen());
+        }
+        s.tls_seen_per_net.insert(Some(NET_A), 3);
+        s.udp_seen_per_net.insert(Some(NET_A), 3);
+        let counts = |s: &RendezvousServer| {
+            let of = |m: &HashMap<_, usize>| m.get(&Some(NET_A)).copied();
+            [
+                (s.tls_seen.len(), of(&s.tls_seen_per_net)),
+                (s.udp_seen.len(), of(&s.udp_seen_per_net)),
+            ]
+        };
+        s.sweep(99);
+        assert_eq!(counts(&s), [(3, Some(3)); 2]);
+        s.sweep(100);
+        assert_eq!(counts(&s), [(2, Some(2)); 2]);
+        s.sweep(200);
+        assert_eq!(counts(&s), [(0, None); 2]);
+    }
+
+    /// The same `seq` is refused until its memory ends, long after the
+    /// registration itself expired.
+    #[test]
+    fn a_udp_seq_is_remembered_past_the_registration() {
+        let mut s = RendezvousServer::new(0);
+        let key = (Some(NET_A), [1; 16]);
+        let src = addr("198.51.100.1:1000");
+        assert!(s.register_if_fresh_udp_signed(key, 5, src, 0));
+        assert_eq!(s.udp_seen_per_net.get(&Some(NET_A)), Some(&1));
+        assert!(!s.register_if_fresh_udp_signed(key, 5, src, TLS_SIGNED_MEMORY_MS - 1));
+        assert!(s.register_if_fresh_udp_signed(key, 5, src, TLS_SIGNED_MEMORY_MS));
+        assert_eq!(s.udp_seen_per_net.get(&Some(NET_A)), Some(&1), "still one");
+    }
+
+    /// Either limit alone refuses one more node, also when the registrations
+    /// that filled it have expired.
+    #[test]
+    fn the_udp_seq_memory_has_a_limit_in_total_and_per_network() {
+        let src = |n: u8| addr(&format!("198.51.100.{n}:1000"));
+        for (max_registrations, max_per_network) in [(1, 10), (10, 1)] {
+            let mut s = RendezvousServer::new(0).with_limits(Limits {
+                max_registrations,
+                max_per_network,
+                ..Limits::default()
+            });
+            let mut now = 0;
+            for n in 1..=2 {
+                assert!(s.register_if_fresh_udp_signed((Some(NET_A), [n; 16]), 1, src(n), now));
+                now += REG_TTL_MS;
+                s.sweep(now);
+                assert_eq!(s.registrations_in(Some(NET_A)), 0);
+            }
+            assert!(
+                !s.register_if_fresh_udp_signed((Some(NET_A), [3; 16]), 1, src(3), now),
+                "{max_registrations} in total, {max_per_network} per network"
+            );
+            now += TLS_SIGNED_MEMORY_MS;
+            s.sweep(now);
+            assert!(s.register_if_fresh_udp_signed((Some(NET_A), [3; 16]), 1, src(3), now));
+        }
+    }
 }

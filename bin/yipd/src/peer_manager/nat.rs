@@ -1331,6 +1331,16 @@ mod tests {
                 _ => None,
             })
             .expect("observations after the classification");
+        // They do not wait for the relay to answer the new registration.
+        let first = sent
+            .iter()
+            .position(|m| matches!(m, Message::NatObs { obs, .. } if obs.addrs == want))
+            .unwrap();
+        assert!(
+            matches!(sent[first - 1], Message::RegChallengeReq),
+            "{:?}",
+            sent[first - 1]
+        );
         assert_eq!(obs.addrs, want);
         assert!(obs.sig_ok());
         assert_eq!(obs.cert.member_pubkey, local.public);
@@ -1349,6 +1359,24 @@ mod tests {
             }
         }
         assert!(registrations > 0);
+    }
+
+    /// A lookup before the first registration would find nobody, and tell
+    /// nobody about us.
+    #[test]
+    fn a_lookup_waits_for_the_first_registration() {
+        let ca = test_ca();
+        let (local, other) = (generate_keypair(), generate_keypair());
+        let membership = membership_trusting_ca_via_roots(&ca, local.public);
+        let (mut pm, _sent) = pm_with_mock_rdv_and_membership(&local, &[peer(&other)], membership);
+        let _ = pm.tick(0);
+        // Later than the usual pace of lookups would hold one back.
+        let now = LOOKUP_INTERVAL_MS;
+        assert!(pm.relays.first_registration_pending());
+        assert!(pm.maybe_lookup(0, now).is_none());
+        answer_challenge(&mut pm, mock_server(), now);
+        assert!(!pm.relays.first_registration_pending());
+        assert!(pm.maybe_lookup(0, now + LOOKUP_INTERVAL_MS).is_some());
     }
 
     /// A new primary relay: the old relay's observations are withdrawn and

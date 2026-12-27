@@ -674,6 +674,32 @@ async fn per_ip_untrusted_connection_cap_enforced_and_recovers() {
     drop(held);
 }
 
+/// The places past the cap are for signers: a client there gets no answer,
+/// although the CA answers others.
+#[tokio::test]
+async fn a_client_in_a_place_kept_for_signers_gets_no_challenge() {
+    let ca = start_ca().await;
+    let ask = || async {
+        let mut client = tokio::net::TcpStream::connect(ca.addr).await.unwrap();
+        let req = CaWireMessage::ClientReq(ClientRpcRequest::GetChallenge);
+        // It may close before it has read this.
+        write_framed(&mut client, &req).await?;
+        let answer = read_framed::<CaWireMessage>(&mut client);
+        tokio::time::timeout(Duration::from_secs(20), answer)
+            .await
+            .expect("answered or closed")
+    };
+    assert!(ask().await.is_ok(), "the CA answers");
+    let mut held = Vec::with_capacity(MAX_UNTRUSTED_CONNS_PER_IP);
+    for _ in 0..MAX_UNTRUSTED_CONNS_PER_IP {
+        held.push(tokio::net::TcpStream::connect(ca.addr).await.unwrap());
+    }
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let refused = ask().await;
+    assert!(refused.is_err(), "{refused:?}");
+    drop(held);
+}
+
 /// A signer that disconnects and reconnects re-authenticates cleanly and the
 /// quorum keeps enrolling nodes.
 #[tokio::test]
