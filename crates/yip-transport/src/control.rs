@@ -227,10 +227,10 @@ impl AdaptiveController {
 
     /// Set whether a repair takes so long that the inner sender reads its wait as
     /// path delay: on such a path the slow start of a CUBIC stream ends at the
-    /// first one. Under heavy loss an ARQ class then protects every object
-    /// whether or not the path looks loaded and at any rate. Lighter loss is left
-    /// to [`Self::set_proactive`]: copies on a capped link would take the room
-    /// of new data.
+    /// first one. Under heavy loss an ARQ class then protects every object at
+    /// any rate. Lighter loss is left to [`Self::set_proactive`]: copies on a
+    /// capped link would take the room of new data. Not for a path with a
+    /// standing queue: its losses are the queue's, and copies keep it full.
     pub fn set_too_long_to_repair(&mut self, too_long: bool) {
         self.too_long_to_repair = too_long;
     }
@@ -420,8 +420,8 @@ impl AdaptiveController {
         }
         if self.arq {
             self.decay_raw_loss(now_ms);
-            // Where a repair is too slow, heavy loss is protected however loaded
-            // the path looks: a CUBIC stream there would not leave slow start.
+            // Where a repair is too slow, heavy loss is protected at any rate:
+            // a CUBIC stream there would leave slow start at the first repair.
             let forced = self.too_long_to_repair && self.raw_loss() >= PROACTIVE_DOUBLE_LOSS;
             // Set when proactive protection wanted copies the duplicate
             // budget could not pay for: such an object still gets its share

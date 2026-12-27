@@ -2,7 +2,8 @@
 //! 443 and fall back to 8443 (with a warning) when binding a privileged port is
 //! denied. Explicit operator ports never fall back.
 use std::io;
-use std::net::{SocketAddr, TcpListener, UdpSocket};
+use std::net::{SocketAddr, TcpListener, TcpStream, UdpSocket};
+use std::time::Duration;
 
 use crate::config::FALLBACK_LISTEN_PORT;
 
@@ -36,8 +37,55 @@ pub(crate) fn bind_udp(addr: SocketAddr, port_auto: bool) -> io::Result<UdpSocke
         }
         Err(e) => return Err(e),
     };
+    yip_io::mark_underlay(&sock);
     no_fragment(&sock);
     Ok(sock)
+}
+
+/// A TCP socket for `addr`, marked as underlay traffic ([`yip_io::mark_underlay`])
+/// and not yet connected: the mark decides the route `connect` takes. Every
+/// TCP connection yipd makes starts here.
+pub(crate) fn tcp_socket(addr: SocketAddr) -> io::Result<socket2::Socket> {
+    let sock = socket2::Socket::new(
+        socket2::Domain::for_address(addr),
+        socket2::Type::STREAM,
+        None,
+    )?;
+    yip_io::mark_underlay(&sock);
+    Ok(sock)
+}
+
+/// Connect to `addr` on a [`tcp_socket`].
+pub(crate) fn dial(addr: SocketAddr, timeout: Option<Duration>) -> io::Result<TcpStream> {
+    let sock = tcp_socket(addr)?;
+    match timeout {
+        Some(t) => sock.connect_timeout(&addr.into(), t)?,
+        None => sock.connect(&addr.into())?,
+    }
+    Ok(sock.into())
+}
+
+/// [`dial`] on a tokio runtime: the first of `addrs` that answers.
+pub(crate) async fn dial_async(addrs: &[SocketAddr]) -> io::Result<tokio::net::TcpStream> {
+    let mut last = io::Error::new(io::ErrorKind::NotFound, "no address to connect to");
+    for &addr in addrs {
+        // A family this host does not have is no reason to leave out the rest.
+        let sock = match tcp_socket(addr).and_then(|s| s.set_nonblocking(true).map(|()| s)) {
+            Ok(s) => s,
+            Err(e) => {
+                last = e;
+                continue;
+            }
+        };
+        match tokio::net::TcpSocket::from_std_stream(sock.into())
+            .connect(addr)
+            .await
+        {
+            Ok(s) => return Ok(s),
+            Err(e) => last = e,
+        }
+    }
+    Err(last)
 }
 
 fn create_reuseport_socket(addr: SocketAddr) -> io::Result<socket2::Socket> {
@@ -47,6 +95,7 @@ fn create_reuseport_socket(addr: SocketAddr) -> io::Result<socket2::Socket> {
         socket2::Domain::IPV4
     };
     let sock = socket2::Socket::new(domain, socket2::Type::DGRAM, None)?;
+    yip_io::mark_underlay(&sock);
     sock.set_reuse_port(true)?;
     sock.set_nonblocking(true)?;
     Ok(sock)
@@ -123,6 +172,7 @@ pub(crate) fn bind_udp_egress_pool(
             SocketAddr::from(([0u8; 4], port))
         };
         let sock = UdpSocket::bind(bind_target)?;
+        yip_io::mark_underlay(&sock);
         sock.set_nonblocking(true)?;
         let _ = yip_io::set_socket_buffers(&sock, yip_io::DEFAULT_SOCKET_BUFFER_BYTES);
         no_fragment(&sock);
@@ -153,13 +203,71 @@ mod no_fragment_tests {
 }
 
 pub(crate) fn bind_tcp(addr: SocketAddr, port_auto: bool) -> io::Result<TcpListener> {
-    match TcpListener::bind(addr) {
-        Ok(s) => Ok(s),
+    let listener = match TcpListener::bind(addr) {
+        Ok(s) => s,
         Err(e) if port_auto && e.kind() == io::ErrorKind::PermissionDenied => {
             warn_fallback("tcp", addr);
-            TcpListener::bind(fallback_addr(addr))
+            TcpListener::bind(fallback_addr(addr))?
         }
-        Err(e) => Err(e),
+        Err(e) => return Err(e),
+    };
+    // Accepted connections inherit it.
+    yip_io::mark_underlay(&listener);
+    Ok(listener)
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod mark_tests {
+    use super::*;
+
+    /// Every socket yipd sends underlay traffic on carries the mark, accepted
+    /// connections included (#573). Setting it needs a capability; without
+    /// one the sockets work unmarked and the failure is on record.
+    #[test]
+    fn every_underlay_socket_is_marked() {
+        let lo = SocketAddr::from(([127, 0, 0, 1], 0));
+        let listener = bind_tcp(lo, false).unwrap();
+        let to = listener.local_addr().unwrap();
+        let dialled = dial(to, None).unwrap();
+        let accepted = listener.accept().unwrap().0;
+        let timed = dial(to, Some(Duration::from_secs(5))).unwrap();
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        // The first address refuses; the second answers.
+        let closed = {
+            let l = TcpListener::bind(lo).unwrap();
+            l.local_addr().unwrap()
+        };
+        let asynchronous = rt.block_on(dial_async(&[closed, to])).unwrap();
+        assert!(rt.block_on(dial_async(&[closed])).is_err());
+        assert!(rt.block_on(dial_async(&[])).is_err());
+
+        let mut marks = vec![
+            yip_io::mark_of(&listener).unwrap(),
+            yip_io::mark_of(&dialled).unwrap(),
+            yip_io::mark_of(&accepted).unwrap(),
+            yip_io::mark_of(&timed).unwrap(),
+            yip_io::mark_of(&asynchronous).unwrap(),
+            yip_io::mark_of(&bind_udp(lo, false).unwrap()).unwrap(),
+        ];
+        let bert = yip_io::bert_socket::open(lo, yip_io::bert_socket::Checksum::Zero).unwrap();
+        marks.push(yip_io::mark_of(&bert).unwrap());
+        for s in bind_udp_reuseport(lo, false, 2)
+            .unwrap()
+            .iter()
+            .chain(&bind_udp_egress_pool(lo, 2).unwrap())
+        {
+            marks.push(yip_io::mark_of(s).unwrap());
+        }
+        // Whether this process may set marks. `mark_failure` cannot say: it is
+        // the whole process's, and other tests make a marking fail.
+        let probe = UdpSocket::bind(lo).unwrap();
+        yip_io::mark_underlay(&probe);
+        let want = yip_io::mark_of(&probe).unwrap();
+        assert!([0, yip_io::UNDERLAY_MARK].contains(&want));
+        assert_eq!(marks, vec![want; 11]);
     }
 }
 

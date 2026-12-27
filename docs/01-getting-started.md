@@ -459,6 +459,8 @@ RestrictNamespaces=false
 
 # Runtime and configuration directories
 RuntimeDirectory=yipd
+# Keep the lock on exit routes when one of several yipds stops.
+RuntimeDirectoryPreserve=yes
 ConfigurationDirectory=yip
 
 [Install]

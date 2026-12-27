@@ -590,6 +590,73 @@ pub struct RouteNotInstalled {
     pub reason: String,
 }
 
+/// The exit of one IP family (#573).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExitStatus {
+    /// `IPv4` or `IPv6`.
+    pub family: String,
+    /// - `active`: all public traffic goes through the exit;
+    /// - `partial`: an exit is up, but not for everything, see `direct` and
+    ///   `uncovered`;
+    /// - `unchecked`: one was put in place and left there, but the last look at
+    ///   the host failed, see `reason`;
+    /// - `blocked`: `require_exit` is set and there is no exit;
+    /// - `not-blocked`: the same, but blocking is not possible;
+    /// - `ended`: there was one, and traffic now leaves directly;
+    /// - `inactive`: one is offered or configured, but not in place;
+    /// - `unused`: this family has none, the other has.
+    pub state: String,
+    /// `require_exit` is set.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub required: bool,
+    /// Why it is not `active` or `partial`, or what failed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    /// When the last exit ended (Unix time).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub since: Option<u64>,
+    /// What goes by the host's own routes beside the exit.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub direct: Vec<String>,
+    /// Public space the exit has no route for.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub uncovered: Vec<String>,
+}
+
+impl ExitStatus {
+    /// One line. `now`: Unix time.
+    pub fn summary(&self, now: u64) -> String {
+        const SHOWN: usize = 4;
+        let ago = self
+            .since
+            .map(|t| match now.saturating_sub(t) {
+                s @ 0..=119 => format!(" {s} s ago"),
+                s @ 120..=7199 => format!(" {} min ago", s / 60),
+                s => format!(" {} h ago", s / 3600),
+            })
+            .unwrap_or_default();
+        let why = self.reason.as_deref().unwrap_or("unknown reason");
+        let mut out = match self.state.as_str() {
+            "active" => "active".to_string(),
+            "partial" => "active, NOT ALL TRAFFIC".into(),
+            "unchecked" => format!("left in place, LAST CHECK FAILED: {why}"),
+            "blocked" if ago.is_empty() => format!("REQUIRED, traffic is blocked: {why}"),
+            "blocked" => format!("REQUIRED, traffic is blocked: {why} (ended{ago})"),
+            "not-blocked" => format!("REQUIRED BUT NOT BLOCKED, traffic leaves directly: {why}"),
+            "ended" => format!("ENDED{ago}, traffic leaves directly: {why}"),
+            "unused" => format!("not used, traffic leaves directly: {why}"),
+            _ => format!("not active, traffic leaves directly: {why}"),
+        };
+        if !self.uncovered.is_empty() {
+            out += &format!("; no route for {}", short_list(&self.uncovered, SHOWN));
+        }
+        if !self.direct.is_empty() {
+            out += &format!("; direct: {}", short_list(&self.direct, SHOWN));
+        }
+        out
+    }
+}
+
 /// `items` for a message: the first `shown`, and how many more.
 pub fn short_list(items: &[String], shown: usize) -> String {
     let head = items[..items.len().min(shown)].join(", ");
@@ -652,12 +719,16 @@ pub enum ControlResponse {
         /// The NAT classification (#568), with a UDP rendezvous server.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         nat: Option<Box<NatStatus>>,
-        /// Routes this node wants that are not in the kernel, and why: a full
-        /// tunnel (#573), or a prefix the host already has a route for.
+        /// The exit, one entry per IP family (#573). Absent if there is none
+        /// and none is wanted.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        exits: Vec<ExitStatus>,
+        /// Routes this node wants that are not in the kernel, and why: an exit
+        /// that cannot be, or a prefix the host already has a route for.
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         routes_not_installed: Vec<RouteNotInstalled>,
-        /// What to know about routes on the tunnel device that yipd did not
-        /// install, e.g. a default route an older version left (#573).
+        /// What to know about the host's own routes: those an exit ignores,
+        /// or a default route an older version left on the device (#573).
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         route_warnings: Vec<String>,
         /// Resolved local device name (#383).

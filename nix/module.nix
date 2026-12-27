@@ -117,6 +117,11 @@ in
         ];
         wants = [ "network-online.target" ];
         wantedBy = [ "multi-user.target" ];
+        # Addresses and routes; nft for an exit route under rp_filter=1.
+        path = [
+          pkgs.iproute2
+          pkgs.nftables
+        ];
         serviceConfig = {
           Type = "simple";
           ExecStart = utils.escapeSystemdExecArgs (
@@ -171,6 +176,9 @@ in
 
           RuntimeDirectory = "yipd";
           RuntimeDirectoryMode = "0755";
+          # The lock on exit routes is in there: a second yipd must not lose
+          # it when this one stops.
+          RuntimeDirectoryPreserve = "yes";
           ConfigurationDirectory = "yip";
           # ProtectSystem = "strict" leaves /etc/yip read-only; yipd saves a
           # renewed certificate over its cert= file there.

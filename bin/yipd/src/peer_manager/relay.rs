@@ -283,6 +283,15 @@ impl PeerManager {
             Some(r) => r.parse(dg),
             None => return DispatchOut::None,
         };
+        // It read our obfuscation key's traffic and answered in kind: its
+        // address is good for the next start.
+        if self.obf_key.is_some()
+            && !matches!(ev, RdvEvent::Ignored)
+            && !self.confirmed_relays.contains(&src)
+        {
+            self.confirmed_relays.push(src);
+            crate::known::confirm(src.ip());
+        }
         match ev {
             RdvEvent::PeerCandidate { node, .. } if node == self.local_node_id => {
                 // Ignored unless a self-lookup to that relay is in flight.

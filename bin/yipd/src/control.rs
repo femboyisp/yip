@@ -1498,6 +1498,7 @@ pub fn dispatch_cmd(
                 relays: pm.relay_status(),
                 netmap_key: pm.netmap_key_status(),
                 nat: Some(Box::new(pm.nat_status())).filter(|n| n.state != "unavailable"),
+                exits: pm.exits(),
                 routes_not_installed: pm.routes_not_installed(),
                 route_warnings: pm.route_warnings(),
                 device_name: pm.resolved_local_device_name(),
@@ -2414,6 +2415,7 @@ pub fn format_cli_status(resp: &ControlResponse) -> Result<String, &str> {
             relays,
             netmap_key,
             nat,
+            exits,
             routes_not_installed,
             route_warnings,
             device_name,
@@ -2488,6 +2490,18 @@ pub fn format_cli_status(resp: &ControlResponse) -> Result<String, &str> {
             }
             if let Some(n) = nat {
                 let _ = writeln!(out, "  NAT:        {}", nat_summary(n));
+            }
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_secs());
+            for e in exits {
+                let colour = match e.state.as_str() {
+                    "active" => 32,
+                    "partial" | "unchecked" | "unused" => 33,
+                    _ => 31,
+                };
+                let line = e.summary(now);
+                let _ = writeln!(out, "  Exit {}:  \x1b[{colour}m{line}\x1b[0m", e.family);
             }
             for text in not_routed(routes_not_installed) {
                 let _ = writeln!(out, "  Not routed: \x1b[33m{text}\x1b[0m");
@@ -6138,6 +6152,7 @@ mod tests {
             relays: Vec::new(),
             netmap_key: None,
             nat: None,
+            exits: Vec::new(),
             routes_not_installed: Vec::new(),
             route_warnings: Vec::new(),
             device_name: None,
@@ -6169,6 +6184,7 @@ mod tests {
             relays: Vec::new(),
             netmap_key: None,
             nat: None,
+            exits: Vec::new(),
             routes_not_installed: Vec::new(),
             route_warnings: Vec::new(),
             device_name: None,
@@ -6212,6 +6228,7 @@ mod tests {
             relays: Vec::new(),
             netmap_key: None,
             nat: None,
+            exits: Vec::new(),
             routes_not_installed: Vec::new(),
             route_warnings: Vec::new(),
             device_name: None,
@@ -6245,6 +6262,7 @@ mod tests {
                 relays: Vec::new(),
                 netmap_key,
                 nat: None,
+                exits: Vec::new(),
                 routes_not_installed: Vec::new(),
                 route_warnings: Vec::new(),
                 device_name: None,
@@ -6289,6 +6307,7 @@ mod tests {
                 relays: Vec::new(),
                 netmap_key: None,
                 nat: None,
+                exits: Vec::new(),
                 routes_not_installed: routes
                     .iter()
                     .map(|(route, reason)| RouteNotInstalled {
@@ -6306,7 +6325,7 @@ mod tests {
             .unwrap()
         };
         assert!(!with(&[]).contains("Not routed"));
-        let full = crate::ctrl_routes::FULL_TUNNEL;
+        let full = "another full tunnel is up";
         let text = with(&[("0.0.0.0/0", full), ("10.9.0.0/16", "x"), ("::/0", full)]);
         assert_eq!(text.matches("Not routed:").count(), 2, "{text}");
         assert!(text.contains(&format!("0.0.0.0/0, ::/0: {full}")), "{text}");
@@ -6315,7 +6334,41 @@ mod tests {
             text.contains("Routes:     \x1b[33mabout 10.9.0.0/16"),
             "{text}"
         );
-        assert!(text.contains("not supported yet"), "{text}");
+    }
+
+    #[test]
+    fn status_shows_each_familys_exit() {
+        let (mut pm, start) = setup_test_peer_manager();
+        let resp = dispatch_cmd(&mut pm, ControlCmd::Status, "yip0", start);
+        assert!(!format_cli_status(&resp).unwrap().contains("Exit"));
+        let with = |state: &str, colour: u8| {
+            let mut resp = resp.clone();
+            let ControlResponse::Status { exits, .. } = &mut resp else {
+                panic!("not a status");
+            };
+            *exits = vec![yip_proto::control::ExitStatus {
+                family: "IPv4".into(),
+                state: state.into(),
+                reason: Some("why".into()),
+                ..Default::default()
+            }];
+            let text = format_cli_status(&resp).unwrap();
+            assert!(
+                text.contains(&format!("Exit IPv4:  \x1b[{colour}m")),
+                "{text}"
+            );
+        };
+        for (state, colour) in [
+            ("active", 32),
+            ("partial", 33),
+            ("unchecked", 33),
+            ("unused", 33),
+            ("ended", 31),
+            ("blocked", 31),
+            ("inactive", 31),
+        ] {
+            with(state, colour);
+        }
     }
 
     #[test]
@@ -9521,6 +9574,7 @@ mod tests {
             dns_enabled: Some(false),
             dns_served: Some(false),
             nat: None,
+            exits: Vec::new(),
             routes_not_installed: Vec::new(),
             route_warnings: Vec::new(),
         };

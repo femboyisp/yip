@@ -201,6 +201,7 @@ fn test_all_existing_control_response_variants_round_trip() {
             }],
             netmap_key: Some("ab".repeat(32)),
             nat: None,
+            exits: Vec::new(),
             routes_not_installed: vec![yip_proto::control::RouteNotInstalled {
                 route: "0.0.0.0/0".into(),
                 reason: "why".into(),
@@ -926,4 +927,55 @@ fn a_short_list_says_how_many_it_leaves_out() {
     assert_eq!(short_list(&[], 2), "");
     assert_eq!(short_list(&l[..2], 2), "a, b");
     assert_eq!(short_list(&l, 2), "a, b and 1 more");
+}
+
+/// Each state says plainly whether traffic leaves the host in the clear.
+#[test]
+fn an_exits_state_in_words() {
+    let e = |state: &str, since: Option<u64>| yip_proto::control::ExitStatus {
+        family: "IPv4".into(),
+        state: state.into(),
+        reason: Some("why".into()),
+        since,
+        ..Default::default()
+    };
+    let now = 100_000;
+    for (state, since, want) in [
+        ("active", None, "active"),
+        ("unchecked", None, "left in place, LAST CHECK FAILED: why"),
+        ("blocked", None, "REQUIRED, traffic is blocked: why"),
+        (
+            "blocked",
+            Some(now - 5),
+            "REQUIRED, traffic is blocked: why (ended 5 s ago)",
+        ),
+        (
+            "not-blocked",
+            None,
+            "REQUIRED BUT NOT BLOCKED, traffic leaves directly: why",
+        ),
+        (
+            "ended",
+            Some(now - 720),
+            "ENDED 12 min ago, traffic leaves directly: why",
+        ),
+        (
+            "ended",
+            Some(now - 7200),
+            "ENDED 2 h ago, traffic leaves directly: why",
+        ),
+        ("unused", None, "not used, traffic leaves directly: why"),
+        ("inactive", None, "not active, traffic leaves directly: why"),
+    ] {
+        assert_eq!(e(state, since).summary(now), want);
+    }
+    let mut partial = e("partial", None);
+    partial.uncovered = vec!["11.0.0.0/8".into()];
+    partial.direct = vec!["192.0.2.0/24".into()];
+    assert_eq!(
+        partial.summary(now),
+        "active, NOT ALL TRAFFIC; no route for 11.0.0.0/8; direct: 192.0.2.0/24"
+    );
+    let json = serde_json::to_string(&e("active", None)).unwrap();
+    assert_eq!(json, r#"{"family":"IPv4","state":"active","reason":"why"}"#);
 }

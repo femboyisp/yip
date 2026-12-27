@@ -713,6 +713,7 @@ fn rendezvous_only_peer_emits_lookup_on_tun_traffic() {
         pq_public_key: None,
     };
     let (mut pm, sent) = pm_with_mock_rdv(&local, &[peer]);
+    pm.relays.registered(0, 0);
 
     let out = pm.on_tun(&dummy_tun_pkt(), 0).to_vec();
     assert_eq!(out.len(), 1, "one lookup datagram is emitted");
@@ -2125,6 +2126,7 @@ fn obf_on_egress_to_server_is_wrapped_under_rdv_type() {
         pq_public_key: None,
     };
     let (mut pm, _sent) = pm_with_mock_rdv(&local, &[peer]);
+    pm.relays.registered(0, 0);
     let psk = [0x55u8; 32];
     pm.set_obf_psk(Some(psk));
     let obf_key = yip_obf::derive_key(&psk);
@@ -2174,7 +2176,7 @@ fn obf_on_ingress_from_server_is_unwrapped_before_on_rdv() {
         kem: None,
         pq_public_key: None,
     };
-    let (mut pm, _sent) = pm_with_mock_rdv(&local, &[peer]);
+    let (mut pm, _sent) = pm_with_mock_rdv(&local, std::slice::from_ref(&peer));
     let psk = [0x66u8; 32];
     pm.set_obf_psk(Some(psk));
     let obf_key = yip_obf::derive_key(&psk);
@@ -2210,6 +2212,12 @@ fn obf_on_ingress_from_server_is_unwrapped_before_on_rdv() {
     ));
     assert_eq!(pm.peers[0].path.candidate(), None);
 
+    // Under the right key, but no message: it proves nothing.
+    let junk = yip_obf::obfuscate(&obf_key, yip_obf::RDV_TYPE, &[0xff; 3], 0)
+        .expect("small test body fits u16");
+    pm.on_udp(mock_server(), &junk, 0);
+    assert!(pm.confirmed_relays.is_empty());
+
     // Right key, right type: recovers the PeerInfo and sets the candidate.
     let wrapped = yip_obf::obfuscate(&obf_key, yip_obf::RDV_TYPE, &plain, 5)
         .expect("small test body fits u16");
@@ -2218,6 +2226,15 @@ fn obf_on_ingress_from_server_is_unwrapped_before_on_rdv() {
         DispatchOut::None
     ));
     assert_eq!(pm.peers[0].path.candidate(), Some(candidate));
+    assert_eq!(pm.confirmed_relays, [mock_server()]);
+    pm.on_udp(mock_server(), &wrapped, 1);
+    assert_eq!(pm.confirmed_relays, [mock_server()], "once");
+
+    // Without the key anybody could have sent it.
+    let (mut pm, _sent) = pm_with_mock_rdv(&local, &[peer]);
+    pm.on_udp(mock_server(), &plain, 0);
+    assert_eq!(pm.peers[0].path.candidate(), Some(candidate));
+    assert!(pm.confirmed_relays.is_empty());
 }
 
 /// (g) With obfuscation OFF, egress to the server and ingress from the
@@ -2235,6 +2252,7 @@ fn obf_off_rendezvous_traffic_stays_plaintext() {
         pq_public_key: None,
     };
     let (mut pm, _sent) = pm_with_mock_rdv(&local, &[peer]);
+    pm.relays.registered(0, 0);
     // No set_obf_psk ⇒ obfuscation disabled.
 
     let out = pm.on_tun(&dummy_tun_pkt(), 0).to_vec();
@@ -4818,7 +4836,7 @@ fn legacy_cover_traffic_reloads_and_daita_off_stops_it() {
 /// as done; they are read at start only.
 #[test]
 fn reload_lists_obf_psk_transport_and_mtu_as_restart_required() {
-    let (mut pm, dir, reload) = reloadable("reload-restart");
+    let (mut pm, dir, reload) = reloadable("reload-start-values");
     let psk = "obf_psk=5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a\n";
     assert!(reload(&mut pm, psk).restart_required.is_empty());
     let other = psk.replace("5a5a", "6b6b");
@@ -5349,6 +5367,7 @@ fn dropped_session_reconnects_on_next_tun_packet() {
         pq_public_key: None,
     };
     let (mut pm, _sent) = pm_with_mock_rdv(&local, &[peer]);
+    pm.relays.registered(0, 0);
     // As after a relayed session came up.
     let ep = mock_server();
     pm.peers[0].state = PeerSessionState::Established(Box::new(crate::epoch::EpochSet::new(
@@ -7383,8 +7402,15 @@ fn reload_flags_a_changed_secondary_relay_as_restart_required() {
         "{}",
         added.summary()
     );
-    // A full tunnel (#573) is in the reply, after what else it says.
+    // What will come of an exit (#573) is in the reply, after what else it
+    // says.
     // The same peer as a [peer] block, which must come last.
+    let ip = crate::ctrl_routes::tests::FakeIp::default();
+    let listen = crate::ctrl_routes::exit::Listen {
+        tcp: false,
+        port: 443,
+    };
+    h.pm.start_route_sync_on(Box::new(ip), "yip0", listen, false);
     let single_peer_base = h.base.clone();
     h.base = h
         .base
@@ -7403,7 +7429,7 @@ fn reload_flags_a_changed_secondary_relay_as_restart_required() {
     let text = full.summary();
     assert!(text.contains("restart required"), "{text}");
     assert!(
-        text.contains("\nwarning: not routed: 0.0.0.0/0: a full tunnel is not supported yet"),
+        text.contains("\nwarning: an exit route is being installed"),
         "{text}"
     );
     assert!(added.warning.is_none());
@@ -12900,9 +12926,8 @@ fn reload_flags_dns_enabled_changes_as_restart_required() {
     assert!(r1.restart_required.contains(&"dns"), "{r1:?}");
 }
 
-/// #510's exit-node DNS warning meets #589's withheld full tunnels: a default
-/// route counts only once yipd installs it, which shard 0 alone does, so a
-/// worker with `dns_mode=none` never warns about a route it does not route.
+/// #510's exit-node DNS warning: a default route counts only on shard 0, which
+/// installs routes; a worker with `dns_mode=none` never warns.
 #[test]
 fn only_an_installed_default_route_draws_the_exit_dns_warning() {
     use crate::config::DnsMode;
@@ -12926,15 +12951,16 @@ fn only_an_installed_default_route_draws_the_exit_dns_warning() {
             .insert(peer.public, vec![(std::net::Ipv4Addr::UNSPECIFIED, 0)]);
         pm.sync_kernel_routes();
         pm.sync_dns_snapshot();
-        assert!(!pm.exit_dns_warned, "shard {shard}: withheld /0 warned");
-        assert!(pm.ctrl_desired_routes().is_empty(), "shard {shard}");
-
-        // Once installed (shard 0 only), the same route warns once.
         if shard == 0 {
-            pm.ctrl_desired_routes
-                .insert(Route::v4(std::net::Ipv4Addr::UNSPECIFIED, 0));
-            pm.sync_dns_snapshot();
-            assert!(pm.exit_dns_warned);
+            assert!(
+                pm.ctrl_desired_routes()
+                    .contains(&Route::v4(std::net::Ipv4Addr::UNSPECIFIED, 0)),
+                "shard 0 should want the default route"
+            );
+            assert!(pm.exit_dns_warned, "shard 0 should warn on exit route");
+        } else {
+            assert!(!pm.exit_dns_warned, "worker shard {shard} should not warn");
+            assert!(pm.ctrl_desired_routes().is_empty(), "shard {shard}");
         }
     }
 }
@@ -12977,31 +13003,24 @@ fn peer_manager_dns_handle_exit_routes_sync_and_reload_mode() {
     pm.sync_kernel_routes();
     assert!(!pm.has_active_exit_route());
 
-    // A configured default route is withheld (full tunnels are not supported
-    // yet), so it is not active and `dns_mode=none` draws no exit warning.
+    // A default route yipd installs counts: IPv4 (`0.0.0.0/0`) alone ...
     pm.static_allowed_v4
         .insert(peer1.public, vec![(std::net::Ipv4Addr::UNSPECIFIED, 0)]);
-    pm.static_allowed_v6
-        .insert(peer1.public, vec![(Ipv6Addr::UNSPECIFIED, 0)]);
-    pm.sync_kernel_routes();
-    assert_eq!(pm.withheld_routes.len(), 2, "{:?}", pm.withheld_routes);
-    assert!(!pm.has_active_exit_route());
-    pm.sync_dns_snapshot();
-    assert!(!pm.exit_dns_warned);
-    pm.static_allowed_v4.clear();
     pm.static_allowed_v6.clear();
     pm.sync_kernel_routes();
+    assert!(pm.has_active_exit_route());
 
-    // A default route yipd installs counts: IPv4 (`0.0.0.0/0`) alone ...
-    use crate::ctrl_routes::Route;
-    pm.ctrl_desired_routes
-        .insert(Route::v4(std::net::Ipv4Addr::UNSPECIFIED, 0));
+    // ... or as two halves ...
+    let halves = [0u8, 128].map(|a| (std::net::Ipv4Addr::new(a, 0, 0, 0), 1));
+    pm.static_allowed_v4.insert(peer1.public, halves.to_vec());
+    pm.sync_kernel_routes();
     assert!(pm.has_active_exit_route());
 
     // ... and IPv6 (`::/0`) alone.
-    pm.ctrl_desired_routes.clear();
-    pm.ctrl_desired_routes
-        .insert(Route::v6(Ipv6Addr::UNSPECIFIED, 0));
+    pm.static_allowed_v4.clear();
+    pm.static_allowed_v6
+        .insert(peer1.public, vec![(Ipv6Addr::UNSPECIFIED, 0)]);
+    pm.sync_kernel_routes();
     assert!(pm.has_active_exit_route());
 
     // With exit route active and `dns_mode != None`, `sync_dns_snapshot` must NOT warn.

@@ -309,6 +309,7 @@ fn full(cmd: &str) -> Option<ControlResponse> {
             ],
             netmap_key: Some("ab".repeat(32)),
             nat: Some(Box::new(nat_full())),
+            exits: Vec::new(),
             routes_not_installed: vec![yip_proto::control::RouteNotInstalled {
                 route: "0.0.0.0/0".into(),
                 reason: "why".into(),
@@ -645,6 +646,7 @@ fn bare(cmd: &str) -> Option<ControlResponse> {
             relays: vec![],
             netmap_key: None,
             nat: None,
+            exits: Vec::new(),
             routes_not_installed: Vec::new(),
             route_warnings: Vec::new(),
             device_name: None,

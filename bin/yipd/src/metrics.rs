@@ -353,6 +353,8 @@ pub struct MetricsRegistry {
     mdns_reflected: [AtomicU64; MDNS_REFLECTED_BUCKETS],
     mdns_dropped: [AtomicU64; MdnsDropReason::ALL.len()],
     mdns_goodbyes_sent: AtomicU64,
+    // Kernel routes (#573)
+    routes_not_installed: AtomicU64,
 }
 
 impl Default for MetricsRegistry {
@@ -362,6 +364,12 @@ impl Default for MetricsRegistry {
 }
 
 impl MetricsRegistry {
+    /// How many wanted routes are not in the kernel; `yipctl status` lists
+    /// them.
+    pub fn set_routes_not_installed(&self, n: u64) {
+        self.routes_not_installed.store(n, Ordering::Relaxed);
+    }
+
     /// Create a new registry with counters initialized to zero.
     pub fn new() -> Self {
         Self {
@@ -399,6 +407,7 @@ impl MetricsRegistry {
             mdns_reflected: std::array::from_fn(|_| AtomicU64::new(0)),
             mdns_dropped: std::array::from_fn(|_| AtomicU64::new(0)),
             mdns_goodbyes_sent: AtomicU64::new(0),
+            routes_not_installed: AtomicU64::new(0),
             current_epoch: AtomicU64::new(1),
             split_blocked_packets: AtomicU64::new(0),
             tun_link_scoped_dropped: AtomicU64::new(0),
@@ -910,6 +919,13 @@ impl MetricsRegistry {
         out.push_str("# HELP yip_peers_total Count of all configured mesh peers\n");
         out.push_str("# TYPE yip_peers_total gauge\n");
         let _ = writeln!(out, "yip_peers_total {total_peers}");
+
+        out.push_str(
+            "# HELP yip_routes_not_installed Routes this node wants that are not in the kernel\n",
+        );
+        out.push_str("# TYPE yip_routes_not_installed gauge\n");
+        let not_installed = self.routes_not_installed.load(Ordering::Relaxed);
+        let _ = writeln!(out, "yip_routes_not_installed {not_installed}");
 
         // Traffic totals
         out.push_str("# HELP yip_traffic_tx_bytes_total Total bytes transmitted\n");
@@ -1561,6 +1577,19 @@ mod tests {
             allowed_ips: Vec::new(),
             path: None,
         }
+    }
+
+    #[test]
+    fn routes_that_are_not_in_are_counted() {
+        let reg = MetricsRegistry::new();
+        assert!(reg
+            .render_prometheus(&[])
+            .contains("\nyip_routes_not_installed 0\n"));
+        reg.set_routes_not_installed(3);
+        let text = reg.render_prometheus(&[]);
+        assert!(
+            text.contains("# TYPE yip_routes_not_installed gauge\nyip_routes_not_installed 3\n")
+        );
     }
 
     #[test]

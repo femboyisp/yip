@@ -309,6 +309,8 @@ mod linux {
             Ipv6Addr::UNSPECIFIED.into()
         };
         let sock = UdpSocket::bind(SocketAddr::new(any, 0))?;
+        // The path yipd's own datagrams take, not the one into the tunnel.
+        crate::mark_underlay(&sock);
         sock.connect(dst)?;
         let src = sock.local_addr()?.ip();
         let name = interface_with(src)?;

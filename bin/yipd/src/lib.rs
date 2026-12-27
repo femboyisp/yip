@@ -20,6 +20,7 @@ pub mod dns;
 mod epoch;
 pub mod flow;
 pub mod handshake;
+pub mod known;
 pub mod mac_table;
 pub mod mdns;
 pub mod membership;

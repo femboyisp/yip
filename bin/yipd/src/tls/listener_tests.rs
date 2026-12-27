@@ -550,7 +550,7 @@ fn the_loop_needs_a_peer() {
         false,
     );
     let listen = "127.0.0.1:0".parse().unwrap();
-    let ran = run_tls(-1, &mut manager, keys.public, &[], listen, false, SNI);
+    let ran = run_tls(-1, &mut manager, keys.public, &[], None, listen, false, SNI);
     assert_eq!(ran.unwrap_err().kind(), io::ErrorKind::InvalidInput);
 }
 

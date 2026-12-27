@@ -310,6 +310,7 @@ fn run(
             backoff_ms = (backoff_ms * 2).min(MAX_BACKOFF_MS);
             continue;
         }
+        crate::known::confirm(addr.ip());
 
         if let Err(e) = pump(
             &mut stream,
@@ -467,7 +468,14 @@ async fn run_reality(
     let mut backoff_ms = INITIAL_BACKOFF_MS;
 
     loop {
-        let tcp = match tokio::net::TcpStream::connect((host, port)).await {
+        let found = tokio::net::lookup_host((host, port))
+            .await
+            .map(Iterator::collect);
+        let dialled = match crate::known::or_last_known(host, port, found) {
+            Ok(addrs) => crate::port::dial_async(&addrs).await,
+            Err(e) => Err(e),
+        };
+        let tcp = match dialled {
             Ok(t) => t,
             Err(e) => {
                 eprintln!("relay_client(reality): connect to {host}:{port} failed: {e}");
@@ -476,6 +484,7 @@ async fn run_reality(
                 continue;
             }
         };
+        let peer_ip = tcp.peer_addr().ok().map(|a| a.ip());
         // Disable Nagle: the pump issues many small writes; Nagle+delayed-ACK
         // would add ~40ms latency, gratuitous on a latency-sensitive VPN.
         let _ = tcp.set_nodelay(true);
@@ -518,6 +527,10 @@ async fn run_reality(
                 continue;
             }
         };
+        // Handshake done: confirm the verified relay's IP.
+        if let Some(ip) = peer_ip {
+            crate::known::confirm(ip);
+        }
         let since = Instant::now();
 
         if let Err(e) = pump_reality(
@@ -746,14 +759,11 @@ fn drain_socketpair(
 }
 
 /// Resolve `host:port` to one `SocketAddr` (re-resolved on every connect
-/// attempt so a relay IP change is picked up on the next reconnect).
+/// attempt so a relay IP change is picked up on the next reconnect), or to
+/// its last known address when the lookup fails.
 fn resolve(host: &str, port: u16) -> io::Result<SocketAddr> {
-    (host, port).to_socket_addrs()?.next().ok_or_else(|| {
-        io::Error::new(
-            io::ErrorKind::NotFound,
-            "relay host resolved to no addresses",
-        )
-    })
+    let found = (host, port).to_socket_addrs().map(Iterator::collect);
+    crate::known::or_last_known(host, port, found).map(|addrs| addrs[0])
 }
 
 /// Drive one live TLS connection: pipe obf-wrapped envelope bytes between the
@@ -789,14 +799,12 @@ fn pump(
         // de-framed obf'd RelayDeliver envelope to the data plane as ONE
         // datagram send — best-effort, see `send_socketpair`.
         if ready.udp {
-            drain_tls_read(stream, &mut tls_reader, &mut tls_read_buf)?;
-            loop {
-                match tls_reader.next() {
-                    Ok(Some(dg)) => send_socketpair(sock, &dg)?,
-                    Ok(None) => break,
-                    Err(e) => return Err(e),
-                }
+            // What came before a close is still delivered.
+            let read = drain_tls_read(stream, &mut tls_reader, &mut tls_read_buf);
+            while let Some(dg) = tls_reader.next()? {
+                send_socketpair(sock, &dg)?;
             }
+            read?;
         }
 
         // Socketpair-readable: each `recv` is one already-obf'd `RelaySend`
@@ -1691,6 +1699,44 @@ mod tests {
             }
         }
         panic!("no handshake within {limit:?}");
+    }
+
+    /// A relay that closes right after a datagram: the client reads both at
+    /// once, and still passes the datagram on.
+    #[test]
+    fn a_datagram_right_before_the_relay_closes_is_delivered() {
+        let sni = "relay.example.test";
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let obf_key = yip_obf::derive_key(&[42; 32]);
+        let relay = std::thread::spawn(move || {
+            let mut stream = accept_tls(&listener, sni);
+            let deliver = Message::RelayDeliver {
+                src: [4; 16],
+                payload: b"pong".to_vec(),
+            };
+            let mut wire = Vec::new();
+            frame_datagram(&rdv_envelope(&obf_key, &deliver), &mut wire).unwrap();
+            blocking_write_all_tls(&mut stream, &wire);
+        });
+        let (data_plane, sock) = UnixDatagram::pair().unwrap();
+        sock.set_nonblocking(true).unwrap();
+        let (mut stream, poller) = connect_and_handshake(addr, sni, sock.as_raw_fd()).unwrap();
+        // The connection is closed before the client reads anything.
+        relay.join().unwrap();
+        let mut counter = Counter::seeded_now();
+        let node = yip_rendezvous::node_id(&MEMBER_PK);
+        let end = pump(
+            &mut stream,
+            &poller,
+            &sock,
+            &obf_key,
+            node,
+            &mut counter,
+            None,
+        );
+        assert!(end.is_err(), "the close ends the connection");
+        assert_pong(&data_plane, &obf_key);
     }
 
     #[test]
