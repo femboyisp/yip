@@ -101,6 +101,10 @@ pub struct AdaptiveController {
     /// Whether a repair takes so long that protecting every object up front is
     /// worth whatever it costs; see [`AdaptiveController::set_too_long_to_repair`].
     too_long_to_repair: bool,
+    /// See [`Self::set_queue_standing`].
+    queue_standing: bool,
+    /// Like `raw_loss`, over the packets reported since the queue built up.
+    queued_loss: (f64, f64),
 }
 
 /// A millisecond-granular token bucket.
@@ -167,6 +171,8 @@ impl AdaptiveController {
             }),
             proactive: false,
             too_long_to_repair: false,
+            queue_standing: false,
+            queued_loss: (0.0, 0.0),
         }
     }
 
@@ -227,12 +233,23 @@ impl AdaptiveController {
 
     /// Set whether a repair takes so long that the inner sender reads its wait as
     /// path delay: on such a path the slow start of a CUBIC stream ends at the
-    /// first one. Under heavy loss an ARQ class then protects every object at
-    /// any rate. Lighter loss is left to [`Self::set_proactive`]: copies on a
-    /// capped link would take the room of new data. Not for a path with a
-    /// standing queue: its losses are the queue's, and copies keep it full.
+    /// first one. Under heavy loss an ARQ class then protects every object
+    /// whether or not the path looks loaded and at any rate. Lighter loss is left
+    /// to [`Self::set_proactive`]: copies on a capped link would take the room
+    /// of new data.
     pub fn set_too_long_to_repair(&mut self, too_long: bool) {
         self.too_long_to_repair = too_long;
+    }
+
+    /// Set whether the path shows a standing queue. A full queue drops packets
+    /// too, and answering those with copies keeps it full (#522). While it
+    /// stands, what is lost can lower the raw-loss estimate but not raise it,
+    /// and heavy loss gets one copy per packet, not two.
+    pub fn set_queue_standing(&mut self, standing: bool) {
+        if standing && !self.queue_standing {
+            self.queued_loss = (0.0, 0.0);
+        }
+        self.queue_standing = standing;
     }
 
     /// The current minimum ratio floor.
@@ -336,17 +353,30 @@ impl AdaptiveController {
     /// parity rises; steering parity by it alone makes it hunt. Packets sent bare
     /// show what the link itself is doing.
     pub fn observe_unprotected(&mut self, lost: u32, sent: u32) {
-        let lost = lost.min(sent);
-        self.raw_loss.0 += f64::from(lost);
-        self.raw_loss.1 += f64::from(sent);
-        let scale = (RAW_LOSS_WINDOW / self.raw_loss.1).min(1.0);
-        self.raw_loss.0 *= scale;
-        self.raw_loss.1 *= scale;
+        if sent == 0 {
+            return;
+        }
+        let seen = if self.queue_standing {
+            &mut self.queued_loss
+        } else {
+            &mut self.raw_loss
+        };
+        seen.0 += f64::from(lost.min(sent));
+        seen.1 += f64::from(sent);
+        let scale = (RAW_LOSS_WINDOW / seen.1).min(1.0);
+        seen.0 *= scale;
+        seen.1 *= scale;
     }
 
-    /// Estimated loss rate of the link before any recovery.
+    /// Estimated loss rate of the link before any recovery. While a queue
+    /// stands, no more than it was before (see [`Self::set_queue_standing`]).
     pub fn raw_loss(&self) -> f64 {
-        self.raw_loss.0 / self.raw_loss.1
+        let raw = self.raw_loss.0 / self.raw_loss.1;
+        if self.queue_standing && self.queued_loss.1 >= RAW_LOSS_MIN_WEIGHT {
+            raw.min(self.queued_loss.0 / self.queued_loss.1)
+        } else {
+            raw
+        }
     }
 
     /// Halve the weight of the raw loss history every
@@ -364,10 +394,13 @@ impl AdaptiveController {
         self.raw_loss_decayed_ms = Some(now_ms);
         let elapsed_ms = u32::try_from(elapsed.min(64 * RAW_LOSS_HALF_LIFE_MS)).unwrap_or(u32::MAX);
         let factor = 0.5f64.powf(f64::from(elapsed_ms) / RAW_LOSS_HALF_LIFE_MS as f64);
-        let weight = (self.raw_loss.1 * factor).max(RAW_LOSS_MIN_WEIGHT.min(self.raw_loss.1));
-        let scale = weight / self.raw_loss.1;
-        self.raw_loss.0 *= scale;
-        self.raw_loss.1 = weight;
+        for seen in [&mut self.raw_loss, &mut self.queued_loss] {
+            if seen.1 > RAW_LOSS_MIN_WEIGHT {
+                let weight = (seen.1 * factor).max(RAW_LOSS_MIN_WEIGHT);
+                seen.0 *= weight / seen.1;
+                seen.1 = weight;
+            }
+        }
     }
 
     /// How many repair symbols to emit for an object with `source_symbols` source symbols.
@@ -420,8 +453,8 @@ impl AdaptiveController {
         }
         if self.arq {
             self.decay_raw_loss(now_ms);
-            // Where a repair is too slow, heavy loss is protected at any rate:
-            // a CUBIC stream there would leave slow start at the first repair.
+            // Where a repair is too slow, heavy loss is protected however loaded
+            // the path looks: a CUBIC stream there would not leave slow start.
             let forced = self.too_long_to_repair && self.raw_loss() >= PROACTIVE_DOUBLE_LOSS;
             // Set when proactive protection wanted copies the duplicate
             // budget could not pay for: such an object still gets its share
@@ -432,7 +465,8 @@ impl AdaptiveController {
             let mut refused = false;
             if (self.proactive || forced) && self.raw_loss() >= PROACTIVE_MIN_LOSS {
                 let (want, probe_interval) = if self.raw_loss() >= PROACTIVE_DOUBLE_LOSS {
-                    (2, PROBE_INTERVAL_HIGH_LOSS)
+                    let want = 2 - u32::from(self.queue_standing);
+                    (want, PROBE_INTERVAL_HIGH_LOSS)
                 } else {
                     (1, PROBE_INTERVAL)
                 };
@@ -809,6 +843,75 @@ mod tests {
             emitted(&mut at(50, false), 1, objects) < 1_000,
             "off: the ceiling"
         );
+    }
+
+    /// #522: a queue's own drops do not count as the path's loss, and heavy loss
+    /// of the path's own gets one copy while a queue stands.
+    #[test]
+    fn a_standing_queue_does_not_raise_the_raw_loss() {
+        let mut c = AdaptiveController::new_for(FlowClass::Bulk.params());
+        c.set_too_long_to_repair(true);
+        c.set_ratio(0.0);
+        let clean = c.raw_loss();
+        c.set_queue_standing(true);
+        c.observe_unprotected(200, 1_000);
+        assert_eq!(c.raw_loss(), clean, "20% lost at the queue");
+        assert_eq!(emitted(&mut c, 1, 1_000), 0);
+        c.set_queue_standing(false);
+        assert_eq!(c.raw_loss(), clean, "nor once it has drained");
+
+        c.observe_unprotected(200, 1_000);
+        let lossy = c.raw_loss();
+        assert!(lossy > 0.1);
+        let probes = |n: u32| n / PROBE_INTERVAL_HIGH_LOSS;
+        assert_eq!(emitted(&mut c, 1, 20_480), 2 * (20_480 - probes(20_480)));
+        c.set_queue_standing(true);
+        assert_eq!(emitted(&mut c, 1, 20_480), 20_480 - probes(20_480));
+        c.observe_unprotected(300, 1_000);
+        assert_eq!(c.raw_loss(), lossy, "lossier still: no higher");
+    }
+
+    /// Loss that ends while a queue stands is noticed all the same, on at least
+    /// as many packets as the estimate ever rests on, and per queue.
+    #[test]
+    fn loss_that_ends_under_a_standing_queue_ends_the_copies() {
+        let mut c = AdaptiveController::new_for(FlowClass::Bulk.params());
+        c.set_too_long_to_repair(true);
+        c.set_ratio(0.0);
+        c.observe_unprotected(200, 1_000);
+        let lossy = c.raw_loss();
+        c.set_queue_standing(true);
+        c.observe_unprotected(0, 49);
+        assert_eq!(c.raw_loss(), lossy, "too few to tell");
+        c.observe_unprotected(0, 0);
+        c.observe_unprotected(0, 1);
+        assert_eq!(c.raw_loss(), 0.0);
+        assert_eq!(emitted(&mut c, 1, 1_000), 0);
+        // Still standing: goes on. A new queue starts afresh.
+        c.set_queue_standing(true);
+        assert_eq!(c.raw_loss(), 0.0);
+        c.set_queue_standing(false);
+        assert_eq!(c.raw_loss(), lossy, "the path's own estimate stayed");
+        c.set_queue_standing(true);
+        assert_eq!(c.raw_loss(), lossy);
+    }
+
+    /// Both histories fade alike, and neither below the least weight.
+    #[test]
+    fn the_queued_history_fades_too() {
+        let mut c = AdaptiveController::new_for(FlowClass::Bulk.params());
+        c.observe_unprotected(200, 1_000);
+        c.set_queue_standing(true);
+        c.observe_unprotected(0, 1_000);
+        c.decay_raw_loss(0);
+        c.decay_raw_loss(RAW_LOSS_HALF_LIFE_MS);
+        assert!((c.queued_loss.1 - 500.0).abs() < 1.0, "{:?}", c.queued_loss);
+        for t in 2..30 {
+            c.decay_raw_loss(t * RAW_LOSS_HALF_LIFE_MS);
+        }
+        assert_eq!(c.queued_loss.1, RAW_LOSS_MIN_WEIGHT);
+        assert_eq!(c.raw_loss.1, RAW_LOSS_MIN_WEIGHT);
+        assert!(c.raw_loss.0 / c.raw_loss.1 > 0.1, "the rate itself stays");
     }
 
     /// Protection that works must not talk itself out of existence: residual

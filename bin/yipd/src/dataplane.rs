@@ -4002,13 +4002,11 @@ impl DataPlane {
         self.detector
             .set_round_trip(self.rtt.min_ms(), self.rtt.srtt_ms());
         let long_path = self.rtt.min_ms().is_some_and(|m| m >= PROACTIVE_MIN_RTT_MS);
-        // A full queue drops packets too, and copies of every packet keep it
-        // full: loss that comes with a standing queue is left to the inner
-        // sender, however long the path (#522).
-        let headroom = self.rtt.has_headroom();
-        self.transport.set_proactive(long_path && headroom);
         self.transport
-            .set_too_long_to_repair(self.too_long_to_repair() && headroom);
+            .set_proactive(long_path && self.rtt.has_headroom());
+        let too_long = self.too_long_to_repair();
+        self.transport.set_too_long_to_repair(too_long);
+        self.transport.set_queue_standing(self.rtt.queue_standing());
     }
 
     /// Construct and seal a `ControlFrame::Feedback` packet into `tick_scratch`.
@@ -4434,27 +4432,30 @@ mod tests {
         assert!(a.fec_adaptive_status().bulk_proactive);
     }
 
-    /// #522: on a path too long for repairs heavy loss puts copies on every
-    /// packet, but not while the round trip shows a standing queue: those
-    /// losses are the queue's own, and the copies would keep it full.
+    /// #522: the controller learns from the round trips whether a queue stands,
+    /// also from one report that is late on its own.
     #[test]
-    fn a_full_queue_on_a_long_path_gets_no_copies() {
+    fn loss_under_a_standing_queue_is_not_the_paths() {
         let (mut a, _b) = dataplane_pair(TunnelMode::L3Tun, false);
-        a.transport
-            .observe_unprotected(FlowClass::Bulk, 800, 10_000);
         let (mut counter, mut now) = (0, 0);
-        let mut round_trips = |a: &mut DataPlane, rtt: u64| {
-            for _ in 0..100 {
+        let mut round_trips = |a: &mut DataPlane, n: u64, rtt: u64| {
+            for _ in 0..n {
                 counter += 1;
                 a.rtt.on_send(counter, now);
                 now += rtt;
                 a.on_feedback_rtt(counter, now);
             }
-            a.fec_adaptive_status().bulk_proactive
         };
-        assert!(round_trips(&mut a, 200), "loss on the path");
-        assert!(!round_trips(&mut a, 400), "a queue of 200 ms");
-        assert!(round_trips(&mut a, 200), "the queue has drained");
+        round_trips(&mut a, 20, 200);
+        let clean = a.transport.bulk_raw_loss();
+        round_trips(&mut a, 1, 400);
+        a.transport
+            .observe_unprotected(FlowClass::Bulk, 800, 10_000);
+        assert_eq!(a.transport.bulk_raw_loss(), clean, "a queue of 200 ms");
+        round_trips(&mut a, 60, 200);
+        a.transport
+            .observe_unprotected(FlowClass::Bulk, 800, 10_000);
+        assert!(a.transport.bulk_raw_loss() > 0.05, "the path's own loss");
     }
 
     /// Full round-trip: A encodes a TUN packet, B decodes it via `on_udp_datagram`,

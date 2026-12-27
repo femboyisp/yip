@@ -652,6 +652,11 @@ impl Transport {
         self.controllers[class_index(FlowClass::Bulk)].set_too_long_to_repair(too_long);
     }
 
+    /// See [`AdaptiveController::set_queue_standing`].
+    pub fn set_queue_standing(&mut self, standing: bool) {
+        self.controllers[class_index(FlowClass::Bulk)].set_queue_standing(standing);
+    }
+
     /// Dynamically override the repair ratio across all flow class controllers.
     pub fn set_fec_repair_ratio(&mut self, ratio: f32) {
         for c in &mut self.controllers {
