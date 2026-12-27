@@ -9845,6 +9845,36 @@ fn a_worker_rekey_keeps_the_measured_loss_and_off_reaches_every_epoch() {
     assert!(epochs.previous_mut().expect("in its grace").fec_off());
 }
 
+/// Nothing planned in a batch (here its one packet is link-scoped, and
+/// dropped): copies that are due go out at once, not with a worker's packets.
+#[test]
+fn due_copies_do_not_wait_for_a_batch_that_plans_nothing() {
+    use yip_io::pipeline::Batch;
+    use yip_io::poll::Dispatch;
+
+    let (mut pm, _tag, ep) = pm_with_established_peer([1u8; 32], [2u8; 32], u64::MAX);
+    let PeerSessionState::Established(ref mut epochs) = pm.peers[0].state else {
+        panic!("established");
+    };
+    epochs
+        .current_mut()
+        .transport_mut()
+        .set_fec_repair_ratio(1.0);
+    let mut pkt = dummy_tun_pkt();
+    let mut batch = Batch::new();
+    batch.push(&pkt, ep);
+    Dispatch::prepare_outbound_batch(&mut pm, &mut batch, 200);
+    assert!(pm.copies_owed());
+
+    pkt[16..20].copy_from_slice(&[224, 0, 0, 1]);
+    let mut batch = Batch::new();
+    batch.push(&pkt, ep);
+    let due = 200 + 10 * crate::copy_line::COPY_GAP_MS;
+    Dispatch::prepare_outbound_batch(&mut pm, &mut batch, due);
+    assert_eq!(batch.egress.len(), 1, "the copy");
+    assert!(!pm.copies_owed());
+}
+
 /// #547 review: in a pipeline batch the worker frames the batch's packets
 /// after planning, so copies the planning made due must go out behind those
 /// packets, not ahead of them: for batches of 20 and 64 packets, the batch's
