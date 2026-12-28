@@ -2553,8 +2553,7 @@ mod tests {
         .is_err());
     }
 
-    #[test]
-    fn restricted_snapshots_keep_mesh_order_and_live_presence() {
+    fn restricted_mesh() -> Connection {
         let c = mem();
         c.execute_batch(
             "UPDATE meshes SET allow_all = 0, revision = 2 WHERE id = 'm';
@@ -2574,6 +2573,54 @@ mod tests {
              VALUES ('m', 2, 'visibility', '');",
         )
         .expect("seed restricted meshes");
+        c
+    }
+
+    #[test]
+    fn incremental_sync_filters_changed_peers_and_recovers_from_a_log_gap() {
+        let c = restricted_mesh();
+        c.execute_batch(
+            "UPDATE meshes SET revision = 5 WHERE id = 'm';
+             INSERT INTO revision_log (mesh_id, rev, kind, node_id)
+             VALUES ('m', 3, 'upsert', 'viewer'), ('m', 4, 'upsert', 'a'),
+                    ('m', 5, 'upsert', 'hidden');",
+        )
+        .expect("record changes since the visibility update");
+        let presence = PresenceHub::new();
+        let sync = |since| op_compute_sync_deltas(&c, &presence, "m", "viewer", since).unwrap();
+        assert!(sync(5).is_empty(), "already at the current revision");
+
+        let check = |since, full, expected: &[&str]| {
+            let deltas = sync(since);
+            assert_eq!(deltas.len(), 1);
+            let delta = &deltas[0];
+            assert_eq!(delta.rev, 5);
+            assert_eq!(delta.full_snapshot, full);
+            let mut ids: Vec<_> = delta
+                .upsert_peers
+                .iter()
+                .map(|p| p.node_id.as_str())
+                .collect();
+            ids.sort_unstable();
+            assert_eq!(ids, expected);
+        };
+        check(2, false, &["a"]);
+        c.execute("UPDATE meshes SET allow_all = 1 WHERE id = 'm'", [])
+            .unwrap();
+        check(2, false, &["a", "hidden"]);
+
+        c.execute(
+            "DELETE FROM revision_log WHERE mesh_id = 'm' AND rev <= 3",
+            [],
+        )
+        .unwrap();
+        check(3, false, &["a", "hidden"]);
+        check(2, true, &["a", "b", "c", "hidden"]);
+    }
+
+    #[test]
+    fn restricted_snapshots_keep_mesh_order_and_live_presence() {
+        let c = restricted_mesh();
         let presence = PresenceHub::new();
         let endpoint = "192.0.2.1:1234";
         presence.record_heartbeat("m", "b", Some(endpoint.into()), now_unix());
