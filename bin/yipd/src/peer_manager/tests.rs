@@ -14352,3 +14352,159 @@ fn honest_status_helpers_daita_note_fec_status_and_mesh_ranges() {
     let rate = rate.expect("recovery rate should be Some");
     assert!((rate - 50.0).abs() < 1e-3, "expected 50.0%, got {rate}");
 }
+
+/// #618: B restarts and has nothing to send. A, which still has the old
+/// session, notices that its data goes unanswered and starts a new one.
+#[test]
+fn a_silent_restarted_peer_is_reached_again() {
+    let (mut a, old_b, ep_a, ep_b, kp_a, kp_b) = established_pm_pair(1_000_000);
+    drop(old_b);
+    let cfg_a = PeerConfig {
+        public_key: kp_a.public,
+        endpoint: Some(ep_a),
+        alias: None,
+        kem: None,
+        pq_public_key: None,
+    };
+    let mut b = PeerManager::new(
+        kp_b.private,
+        kp_b.public,
+        &[cfg_a],
+        TunnelMode::L3Tun,
+        None,
+        None,
+        false,
+    );
+    let old = established_tag(&a, 0);
+    let (mut reached, mut inits) = (None, 0);
+    for now in (1_000..40_000).step_by(100) {
+        let mut to_b = a.tick(now).map(<[_]>::to_vec).unwrap_or_default();
+        inits += to_b
+            .iter()
+            .filter(|d| d.bytes[0] == PacketType::HandshakeInit as u8)
+            .count();
+        if now % 500 == 0 {
+            to_b.extend(a.on_tun(&dummy_tun_pkt(), now).to_vec());
+        }
+        for d in to_b {
+            for answer in udp_of(b.on_udp(ep_a, &d.bytes, now)) {
+                a.on_udp(ep_b, &answer.bytes, now);
+            }
+        }
+        for d in b.tick(now).map(<[_]>::to_vec).unwrap_or_default() {
+            a.on_udp(ep_b, &d.bytes, now);
+        }
+        if reached.is_none() && established_tag(&b, 0).is_some() {
+            reached = Some(now);
+        }
+    }
+    let at = reached.expect("a new session");
+    assert!((15_000..18_000).contains(&at), "after {at} ms");
+    assert_ne!(established_tag(&a, 0), old);
+    assert_eq!(established_tag(&a, 0), established_tag(&b, 0));
+    assert!(inits < 10, "one handshake, not one every tick: {inits}");
+}
+
+/// #618: a worker shard's data goes unanswered: it asks shard 0, once.
+#[test]
+fn a_worker_shard_tells_of_unanswered_data_once() {
+    let (mut a, _b, ..) = established_pm_pair(1_000_000);
+    (a.num_shards, a.shard_id) = (2, 1);
+    let mut asked = 0;
+    for now in (1_000..30_000).step_by(100) {
+        a.on_tun(&dummy_tun_pkt(), now);
+        a.tick(now);
+        asked += std::mem::take(&mut a.shard_msgs)
+            .iter()
+            .filter(|m| matches!(m, crate::sharding::ShardMsg::ForceRekey { .. }))
+            .count();
+    }
+    assert_eq!(asked, 1);
+}
+
+/// Two established peers rekey at the same moment, asked to or after a silence
+/// of the link, and their Inits cross on the wire. The one with the larger key
+/// gives way, and both end on one epoch and stay there.
+#[test]
+fn crossing_rekeys_end_on_one_epoch() {
+    for silence in [false, true] {
+        let (mut a, mut b, ep_a, ep_b, _, _) = established_pm_pair(1_000_000);
+        let old = established_tag(&a, 0);
+        let epochs = |pm: &mut PeerManager, f: fn(&mut crate::epoch::EpochSet) -> bool| {
+            let PeerSessionState::Established(epochs) = &mut pm.peers[0].state else {
+                panic!("established");
+            };
+            f(epochs)
+        };
+        if !silence {
+            for pm in [&mut a, &mut b] {
+                epochs(pm, |e| {
+                    e.trigger_rekey();
+                    true
+                });
+            }
+        }
+        let link_back = if silence { 20_000 } else { 0 };
+        let is_init = |d: &EgressDatagram| d.bytes[0] == PacketType::HandshakeInit as u8;
+        // What is on its way to each side; a round trip is two steps.
+        let (mut to_a, mut to_b) = (Vec::new(), Vec::new());
+        let (mut a_heard, mut b_heard, mut crossed_at) = (0, 0, None);
+        let has_tun =
+            |out: &DispatchOut<'_>| !matches!(out, DispatchOut::None | DispatchOut::Udp(_));
+        for now in (1_000..60_000).step_by(100) {
+            let (mut in_a, mut in_b) = (std::mem::take(&mut to_a), std::mem::take(&mut to_b));
+            if now < link_back {
+                in_a.clear();
+                in_b.clear();
+            }
+            let crossed = in_a.iter().any(is_init) && in_b.iter().any(is_init);
+            for (pm, from, arrived, out, got) in [
+                (&mut a, ep_b, in_a, &mut to_b, &mut a_heard),
+                (&mut b, ep_a, in_b, &mut to_a, &mut b_heard),
+            ] {
+                for d in arrived {
+                    let d: EgressDatagram = d;
+                    let answer = pm.on_udp(from, &d.bytes, now);
+                    *got += u32::from(now >= 45_000 && has_tun(&answer));
+                    out.extend(udp_of(answer));
+                }
+                out.extend(pm.tick(now).map(<[_]>::to_vec).unwrap_or_default());
+                if now % 500 == 0 {
+                    out.extend(pm.on_tun(&dummy_tun_pkt(), now).to_vec());
+                }
+            }
+            if crossed {
+                assert_eq!(crossed_at.replace(now), None, "they cross once");
+                let a_first = a.local_pub < b.local_pub;
+                assert_eq!(epochs(&mut a, |e| e.rekey.is_some()), a_first);
+                assert_eq!(epochs(&mut b, |e| e.rekey.is_some()), !a_first);
+            }
+        }
+        assert!(crossed_at.is_some(), "silence: {silence}");
+        assert_ne!(established_tag(&a, 0), old, "rekeyed");
+        assert_eq!(established_tag(&a, 0), established_tag(&b, 0));
+        // 30 packets each way in the last 15 s, long after the old epochs went.
+        assert!(a_heard >= 25 && b_heard >= 25, "{a_heard}, {b_heard}");
+    }
+}
+
+/// #568, #618: an unanswered rekey Init gets a new timestamp now and then.
+#[test]
+fn an_unanswered_rekey_init_is_refreshed() {
+    let (mut a, _b, ..) = established_pm_pair(1_000_000);
+    let PeerSessionState::Established(epochs) = &mut a.peers[0].state else {
+        panic!("established");
+    };
+    epochs.trigger_rekey();
+    let mut versions: Vec<(u64, Vec<u8>)> = Vec::new();
+    for now in (1_000..40_000).step_by(100) {
+        for d in a.tick(now).map(<[_]>::to_vec).unwrap_or_default() {
+            let init = d.bytes[0] == PacketType::HandshakeInit as u8;
+            if init && versions.last().is_none_or(|(_, v)| *v != d.bytes) {
+                versions.push((now - 1_000, d.bytes));
+            }
+        }
+    }
+    let at: Vec<u64> = versions.iter().map(|(t, _)| t / 1_000).collect();
+    assert_eq!(at, [0, 4, 12, 28]);
+}

@@ -5568,7 +5568,7 @@ impl PeerManager {
 
     /// Rekey peer `peer_pk` at the next tick, if its current epoch is still
     /// `conn_tag`: another shard found that epoch's step clock out of line
-    /// with the peer's. Only shard 0 rekeys, and no sooner than
+    /// with the peer's, or its data unanswered. Only shard 0 rekeys, and no sooner than
     /// [`crate::epoch::DESYNC_REKEY_GAP_MS`] after the last such rekey.
     pub fn force_shard_rekey(&mut self, peer_pk: &[u8; 32], conn_tag: u64, now_ms: u64) {
         if self.shard_id != 0 {
@@ -8035,6 +8035,14 @@ impl PeerManager {
                         epochs.retire_previous_if_due(now_ms);
                         log_blackhole_fallback(epochs.current_mut());
                         self.set_path_mtu_checks(i, relay, epochs.current_mut());
+                        // Shard 0 does not see what goes unanswered here (#618).
+                        if epochs.current().unanswered(now_ms) {
+                            epochs.current_mut().unanswered_told();
+                            self.shard_msgs.push(crate::sharding::ShardMsg::ForceRekey {
+                                peer_pk: self.peers[i].pubkey,
+                                conn_tag: epochs.conn_tag(),
+                            });
+                        }
                         if let Some(pkts) = epochs.current_mut().tick(now_ms) {
                             if relay {
                                 let owned: Vec<Vec<u8>> =
